@@ -6,6 +6,8 @@ import { fileURLToPath } from 'node:url';
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const files = [
   ['electron/preload.cjs', 'dist-electron/preload.cjs'],
+  ['electron/collaboration/v1.schema.json', 'dist-electron/collaboration/v1.schema.json'],
+  ['electron/collaboration/v2.schema.json', 'dist-electron/collaboration/v2.schema.json'],
   ['electron/agent/agent-hook-relay.cjs', 'dist-electron/agent/agent-hook-relay.cjs'],
   ['electron/orchestration/aha-orchestration-cli.cjs', 'dist-electron/orchestration/aha-orchestration-cli.cjs'],
   ['electron/orchestration/aha-mcp-server.cjs', 'dist-electron/orchestration/aha-mcp-server.cjs'],

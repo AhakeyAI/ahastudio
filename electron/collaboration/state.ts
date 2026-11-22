@@ -1,0 +1,65 @@
+import { readFile } from 'node:fs/promises';
+import { AtomicSnapshotWriter } from '../persistence/atomic-snapshot-writer.js';
+import type { DeviceCredentialMetadata } from './device-credential.js';
+
+export interface DeviceConfig {
+  name: string;
+  platform: 'windows' | 'macos' | 'linux';
+  acceptingTasks: boolean;
+  maxConcurrency: number;
+  agents: { agentId: string; backendId: string; available: boolean; executionModes: ['worker'] }[];
+}
+
+export interface LocalDevice {
+  deviceId: string;
+  config: DeviceConfig;
+  registrationRequestId: string;
+  credential?: { cipher: string; metadata: DeviceCredentialMetadata };
+}
+
+interface LocalState {
+  version: 1;
+  devices: Record<string, LocalDevice>;
+}
+
+export class CollaborationState {
+  private state: LocalState = { version: 1, devices: {} };
+  private readonly writer: AtomicSnapshotWriter;
+  private pending: Promise<void> = Promise.resolve();
+
+  constructor(private readonly file: string) {
+    this.writer = new AtomicSnapshotWriter(() => file, { fileMode: 0o600, directoryMode: 0o700 });
+  }
+
+  async load(): Promise<void> {
+    try {
+      const raw = await readFile(this.file, 'utf8');
+      const value = JSON.parse(raw) as LocalState;
+      if (value?.version !== 1 || !value.devices || typeof value.devices !== 'object' || Array.isArray(value.devices)) {
+        throw new Error('协作状态文件格式无效');
+      }
+      this.state = value;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+  }
+
+  device(key: string): LocalDevice | undefined {
+    return structuredClone(this.state.devices[key]);
+  }
+
+  updateDevice(key: string, change: (device?: LocalDevice) => LocalDevice): Promise<void> {
+    const job = this.pending.then(async () => {
+      const next = structuredClone(this.state);
+      next.devices[key] = change(next.devices[key]);
+      await this.writer.write(() => JSON.stringify(next));
+      this.state = next;
+    });
+    this.pending = job.catch(() => {});
+    return job;
+  }
+
+  async flush(): Promise<void> {
+    await this.pending;
+  }
+}

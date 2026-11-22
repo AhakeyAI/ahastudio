@@ -1,0 +1,64 @@
+const { app } = require('electron');
+const { createInterface } = require('node:readline');
+const { createConnection } = require('node:net');
+const { once } = require('node:events');
+
+async function main() {
+  app.setPath('userData', process.argv[2]);
+  await app.whenReady();
+  const { CollaborationService } = await import('../../dist-electron/collaboration/service.js');
+  const credentials = await import('../../dist-electron/collaboration/device-credential.js');
+  let dropAction;
+  let holdSnapshot;
+  let snapshotHeld = false;
+  let releaseSnapshot;
+  const posts = new Map();
+  const service = new CollaborationService({
+    userData: app.getPath('userData'), allowLoopback: true,
+    async fetch(url, init) {
+      const action = init?.body && JSON.parse(init.body).action;
+      if (action && url.endsWith('/commands')) posts.set(action, (posts.get(action) ?? 0) + 1);
+      const response = await fetch(url, init);
+      if (holdSnapshot && url.endsWith('/snapshot') && response.ok) {
+        const wait = holdSnapshot;
+        holdSnapshot = undefined;
+        const body = await response.text();
+        snapshotHeld = true;
+        await wait;
+        return new Response(body);
+      }
+      if (action && action === dropAction && url.endsWith('/commands') && response.ok) {
+        dropAction = undefined;
+        await response.body?.cancel();
+        throw new Error('Fixture lost a committed response');
+      }
+      return response;
+    },
+  });
+  const channel = createConnection(Number(process.argv[3]), '127.0.0.1');
+  await once(channel, 'connect');
+  const send = value => channel.write(JSON.stringify(value) + '\n');
+  send({ ready: true });
+  for await (const line of createInterface({ input: channel })) {
+    const { id, method, args = [] } = JSON.parse(line);
+    try {
+      let value;
+      if (method === 'dropResponse') dropAction = args[0];
+      else if (method === 'holdSnapshot') holdSnapshot = new Promise(resolve => { releaseSnapshot = resolve; });
+      else if (method === 'snapshotHeld') value = snapshotHeld;
+      else if (method === 'releaseSnapshot') releaseSnapshot?.();
+      else if (method === 'posts') value = posts.get(args[0]) ?? 0;
+      else if (method === 'decrypt') {
+        const [cipher, binding, metadata] = args;
+        await credentials.decryptDeviceCredential(cipher, binding, metadata);
+        value = true;
+      } else value = await service[method](...args);
+      send({ id, value });
+    } catch (error) {
+      send({ id, error: error.message, status: error.status, code: error.code });
+    }
+  }
+  await service.close();
+  app.quit();
+}
+main().catch(error => { process.stderr.write(String(error) + '\n'); app.exit(1); });

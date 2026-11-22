@@ -1,0 +1,52 @@
+import { readFileSync } from 'node:fs';
+import { Ajv2020 } from 'ajv/dist/2020.js';
+
+export interface HubCommand {
+  protocol: 2;
+  requestId: string;
+  action: string;
+  payload: Record<string, unknown>;
+}
+
+export interface HubEntity {
+  id: string;
+  revision: number;
+  [field: string]: unknown;
+}
+
+export interface HubSnapshot {
+  protocol: 2;
+  cursor: number;
+  entities: Record<string, HubEntity[]>;
+  capabilities?: string[];
+}
+
+export interface HubEvent {
+  protocol: 2;
+  seq: number;
+  kind: string;
+  id: string;
+  revision: number;
+  value: HubEntity;
+}
+
+const schema = (version: string) =>
+  JSON.parse(readFileSync(new URL(version + '.schema.json', import.meta.url), 'utf8'));
+const ajv = new Ajv2020({ strict: true });
+ajv.addSchema(schema('v1'));
+const shared = schema('v2');
+const commandValidator = ajv.compile<HubCommand>(shared);
+const snapshotValidator = ajv.compile<HubSnapshot>({ $ref: shared.$id + '#/$defs/wireSnapshot' });
+const eventValidator = ajv.compile<HubEvent>({ $ref: shared.$id + '#/$defs/wireEvent' });
+
+export function assertHubCommand(value: unknown): asserts value is HubCommand {
+  if (!commandValidator(value)) throw new Error('无效的 Hub 命令');
+}
+
+export function assertHubSnapshot(value: unknown): asserts value is HubSnapshot {
+  if (!snapshotValidator(value)) throw new Error('无效的 Hub 快照');
+}
+
+export function assertHubEvent(value: unknown): asserts value is HubEvent {
+  if (!eventValidator(value)) throw new Error('无效的 Hub 事件');
+}

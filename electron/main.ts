@@ -25,6 +25,7 @@ import { registerDialogIpc } from './ipc/dialog.js';
 import { registerGitIpc } from './ipc/git.js';
 import { registerSettingsIpc } from './ipc/settings.js';
 import { registerSettingsWindowIpc } from './ipc/settings-window.js';
+import type { CollaborationService } from './collaboration/service.js';
 import { registerShellPtyIpc } from './ipc/shell-pty.js';
 import { isOrchestrationCliId, resolveMcpLaunchArgs } from './local-cli.js';
 import { registerWorkspaceFsIpc } from './ipc/workspace-fs.js';
@@ -88,6 +89,7 @@ let disposeAgentMcp: (() => void) | null = null;
 let disposeOrchestration: (() => void) | null = null;
 let stopCodexWorkersOnQuit: (() => Promise<void> | null) | null = null;
 let waitingForCodexShutdown = false;
+let collaboration: CollaborationService | undefined;
 
 const MIME_TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -217,6 +219,14 @@ if (!gotLock) {
 
 app.whenReady().then(async () => {
   registerAppProtocol();
+  const { CollaborationService } = await import('./collaboration/service.js');
+  collaboration = new CollaborationService({ userData: app.getPath('userData') });
+  const savedCollaboration = getSettings().collaboration;
+  if (savedCollaboration?.enabled) {
+    void collaboration.connect(savedCollaboration).catch(error => {
+      console.warn('[collaboration] Hub connection could not be restored:', error);
+    });
+  }
 
   session.defaultSession.setPermissionCheckHandler((_wc, permission, requestingOrigin) => {
     if (
@@ -588,13 +598,17 @@ app.on('before-quit', (event) => {
     event.preventDefault();
     return;
   }
+  const collaborationClose = collaboration?.close();
+  collaboration = undefined;
   const close = stopCodexWorkersOnQuit?.();
   stopCodexWorkersOnQuit = null;
-  if (close) {
+  if (close || collaborationClose) {
     event.preventDefault();
     waitingForCodexShutdown = true;
-    void close.catch((error) => {
-      console.warn('[orchestration] Codex shutdown did not complete:', error);
+    void Promise.allSettled([close, collaborationClose]).then(results => {
+      for (const result of results) {
+        if (result.status === 'rejected') console.warn('[main] Shutdown did not complete:', result.reason);
+      }
     }).finally(() => {
       waitingForCodexShutdown = false;
       app.quit();

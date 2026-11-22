@@ -151,6 +151,7 @@ export interface Settings {
   xfyunAsr?: XfyunAsrCredentials;
   xfyunAsrEncrypted?: string;
   orchestration?: OrchestrationSettings;
+  collaboration?: { enabled: boolean; hubUrl: string; ownerId: string };
 }
 
 let cachedSettings: Settings | null = null;
