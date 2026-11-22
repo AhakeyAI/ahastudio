@@ -17,7 +17,21 @@ export interface VoiceLockEnrollState {
 }
 
 export type HandheldModeSetting = 'auto' | 'desktop' | 'handheld';
-export type SettingsSection = 'appearance' | 'terminal' | 'voice-input' | 'cli-agents';
+export type SettingsSection = 'appearance' | 'terminal' | 'voice-input' | 'cli-agents' | 'collaboration';
+
+export interface CollaborationSettingsView {
+  status: { connected: boolean; deviceId?: string; account?: { hubUrl: string; ownerId: string } };
+  configuredHubUrl?: string;
+  acceptingTasks: boolean;
+  maxConcurrency: number;
+  maxLocalWorkers: number;
+  projects: {
+    projectId: string;
+    name: string;
+    canonicalUrl: string;
+    binding?: { path: string; authorized: boolean; allowRemotePush: boolean; revision: number; pending: boolean };
+  }[];
+}
 
 export interface VoiceInputPreferences {
   voicePolishEnabled: boolean;
@@ -142,6 +156,14 @@ export interface VibeMeetApi {
 
   requestMicPermission: () => Promise<boolean>;
 
+  collaboration: {
+    getState(): Promise<CollaborationSettingsView>;
+    signIn(payload: { hubUrl: string; login: string; password: string }): Promise<CollaborationSettingsView>;
+    disconnect(): Promise<CollaborationSettingsView>;
+    configureDevice(payload: { acceptingTasks: boolean; maxConcurrency: number }): Promise<CollaborationSettingsView>;
+    authorizeProject(payload: { projectId: string; allowRemotePush: boolean }): Promise<CollaborationSettingsView>;
+    revokeProject(projectId: string): Promise<CollaborationSettingsView>;
+  };
   settingsWindow: {
     open: (focus?: SettingsSection) => Promise<{ ok: boolean }>;
     close: () => Promise<{ ok: boolean }>;

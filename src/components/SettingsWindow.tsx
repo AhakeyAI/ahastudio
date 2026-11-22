@@ -3,6 +3,7 @@ import { useEffect, useState } from 'react';
 import type { SettingsSection } from '../types';
 import { AppearanceSettingsPanel } from './AppearanceSettingsPanel';
 import { CliAgentSettingsPanel } from './CliAgentSettingsPanel';
+import { CollaborationSettingsPanel } from './CollaborationSettingsPanel';
 import { TerminalSettingsPanel } from './TerminalSettingsPanel';
 import { VoiceInputSettingsPanel } from './VoiceInputSettingsPanel';
 import './settings-window.css';
@@ -12,6 +13,7 @@ const SECTIONS: ReadonlyArray<{ id: SettingsSection; label: string }> = [
   { id: 'terminal', label: '终端' },
   { id: 'voice-input', label: '语音输入' },
   { id: 'cli-agents', label: 'CLI 与 Agent' },
+  { id: 'collaboration', label: '跨设备协作' },
 ];
 
 function initialSection(): SettingsSection {
@@ -51,6 +53,7 @@ export function SettingsWindow() {
           {activeSection === 'terminal' && <TerminalSettingsPanel />}
           {activeSection === 'voice-input' && <VoiceInputSettingsPanel />}
           {activeSection === 'cli-agents' && <CliAgentSettingsPanel />}
+          {activeSection === 'collaboration' && <CollaborationSettingsPanel />}
         </main>
       </div>
     </div>

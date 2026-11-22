@@ -6,6 +6,7 @@ import { HubConnection, HubHttpError, hubRequest, normalizeHubUrl, type HubLink 
 import { encryptDeviceCredential, decryptDeviceCredential } from './device-credential.js';
 import { assertHubCommand, assertHubSnapshot, commandContent, type HubCommand, type HubEntity, type HubSnapshot } from './protocol.js';
 import { CollaborationState, type DeviceConfig } from './state.js';
+import { CollaborationConfiguration } from './configuration.js';
 
 export interface CollaborationAccount {
   hubUrl: string;
@@ -49,6 +50,7 @@ interface ServiceOptions {
   fetch?: typeof fetch;
   allowLoopback?: boolean;
   onStatus?(status: CollaborationStatus): void;
+  listAgents?(): DeviceConfig['agents'];
 }
 
 function registrationConfig(): DeviceConfig {
@@ -62,6 +64,7 @@ function registrationConfig(): DeviceConfig {
 }
 
 export class CollaborationService {
+  readonly configuration: CollaborationConfiguration;
   private readonly state: CollaborationState;
   private readonly fetcher: typeof fetch;
   private readonly loaded: Promise<void>;
@@ -79,6 +82,9 @@ export class CollaborationService {
 
   constructor(private readonly options: ServiceOptions) {
     this.state = new CollaborationState(join(options.userData, 'collaboration', 'connection.json'));
+    this.configuration = new CollaborationConfiguration(this.state, () => this.key && this.connection ? {
+      key: this.key, snapshot: this.projected, connection: this.connection, link: this.connection.connectedLink,
+    } : undefined, options.listAgents ?? (() => []));
     this.fetcher = options.fetch ?? fetch;
     this.loaded = this.state.load();
     void this.loaded.catch(() => {});
@@ -164,6 +170,7 @@ export class CollaborationService {
     await this.pendingOpen;
     await Promise.allSettled([...this.inFlight.values()].map(value => value.job));
     await this.draining;
+    await this.configuration.waitForPending();
     await this.state.flush();
   }
 
@@ -175,7 +182,8 @@ export class CollaborationService {
     if (!device) {
       if (!controlToken) throw new Error('请先登录以注册本机设备');
       await this.state.updateDevice(key, () => ({
-        deviceId: randomUUID(), registrationRequestId: randomUUID(), config: registrationConfig(),
+        deviceId: randomUUID(), registrationRequestId: randomUUID(),
+        config: { ...registrationConfig(), agents: this.options.listAgents?.() ?? [] },
       }));
       device = this.state.device(key)!;
     }
@@ -217,7 +225,10 @@ export class CollaborationService {
       onStatus: (connected, generation) => {
         if (connection === this.connection) {
           this.setStatus(connected, generation);
-          if (connected) this.scheduleOutbox();
+          if (connected) {
+            this.scheduleOutbox();
+            void this.configuration.flush().catch(error => console.warn('[collaboration] Device configuration could not be reported:', error));
+          }
         }
       },
     });

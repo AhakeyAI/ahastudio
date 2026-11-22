@@ -2,6 +2,7 @@ import { readFile } from 'node:fs/promises';
 import { AtomicSnapshotWriter } from '../persistence/atomic-snapshot-writer.js';
 import type { DeviceCredentialMetadata } from './device-credential.js';
 import type { HubCommand, HubSnapshot } from './protocol.js';
+import type { ProjectMount } from './local-project-access.js';
 
 export interface DeviceConfig {
   name: string;
@@ -18,6 +19,17 @@ export interface LocalDevice {
   credential?: { cipher: string; metadata: DeviceCredentialMetadata };
   snapshot?: HubSnapshot;
   outbox?: { command: HubCommand; attempted: boolean }[];
+  reportDeviceConfig?: boolean;
+  projects?: Record<string, ProjectAuthorization>;
+}
+
+export interface ProjectAuthorization {
+  projectId: string;
+  mount: ProjectMount;
+  revision: number;
+  authorized: boolean;
+  allowRemotePush: boolean;
+  pendingReport?: string;
 }
 
 interface LocalState {

@@ -17,6 +17,7 @@ async function main() {
   const eventCursors = [];
   const service = new CollaborationService({
     userData: app.getPath('userData'), allowLoopback: true,
+    listAgents: () => [{ agentId: 'fixture', backendId: 'fixture', available: true, executionModes: ['worker'] }],
     async fetch(url, init) {
       if (blocked) throw new Error('Fixture network unavailable');
       const action = init?.body && JSON.parse(init.body).action;
@@ -61,6 +62,8 @@ async function main() {
         const [cipher, binding, metadata] = args;
         await credentials.decryptDeviceCredential(cipher, binding, metadata);
         value = true;
+      } else if (method.startsWith('configuration.')) {
+        value = await service.configuration[method.split('.')[1]](...args);
       } else value = await service[method](...args);
       send({ id, value });
     } catch (error) {

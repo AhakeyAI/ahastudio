@@ -12,10 +12,10 @@ const __dirname = dirname(__filename);
 
 let settingsWindow: BrowserWindow | null = null;
 
-export type SettingsSection = 'appearance' | 'terminal' | 'voice-input' | 'cli-agents';
+export type SettingsSection = 'appearance' | 'terminal' | 'voice-input' | 'cli-agents' | 'collaboration';
 
 export function normalizeSettingsSection(value: unknown): SettingsSection | null {
-  return value === 'appearance' || value === 'terminal' || value === 'voice-input' || value === 'cli-agents'
+  return value === 'appearance' || value === 'terminal' || value === 'voice-input' || value === 'cli-agents' || value === 'collaboration'
     ? value
     : null;
 }

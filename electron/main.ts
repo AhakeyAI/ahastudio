@@ -25,6 +25,7 @@ import { registerDialogIpc } from './ipc/dialog.js';
 import { registerGitIpc } from './ipc/git.js';
 import { registerSettingsIpc } from './ipc/settings.js';
 import { registerSettingsWindowIpc } from './ipc/settings-window.js';
+import { registerCollaborationIpc } from './ipc/collaboration.js';
 import type { CollaborationService } from './collaboration/service.js';
 import { registerShellPtyIpc } from './ipc/shell-pty.js';
 import { isOrchestrationCliId, resolveMcpLaunchArgs } from './local-cli.js';
@@ -220,7 +221,14 @@ if (!gotLock) {
 app.whenReady().then(async () => {
   registerAppProtocol();
   const { CollaborationService } = await import('./collaboration/service.js');
-  collaboration = new CollaborationService({ userData: app.getPath('userData') });
+  const { buildAgentRoster, selectAgentForTask } = await import('./orchestration/agent-roster.js');
+  collaboration = new CollaborationService({
+    userData: app.getPath('userData'),
+    listAgents: () => buildAgentRoster({ settings: getSettings().orchestration }).map(entry => ({
+      agentId: entry.cliId, backendId: entry.cliId, available: entry.available, executionModes: ['worker'],
+    })),
+  });
+  registerCollaborationIpc(collaboration);
   const savedCollaboration = getSettings().collaboration;
   if (savedCollaboration?.enabled) {
     void collaboration.connect(savedCollaboration).catch(error => {
@@ -335,9 +343,6 @@ app.whenReady().then(async () => {
   const { OrchestrationService } = await import('./orchestration/orchestration-service.js');
   const { ACTIVE_DISPATCH_STATUSES } = await import(
     './orchestration/orchestration-lifecycle-graph.js'
-  );
-  const { buildAgentRoster, selectAgentForTask } = await import(
-    './orchestration/agent-roster.js'
   );
   const { dispatchOrchestrationHttpAction } = await import(
     './orchestration/orchestration-http-router.js'

@@ -1,0 +1,115 @@
+import { useEffect, useState } from 'react';
+import type { FormEvent } from 'react';
+import type { CollaborationSettingsView } from '../types';
+
+export function CollaborationSettingsPanel() {
+  const api = window.vibeMeet.collaboration;
+  const [view, setView] = useState<CollaborationSettingsView>();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  useEffect(() => {
+    let current = true;
+    const refresh = () => void api.getState().then(value => {
+      if (current) setView(value);
+    }, () => {});
+    refresh();
+    const timer = setInterval(refresh, 1000);
+    return () => { current = false; clearInterval(timer); };
+  }, [api]);
+
+  async function run(operation: () => Promise<CollaborationSettingsView>) {
+    setBusy(true);
+    setError('');
+    try { setView(await operation()); }
+    catch (failure) { setError(failure instanceof Error ? failure.message : String(failure)); }
+    finally { setBusy(false); }
+  }
+
+  function signIn(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const data = new FormData(form);
+    const password = String(data.get('password') ?? '');
+    const passwordInput = form.elements.namedItem('password') as HTMLInputElement;
+    passwordInput.value = '';
+    void run(() => api.signIn({
+      hubUrl: String(data.get('hubUrl') ?? ''), login: String(data.get('login') ?? ''), password,
+    }));
+  }
+
+  function configure(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const data = new FormData(event.currentTarget);
+    void run(() => api.configureDevice({
+      acceptingTasks: data.has('acceptingTasks'), maxConcurrency: Number(data.get('maxConcurrency')),
+    }));
+  }
+
+  function authorize(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const data = new FormData(form);
+    const pushInput = form.elements.namedItem('allowRemotePush') as HTMLInputElement;
+    pushInput.checked = false;
+    void run(() => api.authorizeProject({
+      projectId: String(data.get('projectId') ?? ''), allowRemotePush: data.has('allowRemotePush'),
+    }));
+  }
+
+  if (!view) return <p role="status">正在读取协作状态…</p>;
+  return (
+    <div className="settings-panel">
+      <div className="settings-panel-heading"><h2>跨设备协作</h2></div>
+      <section className="settings-card">
+        <div className="settings-row">
+          <div>
+            <h3>{view.status.connected ? 'Hub 已连接' : 'Hub 未连接'}</h3>
+            {view.status.account && <p>{view.status.account.hubUrl}</p>}
+          </div>
+          {view.status.deviceId && <button className="settings-button" type="button" disabled={busy} onClick={() => void run(() => api.disconnect())}>断开连接</button>}
+        </div>
+        {!view.status.deviceId && <form onSubmit={signIn}>
+          <fieldset disabled={busy} className="collaboration-form">
+            <label>Hub 地址<input name="hubUrl" type="url" required defaultValue={view.configuredHubUrl} /></label>
+            <label>账号<input name="login" autoComplete="username" required /></label>
+            <label>密码<input name="password" type="password" autoComplete="current-password" required /></label>
+            <button className="settings-button is-primary" type="submit">登录并连接</button>
+          </fieldset>
+        </form>}
+      </section>
+      {view.status.deviceId && <>
+        <form className="settings-card" onSubmit={configure} key={`${view.acceptingTasks}/${view.maxConcurrency}`}>
+          <fieldset disabled={busy} className="collaboration-form">
+            <label><input name="acceptingTasks" type="checkbox" defaultChecked={view.acceptingTasks} /> 接收远端任务</label>
+            <label>并发上限<input name="maxConcurrency" type="number" min="1" max={view.maxLocalWorkers} required defaultValue={view.maxConcurrency} /></label>
+            <button className="settings-button" type="submit">保存接单设置</button>
+          </fieldset>
+        </form>
+        <section className="settings-card">
+          <div className="settings-row"><h3>项目授权</h3></div>
+          {view.projects.length ? <form onSubmit={authorize}>
+            <fieldset disabled={busy} className="collaboration-form">
+              <label>共享仓库<select name="projectId" required>{view.projects.map(project =>
+                <option key={project.projectId} value={project.projectId}>{project.name}</option>)}</select></label>
+              <label><input name="allowRemotePush" type="checkbox" /> 允许把成果推送到 <code>aha/remote/</code> 分支</label>
+              <button className="settings-button" type="submit">选择本机仓库并授权</button>
+            </fieldset>
+          </form> : <p className="collaboration-empty">当前账号没有共享仓库项目</p>}
+          {view.projects.filter(project => project.binding).map(project => (
+            <div className="settings-row" key={project.projectId}>
+              <div>
+                <h3>{project.name}</h3>
+                <p>{project.binding?.path}</p>
+                <p>{project.binding?.authorized ? '已授权' : '已撤权'} · {project.binding?.allowRemotePush ? '允许推送' : '推送关闭'}
+                  {project.binding?.pending && ' · 待上报'}</p>
+              </div>
+              {project.binding?.authorized && <button className="settings-button" type="button" disabled={busy}
+                onClick={() => void run(() => api.revokeProject(project.projectId))}>撤销授权</button>}
+            </div>
+          ))}
+        </section>
+      </>}
+      {error && <p role="alert">{error}</p>}
+    </div>
+  );
+}

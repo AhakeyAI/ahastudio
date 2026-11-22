@@ -73,6 +73,14 @@ const api = {
 
   requestMicPermission: () => ipcRenderer.invoke('mic:request-permission'),
 
+  collaboration: {
+    getState: () => ipcRenderer.invoke('collaboration:get-state'),
+    signIn: (payload) => ipcRenderer.invoke('collaboration:sign-in', payload),
+    disconnect: () => ipcRenderer.invoke('collaboration:disconnect'),
+    configureDevice: (payload) => ipcRenderer.invoke('collaboration:configure-device', payload),
+    authorizeProject: (payload) => ipcRenderer.invoke('collaboration:authorize-project', payload),
+    revokeProject: (projectId) => ipcRenderer.invoke('collaboration:revoke-project', projectId),
+  },
   settingsWindow: {
     open: (focus) => ipcRenderer.invoke('settings:open-window', { focus }),
     close: () => ipcRenderer.invoke('settings:close-window'),

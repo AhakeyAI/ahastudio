@@ -1,0 +1,199 @@
+import { randomUUID } from 'node:crypto';
+import { DEFAULT_MAX_ACTIVE_WORKERS } from '../orchestration/orchestration-types.js';
+import { HubHttpError, type HubConnection, type HubLink } from './connection.js';
+import { inspectProjectMount, sameProjectPath, sameRepositoryIdentity } from './local-project-access.js';
+import type { HubEntity, HubSnapshot } from './protocol.js';
+import type { CollaborationState, DeviceConfig, ProjectAuthorization } from './state.js';
+import type { RepositoryIdentity } from './types.js';
+
+interface ConfigurationScope {
+  key: string;
+  snapshot?: HubSnapshot;
+  connection: HubConnection;
+  link?: HubLink;
+}
+
+export interface CollaborationProjectView {
+  projectId: string;
+  name: string;
+  canonicalUrl: string;
+  binding?: { path: string; authorized: boolean; allowRemotePush: boolean; revision: number; pending: boolean };
+}
+
+export class CollaborationConfiguration {
+  private pending: Promise<void> = Promise.resolve();
+
+  constructor(
+    private readonly state: CollaborationState,
+    private readonly scope: () => ConfigurationScope | undefined,
+    private readonly agents: () => DeviceConfig['agents'],
+  ) {}
+
+  getDeviceConfig(): DeviceConfig | undefined {
+    const scope = this.scope();
+    return scope ? this.state.device(scope.key)?.config : undefined;
+  }
+
+  listProjects(): CollaborationProjectView[] {
+    const scope = this.scope();
+    if (!scope) return [];
+    const grants = this.state.device(scope.key)?.projects;
+    return (scope.snapshot?.entities.project ?? []).flatMap(project => {
+      const repository = project.repository as RepositoryIdentity | undefined;
+      if (repository?.provider !== 'github') return [];
+      const local = grants?.[project.id];
+      return [{
+        projectId: project.id, name: String(project.name ?? project.id), canonicalUrl: repository.canonicalUrl,
+        binding: local && {
+          path: local.mount.path, authorized: local.authorized, allowRemotePush: local.allowRemotePush,
+          revision: local.revision, pending: Boolean(local.pendingReport),
+        },
+      }];
+    });
+  }
+
+  async configureDevice(acceptingTasks: boolean, maxConcurrency: number): Promise<DeviceConfig> {
+    if (typeof acceptingTasks !== 'boolean' || !Number.isInteger(maxConcurrency) ||
+        maxConcurrency < 1 || maxConcurrency > DEFAULT_MAX_ACTIVE_WORKERS) {
+      throw new Error('接单设置或本机并发上限无效');
+    }
+    const { key } = this.requireScope();
+    await this.state.updateDevice(key, device => {
+      this.assertScope(key);
+      return { ...device!, config: { ...device!.config, acceptingTasks, maxConcurrency, agents: this.agents() },
+        reportDeviceConfig: true };
+    });
+    await this.flush();
+    return this.state.device(key)!.config;
+  }
+
+  async authorizeProject(projectId: string, directory: string, allowRemotePush = false): Promise<ProjectAuthorization> {
+    if (typeof allowRemotePush !== 'boolean') throw new Error('推送授权无效');
+    const scope = this.requireScope();
+    const project = this.project(scope, projectId);
+    const mount = await inspectProjectMount(project, directory);
+    let saved!: ProjectAuthorization;
+    await this.state.updateDevice(scope.key, device => {
+      this.assertScope(scope.key);
+      const grants = device!.projects ??= {};
+      if (Object.values(grants).some(grant => grant.projectId !== projectId && grant.authorized &&
+          sameProjectPath(grant.mount.path, mount.path))) {
+        throw new Error('本机路径已授权给其他共享项目');
+      }
+      saved = {
+        projectId, mount, authorized: true, allowRemotePush,
+        revision: this.nextRevision(projectId, device!.deviceId, grants[projectId]?.revision),
+        pendingReport: randomUUID(),
+      };
+      grants[projectId] = saved;
+      return device!;
+    });
+    await this.flush();
+    return structuredClone(this.state.device(scope.key)?.projects?.[projectId] ?? saved);
+  }
+
+  async revokeProject(projectId: string): Promise<ProjectAuthorization> {
+    const { key } = this.requireScope();
+    await this.state.updateDevice(key, device => {
+      this.assertScope(key);
+      const grant = device!.projects?.[projectId];
+      if (!grant?.authorized) throw new Error('该项目没有当前本机授权');
+      device!.projects![projectId] = {
+        ...grant, authorized: false, allowRemotePush: false,
+        revision: this.nextRevision(projectId, device!.deviceId, grant.revision),
+        pendingReport: randomUUID(),
+      };
+      return device!;
+    });
+    await this.flush();
+    return this.state.device(key)!.projects![projectId];
+  }
+
+  async resolveProject(projectId: string): Promise<ProjectAuthorization> {
+    const scope = this.requireScope();
+    const grant = this.state.device(scope.key)?.projects?.[projectId];
+    if (!grant?.authorized) throw new Error('该项目没有当前本机授权');
+    const mount = await inspectProjectMount(this.project(scope, projectId), grant.mount.path);
+    this.assertScope(scope.key);
+    if (this.state.device(scope.key)?.projects?.[projectId]?.revision !== grant.revision ||
+        !sameProjectPath(mount.path, grant.mount.path) ||
+        !sameProjectPath(mount.commonDirectory, grant.mount.commonDirectory) ||
+        !sameRepositoryIdentity(mount.repositoryIdentity, grant.mount.repositoryIdentity)) {
+      throw new Error('本机项目身份或授权已变化');
+    }
+    return grant;
+  }
+
+  flush(): Promise<void> {
+    const scope = this.scope();
+    const job = this.pending.then(async () => {
+      if (!scope?.link?.current() || this.scope()?.key !== scope.key) return;
+      await this.publish(scope, scope.link);
+    });
+    this.pending = job.catch(() => {});
+    return job;
+  }
+
+  waitForPending(): Promise<void> { return this.pending; }
+
+  private async publish(scope: ConfigurationScope, link: HubLink): Promise<void> {
+    const { key, connection } = scope;
+    const device = this.state.device(key);
+    if (!device) return;
+    if (device.reportDeviceConfig) {
+      const config = { ...device.config, agents: this.agents() };
+      for (let retry = 0; ; retry++) {
+        const snapshot = await connection.snapshot(link);
+        const row = snapshot.entities.device?.find(row => row.id === device.deviceId);
+        if (!row || row.revoked) throw new Error('当前设备不可上报');
+        if (row.acceptingTasks === config.acceptingTasks && row.maxConcurrency === config.maxConcurrency &&
+            JSON.stringify(row.agents) === JSON.stringify(config.agents)) break;
+        try {
+          await connection.command({ protocol: 2, requestId: randomUUID(), action: 'device.update',
+            payload: { config, expectedRevision: row.revision } }, link);
+          break;
+        } catch (error) {
+          if (!(error instanceof HubHttpError) || error.status !== 409 || retry >= 2 || !link.current()) throw error;
+        }
+      }
+    }
+    for (const grant of Object.values(device.projects ?? {})) {
+      if (!grant.pendingReport || !link.current()) continue;
+      await connection.command({
+        protocol: 2, requestId: grant.pendingReport, action: 'binding.report',
+        payload: {
+          schemaVersion: 1, projectId: grant.projectId, deviceId: device.deviceId,
+          bindingRevision: grant.revision, state: grant.authorized ? 'ready' : 'unbound',
+          allowRemotePush: grant.allowRemotePush, ...(!grant.authorized ? { reasonCode: 'REVOKED' } : {}),
+        },
+      }, link);
+      await this.state.updateDevice(key, current => {
+        const latest = current!.projects?.[grant.projectId];
+        if (latest && latest.pendingReport === grant.pendingReport) delete latest.pendingReport;
+        return current!;
+      });
+    }
+  }
+
+  private requireScope(): ConfigurationScope {
+    const scope = this.scope();
+    if (!scope) throw new Error('未选择协作设备');
+    return scope;
+  }
+
+  private assertScope(key: string): void {
+    if (this.scope()?.key !== key) throw new Error('协作身份已改变');
+  }
+
+  private project(scope: ConfigurationScope, projectId: string): HubEntity {
+    const project = scope.snapshot?.entities.project?.find(row => row.id === projectId);
+    if (!project) throw new Error('未找到共享项目');
+    return project;
+  }
+
+  private nextRevision(projectId: string, deviceId: string, current = 0): number {
+    const hub = this.scope()?.snapshot?.entities.binding?.find(binding =>
+      binding.projectId === projectId && binding.deviceId === deviceId);
+    return Math.max(current, typeof hub?.bindingRevision === 'number' ? hub.bindingRevision : 0) + 1;
+  }
+}
