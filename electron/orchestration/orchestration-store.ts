@@ -2,8 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, renameSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { AtomicSnapshotWriter } from '../persistence/atomic-snapshot-writer.js';
-import { backUpLegacyDispatchLocations } from './dispatch-location-migration.js';
-import type { OrchestrationDispatchLocationFields } from './dispatch-location-types.js';
+import { backUpLegacyDispatchLocations, migrateDispatchLocation } from './dispatch-location-migration.js';
+import { remoteDispatchHandle, type OrchestrationDispatchLocationFields } from './dispatch-location-types.js';
 import { cloneTaskContext, listWorkerBriefFiles, mergeTaskContext, normalizeTaskContext, removeWorkerBriefFile } from './worker-brief-context.js';
 import {
   ACTIVE_DISPATCH_STATUSES,
@@ -148,6 +148,7 @@ export class OrchestrationStore {
   private readonly resolveFile: (() => string) | undefined;
   private briefsDirOverride: string | null = null;
   private readonly writer: AtomicSnapshotWriter | null;
+  private pendingLocationBackup: { filePath: string; raw: string } | null = null;
   private readonly maxMessagesPerRun: number;
   private readonly maxMessages: number;
   private readonly maxDeliveries: number;
@@ -324,7 +325,14 @@ export class OrchestrationStore {
         console.warn(`[orchestration] failed to parse ${candidate}:`, error);
         continue;
       }
-      const migrated = backUpLegacyDispatchLocations(filePath, raw, parsed.dispatches);
+      let migrated = false;
+      if (Array.isArray(parsed.dispatches)) {
+        parsed.dispatches = parsed.dispatches.map((dispatch) => {
+          const normalized = migrateDispatchLocation(dispatch);
+          if (normalized !== dispatch) migrated = true;
+          return normalized;
+        });
+      }
       try {
         this.hydrate(parsed);
       } catch (error) {
@@ -332,6 +340,7 @@ export class OrchestrationStore {
         continue;
       }
       const recovered = candidate !== filePath;
+      this.pendingLocationBackup = migrated ? { filePath, raw } : null;
       this.writer?.primeCommittedContent(recovered ? null : raw);
       if (recovered) {
         this.lastLoadRecovery = `Primary snapshot unreadable; recovered from ${candidate}`;
@@ -412,7 +421,6 @@ export class OrchestrationStore {
                   : 'starting';
         this.dispatches.set(dispatch.id, {
           ...dispatch,
-          executionLocation: dispatch.executionLocation ?? 'local',
           creatorDispatchId: dispatch.creatorDispatchId ?? null,
           parentPaneId: dispatch.parentPaneId ?? null,
           worktreePath: dispatch.worktreePath ?? null,
@@ -759,7 +767,22 @@ export class OrchestrationStore {
   }
 
   private persist(): void {
-    this.writer?.write(() => JSON.stringify(this.exportPersistedState()));
+    if (this.backUpPendingDispatchLocations()) {
+      this.writer?.write(() => JSON.stringify(this.exportPersistedState()));
+    }
+  }
+
+  private backUpPendingDispatchLocations(): boolean {
+    const pending = this.pendingLocationBackup;
+    if (!pending) return true;
+    try {
+      backUpLegacyDispatchLocations(pending.filePath, pending.raw);
+      this.pendingLocationBackup = null;
+      return true;
+    } catch (error) {
+      console.warn('[orchestration] failed to back up dispatch locations before saving:', error);
+      return false;
+    }
   }
 
   listDeferredDispatchPrompts() {
@@ -792,7 +815,9 @@ export class OrchestrationStore {
   }
 
   flushSync(): void {
-    this.writer?.writeSync(() => JSON.stringify(this.exportPersistedState()));
+    if (this.backUpPendingDispatchLocations()) {
+      this.writer?.writeSync(() => JSON.stringify(this.exportPersistedState()));
+    }
   }
 
   async waitForPendingWrite(): Promise<void> {
@@ -1456,19 +1481,23 @@ export class OrchestrationStore {
       );
     }
 
-    const activeForAssignee = this.getActiveDispatchForIdentity(
-      input.assigneeHandle,
-      input.assigneePaneId
-    );
+    const executionLocation = input.executionLocation ?? 'local';
+    const remote = executionLocation === 'remote';
+    let assigneeHandle = input.assigneeHandle;
+    if (remote) {
+      if (!input.targetDeviceId || !input.requestId) {
+        throw new OrchestrationError('operation_rejected', 'Remote dispatch requires a target device and request ID.');
+      }
+      assigneeHandle = remoteDispatchHandle(input.targetDeviceId, input.requestId);
+    }
+    const activeForAssignee = this.getActiveDispatchForIdentity(assigneeHandle, remote ? null : input.assigneePaneId);
     if (activeForAssignee) {
       throw new OrchestrationError(
         'worker_busy',
-        `Worker ${input.assigneeHandle} already holds active dispatch ${activeForAssignee.id}.`,
-        { activeDispatchId: activeForAssignee.id, assigneeHandle: input.assigneeHandle }
+        `Worker ${assigneeHandle} already holds active dispatch ${activeForAssignee.id}.`,
+        { activeDispatchId: activeForAssignee.id, assigneeHandle }
       );
     }
-    const executionLocation = input.executionLocation ?? 'local';
-    const remote = executionLocation === 'remote';
     if (!remote) this.assertDispatchCapacity();
 
     const now = this.now();
@@ -1500,7 +1529,7 @@ export class OrchestrationStore {
       creatorDispatchId: cleanCreatorDispatchId,
       parentPaneId: input.parentPaneId ?? null,
       depth,
-      assigneeHandle: input.assigneeHandle,
+      assigneeHandle,
       executionLocation,
       ...(remote ? {
         targetDeviceId: input.targetDeviceId,
@@ -1509,6 +1538,7 @@ export class OrchestrationStore {
         attemptId: input.attemptId,
         remoteDispatchId: input.remoteDispatchId,
         remoteState: input.remoteState,
+        remoteSyncStale: input.remoteSyncStale,
       } : {}),
       ...(!remote && input.providerSessionId ? {
         executionMode: 'codex-app-server' as const,

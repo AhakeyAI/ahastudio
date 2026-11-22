@@ -1,7 +1,6 @@
 export type OrchestrationRemoteDispatchState =
   | 'offered'
   | 'running'
-  | 'pending_sync'
   | 'stop_pending'
   | 'stopped'
   | 'awaiting_pull'
@@ -16,4 +15,9 @@ export interface OrchestrationDispatchLocationFields {
   attemptId?: string;
   remoteDispatchId?: string;
   remoteState?: OrchestrationRemoteDispatchState;
+  remoteSyncStale?: boolean;
+}
+
+export function remoteDispatchHandle(targetDeviceId: string, requestId: string): string {
+  return `remote:${targetDeviceId}/${requestId}`;
 }

@@ -19,7 +19,7 @@ function createDispatch(store, runId, assigneeHandle, fields = {}) {
   return store.createDispatchContext({ taskId: task.id, assigneeHandle, ...fields });
 }
 
-test('loading a legacy snapshot backs it up before persisting local defaults', async (t) => {
+test('legacy dispatches load when backup fails and the next save retries the backup', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'aha-dispatch-location-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const file = join(dir, 'orchestration-state.json');
@@ -34,27 +34,33 @@ test('loading a legacy snapshot backs it up before persisting local defaults', a
     hubTaskId: 'hub-task',
     attemptId: 'current-attempt',
     remoteDispatchId: 'device-b-dispatch',
-    remoteState: 'pending_sync',
+    remoteState: 'running',
+    remoteSyncStale: true,
   };
   const remote = createDispatch(seed, run.id, 'remote:device-b/codex', {
     ...remoteFields, startObservation: 'permission',
+  });
+  const oldRemote = createDispatch(seed, run.id, 'remote:device-b/codex', {
+    ...remoteFields, requestId: 'older-request', remoteSyncStale: undefined, startObservation: 'permission',
   });
   await seed.waitForPendingWrite();
   seed.close();
   const legacy = JSON.parse(readFileSync(file, 'utf8'));
   delete legacy.dispatches.find((d) => d.id === local.id).executionLocation;
+  const oldRecord = legacy.dispatches.find((d) => d.id === oldRemote.id);
+  oldRecord.remoteState = 'pending_sync';
+  oldRecord.assigneeHandle = 'remote:device-b/codex';
   const raw = JSON.stringify(legacy, null, 2);
   writeFileSync(file, raw);
 
   // A blocked backup destination must leave the original snapshot intact.
   mkdirSync(migrationBackup);
   writeFileSync(join(migrationBackup, 'block-rename'), '');
-  assert.throws(() => new OrchestrationStore({ resolveFile: () => file }).load());
-  assert.equal(readFileSync(file, 'utf8'), raw);
-  rmSync(migrationBackup, { recursive: true });
-
+  const warn = t.mock.method(console, 'warn', () => {});
   const store = new OrchestrationStore({ resolveFile: () => file });
   store.load();
+  assert.match(warn.mock.calls[0].arguments[0], /failed to back up dispatch locations/);
+  assert.equal(readFileSync(file, 'utf8'), raw);
   const loadedLocal = store.getDispatchContext(local.id);
   assert.equal(loadedLocal.executionLocation, 'local');
   assert.equal(loadedLocal.executionMode, 'codex-app-server');
@@ -63,13 +69,35 @@ test('loading a legacy snapshot backs it up before persisting local defaults', a
   for (const [field, value] of Object.entries(remoteFields)) {
     assert.equal(loadedRemote[field], value);
   }
+  const migratedRemote = store.getDispatchContext(oldRemote.id);
+  assert.equal(migratedRemote.assigneeHandle, 'remote:device-b/older-request');
+  assert.equal(migratedRemote.remoteState, undefined);
+  assert.equal(migratedRemote.remoteSyncStale, true);
   assert.equal(loadedRemote.status, 'dispatched');
   assert.equal(store.getRun(run.id).status, 'active');
+
+  rmSync(migrationBackup, { recursive: true });
+  const newTask = store.createTask({ runId: run.id, spec: 'Save after the backup can be written' });
+  await store.waitForPendingWrite();
+  assert.equal(readFileSync(migrationBackup, 'utf8'), raw);
   const migrated = JSON.parse(readFileSync(file, 'utf8'));
   assert.equal(migrated.dispatches.find((d) => d.id === local.id).executionLocation, 'local');
+  assert.equal(migrated.tasks.some((task) => task.id === newTask.id), true);
   store.load();
   store.close();
   assert.equal(readFileSync(migrationBackup, 'utf8'), raw);
+});
+
+test('two remote dispatches for the same device and Agent have independent active handles', () => {
+  const store = new OrchestrationStore();
+  const run = createRun(store);
+  const target = { executionLocation: 'remote', targetDeviceId: 'device-b', cliId: 'codex' };
+  const first = createDispatch(store, run.id, 'remote:device-b/codex', { ...target, requestId: 'first' });
+  const second = createDispatch(store, run.id, 'remote:device-b/codex', { ...target, requestId: 'second' });
+  assert.equal(first.assigneeHandle, 'remote:device-b/first');
+  assert.equal(second.assigneeHandle, 'remote:device-b/second');
+  assert.equal(store.getDispatchContext(first.id).status, 'dispatched');
+  assert.equal(store.getDispatchContext(second.id).status, 'dispatched');
 });
 
 test('remote proxies skip local exit, timeout, turn-stop and transcript handling', async (t) => {
@@ -92,15 +120,17 @@ test('remote proxies skip local exit, timeout, turn-stop and transcript handling
   });
   t.after(() => service.dispose());
   const run = createRun(store);
-  const pane = 'remote:device-b/codex';
+  const pane = 'remote:device-b/pending-request';
   agentStatusStore.registerPane(pane, { agentId: 'codex' });
   const pending = createDispatch(store, run.id, pane, {
     executionLocation: 'remote', remoteState: 'offered', cliId: 'codex',
+    targetDeviceId: 'device-b', requestId: 'pending-request',
     assigneePaneId: pane, ownsPane: true, providerSessionId: 'local-thread',
     promptSentAt: new Date(now).toISOString(),
   });
   const running = createDispatch(store, run.id, 'remote:device-b/claude', {
     executionLocation: 'remote', remoteState: 'running', startObservation: 'observed',
+    targetDeviceId: 'device-b', requestId: 'running-request',
   });
   assert.equal(pending.assigneePaneId, null);
   assert.equal(pending.ownsPane, false);
@@ -139,7 +169,8 @@ test('remote proxies bypass the eight-worker limit but count in watchdog and run
     createDispatch(store, localRun.id, `local-${i}`));
   assert.equal(store.getRemainingDispatchCapacity(), 0);
   const remote = createDispatch(store, remoteRun.id, 'remote:device-b/codex', {
-    executionLocation: 'remote', remoteState: 'pending_sync', startObservation: 'permission',
+    executionLocation: 'remote', remoteState: 'running', remoteSyncStale: true, startObservation: 'permission',
+    targetDeviceId: 'device-b', requestId: 'approved-request',
   });
   const ready = store.createTask({ runId: remoteRun.id, spec: 'Local work' });
   assert.throws(
