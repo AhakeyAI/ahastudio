@@ -3,7 +3,6 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
 import { fixtureAvailable, startDevice, startHub, until } from './fixtures/collaboration-harness.mjs';
 
@@ -97,8 +96,15 @@ test('offline results survive App restart, Hub replay resumes from disk and fail
   await until(() => a.call('getStatus'), state => !state.connected);
   const recordedCursor = (await disk(aPath)).snapshot.cursor;
   const createPosts = await a.call('posts', 'dispatch.create');
-  await assert.rejects(send(a, 'dispatch.create', payload), /短时重试未获确认/);
-  assert.equal((await disk(aPath)).outbox?.length ?? 0, 0);
+  const timedOutRequest = randomUUID();
+  assert.deepEqual(await send(a, 'dispatch.create', payload, timedOutRequest),
+    { status: 'pending-check', requestId: timedOutRequest });
+  const pending = (await disk(aPath)).outbox;
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0].command.action, 'dispatch.cancel');
+  assert.equal(pending[0].command.payload.requestId, timedOutRequest);
+  assert.equal(await a.call('posts', 'dispatch.create'), createPosts);
+  await a.close();
   await b.call('blockRequests', true);
   await until(() => b.call('getStatus'), state => !state.connected);
   const eventId = randomUUID();
@@ -115,15 +121,38 @@ test('offline results survive App restart, Hub replay resumes from disk and fail
   await until(() => disk(bPath), state => state.outbox.length === 0);
   assert.equal(await bRestarted.call('posts', 'task.event'), 1);
   await hub.restart();
-  await a.call('blockRequests', false);
-  await ready(a);
-  const projected = await currentTask(a, task.id, 'snapshot-ready');
+  const aRestarted = await startDevice(t, aPath);
+  await aRestarted.call('connect', hub.account);
+  await ready(aRestarted);
+  const projected = await currentTask(aRestarted, task.id, 'snapshot-ready');
   assert.equal(projected.snapshots.length, 1);
-  const snapshot = await a.call('getSnapshot');
+  const snapshot = await aRestarted.call('getSnapshot');
   assert.equal(snapshot.entities.task.filter(row => row.id === task.id).length, 1);
   assert.equal(snapshot.entities.message.filter(row => row.taskId === task.id && row.text.includes('成果可获取')).length, 1);
-  const reads = await a.call('eventCursors');
+  const reads = await aRestarted.call('eventCursors');
   assert.ok(reads.includes(recordedCursor));
-  await delay(850);
-  assert.equal(await a.call('posts', 'dispatch.create'), createPosts);
+  await until(() => aRestarted.call('getDispatchCancellation', timedOutRequest), item => item?.status === 'cancelled');
+  assert.equal((await disk(aPath)).outbox.length, 0);
+  assert.equal(await aRestarted.call('posts', 'dispatch.create'), 0);
+  await assert.rejects(send(aRestarted, 'dispatch.create', payload, timedOutRequest), { code: 'REQUEST_CANCELLED' });
+});
+
+test('a committed offer with delayed response is cancelled before A reports failure', {
+  skip: !fixtureAvailable, timeout: 65_000,
+}, async t => {
+  const { a, b, payload, aPath } = await setup(t);
+  const requestId = randomUUID();
+  await a.call('delayDispatch', true);
+  const outcome = assert.rejects(send(a, 'dispatch.create', payload, requestId), { code: 'REQUEST_CANCELLED' });
+  const offer = await until(async () =>
+    (await b.call('getSnapshot'))?.entities.task.find(task => task.requestId === requestId), task => task?.status === 'offered');
+  assert.equal(offer.stopRequested, false);
+  await outcome;
+  await assert.rejects(send(b, 'task.receipt', {
+    taskId: offer.id, attemptId: offer.attemptId, bindingRevision: 1,
+  }), { code: 'TASK_STOP_REQUESTED' });
+  const disposition = (await disk(aPath)).dispatchCancellations[requestId];
+  assert.equal(disposition.task.id, offer.id);
+  assert.equal(disposition.task.stopRequested, true);
+  assert.equal(await a.call('posts', 'dispatch.create'), 1);
 });

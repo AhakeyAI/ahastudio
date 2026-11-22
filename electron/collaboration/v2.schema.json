@@ -874,6 +874,18 @@
         }
       ]
     },
+    "dispatchCancel": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "requestId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        }
+      },
+      "required": ["requestId"]
+    },
     "dispatchCreate": {
       "type": "object",
       "additionalProperties": false,
@@ -1227,6 +1239,17 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "deliveredFollowupIds": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 100,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 160
+          }
+        },
         "snapshotOid": {
           "$ref": "#/$defs/dispatchSnapshot/properties/snapshotOid"
         },
@@ -5036,6 +5059,17 @@
         "action",
         "payload"
       ]
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "protocol": { "const": 2 },
+        "requestId": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "action": { "const": "dispatch.cancel" },
+        "payload": { "$ref": "#/$defs/dispatchCancel" }
+      },
+      "required": ["protocol", "requestId", "action", "payload"]
     },
     {
       "type": "object",

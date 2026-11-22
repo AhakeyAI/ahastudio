@@ -2,6 +2,7 @@ const { app } = require('electron');
 const { createInterface } = require('node:readline');
 const { createConnection } = require('node:net');
 const { once } = require('node:events');
+const { setTimeout: delay } = require('node:timers/promises');
 
 async function main() {
   app.setPath('userData', process.argv[2]);
@@ -9,6 +10,7 @@ async function main() {
   const { CollaborationService } = await import('../../dist-electron/collaboration/service.js');
   const credentials = await import('../../dist-electron/collaboration/device-credential.js');
   let dropAction;
+  let delayDispatch = false;
   let holdSnapshot;
   let snapshotHeld = false;
   let releaseSnapshot;
@@ -24,6 +26,11 @@ async function main() {
       if (action && url.endsWith('/commands')) posts.set(action, (posts.get(action) ?? 0) + 1);
       if (url.includes('/events?after=')) eventCursors.push(Number(new URL(url).searchParams.get('after')));
       const response = await fetch(url, init);
+      if (delayDispatch && action === 'dispatch.create') {
+        await response.body?.cancel();
+        await delay(20_000, undefined, { signal: init.signal });
+        throw new Error('Fixture delayed dispatch response');
+      }
       if (holdSnapshot && (url.endsWith('/snapshot') || url.includes('/events?after=')) && response.ok) {
         const wait = holdSnapshot;
         holdSnapshot = undefined;
@@ -49,6 +56,7 @@ async function main() {
     try {
       let value;
       if (method === 'dropResponse') dropAction = args[0];
+      else if (method === 'delayDispatch') delayDispatch = args[0];
       else if (method === 'eventCursors') value = eventCursors;
       else if (method === 'blockRequests') {
         blocked = args[0];

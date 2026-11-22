@@ -1,11 +1,11 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { hostname } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { HubConnection, HubHttpError, hubRequest, normalizeHubUrl, type HubLink } from './connection.js';
 import { encryptDeviceCredential, decryptDeviceCredential } from './device-credential.js';
 import { assertHubCommand, assertHubSnapshot, commandContent, type HubCommand, type HubEntity, type HubSnapshot } from './protocol.js';
-import { CollaborationState, type DeviceConfig } from './state.js';
+import { CollaborationState, type DeviceConfig, type DispatchCancellation } from './state.js';
 import { CollaborationConfiguration } from './configuration.js';
 
 export interface CollaborationAccount {
@@ -22,12 +22,18 @@ export interface CollaborationStatus {
 
 export type CollaborationSendResult =
   | { status: 'sent'; value: HubEntity }
-  | { status: 'queued' };
+  | { status: 'queued' }
+  | { status: 'cancelled' | 'pending-check'; requestId: string };
+
+function cancelCommand(requestId: string): HubCommand {
+  const key = createHash('sha256').update(requestId).digest('hex');
+  return { protocol: 2, action: 'dispatch.cancel', requestId: 'c:' + key, payload: { requestId } };
+}
 
 class SnapshotRequired extends Error {}
 
 function isDurableCommand(command: HubCommand): boolean {
-  return command.action === 'task.receipt' || command.action === 'task.event' ||
+  return command.action === 'dispatch.cancel' || command.action === 'task.receipt' || command.action === 'task.event' ||
     command.action === 'task.control' && ['stop', 'release'].includes(String(command.payload.operation));
 }
 
@@ -98,6 +104,17 @@ export class CollaborationService {
     return structuredClone(this.projected);
   }
 
+  getDispatchCancellation(requestId: string): DispatchCancellation | { requestId: string; status: 'pending' } | undefined {
+    const device = this.key && this.state.device(this.key);
+    if (!device) return undefined;
+    const confirmed = Object.hasOwn(device.dispatchCancellations ?? {}, requestId) && device.dispatchCancellations![requestId];
+    if (confirmed) return confirmed;
+    if (device.outbox?.some(item => item.command.action === 'dispatch.cancel' && item.command.payload.requestId === requestId)) {
+      return { status: 'pending', requestId };
+    }
+    return undefined;
+  }
+
   send(action: string, payload: Record<string, unknown>, requestId: string = randomUUID()): Promise<CollaborationSendResult> {
     const key = this.key;
     if (!key || !this.connection || this.closed) return Promise.reject(new Error('未选择协作设备'));
@@ -117,7 +134,7 @@ export class CollaborationService {
     } catch (error) { return Promise.reject(error); }
   }
 
-  async lookupReceipt(command: HubCommand): Promise<HubEntity | undefined> {
+  async lookupReceipt(command: HubCommand): Promise<HubEntity | DispatchCancellation | undefined> {
     assertHubCommand(command);
     const connection = this.connection;
     const link = connection?.connectedLink;
@@ -309,8 +326,14 @@ export class CollaborationService {
   }
 
   private async enqueue(key: string, command: HubCommand): Promise<CollaborationSendResult> {
-    await this.state.updateDevice(key, device => {
-      if (key !== this.key || this.closed) throw new Error('协作身份已改变');
+    await this.persistCommand(key, command);
+    try { return await this.deliver(key, command); }
+    finally { this.scheduleOutbox(); }
+  }
+
+  private persistCommand(key: string, command: HubCommand): Promise<void> {
+    return this.state.updateDevice(key, device => {
+      if (command.action !== 'dispatch.cancel' && (key !== this.key || this.closed)) throw new Error('协作身份已改变');
       const outbox = device!.outbox ??= [];
       const existing = outbox.find(item => item.command.requestId === command.requestId);
       if (existing && commandContent(command) !== commandContent(existing.command)) {
@@ -319,8 +342,6 @@ export class CollaborationService {
       if (!existing) outbox.push({ command, attempted: false });
       return device!;
     });
-    try { return await this.deliver(key, command); }
-    finally { this.scheduleOutbox(); }
   }
 
   private async deliver(key: string, command: HubCommand): Promise<CollaborationSendResult> {
@@ -330,7 +351,8 @@ export class CollaborationService {
     const pending = this.state.device(key)?.outbox?.find(item => item.command.requestId === command.requestId);
     if (!pending) return { status: 'queued' };
     try {
-      let value = pending.attempted ? await this.readReceipt(connection, link, command) : undefined;
+      const cancelTimeout = command.action === 'dispatch.cancel' ? AbortSignal.timeout(2_500) : undefined;
+      let value = pending.attempted ? await this.readReceipt(connection, link, command, cancelTimeout) : undefined;
       if (!value) {
         if (!pending.attempted) {
           await this.state.updateDevice(key, device => {
@@ -339,12 +361,22 @@ export class CollaborationService {
             return device!;
           });
         }
-        value = entity((await connection.command(command, link) as { value?: unknown })?.value);
+        const result = await connection.command(command, link, cancelTimeout) as { value?: unknown };
+        value = this.commandResult(command, result?.value);
+      }
+      if (command.action === 'dispatch.cancel') {
+        const result = value as DispatchCancellation;
+        await this.state.updateDevice(key, device => ({
+          ...device!, outbox: device!.outbox?.filter(item => item.command.requestId !== command.requestId),
+          dispatchCancellations: { ...device!.dispatchCancellations, [result.requestId]: result },
+        }));
+        return result.status === 'received' ? { status: 'sent', value: result.task } :
+          { status: 'cancelled', requestId: result.requestId };
       }
       await this.removeFromOutbox(key, command.requestId);
-      return { status: 'sent', value };
+      return { status: 'sent', value: value as HubEntity };
     } catch (error) {
-      if (!isPermanent(error)) return { status: 'queued' };
+      if (command.action === 'dispatch.cancel' || !isPermanent(error)) return { status: 'queued' };
       await this.removeFromOutbox(key, command.requestId);
       throw error;
     }
@@ -358,7 +390,22 @@ export class CollaborationService {
       throw new Error('无效的 Hub 回执');
     }
     if (!proof.found) return undefined;
-    const result = entity(proof.value);
+    return this.commandResult(command, proof.value);
+  }
+
+  private commandResult(command: HubCommand, value: unknown): HubEntity | DispatchCancellation {
+    if (command.action === 'dispatch.cancel') {
+      const proof = value as Partial<DispatchCancellation> | null;
+      if (!proof || proof.requestId !== command.payload.requestId ||
+          (proof.status !== 'cancelled' && proof.status !== 'received')) throw new Error('无效的派发作废回执');
+      if (proof.task !== undefined || proof.status === 'received') {
+        const task = entity(proof.task);
+        if (task.requestId !== proof.requestId || task.sourceDeviceId !== this.status.deviceId ||
+            (proof.status === 'cancelled' && task.stopRequested !== true)) throw new Error('派发作废回执与原任务不符');
+      }
+      return proof as DispatchCancellation;
+    }
+    const result = entity(value);
     if (command.action === 'dispatch.create' &&
         (result.requestId !== command.requestId || result.targetDeviceId !== command.payload.targetDeviceId ||
          result.projectId !== command.payload.projectId || result.sourceDeviceId !== this.status.deviceId)) {
@@ -373,27 +420,39 @@ export class CollaborationService {
   }
 
   private async sendDispatch(key: string, command: HubCommand): Promise<CollaborationSendResult> {
-    const signal = AbortSignal.timeout(3_500);
+    const prior = this.getDispatchCancellation(command.requestId);
+    if (prior?.status === 'cancelled') throw new HubHttpError(409, 'REQUEST_CANCELLED');
+    if (prior?.status === 'pending') return { status: 'pending-check', requestId: command.requestId };
+    const signal = AbortSignal.timeout(15_000);
     let attempted = false;
     while (!signal.aborted && key === this.key && !this.closed) {
       const connection = this.connection;
       const link = connection?.connectedLink;
       if (connection && link) {
+        const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(2_500)]);
         try {
           if (attempted) {
-            const value = await this.readReceipt(connection, link, command, signal);
-            if (value) return { status: 'sent', value };
+            const value = await this.readReceipt(connection, link, command, requestSignal);
+            if (value) return { status: 'sent', value: value as HubEntity };
           }
           attempted = true;
-          const result = await connection.command(command, link, signal) as { value?: unknown };
-          return { status: 'sent', value: entity(result?.value) };
+          const result = await connection.command(command, link, requestSignal) as { value?: unknown };
+          return { status: 'sent', value: this.commandResult(command, result?.value) as HubEntity };
         } catch (error) {
           if (isPermanent(error)) throw error;
         }
       }
       await delay(250, undefined, { signal }).catch(() => {});
     }
-    throw new Error('派发短时重试未获确认，请核对后重新确认');
+    const cancel = cancelCommand(command.requestId);
+    if (key !== this.key || this.closed) {
+      // Keep the original account's cancellation even when sign-out or exit ended the dispatch.
+      await this.persistCommand(key, cancel);
+      return { status: 'pending-check', requestId: command.requestId };
+    }
+    const result = await this.coalesce(key, cancel, () => this.enqueue(key, cancel));
+    if (result.status === 'cancelled') throw new HubHttpError(409, 'REQUEST_CANCELLED');
+    return result.status === 'sent' ? result : { status: 'pending-check', requestId: command.requestId };
   }
 
   private removeFromOutbox(key: string, requestId: string): Promise<void> {

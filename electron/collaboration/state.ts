@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { AtomicSnapshotWriter } from '../persistence/atomic-snapshot-writer.js';
 import type { DeviceCredentialMetadata } from './device-credential.js';
-import type { HubCommand, HubSnapshot } from './protocol.js';
+import type { HubCommand, HubEntity, HubSnapshot } from './protocol.js';
 import type { ProjectMount } from './local-project-access.js';
 
 export interface DeviceConfig {
@@ -19,9 +19,14 @@ export interface LocalDevice {
   credential?: { cipher: string; metadata: DeviceCredentialMetadata };
   snapshot?: HubSnapshot;
   outbox?: { command: HubCommand; attempted: boolean }[];
+  dispatchCancellations?: Record<string, DispatchCancellation>;
   reportDeviceConfig?: boolean;
   projects?: Record<string, ProjectAuthorization>;
 }
+
+export type DispatchCancellation =
+  | { requestId: string; status: 'cancelled'; task?: HubEntity }
+  | { requestId: string; status: 'received'; task: HubEntity };
 
 export interface ProjectAuthorization {
   projectId: string;
