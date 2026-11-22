@@ -48,5 +48,15 @@ export function assertHubSnapshot(value: unknown): asserts value is HubSnapshot 
 }
 
 export function assertHubEvent(value: unknown): asserts value is HubEvent {
-  if (!eventValidator(value)) throw new Error('无效的 Hub 事件');
+  if (!eventValidator(value) || value.value.id !== value.id || value.value.revision !== value.revision) {
+    throw new Error('无效的 Hub 事件');
+  }
+}
+
+export function commandContent(command: HubCommand): string {
+  // Hub sorts object keys and preserves array order when hashing a command.
+  return JSON.stringify(command, (_key, value: unknown) => {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+    return Object.fromEntries(Object.entries(value).sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0));
+  });
 }

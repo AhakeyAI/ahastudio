@@ -12,14 +12,18 @@ async function main() {
   let holdSnapshot;
   let snapshotHeld = false;
   let releaseSnapshot;
+  let blocked = false;
   const posts = new Map();
+  const eventCursors = [];
   const service = new CollaborationService({
     userData: app.getPath('userData'), allowLoopback: true,
     async fetch(url, init) {
+      if (blocked) throw new Error('Fixture network unavailable');
       const action = init?.body && JSON.parse(init.body).action;
       if (action && url.endsWith('/commands')) posts.set(action, (posts.get(action) ?? 0) + 1);
+      if (url.includes('/events?after=')) eventCursors.push(Number(new URL(url).searchParams.get('after')));
       const response = await fetch(url, init);
-      if (holdSnapshot && url.endsWith('/snapshot') && response.ok) {
+      if (holdSnapshot && (url.endsWith('/snapshot') || url.includes('/events?after=')) && response.ok) {
         const wait = holdSnapshot;
         holdSnapshot = undefined;
         const body = await response.text();
@@ -44,6 +48,11 @@ async function main() {
     try {
       let value;
       if (method === 'dropResponse') dropAction = args[0];
+      else if (method === 'eventCursors') value = eventCursors;
+      else if (method === 'blockRequests') {
+        blocked = args[0];
+        if (blocked) service.connection?.socket?.terminate();
+      }
       else if (method === 'holdSnapshot') holdSnapshot = new Promise(resolve => { releaseSnapshot = resolve; });
       else if (method === 'snapshotHeld') value = snapshotHeld;
       else if (method === 'releaseSnapshot') releaseSnapshot?.();

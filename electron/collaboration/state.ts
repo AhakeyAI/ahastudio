@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { AtomicSnapshotWriter } from '../persistence/atomic-snapshot-writer.js';
 import type { DeviceCredentialMetadata } from './device-credential.js';
+import type { HubCommand, HubSnapshot } from './protocol.js';
 
 export interface DeviceConfig {
   name: string;
@@ -15,6 +16,8 @@ export interface LocalDevice {
   config: DeviceConfig;
   registrationRequestId: string;
   credential?: { cipher: string; metadata: DeviceCredentialMetadata };
+  snapshot?: HubSnapshot;
+  outbox?: { command: HubCommand; attempted: boolean }[];
 }
 
 interface LocalState {

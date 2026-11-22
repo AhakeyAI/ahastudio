@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { hostname } from 'node:os';
 import { join } from 'node:path';
-import { HubConnection, hubRequest, normalizeHubUrl, type HubLink } from './connection.js';
+import { setTimeout as delay } from 'node:timers/promises';
+import { HubConnection, HubHttpError, hubRequest, normalizeHubUrl, type HubLink } from './connection.js';
 import { encryptDeviceCredential, decryptDeviceCredential } from './device-credential.js';
-import { assertHubCommand, type HubCommand, type HubEntity, type HubSnapshot } from './protocol.js';
+import { assertHubCommand, assertHubSnapshot, commandContent, type HubCommand, type HubEntity, type HubSnapshot } from './protocol.js';
 import { CollaborationState, type DeviceConfig } from './state.js';
 
 export interface CollaborationAccount {
@@ -16,6 +17,31 @@ export interface CollaborationStatus {
   deviceId?: string;
   connected: boolean;
   generation?: number;
+}
+
+export type CollaborationSendResult =
+  | { status: 'sent'; value: HubEntity }
+  | { status: 'queued' };
+
+class SnapshotRequired extends Error {}
+
+function isDurableCommand(command: HubCommand): boolean {
+  return command.action === 'task.receipt' || command.action === 'task.event' ||
+    command.action === 'task.control' && ['stop', 'release'].includes(String(command.payload.operation));
+}
+
+function isPermanent(error: unknown): boolean {
+  if (!(error instanceof HubHttpError)) return false;
+  if (error.code === 'ORIGIN_DEVICE_OFFLINE') return false;
+  if (error.code === 'OBSOLETE_ATTEMPT') return true;
+  return error.status >= 400 && error.status < 500 && ![401,408,429].includes(error.status)
+    && !['AUTH_INVALID','CONNECTION_GENERATION_CHANGED'].includes(error.code ?? '');
+}
+
+function entity(value: unknown): HubEntity {
+  const row = value as Partial<HubEntity> | null;
+  if (typeof row?.id !== 'string' || !Number.isSafeInteger(row.revision)) throw new Error('无效的 Hub 命令结果');
+  return row as HubEntity;
 }
 
 interface ServiceOptions {
@@ -45,6 +71,9 @@ export class CollaborationService {
   private status: CollaborationStatus = { connected: false };
   private projected?: HubSnapshot;
   private opening?: AbortController;
+  private retryTimer?: ReturnType<typeof setTimeout>;
+  private draining?: Promise<void>;
+  private readonly inFlight = new Map<string, { content: string; job: Promise<CollaborationSendResult> }>();
   private closed = false;
   private pendingOpen: Promise<void> = Promise.resolve();
 
@@ -61,6 +90,33 @@ export class CollaborationService {
 
   getSnapshot(): HubSnapshot | undefined {
     return structuredClone(this.projected);
+  }
+
+  send(action: string, payload: Record<string, unknown>, requestId: string = randomUUID()): Promise<CollaborationSendResult> {
+    const key = this.key;
+    if (!key || !this.connection || this.closed) return Promise.reject(new Error('未选择协作设备'));
+    const command: HubCommand = { protocol: 2, requestId, action, payload: structuredClone(payload) };
+    try {
+      assertHubCommand(command);
+      return this.coalesce(key, command, () => {
+        if (key !== this.key) throw new Error('协作身份已改变');
+        if (action === 'dispatch.create') return this.sendDispatch(key, command);
+        if (isDurableCommand(command)) return this.enqueue(key, command);
+        const connection = this.connection;
+        if (!connection) throw new Error('Hub 尚未连接');
+        return connection.command(command).then(result => ({
+          status: 'sent', value: entity((result as { value?: unknown })?.value),
+        }));
+      });
+    } catch (error) { return Promise.reject(error); }
+  }
+
+  async lookupReceipt(command: HubCommand): Promise<HubEntity | undefined> {
+    assertHubCommand(command);
+    const connection = this.connection;
+    const link = connection?.connectedLink;
+    if (!connection || !link) throw new Error('Hub 尚未连接');
+    return this.readReceipt(connection, link, command);
   }
 
   async signIn(hubUrl: string, login: string, password: string): Promise<CollaborationStatus> {
@@ -93,6 +149,8 @@ export class CollaborationService {
     this.opening?.abort();
     const connection = this.connection;
     this.connection = undefined;
+    clearTimeout(this.retryTimer);
+    this.retryTimer = undefined;
     connection?.stop();
     this.account = undefined;
     this.key = undefined;
@@ -104,6 +162,8 @@ export class CollaborationService {
     this.closed = true;
     this.disconnect();
     await this.pendingOpen;
+    await Promise.allSettled([...this.inFlight.values()].map(value => value.job));
+    await this.draining;
     await this.state.flush();
   }
 
@@ -152,10 +212,13 @@ export class CollaborationService {
     signal.throwIfAborted();
     const connection: HubConnection = new HubConnection({
       url: account.hubUrl, token, deviceId: device.deviceId, fetch: this.fetcher,
-      onReady: link => this.refresh(connection, link),
-      onChanged: link => this.pull(connection, link),
+      onReady: link => this.synchronize(key, connection, link),
+      onChanged: link => this.synchronize(key, connection, link),
       onStatus: (connected, generation) => {
-        if (connection === this.connection) this.setStatus(connected, generation);
+        if (connection === this.connection) {
+          this.setStatus(connected, generation);
+          if (connected) this.scheduleOutbox();
+        }
       },
     });
     this.account = account;
@@ -165,31 +228,191 @@ export class CollaborationService {
     return this.getStatus();
   }
 
-  private async refresh(connection: HubConnection, link: HubLink): Promise<void> {
-    const snapshot = await connection.snapshot(link);
+  private async synchronize(key: string, connection: HubConnection, link: HubLink): Promise<void> {
+    let snapshot = this.state.device(key)?.snapshot;
+    if (snapshot) assertHubSnapshot(snapshot);
+    if (snapshot) {
+      try {
+        await this.pull(key, connection, link, snapshot);
+        return;
+      } catch (error) {
+        if (!(error instanceof SnapshotRequired) && !(error instanceof HubHttpError && error.status === 410)) throw error;
+      }
+    }
     if (!link.current()) return;
-    this.projected = snapshot;
-    await this.pull(connection, link);
+    await this.refresh(key, connection, link);
   }
 
-  private async pull(connection: HubConnection, link: HubLink): Promise<void> {
-    while (this.projected && link.current()) {
-      const page = await connection.events(link, this.projected.cursor);
+  private async refresh(key: string, connection: HubConnection, link: HubLink): Promise<void> {
+    const snapshot = await connection.snapshot(link);
+    if (!link.current()) return;
+    await this.saveSnapshot(key, link, snapshot, true);
+    await this.pull(key, connection, link, snapshot);
+  }
+
+  private async pull(key: string, connection: HubConnection, link: HubLink, snapshot: HubSnapshot): Promise<void> {
+    while (link.current()) {
+      const page = await connection.events(link, snapshot.cursor);
       if (!link.current()) return;
       for (const event of page.events) {
-        if (event.seq <= this.projected.cursor) continue;
-        if (event.seq !== this.projected.cursor + 1) throw new Error('Hub 事件游标出现缺口');
-        const rows: HubEntity[] = this.projected.entities[event.kind] ??= [];
+        if (event.seq <= snapshot.cursor) continue;
+        if (event.seq !== snapshot.cursor + 1) throw new SnapshotRequired('Hub 事件游标出现缺口');
+        const rows: HubEntity[] = snapshot.entities[event.kind] ??= [];
         const index = rows.findIndex(row => row.id === event.id);
         if (index < 0) rows.push(event.value);
         else {
-          if (rows[index].revision >= event.revision) throw new Error('Hub 记录修订号未递增');
+          if (rows[index].revision >= event.revision) throw new SnapshotRequired('Hub 记录修订号未递增');
           rows[index] = event.value;
         }
-        this.projected.cursor = event.seq;
+        snapshot.cursor = event.seq;
       }
-      if (this.projected.cursor >= page.cursor) return;
-      if (!page.events.length) throw new Error('Hub 补拉返回空页');
+      await this.saveSnapshot(key, link, snapshot);
+      if (snapshot.cursor >= page.cursor) return;
+      if (!page.events.length) throw new SnapshotRequired('Hub 补拉返回空页');
+    }
+  }
+
+  private async saveSnapshot(key: string, link: HubLink, snapshot: HubSnapshot, force = false): Promise<void> {
+    if (!link.current()) return;
+    const saved = this.state.device(key)?.snapshot;
+    if (force || !saved || saved.cursor !== snapshot.cursor) {
+      await this.state.updateDevice(key, current => link.current()
+        ? { ...current!, snapshot: structuredClone(snapshot) } : current!);
+    }
+    if (link.current()) this.projected = structuredClone(snapshot);
+  }
+
+  private coalesce(
+    key: string, command: HubCommand, send: () => Promise<CollaborationSendResult>,
+  ): Promise<CollaborationSendResult> {
+    const identity = JSON.stringify([key, command.requestId]);
+    const content = commandContent(command);
+    const original = this.inFlight.get(identity);
+    if (original) {
+      if (original.content !== content) return Promise.reject(new HubHttpError(409, 'REQUEST_ID_CONTENT_CONFLICT'));
+      return original.job;
+    }
+    const job = Promise.resolve().then(send).finally(() => this.inFlight.delete(identity));
+    this.inFlight.set(identity, { content, job });
+    return job;
+  }
+
+  private async enqueue(key: string, command: HubCommand): Promise<CollaborationSendResult> {
+    await this.state.updateDevice(key, device => {
+      if (key !== this.key || this.closed) throw new Error('协作身份已改变');
+      const outbox = device!.outbox ??= [];
+      const existing = outbox.find(item => item.command.requestId === command.requestId);
+      if (existing && commandContent(command) !== commandContent(existing.command)) {
+        throw new HubHttpError(409, 'REQUEST_ID_CONTENT_CONFLICT');
+      }
+      if (!existing) outbox.push({ command, attempted: false });
+      return device!;
+    });
+    try { return await this.deliver(key, command); }
+    finally { this.scheduleOutbox(); }
+  }
+
+  private async deliver(key: string, command: HubCommand): Promise<CollaborationSendResult> {
+    const connection = this.connection;
+    const link = connection?.connectedLink;
+    if (key !== this.key || !connection || !link) return { status: 'queued' };
+    const pending = this.state.device(key)?.outbox?.find(item => item.command.requestId === command.requestId);
+    if (!pending) return { status: 'queued' };
+    try {
+      let value = pending.attempted ? await this.readReceipt(connection, link, command) : undefined;
+      if (!value) {
+        if (!pending.attempted) {
+          await this.state.updateDevice(key, device => {
+            const entry = device!.outbox!.find(item => item.command.requestId === command.requestId);
+            if (entry) entry.attempted = true;
+            return device!;
+          });
+        }
+        value = entity((await connection.command(command, link) as { value?: unknown })?.value);
+      }
+      await this.removeFromOutbox(key, command.requestId);
+      return { status: 'sent', value };
+    } catch (error) {
+      if (!isPermanent(error)) return { status: 'queued' };
+      await this.removeFromOutbox(key, command.requestId);
+      throw error;
+    }
+  }
+
+  private async readReceipt(connection: HubConnection, link: HubLink, command: HubCommand, signal?: AbortSignal) {
+    const proof = await connection.receipt(link, command, signal) as {
+      protocol?: unknown; requestId?: unknown; found?: unknown; value?: unknown;
+    };
+    if (proof?.protocol !== 2 || proof.requestId !== command.requestId || typeof proof.found !== 'boolean') {
+      throw new Error('无效的 Hub 回执');
+    }
+    if (!proof.found) return undefined;
+    const result = entity(proof.value);
+    if (command.action === 'dispatch.create' &&
+        (result.requestId !== command.requestId || result.targetDeviceId !== command.payload.targetDeviceId ||
+         result.projectId !== command.payload.projectId || result.sourceDeviceId !== this.status.deviceId)) {
+      throw new Error('派发回执与原请求不一致');
+    }
+    if (command.action.startsWith('task.') && command.action !== 'task.create' &&
+        (result.id !== command.payload.taskId ||
+         (isDurableCommand(command) && result.attemptId !== command.payload.attemptId))) {
+      throw new Error('任务回执与原请求不一致');
+    }
+    return result;
+  }
+
+  private async sendDispatch(key: string, command: HubCommand): Promise<CollaborationSendResult> {
+    const signal = AbortSignal.timeout(3_500);
+    let attempted = false;
+    while (!signal.aborted && key === this.key && !this.closed) {
+      const connection = this.connection;
+      const link = connection?.connectedLink;
+      if (connection && link) {
+        try {
+          if (attempted) {
+            const value = await this.readReceipt(connection, link, command, signal);
+            if (value) return { status: 'sent', value };
+          }
+          attempted = true;
+          const result = await connection.command(command, link, signal) as { value?: unknown };
+          return { status: 'sent', value: entity(result?.value) };
+        } catch (error) {
+          if (isPermanent(error)) throw error;
+        }
+      }
+      await delay(250, undefined, { signal }).catch(() => {});
+    }
+    throw new Error('派发短时重试未获确认，请核对后重新确认');
+  }
+
+  private removeFromOutbox(key: string, requestId: string): Promise<void> {
+    return this.state.updateDevice(key, device => ({
+      ...device!, outbox: device!.outbox?.filter(item => item.command.requestId !== requestId),
+    }));
+  }
+
+  private scheduleOutbox(): void {
+    const key = this.key;
+    if (this.retryTimer || this.draining || !key || !this.connection?.connectedLink ||
+        !this.state.device(key)?.outbox?.length) return;
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = undefined;
+      this.draining = this.drainOutbox(key).finally(() => {
+        this.draining = undefined;
+        this.scheduleOutbox();
+      });
+      void this.draining.catch(error => console.warn('[collaboration] outbox flush failed:', error));
+    }, 750);
+    this.retryTimer.unref();
+  }
+
+  private async drainOutbox(key: string): Promise<void> {
+    for (const { command } of this.state.device(key)?.outbox ?? []) {
+      if (key !== this.key || !this.connection?.connectedLink) return;
+      try { await this.coalesce(key, command, () => this.deliver(key, command)); }
+      catch (error) {
+        if (!isPermanent(error)) throw error;
+      }
     }
   }
 

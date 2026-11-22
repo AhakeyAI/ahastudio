@@ -103,10 +103,10 @@ export class HubConnection {
     this.options.onStatus(false);
   }
 
-  command(command: HubCommand, link: HubLink | undefined = this.link): Promise<unknown> {
+  command(command: HubCommand, link: HubLink | undefined = this.link, signal?: AbortSignal): Promise<unknown> {
     assertHubCommand(command);
     if (!link) return Promise.reject(new Error('Hub 尚未连接'));
-    return this.request(link, 'commands', command);
+    return this.request(link, 'commands', command, signal);
   }
 
   async snapshot(link: HubLink) {
@@ -129,15 +129,16 @@ export class HubConnection {
     return { cursor: page.cursor!, events };
   }
 
-  async receipt(link: HubLink, command: HubCommand): Promise<unknown> {
-    return this.request(link, 'task-command-receipts', command);
+  async receipt(link: HubLink, command: HubCommand, signal?: AbortSignal): Promise<unknown> {
+    return this.request(link, 'task-command-receipts', command, signal);
   }
 
-  private async request(link: HubLink, route: string, body?: unknown) {
+  private async request(link: HubLink, route: string, body?: unknown, signal?: AbortSignal) {
     if (!link.current()) throw new Error('Hub 连接代次已变化');
     try {
       const value = await hubRequest(this.options.url, `${API}/${route}`, this.options.fetch, {
-        token: this.options.token, body, generation: link.generation, signal: link.signal,
+        token: this.options.token, body, generation: link.generation,
+        signal: signal ? AbortSignal.any([link.signal, signal]) : link.signal,
       });
       if (!link.current()) throw new Error('Hub 连接代次已变化');
       return value;

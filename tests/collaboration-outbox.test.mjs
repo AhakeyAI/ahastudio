@@ -1,0 +1,129 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import test from 'node:test';
+import { fixtureAvailable, startDevice, startHub, until } from './fixtures/collaboration-harness.mjs';
+
+const ready = device => until(() => device.call('getStatus'), result => result.connected);
+const send = (device, action, payload, id) => id === undefined
+  ? device.call('send', action, payload) : device.call('send', action, payload, id);
+const currentTask = (device, id, status) => until(async () =>
+  (await device.call('getSnapshot'))?.entities.task.find(task => task.id === id),
+task => task?.status === status);
+async function disk(devicePath) {
+  const state = JSON.parse(await readFile(join(devicePath, 'collaboration', 'connection.json'), 'utf8'));
+  return Object.values(state.devices)[0];
+}
+
+async function setup(t) {
+  const root = await mkdtemp(join(tmpdir(), 'aha-outbox-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const aPath = join(root, 'A');
+  const bPath = join(root, 'B');
+  await Promise.all([mkdir(aPath), mkdir(bPath)]);
+  const hub = await startHub(t);
+  const a = await startDevice(t, aPath);
+  const b = await startDevice(t, bPath);
+  await Promise.all([a.call('connect', hub.account, hub.token), b.call('connect', hub.account, hub.token)]);
+  const [aStatus, bStatus] = await Promise.all([ready(a), ready(b)]);
+  const row = (await b.call('getSnapshot')).entities.device.find(d => d.id === bStatus.deviceId);
+  const agent = { agentId: 'fixture', backendId: 'fixture', available: true, executionModes: ['worker'] };
+  await send(b, 'device.update', { expectedRevision: row.revision, config: {
+    name: 'B', platform: 'windows', acceptingTasks: true, maxConcurrency: 1, agents: [agent],
+  } });
+  const { value: project } = await send(a, 'project.create', { config: {
+    name: 'Fixture', repository: { provider: 'github', canonicalUrl: 'https://github.com/fixture/outbox' },
+  } });
+  await send(b, 'binding.report', {
+    schemaVersion: 1, projectId: project.id, deviceId: bStatus.deviceId, state: 'ready', bindingRevision: 1,
+  });
+  const payload = { task: 'Run the fixture', taskTitle: 'Fixture', role: 'tester', model: null, effort: null,
+    targetDeviceId: bStatus.deviceId, agentId: 'fixture', projectId: project.id, taskVersion: 1, baseCommit: 'a'.repeat(40) };
+  return { a, b, aPath, bPath, aStatus, hub, payload };
+}
+
+test('durable outbox resolves exact receipts, defers an offline origin and drops obsolete attempts', {
+  skip: !fixtureAvailable, timeout: 75_000,
+}, async t => {
+  const { a, b, bPath, aStatus, hub, payload } = await setup(t);
+  const { value: task } = await send(a, 'dispatch.create', payload);
+  const base = { taskId: task.id, attemptId: task.attemptId };
+  const receipt = { ...base, bindingRevision: 1 };
+  const receiptId = `r:${task.id}:${task.attemptId}`;
+  await b.call('dropResponse', 'task.receipt');
+  assert.deepEqual(await send(b, 'task.receipt', receipt, receiptId), { status: 'queued' });
+  await until(() => disk(bPath), state => state.outbox.length === 0);
+  assert.equal(await b.call('posts', 'task.receipt'), 1);
+  const proof = await b.call('lookupReceipt', { protocol: 2, action: 'task.receipt', requestId: receiptId, payload: receipt });
+  assert.equal(proof.attemptId, task.attemptId);
+  await send(a, 'task.control', { ...base, operation: 'stop' });
+  await send(b, 'task.event', { ...base, status: 'stopped', exitConfirmed: true });
+  const continued = (await send(a, 'task.control', { ...base, operation: 'continue' })).value;
+  const oldId = randomUUID();
+  await assert.rejects(send(b, 'task.event', { ...base, status: 'stopped', exitConfirmed: true }, oldId),
+    { code: 'OBSOLETE_ATTEMPT' });
+  assert.ok(!(await disk(bPath)).outbox.some(entry => entry.command.requestId === oldId));
+
+  await a.call('disconnect');
+  await until(async () => (await b.call('getSnapshot'))?.entities.device.find(row => row.id === aStatus.deviceId),
+    device => device?.online === false);
+  const next = { taskId: task.id, attemptId: continued.attemptId, bindingRevision: 1 };
+  const nextId = `r:${task.id}:${continued.attemptId}`;
+  assert.deepEqual(await send(b, 'task.receipt', next, nextId), { status: 'queued' });
+  const outbox = (await disk(bPath)).outbox;
+  assert.equal(outbox[0].command.requestId, nextId);
+  await assert.rejects(send(b, 'task.receipt', { ...next, bindingRevision: 2 }, nextId),
+    { code: 'REQUEST_ID_CONTENT_CONFLICT' });
+  await a.call('connect', hub.account);
+  await ready(a);
+  await currentTask(b, task.id, 'received');
+  await until(() => disk(bPath), state => state.outbox.length === 0);
+  assert.equal((await b.call('lookupReceipt', { protocol: 2, action: 'task.receipt', requestId: nextId, payload: next })).attemptId,
+    continued.attemptId);
+});
+
+test('offline results survive App restart, Hub replay resumes from disk and failed creates are never queued', {
+  skip: !fixtureAvailable, timeout: 85_000,
+}, async t => {
+  const { a, b, aPath, bPath, hub, payload } = await setup(t);
+  const task = (await send(a, 'dispatch.create', payload)).value;
+  const base = { taskId: task.id, attemptId: task.attemptId };
+  await send(b, 'task.receipt', { ...base, bindingRevision: 1 });
+  await currentTask(a, task.id, 'received');
+  await a.call('blockRequests', true);
+  await until(() => a.call('getStatus'), state => !state.connected);
+  const recordedCursor = (await disk(aPath)).snapshot.cursor;
+  const createPosts = await a.call('posts', 'dispatch.create');
+  await assert.rejects(send(a, 'dispatch.create', payload), /短时重试未获确认/);
+  assert.equal((await disk(aPath)).outbox?.length ?? 0, 0);
+  await b.call('blockRequests', true);
+  await until(() => b.call('getStatus'), state => !state.connected);
+  const eventId = randomUUID();
+  const report = { ...base, status: 'snapshot-ready', snapshotOid: 'c'.repeat(40),
+    baseCommit: payload.baseCommit, branch: 'aha/remote/fixture/cccccccccccc' };
+  assert.deepEqual(await send(b, 'task.event', report, eventId), { status: 'queued' });
+  assert.equal((await disk(bPath)).outbox[0].command.requestId, eventId);
+  await b.close();
+  const bRestarted = await startDevice(t, bPath);
+  await bRestarted.call('dropResponse', 'task.event');
+  await bRestarted.call('connect', hub.account);
+  await ready(bRestarted);
+  await currentTask(bRestarted, task.id, 'snapshot-ready');
+  await until(() => disk(bPath), state => state.outbox.length === 0);
+  assert.equal(await bRestarted.call('posts', 'task.event'), 1);
+  await hub.restart();
+  await a.call('blockRequests', false);
+  await ready(a);
+  const projected = await currentTask(a, task.id, 'snapshot-ready');
+  assert.equal(projected.snapshots.length, 1);
+  const snapshot = await a.call('getSnapshot');
+  assert.equal(snapshot.entities.task.filter(row => row.id === task.id).length, 1);
+  assert.equal(snapshot.entities.message.filter(row => row.taskId === task.id && row.text.includes('成果可获取')).length, 1);
+  const reads = await a.call('eventCursors');
+  assert.ok(reads.includes(recordedCursor));
+  await delay(850);
+  assert.equal(await a.call('posts', 'dispatch.create'), createPosts);
+});
