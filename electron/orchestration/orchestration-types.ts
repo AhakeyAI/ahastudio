@@ -1,3 +1,4 @@
+import type { OrchestrationDispatchLocationFields } from './dispatch-location-types.js';
 import type { WorkerTimelineSnapshot } from './worker-timeline.js';
 
 export const ORCHESTRATION_MESSAGE_TYPES = [
@@ -329,7 +330,7 @@ export interface CodexPilotTurnRecord {
   error: string | null;
 }
 
-export interface OrchestrationDispatchRecord {
+export interface OrchestrationDispatchRecord extends OrchestrationDispatchLocationFields {
   executionMode?: 'codex-app-server';
   providerSessionId?: string;
   codexTurn?: CodexPilotTurnRecord;

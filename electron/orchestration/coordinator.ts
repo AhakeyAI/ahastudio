@@ -1,6 +1,6 @@
 import type { CoordinatorRuntime, WorkerPaneCandidate } from './coordinator-runtime.js';
 import { reconcileLifecycleMessage } from './lifecycle-reconciliation.js';
-import { ACTIVE_DISPATCH_STATUSES, isBlockedByFailedDependency, isTaskSettled } from './orchestration-lifecycle-graph.js';
+import { ACTIVE_DISPATCH_STATUSES, isActiveLocalDispatch, isBlockedByFailedDependency, isTaskSettled } from './orchestration-lifecycle-graph.js';
 import type { OrchestrationStore } from './orchestration-store.js';
 import {
   AGENT_PROMPT_STALLED_ERROR,
@@ -142,7 +142,7 @@ export function reconcileExitedDispatches(
   options: ExitedDispatchReconcileOptions
 ): void {
   for (const dispatch of store.listDispatches({ runId })) {
-    if (dispatch.runId !== runId || !ACTIVE_DISPATCH_STATUSES.has(dispatch.status)) continue;
+    if (dispatch.runId !== runId || !isActiveLocalDispatch(dispatch)) continue;
     if (options.onlyDelivered && !dispatch.promptSentAt) continue;
     const paneGone =
       Boolean(dispatch.assigneePaneId) &&
@@ -187,7 +187,7 @@ export function reconcileStaleDispatches(
   options: StaleDispatchReconcileOptions
 ): void {
   for (const dispatch of store.listDispatches({ runId })) {
-    if (dispatch.runId !== runId || !ACTIVE_DISPATCH_STATUSES.has(dispatch.status)) continue;
+    if (dispatch.runId !== runId || !isActiveLocalDispatch(dispatch)) continue;
     const obs = dispatch.startObservation ?? 'pending';
     const parkedOnWait =
       dispatch.stage === 'awaiting_review' ||
@@ -491,7 +491,7 @@ export class Coordinator {
 
     const activeDispatches = this.store
       .listDispatches({ runId })
-      .filter((d) => ACTIVE_DISPATCH_STATUSES.has(d.status));
+      .filter(isActiveLocalDispatch);
     let availableSlots = Math.min(
       this.maxConcurrent - activeDispatches.length,
       this.store.getRemainingDispatchCapacity(),

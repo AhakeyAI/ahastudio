@@ -590,6 +590,7 @@ export class OrchestrationService {
       }
     }
     for (const dispatch of this.store.listDispatches()) {
+      if (dispatch.executionLocation === 'remote') continue;
       if (dispatch.assigneePaneId === ptyId || dispatch.assigneeHandle === ptyId) {
         if (!dispatch.archivedOutput && this.terminalTracker) {
           const archived = this.terminalTracker.readFullTranscript(ptyId);
@@ -4273,6 +4274,7 @@ export class OrchestrationService {
     if (dispatch.status === 'failed' || dispatch.status === 'circuit_broken') {
       return dispatch.lastFailureReason === 'worker_stopped' ? 'stopped' : 'failed';
     }
+    if (dispatch.executionLocation === 'remote') return dispatch.stage ?? 'starting';
     if (this.approvals.hasOpenApprovalForDispatch(dispatch.id)) {
       return 'waiting_permission';
     }
@@ -4346,7 +4348,9 @@ export class OrchestrationService {
 
   private toWorkerSummary(dispatch: OrchestrationDispatchRecord): OrchestrationWorkerSummary {
     const task = this.store.getTask(dispatch.taskId) ?? null;
-    const paneId = dispatch.assigneePaneId ?? dispatch.assigneeHandle;
+    const paneId = dispatch.executionLocation === 'remote'
+      ? null
+      : dispatch.assigneePaneId ?? dispatch.assigneeHandle;
     const paneAlive = paneId ? this.isPaneAlive(paneId) : false;
     const agentStatus = paneId ? this.agentStatusStore.get(paneId) : null;
     const stage = this.deriveLiveStage(dispatch);
@@ -5833,6 +5837,9 @@ export class OrchestrationService {
     if (callerPaneId !== undefined) {
       this.authorizeRunAccess(dispatch.runId, callerPaneId);
       this.assertNotFirewalledReviewRead(callerPaneId, dispatch, 'worker-read');
+    }
+    if (dispatch.executionLocation === 'remote') {
+      throw new OrchestrationError('operation_rejected', 'Remote worker output is unavailable.');
     }
     const paneId = dispatch.assigneePaneId ?? dispatch.assigneeHandle;
     const codex = this.codexWorkers.get(dispatch.assigneeHandle);
@@ -9165,7 +9172,8 @@ export class OrchestrationService {
       let hasSettledOrWaitingWorkers = false;
       for (const d of heads) {
         const stage = this.deriveLiveStage(d);
-        if (ACTIVE_DISPATCH_STATUSES.has(d.status) && (stage === 'starting' || stage === 'working')) {
+        if (ACTIVE_DISPATCH_STATUSES.has(d.status) &&
+            (d.executionLocation === 'remote' || stage === 'starting' || stage === 'working')) {
           hasActiveWorkers = true;
         } else {
           hasSettledOrWaitingWorkers = true;

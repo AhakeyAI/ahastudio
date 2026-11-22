@@ -1,3 +1,5 @@
+import type { OrchestrationDispatchLocationFields } from '../electron/orchestration/dispatch-location-types.js';
+
 export interface VoicePrint {
   embedding: number[];
   model: string;
@@ -634,7 +636,7 @@ interface OrchestrationTaskContextInput {
   acceptance?: string;
 }
 
-export interface OrchestrationDispatchRecord {
+export interface OrchestrationDispatchRecord extends OrchestrationDispatchLocationFields {
   executionMode?: 'codex-app-server';
   providerSessionId?: string;
   codexTurn?: {

@@ -2,6 +2,7 @@ import {
   AGENT_PROMPT_STALLED_ERROR,
   DISPATCH_HEARTBEAT_TIMEOUT_ERROR,
   OrchestrationError,
+  type OrchestrationDispatchRecord,
   type OrchestrationDispatchStatus,
   type OrchestrationTaskStatus,
 } from './orchestration-types.js';
@@ -35,6 +36,10 @@ export const ACTIVE_DISPATCH_STATUSES: ReadonlySet<OrchestrationDispatchStatus> 
   'pending',
   'dispatched',
 ]);
+
+export function isActiveLocalDispatch(dispatch: OrchestrationDispatchRecord): boolean {
+  return dispatch.executionLocation !== 'remote' && ACTIVE_DISPATCH_STATUSES.has(dispatch.status);
+}
 
 export const DEPENDENCY_FAILED_REASON = 'dependency_failed';
 

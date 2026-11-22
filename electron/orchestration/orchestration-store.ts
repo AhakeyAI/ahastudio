@@ -2,12 +2,15 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, renameSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { AtomicSnapshotWriter } from '../persistence/atomic-snapshot-writer.js';
+import { backUpLegacyDispatchLocations } from './dispatch-location-migration.js';
+import type { OrchestrationDispatchLocationFields } from './dispatch-location-types.js';
 import { cloneTaskContext, listWorkerBriefFiles, mergeTaskContext, normalizeTaskContext, removeWorkerBriefFile } from './worker-brief-context.js';
 import {
   ACTIVE_DISPATCH_STATUSES,
   DEPENDENCY_FAILED_REASON,
   assertDispatchTransition,
   assertTaskTransition,
+  isActiveLocalDispatch,
   isBlockedByFailedDependency,
   isTaskSettled,
   reportCorrectsUnobservedPrompt,
@@ -210,7 +213,7 @@ export class OrchestrationStore {
   getRemainingDispatchCapacity(): number {
     let active = 0;
     for (const d of this.dispatches.values()) {
-      if (ACTIVE_DISPATCH_STATUSES.has(d.status)) active += 1;
+      if (isActiveLocalDispatch(d)) active += 1;
     }
     return Math.max(0, this.maxActiveDispatches - active);
   }
@@ -311,27 +314,33 @@ export class OrchestrationStore {
       if (!raw.trim()) {
         continue;
       }
+      let parsed: Partial<OrchestrationPersistedState>;
       try {
-        const parsed = JSON.parse(raw) as Partial<OrchestrationPersistedState>;
+        parsed = JSON.parse(raw) as Partial<OrchestrationPersistedState>;
         if (!parsed || parsed.version !== 1) {
           throw new Error('Unsupported orchestration snapshot version');
         }
-        this.hydrate(parsed);
-        this.writer?.primeCommittedContent(raw);
-        if (candidate !== filePath) {
-          this.lastLoadRecovery = `Primary snapshot unreadable; recovered from ${candidate}`;
-          console.warn(`[orchestration] ${this.lastLoadRecovery}`);
-          // Republish immediately so the next launch reads a healthy primary snapshot.
-          this.quarantineUnreadablePrimary(filePath);
-          // The primary no longer matches the backup, so the unchanged-write skip must not apply.
-          this.writer?.primeCommittedContent(null);
-          this.flushSync();
-        }
-        this.reconcileBriefFiles();
-        return;
       } catch (error) {
         console.warn(`[orchestration] failed to parse ${candidate}:`, error);
+        continue;
       }
+      const migrated = backUpLegacyDispatchLocations(filePath, raw, parsed.dispatches);
+      try {
+        this.hydrate(parsed);
+      } catch (error) {
+        console.warn(`[orchestration] failed to hydrate ${candidate}:`, error);
+        continue;
+      }
+      const recovered = candidate !== filePath;
+      this.writer?.primeCommittedContent(recovered ? null : raw);
+      if (recovered) {
+        this.lastLoadRecovery = `Primary snapshot unreadable; recovered from ${candidate}`;
+        console.warn(`[orchestration] ${this.lastLoadRecovery}`);
+        this.quarantineUnreadablePrimary(filePath);
+      }
+      if (migrated || recovered) this.flushSync();
+      this.reconcileBriefFiles();
+      return;
     }
 
     if (existsSync(filePath)) {
@@ -403,6 +412,7 @@ export class OrchestrationStore {
                   : 'starting';
         this.dispatches.set(dispatch.id, {
           ...dispatch,
+          executionLocation: dispatch.executionLocation ?? 'local',
           creatorDispatchId: dispatch.creatorDispatchId ?? null,
           parentPaneId: dispatch.parentPaneId ?? null,
           worktreePath: dispatch.worktreePath ?? null,
@@ -566,14 +576,14 @@ export class OrchestrationStore {
     this.deferredPrompts.clear();
     for (const [id, prompt] of Object.entries(parsed.deferredDispatchPrompts ?? {})) {
       const dispatch = this.dispatches.get(id);
-      if (dispatch && ACTIVE_DISPATCH_STATUSES.has(dispatch.status) &&
+      if (dispatch && isActiveLocalDispatch(dispatch) &&
           prompt && typeof prompt.prompt === 'string' && typeof prompt.submit === 'boolean' &&
           (dispatch.assigneePaneId ?? dispatch.assigneeHandle) === prompt.ptyId) {
         this.deferredPrompts.set(id, { ...prompt, prompt: this.storePromptTemplate(id, prompt.prompt) });
       }
     }
     for (const dispatch of this.dispatches.values()) {
-      if (ACTIVE_DISPATCH_STATUSES.has(dispatch.status) &&
+      if (isActiveLocalDispatch(dispatch) &&
           dispatch.startObservation === 'permission' && !dispatch.promptSentAt &&
           !this.deferredPrompts.has(dispatch.id)) {
         this.failDispatch(dispatch.id, 'Deferred prompt delivery could not be recovered after restart', {
@@ -771,7 +781,7 @@ export class OrchestrationStore {
 
   saveDeferredDispatchPrompt(id: string, prompt: { ptyId: string; prompt: string; submit: boolean }): void {
     const dispatch = this.dispatches.get(id);
-    if (!dispatch || !ACTIVE_DISPATCH_STATUSES.has(dispatch.status)) return;
+    if (!dispatch || !isActiveLocalDispatch(dispatch)) return;
     this.deferredPrompts.set(id, { ...prompt, prompt: this.storePromptTemplate(id, prompt.prompt) });
     this.updateDispatchObservation(id, 'permission', { refreshHeartbeat: true });
     this.persist();
@@ -1357,7 +1367,7 @@ export class OrchestrationStore {
     return parent ? parent.depth + 1 : 1;
   }
 
-  createDispatchContext(input: {
+  createDispatchContext(input: Partial<OrchestrationDispatchLocationFields> & {
     taskId: string;
     providerSessionId?: string;
     assigneeHandle: string;
@@ -1457,7 +1467,9 @@ export class OrchestrationStore {
         { activeDispatchId: activeForAssignee.id, assigneeHandle: input.assigneeHandle }
       );
     }
-    this.assertDispatchCapacity();
+    const executionLocation = input.executionLocation ?? 'local';
+    const remote = executionLocation === 'remote';
+    if (!remote) this.assertDispatchCapacity();
 
     const now = this.now();
     // New work reopens a run that had already settled.
@@ -1489,11 +1501,20 @@ export class OrchestrationStore {
       parentPaneId: input.parentPaneId ?? null,
       depth,
       assigneeHandle: input.assigneeHandle,
-      ...(input.providerSessionId ? {
+      executionLocation,
+      ...(remote ? {
+        targetDeviceId: input.targetDeviceId,
+        requestId: input.requestId,
+        hubTaskId: input.hubTaskId,
+        attemptId: input.attemptId,
+        remoteDispatchId: input.remoteDispatchId,
+        remoteState: input.remoteState,
+      } : {}),
+      ...(!remote && input.providerSessionId ? {
         executionMode: 'codex-app-server' as const,
         providerSessionId: input.providerSessionId,
       } : {}),
-      assigneePaneId: input.assigneePaneId ?? null,
+      assigneePaneId: remote ? null : input.assigneePaneId ?? null,
       processIncarnation: input.processIncarnation ?? null,
       worktreePath: resolvedWorktreePath,
       branch: input.branch ?? null,
@@ -1509,7 +1530,7 @@ export class OrchestrationStore {
       ...(input.reviewSnapshotOid ? { reviewSnapshotOid: input.reviewSnapshotOid } : {}),
       ...(input.reviewBaseCommit ? { reviewBaseCommit: input.reviewBaseCommit } : {}),
       ...(typeof input.reviewRound === 'number' && input.reviewRound > 0 ? { reviewRound: input.reviewRound } : {}),
-      ownsPane: input.ownsPane ?? false,
+      ownsPane: !remote && (input.ownsPane ?? false),
       cliId: input.cliId ?? null,
       model: input.model ?? null,
       effort: input.effort ?? null,
@@ -2352,7 +2373,7 @@ export class OrchestrationStore {
   getActiveDispatchesForPane(ptyId: string): OrchestrationDispatchRecord[] {
     const matches: OrchestrationDispatchRecord[] = [];
     for (const d of this.dispatches.values()) {
-      if (!ACTIVE_DISPATCH_STATUSES.has(d.status)) continue;
+      if (!isActiveLocalDispatch(d)) continue;
       if (d.assigneePaneId === ptyId || d.assigneeHandle === ptyId) matches.push(d);
     }
     return matches;

@@ -171,7 +171,7 @@ export class WorkerTurnStopMonitor {
     hasExited: boolean
   ): void {
     const fresh = this.deps.store.getDispatchContext(dispatch.id);
-    if (!fresh) {
+    if (!fresh || fresh.executionLocation === 'remote') {
       return;
     }
     if (!fresh.promptSentAt && !fresh.ownsPane) {
