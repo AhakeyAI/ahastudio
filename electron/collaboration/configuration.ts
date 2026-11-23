@@ -17,7 +17,7 @@ export interface CollaborationProjectView {
   projectId: string;
   name: string;
   canonicalUrl: string;
-  binding?: { path: string; authorized: boolean; allowRemotePush: boolean; revision: number; pending: boolean };
+  binding?: { path: string; authorized: boolean; allowRemotePush: boolean; allowOriginApproval: boolean; revision: number; pending: boolean };
 }
 
 export class CollaborationConfiguration {
@@ -40,6 +40,12 @@ export class CollaborationConfiguration {
     return Boolean(scope && this.state.device(scope.key)?.projects?.[projectId]?.authorized === false);
   }
 
+  getProjectGrant(projectId: string): ProjectAuthorization | undefined {
+    const scope = this.scope();
+    const grant = scope && this.state.device(scope.key)?.projects?.[projectId];
+    return grant && structuredClone(grant);
+  }
+
   listProjects(): CollaborationProjectView[] {
     const scope = this.scope();
     if (!scope) return [];
@@ -52,6 +58,7 @@ export class CollaborationConfiguration {
         projectId: project.id, name: String(project.name ?? project.id), canonicalUrl: repository.canonicalUrl,
         binding: local && {
           path: local.mount.path, authorized: local.authorized, allowRemotePush: local.allowRemotePush,
+          allowOriginApproval: local.allowOriginApproval === true,
           revision: local.revision, pending: Boolean(local.pendingReport),
         },
       }];
@@ -73,8 +80,8 @@ export class CollaborationConfiguration {
     return this.state.device(key)!.config;
   }
 
-  async authorizeProject(projectId: string, directory: string, allowRemotePush = false): Promise<ProjectAuthorization> {
-    if (typeof allowRemotePush !== 'boolean') throw new Error('推送授权无效');
+  async authorizeProject(projectId: string, directory: string, allowRemotePush = false, allowOriginApproval = false): Promise<ProjectAuthorization> {
+    if (typeof allowRemotePush !== 'boolean' || typeof allowOriginApproval !== 'boolean') throw new Error('项目授权设置无效');
     const scope = this.requireScope();
     const project = this.project(scope, projectId);
     const mount = await inspectProjectMount(project, directory);
@@ -87,7 +94,7 @@ export class CollaborationConfiguration {
         throw new Error('本机路径已授权给其他共享项目');
       }
       saved = {
-        projectId, mount, authorized: true, allowRemotePush,
+        projectId, mount, authorized: true, allowRemotePush, allowOriginApproval,
         revision: this.nextRevision(projectId, device!.deviceId, grants[projectId]?.revision),
         pendingReport: randomUUID(),
       };
@@ -105,7 +112,7 @@ export class CollaborationConfiguration {
       const grant = device!.projects?.[projectId];
       if (!grant?.authorized) throw new Error('该项目没有当前本机授权');
       device!.projects![projectId] = {
-        ...grant, authorized: false, allowRemotePush: false,
+        ...grant, authorized: false, allowRemotePush: false, allowOriginApproval: false,
         revision: this.nextRevision(projectId, device!.deviceId, grant.revision),
         pendingReport: randomUUID(),
       };
@@ -174,7 +181,8 @@ export class CollaborationConfiguration {
         payload: {
           schemaVersion: 1, projectId: grant.projectId, deviceId: device.deviceId,
           bindingRevision: grant.revision, state: grant.authorized ? 'ready' : 'unbound',
-          allowRemotePush: grant.allowRemotePush, ...(!grant.authorized ? { reasonCode: 'REVOKED' } : {}),
+          allowRemotePush: grant.allowRemotePush, allowOriginApproval: grant.allowOriginApproval === true,
+          ...(!grant.authorized ? { reasonCode: 'REVOKED' } : {}),
         },
       }, link);
       await this.state.updateDevice(key, current => {

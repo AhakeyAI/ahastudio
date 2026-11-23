@@ -10,7 +10,9 @@ const signInInput = z.object({
 }).strict();
 const deviceInput = z.object({ acceptingTasks: z.boolean(), maxConcurrency: z.number().int() }).strict();
 const projectIdInput = z.string().min(1).max(160);
-const authorizationInput = z.object({ projectId: projectIdInput, allowRemotePush: z.boolean().optional() }).strict();
+const authorizationInput = z.object({
+  projectId: projectIdInput, allowRemotePush: z.boolean().optional(), allowOriginApproval: z.boolean().optional(),
+}).strict();
 
 export function registerCollaborationIpc(service: CollaborationService, remoteWorkers: () => RemoteWorkerService | undefined): void {
   const view = () => {
@@ -44,7 +46,7 @@ export function registerCollaborationIpc(service: CollaborationService, remoteWo
     return view();
   });
   ipcMain.handle('collaboration:authorize-project', async (_event, value: unknown) => {
-    const { projectId, allowRemotePush } = authorizationInput.parse(value);
+    const { projectId, allowRemotePush, allowOriginApproval } = authorizationInput.parse(value);
     const before = service.getStatus();
     const project = service.configuration.listProjects().find(project => project.projectId === projectId);
     if (!before.deviceId || !project) throw new Error('请先选择共享仓库项目');
@@ -56,13 +58,13 @@ export function registerCollaborationIpc(service: CollaborationService, remoteWo
       message: '授权本机项目用于跨设备任务',
       detail: [project.canonicalUrl, directory, allowRemotePush
         ? '允许使用本机 Git 凭据推送成果到 aha/remote/ 分支'
-        : '成果推送已关闭'].join('\n'),
+        : '成果推送已关闭', allowOriginApproval ? '允许发起设备审批' : '只允许本机审批'].join('\n'),
     });
     if (confirmed.response !== 0) return view();
     const after = service.getStatus();
     if (before.deviceId !== after.deviceId || before.account?.hubUrl !== after.account?.hubUrl ||
         before.account?.ownerId !== after.account?.ownerId) throw new Error('授权期间协作账号或设备已变化');
-    await service.configuration.authorizeProject(projectId, directory, allowRemotePush);
+    await service.configuration.authorizeProject(projectId, directory, allowRemotePush, allowOriginApproval);
     return view();
   });
   ipcMain.handle('collaboration:revoke-project', async (_event, value: unknown) => {

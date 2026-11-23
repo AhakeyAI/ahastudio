@@ -36,6 +36,7 @@ export interface ProjectAuthorization {
   revision: number;
   authorized: boolean;
   allowRemotePush: boolean;
+  allowOriginApproval?: boolean;
   pendingReport?: string;
 }
 

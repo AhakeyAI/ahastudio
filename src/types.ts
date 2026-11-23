@@ -30,7 +30,7 @@ export interface CollaborationSettingsView {
     projectId: string;
     name: string;
     canonicalUrl: string;
-    binding?: { path: string; authorized: boolean; allowRemotePush: boolean; revision: number; pending: boolean };
+    binding?: { path: string; authorized: boolean; allowRemotePush: boolean; allowOriginApproval: boolean; revision: number; pending: boolean };
   }[];
 }
 
@@ -162,7 +162,7 @@ export interface VibeMeetApi {
     signIn(payload: { hubUrl: string; login: string; password: string }): Promise<CollaborationSettingsView>;
     disconnect(): Promise<CollaborationSettingsView>;
     configureDevice(payload: { acceptingTasks: boolean; maxConcurrency: number }): Promise<CollaborationSettingsView>;
-    authorizeProject(payload: { projectId: string; allowRemotePush: boolean }): Promise<CollaborationSettingsView>;
+    authorizeProject(payload: { projectId: string; allowRemotePush: boolean; allowOriginApproval?: boolean }): Promise<CollaborationSettingsView>;
     revokeProject(projectId: string): Promise<CollaborationSettingsView>;
     retryPublication(payload: { taskId: string; attemptId: string }): Promise<CollaborationSettingsView>;
   };

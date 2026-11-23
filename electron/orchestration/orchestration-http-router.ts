@@ -774,12 +774,12 @@ export async function dispatchOrchestrationHttpAction(
       }
       case 'approve': {
         const caller = requireCallerPane();
-        result = service.approve(approveSchema.parse(payload), caller);
+        result = await service.decideWorkerApproval('allow', approveSchema.parse(payload), caller);
         break;
       }
       case 'deny': {
         const caller = requireCallerPane();
-        result = service.deny(denySchema.parse(payload), caller);
+        result = await service.decideWorkerApproval('deny', denySchema.parse(payload), caller);
         break;
       }
       case 'check':

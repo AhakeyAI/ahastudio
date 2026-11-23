@@ -61,7 +61,7 @@ test('B launch recovery uses the original Worker and never resends uncertain del
     repositoryIdentity: { provider: 'github', owner: 'fixture', repo: 'remote-origin', objectFormat: 'sha1', initialCommit: baseCommit },
   } })).value;
   await until(() => b.call('configuration.listProjects'), rows => rows.some(row => row.projectId === project.id));
-  await b.call('configuration.authorizeProject', project.id, bRepo, true);
+  await b.call('configuration.authorizeProject', project.id, bRepo, true, true);
   const to = 'remote-agent:' + bStatus.deviceId + '/claude';
   await until(() => a.call('orchestration.listRemoteAgents'), rows => rows.some(agent => agent.handle === to && !agent.reason));
   const config = { taskTitle: 'B fixture', role: 'executor', model: null, effort: null,
@@ -144,6 +144,25 @@ test('B launch recovery uses the original Worker and never resends uncertain del
   const running = await until(() => a.call('store.getDispatchContext', finalProxy.id), row =>
     row?.remoteDispatchId && row.remoteState === 'running' && !row.remoteSyncStale);
   const bWorker = await b.call('store.getDispatchContext', running.remoteDispatchId);
+  await b.call('holdWorkerApproval', 'tool-approval', bWorker.assigneePaneId);
+  const forwarded = await until(async () => (await a.call('orchestration.getSnapshot', run.id)).openApprovals,
+    rows => rows.some(row => row.dispatchId === running.id));
+  const remoteApproval = forwarded.find(row => row.dispatchId === running.id);
+  await a.call('orchestration.decideWorkerApproval', 'allow', { id: remoteApproval.approvalId, dispatchId: running.id });
+  const firstDecision = await b.call('orchestrationResult', 'tool-approval');
+  assert.equal(firstDecision.held, true);
+  assert.match(firstDecision.hookStdout, /"behavior":"allow"/);
+  await b.call('holdWorkerApproval', 'local-approval', bWorker.assigneePaneId);
+  const localForwarded = await until(async () => (await a.call('orchestration.getSnapshot', run.id)).openApprovals,
+    rows => rows.some(row => row.approvalId !== remoteApproval.approvalId));
+  const localApproval = localForwarded.find(row => row.approvalId !== remoteApproval.approvalId);
+  await b.call('orchestration.deny', { id: localApproval.approvalId, dispatchId: bWorker.id, reason: 'Local decision' });
+  const localDecision = await b.call('orchestrationResult', 'local-approval');
+  assert.match(localDecision.hookStdout, /"behavior":"deny"/);
+  await until(async () => (await a.call('getSnapshot')).entities.approval.find(item => item.id === localApproval.approvalId),
+    item => item?.effectiveDecision === 'deny');
+  await assert.rejects(a.call('send', 'approval.decide', { approvalId: localApproval.approvalId, decision: 'allow' }),
+    { status: 409 });
   await assert.rejects(b.call('orchestration.delegateTask', {
     from: bWorker.assigneePaneId, runId: bWorker.runId, task: 'Unexpected nested work',
   }), /不允许嵌套派发/);

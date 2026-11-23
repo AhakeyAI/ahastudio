@@ -17,6 +17,7 @@ import { prepareWorkerWorktreePlacement, removeOwnedWorkerWorktree } from './wor
 import {
   OrchestrationError, type OrchestrationDispatchProposal, type OrchestrationDispatchRecord,
   type OrchestrationTaskRecord, type OrchestrationMessageType,
+  type WorkerApprovalPayload,
 } from './orchestration-types.js';
 
 export interface RemoteAgentCandidate extends RemoteAgentSelection {
@@ -226,6 +227,34 @@ export class RemoteDispatchService {
       this.emit('dispatch:remote-stop', proxy.runId);
     }
     return this.store.getDispatchContext(proxy.id)!;
+  }
+
+  listApprovals(runId?: string): WorkerApprovalPayload[] {
+    const { collaboration } = this.options;
+    const status = collaboration.getStatus();
+    const account = accountScope(status);
+    const snapshot = collaboration.getSnapshot();
+    if (!status.connected || !snapshot) return [];
+    return snapshot.entities.approval.flatMap(approval => {
+      if (approval.sourceDeviceId !== status.deviceId || approval.invalidated || approval.decision ||
+          approval.effectiveDecision || Number(approval.deadlineAt) <= Date.now()) return [];
+      const proxy = this.store.listDispatches().find(dispatch => dispatch.hubTaskId === approval.taskId &&
+        dispatch.remoteAccount === account && dispatch.attemptId === approval.attemptId &&
+        dispatch.remoteDispatchId === approval.dispatchId && dispatch.remoteState === 'running' &&
+        (!runId || dispatch.runId === runId));
+      if (!proxy) return [];
+      return [{
+        approvalId: approval.id, dispatchId: proxy.id, taskId: proxy.taskId, runId: proxy.runId,
+        workerHandle: proxy.assigneeHandle, ptyId: '', provider: proxy.cliId ?? '',
+        eventName: 'PermissionRequest', toolName: String(approval.tool), message: String(approval.description),
+        status: 'pending', createdAt: new Date(Number(approval.deadlineAt) - 100_000).toISOString(),
+      }];
+    });
+  }
+
+  async decideApproval(approval: WorkerApprovalPayload, decision: 'allow' | 'deny'): Promise<{ approval: WorkerApprovalPayload }> {
+    await this.options.collaboration.send('approval.decide', { approvalId: approval.approvalId, decision });
+    return { approval };
   }
 
   async supplement(proxy: OrchestrationDispatchRecord, text: string, replyTo?: string): Promise<void> {
@@ -459,6 +488,7 @@ export class RemoteDispatchService {
         this.emit('dispatch:remote-sync', proxy.runId);
       }
     }
+    this.emit('dispatch:remote-approvals');
   }
 
   private fail(proxy: OrchestrationDispatchRecord, code: string, message: string): void {

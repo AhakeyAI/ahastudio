@@ -51,8 +51,10 @@ export function CollaborationSettingsPanel() {
     const data = new FormData(form);
     const pushInput = form.elements.namedItem('allowRemotePush') as HTMLInputElement;
     pushInput.checked = false;
+    (form.elements.namedItem('allowOriginApproval') as HTMLInputElement).checked = false;
     void run(() => api.authorizeProject({
       projectId: String(data.get('projectId') ?? ''), allowRemotePush: data.has('allowRemotePush'),
+      allowOriginApproval: data.has('allowOriginApproval'),
     }));
   }
 
@@ -104,6 +106,7 @@ export function CollaborationSettingsPanel() {
               <label>共享仓库<select name="projectId" required>{view.projects.map(project =>
                 <option key={project.projectId} value={project.projectId}>{project.name}</option>)}</select></label>
               <label><input name="allowRemotePush" type="checkbox" /> 允许把成果推送到 <code>aha/remote/</code> 分支</label>
+              <label><input name="allowOriginApproval" type="checkbox" /> 允许发起设备审批</label>
               <button className="settings-button" type="submit">选择本机仓库并授权</button>
             </fieldset>
           </form> : <p className="collaboration-empty">当前账号没有共享仓库项目</p>}
@@ -113,6 +116,7 @@ export function CollaborationSettingsPanel() {
                 <h3>{project.name}</h3>
                 <p>{project.binding?.path}</p>
                 <p>{project.binding?.authorized ? '已授权' : '已撤权'} · {project.binding?.allowRemotePush ? '允许推送' : '推送关闭'}
+                  {project.binding?.allowOriginApproval && ' · 允许发起设备审批'}
                   {project.binding?.pending && ' · 待上报'}</p>
               </div>
               {project.binding?.authorized && <button className="settings-button" type="button" disabled={busy}

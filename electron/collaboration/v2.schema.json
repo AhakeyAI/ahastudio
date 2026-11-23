@@ -183,7 +183,8 @@
         },
         "allowRemotePush": {
           "type": "boolean"
-        }
+        },
+        "allowOriginApproval": { "type": "boolean" }
       },
       "required": [
         "schemaVersion",
@@ -1595,6 +1596,10 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "dispatchId": { "$ref": "#/$defs/taskEvent/properties/remoteDispatchId" },
+        "controlEpoch": { "type": "integer", "minimum": 0 },
+        "bindingRevision": { "type": "integer", "minimum": 1 },
+        "deadlineAt": { "type": "integer", "minimum": 1 },
         "taskId": {
           "type": "string",
           "minLength": 1,
@@ -2029,7 +2034,8 @@
         "decision": {
           "enum": [
             "allow",
-            "deny"
+            "deny",
+            "withdraw"
           ]
         }
       },
@@ -2227,6 +2233,7 @@
     "wireBinding": {
       "type": "object",
       "properties": {
+        "allowOriginApproval": { "type": "boolean" },
         "allowRemotePush": {
           "type": "boolean"
         },
@@ -3338,6 +3345,11 @@
     "wireApproval": {
       "type": "object",
       "properties": {
+        "dispatchId": { "$ref": "#/$defs/approvalRequest/properties/dispatchId" },
+        "controlEpoch": { "$ref": "#/$defs/approvalRequest/properties/controlEpoch" },
+        "bindingRevision": { "$ref": "#/$defs/approvalRequest/properties/bindingRevision" },
+        "deadlineAt": { "$ref": "#/$defs/approvalRequest/properties/deadlineAt" },
+        "invalidated": { "type": "boolean" },
         "id": {
           "type": "string",
           "minLength": 1,

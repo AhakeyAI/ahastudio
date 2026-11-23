@@ -381,6 +381,7 @@ export class OrchestrationService {
   private staleSweepTimer: ReturnType<typeof setInterval> | null = null;
 
   private readonly eventListeners = new Set<(event: OrchestrationEvent) => void>();
+  private readonly approvalListeners = new Set<(approval: WorkerApprovalPayload) => void>();
   private readonly paneSpawnedListeners = new Set<
     (event: OrchestrationPaneSpawnedEvent) => void
   >();
@@ -474,7 +475,10 @@ export class OrchestrationService {
       agentStatusStore: this.agentStatusStore,
       notifyMailbox: (mailbox, type) => this.notifyTargetAndAliases(mailbox, type),
       onChanged: (reason, runId) => this.emitChanged(reason, runId),
-      onApprovalChanged: (approval) => this.timelineApproval(approval),
+      onApprovalChanged: (approval) => {
+        this.timelineApproval(approval);
+        for (const listener of this.approvalListeners) listener(approval);
+      },
       resolveRoleName: (dispatch) => this.resolveRoleNameForDispatch(dispatch) || null,
       cliCommand: this.cliCommand,
       holdTimeoutMs: deps.approvalHoldTimeoutMs,
@@ -6600,6 +6604,26 @@ export class OrchestrationService {
     return this.approvals.deny(input, callerPaneId);
   }
 
+  onWorkerApprovalChanged(listener: (approval: WorkerApprovalPayload) => void): () => void {
+    this.approvalListeners.add(listener);
+    return () => this.approvalListeners.delete(listener);
+  }
+
+  getLocalWorkerApproval(id: string): WorkerApprovalPayload | undefined {
+    return this.approvals.getApproval(id);
+  }
+
+  async decideWorkerApproval(decision: 'allow' | 'deny', input: Parameters<OrchestrationService['approve']>[0],
+    callerPaneId?: string): Promise<{ approval: WorkerApprovalPayload }> {
+    const remote = this.remoteDispatch?.listApprovals().find(approval => approval.approvalId === input.id &&
+      (!input.dispatchId || input.dispatchId === approval.dispatchId));
+    if (remote) {
+      if (callerPaneId !== undefined) this.assertWorkerController({ dispatchId: remote.dispatchId }, callerPaneId);
+      return this.requireRemoteDispatch().decideApproval(remote, decision);
+    }
+    return decision === 'allow' ? this.approve(input, callerPaneId) : this.deny(input, callerPaneId);
+  }
+
   handlePermissionHookRequest(
     input: PermissionHookInterceptInput
   ): Promise<{ held: false } | { held: true; hookStdout?: string }> {
@@ -8338,14 +8362,16 @@ export class OrchestrationService {
         return { action: 'read', dispatch, output };
       }
       case 'approve': {
-        const open = this.approvals.listOpenApprovals({ dispatchId: dispatch.id });
+        const open = dispatch.executionLocation === 'remote'
+          ? this.remoteDispatch?.listApprovals(dispatch.runId).filter(row => row.dispatchId === dispatch.id) ?? []
+          : this.approvals.listOpenApprovals({ dispatchId: dispatch.id });
         if (open.length === 0) {
           throw new OrchestrationError(
             'approval_not_found',
             `No pending permission approval for worker "${input.role}".`
           );
         }
-        const res = this.approve(
+        const res = await this.decideWorkerApproval('allow',
           {
             id: open[0]!.approvalId,
             dispatchId: dispatch.id,
@@ -8357,14 +8383,16 @@ export class OrchestrationService {
         return { action: 'approve', dispatch, ...res };
       }
       case 'deny': {
-        const open = this.approvals.listOpenApprovals({ dispatchId: dispatch.id });
+        const open = dispatch.executionLocation === 'remote'
+          ? this.remoteDispatch?.listApprovals(dispatch.runId).filter(row => row.dispatchId === dispatch.id) ?? []
+          : this.approvals.listOpenApprovals({ dispatchId: dispatch.id });
         if (open.length === 0) {
           throw new OrchestrationError(
             'approval_not_found',
             `No pending permission approval for worker "${input.role}".`
           );
         }
-        const res = this.deny(
+        const res = await this.decideWorkerApproval('deny',
           {
             id: open[0]!.approvalId,
             dispatchId: dispatch.id,
@@ -9527,8 +9555,8 @@ export class OrchestrationService {
       }
       return {
         ...base,
-        openApprovals: this.approvals
-          .listOpenApprovals(scope ? { runId: scope } : undefined)
+        openApprovals: [...this.approvals.listOpenApprovals(scope ? { runId: scope } : undefined),
+          ...(this.remoteDispatch?.listApprovals(scope) ?? [])]
           .filter(
             (approval) =>
               !firewall || !approval.dispatchId || !firewall.targetDispatchIds.has(approval.dispatchId),
@@ -9541,7 +9569,8 @@ export class OrchestrationService {
     }
     return {
       ...base,
-      openApprovals: this.approvals.listOpenApprovals(scope ? { runId: scope } : undefined),
+      openApprovals: [...this.approvals.listOpenApprovals(scope ? { runId: scope } : undefined),
+        ...(this.remoteDispatch?.listApprovals(scope) ?? [])],
       pendingProposals: this.proposals.listPendingProposals(scope ? { runId: scope } : undefined),
       orchestrationModePanes: [...this.orchestrationModePanes],
     };

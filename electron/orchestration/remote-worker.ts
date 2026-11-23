@@ -11,7 +11,7 @@ import { runGitCommand } from '../git/git-exec.js';
 import { AtomicSnapshotWriter } from '../persistence/atomic-snapshot-writer.js';
 import { isActiveLocalDispatch } from './orchestration-lifecycle-graph.js';
 import type { OrchestrationService } from './orchestration-service.js';
-import type { OrchestrationTaskContext } from './orchestration-types.js';
+import type { OrchestrationTaskContext, WorkerApprovalPayload } from './orchestration-types.js';
 import type { RemoteWorkerMessage } from './remote-dispatch.js';
 import { captureWorkerSnapshotOid } from './worker-git-integration.js';
 import { deleteResultBranches, publishResult, resultBranch, verifyPushOrigin, verifyResultAncestry, type RemoteSnapshot } from './remote-result-git.js';
@@ -57,6 +57,12 @@ interface Intent {
 }
 
 interface RemoteFollowup { id: string; text: string; delivered: boolean; reworkAttemptId?: string; replyTo?: string }
+interface ForwardedApproval {
+  approval: WorkerApprovalPayload;
+  deadlineAt: number;
+  timer: ReturnType<typeof setTimeout>;
+  published?: boolean;
+}
 
 export interface RemoteWorkerOptions {
   collaboration: CollaborationService;
@@ -96,6 +102,8 @@ export class RemoteWorkerService {
   private readonly loaded: Promise<void>;
   private readonly unsubscribe: () => void;
   private readonly unsubscribeOrchestration: () => void;
+  private readonly unsubscribeApprovals: () => void;
+  private readonly approvals = new Map<string, ForwardedApproval>();
   private readonly removeGuard: () => void;
   private readonly entries = new Map<string, Intent>();
   private readonly attached = new Set<string>();
@@ -114,6 +122,7 @@ export class RemoteWorkerService {
     this.unsubscribeOrchestration = options.orchestration.onEvent(event => {
       if (event.reason === 'question:asked' || event.reason === 'message:sent') this.schedule();
     });
+    this.unsubscribeApprovals = options.orchestration.onWorkerApprovalChanged(approval => this.onLocalApproval(approval));
     this.removeGuard = options.collaboration.guardTaskReceipts(command => this.guardReceipt(command));
     this.schedule();
   }
@@ -161,6 +170,8 @@ export class RemoteWorkerService {
     this.closed = true;
     this.unsubscribe();
     this.unsubscribeOrchestration();
+    this.unsubscribeApprovals();
+    for (const approval of this.approvals.values()) clearTimeout(approval.timer);
     clearTimeout(this.retryTimer);
     this.removeGuard();
     await this.pending;
@@ -183,6 +194,7 @@ export class RemoteWorkerService {
     const scope = this.scope();
     if (!scope) return;
     const tasks = this.options.collaboration.getSnapshot()?.entities.task ?? [];
+    if (scope.connected) await this.synchronizeApprovals();
     for (const task of tasks) {
       if (this.closed || this.scope()?.account !== scope.account) break;
       if (task.targetDeviceId !== scope.deviceId || typeof task.sourceDeviceId !== 'string' ||
@@ -213,6 +225,58 @@ export class RemoteWorkerService {
         } : {});
       }
       if (entry) await this.process(entry);
+    }
+  }
+
+  private onLocalApproval(approval: WorkerApprovalPayload): void {
+    if (!this.options.orchestration.store.getDispatchContext(approval.dispatchId)?.remoteWorkerKey) return;
+    if (approval.status === 'pending') {
+      const deadlineAt = Date.parse(approval.createdAt) + 100_000;
+      const timer = setTimeout(() => this.schedule(), Math.max(0, deadlineAt - Date.now()));
+      timer.unref?.();
+      this.approvals.set(approval.approvalId, { approval, deadlineAt, timer });
+    }
+    this.schedule();
+  }
+
+  private async synchronizeApprovals(): Promise<void> {
+    const { collaboration, orchestration } = this.options;
+    const snapshot = collaboration.getSnapshot();
+    for (const [id, forwarded] of this.approvals) {
+      const local = orchestration.getLocalWorkerApproval(id);
+      const dispatch = orchestration.store.getDispatchContext(forwarded.approval.dispatchId);
+      const entry = dispatch?.remoteWorkerKey ? this.entries.get(dispatch.remoteWorkerKey) : undefined;
+      const task = entry ? this.current(entry) : undefined;
+      const grant = task ? collaboration.configuration.getProjectGrant(String(task.projectId)) : undefined;
+      const wire = snapshot?.entities.approval.find(approval => approval.id === id);
+      const matches = task && dispatch && task.remoteDispatchId === dispatch.id && task.status === 'running' &&
+        !task.stopRequested && !task.releaseRequested && !task.takenOver && grant?.authorized &&
+        grant.allowOriginApproval === true && grant.revision === entry?.bindingRevision;
+      const epoch = Number(task?.controlEpoch ?? 0);
+      if (!matches || !local || local.status !== 'pending' || forwarded.deadlineAt <= Date.now() || wire?.invalidated) {
+        if (forwarded.published && !wire?.invalidated) {
+          const decision = local?.status === 'approved' ? 'allow' : local?.status === 'denied' ? 'deny' : 'withdraw';
+          await collaboration.send('approval.observed', { approvalId: id, decision }).catch(() => undefined);
+        }
+        clearTimeout(forwarded.timer);
+        this.approvals.delete(id);
+        continue;
+      }
+      if (!forwarded.published) {
+        const sent = await collaboration.send('approval.request', {
+          approvalId: id, taskId: task.id, attemptId: task.attemptId, dispatchId: dispatch.id,
+          bindingRevision: grant.revision, controlEpoch: epoch, deadlineAt: forwarded.deadlineAt,
+          tool: local.toolName, description: local.message?.slice(0, 1000) ?? local.toolName, supported: true,
+        }).catch(() => undefined);
+        forwarded.published = sent?.status === 'sent';
+        continue;
+      }
+      if (wire?.decision !== 'allow' && wire?.decision !== 'deny') continue;
+      if (wire.attemptId !== task.attemptId || wire.dispatchId !== dispatch.id ||
+          wire.bindingRevision !== grant.revision || wire.controlEpoch !== epoch) continue;
+      const input = { id, dispatchId: dispatch.id, from: 'remote-origin' };
+      if (wire.decision === 'allow') orchestration.approve(input);
+      else orchestration.deny(input);
     }
   }
 

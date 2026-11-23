@@ -117,6 +117,15 @@ async function main() {
       else if (method === 'workerHookState') value = agentStatusStore.ingestHookEvent({
         ptyId: args[0], agentId: 'claude', state: args[1],
       });
+      else if (method === 'holdWorkerApproval') {
+        const [key, ptyId] = args;
+        const job = orchestration.handlePermissionHookRequest({
+          ptyId, providerHint: 'claude', eventName: 'PermissionRequest', rawPayload: {},
+          toolName: 'Shell', signal: new AbortController().signal,
+        });
+        void job.catch(() => {});
+        operations.set(key, job);
+      }
       else if (method === 'rejectInputContaining') rejectInputContaining = args[0];
       else if (method === 'workerStopExact') value = await workers.workerStopExact(args[0]);
       else if (method === 'retryPublication') value = await workers.retryPublication(...args);

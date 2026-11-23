@@ -822,14 +822,14 @@ export function registerOrchestrationIpc(ctx: IpcContext): { dispose: () => void
     schema: approveSchema,
     authorize,
     authorizeError,
-    handler: (payload) => act(() => requireService().approve(payload)),
+    handler: (payload) => act(() => requireService().decideWorkerApproval('allow', payload)),
   });
 
   handleSecure('orchestration:deny', {
     schema: denySchema,
     authorize,
     authorizeError,
-    handler: (payload) => act(() => requireService().deny(payload)),
+    handler: (payload) => act(() => requireService().decideWorkerApproval('deny', payload)),
   });
 
   handleSecure('orchestration:check', {
