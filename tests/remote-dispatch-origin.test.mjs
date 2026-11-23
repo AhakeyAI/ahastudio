@@ -1,33 +1,12 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { pathToFileURL } from 'node:url';
 import test from 'node:test';
 import { fixtureAvailable, startDevice, startHub, until } from './fixtures/collaboration-harness.mjs';
+import { createDispatchRepositories, git } from './fixtures/collaboration-git.mjs';
 
-const ORIGIN = 'https://github.com/fixture/remote-origin';
 const connected = device => until(() => device.call('getStatus'), status => status.connected);
-const git = (cwd, ...args) => execFileSync('git', ['-C', cwd, ...args], { windowsHide: true, encoding: 'utf8' }).trim();
-
-export async function createDispatchRepositories(root) {
-  const aRepo = join(root, 'repo-a');
-  const bRepo = join(root, 'repo-b');
-  const remote = join(root, 'test-origin.git');
-  await mkdir(aRepo);
-  git(aRepo, 'init', '-q', '-b', 'main');
-  await writeFile(join(aRepo, 'test.txt'), 'fixture\n');
-  git(aRepo, 'add', 'test.txt');
-  git(aRepo, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@local.invalid', 'commit', '-qm', 'Initial');
-  git(root, 'clone', '--bare', '-q', aRepo, remote);
-  git(root, 'clone', '-q', remote, bRepo);
-  git(aRepo, 'remote', 'add', 'origin', ORIGIN);
-  git(bRepo, 'remote', 'set-url', 'origin', ORIGIN);
-  const gitConfig = join(root, 'git-config');
-  await writeFile(gitConfig, '[url "' + pathToFileURL(remote).href + '"]\n\tinsteadOf = ' + ORIGIN + '\n');
-  return { aRepo, bRepo, environment: { GIT_CONFIG_GLOBAL: gitConfig } };
-}
 
 test('A uses one approved request per dispatch across manual, delegated and scheduled remote entry points', {
   skip: !fixtureAvailable, timeout: 120_000,
@@ -143,6 +122,8 @@ test('A uses one approved request per dispatch across manual, delegated and sche
     assert.equal(command.payload.agentId, 'claude');
   }
   await settle((await a.call('store.listDispatches')).find(row => row.taskId === scheduled.id));
+  const outside = await makeTask('Read ' + aRepo + '-unshared/private.txt');
+  await assert.rejects(a.call('orchestration.dispatchTask', { taskId: outside.id, to }), /共享仓库之外的绝对路径/);
   git(aRepo, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@local.invalid', 'commit', '--allow-empty', '-qm', 'Unpushed');
   const unpushed = await makeTask('Unpushed HEAD');
   await assert.rejects(a.call('orchestration.dispatchTask', { taskId: unpushed.id, to }), /尚未推送/);

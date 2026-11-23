@@ -333,6 +333,7 @@ export interface CodexPilotTurnRecord {
 }
 
 export interface OrchestrationDispatchRecord extends OrchestrationDispatchLocationFields {
+  remoteWorkerKey?: string;
   executionMode?: 'codex-app-server';
   providerSessionId?: string;
   codexTurn?: CodexPilotTurnRecord;

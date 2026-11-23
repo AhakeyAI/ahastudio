@@ -3,6 +3,8 @@ const { createInterface } = require('node:readline');
 const { createConnection } = require('node:net');
 const { once } = require('node:events');
 const { setTimeout: delay } = require('node:timers/promises');
+const { appendFile, mkdir, stat } = require('node:fs/promises');
+const { join } = require('node:path');
 
 async function main() {
   app.setPath('userData', process.argv[2]);
@@ -11,6 +13,9 @@ async function main() {
   const { OrchestrationService } = await import('../../dist-electron/orchestration/orchestration-service.js');
   const { OrchestrationStore } = await import('../../dist-electron/orchestration/orchestration-store.js');
   const { AgentStatusStore } = await import('../../dist-electron/agent/agent-status-store.js');
+  const { RemoteWorkerService } = await import('../../dist-electron/orchestration/remote-worker.js');
+  const { DaemonTerminalSessions, toDaemonUuid } = await import('../../dist-electron/daemon-terminal-sessions.js');
+  const { ensureTerminalDaemon } = await import('../../dist-electron/terminal-daemon/launcher.js');
   const credentials = await import('../../dist-electron/collaboration/device-credential.js');
   let dropAction;
   let delayDispatch = false;
@@ -23,6 +28,15 @@ async function main() {
   const eventCursors = [];
   let orchestration;
   let store;
+  let agentStatusStore;
+  let workers;
+  let daemon;
+  let daemonDir;
+  let proofDir;
+  let pausePhase;
+  let clockOffset = 0;
+  const live = new Set();
+  const never = () => new Promise(() => {});
   let confirmProject = true;
   const operations = new Map();
   const service = new CollaborationService({
@@ -79,14 +93,76 @@ async function main() {
       else if (method === 'posts') value = posts.get(args[0]) ?? 0;
       else if (method === 'dispatchPosts') value = dispatchPosts;
       else if (method === 'setConfirmProject') confirmProject = args[0];
+      else if (method === 'advanceClock') clockOffset += args[0];
       else if (method === 'startOrchestration') {
         const cwd = args[0];
         store = OrchestrationStore.forUserDataDir(() => app.getPath('userData'));
+        agentStatusStore = new AgentStatusStore();
         orchestration = new OrchestrationService({
-          store, agentStatusStore: new AgentStatusStore(), writePty: () => {},
+          store, agentStatusStore, now: () => Date.now() + clockOffset,
+          isPtyAlive: ptyId => live.has(ptyId),
+          writePty: async (ptyId, data) => {
+            if (!daemon) return { ok: true };
+            const result = await daemon.input(ptyId, data);
+            if (result.ok && pausePhase === 'possible' && data.includes('b-worker-cue-possible')) {
+              await appendFile(join(proofDir, 'paused'), 'possible\n');
+              await never();
+            }
+            return result;
+          },
+          spawnWorkerPty: async ({ cliId, cwd, launchKey }) => {
+            if (!launchKey || !daemon) throw new Error('No fake Worker is configured');
+            const ptyId = 'local-' + launchKey.terminalId;
+            const client = await ensureTerminalDaemon({ dataDir: daemonDir, runtimePath: process.execPath });
+            try {
+              await client.spawn(launchKey.spawnRequestId, {
+                terminalId: toDaemonUuid(ptyId), file: process.env.AHA_TEST_WORKER_RUNTIME ?? process.execPath,
+                args: [join(__dirname, 'collaboration-worker-cli.cjs'), proofDir, launchKey.terminalId],
+                cwd, cols: 100, rows: 25, label: cliId,
+                env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+              });
+            } finally { client.disconnect(); }
+            for (let retry = 0; retry < 100; retry++) {
+              if (await stat(join(proofDir, launchKey.terminalId + '.launch')).catch(() => null)) break;
+              await delay(25);
+            }
+            if (pausePhase === 'launching-partial') {
+              await appendFile(join(proofDir, 'paused'), 'launching-partial\n');
+              await never();
+            }
+            live.add(ptyId);
+            agentStatusStore.registerPane(ptyId, { agentId: cliId });
+            return { ptyId, cwd };
+          },
           getConfirmMode: () => 'auto', getDefaultCwd: () => cwd,
           remoteDispatch: { collaboration: service, confirmProjectCreation: async () => confirmProject },
-          staleSweepIntervalMs: 0,
+          staleSweepIntervalMs: 0, turnStartObserveTimeoutMs: 30, settleDelayMs: 10,
+        });
+      } else if (method === 'enableRemoteWorkers') {
+        [proofDir, pausePhase] = args;
+        await mkdir(proofDir, { recursive: true });
+        daemonDir = join(app.getPath('userData'), 'terminal-daemon');
+        daemon = new DaemonTerminalSessions({ dataDir: daemonDir, runtimePath: process.execPath }, {
+          data() {},
+          exit(event) { live.delete(event.ptyId); },
+        }, () => undefined);
+        workers = new RemoteWorkerService({
+          collaboration: service, orchestration, userData: app.getPath('userData'),
+          async recoverPty(terminalId, _cwd, cliId) {
+            const result = await daemon.recoverRemoteTerminal(terminalId);
+            if (result.snapshot) {
+              live.add(result.snapshot.ptyId);
+              if (!agentStatusStore.get(result.snapshot.ptyId)) {
+                agentStatusStore.registerPane(result.snapshot.ptyId, { agentId: cliId });
+              }
+            }
+            return result.state;
+          },
+          async checkpoint(row) {
+            if (row.phase !== pausePhase || pausePhase === 'possible') return;
+            await appendFile(join(proofDir, 'paused'), row.phase + '\n');
+            await never();
+          },
         });
       } else if (method === 'startOrchestrationCall') {
         const [key, operation, ...params] = args;
@@ -112,6 +188,7 @@ async function main() {
       send({ id, error: error.message, status: error.status, code: error.code });
     }
   }
+  await workers?.close();
   orchestration?.dispose();
   await service.close();
   app.quit();

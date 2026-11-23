@@ -27,6 +27,7 @@ import { registerSettingsIpc } from './ipc/settings.js';
 import { registerSettingsWindowIpc } from './ipc/settings-window.js';
 import { registerCollaborationIpc } from './ipc/collaboration.js';
 import type { CollaborationService } from './collaboration/service.js';
+import { RemoteWorkerService } from './orchestration/remote-worker.js';
 import { registerShellPtyIpc } from './ipc/shell-pty.js';
 import { isOrchestrationCliId, resolveMcpLaunchArgs } from './local-cli.js';
 import { registerWorkspaceFsIpc } from './ipc/workspace-fs.js';
@@ -91,6 +92,7 @@ let disposeOrchestration: (() => void) | null = null;
 let stopCodexWorkersOnQuit: (() => Promise<void> | null) | null = null;
 let waitingForCodexShutdown = false;
 let collaboration: CollaborationService | undefined;
+let remoteWorkers: RemoteWorkerService | undefined;
 
 const MIME_TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -384,7 +386,7 @@ app.whenReady().then(async () => {
       })).response === 0,
     },
     writePty: shellPtyCtrl.sendInput,
-    spawnWorkerPty: async ({ cliId, cwd, extraArgs }) => {
+    spawnWorkerPty: async ({ cliId, cwd, extraArgs, launchKey }) => {
       if (!cliId || !isOrchestrationCliId(cliId)) {
         throw new Error(`Worker CLI must be an agent CLI: ${cliId ?? '(none)'}`);
       }
@@ -393,6 +395,8 @@ app.whenReady().then(async () => {
         cliId,
         cwd,
         extraArgs,
+        terminalId: launchKey?.terminalId,
+        spawnRequestId: launchKey?.spawnRequestId,
         appearance: nativeTheme.shouldUseDarkColors ? 'dark' : 'light',
         waitForReady: { quietMs: 1_500, maxMs: 20_000 },
       });
@@ -568,6 +572,10 @@ app.whenReady().then(async () => {
       context
     )
   );
+  remoteWorkers = new RemoteWorkerService({
+    collaboration, orchestration: orchestrationService, userData: app.getPath('userData'),
+    recoverPty: shellPtyCtrl.recoverRemotePty,
+  });
   const orchestrationIpc = registerOrchestrationIpc(ipcCtx);
   const offPtyExit = shellPtyCtrl.onPtyExit((ptyId) => {
     orchestrationService.markPtyExited(ptyId);
@@ -615,14 +623,16 @@ app.on('before-quit', (event) => {
     event.preventDefault();
     return;
   }
+  const remoteWorkersClose = remoteWorkers?.close();
+  remoteWorkers = undefined;
   const collaborationClose = collaboration?.close();
   collaboration = undefined;
   const close = stopCodexWorkersOnQuit?.();
   stopCodexWorkersOnQuit = null;
-  if (close || collaborationClose) {
+  if (close || collaborationClose || remoteWorkersClose) {
     event.preventDefault();
     waitingForCodexShutdown = true;
-    void Promise.allSettled([close, collaborationClose]).then(results => {
+    void Promise.allSettled([close, collaborationClose, remoteWorkersClose]).then(results => {
       for (const result of results) {
         if (result.status === 'rejected') console.warn('[main] Shutdown did not complete:', result.reason);
       }

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { parseRemoteAgent, type RemoteTarget } from './dispatch-location-types.js';
 import { RemoteDispatchService, type RemoteDispatchOptions, type RemoteAgentCandidate } from './remote-dispatch.js';
+import type { RemoteWorkerLaunchKey } from './remote-worker.js';
 import { existsSync } from 'node:fs';
 import { resolve as resolveFsPath } from 'node:path';
 import { runGitCommand } from '../git/git-exec.js';
@@ -24,7 +25,7 @@ import type { CoordinatorRuntime, WorkerPaneCandidate } from './coordinator-runt
 import { hasLifecycleAuthority, reconcileLifecycleMessage } from './lifecycle-reconciliation.js';
 import { MailboxPointerDelivery } from './mailbox-pointer-delivery.js';
 import { RuntimeMessageWaiters, type MessageWake } from './mailbox-waiters.js';
-import { ACTIVE_DISPATCH_STATUSES } from './orchestration-lifecycle-graph.js';
+import { ACTIVE_DISPATCH_STATUSES, isActiveLocalDispatch } from './orchestration-lifecycle-graph.js';
 import {
   completionReportDispatchId,
   exposeMessage,
@@ -278,6 +279,7 @@ export interface OrchestrationServiceDependencies {
     cliId?: string;
     cwd?: string;
     extraArgs?: string[];
+    launchKey?: RemoteWorkerLaunchKey;
   }) => Promise<WorkerPaneCandidate | null>;
   codexPilot?: {
     enabled: () => boolean;
@@ -337,6 +339,7 @@ export class OrchestrationService {
   readonly approvals: PermissionApprovalManager;
   readonly proposals: DispatchProposalManager;
   private readonly remoteDispatch?: RemoteDispatchService;
+  private readonly remoteWorkerStarts = new Map<string, ReturnType<OrchestrationService['startWorker']>>();
   readonly peerPingPong = new PeerPingPongTracker();
   readonly stallWatchdog: BoardStallWatchdog;
   private readonly turnStopMonitor: WorkerTurnStopMonitor;
@@ -1648,7 +1651,16 @@ export class OrchestrationService {
     return latest && this.store.getRun(latest.runId)?.status === 'active' ? latest.depth : 0;
   }
 
+  private assertNoRemoteDelegation(callerPaneId: string): void {
+    const last = this.store.getActiveDispatchForIdentity(callerPaneId, callerPaneId) ??
+      this.store.listDispatches().filter(row => row.assigneePaneId === callerPaneId && !row.releasedAt).at(-1);
+    if (last?.remoteWorkerKey) {
+      throw new OrchestrationError('operation_rejected', '远端 Worker 不允许嵌套派发。');
+    }
+  }
+
   private assertCanDelegateFrom(callerPaneId: string): void {
+    this.assertNoRemoteDelegation(callerPaneId);
     const nextDepth = this.resolveCallerDepth(callerPaneId) + 1;
     if (nextDepth > this.maxDepth) {
       throw new OrchestrationError(
@@ -1975,6 +1987,7 @@ export class OrchestrationService {
     if (input.callerPaneId !== undefined) this.authorizeRunAccess(task.runId, input.callerPaneId);
     const from = input.callerPaneId ?? (input.from?.trim() || 'coordinator');
     const assignee = input.to?.trim() || '';
+    this.assertNoRemoteDelegation(from);
 
     if (input.dryRun) {
       const dryRun = this.store.getRun(task.runId);
@@ -2322,6 +2335,7 @@ export class OrchestrationService {
 
     const from = input.from?.trim() || 'coordinator';
     const workerCliId = input.workerCliId?.trim() || undefined;
+    this.assertNoRemoteDelegation(from);
     if (input.autoSpawnWorkers) {
       if (!workerCliId) {
         throw new OrchestrationError(
@@ -4404,7 +4418,17 @@ export class OrchestrationService {
     };
   }
 
-  async workerStart(input: {
+  workerStart(input: Parameters<OrchestrationService['startWorker']>[0]): ReturnType<OrchestrationService['startWorker']> {
+    const key = input.launchKey?.key;
+    if (!key) return this.startWorker(input);
+    const pending = this.remoteWorkerStarts.get(key);
+    if (pending) return pending;
+    const job = this.startWorker(input).finally(() => this.remoteWorkerStarts.delete(key));
+    this.remoteWorkerStarts.set(key, job);
+    return job;
+  }
+
+  private async startWorker(input: {
     from?: string;
     callerPaneId?: string;
     runId?: string;
@@ -4440,6 +4464,7 @@ export class OrchestrationService {
     keepOpen?: boolean;
     mcpEnabled?: boolean;
     role?: string;
+    launchKey?: RemoteWorkerLaunchKey;
   }): Promise<{
     dispatch: OrchestrationDispatchRecord;
     task: OrchestrationTaskRecord;
@@ -4455,6 +4480,21 @@ export class OrchestrationService {
     injected: boolean;
     briefBoardSeq?: number;
   }> {
+    const launchKey = input.launchKey;
+    if (launchKey) {
+      const dispatch = this.store.listDispatches().find(row => row.remoteWorkerKey === launchKey.key);
+      if (dispatch) {
+        return {
+          dispatch, task: this.store.requireTask(dispatch.taskId), run: this.store.requireRun(dispatch.runId),
+          ptyId: dispatch.assigneePaneId ?? null, worktreePath: dispatch.worktreePath ?? null, branch: dispatch.branch ?? null,
+          ownsWorktree: dispatch.ownsWorktree ?? false, ownsPane: dispatch.ownsPane ?? false, cliId: dispatch.cliId ?? '',
+          model: dispatch.model ?? null, effort: dispatch.effort ?? null, injected: Boolean(dispatch.promptSentAt),
+        };
+      }
+      if (!input.cliId || input.terminal || input.noWorktree || input.reviewOf || input.reviewRun || input.readOnly) {
+        throw new OrchestrationError('operation_rejected', '远端 Worker 必须使用批准的 Agent 和独立 worktree。');
+      }
+    }
     const from = input.from?.trim() || 'coordinator';
     if (CODEX_WORKER_ID.test(from)) throw new OrchestrationError('operation_rejected', 'Headless read-only Workers cannot start other Workers.');
     const callerDispatch = this.store.getActiveDispatchForIdentity(from, from);
@@ -4576,6 +4616,7 @@ export class OrchestrationService {
     reusingTerminal: string | undefined,
     launchConfig: ReturnType<typeof resolveWorkerLaunchConfig>,
   ): ReturnType<OrchestrationService['workerStart']> {
+    const launchKey = input.launchKey;
     // Resolve or create Run and Task.
     const normalizedInputContext = this.redactTaskContext(normalizeTaskContext(input));
     let task: OrchestrationTaskRecord;
@@ -5009,13 +5050,17 @@ export class OrchestrationService {
           taskId: task.id,
           taskTitle: task.taskTitle,
           name: input.name,
-          worktree: reviewTarget ? false : input.worktree,
+          worktree: launchKey?.worktreePath ?? (reviewTarget ? false : input.worktree),
           noWorktree: reviewTarget ? true : input.noWorktree,
-          branch: input.branch,
-          baseBranch: effectiveBaseBranch,
+          branch: launchKey?.branch ?? input.branch,
+          baseBranch: launchKey?.baseCommit ?? effectiveBaseBranch,
           reusingTerminalCwd,
+          requireNewBranch: Boolean(launchKey),
         });
 
+    if (launchKey && (placement.baseCommit !== launchKey.baseCommit || launchConfig.cliId !== input.cliId)) {
+      throw new OrchestrationError('operation_rejected', 'Worker 放置结果与批准的基线或 Agent 不符。');
+    }
     const usePilot = !reusingTerminal && launchConfig.cliId === 'codex' &&
       (input.readOnly === true || Boolean(reviewTarget || reviewRunTarget)) && this.codexPilot?.enabled();
     const pilot = usePilot
@@ -5029,6 +5074,7 @@ export class OrchestrationService {
           task,
           cliId: launchConfig.cliId,
           cwd: placement.cwd,
+          launchKey,
           extraArgs: usePilot
             ? [...launchConfig.extraArgs, '--sandbox', 'read-only', '--ask-for-approval', 'on-request']
             : launchConfig.extraArgs,
@@ -5071,6 +5117,7 @@ export class OrchestrationService {
     try {
       ctx = this.store.createDispatchContext({
         taskId: task.id,
+        remoteWorkerKey: launchKey?.key,
         assigneeHandle: pilot?.id ?? ptyId!,
         assigneePaneId: ptyId,
         ...(pilot ? { providerSessionId: pilot.sessionId } : {}),
@@ -5157,6 +5204,13 @@ export class OrchestrationService {
       });
     };
     if (ownsPane && ptyId) announcePane(ptyId);
+    if (launchKey) {
+      return {
+        dispatch: ctx, task, run, ptyId, worktreePath: placement.worktreePath, branch: placement.branch,
+        ownsWorktree: placement.ownsWorktree, ownsPane, cliId: launchConfig.cliId,
+        model: launchConfig.model, effort: launchConfig.effort, injected: false,
+      };
+    }
 
     const coordinatorHandle = callerDispatch ? `dispatch:${callerDispatch.id}` : `run:${run.id}`;
     const effectiveMcpEnabled =
@@ -5308,6 +5362,32 @@ export class OrchestrationService {
       injected: true,
       ...(typeof auditMsg.boardSeq === 'number' ? { briefBoardSeq: auditMsg.boardSeq } : {}),
     };
+  }
+
+  async injectRemoteWorker(dispatchId: string, role: string): Promise<boolean> {
+    const dispatch = this.store.getDispatchContext(dispatchId);
+    const ptyId = dispatch?.assigneePaneId;
+    if (!dispatch?.remoteWorkerKey || !ptyId || !isActiveLocalDispatch(dispatch) ||
+        dispatch.promptSentAt || !this.isPaneAlive(ptyId)) return false;
+    const task = this.store.requireTask(dispatch.taskId);
+    const prompt = this.buildWorkerDispatchBrief({
+      taskId: task.id, dispatchId, runId: task.runId, taskSpec: task.spec, taskContext: task.taskContext,
+      coordinatorHandle: 'run:' + task.runId, workerHandle: dispatch.assigneeHandle,
+      worktreePath: dispatch.worktreePath, branch: dispatch.branch, canDispatchSubWorkers: false, role,
+      mcpEnabled: this.isMcpEnabledForCliDep?.(dispatch.cliId ?? '') ?? false,
+    });
+    const result = await deliverAndObserveAgentTurn({
+      ptyId, prompt, submit: true, agentStatusStore: this.agentStatusStore, writePty: this.writePty,
+      isPaneAlive: id => this.isPaneAlive(id), settleDelayMs: this.settleDelayMs,
+      readScreen: this.terminalTracker ? id => this.terminalTracker!.captureTail(id, 4000) : undefined,
+      getLastOutputAtMs: this.terminalTracker ? id => this.terminalTracker!.getLastOutputAtMs(id) : undefined,
+      observeTimeoutMs: this.turnStartObserveTimeoutMs,
+    });
+    if (!result.ok || result.promptDeferred) return false;
+    this.store.updateDispatchObservation(dispatchId, result.startObservation, { promptSent: true, refreshHeartbeat: true });
+    this.store.flushRemoteDispatch();
+    this.emitChanged('worker:started', dispatch.runId);
+    return true;
   }
 
   private async openCodexWorker(cwd: string, model: string | null) {

@@ -85,6 +85,7 @@ export async function startDevice(t, profile, environment) {
   let nextId = 0;
   return {
     close: process.close,
+    async kill() { child.child.kill(); await child.exited; },
     async call(method, ...args) {
       const id = ++nextId;
       process.write(JSON.stringify({ id, method, args }));

@@ -85,6 +85,7 @@ export class CollaborationService {
   private readonly inFlight = new Map<string, { content: string; job: Promise<CollaborationSendResult> }>();
   private closed = false;
   private readonly changeListeners = new Set<() => void>();
+  private receiptGuard?: (command: HubCommand) => Promise<boolean>;
   private pendingOpen: Promise<void> = Promise.resolve();
 
   constructor(private readonly options: ServiceOptions) {
@@ -108,6 +109,20 @@ export class CollaborationService {
   subscribe(listener: () => void): () => void {
     this.changeListeners.add(listener);
     return () => { this.changeListeners.delete(listener); };
+  }
+
+  guardTaskReceipts(check: (command: HubCommand) => Promise<boolean>): () => void {
+    this.receiptGuard = check;
+    return () => { if (this.receiptGuard === check) this.receiptGuard = undefined; };
+  }
+
+  async discardTaskReceipt(requestId: string): Promise<void> {
+    const key = this.key;
+    if (!key) return;
+    await this.state.updateDevice(key, device => ({
+      ...device!, outbox: device!.outbox?.filter(item =>
+        item.command.action !== 'task.receipt' || item.command.requestId !== requestId),
+    }));
   }
 
   getDispatchCancellation(requestId: string): DispatchCancellation | { requestId: string; status: 'pending' } | undefined {
@@ -363,6 +378,9 @@ export class CollaborationService {
       const cancelTimeout = command.action === 'dispatch.cancel' ? AbortSignal.timeout(2_500) : undefined;
       let value = pending.attempted ? await this.readReceipt(connection, link, command, cancelTimeout) : undefined;
       if (!value) {
+        if (command.action === 'task.receipt' && this.receiptGuard && !await this.receiptGuard(command)) {
+          return { status: 'queued' };
+        }
         if (!pending.attempted) {
           await this.state.updateDevice(key, device => {
             const entry = device!.outbox!.find(item => item.command.requestId === command.requestId);

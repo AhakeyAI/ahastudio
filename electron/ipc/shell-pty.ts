@@ -198,6 +198,7 @@ export function registerShellPtyIpc(ctx: IpcContext): {
   sendInput: (ptyId: string, data: string) => Promise<{ ok: boolean; error?: string }> | { ok: boolean; error?: string };
   createPty: (payload: {
     terminalId?: string;
+    spawnRequestId?: string;
     cwd?: string;
     cliId?: string;
     extraArgs?: string[];
@@ -211,6 +212,7 @@ export function registerShellPtyIpc(ctx: IpcContext): {
   onPtyExit: (cb: (ptyId: string) => void) => () => void;
   tracker: TerminalRuntimeTracker;
   isPtyAlive: (ptyId: string) => boolean;
+  recoverRemotePty: (terminalId: string, expectedCwd: string, cliId: string) => Promise<'missing' | 'exited' | 'alive'>;
 } {
   const authorize = mainWindowSenderPolicy(() => ctx.liveWindow()?.webContents.id ?? null);
   const authorizeError = 'Sender is not the main window';
@@ -492,6 +494,7 @@ export function registerShellPtyIpc(ctx: IpcContext): {
       return service.input(ptyId, data);
     },
     createPty: async (payload) => {
+      if (payload.spawnRequestId && !daemonService) throw new Error('远端 Worker 需要终端 daemon');
       const terminalId =
         payload.terminalId ??
         `orch-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
@@ -510,6 +513,7 @@ export function registerShellPtyIpc(ctx: IpcContext): {
 
       const createPayload = {
         terminalId,
+        spawnRequestId: payload.spawnRequestId,
         cwd,
         ...target,
         ...(payload.extraArgs && payload.extraArgs.length > 0 ? { extraArgs: payload.extraArgs } : {}),
@@ -545,6 +549,24 @@ export function registerShellPtyIpc(ctx: IpcContext): {
         lastOutputAt.delete(expectedPtyId);
         exitedPtys.delete(expectedPtyId);
       }
+    },
+    recoverRemotePty: async (terminalId, expectedCwd, cliId) => {
+      if (!daemonService) throw new Error('终端 daemon 尚未就绪');
+      const result = await daemonService.recoverRemoteTerminal(terminalId);
+      if (result.snapshot) {
+        const snapshot = result.snapshot;
+        if (resolve(snapshot.cwd) !== resolve(expectedCwd) || snapshot.label !== cliId) {
+          throw new Error('恢复的 daemon 终端与远端 Worker 身份不同');
+        }
+        if (!tracker.getTerminal(snapshot.ptyId)) {
+          tracker.registerPty({
+            ptyId: snapshot.ptyId, cwd: snapshot.cwd, cliId, shellId: null,
+            cols: snapshot.cols, rows: snapshot.rows, replayBase64: snapshot.replay,
+          });
+          ctx.agentStatusStore?.registerPane(snapshot.ptyId, { agentId: cliId });
+        }
+      }
+      return result.state;
     },
     closePty: async (ptyId: string) => {
       const result = (await service.close(ptyId)) as { ok?: boolean; error?: string } | undefined;

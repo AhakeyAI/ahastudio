@@ -231,6 +231,22 @@ export class DaemonTerminalSessions {
     }
   }
 
+  async recoverRemoteTerminal(terminalId: string): Promise<{ state: 'missing' | 'exited' | 'alive'; snapshot?: Snapshot }> {
+    const ptyId = 'local-' + terminalId;
+    const daemonId = toDaemonUuid(ptyId);
+    return this.withClient(async client => {
+      const record = (await client.inventory()).find(item => item.terminalId === daemonId);
+      if (!record) return { state: 'missing' };
+      if (record.exited) return { state: 'exited' };
+      this.ptyToDaemonId.set(ptyId, daemonId);
+      this.daemonToPtyId.set(daemonId, ptyId);
+      const snapshot = await client.attach(daemonId, true);
+      if (snapshot.exited) return { state: 'exited' };
+      this.attachedDaemonIds.add(daemonId);
+      return { state: 'alive', snapshot: { ...snapshot, ptyId } };
+    });
+  }
+
   async create(payload: LocalTerminalLaunch): Promise<Snapshot> {
     const ptyId = payload.terminalId ? `local-${payload.terminalId}` : `shell-${randomUUID()}`;
     const daemonId = toDaemonUuid(ptyId);
@@ -285,7 +301,7 @@ export class DaemonTerminalSessions {
       const file = resolveAbsoluteExecutable(integration.file, env);
       const label = (payload.cliId ?? payload.shellId ?? '').slice(0, 256);
 
-      await client.spawn(randomUUID(), {
+      await client.spawn(payload.spawnRequestId ?? randomUUID(), {
         terminalId: daemonId,
         label,
         file,

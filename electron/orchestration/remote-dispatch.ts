@@ -87,11 +87,13 @@ function relativeText(text: string, root: string, cwd: string): string {
   for (const path of [cwd, root].sort((a, b) => b.length - a.length)) {
     for (const spelling of new Set([path, path.replace(/\\/g, '/')])) {
       const escaped = spelling.replace(/[.*+?^$\x7b\x7d()|[\]\\]/g, '\\$&');
-      const matcher = new RegExp(escaped + '(?:[\\\\/])?', process.platform === 'win32' ? 'gi' : 'g');
+      const matcher = new RegExp(escaped + '([\\\\/][^\\s"\\x27\\x60),;]*|(?=$|[\\s"\\x27\\x60),:;]))',
+        process.platform === 'win32' ? 'gi' : 'g');
       const location = relativePath(path, root, root);
-      result = result.replace(matcher, match => {
-        const hasSlash = /[\\/]$/.test(match);
-        return (location === '.' && hasSlash ? '' : location) + (location !== '.' && hasSlash ? '/' : '');
+      result = result.replace(matcher, (_match, suffix: string) => {
+        if (!suffix) return location;
+        const slashes = suffix.replace(/\\/g, '/');
+        return location === '.' ? slashes.slice(1) : location + slashes;
       });
     }
   }

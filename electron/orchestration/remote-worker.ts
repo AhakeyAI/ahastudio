@@ -1,0 +1,381 @@
+import { createHash } from 'node:crypto';
+import { lstat, readFile } from 'node:fs/promises';
+import { basename, dirname, join } from 'node:path';
+import { HubHttpError } from '../collaboration/connection.js';
+import type { HubCommand, HubEntity } from '../collaboration/protocol.js';
+import type { CollaborationService } from '../collaboration/service.js';
+import type { ProjectAuthorization } from '../collaboration/state.js';
+import { toDaemonUuid } from '../daemon-terminal-sessions.js';
+import { runGitCommand } from '../git/git-exec.js';
+import { AtomicSnapshotWriter } from '../persistence/atomic-snapshot-writer.js';
+import { isActiveLocalDispatch } from './orchestration-lifecycle-graph.js';
+import type { OrchestrationService } from './orchestration-service.js';
+import type { OrchestrationTaskContext } from './orchestration-types.js';
+
+export interface RemoteWorkerLaunchKey {
+  key: string;
+  terminalId: string;
+  spawnRequestId: string;
+  worktreePath: string;
+  branch: string;
+  baseCommit: string;
+}
+
+type Phase = 'intent' | 'received' | 'launching' | 'bound' | 'possible' | 'confirmed' |
+  'reconcile' | 'rejected' | 'failed';
+interface Failure { code: string; message: string }
+interface Intent {
+  key: string;
+  account: string;
+  taskId: string;
+  attemptId: string;
+  requestId: string;
+  phase: Phase;
+  bindingRevision?: number;
+  launch?: RemoteWorkerLaunchKey;
+  localDispatchId?: string;
+  failure?: Failure;
+}
+
+export interface RemoteWorkerOptions {
+  collaboration: CollaborationService;
+  orchestration: OrchestrationService;
+  userData: string;
+  recoverPty: (terminalId: string, cwd: string, cliId: string) => Promise<'missing' | 'exited' | 'alive'>;
+  checkpoint?: (value: Readonly<Intent>) => Promise<void> | void;
+}
+
+class Refusal extends Error {
+  constructor(readonly code: string, message: string) { super(message); }
+}
+
+function digest(...parts: string[]): string {
+  return createHash('sha256').update(JSON.stringify(parts)).digest('hex');
+}
+
+function evidence(value: unknown): Failure {
+  return value instanceof Refusal ? { code: value.code, message: value.message } :
+    { code: 'WORKER_START_FAILED', message: '执行设备未能启动指定 Worker。' };
+}
+
+function launchKey(row: Intent, directory: string, baseCommit: string): RemoteWorkerLaunchKey {
+  const suffix = digest(row.account, row.requestId, row.attemptId).slice(0, 32);
+  return {
+    key: row.key,
+    terminalId: 'remote-' + suffix,
+    spawnRequestId: toDaemonUuid('remote-spawn-' + suffix),
+    worktreePath: join(dirname(directory), basename(directory) + '.aha-worktrees', 'remote-' + suffix),
+    branch: 'aha/worker/remote-' + suffix,
+    baseCommit,
+  };
+}
+
+export class RemoteWorkerService {
+  private readonly writer: AtomicSnapshotWriter;
+  private readonly loaded: Promise<void>;
+  private readonly unsubscribe: () => void;
+  private readonly removeGuard: () => void;
+  private readonly entries = new Map<string, Intent>();
+  private readonly attached = new Set<string>();
+  private pending?: Promise<void>;
+  private scheduled = false;
+  private closed = false;
+
+  constructor(private readonly options: RemoteWorkerOptions) {
+    const file = join(options.userData, 'collaboration', 'incoming.json');
+    this.writer = new AtomicSnapshotWriter(() => file, { fileMode: 0o600, directoryMode: 0o700 });
+    this.loaded = this.load(file);
+    this.unsubscribe = options.collaboration.subscribe(() => this.schedule());
+    this.removeGuard = options.collaboration.guardTaskReceipts(command => this.guardReceipt(command));
+    this.schedule();
+  }
+
+  private async load(file: string): Promise<void> {
+    try {
+      const value = JSON.parse(await readFile(file, 'utf8')) as { version?: number; intents?: Intent[] };
+      if (value.version !== 1 || !Array.isArray(value.intents)) throw new Error('远端接单记录格式无效');
+      for (const entry of value.intents) this.entries.set(entry.key, entry);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+  }
+
+  private scope() {
+    const status = this.options.collaboration.getStatus();
+    return !this.closed && status.connected && status.account && status.deviceId ? {
+      account: JSON.stringify([status.account.hubUrl, status.account.ownerId, status.deviceId]), deviceId: status.deviceId,
+    } : undefined;
+  }
+
+  private current(entry: Intent): HubEntity | undefined {
+    const scope = this.scope();
+    if (!scope || scope.account !== entry.account) return undefined;
+    return this.options.collaboration.getSnapshot()?.entities.task.find(task =>
+      task.id === entry.taskId && task.attemptId === entry.attemptId &&
+      task.targetDeviceId === scope.deviceId && typeof task.sourceDeviceId === 'string');
+  }
+
+  private schedule(): void {
+    if (this.closed) return;
+    this.scheduled = true;
+    if (this.pending) return;
+    this.pending = this.loaded.then(async () => {
+      while (!this.closed && this.scheduled) {
+        this.scheduled = false;
+        await this.advance();
+      }
+    }).catch(error => console.warn('[collaboration] Remote Worker could not be advanced:', error))
+      .finally(() => { this.pending = undefined; if (this.scheduled) this.schedule(); });
+  }
+
+  async close(): Promise<void> {
+    this.closed = true;
+    this.unsubscribe();
+    this.removeGuard();
+    await this.pending;
+    this.writer.close();
+  }
+
+  private async save(row: Intent, update: Partial<Intent>): Promise<Intent> {
+    const next = { ...row, ...update };
+    const replacement = new Map(this.entries);
+    replacement.set(next.key, next);
+    await this.writer.write(() => JSON.stringify({ version: 1, intents: [...replacement.values()] }));
+    this.entries.set(next.key, next);
+    if (row.phase !== next.phase) {
+      await this.options.checkpoint?.(next);
+    }
+    return next;
+  }
+
+  private async advance(): Promise<void> {
+    const scope = this.scope();
+    if (!scope) return;
+    const tasks = this.options.collaboration.getSnapshot()?.entities.task ?? [];
+    for (const task of tasks) {
+      if (this.closed || this.scope()?.account !== scope.account) break;
+      if (task.targetDeviceId !== scope.deviceId || typeof task.sourceDeviceId !== 'string' ||
+          typeof task.requestId !== 'string' || typeof task.attemptId !== 'string' ||
+          task.stopRequested || task.releaseRequested) continue;
+      if (['released', 'stopped', 'rejected', 'failed'].includes(String(task.status))) continue;
+      const key = digest(scope.account, task.id, task.attemptId);
+      let entry = this.entries.get(key);
+      if (!entry && (task.status === 'offered' || task.status === 'received')) {
+        entry = await this.save({
+          key, account: scope.account, taskId: task.id, requestId: task.requestId, attemptId: task.attemptId, phase: 'intent',
+        }, task.status === 'received' ? {
+          phase: 'reconcile', failure: { code: 'MISSING_RECEIPT_EVIDENCE', message: '找不到本机接单记录。' },
+        } : {});
+      }
+      if (entry) await this.process(entry);
+    }
+  }
+
+  private async authorization(row: Intent, task: HubEntity, capacity: boolean): Promise<ProjectAuthorization> {
+    const { collaboration, orchestration } = this.options;
+    const local = collaboration.configuration.getDeviceConfig();
+    const snapshot = collaboration.getSnapshot();
+    const device = snapshot?.entities.device.find(d => d.id === task.targetDeviceId);
+    if (!local?.acceptingTasks || device?.revoked || device?.acceptingTasks !== true) {
+      throw new Refusal('TARGET_NOT_ACCEPTING_TASKS', '执行设备当前未开启接单。');
+    }
+    if (!local.agents.some(a => a.agentId === task.agentId && a.available)) {
+      throw new Refusal('AGENT_UNAVAILABLE', '批准的 Agent 在执行设备上已不可用。');
+    }
+    const grant = await collaboration.configuration.resolveProject(String(task.projectId)).catch(() => {
+      throw new Refusal('PROJECT_NOT_AUTHORIZED', '执行设备上的仓库授权已失效。');
+    });
+    if (!grant.allowRemotePush) throw new Refusal('REMOTE_PUSH_NOT_ALLOWED', '执行设备未授权成果分支推送。');
+    const binding = snapshot?.entities.binding.find(binding => binding.projectId === task.projectId &&
+      binding.deviceId === task.targetDeviceId);
+    if (binding?.state !== 'ready' || binding.bindingRevision !== grant.revision) {
+      throw new Refusal('BINDING_REVISION_CONFLICT', '当前项目授权代次与 Hub 不一致。');
+    }
+    if (capacity && orchestration.store.listDispatches().filter(isActiveLocalDispatch)
+      .filter(dispatch => dispatch.remoteWorkerKey !== row.key).length >= local.maxConcurrency) {
+      throw new Refusal('LOCAL_CAPACITY', '执行设备的本机 Worker 已满额。');
+    }
+    return grant;
+  }
+
+  private async guardReceipt(command: HubCommand): Promise<boolean> {
+    const entry = [...this.entries.values()].find(row => row.taskId === command.payload.taskId &&
+      row.attemptId === command.payload.attemptId && row.account === this.scope()?.account);
+    if (!entry) return true;
+    const task = this.current(entry);
+    if (!task || task.stopRequested || task.releaseRequested || task.status !== 'offered' || entry.phase !== 'intent') return false;
+    const grant = await this.authorization(entry, task, true).catch(() => undefined);
+    return grant?.revision === command.payload.bindingRevision && this.current(entry)?.status === 'offered' &&
+      this.current(entry)?.stopRequested !== true;
+  }
+
+  private async process(row: Intent): Promise<void> {
+    const task = this.current(row);
+    if (!task || task.stopRequested || task.releaseRequested) return;
+    if (row.phase === 'possible') {
+      if (row.launch) {
+        await this.options.recoverPty(row.launch.terminalId, row.launch.worktreePath, String(task.agentId))
+          .catch(() => undefined);
+      }
+      await this.reconcile(row, '注入结果不确定，请在执行设备核对。');
+      return;
+    }
+    if (row.phase === 'confirmed' && row.launch && !this.attached.has(row.key)) {
+      const terminal = await this.options.recoverPty(row.launch.terminalId, row.launch.worktreePath, String(task.agentId))
+        .catch(() => 'unknown');
+      if (terminal !== 'alive') {
+        await this.reconcile(row, '任务已注入，但重启后无法复核 Worker 窗格。');
+        return;
+      }
+      this.attached.add(row.key);
+    }
+    if (row.phase === 'confirmed' || row.phase === 'reconcile' || row.phase === 'rejected' || row.phase === 'failed') {
+      await this.publish(row, task);
+      return;
+    }
+
+    if (row.phase === 'intent') {
+      try {
+        if (task.status === 'offered') {
+          const grant = await this.authorization(row, task, true);
+          if (grant.revision !== row.bindingRevision) {
+            const base = String(task.baseCommit);
+            if (!/^[a-f0-9]{40}$/.test(base) ||
+                (await runGitCommand(['fetch', '--no-tags', 'origin', base], { cwd: grant.mount.path })
+                  .catch(() => undefined))?.exitCode !== 0 ||
+                (await runGitCommand(['cat-file', '-e', base + '^{commit}'], { cwd: grant.mount.path, readOnly: true })).exitCode !== 0) {
+              throw new Refusal('BASE_COMMIT_UNAVAILABLE', '共享仓库的 origin 无法提供批准的基线提交。');
+            }
+            row = await this.save(row, { bindingRevision: grant.revision });
+          }
+          const now = this.current(row);
+          if (now?.status !== 'offered' || now.stopRequested || now.releaseRequested) return;
+          const result = await this.options.collaboration.send('task.receipt', {
+            taskId: row.taskId, attemptId: row.attemptId, bindingRevision: row.bindingRevision,
+          }, 'r:' + row.taskId + ':' + row.attemptId);
+          if (result.status !== 'sent' || result.value.status !== 'received') return;
+        } else if (task.status !== 'received' || task.bindingRevision !== row.bindingRevision) {
+          await this.reconcile(row, 'Hub 回执与本机接单证据不符。');
+          return;
+        }
+        row = await this.save(row, { phase: 'received' });
+      } catch (error) {
+        if (error instanceof HubHttpError) return;
+        const now = this.current(row);
+        if (now?.status === 'offered' && !now.stopRequested) {
+          await this.publish(await this.save(row, { phase: 'rejected', failure: evidence(error) }), now);
+        }
+        return;
+      }
+    }
+    const latest = this.current(row);
+    if (!latest || latest.status === 'offered' || latest.stopRequested || latest.releaseRequested) return;
+    try {
+      const grant = await this.authorization(row, latest, row.phase !== 'bound');
+      if (row.bindingRevision !== grant.revision) throw new Refusal('BINDING_REVISION_CONFLICT', '项目授权已更新。');
+      if (row.phase === 'received') {
+        row = await this.save(row, { phase: 'launching', launch: launchKey(row, grant.mount.path, String(latest.baseCommit)) });
+      }
+      if (!this.current(row) || this.current(row)?.stopRequested || this.current(row)?.releaseRequested) return;
+      if (row.phase === 'launching') row = await this.ensureLaunch(row, latest, grant);
+      if (row.phase !== 'bound' || !row.launch || !row.localDispatchId) return;
+      const terminal = await this.options.recoverPty(row.launch.terminalId, row.launch.worktreePath, String(latest.agentId));
+      if (terminal !== 'alive' || !this.options.orchestration.store.getDispatchContext(row.localDispatchId)) {
+        await this.reconcile(row, '无法复核已绑定的 Worker 窗格。');
+        return;
+      }
+      const valid = this.current(row);
+      if (!valid || valid.stopRequested || valid.releaseRequested) return;
+      row = await this.save(row, { phase: 'possible' });
+      if (this.closed || !this.current(row) || this.current(row)?.stopRequested || this.current(row)?.releaseRequested) return;
+      if (!await this.options.orchestration.injectRemoteWorker(row.localDispatchId!, String(latest.role))) {
+        await this.reconcile(row, '注入结果不确定，请在执行设备核对。');
+        return;
+      }
+      row = await this.save(row, { phase: 'confirmed' });
+      this.attached.add(row.key);
+      await this.publish(row, latest);
+    } catch (error) {
+      if (row.phase === 'received' || row.phase === 'launching' && row.launch && await this.noLaunchEvidence(row, latest)) {
+        await this.publish(await this.save(row, { phase: 'failed', failure: evidence(error) }), latest);
+      } else {
+        await this.reconcile(row, '无法确认 Worker 的启动或送达状态。');
+      }
+    }
+  }
+
+  private async worktreeExists(path: string): Promise<boolean> {
+    try { await lstat(path); return true; }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false; throw error; }
+  }
+
+  private async noLaunchEvidence(row: Intent, task: HubEntity): Promise<boolean> {
+    const launch = row.launch!;
+    const kind = await this.options.recoverPty(launch.terminalId, launch.worktreePath, String(task.agentId))
+      .catch(() => 'unknown');
+    return kind === 'missing' && !await this.worktreeExists(launch.worktreePath).catch(() => true);
+  }
+
+  private async ensureLaunch(row: Intent, task: HubEntity, grant: ProjectAuthorization): Promise<Intent> {
+    const launch = row.launch!;
+    const { orchestration } = this.options;
+    const existing = orchestration.store.listDispatches().find(d => d.remoteWorkerKey === launch.key);
+    if (existing) return this.save(row, { phase: 'bound', localDispatchId: existing.id });
+    if (!await this.noLaunchEvidence(row, task)) return this.reconcile(row, '发现既有终端或 worktree，但缺少已绑定的运行映射。');
+    const now = this.current(row);
+    if (!now || now.stopRequested || now.releaseRequested) return row;
+    const runId = 'remote-' + row.key.slice(0, 24);
+    if (!orchestration.store.getRun(runId)) {
+      orchestration.runCreate({ id: runId, objective: String(task.taskTitle), from: 'coordinator' });
+    }
+    const wire = task.taskContext as { context?: string; constraints?: string[]; files?: string[]; acceptance?: string } | undefined;
+    const taskContext: OrchestrationTaskContext | undefined = wire && {
+      background: wire.context, constraints: wire.constraints, files: wire.files, acceptance: wire.acceptance,
+    };
+    const worker = await orchestration.workerStart({
+      runId, spec: String(task.task), taskTitle: String(task.taskTitle), role: String(task.role),
+      taskContext, cliId: String(task.agentId), model: typeof task.model === 'string' ? task.model : undefined,
+      effort: typeof task.effort === 'string' ? task.effort : undefined, cwd: grant.mount.path,
+      keepOpen: true, launchKey: launch,
+    });
+    if (!worker.ptyId || worker.ptyId !== 'local-' + launch.terminalId || worker.branch !== launch.branch ||
+        worker.dispatch.baseCommit !== launch.baseCommit) {
+      return this.reconcile(row, 'Worker 资源与预先保存的启动标识不符。');
+    }
+    orchestration.store.flushRemoteDispatch();
+    return this.save(row, { phase: 'bound', localDispatchId: worker.dispatch.id });
+  }
+
+  private async reconcile(row: Intent, message: string): Promise<Intent> {
+    const next = await this.save(row, { phase: 'reconcile', failure: { code: 'UNKNOWN_ACCEPTANCE', message } });
+    const current = this.current(next);
+    if (current) await this.publish(next, current);
+    return next;
+  }
+
+  private async publish(row: Intent, task: HubEntity): Promise<void> {
+    const current = this.current(row);
+    if (!current || current.stopRequested || current.releaseRequested) return;
+    const status = row.phase === 'confirmed' ? 'running' : row.phase;
+    if (task.status === status || current.status === status ||
+        status === 'running' && current.status !== 'received' ||
+        status === 'rejected' && current.status !== 'offered' ||
+        status === 'reconcile' && current.status === 'offered') return;
+    const payload = { taskId: row.taskId, attemptId: row.attemptId, status,
+      ...(row.localDispatchId && (status === 'running' || status === 'reconcile') ?
+        { remoteDispatchId: row.localDispatchId } : {}),
+      ...(status === 'rejected' || status === 'failed' ? { dispatchFailure: row.failure } : {}),
+      ...(status === 'failed' ? { exitConfirmed: true } : {}),
+      ...(status === 'reconcile' ? { output: row.failure?.message } : {}),
+    };
+    try {
+      await this.options.collaboration.send('task.event', payload, 'e:' + digest(row.key, status));
+      if (status === 'rejected') await this.options.collaboration.discardTaskReceipt('r:' + row.taskId + ':' + row.attemptId);
+    } catch (error) {
+      if (!(error instanceof HubHttpError)) throw error;
+      if (error.code === 'DISPATCH_NOT_OFFERED' && status === 'rejected') {
+        await this.reconcile(row, '接单回执和拒绝相遇，需核对执行设备状态。');
+      }
+    }
+  }
+}

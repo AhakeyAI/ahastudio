@@ -1405,6 +1405,7 @@ export class OrchestrationStore {
 
   createDispatchContext(input: Partial<OrchestrationDispatchLocationFields> & {
     taskId: string;
+    remoteWorkerKey?: string;
     providerSessionId?: string;
     assigneeHandle: string;
     assigneePaneId?: string | null;
@@ -1542,6 +1543,7 @@ export class OrchestrationStore {
       depth,
       assigneeHandle,
       executionLocation,
+      ...(input.remoteWorkerKey ? { remoteWorkerKey: input.remoteWorkerKey } : {}),
       ...(remote ? {
         targetDeviceId: input.targetDeviceId,
         requestId: input.requestId,

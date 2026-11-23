@@ -7,6 +7,7 @@ import { applyShellIntegration } from './shell-integration/index.js';
 
 export interface LocalTerminalLaunch {
   terminalId?: string;
+  spawnRequestId?: string;
   cliId?: OrchestrationCliId;
   shellId?: LocalShellId;
   cwd?: string;
