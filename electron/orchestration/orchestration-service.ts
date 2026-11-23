@@ -6332,10 +6332,14 @@ export class OrchestrationService {
   }> {
     const rawTarget = this.resolveTargetDispatch(input);
     const dispatch = this.store.resolveDispatchLineage(rawTarget.id) ?? rawTarget;
+    if (dispatch.executionLocation === 'remote') {
+      const remote = await this.requireRemoteDispatch().stop(dispatch);
+      return { dispatch: remote, closedPane: false, removedWorktree: false, stoppedHelperIds: [] };
+    }
     return this.mutateWorkerResources(dispatch, () => this.stopWorker(dispatch, input, visitedDispatchIds));
   }
 
-  async stopRemoteWorkerLineage(expectedKey: string, isCurrent: () => boolean) {
+  async stopRemoteWorkerLineage(expectedKey: string, isCurrent: () => boolean, reason: string) {
     const head = () => this.store.listDispatches().filter(row => row.remoteWorkerKey === expectedKey).at(-1);
     const dispatch = head();
     if (!dispatch || !isCurrent()) return { status: 'ended' as const, message: '原执行已结束' };
@@ -6343,7 +6347,7 @@ export class OrchestrationService {
       if (!isCurrent() || head()?.id !== dispatch.id) {
         return { status: 'ended' as const, message: '原执行已结束' };
       }
-      const result = await this.stopWorker(dispatch, { reason: '远端任务已请求释放', force: true }, new Set());
+      const result = await this.stopWorker(dispatch, { reason, force: true }, new Set());
       this.store.flushRemoteDispatch();
       return { status: 'stopped' as const, ...result };
     });

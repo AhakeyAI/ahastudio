@@ -647,8 +647,8 @@ export function OrchestrationBoardPanel({
     }
   };
 
-  const handleReleaseOrStop = async (member: BoardMemberCard) => {
-    if (member.isSettled) {
+  const handleReleaseOrStop = async (member: BoardMemberCard, stop = !member.isSettled) => {
+    if (!stop) {
       const api = window.vibeMeet.orchestration?.workerRelease;
       if (!api) return;
       setBusyId(`rel:${member.dispatchId}`);
@@ -666,7 +666,7 @@ export function OrchestrationBoardPanel({
       try {
         const res = await api({ dispatchId: member.dispatchId, reason: 'Stopped from Board panel' });
         if (!res.ok) onNotify?.(res.error);
-        else onNotify?.('已终止 Worker');
+        else onNotify?.(member.remoteStopAvailable === undefined ? '已终止 Worker' : '停止请求已发送');
       } finally {
         setBusyId(null);
       }
@@ -1854,12 +1854,20 @@ export function OrchestrationBoardPanel({
                           title={member.isSettled ? '释放 Worker 与工作树' : '终止 Worker'}
                           disabled={
                             busyId === `rel:${member.dispatchId}` ||
-                            busyId === `stop:${member.dispatchId}`
+                            busyId === `stop:${member.dispatchId}` ||
+                            (!member.isSettled && member.remoteStopAvailable === false)
                           }
                           onClick={() => void handleReleaseOrStop(member)}
                         >
                           {member.isSettled ? <Trash2 size={12} /> : <Square size={11} />}
                         </button>
+                        {member.isSettled && member.remoteStopAvailable && (
+                          <button type="button" className="wrp-icon-btn is-danger" title="停止远端 Worker"
+                            disabled={busyId === `stop:${member.dispatchId}` || busyId === `rel:${member.dispatchId}`}
+                            onClick={() => void handleReleaseOrStop(member, true)}>
+                            <Square size={11} />
+                          </button>
+                        )}
                       </div>
                     )}
                     {(member.canTriggerReview || member.canIntegrate) && (

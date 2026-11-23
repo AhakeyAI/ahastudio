@@ -210,6 +210,24 @@ export class RemoteDispatchService {
     }
   }
 
+  async stop(proxy: OrchestrationDispatchRecord): Promise<OrchestrationDispatchRecord> {
+    const { collaboration } = this.options;
+    if (accountScope(collaboration.getStatus()) !== proxy.remoteAccount || !proxy.hubTaskId || !proxy.attemptId) {
+      throw rejected('远端任务身份无法核对。');
+    }
+    if (['stopped', 'released', 'stop_pending', 'release_pending'].includes(proxy.remoteState ?? '')) return proxy;
+    const requestId = 'stop:' + createHash('sha256').update(proxy.remoteAccount + ':' + proxy.attemptId).digest('hex');
+    const result = await collaboration.send('task.control', {
+      taskId: proxy.hubTaskId, attemptId: proxy.attemptId, operation: 'stop',
+    }, requestId);
+    if (result.status === 'sent') this.apply(proxy, result.value, collaboration.getStatus().connected && !proxy.remoteSyncStale);
+    else if (this.store.updateRemoteDispatch(proxy.id, { remoteState: 'stop_pending' })) {
+      this.store.flushRemoteDispatch();
+      this.emit('dispatch:remote-stop', proxy.runId);
+    }
+    return this.store.getDispatchContext(proxy.id)!;
+  }
+
   async supplement(proxy: OrchestrationDispatchRecord, text: string, replyTo?: string): Promise<void> {
     const collaboration = this.options.collaboration;
     if (accountScope(collaboration.getStatus()) !== proxy.remoteAccount || !proxy.hubTaskId || !proxy.attemptId ||
@@ -453,14 +471,15 @@ export class RemoteDispatchService {
     if (row.revision < (proxy.remoteRevision ?? 0) ||
         typeof row.attemptId !== 'string' || proxy.attemptId && row.attemptId !== proxy.attemptId ||
         row.requestId !== proxy.requestId || row.targetDeviceId !== proxy.targetDeviceId) return;
-    const terminal = ['stopped', 'failed', 'rejected'].includes(String(row.status));
     const offered = row.status === 'offered';
+    const terminal = ['stopped', 'failed', 'rejected'].includes(String(row.status)) || offered && row.stopRequested === true;
     const latest = (row.snapshots as RemoteSnapshot[] | undefined)?.filter(item => item.attemptId === row.attemptId).at(-1);
     const remoteState = row.status === 'released' ? 'released' : terminal ? 'stopped' :
       row.releaseRequested || proxy.remoteState === 'release_pending' ? 'release_pending' :
-      row.status === 'reconcile' ? 'needs_reconciliation' :
+      row.status === 'reconcile' || row.status === 'stop-unconfirmed' ? 'needs_reconciliation' :
+      row.stopRequested || proxy.remoteState === 'stop_pending' ? 'stop_pending' :
       row.status === 'snapshot-ready' ? latest?.snapshotOid === proxy.remoteSnapshotOid && proxy.ownsWorktree
-        ? 'delivered' : 'awaiting_pull' : row.status === 'stop-unconfirmed' || row.stopRequested ? 'stop_pending' :
+        ? 'delivered' : 'awaiting_pull' :
       offered ? 'offered' : 'running';
     const deliveryError = (row.deliveryError as { message?: string } | undefined)?.message;
     const changed = this.store.updateRemoteDispatch(proxy.id, {
@@ -473,9 +492,10 @@ export class RemoteDispatchService {
       ...(typeof row.remoteDispatchId === 'string' ? { remoteDispatchId: row.remoteDispatchId } : {}),
     });
     this.applyMessages(proxy, row);
-    if (terminal || offered && row.stopRequested === true) {
+    if (terminal) {
       const failure = row.dispatchFailure as { code: string; message: string } | undefined;
-      this.fail(proxy, failure?.code ?? 'worker_stopped', failure?.message ?? '远端任务已停止。');
+      this.fail(proxy, failure?.code ?? 'worker_stopped',
+        failure?.message ?? (row.stopReason === 'authorization-revoked' ? '授权已撤销' : '远端任务已停止。'));
     } else if (row.status === 'released') {
       if (ACTIVE_DISPATCH_STATUSES.has(proxy.status)) this.store.failDispatch(proxy.id, 'worker_released', { forceFailTask: true });
       this.store.markDispatchReleased(proxy.id);

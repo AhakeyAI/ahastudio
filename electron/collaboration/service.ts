@@ -93,7 +93,7 @@ export class CollaborationService {
     this.state = new CollaborationState(join(options.userData, 'collaboration', 'connection.json'));
     this.configuration = new CollaborationConfiguration(this.state, () => this.key && this.connection ? {
       key: this.key, snapshot: this.projected, connection: this.connection, link: this.connection.connectedLink,
-    } : undefined, options.listAgents ?? (() => []));
+    } : undefined, options.listAgents ?? (() => []), () => this.notifyChange());
     this.fetcher = options.fetch ?? fetch;
     this.loaded = this.state.load();
     void this.loaded.catch(() => {});

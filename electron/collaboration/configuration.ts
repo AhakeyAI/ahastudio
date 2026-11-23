@@ -27,11 +27,17 @@ export class CollaborationConfiguration {
     private readonly state: CollaborationState,
     private readonly scope: () => ConfigurationScope | undefined,
     private readonly agents: () => DeviceConfig['agents'],
+    private readonly onRevoked: () => void,
   ) {}
 
   getDeviceConfig(): DeviceConfig | undefined {
     const scope = this.scope();
     return scope ? this.state.device(scope.key)?.config : undefined;
+  }
+
+  isProjectRevoked(projectId: string): boolean {
+    const scope = this.scope();
+    return Boolean(scope && this.state.device(scope.key)?.projects?.[projectId]?.authorized === false);
   }
 
   listProjects(): CollaborationProjectView[] {
@@ -105,6 +111,7 @@ export class CollaborationConfiguration {
       };
       return device!;
     });
+    this.onRevoked();
     await this.flush();
     return this.state.device(key)!.projects![projectId];
   }

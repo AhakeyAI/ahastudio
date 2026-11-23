@@ -2707,6 +2707,7 @@
     "wireTaskDispatch": {
       "type": "object",
       "properties": {
+        "stopReason": { "enum": ["requested", "authorization-revoked"] },
         "id": {
           "$ref": "#/$defs/wireTaskMeeting/properties/id"
         },

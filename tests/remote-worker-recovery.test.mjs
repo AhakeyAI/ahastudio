@@ -250,13 +250,15 @@ test('B launch recovery uses the original Worker and never resends uncertain del
   const uncertainHead = (await b.call('store.listDispatches', { runId: bWorker.runId })).at(-1);
   assert.equal(uncertainHead.followUpOfDispatchId, mapped.id);
 
-  assert.equal((await b.call('workerStopExact', identity.attemptId)).status, 'stopped');
-  await b.call('send', 'task.event', { ...identity, status: 'stopped', exitConfirmed: true });
+  await assert.rejects(b.call('send', 'task.control', { ...identity, operation: 'stop' }), { status: 403 });
+  await a.call('orchestration.manageWorkerByRole', 'coordinator', { role: running.id, action: 'stop' });
+  assert.equal((await taskFor(a, identity.taskId, 'stopped')).exitConfirmed, true);
   const next = (await a.call('send', 'task.control', { ...identity, operation: 'continue' })).value;
   assert.notEqual(next.attemptId, identity.attemptId);
   const later = await taskFor(a, identity.taskId, 'running');
   assert.equal(later.attemptId, next.attemptId);
   await assert.rejects(a.call('send', 'task.control', { ...identity, operation: 'release' }), { code: 'OBSOLETE_ATTEMPT' });
+  await assert.rejects(a.call('send', 'task.control', { ...identity, operation: 'stop' }), { code: 'OBSOLETE_ATTEMPT' });
   assert.deepEqual(await b.call('workerStopExact', identity.attemptId), { status: 'ended', message: '原执行已结束' });
   assert.equal((await b.call('store.getDispatchContext', later.remoteDispatchId)).status, 'dispatched');
 
@@ -294,8 +296,15 @@ test('B launch recovery uses the original Worker and never resends uncertain del
   assert.equal(reviewer.dispatch.reviewSnapshotOid, final.remoteSnapshotOid);
   await a.call('orchestration.workerDoneByPane', reviewer.ptyId, { outcome: 'completed', summary: 'Passed', verdict: 'pass' });
   assert.equal((await a.call('store.getDispatchContext', proxy.id)).reviewStatus, 'passed');
-  const integration = await a.call('orchestration.workerIntegrate', { dispatchId: proxy.id, mode: 'squash', targetBranch: 'main' });
+  const integration = await a.call('orchestration.workerIntegrate', { dispatchId: proxy.id, mode: 'squash', targetBranch: 'integration' });
   assert.equal(integration.snapshotOid, final.remoteSnapshotOid);
+  assert.equal(integration.usedRunIntegrationBranch, true);
+  const runReviewer = await a.call('orchestration.workerStart', {
+    runId: integrationRun.id, role: 'run-reviewer', cliId: 'codex', cwd: aRepo, reviewRun: integrationRun.id,
+  });
+  await a.call('orchestration.workerDoneByPane', runReviewer.ptyId, { outcome: 'completed', summary: 'Run passed', verdict: 'pass' });
+  const finalized = await a.call('orchestration.runFinalizeIntegration', { runId: integrationRun.id, mode: 'squash' });
+  assert.equal(finalized.integrated, true);
   const released = await taskFor(a, proxy.hubTaskId, 'released');
   assert.deepEqual(released.residualBranches, []);
   assert.ok(released.exitConfirmed);
@@ -305,4 +314,13 @@ test('B launch recovery uses the original Worker and never resends uncertain del
   assert.match(git(aRepo, 'show', 'main:code.ts'), /export const item23 = 2/);
   assert.equal(git(aRepo, 'branch', '--list', final.branch), '');
   assert.equal(git(remote, 'for-each-ref', 'refs/heads/aha/remote/' + resultTask.requestId + '/'), '');
+  const laterWorker = await b.call('store.getDispatchContext', later.remoteDispatchId);
+  assert.equal((await b.call('reportFromWorker', laterWorker.assigneePaneId, 3)).ok, true);
+  await b.call('configuration.revokeProject', project.id);
+  const revoked = await taskFor(a, later.id, 'stopped');
+  assert.equal(revoked.stopReason, 'authorization-revoked');
+  assert.equal(revoked.exitConfirmed, true);
+  await assert.rejects(a.call('send', 'task.control', {
+    taskId: later.id, attemptId: later.attemptId, operation: 'supplement', text: 'Expired permission',
+  }), { code: 'DISPATCH_STOPPING' });
 });

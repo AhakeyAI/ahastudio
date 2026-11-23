@@ -69,6 +69,7 @@ export interface BoardMemberCard {
   role: string;
   label: string;
   dispatchId: string;
+  remoteStopAvailable?: boolean;
   taskId: string;
   ptyId: string | null;
   cliId: string | null;
@@ -770,6 +771,9 @@ export function buildBoardViewModel(
         role,
         label: `@${role}`,
         dispatchId: dispatch.id,
+        ...(dispatch.executionLocation === 'remote' ? {
+          remoteStopAvailable: !['stopped', 'released', 'release_pending', 'stop_pending'].includes(dispatch.remoteState ?? ''),
+        } : {}),
         taskId: dispatch.taskId,
         ptyId,
         cliId,
@@ -777,11 +781,14 @@ export function buildBoardViewModel(
         effort: dispatch.effort ?? null,
         stage,
         stageLabel: dispatch.remoteState === 'released' ? '已释放' :
-          dispatch.remoteState === 'release_pending' ? '释放待确认' : dispatch.remoteSyncStale ? '待同步' :
+          dispatch.remoteState === 'stopped' ? '已停止' :
+          dispatch.remoteState === 'release_pending' ? '释放待确认' :
+          dispatch.remoteState === 'stop_pending' ? '停止待确认' :
           dispatch.remoteState === 'needs_reconciliation' ? '待核对' :
+          dispatch.remoteSyncStale ? '待同步' :
           dispatch.remoteState === 'offered' ? '待接单' :
           dispatch.remoteState === 'awaiting_pull' ? dispatch.remoteResultError ? '成果核对失败' : '成果待拉取' :
-          dispatch.remoteState === 'stop_pending' ? '停止待确认' : STAGE_LABELS[stage],
+          STAGE_LABELS[stage],
         tone: stageTone(stage),
         branch: dispatch.branch ?? null,
         worktreePath: dispatch.worktreePath ?? task?.worktreePath ?? null,

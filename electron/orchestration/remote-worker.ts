@@ -52,6 +52,7 @@ interface Intent {
     error?: { code: string; message: string; attempts: number; lastAttemptAt: number };
   };
   releaseResult?: string[];
+  stopConfirmed?: boolean;
   failure?: Failure;
 }
 
@@ -189,11 +190,17 @@ export class RemoteWorkerService {
       if (['released', 'stopped', 'rejected', 'failed'].includes(String(task.status))) continue;
       const key = digest(scope.account, task.id, task.attemptId);
       let entry = this.entries.get(key);
+      const revoked = task.stopReason === 'authorization-revoked' ||
+        this.options.collaboration.configuration.isProjectRevoked(String(task.projectId));
+      if ((task.stopRequested || revoked) && task.receivedAt && !task.releaseRequested) {
+        await this.stop(entry, task, revoked);
+        continue;
+      }
       if (task.releaseRequested) {
         if (scope.connected && entry) await this.release(entry, task);
         continue;
       }
-      if (task.stopRequested) continue;
+      if (task.stopRequested || revoked) continue;
       if (!scope.connected) {
         if (entry?.phase === 'confirmed') await this.publishLocalMessages(entry, task);
         continue;
@@ -207,6 +214,25 @@ export class RemoteWorkerService {
       }
       if (entry) await this.process(entry);
     }
+  }
+
+  private async stop(row: Intent | undefined, task: HubEntity, revoked: boolean): Promise<void> {
+    const collaboration = this.options.collaboration;
+    let confirmed = row?.stopConfirmed || false;
+    if (!confirmed && row) {
+      const reason = revoked ? '授权已撤销' : '发起设备请求停止';
+      if (!row.launch && (row.phase === 'intent' || row.phase === 'received')) confirmed = true;
+      else {
+        const result = await this.workerStopExact(row.attemptId, reason, revoked).catch(() => undefined);
+        confirmed = result?.status === 'stopped';
+      }
+      if (confirmed) await this.save(row, { stopConfirmed: true });
+    }
+    if (!task.stopRequested || !this.scope()?.connected || !confirmed && task.status === 'stop-unconfirmed') return;
+    const status = confirmed ? 'stopped' : 'stop-unconfirmed';
+    await collaboration.send('task.event', {
+      taskId: task.id, attemptId: task.attemptId, status, ...(confirmed ? { exitConfirmed: true } : {}),
+    }, 'stop-event:' + digest(task.id, String(task.attemptId), status));
   }
 
   private async authorization(row: Intent, task: HubEntity, capacity: boolean): Promise<ProjectAuthorization> {
@@ -405,7 +431,8 @@ export class RemoteWorkerService {
     const previous = dispatch.id;
     row = await this.save(row, { followup: { id: followup.id, previous } });
     const current = this.current(row);
-    if (!current || current.stopRequested || current.releaseRequested || current.remoteDispatchId !== previous) return;
+    if (!current || current.stopRequested || current.releaseRequested || current.remoteDispatchId !== previous ||
+        this.options.collaboration.configuration.isProjectRevoked(String(current.projectId))) return;
     let deliveredTo = previous;
     try {
       if (followup.replyTo) {
@@ -520,6 +547,7 @@ export class RemoteWorkerService {
       }
       const current = this.current(row);
       if (!current || current.status !== 'running' || current.stopRequested || current.releaseRequested ||
+          collaboration.configuration.isProjectRevoked(String(current.projectId)) ||
           current.remoteDispatchId !== dispatch.id || !this.scope()?.connected) return;
       if (!publication.pushed) {
         await publishResult(dispatch.worktreePath, snapshot);
@@ -542,17 +570,18 @@ export class RemoteWorkerService {
       'p:' + digest(row.key, dispatch.id, snapshot.snapshotOid));
   }
 
-  async workerStopExact(attemptId: string) {
+  async workerStopExact(attemptId: string, reason = '远端任务已请求释放', allowOffline = false) {
     await this.loaded;
     const { orchestration } = this.options;
     const row = [...this.entries.values()].find(item => item.attemptId === attemptId && this.current(item));
     const task = row && this.current(row);
-    if (!row || !task || !row.launch || !row.localDispatchId || !this.scope()?.connected) {
+    if (!row || !task || !row.launch || !row.localDispatchId || !allowOffline && !this.scope()?.connected) {
       return { status: 'ended' as const, message: '原执行已结束' };
     }
     const terminal = await this.options.recoverPty(row.launch.terminalId, row.launch.worktreePath, String(task.agentId));
     if (terminal === 'missing') return { status: 'reconcile' as const };
-    return orchestration.stopRemoteWorkerLineage(row.key, () => this.scope()?.connected === true && Boolean(this.current(row)));
+    return orchestration.stopRemoteWorkerLineage(row.key,
+      () => (allowOffline || this.scope()?.connected === true) && Boolean(this.current(row)), reason);
   }
 
   private async worktreeExists(path: string): Promise<boolean> {
