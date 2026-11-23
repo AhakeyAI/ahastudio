@@ -188,6 +188,13 @@ test('B launch recovery uses the original Worker and never resends uncertain del
     await b.call('orchestration.reconcileStaleDispatches');
     assert.equal((await b.call('store.getDispatchContext', mapped.id)).status, 'completed');
     assert.ok(!(await b.call('orchestration.inspectRunsForStallWatchdog')).some(row => row.runId === mapped.runId));
+    await b.call('workerHookState', mapped.assigneePaneId, 'working');
+    const turnStop = await b.call('workerHookState', mapped.assigneePaneId, 'done');
+    assert.equal(turnStop.state, 'done');
+    await delay(450);
+    const retained = await b.call('store.getDispatchContext', mapped.id);
+    assert.equal(retained.turnStopReportedGeneration, settled.turnStopReportedGeneration);
+    assert.equal(retained.status, 'completed');
     if (index === 0) {
       const failed = await until(() => a.call('store.getDispatchContext', running.id), row => row.remoteDeliveryError);
       assert.equal(failed.attemptId, identity.attemptId);

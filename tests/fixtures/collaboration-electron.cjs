@@ -114,6 +114,9 @@ async function main() {
       else if (method === 'dispatchPosts') value = dispatchPosts;
       else if (method === 'setConfirmProject') confirmProject = args[0];
       else if (method === 'advanceClock') clockOffset += args[0];
+      else if (method === 'workerHookState') value = agentStatusStore.ingestHookEvent({
+        ptyId: args[0], agentId: 'claude', state: args[1],
+      });
       else if (method === 'rejectInputContaining') rejectInputContaining = args[0];
       else if (method === 'workerStopExact') value = await workers.workerStopExact(args[0]);
       else if (method === 'retryPublication') value = await workers.retryPublication(...args);
