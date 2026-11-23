@@ -7,61 +7,31 @@
 | 文件 | 路径 | 大小（字节） | SHA-256 | 源码提交 |
 | --- | --- | ---: | --- | --- |
 | Windows x64 NSIS 安装包 | `C:/aha/ahastation-local-cli.aha-worktrees/cross-device/release/crossdevice.1/windows/AhaStation Local CLI Setup 0.1.0-crossdevice.1.exe` | 192972627 | `327c6a8895b03e3a3bf7331984c8b769a19e98a5c4777d9b91b562d041fbbde0` | `d32383e6a3cec3b824537ae62e8656a5f27bb48b` |
-| Hub 源码升级包 | `C:/aha/ahastation-local-cli.aha-worktrees/cross-device/release/crossdevice.1/hub/ahastation-hub-source.zip` | 170122 | `2e95351290f1d4dec35c162f860da4b90d89eb1fd072400d532fe93cd128b308` | `05c1010c328ff58d67b0f0e26f3dbc2d0f8c349a` |
+| Hub 源码部署包 | `C:/aha/ahastation-local-cli.aha-worktrees/cross-device/release/crossdevice.1/hub/ahastation-hub-source.zip` | 170122 | `2e95351290f1d4dec35c162f860da4b90d89eb1fd072400d532fe93cd128b308` | `05c1010c328ff58d67b0f0e26f3dbc2d0f8c349a` |
 
-- App 版本为 `0.1.0-crossdevice.1`，Windows Authenticode 状态为 `NotSigned`。安装包沿用当前 App 安装标识。安装前保存旧安装包和本机配置备份，A、B 分开保管凭据。
+- App 版本为 `0.1.0-crossdevice.1`，Windows Authenticode 状态为 `NotSigned`。安装包沿用当前 App 安装标识。A、B 各自保管本机凭据。
 - Hub ZIP 根目录的 `SOURCE-MANIFEST.json` 记录 `version=0.19.0-connection-test.20261102.2`、`gitHead=05c1010c328ff58d67b0f0e26f3dbc2d0f8c349a` 和 `sourceDigest=1bfdc58c955bcfc0d837da2c55322bdde33396f45626ff60f608690d38f20951`。以这些字段及 ZIP 哈希关联安装包和云端版本。
 - App 与 Hub 的 `v2.schema.json` SHA-256 均为 `465dcb47a5884041cf8c3c347a6e8c51080773dab1618fa0f461b6045b2a3cf1`。
 - 用 PowerShell `Get-FileHash -Algorithm SHA256 -LiteralPath '实际路径'` 分别核对两份交付文件。
 
-## 1. 升级现有 Hub
+## 1. Hub 首次部署
 
-### 1.1 备份与试恢复
+### 1.1 创建空库并初始化 schema 2
 
-1. 在微信云托管确认现有 `ahastation-hub` 服务、环境和实际 HTTPS 域名。保存旧部署包、版本名、镜像摘要、流量分配、应用及反代配置。离线保存原 `HUB_SECRET` 和数据库连接配置。
-2. 通知使用者暂停派发和其他写入，等待旧任务完成，或处理并记录所有未确认的执行。即使使用维护模式，也从任务侧核对没有新写入。
-3. 在有数据库访问权的运维机使用与服务端匹配的 MySQL 客户端。以下以 `station_hub` 为例。若数据库要求 TLS，各命令加上现场核实过的 `--ssl-mode=VERIFY_IDENTITY --ssl-ca=CA文件路径`。Navicat 也可使用「转储 SQL 文件 → 结构和数据」。[MySQL 5.7 备份手册](https://dev.mysql.com/doc/refman/5.7/en/mysqldump.html)
+1. 在 MySQL 中创建 Hub 专用空库。例如在数据库管理工具执行下列 SQL，并确认目标库中没有表。
 
-```powershell
-mysql_config_editor.exe set --login-path=station-hub-backup --host=实际数据库主机 --port=3306 --user=备份账号 --password
-$backupDir = 'C:/HubBackup'
-New-Item -ItemType Directory -Path $backupDir -Force | Out-Null
-$dump = "$backupDir/station_hub-before-$(Get-Date -Format yyyyMMdd-HHmmss).sql"
-& mysqldump.exe --login-path=station-hub-backup --single-transaction --quick --no-tablespaces --set-gtid-purged=OFF --default-character-set=utf8mb4 --result-file="$dump" station_hub
-if ($LASTEXITCODE -ne 0) { throw '数据库备份失败，停止升级。' }
-if ((Get-Item -LiteralPath $dump).Length -eq 0) { throw '数据库备份为空，停止升级。' }
-Get-FileHash -LiteralPath $dump -Algorithm SHA256
+   ```sql
+   CREATE DATABASE station_hub CHARACTER SET utf8mb4 COLLATE utf8mb4_bin;
+   ```
 
-$countSql = "SELECT version FROM hub_schema WHERE id=1;
-SELECT 'hub_users' AS table_name, COUNT(*) AS row_count FROM hub_users
-UNION ALL SELECT 'hub_devices', COUNT(*) FROM hub_devices
-UNION ALL SELECT 'hub_credentials', COUNT(*) FROM hub_credentials
-UNION ALL SELECT 'hub_tasks', COUNT(*) FROM hub_tasks
-UNION ALL SELECT 'collab_entities', COUNT(*) FROM collab_entities
-UNION ALL SELECT 'collab_events', COUNT(*) FROM collab_events;"
-& mysql.exe --login-path=station-hub-backup --database=station_hub --execute="$countSql"
-if ($LASTEXITCODE -ne 0) { throw '预检查询失败，核对现有版本及表。' }
-```
+2. 在可信运维机运行 `python -c "import secrets; print(secrets.token_urlsafe(48))"` 生成一次 `HUB_SECRET`，存入部署平台的密钥配置并加密备份。导入配置时使用同一个值。更换密钥会影响现有设备凭据和账号恢复码。
+3. 解压第 0 节的 Hub 源码包。在能访问 MySQL 的运维环境或一次性容器内，按包内 `requirements-public.txt` 准备依赖。配置 `MYSQL_HOST`、`MYSQL_PORT`、`MYSQL_DATABASE`、`MYSQL_USER`、`MYSQL_PASSWORD` 和 `HUB_SECRET`，用有建表权限的专用初始化账号运行 `python deploy/migrate.py migrate`。此命令初始化完整的 schema 2，包括文字分片表。日常运行改用只有该库读写权限的 Hub 应用账号，运行 `python deploy/migrate.py check`，确认输出 `Hub schema v2 ready`。应用账号和密钥留在服务端。
+4. **复用服务器或数据库时**，优先新建专用空库。若必须沿用原库名，先确认旧库仅供已弃用的 Hub 使用，并停止仍连接该库的服务。用数据库管理工具备份完整结构和数据，在隔离库试恢复并核对。确认备份可用后，只清空已核对的 Hub 专用原库，再按第 3 步初始化 schema 2。
 
-保留上面的原库查询输出。若旧库包含业务自建的存储过程或计划事件，备份时另外带上 --routines --events 并在隔离库试恢复。在 Navicat 对原库运行 ZIP 内的只读 SQL `deploy/mysql57-upgrade/01-preflight.sql` 和 `05-verify-text-artifacts.sql`，核对版本、InnoDB、文字分片表、字段和索引。然后在隔离验证实例试恢复。备份未使用 `--databases`，故可导入单独指定的空库。验证账号和主机应指向该隔离实例。
+### 1.2 启动服务并配置 HTTPS 和 WSS
 
-```powershell
-mysql_config_editor.exe set --login-path=station-hub-verify --host=隔离验证实例主机 --port=3306 --user=验证账号 --password
-$verifyDb = "station_hub_verify_$(Get-Date -Format yyyyMMddHHmmss)"
-& mysql.exe --login-path=station-hub-verify --execute="CREATE DATABASE $verifyDb CHARACTER SET utf8mb4 COLLATE utf8mb4_bin"
-if ($LASTEXITCODE -ne 0) { throw '无法创建隔离验证库。' }
-& mysql.exe --login-path=station-hub-verify --database="$verifyDb" --execute="source $dump"
-if ($LASTEXITCODE -ne 0) { throw '备份试恢复失败，停止升级。' }
-& mysql.exe --login-path=station-hub-verify --database="$verifyDb" --execute="$countSql"
-if ($LASTEXITCODE -ne 0) { throw '恢复库核对失败，停止升级。' }
-```
-
-确认恢复库与升级前的版本和计数一致，再加密保管 SQL 文件和哈希。从已有完整 schema 2 升级无需 DDL。终端绑定进入 `collab_entities.data`，输出队列驻留内存。若现库仍是 schema 1 或缺文字表，先按包内既有 `deploy/mysql57-upgrade/02` 至 `05` 的迁移与核对流程处理；参见 `docs/MYSQL57_HUB_UPGRADE.md`。保留原账号、设备记录和 `HUB_SECRET`。
-
-### 1.2 上传、反向代理和冒烟
-
-1. 在现有微信云托管服务新建版本，上传已经核对的 Hub ZIP。构建上下文为 ZIP 根 `.`，使用根目录 `Dockerfile`。容器端口为 `8787`，保留现有数据库、应用账号、密钥和已确认的可信代理配置。保持单实例、单 worker、单版本承接流量。
-2. HTTPS 各跳需允许 `POST /api/collaboration/v2/dispatch-streams` 的 JSON 请求体达到 **1,048,576 字节（1 MiB）**；普通请求的 Hub 默认上限为 65,536 字节。如果已有负责此路径的 Nginx `location`，在其中增加 `client_max_body_size 1m;`。以下是独立匹配此路径的示例，沿用实际 upstream、请求头及 TLS 配置。其他平台入口按生效配置核对，`/ws/station` 保留 HTTP/1.1 Upgrade 和 Authorization 透传。[Nginx 请求体说明](https://nginx.org/en/docs/http/ngx_http_core_module.html#client_max_body_size) · [WebSocket 转发说明](https://nginx.org/en/docs/http/websocket.html)
+1. 在微信云托管创建 Hub 服务并上传已核对的 ZIP。使用 ZIP 根目录 `.` 和根目录的 `Dockerfile`，容器端口设为 `8787`。参照包内 `deploy/hub.env.example` 注入应用数据库账号和已保存的 `HUB_SECRET`。设 `WEB_CONCURRENCY=1`，部署单实例、单 worker。
+2. 用 Hub 域名的有效证书提供 HTTPS。将 HTTP 请求转发给 Hub，并为 `/ws/station` 配置 WSS 转发，保留 HTTP/1.1 Upgrade、Authorization 和查询参数。所有 HTTPS 入口与代理均须允许派发流请求体至少 **1,048,576 字节（1 MiB）**。Hub 自身对该路由的上限为 1 MiB。下面是放在 Hub 的 Nginx HTTPS `server` 内的示例。普通 HTTP 路由也须转发到同一 Hub 服务。 [Nginx 请求体说明](https://nginx.org/en/docs/http/ngx_http_core_module.html#client_max_body_size) · [WebSocket 转发说明](https://nginx.org/en/docs/http/websocket.html)
 
    ```nginx
    location = /api/collaboration/v2/dispatch-streams {
@@ -73,10 +43,21 @@ if ($LASTEXITCODE -ne 0) { throw '恢复库核对失败，停止升级。' }
        proxy_set_header Authorization $http_authorization;
        proxy_set_header X-Station-Generation $http_x_station_generation;
    }
+
+   location = /ws/station {
+       proxy_pass http://127.0.0.1:8787;
+       proxy_http_version 1.1;
+       proxy_set_header Upgrade $http_upgrade;
+       proxy_set_header Connection "upgrade";
+       proxy_set_header Host $host;
+       proxy_set_header X-Forwarded-Proto $scheme;
+       proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+       proxy_set_header Authorization $http_authorization;
+   }
    ```
 
-   自管 Nginx 修改后先在代理主机执行 `sudo nginx -t`，通过后执行 `sudo nginx -s reload`。若遇到代理生成的 413，逐跳核对原始 JSON 请求体上限。
-3. 新建版本通过构建和启动检查后，在维护窗口整体切流。记录云端版本名、镜像摘要、上传包 SHA-256。核对健康、就绪和版本三项。
+   自管 Nginx 时先执行 `sudo nginx -t`，通过后执行 `sudo nginx -s reload`。使用平台托管入口时，在平台核对 HTTPS、WSS 和请求体配置。
+3. 启动后检查 `/health`、`/ready` 的 `ok` 均为 `true`，并核对 `/v2/version` 返回的 `hub_build` 与第 0 节清单一致。
 
    ```powershell
    $hub = (Read-Host '输入已核对的 Hub HTTPS 来源地址').TrimEnd('/')
@@ -85,33 +66,31 @@ if ($LASTEXITCODE -ne 0) { throw '恢复库核对失败，停止升级。' }
    (Invoke-RestMethod "$hub/v2/version").hub_build | Format-List
    ```
 
-4. **旧会议冒烟。** 在只有旧会议记录的账号中，用旧 Station 发起会议任务、批准、接单、查看运行、请求并确认停止。记录旧 App 版本、Hub 版本和两端状态。参考 Hub 的 `test_dispatch_binding_push_permission_and_meeting_isolation`、`test_stop_exit_evidence_obsolete_attempt_and_coordinator_offline` 和 `test_plan_dependencies_are_owned_acyclic_and_stable_after_dispatch`。本机回环验证用旧契约校验了这条链路的快照及增量事件。
-5. **新派发冒烟。** A、B 用另一个专用账号登录候选版，派一项改 README 的任务，A 批准、B 接单、A 查看输出，随后停止或释放。记录终端流关闭状态。保留旧客户端的会议账号与新派发验收账号隔离。实测旧契约会拒绝含新派发记录的同账号快照和事件，报缺少 `meetingId` 与 `permission`。A、B 之间仍须使用同一个新验收账号。
+### 1.3 创建正式账号并做一次派发冒烟
 
-### 1.3 回滚与恢复
+空库没有账号。在可信运维机使用已核对的 Hub HTTPS 地址注册一次正式账号，密码使用 12–128 个字符。将 `$registration.recovery_code` 存到密码管理器或受保护的备份中。注册响应还含有访问令牌，避免把整份响应写进日志或截图。
 
-1. 先暂停写入、核对活动运行和停止回执，保存候选版记录及当前库的新备份。记录升级窗口内新增数据，供回滚后核对。
-2. 旧包确认可读当前 schema 和记录格式时，恢复旧部署包或原镜像、原配置和反代配置，整体切回旧版本。若旧包不能读新记录、兼容性存疑或业务库须回到升级前，从试恢复过的升级前备份恢复到一个新的空库。保留当前线上库和升级后的备份。
-3. 在受控恢复实例使用单独的登录项。重新核对 `$dump` 哈希。以下命令沿用 1.1 的 `$countSql`。
+```powershell
+$credential = Get-Credential -Message '输入正式 Hub 账号的用户名和密码'
+$registration = Invoke-RestMethod "$hub/v2/auth/register" -Method Post -ContentType 'application/json' -Body (@{
+    login = $credential.UserName
+    password = $credential.GetNetworkCredential().Password
+} | ConvertTo-Json -Compress)
+$registration.ok
+```
 
-   ```powershell
-   mysql_config_editor.exe set --login-path=station-hub-restore --host=受控恢复实例主机 --port=3306 --user=恢复管理员 --password
-   $restoreDb = "station_hub_restore_$(Get-Date -Format yyyyMMddHHmmss)"
-   Get-FileHash -LiteralPath $dump -Algorithm SHA256
-   & mysql.exe --login-path=station-hub-restore --execute="CREATE DATABASE $restoreDb CHARACTER SET utf8mb4 COLLATE utf8mb4_bin"
-   if ($LASTEXITCODE -ne 0) { throw '恢复库创建失败，继续保持维护状态。' }
-   & mysql.exe --login-path=station-hub-restore --database="$restoreDb" --execute="source $dump"
-   if ($LASTEXITCODE -ne 0) { throw '恢复失败，继续保持维护状态。' }
-   & mysql.exe --login-path=station-hub-restore --database="$restoreDb" --execute="$countSql"
-   if ($LASTEXITCODE -ne 0) { throw '无法核对恢复库，继续保持维护状态。' }
-   ```
+按第 2 节用该正式账号登录 A、B。A 新派一项修改 README 的任务并批准，确认 B 接单、A 能看到只读终端输出。随后停止或释放该任务，确认流关闭，并记录两端状态。
 
-4. 确认恢复库计数与备份前一致，使用平台批准的流程给旧 Hub 应用账号授予最小读写权限。将旧包的 `MYSQL_HOST`、`MYSQL_PORT`、`MYSQL_DATABASE` 和应用账号指向恢复库，使用原 `HUB_SECRET`。旧版本就绪后整体切流并重做旧会议冒烟，逐项处理回滚窗口内的数据和任务。
+### 1.4 部署失败时清理并重新部署
+
+1. 暂停对外入口或停止失败实例，先保存构建、启动、代理和数据库错误日志。按错误检查端口、证书、WSS、请求体上限、数据库连接及 schema 2 就绪状态。
+2. 清理仅为本次失败发布创建、已确认可丢弃的实例或临时资源。若空库初始化中途失败，核对数据库名称及用途后，重新创建专用空库并初始化。若该库已登记正式账号或写入数据，先保留并备份数据库，再处理故障。
+3. 保留已生成的 `HUB_SECRET`，修正配置后用同一核验过的源码包重新部署。确认只有一个实例和一个 worker，复查健康、就绪和版本，再做一次新派发冒烟。
 
 ## 2. 两台 Windows 安装、登录与授权
 
 1. 在 GitHub 创建专用私有空仓库，向 A、B 的 Git 身份授权。A、B 分别克隆。A 创建最小 `README.md` 提交并推送默认分支，B 拉取。核对两端 `origin`、`git rev-parse HEAD` 一致。准备两个不同的 Agent 用于异构评审。
-2. 安装同一个 Windows x64 候选包。两台进入「设置 → 跨设备协作」，输入同一个 Hub HTTPS 地址及同一个专用验收账号，点击「登录并连接」。确认都显示「Hub 已连接」，设备 ID 不同。
+2. 两台安装同一个未签名的 Windows x64 候选包。先核对第 0 节的 SHA-256，再运行安装包。若 Windows SmartScreen 拦截，点击「更多信息 → 仍要运行」。安装后进入「设置 → 跨设备协作」，输入同一个 Hub HTTPS 地址和同一个正式账号，点击「登录并连接」。确认都显示「Hub 已连接」，设备 ID 不同。 [Microsoft SmartScreen 说明](https://learn.microsoft.com/windows/apps/package-and-deploy/smartscreen-reputation)
 3. A 打开仓库，从协作板选择远端派发并按提示创建共享项目。B 在「设置 → 跨设备协作」中选择该项目和 B 的本机克隆根目录。代码任务勾选「允许把成果推送到 `aha/remote/` 分支」。只有在要验收 A 侧工具审批时开启「允许发起设备审批」。
 4. B 开启接单、保存并发设置，确认所选 Agent 可用。A 选「B · Agent」和项目，经确认提案后派发。收集证据时遮盖敏感内容。
 
@@ -174,7 +153,7 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
 
 | 编号 | 操作 | 预期结果 | 记录证据 |
 | --- | --- | --- | --- |
-| S01 | 按第 1 节做两种冒烟，并在 A 本机派一个独立 Worker。用远端派发夹具走手动、委派、自动调度和评审目标分流，切换 auto、启用 Run 评审预授权。 | 本机流程照常；可用远端入口均送同格式的 `dispatch.create` 且需确认；远端评审目标被拒，评审实际在 A。 | 两类冒烟状态、本机 Worker 截图、`remote-dispatch-origin.test.mjs` 摘要。 |
+| S01 | 按第 1 节做一次新派发冒烟，并在 A 本机派一个独立 Worker。用远端派发夹具走手动、委派、自动调度和评审目标分流，切换 auto、启用 Run 评审预授权。 | 本机流程照常；可用远端入口均送同格式的 `dispatch.create` 且需确认；远端评审目标被拒，评审实际在 A。 | 派发冒烟状态、本机 Worker 截图、`remote-dispatch-origin.test.mjs` 摘要。 |
 | S02 | 在提案后更换目标设备；另触发一次 B 的指定 Agent 启动失败。 | 原提案失效；显示失败原因；A 和 B 的其他 Agent 均无替代 Worker。 | 提案状态、失败文字、两端窗格清单。 |
 | S03 | A 建立 8 个活跃本机 Worker 后派一个远端任务；B 并发设为 1，名额占用期间再派一个。 | A 仍可派远端；B 的第二项被拒。 | A 活跃数、B 接单上限和拒绝码。 |
 | S04 | 阻断 B 后新派一次；用本机夹具命中掉线窗口并撤回。另在夹具离线 A 后让 B 重连。 | 已判离线时拒派；窗口内已受理的任务能撤回，B 恢复后不开工；A 离线时保持待接单。 | B 离线提示、撤回回执、启动计数。 |
@@ -203,7 +182,6 @@ S19、S20 在备注中分别记录第 1–10 轮。任何一轮失败时保留�
 - B 接管期间，A 的补充和回答会被拒绝。B 交还后，A 需要重发。
 - Hub 输出队列驻留内存，Hub 重启后查看端会重新同步。B 已淘汰的旧输出可能无法逐帧恢复。
 - v1 使用设备 token 和 TLS。若 Hub 被攻破，可能伪造派发、停止及审批请求。B 会按本机项目授权、接管状态和代次做最终校验。
-- 保留旧 Station 的会议账号与新派发账号隔离。旧 Station 与新派发混用同一账号前，须先解决旧客户端契约兼容问题。
 
 ## 6. 验收记录表
 
