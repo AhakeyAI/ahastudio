@@ -983,6 +983,7 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "replyTo": { "$ref": "#/$defs/dispatchMessage/properties/id" },
         "taskId": {
           "type": "string",
           "minLength": 1,
@@ -1244,11 +1245,30 @@
       },
       "required": ["code", "message"]
     },
+    "dispatchMessage": {
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "kind": { "enum": ["question", "report"] },
+        "text": { "type": "string", "minLength": 1, "maxLength": 12000 },
+        "options": {
+          "type": "array",
+          "maxItems": 20,
+          "items": { "type": "string", "maxLength": 1000 }
+        },
+        "outcome": { "enum": ["completed", "blocked", "failed", "escalated", "abandoned"] },
+        "attemptId": { "$ref": "#/$defs/taskControl/properties/attemptId" }
+      },
+      "additionalProperties": false,
+      "required": ["id", "kind", "text"]
+    },
     "taskEvent": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
         "remoteDispatchId": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "previousRemoteDispatchId": { "$ref": "#/$defs/taskEvent/properties/remoteDispatchId" },
+        "dispatchMessage": { "$ref": "#/$defs/dispatchMessage" },
         "dispatchFailure": { "$ref": "#/$defs/dispatchFailure" },
         "deliveredFollowupIds": {
           "type": "array",
@@ -2709,6 +2729,15 @@
           "$ref": "#/$defs/wireTaskMeeting/properties/evidence"
         },
         "remoteDispatchId": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "remoteDispatchAncestors": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/taskEvent/properties/remoteDispatchId" }
+        },
+        "dispatchMessages": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/dispatchMessage" }
+        },
         "dispatchFailure": { "$ref": "#/$defs/dispatchFailure" },
         "sourceDeviceId": {
           "$ref": "#/$defs/dispatchCreate/properties/targetDeviceId"

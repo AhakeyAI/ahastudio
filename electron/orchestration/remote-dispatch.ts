@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { basename, isAbsolute, relative, resolve, win32 } from 'node:path';
 import { HubHttpError } from '../collaboration/connection.js';
 import { sameRepositoryIdentity } from '../collaboration/local-project-access.js';
@@ -12,7 +12,7 @@ import { ACTIVE_DISPATCH_STATUSES } from './orchestration-lifecycle-graph.js';
 import type { OrchestrationStore } from './orchestration-store.js';
 import {
   OrchestrationError, type OrchestrationDispatchProposal, type OrchestrationDispatchRecord,
-  type OrchestrationTaskRecord,
+  type OrchestrationTaskRecord, type OrchestrationMessageType,
 } from './orchestration-types.js';
 
 export interface RemoteAgentCandidate extends RemoteAgentSelection {
@@ -46,6 +46,15 @@ interface ProposalRequest {
   projectId?: string;
   taskVersion?: number;
   signal?: AbortSignal;
+}
+
+export interface RemoteWorkerMessage {
+  id: string;
+  kind: 'question' | 'report';
+  text: string;
+  options?: string[];
+  outcome?: string;
+  attemptId?: string;
 }
 
 type ProposalResult =
@@ -134,12 +143,26 @@ export class RemoteDispatchService {
     private readonly proposals: DispatchProposalManager,
     private readonly options: RemoteDispatchOptions,
     private readonly emit: (reason: string, runId?: string) => void,
+    private readonly notify: (mailbox: string, type: OrchestrationMessageType) => void,
   ) {
     this.unsubscribe = options.collaboration.subscribe(() => this.synchronize());
     this.synchronize();
   }
 
   dispose(): void { this.unsubscribe(); }
+
+  async supplement(proxy: OrchestrationDispatchRecord, text: string, replyTo?: string): Promise<void> {
+    const collaboration = this.options.collaboration;
+    if (accountScope(collaboration.getStatus()) !== proxy.remoteAccount || !proxy.hubTaskId || !proxy.attemptId ||
+        !proxy.remoteDispatchId || !text.trim()) throw rejected('远端执行尚未就绪，无法送达补充。');
+    if (proxy.remoteState === 'stopped' || proxy.remoteState === 'stop_pending') {
+      throw rejected('原执行已结束或正在停止。');
+    }
+    const requestId = replyTo ? 'a:' + createHash('sha256').update(proxy.attemptId + ':' + replyTo).digest('hex') : randomUUID();
+    await collaboration.send('task.control', {
+      taskId: proxy.hubTaskId, attemptId: proxy.attemptId, operation: 'supplement', text, ...(replyTo ? { replyTo } : {}),
+    }, requestId);
+  }
 
   async listAgents(cwd?: string): Promise<RemoteAgentCandidate[]> {
     const evidence = cwd && await discoverProject(cwd).catch(() => undefined);
@@ -378,9 +401,36 @@ export class RemoteDispatchService {
       status: offered ? 'pending' : 'dispatched',
       ...(typeof row.remoteDispatchId === 'string' ? { remoteDispatchId: row.remoteDispatchId } : {}),
     });
+    this.applyMessages(proxy, row);
     if (terminal || offered && row.stopRequested === true) {
       const failure = row.dispatchFailure as { code: string; message: string } | undefined;
       this.fail(proxy, failure?.code ?? 'worker_stopped', failure?.message ?? '远端任务已停止。');
     } else if (changed) this.emit('dispatch:remote-sync', proxy.runId);
+  }
+
+  private applyMessages(proxy: OrchestrationDispatchRecord, row: HubEntity): void {
+    if (!Array.isArray(row.dispatchMessages)) return;
+    const mailbox = `run:${proxy.runId}`;
+    for (const entry of row.dispatchMessages as RemoteWorkerMessage[]) {
+      if (entry.attemptId !== row.attemptId) continue;
+      const id = 'remote-msg-' + createHash('sha256').update(proxy.id + ':' + entry.id).digest('hex');
+      if (this.store.getMessageById(id)) continue;
+      const type = entry.kind === 'question' ? 'question' : 'status';
+      const from = `dispatch:${proxy.id}`;
+      this.store.insertMessage({
+        id, runId: proxy.runId, from, to: mailbox, type, body: entry.text, subject: entry.text.slice(0, 80),
+        kind: entry.kind, mentions: ['coordinator'],
+        payload: JSON.stringify({ dispatchId: proxy.id, taskId: proxy.taskId,
+          ...(entry.kind === 'question' ? { remoteQuestionId: entry.id, options: entry.options } : { outcome: entry.outcome }),
+        }),
+      });
+      if (entry.kind === 'question') this.store.createQuestion({
+        messageId: id, runId: proxy.runId, dispatchId: proxy.id, fromHandle: from, toHandle: mailbox,
+        question: entry.text, options: entry.options,
+      });
+      this.store.flushRemoteDispatch();
+      this.notify(mailbox, type);
+      this.emit('dispatch:remote-message', proxy.runId);
+    }
   }
 }

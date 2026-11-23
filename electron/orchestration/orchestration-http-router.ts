@@ -796,9 +796,9 @@ export async function dispatchOrchestrationHttpAction(
         if (context.callerPaneId !== undefined) {
           const caller = requireCallerPane();
           service.assertCanReply(parsed.id, caller);
-          result = service.reply({ ...parsed, from: caller });
+          result = await service.replyFromCoordinator({ ...parsed, from: caller });
         } else {
-          result = service.reply(parsed);
+          result = await service.replyFromCoordinator(parsed);
         }
         break;
       }

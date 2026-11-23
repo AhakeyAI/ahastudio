@@ -11,6 +11,7 @@ import { AtomicSnapshotWriter } from '../persistence/atomic-snapshot-writer.js';
 import { isActiveLocalDispatch } from './orchestration-lifecycle-graph.js';
 import type { OrchestrationService } from './orchestration-service.js';
 import type { OrchestrationTaskContext } from './orchestration-types.js';
+import type { RemoteWorkerMessage } from './remote-dispatch.js';
 
 export interface RemoteWorkerLaunchKey {
   key: string;
@@ -34,8 +35,15 @@ interface Intent {
   bindingRevision?: number;
   launch?: RemoteWorkerLaunchKey;
   localDispatchId?: string;
+  followup?: {
+    id: string;
+    previous: string;
+    deliveredTo?: string;
+  };
   failure?: Failure;
 }
+
+interface RemoteFollowup { id: string; text: string; delivered: boolean; reworkAttemptId?: string; replyTo?: string }
 
 export interface RemoteWorkerOptions {
   collaboration: CollaborationService;
@@ -74,9 +82,11 @@ export class RemoteWorkerService {
   private readonly writer: AtomicSnapshotWriter;
   private readonly loaded: Promise<void>;
   private readonly unsubscribe: () => void;
+  private readonly unsubscribeOrchestration: () => void;
   private readonly removeGuard: () => void;
   private readonly entries = new Map<string, Intent>();
   private readonly attached = new Set<string>();
+  private readonly queuedMessages = new Set<string>();
   private pending?: Promise<void>;
   private scheduled = false;
   private closed = false;
@@ -86,6 +96,9 @@ export class RemoteWorkerService {
     this.writer = new AtomicSnapshotWriter(() => file, { fileMode: 0o600, directoryMode: 0o700 });
     this.loaded = this.load(file);
     this.unsubscribe = options.collaboration.subscribe(() => this.schedule());
+    this.unsubscribeOrchestration = options.orchestration.onEvent(event => {
+      if (event.reason === 'question:asked' || event.reason === 'message:sent') this.schedule();
+    });
     this.removeGuard = options.collaboration.guardTaskReceipts(command => this.guardReceipt(command));
     this.schedule();
   }
@@ -102,8 +115,9 @@ export class RemoteWorkerService {
 
   private scope() {
     const status = this.options.collaboration.getStatus();
-    return !this.closed && status.connected && status.account && status.deviceId ? {
+    return !this.closed && status.account && status.deviceId ? {
       account: JSON.stringify([status.account.hubUrl, status.account.ownerId, status.deviceId]), deviceId: status.deviceId,
+      connected: status.connected,
     } : undefined;
   }
 
@@ -131,6 +145,7 @@ export class RemoteWorkerService {
   async close(): Promise<void> {
     this.closed = true;
     this.unsubscribe();
+    this.unsubscribeOrchestration();
     this.removeGuard();
     await this.pending;
     this.writer.close();
@@ -155,11 +170,19 @@ export class RemoteWorkerService {
     for (const task of tasks) {
       if (this.closed || this.scope()?.account !== scope.account) break;
       if (task.targetDeviceId !== scope.deviceId || typeof task.sourceDeviceId !== 'string' ||
-          typeof task.requestId !== 'string' || typeof task.attemptId !== 'string' ||
-          task.stopRequested || task.releaseRequested) continue;
+          typeof task.requestId !== 'string' || typeof task.attemptId !== 'string') continue;
       if (['released', 'stopped', 'rejected', 'failed'].includes(String(task.status))) continue;
       const key = digest(scope.account, task.id, task.attemptId);
       let entry = this.entries.get(key);
+      if (task.releaseRequested) {
+        if (scope.connected && entry) await this.release(entry, task);
+        continue;
+      }
+      if (task.stopRequested) continue;
+      if (!scope.connected) {
+        if (entry?.phase === 'confirmed') await this.publishLocalMessages(entry, task);
+        continue;
+      }
       if (!entry && (task.status === 'offered' || task.status === 'received')) {
         entry = await this.save({
           key, account: scope.account, taskId: task.id, requestId: task.requestId, attemptId: task.attemptId, phase: 'intent',
@@ -228,6 +251,10 @@ export class RemoteWorkerService {
         return;
       }
       this.attached.add(row.key);
+    }
+    if (row.phase === 'confirmed' && task.remoteDispatchId) {
+      if (await this.publishLocalMessages(row, task)) await this.deliverFollowup(row, task);
+      return;
     }
     if (row.phase === 'confirmed' || row.phase === 'reconcile' || row.phase === 'rejected' || row.phase === 'failed') {
       await this.publish(row, task);
@@ -304,6 +331,112 @@ export class RemoteWorkerService {
     }
   }
 
+  private async publishLocalMessages(row: Intent, task: HubEntity): Promise<boolean> {
+    const dispatchId = task.remoteDispatchId;
+    if (typeof dispatchId !== 'string') return false;
+    const { orchestration, collaboration } = this.options;
+    const dispatch = orchestration.store.getDispatchContext(dispatchId);
+    if (dispatch?.remoteWorkerKey !== row.key) return false;
+    const confirmed = new Set((task.dispatchMessages as RemoteWorkerMessage[] | undefined)?.map(message => message.id));
+    const messages = orchestration.store.listMessages({ runId: dispatch.runId, limit: Number.MAX_SAFE_INTEGER });
+    let ready = true;
+    for (const message of messages) {
+      if (message.lifecycleRejectedReason || confirmed.has(message.id) || !message.payload) continue;
+      if (message.type !== 'question' && message.type !== 'worker_done') continue;
+      const info = JSON.parse(message.payload) as { dispatchId?: string; options?: string[]; outcome?: string };
+      if (info.dispatchId !== dispatchId) continue;
+      const requestId = 'm:' + digest(row.key, message.id);
+      if (this.queuedMessages.has(requestId)) continue;
+      orchestration.store.flushRemoteDispatch();
+      const wire: RemoteWorkerMessage = {
+        id: message.id, kind: message.type === 'question' ? 'question' : 'report',
+        text: [...(message.body.trim() || message.subject)].slice(0, 12000).join(''),
+        ...(info.options ? { options: info.options.slice(0, 20).map(option => [...option].slice(0, 1000).join('')) } : {}),
+        ...(info.outcome ? { outcome: info.outcome } : {}),
+      };
+      const result = await collaboration.send('task.event', {
+        taskId: row.taskId, attemptId: row.attemptId, status: 'running', remoteDispatchId: dispatchId, dispatchMessage: wire,
+      }, requestId);
+      if (result.status !== 'sent') ready = false;
+      else this.queuedMessages.add(requestId);
+    }
+    return ready;
+  }
+
+  private async deliverFollowup(row: Intent, task: HubEntity): Promise<void> {
+    const followups = (task.pendingFollowups as RemoteFollowup[] | undefined) ?? [];
+    if (row.followup) {
+      const saved = row.followup;
+      if (followups.some(item => item.id === saved.id && item.delivered)) {
+        row = await this.save(row, { followup: undefined, localDispatchId: saved.deliveredTo });
+      } else if (!saved.deliveredTo) {
+        await this.reconcile(row, '补充送达不确定，请在执行设备核对。');
+        return;
+      } else {
+        await this.acknowledgeFollowup(row, saved);
+        return;
+      }
+    }
+    if (task.status !== 'running' && task.status !== 'snapshot-ready') return;
+    const followup = followups.find(item => item.reworkAttemptId === row.attemptId && !item.delivered && item.text.trim());
+    if (!followup || typeof task.remoteDispatchId !== 'string') return;
+    const { orchestration } = this.options;
+    const dispatch = orchestration.store.getDispatchContext(task.remoteDispatchId);
+    if (dispatch?.remoteWorkerKey !== row.key) return;
+    const previous = dispatch.id;
+    row = await this.save(row, { followup: { id: followup.id, previous } });
+    const current = this.current(row);
+    if (!current || current.stopRequested || current.releaseRequested || current.remoteDispatchId !== previous) return;
+    let deliveredTo = previous;
+    try {
+      if (followup.replyTo) {
+        if (orchestration.store.getQuestion(followup.replyTo)?.dispatchId !== previous) {
+          throw new Error('Question does not belong to this Worker');
+        }
+        orchestration.reply({ id: followup.replyTo, body: followup.text, from: `run:${dispatch.runId}` });
+      } else {
+        const result = await orchestration.messageWorkerByRole(`run:${dispatch.runId}`, {
+          role: previous, message: followup.text,
+        });
+        deliveredTo = result.dispatch.id;
+      }
+      orchestration.store.flushRemoteDispatch();
+    } catch {
+      await this.reconcile(row, '补充送达不确定，请在执行设备核对。');
+      return;
+    }
+    const checkpoint = { id: followup.id, previous, deliveredTo };
+    row = await this.save(row, { followup: checkpoint });
+    await this.acknowledgeFollowup(row, checkpoint);
+  }
+
+  private async acknowledgeFollowup(row: Intent, followup: NonNullable<Intent['followup']>): Promise<void> {
+    const { id, previous, deliveredTo } = followup;
+    const current = this.current(row);
+    if (!current || current.stopRequested || current.releaseRequested || current.remoteDispatchId !== previous || !deliveredTo) return;
+    await this.options.collaboration.send('task.event', {
+      taskId: row.taskId, attemptId: row.attemptId, status: 'running', deliveredFollowupIds: [id],
+      remoteDispatchId: deliveredTo, ...(deliveredTo !== previous ? { previousRemoteDispatchId: previous } : {}),
+    }, 'f:' + digest(row.key, id));
+  }
+
+  private async release(row: Intent, task: HubEntity): Promise<void> {
+    if (task.releaseRequested) await this.workerStopExact(row.attemptId);
+  }
+
+  async workerStopExact(attemptId: string) {
+    await this.loaded;
+    const { orchestration } = this.options;
+    const row = [...this.entries.values()].find(item => item.attemptId === attemptId && this.current(item));
+    const task = row && this.current(row);
+    if (!row || !task || !row.launch || !row.localDispatchId || !this.scope()?.connected) {
+      return { status: 'ended' as const, message: '原执行已结束' };
+    }
+    const terminal = await this.options.recoverPty(row.launch.terminalId, row.launch.worktreePath, String(task.agentId));
+    if (terminal === 'missing') return { status: 'reconcile' as const };
+    return orchestration.stopRemoteWorkerLineage(row.key, () => this.scope()?.connected === true && Boolean(this.current(row)));
+  }
+
   private async worktreeExists(path: string): Promise<boolean> {
     try { await lstat(path); return true; }
     catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false; throw error; }
@@ -326,7 +459,7 @@ export class RemoteWorkerService {
     if (!now || now.stopRequested || now.releaseRequested) return row;
     const runId = 'remote-' + row.key.slice(0, 24);
     if (!orchestration.store.getRun(runId)) {
-      orchestration.runCreate({ id: runId, objective: String(task.taskTitle), from: 'coordinator' });
+      orchestration.runCreate({ id: runId, objective: String(task.taskTitle), from: `run:${runId}` });
     }
     const wire = task.taskContext as { context?: string; constraints?: string[]; files?: string[]; acceptance?: string } | undefined;
     const taskContext: OrchestrationTaskContext | undefined = wire && {

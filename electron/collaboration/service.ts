@@ -35,7 +35,7 @@ class SnapshotRequired extends Error {}
 
 function isDurableCommand(command: HubCommand): boolean {
   return command.action === 'dispatch.cancel' || command.action === 'task.receipt' || command.action === 'task.event' ||
-    command.action === 'task.control' && ['stop', 'release'].includes(String(command.payload.operation));
+    command.action === 'task.control' && ['stop', 'release', 'supplement'].includes(String(command.payload.operation));
 }
 
 function isPermanent(error: unknown): boolean {

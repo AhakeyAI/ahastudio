@@ -489,7 +489,8 @@ export class OrchestrationService {
     });
     if (deps.remoteDispatch) {
       this.remoteDispatch = new RemoteDispatchService(this.store, this.proposals, deps.remoteDispatch,
-        (reason, runId) => this.emitChanged(reason, runId));
+        (reason, runId) => this.emitChanged(reason, runId),
+        (mailbox, type) => this.notifyTargetAndAliases(mailbox, type));
     }
 
     this.turnStopMonitor = new WorkerTurnStopMonitor({
@@ -2805,6 +2806,12 @@ export class OrchestrationService {
       if (rawTo.startsWith('dispatch:')) {
         const requestedDispatchId = rawTo.slice('dispatch:'.length).trim();
         const latestInLineage = this.store.resolveDispatchLineage(requestedDispatchId);
+        if (latestInLineage?.executionLocation === 'remote') {
+          this.assertWorkerController({ dispatchId: latestInLineage.id }, input.from?.trim() || 'coordinator');
+          const body = input.body?.trim() || input.subject;
+          return this.requireRemoteDispatch().supplement(latestInLineage, body).then(() =>
+            this.sendMailSync({ ...input, to: rawTo }));
+        }
         if (latestInLineage && !ACTIVE_DISPATCH_STATUSES.has(latestInLineage.status)) {
           return this.followUpSettledWorker(latestInLineage, { ...input, to: rawTo });
         }
@@ -2987,7 +2994,8 @@ export class OrchestrationService {
 
     if (resolvedTo.startsWith('dispatch:')) {
       const activeId = resolvedTo.slice('dispatch:'.length);
-      if (this.store.getDispatchContext(activeId)?.executionMode !== 'codex-app-server') {
+      const target = this.store.getDispatchContext(activeId);
+      if (target?.executionMode !== 'codex-app-server' && target?.executionLocation !== 'remote') {
         this.store.bumpDispatchGenerationForSteering(activeId);
       }
     }
@@ -4114,6 +4122,23 @@ export class OrchestrationService {
       }
     } finally {
       cleanupPreWait();
+    }
+  }
+
+  async replyFromCoordinator(input: Parameters<OrchestrationService['reply']>[0]) {
+    await this.forwardRemoteAnswer(input.id, input.body);
+    return this.reply(input);
+  }
+
+  private async forwardRemoteAnswer(messageId: string, body: string): Promise<void> {
+    const original = this.store.getMessageById(messageId);
+    const question = this.store.getQuestion(messageId);
+    const dispatch = question && this.store.getDispatchContext(question.dispatchId);
+    if (dispatch?.executionLocation === 'remote' && question?.status === 'pending' && original?.payload) {
+      const payload = JSON.parse(original.payload) as { remoteQuestionId?: string };
+      if (payload.remoteQuestionId) {
+        await this.requireRemoteDispatch().supplement(dispatch, body, payload.remoteQuestionId);
+      }
     }
   }
 
@@ -5655,6 +5680,9 @@ export class OrchestrationService {
       Boolean(existingPaneId) &&
       this.isPaneAlive(existingPaneId) &&
       !this.store.getActiveDispatchForIdentity(existingPaneId, existingPaneId);
+    if (settledDispatch.remoteWorkerKey && !canReuseLivePane) {
+      throw new OrchestrationError('dispatch_inactive', '原远端 Worker 窗格不可用，需要核对。');
+    }
 
     const originalDispatchId = this.store.listDispatchAncestorIds(settledDispatch.id).at(-1);
     const originalDispatch = originalDispatchId ? this.store.getDispatchContext(originalDispatchId) : undefined;
@@ -5734,6 +5762,7 @@ export class OrchestrationService {
         effort: settledDispatch.effort ?? null,
         processGeneration: nextGeneration,
         followUpOfDispatchId: settledDispatch.id,
+        remoteWorkerKey: settledDispatch.remoteWorkerKey,
         retained: Boolean(settledDispatch.retained),
         maxDepth: Math.max(this.maxDepth, settledDispatch.depth),
       });
@@ -5821,7 +5850,7 @@ export class OrchestrationService {
       workerHandle: targetPtyId,
       worktreePath: nextCtx.worktreePath,
       branch: nextCtx.branch,
-      canDispatchSubWorkers: !session && nextCtx.depth < this.maxDepth,
+      canDispatchSubWorkers: !nextCtx.remoteWorkerKey && !session && nextCtx.depth < this.maxDepth,
       isFollowUp: reusedPane || Boolean(session),
       previousDispatchId: settledDispatch.id,
       mcpEnabled: Boolean(session) || followUpMcpEnabled,
@@ -5853,6 +5882,7 @@ export class OrchestrationService {
       ptyId: targetPtyId,
       prompt: preamble,
       submit: true,
+      defer: !nextCtx.remoteWorkerKey,
     });
     if (!delivery.ok) {
       const reason = delivery.error ?? `Failed to deliver follow-up prompt to ${targetPtyId}`;
@@ -5885,6 +5915,11 @@ export class OrchestrationService {
     });
 
     this.emitChanged('worker:follow-up', settledDispatch.runId);
+    if (nextCtx.remoteWorkerKey && delivery.promptDeferred) {
+      throw new OrchestrationError('prompt_delivery_failed', '远端返工送达待核对。', {
+        dispatchId: nextCtx.id, acceptance: 'unknown_acceptance',
+      });
+    }
     return {
       message: exposeMessage(msg),
       followUp: {
@@ -6291,6 +6326,20 @@ export class OrchestrationService {
     const rawTarget = this.resolveTargetDispatch(input);
     const dispatch = this.store.resolveDispatchLineage(rawTarget.id) ?? rawTarget;
     return this.mutateWorkerResources(dispatch, () => this.stopWorker(dispatch, input, visitedDispatchIds));
+  }
+
+  async stopRemoteWorkerLineage(expectedKey: string, isCurrent: () => boolean) {
+    const head = () => this.store.listDispatches().filter(row => row.remoteWorkerKey === expectedKey).at(-1);
+    const dispatch = head();
+    if (!dispatch || !isCurrent()) return { status: 'ended' as const, message: '原执行已结束' };
+    return this.mutateWorkerResources(dispatch, async () => {
+      if (!isCurrent() || head()?.id !== dispatch.id) {
+        return { status: 'ended' as const, message: '原执行已结束' };
+      }
+      const result = await this.stopWorker(dispatch, { reason: '远端任务已请求释放', force: true }, new Set());
+      this.store.flushRemoteDispatch();
+      return { status: 'stopped' as const, ...result };
+    });
   }
 
   private async stopWorker(
@@ -8213,7 +8262,7 @@ export class OrchestrationService {
     if (pendingQuestions.length > 0) {
       const targetQuestion = pendingQuestions[0]!;
       this.assertCanReply(targetQuestion.messageId, callerPaneId);
-      const replied = this.reply({
+      const replied = await this.replyFromCoordinator({
         id: targetQuestion.messageId,
         body: cleanMessage,
         from: callerPaneId,
@@ -8790,6 +8839,7 @@ export class OrchestrationService {
           });
           if (pendingQuestions.length > 0) {
             const targetQuestion = pendingQuestions[0]!;
+            await this.forwardRemoteAnswer(targetQuestion.messageId, text);
             const answered = this.store.answerQuestion({
               messageId: targetQuestion.messageId,
               answeredBy: caller.fromHandle,
@@ -8823,7 +8873,8 @@ export class OrchestrationService {
           }
 
           // Settled (and not released) worker mentioned by coordinator/user -> reactivate!
-          if (!ACTIVE_DISPATCH_STATUSES.has(targetDispatch.status) && !targetDispatch.releasedAt) {
+          if (targetDispatch.executionLocation !== 'remote' &&
+              !ACTIVE_DISPATCH_STATUSES.has(targetDispatch.status) && !targetDispatch.releasedAt) {
             const sent = await this.followUpSettledWorker(targetDispatch, {
               from: caller.fromHandle,
               to: `dispatch:${targetDispatch.id}`,
@@ -8882,7 +8933,11 @@ export class OrchestrationService {
             status: 'pending',
           });
           if (pendingQs.length > 0) {
+            await this.forwardRemoteAnswer(pendingQs[0]!.messageId, text);
             pendingQuestionsToAnswer.push({ question: pendingQs[0]!, role: mention });
+            woke.add(mention);
+          } else if (targetDispatch.executionLocation === 'remote' && !targetDispatch.releasedAt) {
+            await this.requireRemoteDispatch().supplement(targetDispatch, text);
             woke.add(mention);
           } else if (!ACTIVE_DISPATCH_STATUSES.has(targetDispatch.status) && !targetDispatch.releasedAt) {
             settledToReactivate.push({ dispatch: targetDispatch, role: mention });
@@ -9331,6 +9386,8 @@ export class OrchestrationService {
         headDispatches.set(head.id, head);
       }
       const heads = [...headDispatches.values()];
+      if (heads.length && heads.every(d => d.remoteWorkerKey && d.retained &&
+          !ACTIVE_DISPATCH_STATUSES.has(d.status))) continue;
       let hasActiveWorkers = false;
       let hasSettledOrWaitingWorkers = false;
       for (const d of heads) {
@@ -9913,6 +9970,7 @@ export class OrchestrationService {
       ptyId: string;
       prompt: string;
       submit?: boolean;
+      defer?: boolean;
     }
   ): Promise<DeliverAndObserveAgentTurnResult> {
     const baselineWorkingSequence =
@@ -9939,7 +9997,7 @@ export class OrchestrationService {
         observeTimeoutMs: this.turnStartObserveTimeoutMs,
       });
       if (dispatchId && res.ok) {
-        if (res.promptDeferred) {
+        if (res.promptDeferred && opts.defer !== false) {
           this.store.saveDeferredDispatchPrompt(dispatchId, {
             ptyId: opts.ptyId,
             prompt: opts.prompt,
@@ -9949,7 +10007,7 @@ export class OrchestrationService {
             reason: res.observationReason ?? null,
             refreshHeartbeat: true,
           });
-        } else {
+        } else if (!res.promptDeferred) {
           // Record delivery and the queued baseline on the dispatch itself so both survive restarts.
           this.store.updateDispatchObservation(dispatchId, res.startObservation, {
             promptSent: true,

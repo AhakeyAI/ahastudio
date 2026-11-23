@@ -874,7 +874,7 @@ export function registerOrchestrationIpc(ctx: IpcContext): { dispose: () => void
     schema: replySchema,
     authorize,
     authorizeError,
-    handler: (payload) => act(() => requireService().reply(payload)),
+    handler: (payload) => act(() => requireService().replyFromCoordinator(payload)),
   });
 
   handleSecure('orchestration:gate-create', {

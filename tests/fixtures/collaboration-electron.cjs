@@ -35,6 +35,7 @@ async function main() {
   let daemonDir;
   let proofDir;
   let pausePhase;
+  let rejectInputContaining;
   let clockOffset = 0;
   const live = new Set();
   const never = () => new Promise(() => {});
@@ -98,6 +99,8 @@ async function main() {
       else if (method === 'dispatchPosts') value = dispatchPosts;
       else if (method === 'setConfirmProject') confirmProject = args[0];
       else if (method === 'advanceClock') clockOffset += args[0];
+      else if (method === 'rejectInputContaining') rejectInputContaining = args[0];
+      else if (method === 'workerStopExact') value = await workers.workerStopExact(args[0]);
       else if (method === 'startOrchestration') {
         const cwd = args[0];
         store = OrchestrationStore.forUserDataDir(() => app.getPath('userData'));
@@ -105,8 +108,10 @@ async function main() {
         orchestration = new OrchestrationService({
           store, agentStatusStore, now: () => Date.now() + clockOffset,
           isPtyAlive: ptyId => live.has(ptyId),
+          closeWorkerPty: ptyId => daemon?.close(ptyId),
           writePty: async (ptyId, data) => {
             if (!daemon) return { ok: true };
+            if (rejectInputContaining && data.includes(rejectInputContaining)) return { ok: false, error: 'lost PTY acceptance' };
             const result = await daemon.input(ptyId, data);
             if (result.ok && pausePhase === 'possible' && data.includes('b-worker-cue-possible')) {
               await appendFile(join(proofDir, 'paused'), 'possible\n');

@@ -159,11 +159,59 @@ test('B launch recovery uses the original Worker and never resends uncertain del
   const resumed = await until(() => a.call('store.getDispatchContext', running.id), row => !row.remoteSyncStale);
   assert.equal(resumed.hubTaskId, running.hubTaskId);
   assert.equal(resumed.attemptId, running.attemptId);
-  const published = await b.call('posts', 'task.event');
-  await b.call('orchestration.workerDoneByPane', bWorker.assigneePaneId, {
-    outcome: 'completed', summary: 'Completed locally',
+  await b.call('startOrchestrationCall', 'question', 'askCoordinatorByPane', bWorker.assigneePaneId, {
+    question: 'Which input should I use?', wait: true, timeoutMs: 30_000,
   });
-  assert.equal((await b.call('store.getDispatchContext', bWorker.id)).status, 'completed');
-  assert.equal(await b.call('posts', 'task.event'), published);
-  assert.equal((await a.call('store.getDispatchContext', running.id)).remoteState, 'running');
+  const question = await until(() => a.call('store.listQuestions', { dispatchId: running.id, status: 'pending' }),
+    rows => rows.length === 1);
+  await a.call('orchestration.replyFromCoordinator', { id: question[0].messageId, body: 'Use the fixture input.' });
+  assert.equal((await b.call('orchestrationResult', 'question')).answer, 'Use the fixture input.');
+
+  const identity = { taskId: running.hubTaskId, attemptId: running.attemptId };
+  let mapped = bWorker;
+  for (const [index, char] of ['c', 'd'].entries()) {
+    const summary = 'Completed locally ' + index;
+    await b.call('orchestration.workerDoneByPane', mapped.assigneePaneId, { outcome: 'completed', summary });
+    await until(async () => (await a.call('getSnapshot')).entities.task.find(row => row.id === identity.taskId),
+      row => row?.dispatchMessages?.some(message => message.text === summary));
+    const settled = await b.call('store.getDispatchContext', mapped.id);
+    assert.equal(settled.status, 'completed');
+    assert.equal(settled.retained, true);
+    await b.call('advanceClock', 10 * 60_000);
+    await b.call('orchestration.reconcileStaleDispatches');
+    assert.equal((await b.call('store.getDispatchContext', mapped.id)).status, 'completed');
+    assert.ok(!(await b.call('orchestration.inspectRunsForStallWatchdog')).some(row => row.runId === mapped.runId));
+    await b.call('send', 'task.event', {
+      ...identity, status: 'snapshot-ready', snapshotOid: char.repeat(40), baseCommit,
+      branch: 'aha/remote/fixture/' + char.repeat(12),
+    });
+    await taskFor(a, identity.taskId, 'snapshot-ready');
+    const prior = mapped.id;
+    await a.call('orchestration.messageWorkerByRole', 'coordinator', { role: running.id, message: 'Revise the fixture ' + index });
+    const updated = await until(() => a.call('store.getDispatchContext', running.id),
+      row => row.remoteState === 'running' && row.remoteDispatchId !== prior);
+    mapped = await b.call('store.getDispatchContext', updated.remoteDispatchId);
+    assert.equal(mapped.assigneePaneId, bWorker.assigneePaneId);
+    assert.equal(mapped.followUpOfDispatchId, prior);
+  }
+  assert.equal((await b.call('store.listDispatches', { runId: bWorker.runId })).length, 3);
+  const uncertainCue = 'Uncertain supplement never resent';
+  await b.call('orchestration.workerDoneByPane', mapped.assigneePaneId, { outcome: 'completed', summary: 'Last report' });
+  await b.call('rejectInputContaining', uncertainCue);
+  await a.call('orchestration.messageWorkerByRole', 'coordinator', { role: running.id, message: uncertainCue });
+  const unsettled = await taskFor(a, identity.taskId, 'reconcile');
+  assert.equal(unsettled.remoteDispatchId, mapped.id);
+  assert.equal(unsettled.pendingFollowups.at(-1).delivered, false);
+  const uncertainHead = (await b.call('store.listDispatches', { runId: bWorker.runId })).at(-1);
+  assert.equal(uncertainHead.followUpOfDispatchId, mapped.id);
+
+  assert.equal((await b.call('workerStopExact', identity.attemptId)).status, 'stopped');
+  await b.call('send', 'task.event', { ...identity, status: 'stopped', exitConfirmed: true });
+  const next = (await a.call('send', 'task.control', { ...identity, operation: 'continue' })).value;
+  assert.notEqual(next.attemptId, identity.attemptId);
+  const later = await taskFor(a, identity.taskId, 'running');
+  assert.equal(later.attemptId, next.attemptId);
+  await assert.rejects(a.call('send', 'task.control', { ...identity, operation: 'release' }), { code: 'OBSOLETE_ATTEMPT' });
+  assert.deepEqual(await b.call('workerStopExact', identity.attemptId), { status: 'ended', message: '原执行已结束' });
+  assert.equal((await b.call('store.getDispatchContext', later.remoteDispatchId)).status, 'dispatched');
 });

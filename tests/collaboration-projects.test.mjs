@@ -12,7 +12,16 @@ test('device slots and repository permissions are published, preserved and revok
   skip: !fixtureAvailable, timeout: 70_000,
 }, async t => {
   const root = await mkdtemp(join(tmpdir(), 'aha-project-'));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const devices = [];
+  t.after(async () => {
+    await Promise.allSettled(devices.map(device => device.close()));
+    await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  });
+  const launch = async profile => {
+    const device = await startDevice(t, profile);
+    devices.push(device);
+    return device;
+  };
   const [aPath, bPath, repo, plain] = ['A', 'B', 'repo', 'plain'].map(name => join(root, name));
   await Promise.all([aPath, bPath, repo, plain].map(path => mkdir(path)));
   const git = (...args) => execFileSync('git', ['-C', repo, ...args], { stdio: 'ignore', windowsHide: true });
@@ -21,8 +30,8 @@ test('device slots and repository permissions are published, preserved and revok
   git('remote', 'add', 'origin', 'git@github.com:Fixture/Repo.git');
 
   const hub = await startHub(t);
-  const a = await startDevice(t, aPath);
-  let b = await startDevice(t, bPath);
+  const a = await launch(aPath);
+  let b = await launch(bPath);
   await Promise.all([a.call('connect', hub.account, hub.token), b.call('connect', hub.account, hub.token)]);
   const [, bStatus] = await Promise.all([ready(a), ready(b)]);
   await b.call('configuration.configureDevice', true, 1);
@@ -45,7 +54,7 @@ test('device slots and repository permissions are published, preserved and revok
   const published = await until(readBinding, row => row?.allowRemotePush === true);
   assert.equal(published.bindingRevision, pushed.revision);
   await b.close();
-  b = await startDevice(t, bPath);
+  b = await launch(bPath);
   await b.call('connect', hub.account);
   await ready(b);
   assert.equal((await b.call('configuration.resolveProject', project.id)).allowRemotePush, true);
