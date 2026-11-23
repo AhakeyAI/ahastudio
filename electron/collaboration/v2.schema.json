@@ -1280,10 +1280,15 @@
       "uniqueItems": true,
       "items": { "$ref": "#/$defs/dispatchSnapshot/properties/branch" }
     },
+    "dispatchTerminalId": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
     "taskEvent": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "dispatchTerminalId": { "$ref": "#/$defs/dispatchTerminalId" },
         "dispatchControl": {
           "type": "object",
           "additionalProperties": false,
@@ -2726,6 +2731,7 @@
     "wireTaskDispatch": {
       "type": "object",
       "properties": {
+        "dispatchTerminalId": { "$ref": "#/$defs/dispatchTerminalId" },
         "controlEpoch": { "$ref": "#/$defs/approvalRequest/properties/controlEpoch" },
         "takenOver": { "type": "boolean" },
         "stopReason": { "enum": ["requested", "authorization-revoked"] },
