@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -45,7 +45,7 @@ test('B launch recovery uses the original Worker and never resends uncertain del
     }
     await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
-  const { aRepo, bRepo, origin, environment } = await createDispatchRepositories(root);
+  const { aRepo, bRepo, origin, remote, environment } = await createDispatchRepositories(root);
   environment.AHA_TEST_WORKER_RUNTIME = process.execPath;
   await Promise.all([mkdir(aPath), mkdir(bPath), mkdir(proofDir)]);
   const hub = await startHub(t);
@@ -168,10 +168,17 @@ test('B launch recovery uses the original Worker and never resends uncertain del
   assert.equal((await b.call('orchestrationResult', 'question')).answer, 'Use the fixture input.');
 
   const identity = { taskId: running.hubTaskId, attemptId: running.attemptId };
+  await assert.rejects(a.call('orchestration.workerDiff', { dispatchId: running.id }), /远端成果尚未拉取/);
+  await assert.rejects(a.call('orchestration.workerIntegrate', { dispatchId: running.id }), /远端成果尚未拉取/);
+  await assert.rejects(a.call('orchestration.delegateTask', { reviewOf: running.id, runId: running.runId }), /远端成果尚未拉取/);
   let mapped = bWorker;
-  for (const [index, char] of ['c', 'd'].entries()) {
-    const summary = 'Completed locally ' + index;
-    await b.call('orchestration.workerDoneByPane', mapped.assigneePaneId, { outcome: 'completed', summary });
+  const mirrored = [];
+  let rejectedReview;
+  const hook = join(remote, 'hooks', 'pre-receive');
+  await writeFile(hook, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  for (const index of [0, 1]) {
+    const summary = 'Fixture report ' + index;
+    assert.equal((await b.call('reportFromWorker', mapped.assigneePaneId, index)).ok, true);
     await until(async () => (await a.call('getSnapshot')).entities.task.find(row => row.id === identity.taskId),
       row => row?.dispatchMessages?.some(message => message.text === summary));
     const settled = await b.call('store.getDispatchContext', mapped.id);
@@ -181,11 +188,41 @@ test('B launch recovery uses the original Worker and never resends uncertain del
     await b.call('orchestration.reconcileStaleDispatches');
     assert.equal((await b.call('store.getDispatchContext', mapped.id)).status, 'completed');
     assert.ok(!(await b.call('orchestration.inspectRunsForStallWatchdog')).some(row => row.runId === mapped.runId));
-    await b.call('send', 'task.event', {
-      ...identity, status: 'snapshot-ready', snapshotOid: char.repeat(40), baseCommit,
-      branch: 'aha/remote/fixture/' + char.repeat(12),
-    });
-    await taskFor(a, identity.taskId, 'snapshot-ready');
+    if (index === 0) {
+      const failed = await until(() => a.call('store.getDispatchContext', running.id), row => row.remoteDeliveryError);
+      assert.equal(failed.attemptId, identity.attemptId);
+      assert.equal(failed.remoteState, 'running');
+      await rm(hook);
+      await b.call('retryPublication', identity.taskId, identity.attemptId);
+    }
+    const ready = await taskFor(a, identity.taskId, 'snapshot-ready');
+    const snapshot = ready.snapshots.at(-1);
+    const mirror = await until(() => a.call('store.getDispatchContext', running.id),
+      row => row.remoteState === 'delivered' && row.remoteSnapshotOid === snapshot.snapshotOid);
+    assert.equal(mirror.status, 'completed');
+    assert.equal(mirror.remoteDeliveryError, undefined);
+    assert.equal(git(mirror.worktreePath, 'rev-parse', 'HEAD'), snapshot.snapshotOid);
+    assert.equal(git(remote, 'rev-parse', 'refs/heads/' + snapshot.branch), snapshot.snapshotOid);
+    const diff = await a.call('orchestration.workerDiff', { dispatchId: running.id });
+    assert.equal(diff.snapshotOid, snapshot.snapshotOid);
+    assert.equal(diff.changedFiles.length, 1);
+    assert.equal(diff.recommendedReviewTier, 'L1');
+    mirrored.push(mirror);
+    if (index === 0) {
+      rejectedReview = await a.call('orchestration.workerStart', {
+        runId: run.id, role: 'reviewer', cliId: 'codex', cwd: aRepo, reviewOf: running.id,
+      });
+      assert.equal(rejectedReview.dispatch.reviewSnapshotOid, snapshot.snapshotOid);
+      await a.call('orchestration.workerDoneByPane', rejectedReview.ptyId, {
+        outcome: 'completed', summary: 'Blocking finding', verdict: 'reject',
+        findings: [{ severity: 'P1', location: 'code.ts:1', title: 'Fix the fixture', evidence: 'First snapshot' }],
+      });
+      assert.equal((await a.call('store.getDispatchContext', running.id)).reviewStatus, 'rejected');
+    } else {
+      const previousReview = await a.call('store.getDispatchContext', rejectedReview.dispatch.id);
+      assert.equal(previousReview.reviewStatus, 'rejected');
+      assert.equal(previousReview.reviewSnapshotOid, mirrored[0].remoteSnapshotOid);
+    }
     const prior = mapped.id;
     await a.call('orchestration.messageWorkerByRole', 'coordinator', { role: running.id, message: 'Revise the fixture ' + index });
     const updated = await until(() => a.call('store.getDispatchContext', running.id),
@@ -194,6 +231,7 @@ test('B launch recovery uses the original Worker and never resends uncertain del
     assert.equal(mapped.assigneePaneId, bWorker.assigneePaneId);
     assert.equal(mapped.followUpOfDispatchId, prior);
   }
+  assert.notEqual(mirrored[0].remoteSnapshotOid, mirrored[1].remoteSnapshotOid);
   assert.equal((await b.call('store.listDispatches', { runId: bWorker.runId })).length, 3);
   const uncertainCue = 'Uncertain supplement never resent';
   await b.call('orchestration.workerDoneByPane', mapped.assigneePaneId, { outcome: 'completed', summary: 'Last report' });
@@ -214,4 +252,50 @@ test('B launch recovery uses the original Worker and never resends uncertain del
   await assert.rejects(a.call('send', 'task.control', { ...identity, operation: 'release' }), { code: 'OBSOLETE_ATTEMPT' });
   assert.deepEqual(await b.call('workerStopExact', identity.attemptId), { status: 'ended', message: '原执行已结束' });
   assert.equal((await b.call('store.getDispatchContext', later.remoteDispatchId)).status, 'dispatched');
+
+  const integrationRun = (await a.call('orchestration.runCreate', { objective: 'Integrate remote result' })).run;
+  const task = (await a.call('orchestration.taskCreate', { runId: integrationRun.id, spec: 'Produce source changes' })).task;
+  await a.call('startOrchestrationCall', 'squash', 'dispatchTask', { taskId: task.id, to });
+  const proposals = await until(async () => (await a.call('orchestration.getSnapshot', integrationRun.id)).pendingProposals,
+    pending => pending.length > 0);
+  await a.call('orchestration.approveDispatchProposal', proposals[0].id);
+  const proxy = (await a.call('orchestrationResult', 'squash')).dispatch;
+  const executing = await taskFor(a, proxy.hubTaskId, 'running');
+  const executor = await b.call('store.getDispatchContext', executing.remoteDispatchId);
+  const unrelated = git(aRepo, 'commit-tree', git(aRepo, 'rev-parse', 'HEAD^{tree}'), '-m', 'Unrelated fixture history');
+  const forged = [
+    { claimed: '4'.repeat(40), actual: baseCommit, explanation: /完整 snapshotOid 不符/ },
+    { claimed: unrelated, actual: unrelated, explanation: /不是成果提交的祖先/ },
+  ];
+  for (const { claimed, actual, explanation } of forged) {
+    const branch = 'aha/remote/' + executing.requestId + '/' + claimed.slice(0, 12);
+    git(aRepo, 'push', '--quiet', remote, actual + ':refs/heads/' + branch);
+    await b.call('send', 'task.event', {
+      taskId: executing.id, attemptId: executing.attemptId, status: 'snapshot-ready', snapshotOid: claimed, baseCommit, branch,
+    });
+    await until(() => a.call('store.getDispatchContext', proxy.id), row => explanation.test(row.remoteResultError ?? ''));
+    await assert.rejects(a.call('orchestration.workerIntegrate', { dispatchId: proxy.id }), /远端成果尚未拉取/);
+    await a.call('orchestration.messageWorkerByRole', 'coordinator', { role: proxy.id, message: 'Send corrected snapshot' });
+    await taskFor(a, executing.id, 'running');
+  }
+  assert.equal((await b.call('reportFromWorker', executor.assigneePaneId, 2)).ok, true);
+  const resultTask = await taskFor(a, proxy.hubTaskId, 'snapshot-ready');
+  const final = await until(() => a.call('store.getDispatchContext', proxy.id), row => row.remoteState === 'delivered');
+  const reviewer = await a.call('orchestration.workerStart', {
+    runId: integrationRun.id, role: 'reviewer', cliId: 'codex', cwd: aRepo, reviewOf: proxy.id,
+  });
+  assert.equal(reviewer.dispatch.reviewSnapshotOid, final.remoteSnapshotOid);
+  await a.call('orchestration.workerDoneByPane', reviewer.ptyId, { outcome: 'completed', summary: 'Passed', verdict: 'pass' });
+  assert.equal((await a.call('store.getDispatchContext', proxy.id)).reviewStatus, 'passed');
+  const integration = await a.call('orchestration.workerIntegrate', { dispatchId: proxy.id, mode: 'squash', targetBranch: 'main' });
+  assert.equal(integration.snapshotOid, final.remoteSnapshotOid);
+  const released = await taskFor(a, proxy.hubTaskId, 'released');
+  assert.deepEqual(released.residualBranches, []);
+  assert.ok(released.exitConfirmed);
+  assert.equal((await until(() => a.call('store.getDispatchContext', proxy.id), row => row.remoteState === 'released')).status, 'completed');
+  await assert.rejects(stat(final.worktreePath), { code: 'ENOENT' });
+  await assert.rejects(stat(executor.worktreePath), { code: 'ENOENT' });
+  assert.match(git(aRepo, 'show', 'main:code.ts'), /export const item23 = 2/);
+  assert.equal(git(aRepo, 'branch', '--list', final.branch), '');
+  assert.equal(git(remote, 'for-each-ref', 'refs/heads/aha/remote/' + resultTask.requestId + '/'), '');
 });

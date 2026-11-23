@@ -1262,6 +1262,22 @@
       "additionalProperties": false,
       "required": ["id", "kind", "text"]
     },
+    "dispatchDeliveryError": {
+      "type": "object",
+      "properties": {
+        "code": { "$ref": "#/$defs/dispatchFailure/properties/code" },
+        "message": { "$ref": "#/$defs/dispatchFailure/properties/message" },
+        "attempts": { "type": "integer", "minimum": 1 },
+        "lastAttemptAt": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": false,
+      "required": ["code", "message", "attempts", "lastAttemptAt"]
+    },
+    "dispatchResidualBranches": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": { "$ref": "#/$defs/dispatchSnapshot/properties/branch" }
+    },
     "taskEvent": {
       "type": "object",
       "additionalProperties": false,
@@ -1269,6 +1285,8 @@
         "remoteDispatchId": { "type": "string", "minLength": 1, "maxLength": 80 },
         "previousRemoteDispatchId": { "$ref": "#/$defs/taskEvent/properties/remoteDispatchId" },
         "dispatchMessage": { "$ref": "#/$defs/dispatchMessage" },
+        "deliveryError": { "$ref": "#/$defs/dispatchDeliveryError" },
+        "residualBranches": { "$ref": "#/$defs/dispatchResidualBranches" },
         "dispatchFailure": { "$ref": "#/$defs/dispatchFailure" },
         "deliveredFollowupIds": {
           "type": "array",
@@ -2738,6 +2756,8 @@
           "type": "array",
           "items": { "$ref": "#/$defs/dispatchMessage" }
         },
+        "deliveryError": { "$ref": "#/$defs/dispatchDeliveryError" },
+        "residualBranches": { "$ref": "#/$defs/dispatchResidualBranches" },
         "dispatchFailure": { "$ref": "#/$defs/dispatchFailure" },
         "sourceDeviceId": {
           "$ref": "#/$defs/dispatchCreate/properties/targetDeviceId"

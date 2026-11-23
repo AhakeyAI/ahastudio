@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { basename, isAbsolute, relative, resolve, win32 } from 'node:path';
+import { existsSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, relative, resolve, win32 } from 'node:path';
 import { HubHttpError } from '../collaboration/connection.js';
-import { sameRepositoryIdentity } from '../collaboration/local-project-access.js';
+import { inspectProjectMount, sameRepositoryIdentity } from '../collaboration/local-project-access.js';
 import { discoverProject, type StableRepositoryIdentity } from '../collaboration/project-identity.js';
 import { assertHubCommand, type HubEntity } from '../collaboration/protocol.js';
 import type { CollaborationService, CollaborationStatus } from '../collaboration/service.js';
@@ -10,6 +11,9 @@ import type { DispatchProposalManager } from './dispatch-proposals.js';
 import { remoteAgentHandle, type RemoteAgentSelection, type RemoteTarget } from './dispatch-location-types.js';
 import { ACTIVE_DISPATCH_STATUSES } from './orchestration-lifecycle-graph.js';
 import type { OrchestrationStore } from './orchestration-store.js';
+import { fetchResult, type RemoteSnapshot } from './remote-result-git.js';
+import { inspectWorkerDiff } from './worker-git-integration.js';
+import { prepareWorkerWorktreePlacement, removeOwnedWorkerWorktree } from './worker-worktree-placement.js';
 import {
   OrchestrationError, type OrchestrationDispatchProposal, type OrchestrationDispatchRecord,
   type OrchestrationTaskRecord, type OrchestrationMessageType,
@@ -32,6 +36,7 @@ export interface RemoteDispatchApproval {
   target: RemoteTarget;
   account: string;
   payload: Record<string, unknown>;
+  repositoryPath?: string;
 }
 
 interface ProposalRequest {
@@ -65,6 +70,7 @@ export interface RemoteDispatchOptions {
   collaboration: CollaborationService;
   confirmProjectCreation(canonicalUrl: string): Promise<boolean>;
   confirmUpstreamBase?(baseCommit: string): Promise<boolean>;
+  getRepositoryPath?(): string | undefined;
 }
 
 function rejected(message: string): OrchestrationError {
@@ -136,6 +142,9 @@ async function remoteBase(root: string, confirm?: RemoteDispatchOptions['confirm
 export class RemoteDispatchService {
   private readonly requests = new Map<string, Promise<ProposalResult>>();
   private readonly sends = new Map<string, Promise<OrchestrationDispatchRecord>>();
+  private readonly pulls = new Set<string>();
+  private readonly releases = new Set<string>();
+  private disposed = false;
   private readonly unsubscribe: () => void;
 
   constructor(
@@ -149,7 +158,57 @@ export class RemoteDispatchService {
     this.synchronize();
   }
 
-  dispose(): void { this.unsubscribe(); }
+  dispose(): void {
+    this.disposed = true;
+    this.unsubscribe();
+  }
+
+  async release(proxy: OrchestrationDispatchRecord): Promise<{
+    dispatch: OrchestrationDispatchRecord; closedPane: boolean; removedWorktree: boolean; removedBranch: boolean;
+  }> {
+    const { collaboration } = this.options;
+    if (accountScope(collaboration.getStatus()) !== proxy.remoteAccount || !proxy.hubTaskId || !proxy.attemptId) {
+      throw rejected('远端任务身份无法核对。');
+    }
+    if (proxy.remoteState === 'released' || proxy.remoteState === 'release_pending') {
+      return { dispatch: proxy, closedPane: false, removedWorktree: false, removedBranch: false };
+    }
+    if (this.pulls.has(proxy.id) || this.releases.has(proxy.id)) throw rejected('正在处理远端成果，请稍后重试释放。');
+    this.releases.add(proxy.id);
+    try {
+      const mirrors = proxy.remoteMirrors ?? [];
+      for (const mirror of mirrors) {
+        const removed = await removeOwnedWorkerWorktree({
+          worktreePath: mirror.path, repoRootPath: proxy.repoRootPath,
+          deleteBranch: mirror.branch, expectedBranchOid: mirror.oid, allowSquashCasDelete: true,
+        });
+        const branchAbsent = proxy.repoRootPath && !removed.removedBranch &&
+          (await runGitCommand(['show-ref', '--verify', '--quiet', 'refs/heads/' + mirror.branch],
+            { cwd: proxy.repoRootPath, readOnly: true })).exitCode === 1;
+        if (existsSync(mirror.path) || !removed.removedBranch && !branchAbsent) {
+          throw rejected('镜像 worktree 或本机分支未能安全删除。');
+        }
+        this.store.updateRemoteDispatch(proxy.id, {
+          remoteMirrors: (this.store.getDispatchContext(proxy.id)?.remoteMirrors ?? []).filter(item => item.path !== mirror.path),
+        });
+        this.store.flushRemoteDispatch();
+      }
+      const operation = proxy.remoteState === 'offered' ? 'stop' : 'release';
+      const requestId = 'release:' + createHash('sha256').update(proxy.remoteAccount + ':' + proxy.attemptId + ':' + operation).digest('hex');
+      await collaboration.send('task.control', { taskId: proxy.hubTaskId, attemptId: proxy.attemptId, operation }, requestId);
+      const latest = this.store.getDispatchContext(proxy.id)!;
+      this.store.updateRemoteDispatch(proxy.id, { ownsWorktree: false, ownsBranch: false,
+        ...(!['released', 'stopped'].includes(latest.remoteState ?? '') ?
+          { remoteState: operation === 'release' ? 'release_pending' : 'stop_pending' } : {}),
+      });
+      this.store.flushRemoteDispatch();
+      this.emit('dispatch:remote-release', proxy.runId);
+      return { dispatch: this.store.getDispatchContext(proxy.id)!, closedPane: false,
+        removedWorktree: mirrors.length > 0, removedBranch: mirrors.length > 0 };
+    } finally {
+      this.releases.delete(proxy.id);
+    }
+  }
 
   async supplement(proxy: OrchestrationDispatchRecord, text: string, replyTo?: string): Promise<void> {
     const collaboration = this.options.collaboration;
@@ -273,7 +332,8 @@ export class RemoteDispatchService {
       const approved = { ...payload, model: proposal.model, effort: proposal.effort };
       const requestId = randomUUID();
       assertHubCommand({ protocol: 2, action: 'dispatch.create', requestId, payload: approved });
-      this.store.saveRemoteDispatchApproval({ proposal, taskId: task.id, target, account, requestId, payload: approved });
+      this.store.saveRemoteDispatchApproval({ proposal, taskId: task.id, target, account, requestId, payload: approved,
+        repositoryPath: evidence.path });
     });
     if (held.decision !== 'approved') {
       return { proposal: held.proposal, message: held.reason ?? '远端派发未获确认。' };
@@ -333,6 +393,7 @@ export class RemoteDispatchService {
         remoteAccount: approval.account, remoteState: 'offered', cliId: approval.target.agentId,
         model: approval.proposal.model, effort: approval.proposal.effort,
         baseCommit: String(approval.payload.baseCommit), ownsPane: false, ownsWorktree: false,
+        repoRootPath: approval.repositoryPath,
       });
       this.store.flushRemoteDispatch();
       this.emit('dispatch:remote-offered', proxy.runId);
@@ -353,12 +414,14 @@ export class RemoteDispatchService {
   }
 
   private synchronize(): void {
+    if (this.disposed) return;
     const { collaboration } = this.options;
     const status = collaboration.getStatus();
     const account = accountScope(status);
     const snapshot = collaboration.getSnapshot();
     for (const proxy of this.store.listDispatches()) {
-      if (proxy.executionLocation !== 'remote' || !proxy.requestId || !ACTIVE_DISPATCH_STATUSES.has(proxy.status)) continue;
+      if (proxy.executionLocation !== 'remote' || !proxy.requestId || proxy.remoteState === 'released' ||
+          proxy.remoteState === 'stopped') continue;
       if (!account || account !== proxy.remoteAccount) {
         if (this.store.updateRemoteDispatch(proxy.id, { remoteSyncStale: true })) this.emit('dispatch:remote-sync', proxy.runId);
         continue;
@@ -390,22 +453,106 @@ export class RemoteDispatchService {
     if (row.revision < (proxy.remoteRevision ?? 0) ||
         typeof row.attemptId !== 'string' || proxy.attemptId && row.attemptId !== proxy.attemptId ||
         row.requestId !== proxy.requestId || row.targetDeviceId !== proxy.targetDeviceId) return;
-    const terminal = ['stopped', 'released', 'failed', 'rejected'].includes(String(row.status));
+    const terminal = ['stopped', 'failed', 'rejected'].includes(String(row.status));
     const offered = row.status === 'offered';
-    const remoteState = terminal ? 'stopped' : row.status === 'reconcile' ? 'needs_reconciliation' :
-      row.status === 'snapshot-ready' ? 'awaiting_pull' : row.status === 'stop-unconfirmed' || row.stopRequested ? 'stop_pending' :
+    const latest = (row.snapshots as RemoteSnapshot[] | undefined)?.filter(item => item.attemptId === row.attemptId).at(-1);
+    const remoteState = row.status === 'released' ? 'released' : terminal ? 'stopped' :
+      row.releaseRequested || proxy.remoteState === 'release_pending' ? 'release_pending' :
+      row.status === 'reconcile' ? 'needs_reconciliation' :
+      row.status === 'snapshot-ready' ? latest?.snapshotOid === proxy.remoteSnapshotOid && proxy.ownsWorktree
+        ? 'delivered' : 'awaiting_pull' : row.status === 'stop-unconfirmed' || row.stopRequested ? 'stop_pending' :
       offered ? 'offered' : 'running';
+    const deliveryError = (row.deliveryError as { message?: string } | undefined)?.message;
     const changed = this.store.updateRemoteDispatch(proxy.id, {
       hubTaskId: row.id, attemptId: row.attemptId, remoteState, remoteSyncStale: !online,
       remoteRevision: row.revision,
-      status: offered ? 'pending' : 'dispatched',
+      ...(ACTIVE_DISPATCH_STATUSES.has(proxy.status) ? { status: offered ? 'pending' as const : 'dispatched' as const } : {}),
+      remoteDeliveryError: deliveryError,
+      ...(remoteState !== 'awaiting_pull' ? { remoteResultError: undefined } : {}),
+      ...(Array.isArray(row.residualBranches) ? { remoteResidualBranches: row.residualBranches as string[] } : {}),
       ...(typeof row.remoteDispatchId === 'string' ? { remoteDispatchId: row.remoteDispatchId } : {}),
     });
     this.applyMessages(proxy, row);
     if (terminal || offered && row.stopRequested === true) {
       const failure = row.dispatchFailure as { code: string; message: string } | undefined;
       this.fail(proxy, failure?.code ?? 'worker_stopped', failure?.message ?? '远端任务已停止。');
+    } else if (row.status === 'released') {
+      if (ACTIVE_DISPATCH_STATUSES.has(proxy.status)) this.store.failDispatch(proxy.id, 'worker_released', { forceFailTask: true });
+      this.store.markDispatchReleased(proxy.id);
+      this.store.flushRemoteDispatch();
+      this.emit('dispatch:remote-released', proxy.runId);
     } else if (changed) this.emit('dispatch:remote-sync', proxy.runId);
+    if (remoteState === 'awaiting_pull' && latest && !this.pulls.has(proxy.id) && !this.releases.has(proxy.id) &&
+        (row.revision > (proxy.remoteRevision ?? 0) || !proxy.remoteResultError)) {
+      this.pulls.add(proxy.id);
+      void this.pull(proxy, row, latest).catch(error => {
+        if (this.currentResult(proxy, row, latest)) {
+          this.store.updateRemoteDispatch(proxy.id, {
+            remoteResultError: error instanceof Error ? error.message : '远端成果无法核对。',
+          });
+          this.emit('dispatch:remote-pull-error', proxy.runId);
+        }
+      }).finally(() => { this.pulls.delete(proxy.id); this.synchronize(); });
+    }
+  }
+
+  private currentResult(proxy: OrchestrationDispatchRecord, row: HubEntity, result: RemoteSnapshot): boolean {
+    const { collaboration } = this.options;
+    if (this.disposed || accountScope(collaboration.getStatus()) !== proxy.remoteAccount || this.releases.has(proxy.id)) return false;
+    const task = collaboration.getSnapshot()?.entities.task.find(item => item.id === row.id);
+    return task?.status === 'snapshot-ready' && task.attemptId === row.attemptId && !task.releaseRequested &&
+      (task.snapshots as RemoteSnapshot[] | undefined)?.at(-1)?.snapshotOid === result.snapshotOid;
+  }
+
+  private async pull(proxy: OrchestrationDispatchRecord, row: HubEntity, result: RemoteSnapshot): Promise<void> {
+    if (result.baseCommit !== proxy.baseCommit) throw rejected('远端成果基线与批准的 baseCommit 不一致。');
+    const root = proxy.repoRootPath ?? this.store.getTask(proxy.taskId)?.worktreePath ?? this.options.getRepositoryPath?.();
+    const project = this.options.collaboration.getSnapshot()?.entities.project.find(p => p.id === row.projectId);
+    if (!root || !project) throw rejected('找不到原派发的本机仓库或共享项目。');
+    const mount = await inspectProjectMount(project, root);
+    await fetchResult(mount.path, proxy.requestId!, result);
+    if (!this.currentResult(proxy, row, result)) return;
+    const key = createHash('sha256').update(proxy.id + ':' + result.snapshotOid).digest('hex').slice(0, 24);
+    const branch = 'aha/worker/remote-mirror-' + key;
+    const path = join(dirname(mount.path), basename(mount.path) + '.aha-worktrees', 'remote-mirror-' + key);
+    const placement = await prepareWorkerWorktreePlacement({ baseCwd: mount.path, taskId: proxy.taskId,
+      worktree: path, branch, baseBranch: result.snapshotOid, requireNewBranch: true });
+    let installed = false;
+    try {
+      const diff = await inspectWorkerDiff({ worktreePath: path, baseCommit: result.baseCommit, maxDiffBytes: 4096 });
+      if (diff.snapshotOid !== result.snapshotOid) throw rejected('镜像 worktree 未能核对完整 snapshotOid。');
+      if (!this.currentResult(proxy, row, result)) return;
+      const current = this.store.getDispatchContext(proxy.id)!;
+      this.store.updateRemoteDispatch(proxy.id, {
+        remoteState: 'delivered', remoteSnapshotOid: result.snapshotOid, remoteResultError: undefined,
+        remoteMirrors: [...(current.remoteMirrors ?? []), { path, branch, oid: result.snapshotOid }],
+        worktreePath: path, branch, baseCommit: result.baseCommit, repoRootPath: mount.path,
+        ownsWorktree: placement.ownsWorktree, ownsBranch: placement.ownsBranch,
+      });
+      this.store.updateDispatchReviewState(proxy.id, {
+        reviewStatus: 'none', reviewBatchId: null, reviewSnapshotOid: null, reviewBaseCommit: null, reviewFindings: [],
+      });
+      this.store.settleWorkerReport({ dispatchId: proxy.id, taskId: proxy.taskId, outcome: 'completed' });
+      const next = diff.recommendedReviewTier === 'L0' ? '可集成当前 snapshot。' : '请在本机派发异构评审。';
+      this.store.insertMessage({
+        runId: proxy.runId, from: 'dispatch:' + proxy.id, to: 'run:' + proxy.runId,
+        type: 'worker_done', kind: 'report', subject: '远端成果已拉取', body: next,
+        payload: JSON.stringify({ dispatchId: proxy.id, taskId: proxy.taskId, outcome: 'completed' }),
+        artifacts: { snapshotOid: result.snapshotOid, baseCommit: result.baseCommit, branch, worktreePath: path,
+          commitsAhead: diff.commitsAhead, uncommittedCount: diff.uncommittedFiles.length,
+          changedFiles: diff.changedFiles.slice(0, 20), changedFileCount: diff.changedFiles.length,
+          reviewTier: diff.recommendedReviewTier, reviewTierReason: diff.tierReason, recommendedNextStep: next },
+      });
+      installed = true;
+      this.store.flushRemoteDispatch();
+      this.notify('run:' + proxy.runId, 'worker_done');
+      this.emit('dispatch:remote-result', proxy.runId);
+    } finally {
+      if (!installed) await removeOwnedWorkerWorktree({
+        worktreePath: path, repoRootPath: mount.path, deleteBranch: branch, expectedBranchOid: result.snapshotOid,
+        allowSquashCasDelete: true,
+      });
+    }
   }
 
   private applyMessages(proxy: OrchestrationDispatchRecord, row: HubEntity): void {

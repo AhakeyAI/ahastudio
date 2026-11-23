@@ -488,7 +488,9 @@ export class OrchestrationService {
       now: this.clock,
     });
     if (deps.remoteDispatch) {
-      this.remoteDispatch = new RemoteDispatchService(this.store, this.proposals, deps.remoteDispatch,
+      this.remoteDispatch = new RemoteDispatchService(this.store, this.proposals, {
+        getRepositoryPath: this.getDefaultCwd, ...deps.remoteDispatch,
+      },
         (reason, runId) => this.emitChanged(reason, runId),
         (mailbox, type) => this.notifyTargetAndAliases(mailbox, type));
     }
@@ -4671,22 +4673,24 @@ export class OrchestrationService {
       if (input.callerPaneId !== undefined) {
         this.authorizeRunAccess(target.runId, input.callerPaneId);
       }
+      this.assertRemoteResultPulled(target);
       if (ACTIVE_DISPATCH_STATUSES.has(target.status)) {
         throw new OrchestrationError(
           'operation_rejected',
           `Target worker ${target.id} is still active (${target.status}). Wait for it to report done before starting an adversarial review.`,
         );
       }
-      if (target.cliId && this.listCodingAgentsDep) {
+      if (target.cliId && (this.listCodingAgentsDep || target.executionLocation === 'remote')) {
         const authorCli = normalizeWorkerCliId(target.cliId);
         const reviewerCli = normalizeWorkerCliId(launchConfig.cliId);
         if (authorCli && reviewerCli === authorCli) {
           const available = this.listCodingAgents(from).filter((entry) => entry.available);
           const heterogeneous = available.filter((entry) => entry.cliId !== authorCli);
-          if (heterogeneous.length > 0) {
+          if (heterogeneous.length > 0 || target.executionLocation === 'remote') {
             throw new OrchestrationError(
               'operation_rejected',
-              `Heterogeneous review must avoid the author's Coding Agent (${authorCli}); available alternative(s): ${heterogeneous.map((e) => e.cliId).join(', ')}.`,
+              `Heterogeneous review must avoid the author's Coding Agent (${authorCli}).` +
+                (heterogeneous.length ? ` Available alternatives: ${heterogeneous.map((e) => e.cliId).join(', ')}.` : ''),
               { authorCliId: authorCli, requestedCliId: reviewerCli },
             );
           }
@@ -6145,6 +6149,9 @@ export class OrchestrationService {
   }> {
     const rawTarget = this.resolveTargetDispatch(input);
     const dispatch = this.store.resolveDispatchLineage(rawTarget.id) ?? rawTarget;
+    if (dispatch.executionLocation === 'remote') {
+      return this.mutateWorkerResources(dispatch, () => this.requireRemoteDispatch().release(dispatch));
+    }
     return this.mutateWorkerResources(dispatch, () => this.releaseWorker(dispatch, input));
   }
 
@@ -6459,6 +6466,13 @@ export class OrchestrationService {
       removedWorktree,
       stoppedHelperIds,
     };
+  }
+
+  async abandonWorker(input: Parameters<OrchestrationService['workerAbandon']>[0]) {
+    const dispatch = this.resolveTargetDispatch(input);
+    if (dispatch.executionLocation !== 'remote') return this.workerAbandon(input);
+    const released = await this.workerRelease({ dispatchId: dispatch.id });
+    return { dispatch: released.dispatch, task: this.store.requireTask(dispatch.taskId), warning: '远端释放已请求。' };
   }
 
   workerAbandon(input: {
@@ -6786,6 +6800,7 @@ export class OrchestrationService {
       this.authorizeRunAccess(dispatch.runId, callerPaneId);
       this.assertRunCoordinator(dispatch.runId, callerPaneId);
     }
+    this.assertRemoteResultPulled(dispatch);
     const worktreePath =
       dispatch.worktreePath ??
       (dispatch.assigneePaneId
@@ -6826,6 +6841,13 @@ export class OrchestrationService {
     };
   }
 
+  private assertRemoteResultPulled(dispatch: OrchestrationDispatchRecord): void {
+    if (dispatch.executionLocation === 'remote' &&
+        (dispatch.remoteState !== 'delivered' || !dispatch.remoteSnapshotOid || !dispatch.ownsWorktree)) {
+      throw new OrchestrationError('operation_rejected', '远端成果尚未拉取');
+    }
+  }
+
   async workerIntegrate(
     input: {
       dispatchId?: string;
@@ -6859,6 +6881,7 @@ export class OrchestrationService {
       this.authorizeRunAccess(dispatch.runId, callerPaneId);
       this.assertRunCoordinator(dispatch.runId, callerPaneId);
     }
+    this.assertRemoteResultPulled(dispatch);
     if (ACTIVE_DISPATCH_STATUSES.has(dispatch.status)) {
       throw new OrchestrationError(
         'operation_rejected',
@@ -7017,7 +7040,13 @@ export class OrchestrationService {
       // Server-side adversarial review gate for write modes (`squash` / `merge`).
       // Terminal/HTTP callers (`callerPaneId !== undefined`) cannot override review gates with `force`.
       const manualUserOverride = callerPaneId === undefined && input.force === true;
-      const callerExpectedOid = input.expectedSnapshotOid?.trim() || undefined;
+      this.assertRemoteResultPulled(latestDispatch);
+      const remoteOid = latestDispatch.remoteSnapshotOid;
+      const requestedOid = input.expectedSnapshotOid?.trim();
+      if (remoteOid && requestedOid && requestedOid !== remoteOid) {
+        throw new OrchestrationError('operation_rejected', 'expectedSnapshotOid 与当前远端成果不一致。');
+      }
+      const callerExpectedOid = remoteOid ?? (requestedOid || undefined);
       let authoritativeExpectedOid: string | undefined = callerExpectedOid;
 
       if (mode !== 'check') {
@@ -7354,17 +7383,18 @@ export class OrchestrationService {
             if (!current || head?.id !== latestDispatch.id) {
               throw new OrchestrationError('operation_rejected', 'Worker lineage changed; retained worktree and branch.');
             }
+            if (current.executionLocation === 'remote') return this.requireRemoteDispatch().release(current);
             return this.releaseWorker(current, {
               dispatchId: latestDispatch.id,
               keepBranch: input.deleteBranch === false,
               expectedBranchOid: branchOidBeforeIntegrate,
             }, result.snapshotOid);
           });
-          if (rel.worktreeError) {
+          if ('worktreeError' in rel && rel.worktreeError) {
             releaseSkippedReason = rel.worktreeError;
             cleanupWarnings.push(rel.worktreeError);
           } else {
-            released = Boolean(rel.dispatch.releasedAt);
+            released = Boolean(rel.dispatch.releasedAt || rel.dispatch.remoteState === 'release_pending');
             if (rel.removedWorktree && latestDispatch.ownsBranch && input.deleteBranch !== false && !rel.removedBranch) {
               cleanupWarnings.push('Worker branch was retained because Git could not safely delete it.');
             }
@@ -7754,6 +7784,7 @@ export class OrchestrationService {
     if (reviewTargetDispatch && input.callerPaneId !== undefined) {
       this.authorizeRunAccess(reviewTargetDispatch.runId, input.callerPaneId);
     }
+    if (reviewTargetDispatch) this.assertRemoteResultPulled(reviewTargetDispatch);
     if (
       typeof input.reviewRun === 'string' &&
       input.reviewRun.trim() &&

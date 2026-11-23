@@ -7,6 +7,8 @@ export type OrchestrationRemoteDispatchState =
   | 'stopped'
   | 'awaiting_pull'
   | 'delivered'
+  | 'release_pending'
+  | 'released'
   | 'needs_reconciliation';
 
 export type ExecutionTarget =
@@ -54,6 +56,11 @@ export interface OrchestrationDispatchLocationFields {
   remoteSyncStale?: boolean;
   remoteAccount?: string;
   remoteRevision?: number;
+  remoteSnapshotOid?: string;
+  remoteResultError?: string;
+  remoteDeliveryError?: string;
+  remoteResidualBranches?: string[];
+  remoteMirrors?: { path: string; branch: string; oid: string }[];
 }
 
 export function remoteDispatchHandle(targetDeviceId: string, requestId: string): string {

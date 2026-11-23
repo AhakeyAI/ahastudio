@@ -776,10 +776,11 @@ export function buildBoardViewModel(
         model: dispatch.model ?? null,
         effort: dispatch.effort ?? null,
         stage,
-        stageLabel: dispatch.remoteSyncStale ? '待同步' :
+        stageLabel: dispatch.remoteState === 'released' ? '已释放' :
+          dispatch.remoteState === 'release_pending' ? '释放待确认' : dispatch.remoteSyncStale ? '待同步' :
           dispatch.remoteState === 'needs_reconciliation' ? '待核对' :
           dispatch.remoteState === 'offered' ? '待接单' :
-          dispatch.remoteState === 'awaiting_pull' ? '成果待拉取' :
+          dispatch.remoteState === 'awaiting_pull' ? dispatch.remoteResultError ? '成果核对失败' : '成果待拉取' :
           dispatch.remoteState === 'stop_pending' ? '停止待确认' : STAGE_LABELS[stage],
         tone: stageTone(stage),
         branch: dispatch.branch ?? null,
@@ -787,11 +788,13 @@ export function buildBoardViewModel(
         taskSummary: summary,
         liveActivity,
         latestPostSeq: latestPost?.boardSeq ?? null,
-        latestPostPreview: dispatch.executionLocation === 'remote' && dispatch.failureSummary ? dispatch.failureSummary : latestPost
+        latestPostPreview: dispatch.remoteResultError || dispatch.remoteDeliveryError ||
+          (dispatch.remoteResidualBranches?.length ? '残留远端分支 ' + dispatch.remoteResidualBranches.join('、') : null) ||
+          (dispatch.executionLocation === 'remote' && dispatch.failureSummary ? dispatch.failureSummary : latestPost
           ? compactPreview(latestPost.body, 110)
           : dispatch.branch
             ? `branch ${dispatch.branch}`
-            : summary,
+            : summary),
         isSettled,
         retained: Boolean(dispatch.retained),
         released: Boolean(dispatch.releasedAt),

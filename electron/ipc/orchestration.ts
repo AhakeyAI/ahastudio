@@ -808,7 +808,7 @@ export function registerOrchestrationIpc(ctx: IpcContext): { dispose: () => void
     schema: workerAbandonSchema,
     authorize,
     authorizeError,
-    handler: (payload) => act(() => requireService().workerAbandon(payload)),
+    handler: (payload) => act(() => requireService().abandonWorker(payload)),
   });
 
   handleSecure('orchestration:reset', {

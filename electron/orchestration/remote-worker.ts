@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { lstat, readFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { HubHttpError } from '../collaboration/connection.js';
+import { inspectProjectMount, sameProjectPath } from '../collaboration/local-project-access.js';
 import type { HubCommand, HubEntity } from '../collaboration/protocol.js';
 import type { CollaborationService } from '../collaboration/service.js';
 import type { ProjectAuthorization } from '../collaboration/state.js';
@@ -12,6 +13,8 @@ import { isActiveLocalDispatch } from './orchestration-lifecycle-graph.js';
 import type { OrchestrationService } from './orchestration-service.js';
 import type { OrchestrationTaskContext } from './orchestration-types.js';
 import type { RemoteWorkerMessage } from './remote-dispatch.js';
+import { captureWorkerSnapshotOid } from './worker-git-integration.js';
+import { deleteResultBranches, publishResult, resultBranch, verifyPushOrigin, verifyResultAncestry, type RemoteSnapshot } from './remote-result-git.js';
 
 export interface RemoteWorkerLaunchKey {
   key: string;
@@ -40,6 +43,15 @@ interface Intent {
     previous: string;
     deliveredTo?: string;
   };
+  publication?: {
+    dispatchId: string;
+    snapshot?: RemoteSnapshot;
+    failures: number;
+    retryAt: number;
+    pushed?: boolean;
+    error?: { code: string; message: string; attempts: number; lastAttemptAt: number };
+  };
+  releaseResult?: string[];
   failure?: Failure;
 }
 
@@ -89,6 +101,8 @@ export class RemoteWorkerService {
   private readonly queuedMessages = new Set<string>();
   private pending?: Promise<void>;
   private scheduled = false;
+  private retryTimer?: ReturnType<typeof setTimeout>;
+  private retryAt = 0;
   private closed = false;
 
   constructor(private readonly options: RemoteWorkerOptions) {
@@ -146,6 +160,7 @@ export class RemoteWorkerService {
     this.closed = true;
     this.unsubscribe();
     this.unsubscribeOrchestration();
+    clearTimeout(this.retryTimer);
     this.removeGuard();
     await this.pending;
     this.writer.close();
@@ -253,7 +268,11 @@ export class RemoteWorkerService {
       this.attached.add(row.key);
     }
     if (row.phase === 'confirmed' && task.remoteDispatchId) {
-      if (await this.publishLocalMessages(row, task)) await this.deliverFollowup(row, task);
+      if (!await this.publishLocalMessages(row, task)) return;
+      const hasSupplement = (task.pendingFollowups as RemoteFollowup[] | undefined)?.some(
+        item => item.reworkAttemptId === row.attemptId && !item.delivered && item.text.trim());
+      if (row.followup || hasSupplement) await this.deliverFollowup(row, task);
+      else await this.advancePublication(row, task);
       return;
     }
     if (row.phase === 'confirmed' || row.phase === 'reconcile' || row.phase === 'rejected' || row.phase === 'failed') {
@@ -421,7 +440,106 @@ export class RemoteWorkerService {
   }
 
   private async release(row: Intent, task: HubEntity): Promise<void> {
-    if (task.releaseRequested) await this.workerStopExact(row.attemptId);
+    if (!task.releaseRequested || !row.launch) return;
+    const { collaboration, orchestration } = this.options;
+    let residualBranches = row.releaseResult;
+    if (!residualBranches) {
+      const stopped = await this.workerStopExact(row.attemptId);
+      if (stopped.status !== 'stopped') return;
+      const cleaned = await orchestration.workerRelease({ dispatchId: stopped.dispatch.id, force: true });
+      if (cleaned.worktreeError) throw new Error(cleaned.worktreeError);
+      const known = new Set((task.snapshots as RemoteSnapshot[] | undefined)?.map(result => result.branch));
+      if (row.publication?.snapshot) known.add(row.publication.snapshot.branch);
+      const grant = await collaboration.configuration.resolveProject(String(task.projectId)).catch(() => undefined);
+      residualBranches = grant?.allowRemotePush
+        ? await verifyPushOrigin(grant.mount.path, grant.mount.canonicalUrl)
+          .then(() => deleteResultBranches(grant.mount.path, row.requestId, [...known])).catch(() => [...known])
+        : [...known];
+      row = await this.save(row, { releaseResult: residualBranches });
+    }
+    await collaboration.send('task.event', {
+      taskId: row.taskId, attemptId: row.attemptId, status: 'released', exitConfirmed: true, residualBranches,
+    }, 'x:' + digest(row.key));
+  }
+
+  listPublicationFailures(): Array<{ taskId: string; attemptId: string; message: string }> {
+    return [...this.entries.values()].flatMap(row => row.publication?.error && this.current(row)?.status === 'running'
+      ? [{ taskId: row.taskId, attemptId: row.attemptId, message: row.publication.error.message }] : []);
+  }
+
+  async retryPublication(taskId: string, attemptId: string): Promise<void> {
+    await this.loaded;
+    await this.pending;
+    const row = [...this.entries.values()].find(item => item.taskId === taskId && item.attemptId === attemptId && this.current(item));
+    if (!row?.publication?.error) throw new Error('没有可重试的成果推送。');
+    await this.save(row, { publication: { ...row.publication, retryAt: 0 } });
+    this.schedule();
+  }
+
+  private async advancePublication(row: Intent, task: HubEntity): Promise<void> {
+    const { orchestration, collaboration } = this.options;
+    const dispatch = orchestration.store.getDispatchContext(String(task.remoteDispatchId));
+    if (task.status !== 'running' || dispatch?.remoteWorkerKey !== row.key ||
+        dispatch.status !== 'completed' || !dispatch.worktreePath) return;
+    const previous = row.publication?.dispatchId === dispatch.id ? row.publication : undefined;
+    if (previous && previous.retryAt > Date.now()) {
+      const wait = previous.retryAt - Date.now();
+      if (!this.retryTimer || this.retryAt > previous.retryAt) {
+        clearTimeout(this.retryTimer);
+        this.retryAt = previous.retryAt;
+        this.retryTimer = setTimeout(() => {
+          this.retryTimer = undefined;
+          this.schedule();
+        }, wait);
+        this.retryTimer.unref?.();
+      }
+      return;
+    }
+    const publication = previous ?? { dispatchId: dispatch.id, failures: 0, retryAt: 0 };
+    let { snapshot } = publication;
+    try {
+      const grant = await collaboration.configuration.resolveProject(String(task.projectId));
+      if (!grant.allowRemotePush || grant.revision !== row.bindingRevision) {
+        throw new Error('成果推送授权已撤销或绑定代次已变化。');
+      }
+      const project = collaboration.getSnapshot()?.entities.project.find(p => p.id === task.projectId);
+      if (!project) throw new Error('共享项目已不可用。');
+      const mount = await inspectProjectMount(project, dispatch.worktreePath);
+      if (!sameProjectPath(mount.commonDirectory, grant.mount.commonDirectory)) {
+        throw new Error('Worker worktree 已离开授权的仓库。');
+      }
+      await verifyPushOrigin(dispatch.worktreePath, grant.mount.canonicalUrl);
+      if (!snapshot) {
+        const captured = await captureWorkerSnapshotOid(dispatch.worktreePath);
+        if (!captured.snapshotOid) throw new Error('无法生成可送达的 Worker snapshot。');
+        const baseCommit = String(task.baseCommit);
+        await verifyResultAncestry(dispatch.worktreePath, baseCommit, captured.snapshotOid);
+        snapshot = { snapshotOid: captured.snapshotOid, baseCommit,
+          branch: await resultBranch(dispatch.worktreePath, row.requestId, captured.snapshotOid) };
+        row = await this.save(row, { publication: { ...publication, snapshot } });
+      }
+      const current = this.current(row);
+      if (!current || current.status !== 'running' || current.stopRequested || current.releaseRequested ||
+          current.remoteDispatchId !== dispatch.id || !this.scope()?.connected) return;
+      if (!publication.pushed) {
+        await publishResult(dispatch.worktreePath, snapshot);
+        await this.save(row, { publication: { ...publication, snapshot, pushed: true, error: undefined, retryAt: 0 } });
+      }
+    } catch (error) {
+      const attempts = publication.failures + 1;
+      const lastAttemptAt = Date.now();
+      const failure = { code: 'DELIVERY_FAILED', attempts, lastAttemptAt,
+        message: (error instanceof Error ? error.message : '成果推送失败。').slice(0, 1000) };
+      const retryAt = lastAttemptAt + Math.min(60_000, 1_000 * 2 ** Math.min(6, attempts));
+      await this.save(row, { publication: { dispatchId: dispatch.id, snapshot, error: failure, failures: attempts, retryAt } });
+      await collaboration.send('task.event', {
+        taskId: row.taskId, attemptId: row.attemptId, status: 'running', deliveryError: failure,
+      }, 'p-error:' + digest(row.key, dispatch.id, String(attempts))).catch(() => undefined);
+      this.scheduled = true;
+      return;
+    }
+    await collaboration.send('task.event', { taskId: row.taskId, attemptId: row.attemptId, status: 'snapshot-ready', ...snapshot },
+      'p:' + digest(row.key, dispatch.id, snapshot.snapshotOid));
   }
 
   async workerStopExact(attemptId: string) {

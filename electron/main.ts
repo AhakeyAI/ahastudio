@@ -230,7 +230,7 @@ app.whenReady().then(async () => {
       agentId: entry.cliId, backendId: entry.cliId, available: entry.available, executionModes: ['worker'],
     })),
   });
-  registerCollaborationIpc(collaboration);
+  registerCollaborationIpc(collaboration, () => remoteWorkers);
   const savedCollaboration = getSettings().collaboration;
   if (savedCollaboration?.enabled) {
     void collaboration.connect(savedCollaboration).catch(error => {

@@ -80,6 +80,16 @@ export function CollaborationSettingsPanel() {
         </form>}
       </section>
       {view.status.deviceId && !view.status.loginRequired && <>
+        {view.publicationFailures.length > 0 && <section className="settings-card">
+          <div className="settings-row"><h3>成果推送失败</h3></div>
+          {view.publicationFailures.map(({ taskId, attemptId, message }) => (
+            <div className="settings-row" key={attemptId}>
+              <p>{message}</p>
+              <button className="settings-button" type="button" disabled={busy}
+                onClick={() => void run(() => api.retryPublication({ taskId, attemptId }))}>重试推送</button>
+            </div>
+          ))}
+        </section>}
         <form className="settings-card" onSubmit={configure} key={`${view.acceptingTasks}/${view.maxConcurrency}`}>
           <fieldset disabled={busy} className="collaboration-form">
             <label><input name="acceptingTasks" type="checkbox" defaultChecked={view.acceptingTasks} /> 接收远端任务</label>

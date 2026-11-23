@@ -80,6 +80,7 @@ const api = {
     configureDevice: (payload) => ipcRenderer.invoke('collaboration:configure-device', payload),
     authorizeProject: (payload) => ipcRenderer.invoke('collaboration:authorize-project', payload),
     revokeProject: (projectId) => ipcRenderer.invoke('collaboration:revoke-project', projectId),
+    retryPublication: (payload) => ipcRenderer.invoke('collaboration:retry-publication', payload),
   },
   settingsWindow: {
     open: (focus) => ipcRenderer.invoke('settings:open-window', { focus }),

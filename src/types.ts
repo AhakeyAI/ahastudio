@@ -25,6 +25,7 @@ export interface CollaborationSettingsView {
   acceptingTasks: boolean;
   maxConcurrency: number;
   maxLocalWorkers: number;
+  publicationFailures: { taskId: string; attemptId: string; message: string }[];
   projects: {
     projectId: string;
     name: string;
@@ -163,6 +164,7 @@ export interface VibeMeetApi {
     configureDevice(payload: { acceptingTasks: boolean; maxConcurrency: number }): Promise<CollaborationSettingsView>;
     authorizeProject(payload: { projectId: string; allowRemotePush: boolean }): Promise<CollaborationSettingsView>;
     revokeProject(projectId: string): Promise<CollaborationSettingsView>;
+    retryPublication(payload: { taskId: string; attemptId: string }): Promise<CollaborationSettingsView>;
   };
   settingsWindow: {
     open: (focus?: SettingsSection) => Promise<{ ok: boolean }>;

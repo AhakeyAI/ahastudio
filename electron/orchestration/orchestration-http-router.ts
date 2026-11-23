@@ -761,7 +761,7 @@ export async function dispatchOrchestrationHttpAction(
         if (context.callerPaneId !== undefined) {
           service.assertWorkerController(parsed, requireCallerPane());
         }
-        result = service.workerAbandon(parsed);
+        result = await service.abandonWorker(parsed);
         break;
       }
       case 'reset': {

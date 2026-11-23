@@ -2,6 +2,7 @@ import { dialog, ipcMain } from 'electron';
 import { z } from 'zod';
 import { getSettings, updateSettings } from '../store.js';
 import type { CollaborationService } from '../collaboration/service.js';
+import type { RemoteWorkerService } from '../orchestration/remote-worker.js';
 import { DEFAULT_MAX_ACTIVE_WORKERS } from '../orchestration/orchestration-types.js';
 
 const signInInput = z.object({
@@ -11,7 +12,7 @@ const deviceInput = z.object({ acceptingTasks: z.boolean(), maxConcurrency: z.nu
 const projectIdInput = z.string().min(1).max(160);
 const authorizationInput = z.object({ projectId: projectIdInput, allowRemotePush: z.boolean().optional() }).strict();
 
-export function registerCollaborationIpc(service: CollaborationService): void {
+export function registerCollaborationIpc(service: CollaborationService, remoteWorkers: () => RemoteWorkerService | undefined): void {
   const view = () => {
     const config = service.configuration.getDeviceConfig();
     return {
@@ -21,6 +22,7 @@ export function registerCollaborationIpc(service: CollaborationService): void {
       maxConcurrency: config?.maxConcurrency ?? 1,
       maxLocalWorkers: DEFAULT_MAX_ACTIVE_WORKERS,
       projects: service.configuration.listProjects(),
+      publicationFailures: remoteWorkers()?.listPublicationFailures() ?? [],
     };
   };
   ipcMain.handle('collaboration:get-state', () => view());
@@ -65,6 +67,13 @@ export function registerCollaborationIpc(service: CollaborationService): void {
   });
   ipcMain.handle('collaboration:revoke-project', async (_event, value: unknown) => {
     await service.configuration.revokeProject(projectIdInput.parse(value));
+    return view();
+  });
+  ipcMain.handle('collaboration:retry-publication', async (_event, value: unknown) => {
+    const { taskId, attemptId } = z.object({ taskId: projectIdInput, attemptId: projectIdInput }).strict().parse(value);
+    const workers = remoteWorkers();
+    if (!workers) throw new Error('远端 Worker 服务尚未就绪。');
+    await workers.retryPublication(taskId, attemptId);
     return view();
   });
 }

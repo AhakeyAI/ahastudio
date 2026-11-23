@@ -1626,9 +1626,15 @@ export class OrchestrationStore {
 
   updateRemoteDispatch(id: string, update: Partial<OrchestrationDispatchLocationFields> & {
     status?: 'pending' | 'dispatched';
+    worktreePath?: string;
+    branch?: string;
+    repoRootPath?: string;
+    baseCommit?: string;
+    ownsBranch?: boolean;
+    ownsWorktree?: boolean;
   }): boolean {
     const row = this.dispatches.get(id);
-    if (!row || row.executionLocation !== 'remote' || !ACTIVE_DISPATCH_STATUSES.has(row.status)) return false;
+    if (!row || row.executionLocation !== 'remote' || update.status && !ACTIVE_DISPATCH_STATUSES.has(row.status)) return false;
     if (!Object.entries(update).some(([key, value]) => row[key as keyof OrchestrationDispatchRecord] !== value)) return false;
     Object.assign(row, update, { updatedAt: this.now() });
     if (update.status === 'dispatched') row.stage = 'working';

@@ -1,9 +1,10 @@
 const { app } = require('electron');
 const { createInterface } = require('node:readline');
 const { createConnection } = require('node:net');
+const { createServer } = require('node:http');
 const { once } = require('node:events');
 const { setTimeout: delay } = require('node:timers/promises');
-const { appendFile, mkdir, stat } = require('node:fs/promises');
+const { appendFile, mkdir, stat, writeFile } = require('node:fs/promises');
 const { join } = require('node:path');
 
 async function main() {
@@ -37,10 +38,24 @@ async function main() {
   let pausePhase;
   let rejectInputContaining;
   let clockOffset = 0;
+  let localPanes = 0;
   const live = new Set();
   const never = () => new Promise(() => {});
   let confirmProject = true;
   const operations = new Map();
+  const workerApi = createServer(async (request, response) => {
+    try {
+      let body = '';
+      for await (const chunk of request) body += chunk;
+      const { ptyId, summary } = JSON.parse(body);
+      await orchestration.workerDoneByPane(ptyId, { outcome: 'completed', summary });
+      response.writeHead(204).end();
+    } catch (error) {
+      response.writeHead(409).end(error.message);
+    }
+  });
+  workerApi.listen(0, '127.0.0.1');
+  await once(workerApi, 'listening');
   const service = new CollaborationService({
     userData: app.getPath('userData'), allowLoopback: true,
     listAgents: () => ['fixture', 'claude'].map(agentId => ({
@@ -101,6 +116,8 @@ async function main() {
       else if (method === 'advanceClock') clockOffset += args[0];
       else if (method === 'rejectInputContaining') rejectInputContaining = args[0];
       else if (method === 'workerStopExact') value = await workers.workerStopExact(args[0]);
+      else if (method === 'retryPublication') value = await workers.retryPublication(...args);
+      else if (method === 'reportFromWorker') value = await daemon.input(args[0], 'fixture-edit-and-report:' + args[1] + '\r');
       else if (method === 'startOrchestration') {
         const cwd = args[0];
         store = OrchestrationStore.forUserDataDir(() => app.getPath('userData'));
@@ -108,7 +125,10 @@ async function main() {
         orchestration = new OrchestrationService({
           store, agentStatusStore, now: () => Date.now() + clockOffset,
           isPtyAlive: ptyId => live.has(ptyId),
-          closeWorkerPty: ptyId => daemon?.close(ptyId),
+          closeWorkerPty: ptyId => {
+            if (ptyId.startsWith('fixture-local-')) { live.delete(ptyId); return { ok: true }; }
+            return daemon?.close(ptyId);
+          },
           writePty: async (ptyId, data) => {
             if (!daemon) return { ok: true };
             if (rejectInputContaining && data.includes(rejectInputContaining)) return { ok: false, error: 'lost PTY acceptance' };
@@ -120,7 +140,13 @@ async function main() {
             return result;
           },
           spawnWorkerPty: async ({ cliId, cwd, launchKey }) => {
-            if (!launchKey || !daemon) throw new Error('No fake Worker is configured');
+            if (!launchKey) {
+              const ptyId = 'fixture-local-' + ++localPanes;
+              live.add(ptyId);
+              agentStatusStore.registerPane(ptyId, { agentId: cliId });
+              return { ptyId, cwd };
+            }
+            if (!daemon) throw new Error('No fake Worker is configured');
             const ptyId = 'local-' + launchKey.terminalId;
             const client = await ensureTerminalDaemon({ dataDir: daemonDir, runtimePath: process.execPath });
             try {
@@ -128,7 +154,7 @@ async function main() {
                 terminalId: toDaemonUuid(ptyId), file: process.env.AHA_TEST_WORKER_RUNTIME ?? process.execPath,
                 args: [join(__dirname, 'collaboration-worker-cli.cjs'), proofDir, launchKey.terminalId],
                 cwd, cols: 100, rows: 25, label: cliId,
-                env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+                env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', AHA_FIXTURE_PTY_ID: ptyId },
               });
             } finally { client.disconnect(); }
             for (let retry = 0; retry < 100; retry++) {
@@ -150,6 +176,7 @@ async function main() {
       } else if (method === 'enableRemoteWorkers') {
         [proofDir, pausePhase] = args;
         await mkdir(proofDir, { recursive: true });
+        await writeFile(join(proofDir, 'worker-api'), 'http://127.0.0.1:' + workerApi.address().port);
         daemonDir = join(app.getPath('userData'), 'terminal-daemon');
         daemon = new DaemonTerminalSessions({ dataDir: daemonDir, runtimePath: process.execPath }, {
           data() {},
@@ -200,6 +227,7 @@ async function main() {
   await workers?.close();
   orchestration?.dispose();
   await service.close();
+  workerApi.close();
   app.quit();
 }
 main().catch(error => { process.stderr.write(String(error) + '\n'); app.exit(1); });

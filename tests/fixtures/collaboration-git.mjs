@@ -23,5 +23,7 @@ export async function createDispatchRepositories(root) {
   git(bRepo, 'remote', 'set-url', 'origin', origin);
   const gitConfig = join(root, 'git-config');
   await writeFile(gitConfig, '[url "' + pathToFileURL(remote).href + '"]\n\tinsteadOf = ' + origin + '\n');
-  return { aRepo, bRepo, origin, environment: { GIT_CONFIG_GLOBAL: gitConfig } };
+  git(aRepo, 'config', 'user.name', 'Fixture');
+  git(aRepo, 'config', 'user.email', 'fixture@local.invalid');
+  return { aRepo, bRepo, origin, remote, environment: { GIT_CONFIG_GLOBAL: gitConfig } };
 }
