@@ -143,19 +143,29 @@ test('B launch recovery uses the original Worker and never resends uncertain del
 
   const running = await until(() => a.call('store.getDispatchContext', finalProxy.id), row =>
     row?.remoteDispatchId && row.remoteState === 'running' && !row.remoteSyncStale);
+  // A can replay the committed running task before B persists its own Hub projection.
+  // The execution-side approval forwarder reads that projection before forwarding a hook.
+  await until(() => b.call('getTask', running.hubTaskId), task =>
+    task?.status === 'running' && task.attemptId === running.attemptId &&
+    task.remoteDispatchId === running.remoteDispatchId);
   const bWorker = await b.call('store.getDispatchContext', running.remoteDispatchId);
-  await b.call('holdWorkerApproval', 'tool-approval', bWorker.assigneePaneId);
-  const forwarded = await until(async () => (await a.call('orchestration.getSnapshot', run.id)).openApprovals,
-    rows => rows.some(row => row.dispatchId === running.id));
-  const remoteApproval = forwarded.find(row => row.dispatchId === running.id);
+  await until(() => b.call('store.getActiveDispatchesForPane', bWorker.assigneePaneId),
+    dispatches => dispatches.at(-1)?.id === bWorker.id);
+
+  async function holdForwardedApproval(key, previousApprovalId) {
+    await b.call('holdWorkerApproval', key, bWorker.assigneePaneId);
+    const local = await until(() => b.call('orchestration.getLocalWorkerApproval', bWorker.id),
+      approval => approval?.status === 'pending' && approval.approvalId !== previousApprovalId);
+    return until(async () => (await a.call('orchestration.getSnapshot', run.id)).openApprovals
+      .find(approval => approval.approvalId === local.approvalId && approval.dispatchId === running.id));
+  }
+
+  const remoteApproval = await holdForwardedApproval('tool-approval');
   await a.call('orchestration.decideWorkerApproval', 'allow', { id: remoteApproval.approvalId, dispatchId: running.id });
   const firstDecision = await b.call('orchestrationResult', 'tool-approval');
   assert.equal(firstDecision.held, true);
   assert.match(firstDecision.hookStdout, /"behavior":"allow"/);
-  await b.call('holdWorkerApproval', 'local-approval', bWorker.assigneePaneId);
-  const localForwarded = await until(async () => (await a.call('orchestration.getSnapshot', run.id)).openApprovals,
-    rows => rows.some(row => row.approvalId !== remoteApproval.approvalId));
-  const localApproval = localForwarded.find(row => row.approvalId !== remoteApproval.approvalId);
+  const localApproval = await holdForwardedApproval('local-approval', remoteApproval.approvalId);
   await b.call('orchestration.deny', { id: localApproval.approvalId, dispatchId: bWorker.id, reason: 'Local decision' });
   const localDecision = await b.call('orchestrationResult', 'local-approval');
   assert.match(localDecision.hookStdout, /"behavior":"deny"/);
