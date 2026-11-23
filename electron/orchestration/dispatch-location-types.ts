@@ -56,6 +56,8 @@ export interface OrchestrationDispatchLocationFields {
   remoteSyncStale?: boolean;
   remoteAccount?: string;
   remoteRevision?: number;
+  remoteControlEpoch?: number;
+  remoteTakenOver?: boolean;
   remoteSnapshotOid?: string;
   remoteResultError?: string;
   remoteDeliveryError?: string;

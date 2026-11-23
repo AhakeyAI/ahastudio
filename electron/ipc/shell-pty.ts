@@ -368,11 +368,12 @@ export function registerShellPtyIpc(ctx: IpcContext): {
   handleSecure('shell-pty:input', {
     schema: shellPtyInputSchema, authorize, authorizeError,
     handler: ({ ptyId, data }) => {
-      ctx.agentStatusStore?.notifyUserInput(ptyId, data);
-      if (data.includes('\r') || data.includes('\n')) {
-        ctx.orchestrationService?.recordUserPromptTurn(ptyId, 'pty');
-      }
-      return service.input(ptyId, data);
+      const write = (target: string, text: string) => {
+        ctx.agentStatusStore?.notifyUserInput(target, text);
+        if (text.includes('\r') || text.includes('\n')) ctx.orchestrationService?.recordUserPromptTurn(target, 'pty');
+        return service.input(target, text);
+      };
+      return ctx.orchestrationService?.manualPtyInput(ptyId, data, write) ?? write(ptyId, data);
     },
   });
   handleSecure('shell-pty:resize', {

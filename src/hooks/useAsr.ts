@@ -17,6 +17,7 @@ import {
 interface UseAsrOptions {
   enabled: boolean;
   onTranscript: (text: string) => void;
+  onSegmentStart?: () => (text?: string) => void;
   onBargeIn?: () => void;
   lang?: 'auto' | 'zh' | 'en';
   // When true, VAD stays alive but speech segments are dropped. Used for
@@ -42,6 +43,7 @@ interface UseAsrResult {
 export function useAsr({
   enabled,
   onTranscript,
+  onSegmentStart,
   onBargeIn,
   lang,
   paused,
@@ -92,6 +94,7 @@ export function useAsr({
   const capture = useVoiceCapture({
     enabled: enabled && mode !== 'probing' && (mode === 'xfyun' || enrollmentActive),
     onTranscript,
+    onSegmentStart,
     onBargeIn,
     lang,
     paused,

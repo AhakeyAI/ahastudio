@@ -128,6 +128,13 @@ async function main() {
       }
       else if (method === 'rejectInputContaining') rejectInputContaining = args[0];
       else if (method === 'workerStopExact') value = await workers.workerStopExact(args[0]);
+      else if (method === 'setTakeover') value = await workers.setTakeover(...args);
+      else if (method === 'beginTranscript') value = workers.beginTranscript(...args);
+      else if (method === 'finishTranscript') workers.finishTranscript(args[0]);
+      else if (method === 'manualInput') value = await orchestration.manualPtyInput(args[0], args[1],
+        (id, data) => id.startsWith('fixture-local-') ? { ok: true, written: data } : daemon.input(id, data));
+      else if (method === 'captureAutomaticInput') operations.set('automatic-writer', orchestration.guardAutomaticPtyWriter(args[0]));
+      else if (method === 'useCapturedInput') value = await operations.get('automatic-writer')(...args);
       else if (method === 'retryPublication') value = await workers.retryPublication(...args);
       else if (method === 'reportFromWorker') value = await daemon.input(args[0], 'fixture-edit-and-report:' + args[1] + '\r');
       else if (method === 'startOrchestration') {

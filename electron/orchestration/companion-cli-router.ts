@@ -258,7 +258,7 @@ export async function dispatchCompanionHttpAction(
               readScreen: () => deps.terminalTracker.captureTail(parsed.id, 4_000),
               getLastOutputAtMs: () => deps.terminalTracker.getLastOutputAtMs(parsed.id),
             },
-            deps.writePty
+            deps.orchestrationService?.()?.guardAutomaticPtyWriter(parsed.id, deps.writePty) ?? deps.writePty
           );
           if (!delivery.ok) {
             return {
@@ -469,7 +469,7 @@ export async function dispatchCompanionHttpAction(
                   readScreen: () => deps.terminalTracker.captureTail(ptyId!, 4_000),
                   getLastOutputAtMs: () => deps.terminalTracker.getLastOutputAtMs(ptyId!),
                 },
-                deps.writePty
+                deps.orchestrationService?.()?.guardAutomaticPtyWriter(ptyId, deps.writePty) ?? deps.writePty
               );
               if (!delivered.ok) {
                 return {

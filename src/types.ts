@@ -34,6 +34,13 @@ export interface CollaborationSettingsView {
   }[];
 }
 
+export interface CollaborationPaneControl {
+  remote: boolean;
+  takenOver: boolean;
+  epoch: number;
+  transcribing: boolean;
+}
+
 export interface VoiceInputPreferences {
   voicePolishEnabled: boolean;
   voicePolishApiKeyConfigured: boolean;
@@ -158,6 +165,10 @@ export interface VibeMeetApi {
   requestMicPermission: () => Promise<boolean>;
 
   collaboration: {
+    getPaneControl(ptyId: string): Promise<CollaborationPaneControl | undefined>;
+    setTakeover(payload: { ptyId: string; takenOver: boolean }): Promise<CollaborationPaneControl>;
+    beginTranscript(payload: { ptyId: string; id: string }): Promise<boolean>;
+    finishTranscript(id: string): Promise<void>;
     getState(): Promise<CollaborationSettingsView>;
     signIn(payload: { hubUrl: string; login: string; password: string }): Promise<CollaborationSettingsView>;
     disconnect(): Promise<CollaborationSettingsView>;

@@ -984,6 +984,7 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "controlEpoch": { "$ref": "#/$defs/approvalRequest/properties/controlEpoch" },
         "replyTo": { "$ref": "#/$defs/dispatchMessage/properties/id" },
         "taskId": {
           "type": "string",
@@ -1283,6 +1284,17 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "dispatchControl": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "dispatchId": { "$ref": "#/$defs/taskEvent/properties/remoteDispatchId" },
+            "controlEpoch": { "$ref": "#/$defs/approvalRequest/properties/controlEpoch" },
+            "takenOver": { "type": "boolean" },
+            "bindingRevision": { "$ref": "#/$defs/approvalRequest/properties/bindingRevision" }
+          },
+          "required": ["dispatchId","controlEpoch","takenOver","bindingRevision"]
+        },
         "remoteDispatchId": { "type": "string", "minLength": 1, "maxLength": 80 },
         "previousRemoteDispatchId": { "$ref": "#/$defs/taskEvent/properties/remoteDispatchId" },
         "dispatchMessage": { "$ref": "#/$defs/dispatchMessage" },
@@ -2714,6 +2726,8 @@
     "wireTaskDispatch": {
       "type": "object",
       "properties": {
+        "controlEpoch": { "$ref": "#/$defs/approvalRequest/properties/controlEpoch" },
+        "takenOver": { "type": "boolean" },
         "stopReason": { "enum": ["requested", "authorization-revoked"] },
         "id": {
           "$ref": "#/$defs/wireTaskMeeting/properties/id"

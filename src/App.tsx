@@ -16,6 +16,7 @@ export function App() {
   const [micEnabled, setMicEnabled] = useState(false);
   const [micMuted, setMicMuted] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const [savedTranscripts, setSavedTranscripts] = useState<{ id: string; ptyId: string; text: string }[]>([]);
 
   const speakingRef = useRef(false);
   const { preferences } = useVoiceInputPreferences();
@@ -56,7 +57,7 @@ export function App() {
   }, [voiceLock.enrollment, voiceLock.enrollmentToast]);
 
   const handleTranscript = useCallback(
-    async (rawText: string) => {
+    async (rawText: string, remotePane?: string) => {
       const cleaned = rawText.trim();
       if (!cleaned) return;
       let textToSend = cleaned;
@@ -69,14 +70,17 @@ export function App() {
         } catch { /* fall back to raw ASR transcript */ }
       }
       const target = activeRef.current;
-      if (!target || target.type !== 'terminal') {
+      if (!remotePane && (!target || target.type !== 'terminal')) {
         setNotice(`语音识别：${textToSend}`);
         return;
       }
-      const targetPaneId = target.activeLeafId ?? target.id;
-      const res = await window.vibeMeet.shellPty.input(`local-${targetPaneId}`, textToSend);
+      const ptyId = remotePane ?? `local-${target?.activeLeafId ?? target?.id}`;
+      const res = await window.vibeMeet.shellPty.input(ptyId, textToSend);
       if (!res.ok) {
         setNotice(res.error ?? '无法写入当前终端');
+        if (res.error === '需要先接管') {
+          setSavedTranscripts(items => [...items, { id: crypto.randomUUID(), ptyId, text: textToSend }]);
+        }
       }
     },
     [preferences.voicePolishEnabled],
@@ -94,6 +98,22 @@ export function App() {
     },
     onTranscript: (text) => {
       void handleTranscript(text);
+    },
+    onSegmentStart: () => {
+      const target = activeRef.current;
+      const paneId = target?.type === 'terminal' ? `local-${target.activeLeafId ?? target.id}` : undefined;
+      const id = crypto.randomUUID();
+      const collaboration = window.vibeMeet.collaboration;
+      const registered = paneId ? collaboration.beginTranscript({ ptyId: paneId, id }).catch(() => false) : Promise.resolve(false);
+      return text => {
+        void registered.then(async remote => {
+          try {
+            if (text) await handleTranscript(text, remote ? paneId : undefined);
+          } finally {
+            if (remote) await collaboration.finishTranscript(id);
+          }
+        }).catch(error => setNotice(error instanceof Error ? error.message : String(error)));
+      };
     },
   });
 
@@ -134,6 +154,15 @@ export function App() {
       >
         {statusText}
       </span>
+      {savedTranscripts.length > 0 && (
+        <button type="button" title={savedTranscripts[0].text} onClick={() => {
+          const saved = savedTranscripts[0];
+          void window.vibeMeet.shellPty.input(saved.ptyId, saved.text).then(result => {
+            if (result.ok) setSavedTranscripts(items => items.filter(item => item.id !== saved.id));
+            else setNotice(result.error ?? '无法写入目标终端');
+          });
+        }}>发送保留转写 ({savedTranscripts.length})</button>
+      )}
 
       {micEnabled && asr.retryable && (
         <button type="button" onClick={asr.retry} title="重试连接麦克风与 ASR" aria-label="重试语音连接">

@@ -11,6 +11,7 @@ import { isMacSearchPlatform, isTerminalSearchShortcut } from '../lib/terminal-s
 import type { TerminalSession } from '../lib/terminal-session';
 import { terminalSessionStore } from '../lib/terminal-session-store';
 import { TerminalSearch } from './TerminalSearch';
+import type { CollaborationPaneControl } from '../types';
 
 export interface ShellTerminalProps {
   cwd?: string;
@@ -62,6 +63,8 @@ function PersistentShellTerminal({
   const container = useRef<HTMLDivElement>(null);
   const sessionRef = useRef<TerminalSession | null>(null);
   const [searchAddon, setSearchAddon] = useState<SearchAddon | null>(null);
+  const [control, setControl] = useState<CollaborationPaneControl>();
+  const [changingControl, setChangingControl] = useState(false);
 
   const cwdRef = useRef(cwd);
   cwdRef.current = cwd;
@@ -78,6 +81,18 @@ function PersistentShellTerminal({
   const state = terminalSessionStore.getState(terminalId);
   const appearance = terminalSessionStore.getAppearance();
   const isDark = appearance === 'dark';
+  const paneId = `local-${terminalId}`;
+
+  useEffect(() => {
+    if (!isActivePane) return;
+    let mounted = true;
+    const refresh = () => void window.vibeMeet.collaboration.getPaneControl(paneId).then(result => {
+      if (mounted) setControl(result);
+    }).catch(() => undefined);
+    refresh();
+    const timer = setInterval(refresh, 500);
+    return () => { mounted = false; clearInterval(timer); };
+  }, [paneId, isActivePane]);
 
   useEffect(() => {
     const host = container.current!;
@@ -97,6 +112,10 @@ function PersistentShellTerminal({
       },
       input: async (id, data) => {
         const result = await api.input(id, data);
+        if (result.error === '需要先接管') {
+          onNotifyRef.current?.(result.error);
+          return;
+        }
         if (!result.ok) throw new Error(result.error ?? '输入失败');
       },
       resize: (id, rows, cols) => { void api.resize(id, rows, cols); },
@@ -228,6 +247,17 @@ function PersistentShellTerminal({
         onClose={handleCloseSearch}
       />
       {state.error && <div className="shell-terminal-error" role="alert">{state.error}</div>}
+      {isActivePane && control?.remote && state.phase !== 'exited' && (
+        <button type="button" disabled={changingControl || control.takenOver && control.transcribing}
+          onClick={() => {
+            setChangingControl(true);
+            void window.vibeMeet.collaboration.setTakeover({ ptyId: paneId, takenOver: !control.takenOver })
+              .then(setControl, error => onNotifyRef.current?.(String(error.message ?? error)))
+              .finally(() => setChangingControl(false));
+          }}>
+          {control.takenOver ? control.transcribing ? '转写中，完成后可交还' : '交还' : '接管'}
+        </button>
+      )}
       {state.phase === 'exited' && <div className="shell-terminal-exited" role="status">进程已退出（{state.exitCode ?? '未知'}）</div>}
       <div ref={container} className="shell-terminal-canvas" style={{ flex: 1, minHeight: 0 }} />
     </div>

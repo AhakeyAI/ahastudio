@@ -55,6 +55,7 @@ async function releaseCapture(vad: MicVAD | null, stream: MediaStream | null): P
 interface UseVoiceCaptureOptions {
   enabled: boolean;
   onTranscript: (text: string) => void;
+  onSegmentStart?: () => (text?: string) => void;
   onBargeIn?: () => void;
   lang?: 'auto' | 'zh' | 'en';
   // When true, VAD stays alive but all speech segments are silently dropped.
@@ -95,6 +96,7 @@ const VAD_ASSET_BASE = new URL('vad/', document.baseURI).href;
 export function useVoiceCapture({
   enabled,
   onTranscript,
+  onSegmentStart,
   onBargeIn,
   lang = 'auto',
   paused = false,
@@ -123,6 +125,10 @@ export function useVoiceCapture({
   const teardownRef = useRef<Promise<void>>(Promise.resolve());
   const initializationRef = useRef<Promise<void>>(Promise.resolve());
   const onTranscriptRef = useRef(onTranscript);
+  const onSegmentStartRef = useRef(onSegmentStart);
+  onSegmentStartRef.current = onSegmentStart;
+  const segmentRef = useRef<((text?: string) => void) | undefined>();
+  const pendingSegments = useRef(new Set<(text?: string) => void>());
   const onBargeInRef = useRef(onBargeIn);
   const onVoiceLockRejectRef = useRef(onVoiceLockReject);
   const tapSegmentRef = useRef(tapSegment);
@@ -339,6 +345,8 @@ export function useVoiceCapture({
             // Claude is mid-greeting. Barge-in is also pointless here: the
             // user isn't trying to interrupt, they're recording themselves.
             const tapping = tapSegmentRef.current != null;
+            segmentRef.current?.();
+            segmentRef.current = tapping ? undefined : onSegmentStartRef.current?.();
             // Reset per-segment stats regardless of path.
             segmentFrameCountRef.current = 0;
             segmentProbSumRef.current = 0;
@@ -395,6 +403,11 @@ export function useVoiceCapture({
             }
           },
           onSpeechEnd: async (audio: Float32Array) => {
+            const finishSegment = segmentRef.current;
+            segmentRef.current = undefined;
+            if (finishSegment) pendingSegments.current.add(finishSegment);
+            let transcript: string | undefined;
+            try {
             cloudLiveFramesRef.current = false;
             if (pausedRef.current) {
               if (cloudStreamAttemptedRef.current) void window.vibeMeet.cancelAsrStream();
@@ -616,7 +629,8 @@ export function useVoiceCapture({
                 r = await window.vibeMeet.finishAsrStream(started.sessionId);
               }
               if (r.ok && r.text.trim()) {
-                onTranscriptRef.current(r.text.trim());
+                transcript = r.text.trim();
+                if (!finishSegment) onTranscriptRef.current(transcript);
               } else if (!r.ok) {
                 // Benign stream-churn races ("superseded by a new
                 // stream-start", "WebSocket was closed before the connection
@@ -632,8 +646,13 @@ export function useVoiceCapture({
             } catch (e) {
               setLastError(String((e as Error)?.message ?? e));
             }
+            } finally {
+              if (finishSegment && pendingSegments.current.delete(finishSegment)) finishSegment(transcript);
+            }
           },
           onVADMisfire: () => {
+            segmentRef.current?.();
+            segmentRef.current = undefined;
             cloudLiveFramesRef.current = false;
             if (cloudStreamAttemptedRef.current) void window.vibeMeet.cancelAsrStream();
             cloudStreamAttemptedRef.current = false;
@@ -709,6 +728,10 @@ export function useVoiceCapture({
 
     return () => {
       cancelled = true;
+      segmentRef.current?.();
+      segmentRef.current = undefined;
+      for (const finish of pendingSegments.current) finish();
+      pendingSegments.current.clear();
       cloudLiveFramesRef.current = false;
       cloudStreamAttemptedRef.current = false;
       cloudStreamStartRef.current = null;

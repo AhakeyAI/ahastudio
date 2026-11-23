@@ -183,6 +183,38 @@ test('B launch recovery uses the original Worker and never resends uncertain del
   });
   const question = await until(() => a.call('store.listQuestions', { dispatchId: running.id, status: 'pending' }),
     rows => rows.length === 1);
+  const paneId = bWorker.assigneePaneId;
+  const denied = { ok: false, error: '需要先接管' };
+  assert.deepEqual(await b.call('manualInput', paneId, 'key-before'), denied);
+  assert.deepEqual(await b.call('manualInput', paneId, 'retained-transcript'), denied);
+  assert.equal((await b.call('manualInput', 'fixture-local-input', 'local-key')).written, 'local-key');
+  assert.equal((await b.call('manualInput', 'fixture-local-input', 'local-voice')).written, 'local-voice');
+  await b.call('captureAutomaticInput', paneId);
+  const taken = await b.call('setTakeover', paneId, true);
+  assert.ok(taken.takenOver);
+  await until(() => a.call('store.getDispatchContext', running.id), row => row.remoteTakenOver);
+  await assert.rejects(a.call('orchestration.replyFromCoordinator', {
+    id: question[0].messageId, body: 'Do not deliver during takeover',
+  }), /B 已接管/);
+  await assert.rejects(a.call('orchestration.messageWorkerByRole', 'coordinator', {
+    role: running.id, message: 'Do not steer during takeover',
+  }), /B 已接管/);
+  assert.equal((await b.call('useCapturedInput', paneId, 'old-automation')).ok, false);
+  assert.equal((await b.call('manualInput', paneId, 'retained-transcript')).ok, true);
+  await b.call('beginTranscript', paneId, 'in-flight');
+  await assert.rejects(b.call('setTakeover', paneId, false), /语音转写/);
+  await b.call('finishTranscript', 'in-flight');
+  const returned = await b.call('setTakeover', paneId, false);
+  assert.equal(returned.epoch, taken.epoch + 1);
+  await until(() => a.call('store.getDispatchContext', running.id), row => !row.remoteTakenOver && row.remoteControlEpoch === returned.epoch);
+  assert.deepEqual(await b.call('manualInput', paneId, 'late-transcript'), denied);
+  assert.equal((await b.call('useCapturedInput', paneId, 'old-automation')).ok, false);
+  const inputPath = proof((await journal(running.hubTaskId)).launch, '.input');
+  const recorded = await until(() => text(inputPath), data => data.includes('retained-transcript'));
+  assert.equal(recorded.split('retained-transcript').length - 1, 1);
+  for (const dropped of ['key-before', 'late-transcript', 'old-automation', 'Do not steer']) {
+    assert.ok(!recorded.includes(dropped));
+  }
   await a.call('orchestration.replyFromCoordinator', { id: question[0].messageId, body: 'Use the fixture input.' });
   assert.equal((await b.call('orchestrationResult', 'question')).answer, 'Use the fixture input.');
 
@@ -333,6 +365,14 @@ test('B launch recovery uses the original Worker and never resends uncertain del
   assert.match(git(aRepo, 'show', 'main:code.ts'), /export const item23 = 2/);
   assert.equal(git(aRepo, 'branch', '--list', final.branch), '');
   assert.equal(git(remote, 'for-each-ref', 'refs/heads/aha/remote/' + resultTask.requestId + '/'), '');
+  const stopInTakeover = (await a.call('send', 'dispatch.create', { ...config, task: 'Stop while B owns input' })).value;
+  const stopRunning = await taskFor(a, stopInTakeover.id, 'running');
+  await taskFor(b, stopInTakeover.id, 'running');
+  const stopDispatch = await b.call('store.getDispatchContext', stopRunning.remoteDispatchId);
+  await b.call('setTakeover', stopDispatch.assigneePaneId, true);
+  await until(async () => (await a.call('getSnapshot')).entities.task.find(row => row.id === stopRunning.id), row => row.takenOver);
+  await a.call('send', 'task.control', { taskId: stopRunning.id, attemptId: stopRunning.attemptId, operation: 'stop' });
+  assert.equal((await taskFor(a, stopRunning.id, 'stopped')).exitConfirmed, true);
   const laterWorker = await b.call('store.getDispatchContext', later.remoteDispatchId);
   assert.equal((await b.call('reportFromWorker', laterWorker.assigneePaneId, 3)).ok, true);
   await b.call('configuration.revokeProject', project.id);

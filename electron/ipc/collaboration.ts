@@ -15,6 +15,31 @@ const authorizationInput = z.object({
 }).strict();
 
 export function registerCollaborationIpc(service: CollaborationService, remoteWorkers: () => RemoteWorkerService | undefined): void {
+  const paneId = z.string().min(1).max(160);
+  const transcriptSenders = new Set<number>();
+  ipcMain.handle('collaboration:get-pane-control', (_event, value: unknown) =>
+    remoteWorkers()?.getPaneControl(paneId.parse(value)));
+  ipcMain.handle('collaboration:set-takeover', async (_event, value: unknown) => {
+    const input = z.object({ ptyId: paneId, takenOver: z.boolean() }).strict().parse(value);
+    const workers = remoteWorkers();
+    if (!workers) throw new Error('远端 Worker 服务尚未就绪。');
+    return workers.setTakeover(input.ptyId, input.takenOver);
+  });
+  ipcMain.handle('collaboration:begin-transcript', (event, value: unknown) => {
+    const { ptyId, id } = z.object({ ptyId: paneId, id: z.string().uuid() }).strict().parse(value);
+    const senderId = event.sender.id;
+    if (!transcriptSenders.has(senderId)) {
+      transcriptSenders.add(senderId);
+      event.sender.once('destroyed', () => {
+        transcriptSenders.delete(senderId);
+        remoteWorkers()?.clearTranscripts(senderId);
+      });
+    }
+    return remoteWorkers()?.beginTranscript(ptyId, senderId + ':' + id) ?? false;
+  });
+  ipcMain.handle('collaboration:finish-transcript', (event, value: unknown) => {
+    remoteWorkers()?.finishTranscript(event.sender.id + ':' + z.string().uuid().parse(value));
+  });
   const view = () => {
     const config = service.configuration.getDeviceConfig();
     return {

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { parseRemoteAgent, type RemoteTarget } from './dispatch-location-types.js';
 import { RemoteDispatchService, type RemoteDispatchOptions, type RemoteAgentCandidate } from './remote-dispatch.js';
-import type { RemoteWorkerLaunchKey } from './remote-worker.js';
+import type { RemoteWorkerLaunchKey, RemoteWorkerService } from './remote-worker.js';
 import { existsSync } from 'node:fs';
 import { resolve as resolveFsPath } from 'node:path';
 import { runGitCommand } from '../git/git-exec.js';
@@ -346,6 +346,7 @@ export class OrchestrationService {
 
   private readonly agentStatusStore: AgentStatusStore;
   private readonly writePty: PtyWriteFn;
+  private remoteInputControl?: RemoteWorkerService;
   private readonly spawnWorkerPty?: OrchestrationServiceDependencies['spawnWorkerPty'];
   private readonly codexPilot?: OrchestrationServiceDependencies['codexPilot'];
   private readonly codexWorkers = new Map<string, CodexAppServerPilot>();
@@ -446,6 +447,7 @@ export class OrchestrationService {
       waiters: this.waiters,
       agentStatusStore: this.agentStatusStore,
       writePty: this.writePty,
+      captureWriter: ptyId => this.guardAutomaticPtyWriter(ptyId),
       isPaneAlive: (ptyId) => this.isPaneAlive(ptyId),
       isMcpEnabledForPane: (ptyId) => this.isMcpEnabledForPane(ptyId),
       resolveMemberKeyForPane: (ptyId) => this.resolveBoardMemberForPane(ptyId),
@@ -2812,6 +2814,7 @@ export class OrchestrationService {
       if (rawTo.startsWith('dispatch:')) {
         const requestedDispatchId = rawTo.slice('dispatch:'.length).trim();
         const latestInLineage = this.store.resolveDispatchLineage(requestedDispatchId);
+        this.assertAutomaticDispatchInput(latestInLineage);
         if (latestInLineage?.executionLocation === 'remote') {
           this.assertWorkerController({ dispatchId: latestInLineage.id }, input.from?.trim() || 'coordinator');
           const body = input.body?.trim() || input.subject;
@@ -4140,6 +4143,7 @@ export class OrchestrationService {
     const original = this.store.getMessageById(messageId);
     const question = this.store.getQuestion(messageId);
     const dispatch = question && this.store.getDispatchContext(question.dispatchId);
+    this.assertAutomaticDispatchInput(dispatch);
     if (dispatch?.executionLocation === 'remote' && question?.status === 'pending' && original?.payload) {
       const payload = JSON.parse(original.payload) as { remoteQuestionId?: string };
       if (payload.remoteQuestionId) {
@@ -4166,6 +4170,7 @@ export class OrchestrationService {
     if (question) {
       const answeredBy = input.from?.trim() || original.toHandle;
       const targetDispatch = this.store.getDispatchContext(question.dispatchId);
+      this.assertAutomaticDispatchInput(targetDispatch);
       const targetRole = targetDispatch
         ? this.resolveRoleNameForDispatch(targetDispatch).toLowerCase() || undefined
         : undefined;
@@ -5411,7 +5416,7 @@ export class OrchestrationService {
       mcpEnabled: this.isMcpEnabledForCliDep?.(dispatch.cliId ?? '') ?? false,
     });
     const result = await deliverAndObserveAgentTurn({
-      ptyId, prompt, submit: true, agentStatusStore: this.agentStatusStore, writePty: this.writePty,
+      ptyId, prompt, submit: true, agentStatusStore: this.agentStatusStore, writePty: this.guardAutomaticPtyWriter(ptyId),
       isPaneAlive: id => this.isPaneAlive(id), settleDelayMs: this.settleDelayMs,
       readScreen: this.terminalTracker ? id => this.terminalTracker!.captureTail(id, 4000) : undefined,
       getLastOutputAtMs: this.terminalTracker ? id => this.terminalTracker!.getLastOutputAtMs(id) : undefined,
@@ -6607,6 +6612,25 @@ export class OrchestrationService {
   onWorkerApprovalChanged(listener: (approval: WorkerApprovalPayload) => void): () => void {
     this.approvalListeners.add(listener);
     return () => this.approvalListeners.delete(listener);
+  }
+
+  setRemoteInputControl(control: RemoteWorkerService | undefined): void {
+    this.remoteInputControl = control;
+  }
+
+  guardAutomaticPtyWriter(ptyId: string, writer = this.writePty): PtyWriteFn {
+    return this.remoteInputControl?.guardAutomaticPtyWriter(ptyId, writer) ?? writer;
+  }
+
+  manualPtyInput(ptyId: string, data: string, writer: PtyWriteFn) {
+    return this.remoteInputControl?.manualPtyInput(ptyId, data, writer) ?? writer(ptyId, data);
+  }
+
+  private assertAutomaticDispatchInput(dispatch: OrchestrationDispatchRecord | undefined): void {
+    const pane = dispatch?.assigneePaneId;
+    if (pane && this.remoteInputControl?.getPaneControl(pane).takenOver) {
+      throw new OrchestrationError('operation_rejected', 'B 已接管，暂缓自动输入。');
+    }
   }
 
   getLocalWorkerApproval(id: string): WorkerApprovalPayload | undefined {
@@ -8314,6 +8338,7 @@ export class OrchestrationService {
     }
     const dispatch = this.resolveWorkerByRoleOrId(callerPaneId, input.role);
     this.assertWorkerController({ dispatchId: dispatch.id }, callerPaneId);
+    this.assertAutomaticDispatchInput(dispatch);
     const pendingQuestions = this.store.listQuestions({
       dispatchId: dispatch.id,
       status: 'pending',
@@ -9967,6 +9992,7 @@ export class OrchestrationService {
     if (!this.isPaneAlive(ptyId)) {
       return;
     }
+    const writer = this.guardAutomaticPtyWriter(ptyId);
     for (const [dispatchId, deferred] of this.store.listDeferredDispatchPrompts()) {
       if (deferred.ptyId !== ptyId || this.inFlightObservationDispatches.has(dispatchId)) continue;
       const dispatch = this.store.getDispatchContext(dispatchId);
@@ -9982,7 +10008,7 @@ export class OrchestrationService {
         const latest = this.store.getDispatchContext(dispatchId);
         if (!latest || !ACTIVE_DISPATCH_STATUSES.has(latest.status)) return null;
         const prompt = this.store.restoreDeferredDispatchPrompt(dispatchId, deferred.prompt);
-        return this.deliverAndObserveDispatchTurn(dispatchId, { ...deferred, prompt });
+        return this.deliverAndObserveDispatchTurn(dispatchId, { ...deferred, prompt, writer });
       })
         .then((res) => {
           if (!res) return;
@@ -10035,6 +10061,7 @@ export class OrchestrationService {
       prompt: string;
       submit?: boolean;
       defer?: boolean;
+      writer?: PtyWriteFn;
     }
   ): Promise<DeliverAndObserveAgentTurnResult> {
     const baselineWorkingSequence =
@@ -10049,7 +10076,7 @@ export class OrchestrationService {
         prompt: opts.prompt,
         submit: opts.submit ?? true,
         settleDelayMs: this.settleDelayMs,
-        writePty: this.writePty,
+        writePty: opts.writer ?? this.guardAutomaticPtyWriter(opts.ptyId),
         agentStatusStore: this.agentStatusStore,
         isPaneAlive: (ptyId) => this.isPaneAlive(ptyId),
         readScreen: trackedTerm

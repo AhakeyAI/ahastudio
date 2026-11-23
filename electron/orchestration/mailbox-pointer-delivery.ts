@@ -15,6 +15,7 @@ export interface MailboxPointerDeliveryDependencies {
   waiters: RuntimeMessageWaiters;
   agentStatusStore: AgentStatusStore;
   writePty: PtyWriteFn;
+  captureWriter?: (ptyId: string) => PtyWriteFn;
   isPaneAlive?: (ptyId: string) => boolean;
   isMcpEnabledForPane?: (ptyId: string) => boolean;
   resolveMemberKeyForPane?: (
@@ -256,12 +257,13 @@ export class MailboxPointerDelivery {
   scheduleRedriveForPane(ptyId: string): void {
     if (this.disposed) return;
     const state = this.getOrCreateState(ptyId);
+    const writer = this.deps.captureWriter?.(ptyId) ?? this.deps.writePty;
     if (state.timer !== null) {
       clearTimeout(state.timer);
     }
     state.timer = setTimeout(() => {
       state.timer = null;
-      void this.flushPane(ptyId);
+      void this.flushPane(ptyId, writer);
     }, this.debounceMs);
     state.timer.unref?.();
   }
@@ -366,7 +368,7 @@ export class MailboxPointerDelivery {
     return null;
   }
 
-  async flushPane(ptyId: string): Promise<boolean> {
+  async flushPane(ptyId: string, writer = this.deps.captureWriter?.(ptyId) ?? this.deps.writePty): Promise<boolean> {
     if (this.disposed) return false;
     const state = this.getOrCreateState(ptyId);
     if (state.inFlight) return false;
@@ -429,7 +431,7 @@ export class MailboxPointerDelivery {
           agentId: this.deps.agentStatusStore.get(ptyId)?.agentId ?? null,
           isPaneAlive: this.deps.isPaneAlive ? () => this.deps.isPaneAlive!(ptyId) : undefined,
         },
-        this.deps.writePty
+        writer
       );
       if (!res.ok) {
         this.deps.store.markAsUndeliveredForConsumer(ids, ptyId);

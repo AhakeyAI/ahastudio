@@ -785,6 +785,7 @@ export function buildBoardViewModel(
           dispatch.remoteState === 'release_pending' ? '释放待确认' :
           dispatch.remoteState === 'stop_pending' ? '停止待确认' :
           dispatch.remoteState === 'needs_reconciliation' ? '待核对' :
+          dispatch.remoteTakenOver ? 'B 已接管' :
           dispatch.remoteSyncStale ? '待同步' :
           dispatch.remoteState === 'offered' ? '待接单' :
           dispatch.remoteState === 'awaiting_pull' ? dispatch.remoteResultError ? '成果核对失败' : '成果待拉取' :

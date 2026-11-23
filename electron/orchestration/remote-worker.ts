@@ -11,6 +11,7 @@ import { runGitCommand } from '../git/git-exec.js';
 import { AtomicSnapshotWriter } from '../persistence/atomic-snapshot-writer.js';
 import { isActiveLocalDispatch } from './orchestration-lifecycle-graph.js';
 import type { OrchestrationService } from './orchestration-service.js';
+import type { PtyWriteFn } from '../agent/agent-prompt-delivery.js';
 import type { OrchestrationTaskContext, WorkerApprovalPayload } from './orchestration-types.js';
 import type { RemoteWorkerMessage } from './remote-dispatch.js';
 import { captureWorkerSnapshotOid } from './worker-git-integration.js';
@@ -53,10 +54,12 @@ interface Intent {
   };
   releaseResult?: string[];
   stopConfirmed?: boolean;
+  controlEpoch?: number;
+  takenOver?: boolean;
   failure?: Failure;
 }
 
-interface RemoteFollowup { id: string; text: string; delivered: boolean; reworkAttemptId?: string; replyTo?: string }
+interface RemoteFollowup { id: string; text: string; delivered: boolean; reworkAttemptId?: string; replyTo?: string; controlEpoch?: number }
 interface ForwardedApproval {
   approval: WorkerApprovalPayload;
   deadlineAt: number;
@@ -104,6 +107,9 @@ export class RemoteWorkerService {
   private readonly unsubscribeOrchestration: () => void;
   private readonly unsubscribeApprovals: () => void;
   private readonly approvals = new Map<string, ForwardedApproval>();
+  private readonly switchingControl = new Set<string>();
+  private readonly inputWrites = new Map<string, Set<Promise<unknown>>>();
+  private readonly transcripts = new Map<string, string>();
   private readonly removeGuard: () => void;
   private readonly entries = new Map<string, Intent>();
   private readonly attached = new Set<string>();
@@ -123,6 +129,7 @@ export class RemoteWorkerService {
       if (event.reason === 'question:asked' || event.reason === 'message:sent') this.schedule();
     });
     this.unsubscribeApprovals = options.orchestration.onWorkerApprovalChanged(approval => this.onLocalApproval(approval));
+    options.orchestration.setRemoteInputControl(this);
     this.removeGuard = options.collaboration.guardTaskReceipts(command => this.guardReceipt(command));
     this.schedule();
   }
@@ -171,6 +178,7 @@ export class RemoteWorkerService {
     this.unsubscribe();
     this.unsubscribeOrchestration();
     this.unsubscribeApprovals();
+    this.options.orchestration.setRemoteInputControl(undefined);
     for (const approval of this.approvals.values()) clearTimeout(approval.timer);
     clearTimeout(this.retryTimer);
     this.removeGuard();
@@ -213,6 +221,7 @@ export class RemoteWorkerService {
         continue;
       }
       if (task.stopRequested || revoked) continue;
+      if (scope.connected && entry && await this.reportControl(entry, task)) continue;
       if (!scope.connected) {
         if (entry?.phase === 'confirmed') await this.publishLocalMessages(entry, task);
         continue;
@@ -226,6 +235,117 @@ export class RemoteWorkerService {
       }
       if (entry) await this.process(entry);
     }
+  }
+
+  private paneIntent(ptyId: string) {
+    const dispatch = this.options.orchestration.store.listDispatches().filter(row =>
+      row.assigneePaneId === ptyId && row.remoteWorkerKey && !row.releasedAt).at(-1);
+    const row = dispatch?.remoteWorkerKey ? this.entries.get(dispatch.remoteWorkerKey) : undefined;
+    return dispatch ? { dispatch, row } : undefined;
+  }
+
+  getPaneControl(ptyId: string) {
+    const pane = this.paneIntent(ptyId);
+    if (!pane) return { remote: false, takenOver: false, epoch: 0, transcribing: false };
+    return { remote: true, takenOver: pane.row?.takenOver === true, epoch: pane.row?.controlEpoch ?? 0,
+      transcribing: [...this.transcripts.values()].includes(ptyId) };
+  }
+
+  beginTranscript(ptyId: string, id: string): boolean {
+    if (!this.getPaneControl(ptyId).remote) return false;
+    if (!this.switchingControl.has(ptyId)) this.transcripts.set(id, ptyId);
+    return true;
+  }
+
+  finishTranscript(id: string): void {
+    this.transcripts.delete(id);
+  }
+
+  clearTranscripts(senderId: number): void {
+    for (const id of this.transcripts.keys()) {
+      if (id.startsWith(senderId + ':')) this.finishTranscript(id);
+    }
+  }
+
+  private async guardedWrite(ptyId: string, data: string, writer: PtyWriteFn) {
+    const results = this.inputWrites.get(ptyId) ?? new Set<Promise<unknown>>();
+    this.inputWrites.set(ptyId, results);
+    const pending = Promise.resolve(writer(ptyId, data));
+    results.add(pending);
+    try { return await pending; }
+    finally {
+      results.delete(pending);
+      if (results.size === 0) this.inputWrites.delete(ptyId);
+    }
+  }
+
+  guardAutomaticPtyWriter(ptyId: string, writer: PtyWriteFn): PtyWriteFn {
+    const captured = this.getPaneControl(ptyId);
+    return (target, data) => {
+      const current = this.getPaneControl(target);
+      if (!captured.remote && !current.remote) return writer(target, data);
+      if (target !== ptyId || this.switchingControl.has(target) || !captured.remote || !current.remote ||
+          current.epoch !== captured.epoch || captured.takenOver || current.takenOver) {
+        return { ok: false, error: '自动输入已失效或 B 已接管' };
+      }
+      const pane = this.paneIntent(target);
+      const task = pane?.row && this.current(pane.row);
+      if (!task || task.stopRequested || task.releaseRequested ||
+          Number(task.controlEpoch ?? 0) !== current.epoch || task.takenOver ||
+          this.options.collaboration.configuration.isProjectRevoked(String(task.projectId))) {
+        return { ok: false, error: '远端执行已停止或授权已撤销' };
+      }
+      return this.guardedWrite(target, data, writer);
+    };
+  }
+
+  manualPtyInput(ptyId: string, data: string, writer: PtyWriteFn) {
+    const control = this.getPaneControl(ptyId);
+    if (!control.remote) return writer(ptyId, data);
+    const pane = this.paneIntent(ptyId);
+    const task = pane?.row && this.current(pane.row);
+    if (!control.takenOver || this.switchingControl.has(ptyId) || !task || task.stopRequested || task.releaseRequested ||
+        ['stopped','released','failed','rejected'].includes(String(task.status)) ||
+        this.options.collaboration.configuration.isProjectRevoked(String(task.projectId))) {
+      return { ok: false, error: '需要先接管' };
+    }
+    return this.guardedWrite(ptyId, data, writer);
+  }
+
+  async setTakeover(ptyId: string, takenOver: boolean) {
+    await this.loaded;
+    if (!takenOver && this.getPaneControl(ptyId).transcribing) throw new Error('请等待语音转写完成或取消后再交还。');
+    if (this.switchingControl.has(ptyId)) throw new Error('控制权正在交接。');
+    this.switchingControl.add(ptyId);
+    try {
+      await Promise.allSettled([...(this.inputWrites.get(ptyId) ?? [])]);
+      await this.pending;
+      const pane = this.paneIntent(ptyId);
+      const row = pane?.row;
+      const task = row && this.current(row);
+      if (!pane || !row || !task || !this.scope()?.connected || task.remoteDispatchId !== pane.dispatch.id ||
+          task.stopRequested || task.releaseRequested || !['running','snapshot-ready'].includes(String(task.status))) {
+        throw new Error('无法核对当前远端执行。');
+      }
+      const grant = this.options.collaboration.configuration.getProjectGrant(String(task.projectId));
+      if (!grant?.authorized || grant.revision !== row.bindingRevision) throw new Error('项目授权已变化。');
+      if (Boolean(row.takenOver) === takenOver) return this.getPaneControl(ptyId);
+      const epoch = Math.max(row.controlEpoch ?? 0, Number(task.controlEpoch ?? 0)) + 1;
+      await this.save(row, { takenOver, controlEpoch: epoch });
+      this.schedule();
+      return this.getPaneControl(ptyId);
+    } finally { this.switchingControl.delete(ptyId); }
+  }
+
+  private async reportControl(row: Intent, task: HubEntity): Promise<boolean> {
+    if ((row.controlEpoch ?? 0) <= Number(task.controlEpoch ?? 0)) return false;
+    if (typeof task.remoteDispatchId !== 'string' || !row.bindingRevision) return true;
+    await this.options.collaboration.send('task.event', {
+      taskId: row.taskId, attemptId: row.attemptId, status: 'running',
+      dispatchControl: { dispatchId: task.remoteDispatchId, bindingRevision: row.bindingRevision,
+        controlEpoch: row.controlEpoch, takenOver: row.takenOver },
+    }, 'ctl:' + digest(row.key, String(row.controlEpoch)));
+    return true;
   }
 
   private onLocalApproval(approval: WorkerApprovalPayload): void {
@@ -252,8 +372,9 @@ export class RemoteWorkerService {
       const matches = task && dispatch && task.remoteDispatchId === dispatch.id && task.status === 'running' &&
         !task.stopRequested && !task.releaseRequested && !task.takenOver && grant?.authorized &&
         grant.allowOriginApproval === true && grant.revision === entry?.bindingRevision;
-      const epoch = Number(task?.controlEpoch ?? 0);
-      if (!matches || !local || local.status !== 'pending' || forwarded.deadlineAt <= Date.now() || wire?.invalidated) {
+      const epoch = entry?.controlEpoch ?? 0;
+      if (!matches || entry?.takenOver || epoch !== Number(task?.controlEpoch ?? 0) ||
+          !local || local.status !== 'pending' || forwarded.deadlineAt <= Date.now() || wire?.invalidated) {
         if (forwarded.published && !wire?.invalidated) {
           const decision = local?.status === 'approved' ? 'allow' : local?.status === 'denied' ? 'deny' : 'withdraw';
           await collaboration.send('approval.observed', { approvalId: id, decision }).catch(() => undefined);
@@ -487,8 +608,9 @@ export class RemoteWorkerService {
       }
     }
     if (task.status !== 'running' && task.status !== 'snapshot-ready') return;
-    const followup = followups.find(item => item.reworkAttemptId === row.attemptId && !item.delivered && item.text.trim());
-    if (!followup || typeof task.remoteDispatchId !== 'string') return;
+    const followup = followups.find(item => item.reworkAttemptId === row.attemptId && !item.delivered && item.text.trim() &&
+      (item.controlEpoch ?? 0) === (row.controlEpoch ?? 0));
+    if (!followup || typeof task.remoteDispatchId !== 'string' || row.takenOver) return;
     const { orchestration } = this.options;
     const dispatch = orchestration.store.getDispatchContext(task.remoteDispatchId);
     if (dispatch?.remoteWorkerKey !== row.key) return;

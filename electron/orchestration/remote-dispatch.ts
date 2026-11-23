@@ -264,9 +264,12 @@ export class RemoteDispatchService {
     if (proxy.remoteState === 'stopped' || proxy.remoteState === 'stop_pending') {
       throw rejected('原执行已结束或正在停止。');
     }
-    const requestId = replyTo ? 'a:' + createHash('sha256').update(proxy.attemptId + ':' + replyTo).digest('hex') : randomUUID();
+    if (proxy.remoteTakenOver) throw rejected('B 已接管，暂缓远端输入。');
+    const requestId = replyTo ? 'a:' + createHash('sha256')
+      .update(proxy.attemptId + ':' + (proxy.remoteControlEpoch ?? 0) + ':' + replyTo).digest('hex') : randomUUID();
     await collaboration.send('task.control', {
-      taskId: proxy.hubTaskId, attemptId: proxy.attemptId, operation: 'supplement', text, ...(replyTo ? { replyTo } : {}),
+      taskId: proxy.hubTaskId, attemptId: proxy.attemptId, operation: 'supplement',
+      controlEpoch: proxy.remoteControlEpoch ?? 0, text, ...(replyTo ? { replyTo } : {}),
     }, requestId);
   }
 
@@ -515,6 +518,8 @@ export class RemoteDispatchService {
     const changed = this.store.updateRemoteDispatch(proxy.id, {
       hubTaskId: row.id, attemptId: row.attemptId, remoteState, remoteSyncStale: !online,
       remoteRevision: row.revision,
+      remoteControlEpoch: Number(row.controlEpoch ?? 0),
+      remoteTakenOver: row.takenOver === true,
       ...(ACTIVE_DISPATCH_STATUSES.has(proxy.status) ? { status: offered ? 'pending' as const : 'dispatched' as const } : {}),
       remoteDeliveryError: deliveryError,
       ...(remoteState !== 'awaiting_pull' ? { remoteResultError: undefined } : {}),
