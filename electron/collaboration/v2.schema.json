@@ -4727,6 +4727,19 @@
       ]
     },
     "projectResolve": {
+      "oneOf": [
+        { "$ref": "#/$defs/projectResolveAlias" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "repositoryIdentity": { "$ref": "#/$defs/repositoryIdentity" }
+          },
+          "required": ["repositoryIdentity"]
+        }
+      ]
+    },
+    "projectResolveAlias": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
