@@ -7,7 +7,7 @@ import { assertHubCommand, type HubEntity } from '../collaboration/protocol.js';
 import type { CollaborationService, CollaborationStatus } from '../collaboration/service.js';
 import { runGitCommand } from '../git/git-exec.js';
 import type { DispatchProposalManager } from './dispatch-proposals.js';
-import type { RemoteAgentSelection, RemoteTarget } from './dispatch-location-types.js';
+import { remoteAgentHandle, type RemoteAgentSelection, type RemoteTarget } from './dispatch-location-types.js';
 import { ACTIVE_DISPATCH_STATUSES } from './orchestration-lifecycle-graph.js';
 import type { OrchestrationStore } from './orchestration-store.js';
 import {
@@ -164,7 +164,7 @@ export class RemoteDispatchService {
       const agents = device.agents as { agentId: string; available: boolean; executionModes: string[] }[];
       return agents.filter(a => a.executionModes.includes('worker')).map(agent => ({
         deviceId: device.id, agentId: agent.agentId, deviceName: String(device.name ?? device.id),
-        handle: 'remote:' + device.id + '/' + agent.agentId, projectId, online, authorized, full,
+        handle: remoteAgentHandle(device.id, agent.agentId), projectId, online, authorized, full,
         reason: !online ? '设备离线' : !device.acceptingTasks ? '设备已关闭接单' :
           !agent.available ? 'Agent 不可用' : !projectId ? '共享项目尚未建立' :
           !authorized ? 'B 未授权该项目' : binding?.allowRemotePush !== true ? 'B 未授权成果推送' :

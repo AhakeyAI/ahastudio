@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -15,6 +15,74 @@ test('App and sibling Hub v2 contracts have identical SHA-256', {
   const hash = bytes => createHash('sha256').update(bytes).digest('hex');
   assert.equal(hash(await readFile(new URL('../electron/collaboration/v2.schema.json', import.meta.url))),
     hash(await readFile(hubSchema)));
+});
+
+test('registration recovery preserves the identity and replays the original command', {
+  skip: !fixtureAvailable, timeout: 90_000,
+}, async t => {
+  const root = await mkdtemp(join(tmpdir(), 'aha-registration-recovery-'));
+  const devices = [];
+  t.after(async () => {
+    await Promise.allSettled(devices.map(device => device.close()));
+    await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  });
+  const hub = await startHub(t);
+  const ready = device => until(() => device.call('getStatus'), status => status.connected);
+  const launch = async profile => {
+    const device = await startDevice(t, profile);
+    devices.push(device);
+    return device;
+  };
+  for (const scenario of ['crash', 'updated', 'legacy']) {
+    const profile = join(root, scenario);
+    await mkdir(profile);
+    const path = join(profile, 'collaboration', 'connection.json');
+    const read = async () => JSON.parse(await readFile(path, 'utf8'));
+    const local = async () => Object.values((await read()).devices)[0];
+    let device = await launch(profile);
+    if (scenario === 'crash') {
+      await device.call('holdIdentity');
+      await device.call('startConnect', hub.account, hub.token);
+      await until(() => local().catch(() => undefined), entry => Boolean(entry?.credential));
+      await device.kill();
+    } else {
+      await device.call('connect', hub.account, hub.token);
+      await ready(device);
+      if (scenario === 'updated') await device.call('configuration.configureDevice', true, 3);
+      await device.close();
+      const saved = await read();
+      const entry = Object.values(saved.devices)[0];
+      if (scenario === 'legacy') delete entry.registrationCommand;
+      else entry.credential.cipher = Buffer.from('invalid encrypted credential').toString('base64');
+      await writeFile(path, JSON.stringify(saved));
+    }
+    const saved = await local();
+    device = await launch(profile);
+    const offline = await device.call('connect', hub.account);
+    assert.equal(offline.connected, false);
+    assert.equal(offline.loginRequired, scenario === 'legacy' ? 'register' : 'sign-in');
+    if (scenario !== 'legacy') assert.equal((await local()).credential, undefined);
+    await device.call('signIn', hub.account.hubUrl, 'station-test', 'test-password-123');
+    const status = await ready(device);
+    if (scenario === 'legacy') {
+      assert.notEqual(status.deviceId, saved.deviceId);
+      assert.notEqual((await local()).registrationRequestId, saved.registrationRequestId);
+    } else {
+      assert.equal(status.deviceId, saved.deviceId);
+      assert.deepEqual((await local()).registrationCommand, saved.registrationCommand);
+      await until(() => device.call('posts', 'device.update'));
+    }
+    const rows = (await device.call('getSnapshot')).entities.device;
+    assert.equal(rows.filter(row => row.id === saved.deviceId).length, 1);
+    assert.equal(rows.length, { crash: 3, updated: 4, legacy: 6 }[scenario]);
+    if (scenario === 'updated') {
+      const row = rows.find(row => row.id === saved.deviceId);
+      assert.equal(row.acceptingTasks, true);
+      assert.equal(row.maxConcurrency, 3);
+      assert.equal(saved.registrationCommand.payload.config.acceptingTasks, false);
+    }
+    await device.close();
+  }
 });
 
 test('Ajv strict snapshots and events recognize dispatch task and notice variants', () => {

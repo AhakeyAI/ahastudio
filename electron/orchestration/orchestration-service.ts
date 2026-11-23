@@ -1988,6 +1988,7 @@ export class OrchestrationService {
     const from = input.callerPaneId ?? (input.from?.trim() || 'coordinator');
     const assignee = input.to?.trim() || '';
     this.assertNoRemoteDelegation(from);
+    const remote = parseRemoteAgent(assignee);
 
     if (input.dryRun) {
       const dryRun = this.store.getRun(task.runId);
@@ -2011,7 +2012,6 @@ export class OrchestrationService {
       throw new OrchestrationError('invalid_argument', 'Missing target pane/handle (--to)');
     }
 
-    const remote = parseRemoteAgent(assignee);
     if (remote) {
       this.assertCanDelegateFrom(from);
       const result = await this.requireRemoteDispatch().propose({
@@ -2335,6 +2335,7 @@ export class OrchestrationService {
 
     const from = input.from?.trim() || 'coordinator';
     const workerCliId = input.workerCliId?.trim() || undefined;
+    const remoteWorker = parseRemoteAgent(workerCliId);
     this.assertNoRemoteDelegation(from);
     if (input.autoSpawnWorkers) {
       if (!workerCliId) {
@@ -2343,7 +2344,7 @@ export class OrchestrationService {
           'autoSpawnWorkers requires workerCliId (an agent CLI such as claude or codex).'
         );
       }
-      if (this.isAgentCliId && !parseRemoteAgent(workerCliId) && !this.isAgentCliId(workerCliId)) {
+      if (this.isAgentCliId && !remoteWorker && !this.isAgentCliId(workerCliId)) {
         throw new OrchestrationError(
           'invalid_argument',
           `workerCliId must be an agent CLI, not a shell: ${workerCliId}`

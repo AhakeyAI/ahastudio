@@ -20,7 +20,7 @@ export type HandheldModeSetting = 'auto' | 'desktop' | 'handheld';
 export type SettingsSection = 'appearance' | 'terminal' | 'voice-input' | 'cli-agents' | 'collaboration';
 
 export interface CollaborationSettingsView {
-  status: { connected: boolean; deviceId?: string; account?: { hubUrl: string; ownerId: string } };
+  status: { connected: boolean; deviceId?: string; account?: { hubUrl: string; ownerId: string }; loginRequired?: 'sign-in' | 'register' };
   configuredHubUrl?: string;
   acceptingTasks: boolean;
   maxConcurrency: number;

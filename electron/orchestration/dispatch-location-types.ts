@@ -1,3 +1,5 @@
+import { OrchestrationError } from './orchestration-types.js';
+
 export type OrchestrationRemoteDispatchState =
   | 'offered'
   | 'running'
@@ -15,8 +17,23 @@ export type RemoteTarget = Extract<ExecutionTarget, { kind: 'remote' }>;
 export type RemoteAgentSelection = Pick<RemoteTarget, 'deviceId' | 'agentId'>;
 
 export function parseRemoteAgent(handle?: string): RemoteAgentSelection | undefined {
-  const match = /^remote:([^/]+)\/([^/]+)$/.exec(handle ?? '');
+  if (parseRemoteDispatchHandle(handle) || handle?.startsWith('remote:')) {
+    throw new OrchestrationError('invalid_argument', '远端代理句柄不能用于选人，请使用 remote-agent:<deviceId>/<agentId>。');
+  }
+  const match = /^remote-agent:([^/]+)\/([^/]+)$/.exec(handle ?? '');
+  if (!match && handle?.startsWith('remote-agent:')) {
+    throw new OrchestrationError('invalid_argument', '无效的远端 Agent 句柄。');
+  }
   return match ? { deviceId: match[1], agentId: match[2] } : undefined;
+}
+
+export function parseRemoteDispatchHandle(handle?: string): { deviceId: string; requestId: string } | undefined {
+  const match = /^remote:([^/]+)\/([^/]+)$/.exec(handle ?? '');
+  return match ? { deviceId: match[1], requestId: match[2] } : undefined;
+}
+
+export function remoteAgentHandle(deviceId: string, agentId: string): string {
+  return 'remote-agent:' + deviceId + '/' + agentId;
 }
 
 export interface RemoteProposalFields {

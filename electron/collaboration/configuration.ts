@@ -140,17 +140,20 @@ export class CollaborationConfiguration {
     const { key, connection } = scope;
     const device = this.state.device(key);
     if (!device) return;
-    if (device.reportDeviceConfig) {
-      const config = { ...device.config, agents: this.agents() };
+    if (device.reportDeviceConfig || device.reportRecoveredConfig) {
+      const config = device.reportRecoveredConfig ? device.config : { ...device.config, agents: this.agents() };
       for (let retry = 0; ; retry++) {
         const snapshot = await connection.snapshot(link);
         const row = snapshot.entities.device?.find(row => row.id === device.deviceId);
         if (!row || row.revoked) throw new Error('当前设备不可上报');
-        if (row.acceptingTasks === config.acceptingTasks && row.maxConcurrency === config.maxConcurrency &&
+        if (!device.reportRecoveredConfig && row.acceptingTasks === config.acceptingTasks && row.maxConcurrency === config.maxConcurrency &&
             JSON.stringify(row.agents) === JSON.stringify(config.agents)) break;
         try {
           await connection.command({ protocol: 2, requestId: randomUUID(), action: 'device.update',
             payload: { config, expectedRevision: row.revision } }, link);
+          if (device.reportRecoveredConfig) {
+            await this.state.updateDevice(key, current => ({ ...current!, reportRecoveredConfig: undefined }));
+          }
           break;
         } catch (error) {
           if (!(error instanceof HubHttpError) || error.status !== 409 || retry >= 2 || !link.current()) throw error;

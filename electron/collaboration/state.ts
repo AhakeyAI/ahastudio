@@ -16,6 +16,8 @@ export interface LocalDevice {
   deviceId: string;
   config: DeviceConfig;
   registrationRequestId: string;
+  registrationCommand?: HubCommand;
+  reportRecoveredConfig?: boolean;
   credential?: { cipher: string; metadata: DeviceCredentialMetadata };
   snapshot?: HubSnapshot;
   outbox?: { command: HubCommand; attempted: boolean }[];

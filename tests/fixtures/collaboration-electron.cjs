@@ -18,6 +18,7 @@ async function main() {
   const { ensureTerminalDaemon } = await import('../../dist-electron/terminal-daemon/launcher.js');
   const credentials = await import('../../dist-electron/collaboration/device-credential.js');
   let dropAction;
+  let holdIdentity = false;
   let delayDispatch = false;
   let holdSnapshot;
   let snapshotHeld = false;
@@ -46,6 +47,7 @@ async function main() {
     })),
     async fetch(url, init) {
       if (blocked) throw new Error('Fixture network unavailable');
+      if (holdIdentity && url.endsWith('/v2/identity')) await never();
       const action = init?.body && JSON.parse(init.body).action;
       if (action && url.endsWith('/commands')) posts.set(action, (posts.get(action) ?? 0) + 1);
       if (action === 'dispatch.create' && url.endsWith('/commands')) dispatchPosts.push(JSON.parse(init.body));
@@ -81,6 +83,8 @@ async function main() {
     try {
       let value;
       if (method === 'dropResponse') dropAction = args[0];
+      else if (method === 'holdIdentity') holdIdentity = true;
+      else if (method === 'startConnect') void service.connect(...args).catch(() => {});
       else if (method === 'delayDispatch') delayDispatch = args[0];
       else if (method === 'eventCursors') value = eventCursors;
       else if (method === 'blockRequests') {

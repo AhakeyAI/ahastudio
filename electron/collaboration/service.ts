@@ -3,7 +3,7 @@ import { hostname } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { HubConnection, HubHttpError, hubRequest, normalizeHubUrl, type HubLink } from './connection.js';
-import { encryptDeviceCredential, decryptDeviceCredential } from './device-credential.js';
+import { encryptDeviceCredential, decryptDeviceCredential, LocalCredentialError } from './device-credential.js';
 import { assertHubCommand, assertHubSnapshot, commandContent, type HubCommand, type HubEntity, type HubSnapshot } from './protocol.js';
 import { CollaborationState, type DeviceConfig, type DispatchCancellation } from './state.js';
 import { CollaborationConfiguration } from './configuration.js';
@@ -18,6 +18,7 @@ export interface CollaborationStatus {
   deviceId?: string;
   connected: boolean;
   generation?: number;
+  loginRequired?: 'sign-in' | 'register';
 }
 
 export type CollaborationSendResult =
@@ -217,25 +218,48 @@ export class CollaborationService {
     signal.throwIfAborted();
     const key = JSON.stringify([account.hubUrl, account.ownerId]);
     let device = this.state.device(key);
-    if (!device) {
-      if (!controlToken) throw new Error('请先登录以注册本机设备');
+    if (!device?.registrationCommand) {
+      if (!controlToken) {
+        this.account = account;
+        this.key = key;
+        this.setStatus(false, undefined, 'register');
+        return this.getStatus();
+      }
+      const deviceId = randomUUID();
+      const registrationRequestId = randomUUID();
+      const config = device?.config ?? { ...registrationConfig(), agents: this.options.listAgents?.() ?? [] };
+      const registrationCommand: HubCommand = {
+        protocol: 2, action: 'device.register', requestId: registrationRequestId, payload: { deviceId, config },
+      };
       await this.state.updateDevice(key, () => ({
-        deviceId: randomUUID(), registrationRequestId: randomUUID(),
-        config: { ...registrationConfig(), agents: this.options.listAgents?.() ?? [] },
+        deviceId, registrationRequestId, config, registrationCommand,
       }));
       device = this.state.device(key)!;
     }
     const binding = { ...account, serviceUrl: account.hubUrl, deviceId: device.deviceId };
-    let token: string;
+    let token: string | undefined;
     if (device.credential) {
-      if (!device.credential.metadata) throw new Error('缺少设备凭据绑定信息');
-      token = await decryptDeviceCredential(device.credential.cipher, binding, device.credential.metadata);
-    } else {
-      if (!controlToken) throw new Error('请先登录以完成本机注册');
-      const command: HubCommand = {
-        protocol: 2, requestId: device.registrationRequestId, action: 'device.register',
-        payload: { deviceId: device.deviceId, config: device.config },
-      };
+      try {
+        if (device.credential.metadata) {
+          token = await decryptDeviceCredential(device.credential.cipher, binding, device.credential.metadata);
+        }
+      } catch (error) {
+        if (!(error instanceof LocalCredentialError) || error.kind === 'secure-storage-unavailable') throw error;
+      }
+      if (!token) {
+        signal.throwIfAborted();
+        await this.state.updateDevice(key, current => ({ ...current!, credential: undefined, reportRecoveredConfig: true }));
+      }
+    }
+    if (!token) {
+      if (!controlToken) {
+        signal.throwIfAborted();
+        this.account = account;
+        this.key = key;
+        this.setStatus(false, undefined, 'sign-in');
+        return this.getStatus();
+      }
+      const command = device.registrationCommand!;
       assertHubCommand(command);
       const result = await hubRequest(account.hubUrl, '/api/collaboration/v2/commands', this.fetcher, {
         token: controlToken, body: command, signal,
@@ -514,10 +538,10 @@ export class CollaborationService {
     }
   }
 
-  private setStatus(connected: boolean, generation?: number): void {
+  private setStatus(connected: boolean, generation?: number, loginRequired?: CollaborationStatus['loginRequired']): void {
     this.status = {
       account: this.account, deviceId: this.key ? this.state.device(this.key)?.deviceId : undefined,
-      connected, generation,
+      connected, generation, loginRequired,
     };
     this.options.onStatus?.(this.getStatus());
     this.notifyChange();

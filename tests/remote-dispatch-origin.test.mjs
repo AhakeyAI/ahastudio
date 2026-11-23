@@ -24,13 +24,17 @@ test('A uses one approved request per dispatch across manual, delegated and sche
   const [, bStatus] = await Promise.all([connected(a), connected(b)]);
   await a.call('startOrchestration', aRepo);
   await b.call('configuration.configureDevice', true, 1);
-  const to = 'remote:' + bStatus.deviceId + '/claude';
+  const to = 'remote-agent:' + bStatus.deviceId + '/claude';
   const run = (await a.call('orchestration.runCreate', { objective: 'Remote dispatch fixture' })).run;
   const makeTask = async spec => (await a.call('orchestration.taskCreate', {
     runId: run.id, spec, files: [join(aRepo, 'test.txt')],
   })).task;
   const manual = await makeTask('Do manual work');
   const input = { taskId: manual.id, to };
+  const proxyHandle = 'remote:' + bStatus.deviceId + '/example-request';
+  await assert.rejects(a.call('orchestration.dispatchTask', { ...input, to: proxyHandle }), /代理句柄不能用于选人/);
+  await assert.rejects(a.call('orchestration.delegateTask', { agent: proxyHandle, task: 'Invalid target' }),
+    /代理句柄不能用于选人/);
   await a.call('setConfirmProject', false);
   await assert.rejects(a.call('orchestration.dispatchTask', input), /用户未批准创建共享项目/);
   assert.equal(await a.call('posts', 'project.create'), 0);

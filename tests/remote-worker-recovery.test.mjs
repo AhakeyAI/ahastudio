@@ -62,7 +62,7 @@ test('B launch recovery uses the original Worker and never resends uncertain del
   } })).value;
   await until(() => b.call('configuration.listProjects'), rows => rows.some(row => row.projectId === project.id));
   await b.call('configuration.authorizeProject', project.id, bRepo, true);
-  const to = 'remote:' + bStatus.deviceId + '/claude';
+  const to = 'remote-agent:' + bStatus.deviceId + '/claude';
   await until(() => a.call('orchestration.listRemoteAgents'), rows => rows.some(agent => agent.handle === to && !agent.reason));
   const config = { taskTitle: 'B fixture', role: 'executor', model: null, effort: null,
     targetDeviceId: bStatus.deviceId, agentId: 'claude', projectId: project.id, taskVersion: 1, baseCommit };
