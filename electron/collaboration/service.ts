@@ -107,6 +107,13 @@ export class CollaborationService {
     return structuredClone(this.projected);
   }
 
+  dispatchStream(body: object, signal?: AbortSignal): Promise<unknown> {
+    const connection = this.connection;
+    const link = connection?.connectedLink;
+    if (!connection || !link) return Promise.reject(new HubHttpError(409, 'CONNECTION_GENERATION_CHANGED'));
+    return connection.dispatchStream(link, body, signal);
+  }
+
   subscribe(listener: () => void): () => void {
     this.changeListeners.add(listener);
     return () => { this.changeListeners.delete(listener); };

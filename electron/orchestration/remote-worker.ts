@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { lstat, readFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
+import { RemoteTerminalPublisher, type RemoteTerminalOutput } from '../collaboration/dispatch-stream.js';
 import { HubHttpError } from '../collaboration/connection.js';
 import { inspectProjectMount, sameProjectPath } from '../collaboration/local-project-access.js';
 import type { HubCommand, HubEntity } from '../collaboration/protocol.js';
@@ -72,6 +73,7 @@ export interface RemoteWorkerOptions {
   orchestration: OrchestrationService;
   userData: string;
   recoverPty: (terminalId: string, cwd: string, cliId: string) => Promise<'missing' | 'exited' | 'alive'>;
+  terminalOutput?: RemoteTerminalOutput;
   checkpoint?: (value: Readonly<Intent>) => Promise<void> | void;
 }
 
@@ -101,6 +103,7 @@ function launchKey(row: Intent, directory: string, baseCommit: string): RemoteWo
 }
 
 export class RemoteWorkerService {
+  private readonly terminalPublisher?: RemoteTerminalPublisher;
   private readonly writer: AtomicSnapshotWriter;
   private readonly loaded: Promise<void>;
   private readonly unsubscribe: () => void;
@@ -121,6 +124,10 @@ export class RemoteWorkerService {
   private closed = false;
 
   constructor(private readonly options: RemoteWorkerOptions) {
+    if (options.terminalOutput) {
+      this.terminalPublisher = new RemoteTerminalPublisher(options.collaboration, options.terminalOutput,
+        () => this.terminalBindings());
+    }
     const file = join(options.userData, 'collaboration', 'incoming.json');
     this.writer = new AtomicSnapshotWriter(() => file, { fileMode: 0o600, directoryMode: 0o700 });
     this.loaded = this.load(file);
@@ -160,6 +167,30 @@ export class RemoteWorkerService {
       task.targetDeviceId === scope.deviceId && typeof task.sourceDeviceId === 'string');
   }
 
+  private terminalBindings() {
+    const scope = this.scope();
+    if (!scope?.connected) return [];
+    const { collaboration, orchestration } = this.options;
+    const bindings = [];
+    for (const task of collaboration.getSnapshot()?.entities.task ?? []) {
+      if (task.targetDeviceId !== scope.deviceId || typeof task.sourceDeviceId !== 'string' ||
+          typeof task.attemptId !== 'string' || typeof task.remoteDispatchId !== 'string' ||
+          task.stopRequested || task.releaseRequested || task.exitConfirmed ||
+          ['stopped', 'released', 'rejected', 'failed'].includes(String(task.status)) ||
+          collaboration.configuration.isProjectRevoked(String(task.projectId))) continue;
+      const row = this.entries.get(digest(scope.account, task.id, task.attemptId));
+      if (!row?.launch) continue;
+      const ptyId = 'local-' + row.launch.terminalId;
+      const dispatch = orchestration.store.getDispatchContext(task.remoteDispatchId);
+      if (dispatch?.remoteWorkerKey !== row.key || dispatch.assigneePaneId !== ptyId) continue;
+      const terminalId = toDaemonUuid(ptyId);
+      if (task.dispatchTerminalId && task.dispatchTerminalId !== terminalId) continue;
+      bindings.push({ ptyId, terminalId, taskId: task.id, attemptId: task.attemptId,
+        dispatchId: task.remoteDispatchId, registered: task.dispatchTerminalId === terminalId });
+    }
+    return bindings;
+  }
+
   private schedule(): void {
     if (this.closed) return;
     this.scheduled = true;
@@ -175,6 +206,7 @@ export class RemoteWorkerService {
 
   async close(): Promise<void> {
     this.closed = true;
+    this.terminalPublisher?.close();
     this.unsubscribe();
     this.unsubscribeOrchestration();
     this.unsubscribeApprovals();

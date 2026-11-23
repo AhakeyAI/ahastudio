@@ -27,6 +27,7 @@ import { registerSettingsIpc } from './ipc/settings.js';
 import { registerSettingsWindowIpc } from './ipc/settings-window.js';
 import { registerCollaborationIpc } from './ipc/collaboration.js';
 import type { CollaborationService } from './collaboration/service.js';
+import { RemoteTerminalOutput } from './collaboration/dispatch-stream.js';
 import { RemoteWorkerService } from './orchestration/remote-worker.js';
 import { registerShellPtyIpc } from './ipc/shell-pty.js';
 import { isOrchestrationCliId, resolveMcpLaunchArgs } from './local-cli.js';
@@ -334,7 +335,9 @@ app.whenReady().then(async () => {
     },
   };
 
-  const shellPtyCtrl = registerShellPtyIpc(ipcCtx);
+  const remoteOutput = new RemoteTerminalOutput(data =>
+    ipcCtx.orchestrationService?.store.redactDispatchCredentials(data) ?? '');
+  const shellPtyCtrl = registerShellPtyIpc(ipcCtx, remoteOutput);
   disposeAgentIpc = registerAgentIpc(ipcCtx, {
     store: agentStatusStore,
     hookServer: agentHookServer,
@@ -574,7 +577,7 @@ app.whenReady().then(async () => {
   );
   remoteWorkers = new RemoteWorkerService({
     collaboration, orchestration: orchestrationService, userData: app.getPath('userData'),
-    recoverPty: shellPtyCtrl.recoverRemotePty,
+    recoverPty: shellPtyCtrl.recoverRemotePty, terminalOutput: remoteOutput,
   });
   const orchestrationIpc = registerOrchestrationIpc(ipcCtx);
   const offPtyExit = shellPtyCtrl.onPtyExit((ptyId) => {

@@ -99,6 +99,7 @@ export class DaemonTerminalSessions {
       data: (event: LocalTerminalData) => void;
       exit: (event: LocalTerminalExit) => void;
       restore?: (snapshot: Snapshot) => void;
+      attached?: (snapshot: Snapshot) => void;
     },
     private readonly currentCwd: () => string | undefined,
     private readonly extraEnv?: (ptyId: string, cliId?: OrchestrationCliId) => Record<string, string>,
@@ -178,12 +179,19 @@ export class DaemonTerminalSessions {
     }
   }
 
+  private async attach(client: TerminalClient, daemonId: string): Promise<Snapshot> {
+    const snapshot = await client.attach(daemonId, true);
+    const ptyId = this.daemonToPtyId.get(daemonId) ?? daemonId;
+    this.events.attached?.({ ...snapshot, ptyId });
+    return snapshot;
+  }
+
   private async reattachAll(client: TerminalClient, buffers: Map<string, DaemonEvent[]>): Promise<void> {
     for (const daemonId of [...this.attachedDaemonIds]) {
       const events: DaemonEvent[] = [];
       buffers.set(daemonId, events);
       try {
-        const snapshot = await client.attach(daemonId, true);
+        const snapshot = await this.attach(client, daemonId);
         const ptyId = this.daemonToPtyId.get(daemonId) ?? daemonId;
         this.events.restore?.({ ...snapshot, ptyId });
         if (snapshot.exited) {
@@ -222,7 +230,7 @@ export class DaemonTerminalSessions {
       if (msg.includes('outcome may be unknown')) throw error;
       const fresh = await this.getClient();
       if (reattachDaemonId && !this.attachedDaemonIds.has(reattachDaemonId)) {
-        const attached = await fresh.attach(reattachDaemonId, true);
+        const attached = await this.attach(fresh, reattachDaemonId);
         if (!attached.exited) {
           this.attachedDaemonIds.add(reattachDaemonId);
         }
@@ -240,7 +248,7 @@ export class DaemonTerminalSessions {
       if (record.exited) return { state: 'exited' };
       this.ptyToDaemonId.set(ptyId, daemonId);
       this.daemonToPtyId.set(daemonId, ptyId);
-      const snapshot = await client.attach(daemonId, true);
+      const snapshot = await this.attach(client, daemonId);
       if (snapshot.exited) return { state: 'exited' };
       this.attachedDaemonIds.add(daemonId);
       return { state: 'alive', snapshot: { ...snapshot, ptyId } };
@@ -258,7 +266,7 @@ export class DaemonTerminalSessions {
 
     return this.withClient(async (client) => {
       try {
-        const attached = await client.attach(daemonId, true);
+        const attached = await this.attach(client, daemonId);
         this.attachedDaemonIds.add(daemonId);
         if (attached.cols !== cols || attached.rows !== rows) {
           try {
@@ -311,7 +319,7 @@ export class DaemonTerminalSessions {
         cols,
         rows,
       });
-      const attached = await client.attach(daemonId, true);
+      const attached = await this.attach(client, daemonId);
       this.attachedDaemonIds.add(daemonId);
       console.log(`[shell-pty] AUDIT daemon-create: ptyId=${ptyId} daemonId=${daemonId} cwd=${cwd} shell=${file}`);
       return { ...attached, ptyId };

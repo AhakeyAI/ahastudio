@@ -16,6 +16,7 @@ import {
   type OrchestrationCliId,
 } from '../local-cli.js';
 import { LocalTerminalSessions } from '../local-terminal-sessions.js';
+import type { RemoteTerminalOutput } from '../collaboration/dispatch-stream.js';
 import { DaemonTerminalSessions } from '../daemon-terminal-sessions.js';
 import type { Snapshot } from '../terminal-daemon/protocol.js';
 import { getDefaultWorkspaceStateStore } from '../persistence/workspace-state-store.js';
@@ -194,7 +195,7 @@ async function safeStatLocalPath(resolvedPath: string): Promise<{ isDirectory: b
   return null;
 }
 
-export function registerShellPtyIpc(ctx: IpcContext): {
+export function registerShellPtyIpc(ctx: IpcContext, remoteOutput?: RemoteTerminalOutput): {
   sendInput: (ptyId: string, data: string) => Promise<{ ok: boolean; error?: string }> | { ok: boolean; error?: string };
   createPty: (payload: {
     terminalId?: string;
@@ -255,6 +256,7 @@ export function registerShellPtyIpc(ctx: IpcContext): {
     data: (event: { ptyId: string; data: string; sequence: number }) => {
       if (lastOutputAt.has(event.ptyId)) lastOutputAt.set(event.ptyId, Date.now());
       const utf8 = Buffer.from(event.data, 'base64').toString('utf8');
+      remoteOutput?.data(event, utf8);
       tracker.ingestUtf8Data(event.ptyId, utf8);
       if (ctx.agentStatusStore) {
         const res = ctx.agentStatusStore.ingestPtyData(event.ptyId, utf8);
@@ -266,11 +268,13 @@ export function registerShellPtyIpc(ctx: IpcContext): {
     },
     exit: (event: { ptyId: string; exitCode: number | null }) => {
       if (lastOutputAt.has(event.ptyId)) exitedPtys.add(event.ptyId);
+      remoteOutput?.exit(event.ptyId);
       tracker.markExited(event.ptyId, event.exitCode);
       ctx.agentStatusStore?.handlePtyExit(event.ptyId, event.exitCode);
       notifyExitListeners(event.ptyId);
       ctx.liveWindow()?.webContents.send('shell-pty:exit', event);
     },
+    attached: (snapshot: Snapshot) => remoteOutput?.attached(snapshot),
     restore: (snapshot: Snapshot) => {
       const screen = tracker.restoreScreen(snapshot.ptyId, snapshot.screenSnapshot);
       if (screen && !snapshot.exited) ctx.agentStatusStore?.seedStartupScreen(snapshot.ptyId, screen);

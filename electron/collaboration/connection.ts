@@ -28,7 +28,8 @@ export async function hubRequest(
 ): Promise<unknown> {
   const { token, body, generation, signal } = options;
   const json = body === undefined ? undefined : JSON.stringify(body);
-  if (json && Buffer.byteLength(json) > 64_000) throw new Error('Hub 请求超过 64000 字节');
+  const maxBody = route === `${API}/dispatch-streams` ? 1024 * 1024 : 64_000;
+  if (json && Buffer.byteLength(json) > maxBody) throw new Error(`Hub 请求超过 ${maxBody} 字节`);
   const headers: Record<string, string> = { 'X-Station-Features': FEATURES };
   if (token) headers.Authorization = 'Bearer ' + token;
   if (json) headers['Content-Type'] = 'application/json';
@@ -131,6 +132,10 @@ export class HubConnection {
 
   async receipt(link: HubLink, command: HubCommand, signal?: AbortSignal): Promise<unknown> {
     return this.request(link, 'task-command-receipts', command, signal);
+  }
+
+  dispatchStream(link: HubLink, body: object, signal?: AbortSignal): Promise<unknown> {
+    return this.request(link, 'dispatch-streams', body, signal);
   }
 
   private async request(link: HubLink, route: string, body?: unknown, signal?: AbortSignal) {
