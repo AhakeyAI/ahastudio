@@ -39,7 +39,7 @@ class TestTerminal {
   write(data, cb) {
     const value = typeof data === 'string' ? data : new TextDecoder().decode(data);
     this.writes.push(value);
-    if (value.includes('\x1b[5n')) this.send('\x1b[0n');
+    if (value.includes('\x1b[5n')) this.send?.('\x1b[0n');
     for (const m of value.matchAll(/\x1b\](\d+);([^\x07\x1b]*)(?:\x07|\x1b\\)/g)) {
       const ident = Number(m[1]);
       for (const h of this._oscHandlers.get(ident) ?? []) h(m[2]);
@@ -124,6 +124,22 @@ function fixture() {
   const ready = async (extra = {}) => { create.resolve({ ok: true, ptyId: 'local-a', replay: '', ...extra }); await session.connection; };
   return { session, create, data, exit, calls, transport, emit, ready };
 }
+
+test('read-only terminal omits the input and terminal query reply handlers', async () => {
+  const replay = encoded('output\x1b[5n\x1b]10;?\x07');
+  const session = new TerminalSession({
+    attach: async () => ({ ok: true, ptyId: 'view', replay }),
+    onData: () => () => {}, onExit: () => () => {}, dispose() {},
+  }, 14, () => {});
+  session.mount(host);
+  await session.connection;
+  assert.equal(session.terminal.options.disableStdin, true);
+  assert.equal(session.terminal.send, undefined);
+  assert.equal(session.terminal._oscHandlers.size, 0);
+  assert.equal(session.terminal._csiHandlers.length, 0);
+  assert.ok(session.terminal.writes.some(value => value.includes('output')));
+  assert.equal(await session.close(), undefined);
+});
 
 test('closing during create never reopens input and terminates exactly once', async () => {
   const f = fixture();

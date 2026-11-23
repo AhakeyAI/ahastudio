@@ -1,7 +1,11 @@
+import { randomUUID } from 'node:crypto';
 import { dialog, ipcMain } from 'electron';
 import { z } from 'zod';
 import { getSettings, updateSettings } from '../store.js';
 import type { CollaborationService } from '../collaboration/service.js';
+import { RemoteTerminalViewer } from '../collaboration/remote-terminal-view.js';
+import type { OrchestrationDispatchLocationFields } from '../orchestration/dispatch-location-types.js';
+import { handleSecure, mainWindowSenderPolicy } from './validators.js';
 import type { RemoteWorkerService } from '../orchestration/remote-worker.js';
 import { DEFAULT_MAX_ACTIVE_WORKERS } from '../orchestration/orchestration-types.js';
 
@@ -102,5 +106,63 @@ export function registerCollaborationIpc(service: CollaborationService, remoteWo
     if (!workers) throw new Error('远端 Worker 服务尚未就绪。');
     await workers.retryPublication(taskId, attemptId);
     return view();
+  });
+}
+
+export function registerRemoteTerminalIpc(
+  service: CollaborationService,
+  mainWindowId: () => number | null,
+  getProxy: (id: string) => OrchestrationDispatchLocationFields | undefined,
+): void {
+  const authorize = mainWindowSenderPolicy(mainWindowId);
+  const id = z.string().uuid();
+  const viewers = new Map<string, { sender: number; viewer: RemoteTerminalViewer }>();
+  const watchedSenders = new Set<number>();
+
+  handleSecure('collaboration:open-terminal-view', {
+    authorize, schema: z.string().min(1).max(160),
+    handler(dispatchId, event) {
+      const proxy = getProxy(dispatchId);
+      if (!proxy) throw new Error('找不到远端任务。');
+      const sender = event.sender.id;
+      if ([...viewers.values()].filter(entry => entry.sender === sender).length >= 4) {
+        throw new Error('只读终端窗口已达上限。');
+      }
+      const viewerId = randomUUID();
+      viewers.set(viewerId, { sender, viewer: new RemoteTerminalViewer(service, proxy) });
+      if (!watchedSenders.has(sender)) {
+        watchedSenders.add(sender);
+        event.sender.once('destroyed', () => {
+          watchedSenders.delete(sender);
+          for (const [id, entry] of viewers) {
+            if (entry.sender !== sender) continue;
+            viewers.delete(id);
+            void entry.viewer.close();
+          }
+        });
+      }
+      return { ok: true, viewerId };
+    },
+  });
+
+  handleSecure('collaboration:read-terminal-view', {
+    authorize, schema: id,
+    async handler(viewerId, event) {
+      const entry = viewers.get(viewerId);
+      if (!entry || entry.sender !== event.sender.id) throw new Error('只读终端已经关闭。');
+      return { ok: true, page: await entry.viewer.read() };
+    },
+  });
+
+  handleSecure('collaboration:close-terminal-view', {
+    authorize, schema: id,
+    async handler(viewerId, event) {
+      const entry = viewers.get(viewerId);
+      if (entry?.sender === event.sender.id) {
+        viewers.delete(viewerId);
+        await entry.viewer.close();
+      }
+      return { ok: true };
+    },
   });
 }

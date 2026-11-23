@@ -1297,3 +1297,67 @@
   padding: 2px 8px;
   height: 22px;
 }
+
+.obp-terminal-dialog {
+  width: min(86vw, 1040px);
+  height: min(76vh, 780px);
+  max-width: calc(100vw - 24px);
+  max-height: calc(100vh - 24px);
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid var(--wrp-line);
+  border-radius: 12px;
+  color: var(--wrp-ink);
+  background: var(--wrp-surface);
+}
+
+.obp-terminal-dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+.obp-terminal-dialog::backdrop {
+  background: rgb(0 0 0 / 48%);
+}
+
+.obp-terminal-header,
+.obp-terminal-notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 14px;
+}
+
+.obp-terminal-header h2 {
+  margin: 0;
+  font-size: 15px;
+}
+
+.obp-terminal-notice,
+.obp-terminal-status {
+  color: var(--wrp-muted);
+  font-size: 12px;
+}
+
+.obp-terminal-notice {
+  border-block: 1px solid var(--wrp-line);
+  background: var(--wrp-surface-subtle);
+}
+
+.obp-terminal-notice [role='status'] {
+  flex-shrink: 0;
+  font-weight: 600;
+  color: var(--wrp-accent-ink);
+}
+
+.obp-terminal-status {
+  padding: 6px 14px;
+}
+
+.obp-terminal-canvas {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+}

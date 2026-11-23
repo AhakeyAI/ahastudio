@@ -1,3 +1,4 @@
+import type { RemoteTerminalPage } from '../electron/collaboration/remote-terminal-view.js';
 import type { OrchestrationDispatchLocationFields } from '../electron/orchestration/dispatch-location-types.js';
 
 export interface VoicePrint {
@@ -165,6 +166,9 @@ export interface VibeMeetApi {
   requestMicPermission: () => Promise<boolean>;
 
   collaboration: {
+    openTerminalView(dispatchId: string): Promise<{ ok: true; viewerId: string } | { ok: false; error: string }>;
+    readTerminalView(viewerId: string): Promise<{ ok: true; page: RemoteTerminalPage } | { ok: false; error: string }>;
+    closeTerminalView(viewerId: string): Promise<{ ok: boolean }>;
     getPaneControl(ptyId: string): Promise<CollaborationPaneControl | undefined>;
     setTakeover(payload: { ptyId: string; takenOver: boolean }): Promise<CollaborationPaneControl>;
     beginTranscript(payload: { ptyId: string; id: string }): Promise<boolean>;

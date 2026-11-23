@@ -70,6 +70,7 @@ export interface BoardMemberCard {
   label: string;
   dispatchId: string;
   remoteStopAvailable?: boolean;
+  remoteTerminalAvailable?: boolean;
   taskId: string;
   ptyId: string | null;
   cliId: string | null;
@@ -772,6 +773,8 @@ export function buildBoardViewModel(
         label: `@${role}`,
         dispatchId: dispatch.id,
         ...(dispatch.executionLocation === 'remote' ? {
+          remoteTerminalAvailable: Boolean(dispatch.hubTaskId && dispatch.attemptId && dispatch.remoteDispatchId &&
+            !['stopped', 'released', 'release_pending'].includes(dispatch.remoteState ?? '')),
           remoteStopAvailable: !['stopped', 'released', 'release_pending', 'stop_pending'].includes(dispatch.remoteState ?? ''),
         } : {}),
         taskId: dispatch.taskId,

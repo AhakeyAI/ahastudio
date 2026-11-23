@@ -107,6 +107,11 @@ export class CollaborationService {
     return structuredClone(this.projected);
   }
 
+  getTask(taskId: string): HubEntity | undefined {
+    const task = this.projected?.entities.task.find(row => row.id === taskId);
+    return task && structuredClone(task);
+  }
+
   dispatchStream(body: object, signal?: AbortSignal): Promise<unknown> {
     const connection = this.connection;
     const link = connection?.connectedLink;

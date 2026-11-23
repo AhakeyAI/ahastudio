@@ -74,6 +74,9 @@ const api = {
   requestMicPermission: () => ipcRenderer.invoke('mic:request-permission'),
 
   collaboration: {
+    openTerminalView: (dispatchId) => ipcRenderer.invoke('collaboration:open-terminal-view', dispatchId),
+    readTerminalView: (viewerId) => ipcRenderer.invoke('collaboration:read-terminal-view', viewerId),
+    closeTerminalView: (viewerId) => ipcRenderer.invoke('collaboration:close-terminal-view', viewerId),
     getPaneControl: (ptyId) => ipcRenderer.invoke('collaboration:get-pane-control', ptyId),
     setTakeover: (payload) => ipcRenderer.invoke('collaboration:set-takeover', payload),
     beginTranscript: (payload) => ipcRenderer.invoke('collaboration:begin-transcript', payload),

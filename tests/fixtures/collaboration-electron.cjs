@@ -10,6 +10,9 @@ const { join } = require('node:path');
 async function main() {
   app.setPath('userData', process.argv[2]);
   await app.whenReady();
+  const { RemoteTerminalOutput } = await import('../../dist-electron/collaboration/dispatch-stream.js');
+  const { RemoteTerminalViewer } = await import('../../dist-electron/collaboration/remote-terminal-view.js');
+  const { TerminalClient } = await import('../../dist-electron/terminal-daemon/client.js');
   const { CollaborationService } = await import('../../dist-electron/collaboration/service.js');
   const { OrchestrationService } = await import('../../dist-electron/orchestration/orchestration-service.js');
   const { OrchestrationStore } = await import('../../dist-electron/orchestration/orchestration-store.js');
@@ -28,6 +31,9 @@ async function main() {
   const posts = new Map();
   const dispatchPosts = [];
   const eventCursors = [];
+  const terminalViewers = new Map();
+  const terminalOperations = new Map();
+  const publishedTerminalFrames = [];
   let orchestration;
   let store;
   let agentStatusStore;
@@ -64,7 +70,11 @@ async function main() {
     async fetch(url, init) {
       if (blocked) throw new Error('Fixture network unavailable');
       if (holdIdentity && url.endsWith('/v2/identity')) await never();
-      const action = init?.body && JSON.parse(init.body).action;
+      const body = init?.body && JSON.parse(init.body);
+      if (process.env.AHA_TEST_TERMINAL_VIEW && url.endsWith('/dispatch-streams') && body?.operation === 'publish') {
+        publishedTerminalFrames.push(body.frame);
+      }
+      const action = body?.action;
       if (action && url.endsWith('/commands')) posts.set(action, (posts.get(action) ?? 0) + 1);
       if (action === 'dispatch.create' && url.endsWith('/commands')) dispatchPosts.push(JSON.parse(init.body));
       if (url.includes('/events?after=')) eventCursors.push(Number(new URL(url).searchParams.get('after')));
@@ -127,6 +137,18 @@ async function main() {
         operations.set(key, job);
       }
       else if (method === 'rejectInputContaining') rejectInputContaining = args[0];
+      else if (method === 'openTerminalViewer') {
+        const id = String(terminalViewers.size) + ':' + args[0];
+        terminalViewers.set(id, new RemoteTerminalViewer(service, store.getDispatchContext(args[0])));
+        value = id;
+      }
+      else if (method === 'readTerminalViewer') value = await terminalViewers.get(args[0]).read();
+      else if (method === 'closeTerminalViewer') {
+        await terminalViewers.get(args[0]).close();
+        terminalViewers.delete(args[0]);
+      }
+      else if (method === 'terminalOperations') value = terminalOperations.get(toDaemonUuid(args[0])) ?? {};
+      else if (method === 'publishedTerminalFrames') value = publishedTerminalFrames;
       else if (method === 'workerStopExact') value = await workers.workerStopExact(args[0]);
       else if (method === 'setTakeover') value = await workers.setTakeover(...args);
       else if (method === 'beginTranscript') value = workers.beginTranscript(...args);
@@ -197,12 +219,26 @@ async function main() {
         await mkdir(proofDir, { recursive: true });
         await writeFile(join(proofDir, 'worker-api'), 'http://127.0.0.1:' + workerApi.address().port);
         daemonDir = join(app.getPath('userData'), 'terminal-daemon');
+        const output = process.env.AHA_TEST_TERMINAL_VIEW
+          ? new RemoteTerminalOutput(data => store.redactDispatchCredentials(data)) : undefined;
+        if (output) {
+          for (const operation of ['attach', 'detach', 'input', 'resize', 'terminate']) {
+            const invoke = TerminalClient.prototype[operation];
+            TerminalClient.prototype[operation] = function(terminalId, ...params) {
+              const counts = terminalOperations.get(terminalId) ?? {};
+              counts[operation] = (counts[operation] ?? 0) + 1;
+              terminalOperations.set(terminalId, counts);
+              return invoke.call(this, terminalId, ...params);
+            };
+          }
+        }
         daemon = new DaemonTerminalSessions({ dataDir: daemonDir, runtimePath: process.execPath }, {
-          data() {},
-          exit(event) { live.delete(event.ptyId); },
+          attached(snapshot) { output?.attached(snapshot); },
+          data(event) { output?.data(event, Buffer.from(event.data, 'base64').toString('utf8')); },
+          exit(event) { output?.exit(event.ptyId); live.delete(event.ptyId); },
         }, () => undefined);
         workers = new RemoteWorkerService({
-          collaboration: service, orchestration, userData: app.getPath('userData'),
+          collaboration: service, orchestration, userData: app.getPath('userData'), terminalOutput: output,
           async recoverPty(terminalId, _cwd, cliId) {
             const result = await daemon.recoverRemoteTerminal(terminalId);
             if (result.snapshot) {

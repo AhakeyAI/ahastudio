@@ -31,6 +31,7 @@ import type {
 import { agentStatusDetail, agentStatusLabel } from '../lib/agent-status-view';
 import { agentStatusClient } from '../lib/agent-status-client';
 import { orchestrationClient } from '../lib/orchestration-client';
+import { RemoteTerminalDialog } from './RemoteTerminalDialog';
 import { RemoteDispatchForm } from './RemoteDispatchForm';
 import {
   buildBoardGraphModel,
@@ -135,6 +136,7 @@ export function OrchestrationBoardPanel({
   const [composerBusy, setComposerBusy] = useState(false);
 
   // Inline action states
+  const [terminalViewer, setTerminalViewer] = useState<{ dispatchId: string; label: string }>();
   const [busyId, setBusyId] = useState<string | null>(null);
   const [questionDrafts, setQuestionDrafts] = useState<Record<string, string>>({});
   const [agentsRoster, setAgentsRoster] = useState<OrchestrationAgentRosterEntry[]>([]);
@@ -1136,6 +1138,8 @@ export function OrchestrationBoardPanel({
 
   return (
     <div className="obp-root">
+      {terminalViewer && <RemoteTerminalDialog key={terminalViewer.dispatchId} {...terminalViewer}
+        onClose={() => setTerminalViewer(undefined)} />}
       {/* Shared Header */}
       <header className="obp-header">
         <div className="obp-header-top">
@@ -1870,8 +1874,14 @@ export function OrchestrationBoardPanel({
                         )}
                       </div>
                     )}
-                    {(member.canTriggerReview || member.canIntegrate) && (
+                    {(member.remoteTerminalAvailable || member.canTriggerReview || member.canIntegrate) && (
                       <div className="obp-member-workflow-bar">
+                        {member.remoteTerminalAvailable && (
+                          <button type="button" className="wrp-btn obp-btn-sm"
+                            onClick={() => setTerminalViewer({ dispatchId: member.dispatchId, label: member.label })}>
+                            查看终端
+                          </button>
+                        )}
                         {member.canTriggerReview && (
                           <button
                             type="button"

@@ -25,7 +25,7 @@ import { registerDialogIpc } from './ipc/dialog.js';
 import { registerGitIpc } from './ipc/git.js';
 import { registerSettingsIpc } from './ipc/settings.js';
 import { registerSettingsWindowIpc } from './ipc/settings-window.js';
-import { registerCollaborationIpc } from './ipc/collaboration.js';
+import { registerCollaborationIpc, registerRemoteTerminalIpc } from './ipc/collaboration.js';
 import type { CollaborationService } from './collaboration/service.js';
 import { RemoteTerminalOutput } from './collaboration/dispatch-stream.js';
 import { RemoteWorkerService } from './orchestration/remote-worker.js';
@@ -579,6 +579,8 @@ app.whenReady().then(async () => {
     collaboration, orchestration: orchestrationService, userData: app.getPath('userData'),
     recoverPty: shellPtyCtrl.recoverRemotePty, terminalOutput: remoteOutput,
   });
+  registerRemoteTerminalIpc(collaboration, () => ipcCtx.liveWindow()?.webContents.id ?? null,
+    id => orchestrationService.store.getDispatchContext(id));
   const orchestrationIpc = registerOrchestrationIpc(ipcCtx);
   const offPtyExit = shellPtyCtrl.onPtyExit((ptyId) => {
     orchestrationService.markPtyExited(ptyId);

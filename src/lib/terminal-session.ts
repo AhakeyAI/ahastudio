@@ -19,8 +19,8 @@ export interface PtyTerminalHandle {
     }
     | { ok: false; error: string }
   >;
-  input: (ptyId: string, data: string) => void | Promise<void>;
-  resize: (ptyId: string, rows: number, cols: number) => void;
+  input?: (ptyId: string, data: string) => void | Promise<void>;
+  resize?: (ptyId: string, rows: number, cols: number) => void;
   onData: (cb: (event: { ptyId: string; data: string; sequence?: number }) => void) => () => void;
   onRestore?: (cb: (snapshot: TerminalRestoreEvent) => void) => () => void;
   onExit: (cb: (event: { ptyId: string; exitCode: number | null }) => void) => () => void;
@@ -133,7 +133,7 @@ export class TerminalSession {
   ) {
     this.element.className = 'terminal-session-surface';
     this.terminal = new Terminal({
-      allowProposedApi: true, cursorBlink: true, cursorInactiveStyle: 'outline', scrollback: 5000,
+      disableStdin: !transport.input, allowProposedApi: true, cursorBlink: true, cursorInactiveStyle: 'outline', scrollback: 5000,
       fontFamily: '"Cascadia Mono", "Consolas", "Menlo", "Sarasa Mono SC", "Noto Sans Mono CJK SC", "Microsoft YaHei UI", "Microsoft YaHei", monospace',
       fontSize, theme,
       ...(minimumContrastRatio !== undefined ? { minimumContrastRatio } : {}),
@@ -143,17 +143,20 @@ export class TerminalSession {
     this.terminal.loadAddon(new Unicode11Addon());
     this.terminal.unicode.activeVersion = '11';
     this.observer = new ResizeObserver(() => this.scheduleFit());
-    const input = this.terminal.onData((data) => {
+    const input = transport.input && this.terminal.onData((data) => {
       // Includes xterm's device/cursor replies, including the initial replay.
       if (this.ptyId && !this.closeRequested && this.state.phase === 'running') {
         void Promise.resolve().then(() => {
-          if (!this.closeRequested && this.state.phase === 'running') return this.transport.input(this.ptyId!, data);
+          if (!this.closeRequested && this.state.phase === 'running') return this.transport.input?.(this.ptyId!, data);
         }).catch((error) => this.setState({ error: String(error) }));
       }
     });
     const title = this.terminal.onTitleChange((value) => this.setState({ title: value }));
-    this.cleanup.push(() => input.dispose(), () => title.dispose());
-    this.registerColorSchemeResponders();
+    this.cleanup.push(() => title.dispose());
+    if (input) {
+      this.cleanup.push(() => input.dispose());
+      this.registerColorSchemeResponders();
+    }
     this.streamCleanup.push(transport.onData((event) => {
       if (event.ptyId !== (this.ptyId ?? transport.expectedPtyId)) return;
       if (this.destroyed || this.closeRequested || this.overflowed) return;
@@ -307,7 +310,7 @@ export class TerminalSession {
     const targetPtyId = this.ptyId;
     void Promise.resolve().then(() => {
       if (!this.closeRequested && !this.destroyed && this.state.phase === 'running' && this.ptyId === targetPtyId) {
-        return this.transport.input(targetPtyId, reply);
+        return this.transport.input?.(targetPtyId, reply);
       }
     }).catch((error) => this.setState({ error: String(error) }));
   }
@@ -440,7 +443,7 @@ export class TerminalSession {
     this.fit.fit();
     const size = `${this.terminal.cols}:${this.terminal.rows}`;
     if (this.ptyId && this.state.phase === 'running' && size !== this.lastSize) {
-      this.transport.resize(this.ptyId, this.terminal.rows, this.terminal.cols);
+      this.transport.resize?.(this.ptyId, this.terminal.rows, this.terminal.cols);
       this.lastSize = size;
     }
     this.terminal.refresh(0, this.terminal.rows - 1);

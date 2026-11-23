@@ -8,6 +8,12 @@ let pending = '';
 process.stdin.on('data', data => {
   appendFileSync(join(directory, terminalId + '.input'), data);
   pending += String(data);
+  const output = /fixture-stream-output:(\d+)\r/.exec(pending);
+  if (output && process.env.AHA_TEST_TERMINAL_VIEW) {
+    pending = '';
+    process.stdout.write('Output ' + output[1] + ' aha_dispatch_11111111-2222-4333-8444-555555555555\x1b[5n\r\n');
+    return;
+  }
   const marker = /fixture-edit-and-report:(\d+)\r/.exec(pending);
   if (!marker) { pending = pending.slice(-128); return; }
   pending = '';
@@ -21,3 +27,6 @@ process.stdin.on('data', data => {
   }).catch(error => appendFileSync(join(directory, terminalId + '.report-error'), error.message));
 });
 process.stdout.write('Fixture CLI ready\r\n');
+if (process.env.AHA_TEST_TERMINAL_VIEW) {
+  process.stdout.write('Initial aha_dispatch_aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee\r\n');
+}
