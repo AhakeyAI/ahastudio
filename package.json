@@ -1,6 +1,6 @@
 {
   "name": "ahastation-local-cli",
-  "version": "0.1.0",
+  "version": "0.1.0-crossdevice.1",
   "private": true,
   "description": "Standalone Local CLI Workspace with Voice ASR Input extracted from AhaStation",
   "type": "module",
