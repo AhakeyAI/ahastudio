@@ -1,4 +1,4 @@
-import { app, BrowserWindow, nativeTheme, protocol, screen, session } from 'electron';
+import { app, BrowserWindow, dialog, nativeTheme, protocol, screen, session } from 'electron';
 import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { extname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -371,6 +371,18 @@ app.whenReady().then(async () => {
   const orchestrationService = new OrchestrationService({
     store: orchestrationStore,
     agentStatusStore,
+    remoteDispatch: {
+      collaboration,
+      confirmProjectCreation: async canonicalUrl => (await dialog.showMessageBox({
+        type: 'question', message: '在协作 Hub 创建共享项目？', detail: canonicalUrl,
+        buttons: ['创建', '取消'], defaultId: 1, cancelId: 1,
+      })).response === 0,
+      confirmUpstreamBase: async baseCommit => (await dialog.showMessageBox({
+        type: 'question', message: '当前分支有尚未推送的提交',
+        detail: '可改用已推送的上游提交 ' + baseCommit,
+        buttons: ['使用上游提交', '取消'], defaultId: 1, cancelId: 1,
+      })).response === 0,
+    },
     writePty: shellPtyCtrl.sendInput,
     spawnWorkerPty: async ({ cliId, cwd, extraArgs }) => {
       if (!cliId || !isOrchestrationCliId(cliId)) {

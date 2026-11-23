@@ -4,6 +4,7 @@ import { dirname, join } from 'node:path';
 import { AtomicSnapshotWriter } from '../persistence/atomic-snapshot-writer.js';
 import { backUpLegacyDispatchLocations, migrateDispatchLocation } from './dispatch-location-migration.js';
 import { remoteDispatchHandle, type OrchestrationDispatchLocationFields } from './dispatch-location-types.js';
+import type { RemoteDispatchApproval } from './remote-dispatch.js';
 import { cloneTaskContext, listWorkerBriefFiles, mergeTaskContext, normalizeTaskContext, removeWorkerBriefFile } from './worker-brief-context.js';
 import {
   ACTIVE_DISPATCH_STATUSES,
@@ -160,6 +161,7 @@ export class OrchestrationStore {
   private runs = new Map<string, OrchestrationRunRecord>();
   private tasks = new Map<string, OrchestrationTaskRecord>();
   private dispatches = new Map<string, OrchestrationDispatchRecord>();
+  private remoteDispatchApprovals = new Map<string, RemoteDispatchApproval>();
   private gates = new Map<string, OrchestrationGateRecord>();
   private messages = new Map<string, OrchestrationMessageRecord>();
   private messageOrder: string[] = [];
@@ -403,6 +405,9 @@ export class OrchestrationStore {
       }
     }
 
+    this.remoteDispatchApprovals = new Map((parsed.remoteDispatchApprovals ?? []).map(
+      approval => [approval.proposal.id, structuredClone(approval)],
+    ));
     this.dispatches.clear();
     for (const dispatch of parsed.dispatches ?? []) {
       if (dispatch && typeof dispatch.id === 'string') {
@@ -629,6 +634,8 @@ export class OrchestrationStore {
       runs: [...this.runs.values()],
       tasks: [...this.tasks.values()],
       dispatches: [...this.dispatches.values()],
+      ...(this.remoteDispatchApprovals.size ?
+        { remoteDispatchApprovals: [...this.remoteDispatchApprovals.values()] } : {}),
       gates: [...this.gates.values()],
       messages: this.messageOrder
         .map((id) => this.messages.get(id))
@@ -1287,7 +1294,11 @@ export class OrchestrationStore {
   mergeTaskContext(taskId: string, override: OrchestrationTaskContext): OrchestrationTaskRecord {
     const task = this.tasks.get(taskId);
     if (!task) throw new OrchestrationError('task_not_found', 'Task not found: ' + taskId);
-    task.taskContext = mergeTaskContext(task.taskContext, override);
+    const updated = mergeTaskContext(task.taskContext, override);
+    if (JSON.stringify(updated) !== JSON.stringify(task.taskContext ?? null)) {
+      task.taskVersion = (task.taskVersion ?? 1) + 1;
+    }
+    task.taskContext = updated;
     task.updatedAt = this.now();
     this.persist();
     return cloneTaskRecord(task);
@@ -1539,6 +1550,7 @@ export class OrchestrationStore {
         remoteDispatchId: input.remoteDispatchId,
         remoteState: input.remoteState,
         remoteSyncStale: input.remoteSyncStale,
+        remoteAccount: input.remoteAccount,
       } : {}),
       ...(!remote && input.providerSessionId ? {
         executionMode: 'codex-app-server' as const,
@@ -1571,7 +1583,7 @@ export class OrchestrationStore {
       retained: input.retained ?? false,
       releasedAt: null,
       archivedOutput: null,
-      status: 'dispatched',
+      status: remote && input.remoteAccount && input.remoteState === 'offered' ? 'pending' : 'dispatched',
       failureCount: priorMaxFailureCount,
       lastFailureReason: null,
       failureSummary: null,
@@ -1595,6 +1607,38 @@ export class OrchestrationStore {
     this.dispatchCapabilities.set(ctx.id, DISPATCH_CREDENTIAL_PREFIX + randomUUID());
     this.persist();
     return { ...ctx };
+  }
+
+  getRemoteDispatchApproval(approvalRef: string): RemoteDispatchApproval | undefined {
+    return structuredClone(this.remoteDispatchApprovals.get(approvalRef));
+  }
+
+  saveRemoteDispatchApproval(approval: RemoteDispatchApproval): void {
+    if (!this.backUpPendingDispatchLocations()) {
+      throw new OrchestrationError('operation_rejected', '无法保存远端派发批准记录');
+    }
+    this.remoteDispatchApprovals.set(approval.proposal.id, structuredClone(approval));
+    try { this.flushSync(); }
+    catch (error) { this.remoteDispatchApprovals.delete(approval.proposal.id); throw error; }
+  }
+
+  updateRemoteDispatch(id: string, update: Partial<OrchestrationDispatchLocationFields> & {
+    status?: 'pending' | 'dispatched';
+  }): boolean {
+    const row = this.dispatches.get(id);
+    if (!row || row.executionLocation !== 'remote' || !ACTIVE_DISPATCH_STATUSES.has(row.status)) return false;
+    if (!Object.entries(update).some(([key, value]) => row[key as keyof OrchestrationDispatchRecord] !== value)) return false;
+    Object.assign(row, update, { updatedAt: this.now() });
+    if (update.status === 'dispatched') row.stage = 'working';
+    this.persist();
+    return true;
+  }
+
+  flushRemoteDispatch(): void {
+    if (!this.backUpPendingDispatchLocations()) {
+      throw new OrchestrationError('operation_rejected', '无法保存远端派发记录');
+    }
+    this.flushSync();
   }
 
   /** Token the assignee must present for worker_done/heartbeat/ask; undefined for legacy dispatches. */

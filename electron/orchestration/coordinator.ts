@@ -1,4 +1,5 @@
 import type { CoordinatorRuntime, WorkerPaneCandidate } from './coordinator-runtime.js';
+import { parseRemoteAgent } from './dispatch-location-types.js';
 import { reconcileLifecycleMessage } from './lifecycle-reconciliation.js';
 import { ACTIVE_DISPATCH_STATUSES, isActiveLocalDispatch, isBlockedByFailedDependency, isTaskSettled } from './orchestration-lifecycle-graph.js';
 import type { OrchestrationStore } from './orchestration-store.js';
@@ -283,6 +284,7 @@ export class Coordinator {
   private readonly staleWarningTimeoutMs: number;
   private readonly clock: () => number;
   private stopRequested = false;
+  private readonly remoteProposals = new Set<string>();
   private sleepTimer: ReturnType<typeof setTimeout> | null = null;
   private sleepResolve: (() => void) | null = null;
   private running = false;
@@ -488,6 +490,25 @@ export class Coordinator {
 
   private async dispatchReadyTasks(runId: string): Promise<void> {
     this.store.promoteReadyTasks(runId);
+
+    const remote = parseRemoteAgent(this.options.workerCliId);
+    if (remote) {
+      const task = this.store.listTasks({ runId, status: 'ready' })
+        .filter(row => !this.store.hasPendingGates(row.id) &&
+          !this.remoteProposals.has(row.id + ':' + (row.taskVersion ?? 1)))
+        .sort((a, b) => PRIORITY_RANK[a.priority] - PRIORITY_RANK[b.priority] || a.createdAt.localeCompare(b.createdAt))[0];
+      if (task && !this.stopRequested && this.runtime.dispatchRemote && this.runtime.listRemoteCandidates) {
+        const cwd = task.worktreePath ?? this.options.cwd;
+        const candidate = (await this.runtime.listRemoteCandidates(cwd)).find(a =>
+          a.deviceId === remote.deviceId && a.agentId === remote.agentId && !a.reason);
+        if (candidate) {
+          this.remoteProposals.add(task.id + ':' + (task.taskVersion ?? 1));
+          void this.runtime.dispatchRemote(task, candidate, this.options.coordinatorHandle, cwd)
+            .catch(error => console.warn('[orchestration] Remote proposal failed:', error));
+        }
+      }
+      return;
+    }
 
     const activeDispatches = this.store
       .listDispatches({ runId })

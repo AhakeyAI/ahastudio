@@ -973,6 +973,10 @@ export interface OrchestrationDispatchProposal {
   effort: string | null;
   terminal: string | null;
   authorizeReviews?: boolean;
+  targetDeviceId?: string;
+  projectId?: string;
+  agentId?: string;
+  taskVersion?: number;
   status: 'pending' | 'approved' | 'rejected' | 'expired';
   createdAt: string;
   resolvedAt: string | null;
@@ -1552,7 +1556,10 @@ export interface OrchestrationApi {
   }) => Promise<OrchestrationResult<{ ptyId: string; enabled: boolean }>>;
   listAgents?: (opts?: {
     callerPaneId?: string;
-  }) => Promise<OrchestrationResult<{ agents: OrchestrationAgentRosterEntry[] }>>;
+  }) => Promise<OrchestrationResult<{
+    agents: OrchestrationAgentRosterEntry[];
+    remoteAgents?: import('../electron/orchestration/remote-dispatch').RemoteAgentCandidate[];
+  }>>;
   delegateTask?: (opts: OrchestrationTaskContextInput & {
     proposalId?: string;
     from?: string;
@@ -1593,6 +1600,10 @@ export interface OrchestrationApi {
   >;
   proposalApprove?: (opts: {
     id: string;
+    targetDeviceId?: string;
+    projectId?: string;
+    agentId?: string;
+    taskVersion?: number;
     agent?: string;
     worktree?: boolean;
     model?: string | null;

@@ -20,8 +20,8 @@ const electron = createRequire(import.meta.url)('electron');
 export const fixtureAvailable = existsSync(join(hubRoot, hubFixture)) && existsSync(python) &&
   existsSync(electron) && process.platform === 'win32';
 
-function spawnFixture(command, args, cwd, stdio) {
-  const env = { ...process.env, PYTHONDONTWRITEBYTECODE: '1' };
+function spawnFixture(command, args, cwd, stdio, environment) {
+  const env = { ...process.env, PYTHONDONTWRITEBYTECODE: '1', ...environment };
   delete env.ELECTRON_RUN_AS_NODE;
   const child = spawn(command, args, { cwd, env, windowsHide: true, stdio });
   const exited = new Promise(resolve => {
@@ -68,13 +68,13 @@ export async function startHub(t) {
   };
 }
 
-export async function startDevice(t, profile) {
+export async function startDevice(t, profile, environment) {
   const server = createServer();
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   const channel = once(server, 'connection');
   const child = spawnFixture(electron, [join(here, 'collaboration-electron.cjs'), profile,
-    String(server.address().port)], undefined, 'ignore');
+    String(server.address().port)], undefined, 'ignore', environment);
   let socket;
   try {
     [socket] = await Promise.race([channel,

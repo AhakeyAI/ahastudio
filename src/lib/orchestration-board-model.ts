@@ -776,14 +776,18 @@ export function buildBoardViewModel(
         model: dispatch.model ?? null,
         effort: dispatch.effort ?? null,
         stage,
-        stageLabel: STAGE_LABELS[stage],
+        stageLabel: dispatch.remoteSyncStale ? '待同步' :
+          dispatch.remoteState === 'needs_reconciliation' ? '待核对' :
+          dispatch.remoteState === 'offered' ? '待接单' :
+          dispatch.remoteState === 'awaiting_pull' ? '成果待拉取' :
+          dispatch.remoteState === 'stop_pending' ? '停止待确认' : STAGE_LABELS[stage],
         tone: stageTone(stage),
         branch: dispatch.branch ?? null,
         worktreePath: dispatch.worktreePath ?? task?.worktreePath ?? null,
         taskSummary: summary,
         liveActivity,
         latestPostSeq: latestPost?.boardSeq ?? null,
-        latestPostPreview: latestPost
+        latestPostPreview: dispatch.executionLocation === 'remote' && dispatch.failureSummary ? dispatch.failureSummary : latestPost
           ? compactPreview(latestPost.body, 110)
           : dispatch.branch
             ? `branch ${dispatch.branch}`

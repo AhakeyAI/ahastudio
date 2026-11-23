@@ -1,6 +1,7 @@
 import { CODEX_WORKER_ID } from './codex-app-server-pilot.js';
 import { z } from 'zod';
 import { OrchestrationService } from './orchestration-service.js';
+import { parseRemoteAgent } from './dispatch-location-types.js';
 import { taskContextFields } from './task-context-schema.js';
 import {
   ORCHESTRATION_BOARD_POST_KINDS,
@@ -79,6 +80,10 @@ const dispatchSchema = z.object({
   from: z.string().trim().min(1).optional(),
   inject: z.boolean().optional(),
   dryRun: z.boolean().optional(),
+  proposalId: z.string().trim().min(1).max(128).optional(),
+  projectId: z.string().trim().min(1).max(160).optional(),
+  taskVersion: z.number().int().positive().optional(),
+  callerCwd: z.string().trim().min(1).optional(),
 });
 
 const dispatchShowSchema = z.object({
@@ -155,6 +160,8 @@ const workerStartSchema = z.object({
   reviewFocus: z.string().trim().min(1).max(400).optional(),
   confirmed: z.boolean().optional(),
   proposalId: z.string().trim().min(1).max(128).optional(),
+  projectId: z.string().trim().min(1).max(160).optional(),
+  taskVersion: z.number().int().positive().optional(),
   authorizeReviews: z.boolean().optional(),
   cliId: z.string().trim().min(1).optional(),
   agent: z.string().trim().min(1).optional(),
@@ -593,7 +600,7 @@ export async function dispatchOrchestrationHttpAction(
       }
       case 'dispatch': {
         const parsed = dispatchSchema.parse(payload);
-        if (!parsed.dryRun && parsed.inject !== false) assertWorkerTarget(parsed.to);
+        if (!parsed.dryRun && parsed.inject !== false && !parseRemoteAgent(parsed.to)) assertWorkerTarget(parsed.to);
         result = await service.dispatchTask({
           ...parsed,
           ...(context.callerPaneId !== undefined ? { callerPaneId: requireCallerPane() } : {}),
@@ -816,6 +823,7 @@ export async function dispatchOrchestrationHttpAction(
         const parsed = agentsSchema.parse(payload);
         result = {
           agents: service.listCodingAgents(parsed.callerPaneId ?? context.callerPaneId ?? null),
+          remoteAgents: await service.listRemoteAgents(parsed.callerPaneId ?? context.callerPaneId ?? null),
         };
         break;
       }

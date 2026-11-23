@@ -99,6 +99,9 @@ const dispatchSchema = z
     taskId: nonEmptyId,
     to: nonEmptyId.optional(),
     from: nonEmptyId.optional(),
+    proposalId: nonEmptyId.optional(),
+    projectId: nonEmptyId.optional(),
+    taskVersion: z.number().int().positive().optional(),
     inject: z.boolean().optional(),
     dryRun: z.boolean().optional(),
   })
@@ -413,6 +416,9 @@ const delegateTaskSchema = z
     authorizeReviews: z.boolean().optional(),
     ...taskContextFields,
     proposalId: z.string().trim().min(1).max(128).optional(),
+    projectId: nonEmptyId.optional(),
+    taskVersion: z.number().int().positive().optional(),
+    callerCwd: nonEmptyId.optional(),
     agent: nonEmptyId.optional(),
     taskKind: taskKindEnum.optional(),
     worktree: z.boolean().optional(),
@@ -433,6 +439,10 @@ const delegateTaskSchema = z
 const proposalApproveSchema = z
   .object({
     id: nonEmptyId,
+    targetDeviceId: nonEmptyId.optional(),
+    projectId: nonEmptyId.optional(),
+    agentId: nonEmptyId.optional(),
+    taskVersion: z.number().int().positive().optional(),
     agent: nonEmptyId.optional(),
     worktree: z.boolean().optional(),
     model: z.union([nonEmptyId, z.null()]).optional(),
@@ -900,8 +910,10 @@ export function registerOrchestrationIpc(ctx: IpcContext): { dispose: () => void
     schema: listAgentsSchema,
     authorize,
     authorizeError,
-    handler: ({ callerPaneId }) =>
-      runAction(() => ({ agents: requireService().listCodingAgents(callerPaneId ?? null) })),
+    handler: ({ callerPaneId }) => runAction(async () => ({
+      agents: requireService().listCodingAgents(callerPaneId ?? null),
+      remoteAgents: await requireService().listRemoteAgents(callerPaneId ?? null),
+    })),
   });
 
   handleSecure('orchestration:delegate-task', {
@@ -918,16 +930,8 @@ export function registerOrchestrationIpc(ctx: IpcContext): { dispose: () => void
     schema: proposalApproveSchema,
     authorize,
     authorizeError,
-    handler: ({ id, agent, worktree, model, effort, authorizeReviews }) =>
-      runAction(() =>
-        requireService().approveDispatchProposal(id, {
-          agent,
-          worktree,
-          model,
-          effort,
-          authorizeReviews,
-        })
-      ),
+    handler: ({ id, ...overrides }) =>
+      runAction(() => requireService().approveDispatchProposal(id, overrides)),
   });
 
   handleSecure('orchestration:worker-diff', {

@@ -7,13 +7,14 @@ import {
 } from './orchestration-types.js';
 import { cloneTaskContext, mergeTaskContext } from './worker-brief-context.js';
 import { normalizeWorkerCliId } from './worker-launch-catalog.js';
+import type { RemoteProposalFields } from './dispatch-location-types.js';
 
 export const DEFAULT_PROPOSAL_HOLD_TIMEOUT_MS = 120_000;
 export const DEFAULT_PROPOSAL_TTL_MS = 10 * 60_000;
 
 export type UserTurnSource = 'hook' | 'pty';
 
-export interface DispatchProposalOverrides {
+export interface DispatchProposalOverrides extends RemoteProposalFields {
   agent?: string;
   worktree?: boolean;
   model?: string | null;
@@ -21,7 +22,7 @@ export interface DispatchProposalOverrides {
   authorizeReviews?: boolean;
 }
 
-export interface CreateHeldProposalInput {
+export interface CreateHeldProposalInput extends RemoteProposalFields {
   coordinatorPaneId: string;
   runId: string | null;
   role: string;
@@ -73,6 +74,7 @@ interface HeldProposalEntry {
   resolve: (resolution: HeldProposalResolution) => void;
   timer: ReturnType<typeof setTimeout>;
   cleanupSignal?: () => void;
+  beforeApprove?: (proposal: OrchestrationDispatchProposal) => void;
 }
 
 function generateProposalId(): string {
@@ -172,6 +174,10 @@ export class DispatchProposalManager {
       prior.model === input.model &&
       prior.effort === input.effort &&
       prior.terminal === input.terminal &&
+      prior.targetDeviceId === input.targetDeviceId &&
+      prior.projectId === input.projectId &&
+      prior.agentId === input.agentId &&
+      prior.taskVersion === input.taskVersion &&
       Boolean(prior.authorizeReviews) === Boolean(input.authorizeReviews) &&
       JSON.stringify(cloneTaskContext(prior.taskContext)) === JSON.stringify(merged);
     if (confirmed && prior && samePlan && state.lastTurnAt >= match.createdAt) {
@@ -220,7 +226,8 @@ export class DispatchProposalManager {
 
   async createHeldProposal(
     input: CreateHeldProposalInput,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    beforeApprove?: HeldProposalEntry['beforeApprove'],
   ): Promise<HeldProposalResolution> {
     const id = generateProposalId();
     const nowIso = new Date(this.clock()).toISOString();
@@ -240,6 +247,10 @@ export class DispatchProposalManager {
       model: input.model,
       effort: input.effort,
       terminal: input.terminal,
+      ...(input.targetDeviceId ? {
+        targetDeviceId: input.targetDeviceId, projectId: input.projectId,
+        agentId: input.agentId, taskVersion: input.taskVersion,
+      } : {}),
       ...(typeof input.authorizeReviews === 'boolean'
         ? { authorizeReviews: input.authorizeReviews }
         : {}),
@@ -276,6 +287,7 @@ export class DispatchProposalManager {
         resolve,
         timer,
         cleanupSignal: signal ? () => signal.removeEventListener('abort', onAbort) : undefined,
+        beforeApprove,
       };
       this.openById.set(id, entry);
       this.historyById.set(id, { ...proposal });
@@ -291,28 +303,38 @@ export class DispatchProposalManager {
   ): { proposal: OrchestrationDispatchProposal } {
     const cleanId = id.trim();
     const entry = this.requireOpenEntry(cleanId);
-    this.removeOpenEntry(entry);
+    const snapshot = { ...entry.proposal };
+    if (snapshot.targetDeviceId && (
+      (['targetDeviceId', 'projectId', 'agentId', 'taskVersion'] as const).some(
+        key => overrides?.[key] !== undefined && overrides[key] !== snapshot[key],
+      ) || overrides?.worktree === false ||
+      (overrides?.agent !== undefined && overrides.agent !== snapshot.resolvedAgent)
+    )) {
+      this.expireProposal(cleanId, '远端执行目标已变更，请重新确认派发。');
+      throw new OrchestrationError('operation_rejected', '远端执行目标已变更，请重新确认派发。');
+    }
 
     const nowIso = new Date(this.clock()).toISOString();
-    entry.proposal.status = 'approved';
-    entry.proposal.resolvedAt = nowIso;
-    if (overrides?.agent?.trim()) {
-      entry.proposal.resolvedAgent = normalizeWorkerCliId(overrides.agent);
+    snapshot.status = 'approved';
+    snapshot.resolvedAt = nowIso;
+    if (!snapshot.targetDeviceId && overrides?.agent?.trim()) {
+      snapshot.resolvedAgent = normalizeWorkerCliId(overrides.agent);
     }
     if (typeof overrides?.worktree === 'boolean') {
-      entry.proposal.worktree = overrides.worktree;
+      snapshot.worktree = overrides.worktree;
     }
     if (overrides?.model !== undefined) {
-      entry.proposal.model = overrides.model?.trim() || null;
+      snapshot.model = overrides.model?.trim() || null;
     }
     if (overrides?.effort !== undefined) {
-      entry.proposal.effort = overrides.effort?.trim() || null;
+      snapshot.effort = overrides.effort?.trim() || null;
     }
     if (typeof overrides?.authorizeReviews === 'boolean') {
-      entry.proposal.authorizeReviews = overrides.authorizeReviews;
+      snapshot.authorizeReviews = overrides.authorizeReviews;
     }
 
-    const snapshot = { ...entry.proposal };
+    entry.beforeApprove?.(snapshot);
+    this.removeOpenEntry(entry);
     this.historyById.set(cleanId, snapshot);
     entry.resolve({
       decision: 'approved',

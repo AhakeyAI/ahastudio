@@ -31,6 +31,7 @@ import type {
 import { agentStatusDetail, agentStatusLabel } from '../lib/agent-status-view';
 import { agentStatusClient } from '../lib/agent-status-client';
 import { orchestrationClient } from '../lib/orchestration-client';
+import { RemoteDispatchForm } from './RemoteDispatchForm';
 import {
   buildBoardGraphModel,
   buildBoardViewModel,
@@ -500,7 +501,11 @@ export function OrchestrationBoardPanel({
         id: proposal.id,
         agent: draft.agent,
         worktree: draft.worktree,
-        authorizeReviews: draft.authorizeReviews,
+        authorizeReviews: proposal.targetDeviceId ? undefined : draft.authorizeReviews,
+        targetDeviceId: proposal.targetDeviceId,
+        projectId: proposal.projectId,
+        agentId: proposal.agentId,
+        taskVersion: proposal.taskVersion,
       });
       if (!res.ok) onNotify?.(res.error);
       else onNotify?.(`已确认拉起 @${proposal.role?.replace(/^@+/, '') || 'worker'}`);
@@ -1060,7 +1065,7 @@ export function OrchestrationBoardPanel({
               className="obp-select"
               aria-label={`选择 @${roleLabel} 的 Coding Agent`}
               value={draft.agent}
-              disabled={busyId === `prop:${proposal.id}`}
+              disabled={Boolean(proposal.targetDeviceId) || busyId === `prop:${proposal.id}`}
               onChange={(e) =>
                 setProposalDrafts((prev) => ({
                   ...prev,
@@ -1079,7 +1084,7 @@ export function OrchestrationBoardPanel({
               <input
                 type="checkbox"
                 checked={draft.worktree}
-                disabled={busyId === `prop:${proposal.id}`}
+                disabled={Boolean(proposal.targetDeviceId) || busyId === `prop:${proposal.id}`}
                 onChange={(e) =>
                   setProposalDrafts((prev) => ({
                     ...prev,
@@ -1096,7 +1101,7 @@ export function OrchestrationBoardPanel({
               <input
                 type="checkbox"
                 checked={draft.authorizeReviews}
-                disabled={busyId === `prop:${proposal.id}`}
+                disabled={Boolean(proposal.targetDeviceId) || busyId === `prop:${proposal.id}`}
                 onChange={(e) =>
                   setProposalDrafts((prev) => ({
                     ...prev,
@@ -1233,6 +1238,7 @@ export function OrchestrationBoardPanel({
             )}
           </div>
         )}
+        {model.run && model.isLive && <RemoteDispatchForm runId={model.run.id} paneId={activePtyId} onNotify={onNotify} />}
         <nav className="obp-subtabs" role="tablist" aria-label="协作视图">
           <button
             type="button"

@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto';
+import { parseRemoteAgent, type RemoteTarget } from './dispatch-location-types.js';
+import { RemoteDispatchService, type RemoteDispatchOptions, type RemoteAgentCandidate } from './remote-dispatch.js';
 import { existsSync } from 'node:fs';
 import { resolve as resolveFsPath } from 'node:path';
 import { runGitCommand } from '../git/git-exec.js';
@@ -287,6 +289,7 @@ export interface OrchestrationServiceDependencies {
   isAgentCliId?: (cliId: string) => boolean;
   terminalTracker?: TerminalRuntimeTracker;
   getDefaultCwd?: () => string | undefined;
+  remoteDispatch?: RemoteDispatchOptions;
   listCodingAgents?: (opts?: {
     callerPaneId?: string | null;
     includeIdlePanes?: boolean;
@@ -333,6 +336,7 @@ export class OrchestrationService {
   readonly pointerDelivery: MailboxPointerDelivery;
   readonly approvals: PermissionApprovalManager;
   readonly proposals: DispatchProposalManager;
+  private readonly remoteDispatch?: RemoteDispatchService;
   readonly peerPingPong = new PeerPingPongTracker();
   readonly stallWatchdog: BoardStallWatchdog;
   private readonly turnStopMonitor: WorkerTurnStopMonitor;
@@ -480,6 +484,10 @@ export class OrchestrationService {
       proposalTtlMs: deps.proposalTtlMs,
       now: this.clock,
     });
+    if (deps.remoteDispatch) {
+      this.remoteDispatch = new RemoteDispatchService(this.store, this.proposals, deps.remoteDispatch,
+        (reason, runId) => this.emitChanged(reason, runId));
+    }
 
     this.turnStopMonitor = new WorkerTurnStopMonitor({
       store: this.store,
@@ -1951,11 +1959,17 @@ export class OrchestrationService {
     from?: string;
     inject?: boolean;
     dryRun?: boolean;
+    proposalId?: string;
+    projectId?: string;
+    taskVersion?: number;
+    callerCwd?: string;
   }): Promise<{
     dispatch: OrchestrationDispatchRecord | null;
     injected: boolean;
     dryRun?: boolean;
     preamble?: string;
+    proposal?: OrchestrationDispatchProposal;
+    message?: string;
   }> {
     const task = this.store.requireTask(input.taskId);
     if (input.callerPaneId !== undefined) this.authorizeRunAccess(task.runId, input.callerPaneId);
@@ -1982,6 +1996,16 @@ export class OrchestrationService {
 
     if (!assignee) {
       throw new OrchestrationError('invalid_argument', 'Missing target pane/handle (--to)');
+    }
+
+    const remote = parseRemoteAgent(assignee);
+    if (remote) {
+      this.assertCanDelegateFrom(from);
+      const result = await this.requireRemoteDispatch().propose({
+        task, selection: remote, from, cwd: this.remoteDispatchCwd(from, task, input.callerCwd),
+        proposalId: input.proposalId, projectId: input.projectId, taskVersion: input.taskVersion,
+      });
+      return 'dispatch' in result ? { dispatch: result.dispatch, injected: false } : { dispatch: null, injected: false, ...result };
     }
 
     const inject = input.inject !== false;
@@ -2183,6 +2207,11 @@ export class OrchestrationService {
     return {
       cliCommand: this.cliCommand,
       maxDepth: this.maxDepth,
+      listRemoteCandidates: (cwd) => this.listRemoteAgents(options.coordinatorPaneId, cwd),
+      dispatchRemote: (task, candidate, from, cwd) => this.requireRemoteDispatch().propose({
+        task, selection: candidate, from: from ?? 'coordinator',
+        cwd: this.remoteDispatchCwd(from ?? 'coordinator', task, cwd),
+      }),
       listWorkerCandidates: (excludePaneIds) => {
         const candidates: WorkerPaneCandidate[] = [];
         for (const pane of this.agentStatusStore.list()) {
@@ -2300,7 +2329,7 @@ export class OrchestrationService {
           'autoSpawnWorkers requires workerCliId (an agent CLI such as claude or codex).'
         );
       }
-      if (this.isAgentCliId && !this.isAgentCliId(workerCliId)) {
+      if (this.isAgentCliId && !parseRemoteAgent(workerCliId) && !this.isAgentCliId(workerCliId)) {
         throw new OrchestrationError(
           'invalid_argument',
           `workerCliId must be an agent CLI, not a shell: ${workerCliId}`
@@ -6471,10 +6500,32 @@ export class OrchestrationService {
     });
   }
 
+  listRemoteAgents(callerPaneId?: string | null, cwd?: string): Promise<RemoteAgentCandidate[]> {
+    return this.remoteDispatch?.listAgents(cwd ?? this.remoteDispatchCwd(callerPaneId ?? 'coordinator')) ??
+      Promise.resolve([]);
+  }
+
+  dispatchRemote(taskId: string, target: RemoteTarget, approvalRef: string): Promise<OrchestrationDispatchRecord> {
+    return this.requireRemoteDispatch().dispatchRemote(taskId, target, approvalRef);
+  }
+
+  private requireRemoteDispatch(): RemoteDispatchService {
+    if (!this.remoteDispatch) throw new OrchestrationError('operation_rejected', '协作连接尚未启用。');
+    return this.remoteDispatch;
+  }
+
+  private remoteDispatchCwd(from: string, task?: OrchestrationTaskRecord, hint?: string): string | undefined {
+    return hint ?? task?.worktreePath ?? this.terminalTracker?.getTerminal(from)?.cwd ??
+      (task ? this.store.getRun(task.runId)?.integrationRepoRootPath : undefined) ??
+      this.getDefaultCwd?.();
+  }
+
   approveDispatchProposal(
     id: string,
     overrides?: DispatchProposalOverrides
   ): { proposal: OrchestrationDispatchProposal } {
+    const previous = this.store.getRemoteDispatchApproval(id.trim());
+    if (previous) return { proposal: previous.proposal };
     return this.proposals.approveProposal(id, overrides);
   }
 
@@ -7539,6 +7590,8 @@ export class OrchestrationService {
       model?: string;
       effort?: string;
       terminal?: string;
+      projectId?: string;
+      taskVersion?: number;
       userInitiated?: boolean;
       confirmed?: boolean;
       planSummary?: string;
@@ -7627,6 +7680,35 @@ export class OrchestrationService {
       ? false
       : (input.worktree ?? this.getDefaultWorktreeDep?.() ?? true);
     const requestedAgent = input.agent?.trim() || 'auto';
+    const remote = parseRemoteAgent(requestedAgent);
+    if (remote) {
+      if (isAdversarialReview || effectiveTaskKind === 'review' || input.terminal) {
+        throw new OrchestrationError('operation_rejected', '评审在本机执行，远端派发使用独立 Worker。');
+      }
+      const prior = input.proposalId ? this.store.getRemoteDispatchApproval(input.proposalId) : undefined;
+      if (input.proposalId && (!prior || prior.proposal.coordinatorPaneId !== from)) {
+        throw new OrchestrationError('operation_rejected', '远端派发需要当前提案的用户批准。');
+      }
+      const task = prior ? this.store.requireTask(prior.taskId) : this.taskCreate({
+        runId: input.runId, from, spec: taskText, taskContext: normalizedTaskContext, taskTitle, displayName,
+      }).task;
+      if (task.spec !== taskText || task.taskTitle !== taskTitle ||
+          JSON.stringify(task.taskContext ?? null) !== JSON.stringify(normalizedTaskContext)) {
+        throw new OrchestrationError('operation_rejected', '任务内容已变更，请重新确认远端派发。');
+      }
+      if (input.callerPaneId !== undefined) this.authorizeRunAccess(task.runId, input.callerPaneId);
+      const result = await this.requireRemoteDispatch().propose({
+        task, selection: remote, from, cwd: this.remoteDispatchCwd(from, task, input.callerCwd),
+        role, model: input.model, effort: input.effort, proposalId: input.proposalId,
+        projectId: input.projectId, taskVersion: input.taskVersion, signal,
+      });
+      if ('proposal' in result) return { status: 'rejected', ...result };
+      return {
+        status: 'started', role, agent: remote.agentId, selectionReason: 'remote', fallbackFrom: null,
+        dispatch: result.dispatch, task: this.store.requireTask(task.id), run: this.store.requireRun(task.runId),
+        ptyId: null, worktreePath: null, branch: null,
+      };
+    }
     const roster = this.listCodingAgents(from);
     const coordinatorCliId =
       this.agentStatusStore.get(from)?.agentId ??
@@ -9632,6 +9714,7 @@ export class OrchestrationService {
   }
 
   dispose(): void {
+    this.remoteDispatch?.dispose();
     void this.stopCodexWorkers();
     try {
       this.activeCoordinator?.coordinator.stop();

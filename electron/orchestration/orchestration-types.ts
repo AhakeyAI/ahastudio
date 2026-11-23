@@ -1,4 +1,5 @@
-import type { OrchestrationDispatchLocationFields } from './dispatch-location-types.js';
+import type { OrchestrationDispatchLocationFields, RemoteProposalFields } from './dispatch-location-types.js';
+import type { RemoteDispatchApproval } from './remote-dispatch.js';
 import type { WorkerTimelineSnapshot } from './worker-timeline.js';
 
 export const ORCHESTRATION_MESSAGE_TYPES = [
@@ -205,7 +206,7 @@ export interface OrchestrationTaskContext {
 
 export type OrchestrationDispatchProposalStatus = 'pending' | 'approved' | 'rejected' | 'expired';
 
-export interface OrchestrationDispatchProposal {
+export interface OrchestrationDispatchProposal extends RemoteProposalFields {
   id: string;
   coordinatorPaneId: string;
   runId: string | null;
@@ -306,6 +307,7 @@ export interface OrchestrationTaskRecord {
   id: string;
   runId: string;
   spec: string;
+  taskVersion?: number;
   taskContext?: OrchestrationTaskContext | null;
   taskTitle: string;
   displayName: string;
@@ -557,6 +559,7 @@ export interface OrchestrationPersistedState {
   /** Per-dispatch worker credentials, keyed by dispatch id. Never part of the UI snapshot. */
   capabilities?: Record<string, string>;
   deferredDispatchPrompts?: Record<string, { ptyId: string; prompt: string; submit: boolean }>;
+  remoteDispatchApprovals?: RemoteDispatchApproval[];
   nextBoardSeqByRun?: Record<string, number>;
   memberCursorsByRun?: Record<string, Record<string, OrchestrationMemberCursor>>;
 }

@@ -1235,10 +1235,21 @@
         "branch"
       ]
     },
+    "dispatchFailure": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "code": { "type": "string", "pattern": "^[A-Z][A-Z0-9_]{0,79}$" },
+        "message": { "type": "string", "minLength": 1, "maxLength": 1000 }
+      },
+      "required": ["code", "message"]
+    },
     "taskEvent": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "remoteDispatchId": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "dispatchFailure": { "$ref": "#/$defs/dispatchFailure" },
         "deliveredFollowupIds": {
           "type": "array",
           "minItems": 1,
@@ -1282,7 +1293,9 @@
             "delivery-pending",
             "delivered",
             "snapshot-ready",
-            "released"
+            "released",
+            "rejected",
+            "failed"
           ]
         },
         "output": {
@@ -2695,6 +2708,8 @@
         "evidence": {
           "$ref": "#/$defs/wireTaskMeeting/properties/evidence"
         },
+        "remoteDispatchId": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "dispatchFailure": { "$ref": "#/$defs/dispatchFailure" },
         "sourceDeviceId": {
           "$ref": "#/$defs/dispatchCreate/properties/targetDeviceId"
         },
@@ -2720,7 +2735,9 @@
             "delivered",
             "accepted",
             "snapshot-ready",
-            "released"
+            "released",
+            "rejected",
+            "failed"
           ]
         },
         "task": {

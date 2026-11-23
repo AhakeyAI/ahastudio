@@ -8,6 +8,9 @@ async function main() {
   app.setPath('userData', process.argv[2]);
   await app.whenReady();
   const { CollaborationService } = await import('../../dist-electron/collaboration/service.js');
+  const { OrchestrationService } = await import('../../dist-electron/orchestration/orchestration-service.js');
+  const { OrchestrationStore } = await import('../../dist-electron/orchestration/orchestration-store.js');
+  const { AgentStatusStore } = await import('../../dist-electron/agent/agent-status-store.js');
   const credentials = await import('../../dist-electron/collaboration/device-credential.js');
   let dropAction;
   let delayDispatch = false;
@@ -16,14 +19,22 @@ async function main() {
   let releaseSnapshot;
   let blocked = false;
   const posts = new Map();
+  const dispatchPosts = [];
   const eventCursors = [];
+  let orchestration;
+  let store;
+  let confirmProject = true;
+  const operations = new Map();
   const service = new CollaborationService({
     userData: app.getPath('userData'), allowLoopback: true,
-    listAgents: () => [{ agentId: 'fixture', backendId: 'fixture', available: true, executionModes: ['worker'] }],
+    listAgents: () => ['fixture', 'claude'].map(agentId => ({
+      agentId, backendId: agentId, available: true, executionModes: ['worker'],
+    })),
     async fetch(url, init) {
       if (blocked) throw new Error('Fixture network unavailable');
       const action = init?.body && JSON.parse(init.body).action;
       if (action && url.endsWith('/commands')) posts.set(action, (posts.get(action) ?? 0) + 1);
+      if (action === 'dispatch.create' && url.endsWith('/commands')) dispatchPosts.push(JSON.parse(init.body));
       if (url.includes('/events?after=')) eventCursors.push(Number(new URL(url).searchParams.get('after')));
       const response = await fetch(url, init);
       if (delayDispatch && action === 'dispatch.create') {
@@ -66,6 +77,29 @@ async function main() {
       else if (method === 'snapshotHeld') value = snapshotHeld;
       else if (method === 'releaseSnapshot') releaseSnapshot?.();
       else if (method === 'posts') value = posts.get(args[0]) ?? 0;
+      else if (method === 'dispatchPosts') value = dispatchPosts;
+      else if (method === 'setConfirmProject') confirmProject = args[0];
+      else if (method === 'startOrchestration') {
+        const cwd = args[0];
+        store = OrchestrationStore.forUserDataDir(() => app.getPath('userData'));
+        orchestration = new OrchestrationService({
+          store, agentStatusStore: new AgentStatusStore(), writePty: () => {},
+          getConfirmMode: () => 'auto', getDefaultCwd: () => cwd,
+          remoteDispatch: { collaboration: service, confirmProjectCreation: async () => confirmProject },
+          staleSweepIntervalMs: 0,
+        });
+      } else if (method === 'startOrchestrationCall') {
+        const [key, operation, ...params] = args;
+        const job = Promise.resolve().then(() => orchestration[operation](...params));
+        void job.catch(() => {});
+        operations.set(key, job);
+      } else if (method === 'orchestrationResult') {
+        value = await operations.get(args[0]);
+      } else if (method.startsWith('orchestration.')) {
+        value = await orchestration[method.split('.')[1]](...args);
+      } else if (method.startsWith('store.')) {
+        value = await store[method.split('.')[1]](...args);
+      }
       else if (method === 'decrypt') {
         const [cipher, binding, metadata] = args;
         await credentials.decryptDeviceCredential(cipher, binding, metadata);
@@ -78,6 +112,7 @@ async function main() {
       send({ id, error: error.message, status: error.status, code: error.code });
     }
   }
+  orchestration?.dispose();
   await service.close();
   app.quit();
 }

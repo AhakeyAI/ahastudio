@@ -1,4 +1,5 @@
 import type { BuildDispatchPreambleInput } from './worker-dispatch-preamble.js';
+import type { RemoteAgentCandidate } from './remote-dispatch.js';
 import type {
   OrchestrationStartObservation,
   OrchestrationTaskRecord,
@@ -15,6 +16,8 @@ export interface CoordinatorRuntime {
   cliCommand?: string;
   maxDepth?: number;
   listWorkerCandidates: (excludePaneIds: ReadonlySet<string>) => WorkerPaneCandidate[];
+  listRemoteCandidates?: (cwd?: string) => Promise<RemoteAgentCandidate[]>;
+  dispatchRemote?: (task: OrchestrationTaskRecord, candidate: RemoteAgentCandidate, from?: string, cwd?: string) => Promise<unknown>;
   spawnWorker?: (input: {
     runId: string;
     task: OrchestrationTaskRecord;

@@ -84,6 +84,7 @@ export class CollaborationService {
   private draining?: Promise<void>;
   private readonly inFlight = new Map<string, { content: string; job: Promise<CollaborationSendResult> }>();
   private closed = false;
+  private readonly changeListeners = new Set<() => void>();
   private pendingOpen: Promise<void> = Promise.resolve();
 
   constructor(private readonly options: ServiceOptions) {
@@ -102,6 +103,11 @@ export class CollaborationService {
 
   getSnapshot(): HubSnapshot | undefined {
     return structuredClone(this.projected);
+  }
+
+  subscribe(listener: () => void): () => void {
+    this.changeListeners.add(listener);
+    return () => { this.changeListeners.delete(listener); };
   }
 
   getDispatchCancellation(requestId: string): DispatchCancellation | { requestId: string; status: 'pending' } | undefined {
@@ -307,7 +313,10 @@ export class CollaborationService {
       await this.state.updateDevice(key, current => link.current()
         ? { ...current!, snapshot: structuredClone(snapshot) } : current!);
     }
-    if (link.current()) this.projected = structuredClone(snapshot);
+    if (link.current() && (force || this.projected?.cursor !== snapshot.cursor)) {
+      this.projected = structuredClone(snapshot);
+      this.notifyChange();
+    }
   }
 
   private coalesce(
@@ -370,6 +379,7 @@ export class CollaborationService {
           ...device!, outbox: device!.outbox?.filter(item => item.command.requestId !== command.requestId),
           dispatchCancellations: { ...device!.dispatchCancellations, [result.requestId]: result },
         }));
+        if (key === this.key) this.notifyChange();
         return result.status === 'received' ? { status: 'sent', value: result.task } :
           { status: 'cancelled', requestId: result.requestId };
       }
@@ -492,5 +502,13 @@ export class CollaborationService {
       connected, generation,
     };
     this.options.onStatus?.(this.getStatus());
+    this.notifyChange();
+  }
+
+  private notifyChange(): void {
+    for (const listener of this.changeListeners) {
+      try { listener(); }
+      catch (error) { console.warn('[collaboration] Listener failed:', error); }
+    }
   }
 }
