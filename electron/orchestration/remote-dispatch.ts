@@ -524,6 +524,8 @@ export class RemoteDispatchService {
       remoteRevision: row.revision,
       remoteControlEpoch: Number(row.controlEpoch ?? 0),
       remoteTakenOver: row.takenOver === true,
+      remoteInputPrompt: remoteState === 'running' && row.status === 'running' &&
+        typeof row.dispatchInputPrompt === 'string' ? row.dispatchInputPrompt : undefined,
       ...(ACTIVE_DISPATCH_STATUSES.has(proxy.status) ? { status: offered ? 'pending' as const : 'dispatched' as const } : {}),
       remoteDeliveryError: deliveryError,
       ...(remoteState !== 'awaiting_pull' ? { remoteResultError: undefined } : {}),

@@ -133,7 +133,7 @@ export class RemoteWorkerService {
     this.loaded = this.load(file);
     this.unsubscribe = options.collaboration.subscribe(() => this.schedule());
     this.unsubscribeOrchestration = options.orchestration.onEvent(event => {
-      if (event.reason === 'question:asked' || event.reason === 'message:sent') this.schedule();
+      if (['question:asked', 'message:sent', 'worker:turn-stopped', 'worker:turn-resumed'].includes(event.reason)) this.schedule();
     });
     this.unsubscribeApprovals = options.orchestration.onWorkerApprovalChanged(approval => this.onLocalApproval(approval));
     options.orchestration.setRemoteInputControl(this);
@@ -511,6 +511,7 @@ export class RemoteWorkerService {
       this.attached.add(row.key);
     }
     if (row.phase === 'confirmed' && task.remoteDispatchId) {
+      await this.publishInputPrompt(row, task);
       if (!await this.publishLocalMessages(row, task)) return;
       const hasSupplement = (task.pendingFollowups as RemoteFollowup[] | undefined)?.some(
         item => item.reworkAttemptId === row.attemptId && !item.delivered && item.text.trim());
@@ -591,6 +592,26 @@ export class RemoteWorkerService {
         await this.reconcile(row, '无法确认 Worker 的启动或送达状态。');
       }
     }
+  }
+
+  private async publishInputPrompt(row: Intent, task: HubEntity): Promise<void> {
+    if (task.status !== 'running' || typeof task.remoteDispatchId !== 'string') return;
+    const { orchestration, collaboration } = this.options;
+    const dispatch = orchestration.store.getDispatchContext(task.remoteDispatchId);
+    if (!dispatch || dispatch.remoteWorkerKey !== row.key) return;
+    const generation = dispatch.processGeneration ?? 1;
+    let summary: string | null = null;
+    if (dispatch.stage === 'waiting_input' && dispatch.turnStopReportedGeneration === generation) {
+      const message = orchestration.store.getMessageById(`msg_stop_${dispatch.id}_g${generation}`);
+      const payload = JSON.parse(message?.payload || '{}') as { terminalTail?: string };
+      const clean = orchestration.store.redactDispatchCredentials(payload.terminalTail ?? '').trim();
+      summary = Array.from(clean).slice(-500).join('') || 'Worker 正在等待本机输入。';
+    }
+    if (summary === (task.dispatchInputPrompt ?? null)) return;
+    await collaboration.send('task.event', {
+      taskId: row.taskId, attemptId: row.attemptId, status: 'running',
+      remoteDispatchId: dispatch.id, dispatchInputPrompt: summary,
+    }, 'input:' + digest(row.key, dispatch.id, String(generation), summary ?? '')).catch(() => undefined);
   }
 
   private async publishLocalMessages(row: Intent, task: HubEntity): Promise<boolean> {

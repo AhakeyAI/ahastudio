@@ -1289,6 +1289,7 @@
       "additionalProperties": false,
       "properties": {
         "dispatchTerminalId": { "$ref": "#/$defs/dispatchTerminalId" },
+        "dispatchInputPrompt": { "type": ["string", "null"], "minLength": 1, "maxLength": 500 },
         "dispatchControl": {
           "type": "object",
           "additionalProperties": false,
@@ -2784,6 +2785,7 @@
           "type": "array",
           "items": { "$ref": "#/$defs/dispatchMessage" }
         },
+        "dispatchInputPrompt": { "type": "string", "minLength": 1, "maxLength": 500 },
         "deliveryError": { "$ref": "#/$defs/dispatchDeliveryError" },
         "residualBranches": { "$ref": "#/$defs/dispatchResidualBranches" },
         "dispatchFailure": { "$ref": "#/$defs/dispatchFailure" },

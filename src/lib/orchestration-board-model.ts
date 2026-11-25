@@ -71,6 +71,7 @@ export interface BoardMemberCard {
   dispatchId: string;
   remoteStopAvailable?: boolean;
   remoteTerminalAvailable?: boolean;
+  remoteInputPrompt?: string;
   taskId: string;
   ptyId: string | null;
   cliId: string | null;
@@ -776,6 +777,7 @@ export function buildBoardViewModel(
           remoteTerminalAvailable: Boolean(dispatch.hubTaskId && dispatch.attemptId && dispatch.remoteDispatchId &&
             !['stopped', 'released', 'release_pending'].includes(dispatch.remoteState ?? '')),
           remoteStopAvailable: !['stopped', 'released', 'release_pending', 'stop_pending'].includes(dispatch.remoteState ?? ''),
+          remoteInputPrompt: dispatch.remoteInputPrompt,
         } : {}),
         taskId: dispatch.taskId,
         ptyId,

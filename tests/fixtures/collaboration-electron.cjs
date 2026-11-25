@@ -18,6 +18,7 @@ async function main() {
   const { OrchestrationService } = await import('../../dist-electron/orchestration/orchestration-service.js');
   const { OrchestrationStore } = await import('../../dist-electron/orchestration/orchestration-store.js');
   const { AgentStatusStore } = await import('../../dist-electron/agent/agent-status-store.js');
+  const { TerminalRuntimeTracker } = await import('../../dist-electron/terminal-runtime-tracker.js');
   const { AgentHookServer } = await import('../../dist-electron/agent/agent-hook-server.js');
   const { dispatchOrchestrationHttpAction } = await import('../../dist-electron/orchestration/orchestration-http-router.js');
   const { RemoteWorkerService } = await import('../../dist-electron/orchestration/remote-worker.js');
@@ -40,6 +41,7 @@ async function main() {
   let orchestration;
   let store;
   let agentStatusStore;
+  let terminalTracker;
   let hookServer;
   let orchestrationCwd;
   let workers;
@@ -170,8 +172,9 @@ async function main() {
         orchestrationCwd = cwd;
         store = OrchestrationStore.forUserDataDir(() => app.getPath('userData'));
         agentStatusStore = new AgentStatusStore();
+        terminalTracker = process.env.AHA_TEST_TERMINAL_VIEW ? new TerminalRuntimeTracker() : undefined;
         orchestration = new OrchestrationService({
-          store, agentStatusStore, now: () => Date.now() + clockOffset,
+          store, agentStatusStore, terminalTracker, now: () => Date.now() + clockOffset,
           isPtyAlive: ptyId => live.has(ptyId),
           closeWorkerPty: ptyId => {
             if (ptyId.startsWith('fixture-local-')) { live.delete(ptyId); return { ok: true }; }
@@ -241,7 +244,11 @@ async function main() {
         }
         daemon = new DaemonTerminalSessions({ dataDir: daemonDir, runtimePath: process.execPath }, {
           attached(snapshot) { output?.attached(snapshot); },
-          data(event) { output?.data(event, Buffer.from(event.data, 'base64').toString('utf8')); },
+          data(event) {
+            const utf8 = Buffer.from(event.data, 'base64').toString('utf8');
+            terminalTracker?.ingestUtf8Data(event.ptyId, utf8);
+            output?.data(event, utf8);
+          },
           exit(event) { output?.exit(event.ptyId); live.delete(event.ptyId); },
         }, () => undefined);
         workers = new RemoteWorkerService({

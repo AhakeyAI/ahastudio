@@ -1837,6 +1837,11 @@ export function OrchestrationBoardPanel({
                       {member.liveActivity && (
                         <p className="obp-member-live-activity">{member.liveActivity}</p>
                       )}
+                      {member.remoteInputPrompt && (
+                        <p className="obp-member-live-activity" role="status">
+                          <strong>需执行端处理</strong> · {member.remoteInputPrompt}
+                        </p>
+                      )}
                       {member.latestPostPreview && (
                         <p className="obp-member-preview">{member.latestPostPreview}</p>
                       )}

@@ -124,6 +124,13 @@ test('real dispatch terminal replay, resume, takeover, rework and 10 independent
   assert.equal(during.frame.kind, 'output');
   assert.equal(during.frame.afterSequence, initial.sequence);
   assert.ok(!decode(during.frame).includes(laterCredential));
+  await b.call('workerHookState', pane, 'waiting');
+  const needsInput = await until(() => a.call('store.getDispatchContext', first.proxy.id), row => !!row.remoteInputPrompt);
+  assert.match(needsInput.remoteInputPrompt, /Output 1 <redacted>/);
+  assert.ok(!needsInput.remoteInputPrompt.includes(laterCredential));
+  assert.ok(Array.from(needsInput.remoteInputPrompt).length <= 500);
+  await b.call('workerHookState', pane, 'working');
+  await until(() => a.call('store.getDispatchContext', first.proxy.id), row => !row.remoteInputPrompt);
   await b.call('setTakeover', pane, false);
   assert.equal((await page(initialViewer, value => value.takenOver === false)).state, 'streaming');
 

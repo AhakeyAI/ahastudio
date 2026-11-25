@@ -24,6 +24,7 @@ export interface WorkerTurnStopMonitorDependencies {
   resolveRoleName?: (dispatch: OrchestrationDispatchRecord) => string | null;
   notifyMailbox: (mailboxHandle: string, type: OrchestrationMessageType) => void;
   onTurnStopEscalated?: (dispatchId: string, runId: string, stopReason: WorkerTurnStopReason) => void;
+  onTurnResumed?: (runId: string) => void;
   cliCommand?: string;
   settleMs?: number;
 }
@@ -97,6 +98,7 @@ export class WorkerTurnStopMonitor {
       for (const active of this.deps.store.getActiveDispatchesForPane(ptyId)) {
         if (active.turnStopReportedGeneration === (active.processGeneration ?? 1)) {
           this.deps.store.bumpDispatchGenerationForSteering(active.id);
+          if (active.stage === 'waiting_input') this.deps.onTurnResumed?.(active.runId);
         }
       }
       return;

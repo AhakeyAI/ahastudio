@@ -516,6 +516,7 @@ export class OrchestrationService {
         if (stopReason === 'exited') this.settleUnreportedReviewDispatches();
         this.emitChanged('worker:turn-stopped', runId);
       },
+      onTurnResumed: runId => this.emitChanged('worker:turn-resumed', runId),
       cliCommand: this.cliCommand,
       settleMs: deps.turnStopSettleMs,
     });
