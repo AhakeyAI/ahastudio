@@ -262,6 +262,7 @@ export type OrchestrationErrorCode =
   | 'prompt_delivery_failed'
   | 'invalid_transition'
   | 'request_aborted'
+  | 'git_identity_missing'
   | 'operation_rejected';
 
 export class OrchestrationError extends Error {

@@ -742,6 +742,38 @@ test('L0 auto-approval pins the inspected snapshot through the actual Git merge'
   assert.equal(existsSync(join(repo, 'note.md')), false);
 });
 
+test('Git identity preflight protects main for Worker integration and Run finalization', async (t) => {
+  const { repo, baseHead, service, run } = await createRepoHarness(t, { confirmMode: 'auto' });
+  const worker = await service.delegateTask({
+    from: 'local-coord', runId: run.id, role: 'identity', task: 'Add a short note', worktree: true,
+  });
+  writeFileSync(join(worker.worktreePath, 'note.md'), '# Identity test\n', 'utf8');
+  await service.workerDoneByPane(worker.ptyId, { outcome: 'completed', summary: 'Added note' });
+  const removeIdentity = async () => {
+    await git(repo, 'config', '--local', 'user.name', '');
+    await git(repo, 'config', '--local', 'user.email', '');
+  };
+  const verifyCleanMain = async () => {
+    assert.equal(await git(repo, 'rev-parse', 'HEAD'), baseHead);
+    assert.equal(await git(repo, 'status', '--porcelain'), '');
+  };
+  const args = { dispatchId: worker.dispatch.id, targetBranch: 'integration' };
+  await removeIdentity();
+  const worktreesBefore = await git(repo, 'worktree', 'list', '--porcelain');
+  await assert.rejects(service.workerIntegrate(args, 'local-coord'), { code: 'git_identity_missing' });
+  await verifyCleanMain();
+  assert.equal(await git(repo, 'worktree', 'list', '--porcelain'), worktreesBefore);
+  const identity = { name: 'New Repo Author', email: 'author@fixture.invalid' };
+  await service.setIntegrationIdentity({ dispatchId: worker.dispatch.id, ...identity });
+  assert.equal((await service.workerIntegrate(args, 'local-coord')).integrated, true);
+  await removeIdentity();
+  await assert.rejects(service.runFinalizeIntegration({ runId: run.id }, 'local-coord'), { code: 'git_identity_missing' });
+  await verifyCleanMain();
+  await service.setIntegrationIdentity({ runId: run.id, ...identity });
+  assert.equal((await service.runFinalizeIntegration({ runId: run.id }, 'local-coord')).integrated, true);
+  assert.equal(await git(repo, 'log', '-1', '--format=%an <%ae>'), 'New Repo Author <author@fixture.invalid>');
+});
+
 test('auto-release checks for local data written during terminal shutdown', async (t) => {
   let worktree;
   let workerPane;

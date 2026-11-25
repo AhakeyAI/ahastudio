@@ -224,6 +224,7 @@ const api = {
     workerAbandon: (opts) => ipcRenderer.invoke('orchestration:worker-abandon', opts),
     workerDiff: (opts) => ipcRenderer.invoke('orchestration:worker-diff', opts),
     workerIntegrate: (opts) => ipcRenderer.invoke('orchestration:worker-integrate', opts),
+    setIntegrationIdentity: (opts) => ipcRenderer.invoke('orchestration:set-integration-identity', opts),
     runDiff: (opts) => ipcRenderer.invoke('orchestration:run-diff', opts),
     runFinalize: (opts) => ipcRenderer.invoke('orchestration:run-finalize', opts),
     runSetAutoReview: (opts) => ipcRenderer.invoke('orchestration:run-set-auto-review', opts),

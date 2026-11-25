@@ -32,6 +32,7 @@ import { agentStatusDetail, agentStatusLabel } from '../lib/agent-status-view';
 import { agentStatusClient } from '../lib/agent-status-client';
 import { orchestrationClient } from '../lib/orchestration-client';
 import { RemoteTerminalDialog } from './RemoteTerminalDialog';
+import { IntegrationIssueDialog, type IntegrationIssue } from './IntegrationIssueDialog';
 import { RemoteDispatchForm } from './RemoteDispatchForm';
 import {
   buildBoardGraphModel,
@@ -137,6 +138,7 @@ export function OrchestrationBoardPanel({
 
   // Inline action states
   const [terminalViewer, setTerminalViewer] = useState<{ dispatchId: string; label: string }>();
+  const [integrationIssue, setIntegrationIssue] = useState<IntegrationIssue>();
   const [busyId, setBusyId] = useState<string | null>(null);
   const [questionDrafts, setQuestionDrafts] = useState<Record<string, string>>({});
   const [agentsRoster, setAgentsRoster] = useState<OrchestrationAgentRosterEntry[]>([]);
@@ -551,6 +553,16 @@ export function OrchestrationBoardPanel({
     }
   };
 
+  const showIntegrationFailure = (
+    result: { code: string; error: string; data?: Record<string, unknown> },
+    target: { dispatchId?: string; runId?: string },
+  ) => {
+    setIntegrationIssue(result.code === 'git_identity_missing' ? {
+      title: '配置 Git 提交身份', message: result.error,
+      identity: { ...target, repoPath: typeof result.data?.repoPath === 'string' ? result.data.repoPath : undefined },
+    } : { title: '集成失败', message: result.error });
+  };
+
   const handleFinalizeRun = async (force = false) => {
     const api = window.vibeMeet.orchestration?.runFinalize;
     if (!api || !model.run) return;
@@ -561,13 +573,13 @@ export function OrchestrationBoardPanel({
         mode: 'squash',
         ...(force ? { force: true } : {}),
       });
-      if (!res.ok) onNotify?.(res.error);
+      if (!res.ok) showIntegrationFailure(res, { runId: model.run.id });
       else if (res.integrated) {
         onNotify?.(`已将 ${res.integrationBranch} 合并回 ${res.targetBranch ?? 'main'}`);
       } else if (res.noChanges) {
         onNotify?.('集成分支与主分支无差异，已标记收尾');
       } else {
-        onNotify?.(res.message || '合回主分支未完成，请检查冲突');
+        setIntegrationIssue({ title: '合回主分支未完成', message: res.message || '请检查冲突。' });
       }
     } finally {
       setBusyId(null);
@@ -606,7 +618,7 @@ export function OrchestrationBoardPanel({
         targetBranch: 'auto',
         ...(force ? { force: true } : {}),
       });
-      if (!res.ok) onNotify?.(res.error);
+      if (!res.ok) showIntegrationFailure(res, { dispatchId: member.dispatchId });
       else if (res.integrated) {
         onNotify?.(
           res.usedRunIntegrationBranch
@@ -616,7 +628,7 @@ export function OrchestrationBoardPanel({
       } else if (res.noChanges) {
         onNotify?.(`${member.label} 无代码差异，已标记集成`);
       } else {
-        onNotify?.(res.message || '集成存在冲突，请处理后重试');
+        setIntegrationIssue({ title: '合入未完成', message: res.message || '请检查冲突。' });
       }
     } finally {
       setBusyId(null);
@@ -1150,6 +1162,12 @@ export function OrchestrationBoardPanel({
 
   return (
     <div className="obp-root">
+      {integrationIssue && <IntegrationIssueDialog issue={integrationIssue}
+        onClose={() => setIntegrationIssue(undefined)}
+        onSaved={() => {
+          setIntegrationIssue(undefined);
+          onNotify?.('已保存当前仓库的 Git 提交身份，可以重试合入。');
+        }} />}
       {terminalViewer && <RemoteTerminalDialog key={terminalViewer.dispatchId} {...terminalViewer}
         onClose={() => setTerminalViewer(undefined)} />}
       {/* Shared Header */}

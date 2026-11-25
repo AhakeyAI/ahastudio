@@ -1192,7 +1192,8 @@ export async function checkWorkerIntegration(opts: {
 }
 
 function gitFailure(result: { stdout: string; stderr: string }, fallback: string): OrchestrationError {
-  return new OrchestrationError('worktree_failed', result.stderr.trim() || result.stdout.trim() || fallback);
+  const output = [result.stdout.trim(), result.stderr.trim()].filter(Boolean).join('\n');
+  return new OrchestrationError('worktree_failed', output || fallback);
 }
 
 async function assertTargetUnchanged(check: WorkerIntegrationCheckResult): Promise<void> {

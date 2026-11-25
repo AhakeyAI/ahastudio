@@ -6909,6 +6909,35 @@ export class OrchestrationService {
     }
   }
 
+  private async requireGitIntegrationIdentity(repoPath: string): Promise<void> {
+    const identities = await Promise.all(['GIT_AUTHOR_IDENT', 'GIT_COMMITTER_IDENT'].map(variable =>
+      runGitCommand(['var', variable], { cwd: repoPath, readOnly: true })));
+    if (identities.some(result => result.exitCode !== 0 || !result.stdout.trim())) {
+      throw new OrchestrationError('git_identity_missing', '当前仓库缺少有效的 Git 提交署名，请设置姓名和邮箱后重试。', { repoPath });
+    }
+  }
+
+  async setIntegrationIdentity(input: { dispatchId?: string; runId?: string; name: string; email: string }): Promise<void> {
+    const name = input.name.trim();
+    const email = input.email.trim();
+    if (!name || /[<>\x00-\x1f\x7f]/.test(name) || !/^[^\s<>]+@[^\s<>]+$/.test(email)) {
+      throw new OrchestrationError('invalid_argument', '请输入有效的 Git 提交姓名和邮箱。');
+    }
+    const dispatch = input.dispatchId ? this.store.getDispatchContext(input.dispatchId) : undefined;
+    const run = input.runId ? this.store.getRun(input.runId) : undefined;
+    const repoPath = dispatch?.worktreePath
+      ? await resolveMainRepoRoot(dispatch.worktreePath, dispatch.repoRootPath ?? this.getDefaultCwd?.() ?? null)
+      : run?.integrationRepoRootPath;
+    if (!repoPath) throw new OrchestrationError('not_found', '找不到要设置提交身份的仓库。');
+    for (const [key, value] of [['user.name', name], ['user.email', email]]) {
+      const result = await runGitCommand(['config', '--local', '--replace-all', '--', key, value], { cwd: repoPath });
+      if (result.exitCode !== 0) {
+        throw new OrchestrationError('operation_rejected', result.stderr.trim() || '无法保存当前仓库的 Git 提交身份。');
+      }
+    }
+    await this.requireGitIntegrationIdentity(repoPath);
+  }
+
   async workerIntegrate(
     input: {
       dispatchId?: string;
@@ -7026,6 +7055,7 @@ export class OrchestrationService {
     }
 
     const executeIntegrate = async () => {
+      if (mode !== 'check') await this.requireGitIntegrationIdentity(mainRepoRoot);
       const run = this.store.requireRun(dispatch.runId);
       const latestDispatch = this.store.getDispatchContext(dispatch.id) ?? dispatch;
       const hasActiveRunIntegrationBranch = this.isRunIntegrationBranchLive(run);
@@ -7664,6 +7694,7 @@ export class OrchestrationService {
         );
       }
       const expectedTargetRef = `refs/heads/${expectedBaseBranch}`;
+      if (mode !== 'check') await this.requireGitIntegrationIdentity(run.integrationRepoRootPath);
       const commitMessage =
         input.commitMessage?.trim() ||
         `chore(orchestration): finalize run ${run.id} (${run.objective.slice(0, 72)})`;

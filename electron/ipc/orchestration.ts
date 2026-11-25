@@ -958,6 +958,21 @@ export function registerOrchestrationIpc(ctx: IpcContext): { dispose: () => void
     handler: (payload) => runAction(async () => ({ ...(await requireService().workerIntegrate(payload)) })),
   });
 
+  handleSecure('orchestration:set-integration-identity', {
+    schema: z.object({
+      dispatchId: z.string().min(1).max(160).optional(),
+      runId: z.string().min(1).max(160).optional(),
+      name: z.string().min(1).max(256),
+      email: z.string().min(1).max(320),
+    }).strict().refine(value => Boolean(value.dispatchId) !== Boolean(value.runId)),
+    authorize,
+    authorizeError,
+    handler: (payload) => runAction(async () => {
+      await requireService().setIntegrationIdentity(payload);
+      return {};
+    }),
+  });
+
   handleSecure('orchestration:run-diff', {
     schema: runDiffSchema,
     authorize,

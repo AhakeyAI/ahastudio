@@ -1311,6 +1311,21 @@
   background: var(--wrp-surface);
 }
 
+.obp-integration-dialog {
+  max-width: min(86vw, 620px);
+  color: var(--wrp-ink);
+  background: var(--wrp-surface);
+  border: 1px solid var(--wrp-line);
+  border-radius: 8px;
+}
+
+.obp-integration-dialog pre {
+  max-height: 48vh;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
 .obp-terminal-dialog[open] {
   display: flex;
   flex-direction: column;

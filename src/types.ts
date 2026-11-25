@@ -1667,6 +1667,8 @@ export interface OrchestrationApi {
       integrationStatus: string;
     }>
   >;
+  setIntegrationIdentity?: (opts: { dispatchId?: string; runId?: string; name: string; email: string }) =>
+    Promise<OrchestrationResult<Record<never, never>>>;
   workerIntegrate?: (opts: {
     dispatchId?: string;
     worker?: string;
