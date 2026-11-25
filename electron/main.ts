@@ -315,7 +315,7 @@ app.whenReady().then(async () => {
     userDataDir: () => app.getPath('userData'),
     agentStatusStore,
     agentHookEnv: (ptyId) => agentHookServer?.envForPane(ptyId) ?? { AHA_TERMINAL_ID: ptyId },
-    mcpLaunchArgsForCli: (cliId) => {
+    mcpLaunchArgsForCli: (cliId, worker) => {
       const serverPath = resolveActiveMcpServerPath();
       if (!serverPath) return [];
       if (cliId === 'claude') {
@@ -329,7 +329,7 @@ app.whenReady().then(async () => {
           : [];
       }
       if (cliId === 'codex') {
-        return resolveMcpLaunchArgs(cliId, { mcpServerPath: serverPath });
+        return resolveMcpLaunchArgs(cliId, { mcpServerPath: serverPath, worker });
       }
       return [];
     },
@@ -398,6 +398,7 @@ app.whenReady().then(async () => {
         cliId,
         cwd,
         extraArgs,
+        worker: true,
         terminalId: launchKey?.terminalId,
         spawnRequestId: launchKey?.spawnRequestId,
         appearance: nativeTheme.shouldUseDarkColors ? 'dark' : 'light',

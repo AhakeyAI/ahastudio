@@ -26,6 +26,7 @@ export interface ResolveMcpLaunchArgsOptions {
   claudeMcpConfigPath?: string;
   nodeCommand?: string;
   enabled?: boolean;
+  worker?: boolean;
 }
 
 const ALL_COMMANDS: Record<OrchestrationCliId, { label: string; command: string }> = {
@@ -63,6 +64,9 @@ const CODEX_MCP_ENV_VARS = [
   'AHA_AGENT_HOOK_ENDPOINT_FILE',
 ] as const;
 
+// Worker reporting, coordinator questions, and read-only board synchronization.
+const CODEX_WORKER_CONTRACT_TOOLS = ['report_done', 'ask_coordinator', 'read_board', 'board_wait'] as const;
+
 export function resolveMcpLaunchArgs(
   cliId: OrchestrationCliId,
   opts?: ResolveMcpLaunchArgsOptions,
@@ -84,6 +88,9 @@ export function resolveMcpLaunchArgs(
       `mcp_servers.aha.args=${JSON.stringify([normalizedServerPath])}`,
       '-c',
       `mcp_servers.aha.env_vars=${JSON.stringify(CODEX_MCP_ENV_VARS)}`,
+      ...(opts?.worker ? CODEX_WORKER_CONTRACT_TOOLS.flatMap(name => [
+        '-c', `mcp_servers.aha.tools.${name}.approval_mode="approve"`,
+      ]) : []),
     ];
   }
   return [];

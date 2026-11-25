@@ -14,6 +14,7 @@ export interface LocalTerminalLaunch {
   cols?: number;
   rows?: number;
   extraArgs?: string[];
+  worker?: boolean;
   appearance?: 'light' | 'dark';
 }
 
@@ -56,7 +57,7 @@ export class LocalTerminalSessions {
     private currentCwd: () => string | undefined,
     private wrapperBaseDir?: () => string | undefined,
     private extraEnv?: (ptyId: string, cliId?: OrchestrationCliId) => Record<string, string>,
-    private mcpLaunchArgsForCli?: (cliId: OrchestrationCliId) => string[],
+    private mcpLaunchArgsForCli?: (cliId: OrchestrationCliId, worker?: boolean) => string[],
   ) { this.core = new TerminalSessions(host, events); }
 
   create(payload: LocalTerminalLaunch) {
@@ -64,7 +65,7 @@ export class LocalTerminalSessions {
     const existing = this.core.get(ptyId);
     if (existing) return existing;
     const mergedArgs = payload.cliId
-      ? mergeCliLaunchArgs(this.mcpLaunchArgsForCli?.(payload.cliId) ?? [], payload.extraArgs)
+      ? mergeCliLaunchArgs(this.mcpLaunchArgsForCli?.(payload.cliId, payload.worker) ?? [], payload.extraArgs)
       : payload.extraArgs;
     const target = payload.terminalId || payload.cliId || payload.shellId
       ? resolveLocalTerminal(payload.cliId, payload.shellId, mergedArgs, { appearance: payload.appearance }) : null;

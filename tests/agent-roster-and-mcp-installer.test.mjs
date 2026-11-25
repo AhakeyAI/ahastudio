@@ -3,6 +3,21 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+
+test('only app-launched Codex Workers approve the fixed aha contract tools', () => {
+  const options = { mcpServerPath: 'C:/tmp/aha-mcp-server.cjs' };
+  const coordinator = resolveMcpLaunchArgs('codex', options);
+  const worker = resolveMcpLaunchArgs('codex', { ...options, worker: true });
+  assert.equal(coordinator.some(arg => arg.includes('.approval_mode')), false);
+  assert.deepEqual(worker.slice(0, coordinator.length), coordinator);
+  assert.deepEqual(worker.slice(coordinator.length).filter(arg => arg !== '-c'), [
+    'mcp_servers.aha.tools.report_done.approval_mode="approve"',
+    'mcp_servers.aha.tools.ask_coordinator.approval_mode="approve"',
+    'mcp_servers.aha.tools.read_board.approval_mode="approve"',
+    'mcp_servers.aha.tools.board_wait.approval_mode="approve"',
+  ]);
+  assert.deepEqual(resolveMcpLaunchArgs('claude', { ...options, worker: true }), []);
+});
 import { ipcMain, webContents } from 'electron';
 
 import {

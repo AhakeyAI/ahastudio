@@ -103,7 +103,7 @@ export class DaemonTerminalSessions {
     },
     private readonly currentCwd: () => string | undefined,
     private readonly extraEnv?: (ptyId: string, cliId?: OrchestrationCliId) => Record<string, string>,
-    private readonly mcpLaunchArgsForCli?: (cliId: OrchestrationCliId) => string[],
+    private readonly mcpLaunchArgsForCli?: (cliId: OrchestrationCliId, worker?: boolean) => string[],
   ) {}
 
   private async getClient(): Promise<TerminalClient> {
@@ -282,7 +282,7 @@ export class DaemonTerminalSessions {
       }
 
       const mergedArgs = payload.cliId
-        ? mergeCliLaunchArgs(this.mcpLaunchArgsForCli?.(payload.cliId) ?? [], payload.extraArgs)
+        ? mergeCliLaunchArgs(this.mcpLaunchArgsForCli?.(payload.cliId, payload.worker) ?? [], payload.extraArgs)
         : payload.extraArgs;
       const target =
         payload.terminalId || payload.cliId || payload.shellId

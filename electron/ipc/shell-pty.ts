@@ -203,6 +203,7 @@ export function registerShellPtyIpc(ctx: IpcContext, remoteOutput?: RemoteTermin
     cwd?: string;
     cliId?: string;
     extraArgs?: string[];
+    worker?: boolean;
     cols?: number;
     rows?: number;
     appearance?: 'light' | 'dark';
@@ -519,6 +520,7 @@ export function registerShellPtyIpc(ctx: IpcContext, remoteOutput?: RemoteTermin
       const createPayload = {
         terminalId,
         spawnRequestId: payload.spawnRequestId,
+        worker: payload.worker,
         cwd,
         ...target,
         ...(payload.extraArgs && payload.extraArgs.length > 0 ? { extraArgs: payload.extraArgs } : {}),
