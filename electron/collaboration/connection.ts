@@ -22,7 +22,7 @@ export function normalizeHubUrl(input: string, allowLoopback = false): string {
 
 export async function hubRequest(
   url: string,
-  route: '/v2/auth/login' | `/api/collaboration/v2/${string}`,
+  route: '/v2/auth/login' | '/v2/auth/register' | `/api/collaboration/v2/${string}`,
   fetcher: typeof fetch,
   options: { token?: string; body?: unknown; generation?: number; signal?: AbortSignal } = {},
 ): Promise<unknown> {

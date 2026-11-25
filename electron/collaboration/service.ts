@@ -187,6 +187,38 @@ export class CollaborationService {
     return this.connect({ hubUrl: url, ownerId: value.owner_id }, value.control_token);
   }
 
+  async registerAccount(hubUrl: string, login: string, password: string): Promise<{
+    recoveryCode: string;
+    status?: CollaborationStatus;
+    connectionError?: string;
+  }> {
+    const url = normalizeHubUrl(hubUrl, this.options.allowLoopback);
+    if (!/^[a-zA-Z0-9_.-]{3,80}$/.test(login) || Array.from(password).length < 12 || Array.from(password).length > 128) {
+      throw new Error('账号须为 3–80 个字母、数字或 -_.，密码须为 12–128 个字符。');
+    }
+    const value = await hubRequest(url, '/v2/auth/register', this.fetcher, { body: { login, password } })
+      .catch((error: unknown) => {
+        if (error instanceof HubHttpError) {
+          if (error.status === 409) throw new Error('该账号名不可用，请换一个账号名。');
+          if (error.status === 400 || error.status === 422) throw new Error('账号名或密码不符合 Hub 的注册规则。');
+          if (error.status === 429) throw new Error('注册请求过于频繁，请稍后再试。');
+        }
+        throw error;
+      }) as { owner_id?: unknown; control_token?: unknown; recovery_code?: unknown };
+    if (typeof value?.recovery_code !== 'string' || !value.recovery_code) {
+      throw new Error('Hub 注册响应缺少恢复码，请联系 Hub 管理员。');
+    }
+    const recoveryCode = value.recovery_code;
+    if (typeof value.owner_id === 'string' && typeof value.control_token === 'string') {
+      try {
+        return { recoveryCode, status: await this.connect({ hubUrl: url, ownerId: value.owner_id }, value.control_token) };
+      } catch {
+        // A device connection can fail after account creation. Always return the one-time code.
+      }
+    }
+    return { recoveryCode, connectionError: '账号已创建，但本机设备连接失败。保存恢复码后，请使用新账号登录。' };
+  }
+
   connect(account: CollaborationAccount, controlToken?: string): Promise<CollaborationStatus> {
     if (this.closed) return Promise.reject(new Error('协作服务已关闭'));
     const normalized = {

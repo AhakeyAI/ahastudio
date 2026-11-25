@@ -6,9 +6,41 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { assertHubSnapshot, assertHubEvent } from '../dist-electron/collaboration/protocol.js';
+import { CollaborationService } from '../dist-electron/collaboration/service.js';
 import { fixtureAvailable, hubRoot, startDevice, startHub, until } from './fixtures/collaboration-harness.mjs';
 
 const hubSchema = join(hubRoot, 'contracts', 'collaboration', 'v2.schema.json');
+
+test('account registration uses the issued token and preserves the recovery code when device connection fails', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'aha-account-register-'));
+  const requests = [];
+  let registrationStatus = 200;
+  const service = new CollaborationService({
+    userData: root,
+    async fetch(url, init) {
+      requests.push({ route: new URL(url).pathname, authorization: init.headers.Authorization });
+      if (!url.endsWith('/v2/auth/register')) throw new Error('device connection failed');
+      return Response.json({
+        owner_id: 'test-owner', control_token: 'test-token', recovery_code: 'test-one-time-code',
+      }, { status: registrationStatus });
+    },
+  });
+  t.after(async () => {
+    await service.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  const result = await service.registerAccount('https://hub.example', 'test-owner', 'test-password');
+  assert.equal(result.recoveryCode, 'test-one-time-code');
+  assert.match(result.connectionError, /本机设备连接失败/);
+  assert.deepEqual(requests, [
+    { route: '/v2/auth/register', authorization: undefined },
+    { route: '/api/collaboration/v2/commands', authorization: 'Bearer test-token' },
+  ]);
+  const state = await readFile(join(root, 'collaboration', 'connection.json'), 'utf8');
+  assert.doesNotMatch(state, /test-one-time-code|test-password|test-token/);
+  registrationStatus = 409;
+  await assert.rejects(service.registerAccount('https://hub.example', 'test-owner', 'test-password'), /账号名不可用/);
+});
 test('App and sibling Hub v2 contracts have identical SHA-256', {
   skip: !process.env.AHASTUDIO_HUB_WORKTREE && !existsSync(hubSchema),
 }, async () => {

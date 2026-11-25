@@ -175,6 +175,9 @@ export interface VibeMeetApi {
     finishTranscript(id: string): Promise<void>;
     getState(): Promise<CollaborationSettingsView>;
     signIn(payload: { hubUrl: string; login: string; password: string }): Promise<CollaborationSettingsView>;
+    registerAccount(payload: { hubUrl: string; login: string; password: string }): Promise<{
+      view?: CollaborationSettingsView; recoveryCode: string; connectionError?: string;
+    }>;
     disconnect(): Promise<CollaborationSettingsView>;
     configureDevice(payload: { acceptingTasks: boolean; maxConcurrency: number }): Promise<CollaborationSettingsView>;
     authorizeProject(payload: { projectId: string; allowRemotePush: boolean; allowOriginApproval?: boolean }): Promise<CollaborationSettingsView>;

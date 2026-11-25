@@ -18,7 +18,11 @@ const authorizationInput = z.object({
   projectId: projectIdInput, allowRemotePush: z.boolean().optional(), allowOriginApproval: z.boolean().optional(),
 }).strict();
 
-export function registerCollaborationIpc(service: CollaborationService, remoteWorkers: () => RemoteWorkerService | undefined): void {
+export function registerCollaborationIpc(
+  service: CollaborationService,
+  remoteWorkers: () => RemoteWorkerService | undefined,
+  mainWindowId: () => number | null,
+): void {
   const paneId = z.string().min(1).max(160);
   const transcriptSenders = new Set<number>();
   ipcMain.handle('collaboration:get-pane-control', (_event, value: unknown) =>
@@ -62,6 +66,18 @@ export function registerCollaborationIpc(service: CollaborationService, remoteWo
     const status = await service.signIn(input.hubUrl, input.login, input.password);
     if (status.account) updateSettings({ collaboration: { ...status.account, enabled: true } });
     return view();
+  });
+  const authorizeRegistration = mainWindowSenderPolicy(mainWindowId);
+  ipcMain.handle('collaboration:register-account', async (event, value: unknown) => {
+    if (!authorizeRegistration(event)) throw new Error('请在主窗口注册协作账号。');
+    const input = signInInput.parse(value);
+    const { status, recoveryCode, connectionError } = await service.registerAccount(input.hubUrl, input.login, input.password);
+    try {
+      if (status?.account) updateSettings({ collaboration: { ...status.account, enabled: true } });
+      return { view: view(), recoveryCode, connectionError };
+    } catch {
+      return { recoveryCode, connectionError: '账号已创建，但客户端设置未保存。保存恢复码后，请重新登录。' };
+    }
   });
   ipcMain.handle('collaboration:disconnect', () => {
     service.disconnect();

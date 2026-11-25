@@ -7,6 +7,7 @@ export function CollaborationSettingsPanel() {
   const [view, setView] = useState<CollaborationSettingsView>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [recoveryCode, setRecoveryCode] = useState('');
   useEffect(() => {
     let current = true;
     const refresh = () => void api.getState().then(value => {
@@ -25,16 +26,25 @@ export function CollaborationSettingsPanel() {
     finally { setBusy(false); }
   }
 
-  function signIn(event: FormEvent<HTMLFormElement>) {
+  function authenticate(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const form = event.currentTarget;
     const data = new FormData(form);
     const password = String(data.get('password') ?? '');
     const passwordInput = form.elements.namedItem('password') as HTMLInputElement;
     passwordInput.value = '';
-    void run(() => api.signIn({
-      hubUrl: String(data.get('hubUrl') ?? ''), login: String(data.get('login') ?? ''), password,
-    }));
+    const input = { hubUrl: String(data.get('hubUrl') ?? ''), login: String(data.get('login') ?? ''), password };
+    const submitter = (event.nativeEvent as SubmitEvent).submitter;
+    if (submitter?.getAttribute('value') !== 'register') {
+      void run(() => api.signIn(input));
+      return;
+    }
+    void run(async () => {
+      const result = await api.registerAccount(input);
+      setRecoveryCode(result.recoveryCode);
+      setError(result.connectionError ?? '');
+      return result.view ?? view!;
+    });
   }
 
   function configure(event: FormEvent<HTMLFormElement>) {
@@ -72,14 +82,21 @@ export function CollaborationSettingsPanel() {
           </div>
           {view.status.deviceId && <button className="settings-button" type="button" disabled={busy} onClick={() => void run(() => api.disconnect())}>断开连接</button>}
         </div>
-        {(!view.status.deviceId || view.status.loginRequired) && <form onSubmit={signIn}>
+        {(!view.status.deviceId || view.status.loginRequired) && !recoveryCode && <form onSubmit={authenticate}>
           <fieldset disabled={busy} className="collaboration-form">
             <label>Hub 地址<input name="hubUrl" type="url" required defaultValue={view.configuredHubUrl} /></label>
             <label>账号<input name="login" autoComplete="username" required /></label>
             <label>密码<input name="password" type="password" autoComplete="current-password" required /></label>
             <button className="settings-button is-primary" type="submit">登录并连接</button>
+            <button className="settings-button" type="submit" value="register">注册并连接</button>
           </fieldset>
         </form>}
+        {recoveryCode && <div className="collaboration-form">
+          <h3>请保存账号恢复码</h3>
+          <p>恢复码仅在本次注册后显示。请复制到密码管理器或受保护的备份中。</p>
+          <input aria-label="账号恢复码" value={recoveryCode} readOnly />
+          <button className="settings-button" type="button" onClick={() => setRecoveryCode('')}>已保存，关闭</button>
+        </div>}
       </section>
       {view.status.deviceId && !view.status.loginRequired && <>
         {view.publicationFailures.length > 0 && <section className="settings-card">

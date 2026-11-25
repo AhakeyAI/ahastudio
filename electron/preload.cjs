@@ -83,6 +83,7 @@ const api = {
     finishTranscript: (id) => ipcRenderer.invoke('collaboration:finish-transcript', id),
     getState: () => ipcRenderer.invoke('collaboration:get-state'),
     signIn: (payload) => ipcRenderer.invoke('collaboration:sign-in', payload),
+    registerAccount: (payload) => ipcRenderer.invoke('collaboration:register-account', payload),
     disconnect: () => ipcRenderer.invoke('collaboration:disconnect'),
     configureDevice: (payload) => ipcRenderer.invoke('collaboration:configure-device', payload),
     authorizeProject: (payload) => ipcRenderer.invoke('collaboration:authorize-project', payload),
