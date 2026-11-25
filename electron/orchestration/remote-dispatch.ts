@@ -11,7 +11,7 @@ import type { DispatchProposalManager } from './dispatch-proposals.js';
 import { remoteAgentHandle, type RemoteAgentSelection, type RemoteTarget } from './dispatch-location-types.js';
 import { ACTIVE_DISPATCH_STATUSES } from './orchestration-lifecycle-graph.js';
 import type { OrchestrationStore } from './orchestration-store.js';
-import { fetchResult, type RemoteSnapshot } from './remote-result-git.js';
+import { fetchResult, RemoteResultFetchError, type RemoteSnapshot } from './remote-result-git.js';
 import { inspectWorkerDiff } from './worker-git-integration.js';
 import { prepareWorkerWorktreePlacement, removeOwnedWorkerWorktree } from './worker-worktree-placement.js';
 import {
@@ -75,6 +75,8 @@ export interface RemoteDispatchOptions {
   confirmUpstreamBase?(baseCommit: string): Promise<boolean>;
   getRepositoryPath?(): string | undefined;
 }
+
+const PULL_RETRY_DELAYS_MS = [10_000, 30_000, 120_000, 300_000] as const;
 
 function rejected(message: string): OrchestrationError {
   return new OrchestrationError('operation_rejected', message);
@@ -147,6 +149,8 @@ export class RemoteDispatchService {
   private readonly sends = new Map<string, Promise<OrchestrationDispatchRecord>>();
   private readonly pulls = new Set<string>();
   private readonly releases = new Set<string>();
+  private pullRetryTimer?: ReturnType<typeof setTimeout>;
+  private nextPullRetryAt = Infinity;
   private disposed = false;
   private readonly unsubscribe: () => void;
 
@@ -163,7 +167,21 @@ export class RemoteDispatchService {
 
   dispose(): void {
     this.disposed = true;
+    clearTimeout(this.pullRetryTimer);
     this.unsubscribe();
+  }
+
+  async retryResultPull(proxy: OrchestrationDispatchRecord): Promise<void> {
+    const { collaboration } = this.options;
+    const row = collaboration.getSnapshot()?.entities.task.find(task => task.id === proxy.hubTaskId);
+    const latest = (row?.snapshots as RemoteSnapshot[] | undefined)?.at(-1);
+    const failure = proxy.remotePullFailure;
+    if (!collaboration.getStatus().connected || proxy.remoteState !== 'awaiting_pull' || !row || !latest ||
+        !failure?.retryable || failure.attemptId !== row.attemptId || failure.snapshotOid !== latest.snapshotOid ||
+        !this.currentResult(proxy, row, latest)) throw rejected('当前成果无法重试拉取，请刷新任务状态。');
+    if (this.pulls.has(proxy.id)) throw rejected('正在拉取远端成果，请稍候。');
+    const error = await this.performResultPull(proxy, row, latest, failure.failures);
+    if (error) throw rejected(error);
   }
 
   async release(proxy: OrchestrationDispatchRecord): Promise<{
@@ -469,6 +487,9 @@ export class RemoteDispatchService {
 
   private synchronize(): void {
     if (this.disposed) return;
+    clearTimeout(this.pullRetryTimer);
+    this.pullRetryTimer = undefined;
+    this.nextPullRetryAt = Infinity;
     const { collaboration } = this.options;
     const status = collaboration.getStatus();
     const account = accountScope(status);
@@ -496,6 +517,10 @@ export class RemoteDispatchService {
       }
     }
     this.emit('dispatch:remote-approvals');
+    if (Number.isFinite(this.nextPullRetryAt)) {
+      this.pullRetryTimer = setTimeout(() => this.synchronize(), Math.max(0, this.nextPullRetryAt - Date.now()));
+      this.pullRetryTimer.unref?.();
+    }
   }
 
   private fail(proxy: OrchestrationDispatchRecord, code: string, message: string): void {
@@ -528,7 +553,7 @@ export class RemoteDispatchService {
         typeof row.dispatchInputPrompt === 'string' ? row.dispatchInputPrompt : undefined,
       ...(ACTIVE_DISPATCH_STATUSES.has(proxy.status) ? { status: offered ? 'pending' as const : 'dispatched' as const } : {}),
       remoteDeliveryError: deliveryError,
-      ...(remoteState !== 'awaiting_pull' ? { remoteResultError: undefined } : {}),
+      ...(remoteState !== 'awaiting_pull' ? { remoteResultError: undefined, remotePullFailure: undefined } : {}),
       ...(Array.isArray(row.residualBranches) ? { remoteResidualBranches: row.residualBranches as string[] } : {}),
       ...(typeof row.remoteDispatchId === 'string' ? { remoteDispatchId: row.remoteDispatchId } : {}),
     });
@@ -543,17 +568,37 @@ export class RemoteDispatchService {
       this.store.flushRemoteDispatch();
       this.emit('dispatch:remote-released', proxy.runId);
     } else if (changed) this.emit('dispatch:remote-sync', proxy.runId);
-    if (remoteState === 'awaiting_pull' && latest && !this.pulls.has(proxy.id) && !this.releases.has(proxy.id) &&
-        (row.revision > (proxy.remoteRevision ?? 0) || !proxy.remoteResultError)) {
-      this.pulls.add(proxy.id);
-      void this.pull(proxy, row, latest).catch(error => {
-        if (this.currentResult(proxy, row, latest)) {
-          this.store.updateRemoteDispatch(proxy.id, {
-            remoteResultError: error instanceof Error ? error.message : '远端成果无法核对。',
-          });
-          this.emit('dispatch:remote-pull-error', proxy.runId);
-        }
-      }).finally(() => { this.pulls.delete(proxy.id); this.synchronize(); });
+    if (remoteState !== 'awaiting_pull' || !latest || this.pulls.has(proxy.id) || !this.currentResult(proxy, row, latest)) return;
+    const failure = proxy.remotePullFailure;
+    const sameSnapshot = failure && failure.attemptId === row.attemptId && failure.snapshotOid === latest.snapshotOid;
+    if (!sameSnapshot || (failure.nextAt !== undefined && failure.nextAt <= Date.now())) {
+      void this.performResultPull(proxy, row, latest, sameSnapshot ? failure.failures : 0);
+    } else if (failure.nextAt !== undefined) {
+      this.nextPullRetryAt = Math.min(this.nextPullRetryAt, failure.nextAt);
+    }
+  }
+
+  private async performResultPull(proxy: OrchestrationDispatchRecord, row: HubEntity, latest: RemoteSnapshot, priorFailures: number): Promise<string | undefined> {
+    this.pulls.add(proxy.id);
+    try {
+      await this.pull(proxy, row, latest);
+    } catch (error) {
+      if (!this.currentResult(proxy, row, latest)) return;
+      const message = error instanceof Error ? error.message : '远端成果无法核对。';
+      const retryable = error instanceof RemoteResultFetchError;
+      const delay = retryable ? PULL_RETRY_DELAYS_MS[priorFailures] : undefined;
+      this.store.updateRemoteDispatch(proxy.id, {
+        remoteResultError: message,
+        remotePullFailure: {
+          attemptId: String(row.attemptId), snapshotOid: latest.snapshotOid, failures: priorFailures + 1, retryable,
+          nextAt: delay === undefined ? undefined : Date.now() + delay,
+        },
+      });
+      this.emit('dispatch:remote-pull-error', proxy.runId);
+      return message;
+    } finally {
+      this.pulls.delete(proxy.id);
+      this.synchronize();
     }
   }
 
@@ -561,7 +606,7 @@ export class RemoteDispatchService {
     const { collaboration } = this.options;
     if (this.disposed || accountScope(collaboration.getStatus()) !== proxy.remoteAccount || this.releases.has(proxy.id)) return false;
     const task = collaboration.getSnapshot()?.entities.task.find(item => item.id === row.id);
-    return task?.status === 'snapshot-ready' && task.attemptId === row.attemptId && !task.releaseRequested &&
+    return task?.status === 'snapshot-ready' && task.attemptId === row.attemptId && !task.releaseRequested && !task.stopRequested &&
       (task.snapshots as RemoteSnapshot[] | undefined)?.at(-1)?.snapshotOid === result.snapshotOid;
   }
 
@@ -571,7 +616,7 @@ export class RemoteDispatchService {
     const project = this.options.collaboration.getSnapshot()?.entities.project.find(p => p.id === row.projectId);
     if (!root || !project) throw rejected('找不到原派发的本机仓库或共享项目。');
     const mount = await inspectProjectMount(project, root);
-    await fetchResult(mount.path, proxy.requestId!, result);
+    await fetchResult(mount.path, proxy.requestId!, result, text => this.store.redactDispatchCredentials(text));
     if (!this.currentResult(proxy, row, result)) return;
     const key = createHash('sha256').update(proxy.id + ':' + result.snapshotOid).digest('hex').slice(0, 24);
     const branch = 'aha/worker/remote-mirror-' + key;
@@ -585,7 +630,7 @@ export class RemoteDispatchService {
       if (!this.currentResult(proxy, row, result)) return;
       const current = this.store.getDispatchContext(proxy.id)!;
       this.store.updateRemoteDispatch(proxy.id, {
-        remoteState: 'delivered', remoteSnapshotOid: result.snapshotOid, remoteResultError: undefined,
+        remoteState: 'delivered', remoteSnapshotOid: result.snapshotOid, remoteResultError: undefined, remotePullFailure: undefined,
         remoteMirrors: [...(current.remoteMirrors ?? []), { path, branch, oid: result.snapshotOid }],
         worktreePath: path, branch, baseCommit: result.baseCommit, repoRootPath: mount.path,
         ownsWorktree: placement.ownsWorktree, ownsBranch: placement.ownsBranch,

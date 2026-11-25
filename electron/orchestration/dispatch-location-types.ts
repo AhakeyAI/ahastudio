@@ -61,6 +61,13 @@ export interface OrchestrationDispatchLocationFields {
   remoteInputPrompt?: string;
   remoteSnapshotOid?: string;
   remoteResultError?: string;
+  remotePullFailure?: {
+    attemptId: string;
+    snapshotOid: string;
+    failures: number;
+    retryable: boolean;
+    nextAt?: number;
+  };
   remoteDeliveryError?: string;
   remoteResidualBranches?: string[];
   remoteMirrors?: { path: string; branch: string; oid: string }[];

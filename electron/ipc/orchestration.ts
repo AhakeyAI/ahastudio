@@ -804,6 +804,16 @@ export function registerOrchestrationIpc(ctx: IpcContext): { dispose: () => void
     handler: (payload) => act(() => requireService().workerStop(payload)),
   });
 
+  handleSecure('orchestration:retry-remote-result', {
+    schema: z.string().min(1).max(160),
+    authorize,
+    authorizeError,
+    handler: (dispatchId) => act(async () => {
+      await requireService().retryRemoteResult(dispatchId);
+      return {};
+    }),
+  });
+
   handleSecure('orchestration:worker-abandon', {
     schema: workerAbandonSchema,
     authorize,

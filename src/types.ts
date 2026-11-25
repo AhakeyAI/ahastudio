@@ -1423,6 +1423,7 @@ export interface OrchestrationApi {
       removedWorktree: boolean;
     }>
   >;
+  retryRemoteResult?: (dispatchId: string) => Promise<OrchestrationResult<Record<never, never>>>;
   workerStop?: (opts: {
     dispatchId?: string;
     worker?: string;

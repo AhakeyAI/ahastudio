@@ -6702,6 +6702,14 @@ export class OrchestrationService {
       Promise.resolve([]);
   }
 
+  async retryRemoteResult(dispatchId: string): Promise<void> {
+    const dispatch = this.store.getDispatchContext(dispatchId);
+    if (!dispatch || dispatch.executionLocation !== 'remote') {
+      throw new OrchestrationError('dispatch_not_found', '找不到该远端任务。');
+    }
+    await this.requireRemoteDispatch().retryResultPull(dispatch);
+  }
+
   dispatchRemote(taskId: string, target: RemoteTarget, approvalRef: string): Promise<OrchestrationDispatchRecord> {
     return this.requireRemoteDispatch().dispatchRemote(taskId, target, approvalRef);
   }

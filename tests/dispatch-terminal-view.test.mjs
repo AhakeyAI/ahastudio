@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
 import { TerminalClient } from '../dist-electron/terminal-daemon/client.js';
@@ -51,7 +52,10 @@ test('real dispatch terminal replay, resume, takeover, rework and 10 independent
   environment.AHA_TEST_TERMINAL_VIEW = '1';
   await Promise.all([mkdir(aPath), mkdir(bPath), mkdir(proof)]);
   const hub = await startHub(t);
-  a = await startDevice(t, aPath, environment);
+  const aGitConfig = join(root, 'git-config-a');
+  const originalGitConfig = await readFile(environment.GIT_CONFIG_GLOBAL, 'utf8');
+  await writeFile(aGitConfig, originalGitConfig);
+  a = await startDevice(t, aPath, { ...environment, GIT_CONFIG_GLOBAL: aGitConfig });
   b = await startDevice(t, bPath, environment);
   await Promise.all([a.call('connect', hub.account, hub.token), b.call('connect', hub.account, hub.token)]);
   const [, bStatus] = await Promise.all([connected(a), connected(b)]);
@@ -134,9 +138,22 @@ test('real dispatch terminal replay, resume, takeover, rework and 10 independent
   await b.call('setTakeover', pane, false);
   assert.equal((await page(initialViewer, value => value.takenOver === false)).state, 'streaming');
 
+  const fakeToken = 'ghp_FixtureCredentialShouldNeverReachA';
+  const brokenGitConfig = '[url "' + pathToFileURL(join(root, fakeToken)).href + '"]\n\tinsteadOf = ' + origin + '\n';
+  const waitForPullFailure = () => until(() => a.call('store.getDispatchContext', first.proxy.id), row => row.remotePullFailure);
+  await writeFile(aGitConfig, brokenGitConfig);
   assert.equal((await b.call('reportFromWorker', pane, 1)).ok, true);
   await taskFor(a, first.binding.id, row => row.status === 'snapshot-ready');
-  await until(() => a.call('store.getDispatchContext', first.proxy.id), row => row.remoteState === 'delivered');
+  const autoFailure = await waitForPullFailure();
+  assert.equal(autoFailure.remotePullFailure.retryable, true);
+  assert.match(autoFailure.remoteResultError, /<redacted>/);
+  assert.ok(!autoFailure.remoteResultError.includes(fakeToken));
+  await writeFile(aGitConfig, originalGitConfig);
+  await delay(Math.max(0, autoFailure.remotePullFailure.nextAt - Date.now()));
+  await until(() => a.call('store.getDispatchContext', first.proxy.id), row => {
+    if (row.remotePullFailure?.failures > 1) assert.fail(row.remoteResultError);
+    return row.remoteState === 'delivered';
+  });
   await a.call('orchestration.messageWorkerByRole', 'coordinator', {
     role: first.proxy.id, message: 'Fixture rework on the retained terminal',
   });
@@ -176,6 +193,32 @@ test('real dispatch terminal replay, resume, takeover, rework and 10 independent
   assert.ok(transportFrames.includes('Initial <redacted>'));
   assert.ok(transportFrames.includes(outputMarker(1)));
   assert.ok(!transportFrames.includes(initialCredential) && !transportFrames.includes(laterCredential));
+
+  const createCount = await a.call('posts', 'dispatch.create');
+  await writeFile(aGitConfig, brokenGitConfig);
+  assert.equal((await b.call('reportFromWorker', pane, 2)).ok, true);
+  const manualFailure = await waitForPullFailure();
+  assert.equal(manualFailure.remotePullFailure.retryable, true);
+  await writeFile(aGitConfig, originalGitConfig);
+  await a.call('orchestration.retryRemoteResult', first.proxy.id);
+  await until(() => a.call('store.getDispatchContext', first.proxy.id), row => row.remoteState === 'delivered');
+  assert.equal(await a.call('posts', 'dispatch.create'), createCount);
+  const launchLog = await readFile(join(proof, pane.slice('local-'.length) + '.launch'), 'utf8');
+  assert.equal(launchLog.trim(), 'started');
+
+  await b.call('send', 'task.event', {
+    ...first.identity, status: 'snapshot-ready', baseCommit: reworked.baseCommit,
+    snapshotOid: 'a'.repeat(40), branch: 'aha/remote/' + reworked.requestId + '/bbbbbbbbbbbb',
+  });
+  const rejection = await waitForPullFailure();
+  assert.equal(rejection.remotePullFailure.retryable, false);
+  assert.equal(rejection.remotePullFailure.nextAt, undefined);
+  assert.match(rejection.remoteResultError, /成果分支与派发和 snapshotOid 不符/);
+  await assert.rejects(a.call('orchestration.retryRemoteResult', first.proxy.id), /无法重试拉取/);
+  const control = await b.call('setTakeover', pane, false);
+  await taskFor(a, first.binding.id, row => row.controlEpoch === control.epoch);
+  const rejectedAfterRevision = await a.call('store.getDispatchContext', first.proxy.id);
+  assert.equal(rejectedAfterRevision.remotePullFailure.failures, 1);
 
   const expectClosed = async (proxy, viewer, code) => {
     const expected = { state: 'closed', code };

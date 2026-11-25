@@ -220,6 +220,7 @@ const api = {
     workerKeepOpen: (opts) => ipcRenderer.invoke('orchestration:worker-keep-open', opts),
     workerRelease: (opts) => ipcRenderer.invoke('orchestration:worker-release', opts),
     workerStop: (opts) => ipcRenderer.invoke('orchestration:worker-stop', opts),
+    retryRemoteResult: (dispatchId) => ipcRenderer.invoke('orchestration:retry-remote-result', dispatchId),
     workerAbandon: (opts) => ipcRenderer.invoke('orchestration:worker-abandon', opts),
     workerDiff: (opts) => ipcRenderer.invoke('orchestration:worker-diff', opts),
     workerIntegrate: (opts) => ipcRenderer.invoke('orchestration:worker-integrate', opts),

@@ -636,6 +636,18 @@ export function OrchestrationBoardPanel({
     }
   };
 
+  const handleRetryRemoteResult = async (member: BoardMemberCard) => {
+    const api = window.vibeMeet.orchestration?.retryRemoteResult;
+    if (!api) return;
+    setBusyId(`pull:${member.dispatchId}`);
+    try {
+      const res = await api(member.dispatchId);
+      onNotify?.(res.ok ? '已重试拉取远端成果。' : res.error);
+    } finally {
+      setBusyId(null);
+    }
+  };
+
   const handleKeepOpen = async (member: BoardMemberCard) => {
     const api = window.vibeMeet.orchestration?.workerKeepOpen;
     if (!api) return;
@@ -1843,7 +1855,7 @@ export function OrchestrationBoardPanel({
                         </p>
                       )}
                       {member.latestPostPreview && (
-                        <p className="obp-member-preview">{member.latestPostPreview}</p>
+                        <p className="obp-member-preview" title={member.latestPostPreview}>{member.latestPostPreview}</p>
                       )}
                     </button>
                     {!member.released && (
@@ -1879,8 +1891,15 @@ export function OrchestrationBoardPanel({
                         )}
                       </div>
                     )}
-                    {(member.remoteTerminalAvailable || member.canTriggerReview || member.canIntegrate) && (
+                    {(member.remoteTerminalAvailable || member.canRetryRemoteResult || member.canTriggerReview || member.canIntegrate) && (
                       <div className="obp-member-workflow-bar">
+                        {member.canRetryRemoteResult && (
+                          <button type="button" className="wrp-btn obp-btn-sm"
+                            disabled={busyId === `pull:${member.dispatchId}`}
+                            onClick={() => void handleRetryRemoteResult(member)}>
+                            重试拉取成果
+                          </button>
+                        )}
                         {member.remoteTerminalAvailable && (
                           <button type="button" className="wrp-btn obp-btn-sm"
                             onClick={() => setTerminalViewer({ dispatchId: member.dispatchId, label: member.label })}>
