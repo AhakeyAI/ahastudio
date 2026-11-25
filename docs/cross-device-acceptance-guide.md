@@ -1,18 +1,20 @@
 # 单账号多设备协作 Windows 验收指南
 
-本指南供 Hub 维护者和双机验收人员使用。6a 交付本地候选包和验收材料。现场部署、GitHub 仓库准备和双机操作由验收人员执行。命令中的地址、登录项和文件路径以现场配置为准。
+本指南供 Hub 维护者和双机验收人员使用，记录 6b 冒烟修复后的 `crossdevice.2` 候选包和验收步骤。现场部署、GitHub 仓库准备和双机操作由验收人员执行。命令中的地址、登录项和文件路径以现场配置为准。
 
 ## 0. 核对交付文件
 
 | 文件 | 路径 | 大小（字节） | SHA-256 | 源码提交 |
 | --- | --- | ---: | --- | --- |
-| Windows x64 NSIS 安装包 | `C:/aha/ahastation-local-cli.aha-worktrees/cross-device/release/crossdevice.1/windows/AhaStation Local CLI Setup 0.1.0-crossdevice.1.exe` | 192972627 | `327c6a8895b03e3a3bf7331984c8b769a19e98a5c4777d9b91b562d041fbbde0` | `d32383e6a3cec3b824537ae62e8656a5f27bb48b` |
-| Hub 源码部署包 | `C:/aha/ahastation-local-cli.aha-worktrees/cross-device/release/crossdevice.1/hub/ahastation-hub-source.zip` | 170122 | `2e95351290f1d4dec35c162f860da4b90d89eb1fd072400d532fe93cd128b308` | `05c1010c328ff58d67b0f0e26f3dbc2d0f8c349a` |
+| Windows x64 NSIS 安装包 | `C:/aha/ahastation-local-cli.aha-worktrees/cross-device/release/crossdevice.2/windows/AhaStation Local CLI Setup 0.1.0-crossdevice.2.exe` | 192893291 | `e5aea17421e579c3a4246833271753e7f4aedb17115c1539cc92f504101d8e49` | `f206f3e214bca259ddee8d7bd280f60f28af34a2` |
+| Windows 安装包 blockmap | `C:/aha/ahastation-local-cli.aha-worktrees/cross-device/release/crossdevice.2/windows/AhaStation Local CLI Setup 0.1.0-crossdevice.2.exe.blockmap` | 203658 | `117591d1c59c2e2213b6b5d5977de0640d9e94b087b703e7b0baccc26d3e74f7` | `f206f3e214bca259ddee8d7bd280f60f28af34a2` |
+| Hub 源码部署包 | `C:/aha/ahastation-local-cli.aha-worktrees/cross-device/release/crossdevice.2/hub/ahastation-hub-source.zip` | 170398 | `2cdb1daddf6aabce674435bd1cf5b878ad370588125f47c50080da45014fafc0` | `6d1e6f4dbc8d5211402f278cba46fb1218870399` |
 
-- App 版本为 `0.1.0-crossdevice.1`，Windows Authenticode 状态为 `NotSigned`。安装包沿用当前 App 安装标识。A、B 各自保管本机凭据。
-- Hub ZIP 根目录的 `SOURCE-MANIFEST.json` 记录 `version=0.19.0-connection-test.20261102.2`、`gitHead=05c1010c328ff58d67b0f0e26f3dbc2d0f8c349a` 和 `sourceDigest=1bfdc58c955bcfc0d837da2c55322bdde33396f45626ff60f608690d38f20951`。以这些字段及 ZIP 哈希关联安装包和云端版本。
-- App 与 Hub 的 `v2.schema.json` SHA-256 均为 `465dcb47a5884041cf8c3c347a6e8c51080773dab1618fa0f461b6045b2a3cf1`。
-- 用 PowerShell `Get-FileHash -Algorithm SHA256 -LiteralPath '实际路径'` 分别核对两份交付文件。
+- App 版本为 `0.1.0-crossdevice.2`，Windows Authenticode 状态为 `NotSigned`。安装包沿用当前 App 安装标识。A、B 各自保管本机凭据。
+- Hub ZIP 根目录的 `SOURCE-MANIFEST.json` 记录 `version=0.19.0-connection-test.20261102.2`、`gitHead=6d1e6f4dbc8d5211402f278cba46fb1218870399` 和 `sourceDigest=f964d65902162148240e4bfbb521f2e1ae9ac10e3088620a9543e73ae663736b`。部署后用 `/v2/version` 核对该源码版本。
+- App 与 Hub 的 `v2.schema.json` SHA-256 均为 `b3ab8cc42dbc95fdfb6785f96818c1ac63e2101a6d608cd3c7ac425e57c30876`。两台电脑使用表中同一安装包，并连接表中源码包部署的 Hub。
+- 已部署上一候选 Hub 的测试环境可使用现有 schema 2 数据库和原 `HUB_SECRET` 更新程序。本轮只扩展派发任务实体字段，无需数据库结构迁移。
+- 用 PowerShell `Get-FileHash -Algorithm SHA256 -LiteralPath '实际路径'` 分别核对表中产物。
 
 ## 1. Hub 首次部署
 
@@ -91,12 +93,18 @@ $registration.ok
 
 ## 2. 两台 Windows 安装、登录与授权
 
-1. 在 GitHub 创建专用私有空仓库，向 A、B 的 Git 身份授权。A、B 分别克隆。A 创建最小 `README.md` 提交并推送默认分支，B 拉取。核对两端 `origin`、`git rev-parse HEAD` 一致。准备两个不同的 Agent 用于异构评审。
+1. A、B 都安装 Node.js，在各自的 PowerShell 运行 `npm.cmd install -g @openai/codex`，用 `where.exe codex` 和 `codex --version` 确认 npm 版 Codex CLI 可用。桌面版自带的 Codex CLI 通常不在 Windows 的 PATH 上，AhaStation 需要能从 PATH 找到 npm 版命令。首次使用时在各设备完成 Codex 登录。在 GitHub 创建专用私有空仓库，向 A、B 的 Git 身份授权。A、B 分别克隆。A 创建最小 `README.md` 提交并推送默认分支，B 拉取。核对两端 `origin`、`git rev-parse HEAD` 一致。准备两个不同的 Agent 用于异构评审。
 2. 两台安装同一个未签名的 Windows x64 候选包。先核对第 0 节的 SHA-256，再运行安装包。若 Windows SmartScreen 拦截，点击「更多信息 → 仍要运行」。安装后进入「设置 → 跨设备协作」，输入同一个 Hub HTTPS 地址和同一个正式账号，点击「登录并连接」。确认都显示「Hub 已连接」，设备 ID 不同。 [Microsoft SmartScreen 说明](https://learn.microsoft.com/windows/apps/package-and-deploy/smartscreen-reputation)
 3. A 打开仓库，从协作板选择远端派发并按提示创建共享项目。B 在「设置 → 跨设备协作」中选择该项目和 B 的本机克隆根目录。代码任务勾选「允许把成果推送到 `aha/remote/` 分支」。只有在要验收 A 侧工具审批时开启「允许发起设备审批」。
 4. B 开启接单、保存并发设置，确认所选 Agent 可用。A 选「B · Agent」和项目，经确认提案后派发。收集证据时遮盖敏感内容。
 
-## 3. 用防火墙断开并恢复 B 到 Hub
+## 3. 模拟 B 断线并恢复
+
+### 方式一：关闭 B 的网络
+
+在 B 关闭 Wi-Fi，同时拔掉仍在使用的网线，确认 A 保持在线。A 显示「待同步」或终端重新连接提示后开始计时。恢复时重新打开 Wi-Fi 或接回网线，确认 B 显示「Hub 已连接」，再核对 A 上原任务是否补齐状态和输出。该方法同时断开 B 到 GitHub 的连接。若远程桌面依赖 B 的同一网络，需要在 B 旁能恢复网络。
+
+### 方式二：使用防火墙只阻断 B 到 Hub
 
 先在 B 打开候选 App，再以管理员身份打开 PowerShell。规则限定候选 App 的实际 EXE 路径、Hub 地址解析出的 IPv4/IPv6 和 HTTPS 端口。共享 IP 可能同时服务多个域名；此规则只影响该程序到这些 IP 和端口的出站连接。使用出站代理或 DNS 动态切换时，先核对实际 Hub 连接目标。本组测试期间保持 A 在线。[Windows 防火墙规则参数](https://learn.microsoft.com/powershell/module/netsecurity/new-netfirewallrule) · [规则删除参数](https://learn.microsoft.com/powershell/module/netsecurity/remove-netfirewallrule)
 
@@ -122,6 +130,14 @@ $params = @{
 }
 New-NetFirewallRule @params -ErrorAction Stop
 Get-NetFirewallRule -Name $ruleName | Get-NetFirewallAddressFilter
+```
+
+如果已建立的 WSS 长连接仍在传数据，保留阻断规则，在 B 本机管理员 PowerShell 查询网卡并重启正在使用的网卡。网卡重启期间，远程桌面可能断开。
+
+```powershell
+Get-NetAdapter -Physical | Select-Object Name, Status, InterfaceDescription
+$adapterName = Read-Host '输入 B 当前联网网卡的准确 Name'
+Restart-NetAdapter -Name $adapterName -Confirm
 ```
 
 A 出现「待同步」或终端重新连接提示后，再开始计算断线时长。验证完毕即在 B 删除规则，观察恢复。
