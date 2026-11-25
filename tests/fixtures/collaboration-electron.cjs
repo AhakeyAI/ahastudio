@@ -2,6 +2,7 @@ const { app } = require('electron');
 const { createInterface } = require('node:readline');
 const { createConnection } = require('node:net');
 const { createServer } = require('node:http');
+const { spawn } = require('node:child_process');
 const { once } = require('node:events');
 const { setTimeout: delay } = require('node:timers/promises');
 const { appendFile, mkdir, stat, writeFile } = require('node:fs/promises');
@@ -17,6 +18,8 @@ async function main() {
   const { OrchestrationService } = await import('../../dist-electron/orchestration/orchestration-service.js');
   const { OrchestrationStore } = await import('../../dist-electron/orchestration/orchestration-store.js');
   const { AgentStatusStore } = await import('../../dist-electron/agent/agent-status-store.js');
+  const { AgentHookServer } = await import('../../dist-electron/agent/agent-hook-server.js');
+  const { dispatchOrchestrationHttpAction } = await import('../../dist-electron/orchestration/orchestration-http-router.js');
   const { RemoteWorkerService } = await import('../../dist-electron/orchestration/remote-worker.js');
   const { DaemonTerminalSessions, toDaemonUuid } = await import('../../dist-electron/daemon-terminal-sessions.js');
   const { ensureTerminalDaemon } = await import('../../dist-electron/terminal-daemon/launcher.js');
@@ -37,6 +40,8 @@ async function main() {
   let orchestration;
   let store;
   let agentStatusStore;
+  let hookServer;
+  let orchestrationCwd;
   let workers;
   let daemon;
   let daemonDir;
@@ -161,6 +166,7 @@ async function main() {
       else if (method === 'reportFromWorker') value = await daemon.input(args[0], 'fixture-edit-and-report:' + args[1] + '\r');
       else if (method === 'startOrchestration') {
         const cwd = args[0];
+        orchestrationCwd = cwd;
         store = OrchestrationStore.forUserDataDir(() => app.getPath('userData'));
         agentStatusStore = new AgentStatusStore();
         orchestration = new OrchestrationService({
@@ -255,6 +261,31 @@ async function main() {
             await never();
           },
         });
+      } else if (method === 'startMcpCall') {
+        const [key, name, toolArgs] = args;
+        if (!hookServer) {
+          hookServer = new AgentHookServer(agentStatusStore);
+          hookServer.setOrchestrationHandler((action, payload, context) =>
+            dispatchOrchestrationHttpAction(orchestration, action, payload, context));
+          await hookServer.start();
+          live.add('fixture-coordinator');
+          agentStatusStore.registerPane('fixture-coordinator', { agentId: 'claude' });
+        }
+        const child = spawn(process.execPath, [join(__dirname, '../../dist-electron/orchestration/aha-mcp-server.cjs')], {
+          cwd: orchestrationCwd,
+          env: { ...process.env, ...hookServer.envForPane('fixture-coordinator'), ELECTRON_RUN_AS_NODE: '1' },
+          windowsHide: true,
+        });
+        const lines = createInterface({ input: child.stdout });
+        const job = Promise.race([
+          once(lines, 'line').then(([line]) => JSON.parse(line).result),
+          once(child, 'exit').then(([code]) => { throw new Error('Fixture MCP process exited: ' + code); }),
+        ]).finally(() => { lines.close(); child.kill(); });
+        void job.catch(() => {});
+        operations.set(key, job);
+        child.stdin.write(JSON.stringify({
+          jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: toolArgs },
+        }) + '\n');
       } else if (method === 'startOrchestrationCall') {
         const [key, operation, ...params] = args;
         const job = Promise.resolve().then(() => orchestration[operation](...params));
@@ -281,6 +312,7 @@ async function main() {
   }
   await workers?.close();
   orchestration?.dispose();
+  await hookServer?.stop();
   await service.close();
   workerApi.close();
   app.quit();

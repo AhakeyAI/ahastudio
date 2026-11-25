@@ -26,6 +26,8 @@ export interface RemoteAgentCandidate extends RemoteAgentSelection {
   projectId?: string;
   online: boolean;
   authorized: boolean;
+  acceptingTasks: boolean;
+  availableSlots: number;
   full: boolean;
   reason?: string;
 }
@@ -293,10 +295,12 @@ export class RemoteDispatchService {
       const authorized = binding?.state === 'ready';
       const online = status.connected && device.online === true && !device.revoked;
       const full = Number(device.activeTasks) >= Number(device.maxConcurrency);
+      const availableSlots = Math.max(0, Number(device.maxConcurrency) - Number(device.activeTasks));
+      const acceptingTasks = device.acceptingTasks === true;
       const agents = device.agents as { agentId: string; available: boolean; executionModes: string[] }[];
       return agents.filter(a => a.executionModes.includes('worker')).map(agent => ({
         deviceId: device.id, agentId: agent.agentId, deviceName: String(device.name ?? device.id),
-        handle: remoteAgentHandle(device.id, agent.agentId), projectId, online, authorized, full,
+        handle: remoteAgentHandle(device.id, agent.agentId), projectId, online, authorized, acceptingTasks, availableSlots, full,
         reason: !online ? '设备离线' : !device.acceptingTasks ? '设备已关闭接单' :
           !agent.available ? 'Agent 不可用' : !projectId ? '共享项目尚未建立' :
           !authorized ? 'B 未授权该项目' : binding?.allowRemotePush !== true ? 'B 未授权成果推送' :

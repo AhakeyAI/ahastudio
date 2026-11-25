@@ -138,7 +138,8 @@ function buildDelegateTaskTool(ctx) {
       availableCliIds.push(entry.cliId);
     }
   }
-  const agentEnum = ['auto', ...availableCliIds];
+  const remoteHandles = (ctx?.remoteAgents ?? []).filter((agent) => !agent.reason).map((agent) => agent.handle);
+  const agentEnum = ['auto', ...availableCliIds, ...remoteHandles];
 
   const descParts = [
     'Delegate a task to a Coding Agent worker in AhaStation (spawns or reuses a worker terminal with optional isolated Git worktree).',
@@ -241,7 +242,7 @@ function buildDelegateTaskTool(ctx) {
         agent: {
           type: 'string',
           enum: agentEnum,
-          description: 'Target Coding Agent CLI or "auto" to pick the best fit by taskKind.',
+          description: 'Target CLI or remote handle from list_coding_agents. "auto" selects locally only. Each remote dispatch needs separate user confirmation. Remote handles cannot be used for review or with terminal.',
         },
         taskKind: {
           type: 'string',
@@ -481,7 +482,7 @@ function buildToolsForContext(ctx) {
     {
       name: 'list_coding_agents',
       description:
-        'List Coding Agent CLIs available in AhaStation along with their specialties, default models, MCP readiness, and idle panes.',
+        'List local Coding Agent CLIs and remote Worker candidates for the current repository, including dispatch handles and availability.',
       inputSchema: {
         type: 'object',
         properties: {},
@@ -695,11 +696,8 @@ function buildToolsForContext(ctx) {
   ];
 }
 
-function formatAgentsText(agents) {
-  if (!Array.isArray(agents) || agents.length === 0) {
-    return 'No coding agents discovered.';
-  }
-  return agents
+function formatAgentsText(agents, remoteAgents) {
+  const local = (agents ?? [])
     .map((a) => {
       const status = a.available ? 'available' : !a.installed ? 'not-installed' : 'disabled';
       const idle =
@@ -709,8 +707,19 @@ function formatAgentsText(agents) {
       const model = a.defaultModel ? `, model=${a.defaultModel}` : '';
       const mcp = a.mcpReady ? `mcp=${a.mcpMode}` : 'mcp=fallback';
       return `- ${a.cliId} (${a.label}) [${status}; ${mcp}${model}${idle}]: ${a.specialty}`;
-    })
-    .join('\n');
+    });
+  const remote = (remoteAgents ?? []).map((agent) => {
+    const status = [
+      agent.online ? 'online' : 'offline',
+      agent.authorized ? 'project authorized' : 'project not authorized',
+      agent.acceptingTasks ? 'accepting tasks' : 'not accepting tasks',
+      `available slots=${agent.availableSlots}`,
+      agent.reason || 'available',
+    ];
+    return `- ${agent.deviceName} · ${agent.agentId} · ${agent.handle} [${status.join('; ')}]`;
+  });
+  if (remote.length) local.push('Remote Worker candidates:', ...remote);
+  return local.join('\n') || 'No coding agents discovered.';
 }
 
 function formatTeamStatusText(ctx, includeSettled) {
@@ -915,7 +924,7 @@ async function handleToolCall(name, rawArgs, activeRequests) {
     case 'list_coding_agents': {
       const res = await callAction('agents', {});
       if (!res.ok) return toolText(res.errorText, true);
-      return toolText(formatAgentsText(res.result && res.result.agents));
+      return toolText(formatAgentsText(res.result?.agents, res.result?.remoteAgents));
     }
     case 'delegate_task': {
       const role = nonEmptyStr(args.role);
@@ -1435,6 +1444,14 @@ function runMcpServer(options = {}) {
           writeResponse({ jsonrpc: '2.0', id, result: { tools: [] } }, framing);
           return;
         }
+        if (ctx.role !== 'worker') {
+          try {
+            const res = await postOrchestrationAction('agents', {}, activeRequests);
+            if (res.body?.ok) ctx.remoteAgents = res.body.result?.remoteAgents;
+          } catch {
+            // Local tools remain available if the remote roster cannot be read.
+          }
+        }
         writeResponse(
           { jsonrpc: '2.0', id, result: { tools: buildToolsForContext(ctx) } },
           framing
@@ -1561,5 +1578,6 @@ module.exports = {
   extractFramesFromBuffer,
   encodeFrame,
   buildToolsForContext,
+  formatAgentsText,
   resolveOrchestrationEndpoint,
 };

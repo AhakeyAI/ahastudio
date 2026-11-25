@@ -2,11 +2,28 @@ import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createRequire } from 'node:module';
 import test from 'node:test';
 import { fixtureAvailable, startDevice, startHub, until } from './fixtures/collaboration-harness.mjs';
 import { createDispatchRepositories, git } from './fixtures/collaboration-git.mjs';
 
 const connected = device => until(() => device.call('getStatus'), status => status.connected);
+const { buildToolsForContext, formatAgentsText } = createRequire(import.meta.url)('../dist-electron/orchestration/aha-mcp-server.cjs');
+
+test('MCP roster lists remote availability and exposes only selectable handles in its delegate enum', () => {
+  const ready = {
+    handle: 'remote-agent:device/claude', deviceName: 'Device B', agentId: 'claude',
+    authorized: true, acceptingTasks: true, availableSlots: 2, online: true,
+  };
+  const full = { ...ready, handle: 'remote-agent:full/codex', availableSlots: 0, reason: '设备已满额' };
+  const text = formatAgentsText([], [ready, full]);
+  assert.match(text, /Device B · claude · remote-agent:device\/claude/);
+  assert.match(text, /project authorized; accepting tasks; available slots=2/);
+  assert.match(text, /available slots=0; 设备已满额/);
+  const delegate = buildToolsForContext({ remoteAgents: [ready, full] }).find(tool => tool.name === 'delegate_task');
+  assert.deepEqual(delegate.inputSchema.properties.agent.enum, ['auto', ready.handle]);
+  assert.match(delegate.inputSchema.properties.agent.description, /separate user confirmation/);
+});
 
 test('A uses one approved request per dispatch across manual, delegated and scheduled remote entry points', {
   skip: !fixtureAvailable, timeout: 120_000,
@@ -25,7 +42,9 @@ test('A uses one approved request per dispatch across manual, delegated and sche
   await a.call('startOrchestration', aRepo);
   await b.call('configuration.configureDevice', true, 1);
   const to = 'remote-agent:' + bStatus.deviceId + '/claude';
-  const run = (await a.call('orchestration.runCreate', { objective: 'Remote dispatch fixture' })).run;
+  const run = (await a.call('orchestration.runCreate', {
+    objective: 'Remote dispatch fixture', from: 'fixture-coordinator', paneId: 'fixture-coordinator',
+  })).run;
   const makeTask = async spec => (await a.call('orchestration.taskCreate', {
     runId: run.id, spec, files: [join(aRepo, 'test.txt')],
   })).task;
@@ -108,6 +127,23 @@ test('A uses one approved request per dispatch across manual, delegated and sche
   assert.equal(delegated.fallbackFrom, null);
   assert.equal(delegated.ptyId, null);
   await settle(delegated.dispatch);
+  await a.call('startMcpCall', 'proxy-invalid', 'delegate_task', { agent: proxyHandle, task: 'Invalid MCP target' });
+  const invalid = await a.call('orchestrationResult', 'proxy-invalid');
+  assert.equal(invalid.isError, true);
+  assert.match(invalid.content[0].text, /远端代理句柄不能用于选人/);
+
+  await a.call('startMcpCall', 'mcp-delegate', 'delegate_task', {
+    agent: to, task: 'Delegate through MCP', confirmed: false,
+  });
+  const mcpProposal = (await selected())[0];
+  assert.equal(mcpProposal.targetDeviceId, bStatus.deviceId);
+  assert.equal((await b.call('getSnapshot')).entities.task.some(task => task.objective === 'Delegate through MCP'), false);
+  const mcpApproval = await approve();
+  const mcpResult = await a.call('orchestrationResult', 'mcp-delegate');
+  assert.match(mcpResult.content[0].text, /Worker started/);
+  assert.equal(await a.call('posts', 'dispatch.create'), mcpApproval.before + 1);
+  await settle((await a.call('store.listDispatches')).find(row => row.requestId === mcpApproval.saved.requestId));
+
   await assert.rejects(a.call('orchestration.delegateTask', { agent: to, task: 'Remote review', taskKind: 'review' }),
     /评审在本机执行/);
 
