@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -47,6 +47,48 @@ test('App and sibling Hub v2 contracts have identical SHA-256', {
   const hash = bytes => createHash('sha256').update(bytes).digest('hex');
   assert.equal(hash(await readFile(new URL('../electron/collaboration/v2.schema.json', import.meta.url))),
     hash(await readFile(hubSchema)));
+});
+
+test('an empty real Hub accepts registration and a second device with the same account without persisting account secrets', {
+  skip: !fixtureAvailable, timeout: 90_000,
+}, async t => {
+  const root = await mkdtemp(join(tmpdir(), 'aha-empty-hub-registration-'));
+  const devices = [];
+  t.after(async () => {
+    await Promise.allSettled(devices.map(device => device.close()));
+    await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  });
+  const hub = await startHub(t, { empty: true });
+  const url = hub.account.hubUrl;
+  const a = await startDevice(t, join(root, 'A'));
+  devices.push(a);
+  const b = await startDevice(t, join(root, 'B'));
+  devices.push(b);
+  const password = 'fixture-only-registration-password';
+  await assert.rejects(a.call('registerAccount', url, 'a', password), /账号须为/);
+  await assert.rejects(a.call('registerAccount', url, 'paired-device', 'short'), /密码须为/);
+  assert.equal(await a.call('posts', 'auth.register'), 0);
+
+  const signup = await a.call('registerAccount', url, 'paired-device', password);
+  assert.ok(signup.recoveryCode);
+  assert.equal(signup.connectionError, undefined);
+  const aStatus = await until(() => a.call('getStatus'), status => status.connected);
+  await assert.rejects(b.call('registerAccount', url, 'Paired-Device', password), /账号名不可用/);
+  assert.equal(await b.call('posts', 'auth.register'), 1);
+  await b.call('signIn', url, 'paired-device', password);
+  const bStatus = await until(() => b.call('getStatus'), status => status.connected);
+  assert.equal(aStatus.account.ownerId, bStatus.account.ownerId);
+  assert.ok(aStatus.deviceId && bStatus.deviceId);
+  assert.notEqual(aStatus.deviceId, bStatus.deviceId);
+  await Promise.all(devices.map(device => device.close()));
+
+  const secrets = [signup.recoveryCode, password].flatMap(secret =>
+    [Buffer.from(secret, 'utf8'), Buffer.from(secret, 'utf16le')]);
+  for (const entry of await readdir(root, { recursive: true, withFileTypes: true })) {
+    if (!entry.isFile()) continue;
+    const contents = await readFile(join(entry.parentPath, entry.name));
+    assert.equal(secrets.some(secret => contents.includes(secret)), false, entry.name + ' persisted an account secret');
+  }
 });
 
 test('registration recovery preserves the identity and replays the original command', {

@@ -81,6 +81,7 @@ async function main() {
       }
       const action = body?.action;
       if (action && url.endsWith('/commands')) posts.set(action, (posts.get(action) ?? 0) + 1);
+      if (url.endsWith('/v2/auth/register')) posts.set('auth.register', (posts.get('auth.register') ?? 0) + 1);
       if (action === 'dispatch.create' && url.endsWith('/commands')) dispatchPosts.push(JSON.parse(init.body));
       if (url.includes('/events?after=')) eventCursors.push(Number(new URL(url).searchParams.get('after')));
       const response = await fetch(url, init);

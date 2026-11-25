@@ -8,6 +8,8 @@ export function CollaborationSettingsPanel() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [recoveryCode, setRecoveryCode] = useState('');
+  const [registering, setRegistering] = useState(false);
+  const [copyStatus, setCopyStatus] = useState('');
   useEffect(() => {
     let current = true;
     const refresh = () => void api.getState().then(value => {
@@ -18,10 +20,13 @@ export function CollaborationSettingsPanel() {
     return () => { current = false; clearInterval(timer); };
   }, [api]);
 
-  async function run(operation: () => Promise<CollaborationSettingsView>) {
+  async function run(operation: () => Promise<CollaborationSettingsView | undefined>) {
     setBusy(true);
     setError('');
-    try { setView(await operation()); }
+    try {
+      const updatedView = await operation();
+      if (updatedView) setView(updatedView);
+    }
     catch (failure) { setError(failure instanceof Error ? failure.message : String(failure)); }
     finally { setBusy(false); }
   }
@@ -31,20 +36,35 @@ export function CollaborationSettingsPanel() {
     const form = event.currentTarget;
     const data = new FormData(form);
     const password = String(data.get('password') ?? '');
+    if (registering && password !== data.get('confirmPassword')) {
+      setError('两次输入的密码不一致。');
+      return;
+    }
     const passwordInput = form.elements.namedItem('password') as HTMLInputElement;
     passwordInput.value = '';
     const input = { hubUrl: String(data.get('hubUrl') ?? ''), login: String(data.get('login') ?? ''), password };
-    const submitter = (event.nativeEvent as SubmitEvent).submitter;
-    if (submitter?.getAttribute('value') !== 'register') {
+    if (!registering) {
       void run(() => api.signIn(input));
       return;
     }
+    (form.elements.namedItem('confirmPassword') as HTMLInputElement).value = '';
     void run(async () => {
       const result = await api.registerAccount(input);
+      setRegistering(false);
+      setCopyStatus('');
       setRecoveryCode(result.recoveryCode);
       setError(result.connectionError ?? '');
-      return result.view ?? view!;
+      return result.view;
     });
+  }
+
+  async function copyRecoveryCode() {
+    try {
+      await navigator.clipboard.writeText(recoveryCode);
+      setCopyStatus('恢复码已复制。');
+    } catch {
+      setCopyStatus('复制失败，请选中恢复码后手动复制。');
+    }
   }
 
   function configure(event: FormEvent<HTMLFormElement>) {
@@ -75,7 +95,7 @@ export function CollaborationSettingsPanel() {
       <section className="settings-card">
         <div className="settings-row">
           <div>
-            <h3>{view.status.loginRequired === 'register' ? '本机设备需要重新注册' :
+            <h3>{view.status.loginRequired === 'register' ? '本机设备需要重新登录以登记设备' :
               view.status.loginRequired === 'sign-in' ? '需要重新登录' :
                 view.status.connected ? 'Hub 已连接' : 'Hub 未连接'}</h3>
             {view.status.account && <p>{view.status.account.hubUrl}</p>}
@@ -86,16 +106,25 @@ export function CollaborationSettingsPanel() {
           <fieldset disabled={busy} className="collaboration-form">
             <label>Hub 地址<input name="hubUrl" type="url" required defaultValue={view.configuredHubUrl} /></label>
             <label>账号<input name="login" autoComplete="username" required /></label>
-            <label>密码<input name="password" type="password" autoComplete="current-password" required /></label>
-            <button className="settings-button is-primary" type="submit">登录并连接</button>
-            <button className="settings-button" type="submit" value="register">注册并连接</button>
+            <label>密码<input name="password" type="password"
+              autoComplete={registering ? 'new-password' : 'current-password'} required /></label>
+            {registering && <label>确认密码<input name="confirmPassword" type="password" autoComplete="new-password" required /></label>}
+            <button className="settings-button is-primary" type="submit">{registering ? '注册并连接' : '登录并连接'}</button>
+            <button className="settings-button" type="button" onClick={(event) => {
+              const password = event.currentTarget.form?.elements.namedItem('password') as HTMLInputElement;
+              password.value = '';
+              setError('');
+              setRegistering(!registering);
+            }}>{registering ? '返回登录' : '注册账号'}</button>
           </fieldset>
         </form>}
         {recoveryCode && <div className="collaboration-form">
           <h3>请保存账号恢复码</h3>
           <p>恢复码仅在本次注册后显示。请复制到密码管理器或受保护的备份中。</p>
           <input aria-label="账号恢复码" value={recoveryCode} readOnly />
+          <button className="settings-button" type="button" onClick={() => void copyRecoveryCode()}>复制恢复码</button>
           <button className="settings-button" type="button" onClick={() => setRecoveryCode('')}>已保存，关闭</button>
+          {copyStatus && <p role="status">{copyStatus}</p>}
         </div>}
       </section>
       {view.status.deviceId && !view.status.loginRequired && <>
