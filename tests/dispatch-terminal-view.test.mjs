@@ -79,10 +79,9 @@ test('real dispatch terminal replay, resume, takeover, rework and 10 independent
 
   async function launch(title) {
     const task = (await a.call('orchestration.taskCreate', { runId: run.id, spec: title })).task;
-    await a.call('startOrchestrationCall', title, 'dispatchTask', { taskId: task.id, to: target });
-    const proposal = await until(async () => (await a.call('orchestration.getSnapshot', run.id)).pendingProposals[0]);
-    await a.call('orchestration.approveDispatchProposal', proposal.id);
-    const { dispatch: proxy } = await a.call('orchestrationResult', title);
+    const { proposalId } = await a.call('orchestration.dispatchTask', { taskId: task.id, to: target });
+    await a.call('orchestration.approveDispatchProposal', proposalId);
+    const proxy = await until(() => a.call('store.getLatestDispatchForTask', task.id), row => row?.hubTaskId);
     const binding = await taskFor(a, proxy.hubTaskId, row => row.status === 'running' && row.dispatchTerminalId);
     await taskFor(b, proxy.hubTaskId, row => row.dispatchTerminalId === binding.dispatchTerminalId);
     const execution = await b.call('store.getDispatchContext', binding.remoteDispatchId);

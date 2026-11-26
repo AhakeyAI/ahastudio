@@ -223,6 +223,7 @@ async function main() {
           getConfirmMode: () => 'auto', getDefaultCwd: () => cwd,
           remoteDispatch: { collaboration: service, confirmProjectCreation: async () => confirmProject },
           staleSweepIntervalMs: 0, turnStartObserveTimeoutMs: 30, settleDelayMs: 10,
+          remoteProposalHoldTimeoutMs: args[1],
         });
       } else if (method === 'enableRemoteWorkers') {
         [proofDir, pausePhase] = args;

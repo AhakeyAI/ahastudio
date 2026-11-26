@@ -103,11 +103,9 @@ test('B launch recovery uses the original Worker and never resends uncertain del
     let hubTaskId;
     if (phase === 'confirmed') {
       const task = (await a.call('orchestration.taskCreate', { runId: run.id, spec: cue })).task;
-      await a.call('startOrchestrationCall', 'confirmed', 'dispatchTask', { taskId: task.id, to });
-      const proposals = await until(async () => (await a.call('orchestration.getSnapshot', run.id)).pendingProposals,
-        pending => pending.length > 0);
-      await a.call('orchestration.approveDispatchProposal', proposals[0].id);
-      finalProxy = (await a.call('orchestrationResult', 'confirmed')).dispatch;
+      const { proposalId } = await a.call('orchestration.dispatchTask', { taskId: task.id, to });
+      await a.call('orchestration.approveDispatchProposal', proposalId);
+      finalProxy = await until(() => a.call('store.getLatestDispatchForTask', task.id), row => row?.hubTaskId);
       hubTaskId = finalProxy.hubTaskId;
     } else {
       hubTaskId = (await a.call('send', 'dispatch.create', { ...config, task: cue })).value.id;
@@ -325,11 +323,9 @@ test('B launch recovery uses the original Worker and never resends uncertain del
 
   const integrationRun = (await a.call('orchestration.runCreate', { objective: 'Integrate remote result' })).run;
   const task = (await a.call('orchestration.taskCreate', { runId: integrationRun.id, spec: 'Produce source changes' })).task;
-  await a.call('startOrchestrationCall', 'squash', 'dispatchTask', { taskId: task.id, to });
-  const proposals = await until(async () => (await a.call('orchestration.getSnapshot', integrationRun.id)).pendingProposals,
-    pending => pending.length > 0);
-  await a.call('orchestration.approveDispatchProposal', proposals[0].id);
-  const proxy = (await a.call('orchestrationResult', 'squash')).dispatch;
+  const { proposalId } = await a.call('orchestration.dispatchTask', { taskId: task.id, to });
+  await a.call('orchestration.approveDispatchProposal', proposalId);
+  const proxy = await until(() => a.call('store.getLatestDispatchForTask', task.id), row => row?.hubTaskId);
   const executing = await taskFor(a, proxy.hubTaskId, 'running');
   const executor = await b.call('store.getDispatchContext', executing.remoteDispatchId);
   const unrelated = git(aRepo, 'commit-tree', git(aRepo, 'rev-parse', 'HEAD^{tree}'), '-m', 'Unrelated fixture history');

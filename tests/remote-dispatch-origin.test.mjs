@@ -100,17 +100,20 @@ test('A uses one approved request per dispatch across manual, delegated and sche
     });
     return until(() => a.call('store.getDispatchContext', task.id), value => value?.status === 'failed');
   };
+  const dispatched = (taskId) => until(() => a.call('store.getLatestDispatchForTask', taskId), row => row?.hubTaskId);
   await a.call('startOrchestrationCall', 'changed', 'dispatchTask', input);
   const [obsolete] = await selected();
   await assert.rejects(a.call('orchestration.approveDispatchProposal', obsolete.id, {
     targetDeviceId: 'different-device',
   }), /已变更/);
-  assert.equal((await a.call('orchestrationResult', 'changed')).dispatch, null);
+  assert.equal((await a.call('orchestrationResult', 'changed')).status, 'awaiting_confirmation');
   assert.equal(await a.call('posts', 'dispatch.create'), 0);
 
   await a.call('startOrchestrationCall', 'manual', 'dispatchTask', input);
   const approved = await approve();
-  const proxy = (await a.call('orchestrationResult', 'manual')).dispatch;
+  const submitted = await a.call('orchestrationResult', 'manual');
+  assert.equal(submitted.status, 'awaiting_confirmation');
+  const proxy = await dispatched(submitted.taskId);
   assert.equal(proxy.status, 'pending');
   assert.equal(proxy.requestId, approved.saved.requestId);
   assert.equal(proxy.assigneePaneId, null);
@@ -127,15 +130,13 @@ test('A uses one approved request per dispatch across manual, delegated and sche
   assert.equal((await a.call('orchestration.dispatchRemote', manual.id, target, approved.proposal.id)).requestId, proxy.requestId);
   assert.equal(await a.call('posts', 'dispatch.create'), 0);
 
-  await a.call('startOrchestrationCall', 'delegate', 'delegateTask', {
+  const delegated = await a.call('orchestration.delegateTask', {
     runId: run.id, agent: to, task: 'Delegate despite auto and review authorization', userInitiated: true,
   });
+  assert.equal(delegated.status, 'awaiting_confirmation');
   assert.equal(await a.call('posts', 'dispatch.create'), 0);
   await approve();
-  const delegated = await a.call('orchestrationResult', 'delegate');
-  assert.equal(delegated.fallbackFrom, null);
-  assert.equal(delegated.ptyId, null);
-  await settle(delegated.dispatch);
+  await settle(await dispatched(delegated.taskId));
   await a.call('startMcpCall', 'proxy-invalid', 'delegate_task', { agent: proxyHandle, task: 'Invalid MCP target' });
   const invalid = await a.call('orchestrationResult', 'proxy-invalid');
   assert.equal(invalid.isError, true);
@@ -144,14 +145,16 @@ test('A uses one approved request per dispatch across manual, delegated and sche
   await a.call('startMcpCall', 'mcp-delegate', 'delegate_task', {
     agent: to, task: 'Delegate through MCP', confirmed: false,
   });
+  const mcpResult = await a.call('orchestrationResult', 'mcp-delegate');
+  assert.match(mcpResult.content[0].text, /Remote dispatch awaiting_confirmation/);
   const mcpProposal = (await selected())[0];
   assert.equal(mcpProposal.targetDeviceId, bStatus.deviceId);
   assert.equal((await b.call('getSnapshot')).entities.task.some(task => task.objective === 'Delegate through MCP'), false);
   const mcpApproval = await approve();
-  const mcpResult = await a.call('orchestrationResult', 'mcp-delegate');
-  assert.match(mcpResult.content[0].text, /Worker started/);
+  const mcpProxy = await until(async () => (await a.call('store.listDispatches'))
+    .find(row => row.requestId === mcpApproval.saved.requestId && row.hubTaskId));
   assert.equal(await a.call('posts', 'dispatch.create'), mcpApproval.before + 1);
-  await settle((await a.call('store.listDispatches')).find(row => row.requestId === mcpApproval.saved.requestId));
+  await settle(mcpProxy);
 
   await assert.rejects(a.call('orchestration.delegateTask', { agent: to, task: 'Remote review', taskKind: 'review' }),
     /评审在本机执行/);
@@ -176,4 +179,58 @@ test('A uses one approved request per dispatch across manual, delegated and sche
   git(aRepo, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@local.invalid', 'commit', '--allow-empty', '-qm', 'Unpushed');
   const unpushed = await makeTask('Unpushed HEAD');
   await assert.rejects(a.call('orchestration.dispatchTask', { taskId: unpushed.id, to }), /尚未推送/);
+});
+
+test('remote MCP proposals return immediately, deduplicate outstanding tasks and report decisions', {
+  skip: !fixtureAvailable, timeout: 120_000,
+}, async t => {
+  const root = await mkdtemp(join(tmpdir(), 'aha-remote-proposals-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { aRepo, bRepo, environment } = await createDispatchRepositories(root);
+  const hub = await startHub(t);
+  const a = await startDevice(t, join(root, 'A'), environment);
+  const b = await startDevice(t, join(root, 'B'), environment);
+  await Promise.all([a.call('connect', hub.account, hub.token), b.call('connect', hub.account, hub.token)]);
+  const [, bStatus] = await Promise.all([connected(a), connected(b)]);
+  await a.call('startOrchestration', aRepo, 8_000);
+  await b.call('configuration.configureDevice', true, 8);
+  const agent = 'remote-agent:' + bStatus.deviceId + '/claude';
+  const run = (await a.call('orchestration.runCreate', {
+    objective: 'Remote proposals', from: 'fixture-coordinator', paneId: 'fixture-coordinator',
+  })).run;
+  await assert.rejects(a.call('orchestration.delegateTask', { runId: run.id, agent, task: 'Register project' }),
+    /B 未授权该项目/);
+  const [project] = await until(() => b.call('configuration.listProjects'), rows => rows.length);
+  await b.call('configuration.authorizeProject', project.projectId, bRepo, true);
+  await until(() => a.call('orchestration.listRemoteAgents'), rows => rows.some(row => row.handle === agent && !row.reason));
+
+  const queue = (key, task) => a.call('startMcpCall', key, 'delegate_task', { agent, task, context: 'Fixture task' });
+  for (const key of ['one', 'two', 'three', 'duplicate']) {
+    await queue(key, key === 'duplicate' ? 'one' : key);
+  }
+  const result = async key => (await a.call('orchestrationResult', key)).content[0].text;
+  const originals = [];
+  for (const key of ['one', 'two', 'three']) originals.push(await result(key));
+  assert.ok(originals.every(value => value.includes('awaiting_confirmation')));
+  assert.equal(await result('duplicate'), originals[0]);
+  const pending = (await a.call('orchestration.getSnapshot', run.id)).pendingProposals;
+  assert.equal(pending.length, 3);
+  assert.equal((await a.call('store.listTasks', { runId: run.id })).length, 3);
+  assert.equal(await a.call('posts', 'dispatch.create'), 0);
+  for (const proposal of pending) await a.call('orchestration.approveDispatchProposal', proposal.id);
+  await until(() => a.call('dispatchPosts'), posts => posts.length === 3);
+  assert.equal(new Set((await a.call('dispatchPosts')).map(post => post.requestId)).size, 3);
+
+  await queue('reject', 'reject me');
+  const rejected = await result('reject');
+  await a.call('orchestration.rejectDispatchProposal', rejected.match(/proposalId=([^,]+)/)[1], 'Fixture rejection');
+  await queue('expire', 'expire me');
+  assert.match(await result('expire'), /awaiting_confirmation/);
+  const messages = await until(() => a.call('store.listBoardPosts', run.id, { limit: 50 }),
+    rows => rows.some(row => row.subject === '远端提案已过期'));
+  assert.equal(messages.filter(row => row.subject === '远端提案已批准').length, 3);
+  assert.equal(messages.filter(row => row.subject === '远端提案已拒绝').length, 1);
+  assert.match(messages.find(row => row.subject === '远端提案已拒绝').body, /reject me.*claude\nFixture rejection/);
+  assert.equal(messages.filter(row => row.subject === '远端提案已过期').length, 1);
+  assert.equal(await a.call('posts', 'dispatch.create'), 3);
 });

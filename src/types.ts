@@ -1604,7 +1604,9 @@ export interface OrchestrationApi {
     requestId?: string;
   }) => Promise<
     OrchestrationResult<{
-      status: 'started' | 'confirmation_required' | 'rejected';
+      status: 'started' | 'confirmation_required' | 'rejected' | 'awaiting_confirmation';
+      proposalId?: string;
+      taskId?: string;
       role?: string;
       agent?: string;
       selectionReason?: string;

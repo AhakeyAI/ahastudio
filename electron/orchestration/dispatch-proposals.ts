@@ -10,6 +10,7 @@ import { normalizeWorkerCliId } from './worker-launch-catalog.js';
 import type { RemoteProposalFields } from './dispatch-location-types.js';
 
 export const DEFAULT_PROPOSAL_HOLD_TIMEOUT_MS = 120_000;
+export const REMOTE_PROPOSAL_HOLD_TIMEOUT_MS = 30 * 60_000;
 export const DEFAULT_PROPOSAL_TTL_MS = 10 * 60_000;
 
 export type UserTurnSource = 'hook' | 'pty';
@@ -53,6 +54,7 @@ export type ChatGuardEvaluation =
 export interface DispatchProposalManagerOptions {
   onChanged?: (reason: string, runId?: string) => void;
   holdTimeoutMs?: number;
+  remoteHoldTimeoutMs?: number;
   proposalTtlMs?: number;
   now?: () => number;
 }
@@ -87,6 +89,7 @@ export class DispatchProposalManager {
   private readonly historyById = new Map<string, OrchestrationDispatchProposal>();
   private readonly onChanged?: (reason: string, runId?: string) => void;
   private readonly holdTimeoutMs: number;
+  private readonly remoteHoldTimeoutMs: number;
   private readonly proposalTtlMs: number;
   private readonly clock: () => number;
 
@@ -100,6 +103,7 @@ export class DispatchProposalManager {
       1_000,
       Math.floor(options.proposalTtlMs ?? DEFAULT_PROPOSAL_TTL_MS)
     );
+    this.remoteHoldTimeoutMs = options.remoteHoldTimeoutMs ?? REMOTE_PROPOSAL_HOLD_TIMEOUT_MS;
     this.clock = options.now ?? (() => Date.now());
   }
 
@@ -229,6 +233,14 @@ export class DispatchProposalManager {
     signal?: AbortSignal,
     beforeApprove?: HeldProposalEntry['beforeApprove'],
   ): Promise<HeldProposalResolution> {
+    return this.openHeldProposal(input, signal, beforeApprove).resolution;
+  }
+
+  openHeldProposal(
+    input: CreateHeldProposalInput,
+    signal?: AbortSignal,
+    beforeApprove?: HeldProposalEntry['beforeApprove'],
+  ): { proposal: OrchestrationDispatchProposal; resolution: Promise<HeldProposalResolution> } {
     const id = generateProposalId();
     const nowIso = new Date(this.clock()).toISOString();
     const normalizedContext = cloneTaskContext(input.taskContext);
@@ -268,13 +280,13 @@ export class DispatchProposalManager {
         reason: 'Request aborted',
       };
       this.historyById.set(id, expired);
-      return { decision: 'expired', proposal: { ...expired }, reason: 'Request aborted' };
+      return { proposal: expired, resolution: Promise.resolve({ decision: 'expired', proposal: expired, reason: 'Request aborted' }) };
     }
 
     const promise = new Promise<HeldProposalResolution>((resolve) => {
       const timer = setTimeout(() => {
         this.expireProposal(id, 'Dispatch confirmation timed out');
-      }, this.holdTimeoutMs);
+      }, input.targetDeviceId ? this.remoteHoldTimeoutMs : this.holdTimeoutMs);
       timer.unref?.();
 
       const onAbort = () => {
@@ -294,7 +306,7 @@ export class DispatchProposalManager {
     });
 
     this.onChanged?.('proposal:created', proposal.runId ?? undefined);
-    return promise;
+    return { proposal: { ...proposal }, resolution: promise };
   }
 
   approveProposal(

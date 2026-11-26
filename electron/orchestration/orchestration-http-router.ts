@@ -696,6 +696,9 @@ export async function dispatchOrchestrationHttpAction(
             },
             context.signal,
           );
+          if (delegated.status === 'awaiting_confirmation') {
+            throw new OrchestrationError('operation_rejected', 'Review dispatch must run on the local device.');
+          }
           if (delegated.status !== 'started') {
             const proposalHint = delegated.proposal?.id
               ? ` (proposalId=${delegated.proposal.id}; after user confirmation retry with --confirmed --proposal-id ${delegated.proposal.id})`

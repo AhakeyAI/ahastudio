@@ -156,7 +156,7 @@ function buildDelegateTaskTool(ctx) {
   const confirmMode = (ctx && ctx.confirmMode) || 'chat-and-guard';
   if (confirmMode === 'chat-and-guard') {
     descParts.push(
-      'Confirmation rule (2-step): before spawning workers on a new user request, first call delegate_task with confirmed=false (and authorizeReviews=true when you plan to review completed work) to register the dispatch plan without spawning, then briefly ask the user in one natural sentence to confirm the role, Coding Agent, task, worktree isolation, and automatic post-work heterogeneous review; after the user replies to confirm, call delegate_task with confirmed=true and the original proposalId. Once confirmed with authorizeReviews=true (or after confirming one review in this Run), subsequent reviewOf / reviewRun dispatches in the same Run start without re-prompting the user.'
+      'Local confirmation rule (2-step): before spawning local workers on a new user request, first call delegate_task with confirmed=false (and authorizeReviews=true when you plan to review completed work) to register the dispatch plan without spawning, then briefly ask the user in one natural sentence to confirm the role, Coding Agent, task, worktree isolation, and automatic post-work heterogeneous review; after the user replies to confirm, call delegate_task with confirmed=true and the original proposalId. Once confirmed with authorizeReviews=true (or after confirming one review in this Run), subsequent reviewOf / reviewRun dispatches in the same Run start without re-prompting the user.'
     );
   } else if (confirmMode === 'always-ui') {
     descParts.push(
@@ -242,7 +242,7 @@ function buildDelegateTaskTool(ctx) {
             { type: 'string', enum: ['auto', ...availableCliIds] },
             { type: 'string', pattern: '^remote-agent:[^/]+/[^/]+$' },
           ],
-          description: 'Target CLI or remote handle from the latest list_coding_agents result. "auto" selects locally only. Each remote dispatch needs separate user confirmation. Remote handles cannot be used for review or with terminal.',
+          description: 'Target CLI or remote handle from the latest list_coding_agents result. "auto" selects locally only. Each remote dispatch needs separate user confirmation on the collaboration board. On awaiting_confirmation, do not repeat the call. Chat confirmation cannot approve remote proposals. Use read_board for the outcome. Remote handles cannot be used for review or with terminal.',
         },
         taskKind: {
           type: 'string',
@@ -758,6 +758,9 @@ function formatTeamStatusText(ctx, includeSettled) {
 
 function formatDelegateResultText(res) {
   if (!res || typeof res !== 'object') return 'Unexpected empty response.';
+  if (res.status === 'awaiting_confirmation') {
+    return `Remote dispatch awaiting_confirmation (proposalId=${res.proposalId}, taskId=${res.taskId}). The user approves it on the collaboration board. Do not repeat the call or use chat confirmation. Use read_board to see the result.`;
+  }
   if (res.status === 'confirmation_required') {
     const p = res.proposal || {};
     const lines = [

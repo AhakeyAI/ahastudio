@@ -32,9 +32,9 @@ export function RemoteDispatchForm({ runId, paneId, onNotify }: {
         task: String(values.get('task') ?? ''), userInitiated: true,
       });
       if (!result) return;
-      if (result.ok && result.status === 'started') {
+      if (result.ok && result.status === 'awaiting_confirmation') {
         setOpen(false);
-        onNotify?.('远端派发已提交，可在看板查看。');
+        onNotify?.('已提交，请在下方批准。');
       } else {
         onNotify?.(result.ok ? result.message ?? '远端派发未开始' : result.error);
       }

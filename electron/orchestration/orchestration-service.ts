@@ -217,6 +217,7 @@ export interface OrchestrationAgentSelectionResult {
 }
 
 export type OrchestrationDelegateTaskResult =
+  | import('./remote-dispatch.js').PendingRemoteProposal
   | {
       status: 'confirmation_required';
       proposal: OrchestrationDispatchProposal;
@@ -311,6 +312,7 @@ export interface OrchestrationServiceDependencies {
   getPeerMessagingMode?: () => OrchestrationPeerMessagingMode;
   isMcpEnabledForCli?: (cliId: string) => boolean;
   proposalHoldTimeoutMs?: number;
+  remoteProposalHoldTimeoutMs?: number;
   proposalTtlMs?: number;
   stallWatchdogIntervalMs?: number;
   stallThresholdMs?: number;
@@ -490,6 +492,7 @@ export class OrchestrationService {
     this.proposals = new DispatchProposalManager({
       onChanged: (reason, runId) => this.emitChanged(reason, runId),
       holdTimeoutMs: deps.proposalHoldTimeoutMs,
+      remoteHoldTimeoutMs: deps.remoteProposalHoldTimeoutMs,
       proposalTtlMs: deps.proposalTtlMs,
       now: this.clock,
     });
@@ -1990,8 +1993,9 @@ export class OrchestrationService {
     injected: boolean;
     dryRun?: boolean;
     preamble?: string;
-    proposal?: OrchestrationDispatchProposal;
-    message?: string;
+    status?: 'awaiting_confirmation';
+    proposalId?: string;
+    taskId?: string;
   }> {
     const task = this.store.requireTask(input.taskId);
     if (input.callerPaneId !== undefined) this.authorizeRunAccess(task.runId, input.callerPaneId);
@@ -7942,23 +7946,28 @@ export class OrchestrationService {
       if (input.proposalId && (!prior || prior.proposal.coordinatorPaneId !== from)) {
         throw new OrchestrationError('operation_rejected', '远端派发需要当前提案的用户批准。');
       }
-      const task = prior ? this.store.requireTask(prior.taskId) : this.taskCreate({
-        runId: input.runId, from, spec: taskText, taskContext: normalizedTaskContext, taskTitle, displayName,
-      }).task;
-      if (task.spec !== taskText || task.taskTitle !== taskTitle ||
-          JSON.stringify(task.taskContext ?? null) !== JSON.stringify(normalizedTaskContext)) {
+      const task = prior && this.store.requireTask(prior.taskId);
+      const runId = task ? task.runId : this.resolveRunIdForCaller(input.runId, from);
+      if (task && (task.spec !== taskText || task.taskTitle !== taskTitle ||
+          JSON.stringify(task.taskContext ?? null) !== JSON.stringify(normalizedTaskContext))) {
         throw new OrchestrationError('operation_rejected', '任务内容已变更，请重新确认远端派发。');
       }
-      if (input.callerPaneId !== undefined) this.authorizeRunAccess(task.runId, input.callerPaneId);
+      if (input.callerPaneId !== undefined) this.authorizeRunAccess(runId, input.callerPaneId);
       const result = await this.requireRemoteDispatch().propose({
-        task, selection: remote, from, cwd: this.remoteDispatchCwd(from, task, input.callerCwd),
+        ...(task ? { task } : {
+          runId, spec: taskText, taskContext: normalizedTaskContext,
+          createTask: () => this.taskCreate({
+            runId, from, spec: taskText, taskContext: normalizedTaskContext, taskTitle, displayName,
+          }).task,
+        }),
+        selection: remote, from, cwd: this.remoteDispatchCwd(from, task || undefined, input.callerCwd),
         role, model: input.model, effort: input.effort, proposalId: input.proposalId,
-        projectId: input.projectId, taskVersion: input.taskVersion, signal,
+        projectId: input.projectId, taskVersion: input.taskVersion,
       });
-      if ('proposal' in result) return { status: 'rejected', ...result };
+      if ('status' in result) return result;
       return {
         status: 'started', role, agent: remote.agentId, selectionReason: 'remote', fallbackFrom: null,
-        dispatch: result.dispatch, task: this.store.requireTask(task.id), run: this.store.requireRun(task.runId),
+        dispatch: result.dispatch, task: this.store.requireTask(result.dispatch.taskId), run: this.store.requireRun(runId),
         ptyId: null, worktreePath: null, branch: null,
       };
     }
@@ -9950,6 +9959,9 @@ export class OrchestrationService {
     }
 
     if (action === 'delegate-task') {
+      if (record.status === 'awaiting_confirmation') {
+        return `远端派发等待协作板批准（${record.proposalId}）。使用 read_board 查看结果。`;
+      }
       if (record.status === 'confirmation_required' || record.status === 'rejected') {
         return typeof record.message === 'string' ? record.message : JSON.stringify(data, null, 2);
       }

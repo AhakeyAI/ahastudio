@@ -16,7 +16,7 @@ import { inspectWorkerDiff } from './worker-git-integration.js';
 import { prepareWorkerWorktreePlacement, removeOwnedWorkerWorktree } from './worker-worktree-placement.js';
 import {
   OrchestrationError, type OrchestrationDispatchProposal, type OrchestrationDispatchRecord,
-  type OrchestrationTaskRecord, type OrchestrationMessageType,
+  type OrchestrationTaskRecord, type OrchestrationMessageType, type OrchestrationTaskContext,
   type WorkerApprovalPayload,
 } from './orchestration-types.js';
 
@@ -42,8 +42,14 @@ export interface RemoteDispatchApproval {
   repositoryPath?: string;
 }
 
-interface ProposalRequest {
+type ProposalRequest = ({
   task: OrchestrationTaskRecord;
+} | {
+  runId: string;
+  spec: string;
+  taskContext?: OrchestrationTaskContext | null;
+  createTask(): OrchestrationTaskRecord;
+}) & {
   selection: RemoteAgentSelection;
   from: string;
   cwd?: string;
@@ -53,8 +59,7 @@ interface ProposalRequest {
   proposalId?: string;
   projectId?: string;
   taskVersion?: number;
-  signal?: AbortSignal;
-}
+};
 
 export interface RemoteWorkerMessage {
   id: string;
@@ -65,9 +70,15 @@ export interface RemoteWorkerMessage {
   attemptId?: string;
 }
 
+export type PendingRemoteProposal = {
+  status: 'awaiting_confirmation';
+  proposalId: string;
+  taskId: string;
+};
+
 type ProposalResult =
   | { dispatch: OrchestrationDispatchRecord }
-  | { proposal: OrchestrationDispatchProposal; message: string };
+  | PendingRemoteProposal;
 
 export interface RemoteDispatchOptions {
   collaboration: CollaborationService;
@@ -146,6 +157,7 @@ async function remoteBase(root: string, confirm?: RemoteDispatchOptions['confirm
 
 export class RemoteDispatchService {
   private readonly requests = new Map<string, Promise<ProposalResult>>();
+  private readonly pending = new Map<string, PendingRemoteProposal>();
   private readonly sends = new Map<string, Promise<OrchestrationDispatchRecord>>();
   private readonly pulls = new Set<string>();
   private readonly releases = new Set<string>();
@@ -328,20 +340,30 @@ export class RemoteDispatchService {
   }
 
   propose(input: ProposalRequest): Promise<ProposalResult> {
-    const key = JSON.stringify([input.task.id, input.selection, input.proposalId ?? null]);
+    const task = 'task' in input ? input.task : input;
+    const { deviceId, agentId } = input.selection;
+    const key = JSON.stringify(input.proposalId
+      ? [input.proposalId, 'id' in task ? task.id : null, deviceId, agentId, input.projectId,
+        input.taskVersion, input.model, input.effort]
+      : [accountScope(this.options.collaboration.getStatus()), task.runId, input.from, task.spec,
+        task.taskContext ?? null, deviceId, agentId]);
+    const pending = this.pending.get(key);
+    if (pending && this.proposals.getProposal(pending.proposalId)?.status === 'pending') return Promise.resolve(pending);
     const inFlight = this.requests.get(key);
     if (inFlight) return inFlight;
-    const job = this.prepare(input).finally(() => this.requests.delete(key));
+    const job = this.prepare(input, key).finally(() => this.requests.delete(key));
     this.requests.set(key, job);
     return job;
   }
 
-  private async prepare(input: ProposalRequest): Promise<ProposalResult> {
-    const { task, selection, from } = input;
+  private async prepare(input: ProposalRequest, key: string): Promise<ProposalResult> {
+    const { selection, from } = input;
     const { collaboration } = this.options;
     const account = accountScope(collaboration.getStatus());
     if (!account || !collaboration.getStatus().connected) throw rejected('请先连接协作 Hub。');
     if (input.proposalId) {
+      if (!('task' in input)) throw rejected('远端派发需要当前任务的用户批准。');
+      const { task } = input;
       const approved = this.store.getRemoteDispatchApproval(input.proposalId);
       if (!approved || approved.taskId !== task.id ||
           !sameTarget(approved.target, { kind: 'remote', ...selection, projectId: input.projectId ?? approved.target.projectId }) ||
@@ -352,7 +374,7 @@ export class RemoteDispatchService {
       }
       return { dispatch: await this.dispatchRemote(task.id, approved.target, input.proposalId) };
     }
-    if (task.status !== 'ready') throw rejected('任务当前无法派发。');
+    if ('task' in input && input.task.status !== 'ready') throw rejected('任务当前无法派发。');
     if (!input.cwd) throw rejected('请选择共享 GitHub 仓库中的工作目录。');
     const evidence = await discoverProject(input.cwd);
     if (evidence.status !== 'resolved' || !evidence.repository || evidence.repositoryIdentity.provider !== 'github') {
@@ -360,7 +382,7 @@ export class RemoteDispatchService {
     }
     const project = await this.resolveProject(evidence.repository, evidence.repositoryIdentity, evidence.path, account);
     const target: RemoteTarget = { kind: 'remote', ...selection, projectId: project.id };
-    const taskVersion = task.taskVersion ?? 1;
+    const taskVersion = 'task' in input ? input.task.taskVersion ?? 1 : 1;
     if ((input.projectId && input.projectId !== target.projectId) ||
         (input.taskVersion !== undefined && input.taskVersion !== taskVersion)) {
       throw rejected('远端项目或任务版本已变更，请重新确认派发。');
@@ -369,6 +391,7 @@ export class RemoteDispatchService {
     const baseCommit = await remoteBase(evidence.path, this.options.confirmUpstreamBase);
     const cwd = resolve(input.cwd);
     relativePath(cwd, evidence.path, evidence.path);
+    const task = 'task' in input ? input.task : input.createTask();
     const pathText = (value: string) => relativeText(value, evidence.path, cwd);
     const taskText = pathText(task.spec);
     const title = Array.from(pathText(task.taskTitle)).slice(0, 80).join('');
@@ -386,7 +409,9 @@ export class RemoteDispatchService {
       targetDeviceId: target.deviceId, projectId: target.projectId, agentId: target.agentId, taskVersion, baseCommit,
     };
     assertHubCommand({ protocol: 2, action: 'dispatch.create', requestId: 'approval-check', payload });
-    const held = await this.proposals.createHeldProposal({
+    const deviceName = this.candidates(target.projectId).find(row => row.handle === remoteAgentHandle(target.deviceId, target.agentId))
+      ?.deviceName ?? target.deviceId;
+    const held = this.proposals.openHeldProposal({
       coordinatorPaneId: from, runId: task.runId, role, task: taskText,
       taskContext: context && {
         background: payload.taskContext?.context, constraints: payload.taskContext?.constraints,
@@ -395,7 +420,7 @@ export class RemoteDispatchService {
       planSummary: title, requestedAgent: target.agentId, resolvedAgent: target.agentId,
       taskKind: 'implementation', worktree: true, model: payload.model, effort: payload.effort, terminal: null,
       targetDeviceId: target.deviceId, projectId: target.projectId, agentId: target.agentId, taskVersion,
-    }, input.signal, proposal => {
+    }, undefined, proposal => {
       const current = this.store.requireTask(task.id);
       if ((current.taskVersion ?? 1) !== taskVersion || current.status !== 'ready' ||
           accountScope(collaboration.getStatus()) !== account) {
@@ -407,10 +432,39 @@ export class RemoteDispatchService {
       this.store.saveRemoteDispatchApproval({ proposal, taskId: task.id, target, account, requestId, payload: approved,
         repositoryPath: evidence.path });
     });
-    if (held.decision !== 'approved') {
-      return { proposal: held.proposal, message: held.reason ?? '远端派发未获确认。' };
-    }
-    return { dispatch: await this.dispatchRemote(task.id, target, held.proposal.id) };
+    const pending: PendingRemoteProposal = {
+      status: 'awaiting_confirmation', proposalId: held.proposal.id, taskId: task.id,
+    };
+    this.pending.set(key, pending);
+    void held.resolution.then(async result => {
+      if (this.pending.get(key) === pending) this.pending.delete(key);
+      if (result.decision !== 'approved') {
+        this.postProposalResult(task, title, deviceName, target.agentId,
+          result.decision === 'expired' ? '远端提案已过期' : '远端提案已拒绝', result.reason ?? '远端派发未获确认。');
+        return;
+      }
+      this.postProposalResult(task, title, deviceName, target.agentId, '远端提案已批准', '用户已在协作板批准。');
+      try {
+        await this.dispatchRemote(task.id, target, result.proposal.id);
+      } catch (error) {
+        this.postProposalResult(task, title, deviceName, target.agentId, '远端派发失败',
+          error instanceof Error ? error.message : String(error));
+      }
+    }).catch(error => console.warn('[orchestration] Remote proposal result failed:', error));
+    return pending;
+  }
+
+  private postProposalResult(task: OrchestrationTaskRecord, title: string, device: string, agent: string,
+    subject: string, reason: string): void {
+    const mailbox = 'run:' + task.runId;
+    this.store.insertMessage({
+      runId: task.runId, from: 'system', to: mailbox, type: 'status', kind: 'report',
+      subject, body: `${title} · ${device} · ${agent}\n${reason}`, mentions: ['coordinator'],
+      payload: JSON.stringify({ taskId: task.id }),
+    });
+    this.store.flushRemoteDispatch();
+    this.notify(mailbox, 'status');
+    this.emit('proposal:remote-result', task.runId);
   }
 
   private async resolveProject(
