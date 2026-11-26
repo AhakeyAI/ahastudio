@@ -21,7 +21,9 @@ export function migrateDispatchLocation(dispatch: OrchestrationDispatchRecord): 
 }
 
 /** Retain the original snapshot separately from the rolling crash-recovery backup. */
-export function backUpLegacyDispatchLocations(filePath: string, raw: string): void {
-  const backup = `${filePath}.pre-dispatch-location.bak`;
+export function backUpOrchestrationMigration(
+  filePath: string, raw: string, migration: 'dispatch-location' | 'remote-proposal',
+): void {
+  const backup = `${filePath}.pre-${migration}.bak`;
   writeFileDurableSync(durableWriteTempPath(backup), backup, raw, 0o600);
 }

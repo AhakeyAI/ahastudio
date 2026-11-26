@@ -754,6 +754,7 @@ export interface OrchestrationTaskRecord {
   id: string;
   runId: string;
   spec: string;
+  remoteProposal?: import('../electron/orchestration/orchestration-types').RemoteTaskProposal;
   taskContext?: OrchestrationTaskContext | null;
   taskTitle: string;
   displayName: string;

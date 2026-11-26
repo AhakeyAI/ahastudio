@@ -304,11 +304,18 @@ export interface OrchestrationRunRecord {
   reviewAutoAuthorized?: boolean;
 }
 
+export type RemoteTaskProposal = {
+  proposalId: string;
+  status: 'pending' | 'approved' | 'rejected' | 'expired' | 'failed' | 'cancelled';
+  reason: string | null;
+};
+
 export interface OrchestrationTaskRecord {
   id: string;
   runId: string;
   spec: string;
   taskVersion?: number;
+  remoteProposal?: RemoteTaskProposal;
   taskContext?: OrchestrationTaskContext | null;
   taskTitle: string;
   displayName: string;
@@ -546,6 +553,7 @@ export type OrchestrationCoordinatorStatusResult = {
 
 export interface OrchestrationPersistedState {
   version: 1;
+  remoteProposalVersion?: 1;
   nextSequence: number;
   currentRunByConsumer: Record<string, string>;
   runs: OrchestrationRunRecord[];

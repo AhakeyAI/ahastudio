@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, renameSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { AtomicSnapshotWriter } from '../persistence/atomic-snapshot-writer.js';
-import { backUpLegacyDispatchLocations, migrateDispatchLocation } from './dispatch-location-migration.js';
+import { backUpOrchestrationMigration, migrateDispatchLocation } from './dispatch-location-migration.js';
 import { remoteDispatchHandle, type OrchestrationDispatchLocationFields } from './dispatch-location-types.js';
 import type { RemoteDispatchApproval } from './remote-dispatch.js';
 import { cloneTaskContext, listWorkerBriefFiles, mergeTaskContext, normalizeTaskContext, removeWorkerBriefFile } from './worker-brief-context.js';
@@ -117,6 +117,7 @@ function cloneTaskRecord(task: OrchestrationTaskRecord): OrchestrationTaskRecord
     ...task,
     deps: [...task.deps],
     ...(clonedContext ? { taskContext: clonedContext } : {}),
+    ...(task.remoteProposal ? { remoteProposal: { ...task.remoteProposal } } : {}),
   };
 }
 
@@ -149,7 +150,7 @@ export class OrchestrationStore {
   private readonly resolveFile: (() => string) | undefined;
   private briefsDirOverride: string | null = null;
   private readonly writer: AtomicSnapshotWriter | null;
-  private pendingLocationBackup: { filePath: string; raw: string } | null = null;
+  private pendingMigrationBackup: { filePath: string; raw: string; migrations: ('dispatch-location' | 'remote-proposal')[] } | null = null;
   private readonly maxMessagesPerRun: number;
   private readonly maxMessages: number;
   private readonly maxDeliveries: number;
@@ -328,12 +329,25 @@ export class OrchestrationStore {
         continue;
       }
       let migrated = false;
+      const migrations: ('dispatch-location' | 'remote-proposal')[] = [];
+      if (parsed.remoteProposalVersion !== 1) migrations.push('remote-proposal');
       if (Array.isArray(parsed.dispatches)) {
         parsed.dispatches = parsed.dispatches.map((dispatch) => {
           const normalized = migrateDispatchLocation(dispatch);
           if (normalized !== dispatch) migrated = true;
           return normalized;
         });
+      }
+      if (migrated) migrations.push('dispatch-location');
+      for (const task of Array.isArray(parsed.tasks) ? parsed.tasks : []) {
+        const proposal = task?.remoteProposal;
+        if (proposal?.status === 'pending' || (proposal?.status === 'approved' && task.status === 'ready')) {
+          task.remoteProposal = {
+            proposalId: proposal.proposalId, status: proposal.status === 'pending' ? 'expired' : 'failed',
+            reason: proposal.status === 'pending' ? '应用重启，未确认的远端提案已过期。' : '应用在发送远端派发前停止，请确认后新建任务。',
+          };
+          migrated = true;
+        }
       }
       try {
         this.hydrate(parsed);
@@ -342,14 +356,14 @@ export class OrchestrationStore {
         continue;
       }
       const recovered = candidate !== filePath;
-      this.pendingLocationBackup = migrated ? { filePath, raw } : null;
+      this.pendingMigrationBackup = migrations.length ? { filePath, raw, migrations } : null;
       this.writer?.primeCommittedContent(recovered ? null : raw);
       if (recovered) {
         this.lastLoadRecovery = `Primary snapshot unreadable; recovered from ${candidate}`;
         console.warn(`[orchestration] ${this.lastLoadRecovery}`);
         this.quarantineUnreadablePrimary(filePath);
       }
-      if (migrated || recovered) this.flushSync();
+      if (migrated || recovered || migrations.length) this.flushSync();
       this.reconcileBriefFiles();
       return;
     }
@@ -629,6 +643,7 @@ export class OrchestrationStore {
   private exportPersistedState(): OrchestrationPersistedState {
     return {
       version: 1,
+      remoteProposalVersion: 1,
       nextSequence: this.nextSequence,
       currentRunByConsumer: Object.fromEntries(this.currentRunByConsumer.entries()),
       runs: [...this.runs.values()],
@@ -774,20 +789,20 @@ export class OrchestrationStore {
   }
 
   private persist(): void {
-    if (this.backUpPendingDispatchLocations()) {
+    if (this.backUpPendingMigrations()) {
       this.writer?.write(() => JSON.stringify(this.exportPersistedState()));
     }
   }
 
-  private backUpPendingDispatchLocations(): boolean {
-    const pending = this.pendingLocationBackup;
+  private backUpPendingMigrations(): boolean {
+    const pending = this.pendingMigrationBackup;
     if (!pending) return true;
     try {
-      backUpLegacyDispatchLocations(pending.filePath, pending.raw);
-      this.pendingLocationBackup = null;
+      for (const migration of pending.migrations) backUpOrchestrationMigration(pending.filePath, pending.raw, migration);
+      this.pendingMigrationBackup = null;
       return true;
     } catch (error) {
-      console.warn('[orchestration] failed to back up dispatch locations before saving:', error);
+      console.warn('[orchestration] failed to back up orchestration snapshot before migration:', error);
       return false;
     }
   }
@@ -822,7 +837,7 @@ export class OrchestrationStore {
   }
 
   flushSync(): void {
-    if (this.backUpPendingDispatchLocations()) {
+    if (this.backUpPendingMigrations()) {
       this.writer?.writeSync(() => JSON.stringify(this.exportPersistedState()));
     }
   }
@@ -1323,6 +1338,11 @@ export class OrchestrationStore {
     }
     assertTaskTransition(task.id, task.status, status);
     const now = this.now();
+    const cancelledProposal = status === 'failed' && task.status === 'ready' &&
+      task.remoteProposal && task.remoteProposal.status !== 'approved';
+    if (cancelledProposal && task.remoteProposal) {
+      task.remoteProposal = { ...task.remoteProposal, status: 'cancelled', reason: '用户已取消任务。' };
+    }
     task.status = status;
     task.blockedReason = null;
     task.updatedAt = now;
@@ -1453,6 +1473,9 @@ export class OrchestrationStore {
         `Task ${task.id} is ${task.status}; only ready tasks can be dispatched.`,
         { taskId: task.id, status: task.status }
       );
+    }
+    if (task.remoteProposal && (input.executionLocation !== 'remote' || task.remoteProposal.status !== 'approved')) {
+      throw new OrchestrationError('task_not_ready', '任务已保留给远端提案，请新建任务后改派。');
     }
     if (this.hasPendingGates(task.id)) {
       throw new OrchestrationError(
@@ -1615,13 +1638,33 @@ export class OrchestrationStore {
     return structuredClone(this.remoteDispatchApprovals.get(approvalRef));
   }
 
+  setRemoteTaskProposal(taskId: string, proposal: NonNullable<OrchestrationTaskRecord['remoteProposal']>): void {
+    const task = this.tasks.get(taskId);
+    if (!task || task.remoteProposal && task.remoteProposal.proposalId !== proposal.proposalId) {
+      throw new OrchestrationError('operation_rejected', '任务已有远端提案，请新建任务后改派。');
+    }
+    const prior = task.remoteProposal;
+    task.remoteProposal = { ...proposal };
+    try { this.flushRemoteDispatch(); }
+    catch (error) { task.remoteProposal = prior; throw error; }
+  }
+
   saveRemoteDispatchApproval(approval: RemoteDispatchApproval): void {
-    if (!this.backUpPendingDispatchLocations()) {
+    if (!this.backUpPendingMigrations()) {
       throw new OrchestrationError('operation_rejected', '无法保存远端派发批准记录');
+    }
+    const task = this.tasks.get(approval.taskId);
+    const proposal = task?.remoteProposal;
+    if (proposal?.proposalId === approval.proposal.id) {
+      task!.remoteProposal = { ...proposal, status: 'approved', reason: null };
     }
     this.remoteDispatchApprovals.set(approval.proposal.id, structuredClone(approval));
     try { this.flushSync(); }
-    catch (error) { this.remoteDispatchApprovals.delete(approval.proposal.id); throw error; }
+    catch (error) {
+      if (task) task.remoteProposal = proposal;
+      this.remoteDispatchApprovals.delete(approval.proposal.id);
+      throw error;
+    }
   }
 
   updateRemoteDispatch(id: string, update: Partial<OrchestrationDispatchLocationFields> & {
@@ -1643,7 +1686,7 @@ export class OrchestrationStore {
   }
 
   flushRemoteDispatch(): void {
-    if (!this.backUpPendingDispatchLocations()) {
+    if (!this.backUpPendingMigrations()) {
       throw new OrchestrationError('operation_rejected', '无法保存远端派发记录');
     }
     this.flushSync();

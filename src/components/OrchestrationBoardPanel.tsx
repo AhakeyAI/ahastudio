@@ -1384,6 +1384,22 @@ export function OrchestrationBoardPanel({
             {model.pendingProposals.length > 0 && (
               <div className="obp-attention-stack">{renderProposalStrip(model.pendingProposals)}</div>
             )}
+            {snapshot.tasks.filter(task => task.runId === model.run?.id && task.status === 'ready' &&
+              task.remoteProposal && task.remoteProposal.status !== 'approved').map(task => (
+              <article key={task.id} className="obp-post">
+                <strong>{task.taskTitle}</strong>
+                <p>{task.remoteProposal?.reason ?? '远端派发待确认'}</p>
+                <button type="button" className="wrp-btn obp-btn-sm" disabled={busyId !== null} onClick={async () => {
+                  setBusyId(task.id);
+                  try {
+                    const result = await window.vibeMeet.orchestration?.taskUpdate({ id: task.id, status: 'failed' });
+                    if (result && !result.ok) onNotify?.(result.error);
+                  } catch (error) {
+                    onNotify?.(error instanceof Error ? error.message : String(error));
+                  } finally { setBusyId(null); }
+                }}>取消任务</button>
+              </article>
+            ))}
 
             {filteredPosts.length === 0 ? (
               <div className="obp-feed-empty">

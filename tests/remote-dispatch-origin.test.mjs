@@ -52,8 +52,8 @@ test('A uses one approved request per dispatch across manual, delegated and sche
   const makeTask = async spec => (await a.call('orchestration.taskCreate', {
     runId: run.id, spec, files: [join(aRepo, 'test.txt')],
   })).task;
-  const manual = await makeTask('Do manual work');
-  const input = { taskId: manual.id, to };
+  const obsoleteTask = await makeTask('Do manual work');
+  const input = { taskId: obsoleteTask.id, to };
   const proxyHandle = 'remote:' + bStatus.deviceId + '/example-request';
   await assert.rejects(a.call('orchestration.dispatchTask', { ...input, to: proxyHandle }), /代理句柄不能用于选人/);
   await assert.rejects(a.call('orchestration.delegateTask', { agent: proxyHandle, task: 'Invalid target' }),
@@ -73,7 +73,7 @@ test('A uses one approved request per dispatch across manual, delegated and sche
   await b.call('configuration.authorizeProject', projectId, bRepo, true);
   await until(() => a.call('orchestration.listRemoteAgents'), rows => rows.some(agent => agent.handle === to && !agent.reason));
   const target = { kind: 'remote', deviceId: bStatus.deviceId, agentId: 'claude', projectId };
-  await assert.rejects(a.call('orchestration.dispatchRemote', manual.id, target, 'invalid'), /需要当前任务/);
+  await assert.rejects(a.call('orchestration.dispatchRemote', obsoleteTask.id, target, 'invalid'), /需要当前任务/);
   await a.call('orchestration.setRunAutoReview', { runId: run.id, enabled: true });
 
   for (let index = 0; index < 8; index++) {
@@ -108,8 +108,10 @@ test('A uses one approved request per dispatch across manual, delegated and sche
   }), /已变更/);
   assert.equal((await a.call('orchestrationResult', 'changed')).status, 'awaiting_confirmation');
   assert.equal(await a.call('posts', 'dispatch.create'), 0);
+  await assert.rejects(a.call('orchestration.dispatchTask', input), /新建后改派|新建任务后改派/);
 
-  await a.call('startOrchestrationCall', 'manual', 'dispatchTask', input);
+  const manual = await makeTask('Do manual work');
+  await a.call('startOrchestrationCall', 'manual', 'dispatchTask', { taskId: manual.id, to });
   const approved = await approve();
   const submitted = await a.call('orchestrationResult', 'manual');
   assert.equal(submitted.status, 'awaiting_confirmation');
@@ -188,7 +190,8 @@ test('remote MCP proposals return immediately, deduplicate outstanding tasks and
   t.after(() => rm(root, { recursive: true, force: true }));
   const { aRepo, bRepo, environment } = await createDispatchRepositories(root);
   const hub = await startHub(t);
-  const a = await startDevice(t, join(root, 'A'), environment);
+  const profile = join(root, 'A');
+  let a = await startDevice(t, profile, environment);
   const b = await startDevice(t, join(root, 'B'), environment);
   await Promise.all([a.call('connect', hub.account, hub.token), b.call('connect', hub.account, hub.token)]);
   const [, bStatus] = await Promise.all([connected(a), connected(b)]);
@@ -215,6 +218,9 @@ test('remote MCP proposals return immediately, deduplicate outstanding tasks and
   assert.equal(await result('duplicate'), originals[0]);
   const pending = (await a.call('orchestration.getSnapshot', run.id)).pendingProposals;
   assert.equal(pending.length, 3);
+  await a.call('orchestration.coordinatorStart', {
+    runId: run.id, spec: 'Schedule local', workerCliId: 'claude', cwd: aRepo, pollIntervalMs: 250,
+  });
   assert.equal((await a.call('store.listTasks', { runId: run.id })).length, 3);
   assert.equal(await a.call('posts', 'dispatch.create'), 0);
   for (const proposal of pending) await a.call('orchestration.approveDispatchProposal', proposal.id);
@@ -233,4 +239,20 @@ test('remote MCP proposals return immediately, deduplicate outstanding tasks and
   assert.match(messages.find(row => row.subject === '远端提案已拒绝').body, /reject me.*claude\nFixture rejection/);
   assert.equal(messages.filter(row => row.subject === '远端提案已过期').length, 1);
   assert.equal(await a.call('posts', 'dispatch.create'), 3);
+  assert.equal((await a.call('store.listDispatches', { runId: run.id })).filter(row => row.executionLocation === 'local').length, 0);
+  const rejectedTaskId = rejected.match(/taskId=([^)]*)/)[1];
+  const rejectedTask = await a.call('store.getTask', rejectedTaskId);
+  assert.equal(rejectedTask.remoteProposal.status, 'rejected');
+  assert.equal(rejectedTask.remoteProposal.reason, 'Fixture rejection');
+  await a.call('orchestration.coordinatorStop');
+  await a.close();
+  a = await startDevice(t, profile, environment);
+  await a.call('connect', hub.account);
+  await connected(a);
+  await a.call('startOrchestration', aRepo);
+  assert.deepEqual((await a.call('store.getTask', rejectedTaskId)).remoteProposal, rejectedTask.remoteProposal);
+  assert.equal(await a.call('posts', 'dispatch.create'), 0);
+  const { task: cancelled } = await a.call('orchestration.taskUpdate', { id: rejectedTaskId, status: 'failed' });
+  assert.equal(cancelled.status, 'failed');
+  assert.equal(cancelled.remoteProposal.status, 'cancelled');
 });

@@ -1963,6 +1963,13 @@ export class OrchestrationService {
         ? this.store.getActiveDispatchesForTask(input.id)
         : [];
     const task = this.store.updateTaskStatus(input.id, input.status);
+    if (task.remoteProposal?.status === 'cancelled') {
+      this.store.flushRemoteDispatch();
+      const { proposalId } = task.remoteProposal;
+      if (this.proposals.getProposal(proposalId)?.status === 'pending') {
+        this.proposals.rejectProposal(proposalId, '用户已取消任务。');
+      }
+    }
     for (const d of settledTargets) {
       this.store.deleteDeferredDispatchPrompt(d.id);
       this.waiters.cancel(`dispatch:${d.id}`);

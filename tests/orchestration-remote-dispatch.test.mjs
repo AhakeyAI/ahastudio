@@ -24,6 +24,7 @@ test('legacy dispatches load when backup fails and the next save retries the bac
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const file = join(dir, 'orchestration-state.json');
   const migrationBackup = `${file}.pre-dispatch-location.bak`;
+  const proposalBackup = `${file}.pre-remote-proposal.bak`;
   const seed = new OrchestrationStore({ resolveFile: () => file });
   const run = createRun(seed);
   const local = createDispatch(seed, run.id, 'local-codex', { providerSessionId: 'codex-thread' });
@@ -46,6 +47,7 @@ test('legacy dispatches load when backup fails and the next save retries the bac
   await seed.waitForPendingWrite();
   seed.close();
   const legacy = JSON.parse(readFileSync(file, 'utf8'));
+  delete legacy.remoteProposalVersion;
   delete legacy.dispatches.find((d) => d.id === local.id).executionLocation;
   const oldRecord = legacy.dispatches.find((d) => d.id === oldRemote.id);
   oldRecord.remoteState = 'pending_sync';
@@ -59,7 +61,7 @@ test('legacy dispatches load when backup fails and the next save retries the bac
   const warn = t.mock.method(console, 'warn', () => {});
   const store = new OrchestrationStore({ resolveFile: () => file });
   store.load();
-  assert.match(warn.mock.calls[0].arguments[0], /failed to back up dispatch locations/);
+  assert.match(warn.mock.calls[0].arguments[0], /failed to back up orchestration snapshot before migration/);
   assert.equal(readFileSync(file, 'utf8'), raw);
   const loadedLocal = store.getDispatchContext(local.id);
   assert.equal(loadedLocal.executionLocation, 'local');
@@ -80,9 +82,12 @@ test('legacy dispatches load when backup fails and the next save retries the bac
   const newTask = store.createTask({ runId: run.id, spec: 'Save after the backup can be written' });
   await store.waitForPendingWrite();
   assert.equal(readFileSync(migrationBackup, 'utf8'), raw);
+  assert.equal(readFileSync(proposalBackup, 'utf8'), raw);
   const migrated = JSON.parse(readFileSync(file, 'utf8'));
   assert.equal(migrated.dispatches.find((d) => d.id === local.id).executionLocation, 'local');
   assert.equal(migrated.tasks.some((task) => task.id === newTask.id), true);
+  assert.equal(migrated.remoteProposalVersion, 1);
+  assert.equal(store.getTask(local.taskId).remoteProposal, undefined);
   store.load();
   store.close();
   assert.equal(readFileSync(migrationBackup, 'utf8'), raw);
