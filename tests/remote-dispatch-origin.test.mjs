@@ -10,7 +10,7 @@ import { createDispatchRepositories, git } from './fixtures/collaboration-git.mj
 const connected = device => until(() => device.call('getStatus'), status => status.connected);
 const { buildToolsForContext, formatAgentsText } = createRequire(import.meta.url)('../dist-electron/orchestration/aha-mcp-server.cjs');
 
-test('MCP roster lists remote availability and exposes only selectable handles in its delegate enum', () => {
+test('MCP roster lists remote availability and the delegate schema accepts fresh remote handles', () => {
   const ready = {
     handle: 'remote-agent:device/claude', deviceName: 'Device B', agentId: 'claude',
     authorized: true, acceptingTasks: true, availableSlots: 2, online: true,
@@ -21,7 +21,11 @@ test('MCP roster lists remote availability and exposes only selectable handles i
   assert.match(text, /project authorized; accepting tasks; available slots=2/);
   assert.match(text, /available slots=0; 设备已满额/);
   const delegate = buildToolsForContext({ remoteAgents: [ready, full] }).find(tool => tool.name === 'delegate_task');
-  assert.deepEqual(delegate.inputSchema.properties.agent.enum, ['auto', ready.handle]);
+  const [local, remote] = delegate.inputSchema.properties.agent.anyOf;
+  assert.deepEqual(local.enum, ['auto']);
+  assert.match(ready.handle, new RegExp(remote.pattern));
+  assert.doesNotMatch('remote:device/request', new RegExp(remote.pattern));
+  assert.match(delegate.inputSchema.properties.agent.description, /latest list_coding_agents result/);
   assert.match(delegate.inputSchema.properties.agent.description, /separate user confirmation/);
 });
 
@@ -61,6 +65,11 @@ test('A uses one approved request per dispatch across manual, delegated and sche
   await assert.rejects(a.call('orchestration.dispatchTask', input), /B 未授权该项目/);
   const projects = await until(() => b.call('configuration.listProjects'), rows => rows.length === 1);
   const projectId = projects[0].projectId;
+  await a.call('startMcpCall', 'cached-tools');
+  const cachedTools = await a.call('orchestrationResult', 'cached-tools');
+  const cachedAgent = cachedTools.tools.find(tool => tool.name === 'delegate_task').inputSchema.properties.agent;
+  assert.ok(!cachedAgent.anyOf[0].enum.includes(to));
+  assert.match(to, new RegExp(cachedAgent.anyOf[1].pattern));
   await b.call('configuration.authorizeProject', projectId, bRepo, true);
   await until(() => a.call('orchestration.listRemoteAgents'), rows => rows.some(agent => agent.handle === to && !agent.reason));
   const target = { kind: 'remote', deviceId: bStatus.deviceId, agentId: 'claude', projectId };

@@ -292,7 +292,7 @@ async function main() {
         void job.catch(() => {});
         operations.set(key, job);
         child.stdin.write(JSON.stringify({
-          jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: toolArgs },
+          jsonrpc: '2.0', id: 1, ...(name ? { method: 'tools/call', params: { name, arguments: toolArgs } } : { method: 'tools/list' }),
         }) + '\n');
       } else if (method === 'startOrchestrationCall') {
         const [key, operation, ...params] = args;

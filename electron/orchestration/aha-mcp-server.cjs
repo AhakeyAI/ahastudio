@@ -138,8 +138,6 @@ function buildDelegateTaskTool(ctx) {
       availableCliIds.push(entry.cliId);
     }
   }
-  const remoteHandles = (ctx?.remoteAgents ?? []).filter((agent) => !agent.reason).map((agent) => agent.handle);
-  const agentEnum = ['auto', ...availableCliIds, ...remoteHandles];
 
   const descParts = [
     'Delegate a task to a Coding Agent worker in AhaStation (spawns or reuses a worker terminal with optional isolated Git worktree).',
@@ -240,9 +238,11 @@ function buildDelegateTaskTool(ctx) {
           description: 'Return the Proposal ID after the user confirms that plan.',
         },
         agent: {
-          type: 'string',
-          enum: agentEnum,
-          description: 'Target CLI or remote handle from list_coding_agents. "auto" selects locally only. Each remote dispatch needs separate user confirmation. Remote handles cannot be used for review or with terminal.',
+          anyOf: [
+            { type: 'string', enum: ['auto', ...availableCliIds] },
+            { type: 'string', pattern: '^remote-agent:[^/]+/[^/]+$' },
+          ],
+          description: 'Target CLI or remote handle from the latest list_coding_agents result. "auto" selects locally only. Each remote dispatch needs separate user confirmation. Remote handles cannot be used for review or with terminal.',
         },
         taskKind: {
           type: 'string',
@@ -1443,14 +1443,6 @@ function runMcpServer(options = {}) {
         if (!ctx) {
           writeResponse({ jsonrpc: '2.0', id, result: { tools: [] } }, framing);
           return;
-        }
-        if (ctx.role !== 'worker') {
-          try {
-            const res = await postOrchestrationAction('agents', {}, activeRequests);
-            if (res.body?.ok) ctx.remoteAgents = res.body.result?.remoteAgents;
-          } catch {
-            // Local tools remain available if the remote roster cannot be read.
-          }
         }
         writeResponse(
           { jsonrpc: '2.0', id, result: { tools: buildToolsForContext(ctx) } },

@@ -798,7 +798,7 @@ test('Stdio MCP server (aha-mcp-server.cjs): outside AhaStation returns [], insi
     'integration',
     'auto',
   ]);
-  assert.deepEqual(delegateTool.inputSchema.properties.agent.enum, [
+  assert.deepEqual(delegateTool.inputSchema.properties.agent.anyOf[0].enum, [
     'auto',
     'claude',
     'codex',
