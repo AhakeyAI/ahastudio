@@ -263,6 +263,7 @@ export interface OrchestrationMcpContext {
   role: 'worker' | 'coordinator';
   orchestrationMode: boolean;
   confirmMode: OrchestrationConfirmMode;
+  crossDeviceEnabled: boolean;
   activeDispatch: OrchestrationDispatchRecord | null;
   canDelegate: boolean;
   roster: OrchestrationAgentRosterEntry[];
@@ -309,6 +310,7 @@ export interface OrchestrationServiceDependencies {
   }) => OrchestrationAgentSelectionResult;
   getConfirmMode?: () => OrchestrationConfirmMode;
   getDefaultWorktree?: () => boolean;
+  getDefaultCrossDevice?: () => boolean;
   getPeerMessagingMode?: () => OrchestrationPeerMessagingMode;
   isMcpEnabledForCli?: (cliId: string) => boolean;
   proposalHoldTimeoutMs?: number;
@@ -367,6 +369,7 @@ export class OrchestrationService {
   private readonly selectAgentForTaskDep?: OrchestrationServiceDependencies['selectAgentForTask'];
   private readonly getConfirmModeDep?: () => OrchestrationConfirmMode;
   private readonly getDefaultWorktreeDep?: () => boolean;
+  private readonly getDefaultCrossDeviceDep?: () => boolean;
   private readonly getPeerMessagingModeDep?: () => OrchestrationPeerMessagingMode;
   private readonly isMcpEnabledForCliDep?: (cliId: string) => boolean;
   private readonly orchestrationModePanes = new Set<string>();
@@ -423,6 +426,7 @@ export class OrchestrationService {
     this.selectAgentForTaskDep = deps.selectAgentForTask;
     this.getConfirmModeDep = deps.getConfirmMode;
     this.getDefaultWorktreeDep = deps.getDefaultWorktree;
+    this.getDefaultCrossDeviceDep = deps.getDefaultCrossDevice;
     this.getPeerMessagingModeDep = deps.getPeerMessagingMode;
     this.isMcpEnabledForCliDep = deps.isMcpEnabledForCli;
     this.cliCommand = deps.cliCommand ?? 'aha';
@@ -845,6 +849,7 @@ export class OrchestrationService {
       objective: input.objective,
       coordinatorHandle: handle,
       coordinatorPaneId: paneId,
+      crossDeviceEnabled: this.getDefaultCrossDeviceDep?.() === true,
     });
     this.waiters.cancel(handle);
     this.waiters.cancelConsumer(handle);
@@ -7830,6 +7835,12 @@ export class OrchestrationService {
     return { run: updated };
   }
 
+  setRunCrossDevice(input: { runId: string; enabled: boolean }): { run: OrchestrationRunRecord } {
+    const run = this.store.setRunCrossDevice(input.runId.trim(), input.enabled);
+    this.emitChanged('run:cross-device-updated', run.id);
+    return { run };
+  }
+
   async delegateTask(
     input: {
       from?: string;
@@ -8542,6 +8553,7 @@ export class OrchestrationService {
       role,
       orchestrationMode,
       confirmMode,
+      crossDeviceEnabled: this.runCurrent({ from: cleanCaller }).run?.crossDeviceEnabled === true,
       activeDispatch,
       canDelegate,
       roster,

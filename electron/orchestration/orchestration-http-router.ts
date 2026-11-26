@@ -565,6 +565,13 @@ export async function dispatchOrchestrationHttpAction(
       case 'run-current':
         result = service.runCurrent(codexCaller ? { from: codexCaller } : runCurrentSchema.parse(payload));
         break;
+      case 'run-set-cross-device': {
+        const parsed = z.object({ runId: z.string().trim().min(1), enabled: z.boolean() }).parse(payload);
+        const caller = requireCallerPane();
+        service.assertCanControlCoordinatorLoop(caller, parsed.runId);
+        result = service.setRunCrossDevice(parsed);
+        break;
+      }
       case 'run-list':
         result = service.runList(runListSchema.parse(payload));
         break;

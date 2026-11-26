@@ -302,6 +302,7 @@ export interface OrchestrationRunRecord {
   runReviewRound?: number;
   runReviewFindings?: OrchestrationReviewFinding[];
   reviewAutoAuthorized?: boolean;
+  crossDeviceEnabled?: boolean;
 }
 
 export type RemoteTaskProposal = {

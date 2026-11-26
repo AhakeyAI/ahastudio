@@ -36,6 +36,7 @@ function broadcastOrchestrationSettingsChanged(): void {
 export interface OrchestrationSettingsPatch {
   confirmBeforeDispatch?: OrchestrationConfirmMode;
   defaultWorktree?: boolean;
+  defaultCrossDevice?: boolean;
   peerMessagingMode?: OrchestrationPeerMessagingMode;
   codexAppServerPilot?: boolean;
   agentProfiles?: Record<string, OrchestrationAgentProfile | null>;
@@ -44,6 +45,7 @@ export interface OrchestrationSettingsPatch {
 const ORCHESTRATION_SETTING_KEYS = new Set([
   'confirmBeforeDispatch',
   'defaultWorktree',
+  'defaultCrossDevice',
   'peerMessagingMode',
   'codexAppServerPilot',
   'agentProfiles',
@@ -87,6 +89,13 @@ export function buildOrchestrationSettingsUpdate(
       return { ok: false, error: 'defaultWorktree must be a boolean' };
     }
     next.defaultWorktree = patchObj.defaultWorktree;
+  }
+
+  if (Object.prototype.hasOwnProperty.call(patchObj, 'defaultCrossDevice')) {
+    if (typeof patchObj.defaultCrossDevice !== 'boolean') {
+      return { ok: false, error: 'defaultCrossDevice must be a boolean' };
+    }
+    next.defaultCrossDevice = patchObj.defaultCrossDevice;
   }
 
   if (Object.prototype.hasOwnProperty.call(patchObj, 'codexAppServerPilot')) {

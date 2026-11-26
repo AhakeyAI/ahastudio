@@ -51,6 +51,7 @@ export interface OrchestrationAgentProfile {
 export interface OrchestrationSettings {
   confirmBeforeDispatch: OrchestrationConfirmMode;
   defaultWorktree: boolean;
+  defaultCrossDevice: boolean;
   peerMessagingMode: OrchestrationPeerMessagingMode;
   codexAppServerPilot?: boolean;
   agentProfiles: Record<string, OrchestrationAgentProfile>;
@@ -59,6 +60,7 @@ export interface OrchestrationSettings {
 export const DEFAULT_ORCHESTRATION_SETTINGS: OrchestrationSettings = {
   confirmBeforeDispatch: 'chat-and-guard',
   defaultWorktree: true,
+  defaultCrossDevice: false,
   peerMessagingMode: 'controlled-p2p',
   agentProfiles: {},
 };
@@ -72,6 +74,7 @@ export function normalizeOrchestrationSettings(
     return {
       confirmBeforeDispatch: DEFAULT_ORCHESTRATION_SETTINGS.confirmBeforeDispatch,
       defaultWorktree: DEFAULT_ORCHESTRATION_SETTINGS.defaultWorktree,
+      defaultCrossDevice: DEFAULT_ORCHESTRATION_SETTINGS.defaultCrossDevice,
       peerMessagingMode: DEFAULT_ORCHESTRATION_SETTINGS.peerMessagingMode,
       agentProfiles: {},
     };
@@ -132,6 +135,7 @@ export function normalizeOrchestrationSettings(
   return {
     confirmBeforeDispatch,
     defaultWorktree,
+    defaultCrossDevice: raw.defaultCrossDevice === true,
     peerMessagingMode,
     ...(typeof raw.codexAppServerPilot === 'boolean' ? { codexAppServerPilot: raw.codexAppServerPilot } : {}),
     agentProfiles,

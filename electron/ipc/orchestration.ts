@@ -994,6 +994,13 @@ export function registerOrchestrationIpc(ctx: IpcContext): { dispose: () => void
     handler: (payload) => act(() => requireService().setRunAutoReview(payload)),
   });
 
+  handleSecure('orchestration:run-set-cross-device', {
+    schema: runSetAutoReviewSchema,
+    authorize,
+    authorizeError,
+    handler: (payload) => act(() => requireService().setRunCrossDevice(payload)),
+  });
+
   handleSecure('orchestration:proposal-reject', {
     schema: proposalRejectSchema,
     authorize,

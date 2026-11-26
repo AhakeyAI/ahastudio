@@ -646,6 +646,7 @@ export interface OrchestrationRunRecord {
   runReviewRound?: number;
   runReviewFindings?: OrchestrationReviewFinding[];
   reviewAutoAuthorized?: boolean;
+  crossDeviceEnabled?: boolean;
 }
 
 export type OrchestrationReviewSeverity = 'P0' | 'P1' | 'P2';
@@ -924,6 +925,7 @@ export interface OrchestrationAgentProfile {
 export interface OrchestrationSettings {
   confirmBeforeDispatch: OrchestrationConfirmMode;
   defaultWorktree: boolean;
+  defaultCrossDevice?: boolean;
   peerMessagingMode?: OrchestrationPeerMessagingMode;
   codexAppServerPilot?: boolean;
   agentProfiles: Record<string, OrchestrationAgentProfile>;
@@ -932,6 +934,7 @@ export interface OrchestrationSettings {
 export interface OrchestrationSettingsPatch {
   confirmBeforeDispatch?: OrchestrationConfirmMode;
   defaultWorktree?: boolean;
+  defaultCrossDevice?: boolean;
   peerMessagingMode?: OrchestrationPeerMessagingMode;
   codexAppServerPilot?: boolean;
   agentProfiles?: Record<string, OrchestrationAgentProfile | null>;
@@ -1734,6 +1737,10 @@ export interface OrchestrationApi {
     }>
   >;
   runSetAutoReview?: (opts: {
+    runId: string;
+    enabled: boolean;
+  }) => Promise<OrchestrationResult<{ run: OrchestrationRunRecord }>>;
+  runSetCrossDevice?: (opts: {
     runId: string;
     enabled: boolean;
   }) => Promise<OrchestrationResult<{ run: OrchestrationRunRecord }>>;

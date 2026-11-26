@@ -532,6 +532,18 @@ export function OrchestrationBoardPanel({
     }
   };
 
+  const handleToggleRunCrossDevice = async () => {
+    const api = window.vibeMeet.orchestration?.runSetCrossDevice;
+    if (!api || !model.run) return;
+    setBusyId(`run-cross-device:${model.run.id}`);
+    try {
+      const result = await api({ runId: model.run.id, enabled: !model.run.crossDeviceEnabled });
+      if (!result.ok) onNotify?.(result.error);
+    } catch (error) {
+      onNotify?.(error instanceof Error ? error.message : String(error));
+    } finally { setBusyId(null); }
+  };
+
   const handleStartRunReview = async () => {
     const api = window.vibeMeet.orchestration?.delegateTask;
     if (!api || !model.run) return;
@@ -1243,6 +1255,13 @@ export function OrchestrationBoardPanel({
             >
               <ShieldCheck size={11} />
               <span>{model.reviewAutoAuthorized ? '免确认审查：开' : '免确认审查：关'}</span>
+            </button>
+            <button type="button"
+              className={`obp-auto-review-pill ${model.run.crossDeviceEnabled ? 'is-enabled' : ''}`}
+              aria-pressed={model.run.crossDeviceEnabled === true}
+              disabled={busyId === `run-cross-device:${model.run.id}`}
+              onClick={() => void handleToggleRunCrossDevice()}>
+              跨设备编排：{model.run.crossDeviceEnabled ? '开' : '关'}
             </button>
             {model.canStartRunReview && (
               <button

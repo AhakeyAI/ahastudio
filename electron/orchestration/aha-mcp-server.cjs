@@ -154,6 +154,9 @@ function buildDelegateTaskTool(ctx) {
   }
 
   const confirmMode = (ctx && ctx.confirmMode) || 'chat-and-guard';
+  const autoSelection = ctx?.crossDeviceEnabled
+    ? '"auto" can select local and remote agents in this Run.'
+    : '"auto" selects locally only while cross-device orchestration is off.';
   if (confirmMode === 'chat-and-guard') {
     descParts.push(
       'Local confirmation rule (2-step): before spawning local workers on a new user request, first call delegate_task with confirmed=false (and authorizeReviews=true when you plan to review completed work) to register the dispatch plan without spawning, then briefly ask the user in one natural sentence to confirm the role, Coding Agent, task, worktree isolation, and automatic post-work heterogeneous review; after the user replies to confirm, call delegate_task with confirmed=true and the original proposalId. Once confirmed with authorizeReviews=true (or after confirming one review in this Run), subsequent reviewOf / reviewRun dispatches in the same Run start without re-prompting the user.'
@@ -242,7 +245,7 @@ function buildDelegateTaskTool(ctx) {
             { type: 'string', enum: ['auto', ...availableCliIds] },
             { type: 'string', pattern: '^remote-agent:[^/]+/[^/]+$' },
           ],
-          description: 'Target CLI or remote handle from the latest list_coding_agents result. "auto" selects locally only. Each remote dispatch needs separate user confirmation on the collaboration board. On awaiting_confirmation, do not repeat the call. Chat confirmation cannot approve remote proposals. Use read_board for the outcome. Remote handles cannot be used for review or with terminal.',
+          description: `Target CLI or remote handle from the latest list_coding_agents result. ${autoSelection} Check team_status for the current switch. Each remote dispatch needs separate user confirmation on the collaboration board. On awaiting_confirmation, do not repeat the call. Chat confirmation cannot approve remote proposals. Use read_board for the outcome. Remote handles cannot be used for review or with terminal.`,
         },
         taskKind: {
           type: 'string',
@@ -728,7 +731,7 @@ function formatTeamStatusText(ctx, includeSettled) {
     includeSettled === false
       ? workers.filter((w) => w.status === 'pending' || w.status === 'dispatched')
       : workers;
-  const lines = [];
+  const lines = [`Cross-device orchestration: ${ctx?.crossDeviceEnabled ? 'on' : 'off'}`];
   if (filtered.length === 0) {
     lines.push('No managed workers.');
   } else {

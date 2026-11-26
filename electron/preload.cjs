@@ -228,6 +228,7 @@ const api = {
     runDiff: (opts) => ipcRenderer.invoke('orchestration:run-diff', opts),
     runFinalize: (opts) => ipcRenderer.invoke('orchestration:run-finalize', opts),
     runSetAutoReview: (opts) => ipcRenderer.invoke('orchestration:run-set-auto-review', opts),
+    runSetCrossDevice: (opts) => ipcRenderer.invoke('orchestration:run-set-cross-device', opts),
     reset: (opts) => ipcRenderer.invoke('orchestration:reset', opts),
     approve: (opts) => ipcRenderer.invoke('orchestration:approve', opts),
     deny: (opts) => ipcRenderer.invoke('orchestration:deny', opts),

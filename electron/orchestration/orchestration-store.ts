@@ -879,6 +879,7 @@ export class OrchestrationStore {
     objective: string;
     coordinatorHandle: string;
     coordinatorPaneId?: string | null;
+    crossDeviceEnabled?: boolean;
   }): OrchestrationRunRecord {
     const id = input.id?.trim() || generatePrefixedId('run');
     if (this.runs.has(id)) {
@@ -891,6 +892,7 @@ export class OrchestrationStore {
       status: 'active',
       coordinatorHandle: input.coordinatorHandle,
       coordinatorPaneId: input.coordinatorPaneId ?? null,
+      crossDeviceEnabled: input.crossDeviceEnabled === true,
       consumerGeneration: 1,
       createdAt: now,
       updatedAt: now,
@@ -1105,6 +1107,15 @@ export class OrchestrationStore {
     const run = this.runs.get(runId);
     if (!run) return null;
     run.reviewAutoAuthorized = Boolean(authorized);
+    run.updatedAt = this.now();
+    this.persist();
+    return cloneRunRecord(run);
+  }
+
+  setRunCrossDevice(id: string, enabled: boolean): OrchestrationRunRecord {
+    this.requireRun(id);
+    const run = this.runs.get(id)!;
+    run.crossDeviceEnabled = enabled;
     run.updatedAt = this.now();
     this.persist();
     return cloneRunRecord(run);

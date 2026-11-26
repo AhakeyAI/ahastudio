@@ -4,7 +4,9 @@ import type { CollaborationSettingsView } from '../types';
 
 export function CollaborationSettingsPanel() {
   const api = window.vibeMeet.collaboration;
+  const orchestrationSettings = window.vibeMeet.orchestrationSettings;
   const [view, setView] = useState<CollaborationSettingsView>();
+  const [defaultCrossDevice, setDefaultCrossDevice] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [recoveryCode, setRecoveryCode] = useState('');
@@ -19,6 +21,16 @@ export function CollaborationSettingsPanel() {
     const timer = setInterval(refresh, 1000);
     return () => { current = false; clearInterval(timer); };
   }, [api]);
+
+  useEffect(() => {
+    if (!orchestrationSettings) return;
+    const refresh = () => void orchestrationSettings.get().then(
+      settings => setDefaultCrossDevice(settings.defaultCrossDevice === true),
+      failure => setError(failure instanceof Error ? failure.message : String(failure)),
+    );
+    refresh();
+    return orchestrationSettings.onChanged(refresh);
+  }, [orchestrationSettings]);
 
   async function run(operation: () => Promise<CollaborationSettingsView | undefined>) {
     setBusy(true);
@@ -92,6 +104,19 @@ export function CollaborationSettingsPanel() {
   return (
     <div className="settings-panel">
       <div className="settings-panel-heading"><h2>跨设备协作</h2></div>
+      {orchestrationSettings && <section className="settings-card">
+        <label>
+          <input type="checkbox" checked={defaultCrossDevice} disabled={busy} onChange={event => {
+            const enabled = event.target.checked;
+            void run(async () => {
+              const result = await orchestrationSettings.set({ defaultCrossDevice: enabled });
+              if (!result.ok) throw new Error(result.error);
+              setDefaultCrossDevice(result.settings.defaultCrossDevice === true);
+              return undefined;
+            });
+          }} /> 新建 Run 默认开启跨设备编排
+        </label>
+      </section>}
       <section className="settings-card">
         <div className="settings-row">
           <div>

@@ -19,6 +19,27 @@ function createDispatch(store, runId, assigneeHandle, fields = {}) {
   return store.createDispatchContext({ taskId: task.id, assigneeHandle, ...fields });
 }
 
+test('the Run cross-device switch samples the global default only at creation', () => {
+  const store = new OrchestrationStore();
+  let defaultEnabled = false;
+  const service = new OrchestrationService({
+    store, agentStatusStore: new AgentStatusStore(), writePty: async () => true,
+    getDefaultCrossDevice: () => defaultEnabled,
+  });
+  try {
+    const first = service.runCreate({ objective: 'First run', from: 'first' }).run;
+    defaultEnabled = true;
+    const second = service.runCreate({ objective: 'Second run', from: 'second' }).run;
+    assert.equal(service.getMcpContextForPane('first').crossDeviceEnabled, false);
+    assert.equal(service.getMcpContextForPane('second').crossDeviceEnabled, true);
+    service.setRunCrossDevice({ runId: first.id, enabled: true });
+    defaultEnabled = false;
+    assert.equal(store.getRun(first.id).crossDeviceEnabled, true);
+    assert.equal(store.getRun(second.id).crossDeviceEnabled, true);
+    assert.equal(service.getMcpContextForPane('first').crossDeviceEnabled, true);
+  } finally { service.dispose(); }
+});
+
 test('legacy dispatches load when backup fails and the next save retries the backup', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'aha-dispatch-location-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));

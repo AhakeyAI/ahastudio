@@ -426,6 +426,8 @@ app.whenReady().then(async () => {
       normalizeOrchestrationSettings(getSettings().orchestration).confirmBeforeDispatch,
     getDefaultWorktree: () =>
       normalizeOrchestrationSettings(getSettings().orchestration).defaultWorktree,
+    getDefaultCrossDevice: () =>
+      normalizeOrchestrationSettings(getSettings().orchestration).defaultCrossDevice,
     getPeerMessagingMode: () =>
       normalizeOrchestrationSettings(getSettings().orchestration).peerMessagingMode,
     stallWatchdogIntervalMs: 10_000,

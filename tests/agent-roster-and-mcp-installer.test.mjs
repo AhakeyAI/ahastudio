@@ -133,6 +133,7 @@ test('normalizeOrchestrationSettings and buildOrchestrationSettingsUpdate enforc
     {
       confirmBeforeDispatch: 'chat-and-guard',
       defaultWorktree: true,
+      defaultCrossDevice: false,
       peerMessagingMode: 'controlled-p2p',
       agentProfiles: {
         codex: { enabled: false, specialty: '测试与评审', defaultModel: 'o3' },
@@ -228,13 +229,15 @@ test('settings orchestration IPC reads, validates, persists, and broadcasts chan
 
   const bad = await handlers.get('settings:set-orchestration')({}, { extra: 1 });
   assert.equal(bad.ok, false);
+  assert.equal((await handlers.get('settings:set-orchestration')({}, { defaultCrossDevice: 'on' })).ok, false);
 
   const updated = await handlers.get('settings:set-orchestration')(
     {},
-    { confirmBeforeDispatch: 'auto', agentProfiles: { gemini: { specialty: '文档调研' } } },
+    { confirmBeforeDispatch: 'auto', defaultCrossDevice: true, agentProfiles: { gemini: { specialty: '文档调研' } } },
   );
   assert.equal(updated.ok, true);
   assert.equal(updated.settings.confirmBeforeDispatch, 'auto');
+  assert.equal(updated.settings.defaultCrossDevice, true);
   assert.equal(updated.settings.agentProfiles.gemini.specialty, '文档调研');
   assert.ok(broadcasts.includes('settings:orchestration-changed'));
   assert.equal(getSettings().orchestration?.confirmBeforeDispatch, 'auto');
@@ -243,6 +246,7 @@ test('settings orchestration IPC reads, validates, persists, and broadcasts chan
   await handlers.get('settings:set-orchestration')({}, {
     confirmBeforeDispatch: 'chat-and-guard',
     defaultWorktree: true,
+    defaultCrossDevice: false,
     agentProfiles: { gemini: null },
   });
 });
