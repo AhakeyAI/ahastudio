@@ -1,16 +1,16 @@
 # 单账号多设备协作 Windows 验收指南
 
-本指南供 Hub 维护者和双机验收人员使用，记录 6b 冒烟修复后的 `crossdevice.2` 候选包和验收步骤。现场部署、GitHub 仓库准备和双机操作由验收人员执行。命令中的地址、登录项和文件路径以现场配置为准。
+本指南供 Hub 维护者和双机验收人员使用，记录 `crossdevice.3` 候选包和跨设备编排验收步骤。现场部署和双机操作由验收人员执行。命令中的地址、登录项和文件路径以现场配置为准。
 
 ## 0. 核对交付文件
 
 | 文件 | 路径 | 大小（字节） | SHA-256 | 源码提交 |
 | --- | --- | ---: | --- | --- |
-| Windows x64 NSIS 安装包 | `C:/aha/ahastation-local-cli.aha-worktrees/cross-device/release/crossdevice.2/windows/AhaStation Local CLI Setup 0.1.0-crossdevice.2.exe` | 192893291 | `e5aea17421e579c3a4246833271753e7f4aedb17115c1539cc92f504101d8e49` | `f206f3e214bca259ddee8d7bd280f60f28af34a2` |
-| Windows 安装包 blockmap | `C:/aha/ahastation-local-cli.aha-worktrees/cross-device/release/crossdevice.2/windows/AhaStation Local CLI Setup 0.1.0-crossdevice.2.exe.blockmap` | 203658 | `117591d1c59c2e2213b6b5d5977de0640d9e94b087b703e7b0baccc26d3e74f7` | `f206f3e214bca259ddee8d7bd280f60f28af34a2` |
+| Windows x64 NSIS 安装包 | `C:/aha/ahastation-local-cli.aha-worktrees/cross-device/release/crossdevice.3/windows/AhaStation Local CLI Setup 0.1.0-crossdevice.3.exe` | 192897117 | `88a4bcc022daa2f2c4a14d9213fe59be707cdcb17a1a92281573409e29b07d13` | `5758fd515c160ae3187c5ad63fc946451235ea54` |
+| Windows 安装包 blockmap | `C:/aha/ahastation-local-cli.aha-worktrees/cross-device/release/crossdevice.3/windows/AhaStation Local CLI Setup 0.1.0-crossdevice.3.exe.blockmap` | 204042 | `d897a00c9dfabbfbca2099a3d31711714ad44b2deea2d13a680039f3b17b7289` | `5758fd515c160ae3187c5ad63fc946451235ea54` |
 | Hub 源码部署包 | `C:/aha/ahastation-local-cli.aha-worktrees/cross-device/release/crossdevice.2/hub/ahastation-hub-source.zip` | 170398 | `2cdb1daddf6aabce674435bd1cf5b878ad370588125f47c50080da45014fafc0` | `6d1e6f4dbc8d5211402f278cba46fb1218870399` |
 
-- App 版本为 `0.1.0-crossdevice.2`，Windows Authenticode 状态为 `NotSigned`。安装包沿用当前 App 安装标识。A、B 各自保管本机凭据。
+- App 版本为 `0.1.0-crossdevice.3`，Windows Authenticode 状态为 `NotSigned`。两台设备使用同一安装包，Hub 沿用 `crossdevice.2` 的源码包。A、B 各自保管本机凭据。
 - Hub ZIP 根目录的 `SOURCE-MANIFEST.json` 记录 `version=0.19.0-connection-test.20261102.2`、`gitHead=6d1e6f4dbc8d5211402f278cba46fb1218870399` 和 `sourceDigest=f964d65902162148240e4bfbb521f2e1ae9ac10e3088620a9543e73ae663736b`。部署后用 `/v2/version` 核对该源码版本。
 - App 与 Hub 的 `v2.schema.json` SHA-256 均为 `b3ab8cc42dbc95fdfb6785f96818c1ac63e2101a6d608cd3c7ac425e57c30876`。两台电脑使用表中同一安装包，并连接表中源码包部署的 Hub。
 - 已部署上一候选 Hub 的测试环境可使用现有 schema 2 数据库和原 `HUB_SECRET` 更新程序。本轮只扩展派发任务实体字段，无需数据库结构迁移。
@@ -199,6 +199,9 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
 | S18 | B 在 A 查看前后分别输出一行含合成凭据的短文本，如 `aha_dispatch_11111111-2222-4333-8444-555555555555`。做接管、交还、断线补拉、返工续看；另验证 release、stopped 和非发起设备订阅。 | 快照和增量均遮盖已知凭据；返工续看仍为同一窗格；只有发起设备可看；release 和 stopped 关流并拒绝新订阅。 | 遮盖后的输出、A 查看状态、窗格标识与 Hub 错误码。 |
 | S19 | 在同一源窗格让 B 接管。A 打开、关闭各 10 次。用第 3 节断开 B、恢复各 10 次，断线期间在 B 输入每轮唯一标记；A 试键入、粘贴和调整窗口。 | B 始终能在同一窗格输入，重连继续输出；只读链路不向源端发送 input、resize、terminate 或终端回复。 | 10 轮时间、B 标记、A 恢复状态；附 `dispatch-terminal-view.test.mjs` 的 daemon 调用审计。 |
 | S20 | 10 次独立运行。每次授权、派新任务、A 查看、B 撤权；等待原 Worker 确认停止，并尝试新订阅。 | 每次关流、新订阅被拒、原 Worker 确认退出；只读清理无 input、resize 或 terminate。停止路径允许自己的 terminate。 | 每次 task/attempt、A 关闭／拒绝状态、B 撤权／停止状态、夹具计数。 |
+| S21 | A 在当前 Run 打开「跨设备编排」，和主 Agent 在同一对话完成两项任务的分工。让两端各有适合其中一项的 Agent，或让本机只剩一个名额。确认分工后在协作板批准远端提案。 | 分工注明执行设备，本机任务在 A 启动，远端提案沿用原正文，B 在看板批准后启动。 | 原聊天分工、两项任务在协作板的状态、批准前后的 B 窗格。 |
+| S22 | 保留 A 的同一主 Agent 会话，先让 B 离线，再恢复 B 的连接和项目授权。请主 Agent 更新名册。让本机名额用尽或让 B 有更匹配的 Agent，然后按原对话继续。 | 无需重启会话，B 重新成为可用目标；选中 B 时生成独立待确认提案。 | 同一会话中的名册变化、B 在线状态、待确认提案中的设备名。 |
+| S23 | 保留开启自动调度的 Run，拒绝一条远端提案，再腾出本机名额。检查协作板和本机窗格，之后可在协作板取消原任务。 | 看板显示拒绝原因，腾出的本机名额不会启动原任务。改派时主 Agent 新建任务。 | 拒绝原因、A 的本机窗格、取消状态或新任务 ID。 |
 
 S19、S20 在备注中分别记录第 1–10 轮。任何一轮失败时保留实际状态和轮次。
 
@@ -236,3 +239,6 @@ S19、S20 在备注中分别记录第 1–10 轮。任何一轮失败时保留�
 | S18 只读输出、脱敏与关流 | | | |
 | S19 同一窗格 10 次查看 | | | |
 | S20 10 次独立真实撤权 | | | |
+| S21 一次对话混合派发 | | | |
+| S22 B 中途上线后入选 | | | |
+| S23 拒绝后无本机回退 | | | |
