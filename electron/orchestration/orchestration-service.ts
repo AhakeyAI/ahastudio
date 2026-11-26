@@ -2249,9 +2249,11 @@ export class OrchestrationService {
       cliCommand: this.cliCommand,
       maxDepth: this.maxDepth,
       listRemoteCandidates: (cwd) => this.listRemoteAgents(options.coordinatorPaneId, cwd),
-      dispatchRemote: (task, candidate, from, cwd) => this.requireRemoteDispatch().propose({
+      listLocalCodingAgents: () => this.listCodingAgents(options.coordinatorPaneId),
+      dispatchRemote: (task, candidate, from, cwd, selectionReason) => this.requireRemoteDispatch().propose({
         task, selection: candidate, from: from ?? 'coordinator',
         cwd: this.remoteDispatchCwd(from ?? 'coordinator', task, cwd),
+        projectId: candidate.projectId, selectionReason,
       }),
       listWorkerCandidates: (excludePaneIds) => {
         const candidates: WorkerPaneCandidate[] = [];
@@ -2365,27 +2367,28 @@ export class OrchestrationService {
     const workerCliId = input.workerCliId?.trim() || undefined;
     const remoteWorker = parseRemoteAgent(workerCliId);
     this.assertNoRemoteDelegation(from);
+    const paneId = this.agentStatusStore.get(from) ? from : null;
+    const boundRun = input.runId?.trim() ? null : this.store.getCurrentRunForConsumer(from);
+    const canReuseBoundRun =
+      boundRun && (boundRun.status === 'active' || (boundRun.status === 'stopped' && !input.spec?.trim()));
+    const explicitRunId = input.runId?.trim() || (canReuseBoundRun ? boundRun.id : undefined);
     if (input.autoSpawnWorkers) {
-      if (!workerCliId) {
+      const crossDeviceEnabled = explicitRunId
+        ? this.store.getRun(explicitRunId)?.crossDeviceEnabled
+        : this.getDefaultCrossDeviceDep?.();
+      if (!workerCliId && !crossDeviceEnabled) {
         throw new OrchestrationError(
           'invalid_argument',
           'autoSpawnWorkers requires workerCliId (an agent CLI such as claude or codex).'
         );
       }
-      if (this.isAgentCliId && !remoteWorker && !this.isAgentCliId(workerCliId)) {
+      if (workerCliId && this.isAgentCliId && !remoteWorker && !this.isAgentCliId(workerCliId)) {
         throw new OrchestrationError(
           'invalid_argument',
           `workerCliId must be an agent CLI, not a shell: ${workerCliId}`
         );
       }
     }
-    const paneId = this.agentStatusStore.get(from) ? from : null;
-    // Without an explicit run, keep working on the caller's bound run instead of starting an empty one.
-    const boundRun = input.runId?.trim() ? null : this.store.getCurrentRunForConsumer(from);
-    const canReuseBoundRun =
-      boundRun &&
-      (boundRun.status === 'active' || (boundRun.status === 'stopped' && !input.spec?.trim()));
-    const explicitRunId = input.runId?.trim() || (canReuseBoundRun ? boundRun.id : undefined);
     let run = explicitRunId
       ? this.store.requireRun(explicitRunId)
       : this.runCreate({

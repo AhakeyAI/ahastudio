@@ -17,6 +17,7 @@ async function main() {
   const { CollaborationService } = await import('../../dist-electron/collaboration/service.js');
   const { OrchestrationService } = await import('../../dist-electron/orchestration/orchestration-service.js');
   const { OrchestrationStore } = await import('../../dist-electron/orchestration/orchestration-store.js');
+  const { buildAgentRoster, selectAgentForTask } = await import('../../dist-electron/orchestration/agent-roster.js');
   const { AgentStatusStore } = await import('../../dist-electron/agent/agent-status-store.js');
   const { TerminalRuntimeTracker } = await import('../../dist-electron/terminal-runtime-tracker.js');
   const { AgentHookServer } = await import('../../dist-electron/agent/agent-hook-server.js');
@@ -169,6 +170,7 @@ async function main() {
       else if (method === 'reportFromWorker') value = await daemon.input(args[0], 'fixture-edit-and-report:' + args[1] + '\r');
       else if (method === 'startOrchestration') {
         const cwd = args[0];
+        const options = args[2] ?? {};
         orchestrationCwd = cwd;
         store = OrchestrationStore.forUserDataDir(() => app.getPath('userData'));
         agentStatusStore = new AgentStatusStore();
@@ -220,10 +222,18 @@ async function main() {
             agentStatusStore.registerPane(ptyId, { agentId: cliId });
             return { ptyId, cwd };
           },
-          getConfirmMode: () => 'auto', getDefaultCwd: () => cwd,
+          getConfirmMode: () => options.confirmMode ?? 'auto', getDefaultCwd: () => cwd,
+          ...(options.localAgent ? {
+            listCodingAgents: () => buildAgentRoster({ inventory: [{
+              id: options.localAgent, label: options.localAgent, command: options.localAgent,
+              binaryPath: 'fixture', installed: true,
+            }] }),
+            selectAgentForTask,
+          } : {}),
           remoteDispatch: { collaboration: service, confirmProjectCreation: async () => confirmProject },
           staleSweepIntervalMs: 0, turnStartObserveTimeoutMs: 30, settleDelayMs: 10,
           remoteProposalHoldTimeoutMs: args[1],
+          maxActiveWorkers: options.maxActiveWorkers,
         });
       } else if (method === 'enableRemoteWorkers') {
         [proofDir, pausePhase] = args;

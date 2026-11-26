@@ -256,3 +256,80 @@ test('remote MCP proposals return immediately, deduplicate outstanding tasks and
   assert.equal(cancelled.status, 'failed');
   assert.equal(cancelled.remoteProposal.status, 'cancelled');
 });
+
+test('a Run uses local and remote slots independently and supports dispatch in either direction', {
+  skip: !fixtureAvailable, timeout: 120_000,
+}, async t => {
+  const root = await mkdtemp(join(tmpdir(), 'aha-cross-device-scheduling-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { aRepo, bRepo, environment } = await createDispatchRepositories(root);
+  const hub = await startHub(t);
+  const a = await startDevice(t, join(root, 'A'), environment);
+  const b = await startDevice(t, join(root, 'B'), environment);
+  await Promise.all([a.call('connect', hub.account, hub.token), b.call('connect', hub.account, hub.token)]);
+  const [aStatus, bStatus] = await Promise.all([connected(a), connected(b)]);
+  await a.call('startOrchestration', aRepo, null, {
+    localAgent: 'claude', confirmMode: 'chat-and-guard', maxActiveWorkers: 1,
+  });
+  await b.call('startOrchestration', bRepo, null, { localAgent: 'claude' });
+  await Promise.all([a.call('configuration.configureDevice', true, 1), b.call('configuration.configureDevice', true, 1)]);
+  const aAgent = 'remote-agent:' + aStatus.deviceId + '/claude';
+  const bAgent = 'remote-agent:' + bStatus.deviceId + '/claude';
+  const run = (await a.call('orchestration.runCreate', { objective: 'Mixed dispatch' })).run;
+  await a.call('orchestration.setRunCrossDevice', { runId: run.id, enabled: true });
+  await assert.rejects(a.call('orchestration.delegateTask', { runId: run.id, agent: bAgent, task: 'Register project' }),
+    /B 未授权该项目/);
+  const [project] = await until(() => b.call('configuration.listProjects'), rows => rows.length);
+  await Promise.all([
+    a.call('configuration.authorizeProject', project.projectId, aRepo, true),
+    b.call('configuration.authorizeProject', project.projectId, bRepo, true),
+  ]);
+  await Promise.all([
+    until(() => a.call('orchestration.listRemoteAgents'), rows => rows.some(row => row.handle === bAgent && !row.reason)),
+    until(() => b.call('orchestration.listRemoteAgents'), rows => rows.some(row => row.handle === aAgent && !row.reason)),
+  ]);
+  const planInput = { runId: run.id, task: 'Plan the staff', taskKind: 'tests' };
+  const firstPlan = await a.call('orchestration.delegateTask', planInput);
+  assert.match(firstPlan.proposal.executionLabel, /本机 · claude/);
+  const local = (await a.call('orchestration.taskCreate', { runId: run.id, spec: 'First locally' })).task;
+  const remote = (await a.call('orchestration.taskCreate', { runId: run.id, spec: 'Then remotely' })).task;
+  await a.call('orchestration.coordinatorStart', {
+    runId: run.id, spec: 'Mix agents', cwd: aRepo, maxConcurrent: 1, autoSpawnWorkers: true,
+  });
+  await until(() => a.call('store.getLatestDispatchForTask', local.id), row => row?.executionLocation === 'local');
+  const pending = await until(() => a.call('store.getTask', remote.id), row => row.remoteProposal?.status === 'pending');
+  const [proposal] = (await a.call('orchestration.getSnapshot', run.id)).pendingProposals;
+  assert.equal(pending.remoteProposal.proposalId, proposal.id);
+  assert.equal(proposal.targetDeviceId, bStatus.deviceId);
+  assert.ok(proposal.executionLabel.endsWith(' · claude'));
+  assert.equal(await a.call('posts', 'dispatch.create'), 0);
+  assert.ok(!(await b.call('getSnapshot')).entities.task.some(row => row.objective === remote.spec));
+  assert.equal((await b.call('store.listDispatches')).length, 0);
+  await a.call('orchestration.recordUserPromptTurn', 'coordinator', 'pty');
+  const changed = await a.call('orchestration.delegateTask', {
+    ...planInput, confirmed: true, proposalId: firstPlan.proposal.id,
+  });
+  assert.match(changed.message, /方案不一致/);
+  assert.equal(changed.proposal.targetDeviceId, bStatus.deviceId);
+  await a.call('orchestration.recordUserPromptTurn', 'coordinator', 'pty');
+  const secondConfirmation = await a.call('orchestration.delegateTask', {
+    ...planInput, confirmed: true, proposalId: changed.proposal.id,
+  });
+  assert.equal(secondConfirmation.status, 'awaiting_confirmation');
+  assert.equal(await a.call('posts', 'dispatch.create'), 0);
+  await a.call('orchestration.rejectDispatchProposal', secondConfirmation.proposalId, 'Plan rejected in fixture');
+  await a.call('orchestration.approveDispatchProposal', proposal.id);
+  await until(() => a.call('store.getLatestDispatchForTask', remote.id), row => row?.hubTaskId);
+  await a.call('orchestration.coordinatorStop');
+
+  const bRun = (await b.call('orchestration.runCreate', { objective: 'Reverse dispatch' })).run;
+  const reverse = await b.call('orchestration.delegateTask', { runId: bRun.id, agent: aAgent, task: 'From B to A' });
+  assert.equal(reverse.status, 'awaiting_confirmation');
+  assert.equal(await b.call('posts', 'dispatch.create'), 0);
+  await b.call('orchestration.approveDispatchProposal', reverse.proposalId);
+  const proxy = await until(() => b.call('store.getLatestDispatchForTask', reverse.taskId), row => row?.hubTaskId);
+  const receiver = await until(async () => (await a.call('getSnapshot')).entities.task.find(row => row.id === proxy.hubTaskId));
+  assert.equal(receiver.targetDeviceId, aStatus.deviceId);
+  assert.equal(receiver.sourceDeviceId, bStatus.deviceId);
+  assert.equal(await b.call('posts', 'dispatch.create'), 1);
+});

@@ -53,6 +53,7 @@ test('orchestration settings validation and v2 migration preserve valid preferen
   assert.deepEqual(updated.settings, {
     confirmBeforeDispatch: 'always-ui',
     defaultWorktree: false,
+    defaultCrossDevice: false,
     peerMessagingMode: 'hub-only',
     agentProfiles: { gemini: { enabled: true, specialty: '调研与文档' } },
   });

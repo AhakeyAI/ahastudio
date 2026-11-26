@@ -1,4 +1,6 @@
 import type { CoordinatorRuntime, WorkerPaneCandidate } from './coordinator-runtime.js';
+import { mergeExecutionCandidates, selectAgentForTask } from './agent-roster.js';
+import type { RemoteAgentCandidate } from './remote-dispatch.js';
 import { parseRemoteAgent } from './dispatch-location-types.js';
 import { reconcileLifecycleMessage } from './lifecycle-reconciliation.js';
 import { ACTIVE_DISPATCH_STATUSES, isActiveLocalDispatch, isBlockedByFailedDependency, isTaskSettled } from './orchestration-lifecycle-graph.js';
@@ -489,6 +491,7 @@ export class Coordinator {
 
   private async dispatchReadyTasks(runId: string): Promise<void> {
     this.store.promoteReadyTasks(runId);
+    const unified = this.store.getRun(runId)?.crossDeviceEnabled === true && !this.options.workerCliId;
 
     const remote = parseRemoteAgent(this.options.workerCliId);
     if (remote) {
@@ -514,7 +517,7 @@ export class Coordinator {
       this.maxConcurrent - activeDispatches.length,
       this.store.getRemainingDispatchCapacity(),
     );
-    if (availableSlots <= 0) {
+    if (!unified && availableSlots <= 0) {
       return;
     }
 
@@ -544,20 +547,53 @@ export class Coordinator {
       }
     }
 
+    const remoteByCwd = new Map<string | undefined, RemoteAgentCandidate[]>();
+    const reserved = new Map<string, number>();
     for (const task of readyTasks) {
-      if (availableSlots <= 0 || this.stopRequested) {
+      if ((!unified && availableSlots <= 0) || this.stopRequested) {
         break;
       }
 
       const candidates = this.runtime.listWorkerCandidates(busyPaneIds);
-      let chosen: WorkerPaneCandidate | null = candidates[0] ?? null;
+      let selectedCliId = this.options.workerCliId;
+      if (unified) {
+        const cwd = task.worktreePath ?? this.options.cwd;
+        let remote = remoteByCwd.get(cwd);
+        if (!remote) {
+          remote = await this.runtime.listRemoteCandidates?.(cwd) ?? [];
+          remoteByCwd.set(cwd, remote);
+        }
+        if (this.stopRequested) break;
+        const local = (this.runtime.listLocalCodingAgents?.() ?? []).filter(entry =>
+          this.options.autoSpawnWorkers !== false || candidates.some(pane => pane.agentId === entry.cliId));
+        const roster = mergeExecutionCandidates(local, remote.map(candidate => ({
+          ...candidate, availableSlots: Math.max(0, candidate.availableSlots - (reserved.get(candidate.deviceId) ?? 0)),
+        })), availableSlots);
+        if (!roster.some(entry => entry.available)) continue;
+        const selected = selectAgentForTask({ roster });
+        if (selected.remote && this.runtime.dispatchRemote) {
+          const target = selected.remote;
+          try {
+            const result = await this.runtime.dispatchRemote(task, target, this.options.coordinatorHandle, cwd, selected.reason);
+            if ('status' in result) reserved.set(target.deviceId, (reserved.get(target.deviceId) ?? 0) + 1);
+          } catch (error) {
+            console.warn('[orchestration] Remote proposal failed:', error);
+          }
+          continue;
+        }
+        if (selected.remote) continue;
+        selectedCliId = selected.cliId;
+      }
+      let chosen: WorkerPaneCandidate | null = (unified
+        ? candidates.find(candidate => candidate.agentId === selectedCliId)
+        : candidates[0]) ?? null;
 
       if (!chosen && this.options.autoSpawnWorkers !== false && this.runtime.spawnWorker) {
         try {
           chosen = await this.runtime.spawnWorker({
             runId,
             task,
-            cliId: this.options.workerCliId,
+            cliId: selectedCliId,
             cwd: task.worktreePath ?? this.options.cwd,
           });
         } catch (err) {
