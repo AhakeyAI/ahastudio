@@ -32,6 +32,8 @@ export interface CreateHeldProposalInput extends RemoteProposalFields {
   planSummary: string;
   requestedAgent: string;
   resolvedAgent: string;
+  executionLabel?: string;
+  selectionReason?: string;
   taskKind: OrchestrationTaskKind | null;
   worktree: boolean;
   model: string | null;
@@ -254,6 +256,8 @@ export class DispatchProposalManager {
       planSummary: input.planSummary,
       requestedAgent: input.requestedAgent,
       resolvedAgent: input.resolvedAgent,
+      ...(input.executionLabel ? { executionLabel: input.executionLabel } : {}),
+      ...(input.selectionReason ? { selectionReason: input.selectionReason } : {}),
       taskKind: input.taskKind,
       worktree: input.worktree,
       model: input.model,

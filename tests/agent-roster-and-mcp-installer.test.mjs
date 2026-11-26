@@ -38,6 +38,7 @@ import {
 import {
   DEFAULT_AGENT_SPECIALTIES,
   buildAgentRoster,
+  mergeExecutionCandidates,
   selectAgentForTask,
 } from '../dist-electron/orchestration/agent-roster.js';
 import {
@@ -155,6 +156,7 @@ test('normalizeOrchestrationSettings and buildOrchestrationSettingsUpdate enforc
   assert.deepEqual(step1.settings, {
     confirmBeforeDispatch: 'always-ui',
     defaultWorktree: false,
+    defaultCrossDevice: false,
     peerMessagingMode: 'controlled-p2p',
     agentProfiles: {
       codex: { enabled: true, specialty: '代码审查', defaultModel: 'gpt-5-codex', defaultEffort: 'high' },
@@ -313,6 +315,34 @@ test('buildAgentRoster combines inventory, settings, hooks, MCP, and idle panes'
 
   assert.equal(byId.kimi.mcpMode, 'cli-fallback');
   assert.equal(byId.kimi.mcpReady, false);
+});
+
+test('cross-device candidate scoring preserves local ranking and distinguishes Agent locations', () => {
+  const local = buildAgentRoster({ inventory: [
+    { id: 'claude', label: 'Claude Code', command: 'claude', binaryPath: '/bin/claude', installed: true },
+    { id: 'codex', label: 'Codex', command: 'codex', binaryPath: '/bin/codex', installed: true },
+  ] });
+  const remote = (deviceId, agentId, availableSlots, reason) => ({
+    deviceId, agentId, availableSlots, reason, projectId: 'project',
+    handle: `remote-agent:${deviceId}/${agentId}`, deviceName: deviceId,
+    authorized: !reason, acceptingTasks: true, full: false, online: true,
+  });
+  const b = remote('B', 'codex', 1);
+  const c = remote('C', 'codex', 2);
+  const denied = remote('D', 'codex', 8, 'B 未授权该项目');
+  const select = (locals, slots, remotes = [b, c, denied], opts = {}) => {
+    const roster = mergeExecutionCandidates(locals, remotes, slots);
+    return selectAgentForTask({ roster, taskKind: 'tests', ...opts });
+  };
+  assert.deepEqual(select(local, 1), selectAgentForTask({ roster: local, taskKind: 'tests' }));
+  assert.equal(select(local.filter(entry => entry.cliId === 'claude'), 1).remote.handle, c.handle);
+  assert.equal(select(local, 0).remote.handle, c.handle);
+  assert.equal(select(local, 1, [b, c], { taskKind: 'review' }).remote, undefined);
+  assert.equal(select(local, 1, [b, c], { preferIdle: true }).remote, undefined);
+  const combined = mergeExecutionCandidates(local, [denied], 0);
+  assert.equal(combined[0].reason, '本机名额已满');
+  assert.equal(combined.find(entry => entry.handle === denied.handle).reason, denied.reason);
+  assert.throws(() => selectAgentForTask({ roster: combined, taskKind: 'tests' }), /不可用|禁用/);
 });
 
 test('selectAgentForTask handles explicit aliases, auto taskKind affinity, heterogeneous review, idle boost, and errors', () => {

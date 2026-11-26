@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { parseRemoteAgent, type RemoteTarget } from './dispatch-location-types.js';
+import { parseRemoteAgent, type RemoteAgentSelection, type RemoteTarget } from './dispatch-location-types.js';
+import { mergeExecutionCandidates, selectAgentForTask } from './agent-roster.js';
 import { RemoteDispatchService, type RemoteDispatchOptions, type RemoteAgentCandidate } from './remote-dispatch.js';
 import type { RemoteWorkerLaunchKey, RemoteWorkerService } from './remote-worker.js';
 import { existsSync } from 'node:fs';
@@ -214,6 +215,7 @@ export interface OrchestrationAgentSelectionResult {
   effort: string | null;
   idlePaneId: string | null;
   fallbacks: string[];
+  remote?: RemoteAgentCandidate;
 }
 
 export type OrchestrationDelegateTaskResult =
@@ -6713,6 +6715,12 @@ export class OrchestrationService {
     });
   }
 
+  listCodingAgentAvailability(callerPaneId?: string | null): OrchestrationAgentRosterEntry[] {
+    const roster = this.listCodingAgents(callerPaneId);
+    const run = this.runCurrent({ from: callerPaneId ?? undefined }).run;
+    return run?.crossDeviceEnabled ? mergeExecutionCandidates(roster, [], this.store.getRemainingDispatchCapacity()) : roster;
+  }
+
   listRemoteAgents(callerPaneId?: string | null, cwd?: string): Promise<RemoteAgentCandidate[]> {
     return this.remoteDispatch?.listAgents(cwd ?? this.remoteDispatchCwd(callerPaneId ?? 'coordinator')) ??
       Promise.resolve([]);
@@ -7955,17 +7963,18 @@ export class OrchestrationService {
       ? false
       : (input.worktree ?? this.getDefaultWorktreeDep?.() ?? true);
     const requestedAgent = input.agent?.trim() || 'auto';
-    const remote = parseRemoteAgent(requestedAgent);
-    if (remote) {
+    const explicitRemote = parseRemoteAgent(requestedAgent);
+    const launchRemote = async (remote: RemoteAgentSelection, approvedRef?: string,
+      selected?: RemoteAgentCandidate, reason?: string, plannedRunId?: string): Promise<OrchestrationDelegateTaskResult> => {
       if (isAdversarialReview || effectiveTaskKind === 'review' || input.terminal) {
         throw new OrchestrationError('operation_rejected', '评审在本机执行，远端派发使用独立 Worker。');
       }
-      const prior = input.proposalId ? this.store.getRemoteDispatchApproval(input.proposalId) : undefined;
-      if (input.proposalId && (!prior || prior.proposal.coordinatorPaneId !== from)) {
+      const prior = approvedRef ? this.store.getRemoteDispatchApproval(approvedRef) : undefined;
+      if (approvedRef && (!prior || prior.proposal.coordinatorPaneId !== from)) {
         throw new OrchestrationError('operation_rejected', '远端派发需要当前提案的用户批准。');
       }
       const task = prior && this.store.requireTask(prior.taskId);
-      const runId = task ? task.runId : this.resolveRunIdForCaller(input.runId, from);
+      const runId = task ? task.runId : this.resolveRunIdForCaller(plannedRunId ?? input.runId, from);
       if (task && (task.spec !== taskText || task.taskTitle !== taskTitle ||
           JSON.stringify(task.taskContext ?? null) !== JSON.stringify(normalizedTaskContext))) {
         throw new OrchestrationError('operation_rejected', '任务内容已变更，请重新确认远端派发。');
@@ -7979,8 +7988,8 @@ export class OrchestrationService {
           }).task,
         }),
         selection: remote, from, cwd: this.remoteDispatchCwd(from, task || undefined, input.callerCwd),
-        role, model: input.model, effort: input.effort, proposalId: input.proposalId,
-        projectId: input.projectId, taskVersion: input.taskVersion,
+        role, model: input.model, effort: input.effort, proposalId: approvedRef,
+        projectId: input.projectId ?? selected?.projectId, taskVersion: input.taskVersion, selectionReason: reason,
       });
       if ('status' in result) return result;
       return {
@@ -7988,8 +7997,26 @@ export class OrchestrationService {
         dispatch: result.dispatch, task: this.store.requireTask(result.dispatch.taskId), run: this.store.requireRun(runId),
         ptyId: null, worktreePath: null, branch: null,
       };
-    }
-    const roster = this.listCodingAgents(from);
+    };
+    if (explicitRemote) return launchRemote(explicitRemote, input.proposalId);
+
+    const explicitRunId = input.runId?.trim();
+    const inferredRunId =
+      explicitRunId ||
+      reviewRunTarget?.id ||
+      reviewTargetDispatch?.runId ||
+      (input.callerPaneId === undefined
+        ? this.inferRunIdOptional(from)
+        : this.resolveBoardMemberForPane(from)?.runId) ||
+      null;
+    const targetRunForAuth = inferredRunId ? this.store.getRun(inferredRunId) : null;
+    const unified = targetRunForAuth?.crossDeviceEnabled === true && requestedAgent.toLowerCase() === 'auto' &&
+      !isAdversarialReview && effectiveTaskKind !== 'review' && !input.terminal;
+    const localRoster = this.listCodingAgents(from);
+    const roster = unified
+      ? mergeExecutionCandidates(localRoster, await this.listRemoteAgents(from, input.callerCwd),
+        this.store.getRemainingDispatchCapacity())
+      : localRoster;
     const coordinatorCliId =
       this.agentStatusStore.get(from)?.agentId ??
       this.terminalTracker?.getTerminal(from)?.cliId ??
@@ -8011,11 +8038,13 @@ export class OrchestrationService {
     let resolvedModel: string | undefined = input.model?.trim() || undefined;
     let resolvedEffort: string | undefined = input.effort?.trim() || undefined;
     let fallbacks: string[] = [];
+    let selectedRemote: RemoteAgentCandidate | undefined;
+    const select = unified ? selectAgentForTask : this.selectAgentForTaskDep;
 
-    if (this.selectAgentForTaskDep && roster.length > 0) {
+    if (select && (unified || roster.length > 0)) {
       let selection: OrchestrationAgentSelectionResult;
       try {
-        selection = this.selectAgentForTaskDep({
+        selection = select({
           roster,
           requestedAgent,
           taskKind: effectiveTaskKind ?? null,
@@ -8032,6 +8061,7 @@ export class OrchestrationService {
         );
       }
       resolvedAgent = selection.cliId;
+      selectedRemote = selection.remote;
       selectionReason = selection.reason;
       if (!resolvedModel && selection.model) {
         resolvedModel = selection.model;
@@ -8062,24 +8092,18 @@ export class OrchestrationService {
       resolvedEffort = undefined;
     }
 
+    const executionLabel = unified
+      ? (selectedRemote?.deviceName ?? '本机') + ' · ' +
+        (selectedRemote?.agentId ?? localRoster.find(entry => entry.cliId === resolvedAgent)?.label ?? resolvedAgent)
+      : undefined;
     const planSummary =
       input.planSummary?.trim() ||
-      (role ? `@${role} (${resolvedAgent}): ${firstLine}` : `${resolvedAgent}: ${firstLine}`);
-    const explicitRunId = input.runId?.trim();
-    const inferredRunId =
-      explicitRunId ||
-      reviewRunTarget?.id ||
-      reviewTargetDispatch?.runId ||
-      (input.callerPaneId === undefined
-        ? this.inferRunIdOptional(from)
-        : this.resolveBoardMemberForPane(from)?.runId) ||
-      null;
+      (role ? `@${role} (${executionLabel ?? resolvedAgent}): ${firstLine}` : `${executionLabel ?? resolvedAgent}: ${firstLine}`);
     let dispatchRunId = explicitRunId ?? reviewRunTarget?.id ?? reviewTargetDispatch?.runId;
     if (explicitRunId && input.callerPaneId !== undefined) {
       this.resolveBoardCallerContext({ from: input.callerPaneId, runId: explicitRunId });
     }
     const isReviewDispatch = Boolean(reviewTargetDispatch || reviewRunTarget);
-    const targetRunForAuth = inferredRunId ? this.store.getRun(inferredRunId) : null;
     const requestedAuthorizeReviews =
       typeof input.authorizeReviews === 'boolean' ? input.authorizeReviews : undefined;
     const proposalInput = {
@@ -8092,10 +8116,13 @@ export class OrchestrationService {
       requestedAgent,
       resolvedAgent,
       taskKind: effectiveTaskKind ?? null,
-      worktree,
+      worktree: selectedRemote ? true : worktree,
       model: resolvedModel ?? null,
       effort: resolvedEffort ?? null,
       terminal: input.terminal?.trim() || null,
+      ...(executionLabel ? { executionLabel, selectionReason } : {}),
+      ...(selectedRemote ? { targetDeviceId: selectedRemote.deviceId, projectId: selectedRemote.projectId,
+        agentId: selectedRemote.agentId } : {}),
       ...(requestedAuthorizeReviews !== undefined
         ? { authorizeReviews: requestedAuthorizeReviews }
         : {}),
@@ -8133,7 +8160,7 @@ export class OrchestrationService {
         if (isReviewDispatch || guard.proposal.authorizeReviews === true) {
           grantRunAutoReview = true;
         }
-      } else if (confirmMode === 'always-ui') {
+      } else if (confirmMode === 'always-ui' && !selectedRemote) {
         const held = await this.proposals.createHeldProposal(proposalInput, signal);
         if (held.decision !== 'approved') {
           return {
@@ -8178,6 +8205,10 @@ export class OrchestrationService {
       }
     }
 
+    if (selectedRemote) {
+      return launchRemote(selectedRemote, undefined, selectedRemote, selectionReason, dispatchRunId ?? inferredRunId ?? undefined);
+    }
+
     const candidates = input.terminal?.trim()
       ? [resolvedAgent]
       : [resolvedAgent, ...fallbacks.filter((cli) => cli !== resolvedAgent)];
@@ -8188,7 +8219,7 @@ export class OrchestrationService {
       const candidateCli = candidates[i]!;
       const isFallback = i > 0;
       const candidateProfile = isFallback
-        ? roster.find((entry) => entry.cliId === candidateCli)
+          ? localRoster.find((entry) => entry.cliId === candidateCli)
         : undefined;
       const candidateModel = isFallback
         ? (candidateProfile?.defaultModel ?? undefined)

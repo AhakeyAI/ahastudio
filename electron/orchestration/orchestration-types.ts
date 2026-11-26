@@ -183,6 +183,9 @@ export interface OrchestrationIdlePaneInfo {
 
 export interface OrchestrationAgentRosterEntry {
   cliId: string;
+  handle?: string;
+  reason?: string;
+  remote?: import('./remote-dispatch.js').RemoteAgentCandidate;
   label: string;
   command: string;
   installed: boolean;
@@ -216,6 +219,8 @@ export interface OrchestrationDispatchProposal extends RemoteProposalFields {
   planSummary: string;
   requestedAgent: string;
   resolvedAgent: string;
+  executionLabel?: string;
+  selectionReason?: string;
   taskKind: OrchestrationTaskKind | null;
   worktree: boolean;
   model: string | null;

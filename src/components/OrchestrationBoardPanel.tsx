@@ -1059,6 +1059,9 @@ export function OrchestrationBoardPanel({
           <p className="obp-inline-card-text" title={proposal.task}>
             {proposal.planSummary?.trim() || proposal.task}
           </p>
+          {proposal.executionLabel && <p className="obp-inline-card-text" title={proposal.selectionReason}>
+            {proposal.executionLabel}
+          </p>}
           {context && (
             <details className="obp-proposal-context">
               <summary className="obp-proposal-context-toggle">

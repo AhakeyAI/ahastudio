@@ -991,6 +991,8 @@ export interface OrchestrationDispatchProposal {
   planSummary: string;
   requestedAgent: string;
   resolvedAgent: string;
+  executionLabel?: string;
+  selectionReason?: string;
   taskKind: OrchestrationTaskKind | null;
   worktree: boolean;
   model: string | null;

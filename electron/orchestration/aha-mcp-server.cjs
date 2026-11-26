@@ -161,6 +161,9 @@ function buildDelegateTaskTool(ctx) {
     descParts.push(
       'Local confirmation rule (2-step): before spawning local workers on a new user request, first call delegate_task with confirmed=false (and authorizeReviews=true when you plan to review completed work) to register the dispatch plan without spawning, then briefly ask the user in one natural sentence to confirm the role, Coding Agent, task, worktree isolation, and automatic post-work heterogeneous review; after the user replies to confirm, call delegate_task with confirmed=true and the original proposalId. Once confirmed with authorizeReviews=true (or after confirming one review in this Run), subsequent reviewOf / reviewRun dispatches in the same Run start without re-prompting the user.'
     );
+    if (ctx?.crossDeviceEnabled) {
+      descParts.push('For auto selection, the same two-step plan names the execution device. Confirming a plan that selects a remote agent creates a separate board proposal for the user to approve.');
+    }
   } else if (confirmMode === 'always-ui') {
     descParts.push(
       'This call waits for the user to approve (or adjust agent/worktree) in the AhaStation UI.'
@@ -702,7 +705,7 @@ function buildToolsForContext(ctx) {
 function formatAgentsText(agents, remoteAgents) {
   const local = (agents ?? [])
     .map((a) => {
-      const status = a.available ? 'available' : !a.installed ? 'not-installed' : 'disabled';
+      const status = a.reason ?? (a.available ? 'available' : !a.installed ? 'not-installed' : 'disabled');
       const idle =
         Array.isArray(a.idlePanes) && a.idlePanes.length > 0
           ? `, idlePanes=[${a.idlePanes.map((p) => p.ptyId).join(', ')}]`
@@ -770,7 +773,8 @@ function formatDelegateResultText(res) {
       res.message || 'Dispatch requires user confirmation before starting.',
       `Proposal: ${p.id || ''}`,
       ...(p.role ? [`Role: @${p.role}`] : []),
-      `Agent: ${p.resolvedAgent || p.requestedAgent || 'auto'}`,
+      `Agent: ${p.executionLabel || p.resolvedAgent || p.requestedAgent || 'auto'}`,
+      ...(p.selectionReason ? [`Selection: ${p.selectionReason}`] : []),
       `Worktree: ${p.worktree ? 'yes' : 'no'}`,
       ...(p.planSummary ? [`Plan: ${p.planSummary}`] : []),
     ];

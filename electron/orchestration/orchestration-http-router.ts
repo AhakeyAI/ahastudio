@@ -832,7 +832,7 @@ export async function dispatchOrchestrationHttpAction(
       case 'agents': {
         const parsed = agentsSchema.parse(payload);
         result = {
-          agents: service.listCodingAgents(parsed.callerPaneId ?? context.callerPaneId ?? null),
+          agents: service.listCodingAgentAvailability(parsed.callerPaneId ?? context.callerPaneId ?? null),
           remoteAgents: await service.listRemoteAgents(parsed.callerPaneId ?? context.callerPaneId ?? null),
         };
         break;

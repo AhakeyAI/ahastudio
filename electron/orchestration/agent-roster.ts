@@ -10,6 +10,8 @@ import {
   type OrchestrationSettings,
   type OrchestrationTaskKind,
 } from '../store.js';
+import type { OrchestrationAgentRosterEntry } from './orchestration-types.js';
+export type { OrchestrationAgentRosterEntry } from './orchestration-types.js';
 
 export const DEFAULT_AGENT_SPECIALTIES: Record<string, string> = {
   claude: '复杂架构设计、长上下文重构、跨模块实现与方案拆解',
@@ -28,22 +30,6 @@ export interface OrchestrationIdlePaneInfo {
   ptyId: string;
   cliId: string;
   cwd: string | null;
-}
-
-export interface OrchestrationAgentRosterEntry {
-  cliId: string;
-  label: string;
-  command: string;
-  installed: boolean;
-  enabled: boolean;
-  available: boolean;
-  specialty: string;
-  defaultModel: string | null;
-  defaultEffort: string | null;
-  hooksInstalled: boolean;
-  mcpMode: 'launch-arg' | 'config' | 'cli-fallback';
-  mcpReady: boolean;
-  idlePanes: OrchestrationIdlePaneInfo[];
 }
 
 export interface BuildAgentRosterDeps {
@@ -74,6 +60,28 @@ export interface SelectedAgentResult {
   effort: string | null;
   idlePaneId: string | null;
   fallbacks: string[];
+  remote?: OrchestrationAgentRosterEntry['remote'];
+}
+
+export function mergeExecutionCandidates(
+  local: readonly OrchestrationAgentRosterEntry[],
+  remote: readonly NonNullable<OrchestrationAgentRosterEntry['remote']>[],
+  localSlots: number,
+): OrchestrationAgentRosterEntry[] {
+  return [
+    ...local.map(entry => entry.available && localSlots <= 0
+      ? { ...entry, available: false, reason: '本机名额已满' } : entry),
+    ...remote.filter(candidate => candidate.projectId).map((candidate): OrchestrationAgentRosterEntry => {
+      const reason = candidate.reason ?? (candidate.availableSlots <= 0 ? '设备已满额' : undefined);
+      return {
+        cliId: candidate.agentId, handle: candidate.handle, reason, remote: candidate,
+        label: candidate.agentId, command: candidate.agentId, installed: true, enabled: true,
+        available: !reason, specialty: DEFAULT_AGENT_SPECIALTIES[candidate.agentId] ?? '',
+        defaultModel: null, defaultEffort: null, hooksInstalled: false, mcpMode: 'cli-fallback',
+        mcpReady: false, idlePanes: [],
+      };
+    }),
+  ];
 }
 
 const CLI_ALIASES: Record<string, string> = {
@@ -205,7 +213,8 @@ function rankCandidates(
   const authorSet = opts.authorCliIds ?? new Set<string>();
   return candidates
     .map((entry, index) => {
-      let score = affinityScore(entry.cliId, opts.taskKind);
+      const taskScore = affinityScore(entry.cliId, opts.taskKind);
+      let score = taskScore;
       let heterogeneousReview = false;
       if (opts.taskKind === 'review') {
         if (authorSet.size > 0) {
@@ -229,9 +238,17 @@ function rankCandidates(
       if (entry.mcpReady) {
         score += 0.5;
       }
-      return { entry, score, index, heterogeneousReview, usedIdleBoost };
+      return { entry, score, taskScore, index, heterogeneousReview, usedIdleBoost };
     })
-    .sort((a, b) => (b.score !== a.score ? b.score - a.score : a.index - b.index));
+    .sort((a, b) => {
+      if (a.entry.remote && b.entry.remote) {
+        return b.taskScore - a.taskScore || b.entry.remote.availableSlots - a.entry.remote.availableSlots || a.index - b.index;
+      }
+      if (a.entry.remote || b.entry.remote) {
+        return b.taskScore - a.taskScore || Number(Boolean(a.entry.remote)) - Number(Boolean(b.entry.remote));
+      }
+      return b.score - a.score || a.index - b.index;
+    });
 }
 
 export function selectAgentForTask(opts: SelectAgentForTaskOptions): SelectedAgentResult {
@@ -251,7 +268,8 @@ export function selectAgentForTask(opts: SelectAgentForTaskOptions): SelectedAge
     if (normalized) authorCliIds.add(normalized);
   }
   const availableEntries = opts.roster.filter(
-    (entry) => entry.available && !excluded.has(entry.cliId),
+    (entry) => entry.available && !excluded.has(entry.cliId) &&
+      !(entry.remote && (opts.taskKind === 'review' || opts.preferIdle)),
   );
 
   const rawRequested = opts.requestedAgent?.trim();
@@ -263,7 +281,7 @@ export function selectAgentForTask(opts: SelectAgentForTaskOptions): SelectedAge
       : [];
 
   if (normalizedRequested && normalizedRequested !== 'auto') {
-    const entry = opts.roster.find((item) => item.cliId === normalizedRequested);
+    const entry = opts.roster.find((item) => !item.remote && item.cliId === normalizedRequested);
     if (!entry) {
       throw new Error(`未识别的 Coding Agent: ${rawRequested}`);
     }
@@ -295,7 +313,7 @@ export function selectAgentForTask(opts: SelectAgentForTaskOptions): SelectedAge
     const fallbackPool =
       heterogeneousReviewPool.length > 0
         ? heterogeneousReviewPool.filter((item) => item.cliId !== entry.cliId)
-        : availableEntries.filter((item) => item.cliId !== entry.cliId);
+      : availableEntries.filter((item) => !item.remote && item.cliId !== entry.cliId);
     const fallbacks = rankCandidates(fallbackPool, {
       taskKind: opts.taskKind,
       coordinatorCliId,
@@ -358,6 +376,7 @@ export function selectAgentForTask(opts: SelectAgentForTaskOptions): SelectedAge
     effort: top.entry.defaultEffort,
     idlePaneId:
       opts.preferIdle && top.entry.idlePanes.length > 0 ? top.entry.idlePanes[0].ptyId : null,
-    fallbacks: ranked.slice(1).map((item) => item.entry.cliId),
+    fallbacks: ranked.slice(1).filter(item => !item.entry.remote).map(item => item.entry.cliId),
+    ...(top.entry.remote ? { remote: top.entry.remote } : {}),
   };
 }

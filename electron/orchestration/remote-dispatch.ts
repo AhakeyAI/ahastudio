@@ -56,6 +56,7 @@ type ProposalRequest = ({
   role?: string;
   model?: string;
   effort?: string;
+  selectionReason?: string;
   proposalId?: string;
   projectId?: string;
   taskVersion?: number;
@@ -421,6 +422,8 @@ export class RemoteDispatchService {
         files, acceptance: payload.taskContext?.acceptance,
       },
       planSummary: title, requestedAgent: target.agentId, resolvedAgent: target.agentId,
+      executionLabel: deviceName + ' · ' + target.agentId,
+      selectionReason: input.selectionReason ?? '指定远端 Agent',
       taskKind: 'implementation', worktree: true, model: payload.model, effort: payload.effort, terminal: null,
       targetDeviceId: target.deviceId, projectId: target.projectId, agentId: target.agentId, taskVersion,
     }, undefined, proposal => {

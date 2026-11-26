@@ -921,7 +921,7 @@ export function registerOrchestrationIpc(ctx: IpcContext): { dispose: () => void
     authorize,
     authorizeError,
     handler: ({ callerPaneId }) => runAction(async () => ({
-      agents: requireService().listCodingAgents(callerPaneId ?? null),
+      agents: requireService().listCodingAgentAvailability(callerPaneId ?? null),
       remoteAgents: await requireService().listRemoteAgents(callerPaneId ?? null),
     })),
   });
