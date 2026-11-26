@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { runGitCommand } from '../git/git-exec.js';
+import { isGitAuthenticationError, runGitCommand } from '../git/git-exec.js';
 import { normalizeGithubRepository } from '../collaboration/repository-identity.js';
 
 export interface RemoteSnapshot {
@@ -11,7 +11,7 @@ export interface RemoteSnapshot {
 
 export class RemoteResultFetchError extends Error {
   constructor(stderr: string, redact: (text: string) => string) {
-    const advice = /authenticat|could not read (?:username|password)|terminal prompts disabled|permission denied|repository not found|HTTP (?:401|403)/i.test(stderr)
+    const advice = isGitAuthenticationError(stderr)
       ? '认证或访问失败。请在此仓库的终端运行一次 git fetch origin，完成 GitHub 登录并确认仓库访问权限。'
       : /could(?:n.t| not) find (?:remote )?ref|remote branch .* not found|no such ref/i.test(stderr)
         ? '找不到成果分支。请核对该分支是否仍在 origin 上。'

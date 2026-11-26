@@ -7,7 +7,8 @@ import { encryptDeviceCredential, decryptDeviceCredential, LocalCredentialError 
 import { assertHubCommand, assertHubSnapshot, commandContent, type HubCommand, type HubEntity, type HubSnapshot } from './protocol.js';
 import { CollaborationState, type DeviceConfig, type DispatchCancellation } from './state.js';
 import { CollaborationConfiguration } from './configuration.js';
-import type { GitHubCli } from './github-cli.js';
+import { runGitHubCli, type GitHubCli } from './github-cli.js';
+import { RepositoryPreparer } from './repository-preparer.js';
 
 export interface CollaborationAccount {
   hubUrl: string;
@@ -74,6 +75,7 @@ function registrationConfig(): DeviceConfig {
 
 export class CollaborationService {
   readonly configuration: CollaborationConfiguration;
+  private readonly repositoryPreparer: RepositoryPreparer;
   private readonly state: CollaborationState;
   private readonly fetcher: typeof fetch;
   private readonly loaded: Promise<void>;
@@ -96,6 +98,9 @@ export class CollaborationService {
     this.configuration = new CollaborationConfiguration(this.state, () => this.key && this.connection ? {
       key: this.key, snapshot: this.projected, connection: this.connection, link: this.connection.connectedLink,
     } : undefined, options.listAgents ?? (() => []), () => this.notifyChange(), options.github);
+    this.repositoryPreparer = new RepositoryPreparer(this.state, this.configuration, () =>
+      this.key && this.projected ? { key: this.key, snapshot: this.projected, connected: this.status.connected } : undefined,
+      options.github ?? runGitHubCli);
     this.fetcher = options.fetch ?? fetch;
     this.loaded = this.state.load();
     void this.loaded.catch(() => {});
@@ -255,6 +260,7 @@ export class CollaborationService {
     await this.pendingOpen;
     await Promise.allSettled([...this.inFlight.values()].map(value => value.job));
     await this.draining;
+    await this.repositoryPreparer.close();
     await this.configuration.waitForPending();
     await this.state.flush();
   }
@@ -594,6 +600,7 @@ export class CollaborationService {
   }
 
   private notifyChange(): void {
+    this.repositoryPreparer.synchronize();
     for (const listener of this.changeListeners) {
       try { listener(); }
       catch (error) { console.warn('[collaboration] Listener failed:', error); }

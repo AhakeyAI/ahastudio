@@ -29,6 +29,7 @@ async function main() {
   let dropAction;
   let githubFixture = {};
   const githubCalls = [];
+  let releaseGitHubRepository;
   let holdIdentity = false;
   let delayDispatch = false;
   let holdSnapshot;
@@ -84,6 +85,9 @@ async function main() {
       if (args[0] === 'api') {
         const resource = args[3];
         if (resource === 'user') return JSON.stringify({ login: githubFixture.login, type: 'User' });
+        if (githubFixture.holdRepository === resource) {
+          await new Promise(resolve => { releaseGitHubRepository = resolve; });
+        }
         if (githubFixture.repositories?.[resource]) return JSON.stringify(githubFixture.repositories[resource]);
       }
       throw new Error('Unexpected fixture GitHub request');
@@ -148,6 +152,10 @@ async function main() {
       else if (method === 'advanceClock') clockOffset += args[0];
       else if (method === 'setFixtureGitHub') githubFixture = args[0];
       else if (method === 'fixtureGitHubCalls') value = githubCalls;
+      else if (method === 'releaseFixtureGitHub') {
+        githubFixture.holdRepository = undefined;
+        releaseGitHubRepository?.();
+      }
       else if (method === 'workerHookState') value = agentStatusStore.ingestHookEvent({
         ptyId: args[0], agentId: 'claude', state: args[1],
       });

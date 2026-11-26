@@ -7,7 +7,7 @@ export const git = (cwd, ...args) => execFileSync('git', ['-C', cwd, ...args], {
   windowsHide: true, encoding: 'utf8',
 }).trim();
 
-export async function createDispatchRepositories(root) {
+export async function createDispatchRepositories(root, { cloneForB = true } = {}) {
   const origin = 'https://github.com/fixture/remote-origin';
   const aRepo = join(root, 'repo-a');
   const bRepo = join(root, 'repo-b');
@@ -18,9 +18,9 @@ export async function createDispatchRepositories(root) {
   git(aRepo, 'add', 'test.txt');
   git(aRepo, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@local.invalid', 'commit', '-qm', 'Initial');
   git(root, 'clone', '--bare', '-q', aRepo, remote);
-  git(root, 'clone', '-q', remote, bRepo);
+  if (cloneForB) git(root, 'clone', '-q', remote, bRepo);
   git(aRepo, 'remote', 'add', 'origin', origin);
-  git(bRepo, 'remote', 'set-url', 'origin', origin);
+  if (cloneForB) git(bRepo, 'remote', 'set-url', 'origin', origin);
   const gitConfig = join(root, 'git-config');
   await writeFile(gitConfig, '[url "' + pathToFileURL(remote).href + '"]\n\tinsteadOf = ' + origin + '\n');
   git(aRepo, 'config', 'user.name', 'Fixture');

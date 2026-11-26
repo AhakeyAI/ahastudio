@@ -25,6 +25,22 @@ export interface LocalDevice {
   reportDeviceConfig?: boolean;
   projects?: Record<string, ProjectAuthorization>;
   autoPrepare?: AutoPrepareSettings;
+  preparations?: Record<string, PreparationState>;
+}
+
+export type PreparationFailure = 'CREDENTIAL_MISSING' | 'REPOSITORY_NOT_OWNED' |
+  'REPOSITORY_NOT_PRIVATE' | 'TARGET_EXISTS' | 'PREPARE_FAILED';
+
+export interface PreparationState {
+  projectId: string;
+  operationId: string;
+  settingsRevision: number;
+  bindingRevision: number;
+  status: 'preparing' | 'ready' | 'failed';
+  reasonCode?: PreparationFailure;
+  reason?: string;
+  stageDirectory?: string;
+  pendingReport?: string;
 }
 
 export interface AutoPrepareSettings {

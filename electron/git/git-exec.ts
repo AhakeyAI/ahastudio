@@ -8,6 +8,10 @@ const DEFAULT_MAX_BYTES = 4 * 1024 * 1024;
 const WINDOWS_DEVICE_RE = /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\.|$)/i;
 const WINDOWS_DRIVE_ABS_RE = /^[a-zA-Z]:[\\/]/;
 
+export function isGitAuthenticationError(stderr: string): boolean {
+  return /authenticat|could not read (?:username|password)|terminal prompts disabled|permission denied|repository not found|HTTP (?:401|403)/i.test(stderr);
+}
+
 let cachedGitBinary: string | null | undefined;
 
 function getGitBinary(): string {

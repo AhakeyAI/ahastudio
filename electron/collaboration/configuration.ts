@@ -7,7 +7,7 @@ import { requireGitHubLogin, runGitHubCli, type GitHubCli } from './github-cli.j
 import { HubHttpError, type HubConnection, type HubLink } from './connection.js';
 import { inspectProjectMount, sameProjectPath, sameRepositoryIdentity } from './local-project-access.js';
 import type { HubEntity, HubSnapshot } from './protocol.js';
-import type { AutoPrepareSettings, CollaborationState, DeviceConfig, ProjectAuthorization } from './state.js';
+import type { AutoPrepareSettings, CollaborationState, DeviceConfig, LocalDevice, ProjectAuthorization } from './state.js';
 import type { RepositoryIdentity } from './types.js';
 
 interface ConfigurationScope {
@@ -110,7 +110,10 @@ export class CollaborationConfiguration {
     return this.state.device(key)!.config;
   }
 
-  async authorizeProject(projectId: string, directory: string, allowRemotePush = false, allowOriginApproval = false): Promise<ProjectAuthorization> {
+  async authorizeProject(
+    projectId: string, directory: string, allowRemotePush = false, allowOriginApproval = false,
+    preparation?: { key: string; settingsRevision: number; operationId: string; projectRevision: number },
+  ): Promise<ProjectAuthorization> {
     if (typeof allowRemotePush !== 'boolean' || typeof allowOriginApproval !== 'boolean') throw new Error('项目授权设置无效');
     const scope = this.requireScope();
     const project = this.project(scope, projectId);
@@ -119,16 +122,30 @@ export class CollaborationConfiguration {
     await this.state.updateDevice(scope.key, device => {
       this.assertScope(scope.key);
       const grants = device!.projects ??= {};
-      if (Object.values(grants).some(grant => grant.projectId !== projectId && grant.authorized &&
+      const prepared = device!.preparations?.[projectId];
+      if (preparation && (preparation.key !== scope.key ||
+          preparation.settingsRevision !== device!.autoPrepare?.revision || !device!.autoPrepare.enabled ||
+          prepared?.operationId !== preparation.operationId || prepared.status !== 'preparing' || grants[projectId] ||
+          this.project(this.requireScope(), projectId).revision !== preparation.projectRevision)) {
+        throw new Error('授权期间自动准备设置或项目已变化。');
+      }
+      if (Object.values(grants).some(grant => grant.projectId !== projectId && (grant.authorized || preparation) &&
           sameProjectPath(grant.mount.path, mount.path))) {
         throw new Error('本机路径已授权给其他共享项目');
       }
       saved = {
         projectId, mount, authorized: true, allowRemotePush, allowOriginApproval,
-        revision: this.nextRevision(projectId, device!.deviceId, grants[projectId]?.revision),
+        revision: this.nextBindingRevision(projectId, device!),
         pendingReport: randomUUID(),
       };
       grants[projectId] = saved;
+      if (prepared) {
+        prepared.status = 'ready';
+        prepared.bindingRevision = saved.revision;
+        delete prepared.pendingReport;
+        delete prepared.reason;
+        delete prepared.reasonCode;
+      }
       return device!;
     });
     await this.flush();
@@ -143,7 +160,7 @@ export class CollaborationConfiguration {
       if (!grant?.authorized) throw new Error('该项目没有当前本机授权');
       device!.projects![projectId] = {
         ...grant, authorized: false, allowRemotePush: false, allowOriginApproval: false,
-        revision: this.nextRevision(projectId, device!.deviceId, grant.revision),
+        revision: this.nextBindingRevision(projectId, device!),
         pendingReport: randomUUID(),
       };
       return device!;
@@ -204,6 +221,21 @@ export class CollaborationConfiguration {
         }
       }
     }
+    for (const record of Object.values(device.preparations ?? {})) {
+      if (!record.pendingReport || !link.current() || device.projects?.[record.projectId]) continue;
+      const state = record.status === 'preparing' ? 'preparing' : 'invalid';
+      await connection.command({
+        protocol: 2, requestId: record.pendingReport, action: 'binding.report',
+        payload: { schemaVersion: 1, projectId: record.projectId, deviceId: device.deviceId,
+          bindingRevision: record.bindingRevision, state,
+          reasonCode: state === 'preparing' ? 'NOT_BOUND' : record.reasonCode ?? 'PREPARE_FAILED' },
+      }, link);
+      await this.state.updateDevice(key, current => {
+        const latest = current!.preparations?.[record.projectId];
+        if (latest?.pendingReport === record.pendingReport) delete latest!.pendingReport;
+        return current!;
+      });
+    }
     for (const grant of Object.values(device.projects ?? {})) {
       if (!grant.pendingReport || !link.current()) continue;
       await connection.command({
@@ -239,9 +271,10 @@ export class CollaborationConfiguration {
     return project;
   }
 
-  private nextRevision(projectId: string, deviceId: string, current = 0): number {
+  nextBindingRevision(projectId: string, device: LocalDevice): number {
     const hub = this.scope()?.snapshot?.entities.binding?.find(binding =>
-      binding.projectId === projectId && binding.deviceId === deviceId);
-    return Math.max(current, typeof hub?.bindingRevision === 'number' ? hub.bindingRevision : 0) + 1;
+      binding.projectId === projectId && binding.deviceId === device.deviceId);
+    return Math.max(device.projects?.[projectId]?.revision ?? 0, device.preparations?.[projectId]?.bindingRevision ?? 0,
+      typeof hub?.bindingRevision === 'number' ? hub.bindingRevision : 0) + 1;
   }
 }
