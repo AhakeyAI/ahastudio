@@ -8,6 +8,44 @@ import { fixtureAvailable, startDevice, startHub, until } from './fixtures/colla
 
 const ready = device => until(() => device.call('getStatus'), result => result.connected);
 
+test('automatic repository preparation is off until the device has a verified GitHub login', {
+  skip: !fixtureAvailable, timeout: 45_000,
+}, async t => {
+  const root = await mkdtemp(join(tmpdir(), 'aha-project-preferences-'));
+  const devices = [];
+  t.after(async () => {
+    await Promise.allSettled(devices.map(device => device.close()));
+    await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  });
+  const hub = await startHub(t);
+  const profile = join(root, 'B');
+  let b = await startDevice(t, profile);
+  devices.push(b);
+  await b.call('connect', hub.account, hub.token);
+  await ready(b);
+  const defaults = await b.call('configuration.getAutoPrepare');
+  assert.equal(defaults.enabled, false);
+  assert.ok(defaults.directory.endsWith(join('AhaStation', 'repos')));
+  assert.equal(defaults.allowRemotePush, true);
+  assert.equal(defaults.allowOriginApproval, false);
+  const settings = { enabled: true, directory: join(root, 'managed'), allowRemotePush: true, allowOriginApproval: false };
+  await assert.rejects(b.call('configuration.configureAutoPrepare', settings), /gh auth login/);
+  assert.equal((await b.call('configuration.getAutoPrepare')).enabled, false);
+  await b.call('setFixtureGitHub', { login: 'fixture' });
+  const enabled = await b.call('configuration.configureAutoPrepare', settings);
+  assert.deepEqual(enabled, { ...settings, revision: 1 });
+  assert.deepEqual(await b.call('fixtureGitHubCalls'), [
+    ['auth', 'status', '--hostname', 'github.com', '--active'],
+    ['auth', 'status', '--hostname', 'github.com', '--active'],
+  ]);
+  await b.close();
+  b = await startDevice(t, profile);
+  devices.push(b);
+  await b.call('connect', hub.account);
+  await ready(b);
+  assert.deepEqual(await b.call('configuration.getAutoPrepare'), enabled);
+});
+
 test('device slots and repository permissions are published, preserved and revoked on the real Hub', {
   skip: !fixtureAvailable, timeout: 70_000,
 }, async t => {

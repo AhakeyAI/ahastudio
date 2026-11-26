@@ -21,6 +21,7 @@ export type HandheldModeSetting = 'auto' | 'desktop' | 'handheld';
 export type SettingsSection = 'appearance' | 'terminal' | 'voice-input' | 'cli-agents' | 'collaboration';
 
 export interface CollaborationSettingsView {
+  autoPrepare: import('../electron/collaboration/state').AutoPrepareSettings;
   status: { connected: boolean; deviceId?: string; account?: { hubUrl: string; ownerId: string }; loginRequired?: 'sign-in' | 'register' };
   configuredHubUrl?: string;
   acceptingTasks: boolean;
@@ -180,6 +181,7 @@ export interface VibeMeetApi {
     }>;
     disconnect(): Promise<CollaborationSettingsView>;
     configureDevice(payload: { acceptingTasks: boolean; maxConcurrency: number }): Promise<CollaborationSettingsView>;
+    configureAutoPrepare(payload: Omit<CollaborationSettingsView['autoPrepare'], 'revision'>): Promise<CollaborationSettingsView>;
     authorizeProject(payload: { projectId: string; allowRemotePush: boolean; allowOriginApproval?: boolean }): Promise<CollaborationSettingsView>;
     revokeProject(projectId: string): Promise<CollaborationSettingsView>;
     retryPublication(payload: { taskId: string; attemptId: string }): Promise<CollaborationSettingsView>;

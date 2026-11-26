@@ -7,6 +7,7 @@ import { encryptDeviceCredential, decryptDeviceCredential, LocalCredentialError 
 import { assertHubCommand, assertHubSnapshot, commandContent, type HubCommand, type HubEntity, type HubSnapshot } from './protocol.js';
 import { CollaborationState, type DeviceConfig, type DispatchCancellation } from './state.js';
 import { CollaborationConfiguration } from './configuration.js';
+import type { GitHubCli } from './github-cli.js';
 
 export interface CollaborationAccount {
   hubUrl: string;
@@ -58,6 +59,7 @@ interface ServiceOptions {
   allowLoopback?: boolean;
   onStatus?(status: CollaborationStatus): void;
   listAgents?(): DeviceConfig['agents'];
+  github?: GitHubCli;
 }
 
 function registrationConfig(): DeviceConfig {
@@ -93,7 +95,7 @@ export class CollaborationService {
     this.state = new CollaborationState(join(options.userData, 'collaboration', 'connection.json'));
     this.configuration = new CollaborationConfiguration(this.state, () => this.key && this.connection ? {
       key: this.key, snapshot: this.projected, connection: this.connection, link: this.connection.connectedLink,
-    } : undefined, options.listAgents ?? (() => []), () => this.notifyChange());
+    } : undefined, options.listAgents ?? (() => []), () => this.notifyChange(), options.github);
     this.fetcher = options.fetch ?? fetch;
     this.loaded = this.state.load();
     void this.loaded.catch(() => {});

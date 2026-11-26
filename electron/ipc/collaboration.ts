@@ -13,6 +13,10 @@ const signInInput = z.object({
   hubUrl: z.string().max(2048), login: z.string().min(1).max(128), password: z.string().min(1).max(1024),
 }).strict();
 const deviceInput = z.object({ acceptingTasks: z.boolean(), maxConcurrency: z.number().int() }).strict();
+const repositoryPreparationInput = z.object({
+  enabled: z.boolean(), directory: z.string().trim().min(1).max(1024),
+  allowRemotePush: z.boolean(), allowOriginApproval: z.boolean(),
+}).strict();
 const projectIdInput = z.string().min(1).max(160);
 const authorizationInput = z.object({
   projectId: projectIdInput, allowRemotePush: z.boolean().optional(), allowOriginApproval: z.boolean().optional(),
@@ -57,6 +61,7 @@ export function registerCollaborationIpc(
       maxConcurrency: config?.maxConcurrency ?? 1,
       maxLocalWorkers: DEFAULT_MAX_ACTIVE_WORKERS,
       projects: service.configuration.listProjects(),
+      autoPrepare: service.configuration.getAutoPrepare(),
       publicationFailures: remoteWorkers()?.listPublicationFailures() ?? [],
     };
   };
@@ -88,6 +93,11 @@ export function registerCollaborationIpc(
   ipcMain.handle('collaboration:configure-device', async (_event, value: unknown) => {
     const input = deviceInput.parse(value);
     await service.configuration.configureDevice(input.acceptingTasks, input.maxConcurrency);
+    return view();
+  });
+  ipcMain.handle('collaboration:configure-auto-prepare', async (event, value: unknown) => {
+    if (!authorizeRegistration(event)) throw new Error('请在主窗口设置自动准备仓库。');
+    await service.configuration.configureAutoPrepare(repositoryPreparationInput.parse(value));
     return view();
   });
   ipcMain.handle('collaboration:authorize-project', async (_event, value: unknown) => {

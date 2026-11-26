@@ -1,9 +1,13 @@
 import { randomUUID } from 'node:crypto';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { validateLocalDirectoryPath } from '../git/git-exec.js';
 import { DEFAULT_MAX_ACTIVE_WORKERS } from '../orchestration/orchestration-types.js';
+import { requireGitHubLogin, runGitHubCli, type GitHubCli } from './github-cli.js';
 import { HubHttpError, type HubConnection, type HubLink } from './connection.js';
 import { inspectProjectMount, sameProjectPath, sameRepositoryIdentity } from './local-project-access.js';
 import type { HubEntity, HubSnapshot } from './protocol.js';
-import type { CollaborationState, DeviceConfig, ProjectAuthorization } from './state.js';
+import type { AutoPrepareSettings, CollaborationState, DeviceConfig, ProjectAuthorization } from './state.js';
 import type { RepositoryIdentity } from './types.js';
 
 interface ConfigurationScope {
@@ -28,11 +32,37 @@ export class CollaborationConfiguration {
     private readonly scope: () => ConfigurationScope | undefined,
     private readonly agents: () => DeviceConfig['agents'],
     private readonly onRevoked: () => void,
+    private readonly github: GitHubCli = runGitHubCli,
   ) {}
 
   getDeviceConfig(): DeviceConfig | undefined {
     const scope = this.scope();
     return scope ? this.state.device(scope.key)?.config : undefined;
+  }
+
+  getAutoPrepare(): AutoPrepareSettings {
+    const scope = this.scope();
+    const saved = scope && this.state.device(scope.key)?.autoPrepare;
+    return saved ?? {
+      enabled: false, directory: join(homedir(), 'AhaStation', 'repos'),
+      allowRemotePush: true, allowOriginApproval: false, revision: 0,
+    };
+  }
+
+  async configureAutoPrepare(input: Omit<AutoPrepareSettings, 'revision'>): Promise<AutoPrepareSettings> {
+    const { key } = this.requireScope();
+    const directory = validateLocalDirectoryPath(input.directory);
+    if (!directory || typeof input.enabled !== 'boolean' || typeof input.allowRemotePush !== 'boolean' ||
+        typeof input.allowOriginApproval !== 'boolean') throw new Error('自动准备设置无效，请使用本机绝对路径。');
+    const previous = this.getAutoPrepare();
+    if (input.enabled && !previous.enabled) await requireGitHubLogin(this.github);
+    await this.state.updateDevice(key, device => {
+      this.assertScope(key);
+      if ((device?.autoPrepare?.revision ?? 0) !== previous.revision) throw new Error('自动准备设置已变化，请重新打开设置。');
+      return { ...device!, autoPrepare: { ...input, directory, revision: (device?.autoPrepare?.revision ?? 0) + 1 } };
+    });
+    this.onRevoked();
+    return this.getAutoPrepare();
   }
 
   isProjectRevoked(projectId: string): boolean {

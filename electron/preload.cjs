@@ -86,6 +86,7 @@ const api = {
     registerAccount: (payload) => ipcRenderer.invoke('collaboration:register-account', payload),
     disconnect: () => ipcRenderer.invoke('collaboration:disconnect'),
     configureDevice: (payload) => ipcRenderer.invoke('collaboration:configure-device', payload),
+    configureAutoPrepare: (payload) => ipcRenderer.invoke('collaboration:configure-auto-prepare', payload),
     authorizeProject: (payload) => ipcRenderer.invoke('collaboration:authorize-project', payload),
     revokeProject: (projectId) => ipcRenderer.invoke('collaboration:revoke-project', projectId),
     retryPublication: (payload) => ipcRenderer.invoke('collaboration:retry-publication', payload),

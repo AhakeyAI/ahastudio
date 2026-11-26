@@ -27,6 +27,8 @@ async function main() {
   const { ensureTerminalDaemon } = await import('../../dist-electron/terminal-daemon/launcher.js');
   const credentials = await import('../../dist-electron/collaboration/device-credential.js');
   let dropAction;
+  let githubFixture = {};
+  const githubCalls = [];
   let holdIdentity = false;
   let delayDispatch = false;
   let holdSnapshot;
@@ -75,6 +77,17 @@ async function main() {
     listAgents: () => ['fixture', 'claude'].map(agentId => ({
       agentId, backendId: agentId, available: true, executionModes: ['worker'],
     })),
+    async github(args) {
+      githubCalls.push(args);
+      if (!githubFixture.login) throw new Error('Fixture GitHub authentication is missing');
+      if (args[0] === 'auth') return '';
+      if (args[0] === 'api') {
+        const resource = args[3];
+        if (resource === 'user') return JSON.stringify({ login: githubFixture.login, type: 'User' });
+        if (githubFixture.repositories?.[resource]) return JSON.stringify(githubFixture.repositories[resource]);
+      }
+      throw new Error('Unexpected fixture GitHub request');
+    },
     async fetch(url, init) {
       if (blocked) throw new Error('Fixture network unavailable');
       if (holdIdentity && url.endsWith('/v2/identity')) await never();
@@ -133,6 +146,8 @@ async function main() {
       else if (method === 'dispatchPosts') value = dispatchPosts;
       else if (method === 'setConfirmProject') confirmProject = args[0];
       else if (method === 'advanceClock') clockOffset += args[0];
+      else if (method === 'setFixtureGitHub') githubFixture = args[0];
+      else if (method === 'fixtureGitHubCalls') value = githubCalls;
       else if (method === 'workerHookState') value = agentStatusStore.ingestHookEvent({
         ptyId: args[0], agentId: 'claude', state: args[1],
       });

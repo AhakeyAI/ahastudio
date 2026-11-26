@@ -100,6 +100,15 @@ export function CollaborationSettingsPanel() {
     }));
   }
 
+  function configureAutoPrepare(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const data = new FormData(event.currentTarget);
+    void run(() => api.configureAutoPrepare({
+      enabled: data.has('enabled'), directory: String(data.get('directory') ?? ''),
+      allowRemotePush: data.has('allowRemotePush'), allowOriginApproval: data.has('allowOriginApproval'),
+    }));
+  }
+
   if (!view) return <p role="status">正在读取协作状态…</p>;
   return (
     <div className="settings-panel">
@@ -168,6 +177,16 @@ export function CollaborationSettingsPanel() {
             <label><input name="acceptingTasks" type="checkbox" defaultChecked={view.acceptingTasks} /> 接收远端任务</label>
             <label>并发上限<input name="maxConcurrency" type="number" min="1" max={view.maxLocalWorkers} required defaultValue={view.maxConcurrency} /></label>
             <button className="settings-button" type="submit">保存接单设置</button>
+          </fieldset>
+        </form>
+        <form className="settings-card" onSubmit={configureAutoPrepare} key={view.autoPrepare.revision}>
+          <fieldset disabled={busy} className="collaboration-form">
+            <label><input name="enabled" type="checkbox" defaultChecked={view.autoPrepare.enabled} /> 自动准备新仓库</label>
+            <p>自动准备使用本机 GitHub 账号自有的私有仓库。</p>
+            <label>托管目录<input name="directory" type="text" required defaultValue={view.autoPrepare.directory} /></label>
+            <label><input name="allowRemotePush" type="checkbox" defaultChecked={view.autoPrepare.allowRemotePush} /> 默认允许成果推送</label>
+            <label><input name="allowOriginApproval" type="checkbox" defaultChecked={view.autoPrepare.allowOriginApproval} /> 默认允许发起设备审批</label>
+            <button type="submit" className="settings-button">保存自动准备设置</button>
           </fieldset>
         </form>
         <section className="settings-card">

@@ -24,6 +24,15 @@ export interface LocalDevice {
   dispatchCancellations?: Record<string, DispatchCancellation>;
   reportDeviceConfig?: boolean;
   projects?: Record<string, ProjectAuthorization>;
+  autoPrepare?: AutoPrepareSettings;
+}
+
+export interface AutoPrepareSettings {
+  enabled: boolean;
+  directory: string;
+  allowRemotePush: boolean;
+  allowOriginApproval: boolean;
+  revision: number;
 }
 
 export type DispatchCancellation =
