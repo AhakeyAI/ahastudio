@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { fixtureAvailable, startDevice, startHub, until } from './fixtures/collaboration-harness.mjs';
+import { fixtureAvailable, hubRoot, startDevice, startHub, until } from './fixtures/collaboration-harness.mjs';
 
 const ready = device => until(() => device.call('getStatus'), result => result.connected);
 const send = (device, action, payload, id) => id === undefined
@@ -17,13 +18,30 @@ async function disk(devicePath) {
   return Object.values(state.devices)[0];
 }
 
-async function setup(t) {
+async function setup(t, { hubRevision } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'aha-outbox-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const aPath = join(root, 'A');
   const bPath = join(root, 'B');
   await Promise.all([mkdir(aPath), mkdir(bPath)]);
-  const hub = await startHub(t);
+  let sourceRoot;
+  if (hubRevision) {
+    const archive = join(root, 'old-hub.tar');
+    sourceRoot = await mkdtemp(join(tmpdir(), 'aha-outbox-hub-source-'));
+    try {
+      execFileSync('git', ['-C', hubRoot, 'archive', '--output', archive, hubRevision, 'contracts', 'services/remote']);
+      execFileSync('tar.exe', ['-xf', archive, '-C', sourceRoot]);
+    } catch (error) {
+      await rm(sourceRoot, { recursive: true, force: true });
+      throw error;
+    }
+  }
+  let hub;
+  try {
+    hub = await startHub(t, { sourceRoot });
+  } finally {
+    if (sourceRoot) t.after(() => rm(sourceRoot, { recursive: true, force: true }));
+  }
   const a = await startDevice(t, aPath);
   const b = await startDevice(t, bPath);
   await Promise.all([a.call('connect', hub.account, hub.token), b.call('connect', hub.account, hub.token)]);
@@ -43,6 +61,36 @@ async function setup(t) {
     targetDeviceId: bStatus.deviceId, agentId: 'fixture', projectId: project.id, taskVersion: 1, baseCommit: 'a'.repeat(40) };
   return { a, b, aPath, bPath, aStatus, hub, payload };
 }
+
+test('unsupported dispatch input status is discarded without blocking the outbox against the old Hub', {
+  skip: !fixtureAvailable, timeout: 75_000,
+}, async t => {
+  const { a, b, bPath, payload } = await setup(t, { hubRevision: '05c1010' });
+  const { value: task } = await send(a, 'dispatch.create', payload);
+  const base = { taskId: task.id, attemptId: task.attemptId };
+  await send(b, 'task.receipt', { ...base, bindingRevision: 1 });
+  const running = { ...base, status: 'running', remoteDispatchId: 'ctx_fixture' };
+  await send(b, 'task.event', running);
+  const unsupported = { ...running, dispatchInputPrompt: 'Worker needs approval' };
+  const liveRequest = randomUUID();
+  await assert.rejects(send(b, 'task.event', unsupported, liveRequest), { status: 400 });
+  assert.ok(!(await disk(bPath)).outbox.some(entry => entry.command.requestId === liveRequest));
+  await b.call('blockRequests', true);
+  await until(() => b.call('getStatus'), state => !state.connected);
+  const inputRequest = randomUUID();
+  const snapshotRequest = randomUUID();
+  assert.deepEqual(await send(b, 'task.event', unsupported, inputRequest), { status: 'queued' });
+  assert.deepEqual(await send(b, 'task.event', {
+    ...base, status: 'snapshot-ready', snapshotOid: 'c'.repeat(40),
+    baseCommit: payload.baseCommit, branch: 'aha/remote/fixture/cccccccccccc',
+  }, snapshotRequest), { status: 'queued' });
+  assert.deepEqual((await disk(bPath)).outbox.map(entry => entry.command.requestId), [inputRequest, snapshotRequest]);
+  const attempted = await b.call('posts', 'task.event');
+  await b.call('blockRequests', false);
+  await currentTask(a, task.id, 'snapshot-ready');
+  await until(() => disk(bPath), state => state.outbox.length === 0);
+  assert.equal(await b.call('posts', 'task.event'), attempted + 2);
+});
 
 test('durable outbox resolves exact receipts, defers an offline origin and drops obsolete attempts', {
   skip: !fixtureAvailable, timeout: 75_000,

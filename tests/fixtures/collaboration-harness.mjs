@@ -55,9 +55,9 @@ function childLines(t, process, input, output) {
   };
 }
 
-export async function startHub(t, { empty = false } = {}) {
+export async function startHub(t, { empty = false, sourceRoot = hubRoot } = {}) {
   const args = ['-B', hubFixture, ...(empty ? ['--empty'] : [])];
-  const child = spawnFixture(python, args, hubRoot, ['pipe', 'pipe', 'ignore']);
+  const child = spawnFixture(python, args, sourceRoot, ['pipe', 'pipe', 'ignore']);
   const process = childLines(t, child, child.child.stdin, child.child.stdout);
   const { url, owner, token } = await process.reply(message => message.ready);
   return {

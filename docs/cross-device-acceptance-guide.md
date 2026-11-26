@@ -91,6 +91,14 @@ $registration.ok
 2. 清理仅为本次失败发布创建、已确认可丢弃的实例或临时资源。若空库初始化中途失败，核对数据库名称及用途后，重新创建专用空库并初始化。若该库已登记正式账号或写入数据，先保留并备份数据库，再处理故障。
 3. 保留已生成的 `HUB_SECRET`，修正配置后用同一核验过的源码包重新部署。确认只有一个实例和一个 worker，复查健康、就绪和版本，再做一次新派发冒烟。
 
+### 1.5 从已部署版本升级
+
+1. 备份现有 schema 2 数据库并检查备份可恢复。保留当前数据库和原 `HUB_SECRET`，升级时沿用原连接配置。运行 `python deploy/migrate.py check` 确认数据库已就绪。
+2. 停止旧实例，使用第 0 节核对过的新 Hub ZIP 部署。保持单实例、单 worker（`WEB_CONCURRENCY=1`），沿用第 1.2 节的 HTTPS 和 WSS 转发配置。
+3. 复查 `/health`、`/ready` 和 `/v2/version`。核对 `hub_build.gitHead` 与新 ZIP 的源码提交一致。沿用现有正式账号，按第 1.3 节的最后一段做一次派发冒烟。
+
+`crossdevice.2` App 要求 Hub 包含提交 `6d1e6f4` 或更新的兼容版本。旧 Hub 对「需执行端处理」的上报（`task.event.dispatchInputPrompt`）返回 HTTP 400。B 会丢弃该条命令并继续发送后续命令，A 上的提示需要升级后才能看到。
+
 ## 2. 两台 Windows 安装、登录与授权
 
 1. A、B 都安装 Node.js，在各自的 PowerShell 运行 `npm.cmd install -g @openai/codex`，用 `where.exe codex` 和 `codex --version` 确认 npm 版 Codex CLI 可用。桌面版自带的 Codex CLI 通常不在 Windows 的 PATH 上，AhaStation 需要能从 PATH 找到 npm 版命令。首次使用时在各设备完成 Codex 登录。在 GitHub 创建专用私有空仓库，向 A、B 的 Git 身份授权。A、B 分别克隆。A 创建最小 `README.md` 提交并推送默认分支，B 拉取。核对两端 `origin`、`git rev-parse HEAD` 一致。准备两个不同的 Agent 用于异构评审。
