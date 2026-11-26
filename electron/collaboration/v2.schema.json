@@ -173,13 +173,13 @@
           "$ref": "urn:ahastation:collaboration:v1#/$defs/bindingReport/properties/deviceId"
         },
         "state": {
-          "$ref": "urn:ahastation:collaboration:v1#/$defs/bindingReport/properties/state"
+          "$ref": "#/$defs/wireBinding/properties/state"
         },
         "bindingRevision": {
           "$ref": "urn:ahastation:collaboration:v1#/$defs/bindingReport/properties/bindingRevision"
         },
         "reasonCode": {
-          "$ref": "urn:ahastation:collaboration:v1#/$defs/bindingReport/properties/reasonCode"
+          "$ref": "#/$defs/wireBinding/properties/reasonCode"
         },
         "allowRemotePush": {
           "type": "boolean"
@@ -2279,7 +2279,8 @@
           "enum": [
             "ready",
             "unbound",
-            "invalid"
+            "invalid",
+            "preparing"
           ]
         },
         "bindingRevision": {
@@ -2293,7 +2294,12 @@
             "REVOKED",
             "REPOSITORY_MISMATCH",
             "PATH_NOT_AUTHORIZED",
-            "AGENT_UNAVAILABLE"
+            "AGENT_UNAVAILABLE",
+            "CREDENTIAL_MISSING",
+            "REPOSITORY_NOT_OWNED",
+            "REPOSITORY_NOT_PRIVATE",
+            "TARGET_EXISTS",
+            "PREPARE_FAILED"
           ]
         }
       },
