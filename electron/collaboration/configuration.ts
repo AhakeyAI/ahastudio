@@ -7,7 +7,7 @@ import { requireGitHubLogin, runGitHubCli, type GitHubCli } from './github-cli.j
 import { HubHttpError, type HubConnection, type HubLink } from './connection.js';
 import { inspectProjectMount, sameProjectPath, sameRepositoryIdentity } from './local-project-access.js';
 import type { HubEntity, HubSnapshot } from './protocol.js';
-import type { AutoPrepareSettings, CollaborationState, DeviceConfig, LocalDevice, ProjectAuthorization } from './state.js';
+import type { AutoPrepareSettings, CollaborationState, DeviceConfig, LocalDevice, PreparationState, ProjectAuthorization } from './state.js';
 import type { RepositoryIdentity } from './types.js';
 
 interface ConfigurationScope {
@@ -21,6 +21,7 @@ export interface CollaborationProjectView {
   projectId: string;
   name: string;
   canonicalUrl: string;
+  preparation?: Pick<PreparationState, 'status' | 'reason'>;
   binding?: { path: string; authorized: boolean; allowRemotePush: boolean; allowOriginApproval: boolean; revision: number; pending: boolean };
 }
 
@@ -67,7 +68,8 @@ export class CollaborationConfiguration {
 
   isProjectRevoked(projectId: string): boolean {
     const scope = this.scope();
-    return Boolean(scope && this.state.device(scope.key)?.projects?.[projectId]?.authorized === false);
+    const device = scope && this.state.device(scope.key);
+    return device?.projects?.[projectId]?.authorized === false || device?.preparations?.[projectId]?.status === 'revoked';
   }
 
   getProjectGrant(projectId: string): ProjectAuthorization | undefined {
@@ -79,13 +81,15 @@ export class CollaborationConfiguration {
   listProjects(): CollaborationProjectView[] {
     const scope = this.scope();
     if (!scope) return [];
-    const grants = this.state.device(scope.key)?.projects;
+    const device = this.state.device(scope.key);
     return (scope.snapshot?.entities.project ?? []).flatMap(project => {
       const repository = project.repository as RepositoryIdentity | undefined;
       if (repository?.provider !== 'github') return [];
-      const local = grants?.[project.id];
+      const local = device?.projects?.[project.id];
+      const prepared = device?.preparations?.[project.id];
       return [{
         projectId: project.id, name: String(project.name ?? project.id), canonicalUrl: repository.canonicalUrl,
+        ...(prepared ? { preparation: { status: prepared.status, reason: prepared.reason } } : {}),
         binding: local && {
           path: local.mount.path, authorized: local.authorized, allowRemotePush: local.allowRemotePush,
           allowOriginApproval: local.allowOriginApproval === true,
@@ -145,6 +149,7 @@ export class CollaborationConfiguration {
         delete prepared.pendingReport;
         delete prepared.reason;
         delete prepared.reasonCode;
+        if (preparation) delete prepared.stageDirectory;
       }
       return device!;
     });
@@ -152,22 +157,59 @@ export class CollaborationConfiguration {
     return structuredClone(this.state.device(scope.key)?.projects?.[projectId] ?? saved);
   }
 
-  async revokeProject(projectId: string): Promise<ProjectAuthorization> {
+  async revokeProject(projectId: string): Promise<ProjectAuthorization | undefined> {
     const { key } = this.requireScope();
     await this.state.updateDevice(key, device => {
       this.assertScope(key);
       const grant = device!.projects?.[projectId];
+      const prepared = device!.preparations?.[projectId];
+      if (!grant?.authorized && prepared && prepared.status !== 'revoked' && !grant) {
+        prepared.bindingRevision = this.nextBindingRevision(projectId, device!);
+        prepared.status = 'revoked';
+        prepared.reason = '用户已撤销自动授权。';
+        prepared.pendingReport = randomUUID();
+        return device!;
+      }
       if (!grant?.authorized) throw new Error('该项目没有当前本机授权');
       device!.projects![projectId] = {
         ...grant, authorized: false, allowRemotePush: false, allowOriginApproval: false,
         revision: this.nextBindingRevision(projectId, device!),
         pendingReport: randomUUID(),
       };
+      if (prepared) {
+        prepared.status = 'revoked';
+        prepared.reason = '用户已撤销自动授权。';
+        delete prepared.pendingReport;
+      }
       return device!;
     });
     this.onRevoked();
     await this.flush();
-    return this.state.device(key)!.projects![projectId];
+    return this.state.device(key)?.projects?.[projectId];
+  }
+
+  async clearPreparationStage(projectId: string, key: string, operationId: string): Promise<void> {
+    if (this.state.device(key)?.preparations?.[projectId]?.stageDirectory === undefined) return;
+    await this.state.updateDevice(key, device => {
+      const record = device?.preparations?.[projectId];
+      if (record?.operationId === operationId) delete record.stageDirectory;
+      return device!;
+    });
+  }
+
+  async cancelInterruptedPreparation(projectId: string, key: string, operationId?: string): Promise<void> {
+    if (!operationId) return;
+    await this.state.updateDevice(key, device => {
+      const record = device?.preparations?.[projectId];
+      if (record?.operationId === operationId && record.status === 'preparing') {
+        record.bindingRevision = this.nextBindingRevision(projectId, device!);
+        record.status = 'cancelled';
+        record.reason = '自动准备已取消。';
+        record.pendingReport = randomUUID();
+      }
+      return device!;
+    });
+    if (this.scope()?.key === key) await this.flush();
   }
 
   async resolveProject(projectId: string): Promise<ProjectAuthorization> {
@@ -223,12 +265,13 @@ export class CollaborationConfiguration {
     }
     for (const record of Object.values(device.preparations ?? {})) {
       if (!record.pendingReport || !link.current() || device.projects?.[record.projectId]) continue;
-      const state = record.status === 'preparing' ? 'preparing' : 'invalid';
+      const state = record.status === 'preparing' ? 'preparing' : record.status === 'failed' ? 'invalid' : 'unbound';
       await connection.command({
         protocol: 2, requestId: record.pendingReport, action: 'binding.report',
         payload: { schemaVersion: 1, projectId: record.projectId, deviceId: device.deviceId,
           bindingRevision: record.bindingRevision, state,
-          reasonCode: state === 'preparing' ? 'NOT_BOUND' : record.reasonCode ?? 'PREPARE_FAILED' },
+          reasonCode: record.status === 'revoked' ? 'REVOKED' :
+            state === 'invalid' ? record.reasonCode ?? 'PREPARE_FAILED' : 'NOT_BOUND' },
       }, link);
       await this.state.updateDevice(key, current => {
         const latest = current!.preparations?.[record.projectId];

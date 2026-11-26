@@ -200,16 +200,19 @@ export function CollaborationSettingsPanel() {
               <button className="settings-button" type="submit">选择本机仓库并授权</button>
             </fieldset>
           </form> : <p className="collaboration-empty">当前账号没有共享仓库项目</p>}
-          {view.projects.filter(project => project.binding).map(project => (
+          {view.projects.filter(project => project.binding || project.preparation).map(project => (
             <div className="settings-row" key={project.projectId}>
               <div>
                 <h3>{project.name}</h3>
-                <p>{project.binding?.path}</p>
-                <p>{project.binding?.authorized ? '已授权' : '已撤权'} · {project.binding?.allowRemotePush ? '允许推送' : '推送关闭'}
+                {project.binding && <p>{project.binding.path}</p>}
+                {project.binding && <p>{project.binding.authorized ? '已授权' : '已撤权'} · {project.binding.allowRemotePush ? '允许推送' : '推送关闭'}
                   {project.binding?.allowOriginApproval && ' · 允许发起设备审批'}
-                  {project.binding?.pending && ' · 待上报'}</p>
+                  {project.binding?.pending && ' · 待上报'}</p>}
+                {!project.binding && project.preparation && <p>
+                  {project.preparation.status === 'preparing' ? '正在准备仓库' : project.preparation.reason}
+                </p>}
               </div>
-              {project.binding?.authorized && <button className="settings-button" type="button" disabled={busy}
+              {(project.binding?.authorized || project.preparation?.status === 'preparing') && <button className="settings-button" type="button" disabled={busy}
                 onClick={() => void run(() => api.revokeProject(project.projectId))}>撤销授权</button>}
             </div>
           ))}

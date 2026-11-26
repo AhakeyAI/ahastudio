@@ -32,6 +32,7 @@ export interface CollaborationSettingsView {
     projectId: string;
     name: string;
     canonicalUrl: string;
+    preparation?: import('../electron/collaboration/configuration').CollaborationProjectView['preparation'];
     binding?: { path: string; authorized: boolean; allowRemotePush: boolean; allowOriginApproval: boolean; revision: number; pending: boolean };
   }[];
 }

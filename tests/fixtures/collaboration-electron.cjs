@@ -15,6 +15,7 @@ async function main() {
   const { RemoteTerminalViewer } = await import('../../dist-electron/collaboration/remote-terminal-view.js');
   const { TerminalClient } = await import('../../dist-electron/terminal-daemon/client.js');
   const { CollaborationService } = await import('../../dist-electron/collaboration/service.js');
+  const { cloneRepository } = await import('../../dist-electron/collaboration/repository-preparation.js');
   const { OrchestrationService } = await import('../../dist-electron/orchestration/orchestration-service.js');
   const { OrchestrationStore } = await import('../../dist-electron/orchestration/orchestration-store.js');
   const { buildAgentRoster, selectAgentForTask } = await import('../../dist-electron/orchestration/agent-roster.js');
@@ -30,6 +31,8 @@ async function main() {
   let githubFixture = {};
   const githubCalls = [];
   let releaseGitHubRepository;
+  let holdRepositoryClone;
+  const repositoryClones = [];
   let holdIdentity = false;
   let delayDispatch = false;
   let holdSnapshot;
@@ -78,7 +81,17 @@ async function main() {
     listAgents: () => ['fixture', 'claude'].map(agentId => ({
       agentId, backendId: agentId, available: true, executionModes: ['worker'],
     })),
-    async github(args) {
+    async repositoryClone(url, checkout, cwd, signal) {
+      repositoryClones.push({ url, checkout });
+      if (holdRepositoryClone) {
+        await new Promise((_, reject) => {
+          if (signal.aborted) reject(signal.reason);
+          else signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+        });
+      }
+      return cloneRepository(url, checkout, cwd, signal);
+    },
+    async github(args, signal) {
       githubCalls.push(args);
       if (!githubFixture.login) throw new Error('Fixture GitHub authentication is missing');
       if (args[0] === 'auth') return '';
@@ -86,7 +99,11 @@ async function main() {
         const resource = args[3];
         if (resource === 'user') return JSON.stringify({ login: githubFixture.login, type: 'User' });
         if (githubFixture.holdRepository === resource) {
-          await new Promise(resolve => { releaseGitHubRepository = resolve; });
+          await new Promise((resolve, reject) => {
+            releaseGitHubRepository = resolve;
+            if (signal?.aborted) reject(signal.reason);
+            else signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
+          });
         }
         if (githubFixture.repositories?.[resource]) return JSON.stringify(githubFixture.repositories[resource]);
       }
@@ -152,6 +169,8 @@ async function main() {
       else if (method === 'advanceClock') clockOffset += args[0];
       else if (method === 'setFixtureGitHub') githubFixture = args[0];
       else if (method === 'fixtureGitHubCalls') value = githubCalls;
+      else if (method === 'holdRepositoryClone') holdRepositoryClone = args[0];
+      else if (method === 'repositoryClones') value = repositoryClones;
       else if (method === 'releaseFixtureGitHub') {
         githubFixture.holdRepository = undefined;
         releaseGitHubRepository?.();

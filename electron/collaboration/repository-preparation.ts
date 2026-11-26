@@ -31,7 +31,7 @@ async function checkPlainDirectory(path: string): Promise<void> {
   }
 }
 
-export async function verifiedPrivateRepository(project: HubEntity, gh: GitHubCli) {
+async function verifiedPrivateRepository(project: HubEntity, gh: GitHubCli, signal: AbortSignal) {
   const expected = project.repositoryIdentity as StableRepositoryIdentity | undefined;
   if (expected?.provider !== 'github' || !expected.owner || !expected.repo) {
     throw new RepositoryPreparationError('PREPARE_FAILED', '共享项目缺少 GitHub 仓库身份。');
@@ -39,7 +39,7 @@ export async function verifiedPrivateRepository(project: HubEntity, gh: GitHubCl
   const repository = normalizeGithubRepository('https://github.com/' + expected.owner + '/' + expected.repo);
   const [owner, repo] = new URL(repository.canonicalUrl).pathname.slice(1).split('/');
   const metadata = async (resource: string) => {
-    try { return JSON.parse(await gh(['api', '--hostname', 'github.com', resource])); }
+    try { return JSON.parse(await gh(['api', '--hostname', 'github.com', resource], signal)); }
     catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
       if (networkFailure.test(detail)) throw new RepositoryPreparationError('PREPARE_FAILED', 'GitHub 网络请求失败。', true);
@@ -73,16 +73,24 @@ export async function removePreparationStage(stage: string, operationId: string)
   await rm(stage, { recursive: true, force: true, maxRetries: 4, retryDelay: 150 });
 }
 
+export type RepositoryClone = (canonicalUrl: string, checkout: string, cwd: string, signal: AbortSignal) =>
+  ReturnType<typeof runGitCommand>;
+
+export const cloneRepository: RepositoryClone = (canonicalUrl, checkout, cwd, signal) =>
+  runGitCommand(['clone', '--', canonicalUrl, checkout], { cwd, timeoutMs: 600_000, signal });
+
 export async function prepareRepositoryDirectory(input: {
   project: HubEntity;
   directory: string;
   operationId: string;
   gitHubCli: GitHubCli;
+  clone: RepositoryClone;
+  signal: AbortSignal;
   current(): void;
   recordStage(path: string): Promise<void>;
 }): Promise<string> {
   const { project, directory, operationId, gitHubCli, current, recordStage } = input;
-  const repository = await verifiedPrivateRepository(project, gitHubCli);
+  const repository = await verifiedPrivateRepository(project, gitHubCli, input.signal);
   current();
   const parent = join(directory, repository.owner);
   const target = join(parent, repository.repo);
@@ -119,9 +127,9 @@ export async function prepareRepositoryDirectory(input: {
   await writeFile(join(stage, temporaryMarker), operationId, { flag: 'wx', mode: 0o600 });
   const checkout = join(stage, 'repo');
   try {
-    const clone = await runGitCommand(['clone', '--', repository.canonicalUrl, checkout], {
-      cwd: parent, timeoutMs: 600_000,
-    }).catch(error => { throw new RepositoryPreparationError('PREPARE_FAILED', '克隆仓库失败或超时。', networkFailure.test(String(error))); });
+    const clone = await input.clone(repository.canonicalUrl, checkout, parent, input.signal).catch(error => {
+      throw new RepositoryPreparationError('PREPARE_FAILED', '克隆仓库失败或超时。', networkFailure.test(String(error)));
+    });
     if (clone.exitCode !== 0) {
       if (isGitAuthenticationError(clone.stderr)) throw new RepositoryPreparationError('CREDENTIAL_MISSING', 'GitHub 凭据缺失或失效。');
       throw new RepositoryPreparationError('PREPARE_FAILED', '克隆仓库失败。', networkFailure.test(clone.stderr));

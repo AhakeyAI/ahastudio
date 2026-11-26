@@ -36,7 +36,9 @@ export interface PreparationState {
   operationId: string;
   settingsRevision: number;
   bindingRevision: number;
-  status: 'preparing' | 'ready' | 'failed';
+  status: 'preparing' | 'ready' | 'failed' | 'cancelled' | 'revoked';
+  failures?: number;
+  retryAt?: number;
   reasonCode?: PreparationFailure;
   reason?: string;
   stageDirectory?: string;

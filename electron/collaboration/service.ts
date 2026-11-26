@@ -9,6 +9,7 @@ import { CollaborationState, type DeviceConfig, type DispatchCancellation } from
 import { CollaborationConfiguration } from './configuration.js';
 import { runGitHubCli, type GitHubCli } from './github-cli.js';
 import { RepositoryPreparer } from './repository-preparer.js';
+import { cloneRepository, type RepositoryClone } from './repository-preparation.js';
 
 export interface CollaborationAccount {
   hubUrl: string;
@@ -61,6 +62,7 @@ interface ServiceOptions {
   onStatus?(status: CollaborationStatus): void;
   listAgents?(): DeviceConfig['agents'];
   github?: GitHubCli;
+  repositoryClone?: RepositoryClone;
 }
 
 function registrationConfig(): DeviceConfig {
@@ -100,7 +102,7 @@ export class CollaborationService {
     } : undefined, options.listAgents ?? (() => []), () => this.notifyChange(), options.github);
     this.repositoryPreparer = new RepositoryPreparer(this.state, this.configuration, () =>
       this.key && this.projected ? { key: this.key, snapshot: this.projected, connected: this.status.connected } : undefined,
-      options.github ?? runGitHubCli);
+      options.github ?? runGitHubCli, options.repositoryClone ?? cloneRepository);
     this.fetcher = options.fetch ?? fetch;
     this.loaded = this.state.load();
     void this.loaded.catch(() => {});

@@ -46,6 +46,7 @@ export interface GitCommandOptions {
   maxBytes?: number;
   readOnly?: boolean;
   env?: Record<string, string>;
+  signal?: AbortSignal;
 }
 
 export interface GitCommandResult {
@@ -65,6 +66,7 @@ export function runGitCommand(args: string[], opts: GitCommandOptions): Promise<
       cwd: opts.cwd,
       shell: false,
       windowsHide: true,
+      signal: opts.signal,
       env: {
         ...process.env,
         PATH: augmentedPath(),
