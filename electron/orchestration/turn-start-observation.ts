@@ -1,10 +1,12 @@
-import { deliverPromptToPty, type PtyWriteFn } from '../agent/agent-prompt-delivery.js';
+import { deliverPromptToPty, isCodexComposerReady, isHeldCodexPromptDraft, type PtyWriteFn } from '../agent/agent-prompt-delivery.js';
 import type { AgentPaneActivitySnapshot, AgentStatusStore } from '../agent/agent-status-store.js';
 import type { OrchestrationStartObservation } from './orchestration-types.js';
 
 export interface TurnStartObservationOutcome {
   observation: OrchestrationStartObservation;
   reason?: string;
+  source?: AgentPaneActivitySnapshot['source'];
+  observedAt?: number;
 }
 
 export interface DeliverAndObserveAgentTurnOptions {
@@ -18,6 +20,7 @@ export interface DeliverAndObserveAgentTurnOptions {
   readScreen?: (ptyId: string) => string;
   getLastOutputAtMs?: (ptyId: string) => number;
   observeTimeoutMs?: number;
+  remote?: boolean;
 }
 
 export type DeliverAndObserveAgentTurnResult =
@@ -27,6 +30,8 @@ export type DeliverAndObserveAgentTurnResult =
       startObservation: OrchestrationStartObservation;
       observationReason?: string;
       promptDeferred?: boolean;
+      observationSource?: AgentPaneActivitySnapshot['source'];
+      observationAt?: number;
     }
   | {
       ok: false;
@@ -99,6 +104,7 @@ async function waitForTurnStartObservation(opts: {
   agentStatusStore: AgentStatusStore;
   isPaneAlive?: (ptyId: string) => boolean;
   observeTimeoutMs: number;
+  transition?: (snapshot: AgentPaneActivitySnapshot | null) => TurnStartObservationOutcome | null;
 }): Promise<WaitResolution> {
   let disposeActivity: () => void = () => {};
   let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
@@ -138,7 +144,7 @@ async function waitForTurnStartObservation(opts: {
           snapshot !== undefined
             ? snapshot
             : captureTurnActivityBaseline(opts.agentStatusStore, opts.ptyId);
-        const outcome = evaluateTurnStartTransition(opts.baseline, current);
+        const outcome = opts.transition ? opts.transition(current) : evaluateTurnStartTransition(opts.baseline, current);
         if (outcome) {
           settle({ kind: 'outcome', outcome });
         }
@@ -167,7 +173,7 @@ async function waitForTurnStartObservation(opts: {
         if (settled) return;
         checkTransition();
         if (settled) return;
-        if (opts.baseline?.state === 'working') {
+        if (!opts.transition && opts.baseline?.state === 'working') {
           settle({
             kind: 'outcome',
             outcome: {
@@ -194,7 +200,40 @@ async function waitForTurnStartObservation(opts: {
 export async function deliverAndObserveAgentTurn(
   opts: DeliverAndObserveAgentTurnOptions,
 ): Promise<DeliverAndObserveAgentTurnResult> {
-  const baseline = captureTurnActivityBaseline(opts.agentStatusStore, opts.ptyId);
+  const readActivity = () => captureTurnActivityBaseline(opts.agentStatusStore, opts.ptyId);
+  let baseline = readActivity();
+  const codex = opts.remote === true && opts.agentStatusStore.get(opts.ptyId)?.agentId === 'codex';
+  if (codex) {
+    const deadline = Date.now() + 8_000;
+    while (opts.isPaneAlive?.(opts.ptyId) !== false) {
+      const status = readActivity();
+      if (status?.state === 'waiting' || (opts.readScreen && isCodexComposerReady(opts.readScreen(opts.ptyId))) ||
+          status?.state === 'idle' && status.source !== 'process' && status.source !== null) break;
+      if (Date.now() >= deadline) {
+        console.info('[collaboration] prompt', { category: 'composer-readiness-timeout', time: Date.now() });
+        return { ok: false, error: '等待 Codex 输入框就绪超时，提示词尚未写入。' };
+      }
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    if (opts.isPaneAlive?.(opts.ptyId) === false) return { ok: false, error: '远端 Worker 窗格已退出。' };
+    baseline = readActivity();
+  }
+  let submitAt: number | undefined;
+  const transition = (current: AgentPaneActivitySnapshot | null): TurnStartObservationOutcome | null => {
+    if (!opts.remote) return evaluateTurnStartTransition(baseline, current);
+    if (submitAt === undefined || !current || current.updatedAt < submitAt ||
+        !current.source || current.source === 'process') return null;
+    const evidence = { source: current.source, observedAt: current.updatedAt };
+    if (current.permissionSequence > (baseline?.permissionSequence ?? 0)) {
+      return { ...evidence, observation: 'permission', reason: PERMISSION_AFTER_WRITE_REASON };
+    }
+    if (current.workingSequence > (baseline?.workingSequence ?? 0)) {
+      if (codex && current.source === 'title' && opts.readScreen &&
+          isHeldCodexPromptDraft(opts.readScreen(opts.ptyId), opts.prompt)) return null;
+      return { ...evidence, observation: 'observed' };
+    }
+    return null;
+  };
 
   if (baseline?.state === 'waiting') {
     const reason =
@@ -222,11 +261,22 @@ export async function deliverAndObserveAgentTurn(
         isPaneAlive: opts.isPaneAlive ? () => opts.isPaneAlive!(opts.ptyId) : undefined,
         readScreen: opts.readScreen ? () => opts.readScreen!(opts.ptyId) : undefined,
         getLastOutputAtMs: opts.getLastOutputAtMs ? () => opts.getLastOutputAtMs!(opts.ptyId) : undefined,
-        hasTurnStartedOrBlocked: () =>
-          evaluateTurnStartTransition(
-            baseline,
-            captureTurnActivityBaseline(opts.agentStatusStore, opts.ptyId),
-          ) !== null,
+        hasTurnStartedOrBlocked: () => {
+          const current = readActivity();
+          return transition(current) !== null || opts.remote === true && current?.state === 'waiting';
+        },
+        ...(opts.remote ? {
+          beforeSubmit: () => {
+            baseline = readActivity();
+            if (baseline?.state === 'waiting') return false;
+            submitAt = Date.now();
+            return true;
+          },
+          strictCodexDraft: codex,
+          maxSubmitRetries: 2,
+          diagnose: (category: string, fields?: { length: number; matched: boolean }) =>
+            console.info('[collaboration] prompt', { category, time: Date.now(), ...fields }),
+        } : {}),
       },
       opts.writePty,
     );
@@ -245,15 +295,20 @@ export async function deliverAndObserveAgentTurn(
     return { ok: false, error: 'Target pane exited during prompt delivery' };
   }
 
-  const immediateOutcome = evaluateTurnStartTransition(
-    baseline,
-    captureTurnActivityBaseline(opts.agentStatusStore, opts.ptyId),
-  );
+  const immediateOutcome = transition(readActivity());
+  const diagnostic = (outcome: TurnStartObservationOutcome) => {
+    if (!opts.remote) return {};
+    console.info('[collaboration] prompt', {
+      category: outcome.observation, source: outcome.source, time: outcome.observedAt ?? Date.now(),
+    });
+    return { observationSource: outcome.source, observationAt: outcome.observedAt };
+  };
   if (immediateOutcome) {
     return {
       ok: true,
       bytesWritten: writeRes.bytesWritten,
       startObservation: immediateOutcome.observation,
+      ...diagnostic(immediateOutcome),
       ...(immediateOutcome.reason !== undefined
         ? { observationReason: immediateOutcome.reason }
         : {}),
@@ -261,7 +316,7 @@ export async function deliverAndObserveAgentTurn(
   }
 
   if (!opts.observeTimeoutMs || opts.observeTimeoutMs <= 0) {
-    if (baseline?.state === 'working') {
+    if (!opts.remote && baseline?.state === 'working') {
       return {
         ok: true,
         bytesWritten: writeRes.bytesWritten,
@@ -280,7 +335,8 @@ export async function deliverAndObserveAgentTurn(
     return {
       ok: true,
       bytesWritten: writeRes.bytesWritten,
-      startObservation: 'pending',
+      startObservation: opts.remote ? 'unobserved' : 'pending',
+      ...(opts.remote ? { observationReason: UNOBSERVED_REASON } : {}),
     };
   }
 
@@ -290,6 +346,7 @@ export async function deliverAndObserveAgentTurn(
     agentStatusStore: opts.agentStatusStore,
     isPaneAlive: opts.isPaneAlive,
     observeTimeoutMs: opts.observeTimeoutMs,
+    transition: opts.remote ? transition : undefined,
   });
 
   if (waitRes.kind === 'died') {
@@ -300,6 +357,7 @@ export async function deliverAndObserveAgentTurn(
     ok: true,
     bytesWritten: writeRes.bytesWritten,
     startObservation: waitRes.outcome.observation,
+    ...diagnostic(waitRes.outcome),
     ...(waitRes.outcome.reason !== undefined
       ? { observationReason: waitRes.outcome.reason }
       : {}),

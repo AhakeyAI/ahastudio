@@ -562,7 +562,8 @@ export class OrchestrationService {
       }
       this.exitedPanes.delete(snapshot.ptyId);
       for (const dispatch of this.store.getActiveDispatchesForPane(snapshot.ptyId)) {
-        if (this.inFlightObservationDispatches.has(dispatch.id)) continue;
+        if (this.inFlightObservationDispatches.has(dispatch.id) ||
+            (dispatch.remoteWorkerKey && !dispatch.promptSentAt)) continue;
         const previousObservation = dispatch.startObservation ?? 'pending';
         if (snapshot.state === 'working') {
           if (previousObservation === 'queued') {
@@ -5439,7 +5440,7 @@ export class OrchestrationService {
       worktreePath: dispatch.worktreePath, branch: dispatch.branch, canDispatchSubWorkers: false, role,
       mcpEnabled: this.isMcpEnabledForCliDep?.(dispatch.cliId ?? '') ?? false,
     });
-    const result = await this.deliverAndObserveDispatchTurn(dispatchId, { ptyId, prompt, defer: false });
+    const result = await this.deliverAndObserveDispatchTurn(dispatchId, { ptyId, prompt, defer: false, remote: true });
     if (result.ok && !result.promptDeferred) {
       this.store.flushRemoteDispatch();
       this.emitChanged('worker:started', dispatch.runId);
@@ -10183,6 +10184,7 @@ export class OrchestrationService {
       prompt: string;
       submit?: boolean;
       defer?: boolean;
+      remote?: boolean;
       writer?: PtyWriteFn;
     }
   ): Promise<DeliverAndObserveAgentTurnResult> {
@@ -10197,12 +10199,15 @@ export class OrchestrationService {
         ptyId: opts.ptyId,
         prompt: opts.prompt,
         submit: opts.submit ?? true,
+        remote: opts.remote,
         settleDelayMs: this.settleDelayMs,
         writePty: opts.writer ?? this.guardAutomaticPtyWriter(opts.ptyId),
         agentStatusStore: this.agentStatusStore,
         isPaneAlive: (ptyId) => this.isPaneAlive(ptyId),
         readScreen: trackedTerm
-          ? (ptyId) => this.terminalTracker!.captureTail(ptyId, 4_000)
+          ? (ptyId) => opts.remote
+            ? this.terminalTracker!.readOutput(ptyId, { screen: true })?.text ?? ''
+            : this.terminalTracker!.captureTail(ptyId, 4_000)
           : undefined,
         getLastOutputAtMs: trackedTerm
           ? (ptyId) => this.terminalTracker!.getLastOutputAtMs(ptyId)

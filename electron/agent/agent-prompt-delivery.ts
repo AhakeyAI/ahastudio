@@ -44,6 +44,9 @@ export interface DeliverPromptOptions extends AgentPromptPayloadOptions {
   hasTurnStartedOrBlocked?: () => boolean;
   submitRetryDelayMs?: number;
   maxSubmitRetries?: number;
+  beforeSubmit?: () => boolean;
+  strictCodexDraft?: boolean;
+  diagnose?: (category: string, fields?: { length: number; matched: boolean }) => void;
 }
 
 export type PtyWriteFn = (
@@ -170,6 +173,38 @@ export function isHeldAgentPromptDraft(
   return false;
 }
 
+function codexComposer(screenText: string): string | undefined {
+  const lines = screenText.replace(/\r\n?/g, '\n').split('\n');
+  for (let index = lines.length - 1; index >= 0; index--) {
+    const first = /^\s*[│┃]?\s*›(?:\s+(.*)|\s*)$/.exec(lines[index]!);
+    if (!first) continue;
+    const rest = lines.slice(index + 1);
+    const footer = rest.findIndex(line => /^\s*(?:[│┃]\s*)?(?:GPT-|Codex (?:Mini|Max)|.+\bfor shortcuts\b|.+\bcontext left\b|esc to interrupt)/i.test(line));
+    if (footer < 0) return undefined;
+    const body = rest.slice(0, footer);
+    const border = body.findIndex(line => /^\s*[╰└┌╭][─━]+/.test(line));
+    return [first[1] ?? '', ...body.slice(0, border < 0 ? body.length : border)]
+      .map(line => line.replace(/^\s*[│┃]\s?/, '').replace(/\s*[│┃]\s*$/, '')).join('\n').trim();
+  }
+  return undefined;
+}
+
+export function isCodexComposerReady(screenText: string): boolean {
+  if (/esc to interrupt/i.test(screenText)) return false;
+  const composer = codexComposer(screenText);
+  return composer === '' || /^(Ask Codex to do anything|Explain this codebase|Implement .*|Find and fix .*|Use \/skills.*)$/i.test(composer ?? '');
+}
+
+export function isHeldCodexPromptDraft(screenText: string, prompt: string): boolean {
+  const composer = codexComposer(screenText);
+  if (!composer || /esc to interrupt/i.test(screenText)) return false;
+  if (/\[Pasted Content \d+ chars\]/i.test(composer)) return isHeldAgentPromptDraft(composer, prompt);
+  const normalize = (text: string) => sanitizeBracketedPasteText(text).replace(/\s+/g, ' ').trim();
+  const expected = normalize(prompt);
+  const actual = normalize(composer);
+  return actual === expected || actual.length >= 24 && expected.endsWith(actual);
+}
+
 export async function deliverPromptToPty(
   opts: DeliverPromptOptions,
   writeFn: PtyWriteFn,
@@ -231,7 +266,11 @@ export async function deliverPromptToPty(
     if (opts.isPaneAlive && !opts.isPaneAlive()) {
       return { ok: false, error: 'Target pane exited during prompt delivery' };
     }
+    if (opts.beforeSubmit && !opts.beforeSubmit()) {
+      return { ok: false, error: 'Codex 正在等待确认，提示词尚未自动提交。' };
+    }
     const submitResult = await writeFn(opts.ptyId, '\r');
+    opts.diagnose?.(submitResult.ok ? 'submit-written' : 'submit-rejected');
     if (!submitResult.ok) {
       return { ok: false, error: submitResult.error ?? 'Failed to submit prompt' };
     }
@@ -254,10 +293,15 @@ export async function deliverPromptToPty(
         if (opts.isPaneAlive && !opts.isPaneAlive()) break;
         if (opts.hasTurnStartedOrBlocked?.()) break;
         const screen = opts.readScreen();
-        if (!isHeldAgentPromptDraft(screen, innerText, attempt)) {
+        const held = opts.strictCodexDraft
+          ? isHeldCodexPromptDraft(screen, innerText)
+          : isHeldAgentPromptDraft(screen, innerText, attempt);
+        opts.diagnose?.('held-draft', { length: screen.length, matched: held });
+        if (!held) {
           break;
         }
         const retryRes = await writeFn(opts.ptyId, '\r');
+        opts.diagnose?.(retryRes.ok ? 'submit-retried' : 'submit-retry-rejected');
         if (!retryRes.ok) break;
       }
     }

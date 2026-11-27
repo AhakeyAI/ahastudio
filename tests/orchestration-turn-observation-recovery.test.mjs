@@ -16,6 +16,33 @@ import {
 } from '../dist-electron/orchestration/orchestration-types.js';
 import { deliverAndObserveAgentTurn } from '../dist-electron/orchestration/turn-start-observation.js';
 
+test('remote delivery ignores working before Enter and records a fresh hook after Enter', async () => {
+  for (const startAfterEnter of [false, true]) {
+    const ptyId = 'remote-codex';
+    const store = new AgentStatusStore();
+    store.registerPane(ptyId, { agentId: 'codex' });
+    const writes = [];
+    const result = await deliverAndObserveAgentTurn({
+      ptyId, prompt: 'Change only the README', remote: true, submit: true,
+      settleDelayMs: 0, observeTimeoutMs: 15, agentStatusStore: store,
+      readScreen: () => '› Ask Codex to do anything\nGPT-6.2-Sol · root\n? for shortcuts',
+      writePty(_id, data) {
+        writes.push(data);
+        if (data !== '\r' || startAfterEnter) {
+          store.ingestHookEvent({ ptyId, agentId: 'codex', state: 'working' });
+        }
+        return { ok: true };
+      },
+    });
+    assert.equal(result.ok, true);
+    assert.equal(result.startObservation, startAfterEnter ? 'observed' : 'unobserved');
+    assert.equal(result.observationSource, startAfterEnter ? 'hook' : undefined);
+    if (startAfterEnter) assert.ok(result.observationAt > 0);
+    assert.equal(writes.filter(data => data === '\r').length, 1);
+    assert.equal(writes.filter(data => data.includes('Change only the README')).length, 1);
+  }
+});
+
 function createClockedHarness(opts = {}) {
   let nowMs = opts.initialNowMs ?? Date.UTC(2026, 0, 1, 12, 0, 0);
   const now = () => nowMs;

@@ -20,11 +20,36 @@ import {
   deliverPromptToPty,
   formatAgentPromptPayload,
   isHeldAgentPromptDraft,
+  isHeldCodexPromptDraft,
+  isCodexComposerReady,
   sanitizeBracketedPasteText,
 } from '../dist-electron/agent/agent-prompt-delivery.js';
 import { registerShellPtyIpc } from '../dist-electron/ipc/shell-pty.js';
 import { registerAgentIpc } from '../dist-electron/ipc/agent.js';
 import { getPtyHost } from '../dist-electron/pty-host.js';
+
+test('Codex draft detection is scoped to the composer above its footer', async () => {
+  const prompt = 'Change the README.\nKeep the existing heading intact.';
+  const draft = 'Transcript above\n╭─────────────────────\n│ › Change the README.\n│   Keep the existing heading intact.\n╰─────────────────────\nGPT-6.2-Sol · worktree\n? for shortcuts';
+  const empty = '› Ask Codex to do anything\nGPT-6.2-Sol · worktree\n? for shortcuts';
+  assert.equal(isHeldCodexPromptDraft(draft, prompt), true);
+  assert.equal(isHeldCodexPromptDraft(draft + '\n' + empty, prompt), false);
+  assert.equal(isCodexComposerReady(draft), false);
+  assert.equal(isCodexComposerReady(empty), true);
+  for (const takeover of [false, true]) {
+    const writes = [];
+    await deliverPromptToPty({
+      ptyId: 'fixture', prompt, submit: true, settleDelayMs: 0, maxSubmitRetries: 2, submitRetryDelayMs: 0,
+      strictCodexDraft: true, readScreen: () => draft,
+    }, (_id, data) => {
+      if (takeover && data === '\r' && writes.includes('\r')) return { ok: false, error: '自动输入已失效或 B 已接管' };
+      writes.push(data);
+      return { ok: true };
+    });
+    assert.equal(writes.filter(data => data === '\r').length, takeover ? 1 : 3);
+    assert.equal(writes.filter(data => data.includes(prompt)).length, 1);
+  }
+});
 
 function createAgentIpcHarness(t, opts = {}) {
   const handlers = new Map();
