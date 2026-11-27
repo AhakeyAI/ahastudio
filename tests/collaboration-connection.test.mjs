@@ -5,6 +5,7 @@ import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promis
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { safeStorage } from 'electron';
 import { assertHubSnapshot, assertHubEvent } from '../dist-electron/collaboration/protocol.js';
 import { CollaborationService } from '../dist-electron/collaboration/service.js';
 import { fixtureAvailable, hubRoot, startDevice, startHub, until } from './fixtures/collaboration-harness.mjs';
@@ -135,7 +136,7 @@ test('registration recovery preserves the identity and replays the original comm
     const offline = await device.call('connect', hub.account);
     assert.equal(offline.connected, false);
     assert.equal(offline.loginRequired, scenario === 'legacy' ? 'register' : 'sign-in');
-    if (scenario !== 'legacy') assert.equal((await local()).credential, undefined);
+    if (scenario !== 'legacy') assert.deepEqual((await local()).credential, saved.credential);
     await device.call('signIn', hub.account.hubUrl, 'station-test', 'test-password-123');
     const status = await ready(device);
     if (scenario === 'legacy') {
@@ -158,6 +159,75 @@ test('registration recovery preserves the identity and replays the original comm
     await device.close();
   }
 });
+
+for (const scenario of ['retry', 'unauthorized', 'disconnect']) {
+  test('saved device restoration handles ' + scenario, async t => {
+    const storage = {
+      isAsyncEncryptionAvailable: async () => true,
+      getSelectedStorageBackend: () => 'gnome_libsecret',
+      encryptStringAsync: async value => Buffer.from(value),
+      decryptStringAsync: async bytes => ({ result: bytes.toString() }),
+    };
+    const descriptors = Object.getOwnPropertyDescriptors(safeStorage);
+    Object.assign(safeStorage, storage);
+    t.after(() => {
+      for (const name of Object.keys(storage)) {
+        if (descriptors[name]) Object.defineProperty(safeStorage, name, descriptors[name]);
+        else delete safeStorage[name];
+      }
+    });
+    const root = await mkdtemp(join(tmpdir(), 'aha-restore-'));
+    const account = { hubUrl: 'http://127.0.0.1:1', ownerId: 'fixture-owner' };
+    const states = [];
+    let deviceId;
+    let identityCalls = 0;
+    let restoring = false;
+    const service = new CollaborationService({
+      userData: root, allowLoopback: true, onStatus: status => states.push(status),
+      async fetch(url, init) {
+        if (url.endsWith('/commands')) {
+          deviceId = JSON.parse(init.body).payload.deviceId;
+          return Response.json({ value: { device: { id: deviceId }, deviceToken: 'fixture-device' } });
+        }
+        assert.ok(url.endsWith('/identity'));
+        if (restoring) {
+          identityCalls++;
+          if (scenario === 'unauthorized') return new Response(null, { status: 401 });
+          if (identityCalls === 1) throw new TypeError('fixture network unavailable');
+        }
+        return Response.json({ ownerId: account.ownerId, deviceId });
+      },
+    });
+    t.after(async () => {
+      await service.close();
+      await rm(root, { recursive: true, force: true });
+    });
+    await service.connect(account, 'fixture-control');
+    service.disconnect();
+    const path = join(root, 'collaboration', 'connection.json');
+    const before = await readFile(path, 'utf8');
+    states.length = 0;
+    restoring = true;
+    const status = await service.connect(account);
+    assert.equal(status.deviceId, deviceId);
+    if (scenario === 'unauthorized') {
+      assert.equal(status.loginRequired, 'sign-in');
+      assert.equal(status.loginReason, 'identity-rejected');
+      assert.equal(await readFile(path, 'utf8'), before);
+    } else {
+      assert.equal(status.hubUnreachable, true);
+      assert.equal(status.loginRequired, undefined);
+      if (scenario === 'disconnect') {
+        service.disconnect();
+        await new Promise(resolve => setTimeout(resolve, 650));
+        assert.equal(identityCalls, 1);
+      } else {
+        await until(() => identityCalls, calls => calls === 2);
+      }
+      assert.ok(states.every(state => !state.loginRequired));
+    }
+  });
+}
 
 test('Ajv strict snapshots and events recognize dispatch task and notice variants', () => {
   const task = {

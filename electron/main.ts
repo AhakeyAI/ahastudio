@@ -235,8 +235,8 @@ app.whenReady().then(async () => {
     getSettingsWindowSenderId);
   const savedCollaboration = getSettings().collaboration;
   if (savedCollaboration?.enabled) {
-    void collaboration.connect(savedCollaboration).catch(error => {
-      console.warn('[collaboration] Hub connection could not be restored:', error);
+    void collaboration.connect(savedCollaboration).catch(() => {
+      console.warn('[collaboration] connection restore-failed');
     });
   }
 

@@ -131,12 +131,13 @@ export function CollaborationSettingsPanel() {
           <div>
             <h3>{view.status.loginRequired === 'register' ? '本机设备需要重新登录以登记设备' :
               view.status.loginRequired === 'sign-in' ? '需要重新登录' :
-                view.status.connected ? 'Hub 已连接' : 'Hub 未连接'}</h3>
+                view.status.connected ? 'Hub 已连接' :
+                  view.status.hubUnreachable ? 'Hub 未连接，正在重试' : 'Hub 未连接'}</h3>
             {view.status.account && <p>{view.status.account.hubUrl}</p>}
           </div>
           {view.status.deviceId && <button className="settings-button" type="button" disabled={busy} onClick={() => void run(() => api.disconnect())}>断开连接</button>}
         </div>
-        {(!view.status.deviceId || view.status.loginRequired) && !recoveryCode && <form onSubmit={authenticate}>
+        {(!view.status.account || view.status.loginRequired) && !recoveryCode && <form onSubmit={authenticate}>
           <fieldset disabled={busy} className="collaboration-form">
             <label>Hub 地址<input name="hubUrl" type="url" required defaultValue={view.configuredHubUrl} /></label>
             <label>账号<input name="login" autoComplete="username" required /></label>

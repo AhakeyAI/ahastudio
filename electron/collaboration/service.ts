@@ -22,6 +22,8 @@ export interface CollaborationStatus {
   connected: boolean;
   generation?: number;
   loginRequired?: 'sign-in' | 'register';
+  hubUnreachable?: boolean;
+  loginReason?: string;
 }
 
 export type CollaborationSendResult =
@@ -88,6 +90,7 @@ export class CollaborationService {
   private projected?: HubSnapshot;
   private opening?: AbortController;
   private retryTimer?: ReturnType<typeof setTimeout>;
+  private restoreTimer?: ReturnType<typeof setTimeout>;
   private draining?: Promise<void>;
   private readonly inFlight = new Map<string, { content: string; job: Promise<CollaborationSendResult> }>();
   private closed = false;
@@ -238,6 +241,9 @@ export class CollaborationService {
     this.disconnect();
     const controller = new AbortController();
     this.opening = controller;
+    this.account = normalized;
+    this.key = JSON.stringify([normalized.hubUrl, normalized.ownerId]);
+    this.setStatus(false);
     const job = this.pendingOpen.then(() => this.open(normalized, controller.signal, controlToken));
     this.pendingOpen = job.then(() => {}, () => {});
     return job;
@@ -245,6 +251,8 @@ export class CollaborationService {
 
   disconnect(): void {
     this.opening?.abort();
+    clearTimeout(this.restoreTimer);
+    this.restoreTimer = undefined;
     const connection = this.connection;
     this.connection = undefined;
     clearTimeout(this.retryTimer);
@@ -267,16 +275,22 @@ export class CollaborationService {
     await this.state.flush();
   }
 
-  private async open(account: CollaborationAccount, signal: AbortSignal, controlToken?: string): Promise<CollaborationStatus> {
+  private async open(
+    account: CollaborationAccount, signal: AbortSignal, controlToken?: string, restoreAttempt = 0,
+  ): Promise<CollaborationStatus> {
     await this.loaded;
     signal.throwIfAborted();
     const key = JSON.stringify([account.hubUrl, account.ownerId]);
     let device = this.state.device(key);
+    const diagnostic = (category: string, status?: number) =>
+      console.info('[collaboration] connection', {
+        category, status, host: new URL(account.hubUrl).host, deviceId: device?.deviceId.slice(0, 8),
+      });
+    diagnostic(device?.registrationCommand ? 'registration-loaded' : 'registration-missing');
+    this.setStatus(false);
     if (!device?.registrationCommand) {
       if (!controlToken) {
-        this.account = account;
-        this.key = key;
-        this.setStatus(false, undefined, 'register');
+        this.setStatus(false, undefined, 'register', 'registration-missing');
         return this.getStatus();
       }
       const deviceId = randomUUID();
@@ -292,46 +306,81 @@ export class CollaborationService {
     }
     const binding = { ...account, serviceUrl: account.hubUrl, deviceId: device.deviceId };
     let token: string | undefined;
+    let loginReason = device.credential ? 'credential-format' : 'credential-missing';
     if (device.credential) {
       try {
         if (device.credential.metadata) {
           token = await decryptDeviceCredential(device.credential.cipher, binding, device.credential.metadata);
         }
       } catch (error) {
-        if (!(error instanceof LocalCredentialError) || error.kind === 'secure-storage-unavailable') throw error;
+        if (!(error instanceof LocalCredentialError)) throw error;
+        loginReason = error.kind;
       }
-      if (!token) {
-        signal.throwIfAborted();
-        await this.state.updateDevice(key, current => ({ ...current!, credential: undefined, reportRecoveredConfig: true }));
-      }
+      diagnostic(token ? 'credential-decrypted' : loginReason);
     }
-    if (!token) {
-      if (!controlToken) {
-        signal.throwIfAborted();
-        this.account = account;
-        this.key = key;
-        this.setStatus(false, undefined, 'sign-in');
-        return this.getStatus();
-      }
+    if (!token && !controlToken) {
+      signal.throwIfAborted();
+      this.setStatus(false, undefined, 'sign-in', loginReason);
+      return this.getStatus();
+    }
+    const issueDeviceCredential = async (control: string): Promise<string> => {
       const command = device.registrationCommand!;
       assertHubCommand(command);
       const result = await hubRequest(account.hubUrl, '/api/collaboration/v2/commands', this.fetcher, {
-        token: controlToken, body: command, signal,
+        token: control, body: command, signal,
       }) as { value?: { deviceToken?: unknown; device?: { id?: unknown } } };
       if (typeof result?.value?.deviceToken !== 'string' || result.value.device?.id !== device.deviceId) {
         throw new Error('Hub 注册响应与本机设备不一致');
       }
-      token = result.value.deviceToken;
       signal.throwIfAborted();
-      const credential = await encryptDeviceCredential(token, binding);
+      const credential = await encryptDeviceCredential(result.value.deviceToken, binding);
       signal.throwIfAborted();
-      await this.state.updateDevice(key, current => ({ ...current!, credential }));
-    }
-    const identity = await hubRequest(account.hubUrl, '/api/collaboration/v2/identity', this.fetcher, { token, signal }) as {
-      ownerId?: unknown; deviceId?: unknown;
+      await this.state.updateDevice(key, current => ({ ...current!, credential, reportRecoveredConfig: Boolean(device.credential) }));
+      return result.value.deviceToken;
     };
-    if (identity?.ownerId !== account.ownerId || identity.deviceId !== device.deviceId) {
-      throw new Error('Hub 凭据身份与本机设备不一致');
+    const reusedCredential = Boolean(token);
+    token ??= await issueDeviceCredential(controlToken!);
+    const checkIdentity = async (deviceToken: string) => {
+      const identity = await hubRequest(account.hubUrl, '/api/collaboration/v2/identity', this.fetcher,
+        { token: deviceToken, signal }) as { ownerId?: unknown; deviceId?: unknown };
+      if (identity?.ownerId !== account.ownerId || identity.deviceId !== device.deviceId) {
+        throw new HubHttpError(403, 'DEVICE_IDENTITY_MISMATCH');
+      }
+    };
+    const denied = (error: unknown) => error instanceof HubHttpError && (error.status === 401 || error.status === 403);
+    try {
+      try {
+        await checkIdentity(token);
+      } catch (error) {
+        if (!reusedCredential || !controlToken || !denied(error)) throw error;
+        token = await issueDeviceCredential(controlToken);
+        await checkIdentity(token);
+      }
+      diagnostic('identity-verified', 200);
+    } catch (error) {
+      signal.throwIfAborted();
+      const status = error instanceof HubHttpError ? error.status : undefined;
+      if (denied(error)) {
+        diagnostic('identity-rejected', status);
+        this.setStatus(false, undefined, 'sign-in', 'identity-rejected');
+        return this.getStatus();
+      }
+      const transient = error instanceof TypeError ||
+        error instanceof Error && ['AbortError', 'TimeoutError'].includes(error.name) ||
+        status !== undefined && (status >= 500 || status === 408 || status === 429);
+      if (!transient) throw error;
+      diagnostic('identity-retry-scheduled', status);
+      this.setStatus(false, undefined, undefined, undefined, true);
+      this.restoreTimer = setTimeout(() => {
+        this.restoreTimer = undefined;
+        if (signal.aborted) return;
+        const retry = this.pendingOpen.then(() => this.open(account, signal, undefined, restoreAttempt + 1));
+        this.pendingOpen = retry.then(() => {}, () => {
+          if (!signal.aborted) diagnostic('restore-failed');
+        });
+      }, Math.min(60_000, 500 * 2 ** Math.min(restoreAttempt, 7)));
+      this.restoreTimer.unref();
+      return this.getStatus();
     }
     signal.throwIfAborted();
     const connection: HubConnection = new HubConnection({
@@ -340,7 +389,8 @@ export class CollaborationService {
       onChanged: link => this.synchronize(key, connection, link),
       onStatus: (connected, generation) => {
         if (connection === this.connection) {
-          this.setStatus(connected, generation);
+          diagnostic(connected ? 'socket-connected' : 'socket-disconnected');
+          this.setStatus(connected, generation, undefined, undefined, !connected);
           if (connected) {
             this.scheduleOutbox();
             void this.configuration.flush().catch(error => console.warn('[collaboration] Device configuration could not be reported:', error));
@@ -348,8 +398,6 @@ export class CollaborationService {
         }
       },
     });
-    this.account = account;
-    this.key = key;
     this.connection = connection;
     connection.start();
     return this.getStatus();
@@ -592,10 +640,13 @@ export class CollaborationService {
     }
   }
 
-  private setStatus(connected: boolean, generation?: number, loginRequired?: CollaborationStatus['loginRequired']): void {
+  private setStatus(
+    connected: boolean, generation?: number, loginRequired?: CollaborationStatus['loginRequired'],
+    loginReason?: string, hubUnreachable?: boolean,
+  ): void {
     this.status = {
       account: this.account, deviceId: this.key ? this.state.device(this.key)?.deviceId : undefined,
-      connected, generation, loginRequired,
+      connected, generation, loginRequired, loginReason, hubUnreachable,
     };
     this.options.onStatus?.(this.getStatus());
     this.notifyChange();

@@ -22,7 +22,8 @@ export type SettingsSection = 'appearance' | 'terminal' | 'voice-input' | 'cli-a
 
 export interface CollaborationSettingsView {
   autoPrepare: import('../electron/collaboration/state').AutoPrepareSettings;
-  status: { connected: boolean; deviceId?: string; account?: { hubUrl: string; ownerId: string }; loginRequired?: 'sign-in' | 'register' };
+  status: { connected: boolean; deviceId?: string; account?: { hubUrl: string; ownerId: string };
+    loginRequired?: 'sign-in' | 'register'; hubUnreachable?: boolean };
   configuredHubUrl?: string;
   acceptingTasks: boolean;
   maxConcurrency: number;
