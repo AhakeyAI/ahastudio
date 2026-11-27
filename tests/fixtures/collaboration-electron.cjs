@@ -184,6 +184,7 @@ async function main() {
         githubFixture.holdRepository = undefined;
         releaseGitHubRepository?.();
       }
+      else if (method === 'sweepStaleDispatches') orchestration.reconcileStaleDispatches();
       else if (method === 'workerHookState') value = agentStatusStore.ingestHookEvent({
         ptyId: args[0], agentId: 'claude', state: args[1],
       });
@@ -237,6 +238,9 @@ async function main() {
             if (!daemon) return { ok: true };
             if (rejectInputContaining && data.includes(rejectInputContaining)) return { ok: false, error: 'lost PTY acceptance' };
             const result = await daemon.input(ptyId, data);
+            if (result.ok && data === '\r' && !options.suppressTurnStart) {
+              agentStatusStore.ingestHookEvent({ ptyId, agentId: 'claude', state: 'working' });
+            }
             if (result.ok && pausePhase === 'possible' && data.includes('b-worker-cue-possible')) {
               await appendFile(join(proofDir, 'paused'), 'possible\n');
               await never();

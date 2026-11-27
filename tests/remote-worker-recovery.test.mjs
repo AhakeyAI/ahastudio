@@ -6,7 +6,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
 import { TerminalClient } from '../dist-electron/terminal-daemon/client.js';
 import { createDispatchRepositories, git } from './fixtures/collaboration-git.mjs';
-import { fixtureAvailable, startDevice, startHub, until } from './fixtures/collaboration-harness.mjs';
+import { cleanupTerminalFixture, fixtureAvailable, startDevice, startHub, until } from './fixtures/collaboration-harness.mjs';
 
 const connected = device => until(() => device.call('getStatus'), status => status.connected);
 const taskFor = async (device, id, status) => until(async () =>
@@ -14,6 +14,84 @@ const taskFor = async (device, id, status) => until(async () =>
 const text = path => readFile(path, 'utf8').catch(error => {
   if (error.code === 'ENOENT') return '';
   throw error;
+});
+
+test('an unobserved turn reconciles, resumes and settles once on its original Worker', {
+  skip: !fixtureAvailable, timeout: 100_000,
+}, async t => {
+  const root = await mkdtemp(join(tmpdir(), 'aha-worker-reconcile-'));
+  const proofDir = join(root, 'proof');
+  const bProfile = join(root, 'B');
+  const devices = [];
+  t.after(() => cleanupTerminalFixture(root, join(bProfile, 'terminal-daemon'), devices));
+  const { aRepo, bRepo, origin, environment } = await createDispatchRepositories(root);
+  environment.AHA_TEST_WORKER_RUNTIME = process.execPath;
+  const hub = await startHub(t);
+  const a = await startDevice(t, join(root, 'A'), environment);
+  let b = await startDevice(t, bProfile, environment);
+  devices.push(a, b);
+  await Promise.all([a.call('connect', hub.account, hub.token), b.call('connect', hub.account, hub.token)]);
+  const [, bStatus] = await Promise.all([connected(a), connected(b)]);
+  await a.call('startOrchestration', aRepo);
+  await b.call('startOrchestration', bRepo, null, { suppressTurnStart: true });
+  await b.call('enableRemoteWorkers', proofDir);
+  await b.call('configuration.configureDevice', true, 1);
+  const baseCommit = git(aRepo, 'rev-parse', 'HEAD');
+  const project = (await a.call('send', 'project.create', { config: {
+    name: 'Fixture', repository: { provider: 'github', canonicalUrl: origin },
+    repositoryIdentity: {
+      provider: 'github', owner: 'fixture', repo: 'remote-origin', objectFormat: 'sha1', initialCommit: baseCommit,
+    },
+  } })).value;
+  await until(() => b.call('configuration.listProjects'), rows => rows.some(row => row.projectId === project.id));
+  await b.call('configuration.authorizeProject', project.id, bRepo, true);
+  const target = 'remote-agent:' + bStatus.deviceId + '/claude';
+  await until(() => a.call('orchestration.listRemoteAgents'), rows => rows.some(agent => agent.handle === target && !agent.reason));
+  const run = (await a.call('orchestration.runCreate', { objective: 'Reconcile one Worker' })).run;
+  const cue = 'reconcile-single-prompt';
+  const seed = (await a.call('orchestration.taskCreate', { runId: run.id, spec: cue })).task;
+  const { proposalId } = await a.call('orchestration.dispatchTask', { taskId: seed.id, to: target });
+  await a.call('orchestration.approveDispatchProposal', proposalId);
+  const proxy = await until(() => a.call('store.getLatestDispatchForTask', seed.id), row => row?.hubTaskId);
+  const uncertain = await taskFor(a, proxy.hubTaskId, 'reconcile');
+  await until(() => a.call('store.getDispatchContext', proxy.id), row => row.remoteState === 'needs_reconciliation');
+  const original = await b.call('store.getDispatchContext', uncertain.remoteDispatchId);
+  assert.ok(original.promptSentAt);
+  assert.equal((await b.call('getTask', uncertain.id)).attemptId, uncertain.attemptId);
+  await b.close();
+  b = await startDevice(t, bProfile, environment);
+  devices.push(b);
+  await b.call('connect', hub.account);
+  await connected(b);
+  await b.call('startOrchestration', bRepo, null, { suppressTurnStart: true });
+  await b.call('enableRemoteWorkers', proofDir);
+  await until(() => b.call('store.getDispatchContext', original.id), row => row?.assigneePaneId === original.assigneePaneId);
+  await delay(3_000);
+  assert.equal((await a.call('getTask', uncertain.id)).status, 'reconcile');
+  await b.call('workerHookState', original.assigneePaneId, 'working');
+  const running = await taskFor(a, uncertain.id, 'running');
+  assert.equal(running.remoteDispatchId, original.id);
+  assert.equal(running.attemptId, uncertain.attemptId);
+  await b.call('advanceClock', 301_000);
+  await b.call('sweepStaleDispatches');
+  const stalled = await taskFor(a, uncertain.id, 'reconcile');
+  assert.match(stalled.output.at(-1), /heartbeat_timeout/);
+  assert.equal(stalled.exitConfirmed, undefined);
+  await until(() => a.call('store.getDispatchContext', proxy.id), row => row.remoteState === 'needs_reconciliation');
+  assert.ok((await b.call('reportFromWorker', original.assigneePaneId, 1)).ok);
+  const done = await taskFor(a, uncertain.id, 'snapshot-ready');
+  assert.equal(done.attemptId, uncertain.attemptId);
+  assert.equal(done.snapshots.length, 1);
+  await until(() => a.call('store.getDispatchContext', proxy.id), row => row.remoteState === 'delivered');
+  const journal = JSON.parse(await readFile(join(bProfile, 'collaboration', 'incoming.json'), 'utf8'));
+  const terminalId = journal.intents.find(item => item.taskId === uncertain.id).launch.terminalId;
+  assert.equal((await text(join(proofDir, terminalId + '.input'))).split(cue).length - 1, 1);
+  await a.call('send', 'task.control', { taskId: uncertain.id, attemptId: uncertain.attemptId, operation: 'stop' });
+  await taskFor(a, uncertain.id, 'stopped');
+  await assert.rejects(b.call('orchestration.workerDoneByPane', original.assigneePaneId, {
+    outcome: 'completed', summary: 'Late fixture report',
+  }), /迟到成果，未发布/);
+  assert.equal((await taskFor(a, uncertain.id, 'stopped')).snapshots.length, 1);
 });
 
 test('B launch recovery uses the original Worker and never resends uncertain delivery', {
@@ -125,7 +203,7 @@ test('B launch recovery uses the original Worker and never resends uncertain del
     });
     const restored = await journal(hubTaskId);
     assert.equal(restored.attemptId, before.attemptId);
-    assert.equal(restored.phase, uncertain ? 'reconcile' : 'confirmed');
+    assert.equal(restored.phase, phase === 'possible' ? 'possible' : uncertain ? 'reconcile' : 'confirmed');
     if (before.launch) assert.deepEqual(restored.launch, before.launch);
     assert.equal(git(restored.launch.worktreePath, 'rev-parse', 'HEAD'), baseCommit);
     assert.match(restored.launch.branch, /^aha\/worker\/remote-/);
@@ -239,7 +317,13 @@ test('B launch recovery uses the original Worker and never resends uncertain del
     const summary = 'Fixture report ' + index;
     assert.equal((await b.call('reportFromWorker', mapped.assigneePaneId, index)).ok, true);
     await until(async () => (await a.call('getSnapshot')).entities.task.find(row => row.id === identity.taskId),
-      row => row?.dispatchMessages?.some(message => message.text === summary));
+      row => row?.dispatchMessages?.some(message => message.text === summary)).catch(async error => {
+        const local = await b.call('store.getDispatchContext', mapped.id);
+        const hubTask = await a.call('getTask', identity.taskId);
+        const report = await text(join(proofDir, mapped.assigneePaneId.slice('local-'.length) + '.report-error'));
+        throw new Error('Fixture report missing: local=' + local?.status + ', Hub=' + hubTask?.status +
+          ', report=' + report + ', reason=' + (hubTask?.output?.at(-1) ?? ''), { cause: error });
+      });
     const settled = await b.call('store.getDispatchContext', mapped.id);
     assert.equal(settled.status, 'completed');
     assert.equal(settled.retained, true);

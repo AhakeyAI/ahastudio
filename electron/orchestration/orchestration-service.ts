@@ -26,7 +26,7 @@ import type { CoordinatorRuntime, WorkerPaneCandidate } from './coordinator-runt
 import { hasLifecycleAuthority, reconcileLifecycleMessage } from './lifecycle-reconciliation.js';
 import { MailboxPointerDelivery } from './mailbox-pointer-delivery.js';
 import { RuntimeMessageWaiters, type MessageWake } from './mailbox-waiters.js';
-import { ACTIVE_DISPATCH_STATUSES, isActiveLocalDispatch } from './orchestration-lifecycle-graph.js';
+import { ACTIVE_DISPATCH_STATUSES, isActiveLocalDispatch, reportCorrectsUnresponsiveWorker } from './orchestration-lifecycle-graph.js';
 import {
   completionReportDispatchId,
   exposeMessage,
@@ -5425,11 +5425,13 @@ export class OrchestrationService {
     };
   }
 
-  async injectRemoteWorker(dispatchId: string, role: string): Promise<boolean> {
+  async injectRemoteWorker(dispatchId: string, role: string): Promise<DeliverAndObserveAgentTurnResult> {
     const dispatch = this.store.getDispatchContext(dispatchId);
     const ptyId = dispatch?.assigneePaneId;
     if (!dispatch?.remoteWorkerKey || !ptyId || !isActiveLocalDispatch(dispatch) ||
-        dispatch.promptSentAt || !this.isPaneAlive(ptyId)) return false;
+        dispatch.promptSentAt || !this.isPaneAlive(ptyId)) {
+      return { ok: false, error: '无法确认远端 Worker 投递。' };
+    }
     const task = this.store.requireTask(dispatch.taskId);
     const prompt = this.buildWorkerDispatchBrief({
       taskId: task.id, dispatchId, runId: task.runId, taskSpec: task.spec, taskContext: task.taskContext,
@@ -5437,18 +5439,12 @@ export class OrchestrationService {
       worktreePath: dispatch.worktreePath, branch: dispatch.branch, canDispatchSubWorkers: false, role,
       mcpEnabled: this.isMcpEnabledForCliDep?.(dispatch.cliId ?? '') ?? false,
     });
-    const result = await deliverAndObserveAgentTurn({
-      ptyId, prompt, submit: true, agentStatusStore: this.agentStatusStore, writePty: this.guardAutomaticPtyWriter(ptyId),
-      isPaneAlive: id => this.isPaneAlive(id), settleDelayMs: this.settleDelayMs,
-      readScreen: this.terminalTracker ? id => this.terminalTracker!.captureTail(id, 4000) : undefined,
-      getLastOutputAtMs: this.terminalTracker ? id => this.terminalTracker!.getLastOutputAtMs(id) : undefined,
-      observeTimeoutMs: this.turnStartObserveTimeoutMs,
-    });
-    if (!result.ok || result.promptDeferred) return false;
-    this.store.updateDispatchObservation(dispatchId, result.startObservation, { promptSent: true, refreshHeartbeat: true });
-    this.store.flushRemoteDispatch();
-    this.emitChanged('worker:started', dispatch.runId);
-    return true;
+    const result = await this.deliverAndObserveDispatchTurn(dispatchId, { ptyId, prompt, defer: false });
+    if (result.ok && !result.promptDeferred) {
+      this.store.flushRemoteDispatch();
+      this.emitChanged('worker:started', dispatch.runId);
+    }
+    return result;
   }
 
   private async openCodexWorker(cwd: string, model: string | null) {
@@ -8334,7 +8330,18 @@ export class OrchestrationService {
     if (!cleanCaller) {
       throw new OrchestrationError('invalid_argument', 'Missing caller pane id.');
     }
-    const active = this.store.getActiveDispatchForIdentity(cleanCaller, cleanCaller);
+    let active = this.store.getActiveDispatchForIdentity(cleanCaller, cleanCaller);
+    const latest = this.store.listDispatches().filter(row => row.assigneePaneId === cleanCaller).at(-1);
+    const remote = latest?.remoteWorkerKey ? latest : active?.remoteWorkerKey ? active : undefined;
+    if (remote) {
+      const control = this.remoteInputControl;
+      if (!control || control.hasEnded(remote) ||
+          (!active && (!reportCorrectsUnresponsiveWorker(remote, this.store.requireTask(remote.taskId)) ||
+            !await control.canReportFromPane(remote, cleanCaller)))) {
+        throw new OrchestrationError('dispatch_inactive', '迟到成果，未发布。远端任务已结束或原执行身份已变化。');
+      }
+      if (!active) active = remote;
+    }
     if (!active) {
       throw new OrchestrationError(
         'dispatch_not_found',
@@ -10217,6 +10224,7 @@ export class OrchestrationService {
           // Record delivery and the queued baseline on the dispatch itself so both survive restarts.
           this.store.updateDispatchObservation(dispatchId, res.startObservation, {
             promptSent: true,
+            reason: res.observationReason ?? null,
             ...(res.startObservation === 'queued'
               ? { queuedWorkingBaseline: baselineWorkingSequence }
               : {}),

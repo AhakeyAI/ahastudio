@@ -13,7 +13,8 @@ import { AtomicSnapshotWriter } from '../persistence/atomic-snapshot-writer.js';
 import { isActiveLocalDispatch } from './orchestration-lifecycle-graph.js';
 import type { OrchestrationService } from './orchestration-service.js';
 import type { PtyWriteFn } from '../agent/agent-prompt-delivery.js';
-import type { OrchestrationTaskContext, WorkerApprovalPayload } from './orchestration-types.js';
+import { DISPATCH_HEARTBEAT_TIMEOUT_ERROR, type OrchestrationDispatchRecord, type OrchestrationTaskContext,
+  type WorkerApprovalPayload } from './orchestration-types.js';
 import type { RemoteWorkerMessage } from './remote-dispatch.js';
 import { captureWorkerSnapshotOid } from './worker-git-integration.js';
 import { deleteResultBranches, publishResult, resultBranch, verifyPushOrigin, verifyResultAncestry, type RemoteSnapshot } from './remote-result-git.js';
@@ -40,6 +41,7 @@ interface Intent {
   bindingRevision?: number;
   launch?: RemoteWorkerLaunchKey;
   localDispatchId?: string;
+  processGeneration?: number;
   followup?: {
     id: string;
     previous: string;
@@ -133,7 +135,9 @@ export class RemoteWorkerService {
     this.loaded = this.load(file);
     this.unsubscribe = options.collaboration.subscribe(() => this.schedule());
     this.unsubscribeOrchestration = options.orchestration.onEvent(event => {
-      if (['question:asked', 'message:sent', 'worker:turn-stopped', 'worker:turn-resumed'].includes(event.reason)) this.schedule();
+      if (['question:asked', 'message:sent', 'worker:turn-stopped', 'worker:turn-resumed',
+        'dispatch:observed', 'dispatch:permission', 'coordinator:heartbeat-timeout', 'coordinator:start-timeout',
+        'coordinator:worker-exited', 'coordinator:dispatch-failed', 'dispatch:failed'].includes(event.reason)) this.schedule();
     });
     this.unsubscribeApprovals = options.orchestration.onWorkerApprovalChanged(approval => this.onLocalApproval(approval));
     options.orchestration.setRemoteInputControl(this);
@@ -276,6 +280,39 @@ export class RemoteWorkerService {
     return dispatch ? { dispatch, row } : undefined;
   }
 
+  hasEnded(dispatch: OrchestrationDispatchRecord): boolean {
+    const row = dispatch.remoteWorkerKey && this.entries.get(dispatch.remoteWorkerKey);
+    const task = row ? this.current(row) : undefined;
+    return Boolean(!row || this.entries.get(row.key)?.stopConfirmed ||
+      task && (task.stopRequested || task.releaseRequested || task.exitConfirmed ||
+        ['stopped', 'released', 'rejected', 'failed'].includes(String(task.status))));
+  }
+
+  async canReportFromPane(dispatch: OrchestrationDispatchRecord, ptyId: string): Promise<boolean> {
+    const row = dispatch.remoteWorkerKey && this.entries.get(dispatch.remoteWorkerKey);
+    if (!row || !['possible', 'confirmed'].includes(row.phase) || dispatch.assigneePaneId !== ptyId) return false;
+    const validTask = () => {
+      const current = this.entries.get(row.key);
+      const task = current && this.current(current);
+      const handoff = current?.followup?.deliveredTo === dispatch.id &&
+        current.followup.previous === current.localDispatchId && task?.remoteDispatchId === dispatch.id;
+      return current && task && (handoff || this.sameWorker(current, dispatch)) &&
+        !task.stopRequested && !task.releaseRequested && !task.exitConfirmed &&
+        ['received', 'running', 'reconcile'].includes(String(task.status)) &&
+        (!task.remoteDispatchId || task.remoteDispatchId === dispatch.id) &&
+        !this.options.collaboration.configuration.isProjectRevoked(String(task.projectId)) ? task : undefined;
+    };
+    const task = validTask();
+    if (!task) return false;
+    const grant = await this.authorization(row, task, false).catch(() => undefined);
+    return Boolean(grant?.revision === row.bindingRevision && validTask());
+  }
+
+  private sameWorker(row: Intent, dispatch: OrchestrationDispatchRecord): boolean {
+    return row.localDispatchId === dispatch.id && row.key === dispatch.remoteWorkerKey &&
+      (row.processGeneration ?? 1) === (dispatch.processGeneration ?? 1);
+  }
+
   getPaneControl(ptyId: string) {
     const pane = this.paneIntent(ptyId);
     if (!pane) return { remote: false, takenOver: false, epoch: 0, transcribing: false };
@@ -356,7 +393,7 @@ export class RemoteWorkerService {
       const row = pane?.row;
       const task = row && this.current(row);
       if (!pane || !row || !task || !this.scope()?.connected || task.remoteDispatchId !== pane.dispatch.id ||
-          task.stopRequested || task.releaseRequested || !['running','snapshot-ready'].includes(String(task.status))) {
+          task.stopRequested || task.releaseRequested || !['running','snapshot-ready','reconcile'].includes(String(task.status))) {
         throw new Error('无法核对当前远端执行。');
       }
       const grant = this.options.collaboration.configuration.getProjectGrant(String(task.projectId));
@@ -493,22 +530,65 @@ export class RemoteWorkerService {
   private async process(row: Intent): Promise<void> {
     const task = this.current(row);
     if (!task || task.stopRequested || task.releaseRequested) return;
-    if (row.phase === 'possible') {
-      if (row.launch) {
-        await this.options.recoverPty(row.launch.terminalId, row.launch.worktreePath, String(task.agentId))
-          .catch(() => undefined);
+    const launch = row.launch;
+    if ((row.phase === 'possible' || row.phase === 'confirmed') && launch && row.localDispatchId) {
+      const dispatch = this.options.orchestration.store.getDispatchContext(row.localDispatchId);
+      if (dispatch && row.phase === 'confirmed' && task.remoteDispatchId === dispatch.id &&
+          dispatch.remoteWorkerKey === row.key && this.attached.has(row.key) &&
+          (dispatch.processGeneration ?? 1) > (row.processGeneration ?? 1)) {
+        // A live, already confirmed pane advances its turn generation when resuming after input.
+        row = await this.save(row, { processGeneration: dispatch.processGeneration });
       }
-      await this.reconcile(row, '注入结果不确定，请在执行设备核对。');
-      return;
-    }
-    if (row.phase === 'confirmed' && row.launch && !this.attached.has(row.key)) {
-      const terminal = await this.options.recoverPty(row.launch.terminalId, row.launch.worktreePath, String(task.agentId))
-        .catch(() => 'unknown');
-      if (terminal !== 'alive') {
-        await this.reconcile(row, '任务已注入，但重启后无法复核 Worker 窗格。');
+      if (!dispatch || !this.sameWorker(row, dispatch) ||
+          (task.remoteDispatchId && task.remoteDispatchId !== dispatch.id)) {
+        if (row.followup && row.phase === 'confirmed') await this.deliverFollowup(row, task);
+        else await this.reconcile(row, '无法复核原 Worker 的执行身份。');
         return;
       }
-      this.attached.add(row.key);
+      if (!this.attached.has(row.key) || dispatch.status === 'failed' || dispatch.status === 'circuit_broken') {
+        const terminal = await this.options.recoverPty(launch.terminalId, launch.worktreePath, String(task.agentId))
+          .catch(() => 'unknown');
+        if (terminal !== 'alive') {
+          if (terminal === 'exited' && (dispatch.status === 'failed' || dispatch.status === 'circuit_broken')) {
+            await this.publish(await this.save(row, { phase: 'failed', failure: {
+              code: 'WORKER_EXITED', message: '远端 Worker 已退出，成果未发布。',
+            } }), task);
+          } else {
+            await this.reconcile(row, '无法复核原 Worker 窗格。');
+          }
+          return;
+        }
+        this.attached.add(row.key);
+      }
+      const failureReason = dispatch.lastFailureReason;
+      if (dispatch.status === 'failed' && failureReason?.startsWith(DISPATCH_HEARTBEAT_TIMEOUT_ERROR)) {
+        if (row.phase !== 'possible' || row.failure?.code !== DISPATCH_HEARTBEAT_TIMEOUT_ERROR) {
+          row = await this.save(row, { phase: 'possible',
+            failure: { code: DISPATCH_HEARTBEAT_TIMEOUT_ERROR, message: failureReason } });
+        }
+        await this.publish(row, task);
+        return;
+      }
+      if (dispatch.status === 'failed' || dispatch.status === 'circuit_broken') {
+        await this.reconcile(row, '远端 Worker 未能继续，尚未确认退出。');
+        return;
+      }
+      if (row.phase === 'possible') {
+        if (dispatch.status !== 'completed' &&
+            (!dispatch.promptSentAt || !['observed', 'queued', 'permission'].includes(dispatch.startObservation ?? ''))) {
+          await this.publish(row, task);
+          return;
+        }
+        const grant = await this.authorization(row, task, false).catch(() => undefined);
+        if (grant?.revision !== row.bindingRevision) return;
+        row = await this.save(row, { phase: 'confirmed', failure: undefined });
+      }
+      if (task.status === 'received' || task.status === 'reconcile') {
+        await this.publish(row, task);
+        if (task.status !== 'reconcile' || !row.followup &&
+            !(task.pendingFollowups as RemoteFollowup[] | undefined)?.some(item =>
+              item.reworkAttemptId === row.attemptId && !item.delivered)) return;
+      }
     }
     if (row.phase === 'confirmed' && task.remoteDispatchId) {
       await this.publishInputPrompt(row, task);
@@ -578,12 +658,14 @@ export class RemoteWorkerService {
       if (!valid || valid.stopRequested || valid.releaseRequested) return;
       row = await this.save(row, { phase: 'possible' });
       if (this.closed || !this.current(row) || this.current(row)?.stopRequested || this.current(row)?.releaseRequested) return;
-      if (!await this.options.orchestration.injectRemoteWorker(row.localDispatchId!, String(latest.role))) {
-        await this.reconcile(row, '注入结果不确定，请在执行设备核对。');
-        return;
-      }
-      row = await this.save(row, { phase: 'confirmed' });
+      const result = await this.options.orchestration.injectRemoteWorker(row.localDispatchId!, String(latest.role));
       this.attached.add(row.key);
+      if (result.ok && !result.promptDeferred && ['observed', 'queued', 'permission'].includes(result.startObservation)) {
+        row = await this.save(row, { phase: 'confirmed' });
+      } else {
+        row = await this.save(row, { failure: { code: 'UNKNOWN_ACCEPTANCE',
+          message: result.ok && !result.promptDeferred ? '提示词已写入，未确认 Codex 开跑。' : '无法确认 Worker 的提示词已送达。' } });
+      }
       await this.publish(row, latest);
     } catch (error) {
       if (row.phase === 'received' || row.phase === 'launching' && row.launch && await this.noLaunchEvidence(row, latest)) {
@@ -651,7 +733,9 @@ export class RemoteWorkerService {
     if (row.followup) {
       const saved = row.followup;
       if (followups.some(item => item.id === saved.id && item.delivered)) {
-        row = await this.save(row, { followup: undefined, localDispatchId: saved.deliveredTo });
+        const currentWorker = saved.deliveredTo && this.options.orchestration.store.getDispatchContext(saved.deliveredTo);
+        row = await this.save(row, { followup: undefined, localDispatchId: saved.deliveredTo,
+          processGeneration: currentWorker ? currentWorker.processGeneration : undefined });
       } else if (!saved.deliveredTo) {
         await this.reconcile(row, '补充送达不确定，请在执行设备核对。');
         return;
@@ -839,7 +923,7 @@ export class RemoteWorkerService {
     const launch = row.launch!;
     const { orchestration } = this.options;
     const existing = orchestration.store.listDispatches().find(d => d.remoteWorkerKey === launch.key);
-    if (existing) return this.save(row, { phase: 'bound', localDispatchId: existing.id });
+    if (existing) return this.save(row, { phase: 'bound', localDispatchId: existing.id, processGeneration: existing.processGeneration ?? 1 });
     if (!await this.noLaunchEvidence(row, task)) return this.reconcile(row, '发现既有终端或 worktree，但缺少已绑定的运行映射。');
     const now = this.current(row);
     if (!now || now.stopRequested || now.releaseRequested) return row;
@@ -862,7 +946,7 @@ export class RemoteWorkerService {
       return this.reconcile(row, 'Worker 资源与预先保存的启动标识不符。');
     }
     orchestration.store.flushRemoteDispatch();
-    return this.save(row, { phase: 'bound', localDispatchId: worker.dispatch.id });
+    return this.save(row, { phase: 'bound', localDispatchId: worker.dispatch.id, processGeneration: worker.dispatch.processGeneration ?? 1 });
   }
 
   private async reconcile(row: Intent, message: string): Promise<Intent> {
@@ -875,9 +959,9 @@ export class RemoteWorkerService {
   private async publish(row: Intent, task: HubEntity): Promise<void> {
     const current = this.current(row);
     if (!current || current.stopRequested || current.releaseRequested) return;
-    const status = row.phase === 'confirmed' ? 'running' : row.phase;
+    const status = row.phase === 'confirmed' ? 'running' : row.phase === 'possible' ? 'reconcile' : row.phase;
     if (task.status === status || current.status === status ||
-        status === 'running' && current.status !== 'received' ||
+        status === 'running' && !['received', 'reconcile'].includes(String(current.status)) ||
         status === 'rejected' && current.status !== 'offered' ||
         status === 'reconcile' && current.status === 'offered') return;
     const payload = { taskId: row.taskId, attemptId: row.attemptId, status,
@@ -885,10 +969,10 @@ export class RemoteWorkerService {
         { remoteDispatchId: row.localDispatchId } : {}),
       ...(status === 'rejected' || status === 'failed' ? { dispatchFailure: row.failure } : {}),
       ...(status === 'failed' ? { exitConfirmed: true } : {}),
-      ...(status === 'reconcile' ? { output: row.failure?.message } : {}),
+      ...(status === 'reconcile' ? { output: row.failure?.message ?? '注入结果不确定，请在执行设备核对。' } : {}),
     };
     try {
-      await this.options.collaboration.send('task.event', payload, 'e:' + digest(row.key, status));
+      await this.options.collaboration.send('task.event', payload, 'e:' + digest(row.key, status, String(current.revision)));
       if (status === 'rejected') await this.options.collaboration.discardTaskReceipt('r:' + row.taskId + ':' + row.attemptId);
     } catch (error) {
       if (!(error instanceof HubHttpError)) throw error;

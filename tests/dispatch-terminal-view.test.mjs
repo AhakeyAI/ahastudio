@@ -122,7 +122,13 @@ test('real dispatch terminal replay, resume, takeover, rework and 10 independent
   const waitForPullFailure = () => until(() => a.call('store.getDispatchContext', first.proxy.id), row => row.remotePullFailure);
   await writeFile(aGitConfig, brokenGitConfig);
   assert.equal((await b.call('reportFromWorker', pane, 1)).ok, true);
-  await taskFor(a, first.binding.id, row => row.status === 'snapshot-ready');
+  await taskFor(a, first.binding.id, row => row.status === 'snapshot-ready').catch(async error => {
+    const report = await readFile(join(proof, pane.slice('local-'.length) + '.report-error'), 'utf8').catch(() => '');
+    const local = await b.call('store.getDispatchContext', first.binding.remoteDispatchId);
+    const hubTask = await a.call('getTask', first.binding.id);
+    throw new Error('Fixture result missing: local=' + local?.status + ', Hub=' + hubTask?.status +
+      ', report=' + report + ', reason=' + (hubTask?.output?.at(-1) ?? ''), { cause: error });
+  });
   const autoFailure = await waitForPullFailure();
   assert.equal(autoFailure.remotePullFailure.retryable, true);
   assert.match(autoFailure.remoteResultError, /<redacted>/);
