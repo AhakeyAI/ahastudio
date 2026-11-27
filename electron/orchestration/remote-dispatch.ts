@@ -6,6 +6,7 @@ import { inspectProjectMount, sameRepositoryIdentity } from '../collaboration/lo
 import { discoverProject, type StableRepositoryIdentity } from '../collaboration/project-identity.js';
 import { assertHubCommand, type HubEntity } from '../collaboration/protocol.js';
 import type { CollaborationService, CollaborationStatus } from '../collaboration/service.js';
+import type { PreparationFailure } from '../collaboration/state.js';
 import { runGitCommand } from '../git/git-exec.js';
 import type { DispatchProposalManager } from './dispatch-proposals.js';
 import { remoteAgentHandle, type RemoteAgentSelection, type RemoteTarget } from './dispatch-location-types.js';
@@ -89,6 +90,20 @@ export interface RemoteDispatchOptions {
 }
 
 const PULL_RETRY_DELAYS_MS = [10_000, 30_000, 120_000, 300_000] as const;
+const PREPARATION_REASONS: Record<PreparationFailure, string> = {
+  CREDENTIAL_MISSING: 'B 的 GitHub 凭据缺失或失效',
+  REPOSITORY_NOT_OWNED: '仓库不属于 B 已登录的 GitHub 账号',
+  REPOSITORY_NOT_PRIVATE: '仓库不是私有仓库',
+  TARGET_EXISTS: 'B 的目标目录已存在',
+  PREPARE_FAILED: 'B 准备仓库失败',
+};
+
+function bindingUnavailable(binding?: HubEntity): string {
+  if (binding?.state === 'preparing') return 'B 正在准备仓库';
+  const reason = binding?.reasonCode;
+  return binding?.state === 'invalid' && typeof reason === 'string' && Object.hasOwn(PREPARATION_REASONS, reason)
+    ? PREPARATION_REASONS[reason as PreparationFailure] : 'B 未授权该项目';
+}
 
 function rejected(message: string): OrchestrationError {
   return new OrchestrationError('operation_rejected', message);
@@ -334,7 +349,7 @@ export class RemoteDispatchService {
         handle: remoteAgentHandle(device.id, agent.agentId), projectId, online, authorized, acceptingTasks, availableSlots, full,
         reason: !online ? '设备离线' : !device.acceptingTasks ? '设备已关闭接单' :
           !agent.available ? 'Agent 不可用' : !projectId ? '共享项目尚未建立' :
-          !authorized ? 'B 未授权该项目' : binding?.allowRemotePush !== true ? 'B 未授权成果推送' :
+          !authorized ? bindingUnavailable(binding) : binding?.allowRemotePush !== true ? 'B 未授权成果推送' :
           full ? '设备已满额' : undefined,
       }));
     });

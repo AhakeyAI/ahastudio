@@ -48,6 +48,9 @@ test('a new private repository becomes dispatchable only after B clones and auth
   const binding = async () => (await a.call('getSnapshot')).entities.binding.find(row =>
     row.projectId === project.id && row.deviceId === status.deviceId);
   const preparing = await until(binding, row => row?.state === 'preparing');
+  const candidate = () => a.call('orchestration.listRemoteAgents');
+  const forB = rows => rows.find(row => row.deviceId === status.deviceId && row.agentId === 'fixture');
+  await until(candidate, rows => forB(rows)?.reason === 'B 正在准备仓库');
   const command = {
     task: 'Worker uses the prepared checkout', taskTitle: 'Prepared checkout', role: 'tester',
     model: null, effort: null, baseCommit, taskVersion: 1, targetDeviceId: status.deviceId,
@@ -59,6 +62,7 @@ test('a new private repository becomes dispatchable only after B clones and auth
   await b.call('releaseFixtureGitHub');
   releaseRepository = undefined;
   const authorized = await until(binding, row => row?.state === 'ready');
+  await until(candidate, rows => forB(rows)?.authorized && !forB(rows).reason);
   assert.ok(authorized.bindingRevision > preparing.bindingRevision);
   assert.equal(authorized.allowRemotePush, true);
   assert.equal(authorized.allowOriginApproval, false);
@@ -116,23 +120,26 @@ async function startPreparation(t, { persistDeviceKey = false } = {}) {
 test('preparation rejects repositories outside the grant and preserves an existing user directory', {
   skip: !fixtureAvailable, timeout: 90_000,
 }, async t => {
-  const { a, b, project, binding, command, checkout } = await startPreparation(t);
+  const { a, b, aRepo, project, binding, command, checkout } = await startPreparation(t);
   await b.call('setFixtureGitHub', { ...knownGitHub, repositories: { ...knownGitHub.repositories,
     'repos/fixture/public-repo': { ...repository, full_name: 'fixture/public-repo', private: false } } });
-  const check = async (owner, name, reason) => {
+  const check = async (owner, name, reason, candidateMessage) => {
     const shared = await project(owner, name);
+    git(aRepo, 'remote', 'set-url', 'origin', `https://github.com/${owner}/${name}`);
     await binding(shared.id, row => row?.reasonCode === reason);
+    await until(() => a.call('orchestration.listRemoteAgents'), rows =>
+      rows.some(row => row.projectId === shared.id && row.reason === candidateMessage));
     await assert.rejects(a.call('send', 'dispatch.create', command(shared.id)), { code: reason });
   };
-  await check('other', 'private-repo', 'REPOSITORY_NOT_OWNED');
-  await check('fixture', 'public-repo', 'REPOSITORY_NOT_PRIVATE');
+  await check('other', 'private-repo', 'REPOSITORY_NOT_OWNED', '仓库不属于 B 已登录的 GitHub 账号');
+  await check('fixture', 'public-repo', 'REPOSITORY_NOT_PRIVATE', '仓库不是私有仓库');
   await b.call('setFixtureGitHub', {});
-  await check('fixture', 'credential-repo', 'CREDENTIAL_MISSING');
+  await check('fixture', 'credential-repo', 'CREDENTIAL_MISSING', 'B 的 GitHub 凭据缺失或失效');
   await b.call('setFixtureGitHub', knownGitHub);
   await mkdir(checkout, { recursive: true });
   const userFile = join(checkout, 'my-notes.txt');
   await writeFile(userFile, 'user data');
-  await check('fixture', 'remote-origin', 'TARGET_EXISTS');
+  await check('fixture', 'remote-origin', 'TARGET_EXISTS', 'B 的目标目录已存在');
   assert.equal(await readFile(userFile, 'utf8'), 'user data');
   assert.equal((await b.call('repositoryClones')).length, 0);
   await assert.rejects(access(join(checkout, '.git')), { code: 'ENOENT' });
