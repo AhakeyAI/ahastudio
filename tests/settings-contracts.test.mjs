@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { ipcMain } from 'electron';
+import { registerCollaborationIpc } from '../dist-electron/ipc/collaboration.js';
 import * as desktopIpc from '../dist-electron/ipc/desktop.js';
 import * as settingsIpc from '../dist-electron/ipc/settings.js';
 import * as settingsWindow from '../dist-electron/ipc/settings-window.js';
@@ -67,4 +69,42 @@ test('orchestration settings validation and v2 migration preserve valid preferen
   });
   assert.equal(migrated.changed, false);
   assert.deepEqual(migrated.settings.orchestration, updated.settings);
+});
+
+test('collaboration settings actions only accept the main and current settings windows', async (t) => {
+  const handlers = new Map();
+  t.mock.method(ipcMain, 'handle', (channel, handler) => handlers.set(channel, handler));
+  const saved = [];
+  const registered = [];
+  const service = {
+    getStatus: () => ({ connected: true }),
+    registerAccount: async (...input) => {
+      registered.push(input);
+      return { recoveryCode: 'test-code' };
+    },
+    configuration: {
+      getDeviceConfig: () => undefined,
+      listProjects: () => [],
+      getAutoPrepare: () => saved.at(-1),
+      configureAutoPrepare: async (input) => { saved.push(input); },
+    },
+  };
+  let settingsId = 22;
+  registerCollaborationIpc(service, () => undefined, () => 11, () => settingsId);
+  const actions = [
+    ['configure-auto-prepare', { enabled: true, directory: 'repo-cache', allowRemotePush: true, allowOriginApproval: false }, saved],
+    ['register-account', { hubUrl: 'https://example.invalid', login: 'test-account', password: 'fixture-password' }, registered],
+  ];
+  for (const [channel, payload, calls] of actions) {
+    const invoke = (id) => handlers.get('collaboration:' + channel)({ sender: { id } }, payload);
+    settingsId = 22;
+    await assert.rejects(invoke(33), /设置窗口/);
+    assert.equal(calls.length, 0);
+    await invoke(22);
+    settingsId = null;
+    await assert.rejects(invoke(22), /设置窗口/);
+    assert.equal(calls.length, 1);
+    await invoke(11);
+    assert.equal(calls.length, 2);
+  }
 });

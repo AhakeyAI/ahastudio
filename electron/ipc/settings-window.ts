@@ -12,6 +12,10 @@ const __dirname = dirname(__filename);
 
 let settingsWindow: BrowserWindow | null = null;
 
+export function getSettingsWindowSenderId(): number | null {
+  return settingsWindow && !settingsWindow.isDestroyed() ? settingsWindow.webContents.id : null;
+}
+
 export type SettingsSection = 'appearance' | 'terminal' | 'voice-input' | 'cli-agents' | 'collaboration';
 
 export function normalizeSettingsSection(value: unknown): SettingsSection | null {

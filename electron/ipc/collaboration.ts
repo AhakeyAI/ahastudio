@@ -26,6 +26,7 @@ export function registerCollaborationIpc(
   service: CollaborationService,
   remoteWorkers: () => RemoteWorkerService | undefined,
   mainWindowId: () => number | null,
+  settingsWindowId: () => number | null,
 ): void {
   const paneId = z.string().min(1).max(160);
   const transcriptSenders = new Set<number>();
@@ -72,9 +73,11 @@ export function registerCollaborationIpc(
     if (status.account) updateSettings({ collaboration: { ...status.account, enabled: true } });
     return view();
   });
-  const authorizeRegistration = mainWindowSenderPolicy(mainWindowId);
+  const authorizeMain = mainWindowSenderPolicy(mainWindowId);
+  const authorizeSettings = mainWindowSenderPolicy(settingsWindowId);
+  const authorizeSettingsAction: typeof authorizeMain = event => authorizeMain(event) || authorizeSettings(event);
   ipcMain.handle('collaboration:register-account', async (event, value: unknown) => {
-    if (!authorizeRegistration(event)) throw new Error('请在主窗口注册协作账号。');
+    if (!authorizeSettingsAction(event)) throw new Error('请在 AhaStation 的设置窗口注册协作账号。');
     const input = signInInput.parse(value);
     const { status, recoveryCode, connectionError } = await service.registerAccount(input.hubUrl, input.login, input.password);
     try {
@@ -96,7 +99,9 @@ export function registerCollaborationIpc(
     return view();
   });
   ipcMain.handle('collaboration:configure-auto-prepare', async (event, value: unknown) => {
-    if (!authorizeRegistration(event)) throw new Error('请在主窗口设置自动准备仓库。');
+    if (!authorizeSettingsAction(event)) {
+      throw new Error('请在 AhaStation 的设置窗口设置自动准备仓库。');
+    }
     await service.configuration.configureAutoPrepare(repositoryPreparationInput.parse(value));
     return view();
   });

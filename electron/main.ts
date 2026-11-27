@@ -24,7 +24,7 @@ import { registerDesktopIpc } from './ipc/desktop.js';
 import { registerDialogIpc } from './ipc/dialog.js';
 import { registerGitIpc } from './ipc/git.js';
 import { registerSettingsIpc } from './ipc/settings.js';
-import { registerSettingsWindowIpc } from './ipc/settings-window.js';
+import { getSettingsWindowSenderId, registerSettingsWindowIpc } from './ipc/settings-window.js';
 import { registerCollaborationIpc, registerRemoteTerminalIpc } from './ipc/collaboration.js';
 import type { CollaborationService } from './collaboration/service.js';
 import { RemoteTerminalOutput } from './collaboration/dispatch-stream.js';
@@ -231,7 +231,8 @@ app.whenReady().then(async () => {
       agentId: entry.cliId, backendId: entry.cliId, available: entry.available, executionModes: ['worker'],
     })),
   });
-  registerCollaborationIpc(collaboration, () => remoteWorkers, () => mainWindow?.webContents.id ?? null);
+  registerCollaborationIpc(collaboration, () => remoteWorkers, () => mainWindow?.webContents.id ?? null,
+    getSettingsWindowSenderId);
   const savedCollaboration = getSettings().collaboration;
   if (savedCollaboration?.enabled) {
     void collaboration.connect(savedCollaboration).catch(error => {
