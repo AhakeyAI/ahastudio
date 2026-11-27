@@ -73,6 +73,10 @@ async function main() {
     if (args[0] === 'api') {
       const resource = args[3];
       if (resource === 'user') return JSON.stringify({ login: githubFixture.login, type: 'User' });
+      if (githubFixture.timeoutRepository === resource) {
+        delete githubFixture.timeoutRepository;
+        throw Object.assign(new Error('Fixture GitHub command stopped'), { killed: true });
+      }
       if (githubFixture.holdRepository === resource) {
         await new Promise((resolve, reject) => {
           releaseGitHubRepository = resolve;

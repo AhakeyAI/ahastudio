@@ -1,6 +1,7 @@
 import { mkdir, lstat, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { isGitAuthenticationError, runGitCommand, validateLocalDirectoryPath } from '../git/git-exec.js';
+import { HubHttpError } from './connection.js';
 import { inspectProjectMount, sameProjectPath } from './local-project-access.js';
 import { normalizeGithubRepository } from './repository-identity.js';
 import type { GitHubCli } from './github-cli.js';
@@ -11,6 +12,16 @@ import type { PreparationFailure } from './state.js';
 const markerName = 'ahastation-managed-repository.json';
 const temporaryMarker = '.ahastation-preparation';
 const networkFailure = /timed? out|超时|resolve host|failed to connect|connection (?:was )?(?:reset|closed|refused)|ECONN|ENET|EAI_AGAIN|TLS|schannel|SSL|HTTP (?:429|5\d\d)/i;
+
+export function isPreparationNetworkFailure(error: unknown): boolean {
+  if (error instanceof HubHttpError) {
+    return error.status === 408 || error.status === 429 || error.status >= 500 ||
+      error.code === 'CONNECTION_GENERATION_CHANGED';
+  }
+  const processError = error instanceof Error ? error as NodeJS.ErrnoException & { killed?: boolean } : undefined;
+  return processError?.killed === true || networkFailure.test(String(error) + ' ' + (processError?.code ?? '')) ||
+    (error instanceof TypeError && error.message === 'fetch failed');
+}
 
 export class RepositoryPreparationError extends Error {
   constructor(readonly code: PreparationFailure, message: string, readonly retry = false) { super(message); }
@@ -41,8 +52,8 @@ async function verifiedPrivateRepository(project: HubEntity, gh: GitHubCli, sign
   const metadata = async (resource: string) => {
     try { return JSON.parse(await gh(['api', '--hostname', 'github.com', resource], signal)); }
     catch (error) {
-      const detail = error instanceof Error ? error.message : String(error);
-      if (networkFailure.test(detail)) throw new RepositoryPreparationError('PREPARE_FAILED', 'GitHub 网络请求失败。', true);
+      signal.throwIfAborted();
+      if (isPreparationNetworkFailure(error)) throw new RepositoryPreparationError('PREPARE_FAILED', 'GitHub 网络请求失败。', true);
       throw new RepositoryPreparationError('CREDENTIAL_MISSING', 'GitHub 凭据缺失、失效或无法访问仓库。');
     }
   };
@@ -128,11 +139,11 @@ export async function prepareRepositoryDirectory(input: {
   const checkout = join(stage, 'repo');
   try {
     const clone = await input.clone(repository.canonicalUrl, checkout, parent, input.signal).catch(error => {
-      throw new RepositoryPreparationError('PREPARE_FAILED', '克隆仓库失败或超时。', networkFailure.test(String(error)));
+      throw new RepositoryPreparationError('PREPARE_FAILED', '克隆仓库失败或超时。', isPreparationNetworkFailure(error));
     });
     if (clone.exitCode !== 0) {
       if (isGitAuthenticationError(clone.stderr)) throw new RepositoryPreparationError('CREDENTIAL_MISSING', 'GitHub 凭据缺失或失效。');
-      throw new RepositoryPreparationError('PREPARE_FAILED', '克隆仓库失败。', networkFailure.test(clone.stderr));
+      throw new RepositoryPreparationError('PREPARE_FAILED', '克隆仓库失败。', isPreparationNetworkFailure(clone.stderr));
     }
     current();
     const mount = await inspectProjectMount(project, checkout);

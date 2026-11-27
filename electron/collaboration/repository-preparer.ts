@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { CollaborationConfiguration } from './configuration.js';
 import type { GitHubCli } from './github-cli.js';
-import { prepareRepositoryDirectory, removePreparationStage, RepositoryPreparationError,
+import { isPreparationNetworkFailure, prepareRepositoryDirectory, removePreparationStage, RepositoryPreparationError,
   type RepositoryClone } from './repository-preparation.js';
 import type { HubEntity, HubSnapshot } from './protocol.js';
 import type { AutoPrepareSettings, CollaborationState, PreparationState } from './state.js';
@@ -147,11 +147,16 @@ export class RepositoryPreparer {
         return;
       }
       const failure = error instanceof RepositoryPreparationError ? error :
-        new RepositoryPreparationError('PREPARE_FAILED', '自动准备失败，请核对托管目录和 GitHub 登录。', !this.scope()?.connected);
+        new RepositoryPreparationError('PREPARE_FAILED', '自动准备失败，请核对托管目录和 GitHub 登录。',
+          !this.scope()?.connected || isPreparationNetworkFailure(error));
       const backoff = Math.min(300_000, 5_000 * (2 ** Math.min(failures, 6)));
       await write('failed', { reasonCode: failure.code, reason: failure.message, failures: failures + 1,
         ...(failure.retry ? { retryAt: Date.now() + backoff } : {}) });
-      await this.configuration.flush();
+      await this.configuration.flush().catch(error => {
+        if (!failure.retry) throw error;
+        // The retry is already on disk. A lost report must not stop the scheduler.
+        console.warn('[collaboration] Repository preparation report will be retried:', error instanceof Error ? error.message : String(error));
+      });
     }
   }
 }

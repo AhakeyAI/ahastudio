@@ -173,6 +173,20 @@ test('B recovers an interrupted preparation and completes just one checkout', {
   assert.equal((await a.call('send', 'dispatch.create', command(shared.id))).value.status, 'offered');
 });
 
+test('a GitHub subprocess timeout is reported and retried with backoff', {
+  skip: !fixtureAvailable, timeout: 90_000,
+}, async t => {
+  const { b, project, binding, checkout } = await startPreparation(t);
+  await b.call('setFixtureGitHub', { ...knownGitHub, timeoutRepository: resource });
+  const shared = await project();
+  const failed = await binding(shared.id, row => row?.reasonCode === 'PREPARE_FAILED');
+  assert.equal((await b.call('repositoryClones')).length, 0);
+  const ready = await binding(shared.id, row => row?.state === 'ready');
+  assert.ok(ready.bindingRevision > failed.bindingRevision);
+  assert.equal((await b.call('repositoryClones')).length, 1);
+  await access(join(checkout, '.git'));
+});
+
 for (const action of ['revoke', 'disable']) {
   test(`B cancels preparation and cleans its temporary directory when users ${action}`, {
     skip: !fixtureAvailable, timeout: 90_000,
