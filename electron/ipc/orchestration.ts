@@ -936,6 +936,19 @@ export function registerOrchestrationIpc(ctx: IpcContext): { dispose: () => void
       ),
   });
 
+  const repositoryCaller = z.string().trim().min(1).max(160).optional();
+  handleSecure('orchestration:private-repository-setup', {
+    schema: z.object({ callerPaneId: repositoryCaller }).strict(), authorize, authorizeError,
+    handler: ({ callerPaneId }) => runAction(async () => ({
+      setup: await requireService().getPrivateRepositorySetup(callerPaneId),
+    })),
+  });
+  handleSecure('orchestration:create-private-repository', {
+    schema: z.object({ callerPaneId: repositoryCaller, name: z.string().trim().min(1).max(100) }).strict(),
+    authorize, authorizeError,
+    handler: input => runAction(async () => ({ ...(await requireService().createPrivateRepository(input)) })),
+  });
+
   handleSecure('orchestration:proposal-approve', {
     schema: proposalApproveSchema,
     authorize,

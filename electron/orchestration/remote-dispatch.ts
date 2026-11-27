@@ -7,6 +7,8 @@ import { discoverProject, type StableRepositoryIdentity } from '../collaboration
 import { assertHubCommand, type HubEntity } from '../collaboration/protocol.js';
 import type { CollaborationService, CollaborationStatus } from '../collaboration/service.js';
 import type { PreparationFailure } from '../collaboration/state.js';
+import { runGitHubCli, type GitHubCli } from '../collaboration/github-cli.js';
+import { createPrivateRepository, repositorySetup } from '../collaboration/repository-creation.js';
 import { runGitCommand } from '../git/git-exec.js';
 import type { DispatchProposalManager } from './dispatch-proposals.js';
 import { remoteAgentHandle, type RemoteAgentSelection, type RemoteTarget } from './dispatch-location-types.js';
@@ -85,6 +87,9 @@ type ProposalResult =
 export interface RemoteDispatchOptions {
   collaboration: CollaborationService;
   confirmProjectCreation(canonicalUrl: string): Promise<boolean>;
+  github?: GitHubCli;
+  confirmRepositoryCreation?(url: string): Promise<boolean>;
+  confirmRepositoryPush?(url: string, branch: string, commit: string): Promise<boolean>;
   confirmUpstreamBase?(baseCommit: string): Promise<boolean>;
   getRepositoryPath?(): string | undefined;
 }
@@ -172,6 +177,7 @@ async function remoteBase(root: string, confirm?: RemoteDispatchOptions['confirm
 }
 
 export class RemoteDispatchService {
+  private creatingRepository = false;
   private readonly requests = new Map<string, Promise<ProposalResult>>();
   private readonly pending = new Map<string, PendingRemoteProposal>();
   private readonly sends = new Map<string, Promise<OrchestrationDispatchRecord>>();
@@ -319,6 +325,42 @@ export class RemoteDispatchService {
       taskId: proxy.hubTaskId, attemptId: proxy.attemptId, operation: 'supplement',
       controlEpoch: proxy.remoteControlEpoch ?? 0, text, ...(replyTo ? { replyTo } : {}),
     }, requestId);
+  }
+
+  async repositoryCreationStatus(cwd?: string): Promise<{ suggestedName: string } | undefined> {
+    if (!cwd || !this.options.collaboration.getStatus().connected ||
+        !this.options.confirmRepositoryCreation || !this.options.confirmRepositoryPush) return;
+    const setup = await repositorySetup(cwd);
+    return setup && { suggestedName: setup.suggestedName };
+  }
+
+  async createRepository(cwd: string, name: string) {
+    const { collaboration, github, confirmRepositoryCreation, confirmRepositoryPush } = this.options;
+    const account = accountScope(collaboration.getStatus());
+    if (!account || !confirmRepositoryCreation || !confirmRepositoryPush) throw rejected('请先连接协作 Hub。');
+    const assertCurrent = () => {
+      const status = collaboration.getStatus();
+      if (this.disposed || !status.connected || accountScope(status) !== account) throw rejected('协作连接已变化。');
+    };
+    assertCurrent();
+    if (this.creatingRepository) throw rejected('已有仓库正在创建，请等待该操作结束。');
+    this.creatingRepository = true;
+    try {
+      const result = await createPrivateRepository({
+        cwd, name, github: github ?? runGitHubCli, confirmCreate: confirmRepositoryCreation,
+        confirmPush: confirmRepositoryPush, assertCurrent,
+      });
+      if (result.status !== 'pushed') return result;
+      assertCurrent();
+      const evidence = await discoverProject(cwd);
+      if (evidence.status !== 'resolved' || !evidence.repository || evidence.repository.canonicalUrl !== result.url) {
+        throw rejected('分支已推送。请核对本机 Git 仓库的 origin，再建立共享项目。');
+      }
+      const project = await this.resolveProject(evidence.repository, evidence.repositoryIdentity, evidence.path, account);
+      return { ...result, projectId: project.id };
+    } finally {
+      this.creatingRepository = false;
+    }
   }
 
   async listAgents(cwd?: string): Promise<RemoteAgentCandidate[]> {

@@ -6729,6 +6729,16 @@ export class OrchestrationService {
       Promise.resolve([]);
   }
 
+  getPrivateRepositorySetup(callerPaneId?: string) {
+    return this.remoteDispatch?.repositoryCreationStatus(this.remoteDispatchCwd(callerPaneId ?? 'coordinator'));
+  }
+
+  createPrivateRepository(input: { callerPaneId?: string; name: string }) {
+    const cwd = this.remoteDispatchCwd(input.callerPaneId ?? 'coordinator');
+    if (!cwd) throw new OrchestrationError('operation_rejected', '请先打开本机 Git 仓库。');
+    return this.requireRemoteDispatch().createRepository(cwd, input.name);
+  }
+
   async retryRemoteResult(dispatchId: string): Promise<void> {
     const dispatch = this.store.getDispatchContext(dispatchId);
     if (!dispatch || dispatch.executionLocation !== 'remote') {

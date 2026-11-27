@@ -5,6 +5,7 @@ const [directory, terminalId] = process.argv.slice(2);
 appendFileSync(join(directory, terminalId + '.launch'), 'started\n');
 if (process.stdin.isTTY) process.stdin.setRawMode(true);
 let pending = '';
+let autoReported = false;
 process.stdin.on('data', data => {
   appendFileSync(join(directory, terminalId + '.input'), data);
   pending += String(data);
@@ -14,7 +15,11 @@ process.stdin.on('data', data => {
     process.stdout.write('Output ' + output[1] + ' aha_dispatch_11111111-2222-4333-8444-555555555555\x1b[5n\r\n');
     return;
   }
-  const marker = /fixture-edit-and-report:(\d+)\r/.exec(pending);
+  let marker = /fixture-edit-and-report:(\d+)\r/.exec(pending);
+  if (process.env.AHA_TEST_AUTO_REPORT && !autoReported && pending.includes('prepare-fixture-one-click')) {
+    autoReported = true;
+    marker = [null, '1'];
+  }
   if (!marker) { pending = pending.slice(-128); return; }
   pending = '';
   const revision = Number(marker[1]);

@@ -62,7 +62,28 @@ async function main() {
   const live = new Set();
   const never = () => new Promise(() => {});
   let confirmProject = true;
+  let confirmRepository = true;
+  let confirmRepositoryPush = true;
   const operations = new Map();
+  async function github(args, signal) {
+    githubCalls.push(args);
+    if (!githubFixture.login) throw new Error('Fixture GitHub authentication is missing');
+    if (args[0] === 'auth') return '';
+    if (args[0] === 'repo' && githubFixture.allowRepositoryChanges) return '';
+    if (args[0] === 'api') {
+      const resource = args[3];
+      if (resource === 'user') return JSON.stringify({ login: githubFixture.login, type: 'User' });
+      if (githubFixture.holdRepository === resource) {
+        await new Promise((resolve, reject) => {
+          releaseGitHubRepository = resolve;
+          if (signal?.aborted) reject(signal.reason);
+          else signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
+        });
+      }
+      if (githubFixture.repositories?.[resource]) return JSON.stringify(githubFixture.repositories[resource]);
+    }
+    throw new Error('Unexpected fixture GitHub request');
+  }
   const workerApi = createServer(async (request, response) => {
     try {
       let body = '';
@@ -91,24 +112,7 @@ async function main() {
       }
       return cloneRepository(url, checkout, cwd, signal);
     },
-    async github(args, signal) {
-      githubCalls.push(args);
-      if (!githubFixture.login) throw new Error('Fixture GitHub authentication is missing');
-      if (args[0] === 'auth') return '';
-      if (args[0] === 'api') {
-        const resource = args[3];
-        if (resource === 'user') return JSON.stringify({ login: githubFixture.login, type: 'User' });
-        if (githubFixture.holdRepository === resource) {
-          await new Promise((resolve, reject) => {
-            releaseGitHubRepository = resolve;
-            if (signal?.aborted) reject(signal.reason);
-            else signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
-          });
-        }
-        if (githubFixture.repositories?.[resource]) return JSON.stringify(githubFixture.repositories[resource]);
-      }
-      throw new Error('Unexpected fixture GitHub request');
-    },
+    github,
     async fetch(url, init) {
       if (blocked) throw new Error('Fixture network unavailable');
       if (holdIdentity && url.endsWith('/v2/identity')) await never();
@@ -166,6 +170,7 @@ async function main() {
       else if (method === 'posts') value = posts.get(args[0]) ?? 0;
       else if (method === 'dispatchPosts') value = dispatchPosts;
       else if (method === 'setConfirmProject') confirmProject = args[0];
+      else if (method === 'setConfirmRepository') [confirmRepository, confirmRepositoryPush] = args;
       else if (method === 'advanceClock') clockOffset += args[0];
       else if (method === 'setFixtureGitHub') githubFixture = args[0];
       else if (method === 'fixtureGitHubCalls') value = githubCalls;
@@ -272,7 +277,9 @@ async function main() {
             }] }),
             selectAgentForTask,
           } : {}),
-          remoteDispatch: { collaboration: service, confirmProjectCreation: async () => confirmProject },
+          remoteDispatch: { collaboration: service, github, confirmProjectCreation: async () => confirmProject,
+            confirmRepositoryCreation: async () => confirmRepository,
+            confirmRepositoryPush: async () => confirmRepositoryPush },
           staleSweepIntervalMs: 0, turnStartObserveTimeoutMs: 30, settleDelayMs: 10,
           remoteProposalHoldTimeoutMs: args[1],
           maxActiveWorkers: options.maxActiveWorkers,

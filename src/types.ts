@@ -1584,6 +1584,10 @@ export interface OrchestrationApi {
     ptyId: string;
     enabled: boolean;
   }) => Promise<OrchestrationResult<{ ptyId: string; enabled: boolean }>>;
+  getPrivateRepositorySetup?: (opts: { callerPaneId?: string }) =>
+    Promise<OrchestrationResult<{ setup?: { suggestedName: string } }>>;
+  createPrivateRepository?: (opts: { callerPaneId?: string; name: string }) =>
+    Promise<OrchestrationResult<{ status: 'cancelled' | 'created' | 'pushed'; url?: string; projectId?: string }>>;
   listAgents?: (opts?: {
     callerPaneId?: string;
   }) => Promise<OrchestrationResult<{

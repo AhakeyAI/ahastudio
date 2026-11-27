@@ -44,6 +44,7 @@ export function RemoteDispatchForm({ runId, paneId, onNotify }: {
   if (!api?.delegateTask) return null;
   return <div className="obp-header-controls">
     <button className="wrp-btn obp-btn-sm" type="button" onClick={() => setOpen(!open)}>远端派发</button>
+    <PrivateRepositoryForm key={runId} paneId={paneId} onNotify={onNotify} />
     {open && <form onSubmit={submit}>
       <select name="agent" className="obp-select" aria-label="远端设备和 Agent" required disabled={busy}>
         <option value="">选择远端设备和 Agent</option>
@@ -59,4 +60,58 @@ export function RemoteDispatchForm({ runId, paneId, onNotify }: {
       <button type="submit" className="wrp-btn obp-btn-sm is-primary" disabled={busy}>提交待确认</button>
     </form>}
   </div>;
+}
+
+function PrivateRepositoryForm({ paneId, onNotify }: {
+  paneId?: string;
+  onNotify?: (message: string) => void;
+}) {
+  const api = window.vibeMeet.orchestration;
+  const [setup, setSetup] = useState<{ suggestedName: string }>();
+  const [open, setOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (!api?.getPrivateRepositorySetup || busy) return;
+    let mounted = true;
+    const refresh = () => void api.getPrivateRepositorySetup?.({ callerPaneId: paneId }).then(result => {
+      if (mounted && result.ok) setSetup(result.setup);
+    }).catch(() => {});
+    refresh();
+    const timer = setInterval(refresh, 8000);
+    return () => { mounted = false; clearInterval(timer); };
+  }, [api, paneId, busy]);
+
+  const submit = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const name = String(new FormData(event.currentTarget).get('name') ?? '').trim();
+    setBusy(true);
+    try {
+      const result = await api?.createPrivateRepository?.({ callerPaneId: paneId, name });
+      if (!result) return;
+      if (!result.ok) {
+        onNotify?.(result.error);
+      } else if (result.status === 'created') {
+        onNotify?.(`私有仓库已创建，分支待推送。 ${result.url ?? ''}`);
+        setOpen(false);
+      } else if (result.status === 'pushed') {
+        onNotify?.('私有仓库已创建并登记。等待接单设备准备仓库。');
+        setSetup(undefined);
+        setOpen(false);
+      }
+    } catch (error) {
+      onNotify?.(error instanceof Error ? error.message : String(error));
+    } finally { setBusy(false); }
+  };
+
+  if (!setup || !api?.createPrivateRepository) return null;
+  return <>
+    <button className="wrp-btn obp-btn-sm" type="button" disabled={busy}
+      aria-expanded={open} onClick={() => setOpen(!open)}>新建私有 GitHub 仓库</button>
+    {open && <form onSubmit={submit} key={paneId}>
+      <input className="obp-select" name="name" aria-label="私有仓库名称"
+        defaultValue={setup.suggestedName} maxLength={100} required disabled={busy} />
+      <button className="wrp-btn obp-btn-sm is-primary" type="submit" disabled={busy}>继续</button>
+    </form>}
+  </>;
 }

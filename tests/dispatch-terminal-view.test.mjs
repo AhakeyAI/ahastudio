@@ -1,14 +1,13 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
-import { TerminalClient } from '../dist-electron/terminal-daemon/client.js';
 import { createDispatchRepositories, git } from './fixtures/collaboration-git.mjs';
-import { fixtureAvailable, startDevice, startHub, until } from './fixtures/collaboration-harness.mjs';
+import { cleanupTerminalFixture, fixtureAvailable, startDevice, startHub, until } from './fixtures/collaboration-harness.mjs';
 
 const decode = frame => Buffer.from(frame.data, 'base64').toString('utf8');
 const connected = device => until(() => device.call('getStatus'), status => status.connected);
@@ -16,25 +15,6 @@ const taskFor = (device, id, predicate) => until(() => device.call('getTask', id
 const outputMarker = number => 'Output ' + number + ' <redacted>';
 const initialCredential = 'aha_dispatch_aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
 const laterCredential = 'aha_dispatch_11111111-2222-4333-8444-555555555555';
-
-async function cleanup(root, daemonDir, devices) {
-  await Promise.allSettled(devices.map(device => device?.close()));
-  const client = await TerminalClient.connect(daemonDir).catch(() => undefined);
-  if (client) {
-    try {
-      for (const row of await client.inventory()) {
-        if (row.exited) continue;
-        await client.attach(row.terminalId);
-        await client.terminate(row.terminalId);
-      }
-    } finally { client.disconnect(); }
-    for (let retry = 0; retry < 50; retry++) {
-      try { process.kill(client.descriptor.pid, 0); } catch { break; }
-      await delay(100);
-    }
-  }
-  await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
-}
 
 test('real dispatch terminal replay, resume, takeover, rework and 10 independent project revocations', {
   skip: !fixtureAvailable, timeout: 360_000,
@@ -46,7 +26,7 @@ test('real dispatch terminal replay, resume, takeover, rework and 10 independent
   const daemonDir = join(bPath, 'terminal-daemon');
   let a;
   let b;
-  t.after(() => cleanup(root, daemonDir, [a, b]));
+  t.after(() => cleanupTerminalFixture(root, daemonDir, [a, b]));
   const { aRepo, bRepo, origin, environment } = await createDispatchRepositories(root);
   environment.AHA_TEST_WORKER_RUNTIME = process.execPath;
   environment.AHA_TEST_TERMINAL_VIEW = '1';

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { once } from 'node:events';
 import { createServer } from 'node:net';
@@ -106,4 +107,24 @@ export async function until(read, predicate = Boolean) {
     await delay(50);
   }
   assert.fail('Collaboration fixture did not reach expected state');
+}
+
+export async function cleanupTerminalFixture(root, daemonDir, devices) {
+  await Promise.allSettled(devices.map(device => device?.close()));
+  const { TerminalClient } = await import('../../dist-electron/terminal-daemon/client.js');
+  const client = await TerminalClient.connect(daemonDir).catch(() => undefined);
+  if (client) {
+    try {
+      for (const row of await client.inventory()) {
+        if (row.exited) continue;
+        await client.attach(row.terminalId);
+        await client.terminate(row.terminalId);
+      }
+    } finally { client.disconnect(); }
+    for (let retry = 0; retry < 50; retry++) {
+      try { process.kill(client.descriptor.pid, 0); } catch { break; }
+      await delay(100);
+    }
+  }
+  await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 }
