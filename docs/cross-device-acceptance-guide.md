@@ -1,19 +1,19 @@
 # 单账号多设备协作 Windows 验收指南
 
-本指南供 Hub 维护者和双机验收人员使用，记录 `crossdevice.3` 候选包和跨设备编排验收步骤。现场部署和双机操作由验收人员执行。命令中的地址、登录项和文件路径以现场配置为准。
+本指南供 Hub 维护者和双机验收人员使用，记录 `crossdevice.4` 候选包和跨设备编排验收步骤。现场部署和双机操作由验收人员执行。命令中的地址、登录项和文件路径以现场配置为准。
 
 ## 0. 核对交付文件
 
 | 文件 | 路径 | 大小（字节） | SHA-256 | 源码提交 |
 | --- | --- | ---: | --- | --- |
-| Windows x64 NSIS 安装包 | `C:/aha/ahastation-local-cli.aha-worktrees/cross-device/release/crossdevice.3/windows/AhaStation Local CLI Setup 0.1.0-crossdevice.3.exe` | 192897117 | `88a4bcc022daa2f2c4a14d9213fe59be707cdcb17a1a92281573409e29b07d13` | `5758fd515c160ae3187c5ad63fc946451235ea54` |
-| Windows 安装包 blockmap | `C:/aha/ahastation-local-cli.aha-worktrees/cross-device/release/crossdevice.3/windows/AhaStation Local CLI Setup 0.1.0-crossdevice.3.exe.blockmap` | 204042 | `d897a00c9dfabbfbca2099a3d31711714ad44b2deea2d13a680039f3b17b7289` | `5758fd515c160ae3187c5ad63fc946451235ea54` |
-| Hub 源码部署包 | `C:/aha/ahastation-local-cli.aha-worktrees/cross-device/release/crossdevice.2/hub/ahastation-hub-source.zip` | 170398 | `2cdb1daddf6aabce674435bd1cf5b878ad370588125f47c50080da45014fafc0` | `6d1e6f4dbc8d5211402f278cba46fb1218870399` |
+| Windows x64 NSIS 安装包 | `C:/aha/ahastation-local-cli.aha-worktrees/cross-device/release/crossdevice.4/windows/AhaStation Local CLI Setup 0.1.0-crossdevice.4.exe` | 192990195 | `45ce136c9d7abfc6b07c012f156afb100461c30e42679213903ff0b2aa981b4d` | `176b2de5e905722e514be582738eda6d90355951` |
+| Windows 安装包 blockmap | `C:/aha/ahastation-local-cli.aha-worktrees/cross-device/release/crossdevice.4/windows/AhaStation Local CLI Setup 0.1.0-crossdevice.4.exe.blockmap` | 203873 | `cb8f7cdd61b1eed8f5e66eea3101c7c2f48da622f4d5c55b7e358b9ae0641ca8` | `176b2de5e905722e514be582738eda6d90355951` |
+| Hub 源码部署包 | `C:/aha/ahastation-local-cli.aha-worktrees/cross-device/release/crossdevice.4/hub/ahastation-hub-source.zip` | 170765 | `1cec992e2f15c4f5d642855b4c5d1630107ee7a88340136c925d272d94da3356` | `9e8d81c0a024a20f4ab6f4de2fcd5bf47132466e` |
 
-- App 版本为 `0.1.0-crossdevice.3`，Windows Authenticode 状态为 `NotSigned`。两台设备使用同一安装包，Hub 沿用 `crossdevice.2` 的源码包。A、B 各自保管本机凭据。
-- Hub ZIP 根目录的 `SOURCE-MANIFEST.json` 记录 `version=0.19.0-connection-test.20261102.2`、`gitHead=6d1e6f4dbc8d5211402f278cba46fb1218870399` 和 `sourceDigest=f964d65902162148240e4bfbb521f2e1ae9ac10e3088620a9543e73ae663736b`。部署后用 `/v2/version` 核对该源码版本。
-- App 与 Hub 的 `v2.schema.json` SHA-256 均为 `b3ab8cc42dbc95fdfb6785f96818c1ac63e2101a6d608cd3c7ac425e57c30876`。两台电脑使用表中同一安装包，并连接表中源码包部署的 Hub。
-- 已部署上一候选 Hub 的测试环境可使用现有 schema 2 数据库和原 `HUB_SECRET` 更新程序。本轮只扩展派发任务实体字段，无需数据库结构迁移。
+- App 版本为 `0.1.0-crossdevice.4`，Windows Authenticode 状态为 `NotSigned`。两台设备使用表中同一安装包，并连接表中源码包部署的 Hub。A、B 各自保管本机凭据。
+- Hub ZIP 根目录的 `SOURCE-MANIFEST.json` 记录 `version=0.19.0-connection-test.20261102.2`、`gitHead=9e8d81c0a024a20f4ab6f4de2fcd5bf47132466e` 和 `sourceDigest=69a0c8aa2ff7615e9dee890b678f64cafa783901c65dc389a41613cbaf28a13d`。部署后用 `/v2/version` 核对 `hub_build.gitHead`。
+- App 与 Hub 源码及两个产物内的 `v2.schema.json` SHA-256 均为 `ca611086d87785147dd2684bbad60cf2c2776d172f3895707792279cc0c3a758`。
+- 已部署上一候选 Hub 的测试环境可使用现有 schema 2 数据库和原 `HUB_SECRET` 更新程序。本轮扩展现有项目绑定的 JSON 状态，无需数据库结构迁移。
 - 用 PowerShell `Get-FileHash -Algorithm SHA256 -LiteralPath '实际路径'` 分别核对表中产物。
 
 ## 1. Hub 首次部署
@@ -97,12 +97,25 @@ $registration.ok
 2. 停止旧实例，使用第 0 节核对过的新 Hub ZIP 部署。保持单实例、单 worker（`WEB_CONCURRENCY=1`），沿用第 1.2 节的 HTTPS 和 WSS 转发配置。
 3. 复查 `/health`、`/ready` 和 `/v2/version`。核对 `hub_build.gitHead` 与新 ZIP 的源码提交一致。沿用现有正式账号，按第 1.3 节的最后一段做一次派发冒烟。
 
-`crossdevice.2` App 要求 Hub 包含提交 `6d1e6f4` 或更新的兼容版本。旧 Hub 对「需执行端处理」的上报（`task.event.dispatchInputPrompt`）返回 HTTP 400。B 会丢弃该条命令并继续发送后续命令，A 上的提示需要升级后才能看到。
+本次 `crossdevice.4` 双机验收使用第 0 节的配套 Hub。此前的 `crossdevice.2` App 要求 Hub 包含提交 `6d1e6f4` 或更新的兼容版本。旧 Hub 对「需执行端处理」的上报（`task.event.dispatchInputPrompt`）返回 HTTP 400。B 会丢弃该条命令并继续发送后续命令，A 上的提示需要升级后才能看到。
 
 ## 2. 两台 Windows 安装、登录与授权
 
+两台都先核对第 0 节安装包的 SHA-256，再运行同一份未签名的 Windows x64 安装包。若 Windows SmartScreen 拦截，点击「更多信息 → 仍要运行」。 [Microsoft SmartScreen 说明](https://learn.microsoft.com/windows/apps/package-and-deploy/smartscreen-reputation)
+
+### 2.1 首次配置自动准备
+
+1. A、B 都安装任务所用的 Agent CLI、Git 和 GitHub CLI（`gh`），并在两台设备上完成 Agent 自身的登录和首次启动确认。在「设置 → 跨设备协作」用同一 Hub 地址和同一个正式账号登录。确认两台都显示「Hub 已连接」，设备 ID 不同。
+2. A、B 各在 PowerShell 运行 `gh auth login --hostname github.com --git-protocol https`，用同一个 GitHub 个人账号登录。按登录向导授权 Git 使用该账号的凭据。若 Git 已配置其他账号，可运行 `gh auth setup-git --hostname github.com`，再用 `gh auth status --hostname github.com` 核对当前账号。
+3. B 在「设置 → 跨设备协作」开启「接收远端任务」和「自动准备新仓库」。确认托管目录，默认是 `%USERPROFILE%\AhaStation\repos`。保留「默认允许成果推送」以执行代码任务，按需打开「默认允许发起设备审批」，保存。如果 App 提示 GitHub 未登录，回到 B 的 PowerShell 完成第 2 步后再保存。
+4. A 在 App 打开已有初始提交、尚无 GitHub 远端的本机 Git 仓库。进入该项目的编排 Run，打开协作板，选择「新建私有 GitHub 仓库」，输入名称，分别确认创建和推送，再确认在 Hub 建立共享项目。若已有非 GitHub 的 `origin`，App 会保留它并改名为 `origin-before-ahastation` 或带数字后缀的同名远端。
+5. A 等候名册显示执行设备的 Agent 已授权。在当前 Run 开启「跨设备编排」，和主 Agent 确认分工，然后在协作板批准远端提案。新私有仓库归当前 GitHub 个人账号所有时，B 会自动克隆和绑定。B 的托管目录里如已有用户自己的同名目录，A 将显示目标目录已存在，B 保留原目录。
+6. A 拉到成果后评审并合入。首次合入时如果弹出「配置 Git 提交身份」，在 A 保存当前仓库的姓名和邮箱，再重试合入。若第 4 步选择暂不推送，可以用提示中的私有仓库地址手工推送及登记。
+
+### 2.2 手动准备和授权
+
 1. A、B 都安装 Node.js，在各自的 PowerShell 运行 `npm.cmd install -g @openai/codex`，用 `where.exe codex` 和 `codex --version` 确认 npm 版 Codex CLI 可用。桌面版自带的 Codex CLI 通常不在 Windows 的 PATH 上，AhaStation 需要能从 PATH 找到 npm 版命令。首次使用时在各设备完成 Codex 登录。在 GitHub 创建专用私有空仓库，向 A、B 的 Git 身份授权。A、B 分别克隆。A 创建最小 `README.md` 提交并推送默认分支，B 拉取。核对两端 `origin`、`git rev-parse HEAD` 一致。准备两个不同的 Agent 用于异构评审。
-2. 两台安装同一个未签名的 Windows x64 候选包。先核对第 0 节的 SHA-256，再运行安装包。若 Windows SmartScreen 拦截，点击「更多信息 → 仍要运行」。安装后进入「设置 → 跨设备协作」，输入同一个 Hub HTTPS 地址和同一个正式账号，点击「登录并连接」。确认都显示「Hub 已连接」，设备 ID 不同。 [Microsoft SmartScreen 说明](https://learn.microsoft.com/windows/apps/package-and-deploy/smartscreen-reputation)
+2. 两台安装后进入「设置 → 跨设备协作」，输入同一个 Hub HTTPS 地址和同一个正式账号，点击「登录并连接」。确认都显示「Hub 已连接」，设备 ID 不同。
 3. A 打开仓库，从协作板选择远端派发并按提示创建共享项目。B 在「设置 → 跨设备协作」中选择该项目和 B 的本机克隆根目录。代码任务勾选「允许把成果推送到 `aha/remote/` 分支」。只有在要验收 A 侧工具审批时开启「允许发起设备审批」。
 4. B 开启接单、保存并发设置，确认所选 Agent 可用。A 选「B · Agent」和项目，经确认提案后派发。收集证据时遮盖敏感内容。
 
@@ -202,6 +215,7 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
 | S21 | A 在当前 Run 打开「跨设备编排」，和主 Agent 在同一对话完成两项任务的分工。让两端各有适合其中一项的 Agent，或让本机只剩一个名额。确认分工后在协作板批准远端提案。 | 分工注明执行设备，本机任务在 A 启动，远端提案沿用原正文，B 在看板批准后启动。 | 原聊天分工、两项任务在协作板的状态、批准前后的 B 窗格。 |
 | S22 | 保留 A 的同一主 Agent 会话，先让 B 离线，再恢复 B 的连接和项目授权。请主 Agent 更新名册。让本机名额用尽或让 B 有更匹配的 Agent，然后按原对话继续。 | 无需重启会话，B 重新成为可用目标；选中 B 时生成独立待确认提案。 | 同一会话中的名册变化、B 在线状态、待确认提案中的设备名。 |
 | S23 | 保留开启自动调度的 Run，拒绝一条远端提案，再腾出本机名额。检查协作板和本机窗格，之后可在协作板取消原任务。 | 看板显示拒绝原因，腾出的本机名额不会启动原任务。改派时主 Agent 新建任务。 | 拒绝原因、A 的本机窗格、取消状态或新任务 ID。 |
+| S24 | 按第 2.1 节完成初次配置。选一个 B 上没有同名克隆的新仓库，从 A 创建并推送，登记 Hub 项目。等 B 就绪后，由 A 派发一个 README 修改任务并批准，在 A 查看成果、评审并合入。初次配置完成后，全程仅操作 A。 | 私有仓库和推送分别请求确认。A 可见仓库从准备中变为可派发，B 自动克隆、执行并推送成果。A 拉取后能完成合入。 | A 的确认对话框、A 名册中的就绪状态、远端成果 SHA、A 的合入提交。 |
 
 S19、S20 在备注中分别记录第 1–10 轮。任何一轮失败时保留实际状态和轮次。
 
@@ -242,3 +256,4 @@ S19、S20 在备注中分别记录第 1–10 轮。任何一轮失败时保留�
 | S21 一次对话混合派发 | | | |
 | S22 B 中途上线后入选 | | | |
 | S23 拒绝后无本机回退 | | | |
+| S24 A 建库至成果合入，B 全程无需操作 | | | |
