@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
+import type { PrivateRepositorySetup } from '../../electron/collaboration/repository-creation';
 import type { RemoteAgentCandidate } from '../../electron/orchestration/remote-dispatch';
 
 export function RemoteDispatchForm({ runId, paneId, onNotify }: {
@@ -44,7 +45,7 @@ export function RemoteDispatchForm({ runId, paneId, onNotify }: {
   if (!api?.delegateTask) return null;
   return <div className="obp-header-controls">
     <button className="wrp-btn obp-btn-sm" type="button" onClick={() => setOpen(!open)}>远端派发</button>
-    <PrivateRepositoryForm key={runId} paneId={paneId} onNotify={onNotify} />
+    <PrivateRepositoryForm key={runId + ':' + paneId} paneId={paneId} onNotify={onNotify} />
     {open && <form onSubmit={submit}>
       <select name="agent" className="obp-select" aria-label="远端设备和 Agent" required disabled={busy}>
         <option value="">选择远端设备和 Agent</option>
@@ -67,7 +68,7 @@ function PrivateRepositoryForm({ paneId, onNotify }: {
   onNotify?: (message: string) => void;
 }) {
   const api = window.vibeMeet.orchestration;
-  const [setup, setSetup] = useState<{ suggestedName: string }>();
+  const [setup, setSetup] = useState<PrivateRepositorySetup>();
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
 
@@ -104,14 +105,21 @@ function PrivateRepositoryForm({ paneId, onNotify }: {
     } finally { setBusy(false); }
   };
 
-  if (!setup || !api?.createPrivateRepository) return null;
+  const { suggestedName, publication } = setup ?? {};
   return <>
-    <button className="wrp-btn obp-btn-sm" type="button" disabled={busy}
-      aria-expanded={open} onClick={() => setOpen(!open)}>新建私有 GitHub 仓库</button>
-    {open && <form onSubmit={submit} key={paneId}>
-      <input className="obp-select" name="name" aria-label="私有仓库名称"
-        defaultValue={setup.suggestedName} maxLength={100} required disabled={busy} />
-      <button className="wrp-btn obp-btn-sm is-primary" type="submit" disabled={busy}>继续</button>
-    </form>}
+    {publication && <div className="obp-repository-publication" role="status">
+      <strong>{publication.stage === 'created' ? '私有仓库已创建，首次推送未完成' : '分支已推送，Hub 登记未完成'}</strong>
+      <div>{publication.url}</div>
+      {publication.error && <div className="obp-repository-publication-error">{publication.error}</div>}
+    </div>}
+    {suggestedName && api?.createPrivateRepository && <>
+      <button className="wrp-btn obp-btn-sm" type="button" disabled={busy}
+        aria-expanded={open} onClick={() => setOpen(!open)}>新建私有 GitHub 仓库</button>
+      {open && <form onSubmit={submit}>
+        <input className="obp-select" name="name" aria-label="私有仓库名称"
+          defaultValue={suggestedName} maxLength={100} required disabled={busy} />
+        <button className="wrp-btn obp-btn-sm is-primary" type="submit" disabled={busy}>继续</button>
+      </form>}
+    </>}
   </>;
 }

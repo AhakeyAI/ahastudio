@@ -296,7 +296,7 @@ export class RemoteWorkerService {
       const task = current && this.current(current);
       const handoff = current?.followup?.deliveredTo === dispatch.id &&
         current.followup.previous === current.localDispatchId && task?.remoteDispatchId === dispatch.id;
-      return current && task && (handoff || this.sameWorker(current, dispatch)) &&
+      return current && task && (handoff || this.sameWorker(current, dispatch) || this.matchesOriginalWorker(current, task, dispatch)) &&
         !task.stopRequested && !task.releaseRequested && !task.exitConfirmed &&
         ['received', 'running', 'reconcile'].includes(String(task.status)) &&
         (!task.remoteDispatchId || task.remoteDispatchId === dispatch.id) &&
@@ -311,6 +311,32 @@ export class RemoteWorkerService {
   private sameWorker(row: Intent, dispatch: OrchestrationDispatchRecord): boolean {
     return row.localDispatchId === dispatch.id && row.key === dispatch.remoteWorkerKey &&
       (row.processGeneration ?? 1) === (dispatch.processGeneration ?? 1);
+  }
+
+  private matchesOriginalWorker(row: Intent, task: HubEntity, dispatch: OrchestrationDispatchRecord): boolean {
+    if (!row.launch || !row.localDispatchId) return false;
+    if (dispatch.id !== row.localDispatchId || dispatch.remoteWorkerKey !== row.key) return false;
+    if (task.remoteDispatchId && task.remoteDispatchId !== dispatch.id) return false;
+    if (dispatch.assigneePaneId !== 'local-' + row.launch.terminalId) return false;
+    if (!dispatch.worktreePath || !sameProjectPath(dispatch.worktreePath, row.launch.worktreePath)) return false;
+    return (dispatch.processGeneration ?? 1) >= (row.processGeneration ?? 1);
+  }
+
+  private hasAcceptedWorkerDone(dispatch: OrchestrationDispatchRecord): boolean {
+    const messages = this.options.orchestration.store.listMessages({ runId: dispatch.runId, limit: Number.MAX_SAFE_INTEGER });
+    for (const message of messages) {
+      if (message.lifecycleRejectedReason || message.type !== 'worker_done' || !message.payload) continue;
+      try {
+        const info = JSON.parse(message.payload) as { dispatchId?: string; taskId?: string; outcome?: string };
+        if (info.dispatchId === dispatch.id && info.taskId === dispatch.taskId &&
+            typeof info.outcome === 'string' && ['completed', 'failed', 'blocked', 'escalated'].includes(info.outcome)) {
+          return true;
+        }
+      } catch {
+        continue;
+      }
+    }
+    return false;
   }
 
   getPaneControl(ptyId: string) {
@@ -531,13 +557,57 @@ export class RemoteWorkerService {
     const task = this.current(row);
     if (!task || task.stopRequested || task.releaseRequested) return;
     const launch = row.launch;
+    if (row.phase === 'reconcile' && launch && row.localDispatchId && !row.followup &&
+        row.failure?.code === 'UNKNOWN_ACCEPTANCE' && !task.exitConfirmed) {
+      const dispatch = this.options.orchestration.store.getDispatchContext(row.localDispatchId);
+      if (dispatch && this.matchesOriginalWorker(row, task, dispatch)) {
+        const completedDone = dispatch.status === 'completed' && this.hasAcceptedWorkerDone(dispatch) &&
+          await this.worktreeExists(launch.worktreePath).catch(() => false);
+        const liveObserved = dispatch.status === 'dispatched' &&
+          ['observed', 'queued', 'permission'].includes(dispatch.startObservation ?? '') &&
+          (dispatch.processGeneration ?? 1) > (row.processGeneration ?? 1);
+        if (completedDone || liveObserved) {
+          const terminal = completedDone
+            ? 'completed'
+            : await this.options.recoverPty(launch.terminalId, launch.worktreePath, String(task.agentId))
+                .catch(() => 'unknown');
+          if (terminal === 'completed' || terminal === 'alive') {
+            const grant = await this.authorization(row, task, false).catch(() => undefined);
+            const current = this.current(row);
+            if (grant?.revision === row.bindingRevision && current &&
+                !current.stopRequested && !current.releaseRequested && !current.exitConfirmed) {
+              if (terminal === 'alive') this.attached.add(row.key);
+              row = await this.save(row, {
+                phase: 'confirmed',
+                failure: undefined,
+                processGeneration: Math.max(row.processGeneration ?? 1, dispatch.processGeneration ?? 1),
+              });
+            }
+          }
+        }
+      }
+    }
     if ((row.phase === 'possible' || row.phase === 'confirmed') && launch && row.localDispatchId) {
       const dispatch = this.options.orchestration.store.getDispatchContext(row.localDispatchId);
-      if (dispatch && row.phase === 'confirmed' && task.remoteDispatchId === dispatch.id &&
-          dispatch.remoteWorkerKey === row.key && this.attached.has(row.key) &&
+      const completedDone = Boolean(
+        dispatch && dispatch.status === 'completed' && this.hasAcceptedWorkerDone(dispatch) &&
+        await this.worktreeExists(launch.worktreePath).catch(() => false),
+      );
+      if (dispatch && this.matchesOriginalWorker(row, task, dispatch) &&
           (dispatch.processGeneration ?? 1) > (row.processGeneration ?? 1)) {
-        // A live, already confirmed pane advances its turn generation when resuming after input.
-        row = await this.save(row, { processGeneration: dispatch.processGeneration });
+        const canAdvance = completedDone || this.attached.has(row.key) ||
+          (await this.options.recoverPty(launch.terminalId, launch.worktreePath, String(task.agentId))
+            .catch(() => 'unknown')) === 'alive';
+        if (canAdvance) {
+          if (!completedDone) this.attached.add(row.key);
+          const grant = row.phase === 'possible'
+            ? await this.authorization(row, task, false).catch(() => undefined)
+            : undefined;
+          if (row.phase === 'confirmed' || grant?.revision === row.bindingRevision) {
+            // Original Worker advanced its turn generation monotonically on the same pane/worktree.
+            row = await this.save(row, { processGeneration: dispatch.processGeneration });
+          }
+        }
       }
       if (!dispatch || !this.sameWorker(row, dispatch) ||
           (task.remoteDispatchId && task.remoteDispatchId !== dispatch.id)) {
@@ -545,7 +615,7 @@ export class RemoteWorkerService {
         else await this.reconcile(row, '无法复核原 Worker 的执行身份。');
         return;
       }
-      if (!this.attached.has(row.key) || dispatch.status === 'failed' || dispatch.status === 'circuit_broken') {
+      if (!completedDone && (!this.attached.has(row.key) || dispatch.status === 'failed' || dispatch.status === 'circuit_broken')) {
         const terminal = await this.options.recoverPty(launch.terminalId, launch.worktreePath, String(task.agentId))
           .catch(() => 'unknown');
         if (terminal !== 'alive') {
@@ -574,7 +644,7 @@ export class RemoteWorkerService {
         return;
       }
       if (row.phase === 'possible') {
-        if (dispatch.status !== 'completed' &&
+        if (!completedDone &&
             (!dispatch.promptSentAt || !['observed', 'queued', 'permission'].includes(dispatch.startObservation ?? ''))) {
           await this.publish(row, task);
           return;

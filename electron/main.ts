@@ -30,7 +30,7 @@ import type { CollaborationService } from './collaboration/service.js';
 import { RemoteTerminalOutput } from './collaboration/dispatch-stream.js';
 import { RemoteWorkerService } from './orchestration/remote-worker.js';
 import { registerShellPtyIpc } from './ipc/shell-pty.js';
-import { isOrchestrationCliId, resolveMcpLaunchArgs } from './local-cli.js';
+import { isOrchestrationCliId, resolveMcpLaunchArgs, resolveRemoteWorkerLaunchArgs } from './local-cli.js';
 import { registerWorkspaceFsIpc } from './ipc/workspace-fs.js';
 import { getPtyHost } from './pty-host.js';
 import {
@@ -399,15 +399,21 @@ app.whenReady().then(async () => {
       })).response === 0,
     },
     writePty: shellPtyCtrl.sendInput,
-    spawnWorkerPty: async ({ cliId, cwd, extraArgs, launchKey }) => {
+    spawnWorkerPty: async ({ cliId, cwd, extraArgs, launchKey, remoteWorker }) => {
       if (!cliId || !isOrchestrationCliId(cliId)) {
         throw new Error(`Worker CLI must be an agent CLI: ${cliId ?? '(none)'}`);
       }
+      const remoteArgs = (launchKey || remoteWorker)
+        ? resolveRemoteWorkerLaunchArgs(cliId, launchKey?.worktreePath ?? cwd)
+        : [];
+      const mergedExtraArgs = remoteArgs.length > 0
+        ? [...(extraArgs ?? []), ...remoteArgs]
+        : extraArgs;
       // The dispatch prompt is typed as soon as this resolves; let the agent UI start first.
       return shellPtyCtrl.createPty({
         cliId,
         cwd,
-        extraArgs,
+        extraArgs: mergedExtraArgs,
         worker: true,
         terminalId: launchKey?.terminalId,
         spawnRequestId: launchKey?.spawnRequestId,

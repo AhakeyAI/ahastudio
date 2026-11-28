@@ -8,7 +8,10 @@ import { assertHubCommand, type HubEntity } from '../collaboration/protocol.js';
 import type { CollaborationService, CollaborationStatus } from '../collaboration/service.js';
 import type { PreparationFailure } from '../collaboration/state.js';
 import { runGitHubCli, type GitHubCli } from '../collaboration/github-cli.js';
-import { createPrivateRepository, repositorySetup } from '../collaboration/repository-creation.js';
+import {
+  createPrivateRepository, readRepositoryPublication, repositorySetup, saveRepositoryPublication, type PrivateRepositorySetup,
+} from '../collaboration/repository-creation.js';
+import { errorMessage } from '../format-error.js';
 import { runGitCommand } from '../git/git-exec.js';
 import type { DispatchProposalManager } from './dispatch-proposals.js';
 import { remoteAgentHandle, type RemoteAgentSelection, type RemoteTarget } from './dispatch-location-types.js';
@@ -327,11 +330,13 @@ export class RemoteDispatchService {
     }, requestId);
   }
 
-  async repositoryCreationStatus(cwd?: string): Promise<{ suggestedName: string } | undefined> {
-    if (!cwd || !this.options.collaboration.getStatus().connected ||
-        !this.options.confirmRepositoryCreation || !this.options.confirmRepositoryPush) return;
-    const setup = await repositorySetup(cwd);
-    return setup && { suggestedName: setup.suggestedName };
+  async repositoryCreationStatus(cwd?: string): Promise<PrivateRepositorySetup | undefined> {
+    if (!cwd) return;
+    const publication = await readRepositoryPublication(cwd);
+    const canCreate = this.options.collaboration.getStatus().connected &&
+      this.options.confirmRepositoryCreation && this.options.confirmRepositoryPush;
+    const setup = canCreate ? await repositorySetup(cwd) : undefined;
+    if (setup || publication) return { suggestedName: setup?.suggestedName, publication };
   }
 
   async createRepository(cwd: string, name: string) {
@@ -351,12 +356,19 @@ export class RemoteDispatchService {
         confirmPush: confirmRepositoryPush, assertCurrent,
       });
       if (result.status !== 'pushed') return result;
-      assertCurrent();
-      const evidence = await discoverProject(cwd);
-      if (evidence.status !== 'resolved' || !evidence.repository || evidence.repository.canonicalUrl !== result.url) {
-        throw rejected('分支已推送。请核对本机 Git 仓库的 origin，再建立共享项目。');
+      let project: HubEntity;
+      try {
+        assertCurrent();
+        const evidence = await discoverProject(cwd);
+        if (evidence.status !== 'resolved' || !evidence.repository || evidence.repository.canonicalUrl !== result.url) {
+          throw rejected('请核对本机 Git 仓库的 origin。');
+        }
+        project = await this.resolveProject(evidence.repository, evidence.repositoryIdentity, evidence.path, account);
+      } catch (error) {
+        await saveRepositoryPublication(cwd, { stage: 'pushed', url: result.url, error: errorMessage(error) });
+        throw error;
       }
-      const project = await this.resolveProject(evidence.repository, evidence.repositoryIdentity, evidence.path, account);
+      await saveRepositoryPublication(cwd);
       return { ...result, projectId: project.id };
     } finally {
       this.creatingRepository = false;

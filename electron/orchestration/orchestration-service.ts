@@ -284,6 +284,7 @@ export interface OrchestrationServiceDependencies {
     cwd?: string;
     extraArgs?: string[];
     launchKey?: RemoteWorkerLaunchKey;
+    remoteWorker?: boolean;
   }) => Promise<WorkerPaneCandidate | null>;
   codexPilot?: {
     enabled: () => boolean;
@@ -5757,6 +5758,7 @@ export class OrchestrationService {
         cliId: launch.cliId,
         cwd: settledDispatch.worktreePath ?? undefined,
         extraArgs: launch.extraArgs,
+        ...(settledDispatch.remoteWorkerKey ? { remoteWorker: true } : {}),
       });
       if (!spawned) {
         throw new OrchestrationError(

@@ -1586,7 +1586,7 @@ export interface OrchestrationApi {
     enabled: boolean;
   }) => Promise<OrchestrationResult<{ ptyId: string; enabled: boolean }>>;
   getPrivateRepositorySetup?: (opts: { callerPaneId?: string }) =>
-    Promise<OrchestrationResult<{ setup?: { suggestedName: string } }>>;
+    Promise<OrchestrationResult<{ setup?: import('../electron/collaboration/repository-creation').PrivateRepositorySetup }>>;
   createPrivateRepository?: (opts: { callerPaneId?: string; name: string }) =>
     Promise<OrchestrationResult<{ status: 'cancelled' | 'created' | 'pushed'; url?: string; projectId?: string }>>;
   listAgents?: (opts?: {

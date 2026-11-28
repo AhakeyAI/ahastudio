@@ -36,6 +36,20 @@ test('Codex draft detection is scoped to the composer above its footer', async (
   assert.equal(isHeldCodexPromptDraft(draft + '\n' + empty, prompt), false);
   assert.equal(isCodexComposerReady(draft), false);
   assert.equal(isCodexComposerReady(empty), true);
+  const scrolledDraft =
+    '>_ OpenAI Codex (v0.172.0)\n' +
+    '› Change the README.                                                       ↑\n' +
+    '  Keep the existing heading intact.';
+  assert.equal(isHeldCodexPromptDraft(scrolledDraft, prompt), true);
+  assert.equal(isCodexComposerReady(scrolledDraft), false);
+  const longPrompt = '[AhaStation Orchestration]\nRole: @smoke\nWorktree: ' + 'x'.repeat(1187);
+  const partialPastedDraft =
+    '>_ OpenAI Codex (v0.172.0)\n' +
+    '› [AhaStation Orchestration]\n' +
+    '  Role: @smoke\n' +
+    '  Worktree: [Pasted Content 1187 chars]\n' +
+    '  GPT-6.2-Sol high · worktree';
+  assert.equal(isHeldCodexPromptDraft(partialPastedDraft, longPrompt), true);
   for (const takeover of [false, true]) {
     const writes = [];
     await deliverPromptToPty({

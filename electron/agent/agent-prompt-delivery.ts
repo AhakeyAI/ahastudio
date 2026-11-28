@@ -173,18 +173,20 @@ export function isHeldAgentPromptDraft(
   return false;
 }
 
-function codexComposer(screenText: string): string | undefined {
+function codexComposer(screenText: string, allowMissingFooter = false): string | undefined {
   const lines = screenText.replace(/\r\n?/g, '\n').split('\n');
   for (let index = lines.length - 1; index >= 0; index--) {
     const first = /^\s*[│┃]?\s*›(?:\s+(.*)|\s*)$/.exec(lines[index]!);
     if (!first) continue;
     const rest = lines.slice(index + 1);
     const footer = rest.findIndex(line => /^\s*(?:[│┃]\s*)?(?:GPT-|Codex (?:Mini|Max)|.+\bfor shortcuts\b|.+\bcontext left\b|esc to interrupt)/i.test(line));
-    if (footer < 0) return undefined;
-    const body = rest.slice(0, footer);
+    if (footer < 0 && !allowMissingFooter) return undefined;
+    const body = footer < 0 ? rest : rest.slice(0, footer);
     const border = body.findIndex(line => /^\s*[╰└┌╭][─━]+/.test(line));
     return [first[1] ?? '', ...body.slice(0, border < 0 ? body.length : border)]
-      .map(line => line.replace(/^\s*[│┃]\s?/, '').replace(/\s*[│┃]\s*$/, '')).join('\n').trim();
+      .map(line => line.replace(/^\s*[│┃]\s?/, '').replace(/\s*[│┃]\s*$/, '').replace(/\s+[↑↓↕]\s*$/, ''))
+      .join('\n')
+      .trim();
   }
   return undefined;
 }
@@ -196,13 +198,41 @@ export function isCodexComposerReady(screenText: string): boolean {
 }
 
 export function isHeldCodexPromptDraft(screenText: string, prompt: string): boolean {
-  const composer = codexComposer(screenText);
+  const composer = codexComposer(screenText, true);
   if (!composer || /esc to interrupt/i.test(screenText)) return false;
-  if (/\[Pasted Content \d+ chars\]/i.test(composer)) return isHeldAgentPromptDraft(composer, prompt);
+  if (/\[Pasted Content \d+ chars\]/i.test(composer)) {
+    if (isHeldAgentPromptDraft(composer, prompt)) return true;
+    let pastedChars = 0;
+    PASTED_CONTENT_PLACEHOLDER_RE.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = PASTED_CONTENT_PLACEHOLDER_RE.exec(composer)) !== null) {
+      pastedChars += Number(match[1]);
+    }
+    const literalChars = [...composer.replace(PASTED_CONTENT_PLACEHOLDER_RE, '').trim()].length;
+    const cleanPrompt = sanitizeBracketedPasteText(prompt).trim();
+    const expectedChars = [...cleanPrompt].length;
+    const lineFeeds = cleanPrompt.split('\n').length - 1;
+    const totalChars = pastedChars + literalChars;
+    return (
+      pastedChars > 0 &&
+      totalChars >= Math.max(1, expectedChars - 64) &&
+      totalChars <= expectedChars + lineFeeds * 2 + 64
+    );
+  }
   const normalize = (text: string) => sanitizeBracketedPasteText(text).replace(/\s+/g, ' ').trim();
   const expected = normalize(prompt);
   const actual = normalize(composer);
-  return actual === expected || actual.length >= 24 && expected.endsWith(actual);
+  if (actual === expected || (actual.length >= 24 && expected.endsWith(actual))) {
+    return true;
+  }
+  const composerLines = composer.split('\n').map(line => line.trim()).filter(Boolean);
+  for (let count = 1; count <= Math.min(4, composerLines.length); count += 1) {
+    const tail = normalize(composerLines.slice(-count).join(' '));
+    if (tail.length >= 24 && expected.endsWith(tail)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export async function deliverPromptToPty(
@@ -248,15 +278,32 @@ export async function deliverPromptToPty(
         agentId: opts.agentId,
         platform,
       });
+      const normalizedAgent = opts.agentId?.trim().toLowerCase() ?? '';
+      const isWin32Codex = platform === 'win32' && normalizedAgent === 'codex';
+      const quietWindowMs = isWin32Codex ? 450 : 350;
+      const hardCapMs = isWin32Codex ? maxBudgetMs + 2_000 : maxBudgetMs;
+      const noEchoCapMs = isWin32Codex ? maxBudgetMs : Math.min(450, maxBudgetMs);
       const startedWait = Date.now();
       const baselineOutMs = opts.getLastOutputAtMs();
       await new Promise((resolve) => setTimeout(resolve, Math.min(fastBaseMs, maxBudgetMs)));
-      while (Date.now() - startedWait < maxBudgetMs) {
+      while (Date.now() - startedWait < hardCapMs) {
         if (opts.isPaneAlive && !opts.isPaneAlive()) break;
+        const now = Date.now();
+        const elapsed = now - startedWait;
         const lastOut = opts.getLastOutputAtMs();
         const sawEcho = lastOut > baselineOutMs;
-        if (sawEcho && Date.now() - lastOut >= 350) break;
-        if (!sawEcho && Date.now() - startedWait >= Math.min(450, maxBudgetMs)) break;
+        const quietForMs = sawEcho ? now - lastOut : elapsed;
+        if (isWin32Codex) {
+          // Win32 ConPTY Codex may emit tiny cursor/status frames before the slow INPUT_RECORD
+          // paste finishes rendering. Only submit early once the pasted draft is visibly in the
+          // composer and output has settled; otherwise wait for the full ingest budget + quiet tail.
+          const draftVisible = opts.readScreen ? isHeldCodexPromptDraft(opts.readScreen(), innerText) : false;
+          if (draftVisible && quietForMs >= quietWindowMs) break;
+          if (elapsed >= maxBudgetMs && quietForMs >= quietWindowMs) break;
+        } else {
+          if (sawEcho && quietForMs >= quietWindowMs) break;
+          if (!sawEcho && elapsed >= noEchoCapMs) break;
+        }
         await new Promise((resolve) => setTimeout(resolve, 60));
       }
     } else {

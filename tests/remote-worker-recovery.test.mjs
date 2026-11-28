@@ -473,3 +473,133 @@ test('B launch recovery uses the original Worker and never resends uncertain del
     taskId: later.id, attemptId: later.attemptId, operation: 'supplement', text: 'Expired permission',
   }), { code: 'DISPATCH_STOPPING' });
 });
+
+test('generation-advanced possible and persisted reconcile Workers recover and deliver without bypassing refusals', {
+  skip: !fixtureAvailable, timeout: 120_000,
+}, async t => {
+  const root = await mkdtemp(join(tmpdir(), 'aha-gen-recovery-'));
+  const proofDir = join(root, 'proof');
+  const bProfile = join(root, 'B');
+  const devices = [];
+  t.after(() => cleanupTerminalFixture(root, join(bProfile, 'terminal-daemon'), devices));
+  const { aRepo, bRepo, origin, environment } = await createDispatchRepositories(root);
+  environment.AHA_TEST_WORKER_RUNTIME = process.execPath;
+  const hub = await startHub(t);
+  const a = await startDevice(t, join(root, 'A'), environment);
+  let b = await startDevice(t, bProfile, environment);
+  devices.push(a, b);
+  await Promise.all([a.call('connect', hub.account, hub.token), b.call('connect', hub.account, hub.token)]);
+  const [, bStatus] = await Promise.all([connected(a), connected(b)]);
+  await a.call('startOrchestration', aRepo);
+  await b.call('startOrchestration', bRepo, null, { suppressTurnStart: true });
+  await b.call('enableRemoteWorkers', proofDir);
+  await b.call('configuration.configureDevice', true, 4);
+  const baseCommit = git(aRepo, 'rev-parse', 'HEAD');
+  const project = (await a.call('send', 'project.create', { config: {
+    name: 'Fixture', repository: { provider: 'github', canonicalUrl: origin },
+    repositoryIdentity: {
+      provider: 'github', owner: 'fixture', repo: 'remote-origin', objectFormat: 'sha1', initialCommit: baseCommit,
+    },
+  } })).value;
+  await until(() => b.call('configuration.listProjects'), rows => rows.some(row => row.projectId === project.id));
+  await b.call('configuration.authorizeProject', project.id, bRepo, true);
+  const target = 'remote-agent:' + bStatus.deviceId + '/claude';
+  await until(() => a.call('orchestration.listRemoteAgents'), rows => rows.some(agent => agent.handle === target && !agent.reason));
+
+  const incomingPath = join(bProfile, 'collaboration', 'incoming.json');
+  const readIncoming = async () => JSON.parse(await readFile(incomingPath, 'utf8'));
+
+  // Case 1: Live `possible` Worker advances processGeneration (1 -> 2) and completes via report_done.
+  const run = (await a.call('orchestration.runCreate', { objective: 'Generation recovery' })).run;
+  const seed1 = (await a.call('orchestration.taskCreate', { runId: run.id, spec: 'gen-recovery-live' })).task;
+  const prop1 = await a.call('orchestration.dispatchTask', { taskId: seed1.id, to: target });
+  await a.call('orchestration.approveDispatchProposal', prop1.proposalId);
+  const proxy1 = await until(() => a.call('store.getLatestDispatchForTask', seed1.id), row => row?.hubTaskId);
+  const uncertain1 = await taskFor(a, proxy1.hubTaskId, 'reconcile');
+  const original1 = await b.call('store.getDispatchContext', uncertain1.remoteDispatchId);
+  assert.equal(original1.processGeneration, 1);
+  // Advance generation on the original Worker dispatch (simulating turn-stop + resume before report_done).
+  await b.call('store.markTurnStopReported', original1.id, 1);
+  await b.call('store.bumpDispatchGenerationForSteering', original1.id);
+  const bumped1 = await b.call('store.getDispatchContext', original1.id);
+  assert.equal(bumped1.processGeneration, 2);
+  assert.ok((await b.call('reportFromWorker', original1.assigneePaneId, 1)).ok);
+  const ready1 = await taskFor(a, uncertain1.id, 'snapshot-ready');
+  assert.equal(ready1.snapshots.length, 1);
+  assert.ok(ready1.dispatchMessages?.some(m => m.kind === 'report'));
+  await until(() => a.call('store.getDispatchContext', proxy1.id), row => row?.remoteState === 'delivered');
+  const saved1 = (await readIncoming()).intents.find(item => item.taskId === uncertain1.id);
+  assert.equal(saved1.phase, 'confirmed');
+  assert.equal(saved1.processGeneration, 2);
+
+  // Case 2: Persisted `reconcile` record (simulating real-device upgrade from .8 where Worker already
+  // completed at processGeneration=2 while incoming.json was stuck at phase=reconcile, processGeneration=1).
+  const seed2 = (await a.call('orchestration.taskCreate', { runId: run.id, spec: 'gen-recovery-persisted' })).task;
+  const prop2 = await a.call('orchestration.dispatchTask', { taskId: seed2.id, to: target });
+  await a.call('orchestration.approveDispatchProposal', prop2.proposalId);
+  const proxy2 = await until(() => a.call('store.getLatestDispatchForTask', seed2.id), row => row?.hubTaskId);
+  const uncertain2 = await taskFor(a, proxy2.hubTaskId, 'reconcile');
+  const original2 = await b.call('store.getDispatchContext', uncertain2.remoteDispatchId);
+  await b.call('store.markTurnStopReported', original2.id, 1);
+  await b.call('store.bumpDispatchGenerationForSteering', original2.id);
+  // Close B, complete work locally via store + worker_done before restart, and persist reconcile/gen=1 in incoming.json.
+  assert.ok((await b.call('reportFromWorker', original2.assigneePaneId, 2)).ok);
+  // Wait for local dispatch to be completed with accepted worker_done, then simulate pre-fix reconcile state on disk.
+  await until(() => b.call('store.getDispatchContext', original2.id), row => row?.status === 'completed');
+  // Also create Case 3 (revoked/stopped refusal) before closing B.
+  const seed3 = (await a.call('orchestration.taskCreate', { runId: run.id, spec: 'gen-recovery-stopped' })).task;
+  const prop3 = await a.call('orchestration.dispatchTask', { taskId: seed3.id, to: target });
+  await a.call('orchestration.approveDispatchProposal', prop3.proposalId);
+  const proxy3 = await until(() => a.call('store.getLatestDispatchForTask', seed3.id), row => row?.hubTaskId);
+  const uncertain3 = await taskFor(a, proxy3.hubTaskId, 'reconcile');
+  const original3 = await b.call('store.getDispatchContext', uncertain3.remoteDispatchId);
+  await b.call('store.markTurnStopReported', original3.id, 1);
+  await b.call('store.bumpDispatchGenerationForSteering', original3.id);
+  await a.call('send', 'task.control', { taskId: uncertain3.id, attemptId: uncertain3.attemptId, operation: 'stop' });
+  await taskFor(a, uncertain3.id, 'stopped');
+
+  // Verify Case 2 delivered even after generation bump + persisted reconcile on restart.
+  await until(() => a.call('store.getDispatchContext', proxy2.id), row => row?.remoteState === 'delivered');
+
+  // Case 2b: Explicitly downgrade a completed Worker's incoming.json entry to phase='reconcile', processGeneration=1
+  // while Hub is in 'reconcile', then restart B and verify automatic recovery.
+  const seed4 = (await a.call('orchestration.taskCreate', { runId: run.id, spec: 'gen-recovery-upgrade' })).task;
+  const prop4 = await a.call('orchestration.dispatchTask', { taskId: seed4.id, to: target });
+  await a.call('orchestration.approveDispatchProposal', prop4.proposalId);
+  const proxy4 = await until(() => a.call('store.getLatestDispatchForTask', seed4.id), row => row?.hubTaskId);
+  const uncertain4 = await taskFor(a, proxy4.hubTaskId, 'reconcile');
+  const original4 = await b.call('store.getDispatchContext', uncertain4.remoteDispatchId);
+  await b.call('disconnect');
+  await until(() => b.call('getStatus'), row => !row.connected);
+  await b.call('store.markTurnStopReported', original4.id, 1);
+  await b.call('store.bumpDispatchGenerationForSteering', original4.id);
+  assert.ok((await b.call('reportFromWorker', original4.assigneePaneId, 3)).ok);
+  await until(() => b.call('store.getDispatchContext', original4.id), row => row?.status === 'completed');
+  await b.close();
+
+  const journalBefore = await readIncoming();
+  const entry4 = journalBefore.intents.find(item => item.taskId === uncertain4.id);
+  entry4.phase = 'reconcile';
+  entry4.processGeneration = 1;
+  entry4.failure = { code: 'UNKNOWN_ACCEPTANCE', message: '无法复核原 Worker 的执行身份。' };
+  await writeFile(incomingPath, JSON.stringify(journalBefore));
+
+  b = await startDevice(t, bProfile, environment);
+  devices.push(b);
+  await b.call('connect', hub.account);
+  await connected(b);
+  await b.call('startOrchestration', bRepo, null, { suppressTurnStart: true });
+  await b.call('enableRemoteWorkers', proofDir);
+
+  const recovered4 = await taskFor(a, uncertain4.id, 'snapshot-ready');
+  assert.equal(recovered4.attemptId, uncertain4.attemptId);
+  assert.equal(recovered4.snapshots.length, 1);
+  assert.ok(recovered4.dispatchMessages?.some(m => m.kind === 'report'));
+  await until(() => a.call('store.getDispatchContext', proxy4.id), row => row?.remoteState === 'delivered');
+  const saved4 = (await readIncoming()).intents.find(item => item.taskId === uncertain4.id);
+  assert.equal(saved4.phase, 'confirmed');
+  assert.equal(saved4.processGeneration, 2);
+  // Stopped task must never recover or publish.
+  assert.equal((await a.call('getTask', uncertain3.id)).status, 'stopped');
+  assert.equal((await a.call('getTask', uncertain3.id)).snapshots?.length ?? 0, 0);
+});

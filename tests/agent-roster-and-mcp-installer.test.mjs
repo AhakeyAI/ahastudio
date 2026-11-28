@@ -18,6 +18,36 @@ test('only app-launched Codex Workers approve the fixed aha contract tools', () 
   ]);
   assert.deepEqual(resolveMcpLaunchArgs('claude', { ...options, worker: true }), []);
 });
+
+test('remote Codex Worker launch args scope trusted workspace-write never strictly to the worktree', () => {
+  const worktree = join(tmpdir(), 'aha-remote-worktree', 'repo with spaces.aha-worktrees', 'remote-abc123');
+  const remoteArgs = resolveRemoteWorkerLaunchArgs('codex', worktree);
+  assert.deepEqual(remoteArgs, [
+    '-c',
+    `projects={${JSON.stringify(worktree)}={trust_level="trusted"}}`,
+    '--sandbox',
+    'workspace-write',
+    '--ask-for-approval',
+    'never',
+  ]);
+  assert.deepEqual(resolveRemoteWorkerLaunchArgs('codex', ''), []);
+  assert.deepEqual(resolveRemoteWorkerLaunchArgs('codex', undefined), []);
+  assert.deepEqual(resolveRemoteWorkerLaunchArgs('claude', worktree), []);
+  assert.deepEqual(resolveRemoteWorkerLaunchArgs('gemini', worktree), []);
+
+  const mcpArgs = resolveMcpLaunchArgs('codex', {
+    mcpServerPath: 'C:/tmp/aha-mcp-server.cjs',
+    worker: true,
+  });
+  const combined = mergeCliLaunchArgs(mcpArgs, remoteArgs);
+  assert.ok(combined);
+  assert.ok(combined.includes('mcp_servers.aha.tools.report_done.approval_mode="approve"'));
+  assert.ok(combined.includes(`projects={${JSON.stringify(worktree)}={trust_level="trusted"}}`));
+  assert.ok(combined.includes('--sandbox'));
+  assert.ok(combined.includes('workspace-write'));
+  assert.ok(combined.includes('--ask-for-approval'));
+  assert.ok(combined.includes('never'));
+});
 import { ipcMain, webContents } from 'electron';
 
 import {
@@ -25,7 +55,9 @@ import {
   ORCHESTRATION_CLI_IDS,
   listLocalCliInventory,
   resolveMcpLaunchArgs,
+  resolveRemoteWorkerLaunchArgs,
 } from '../dist-electron/local-cli.js';
+import { mergeCliLaunchArgs } from '../dist-electron/local-terminal-sessions.js';
 import {
   DEFAULT_ORCHESTRATION_SETTINGS,
   getSettings,

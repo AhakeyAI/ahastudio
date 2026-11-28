@@ -2,7 +2,7 @@
 // configuration. They do not use meeting backends, SDKs, or app API keys.
 import { homedir } from 'node:os';
 import { existsSync, readFileSync } from 'node:fs';
-import { basename, delimiter, dirname, join } from 'node:path';
+import { basename, delimiter, dirname, join, resolve } from 'node:path';
 import { augmentedPath, resolveBinaryFromPath } from './bin-resolve.js';
 import { resolveDefaultShell } from './pty-host.js';
 
@@ -94,6 +94,29 @@ export function resolveMcpLaunchArgs(
     ];
   }
   return [];
+}
+
+/**
+ * Unattended launch-level overrides for AhaStation-dispatched remote Codex Workers.
+ * Scoped to the exact worktree path so B never prompts to trust a new worktree and
+ * never stalls on interactive approval dialogs, while keeping AhaStation's MCP tools.
+ */
+export function resolveRemoteWorkerLaunchArgs(
+  cliId: OrchestrationCliId,
+  cwd?: string,
+): string[] {
+  if (cliId !== 'codex') return [];
+  const trimmedCwd = cwd?.trim();
+  if (!trimmedCwd) return [];
+  const absoluteCwd = resolve(trimmedCwd);
+  return [
+    '-c',
+    `projects={${JSON.stringify(absoluteCwd)}={trust_level="trusted"}}`,
+    '--sandbox',
+    'workspace-write',
+    '--ask-for-approval',
+    'never',
+  ];
 }
 
 export function listLocalClis() {

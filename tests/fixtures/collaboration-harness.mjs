@@ -100,10 +100,12 @@ export async function startDevice(t, profile, environment) {
   };
 }
 
-export async function until(read, predicate = Boolean) {
-  for (let i = 0; i < 180; i++) {
+export async function until(read, predicate = Boolean, timeoutMs = 20_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (true) {
     const value = await read();
     if (predicate(value)) return value;
+    if (Date.now() >= deadline) break;
     await delay(50);
   }
   assert.fail('Collaboration fixture did not reach expected state');

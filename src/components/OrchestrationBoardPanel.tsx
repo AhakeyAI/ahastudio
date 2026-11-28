@@ -43,7 +43,6 @@ import {
   type BoardMemberCard,
   type BoardPostView,
 } from '../lib/orchestration-board-model';
-import { isMacSearchPlatform } from '../lib/terminal-search-options';
 import { dispatchFocusOrchestrationTarget } from '../lib/terminal-links/orchestration-terminal-links';
 import { headlessDispatchForTarget } from '../lib/orchestration-view';
 import { useAgentStatuses } from './AgentStatusBadge';
@@ -121,6 +120,7 @@ export function OrchestrationBoardPanel({
   const agents = useAgentStatuses();
 
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
+  const [creatingRun, setCreatingRun] = useState(false);
   const [subTab, setSubTab] = useState<BoardSubTab>('board');
 
   // Board filter & interaction state
@@ -202,6 +202,31 @@ export function OrchestrationBoardPanel({
       }),
     [snapshot, selectedRunId, agents, agentStatusRev, activePtyId, livePaneIds],
   );
+  const activeAgent = agentTargets.find((target) => target.ptyId === activePtyId && target.isAgent);
+  const canCreateRun = activeAgent && !model.activePaneRun && window.vibeMeet.orchestration?.runCreate;
+  const isCurrentRun = model.activePaneRun?.id === model.run?.id;
+
+  const createRun = async () => {
+    const api = window.vibeMeet.orchestration?.runCreate;
+    if (!api || !activeAgent || model.activePaneRun || creatingRun) return;
+    const project = activeAgent.cwd?.split(/[\\/]+/).filter(Boolean).at(-1) || activeAgent.label;
+    setCreatingRun(true);
+    try {
+      const { ptyId } = activeAgent;
+      const result = await api({ objective: project + ' 协作', from: ptyId, paneId: ptyId });
+      if (!result.ok) {
+        onNotify?.(result.error);
+        return;
+      }
+      setSelectedRunId(result.run.id);
+      setSubTab('board');
+      await orchestrationClient.refresh();
+    } catch (error) {
+      onNotify?.(error instanceof Error ? error.message : String(error));
+    } finally {
+      setCreatingRun(false);
+    }
+  };
 
   useEffect(() => {
     setReplaySeq(null);
@@ -711,7 +736,6 @@ export function OrchestrationBoardPanel({
     }
   };
 
-  const shortcutLabel = isMacSearchPlatform() ? 'Cmd+Shift+O' : 'Ctrl+Shift+O';
 
   // Unique roles appearing in posts + team for filter dropdown
   const filterRoles = useMemo(() => {
@@ -1006,16 +1030,21 @@ export function OrchestrationBoardPanel({
     </div>
   );
 
+  const createRunButton = canCreateRun && (
+    <button type="button" className="wrp-btn obp-btn-sm is-primary" disabled={creatingRun}
+      onClick={() => void createRun()}>
+      {creatingRun ? '正在创建协作 Run…' : '创建协作 Run'}
+    </button>
+  );
+
   if (!model.run && model.pendingProposals.length === 0) {
     return (
       <div className="obp-root">
         <div className="obp-empty-wrap">
           <div className="wrp-empty obp-empty">
             <Network size={22} />
-            <p>暂无进行中的协作任务</p>
-            <small>
-              开启任一终端的「编排」模式（或按 {shortcutLabel}），即可自动派发多 Agent 协作
-            </small>
+            <p>当前终端尚无协作 Run</p>
+            {createRunButton || <small>打开一个 Agent 终端后即可创建协作 Run。</small>}
           </div>
           {liveWorkspaceAgents.length > 0 && (
             <div className="obp-members-list">
@@ -1294,7 +1323,18 @@ export function OrchestrationBoardPanel({
             )}
           </div>
         )}
-        {model.run && model.isLive && <RemoteDispatchForm runId={model.run.id} paneId={activePtyId} onNotify={onNotify} />}
+        {model.run && model.isLive && isCurrentRun &&
+          <RemoteDispatchForm runId={model.run.id} paneId={activePtyId} onNotify={onNotify} />}
+        {model.run && !isCurrentRun && activeAgent && (
+          <div className="obp-header-controls">
+            <small>{model.activePaneRun ? '正在查看其他 Run' : '当前终端尚未加入此 Run'}</small>
+            {createRunButton}
+            {model.activePaneRun && (
+              <button type="button" className="wrp-btn obp-btn-sm"
+                onClick={() => setSelectedRunId(null)}>返回当前 Run</button>
+            )}
+          </div>
+        )}
         <nav className="obp-subtabs" role="tablist" aria-label="协作视图">
           <button
             type="button"

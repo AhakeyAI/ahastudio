@@ -104,6 +104,7 @@ export interface BoardMemberCard {
 export interface BoardViewModel {
   runs: OrchestrationRunRecord[];
   run: OrchestrationRunRecord | null;
+  activePaneRun: OrchestrationRunRecord | null;
   isLive: boolean;
   runStatusLabel: string;
   runIntegrationBadge?: { label: string; tone: StatusTone } | null;
@@ -389,72 +390,23 @@ function runStatusDisplayLabel(status: OrchestrationRunRecord['status']): string
   }
 }
 
-function pickTargetRun(
+function findRunForPane(
   snapshot: OrchestrationSnapshot,
-  opts: { runId?: string | null; activePtyId?: string | null },
+  ptyId: string,
+  pool: OrchestrationRunRecord[],
 ): OrchestrationRunRecord | null {
-  const sorted = sortRuns(snapshot.runs);
-  if (sorted.length === 0) return null;
-  if (opts.runId) {
-    const explicit = sorted.find((r) => r.id === opts.runId);
-    if (explicit) return explicit;
+  const boundId = snapshot.currentRunByConsumer[ptyId];
+  if (boundId) {
+    const bound = pool.find((r) => r.id === boundId);
+    if (bound) return bound;
   }
-
-  const activeRuns = sorted.filter((r) => r.status === 'active');
-
-  const findBoundRunForPty = (ptyId: string, pool: OrchestrationRunRecord[]): OrchestrationRunRecord | null => {
-    const boundId = snapshot.currentRunByConsumer[ptyId];
-    if (boundId) {
-      const bound = pool.find((r) => r.id === boundId);
-      if (bound) return bound;
-    }
-    const coordRun = pool.find(
-      (r) => r.coordinatorPaneId === ptyId || r.coordinatorHandle === ptyId,
-    );
-    if (coordRun) return coordRun;
-    const activeDispatch = snapshot.dispatches.find(
-      (d) =>
-        (d.assigneePaneId === ptyId || d.assigneeHandle === ptyId) &&
-        (d.status === 'pending' || d.status === 'dispatched') &&
-        pool.some((r) => r.id === d.runId),
-    );
-    const anyDispatch =
-      activeDispatch ??
-      snapshot.dispatches.find(
-        (d) =>
-          (d.assigneePaneId === ptyId || d.assigneeHandle === ptyId) &&
-          pool.some((r) => r.id === d.runId),
-      );
-    if (anyDispatch) {
-      return pool.find((r) => r.id === anyDispatch.runId) ?? null;
-    }
-    return null;
-  };
-
-  // Prefer active runs over historical stopped runs so a live collaboration is never hidden by old history.
-  if (activeRuns.length > 0) {
-    if (opts.activePtyId) {
-      const activeForPane = findBoundRunForPty(opts.activePtyId, activeRuns);
-      if (activeForPane) return activeForPane;
-    }
-    const activeCoordRunId = snapshot.activeCoordinatorRun?.runId;
-    if (activeCoordRunId) {
-      const found = activeRuns.find((r) => r.id === activeCoordRunId);
-      if (found) return found;
-    }
-    return activeRuns[0] ?? null;
-  }
-
-  if (opts.activePtyId) {
-    const historicalForPane = findBoundRunForPty(opts.activePtyId, sorted);
-    if (historicalForPane) return historicalForPane;
-  }
-  const activeCoordRunId = snapshot.activeCoordinatorRun?.runId;
-  if (activeCoordRunId) {
-    const found = sorted.find((r) => r.id === activeCoordRunId);
-    if (found) return found;
-  }
-  return sorted[0] ?? null;
+  const coordinatorRun = pool.find((r) => r.coordinatorPaneId === ptyId || r.coordinatorHandle === ptyId);
+  if (coordinatorRun) return coordinatorRun;
+  const dispatches = snapshot.dispatches.filter(
+    (d) => (d.assigneePaneId === ptyId || d.assigneeHandle === ptyId) && pool.some((r) => r.id === d.runId),
+  );
+  const dispatch = dispatches.find((d) => d.status === 'pending' || d.status === 'dispatched') ?? dispatches[0];
+  return dispatch ? pool.find((r) => r.id === dispatch.runId) ?? null : null;
 }
 
 export function buildBoardViewModel(
@@ -467,8 +419,13 @@ export function buildBoardViewModel(
   } = {},
 ): BoardViewModel {
   const runs = sortRuns(snapshot.runs);
-  const hasAnyActiveRun = runs.some((r) => r.status === 'active');
-  const run = pickTargetRun(snapshot, opts);
+  const activeRuns = runs.filter((r) => r.status === 'active');
+  const hasAnyActiveRun = activeRuns.length > 0;
+  const activePaneRun = opts.activePtyId ? findRunForPane(snapshot, opts.activePtyId, activeRuns) : null;
+  const eligibleRuns = hasAnyActiveRun ? activeRuns : runs;
+  const paneRun = !hasAnyActiveRun && opts.activePtyId ? findRunForPane(snapshot, opts.activePtyId, runs) : activePaneRun;
+  const run = runs.find((r) => r.id === opts.runId) ?? paneRun ??
+    eligibleRuns.find((r) => r.id === snapshot.activeCoordinatorRun?.runId) ?? eligibleRuns[0] ?? null;
   const pendingProposalsAll = (snapshot.pendingProposals ?? []).filter(
     (p) => p.status === 'pending',
   );
@@ -477,6 +434,7 @@ export function buildBoardViewModel(
     return {
       runs,
       run: null,
+      activePaneRun,
       isLive: false,
       runStatusLabel: '空闲',
       reviewAutoAuthorized: false,
@@ -883,6 +841,7 @@ export function buildBoardViewModel(
   return {
     runs,
     run,
+    activePaneRun,
     isLive: run.status === 'active',
     runStatusLabel: runStatusDisplayLabel(run.status),
     runIntegrationBadge,

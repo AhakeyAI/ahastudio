@@ -600,12 +600,20 @@ test('buildBoardViewModel prefers active runs over stale stopped runs and reflec
     livePaneIds: new Set(['local-live-coord', 'local-worker-1']),
   });
   assert.equal(liveVm.run?.id, 'run_live');
+  assert.equal(liveVm.activePaneRun, null);
   assert.equal(liveVm.isLive, true);
   assert.equal(liveVm.runStatusLabel, 'Live');
   assert.equal(liveVm.coordinator?.status, 'working');
   assert.equal(liveVm.coordinator?.stageLabel, '执行中');
   assert.equal(liveVm.coordinator?.liveActivity, 'Read: src/app.ts');
   assert.equal(liveVm.members[0]?.liveActivity, 'exec_command: npm test');
+
+  const newRun = makeRun('run_new', { coordinatorPaneId: 'local-new', coordinatorHandle: 'local-new' });
+  const switched = board.buildBoardViewModel({ ...snapshot, runs: [...snapshot.runs, newRun] }, {
+    runId: 'run_live', activePtyId: 'local-new',
+  });
+  assert.equal(switched.run?.id, 'run_live');
+  assert.equal(switched.activePaneRun?.id, 'run_new');
 
   // Explicitly inspecting the historical stopped run must NOT show coordinator as online.
   const stoppedVm = board.buildBoardViewModel(snapshot, {

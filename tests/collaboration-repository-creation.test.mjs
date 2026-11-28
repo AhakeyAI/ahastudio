@@ -62,6 +62,7 @@ test('A confirms repository creation and push separately, then dispatches and in
   assert.equal(git(remote, 'rev-parse', 'main'), original);
   assert.equal(git(aRepo, 'config', '--get', 'remote.origin.url'), remote);
   assert.equal(await a.call('posts', 'project.create'), 0);
+  assert.equal((await setup()).publication.stage, 'created');
 
   await a.call('setConfirmRepository', true, true);
   const created = await create();
@@ -71,6 +72,7 @@ test('A confirms repository creation and push separately, then dispatches and in
   assert.equal(git(aRepo, 'config', '--get', 'remote.origin-before-ahastation.url'), remote);
   assert.equal(git(remote, 'rev-parse', 'main'), published);
   assert.equal(await a.call('posts', 'project.create'), 1);
+  assert.equal(await setup(), undefined);
   assert.deepEqual((await a.call('fixtureGitHubCalls')).filter(args => args[0] === 'repo').slice(-2), [
     ['repo', 'create', 'fixture/remote-origin', '--private'],
     ['repo', 'edit', 'fixture/remote-origin', '--default-branch', 'main'],
@@ -93,3 +95,51 @@ test('A confirms repository creation and push separately, then dispatches and in
   assert.match(await readFile(join(aRepo, 'code.ts'), 'utf8'), /export const item0 = 1/);
   await a.call('orchestration.workerRelease', { dispatchId: result.id });
 });
+
+for (const failureStage of ['created', 'pushed']) {
+  test(`A keeps repository publication status when ${failureStage === 'created' ? 'push' : 'Hub registration'} fails`, {
+    skip: !fixtureAvailable, timeout: 60_000,
+  }, async t => {
+    const root = await mkdtemp(join(tmpdir(), 'aha-publication-failure-'));
+    const devices = [];
+    t.after(() => cleanupTerminalFixture(root, join(root, 'A', 'terminal-daemon'), devices));
+    const { aRepo, origin, remote, environment } = await createDispatchRepositories(root, { cloneForB: false });
+    const original = git(remote, 'rev-parse', 'main');
+    git(aRepo, 'remote', 'remove', 'origin');
+    await writeFile(join(aRepo, 'initial.md'), 'Initial shared work\n');
+    git(aRepo, 'add', 'initial.md');
+    git(aRepo, 'commit', '-qm', 'Prepare first shared branch');
+    const fakeToken = 'github_pat_fixture_DO_NOT_PRINT';
+    if (failureStage === 'created') {
+      await writeFile(join(remote, 'hooks', 'pre-receive'),
+        `#!/bin/sh\necho 'fixture rejected the update (token=${fakeToken})' >&2\nexit 1\n`, { mode: 0o755 });
+    }
+
+    const hub = await startHub(t);
+    const a = await startDevice(t, join(root, 'A'), { ...environment, GIT_ALLOW_PROTOCOL: 'file' });
+    devices.push(a);
+    await a.call('connect', hub.account, hub.token);
+    await until(() => a.call('getStatus'), row => row.connected);
+    await a.call('startOrchestration', aRepo);
+    await a.call('setFixtureGitHub', { login: 'fixture', allowRepositoryChanges: true });
+    await a.call('setConfirmRepository', true, true);
+    if (failureStage === 'pushed') await a.call('setConfirmProject', false);
+
+    const expectedError = failureStage === 'created' ? /fixture rejected the update/ : /用户未批准创建共享项目/;
+    await assert.rejects(a.call('orchestration.createPrivateRepository', { name: 'remote-origin' }), error => {
+      assert.match(error.message, expectedError);
+      assert.ok(!error.message.includes(fakeToken));
+      return true;
+    });
+    assert.equal(git(aRepo, 'remote', 'get-url', 'origin'), origin);
+    assert.equal(git(remote, 'rev-parse', 'main'), failureStage === 'created' ? original : git(aRepo, 'rev-parse', 'HEAD'));
+    const { suggestedName, publication } = await a.call('orchestration.getPrivateRepositorySetup');
+    assert.equal(suggestedName, undefined);
+    assert.equal(publication.stage, failureStage);
+    assert.equal(publication.url, origin);
+    assert.match(publication.error, expectedError);
+    const stored = git(aRepo, 'config', '--local', '--get', 'ahastation.repositoryPublication');
+    assert.ok(!stored.includes(fakeToken));
+    assert.equal(await a.call('posts', 'project.create'), 0);
+  });
+}
