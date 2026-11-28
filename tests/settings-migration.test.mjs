@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { app, safeStorage } from 'electron';
 import { flushSettingsWrites, getSettings } from '../dist-electron/store.js';
+import { migrateSettings } from '../dist-electron/settings-migration.js';
 
 test('v1 settings migrate voice polish secrets and remove obsolete broadcast preferences', () => {
   const userData = app.getPath('userData');
@@ -58,4 +59,16 @@ test('migration is idempotent when v2 settings are loaded again', () => {
   assert.equal(migrated.schemaVersion, 2);
   flushSettingsWrites();
   assert.equal(existsSync(join(app.getPath('userData'), 'settings.json.v1.bak')), true);
+});
+
+test('loading saved settings preserves the Hub account and its auto-connect preference', () => {
+  for (const schemaVersion of [1, 2]) {
+    for (const enabled of [true, false]) {
+      const collaboration = { enabled, hubUrl: 'https://hub.example.test', ownerId: 'fixture-owner' };
+      const result = migrateSettings({ schemaVersion, collaboration });
+      assert.deepEqual(result.settings.collaboration, collaboration);
+      assert.equal(result.changed, schemaVersion === 1);
+    }
+  }
+  assert.equal(migrateSettings({ schemaVersion: 2 }).settings.collaboration, undefined);
 });

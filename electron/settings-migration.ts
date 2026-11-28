@@ -36,6 +36,7 @@ export function migrateSettings(raw: LegacySettings): { settings: Settings; chan
   if (raw.xfyunAsr !== undefined) settings.xfyunAsr = raw.xfyunAsr;
   if (raw.xfyunAsrEncrypted !== undefined) settings.xfyunAsrEncrypted = raw.xfyunAsrEncrypted;
   if (raw.orchestration !== undefined) settings.orchestration = raw.orchestration;
+  if (raw.collaboration !== undefined) settings.collaboration = raw.collaboration;
 
   const polishKey = raw.voicePolishApiKey ?? raw.anthropicApiKey;
   const polishKeyEncrypted = raw.voicePolishApiKeyEncrypted ?? raw.anthropicApiKeyEncrypted;
