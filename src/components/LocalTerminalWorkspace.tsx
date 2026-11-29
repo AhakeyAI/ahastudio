@@ -17,21 +17,16 @@ import {
   Equal,
   FolderOpen,
   FolderPlus,
-  Monitor,
-  Moon,
   PanelLeft,
   PanelRight,
   Plus,
   Rows2,
   Search,
-  Sun,
   Terminal,
 } from 'lucide-react';
 import { useStageWindows } from '../hooks/useStageWindows';
 import { agentStatusClient } from '../lib/agent-status-client';
 import {
-  agentDisplayName,
-  agentStatusDetail,
   agentStatusLabel,
   isAgentStatusVisible,
   pickAttentionStatus,
@@ -66,10 +61,9 @@ import {
   isTerminalSearchShortcut,
   shouldConfirmPaneClose,
 } from '../lib/terminal-search-options';
-import { type TerminalAppearancePreference } from '../lib/terminal-appearance';
 import { terminalSessionStore } from '../lib/terminal-session-store';
 import { usePickCwd } from './DirPickerModal';
-import { formatCommandDuration, SplitPaneContainer } from './SplitPaneContainer';
+import { SplitPaneContainer } from './SplitPaneContainer';
 import { StageTabBar } from './StageTabBar';
 import { TerminalProfileIcon } from './TerminalProfileIcon';
 import { AgentStatusBadge, useAgentStatuses } from './AgentStatusBadge';
@@ -158,9 +152,7 @@ export function LocalTerminalWorkspace({
   );
   const agents = useAgentStatuses();
   const agentSessions = useSyncExternalStore(agentSessionClient.subscribe, agentSessionClient.getSnapshot);
-  const fontSize = terminalSessionStore.getFontSize();
   const appearance = terminalSessionStore.getAppearance();
-  const appearancePreference = terminalSessionStore.getAppearancePreference();
   const windows = stage.windows.filter((win) => win.localCliId);
   const windowLineage = buildSidebarWindowLineage(
     windows,
@@ -198,7 +190,6 @@ export function LocalTerminalWorkspace({
     activeLeafState?.cwd ??
     (activeLeafId ? active?.panes?.[activeLeafId]?.cwd : undefined) ??
     active?.cwd;
-  const displayCwd = activePaneCwd ?? selectedCwd ?? '用户目录';
   const folders = [
     ...directories,
     ...windowLineage.flatMap((item) => {
@@ -909,8 +900,6 @@ export function LocalTerminalWorkspace({
     }
   };
 
-  const activeDuration = formatCommandDuration(activeLeafState?.lastDurationMs);
-
   return (
     <div
       className="local-terminal-workspace"
@@ -1283,84 +1272,6 @@ export function LocalTerminalWorkspace({
           </div>
         )}
       </main>
-
-      <footer className="local-terminal-footer">
-        <span className="local-terminal-location" title={displayCwd}>
-          <FolderOpen size={12} />
-          <span>{displayCwd}</span>
-        </span>
-        {isAgentStatusVisible(activeAgent) && (
-          <span className="local-terminal-agent" title={agentStatusDetail(activeAgent) || undefined}>
-            <AgentStatusBadge status={activeAgent} variant="label" size={11} />
-            <span>
-              {agentDisplayName(activeAgent.agentId)}
-              {agentStatusDetail(activeAgent) ? ` · ${agentStatusDetail(activeAgent)}` : ''}
-            </span>
-          </span>
-        )}
-        {activeLeafState?.commandRunning ? (
-          <span className="osc-status is-running" title="Shell 命令正在运行">
-            命令运行中…
-          </span>
-        ) : activeLeafState?.lastExitCode !== null &&
-          activeLeafState?.lastExitCode !== undefined ? (
-          <span
-            className={`osc-status ${activeLeafState.lastExitCode === 0 ? 'is-ok' : 'is-fail'}`}
-            title={`上次退出码 ${activeLeafState.lastExitCode}${activeDuration ? ` · 耗时 ${activeDuration}` : ''}`}
-          >
-            {activeLeafState.lastExitCode === 0
-              ? '✓ 0'
-              : `✗ ${activeLeafState.lastExitCode}`}
-            {activeDuration ? ` · ${activeDuration}` : ''}
-          </span>
-        ) : null}
-        <span
-          className="terminal-shortcut-hint"
-          title={`${searchShortcut} 搜索 · ${isMacSearchPlatform() ? 'Cmd+Shift+O' : 'Ctrl+Shift+O'} 编排模式 · Ctrl+Shift+D/E 分屏 · Ctrl+Shift+[/] 切换窗格 · Ctrl+Shift+W 关闭`}
-        >
-          {folderWindows.length} 个终端
-          {activeLeafIds.length > 1 ? ` · ${activeLeafIds.length} 窗格` : ''}
-        </span>
-        <label
-          className="local-terminal-appearance"
-          title={`界面与终端主题（当前：${appearance === 'dark' ? '深色' : '浅色'}）`}
-        >
-          {appearancePreference === 'system' ? (
-            <Monitor size={13} aria-hidden />
-          ) : appearance === 'light' ? (
-            <Sun size={13} aria-hidden />
-          ) : (
-            <Moon size={13} aria-hidden />
-          )}
-          <select
-            aria-label="界面主题"
-            value={appearancePreference}
-            onChange={(event) =>
-              terminalSessionStore.setAppearance(
-                event.target.value as TerminalAppearancePreference,
-              )
-            }
-          >
-            <option value="system">跟随系统</option>
-            <option value="light">浅色</option>
-            <option value="dark">深色</option>
-          </select>
-        </label>
-        <label className="local-terminal-font">
-          字号{' '}
-          <select
-            aria-label="终端字号"
-            value={fontSize}
-            onChange={(event) => terminalSessionStore.setFontSize(Number(event.target.value))}
-          >
-            {Array.from({ length: 15 }, (_, index) => index + 10).map((size) => (
-              <option key={size} value={size}>
-                {size}
-              </option>
-            ))}
-          </select>
-        </label>
-      </footer>
       {pickerModal}
     </div>
   );
