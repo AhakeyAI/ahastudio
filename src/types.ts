@@ -905,6 +905,8 @@ export interface OrchestrationDispatchRecord {
    * and whether a Worker without a process can be woken in place from its provider conversation.
    */
   headlessLive?: { alive: boolean; busy: boolean; dormant?: boolean };
+  /** Integrated Worker kept alive for its next wave until retired or the run is finalized. */
+  residentAfterIntegration?: { targetBranch: string; integratedBranchOid: string | null; integratedSnapshotOid: string } | null;
   codexTurn?: {
     turnId: string;
     stopReason: string;
@@ -1276,6 +1278,110 @@ export interface OrchestrationSnapshot {
   coordinatorRuns: OrchestrationCoordinatorRunRecord[];
   activeCoordinatorRun: OrchestrationCoordinatorRunRecord | null;
   currentRunByConsumer: Record<string, string>;
+  cleanupAttention?: OrchestrationCleanupAttention[];
+}
+
+export type OrchestrationCleanupKind = 'worker.release' | 'review_worktree.cleanup' | 'run_branch.cleanup';
+
+/** A Git cleanup that stopped for a person, or keeps failing (`pending` after six attempts). */
+export interface OrchestrationCleanupAttention {
+  id: string;
+  kind: OrchestrationCleanupKind;
+  runId: string;
+  dispatchId?: string;
+  status: 'needs_attention' | 'pending';
+  worktreePath: string;
+  branch: string | null;
+  attempts: number;
+  lastError?: string;
+  updatedAt: number;
+  nextAttemptAt?: number;
+}
+
+export type RunOverviewLifecycle = 'working' | 'standby' | 'retired';
+export type RunOverviewStandby = 'dormant' | 'process' | 'terminal' | 'offline';
+
+export interface RunOverviewMember {
+  dispatchId: string;
+  taskId: string;
+  role: string;
+  cliId: string | null;
+  model: string | null;
+  branch: string | null;
+  stage: OrchestrationDispatchStage | null;
+  lifecycle: RunOverviewLifecycle;
+  standby: RunOverviewStandby | null;
+  resident: boolean;
+  failed: boolean;
+  reviewer: boolean;
+  canRetire: boolean;
+  canRelease: boolean;
+  lastPostSeq: number | null;
+}
+
+export interface RunOverviewThread {
+  taskId: string;
+  title: string;
+  role: string | null;
+  dispatchId: string | null;
+  taskStatus: string;
+  stage: OrchestrationDispatchStage | null;
+  reviewStatus: string;
+  reviewRound: number | null;
+  reviewerRoles: string[];
+  integrationStatus: string;
+  blockers: { approvals: number; questions: number; gates: number };
+  lastPostSeq: number | null;
+  screenshots: number;
+  updatedAt: string;
+}
+
+export interface RunOverviewScreenshot {
+  assetId: string;
+  path: string;
+  caption: string;
+}
+
+export interface RunOverviewVisualPost {
+  boardSeq: number;
+  role: string;
+  subject: string;
+  createdAt: string;
+  shots: RunOverviewScreenshot[];
+}
+
+export interface RunOverviewFact {
+  seq: number;
+  kind: string;
+  at: string;
+  dispatchId: string | null;
+  role: string | null;
+  data: Record<string, string | number | boolean | null>;
+}
+
+/** Server-derived delivery overview of one run (`orchestration:run-overview`). */
+export interface OrchestrationRunOverview {
+  runId: string;
+  objective: string;
+  status: string;
+  integrationStatus: string | null;
+  headSeq: number;
+  generatedAt: string;
+  counts: Record<RunOverviewLifecycle, number>;
+  members: RunOverviewMember[];
+  threads: RunOverviewThread[];
+  visuals: RunOverviewVisualPost[];
+  cleanupAttention: OrchestrationCleanupAttention[];
+  handoffAttention: Array<{ id: string; sourceDispatchId: string; fromCli: string; toCli: string; cwd: string; reason: string | null; updatedAt: string }>;
+  facts: RunOverviewFact[];
+}
+
+export interface OrchestrationBoardAsset {
+  assetId: string;
+  mime: string;
+  bytes: number;
+  dataUrl: string;
+  caption: string;
 }
 
 export interface OrchestrationEvent {
@@ -1697,6 +1803,16 @@ export interface OrchestrationApi {
     taskId?: string;
     keepOpen?: boolean;
   }) => Promise<OrchestrationResult<{ dispatch: OrchestrationDispatchRecord; retained: boolean }>>;
+  /** Desktop user only: re-check a stopped cleanup, or stop tracking it without touching Git. */
+  cleanupResolve?: (opts: { entryId: string; action: 'recheck' | 'dismiss' }) => Promise<
+    OrchestrationResult<{ status: 'done' | 'pending' | 'needs_attention' | 'dismissed'; lastError?: string }>
+  >;
+  /** Desktop user only: releases a resident Worker kept after integration. */
+  workerRetire?: (opts: { dispatchId: string }) => Promise<
+    OrchestrationResult<{ dispatch: OrchestrationDispatchRecord; closedPane: boolean; removedWorktree: boolean }>
+  >;
+  runOverview?: (opts: { runId: string }) => Promise<OrchestrationResult<{ overview: OrchestrationRunOverview | null }>>;
+  boardAsset?: (opts: { runId: string; assetId: string }) => Promise<OrchestrationResult<{ asset: OrchestrationBoardAsset }>>;
   workerRelease?: (opts: {
     dispatchId?: string;
     worker?: string;

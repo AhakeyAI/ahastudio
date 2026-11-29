@@ -6,6 +6,7 @@ import type {
   WorkerTimelineSnapshot,
 } from '../types';
 import { EMPTY_SNAPSHOT, mergeRunSnapshot } from './orchestration-view';
+import { getOrchestrationTransport } from './orchestration-transport';
 
 type Listener = () => void;
 type ChangeListener = (prev: OrchestrationSnapshot | null, next: OrchestrationSnapshot) => void;
@@ -60,15 +61,9 @@ function apply(next: OrchestrationSnapshot) {
 }
 
 async function refresh(): Promise<void> {
-  const api = typeof window !== 'undefined' ? window.vibeMeet?.orchestration : undefined;
-  if (!api) {
-    error = '编排接口不可用';
-    emit();
-    return;
-  }
   const requestedAfter = lastPushAt;
   try {
-    const res = await api.getSnapshot();
+    const res = await getOrchestrationTransport().snapshot();
     if (!res.ok) {
       error = res.error;
       emit();
@@ -92,11 +87,10 @@ async function refresh(): Promise<void> {
 }
 
 function start() {
-  if (started || typeof window === 'undefined') return;
-  const api = window.vibeMeet?.orchestration;
-  if (!api) return;
+  if (started || typeof window === 'undefined' || !window.vibeMeet?.orchestration) return;
+  const transport = getOrchestrationTransport();
   started = true;
-  api.onEvent((event) => {
+  transport.onEvent((event) => {
     if (!event?.snapshot) return;
     lastPushAt = event.updatedAt || String(Date.now());
     if (!event.runId) {
@@ -110,14 +104,14 @@ function start() {
     }
     apply(loaded ? mergeRunSnapshot(snapshot, event.runId, event.snapshot) : event.snapshot);
   });
-  api.onPaneSpawned((event) => {
+  transport.onPaneSpawned?.((event) => {
     if (spawnListeners.size === 0) {
       pendingSpawns.push(event);
       return;
     }
     for (const listener of spawnListeners) listener(event);
   });
-  api.onPaneClosed?.((event) => {
+  transport.onPaneClosed?.((event) => {
     for (let i = pendingSpawns.length - 1; i >= 0; i -= 1) {
       if (pendingSpawns[i]!.ptyId === event.ptyId) {
         pendingSpawns.splice(i, 1);
@@ -171,9 +165,9 @@ export const orchestrationClient = {
   /** Streams coalesced headless Worker timeline patches; one IPC subscription serves all views. */
   onWorkerTimelinePatch(listener: (patch: WorkerTimelinePatch) => void) {
     timelinePatchListeners.add(listener);
-    const api = typeof window !== 'undefined' ? window.vibeMeet?.orchestration : undefined;
-    if (!timelinePatchUnsub && api?.onWorkerTimelinePatch) {
-      timelinePatchUnsub = api.onWorkerTimelinePatch((patch) => {
+    const transport = getOrchestrationTransport();
+    if (!timelinePatchUnsub && transport.onWorkerTimelinePatch) {
+      timelinePatchUnsub = transport.onWorkerTimelinePatch((patch) => {
         for (const fn of timelinePatchListeners) {
           try {
             fn(patch);
@@ -194,7 +188,6 @@ export const orchestrationClient = {
   async getWorkerTimeline(opts: { dispatchId?: string; workerHandle?: string }): Promise<
     { ok: true; timeline: WorkerTimelineSnapshot | null } | { ok: false; error: string }
   > {
-    const api = typeof window !== 'undefined' ? window.vibeMeet?.orchestration : undefined;
     const sessions = typeof window !== 'undefined' ? window.vibeMeet?.agentSessions : undefined;
     // Direct (non-orchestration) sessions; mirrors isStandaloneSession in agent-session-client.
     if (opts.workerHandle && /^agent-session-[a-f0-9-]{36}$/.test(opts.workerHandle)) {
@@ -206,12 +199,7 @@ export const orchestrationClient = {
         return { ok: false, error: err instanceof Error ? err.message : String(err) };
       }
     }
-    if (!api?.workerTimelineGet) return { ok: false, error: '会话接口不可用' };
-    try {
-      const res = await api.workerTimelineGet(opts);
-      return res.ok ? { ok: true, timeline: res.timeline } : { ok: false, error: res.error };
-    } catch (err) {
-      return { ok: false, error: err instanceof Error ? err.message : String(err) };
-    }
+    const res = await getOrchestrationTransport().workerTimeline(opts);
+    return res.ok ? { ok: true, timeline: res.timeline } : { ok: false, error: res.error };
   },
 };

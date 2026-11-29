@@ -20,7 +20,10 @@ function emit(name, rewrite = (s) => s) {
 }
 
 const viewUrl = emit('orchestration-view');
-const clientUrl = emit('orchestration-client', (s) => s.replace("'./orchestration-view'", "'./orchestration-view.mjs'"));
+emit('orchestration-transport');
+const clientUrl = emit('orchestration-client', (s) =>
+  s.replace("'./orchestration-view'", "'./orchestration-view.mjs'").replace("'./orchestration-transport'", "'./orchestration-transport.mjs'"),
+);
 const view = await import(viewUrl);
 
 const iso = (n) => new Date(Date.UTC(2025, 0, 1, 0, 0, n)).toISOString();
