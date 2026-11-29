@@ -8,7 +8,8 @@
   "scripts": {
     "dev:vite": "node scripts/fetch-speaker-model.mjs --optional && vite",
     "dev:electron": "node scripts/dev-electron.mjs",
-    "typecheck": "npm run typecheck:renderer && npm run typecheck:electron",
+    "check:arch": "node scripts/check-architecture.mjs",
+    "typecheck": "npm run typecheck:renderer && npm run typecheck:electron && npm run check:arch",
     "typecheck:renderer": "tsc --noEmit -p tsconfig.json",
     "typecheck:electron": "tsc --noEmit -p tsconfig.electron.json",
     "build:electron": "node scripts/clean-dist-electron.mjs && tsc -p tsconfig.electron.json && node scripts/copy-preloads.mjs",

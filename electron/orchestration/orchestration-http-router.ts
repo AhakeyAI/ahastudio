@@ -2,7 +2,12 @@ import { AGENT_SESSION_ID } from './agent-session-manager.js';
 import { HEADLESS_SUB_WORKER_ACTIONS, HEADLESS_WORKER_ID } from './headless-workers.js';
 import { z } from 'zod';
 import { OrchestrationService } from './orchestration-service.js';
-import { IDEMPOTENT_ORCHESTRATION_ACTIONS, RequestReceipts, parseRequestId } from './request-idempotency.js';
+import {
+  IDEMPOTENT_ORCHESTRATION_ACTIONS,
+  isIdempotentOrchestrationRequest,
+  RequestReceipts,
+  parseRequestId,
+} from './request-idempotency.js';
 import { taskContextFields } from './task-context-schema.js';
 import {
   ORCHESTRATION_BOARD_POST_KINDS,
@@ -592,7 +597,7 @@ export async function dispatchOrchestrationHttpAction(
     typeof rawPayload === 'object' && rawPayload !== null && !Array.isArray(rawPayload)
       ? (rawPayload as Record<string, unknown>)
       : {};
-  if (!IDEMPOTENT_ORCHESTRATION_ACTIONS.has(action) || payload.requestId === undefined) {
+  if (!isIdempotentOrchestrationRequest(action, payload) || payload.requestId === undefined) {
     return runOrchestrationHttpAction(service, action, rawPayload, context);
   }
   try {
@@ -607,10 +612,15 @@ export async function dispatchOrchestrationHttpAction(
     const { value, replayed } = await receipts.run(
       { action, caller: context.callerPaneId ?? 'anonymous', requestId },
       actionPayload,
-      async () => {
-        const response = await runOrchestrationHttpAction(service, action, actionPayload, context);
+      async (signal) => {
+        const response = await runOrchestrationHttpAction(service, action, actionPayload, { ...context, signal });
         if (response.status !== 200) throw new UnsuccessfulResponse(response);
         return response;
+      },
+      {
+        signal: context.signal,
+        shouldCache: (res) =>
+          !(action === 'delegate-task' && (res.body.result as { status?: string } | undefined)?.status === 'rejected'),
       },
     );
     return replayed ? { status: value.status, body: { ...value.body, replayed: true } } : value;

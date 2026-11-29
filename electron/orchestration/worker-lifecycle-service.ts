@@ -24,16 +24,16 @@ import {
   isHeadlessWorkerDriver,
   type HeadlessWorkerDriver,
 } from './headless-workers.js';
-import { WorkerNativeQuestionManager } from './worker-native-questions.js';
-import { OrchestrationBoardService } from './board-service.js';
-import { OrchestrationDelegationService } from './delegation-service.js';
-import { OrchestrationIntegrationService } from './integration-service.js';
-import { OrchestrationReviewService } from './review-service.js';
+import type { WorkerNativeQuestionManager } from './worker-native-questions.js';
+import type { OrchestrationBoardService } from './board-service.js';
+import type { OrchestrationDelegationService } from './delegation-service.js';
+import type { OrchestrationIntegrationService } from './integration-service.js';
+import type { OrchestrationReviewService } from './review-service.js';
 import { WorkerTimeline, type WorkerTimelineTurnStatus } from './worker-timeline.js';
-import { RuntimeMessageWaiters } from './mailbox-waiters.js';
+import type { RuntimeMessageWaiters } from './mailbox-waiters.js';
 import { ACTIVE_DISPATCH_STATUSES } from './orchestration-lifecycle-graph.js';
 import { exposeMessage } from './orchestration-messaging.js';
-import { OrchestrationStore } from './orchestration-store.js';
+import type { OrchestrationStore } from './orchestration-store.js';
 import {
   OrchestrationError,
   type OrchestrationDispatchRecord,

@@ -505,6 +505,7 @@ const workerIntegrateSchema = z
     commitMessage: z.string().trim().min(1).max(500).optional(),
     releaseAfter: z.boolean().optional(),
     deleteBranch: z.boolean().optional(),
+    keepResident: z.boolean().optional(),
     force: z.boolean().optional(),
   })
   .strict();

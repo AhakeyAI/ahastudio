@@ -107,5 +107,278 @@ test('the CLI sends a fresh requestId for idempotent writes and reuses --retry-r
   const retry = withRequestId('orchestration', 'worker-integrate', { worker: 'a' }, { retryRequest: 'req-00000005' });
   assert.equal(retry.payload.requestId, 'req-00000005');
   assert.deepEqual(withRequestId('orchestration', 'worker-list', {}, {}), { payload: {}, requestId: null });
+  assert.deepEqual(withRequestId('orchestration', 'worker-integrate', { worker: 'a', mode: 'check' }, {}), {
+    payload: { worker: 'a', mode: 'check' },
+    requestId: null,
+  });
+  assert.deepEqual(withRequestId('orchestration', 'role-manage', { role: 'a', action: 'read' }, {}), {
+    payload: { role: 'a', action: 'read' },
+    requestId: null,
+  });
   assert.throws(() => withRequestId('orchestration', 'approve', {}, { retryRequest: true }), /retry-request/);
+});
+
+test('AbortSignal decoupling: dropping the first HTTP caller during a concurrent retry keeps execution alive; single-caller abort cancels immediately', async () => {
+  // 1. Concurrent retry survives first caller abort.
+  const observedSignals = [];
+  let finishExec;
+  const execGate = new Promise((resolve) => { finishExec = resolve; });
+  const service = {
+    isAuthenticatedCallerActive: () => true,
+    waitForPendingWrites: async () => {},
+    delegateTask: async (input, signal) => {
+      observedSignals.push(signal);
+      await execGate;
+      return { status: 'started', role: input.role, task: input.task };
+    },
+  };
+
+  const caller1 = new AbortController();
+  const caller2 = new AbortController();
+  const payload = { role: 'builder', task: 'Ship feature', requestId: 'req-concurrent-01' };
+
+  const p1 = dispatchOrchestrationHttpAction(service, 'delegate-task', payload, {
+    signal: caller1.signal,
+    callerPaneId: 'pane-1',
+  });
+  const p2 = dispatchOrchestrationHttpAction(service, 'delegate-task', payload, {
+    signal: caller2.signal,
+    callerPaneId: 'pane-1',
+  });
+
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(observedSignals.length, 1);
+  assert.equal(observedSignals[0].aborted, false);
+
+  // Caller 1's HTTP connection drops while Caller 2 is still waiting.
+  caller1.abort(new Error('socket hang up'));
+  const r1 = await p1;
+  assert.equal(r1.status, 500);
+  assert.equal(observedSignals[0].aborted, false, 'shared execution must NOT abort while retry caller2 is still waiting');
+
+  finishExec();
+  const r2 = await p2;
+  assert.equal(r2.status, 200);
+  assert.equal(r2.body.ok, true);
+  assert.equal(r2.body.replayed, true);
+  assert.equal(r2.body.result.role, 'builder');
+
+  // 2. Single caller abort cancels underlying execution signal immediately and does not cache failure.
+  let singleSignal = null;
+  let singleRuns = 0;
+  const singleService = {
+    isAuthenticatedCallerActive: () => true,
+    waitForPendingWrites: async () => {},
+    delegateTask: async (_input, signal) => {
+      singleRuns += 1;
+      singleSignal = signal;
+      if (singleRuns === 1) {
+        return new Promise((_resolve, reject) => {
+          signal.addEventListener('abort', () => reject(new Error('cancelled by caller')), { once: true });
+        });
+      }
+      return { status: 'started', role: 'builder' };
+    },
+  };
+
+  const soloCaller = new AbortController();
+  const soloReq = dispatchOrchestrationHttpAction(
+    singleService,
+    'delegate-task',
+    { role: 'builder', task: 'Cancel me', requestId: 'req-solo-cancel-01' },
+    { signal: soloCaller.signal, callerPaneId: 'pane-1' },
+  );
+  await new Promise((r) => setTimeout(r, 15));
+  soloCaller.abort(new Error('MCP cancelled'));
+  const soloRes = await soloReq;
+  assert.equal(soloRes.status, 500);
+  assert.equal(singleSignal.aborted, true, 'single caller cancellation propagates immediately');
+
+  const retryAfterCancel = await dispatchOrchestrationHttpAction(
+    singleService,
+    'delegate-task',
+    { role: 'builder', task: 'Cancel me', requestId: 'req-solo-cancel-01' },
+    ctx('pane-1'),
+  );
+  assert.equal(retryAfterCancel.status, 200);
+  assert.equal(singleRuns, 2, 'aborted call was not cached');
+});
+
+test('delegate-task, role-message, and role-manage writes are idempotent while read/check/rejected calls are not cached', async () => {
+  let delegates = 0;
+  let messages = 0;
+  let manages = 0;
+  let reads = 0;
+  let checks = 0;
+  let rejectNextDelegate = true;
+
+  const service = {
+    isAuthenticatedCallerActive: () => true,
+    waitForPendingWrites: async () => {},
+    delegateTask: async (input) => {
+      delegates += 1;
+      if (rejectNextDelegate) return { status: 'rejected', message: 'User declined' };
+      return { status: 'started', role: input.role, n: delegates };
+    },
+    messageWorkerByRole: async (_caller, input) => ({ sent: input.message, n: ++messages }),
+    manageWorkerByRole: async (_caller, input) => {
+      if (input.action === 'read') return { action: 'read', output: { text: `line-${++reads}` } };
+      return { action: input.action, n: ++manages };
+    },
+    workerIntegrate: async (input) => ({ mode: input.mode ?? 'squash', n: ++checks }),
+  };
+
+  // Rejected delegate-task is NOT cached, whereas started delegate-task IS cached.
+  const d1 = await dispatchOrchestrationHttpAction(
+    service,
+    'delegate-task',
+    { role: 'api', task: 'Build API', requestId: 'req-delegate-01' },
+    ctx(),
+  );
+  assert.equal(d1.body.result.status, 'rejected');
+  rejectNextDelegate = false;
+  const d2 = await dispatchOrchestrationHttpAction(
+    service,
+    'delegate-task',
+    { role: 'api', task: 'Build API', requestId: 'req-delegate-01' },
+    ctx(),
+  );
+  assert.equal(d2.body.result.status, 'started');
+  assert.equal(d2.body.replayed, undefined);
+  const d3 = await dispatchOrchestrationHttpAction(
+    service,
+    'delegate-task',
+    { role: 'api', task: 'Build API', requestId: 'req-delegate-01' },
+    ctx(),
+  );
+  assert.equal(d3.body.replayed, true);
+  assert.equal(delegates, 2);
+
+  // role-message deduplicates on requestId.
+  const m1 = await dispatchOrchestrationHttpAction(
+    service,
+    'role-message',
+    { role: 'api', message: 'Add pagination', requestId: 'req-role-msg-01' },
+    ctx(),
+  );
+  const m2 = await dispatchOrchestrationHttpAction(
+    service,
+    'role-message',
+    { role: 'api', message: 'Add pagination', requestId: 'req-role-msg-01' },
+    ctx(),
+  );
+  assert.equal(m1.body.result.n, 1);
+  assert.equal(m2.body.replayed, true);
+  assert.equal(messages, 1);
+
+  // role-manage deduplicates mutating actions (`stop`) but never caches `action="read"`.
+  await dispatchOrchestrationHttpAction(
+    service,
+    'role-manage',
+    { role: 'api', action: 'stop', requestId: 'req-role-mgr-01' },
+    ctx(),
+  );
+  const mg2 = await dispatchOrchestrationHttpAction(
+    service,
+    'role-manage',
+    { role: 'api', action: 'stop', requestId: 'req-role-mgr-01' },
+    ctx(),
+  );
+  assert.equal(mg2.body.replayed, true);
+  assert.equal(manages, 1);
+
+  const rd1 = await dispatchOrchestrationHttpAction(
+    service,
+    'role-manage',
+    { role: 'api', action: 'read', requestId: 'req-role-read-01' },
+    ctx(),
+  );
+  const rd2 = await dispatchOrchestrationHttpAction(
+    service,
+    'role-manage',
+    { role: 'api', action: 'read', requestId: 'req-role-read-01' },
+    ctx(),
+  );
+  assert.equal(rd1.body.result.output.text, 'line-1');
+  assert.equal(rd2.body.result.output.text, 'line-2');
+
+  // worker-integrate with mode="check" is never cached.
+  await dispatchOrchestrationHttpAction(
+    service,
+    'worker-integrate',
+    { worker: 'api', mode: 'check', requestId: 'req-int-check-01' },
+    ctx(),
+  );
+  await dispatchOrchestrationHttpAction(
+    service,
+    'worker-integrate',
+    { worker: 'api', mode: 'check', requestId: 'req-int-check-01' },
+    ctx(),
+  );
+  assert.equal(checks, 2);
+});
+
+test('aha-mcp-server attaches requestId on mutating orchestration tools and omits it on read/check calls', async () => {
+  const http = await import('node:http');
+  const { PassThrough } = await import('node:stream');
+  const { createInterface } = await import('node:readline');
+  const { runMcpServer } = require('../electron/orchestration/aha-mcp-server.cjs');
+
+  const received = [];
+  const server = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', (chunk) => { raw += chunk; });
+    req.on('end', () => {
+      const body = JSON.parse(raw || '{}');
+      received.push({ url: req.url, body });
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, result: { status: 'started', action: body.action || 'ok', output: { text: 'hi' } } }));
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+
+  const savedUrl = process.env.AHA_ORCHESTRATION_URL;
+  const savedTerm = process.env.AHA_TERMINAL_ID;
+  process.env.AHA_ORCHESTRATION_URL = `http://127.0.0.1:${port}/orchestration`;
+  process.env.AHA_TERMINAL_ID = 'pane-mcp-test';
+
+  const mcpIn = new PassThrough();
+  const mcpOut = new PassThrough();
+  const replies = new Map();
+  createInterface({ input: mcpOut }).on('line', (line) => {
+    if (!line.trim()) return;
+    const msg = JSON.parse(line);
+    if (msg.id !== undefined) replies.set(msg.id, msg);
+  });
+  const done = runMcpServer({ input: mcpIn, output: mcpOut });
+
+  const callTool = async (id, name, args) => {
+    mcpIn.write(JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } }) + '\n');
+    while (!replies.has(id)) await new Promise((r) => setTimeout(r, 10));
+  };
+
+  try {
+    await callTool(1, 'delegate_task', { role: 'builder', task: 'Write tests' });
+    await callTool(2, 'message_worker', { role: 'builder', message: 'Check edge case', requestId: 'explicit-req-0001' });
+    await callTool(3, 'manage_worker', { role: 'builder', action: 'stop' });
+    await callTool(4, 'manage_worker', { role: 'builder', action: 'read' });
+    await callTool(5, 'integrate_worker', { role: 'builder', mode: 'check' });
+    await callTool(6, 'integrate_worker', { role: 'builder', mode: 'squash' });
+
+    assert.match(received[0].body.requestId, /^[0-9a-f-]{36}$/);
+    assert.equal(received[1].body.requestId, 'explicit-req-0001');
+    assert.match(received[2].body.requestId, /^[0-9a-f-]{36}$/);
+    assert.equal(received[3].body.requestId, undefined);
+    assert.equal(received[4].body.requestId, undefined);
+    assert.match(received[5].body.requestId, /^[0-9a-f-]{36}$/);
+  } finally {
+    mcpIn.end();
+    await done;
+    await new Promise((resolve) => server.close(resolve));
+    if (savedUrl === undefined) delete process.env.AHA_ORCHESTRATION_URL;
+    else process.env.AHA_ORCHESTRATION_URL = savedUrl;
+    if (savedTerm === undefined) delete process.env.AHA_TERMINAL_ID;
+    else process.env.AHA_TERMINAL_ID = savedTerm;
+  }
 });

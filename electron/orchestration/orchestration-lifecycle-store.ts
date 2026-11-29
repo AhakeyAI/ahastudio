@@ -1388,6 +1388,8 @@ export class OrchestrationLifecycleStore extends OrchestrationStoreSlice {
       next.ownsPane = false;
     }
     next.followUpOfDispatchId = null;
+    next.releasedAt = next.releasedAt ?? now;
+    next.stage = 'released';
     prev.updatedAt = now;
     next.updatedAt = now;
     this.persist();

@@ -6,8 +6,24 @@ import { OrchestrationError } from './orchestration-types.js';
  * repeated click: the retry returns the first call's result instead of running the action again.
  */
 export const IDEMPOTENT_ORCHESTRATION_ACTIONS: ReadonlySet<string> = new Set([
-  'worker-start', 'worker-integrate', 'run-finalize', 'worker-release', 'approve', 'deny',
+  'worker-start',
+  'worker-integrate',
+  'run-finalize',
+  'worker-release',
+  'approve',
+  'deny',
+  'delegate-task',
+  'role-message',
+  'role-manage',
 ]);
+
+/** Whether this specific `(action, payload)` call is a mutating write eligible for `RequestReceipts`. */
+export function isIdempotentOrchestrationRequest(action: string, payload: Record<string, unknown>): boolean {
+  if (!IDEMPOTENT_ORCHESTRATION_ACTIONS.has(action)) return false;
+  if (action === 'role-manage' && payload.action === 'read') return false;
+  if ((action === 'worker-integrate' || action === 'run-finalize') && payload.mode === 'check') return false;
+  return true;
+}
 
 const REQUEST_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$/;
 const DEFAULT_TTL_MS = 24 * 60 * 60 * 1000;
@@ -22,6 +38,15 @@ interface Receipt<T> {
   /** Settles with the first call's outcome; concurrent retries share it. */
   outcome: Promise<T>;
   settled: boolean;
+  controller: AbortController;
+  activeWaiters: number;
+}
+
+function createAbortError(reason?: unknown): unknown {
+  if (reason !== undefined) return reason;
+  const err = new Error('The operation was aborted.');
+  err.name = 'AbortError';
+  return err;
 }
 
 function canonicalJson(value: unknown): string {
@@ -67,8 +92,13 @@ export class RequestReceipts<T> {
   async run(
     key: { action: string; caller: string; requestId: string },
     payload: Record<string, unknown>,
-    execute: () => Promise<T>,
+    execute: (signal: AbortSignal) => Promise<T>,
+    options?: { signal?: AbortSignal; shouldCache?: (value: T) => boolean },
   ): Promise<{ value: T; replayed: boolean }> {
+    const callerSignal = options?.signal;
+    if (callerSignal?.aborted) {
+      throw createAbortError(callerSignal.reason);
+    }
     this.prune();
     const id = `${key.action}\u0000${key.caller}\u0000${key.requestId}`;
     const payloadHash = requestPayloadHash(payload);
@@ -77,18 +107,82 @@ export class RequestReceipts<T> {
       if (existing.payloadHash !== payloadHash) {
         throw new OrchestrationError('request_mismatch', `requestId ${key.requestId} was already used for a different ${key.action} request.`);
       }
-      return { value: await existing.outcome, replayed: true };
+      const value = await this.awaitOutcome(id, existing, callerSignal);
+      return { value, replayed: true };
     }
-    const receipt: Receipt<T> = { payloadHash, createdAt: this.clock(), outcome: execute(), settled: false };
+    const controller = new AbortController();
+    let receipt!: Receipt<T>;
+    const outcome = Promise.resolve()
+      .then(() => execute(controller.signal))
+      .then(
+        (value) => {
+          if (options?.shouldCache && !options.shouldCache(value)) {
+            if (this.receipts.get(id) === receipt) this.receipts.delete(id);
+          } else {
+            receipt.settled = true;
+          }
+          return value;
+        },
+        (error) => {
+          if (this.receipts.get(id) === receipt) this.receipts.delete(id);
+          throw error;
+        },
+      );
+    receipt = {
+      payloadHash,
+      createdAt: this.clock(),
+      outcome,
+      settled: false,
+      controller,
+      activeWaiters: 0,
+    };
     this.receipts.set(id, receipt);
-    try {
-      const value = await receipt.outcome;
-      receipt.settled = true;
-      return { value, replayed: false };
-    } catch (error) {
-      if (this.receipts.get(id) === receipt) this.receipts.delete(id);
-      throw error;
+    const value = await this.awaitOutcome(id, receipt, callerSignal);
+    return { value, replayed: false };
+  }
+
+  private awaitOutcome(id: string, receipt: Receipt<T>, callerSignal?: AbortSignal): Promise<T> {
+    if (receipt.settled || !callerSignal) {
+      if (receipt.settled) return receipt.outcome;
+      receipt.activeWaiters += 1;
+      return receipt.outcome.finally(() => {
+        receipt.activeWaiters = Math.max(0, receipt.activeWaiters - 1);
+      });
     }
+    if (callerSignal.aborted) {
+      return Promise.reject(createAbortError(callerSignal.reason));
+    }
+    receipt.activeWaiters += 1;
+    return new Promise<T>((resolve, reject) => {
+      let finished = false;
+      const onAbort = () => {
+        if (finished) return;
+        finished = true;
+        receipt.activeWaiters = Math.max(0, receipt.activeWaiters - 1);
+        if (!receipt.settled && receipt.activeWaiters === 0 && !receipt.controller.signal.aborted) {
+          if (this.receipts.get(id) === receipt) this.receipts.delete(id);
+          receipt.controller.abort(callerSignal.reason);
+        }
+        reject(createAbortError(callerSignal.reason));
+      };
+      callerSignal.addEventListener('abort', onAbort, { once: true });
+      receipt.outcome.then(
+        (value) => {
+          if (finished) return;
+          finished = true;
+          callerSignal.removeEventListener('abort', onAbort);
+          receipt.activeWaiters = Math.max(0, receipt.activeWaiters - 1);
+          resolve(value);
+        },
+        (error) => {
+          if (finished) return;
+          finished = true;
+          callerSignal.removeEventListener('abort', onAbort);
+          receipt.activeWaiters = Math.max(0, receipt.activeWaiters - 1);
+          reject(error);
+        },
+      );
+    });
   }
 
   get size(): number {

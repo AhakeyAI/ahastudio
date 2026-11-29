@@ -117,7 +117,15 @@ export function buildRunOverview(input: {
   const { snapshot, runId } = input;
   const run = snapshot.runs.find((r) => r.id === runId);
   if (!run) return null;
-  const dispatches = snapshot.dispatches.filter((d) => d.runId === runId);
+  const followUpTaskIds = new Set(
+    snapshot.tasks.filter((t) => t.runId === runId && t.taskTitle?.startsWith('Follow-up: ')).map((t) => t.id),
+  );
+  const isRevertedUnacceptedFollowUp = (d: OrchestrationDispatchRecord) =>
+    d.codexDeliveryFailure === 'not_accepted' &&
+    Boolean(d.releasedAt) &&
+    !d.followUpOfDispatchId &&
+    followUpTaskIds.has(d.taskId);
+  const dispatches = snapshot.dispatches.filter((d) => d.runId === runId && !isRevertedUnacceptedFollowUp(d));
   const roleByDispatch = new Map(dispatches.map((d) => [d.id, input.roleOf(d) || d.id]));
   const lastSeqByRole = new Map<string, number>();
   const lastSeqByHandle = new Map<string, number>();
@@ -182,6 +190,7 @@ export function buildRunOverview(input: {
     .filter((task) => task.runId === runId)
     .flatMap((task): RunOverviewThread[] => {
       const own = dispatches.filter((d) => d.taskId === task.id);
+      if (own.length === 0 && followUpTaskIds.has(task.id)) return [];
       if (own.length && own.every(isReviewer)) return [];
       const ids = new Set(own.map((d) => d.id));
       const heads = lineageHeads(own.filter((d) => !isReviewer(d)));

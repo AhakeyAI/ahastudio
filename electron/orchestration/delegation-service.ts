@@ -6,10 +6,10 @@ import {
   headlessWorkerControlsError,
   isHeadlessWorkerDriver,
 } from './headless-workers.js';
-import { OrchestrationBoardService } from './board-service.js';
-import { OrchestrationIntegrationService } from './integration-service.js';
+import type { OrchestrationBoardService } from './board-service.js';
+import type { OrchestrationIntegrationService } from './integration-service.js';
 import { ACTIVE_DISPATCH_STATUSES } from './orchestration-lifecycle-graph.js';
-import { OrchestrationStore } from './orchestration-store.js';
+import type { OrchestrationStore } from './orchestration-store.js';
 import {
   OrchestrationError,
   type OrchestrationConfirmMode,
