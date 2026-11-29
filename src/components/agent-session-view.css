@@ -1109,6 +1109,46 @@ html.handheld .agent-session-view > .aha-crew-overlay { top: 52px; }
 .asv-effort-meta { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; padding: 0 8px 2px; color: var(--asv-ink-strong); font-size: 12.5px; }
 .asv-effort-value { color: var(--asv-ink-2); }
 
+.asv-context-pop { width: 204px; border-radius: 12px; padding: 6px; }
+.asv-context-list { display: flex; flex-direction: column; gap: 1px; }
+.agent-session-view .asv-context-row {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  height: 34px;
+  min-height: 34px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  color: var(--asv-ink);
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+.agent-session-view .asv-context-row:hover,
+.agent-session-view .asv-context-row:focus-visible {
+  background: var(--asv-hover);
+  color: var(--asv-ink-strong);
+  outline: none;
+}
+.agent-session-view .asv-context-row > svg { flex: none; color: var(--asv-ink-2); }
+.agent-session-view .asv-context-row:hover > svg { color: var(--asv-ink-strong); }
+.agent-session-view .asv-context-row > span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.asv-context-key {
+  flex: none;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--asv-tint);
+  color: var(--asv-ink-2);
+  font-family: var(--asv-mono);
+  font-size: 11px;
+  line-height: 1.3;
+}
+
 .asv-catalog-pop { width: 380px; }
 .asv-catalog-head { display: flex; align-items: center; gap: 6px; padding: 2px 2px 0; }
 .asv-tabs { display: flex; flex: 1; gap: 2px; }

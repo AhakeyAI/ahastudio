@@ -2,6 +2,7 @@ const { contextBridge, ipcRenderer } = require('electron');
 
 const api = {
   pickCwd: () => ipcRenderer.invoke('dialog:pick-cwd'),
+  pickFolder: (defaultPath) => ipcRenderer.invoke('dialog:pick-folder', { defaultPath }),
   listDir: (path, showHidden) => ipcRenderer.invoke('dialog:list-dir', { path, showHidden }),
   confirmCwd: (path) => ipcRenderer.invoke('dialog:confirm-cwd', { path }),
 

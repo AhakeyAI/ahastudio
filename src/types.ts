@@ -328,6 +328,7 @@ export interface AgentSessionsApi {
 
 export interface VibeMeetApi {
   pickCwd: () => Promise<string | null>;
+  pickFolder?: (defaultPath?: string) => Promise<string | null>;
   listDir: (path: string | null, showHidden?: boolean) => Promise<ListDirResult>;
   confirmCwd: (path: string) => Promise<string | null>;
 
