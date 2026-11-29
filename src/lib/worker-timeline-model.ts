@@ -1,5 +1,8 @@
 // Pure helpers for the Agent session timeline: patch merging, step grouping, and formatting.
 import type {
+  AgentSessionInfo,
+  OrchestrationDispatchRecord,
+  OrchestrationDispatchStage,
   WorkerTimelineFileChange,
   WorkerTimelineItem,
   WorkerTimelinePatch,
@@ -302,4 +305,69 @@ export function splitDiffByFile(diff: string): Array<{ path: string; diff: strin
 /** Whether the scroll position counts as "at the bottom" for stick-to-bottom behavior. */
 export function isNearBottom(el: { scrollTop: number; scrollHeight: number; clientHeight: number }, threshold = 48): boolean {
   return el.scrollHeight - el.scrollTop - el.clientHeight <= threshold;
+}
+
+export const SESSION_DISPATCH_STAGE_LABELS: Record<OrchestrationDispatchStage, string> = {
+  starting: '启动中',
+  working: '工作中',
+  waiting_permission: '等待授权',
+  waiting_input: '等待输入',
+  needs_reconciliation: '接单结果需核对',
+  awaiting_review: '待确认',
+  done: '已完成',
+  failed: '失败',
+  released: '已释放',
+  stopped: '已停止',
+};
+
+export const STANDALONE_SESSION_STATUS_LABELS: Record<AgentSessionInfo['status'], string> = {
+  starting: '启动中',
+  idle: '就绪',
+  running: '工作中',
+  suspended: '待恢复',
+  closed: '已结束',
+  failed: '失败',
+};
+
+/** Derives the header stage pill tone and Chinese label, surfacing dormant & resident Worker standby states. */
+export function deriveSessionStageBadge(opts: {
+  direct: boolean;
+  infoStatus?: AgentSessionInfo['status'];
+  dispatch?: Pick<OrchestrationDispatchRecord, 'stage' | 'headlessLive' | 'residentAfterIntegration'> | null;
+  hasOpenApproval: boolean;
+  hasOpenQuestion: boolean;
+  hasTimeline: boolean;
+  alive: boolean;
+}): { stageTone?: OrchestrationDispatchStage | 'dormant'; stageLabel: string } {
+  if (opts.direct) {
+    return {
+      stageTone: undefined,
+      stageLabel: opts.infoStatus ? STANDALONE_SESSION_STATUS_LABELS[opts.infoStatus] : '已结束',
+    };
+  }
+  const isDormant = Boolean(opts.dispatch?.headlessLive?.dormant);
+  const stage = opts.hasOpenApproval
+    ? 'waiting_permission'
+    : opts.hasOpenQuestion
+      ? 'waiting_input'
+      : opts.dispatch?.stage;
+  if (isDormant && (!stage || stage === 'done')) {
+    return {
+      stageTone: 'dormant',
+      stageLabel: opts.dispatch?.residentAfterIntegration ? '常驻休眠' : '休眠中',
+    };
+  }
+  if (stage === 'done' && opts.dispatch?.residentAfterIntegration) {
+    return { stageTone: 'done', stageLabel: '常驻待命' };
+  }
+  return {
+    stageTone: stage,
+    stageLabel: stage
+      ? SESSION_DISPATCH_STAGE_LABELS[stage] ?? stage
+      : opts.hasTimeline
+        ? opts.alive
+          ? '运行中'
+          : '已结束'
+        : '',
+  };
 }

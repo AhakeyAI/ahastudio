@@ -906,7 +906,7 @@ export interface OrchestrationDispatchRecord {
    */
   headlessLive?: { alive: boolean; busy: boolean; dormant?: boolean };
   /** Integrated Worker kept alive for its next wave until retired or the run is finalized. */
-  residentAfterIntegration?: { targetBranch: string; integratedBranchOid: string | null; integratedSnapshotOid: string } | null;
+  residentAfterIntegration?: { targetBranch: string; integratedBranchOid?: string | null; integratedSnapshotOid?: string | null } | null;
   codexTurn?: {
     turnId: string;
     stopReason: string;
@@ -950,6 +950,7 @@ export interface OrchestrationDispatchRecord {
   reconciliationDiff?: string | null;
   taskKind?: OrchestrationTaskKind;
   integratedTargetBranch?: string | null;
+  authorCliIds?: string[];
   ownsPane?: boolean;
   cliId?: string | null;
   model?: string | null;
@@ -1281,7 +1282,11 @@ export interface OrchestrationSnapshot {
   cleanupAttention?: OrchestrationCleanupAttention[];
 }
 
-export type OrchestrationCleanupKind = 'worker.release' | 'review_worktree.cleanup' | 'run_branch.cleanup';
+export type OrchestrationCleanupKind =
+  | 'worker.release'
+  | 'worker.stop_worktree'
+  | 'review_worktree.cleanup'
+  | 'run_branch.cleanup';
 
 /** A Git cleanup that stopped for a person, or keeps failing (`pending` after six attempts). */
 export interface OrchestrationCleanupAttention {
@@ -1809,7 +1814,7 @@ export interface OrchestrationApi {
   >;
   /** Desktop user only: releases a resident Worker kept after integration. */
   workerRetire?: (opts: { dispatchId: string }) => Promise<
-    OrchestrationResult<{ dispatch: OrchestrationDispatchRecord; closedPane: boolean; removedWorktree: boolean }>
+    OrchestrationResult<{ dispatch: OrchestrationDispatchRecord; closedPane: boolean; removedWorktree: boolean; removedBranch?: boolean }>
   >;
   runOverview?: (opts: { runId: string }) => Promise<OrchestrationResult<{ overview: OrchestrationRunOverview | null }>>;
   boardAsset?: (opts: { runId: string; assetId: string }) => Promise<OrchestrationResult<{ asset: OrchestrationBoardAsset }>>;
@@ -2091,6 +2096,7 @@ export interface OrchestrationApi {
     commitMessage?: string;
     releaseAfter?: boolean;
     deleteBranch?: boolean;
+    keepResident?: boolean;
     force?: boolean;
   }) => Promise<
     OrchestrationResult<{
@@ -2099,6 +2105,8 @@ export interface OrchestrationApi {
       clean: boolean;
       targetBranch: string | null;
       usedRunIntegrationBranch: boolean;
+      released?: boolean;
+      resident?: boolean;
       changedFiles: string[];
       conflictFiles: string[];
       message: string;

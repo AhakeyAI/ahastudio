@@ -4,6 +4,7 @@
 const fs = require('node:fs');
 const http = require('node:http');
 const https = require('node:https');
+const { randomUUID } = require('node:crypto');
 
 const SERVER_INFO = {
   name: 'aha-orchestration',
@@ -957,6 +958,7 @@ async function handleToolCall(name, rawArgs, activeRequests) {
     );
   }
   const args = rawArgs && typeof rawArgs === 'object' ? rawArgs : {};
+  const resolveRequestId = () => nonEmptyStr(args.requestId ?? args.request_id) || randomUUID();
 
   const callAction = async (action, payload) => {
     const res = await postOrchestrationAction(action, payload, activeRequests);
@@ -1026,6 +1028,7 @@ async function handleToolCall(name, rawArgs, activeRequests) {
           : {}),
         ...(planSummary ? { planSummary } : {}),
         callerCwd: process.cwd(),
+        requestId: resolveRequestId(),
       };
       const res = await callAction('delegate-task', payload);
       if (!res.ok) return toolText(res.errorText, true);
@@ -1113,19 +1116,22 @@ async function handleToolCall(name, rawArgs, activeRequests) {
         role: typeof args.role === 'string' ? args.role : '',
         message: typeof args.message === 'string' ? args.message : '',
         ...(subject ? { subject } : {}),
+        requestId: resolveRequestId(),
       });
       if (!res.ok) return toolText(res.errorText, true);
       return toolText(formatMessageWorkerText(res.result));
     }
     case 'manage_worker': {
       const reason = nonEmptyStr(args.reason);
+      const manageAction = typeof args.action === 'string' ? args.action : '';
       const res = await callAction('role-manage', {
         role: typeof args.role === 'string' ? args.role : '',
-        action: typeof args.action === 'string' ? args.action : '',
+        action: manageAction,
         ...(reason ? { reason } : {}),
         ...(nonEmptyStr(args.agent) ? { agent: nonEmptyStr(args.agent) } : {}),
         ...(typeof args.force === 'boolean' ? { force: args.force } : {}),
         ...(typeof args.screen === 'boolean' ? { screen: args.screen } : {}),
+        ...(manageAction !== 'read' ? { requestId: resolveRequestId() } : {}),
       });
       if (!res.ok) return toolText(res.errorText, true);
       return toolText(formatManageWorkerText(res.result));
@@ -1186,6 +1192,7 @@ async function handleToolCall(name, rawArgs, activeRequests) {
         ...(typeof args.deleteBranch === 'boolean' ? { deleteBranch: args.deleteBranch } : {}),
         ...(typeof args.force === 'boolean' ? { force: args.force } : {}),
         ...(typeof (args.keepResident ?? args.keep_resident) === 'boolean' ? { keepResident: args.keepResident ?? args.keep_resident } : {}),
+        ...(mode !== 'check' ? { requestId: resolveRequestId() } : {}),
       });
       if (!res.ok) return toolText(res.errorText, true);
       const r = res.result || {};
@@ -1265,6 +1272,7 @@ async function handleToolCall(name, rawArgs, activeRequests) {
         ...(commitMessage ? { commitMessage } : {}),
         ...(typeof args.deleteBranch === 'boolean' ? { deleteBranch: args.deleteBranch } : {}),
         ...(typeof args.keepWorktree === 'boolean' ? { keepWorktree: args.keepWorktree } : {}),
+        ...(mode !== 'check' ? { requestId: resolveRequestId() } : {}),
       });
       if (!res.ok) return toolText(res.errorText, true);
       const r = res.result || {};

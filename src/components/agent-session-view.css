@@ -113,6 +113,8 @@
 .asv-stage.is-waiting_permission, .asv-stage.is-waiting_input, .asv-stage.is-awaiting_review { color: var(--asv-warn); }
 .asv-stage.is-waiting_permission .asv-stage-dot, .asv-stage.is-waiting_input .asv-stage-dot, .asv-stage.is-awaiting_review .asv-stage-dot { opacity: 1; }
 .asv-stage.is-done { color: var(--asv-ok); }
+.asv-stage.is-dormant { color: var(--asv-ink-2); }
+.asv-stage.is-dormant .asv-stage-dot { opacity: 0.85; }
 .asv-stage.is-failed { color: var(--asv-bad); }
 @keyframes asv-pulse { 50% { opacity: 0.35; } }
 

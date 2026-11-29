@@ -369,11 +369,28 @@ function resolveBaseUrl(namespace = 'orchestration') {
 }
 
 // Write actions the server runs once per requestId; keep in sync with IDEMPOTENT_ORCHESTRATION_ACTIONS.
-const IDEMPOTENT_ACTIONS = new Set(['worker-start', 'worker-integrate', 'run-finalize', 'worker-release', 'approve', 'deny']);
+const IDEMPOTENT_ACTIONS = new Set([
+  'worker-start',
+  'worker-integrate',
+  'run-finalize',
+  'worker-release',
+  'approve',
+  'deny',
+  'delegate-task',
+  'role-message',
+  'role-manage',
+]);
 
 /** Gives an idempotent write a requestId: the one from --retry-request, or a fresh one. */
 function withRequestId(namespace, action, payload, flags) {
-  if (namespace !== 'orchestration' || !IDEMPOTENT_ACTIONS.has(action)) return { payload, requestId: null };
+  if (
+    namespace !== 'orchestration' ||
+    !IDEMPOTENT_ACTIONS.has(action) ||
+    (action === 'role-manage' && payload && payload.action === 'read') ||
+    ((action === 'worker-integrate' || action === 'run-finalize') && payload && payload.mode === 'check')
+  ) {
+    return { payload, requestId: null };
+  }
   const retry = flags.retryRequest;
   if (retry === true || retry === false) throw new Error('--retry-request needs the requestId printed by the interrupted command');
   const requestId = retry !== undefined ? String(retry) : randomUUID();

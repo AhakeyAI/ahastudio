@@ -683,7 +683,7 @@ test('live controls: a Worker between turns switches tier and network; busy, uns
   app.holdTurns = false;
   release();
   await until(() => app.service.getWorkerTimeline({ dispatchId: grokDispatch.id }).turns[0]?.status !== 'running');
-  await delay(50);
+  await until(() => controlsFor(grokDispatch.id).live?.busy === false);
   assert.deepEqual(controlsFor(grokDispatch.id).live, { alive: true, busy: false, dormant: false });
   assert.equal(controlsFor(grokDispatch.id).controls.changeable, true, 'the Crew panel unlocks controls between turns');
 

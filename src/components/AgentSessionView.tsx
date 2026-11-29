@@ -17,6 +17,7 @@ import { terminalSessionStore } from '../lib/terminal-session-store';
 import {
   activeTimelineTurn,
   currentThreadHasTurns,
+  deriveSessionStageBadge,
   pendingApprovals,
   totalTokenUsage,
 } from '../lib/worker-timeline-model';
@@ -27,7 +28,6 @@ import type {
   AgentTurnAttachment,
   CodexModelOption,
   OrchestrationDispatchRecord,
-  OrchestrationDispatchStage,
 } from '../types';
 import { RunAttention } from './RunAttention';
 import type { FeedbackBannerState } from './agent-session/ComposerBanners';
@@ -47,30 +47,8 @@ import { TerminalProfileIcon } from './TerminalProfileIcon';
 import { CodexRuntimePanel } from './CodexRuntimePanel';
 import './agent-session-view.css';
 
-const STAGE_LABELS: Record<OrchestrationDispatchStage, string> = {
-  starting: '启动中',
-  working: '工作中',
-  waiting_permission: '等待授权',
-  waiting_input: '等待输入',
-  needs_reconciliation: '接单结果需核对',
-  awaiting_review: '待确认',
-  done: '已完成',
-  failed: '失败',
-  released: '已释放',
-  stopped: '已停止',
-};
-
 /** Space kept between the last timeline row and the floating composer. */
 const DOCK_GAP = 16;
-
-const SESSION_STATUS_LABELS: Record<AgentSessionInfo['status'], string> = {
-  starting: '启动中',
-  idle: '就绪',
-  running: '工作中',
-  suspended: '待恢复',
-  closed: '已结束',
-  failed: '失败',
-};
 
 function latestDispatchFor(dispatches: OrchestrationDispatchRecord[], workerId?: string, dispatchId?: string) {
   const mine = dispatches.filter((d) => (workerId && d.assigneeHandle === workerId) || d.id === dispatchId);
@@ -561,9 +539,15 @@ export function AgentSessionView({ win, onNotify }: { win: StageWindow; onNotify
   const stage = approvals.length > 0
     ? 'waiting_permission'
     : questions.length > 0 || nativeQuestions.length > 0 ? 'waiting_input' : dispatch?.stage;
-  const stageLabel = direct
-    ? (info ? SESSION_STATUS_LABELS[info.status] : '已结束')
-    : stage ? STAGE_LABELS[stage] ?? stage : timeline ? (alive ? '运行中' : '已结束') : '';
+  const { stageTone, stageLabel } = deriveSessionStageBadge({
+    direct,
+    infoStatus: info?.status,
+    dispatch,
+    hasOpenApproval: approvals.length > 0,
+    hasOpenQuestion: questions.length > 0 || nativeQuestions.length > 0,
+    hasTimeline: Boolean(timeline),
+    alive,
+  });
   const emptyText = !direct ? '这个 Worker 还没有可回放的过程记录。'
     : !info ? '这个会话已经结束。'
       : info.status === 'failed' && !resumable ? `会话无法启动：${info.error ?? '未知错误'}`
@@ -587,7 +571,7 @@ export function AgentSessionView({ win, onNotify }: { win: StageWindow; onNotify
           )}
           <span className="asv-spacer" />
           {stageLabel && (
-            <span className={`asv-stage${stage ? ` is-${stage}` : info?.status === 'running' ? ' is-working' : info?.status === 'failed' ? ' is-failed' : ''}`}>
+            <span className={`asv-stage${stageTone ? ` is-${stageTone}` : info?.status === 'running' ? ' is-working' : info?.status === 'failed' ? ' is-failed' : ''}`}>
               <i className="asv-stage-dot" aria-hidden="true" />
               {stageLabel}
             </span>

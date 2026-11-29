@@ -21,6 +21,7 @@ import type {
 export const UI_HANDLE = 'coordinator';
 
 export const EMPTY_SNAPSHOT: OrchestrationSnapshot = {
+  cleanupAttention: [],
   runs: [],
   tasks: [],
   dispatches: [],
@@ -423,6 +424,18 @@ export function mergeRunSnapshot(
     a.createdAt.localeCompare(b.createdAt);
 
   return {
+    ...(incoming.cleanupAttention !== undefined || prev.cleanupAttention !== undefined
+      ? {
+          cleanupAttention: mergeScopedRecords(
+            prev.cleanupAttention ?? [],
+            incoming.cleanupAttention ?? [],
+            runId,
+            validRunIds,
+            (item) => item.id,
+            (a, b) => a.updatedAt - b.updatedAt,
+          ),
+        }
+      : {}),
     runs: incoming.runs,
     tasks: mergeScopedRecords(prev.tasks, incoming.tasks, runId, validRunIds, (t) => t.id, byCreatedAt),
     dispatches: mergeScopedRecords(prev.dispatches, incoming.dispatches, runId, validRunIds, (d) => d.id, byCreatedAt),

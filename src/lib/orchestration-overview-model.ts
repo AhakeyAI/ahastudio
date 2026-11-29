@@ -15,6 +15,7 @@ export const LIFECYCLE_LABELS: Record<RunOverviewLifecycle, string> = {
 
 export const CLEANUP_KIND_LABELS: Record<OrchestrationCleanupKind, string> = {
   'worker.release': 'Worker 工作树',
+  'worker.stop_worktree': '停止时工作树',
   'review_worktree.cleanup': '评审工作树',
   'run_branch.cleanup': 'Run 集成分支',
 };
