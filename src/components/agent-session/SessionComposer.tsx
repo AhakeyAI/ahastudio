@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type Ref } from 'react';
 import {
-  ArrowUp, FileText, GitBranch, Globe, Loader2, Lock, MessageCircleQuestion, Paperclip, ShieldAlert, Square, X,
+  ArrowUp, FileText, GitBranch, Globe, Loader2, Lock, MessageCircleQuestion, ShieldAlert, Square, X,
 } from 'lucide-react';
 import { composerDrafts, type ComposerDraftAttachment } from '../../lib/composer-drafts';
 import { prepareImageForAttachment } from '../../lib/image-compression';
@@ -41,6 +41,7 @@ import {
 } from './ComposerBanners';
 import { ComposerCatalogPanel } from './ComposerCatalogPanel';
 import { ComposerCommandMenu, type ComposerSuggestion } from './ComposerCommandMenu';
+import { ComposerContextMenu } from './ComposerContextMenu';
 import { ComposerModelPicker } from './ComposerModelPicker';
 import { ComposerPolicyPicker } from './ComposerPolicyPicker';
 import { SessionQueue } from './SessionQueue';
@@ -339,6 +340,8 @@ export interface ComposerQueue {
 
 export interface ComposerToolbar {
   sessionId: string;
+  /** Session working directory used as the folder picker default and relative-path base. */
+  cwd?: string;
   /** The session's driver; models come from its catalog, and only its capabilities show controls. */
   provider?: AgentDriverId;
   /** Live session status so drivers whose models load after process startup refresh automatically. */
@@ -367,6 +370,20 @@ const readBase64 = (file: Blob) => new Promise<string>((resolve, reject) => {
   reader.readAsDataURL(file);
 });
 const formatSize = (bytes: number) => (bytes >= 1024 * 1024 ? `${(bytes / 1024 / 1024).toFixed(1)}MB` : `${Math.ceil(bytes / 1024)}KB`);
+
+function formatFolderReference(folderPath: string, cwd?: string): string {
+  const cleanTarget = folderPath.replace(/[\\/]+$/u, '');
+  if (!cwd) return cleanTarget;
+  const cleanCwd = cwd.replace(/[\\/]+$/u, '');
+  const normTarget = cleanTarget.replace(/\\/gu, '/');
+  const normCwd = cleanCwd.replace(/\\/gu, '/');
+  const isWindows = /^[a-z]:\//iu.test(normCwd);
+  const cmpTarget = isWindows ? normTarget.toLowerCase() : normTarget;
+  const cmpCwd = isWindows ? normCwd.toLowerCase() : normCwd;
+  if (cmpTarget === cmpCwd) return '.';
+  if (cmpTarget.startsWith(`${cmpCwd}/`)) return normTarget.slice(normCwd.length + 1);
+  return cleanTarget;
+}
 
 /** The driver's models and (Codex only) the session's skills, loaded once the composer can use them. */
 function useComposerCatalog(
@@ -429,6 +446,7 @@ export function SessionComposer(props: SessionComposerProps) {
   const [modelPickerOpen, setModelPickerOpen] = useState(false);
   const [dragging, setDragging] = useState(false);
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  const imageInputRef = useRef<HTMLInputElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const searchSeq = useRef(0);
   const capabilities = toolbar?.capabilities ?? CODEX_CAPABILITIES;
@@ -723,6 +741,49 @@ export function SessionComposer(props: SessionComposerProps) {
     setDraft(before + token + draft.slice(caret));
     catalog.loadSkills();
     requestAnimationFrame(() => el?.focus());
+  };
+
+  const insertContextTrigger = (sigil: '@' | '$' | '/') => {
+    const el = inputRef.current;
+    const caret = el?.selectionStart ?? draft.length;
+    const before = draft.slice(0, caret);
+    const after = draft.slice(caret);
+    const needsSpace = sigil === '/' ? before.trim().length > 0 && !/\s$/u.test(before) : Boolean(before && !/\s$/u.test(before));
+    const inserted = `${needsSpace ? ' ' : ''}${sigil}`;
+    const nextText = `${before}${inserted}${after}`;
+    const nextCaret = before.length + inserted.length;
+    setDraft(nextText);
+    handleEditTrigger(nextText, nextCaret);
+    requestAnimationFrame(() => {
+      const target = inputRef.current;
+      if (!target) return;
+      target.focus();
+      target.setSelectionRange(nextCaret, nextCaret);
+    });
+  };
+
+  const pickContextFolder = async () => {
+    const pickFolder = typeof window !== 'undefined' ? window.vibeMeet?.pickFolder : undefined;
+    if (!pickFolder) return;
+    const picked = await pickFolder(toolbar?.cwd);
+    if (!picked) return;
+    const refText = fileMention(formatFolderReference(picked, toolbar?.cwd));
+    const el = inputRef.current;
+    const caret = el?.selectionStart ?? draft.length;
+    const before = draft.slice(0, caret);
+    const after = draft.slice(caret);
+    const prefix = before && !/\s$/u.test(before) ? ' ' : '';
+    const suffix = after.startsWith(' ') ? '' : ' ';
+    const nextText = `${before}${prefix}${refText}${suffix}${after}`;
+    const nextCaret = before.length + prefix.length + refText.length + suffix.length;
+    setDraft(nextText);
+    resetTrigger(null);
+    requestAnimationFrame(() => {
+      const target = inputRef.current;
+      if (!target) return;
+      target.focus();
+      target.setSelectionRange(nextCaret, nextCaret);
+    });
   };
 
   /**
@@ -1087,15 +1148,27 @@ export function SessionComposer(props: SessionComposerProps) {
           <div className="asv-composer-bar">
             {toolbar ? (
               <div className="asv-composer-tools">
-                <button
-                  type="button"
-                  className="asv-tool-btn is-icon"
-                  aria-label="添加附件"
-                  title={imagesAllowed ? '添加图片或文件（也可以粘贴或拖入）' : '添加文件（当前模型不支持图片，图片会作为文件附加）'}
-                  onClick={() => fileInputRef.current?.click()}
-                >
-                  <Paperclip size={14} />
-                </button>
+                <ComposerContextMenu
+                  imagesAllowed={imagesAllowed}
+                  canPickFolder={typeof window !== 'undefined' && Boolean(window.vibeMeet?.pickFolder)}
+                  canSkills={capabilities.skills}
+                  canSlash={Boolean(slash)}
+                  onPickImages={() => imageInputRef.current?.click()}
+                  onPickFiles={() => fileInputRef.current?.click()}
+                  onPickFolder={() => void pickContextFolder()}
+                  onInsertTrigger={insertContextTrigger}
+                />
+                <input
+                  ref={imageInputRef}
+                  type="file"
+                  accept="image/png,image/jpeg,image/gif,image/webp"
+                  multiple
+                  hidden
+                  onChange={(event) => {
+                    void addFiles([...(event.target.files ?? [])]);
+                    event.target.value = '';
+                  }}
+                />
                 <input
                   ref={fileInputRef}
                   type="file"

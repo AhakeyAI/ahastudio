@@ -1047,8 +1047,15 @@ export function LocalTerminalWorkspace({
                         <span>{win.title}</span>
                         {(() => {
                           if (isSession) {
-                            const live = sessionDispatch?.status === 'pending' || sessionDispatch?.status === 'dispatched';
-                            return <small className={live ? 'is-agent' : undefined}>{live ? '无头会话 · 运行中' : '无头会话'}</small>;
+                            const directSession = win.workerId
+                              ? agentSessions.find((item) => item.id === win.workerId)
+                              : undefined;
+                            const live = directSession
+                              ? directSession.status === 'running' || directSession.status === 'starting'
+                              : sessionDispatch?.status === 'pending' || sessionDispatch?.status === 'dispatched';
+                            if (live) return <small className="is-agent">运行中</small>;
+                            if (directSession?.status === 'failed') return <small>错误</small>;
+                            return null;
                           }
                           const agentStatus = windowAgentStatus(win);
                           if (isAgentStatusVisible(agentStatus) && state.phase === 'running' && !state.error) {

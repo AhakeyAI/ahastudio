@@ -726,6 +726,7 @@ export function AgentSessionView({ win, onNotify }: { win: StageWindow; onNotify
             {...(direct && sessionId && info && info.status !== 'closed' ? {
               toolbar: {
                 sessionId,
+                ...(cwd ? { cwd } : {}),
                 provider: info.provider,
                 sessionStatus: info.status,
                 capabilities: caps,
