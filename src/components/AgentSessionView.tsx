@@ -44,7 +44,6 @@ import {
   useSessionReplyReveals,
 } from './agent-session/session-disclosure-store';
 import { TerminalProfileIcon } from './TerminalProfileIcon';
-import { CodexRuntimePanel } from './CodexRuntimePanel';
 import './agent-session-view.css';
 
 /** Space kept between the last timeline row and the floating composer. */
@@ -558,7 +557,6 @@ export function AgentSessionView({ win, onNotify }: { win: StageWindow; onNotify
       <SessionDisclosureContext.Provider value={disclosures}>
         <SessionReplyRevealsContext.Provider value={replyReveals}>
       <div className="agent-session-view" data-running={running || undefined}>
-        {direct && info?.provider === 'codex' && <CodexRuntimePanel sessionId={sessionId} running={running || info.status === 'starting' || Boolean(handoff)} />}
         <header className="asv-header">
           <TerminalProfileIcon id={timeline?.cliId ?? win.localCliId ?? 'codex'} size={16} />
           <SessionTitle title={title} {...(direct && info && info.status !== 'closed' ? { onRename: rename } : {})} />

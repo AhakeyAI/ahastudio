@@ -13,7 +13,7 @@ import { codexThreadTimeline } from '../orchestration/codex-thread-history.js';
 import { WorkerTimelinePatchCoalescer } from '../orchestration/worker-timeline.js';
 import type { IpcContext } from './context.js';
 import { handleSecure, mainWindowSenderPolicy } from './validators.js';
-import { settingsWindowSenderId } from './settings-window.js';
+import { getSettingsWindow, settingsWindowSenderId } from './settings-window.js';
 
 const id = z.string().regex(AGENT_SESSION_ID);
 const policy = z.enum(['read-only', 'workspace-write', 'full-auto']);
@@ -184,7 +184,7 @@ export function registerAgentSessionsIpc(
     },
   });
 
-  secure('list', z.object({}).strict(), () => ({ sessions: manager.list() }));
+  secure('list', z.object({}).strict(), () => ({ sessions: manager.list() }), true);
   secure('drivers', z.object({}).strict(), () => ({ drivers: options.drivers?.list() ?? [] }));
   let inspecting = false;
   secure('runtime', z.object({ id: id.optional(), probe: z.boolean().optional() }).strict(), async (input) => {
@@ -204,7 +204,7 @@ export function registerAgentSessionsIpc(
     const result = await manager.reloadTools(input.id);
     if (!result.ok) throw new Error(result.error);
     return {};
-  });
+  }, true);
   secure('create', createSchema, async (input) => {
     const cwd = input.cwd ?? ctx.getCurrentCwd();
     if (!cwd || !isAbsolute(cwd) || !existsSync(cwd) || !statSync(cwd).isDirectory()) {
@@ -381,7 +381,11 @@ export function registerAgentSessionsIpc(
   const offTimeline = manager.onTimelineChange((change) => {
     if (ctx.liveWindow()) patches.push(change);
   });
-  const offSessions = manager.onSessionsChanged((sessions) => send('agent-sessions:changed', sessions));
+  const offSessions = manager.onSessionsChanged((sessions) => {
+    send('agent-sessions:changed', sessions);
+    const settingsWin = getSettingsWindow();
+    if (settingsWin) settingsWin.webContents.send('agent-sessions:changed', sessions);
+  });
 
   return {
     dispose: () => {

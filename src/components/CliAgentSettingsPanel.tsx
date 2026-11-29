@@ -169,7 +169,6 @@ export function CliAgentSettingsPanel() {
 
   return (
     <div className="settings-panel">
-      <CodexRuntimePanel />
       <div className="settings-panel-heading settings-heading-with-action">
         <div>
           <h2>CLI 与 Agent</h2>
@@ -395,6 +394,10 @@ export function CliAgentSettingsPanel() {
 
       <section className="settings-card settings-hooks-card">
         <AgentHooksPanel />
+      </section>
+
+      <section className="settings-card">
+        <CodexRuntimePanel refreshToken={refreshToken} />
       </section>
     </div>
   );
