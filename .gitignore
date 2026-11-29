@@ -35,4 +35,5 @@ public/voice-id/
 dsh-superagent-prototype/
 .aha-worktrees/
 *.aha-worktrees/
+.codex-pilot-test-*/
 NVIDIA Corporation/

@@ -424,6 +424,12 @@ export class OrchestrationStore implements OrchestrationUnitOfWork {
     return this.lifecycle.activateResumeClaim(claimId, pid);
   }
 
+  assertNoConflictingResumeClaim(
+    ...args: Parameters<OrchestrationLifecycleStore['assertNoConflictingResumeClaim']>
+  ): void {
+    this.lifecycle.assertNoConflictingResumeClaim(...args);
+  }
+
   releaseResumeClaims(workerId: string): void {
     this.lifecycle.releaseResumeClaims(workerId);
   }
@@ -581,6 +587,10 @@ export class OrchestrationStore implements OrchestrationUnitOfWork {
     return this.lifecycle.transferCustodyToFollowUp(prevDispatchId, nextDispatchId);
   }
 
+  revertUnacceptedFollowUp(prevDispatchId: string, failedFollowUpId: string): void {
+    return this.lifecycle.revertUnacceptedFollowUp(prevDispatchId, failedFollowUpId);
+  }
+
   setDispatchRetained(dispatchId: string, retained: boolean): OrchestrationDispatchRecord {
     return this.lifecycle.setDispatchRetained(dispatchId, retained);
   }
@@ -617,11 +627,15 @@ export class OrchestrationStore implements OrchestrationUnitOfWork {
     return this.lifecycle.markDispatchPaneClosed(dispatchId);
   }
 
+  markDispatchWorktreeRemoved(dispatchId: string): OrchestrationDispatchRecord | null {
+    return this.lifecycle.markDispatchWorktreeRemoved(dispatchId);
+  }
+
   findLatestWorkerDoneMessage(dispatchId: string): OrchestrationMessageRecord | undefined {
     return this.lifecycle.findLatestWorkerDoneMessage(dispatchId);
   }
 
-  markDispatchReleased(dispatchId: string, opts?: { keepPane?: boolean; keepWorktree?: boolean }): OrchestrationDispatchRecord {
+  markDispatchReleased(dispatchId: string, opts?: { keepPane?: boolean; keepWorktree?: boolean; keepBranch?: boolean }): OrchestrationDispatchRecord {
     return this.lifecycle.markDispatchReleased(dispatchId, opts);
   }
 

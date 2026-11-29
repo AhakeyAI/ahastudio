@@ -5,6 +5,7 @@ import { cloneTaskContext } from './worker-brief-context.js';
 import { ACTIVE_DISPATCH_STATUSES } from './orchestration-lifecycle-graph.js';
 import { mapTimelineStrings } from './worker-timeline.js';
 import { listActiveDeferredPrompts, redactDispatchCredentialText, toDeferredPromptTemplate } from './orchestration-security-store.js';
+import type { OrchestrationCleanupOutboxEntry } from './cleanup-outbox.js';
 import type {
   OrchestrationCoordinatorRunRecord,
   OrchestrationDeliveryRecord,
@@ -355,7 +356,29 @@ export function hydrateOrchestrationState(state: OrchestrationStoreState, parsed
       }
       : { ...handoff });
   }
-  state.cleanupOutbox = parsed.cleanupOutbox ?? [];
+  const validCleanupStatuses = new Set(['pending', 'done', 'needs_attention', 'dismissed']);
+  state.cleanupOutbox = Array.isArray(parsed.cleanupOutbox)
+    ? parsed.cleanupOutbox
+        .filter(
+          (entry): entry is OrchestrationCleanupOutboxEntry =>
+            Boolean(entry) &&
+            typeof entry.id === 'string' &&
+            typeof entry.kind === 'string' &&
+            typeof entry.runId === 'string' &&
+            typeof entry.repoRootPath === 'string' &&
+            typeof entry.worktreePath === 'string' &&
+            validCleanupStatuses.has(entry.status) &&
+            typeof entry.attempts === 'number' &&
+            Number.isFinite(entry.attempts),
+        )
+        .map((entry) => ({
+          ...entry,
+          worktreeBranch: typeof entry.worktreeBranch === 'string' ? entry.worktreeBranch : null,
+          attempts: Math.max(0, Math.floor(entry.attempts)),
+          createdAt: typeof entry.createdAt === 'number' && Number.isFinite(entry.createdAt) ? entry.createdAt : Date.now(),
+          updatedAt: typeof entry.updatedAt === 'number' && Number.isFinite(entry.updatedAt) ? entry.updatedAt : Date.now(),
+        }))
+    : [];
   state.observationFacts = (parsed.observationFacts ?? []).filter(
     (fact) => fact && Number.isSafeInteger(fact.seq) && typeof fact.runId === 'string' && typeof fact.kind === 'string',
   ).map((fact) => ({ ...fact, data: { ...(fact.data ?? {}) } }));
@@ -402,7 +425,7 @@ export function exportOrchestrationState(state: OrchestrationStoreState): Orches
     memberCursorsByRun: exportMemberCursorsByRun(state),
     resumeClaims: [...state.resumeClaims.values()],
     workerHandoffs: [...state.workerHandoffs.values()],
-    cleanupOutbox: state.cleanupOutbox,
+    cleanupOutbox: state.cleanupOutbox.map((entry) => ({ ...entry })),
     observationFacts: state.observationFacts,
     nextObservationFactSeq: state.nextObservationFactSeq,
   };

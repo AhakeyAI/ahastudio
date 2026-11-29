@@ -8,7 +8,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { AgentStatusStore } from '../dist-electron/agent/agent-status-store.js';
 import { OrchestrationService } from '../dist-electron/orchestration/orchestration-service.js';
 import { OrchestrationStore } from '../dist-electron/orchestration/orchestration-store.js';
-import { CleanupOutbox } from '../dist-electron/orchestration/cleanup-outbox.js';
+import { CleanupBranchRetained, CleanupLocked, CleanupOutbox } from '../dist-electron/orchestration/cleanup-outbox.js';
 import { executeCleanup, guardCleanup } from '../dist-electron/orchestration/cleanup-git.js';
 
 const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
@@ -195,4 +195,121 @@ test('unknown kinds rejected at ingress AND on replay before any executor call',
   }
   host.store.saveCleanupEntry({ ...intent, kind: 'unknown', id: 'bad', attempts: 0, updatedAt: 0, status: 'pending' });
   await outbox.recover(); assert.equal(calls, 0); assert.equal(host.store.listCleanupEntries()[0].status, 'needs_attention');
+});
+
+test('manual force unlocks non-locked needs_attention entries and unwraps CleanupBranchRetained(CleanupLocked)', async t => {
+  const { host, intent, repo, branch } = fixture(t);
+  const outbox = new CleanupOutbox(host);
+
+  // 1. CleanupBranchRetained wrapping CleanupLocked records locked: true.
+  host.execute = async () => {
+    throw new CleanupBranchRetained(new CleanupLocked('packed-refs.lock exists'));
+  };
+  const partial = await outbox.submit(intent);
+  assert.deepEqual(partial, { removed: true, removedBranch: false });
+  const [lockedEntry] = host.store.listCleanupEntries();
+  assert.equal(lockedEntry.status, 'needs_attention');
+  assert.equal(lockedEntry.locked, true);
+
+  // 2. Non-locked needs_attention (dirty workspace + moved branch) refuses automatic retry,
+  //    then succeeds when manualForce=true && force=true updates CAS and forces removal.
+  host.execute = executeCleanup;
+  writeFileSync(join(intent.worktreePath, 'dirty.txt'), 'uncommitted');
+  await assert.rejects(outbox.submit(intent, false, false), /Another cleanup intent|packed-refs|uncommitted/);
+  // Force it into non-locked needs_attention via dirty workspace on fresh intent state.
+  host.store.saveCleanupEntry({ ...intent, id: lockedEntry.id, status: 'needs_attention', locked: false, attempts: 1, createdAt: 1, updatedAt: 2, lastError: 'Worktree has uncommitted changes; refusing removal' });
+  await assert.rejects(outbox.submit(intent, true, false), /uncommitted changes/);
+  git(intent.worktreePath, 'commit', '--allow-empty', '-m', 'advance');
+  const updatedBranchOid = git(repo, 'rev-parse', branch);
+  const forced = await outbox.submit({ ...intent, expectedBranchOid: updatedBranchOid }, true, true);
+  assert.deepEqual(forced, { removed: true, removedBranch: true });
+  assert.equal(existsSync(intent.worktreePath), false);
+  assert.equal(git(repo, 'branch', '--list', branch), '');
+  assert.equal(host.store.listCleanupEntries()[0].status, 'done');
+});
+
+test('state hydration sanitizes malformed cleanupOutbox payloads without crashing', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'aha-cleanup-hydrate-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const statePath = join(dir, 'state.json');
+  writeFileSync(statePath, JSON.stringify({
+    version: 1,
+    cleanupOutbox: 'corrupt-not-an-array',
+  }));
+  const store1 = new OrchestrationStore({ resolveFile: () => statePath });
+  store1.load();
+  assert.deepEqual(store1.listCleanupEntries(), []);
+  store1.close();
+
+  writeFileSync(statePath, JSON.stringify({
+    version: 1,
+    cleanupOutbox: [
+      null,
+      { id: 123 },
+      { id: 'bad-status', kind: 'worker.release', runId: 'r1', repoRootPath: dir, worktreePath: dir, status: 'bogus', attempts: 1 },
+      { id: 'ok-1', kind: 'worker.release', runId: 'r1', repoRootPath: dir, worktreePath: dir, worktreeBranch: 42, status: 'needs_attention', attempts: 2.9 },
+    ],
+  }));
+  const store2 = new OrchestrationStore({ resolveFile: () => statePath });
+  store2.load();
+  const entries = store2.listCleanupEntries();
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].id, 'ok-1');
+  assert.equal(entries[0].worktreeBranch, null);
+  assert.equal(entries[0].attempts, 2);
+  store2.close();
+});
+
+test('workerStop(removeWorktree=true) clears ownsWorktree via CleanupOutbox and allows subsequent branch release', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'aha-stop-wt-'));
+  const repo = plainRepo(dir);
+  const agentStatusStore = new AgentStatusStore();
+  agentStatusStore.registerPane('coord', { agentId: 'claude' });
+  const alivePanes = new Set(['coord']);
+  let seq = 0;
+  const store = new OrchestrationStore({ resolveFile: () => join(dir, 'state.json') });
+  const service = new OrchestrationService({
+    store,
+    agentStatusStore,
+    getDefaultCwd: () => repo,
+    isPtyAlive: id => alivePanes.has(id),
+    spawnWorkerPty: async opts => {
+      const ptyId = `pane-${++seq}`;
+      alivePanes.add(ptyId);
+      agentStatusStore.registerPane(ptyId, { agentId: opts.cliId ?? 'claude' });
+      return { ptyId };
+    },
+    closeWorkerPty: async id => {
+      alivePanes.delete(id);
+      return { ok: true };
+    },
+    writePty: async id => {
+      agentStatusStore.ingestHookEvent({ ptyId: id, agentId: 'claude', state: 'working' });
+      return { ok: true };
+    },
+  });
+  t.after(async () => {
+    service.dispose();
+    await service.waitForPendingWrites();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(`${repo}.aha-worktrees`, { recursive: true, force: true });
+  });
+
+  const started = await service.workerStart({ from: 'coord', spec: 'Work in isolated tree', agent: 'claude', worktree: true });
+  assert.equal(started.ownsWorktree, true);
+  assert.equal(store.protectedRunReason(started.run.id), '工作树尚未释放');
+
+  const stopped = await service.workerStop({ dispatchId: started.dispatch.id, removeWorktree: true, force: true });
+  assert.equal(stopped.removedWorktree, true);
+  assert.equal(existsSync(started.worktreePath), false);
+  assert.equal(stopped.dispatch.ownsWorktree, false);
+  assert.notEqual(store.protectedRunReason(started.run.id), '工作树尚未释放');
+  assert.equal(store.listCleanupEntries().some(e => e.kind === 'worker.stop_worktree' && e.status === 'done'), true);
+
+  const released = await service.workerRelease({ dispatchId: started.dispatch.id, force: true });
+  assert.equal(released.removedBranch, true);
+  assert.equal(released.dispatch.ownsBranch, false);
+  assert.equal(git(repo, 'branch', '--list', started.branch), '');
+  assert.equal(store.protectedRunReason(started.run.id), null);
 });

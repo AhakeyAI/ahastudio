@@ -1917,8 +1917,10 @@ export class OrchestrationWorkerLifecycleService {
       if (!settledDispatch.residentAfterIntegration || settledDispatch.releasedAt) return this.startFollowUp(settledDispatch, input);
       const next = await this.prepareNextWave(settledDispatch);
       try {
-        const result = await this.startFollowUp(settledDispatch, input, next.replacement, next.wave);
-        this.host.store.setDispatchResident(settledDispatch.id, null);
+        const result = await this.startFollowUp(settledDispatch, input, next.replacement, next.wave, {
+          wokenSession: next.wokenSession,
+        });
+        await next.commitWave();
         const started = result.followUp?.dispatch;
         if (started) {
           this.host.store.appendObservationFact({
@@ -1931,22 +1933,38 @@ export class OrchestrationWorkerLifecycleService {
         }
         return result;
       } catch (error) {
-        if (next.replacement?.session.alive) await next.replacement.session.close(true);
+        const unknownAcceptance = error instanceof OrchestrationError && error.data?.acceptance === 'unknown_acceptance';
+        if (unknownAcceptance) {
+          // The new dispatch may already be executing on `next.wave.branch`; keep its ownership intact.
+          await next.commitWave();
+          if (next.replacement?.session.alive) await next.replacement.session.close(true);
+          if (next.replacement) this.host.store.releaseResumeClaims(next.replacement.workerId);
+        } else {
+          await next.rollbackBeforeAcceptance();
+        }
         throw error;
       }
     });
   }
 
   /**
-   * Starts a resident Worker's next wave after integration. In its own worktree, once clean, it
-   * switches to a fresh branch from the latest target branch so the cwd (and native resume) stay the
-   * same. If the worktree is gone, a new one is placed and a new conversation starts from a portable
-   * context instead, since provider sessions can be tied to the old directory.
+   * Starts a resident Worker's next wave after integration. In its own worktree, once quiescent and
+   * clean, it wakes/verifies the session first and switches to a fresh branch from the latest target
+   * branch so the cwd (and native resume) stay the same. If the worktree is gone, a new one is placed
+   * and a new conversation starts from a portable context while preserving model and effort.
    */
   private async prepareNextWave(settled: OrchestrationDispatchRecord): Promise<{
     wave: NextWavePlacement;
+    wokenSession?: AgentSessionDriver;
     replacement?: Parameters<OrchestrationWorkerLifecycleService['startFollowUp']>[2];
+    commitWave: () => Promise<void>;
+    rollbackBeforeAcceptance: () => Promise<void>;
   }> {
+    this.host.store.assertDispatchCapacity();
+    const existingPaneId = settled.assigneePaneId ?? settled.assigneeHandle;
+    if (this.host.retiringPanes.has(existingPaneId)) {
+      throw new OrchestrationError('operation_rejected', 'This worker terminal is still closing. Retry once it exits.');
+    }
     const marker = settled.residentAfterIntegration!;
     const repoRoot = settled.repoRootPath;
     if (!repoRoot) throw new OrchestrationError('operation_rejected', 'The resident Worker has no recorded repository.');
@@ -1957,32 +1975,107 @@ export class OrchestrationWorkerLifecycleService {
     const role = this.host.delegation.resolveRoleNameForDispatch(settled) || 'worker';
     const slug = role.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 32) || 'worker';
     const branch = `${WORKER_BRANCH_PREFIX}${slug}-${Date.now().toString(36).slice(-4)}-${randomUUID().slice(0, 4)}`;
+    const commitWave = async () => {
+      this.host.store.setDispatchResident(settled.id, null);
+      await deleteOwnedWorkerBranch(repoRoot, settled.branch, marker.integratedBranchOid, { allowSquashCasDelete: true }).catch(() => false);
+    };
     const cwd = settled.worktreePath;
     if (cwd && existsSync(cwd)) {
-      if (this.codexWorkers.get(settled.assigneeHandle)?.busy) {
-        throw new OrchestrationError('operation_rejected', 'The Worker is still running a turn. Retry once it is idle.');
+      const workerId = settled.assigneeHandle;
+      let live = this.codexWorkers.get(workerId);
+      if (live) {
+        if (live.busy) {
+          throw new OrchestrationError('operation_rejected', 'The Worker is still running a turn. Retry once it is idle.');
+        }
+        if (!live.alive) {
+          if (!await this.waitForWorkerExit(workerId, live, 5_000)) {
+            throw new OrchestrationError('operation_rejected', `${this.headlessLabel(workerId)} Worker is still shutting down. Retry once it exits.`);
+          }
+          live = undefined;
+        }
       }
+      if (!live) {
+        const pid = this.lastWorkerPid.get(workerId);
+        if (pid !== undefined && isProcessTreeAlive(pid)) {
+          throw new OrchestrationError('operation_rejected',
+            `Processes started by the previous wave (pid ${pid}) are still running in ${cwd}. The worktree was left as it is; stop them before starting the next wave.`,
+            { code: 'writer_still_running', pid });
+        }
+      }
+      this.host.store.assertNoConflictingResumeClaim(workerId, cwd, { allowOwnActive: Boolean(live) });
+
       // Workers leave their work uncommitted, so the worktree still holds what was integrated. Only
-      // that exact snapshot may be replaced by the new base; anything written since stays put.
+      // that exact quiescent snapshot may be replaced by the new base; anything written since stays put.
       const current = await captureWorkerSnapshotOid(cwd);
       if (current.snapshotOid !== marker.integratedSnapshotOid) {
         throw new OrchestrationError('operation_rejected',
           `${cwd} changed after it was integrated. Integrate or discard those changes before the next wave.`,
           { code: 'resident_worktree_changed' });
       }
-      for (const args of [['reset', '--hard', '--quiet'], ['clean', '-fd', '--quiet']]) {
-        const cleared = await runGitCommand(args, { cwd, timeoutMs: 15_000 });
-        if (cleared.exitCode !== 0) {
-          throw new OrchestrationError('worktree_failed', `Could not clear the integrated wave in ${cwd}: ${cleared.stderr.trim()}`);
+      if (this.host.handoffQuiescenceMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, this.host.handoffQuiescenceMs));
+        const second = await captureWorkerSnapshotOid(cwd);
+        if (second.snapshotOid !== current.snapshotOid) {
+          throw new OrchestrationError('operation_rejected',
+            `Files in ${cwd} are still changing, so something from the previous wave may still be writing. The worktree was left as it is; retry once it is quiet.`,
+            { code: 'worktree_still_changing', snapshotOids: [current.snapshotOid, second.snapshotOid] });
         }
       }
-      const switched = await runGitCommand(['switch', '-c', branch, baseCommit], { cwd, timeoutMs: 15_000 });
-      if (switched.exitCode !== 0) {
-        throw new OrchestrationError('worktree_failed', `Could not start the next wave in ${cwd}: ${switched.stderr.trim()}`);
+
+      const isHeadless = settled.executionMode === 'codex-app-server';
+      let wokenSession: AgentSessionDriver | undefined;
+      if (isHeadless) {
+        if (this.host.store.getActiveDispatchForIdentity(workerId, null)) {
+          throw new OrchestrationError('dispatch_inactive', `${this.headlessLabel(workerId)} Worker already has an active dispatch.`);
+        }
+        const activeSession = live ?? (wokenSession = await this.resumeDormantWorker(settled));
+        if (!activeSession.alive || !await activeSession.waitForIdle(15_000) || !activeSession.alive) {
+          if (wokenSession?.alive) await wokenSession.close(true);
+          throw new OrchestrationError('dispatch_inactive', `${this.headlessLabel(workerId)} Worker is unavailable or still finishing its previous turn.`);
+        }
+      } else if (!this.host.isPaneAlive(existingPaneId) && !this.host.spawnWorkerPty) {
+        throw new OrchestrationError(
+          'dispatch_inactive',
+          `Worker pane ${existingPaneId} is no longer alive and worker respawning is unavailable.`,
+        );
       }
-      await assertWorkerWorktreeClean(cwd);
-      await deleteOwnedWorkerBranch(repoRoot, settled.branch, marker.integratedBranchOid, { allowSquashCasDelete: true }).catch(() => false);
-      return { wave: { worktreePath: cwd, branch, baseCommit, ownsWorktree: true, ownsBranch: true, repoRootPath: repoRoot } };
+
+      try {
+        for (const args of [['reset', '--hard', '--quiet'], ['clean', '-fd', '--quiet']]) {
+          const cleared = await runGitCommand(args, { cwd, timeoutMs: 15_000 });
+          if (cleared.exitCode !== 0) {
+            throw new OrchestrationError('worktree_failed', `Could not clear the integrated wave in ${cwd}: ${cleared.stderr.trim()}`);
+          }
+        }
+        const switched = await runGitCommand(['switch', '-c', branch, baseCommit], { cwd, timeoutMs: 15_000 });
+        if (switched.exitCode !== 0) {
+          throw new OrchestrationError('worktree_failed', `Could not start the next wave in ${cwd}: ${switched.stderr.trim()}`);
+        }
+        await assertWorkerWorktreeClean(cwd);
+      } catch (error) {
+        if (wokenSession?.alive) await wokenSession.close(true);
+        throw error;
+      }
+
+      const rollbackBeforeAcceptance = async () => {
+        if (wokenSession?.alive) await wokenSession.close(true);
+        if (settled.branch) {
+          const back = await runGitCommand(['switch', '--quiet', settled.branch], { cwd, timeoutMs: 15_000 });
+          if (back.exitCode === 0) {
+            await runGitCommand(['branch', '-D', branch], { cwd: repoRoot, timeoutMs: 15_000 }).catch(() => undefined);
+            const snap = await captureWorkerSnapshotOid(cwd).catch(() => null);
+            if (snap?.snapshotOid) {
+              this.host.store.setDispatchResident(settled.id, { ...marker, integratedSnapshotOid: snap.snapshotOid });
+            }
+          }
+        }
+      };
+      return {
+        wave: { worktreePath: cwd, branch, baseCommit, ownsWorktree: true, ownsBranch: true, repoRootPath: repoRoot },
+        wokenSession,
+        commitWave,
+        rollbackBeforeAcceptance,
+      };
     }
     const driver = headlessWorkerDriver(settled.assigneeHandle);
     if (!driver) throw new OrchestrationError('operation_rejected', 'The resident Worker\'s Coding Agent is unknown.');
@@ -1992,13 +2085,39 @@ export class OrchestrationWorkerLifecycleService {
     const controls = this.headlessControls(settled);
     const context = this.buildHandoffContext(settled, driver, driver,
       `Your previous worktree is gone. You continue in ${placement.cwd}, a fresh worktree on ${marker.targetBranch}; your earlier changes are already integrated there.`);
-    const opened = await this.openReplacementWorker(settled, driver, placement.cwd, controls);
+    let opened: { session: AgentSessionDriver; workerId: string; sessionId: string };
+    try {
+      opened = await this.openReplacementWorker(settled, driver, placement.cwd, controls, undefined, settled.model ?? null);
+    } catch (error) {
+      if (placement.ownsWorktree && placement.worktreePath) {
+        await removeOwnedWorkerWorktree({ worktreePath: placement.worktreePath, repoRootPath: repoRoot, force: true }).catch(() => undefined);
+      }
+      if (placement.ownsBranch && placement.branch) {
+        await deleteOwnedWorkerBranch(repoRoot, placement.branch, placement.baseCommit, { allowSquashCasDelete: true }).catch(() => false);
+      }
+      throw error;
+    }
+    const rollbackBeforeAcceptance = async () => {
+      if (opened.session.alive) await opened.session.close(true);
+      this.host.store.releaseResumeClaims(opened.workerId);
+      if (placement.ownsWorktree && placement.worktreePath) {
+        await removeOwnedWorkerWorktree({ worktreePath: placement.worktreePath, repoRootPath: repoRoot, force: true }).catch(() => undefined);
+      }
+      if (placement.ownsBranch && placement.branch) {
+        await deleteOwnedWorkerBranch(repoRoot, placement.branch, placement.baseCommit, { allowSquashCasDelete: true }).catch(() => false);
+      }
+    };
     return {
       wave: {
         worktreePath: placement.worktreePath ?? placement.cwd, branch: placement.branch, baseCommit: placement.baseCommit,
         ownsWorktree: placement.ownsWorktree, ownsBranch: placement.ownsBranch, repoRootPath: placement.repoRootPath,
       },
-      replacement: { session: opened.session, workerId: opened.workerId, cliId: driver, cwd: placement.cwd, context },
+      replacement: {
+        session: opened.session, workerId: opened.workerId, cliId: driver, cwd: placement.cwd, context,
+        model: settled.model ?? null, effort: settled.effort ?? null,
+      },
+      commitWave,
+      rollbackBeforeAcceptance,
     };
   }
 
@@ -2009,6 +2128,7 @@ export class OrchestrationWorkerLifecycleService {
   private async openReplacementWorker(
     source: OrchestrationDispatchRecord, driver: HeadlessWorkerDriver, cwd: string, controls: HeadlessWorkerControls,
     workerId = `${driver}-worker-${randomUUID()}`,
+    model: string | null = null,
   ): Promise<{ session: AgentSessionDriver; workerId: string; sessionId: string }> {
     const claim = this.host.store.acquireResumeClaim({
       workerId, runId: source.runId, dispatchId: source.id, cwd, driver, providerSessionId: '',
@@ -2016,7 +2136,7 @@ export class OrchestrationWorkerLifecycleService {
     try {
       await this.host.store.flushDurable();
       const network = controls.network && driverCapabilities(driver).network;
-      const opened = await this.openCodexWorker(driver, cwd, null, { ...controls, network }, { workerId });
+      const opened = await this.openCodexWorker(driver, cwd, model, { ...controls, network }, { workerId });
       if (!opened) throw new OrchestrationError('dispatch_inactive', `${HEADLESS_DRIVER_LABELS[driver]} could not start in ${cwd}.`);
       this.host.store.activateResumeClaim(claim.id, opened.session.pid ?? null);
       return { session: opened.session, workerId, sessionId: opened.sessionId };
@@ -2067,6 +2187,7 @@ export class OrchestrationWorkerLifecycleService {
     if (!available) reject(`${HEADLESS_DRIVER_LABELS[target]} cannot run a headless Worker for this run on this machine.`);
     const cwd = this.providerCwd(source);
     if (!cwd || !existsSync(cwd)) reject('The Worker\'s working directory no longer exists.');
+    this.host.store.assertDispatchCapacity();
 
     const snapshotOid = await this.waitForWriteQuiescence(source, cwd!);
     const targetWorkerId = `${target}-worker-${randomUUID()}`;
@@ -2087,13 +2208,19 @@ export class OrchestrationWorkerLifecycleService {
         from: input.from, to: `dispatch:${source.id}`, type: 'status',
         subject: `Continue this task on ${HEADLESS_DRIVER_LABELS[target]}`,
         body: input.instructions?.trim() || undefined,
-      }, { session, workerId: targetWorkerId, cliId: target, cwd: cwd!, context });
+      }, { session, workerId: targetWorkerId, cliId: target, cwd: cwd!, context }, undefined, {
+        onDispatchCreated: (dispatchId) => {
+          this.host.store.updateWorkerHandoff(handoff.id, { targetDispatchId: dispatchId });
+        },
+      });
       this.host.store.updateWorkerHandoff(handoff.id, { status: 'completed', targetDispatchId: result.followUp?.dispatch.id ?? null });
       this.host.emitChanged('worker:handed-off', source.runId);
       return { ...result, handoffId: handoff.id };
     } catch (error) {
+      const unknownAcceptance = error instanceof OrchestrationError && error.data?.acceptance === 'unknown_acceptance';
       this.host.store.updateWorkerHandoff(handoff.id, {
-        status: 'failed', reason: error instanceof Error ? error.message : String(error),
+        status: unknownAcceptance ? 'needs_attention' : 'failed',
+        reason: error instanceof Error ? error.message : String(error),
       });
       if (session?.alive) await session.close(true);
       this.host.store.releaseResumeClaims(targetWorkerId);
@@ -2164,8 +2291,20 @@ export class OrchestrationWorkerLifecycleService {
   private async startFollowUp(
     settledDispatch: OrchestrationDispatchRecord,
     input: SettledWorkerFollowUpInput,
-    handoff?: { session: AgentSessionDriver; workerId: string; cliId: HeadlessWorkerDriver; cwd: string; context: string },
+    handoff?: {
+      session: AgentSessionDriver;
+      workerId: string;
+      cliId: HeadlessWorkerDriver;
+      cwd: string;
+      context: string;
+      model?: string | null;
+      effort?: string | null;
+    },
     wave?: NextWavePlacement,
+    options?: {
+      wokenSession?: AgentSessionDriver;
+      onDispatchCreated?: (dispatchId: string) => void;
+    },
   ): Promise<OrchestrationSendResult> {
     if (settledDispatch.releasedAt) {
       throw new OrchestrationError(
@@ -2190,7 +2329,9 @@ export class OrchestrationWorkerLifecycleService {
       throw new OrchestrationError('operation_rejected', 'This worker terminal is still closing. Retry once it exits.');
     }
     const isHeadless = settledDispatch.executionMode === 'codex-app-server';
-    let session = handoff ? handoff.session : isHeadless ? this.codexWorkers.get(existingPaneId) : undefined;
+    let session = handoff
+      ? handoff.session
+      : options?.wokenSession ?? (isHeadless ? this.codexWorkers.get(existingPaneId) : undefined);
     if (!handoff && isHeadless && !session?.alive && !this.host.store.getActiveDispatchForIdentity(existingPaneId, null)) {
       // A closing process still owns the Worker's identity until its exit handler has run.
       if (session && !await this.waitForWorkerExit(existingPaneId, session, 5_000)) {
@@ -2302,8 +2443,8 @@ export class OrchestrationWorkerLifecycleService {
         reviewRound: settledDispatch.reviewRound ?? 0,
         ownsPane: spawnedNewPane ? true : Boolean(settledDispatch.ownsPane),
         cliId: handoff ? handoff.cliId : settledDispatch.cliId ?? null,
-        model: handoff ? null : settledDispatch.model ?? null,
-        effort: handoff ? null : settledDispatch.effort ?? null,
+        model: handoff ? handoff.model ?? null : settledDispatch.model ?? null,
+        effort: handoff ? handoff.effort ?? null : settledDispatch.effort ?? null,
         processGeneration: nextGeneration,
         followUpOfDispatchId: settledDispatch.id,
         retained: Boolean(settledDispatch.retained),
@@ -2317,6 +2458,7 @@ export class OrchestrationWorkerLifecycleService {
     }
 
     this.host.store.transferCustodyToFollowUp(settledDispatch.id, nextCtx.id);
+    options?.onDispatchCreated?.(nextCtx.id);
 
     if (spawnedNewPane) {
       this.host.emitPaneSpawned({
@@ -2400,6 +2542,9 @@ export class OrchestrationWorkerLifecycleService {
       const outcome = await this.submitCodexTurn(nextCtx, session, preamble);
       if (outcome.status !== 'accepted') {
         this.failCodexDispatch(nextCtx.id, outcome.status, outcome.reason);
+        if (outcome.status === 'not_accepted') {
+          this.host.store.revertUnacceptedFollowUp(settledDispatch.id, nextCtx.id);
+        }
         await session.close();
         throw new OrchestrationError('prompt_delivery_failed', `${this.headlessLabel(targetPtyId)} follow-up delivery failed.`, {
           dispatchId: nextCtx.id, acceptance: outcome.status,
@@ -2746,8 +2891,17 @@ export class OrchestrationWorkerLifecycleService {
       !input.keepPane &&
       (!dispatch.retained || Boolean(input.force) || Boolean(integratedSnapshotOid));
     // A pane explicitly kept open continues to use its worktree.
-    const worktreeToRemove = dispatch.ownsWorktree && !input.keepWorktree &&
-      (shouldClosePane || shouldCloseCodex || !this.host.isPaneAlive(paneId)) ? dispatch.worktreePath : null;
+    const canCleanResources = shouldClosePane || shouldCloseCodex || !this.host.isPaneAlive(paneId);
+    const worktreeToRemove = dispatch.ownsWorktree && !input.keepWorktree && canCleanResources ? dispatch.worktreePath : null;
+    const branchOnlyCleanup =
+      !worktreeToRemove &&
+      !input.keepWorktree &&
+      !input.keepBranch &&
+      !dispatch.isDetachedReviewWorktree &&
+      canCleanResources &&
+      Boolean(dispatch.worktreePath && repoRootPath) &&
+      Boolean(dispatch.ownsBranch && dispatch.branch?.startsWith(WORKER_BRANCH_PREFIX)) &&
+      Boolean(dispatch.integrationStatus === 'merged' || input.force);
     const forceRemoveWorktree = Boolean(input.force || dispatch.isDetachedReviewWorktree);
     if (worktreeToRemove && !forceRemoveWorktree && !integratedSnapshotOid) await assertWorkerWorktreeClean(worktreeToRemove);
 
@@ -2804,7 +2958,8 @@ export class OrchestrationWorkerLifecycleService {
     let removedWorktree = false;
     let removedBranch = false;
     let worktreeError: string | undefined;
-    if (worktreeToRemove) {
+    const cleanupWorktreePath = worktreeToRemove ?? (branchOnlyCleanup ? dispatch.worktreePath : null);
+    if (cleanupWorktreePath) {
       if (!repoRootPath) throw new OrchestrationError('worktree_failed', 'Missing cleanup repository');
       if (finalizeResident) this.host.store.setDispatchResident(dispatch.id, null);
       try {
@@ -2815,16 +2970,16 @@ export class OrchestrationWorkerLifecycleService {
           (!integratedSnapshotOid || Boolean(input.expectedBranchOid));
         const res = await this.host.cleanup.submit({
           kind: dispatch.isDetachedReviewWorktree ? 'review_worktree.cleanup' : 'worker.release',
-          runId: dispatch.runId, dispatchId: dispatch.id, worktreePath: worktreeToRemove, repoRootPath,
+          runId: dispatch.runId, dispatchId: dispatch.id, worktreePath: cleanupWorktreePath, repoRootPath,
           worktreeBranch: dispatch.isDetachedReviewWorktree ? null : dispatch.branch ?? null,
           deleteBranch: !dispatch.isDetachedReviewWorktree && shouldDeleteBranch,
           expectedBranchOid: input.expectedBranchOid ?? (shouldDeleteBranch ? await resolveBranchRefOid(repoRootPath, dispatch.branch) : undefined) ?? undefined,
           expectedReviewHead: dispatch.isDetachedReviewWorktree ? dispatch.reviewSnapshotOid ?? undefined : undefined,
           allowUnmerged: Boolean(input.force || integratedSnapshotOid),
         }, forceRemoveWorktree || Boolean(integratedSnapshotOid), Boolean(input.force));
-        removedWorktree = res.removed;
+        removedWorktree = worktreeToRemove ? res.removed : false;
         removedBranch = res.removedBranch;
-        if (!res.removed) {
+        if (worktreeToRemove && !res.removed) {
           worktreeError = `Worktree was not removed: ${worktreeToRemove}`;
         }
       } catch (error) {
@@ -2849,6 +3004,7 @@ export class OrchestrationWorkerLifecycleService {
     const released = this.host.store.markDispatchReleased(dispatch.id, {
       keepPane: !closedPane,
       keepWorktree: !removedWorktree,
+      ...(removedBranch ? { keepBranch: false } : {}),
     });
     this.host.emitChanged('worker:released', released.runId);
     return { dispatch: released, closedPane, removedWorktree, removedBranch };
@@ -2959,6 +3115,7 @@ export class OrchestrationWorkerLifecycleService {
       this.host.spawnedWorkerPanes.delete(paneId);
       this.host.spawnedWorkerMeta.delete(paneId);
       this.host.markPtyExited(paneId);
+      this.host.store.markDispatchPaneClosed(settled.id);
       closedPane = true;
       this.host.emitPaneClosed({
         ptyId: paneId,
@@ -2979,12 +3136,30 @@ export class OrchestrationWorkerLifecycleService {
 
     let removedWorktree = false;
     if (input.removeWorktree && dispatch.ownsWorktree && dispatch.worktreePath) {
-      const res = await removeOwnedWorkerWorktree({
-        worktreePath: dispatch.worktreePath,
-        repoRootPath,
-        force: input.force,
-      });
-      removedWorktree = res.removed;
+      this.host.store.setDispatchResident(settled.id, null);
+      if (repoRootPath && !this.host.isPaneAlive(paneId)) {
+        const res = await this.host.cleanup.submit({
+          kind: dispatch.isDetachedReviewWorktree ? 'review_worktree.cleanup' : 'worker.stop_worktree',
+          runId: settled.runId,
+          dispatchId: settled.id,
+          worktreePath: dispatch.worktreePath,
+          repoRootPath,
+          worktreeBranch: dispatch.isDetachedReviewWorktree ? null : dispatch.branch ?? null,
+          deleteBranch: false,
+          expectedReviewHead: dispatch.isDetachedReviewWorktree ? dispatch.reviewSnapshotOid ?? undefined : undefined,
+        }, Boolean(input.force || dispatch.isDetachedReviewWorktree), Boolean(input.force));
+        removedWorktree = res.removed;
+      } else {
+        const res = await removeOwnedWorkerWorktree({
+          worktreePath: dispatch.worktreePath,
+          repoRootPath,
+          force: input.force,
+        });
+        removedWorktree = res.removed;
+        if (removedWorktree) {
+          this.host.store.markDispatchWorktreeRemoved(settled.id);
+        }
+      }
     }
 
     for (const id of lineageIds) this.host.store.cleanupDispatchBrief(id);

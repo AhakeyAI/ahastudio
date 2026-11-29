@@ -17,7 +17,7 @@ export function guardCleanup(store: OrchestrationStore, e: CleanupIntent, live: 
     return;
   }
   const d = e.dispatchId && store.getDispatchContext(e.dispatchId);
-  if (!d || d.runId !== e.runId || !d.worktreePath || pathKey(d.worktreePath) !== path || (d.repoRootPath && pathKey(d.repoRootPath) !== pathKey(e.repoRootPath)) || (!d.ownsWorktree && !d.releasedAt)) throw new CleanupAttention('Worker cleanup identity mismatch');
+  if (!d || d.runId !== e.runId || !d.worktreePath || pathKey(d.worktreePath) !== path || (d.repoRootPath && pathKey(d.repoRootPath) !== pathKey(e.repoRootPath)) || (!d.ownsWorktree && !(e.deleteBranch && d.ownsBranch) && !d.releasedAt)) throw new CleanupAttention('Worker cleanup identity mismatch');
   if (store.listDispatches().some(other => other.id !== d.id && !other.releasedAt && other.ownsWorktree && other.worktreePath && pathKey(other.worktreePath) === path && !store.listDispatchAncestorIds(d.id).includes(other.id))) throw new CleanupDeferred('Workspace owned by another dispatch');
   const current = store.resolveDispatchLineage(d.id) ?? d;
   if (current.id !== d.id || current.residentAfterIntegration || ACTIVE_DISPATCH_STATUSES.has(current.status) || live(current.assigneePaneId ?? current.assigneeHandle)) throw new CleanupDeferred('Workspace may still be in use');

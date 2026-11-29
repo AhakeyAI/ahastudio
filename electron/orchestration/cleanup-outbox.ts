@@ -3,8 +3,8 @@ import { resolve } from 'node:path';
 import { OrchestrationError } from './orchestration-types.js';
 import type { OrchestrationStore } from './orchestration-store.js';
 
-export type CleanupOutboxKind = 'worker.release' | 'review_worktree.cleanup' | 'run_branch.cleanup';
-const kinds: ReadonlySet<CleanupOutboxKind> = new Set(['worker.release', 'review_worktree.cleanup', 'run_branch.cleanup']);
+export type CleanupOutboxKind = 'worker.release' | 'worker.stop_worktree' | 'review_worktree.cleanup' | 'run_branch.cleanup';
+const kinds: ReadonlySet<CleanupOutboxKind> = new Set(['worker.release', 'worker.stop_worktree', 'review_worktree.cleanup', 'run_branch.cleanup']);
 export function assertCleanupKind(kind: CleanupOutboxKind) {
   if (!kinds.has(kind)) throw new CleanupAttention('Unknown cleanup kind');
 }
@@ -79,15 +79,22 @@ export class CleanupOutbox {
     if (intent.deleteBranch && entries.some(e => e.id !== previous?.id && e.deleteBranch && e.worktreeBranch === intent.worktreeBranch)) {
       throw new CleanupAttention('Branch already has an outstanding cleanup intent');
     }
-    // A later wave may legitimately reuse a completed resource name. Never rebase an outstanding CAS.
-    const unlock = manualForce && force && previous?.locked && previous.dispatchId === intent.dispatchId && previous.worktreeBranch === intent.worktreeBranch && (!previous.deleteBranch || previous.expectedBranchOid === intent.expectedBranchOid);
+    // Automatic calls never rebase an outstanding CAS or clear needs_attention; only an explicit
+    // manual force on the same owner's stalled/pending entry may retry or update its cleanup intent.
+    const unlock =
+      manualForce &&
+      force &&
+      previous !== undefined &&
+      previous.runId === intent.runId &&
+      previous.dispatchId === intent.dispatchId &&
+      previous.worktreeBranch === intent.worktreeBranch;
     if (!unlock && previous && (previous.dispatchId !== intent.dispatchId || previous.runId !== intent.runId || previous.worktreeBranch !== intent.worktreeBranch || previous.expectedBranchOid !== intent.expectedBranchOid || !!previous.deleteBranch !== !!intent.deleteBranch)) throw new CleanupAttention('Another cleanup intent already owns this resource');
     const entry: OrchestrationCleanupOutboxEntry = previous && !unlock ? previous : {
       ...intent, id: previous?.id ?? randomUUID(), status: 'pending', attempts: 0, createdAt: now, updatedAt: now,
     };
     if (entry.status === 'needs_attention') throw new CleanupAttention(entry.lastError);
     store.runMutation(() => store.saveCleanupEntry(entry));
-    const outcome = await this.attempt(entry, force && (!previous || !!unlock));
+    const outcome = await this.attempt(entry, force && (!previous || unlock));
     if ('error' in outcome) {
       if (outcome.error instanceof CleanupBranchRetained) return { removed: true, removedBranch: false };
       throw outcome.error;
@@ -112,16 +119,25 @@ export class CleanupOutbox {
         const reason = err instanceof CleanupBranchRetained ? err.reason : err;
         const attention = reason instanceof CleanupAttention;
         store.saveCleanupEntry({ ...entry, attempts, status: attention ? 'needs_attention' : 'pending',
-          locked: err instanceof CleanupLocked, lastError: String(err), updatedAt: this.host.now(), nextAttemptAt: attention ? undefined : this.host.now() + Math.min(1000 * 2 ** (attempts - 1), 600_000) });
+          locked: reason instanceof CleanupLocked, lastError: String(err), updatedAt: this.host.now(), nextAttemptAt: attention ? undefined : this.host.now() + Math.min(1000 * 2 ** (attempts - 1), 600_000) });
         await store.flushDurable();
         return { error: err } as const;
       }
       store.runMutation(() => {
-        if (entry.dispatchId) store.markDispatchReleased(entry.dispatchId, { keepPane: true, keepWorktree: false });
-        else if (store.getRun(entry.runId)?.integrationStatus === 'finalized') {
+        if (entry.dispatchId) {
+          if (entry.kind === 'worker.stop_worktree') {
+            store.markDispatchWorktreeRemoved(entry.dispatchId);
+          } else {
+            store.markDispatchReleased(entry.dispatchId, {
+              keepPane: true,
+              keepWorktree: false,
+              ...(entry.deleteBranch ? { keepBranch: false } : {}),
+            });
+          }
+        } else if (store.getRun(entry.runId)?.integrationStatus === 'finalized') {
           store.updateRunIntegrationState(entry.runId, { integrationWorktreePath: null, ...(entry.deleteBranch ? { integrationBranch: null } : {}) });
         }
-        store.saveCleanupEntry({ ...entry, status: 'done', attempts: entry.attempts + 1, updatedAt: this.host.now(), lastError: undefined, nextAttemptAt: undefined });
+        store.saveCleanupEntry({ ...entry, status: 'done', attempts: entry.attempts + 1, updatedAt: this.host.now(), locked: false, lastError: undefined, nextAttemptAt: undefined });
       });
       await store.flushDurable();
       return { result } as const;
