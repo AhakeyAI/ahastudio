@@ -102,9 +102,14 @@ html.handheld .aha-crew-split-pill .aha-crew-drawer-btn {
   padding: 0 10px 0 8px;
 }
 
-.aha-crew-mode-btn:hover,
-.aha-crew-drawer-btn:hover {
+.aha-crew-mode-btn:hover:not(:disabled),
+.aha-crew-drawer-btn:hover:not(:disabled) {
   background: var(--workspace-hover);
+}
+
+.aha-crew-mode-btn:disabled {
+  opacity: 0.52;
+  cursor: default;
 }
 
 .aha-crew-mode-btn.is-active {
@@ -112,7 +117,7 @@ html.handheld .aha-crew-split-pill .aha-crew-drawer-btn {
   color: #1d4ed8;
 }
 
-.aha-crew-mode-btn.is-active:hover {
+.aha-crew-mode-btn.is-active:hover:not(:disabled) {
   background: rgba(59, 130, 246, 0.22);
 }
 
@@ -121,7 +126,7 @@ html.handheld .aha-crew-split-pill .aha-crew-drawer-btn {
   color: #93c5fd;
 }
 
-.local-terminal-workspace[data-appearance="dark"] .aha-crew-mode-btn.is-active:hover {
+.local-terminal-workspace[data-appearance="dark"] .aha-crew-mode-btn.is-active:hover:not(:disabled) {
   background: rgba(90, 150, 221, 0.3);
 }
 

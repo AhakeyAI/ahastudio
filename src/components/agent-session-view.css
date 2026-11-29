@@ -164,6 +164,10 @@
 
 /* ---- Timeline ---- */
 
+/* Match the terminal view's floating orchestration split-pill below the session header. */
+.agent-session-view > .aha-crew-overlay { top: 48px; right: 16px; }
+html.handheld .agent-session-view > .aha-crew-overlay { top: 52px; }
+
 .asv-scroll { flex: 1; min-height: 0; overflow-y: auto; overflow-anchor: none; scrollbar-gutter: stable both-edges; isolation: isolate; }
 .asv-content {
   display: flex;

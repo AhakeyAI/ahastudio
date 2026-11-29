@@ -47,10 +47,20 @@ import { WorkerNativeQuestionCard } from './WorkerNativeQuestionCard';
 import './orchestration-crew-panel.css';
 
 export interface OrchestrationCrewPanelProps {
-  leafId: string;
+  leafId?: string;
+  /** Direct desktop sessions identify themselves by sessionId instead of a PTY leafId. */
+  consumerId?: string;
   cwd?: string;
   agentStatuses: AgentStatusLookup;
   isAgentPane?: boolean;
+  /** Overrides snapshot.orchestrationModePanes for direct desktop sessions. */
+  orchestrationMode?: boolean;
+  orchestrationToggleDisabled?: boolean;
+  orchestrationToggleBusy?: boolean;
+  orchestrationToggleTitle?: string;
+  onToggleOrchestrationMode?: () => void | Promise<void>;
+  /** Injects text (e.g. @mentions) into the active composer instead of a PTY. */
+  onInsertText?: (text: string) => void | Promise<void>;
   searchOpen?: boolean;
   onNotify?: (message: string) => void;
 }
@@ -65,9 +75,16 @@ import { RunAttention } from './RunAttention';
 
 export function OrchestrationCrewPanel({
   leafId,
+  consumerId,
   cwd,
   agentStatuses,
   isAgentPane = false,
+  orchestrationMode,
+  orchestrationToggleDisabled = false,
+  orchestrationToggleBusy = false,
+  orchestrationToggleTitle,
+  onToggleOrchestrationMode,
+  onInsertText,
   searchOpen = false,
   onNotify,
 }: OrchestrationCrewPanelProps) {
@@ -79,10 +96,13 @@ export function OrchestrationCrewPanel({
     agentStatusClient.subscribe,
     agentStatusClient.getSnapshot,
   );
-  const ptyId = ptyIdForLeaf(leafId);
+  const ptyId = consumerId ?? ptyIdForLeaf(leafId ?? '');
   const crew = useMemo(
-    () => buildCrewViewForPane(snapshot, ptyId, agentStatuses, { isAgentPane }),
-    [snapshot, ptyId, agentStatuses, agentStatusRevision, isAgentPane],
+    () => buildCrewViewForPane(snapshot, ptyId, agentStatuses, {
+      isAgentPane,
+      ...(orchestrationMode !== undefined ? { orchestrationMode } : {}),
+    }),
+    [snapshot, ptyId, agentStatuses, agentStatusRevision, isAgentPane, orchestrationMode],
   );
 
   const rootRef = useRef<HTMLDivElement | null>(null);
@@ -173,12 +193,16 @@ export function OrchestrationCrewPanel({
   const insertTextIntoCurrentTerminal = useCallback(
     async (text: string) => {
       if (!text) return;
+      if (onInsertText) {
+        await onInsertText(text);
+        return;
+      }
       const res = await window.vibeMeet.shellPty.input(ptyId, text);
       if (!res.ok) {
         onNotify?.(res.error ?? '无法写入当前终端');
       }
     },
-    [ptyId, onNotify],
+    [ptyId, onInsertText, onNotify],
   );
 
   const focusMemberPane = useCallback(
@@ -212,6 +236,10 @@ export function OrchestrationCrewPanel({
   );
 
   const handleToggleOrchestrationMode = async () => {
+    if (onToggleOrchestrationMode) {
+      await onToggleOrchestrationMode();
+      return;
+    }
     const api = window.vibeMeet.orchestration?.setPaneMode;
     if (!api) {
       onNotify?.('编排模式接口不可用');
@@ -567,8 +595,8 @@ export function OrchestrationCrewPanel({
           className={`aha-crew-mode-btn ${crew.isOrchestrationMode ? 'is-active' : ''}`}
           aria-pressed={crew.isOrchestrationMode}
           aria-label={crew.isOrchestrationMode ? '关闭编排模式' : '开启编排模式'}
-          title={`切换编排模式 (${modeShortcutLabel})`}
-          disabled={busyId === 'pane-mode'}
+          title={orchestrationToggleTitle ?? `切换编排模式 (${modeShortcutLabel})`}
+          disabled={busyId === 'pane-mode' || orchestrationToggleBusy || orchestrationToggleDisabled}
           onMouseDown={(e) => {
             e.preventDefault();
             e.stopPropagation();
@@ -579,7 +607,7 @@ export function OrchestrationCrewPanel({
             className={`aha-crew-dot tone-${crew.isOrchestrationMode ? 'accent' : crew.pillTone}`}
             aria-hidden="true"
           />
-          <span>{crew.isOrchestrationMode && !showRightSummary ? '编排中' : '编排'}</span>
+          <span>{orchestrationToggleBusy ? '切换中…' : crew.isOrchestrationMode && !showRightSummary ? '编排中' : '编排'}</span>
         </button>
         {crew.isOrchestrationMode && <RunAttention snapshot={snapshot} runId={snapshot.currentRunByConsumer[ptyId]} />}
         <span className="aha-crew-pill-divider" aria-hidden="true" />

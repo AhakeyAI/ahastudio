@@ -325,6 +325,8 @@ export interface ComposerSlashControl {
 export interface ComposerHandle {
   /** Replaces the draft text and focuses the input with the caret at the end; nothing is sent. */
   fill: (text: string) => void;
+  /** Appends text (e.g. an @mention token) to the draft and focuses the input at the end. */
+  append: (text: string) => void;
 }
 
 export interface ComposerQueue {
@@ -456,6 +458,22 @@ export function SessionComposer(props: SessionComposerProps) {
         if (!el) return;
         el.focus();
         el.setSelectionRange(text.length, text.length);
+      });
+    },
+    append: (text: string) => {
+      let nextLength = text.length;
+      setDraft((prev) => {
+        const prefix = prev && !/\s$/u.test(prev) ? `${prev} ` : prev;
+        const next = `${prefix}${text}`;
+        nextLength = next.length;
+        return next;
+      });
+      resetTrigger(null);
+      requestAnimationFrame(() => {
+        const el = inputRef.current;
+        if (!el) return;
+        el.focus();
+        el.setSelectionRange(nextLength, nextLength);
       });
     },
   }), [resetTrigger]);

@@ -87,6 +87,8 @@ export interface PaneCrewViewModel {
 
 export interface BuildCrewViewOptions {
   isAgentPane?: boolean;
+  /** Direct desktop sessions track orchestration mode on AgentSessionInfo instead of orchestrationModePanes. */
+  orchestrationMode?: boolean;
 }
 
 export interface QuickDispatchTarget {
@@ -534,7 +536,7 @@ export function buildCrewViewForPane(
     b.lastMessageAt.localeCompare(a.lastMessageAt),
   );
 
-  const isOrchestrationMode = Boolean(snapshot.orchestrationModePanes?.includes(ptyId));
+  const isOrchestrationMode = opts?.orchestrationMode ?? Boolean(snapshot.orchestrationModePanes?.includes(ptyId));
   const pendingProposals = (snapshot.pendingProposals ?? []).filter(
     (p) =>
       p.status === 'pending' &&
