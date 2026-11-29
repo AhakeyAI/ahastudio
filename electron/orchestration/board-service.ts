@@ -1248,7 +1248,7 @@ export class OrchestrationBoardService {
       const paneId = worker.assigneePaneId ?? worker.assigneeHandle;
       const firewall = this.host.getReviewFirewallContext(paneId);
       const mention = findLast(posts, post => !isSystemStall(post) && !isDispatchBrief(post) &&
-        post.fromRole !== role && post.mentions?.includes(role) &&
+        post.kind !== 'update' && post.fromRole !== role && post.mentions?.includes(role) &&
         !(firewall && this.host.isPostHiddenByReviewFirewall(post, firewall)));
       if (!mention || boardSeqOf(mention) <= this.host.store.getMemberCursor(runId, role).lastPostSeq) continue;
       const problem = this.workerStallProblem(worker);

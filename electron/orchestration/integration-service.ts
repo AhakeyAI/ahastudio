@@ -879,7 +879,6 @@ export class OrchestrationIntegrationService {
           ? `[@${role}] No diff relative to ${result.targetBranch ?? 'HEAD'}; marked integrated.`
           : `[@${role}] ${result.message}${effectiveUsedRunBranch && result.targetBranch ? ` on ${result.targetBranch}` : ''}`,
         fromRole: 'coordinator',
-        mentions: [role.toLowerCase()],
         kind: 'update',
         artifacts: {
           branch: result.targetBranch,
@@ -923,9 +922,15 @@ export class OrchestrationIntegrationService {
           }
         }
 
-        if (input.keepResident && result.integrated && result.targetBranch) {
+        const residentTargetBranch =
+          useRunIntegrationBranch && !effectiveUsedRunBranch
+            ? runBranchResult?.integrationBaseBranch ?? latestRun.integrationBaseBranch ?? null
+            : result.targetBranch;
+        if (input.keepResident && (result.integrated || result.noChanges) && residentTargetBranch) {
           this.host.store.setDispatchResident(latestDispatch.id, {
-            targetBranch: result.targetBranch, integratedBranchOid: branchOidBeforeIntegrate, integratedSnapshotOid: result.snapshotOid,
+            targetBranch: residentTargetBranch,
+            integratedBranchOid: branchOidBeforeIntegrate,
+            integratedSnapshotOid: result.snapshotOid,
           });
           this.recordIntegratedFact(latestDispatch, result, true);
           this.host.emitChanged('worker:integrated', latestDispatch.runId);
@@ -933,7 +938,7 @@ export class OrchestrationIntegrationService {
             ...result, dispatchId: latestDispatch.id, taskId: latestDispatch.taskId, role,
             usedRunIntegrationBranch: effectiveUsedRunBranch, released: false, resident: true, releasedReviews,
             ...(cleanupWarnings.length > 0 ? { cleanupWarnings } : {}),
-            recommendedNextStep: `@${role} stays resident in ${latestDispatch.worktreePath}; its next follow-up starts a new wave on a fresh branch from ${result.targetBranch}.`,
+            recommendedNextStep: `@${role} stays resident in ${latestDispatch.worktreePath}; its next follow-up starts a new wave on a fresh branch from ${residentTargetBranch}.`,
           };
         }
         try {

@@ -774,6 +774,7 @@ test('workerDoneByPane attaches real git artifacts & BoardStallWatchdog posts on
 
   let fakeNow = Date.parse('2026-01-01T00:00:00.000Z');
   const { coordPaneId, service, store, agentStatusStore } = createHarness(t, {
+    coordPaneId: 'agent-session-00000000-0000-0000-0000-00000000000d',
     defaultCwd: repoDir,
     now: () => fakeNow,
     stallThresholdMs: 25_000,
@@ -1691,4 +1692,112 @@ test('named reads, peeks and follow-up preserve earlier unread mentions and gene
   assert.ok(targeted.posts.some(post => post.id === later.id));
   assert.ok(!targeted.posts.some(post => post.id === next.post.id));
   assert.ok((await service.boardWait({ from: resumed, mentionsOnly: false, timeoutMs: 0 })).posts.some(post => post.id === fyi.id));
+});
+
+test('workerIntegrate(keepResident=true) update post does not mention @role or trigger a dormant stall false-positive', async (t) => {
+  const repoDir = mkdtempSync(join(tmpdir(), 'aha-board-resident-stall-'));
+  t.after(() => {
+    rmSync(repoDir, { recursive: true, force: true });
+    rmSync(`${repoDir}.aha-worktrees`, { recursive: true, force: true });
+  });
+  execFileSync('git', ['init', '-b', 'main'], { cwd: repoDir, stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir, stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: repoDir, stdio: 'ignore' });
+  writeFileSync(join(repoDir, 'README.md'), '# base\n', 'utf8');
+  execFileSync('git', ['add', 'README.md'], { cwd: repoDir, stdio: 'ignore' });
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: repoDir, stdio: 'ignore' });
+
+  let fakeNow = Date.parse('2026-01-01T00:00:00.000Z');
+  const { coordPaneId, service, store, agentStatusStore } = createHarness(t, {
+    coordPaneId: 'agent-session-00000000-0000-0000-0000-00000000000d',
+    defaultCwd: repoDir,
+    now: () => fakeNow,
+    stallThresholdMs: 25_000,
+    headlessWorkerDormancyMs: 1_000,
+    codexPilot: {
+      enabled: () => true,
+      launch(_id, _cwd, callbacks) {
+        const driver = {
+          alive: true,
+          busy: false,
+          closing: false,
+          latestTurnKey: null,
+          sessionId: 'dormant-thread',
+          waitForIdle: async () => true,
+          open: async () => 'dormant-thread',
+          async close(quiet) {
+            driver.alive = false;
+            if (quiet) callbacks.onExit('closed', 0);
+          },
+          read: () => null,
+          redactText: (text) => String(text ?? ''),
+          async startTurn(input) {
+            driver.latestTurnKey = input.turnKey;
+            callbacks.onTurnStarted(input.turnKey);
+            return { status: 'accepted' };
+          },
+        };
+        return driver;
+      },
+    },
+  });
+  t.after(() => service.stopCodexWorkers());
+
+  const builder = await service.delegateTask({
+    from: coordPaneId,
+    role: 'builder',
+    task: 'Add feature',
+    agent: 'codex',
+    worktree: true,
+  });
+  const workerHandle = builder.dispatch.assigneeHandle;
+  writeFileSync(join(builder.worktreePath, 'feature.txt'), 'wave 1\n', 'utf8');
+  store.recordCodexTurn(builder.dispatch.id, {
+    turnId: 'w1',
+    stopReason: 'completed',
+    finalText: 'Wave 1 ready',
+    diff: null,
+    error: null,
+    usage: null,
+  });
+  const doneRes = await service.workerDoneByPane(workerHandle, {
+    outcome: 'completed',
+    summary: 'Wave 1 ready',
+  });
+  fakeNow += 2_000;
+  assert.deepEqual(service.workers.sleepIdleHeadlessWorkers(), [workerHandle]);
+  assert.equal(service.workers.isDormant(store.getDispatchContext(builder.dispatch.id)), true);
+
+  const integrated = await service.workerIntegrate({
+    callerPaneId: coordPaneId,
+    worker: 'builder',
+    targetBranch: 'main',
+    keepResident: true,
+  });
+  assert.equal(integrated.resident, true);
+
+  const updatePost = store.listBoardPosts(builder.run.id).find((p) => p.kind === 'update' && p.subject?.startsWith('Integrated @builder'));
+  assert.ok(updatePost);
+  assert.equal(updatePost.mentions, undefined, 'integration update must not ping @builder');
+
+  // Even if an explicit update post manually included mentions: ['builder'], stall scan ignores kind === 'update'.
+  store.insertMessage({
+    runId: builder.run.id,
+    from: coordPaneId,
+    fromRole: 'coordinator',
+    to: `run:${builder.run.id}`,
+    subject: 'Synthetic status update',
+    body: '[@builder] status note',
+    mentions: ['builder'],
+    kind: 'update',
+  });
+  await service.boardPost({ from: coordPaneId, text: `Reviewed #${doneRes.message.boardSeq}` });
+  service.boardRead({ from: coordPaneId });
+  agentStatusStore.ingestHookEvent({ ptyId: coordPaneId, agentId: 'claude', state: 'idle' });
+
+  fakeNow += 30_000;
+  const events = service.stallWatchdog.sweep();
+  assert.equal(events.length, 1);
+  const [stallPost] = store.listBoardPosts(builder.run.id).filter((p) => p.kind === 'stall');
+  assert.doesNotMatch(stallPost.body, /Unanswered mention for @builder/, 'resident worker must not get a false unanswered-mention stall diagnostic');
 });

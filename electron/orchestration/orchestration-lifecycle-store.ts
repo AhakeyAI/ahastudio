@@ -708,6 +708,35 @@ export class OrchestrationLifecycleStore extends OrchestrationStoreSlice {
       .map((d) => ({ ...d }));
   }
 
+  /** Verifies no active or live-stale resume claim conflicts with `workerId` or `cwd` before mutating Git state. */
+  assertNoConflictingResumeClaim(
+    workerId: string,
+    cwd: string,
+    opts?: { allowOwnActive?: boolean; isAlive?: (pid: number) => boolean },
+  ): void {
+    const isAlive = opts?.isAlive ?? isProcessTreeAlive;
+    const normalizedCwd = comparablePath(cwd);
+    let cleanedStale = false;
+    for (const claim of [...this.state.resumeClaims.values()]) {
+      if (claim.workerId !== workerId && comparablePath(claim.cwd) !== normalizedCwd) continue;
+      if (claim.status === 'stale' && (claim.pid === null || !isAlive(claim.pid))) {
+        this.state.resumeClaims.delete(claim.id);
+        cleanedStale = true;
+        continue;
+      }
+      if (opts?.allowOwnActive && claim.workerId === workerId && claim.status !== 'stale') continue;
+      if (cleanedStale) this.persist();
+      throw new OrchestrationError(
+        'operation_rejected',
+        claim.status === 'stale'
+          ? `A Worker process (pid ${claim.pid}) from an earlier AhaStation run may still be writing ${claim.cwd}. Stop it before resuming.`
+          : `Worker ${claim.workerId} already holds ${claim.cwd}; wait for it to finish or stop it first.`,
+        { claimId: claim.id, workerId: claim.workerId },
+      );
+    }
+    if (cleanedStale) this.persist();
+  }
+
   /**
    * Takes the single-writer claim for resuming `workerId` in `cwd`. Refuses while another claim
    * holds the Worker or the directory; a stale claim from an earlier app run is cleared once its
@@ -1337,6 +1366,33 @@ export class OrchestrationLifecycleStore extends OrchestrationStoreSlice {
     this.persist();
   }
 
+  /**
+   * Returns worktree/branch/pane custody to `prevDispatchId` and detaches `failedFollowUpId` from
+   * the lineage when a follow-up or handoff turn failed before acceptance (`not_accepted`).
+   */
+  revertUnacceptedFollowUp(prevDispatchId: string, failedFollowUpId: string): void {
+    const prev = this.state.dispatches.get(prevDispatchId);
+    const next = this.state.dispatches.get(failedFollowUpId);
+    if (!prev || !next || next.followUpOfDispatchId !== prevDispatchId) return;
+    const now = this.now();
+    if (next.ownsWorktree) {
+      prev.ownsWorktree = true;
+      next.ownsWorktree = false;
+    }
+    if (next.ownsBranch) {
+      prev.ownsBranch = true;
+      next.ownsBranch = false;
+    }
+    if (next.ownsPane && prev.assigneePaneId && prev.assigneePaneId === next.assigneePaneId) {
+      prev.ownsPane = true;
+      next.ownsPane = false;
+    }
+    next.followUpOfDispatchId = null;
+    prev.updatedAt = now;
+    next.updatedAt = now;
+    this.persist();
+  }
+
   setDispatchRetained(dispatchId: string, retained: boolean): OrchestrationDispatchRecord {
     const ctx = this.state.dispatches.get(dispatchId);
     if (!ctx) {
@@ -1434,6 +1490,17 @@ export class OrchestrationLifecycleStore extends OrchestrationStoreSlice {
     return { ...ctx };
   }
 
+  markDispatchWorktreeRemoved(dispatchId: string): OrchestrationDispatchRecord | null {
+    const ctx = this.state.dispatches.get(dispatchId);
+    if (!ctx) return null;
+    if (!ctx.ownsWorktree && !ctx.residentAfterIntegration) return { ...ctx };
+    ctx.ownsWorktree = false;
+    delete ctx.residentAfterIntegration;
+    ctx.updatedAt = this.now();
+    this.persist();
+    return { ...ctx };
+  }
+
   findLatestWorkerDoneMessage(dispatchId: string): OrchestrationMessageRecord | undefined {
     for (let i = this.state.messageOrder.length - 1; i >= 0; i -= 1) {
       const msg = this.state.messages.get(this.state.messageOrder[i]!);
@@ -1453,7 +1520,7 @@ export class OrchestrationLifecycleStore extends OrchestrationStoreSlice {
 
   markDispatchReleased(
     dispatchId: string,
-    opts?: { keepPane?: boolean; keepWorktree?: boolean }
+    opts?: { keepPane?: boolean; keepWorktree?: boolean; keepBranch?: boolean }
   ): OrchestrationDispatchRecord {
     const ctx = this.state.dispatches.get(dispatchId);
     if (!ctx) {
@@ -1467,6 +1534,9 @@ export class OrchestrationLifecycleStore extends OrchestrationStoreSlice {
     }
     if (!opts?.keepWorktree) {
       ctx.ownsWorktree = false;
+    }
+    if (opts?.keepBranch === false) {
+      ctx.ownsBranch = false;
     }
     ctx.retained = false;
     ctx.updatedAt = now;

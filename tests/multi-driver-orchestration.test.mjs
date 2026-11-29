@@ -333,10 +333,26 @@ const PERMISSION_OPTIONS = [
   { optionId: 'allow', name: 'Allow', kind: 'allow_once' }, { optionId: 'reject', name: 'Reject', kind: 'reject_once' },
 ];
 
+const GROK_SESSION_RESULT = {
+  sessionId: 'grok-1',
+  models: {
+    currentModelId: 'grok-3',
+    availableModels: [{ modelId: 'grok-3', name: 'Grok 3' }, { modelId: 'grok-4', name: 'Grok 4' }],
+  },
+  configOptions: [{
+    id: 'thinking',
+    category: 'thought_level',
+    currentValue: 'medium',
+    options: [{ value: 'medium', name: 'Medium' }, { value: 'high', name: 'High' }],
+  }],
+};
+
 function grokAgent(child, onPrompt = (message, io) => io.send({ jsonrpc: '2.0', id: message.id, result: { stopReason: 'end_turn' } })) {
   const io = wire(child, (message) => {
     if (message.method === 'initialize') io.send({ jsonrpc: '2.0', id: message.id, result: ACP_INIT });
-    else if (message.method === 'session/new') io.send({ jsonrpc: '2.0', id: message.id, result: { sessionId: 'grok-1' } });
+    else if (message.method === 'session/new' || message.method === 'session/load') {
+      io.send({ jsonrpc: '2.0', id: message.id, result: GROK_SESSION_RESULT });
+    }
     else if (message.method === 'session/prompt') void onPrompt(message, io);
     else if (message.method && message.id !== undefined) io.send({ jsonrpc: '2.0', id: message.id, result: {} });
   });
@@ -573,8 +589,8 @@ async function serviceSetup(t, { allowPtySpawn = false, available = () => true }
       launch(cliId, workerId, workdir, events, { policy }) {
         const env = hook.envForWorker(workerId);
         const child = fakeChild();
-        const scenario = app.scenario;
         const io = grokAgent(child, async (message, agent) => {
+          const scenario = app.scenario;
           if (scenario === 'refuse') {
             agent.send({ jsonrpc: '2.0', id: message.id, error: { code: -32602, message: `refused ${env.AHA_WORKER_TOKEN}` } });
             return;
@@ -1280,4 +1296,131 @@ test('Antigravity Coordinator & Worker: systemPrompt _meta, call_mcp_tool permis
   const post = await until(() => app.store.listBoardPosts(started.result.run.id).find((p) => p.subject?.startsWith('Antigravity turn ended')));
   assert.ok(post, 'Coordinator hears about pending turn under the Antigravity label');
   void agyAgent;
+});
+
+test('resident Worker: keepResident honors noChanges, prepareNextWave enforces quiescence & rolls back unaccepted waves, and replacement keeps model/effort', async (t) => {
+  const app = await serviceSetup(t);
+  const repo = plainRepo(app.dir);
+  app.sessions.set(SESSION_A, { cwd: repo, provider: 'claude', active: true, idle: true, network: false, policy: 'workspace-write' });
+
+  // 1. Wave 1 produces zero net file changes (`noChanges: true`), yet keepResident=true keeps the Worker resident.
+  app.scenario = 'report';
+  const started = await app.call(SESSION_A, 'delegate-task', {
+    role: 'builder', task: 'Verify baseline', agent: 'grok', model: 'grok-4', effort: 'high',
+  });
+  assert.equal(started.ok, true, started.error);
+  const first = started.result.dispatch;
+  assert.equal(first.model, 'grok-4');
+  assert.equal(first.effort, 'high');
+  await until(() => app.store.getDispatchContext(first.id).status === 'completed');
+  await until(() => app.launches[0].report);
+
+  const integratedNoOp = await app.call(SESSION_A, 'worker-integrate', {
+    worker: 'builder', targetBranch: 'main', keepResident: true,
+  });
+  assert.equal(integratedNoOp.ok, true, integratedNoOp.error);
+  assert.equal(integratedNoOp.result.noChanges, true);
+  assert.equal(integratedNoOp.result.resident, true);
+  assert.equal(integratedNoOp.result.released, false);
+  assert.equal(app.store.getDispatchContext(first.id).residentAfterIntegration?.targetBranch, 'main');
+  assert.ok(existsSync(first.worktreePath));
+
+  // 2. Capacity guard runs BEFORE destructive Git reset/switch (`maxActiveDispatches` minimum is 1).
+  app.scenario = 'normal';
+  const busyPeer = await app.call(SESSION_A, 'delegate-task', { role: 'peer', task: 'Stay active', agent: 'grok', worktree: false });
+  assert.equal(busyPeer.ok, true, busyPeer.error);
+  app.store.configureMaxActiveDispatches(1);
+  const capRefused = await app.call(SESSION_A, 'role-message', { role: 'builder', message: 'Blocked by capacity' });
+  assert.equal(capRefused.ok, false);
+  assert.equal(capRefused.code, 'worker_limit_reached');
+  assert.equal(gitOut(first.worktreePath, 'branch', '--show-current'), first.branch);
+  assert.ok(app.store.getDispatchContext(first.id).residentAfterIntegration);
+  app.store.configureMaxActiveDispatches(32);
+  await app.call(SESSION_A, 'role-manage', { role: 'peer', action: 'stop', force: true });
+
+  // 3. If Wave 2 turn is refused (`not_accepted`), branch & resident marker roll back so retrying Wave 2 succeeds!
+  app.scenario = 'refuse';
+  const refusedWave = await app.call(SESSION_A, 'role-message', { role: 'builder', message: 'Wave two refused' });
+  assert.equal(refusedWave.ok, false);
+  assert.equal(gitOut(first.worktreePath, 'branch', '--show-current'), first.branch, 'rolled back to wave-one branch');
+  assert.ok(app.store.getDispatchContext(first.id).residentAfterIntegration, 'resident marker preserved for retry');
+  assert.equal(app.store.resolveDispatchLineage(first.id).id, first.id);
+
+  app.scenario = 'edit-report';
+  const retryWave = await app.call(SESSION_A, 'role-message', { role: 'builder', message: 'Wave two accepted' });
+  assert.equal(retryWave.ok, true, retryWave.error);
+  const second = retryWave.result.followUp.dispatch;
+  assert.equal(second.worktreePath, first.worktreePath);
+  assert.notEqual(second.branch, first.branch);
+  assert.equal(second.model, 'grok-4');
+  assert.equal(second.effort, 'high');
+  await until(() => app.store.getDispatchContext(second.id).status === 'completed');
+  await until(() => app.launches.at(-1).reports >= 1);
+
+  // 4. Integrate Wave 2 with keepResident=true, remove worktree, and verify replacement preserves model & effort.
+  const integratedWave2 = await app.call(SESSION_A, 'worker-integrate', {
+    worker: 'builder', targetBranch: 'main', keepResident: true,
+  });
+  assert.equal(integratedWave2.ok, true, integratedWave2.error);
+  await app.service.workers.codexWorkers.get(second.assigneeHandle)?.close(true);
+  await until(() => !app.service.workers.codexWorkers.has(second.assigneeHandle));
+  gitOut(repo, 'worktree', 'remove', '--force', second.worktreePath);
+
+  const wave3 = await app.call(SESSION_A, 'role-message', { role: 'builder', message: 'Wave three in replacement tree' });
+  assert.equal(wave3.ok, true, wave3.error);
+  const third = wave3.result.followUp.dispatch;
+  assert.notEqual(third.worktreePath, second.worktreePath);
+  assert.equal(third.model, 'grok-4', 'same-CLI replacement wave preserves model');
+  assert.equal(third.effort, 'high', 'same-CLI replacement wave preserves effort');
+  assert.ok(app.launches.at(-1).io.seen.some((m) => m.method === 'session/set_model' && m.params.modelId === 'grok-4'));
+  await until(() => app.store.getDispatchContext(third.id).status === 'completed');
+  await until(() => app.launches.at(-1).report);
+});
+
+test('handoff delivery failures: not_accepted reverts custody/lineage for clean retry; unknown_acceptance marks handoff needs_attention with targetDispatchId', async (t) => {
+  const app = await serviceSetup(t);
+  const repo = plainRepo(app.dir);
+  app.sessions.set(SESSION_A, { cwd: repo, provider: 'claude', active: true, idle: true, network: false, policy: 'full-auto' });
+  app.scenario = 'report';
+
+  const started = await app.call(SESSION_A, 'delegate-task', { role: 'builder', task: 'Build it', agent: 'grok' });
+  assert.equal(started.ok, true, started.error);
+  const source = started.result.dispatch;
+  await until(() => app.store.getDispatchContext(source.id).status === 'completed');
+  await until(() => app.launches[0].report);
+  writeFileSync(join(repo, 'README.md'), 'handoff\n');
+  writeFileSync(join(source.worktreePath, 'draft.txt'), 'uncommitted draft\n');
+
+  // 1. Target CLI refuses turn before acceptance (`not_accepted`) -> source keeps custody & lineage, retry to claude works!
+  app.scenario = 'refuse';
+  const refused = await app.call(SESSION_A, 'role-manage', { role: 'builder', action: 'handoff', agent: 'claude' });
+  assert.equal(refused.ok, false);
+  const [failedHandoff] = app.store.listWorkerHandoffs({ runId: source.runId });
+  assert.equal(failedHandoff.status, 'failed');
+  assert.ok(failedHandoff.targetDispatchId, 'failed handoff records targetDispatchId for audit');
+  const sourceAfterRefuse = app.store.getDispatchContext(source.id);
+  assert.equal(sourceAfterRefuse.ownsWorktree, true, 'worktree custody reverted to source');
+  assert.equal(sourceAfterRefuse.ownsBranch, true, 'branch custody reverted to source');
+  assert.equal(app.store.resolveDispatchLineage(source.id).id, source.id, 'lineage head stays on source');
+  assert.ok(existsSync(join(source.worktreePath, 'draft.txt')));
+
+  // Retrying handoff to the same target CLI (`claude`) succeeds instead of failing with "already runs on Claude".
+  app.scenario = 'report';
+  const retried = await app.call(SESSION_A, 'role-manage', { role: 'builder', action: 'handoff', agent: 'claude' });
+  assert.equal(retried.ok, true, retried.error);
+  const claudeDispatch = retried.result.dispatch;
+  assert.equal(claudeDispatch.cliId, 'claude');
+  await until(() => app.store.getDispatchContext(claudeDispatch.id).status === 'completed');
+  await until(() => app.launches.at(-1).report);
+
+  // 2. Handoff hitting `unknown_acceptance` marks handoff `needs_attention` (not `failed`) matching `needs_reconciliation`.
+  app.scenario = 'lost';
+  const lost = await app.call(SESSION_A, 'role-manage', { role: 'builder', action: 'handoff', agent: 'antigravity' });
+  assert.equal(lost.ok, false);
+  const attentionHandoff = app.store.listWorkerHandoffs({ runId: source.runId }).at(-1);
+  assert.equal(attentionHandoff.status, 'needs_attention');
+  assert.ok(attentionHandoff.targetDispatchId);
+  const targetCtx = app.store.getDispatchContext(attentionHandoff.targetDispatchId);
+  assert.equal(targetCtx.stage, 'needs_reconciliation');
+  assert.equal(targetCtx.ownsWorktree, true);
 });

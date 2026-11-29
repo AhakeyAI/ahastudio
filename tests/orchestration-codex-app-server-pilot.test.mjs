@@ -49,7 +49,7 @@ async function until(read, timeout = 4_000) {
 }
 
 async function setup(t, scenario = 'normal', enabled = true, { confirmMode, dormancyMs } = {}) {
-  const dir = mkdtempSync(join(cwd, '.codex-pilot-test-'));
+  const dir = mkdtempSync(join(tmpdir(), 'aha-codex-pilot-test-'));
   const trace = join(dir, 'rpc.jsonl');
   const agentStatusStore = new AgentStatusStore();
   const statePath = join(dir, 'state.json');
