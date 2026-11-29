@@ -4,6 +4,9 @@ import type { OrchestrationPersistenceHealth } from '../types';
 
 function messageFor(health: OrchestrationPersistenceHealth): string {
   if (health.status === 'read_only' && health.readOnlyReason === 'newer_snapshot') {
+    if (health.historyAvailable === false) {
+      return `编排状态来自更新版本的 AhaStation（v${health.snapshotVersion ?? '?'}，当前支持 v${health.supportedVersion}），已进入只读模式；该文件与当前版本不兼容，无法显示历史。请升级到最新版本。`;
+    }
     return `编排状态来自更新版本的 AhaStation（v${health.snapshotVersion ?? '?'}，当前支持 v${health.supportedVersion}），已进入只读模式：可以查看历史，不能派发或修改。请升级到最新版本。`;
   }
   if (health.status === 'read_only' && health.readOnlyReason === 'migration_failed') {

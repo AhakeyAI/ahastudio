@@ -181,6 +181,7 @@ export class PermissionApprovalManager {
     input: PermissionHookInterceptInput
   ): Promise<{ held: false } | { held: true; hookStdout?: string }> {
     if (input.signal.aborted ||
+        this.deps.store.isReadOnly() ||
         !shouldHoldPermissionEvent(input.eventName, input.rawPayload, input.toolName)) {
       return { held: false };
     }
@@ -207,7 +208,8 @@ export class PermissionApprovalManager {
     dispatch: OrchestrationDispatchRecord,
     input: { method: string; toolInput: string; message?: string; signal: AbortSignal },
   ): Promise<boolean> {
-    if (input.signal.aborted || !ACTIVE_DISPATCH_STATUSES.has(dispatch.status)) return false;
+    // A hold created in read-only mode can never be resolved, so deny instead of hanging the tool call.
+    if (input.signal.aborted || !ACTIVE_DISPATCH_STATUSES.has(dispatch.status) || this.deps.store.isReadOnly()) return false;
     const provider = headlessWorkerDriver(dispatch.assigneeHandle) ?? dispatch.cliId ?? 'codex';
     const decision = await this.holdRequest(dispatch, {
       ptyId: dispatch.assigneeHandle,

@@ -736,6 +736,8 @@ export interface OrchestrationPersistenceHealth {
   detail: string | null;
   readOnlyReason?: 'newer_snapshot' | 'migration_failed';
   snapshotVersion?: number;
+  /** Read-only mode only: false when the snapshot could not even be hydrated for viewing. */
+  historyAvailable?: boolean;
   supportedVersion: number;
   since: string | null;
 }

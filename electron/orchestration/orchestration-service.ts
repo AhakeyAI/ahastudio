@@ -4864,6 +4864,8 @@ export class OrchestrationService {
   }
 
   consumeMidTurnBoardInjections(ptyId: string): string | null {
+    // Injection advances delivery cursors and receipts; read-only history must stay as saved.
+    if (this.isStateReadOnly()) return null;
     return this.board.consumeMidTurnBoardInjections(ptyId);
   }
 

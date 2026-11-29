@@ -571,6 +571,17 @@ const READ_ONLY_ORCHESTRATION_ACTIONS = new Set([
   'mcp-context',
 ]);
 
+/**
+ * Payload-aware read classification shared by the read-only guard and the durability barrier:
+ * these variants never mutate orchestration state, while their sibling variants do.
+ */
+function isReadOnlyOrchestrationAction(action: string, payload: Record<string, unknown>): boolean {
+  if (READ_ONLY_ORCHESTRATION_ACTIONS.has(action)) return true;
+  if (action === 'role-manage' && payload.action === 'read') return true;
+  if (action === 'board-read' && payload.markRead === false) return true;
+  return false;
+}
+
 type OrchestrationHttpContext = { signal: AbortSignal; callerPaneId?: string | null };
 
 const requestReceiptsByService = new WeakMap<OrchestrationService, RequestReceipts<OrchestrationHttpDispatchResult>>();
@@ -668,7 +679,7 @@ async function runOrchestrationHttpAction(
   };
 
   try {
-    if (service.isStateReadOnly() && !READ_ONLY_ORCHESTRATION_ACTIONS.has(action)) {
+    if (service.isStateReadOnly() && !isReadOnlyOrchestrationAction(action, payload)) {
       service.assertStateWritable();
     }
     if (codexCaller) {
@@ -1176,7 +1187,7 @@ async function runOrchestrationHttpAction(
         };
     }
 
-    if (!READ_ONLY_ORCHESTRATION_ACTIONS.has(action)) {
+    if (!isReadOnlyOrchestrationAction(action, payload)) {
       // Do not acknowledge a mutation before the snapshot is durable on disk.
       await service.waitForPendingWrites();
     }

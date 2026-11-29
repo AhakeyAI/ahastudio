@@ -509,6 +509,7 @@ export class OrchestrationStateRepository {
   private writeFailureDetail: string | null = null;
   private readOnly = false;
   private readOnlyReason: 'newer_snapshot' | 'migration_failed' | undefined;
+  private readOnlyHistoryAvailable = false;
   private snapshotVersion: number | undefined;
   private loadStatus: 'ok' | 'recovered_from_backup' | 'state_unreadable' = 'ok';
   private loadDetail: string | null = null;
@@ -575,17 +576,20 @@ export class OrchestrationStateRepository {
   private updateHealth(): void {
     const status = this.healthStatus();
     const detail = this.healthDetail();
+    const historyAvailable = this.readOnly ? this.readOnlyHistoryAvailable : undefined;
     const unchanged = this.health.status === status &&
       this.health.detail === detail &&
       this.health.readOnlyReason === this.readOnlyReason &&
       this.health.snapshotVersion === this.snapshotVersion &&
-      this.health.supportedVersion === this.schemaVersion;
+      this.health.supportedVersion === this.schemaVersion &&
+      this.health.historyAvailable === historyAvailable;
     if (unchanged) return;
     this.health = {
       status,
       detail,
       ...(this.readOnlyReason ? { readOnlyReason: this.readOnlyReason } : {}),
       ...(this.snapshotVersion !== undefined ? { snapshotVersion: this.snapshotVersion } : {}),
+      ...(historyAvailable !== undefined ? { historyAvailable } : {}),
       supportedVersion: this.schemaVersion,
       since: this.health.status === status ? this.health.since : new Date().toISOString(),
     };
@@ -622,9 +626,17 @@ export class OrchestrationStateRepository {
     this.readOnlyReason = reason;
     this.snapshotVersion = snapshotVersion;
     this.loadDetail = detail;
+    // migration_failed never hydrates anything; newer_snapshot flips this true once hydration succeeds.
+    this.readOnlyHistoryAvailable = false;
     clearOrchestrationStoreState(this.state);
     this.writer?.close();
     this.writer = null;
+    this.updateHealth();
+  }
+
+  private setReadOnlyHistoryAvailable(available: boolean, extraDetail?: string): void {
+    this.readOnlyHistoryAvailable = available;
+    if (extraDetail) this.loadDetail = `${this.loadDetail ?? ''}; ${extraDetail}`;
     this.updateHealth();
   }
 
@@ -707,14 +719,14 @@ export class OrchestrationStateRepository {
     this.writer?.close();
   }
 
-  /** Loads the primary snapshot, falling back to the backup; returns a recovery note when one was needed. */
+  /** Loads the primary snapshot, falling back to the backup and retained generations newest-first. */
   load(hydrate: (parsed: Partial<OrchestrationPersistedState>, mode: 'normal' | 'readonly') => void): string | null {
     const filePath = this.resolveFile?.();
     if (!filePath) {
       return null;
     }
 
-    for (const candidate of [filePath, `${filePath}.bak`]) {
+    for (const candidate of [filePath, `${filePath}.bak`, ...this.listGenerationalBackupCandidates(filePath)]) {
       if (!existsSync(candidate)) {
         continue;
       }
@@ -750,9 +762,11 @@ export class OrchestrationStateRepository {
         );
         try {
           hydrate(parsed, 'readonly');
+          this.setReadOnlyHistoryAvailable(true);
         } catch (error) {
           clearOrchestrationStoreState(this.state);
           console.warn(`[orchestration] failed to hydrate newer snapshot ${candidate} read-only:`, error);
+          this.setReadOnlyHistoryAvailable(false, `History could not be read: ${error instanceof Error ? error.message : String(error)}`);
         }
         return null;
       }
@@ -829,7 +843,7 @@ export class OrchestrationStateRepository {
 
     if (existsSync(filePath)) {
       const quarantined = this.quarantineUnreadablePrimary(filePath);
-      const recovery = 'Orchestration snapshot and backup were both unreadable' +
+      const recovery = 'Orchestration snapshot, backup and retained generations were all unreadable' +
         (quarantined ? `; primary quarantined to ${quarantined}` : '');
       console.warn(`[orchestration] ${recovery}; state was not loaded`);
       this.setLoadNotice('state_unreadable', recovery);
@@ -851,6 +865,20 @@ export class OrchestrationStateRepository {
     } catch (error) {
       console.warn('[orchestration] failed to preserve pre-migration snapshot:', error);
       return false;
+    }
+  }
+
+  /** Retained generations newest-first; sortable timestamped names make lexicographic order chronological. */
+  private listGenerationalBackupCandidates(filePath: string): string[] {
+    try {
+      const backupDir = join(dirname(filePath), 'orchestration-state-backups');
+      return readdirSync(backupDir)
+        .filter((name) => /^orchestration-state-.+\.json$/.test(name))
+        .sort()
+        .reverse()
+        .map((name) => join(backupDir, name));
+    } catch {
+      return [];
     }
   }
 

@@ -1272,6 +1272,7 @@ export interface OrchestrationPersistenceHealth {
   detail: string | null;
   readOnlyReason?: 'newer_snapshot' | 'migration_failed';
   snapshotVersion?: number;
+  historyAvailable?: boolean;
   supportedVersion: number;
   since: string | null;
 }
