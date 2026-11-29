@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setImmediate } from 'node:timers/promises';
 
 import { AgentStatusStore } from '../dist-electron/agent/agent-status-store.js';
 import { dispatchOrchestrationHttpAction } from '../dist-electron/orchestration/orchestration-http-router.js';
@@ -320,6 +321,54 @@ test('a corrupt primary and backup fall back to the newest readable retained gen
   second.close();
 });
 
+test('a retained generation cannot replay a deferred prompt into a surviving terminal', async (t) => {
+  const { dir, file } = tempHarness(t);
+  writeFileSync(file, 'not json', 'utf8');
+  writeFileSync(`${file}.bak`, 'not json', 'utf8');
+  const backupDir = join(dir, 'orchestration-state-backups');
+  mkdirSync(backupDir);
+  writeFixture(join(backupDir, 'orchestration-state-2026-01-01T00-05-00-000Z-0001.json'), {
+    dispatches: fixture.dispatches.map((dispatch) => ({
+      ...dispatch, stage: 'waiting_permission', startObservation: 'permission', promptSentAt: null,
+    })),
+    deferredDispatchPrompts: {
+      dispatch_fixture: { ptyId: 'worker-1', prompt: 'Assignment already delivered after the backup', submit: true },
+    },
+  });
+
+  const store = new OrchestrationStore({ resolveFile: () => file });
+  store.load();
+  const agentStatusStore = new AgentStatusStore();
+  agentStatusStore.registerPane('worker-1', { agentId: 'claude' });
+  const terminalWrites = [];
+  const service = createTrackedTestService({
+    store,
+    agentStatusStore,
+    writePty: async (ptyId, data) => {
+      terminalWrites.push({ ptyId, data });
+      return { ok: true };
+    },
+  });
+  t.after(() => service.dispose());
+
+  assert.equal(store.getPersistenceHealth().status, 'recovered_from_backup');
+  assert.equal(store.getDispatchContext('dispatch_fixture').stage, 'needs_reconciliation');
+  assert.deepEqual(store.listDeferredDispatchPrompts(), []);
+  agentStatusStore.ingestHookEvent({ ptyId: 'worker-1', state: 'working' });
+  agentStatusStore.ingestHookEvent({ ptyId: 'worker-1', state: 'idle' });
+  assert.equal(agentStatusStore.get('worker-1').state, 'idle');
+  await store.flushDurable();
+  await setImmediate();
+  assert.deepEqual(terminalWrites, []);
+
+  const republished = new OrchestrationStore({ resolveFile: () => file });
+  republished.load();
+  assert.equal(republished.getDispatchContext('dispatch_fixture').stage, 'needs_reconciliation');
+  assert.equal(republished.getTask('task_fixture').status, 'dispatched');
+  assert.deepEqual(republished.listDeferredDispatchPrompts(), []);
+  republished.close();
+});
+
 test('permission hook requests pass through without a hold in read-only mode', async (t) => {
   const { store, service } = createReadOnlyHarness(t);
   assert.equal(store.isReadOnly(), true);
@@ -379,13 +428,11 @@ test('read-only mode allows payload-proven reads and rejects their mutating vari
   );
   assert.equal(boardRead.status, 200, JSON.stringify(boardRead.body));
 
-  for (const markRead of [undefined, true]) {
-    const rejected = await dispatchOrchestrationHttpAction(
-      service, 'board-read', { runId: 'run_fixture', ...(markRead === undefined ? {} : { markRead }), from: 'coord-pane' }, { signal },
-    );
-    assert.equal(rejected.status, 409);
-    assert.equal(rejected.body.code, 'state_read_only');
-  }
+  const rejected = await dispatchOrchestrationHttpAction(
+    service, 'board-read', { runId: 'run_fixture', markRead: true, from: 'coord-pane' }, { signal },
+  );
+  assert.equal(rejected.status, 409);
+  assert.equal(rejected.body.code, 'state_read_only');
 
   const workerRead = await dispatchOrchestrationHttpAction(
     service, 'role-manage', { role: 'dispatch:dispatch_fixture', action: 'read', from: 'coord-pane' }, { signal },

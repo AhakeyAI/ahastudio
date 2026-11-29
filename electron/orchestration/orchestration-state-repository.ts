@@ -131,11 +131,13 @@ export function generatePrefixedId(prefix: string): string {
   return `${prefix}_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
 }
 
+type SnapshotHydrationMode = 'normal' | 'backup' | 'readonly';
+
 export function hydrateOrchestrationState(
   state: OrchestrationStoreState,
   parsed: Partial<OrchestrationPersistedState>,
   now: string,
-  options: { loadDeferredPrompts?: boolean } = {},
+  mode: SnapshotHydrationMode = 'normal',
 ): void {
   state.nextSequence = typeof parsed.nextSequence === 'number' && parsed.nextSequence > 0
     ? parsed.nextSequence
@@ -403,13 +405,20 @@ export function hydrateOrchestrationState(
     ...state.observationFacts.map((fact) => fact.seq + 1),
   );
   state.deferredPrompts.clear();
-  if (options.loadDeferredPrompts === false) return;
+  if (mode === 'readonly') return;
   for (const [id, prompt] of Object.entries(parsed.deferredDispatchPrompts ?? {})) {
     const dispatch = state.dispatches.get(id);
     if (dispatch && ACTIVE_DISPATCH_STATUSES.has(dispatch.status) &&
         prompt && typeof prompt.prompt === 'string' && typeof prompt.submit === 'boolean' &&
         (dispatch.assigneePaneId ?? dispatch.assigneeHandle) === prompt.ptyId) {
-      state.deferredPrompts.set(id, { ...prompt, prompt: toDeferredPromptTemplate(state.dispatchCapabilities, id, prompt.prompt) });
+      if (mode === 'backup') {
+        // A backup can predate delivery to a terminal that survived the restart.
+        dispatch.stage = 'needs_reconciliation';
+        dispatch.startObservationReason = 'The backup recorded a deferred prompt, but it may already have been delivered. Check the worker terminal before retrying.';
+        dispatch.updatedAt = now;
+      } else {
+        state.deferredPrompts.set(id, { ...prompt, prompt: toDeferredPromptTemplate(state.dispatchCapabilities, id, prompt.prompt) });
+      }
     }
   }
 }
@@ -720,7 +729,7 @@ export class OrchestrationStateRepository {
   }
 
   /** Loads the primary snapshot, falling back to the backup and retained generations newest-first. */
-  load(hydrate: (parsed: Partial<OrchestrationPersistedState>, mode: 'normal' | 'readonly') => void): string | null {
+  load(hydrate: (parsed: Partial<OrchestrationPersistedState>, mode: SnapshotHydrationMode) => void): string | null {
     const filePath = this.resolveFile?.();
     if (!filePath) {
       return null;
@@ -753,6 +762,7 @@ export class OrchestrationStateRepository {
         continue;
       }
       const snapshotVersion = version as number;
+      const mode = candidate === filePath ? 'normal' : 'backup';
 
       if (snapshotVersion > this.schemaVersion) {
         this.enterReadOnly(
@@ -795,7 +805,7 @@ export class OrchestrationStateRepository {
           return null;
         }
         try {
-          hydrate(migrated as Partial<OrchestrationPersistedState>, 'normal');
+          hydrate(migrated as Partial<OrchestrationPersistedState>, mode);
         } catch (error) {
           this.enterReadOnly(
             'migration_failed',
@@ -815,7 +825,7 @@ export class OrchestrationStateRepository {
       }
 
       try {
-        hydrate(parsed, 'normal');
+        hydrate(parsed, mode);
       } catch (error) {
         clearOrchestrationStoreState(this.state);
         console.warn(`[orchestration] failed to hydrate ${candidate}:`, error);

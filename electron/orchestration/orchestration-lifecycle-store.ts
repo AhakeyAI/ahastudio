@@ -1697,7 +1697,7 @@ export class OrchestrationLifecycleStore extends OrchestrationStoreSlice {
     }
   ): OrchestrationDispatchRecord | null {
     const ctx = this.state.dispatches.get(dispatchId);
-    if (!ctx || !ACTIVE_DISPATCH_STATUSES.has(ctx.status)) {
+    if (!ctx || ctx.stage === 'needs_reconciliation' || !ACTIVE_DISPATCH_STATUSES.has(ctx.status)) {
       return null;
     }
 
@@ -2324,6 +2324,7 @@ export class OrchestrationLifecycleStore extends OrchestrationStoreSlice {
   recoverAfterRestart(now: string): void {
     for (const dispatch of this.state.dispatches.values()) {
       if (ACTIVE_DISPATCH_STATUSES.has(dispatch.status) &&
+          dispatch.stage !== 'needs_reconciliation' &&
           dispatch.startObservation === 'permission' && !dispatch.promptSentAt &&
           !this.state.deferredPrompts.has(dispatch.id)) {
         this.failDispatch(dispatch.id, 'Deferred prompt delivery could not be recovered after restart', {

@@ -130,10 +130,8 @@ export class OrchestrationStore implements OrchestrationUnitOfWork {
   load(): void {
     this.repository.load((parsed, mode) => {
       const now = this.now();
-      hydrateOrchestrationState(this.repository.state, parsed, now, {
-        loadDeferredPrompts: mode !== 'readonly',
-      });
-      if (mode === 'normal') {
+      hydrateOrchestrationState(this.repository.state, parsed, now, mode);
+      if (mode !== 'readonly') {
         this.lifecycle.recoverAfterRestart(now);
         this.security.prune();
       }

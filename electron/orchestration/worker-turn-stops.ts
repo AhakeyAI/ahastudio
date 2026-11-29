@@ -98,7 +98,8 @@ export class WorkerTurnStopMonitor {
     if (status.state === 'working') {
       this.cancelForPane(ptyId);
       for (const active of this.deps.store.getActiveDispatchesForPane(ptyId)) {
-        if (active.turnStopReportedGeneration === (active.processGeneration ?? 1)) {
+        if (active.stage !== 'needs_reconciliation' &&
+            active.turnStopReportedGeneration === (active.processGeneration ?? 1)) {
           this.deps.store.bumpDispatchGenerationForSteering(active.id);
         }
       }
@@ -174,7 +175,7 @@ export class WorkerTurnStopMonitor {
     hasExited: boolean
   ): void {
     const fresh = this.deps.store.getDispatchContext(dispatch.id);
-    if (!fresh) {
+    if (!fresh || fresh.stage === 'needs_reconciliation') {
       return;
     }
     if (!fresh.promptSentAt && !fresh.ownsPane) {

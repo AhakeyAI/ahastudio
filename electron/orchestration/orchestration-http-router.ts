@@ -571,14 +571,11 @@ const READ_ONLY_ORCHESTRATION_ACTIONS = new Set([
   'mcp-context',
 ]);
 
-/**
- * Payload-aware read classification shared by the read-only guard and the durability barrier:
- * these variants never mutate orchestration state, while their sibling variants do.
- */
-function isReadOnlyOrchestrationAction(action: string, payload: Record<string, unknown>): boolean {
+function isReadOnlyOrchestrationAction(action: string, payload: Record<string, unknown>, stateReadOnly: boolean): boolean {
   if (READ_ONLY_ORCHESTRATION_ACTIONS.has(action)) return true;
   if (action === 'role-manage' && payload.action === 'read') return true;
-  if (action === 'board-read' && payload.markRead === false) return true;
+  // Older clients, including MCP read_board, leave markRead out.
+  if (action === 'board-read') return payload.markRead === false || (stateReadOnly && payload.markRead === undefined);
   return false;
 }
 
@@ -679,7 +676,9 @@ async function runOrchestrationHttpAction(
   };
 
   try {
-    if (service.isStateReadOnly() && !isReadOnlyOrchestrationAction(action, payload)) {
+    const stateReadOnly = service.isStateReadOnly();
+    const readOnlyAction = isReadOnlyOrchestrationAction(action, payload, stateReadOnly);
+    if (stateReadOnly && !readOnlyAction) {
       service.assertStateWritable();
     }
     if (codexCaller) {
@@ -1156,7 +1155,7 @@ async function runOrchestrationHttpAction(
           since: parsed.since,
           seqs: parsed.seqs,
           limit: parsed.limit,
-          markRead: parsed.markRead,
+          markRead: readOnlyAction ? false : parsed.markRead,
           isUser: false,
         });
         break;
@@ -1187,7 +1186,7 @@ async function runOrchestrationHttpAction(
         };
     }
 
-    if (!isReadOnlyOrchestrationAction(action, payload)) {
+    if (!readOnlyAction) {
       // Do not acknowledge a mutation before the snapshot is durable on disk.
       await service.waitForPendingWrites();
     }
