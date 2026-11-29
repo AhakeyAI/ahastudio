@@ -1075,7 +1075,7 @@ html.handheld .agent-session-view > .aha-crew-overlay { top: 52px; }
 
 /* Effort slider: a native range input drives value, drag and keyboard; the track below it is drawn for the stops. */
 .asv-effort-section { gap: 4px; padding: 4px 4px 2px; }
-.asv-effort-slider { --asv-effort-knob: 22px; position: relative; height: 28px; margin: 0 4px; }
+.asv-effort-slider { --asv-effort-knob: 22px; --asv-effort-h: 28px; position: relative; height: var(--asv-effort-h); margin: 0 4px; }
 .asv-effort-track {
   position: absolute; top: 50%; left: calc(var(--asv-effort-knob) / 2); right: calc(var(--asv-effort-knob) / 2);
   height: 6px; margin-top: -3px; border-radius: 999px;
@@ -1098,10 +1098,12 @@ html.handheld .agent-session-view > .aha-crew-overlay { top: 52px; }
 .asv-effort-input::-webkit-slider-runnable-track { height: 100%; background: transparent; }
 .asv-effort-input::-webkit-slider-thumb {
   -webkit-appearance: none; width: var(--asv-effort-knob); height: var(--asv-effort-knob);
-  margin-top: calc((28px - var(--asv-effort-knob)) / 2); border: 1.5px solid var(--asv-ink-strong); border-radius: 50%;
+  margin-top: calc((var(--asv-effort-h) - var(--asv-effort-knob)) / 2); border: 1.5px solid var(--asv-ink-strong); border-radius: 50%;
   background: var(--workspace-bg); box-shadow: 0 1px 3px rgb(0 0 0 / 25%); transition: transform 120ms ease;
 }
 .asv-effort-input:active::-webkit-slider-thumb { transform: scale(1.08); }
+.local-terminal-workspace .agent-session-view .asv-effort-input:focus,
+.local-terminal-workspace .agent-session-view .asv-effort-input:focus-visible,
 .asv-effort-input:focus { outline: none; }
 .asv-effort-input:focus-visible::-webkit-slider-thumb { box-shadow: 0 0 0 3px color-mix(in srgb, var(--workspace-accent) 40%, transparent); }
 .asv-effort-meta { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; padding: 0 8px 2px; color: var(--asv-ink-strong); font-size: 12.5px; }
@@ -1373,7 +1375,7 @@ html.handheld .agent-session-view .asv-composer-actions .asv-usage {
 }
 html.handheld .agent-session-view .asv-tool-btn.is-icon { width: 34px; }
 html.handheld .agent-session-view .asv-round-btn { width: 36px; height: 36px; min-width: 36px; min-height: 36px; }
-html.handheld .agent-session-view .asv-effort-slider { height: 32px; }
+html.handheld .agent-session-view .asv-effort-slider { --asv-effort-h: 32px; }
 html.handheld .agent-session-view .asv-pop-row { min-height: 44px; }
 html.handheld .agent-session-view .asv-suggest-row { min-height: 36px; }
 
