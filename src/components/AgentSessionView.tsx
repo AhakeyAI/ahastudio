@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
-import { ArrowDown, Cpu, Folder, History, Square, SquareTerminal, Workflow } from 'lucide-react';
+import { ArrowDown, Cpu, Folder, History, Square, SquareTerminal } from 'lucide-react';
 import { useTimelineScroll } from '../hooks/useTimelineScroll';
 import { useWorkerTimeline } from '../hooks/useWorkerTimeline';
 import { agentSessionClient, codexCatalogClient, isStandaloneSession, usageLimitsClient } from '../lib/agent-session-client';
@@ -29,7 +29,8 @@ import type {
   CodexModelOption,
   OrchestrationDispatchRecord,
 } from '../types';
-import { RunAttention } from './RunAttention';
+import { useAgentStatuses } from './AgentStatusBadge';
+import { OrchestrationCrewPanel } from './OrchestrationCrewPanel';
 import type { FeedbackBannerState } from './agent-session/ComposerBanners';
 import { SessionComposer, type ComposerHandle, type ComposerSlashControl } from './agent-session/SessionComposer';
 import { SessionTitle } from './agent-session/SessionTitle';
@@ -44,7 +45,6 @@ import {
   useSessionReplyReveals,
 } from './agent-session/session-disclosure-store';
 import { TerminalProfileIcon } from './TerminalProfileIcon';
-import { CodexRuntimePanel } from './CodexRuntimePanel';
 import './agent-session-view.css';
 
 /** Space kept between the last timeline row and the floating composer. */
@@ -101,10 +101,12 @@ export function AgentSessionView({ win, onNotify }: { win: StageWindow; onNotify
       ((targetDispatchId && q.dispatchId === targetDispatchId) || (win.workerId && q.workerHandle === win.workerId))),
     [direct, snapshot.openNativeQuestions, targetDispatchId, win.workerId],
   );
+  const agents = useAgentStatuses();
   const appearance = useSyncExternalStore(terminalSessionStore.subscribe, terminalSessionStore.getAppearance);
   const sessionId = direct ? win.workerId : undefined;
   const composerRef = useRef<ComposerHandle>(null);
   const editMessage = useCallback((text: string) => composerRef.current?.fill(text), []);
+  const appendMessage = useCallback((text: string) => composerRef.current?.append(text), []);
   const canEdit = Boolean(sessionId) && alive;
   const disclosures = useSessionDisclosures();
   const fileLinkExistence = useMemo(() => createSessionFileLinkChecker(cwd), [cwd]);
@@ -558,7 +560,6 @@ export function AgentSessionView({ win, onNotify }: { win: StageWindow; onNotify
       <SessionDisclosureContext.Provider value={disclosures}>
         <SessionReplyRevealsContext.Provider value={replyReveals}>
       <div className="agent-session-view" data-running={running || undefined}>
-        {direct && info?.provider === 'codex' && <CodexRuntimePanel sessionId={sessionId} running={running || info.status === 'starting' || Boolean(handoff)} />}
         <header className="asv-header">
           <TerminalProfileIcon id={timeline?.cliId ?? win.localCliId ?? 'codex'} size={16} />
           <SessionTitle title={title} {...(direct && info && info.status !== 'closed' ? { onRename: rename } : {})} />
@@ -582,7 +583,6 @@ export function AgentSessionView({ win, onNotify }: { win: StageWindow; onNotify
                 detail: { runId: dispatch.runId, coordinator: true },
               }))}>回到主对话处理</button>
           )}
-          {direct && info?.orchestration && <RunAttention snapshot={snapshot} runId={snapshot.currentRunByConsumer[info.id]} />}
           {dispatch?.stage === 'needs_reconciliation' && dispatch.reconciliationDiff && (
             <details><summary>查看保留的工作区差异</summary><pre>{dispatch.reconciliationDiff}</pre></details>
           )}
@@ -611,20 +611,6 @@ export function AgentSessionView({ win, onNotify }: { win: StageWindow; onNotify
               <History size={13} /> 历史
             </button>
           )}
-          {direct && info && caps.orchestration && info.status !== 'closed' && (
-            <button
-              type="button"
-              className={`asv-btn is-ghost asv-orchestration${info.orchestration ? ' is-on' : ''}`}
-              aria-pressed={info.orchestration}
-              disabled={!canToggleOrchestration || busy === 'orchestration'}
-              title={canToggleOrchestration
-                ? (info.orchestration ? '关闭后这个会话不再派发和管理 Worker' : '开启后这个会话作为协调者派发和管理 Worker')
-                : '本轮结束后才能切换编排模式'}
-              onClick={toggleOrchestration}
-            >
-              <Workflow size={13} /> {busy === 'orchestration' ? '切换中…' : info.orchestration ? '编排模式 · 开' : '编排模式'}
-            </button>
-          )}
           {alive && !(direct && resumable) && (
             <button type="button" className="asv-btn is-ghost is-quiet-danger" disabled={busy === 'stop'} onClick={stop}
               title={direct ? '结束这个会话' : '停止这个 Worker'}>
@@ -632,6 +618,24 @@ export function AgentSessionView({ win, onNotify }: { win: StageWindow; onNotify
             </button>
           )}
         </header>
+
+        {direct && sessionId && info && caps.orchestration && info.status !== 'closed' && !historyOpen && (
+          <OrchestrationCrewPanel
+            consumerId={sessionId}
+            cwd={cwd ?? undefined}
+            agentStatuses={agents}
+            isAgentPane
+            orchestrationMode={info.orchestration}
+            orchestrationToggleDisabled={!canToggleOrchestration}
+            orchestrationToggleBusy={busy === 'orchestration'}
+            orchestrationToggleTitle={canToggleOrchestration
+              ? (info.orchestration ? '关闭后这个会话不再派发和管理 Worker' : '开启后这个会话作为协调者派发和管理 Worker')
+              : '本轮结束后才能切换编排模式'}
+            onToggleOrchestrationMode={toggleOrchestration}
+            onInsertText={appendMessage}
+            onNotify={onNotify}
+          />
+        )}
 
         <div className="asv-scroll" ref={scroll.scrollerRef} onScroll={scroll.onScroll} onClickCapture={scroll.onClickCapture}>
           <div className="asv-content" ref={scroll.contentRef} style={{ paddingBottom: composerInset }}>

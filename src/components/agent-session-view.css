@@ -164,6 +164,10 @@
 
 /* ---- Timeline ---- */
 
+/* Match the terminal view's floating orchestration split-pill below the session header. */
+.agent-session-view > .aha-crew-overlay { top: 48px; right: 16px; }
+html.handheld .agent-session-view > .aha-crew-overlay { top: 52px; }
+
 .asv-scroll { flex: 1; min-height: 0; overflow-y: auto; overflow-anchor: none; scrollbar-gutter: stable both-edges; isolation: isolate; }
 .asv-content {
   display: flex;
@@ -951,7 +955,8 @@
   line-height: 1;
   transition: background-color 120ms ease, color 120ms ease;
 }
-.agent-session-view .asv-composer-ctrl:hover:not(:disabled):not(:has(select:disabled)),
+.agent-session-view .asv-composer-ctrl:hover:not(:disabled),
+.agent-session-view .asv-composer-ctrl.is-open,
 .agent-session-view .asv-composer-actions .asv-usage:hover {
   background: var(--asv-hover);
   color: var(--asv-ink-strong);
@@ -1232,27 +1237,60 @@
 .asv-attach-pill { display: inline-flex; align-items: center; gap: 4px; max-width: 260px; padding: 2px 8px; overflow: hidden; border: 1px solid var(--asv-line); border-radius: 999px; color: var(--asv-ink-2); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
 .asv-attach-pill.is-skill { font-family: var(--asv-mono); }
 
-.agent-session-view .asv-policy { position: relative; cursor: pointer; }
-.agent-session-view .asv-policy:has(select:disabled) { opacity: 0.55; cursor: default; }
-.agent-session-view .asv-policy select {
-  appearance: none;
-  field-sizing: content;
-  min-width: 0;
-  min-height: 0;
-  height: auto;
-  padding: 0;
-  border: 0;
-  background: none;
-  color: inherit;
-  font: inherit;
-  line-height: 1.2;
-  cursor: inherit;
-  outline: none;
+.agent-session-view .asv-policy {
+  position: relative;
+  gap: 5px;
+  padding: 0 9px;
+  cursor: pointer;
 }
-.agent-session-view .asv-policy select option { background: var(--asv-surface); color: var(--asv-ink); }
-.agent-session-view .asv-policy select:focus-visible { text-decoration: underline; }
-.agent-session-view .asv-policy select:disabled { cursor: default; }
-.agent-session-view .asv-policy-caret { margin-left: -1px; opacity: 0.7; pointer-events: none; }
+.agent-session-view .asv-policy:disabled { opacity: 0.52; cursor: default; }
+.agent-session-view .asv-policy > svg:first-child { flex: none; opacity: 0.85; }
+.agent-session-view .asv-policy.is-policy-full-auto {
+  background: color-mix(in srgb, var(--asv-warn) 12%, transparent);
+  color: var(--asv-warn);
+}
+.agent-session-view .asv-policy.is-policy-full-auto:hover:not(:disabled),
+.agent-session-view .asv-policy.is-policy-full-auto.is-open {
+  background: color-mix(in srgb, var(--asv-warn) 18%, transparent);
+  color: var(--asv-warn);
+}
+.agent-session-view .asv-policy-caret {
+  flex: none;
+  margin-left: -1px;
+  opacity: 0.65;
+  transition: transform 140ms ease, opacity 140ms ease;
+}
+.agent-session-view .asv-policy.is-open .asv-policy-caret {
+  transform: rotate(180deg);
+  opacity: 0.95;
+}
+.asv-policy-pop { width: 276px; }
+.agent-session-view .asv-policy-option { align-items: flex-start; gap: 10px; padding: 8px 10px; }
+.agent-session-view .asv-policy-option-icon {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  margin-top: 1px;
+  border-radius: 8px;
+  background: var(--asv-tint);
+  color: var(--asv-ink-2);
+}
+.agent-session-view .asv-policy-option.is-selected .asv-policy-option-icon {
+  background: color-mix(in srgb, var(--workspace-accent) 14%, transparent);
+  color: var(--workspace-accent);
+}
+.agent-session-view .asv-policy-option-icon.is-policy-full-auto {
+  background: color-mix(in srgb, var(--asv-warn) 12%, transparent);
+  color: var(--asv-warn);
+}
+.agent-session-view .asv-policy-check {
+  flex: none;
+  margin-top: 5px;
+  color: var(--workspace-accent);
+}
 .asv-strip-spacer { flex: 1; }
 
 /* Preserve pill/circle corners when keyboard focus rings appear. */

@@ -863,7 +863,9 @@ test('SessionComposer renders Claude Code provider label, multi-select hint, and
         import { createElement } from 'react';
         import { renderToStaticMarkup } from 'react-dom/server';
         import { SessionComposer } from './src/components/agent-session/SessionComposer.tsx';
-        export const render = (props) => renderToStaticMarkup(createElement(SessionComposer, props));`,
+        import { ComposerPolicyPicker } from './src/components/agent-session/ComposerPolicyPicker.tsx';
+        export const render = (props) => renderToStaticMarkup(createElement(SessionComposer, props));
+        export const renderPolicyPicker = (props) => renderToStaticMarkup(createElement(ComposerPolicyPicker, props));`,
       resolveDir: join(here, '..'),
       loader: 'js',
     },
@@ -871,6 +873,7 @@ test('SessionComposer renders Claude Code provider label, multi-select hint, and
   });
   const mod = await import(pathToFileURL(outfile).href);
   const render = (mod.default ?? mod).render;
+  const renderPolicyPicker = (mod.default ?? mod).renderPolicyPicker;
   const html = render({
     alive: true,
     running: true,
@@ -910,10 +913,21 @@ test('SessionComposer renders Claude Code provider label, multi-select hint, and
   assert.match(html, /Claude Code 在等你的答复/);
   assert.doesNotMatch(html, /Codex 在等你的答复/);
   assert.match(html, /（可多选）/);
-  assert.match(html, /只读/);
+  assert.match(html, /data-policy-choices="workspace-write,read-only,full-auto"/);
   assert.match(html, /可写 · 需确认/);
-  assert.match(html, /自动/);
   assert.doesNotMatch(html, /不联网/);
+
+  const openPolicyHtml = renderPolicyPicker({
+    policy: 'workspace-write',
+    choices: AGENT_DRIVER_CAPABILITIES.claude.policies,
+    disabled: false,
+    defaultOpen: true,
+    onChange: () => {},
+  });
+  assert.match(openPolicyHtml, /role="listbox"/);
+  assert.match(openPolicyHtml, /只读/);
+  assert.match(openPolicyHtml, /可写 · 需确认/);
+  assert.match(openPolicyHtml, /自动/);
 });
 
 test('regressions: truncated Write input_json_delta, empty text blocks, server_tool_use results, synthetic no-response, and declined Bash exitCode', async () => {
