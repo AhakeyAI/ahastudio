@@ -249,7 +249,7 @@ flowchart LR
   - `run_branch.cleanup`（收尾后 `aha/run/<runId>` 清理）
 - **明确禁区**：**严禁把 `codex.start_turn` 或 `pty.deliver_prompt` 纳入自动重发 Outbox**，保证 `unknown_acceptance` 不重发红线永不被破坏。进程重启后自动扫描未完成清理队列并幂等补清。
 
-#### PR 4C：看板「交付总览（Overview）」+ 视觉时间线 + 游标分流（不依赖 SQLite）—— 已完成（PR #TBD）
+#### PR 4C：看板「交付总览（Overview）」+ 视觉时间线 + 游标分流（不依赖 SQLite）—— 已完成（PR #34）
 - **落地**：`run-overview.ts` 从快照、看板、接力记录与观测事实纯派生 `OrchestrationRunOverview`（成员三态、交付线程、视觉时间线、清理/接力告警、最近事件），经 `orchestration:run-overview` 下发；看板「总览」页签（`OrchestrationBoardOverview.tsx`）展示并接入 `workerRetire` / `cleanupResolve` / `workerRelease`。Members 页签同步显示待命标签，常驻 Worker 的释放按钮改走 `workerRetire`。
 - **与草案的差异**：
   - 线程不新增协调者维护协议：目标取 `run.objective`，每个非评审任务即一条交付线程，进度、评审门禁、合入状态与阻塞（授权/问题/决策门）全部派生；待命再细分为可热唤醒 / 进程在线 / 终端在线 / 已离线。
