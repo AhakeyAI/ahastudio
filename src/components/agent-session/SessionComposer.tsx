@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type Ref } from 'react';
 import {
-  ArrowUp, ChevronDown, FileText, GitBranch, Globe, Loader2, Lock, MessageCircleQuestion, Paperclip, ShieldAlert, Square, X,
+  ArrowUp, FileText, GitBranch, Globe, Loader2, Lock, MessageCircleQuestion, Paperclip, ShieldAlert, Square, X,
 } from 'lucide-react';
 import { composerDrafts, type ComposerDraftAttachment } from '../../lib/composer-drafts';
 import { prepareImageForAttachment } from '../../lib/image-compression';
@@ -42,6 +42,7 @@ import {
 import { ComposerCatalogPanel } from './ComposerCatalogPanel';
 import { ComposerCommandMenu, type ComposerSuggestion } from './ComposerCommandMenu';
 import { ComposerModelPicker } from './ComposerModelPicker';
+import { ComposerPolicyPicker } from './ComposerPolicyPicker';
 import { SessionQueue } from './SessionQueue';
 import { useAgentSession } from './session-context';
 
@@ -1113,20 +1114,12 @@ export function SessionComposer(props: SessionComposerProps) {
             <div className="asv-composer-actions">
               {props.branch && <Chip icon={<GitBranch size={12} />} title={props.branch}>{props.branch}</Chip>}
               {props.policy && props.onPolicyChange ? (
-                <label className="asv-chip asv-policy asv-composer-ctrl" title="权限：下一条消息起生效">
-                  <Lock size={12} aria-hidden="true" />
-                  <select
-                    value={props.policy}
-                    disabled={props.running || props.controlsBusy}
-                    aria-label="权限"
-                    onChange={(event) => props.onPolicyChange!(event.target.value as AgentSessionPolicy)}
-                  >
-                    {(toolbar ? capabilities.policies : props.policyChoices ?? Object.keys(POLICY_LABELS) as AgentSessionPolicy[]).map((value) => (
-                      <option key={value} value={value}>{POLICY_LABELS[value]}</option>
-                    ))}
-                  </select>
-                  <ChevronDown size={11} className="asv-policy-caret" aria-hidden="true" />
-                </label>
+                <ComposerPolicyPicker
+                  policy={props.policy}
+                  choices={toolbar ? capabilities.policies : props.policyChoices ?? Object.keys(POLICY_LABELS) as AgentSessionPolicy[]}
+                  disabled={Boolean(props.running || props.controlsBusy)}
+                  onChange={props.onPolicyChange}
+                />
               ) : props.policy ? (
                 <Chip icon={<Lock size={12} />} {...(props.policyLockedReason ? { title: props.policyLockedReason } : {})}>
                   {POLICY_LABELS[props.policy]}

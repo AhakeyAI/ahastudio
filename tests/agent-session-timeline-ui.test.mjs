@@ -438,11 +438,11 @@ test('SessionComposer shows non-switchable read-only and writable labels for Wor
 
   const readOnlyHtml = render({ ...baseProps, direct: false, readOnly: true });
   assert.match(readOnlyHtml, /<span class="asv-chip">[\s\S]*<span>只读<\/span><\/span>/);
-  assert.doesNotMatch(readOnlyHtml, /<select\b/);
+  assert.doesNotMatch(readOnlyHtml, /aria-haspopup="listbox"/);
 
   const writableHtml = render({ ...baseProps, direct: false, readOnly: false });
   assert.match(writableHtml, /<span class="asv-chip">[\s\S]*<span>可写 · 需确认<\/span><\/span>/);
-  assert.doesNotMatch(writableHtml, /<select\b/);
+  assert.doesNotMatch(writableHtml, /aria-haspopup="listbox"/);
 
   const directHtml = render({
     ...baseProps,
@@ -454,7 +454,8 @@ test('SessionComposer shows non-switchable read-only and writable labels for Wor
     onNetworkChange: () => {},
     usageLimits: { text: '额度 35%', level: 'ok', planType: 'plus', windows: [] },
   });
-  assert.match(directHtml, /class="asv-composer-actions"[\s\S]*<select\b[\s\S]*不联网[\s\S]*asv-usage[\s\S]*class="asv-composer-submit"/);
+  assert.doesNotMatch(directHtml, /<select\b/);
+  assert.match(directHtml, /class="asv-composer-actions"[\s\S]*class="[^"]*\basv-policy\b[^"]*"[\s\S]*aria-label="权限"[\s\S]*aria-haspopup="listbox"[\s\S]*自动[\s\S]*不联网[\s\S]*asv-usage[\s\S]*class="asv-composer-submit"/);
   assert.doesNotMatch(directHtml, /class="asv-context-strip"/);
   assert.doesNotMatch(readOnlyHtml, /class="asv-context-strip"|不联网|asv-usage/);
 
