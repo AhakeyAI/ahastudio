@@ -1,8 +1,59 @@
-import { useCallback, useState } from 'react';
+import { useCallback, useState, type CSSProperties } from 'react';
 import { Check, ChevronUp } from 'lucide-react';
 import { effortLabel } from '../../lib/composer-tokens';
 import type { CodexModelOption } from '../../types';
 import { ComposerPopover } from './ComposerPopover';
+
+/** Discrete reasoning-effort slider: one stop per level the model supports, lowest on the left. */
+function EffortSlider({ model, effort, onEffortChange }: {
+  model: CodexModelOption;
+  effort: string | null;
+  onEffortChange: (effort: string) => void;
+}) {
+  const { efforts } = model;
+  const found = efforts.findIndex((option) => option.value === effort);
+  const fallback = efforts.findIndex((option) => option.value === model.defaultEffort);
+  const index = found >= 0 ? found : Math.max(fallback, 0);
+  const current = efforts[index]!;
+  const last = efforts.length - 1;
+  const percent = last > 0 ? (index / last) * 100 : 0;
+  return (
+    <div className="asv-pop-section asv-effort-section">
+      {last > 0 && (
+        <div className="asv-effort-slider" style={{ '--asv-effort-pct': `${percent}%` } as CSSProperties}>
+          <div className="asv-effort-track" aria-hidden="true">
+            <div className="asv-effort-fill" />
+            {efforts.map((option, stop) => (
+              <span
+                key={option.value}
+                className={`asv-effort-stop${stop <= index ? ' is-filled' : ''}`}
+                style={{ left: `${(stop / last) * 100}%` }}
+              />
+            ))}
+          </div>
+          <input
+            type="range"
+            className="asv-effort-input"
+            min={0}
+            max={last}
+            step={1}
+            value={index}
+            aria-label="推理强度"
+            aria-valuetext={effortLabel(current.value)}
+            onChange={(event) => {
+              const next = efforts[Number(event.target.value)];
+              if (next && next.value !== effort) onEffortChange(next.value);
+            }}
+          />
+        </div>
+      )}
+      <div className="asv-effort-meta" title={current.description || undefined}>
+        <span>推理强度</span>
+        <span className="asv-effort-value">{effortLabel(current.value)}</span>
+      </div>
+    </div>
+  );
+}
 
 /** Model list with the chosen model's reasoning levels below it; changes apply from the next message. */
 export function ComposerModelPicker({
@@ -77,27 +128,7 @@ export function ComposerModelPicker({
         </div>
       </div>
       {model && model.efforts.length > 0 && (
-        <div className="asv-pop-section">
-          <div className="asv-pop-heading">推理强度</div>
-          <div className="asv-effort-row" role="radiogroup" aria-label="推理强度">
-            {model.efforts.map((option) => (
-              <button
-                key={option.value}
-                type="button"
-                role="radio"
-                aria-checked={option.value === effort}
-                className={`asv-effort${option.value === effort ? ' is-selected' : ''}`}
-                title={option.description || undefined}
-                onClick={() => onEffortChange(option.value)}
-              >
-                {effortLabel(option.value)}
-              </button>
-            ))}
-          </div>
-          {model.efforts.find((option) => option.value === effort)?.description && (
-            <div className="asv-pop-note">{model.efforts.find((option) => option.value === effort)!.description}</div>
-          )}
-        </div>
+        <EffortSlider model={model} effort={effort} onEffortChange={onEffortChange} />
       )}
     </ComposerPopover>
   );

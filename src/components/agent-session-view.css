@@ -1073,14 +1073,39 @@ html.handheld .agent-session-view > .aha-crew-overlay { top: 52px; }
 .asv-pop-note.is-bad { color: var(--asv-bad); }
 .asv-pop-foot { padding: 6px 8px 2px; border-top: 1px solid var(--asv-line); color: var(--asv-ink-2); font-size: 11.5px; }
 
-.asv-effort-row { display: flex; flex-wrap: wrap; gap: 4px; padding: 2px 6px 4px; }
-.agent-session-view .asv-effort {
-  display: inline-flex; align-items: center; justify-content: center;
-  height: 28px; min-height: 28px; padding: 0 11px; border: 1px solid var(--asv-line); border-radius: 999px; background: none;
-  color: var(--asv-ink); font: inherit; font-size: 12px; cursor: pointer;
+/* Effort slider: a native range input drives value, drag and keyboard; the track below it is drawn for the stops. */
+.asv-effort-section { gap: 4px; padding: 4px 4px 2px; }
+.asv-effort-slider { --asv-effort-knob: 22px; position: relative; height: 28px; margin: 0 4px; }
+.asv-effort-track {
+  position: absolute; top: 50%; left: calc(var(--asv-effort-knob) / 2); right: calc(var(--asv-effort-knob) / 2);
+  height: 6px; margin-top: -3px; border-radius: 999px;
+  background: color-mix(in srgb, var(--asv-ink) 16%, transparent);
 }
-.agent-session-view .asv-effort:hover { background: var(--asv-hover); }
-.agent-session-view .asv-effort.is-selected { border-color: var(--asv-ink-strong); background: var(--asv-ink-strong); color: var(--workspace-bg); }
+.asv-effort-fill {
+  position: absolute; inset: 0 auto 0 calc(var(--asv-effort-knob) / -2);
+  width: calc(var(--asv-effort-pct) + var(--asv-effort-knob) / 2); border-radius: 999px;
+  background: color-mix(in srgb, var(--workspace-accent) 55%, var(--workspace-bg));
+}
+.asv-effort-stop {
+  position: absolute; top: 50%; width: 4px; height: 4px; margin: -2px 0 0 -2px; border-radius: 50%;
+  background: color-mix(in srgb, var(--asv-ink) 45%, transparent);
+}
+.asv-effort-stop.is-filled { background: color-mix(in srgb, var(--workspace-bg) 75%, transparent); }
+.agent-session-view .asv-effort-input {
+  position: absolute; inset: 0; width: 100%; height: 100%; min-height: 0; margin: 0; padding: 0;
+  background: transparent; cursor: pointer; appearance: none; -webkit-appearance: none;
+}
+.asv-effort-input::-webkit-slider-runnable-track { height: 100%; background: transparent; }
+.asv-effort-input::-webkit-slider-thumb {
+  -webkit-appearance: none; width: var(--asv-effort-knob); height: var(--asv-effort-knob);
+  margin-top: calc((28px - var(--asv-effort-knob)) / 2); border: 1.5px solid var(--asv-ink-strong); border-radius: 50%;
+  background: var(--workspace-bg); box-shadow: 0 1px 3px rgb(0 0 0 / 25%); transition: transform 120ms ease;
+}
+.asv-effort-input:active::-webkit-slider-thumb { transform: scale(1.08); }
+.asv-effort-input:focus { outline: none; }
+.asv-effort-input:focus-visible::-webkit-slider-thumb { box-shadow: 0 0 0 3px color-mix(in srgb, var(--workspace-accent) 40%, transparent); }
+.asv-effort-meta { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; padding: 0 8px 2px; color: var(--asv-ink-strong); font-size: 12.5px; }
+.asv-effort-value { color: var(--asv-ink-2); }
 
 .asv-catalog-pop { width: 380px; }
 .asv-catalog-head { display: flex; align-items: center; gap: 6px; padding: 2px 2px 0; }
@@ -1294,7 +1319,7 @@ html.handheld .agent-session-view > .aha-crew-overlay { top: 52px; }
 .asv-strip-spacer { flex: 1; }
 
 /* Preserve pill/circle corners when keyboard focus rings appear. */
-.agent-session-view :is(.asv-round-btn, .asv-tool-btn, .asv-composer-ctrl, .asv-effort, .asv-composer-actions .asv-usage):focus-visible {
+.agent-session-view :is(.asv-round-btn, .asv-tool-btn, .asv-composer-ctrl, .asv-composer-actions .asv-usage):focus-visible {
   border-radius: 999px;
 }
 
@@ -1348,7 +1373,7 @@ html.handheld .agent-session-view .asv-composer-actions .asv-usage {
 }
 html.handheld .agent-session-view .asv-tool-btn.is-icon { width: 34px; }
 html.handheld .agent-session-view .asv-round-btn { width: 36px; height: 36px; min-width: 36px; min-height: 36px; }
-html.handheld .agent-session-view .asv-effort { height: 32px; min-height: 32px; }
+html.handheld .agent-session-view .asv-effort-slider { height: 32px; }
 html.handheld .agent-session-view .asv-pop-row { min-height: 44px; }
 html.handheld .agent-session-view .asv-suggest-row { min-height: 36px; }
 
