@@ -148,7 +148,7 @@ export function StageTabBar({
               </span>
               <span className="stage-tab-title">{win.title}</span>
               {renderTabBadge?.(win)}
-              {isSession && <span className="stage-tab-status is-session" title="无头 Worker 会话">会话</span>}
+              {isSession && <span className="stage-tab-status is-session" title="Agent 会话">会话</span>}
               {state && <span className={`stage-tab-status is-${state.error ? 'error' : state.phase}`}
                 aria-label={state.error ? '错误' : PHASE_LABELS[state.phase]}
                 title={state.error ?? (state.phase === 'exited' ? `退出码：${state.exitCode ?? '未知'}` : PHASE_LABELS[state.phase])}>
