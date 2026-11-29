@@ -41,6 +41,7 @@ import {
   proposalControlsDefault,
   type ProposalWorkerControlsDraft,
 } from '../lib/session-capabilities';
+import { CompactSelect } from './CompactSelect';
 import { ProposalWorkerControls } from './ProposalWorkerControls';
 import { TerminalProfileIcon } from './TerminalProfileIcon';
 import { WorkerNativeQuestionCard } from './WorkerNativeQuestionCard';
@@ -171,6 +172,7 @@ export function OrchestrationCrewPanel({
     if (!expanded) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
+        if (document.querySelector('[data-compact-select-menu]')) return;
         event.preventDefault();
         event.stopPropagation();
         setExpanded(false);
@@ -178,6 +180,7 @@ export function OrchestrationCrewPanel({
     };
     const onPointerDown = (event: MouseEvent) => {
       const target = event.target as Node | null;
+      if (target instanceof Element && target.closest('[data-compact-select-menu]')) return;
       if (target && rootRef.current && !rootRef.current.contains(target)) {
         setExpanded(false);
       }
@@ -676,23 +679,20 @@ export function OrchestrationCrewPanel({
                       {proposal.planSummary?.trim() || proposal.task}
                     </p>
                     <div className="aha-crew-proposal-controls">
-                      <select
+                      <CompactSelect
                         className="aha-crew-select"
-                        aria-label={`选择 @${roleLabel} 的 Coding Agent`}
+                        ariaLabel={`选择 @${roleLabel} 的 Coding Agent`}
                         value={draft.agent}
                         disabled={busyId === proposal.id}
-                        onChange={(e) => updateProposalDraft(proposal, { agent: e.target.value })}
-                      >
-                        {!hasSelectedInRoster && (
-                          <option value={draft.agent}>{draft.agent}</option>
-                        )}
-                        {availableAgents.map((agent) => (
-                          <option key={agent.cliId} value={agent.cliId}>
-                            {agent.label}
-                            {agent.idlePanes.length > 0 ? ' (空闲窗格)' : ''}
-                          </option>
-                        ))}
-                      </select>
+                        options={[
+                          ...(!hasSelectedInRoster ? [{ value: draft.agent, label: draft.agent }] : []),
+                          ...availableAgents.map((agent) => ({
+                            value: agent.cliId,
+                            label: `${agent.label}${agent.idlePanes.length > 0 ? ' (空闲窗格)' : ''}`,
+                          })),
+                        ]}
+                        onChange={(nextAgent) => updateProposalDraft(proposal, { agent: nextAgent })}
+                      />
                       <label className="aha-crew-wt-check" title="在独立 Git worktree 中执行">
                         <input
                           type="checkbox"
@@ -1051,20 +1051,17 @@ export function OrchestrationCrewPanel({
                       return (
                         <div className="aha-crew-worker-controls">
                           {editable && caps!.policies.includes(controls.policy) ? (
-                            <select
+                            <CompactSelect
                               className="aha-crew-select"
-                              aria-label={`${entry.label} 的权限`}
+                              ariaLabel={`${entry.label} 的权限`}
                               title="权限：下一条消息起生效"
                               value={controls.policy}
                               disabled={busy}
-                              onChange={(e) =>
-                                void handleWorkerControls(entry, { policy: e.target.value as AgentSessionPolicy })
+                              options={caps!.policies.map((value) => ({ value, label: POLICY_LABELS[value] }))}
+                              onChange={(nextPolicy) =>
+                                void handleWorkerControls(entry, { policy: nextPolicy as AgentSessionPolicy })
                               }
-                            >
-                              {caps!.policies.map((value) => (
-                                <option key={value} value={value}>{POLICY_LABELS[value]}</option>
-                              ))}
-                            </select>
+                            />
                           ) : (
                             <span
                               className="aha-crew-badge"

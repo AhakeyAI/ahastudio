@@ -60,6 +60,7 @@ import {
   proposalControlsDefault,
   type ProposalWorkerControlsDraft,
 } from '../lib/session-capabilities';
+import { CompactSelect } from './CompactSelect';
 import { ProposalWorkerControls } from './ProposalWorkerControls';
 import { TerminalProfileIcon } from './TerminalProfileIcon';
 import { WorkerNativeQuestionCard } from './WorkerNativeQuestionCard';
@@ -1235,25 +1236,22 @@ export function OrchestrationBoardPanel({
             </details>
           )}
           <div className="obp-inline-card-controls">
-            <select
+            <CompactSelect
               className="obp-select"
-              aria-label={`选择 @${roleLabel} 的 Coding Agent`}
+              ariaLabel={`选择 @${roleLabel} 的 Coding Agent`}
               value={draft.agent}
               disabled={busyId === `prop:${proposal.id}`}
-              onChange={(e) =>
+              options={[
+                ...(!hasSelected ? [{ value: draft.agent, label: draft.agent }] : []),
+                ...availableAgents.map((agent) => ({ value: agent.cliId, label: agent.label })),
+              ]}
+              onChange={(nextAgent) =>
                 setProposalDrafts((prev) => ({
                   ...prev,
-                  [proposal.id]: { ...draft, agent: e.target.value },
+                  [proposal.id]: { ...draft, agent: nextAgent },
                 }))
               }
-            >
-              {!hasSelected && <option value={draft.agent}>{draft.agent}</option>}
-              {availableAgents.map((agent) => (
-                <option key={agent.cliId} value={agent.cliId}>
-                  {agent.label}
-                </option>
-              ))}
-            </select>
+            />
             <label className="wrp-check obp-wt-check">
               <input
                 type="checkbox"
@@ -1325,18 +1323,18 @@ export function OrchestrationBoardPanel({
       <header className="obp-header">
         <div className="obp-header-top">
           {model.runs.length > 1 ? (
-            <select
+            <CompactSelect
               className="obp-run-select"
-              aria-label="选择协作任务"
+              ariaLabel="选择协作任务"
+              matchTriggerWidth
               value={model.run?.id ?? ''}
-              onChange={(e) => setSelectedRunId(e.target.value || null)}
-            >
-              {model.runs.map((r) => (
-                <option key={r.id} value={r.id}>
-                  {r.objective || r.id}
-                </option>
-              ))}
-            </select>
+              options={model.runs.map((r) => ({
+                value: r.id,
+                label: r.objective || r.id,
+                title: r.objective || r.id,
+              }))}
+              onChange={(nextRunId) => setSelectedRunId(nextRunId || null)}
+            />
           ) : (
             <h3 className="obp-run-title" title={model.run?.objective ?? ''}>
               {model.run?.objective || '待确认派发'}
@@ -1549,32 +1547,29 @@ export function OrchestrationBoardPanel({
                 </button>
               )}
             </label>
-            <select
+            <CompactSelect
               className="obp-filter-select"
-              aria-label="按成员筛选"
+              ariaLabel="按成员筛选"
               value={roleFilter}
-              onChange={(e) => setRoleFilter(e.target.value)}
-            >
-              <option value="all">全部成员</option>
-              {filterRoles.map(([key, label]) => (
-                <option key={key} value={key}>
-                  @{label}
-                </option>
-              ))}
-            </select>
-            <select
+              options={[
+                { value: 'all', label: '全部成员' },
+                ...filterRoles.map(([key, label]) => ({ value: key, label: `@${label}` })),
+              ]}
+              onChange={setRoleFilter}
+            />
+            <CompactSelect
               className="obp-filter-select"
-              aria-label="按类型筛选"
+              ariaLabel="按类型筛选"
               value={kindFilter}
-              onChange={(e) => setKindFilter(e.target.value)}
-            >
-              <option value="all">全部类型</option>
-              {(Object.keys(KIND_LABELS) as OrchestrationBoardPostKind[]).map((kind) => (
-                <option key={kind} value={kind}>
-                  {KIND_LABELS[kind]}
-                </option>
-              ))}
-            </select>
+              options={[
+                { value: 'all', label: '全部类型' },
+                ...(Object.keys(KIND_LABELS) as OrchestrationBoardPostKind[]).map((kind) => ({
+                  value: kind,
+                  label: KIND_LABELS[kind],
+                })),
+              ]}
+              onChange={setKindFilter}
+            />
           </div>
 
           <div
@@ -2335,16 +2330,17 @@ export function OrchestrationBoardPanel({
                 />
                 <span>Expand @all</span>
               </label>
-              <select
+              <CompactSelect
                 className="obp-speed-select"
-                aria-label="回放倍速"
+                ariaLabel="回放倍速"
                 value={String(speed)}
-                onChange={(e) => setSpeed(Number(e.target.value))}
-              >
-                <option value="0.5">0.5×</option>
-                <option value="1">1×</option>
-                <option value="2">2×</option>
-              </select>
+                options={[
+                  { value: '0.5', label: '0.5×' },
+                  { value: '1', label: '1×' },
+                  { value: '2', label: '2×' },
+                ]}
+                onChange={(nextSpeed) => setSpeed(Number(nextSpeed))}
+              />
             </div>
           </div>
 

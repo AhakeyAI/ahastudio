@@ -1,6 +1,7 @@
 import { POLICY_LABELS } from '../lib/agent-session-client';
 import { proposalControlOptions, proposalDraftForAgent, type ProposalWorkerControlsDraft } from '../lib/session-capabilities';
 import type { AgentSessionPolicy, OrchestrationDispatchProposal, OrchestrationDispatchRecord } from '../types';
+import { CompactSelect } from './CompactSelect';
 
 export interface ProposalWorkerControlsProps {
   variant: 'board' | 'crew';
@@ -25,18 +26,15 @@ export function ProposalWorkerControls({
   const checkClass = variant === 'board' ? 'wrp-check obp-wt-check' : 'aha-crew-wt-check';
   return (
     <>
-      <select
+      <CompactSelect
         className={selectClass}
-        aria-label={`选择 @${roleLabel} 的权限`}
-        title={options.locked ? '审查任务锁定只读' : '无头 Worker 的权限'}
+        ariaLabel={`选择 @${roleLabel} 的权限`}
+        title={options.locked ? '审查任务锁定只读' : 'Worker 权限'}
         value={options.locked ? 'read-only' : draft.policy}
         disabled={disabled || options.locked}
-        onChange={(event) => onChange({ policy: event.target.value as AgentSessionPolicy })}
-      >
-        {options.policies.map((value) => (
-          <option key={value} value={value}>{POLICY_LABELS[value]}</option>
-        ))}
-      </select>
+        options={options.policies.map((value) => ({ value, label: POLICY_LABELS[value] }))}
+        onChange={(nextPolicy) => onChange({ policy: nextPolicy as AgentSessionPolicy })}
+      />
       {options.network && (
         <label className={checkClass} title="允许该 Worker 的命令在沙箱内联网">
           <input
