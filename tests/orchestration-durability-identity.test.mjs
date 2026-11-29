@@ -78,7 +78,7 @@ test('mutating HTTP actions return only after the snapshot is durable, and corru
     writeFileSync(h.file, '{"version":1,"runs":', 'utf8');
     const recovered = new OrchestrationStore({ resolveFile: () => h.file });
     recovered.load();
-    assert.ok(recovered.lastLoadRecovery);
+    assert.equal(recovered.getPersistenceHealth().status, 'recovered_from_backup');
     assert.ok(recovered.getRun('run_durable'));
     assert.ok(recovered.getTask('t_durable'));
     assert.ok(JSON.parse(readFileSync(h.file, 'utf8')).runs.some((r) => r.id === 'run_durable'));
@@ -89,7 +89,8 @@ test('mutating HTTP actions return only after the snapshot is durable, and corru
     writeFileSync(`${h.file}.bak`, 'also not json', 'utf8');
     const lost = new OrchestrationStore({ resolveFile: () => h.file });
     lost.load();
-    assert.ok(lost.lastLoadRecovery);
+    assert.equal(lost.getPersistenceHealth().status, 'state_unreadable');
+    assert.ok(lost.getPersistenceHealth().detail?.includes('.corrupt-'));
     assert.equal(lost.getRun('run_durable'), undefined);
     assert.ok(readdirSync(h.dir).some((name) => name.includes('.corrupt-')));
     lost.close();

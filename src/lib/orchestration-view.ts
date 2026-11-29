@@ -523,6 +523,11 @@ export function mergeRunSnapshot(
     ),
     activeCoordinatorRun: incoming.activeCoordinatorRun,
     currentRunByConsumer: incoming.currentRunByConsumer,
+    ...(incoming.persistenceHealth !== undefined
+      ? { persistenceHealth: incoming.persistenceHealth }
+      : prev.persistenceHealth !== undefined
+        ? { persistenceHealth: prev.persistenceHealth }
+        : {}),
   };
 }
 

@@ -1265,6 +1265,17 @@ export interface OrchestrationDispatchProposal {
   reason?: string | null;
 }
 
+export type OrchestrationPersistenceStatus = 'ok' | 'write_failed' | 'recovered_from_backup' | 'state_unreadable' | 'read_only';
+
+export interface OrchestrationPersistenceHealth {
+  status: OrchestrationPersistenceStatus;
+  detail: string | null;
+  readOnlyReason?: 'newer_snapshot' | 'migration_failed';
+  snapshotVersion?: number;
+  supportedVersion: number;
+  since: string | null;
+}
+
 export interface OrchestrationSnapshot {
   runs: OrchestrationRunRecord[];
   tasks: OrchestrationTaskWithDispatch[];
@@ -1281,6 +1292,7 @@ export interface OrchestrationSnapshot {
   activeCoordinatorRun: OrchestrationCoordinatorRunRecord | null;
   currentRunByConsumer: Record<string, string>;
   cleanupAttention?: OrchestrationCleanupAttention[];
+  persistenceHealth?: OrchestrationPersistenceHealth;
 }
 
 export type OrchestrationCleanupKind =

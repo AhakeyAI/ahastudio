@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Mic, MicOff, RotateCw, Settings, Volume2, VolumeX } from 'lucide-react';
 import { LocalTerminalWorkspace } from './components/LocalTerminalWorkspace';
+import { OrchestrationPersistenceBanner } from './components/OrchestrationPersistenceBanner';
 import { useAsr } from './hooks/useAsr';
 import { useSpacebarMute } from './hooks/useSpacebarMute';
 import { useStageWindows } from './hooks/useStageWindows';
@@ -174,6 +175,9 @@ export function App() {
   );
 
   return (
-    <LocalTerminalWorkspace toolbarExtra={toolbarExtra} />
+    <>
+      <OrchestrationPersistenceBanner />
+      <LocalTerminalWorkspace toolbarExtra={toolbarExtra} />
+    </>
   );
 }

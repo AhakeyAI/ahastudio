@@ -70,11 +70,20 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   `unknown_acceptance` (timeout or disconnect after sending) must never be re-sent to a PTY.
 - In-page human takeover is single-writer: confirm the previous controller has stopped sending
   before unlocking input or resuming in place.
+- Orchestration state schema policy: adding optional fields does not bump `ORCHESTRATION_STATE_VERSION`;
+  bump it only when older code would misread the file or lose semantics, then add a
+  `migrations[oldVersion]` step, read and write the new shape in `hydrateOrchestrationState` /
+  `exportOrchestrationState` (unknown fields are dropped by serialization), and add a fixture test
+  that round-trips through a write. The first bump must wait at least one release
+  after the migration framework ships, because older builds still quarantine newer files. Snapshots
+  from newer versions open read-only: history is visible, but orchestration mutations and startup
+  recovery side effects stay disabled.
 
 ## Code map
 
 - `electron/orchestration/` — orchestration core (`orchestration-service.ts`, store, coordinator,
   MCP server `aha-mcp-server.cjs`, Codex app-server pilot, worker timeline).
+  `orchestration-state-migrations.ts` owns the snapshot schema version and migration steps.
 - `electron/orchestration/orchestration-store.ts` is a Facade over `orchestration-lifecycle-store.ts`,
   `orchestration-mailbox-store.ts` and `orchestration-security-store.ts`, which share one state and
   writer via `orchestration-state-repository.ts`. Group multi-entity writes in `store.runMutation(fn)`

@@ -293,7 +293,8 @@ export type OrchestrationErrorCode =
   | 'prompt_delivery_failed'
   | 'invalid_transition'
   | 'request_aborted'
-  | 'operation_rejected';
+  | 'operation_rejected'
+  | 'state_read_only';
 
 export class OrchestrationError extends Error {
   readonly code: OrchestrationErrorCode;
@@ -702,7 +703,7 @@ export interface OrchestrationObservationFact {
 }
 
 export interface OrchestrationPersistedState {
-  version: 1;
+  version: number;
   nextSequence: number;
   currentRunByConsumer: Record<string, string>;
   runs: OrchestrationRunRecord[];
@@ -728,6 +729,17 @@ export interface OrchestrationPersistedState {
   nextObservationFactSeq?: number;
 }
 
+export type OrchestrationPersistenceStatus = 'ok' | 'write_failed' | 'recovered_from_backup' | 'state_unreadable' | 'read_only';
+
+export interface OrchestrationPersistenceHealth {
+  status: OrchestrationPersistenceStatus;
+  detail: string | null;
+  readOnlyReason?: 'newer_snapshot' | 'migration_failed';
+  snapshotVersion?: number;
+  supportedVersion: number;
+  since: string | null;
+}
+
 export interface OrchestrationSnapshot {
   cleanupAttention?: Array<Pick<import('./cleanup-outbox.js').OrchestrationCleanupOutboxEntry,
     'id' | 'kind' | 'runId' | 'dispatchId' | 'worktreePath' | 'attempts' | 'lastError' | 'updatedAt' | 'nextAttemptAt'> & {
@@ -747,4 +759,5 @@ export interface OrchestrationSnapshot {
   coordinatorRuns: OrchestrationCoordinatorRunRecord[];
   activeCoordinatorRun: OrchestrationCoordinatorRunRecord | null;
   currentRunByConsumer: Record<string, string>;
+  persistenceHealth?: OrchestrationPersistenceHealth;
 }

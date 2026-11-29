@@ -668,6 +668,9 @@ async function runOrchestrationHttpAction(
   };
 
   try {
+    if (service.isStateReadOnly() && !READ_ONLY_ORCHESTRATION_ACTIONS.has(action)) {
+      service.assertStateWritable();
+    }
     if (codexCaller) {
       requireCallerPane();
       // Sub-Worker actions open only while the Worker's own dispatch allows them.
@@ -1225,7 +1228,8 @@ function orchestrationErrorResponse(error: unknown): OrchestrationHttpDispatchRe
             error.code === 'duplicate_run' ||
             error.code === 'duplicate_task' ||
             error.code === 'coordinator_already_running' ||
-            error.code === 'request_mismatch'
+            error.code === 'request_mismatch' ||
+            error.code === 'state_read_only'
           ? 409
           : error.code === 'terminal_unavailable' || error.code === 'prompt_delivery_failed'
             ? 503

@@ -31,9 +31,11 @@ import type {
   OrchestrationTaskStatus,
   OrchestrationTaskWithDispatch,
   OrchestrationWorkerReportOutcome,
+  OrchestrationPersistenceHealth,
   WorkerTurnStopReason,
 } from './orchestration-types.js';
 import { OrchestrationStateRepository, emptyPersistedState, exportMemberCursorsByRun, hydrateOrchestrationState } from './orchestration-state-repository.js';
+import type { OrchestrationStateMigration } from './orchestration-state-migrations.js';
 import { OrchestrationLifecycleStore } from './orchestration-lifecycle-store.js';
 import { OrchestrationMailboxStore, isBroadcastMailbox } from './orchestration-mailbox-store.js';
 import { OrchestrationSecurityStore } from './orchestration-security-store.js';
@@ -51,6 +53,7 @@ export interface OrchestrationStoreOptions {
   maxMessages?: number;
   maxDeliveries?: number;
   maxRuns?: number;
+  schema?: { version?: number; migrations?: Readonly<Record<number, OrchestrationStateMigration>> };
 }
 
 const DEFAULT_MAX_MESSAGES_PER_RUN = 200;
@@ -80,7 +83,7 @@ export class OrchestrationStore implements OrchestrationUnitOfWork {
   constructor(options: OrchestrationStoreOptions = {}) {
     this.customClock = typeof options.now === 'function';
     this.now = options.now ?? (() => new Date().toISOString());
-    this.repository = new OrchestrationStateRepository(options.resolveFile);
+    this.repository = new OrchestrationStateRepository(options.resolveFile, options.schema);
     const limits: OrchestrationStoreLimits = {
       maxMessagesPerRun: Math.max(0, Math.floor(options.maxMessagesPerRun ?? DEFAULT_MAX_MESSAGES_PER_RUN)),
       maxMessages: Math.max(0, Math.floor(options.maxMessages ?? DEFAULT_MAX_MESSAGES)),
@@ -124,18 +127,32 @@ export class OrchestrationStore implements OrchestrationUnitOfWork {
     return store;
   }
 
-  /** Set when load() had to fall back to the backup or quarantine an unreadable snapshot. */
-  lastLoadRecovery: string | null = null;
-
   load(): void {
-    const recovery = this.repository.load((parsed) => {
+    this.repository.load((parsed, mode) => {
       const now = this.now();
-      hydrateOrchestrationState(this.repository.state, parsed, now);
-      this.lifecycle.recoverAfterRestart(now);
-      this.security.prune();
+      hydrateOrchestrationState(this.repository.state, parsed, now, {
+        loadDeferredPrompts: mode !== 'readonly',
+      });
+      if (mode === 'normal') {
+        this.lifecycle.recoverAfterRestart(now);
+        this.security.prune();
+      }
     });
-    if (recovery) this.lastLoadRecovery = recovery;
-    this.lifecycle.reconcileBriefFiles();
+    if (!this.repository.isReadOnly()) {
+      this.lifecycle.reconcileBriefFiles();
+    }
+  }
+
+  isReadOnly(): boolean {
+    return this.repository.isReadOnly();
+  }
+
+  getPersistenceHealth(): OrchestrationPersistenceHealth {
+    return this.repository.getPersistenceHealth();
+  }
+
+  onPersistenceHealthChange(listener: (health: OrchestrationPersistenceHealth) => void): () => void {
+    return this.repository.onPersistenceHealthChange(listener);
   }
 
   runMutation<T>(fn: (tx: OrchestrationStoreTx) => T): T {
@@ -191,6 +208,7 @@ export class OrchestrationStore implements OrchestrationUnitOfWork {
       coordinatorRuns,
       activeCoordinatorRun,
       currentRunByConsumer: Object.fromEntries(state.currentRunByConsumer.entries()),
+      persistenceHealth: this.getPersistenceHealth(),
     };
   }
 
