@@ -397,6 +397,8 @@ export interface SettledWorkerFollowUpInput {
 
 import { CleanupOutbox } from './cleanup-outbox.js';
 import { executeCleanup, guardCleanup } from './cleanup-git.js';
+import { boardAssetScope, parseBoardAssetId, parseBoardScreenshots, readBoardScreenshot, type BoardAsset } from './board-assets.js';
+import { buildRunOverview, type OrchestrationRunOverview } from './run-overview.js';
 
 export class OrchestrationService {
   private readonly cleanup: CleanupOutbox;
@@ -4311,6 +4313,33 @@ export class OrchestrationService {
   ): OrchestrationObservationFact[] {
     const runId = callerPaneId === undefined ? input.runId : this.authorizeRunAccess(input.runId, callerPaneId);
     return this.store.listObservationFacts({ ...input, runId });
+  }
+
+  /** The run's delivery overview for the desktop user (no review firewall, so not exposed over HTTP). */
+  getRunOverview(runId: string): OrchestrationRunOverview | null {
+    return buildRunOverview({
+      runId,
+      snapshot: this.getSnapshot(runId),
+      posts: this.store.listBoardPosts(runId, { limit: 500 }),
+      handoffs: this.store.listWorkerHandoffs({ runId, status: 'needs_attention' }),
+      facts: this.store.listObservationFacts({ runId, limit: 100 }),
+      roleOf: (dispatch) => this.delegation.resolveRoleNameForDispatch(dispatch),
+      isPaneAlive: (paneId) => this.isPaneAlive(paneId),
+      now: new Date(this.clock()).toISOString(),
+    });
+  }
+
+  /** Reads a board screenshot by its asset id; the path comes from the post, never from the caller. */
+  async readBoardAsset({ runId, assetId }: { runId: string; assetId: string }): Promise<{ asset: BoardAsset }> {
+    const id = parseBoardAssetId(assetId);
+    const run = this.store.requireRun(runId);
+    const post = id && this.store.listBoardPosts(runId, { seqs: [id.boardSeq] })[0];
+    const ref = post && parseBoardScreenshots(id.boardSeq, post.body)[id.index];
+    if (!post || !ref) throw new OrchestrationError('not_found', '找不到这张截图');
+    const scope = boardAssetScope({
+      run, dispatches: this.store.listDispatches({ runId }), tasks: this.store.listTasks({ runId }), posterHandle: post.fromHandle,
+    });
+    return { asset: await readBoardScreenshot({ ref, ...scope }) };
   }
 
   /** Hands a stopped or settled headless Worker's task to another Coding Agent in the same worktree. */

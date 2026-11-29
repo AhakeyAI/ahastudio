@@ -847,6 +847,15 @@ export function registerOrchestrationIpc(ctx: IpcContext): { dispose: () => void
     handler: payload => act(() => requireService().workerRetire(payload)),
   });
 
+  handleSecure('orchestration:run-overview', {
+    schema: z.object({ runId: nonEmptyId }).strict(), authorize, authorizeError,
+    handler: ({ runId }) => runAction(() => ({ overview: requireService().getRunOverview(runId) })),
+  });
+  handleSecure('orchestration:board-asset', {
+    schema: z.object({ runId: nonEmptyId, assetId: z.string().regex(/^\d{1,9}\.\d{1,2}$/) }).strict(), authorize, authorizeError,
+    handler: payload => runAction(() => requireService().readBoardAsset(payload)),
+  });
+
   handleSecure('orchestration:worker-release', {
     schema: workerReleaseSchema,
     authorize,

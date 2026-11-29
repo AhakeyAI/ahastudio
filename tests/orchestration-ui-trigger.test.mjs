@@ -27,8 +27,9 @@ const crewUrl = emit('orchestration-crew-model', (s) =>
     .replace("'./git-panel-model'", "'./git-panel-model.mjs'")
     .replace("'./orchestration-view'", "'./orchestration-view.mjs'"),
 );
+emit('orchestration-transport');
 const clientUrl = emit('orchestration-client', (s) =>
-  s.replace("'./orchestration-view'", "'./orchestration-view.mjs'"),
+  s.replace("'./orchestration-view'", "'./orchestration-view.mjs'").replace("'./orchestration-transport'", "'./orchestration-transport.mjs'"),
 );
 const linksUrl = emit('terminal-links/orchestration-terminal-links', (s) =>
   s.replace("'../orchestration-crew-model'", "'../orchestration-crew-model.mjs'"),

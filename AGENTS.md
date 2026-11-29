@@ -85,6 +85,9 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   `worker-lifecycle-service.ts` (receipt text: `orchestration-text-views.ts`). Each sub-service reaches
   the service only through its explicit `*Host` interface and imports it as a type only.
 - `cleanup-outbox.ts` in `electron/orchestration/` persists and retries only Git cleanup intents; `cleanup-git.ts` verifies ownership, worktree identity, liveness fences and branch CAS.
+- `run-overview.ts` derives the Board overview (member lifecycle, delivery threads, visuals, alerts) and
+  `board-assets.ts` resolves `Screenshot:` board lines by asset id inside the run's workspaces;
+  renderer reads go through `src/lib/orchestration-transport.ts` (IPC today, remote-ready contract).
 - `src/components/AgentSessionView.tsx` + `src/components/agent-session/` — headless Worker
   session UI; pure logic lives in `src/lib/worker-timeline-model.ts` and
   `src/lib/timeline-scroll-anchoring.ts`.

@@ -249,7 +249,13 @@ flowchart LR
   - `run_branch.cleanup`（收尾后 `aha/run/<runId>` 清理）
 - **明确禁区**：**严禁把 `codex.start_turn` 或 `pty.deliver_prompt` 纳入自动重发 Outbox**，保证 `unknown_acceptance` 不重发红线永不被破坏。进程重启后自动扫描未完成清理队列并幂等补清。
 
-#### PR 4C：看板「交付总览（Overview）」+ 视觉时间线 + 游标分流（不依赖 SQLite）
+#### PR 4C：看板「交付总览（Overview）」+ 视觉时间线 + 游标分流（不依赖 SQLite）—— 已完成（PR #34）
+- **落地**：`run-overview.ts` 从快照、看板、接力记录与观测事实纯派生 `OrchestrationRunOverview`（成员三态、交付线程、视觉时间线、清理/接力告警、最近事件），经 `orchestration:run-overview` 下发；看板「总览」页签（`OrchestrationBoardOverview.tsx`）展示并接入 `workerRetire` / `cleanupResolve` / `workerRelease`。Members 页签同步显示待命标签，常驻 Worker 的释放按钮改走 `workerRetire`。
+- **与草案的差异**：
+  - 线程不新增协调者维护协议：目标取 `run.objective`，每个非评审任务即一条交付线程，进度、评审门禁、合入状态与阻塞（授权/问题/决策门）全部派生；待命再细分为可热唤醒 / 进程在线 / 终端在线 / 已离线。
+  - 截图资产：没有独立 artifact 目录，允许根为本 Run 的 worktree、仓库根、`providerCwd`、集成 worktree；资产 ID 为 `<boardSeq>.<index>`，服务端回读该帖重新解析路径，调用方永不传路径。读取前后两次校验（词法 + `realpath`），拒绝 UNC/设备/URL 路径、`.git` 下文件、非 png/jpg/gif/webp、扩展名与真实目标不一致及超过 8 MB 的文件，以 data URL 经 IPC 返回。
+  - 游标分流：新增 `src/lib/orchestration-transport.ts`（`snapshot / onEvent / runOverview / boardSince / boardAsset / workerTimeline`），`orchestration-client` 全部改走 transport。`boardSince` 复用用户侧 `boardRead(since)`（不标记已读），用游标回填全局快照只保留最新 200 条消息造成的历史缺口，已持有的帖子保持对象引用；实时状态仍由全量快照推送驱动，后续可逐步收窄。
+  - 总览与截图只开放主窗口 IPC：二者不经过评审防火墙，远程/HTTP 接入前需要按调用方裁剪的变体。
 - **基础**：直接兼容 `openNativeQuestions`、`ProposalWorkerControls`、`WorkerNativeQuestionCard`、`RunAttention` 及最新 snapshot 合流机制。
 - **改动范围**：[`OrchestrationBoardPanel.tsx`](../src/components/OrchestrationBoardPanel.tsx)、[`orchestration-board-model.ts`](../src/lib/orchestration-board-model.ts)、[`orchestration-client.ts`](../src/lib/orchestration-client.ts)。
 - **内容**：
