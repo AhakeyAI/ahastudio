@@ -1,4 +1,4 @@
-import { cleanupTerminal } from './cleanup-outbox.js';
+import { cleanupTerminal, type OrchestrationCleanupOutboxEntry } from './cleanup-outbox.js';
 import { randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { isProcessTreeAlive } from '../agent-drivers/process-tree.js';
@@ -66,6 +66,24 @@ import { type OrchestrationStoreContext, OrchestrationStoreSlice } from './orche
 /** Bounds on the append-only observation log. */
 const MAX_FACTS_PER_RUN = 400;
 const MAX_FACTS = 4_000;
+
+type ReleaseOptions = { keepPane?: boolean; keepWorktree?: boolean; keepBranch?: boolean };
+
+function releaseDispatch(ctx: OrchestrationDispatchRecord, now: string, opts?: ReleaseOptions): void {
+  ctx.releasedAt = ctx.releasedAt ?? now;
+  ctx.stage = 'released';
+  if (!opts?.keepPane) ctx.ownsPane = false;
+  if (!opts?.keepWorktree) ctx.ownsWorktree = false;
+  if (opts?.keepBranch === false) ctx.ownsBranch = false;
+  ctx.retained = false;
+  ctx.updatedAt = now;
+}
+
+function removeDispatchWorktree(ctx: OrchestrationDispatchRecord, now: string): void {
+  ctx.ownsWorktree = false;
+  delete ctx.residentAfterIntegration;
+  ctx.updatedAt = now;
+}
 
 export class OrchestrationLifecycleStore extends OrchestrationStoreSlice {
   private briefsDirOverride: string | null;
@@ -857,12 +875,45 @@ export class OrchestrationLifecycleStore extends OrchestrationStoreSlice {
    */
   listCleanupEntries() { return this.state.cleanupOutbox.map(e => ({ ...e })); }
 
-  saveCleanupEntry(entry: import('./cleanup-outbox.js').OrchestrationCleanupOutboxEntry) {
+  private prepareCleanupEntries(entry: OrchestrationCleanupOutboxEntry): OrchestrationCleanupOutboxEntry[] {
     const entries = this.state.cleanupOutbox.filter(e => e.id !== entry.id);
     const done = entries.filter(cleanupTerminal);
     if (done.length >= 64) entries.splice(entries.indexOf(done[0]), 1);
     if (entries.length >= 4096 && !this.state.cleanupOutbox.some(e => e.id === entry.id)) throw new Error('Cleanup outbox full; manual attention required');
     entries.push({ ...entry, lastError: entry.lastError && this.security.redactDispatchCredentials(entry.lastError).slice(0, 500) });
+    return entries;
+  }
+
+  saveCleanupEntry(entry: OrchestrationCleanupOutboxEntry): void {
+    this.state.cleanupOutbox = this.prepareCleanupEntries(entry);
+    this.persist();
+  }
+
+  completeCleanupEntry(entry: OrchestrationCleanupOutboxEntry, updatedAt: number): void {
+    const current = this.state.cleanupOutbox.find(e => e.id === entry.id);
+    const ctx = entry.dispatchId ? this.state.dispatches.get(entry.dispatchId) : undefined;
+    const run = this.state.runs.get(entry.runId);
+    if (current?.status !== 'pending' || current.updatedAt !== entry.updatedAt ||
+        (entry.dispatchId ? ctx?.runId !== entry.runId : !run)) {
+      throw new OrchestrationError('operation_rejected', 'Cleanup no longer has its recorded intent or owner.');
+    }
+    // Prepare the receipt and read the clock before touching ownership. Publish both in one write.
+    const entries = this.prepareCleanupEntries({
+      ...entry, status: 'done', attempts: entry.attempts + 1, updatedAt,
+      locked: false, lastError: undefined, nextAttemptAt: undefined,
+    });
+    const now = this.now();
+    if (ctx) {
+      if (entry.kind === 'worker.stop_worktree') {
+        if (ctx.ownsWorktree || ctx.residentAfterIntegration) removeDispatchWorktree(ctx, now);
+      } else {
+        releaseDispatch(ctx, now, { keepPane: true, ...(entry.deleteBranch ? { keepBranch: false } : {}) });
+      }
+    } else if (run?.integrationStatus === 'finalized') {
+      run.integrationWorktreePath = null;
+      if (entry.deleteBranch) run.integrationBranch = null;
+      run.updatedAt = now;
+    }
     this.state.cleanupOutbox = entries;
     this.persist();
   }
@@ -964,9 +1015,51 @@ export class OrchestrationLifecycleStore extends OrchestrationStoreSlice {
     return parent ? parent.depth + 1 : 1;
   }
 
+  beginWorkerLaunch(
+    taskId: string,
+    plan: Omit<NonNullable<OrchestrationTaskRecord['workerLaunchIntent']>, 'id' | 'state'>,
+    approvedQueueLaunch: boolean,
+  ): string {
+    const task = this.state.tasks.get(taskId);
+    if (!task || task.status !== 'ready' || task.workerLaunchIntent ||
+        (task.queuedLaunch && !(approvedQueueLaunch && task.queuedLaunch.state === 'claimed')) ||
+        this.mailbox.hasPendingGates(taskId) || task.codeDeps?.some(dep => !this.codeReady(dep))) {
+      throw new OrchestrationError('task_not_ready', `Task ${taskId} cannot start a Worker. Check its dependencies and any unfinished launch.`);
+    }
+    const id = generatePrefixedId('launch');
+    task.workerLaunchIntent = { ...plan, id, state: 'starting' };
+    this.persist();
+    return id;
+  }
+
+  parkWorkerLaunch(taskId: string, launchId: string): void {
+    const intent = this.state.tasks.get(taskId)?.workerLaunchIntent;
+    if (!intent || intent.id !== launchId || intent.state === 'needs_reconciliation') return;
+    intent.state = 'needs_reconciliation';
+    this.persist();
+  }
+
+  abandonUnstartedWorkerLaunch(taskId: string, launchId: string): void {
+    const task = this.state.tasks.get(taskId);
+    if (task?.workerLaunchIntent?.id !== launchId || task.workerLaunchIntent.state !== 'starting') return;
+    delete task.workerLaunchIntent;
+    this.persist();
+  }
+
+  discardReconciledWorkerLaunch(taskId: string): void {
+    const task = this.state.tasks.get(taskId);
+    if (task?.workerLaunchIntent?.state !== 'needs_reconciliation') {
+      throw new OrchestrationError('worker_busy', 'Only an interrupted Worker launch can be dismissed.');
+    }
+    delete task.workerLaunchIntent;
+    delete task.queuedLaunch;
+    this.persist();
+  }
+
   createDispatchContext(input: {
     taskId: string;
     approvedQueueLaunch?: boolean;
+    workerLaunchIntentId?: string;
     providerSessionId?: string;
     providerCwd?: string;
     authorCliIds?: readonly string[];
@@ -1020,6 +1113,10 @@ export class OrchestrationLifecycleStore extends OrchestrationStoreSlice {
         `Task ${task.id} is ${task.status}; only ready tasks can be dispatched.`,
         { taskId: task.id, status: task.status }
       );
+    }
+    if (task.workerLaunchIntent?.id !== input.workerLaunchIntentId ||
+        task.workerLaunchIntent?.state === 'needs_reconciliation') {
+      throw new OrchestrationError('task_not_ready', `Task ${task.id} already has an unfinished Worker launch.`);
     }
     if (task.queuedLaunch && !(input.approvedQueueLaunch && task.queuedLaunch.state === 'claimed')) {
       throw new OrchestrationError('task_not_ready', '排队任务需要由已批准的派发领取。');
@@ -1101,6 +1198,7 @@ export class OrchestrationLifecycleStore extends OrchestrationStoreSlice {
 
     const ctx: OrchestrationDispatchRecord = {
       id: generatePrefixedId('ctx'),
+      ...(input.workerLaunchIntentId ? { initialDeliveryPending: true as const } : {}),
       taskId: task.id,
       runId: task.runId,
       creator: input.creator ?? 'coordinator',
@@ -1164,6 +1262,7 @@ export class OrchestrationLifecycleStore extends OrchestrationStoreSlice {
     };
 
     assertTaskTransition(task.id, task.status, 'dispatched');
+    delete task.workerLaunchIntent;
     task.status = 'dispatched';
     task.updatedAt = now;
     this.state.dispatches.set(ctx.id, ctx);
@@ -1496,9 +1595,7 @@ export class OrchestrationLifecycleStore extends OrchestrationStoreSlice {
     const ctx = this.state.dispatches.get(dispatchId);
     if (!ctx) return null;
     if (!ctx.ownsWorktree && !ctx.residentAfterIntegration) return { ...ctx };
-    ctx.ownsWorktree = false;
-    delete ctx.residentAfterIntegration;
-    ctx.updatedAt = this.now();
+    removeDispatchWorktree(ctx, this.now());
     this.persist();
     return { ...ctx };
   }
@@ -1522,26 +1619,13 @@ export class OrchestrationLifecycleStore extends OrchestrationStoreSlice {
 
   markDispatchReleased(
     dispatchId: string,
-    opts?: { keepPane?: boolean; keepWorktree?: boolean; keepBranch?: boolean }
+    opts?: ReleaseOptions
   ): OrchestrationDispatchRecord {
     const ctx = this.state.dispatches.get(dispatchId);
     if (!ctx) {
       throw new OrchestrationError('dispatch_not_found', `Dispatch not found: ${dispatchId}`);
     }
-    const now = this.now();
-    ctx.releasedAt = ctx.releasedAt ?? now;
-    ctx.stage = 'released';
-    if (!opts?.keepPane) {
-      ctx.ownsPane = false;
-    }
-    if (!opts?.keepWorktree) {
-      ctx.ownsWorktree = false;
-    }
-    if (opts?.keepBranch === false) {
-      ctx.ownsBranch = false;
-    }
-    ctx.retained = false;
-    ctx.updatedAt = now;
+    releaseDispatch(ctx, this.now(), opts);
     this.persist();
     return { ...ctx };
   }
@@ -1707,6 +1791,7 @@ export class OrchestrationLifecycleStore extends OrchestrationStoreSlice {
 
     if (options?.promptSent === true) {
       ctx.promptSentAt = now;
+      delete ctx.initialDeliveryPending;
       changed = true;
     }
     if (options?.queuedWorkingBaseline !== undefined) {
@@ -2322,7 +2407,14 @@ export class OrchestrationLifecycleStore extends OrchestrationStoreSlice {
 
   /** Settles state that cannot survive a restart: undeliverable deferred prompts, idle runs, interrupted queue claims. */
   recoverAfterRestart(now: string): void {
+    for (const task of this.state.tasks.values()) {
+      if (task.workerLaunchIntent?.state === 'starting') this.parkWorkerLaunch(task.id, task.workerLaunchIntent.id);
+    }
     for (const dispatch of this.state.dispatches.values()) {
+      if (ACTIVE_DISPATCH_STATUSES.has(dispatch.status) && dispatch.initialDeliveryPending &&
+          !dispatch.promptSentAt && !this.state.deferredPrompts.has(dispatch.id)) {
+        this.updateDispatchStage(dispatch.id, 'needs_reconciliation');
+      }
       if (ACTIVE_DISPATCH_STATUSES.has(dispatch.status) &&
           dispatch.stage !== 'needs_reconciliation' &&
           dispatch.startObservation === 'permission' && !dispatch.promptSentAt &&
@@ -2341,7 +2433,7 @@ export class OrchestrationLifecycleStore extends OrchestrationStoreSlice {
       const hasLiveWork = [...this.state.dispatches.values()].some(
         (d) => d.runId === run.id && ACTIVE_DISPATCH_STATUSES.has(d.status),
       );
-      if (hasLiveWork || [...this.state.tasks.values()].some(t => t.runId === run.id && t.queuedLaunch)) continue;
+      if (hasLiveWork || [...this.state.tasks.values()].some(t => t.runId === run.id && (t.queuedLaunch || t.workerLaunchIntent))) continue;
       const runTasks = [...this.state.tasks.values()].filter((t) => t.runId === run.id);
       if (runTasks.length > 0 && runTasks.every(isTaskSettled)) {
         run.status = runTasks.some((t) => t.status === 'failed' || isBlockedByFailedDependency(t)) ? 'failed' : 'completed';
@@ -2353,9 +2445,15 @@ export class OrchestrationLifecycleStore extends OrchestrationStoreSlice {
 
     for (const task of this.state.tasks.values()) {
       if (task.queuedLaunch?.state !== 'claimed') continue;
+      if (task.workerLaunchIntent) {
+        // The launch intent owns the recovery decision, not the old queue claim.
+        delete task.queuedLaunch;
+        continue;
+      }
       const attempt = this.getLatestDispatchForTask(task.id);
       if (attempt) {
-        if (ACTIVE_DISPATCH_STATUSES.has(attempt.status) && !attempt.promptSentAt && attempt.startObservation !== 'observed') {
+        if (ACTIVE_DISPATCH_STATUSES.has(attempt.status) && !attempt.promptSentAt &&
+            attempt.startObservation !== 'observed' && !this.state.deferredPrompts.has(attempt.id)) {
           this.updateDispatchStage(attempt.id, 'needs_reconciliation');
         }
         delete task.queuedLaunch;

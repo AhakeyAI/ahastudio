@@ -123,6 +123,7 @@ export function cloneTaskRecord(task: OrchestrationTaskRecord): OrchestrationTas
     deps: [...task.deps],
     ...(task.codeDeps ? { codeDeps: [...task.codeDeps] } : {}),
     ...(task.queuedLaunch ? { queuedLaunch: { ...task.queuedLaunch } } : {}),
+    ...(task.workerLaunchIntent ? { workerLaunchIntent: { ...task.workerLaunchIntent } } : {}),
     ...(clonedContext ? { taskContext: clonedContext } : {}),
   };
 }

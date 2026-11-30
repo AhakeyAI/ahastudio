@@ -4,6 +4,7 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import { executeCleanup, guardCleanup } from '../dist-electron/orchestration/cleanup-git.js';
+import { CleanupOutbox } from '../dist-electron/orchestration/cleanup-outbox.js';
 import { dispatchOrchestrationHttpAction } from '../dist-electron/orchestration/orchestration-http-router.js';
 import { ACTIVE_DISPATCH_STATUSES } from '../dist-electron/orchestration/orchestration-lifecycle-graph.js';
 import { resolveRunIntegrationWorktreePath } from '../dist-electron/orchestration/worker-git-integration.js';
@@ -51,8 +52,8 @@ for (const afterDispatch of [false, true]) {
     const run = newRun(app);
     await app.store.flushDurable();
     const hit = app.arm('flushDurable:after', {
-      occurrence: afterDispatch ? 2 : 1,
-      when: store => store.listTasks({ runId: run.id }).some(task => task.queuedLaunch?.state === 'claimed'),
+      when: store => store.listTasks({ runId: run.id }).some(task => task.queuedLaunch?.state === 'claimed') &&
+        Boolean(store.listDispatches({ runId: run.id }).length) === afterDispatch,
     });
     const task = app.store.createTask({ runId: run.id, spec: 'Queued task', queuedLaunch: {
       state: 'waiting', from: 'coord', callerPaneId: 'coord', coordinatorGeneration: run.consumerGeneration,
@@ -82,43 +83,84 @@ for (const afterDispatch of [false, true]) {
   });
 }
 
-async function cutDirectWorkerLaunch(t) {
-  let atDelivery;
-  const h = crashHarness(t, { gitRepo: true, beforePtyWrite: (store, paneId) => {
-    atDelivery = store.getActiveDispatchForIdentity(paneId, paneId);
-    store.flushSync();
-  } });
-  const { app, repo } = h;
-  const run = newRun(app);
-  const task = app.store.createTask({ runId: run.id, spec: 'Direct launch with owned Git resources' });
-  await app.store.flushDurable();
-  const hit = app.arm('flushSync:before');
-  await assert.rejects(launch(app, run, { taskId: task.id, name: 'direct', worktree: true }), app.caught);
-  await hit;
-  assert.equal(atDelivery.taskId, task.id);
-  assert.equal(atDelivery.ownsWorktree, true);
-  assert.equal(atDelivery.ownsBranch, true);
-  assert.equal(only(h.starts).target, atDelivery.assigneePaneId);
-  assert.deepEqual(h.deliveries, []);
-  assert.ok(existsSync(atDelivery.worktreePath));
-  assert.equal(git(repo, 'rev-parse', `refs/heads/${atDelivery.branch}`), atDelivery.baseCommit);
-  return { h, dispatch: atDelivery };
+for (const afterGit of [false, true]) {
+  test(`direct Worker launch retains its Git plan ${afterGit ? 'after worktree creation' : 'before Git changes'}`, options, async t => {
+    const h = crashHarness(t, {
+      gitRepo: true,
+      beforePtySpawn: store => { if (afterGit) store.flushSync(); },
+    });
+    const { app, repo } = h;
+    const run = newRun(app);
+    const task = app.store.createTask({ runId: run.id, spec: 'Direct launch with owned Git resources' });
+    await app.store.flushDurable();
+    const hit = app.arm(afterGit ? 'flushSync:before' : 'flushDurable:after', {
+      when: store => store.getTask(task.id)?.workerLaunchIntent?.state === 'starting',
+    });
+    const start = app => launch(app, run, { taskId: task.id, name: 'direct', worktree: true });
+    await assert.rejects(start(app), app.caught);
+    await hit;
+    const intent = h.disk().tasks.find(record => record.id === task.id).workerLaunchIntent;
+    assert.equal(intent.state, 'starting');
+    assert.equal(existsSync(intent.worktreePath), afterGit);
+    assert.equal(Boolean(git(repo, 'branch', '--list', intent.branch)), afterGit);
+    assert.deepEqual(h.disk().dispatches, []);
+    assert.deepEqual(h.starts, []);
+
+    const restarted = await h.restart();
+    assert.deepEqual(restarted.store.getTask(task.id).workerLaunchIntent, { ...intent, state: 'needs_reconciliation' });
+    await assert.rejects(start(restarted), { code: 'task_not_ready' });
+    assertNoAutomaticWork(h, restarted);
+    assert.equal(existsSync(intent.worktreePath), afterGit);
+  });
 }
 
-test('direct Worker launch evidence: owned Git resources exist before the dispatch is durable', options, async t => {
-  const { h, dispatch } = await cutDirectWorkerLaunch(t);
-  assert.deepEqual(h.disk().dispatches, []);
-  await assert.rejects(h.restart(), /orphan Git worktree: .*direct/);
-  assert.equal(h.app.store.getDispatchContext(dispatch.id), undefined);
-  assertNoAutomaticWork(h, h.app);
-});
+for (const afterWrite of [false, true]) {
+  test(`direct Worker launch keeps dispatch ownership ${afterWrite ? 'after the first PTY write' : 'before the first PTY write'}`, options, async t => {
+    const crash = store => store.flushSync();
+    const h = crashHarness(t, { gitRepo: true, [afterWrite ? 'afterPtyWrite' : 'beforePtyWrite']: crash });
+    const { app, repo } = h;
+    const run = newRun(app);
+    const task = app.store.createTask({ runId: run.id, spec: 'Direct launch before delivery confirmation' });
+    await app.store.flushDurable();
+    const hit = app.arm('flushSync:before');
+    await assert.rejects(launch(app, run, { taskId: task.id, name: 'direct', worktree: true }), app.caught);
+    await hit;
+    const dispatch = only(h.disk().dispatches);
+    assert.equal(dispatch.taskId, task.id);
+    assert.equal(dispatch.promptSentAt, null);
+    assert.equal(dispatch.ownsWorktree, true);
+    assert.equal(dispatch.ownsBranch, true);
+    assert.equal(only(h.starts).target, dispatch.assigneePaneId);
+    assert.equal(h.deliveries.length, Number(afterWrite));
+    assert.ok(existsSync(dispatch.worktreePath));
+    assert.equal(git(repo, 'rev-parse', `refs/heads/${dispatch.branch}`), dispatch.baseCommit);
 
-test('direct Worker launch must retain ownership and reconciliation evidence at the prompt boundary', {
-  ...options, skip: 'direct launch does not flush dispatch ownership before crossing the PTY boundary',
-}, async t => {
-  const { h, dispatch } = await cutDirectWorkerLaunch(t);
+    const restarted = await h.restart();
+    restarted.agents.ingestHookEvent({ ptyId: dispatch.assigneePaneId, state: 'idle' });
+    await restarted.store.flushDurable();
+    assert.equal(only(restarted.store.listDispatches({ taskId: task.id })).stage, 'needs_reconciliation');
+    assert.equal(restarted.store.getTask(task.id).workerLaunchIntent, undefined);
+    assertNoAutomaticWork(h, restarted);
+  });
+}
+
+test('a direct headless launch cannot replay a turn submitted before a durable receipt', options, async t => {
+  const h = crashHarness(t, { pilotEnabled: true, afterProviderSubmit: store => store.flushSync() });
+  const { app } = h;
+  const run = newRun(app);
+  await app.store.flushDurable();
+  const hit = app.arm('flushSync:before');
+  await assert.rejects(launch(app, run, { noWorktree: true, readOnly: true }), app.caught);
+  await hit;
+  const sent = only(h.deliveries);
+  const dispatch = only(h.disk().dispatches);
+  assert.equal(dispatch.id, sent.dispatchId);
+  assert.equal(dispatch.promptSentAt, null);
+  assert.equal(dispatch.codexDeliveryFailure, undefined);
+  assert.equal(only(h.starts).kind, 'provider');
   const restarted = await h.restart();
-  assert.equal(restarted.store.getDispatchContext(dispatch.id).stage, 'needs_reconciliation');
+  assert.equal(restarted.store.getDispatchContext(sent.dispatchId).stage, 'needs_reconciliation');
+  restarted.service.reconcileStaleDispatches();
   assertNoAutomaticWork(h, restarted);
 });
 
@@ -161,6 +203,7 @@ async function assertReportRetry(h, dispatch) {
   const { store } = restarted;
   assert.ok(ACTIVE_DISPATCH_STATUSES.has(store.getDispatchContext(dispatch.id).status), dispatch.id);
   assert.equal(store.findLatestWorkerDoneMessage(dispatch.id), undefined);
+  assertNoAutomaticWork(h, restarted);
   const before = captureLifecycle(store);
   const receipt = await report(restarted, dispatch.assigneeHandle);
   assert.equal(receipt.status, 200, JSON.stringify(receipt.body));
@@ -173,9 +216,16 @@ async function assertReportRetry(h, dispatch) {
   assert.equal(repeat.body.code, 'dispatch_not_found');
   const stored = store.listMessages({ runId: dispatch.runId, type: 'worker_done' });
   assert.equal(only(stored).id, receipt.body.result.message.id);
+  // The explicit retry can notify the coordinator of the new report. Drain it without waiting for debounce.
+  const coordinator = store.requireRun(dispatch.runId).coordinatorPaneId;
+  await restarted.service.pointerDelivery.flushPane(coordinator);
   await store.flushDurable();
   assertDiskDispatch(h, dispatch.id, 'completed');
-  assertNoAutomaticWork(h, restarted);
+  assert.deepEqual(h.starts.filter(event => event.epoch === restarted.generation), []);
+  const deliveries = h.deliveries.filter(event => event.epoch === restarted.generation);
+  assert.ok(deliveries.length > 0, 'the report should notify the coordinator');
+  assert.deepEqual([...new Set(deliveries.map(event => `${event.kind}:${event.target}`))], [`pty:${coordinator}`],
+    'settlement must not deliver a Worker prompt');
 }
 
 for (const point of ['persist', 'flushDurable:before']) {
@@ -437,53 +487,52 @@ for (const scenario of ['before removal', 'after removal', 'dirty workspace', 'b
   });
 }
 
-async function interruptedCleanupMutation(t) {
+test('a throwing cleanup completion preserves ownership until replay can record the whole result', options, async t => {
   const h = crashHarness(t, { gitRepo: true });
   const { app, repo } = h;
   const run = newRun(app);
   const d = ownedWorker(app, repo, run);
-  const entry = { id: 'cleanup-worker', kind: 'worker.release', runId: run.id, dispatchId: d.id,
+  const intent = { kind: 'worker.release', runId: run.id, dispatchId: d.id,
     repoRootPath: repo, worktreePath: d.worktreePath, worktreeBranch: d.branch, deleteBranch: true,
-    expectedBranchOid: git(repo, 'rev-parse', d.branch), status: 'pending', attempts: 0, createdAt: 1, updatedAt: 1 };
-  app.store.saveCleanupEntry(entry);
-  await app.store.flushDurable();
-  const guard = () => guardCleanup(app.store, entry, () => false);
-  assert.deepEqual(await executeCleanup(entry, false, guard), { removed: true, removedBranch: true });
-  // Reproduce the Outbox success mutation, with a callback failure between the two state changes.
+    expectedBranchOid: git(repo, 'rev-parse', d.branch) };
   const injected = new Error('before saving the cleanup receipt');
-  assert.throws(() => app.store.runMutation(tx => {
-    tx.markDispatchReleased(d.id, { keepPane: true, keepWorktree: false, keepBranch: false });
-    throw injected;
-  }), error => error === injected);
-  const invalid = new RegExp(`cleanup ${entry.id}: pending deletion lost branch ownership on ${d.id}`);
+  let removed = false;
+  const outbox = new CleanupOutbox({
+    store: app.store,
+    now: () => { if (removed) throw injected; return Date.now(); },
+    disposed: () => false,
+    guard: entry => guardCleanup(app.store, entry, () => false),
+    lock: (_entry, fn) => fn(),
+    execute: async (...args) => {
+      const result = await executeCleanup(...args);
+      removed = result.removed && result.removedBranch;
+      return result;
+    },
+  });
+  await assert.rejects(outbox.submit(intent), error => error === injected);
+  assert.equal(removed, true);
+  assert.equal(existsSync(d.worktreePath), false);
+  assert.equal(git(repo, 'branch', '--list', d.branch), '');
+  assertInvariants(app.store, { repo });
   await app.store.flushDurable();
+  const owner = h.disk().dispatches.find(record => record.id === d.id);
+  assert.equal(owner.ownsBranch, true);
+  assert.equal(owner.ownsWorktree, true);
+  const pending = only(h.disk().cleanupOutbox);
+  assert.equal(pending.status, 'pending');
+
   app.arm('flushSync:before');
   assert.throws(() => app.store.flushSync(), app.caught);
-  return { h, d, entry, invalid };
-}
-
-test('B3 evidence: a throwing Outbox-shaped mutation publishes half-updated ownership', options, async t => {
-  const { h, d, entry, invalid } = await interruptedCleanupMutation(t);
-  assert.throws(() => assertInvariants(h.app.store, { repo: h.repo }), invalid);
-  assert.equal(h.disk().dispatches.find(record => record.id === d.id).ownsBranch, false);
-  assert.equal(only(h.disk().cleanupOutbox).status, 'pending');
-  const restarted = await h.restart({ settle: app => app.at('flushDurable:after',
-    () => app.store.listCleanupEntries()[0]?.status === 'needs_attention') });
-  const recovered = only(restarted.store.listCleanupEntries());
-  assert.equal(recovered.id, entry.id);
-  assert.equal(recovered.status, 'needs_attention');
-  assert.match(recovered.lastError, /Worker branch ownership mismatch/);
-  assertNoAutomaticWork(h, restarted);
-});
-
-test('throwing a cleanup mutation must preserve replayable ownership until the whole mutation succeeds', {
-  ...options, skip: 'B3: runMutation schedules partial ownership changes on throw; replay refuses its own pending branch deletion',
-}, async t => {
-  const { h } = await interruptedCleanupMutation(t);
   const restarted = await h.restart({ settle: app => {
     const settled = () => app.store.listCleanupEntries()[0]?.status !== 'pending';
     if (!settled()) return app.at('flushDurable:after', settled);
   } });
   const entry = only(restarted.store.listCleanupEntries());
+  assert.equal(entry.id, pending.id);
   assert.equal(entry.status, 'done', entry.lastError);
+  assert.equal(entry.attempts, 1);
+  const reclaimed = restarted.store.getDispatchContext(d.id);
+  assert.equal(reclaimed.ownsWorktree, false);
+  assert.equal(reclaimed.ownsBranch, false);
+  assertNoAutomaticWork(h, restarted);
 });

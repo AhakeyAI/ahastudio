@@ -300,7 +300,7 @@ test('Phase 7: 6-CLI launch catalog validation, worker-start isolated Git worktr
     spawnWorkerPty: async (opts) => {
       if (failNextSpawn) {
         failNextSpawn = false;
-        throw new Error('Simulated PTY spawn failure');
+        return null;
       }
       spawnCounter += 1;
       const ptyId = `local-orch-w${spawnCounter}`;
@@ -340,6 +340,8 @@ test('Phase 7: 6-CLI launch catalog validation, worker-start isolated Git worktr
     1,
     'failed spawn must remove its temporary git worktree',
   );
+  const { stdout: branchesAfterRollback } = await execFileAsync('git', ['branch', '--list', 'aha/worker/*'], { cwd: repoDir });
+  assert.equal(branchesAfterRollback.trim(), '', 'a confirmed refusal must not leave an owned branch');
 
   // Successful autonomous worker-start with isolated Git worktree + model/effort flags.
   const w1 = await service.workerStart({

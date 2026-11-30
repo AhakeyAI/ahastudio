@@ -639,7 +639,7 @@ test('Slim MCP preamble omits capability & CLI manual; workerDoneByPane, askCoor
     spawnWorkerPty: async (opts) => {
       if (opts.cliId === 'codex' && failCodexOnce) {
         failCodexOnce = false;
-        throw new Error('codex binary unavailable');
+        return null;
       }
       const ptyId = `local-fb-${opts.cliId}`;
       agentStatusStore.registerPane(ptyId, { agentId: opts.cliId });

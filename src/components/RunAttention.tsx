@@ -6,7 +6,8 @@ export function summarizeRunAttention(snapshot: OrchestrationSnapshot, runId?: s
     + (snapshot.pendingProposals ?? []).filter(p => p.runId === runId).length;
   const questions = snapshot.questions.filter(q => q.runId === runId && q.status === 'pending').length
     + (snapshot.openNativeQuestions ?? []).filter(q => q.runId === runId && q.status === 'pending').length;
-  const review = snapshot.dispatches.filter(d => d.runId === runId && (d.stage === 'needs_reconciliation' || d.stage === 'awaiting_review')).length;
+  const review = snapshot.dispatches.filter(d => d.runId === runId && (d.stage === 'needs_reconciliation' || d.stage === 'awaiting_review')).length
+    + snapshot.tasks.filter(t => t.runId === runId && t.workerLaunchIntent?.state === 'needs_reconciliation').length;
   const cleanup = (snapshot.cleanupAttention ?? []).filter(c => c.runId === runId).length;
   const queued = snapshot.tasks.filter(t => t.runId === runId && t.queuedLaunch).length;
   return [

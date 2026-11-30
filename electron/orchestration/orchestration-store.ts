@@ -176,6 +176,26 @@ export class OrchestrationStore implements OrchestrationUnitOfWork {
     this.lifecycle.saveCleanupEntry(entry);
   }
 
+  completeCleanupEntry(...args: Parameters<OrchestrationLifecycleStore['completeCleanupEntry']>): void {
+    this.lifecycle.completeCleanupEntry(...args);
+  }
+
+  beginWorkerLaunch(...args: Parameters<OrchestrationLifecycleStore['beginWorkerLaunch']>): string {
+    return this.lifecycle.beginWorkerLaunch(...args);
+  }
+
+  parkWorkerLaunch(taskId: string, launchId: string): void {
+    this.lifecycle.parkWorkerLaunch(taskId, launchId);
+  }
+
+  abandonUnstartedWorkerLaunch(taskId: string, launchId: string): void {
+    this.lifecycle.abandonUnstartedWorkerLaunch(taskId, launchId);
+  }
+
+  discardReconciledWorkerLaunch(taskId: string): void {
+    this.lifecycle.discardReconciledWorkerLaunch(taskId);
+  }
+
   getSnapshot(runId?: string): OrchestrationSnapshot {
     const state = this.repository.state;
     const tasks = this.lifecycle.listTasksWithDispatch(runId ? { runId } : undefined);
@@ -500,6 +520,7 @@ export class OrchestrationStore implements OrchestrationUnitOfWork {
   createDispatchContext(input: {
     taskId: string;
     approvedQueueLaunch?: boolean;
+    workerLaunchIntentId?: string;
     providerSessionId?: string;
     workerPolicy?: AgentSessionPolicy;
     workerNetwork?: boolean;

@@ -718,7 +718,7 @@ export class OrchestrationWorkerLifecycleService {
     let reviewSnapshotOid: string | null = null;
     let reviewBaseCommit: string | null = null;
     let reviewRunBaseCommit: string | null = null;
-    let reviewDetachedWorktree: { worktreePath: string; mainRepoRoot: string } | null = null;
+    let detachedReview: Parameters<typeof createDetachedReviewWorktree>[0] | null = null;
     let reviewRoundForTarget = 0;
 
     const isReviewRunRequest =
@@ -861,12 +861,11 @@ export class OrchestrationWorkerLifecycleService {
       });
       // Do NOT merge arbitrary caller-provided context into adversarial review tasks (prevents
       // smuggling author summaries or weakening read-only constraints).
-      const detached = await createDetachedReviewWorktree({
+      detachedReview = {
         mainRepoRoot,
         snapshotOid: reviewSnapshotOid,
         reviewSlug: `${targetRole}-r${reviewRoundForTarget}`,
-      });
-      reviewDetachedWorktree = { worktreePath: detached.worktreePath, mainRepoRoot };
+      };
 
       const reviewLabel = input.role?.trim() || input.displayName?.trim() || `review-${targetRole}`;
       createdTask = true;
@@ -990,14 +989,10 @@ export class OrchestrationWorkerLifecycleService {
         cliCommand: this.host.cliCommand,
       });
 
-      const detached = await createDetachedReviewWorktree({
+      detachedReview = {
         mainRepoRoot: resolvedTarget.mainRepoRoot,
         snapshotOid: reviewSnapshotOid,
         reviewSlug: `run-${targetRun.id}-r${reviewRoundForTarget}`,
-      });
-      reviewDetachedWorktree = {
-        worktreePath: detached.worktreePath,
-        mainRepoRoot: resolvedTarget.mainRepoRoot,
       };
 
       const reviewLabel = input.role?.trim() || input.displayName?.trim() || 'review-run';
@@ -1104,6 +1099,9 @@ export class OrchestrationWorkerLifecycleService {
       );
     }
 
+    if (task.workerLaunchIntent) {
+      throw new OrchestrationError('task_not_ready', `Task ${task.id} already has an unfinished Worker launch. Check the launch before retrying.`);
+    }
     if (task.status !== 'ready') {
       throw new OrchestrationError(
         'task_not_ready',
@@ -1138,7 +1136,7 @@ export class OrchestrationWorkerLifecycleService {
 
     let effectiveBaseBranch = input.baseBranch;
     if (
-      !reviewDetachedWorktree &&
+      !detachedReview &&
       !effectiveBaseBranch?.trim() &&
       this.host.integration.isRunIntegrationBranchLive(run) &&
       run.integrationBranch &&
@@ -1153,17 +1151,32 @@ export class OrchestrationWorkerLifecycleService {
       }
     }
 
-    const placement = reviewDetachedWorktree
-      ? {
-          cwd: reviewDetachedWorktree.worktreePath,
-          worktreePath: reviewDetachedWorktree.worktreePath,
-          branch: null,
+    const approvedQueueLaunch = task.queuedLaunch?.state === 'claimed' && this.host.delegation.claimedLaunches.has(task.id);
+    let launchId: string | undefined;
+    const reserveLaunch = async (plan: Parameters<typeof this.host.store.beginWorkerLaunch>[1]) => {
+      launchId = this.host.store.beginWorkerLaunch(task.id, plan, approvedQueueLaunch);
+      await this.host.store.flushDurable();
+    };
+    const parkLaunch = () => {
+      if (!launchId) return;
+      this.host.store.parkWorkerLaunch(task.id, launchId);
+      this.host.emitChanged('task:launch-interrupted', run.id);
+    };
+    const reviewPlan = detachedReview;
+    let placement: Awaited<ReturnType<typeof prepareWorkerWorktreePlacement>>;
+    try {
+      if (reviewPlan) {
+        const { worktreePath } = await createDetachedReviewWorktree({
+          ...reviewPlan,
+          beforeWorktreeCreate: path => reserveLaunch({ cwd: path, worktreePath: path, branch: null, repoRootPath: reviewPlan.mainRepoRoot }),
+        });
+        placement = {
+          cwd: worktreePath, worktreePath, branch: null,
           baseCommit: reviewRunBaseCommit ?? reviewBaseCommit ?? reviewTarget?.baseCommit ?? null,
-          ownsWorktree: true,
-          ownsBranch: false,
-          repoRootPath: reviewDetachedWorktree.mainRepoRoot,
-        }
-      : await prepareWorkerWorktreePlacement({
+          ownsWorktree: true, ownsBranch: false, repoRootPath: reviewPlan.mainRepoRoot,
+        };
+      } else {
+        placement = await prepareWorkerWorktreePlacement({
           baseCwd: reviewTarget?.worktreePath ?? baseCwd,
           taskId: task.id,
           taskTitle: task.taskTitle,
@@ -1173,11 +1186,18 @@ export class OrchestrationWorkerLifecycleService {
           branch: input.branch,
           baseBranch: effectiveBaseBranch,
           reusingTerminalCwd,
+          beforeWorktreeCreate: reserveLaunch,
         });
+      }
+    } catch (error) {
+      parkLaunch();
+      throw error;
+    }
 
     try {
       await this.host.verifyCodeInputs(task, placement.cwd);
     } catch (error) {
+      parkLaunch();
       if (placement.ownsWorktree) await this.rollbackWorkerResources(undefined, placement.worktreePath);
       if (createdTask) this.host.failTaskIfReady(task.id);
       throw error;
@@ -1196,6 +1216,7 @@ export class OrchestrationWorkerLifecycleService {
         ...(input.network !== undefined ? { network: input.network } : {}),
       });
       if (unsupported) {
+        parkLaunch();
         if (placement.ownsWorktree && placement.worktreePath) await this.rollbackWorkerResources(undefined, placement.worktreePath);
         if (createdTask) this.host.failTaskIfReady(task.id);
         throw new OrchestrationError('operation_rejected', unsupported, { cliId: launchConfig.cliId });
@@ -1216,15 +1237,20 @@ export class OrchestrationWorkerLifecycleService {
     const workerNetwork = !reviewTarget && !reviewRunTarget && Boolean(headlessCli && driverCapabilities(headlessCli).network) &&
       (input.network ?? (runIsSessionCoordinated && Boolean(coordinatorSession?.network)));
     const allowSubWorkers = input.allowSubWorkers === true;
+    if (!launchId) {
+      await reserveLaunch({ cwd: placement.cwd, worktreePath: null, branch: null, repoRootPath: placement.repoRootPath })
+        .catch(error => { parkLaunch(); throw error; });
+    }
     const pilot = usePilot && headlessCli
       ? await this.openCodexWorker(headlessCli, placement.cwd ?? process.cwd(), launchConfig.model, {
           policy: workerPolicy,
           network: workerNetwork,
           allowSubWorkers,
-        })
+        }).catch(error => { parkLaunch(); throw error; })
       : null;
 
     const spawnPane = async (): Promise<string> => {
+      let refused = false;
       try {
         const spawned = await this.host.spawnWorkerPty!({
           runId: run.id,
@@ -1236,6 +1262,24 @@ export class OrchestrationWorkerLifecycleService {
             : launchConfig.extraArgs,
         });
         if (!spawned) {
+          refused = true;
+          if (launchId) {
+            let cleared = !placement.ownsWorktree;
+            if (placement.ownsWorktree && placement.worktreePath) {
+              const removed = await removeOwnedWorkerWorktree({
+                worktreePath: placement.worktreePath,
+                repoRootPath: placement.repoRootPath,
+                deleteBranch: placement.ownsBranch ? placement.branch : null,
+                expectedBranchOid: placement.baseCommit,
+                allowSquashCasDelete: true,
+              }).catch(() => null);
+              cleared = Boolean(removed?.removed && (!placement.ownsBranch || removed.removedBranch));
+            }
+            if (cleared) {
+              this.host.store.abandonUnstartedWorkerLaunch(task.id, launchId);
+              launchId = undefined;
+            }
+          }
           throw new OrchestrationError(
             'terminal_unavailable',
             `Failed to spawn worker terminal for CLI "${launchConfig.cliId}".`,
@@ -1245,24 +1289,17 @@ export class OrchestrationWorkerLifecycleService {
         this.host.exitedPanes.delete(spawned.ptyId);
         return spawned.ptyId;
       } catch (err) {
-        if (placement.ownsWorktree && placement.worktreePath) {
-          await this.rollbackWorkerResources(undefined, placement.worktreePath);
-        }
+        // A thrown spawn can leave a live terminal; keep its workspace for reconciliation.
+        parkLaunch();
         if (createdTask) this.host.failTaskIfReady(task.id);
-        if (err instanceof OrchestrationError) {
-          if (err.code === 'terminal_unavailable' && !err.data?.taskId) {
-            throw new OrchestrationError(err.code, err.message, {
-              ...(err.data ?? {}),
-              taskId: task.id,
-              cliId: launchConfig.cliId,
-            });
-          }
-          throw err;
-        }
         throw new OrchestrationError(
-          'terminal_unavailable',
+          err instanceof OrchestrationError ? err.code : 'terminal_unavailable',
           err instanceof Error ? err.message : String(err),
-          { taskId: task.id, cliId: launchConfig.cliId }
+          {
+            ...(err instanceof OrchestrationError ? err.data : undefined),
+            taskId: task.id, cliId: launchConfig.cliId,
+            ...(!refused || launchId ? { launchNeedsReconciliation: true } : {}),
+          }
         );
       }
     };
@@ -1272,7 +1309,8 @@ export class OrchestrationWorkerLifecycleService {
     let ctx: OrchestrationDispatchRecord;
     try {
       ctx = this.host.store.createDispatchContext({
-        approvedQueueLaunch: task.queuedLaunch?.state === 'claimed' && this.host.delegation.claimedLaunches.has(task.id),
+        approvedQueueLaunch,
+        workerLaunchIntentId: launchId,
         taskId: task.id,
         assigneeHandle: pilot?.id ?? ptyId!,
         assigneePaneId: ptyId,
@@ -1291,7 +1329,7 @@ export class OrchestrationWorkerLifecycleService {
         ownsWorktree: placement.ownsWorktree,
         taskKind: input.taskKind ?? (readOnlyTask ? 'research' : undefined),
         ownsBranch: placement.ownsBranch,
-        isDetachedReviewWorktree: Boolean(reviewDetachedWorktree),
+        isDetachedReviewWorktree: Boolean(reviewPlan),
         reviewOfDispatchId: reviewTarget?.id ?? null,
         reviewOfRunId: reviewRunTarget?.id ?? null,
         reviewFocus: input.reviewFocus?.trim() || null,
@@ -1307,6 +1345,7 @@ export class OrchestrationWorkerLifecycleService {
         retained: Boolean(input.keepOpen),
         maxDepth: this.host.maxDepth,
       });
+      launchId = undefined;
       if (reviewTarget) {
         const latestTarget = this.host.store.getDispatchContext(reviewTarget.id);
         const alreadyRejectedSameBatch =
@@ -1336,6 +1375,7 @@ export class OrchestrationWorkerLifecycleService {
         });
       }
     } catch (err) {
+      parkLaunch();
       if (pilot) await pilot.session.close();
       await this.rollbackWorkerResources(
         ownsPane ? ptyId ?? undefined : undefined,
@@ -1362,8 +1402,6 @@ export class OrchestrationWorkerLifecycleService {
         taskTitle: task.taskTitle,
       });
     };
-    if (ownsPane && ptyId) announcePane(ptyId);
-
     const coordinatorHandle = callerDispatch ? `dispatch:${callerDispatch.id}` : `run:${run.id}`;
     const effectiveMcpEnabled =
       input.mcpEnabled ?? this.host.isMcpEnabledForCliDep?.(launchConfig.cliId) ?? false;
@@ -1391,9 +1429,11 @@ export class OrchestrationWorkerLifecycleService {
     });
 
     let preamble = makePreamble();
+    // Transfer the durable intent to the dispatch before crossing either prompt transport.
+    await this.host.store.flushDurable();
+    if (ownsPane && ptyId) announcePane(ptyId);
     if (task.queuedLaunch || task.codeDeps?.length) {
       try {
-        await this.host.store.flushDurable();
         await this.host.verifyCodeInputs(task, placement.cwd);
       } catch (error) {
         if (pilot) await pilot.session.close();
@@ -1419,6 +1459,7 @@ export class OrchestrationWorkerLifecycleService {
         ownsPane = true;
         this.host.store.cleanupDispatchBrief(ctx.id);
         preamble = makePreamble();
+        await this.host.store.flushDurable();
         announcePane(ptyId);
       } else if (outcome.status === 'unknown_acceptance') {
         await pilot.session.close();

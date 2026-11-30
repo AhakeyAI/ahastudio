@@ -60,6 +60,11 @@ export function assertInvariants(store, { repo, before, deliveries = [] } = {}) 
   const ownBranch = branch => { if (branch) branches.add(branch); };
   for (const task of tasks.values()) {
     assert.notEqual(task.queuedLaunch?.state, 'claimed', `task ${task.id}: stranded queue claim`);
+    if (task.workerLaunchIntent) {
+      assert.equal(task.workerLaunchIntent.state, 'needs_reconciliation', `task ${task.id}: stranded Worker launch`);
+      ownPath(task.workerLaunchIntent.worktreePath);
+      ownBranch(task.workerLaunchIntent.branch);
+    }
   }
   for (const d of after.dispatches) {
     const task = tasks.get(d.taskId);
@@ -167,7 +172,10 @@ function createCrashProbe(readSnapshots) {
   };
 }
 
-export function crashHarness(t, { gitRepo = false, pilotEnabled = false, providerOutcome = 'accepted', beforePtyWrite } = {}) {
+export function crashHarness(t, {
+  gitRepo = false, pilotEnabled = false, providerOutcome = 'accepted',
+  beforePtySpawn, beforePtyWrite, afterPtyWrite, afterProviderSubmit,
+} = {}) {
   // Git may report the physical path (e.g. /private/var instead of /var on macOS).
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'aha-crash-')));
   const file = join(root, 'state.json');
@@ -213,6 +221,7 @@ export function crashHarness(t, { gitRepo = false, pilotEnabled = false, provide
         async startTurn({ turnKey }) {
           probe.block();
           deliveries.push({ epoch: generation, kind: 'provider', target: id, dispatchId: turnKey });
+          afterProviderSubmit?.(store);
           this.latestTurnKey = turnKey;
           if (providerOutcome === 'accepted') events.onTurnStarted(turnKey);
           return { status: providerOutcome, reason: 'test transport lost the acknowledgement' };
@@ -225,6 +234,7 @@ export function crashHarness(t, { gitRepo = false, pilotEnabled = false, provide
       isPtyAlive: id => panes.has(id),
       spawnWorkerPty: async ({ cliId, cwd }) => {
         probe.block();
+        beforePtySpawn?.(store, cwd);
         const ptyId = `worker-${starts.length + 1}`;
         starts.push({ epoch: generation, kind: 'pty', target: ptyId, cli: cliId, cwd });
         panes.set(ptyId, cliId);
@@ -237,6 +247,7 @@ export function crashHarness(t, { gitRepo = false, pilotEnabled = false, provide
         beforePtyWrite?.(store, id);
         deliveries.push({ epoch: generation, kind: 'pty', target: id,
           dispatchId: store.getActiveDispatchForIdentity(id, id)?.id });
+        afterPtyWrite?.(store, id);
         return { ok: true };
       },
       codexPilot: { enabled: () => pilotEnabled, launch: (...args) => launchProvider('codex', ...args) },

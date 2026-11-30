@@ -89,7 +89,8 @@ export class OrchestrationDelegationService {
       this.queueSweepScheduled = false;
       if (this.host.disposed) return;
       for (const task of this.host.store.listTasks()) {
-        if (!task.queuedLaunch || task.queuedLaunch.state !== 'waiting' || this.claimedLaunches.has(task.id)) continue;
+        if (!task.queuedLaunch || task.queuedLaunch.state !== 'waiting' || task.workerLaunchIntent ||
+            this.claimedLaunches.has(task.id)) continue;
         this.host.store.promoteReadyTasks(task.runId);
         if (this.host.store.getTask(task.id)?.status !== 'ready' || this.host.store.hasPendingGates(task.id) || task.codeDeps?.some(dep => !this.host.store.codeReady(dep))) continue;
         this.claimedLaunches.set(task.id, Symbol(task.id));
@@ -709,6 +710,7 @@ export class OrchestrationDelegationService {
         const canRetryFallback =
           err instanceof OrchestrationError &&
           err.code === 'terminal_unavailable' &&
+          err.data?.launchNeedsReconciliation !== true &&
           !input.terminal?.trim() &&
           i + 1 < candidates.length;
         if (!canRetryFallback) {
