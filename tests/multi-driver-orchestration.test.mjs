@@ -609,7 +609,7 @@ async function serviceSetup(t, { allowPtySpawn = false, available = () => true }
           }
           chunk(agent, `Worker finished; token ${env.AHA_WORKER_TOKEN}`);
           if (scenario === 'edit-report') {
-            writeFileSync(join(workdir, `wave-${launches.indexOf(launch)}-${Date.now()}.txt`), 'work\n');
+            writeFileSync(join(workdir, `wave-${launches.indexOf(launch)}-${Date.now()}.js`), 'work\n');
           }
           if (scenario === 'report' || scenario === 'edit-report') {
             launch.report = await workerHttp(workerId, 'worker-done-self', { summary: 'Reported by report_done' });

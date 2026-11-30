@@ -9,6 +9,7 @@ import { collectWorkerReportArtifacts } from '../dist-electron/orchestration/boa
 import {
   captureWorkerSnapshotOid,
   checkWorkerIntegration,
+  classifyReviewTier,
   createDetachedReviewWorktree,
   deleteOwnedWorkerBranch,
   deleteRunIntegrationBranch,
@@ -47,6 +48,53 @@ async function initTempRepo(t) {
   t.after(() => rmSync(root, { recursive: true, force: true }));
   return { root, repo };
 }
+
+test('classifyReviewTier exempts test/doc-only diffs and word-matches high-risk paths', () => {
+  const smallStat = '2 files changed, 20 insertions(+), 10 deletions(-)';
+  const largeStat = '10 files changed, 800 insertions(+), 400 deletions(-)';
+
+  assert.deepEqual(
+    classifyReviewTier({ changedFiles: ['tests/a.test.mjs', 'tests/b.test.mjs', 'docs/guide.md'], diffStat: largeStat }),
+    { tier: 'L0', reason: 'test/doc-only change' },
+  );
+  assert.deepEqual(
+    classifyReviewTier({ changedFiles: ['docs/a.md', 'docs/b.mdx', 'documentation.rst'], diffStat: largeStat }),
+    { tier: 'L0', reason: 'test/doc-only change' },
+  );
+  assert.deepEqual(
+    classifyReviewTier({ changedFiles: ['tests/runtime.test.mjs', 'src/runtime.ts'], diffStat: smallStat }),
+    { tier: 'L1', reason: '2 changed file(s)' },
+  );
+  assert.equal(
+    classifyReviewTier({ changedFiles: ['requirements.txt'], diffStat: '1 file changed, 2 insertions(+), 1 deletion(-)' }).tier,
+    'L1',
+    'dependency manifests must not use the small-file L0 exemption',
+  );
+  assert.equal(
+    classifyReviewTier({ changedFiles: ['docs/a.md', 'requirements.txt'], diffStat: smallStat }).tier,
+    'L1',
+  );
+  assert.deepEqual(
+    classifyReviewTier({ changedFiles: ['src/stateless.ts', 'src/other.ts'], diffStat: smallStat }),
+    { tier: 'L1', reason: '2 changed file(s)' },
+  );
+  assert.deepEqual(
+    classifyReviewTier({ changedFiles: ['tests/orchestration-x.test.mjs', 'src/a.ts'], diffStat: smallStat }),
+    { tier: 'L1', reason: '2 changed file(s)' },
+  );
+  assert.deepEqual(
+    classifyReviewTier({ changedFiles: ['electron/ipc/a.ts', 'src/b.ts'], diffStat: smallStat }),
+    { tier: 'L2', reason: 'multi-file change touching core/security/orchestration paths' },
+  );
+  assert.deepEqual(
+    classifyReviewTier({ changedFiles: ['src/authentication.ts', 'src/b.ts'], diffStat: smallStat }),
+    { tier: 'L2', reason: 'multi-file change touching core/security/orchestration paths' },
+  );
+  assert.deepEqual(
+    classifyReviewTier({ changedFiles: ['src/components/OrchestrationBoardPanel.tsx', 'src/b.ts'], diffStat: smallStat }),
+    { tier: 'L2', reason: 'multi-file change touching core/security/orchestration paths' },
+  );
+});
 
 test('immutable snapshot captures committed + uncommitted + untracked changes without mutating author worktree and squash-integrates into one clean commit', async (t) => {
   const { repo } = await initTempRepo(t);
