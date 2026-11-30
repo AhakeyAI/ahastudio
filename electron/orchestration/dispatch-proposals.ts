@@ -130,6 +130,10 @@ export class DispatchProposalManager {
     return this.paneStates.get(ptyId)?.userTurn ?? 0;
   }
 
+  getLastUserTurnAt(ptyId: string): number {
+    return this.paneStates.get(ptyId.trim())?.lastTurnAt ?? Number.NEGATIVE_INFINITY;
+  }
+
   hasPendingChatProposalForCurrentTurn(ptyId: string): boolean {
     const state = this.paneStates.get(ptyId.trim());
     return Boolean(state && [...state.chatProposals.values()].some((entry) => (

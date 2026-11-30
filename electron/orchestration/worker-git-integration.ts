@@ -24,8 +24,57 @@ const GIT_SHA_RE = /^[0-9a-f]{7,40}$/i;
 const FULL_GIT_SHA_RE = /^[0-9a-f]{40}$/i;
 const DEFAULT_MAX_DIFF_BYTES = 32 * 1024;
 const MAX_DIFF_CAP_BYTES = 128 * 1024;
-const HIGH_RISK_PATH_RE =
-  /(^|\/)(auth|security|permission|approval|ipc|router|store|state|orchestration|daemon|preload|main\.ts|package\.json|tsconfig|electron-builder)/i;
+const HIGH_RISK_WORDS = new Set([
+  'auth',
+  'authentication',
+  'authorization',
+  'authorize',
+  'security',
+  'permission',
+  'approval',
+  'ipc',
+  'router',
+  'store',
+  'state',
+  'orchestration',
+  'daemon',
+  'preload',
+]);
+const TEST_DOC_DIR_SEGMENTS = new Set(['test', 'tests', '__tests__', 'spec', 'specs', 'e2e', 'docs', 'doc']);
+const HIGH_RISK_BASENAME_RE = /^(?:main\.ts|package\.json|tsconfig.*\.json|electron-builder.*)$/i;
+
+function splitPathWords(path: string): string[] {
+  return path
+    .replace(/\\/g, '/')
+    .split('/')
+    .flatMap((segment) =>
+      segment
+        .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+        .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+        .split(/[\s._-]+/),
+    )
+    .filter(Boolean)
+    .map((word) => word.toLowerCase());
+}
+
+function isTestOrDocPath(path: string): boolean {
+  const normalized = path.replace(/\\/g, '/');
+  const segments = normalized.split('/').filter(Boolean);
+  const base = segments.at(-1) ?? normalized;
+  if (segments.slice(0, -1).some((segment) => TEST_DOC_DIR_SEGMENTS.has(segment.toLowerCase()))) return true;
+  if (/^.+\.(?:test|spec)\..+$/i.test(base)) return true;
+  return /\.(?:md|mdx|rst)$/i.test(base);
+}
+
+function isHighRiskPath(path: string): boolean {
+  if (isTestOrDocPath(path)) return false;
+  const normalized = path.replace(/\\/g, '/');
+  const base = normalized.split('/').filter(Boolean).at(-1) ?? normalized;
+  if (HIGH_RISK_BASENAME_RE.test(base)) return true;
+  return splitPathWords(normalized).some(
+    (word) => HIGH_RISK_WORDS.has(word) || (word.endsWith('s') && HIGH_RISK_WORDS.has(word.slice(0, -1))),
+  );
+}
 
 const repoIntegrationLocks = new Map<string, Promise<void>>();
 
@@ -373,7 +422,10 @@ export function classifyReviewTier(input: {
   if (files.length === 0) {
     return { tier: 'L0', reason: 'no file changes detected' };
   }
-  const allDocsOrStyles = files.every((f) => /\.(md|txt|css|scss|less|svg|png|jpg)$/i.test(f));
+  if (files.every(isTestOrDocPath)) {
+    return { tier: 'L0', reason: 'test/doc-only change' };
+  }
+  const allDocsOrStyles = files.every((f) => /\.(md|css|scss|less|svg|png|jpg)$/i.test(f));
   if (files.length <= 1 && allDocsOrStyles) {
     return { tier: 'L0', reason: 'single doc/style file change' };
   }
@@ -383,7 +435,7 @@ export function classifyReviewTier(input: {
   const churn = summaryMatch
     ? (Number(summaryMatch[1] || summaryMatch[3] || 0) + Number(summaryMatch[2] || summaryMatch[4] || 0))
     : 0;
-  const touchesHighRisk = files.some((f) => HIGH_RISK_PATH_RE.test(f.replace(/\\/g, '/')));
+  const touchesHighRisk = files.some(isHighRiskPath);
   if (files.length >= 6 || churn >= 300 || (touchesHighRisk && files.length >= 2)) {
     return {
       tier: 'L2',
@@ -392,7 +444,7 @@ export function classifyReviewTier(input: {
         : `${files.length} files / ~${churn} changed lines`,
     };
   }
-  if (files.length === 1 && churn > 0 && churn <= 15 && !touchesHighRisk) {
+  if (files.length === 1 && churn > 0 && churn <= 15 && !touchesHighRisk && !/\.txt$/i.test(files[0])) {
     return { tier: 'L0', reason: `small single-file edit (${churn} lines)` };
   }
   return { tier: 'L1', reason: `${files.length} changed file(s)` };

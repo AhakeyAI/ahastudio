@@ -1071,7 +1071,7 @@ test('session Coordinator runs a writable headless Worker in a worktree, integra
 
   // 1. Direct squash integration into main.
   const started = await callSession('delegate-task', {
-    role: 'writer', task: 'Create hello.txt via WRITE_FILE:hello.txt', agent: 'codex', worktree: true,
+    role: 'writer', task: 'Create hello.js via WRITE_FILE:hello.js', agent: 'codex', worktree: true,
   });
   assert.equal(started.ok, true, started.error);
   assert.equal(started.result.status, 'started', JSON.stringify(started.result));
@@ -1091,13 +1091,13 @@ test('session Coordinator runs a writable headless Worker in a worktree, integra
 
   const settled = await until(() => app.service.getWorkerTimeline({ dispatchId: dispatch.id })
     ?.turns[0]?.items.find((item) => item.kind === 'settlement'));
-  assert.equal(existsSync(join(worktreePath, 'hello.txt')), true);
-  assert.equal(existsSync(join(repo, 'hello.txt')), false);
+  assert.equal(existsSync(join(worktreePath, 'hello.js')), true);
+  assert.equal(existsSync(join(repo, 'hello.js')), false);
   assert.equal(settled.diffSource, 'git');
-  assert.match(settled.diff ?? '', /hello\.txt/);
-  assert.match(app.store.getDispatchContext(dispatch.id).codexTurn.diff ?? '', /hello\.txt/);
+  assert.match(settled.diff ?? '', /hello\.js/);
+  assert.match(app.store.getDispatchContext(dispatch.id).codexTurn.diff ?? '', /hello\.js/);
 
-  const done = await reportDone(app.workers.get(workerId), 'Wrote hello.txt');
+  const done = await reportDone(app.workers.get(workerId), 'Wrote hello.js');
   assert.equal(done.isError, undefined);
   assert.equal(app.store.getDispatchContext(dispatch.id).status, 'completed');
 
@@ -1106,7 +1106,7 @@ test('session Coordinator runs a writable headless Worker in a worktree, integra
   assert.equal(integrated.result.integrated, true);
   assert.equal(integrated.result.mode, 'squash');
   assert.equal(integrated.result.released, true);
-  assert.equal(readFileSync(join(repo, 'hello.txt'), 'utf8'), 'written by mock headless worker (hello.txt)\n');
+  assert.equal(readFileSync(join(repo, 'hello.js'), 'utf8'), 'written by mock headless worker (hello.js)\n');
   assert.equal(git(repo, 'rev-list', '--count', `${baseHead}..HEAD`), '1');
 
   const releasedDispatch = app.store.getDispatchContext(dispatch.id);
@@ -1124,13 +1124,13 @@ test('session Coordinator runs a writable headless Worker in a worktree, integra
   // 2. Dirty main routes to aha/run/* integration branch, then run-finalize promotes it cleanly.
   writeFileSync(join(repo, 'user-wip.txt'), 'unsaved local edit\n', 'utf8');
   const second = await callSession('delegate-task', {
-    role: 'writer-two', task: 'Create staged.txt via WRITE_FILE:staged.txt', agent: 'codex', worktree: true,
+    role: 'writer-two', task: 'Create staged.js via WRITE_FILE:staged.js', agent: 'codex', worktree: true,
   });
   assert.equal(second.ok, true, second.error);
   const secondDispatch = second.result.dispatch;
   const secondChild = app.children[1];
   await until(() => app.store.getDispatchContext(secondDispatch.id)?.codexTurn);
-  const secondDone = await reportDone(app.workers.get(secondDispatch.assigneeHandle), 'Wrote staged.txt');
+  const secondDone = await reportDone(app.workers.get(secondDispatch.assigneeHandle), 'Wrote staged.js');
   assert.equal(secondDone.isError, undefined);
 
   const staged = await callSession('worker-integrate', { dispatchId: secondDispatch.id, mode: 'squash' });
@@ -1138,7 +1138,7 @@ test('session Coordinator runs a writable headless Worker in a worktree, integra
   assert.equal(staged.result.integrated, true);
   assert.equal(staged.result.usedRunIntegrationBranch, true);
   assert.equal(staged.result.released, true);
-  assert.equal(existsSync(join(repo, 'staged.txt')), false, 'dirty main stays untouched until finalize');
+  assert.equal(existsSync(join(repo, 'staged.js')), false, 'dirty main stays untouched until finalize');
   assert.equal(existsSync(secondDispatch.worktreePath), false);
   assert.equal(app.service.hasCodexWorkers(), false);
   assert.equal(processDead(secondChild.pid), true);
@@ -1149,6 +1149,6 @@ test('session Coordinator runs a writable headless Worker in a worktree, integra
   assert.equal(finalized.result.integrated, true);
   assert.equal(finalized.result.removedWorktree, true);
   assert.equal(finalized.result.removedBranch, true);
-  assert.equal(readFileSync(join(repo, 'staged.txt'), 'utf8'), 'written by mock headless worker (staged.txt)\n');
+  assert.equal(readFileSync(join(repo, 'staged.js'), 'utf8'), 'written by mock headless worker (staged.js)\n');
   assert.equal(app.ptyStarts(), 0);
 });

@@ -830,6 +830,85 @@ test('workerDoneByPane attaches real git artifacts & BoardStallWatchdog posts on
   assert.equal(store.listBoardPosts(builder.run.id).filter((p) => p.kind === 'stall').length, 1);
 });
 
+test('BoardStallWatchdog backs off repeated coordinator wakes to two and ten minutes', async (t) => {
+  let fakeNow = Date.parse('2026-01-01T00:00:00.000Z');
+  const { coordPaneId, service, store, agentStatusStore } = createHarness(t, {
+    now: () => fakeNow,
+    stallThresholdMs: 25_000,
+  });
+
+  const worker = await service.delegateTask({
+    from: coordPaneId,
+    role: 'backoff-worker',
+    task: 'Produce a report',
+    agent: 'claude',
+    worktree: false,
+  });
+  await service.workerDoneByPane(worker.ptyId, {
+    outcome: 'completed',
+    summary: 'Done',
+  });
+  agentStatusStore.ingestHookEvent({ ptyId: coordPaneId, agentId: 'claude', state: 'idle' });
+
+  fakeNow += 30_000;
+  assert.equal(service.stallWatchdog.sweep().length, 1);
+  assert.equal(store.listBoardPosts(worker.run.id).filter((post) => post.kind === 'stall').length, 1);
+
+  await service.boardPost({ from: coordPaneId, text: 'I am still reviewing this report.' });
+  fakeNow += 119_999;
+  assert.deepEqual(service.stallWatchdog.sweep(), [], 'second wake must wait two minutes');
+  fakeNow += 1;
+  assert.equal(service.stallWatchdog.sweep().length, 1);
+  assert.equal(store.listBoardPosts(worker.run.id).filter((post) => post.kind === 'stall').length, 2);
+
+  await service.boardPost({ from: coordPaneId, text: 'Still not ready to wrap up.' });
+  fakeNow += 599_999;
+  assert.deepEqual(service.stallWatchdog.sweep(), [], 'third wake must wait ten minutes');
+  fakeNow += 1;
+  assert.equal(service.stallWatchdog.sweep().length, 1);
+  assert.equal(store.listBoardPosts(worker.run.id).filter((post) => post.kind === 'stall').length, 3);
+});
+
+test('a coordinator user turn suppresses stall wake until newer board progress', async (t) => {
+  let fakeNow = Date.parse('2026-01-01T00:00:00.000Z');
+  const { coordPaneId, service, store, agentStatusStore } = createHarness(t, {
+    now: () => fakeNow,
+    stallThresholdMs: 25_000,
+  });
+
+  const worker = await service.delegateTask({
+    from: coordPaneId,
+    role: 'engaged-worker',
+    task: 'Produce a report',
+    agent: 'claude',
+    worktree: false,
+  });
+  await service.workerDoneByPane(worker.ptyId, {
+    outcome: 'completed',
+    summary: 'Done',
+  });
+  agentStatusStore.ingestHookEvent({ ptyId: coordPaneId, agentId: 'claude', state: 'idle' });
+
+  fakeNow += 1_000;
+  assert.deepEqual(service.stallWatchdog.sweep(), [], 'initial observation is below the quiet threshold');
+  fakeNow += 1_000;
+  service.recordUserPromptTurn(coordPaneId, 'pty');
+
+  fakeNow += 30_000;
+  assert.deepEqual(service.stallWatchdog.sweep(), [], 'user turn after progress suppresses the wake');
+  assert.equal(store.listBoardPosts(worker.run.id).filter((post) => post.kind === 'stall').length, 0);
+
+  await service.boardPost({
+    from: 'user',
+    runId: worker.run.id,
+    isUser: true,
+    text: 'Please continue when ready.',
+  });
+  fakeNow += 25_000;
+  assert.equal(service.stallWatchdog.sweep().length, 1, 'new user input is progress and re-enables waking');
+  assert.equal(store.listBoardPosts(worker.run.id).filter((post) => post.kind === 'stall').length, 1);
+});
+
 async function createStallQuestionScenario(t) {
   let fakeNow = Date.parse('2026-01-01T00:00:00.000Z');
   const { coordPaneId, service, store, agentStatusStore } = createHarness(t, {
@@ -1112,7 +1191,7 @@ test('semantic stall retries an unanswered mention once, then escalates on the n
   s.advance();
   assert.deepEqual(s.sweep(), [], 'the watchdog cannot react to its own retry post');
   assert.equal((await s.coordinatorPost('Checking in without a new mention')).boardSeq, 4);
-  s.advance();
+  s.advance(120_000);
   assert.equal(s.sweep().length, 1);
   assert.equal(s.latestStall().body, '@coordinator Unanswered mention for @api at #2: no reply after one re-ping. Follow up or handle it manually.');
   assert.deepEqual(s.latestStall().refs, [2]);
@@ -1248,9 +1327,9 @@ test('semantic stall spends three actual coordinator wakes; chatter cannot reset
   s.quietWorker();
   const stallWakes = () => s.writtenPty.filter(w => w.ptyId === s.coordPaneId && w.data.includes('Board stall detected'));
   assert.equal(stallWakes().length, 0);
-  for (const expectedHead of [2, 4, 6]) {
-    s.advance();
-    assert.deepEqual(s.sweep(), [{ runId: s.runId, headSeq: expectedHead, idleMs: 30_000 }]);
+  for (const [expectedHead, quietMs] of [[2, 30_000], [4, 120_000], [6, 600_000]]) {
+    s.advance(quietMs);
+    assert.deepEqual(s.sweep(), [{ runId: s.runId, headSeq: expectedHead, idleMs: quietMs }]);
     assert.equal(await s.service.pointerDelivery.flushPane(s.coordPaneId), true);
     await s.coordinatorPost('Idle system turn chatter, no task progress');
   }
@@ -1271,9 +1350,9 @@ for (const author of ['user', 'Worker']) {
   test(`semantic stall replenishes the wake budget after a new ${author} post`, async (t) => {
     const s = await createSemanticStallScenario(t);
     s.quietWorker();
-    for (const head of [1, 3, 5]) {
-      s.advance();
-      assert.deepEqual(s.sweep(), [{ runId: s.runId, headSeq: head, idleMs: 30_000 }]);
+    for (const [head, quietMs] of [[1, 30_000], [3, 120_000], [5, 600_000]]) {
+      s.advance(quietMs);
+      assert.deepEqual(s.sweep(), [{ runId: s.runId, headSeq: head, idleMs: quietMs }]);
       await s.coordinatorPost('Waiting');
     }
     s.advance();
@@ -1778,7 +1857,7 @@ test('workerIntegrate(keepResident=true) update post does not mention @role or t
     worktree: true,
   });
   const workerHandle = builder.dispatch.assigneeHandle;
-  writeFileSync(join(builder.worktreePath, 'feature.txt'), 'wave 1\n', 'utf8');
+  writeFileSync(join(builder.worktreePath, 'feature.js'), 'wave 1\n', 'utf8');
   store.recordCodexTurn(builder.dispatch.id, {
     turnId: 'w1',
     stopReason: 'completed',

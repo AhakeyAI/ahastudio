@@ -3286,7 +3286,7 @@ export class OrchestrationService {
               } else if (diffSummary.recommendedReviewTier === 'L0') {
                 recommendedNextStep = `L0 (${diffSummary.tierReason}) — can integrate directly via integrate_worker(role="@${cleanRole}") (targetBranch defaults to "auto").`;
               } else if (diffSummary.recommendedReviewTier === 'L2') {
-                recommendedNextStep = `L2 (${diffSummary.tierReason}) — launch 1–2 parallel heterogeneous reviews via delegate_task(reviewOf="@${cleanRole}", reviewFocus="...") before integrating${autoAuthNote}.`;
+                recommendedNextStep = `L2 (${diffSummary.tierReason}) — launch one heterogeneous review by default via delegate_task(reviewOf="@${cleanRole}", reviewFocus="...") before integrating; add a second parallel reviewer with a distinct reviewFocus only when the change touches auth/security/permission/approval or persistence/state code${autoAuthNote}.`;
               } else {
                 recommendedNextStep = `L1 (${diffSummary.tierReason}) — launch heterogeneous review via delegate_task(reviewOf="@${cleanRole}") before integrating${autoAuthNote}.`;
               }

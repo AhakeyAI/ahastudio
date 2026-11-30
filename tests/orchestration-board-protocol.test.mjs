@@ -97,19 +97,26 @@ test('PeerPingPongTracker escalates at limit (default 3) and resets on coordinat
 test('RunWakeBudget caps each run at three, resets on progress, and ignores old input', () => {
   const budget = new RunWakeBudget();
   for (let i = 0; i < 3; i++) {
-    assert.equal(budget.observeProgress('run-1', 'waiting', 6), true);
+    assert.equal(budget.observeProgress('run-1', 'waiting', 6, 1_000), true);
     budget.recordWake('run-1');
   }
-  assert.equal(budget.observeProgress('run-1', 'waiting', 6), false);
-  assert.equal(budget.observeProgress('run-1', 'waiting', 0), false, 'retention is not progress');
-  assert.equal(budget.observeProgress('run-2', 'waiting', 0), true);
-  assert.equal(budget.observeProgress('run-1', 'waiting', 7), true, 'new user or Worker input resets');
+  assert.equal(budget.getWakes('run-1'), 3);
+  assert.equal(budget.getProgressAt('run-1'), 1_000);
+  assert.equal(budget.observeProgress('run-1', 'waiting', 6, 2_000), false);
+  assert.equal(budget.observeProgress('run-1', 'waiting', 0, 3_000), false, 'retention is not progress');
+  assert.equal(budget.getProgressAt('run-1'), 1_000);
+  assert.equal(budget.observeProgress('run-2', 'waiting', 0, 3_000), true);
+  assert.equal(budget.observeProgress('run-1', 'waiting', 7, 4_000), true, 'new user or Worker input resets');
+  assert.equal(budget.getWakes('run-1'), 0);
+  assert.equal(budget.getProgressAt('run-1'), 4_000);
   for (let i = 0; i < 3; i++) budget.recordWake('run-1');
-  assert.equal(budget.observeProgress('run-1', 'settled', 0), true, 'business state resets');
+  assert.equal(budget.observeProgress('run-1', 'settled', 0, 5_000), true, 'business state resets');
+  assert.equal(budget.getProgressAt('run-1'), 5_000);
   for (let i = 0; i < 3; i++) budget.recordWake('run-1');
-  assert.equal(budget.observeProgress('run-1', 'settled', 7), false, 'high-water mark survives state resets');
+  assert.equal(budget.observeProgress('run-1', 'settled', 7, 6_000), false, 'high-water mark survives state resets');
   budget.retainRuns(new Set(['run-2']));
-  assert.equal(budget.observeProgress('run-1', 'settled', 7), true, 'inactive run is evicted');
+  assert.equal(budget.observeProgress('run-1', 'settled', 7, 7_000), true, 'inactive run is evicted');
+  assert.equal(budget.getProgressAt('run-1'), 7_000);
 });
 
 test('BoardStallWatchdog does not claim a stalled head while its injected budget is exhausted', () => {
@@ -126,6 +133,83 @@ test('BoardStallWatchdog does not claim a stalled head while its injected budget
   run.hasWakeBudget = true;
   assert.deepEqual(watchdog.sweep(), [{ runId: 'run-1', headSeq: 9, idleMs: 30_000 }]);
   assert.deepEqual(detected, [['run-1', 9, 30_000]]);
+});
+
+test('BoardStallWatchdog backs off the second and third wakes without realtime sleeps', () => {
+  let clock = 100_000;
+  const fired = [];
+  const run = {
+    runId: 'run-backoff',
+    coordinatorPaneId: 'pty-coord',
+    coordinatorIdle: true,
+    coordinatorHasWaiter: false,
+    hasActiveWorkers: false,
+    hasSettledOrWaitingWorkers: true,
+    hasPendingAttention: false,
+    headSeq: 1,
+    lastPostAtMs: 75_000,
+    lastPostIsDone: false,
+    hasWakeBudget: true,
+    wakesSinceProgress: 0,
+  };
+  const watchdog = new BoardStallWatchdog({
+    stallThresholdMs: 25_000,
+    now: () => clock,
+    inspectRuns: () => [run],
+    onStallDetected: (runId, headSeq, idleMs) => fired.push({ runId, headSeq, idleMs }),
+  });
+
+  assert.equal(watchdog.sweep().length, 1);
+  assert.deepEqual(fired, [{ runId: 'run-backoff', headSeq: 1, idleMs: 25_000 }]);
+
+  // After the first wake, a coordinator post restarts the quiet clock but does not reset progress.
+  run.headSeq = 2;
+  run.wakesSinceProgress = 1;
+  run.lastPostAtMs = 100_000;
+  clock = 219_999;
+  assert.deepEqual(watchdog.sweep(), [], 'second wake waits two minutes');
+  clock = 220_000;
+  assert.equal(watchdog.sweep().length, 1);
+  assert.equal(fired[1].idleMs, 120_000);
+
+  run.headSeq = 3;
+  run.wakesSinceProgress = 2;
+  run.lastPostAtMs = 220_000;
+  clock = 819_999;
+  assert.deepEqual(watchdog.sweep(), [], 'third wake waits ten minutes');
+  clock = 820_000;
+  assert.equal(watchdog.sweep().length, 1);
+  assert.equal(fired[2].idleMs, 600_000);
+});
+
+test('BoardStallWatchdog suppresses user-engaged runs', () => {
+  const run = {
+    runId: 'run-engaged',
+    coordinatorPaneId: 'pty-coord',
+    coordinatorIdle: true,
+    coordinatorHasWaiter: false,
+    hasActiveWorkers: false,
+    hasSettledOrWaitingWorkers: true,
+    hasPendingAttention: false,
+    headSeq: 1,
+    lastPostAtMs: 70_000,
+    lastPostIsDone: false,
+    hasWakeBudget: true,
+    wakesSinceProgress: 0,
+    userEngaged: true,
+  };
+  const fired = [];
+  const watchdog = new BoardStallWatchdog({
+    stallThresholdMs: 25_000,
+    now: () => 100_000,
+    inspectRuns: () => [run],
+    onStallDetected: (runId, headSeq, idleMs) => fired.push({ runId, headSeq, idleMs }),
+  });
+  assert.deepEqual(watchdog.sweep(), []);
+  assert.deepEqual(fired, []);
+  run.userEngaged = false;
+  assert.equal(watchdog.sweep().length, 1);
+  assert.deepEqual(fired, [{ runId: 'run-engaged', headSeq: 1, idleMs: 30_000 }]);
 });
 
 test('collectWorkerReportArtifacts inspects a real temp git repo and never throws on missing paths', async (t) => {
