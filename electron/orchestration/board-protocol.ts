@@ -145,16 +145,32 @@ export class PeerPingPongTracker {
 const MAX_STALL_WAKES_PER_RUN = 3;
 
 export class RunWakeBudget {
-  private readonly runs = new Map<string, { fingerprint: string; inputSeq: number; wakes: number }>();
+  private readonly runs = new Map<
+    string,
+    { fingerprint: string; inputSeq: number; wakes: number; progressAt: number }
+  >();
 
-  observeProgress(runId: string, fingerprint: string, inputSeq = 0): boolean {
+  observeProgress(runId: string, fingerprint: string, inputSeq: number, now: number): boolean {
     let budget = this.runs.get(runId);
     // Retention can drop old input posts; only a new high-water mark is progress.
     if (!budget || budget.fingerprint !== fingerprint || inputSeq > budget.inputSeq) {
-      budget = { fingerprint, inputSeq: Math.max(inputSeq, budget?.inputSeq ?? 0), wakes: 0 };
+      budget = {
+        fingerprint,
+        inputSeq: Math.max(inputSeq, budget?.inputSeq ?? 0),
+        wakes: 0,
+        progressAt: now,
+      };
       this.runs.set(runId, budget);
     }
     return budget.wakes < MAX_STALL_WAKES_PER_RUN;
+  }
+
+  getWakes(runId: string): number {
+    return this.runs.get(runId)?.wakes ?? 0;
+  }
+
+  getProgressAt(runId: string): number {
+    return this.runs.get(runId)?.progressAt ?? Number.NEGATIVE_INFINITY;
   }
 
   recordWake(runId: string): void {

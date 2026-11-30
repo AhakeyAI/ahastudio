@@ -1106,7 +1106,14 @@ export class OrchestrationBoardService {
           d.integrationStatus, d.integratedCommit]),
         this.host.store.listTasks({ runId: run.id }).sort(byId).map(task => [task.id, task.status]),
       ]);
-      const hasWakeBudget = this.stallWakeBudget.observeProgress(run.id, fingerprint, lastInput && boardSeqOf(lastInput));
+      const hasWakeBudget = this.stallWakeBudget.observeProgress(
+        run.id,
+        fingerprint,
+        lastInput ? boardSeqOf(lastInput) : 0,
+        this.host.clock(),
+      );
+      const userEngaged =
+        this.host.proposals.getLastUserTurnAt(coordHandle) >= this.stallWakeBudget.getProgressAt(run.id);
 
       states.push({
         runId: run.id,
@@ -1120,6 +1127,8 @@ export class OrchestrationBoardService {
         lastPostAtMs: Number.isFinite(lastPostAtMs) ? lastPostAtMs : this.host.clock(),
         lastPostIsDone,
         hasWakeBudget,
+        wakesSinceProgress: this.stallWakeBudget.getWakes(run.id),
+        userEngaged,
       });
     }
     return states;
