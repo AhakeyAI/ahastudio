@@ -123,22 +123,7 @@ export class CleanupOutbox {
         await store.flushDurable();
         return { error: err } as const;
       }
-      store.runMutation(() => {
-        if (entry.dispatchId) {
-          if (entry.kind === 'worker.stop_worktree') {
-            store.markDispatchWorktreeRemoved(entry.dispatchId);
-          } else {
-            store.markDispatchReleased(entry.dispatchId, {
-              keepPane: true,
-              keepWorktree: false,
-              ...(entry.deleteBranch ? { keepBranch: false } : {}),
-            });
-          }
-        } else if (store.getRun(entry.runId)?.integrationStatus === 'finalized') {
-          store.updateRunIntegrationState(entry.runId, { integrationWorktreePath: null, ...(entry.deleteBranch ? { integrationBranch: null } : {}) });
-        }
-        store.saveCleanupEntry({ ...entry, status: 'done', attempts: entry.attempts + 1, updatedAt: this.host.now(), locked: false, lastError: undefined, nextAttemptAt: undefined });
-      });
+      store.completeCleanupEntry(entry, this.host.now());
       await store.flushDurable();
       return { result } as const;
     } finally { this.busy.delete(entry.id); }

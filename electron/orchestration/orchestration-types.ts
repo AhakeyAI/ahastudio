@@ -366,6 +366,14 @@ export interface QueuedWorkerLaunch {
 export interface OrchestrationTaskRecord {
   codeDeps?: string[];
   queuedLaunch?: QueuedWorkerLaunch;
+  workerLaunchIntent?: {
+    id: string;
+    state: 'starting' | 'needs_reconciliation';
+    cwd: string;
+    worktreePath: string | null;
+    branch: string | null;
+    repoRootPath: string | null;
+  };
   id: string;
   runId: string;
   spec: string;
@@ -394,6 +402,8 @@ export interface CodexPilotTurnRecord {
 }
 
 export interface OrchestrationDispatchRecord {
+  /** The first prompt may have crossed the transport boundary without a durable receipt. */
+  initialDeliveryPending?: true;
   executionMode?: 'codex-app-server';
   providerSessionId?: string;
   /** Headless Workers only: the directory the provider conversation was opened in, where it resumes. */

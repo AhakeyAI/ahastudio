@@ -1009,6 +1009,14 @@ export interface QueuedWorkerLaunch {
 export interface OrchestrationTaskRecord {
   codeDeps?: string[];
   queuedLaunch?: QueuedWorkerLaunch;
+  workerLaunchIntent?: {
+    id: string;
+    state: 'starting' | 'needs_reconciliation';
+    cwd: string;
+    worktreePath: string | null;
+    branch: string | null;
+    repoRootPath: string | null;
+  };
   id: string;
   runId: string;
   spec: string;

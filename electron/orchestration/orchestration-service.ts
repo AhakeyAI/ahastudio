@@ -298,6 +298,7 @@ export interface OrchestrationServiceDependencies {
   store: OrchestrationStore;
   agentStatusStore: AgentStatusStore;
   writePty: PtyWriteFn;
+  /** Return null only for a confirmed refusal; a thrown error may have lost the spawn result. */
   spawnWorkerPty?: (opts: {
     runId: string;
     task: OrchestrationTaskRecord;
@@ -1745,6 +1746,18 @@ export class OrchestrationService {
   }): { task: OrchestrationTaskRecord } {
     if (input.queueDecision) {
       const task = this.store.requireTask(input.id);
+      if (task.workerLaunchIntent) {
+        if (input.queueDecision !== 'cancel' || input.status !== 'failed' ||
+            task.workerLaunchIntent.state !== 'needs_reconciliation' || this.delegation.claimedLaunches.has(task.id)) {
+          throw new OrchestrationError('worker_busy', 'Worker 启动需人工核对，不能恢复排队。');
+        }
+        this.store.runMutation(() => {
+          if (task.status !== 'completed') this.store.updateTaskStatus(task.id, 'failed');
+          this.store.discardReconciledWorkerLaunch(task.id);
+        });
+        this.emitChanged('task:launch-dismissed', task.runId);
+        return { task: this.store.requireTask(task.id) };
+      }
       if (!task.queuedLaunch || task.queuedLaunch.state === 'claimed' || this.delegation.claimedLaunches.has(task.id) ||
           this.store.getActiveDispatchesForTask(task.id).length) throw new OrchestrationError('worker_busy', '派发已经领取，请处理当前 Worker。');
       if (input.queueDecision === 'resume') {
@@ -5003,6 +5016,7 @@ export class OrchestrationService {
       const dispatch = this.store.getDispatchContext(dispatchId);
       if (
         !dispatch ||
+        dispatch.stage === 'needs_reconciliation' ||
         !ACTIVE_DISPATCH_STATUSES.has(dispatch.status) ||
         (dispatch.assigneePaneId !== ptyId && dispatch.assigneeHandle !== ptyId)
       ) {
@@ -5011,7 +5025,7 @@ export class OrchestrationService {
       this.store.deleteDeferredDispatchPrompt(dispatchId);
       void this.store.flushDurable().then(() => {
         const latest = this.store.getDispatchContext(dispatchId);
-        if (!latest || !ACTIVE_DISPATCH_STATUSES.has(latest.status)) return null;
+        if (!latest || latest.stage === 'needs_reconciliation' || !ACTIVE_DISPATCH_STATUSES.has(latest.status)) return null;
         const prompt = this.store.restoreDeferredDispatchPrompt(dispatchId, deferred.prompt);
         return this.deliverAndObserveDispatchTurn(dispatchId, { ...deferred, prompt });
       })

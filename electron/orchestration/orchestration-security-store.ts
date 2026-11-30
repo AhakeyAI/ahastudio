@@ -97,6 +97,7 @@ export class OrchestrationSecurityStore extends OrchestrationStoreSlice {
     if (run?.integrationStatus === 'active' || run?.integrationStatus === 'conflict') return '集成分支尚未交付';
     if (run?.integrationWorktreePath) return '保留的集成工作树尚未释放';
     for (const task of this.state.tasks.values()) {
+      if (task.runId === runId && task.workerLaunchIntent) return 'Worker 启动状态需核对';
       if (task.runId === runId && task.queuedLaunch) return '有尚未处理的排队任务';
     }
     for (const dispatch of this.state.dispatches.values()) {

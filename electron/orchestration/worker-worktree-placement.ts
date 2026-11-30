@@ -40,6 +40,9 @@ export interface WorkerWorktreePlacementInput {
   branch?: string;
   baseBranch?: string;
   reusingTerminalCwd?: string;
+  beforeWorktreeCreate?: (plan: {
+    cwd: string; worktreePath: string; branch: string; repoRootPath: string;
+  }) => Promise<void>;
 }
 
 export interface WorkerWorktreePlacementResult {
@@ -177,6 +180,9 @@ export async function prepareWorkerWorktreePlacement(
   const startPoint = input.baseBranch?.trim() ||
     (rawWt === 'new-top-level' ? undefined : inspected.head);
 
+  await input.beforeWorktreeCreate?.({
+    cwd: targetWorktreePath, worktreePath: targetWorktreePath, branch: desiredBranch, repoRootPath: mainWorktreeRoot,
+  });
   let created = await addGitWorktree({
     cwd: mainWorktreeRoot,
     worktreePath: targetWorktreePath,

@@ -2174,6 +2174,7 @@ export async function createDetachedReviewWorktree(opts: {
   mainRepoRoot: string;
   snapshotOid: string;
   reviewSlug: string;
+  beforeWorktreeCreate?: (path: string) => Promise<void>;
 }): Promise<{ worktreePath: string }> {
   const safeSlug = opts.reviewSlug.replace(/[^a-zA-Z0-9._-]+/g, '-').slice(0, 48) || 'review';
   const suffix = randomUUID().replace(/-/g, '').slice(0, 8);
@@ -2182,6 +2183,7 @@ export async function createDetachedReviewWorktree(opts: {
     `${basename(opts.mainRepoRoot)}.aha-worktrees`,
     `_review-${safeSlug}-${suffix}`,
   );
+  await opts.beforeWorktreeCreate?.(targetPath);
   const created = await addGitWorktree({
     cwd: opts.mainRepoRoot,
     worktreePath: targetPath,

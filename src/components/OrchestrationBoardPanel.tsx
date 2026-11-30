@@ -1354,7 +1354,18 @@ export function OrchestrationBoardPanel({
           }}>核对 Git 交付位置 · {model.run.integrationIntent.target} · {model.run.integrationIntent.commit.slice(0, 8)}</button>}
           {model.run?.integrationStatus === 'active' && <span>成果位于 {model.run.integrationBranch}，待合回 {model.run.integrationBaseBranch}</span>}
           {model.run?.integrationStatus === 'finalized' && <span>已合回 {model.run.integrationBaseBranch} · {model.run.finalizedCommit?.slice(0, 8)}</span>}
-          {model.run && snapshot.tasks.filter(task => task.runId === model.run?.id && task.queuedLaunch).map(task => {
+          {model.run && snapshot.tasks.filter(task => task.runId === model.run?.id && task.workerLaunchIntent?.state === 'needs_reconciliation').map(task => {
+            const intent = task.workerLaunchIntent!;
+            return <div key={task.id} className="obp-inline-card">
+              <strong>{task.taskTitle}</strong> · Worker 启动中断，请检查终端和工作区 · {intent.cwd}{intent.branch && ` · ${intent.branch}`}
+              <button type="button" onClick={async () => {
+                if (!window.confirm('已核对终端并处理相关工作树和分支？此操作只结束任务并移除记录，不会关闭终端或删除 Git 资源。')) return;
+                const res = await window.vibeMeet.orchestration?.taskUpdate({ id: task.id, status: 'failed', queueDecision: 'cancel' });
+                if (res && !res.ok) onNotify?.(res.error);
+              }}>已核对，结束任务</button>
+            </div>;
+          })}
+          {model.run && snapshot.tasks.filter(task => task.runId === model.run?.id && task.queuedLaunch && !task.workerLaunchIntent).map(task => {
             const q = task.queuedLaunch!;
             const blocked = task.codeDeps?.map(id => snapshot.tasks.find(t => t.id === id)).find(t => t?.latestDispatch?.integrationStatus === 'skipped');
             const owner = sessionTargets.find(target => target.isActive)?.sessionId ?? activePtyId;
