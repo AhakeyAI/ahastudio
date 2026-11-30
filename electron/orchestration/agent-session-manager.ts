@@ -821,8 +821,13 @@ export class AgentSessionManager {
   async dispose(): Promise<void> {
     this.disposing = true;
     await Promise.all([...this.sessions.values()].map((session) => session.driver?.close(true)));
-    this.writer?.writeSync(() => this.serialize());
-    this.writer?.close();
+    try {
+      this.writer?.writeSync(() => this.serialize());
+    } finally {
+      this.writer?.close();
+      // A superseded write can still be cleaning up its temp file.
+      await this.writer?.waitForPendingWrite().catch(() => {});
+    }
   }
 
   private track(info: AgentSessionInfo, initial?: WorkerTimelineSnapshot): Session {

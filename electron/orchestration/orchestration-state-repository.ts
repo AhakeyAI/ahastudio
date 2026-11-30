@@ -499,6 +499,14 @@ export function clearOrchestrationStoreState(state: OrchestrationStoreState): vo
   state.nextObservationFactSeq = 1;
 }
 
+export type OrchestrationPersistenceTestPoint = 'persist' | 'flushDurable:before' | 'flushDurable:after' | 'flushSync:before';
+
+/** The crash harness can fence queued writes and await only their cancellation, not flush them. */
+export type OrchestrationPersistenceTestHook = (
+  point: OrchestrationPersistenceTestPoint,
+  abandonPendingWrites: () => Promise<void>,
+) => void;
+
 function isThenable(value: unknown): boolean {
   return typeof (value as { then?: unknown } | null)?.then === 'function';
 }
@@ -530,6 +538,7 @@ export class OrchestrationStateRepository {
   constructor(
     readonly resolveFile?: () => string,
     schema: { version?: number; migrations?: Readonly<Record<number, OrchestrationStateMigration>> } = {},
+    private readonly persistenceTestHook?: OrchestrationPersistenceTestHook,
   ) {
     this.schemaVersion = schema.version ?? ORCHESTRATION_STATE_VERSION;
     this.migrations = schema.migrations ?? ORCHESTRATION_STATE_MIGRATIONS;
@@ -649,6 +658,13 @@ export class OrchestrationStateRepository {
     this.updateHealth();
   }
 
+  private firePersistenceTestHook(point: OrchestrationPersistenceTestPoint): void {
+    this.persistenceTestHook?.(point, () => {
+      this.writer?.close();
+      return this.writer?.waitForPendingWrite() ?? Promise.resolve();
+    });
+  }
+
   persist(): void {
     if (this.readOnly) return;
     const writer = this.getWriter();
@@ -657,6 +673,7 @@ export class OrchestrationStateRepository {
       this.persistRequested = true;
       return;
     }
+    if (this.persistenceTestHook) this.firePersistenceTestHook('persist');
     const pending = writer.write(this.serialize);
     if (pending === this.observedWrite) return;
     this.observedWrite = pending;
@@ -702,18 +719,21 @@ export class OrchestrationStateRepository {
     }
     const writer = this.getWriter();
     if (!writer) return;
+    if (this.persistenceTestHook) this.firePersistenceTestHook('flushDurable:before');
     try {
       await writer.waitForPendingWrite();
     } catch (error) {
       this.setWriteFailure(error);
     }
     if (this.writeFailed) this.flushSync();
+    if (this.persistenceTestHook) this.firePersistenceTestHook('flushDurable:after');
   }
 
   flushSync(): void {
     if (this.readOnly) return;
     const writer = this.getWriter();
     if (!writer) return;
+    if (this.persistenceTestHook) this.firePersistenceTestHook('flushSync:before');
     try {
       writer.writeSync(this.serialize);
       this.clearWriteFailure();

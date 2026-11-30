@@ -34,7 +34,7 @@ import type {
   OrchestrationPersistenceHealth,
   WorkerTurnStopReason,
 } from './orchestration-types.js';
-import { OrchestrationStateRepository, emptyPersistedState, exportMemberCursorsByRun, hydrateOrchestrationState } from './orchestration-state-repository.js';
+import { OrchestrationStateRepository, emptyPersistedState, exportMemberCursorsByRun, hydrateOrchestrationState, type OrchestrationPersistenceTestHook } from './orchestration-state-repository.js';
 import type { OrchestrationStateMigration } from './orchestration-state-migrations.js';
 import { OrchestrationLifecycleStore } from './orchestration-lifecycle-store.js';
 import { OrchestrationMailboxStore, isBroadcastMailbox } from './orchestration-mailbox-store.js';
@@ -47,6 +47,7 @@ export { emptyPersistedState, isBroadcastMailbox };
 
 export interface OrchestrationStoreOptions {
   resolveFile?: () => string;
+  persistenceTestHook?: OrchestrationPersistenceTestHook;
   briefsDir?: string;
   now?: () => string;
   maxMessagesPerRun?: number;
@@ -83,7 +84,7 @@ export class OrchestrationStore implements OrchestrationUnitOfWork {
   constructor(options: OrchestrationStoreOptions = {}) {
     this.customClock = typeof options.now === 'function';
     this.now = options.now ?? (() => new Date().toISOString());
-    this.repository = new OrchestrationStateRepository(options.resolveFile, options.schema);
+    this.repository = new OrchestrationStateRepository(options.resolveFile, options.schema, options.persistenceTestHook);
     const limits: OrchestrationStoreLimits = {
       maxMessagesPerRun: Math.max(0, Math.floor(options.maxMessagesPerRun ?? DEFAULT_MAX_MESSAGES_PER_RUN)),
       maxMessages: Math.max(0, Math.floor(options.maxMessages ?? DEFAULT_MAX_MESSAGES)),

@@ -720,7 +720,11 @@ test('ACP: prefers session/resume over session/load when both are advertised, an
 
 test('manager: caches non-Codex models across restarts so suspended sessions can pick a model before resuming', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'aha-model-cache-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  let manager;
+  t.after(async () => {
+    await manager?.dispose();
+    rmSync(dir, { recursive: true, force: true });
+  });
   const file = join(dir, 'agent-sessions.json');
   const catalog = [
     { id: 'gemini-4-neon', model: 'gemini-4-neon', displayName: 'Gemini 4 Neon', description: '', isDefault: true, efforts: [{ value: 'high', description: '' }, { value: 'xhigh', description: '' }], defaultEffort: 'high', images: true },
@@ -762,15 +766,14 @@ test('manager: caches non-Codex models across restarts so suspended sessions can
   };
 
   // 1. Live Antigravity session populates and persists the provider model cache.
-  const first = new AgentSessionManager({ launch, storageFile: () => file });
+  const first = manager = new AgentSessionManager({ launch, storageFile: () => file });
   const created = await first.create({ cwd: dir, policy: 'workspace-write', provider: 'antigravity' });
   assert.equal((await first.send(created.id, { text: 'hello' })).status, 'accepted');
   await until(() => first.list()[0].status === 'idle');
   await first.dispose();
 
   // 2. After restart, the session is suspended (no live process) yet models() returns the cached list immediately.
-  const second = new AgentSessionManager({ launch, storageFile: () => file });
-  t.after(() => second.dispose());
+  const second = manager = new AgentSessionManager({ launch, storageFile: () => file });
   const [suspended] = second.list();
   assert.equal(suspended.status, 'suspended');
   assert.deepEqual(second.models(suspended.id).map((m) => m.id), ['gemini-4-neon', 'gemini-4-carbon']);
