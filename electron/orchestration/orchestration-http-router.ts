@@ -571,6 +571,14 @@ const READ_ONLY_ORCHESTRATION_ACTIONS = new Set([
   'mcp-context',
 ]);
 
+function isReadOnlyOrchestrationAction(action: string, payload: Record<string, unknown>, stateReadOnly: boolean): boolean {
+  if (READ_ONLY_ORCHESTRATION_ACTIONS.has(action)) return true;
+  if (action === 'role-manage' && payload.action === 'read') return true;
+  // Older clients, including MCP read_board, leave markRead out.
+  if (action === 'board-read') return payload.markRead === false || (stateReadOnly && payload.markRead === undefined);
+  return false;
+}
+
 type OrchestrationHttpContext = { signal: AbortSignal; callerPaneId?: string | null };
 
 const requestReceiptsByService = new WeakMap<OrchestrationService, RequestReceipts<OrchestrationHttpDispatchResult>>();
@@ -668,6 +676,11 @@ async function runOrchestrationHttpAction(
   };
 
   try {
+    const stateReadOnly = service.isStateReadOnly();
+    const readOnlyAction = isReadOnlyOrchestrationAction(action, payload, stateReadOnly);
+    if (stateReadOnly && !readOnlyAction) {
+      service.assertStateWritable();
+    }
     if (codexCaller) {
       requireCallerPane();
       // Sub-Worker actions open only while the Worker's own dispatch allows them.
@@ -1142,7 +1155,7 @@ async function runOrchestrationHttpAction(
           since: parsed.since,
           seqs: parsed.seqs,
           limit: parsed.limit,
-          markRead: parsed.markRead,
+          markRead: readOnlyAction ? false : parsed.markRead,
           isUser: false,
         });
         break;
@@ -1173,7 +1186,7 @@ async function runOrchestrationHttpAction(
         };
     }
 
-    if (!READ_ONLY_ORCHESTRATION_ACTIONS.has(action)) {
+    if (!readOnlyAction) {
       // Do not acknowledge a mutation before the snapshot is durable on disk.
       await service.waitForPendingWrites();
     }
@@ -1225,7 +1238,8 @@ function orchestrationErrorResponse(error: unknown): OrchestrationHttpDispatchRe
             error.code === 'duplicate_run' ||
             error.code === 'duplicate_task' ||
             error.code === 'coordinator_already_running' ||
-            error.code === 'request_mismatch'
+            error.code === 'request_mismatch' ||
+            error.code === 'state_read_only'
           ? 409
           : error.code === 'terminal_unavailable' || error.code === 'prompt_delivery_failed'
             ? 503

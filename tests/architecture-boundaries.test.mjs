@@ -92,6 +92,8 @@ test('frontend/IPC contracts: workerIntegrate IPC accepts keepResident, RunAtten
     registration = registerOrchestrationIpc({
       liveWindow: () => ({ webContents: { id: 1, isDestroyed: () => false, send: () => {} } }),
       orchestrationService: {
+        isStateReadOnly: () => false,
+        assertStateWritable: () => {},
         waitForPendingWrites: async () => {},
         onEvent: () => () => {},
         onPaneSpawned: () => () => {},

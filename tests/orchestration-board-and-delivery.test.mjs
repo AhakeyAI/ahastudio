@@ -1305,6 +1305,33 @@ test('semantic stall honors coordinator [done] across system posts but not acros
   assert.equal(s.latestStall().body, '@coordinator Unread board posts: #2, #5, #6. Read the referenced posts.');
 });
 
+test('MCP read_board reads history without recording receipts after a downgrade', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'aha-board-readonly-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'orchestration-state.json');
+  const fixture = JSON.parse(readFileSync(new URL('./fixtures/orchestration-state-v1.json', import.meta.url), 'utf8'));
+  writeFileSync(file, JSON.stringify({ ...fixture, version: 99 }));
+  const store = new OrchestrationStore({ resolveFile: () => file });
+  store.load();
+  const { coordPaneId, service, agentStatusStore } = createHarness(t, { store, coordPaneId: 'coord-pane' });
+  const hookServer = new AgentHookServer(agentStatusStore);
+  hookServer.setOrchestrationHandler((action, payload, context) =>
+    dispatchOrchestrationHttpAction(service, action, payload, context)
+  );
+  await hookServer.start();
+  t.after(() => hookServer.stop());
+
+  const client = spawnMcpClient(t, hookServer.envForPane(coordPaneId));
+  await client.request('initialize', { protocolVersion: '2024-11-05' });
+  const before = store.getSnapshot();
+  for (const args of [{}, { seqs: [1] }]) {
+    const response = await client.request('tools/call', { name: 'read_board', arguments: args });
+    assert.equal(response.result.isError, undefined);
+    assert.match(response.result.content[0].text, /The fixture run has started/);
+  }
+  assert.deepEqual(store.getSnapshot(), before);
+});
+
 test('Stdio MCP server (aha-mcp-server.cjs): end-to-end post_message, read_board & board_wait across coordinator and sibling workers', async (t) => {
   const { coordPaneId, service, agentStatusStore, store } = createHarness(t);
 

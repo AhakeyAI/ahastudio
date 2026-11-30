@@ -463,6 +463,7 @@ export class OrchestrationService {
   private readonly retiringPanes = new Set<string>();
   private readonly disposeStatusListener: () => void;
   private readonly disposeActivityListener: () => void;
+  private readonly disposePersistenceHealthListener: () => void;
 
   private activeCoordinator: {
     coordinator: Coordinator;
@@ -490,7 +491,7 @@ export class OrchestrationService {
     this.getPeerMessagingModeDep = deps.getPeerMessagingMode;
     this.isMcpEnabledForCliDep = deps.isMcpEnabledForCli;
     this.cliCommand = deps.cliCommand ?? 'aha';
-    if (deps.briefsDir?.trim()) this.store.configureBriefsDir(deps.briefsDir.trim());
+    if (deps.briefsDir?.trim() && !this.store.isReadOnly()) this.store.configureBriefsDir(deps.briefsDir.trim());
     this.maxDepth = deps.maxDepth ?? DEFAULT_NESTED_WORKER_MAX_DEPTH;
     this.store.configureMaxActiveDispatches(deps.maxActiveWorkers ?? DEFAULT_MAX_ACTIVE_WORKERS);
     this.turnStartObserveTimeoutMs = deps.turnStartObserveTimeoutMs ?? 0;
@@ -687,6 +688,7 @@ export class OrchestrationService {
           member.dispatchId
         );
       },
+      enabled: () => !this.store.isReadOnly(),
       formatDirectDeliveryText: (msgs) => {
         if (msgs.length === 0 || msgs.length > 2) return null;
         const rendered = msgs.map((m) => formatBoardPostForAgent(m)).join('\n\n');
@@ -741,6 +743,7 @@ export class OrchestrationService {
       },
       cliCommand: this.cliCommand,
       settleMs: deps.turnStopSettleMs,
+      enabled: () => !this.store.isReadOnly(),
     });
 
     this.stallWatchdog = new BoardStallWatchdog({
@@ -751,13 +754,16 @@ export class OrchestrationService {
       onStallDetected: (runId, headSeq, idleMs) =>
         this.board.handleBoardStallDetected(runId, headSeq, idleMs),
     });
-    if ((deps.stallWatchdogIntervalMs ?? 0) > 0) {
+    const stateReadOnly = this.store.isReadOnly();
+    if (!stateReadOnly && (deps.stallWatchdogIntervalMs ?? 0) > 0) {
       this.stallWatchdog.start();
     }
-    this.workers.startDormancySweep(deps.headlessWorkerDormancySweepMs ?? 0);
-    this.announceInterruptedHandoffs();
+    if (!stateReadOnly) {
+      this.workers.startDormancySweep(deps.headlessWorkerDormancySweepMs ?? 0);
+      this.announceInterruptedHandoffs();
+    }
 
-    this.disposeStatusListener = this.agentStatusStore.onChange((status) => {
+    this.disposeStatusListener = stateReadOnly ? () => {} : this.agentStatusStore.onChange((status) => {
       if (status.state === 'working' || status.state === 'waiting') {
         this.exitedPanes.delete(status.ptyId);
       } else if (status.state === 'idle') {
@@ -766,7 +772,7 @@ export class OrchestrationService {
       }
     });
 
-    this.disposeActivityListener = this.agentStatusStore.onActivity((snapshot) => {
+    this.disposeActivityListener = stateReadOnly ? () => {} : this.agentStatusStore.onActivity((snapshot) => {
       if (snapshot.state === 'idle') {
         this.exitedPanes.delete(snapshot.ptyId);
         this.flushDeferredPromptsForPane(snapshot.ptyId);
@@ -806,9 +812,11 @@ export class OrchestrationService {
       }
     });
 
-    void this.integration.recoverGitPublications().catch(error => console.warn('[orchestration] Git recovery:', error)).finally(() => this.delegation.scheduleQueuedLaunches());
-    void this.cleanup.recover(true).catch(error => console.warn('[orchestration] Cleanup recovery:', error));
-    const staleSweepIntervalMs = deps.staleSweepIntervalMs ?? 0;
+    if (!stateReadOnly) {
+      void this.integration.recoverGitPublications().catch(error => console.warn('[orchestration] Git recovery:', error)).finally(() => this.delegation.scheduleQueuedLaunches());
+      void this.cleanup.recover(true).catch(error => console.warn('[orchestration] Cleanup recovery:', error));
+    }
+    const staleSweepIntervalMs = stateReadOnly ? 0 : (deps.staleSweepIntervalMs ?? 0);
     if (staleSweepIntervalMs > 0) {
       this.staleSweepTimer = setInterval(() => {
         try {
@@ -820,6 +828,23 @@ export class OrchestrationService {
       }, staleSweepIntervalMs);
       this.staleSweepTimer.unref?.();
     }
+    this.disposePersistenceHealthListener = this.store.onPersistenceHealthChange(() => {
+      this.emitChanged('persistence:health');
+    });
+  }
+
+  isStateReadOnly(): boolean {
+    return this.store.isReadOnly();
+  }
+
+  assertStateWritable(): void {
+    if (!this.isStateReadOnly()) return;
+    const health = this.store.getPersistenceHealth();
+    throw new OrchestrationError('state_read_only', 'Orchestration state is read-only; changes are disabled.', {
+      reason: health.readOnlyReason,
+      snapshotVersion: health.snapshotVersion,
+      supportedVersion: health.supportedVersion,
+    });
   }
 
   markPtyExited(ptyId: string): void {
@@ -831,26 +856,27 @@ export class OrchestrationService {
     this.pointerDelivery.retirePane(ptyId);
     this.waiters.cancel(ptyId);
     this.waiters.cancelConsumer(ptyId);
-    for (const [dispatchId, deferred] of this.store.listDeferredDispatchPrompts()) {
-      if (deferred.ptyId === ptyId) {
-        this.store.deleteDeferredDispatchPrompt(dispatchId);
-        this.store.cleanupDispatchBrief(dispatchId);
+    const stateWritable = !this.isStateReadOnly();
+    if (stateWritable) {
+      for (const [dispatchId, deferred] of this.store.listDeferredDispatchPrompts()) {
+        if (deferred.ptyId === ptyId) {
+          this.store.deleteDeferredDispatchPrompt(dispatchId);
+          this.store.cleanupDispatchBrief(dispatchId);
+        }
       }
     }
     for (const dispatch of this.store.listDispatches()) {
-      if (dispatch.assigneePaneId === ptyId || dispatch.assigneeHandle === ptyId) {
-        if (!dispatch.archivedOutput && this.terminalTracker) {
-          const archived = this.terminalTracker.readFullTranscript(ptyId);
-          if (archived) {
-            this.store.archiveDispatchOutput(dispatch.id, archived);
-          }
+      const assignedToPane = dispatch.assigneePaneId === ptyId || dispatch.assigneeHandle === ptyId;
+      if (stateWritable && assignedToPane && !dispatch.archivedOutput && this.terminalTracker) {
+        const archived = this.terminalTracker.readFullTranscript(ptyId);
+        if (archived) {
+          this.store.archiveDispatchOutput(dispatch.id, archived);
         }
       }
-      if (
-        ACTIVE_DISPATCH_STATUSES.has(dispatch.status) &&
-        (dispatch.assigneePaneId === ptyId || dispatch.assigneeHandle === ptyId)
-      ) {
-        this.store.cleanupDispatchBrief(dispatch.id);
+      if (ACTIVE_DISPATCH_STATUSES.has(dispatch.status) && assignedToPane) {
+        if (stateWritable) {
+          this.store.cleanupDispatchBrief(dispatch.id);
+        }
         this.waiters.cancel(`dispatch:${dispatch.id}`);
         this.waiters.notifyPrefix(`question:${dispatch.id}:`, 'status');
       }
@@ -862,7 +888,7 @@ export class OrchestrationService {
 
   setSessionCoordinators(registry: OrchestrationSessionCoordinators | null): void {
     this.sessionCoordinators = registry;
-    this.delegation.scheduleQueuedLaunches();
+    if (!this.isStateReadOnly()) this.delegation.scheduleQueuedLaunches();
   }
 
   /** An Agent session left orchestration mode or closed: drop what was waiting on it as Coordinator. */
@@ -878,6 +904,7 @@ export class OrchestrationService {
 
   /** An orchestrating session finished a turn: deliver what arrived for it meanwhile. */
   sessionCoordinatorIdle(sessionId: string): void {
+    if (this.isStateReadOnly()) return;
     this.delegation.scheduleQueuedLaunches();
     if (this.isActiveSessionCoordinator(sessionId)) this.pointerDelivery.scheduleRedriveForPane(sessionId);
   }
@@ -1102,7 +1129,7 @@ export class OrchestrationService {
   }
 
   private emitChanged(reason: string, runId?: string): void {
-    this.delegation.scheduleQueuedLaunches();
+    if (!this.isStateReadOnly()) this.delegation.scheduleQueuedLaunches();
     if (this.eventListeners.size === 0) {
       return;
     }
@@ -4837,6 +4864,8 @@ export class OrchestrationService {
   }
 
   consumeMidTurnBoardInjections(ptyId: string): string | null {
+    // Injection advances delivery cursors and receipts; read-only history must stay as saved.
+    if (this.isStateReadOnly()) return null;
     return this.board.consumeMidTurnBoardInjections(ptyId);
   }
 
@@ -4953,6 +4982,7 @@ export class OrchestrationService {
     this.waiters.dispose();
     this.disposeStatusListener();
     this.disposeActivityListener();
+    this.disposePersistenceHealthListener();
     if (this.staleSweepTimer !== null) {
       clearInterval(this.staleSweepTimer);
       this.staleSweepTimer = null;

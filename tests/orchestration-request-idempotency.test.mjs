@@ -17,6 +17,8 @@ function fakeService({ fail = false } = {}) {
     release: () => release(),
     service: {
       isAuthenticatedCallerActive: () => true,
+      isStateReadOnly: () => false,
+      assertStateWritable: () => {},
       // The router awaits durability after every write; holding it open keeps the first call in flight.
       waitForPendingWrites: () => gate,
       formatActionReceiptText: () => 'receipt',
@@ -125,6 +127,8 @@ test('AbortSignal decoupling: dropping the first HTTP caller during a concurrent
   const execGate = new Promise((resolve) => { finishExec = resolve; });
   const service = {
     isAuthenticatedCallerActive: () => true,
+    isStateReadOnly: () => false,
+    assertStateWritable: () => {},
     waitForPendingWrites: async () => {},
     delegateTask: async (input, signal) => {
       observedSignals.push(signal);
@@ -168,6 +172,8 @@ test('AbortSignal decoupling: dropping the first HTTP caller during a concurrent
   let singleRuns = 0;
   const singleService = {
     isAuthenticatedCallerActive: () => true,
+    isStateReadOnly: () => false,
+    assertStateWritable: () => {},
     waitForPendingWrites: async () => {},
     delegateTask: async (_input, signal) => {
       singleRuns += 1;
@@ -214,6 +220,8 @@ test('delegate-task, role-message, and role-manage writes are idempotent while r
 
   const service = {
     isAuthenticatedCallerActive: () => true,
+    isStateReadOnly: () => false,
+    assertStateWritable: () => {},
     waitForPendingWrites: async () => {},
     delegateTask: async (input) => {
       delegates += 1;

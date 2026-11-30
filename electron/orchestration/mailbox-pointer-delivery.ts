@@ -34,6 +34,7 @@ export interface MailboxPointerDeliveryDependencies {
   cliCommand?: string;
   debounceMs?: number;
   settleDelayMs?: number;
+  enabled?: () => boolean;
 }
 
 interface PaneDeliveryState {
@@ -55,9 +56,11 @@ export class MailboxPointerDelivery {
     this.settleDelayMs = deps.settleDelayMs ?? 120;
     this.cliCommand = deps.cliCommand ?? 'aha';
 
-    this.disposeStatusListener = deps.agentStatusStore.onChange((status) => {
-      this.handlePaneStatusChange(status);
-    });
+    this.disposeStatusListener = deps.enabled?.() === false
+      ? () => {}
+      : deps.agentStatusStore.onChange((status) => {
+          this.handlePaneStatusChange(status);
+        });
   }
 
   private getOrCreateState(ptyId: string): PaneDeliveryState {
@@ -74,7 +77,7 @@ export class MailboxPointerDelivery {
   }
 
   private handlePaneStatusChange(paneStatus: AgentPaneStatus): void {
-    if (this.disposed) return;
+    if (this.disposed || this.deps.enabled?.() === false) return;
 
     const state = this.paneStates.get(paneStatus.ptyId);
     if (!this.isPaneAlive(paneStatus.ptyId)) {
@@ -257,14 +260,14 @@ export class MailboxPointerDelivery {
   }
 
   notifyMessageArrived(mailboxHandle: string): void {
-    if (this.disposed) return;
+    if (this.disposed || this.deps.enabled?.() === false) return;
     for (const ptyId of this.resolvePanesForMailbox(mailboxHandle)) {
       this.scheduleRedriveForPane(ptyId);
     }
   }
 
   scheduleRedriveForPane(ptyId: string): void {
-    if (this.disposed) return;
+    if (this.disposed || this.deps.enabled?.() === false) return;
     const state = this.getOrCreateState(ptyId);
     if (state.timer !== null) {
       clearTimeout(state.timer);
@@ -377,7 +380,7 @@ export class MailboxPointerDelivery {
   }
 
   async flushPane(ptyId: string): Promise<boolean> {
-    if (this.disposed) return false;
+    if (this.disposed || this.deps.enabled?.() === false) return false;
     const state = this.getOrCreateState(ptyId);
     if (state.inFlight) return false;
 
