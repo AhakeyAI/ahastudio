@@ -1486,6 +1486,7 @@ async function integrateWorkerChangesUnlocked(opts: {
   };
   if (check.noChanges) {
     await assertTargetUnchanged(check);
+    // Retain recovery evidence for resource cleanup even when the Git ref does not move.
     await publishIntent(check.targetHead);
     await assertTargetUnchanged(check);
     return {

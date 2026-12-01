@@ -34,6 +34,7 @@ export interface RunOverviewMember {
 
 export interface RunOverviewThread {
   skipReviewReason?: string;
+  reviewDecisionActor?: 'coordinator' | 'person';
   taskId: string;
   title: string;
   role: string | null;
@@ -208,7 +209,7 @@ export function buildRunOverview(input: {
         dispatchId: head?.id ?? null,
         taskStatus: task.status,
         stage: head?.stage ?? null,
-        ...(head?.reviewDecision?.actor === 'coordinator' ? { skipReviewReason: head.reviewDecision.reason } : {}),
+        ...(head?.reviewDecision ? { skipReviewReason: head.reviewDecision.reason, reviewDecisionActor: head.reviewDecision.actor } : {}),
         reviewStatus: head?.reviewStatus ?? 'none',
         reviewRound: head?.reviewRound ?? null,
         reviewerRoles: [...new Set(reviewers.map((d) => lower(roleByDispatch.get(d.id))))],

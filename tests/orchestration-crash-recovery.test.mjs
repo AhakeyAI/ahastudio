@@ -287,7 +287,7 @@ for (const reviewPolicy of ['strict', 'coordinator']) for (const finalize of [fa
       git(worker.worktreePath, 'add', 'artifact.txt');
       git(worker.worktreePath, 'commit', '-m', 'worker change');
       const integrate = targetBranch => app.service.workerIntegrate({
-        dispatchId: worker.id, mode: 'squash', targetBranch, releaseAfter: false, force: true,
+        dispatchId: worker.id, mode: 'squash', targetBranch, releaseAfter: false, force: reviewPolicy === 'strict',
         ...(reviewPolicy === 'coordinator' ? { skipReviewReason: 'Checked generated artifact', expectedSnapshotOid: git(worker.worktreePath, 'rev-parse', 'HEAD') } : {}),
       });
       const staged = finalize ? await integrate('integration') : null;
@@ -331,6 +331,7 @@ for (const reviewPolicy of ['strict', 'coordinator']) for (const finalize of [fa
         if (reviewPolicy === 'coordinator') {
           const reason = finalize ? 'Checked final delta' : 'Checked generated artifact';
           const decision = finalize ? restoredRun.reviewDecision : restarted.store.getDispatchContext(worker.id).reviewDecision;
+          if (published) assert.equal(decision.actor, 'person');
           assert.equal(decision?.reason, published ? reason : undefined);
           assert.equal(restarted.store.listBoardPosts(run.id).filter(post => post.body === reason).length, Number(published));
           assert.equal(restarted.store.listObservationFacts({ runId: run.id }).filter(fact => fact.data.reason === reason).length, Number(published));

@@ -394,7 +394,7 @@ test('Grok Coordinator: mcpServers on every session/new|load, rules lead only th
   const nextIo = grokAgent(next);
   const nextRec = recorder();
   const resumed = new AcpSessionDriver(next, ACP_LAUNCH_SPECS.grok, nextRec.events, { mcpServers: MCP_SERVERS, ahaMcp: { role: 'coordinator' } });
-  assert.equal(await resumed.open({ cwd: tmpdir(), model: null, policy: 'workspace-write', resumeSessionId: 'grok-1', developerInstructions: 'RULES' }), 'grok-1');
+  assert.equal(await resumed.open({ cwd: tmpdir(), model: null, policy: 'workspace-write', resumeSessionId: 'grok-1', effort: 'retired-tier', restoreSavedEffort: true, developerInstructions: 'RULES' }), 'grok-1');
   const load = nextIo.seen.find((m) => m.method === 'session/load' || m.method === 'session/resume');
   assert.equal(load.params.sessionId, 'grok-1');
   assert.deepEqual(load.params.mcpServers, MCP_SERVERS);
@@ -568,12 +568,12 @@ async function serviceSetup(t, { allowPtySpawn = false, available = () => true, 
   const approvals = [];
   const launches = [];
   const spawnCalls = [];
-  const app = { scenario: 'normal', approve: true };
+  const app = { scenario: 'normal', approve: true, publications: [] };
   const service = new OrchestrationService({
     store, agentStatusStore, getDefaultCwd: () => cwd,
     settleDelayMs: 0, turnStartObserveTimeoutMs: 250, turnStopSettleMs: 10_000, handoffQuiescenceMs: 150,
     getConfirmMode: () => typeof confirmMode === 'function' ? confirmMode() : confirmMode,
-    confirmPublication: async () => true,
+    confirmPublication: async details => { app.publications.push(details); return true; },
     writePty: async (id) => {
       agentStatusStore.ingestHookEvent({ ptyId: id, agentId: 'grok', state: 'working' });
       return { ok: true };
@@ -883,7 +883,7 @@ test('service gate: non-Codex session Coordinators follow the Codex approval tie
   const app = await serviceSetup(t, { confirmMode: 'chat-and-guard' });
   const sessionCwd = mkdtempSync(join(app.dir, 'session-'));
   const gated = { 'role-manage': 'manage_worker', 'worker-integrate': 'integrate_worker', 'run-finalize': 'finalize_run_integration' };
-  const payload = { dispatchId: 'missing-dispatch', runId: 'missing-run', role: 'nobody', action: 'release' };
+  const payload = { dispatchId: 'missing-dispatch', runId: 'missing-run', role: 'nobody', action: 'release', mode: 'check' };
 
   for (const provider of ['claude', 'antigravity', 'grok']) {
     for (const policy of ['workspace-write', 'read-only']) {
@@ -1185,7 +1185,7 @@ test('headless Worker approvals record real provider/toolName, follow-up errors 
   try {
     mcpIn.write(JSON.stringify({
       jsonrpc: '2.0', id: 77, method: 'tools/call',
-      params: { name: 'integrate_worker', arguments: { role: 'fixer' } },
+      params: { name: 'integrate_worker', arguments: { role: 'fixer', mode: 'check' } },
     }) + '\n');
 
     const pending = await until(() => manager.getTimeline(coord.id).turns.at(-1).items
@@ -1326,6 +1326,7 @@ test('resident Worker: keepResident honors noChanges, prepareNextWave enforces q
   });
   assert.equal(integratedNoOp.ok, true, integratedNoOp.error);
   assert.equal(integratedNoOp.result.noChanges, true);
+  assert.deepEqual(app.publications, []);
   assert.equal(integratedNoOp.result.resident, true);
   assert.equal(integratedNoOp.result.released, false);
   assert.equal(app.store.getDispatchContext(first.id).residentAfterIntegration?.targetBranch, 'main');
@@ -1448,3 +1449,33 @@ test('auto dispatch opens isolated process actions only for writable session tie
     }
   }
 });
+
+for (const [provider, policy] of [['codex', 'full-auto'], ['claude', 'workspace-write']]) {
+  test(`${provider} ${policy} uses just the bound publication confirmation for auto-to-main and finalize`, async t => {
+    let confirmMode = 'auto';
+    const app = await serviceSetup(t, { confirmMode: () => confirmMode });
+    const repo = plainRepo(app.dir);
+    app.sessions.set(SESSION_A, { cwd: repo, provider, active: true, policy });
+    app.scenario = 'report';
+    for (const [role, isolated] of [['first', false], ['second', true]]) {
+      confirmMode = 'auto';
+      const start = await app.call(SESSION_A, 'delegate-task', { role, task: 'Document change', agent: 'grok', worktree: true });
+      assert.equal(start.ok, true, start.error);
+      const worker = start.result.dispatch;
+      await until(() => app.store.getDispatchContext(worker.id).status === 'completed');
+      writeFileSync(join(worker.worktreePath, role + '.md'), 'Reviewed documentation\n');
+      if (!isolated) confirmMode = 'chat-and-guard';
+      const staged = await app.call(SESSION_A, 'worker-integrate', { worker: role, releaseAfter: false });
+      assert.equal(staged.ok, true, staged.error);
+      assert.equal(staged.result.usedRunIntegrationBranch, isolated);
+      if (isolated) {
+        assert.equal(app.publications.length, 1);
+        const final = await app.call(SESSION_A, 'run-finalize', { runId: worker.runId });
+        assert.equal(final.ok, true, final.error);
+      }
+      assert.equal(app.publications.length, isolated ? 2 : 1);
+      assert.equal(app.publications.at(-1).targetRef, 'refs/heads/main');
+      assert.deepEqual(app.approvals, []);
+    }
+  });
+}

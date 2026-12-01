@@ -443,11 +443,20 @@ app.whenReady().then(async () => {
     terminalTracker: shellPtyCtrl.tracker,
     getDefaultCwd: resolveFallbackCwd,
     getReviewPolicy: () => normalizeOrchestrationSettings(getSettings().orchestration).reviewPolicy,
-    confirmPublication: async details => (await dialog.showMessageBox({
-      type: 'question', title: '确认合入主工作区', message: '允许此次 Git 合入？',
-      detail: [details.runId, details.dispatchId, details.mode, details.sourceOid, details.targetRef, details.targetHead].filter(Boolean).join('\n'),
-      buttons: ['取消', '确认合入'], defaultId: 0, cancelId: 0,
-    })).response === 1,
+    confirmPublication: async (details, signal) => {
+      const parent = ipcCtx.liveWindow();
+      if (!parent || parent.isDestroyed() || signal?.aborted) return false;
+      const result = await dialog.showMessageBox(parent, {
+        type: 'question', title: '确认合入主工作区', message: '允许此次 Git 合入？',
+        detail: [
+          'Run：' + details.runId, details.dispatchId && '派发：' + details.dispatchId,
+          '模式：' + details.mode, '源快照：' + details.sourceOid,
+          '目标分支：' + details.targetRef, '当前 HEAD：' + details.targetHead,
+        ].filter(Boolean).join('\n'),
+        buttons: ['取消', '确认合入'], defaultId: 0, cancelId: 0, signal,
+      });
+      return !signal?.aborted && result.response === 1;
+    },
     getConfirmMode: () =>
       normalizeOrchestrationSettings(getSettings().orchestration).confirmBeforeDispatch,
     getDefaultWorktree: () =>

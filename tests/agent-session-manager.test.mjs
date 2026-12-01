@@ -180,7 +180,7 @@ test('argument-sensitive tools reach the host gate at every Codex tier', () => {
   const full = coordinatorApprovedMcpTools('full-auto');
   assert.deepEqual(full, base);
   assert.ok(full.includes('integrate_worker'));
-  assert.ok(!full.includes('finalize_run_integration'));
+  assert.ok(full.includes('finalize_run_integration'));
 });
 
 test('a session opens without Aha MCP and runs turns one at a time with the chosen settings', async (t) => {

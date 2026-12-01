@@ -696,7 +696,10 @@ async function runOrchestrationHttpAction(
       if (!AGENT_SESSION_COORDINATOR_ACTIONS.has(action)) {
         throw new OrchestrationError('operation_rejected', 'This action is unavailable to an Agent session Coordinator.');
       }
-      await service.gateSessionCoordinatorAction(sessionCaller, action, payload, context.signal);
+      // Writes need the actual Git target. Integration authorizes them after resolving auto.
+      if ((action !== 'worker-integrate' && action !== 'run-finalize') || payload.mode === 'check') {
+        await service.gateSessionCoordinatorAction(sessionCaller, action, payload, context.signal);
+      }
     }
     let result: unknown;
     switch (action) {

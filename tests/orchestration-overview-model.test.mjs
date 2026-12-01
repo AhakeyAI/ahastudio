@@ -81,3 +81,12 @@ test('memberLifecycleDetail names how a standby member can be reached', () => {
   assert.deepEqual(model.screenshotLabels(3), ['1/3', '2/3', '3/3']);
   assert.deepEqual(model.screenshotLabels(1), ['']);
 });
+
+test('review decision chips distinguish a person from the Coordinator and preserve a rejected verdict', () => {
+  const thread = { skipReviewReason: '已核对接口', reviewStatus: 'none', taskStatus: 'completed',
+    integrationStatus: 'merged', blockers: { approvals: 0, questions: 0, gates: 0 } };
+  const labels = patch => model.threadChips({ ...thread, ...patch }).map(chip => chip.label);
+  assert.ok(labels({ reviewDecisionActor: 'person' }).includes('未评审（人工确认：已核对接口）'));
+  assert.ok(labels({ reviewDecisionActor: 'coordinator' }).includes('未评审（协调者判断：已核对接口）'));
+  assert.ok(labels({ reviewDecisionActor: 'person', reviewStatus: 'rejected' }).includes('人工放行（已核对接口）'));
+});

@@ -291,7 +291,7 @@ export class AgentSessionManager {
       if (info.orchestration || info.capabilities.policyNeedsRelaunch) info.policy = wanted;
       if (input.model) info.model = input.model;
       if (input.effort !== undefined) info.effort = input.effort;
-      await this.connect(session, true);
+      await this.connect(session, true, input.effort !== undefined);
       if (session.info.status !== 'idle') {
         info.policy = previousPolicy;
         info.model = previousModel;
@@ -938,7 +938,7 @@ export class AgentSessionManager {
    * Starts the provider process and opens (or, with `resume`, rejoins) the conversation. A thread
    * that never took a turn cannot be rejoined, so it is replaced by a new one.
    */
-  private async connect(session: Session, resume = false): Promise<void> {
+  private async connect(session: Session, resume = false, explicitEffort = false): Promise<void> {
     const { info, timeline } = session;
     const rejoin = resume && Boolean(info.providerSessionId) && session.hasTurns;
     info.status = 'starting';
@@ -963,7 +963,7 @@ export class AgentSessionManager {
       info.provider = session.driver.provider;
       info.providerSessionId = await session.driver.open({
         cwd: info.cwd, model: info.model, policy: info.policy, network: info.network,
-        ...(rejoin ? { effort: info.effort } : info.effort ? { effort: info.effort } : {}),
+        ...(rejoin ? { effort: info.effort, restoreSavedEffort: !explicitEffort } : info.effort ? { effort: info.effort } : {}),
         ...(developerInstructions ? { developerInstructions } : {}),
         ...(rejoin && info.providerSessionId ? { resumeSessionId: info.providerSessionId } : {}),
       });

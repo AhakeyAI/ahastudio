@@ -744,13 +744,16 @@ export class OrchestrationWorkerLifecycleService {
       const authorClis = new Set<string>(
         (target.authorCliIds ?? (target.cliId ? [target.cliId] : [])).map((id) => normalizeWorkerCliId(id)).filter(Boolean),
       );
-      if (authorClis.size > 0) {
+      if (this.host.listCodingAgentsDep && authorClis.size > 0) {
         const reviewerCli = normalizeWorkerCliId(launchConfig.cliId);
         if (authorClis.has(reviewerCli)) {
           singleCliReview = true;
           const roster = this.host.listCodingAgents(from);
           const heterogeneous = roster.filter(entry => entry.available).filter((entry) => !authorClis.has(entry.cliId));
-          if (heterogeneous.length > 0 || roster.filter(entry => entry.installed).length !== 1) {
+          if (!heterogeneous.length && roster.filter(entry => entry.installed).length !== 1) {
+            throw new OrchestrationError('operation_rejected', '没有独立于作者的可用评审 CLI，请启用其他 CLI 或交由人工处理。');
+          }
+          if (heterogeneous.length > 0) {
             throw new OrchestrationError(
               'operation_rejected',
               `Heterogeneous review must avoid ${authorClis.size === 1 ? "the author's Coding Agent" : 'every Coding Agent that wrote this work'} (${[...authorClis].join(', ')}); available alternative(s): ${heterogeneous.map((e) => e.cliId).join(', ')}.`,
@@ -897,7 +900,7 @@ export class OrchestrationWorkerLifecycleService {
       const resolvedTarget = await this.host.integration.resolveRunCombinedDiffTarget(targetRun, {
         requireCleanIntegrationWorktree: true,
       });
-      {
+      if (this.host.listCodingAgentsDep) {
         const integratedAuthorClis = new Set<string>(
           resolvedTarget.integratedWorkers
             .flatMap((w) => w.authorCliIds ?? (w.cliId ? [w.cliId] : []))
@@ -909,7 +912,10 @@ export class OrchestrationWorkerLifecycleService {
           singleCliReview = true;
           const roster = this.host.listCodingAgents(from);
           const heterogeneous = roster.filter(entry => entry.available).filter((entry) => !integratedAuthorClis.has(entry.cliId));
-          if (heterogeneous.length > 0 || roster.filter(entry => entry.installed).length !== 1) {
+          if (!heterogeneous.length && roster.filter(entry => entry.installed).length !== 1) {
+            throw new OrchestrationError('operation_rejected', '没有独立于作者的可用评审 CLI，请启用其他 CLI 或交由人工处理。');
+          }
+          if (heterogeneous.length > 0) {
             throw new OrchestrationError(
               'operation_rejected',
               `Heterogeneous Run-level review must avoid integrated author Coding Agent(s) (${[...integratedAuthorClis].join(', ')}); available alternative(s): ${heterogeneous.map((e) => e.cliId).join(', ')}.`,

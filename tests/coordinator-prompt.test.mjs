@@ -29,5 +29,5 @@ test('a session Coordinator is told to use the MCP tools directly and delegate r
 
 test('the integration note appears only for a full-auto session Coordinator', () => {
   const text = coordinatorInstructions(ctx({ session: { policy: 'full-auto' } }));
-  assert.match(text, /Use the 协作 panel for human-confirmed promotion/);
+  assert.match(text, /confirm the exact snapshot and target/);
 });

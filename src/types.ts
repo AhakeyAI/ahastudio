@@ -1360,6 +1360,7 @@ export interface RunOverviewMember {
 
 export interface RunOverviewThread {
   skipReviewReason?: string;
+  reviewDecisionActor?: 'coordinator' | 'person';
   taskId: string;
   title: string;
   role: string | null;

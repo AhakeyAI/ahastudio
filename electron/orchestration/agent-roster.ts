@@ -12,7 +12,7 @@ import {
 } from '../store.js';
 
 import { isHeadlessWorkerDriver, headlessWorkerSupports } from './headless-workers.js';
-import { WORKER_LAUNCH_OPTION_CATALOG, type IntegratedWorkerCliId } from './worker-launch-catalog.js';
+import { normalizeWorkerCliAlias, WORKER_LAUNCH_OPTION_CATALOG, type IntegratedWorkerCliId } from './worker-launch-catalog.js';
 
 export const DEFAULT_AGENT_SPECIALTIES: Record<string, string> = {
   claude: '复杂架构设计、长上下文重构、跨模块实现与方案拆解',
@@ -91,12 +91,6 @@ export interface SelectedAgentResult {
   fallbacks: string[];
 }
 
-const CLI_ALIASES: Record<string, string> = {
-  agy: 'antigravity',
-  'claude-code': 'claude',
-  'gemini-cli': 'gemini',
-};
-
 const MCP_MANAGED_CLI_SET = new Set<string>(AGENT_MCP_CLI_IDS);
 
 const TASK_KIND_AFFINITY: Record<OrchestrationTaskKind, readonly string[]> = {
@@ -123,8 +117,7 @@ const DEFAULT_PRIORITY: readonly string[] = [
 ];
 
 export function normalizeAgentCliAlias(raw: string): string {
-  const cleaned = raw.trim().replace(/^@+/, '').toLowerCase();
-  return CLI_ALIASES[cleaned] ?? cleaned;
+  return normalizeWorkerCliAlias(raw.trim().replace(/^@+/, ''));
 }
 
 function defaultMcpModeForCli(cliId: string): AgentMcpInstallMode | 'cli-fallback' {

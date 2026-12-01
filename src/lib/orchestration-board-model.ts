@@ -478,7 +478,6 @@ export function sessionCoordinatorState(
 export function buildBoardViewModel(
   snapshot: OrchestrationSnapshot,
   opts: {
-    reviewPolicy?: 'strict' | 'coordinator';
     runId?: string | null;
     agentStatuses?: AgentStatusLookup;
     activePtyId?: string | null;
@@ -782,7 +781,6 @@ export function buildBoardViewModel(
         integrationStatus !== 'skipped' &&
         reviewStatus !== 'pending';
       const canIntegrate =
-        (opts.reviewPolicy !== 'coordinator' || (reviewStatus !== 'rejected' && reviewStatus !== 'escalated')) &&
         !isReviewWorker &&
         isSettled &&
         !dispatch.releasedAt &&
@@ -897,8 +895,7 @@ export function buildBoardViewModel(
     hasLiveIntegrationBranch || Boolean(run.integrationHeadCommit || run.finalizedCommit);
   const canStartRunReview =
     run.status === 'active' && hasIntegratedChanges && run.runReviewStatus !== 'pending';
-  const canFinalizeRun = run.status === 'active' && hasLiveIntegrationBranch && run.runReviewStatus !== 'pending' &&
-    (opts.reviewPolicy !== 'coordinator' || (run.runReviewStatus !== 'rejected' && run.runReviewStatus !== 'escalated'));
+  const canFinalizeRun = run.status === 'active' && hasLiveIntegrationBranch && run.runReviewStatus !== 'pending';
   const canForceFinalizeRun =
     canFinalizeRun &&
     (run.runReviewStatus === 'escalated' || run.runReviewStatus === 'rejected');

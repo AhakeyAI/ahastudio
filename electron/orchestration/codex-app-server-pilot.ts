@@ -287,7 +287,7 @@ export const COORDINATOR_APPROVED_MCP_TOOLS = [
  */
 export function coordinatorApprovedMcpTools(_policy: AgentSessionPolicy): readonly string[] {
   // Argument-sensitive authorization runs in the authenticated orchestration service.
-  return [...COORDINATOR_APPROVED_MCP_TOOLS, 'manage_worker', 'integrate_worker'];
+  return [...COORDINATOR_APPROVED_MCP_TOOLS, 'manage_worker', 'integrate_worker', 'finalize_run_integration'];
 }
 
 /**

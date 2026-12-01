@@ -209,8 +209,8 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
     return this.modelOptions;
   }
 
-  async open({ model, effort, policy, resumeSessionId }: {
-    cwd: string; model: string | null; effort?: string | null; policy: AgentSessionPolicy; resumeSessionId?: string;
+  async open({ model, effort, restoreSavedEffort, policy, resumeSessionId }: {
+    cwd: string; model: string | null; effort?: string | null; restoreSavedEffort?: boolean; policy: AgentSessionPolicy; resumeSessionId?: string;
     network?: boolean; developerInstructions?: string;
   }): Promise<string> {
     try {
@@ -256,14 +256,14 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
 
       if (model && model !== this.currentModel) await this.setModel(model);
       const activeOpt = this.modelOptions.find((entry) => entry.id === this.currentModel || entry.model === this.currentModel);
-      if (effort && activeOpt && !activeOpt.efforts.some(option => option.value === effort)) {
+      if (!restoreSavedEffort && effort && activeOpt && !activeOpt.efforts.some(option => option.value === effort)) {
         throw new Error(`Claude 当前模型不支持推理强度 ${effort}`);
       }
       if (activeOpt && activeOpt.efforts.length === 0) {
         if (this.currentEffort !== null) await this.clearEffort();
       } else if (effort === null) {
         if (this.currentEffort !== null) await this.clearEffort();
-      } else if (effort && effort !== this.currentEffort && (!activeOpt || activeOpt.efforts.some((entry) => entry.value === effort))) {
+      } else if (effort && effort !== this.currentEffort && ((!restoreSavedEffort && !activeOpt) || activeOpt?.efforts.some((entry) => entry.value === effort))) {
         await this.setEffort(effort);
       }
       await this.applyPolicy(policy);

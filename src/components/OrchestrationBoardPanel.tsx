@@ -268,14 +268,13 @@ export function OrchestrationBoardPanel({
   const model = useMemo(
     () =>
       buildBoardViewModel(boardSnapshot, {
-        reviewPolicy,
         runId: selectedRunId,
         agentStatuses: agents,
         activePtyId: activePtyId ?? null,
         livePaneIds,
         sessionCoordinators,
       }),
-    [boardSnapshot, selectedRunId, agents, agentStatusRev, activePtyId, livePaneIds, sessionCoordinators, reviewPolicy],
+    [boardSnapshot, selectedRunId, agents, agentStatusRev, activePtyId, livePaneIds, sessionCoordinators],
   );
   useEffect(() => setCursorRunId(model.run?.id ?? null), [model.run?.id]);
   const { overview, error: overviewError, refresh: refreshOverview } = useRunOverview(model.run?.id ?? null);

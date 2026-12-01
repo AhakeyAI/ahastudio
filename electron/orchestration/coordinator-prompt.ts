@@ -66,7 +66,7 @@ export function coordinatorInstructions(ctx: CoordinatorPromptContext): string {
           'Codex, Claude Code, Antigravity, and Grok Workers run as headless sessions; for read-only work (searching, counting, reading, reviewing) pass `taskKind: "research"` (or `"review"`) so the Worker uses a read-only sandbox. Antigravity and Grok have no read-only mode, so their read-only tasks run in a terminal instead; prefer Codex or Claude Code for them.',
           ...(ctx.session.policy === 'full-auto'
             ? [
-                'Full-auto cannot request native approval. Use the 协作 panel for human-confirmed promotion.',
+                'Full-auto can request main-workspace publication. The host asks the person to confirm the exact snapshot and target.',
               ]
             : []),
         ]

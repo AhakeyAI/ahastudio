@@ -96,11 +96,8 @@ export const WORKER_LAUNCH_OPTION_CATALOG: Record<
   },
 };
 
-export function normalizeWorkerCliId(raw?: string | null): OrchestrationCliId {
-  const trimmed = raw?.trim().toLowerCase() ?? '';
-  if (!trimmed) {
-    return 'claude';
-  }
+export function normalizeWorkerCliAlias(raw: string): string {
+  const trimmed = raw.trim().toLowerCase();
   if (trimmed === 'agy') {
     return 'antigravity';
   }
@@ -110,6 +107,11 @@ export function normalizeWorkerCliId(raw?: string | null): OrchestrationCliId {
   if (trimmed === 'gemini-cli') {
     return 'gemini';
   }
+  return trimmed;
+}
+
+export function normalizeWorkerCliId(raw?: string | null): OrchestrationCliId {
+  const trimmed = normalizeWorkerCliAlias(raw ?? '') || 'claude';
   if (isOrchestrationCliId(trimmed)) {
     return trimmed;
   }

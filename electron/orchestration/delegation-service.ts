@@ -401,7 +401,8 @@ export class OrchestrationDelegationService {
     let resolvedAgent: string;
     let selectionReason: string;
     let resolvedModel: string | undefined = input.model?.trim() || undefined;
-    let resolvedEffort: string | undefined = input.effort?.trim() || undefined;
+    let requestedEffort = input.effort?.trim() || undefined;
+    let resolvedEffort = requestedEffort;
     let fallbacks: string[] = [];
 
     if (this.host.selectAgentForTaskDep && roster.length > 0) {
@@ -574,7 +575,8 @@ export class OrchestrationDelegationService {
             resolvedModel = newProfile?.defaultModel ?? undefined;
           }
           if (held.overrides.effort !== undefined) {
-            resolvedEffort = held.overrides.effort?.trim() || undefined;
+            requestedEffort = held.overrides.effort?.trim() || undefined;
+            resolvedEffort = requestedEffort;
           } else if (resolvedAgent !== prevAgent) {
             const newProfile = roster.find((entry) => entry.cliId === resolvedAgent);
             resolvedEffort = input.effort?.trim() || newProfile?.defaultEffort || undefined;
@@ -634,8 +636,16 @@ export class OrchestrationDelegationService {
         ? (candidateProfile?.defaultModel ?? undefined)
         : resolvedModel;
       const candidateEffort = isFallback
-        ? (input.effort?.trim() || candidateProfile?.defaultEffort || undefined)
+        ? (requestedEffort || candidateProfile?.defaultEffort || undefined)
         : resolvedEffort;
+      if (isFallback && candidateEffort) {
+        try {
+          resolveWorkerLaunchConfig({ cliId: candidateCli, model: candidateModel, effort: candidateEffort });
+        } catch (error) {
+          if (error instanceof OrchestrationError && error.code === 'invalid_argument') continue;
+          throw error;
+        }
+      }
       const mcpEnabled = this.host.isMcpEnabledForCliDep?.(candidateCli) ?? false;
 
       const existingTask = reusableTaskId ? this.host.store.getTask(reusableTaskId) : null;

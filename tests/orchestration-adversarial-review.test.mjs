@@ -95,7 +95,7 @@ async function createRepoHarness(t, opts = {}) {
   const service = new OrchestrationService({
     store,
     agentStatusStore,
-    listCodingAgents: () => makeRoster(),
+    listCodingAgents: opts.omitRoster ? undefined : opts.roster ?? (() => makeRoster()),
     selectAgentForTask: (selOpts) => selectAgentForTask(selOpts),
     writePty: (ptyId, data) => {
       prompts.set(ptyId, (prompts.get(ptyId) ?? '') + data);
@@ -2785,10 +2785,11 @@ for (const reviewPolicy of ['strict', 'coordinator']) {
     assert.deepEqual(confirmations, []);
     assert.equal(await git(repo, 'rev-parse', 'HEAD'), baseHead);
     assert.equal(store.getDispatchContext(dispatchId).reviewDecision.reason, reason);
+    assert.equal(store.getDispatchContext(dispatchId).reviewDecision.actor, 'coordinator');
     assert.equal(store.listBoardPosts(run.id).filter(m => m.body === reason).length, 1);
     for (const runReviewStatus of ['pending', 'rejected', 'escalated', 'passed']) {
       store.updateRunReviewState(run.id, { runReviewStatus });
-      await assert.rejects(service.runFinalizeIntegration({ runId: run.id, force: true, skipReviewReason: reason }));
+      await assert.rejects(service.runFinalizeIntegration({ runId: run.id, force: true, skipReviewReason: reason }, 'local-coord'));
     }
     store.updateRunReviewState(run.id, { runReviewStatus: 'none' });
     await assert.rejects(service.runFinalizeIntegration({ runId: run.id }), /人工确认/);
@@ -2825,3 +2826,41 @@ test('U1a verified L0 exemption and main target changing during consent', async 
   assert.equal(app.store.requireRun(app.run.id).integrationIntent, null);
   assert.equal(app.store.requireRun(app.run.id).integrationStatus, 'active');
 });
+
+test('trusted panel can override rejected and escalated reviews under coordinator policy, never pending', async t => {
+  const { service, store, run } = await createRepoHarness(t, { confirmMode: 'auto', reviewPolicy: 'coordinator' });
+  const impl = await service.delegateTask({ from: 'local-coord', runId: run.id, role: 'builder', task: 'Update module', worktree: true });
+  writeFileSync(join(impl.worktreePath, 'feature.ts'), 'export const next = 1;\n');
+  await service.workerDoneByPane(impl.ptyId, { outcome: 'completed', summary: 'done' });
+  const dispatchId = impl.dispatch.id;
+  const input = { dispatchId, force: true, releaseAfter: false };
+  store.updateDispatchReviewState(dispatchId, { reviewStatus: 'pending' });
+  await assert.rejects(service.workerIntegrate(input), /pending/);
+  store.updateDispatchReviewState(dispatchId, { reviewStatus: 'rejected' });
+  await assert.rejects(service.workerIntegrate(input, 'local-coord'), /rejected/);
+  assert.equal((await service.workerIntegrate(input)).integrated, true);
+  assert.equal(store.getDispatchContext(dispatchId).reviewDecision.actor, 'person');
+  store.updateRunReviewState(run.id, { runReviewStatus: 'escalated' });
+  await assert.rejects(service.runFinalizeIntegration({ runId: run.id, force: true }, 'local-coord'), /escalated/);
+  assert.equal((await service.runFinalizeIntegration({ runId: run.id, force: true })).integrated, true);
+  assert.equal(store.requireRun(run.id).reviewDecision.actor, 'person');
+});
+
+for (const omitRoster of [true, false]) {
+  test(`review author guard distinguishes an unconfigured roster from unavailable independent agents (${omitRoster})`, async t => {
+    const roster = () => makeRoster().map(entry => ({ ...entry, available: entry.cliId === 'codex' }));
+    const { service, store, run } = await createRepoHarness(t, { confirmMode: 'auto', omitRoster, roster });
+    const source = await service.workerStart({ runId: run.id, from: 'local-coord', agent: 'codex', role: 'author',
+      spec: 'Write documentation' });
+    writeFileSync(join(source.worktreePath, 'guide.md'), 'Quick start\n');
+    await service.workerDoneByPane(source.ptyId, { outcome: 'completed', summary: 'done' });
+    const review = () => service.workerStart({ from: 'local-coord', runId: run.id, agent: 'codex', role: 'audit', reviewOf: source.dispatch.id });
+    if (!omitRoster) {
+      await assert.rejects(review(), /启用其他 CLI 或交由人工处理/);
+      return;
+    }
+    const reviewer = await review();
+    assert.equal(reviewer.dispatch.reviewOfDispatchId, source.dispatch.id);
+    assert.equal(store.listObservationFacts({ runId: run.id }).some(f => f.kind === 'single_cli_review'), false);
+  });
+}

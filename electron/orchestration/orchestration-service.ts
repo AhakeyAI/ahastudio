@@ -112,7 +112,7 @@ import {
   type SharedRunContext,
   type SharedRunPeerSummary,
 } from './worker-brief-context.js';
-import { normalizeWorkerCliId } from './worker-launch-catalog.js';
+import { normalizeWorkerCliAlias, normalizeWorkerCliId } from './worker-launch-catalog.js';
 import { WorkerTurnStopMonitor } from './worker-turn-stops.js';
 import {
   evaluateAdversarialVerdict,
@@ -623,6 +623,13 @@ export class OrchestrationService {
       autonomous: () => this.getConfirmModeDep?.() === 'auto',
       getReviewPolicy: this.getReviewPolicy,
       confirmPublication: deps.confirmPublication,
+      authorizeIntegrationStep: async (caller, action, payload, signal, readOnlyOnly) => {
+        if (!caller || !AGENT_SESSION_ID.test(caller)) return;
+        const state = this.sessionCoordinator(caller);
+        if (!state?.active) throw new OrchestrationError('operation_rejected', '协调者会话已结束。');
+        if (readOnlyOnly && state.policy !== 'read-only') return;
+        await this.gateSessionCoordinatorAction(caller, action, payload, signal ?? new AbortController().signal);
+      },
       cleanup: this.cleanup,
       assertRunCoordinator: (...args) => this.assertRunCoordinator(...args),
       assertWorkerController: (...args) => this.assertWorkerController(...args),
@@ -935,8 +942,8 @@ export class OrchestrationService {
   }
 
   /**
-   * Applies the Codex approval rules to a non-Codex session Coordinator's actions that change
-   * Workers or Git history. A Codex session prompts for these in its own app-server, so it passes.
+   * Applies session-tier approval to process actions and integration checks. An actual
+   * main-workspace publication instead gets one human confirmation bound to its Git evidence.
    */
   async gateSessionCoordinatorAction(id: string, action: string, payload: Record<string, unknown>, signal: AbortSignal): Promise<void> {
     const state = this.sessionCoordinator(id);
@@ -944,8 +951,6 @@ export class OrchestrationService {
     if (action === 'role-manage' && payload.action === 'read') return;
     if (state.policy !== 'read-only' && this.effectiveConfirmMode(id) === 'auto' &&
         (action === 'role-manage' || action === 'worker-integrate')) return;
-    // Codex keeps its native approval for finalize. Publication independently requires a bound human decision.
-    if (state.provider === 'codex' && action === 'run-finalize') return;
     const decision = sessionGateDecision(action, state.policy ?? 'workspace-write');
     if (decision === 'allow') return;
     const tool = SESSION_GATED_COORDINATOR_ACTIONS[action]!;
@@ -4561,7 +4566,8 @@ export class OrchestrationService {
       callerPaneId: callerPaneId ?? null,
       includeIdlePanes: true,
     }).map(entry => {
-      const workers = dispatches.filter(d => d.cliId === entry.cliId);
+      const cliId = normalizeWorkerCliAlias(entry.cliId);
+      const workers = dispatches.filter(d => d.cliId && normalizeWorkerCliAlias(d.cliId) === cliId);
       const activeWorkers = new Set(workers.filter(d => ACTIVE_DISPATCH_STATUSES.has(d.status)).map(d => d.assigneeHandle)).size;
       const limitSignal = workers.map(d => this.workers.getWorkerGoalLimit(d.assigneeHandle)).find(Boolean) ?? null;
       const capabilitySummary = [
