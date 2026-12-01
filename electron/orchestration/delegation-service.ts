@@ -23,7 +23,7 @@ import { PeerPingPongTracker, parseBoardRefs } from './board-protocol.js';
 import { DispatchProposalManager, type DispatchProposalOverrides } from './dispatch-proposals.js';
 import { PermissionApprovalManager } from './permission-approvals.js';
 import { normalizeTaskContext } from './worker-brief-context.js';
-import { normalizeWorkerCliId } from './worker-launch-catalog.js';
+import { normalizeWorkerCliId, resolveWorkerLaunchConfig } from './worker-launch-catalog.js';
 import type {
   OrchestrationSendResult,
   OrchestrationAgentSelectionResult,
@@ -428,7 +428,7 @@ export class OrchestrationDelegationService {
       if (!resolvedModel && selection.model) {
         resolvedModel = selection.model;
       }
-      if (!resolvedEffort && resolvedModel && selection.effort) {
+      if (!resolvedEffort && selection.effort) {
         resolvedEffort = selection.effort;
       }
       fallbacks = selection.fallbacks;
@@ -442,7 +442,7 @@ export class OrchestrationDelegationService {
       if (!resolvedModel && firstAvailable?.defaultModel) {
         resolvedModel = firstAvailable.defaultModel;
       }
-      if (!resolvedEffort && resolvedModel && firstAvailable?.defaultEffort) {
+      if (!resolvedEffort && firstAvailable?.defaultEffort) {
         resolvedEffort = firstAvailable.defaultEffort;
       }
       fallbacks = roster
@@ -450,10 +450,7 @@ export class OrchestrationDelegationService {
         .map((entry) => entry.cliId);
     }
 
-    if (!resolvedModel) {
-      resolvedEffort = undefined;
-    }
-
+    resolveWorkerLaunchConfig({ cliId: resolvedAgent, model: resolvedModel, effort: resolvedEffort, reusingTerminal: Boolean(input.terminal) });
     const planSummary =
       input.planSummary?.trim() ||
       (role ? `@${role} (${resolvedAgent}): ${firstLine}` : `${resolvedAgent}: ${firstLine}`);
@@ -580,10 +577,7 @@ export class OrchestrationDelegationService {
             resolvedEffort = held.overrides.effort?.trim() || undefined;
           } else if (resolvedAgent !== prevAgent) {
             const newProfile = roster.find((entry) => entry.cliId === resolvedAgent);
-            resolvedEffort = resolvedModel ? (newProfile?.defaultEffort ?? undefined) : undefined;
-          }
-          if (!resolvedModel) {
-            resolvedEffort = undefined;
+            resolvedEffort = input.effort?.trim() || newProfile?.defaultEffort || undefined;
           }
           if (isHeadlessWorkerDriver(resolvedAgent)) {
             // Switching to a driver without network access drops the Coordinator's request; an explicit override still fails.
@@ -640,9 +634,7 @@ export class OrchestrationDelegationService {
         ? (candidateProfile?.defaultModel ?? undefined)
         : resolvedModel;
       const candidateEffort = isFallback
-        ? candidateModel
-          ? (candidateProfile?.defaultEffort ?? undefined)
-          : undefined
+        ? (input.effort?.trim() || candidateProfile?.defaultEffort || undefined)
         : resolvedEffort;
       const mcpEnabled = this.host.isMcpEnabledForCliDep?.(candidateCli) ?? false;
 

@@ -241,7 +241,7 @@ export class AcpSessionDriver implements AgentSessionDriver {
       this.acpSessionId = id;
       this.readSessionOptions(response);
       if (model && model !== this.currentModel) await this.setModel(model);
-      if (effort && effort !== this.currentEffort && this.effortConfigId && this.effortValues.some((option) => option.value === effort)) {
+      if (effort && effort !== this.currentEffort) {
         await this.setEffort(effort);
       }
       await this.applyPolicy(policy);

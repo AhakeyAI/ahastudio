@@ -274,7 +274,7 @@ export function workerApprovedMcpTools(options?: {
 /**
  * Coordinator tools a session runs without a Codex prompt: reads, plus calls the orchestration
  * service already gates (delegate_task waits for the person's confirmation in chat or in the UI).
- * Tools that stop Workers or write Git history keep Codex's approval prompt.
+ * Argument-sensitive tools go through the authenticated service gate.
  */
 export const COORDINATOR_APPROVED_MCP_TOOLS = [
   'delegate_task', 'team_status', 'list_coding_agents', 'read_board', 'board_wait', 'team_wait',
@@ -282,15 +282,12 @@ export const COORDINATOR_APPROVED_MCP_TOOLS = [
 ] as const;
 
 /**
- * The approved tools for a session launched with `policy`. `full-auto` maps to Codex's `never`
- * approval policy, under which a tool call that still needs approval fails outright, so
- * `manage_worker` must be pre-approved there. `integrate_worker` and `finalize_run_integration`
- * are never approved: changing Git history always needs the person.
+ * The launch list is independent of the current tier. The host authorizes management and
+ * integration requests at call time, including the resolved Git publication target.
  */
-export function coordinatorApprovedMcpTools(policy: AgentSessionPolicy): readonly string[] {
-  return policy === 'full-auto'
-    ? [...COORDINATOR_APPROVED_MCP_TOOLS, 'manage_worker']
-    : COORDINATOR_APPROVED_MCP_TOOLS;
+export function coordinatorApprovedMcpTools(_policy: AgentSessionPolicy): readonly string[] {
+  // Argument-sensitive authorization runs in the authenticated orchestration service.
+  return [...COORDINATOR_APPROVED_MCP_TOOLS, 'manage_worker', 'integrate_worker'];
 }
 
 /**

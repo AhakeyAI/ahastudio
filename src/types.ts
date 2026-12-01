@@ -1189,6 +1189,7 @@ export interface OrchestrationAgentProfile {
 }
 
 export interface OrchestrationSettings {
+  reviewPolicy: 'strict' | 'coordinator';
   confirmBeforeDispatch: OrchestrationConfirmMode;
   defaultWorktree: boolean;
   peerMessagingMode?: OrchestrationPeerMessagingMode;
@@ -1197,6 +1198,7 @@ export interface OrchestrationSettings {
 }
 
 export interface OrchestrationSettingsPatch {
+  reviewPolicy?: 'strict' | 'coordinator';
   confirmBeforeDispatch?: OrchestrationConfirmMode;
   defaultWorktree?: boolean;
   peerMessagingMode?: OrchestrationPeerMessagingMode;
@@ -1230,6 +1232,16 @@ export interface OrchestrationIdlePaneInfo {
 }
 
 export interface OrchestrationAgentRosterEntry {
+  headless?: boolean;
+  readOnlySandbox?: boolean;
+  activeWorkers?: number;
+  limitSignal?: 'usageLimited' | 'budgetLimited' | null;
+  availableModels?: readonly string[];
+  presetModels?: readonly string[];
+  effortLevels?: readonly string[];
+  cliDefaultModel?: string | null;
+  cliDefaultEffort?: string | null;
+  capabilitySummary?: string;
   cliId: string;
   label: string;
   command: string;
@@ -1347,6 +1359,7 @@ export interface RunOverviewMember {
 }
 
 export interface RunOverviewThread {
+  skipReviewReason?: string;
   taskId: string;
   title: string;
   role: string | null;
@@ -2114,6 +2127,7 @@ export interface OrchestrationApi {
     taskId?: string;
     mode?: 'check' | 'squash' | 'merge';
     targetBranch?: 'main' | 'integration' | 'auto';
+    skipReviewReason?: string;
     expectedSnapshotOid?: string;
     commitMessage?: string;
     releaseAfter?: boolean;
@@ -2154,6 +2168,7 @@ export interface OrchestrationApi {
   runFinalize?: (opts?: {
     runId?: string;
     mode?: 'check' | 'squash' | 'merge';
+    skipReviewReason?: string;
     expectedSnapshotOid?: string;
     commitMessage?: string;
     deleteBranch?: boolean;

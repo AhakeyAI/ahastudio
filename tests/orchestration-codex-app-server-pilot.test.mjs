@@ -65,6 +65,7 @@ async function setup(t, scenario = 'normal', enabled = true, { confirmMode, dorm
   const service = new OrchestrationService({
     store, agentStatusStore, getDefaultCwd: () => cwd,
     settleDelayMs: 0, turnStartObserveTimeoutMs: 250, turnStopSettleMs: 10_000,
+    confirmPublication: async proof => proof.targetRef === 'refs/heads/main',
     ...(confirmMode ? { getConfirmMode: () => confirmMode } : {}),
     ...(dormancyMs ? { headlessWorkerDormancyMs: dormancyMs } : {}),
     writePty: async (id, data) => {
@@ -1101,7 +1102,7 @@ test('session Coordinator runs a writable headless Worker in a worktree, integra
   assert.equal(done.isError, undefined);
   assert.equal(app.store.getDispatchContext(dispatch.id).status, 'completed');
 
-  const integrated = await callSession('worker-integrate', { dispatchId: dispatch.id, mode: 'squash' });
+  const integrated = await callSession('worker-integrate', { dispatchId: dispatch.id, mode: 'squash', targetBranch: 'main' });
   assert.equal(integrated.ok, true, integrated.error);
   assert.equal(integrated.result.integrated, true);
   assert.equal(integrated.result.mode, 'squash');

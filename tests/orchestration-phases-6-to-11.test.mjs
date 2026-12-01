@@ -239,6 +239,12 @@ test('Phase 7: 6-CLI launch catalog validation, worker-start isolated Git worktr
     (e) => e instanceof OrchestrationError && e.code === 'invalid_argument',
   );
 
+  for (const [cliId, effort, args] of [
+    ['codex', 'high', ['-c', 'model_reasoning_effort="high"']],
+    ['claude', 'high', ['--effort', 'high']], ['antigravity', 'max', ['--effort', 'max']],
+    ['grok', 'high', ['--reasoning-effort', 'high']],
+  ]) assert.deepEqual(resolveWorkerLaunchConfig({ cliId, effort }), { cliId, model: null, effort, extraArgs: args });
+  for (const cliId of ['opencode', 'gemini']) assert.throws(() => resolveWorkerLaunchConfig({ cliId, effort: 'high' }), /does not support/);
   assert.deepEqual(
     resolveWorkerLaunchConfig({ cliId: 'agy', model: 'gemini-3.1-pro', effort: 'high' }),
     {
@@ -249,7 +255,7 @@ test('Phase 7: 6-CLI launch catalog validation, worker-start isolated Git worktr
     },
   );
   assert.throws(
-    () => resolveWorkerLaunchConfig({ cliId: 'antigravity', model: 'gemini-3.1-pro', effort: 'xhigh' }),
+    () => resolveWorkerLaunchConfig({ cliId: 'antigravity', model: 'gemini-3.1-pro', effort: 'ultra' }),
     (e) => e instanceof OrchestrationError && e.code === 'invalid_argument',
   );
 
@@ -262,7 +268,7 @@ test('Phase 7: 6-CLI launch catalog validation, worker-start isolated Git worktr
     (e) => e instanceof OrchestrationError && e.code === 'invalid_argument',
   );
   assert.throws(
-    () => resolveWorkerLaunchConfig({ cliId: 'claude', effort: 'high' }),
+    () => resolveWorkerLaunchConfig({ cliId: 'claude', effort: 'high', reusingTerminal: true }),
     (e) => e instanceof OrchestrationError && e.code === 'invalid_argument',
   );
   assert.throws(

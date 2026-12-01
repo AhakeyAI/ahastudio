@@ -36,6 +36,9 @@ import { WORKER_BRANCH_PREFIX } from './worker-worktree-placement.js';
 
 /** Service capabilities the OrchestrationIntegrationService relies on; supplied by OrchestrationService. */
 export interface OrchestrationIntegrationHost {
+  readonly autonomous: () => boolean;
+  readonly getReviewPolicy: () => 'strict' | 'coordinator';
+  readonly confirmPublication?: (details: { runId: string; dispatchId?: string; mode: string; sourceOid: string; targetRef: string; targetHead: string }) => Promise<boolean>;
   readonly cleanup: import('./cleanup-outbox.js').CleanupOutbox;
   readonly assertRunCoordinator: (runId: string, callerPaneId: string) => void;
   readonly assertWorkerController: (targetInput: { dispatchId?: string; worker?: string; taskId?: string; }, callerPaneId: string) => void;
@@ -64,6 +67,56 @@ export class OrchestrationIntegrationService {
 
   private readonly runIntegrationLocks = new Map<string, Promise<void>>();
 
+  private skipReason(raw?: string): string | undefined {
+    if (raw === undefined) return undefined;
+    // Aha transport/identity tokens are 32-byte hex HMACs or random secrets.
+    const reason = this.host.store.redactDispatchCredentials(raw.trim()).replace(/[a-f0-9]{64}/gi, '<redacted>');
+    if (raw.trim().length > 512 || !reason.replaceAll('<redacted>', '').trim()) {
+      throw new OrchestrationError('invalid_argument', '请填写有效的跳过评审理由（最多 512 字）。');
+    }
+    return reason;
+  }
+
+  private async verifyPublicationTarget(evidence: { worktree: string; target: string; before: string }): Promise<void> {
+    const [ref, head] = await Promise.all([
+      resolveTargetSymbolicRef(evidence.worktree), resolveBranchRefOid(evidence.worktree, evidence.target),
+    ]);
+    if (ref !== 'refs/heads/' + evidence.target || head !== evidence.before) {
+      throw new OrchestrationError('operation_rejected', '目标分支或 HEAD 已变化，请重新检查。');
+    }
+  }
+
+  private auditDecision(policy: string, status: string | undefined, override: boolean, reason: string | undefined, snapshotOid: string): OrchestrationRunRecord['reviewDecision'] {
+    if (override && status !== 'passed') return { reason: reason ?? '人工放行', actor: 'person', hostId: 'local', snapshotOid };
+    if (policy === 'coordinator' && (status ?? 'none') === 'none' && reason) return { reason, actor: 'coordinator', hostId: 'local', snapshotOid };
+    return undefined;
+  }
+
+  private recordReviewDecision(runId: string): void {
+    const intent = this.host.store.requireRun(runId).integrationIntent;
+    if (!intent) return;
+    const decision = intent.reviewDecision && { ...intent.reviewDecision, publicationCommit: intent.commit, targetRef: 'refs/heads/' + intent.target };
+    const dispatchId = intent.dispatchId ?? null;
+    const existing = dispatchId ? this.host.store.getDispatchContext(dispatchId)?.reviewDecision
+      : this.host.store.requireRun(runId).reviewDecision;
+    if (!decision) {
+      if (existing && dispatchId) this.host.store.updateDispatchIntegrationState(dispatchId, { reviewDecision: null });
+      if (existing && !dispatchId) this.host.store.updateRunIntegrationState(runId, { reviewDecision: null });
+      return;
+    }
+    if (existing?.publicationCommit === intent.commit && existing.targetRef === decision.targetRef &&
+        existing.snapshotOid === decision.snapshotOid && existing.reason === decision.reason && existing.actor === decision.actor) return;
+    this.host.store.runMutation(() => {
+      if (dispatchId) this.host.store.updateDispatchIntegrationState(dispatchId, { reviewDecision: decision });
+      else this.host.store.updateRunIntegrationState(runId, { reviewDecision: decision });
+      this.host.store.appendObservationFact({ runId, dispatchId, workerId: null, kind: 'review_decision',
+        data: { ...decision, target: intent.target, commit: intent.commit } });
+      this.host.store.insertMessage({ runId, from: decision.actor, to: 'run:' + runId, type: 'status',
+        subject: decision.actor === 'person' ? '人工放行' : '协调者跳过评审', body: decision.reason,
+        kind: 'update', artifacts: { snapshotOid: decision.snapshotOid } });
+    });
+  }
+
   async recoverGitPublications(onlyRunId?: string): Promise<void> {
     for (const run of this.host.store.listRuns()) {
       if (onlyRunId && run.id !== onlyRunId) continue;
@@ -74,6 +127,7 @@ export class OrchestrationIntegrationService {
         if (current?.commit !== intent.commit) return;
         const head = await resolveBranchRefOid(intent.repo, intent.target);
         if (!head || !await isGitCommitAncestor(intent.repo, intent.commit, head)) return;
+        this.recordReviewDecision(run.id);
         if (intent.dispatchId) {
           this.host.store.updateDispatchIntegrationState(intent.dispatchId, { integrationStatus: 'merged',
             integratedCommit: intent.commit, integratedTargetBranch: intent.target, noChanges: intent.commit === intent.before });
@@ -391,6 +445,7 @@ export class OrchestrationIntegrationService {
       taskId?: string;
       mode?: WorkerIntegrateMode;
       targetBranch?: WorkerIntegrateTargetBranch;
+      skipReviewReason?: string;
       expectedSnapshotOid?: string;
       commitMessage?: string;
       releaseAfter?: boolean;
@@ -400,6 +455,7 @@ export class OrchestrationIntegrationService {
       keepResident?: boolean;
     },
     callerPaneId?: string,
+    signal?: AbortSignal,
   ): Promise<WorkerIntegrationResult & {
     dispatchId: string;
     taskId: string;
@@ -545,13 +601,12 @@ export class OrchestrationIntegrationService {
       if (effectiveTargetBranch === 'integration') {
         useRunIntegrationBranch = true;
       } else if (effectiveTargetBranch === 'auto') {
-        if (hasActiveRunIntegrationBranch) {
+        if (this.host.autonomous() || hasActiveRunIntegrationBranch) {
           useRunIntegrationBranch = true;
         } else {
           const mainStatus = await getGitStatus(mainRepoRoot);
-          useRunIntegrationBranch = Boolean(
-            mainStatus.ok && mainStatus.isGitRepo && mainStatus.entries.length > 0,
-          );
+          if (!mainStatus.ok || !mainStatus.isGitRepo) throw new OrchestrationError('worktree_failed', '无法确认主工作区状态。');
+          useRunIntegrationBranch = mainStatus.entries.length > 0;
         }
       }
 
@@ -581,7 +636,9 @@ export class OrchestrationIntegrationService {
 
       // Server-side adversarial review gate for write modes (`squash` / `merge`).
       // Terminal/HTTP callers (`callerPaneId !== undefined`) cannot override review gates with `force`.
-      const manualUserOverride = callerPaneId === undefined && input.force === true;
+      const reviewPolicy = this.host.getReviewPolicy();
+      const reason = this.skipReason(input.skipReviewReason);
+      const manualUserOverride = reviewPolicy === 'strict' && callerPaneId === undefined && input.force === true;
       const callerExpectedOid = input.expectedSnapshotOid?.trim() || undefined;
       let authoritativeExpectedOid: string | undefined = callerExpectedOid;
 
@@ -603,7 +660,7 @@ export class OrchestrationIntegrationService {
             );
           }
           authoritativeExpectedOid = approvedOid;
-        } else if (!manualUserOverride) {
+        } else if (!manualUserOverride || reviewStatus === 'pending') {
           if (reviewStatus === 'pending') {
             throw new OrchestrationError(
               'operation_rejected',
@@ -642,9 +699,13 @@ export class OrchestrationIntegrationService {
             baseCommit: mergeBase,
             maxDiffBytes: 8 * 1024,
           });
+          if (reviewPolicy === 'coordinator' && diffPreview.recommendedReviewTier !== 'L0' &&
+              (!reason || !callerExpectedOid)) {
+            throw new OrchestrationError('operation_rejected', '未评审的 L1/L2 合入需要 skipReviewReason 和上次查看的 expectedSnapshotOid。');
+          }
           if (!diffPreview.snapshotOid || diffPreview.snapshotOid !== l0Snap.snapshotOid ||
               diffPreview.diffError || diffPreview.stagedDivergentFiles.length > 0 ||
-              diffPreview.recommendedReviewTier !== 'L0') {
+              (diffPreview.recommendedReviewTier !== 'L0' && !(reviewPolicy === 'coordinator' && reason && callerExpectedOid))) {
             throw new OrchestrationError(
               'operation_rejected',
               `Integration blocked: ${diffPreview.recommendedReviewTier} change (${diffPreview.diffError || diffPreview.tierReason}) requires a passing adversarial review before ${mode} integration.`,
@@ -703,7 +764,27 @@ export class OrchestrationIntegrationService {
       }
 
       const beforePublish: NonNullable<Parameters<typeof integrateWorkerChanges>[0]['beforePublish']> = async evidence => {
-        this.host.store.updateRunIntegrationState(run.id, { integrationIntent: { ...evidence, repo: mainRepoRoot, dispatchId: latestDispatch.id } });
+        signal?.throwIfAborted();
+        if (!useRunIntegrationBranch && !await this.host.confirmPublication?.({
+          runId: run.id, dispatchId: dispatch.id, mode, sourceOid: evidence.sourceHead,
+          targetRef: 'refs/heads/' + evidence.target, targetHead: evidence.before,
+        })) throw new OrchestrationError('operation_rejected', '合入主工作区需要人工确认。');
+        await this.verifyPublicationTarget(evidence);
+        const live = await captureWorkerSnapshotOid(worktreePath, { rejectStagedDivergence: true });
+        const current = this.host.store.getDispatchContext(dispatch.id);
+        const currentRun = this.host.store.requireRun(run.id);
+        if (currentRun.status !== run.status || currentRun.integrationIntent || currentRun.integrationBranch !== run.integrationBranch ||
+            currentRun.integrationBaseBranch !== run.integrationBaseBranch ||
+            (effectiveTargetBranch === 'auto' && this.host.autonomous() && !useRunIntegrationBranch)) {
+          throw new OrchestrationError('operation_rejected', '集成目标已变化，请重新检查。');
+        }
+        if (signal?.aborted || !current || current.reviewStatus !== latestDispatch.reviewStatus || current.reviewSnapshotOid !== latestDispatch.reviewSnapshotOid ||
+            current.reviewBatchId !== latestDispatch.reviewBatchId || live.snapshotOid !== evidence.sourceHead ||
+            this.host.getReviewPolicy() !== reviewPolicy || this.host.store.isReadOnly()) {
+          throw new OrchestrationError('operation_rejected', '快照或评审状态已变化，请重新检查。');
+        }
+        const reviewDecision = this.auditDecision(reviewPolicy, current.reviewStatus, manualUserOverride, reason, evidence.sourceHead);
+        this.host.store.updateRunIntegrationState(run.id, { integrationIntent: { ...evidence, reviewDecision, repo: mainRepoRoot, dispatchId: latestDispatch.id } });
         await this.host.store.flushDurable();
       };
       let result: WorkerIntegrationResult;
@@ -783,59 +864,63 @@ export class OrchestrationIntegrationService {
       const effectiveUsedRunBranch =
         useRunIntegrationBranch && (hasActiveRunIntegrationBranch || result.integrated);
 
-      this.host.store.updateDispatchIntegrationState(latestDispatch.id, {
-        integrationStatus: 'merged',
-        noChanges: result.noChanges,
-        integratedCommit: result.integratedCommit,
-        integratedTargetBranch: useRunIntegrationBranch && !effectiveUsedRunBranch ? null : result.targetBranch,
-      });
-
       const latestRun = this.host.store.requireRun(run.id);
-      this.host.store.updateRunIntegrationState(run.id, { integrationIntent: null });
-      if (effectiveUsedRunBranch && runBranchResult) {
-        this.host.store.updateRunIntegrationState(run.id, {
-          integrationBranch: runBranchResult.integrationBranch,
-          integrationWorktreePath: runBranchResult.integrationWorktreePath,
-          integrationBaseCommit: latestRun.integrationBaseCommit ?? runBranchResult.integrationBaseCommit,
-          integrationBaseBranch: latestRun.integrationBaseBranch ?? runBranchResult.integrationBaseBranch,
-          integrationRepoRootPath: mainRepoRoot,
-          integrationStatus: 'active',
-          integrationHeadCommit: result.integratedCommit,
-          finalizedCommit: null,
+      this.host.store.runMutation(() => {
+        this.host.store.updateDispatchIntegrationState(latestDispatch.id, {
+          integrationStatus: 'merged',
+          noChanges: result.noChanges,
+          integratedCommit: result.integratedCommit,
+          integratedTargetBranch: useRunIntegrationBranch && !effectiveUsedRunBranch ? null : result.targetBranch,
         });
-      } else if (!useRunIntegrationBranch && sameRunRepo) {
-        const reopeningAfterFinalized =
-          result.integrated && !result.noChanges && latestRun.integrationStatus === 'finalized';
-        this.host.store.updateRunIntegrationState(run.id, {
-          integrationBaseCommit: latestRun.integrationBaseCommit ?? result.targetHeadBefore ?? null,
-          integrationBaseBranch: latestRun.integrationBaseBranch ?? result.targetBranch ?? null,
-          integrationRepoRootPath: latestRun.integrationRepoRootPath ?? mainRepoRoot,
-          integrationHeadCommit: result.integratedCommit,
-          ...(reopeningAfterFinalized
-            ? { integrationStatus: 'none', finalizedCommit: null }
-            : {}),
-        });
-      }
 
-      // Reset Wave 1's completed Run-level review metadata when starting a brand-new
-      // integration wave AFTER a prior finalization (whether via aha/run/* or directly on main).
-      // Within an active wave, preserve `runReviewStatus === 'passed'` + `runReviewSnapshotOid`
-      // so `runFinalizeIntegration` strictly enforces TOCTOU until a fresh Run-level review passes.
-      if (
-        (effectiveUsedRunBranch || (!useRunIntegrationBranch && sameRunRepo)) &&
-        result.integrated &&
-        !result.noChanges &&
-        latestRun.integrationStatus === 'finalized'
-      ) {
-        this.host.store.updateRunReviewState(run.id, {
-          runReviewStatus: 'none',
-          runReviewRound: 0,
-          runReviewBatchId: null,
-          runReviewSnapshotOid: null,
-          runReviewBaseCommit: null,
-          runReviewFindings: [],
-        });
-      }
+        this.recordReviewDecision(run.id);
+        this.host.store.updateRunIntegrationState(run.id, { integrationIntent: null });
+        if (effectiveUsedRunBranch && runBranchResult) {
+          this.host.store.updateRunIntegrationState(run.id, {
+            integrationBranch: runBranchResult.integrationBranch,
+            integrationWorktreePath: runBranchResult.integrationWorktreePath,
+            integrationBaseCommit: latestRun.integrationBaseCommit ?? runBranchResult.integrationBaseCommit,
+            integrationBaseBranch: latestRun.integrationBaseBranch ?? runBranchResult.integrationBaseBranch,
+            integrationRepoRootPath: mainRepoRoot,
+            integrationStatus: 'active',
+            integrationHeadCommit: result.integratedCommit,
+            finalizedCommit: null,
+          });
+        } else if (!useRunIntegrationBranch && sameRunRepo) {
+          const reopeningAfterFinalized =
+            result.integrated && !result.noChanges && latestRun.integrationStatus === 'finalized';
+          this.host.store.updateRunIntegrationState(run.id, {
+            integrationBaseCommit: latestRun.integrationBaseCommit ?? result.targetHeadBefore ?? null,
+            integrationBaseBranch: latestRun.integrationBaseBranch ?? result.targetBranch ?? null,
+            integrationRepoRootPath: latestRun.integrationRepoRootPath ?? mainRepoRoot,
+            integrationHeadCommit: result.integratedCommit,
+            ...(reopeningAfterFinalized
+              ? { integrationStatus: 'none', finalizedCommit: null }
+              : {}),
+          });
+        }
+
+        // Reset Wave 1's completed Run-level review metadata when starting a brand-new
+        // integration wave AFTER a prior finalization (whether via aha/run/* or directly on main).
+        // Within an active wave, preserve `runReviewStatus === 'passed'` + `runReviewSnapshotOid`
+        // so `runFinalizeIntegration` strictly enforces TOCTOU until a fresh Run-level review passes.
+        if (
+          (effectiveUsedRunBranch || (!useRunIntegrationBranch && sameRunRepo)) &&
+          result.integrated &&
+          !result.noChanges &&
+          latestRun.integrationStatus === 'finalized'
+        ) {
+          this.host.store.updateRunIntegrationState(run.id, { reviewDecision: null });
+          this.host.store.updateRunReviewState(run.id, {
+            runReviewStatus: 'none',
+            runReviewRound: 0,
+            runReviewBatchId: null,
+            runReviewSnapshotOid: null,
+            runReviewBaseCommit: null,
+            runReviewFindings: [],
+          });
+        }
+      });
 
       const runDispatches = this.host.store
         .listDispatches({ runId: latestDispatch.runId })
@@ -862,7 +947,7 @@ export class OrchestrationIntegrationService {
       if (effectiveUsedRunBranch && result.targetBranch) {
         recommendedNextStep =
           remainingWorkers.length === 0
-            ? `All active workers are staged on ${result.targetBranch} (main workspace untouched). Next: inspect_run_diff(), optionally delegate_task(reviewRun=true), and call finalize_run_integration() once main is clean.`
+            ? `All active workers are staged on ${result.targetBranch} (main workspace untouched). Next: inspect_run_diff(), optionally delegate_task(reviewRun=true), and present requirements, skipped reviews, actual checks and risks before requesting human confirmation for finalize_run_integration().`
             : `Staged on ${result.targetBranch} (${remainingWorkers.length} other worker(s) remaining). Continue integrating remaining workers, then finalize_run_integration().`;
       } else if (remainingWorkers.length === 0 && mergedCount >= 2) {
         recommendedNextStep =
@@ -1077,6 +1162,7 @@ export class OrchestrationIntegrationService {
     input: {
       runId?: string;
       mode?: WorkerIntegrateMode;
+      skipReviewReason?: string;
       expectedSnapshotOid?: string;
       commitMessage?: string;
       deleteBranch?: boolean;
@@ -1084,6 +1170,7 @@ export class OrchestrationIntegrationService {
       force?: boolean;
     },
     callerPaneId?: string,
+    signal?: AbortSignal,
   ): Promise<WorkerIntegrationResult & {
     runId: string;
     integrationBranch: string;
@@ -1111,7 +1198,9 @@ export class OrchestrationIntegrationService {
         );
       }
 
-      const manualUserOverride = callerPaneId === undefined && input.force === true;
+      const reviewPolicy = this.host.getReviewPolicy();
+      const reason = this.skipReason(input.skipReviewReason);
+      const manualUserOverride = reviewPolicy === 'strict' && callerPaneId === undefined && input.force === true;
       const callerExpectedOid = input.expectedSnapshotOid?.trim() || undefined;
       let authoritativeExpectedOid: string | undefined = callerExpectedOid;
 
@@ -1144,7 +1233,7 @@ export class OrchestrationIntegrationService {
             );
           }
           authoritativeExpectedOid = approvedOid;
-        } else if (!manualUserOverride) {
+        } else if (!manualUserOverride || runReviewStatus === 'pending') {
           if (runReviewStatus === 'pending') {
             throw new OrchestrationError(
               'operation_rejected',
@@ -1187,7 +1276,23 @@ export class OrchestrationIntegrationService {
               members[worker.id] = worker.integratedCommit;
             }
           }
-          this.host.store.updateRunIntegrationState(run.id, { integrationIntent: { ...evidence, repo: run.integrationRepoRootPath!, members } });
+          signal?.throwIfAborted();
+          if (!await this.host.confirmPublication?.({ runId: run.id, mode, sourceOid: sourceHead,
+            targetRef: expectedTargetRef, targetHead: evidence.before })) {
+            throw new OrchestrationError('operation_rejected', '合回主工作区需要人工确认。');
+          }
+          await this.verifyPublicationTarget(evidence);
+          const live = await captureWorkerSnapshotOid(run.integrationWorktreePath!, { rejectStagedDivergence: true });
+          const current = this.host.store.requireRun(run.id);
+          if (signal?.aborted || current.status !== run.status || current.integrationStatus !== run.integrationStatus ||
+              current.integrationBranch !== run.integrationBranch || current.runReviewStatus !== run.runReviewStatus || current.runReviewSnapshotOid !== run.runReviewSnapshotOid ||
+              current.runReviewBatchId !== run.runReviewBatchId || this.host.getReviewPolicy() !== reviewPolicy ||
+              this.host.store.isReadOnly() || this.host.store.listDispatches({ runId: run.id }).some(d => ACTIVE_DISPATCH_STATUSES.has(d.status)) ||
+              live.snapshotOid !== sourceHead) {
+            throw new OrchestrationError('operation_rejected', '集成分支或评审状态已变化，请重新检查。');
+          }
+          const reviewDecision = this.auditDecision(reviewPolicy, current.runReviewStatus, manualUserOverride, reason, sourceHead);
+          this.host.store.updateRunIntegrationState(run.id, { integrationIntent: { ...evidence, reviewDecision, repo: run.integrationRepoRootPath!, members } });
           await this.host.store.flushDurable();
         },
         mainRepoRoot: run.integrationRepoRootPath,
@@ -1259,16 +1364,19 @@ export class OrchestrationIntegrationService {
       }
 
 
-      this.host.store.updateRunIntegrationState(run.id, {
-        integrationIntent: null,
-        ...(sourceHead && finalized.result.integratedCommit ? { finalizedBatch: {
-          sourceHead, targetCommit: finalized.result.integratedCommit, branch: expectedBaseBranch, members,
-        } } : {}),
-        integrationStatus: 'finalized',
-        finalizedCommit: finalized.result.integratedCommit,
-        integrationHeadCommit: finalized.result.integratedCommit,
-        integrationWorktreePath: finalized.removedWorktree ? null : run.integrationWorktreePath,
-        integrationBranch: finalized.removedBranch ? null : run.integrationBranch,
+      this.host.store.runMutation(() => {
+        this.recordReviewDecision(run.id);
+        this.host.store.updateRunIntegrationState(run.id, {
+          integrationIntent: null,
+          ...(sourceHead && finalized.result.integratedCommit ? { finalizedBatch: {
+            sourceHead, targetCommit: finalized.result.integratedCommit, branch: expectedBaseBranch, members,
+          } } : {}),
+          integrationStatus: 'finalized',
+          finalizedCommit: finalized.result.integratedCommit,
+          integrationHeadCommit: finalized.result.integratedCommit,
+          integrationWorktreePath: finalized.removedWorktree ? null : run.integrationWorktreePath,
+          integrationBranch: finalized.removedBranch ? null : run.integrationBranch,
+        });
       });
 
       const boardMsg = this.host.store.insertMessage({

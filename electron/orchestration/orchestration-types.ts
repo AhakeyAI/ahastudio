@@ -205,6 +205,16 @@ export interface OrchestrationIdlePaneInfo {
 }
 
 export interface OrchestrationAgentRosterEntry {
+  headless?: boolean;
+  readOnlySandbox?: boolean;
+  activeWorkers?: number;
+  limitSignal?: 'usageLimited' | 'budgetLimited' | null;
+  availableModels?: readonly string[];
+  presetModels?: readonly string[];
+  effortLevels?: readonly string[];
+  cliDefaultModel?: string | null;
+  cliDefaultEffort?: string | null;
+  capabilitySummary?: string;
   cliId: string;
   label: string;
   command: string;
@@ -308,9 +318,18 @@ export class OrchestrationError extends Error {
   }
 }
 
-export type IntegrationIntent = { repo: string; target: string; commit: string; before: string; sourceHead: string; worktree: string; baseBranch?: string | null; baseCommit?: string | null; dispatchId?: string; members?: Record<string, string> };
+export interface ReviewDecision {
+  publicationCommit?: string;
+  targetRef?: string;
+  reason: string;
+  snapshotOid: string;
+  actor: 'person' | 'coordinator';
+  hostId: 'local';
+}
+export type IntegrationIntent = { reviewDecision?: ReviewDecision; repo: string; target: string; commit: string; before: string; sourceHead: string; worktree: string; baseBranch?: string | null; baseCommit?: string | null; dispatchId?: string; members?: Record<string, string> };
 
 export interface OrchestrationRunRecord {
+  reviewDecision?: ReviewDecision;
   integrationIntent?: IntegrationIntent | null;
   finalizedBatches?: Array<{ sourceHead: string; targetCommit: string; branch: string; members: Record<string, string> }>;
   id: string;
@@ -402,6 +421,7 @@ export interface CodexPilotTurnRecord {
 }
 
 export interface OrchestrationDispatchRecord {
+  reviewDecision?: ReviewDecision;
   /** The first prompt may have crossed the transport boundary without a durable receipt. */
   initialDeliveryPending?: true;
   executionMode?: 'codex-app-server';
@@ -696,7 +716,7 @@ export interface OrchestrationWorkerHandoff {
 
 export type OrchestrationObservationFactKind =
   | 'turn_started' | 'turn_completed' | 'approval' | 'native_question' | 'snapshot'
-  | 'dormant' | 'resumed' | 'handoff' | 'integrated' | 'wave_started' | 'cleanup_dismissed';
+  | 'dormant' | 'resumed' | 'handoff' | 'integrated' | 'wave_started' | 'cleanup_dismissed' | 'review_decision' | 'single_cli_review';
 
 /**
  * Append-only record of something that happened to a Worker attempt, for audit and recovery.

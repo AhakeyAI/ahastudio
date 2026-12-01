@@ -317,7 +317,7 @@ export function formatActionReceiptText(
         const idle = a.idlePanes.length > 0 ? `, ${a.idlePanes.length} idle pane(s)` : '';
         const model = a.defaultModel ? `, model=${a.defaultModel}` : '';
         const mcp = a.mcpReady ? `mcp=${a.mcpMode}` : 'mcp=fallback';
-        return `- ${a.cliId} (${a.label}) [${state}; ${mcp}${model}${idle}]: ${a.specialty}`;
+        return `- ${a.cliId} (${a.label}) [${state}; ${mcp}${model}${idle}]: ${a.specialty}${a.capabilitySummary ? " · " + a.capabilitySummary : ""}`;
       })
       .join('\n');
   }

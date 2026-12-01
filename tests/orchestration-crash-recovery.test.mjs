@@ -275,11 +275,11 @@ function ownedWorker(app, repo, run, { headless = false } = {}) {
   return app.store.getDispatchContext(d.id);
 }
 
-for (const finalize of [false, true]) {
+for (const reviewPolicy of ['strict', 'coordinator']) for (const finalize of [false, true]) {
   for (const published of [false, true]) {
     const operation = finalize ? 'Run finalization' : 'Worker integration';
-    test(`${operation}: crash ${published ? 'after' : 'before'} Git publication`, options, async t => {
-      const h = crashHarness(t, { gitRepo: true });
+    test(`${operation} (${reviewPolicy}): crash ${published ? 'after' : 'before'} Git publication`, options, async t => {
+      const h = crashHarness(t, { gitRepo: true, reviewPolicy });
       const { app, repo } = h;
       const run = newRun(app);
       const worker = ownedWorker(app, repo, run);
@@ -288,6 +288,7 @@ for (const finalize of [false, true]) {
       git(worker.worktreePath, 'commit', '-m', 'worker change');
       const integrate = targetBranch => app.service.workerIntegrate({
         dispatchId: worker.id, mode: 'squash', targetBranch, releaseAfter: false, force: true,
+        ...(reviewPolicy === 'coordinator' ? { skipReviewReason: 'Checked generated artifact', expectedSnapshotOid: git(worker.worktreePath, 'rev-parse', 'HEAD') } : {}),
       });
       const staged = finalize ? await integrate('integration') : null;
       if (finalize) assert.equal(staged.integrated, true);
@@ -300,13 +301,14 @@ for (const finalize of [false, true]) {
           : store.getDispatchContext(worker.id).integrationStatus === 'merged';
       } });
       const invoke = finalize
-        ? app.service.runFinalizeIntegration({ runId: run.id, mode: 'squash', keepWorktree: true, force: true })
+        ? app.service.runFinalizeIntegration({ runId: run.id, mode: 'squash', keepWorktree: true, force: true, ...(reviewPolicy === 'coordinator' ? { skipReviewReason: 'Checked final delta' } : {}) })
         : integrate('main');
       await assert.rejects(invoke, app.caught);
       await hit;
       const diskRun = h.disk().runs.find(record => record.id === run.id);
       const intent = diskRun.integrationIntent;
       assert.ok(intent, 'the intent must be durable at the cut');
+      if (reviewPolicy === 'coordinator') assert.equal(intent.reviewDecision.reason, finalize ? 'Checked final delta' : 'Checked generated artifact');
       assert.equal(intent.before, before);
       assert.notEqual(intent.commit, before);
       const expectedHead = published ? intent.commit : before;
@@ -326,6 +328,13 @@ for (const finalize of [false, true]) {
       function assertResult() {
         const restoredRun = restarted.store.getRun(run.id);
         assert.ok(!restoredRun.integrationIntent);
+        if (reviewPolicy === 'coordinator') {
+          const reason = finalize ? 'Checked final delta' : 'Checked generated artifact';
+          const decision = finalize ? restoredRun.reviewDecision : restarted.store.getDispatchContext(worker.id).reviewDecision;
+          assert.equal(decision?.reason, published ? reason : undefined);
+          assert.equal(restarted.store.listBoardPosts(run.id).filter(post => post.body === reason).length, Number(published));
+          assert.equal(restarted.store.listObservationFacts({ runId: run.id }).filter(fact => fact.data.reason === reason).length, Number(published));
+        }
         assert.equal(git(repo, 'rev-parse', 'main'), expectedHead, 'no second Git publication');
         assert.equal(git(repo, 'rev-list', '--count', `${before}..main`), published ? '1' : '0');
         if (published) assert.equal(git(repo, 'show', 'main:artifact.txt'), 'unique contribution');

@@ -361,6 +361,7 @@ export class OrchestrationLifecycleStore extends OrchestrationStoreSlice {
       integrationStatus?: OrchestrationRunIntegrationStatus;
       integrationHeadCommit?: string | null;
       finalizedCommit?: string | null;
+      reviewDecision?: OrchestrationRunRecord['reviewDecision'] | null;
       integrationIntent?: OrchestrationRunRecord['integrationIntent'];
       finalizedBatch?: NonNullable<OrchestrationRunRecord['finalizedBatches']>[number];
     },
@@ -384,6 +385,8 @@ export class OrchestrationLifecycleStore extends OrchestrationStoreSlice {
     if (patch.integrationHeadCommit !== undefined) {
       run.integrationHeadCommit = patch.integrationHeadCommit;
     }
+    if (patch.reviewDecision === null) delete run.reviewDecision;
+    else if (patch.reviewDecision) run.reviewDecision = patch.reviewDecision;
     if (patch.integrationIntent !== undefined) run.integrationIntent = patch.integrationIntent;
     if (patch.finalizedBatch) run.finalizedBatches = [...(run.finalizedBatches ?? []), patch.finalizedBatch];
     if (patch.finalizedCommit !== undefined) run.finalizedCommit = patch.finalizedCommit;
@@ -1744,12 +1747,15 @@ export class OrchestrationLifecycleStore extends OrchestrationStoreSlice {
       integrationStatus?: OrchestrationIntegrationStatus;
       integratedCommit?: string | null;
       integratedTargetBranch?: string | null;
+      reviewDecision?: OrchestrationDispatchRecord['reviewDecision'] | null;
       noChanges?: boolean;
     },
   ): OrchestrationDispatchRecord | null {
     const dispatch = this.state.dispatches.get(dispatchId);
     if (!dispatch) return null;
     if (patch.integrationStatus !== undefined) dispatch.integrationStatus = patch.integrationStatus;
+    if (patch.reviewDecision === null) delete dispatch.reviewDecision;
+    else if (patch.reviewDecision) dispatch.reviewDecision = patch.reviewDecision;
     if (patch.noChanges !== undefined) dispatch.noChanges = patch.noChanges;
     if (patch.integratedCommit !== undefined) dispatch.integratedCommit = patch.integratedCommit;
     if (patch.integratedTargetBranch !== undefined) {

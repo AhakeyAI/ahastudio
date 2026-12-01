@@ -108,8 +108,9 @@ export function cloneMessageRecord(msg: OrchestrationMessageRecord): Orchestrati
 export function cloneRunRecord(run: OrchestrationRunRecord): OrchestrationRunRecord {
   return {
     ...run,
+    ...(run.reviewDecision ? { reviewDecision: { ...run.reviewDecision } } : {}),
     ...(run.finalizedBatches ? { finalizedBatches: run.finalizedBatches.map(batch => ({ ...batch, members: { ...batch.members } })) } : {}),
-    ...(run.integrationIntent ? { integrationIntent: { ...run.integrationIntent, members: run.integrationIntent.members ? { ...run.integrationIntent.members } : undefined } } : {}),
+    ...(run.integrationIntent ? { integrationIntent: { ...run.integrationIntent, ...(run.integrationIntent.reviewDecision ? { reviewDecision: { ...run.integrationIntent.reviewDecision } } : {}), members: run.integrationIntent.members ? { ...run.integrationIntent.members } : undefined } } : {}),
     ...(run.runReviewFindings
       ? { runReviewFindings: run.runReviewFindings.map((f) => ({ ...f })) }
       : {}),
@@ -183,6 +184,7 @@ export function hydrateOrchestrationState(
       else if (dispatch.startObservation === 'observed') defaultStage = 'working';
       state.dispatches.set(dispatch.id, {
         ...dispatch,
+        ...(dispatch.reviewDecision ? { reviewDecision: { ...dispatch.reviewDecision } } : {}),
         creatorDispatchId: dispatch.creatorDispatchId ?? null,
         parentPaneId: dispatch.parentPaneId ?? null,
         worktreePath: dispatch.worktreePath ?? null,

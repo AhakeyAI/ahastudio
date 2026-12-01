@@ -116,6 +116,7 @@ test('normalizeOrchestrationSettings and buildOrchestrationSettingsUpdate enforc
       },
     }),
     {
+      reviewPolicy: 'strict',
       confirmBeforeDispatch: 'chat-and-guard',
       defaultWorktree: true,
       peerMessagingMode: 'controlled-p2p',
@@ -137,6 +138,7 @@ test('normalizeOrchestrationSettings and buildOrchestrationSettingsUpdate enforc
   );
   assert.equal(step1.ok, true);
   assert.deepEqual(step1.settings, {
+    reviewPolicy: 'strict',
     confirmBeforeDispatch: 'always-ui',
     defaultWorktree: false,
     peerMessagingMode: 'controlled-p2p',
@@ -162,6 +164,9 @@ test('normalizeOrchestrationSettings and buildOrchestrationSettingsUpdate enforc
   });
 
   // Strict rejection of invalid inputs.
+  assert.equal(normalizeOrchestrationSettings({ reviewPolicy: 'invalid' }).reviewPolicy, 'strict');
+  assert.equal(buildOrchestrationSettingsUpdate({ reviewPolicy: 'invalid' }).ok, false);
+  assert.equal(buildOrchestrationSettingsUpdate({ reviewPolicy: 'coordinator' }).settings.reviewPolicy, 'coordinator');
   assert.equal(buildOrchestrationSettingsUpdate(null).ok, false);
   assert.equal(buildOrchestrationSettingsUpdate([]).ok, false);
   assert.equal(buildOrchestrationSettingsUpdate({ unknownKey: true }).ok, false);
@@ -336,6 +341,7 @@ test('selectAgentForTask handles explicit aliases, auto taskKind affinity, heter
   assert.equal(reviewFromClaude.effort, 'medium');
 
   // Heterogeneous review: when coordinator is codex, strongly prefer another CLI (grok).
+  assert.throws(() => selectAgentForTask({ roster, taskKind: 'review', authorCliIds: roster.map(a => a.cliId) }), /独立/);
   const reviewFromCodex = selectAgentForTask({
     roster,
     taskKind: 'review',

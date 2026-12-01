@@ -329,6 +329,7 @@ const workerIntegrateSchema = z.object({
   taskId: z.string().trim().min(1).optional(),
   mode: z.enum(['check', 'squash', 'merge']).optional(),
   targetBranch: z.enum(['main', 'integration', 'auto']).optional(),
+  skipReviewReason: z.string().trim().min(1).max(512).optional(),
   expectedSnapshotOid: z.string().trim().min(7).max(40).optional(),
   commitMessage: z.string().trim().min(1).max(500).optional(),
   releaseAfter: z.boolean().optional(),
@@ -354,6 +355,7 @@ const runDiffSchema = z.object({
 const runFinalizeSchema = z.object({
   runId: z.string().trim().min(1).optional(),
   mode: z.enum(['check', 'squash', 'merge']).optional(),
+  skipReviewReason: z.string().trim().min(1).max(512).optional(),
   expectedSnapshotOid: z.string().trim().min(7).max(40).optional(),
   commitMessage: z.string().trim().min(1).max(500).optional(),
   deleteBranch: z.boolean().optional(),
@@ -724,7 +726,7 @@ async function runOrchestrationHttpAction(
         result = await service.runDiff(runDiffSchema.parse(payload), httpCallerPane());
         break;
       case 'run-finalize':
-        result = await service.runFinalizeIntegration(runFinalizeSchema.parse(payload), httpCallerPane());
+        result = await service.runFinalizeIntegration(runFinalizeSchema.parse(payload), httpCallerPane(), context.signal);
         break;
       case 'task-create': {
         const parsed = taskCreateSchema.parse(payload);
@@ -881,7 +883,7 @@ async function runOrchestrationHttpAction(
         result = await service.workerDiff(workerDiffSchema.parse(payload), httpCallerPane());
         break;
       case 'worker-integrate':
-        result = await service.workerIntegrate(workerIntegrateSchema.parse(payload), httpCallerPane());
+        result = await service.workerIntegrate(workerIntegrateSchema.parse(payload), httpCallerPane(), context.signal);
         break;
       case 'worker-keep-open':
       case 'worker-retain': {
@@ -978,7 +980,10 @@ async function runOrchestrationHttpAction(
       case 'agents': {
         const parsed = agentsSchema.parse(payload);
         result = {
-          agents: service.listCodingAgents(sessionCaller ?? parsed.callerPaneId ?? context.callerPaneId ?? null),
+          agents: service.listCodingAgents(context.callerPaneId ?? parsed.callerPaneId ?? null).map(entry => ({
+            ...entry, defaultModel: entry.defaultModel ?? entry.cliDefaultModel ?? null,
+            defaultEffort: entry.defaultEffort ?? entry.cliDefaultEffort ?? null,
+          })),
         };
         break;
       }

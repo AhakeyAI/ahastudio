@@ -719,6 +719,7 @@ export class OrchestrationWorkerLifecycleService {
     let reviewBaseCommit: string | null = null;
     let reviewRunBaseCommit: string | null = null;
     let detachedReview: Parameters<typeof createDetachedReviewWorktree>[0] | null = null;
+    let singleCliReview = false;
     let reviewRoundForTarget = 0;
 
     const isReviewRunRequest =
@@ -743,12 +744,13 @@ export class OrchestrationWorkerLifecycleService {
       const authorClis = new Set<string>(
         (target.authorCliIds ?? (target.cliId ? [target.cliId] : [])).map((id) => normalizeWorkerCliId(id)).filter(Boolean),
       );
-      if (authorClis.size > 0 && this.host.listCodingAgentsDep) {
+      if (authorClis.size > 0) {
         const reviewerCli = normalizeWorkerCliId(launchConfig.cliId);
         if (authorClis.has(reviewerCli)) {
-          const available = this.host.listCodingAgents(from).filter((entry) => entry.available);
-          const heterogeneous = available.filter((entry) => !authorClis.has(entry.cliId));
-          if (heterogeneous.length > 0) {
+          singleCliReview = true;
+          const roster = this.host.listCodingAgents(from);
+          const heterogeneous = roster.filter(entry => entry.available).filter((entry) => !authorClis.has(entry.cliId));
+          if (heterogeneous.length > 0 || roster.filter(entry => entry.installed).length !== 1) {
             throw new OrchestrationError(
               'operation_rejected',
               `Heterogeneous review must avoid ${authorClis.size === 1 ? "the author's Coding Agent" : 'every Coding Agent that wrote this work'} (${[...authorClis].join(', ')}); available alternative(s): ${heterogeneous.map((e) => e.cliId).join(', ')}.`,
@@ -895,7 +897,7 @@ export class OrchestrationWorkerLifecycleService {
       const resolvedTarget = await this.host.integration.resolveRunCombinedDiffTarget(targetRun, {
         requireCleanIntegrationWorktree: true,
       });
-      if (this.host.listCodingAgentsDep) {
+      {
         const integratedAuthorClis = new Set<string>(
           resolvedTarget.integratedWorkers
             .flatMap((w) => w.authorCliIds ?? (w.cliId ? [w.cliId] : []))
@@ -904,9 +906,10 @@ export class OrchestrationWorkerLifecycleService {
         );
         const reviewerCli = normalizeWorkerCliId(launchConfig.cliId);
         if (integratedAuthorClis.has(reviewerCli)) {
-          const available = this.host.listCodingAgents(from).filter((entry) => entry.available);
-          const heterogeneous = available.filter((entry) => !integratedAuthorClis.has(entry.cliId));
-          if (heterogeneous.length > 0) {
+          singleCliReview = true;
+          const roster = this.host.listCodingAgents(from);
+          const heterogeneous = roster.filter(entry => entry.available).filter((entry) => !integratedAuthorClis.has(entry.cliId));
+          if (heterogeneous.length > 0 || roster.filter(entry => entry.installed).length !== 1) {
             throw new OrchestrationError(
               'operation_rejected',
               `Heterogeneous Run-level review must avoid integrated author Coding Agent(s) (${[...integratedAuthorClis].join(', ')}); available alternative(s): ${heterogeneous.map((e) => e.cliId).join(', ')}.`,
@@ -1346,6 +1349,8 @@ export class OrchestrationWorkerLifecycleService {
         maxDepth: this.host.maxDepth,
       });
       launchId = undefined;
+      if (singleCliReview) this.host.store.appendObservationFact({ runId: ctx.runId, dispatchId: ctx.id,
+        workerId: ctx.assigneeHandle, kind: 'single_cli_review', data: { cliId: launchConfig.cliId, hostId: 'local', actor: 'orchestrator' } });
       if (reviewTarget) {
         const latestTarget = this.host.store.getDispatchContext(reviewTarget.id);
         const alreadyRejectedSameBatch =

@@ -172,14 +172,14 @@ test('a plain session changes policy per turn without relaunching', async (t) =>
   assert.equal(info(session.id).policy, 'full-auto');
 });
 
-test('coordinatorApprovedMcpTools pre-approves manage_worker only under full-auto', () => {
+test('argument-sensitive tools reach the host gate at every Codex tier', () => {
   const base = coordinatorApprovedMcpTools('workspace-write');
   assert.ok(base.includes('delegate_task'));
-  assert.ok(!base.includes('manage_worker'));
+  assert.ok(base.includes('manage_worker'));
   assert.deepEqual(coordinatorApprovedMcpTools('read-only'), base);
   const full = coordinatorApprovedMcpTools('full-auto');
-  assert.deepEqual(full, [...base, 'manage_worker']);
-  assert.ok(!full.includes('integrate_worker'));
+  assert.deepEqual(full, base);
+  assert.ok(full.includes('integrate_worker'));
   assert.ok(!full.includes('finalize_run_integration'));
 });
 

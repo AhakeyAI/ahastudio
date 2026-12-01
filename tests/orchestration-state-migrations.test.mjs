@@ -291,7 +291,7 @@ function createReadOnlyHarness(t, state = { ...fixture, version: 99 }) {
     writePty: async () => ({ ok: true }),
   });
   t.after(() => service.dispose());
-  return { store, service, agentStatusStore };
+  return { file, store, service, agentStatusStore };
 }
 
 test('a corrupt primary and backup fall back to the newest readable retained generation', (t) => {
@@ -420,7 +420,13 @@ test('mid-turn board injection is disabled in read-only mode but fires for the s
 });
 
 test('read-only mode allows payload-proven reads and rejects their mutating variants over HTTP', async (t) => {
-  const { service } = createReadOnlyHarness(t);
+  const { file, service } = createReadOnlyHarness(t);
+  const bytes = readFileSync(file);
+  for (const action of ['worker-integrate', 'run-finalize']) for (const mode of ['check', 'squash', 'merge']) {
+    const reply = await dispatchOrchestrationHttpAction(service, action, { mode, skipReviewReason: 'test' }, { signal: new AbortController().signal });
+    assert.equal(reply.body.code, 'state_read_only');
+    assert.deepEqual(readFileSync(file), bytes);
+  }
   const signal = new AbortController().signal;
 
   const boardRead = await dispatchOrchestrationHttpAction(
@@ -471,4 +477,24 @@ test('a newer snapshot that hydrates reports history as available', (t) => {
   assert.equal(health.historyAvailable, true);
   assert.ok(store.getRun('run_fixture'));
   store.close();
+});
+
+test('v1 round-trips optional review decisions and pending publication evidence', async t => {
+  const { file } = tempHarness(t);
+  const reviewDecision = { snapshotOid: 'a'.repeat(40), actor: 'coordinator', hostId: 'local', reason: 'Reviewed interfaces' };
+  writeFixture(file, {
+    dispatches: fixture.dispatches.map(d => ({ ...d, reviewDecision })),
+    runs: fixture.runs.map(r => ({ ...r, reviewDecision, integrationIntent: {
+      repo: 'test', target: 'main', commit: 'b'.repeat(40), before: 'c'.repeat(40), sourceHead: reviewDecision.snapshotOid, worktree: 'test', reviewDecision,
+    } })),
+  });
+  const store = new OrchestrationStore({ resolveFile: () => file });
+  store.load();
+  store.updateDispatchIntegrationState('dispatch_fixture', { reviewDecision });
+  await store.flushDurable();
+  const disk = JSON.parse(readFileSync(file, 'utf8'));
+  assert.equal(disk.version, 1);
+  assert.deepEqual(disk.dispatches[0].reviewDecision, reviewDecision);
+  assert.deepEqual(disk.runs[0].reviewDecision, reviewDecision);
+  assert.deepEqual(disk.runs[0].integrationIntent.reviewDecision, reviewDecision);
 });

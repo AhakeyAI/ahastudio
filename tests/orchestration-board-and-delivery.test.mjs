@@ -129,6 +129,7 @@ function createHarness(t, opts = {}) {
     isPtyAlive: (ptyId) => tracker.isAlive(ptyId),
     listCodingAgents: () => makeRoster(),
     selectAgentForTask: makeSelector(),
+    confirmPublication: opts.confirmPublication,
     getConfirmMode: () => 'auto',
     getDefaultWorktree: () => false,
     getPeerMessagingMode: () => peerMode,
@@ -776,6 +777,7 @@ test('workerDoneByPane attaches real git artifacts & BoardStallWatchdog posts on
   const { coordPaneId, service, store, agentStatusStore } = createHarness(t, {
     coordPaneId: 'agent-session-00000000-0000-0000-0000-00000000000d',
     defaultCwd: repoDir,
+    confirmPublication: async proof => proof.targetRef === 'refs/heads/main',
     now: () => fakeNow,
     stallThresholdMs: 25_000,
   });
@@ -1817,6 +1819,7 @@ test('workerIntegrate(keepResident=true) update post does not mention @role or t
   const { coordPaneId, service, store, agentStatusStore } = createHarness(t, {
     coordPaneId: 'agent-session-00000000-0000-0000-0000-00000000000d',
     defaultCwd: repoDir,
+    confirmPublication: async proof => proof.targetRef === 'refs/heads/main',
     now: () => fakeNow,
     stallThresholdMs: 25_000,
     headlessWorkerDormancyMs: 1_000,

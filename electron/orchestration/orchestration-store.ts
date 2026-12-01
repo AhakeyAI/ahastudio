@@ -342,6 +342,7 @@ export class OrchestrationStore implements OrchestrationUnitOfWork {
       integrationStatus?: OrchestrationRunIntegrationStatus;
       integrationHeadCommit?: string | null;
       finalizedCommit?: string | null;
+      reviewDecision?: OrchestrationRunRecord['reviewDecision'] | null;
       integrationIntent?: OrchestrationRunRecord['integrationIntent'];
       finalizedBatch?: NonNullable<OrchestrationRunRecord['finalizedBatches']>[number];
     }): OrchestrationRunRecord | null {
@@ -721,6 +722,7 @@ export class OrchestrationStore implements OrchestrationUnitOfWork {
       integrationStatus?: OrchestrationIntegrationStatus;
       integratedCommit?: string | null;
       integratedTargetBranch?: string | null;
+      reviewDecision?: OrchestrationDispatchRecord['reviewDecision'] | null;
       noChanges?: boolean;
     }): OrchestrationDispatchRecord | null {
     return this.lifecycle.updateDispatchIntegrationState(dispatchId, patch);

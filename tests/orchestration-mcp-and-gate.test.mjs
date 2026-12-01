@@ -1170,6 +1170,12 @@ test('Stdio MCP server Phase 2 happy path: integrate_worker(targetBranch="integr
     isPtyAlive: (ptyId) => tracker.isAlive(ptyId),
     listCodingAgents: () => makeSampleRoster(),
     selectAgentForTask,
+    confirmPublication: async proof => {
+      assert.equal(proof.targetRef, 'refs/heads/main');
+      assert.match(proof.sourceOid, /^[0-9a-f]{40}$/);
+      assert.match(proof.targetHead, /^[0-9a-f]{40}$/);
+      return true;
+    },
     getConfirmMode: () => 'auto',
     getDefaultWorktree: () => true,
     getDefaultCwd: () => repo,

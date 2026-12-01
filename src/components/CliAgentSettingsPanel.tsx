@@ -13,6 +13,7 @@ import { AgentMcpPanel } from './AgentMcpPanel';
 import { CodexRuntimePanel } from './CodexRuntimePanel';
 
 const DEFAULT_ORCHESTRATION_SETTINGS: OrchestrationSettings = {
+  reviewPolicy: 'strict',
   confirmBeforeDispatch: 'chat-and-guard',
   defaultWorktree: true,
   peerMessagingMode: 'controlled-p2p',
@@ -197,6 +198,11 @@ export function CliAgentSettingsPanel() {
             </div>
           )}
           <div className="settings-orchestration-list">
+            <label className="settings-row">评审策略
+              <select className="settings-select" disabled={orchSaving} value={orchSettings.reviewPolicy} onChange={e => void persistOrchestrationPatch({ reviewPolicy: e.target.value === "coordinator" ? "coordinator" : "strict" })}>
+                <option value="strict">强制评审</option><option value="coordinator">协调者决定</option>
+              </select>
+            </label>
             <div className="settings-row">
               <div>
                 <div className="settings-orchestration-label">派活前确认</div>

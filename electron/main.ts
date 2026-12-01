@@ -1,4 +1,5 @@
-import { app, BrowserWindow, nativeTheme, protocol, screen, session, shell } from 'electron';
+import { app, BrowserWindow, dialog, nativeTheme, protocol, screen, session, shell } from 'electron';
+import { homedir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { extname, join, resolve } from 'node:path';
@@ -80,6 +81,29 @@ try {
     }, 5000).unref();
   });
 } catch { /* non-fatal */ }
+
+/** Only report simple user-level defaults; never expose the configuration document or place these hints in launch arguments. */
+function localWorkerDefaults(): Record<string, { model?: string; effort?: string }> {
+  const defaults: Record<string, { model?: string; effort?: string }> = {};
+  function read(path: string): string {
+    const stat = statSync(path);
+    return stat.isFile() && stat.size <= 256 * 1024 ? readFileSync(path, 'utf8') : '';
+  }
+  const option = (value: unknown) => typeof value === 'string' && /^[a-zA-Z0-9][\w./:-]{0,127}$/.test(value) ? value : undefined;
+  try {
+    const toml = read(join(process.env.CODEX_HOME || join(homedir(), '.codex'), 'config.toml'));
+    const root = toml.split(/^\s*\[/m, 1)[0];
+    defaults.codex = {
+      model: option(/^model\s*=\s*["']([^"']+)["']/m.exec(root)?.[1]),
+      effort: option(/^model_reasoning_effort\s*=\s*["']([^"']+)["']/m.exec(root)?.[1]),
+    };
+  } catch { /* Missing or unreadable configuration leaves the CLI default unknown. */ }
+  try {
+    const config = JSON.parse(read(join(process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude'), 'settings.json')));
+    defaults.claude = { model: option(config.model), effort: option(config.effortLevel) };
+  } catch { /* The roster is still available without local settings. */ }
+  return defaults;
+}
 
 let mainWindow: BrowserWindow | null = null;
 let currentCwd: string | undefined;
@@ -367,6 +391,7 @@ app.whenReady().then(async () => {
     return { command: node, args: [serverPath], env };
   };
   const orchestrationStore = OrchestrationStore.forUserDataDir(() => app.getPath('userData'));
+  let cachedCodexModels = (): string[] => [];
   const orchestrationService = new OrchestrationService({
     store: orchestrationStore,
     agentStatusStore,
@@ -417,6 +442,12 @@ app.whenReady().then(async () => {
     isAgentCliId: isOrchestrationCliId,
     terminalTracker: shellPtyCtrl.tracker,
     getDefaultCwd: resolveFallbackCwd,
+    getReviewPolicy: () => normalizeOrchestrationSettings(getSettings().orchestration).reviewPolicy,
+    confirmPublication: async details => (await dialog.showMessageBox({
+      type: 'question', title: '确认合入主工作区', message: '允许此次 Git 合入？',
+      detail: [details.runId, details.dispatchId, details.mode, details.sourceOid, details.targetRef, details.targetHead].filter(Boolean).join('\n'),
+      buttons: ['取消', '确认合入'], defaultId: 0, cancelId: 0,
+    })).response === 1,
     getConfirmMode: () =>
       normalizeOrchestrationSettings(getSettings().orchestration).confirmBeforeDispatch,
     getDefaultWorktree: () =>
@@ -476,6 +507,8 @@ app.whenReady().then(async () => {
       }
 
       return buildAgentRoster({
+        cliDefaults: localWorkerDefaults(),
+        codexModels: cachedCodexModels(),
         settings,
         hookStatuses,
         mcpStatuses,
@@ -604,6 +637,7 @@ app.whenReady().then(async () => {
   };
   // A separate app-server without a conversation, so catalogs never touch a session's thread.
   const codexCatalog = new CodexCatalog(() => launchCodexPilot({ cwd: app.getPath('home'), events: noSessionEvents }));
+  cachedCodexModels = () => codexCatalog.cachedModelIds();
   const agentSessionsIpc = registerAgentSessionsIpc(ipcCtx, agentSessions, {
     catalog: codexCatalog,
     drivers: driverRegistry,

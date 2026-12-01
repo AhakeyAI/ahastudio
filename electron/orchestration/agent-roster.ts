@@ -11,6 +11,9 @@ import {
   type OrchestrationTaskKind,
 } from '../store.js';
 
+import { isHeadlessWorkerDriver, headlessWorkerSupports } from './headless-workers.js';
+import { WORKER_LAUNCH_OPTION_CATALOG, type IntegratedWorkerCliId } from './worker-launch-catalog.js';
+
 export const DEFAULT_AGENT_SPECIALTIES: Record<string, string> = {
   claude: '复杂架构设计、长上下文重构、跨模块实现与方案拆解',
   codex: '精准代码实现、代码审查、单测补全与问题定位',
@@ -31,6 +34,16 @@ export interface OrchestrationIdlePaneInfo {
 }
 
 export interface OrchestrationAgentRosterEntry {
+  headless?: boolean;
+  readOnlySandbox?: boolean;
+  activeWorkers?: number;
+  limitSignal?: 'usageLimited' | 'budgetLimited' | null;
+  availableModels?: readonly string[];
+  presetModels?: readonly string[];
+  effortLevels?: readonly string[];
+  cliDefaultModel?: string | null;
+  cliDefaultEffort?: string | null;
+  capabilitySummary?: string;
   cliId: string;
   label: string;
   command: string;
@@ -47,6 +60,8 @@ export interface OrchestrationAgentRosterEntry {
 }
 
 export interface BuildAgentRosterDeps {
+  codexModels?: readonly string[];
+  cliDefaults?: Record<string, { model?: string; effort?: string }>;
   inventory?: readonly LocalCliInventoryEntry[];
   settings?: Partial<OrchestrationSettings> | null;
   hookStatuses?: readonly Pick<AgentHookCliStatus, 'cliId' | 'state'>[];
@@ -142,6 +157,7 @@ export function buildAgentRoster(deps: BuildAgentRosterDeps = {}): Orchestration
   }
 
   return inventory.map((item) => {
+    const catalog = WORKER_LAUNCH_OPTION_CATALOG[item.id as IntegratedWorkerCliId];
     const profile = settings.agentProfiles[item.id];
     const enabled = profile?.enabled ?? true;
     const available = item.installed && enabled;
@@ -162,6 +178,13 @@ export function buildAgentRoster(deps: BuildAgentRosterDeps = {}): Orchestration
 
     return {
       cliId: item.id,
+      cliDefaultModel: deps.cliDefaults?.[item.id]?.model ?? null,
+      cliDefaultEffort: deps.cliDefaults?.[item.id]?.effort ?? null,
+      headless: isHeadlessWorkerDriver(item.id),
+      readOnlySandbox: headlessWorkerSupports(item.id, 'read-only'),
+      effortLevels: catalog?.effortLevels ?? [],
+      availableModels: item.id === 'codex' ? deps.codexModels ?? [] : [],
+      presetModels: catalog?.seedModels ?? [],
       label: item.label,
       command: item.command,
       installed: item.installed,
@@ -262,6 +285,10 @@ export function selectAgentForTask(opts: SelectAgentForTaskOptions): SelectedAge
       ? availableEntries.filter((item) => !authorCliIds.has(item.cliId))
       : [];
 
+  const singleInstalled = opts.roster.filter(entry => entry.installed).length === 1;
+  if (opts.taskKind === 'review' && authorCliIds.size && !heterogeneousReviewPool.length && !singleInstalled) {
+    throw new Error('没有独立于全部作者的可用评审 CLI，请交由人工处理。');
+  }
   if (normalizedRequested && normalizedRequested !== 'auto') {
     const entry = opts.roster.find((item) => item.cliId === normalizedRequested);
     if (!entry) {

@@ -304,8 +304,8 @@ export class AgentSessionManager {
       return { status: 'not_accepted', reason: `Session is ${session.info.status}` };
     }
     // An orchestrating session whose approval tier changed must be relaunched: the Aha MCP tool
-    // approvals are baked into the process arguments, so a per-turn policy delta cannot grant
-    // manage_worker under `full-auto`. The other tiers differ only per turn and need no relaunch.
+    // approval policy crosses the interactive/never boundary. Argument-sensitive Aha tools
+    // use the same startup list at all tiers and are authorized by the host on every call.
     // A driver that fixes its tools at launch (Pi) is restarted onto the same conversation as well.
     const relaunch = info.capabilities.policyNeedsRelaunch
       ? wanted !== session.launchedPolicy

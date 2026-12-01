@@ -116,6 +116,11 @@ export class CodexCatalog {
     private readonly now: () => number = Date.now,
   ) {}
 
+  cachedModelIds(): string[] {
+    if (!this.models || this.now() - this.models.at >= MODEL_TTL_MS) return [];
+    return this.models.value.map(option => option.model);
+  }
+
   async listModels(): Promise<CodexModelOption[]> {
     if (this.models && this.now() - this.models.at < MODEL_TTL_MS) return this.models.value;
     const models: CodexModelOption[] = [];

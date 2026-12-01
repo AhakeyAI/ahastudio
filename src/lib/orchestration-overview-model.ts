@@ -81,6 +81,7 @@ export function threadChips(thread: RunOverviewThread): Array<{ label: string; t
   const chips: Array<{ label: string; tone: 'ok' | 'warn' | 'error' | 'accent' | 'muted' }> = [];
   const progress = thread.taskStatus === 'dispatched' && thread.stage ? STAGE_LABELS[thread.stage] : TASK_STATUS_LABELS[thread.taskStatus] ?? thread.taskStatus;
   chips.push({ label: progress, tone: thread.taskStatus === 'completed' ? 'ok' : thread.taskStatus === 'failed' ? 'error' : thread.taskStatus === 'blocked' ? 'warn' : 'accent' });
+  if (thread.skipReviewReason) chips.push({ label: '未评审（协调者判断：' + thread.skipReviewReason + '）', tone: 'warn' });
   const review = REVIEW_LABELS[thread.reviewStatus];
   if (review) {
     const round = thread.reviewStatus === 'rejected' && thread.reviewRound ? ` R${thread.reviewRound}` : '';

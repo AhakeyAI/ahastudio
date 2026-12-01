@@ -173,7 +173,7 @@ function createCrashProbe(readSnapshots) {
 }
 
 export function crashHarness(t, {
-  gitRepo = false, pilotEnabled = false, providerOutcome = 'accepted',
+  reviewPolicy = 'strict', gitRepo = false, pilotEnabled = false, providerOutcome = 'accepted',
   beforePtySpawn, beforePtyWrite, afterPtyWrite, afterProviderSubmit,
 } = {}) {
   // Git may report the physical path (e.g. /private/var instead of /var on macOS).
@@ -230,6 +230,8 @@ export function crashHarness(t, {
     }
     const service = createTrackedTestService({
       store, agentStatusStore: agents, getDefaultCwd: () => cwd,
+      getReviewPolicy: () => reviewPolicy,
+      confirmPublication: async () => true,
       getConfirmMode: () => 'auto', handoffQuiescenceMs: 0, settleDelayMs: 0,
       isPtyAlive: id => panes.has(id),
       spawnWorkerPty: async ({ cliId, cwd }) => {

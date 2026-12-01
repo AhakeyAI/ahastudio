@@ -3,7 +3,7 @@ import {
   driverCapabilities, type AgentDriverCapabilities, type AgentDriverId,
 } from '../agent-drivers/driver-capabilities.js';
 import type { AgentSessionPolicy } from './agent-session-driver.js';
-import { coordinatorApprovedMcpTools, workerApprovedMcpTools } from './codex-app-server-pilot.js';
+import { workerApprovedMcpTools } from './codex-app-server-pilot.js';
 
 /**
  * Drivers that run session-coordinated Workers headless, over their native protocol, with the Aha
@@ -173,14 +173,11 @@ export const SESSION_GATED_COORDINATOR_ACTIONS: Readonly<Record<string, string>>
 };
 
 /**
- * What a non-Codex session Coordinator's policy allows for an action, matching the Codex approval
- * rules (`coordinatorApprovedMcpTools`): `full-auto` pre-approves manage_worker and never the
- * Git-history tools (Codex's `never` approval policy fails them outright); the other tiers ask
- * the person each time.
+ * Baseline action gate outside process autonomy. Target-bound publication consent is separate.
  */
 export function sessionGateDecision(action: string, policy: AgentSessionPolicy): 'allow' | 'ask' | 'deny' {
   const tool = SESSION_GATED_COORDINATOR_ACTIONS[action];
-  if (!tool || coordinatorApprovedMcpTools(policy).includes(tool)) return 'allow';
+  if (!tool || (tool === 'manage_worker' && policy === 'full-auto')) return 'allow';
   return policy === 'full-auto' ? 'deny' : 'ask';
 }
 

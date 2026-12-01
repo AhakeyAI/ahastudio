@@ -1,5 +1,6 @@
 // Offline tests for Claude Code and Grok as session Coordinators and headless Workers.
 import assert from 'node:assert/strict';
+import { driverCapabilities } from '../dist-electron/agent-drivers/driver-capabilities.js';
 import { execFileSync, spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -558,7 +559,7 @@ for (const provider of ['claude', 'antigravity', 'grok']) {
 
 // --- Orchestration service: approval gate and multi-driver headless Workers ---
 
-async function serviceSetup(t, { allowPtySpawn = false, available = () => true } = {}) {
+async function serviceSetup(t, { allowPtySpawn = false, available = () => true, confirmMode = 'auto' } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'aha-multi-driver-'));
   const agentStatusStore = new AgentStatusStore();
   const store = new OrchestrationStore({ resolveFile: () => join(dir, 'state.json') });
@@ -571,7 +572,8 @@ async function serviceSetup(t, { allowPtySpawn = false, available = () => true }
   const service = new OrchestrationService({
     store, agentStatusStore, getDefaultCwd: () => cwd,
     settleDelayMs: 0, turnStartObserveTimeoutMs: 250, turnStopSettleMs: 10_000, handoffQuiescenceMs: 150,
-    getConfirmMode: () => 'auto',
+    getConfirmMode: () => typeof confirmMode === 'function' ? confirmMode() : confirmMode,
+    confirmPublication: async () => true,
     writePty: async (id) => {
       agentStatusStore.ingestHookEvent({ ptyId: id, agentId: 'grok', state: 'working' });
       return { ok: true };
@@ -878,7 +880,7 @@ test('a handoff interrupted by a restart needs a person and is announced once, n
 });
 
 test('service gate: non-Codex session Coordinators follow the Codex approval tiers for manage, integrate, and finalize', async (t) => {
-  const app = await serviceSetup(t);
+  const app = await serviceSetup(t, { confirmMode: 'chat-and-guard' });
   const sessionCwd = mkdtempSync(join(app.dir, 'session-'));
   const gated = { 'role-manage': 'manage_worker', 'worker-integrate': 'integrate_worker', 'run-finalize': 'finalize_run_integration' };
   const payload = { dispatchId: 'missing-dispatch', runId: 'missing-run', role: 'nobody', action: 'release' };
@@ -914,12 +916,12 @@ test('service gate: non-Codex session Coordinators follow the Codex approval tie
     assert.equal(app.approvals.length, 0, 'full-auto never prompts');
   }
 
-  // A Codex session prompts inside its own app-server, so the service does not ask again.
+  // Codex uses the same host gate for argument-sensitive tools.
   app.sessions.set(SESSION_A, { cwd: sessionCwd, provider: 'codex', active: true, policy: 'workspace-write' });
   app.approvals.length = 0;
   app.approve = false;
-  assert.doesNotMatch((await app.call(SESSION_A, 'worker-integrate', payload)).error ?? '', /declined/);
-  assert.equal(app.approvals.length, 0);
+  assert.match((await app.call(SESSION_A, 'worker-integrate', payload)).error ?? '', /declined/);
+  assert.equal(app.approvals.length, 1);
 });
 
 test('headless Grok Worker: own credentials, no pane, provider session id, workspace-write under a full-auto Coordinator, and a pending-confirmation turn with a redacted diff', async (t) => {
@@ -1107,7 +1109,8 @@ test('manager policy sync and Grok orchestration-exit instructions stay accurate
 });
 
 test('headless Worker approvals record real provider/toolName, follow-up errors name the real driver, and MCP cancellation expires Coordinator approvals', async (t) => {
-  const app = await serviceSetup(t);
+  let confirmMode = 'auto';
+  const app = await serviceSetup(t, { confirmMode: () => confirmMode });
   const sessionCwd = mkdtempSync(join(app.dir, 'session-'));
 
   const fake = holdingLaunch();
@@ -1134,6 +1137,7 @@ test('headless Worker approvals record real provider/toolName, follow-up errors 
   assert.equal(parsedPayload.provider, 'grok');
   assert.equal(parsedPayload.toolName, 'execute');
   assert.equal((await manager.send(coord.id, { text: 'HOLD approve' })).status, 'accepted');
+  confirmMode = 'chat-and-guard';
   const approvePending = app.call(coord.id, 'role-manage', { role: 'runner', action: 'approve' });
   const manageCard = await until(() => manager.getTimeline(coord.id).turns.at(-1).items
     .find((item) => item.kind === 'approval' && item.status === 'pending'));
@@ -1144,6 +1148,7 @@ test('headless Worker approvals record real provider/toolName, follow-up errors 
   await until(() => app.launches[0].permReply);
   assert.deepEqual(app.launches[0].permReply, { outcome: { outcome: 'selected', optionId: 'allow' } });
 
+  confirmMode = 'auto';
   // 2. An exited settled Grok Worker is woken in place: same identity, its ACP session loaded again.
   app.scenario = 'report';
   const started = await app.call(coord.id, 'delegate-task', { role: 'fixer', task: 'Fix it', agent: 'grok', worktree: false });
@@ -1160,6 +1165,7 @@ test('headless Worker approvals record real provider/toolName, follow-up errors 
   await until(() => app.store.listDispatches({ runId: started.result.run.id })
     .some((d) => d.followUpOfDispatchId === started.result.dispatch.id && d.status === 'completed'));
 
+  confirmMode = 'chat-and-guard';
   // 3. Real aha-mcp-server.cjs notifications/cancelled aborts in-flight HTTP gate and expires the Coordinator approval card.
   assert.equal((await manager.send(coord.id, { text: 'HOLD integrate' })).status, 'accepted');
   const mcpIn = new PassThrough();
@@ -1423,4 +1429,22 @@ test('handoff delivery failures: not_accepted reverts custody/lineage for clean 
   const targetCtx = app.store.getDispatchContext(attentionHandoff.targetDispatchId);
   assert.equal(targetCtx.stage, 'needs_reconciliation');
   assert.equal(targetCtx.ownsWorktree, true);
+});
+
+test('auto dispatch opens isolated process actions only for writable session tiers', async t => {
+  const app = await serviceSetup(t);
+  app.approve = false;
+  const signal = new AbortController().signal;
+  for (const provider of ['codex', 'claude', 'antigravity', 'grok']) {
+    for (const policy of ['workspace-write', 'full-auto', 'read-only']) {
+      if (!driverCapabilities(provider).policies.includes(policy)) continue;
+      app.sessions.set(SESSION_A, { cwd: app.dir, provider, policy, active: true });
+      for (const [action, payload] of [['worker-integrate', { targetBranch: 'integration' }], ['role-manage', { action: 'stop' }]]) {
+        const decision = app.service.gateSessionCoordinatorAction(SESSION_A, action, payload, signal);
+        if (policy === 'read-only') await assert.rejects(decision, /declined/);
+        else await decision;
+      }
+      await app.service.gateSessionCoordinatorAction(SESSION_A, 'role-manage', { action: 'read' }, signal);
+    }
+  }
 });

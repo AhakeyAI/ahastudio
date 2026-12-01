@@ -256,6 +256,9 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
 
       if (model && model !== this.currentModel) await this.setModel(model);
       const activeOpt = this.modelOptions.find((entry) => entry.id === this.currentModel || entry.model === this.currentModel);
+      if (effort && activeOpt && !activeOpt.efforts.some(option => option.value === effort)) {
+        throw new Error(`Claude 当前模型不支持推理强度 ${effort}`);
+      }
       if (activeOpt && activeOpt.efforts.length === 0) {
         if (this.currentEffort !== null) await this.clearEffort();
       } else if (effort === null) {
