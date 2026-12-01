@@ -1200,7 +1200,7 @@ test('open clears stale effortLevel when active model does not support effort, a
   const driver = new ClaudeSessionDriver(child, {
     onTurnStarted() {}, onTurnCompleted() {}, onRequest: async () => ({ decision: 'decline' }), onExit() {},
   }, { sessionId: 'sid-haiku-init' });
-  await driver.open({ cwd: tmpdir(), model: null, policy: 'workspace-write' });
+  await driver.open({ cwd: tmpdir(), model: null, policy: 'workspace-write', resumeSessionId: 'sid-haiku-init', restoreSavedEffort: true, effort: 'max' });
   assert.equal(driver.effectiveModel, 'claude-haiku-4-5-20251001');
   assert.equal(driver.effectiveEffort, null);
   await driver.close();

@@ -95,7 +95,7 @@ async function createRepoHarness(t, opts = {}) {
   const service = new OrchestrationService({
     store,
     agentStatusStore,
-    listCodingAgents: () => makeRoster(),
+    listCodingAgents: opts.omitRoster ? undefined : opts.roster ?? (() => makeRoster()),
     selectAgentForTask: (selOpts) => selectAgentForTask(selOpts),
     writePty: (ptyId, data) => {
       prompts.set(ptyId, (prompts.get(ptyId) ?? '') + data);
@@ -114,7 +114,9 @@ async function createRepoHarness(t, opts = {}) {
     },
     isPtyAlive: (id) => (id === 'local-coord' ? coordAlive : true),
     isMcpEnabledForCli: () => true,
-    getConfirmMode: () => opts.confirmMode ?? 'chat-and-guard',
+    confirmPublication: opts.confirmPublication ?? (async () => true),
+    getReviewPolicy: () => opts.reviewPolicy ?? 'strict',
+    getConfirmMode: () => typeof opts.confirmMode === 'function' ? opts.confirmMode() : opts.confirmMode ?? 'chat-and-guard',
     getDefaultWorktree: () => true,
     getDefaultCwd: () => repo,
   });
@@ -694,7 +696,7 @@ test('post-integration new author changes preserve worktree and branch instead o
   };
 
   const intRes = await service.workerIntegrate(
-    { worker: 'docs', mode: 'squash', releaseAfter: true },
+    { worker: 'docs', targetBranch: 'main', mode: 'squash', releaseAfter: true },
     'local-coord',
   );
   assert.equal(intRes.integrated, true);
@@ -1164,7 +1166,7 @@ test('Phase 2: direct-to-main Run supports post-integration Run-level review eve
   });
   writeFileSync(join(w1.worktreePath, 'notes.md'), '# Notes\n', 'utf8');
   await service.workerDoneByPane(w1.ptyId, { outcome: 'completed', summary: 'Added notes.md' });
-  const int1 = await service.workerIntegrate({ worker: '@docs', mode: 'squash' }, 'local-coord');
+  const int1 = await service.workerIntegrate({ worker: '@docs', targetBranch: 'main', mode: 'squash' }, 'local-coord');
   assert.equal(int1.integrated, true);
   assert.equal(int1.usedRunIntegrationBranch, false);
 
@@ -1419,7 +1421,8 @@ test('Phase 2: parallel Run-level review batch rejects when one reviewer stops, 
 });
 
 test('Phase 2: finalize conflict sets integrationStatus="conflict" and allows recovery; concurrent finalize/integrate serializes; store persists Phase 2 fields; guards reject conflicting runId/reviewRun and wrong _run branch', async (t) => {
-  const { repo, store, service, run } = await createRepoHarness(t, { confirmMode: 'auto' });
+  let confirmMode = 'auto';
+  const { repo, store, service, run } = await createRepoHarness(t, { confirmMode: () => confirmMode });
 
   // Conflicting runId vs reviewRun must be rejected.
   await assert.rejects(
@@ -1516,6 +1519,8 @@ test('Phase 2: finalize conflict sets integrationStatus="conflict" and allows re
   // Concurrent runFinalizeIntegration + workerIntegrate on the same Run MUST serialize cleanly:
   // finalize completes first (status='finalized', deletes aha/run/*), then workerIntegrate sees finalized
   // state and integrates cleanly into main (NOT resurrecting a stale aha/run/* branch!).
+  // Exercise the legacy clean-main routing after dispatch; autonomous routing starts a fresh isolated wave.
+  confirmMode = 'chat-and-guard';
   const [finRes, int2Res] = await Promise.all([
     service.runFinalizeIntegration({ runId: run.id, mode: 'squash' }, 'local-coord'),
     service.workerIntegrate({ worker: '@w2', mode: 'squash' }, 'local-coord'),
@@ -1548,7 +1553,7 @@ test('Phase 2 review fixes: base branch switch guard, reviewRun-vs-finalize lock
   });
   writeFileSync(join(w1.worktreePath, 'w1.md'), '# W1\n', 'utf8');
   await service.workerDoneByPane(w1.ptyId, { outcome: 'completed', summary: 'w1 done' });
-  const int1 = await service.workerIntegrate({ worker: '@w1-main', mode: 'squash' }, 'local-coord');
+  const int1 = await service.workerIntegrate({ worker: '@w1-main', targetBranch: 'main', mode: 'squash' }, 'local-coord');
   assert.equal(int1.integrated, true);
   assert.equal(store.requireRun(run.id).integrationBaseBranch, 'main');
 
@@ -1639,7 +1644,7 @@ test('Phase 2 review fixes: base branch switch guard, reviewRun-vs-finalize lock
   });
   writeFileSync(join(wAfterFin.worktreePath, 'after-fin.md'), '# After Finalize\n', 'utf8');
   await service.workerDoneByPane(wAfterFin.ptyId, { outcome: 'completed', summary: 'after-fin done' });
-  const intAfterFin = await service.workerIntegrate({ worker: '@w-after-fin', mode: 'squash' }, 'local-coord');
+  const intAfterFin = await service.workerIntegrate({ worker: '@w-after-fin', targetBranch: 'main', mode: 'squash' }, 'local-coord');
   assert.equal(intAfterFin.integrated, true);
   assert.equal(intAfterFin.usedRunIntegrationBranch, false);
 
@@ -1702,6 +1707,7 @@ test('Phase 2 review fix (P1 #2): runFinalizeIntegration cannot race ahead while
     closeWorkerPty: async () => ({ ok: true }),
     isPtyAlive: () => true,
     isMcpEnabledForCli: () => true,
+    confirmPublication: async () => true,
     getConfirmMode: () => 'auto',
     getDefaultWorktree: () => true,
     getDefaultCwd: () => repo,
@@ -1767,7 +1773,7 @@ test('Phase 2 re-review fixes: foreign-branch baseCommit guard, retained keepWor
   });
   writeFileSync(join(w1.worktreePath, 'w1-bind.md'), '# W1\n', 'utf8');
   await service.workerDoneByPane(w1.ptyId, { outcome: 'completed', summary: 'w1 done' });
-  const int1 = await service.workerIntegrate({ worker: '@w1-bind', mode: 'squash' }, 'local-coord');
+  const int1 = await service.workerIntegrate({ worker: '@w1-bind', targetBranch: 'main', mode: 'squash' }, 'local-coord');
   assert.equal(int1.integrated, true);
 
   // Switch main repo to `unrelated-branch` with an unrelated commit.
@@ -1904,7 +1910,7 @@ test('Phase 2 re-review fixes: foreign-branch baseCommit guard, retained keepWor
   });
   writeFileSync(join(wDirect.worktreePath, 'direct-between.md'), '# Direct\n', 'utf8');
   await service.workerDoneByPane(wDirect.ptyId, { outcome: 'completed', summary: 'direct done' });
-  const intDirect = await service.workerIntegrate({ worker: '@w-direct-between', mode: 'squash' }, 'local-coord');
+  const intDirect = await service.workerIntegrate({ worker: '@w-direct-between', targetBranch: 'main', mode: 'squash' }, 'local-coord');
   assert.equal(intDirect.integrated, true);
   assert.equal(store.requireRun(run.id).integrationStatus, 'none');
 
@@ -1980,7 +1986,7 @@ test('Phase 2 round-3 review fixes: evil-merge revert visibility & block, mode="
     reviewBaseCommit: wEvil.dispatch.baseCommit,
   });
   await assert.rejects(
-    () => service.workerIntegrate({ worker: '@w-evil-merge', mode: 'squash' }, 'local-coord'),
+    () => service.workerIntegrate({ worker: '@w-evil-merge', targetBranch: 'main', mode: 'squash' }, 'local-coord'),
     /outside the reviewed diff/i,
   );
   assert.equal(readFileSync(join(repo, 'base.ts'), 'utf8'), 'export const base = 999; // hotfix\n');
@@ -2018,7 +2024,7 @@ test('Phase 2 round-3 review fixes: evil-merge revert visibility & block, mode="
   });
   await service.workerDoneByPane(revChurn.ptyId, { outcome: 'completed', verdict: 'pass', summary: 'ok' });
   await assert.rejects(
-    () => service.workerIntegrate({ worker: '@w-churn', mode: 'merge' }, 'local-coord'),
+    () => service.workerIntegrate({ worker: '@w-churn', targetBranch: 'main', mode: 'merge' }, 'local-coord'),
     /Cannot use mode="merge".*not an ancestor/i,
   );
   const mainLogAfterChurn = await git(repo, 'rev-list', 'main');
@@ -2055,7 +2061,7 @@ test('Phase 2 round-3 review fixes: evil-merge revert visibility & block, mode="
   await service.workerDoneByPane(revBeforeRebase.ptyId, { outcome: 'completed', verdict: 'pass', summary: 'ok' });
   await git(repo, 'checkout', 'main');
   await assert.rejects(
-    () => service.workerIntegrate({ worker: '@w-rebase', mode: 'squash' }, 'local-coord'),
+    () => service.workerIntegrate({ worker: '@w-rebase', mode: 'squash', targetBranch: 'main' }, 'local-coord'),
     /contains changes not present in "main".*rebase/i,
   );
 
@@ -2071,10 +2077,10 @@ test('Phase 2 round-3 review fixes: evil-merge revert visibility & block, mode="
   });
   await service.workerDoneByPane(revAfterRebase.ptyId, { outcome: 'completed', verdict: 'pass', summary: 'clean after rebase' });
 
-  const checkAfterRebase = await service.workerIntegrate({ worker: '@w-rebase', mode: 'check' }, 'local-coord');
+  const checkAfterRebase = await service.workerIntegrate({ worker: '@w-rebase', targetBranch: 'main', mode: 'check' }, 'local-coord');
   assert.equal(checkAfterRebase.clean, true);
 
-  const mergedAfterRebase = await service.workerIntegrate({ worker: '@w-rebase', mode: 'merge' }, 'local-coord');
+  const mergedAfterRebase = await service.workerIntegrate({ worker: '@w-rebase', targetBranch: 'main', mode: 'merge' }, 'local-coord');
   assert.equal(mergedAfterRebase.integrated, true);
   assert.equal(readFileSync(join(repo, 'rebased-feature.ts'), 'utf8'), 'export const rebased = true;\n');
   assert.equal(existsSync(join(repo, 'foreign-only.txt')), false, 'foreign-only.txt must NOT enter main');
@@ -2283,6 +2289,7 @@ test('Full audit fixes (P1 #1-#3, P2 #5-#8): parallel review start lock, CLI rev
     closeWorkerPty: async () => ({ ok: true }),
     isPtyAlive: () => true,
     isMcpEnabledForCli: () => true,
+    confirmPublication: async () => true,
     getConfirmMode: () => 'chat-and-guard',
     getDefaultWorktree: () => true,
     getDefaultCwd: () => repo,
@@ -2737,3 +2744,123 @@ test('a reviewer spawn failure does not leave a dispatchable review task behind'
     [],
   );
 });
+
+for (const reviewPolicy of ['strict', 'coordinator']) {
+  test(`U1a clean main, bound decisions and immutable skips under ${reviewPolicy}`, async t => {
+    const confirmations = [];
+    let consent = false;
+    const { service, store, repo, run, baseHead } = await createRepoHarness(t, {
+      confirmMode: 'auto', reviewPolicy,
+      confirmPublication: async proof => { confirmations.push(proof); return consent; },
+    });
+    const impl = await service.delegateTask({ from: 'local-coord', runId: run.id, role: 'builder', task: 'Change two modules', worktree: true });
+    writeFileSync(join(impl.worktreePath, 'feature.ts'), 'export const feature = 1;\n');
+    writeFileSync(join(impl.worktreePath, 'extra.ts'), 'export const extra = 1;\n');
+    await service.workerDoneByPane(impl.ptyId, { outcome: 'completed', summary: 'done' });
+    const dispatchId = impl.dispatch.id;
+    const { snapshotOid } = await service.workerDiff({ dispatchId }, 'local-coord');
+    const integrate = patch => service.workerIntegrate({ dispatchId, releaseAfter: false, ...patch }, 'local-coord');
+    const reason = 'Compared both module interfaces';
+    await assert.rejects(integrate({ expectedSnapshotOid: snapshotOid }));
+    await assert.rejects(integrate({ expectedSnapshotOid: snapshotOid, skipReviewReason: '  ' }));
+    await assert.rejects(integrate({ skipReviewReason: reason }));
+    await assert.rejects(integrate({ expectedSnapshotOid: baseHead, skipReviewReason: reason }));
+    for (const reviewStatus of ['pending', 'rejected', 'escalated', 'passed']) {
+      store.updateDispatchReviewState(dispatchId, { reviewStatus });
+      await assert.rejects(integrate({ expectedSnapshotOid: snapshotOid, skipReviewReason: reason, force: true }));
+    }
+    store.updateDispatchReviewState(dispatchId, { reviewStatus: 'none' });
+    const decision = { skipReviewReason: reason, expectedSnapshotOid: snapshotOid };
+    if (reviewPolicy === 'strict') {
+      await assert.rejects(integrate(decision));
+      assert.deepEqual(confirmations, []);
+      return;
+    }
+    await assert.rejects(integrate({ ...decision, targetBranch: 'main' }), /人工确认/);
+    assert.deepEqual(confirmations.pop(), { runId: run.id, dispatchId, mode: 'squash', sourceOid: snapshotOid,
+      targetRef: 'refs/heads/main', targetHead: baseHead });
+    const result = await integrate(decision);
+    assert.equal(result.usedRunIntegrationBranch, true);
+    assert.equal(result.integrated, true);
+    assert.deepEqual(confirmations, []);
+    assert.equal(await git(repo, 'rev-parse', 'HEAD'), baseHead);
+    assert.equal(store.getDispatchContext(dispatchId).reviewDecision.reason, reason);
+    assert.equal(store.getDispatchContext(dispatchId).reviewDecision.actor, 'coordinator');
+    assert.equal(store.listBoardPosts(run.id).filter(m => m.body === reason).length, 1);
+    for (const runReviewStatus of ['pending', 'rejected', 'escalated', 'passed']) {
+      store.updateRunReviewState(run.id, { runReviewStatus });
+      await assert.rejects(service.runFinalizeIntegration({ runId: run.id, force: true, skipReviewReason: reason }, 'local-coord'));
+    }
+    store.updateRunReviewState(run.id, { runReviewStatus: 'none' });
+    await assert.rejects(service.runFinalizeIntegration({ runId: run.id }), /人工确认/);
+    assert.equal(await git(repo, 'rev-parse', 'HEAD'), baseHead);
+    consent = true;
+    const final = await service.runFinalizeIntegration({ runId: run.id });
+    assert.equal(final.integrated, true);
+    assert.equal(confirmations.at(-1).sourceOid, result.integratedCommit);
+    assert.equal(store.requireRun(run.id).reviewDecision, undefined);
+  });
+}
+
+test('U1a verified L0 exemption and main target changing during consent', async t => {
+  let repo;
+  const app = await createRepoHarness(t, { confirmMode: 'auto', reviewPolicy: 'coordinator',
+    confirmPublication: async proof => {
+      assert.equal(proof.targetRef, 'refs/heads/main');
+      await git(repo, 'checkout', '-b', 'different-target');
+      return true;
+    },
+  });
+  repo = app.repo;
+  const impl = await app.service.delegateTask({ from: 'local-coord', runId: app.run.id, role: 'docs',
+    task: 'Document a small change', worktree: true });
+  writeFileSync(join(impl.worktreePath, 'note.md'), 'Small clarification\n');
+  await app.service.workerDoneByPane(impl.ptyId, { outcome: 'completed', summary: 'done' });
+  const staged = await app.service.workerIntegrate({ dispatchId: impl.dispatch.id, releaseAfter: false }, 'local-coord');
+  assert.equal(staged.usedRunIntegrationBranch, true);
+  assert.equal(staged.integrated, true);
+  assert.equal(app.store.getDispatchContext(impl.dispatch.id).reviewDecision, undefined);
+  await assert.rejects(app.service.runFinalizeIntegration({ runId: app.run.id }));
+  assert.equal(await git(repo, 'rev-parse', 'main'), app.baseHead);
+  assert.equal(await git(repo, 'rev-parse', 'different-target'), app.baseHead);
+  assert.equal(app.store.requireRun(app.run.id).integrationIntent, null);
+  assert.equal(app.store.requireRun(app.run.id).integrationStatus, 'active');
+});
+
+test('trusted panel can override rejected and escalated reviews under coordinator policy, never pending', async t => {
+  const { service, store, run } = await createRepoHarness(t, { confirmMode: 'auto', reviewPolicy: 'coordinator' });
+  const impl = await service.delegateTask({ from: 'local-coord', runId: run.id, role: 'builder', task: 'Update module', worktree: true });
+  writeFileSync(join(impl.worktreePath, 'feature.ts'), 'export const next = 1;\n');
+  await service.workerDoneByPane(impl.ptyId, { outcome: 'completed', summary: 'done' });
+  const dispatchId = impl.dispatch.id;
+  const input = { dispatchId, force: true, releaseAfter: false };
+  store.updateDispatchReviewState(dispatchId, { reviewStatus: 'pending' });
+  await assert.rejects(service.workerIntegrate(input), /pending/);
+  store.updateDispatchReviewState(dispatchId, { reviewStatus: 'rejected' });
+  await assert.rejects(service.workerIntegrate(input, 'local-coord'), /rejected/);
+  assert.equal((await service.workerIntegrate(input)).integrated, true);
+  assert.equal(store.getDispatchContext(dispatchId).reviewDecision.actor, 'person');
+  store.updateRunReviewState(run.id, { runReviewStatus: 'escalated' });
+  await assert.rejects(service.runFinalizeIntegration({ runId: run.id, force: true }, 'local-coord'), /escalated/);
+  assert.equal((await service.runFinalizeIntegration({ runId: run.id, force: true })).integrated, true);
+  assert.equal(store.requireRun(run.id).reviewDecision.actor, 'person');
+});
+
+for (const omitRoster of [true, false]) {
+  test(`review author guard distinguishes an unconfigured roster from unavailable independent agents (${omitRoster})`, async t => {
+    const roster = () => makeRoster().map(entry => ({ ...entry, available: entry.cliId === 'codex' }));
+    const { service, store, run } = await createRepoHarness(t, { confirmMode: 'auto', omitRoster, roster });
+    const source = await service.workerStart({ runId: run.id, from: 'local-coord', agent: 'codex', role: 'author',
+      spec: 'Write documentation' });
+    writeFileSync(join(source.worktreePath, 'guide.md'), 'Quick start\n');
+    await service.workerDoneByPane(source.ptyId, { outcome: 'completed', summary: 'done' });
+    const review = () => service.workerStart({ from: 'local-coord', runId: run.id, agent: 'codex', role: 'audit', reviewOf: source.dispatch.id });
+    if (!omitRoster) {
+      await assert.rejects(review(), /启用其他 CLI 或交由人工处理/);
+      return;
+    }
+    const reviewer = await review();
+    assert.equal(reviewer.dispatch.reviewOfDispatchId, source.dispatch.id);
+    assert.equal(store.listObservationFacts({ runId: run.id }).some(f => f.kind === 'single_cli_review'), false);
+  });
+}

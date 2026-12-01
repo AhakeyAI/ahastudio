@@ -1478,6 +1478,7 @@ async function integrateWorkerChangesUnlocked(opts: {
   }
 
   const publishIntent = async (commit: string | null) => {
+    if (!check.targetRef || !check.targetBranch) throw new OrchestrationError('operation_rejected', 'Cannot integrate into detached HEAD.');
     if (commit && check.targetHead && check.targetBranch) await opts.beforePublish?.({
       target: check.targetBranch, commit, before: check.targetHead, sourceHead: check.snapshotOid,
       worktree: opts.targetRepoPath,
@@ -1485,7 +1486,9 @@ async function integrateWorkerChangesUnlocked(opts: {
   };
   if (check.noChanges) {
     await assertTargetUnchanged(check);
+    // Retain recovery evidence for resource cleanup even when the Git ref does not move.
     await publishIntent(check.targetHead);
+    await assertTargetUnchanged(check);
     return {
       mode,
       checkStatus: check.checkStatus,

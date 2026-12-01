@@ -754,6 +754,25 @@
   font-size: 11px;
 }
 
+.obp-skip-reason-input {
+  flex: 1 1 140px;
+  min-width: 120px;
+  max-width: 210px;
+  height: 24px;
+  box-sizing: border-box;
+  padding: 0 7px;
+  border: 1px solid var(--wrp-border);
+  border-radius: 4px;
+  background: var(--wrp-input-bg);
+  color: var(--wrp-ink);
+  font-size: 11px;
+}
+
+.obp-skip-reason-input:focus {
+  border-color: var(--wrp-accent);
+  outline: none;
+}
+
 /* Sticky Human Composer */
 .obp-composer-wrap {
   flex-shrink: 0;

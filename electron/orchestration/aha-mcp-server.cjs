@@ -156,7 +156,7 @@ function buildDelegateTaskTool(ctx) {
     const cliSummaries = available.map((a) => {
       const idleCount = Array.isArray(a.idlePanes) ? a.idlePanes.length : 0;
       const idlePart = idleCount > 0 ? `, ${idleCount} idle pane${idleCount > 1 ? 's' : ''}` : '';
-      const specPart = a.specialty ? `: ${a.specialty}` : '';
+      const specPart = a.specialty ? `: ${a.specialty}${a.capabilitySummary ? " · " + a.capabilitySummary : ""}` : '';
       return `${a.cliId}${specPart}${idlePart}`;
     });
     descParts.push(`Available agents: ${cliSummaries.join('; ')}.`);
@@ -269,7 +269,7 @@ function buildDelegateTaskTool(ctx) {
         },
         effort: {
           type: 'string',
-          description: 'Optional reasoning effort override (requires model).',
+          description: 'Optional reasoning effort; may be supplied alone on Codex, Claude, Antigravity and Grok.',
         },
         terminal: {
           type: 'string',
@@ -635,7 +635,7 @@ function buildToolsForContext(ctx) {
     {
       name: 'integrate_worker',
       description:
-        'Safely check or integrate a settled worker changes into the main workspace or the Run integration branch aha/run/<runId> (default mode="squash", targetBranch="auto", releaseAfter=true). When main is clean, integrates directly into main; when main has uncommitted user edits, seamlessly routes into aha/run/<runId> without touching dirty files in main. Pass targetBranch="main" to require direct integration into main.',
+        'Safely check or integrate a settled worker changes into the main workspace or the Run integration branch aha/run/<runId> (default mode="squash", targetBranch="auto", releaseAfter=true). In auto dispatch mode the default is the isolated Run branch, even on clean main. Publishing to the main workspace requires human confirmation. Pass targetBranch="main" to require direct integration into main.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -651,8 +651,9 @@ function buildToolsForContext(ctx) {
           targetBranch: {
             type: 'string',
             enum: ['main', 'integration', 'auto'],
-            description: 'Target branch strategy: "auto" (default: use main if clean, otherwise seamlessly route to aha/run/<runId>, or continue active aha/run/<runId>), "integration" (always use aha/run/<runId>), or "main" (require clean main branch).',
+            description: 'Target branch strategy: "auto" (default: use the Run branch in autonomous mode, with dirty main, or with an active branch; otherwise request human confirmation for main), "integration" (always use aha/run/<runId>), or "main" (require clean main branch).',
           },
+          skipReviewReason: { type: "string", description: "Reason for skipping an unstarted review of this snapshot." },
           expectedSnapshotOid: {
             type: 'string',
             description: 'Optional snapshot OID from review/diff to guarantee no changes occurred after review.',
@@ -676,7 +677,7 @@ function buildToolsForContext(ctx) {
           },
           force: {
             type: 'boolean',
-            description: 'Skip automatic reviewed-snapshot OID check if intentionally integrating an updated snapshot.',
+            description: 'Trusted UI manual override only. Cannot replace an approved snapshot OID or human publication confirmation.',
           },
         },
         required: ['role'],
@@ -722,6 +723,7 @@ function buildToolsForContext(ctx) {
             enum: ['check', 'squash', 'merge'],
             description: 'Promotion mode: "check" (read-only conflict check), "squash" (default, one clean commit), or "merge".',
           },
+          skipReviewReason: { type: "string", description: "Reason for skipping an unstarted review of this snapshot." },
           expectedSnapshotOid: {
             type: 'string',
             description: 'Optional commit OID of aha/run/<runId> HEAD to guarantee no drift since review.',
@@ -758,7 +760,7 @@ function formatAgentsText(agents) {
           : '';
       const model = a.defaultModel ? `, model=${a.defaultModel}` : '';
       const mcp = a.mcpReady ? `mcp=${a.mcpMode}` : 'mcp=fallback';
-      return `- ${a.cliId} (${a.label}) [${status}; ${mcp}${model}${idle}]: ${a.specialty}`;
+      return `- ${a.cliId} (${a.label}) [${status}; ${mcp}${model}${idle}]: ${a.specialty}${a.capabilitySummary ? " · " + a.capabilitySummary : ""}`;
     })
     .join('\n');
 }
@@ -1186,6 +1188,7 @@ async function handleToolCall(name, rawArgs, activeRequests) {
         ...(target ? { worker: target } : {}),
         ...(mode ? { mode } : {}),
         ...(targetBranch ? { targetBranch } : {}),
+        ...(args.skipReviewReason !== undefined ? { skipReviewReason: args.skipReviewReason } : {}),
         ...(expectedSnapshotOid ? { expectedSnapshotOid } : {}),
         ...(commitMessage ? { commitMessage } : {}),
         ...(typeof args.releaseAfter === 'boolean' ? { releaseAfter: args.releaseAfter } : {}),
@@ -1199,7 +1202,7 @@ async function handleToolCall(name, rawArgs, activeRequests) {
       const lines = [
         `Integration [${r.mode || 'squash'}] for @${r.role || target}${r.targetBranch ? ` -> ${r.targetBranch}` : ''}: ${r.message || ''}`,
         ...(r.usedRunIntegrationBranch
-          ? [`Run integration branch active (${r.targetBranch || 'aha/run/*'}). Call finalize_run_integration once the main workspace is clean.`]
+          ? [`Run integration branch active (${r.targetBranch || 'aha/run/*'}). Use inspect_run_diff, summarize the checks and risks, and request human confirmation for finalize_run_integration.`]
           : []),
         ...(r.integratedCommit ? [`Commit: ${r.integratedCommit}`] : []),
         ...(r.snapshotOid ? [`Snapshot: ${r.snapshotOid}`] : []),
@@ -1268,6 +1271,7 @@ async function handleToolCall(name, rawArgs, activeRequests) {
       const res = await callAction('run-finalize', {
         ...(runId ? { runId } : {}),
         ...(mode ? { mode } : {}),
+        ...(args.skipReviewReason !== undefined ? { skipReviewReason: args.skipReviewReason } : {}),
         ...(expectedSnapshotOid ? { expectedSnapshotOid } : {}),
         ...(commitMessage ? { commitMessage } : {}),
         ...(typeof args.deleteBranch === 'boolean' ? { deleteBranch: args.deleteBranch } : {}),

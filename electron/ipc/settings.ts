@@ -34,6 +34,7 @@ function broadcastOrchestrationSettingsChanged(): void {
 }
 
 export interface OrchestrationSettingsPatch {
+  reviewPolicy?: 'strict' | 'coordinator';
   confirmBeforeDispatch?: OrchestrationConfirmMode;
   defaultWorktree?: boolean;
   peerMessagingMode?: OrchestrationPeerMessagingMode;
@@ -42,6 +43,7 @@ export interface OrchestrationSettingsPatch {
 }
 
 const ORCHESTRATION_SETTING_KEYS = new Set([
+  'reviewPolicy',
   'confirmBeforeDispatch',
   'defaultWorktree',
   'peerMessagingMode',
@@ -74,6 +76,10 @@ export function buildOrchestrationSettingsUpdate(
 
   const next = normalizeOrchestrationSettings(current);
 
+  if (Object.prototype.hasOwnProperty.call(patchObj, 'reviewPolicy')) {
+    if (patchObj.reviewPolicy !== 'strict' && patchObj.reviewPolicy !== 'coordinator') return { ok: false, error: 'invalid reviewPolicy' };
+    next.reviewPolicy = patchObj.reviewPolicy;
+  }
   if (Object.prototype.hasOwnProperty.call(patchObj, 'confirmBeforeDispatch')) {
     const mode = patchObj.confirmBeforeDispatch;
     if (mode !== 'chat-and-guard' && mode !== 'always-ui' && mode !== 'auto') {

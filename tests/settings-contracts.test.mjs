@@ -51,6 +51,7 @@ test('orchestration settings validation and v2 migration preserve valid preferen
   });
   assert.equal(updated.ok, true);
   assert.deepEqual(updated.settings, {
+    reviewPolicy: 'strict',
     confirmBeforeDispatch: 'always-ui',
     defaultWorktree: false,
     peerMessagingMode: 'hub-only',

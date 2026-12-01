@@ -648,7 +648,7 @@ test('Slim MCP preamble omits capability & CLI manual; workerDoneByPane, askCoor
     },
     isPtyAlive: (ptyId) => tracker.isAlive(ptyId),
     listCodingAgents: () => makeSampleRoster(),
-    selectAgentForTask: createMockSelector(),
+    selectAgentForTask: opts => ({ ...createMockSelector()(opts), fallbacks: ['gemini', 'claude'] }),
     getConfirmMode: () => 'auto',
     getDefaultWorktree: () => false,
     isMcpEnabledForCli: () => true,
@@ -668,9 +668,11 @@ test('Slim MCP preamble omits capability & CLI manual; workerDoneByPane, askCoor
     role: 'debugger',
     task: 'Trace memory leak',
     agent: 'codex',
+    effort: 'high',
     worktree: false,
   });
   assert.equal(delegated.status, 'started');
+  assert.equal(delegated.dispatch.effort, 'high');
   assert.equal(delegated.fallbackFrom, 'codex');
   assert.equal(delegated.agent, 'claude');
   assert.equal(store.listTasks().length, 1, 'fallback must reuse task without creating orphans');
@@ -1170,6 +1172,12 @@ test('Stdio MCP server Phase 2 happy path: integrate_worker(targetBranch="integr
     isPtyAlive: (ptyId) => tracker.isAlive(ptyId),
     listCodingAgents: () => makeSampleRoster(),
     selectAgentForTask,
+    confirmPublication: async proof => {
+      assert.equal(proof.targetRef, 'refs/heads/main');
+      assert.match(proof.sourceOid, /^[0-9a-f]{40}$/);
+      assert.match(proof.targetHead, /^[0-9a-f]{40}$/);
+      return true;
+    },
     getConfirmMode: () => 'auto',
     getDefaultWorktree: () => true,
     getDefaultCwd: () => repo,
@@ -1283,4 +1291,22 @@ test('Stdio MCP server Phase 2 happy path: integrate_worker(targetBranch="integr
   assert.match(finCall.result.content[0].text, /Cleaned up run integration worktree/);
   assert.equal(existsSync(join(repo, 'guide.md')), true);
   assert.equal(store.requireRun(run.id).integrationStatus, 'finalized');
+});
+
+test('capability cards count historical CLI aliases and retain their live limit signal', t => {
+  const store = new OrchestrationStore();
+  const service = new OrchestrationService({
+    store, agentStatusStore: new AgentStatusStore(), writePty: async () => ({ ok: true }),
+    listCodingAgents: () => [{ ...makeSampleRoster()[0], cliId: 'antigravity', idlePanes: [] }],
+  });
+  t.after(() => service.dispose());
+  t.mock.method(store, 'listDispatches', () => [
+    { cliId: 'AGY', assigneeHandle: 'worker-1', status: 'dispatched' },
+    { cliId: 'Antigravity', assigneeHandle: 'worker-1', status: 'dispatched' },
+    { cliId: null, assigneeHandle: 'worker-2', status: 'dispatched' },
+  ]);
+  t.mock.method(service.workers, 'getWorkerGoalLimit', id => id === 'worker-1' ? 'usageLimited' : null);
+  const [card] = service.listCodingAgents();
+  assert.equal(card.activeWorkers, 1);
+  assert.equal(card.limitSignal, 'usageLimited');
 });

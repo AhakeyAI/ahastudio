@@ -212,8 +212,8 @@ export class AcpSessionDriver implements AgentSessionDriver {
     }));
   }
 
-  async open({ cwd, model, effort, policy, resumeSessionId, developerInstructions }: {
-    cwd: string; model: string | null; effort?: string | null; policy: AgentSessionPolicy; resumeSessionId?: string;
+  async open({ cwd, model, effort, restoreSavedEffort, policy, resumeSessionId, developerInstructions }: {
+    cwd: string; model: string | null; effort?: string | null; restoreSavedEffort?: boolean; policy: AgentSessionPolicy; resumeSessionId?: string;
     network?: boolean; developerInstructions?: string;
   }): Promise<string> {
     try {
@@ -241,7 +241,8 @@ export class AcpSessionDriver implements AgentSessionDriver {
       this.acpSessionId = id;
       this.readSessionOptions(response);
       if (model && model !== this.currentModel) await this.setModel(model);
-      if (effort && effort !== this.currentEffort && this.effortConfigId && this.effortValues.some((option) => option.value === effort)) {
+      const supported = this.effortConfigId && this.effortValues.some(option => option.value === effort);
+      if (effort && effort !== this.currentEffort && (!restoreSavedEffort || supported)) {
         await this.setEffort(effort);
       }
       await this.applyPolicy(policy);

@@ -501,6 +501,7 @@ const workerIntegrateSchema = z
     taskId: nonEmptyId.optional(),
     mode: z.enum(['check', 'squash', 'merge']).optional(),
     targetBranch: z.enum(['main', 'integration', 'auto']).optional(),
+    skipReviewReason: z.string().trim().min(1).max(512).optional(),
     expectedSnapshotOid: z.string().trim().min(7).max(64).optional(),
     commitMessage: z.string().trim().min(1).max(500).optional(),
     releaseAfter: z.boolean().optional(),
@@ -525,6 +526,7 @@ const runFinalizeSchema = optionalSchema(
     .object({
       runId: nonEmptyId.optional(),
       mode: z.enum(['check', 'squash', 'merge']).optional(),
+      skipReviewReason: z.string().trim().min(1).max(512).optional(),
       expectedSnapshotOid: z.string().trim().min(7).max(64).optional(),
       commitMessage: z.string().trim().min(1).max(500).optional(),
       deleteBranch: z.boolean().optional(),

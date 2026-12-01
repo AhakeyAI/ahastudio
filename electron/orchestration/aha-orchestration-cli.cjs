@@ -675,6 +675,7 @@ function buildPayload(verb, flags, positional, namespace = 'orchestration') {
         payload: {
           ...(targetRunId ? { runId: String(targetRunId) } : {}),
           ...(flags.mode ? { mode: String(flags.mode) } : {}),
+          ...(flags.skipReviewReason !== undefined ? { skipReviewReason: String(flags.skipReviewReason) } : {}),
           ...(flags.expectedSnapshot || flags.expectedSnapshotOid
             ? { expectedSnapshotOid: String(flags.expectedSnapshot ?? flags.expectedSnapshotOid) }
             : {}),
@@ -851,6 +852,7 @@ function buildPayload(verb, flags, positional, namespace = 'orchestration') {
           ...(flags.task || flags.taskId ? { taskId: String(flags.task ?? flags.taskId) } : {}),
           ...(flags.mode ? { mode: String(flags.mode) } : {}),
           ...(flags.targetBranch ? { targetBranch: String(flags.targetBranch) } : {}),
+          ...(flags.skipReviewReason !== undefined ? { skipReviewReason: String(flags.skipReviewReason) } : {}),
           ...(flags.expectedSnapshot || flags.expectedSnapshotOid
             ? { expectedSnapshotOid: String(flags.expectedSnapshot ?? flags.expectedSnapshotOid) }
             : {}),

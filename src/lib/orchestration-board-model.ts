@@ -895,7 +895,7 @@ export function buildBoardViewModel(
     hasLiveIntegrationBranch || Boolean(run.integrationHeadCommit || run.finalizedCommit);
   const canStartRunReview =
     run.status === 'active' && hasIntegratedChanges && run.runReviewStatus !== 'pending';
-  const canFinalizeRun = run.status === 'active' && hasLiveIntegrationBranch;
+  const canFinalizeRun = run.status === 'active' && hasLiveIntegrationBranch && run.runReviewStatus !== 'pending';
   const canForceFinalizeRun =
     canFinalizeRun &&
     (run.runReviewStatus === 'escalated' || run.runReviewStatus === 'rejected');

@@ -185,6 +185,17 @@ export function OrchestrationBoardPanel({
   const [composerBusy, setComposerBusy] = useState(false);
 
   // Inline action states
+  const [reviewPolicy, setReviewPolicy] = useState<'strict' | 'coordinator'>('strict');
+  const [skipReasons, setSkipReasons] = useState<Record<string, string>>({});
+  useEffect(() => {
+    const api = window.vibeMeet.orchestrationSettings;
+    if (!api) return;
+    let active = true;
+    const refresh = () => { void api.get().then(settings => { if (active) setReviewPolicy(settings.reviewPolicy); }).catch(() => {}); };
+    refresh();
+    const unsubscribe = api.onChanged(refresh);
+    return () => { active = false; unsubscribe(); };
+  }, []);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [questionDrafts, setQuestionDrafts] = useState<Record<string, string>>({});
   const [agentsRoster, setAgentsRoster] = useState<OrchestrationAgentRosterEntry[]>([]);
@@ -630,6 +641,7 @@ export function OrchestrationBoardPanel({
     try {
       const res = await api({
         runId: model.run.id,
+        ...(skipReasons[model.run.id]?.trim() ? { skipReviewReason: skipReasons[model.run.id].trim() } : {}),
         mode: 'squash',
         ...(force ? { force: true } : {}),
       });
@@ -672,8 +684,15 @@ export function OrchestrationBoardPanel({
     if (!api) return;
     setBusyId(`int:${member.dispatchId}`);
     try {
+      const reason = skipReasons[member.dispatchId]?.trim();
+      const inspected = reason ? await window.vibeMeet.orchestration?.workerDiff?.({ dispatchId: member.dispatchId }) : undefined;
+      if (reason && (!inspected?.ok || !inspected.snapshotOid)) {
+        onNotify?.('无法取得待合入快照，请重新检查。');
+        return;
+      }
       const res = await api({
         dispatchId: member.dispatchId,
+        ...(reason && inspected?.ok && inspected.snapshotOid ? { skipReviewReason: reason, expectedSnapshotOid: inspected.snapshotOid } : {}),
         mode: 'squash',
         targetBranch: 'auto',
         ...(force ? { force: true } : {}),
@@ -1454,6 +1473,17 @@ export function OrchestrationBoardPanel({
                 <ShieldCheck size={11} /> 整体验收
               </button>
             )}
+            {model.canFinalizeRun && model.run && reviewPolicy === 'coordinator' && (model.run.runReviewStatus ?? 'none') === 'none' && (
+              <input
+                type="text"
+                className="obp-skip-reason-input"
+                aria-label="跳过整轮评审的理由"
+                placeholder="整轮评审说明（选填）"
+                maxLength={512}
+                value={skipReasons[model.run.id] ?? ''}
+                onChange={(e) => setSkipReasons({ ...skipReasons, [model.run!.id]: e.target.value })}
+              />
+            )}
             {model.canFinalizeRun && (
               <button
                 type="button"
@@ -2191,6 +2221,17 @@ export function OrchestrationBoardPanel({
                           >
                             <ShieldCheck size={11} /> {member.reviewStatus === 'rejected' || member.reviewStatus === 'escalated' ? '重新审查' : '异构审查'}
                           </button>
+                        )}
+                        {member.canIntegrate && member.reviewStatus === 'none' && reviewPolicy === 'coordinator' && (
+                          <input
+                            type="text"
+                            className="obp-skip-reason-input"
+                            aria-label="跳过评审理由"
+                            placeholder="跳过评审理由（L1/L2 必填）"
+                            maxLength={512}
+                            value={skipReasons[member.dispatchId] ?? ''}
+                            onChange={(e) => setSkipReasons({ ...skipReasons, [member.dispatchId]: e.target.value })}
+                          />
                         )}
                         {member.canIntegrate && (
                           <button

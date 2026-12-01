@@ -19,7 +19,7 @@ import { formatActionReceiptText } from './orchestration-text-views.js';
 import { OrchestrationBoardService, type BoardPostInput } from './board-service.js';
 import { OrchestrationWorkerLifecycleService } from './worker-lifecycle-service.js';
 import { OrchestrationDelegationService } from './delegation-service.js';
-import { OrchestrationIntegrationService } from './integration-service.js';
+import { OrchestrationIntegrationService, type OrchestrationIntegrationHost } from './integration-service.js';
 import { OrchestrationReviewService } from './review-service.js';
 import {
   WorkerTimeline,
@@ -112,7 +112,7 @@ import {
   type SharedRunContext,
   type SharedRunPeerSummary,
 } from './worker-brief-context.js';
-import { normalizeWorkerCliId } from './worker-launch-catalog.js';
+import { normalizeWorkerCliAlias, normalizeWorkerCliId } from './worker-launch-catalog.js';
 import { WorkerTurnStopMonitor } from './worker-turn-stops.js';
 import {
   evaluateAdversarialVerdict,
@@ -252,6 +252,7 @@ export interface OrchestrationMcpContext {
   ptyId: string;
   role: 'worker' | 'coordinator';
   orchestrationMode: boolean;
+  reviewPolicy: 'strict' | 'coordinator';
   confirmMode: OrchestrationConfirmMode;
   activeDispatch: OrchestrationDispatchRecord | null;
   canDelegate: boolean;
@@ -342,6 +343,8 @@ export interface OrchestrationServiceDependencies {
     excludeCliIds?: readonly string[];
     preferIdle?: boolean;
   }) => OrchestrationAgentSelectionResult;
+  confirmPublication?: OrchestrationIntegrationHost['confirmPublication'];
+  getReviewPolicy?: () => 'strict' | 'coordinator';
   getConfirmMode?: () => OrchestrationConfirmMode;
   getDefaultWorktree?: () => boolean;
   getPeerMessagingMode?: () => OrchestrationPeerMessagingMode;
@@ -434,6 +437,7 @@ export class OrchestrationService {
   private readonly getDefaultCwd?: () => string | undefined;
   private readonly listCodingAgentsDep?: OrchestrationServiceDependencies['listCodingAgents'];
   private readonly selectAgentForTaskDep?: OrchestrationServiceDependencies['selectAgentForTask'];
+  private readonly getReviewPolicy: () => 'strict' | 'coordinator';
   private readonly getConfirmModeDep?: () => OrchestrationConfirmMode;
   private readonly getDefaultWorktreeDep?: () => boolean;
   private readonly getPeerMessagingModeDep?: () => OrchestrationPeerMessagingMode;
@@ -487,6 +491,7 @@ export class OrchestrationService {
     this.getDefaultCwd = deps.getDefaultCwd;
     this.listCodingAgentsDep = deps.listCodingAgents;
     this.selectAgentForTaskDep = deps.selectAgentForTask;
+    this.getReviewPolicy = deps.getReviewPolicy ?? (() => 'strict');
     this.getConfirmModeDep = deps.getConfirmMode;
     this.getDefaultWorktreeDep = deps.getDefaultWorktree;
     this.getPeerMessagingModeDep = deps.getPeerMessagingMode;
@@ -615,6 +620,16 @@ export class OrchestrationService {
       handoffWorker: (...args) => this.handoffWorker(...args),
     });
     this.integration = new OrchestrationIntegrationService({
+      autonomous: () => this.getConfirmModeDep?.() === 'auto',
+      getReviewPolicy: this.getReviewPolicy,
+      confirmPublication: deps.confirmPublication,
+      authorizeIntegrationStep: async (caller, action, payload, signal, readOnlyOnly) => {
+        if (!caller || !AGENT_SESSION_ID.test(caller)) return;
+        const state = this.sessionCoordinator(caller);
+        if (!state?.active) throw new OrchestrationError('operation_rejected', '协调者会话已结束。');
+        if (readOnlyOnly && state.policy !== 'read-only') return;
+        await this.gateSessionCoordinatorAction(caller, action, payload, signal ?? new AbortController().signal);
+      },
       cleanup: this.cleanup,
       assertRunCoordinator: (...args) => this.assertRunCoordinator(...args),
       assertWorkerController: (...args) => this.assertWorkerController(...args),
@@ -927,12 +942,16 @@ export class OrchestrationService {
   }
 
   /**
-   * Applies the Codex approval rules to a non-Codex session Coordinator's actions that change
-   * Workers or Git history. A Codex session prompts for these in its own app-server, so it passes.
+   * Applies session-tier approval to process actions and read-only integration checks. An actual
+   * main-workspace publication instead gets one human confirmation bound to its Git evidence.
    */
   async gateSessionCoordinatorAction(id: string, action: string, payload: Record<string, unknown>, signal: AbortSignal): Promise<void> {
     const state = this.sessionCoordinator(id);
-    if (!state || state.provider === 'codex') return;
+    if (!state) return;
+    if (action === 'role-manage' && payload.action === 'read') return;
+    if (state.policy !== 'read-only' && (action === 'worker-integrate' || action === 'run-finalize') && payload.mode === 'check') return;
+    if (state.policy !== 'read-only' && this.effectiveConfirmMode(id) === 'auto' &&
+        (action === 'role-manage' || action === 'worker-integrate')) return;
     const decision = sessionGateDecision(action, state.policy ?? 'workspace-write');
     if (decision === 'allow') return;
     const tool = SESSION_GATED_COORDINATOR_ACTIONS[action]!;
@@ -943,7 +962,7 @@ export class OrchestrationService {
     const approved = request
       ? await request.call(this.sessionCoordinators, id, {
         method: `aha/${tool}`,
-        toolInput: JSON.stringify(payload, null, 2).slice(0, 4_000),
+        toolInput: this.store.redactDispatchCredentials(JSON.stringify(payload, null, 2)).replace(/[a-f0-9]{64}/gi, '<redacted>').slice(0, 4_000),
         message: `协调者请求执行 ${tool}`,
       }, signal)
       : false;
@@ -3109,7 +3128,7 @@ export class OrchestrationService {
               : `Waiting for remaining parallel reviewer(s) for @${targetRole} before integrating.`;
           } else if (isRunReview) {
             reviewNextStep = targetRun && this.integration.isRunIntegrationBranchLive(targetRun)
-              ? 'Run-level review passed — call finalize_run_integration() once main workspace is clean.'
+              ? 'Run-level review passed — inspect_run_diff(), summarize requirements, skipped reviews, checks and risks, then request human confirmation for finalize_run_integration().'
               : 'Run-level review passed on main — ready to run final verification and report to the user.';
           } else {
             reviewNextStep = `Review passed for @${targetRole} — call integrate_worker(role="@${targetRole}") (defaults to mode="squash", targetBranch="auto").`;
@@ -3285,6 +3304,8 @@ export class OrchestrationService {
                 recommendedNextStep = `No code diff relative to target — verify via inspect_worker_diff(role="@${cleanRole}") or release.`;
               } else if (diffSummary.recommendedReviewTier === 'L0') {
                 recommendedNextStep = `L0 (${diffSummary.tierReason}) — can integrate directly via integrate_worker(role="@${cleanRole}") (targetBranch defaults to "auto").`;
+              } else if (this.getReviewPolicy() === 'coordinator') {
+                recommendedNextStep = 'Inspect this snapshot. Start independent review, or for an unreviewed change integrate with its expectedSnapshotOid and a skipReviewReason.';
               } else if (diffSummary.recommendedReviewTier === 'L2') {
                 recommendedNextStep = `L2 (${diffSummary.tierReason}) — launch one heterogeneous review by default via delegate_task(reviewOf="@${cleanRole}", reviewFocus="...") before integrating; add a second parallel reviewer with a distinct reviewFocus only when the change touches auth/security/permission/approval or persistence/state code${autoAuthNote}.`;
               } else {
@@ -4541,10 +4562,24 @@ export class OrchestrationService {
       return [];
     }
     const cwd = callerPaneId ? this.sessionCoordinator(callerPaneId)?.cwd ?? this.terminalTracker?.getTerminal(callerPaneId)?.cwd : undefined;
+    const dispatches = this.store.listDispatches();
     return this.listCodingAgentsDep({
       callerPaneId: callerPaneId ?? null,
       includeIdlePanes: true,
-    }).map(entry => ({ ...entry, idlePanes: entry.idlePanes.filter(pane => !this.paneMismatch(pane.ptyId, cwd, entry.cliId)) }));
+    }).map(entry => {
+      const cliId = normalizeWorkerCliAlias(entry.cliId);
+      const workers = dispatches.filter(d => d.cliId && normalizeWorkerCliAlias(d.cliId) === cliId);
+      const activeWorkers = new Set(workers.filter(d => ACTIVE_DISPATCH_STATUSES.has(d.status)).map(d => d.assigneeHandle)).size;
+      const limitSignal = workers.map(d => this.workers.getWorkerGoalLimit(d.assigneeHandle)).find(Boolean) ?? null;
+      const capabilitySummary = [
+        entry.headless ? 'headless/终端' : '终端', entry.readOnlySandbox ? '只读沙箱' : '无只读沙箱',
+        entry.mcpReady ? 'MCP 就绪' : 'MCP 未就绪', '运行中 ' + activeWorkers, '限额 ' + (limitSignal ?? '未知'),
+        '默认模型 ' + (entry.defaultModel || entry.cliDefaultModel || '未知'), '默认强度 ' + (entry.defaultEffort || entry.cliDefaultEffort || '未知'),
+        '可用模型 ' + (entry.availableModels?.join('/') || '未知'), '预置模型 ' + (entry.presetModels?.join('/') || '未知'), '强度档位 ' + (entry.effortLevels?.join('/') || '无'),
+      ].join(' · ');
+      return { ...entry, activeWorkers, limitSignal, capabilitySummary,
+        idlePanes: entry.idlePanes.filter(pane => !this.paneMismatch(pane.ptyId, cwd, entry.cliId)) };
+    });
   }
 
   approveDispatchProposal(id: string, overrides?: DispatchProposalOverrides): { proposal: OrchestrationDispatchProposal } {
@@ -4578,12 +4613,13 @@ export class OrchestrationService {
       taskId?: string;
       mode?: WorkerIntegrateMode;
       targetBranch?: WorkerIntegrateTargetBranch;
+      skipReviewReason?: string;
       expectedSnapshotOid?: string;
       commitMessage?: string;
       releaseAfter?: boolean;
       deleteBranch?: boolean;
       force?: boolean;
-    }, callerPaneId?: string): Promise<WorkerIntegrationResult & {
+    }, callerPaneId?: string, signal?: AbortSignal): Promise<WorkerIntegrationResult & {
     dispatchId: string;
     taskId: string;
     role: string;
@@ -4594,7 +4630,7 @@ export class OrchestrationService {
     cleanupWarnings?: string[];
     recommendedNextStep?: string;
   }> {
-    return this.integration.workerIntegrate(input, callerPaneId);
+    return this.integration.workerIntegrate(input, callerPaneId, signal);
   }
 
   runDiff(input: {
@@ -4624,12 +4660,13 @@ export class OrchestrationService {
   runFinalizeIntegration(input: {
       runId?: string;
       mode?: WorkerIntegrateMode;
+      skipReviewReason?: string;
       expectedSnapshotOid?: string;
       commitMessage?: string;
       deleteBranch?: boolean;
       keepWorktree?: boolean;
       force?: boolean;
-    }, callerPaneId?: string): Promise<WorkerIntegrationResult & {
+    }, callerPaneId?: string, signal?: AbortSignal): Promise<WorkerIntegrationResult & {
     runId: string;
     integrationBranch: string;
     integrationWorktreePath: string;
@@ -4638,7 +4675,7 @@ export class OrchestrationService {
     releasedReviews: number;
     cleanupWarnings?: string[];
   }> {
-    return this.integration.runFinalizeIntegration(input, callerPaneId);
+    return this.integration.runFinalizeIntegration(input, callerPaneId, signal);
   }
 
   setRunAutoReview(input: { runId: string; enabled: boolean }): { run: OrchestrationRunRecord } {
@@ -4807,6 +4844,7 @@ export class OrchestrationService {
       ptyId: cleanCaller,
       role,
       orchestrationMode,
+      reviewPolicy: this.getReviewPolicy(),
       confirmMode,
       activeDispatch,
       canDelegate,

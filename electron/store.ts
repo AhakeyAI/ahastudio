@@ -49,6 +49,7 @@ export interface OrchestrationAgentProfile {
 }
 
 export interface OrchestrationSettings {
+  reviewPolicy: 'strict' | 'coordinator';
   confirmBeforeDispatch: OrchestrationConfirmMode;
   defaultWorktree: boolean;
   peerMessagingMode: OrchestrationPeerMessagingMode;
@@ -57,6 +58,7 @@ export interface OrchestrationSettings {
 }
 
 export const DEFAULT_ORCHESTRATION_SETTINGS: OrchestrationSettings = {
+  reviewPolicy: 'strict',
   confirmBeforeDispatch: 'chat-and-guard',
   defaultWorktree: true,
   peerMessagingMode: 'controlled-p2p',
@@ -70,6 +72,7 @@ export function normalizeOrchestrationSettings(
 ): OrchestrationSettings {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return {
+      reviewPolicy: DEFAULT_ORCHESTRATION_SETTINGS.reviewPolicy,
       confirmBeforeDispatch: DEFAULT_ORCHESTRATION_SETTINGS.confirmBeforeDispatch,
       defaultWorktree: DEFAULT_ORCHESTRATION_SETTINGS.defaultWorktree,
       peerMessagingMode: DEFAULT_ORCHESTRATION_SETTINGS.peerMessagingMode,
@@ -130,6 +133,7 @@ export function normalizeOrchestrationSettings(
   }
 
   return {
+    reviewPolicy: raw.reviewPolicy === 'coordinator' ? 'coordinator' : 'strict',
     confirmBeforeDispatch,
     defaultWorktree,
     peerMessagingMode,

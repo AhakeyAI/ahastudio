@@ -719,6 +719,7 @@ export class OrchestrationWorkerLifecycleService {
     let reviewBaseCommit: string | null = null;
     let reviewRunBaseCommit: string | null = null;
     let detachedReview: Parameters<typeof createDetachedReviewWorktree>[0] | null = null;
+    let singleCliReview = false;
     let reviewRoundForTarget = 0;
 
     const isReviewRunRequest =
@@ -743,11 +744,15 @@ export class OrchestrationWorkerLifecycleService {
       const authorClis = new Set<string>(
         (target.authorCliIds ?? (target.cliId ? [target.cliId] : [])).map((id) => normalizeWorkerCliId(id)).filter(Boolean),
       );
-      if (authorClis.size > 0 && this.host.listCodingAgentsDep) {
+      if (this.host.listCodingAgentsDep && authorClis.size > 0) {
         const reviewerCli = normalizeWorkerCliId(launchConfig.cliId);
         if (authorClis.has(reviewerCli)) {
-          const available = this.host.listCodingAgents(from).filter((entry) => entry.available);
-          const heterogeneous = available.filter((entry) => !authorClis.has(entry.cliId));
+          singleCliReview = true;
+          const roster = this.host.listCodingAgents(from);
+          const heterogeneous = roster.filter(entry => entry.available).filter((entry) => !authorClis.has(entry.cliId));
+          if (!heterogeneous.length && roster.filter(entry => entry.installed).length !== 1) {
+            throw new OrchestrationError('operation_rejected', '没有独立于作者的可用评审 CLI，请启用其他 CLI 或交由人工处理。');
+          }
           if (heterogeneous.length > 0) {
             throw new OrchestrationError(
               'operation_rejected',
@@ -904,8 +909,12 @@ export class OrchestrationWorkerLifecycleService {
         );
         const reviewerCli = normalizeWorkerCliId(launchConfig.cliId);
         if (integratedAuthorClis.has(reviewerCli)) {
-          const available = this.host.listCodingAgents(from).filter((entry) => entry.available);
-          const heterogeneous = available.filter((entry) => !integratedAuthorClis.has(entry.cliId));
+          singleCliReview = true;
+          const roster = this.host.listCodingAgents(from);
+          const heterogeneous = roster.filter(entry => entry.available).filter((entry) => !integratedAuthorClis.has(entry.cliId));
+          if (!heterogeneous.length && roster.filter(entry => entry.installed).length !== 1) {
+            throw new OrchestrationError('operation_rejected', '没有独立于作者的可用评审 CLI，请启用其他 CLI 或交由人工处理。');
+          }
           if (heterogeneous.length > 0) {
             throw new OrchestrationError(
               'operation_rejected',
@@ -1346,6 +1355,8 @@ export class OrchestrationWorkerLifecycleService {
         maxDepth: this.host.maxDepth,
       });
       launchId = undefined;
+      if (singleCliReview) this.host.store.appendObservationFact({ runId: ctx.runId, dispatchId: ctx.id,
+        workerId: ctx.assigneeHandle, kind: 'single_cli_review', data: { cliId: launchConfig.cliId, hostId: 'local', actor: 'orchestrator' } });
       if (reviewTarget) {
         const latestTarget = this.host.store.getDispatchContext(reviewTarget.id);
         const alreadyRejectedSameBatch =

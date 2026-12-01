@@ -23,7 +23,7 @@ export interface WorkerLaunchOptionCatalogEntry {
 
 const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
 const CODEX_EFFORTS = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'] as const;
-const ANTIGRAVITY_EFFORTS = ['low', 'medium', 'high'] as const;
+const ANTIGRAVITY_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
 const GROK_EFFORTS = ['low', 'medium', 'high', 'xhigh'] as const;
 
 export const WORKER_LAUNCH_OPTION_CATALOG: Record<
@@ -96,11 +96,8 @@ export const WORKER_LAUNCH_OPTION_CATALOG: Record<
   },
 };
 
-export function normalizeWorkerCliId(raw?: string | null): OrchestrationCliId {
-  const trimmed = raw?.trim().toLowerCase() ?? '';
-  if (!trimmed) {
-    return 'claude';
-  }
+export function normalizeWorkerCliAlias(raw: string): string {
+  const trimmed = raw.trim().toLowerCase();
   if (trimmed === 'agy') {
     return 'antigravity';
   }
@@ -110,6 +107,11 @@ export function normalizeWorkerCliId(raw?: string | null): OrchestrationCliId {
   if (trimmed === 'gemini-cli') {
     return 'gemini';
   }
+  return trimmed;
+}
+
+export function normalizeWorkerCliId(raw?: string | null): OrchestrationCliId {
+  const trimmed = normalizeWorkerCliAlias(raw ?? '') || 'claude';
   if (isOrchestrationCliId(trimmed)) {
     return trimmed;
   }
@@ -160,15 +162,11 @@ export function resolveWorkerLaunchConfig(input: {
     );
   }
 
-  if (effort && !model) {
-    throw new OrchestrationError('invalid_argument', '--effort requires --model.');
-  }
-
-  if (!model) {
+  if (!effort && !model) {
     return { cliId, model: null, effort: null, extraArgs: [] };
   }
 
-  if (model.startsWith('-') || model.length > 128 || /[\r\n\0\s]/.test(model)) {
+  if (model && (model.startsWith('-') || model.length > 128 || /[\r\n\0\s]/.test(model))) {
     throw new OrchestrationError('invalid_argument', 'Invalid --model value.');
   }
 
@@ -189,7 +187,7 @@ export function resolveWorkerLaunchConfig(input: {
       cliId,
       model,
       effort: null,
-      extraArgs: ['--model', model],
+      extraArgs: model ? ['--model', model] : [],
     };
   }
 
@@ -207,14 +205,14 @@ export function resolveWorkerLaunchConfig(input: {
       );
     }
 
-    const lowerModel = model.toLowerCase();
+    const lowerModel = model?.toLowerCase() ?? '';
     if (cliId === 'claude' && lowerModel.includes('haiku')) {
       throw new OrchestrationError(
         'invalid_argument',
         `Model "${model}" on claude does not support --effort.`
       );
     }
-    if (cliId === 'codex') {
+    if (cliId === 'codex' && model) {
       if (
         lowerModel === 'gpt-5.5' ||
         lowerModel === 'gpt-5.2-codex' ||
@@ -225,12 +223,12 @@ export function resolveWorkerLaunchConfig(input: {
         assertEffortCeiling('codex', model, effort, CODEX_EFFORTS, 'max');
       }
     }
-    if (cliId === 'grok' && lowerModel.startsWith('grok-4.5')) {
+    if (model && cliId === 'grok' && lowerModel.startsWith('grok-4.5')) {
       assertEffortCeiling('grok', model, effort, GROK_EFFORTS, 'high');
     }
   }
 
-  const extraArgs: string[] = [catalog.modelFlag, model];
+  const extraArgs: string[] = model ? [catalog.modelFlag, model] : [];
   if (effort) {
     switch (cliId) {
       case 'claude':
