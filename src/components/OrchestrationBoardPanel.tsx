@@ -1474,9 +1474,15 @@ export function OrchestrationBoardPanel({
               </button>
             )}
             {model.canFinalizeRun && model.run && reviewPolicy === 'coordinator' && (model.run.runReviewStatus ?? 'none') === 'none' && (
-              <input aria-label="跳过整轮评审的理由" placeholder="整轮评审说明（选填）" maxLength={512}
+              <input
+                type="text"
+                className="obp-skip-reason-input"
+                aria-label="跳过整轮评审的理由"
+                placeholder="整轮评审说明（选填）"
+                maxLength={512}
                 value={skipReasons[model.run.id] ?? ''}
-                onChange={e => setSkipReasons({ ...skipReasons, [model.run!.id]: e.target.value })} />
+                onChange={(e) => setSkipReasons({ ...skipReasons, [model.run!.id]: e.target.value })}
+              />
             )}
             {model.canFinalizeRun && (
               <button
@@ -2217,9 +2223,15 @@ export function OrchestrationBoardPanel({
                           </button>
                         )}
                         {member.canIntegrate && member.reviewStatus === 'none' && reviewPolicy === 'coordinator' && (
-                          <input aria-label="跳过评审理由" placeholder="跳过评审理由（L1/L2 必填）" maxLength={512}
+                          <input
+                            type="text"
+                            className="obp-skip-reason-input"
+                            aria-label="跳过评审理由"
+                            placeholder="跳过评审理由（L1/L2 必填）"
+                            maxLength={512}
                             value={skipReasons[member.dispatchId] ?? ''}
-                            onChange={e => setSkipReasons({ ...skipReasons, [member.dispatchId]: e.target.value })} />
+                            onChange={(e) => setSkipReasons({ ...skipReasons, [member.dispatchId]: e.target.value })}
+                          />
                         )}
                         {member.canIntegrate && (
                           <button

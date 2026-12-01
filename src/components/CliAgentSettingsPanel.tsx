@@ -198,11 +198,28 @@ export function CliAgentSettingsPanel() {
             </div>
           )}
           <div className="settings-orchestration-list">
-            <label className="settings-row">评审策略
-              <select className="settings-select" disabled={orchSaving} value={orchSettings.reviewPolicy} onChange={e => void persistOrchestrationPatch({ reviewPolicy: e.target.value === "coordinator" ? "coordinator" : "strict" })}>
-                <option value="strict">强制评审</option><option value="coordinator">协调者决定</option>
+            <div className="settings-row">
+              <div>
+                <div className="settings-orchestration-label">评审策略</div>
+                <p className="settings-orchestration-hint">
+                  「强制评审」要求 L1/L2 改动先通过异构审查；「协调者决定」允许填写理由并留审计记录后跳过未发起的评审。
+                </p>
+              </div>
+              <select
+                className="settings-select"
+                aria-label="评审策略"
+                disabled={orchSaving}
+                value={orchSettings.reviewPolicy}
+                onChange={(e) =>
+                  void persistOrchestrationPatch({
+                    reviewPolicy: e.target.value === 'coordinator' ? 'coordinator' : 'strict',
+                  })
+                }
+              >
+                <option value="strict">强制评审（默认）</option>
+                <option value="coordinator">协调者决定</option>
               </select>
-            </label>
+            </div>
             <div className="settings-row">
               <div>
                 <div className="settings-orchestration-label">派活前确认</div>
