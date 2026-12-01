@@ -11,7 +11,7 @@ export const TASK_CONTEXT_MAX_ACCEPTANCE_CHARS = 4_000;
 export const TASK_CONTEXT_MAX_CONSTRAINTS = 20;
 export const TASK_CONTEXT_MAX_FILES = 30;
 export const TASK_CONTEXT_MAX_ITEM_CHARS = 400;
-export const SHARED_RUN_CONTEXT_MAX_BYTES = 1_500;
+export const SHARED_RUN_CONTEXT_MAX_BYTES = 2_000;
 export const BRIEF_FILE_MAX_BYTES = 64 * 1024;
 const FILE_TASK_RESERVE_BYTES = 4 * 1024;
 const SAFE_BRIEF_ID_RE = /^[a-zA-Z0-9_-][a-zA-Z0-9._-]{0,127}$/;
@@ -29,6 +29,8 @@ export interface TaskContextInput {
 export interface SharedRunPeerSummary {
   role: string;
   taskTitle: string;
+  /** Files the Coordinator assigned to this sibling; listed in the territory map when present. */
+  files?: readonly string[];
 }
 
 export interface SharedRunBoardPostSummary {
@@ -148,12 +150,19 @@ export function formatSharedRunContextBlock(
   if (objective && objective !== normalizedSpec && !normalizedSpec.startsWith(objective)) {
     sections.push(`- Run Objective: ${objective}`);
   }
-  const peers = (shared.activePeers ?? []).slice(0, 6);
+  const allPeers = shared.activePeers ?? [];
+  const peerLabel = (p: SharedRunPeerSummary) => `@${p.role.replace(/^@+/, '')} (${collapseSingleLine(p.taskTitle, 72)})`;
+  const owners = allPeers.filter((p) => p.files?.length).slice(0, 6);
+  const peers = allPeers.filter((p) => !p.files?.length).slice(0, 6);
+  if (owners.length > 0) {
+    sections.push('- Territory Map (sibling Workers own these files; do not edit them. To change a shared interface, first post the contract change on the board and mention its owner):');
+    for (const owner of owners) {
+      const files = owner.files!.slice(0, 8).join(', ') + (owner.files!.length > 8 ? ` (+${owner.files!.length - 8} more)` : '');
+      sections.push(`  - ${peerLabel(owner)}: ${collapseSingleLine(files, 200)}`);
+    }
+  }
   if (peers.length > 0) {
-    const peerItems = peers.map(
-      (p) => `@${p.role.replace(/^@+/, '')} (${collapseSingleLine(p.taskTitle, 72)})`,
-    );
-    sections.push(`- Active Peers: ${peerItems.join('; ')}`);
+    sections.push(`- Active Peers: ${peers.map(peerLabel).join('; ')}`);
   }
   const recent = (shared.recentBoardPosts ?? []).slice(-3);
   if (recent.length > 0) {

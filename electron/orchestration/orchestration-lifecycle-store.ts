@@ -839,6 +839,7 @@ export class OrchestrationLifecycleStore extends OrchestrationStoreSlice {
   createWorkerHandoff(
     input: Pick<OrchestrationWorkerHandoff,
       'runId' | 'sourceDispatchId' | 'sourceWorkerId' | 'fromCli' | 'toCli' | 'cwd' | 'targetWorkerId' | 'snapshotOid' | 'context'>
+      & Partial<Pick<OrchestrationWorkerHandoff, 'fromModel' | 'fromEffort' | 'toModel' | 'toEffort'>>
       & { actor?: OrchestrationWorkerHandoff['actor'] },
   ): OrchestrationWorkerHandoff {
     const now = this.now();
@@ -868,6 +869,8 @@ export class OrchestrationLifecycleStore extends OrchestrationStoreSlice {
       data: {
         handoffId: handoff.id, status: handoff.status, fromCli: handoff.fromCli, toCli: handoff.toCli,
         snapshotOid: handoff.snapshotOid, sourceDispatchId: handoff.sourceDispatchId,
+        ...(handoff.toModel !== undefined ? { fromModel: handoff.fromModel ?? null, toModel: handoff.toModel } : {}),
+        ...(handoff.toEffort !== undefined ? { fromEffort: handoff.fromEffort ?? null, toEffort: handoff.toEffort } : {}),
       },
     });
   }

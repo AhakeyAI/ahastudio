@@ -1,0 +1,155 @@
+import type {
+  OrchestrationDispatchStage,
+  OrchestrationIntegrationStatus,
+  OrchestrationReviewStatus,
+} from './orchestration-types.js';
+
+/** One Worker (the head of its follow-up lineage) as the Coordinator's wake-up summary shows it. */
+export interface CoordinatorSituationWorker {
+  role: string;
+  cliId: string | null;
+  model: string | null;
+  effort: string | null;
+  stage: OrchestrationDispatchStage;
+  isReview: boolean;
+  reviewStatus: OrchestrationReviewStatus;
+  reviewRound: number;
+  integrationStatus: OrchestrationIntegrationStatus;
+  integratedTargetBranch: string | null;
+  /** From the Worker's latest report; null before it reported a diff. */
+  reviewTier: 'L0' | 'L1' | 'L2' | null;
+  changedFileCount: number | null;
+  /** Follow-up turns after the first dispatch (rework, handoffs, waves). */
+  reworkRounds: number;
+  lastOutcome: string | null;
+  openApprovals: number;
+  openQuestions: number;
+  limited: 'usageLimited' | 'budgetLimited' | null;
+  uncertainties: readonly string[];
+}
+
+export interface CoordinatorSituationEvent {
+  seq: number;
+  from: string;
+  kind: string;
+  text: string;
+}
+
+export interface CoordinatorSituationInput {
+  headSeq: number;
+  reviewPolicy: 'strict' | 'coordinator';
+  maxReviewRounds: number;
+  /** The Run's isolated integration branch while it is live. */
+  integrationBranch: string | null;
+  pendingProposals: number;
+  events: readonly CoordinatorSituationEvent[];
+  workers: readonly CoordinatorSituationWorker[];
+}
+
+export const COORDINATOR_SITUATION_MAX_CHARS = 2_400;
+const MAX_EVENTS = 6;
+const MAX_WORKERS = 10;
+
+const RUNNING_STAGES = new Set<OrchestrationDispatchStage>(['starting', 'working', 'waiting_permission', 'waiting_input']);
+
+function oneLine(text: string, max: number): string {
+  const collapsed = text.replace(/\s+/g, ' ').trim();
+  return collapsed.length <= max ? collapsed : `${collapsed.slice(0, max - 1).trimEnd()}…`;
+}
+
+function tag(worker: CoordinatorSituationWorker): string {
+  const setup = [worker.cliId, worker.model, worker.effort].filter(Boolean).join('/');
+  return `@${worker.role}${setup ? `(${setup})` : ''}`;
+}
+
+function workerState(worker: CoordinatorSituationWorker): string {
+  if (worker.isReview) return RUNNING_STAGES.has(worker.stage) ? 'reviewing' : worker.stage;
+  if (worker.stage === 'needs_reconciliation') return 'result unknown';
+  if (worker.openQuestions > 0) return 'asking';
+  if (worker.openApprovals > 0) return 'waiting approval';
+  if (worker.limited) return worker.limited === 'usageLimited' ? 'usage limited' : 'budget limited';
+  if (RUNNING_STAGES.has(worker.stage)) return 'running';
+  if (worker.stage === 'failed' || worker.stage === 'stopped') return worker.stage;
+  if (worker.integrationStatus === 'merged') return 'integrated';
+  if (worker.lastOutcome && worker.lastOutcome !== 'completed') return `settled (${worker.lastOutcome})`;
+  return 'settled';
+}
+
+/** The next step the host would accept for this Worker under the current review policy. */
+export function nextCoordinatorAction(worker: CoordinatorSituationWorker, input: Pick<CoordinatorSituationInput, 'reviewPolicy' | 'maxReviewRounds'>): string {
+  const role = `@${worker.role}`;
+  const upgrade = `manage_worker(role="${role}", action="handoff", model/effort/agent)`;
+  if (worker.isReview) return RUNNING_STAGES.has(worker.stage) ? 'wait for its verdict' : 'none (one-shot reviewer)';
+  if (worker.stage === 'needs_reconciliation') return 'ask the person to reconcile it; never resend the turn';
+  if (worker.openQuestions > 0) return `answer with message_worker(role="${role}", questionId=…)`;
+  if (worker.openApprovals > 0) return `manage_worker(role="${role}", action="approve" | "deny")`;
+  if (worker.limited) return `continue elsewhere: ${upgrade} with stopIfActive=true`;
+  if (RUNNING_STAGES.has(worker.stage)) return 'wait for report_done';
+  if (worker.stage === 'failed' || worker.stage === 'stopped' ||
+      worker.lastOutcome === 'blocked' || worker.lastOutcome === 'failed' || worker.lastOutcome === 'escalated') {
+    return `rework with message_worker or ${upgrade}`;
+  }
+  if (worker.integrationStatus === 'merged') return 'none';
+  if (worker.integrationStatus === 'conflict') return `resolve the conflict: message_worker(role="${role}") to rebase, or ask the person`;
+  if (worker.changedFileCount === 0) return `no changes: manage_worker(role="${role}", action="release")`;
+  switch (worker.reviewStatus) {
+    case 'pending':
+      return 'wait for the review';
+    case 'passed':
+      return `integrate_worker(role="${role}")`;
+    case 'escalated':
+      return 'review limit reached: ask the person';
+    case 'rejected':
+      return worker.reviewRound >= input.maxReviewRounds
+        ? 'review limit reached: ask the person'
+        : `rework the findings via message_worker(role="${role}") or ${upgrade}, then re-review`;
+    default:
+      if (worker.reviewTier === 'L0') return `integrate_worker(role="${role}") (L0, no review needed)`;
+      if (input.reviewPolicy === 'coordinator') {
+        return `review via delegate_task(reviewOf="${role}"), or integrate_worker with skipReviewReason + expectedSnapshotOid`;
+      }
+      return `needs review first: delegate_task(reviewOf="${role}")`;
+  }
+}
+
+/**
+ * The compact Run state appended to a Coordinator wake-up: what just happened, each Worker's state,
+ * risk tier, rework count and self-reported doubts, and the next step the host would accept.
+ */
+export function formatCoordinatorSituation(input: CoordinatorSituationInput): string {
+  const lines = [`[Run situation · board head #${input.headSeq} · review policy ${input.reviewPolicy}]`];
+  const events = input.events.slice(-MAX_EVENTS);
+  if (events.length > 0) {
+    lines.push(`New: ${events.map((e) => `#${e.seq} @${e.from.replace(/^@+/, '')} ${e.kind}: ${oneLine(e.text, 80)}`).join(' · ')}`);
+  }
+  const visible = input.workers.filter((w) => !w.isReview || RUNNING_STAGES.has(w.stage));
+  const integrated = visible.filter((w) => !w.isReview && w.integrationStatus === 'merged' && !RUNNING_STAGES.has(w.stage));
+  const open = visible.filter((w) => !integrated.includes(w));
+  if (open.length > 0) lines.push('Workers:');
+  for (const worker of open.slice(0, MAX_WORKERS)) {
+    const facts = [
+      workerState(worker),
+      ...(worker.isReview ? [] : [
+        ...(worker.reviewTier ? [worker.reviewTier] : []),
+        `review ${worker.reviewStatus} R${worker.reviewRound}/${input.maxReviewRounds}`,
+        `rework ${worker.reworkRounds}`,
+      ]),
+    ];
+    lines.push(`- ${tag(worker)} ${facts.join(' · ')} → ${nextCoordinatorAction(worker, input)}`);
+    if (worker.uncertainties.length > 0) {
+      lines.push(`  unsure: ${oneLine(worker.uncertainties.slice(0, 3).join('; '), 200)}`);
+    }
+  }
+  if (open.length > MAX_WORKERS) lines.push(`- … ${open.length - MAX_WORKERS} more (team_status)`);
+  if (integrated.length > 0) {
+    const target = input.integrationBranch ?? integrated[0]!.integratedTargetBranch ?? 'the target branch';
+    lines.push(`Integrated into ${target}: ${integrated.map((w) => `@${w.role}`).join(', ')}`);
+  }
+  if (input.pendingProposals > 0) lines.push(`Pending dispatch proposals: ${input.pendingProposals}`);
+  const writers = visible.filter((w) => !w.isReview);
+  if (input.integrationBranch && writers.length > 0 && writers.every((w) => integrated.includes(w))) {
+    lines.push(`All Workers are on ${input.integrationBranch}: inspect_run_diff, give the four-section brief, then ask the person to confirm finalize_run_integration into main.`);
+  }
+  const text = lines.join('\n');
+  return text.length <= COORDINATOR_SITUATION_MAX_CHARS ? text : `${text.slice(0, COORDINATOR_SITUATION_MAX_CHARS - 1)}…`;
+}

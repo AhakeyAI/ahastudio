@@ -184,7 +184,15 @@ export interface OrchestrationReportArtifacts {
   recommendedNextStep?: string;
   reviewVerdict?: OrchestrationReviewVerdict;
   reviewFindings?: OrchestrationReviewFinding[];
+  /**
+   * What the author Worker was unsure of or could not verify. Only the Coordinator and a handoff
+   * successor see it; reviewers never do (the review firewall hides author reports).
+   */
+  uncertainties?: string[];
 }
+
+export const MAX_REPORT_UNCERTAINTIES = 8;
+export const MAX_REPORT_UNCERTAINTY_CHARS = 300;
 
 export const ORCHESTRATION_TASK_KINDS = [
   'architecture',
@@ -705,6 +713,11 @@ export interface OrchestrationWorkerHandoff {
   snapshotOid: string | null;
   /** The redacted, size-capped context the new agent started from. */
   context: string;
+  /** Model and effort before and after; a same-CLI handoff changes at least one. */
+  fromModel?: string | null;
+  fromEffort?: string | null;
+  toModel?: string | null;
+  toEffort?: string | null;
   reason: string | null;
   /** When the Coordinator was told an interrupted handoff needs a person. */
   announcedAt: string | null;

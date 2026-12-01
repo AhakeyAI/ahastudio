@@ -148,6 +148,9 @@ export function formatMessageBanner(
       if (parts.length > 0) {
         lines.push(`Artifacts: ${parts.join(' | ')}`);
       }
+      if (msg.artifacts.uncertainties?.length) {
+        lines.push('Uncertainties:', ...msg.artifacts.uncertainties.map((item) => `- ${item}`));
+      }
     }
     if (msg.type === 'question') {
       lines.push(`questionId: ${msg.id}`);

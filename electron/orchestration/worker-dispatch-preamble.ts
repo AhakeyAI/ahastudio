@@ -33,6 +33,8 @@ export interface BuildDispatchPreambleInput {
   /** Headless writable Codex Workers stay inside their worktree sandbox, so they leave edits uncommitted for integration. */
   leaveUncommitted?: boolean;
   role?: string | null;
+  /** Adversarial reviewers get their own protocol, not the author-side working rules. */
+  reviewer?: boolean;
 }
 
 export interface BuildDispatchPreambleResult {
@@ -173,6 +175,13 @@ function renderDispatchPreamble(
       `- When finished or blocked, call MCP tool \`report_done\` with outcome & brief summary.`,
       `- Board: mention only the member who must act next (e.g. hand off to the next sibling @role), and cite earlier posts by #seq instead of pasting them.`,
       `- Never write \`[done]\` in posts or summaries; \`report_done\` alone marks your task finished.`,
+      ...(input.reviewer ? [] : [
+        `- Before editing, spend ~30 seconds checking the task's assumptions against the code. If one is wrong or a clearly better approach exists, say so with \`ask_coordinator\` before you start.`,
+        `- For a medium or large change, first post a 3-line plan (files, approach, checks) with \`post_message\`, then keep working without waiting for approval.`,
+        `- Stay inside your own files. If you must change a sibling's file or a shared interface, post the contract change on the board first.`,
+        `- If the same error survives 2 attempts without progress, stop and call \`report_done\` with outcome "blocked": list what you ruled out and exactly where you are stuck, so the coordinator can hand the task to a stronger model or another agent.`,
+        `- In \`report_done\`, put anything you are unsure about or could not verify here (e.g. checks that could not run) in \`uncertainties\`.`,
+      ]),
       ...(input.leaveUncommitted
         ? [`- Do not run \`git commit\`; leave your changes uncommitted in the workspace and call \`report_done\` so the coordinator can integrate them.`]
         : []),

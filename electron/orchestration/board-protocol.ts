@@ -43,6 +43,7 @@ export interface BoardPostFormatInput {
     uncommittedCount?: number;
     changedFiles?: readonly string[];
     changedFileCount?: number;
+    uncertainties?: readonly string[];
   } | null;
 }
 
@@ -331,6 +332,9 @@ export function formatBoardPostForAgent(post: BoardPostFormatInput): string {
     }
     if (parts.length > 0) {
       lines.push(`Artifacts: ${parts.join(' | ')}`);
+    }
+    if (artifacts.uncertainties?.length) {
+      lines.push('Uncertainties:', ...artifacts.uncertainties.map((item) => `- ${item}`));
     }
   }
 

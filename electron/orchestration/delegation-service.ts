@@ -847,8 +847,15 @@ export class OrchestrationDelegationService {
       role: string;
       action: 'read' | 'approve' | 'deny' | 'release' | 'stop' | 'handoff';
       reason?: string;
-      /** For `handoff`: the Coding Agent that continues the task. */
+      /** For `handoff`: the Coding Agent that continues the task (default: the Worker's own). */
       agent?: string;
+      /** For `handoff`: model and reasoning effort of the agent that continues the task. */
+      model?: string;
+      effort?: string;
+      /** For `handoff`: pitfall lines for the new agent (ruled out, stuck point, open risks). */
+      notes?: string[];
+      /** For `handoff`: stop a running Worker first instead of refusing. */
+      stopIfActive?: boolean;
       force?: boolean;
       screen?: boolean;
     }
@@ -919,11 +926,18 @@ export class OrchestrationDelegationService {
         return { action: 'stop', ...res };
       }
       case 'handoff': {
-        if (!input.agent?.trim()) {
-          throw new OrchestrationError('invalid_argument', 'action="handoff" needs agent, the Coding Agent that continues the task.');
+        if (!input.agent?.trim() && !input.model?.trim() && !input.effort?.trim()) {
+          throw new OrchestrationError('invalid_argument',
+            'action="handoff" needs agent (another Coding Agent), or model/effort to continue on the same one with a stronger setup.');
         }
-        const res = await this.host.handoffWorker(dispatch, { toCli: input.agent, from: callerPaneId, instructions: input.reason });
-        return { action: 'handoff', handoffId: res.handoffId, dispatch: res.followUp?.dispatch ?? dispatch, previousDispatchId: dispatch.id };
+        const res = await this.host.handoffWorker(dispatch, {
+          from: callerPaneId, toCli: input.agent, model: input.model, effort: input.effort,
+          instructions: input.reason, notes: input.notes, stopIfActive: input.stopIfActive,
+        });
+        return {
+          action: 'handoff', handoffId: res.handoffId, dispatch: res.followUp?.dispatch ?? dispatch,
+          previousDispatchId: dispatch.id, stoppedFirst: res.stoppedFirst,
+        };
       }
     }
   }

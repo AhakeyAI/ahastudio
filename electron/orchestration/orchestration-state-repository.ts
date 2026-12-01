@@ -99,6 +99,7 @@ export function cloneMessageRecord(msg: OrchestrationMessageRecord): Orchestrati
           artifacts: {
             ...msg.artifacts,
             ...(msg.artifacts.changedFiles ? { changedFiles: [...msg.artifacts.changedFiles] } : {}),
+            ...(msg.artifacts.uncertainties ? { uncertainties: [...msg.artifacts.uncertainties] } : {}),
           },
         }
       : {}),

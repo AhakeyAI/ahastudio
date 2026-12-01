@@ -166,6 +166,25 @@ interface NextWavePlacement {
   repoRootPath: string | null;
 }
 
+/** `manage_worker action="handoff"`: another Coding Agent, or the same one with another model or effort. */
+export interface WorkerHandoffInput {
+  from: string;
+  /** Omitted: the Worker's own Coding Agent, which then needs a different `model` or `effort`. */
+  toCli?: string;
+  model?: string;
+  effort?: string;
+  instructions?: string;
+  /** Up to five lines of what was ruled out, where it is stuck, and what is still risky. */
+  notes?: readonly string[];
+  /** Stop a running Worker first instead of refusing the handoff. */
+  stopIfActive?: boolean;
+}
+
+function formatModelEffort(model: string | null, effort: string | null, prefix: string): string {
+  const parts = [model ? `model ${model}` : '', effort ? `effort ${effort}` : ''].filter(Boolean);
+  return parts.length ? `${prefix}${parts.join(', ')}` : '';
+}
+
 /** Worker start, follow-up, stop, release and abandon, plus the headless Worker session bridge. */
 export class OrchestrationWorkerLifecycleService {
   constructor(private readonly host: OrchestrationWorkerLifecycleHost) {}
@@ -1437,6 +1456,7 @@ export class OrchestrationWorkerLifecycleService {
       headless: ctx.executionMode === 'codex-app-server',
       leaveUncommitted: ctx.executionMode === 'codex-app-server' && workerPolicy !== 'read-only',
       role: preambleRole,
+      reviewer: Boolean(ctx.reviewOfDispatchId || ctx.reviewOfRunId),
     });
 
     let preamble = makePreamble();
@@ -2135,8 +2155,10 @@ export class OrchestrationWorkerLifecycleService {
       baseCwd: repoRoot, taskId: settled.taskId, name: slug, worktree: true, branch, baseBranch: baseCommit,
     });
     const controls = this.headlessControls(settled);
-    const context = this.buildHandoffContext(settled, driver, driver,
-      `Your previous worktree is gone. You continue in ${placement.cwd}, a fresh worktree on ${marker.targetBranch}; your earlier changes are already integrated there.`);
+    const context = this.buildHandoffContext(settled, driver, driver, {
+      instructions: `Your previous worktree is gone. You continue in ${placement.cwd}, a fresh worktree on ${marker.targetBranch}; your earlier changes are already integrated there.`,
+      model: settled.model ?? null, effort: settled.effort ?? null,
+    });
     let opened: { session: AgentSessionDriver; workerId: string; sessionId: string };
     try {
       opened = await this.openReplacementWorker(settled, driver, placement.cwd, controls, undefined, settled.model ?? null);
@@ -2199,38 +2221,61 @@ export class OrchestrationWorkerLifecycleService {
   }
 
   /**
-   * Hands a stopped or settled headless Worker's task to another Coding Agent in the same worktree,
-   * keeping its uncommitted changes. The new agent starts from a portable, redacted context and
-   * joins the task's author set, so reviews avoid every agent that wrote it.
+   * Hands a stopped or settled headless Worker's task to another Coding Agent, or to the same one
+   * with a different model or effort, in the same worktree, keeping its uncommitted changes. The new
+   * agent starts from a portable, redacted context and joins the task's author set, so reviews avoid
+   * every agent that wrote it.
    */
   async handoffWorker(
     source: OrchestrationDispatchRecord,
-    input: { toCli: string; from: string; instructions?: string },
-  ): Promise<OrchestrationSendResult & { handoffId: string }> {
+    input: WorkerHandoffInput,
+  ): Promise<OrchestrationSendResult & { handoffId: string; stoppedFirst: boolean }> {
     return this.mutateWorkerResources(source, () => this.startHandoff(source, input));
   }
 
   private async startHandoff(
     source: OrchestrationDispatchRecord,
-    input: { toCli: string; from: string; instructions?: string },
-  ): Promise<OrchestrationSendResult & { handoffId: string }> {
+    input: WorkerHandoffInput,
+  ): Promise<OrchestrationSendResult & { handoffId: string; stoppedFirst: boolean }> {
     const reject = (message: string, data?: Record<string, unknown>): never => {
       throw new OrchestrationError('operation_rejected', message, data);
     };
     if (source.executionMode !== 'codex-app-server') reject('Only headless Workers can be handed to another Coding Agent.');
     if (source.releasedAt) reject(`Worker dispatch ${source.id} has been released.`);
     if (source.reviewOfDispatchId || source.reviewOfRunId) reject('Adversarial reviewers are one-shot and cannot be handed off.');
-    if (ACTIVE_DISPATCH_STATUSES.has(source.status)) {
-      reject('Stop the Worker (manage_worker action="stop") before handing its task to another Coding Agent.');
+    const active = ACTIVE_DISPATCH_STATUSES.has(source.status);
+    if (active && !input.stopIfActive) {
+      reject('Stop the Worker (manage_worker action="stop") before handing its task to another Coding Agent, or pass stopIfActive=true.');
+    }
+    if (active && (source.stage === 'needs_reconciliation' || source.codexDeliveryFailure === 'unknown_acceptance')) {
+      // The last turn may or may not have run; a person checks it before anyone continues the task.
+      reject('This Worker\'s last turn has an unknown result. A person must reconcile it before another agent continues the task.',
+        { code: 'needs_reconciliation' });
     }
     const fromCli = headlessWorkerDriver(source.assigneeHandle);
-    const toCli = normalizeWorkerCliId(input.toCli);
     if (!fromCli) reject('The Worker\'s Coding Agent is unknown.');
-    if (toCli === fromCli) reject(`The Worker already runs on ${HEADLESS_DRIVER_LABELS[fromCli!]}; send it a follow-up instead.`);
+    const toCli = input.toCli?.trim() ? normalizeWorkerCliId(input.toCli) : fromCli!;
+    const sameCli = toCli === fromCli;
+    const requestedModel = input.model?.trim() || undefined;
+    const requestedEffort = input.effort?.trim().toLowerCase() || undefined;
+    // The same agent keeps whatever is not changed; another agent starts from its own defaults.
+    const model = requestedModel ?? (sameCli ? source.model ?? null : null);
+    const effort = requestedEffort ?? (sameCli ? source.effort ?? null : null);
+    if (sameCli && model === (source.model ?? null) && effort === (source.effort ?? null)) {
+      reject(`The Worker already runs on ${HEADLESS_DRIVER_LABELS[fromCli!]} with this model and effort; pass a different model or effort, or send it a follow-up instead.`);
+    }
     const controls = this.headlessControls(source);
     const unsupported = headlessWorkerSupportError(toCli, controls.policy);
     if (unsupported) reject(unsupported.message, { code: unsupported.code, toCli, policy: controls.policy });
     const target = toCli as HeadlessWorkerDriver;
+    const capabilities = driverCapabilities(target);
+    if (requestedModel && !capabilities.models) {
+      reject(`${HEADLESS_DRIVER_LABELS[target]} Workers cannot switch models from AhaStation.`, { code: 'model_unsupported', toCli: target });
+    }
+    if (effort && !capabilities.efforts) {
+      reject(`${HEADLESS_DRIVER_LABELS[target]} Workers have no reasoning effort setting.`, { code: 'effort_unsupported', toCli: target });
+    }
+    resolveWorkerLaunchConfig({ cliId: target, model, effort });
     const run = this.host.store.requireRun(source.runId);
     const sessionRun = AGENT_SESSION_ID.test(run.coordinatorPaneId ?? '') || this.host.isActiveSessionCoordinator(input.from);
     const available = target === 'codex'
@@ -2241,33 +2286,38 @@ export class OrchestrationWorkerLifecycleService {
     if (!cwd || !existsSync(cwd)) reject('The Worker\'s working directory no longer exists.');
     this.host.store.assertDispatchCapacity();
 
+    if (active) {
+      await this.stopWorker(source, { dispatchId: source.id, reason: `Stopped to hand off to ${HEADLESS_DRIVER_LABELS[target]}` }, new Set());
+      source = this.host.store.getDispatchContext(source.id) ?? source;
+    }
     const snapshotOid = await this.waitForWriteQuiescence(source, cwd!);
     const targetWorkerId = `${target}-worker-${randomUUID()}`;
-    const context = this.buildHandoffContext(source, fromCli!, target, input.instructions);
+    const context = this.buildHandoffContext(source, fromCli!, target, { ...input, model, effort });
     const handoff = this.host.store.createWorkerHandoff({
       runId: source.runId, sourceDispatchId: source.id, sourceWorkerId: source.assigneeHandle,
       fromCli: fromCli!, toCli: target, cwd: cwd!, targetWorkerId, snapshotOid, context,
+      fromModel: source.model ?? null, fromEffort: source.effort ?? null, toModel: model, toEffort: effort,
     });
     let session: AgentSessionDriver | undefined;
     try {
       // The handoff record and the claim are durable before the new agent exists, so a crash leaves
       // a record a person can act on.
-      const opened = await this.openReplacementWorker(source, target, cwd!, controls, targetWorkerId);
+      const opened = await this.openReplacementWorker(source, target, cwd!, controls, targetWorkerId, model);
       session = opened.session;
       this.host.store.updateWorkerHandoff(handoff.id, { status: 'active', providerSessionId: opened.sessionId });
       await this.host.store.flushDurable();
       const result = await this.startFollowUp(source, {
         from: input.from, to: `dispatch:${source.id}`, type: 'status',
-        subject: `Continue this task on ${HEADLESS_DRIVER_LABELS[target]}`,
+        subject: `Continue this task on ${HEADLESS_DRIVER_LABELS[target]}${formatModelEffort(model, effort, ' with ')}`,
         body: input.instructions?.trim() || undefined,
-      }, { session, workerId: targetWorkerId, cliId: target, cwd: cwd!, context }, undefined, {
+      }, { session, workerId: targetWorkerId, cliId: target, cwd: cwd!, context, model, effort }, undefined, {
         onDispatchCreated: (dispatchId) => {
           this.host.store.updateWorkerHandoff(handoff.id, { targetDispatchId: dispatchId });
         },
       });
       this.host.store.updateWorkerHandoff(handoff.id, { status: 'completed', targetDispatchId: result.followUp?.dispatch.id ?? null });
       this.host.emitChanged('worker:handed-off', source.runId);
-      return { ...result, handoffId: handoff.id };
+      return { ...result, handoffId: handoff.id, stoppedFirst: active };
     } catch (error) {
       const unknownAcceptance = error instanceof OrchestrationError && error.data?.acceptance === 'unknown_acceptance';
       this.host.store.updateWorkerHandoff(handoff.id, {
@@ -2318,22 +2368,42 @@ export class OrchestrationWorkerLifecycleService {
     return first.snapshotOid;
   }
 
-  /** What the new agent needs to continue: the task, what the previous agent reported, and its last output. */
+  /**
+   * What the new agent needs to continue: the task, what the previous agent reported, its last
+   * output, and up to five pitfall lines so it does not walk into the same dead ends.
+   */
   private buildHandoffContext(
-    source: OrchestrationDispatchRecord, fromCli: HeadlessWorkerDriver, toCli: HeadlessWorkerDriver, instructions?: string,
+    source: OrchestrationDispatchRecord, fromCli: HeadlessWorkerDriver, toCli: HeadlessWorkerDriver,
+    input: { instructions?: string; notes?: readonly string[]; model: string | null; effort: string | null },
   ): string {
-    const lineage = [source.id, ...this.host.store.listDispatchAncestorIds(source.id)];
-    const reports = lineage
-      .flatMap((id) => this.host.store.listMessages({ runId: source.runId, fromHandle: `dispatch:${id}`, limit: 20 }))
+    const lineage = this.host.store.listDispatchAncestorIds(source.id);
+    // A headless Worker reports under its own id, so its latest report is looked up by dispatch.
+    const lastReport = lineage.map((id) => this.host.store.findLatestWorkerDoneMessage(id)).find(Boolean);
+    const messages = [...new Map([
+      ...lineage.flatMap((id) => this.host.store.listMessages({ runId: source.runId, fromHandle: `dispatch:${id}`, limit: 20 })),
+      ...(lastReport ? [lastReport] : []),
+    ].map((message) => [message.id, message])).values()]
       .filter((message) => message.type === 'worker_done' || message.type === 'status' || message.type === 'escalation')
       .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
-      .slice(-4)
+      .slice(-4);
+    const reports = messages
       .map((message) => `- ${message.subject}${message.body?.trim() ? `\n  ${message.body.trim().slice(0, 1_200).replace(/\n/g, '\n  ')}` : ''}`);
     const lastText = source.codexTurn?.finalText?.trim().slice(-2_000);
+    const lastFailure = source.failureSummary?.trim() || source.lastFailureReason?.trim();
+    const pitfalls = [
+      ...(input.notes ?? []),
+      ...(lastReport?.artifacts?.uncertainties ?? []).map((item) => `Unsure: ${item}`),
+      ...(lastFailure ? [`Last failure: ${lastFailure}`] : []),
+    ].map((line) => line.replace(/\s+/g, ' ').trim().slice(0, 240)).filter(Boolean).slice(0, 5);
     const text = [
-      `You are taking over this task from ${HEADLESS_DRIVER_LABELS[fromCli]}; you now run on ${HEADLESS_DRIVER_LABELS[toCli]}.`,
+      fromCli === toCli && input.model === (source.model ?? null) && input.effort === (source.effort ?? null)
+        ? `You are continuing this task on ${HEADLESS_DRIVER_LABELS[toCli]}.`
+        : fromCli === toCli
+        ? `You are continuing this task on ${HEADLESS_DRIVER_LABELS[toCli]}${formatModelEffort(input.model, input.effort, ' with ')}; the previous attempt ran${formatModelEffort(source.model ?? null, source.effort ?? null, ' with ') || ' with the default model and effort'}.`
+        : `You are taking over this task from ${HEADLESS_DRIVER_LABELS[fromCli]}; you now run on ${HEADLESS_DRIVER_LABELS[toCli]}${formatModelEffort(input.model, input.effort, ' with ')}.`,
       'The worktree still holds the previous agent\'s uncommitted changes. Inspect them (git status, git diff) before editing, and keep the work that is correct.',
-      ...(instructions?.trim() ? ['', '### Handoff Instructions', instructions.trim()] : []),
+      ...(input.instructions?.trim() ? ['', '### Handoff Instructions', input.instructions.trim()] : []),
+      ...(pitfalls.length ? ['', '### Pitfall Notes (ruled out, stuck points, open risks; do not repeat these dead ends)', ...pitfalls.map((line) => `- ${line}`)] : []),
       ...(reports.length ? ['', '### What the previous agent reported', ...reports] : []),
       ...(lastText ? ['', '### The previous agent\'s last output', lastText] : []),
     ].join('\n');
