@@ -942,13 +942,14 @@ export class OrchestrationService {
   }
 
   /**
-   * Applies session-tier approval to process actions and integration checks. An actual
+   * Applies session-tier approval to process actions and read-only integration checks. An actual
    * main-workspace publication instead gets one human confirmation bound to its Git evidence.
    */
   async gateSessionCoordinatorAction(id: string, action: string, payload: Record<string, unknown>, signal: AbortSignal): Promise<void> {
     const state = this.sessionCoordinator(id);
     if (!state) return;
     if (action === 'role-manage' && payload.action === 'read') return;
+    if (state.policy !== 'read-only' && (action === 'worker-integrate' || action === 'run-finalize') && payload.mode === 'check') return;
     if (state.policy !== 'read-only' && this.effectiveConfirmMode(id) === 'auto' &&
         (action === 'role-manage' || action === 'worker-integrate')) return;
     const decision = sessionGateDecision(action, state.policy ?? 'workspace-write');

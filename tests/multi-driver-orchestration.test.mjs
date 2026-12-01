@@ -883,7 +883,9 @@ test('service gate: non-Codex session Coordinators follow the Codex approval tie
   const app = await serviceSetup(t, { confirmMode: 'chat-and-guard' });
   const sessionCwd = mkdtempSync(join(app.dir, 'session-'));
   const gated = { 'role-manage': 'manage_worker', 'worker-integrate': 'integrate_worker', 'run-finalize': 'finalize_run_integration' };
-  const payload = { dispatchId: 'missing-dispatch', runId: 'missing-run', role: 'nobody', action: 'release', mode: 'check' };
+  const checkPayload = { dispatchId: 'missing-dispatch', runId: 'missing-run', role: 'nobody', action: 'release', mode: 'check' };
+  const writePayload = { dispatchId: 'missing-dispatch', runId: 'missing-run', role: 'nobody', action: 'release', targetBranch: 'integration' };
+  const signal = new AbortController().signal;
 
   for (const provider of ['claude', 'antigravity', 'grok']) {
     for (const policy of ['workspace-write', 'read-only']) {
@@ -891,7 +893,12 @@ test('service gate: non-Codex session Coordinators follow the Codex approval tie
       for (const [action, tool] of Object.entries(gated)) {
         app.approvals.length = 0;
         app.approve = false;
-        const declined = await app.call(SESSION_A, action, payload);
+        const gateCall = () => action === 'role-manage' || policy === 'read-only'
+          ? app.call(SESSION_A, action, checkPayload)
+          : app.service.gateSessionCoordinatorAction(SESSION_A, action, writePayload, signal)
+              .then(() => ({ code: null, error: '' }))
+              .catch((err) => ({ code: err.code, error: err.message }));
+        const declined = await gateCall();
         assert.equal(declined.code, 'operation_rejected', `${provider} ${policy} ${action}`);
         assert.match(declined.error, new RegExp(`declined ${tool}`));
         assert.equal(app.approvals.length, 1);
@@ -899,19 +906,31 @@ test('service gate: non-Codex session Coordinators follow the Codex approval tie
         assert.equal(app.approvals[0].id, SESSION_A);
 
         app.approve = true;
-        const approved = await app.call(SESSION_A, action, payload);
+        const approved = await gateCall();
         assert.equal(app.approvals.length, 2, 'asked again: one approval covers one call');
         assert.doesNotMatch(approved.error ?? '', /declined|full-auto cannot ask/, `${action} passed the gate`);
+      }
+      if (policy === 'workspace-write') {
+        app.approvals.length = 0;
+        app.approve = false;
+        for (const action of ['worker-integrate', 'run-finalize']) {
+          const checked = await app.call(SESSION_A, action, checkPayload);
+          assert.doesNotMatch(checked.error ?? '', /declined|full-auto cannot ask/, `${provider} workspace-write ${action} mode=check passes without approval`);
+        }
+        assert.equal(app.approvals.length, 0);
       }
     }
 
     app.sessions.set(SESSION_A, { cwd: sessionCwd, provider, active: true, policy: 'full-auto' });
     app.approvals.length = 0;
-    assert.doesNotMatch((await app.call(SESSION_A, 'role-manage', payload)).error ?? '', /declined|full-auto cannot ask/);
+    assert.doesNotMatch((await app.call(SESSION_A, 'role-manage', checkPayload)).error ?? '', /declined|full-auto cannot ask/);
     for (const action of ['worker-integrate', 'run-finalize']) {
-      const denied = await app.call(SESSION_A, action, payload);
-      assert.equal(denied.code, 'operation_rejected');
-      assert.match(denied.error, /full-auto cannot ask/);
+      const checked = await app.call(SESSION_A, action, checkPayload);
+      assert.doesNotMatch(checked.error ?? '', /declined|full-auto cannot ask/, `${provider} full-auto ${action} mode=check is not denied`);
+      await assert.rejects(
+        app.service.gateSessionCoordinatorAction(SESSION_A, action, writePayload, signal),
+        /full-auto cannot ask/,
+      );
     }
     assert.equal(app.approvals.length, 0, 'full-auto never prompts');
   }
@@ -920,8 +939,13 @@ test('service gate: non-Codex session Coordinators follow the Codex approval tie
   app.sessions.set(SESSION_A, { cwd: sessionCwd, provider: 'codex', active: true, policy: 'workspace-write' });
   app.approvals.length = 0;
   app.approve = false;
-  assert.match((await app.call(SESSION_A, 'worker-integrate', payload)).error ?? '', /declined/);
+  await assert.rejects(
+    app.service.gateSessionCoordinatorAction(SESSION_A, 'worker-integrate', writePayload, signal),
+    /declined/,
+  );
   assert.equal(app.approvals.length, 1);
+  assert.doesNotMatch((await app.call(SESSION_A, 'run-finalize', checkPayload)).error ?? '', /declined|full-auto cannot ask/);
+  assert.equal(app.approvals.length, 1, 'Codex workspace-write mode=check does not prompt');
 });
 
 test('headless Grok Worker: own credentials, no pane, provider session id, workspace-write under a full-auto Coordinator, and a pending-confirmation turn with a redacted diff', async (t) => {
@@ -1185,12 +1209,12 @@ test('headless Worker approvals record real provider/toolName, follow-up errors 
   try {
     mcpIn.write(JSON.stringify({
       jsonrpc: '2.0', id: 77, method: 'tools/call',
-      params: { name: 'integrate_worker', arguments: { role: 'fixer', mode: 'check' } },
+      params: { name: 'manage_worker', arguments: { role: 'fixer', action: 'release' } },
     }) + '\n');
 
     const pending = await until(() => manager.getTimeline(coord.id).turns.at(-1).items
       .find((item) => item.kind === 'approval' && item.status === 'pending'));
-    assert.equal(pending.tool, 'integrate_worker');
+    assert.equal(pending.tool, 'manage_worker');
 
     // Simulate MCP client timing out tools/call and sending notifications/cancelled while the turn continues.
     mcpIn.write(JSON.stringify({
@@ -1465,11 +1489,19 @@ for (const [provider, policy] of [['codex', 'full-auto'], ['claude', 'workspace-
       await until(() => app.store.getDispatchContext(worker.id).status === 'completed');
       writeFileSync(join(worker.worktreePath, role + '.md'), 'Reviewed documentation\n');
       if (!isolated) confirmMode = 'chat-and-guard';
+      const precheck = await app.call(SESSION_A, 'worker-integrate', { worker: role, mode: 'check' });
+      assert.equal(precheck.ok, true, precheck.error);
+      assert.equal(app.publications.length, isolated ? 1 : 0);
+      assert.deepEqual(app.approvals, []);
       const staged = await app.call(SESSION_A, 'worker-integrate', { worker: role, releaseAfter: false });
       assert.equal(staged.ok, true, staged.error);
       assert.equal(staged.result.usedRunIntegrationBranch, isolated);
       if (isolated) {
         assert.equal(app.publications.length, 1);
+        const finalizeCheck = await app.call(SESSION_A, 'run-finalize', { runId: worker.runId, mode: 'check' });
+        assert.equal(finalizeCheck.ok, true, finalizeCheck.error);
+        assert.equal(app.publications.length, 1);
+        assert.deepEqual(app.approvals, []);
         const final = await app.call(SESSION_A, 'run-finalize', { runId: worker.runId });
         assert.equal(final.ok, true, final.error);
       }
