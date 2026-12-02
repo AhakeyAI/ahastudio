@@ -283,7 +283,9 @@ test('controls tables: driver tiers and network, sub-Worker Aha tools, and the r
   const caps = await loadRenderer('../src/lib/session-capabilities.ts', 'session-capabilities.mjs');
   for (const driver of HEADLESS_WORKER_DRIVERS) {
     assert.deepEqual(caps.headlessWorkerControls(driver), {
-      policies: AGENT_DRIVER_CAPABILITIES[driver].policies, network: AGENT_DRIVER_CAPABILITIES[driver].network,
+      policies: AGENT_DRIVER_CAPABILITIES[driver].policies,
+      network: AGENT_DRIVER_CAPABILITIES[driver].network,
+      supportsSteer: AGENT_DRIVER_CAPABILITIES[driver].supportsSteer,
     }, `renderer mirror for ${driver}`);
   }
   for (const driver of ['opencode', 'pi', null, 'unknown']) assert.equal(caps.headlessWorkerControls(driver), null, String(driver));

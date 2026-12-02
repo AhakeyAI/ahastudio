@@ -71,7 +71,7 @@ export const AGENT_DRIVER_CAPABILITIES: Readonly<Record<AgentDriverId, AgentDriv
     policies: ['workspace-write', 'read-only', 'full-auto'], policyNeedsRelaunch: false, network: true, models: true,
     efforts: true, images: true, compact: true, goal: true, feedback: true, usageLimits: true, skills: true,
     plugins: true, history: true, orchestration: true, rename: true, resume: true, terminalResume: true,
-    nativeThreadIds: 'strong', resumeAcrossCwd: true, acceptsDeveloperContext: true, supportsSteer: false,
+    nativeThreadIds: 'strong', resumeAcrossCwd: true, acceptsDeveloperContext: true, supportsSteer: true,
     hookApprovalDialect: 'combined',
   },
   // Claude Code runs over bidirectional stream-json stdio with live permission modes and can_use_tool prompts.
@@ -79,7 +79,7 @@ export const AGENT_DRIVER_CAPABILITIES: Readonly<Record<AgentDriverId, AgentDriv
   claude: {
     ...NONE, policies: ['workspace-write', 'read-only', 'full-auto'], models: true, efforts: true, images: true,
     compact: true, orchestration: true, rename: true, resume: true, terminalResume: true,
-    acceptsDeveloperContext: true, hookApprovalDialect: 'hook-specific',
+    acceptsDeveloperContext: true, supportsSteer: true, hookApprovalDialect: 'hook-specific',
   },
   // ACP agents ask through session/request_permission; AhaStation answers by policy or asks the person.
   // Orchestration: Antigravity starts ACP `mcpServers` under `aha_orchestration` (a global terminal
@@ -107,7 +107,7 @@ export const AGENT_DRIVER_CAPABILITIES: Readonly<Record<AgentDriverId, AgentDriv
   // No orchestration: its RPC mode has no per-process MCP configuration.
   pi: {
     ...NONE, policies: ['full-auto', 'read-only'], policyNeedsRelaunch: true, models: true, efforts: true,
-    images: true, compact: true, rename: true, resume: true, terminalResume: true, nativeThreadIds: 'weak',
+    images: true, compact: true, rename: true, resume: true, terminalResume: true, nativeThreadIds: 'weak', supportsSteer: true,
   },
 };
 

@@ -5,6 +5,7 @@ import type {
 
 /** Codex's own set, assumed for sessions a main process reported without capabilities. */
 export const CODEX_CAPABILITIES: AgentDriverCapabilities = {
+  supportsSteer: true,
   policies: ['workspace-write', 'read-only', 'full-auto'], policyNeedsRelaunch: false, network: true, models: true,
   efforts: true, images: true, compact: true, goal: true, feedback: true, usageLimits: true, skills: true,
   plugins: true, history: true, orchestration: true, rename: true, resume: true, terminalResume: true,
@@ -25,18 +26,19 @@ export function sessionCapabilities(info: Pick<AgentSessionInfo, 'capabilities'>
   return info?.capabilities ?? CODEX_CAPABILITIES;
 }
 
-/** What a headless Worker of each driver can switch: its permission tiers and per-turn network access. */
+/** What a headless Worker of each driver can switch: its permission tiers, per-turn network access, and live steer support. */
 export interface HeadlessWorkerControlCapabilities {
   policies: readonly AgentSessionPolicy[];
   network: boolean;
+  supportsSteer: boolean;
 }
 
 // Mirrors the main process's driver capabilities for HEADLESS_WORKER_DRIVERS; a test keeps them equal.
 const HEADLESS_WORKER_CONTROLS: Partial<Record<AgentDriverId, HeadlessWorkerControlCapabilities>> = {
-  codex: { policies: ['workspace-write', 'read-only', 'full-auto'], network: true },
-  claude: { policies: ['workspace-write', 'read-only', 'full-auto'], network: false },
-  antigravity: { policies: ['workspace-write', 'full-auto'], network: false },
-  grok: { policies: ['workspace-write', 'full-auto'], network: false },
+  codex: { policies: ['workspace-write', 'read-only', 'full-auto'], network: true, supportsSteer: true },
+  claude: { policies: ['workspace-write', 'read-only', 'full-auto'], network: false, supportsSteer: true },
+  antigravity: { policies: ['workspace-write', 'full-auto'], network: false, supportsSteer: false },
+  grok: { policies: ['workspace-write', 'full-auto'], network: false, supportsSteer: false },
 };
 
 /** A driver's headless Worker controls, or null when its Workers run in a terminal. */

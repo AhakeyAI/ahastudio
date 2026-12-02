@@ -288,6 +288,8 @@ export function registerAgentSessionsIpc(
     writeFileSync(path, bytes);
     return { attachment: { type: 'file', path, name } };
   });
+  secure('steer', z.object({ id, expectedTurnId: z.string().min(1).max(200), text: z.string().trim().min(1).max(512_000) }).strict(),
+    (input) => manager.steer(input.id, input.expectedTurnId, input.text));
   secure('interrupt', targetSchema, async (input) => ({ interrupted: await manager.interrupt(input.id) }));
   secure('respond', respondSchema, (input) => {
     if (!manager.respond(input.id, input.requestId, input.allow, input.reason)) throw new Error('这个授权请求已经结束');
