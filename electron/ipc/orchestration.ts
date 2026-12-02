@@ -840,6 +840,12 @@ export function registerOrchestrationIpc(ctx: IpcContext): { dispose: () => void
     handler: (payload) => act(() => ({ timeline: requireService().getWorkerTimeline(payload) }), { readOnlySafe: true, drain: false }),
   });
 
+  handleSecure('orchestration:worker-steer', {
+    schema: z.object({ dispatchId: nonEmptyId, expectedTurnId: nonEmptyId, text: z.string().trim().min(1).max(512_000) }).strict(),
+    authorize, authorizeError,
+    handler: (payload) => act(() => requireService().workerSteer(payload), { drain: false }),
+  });
+
   handleSecure('orchestration:worker-interrupt', {
     schema: workerTargetSchema,
     authorize,

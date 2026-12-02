@@ -3,6 +3,7 @@
 // - src/main/pi/rpc/rpc-protocol.ts, rpc-messages.ts, rpc-turns.ts, rpc-extension-dialogs.ts
 // - src/main/pi/rpc/launch/rpc-launch.ts, src/main/pi/rpc/rpc-compaction.ts
 import { readFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { basename, extname } from 'node:path';
 import type {
   AgentOutputSlice, AgentQuestion, AgentRuntimeResponse, AgentSessionDriver, AgentSessionEvents, AgentSessionPolicy,
@@ -55,6 +56,7 @@ interface PiTurn {
   failure: string | null;
   stopped: boolean;
   command: 'compact' | null;
+  steer?: { text: string; observed: (accepted: boolean) => void };
   idle: Promise<void>;
   finish: () => void;
 }
@@ -75,7 +77,6 @@ export class PiSessionDriver implements AgentSessionDriver {
   private thinking: string | null = null;
   private available: CodexModelOption[] = [];
   private active: PiTurn | null = null;
-  private turns = 0;
   private output = '';
   private offset = 0;
   private outputTurnKey: string | null = null;
@@ -186,6 +187,46 @@ export class PiSessionDriver implements AgentSessionDriver {
     return { status: 'accepted' };
   }
 
+  async steer(expectedTurnId: string, message: string): Promise<{ turnId: string }> {
+    const turn = this.active;
+    if (!message.trim() || !turn || turn.turnId !== expectedTurnId || turn.command || turn.stopped || !this.alive) {
+      throw new Error('Pi 当前轮次无法接收引导，指令未发送');
+    }
+    // Pi's steer RPC queues even when idle. Check again after the state round trip; never send
+    // prompt(streamingBehavior=steer), which can start a new run instead.
+    const state = object(await this.rpc.request('get_state', {}));
+    if (this.active !== turn || !this.alive || turn.stopped || turn.steer || state.isStreaming !== true) {
+      throw new Error('Pi 当前不接受新的引导，指令未发送');
+    }
+    let observed!: (accepted: boolean) => void;
+    const receipt = new Promise<boolean>(resolve => { observed = resolve; });
+    const pending = { text: message, observed };
+    turn.steer = pending;
+    let reply: Obj;
+    try {
+      reply = object(await this.rpc.request('steer', { message }));
+    } catch (error) {
+      if (error instanceof JsonlRpcError || error instanceof JsonlRpcWriteError) {
+        if (turn.steer === pending) delete turn.steer;
+        throw new Error(`Pi 未接受引导：${describe(error)}`);
+      }
+      throw new Error('无法确认 Pi 是否收到引导，未自动重发');
+    }
+    if (reply.disposition === 'handled') {
+      if (turn.steer === pending) delete turn.steer;
+      throw new Error('Pi 扩展已处理指令，未作为模型引导送达');
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      if (await Promise.race([receipt, new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false), 60_000); })])) {
+        return { turnId: expectedTurnId };
+      }
+      throw new Error('无法确认 Pi 已在本轮读取引导，未自动重发');
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   async interrupt(): Promise<boolean> {
     const turn = this.active;
     if (!this.alive || !turn) return false;
@@ -238,6 +279,7 @@ export class PiSessionDriver implements AgentSessionDriver {
   close(interrupt = false): Promise<void> {
     if (this.stopPromise) return this.stopPromise;
     this.stopping = true;
+    this.active?.steer?.observed(false);
     this.stopPromise = (async () => {
       if (interrupt && this.active && !this.disconnected) {
         this.active.stopped = true;
@@ -308,7 +350,7 @@ export class PiSessionDriver implements AgentSessionDriver {
     let finish!: () => void;
     const idle = new Promise<void>((resolve) => { finish = resolve; });
     const turn: PiTurn = {
-      turnKey, turnId: `run-${++this.turns}`, ordinal: 0, streamed: new Set(), messages: new Map(), lastMessage: null,
+      turnKey, turnId: randomUUID(), ordinal: 0, streamed: new Set(), messages: new Map(), lastMessage: null,
       usage: {}, failure: null, stopped: false, command, idle, finish,
     };
     this.active = turn;
@@ -326,6 +368,7 @@ export class PiSessionDriver implements AgentSessionDriver {
   }
 
   private dropTurn(turn: PiTurn): void {
+    turn.steer?.observed(false);
     if (this.active === turn) this.active = null;
     turn.finish();
   }
@@ -339,9 +382,22 @@ export class PiSessionDriver implements AgentSessionDriver {
     const turn = this.active;
     if (!turn) return;
     switch (record.type) {
-      case 'message_start':
-        if (object(record.message).role === 'assistant') turn.ordinal++;
+      case 'message_start': {
+        const message = object(record.message);
+        if (message.role === 'assistant') turn.ordinal++;
+        if (message.role === 'user' && turn.steer) {
+          const body = typeof message.content === 'string' ? message.content
+            : array(message.content).map(object).filter(part => part.type === 'text').map(part => part.text).join('');
+          if (body === turn.steer.text) {
+            this.timeline(turn, { type: 'item', item: {
+              id: `steer-${randomUUID()}`, kind: 'message', role: 'user', status: 'completed', text: body,
+            } });
+            turn.steer.observed(true);
+            delete turn.steer;
+          }
+        }
         return;
+      }
       case 'message_update':
         this.messageUpdate(turn, object(record.assistantMessageEvent));
         return;
@@ -464,7 +520,10 @@ export class PiSessionDriver implements AgentSessionDriver {
 
   private finish(turn: PiTurn): void {
     if (this.active !== turn) return;
-    this.active = null;
+    // A late/outstanding native steer has no provider turn-id fence. Retire this process
+    // before another prompt can consume its in-memory queue; its session file is resumable.
+    const unconfirmed = turn.steer;
+    if (!unconfirmed) this.active = null;
     turn.finish();
     const stopReason = turn.stopped ? 'interrupted' : turn.failure ? 'failed' : 'completed';
     this.events.onTurnCompleted(turn.turnKey, {
@@ -473,6 +532,10 @@ export class PiSessionDriver implements AgentSessionDriver {
       diff: null, usage: Object.keys(turn.usage).length ? { ...turn.usage } : null,
       error: stopReason === 'failed' ? turn.failure : null,
     });
+    if (unconfirmed) {
+      unconfirmed.observed(false);
+      this.transportLost('Pi 本轮结束时仍有未确认引导；已隔离旧进程，可以继续原会话');
+    }
   }
 
   /** Extension dialogs are the person's to answer in every policy; notices only inform. */

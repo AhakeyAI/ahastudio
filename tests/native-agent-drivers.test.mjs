@@ -466,6 +466,61 @@ async function runPi(file, onRequest, policy = 'full-auto') {
   return { child, agent, rec, pi, sessionFile };
 }
 
+test('Pi confirms consumption rather than an RPC queue receipt and fences undelivered native input', async t => {
+  const child = fakeChild(), rec = recorder();
+  const driver = new PiSessionDriver(child, rec.events, { policy: 'read-only' });
+  t.after(() => driver.close());
+  let disposition = 'handled', streaming = false;
+  const io = wire(child, m => {
+    const data = m.type === 'get_state' ? { sessionFile: 'f.jsonl', isStreaming: streaming }
+      : m.type === 'steer' ? { disposition } : {};
+    io.send({ id: m.id, type: 'response', command: m.type, success: true, data });
+  });
+  await driver.open({ cwd: tmpdir(), model: null, policy: 'read-only' });
+  await driver.startTurn({ turnKey: 'k', prompt: 'original' });
+  const target = rec.timeline.find(e => e.type === 'turn_started').turnId;
+  await assert.rejects(driver.steer(target, 'idle'));
+  streaming = true;
+  await assert.rejects(driver.steer('stale', 'wrong'));
+  assert.equal(io.seen.filter(m => m.type === 'steer').length, 0);
+  await assert.rejects(driver.steer(target, 'extension consumed'), /扩展/);
+  disposition = 'queued';
+  const delivered = driver.steer(target, 'correction');
+  await until(() => io.seen.some(m => m.type === 'steer' && m.message === 'correction'));
+  assert.equal(items(rec.timeline, 'message').length, 0);
+  io.send({ type: 'message_start', message: { role: 'user', content: [{ type: 'text', text: 'correction' }] } });
+  assert.deepEqual(await delivered, { turnId: target });
+  const late = assert.rejects(driver.steer(target, 'last correction'), /无法确认/);
+  await until(() => io.seen.some(m => m.message === 'last correction'));
+  io.send({ type: 'agent_settled' });
+  await late;
+  assert.equal(driver.alive, false);
+  assert.equal((await driver.startTurn({ turnKey: 'k2', prompt: 'next' })).status, 'not_accepted');
+  assert.deepEqual(items(rec.timeline, 'message').map(i => i.text), ['correction']);
+  assert.equal(io.seen.filter(m => m.type === 'prompt').length, 1);
+
+  // close(true) releases a pending steer immediately without waiting for waitForIdle/timeout.
+  const child2 = fakeChild(), rec2 = recorder();
+  const driver2 = new PiSessionDriver(child2, rec2.events, { policy: 'read-only' });
+  t.after(() => driver2.close());
+  const io2 = wire(child2, m => {
+    if (m.type === 'abort') return; // intentionally stall abort to verify close() unblocks steer upfront
+    const data = m.type === 'get_state' ? { sessionFile: 'f2.jsonl', isStreaming: true }
+      : m.type === 'steer' ? { disposition: 'queued' } : {};
+    io2.send({ id: m.id, type: 'response', command: m.type, success: true, data });
+  });
+  await driver2.open({ cwd: tmpdir(), model: null, policy: 'read-only' });
+  await driver2.startTurn({ turnKey: 'k3', prompt: 'original' });
+  const t2 = rec2.timeline.find(e => e.type === 'turn_started').turnId;
+  const pendingCloseSteer = assert.rejects(driver2.steer(t2, 'while closing'), /无法确认/);
+  await until(() => io2.seen.some(m => m.type === 'steer' && m.message === 'while closing'));
+  const closeStart = Date.now();
+  const closing = driver2.close(true);
+  await pendingCloseSteer;
+  assert.ok(Date.now() - closeStart < 1_000, 'pending steer must reject immediately on close()');
+  await closing;
+});
+
 test('Pi launch arguments: read-only gets its read tools without MCP; resume names the session file', () => {
   assert.deepEqual(piRpcArgs({ policy: 'full-auto' }), ['--mode', 'rpc']);
   assert.deepEqual(piRpcArgs({ policy: 'read-only', sessionFile: 'C:\\s\\a.jsonl' }), [

@@ -248,6 +248,7 @@ export interface SessionComposerProps {
   alive: boolean;
   running: boolean;
   sending: boolean;
+  steering?: boolean;
   interrupting: boolean;
   approvals: readonly ApprovalItem[];
   questions: readonly OrchestrationQuestionRecord[];
@@ -288,6 +289,7 @@ export interface SessionComposerProps {
   /** Resolves true once the message was accepted, which clears the draft. */
   onSend: (text: string, attachments: AgentTurnAttachment[], options?: { freshContext?: boolean }) => Promise<boolean>;
   onInterrupt: () => void;
+  onSteer?: (text: string) => Promise<boolean>;
   handleRef?: Ref<ComposerHandle>;
 }
 
@@ -504,6 +506,8 @@ export function SessionComposer(props: SessionComposerProps) {
   }, [draft, props.alive]);
 
   // The draft outlives this view; previews are released only when an attachment leaves the draft.
+  const draftKeyRef = useRef(draftKey);
+  draftKeyRef.current = draftKey;
   const attachedRef = useRef(attached);
   attachedRef.current = attached;
   useEffect(() => {
@@ -616,7 +620,10 @@ export function SessionComposer(props: SessionComposerProps) {
   const { queue } = props;
   const queueing = Boolean(queue && props.running && !localSlashCommand);
   const blocked = Boolean(props.direct && props.running && !queue && !localSlashCommand);
-  const placeholder = props.direct
+  const showSteer = Boolean(props.running && props.onSteer && !localSlashCommand && !slash?.freshSessionArmed);
+  const placeholder = showSteer
+    ? (blocked ? '要改变当前方向，点「立即引导」' : 'Enter 留到下一轮；要改变当前方向，点「立即引导」')
+    : props.direct
     ? (queueing ? '正在工作，现在发送会排队，本轮结束后自动发出' : props.running ? '正在工作，可以先写好下一条' : props.resumable ? '发送消息会恢复这个会话' : toolbar ? `给助手发消息，/ 斜杠命令，${capabilities.skills ? '$ 选技能，' : ''}@ 引用文件` : '给助手发消息')
     : (props.running ? '补充指令，本轮结束后送达' : '给 Worker 发送追加指令');
 
@@ -852,7 +859,7 @@ export function SessionComposer(props: SessionComposerProps) {
 
   const send = async () => {
     const text = draft.trim();
-    if ((!text && attached.length === 0) || props.sending || blocked || preparing > 0) return;
+    if ((!text && attached.length === 0) || props.sending || props.steering || blocked || preparing > 0) return;
     if (slash && attached.length === 0 && text) {
       if (isModelCommand(text)) {
         clearDraft();
@@ -1241,6 +1248,17 @@ export function SessionComposer(props: SessionComposerProps) {
                 </span>
               )}
               <div className="asv-composer-submit">
+                {showSteer && (
+                  <button type="button" className="asv-chip asv-composer-ctrl"
+                    title={attached.length > 0 ? '即时引导仅支持纯文本，含附件请移除附件或按 Enter 留到下一轮' : '把文字发给正在执行的这一轮，不中断任务'}
+                    disabled={!draft.trim() || attached.length > 0 || preparing > 0 || props.sending || props.steering || props.interrupting}
+                    onClick={async () => {
+                      const startDraft = draft;
+                      const startKey = draftKey;
+                      const ok = await props.onSteer!(startDraft.trim());
+                      if (ok && draftKeyRef.current === startKey && draftRef.current === startDraft && !attachedRef.current.length) clearDraft();
+                    }}>{props.steering ? '等待送达…' : '立即引导'}</button>
+                )}
                 {props.running && (
                   <button type="button" className="asv-round-btn" disabled={props.interrupting} onClick={props.onInterrupt} aria-label="中断本轮" title="中断本轮">
                     <Square size={12} fill="currentColor" />
@@ -1249,7 +1267,7 @@ export function SessionComposer(props: SessionComposerProps) {
                 <button
                   type="button"
                   className="asv-round-btn is-primary"
-                  disabled={(!draft.trim() && attached.length === 0) || props.sending || blocked || preparing > 0}
+                  disabled={(!draft.trim() && attached.length === 0) || props.sending || props.steering || blocked || preparing > 0}
                   onClick={() => void send()}
                   aria-label={localSlashCommand ? '执行命令' : queueing ? '加入队列' : '发送'}
                   title={localSlashCommand ? '执行斜杠命令（Enter）' : queueing ? '加入队列，本轮结束后发送（Enter）' : '发送（Enter）· Shift+Enter 换行'}

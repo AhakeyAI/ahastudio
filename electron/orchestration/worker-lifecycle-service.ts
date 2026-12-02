@@ -210,6 +210,26 @@ export class OrchestrationWorkerLifecycleService {
     return this.workerGoalLimits.get(workerId);
   }
 
+  cancelPendingWorkerSteer(workerHandle: string, reason: string): void {
+    this.codexWorkers.get(workerHandle)?.cancelSteer?.(reason);
+  }
+
+  async workerSteer(input: { dispatchId: string; expectedTurnId: string; text: string }) {
+    const dispatch = this.resolveTargetDispatch(input);
+    const session = this.codexWorkers.get(dispatch.assigneeHandle);
+    const timeline = this.host.workerTimelines.get(dispatch.assigneeHandle);
+    const handoffInFlight = this.host.store
+      .listWorkerHandoffs({ runId: dispatch.runId })
+      .some((handoff) => handoff.sourceDispatchId === dispatch.id && (handoff.status === 'pending' || handoff.status === 'active'));
+    if (dispatch.executionMode !== 'codex-app-server' || dispatch.reviewOfDispatchId || dispatch.reviewOfRunId ||
+        dispatch.stage === 'needs_reconciliation' || !session?.steer || !session.alive || session.closing ||
+        handoffInFlight || timeline?.activeTurn?.commandKind === 'compact' || session.latestTurnKey !== dispatch.id ||
+        this.host.store.getActiveDispatchForIdentity(dispatch.assigneeHandle, null)?.id !== dispatch.id) {
+      throw new OrchestrationError('operation_rejected', '此 Worker 当前无法接收即时引导，指令未发送');
+    }
+    return session.steer(input.expectedTurnId, input.text);
+  }
+
   async workerInterrupt(input: { dispatchId?: string; worker?: string; taskId?: string }): Promise<{
     dispatch: OrchestrationDispatchRecord; interrupted: boolean;
   }> {
@@ -3236,6 +3256,9 @@ export class OrchestrationWorkerLifecycleService {
   ) {
     if (input.removeWorktree && dispatch.ownsWorktree && dispatch.worktreePath && !input.force) {
       await assertWorkerWorktreeClean(dispatch.worktreePath);
+    }
+    if (dispatch.executionMode === 'codex-app-server') {
+      this.cancelPendingWorkerSteer(dispatch.assigneeHandle, 'Worker 已停止，引导未发送');
     }
     visitedDispatchIds.add(dispatch.id);
     const paneId = dispatch.assigneePaneId ?? dispatch.assigneeHandle;

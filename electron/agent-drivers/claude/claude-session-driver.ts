@@ -64,6 +64,7 @@ import {
 
 const OUTPUT_LIMIT = 512 * 1024;
 const MAX_TOOL_JSON_BUF = 256 * 1024;
+const STEER_HOOK = 'aha-turn-steer';
 const INTERRUPT_CANCEL_QUEUED_CAPABILITY = 'interrupt_cancel_queued_v1';
 const ABORTED_TERMINAL_REASONS = new Set(['aborted_streaming', 'aborted_tools']);
 
@@ -106,6 +107,7 @@ interface ClaudeTurn {
   evidence: boolean;
   onEvidence: (() => void) | null;
   cancelRequested: boolean;
+  steer?: { text: string; settle: (error?: string) => void };
   idle: Promise<void>;
   finish: () => void;
 }
@@ -162,7 +164,6 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
   private currentModel: string | null = null;
   private currentEffort: string | null = null;
   private active: ClaudeTurn | null = null;
-  private turns = 0;
   private output = '';
   private offset = 0;
   private outputTurnKey: string | null = null;
@@ -219,6 +220,8 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
         {
           supportedDialogKinds: [],
           hooks: {
+            PostToolUse: [{ hookCallbackIds: [STEER_HOOK] }],
+            Stop: [{ hookCallbackIds: [STEER_HOOK] }],
             PreToolUse: [
               { matcher: CLAUDE_READ_ONLY_HOOK_MATCHER, hookCallbackIds: [CLAUDE_READ_ONLY_HOOK_ID] },
               ...(this.ahaMcp ? [{ matcher: CLAUDE_AHA_MCP_HOOK_MATCHER, hookCallbackIds: [CLAUDE_AHA_MCP_HOOK_ID] }] : []),
@@ -307,10 +310,33 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
     return this.dispatchTurn({ turnKey, prompt: '/compact', attachments: [], command: 'compact' });
   }
 
+  async steer(expectedTurnId: string, text: string): Promise<{ turnId: string }> {
+    const turn = this.active;
+    if (!text.trim() || !this.alive || !turn?.started || turn.turnId !== expectedTurnId ||
+        turn.command || turn.cancelRequested || turn.steer) throw new Error('Claude 当前无法接收新的引导，指令未发送');
+    // Writing another stream-json user frame can start a separate turn. Deliver at the next
+    // root tool boundary (or Stop), and acknowledge only once the hook response is written.
+    return new Promise((resolve, reject) => {
+      const settle = (error?: string) => {
+        clearTimeout(timer);
+        if (turn.steer?.settle === settle) delete turn.steer;
+        if (error) reject(new Error(error));
+        else resolve({ turnId: expectedTurnId });
+      };
+      const timer = setTimeout(() => settle('Claude 尚未到达可引导的位置，指令未发送'), 60_000);
+      turn.steer = { text, settle };
+    });
+  }
+
+  cancelSteer(reason: string): void {
+    this.active?.steer?.settle(reason);
+  }
+
   async interrupt(): Promise<boolean> {
     const turn = this.active;
     if (!this.alive || !turn) return false;
     turn.cancelRequested = true;
+    turn.steer?.settle('本轮已中断，引导未发送');
     try {
       const cancelQueued = this.serverCapabilities.has(INTERRUPT_CANCEL_QUEUED_CAPABILITY);
       await this.rpc.request(
@@ -380,6 +406,7 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
   close(interrupt = false): Promise<void> {
     if (this.stopPromise) return this.stopPromise;
     this.stopping = true;
+    this.active?.steer?.settle('会话已关闭，引导未发送');
     this.stopPromise = (async () => {
       if (interrupt && this.active && !this.disconnected) {
         this.active.cancelRequested = true;
@@ -470,7 +497,7 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
     const userMessageUuid = randomUUID();
     const turn: ClaudeTurn = {
       turnKey: input.turnKey,
-      turnId: `run-${++this.turns}`,
+      turnId: randomUUID(),
       userMessageUuid,
       command: input.command,
       textSeg: 0,
@@ -1185,6 +1212,10 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
       } else if (subtype === 'elicitation') {
         response = { action: 'decline' };
       } else if (subtype === 'hook_callback') {
+        if (req.callback_id === STEER_HOOK) {
+          await this.respondSteerHook(requestId, req, signal);
+          return;
+        }
         response = this.handleHookCallback(req);
       } else {
         await this.writeControlError(requestId, `Unsupported Claude control request subtype: ${subtype}`);
@@ -1200,6 +1231,38 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
       await this.writeControlError(requestId, describe(error));
     } finally {
       if (this.pendingControls.get(requestId) === cancel) this.pendingControls.delete(requestId);
+    }
+  }
+
+  private async respondSteerHook(requestId: string, req: Obj, signal: AbortSignal): Promise<void> {
+    const input = asObject(req.input);
+    const event = input.hook_event_name;
+    const turn = this.active;
+    const pending = turn?.steer;
+    const toolName = asNonEmptyText(input.tool_name) ?? '';
+    const settledByReportDone = event === 'PostToolUse' && /(?:^|__)report_done$/i.test(toolName);
+    const deliver = pending && !signal.aborted && this.alive && !turn.cancelRequested && !settledByReportDone &&
+      !input.agent_id && (!input.session_id || input.session_id === this.claudeSessionId) &&
+      (event === 'Stop' || event === 'PostToolUse');
+    let response: Obj = {};
+    if (deliver) {
+      delete turn.steer;
+      const guidance = `Additional instruction from the user for this turn:\n${pending.text}`;
+      response = event === 'Stop' ? { decision: 'block', reason: guidance }
+        : { hookSpecificOutput: { hookEventName: event, additionalContext: guidance } };
+    }
+    try {
+      await this.rpc.write({ type: 'control_response', response: { subtype: 'success', request_id: requestId, response } });
+    } catch {
+      if (deliver) pending.settle('无法确认 Claude 是否收到引导，未自动重发');
+      return;
+    }
+    if (deliver) {
+      if (signal.aborted) { pending.settle('无法确认 Claude 是否收到引导，未自动重发'); return; }
+      if (this.active === turn) this.timeline(turn, { type: 'item', item: {
+        id: `steer-${randomUUID()}`, kind: 'message', role: 'user', text: pending.text, status: 'completed',
+      } });
+      pending.settle();
     }
   }
 
@@ -1381,6 +1444,7 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
   }
 
   private dropTurn(turn: ClaudeTurn): void {
+    turn.steer?.settle('本轮已结束，引导未发送');
     if (this.active === turn) this.active = null;
     turn.onEvidence = null;
     turn.finish();

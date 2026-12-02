@@ -86,7 +86,8 @@ export function AgentSessionView({ win, onNotify }: { win: StageWindow; onNotify
   const role = task?.displayName?.trim().replace(/^@+/, '');
   const title = direct ? info?.title || win.title : role ? `@${role}` : task?.taskTitle || win.title;
   const usage = totalTokenUsage(timeline);
-  const running = Boolean(activeTimelineTurn(timeline));
+  const activeTurn = activeTimelineTurn(timeline);
+  const running = Boolean(activeTurn);
   const alive = direct ? info?.status === 'idle' || info?.status === 'running' || resumable : Boolean(timeline?.alive);
   const cwd = info?.cwd ?? dispatch?.worktreePath ?? win.cwd ?? null;
   const targetDispatchId = dispatch?.id ?? win.dispatchId;
@@ -172,6 +173,13 @@ export function AgentSessionView({ win, onNotify }: { win: StageWindow; onNotify
   }), [cwd, appearance, onNotify, fileLinkExistence, scroll.scrollElementToTop, sessionId, canEdit, editMessage]);
 
   const [busy, setBusy] = useState<string | null>(null);
+  const [steering, setSteering] = useState(false);
+  const steerTargetKey = sessionId ?? targetDispatchId ?? null;
+  const steerTargetRef = useRef(steerTargetKey);
+  steerTargetRef.current = steerTargetKey;
+  useEffect(() => {
+    setSteering(false);
+  }, [steerTargetKey]);
   const api = window.vibeMeet?.orchestration;
 
   // A follow-up on another dispatch of the same Worker should keep the tab pointed at the newest one.
@@ -229,6 +237,30 @@ export function AgentSessionView({ win, onNotify }: { win: StageWindow; onNotify
     if (ok) scroll.scrollToEnd();
     return ok;
   };
+
+  const sessionsApi = window.vibeMeet?.agentSessions;
+  const expectedTurnId = activeTurn?.turnId;
+  const steer = expectedTurnId && activeTurn.commandKind !== 'compact' && (direct
+    ? sessionId && info?.status === 'running' && !handoff && caps.supportsSteer && sessionsApi?.steer
+    : alive && !isReviewWorker && Boolean(workerCaps?.supportsSteer) && dispatch?.executionMode === 'codex-app-server'
+      && activeTurn.dispatchId === targetDispatchId && dispatch.stage !== 'needs_reconciliation' && api?.workerSteer)
+    ? async (text: string) => {
+      if (steering) return false;
+      const target = steerTargetKey;
+      setSteering(true);
+      try {
+        const res = await (sessionId
+          ? sessionsApi!.steer!({ id: sessionId, expectedTurnId, text })
+          : api!.workerSteer!({ dispatchId: targetDispatchId!, expectedTurnId, text }));
+        if (steerTargetRef.current === target) {
+          if (res && !res.ok) onNotify?.(res.error ?? '操作失败');
+          if (res?.ok) onNotify?.('引导已送达当前轮次');
+        }
+        return res?.ok ?? false;
+      } finally {
+        if (steerTargetRef.current === target) setSteering(false);
+      }
+    } : undefined;
 
   const stop = () => {
     if (sessionId) {
@@ -691,6 +723,7 @@ export function AgentSessionView({ win, onNotify }: { win: StageWindow; onNotify
             alive={alive}
             running={running}
             sending={busy === 'send'}
+            steering={steering}
             interrupting={busy === 'interrupt'}
             approvals={approvals}
             questions={questions}
@@ -746,6 +779,7 @@ export function AgentSessionView({ win, onNotify }: { win: StageWindow; onNotify
             usageLimits={showsUsageLimits ? usageLimits : null}
             draftKey={draftKey}
             onSend={send}
+            {...(steer ? { onSteer: steer } : {})}
             onInterrupt={interrupt}
             handleRef={composerRef}
           />

@@ -197,6 +197,48 @@ function standardClaudeAgent(child, {
 }
 
 const items = (timeline, kind) => timeline.filter((event) => event.type === 'item' && event.item.kind === kind).map((event) => event.item);
+
+test('Claude steering is root-only, one-shot, never changes permission and expires with the turn', async t => {
+  const child = fakeChild();
+  const rec = recorder();
+  const driver = new ClaudeSessionDriver(child, rec.events, { sessionId: 'sid-steer', policy: 'read-only' });
+  t.after(() => driver.close());
+  const io = standardClaudeAgent(child, { onUser: (msg, channel) => channel.send({ type: 'user', isReplay: true, uuid: msg.uuid }) });
+  await driver.open({ cwd: tmpdir(), model: null, policy: 'read-only' });
+  await driver.startTurn({ turnKey: 'dispatch-one', prompt: 'original' });
+  const target = rec.timeline.find(e => e.type === 'turn_started').turnId;
+  await assert.rejects(driver.steer('stale', 'wrong'));
+  const pending = driver.steer(target, 'use the other file');
+  await assert.rejects(driver.steer(target, 'duplicate'));
+  const hooks = io.seen.find(m => m.request?.subtype === 'initialize').request.hooks;
+  let n = 0;
+  const hook = async (name, extra = {}) => {
+    const id = `hook-${++n}`;
+    io.send({ type: 'control_request', request_id: id, request: { subtype: 'hook_callback',
+      callback_id: hooks[name][0].hookCallbackIds[0], input: { hook_event_name: name, session_id: 'sid-steer', ...extra } } });
+    return (await io.waitFor(m => m.response?.request_id === id)).response.response;
+  };
+  assert.deepEqual(await hook('PostToolUse', { agent_id: 'child' }), {});
+  assert.deepEqual(await hook('Stop', { session_id: 'other' }), {});
+  assert.deepEqual(await hook('PostToolUse', { tool_name: 'mcp__aha__report_done' }), {});
+  const injected = (await hook('PostToolUse', { tool_name: 'Read' })).hookSpecificOutput;
+  assert.match(injected.additionalContext, /use the other file/);
+  assert.equal(injected.permissionDecision, undefined);
+  assert.deepEqual(await pending, { turnId: target });
+  assert.deepEqual(await hook('Stop'), {});
+  const cancelled = assert.rejects(driver.steer(target, 'cancelled on report_done'), /已通过 report_done 结算/);
+  driver.cancelSteer('Worker 已通过 report_done 结算，引导未发送');
+  await cancelled;
+  assert.deepEqual(await hook('PostToolUse', { tool_name: 'Read' }), {});
+  assert.deepEqual(await hook('Stop'), {});
+  const aborted = assert.rejects(driver.steer(target, 'do not carry'), /未发送/);
+  await driver.interrupt(); await aborted;
+  assert.deepEqual(await hook('Stop'), {});
+  assert.equal(io.seen.filter(m => m.type === 'user').length, 1);
+  io.send({ type: 'result', subtype: 'success' });
+  await rec.finished;
+  await assert.rejects(driver.steer(target, 'too late'));
+});
 const deltaText = (timeline, kind) => timeline.filter((event) => event.type === 'delta' && event.kind === kind).map((event) => event.delta).join('');
 
 // --- Pure protocol helpers ---

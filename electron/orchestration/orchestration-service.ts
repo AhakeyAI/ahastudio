@@ -1051,6 +1051,10 @@ export class OrchestrationService {
     return archived ? this.store.getArchivedTimeline(archived.id) : null;
   }
 
+  workerSteer(input: { dispatchId: string; expectedTurnId: string; text: string }) {
+    return this.workers.workerSteer(input);
+  }
+
   workerInterrupt(input: { dispatchId?: string; worker?: string; taskId?: string }): Promise<{
     dispatch: OrchestrationDispatchRecord; interrupted: boolean;
   }> {
@@ -3297,6 +3301,10 @@ export class OrchestrationService {
       kind: 'report',
       artifacts: effectiveArtifacts,
     }, settleReview);
+
+    if (resolvedDispatch.executionMode === 'codex-app-server' && sent.lifecycle?.action === 'settled') {
+      this.workers.cancelPendingWorkerSteer(resolvedDispatch.assigneeHandle, 'Worker 已通过 report_done 结算，引导未发送');
+    }
 
     const timeline = resolvedDispatch.executionMode === 'codex-app-server'
       ? this.workerTimelines.get(resolvedDispatch.assigneeHandle) : undefined;

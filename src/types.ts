@@ -115,6 +115,7 @@ export type AgentGoalAction =
 export type AgentDriverId = 'codex' | 'claude' | 'antigravity' | 'grok' | 'opencode' | 'pi';
 
 export interface AgentDriverCapabilities {
+  supportsSteer: boolean;
   policies: AgentSessionPolicy[];
   policyNeedsRelaunch: boolean;
   network: boolean;
@@ -307,6 +308,7 @@ export interface AgentSessionsApi {
     AgentSessionResult<{ attachment: Extract<AgentTurnAttachment, { type: 'file' }> }>;
   answer: (opts: { id: string; requestId: string; answers: Record<string, string[]> | null }) => AgentSessionResult;
   interrupt: (opts: { id: string }) => AgentSessionResult<{ interrupted: boolean }>;
+  steer?: (opts: { id: string; expectedTurnId: string; text: string }) => AgentSessionResult<{ turnId: string }>;
   respond: (opts: { id: string; requestId: string; allow: boolean; reason?: string }) => AgentSessionResult;
   close: (opts: { id: string }) => AgentSessionResult;
   timeline: (opts: { id: string }) => AgentSessionResult<{ timeline: WorkerTimelineSnapshot | null }>;
@@ -1827,6 +1829,7 @@ export interface OrchestrationApi {
     dispatchId?: string;
     workerHandle?: string;
   }) => Promise<OrchestrationResult<{ timeline: WorkerTimelineSnapshot | null }>>;
+  workerSteer?: (opts: { dispatchId: string; expectedTurnId: string; text: string }) => Promise<OrchestrationResult<{ turnId: string }>>;
   workerInterrupt?: (opts: {
     dispatchId?: string;
     worker?: string;

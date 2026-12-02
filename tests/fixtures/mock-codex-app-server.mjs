@@ -226,6 +226,14 @@ for await (const line of history) {
     } else {
       completed('completed', '模拟输出 ' + turnNumber);
     }
+  } else if (method === 'turn/steer') {
+    assert.equal(params.threadId, threadId);
+    assert.equal(params.expectedTurnId, turnId);
+    assert.equal(params.input.length, 1);
+    assert.equal(params.input[0].type, 'text');
+    if (scenario === 'steer-timeout') continue;
+    if (scenario === 'steer-rejected') send({ id, error: { code: -32602, message: 'turn cannot be steered' } });
+    else send({ id, result: { turnId } });
   } else if (method === 'turn/interrupt') {
     assert.equal(params.threadId, threadId);
     assert.equal(params.turnId, turnId);

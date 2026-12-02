@@ -36,6 +36,42 @@ test('tool reload refuses active turns and pending approvals without interruptin
 
 const cwd = process.cwd();
 
+test('steer targets the displayed turn twice, never drains queued work or spills into a later turn', async t => {
+  const { manager, turns, sent, status } = setup(t);
+  const { id } = await manager.create({ cwd, policy: 'read-only' });
+  await manager.send(id, { text: 'WAIT_FOR_INTERRUPT' });
+  const target = turns(id)[0].turnId;
+  await manager.enqueue(id, { text: 'queued for later' });
+  for (const text of ['first correction', 'second correction']) {
+    assert.deepEqual(await manager.steer(id, target, text), { turnId: target });
+  }
+  assert.equal(status(id), 'running');
+  assert.deepEqual(turns(id)[0].items.filter(x => x.role === 'user').map(x => x.text), ['first correction', 'second correction']);
+  assert.equal(manager.list()[0].queued.length, 1);
+  assert.equal(sent('turn/start').length, 1);
+  assert.equal(sent('turn/interrupt').length, 0);
+  await manager.interrupt(id);
+  await until(() => status(id) === 'idle');
+  await assert.rejects(manager.steer(id, target, 'late'));
+  await manager.send(id, { text: 'WAIT_FOR_INTERRUPT' });
+  await assert.rejects(manager.steer(id, target, 'stale turn'));
+  assert.equal(sent('turn/steer').length, 2);
+});
+
+for (const scenario of ['steer-rejected', 'steer-timeout']) {
+  test(`${scenario} never queues, retries or records an unconfirmed message`, async t => {
+    const { manager, turns, sent } = setup(t, scenario);
+    const { id } = await manager.create({ cwd, policy: 'read-only' });
+    await manager.send(id, { text: 'WAIT_FOR_INTERRUPT' });
+    await assert.rejects(manager.steer(id, turns(id)[0].turnId, 'correction'),
+      scenario === 'steer-rejected' ? /未接受/ : /无法确认/);
+    assert.equal(sent('turn/steer').length, 1);
+    assert.equal(sent('turn/start').length, 1);
+    assert.equal(manager.list()[0].queued.length, 0);
+    assert.ok(!turns(id)[0].items.some(item => item.role === 'user'));
+  });
+}
+
 async function until(read, timeout = 4_000) {
   const deadline = Date.now() + timeout;
   while (Date.now() < deadline) {

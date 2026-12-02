@@ -1,5 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { existsSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { augmentedPath, resolveBinaryFromPath } from '../bin-resolve.js';
@@ -364,7 +365,7 @@ export function launchCodexPilot(options: {
 export class CodexAppServerPilot implements AgentSessionDriver {
   readonly provider = 'codex' as const;
   readonly capabilities = {
-    resume: true, steer: false,
+    resume: true, steer: true,
     policies: ['read-only', 'workspace-write', 'full-auto'] as readonly AgentSessionPolicy[],
   };
   private readonly pending = new Map<number, (error: Error | null, value?: unknown) => void>();
@@ -603,6 +604,27 @@ export class CodexAppServerPilot implements AgentSessionDriver {
       hasMore: start + text.length < this.offset + this.output.length,
       alive: this.alive, exitCode: this.child.exitCode,
     };
+  }
+
+  async steer(expectedTurnId: string, text: string): Promise<{ turnId: string }> {
+    const turn = this.active;
+    if (!text.trim() || !this.alive || this.stopping || !this.threadId || !turn?.id || turn.id !== expectedTurnId) {
+      throw new Error('当前轮次已变化或无法接收引导，指令未发送');
+    }
+    let response;
+    try {
+      response = object(await this.request('turn/steer', {
+        threadId: this.threadId, expectedTurnId, input: codexTurnInput(text, []),
+      }));
+    } catch (error) {
+      if (error instanceof RpcRejection) throw new Error(`Codex 未接受引导：${this.redact(error.message)}`);
+      throw new Error('无法确认引导是否送达，未自动重发，请先核对会话');
+    }
+    if (response.turnId !== expectedTurnId) throw new Error('无法确认引导送达的轮次，未自动重发');
+    if (this.active === turn) this.timeline(turn, {
+      type: 'item', item: { id: `steer-${randomUUID()}`, kind: 'message', role: 'user', text, status: 'completed' },
+    });
+    return { turnId: expectedTurnId };
   }
 
   /** Asks Codex to interrupt the running turn; the turn then completes as interrupted. */

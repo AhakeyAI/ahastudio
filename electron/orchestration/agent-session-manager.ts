@@ -751,6 +751,15 @@ export class AgentSessionManager {
     return { ok: false, error };
   }
 
+  async steer(id: string, expectedTurnId: string, text: string) {
+    const session = this.sessions.get(id);
+    if (session?.info.status !== 'running' || session.info.handoff || !session.driver?.steer ||
+        session.timeline.activeTurn?.turnId !== expectedTurnId || session.timeline.activeTurn?.commandKind === 'compact') {
+      throw new Error('此会话当前无法接收即时引导，指令未发送');
+    }
+    return session.driver.steer(expectedTurnId, text);
+  }
+
   async interrupt(id: string): Promise<boolean> {
     const session = this.sessions.get(id);
     if (session) session.goalTurnInterrupted = true;

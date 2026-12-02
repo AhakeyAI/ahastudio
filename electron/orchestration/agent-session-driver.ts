@@ -137,6 +137,10 @@ export interface AgentSessionDriver {
   }): Promise<TurnDelivery>;
   /** Asks the provider to stop the running turn; the turn then completes as interrupted. */
   interrupt(): Promise<boolean>;
+  /** Adds text to exactly this provider turn, without starting another one on failure. */
+  steer?(expectedTurnId: string, text: string): Promise<{ turnId: string }>;
+  /** Cancels a pending, not-yet-delivered steer (for example when a Worker settles via report_done). */
+  cancelSteer?(reason: string): void;
   /** Names the provider's conversation, so its own history shows the same title. False if it could not. */
   setName?(name: string): Promise<boolean>;
   /** Models the live process offered for this conversation; Codex lists its own through `CodexCatalog`. */

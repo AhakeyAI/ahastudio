@@ -871,6 +871,28 @@ test('timeline shows inline approvals with their resolution and a follow-up as a
   assert.equal(timelineItems(two, 1).answer.text, '模拟输出 2', 'repeated provider item ids stay in their own turn');
 });
 
+test('a human steers the active Worker dispatch without a follow-up dispatch or new turn', async t => {
+  const app = await setup(t);
+  const { dispatch } = await app.start('WAIT_FOR_INTERRUPT');
+  const current = () => app.service.getWorkerTimeline({ dispatchId: dispatch.id }).turns[0];
+  const expectedTurnId = await until(() => current()?.turnId);
+  const input = { dispatchId: dispatch.id, expectedTurnId, text: 'Check the other file first' };
+  await assert.rejects(app.service.workerSteer({ ...input, expectedTurnId: 'stale' }));
+  assert.deepEqual(await app.service.workerSteer(input), { turnId: expectedTurnId });
+  assert.equal(current().status, 'running');
+  assert.equal(current().items.find(x => x.role === 'user')?.text, input.text);
+  assert.equal(app.getTrace().filter(x => x.method === 'turn/steer').length, 1);
+  assert.equal(app.getTrace().filter(x => x.method === 'turn/start').length, 1);
+
+  // Settling the Worker via report_done cancels any pending driver steer immediately.
+  const workerDriver = app.service.workers.codexWorkers.get(dispatch.assigneeHandle);
+  let cancelledReason = null;
+  workerDriver.cancelSteer = (reason) => { cancelledReason = reason; };
+  await app.service.workerDoneByPane(dispatch.assigneeHandle, { outcome: 'completed', summary: 'Finished' });
+  assert.match(cancelledReason ?? '', /report_done/);
+  await assert.rejects(app.service.workerSteer(input), /无法接收即时引导/);
+});
+
 test('timeline interrupt keeps the Worker alive and a crash archives a failed turn', async (t) => {
   const app = await setup(t);
   const waiting = (await app.start('WAIT_FOR_INTERRUPT')).dispatch;
