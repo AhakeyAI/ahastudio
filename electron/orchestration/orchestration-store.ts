@@ -524,6 +524,8 @@ export class OrchestrationStore implements OrchestrationUnitOfWork {
     workerLaunchIntentId?: string;
     providerSessionId?: string;
     workerPolicy?: AgentSessionPolicy;
+    readOnly?: boolean;
+    hadWriteAccess?: boolean;
     workerNetwork?: boolean;
     allowSubWorkers?: boolean;
     assigneeHandle: string;
@@ -634,8 +636,12 @@ export class OrchestrationStore implements OrchestrationUnitOfWork {
     return this.lifecycle.setDispatchRetained(dispatchId, retained);
   }
 
-  switchUnacceptedCodexDispatchToPane(dispatchId: string, ptyId: string): OrchestrationDispatchRecord {
-    return this.lifecycle.switchUnacceptedCodexDispatchToPane(dispatchId, ptyId);
+  switchUnacceptedCodexDispatchToPane(
+    dispatchId: string,
+    ptyId: string,
+    options?: { readOnly?: boolean },
+  ): OrchestrationDispatchRecord {
+    return this.lifecycle.switchUnacceptedCodexDispatchToPane(dispatchId, ptyId, options);
   }
 
   recordCodexTurn(dispatchId: string, result: NonNullable<OrchestrationDispatchRecord['codexTurn']>, awaitingReview = true): void {

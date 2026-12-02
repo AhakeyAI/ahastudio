@@ -35,6 +35,15 @@ export interface BuildDispatchPreambleInput {
   role?: string | null;
   /** Adversarial reviewers get their own protocol, not the author-side working rules. */
   reviewer?: boolean;
+  /** Launch-enforced read-only sandbox; skips edit-only rules and Territory Map edit locks. */
+  readOnly?: boolean;
+  /** Requested read-only task (even on an unsandboxed PTY); adds an explicit non-edit instruction. */
+  readOnlyIntent?: boolean;
+  /**
+   * Whether parallel writable sibling Workers are active or hold unmerged territory in this Run.
+   * When omitted, derived from `sharedContext.activePeers` (any peer that can write or holds unmerged changes).
+   */
+  hasParallelWritableSiblings?: boolean;
 }
 
 export interface BuildDispatchPreambleResult {
@@ -83,6 +92,7 @@ export function buildDispatchPreambleWithBrief(
     taskContext: input.taskContext,
     sharedContext: input.isFollowUp ? null : input.sharedContext,
     mcpEnabled: input.mcpEnabled,
+    readOnly: Boolean(input.readOnly || input.reviewer),
     cliCommand: cli,
     sanitizeText: clean,
   };
@@ -162,6 +172,16 @@ function renderDispatchPreamble(
       : input.isFollowUp
         ? `[Worker ${input.dispatchId} · Follow-Up]`
         : `[Worker ${input.dispatchId}]`;
+    const hasParallelWritableSiblings =
+      input.hasParallelWritableSiblings ??
+      Boolean(
+        !input.isFollowUp &&
+          input.sharedContext?.activePeers?.some(
+            (peer) => peer.writable !== false || peer.holdsUnmergedChanges === true,
+          ),
+      );
+    const showEditRules = !input.reviewer && !input.readOnly && !input.readOnlyIntent;
+    const showReadOnlyNotice = !input.reviewer && Boolean(input.readOnly || input.readOnlyIntent);
     const lines: string[] = [
       header,
       ...(input.worktreePath ? [`Workspace: ${input.worktreePath}`] : []),
@@ -175,11 +195,22 @@ function renderDispatchPreamble(
       `- When finished or blocked, call MCP tool \`report_done\` with outcome & brief summary.`,
       `- Board: mention only the member who must act next (e.g. hand off to the next sibling @role), and cite earlier posts by #seq instead of pasting them.`,
       `- Never write \`[done]\` in posts or summaries; \`report_done\` alone marks your task finished.`,
+      ...(showReadOnlyNotice
+        ? [
+            input.readOnly
+              ? `- Read-only sandbox: inspect and report findings only; do not modify workspace files.`
+              : `- Read-only task (no sandbox enforcement on this terminal): inspect and report findings only; do not modify workspace files.`,
+          ]
+        : []),
       ...(input.reviewer ? [] : [
-        `- Before editing, spend ~30 seconds checking the task's assumptions against the code. If one is wrong or a clearly better approach exists, say so with \`ask_coordinator\` before you start.`,
-        `- For a medium or large change, first post a 3-line plan (files, approach, checks) with \`post_message\`, then keep working without waiting for approval.`,
-        `- Stay inside your own files. If you must change a sibling's file or a shared interface, post the contract change on the board first.`,
-        `- If the same error survives 2 attempts without progress, stop and call \`report_done\` with outcome "blocked": list what you ruled out and exactly where you are stuck, so the coordinator can hand the task to a stronger model or another agent.`,
+        `- Verify key task assumptions against the codebase; if a core premise is wrong or a clearly better approach exists, raise it with \`ask_coordinator\`.`,
+        ...(showEditRules ? [
+          `- For substantial or multi-file changes with non-obvious tradeoffs, share a brief plan via \`post_message\` so the coordinator can course-correct early, then keep working without waiting for approval.`,
+        ] : []),
+        ...(showEditRules && hasParallelWritableSiblings ? [
+          `- Parallel writable siblings are active: keep edits within your assigned file boundary; if you must change a sibling's file or a shared interface, post the contract change on the board first and mention its @owner.`,
+        ] : []),
+        `- If you are stuck looping on the same blocker with no new hypothesis to test, stop and call \`report_done\` with outcome "blocked" (note what you ruled out and the exact blocker) so the coordinator can escalate or hand off.`,
         `- In \`report_done\`, put anything you are unsure about or could not verify here (e.g. checks that could not run) in \`uncertainties\`.`,
       ]),
       ...(input.leaveUncommitted
@@ -216,6 +247,13 @@ function renderDispatchPreamble(
     input.isFollowUp ? '=== END FOLLOW-UP INSTRUCTIONS ===' : '=== END TASK SPECIFICATION ===',
     '',
     '=== ORCHESTRATION PROTOCOL ===',
+    ...(!input.reviewer && (input.readOnly || input.readOnlyIntent)
+      ? [
+          input.readOnly
+            ? `- Read-only sandbox: inspect and report findings only; do not modify workspace files.`
+            : `- Read-only task (no sandbox enforcement on this terminal): inspect and report findings only; do not modify workspace files.`,
+        ]
+      : []),
     `- Ask coordinator if requirements are ambiguous (waits for reply):`,
     `  ${cli} orchestration ask ${fromFlag} --to ${input.coordinatorHandle} --question "<question>" --wait${capabilityFlag}`,
     `- Escalate an unresolvable blocker:`,

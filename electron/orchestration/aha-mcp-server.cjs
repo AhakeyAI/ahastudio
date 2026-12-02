@@ -149,7 +149,7 @@ function buildDelegateTaskTool(ctx) {
   const agentEnum = ['auto', ...availableCliIds];
 
   const descParts = [
-    'Delegate a task to a Coding Agent worker in AhaStation (spawns or reuses a worker terminal with optional isolated Git worktree).',
+    'Delegate a task to a Coding Agent worker in AhaStation (spawns or reuses a worker terminal with optional isolated Git worktree). Default to single-agent execution for small or tightly-coupled tasks; fan out parallel writable Workers only when file ownership is disjoint and subtasks are locally verifiable.',
   ];
 
   if (available.length > 0) {
@@ -223,16 +223,21 @@ function buildDelegateTaskTool(ctx) {
           maxItems: 30,
           items: { type: 'string', minLength: 1, maxLength: 400 },
           description:
-            'Key file paths, symbols, or design doc paths already located by the coordinator so the worker can jump straight in.',
+            'File ownership and key paths/symbols already located by the coordinator. For parallel writable Workers, provide disjoint file sets so no two edit the same file.',
         },
         deps: { type: 'array', items: { type: 'string' }, description: 'Task IDs whose reports must be complete.' },
-        codeDeps: { type: 'array', items: { type: 'string' }, description: 'Task IDs whose integrated Git changes must be present in this worker workspace.' },
+        codeDeps: {
+          type: 'array',
+          items: { type: 'string' },
+          description:
+            'Task IDs whose integrated Git changes (e.g. upstream contracts, types, or schemas) must be present in this worker workspace before it starts.',
+        },
         baseBranch: { type: 'string' },
         acceptance: {
           type: 'string',
           maxLength: 4000,
           description:
-            'Definition of done and verification commands/checks expected before calling report_done.',
+            'Definition of done and concrete, locally executable verification commands/checks this Worker can run independently before calling report_done.',
         },
         background: { type: 'string', maxLength: 16000, description: 'Alias for context.' },
         taskContext: {
@@ -252,12 +257,12 @@ function buildDelegateTaskTool(ctx) {
         agent: {
           type: 'string',
           enum: agentEnum,
-          description: 'Target Coding Agent CLI or "auto" to pick the best fit by taskKind.',
+          description: 'Target Coding Agent CLI or "auto" to pick the best fit by taskKind, read-only sandbox support, and limit status.',
         },
         taskKind: {
           type: 'string',
           enum: TASK_KIND_ENUM,
-          description: 'Task category used when agent is "auto" (prefers heterogeneous review).',
+          description: 'Task category used when agent is "auto" (prefers read-only sandboxes for research/review and heterogeneous CLIs for review).',
         },
         worktree: {
           type: 'boolean',

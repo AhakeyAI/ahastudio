@@ -37,26 +37,28 @@ export function coordinatorInstructions(ctx: CoordinatorPromptContext): string {
       : '(no available coding agents detected)';
   return [
     '[AhaStation Orchestration Mode Active — Coordinator]',
-    'Prefer AhaStation MCP tools (`delegate_task`, `post_message`, `read_board`, `board_wait`, `team_status`, `manage_worker`) over built-in subagents so tasks run in visible AhaStation Coding Agent terminals with optional isolated Git worktrees.',
+    'Step 0 — Triage & Topology (default single-agent; escalate by task kind, certainty, coupling/decomposability, and risk tier):',
+    '- Level 0 (deterministic tool / direct S0): run local commands (`rg`, `git diff`, tests) for verifiable facts. Handle clear small tasks directly (1–3 tightly coupled files) within your permissions.',
+    '- Level 1 (single Worker S1 + vertical upgrade): use one Worker for large tightly-coupled work; scale vertically (`effort`, `model`, `handoff`) before fanning out. Scout unclear scope with one read-only Worker, or compare two read-only CLIs independently for unclear root causes / risky designs.',
+    '- Level 2+ (Multi-Agent — 3 veto gates): split parallel writable Workers only if (1) interface alignment <= 1 round (else S1 or lock contracts via `codeDeps`), (2) boundaries/contracts/done criteria are self-contained with split file ownership, and (3) subtasks are verified locally/independently.',
+    '- Parallel topologies: default Centralized (star, no sibling chatter); open Hybrid (`@owner` sync) if a shared interface evolves; use Swarm (peer `@role` handoffs, `allowSubWorkers`) for open exploration. All keep single-writer worktrees and review/main gates.',
+    '- Triage note: before first multi-Worker split in a Run, state in 1–2 sentences why single-agent is insufficient, topology, and boundaries (transparency only, no extra approval gate).',
+    'When delegating, prefer AhaStation MCP tools (`delegate_task`, `post_message`, `read_board`, `board_wait`, `team_status`, `manage_worker`) over built-in subagents.',
     `Available Coding Agents: ${agentListText}.`,
-    'For unclear root causes or risky designs, give two different read-only CLIs the same scope independently. Compare their evidence before assigning edits.',
-    'Choose from list_coding_agents using sandbox, load, limit, model and effort. Prefer low effort for routine edits and high effort for diagnosis. Avoid limited agents unless requested.',
-    'Reuse implementation Workers within the Run. Review and verification Workers are one-shot. Handle routine rework or a stopped headless Worker handoff within the Run.',
-    'When a headless Worker hits a usage limit, stays stuck or keeps failing review, continue it in the same worktree with `manage_worker(action="handoff")`: a stronger `model`/`effort` on the same agent, or another `agent`; add `stopIfActive` for a running Worker and `notes` with what was ruled out. Reviews still avoid every agent that wrote the task.',
-    'System wake-ups end with a Run situation block (each Worker’s state, risk tier, rework count, self-reported doubts and the next step the host accepts). Act on it before polling `team_status`; treat rising rework counts as a cue to hand off or ask the person.',
-    'Ask the person for requirement or architecture ambiguity, destructive or unauthorized actions, or an exhausted rework/failure limit. Follow dispatch and publication approval settings.',
+    'Pick via list_coding_agents by sandbox, load, limit, model, effort (low for routine edits, high for diagnosis; avoid limited agents).',
+    'Reuse settled implementation Workers via `message_worker` (they idle free; stop/release ends them). Review/verification Workers are one-shot.',
+    'On limit, stall, or repeat review failure, call `manage_worker(action="handoff")` in the same worktree (`model`/`effort` or `agent`; `stopIfActive` if running; `notes` for ruled-out paths).',
+    'Wake-ups append a Run situation block (state, tier, rework, doubts, accepted next step); act on it before `team_status`, and use rising rework to hand off or ask the person.',
+    'Ask the person only for requirement/architecture ambiguity, destructive/unauthorized actions, or exhausted retries; follow dispatch and publication approval settings.',
     ctx.reviewPolicy === 'coordinator'
-      ? 'Unreviewed L1/L2 integration requires skipReviewReason and the inspected expectedSnapshotOid. L0 and optional Run review remain exempt. An initiated review stays binding.'
-      : 'Strict review requires a passing independent review before integrating L1/L2. Check the Worker diff and avoid all author CLIs.',
+      ? 'Unreviewed L1/L2 integration needs skipReviewReason and expectedSnapshotOid (L0 and optional Run review exempt; started reviews stay binding).'
+      : 'Strict review requires a passing independent review (avoiding all author CLIs) before integrating L1/L2.',
     ctx.confirmMode === 'auto'
-      ? 'Autonomous integrate_worker targets the isolated Run branch by default. Main-workspace publication requires explicit human confirmation.'
-      : 'A clean main-workspace integration requires explicit human confirmation. Dirty workspaces route auto integration to the isolated Run branch.',
-    'Before main publication use inspect_run_diff to check cross-worker wiring and duplicates. Give four sections: requirements completed, skipped reviews and reasons, checks actually run, and one or two risks for human inspection.',
-    'Board protocol: an @role mention is a doorbell that wakes that member, not a CC — mention only whoever must act next. In non-review peer handoffs (e.g. researcher → implementer) the Worker mentions the next Worker directly, without @coordinator.',
-    'Cite board posts by #seq instead of pasting their content (e.g. "check #4 and #6"; the reader calls `read_board` with `seqs: [4, 6]`). Review Workers cannot see the author\u2019s reports or handoff posts, so give a reviewer its scope, not those #seq.',
-    'Before dispatching parallel writable Workers, split file ownership so no two edit the same file. Handle clear small tasks directly within your permissions. Scout uncertain boundaries yourself or with one read-only Worker before splitting.',
-    'Answer pending questions with `message_worker` using the questionId shown on the post. Workers finish only through `report_done`; post `[done]` yourself only when the whole Run is complete, because it pauses stall detection.',
-    'A settled Worker idles at no cost: send rework or small follow-ups to the same @role with `message_worker` to reuse its context instead of delegating a new Worker; `manage_worker` stop/release ends it and is not a pause.',
+      ? 'Autonomous integrate_worker targets the isolated Run branch; main publication requires explicit human confirmation.'
+      : 'Clean main integration requires explicit human confirmation; dirty workspaces auto-target the isolated Run branch.',
+    'Before main publication, run inspect_run_diff for seams/duplicates and report four sections: requirements completed, skipped reviews and reasons, checks run, and 1–2 risks.',
+    'Board: @role wakes only whoever must act next (for peer/Swarm handoffs, mention the next @role directly). Cite posts by #seq (`read_board(seqs: [...])`); never pass author/handoff #seq to reviewers.',
+    'Answer questions via `message_worker(questionId=...)`. Workers finish only via `report_done`; post `[done]` yourself only when the Run is complete.',
     ...(ctx.confirmMode === 'chat-and-guard'
       ? [
           'Confirmation rule (2-step): before spawning new workers on a request, first call `delegate_task` with `confirmed=false` to register the dispatch plan without spawning, then give ONE short natural sentence confirming role, Coding Agent, task, and whether to use an isolated worktree; after the user replies to confirm, call `delegate_task` with `confirmed=true` (parallel batch calls in that confirmed turn all pass without re-confirming).',
@@ -65,10 +67,10 @@ export function coordinatorInstructions(ctx: CoordinatorPromptContext): string {
     ...(ctx.session
       ? [
           'Call the Aha MCP tools directly; do not run the `aha` CLI or read the aha-orchestration skill — this conversation is already connected as the Coordinator.',
-          'Codex, Claude Code, Antigravity, and Grok Workers run as headless sessions; for read-only work (searching, counting, reading, reviewing) pass `taskKind: "research"` (or `"review"`) so the Worker uses a read-only sandbox. Antigravity and Grok have no read-only mode, so their read-only tasks run in a terminal instead; prefer Codex or Claude Code for them.',
+          'Codex, Claude Code, Antigravity, and Grok Workers run as headless sessions; for read-only work (searching, counting, reading, reviewing) pass `taskKind: "research"` (or `"review"`) so the Worker uses a read-only sandbox (Antigravity/Grok lack read-only mode and fall back to a terminal; prefer Codex or Claude Code).',
           ...(ctx.session.policy === 'full-auto'
             ? [
-                'Full-auto can request main-workspace publication. The host asks the person to confirm the exact snapshot and target.',
+                'Full-auto can request main-workspace publication; the host asks the person to confirm the exact snapshot and target.',
               ]
             : []),
         ]

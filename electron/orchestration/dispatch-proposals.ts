@@ -333,14 +333,20 @@ export class DispatchProposalManager {
     // Refuse controls the chosen driver cannot run while the card is still open, instead of
     // approving a dispatch that then fails to start.
     const agent = overrides?.agent?.trim() ? normalizeWorkerCliId(overrides.agent) : entry.proposal.resolvedAgent;
+    const policy = overrides?.policy !== undefined ? overrides.policy : entry.proposal.policy;
     if (isHeadlessWorkerDriver(agent)) {
-      const policy = overrides?.policy !== undefined ? overrides.policy : entry.proposal.policy;
       const unsupported = headlessWorkerControlsError(agent, {
         ...(policy != null ? { policy } : {}),
         // Network the Coordinator asked for is dropped on drivers without it; only the person's own override fails.
         ...(overrides?.network === true ? { network: true } : {}),
       });
       if (unsupported) throw new OrchestrationError('operation_rejected', unsupported, { proposalId: cleanId });
+    } else if (policy === 'read-only') {
+      throw new OrchestrationError(
+        'operation_rejected',
+        `${agent} Workers run in a plain terminal and cannot enforce the read-only policy.`,
+        { proposalId: cleanId },
+      );
     }
     this.removeOpenEntry(entry);
 

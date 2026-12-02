@@ -498,3 +498,30 @@ test('v1 round-trips optional review decisions and pending publication evidence'
   assert.deepEqual(disk.runs[0].reviewDecision, reviewDecision);
   assert.deepEqual(disk.runs[0].integrationIntent.reviewDecision, reviewDecision);
 });
+
+test('v1 round-trips optional dispatch readOnly and hadWriteAccess booleans and drops invalid values', async (t) => {
+  const { file } = tempHarness(t);
+  writeFixture(file, {
+    dispatches: fixture.dispatches.map((d) => ({ ...d, readOnly: true, hadWriteAccess: true })),
+  });
+  const store = new OrchestrationStore({ resolveFile: () => file });
+  store.load();
+  assert.equal(store.getDispatchContext('dispatch_fixture')?.readOnly, true);
+  assert.equal(store.getDispatchContext('dispatch_fixture')?.hadWriteAccess, true);
+  store.updateDispatchStage('dispatch_fixture', 'done');
+  await store.flushDurable();
+  const disk = JSON.parse(readFileSync(file, 'utf8'));
+  assert.equal(disk.version, 1);
+  assert.equal(disk.dispatches[0].readOnly, true);
+  assert.equal(disk.dispatches[0].hadWriteAccess, true);
+  store.close();
+
+  writeFixture(file, {
+    dispatches: fixture.dispatches.map((d) => ({ ...d, readOnly: 'yes', hadWriteAccess: 'yes' })),
+  });
+  const sanitized = new OrchestrationStore({ resolveFile: () => file });
+  sanitized.load();
+  assert.equal('readOnly' in sanitized.getDispatchContext('dispatch_fixture'), false);
+  assert.equal('hadWriteAccess' in sanitized.getDispatchContext('dispatch_fixture'), false);
+  sanitized.close();
+});

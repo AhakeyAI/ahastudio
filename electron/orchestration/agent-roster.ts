@@ -11,7 +11,13 @@ import {
   type OrchestrationTaskKind,
 } from '../store.js';
 
-import { isHeadlessWorkerDriver, headlessWorkerSupports } from './headless-workers.js';
+import type { AgentSessionPolicy } from './agent-session-driver.js';
+import {
+  headlessWorkerControlsError,
+  headlessWorkerSupports,
+  isHeadlessWorkerDriver,
+} from './headless-workers.js';
+import { OrchestrationError } from './orchestration-types.js';
 import { normalizeWorkerCliAlias, WORKER_LAUNCH_OPTION_CATALOG, type IntegratedWorkerCliId } from './worker-launch-catalog.js';
 
 export const DEFAULT_AGENT_SPECIALTIES: Record<string, string> = {
@@ -73,6 +79,10 @@ export interface SelectAgentForTaskOptions {
   roster: readonly OrchestrationAgentRosterEntry[];
   requestedAgent?: string | null;
   taskKind?: OrchestrationTaskKind | null;
+  /** Explicit Worker permission policy (e.g. policy="read-only"); candidates unable to enforce it are excluded before ranking. */
+  policy?: AgentSessionPolicy | null;
+  /** Explicit read-only intent (e.g. policy="read-only" on debug/architecture, or policy="workspace-write" on research). */
+  readOnly?: boolean;
   coordinatorCliId?: string | null;
   /** CLI that authored the work under review; review tasks strictly avoid it first. */
   authorCliId?: string | null;
@@ -209,45 +219,104 @@ function affinityScore(cliId: string, taskKind?: OrchestrationTaskKind | null): 
   return 0;
 }
 
+const READ_ONLY_TASK_KINDS = new Set<OrchestrationTaskKind>(['research', 'review']);
+const READ_ONLY_SANDBOX_BONUS = 30;
+const PREFER_IDLE_BONUS = 12;
+const MCP_READY_TIE_BREAKER = 0.5;
+
+function entrySupportsExplicitPolicy(
+  entry: OrchestrationAgentRosterEntry,
+  policy: AgentSessionPolicy,
+): boolean {
+  if (policy === 'read-only') {
+    return Boolean(entry.readOnlySandbox ?? headlessWorkerSupports(entry.cliId, 'read-only'));
+  }
+  if (isHeadlessWorkerDriver(entry.cliId)) {
+    return headlessWorkerSupports(entry.cliId, policy);
+  }
+  return true;
+}
+
+function explicitPolicyRejectionMessage(
+  entry: OrchestrationAgentRosterEntry,
+  policy: AgentSessionPolicy,
+): string {
+  if (isHeadlessWorkerDriver(entry.cliId)) {
+    const driverErr = headlessWorkerControlsError(entry.cliId, { policy });
+    if (driverErr) return driverErr;
+  }
+  return `${entry.label} (${entry.cliId}) runs in a plain terminal and cannot enforce the ${policy} policy.`;
+}
+
+interface RankedCandidate {
+  entry: OrchestrationAgentRosterEntry;
+  score: number;
+  index: number;
+  avoidsAuthor: boolean;
+  avoidsCoordinator: boolean;
+  heterogeneousReview: boolean;
+  usedIdleBoost: boolean;
+  usedReadOnlySandboxBoost: boolean;
+  penalizedByLimit: boolean;
+}
+
+function compareWithoutLimit(a: RankedCandidate, b: RankedCandidate): number {
+  if (a.avoidsAuthor !== b.avoidsAuthor) return a.avoidsAuthor ? -1 : 1;
+  if (a.avoidsCoordinator !== b.avoidsCoordinator) return a.avoidsCoordinator ? -1 : 1;
+  if (b.score !== a.score) return b.score - a.score;
+  return a.index - b.index;
+}
+
+function compareRankedCandidates(a: RankedCandidate, b: RankedCandidate): number {
+  if (a.penalizedByLimit !== b.penalizedByLimit) return a.penalizedByLimit ? 1 : -1;
+  return compareWithoutLimit(a, b);
+}
+
 function rankCandidates(
   candidates: readonly OrchestrationAgentRosterEntry[],
   opts: {
     taskKind?: OrchestrationTaskKind | null;
+    readOnly?: boolean;
     coordinatorCliId?: string | null;
     authorCliIds?: ReadonlySet<string>;
     preferIdle?: boolean;
   },
-): Array<{ entry: OrchestrationAgentRosterEntry; score: number; heterogeneousReview: boolean; usedIdleBoost: boolean }> {
+): RankedCandidate[] {
   const authorSet = opts.authorCliIds ?? new Set<string>();
+  const isReadOnlyTask = opts.readOnly ?? Boolean(opts.taskKind && READ_ONLY_TASK_KINDS.has(opts.taskKind));
+  const isReview = opts.taskKind === 'review';
   return candidates
     .map((entry, index) => {
       let score = affinityScore(entry.cliId, opts.taskKind);
-      let heterogeneousReview = false;
-      if (opts.taskKind === 'review') {
-        if (authorSet.size > 0) {
-          if (!authorSet.has(entry.cliId)) {
-            score += 60;
-            heterogeneousReview = true;
-          }
-          if (opts.coordinatorCliId && entry.cliId !== opts.coordinatorCliId) {
-            score += 20;
-          }
-        } else if (opts.coordinatorCliId && entry.cliId !== opts.coordinatorCliId) {
-          score += 50;
-          heterogeneousReview = true;
-        }
+      const avoidsAuthor = isReview && authorSet.size > 0 && !authorSet.has(entry.cliId);
+      const avoidsCoordinator = isReview && Boolean(opts.coordinatorCliId && entry.cliId !== opts.coordinatorCliId);
+      const heterogeneousReview = isReview && (authorSet.size > 0 ? avoidsAuthor : avoidsCoordinator);
+      const usedReadOnlySandboxBoost = Boolean(isReadOnlyTask && entry.readOnlySandbox);
+      if (usedReadOnlySandboxBoost) {
+        score += READ_ONLY_SANDBOX_BONUS;
       }
       const usedIdleBoost = Boolean(opts.preferIdle && entry.idlePanes.length > 0);
       if (usedIdleBoost) {
-        score += 12;
+        score += PREFER_IDLE_BONUS;
       }
+      const penalizedByLimit = Boolean(entry.limitSignal);
       // Small tie-breaker that never overrides task affinity, review heterogeneity, or idle preference.
       if (entry.mcpReady) {
-        score += 0.5;
+        score += MCP_READY_TIE_BREAKER;
       }
-      return { entry, score, index, heterogeneousReview, usedIdleBoost };
+      return {
+        entry,
+        score,
+        index,
+        avoidsAuthor,
+        avoidsCoordinator,
+        heterogeneousReview,
+        usedIdleBoost,
+        usedReadOnlySandboxBoost,
+        penalizedByLimit,
+      };
     })
-    .sort((a, b) => (b.score !== a.score ? b.score - a.score : a.index - b.index));
+    .sort(compareRankedCandidates);
 }
 
 export function selectAgentForTask(opts: SelectAgentForTaskOptions): SelectedAgentResult {
@@ -269,6 +338,18 @@ export function selectAgentForTask(opts: SelectAgentForTaskOptions): SelectedAge
   const availableEntries = opts.roster.filter(
     (entry) => entry.available && !excluded.has(entry.cliId),
   );
+  const explicitPolicy: AgentSessionPolicy | null =
+    opts.policy ??
+    (opts.readOnly === true && !(opts.taskKind && READ_ONLY_TASK_KINDS.has(opts.taskKind))
+      ? 'read-only'
+      : null);
+  const effectiveReadOnly: boolean | undefined =
+    opts.policy !== undefined && opts.policy !== null
+      ? opts.policy === 'read-only'
+      : opts.readOnly;
+  const policyEligibleEntries = explicitPolicy
+    ? availableEntries.filter((entry) => entrySupportsExplicitPolicy(entry, explicitPolicy))
+    : availableEntries;
 
   const rawRequested = opts.requestedAgent?.trim();
   const normalizedRequested = rawRequested ? normalizeAgentCliAlias(rawRequested) : '';
@@ -277,6 +358,9 @@ export function selectAgentForTask(opts: SelectAgentForTaskOptions): SelectedAge
     opts.taskKind === 'review' && authorCliIds.size > 0
       ? availableEntries.filter((item) => !authorCliIds.has(item.cliId))
       : [];
+  const policyEligibleHeterogeneousReviewPool = explicitPolicy
+    ? heterogeneousReviewPool.filter((entry) => entrySupportsExplicitPolicy(entry, explicitPolicy))
+    : heterogeneousReviewPool;
 
   const singleInstalled = opts.roster.filter(entry => entry.installed).length === 1;
   if (opts.taskKind === 'review' && authorCliIds.size && !heterogeneousReviewPool.length && !singleInstalled) {
@@ -312,20 +396,29 @@ export function selectAgentForTask(opts: SelectAgentForTaskOptions): SelectedAge
         `异构审查必须避开作者使用的 Coding Agent (${entry.cliId})；当前仍有可用异构 Agent：${heterogeneousReviewPool.map((item) => item.cliId).join(', ')}。请使用 "auto" 或选择其他可用 Agent`,
       );
     }
+    if (explicitPolicy && !entrySupportsExplicitPolicy(entry, explicitPolicy)) {
+      throw new OrchestrationError(
+        'operation_rejected',
+        explicitPolicyRejectionMessage(entry, explicitPolicy),
+        { cliId: entry.cliId, policy: explicitPolicy },
+      );
+    }
     const fallbackPool =
       heterogeneousReviewPool.length > 0
-        ? heterogeneousReviewPool.filter((item) => item.cliId !== entry.cliId)
-        : availableEntries.filter((item) => item.cliId !== entry.cliId);
+        ? policyEligibleHeterogeneousReviewPool.filter((item) => item.cliId !== entry.cliId)
+        : policyEligibleEntries.filter((item) => item.cliId !== entry.cliId);
     const fallbacks = rankCandidates(fallbackPool, {
       taskKind: opts.taskKind,
+      readOnly: effectiveReadOnly,
       coordinatorCliId,
       authorCliIds,
       preferIdle: opts.preferIdle,
     }).map((item) => item.entry.cliId);
 
+    const limitNote = entry.limitSignal ? `（注意：当前处于限额状态 ${entry.limitSignal}）` : '';
     return {
       cliId: entry.cliId,
-      reason: `按指定选择 ${entry.label} (${entry.cliId})`,
+      reason: `按指定选择 ${entry.label} (${entry.cliId})${limitNote}`,
       model: entry.defaultModel,
       effort: entry.defaultEffort,
       idlePaneId: opts.preferIdle && entry.idlePanes.length > 0 ? entry.idlePanes[0].ptyId : null,
@@ -346,21 +439,62 @@ export function selectAgentForTask(opts: SelectAgentForTaskOptions): SelectedAge
     throw new Error('没有可用的 Coding Agent（候选 Agent 已被排除或不可用）');
   }
 
-  const autoPool = heterogeneousReviewPool.length > 0 ? heterogeneousReviewPool : availableEntries;
+  if (explicitPolicy) {
+    if (opts.taskKind === 'review' && authorCliIds.size > 0 && heterogeneousReviewPool.length > 0 && policyEligibleHeterogeneousReviewPool.length === 0) {
+      throw new OrchestrationError(
+        'operation_rejected',
+        `没有同时满足异构评审且支持策略 "${explicitPolicy}" 的可用 Coding Agent，请启用支持只读沙箱的其他 CLI 或移除显式 policy="${explicitPolicy}"。`,
+        { policy: explicitPolicy, authorCliIds: [...authorCliIds] },
+      );
+    }
+    if (policyEligibleEntries.length === 0) {
+      throw new OrchestrationError(
+        'operation_rejected',
+        `没有支持策略 "${explicitPolicy}" 的可用 Coding Agent；请启用支持该策略的 CLI（如 Codex 或 Claude Code），或改用不强制 policy="${explicitPolicy}" 的派发。`,
+        { policy: explicitPolicy },
+      );
+    }
+  }
+
+  const autoPool =
+    heterogeneousReviewPool.length > 0
+      ? policyEligibleHeterogeneousReviewPool
+      : policyEligibleEntries;
   const ranked = rankCandidates(autoPool, {
     taskKind: opts.taskKind,
+    readOnly: effectiveReadOnly,
     coordinatorCliId,
     authorCliIds,
     preferIdle: opts.preferIdle,
   });
-  const top = ranked[0];
+  const top = ranked[0]!;
+  const skippedLimitedCliIds = !top.penalizedByLimit
+    ? ranked
+        .filter((item) => item.penalizedByLimit && compareWithoutLimit(item, top) < 0)
+        .map((item) => item.entry.cliId)
+    : [];
   const reasons: string[] = [];
   if (top.heterogeneousReview) {
     if (authorCliIds.size > 0) {
-      reasons.push(`异构评审（避开实现者 ${[...authorCliIds].join('/')}）`);
+      const alsoAvoidedCoordinator = Boolean(
+        coordinatorCliId && !authorCliIds.has(coordinatorCliId) && top.avoidsCoordinator,
+      );
+      reasons.push(
+        alsoAvoidedCoordinator
+          ? `异构评审（避开实现者 ${[...authorCliIds].join('/')} 与协调者 ${coordinatorCliId}）`
+          : `异构评审（避开实现者 ${[...authorCliIds].join('/')}）`,
+      );
     } else if (coordinatorCliId) {
       reasons.push(`异构评审（避开协调者 ${coordinatorCliId}）`);
     }
+  }
+  if (top.usedReadOnlySandboxBoost) {
+    reasons.push('优先只读沙箱');
+  }
+  if (skippedLimitedCliIds.length > 0) {
+    reasons.push(`避开已限额 CLI (${skippedLimitedCliIds.join('/')})`);
+  } else if (top.penalizedByLimit) {
+    reasons.push(`候选均处于限额状态 (${top.entry.limitSignal})，降级选用`);
   }
   if (opts.taskKind) {
     reasons.push(`匹配任务类型 ${opts.taskKind}`);

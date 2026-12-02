@@ -1236,19 +1236,21 @@ export class OrchestrationWorkerLifecycleService {
     const runIsSessionCoordinated =
       AGENT_SESSION_ID.test(run.coordinatorPaneId ?? '') || this.host.isActiveSessionCoordinator(from);
     const readOnlyTask = input.readOnly === true || input.policy === 'read-only' || Boolean(reviewTarget || reviewRunTarget);
+    const explicitReadOnly = input.policy === 'read-only';
     const workerPolicy: AgentSessionPolicy = readOnlyTask ? 'read-only' : input.policy ?? 'workspace-write';
+    const rejectBeforeLaunch = async (message: string, data?: Record<string, unknown>): Promise<never> => {
+      parkLaunch();
+      if (placement.ownsWorktree && placement.worktreePath) await this.rollbackWorkerResources(undefined, placement.worktreePath);
+      if (createdTask) this.host.failTaskIfReady(task.id);
+      throw new OrchestrationError('operation_rejected', message, { cliId: launchConfig.cliId, ...data });
+    };
     if (!reusingTerminal && runIsSessionCoordinated && isHeadlessWorkerDriver(launchConfig.cliId)) {
       // An explicit control the driver cannot enforce is refused; an implied read-only tier keeps a terminal.
       const unsupported = headlessWorkerControlsError(launchConfig.cliId, {
         ...(input.policy !== undefined ? { policy: input.policy } : {}),
         ...(input.network !== undefined ? { network: input.network } : {}),
       });
-      if (unsupported) {
-        parkLaunch();
-        if (placement.ownsWorktree && placement.worktreePath) await this.rollbackWorkerResources(undefined, placement.worktreePath);
-        if (createdTask) this.host.failTaskIfReady(task.id);
-        throw new OrchestrationError('operation_rejected', unsupported, { cliId: launchConfig.cliId });
-      }
+      if (unsupported) await rejectBeforeLaunch(unsupported);
     }
     const headlessCli = !reusingTerminal && headlessWorkerSupports(launchConfig.cliId, workerPolicy)
       ? launchConfig.cliId as HeadlessWorkerDriver : null;
@@ -1256,6 +1258,16 @@ export class OrchestrationWorkerLifecycleService {
       ? Boolean(this.host.codexPilot && (runIsSessionCoordinated || (readOnlyTask && this.host.codexPilot.enabled())))
       : Boolean(headlessCli && runIsSessionCoordinated && this.host.headlessWorkers &&
         this.host.headlessWorkers.available?.(headlessCli) !== false);
+    const ptyEnforcesReadOnly = !reusingTerminal && launchConfig.cliId === 'codex' && readOnlyTask && (usePilot || explicitReadOnly);
+    if (explicitReadOnly && !(usePilot && headlessCli) && !ptyEnforcesReadOnly) {
+      const reason = reusingTerminal
+        ? `Reused terminal ${reusingTerminal} cannot enforce the read-only policy.`
+        : isHeadlessWorkerDriver(launchConfig.cliId)
+          ? headlessWorkerControlsError(launchConfig.cliId, { policy: 'read-only' }) ??
+            `${HEADLESS_DRIVER_LABELS[launchConfig.cliId]} cannot run in a read-only sandbox for this run.`
+          : `${launchConfig.cliId} Workers run in a plain terminal and cannot enforce the read-only policy.`;
+      await rejectBeforeLaunch(reason, { policy: 'read-only', retryableAutoFallback: !reusingTerminal });
+    }
     const coordinatorSession =
       (run.coordinatorPaneId && this.host.isActiveSessionCoordinator(run.coordinatorPaneId)
         ? this.host.sessionCoordinator(run.coordinatorPaneId)
@@ -1285,7 +1297,7 @@ export class OrchestrationWorkerLifecycleService {
           task,
           cliId: launchConfig.cliId,
           cwd: placement.cwd,
-          extraArgs: usePilot && headlessCli === 'codex' && readOnlyTask
+          extraArgs: ptyEnforcesReadOnly
             ? [...launchConfig.extraArgs, '--sandbox', 'read-only', '--ask-for-approval', 'on-request']
             : launchConfig.extraArgs,
         });
@@ -1334,6 +1346,7 @@ export class OrchestrationWorkerLifecycleService {
 
     let ptyId = pilot ? null : reusingTerminal ?? await spawnPane();
     let ownsPane = !pilot && !reusingTerminal;
+    const enforcedReadOnly = Boolean(pilot && workerPolicy === 'read-only') || (!pilot && ptyEnforcesReadOnly);
     let ctx: OrchestrationDispatchRecord;
     try {
       ctx = this.host.store.createDispatchContext({
@@ -1345,6 +1358,7 @@ export class OrchestrationWorkerLifecycleService {
         ...(pilot ? {
           providerSessionId: pilot.sessionId, providerCwd: pilot.cwd, workerPolicy, workerNetwork, allowSubWorkers,
         } : {}),
+        readOnly: enforcedReadOnly,
         creator: from,
         creatorRunId: run.id,
         creatorDispatchId: callerDispatch?.id ?? null,
@@ -1440,24 +1454,31 @@ export class OrchestrationWorkerLifecycleService {
     if (normalizedInputContext && (input.taskId || input.retryOfDispatchId)) {
       task = this.host.store.mergeTaskContext(task.id, normalizedInputContext);
     }
-    const makePreamble = () => this.host.buildWorkerDispatchBrief({
-      taskId: task.id,
-      dispatchId: ctx.id,
-      runId: run.id,
-      taskSpec: task.spec,
-      taskContext: task.taskContext,
-      coordinatorHandle,
-      workerHandle: ctx.assigneeHandle,
-      worktreePath: placement.worktreePath,
-      branch: placement.branch,
-      canDispatchSubWorkers: (ctx.executionMode !== 'codex-app-server' || ctx.allowSubWorkers === true) &&
-        ctx.depth < this.host.maxDepth,
-      mcpEnabled: ctx.executionMode === 'codex-app-server' || effectiveMcpEnabled,
-      headless: ctx.executionMode === 'codex-app-server',
-      leaveUncommitted: ctx.executionMode === 'codex-app-server' && workerPolicy !== 'read-only',
-      role: preambleRole,
-      reviewer: Boolean(ctx.reviewOfDispatchId || ctx.reviewOfRunId),
-    });
+    const makePreamble = () => {
+      const effectiveReadOnly = ctx.executionMode === 'codex-app-server'
+        ? ctx.workerPolicy === 'read-only'
+        : ctx.readOnly === true;
+      return this.host.buildWorkerDispatchBrief({
+        taskId: task.id,
+        dispatchId: ctx.id,
+        runId: run.id,
+        taskSpec: task.spec,
+        taskContext: task.taskContext,
+        coordinatorHandle,
+        workerHandle: ctx.assigneeHandle,
+        worktreePath: placement.worktreePath,
+        branch: placement.branch,
+        canDispatchSubWorkers: (ctx.executionMode !== 'codex-app-server' || ctx.allowSubWorkers === true) &&
+          ctx.depth < this.host.maxDepth,
+        mcpEnabled: ctx.executionMode === 'codex-app-server' || effectiveMcpEnabled,
+        headless: ctx.executionMode === 'codex-app-server',
+        leaveUncommitted: ctx.executionMode === 'codex-app-server' && workerPolicy !== 'read-only',
+        role: preambleRole,
+        reviewer: Boolean(ctx.reviewOfDispatchId || ctx.reviewOfRunId),
+        readOnly: effectiveReadOnly,
+        readOnlyIntent: readOnlyTask,
+      });
+    };
 
     let preamble = makePreamble();
     // Transfer the durable intent to the dispatch before crossing either prompt transport.
@@ -1479,9 +1500,18 @@ export class OrchestrationWorkerLifecycleService {
       if (outcome.status === 'not_accepted') {
         await pilot.session.close();
         if (this.host.disposed) throw new OrchestrationError('operation_rejected', 'Orchestration is closing.');
+        if (explicitReadOnly && !ptyEnforcesReadOnly) {
+          this.failCodexDispatch(ctx.id, 'not_accepted', outcome.reason);
+          await this.rollbackWorkerResources(undefined, placement.ownsWorktree ? placement.worktreePath : null);
+          throw new OrchestrationError(
+            'operation_rejected',
+            `${HEADLESS_DRIVER_LABELS[headlessCli!]} read-only session was not accepted and cannot fall back to an unsandboxed terminal.`,
+            { cliId: launchConfig.cliId, policy: 'read-only', retryableAutoFallback: true },
+          );
+        }
         try {
           ptyId = await spawnPane();
-          ctx = this.host.store.switchUnacceptedCodexDispatchToPane(ctx.id, ptyId);
+          ctx = this.host.store.switchUnacceptedCodexDispatchToPane(ctx.id, ptyId, { readOnly: ptyEnforcesReadOnly });
         } catch (error) {
           if (ptyId) await this.rollbackWorkerResources(ptyId);
           this.failCodexDispatch(ctx.id, 'not_accepted', outcome.reason);
@@ -2523,12 +2553,15 @@ export class OrchestrationWorkerLifecycleService {
         model: settledDispatch.model,
         effort: settledDispatch.effort,
       });
+      const respawnSandboxedCodex = settledDispatch.readOnly === true && launch.cliId === 'codex';
       const spawned = await this.host.spawnWorkerPty({
         runId: settledDispatch.runId,
         task: followUpTask,
         cliId: launch.cliId,
         cwd: settledDispatch.worktreePath ?? undefined,
-        extraArgs: launch.extraArgs,
+        extraArgs: respawnSandboxedCodex
+          ? [...launch.extraArgs, '--sandbox', 'read-only', '--ask-for-approval', 'on-request']
+          : launch.extraArgs,
       });
       if (!spawned) {
         throw new OrchestrationError(
@@ -2549,6 +2582,32 @@ export class OrchestrationWorkerLifecycleService {
     // A new wave is new work: its author set starts over with whoever writes it.
     const authorCliIds = wave ? [handoff?.cliId ?? priorAuthors.at(-1) ?? ''].filter(Boolean)
       : handoff ? [...new Set([...priorAuthors, handoff.cliId])] : settledDispatch.authorCliIds;
+    const followUpIsReviewer = Boolean(settledDispatch.reviewOfDispatchId || settledDispatch.reviewOfRunId);
+    const followUpReadOnly = session
+      ? (controls !== null
+          ? controls.policy === 'read-only'
+          : settledDispatch.workerPolicy === 'read-only')
+      : canReuseLivePane
+        ? settledDispatch.readOnly === true
+        : settledDispatch.readOnly === true && normalizeWorkerCliId(settledDispatch.cliId ?? 'claude') === 'codex';
+    const followUpReadOnlyIntent =
+      followUpReadOnly ||
+      followUpIsReviewer ||
+      (controls === null && (settledDispatch.taskKind === 'research' || settledDispatch.taskKind === 'review'));
+    const priorWasEnforcedReadOnly =
+      followUpIsReviewer ||
+      settledDispatch.isDetachedReviewWorktree === true ||
+      (settledDispatch.workerPolicy !== undefined
+        ? settledDispatch.workerPolicy === 'read-only'
+        : typeof settledDispatch.readOnly === 'boolean'
+          ? settledDispatch.readOnly
+          : settledDispatch.executionMode === 'codex-app-server' &&
+            (settledDispatch.taskKind === 'research' || settledDispatch.taskKind === 'review'));
+    const followUpHadWriteAccess =
+      !wave &&
+      !settledDispatch.releasedAt &&
+      settledDispatch.integrationStatus !== 'merged' &&
+      (settledDispatch.hadWriteAccess === true || !priorWasEnforcedReadOnly);
     let nextCtx: OrchestrationDispatchRecord;
     try {
       nextCtx = this.host.store.createDispatchContext({
@@ -2564,6 +2623,8 @@ export class OrchestrationWorkerLifecycleService {
         ...(controls ? {
           workerPolicy: controls.policy, workerNetwork: controls.network, allowSubWorkers: controls.allowSubWorkers,
         } : {}),
+        readOnly: followUpReadOnly,
+        ...(followUpHadWriteAccess ? { hadWriteAccess: true } : {}),
         creator: from,
         creatorRunId: settledDispatch.runId,
         creatorDispatchId: settledDispatch.creatorDispatchId ?? null,
@@ -2670,6 +2731,9 @@ export class OrchestrationWorkerLifecycleService {
       headless: Boolean(session),
       leaveUncommitted: controls !== null && controls.policy !== 'read-only',
       role: followUpRole,
+      reviewer: followUpIsReviewer,
+      readOnly: followUpReadOnly,
+      readOnlyIntent: followUpReadOnlyIntent,
     });
 
     if (session) {

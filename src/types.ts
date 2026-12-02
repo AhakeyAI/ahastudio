@@ -899,6 +899,10 @@ export interface OrchestrationDispatchRecord {
   providerSessionId?: string;
   /** Headless Workers only: permission tier, network access, and sub-Worker opt-in. */
   workerPolicy?: AgentSessionPolicy;
+  /** Whether the Worker's launch mode enforces a read-only sandbox (headless read-only or sandboxed Codex PTY). */
+  readOnly?: boolean;
+  /** True when a Worker in this unmerged wave had write capability before its permission tier was lowered to read-only. */
+  hadWriteAccess?: boolean;
   workerNetwork?: boolean;
   allowSubWorkers?: boolean;
   /**
