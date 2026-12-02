@@ -50,7 +50,7 @@ import { formatBoardPostForAgent, boardLookupCommands } from './board-protocol.j
 import { PermissionApprovalManager } from './permission-approvals.js';
 import type { BuildDispatchPreambleInput } from './worker-dispatch-preamble.js';
 import { mergeTaskContext, normalizeTaskContext } from './worker-brief-context.js';
-import { normalizeWorkerCliId, resolveWorkerLaunchConfig } from './worker-launch-catalog.js';
+import { normalizeWorkerCliId, resolveWorkerLaunchConfig, WORKER_LAUNCH_OPTION_CATALOG } from './worker-launch-catalog.js';
 import { WorkerTurnStopMonitor } from './worker-turn-stops.js';
 import {
   buildAdversarialReviewTask,
@@ -2243,14 +2243,14 @@ export class OrchestrationWorkerLifecycleService {
     if (source.executionMode !== 'codex-app-server') reject('Only headless Workers can be handed to another Coding Agent.');
     if (source.releasedAt) reject(`Worker dispatch ${source.id} has been released.`);
     if (source.reviewOfDispatchId || source.reviewOfRunId) reject('Adversarial reviewers are one-shot and cannot be handed off.');
-    const active = ACTIVE_DISPATCH_STATUSES.has(source.status);
-    if (active && !input.stopIfActive) {
-      reject('Stop the Worker (manage_worker action="stop") before handing its task to another Coding Agent, or pass stopIfActive=true.');
-    }
-    if (active && (source.stage === 'needs_reconciliation' || source.codexDeliveryFailure === 'unknown_acceptance')) {
+    if (source.stage === 'needs_reconciliation' || source.codexDeliveryFailure === 'unknown_acceptance') {
       // The last turn may or may not have run; a person checks it before anyone continues the task.
       reject('This Worker\'s last turn has an unknown result. A person must reconcile it before another agent continues the task.',
         { code: 'needs_reconciliation' });
+    }
+    const active = ACTIVE_DISPATCH_STATUSES.has(source.status);
+    if (active && !input.stopIfActive) {
+      reject('Stop the Worker (manage_worker action="stop") before handing its task to another Coding Agent, or pass stopIfActive=true.');
     }
     const fromCli = headlessWorkerDriver(source.assigneeHandle);
     if (!fromCli) reject('The Worker\'s Coding Agent is unknown.');
@@ -2276,6 +2276,19 @@ export class OrchestrationWorkerLifecycleService {
       reject(`${HEADLESS_DRIVER_LABELS[target]} Workers have no reasoning effort setting.`, { code: 'effort_unsupported', toCli: target });
     }
     resolveWorkerLaunchConfig({ cliId: target, model, effort });
+    const currentSession = sameCli ? this.codexWorkers.get(source.assigneeHandle) : undefined;
+    const live = currentSession?.models?.() ?? [];
+    const selected = live.find(option => option.model === (model ?? currentSession?.effectiveModel));
+    if (effort && selected && !selected.efforts.some(option => option.value === effort)) {
+      reject(`Model ${selected.model} does not offer effort ${effort}.`, { code: 'effort_unsupported' });
+    }
+    if (requestedModel && !(sameCli && requestedModel === source.model)) {
+      const roster = this.host.listCodingAgents(input.from).find(entry => entry.cliId === target);
+      const models = live.length ? live.map(option => option.model)
+        : roster?.availableModels?.length ? roster.availableModels
+        : [...(roster?.presetModels ?? WORKER_LAUNCH_OPTION_CATALOG[target].seedModels), roster?.defaultModel, roster?.cliDefaultModel];
+      if (!models.includes(requestedModel)) reject(`Unknown model "${requestedModel}" for ${target}.`, { code: 'model_unsupported' });
+    }
     const run = this.host.store.requireRun(source.runId);
     const sessionRun = AGENT_SESSION_ID.test(run.coordinatorPaneId ?? '') || this.host.isActiveSessionCoordinator(input.from);
     const available = target === 'codex'
@@ -2476,7 +2489,6 @@ export class OrchestrationWorkerLifecycleService {
     const followUpSpec = !canReuseLivePane && originalTask
       ? [
         '### Follow-up Instructions', followUpInstructions,
-        ...(handoff ? ['### Handoff Context', handoff.context] : []),
         '### Original Task', originalTask.spec,
       ].join('\n\n')
       : followUpInstructions;
@@ -2645,7 +2657,7 @@ export class OrchestrationWorkerLifecycleService {
       taskId: followUpTask.id,
       dispatchId: nextCtx.id,
       runId: settledDispatch.runId,
-      taskSpec: followUpTask.spec,
+      taskSpec: handoff ? `${followUpTask.spec}\n\n### Handoff Context\n${handoff.context}` : followUpTask.spec,
       taskContext: !handoff && (reusedPane || session) ? null : followUpTask.taskContext,
       coordinatorHandle,
       workerHandle: targetPtyId,

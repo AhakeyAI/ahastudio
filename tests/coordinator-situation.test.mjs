@@ -9,12 +9,12 @@ import {
 import { buildDispatchPreambleWithBrief } from '../dist-electron/orchestration/worker-dispatch-preamble.js';
 
 const worker = (extra = {}) => ({
-  role: 'api', cliId: 'codex', model: null, effort: null, stage: 'done', isReview: false,
-  reviewStatus: 'none', reviewRound: 0, integrationStatus: 'none', integratedTargetBranch: null,
+  role: 'api', cliId: 'codex', model: null, effort: null, stage: 'done', isReview: false, ownsWorktree: true, nativeQuestions: 0,
+  reviewStatus: 'none', reviewRound: 0, integrationStatus: 'none', integratedTargetBranch: 'aha/run/run_1',
   reviewTier: 'L1', changedFileCount: 3, reworkRounds: 0, lastOutcome: 'completed',
   openApprovals: 0, openQuestions: 0, limited: null, uncertainties: [], ...extra,
 });
-const strict = { reviewPolicy: 'strict', maxReviewRounds: 2 };
+const strict = { publicationTarget: 'main', reviewPolicy: 'strict', maxReviewRounds: 2 };
 
 test('the next step matches what the host would accept for each Worker state', () => {
   assert.match(nextCoordinatorAction(worker(), strict), /needs review first: delegate_task\(reviewOf="@api"\)/);
@@ -29,6 +29,18 @@ test('the next step matches what the host would accept for each Worker state', (
   assert.match(nextCoordinatorAction(worker({ stage: 'working', limited: 'usageLimited' }), strict), /action="handoff".*stopIfActive=true/);
   assert.match(nextCoordinatorAction(worker({ lastOutcome: 'blocked' }), strict), /action="handoff"/);
   assert.match(nextCoordinatorAction(worker({ changedFileCount: 0 }), strict), /action="release"/);
+});
+
+test('pending turns and native questions need confirmation, while settled scouts only deliver a report', () => {
+  assert.match(nextCoordinatorAction(worker({ stage: 'awaiting_review' }), strict), /report_done is still pending/);
+  assert.match(nextCoordinatorAction(worker({ nativeQuestions: 1 }), strict), /CLI question/);
+  const scout = worker({ ownsWorktree: false, changedFileCount: null });
+  assert.match(nextCoordinatorAction(scout, strict), /read the report.*release/);
+  const input = { ...strict, publicationTarget: 'release', integrationBranch: 'aha/run/run_1', events: [], headSeq: 1,
+    pendingProposals: 0, workers: [scout, worker({ role: 'writer', integrationStatus: 'merged' })] };
+  assert.match(formatCoordinatorSituation(input), /finalize_run_integration into release/);
+  assert.doesNotMatch(formatCoordinatorSituation({ ...input, publicationTarget: null }), /finalize_run_integration/);
+  assert.doesNotMatch(formatCoordinatorSituation({ ...input, workers: [scout] }), /finalize_run_integration/);
 });
 
 test('the situation lists open Workers, collapses integrated ones and points to the main-publication gate', () => {
@@ -53,7 +65,7 @@ test('the situation lists open Workers, collapses integrated ones and points to 
     headSeq: 12, ...strict, integrationBranch: 'aha/run/run_1', pendingProposals: 0, events: [],
     workers: [worker({ integrationStatus: 'merged' }), worker({ role: 'ui', integrationStatus: 'merged' })],
   });
-  assert.match(done, /All Workers are on aha\/run\/run_1: inspect_run_diff, give the four-section brief, then ask the person to confirm finalize_run_integration into main/);
+  assert.match(done, /All implementation Workers are on aha\/run\/run_1: inspect_run_diff, give the four-section brief, then ask the person to confirm finalize_run_integration into main/);
   assert.doesNotMatch(done, /Workers:/);
 
   const long = formatCoordinatorSituation({
@@ -82,6 +94,10 @@ test('the Worker preamble carries the territory map and working rules, which rev
   for (const rule of ['spend ~30 seconds checking', '3-line plan', 'post the contract change on the board first',
     'same error survives 2 attempts', 'outcome "blocked"', '`uncertainties`']) assert.ok(preamble.includes(rule), rule);
 
+  const many = Array.from({ length: 7 }, (_, i) => ({ role: 'owner' + i, taskTitle: 'Task', files: ['src/' + i + '.ts'] }));
+  const withOwners = activePeers => buildDispatchPreambleWithBrief({ ...base, headless: true, sharedContext: { activePeers } }).preamble;
+  assert.match(withOwners(many), /@owner6 .*src\/6\.ts/);
+  assert.match(withOwners(many.map(peer => ({ ...peer, files: ['long-path/'.repeat(45)] }))), /Ask the coordinator for the full file assignments/);
   const review = buildDispatchPreambleWithBrief({ ...base, reviewer: true }).preamble;
   assert.doesNotMatch(review, /3-line plan|uncertainties/);
 });

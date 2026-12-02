@@ -12,6 +12,8 @@ export interface CoordinatorSituationWorker {
   effort: string | null;
   stage: OrchestrationDispatchStage;
   isReview: boolean;
+  ownsWorktree: boolean;
+  nativeQuestions: number;
   reviewStatus: OrchestrationReviewStatus;
   reviewRound: number;
   integrationStatus: OrchestrationIntegrationStatus;
@@ -19,7 +21,7 @@ export interface CoordinatorSituationWorker {
   /** From the Worker's latest report; null before it reported a diff. */
   reviewTier: 'L0' | 'L1' | 'L2' | null;
   changedFileCount: number | null;
-  /** Follow-up turns after the first dispatch (rework, handoffs, waves). */
+  /** Follow-ups to blocked, failed or rejected work in this integration wave. */
   reworkRounds: number;
   lastOutcome: string | null;
   openApprovals: number;
@@ -41,6 +43,7 @@ export interface CoordinatorSituationInput {
   maxReviewRounds: number;
   /** The Run's isolated integration branch while it is live. */
   integrationBranch: string | null;
+  publicationTarget: string | null;
   pendingProposals: number;
   events: readonly CoordinatorSituationEvent[];
   workers: readonly CoordinatorSituationWorker[];
@@ -63,9 +66,10 @@ function tag(worker: CoordinatorSituationWorker): string {
 }
 
 function workerState(worker: CoordinatorSituationWorker): string {
+  if (worker.stage === 'awaiting_review') return 'turn ended, awaiting confirmation';
   if (worker.isReview) return RUNNING_STAGES.has(worker.stage) ? 'reviewing' : worker.stage;
   if (worker.stage === 'needs_reconciliation') return 'result unknown';
-  if (worker.openQuestions > 0) return 'asking';
+  if (worker.openQuestions || worker.nativeQuestions) return 'asking';
   if (worker.openApprovals > 0) return 'waiting approval';
   if (worker.limited) return worker.limited === 'usageLimited' ? 'usage limited' : 'budget limited';
   if (RUNNING_STAGES.has(worker.stage)) return 'running';
@@ -79,10 +83,12 @@ function workerState(worker: CoordinatorSituationWorker): string {
 export function nextCoordinatorAction(worker: CoordinatorSituationWorker, input: Pick<CoordinatorSituationInput, 'reviewPolicy' | 'maxReviewRounds'>): string {
   const role = `@${worker.role}`;
   const upgrade = `manage_worker(role="${role}", action="handoff", model/effort/agent)`;
-  if (worker.isReview) return RUNNING_STAGES.has(worker.stage) ? 'wait for its verdict' : 'none (one-shot reviewer)';
   if (worker.stage === 'needs_reconciliation') return 'ask the person to reconcile it; never resend the turn';
+  if (worker.nativeQuestions) return 'ask the person to answer the CLI question in the Worker session';
   if (worker.openQuestions > 0) return `answer with message_worker(role="${role}", questionId=…)`;
   if (worker.openApprovals > 0) return `manage_worker(role="${role}", action="approve" | "deny")`;
+  if (worker.stage === 'awaiting_review') return 'inspect the final output and confirm the result; report_done is still pending';
+  if (worker.isReview) return RUNNING_STAGES.has(worker.stage) ? 'wait for its verdict' : 'none (one-shot reviewer)';
   if (worker.limited) return `continue elsewhere: ${upgrade} with stopIfActive=true`;
   if (RUNNING_STAGES.has(worker.stage)) return 'wait for report_done';
   if (worker.stage === 'failed' || worker.stage === 'stopped' ||
@@ -90,6 +96,7 @@ export function nextCoordinatorAction(worker: CoordinatorSituationWorker, input:
     return `rework with message_worker or ${upgrade}`;
   }
   if (worker.integrationStatus === 'merged') return 'none';
+  if (!worker.ownsWorktree) return `read the report, then manage_worker(role="${role}", action="release")`;
   if (worker.integrationStatus === 'conflict') return `resolve the conflict: message_worker(role="${role}") to rebase, or ask the person`;
   if (worker.changedFileCount === 0) return `no changes: manage_worker(role="${role}", action="release")`;
   switch (worker.reviewStatus) {
@@ -122,7 +129,7 @@ export function formatCoordinatorSituation(input: CoordinatorSituationInput): st
   if (events.length > 0) {
     lines.push(`New: ${events.map((e) => `#${e.seq} @${e.from.replace(/^@+/, '')} ${e.kind}: ${oneLine(e.text, 80)}`).join(' · ')}`);
   }
-  const visible = input.workers.filter((w) => !w.isReview || RUNNING_STAGES.has(w.stage));
+  const visible = input.workers.filter((w) => !w.isReview || !['done', 'failed', 'stopped', 'released'].includes(w.stage));
   const integrated = visible.filter((w) => !w.isReview && w.integrationStatus === 'merged' && !RUNNING_STAGES.has(w.stage));
   const open = visible.filter((w) => !integrated.includes(w));
   if (open.length > 0) lines.push('Workers:');
@@ -141,14 +148,15 @@ export function formatCoordinatorSituation(input: CoordinatorSituationInput): st
     }
   }
   if (open.length > MAX_WORKERS) lines.push(`- … ${open.length - MAX_WORKERS} more (team_status)`);
-  if (integrated.length > 0) {
-    const target = input.integrationBranch ?? integrated[0]!.integratedTargetBranch ?? 'the target branch';
-    lines.push(`Integrated into ${target}: ${integrated.map((w) => `@${w.role}`).join(', ')}`);
+  for (const target of new Set(integrated.map(w => w.integratedTargetBranch))) {
+    const roles = integrated.filter(w => w.integratedTargetBranch === target).map(w => `@${w.role}`);
+    lines.push(`Integrated into ${target ?? 'the target branch'}: ${roles.join(', ')}`);
   }
   if (input.pendingProposals > 0) lines.push(`Pending dispatch proposals: ${input.pendingProposals}`);
-  const writers = visible.filter((w) => !w.isReview);
-  if (input.integrationBranch && writers.length > 0 && writers.every((w) => integrated.includes(w))) {
-    lines.push(`All Workers are on ${input.integrationBranch}: inspect_run_diff, give the four-section brief, then ask the person to confirm finalize_run_integration into main.`);
+  const writers = visible.filter(w => !w.isReview && (w.ownsWorktree || w.integrationStatus === 'merged'));
+  if (input.publicationTarget && input.integrationBranch && writers.length > 0 && writers.every(w => integrated.includes(w) && w.integratedTargetBranch === input.integrationBranch)) {
+    // Keep the publication gate visible when the roster exceeds the wake-up budget.
+    lines.splice(1, 0, `All implementation Workers are on ${input.integrationBranch}: inspect_run_diff, give the four-section brief, then ask the person to confirm finalize_run_integration into ${input.publicationTarget}.`);
   }
   const text = lines.join('\n');
   return text.length <= COORDINATOR_SITUATION_MAX_CHARS ? text : `${text.slice(0, COORDINATOR_SITUATION_MAX_CHARS - 1)}…`;

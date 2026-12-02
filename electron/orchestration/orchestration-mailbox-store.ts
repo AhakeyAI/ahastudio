@@ -104,8 +104,22 @@ export class OrchestrationMailboxStore extends OrchestrationStoreSlice {
 
   listBoardPosts(
     runId: string,
-    opts?: { since?: number; seqs?: readonly number[]; limit?: number; matches?: (post: OrchestrationMessageRecord) => boolean }
+    opts?: { includeUncertainties?: boolean; since?: number; seqs?: readonly number[]; limit?: number; matches?: (post: OrchestrationMessageRecord) => boolean }
   ): OrchestrationMessageRecord[] {
+    const project = (record: OrchestrationMessageRecord) => {
+      const post = cloneMessageRecord(record);
+      if (opts?.includeUncertainties || !post.artifacts?.uncertainties) return post;
+      delete post.artifacts.uncertainties;
+      // Earlier builds also stored this private field in the serialized payload.
+      if (post.payload) {
+        try {
+          const payload = JSON.parse(post.payload);
+          delete payload.uncertainties;
+          post.payload = JSON.stringify(payload);
+        } catch { post.payload = null; }
+      }
+      return post;
+    };
     const since = opts?.since;
     const useSince = !opts?.seqs?.length && typeof since === 'number' && Number.isFinite(since);
     const after = useSince ? Math.max(0, Math.floor(since)) : undefined;
@@ -125,13 +139,13 @@ export class OrchestrationMailboxStore extends OrchestrationStoreSlice {
       const seqSet = new Set(opts.seqs);
       return allForRun
         .filter((msg) => msg.boardSeq !== undefined && seqSet.has(msg.boardSeq))
-        .map(cloneMessageRecord);
+        .map(project);
     }
 
     const limit = Math.max(1, Math.min(500, Math.floor(opts?.limit ?? 50)));
-    if (after !== undefined) return allForRun.slice(0, limit).map(cloneMessageRecord);
+    if (after !== undefined) return allForRun.slice(0, limit).map(project);
 
-    return allForRun.slice(-limit).map(cloneMessageRecord);
+    return allForRun.slice(-limit).map(project);
   }
 
   hasUnreadReportFromDispatch(dispatchId: string): boolean {

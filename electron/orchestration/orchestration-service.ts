@@ -1651,7 +1651,6 @@ export class OrchestrationService {
         taskTitle: this.store.redactDispatchCredentials(peerTask?.taskTitle || head.taskId),
         ...(holdsTerritory ? { files } : {}),
       });
-      if (activePeers.length >= 8) break;
     }
 
     const redact = (text: string) => this.store.redactDispatchCredentials(text);
@@ -3222,7 +3221,6 @@ export class OrchestrationService {
         ...(summary ? { summary } : {}),
         ...(effectiveArtifacts?.reviewVerdict ? { verdict: effectiveArtifacts.reviewVerdict } : {}),
         ...(effectiveArtifacts?.reviewFindings ? { findings: effectiveArtifacts.reviewFindings } : {}),
-        ...(uncertainties.length > 0 ? { uncertainties } : {}),
       },
       capability: input.capability,
       fromRole: workerRole,
@@ -4913,7 +4911,8 @@ export class OrchestrationService {
       r && (r.coordinatorPaneId === coordinatorId || r.coordinatorHandle === coordinatorId));
     if (!run) return null;
     const heads = new Map<string, OrchestrationDispatchRecord>();
-    for (const d of this.store.listDispatches({ runId: run.id })) {
+    const dispatches = this.store.listDispatches({ runId: run.id });
+    for (const d of dispatches) {
       const head = this.store.resolveDispatchLineage(d.id) ?? d;
       heads.set(head.id, head);
     }
@@ -4922,7 +4921,15 @@ export class OrchestrationService {
       if (head.releasedAt && head.integrationStatus !== 'merged') continue;
       // Nearest first, starting with the head itself.
       const lineage = this.store.listDispatchAncestorIds(head.id);
-      const report = lineage.map((id) => this.store.findLatestWorkerDoneMessage(id)).find(Boolean);
+      const report = this.store.findLatestWorkerDoneMessage(head.id);
+      let reworkRounds = 0;
+      for (const id of lineage.slice(1)) {
+        const prior = this.store.getDispatchContext(id);
+        if (!prior || prior.integrationStatus === 'merged' || prior.residentAfterIntegration) break;
+        if (prior.reviewStatus === 'rejected' || prior.reviewStatus === 'escalated' ||
+          (prior.status === 'failed' && prior.lastFailureReason !== 'worker_stopped') ||
+          this.store.getTask(prior.taskId)?.status === 'blocked') reworkRounds++;
+      }
       let lastOutcome: string | null = null;
       try {
         const outcome = report?.payload ? (JSON.parse(report.payload) as { outcome?: unknown }).outcome : undefined;
@@ -4934,7 +4941,9 @@ export class OrchestrationService {
       workers.push({
         role: this.delegation.resolveRoleNameForDispatch(head) || summary.task?.displayName?.trim().replace(/^@+/, '') || head.id,
         cliId: head.cliId ?? null, model: head.model ?? null, effort: head.effort ?? null,
-        stage: summary.stage,
+        stage: head.stage === 'needs_reconciliation' || head.codexDeliveryFailure === 'unknown_acceptance' ? 'needs_reconciliation' : summary.stage,
+        ownsWorktree: Boolean(head.ownsWorktree),
+        nativeQuestions: summary.openNativeQuestions.length,
         isReview: Boolean(head.reviewOfDispatchId || head.reviewOfRunId),
         reviewStatus: head.reviewStatus ?? 'none',
         reviewRound: head.reviewRound ?? 0,
@@ -4942,19 +4951,24 @@ export class OrchestrationService {
         integratedTargetBranch: head.integratedTargetBranch ?? null,
         reviewTier: report?.artifacts?.reviewTier ?? null,
         changedFileCount: typeof report?.artifacts?.changedFileCount === 'number' ? report.artifacts.changedFileCount : null,
-        reworkRounds: lineage.length - 1,
+        reworkRounds,
         lastOutcome: ACTIVE_DISPATCH_STATUSES.has(head.status) ? null : lastOutcome,
         openApprovals: summary.openApprovals.length,
-        openQuestions: summary.openQuestions.length + summary.openNativeQuestions.length,
+        openQuestions: summary.openQuestions.length,
         limited: this.workers.getWorkerGoalLimit(head.assigneeHandle) ?? null,
         uncertainties: report?.artifacts?.uncertainties ?? [],
       });
     }
+    const reviewAllowsPublication = !run.runReviewStatus || run.runReviewStatus === 'none' ||
+      (run.runReviewStatus === 'passed' && Boolean(run.runReviewSnapshotOid));
+    const workersSettled = !dispatches.some(d => ACTIVE_DISPATCH_STATUSES.has(d.status));
     const text = formatCoordinatorSituation({
       headSeq: this.store.getHeadBoardSeq(run.id),
       reviewPolicy: this.getReviewPolicy(),
       maxReviewRounds: MAX_ADVERSARIAL_REVIEW_ROUNDS,
       integrationBranch: this.integration.isRunIntegrationBranchLive(run) ? run.integrationBranch ?? null : null,
+      publicationTarget: !run.integrationIntent && workersSettled && reviewAllowsPublication
+        ? run.integrationBaseBranch ?? null : null,
       pendingProposals: this.proposals.listPendingProposals({ runId: run.id }).length,
       events: msgs.filter((m) => m.runId === run.id).map((m) => ({
         seq: m.boardSeq ?? m.seq,
