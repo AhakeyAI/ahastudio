@@ -2,6 +2,8 @@
 // Providers translate their wire events into WorkerTimelineEvent; this module owns
 // state, redaction, size caps, patches, and archival trimming.
 
+import type { AgentSessionPolicy } from './agent-session-driver.js';
+
 export type WorkerTimelineTurnStatus = 'running' | 'completed' | 'interrupted' | 'failed';
 export type WorkerTimelineItemStatus = 'running' | 'completed' | 'failed' | 'declined';
 export type WorkerTimelineApprovalStatus = 'pending' | 'approved' | 'denied' | 'expired';
@@ -121,6 +123,11 @@ export type WorkerTimelineItem =
 
 export type WorkerTimelineItemKind = WorkerTimelineItem['kind'];
 
+export interface WorkerTimelineAttachment {
+  kind: 'skill' | 'image' | 'file';
+  name: string;
+}
+
 export interface WorkerTimelineTurn {
   /** Unique per timeline; a dispatch can own several turns (mailbox wake-ups). */
   key: string;
@@ -128,6 +135,14 @@ export interface WorkerTimelineTurn {
   turnId: string | null;
   generation: number;
   prompt: string;
+  /** `system`: AhaStation started the turn (a wake-up), not the person or a dispatch brief. */
+  origin?: 'system';
+  /** True when `/clear` started a fresh provider thread before this turn while keeping prior history visible. */
+  freshContext?: boolean;
+  /** Marks control turns initiated by slash commands (`/compact`, `/goal`). */
+  commandKind?: 'compact' | 'goal';
+  /** Skills and images sent with the prompt, by name. */
+  attachments?: WorkerTimelineAttachment[];
   startedAt: number;
   completedAt: number | null;
   status: WorkerTimelineTurnStatus;
@@ -144,6 +159,9 @@ export interface WorkerTimelineSnapshot {
   cliId: string;
   model: string | null;
   readOnly: boolean;
+  /** Absent on timelines saved before per-Worker controls: `readOnly` decides, with network off. */
+  policy?: AgentSessionPolicy;
+  network?: boolean;
   alive: boolean;
   seq: number;
   turns: WorkerTimelineTurn[];
@@ -362,9 +380,13 @@ export interface WorkerTimelineOptions {
   cliId: string;
   model: string | null;
   readOnly: boolean;
+  policy?: AgentSessionPolicy;
+  network?: boolean;
   redact?: (text: string) => string;
   now?: () => number;
   onPatch?: (patch: WorkerTimelineChange) => void;
+  /** Earlier turns to continue from, e.g. a session saved before the app restarted. */
+  initial?: WorkerTimelineSnapshot;
 }
 
 /** One mutation's effect; item and turn are live references, cloned when a patch is flushed. */
@@ -390,12 +412,34 @@ export class WorkerTimeline {
       cliId: options.cliId,
       model: options.model,
       readOnly: options.readOnly,
+      ...(options.policy !== undefined ? { policy: options.policy } : {}),
+      ...(options.network !== undefined ? { network: options.network } : {}),
       alive: true,
       seq: 0,
     };
     this.redact = options.redact ?? ((text) => text);
     this.now = options.now ?? Date.now;
     this.onPatch = options.onPatch;
+    if (options.initial) this.restore(options.initial);
+  }
+
+  private restore(initial: WorkerTimelineSnapshot): void {
+    this.header.providerSessionId = initial.providerSessionId;
+    if (initial.policy !== undefined && this.header.policy === undefined) this.header.policy = initial.policy;
+    if (initial.network !== undefined && this.header.network === undefined) this.header.network = initial.network;
+    for (const turn of structuredClone(initial.turns)) {
+      // A turn still running when the snapshot was taken can never finish now.
+      if (turn.status === 'running') {
+        turn.status = 'interrupted';
+        turn.stopReason = 'interrupted';
+        turn.completedAt ??= turn.startedAt;
+        for (const item of turn.items) {
+          if ('status' in item && item.status === 'running') item.status = 'failed';
+        }
+      }
+      this.turns.push(turn);
+      this.generation = Math.max(this.generation, turn.generation);
+    }
   }
 
   get workerHandle(): string { return this.header.workerHandle; }
@@ -410,12 +454,19 @@ export class WorkerTimeline {
     return this.turns.some((turn) => turn.dispatchId === dispatchId);
   }
 
-  setMeta(meta: Partial<Pick<WorkerTimelineHeader, 'alive' | 'providerSessionId' | 'model'>>): void {
+  setMeta(
+    meta: Partial<Pick<WorkerTimelineHeader, 'alive' | 'providerSessionId' | 'model' | 'readOnly' | 'policy' | 'network'>>,
+  ): void {
     Object.assign(this.header, meta);
+    if (meta.policy !== undefined) this.header.readOnly = meta.policy === 'read-only';
     this.changed(null, null);
   }
 
-  beginTurn(input: { dispatchId: string; prompt: string; startedAt?: number }): WorkerTimelineTurn {
+  beginTurn(input: {
+    dispatchId: string; prompt: string; startedAt?: number; origin?: 'system';
+    freshContext?: boolean; commandKind?: 'compact' | 'goal';
+    attachments?: readonly WorkerTimelineAttachment[];
+  }): WorkerTimelineTurn {
     const running = this.activeTurn;
     if (running) this.finishTurn(running, { status: 'interrupted', stopReason: 'superseded' });
     this.generation += 1;
@@ -425,6 +476,12 @@ export class WorkerTimeline {
       turnId: null,
       generation: this.generation,
       prompt: capHead(this.redact(input.prompt), TIMELINE_LIMITS.prompt),
+      ...(input.origin ? { origin: input.origin } : {}),
+      ...(input.freshContext ? { freshContext: true } : {}),
+      ...(input.commandKind ? { commandKind: input.commandKind } : {}),
+      ...(input.attachments?.length
+        ? { attachments: input.attachments.map((item) => ({ kind: item.kind, name: capHead(this.redact(item.name), 200) })) }
+        : {}),
       startedAt: input.startedAt ?? this.now(),
       completedAt: null,
       status: 'running',

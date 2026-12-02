@@ -1,8 +1,10 @@
+import { boardLookupCommands } from './board-protocol.js';
 import {
   deliverPromptToPty,
   type PtyWriteFn,
 } from '../agent/agent-prompt-delivery.js';
 import type { AgentPaneStatus, AgentStatusStore } from '../agent/agent-status-store.js';
+import type { TurnDelivery } from './agent-session-driver.js';
 import { formatMessagePointer } from './orchestration-messaging.js';
 import type { RuntimeMessageWaiters } from './mailbox-waiters.js';
 import { ACTIVE_DISPATCH_STATUSES } from './orchestration-lifecycle-graph.js';
@@ -12,6 +14,7 @@ import { ORCHESTRATION_DELIVERY_BATCH_LIMIT } from './orchestration-types.js';
 
 export interface MailboxPointerDeliveryDependencies {
   store: OrchestrationStore;
+  onReceipt?: (runId: string) => void;
   waiters: RuntimeMessageWaiters;
   agentStatusStore: AgentStatusStore;
   writePty: PtyWriteFn;
@@ -24,9 +27,15 @@ export interface MailboxPointerDeliveryDependencies {
   findPendingBoardPostsForPane?: (ptyId: string) => OrchestrationMessageRecord[];
   shouldDeliverMessageToPane?: (msg: OrchestrationMessageRecord, ptyId: string) => boolean;
   formatDirectDeliveryText?: (msgs: OrchestrationMessageRecord[], ptyId: string) => string | null;
+  /**
+   * Targets woken by starting a whole turn instead of typing into a terminal (orchestrating Agent
+   * sessions); null for terminal panes. Delivery waits until the target is idle.
+   */
+  turnTarget?: (id: string) => { idle: boolean; startTurn: (prompt: string) => Promise<TurnDelivery> } | null;
   cliCommand?: string;
   debounceMs?: number;
   settleDelayMs?: number;
+  enabled?: () => boolean;
 }
 
 interface PaneDeliveryState {
@@ -48,9 +57,11 @@ export class MailboxPointerDelivery {
     this.settleDelayMs = deps.settleDelayMs ?? 120;
     this.cliCommand = deps.cliCommand ?? 'aha';
 
-    this.disposeStatusListener = deps.agentStatusStore.onChange((status) => {
-      this.handlePaneStatusChange(status);
-    });
+    this.disposeStatusListener = deps.enabled?.() === false
+      ? () => {}
+      : deps.agentStatusStore.onChange((status) => {
+          this.handlePaneStatusChange(status);
+        });
   }
 
   private getOrCreateState(ptyId: string): PaneDeliveryState {
@@ -67,7 +78,7 @@ export class MailboxPointerDelivery {
   }
 
   private handlePaneStatusChange(paneStatus: AgentPaneStatus): void {
-    if (this.disposed) return;
+    if (this.disposed || this.deps.enabled?.() === false) return;
 
     const state = this.paneStates.get(paneStatus.ptyId);
     if (!this.isPaneAlive(paneStatus.ptyId)) {
@@ -240,6 +251,8 @@ export class MailboxPointerDelivery {
 
   private isPaneSettledForPointer(ptyId: string): boolean {
     if (!this.isPaneAlive(ptyId)) return false;
+    const target = this.deps.turnTarget?.(ptyId);
+    if (target) return target.idle;
     const pane = this.deps.agentStatusStore.get(ptyId);
     if (!pane) return false;
     // Notices end with Enter; a plain shell would try to run them as a command.
@@ -248,14 +261,14 @@ export class MailboxPointerDelivery {
   }
 
   notifyMessageArrived(mailboxHandle: string): void {
-    if (this.disposed) return;
+    if (this.disposed || this.deps.enabled?.() === false) return;
     for (const ptyId of this.resolvePanesForMailbox(mailboxHandle)) {
       this.scheduleRedriveForPane(ptyId);
     }
   }
 
   scheduleRedriveForPane(ptyId: string): void {
-    if (this.disposed) return;
+    if (this.disposed || this.deps.enabled?.() === false) return;
     const state = this.getOrCreateState(ptyId);
     const writer = this.deps.captureWriter?.(ptyId) ?? this.deps.writePty;
     if (state.timer !== null) {
@@ -369,7 +382,7 @@ export class MailboxPointerDelivery {
   }
 
   async flushPane(ptyId: string, writer = this.deps.captureWriter?.(ptyId) ?? this.deps.writePty): Promise<boolean> {
-    if (this.disposed) return false;
+    if (this.disposed || this.deps.enabled?.() === false) return false;
     const state = this.getOrCreateState(ptyId);
     if (state.inFlight) return false;
 
@@ -397,22 +410,15 @@ export class MailboxPointerDelivery {
 
     try {
       let promptText: string;
+      let inline = false;
       if (mcpEnabled) {
         const directText = this.deps.formatDirectDeliveryText?.(eligible, ptyId)?.trim() || '';
         if (directText) {
           promptText = directText;
+          inline = true;
         } else {
-          const seqs = eligible
-            .map((m) => m.boardSeq ?? m.seq)
-            .filter((n) => Number.isFinite(n))
-            .sort((a, b) => a - b);
-          const minSeq = seqs[0] ?? 1;
-          const maxSeq = seqs[seqs.length - 1] ?? minSeq;
-          const rangeText = minSeq === maxSeq ? `#${minSeq}` : `#${minSeq}-#${maxSeq}`;
-          const sinceSeq = memberInfo
-            ? this.deps.store.getMemberCursor(memberInfo.runId, memberInfo.memberKey).lastReadSeq
-            : Math.max(0, minSeq - 1);
-          promptText = `[Board 有 ${eligible.length} 条 @你的新消息 (${rangeText})] 请调用 read_board(since=${sinceSeq}) 查看。`;
+          const lookup = boardLookupCommands(eligible) ?? 'read_board';
+          promptText = `[Board 有 ${eligible.length} 条 @你的新消息] 请调用 ${lookup} 查看。`;
         }
       } else {
         promptText = formatMessagePointer(
@@ -422,21 +428,33 @@ export class MailboxPointerDelivery {
           held?.id
         );
       }
-      const res = await deliverPromptToPty(
-        {
-          ptyId,
-          prompt: promptText.trim(),
-          submit: true,
-          settleDelayMs: this.settleDelayMs,
-          agentId: this.deps.agentStatusStore.get(ptyId)?.agentId ?? null,
-          isPaneAlive: this.deps.isPaneAlive ? () => this.deps.isPaneAlive!(ptyId) : undefined,
-        },
-        writer
-      );
+      const target = this.deps.turnTarget?.(ptyId);
+      // After unknown acceptance the agent may already have the messages; sending them again
+      // would repeat the wake-up, so only a turn that never started gives them back.
+      const native = target ? await target.startTurn(promptText.trim()) : null;
+      const res = native
+        ? { ok: native.status !== 'not_accepted' }
+        : await deliverPromptToPty(
+          {
+            ptyId,
+            prompt: promptText.trim(),
+            submit: true,
+            settleDelayMs: this.settleDelayMs,
+            agentId: this.deps.agentStatusStore.get(ptyId)?.agentId ?? null,
+            isPaneAlive: this.deps.isPaneAlive ? () => this.deps.isPaneAlive!(ptyId) : undefined,
+          },
+          writer
+        );
       if (!res.ok) {
         this.deps.store.markAsUndeliveredForConsumer(ids, ptyId);
         state.deferredUntilIdle = true;
         return false;
+      }
+      if (memberInfo && native?.status !== 'unknown_acceptance') {
+        if (inline) this.deps.store.recordBoardRead(memberInfo.runId, memberInfo.memberKey, ids);
+        if (this.deps.store.recordBoardReceipt(ids, memberInfo.memberKey, inline ? 'delivered' : 'notified')) {
+          this.deps.onReceipt?.(memberInfo.runId);
+        }
       }
       if (mcpEnabled && memberInfo) {
         let maxBoardSeq = 0;

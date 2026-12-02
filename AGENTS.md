@@ -61,17 +61,42 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
 
 - Headless Workers authenticate with their own `AHA_WORKER_ID` / `AHA_WORKER_TOKEN`; they have
   `assigneePaneId = null`, `ownsPane = false`, and `providerSessionId` = the provider thread id.
+- Session-coordinated Codex Workers run headless: read-only tasks use `read-only` and writable
+  tasks use `workspace-write`, with the sandbox rooted at the Worker's working directory (its
+  worktree when isolated).
 - A finished turn never settles a dispatch. Only `report_done` does; otherwise the turn ends as
   "pending confirmation" with the final text and a redacted diff.
 - Delivery failures: only `not_accepted` (failed before the turn started) may fall back to PTY.
   `unknown_acceptance` (timeout or disconnect after sending) must never be re-sent to a PTY.
 - In-page human takeover is single-writer: confirm the previous controller has stopped sending
   before unlocking input or resuming in place.
+- Orchestration state schema policy: adding optional fields does not bump `ORCHESTRATION_STATE_VERSION`;
+  bump it only when older code would misread the file or lose semantics, then add a
+  `migrations[oldVersion]` step, read and write the new shape in `hydrateOrchestrationState` /
+  `exportOrchestrationState` (unknown fields are dropped by serialization), and add a fixture test
+  that round-trips through a write. The first bump must wait at least one release
+  after the migration framework ships, because older builds still quarantine newer files. Snapshots
+  from newer versions open read-only: history is visible, but orchestration mutations and startup
+  recovery side effects stay disabled.
 
 ## Code map
 
 - `electron/orchestration/` — orchestration core (`orchestration-service.ts`, store, coordinator,
   MCP server `aha-mcp-server.cjs`, Codex app-server pilot, worker timeline).
+  `orchestration-state-migrations.ts` owns the snapshot schema version and migration steps.
+- `electron/orchestration/orchestration-store.ts` is a Facade over `orchestration-lifecycle-store.ts`,
+  `orchestration-mailbox-store.ts` and `orchestration-security-store.ts`, which share one state and
+  writer via `orchestration-state-repository.ts`. Group multi-entity writes in `store.runMutation(fn)`
+  (synchronous, validate before mutating, no rollback) and `await store.flushDurable()` before
+  crash-sensitive side effects (queue claims, integration intent, reconciliation evidence).
+- `orchestration-service.ts` keeps auth, runs/tasks, messaging and the coordinator loop, and delegates to
+  `board-service.ts`, `review-service.ts`, `integration-service.ts`, `delegation-service.ts` and
+  `worker-lifecycle-service.ts` (receipt text: `orchestration-text-views.ts`). Each sub-service reaches
+  the service only through its explicit `*Host` interface and imports it as a type only.
+- `cleanup-outbox.ts` in `electron/orchestration/` persists and retries only Git cleanup intents; `cleanup-git.ts` verifies ownership, worktree identity, liveness fences and branch CAS.
+- `run-overview.ts` derives the Board overview (member lifecycle, delivery threads, visuals, alerts) and
+  `board-assets.ts` resolves `Screenshot:` board lines by asset id inside the run's workspaces;
+  renderer reads go through `src/lib/orchestration-transport.ts` (IPC today, remote-ready contract).
 - `src/components/AgentSessionView.tsx` + `src/components/agent-session/` — headless Worker
   session UI; pure logic lives in `src/lib/worker-timeline-model.ts` and
   `src/lib/timeline-scroll-anchoring.ts`.

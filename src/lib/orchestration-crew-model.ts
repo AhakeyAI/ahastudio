@@ -1,5 +1,6 @@
 import type {
   AgentPaneStatus,
+  AgentSessionPolicy,
   OrchestrationDispatchProposal,
   OrchestrationDispatchRecord,
   OrchestrationDispatchStage,
@@ -9,6 +10,7 @@ import type {
   OrchestrationSnapshot,
   OrchestrationTaskRecord,
   WorkerApprovalPayload,
+  WorkerNativeQuestionPayload,
 } from '../types';
 import { isSamePath } from './git-panel-model';
 import { shortId, taskTitle, type StatusTone } from './orchestration-view';
@@ -37,6 +39,16 @@ export interface CrewMemberEntry {
   retained: boolean;
   isSettled: boolean;
   needsAttention: boolean;
+  /** Headless Workers: the tier and network access their next turn runs with. */
+  workerControls?: {
+    policy: AgentSessionPolicy;
+    network: boolean;
+    allowSubWorkers: boolean;
+    /** Reviews stay read-only without network access. */
+    locked: boolean;
+    /** Only a live Worker between turns can switch; the service refuses anything else. */
+    changeable: boolean;
+  };
 }
 
 export interface CrewPeerEntry {
@@ -63,6 +75,7 @@ export interface PaneCrewViewModel {
   talkingWith: CrewPeerEntry[];
   openApprovals: WorkerApprovalPayload[];
   openQuestions: OrchestrationQuestionRecord[];
+  openNativeQuestions: WorkerNativeQuestionPayload[];
   openGates: OrchestrationGateRecord[];
   workingCount: number;
   attentionCount: number;
@@ -74,6 +87,8 @@ export interface PaneCrewViewModel {
 
 export interface BuildCrewViewOptions {
   isAgentPane?: boolean;
+  /** Direct desktop sessions track orchestration mode on AgentSessionInfo instead of orchestrationModePanes. */
+  orchestrationMode?: boolean;
 }
 
 export interface QuickDispatchTarget {
@@ -110,6 +125,7 @@ export const STAGE_LABELS: Record<OrchestrationDispatchStage | 'active' | 'idle'
   working: '执行中',
   waiting_permission: '待授权',
   waiting_input: '待输入',
+  needs_reconciliation: '接单需核对',
   awaiting_review: '待检视',
   done: '已完成',
   failed: '失败',
@@ -127,6 +143,7 @@ export function stageTone(stage: OrchestrationDispatchStage | 'active' | 'idle')
       return 'accent';
     case 'waiting_permission':
     case 'waiting_input':
+    case 'needs_reconciliation':
     case 'awaiting_review':
       return 'warn';
     case 'done':
@@ -152,6 +169,7 @@ export function deriveClientDispatchStage(
   if (dispatch.status === 'failed' || dispatch.status === 'circuit_broken') {
     return dispatch.lastFailureReason === 'worker_stopped' ? 'stopped' : 'failed';
   }
+  if (dispatch.stage === 'needs_reconciliation' || (dispatch.executionMode === 'codex-app-server' && dispatch.stage === 'awaiting_review')) return dispatch.stage;
   if (hasOpenApproval) return 'waiting_permission';
   if (agentStatus?.state === 'waiting') {
     return agentStatus.waitKind === 'permission' ? 'waiting_permission' : 'waiting_input';
@@ -240,18 +258,21 @@ function toWorkerCrewEntry(
   const hasOpenApproval = (snapshot.openApprovals ?? []).some(
     (a) => a.dispatchId === dispatch.id && a.status === 'pending',
   );
-  const hasOpenQuestion = snapshot.questions.some(
-    (q) => q.dispatchId === dispatch.id && q.status === 'pending',
-  );
+  const hasOpenQuestion =
+    snapshot.questions.some((q) => q.dispatchId === dispatch.id && q.status === 'pending') ||
+    (snapshot.openNativeQuestions ?? []).some(
+      (q) => q.dispatchId === dispatch.id && q.status === 'pending',
+    );
   const stage = deriveClientDispatchStage(dispatch, agentStatus, hasOpenApproval, hasOpenQuestion);
   const isSettled = !isActiveStatus(dispatch.status);
   const roleName = task?.displayName?.trim().replace(/^@+/, '') || null;
   const title = task ? taskTitle(task) : shortId(dispatch.taskId);
   const cliId = dispatch.cliId ?? agentStatus?.agentId ?? null;
+  const isReview = Boolean(dispatch.reviewOfDispatchId || dispatch.reviewOfRunId);
   const needsAttention =
     stage === 'waiting_permission' ||
     stage === 'waiting_input' ||
-    stage === 'awaiting_review' ||
+    stage === 'needs_reconciliation' || stage === 'awaiting_review' ||
     stage === 'failed';
 
   return {
@@ -280,6 +301,17 @@ function toWorkerCrewEntry(
     retained: Boolean(dispatch.retained),
     isSettled,
     needsAttention,
+    ...(dispatch.executionMode === 'codex-app-server' && (dispatch.workerPolicy || isReview) ? {
+      workerControls: {
+        policy: isReview ? 'read-only' as const : dispatch.workerPolicy!,
+        network: !isReview && dispatch.workerNetwork === true,
+        allowSubWorkers: !isReview && dispatch.allowSubWorkers === true,
+        locked: isReview,
+        // The service's own process state, not the derived stage: a finished headless turn can still read "working".
+        changeable: !isReview && !isSettled && !dispatch.releasedAt &&
+          dispatch.headlessLive?.alive === true && !dispatch.headlessLive.busy,
+      },
+    } : {}),
   };
 }
 
@@ -428,6 +460,13 @@ export function buildCrewViewForPane(
         q.toHandle === ptyId ||
         (ownDispatch !== null && q.toHandle === `dispatch:${ownDispatch.id}`)),
   );
+  const openNativeQuestions = (snapshot.openNativeQuestions ?? []).filter(
+    (q) =>
+      q.status === 'pending' &&
+      (managedDispatchIdSet.has(q.dispatchId) ||
+        coordinatedRunIds.has(q.runId) ||
+        (ownDispatch !== null && q.dispatchId === ownDispatch.id)),
+  );
   const managedTaskIds = new Set(managing.map((m) => m.task?.id).filter((id): id is string => Boolean(id)));
   const openGates = snapshot.gates.filter(
     (g) =>
@@ -497,7 +536,7 @@ export function buildCrewViewForPane(
     b.lastMessageAt.localeCompare(a.lastMessageAt),
   );
 
-  const isOrchestrationMode = Boolean(snapshot.orchestrationModePanes?.includes(ptyId));
+  const isOrchestrationMode = opts?.orchestrationMode ?? Boolean(snapshot.orchestrationModePanes?.includes(ptyId));
   const pendingProposals = (snapshot.pendingProposals ?? []).filter(
     (p) =>
       p.status === 'pending' &&
@@ -514,6 +553,7 @@ export function buildCrewViewForPane(
     pendingProposals.length +
     openApprovals.length +
     openQuestions.length +
+    openNativeQuestions.length +
     openGates.length +
     memberAttention;
   const totalCount = (managedBy ? 1 : 0) + managing.length + talkingWith.length;
@@ -524,6 +564,7 @@ export function buildCrewViewForPane(
     totalCount > 0 ||
     openApprovals.length > 0 ||
     openQuestions.length > 0 ||
+    openNativeQuestions.length > 0 ||
     openGates.length > 0;
 
   let pillLabel = isOrchestrationMode ? '编排中' : '编排';
@@ -538,8 +579,8 @@ export function buildCrewViewForPane(
   } else if (openApprovals.length > 0) {
     pillLabel = `${openApprovals.length} 待授权`;
     pillTone = 'warn';
-  } else if (openQuestions.length + openGates.length > 0) {
-    pillLabel = `${openQuestions.length + openGates.length} 待回复`;
+  } else if (openQuestions.length + openNativeQuestions.length + openGates.length > 0) {
+    pillLabel = `${openQuestions.length + openNativeQuestions.length + openGates.length} 待回复`;
     pillTone = 'warn';
   } else if (workingCount > 0) {
     pillLabel = `${workingCount} 执行中`;
@@ -590,6 +631,7 @@ export function buildCrewViewForPane(
     talkingWith,
     openApprovals,
     openQuestions,
+    openNativeQuestions,
     openGates,
     workingCount,
     attentionCount,

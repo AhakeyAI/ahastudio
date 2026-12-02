@@ -4,6 +4,7 @@
 const fs = require('node:fs');
 const http = require('node:http');
 const https = require('node:https');
+const { randomUUID } = require('node:crypto');
 
 const TWO_WORD_COMMANDS = {
   run: ['create', 'use', 'current', 'list', 'show', 'diff', 'finalize'],
@@ -367,6 +368,35 @@ function resolveBaseUrl(namespace = 'orchestration') {
   );
 }
 
+// Write actions the server runs once per requestId; keep in sync with IDEMPOTENT_ORCHESTRATION_ACTIONS.
+const IDEMPOTENT_ACTIONS = new Set([
+  'worker-start',
+  'worker-integrate',
+  'run-finalize',
+  'worker-release',
+  'approve',
+  'deny',
+  'delegate-task',
+  'role-message',
+  'role-manage',
+]);
+
+/** Gives an idempotent write a requestId: the one from --retry-request, or a fresh one. */
+function withRequestId(namespace, action, payload, flags) {
+  if (
+    namespace !== 'orchestration' ||
+    !IDEMPOTENT_ACTIONS.has(action) ||
+    (action === 'role-manage' && payload && payload.action === 'read') ||
+    ((action === 'worker-integrate' || action === 'run-finalize') && payload && payload.mode === 'check')
+  ) {
+    return { payload, requestId: null };
+  }
+  const retry = flags.retryRequest;
+  if (retry === true || retry === false) throw new Error('--retry-request needs the requestId printed by the interrupted command');
+  const requestId = retry !== undefined ? String(retry) : randomUUID();
+  return { payload: { ...payload, requestId }, requestId };
+}
+
 function postJson(urlStr, token, bodyObj) {
   return new Promise((resolve, reject) => {
     const parsed = new URL(urlStr);
@@ -678,6 +708,7 @@ function buildPayload(verb, flags, positional, namespace = 'orchestration') {
             : {}),
           ...(flags.displayName ? { displayName: String(flags.displayName) } : {}),
           ...(flags.priority ? { priority: String(flags.priority) } : {}),
+          ...(flags['code-deps'] ? { codeDeps: splitCsv(String(flags['code-deps'])) } : {}),
           ...(flags.deps ? { deps: splitCsv(String(flags.deps)) } : {}),
           ...(typeof flags.worktree === 'string' ? { worktreePath: String(flags.worktree) } : {}),
         },
@@ -752,6 +783,7 @@ function buildPayload(verb, flags, positional, namespace = 'orchestration') {
           ...(flags.title || flags.taskTitle ? { taskTitle: String(flags.title ?? flags.taskTitle) } : {}),
           ...(flags.displayName ? { displayName: String(flags.displayName) } : {}),
           ...(flags.name ? { name: String(flags.name) } : {}),
+          ...(flags['code-deps'] ? { codeDeps: splitCsv(String(flags['code-deps'])) } : {}),
           ...(flags.deps ? { deps: splitCsv(String(flags.deps)) } : {}),
           ...(flags.priority ? { priority: String(flags.priority) } : {}),
           ...(flags.retryOf ? { retryOfDispatchId: String(flags.retryOf) } : {}),
@@ -1229,6 +1261,8 @@ async function main() {
         '  worker-start | worker-list | worker-show | worker-read | worker-diff | worker-integrate | worker-keep-open | worker-release | worker-stop | worker-abandon',
         '  approve | deny | reset',
         '  run-create | run-use | run-current | run-list | run-show | run-diff | run-finalize',
+        '  (worker-start, worker-integrate, run-finalize, worker-release, approve and deny run once per request;',
+        '   after a dropped connection, re-run with the printed --retry-request <id> to get the first result)',
         '  task-create | task-list | task-update | task-show | task-done | task-fail',
         '  dispatch | dispatch-show',
         '  coordinator-start | coordinator-stop | coordinator-tick | coordinator-status',
@@ -1241,7 +1275,9 @@ async function main() {
 
   const namespace = parsed.namespace || 'orchestration';
   const { baseUrl, token } = resolveEndpoint(namespace);
-  const { action, payload } = buildPayload(parsed.verb, parsed.flags, parsed.positional, namespace);
+  const built = buildPayload(parsed.verb, parsed.flags, parsed.positional, namespace);
+  const action = built.action;
+  const { payload, requestId } = withRequestId(namespace, action, built.payload, parsed.flags);
 
   const isWaitCall =
     namespace === 'orchestration' &&
@@ -1267,6 +1303,13 @@ async function main() {
   let res;
   try {
     res = await postJson(`${baseUrl}/${action}`, token, payload);
+  } catch (error) {
+    if (requestId) {
+      const reason = error instanceof Error ? error.message : String(error);
+      throw new Error(`${reason}
+The ${action} request may already have run. Re-run the same command with --retry-request ${requestId} to get its result without running it twice.`);
+    }
+    throw error;
   } finally {
     if (keepaliveTimer !== null) clearInterval(keepaliveTimer);
   }
@@ -1320,6 +1363,7 @@ if (require.main === module) {
 
 module.exports = {
   parseCliArgs,
+  withRequestId,
   resolveEndpoint,
   buildPayload,
   toBoolean,

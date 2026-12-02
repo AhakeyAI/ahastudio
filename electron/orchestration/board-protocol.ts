@@ -22,6 +22,8 @@ export interface BoardReportArtifacts {
 }
 
 export interface BoardPostFormatInput {
+  id?: string;
+  type?: string;
   boardSeq?: number;
   seq: number;
   fromRole?: string;
@@ -140,6 +142,49 @@ export class PeerPingPongTracker {
   }
 }
 
+const MAX_STALL_WAKES_PER_RUN = 3;
+
+export class RunWakeBudget {
+  private readonly runs = new Map<
+    string,
+    { fingerprint: string; inputSeq: number; wakes: number; progressAt: number }
+  >();
+
+  observeProgress(runId: string, fingerprint: string, inputSeq: number, now: number): boolean {
+    let budget = this.runs.get(runId);
+    // Retention can drop old input posts; only a new high-water mark is progress.
+    if (!budget || budget.fingerprint !== fingerprint || inputSeq > budget.inputSeq) {
+      budget = {
+        fingerprint,
+        inputSeq: Math.max(inputSeq, budget?.inputSeq ?? 0),
+        wakes: 0,
+        progressAt: now,
+      };
+      this.runs.set(runId, budget);
+    }
+    return budget.wakes < MAX_STALL_WAKES_PER_RUN;
+  }
+
+  getWakes(runId: string): number {
+    return this.runs.get(runId)?.wakes ?? 0;
+  }
+
+  getProgressAt(runId: string): number {
+    return this.runs.get(runId)?.progressAt ?? Number.NEGATIVE_INFINITY;
+  }
+
+  recordWake(runId: string): void {
+    const budget = this.runs.get(runId);
+    if (budget) budget.wakes += 1;
+  }
+
+  retainRuns(runIds: ReadonlySet<string>): void {
+    for (const runId of this.runs.keys()) {
+      if (!runIds.has(runId)) this.runs.delete(runId);
+    }
+  }
+}
+
 export async function collectWorkerReportArtifacts(
   worktreePath?: string | null,
   branch?: string | null,
@@ -231,6 +276,17 @@ export async function collectWorkerReportArtifacts(
   }
 }
 
+/** read_board limits each named lookup to 200 posts. Sequence numbers are local to a Run. */
+export function boardLookupCommands(posts: readonly { runId: string; boardSeq?: number }[]): string | null {
+  if (!posts.length || posts.some(post => post.runId !== posts[0].runId || !post.boardSeq)) return null;
+  const commands: string[] = [];
+  for (let i = 0; i < posts.length; i += 200) {
+    const seqs = posts.slice(i, i + 200).map(post => post.boardSeq);
+    commands.push('read_board(seqs=[' + seqs.join(',') + '])');
+  }
+  return commands.join(', ');
+}
+
 export function formatBoardPostForAgent(post: BoardPostFormatInput): string {
   const seq = post.boardSeq ?? post.seq;
   const from = normalizeRoleKey(post.fromRole?.trim() || post.fromHandle) || 'unknown';
@@ -242,6 +298,7 @@ export function formatBoardPostForAgent(post: BoardPostFormatInput): string {
   const header = `[#${seq} · @${from}${targetPart}${kindPart}]`;
 
   const lines = [header];
+  if (post.type === 'question' && post.id) lines.push('questionId: ' + post.id);
   const trimmedSubject = post.subject?.trim();
   const trimmedBody = post.body.trim();
   if (trimmedSubject && trimmedSubject !== trimmedBody && !trimmedBody.startsWith(trimmedSubject)) {

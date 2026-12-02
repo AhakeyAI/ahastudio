@@ -10,6 +10,7 @@ import type {
 } from '../types';
 import { AgentHooksPanel } from './AgentHooksPanel';
 import { AgentMcpPanel } from './AgentMcpPanel';
+import { CodexRuntimePanel } from './CodexRuntimePanel';
 
 const DEFAULT_ORCHESTRATION_SETTINGS: OrchestrationSettings = {
   confirmBeforeDispatch: 'chat-and-guard',
@@ -393,6 +394,10 @@ export function CliAgentSettingsPanel() {
 
       <section className="settings-card settings-hooks-card">
         <AgentHooksPanel />
+      </section>
+
+      <section className="settings-card">
+        <CodexRuntimePanel refreshToken={refreshToken} />
       </section>
     </div>
   );

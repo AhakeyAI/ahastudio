@@ -1,5 +1,6 @@
 import type { OrchestrationDispatchLocationFields, RemoteProposalFields } from './dispatch-location-types.js';
 import type { RemoteDispatchApproval } from './remote-dispatch.js';
+import type { AgentQuestion, AgentSessionPolicy } from './agent-session-driver.js';
 import type { WorkerTimelineSnapshot } from './worker-timeline.js';
 
 export const ORCHESTRATION_MESSAGE_TYPES = [
@@ -78,6 +79,7 @@ export type OrchestrationDispatchStage =
   | 'working'
   | 'waiting_permission'
   | 'waiting_input'
+  | 'needs_reconciliation'
   | 'awaiting_review'
   | 'done'
   | 'failed'
@@ -107,6 +109,27 @@ export interface WorkerApprovalPayload {
   reason?: string | null;
 }
 
+export type WorkerNativeQuestionStatus = 'pending' | 'answered' | 'skipped' | 'expired';
+
+/** A structured question a headless Worker's own agent asked through its native protocol. */
+export interface WorkerNativeQuestionPayload {
+  requestId: string;
+  dispatchId: string;
+  taskId: string;
+  runId: string;
+  workerHandle: string;
+  /** The driver that asked (codex, claude, antigravity, grok). */
+  provider: string;
+  method: string;
+  questions: AgentQuestion[];
+  status: WorkerNativeQuestionStatus;
+  createdAt: string;
+  resolvedAt?: string | null;
+  resolvedBy?: string | null;
+  answers?: Record<string, string[]> | null;
+  reason?: string | null;
+}
+
 export type OrchestrationConfirmMode = 'chat-and-guard' | 'always-ui' | 'auto';
 
 export const ORCHESTRATION_PEER_MESSAGING_MODES = ['controlled-p2p', 'hub-only'] as const;
@@ -127,6 +150,8 @@ export const ORCHESTRATION_BOARD_POST_KINDS = [
 export type OrchestrationBoardPostKind = (typeof ORCHESTRATION_BOARD_POST_KINDS)[number];
 
 export interface OrchestrationMemberCursor {
+  /** Last targeted post returned by a mentions-only wait. */
+  lastMentionReadSeq?: number;
   lastReadSeq: number;
   lastPostSeq: number;
   lastDeliveredSeq: number;
@@ -210,6 +235,9 @@ export interface OrchestrationTaskContext {
 export type OrchestrationDispatchProposalStatus = 'pending' | 'approved' | 'rejected' | 'expired';
 
 export interface OrchestrationDispatchProposal extends RemoteProposalFields {
+  deps?: string[];
+  codeDeps?: string[];
+  baseBranch?: string;
   id: string;
   coordinatorPaneId: string;
   runId: string | null;
@@ -226,6 +254,10 @@ export interface OrchestrationDispatchProposal extends RemoteProposalFields {
   model: string | null;
   effort: string | null;
   terminal: string | null;
+  /** Headless Worker permission tier, network access, and sub-Worker opt-in; the person may change them on approval. */
+  policy?: AgentSessionPolicy | null;
+  network?: boolean | null;
+  allowSubWorkers?: boolean;
   authorizeReviews?: boolean;
   status: OrchestrationDispatchProposalStatus;
   createdAt: string;
@@ -240,6 +272,7 @@ export type OrchestrationErrorCode =
   | 'duplicate_run'
   | 'task_not_found'
   | 'duplicate_task'
+  | 'request_mismatch'
   | 'task_not_ready'
   | 'task_cycle'
   | 'cyclic_dependency'
@@ -268,7 +301,8 @@ export type OrchestrationErrorCode =
   | 'invalid_transition'
   | 'request_aborted'
   | 'git_identity_missing'
-  | 'operation_rejected';
+  | 'operation_rejected'
+  | 'state_read_only';
 
 export class OrchestrationError extends Error {
   readonly code: OrchestrationErrorCode;
@@ -282,7 +316,11 @@ export class OrchestrationError extends Error {
   }
 }
 
+export type IntegrationIntent = { repo: string; target: string; commit: string; before: string; sourceHead: string; worktree: string; baseBranch?: string | null; baseCommit?: string | null; dispatchId?: string; members?: Record<string, string> };
+
 export interface OrchestrationRunRecord {
+  integrationIntent?: IntegrationIntent | null;
+  finalizedBatches?: Array<{ sourceHead: string; targetCommit: string; branch: string; members: Record<string, string> }>;
   id: string;
   objective: string;
   status: OrchestrationRunStatus;
@@ -316,7 +354,41 @@ export type RemoteTaskProposal = {
   reason: string | null;
 };
 
+export interface QueuedWorkerLaunch {
+  state: 'waiting' | 'claimed' | 'needs_reconciliation';
+  from: string;
+  coordinatorGeneration: number;
+  authorizedNetwork?: boolean;
+  requiresPaneMode?: boolean;
+  callerPaneId?: string;
+  callerCwd?: string;
+  baseBranch?: string;
+  agent: string;
+  role: string;
+  terminal?: string;
+  model?: string;
+  effort?: string;
+  taskKind?: OrchestrationTaskKind;
+  policy?: AgentSessionPolicy;
+  network?: boolean;
+  allowSubWorkers?: boolean;
+  userInitiated?: boolean;
+  worktree: boolean;
+  authorizeReviews: boolean;
+  reason?: string;
+}
+
 export interface OrchestrationTaskRecord {
+  codeDeps?: string[];
+  queuedLaunch?: QueuedWorkerLaunch;
+  workerLaunchIntent?: {
+    id: string;
+    state: 'starting' | 'needs_reconciliation';
+    cwd: string;
+    worktreePath: string | null;
+    branch: string | null;
+    repoRootPath: string | null;
+  };
   id: string;
   runId: string;
   spec: string;
@@ -348,8 +420,31 @@ export interface CodexPilotTurnRecord {
 
 export interface OrchestrationDispatchRecord extends OrchestrationDispatchLocationFields {
   remoteWorkerKey?: string;
+  /** The first prompt may have crossed the transport boundary without a durable receipt. */
+  initialDeliveryPending?: true;
   executionMode?: 'codex-app-server';
   providerSessionId?: string;
+  /** Headless Workers only: the directory the provider conversation was opened in, where it resumes. */
+  providerCwd?: string;
+  /**
+   * Every Coding Agent that wrote this wave of the task, accumulated across cross-CLI handoffs.
+   * Reviews avoid all of them; absent means only `cliId` wrote it.
+   */
+  authorCliIds?: string[];
+  /**
+   * Set when integration kept this Worker resident instead of releasing it: its worktree stays,
+   * and the next follow-up starts a new wave on a fresh branch from `targetBranch`.
+   */
+  residentAfterIntegration?: { targetBranch: string; integratedBranchOid: string | null; integratedSnapshotOid: string } | null;
+  /** Headless Workers only. Records without them are read-only exactly when the timeline says so, with network off. */
+  workerPolicy?: AgentSessionPolicy;
+  workerNetwork?: boolean;
+  allowSubWorkers?: boolean;
+  /**
+   * Snapshot only, never stored: whether a headless Worker's process is alive and a turn is running,
+   * and whether a Worker without a process can be woken in place from its provider conversation.
+   */
+  headlessLive?: { alive: boolean; busy: boolean; dormant: boolean };
   codexTurn?: CodexPilotTurnRecord;
   codexDeliveryFailure?: 'unknown_acceptance' | 'not_accepted';
   id: string;
@@ -383,6 +478,9 @@ export interface OrchestrationDispatchRecord extends OrchestrationDispatchLocati
   reviewMutatedWorkspace?: boolean;
   integrationStatus?: OrchestrationIntegrationStatus;
   integratedCommit?: string | null;
+  noChanges?: boolean;
+  reconciliationDiff?: string | null;
+  taskKind?: OrchestrationTaskKind;
   integratedTargetBranch?: string | null;
   ownsPane?: boolean;
   cliId?: string | null;
@@ -391,6 +489,7 @@ export interface OrchestrationDispatchRecord extends OrchestrationDispatchLocati
   processGeneration?: number;
   stage?: OrchestrationDispatchStage;
   turnStopReportedGeneration?: number | null;
+  followUpMessageId?: string;
   followUpOfDispatchId?: string | null;
   retained?: boolean;
   releasedAt?: string | null;
@@ -438,6 +537,7 @@ export interface OrchestrationGateRecord {
 }
 
 export interface OrchestrationMessageRecord {
+  receipts?: Record<string, 'notified' | 'delivered' | 'replied'>;
   id: string;
   runId: string;
   seq: number;
@@ -557,8 +657,81 @@ export type OrchestrationCoordinatorStatusResult = {
   pendingGates: number;
 };
 
+/**
+ * Single-writer lock on a headless Worker identity and the directory it writes, taken before
+ * AhaStation reopens the Worker's provider conversation. A claim left over from an earlier app
+ * process is `stale` until its recorded process is gone, so a resume never races a survivor.
+ */
+export interface OrchestrationResumeClaim {
+  id: string;
+  workerId: string;
+  runId: string;
+  /** The settled dispatch whose conversation is being resumed. */
+  dispatchId: string;
+  cwd: string;
+  driver: string;
+  providerSessionId: string;
+  status: 'pending' | 'active' | 'stale';
+  /** The agent process (Windows: its job launcher; POSIX: its process group leader), once started. */
+  pid: number | null;
+  /** Reserved for remote control: which host and who took the claim. */
+  hostId: string;
+  actor: 'orchestrator' | 'person';
+  createdAt: string;
+  updatedAt: string;
+}
+
+/**
+ * A cross-CLI handoff of a headless Worker's task to another Coding Agent in the same worktree.
+ * Recorded `pending` and made durable before the new agent starts, `active` once it has a
+ * conversation, and `completed` when the follow-up dispatch exists. One found `pending` or
+ * `active` after a restart becomes `needs_attention` and is never resumed automatically.
+ */
+export interface OrchestrationWorkerHandoff {
+  id: string;
+  runId: string;
+  sourceDispatchId: string;
+  sourceWorkerId: string;
+  fromCli: string;
+  toCli: string;
+  cwd: string;
+  status: 'pending' | 'active' | 'completed' | 'failed' | 'needs_attention';
+  targetWorkerId: string;
+  targetDispatchId: string | null;
+  providerSessionId: string | null;
+  /** The worktree snapshot both quiescence checks agreed on. */
+  snapshotOid: string | null;
+  /** The redacted, size-capped context the new agent started from. */
+  context: string;
+  reason: string | null;
+  /** When the Coordinator was told an interrupted handoff needs a person. */
+  announcedAt: string | null;
+  hostId: string;
+  actor: 'orchestrator' | 'person';
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type OrchestrationObservationFactKind =
+  | 'turn_started' | 'turn_completed' | 'approval' | 'native_question' | 'snapshot'
+  | 'dormant' | 'resumed' | 'handoff' | 'integrated' | 'wave_started' | 'cleanup_dismissed';
+
+/**
+ * Append-only record of something that happened to a Worker attempt, for audit and recovery.
+ * Facts are never edited; `data` holds small, already-redacted values only.
+ */
+export interface OrchestrationObservationFact {
+  seq: number;
+  runId: string;
+  dispatchId: string | null;
+  workerId: string | null;
+  kind: OrchestrationObservationFactKind;
+  at: string;
+  data: Record<string, string | number | boolean | null>;
+}
+
 export interface OrchestrationPersistedState {
-  version: 1;
+  version: number;
   remoteProposalVersion?: 1;
   nextSequence: number;
   currentRunByConsumer: Record<string, string>;
@@ -568,6 +741,7 @@ export interface OrchestrationPersistedState {
   gates: OrchestrationGateRecord[];
   messages: OrchestrationMessageRecord[];
   deliveries: OrchestrationDeliveryRecord[];
+  boardReadersByMessageId?: Record<string, string[]>;
   consumerReadByMessageId?: Record<string, string[]>;
   consumerDeliveredByMessageId?: Record<string, string[]>;
   questions: OrchestrationQuestionRecord[];
@@ -578,9 +752,31 @@ export interface OrchestrationPersistedState {
   remoteDispatchApprovals?: RemoteDispatchApproval[];
   nextBoardSeqByRun?: Record<string, number>;
   memberCursorsByRun?: Record<string, Record<string, OrchestrationMemberCursor>>;
+  resumeClaims?: OrchestrationResumeClaim[];
+  workerHandoffs?: OrchestrationWorkerHandoff[];
+  cleanupOutbox?: import('./cleanup-outbox.js').OrchestrationCleanupOutboxEntry[];
+  observationFacts?: OrchestrationObservationFact[];
+  nextObservationFactSeq?: number;
+}
+
+export type OrchestrationPersistenceStatus = 'ok' | 'write_failed' | 'recovered_from_backup' | 'state_unreadable' | 'read_only';
+
+export interface OrchestrationPersistenceHealth {
+  status: OrchestrationPersistenceStatus;
+  detail: string | null;
+  readOnlyReason?: 'newer_snapshot' | 'migration_failed';
+  snapshotVersion?: number;
+  /** Read-only mode only: false when the snapshot could not even be hydrated for viewing. */
+  historyAvailable?: boolean;
+  supportedVersion: number;
+  since: string | null;
 }
 
 export interface OrchestrationSnapshot {
+  cleanupAttention?: Array<Pick<import('./cleanup-outbox.js').OrchestrationCleanupOutboxEntry,
+    'id' | 'kind' | 'runId' | 'dispatchId' | 'worktreePath' | 'attempts' | 'lastError' | 'updatedAt' | 'nextAttemptAt'> & {
+      status: 'needs_attention' | 'pending'; branch: string | null;
+    }>;
   runs: OrchestrationRunRecord[];
   tasks: OrchestrationTaskWithDispatch[];
   dispatches: OrchestrationDispatchRecord[];
@@ -588,10 +784,12 @@ export interface OrchestrationSnapshot {
   messages: OrchestrationMessageRecord[];
   questions: OrchestrationQuestionRecord[];
   openApprovals?: WorkerApprovalPayload[];
+  openNativeQuestions?: WorkerNativeQuestionPayload[];
   pendingProposals?: OrchestrationDispatchProposal[];
   orchestrationModePanes?: string[];
   memberCursorsByRun?: Record<string, Record<string, OrchestrationMemberCursor>>;
   coordinatorRuns: OrchestrationCoordinatorRunRecord[];
   activeCoordinatorRun: OrchestrationCoordinatorRunRecord | null;
   currentRunByConsumer: Record<string, string>;
+  persistenceHealth?: OrchestrationPersistenceHealth;
 }

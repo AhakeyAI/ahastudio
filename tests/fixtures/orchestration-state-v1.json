@@ -1,0 +1,195 @@
+{
+  "version": 1,
+  "nextSequence": 3,
+  "currentRunByConsumer": { "coord-pane": "run_fixture" },
+  "runs": [
+    {
+      "id": "run_fixture",
+      "objective": "Fixture orchestration run",
+      "status": "active",
+      "coordinatorHandle": "coord-pane",
+      "coordinatorPaneId": "coord-pane",
+      "consumerGeneration": 1,
+      "createdAt": "2026-01-01T00:00:00.000Z",
+      "updatedAt": "2026-01-01T00:05:00.000Z",
+      "endedAt": null,
+      "integrationStatus": "none"
+    }
+  ],
+  "tasks": [
+    {
+      "id": "task_fixture",
+      "runId": "run_fixture",
+      "spec": "Implement the fixture feature",
+      "taskTitle": "Implement the fixture feature",
+      "displayName": "Implement the fixture feature",
+      "deps": [],
+      "priority": "normal",
+      "status": "dispatched",
+      "worktreePath": null,
+      "createdAt": "2026-01-01T00:01:00.000Z",
+      "updatedAt": "2026-01-01T00:02:00.000Z"
+    }
+  ],
+  "dispatches": [
+    {
+      "id": "dispatch_fixture",
+      "taskId": "task_fixture",
+      "runId": "run_fixture",
+      "creator": "coord-pane",
+      "creatorRunId": "run_fixture",
+      "depth": 0,
+      "assigneeHandle": "worker-1",
+      "assigneePaneId": "worker-1",
+      "processIncarnation": null,
+      "status": "dispatched",
+      "failureCount": 0,
+      "lastFailureReason": null,
+      "failureSummary": null,
+      "lastHeartbeatAt": "2026-01-01T00:04:00.000Z",
+      "consumerGeneration": 1,
+      "createdAt": "2026-01-01T00:02:00.000Z",
+      "updatedAt": "2026-01-01T00:04:00.000Z",
+      "completedAt": null,
+      "stage": "working",
+      "startObservation": "observed"
+    }
+  ],
+  "gates": [
+    {
+      "id": "gate_fixture",
+      "taskId": "task_fixture",
+      "runId": "run_fixture",
+      "requesterDispatchId": "dispatch_fixture",
+      "requesterHandle": "worker-1",
+      "question": "Should the fixture continue?",
+      "options": ["yes", "no"],
+      "status": "pending",
+      "resolution": null,
+      "createdAt": "2026-01-01T00:03:00.000Z",
+      "resolvedAt": null
+    }
+  ],
+  "messages": [
+    {
+      "id": "msg_fixture",
+      "runId": "run_fixture",
+      "seq": 1,
+      "boardSeq": 1,
+      "type": "status",
+      "priority": "normal",
+      "fromHandle": "coord-pane",
+      "toHandle": "run:run_fixture",
+      "kind": "post",
+      "subject": "Fixture started",
+      "body": "The fixture run has started.",
+      "payload": null,
+      "threadId": null,
+      "deliveredAt": null,
+      "read": false,
+      "createdAt": "2026-01-01T00:01:30.000Z",
+      "lifecycleRejectedReason": null
+    },
+    {
+      "id": "msg_fixture_done",
+      "runId": "run_fixture",
+      "seq": 2,
+      "boardSeq": 2,
+      "type": "worker_done",
+      "priority": "normal",
+      "fromHandle": "worker-1",
+      "toHandle": "run:run_fixture",
+      "kind": "report",
+      "subject": "Progress report",
+      "body": "Work is underway.",
+      "payload": "{\"taskId\":\"task_fixture\",\"dispatchId\":\"dispatch_fixture\",\"outcome\":\"blocked\"}",
+      "threadId": null,
+      "deliveredAt": "2026-01-01T00:04:30.000Z",
+      "read": true,
+      "createdAt": "2026-01-01T00:04:20.000Z",
+      "lifecycleRejectedReason": null
+    }
+  ],
+  "deliveries": [
+    {
+      "id": "delivery_fixture",
+      "runId": "run_fixture",
+      "mailboxHandle": "run:run_fixture",
+      "consumerHandle": "coord-pane",
+      "messageIds": ["msg_fixture_done"],
+      "status": "acknowledged",
+      "consumerGeneration": 1,
+      "createdAt": "2026-01-01T00:04:25.000Z",
+      "acknowledgedAt": "2026-01-01T00:04:35.000Z"
+    }
+  ],
+  "consumerReadByMessageId": { "msg_fixture_done": ["coord-pane"] },
+  "consumerDeliveredByMessageId": { "msg_fixture_done": ["coord-pane"] },
+  "questions": [],
+  "coordinatorRuns": [
+    {
+      "id": "coordrun_fixture",
+      "runId": "run_fixture",
+      "spec": "Coordinate the fixture",
+      "status": "completed",
+      "coordinatorHandle": "coord-pane",
+      "pollIntervalMs": 1000,
+      "maxConcurrent": 2,
+      "startedAt": "2026-01-01T00:00:30.000Z",
+      "endedAt": "2026-01-01T00:05:00.000Z",
+      "error": null
+    }
+  ],
+  "capabilities": { "dispatch_fixture": "fixture-capability" },
+  "nextBoardSeqByRun": { "run_fixture": 3 },
+  "memberCursorsByRun": {
+    "run_fixture": {
+      "coord-pane": { "lastReadSeq": 2, "lastPostSeq": 1, "lastDeliveredSeq": 2 }
+    }
+  },
+  "resumeClaims": [
+    {
+      "id": "claim_fixture",
+      "workerId": "worker-1",
+      "runId": "run_fixture",
+      "dispatchId": "dispatch_fixture",
+      "cwd": "C:/fixture/worktree",
+      "driver": "codex",
+      "providerSessionId": "provider-thread-fixture",
+      "status": "active",
+      "pid": 1234,
+      "hostId": "local",
+      "actor": "orchestrator",
+      "createdAt": "2026-01-01T00:03:30.000Z",
+      "updatedAt": "2026-01-01T00:03:40.000Z"
+    }
+  ],
+  "workerHandoffs": [],
+  "cleanupOutbox": [
+    {
+      "id": "cleanup_fixture",
+      "kind": "worker.release",
+      "runId": "run_fixture",
+      "dispatchId": "dispatch_fixture",
+      "repoRootPath": "C:/fixture/repo",
+      "worktreePath": "C:/fixture/worktree",
+      "worktreeBranch": "fixture-branch",
+      "status": "done",
+      "attempts": 1,
+      "createdAt": 1767225600000,
+      "updatedAt": 1767225660000
+    }
+  ],
+  "observationFacts": [
+    {
+      "seq": 1,
+      "runId": "run_fixture",
+      "dispatchId": "dispatch_fixture",
+      "workerId": "worker-1",
+      "kind": "turn_started",
+      "at": "2026-01-01T00:02:30.000Z",
+      "data": { "provider": "codex" }
+    }
+  ],
+  "nextObservationFactSeq": 2
+}

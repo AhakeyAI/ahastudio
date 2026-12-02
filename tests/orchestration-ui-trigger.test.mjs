@@ -27,8 +27,9 @@ const crewUrl = emit('orchestration-crew-model', (s) =>
     .replace("'./git-panel-model'", "'./git-panel-model.mjs'")
     .replace("'./orchestration-view'", "'./orchestration-view.mjs'"),
 );
+emit('orchestration-transport');
 const clientUrl = emit('orchestration-client', (s) =>
-  s.replace("'./orchestration-view'", "'./orchestration-view.mjs'"),
+  s.replace("'./orchestration-view'", "'./orchestration-view.mjs'").replace("'./orchestration-transport'", "'./orchestration-transport.mjs'"),
 );
 const linksUrl = emit('terminal-links/orchestration-terminal-links', (s) =>
   s.replace("'../orchestration-crew-model'", "'../orchestration-crew-model.mjs'"),
@@ -139,6 +140,16 @@ test('buildCrewViewForPane visibility, orchestration mode, and idle pill states'
   assert.equal(modeView.isOrchestrationMode, true);
   assert.equal(modeView.pillLabel, '编排中');
   assert.equal(modeView.pillTone, 'accent');
+
+  // Direct desktop sessions pass orchestrationMode directly (outside orchestrationModePanes).
+  const directSessionView = crew.buildCrewViewForPane(empty, 'agent-session-00000000-0000-4000-8000-000000000001', undefined, {
+    isAgentPane: true,
+    orchestrationMode: true,
+  });
+  assert.equal(directSessionView.isVisible, true);
+  assert.equal(directSessionView.isOrchestrationMode, true);
+  assert.equal(directSessionView.pillLabel, '编排中');
+  assert.equal(directSessionView.pillTone, 'accent');
 });
 
 test('buildCrewViewForPane surfaces pendingProposals in attentionCount and warn pill', () => {

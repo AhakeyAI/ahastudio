@@ -17,12 +17,14 @@ export interface CoordinatorRuntime {
   buildDispatchBrief?: (input: BuildDispatchPreambleInput) => string;
   cliCommand?: string;
   maxDepth?: number;
-  listWorkerCandidates: (excludePaneIds: ReadonlySet<string>) => WorkerPaneCandidate[];
+  listWorkerCandidates: (excludePaneIds: ReadonlySet<string>, cwd?: string, cliId?: string) => WorkerPaneCandidate[];
   listLocalCodingAgents?: () => OrchestrationAgentRosterEntry[];
   listRemoteCandidates?: (cwd?: string) => Promise<RemoteAgentCandidate[]>;
   dispatchRemote?: (
     task: OrchestrationTaskRecord, candidate: RemoteAgentCandidate, from?: string, cwd?: string, selectionReason?: string,
   ) => Promise<PendingRemoteProposal | { dispatch: OrchestrationDispatchRecord }>;
+  launchDependent?: (task: OrchestrationTaskRecord, cliId: string) => Promise<void>;
+  verifyCodeInputs?: (task: OrchestrationTaskRecord, cwd?: string) => Promise<void>;
   spawnWorker?: (input: {
     runId: string;
     task: OrchestrationTaskRecord;
@@ -34,6 +36,7 @@ export interface CoordinatorRuntime {
   sendTurn: (input: {
     ptyId: string;
     body: string;
+    freshlySpawned?: boolean;
     submit?: boolean;
   }) => Promise<{
     ok: boolean;

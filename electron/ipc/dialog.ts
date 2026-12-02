@@ -43,6 +43,27 @@ export function registerDialogIpc(ctx: IpcContext): void {
     return confirmCwdGrant(ctx, res.filePaths[0]);
   });
 
+  // Picks a folder path to reference in chat context without changing workspace cwd or grants.
+  ipcMain.handle('dialog:pick-folder', async (_event, payload) => {
+    const win = ctx.liveWindow();
+    if (!win) return null;
+    const rawPath =
+      typeof payload === 'object' && payload !== null
+        ? (payload as { defaultPath?: unknown }).defaultPath
+        : null;
+    const defaultPath =
+      typeof rawPath === 'string' && rawPath.length > 0 && rawPath.length <= MAX_PATH_LENGTH
+        ? rawPath
+        : ctx.getCurrentCwd() ?? homedir();
+    const res = await dialog.showOpenDialog(win, {
+      title: '选择文件夹',
+      properties: ['openDirectory'],
+      defaultPath,
+    });
+    if (res.canceled || res.filePaths.length === 0) return null;
+    return res.filePaths[0];
+  });
+
   // Grant confirmation only — used by the in-app directory picker (handheld
   // mode), which browses via dialog:list-dir and then confirms here so both
   // flows end at the identical warning messagebox.

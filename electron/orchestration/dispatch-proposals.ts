@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto';
+import type { AgentSessionPolicy } from './agent-session-driver.js';
+import { headlessWorkerControlsError, isHeadlessWorkerDriver } from './headless-workers.js';
 import {
   OrchestrationError,
   type OrchestrationDispatchProposal,
@@ -13,13 +15,17 @@ export const DEFAULT_PROPOSAL_HOLD_TIMEOUT_MS = 120_000;
 export const REMOTE_PROPOSAL_HOLD_TIMEOUT_MS = 30 * 60_000;
 export const DEFAULT_PROPOSAL_TTL_MS = 10 * 60_000;
 
-export type UserTurnSource = 'hook' | 'pty';
+/** `session`: a message the person sent from an Agent session's input box started a turn. */
+export type UserTurnSource = 'hook' | 'pty' | 'session';
 
 export interface DispatchProposalOverrides extends RemoteProposalFields {
   agent?: string;
   worktree?: boolean;
   model?: string | null;
   effort?: string | null;
+  policy?: AgentSessionPolicy | null;
+  network?: boolean | null;
+  allowSubWorkers?: boolean;
   authorizeReviews?: boolean;
 }
 
@@ -28,6 +34,9 @@ export interface CreateHeldProposalInput extends RemoteProposalFields {
   runId: string | null;
   role: string;
   task: string;
+  deps?: string[];
+  codeDeps?: string[];
+  baseBranch?: string;
   taskContext?: OrchestrationTaskContext | null;
   planSummary: string;
   requestedAgent: string;
@@ -39,6 +48,9 @@ export interface CreateHeldProposalInput extends RemoteProposalFields {
   model: string | null;
   effort: string | null;
   terminal: string | null;
+  policy?: AgentSessionPolicy | null;
+  network?: boolean | null;
+  allowSubWorkers?: boolean;
   authorizeReviews?: boolean;
 }
 
@@ -126,6 +138,10 @@ export class DispatchProposalManager {
     return this.paneStates.get(ptyId)?.userTurn ?? 0;
   }
 
+  getLastUserTurnAt(ptyId: string): number {
+    return this.paneStates.get(ptyId.trim())?.lastTurnAt ?? Number.NEGATIVE_INFINITY;
+  }
+
   hasPendingChatProposalForCurrentTurn(ptyId: string): boolean {
     const state = this.paneStates.get(ptyId.trim());
     return Boolean(state && [...state.chatProposals.values()].some((entry) => (
@@ -134,15 +150,16 @@ export class DispatchProposalManager {
   }
 
   /**
-   * Advance the user-turn counter for a pane. Only Enter typed in the renderer ('pty') counts:
-   * prompt-submit hooks also fire for text AhaStation itself types into the terminal (mailbox
-   * pointers, stall nudges, `aha terminal send`), so a hook alone never proves a person answered.
+   * Advance the user-turn counter for a pane. Only Enter typed in the renderer ('pty') or a
+   * person's message that started an Agent session turn ('session') counts: prompt-submit hooks
+   * also fire for text AhaStation itself types into the terminal (mailbox pointers, stall nudges,
+   * `aha terminal send`), so a hook alone never proves a person answered.
    */
   recordUserTurn(ptyId: string, source: UserTurnSource = 'hook'): number {
     const cleanId = ptyId.trim();
     if (!cleanId) return 0;
     const state = this.getOrCreatePaneState(cleanId);
-    if (source !== 'pty') return state.userTurn;
+    if (source !== 'pty' && source !== 'session') return state.userTurn;
 
     state.userTurn += 1;
     for (const [id, entry] of state.chatProposals) {
@@ -184,6 +201,12 @@ export class DispatchProposalManager {
       prior.projectId === input.projectId &&
       prior.agentId === input.agentId &&
       prior.taskVersion === input.taskVersion &&
+      prior.baseBranch === input.baseBranch &&
+      JSON.stringify(prior.deps ?? []) === JSON.stringify(input.deps ?? []) &&
+      JSON.stringify(prior.codeDeps ?? []) === JSON.stringify(input.codeDeps ?? []) &&
+      (prior.policy ?? null) === (input.policy ?? null) &&
+      (prior.network ?? null) === (input.network ?? null) &&
+      Boolean(prior.allowSubWorkers) === Boolean(input.allowSubWorkers) &&
       Boolean(prior.authorizeReviews) === Boolean(input.authorizeReviews) &&
       JSON.stringify(cloneTaskContext(prior.taskContext)) === JSON.stringify(merged);
     if (confirmed && prior && samePlan && state.lastTurnAt >= match.createdAt) {
@@ -252,6 +275,9 @@ export class DispatchProposalManager {
       runId: input.runId,
       role: input.role,
       task: input.task,
+      deps: input.deps,
+      codeDeps: input.codeDeps,
+      baseBranch: input.baseBranch,
       ...(normalizedContext ? { taskContext: normalizedContext } : {}),
       planSummary: input.planSummary,
       requestedAgent: input.requestedAgent,
@@ -267,6 +293,9 @@ export class DispatchProposalManager {
         targetDeviceId: input.targetDeviceId, projectId: input.projectId,
         agentId: input.agentId, taskVersion: input.taskVersion,
       } : {}),
+      ...(input.policy !== undefined ? { policy: input.policy } : {}),
+      ...(input.network !== undefined ? { network: input.network } : {}),
+      ...(typeof input.allowSubWorkers === 'boolean' ? { allowSubWorkers: input.allowSubWorkers } : {}),
       ...(typeof input.authorizeReviews === 'boolean'
         ? { authorizeReviews: input.authorizeReviews }
         : {}),
@@ -329,6 +358,28 @@ export class DispatchProposalManager {
       this.expireProposal(cleanId, '远端执行目标已变更，请重新确认派发。');
       throw new OrchestrationError('operation_rejected', '远端执行目标已变更，请重新确认派发。');
     }
+    if (snapshot.taskKind === 'review') {
+      if (overrides?.allowSubWorkers === true || overrides?.network === true ||
+          (overrides?.policy != null && overrides.policy !== 'read-only')) {
+        throw new OrchestrationError(
+          'operation_rejected',
+          'Review Workers stay read-only, without network access or sub-Workers.',
+          { proposalId: cleanId },
+        );
+      }
+    }
+    // Refuse controls the chosen driver cannot run while the card is still open, instead of
+    // approving a dispatch that then fails to start.
+    const agent = overrides?.agent?.trim() ? normalizeWorkerCliId(overrides.agent) : snapshot.resolvedAgent;
+    if (!snapshot.targetDeviceId && isHeadlessWorkerDriver(agent)) {
+      const policy = overrides?.policy !== undefined ? overrides.policy : snapshot.policy;
+      const unsupported = headlessWorkerControlsError(agent, {
+        ...(policy != null ? { policy } : {}),
+        // Network the Coordinator asked for is dropped on drivers without it; only the person's own override fails.
+        ...(overrides?.network === true ? { network: true } : {}),
+      });
+      if (unsupported) throw new OrchestrationError('operation_rejected', unsupported, { proposalId: cleanId });
+    }
 
     const nowIso = new Date(this.clock()).toISOString();
     snapshot.status = 'approved';
@@ -344,6 +395,15 @@ export class DispatchProposalManager {
     }
     if (overrides?.effort !== undefined) {
       snapshot.effort = overrides.effort?.trim() || null;
+    }
+    if (overrides?.policy !== undefined) {
+      snapshot.policy = overrides.policy ?? null;
+    }
+    if (overrides?.network !== undefined) {
+      snapshot.network = overrides.network ?? null;
+    }
+    if (typeof overrides?.allowSubWorkers === 'boolean') {
+      snapshot.allowSubWorkers = overrides.allowSubWorkers;
     }
     if (typeof overrides?.authorizeReviews === 'boolean') {
       snapshot.authorizeReviews = overrides.authorizeReviews;

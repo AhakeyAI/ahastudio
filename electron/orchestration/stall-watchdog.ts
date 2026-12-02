@@ -12,6 +12,9 @@ export interface BoardStallRunState {
   headSeq: number;
   lastPostAtMs: number;
   lastPostIsDone: boolean;
+  hasWakeBudget?: boolean;
+  wakesSinceProgress?: number;
+  userEngaged?: boolean;
 }
 
 export interface BoardStallWatchdogOptions {
@@ -70,6 +73,11 @@ export class BoardStallWatchdog {
     this.notifiedHeadByRun.clear();
   }
 
+  private thresholdForWakes(wakesSinceProgress: number): number {
+    if (wakesSinceProgress <= 0) return this.stallThresholdMs;
+    return this.stallThresholdMs * (wakesSinceProgress === 1 ? 4.8 : 24);
+  }
+
   sweep(): BoardStallEvent[] {
     if (this.disposed) return [];
     const runs = this.inspectRuns();
@@ -87,7 +95,9 @@ export class BoardStallWatchdog {
         run.coordinatorIdle &&
         !run.coordinatorHasWaiter &&
         !run.lastPostIsDone &&
-        idleMs >= this.stallThresholdMs;
+        run.hasWakeBudget !== false &&
+        run.userEngaged !== true &&
+        idleMs >= this.thresholdForWakes(run.wakesSinceProgress ?? 0);
 
       if (!isStalled) continue;
       if (this.notifiedHeadByRun.get(run.runId) === run.headSeq) continue;

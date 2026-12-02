@@ -120,8 +120,243 @@ export interface BrowserApi {
   onStateUpdate: (cb: (state: BrowserStateSnapshot) => void) => () => void;
 }
 
+export type AgentSessionPolicy = 'read-only' | 'workspace-write' | 'full-auto';
+
+export type AgentGoalStatus = 'active' | 'paused' | 'blocked' | 'usageLimited' | 'budgetLimited' | 'complete';
+
+export interface AgentSessionGoal {
+  objective: string;
+  status: AgentGoalStatus;
+  tokensUsed: number;
+  timeUsedSeconds: number;
+  updatedAt: number;
+}
+
+export type AgentGoalAction =
+  | { type: 'show' }
+  | { type: 'clear' }
+  | { type: 'pause' }
+  | { type: 'resume' }
+  | { type: 'set'; objective: string };
+
+// Mirrors electron/agent-drivers/driver-capabilities.ts.
+export type AgentDriverId = 'codex' | 'claude' | 'antigravity' | 'grok' | 'opencode' | 'pi';
+
+export interface AgentDriverCapabilities {
+  policies: AgentSessionPolicy[];
+  policyNeedsRelaunch: boolean;
+  network: boolean;
+  models: boolean;
+  efforts: boolean;
+  images: boolean;
+  compact: boolean;
+  goal: boolean;
+  feedback: boolean;
+  usageLimits: boolean;
+  skills: boolean;
+  plugins: boolean;
+  history: boolean;
+  orchestration: boolean;
+  rename: boolean;
+  resume: boolean;
+  terminalResume: boolean;
+}
+
+// Mirrors AgentDriverSummary in electron/agent-drivers/driver-registry.ts.
+export interface AgentDriverSummary {
+  id: AgentDriverId;
+  label: string;
+  command: string;
+  installed: boolean;
+  capabilities: AgentDriverCapabilities;
+}
+
+// Mirrors electron/orchestration/agent-session-manager.ts.
+export interface AgentSessionInfo {
+  id: string;
+  provider: AgentDriverId;
+  /** Older main processes omit it; the renderer then assumes Codex. */
+  capabilities?: AgentDriverCapabilities;
+  /** The conversation continues in a terminal pane until it is taken back. */
+  handoff?: { ptyId: string | null; at: number } | null;
+  title: string;
+  cwd: string;
+  model: string | null;
+  effort: string | null;
+  policy: AgentSessionPolicy;
+  network: boolean;
+  /** Acts as a Coordinator through Aha MCP. */
+  orchestration: boolean;
+  providerSessionId: string | null;
+  status: 'starting' | 'idle' | 'running' | 'suspended' | 'closed' | 'failed';
+  error: string | null;
+  pendingQuestions: { requestId: string; questions: AgentSessionQuestion[] }[];
+  /** Messages written while a turn ran; each goes out once the turn before it completes. */
+  queued?: AgentQueuedMessage[];
+  /** A turn did not complete, so the queue waits until the person resumes it. */
+  queuePaused?: boolean;
+  /** Active or paused goal set via `/goal` on the provider thread, if any. */
+  goal?: AgentSessionGoal | null;
+  createdAt: number;
+}
+
+// Mirrors QueuedMessage in electron/orchestration/agent-session-manager.ts.
+export interface AgentQueuedMessage {
+  id: string;
+  text: string;
+  attachments: AgentTurnAttachment[];
+  model?: string | null;
+  effort?: string | null;
+  policy?: AgentSessionPolicy;
+  network?: boolean;
+  freshContext?: boolean;
+  queuedAt: number;
+}
+
+export interface AgentSessionQuestion {
+  id: string;
+  header: string;
+  prompt: string;
+  allowOther: boolean;
+  multiSelect?: boolean;
+  options: { label: string; description: string }[];
+}
+
+type AgentSessionResult<T = object> = Promise<({ ok: true } & T) | { ok: false; error: string }>;
+
+// Mirrors electron/orchestration/codex-catalog.ts.
+export interface CodexModelOption {
+  id: string;
+  model: string;
+  displayName: string;
+  description: string;
+  isDefault: boolean;
+  efforts: { value: string; description: string }[];
+  defaultEffort: string | null;
+  images: boolean;
+}
+
+export interface CodexSkillOption {
+  name: string;
+  description: string;
+  path: string;
+  scope: string;
+  enabled: boolean;
+  pluginId: string | null;
+}
+
+export interface CodexPluginOption {
+  id: string;
+  name: string;
+  displayName: string;
+  description: string;
+  developer: string | null;
+  category: string | null;
+  marketplace: string;
+  enabled: boolean;
+  capabilities: string[];
+  defaultPrompts: string[];
+}
+
+// Mirrors CodexRateLimits in electron/orchestration/codex-catalog.ts.
+export interface CodexRateLimitWindow {
+  usedPercent: number;
+  windowMinutes: number | null;
+  /** Epoch milliseconds. */
+  resetsAt: number | null;
+}
+
+export interface CodexRateLimits {
+  name: string | null;
+  primary: CodexRateLimitWindow | null;
+  secondary: CodexRateLimitWindow | null;
+  planType: string | null;
+  reached: boolean;
+}
+
+// Mirrors CodexThreadSummary in electron/orchestration/codex-thread-history.ts.
+export interface CodexThreadSummary {
+  id: string;
+  title: string;
+  preview: string;
+  cwd: string;
+  /** Epoch milliseconds. */
+  createdAt: number;
+  updatedAt: number;
+  model: string | null;
+  effort: string | null;
+}
+
+export interface CodexFileMatch {
+  path: string;
+  fileName: string;
+}
+
+export type AgentTurnAttachment =
+  | { type: 'skill'; name: string; path: string }
+  | { type: 'localImage'; path: string; name?: string }
+  | { type: 'file'; path: string; name?: string };
+
+export interface AgentSessionsApi {
+  runtime?: (opts: { id?: string; probe?: boolean }) => AgentSessionResult<{ report: import('../electron/orchestration/codex-runtime-types').CodexRuntimeReport }>;
+  revealRuntimeConfig?: () => AgentSessionResult;
+  reloadTools?: (opts: { id: string }) => AgentSessionResult;
+  list: () => AgentSessionResult<{ sessions: AgentSessionInfo[] }>;
+  create: (opts: {
+    cwd?: string; provider?: AgentDriverId; policy: AgentSessionPolicy; model?: string | null; effort?: string | null; network?: boolean;
+  }) => AgentSessionResult<{ session: AgentSessionInfo }>;
+  /** Native drivers and whether their CLI is installed. */
+  drivers?: () => AgentSessionResult<{ drivers: AgentDriverSummary[] }>;
+  /** Suspends the session and continues it in a new terminal pane with the CLI's resume flags. */
+  handoff?: (opts: { id: string }) => AgentSessionResult<{ ptyId: string; cliId: AgentDriverId; cwd: string }>;
+  /** Takes a handed-off session back once its terminal has exited. */
+  reclaim?: (opts: { id: string }) => AgentSessionResult;
+  send: (opts: {
+    id: string; text: string; policy?: AgentSessionPolicy; model?: string | null; effort?: string | null; network?: boolean;
+    freshContext?: boolean; attachments?: AgentTurnAttachment[];
+  }) => AgentSessionResult;
+  /** Sends now if nothing is running, otherwise queues the message; `queued` says which happened. */
+  enqueue?: (opts: {
+    id: string; text: string; policy?: AgentSessionPolicy; model?: string | null; effort?: string | null; network?: boolean;
+    freshContext?: boolean; attachments?: AgentTurnAttachment[];
+  }) => AgentSessionResult<{ queued: boolean }>;
+  unqueue?: (opts: { id: string; messageId: string }) => AgentSessionResult<{ message: AgentQueuedMessage }>;
+  resumeQueue?: (opts: { id: string }) => AgentSessionResult;
+  /** Codex's catalog, or with `id` the models that session's driver offered. */
+  models: (opts?: { id?: string }) => AgentSessionResult<{ models: CodexModelOption[] }>;
+  rateLimits?: () => AgentSessionResult<{ limits: CodexRateLimits }>;
+  skills: (opts: { id: string; reload?: boolean }) => AgentSessionResult<{ skills: CodexSkillOption[] }>;
+  setSkillEnabled: (opts: { id: string; path: string; enabled: boolean }) => AgentSessionResult;
+  plugins: (opts: { id: string; reload?: boolean }) => AgentSessionResult<{ plugins: CodexPluginOption[] }>;
+  searchFiles: (opts: { id: string; query: string }) => AgentSessionResult<{ files: CodexFileMatch[] }>;
+  attachImage: (opts: { id: string; name: string; mime: string; data: string }) =>
+    AgentSessionResult<{ attachment: Extract<AgentTurnAttachment, { type: 'localImage' }> }>;
+  attachFile: (opts: { id: string; name: string; data: string }) =>
+    AgentSessionResult<{ attachment: Extract<AgentTurnAttachment, { type: 'file' }> }>;
+  answer: (opts: { id: string; requestId: string; answers: Record<string, string[]> | null }) => AgentSessionResult;
+  interrupt: (opts: { id: string }) => AgentSessionResult<{ interrupted: boolean }>;
+  respond: (opts: { id: string; requestId: string; allow: boolean; reason?: string }) => AgentSessionResult;
+  close: (opts: { id: string }) => AgentSessionResult;
+  timeline: (opts: { id: string }) => AgentSessionResult<{ timeline: WorkerTimelineSnapshot | null }>;
+  setOrchestration: (opts: { id: string; enabled: boolean }) => AgentSessionResult;
+  /** `synced` is false when Codex was not running; it is renamed there once the session resumes. */
+  rename: (opts: { id: string; title: string }) => AgentSessionResult<{ synced: boolean }>;
+  /** Reads, sets, pauses, resumes, or clears the thread's `/goal`. */
+  goal?: (opts: { id: string; action: AgentGoalAction }) => AgentSessionResult<{ goal: AgentSessionGoal | null; message: string }>;
+  /** Uploads the current thread and Codex logs to OpenAI (`/feedback`). */
+  uploadFeedback?: (opts: { id: string; reason?: string }) => AgentSessionResult<{ feedbackId: string }>;
+  /** Past Codex conversations in a folder, newest first, without Worker threads. */
+  history?: (opts: { cwd: string; search?: string; archived?: boolean; cursor?: string | null }) =>
+    AgentSessionResult<{ threads: CodexThreadSummary[]; nextCursor: string | null }>;
+  /** Opens a past conversation as a suspended session; one already open is returned as it is. */
+  openHistory?: (opts: { threadId: string; policy: AgentSessionPolicy }) => AgentSessionResult<{ session: AgentSessionInfo }>;
+  archiveHistory?: (opts: { threadId: string; archived: boolean }) => AgentSessionResult;
+  onChanged: (cb: (sessions: AgentSessionInfo[]) => void) => () => void;
+}
+
 export interface VibeMeetApi {
   pickCwd: () => Promise<string | null>;
+  pickFolder?: (defaultPath?: string) => Promise<string | null>;
   listDir: (path: string | null, showHidden?: boolean) => Promise<ListDirResult>;
   confirmCwd: (path: string) => Promise<string | null>;
 
@@ -274,6 +509,7 @@ export interface VibeMeetApi {
     onChanged: (cb: () => void) => () => void;
   };
   orchestration?: OrchestrationApi;
+  agentSessions?: AgentSessionsApi;
 
   browser?: BrowserApi;
 }
@@ -580,6 +816,7 @@ export type OrchestrationDispatchStage =
   | 'working'
   | 'waiting_permission'
   | 'waiting_input'
+  | 'needs_reconciliation'
   | 'awaiting_review'
   | 'done'
   | 'failed'
@@ -587,6 +824,27 @@ export type OrchestrationDispatchStage =
   | 'stopped';
 
 export type WorkerApprovalStatus = 'pending' | 'approved' | 'denied' | 'expired';
+
+export type WorkerNativeQuestionStatus = 'pending' | 'answered' | 'skipped' | 'expired';
+
+/** A structured question a headless Worker's own agent asked through its native protocol. */
+export interface WorkerNativeQuestionPayload {
+  requestId: string;
+  dispatchId: string;
+  taskId: string;
+  runId: string;
+  workerHandle: string;
+  /** The driver that asked (codex, claude, antigravity, grok). */
+  provider: string;
+  method: string;
+  questions: AgentSessionQuestion[];
+  status: WorkerNativeQuestionStatus;
+  createdAt: string;
+  resolvedAt?: string | null;
+  resolvedBy?: string | null;
+  answers?: Record<string, string[]> | null;
+  reason?: string | null;
+}
 
 export interface WorkerApprovalPayload {
   approvalId: string;
@@ -626,6 +884,8 @@ export type OrchestrationCoordinatorStatus =
 export type OrchestrationQuestionStatus = 'pending' | 'answered' | 'closed';
 
 export interface OrchestrationRunRecord {
+  integrationIntent?: { target: string; commit: string } | null;
+  finalizedBatches?: Array<{ sourceHead: string; targetCommit: string; branch: string; members: Record<string, string> }>;
   id: string;
   objective: string;
   status: OrchestrationRunStatus;
@@ -686,6 +946,17 @@ interface OrchestrationTaskContextInput {
 export interface OrchestrationDispatchRecord extends OrchestrationDispatchLocationFields {
   executionMode?: 'codex-app-server';
   providerSessionId?: string;
+  /** Headless Workers only: permission tier, network access, and sub-Worker opt-in. */
+  workerPolicy?: AgentSessionPolicy;
+  workerNetwork?: boolean;
+  allowSubWorkers?: boolean;
+  /**
+   * Snapshot only, never stored: whether a headless Worker's process is alive and a turn is running,
+   * and whether a Worker without a process can be woken in place from its provider conversation.
+   */
+  headlessLive?: { alive: boolean; busy: boolean; dormant?: boolean };
+  /** Integrated Worker kept alive for its next wave until retired or the run is finalized. */
+  residentAfterIntegration?: { targetBranch: string; integratedBranchOid?: string | null; integratedSnapshotOid?: string | null } | null;
   codexTurn?: {
     turnId: string;
     stopReason: string;
@@ -725,7 +996,11 @@ export interface OrchestrationDispatchRecord extends OrchestrationDispatchLocati
   reviewMutatedWorkspace?: boolean;
   integrationStatus?: OrchestrationIntegrationStatus;
   integratedCommit?: string | null;
+  noChanges?: boolean;
+  reconciliationDiff?: string | null;
+  taskKind?: OrchestrationTaskKind;
   integratedTargetBranch?: string | null;
+  authorCliIds?: string[];
   ownsPane?: boolean;
   cliId?: string | null;
   model?: string | null;
@@ -733,6 +1008,7 @@ export interface OrchestrationDispatchRecord extends OrchestrationDispatchLocati
   processGeneration?: number;
   stage?: OrchestrationDispatchStage;
   turnStopReportedGeneration?: number | null;
+  followUpMessageId?: string;
   followUpOfDispatchId?: string | null;
   retained?: boolean;
   releasedAt?: string | null;
@@ -755,7 +1031,41 @@ export interface OrchestrationDispatchRecord extends OrchestrationDispatchLocati
   staleWarningAt?: string | null;
 }
 
+export interface QueuedWorkerLaunch {
+  state: 'waiting' | 'claimed' | 'needs_reconciliation';
+  from: string;
+  coordinatorGeneration: number;
+  authorizedNetwork?: boolean;
+  requiresPaneMode?: boolean;
+  callerPaneId?: string;
+  callerCwd?: string;
+  baseBranch?: string;
+  agent: string;
+  role: string;
+  terminal?: string;
+  model?: string;
+  effort?: string;
+  taskKind?: OrchestrationTaskKind;
+  policy?: AgentSessionPolicy;
+  network?: boolean;
+  allowSubWorkers?: boolean;
+  userInitiated?: boolean;
+  worktree: boolean;
+  authorizeReviews: boolean;
+  reason?: string;
+}
+
 export interface OrchestrationTaskRecord {
+  codeDeps?: string[];
+  queuedLaunch?: QueuedWorkerLaunch;
+  workerLaunchIntent?: {
+    id: string;
+    state: 'starting' | 'needs_reconciliation';
+    cwd: string;
+    worktreePath: string | null;
+    branch: string | null;
+    repoRootPath: string | null;
+  };
   id: string;
   runId: string;
   spec: string;
@@ -792,6 +1102,7 @@ export interface OrchestrationGateRecord {
 }
 
 export interface OrchestrationMessageRecord {
+  receipts?: Record<string, 'notified' | 'delivered' | 'replied'>;
   id: string;
   runId: string;
   seq: number;
@@ -888,6 +1199,7 @@ export type OrchestrationBoardPostKind =
   | 'system';
 
 export interface OrchestrationMemberCursor {
+  lastMentionReadSeq?: number;
   lastReadSeq: number;
   lastPostSeq: number;
   lastDeliveredSeq: number;
@@ -986,6 +1298,9 @@ export interface OrchestrationAgentRosterEntry {
 }
 
 export interface OrchestrationDispatchProposal {
+  deps?: string[];
+  codeDeps?: string[];
+  baseBranch?: string;
   id: string;
   coordinatorPaneId: string;
   runId: string | null;
@@ -1002,6 +1317,9 @@ export interface OrchestrationDispatchProposal {
   model: string | null;
   effort: string | null;
   terminal: string | null;
+  policy?: AgentSessionPolicy | null;
+  network?: boolean | null;
+  allowSubWorkers?: boolean;
   authorizeReviews?: boolean;
   targetDeviceId?: string;
   projectId?: string;
@@ -1013,6 +1331,18 @@ export interface OrchestrationDispatchProposal {
   reason?: string | null;
 }
 
+export type OrchestrationPersistenceStatus = 'ok' | 'write_failed' | 'recovered_from_backup' | 'state_unreadable' | 'read_only';
+
+export interface OrchestrationPersistenceHealth {
+  status: OrchestrationPersistenceStatus;
+  detail: string | null;
+  readOnlyReason?: 'newer_snapshot' | 'migration_failed';
+  snapshotVersion?: number;
+  historyAvailable?: boolean;
+  supportedVersion: number;
+  since: string | null;
+}
+
 export interface OrchestrationSnapshot {
   runs: OrchestrationRunRecord[];
   tasks: OrchestrationTaskWithDispatch[];
@@ -1021,12 +1351,122 @@ export interface OrchestrationSnapshot {
   messages: OrchestrationMessageRecord[];
   questions: OrchestrationQuestionRecord[];
   openApprovals?: WorkerApprovalPayload[];
+  openNativeQuestions?: WorkerNativeQuestionPayload[];
   pendingProposals?: OrchestrationDispatchProposal[];
   orchestrationModePanes?: string[];
   memberCursorsByRun?: Record<string, Record<string, OrchestrationMemberCursor>>;
   coordinatorRuns: OrchestrationCoordinatorRunRecord[];
   activeCoordinatorRun: OrchestrationCoordinatorRunRecord | null;
   currentRunByConsumer: Record<string, string>;
+  cleanupAttention?: OrchestrationCleanupAttention[];
+  persistenceHealth?: OrchestrationPersistenceHealth;
+}
+
+export type OrchestrationCleanupKind =
+  | 'worker.release'
+  | 'worker.stop_worktree'
+  | 'review_worktree.cleanup'
+  | 'run_branch.cleanup';
+
+/** A Git cleanup that stopped for a person, or keeps failing (`pending` after six attempts). */
+export interface OrchestrationCleanupAttention {
+  id: string;
+  kind: OrchestrationCleanupKind;
+  runId: string;
+  dispatchId?: string;
+  status: 'needs_attention' | 'pending';
+  worktreePath: string;
+  branch: string | null;
+  attempts: number;
+  lastError?: string;
+  updatedAt: number;
+  nextAttemptAt?: number;
+}
+
+export type RunOverviewLifecycle = 'working' | 'standby' | 'retired';
+export type RunOverviewStandby = 'dormant' | 'process' | 'terminal' | 'offline';
+
+export interface RunOverviewMember {
+  dispatchId: string;
+  taskId: string;
+  role: string;
+  cliId: string | null;
+  model: string | null;
+  branch: string | null;
+  stage: OrchestrationDispatchStage | null;
+  lifecycle: RunOverviewLifecycle;
+  standby: RunOverviewStandby | null;
+  resident: boolean;
+  failed: boolean;
+  reviewer: boolean;
+  canRetire: boolean;
+  canRelease: boolean;
+  lastPostSeq: number | null;
+}
+
+export interface RunOverviewThread {
+  taskId: string;
+  title: string;
+  role: string | null;
+  dispatchId: string | null;
+  taskStatus: string;
+  stage: OrchestrationDispatchStage | null;
+  reviewStatus: string;
+  reviewRound: number | null;
+  reviewerRoles: string[];
+  integrationStatus: string;
+  blockers: { approvals: number; questions: number; gates: number };
+  lastPostSeq: number | null;
+  screenshots: number;
+  updatedAt: string;
+}
+
+export interface RunOverviewScreenshot {
+  assetId: string;
+  path: string;
+  caption: string;
+}
+
+export interface RunOverviewVisualPost {
+  boardSeq: number;
+  role: string;
+  subject: string;
+  createdAt: string;
+  shots: RunOverviewScreenshot[];
+}
+
+export interface RunOverviewFact {
+  seq: number;
+  kind: string;
+  at: string;
+  dispatchId: string | null;
+  role: string | null;
+  data: Record<string, string | number | boolean | null>;
+}
+
+/** Server-derived delivery overview of one run (`orchestration:run-overview`). */
+export interface OrchestrationRunOverview {
+  runId: string;
+  objective: string;
+  status: string;
+  integrationStatus: string | null;
+  headSeq: number;
+  generatedAt: string;
+  counts: Record<RunOverviewLifecycle, number>;
+  members: RunOverviewMember[];
+  threads: RunOverviewThread[];
+  visuals: RunOverviewVisualPost[];
+  cleanupAttention: OrchestrationCleanupAttention[];
+  handoffAttention: Array<{ id: string; sourceDispatchId: string; fromCli: string; toCli: string; cwd: string; reason: string | null; updatedAt: string }>;
+  facts: RunOverviewFact[];
+}
+
+export interface OrchestrationBoardAsset {
+  assetId: string;
+  mime: string;
+  bytes: number;
+  dataUrl: string;
+  caption: string;
 }
 
 export interface OrchestrationEvent {
@@ -1144,6 +1584,14 @@ export interface WorkerTimelineTurn {
   turnId: string | null;
   generation: number;
   prompt: string;
+  /** `system`: AhaStation started the turn (a wake-up), not the person or a dispatch brief. */
+  origin?: 'system';
+  /** True when `/clear` started a fresh provider thread before this turn. */
+  freshContext?: boolean;
+  /** Marks control turns initiated by slash commands (`/compact`, `/goal`). */
+  commandKind?: 'compact' | 'goal';
+  /** Skills and images sent with the prompt, by name. */
+  attachments?: { kind: 'skill' | 'image' | 'file'; name: string }[];
   startedAt: number;
   completedAt: number | null;
   status: WorkerTimelineTurnStatus;
@@ -1160,6 +1608,9 @@ export interface WorkerTimelineSnapshot {
   cliId: string;
   model: string | null;
   readOnly: boolean;
+  /** Absent on timelines saved before per-Worker controls: `readOnly` decides, with network off. */
+  policy?: AgentSessionPolicy;
+  network?: boolean;
   alive: boolean;
   seq: number;
   turns: WorkerTimelineTurn[];
@@ -1213,6 +1664,7 @@ export interface OrchestrationApi {
     paneId?: string;
   }) => Promise<OrchestrationResult<{ run: OrchestrationRunRecord }>>;
   runUse: (opts: {
+    takeOverQueue?: boolean;
     id: string;
     from?: string;
     paneId?: string;
@@ -1240,6 +1692,7 @@ export interface OrchestrationApi {
     taskTitle?: string;
     displayName?: string;
     deps?: string[];
+    codeDeps?: string[];
     priority?: OrchestrationMessagePriority;
     worktreePath?: string;
   }) => Promise<OrchestrationResult<{ task: OrchestrationTaskRecord }>>;
@@ -1253,6 +1706,7 @@ export interface OrchestrationApi {
     id: string;
   }) => Promise<OrchestrationResult<OrchestrationTaskShowResult>>;
   taskUpdate: (opts: {
+    queueDecision?: 'cancel' | 'resume';
     id: string;
     status: OrchestrationTaskStatus;
   }) => Promise<OrchestrationResult<{ task: OrchestrationTaskRecord }>>;
@@ -1337,6 +1791,7 @@ export interface OrchestrationApi {
     taskId?: string;
     spec?: string;
     taskTitle?: string;
+    codeDeps?: string[];
     deps?: string[];
     priority?: OrchestrationMessagePriority;
     cliId?: string;
@@ -1344,7 +1799,11 @@ export interface OrchestrationApi {
     model?: string;
     effort?: string;
     terminal?: string;
+    retryOfDispatchId?: string;
     readOnly?: boolean;
+    policy?: AgentSessionPolicy;
+    network?: boolean;
+    allowSubWorkers?: boolean;
     worktree?: string | boolean;
     noWorktree?: boolean;
     branch?: string;
@@ -1413,12 +1872,32 @@ export interface OrchestrationApi {
     worker?: string;
     taskId?: string;
   }) => Promise<OrchestrationResult<{ dispatch: OrchestrationDispatchRecord; interrupted: boolean }>>;
+  /** Changes a live headless Worker's permission tier or network access; its next turn runs with them. */
+  workerUpdateControls?: (opts: {
+    dispatchId?: string;
+    worker?: string;
+    taskId?: string;
+    policy?: AgentSessionPolicy;
+    network?: boolean;
+  }) => Promise<
+    OrchestrationResult<{ dispatch: OrchestrationDispatchRecord; policy: AgentSessionPolicy; network: boolean }>
+  >;
   workerKeepOpen?: (opts: {
     dispatchId?: string;
     worker?: string;
     taskId?: string;
     keepOpen?: boolean;
   }) => Promise<OrchestrationResult<{ dispatch: OrchestrationDispatchRecord; retained: boolean }>>;
+  /** Desktop user only: re-check a stopped cleanup, or stop tracking it without touching Git. */
+  cleanupResolve?: (opts: { entryId: string; action: 'recheck' | 'dismiss' }) => Promise<
+    OrchestrationResult<{ status: 'done' | 'pending' | 'needs_attention' | 'dismissed'; lastError?: string }>
+  >;
+  /** Desktop user only: releases a resident Worker kept after integration. */
+  workerRetire?: (opts: { dispatchId: string }) => Promise<
+    OrchestrationResult<{ dispatch: OrchestrationDispatchRecord; closedPane: boolean; removedWorktree: boolean; removedBranch?: boolean }>
+  >;
+  runOverview?: (opts: { runId: string }) => Promise<OrchestrationResult<{ overview: OrchestrationRunOverview | null }>>;
+  boardAsset?: (opts: { runId: string; assetId: string }) => Promise<OrchestrationResult<{ asset: OrchestrationBoardAsset }>>;
   workerRelease?: (opts: {
     dispatchId?: string;
     worker?: string;
@@ -1461,12 +1940,15 @@ export interface OrchestrationApi {
     }>
   >;
   reset?: (opts: {
+    historyOnly?: boolean;
+    discardRunId?: string;
     all?: boolean;
     tasks?: boolean;
     messages?: boolean;
   }) => Promise<
     OrchestrationResult<{
       reset: 'all' | 'tasks' | 'messages';
+      retained?: Array<{ id: string; reason: string }>;
       removed: {
         runs: number;
         tasks: number;
@@ -1489,6 +1971,12 @@ export interface OrchestrationApi {
     from?: string;
     reason?: string;
   }) => Promise<OrchestrationResult<{ approval: WorkerApprovalPayload }>>;
+  /** Answers (or, with `answers: null`, skips) a headless Worker's native question. */
+  workerAnswerQuestion?: (opts: {
+    id: string;
+    dispatchId?: string;
+    answers: Record<string, string[]> | null;
+  }) => Promise<OrchestrationResult<{ question: WorkerNativeQuestionPayload }>>;
   check: (opts?: {
     from?: string;
     runId?: string;
@@ -1606,11 +2094,17 @@ export interface OrchestrationApi {
     reviewFocus?: string;
     authorizeReviews?: boolean;
     agent?: string;
+    deps?: string[];
+    codeDeps?: string[];
+    baseBranch?: string;
     taskKind?: OrchestrationTaskKind;
     worktree?: boolean;
     model?: string;
     effort?: string;
     terminal?: string;
+    policy?: AgentSessionPolicy;
+    network?: boolean;
+    allowSubWorkers?: boolean;
     callerCwd?: string;
     userInitiated?: boolean;
     confirmed?: boolean;
@@ -1618,7 +2112,7 @@ export interface OrchestrationApi {
     requestId?: string;
   }) => Promise<
     OrchestrationResult<{
-      status: 'started' | 'confirmation_required' | 'rejected' | 'awaiting_confirmation';
+      status: 'started' | 'confirmation_required' | 'rejected' | 'awaiting_confirmation' | 'queued';
       proposalId?: string;
       taskId?: string;
       role?: string;
@@ -1645,6 +2139,9 @@ export interface OrchestrationApi {
     worktree?: boolean;
     model?: string | null;
     effort?: string | null;
+    policy?: AgentSessionPolicy | null;
+    network?: boolean | null;
+    allowSubWorkers?: boolean;
     authorizeReviews?: boolean;
   }) => Promise<
     OrchestrationResult<{
@@ -1695,6 +2192,7 @@ export interface OrchestrationApi {
     commitMessage?: string;
     releaseAfter?: boolean;
     deleteBranch?: boolean;
+    keepResident?: boolean;
     force?: boolean;
   }) => Promise<
     OrchestrationResult<{
@@ -1703,6 +2201,8 @@ export interface OrchestrationApi {
       clean: boolean;
       targetBranch: string | null;
       usedRunIntegrationBranch: boolean;
+      released?: boolean;
+      resident?: boolean;
       changedFiles: string[];
       conflictFiles: string[];
       message: string;
@@ -1724,6 +2224,7 @@ export interface OrchestrationApi {
       diffStat: string;
     }>
   >;
+  reconcilePublication?: (opts: { runId: string; expectedCommit: string; acceptUnpublished?: boolean }) => Promise<OrchestrationResult<{ message: string }>>;
   runFinalize?: (opts?: {
     runId?: string;
     mode?: 'check' | 'squash' | 'merge';

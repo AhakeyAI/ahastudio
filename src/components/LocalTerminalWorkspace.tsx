@@ -1,3 +1,6 @@
+import { agentSessionClient, isStandaloneSession } from '../lib/agent-session-client';
+import { SESSION_DRIVER_IDS } from '../lib/session-capabilities';
+import { SessionHistoryPanel } from './agent-session/SessionHistoryPanel';
 import {
   useCallback,
   useEffect,
@@ -14,21 +17,16 @@ import {
   Equal,
   FolderOpen,
   FolderPlus,
-  Monitor,
-  Moon,
   PanelLeft,
   PanelRight,
   Plus,
   Rows2,
   Search,
-  Sun,
   Terminal,
 } from 'lucide-react';
 import { useStageWindows } from '../hooks/useStageWindows';
 import { agentStatusClient } from '../lib/agent-status-client';
 import {
-  agentDisplayName,
-  agentStatusDetail,
   agentStatusLabel,
   isAgentStatusVisible,
   pickAttentionStatus,
@@ -63,10 +61,9 @@ import {
   isTerminalSearchShortcut,
   shouldConfirmPaneClose,
 } from '../lib/terminal-search-options';
-import { type TerminalAppearancePreference } from '../lib/terminal-appearance';
 import { terminalSessionStore } from '../lib/terminal-session-store';
 import { usePickCwd } from './DirPickerModal';
-import { formatCommandDuration, SplitPaneContainer } from './SplitPaneContainer';
+import { SplitPaneContainer } from './SplitPaneContainer';
 import { StageTabBar } from './StageTabBar';
 import { TerminalProfileIcon } from './TerminalProfileIcon';
 import { AgentStatusBadge, useAgentStatuses } from './AgentStatusBadge';
@@ -138,9 +135,11 @@ export function LocalTerminalWorkspace({
   const [query, setQuery] = useState('');
   const [defaultCwd, setDefaultCwd] = useState<string>();
   const [searchOpen, setSearchOpen] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [pendingClosePane, setPendingClosePane] = useState<{ windowId: string; leafId: string } | null>(null);
   const [rightPanel, setRightPanel] = useState(() => localStorage.getItem('aha.rightPanel.open') === '1');
+  const [boardRequest, setBoardRequest] = useState<{ runId: string }>();
   const [rightTab, setRightTab] = useState<RightPanelTab>(readRightPanelTab);
   const [rightWidth, setRightWidth] = useState(() =>
     clampRightPanelWidth(Number(localStorage.getItem('aha.rightPanel.width')) || 360),
@@ -152,9 +151,8 @@ export function LocalTerminalWorkspace({
     orchestrationClient.getSnapshot,
   );
   const agents = useAgentStatuses();
-  const fontSize = terminalSessionStore.getFontSize();
+  const agentSessions = useSyncExternalStore(agentSessionClient.subscribe, agentSessionClient.getSnapshot);
   const appearance = terminalSessionStore.getAppearance();
-  const appearancePreference = terminalSessionStore.getAppearancePreference();
   const windows = stage.windows.filter((win) => win.localCliId);
   const windowLineage = buildSidebarWindowLineage(
     windows,
@@ -192,7 +190,6 @@ export function LocalTerminalWorkspace({
     activeLeafState?.cwd ??
     (activeLeafId ? active?.panes?.[activeLeafId]?.cwd : undefined) ??
     active?.cwd;
-  const displayCwd = activePaneCwd ?? selectedCwd ?? '用户目录';
   const folders = [
     ...directories,
     ...windowLineage.flatMap((item) => {
@@ -232,6 +229,15 @@ export function LocalTerminalWorkspace({
         status,
       };
     });
+  });
+
+  // Orchestrating Agent sessions in this folder are workspace Coordinators, not prompt targets.
+  const sessionTargets = folderWindows.flatMap((win) => {
+    if (win.type !== 'agent-session' || !win.workerId) return [];
+    const session = agentSessions.find((item) => item.id === win.workerId);
+    return session?.orchestration
+      ? [{ sessionId: session.id, windowId: win.id, title: win.title, isActive: win.id === active?.id }]
+      : [];
   });
 
   const panelCwd = activePaneCwd ?? selectedCwd;
@@ -508,6 +514,12 @@ export function LocalTerminalWorkspace({
       const newApprovals = (next.openApprovals ?? []).filter(
         (a) => a.status === 'pending' && !prevApprovalIds.has(a.approvalId),
       );
+      const prevNativeQuestionIds = new Set(
+        (prev?.openNativeQuestions ?? []).map((q) => q.requestId),
+      );
+      const newNativeQuestions = (next.openNativeQuestions ?? []).filter(
+        (q) => q.status === 'pending' && !prevNativeQuestionIds.has(q.requestId),
+      );
       if (freshProposals.length) {
         const proposal = freshProposals[0]!;
         const role = proposal.role?.trim().replace(/^@+/, '') || 'worker';
@@ -515,6 +527,10 @@ export function LocalTerminalWorkspace({
         setToast(`编排：待确认拉起 @${role} (${agent})`);
       } else if (newApprovals.length) {
         setToast(`编排：Worker 请求权限「${newApprovals[0]!.toolName}」`);
+      } else if (newNativeQuestions.length) {
+        const firstQ = newNativeQuestions[0]!.questions[0];
+        const label = (firstQ?.header || firstQ?.prompt || '请答复 Worker 提问').slice(0, 60);
+        setToast(`编排：Worker 提问「${label}」`);
       } else if (fresh.gates.length) {
         setToast(`编排：需要你决策「${fresh.gates[0]!.question.slice(0, 60)}」`);
       } else if (fresh.questions.length) {
@@ -538,6 +554,15 @@ export function LocalTerminalWorkspace({
 
   const focusOrchestrationTargetRef = useRef<(target: ResolvedOrchestrationLinkTarget) => void>();
   focusOrchestrationTargetRef.current = (target) => {
+    if (target.ptyId && isStandaloneSession(target.ptyId)) {
+      const win = stageWindowStore.findAgentSession(target.ptyId);
+      if (win) {
+        const folder = windowFolder(win);
+        if (folder) selectFolder(folder);
+        stage.setActiveWindow(win.id);
+        return;
+      }
+    }
     const headless = headlessDispatchForTarget(orchestrationClient.getSnapshot(), target);
     if (headless) {
       const task = orchestrationClient.getSnapshot().tasks.find((item) => item.id === headless.taskId);
@@ -582,7 +607,23 @@ export function LocalTerminalWorkspace({
   };
 
   useEffect(() => {
-    const onOpenBoard = () => {
+    const onOpenBoard = (event: Event) => {
+      const detail = (event as CustomEvent<{ runId?: string; coordinator?: boolean }>).detail;
+      if (detail?.runId) {
+        const run = orchestrationClient.getSnapshot().runs.find(item => item.id === detail.runId);
+        const id = run?.coordinatorPaneId ?? run?.coordinatorHandle;
+        if (detail.coordinator && id) {
+          const win = stageWindowStore.findAgentSession(id);
+          if (win && agentSessionClient.getSnapshot().some(session => session.id === id && session.status !== 'closed')) {
+            const folder = windowFolder(win);
+            if (folder) selectFolder(folder);
+            stage.setActiveWindow(win.id);
+            return;
+          }
+          if (findLeafByPtyId(id)) { agentEventsRef.current?.focus(id); return; }
+        }
+        setBoardRequest({ runId: detail.runId });
+      }
       changeRightTab('board');
       toggleRightPanel(true);
     };
@@ -859,8 +900,6 @@ export function LocalTerminalWorkspace({
     }
   };
 
-  const activeDuration = formatCommandDuration(activeLeafState?.lastDurationMs);
-
   return (
     <div
       className="local-terminal-workspace"
@@ -1008,8 +1047,15 @@ export function LocalTerminalWorkspace({
                         <span>{win.title}</span>
                         {(() => {
                           if (isSession) {
-                            const live = sessionDispatch?.status === 'pending' || sessionDispatch?.status === 'dispatched';
-                            return <small className={live ? 'is-agent' : undefined}>{live ? '无头会话 · 运行中' : '无头会话'}</small>;
+                            const directSession = win.workerId
+                              ? agentSessions.find((item) => item.id === win.workerId)
+                              : undefined;
+                            const live = directSession
+                              ? directSession.status === 'running' || directSession.status === 'starting'
+                              : sessionDispatch?.status === 'pending' || sessionDispatch?.status === 'dispatched';
+                            if (live) return <small className="is-agent">运行中</small>;
+                            if (directSession?.status === 'failed') return <small>错误</small>;
+                            return null;
                           }
                           const agentStatus = windowAgentStatus(win);
                           if (isAgentStatusVisible(agentStatus) && state.phase === 'running' && !state.error) {
@@ -1054,12 +1100,26 @@ export function LocalTerminalWorkspace({
           windows={folderWindows}
           activeWindowId={active?.id ?? null}
           onSelect={selectTab}
-          onClose={stage.closeWindow}
+          onClose={(id) => {
+            const closing = folderWindows.find((win) => win.id === id);
+            // Closing the tab of a direct session ends it; Worker sessions keep running without a tab.
+            if (closing?.type === 'agent-session' && isStandaloneSession(closing.workerId)) {
+              void window.vibeMeet?.agentSessions?.close({ id: closing.workerId });
+            }
+            stage.closeWindow(id);
+          }}
           localOnly
           renderTabBadge={(win) => (win.type === 'agent-session' ? null : <AgentStatusBadge status={windowAgentStatus(win)} />)}
-          onCreate={(type, opts) =>
-            stage.createWindow(type, { ...opts, cwd: selectedCwd ?? opts?.cwd })
-          }
+          {...(selectedCwd && window.vibeMeet?.agentSessions?.history ? { onOpenHistory: () => setHistoryOpen(true) } : {})}
+          onCreate={(type, opts) => {
+            const cwd = selectedCwd ?? opts?.cwd;
+            if (type !== 'agent-session') return stage.createWindow(type, { ...opts, cwd });
+            const provider = SESSION_DRIVER_IDS.find((id) => id === opts?.localCliId) ?? 'codex';
+            void agentSessionClient.create({ ...(cwd ? { cwd } : {}), provider, policy: 'workspace-write' }).then((res) => {
+              if (!res.ok) return handleNotify(res.error);
+              void stageWindowStore.createWindow('agent-session', { ...opts, cwd: res.session.cwd, workerId: res.session.id });
+            });
+          }}
         />
         <div className="terminal-tab-actions">
           {active && activeLeafId && (
@@ -1122,6 +1182,7 @@ export function LocalTerminalWorkspace({
 
       {rightPanel && (
         <WorkspaceRightPanel
+          boardRequest={boardRequest}
           cwd={panelCwd}
           tab={rightTab}
           onTabChange={changeRightTab}
@@ -1132,8 +1193,10 @@ export function LocalTerminalWorkspace({
           onClose={() => toggleRightPanel(false)}
           worktreeActions={worktreeActions}
           agentTargets={agentTargets}
+          sessionTargets={sessionTargets}
           onAgentPromptSent={focusAgentTarget}
-          activePtyId={activePtyId}
+          onFocusAgentSession={selectTab}
+          activePtyId={activePtyId ?? (activeIsSession ? active?.workerId : undefined)}
         />
       )}
 
@@ -1175,6 +1238,15 @@ export function LocalTerminalWorkspace({
             </button>
           </div>
         )}
+        {historyOpen && selectedCwd && (
+          <SessionHistoryPanel
+            className="is-floating"
+            cwd={selectedCwd}
+            onClose={() => setHistoryOpen(false)}
+            onOpened={() => setHistoryOpen(false)}
+            onNotify={handleNotify}
+          />
+        )}
         {pendingClosePane && (
           <div
             className="terminal-pane-close-confirm"
@@ -1207,84 +1279,6 @@ export function LocalTerminalWorkspace({
           </div>
         )}
       </main>
-
-      <footer className="local-terminal-footer">
-        <span className="local-terminal-location" title={displayCwd}>
-          <FolderOpen size={12} />
-          <span>{displayCwd}</span>
-        </span>
-        {isAgentStatusVisible(activeAgent) && (
-          <span className="local-terminal-agent" title={agentStatusDetail(activeAgent) || undefined}>
-            <AgentStatusBadge status={activeAgent} variant="label" size={11} />
-            <span>
-              {agentDisplayName(activeAgent.agentId)}
-              {agentStatusDetail(activeAgent) ? ` · ${agentStatusDetail(activeAgent)}` : ''}
-            </span>
-          </span>
-        )}
-        {activeLeafState?.commandRunning ? (
-          <span className="osc-status is-running" title="Shell 命令正在运行">
-            命令运行中…
-          </span>
-        ) : activeLeafState?.lastExitCode !== null &&
-          activeLeafState?.lastExitCode !== undefined ? (
-          <span
-            className={`osc-status ${activeLeafState.lastExitCode === 0 ? 'is-ok' : 'is-fail'}`}
-            title={`上次退出码 ${activeLeafState.lastExitCode}${activeDuration ? ` · 耗时 ${activeDuration}` : ''}`}
-          >
-            {activeLeafState.lastExitCode === 0
-              ? '✓ 0'
-              : `✗ ${activeLeafState.lastExitCode}`}
-            {activeDuration ? ` · ${activeDuration}` : ''}
-          </span>
-        ) : null}
-        <span
-          className="terminal-shortcut-hint"
-          title={`${searchShortcut} 搜索 · ${isMacSearchPlatform() ? 'Cmd+Shift+O' : 'Ctrl+Shift+O'} 编排模式 · Ctrl+Shift+D/E 分屏 · Ctrl+Shift+[/] 切换窗格 · Ctrl+Shift+W 关闭`}
-        >
-          {folderWindows.length} 个终端
-          {activeLeafIds.length > 1 ? ` · ${activeLeafIds.length} 窗格` : ''}
-        </span>
-        <label
-          className="local-terminal-appearance"
-          title={`界面与终端主题（当前：${appearance === 'dark' ? '深色' : '浅色'}）`}
-        >
-          {appearancePreference === 'system' ? (
-            <Monitor size={13} aria-hidden />
-          ) : appearance === 'light' ? (
-            <Sun size={13} aria-hidden />
-          ) : (
-            <Moon size={13} aria-hidden />
-          )}
-          <select
-            aria-label="界面主题"
-            value={appearancePreference}
-            onChange={(event) =>
-              terminalSessionStore.setAppearance(
-                event.target.value as TerminalAppearancePreference,
-              )
-            }
-          >
-            <option value="system">跟随系统</option>
-            <option value="light">浅色</option>
-            <option value="dark">深色</option>
-          </select>
-        </label>
-        <label className="local-terminal-font">
-          字号{' '}
-          <select
-            aria-label="终端字号"
-            value={fontSize}
-            onChange={(event) => terminalSessionStore.setFontSize(Number(event.target.value))}
-          >
-            {Array.from({ length: 15 }, (_, index) => index + 10).map((size) => (
-              <option key={size} value={size}>
-                {size}
-              </option>
-            ))}
-          </select>
-        </label>
-      </footer>
       {pickerModal}
     </div>
   );

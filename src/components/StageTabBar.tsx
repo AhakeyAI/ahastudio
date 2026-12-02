@@ -1,5 +1,7 @@
+import { agentSessionClient } from '../lib/agent-session-client';
+import { DRIVER_LABELS, SESSION_DRIVER_IDS } from '../lib/session-capabilities';
 import { useState, useRef, useEffect, useSyncExternalStore, type ReactNode } from 'react';
-import { Activity, Globe, Terminal, FileText, X, Plus, SquareArrowOutUpRight, MessagesSquare } from 'lucide-react';
+import { Activity, Globe, Terminal, FileText, X, Plus, SquareArrowOutUpRight, MessagesSquare, History } from 'lucide-react';
 import type { StageWindow, StageWindowType, StageWindowOptions } from '../lib/stage-window-store';
 import { requestHideBrowser } from '../lib/browser-store';
 import type { LocalCliInfo } from '../types';
@@ -16,6 +18,8 @@ interface StageTabBarProps {
   localOnly?: boolean;
   /** Extra status shown after a tab title (e.g. agent lifecycle). */
   renderTabBadge?: (win: StageWindow) => ReactNode;
+  /** Shows the folder's past Codex conversations; without it the menu does not offer them. */
+  onOpenHistory?: () => void;
 }
 
 const ACTIVITY_TAB_ID = 'activity-default';
@@ -38,6 +42,7 @@ export function StageTabBar({
   onPopOut,
   localOnly = false,
   renderTabBadge,
+  onOpenHistory,
 }: StageTabBarProps) {
   const [menuOpen, setMenuOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
@@ -109,6 +114,11 @@ export function StageTabBar({
   const matches = (entry: LocalCliInfo) => `${entry.label} ${entry.command} ${entry.id}`.toLowerCase().includes(query.trim().toLowerCase());
   const filteredShells = shells.filter(matches);
   const filteredClis = clis.filter(matches);
+  // Desktop sessions run the same installed CLIs natively; the driver ids are the CLI ids.
+  const sessionQuery = query.trim().toLowerCase();
+  const sessionDrivers = SESSION_DRIVER_IDS.filter((driver) =>
+    clis.some((cli) => cli.id === driver) &&
+    `${DRIVER_LABELS[driver]} ${driver} 会话 session 历史 history`.toLowerCase().includes(sessionQuery));
 
   return (
     <div className="stage-tab-bar">
@@ -138,7 +148,7 @@ export function StageTabBar({
               </span>
               <span className="stage-tab-title">{win.title}</span>
               {renderTabBadge?.(win)}
-              {isSession && <span className="stage-tab-status is-session" title="无头 Worker 会话">会话</span>}
+              {isSession && <span className="stage-tab-status is-session" title="Agent 会话">会话</span>}
               {state && <span className={`stage-tab-status is-${state.error ? 'error' : state.phase}`}
                 aria-label={state.error ? '错误' : PHASE_LABELS[state.phase]}
                 title={state.error ?? (state.phase === 'exited' ? `退出码：${state.exitCode ?? '未知'}` : PHASE_LABELS[state.phase])}>
@@ -207,6 +217,25 @@ export function StageTabBar({
                 <Globe size={14} />
                 <span>新建浏览器</span>
               </button>
+            )}
+            {agentSessionClient.available() && sessionDrivers.length > 0 && (
+              <>
+                <div className="stage-tab-menu-section">桌面会话</div>
+                {sessionDrivers.map((driver) => (
+                  <button type="button" role="menuitem" className="stage-tab-menu-item" key={`session:${driver}`}
+                    title={`不经终端，直接与 ${DRIVER_LABELS[driver]} 对话`}
+                    onClick={() => handleCreate('agent-session', { localCliId: driver, title: `${DRIVER_LABELS[driver]} 会话` })}>
+                    <TerminalProfileIcon id={driver} /><span>{DRIVER_LABELS[driver]} 会话</span>
+                  </button>
+                ))}
+                {onOpenHistory && sessionDrivers.includes('codex') && 'codex 历史 history'.includes(query.trim().toLowerCase()) && (
+                  <button type="button" role="menuitem" className="stage-tab-menu-item"
+                    title="打开这个文件夹里以前的 Codex 会话"
+                    onClick={() => { setMenuOpen(false); onOpenHistory(); }}>
+                    <History size={14} /><span>从历史打开…</span>
+                  </button>
+                )}
+              </>
             )}
             <div className="stage-tab-menu-section">本地 Shell</div>
             {filteredShells.map((shell) => (

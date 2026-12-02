@@ -1,11 +1,11 @@
 import test from 'node:test';
+import { createTrackedTestService } from './fixtures/tracked-orchestration-service.mjs';
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { AgentStatusStore } from '../dist-electron/agent/agent-status-store.js';
-import { OrchestrationService } from '../dist-electron/orchestration/orchestration-service.js';
 import { OrchestrationStore } from '../dist-electron/orchestration/orchestration-store.js';
 import { dispatchOrchestrationHttpAction } from '../dist-electron/orchestration/orchestration-http-router.js';
 import { OrchestrationError } from '../dist-electron/orchestration/orchestration-types.js';
@@ -17,7 +17,7 @@ function makeHarness() {
   const agentStatusStore = new AgentStatusStore();
   agentStatusStore.registerPane('coord', { agentId: 'claude' });
   const writes = [];
-  const service = new OrchestrationService({
+  const service = createTrackedTestService({
     store,
     agentStatusStore,
     writePty: async (ptyId, data) => {
@@ -78,18 +78,22 @@ test('mutating HTTP actions return only after the snapshot is durable, and corru
     writeFileSync(h.file, '{"version":1,"runs":', 'utf8');
     const recovered = new OrchestrationStore({ resolveFile: () => h.file });
     recovered.load();
-    assert.ok(recovered.lastLoadRecovery);
+    assert.equal(recovered.getPersistenceHealth().status, 'recovered_from_backup');
     assert.ok(recovered.getRun('run_durable'));
     assert.ok(recovered.getTask('t_durable'));
     assert.ok(JSON.parse(readFileSync(h.file, 'utf8')).runs.some((r) => r.id === 'run_durable'));
     recovered.close();
 
-    // When both copies are unreadable the state is not loaded and the primary is quarantined.
+    // When every copy including the retained generations is unreadable the state is not
+    // loaded and the primary is quarantined. (Generation fallback itself is covered in
+    // orchestration-state-migrations.test.mjs.)
     writeFileSync(h.file, 'not json', 'utf8');
     writeFileSync(`${h.file}.bak`, 'also not json', 'utf8');
+    rmSync(join(h.dir, 'orchestration-state-backups'), { recursive: true, force: true });
     const lost = new OrchestrationStore({ resolveFile: () => h.file });
     lost.load();
-    assert.ok(lost.lastLoadRecovery);
+    assert.equal(lost.getPersistenceHealth().status, 'state_unreadable');
+    assert.ok(lost.getPersistenceHealth().detail?.includes('.corrupt-'));
     assert.equal(lost.getRun('run_durable'), undefined);
     assert.ok(readdirSync(h.dir).some((name) => name.includes('.corrupt-')));
     lost.close();

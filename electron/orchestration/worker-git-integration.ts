@@ -24,8 +24,57 @@ const GIT_SHA_RE = /^[0-9a-f]{7,40}$/i;
 const FULL_GIT_SHA_RE = /^[0-9a-f]{40}$/i;
 const DEFAULT_MAX_DIFF_BYTES = 32 * 1024;
 const MAX_DIFF_CAP_BYTES = 128 * 1024;
-const HIGH_RISK_PATH_RE =
-  /(^|\/)(auth|security|permission|approval|ipc|router|store|state|orchestration|daemon|preload|main\.ts|package\.json|tsconfig|electron-builder)/i;
+const HIGH_RISK_WORDS = new Set([
+  'auth',
+  'authentication',
+  'authorization',
+  'authorize',
+  'security',
+  'permission',
+  'approval',
+  'ipc',
+  'router',
+  'store',
+  'state',
+  'orchestration',
+  'daemon',
+  'preload',
+]);
+const TEST_DOC_DIR_SEGMENTS = new Set(['test', 'tests', '__tests__', 'spec', 'specs', 'e2e', 'docs', 'doc']);
+const HIGH_RISK_BASENAME_RE = /^(?:main\.ts|package\.json|tsconfig.*\.json|electron-builder.*)$/i;
+
+function splitPathWords(path: string): string[] {
+  return path
+    .replace(/\\/g, '/')
+    .split('/')
+    .flatMap((segment) =>
+      segment
+        .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+        .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+        .split(/[\s._-]+/),
+    )
+    .filter(Boolean)
+    .map((word) => word.toLowerCase());
+}
+
+function isTestOrDocPath(path: string): boolean {
+  const normalized = path.replace(/\\/g, '/');
+  const segments = normalized.split('/').filter(Boolean);
+  const base = segments.at(-1) ?? normalized;
+  if (segments.slice(0, -1).some((segment) => TEST_DOC_DIR_SEGMENTS.has(segment.toLowerCase()))) return true;
+  if (/^.+\.(?:test|spec)\..+$/i.test(base)) return true;
+  return /\.(?:md|mdx|rst)$/i.test(base);
+}
+
+function isHighRiskPath(path: string): boolean {
+  if (isTestOrDocPath(path)) return false;
+  const normalized = path.replace(/\\/g, '/');
+  const base = normalized.split('/').filter(Boolean).at(-1) ?? normalized;
+  if (HIGH_RISK_BASENAME_RE.test(base)) return true;
+  return splitPathWords(normalized).some(
+    (word) => HIGH_RISK_WORDS.has(word) || (word.endsWith('s') && HIGH_RISK_WORDS.has(word.slice(0, -1))),
+  );
+}
 
 const repoIntegrationLocks = new Map<string, Promise<void>>();
 
@@ -78,6 +127,17 @@ export interface WorkerIntegrationCheckResult {
   willCreateIntegrationBranch?: boolean;
   message: string;
 }
+
+interface Publication {
+  target: string;
+  commit: string;
+  before: string;
+  sourceHead: string;
+  worktree: string;
+  baseBranch?: string | null;
+  baseCommit?: string | null;
+}
+type BeforePublish = (publication: Publication) => Promise<void>;
 
 export interface WorkerIntegrationResult {
   mode: WorkerIntegrateMode;
@@ -362,7 +422,10 @@ export function classifyReviewTier(input: {
   if (files.length === 0) {
     return { tier: 'L0', reason: 'no file changes detected' };
   }
-  const allDocsOrStyles = files.every((f) => /\.(md|txt|css|scss|less|svg|png|jpg)$/i.test(f));
+  if (files.every(isTestOrDocPath)) {
+    return { tier: 'L0', reason: 'test/doc-only change' };
+  }
+  const allDocsOrStyles = files.every((f) => /\.(md|css|scss|less|svg|png|jpg)$/i.test(f));
   if (files.length <= 1 && allDocsOrStyles) {
     return { tier: 'L0', reason: 'single doc/style file change' };
   }
@@ -372,7 +435,7 @@ export function classifyReviewTier(input: {
   const churn = summaryMatch
     ? (Number(summaryMatch[1] || summaryMatch[3] || 0) + Number(summaryMatch[2] || summaryMatch[4] || 0))
     : 0;
-  const touchesHighRisk = files.some((f) => HIGH_RISK_PATH_RE.test(f.replace(/\\/g, '/')));
+  const touchesHighRisk = files.some(isHighRiskPath);
   if (files.length >= 6 || churn >= 300 || (touchesHighRisk && files.length >= 2)) {
     return {
       tier: 'L2',
@@ -381,7 +444,7 @@ export function classifyReviewTier(input: {
         : `${files.length} files / ~${churn} changed lines`,
     };
   }
-  if (files.length === 1 && churn > 0 && churn <= 15 && !touchesHighRisk) {
+  if (files.length === 1 && churn > 0 && churn <= 15 && !touchesHighRisk && !/\.txt$/i.test(files[0])) {
     return { tier: 'L0', reason: `small single-file edit (${churn} lines)` };
   }
   return { tier: 'L1', reason: `${files.length} changed file(s)` };
@@ -1387,6 +1450,7 @@ async function publishIntegrationCommit(
 }
 
 async function integrateWorkerChangesUnlocked(opts: {
+  beforePublish?: BeforePublish;
   targetRepoPath: string;
   worktreePath: string;
   baseCommit?: string | null;
@@ -1414,8 +1478,15 @@ async function integrateWorkerChangesUnlocked(opts: {
     });
   }
 
+  const publishIntent = async (commit: string | null) => {
+    if (commit && check.targetHead && check.targetBranch) await opts.beforePublish?.({
+      target: check.targetBranch, commit, before: check.targetHead, sourceHead: check.snapshotOid,
+      worktree: opts.targetRepoPath,
+    });
+  };
   if (check.noChanges) {
     await assertTargetUnchanged(check);
+    await publishIntent(check.targetHead);
     return {
       mode,
       checkStatus: check.checkStatus,
@@ -1468,6 +1539,7 @@ async function integrateWorkerChangesUnlocked(opts: {
     { strictReviewedTree: opts.strictReviewedTree ?? Boolean(opts.expectedSnapshotOid) },
   );
   const noChanges = commit === check.targetHead;
+  await publishIntent(commit);
   if (!noChanges) await publishIntegrationCommit(check, commit);
   else await assertTargetUnchanged(check);
 
@@ -1492,6 +1564,7 @@ async function integrateWorkerChangesUnlocked(opts: {
 }
 
 export async function integrateWorkerChanges(opts: {
+  beforePublish?: BeforePublish;
   targetRepoPath: string;
   worktreePath: string;
   baseCommit?: string | null;
@@ -1535,6 +1608,7 @@ export async function integrateWorkerChanges(opts: {
 
   return withRepoIntegrationLock(opts.targetRepoPath, () =>
     integrateWorkerChangesUnlocked({
+      beforePublish: opts.beforePublish,
       targetRepoPath: opts.targetRepoPath,
       worktreePath: opts.worktreePath,
       baseCommit: opts.baseCommit,
@@ -1634,6 +1708,7 @@ async function inspectAndValidateRunBranchTarget(opts: {
  * Never copies or touches uncommitted files in the main workspace.
  */
 export async function integrateWorkerIntoRunBranch(opts: {
+  beforePublish?: BeforePublish;
   mainRepoRoot: string;
   runId: string;
   existingBranch?: string | null;
@@ -1796,6 +1871,7 @@ export async function integrateWorkerIntoRunBranch(opts: {
     let result: WorkerIntegrationResult;
     try {
       result = await integrateWorkerChangesUnlocked({
+        beforePublish: p => opts.beforePublish?.({ ...p, baseBranch: integrationBaseBranch, baseCommit: integrationBaseCommit }) ?? Promise.resolve(),
         targetRepoPath: integrationWorktreePath,
         worktreePath: opts.worktreePath,
         baseCommit: opts.baseCommit,
@@ -1864,6 +1940,8 @@ async function assertCleanRunIntegrationWorktree(
  * merge-tree & ignored-file collision checks, and atomic CAS branch cleanup after promotion.
  */
 export async function finalizeRunIntegrationBranch(opts: {
+  cleanup?: (expectedBranchOid: string) => Promise<{ removed: boolean; removedBranch: boolean }>;
+  beforePublish?: BeforePublish;
   mainRepoRoot: string;
   integrationBranch: string;
   integrationWorktreePath: string;
@@ -1924,6 +2002,7 @@ export async function finalizeRunIntegrationBranch(opts: {
     );
 
     const result = await integrateWorkerChangesUnlocked({
+      beforePublish: p => opts.beforePublish?.({ ...p, sourceHead: runBranchOidBefore }) ?? Promise.resolve(),
       targetRepoPath: opts.mainRepoRoot,
       worktreePath: opts.integrationWorktreePath,
       baseCommit: opts.baseCommit,
@@ -1948,7 +2027,14 @@ export async function finalizeRunIntegrationBranch(opts: {
 
     let removedWorktree = false;
     let removedBranch = false;
-    if (!opts.keepWorktree) {
+    if (!opts.keepWorktree && opts.cleanup) {
+      try {
+        const cleaned = await opts.cleanup(runBranchOidBefore);
+        removedWorktree = cleaned.removed;
+        removedBranch = cleaned.removedBranch;
+        if (opts.deleteBranch !== false && !removedBranch) cleanupWarnings.push(`Run integration branch ${branchName} was not CAS-deleted.`);
+      } catch (error) { cleanupWarnings.push(`Run cleanup incomplete: ${String(error)}`); }
+    } else if (!opts.keepWorktree) {
       const removed = await removeGitWorktree({
         cwd: opts.mainRepoRoot,
         worktreePath: opts.integrationWorktreePath,
@@ -2141,6 +2227,7 @@ export async function createDetachedReviewWorktree(opts: {
   mainRepoRoot: string;
   snapshotOid: string;
   reviewSlug: string;
+  beforeWorktreeCreate?: (path: string) => Promise<void>;
 }): Promise<{ worktreePath: string }> {
   const safeSlug = opts.reviewSlug.replace(/[^a-zA-Z0-9._-]+/g, '-').slice(0, 48) || 'review';
   const suffix = randomUUID().replace(/-/g, '').slice(0, 8);
@@ -2149,6 +2236,7 @@ export async function createDetachedReviewWorktree(opts: {
     `${basename(opts.mainRepoRoot)}.aha-worktrees`,
     `_review-${safeSlug}-${suffix}`,
   );
+  await opts.beforeWorktreeCreate?.(targetPath);
   const created = await addGitWorktree({
     cwd: opts.mainRepoRoot,
     worktreePath: targetPath,

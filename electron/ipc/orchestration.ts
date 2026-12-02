@@ -39,6 +39,7 @@ const runCreateSchema = z
 
 const runUseSchema = z
   .object({
+    takeOverQueue: z.boolean().optional(),
     id: nonEmptyId,
     from: nonEmptyId.optional(),
     paneId: nonEmptyId.optional(),
@@ -65,6 +66,7 @@ const taskCreateSchema = z
     taskTitle: z.string().trim().min(1).max(200).optional(),
     displayName: z.string().trim().min(1).max(200).optional(),
     deps: z.array(nonEmptyId).max(100).optional(),
+    codeDeps: z.array(nonEmptyId).max(100).optional(),
     priority: priorityEnum.optional(),
     worktreePath: z.string().trim().min(1).max(1024).optional(),
   })
@@ -89,6 +91,7 @@ const taskShowSchema = z
 
 const taskUpdateSchema = z
   .object({
+    queueDecision: z.enum(['cancel', 'resume']).optional(),
     id: nonEmptyId,
     status: taskStatusEnum,
   })
@@ -181,6 +184,7 @@ const workerStartSchema = z
     taskTitle: z.string().trim().min(1).max(200).optional(),
     displayName: z.string().trim().min(1).max(200).optional(),
     deps: z.array(nonEmptyId).max(100).optional(),
+    codeDeps: z.array(nonEmptyId).max(100).optional(),
     priority: priorityEnum.optional(),
     retryOfDispatchId: nonEmptyId.optional(),
     cliId: nonEmptyId.optional(),
@@ -189,6 +193,9 @@ const workerStartSchema = z
     effort: nonEmptyId.optional(),
     terminal: nonEmptyId.optional(),
     readOnly: z.boolean().optional(),
+    policy: z.enum(['read-only', 'workspace-write', 'full-auto']).optional(),
+    network: z.boolean().optional(),
+    allowSubWorkers: z.boolean().optional(),
     worktree: z.union([z.string().trim().max(1024), z.boolean()]).optional(),
     noWorktree: z.boolean().optional(),
     branch: nonEmptyId.optional(),
@@ -281,6 +288,8 @@ const workerAbandonSchema = z
 
 const resetSchema = z
   .object({
+    historyOnly: z.boolean().optional(),
+    discardRunId: nonEmptyId.optional(),
     all: z.boolean().optional(),
     tasks: z.boolean().optional(),
     messages: z.boolean().optional(),
@@ -421,10 +430,16 @@ const delegateTaskSchema = z
     callerCwd: nonEmptyId.optional(),
     agent: nonEmptyId.optional(),
     taskKind: taskKindEnum.optional(),
+    deps: z.array(nonEmptyId).max(100).optional(),
+    codeDeps: z.array(nonEmptyId).max(100).optional(),
+    baseBranch: nonEmptyId.optional(),
     worktree: z.boolean().optional(),
     model: nonEmptyId.optional(),
     effort: nonEmptyId.optional(),
     terminal: nonEmptyId.optional(),
+    policy: z.enum(['read-only', 'workspace-write', 'full-auto']).optional(),
+    network: z.boolean().optional(),
+    allowSubWorkers: z.boolean().optional(),
     userInitiated: z.boolean().optional(),
     confirmed: z.boolean().optional(),
     planSummary: z.string().trim().max(1_000).optional(),
@@ -447,9 +462,37 @@ const proposalApproveSchema = z
     worktree: z.boolean().optional(),
     model: z.union([nonEmptyId, z.null()]).optional(),
     effort: z.union([nonEmptyId, z.null()]).optional(),
+    policy: z.union([z.enum(['read-only', 'workspace-write', 'full-auto']), z.null()]).optional(),
+    network: z.union([z.boolean(), z.null()]).optional(),
+    allowSubWorkers: z.boolean().optional(),
     authorizeReviews: z.boolean().optional(),
   })
   .strict();
+
+const workerAnswerQuestionSchema = z
+  .object({
+    id: nonEmptyId,
+    dispatchId: nonEmptyId.optional(),
+    // null skips the question; the Worker's agent is told it was declined.
+    answers: z.union([
+      z.record(z.string().trim().min(1).max(200), z.array(z.string().max(4_000)).max(50)),
+      z.null(),
+    ]),
+  })
+  .strict();
+
+const workerUpdateControlsSchema = z
+  .object({
+    dispatchId: nonEmptyId.optional(),
+    worker: nonEmptyId.optional(),
+    taskId: nonEmptyId.optional(),
+    policy: z.enum(['read-only', 'workspace-write', 'full-auto']).optional(),
+    network: z.boolean().optional(),
+  })
+  .strict()
+  .refine((value) => value.policy !== undefined || value.network !== undefined, {
+    message: 'policy or network is required',
+  });
 
 const workerDiffSchema = z
   .object({
@@ -472,6 +515,7 @@ const workerIntegrateSchema = z
     commitMessage: z.string().trim().min(1).max(500).optional(),
     releaseAfter: z.boolean().optional(),
     deleteBranch: z.boolean().optional(),
+    keepResident: z.boolean().optional(),
     force: z.boolean().optional(),
   })
   .strict();
@@ -576,8 +620,21 @@ export function registerOrchestrationIpc(ctx: IpcContext): { dispose: () => void
   const authorize = mainWindowSenderPolicy(() => ctx.liveWindow()?.webContents.id ?? null);
   const authorizeError = 'Sender is not the main window';
 
-  const act = <T extends Record<string, unknown>>(fn: () => Promise<T> | T) =>
-    runAction(fn, () => requireService().waitForPendingWrites());
+  const act = <T extends Record<string, unknown>>(
+    fn: () => Promise<T> | T,
+    options: { readOnlySafe?: boolean; drain?: boolean } = {},
+  ) =>
+    runAction(
+      async () => {
+        if (!options.readOnlySafe) requireService().assertStateWritable();
+        return fn();
+      },
+      options.drain === false
+        ? undefined
+        : async () => {
+            if (!requireService().isStateReadOnly()) await requireService().waitForPendingWrites();
+          },
+    );
 
   const inFlightWaits = new Map<string, AbortController>();
 
@@ -618,7 +675,7 @@ export function registerOrchestrationIpc(ctx: IpcContext): { dispose: () => void
     schema: getSnapshotSchema,
     authorize,
     authorizeError,
-    handler: ({ runId }) => act(() => ({ snapshot: requireService().getSnapshot(runId) })),
+    handler: ({ runId }) => act(() => ({ snapshot: requireService().getSnapshot(runId) }), { readOnlySafe: true }),
   });
 
   handleSecure('orchestration:run-create', {
@@ -639,21 +696,21 @@ export function registerOrchestrationIpc(ctx: IpcContext): { dispose: () => void
     schema: runCurrentSchema,
     authorize,
     authorizeError,
-    handler: (payload) => act(() => requireService().runCurrent(payload)),
+    handler: (payload) => act(() => requireService().runCurrent(payload), { readOnlySafe: true }),
   });
 
   handleSecure('orchestration:run-list', {
     schema: runListSchema,
     authorize,
     authorizeError,
-    handler: (payload) => act(() => requireService().runList(payload)),
+    handler: (payload) => act(() => requireService().runList(payload), { readOnlySafe: true }),
   });
 
   handleSecure('orchestration:run-show', {
     schema: runShowSchema,
     authorize,
     authorizeError,
-    handler: ({ id }) => act(() => requireService().runShow(id)),
+    handler: ({ id }) => act(() => requireService().runShow(id), { readOnlySafe: true }),
   });
 
   handleSecure('orchestration:task-create', {
@@ -667,14 +724,14 @@ export function registerOrchestrationIpc(ctx: IpcContext): { dispose: () => void
     schema: taskListSchema,
     authorize,
     authorizeError,
-    handler: (payload) => act(() => requireService().taskList(payload)),
+    handler: (payload) => act(() => requireService().taskList(payload), { readOnlySafe: true }),
   });
 
   handleSecure('orchestration:task-show', {
     schema: taskShowSchema,
     authorize,
     authorizeError,
-    handler: (payload) => act(() => requireService().taskShow(payload)),
+    handler: (payload) => act(() => requireService().taskShow(payload), { readOnlySafe: true }),
   });
 
   handleSecure('orchestration:task-update', {
@@ -695,7 +752,7 @@ export function registerOrchestrationIpc(ctx: IpcContext): { dispose: () => void
     schema: dispatchShowSchema,
     authorize,
     authorizeError,
-    handler: (payload) => act(() => requireService().dispatchShow(payload)),
+    handler: (payload) => act(() => requireService().dispatchShow(payload), { readOnlySafe: true }),
   });
 
   handleSecure('orchestration:coordinator-start', {
@@ -724,7 +781,7 @@ export function registerOrchestrationIpc(ctx: IpcContext): { dispose: () => void
     schema: coordinatorStatusSchema,
     authorize,
     authorizeError,
-    handler: (payload) => act(() => requireService().coordinatorStatus(payload)),
+    handler: (payload) => act(() => requireService().coordinatorStatus(payload), { readOnlySafe: true }),
   });
 
   handleSecure('orchestration:send', {
@@ -745,42 +802,57 @@ export function registerOrchestrationIpc(ctx: IpcContext): { dispose: () => void
     schema: workerStartSchema,
     authorize,
     authorizeError,
-    handler: (payload) => act(() => requireService().workerStart(payload)),
+    // The renderer only calls this for a person's own start, so it may choose full-auto.
+    handler: (payload) => act(() => requireService().workerStart({ ...payload, userInitiated: true })),
+  });
+
+  handleSecure('orchestration:worker-answer-question', {
+    schema: workerAnswerQuestionSchema,
+    authorize,
+    authorizeError,
+    handler: (payload) => act(() => requireService().answerWorkerNativeQuestion({ ...payload, from: 'user' })),
+  });
+
+  handleSecure('orchestration:worker-update-controls', {
+    schema: workerUpdateControlsSchema,
+    authorize,
+    authorizeError,
+    handler: (payload) => act(() => requireService().workerUpdateControls(payload)),
   });
 
   handleSecure('orchestration:worker-list', {
     schema: workerListSchema,
     authorize,
     authorizeError,
-    handler: (payload) => runAction(() => requireService().workerList(payload)),
+    handler: (payload) => act(() => requireService().workerList(payload), { readOnlySafe: true, drain: false }),
   });
 
   handleSecure('orchestration:worker-show', {
     schema: workerTargetSchema,
     authorize,
     authorizeError,
-    handler: (payload) => runAction(() => ({ ...requireService().workerShow(payload) })),
+    handler: (payload) => act(() => ({ ...requireService().workerShow(payload) }), { readOnlySafe: true, drain: false }),
   });
 
   handleSecure('orchestration:worker-read', {
     schema: workerReadSchema,
     authorize,
     authorizeError,
-    handler: (payload) => runAction(() => ({ ...requireService().workerRead(payload) })),
+    handler: (payload) => act(() => ({ ...requireService().workerRead(payload) }), { readOnlySafe: true, drain: false }),
   });
 
   handleSecure('orchestration:worker-timeline-get', {
     schema: workerTimelineGetSchema,
     authorize,
     authorizeError,
-    handler: (payload) => runAction(() => ({ timeline: requireService().getWorkerTimeline(payload) })),
+    handler: (payload) => act(() => ({ timeline: requireService().getWorkerTimeline(payload) }), { readOnlySafe: true, drain: false }),
   });
 
   handleSecure('orchestration:worker-interrupt', {
     schema: workerTargetSchema,
     authorize,
     authorizeError,
-    handler: (payload) => runAction(() => requireService().workerInterrupt(payload)),
+    handler: (payload) => act(() => requireService().workerInterrupt(payload), { drain: false }),
   });
 
   handleSecure('orchestration:worker-keep-open', {
@@ -788,6 +860,24 @@ export function registerOrchestrationIpc(ctx: IpcContext): { dispose: () => void
     authorize,
     authorizeError,
     handler: (payload) => act(() => requireService().workerKeepOpen(payload)),
+  });
+
+  handleSecure('orchestration:cleanup-resolve', {
+    schema: z.object({ entryId: nonEmptyId, action: z.enum(['recheck', 'dismiss']) }).strict(), authorize, authorizeError,
+    handler: payload => act(() => requireService().cleanupResolve(payload)),
+  });
+  handleSecure('orchestration:worker-retire', {
+    schema: z.object({ dispatchId: nonEmptyId }).strict(), authorize, authorizeError,
+    handler: payload => act(() => requireService().workerRetire(payload)),
+  });
+
+  handleSecure('orchestration:run-overview', {
+    schema: z.object({ runId: nonEmptyId }).strict(), authorize, authorizeError,
+    handler: ({ runId }) => act(() => ({ overview: requireService().getRunOverview(runId) }), { readOnlySafe: true, drain: false }),
+  });
+  handleSecure('orchestration:board-asset', {
+    schema: z.object({ runId: nonEmptyId, assetId: z.string().regex(/^\d{1,9}\.\d{1,2}$/) }).strict(), authorize, authorizeError,
+    handler: payload => act(() => requireService().readBoardAsset(payload), { readOnlySafe: true, drain: false }),
   });
 
   handleSecure('orchestration:worker-release', {
@@ -854,7 +944,7 @@ export function registerOrchestrationIpc(ctx: IpcContext): { dispose: () => void
     schema: inboxSchema,
     authorize,
     authorizeError,
-    handler: (payload) => act(() => requireService().inbox(payload)),
+    handler: (payload) => act(() => requireService().inbox(payload), { readOnlySafe: true }),
   });
 
   handleSecure('orchestration:ask', {
@@ -870,14 +960,14 @@ export function registerOrchestrationIpc(ctx: IpcContext): { dispose: () => void
     authorize,
     authorizeError,
     handler: ({ requestId }) =>
-      runAction(() => {
+      act(() => {
         const ctrl = inFlightWaits.get(requestId);
         if (ctrl) {
           ctrl.abort();
           return { cancelled: true };
         }
         return { cancelled: false };
-      }),
+      }, { readOnlySafe: true, drain: false }),
   });
 
   handleSecure('orchestration:reply', {
@@ -905,7 +995,7 @@ export function registerOrchestrationIpc(ctx: IpcContext): { dispose: () => void
     schema: gateListSchema,
     authorize,
     authorizeError,
-    handler: (payload) => act(() => requireService().gateList(payload)),
+    handler: (payload) => act(() => requireService().gateList(payload), { readOnlySafe: true }),
   });
 
   handleSecure('orchestration:set-pane-mode', {
@@ -913,17 +1003,18 @@ export function registerOrchestrationIpc(ctx: IpcContext): { dispose: () => void
     authorize,
     authorizeError,
     handler: ({ ptyId, enabled }) =>
-      runAction(() => requireService().setPaneOrchestrationMode(ptyId, enabled)),
+      act(() => requireService().setPaneOrchestrationMode(ptyId, enabled), { drain: false }),
   });
 
   handleSecure('orchestration:list-agents', {
     schema: listAgentsSchema,
     authorize,
     authorizeError,
-    handler: ({ callerPaneId }) => runAction(async () => ({
-      agents: requireService().listCodingAgentAvailability(callerPaneId ?? null),
-      remoteAgents: await requireService().listRemoteAgents(callerPaneId ?? null),
-    })),
+    handler: ({ callerPaneId }) =>
+      act(async () => ({
+        agents: requireService().listCodingAgents(callerPaneId ?? null),
+        remoteAgents: await requireService().listRemoteAgents(callerPaneId ?? null),
+      }), { readOnlySafe: true, drain: false }),
   });
 
   handleSecure('orchestration:delegate-task', {
@@ -954,21 +1045,21 @@ export function registerOrchestrationIpc(ctx: IpcContext): { dispose: () => void
     authorize,
     authorizeError,
     handler: ({ id, ...overrides }) =>
-      runAction(() => requireService().approveDispatchProposal(id, overrides)),
+      act(() => requireService().approveDispatchProposal(id, overrides), { drain: false }),
   });
 
   handleSecure('orchestration:worker-diff', {
     schema: workerDiffSchema,
     authorize,
     authorizeError,
-    handler: (payload) => runAction(async () => ({ ...(await requireService().workerDiff(payload)) })),
+    handler: (payload) => act(async () => ({ ...(await requireService().workerDiff(payload)) }), { readOnlySafe: true, drain: false }),
   });
 
   handleSecure('orchestration:worker-integrate', {
     schema: workerIntegrateSchema,
     authorize,
     authorizeError,
-    handler: (payload) => runAction(async () => ({ ...(await requireService().workerIntegrate(payload)) })),
+    handler: (payload) => act(async () => ({ ...(await requireService().workerIntegrate(payload)) }), { drain: false }),
   });
 
   handleSecure('orchestration:set-integration-identity', {
@@ -990,14 +1081,21 @@ export function registerOrchestrationIpc(ctx: IpcContext): { dispose: () => void
     schema: runDiffSchema,
     authorize,
     authorizeError,
-    handler: (payload) => runAction(async () => ({ ...(await requireService().runDiff(payload ?? {})) })),
+    handler: (payload) => act(async () => ({ ...(await requireService().runDiff(payload ?? {})) }), { readOnlySafe: true, drain: false }),
+  });
+
+  handleSecure('orchestration:reconcile-publication', {
+    schema: z.object({ runId: nonEmptyId, expectedCommit: z.string().regex(/^[0-9a-f]{40,64}$/), acceptUnpublished: z.boolean().optional() }).strict(),
+    authorize,
+    authorizeError,
+    handler: payload => act(() => requireService().reconcilePublication(payload)),
   });
 
   handleSecure('orchestration:run-finalize', {
     schema: runFinalizeSchema,
     authorize,
     authorizeError,
-    handler: (payload) => runAction(async () => ({ ...(await requireService().runFinalizeIntegration(payload ?? {})) })),
+    handler: (payload) => act(async () => ({ ...(await requireService().runFinalizeIntegration(payload ?? {})) }), { drain: false }),
   });
 
   handleSecure('orchestration:run-set-auto-review', {
@@ -1019,7 +1117,7 @@ export function registerOrchestrationIpc(ctx: IpcContext): { dispose: () => void
     authorize,
     authorizeError,
     handler: ({ id, reason }) =>
-      runAction(() => requireService().rejectDispatchProposal(id, reason)),
+      act(() => requireService().rejectDispatchProposal(id, reason), { drain: false }),
   });
 
   handleSecure('orchestration:board-post', {
@@ -1041,13 +1139,14 @@ export function registerOrchestrationIpc(ctx: IpcContext): { dispose: () => void
     authorize,
     authorizeError,
     handler: (payload) =>
-      runAction(() =>
+      act(() =>
         requireService().boardRead({
           ...payload,
           from: 'user',
           isUser: true,
           markRead: false,
-        })
+        }),
+        { readOnlySafe: true, drain: false },
       ),
   });
 

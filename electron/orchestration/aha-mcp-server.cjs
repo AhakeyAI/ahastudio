@@ -4,6 +4,7 @@
 const fs = require('node:fs');
 const http = require('node:http');
 const https = require('node:https');
+const { randomUUID } = require('node:crypto');
 
 const SERVER_INFO = {
   name: 'aha-orchestration',
@@ -66,6 +67,10 @@ function resolveOrchestrationEndpoint() {
   return null;
 }
 
+function callerIdentity() {
+  return process.env.AHA_WORKER_ID || process.env.AHA_SESSION_ID || process.env.AHA_TERMINAL_ID || '';
+}
+
 function postOrchestrationAction(action, payload, activeRequests) {
   const endpoint = resolveOrchestrationEndpoint();
   if (!endpoint) {
@@ -89,6 +94,9 @@ function postOrchestrationAction(action, payload, activeRequests) {
     if (process.env.AHA_WORKER_ID) {
       headers['x-aha-worker-id'] = process.env.AHA_WORKER_ID;
       headers['x-aha-worker-token'] = process.env.AHA_WORKER_TOKEN || '';
+    } else if (process.env.AHA_SESSION_ID) {
+      headers['x-aha-session-id'] = process.env.AHA_SESSION_ID;
+      headers['x-aha-session-token'] = process.env.AHA_SESSION_TOKEN || '';
     } else {
       if (process.env.AHA_TERMINAL_ID) headers['x-aha-pty-id'] = process.env.AHA_TERMINAL_ID;
       if (process.env.AHA_ORCHESTRATION_PANE_TOKEN) headers['x-aha-pane-token'] = process.env.AHA_ORCHESTRATION_PANE_TOKEN;
@@ -222,6 +230,9 @@ function buildDelegateTaskTool(ctx) {
           description:
             'Key file paths, symbols, or design doc paths already located by the coordinator so the worker can jump straight in.',
         },
+        deps: { type: 'array', items: { type: 'string' }, description: 'Task IDs whose reports must be complete.' },
+        codeDeps: { type: 'array', items: { type: 'string' }, description: 'Task IDs whose integrated Git changes must be present in this worker workspace.' },
+        baseBranch: { type: 'string' },
         acceptance: {
           type: 'string',
           maxLength: 4000,
@@ -271,6 +282,22 @@ function buildDelegateTaskTool(ctx) {
           type: 'string',
           description: 'Optional existing idle pane ptyId to reuse.',
         },
+        policy: {
+          type: 'string',
+          enum: ['read-only', 'workspace-write', 'full-auto'],
+          description:
+            'Headless Worker permission tier (default: read-only for review/research, else workspace-write). full-auto is refused unless the user approves it in the AhaStation UI. Reviews are always read-only.',
+        },
+        network: {
+          type: 'boolean',
+          description:
+            'Let the headless Worker\'s sandboxed commands reach the network (Codex only; default follows your session). Never for reviews.',
+        },
+        allowSubWorkers: {
+          type: 'boolean',
+          description:
+            'Let the headless Worker start its own sub-Workers with delegate_task (still limited by max depth and dispatch confirmation). Never for reviews.',
+        },
         confirmed: {
           type: 'boolean',
           description: 'Set to true only after the user has explicitly confirmed dispatch in chat.',
@@ -294,14 +321,18 @@ function buildPostMessageTool(ctx) {
   return {
     name: 'post_message',
     description: isWorker
-      ? 'Post a message to the shared run board. Mention @coordinator or an active sibling @role (e.g. @verifier) to wake them, cite earlier posts by #seq (e.g. #4), or post unaddressed status updates without waking anyone. Worker @all is visible on the board but never wakes peers.'
-      : 'Post a message to the shared run board. Mention @role to answer a pending question, steer an active worker, or reactivate a settled worker; mention @all to broadcast to all active workers; cite earlier posts by #seq.',
+      ? 'Post a message to the shared run board. Mention @coordinator or an active sibling @role (e.g. @verifier) to wake them, cite earlier posts by #seq (e.g. #4), or post unaddressed status updates without waking anyone. Worker @all is visible on the board but never wakes peers. Mention only who must act next; in a peer handoff, mention the next @role without @coordinator. Never write [done]; finish with report_done.'
+      : 'Post a message to the shared run board. @role is a doorbell, not a CC: mention only members who must act next (a mention steers the worker or reactivates it if settled); mention @all to broadcast to all active workers; cite earlier posts by #seq instead of pasting them. Prefer message_worker when addressing exactly one worker.',
     inputSchema: {
       type: 'object',
       properties: {
         text: {
           type: 'string',
           description: 'Message text to post on the shared board (supports @role mentions and #seq references).',
+        },
+        replyTo: {
+          type: ['string', 'integer'],
+          description: 'Reply to a post addressed to you by its #seq or message ID. Its author is included automatically. Use message_worker with questionId to answer a question.',
         },
         kind: {
           type: 'string',
@@ -348,13 +379,13 @@ function buildBoardWaitTool() {
   return {
     name: 'board_wait',
     description:
-      'Sleep reactively until another member posts to the shared board (never poll in a loop). Pass since=<lastReadSeq> so messages posted while you were busy wake you immediately. Defaults to mentionsOnly=true (wakes on @your-role, reports/questions/approvals, or coordinator @all); pass mentionsOnly=false to wake on any new post.',
+      'Sleep reactively until another member posts to the shared board (never poll in a loop). Pass since=<lastReadSeq> from the same wait mode to resume explicitly, or omit since to use its saved position. Defaults to mentionsOnly=true (wakes on @your-role, reports/questions/approvals, or coordinator @all); pass mentionsOnly=false to wake on any new post. Prefer board_wait over team_wait inside a Run.',
     inputSchema: {
       type: 'object',
       properties: {
         since: {
           type: 'number',
-          description: 'Highest boardSeq you have already read (defaults to your server-tracked lastReadSeq).',
+          description: 'Highest boardSeq to skip (defaults to your saved position for this wait mode).',
         },
         mentionsOnly: {
           type: 'boolean',
@@ -377,13 +408,13 @@ function buildTeamWaitTool() {
   return {
     name: 'team_wait',
     description:
-      'Alias of board_wait: wait reactively for board updates, worker completions, questions, permission approval requests, or turn-stop escalations (never poll in a loop).',
+      'Like board_wait, but when you have no board Run it falls back to waiting on your mailbox for worker completions, questions, permission approval requests, or turn-stop escalations (never poll in a loop).',
     inputSchema: {
       type: 'object',
       properties: {
         since: {
           type: 'number',
-          description: 'Highest boardSeq you have already read (defaults to your server-tracked lastReadSeq).',
+          description: 'Highest boardSeq to skip (defaults to your saved position for this wait mode).',
         },
         mentionsOnly: {
           type: 'boolean',
@@ -402,12 +433,16 @@ function buildTeamWaitTool() {
   };
 }
 
+const SUB_WORKER_TOOLS = new Set([
+  'list_coding_agents', 'delegate_task', 'team_status', 'team_wait', 'message_worker', 'inspect_worker_diff',
+]);
+
 function buildToolsForContext(ctx) {
   if (ctx && ctx.role === 'worker') {
     const tools = [
       {
         name: 'report_done',
-        description: 'Report task completion, failure, or blocker back to your coordinator.',
+        description: 'Report task completion, failure, or blocker back to your coordinator. This is the only way to finish a task; never write [done] on the board.',
         inputSchema: {
           type: 'object',
           properties: {
@@ -479,7 +514,10 @@ function buildToolsForContext(ctx) {
       buildBoardWaitTool(),
     ];
     if (ctx.canDelegate) {
-      tools.push(buildDelegateTaskTool(ctx), buildTeamWaitTool());
+      // A Worker that may start sub-Workers gets the non-destructive Coordinator tools to run them;
+      // stopping, releasing, and integrating stay with the Coordinator and the person.
+      const coordinatorTools = buildToolsForContext({ ...ctx, role: 'coordinator' });
+      tools.push(...coordinatorTools.filter((tool) => SUB_WORKER_TOOLS.has(tool.name)));
     }
     return tools;
   }
@@ -516,7 +554,7 @@ function buildToolsForContext(ctx) {
     {
       name: 'message_worker',
       description:
-        'Reply to a worker pending question, steer an active worker, or reactivate a settled worker by @role (or dispatch id).',
+        'Address exactly one worker by @role (or dispatch id): pass questionId to answer that exact question, otherwise steer it or reactivate it with its previous context if settled. Prefer this over delegating a new worker for rework.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -527,6 +565,10 @@ function buildToolsForContext(ctx) {
           message: {
             type: 'string',
             description: 'Reply or follow-up instructions for the worker.',
+          },
+          questionId: {
+            type: 'string',
+            description: 'ID shown on the question post. Supply it only to answer that question.',
           },
           subject: {
             type: 'string',
@@ -539,7 +581,7 @@ function buildToolsForContext(ctx) {
     {
       name: 'manage_worker',
       description:
-        'Inspect terminal output, approve/deny a pending permission request, release resources, or stop a worker by @role (or dispatch id).',
+        'Inspect terminal output, approve/deny a pending permission request, release resources, stop a worker, or hand a stopped/finished headless worker\'s task to another Coding Agent in the same worktree (action="handoff" with agent, e.g. when its CLI hit a usage limit) by @role (or dispatch id).',
       inputSchema: {
         type: 'object',
         properties: {
@@ -549,12 +591,16 @@ function buildToolsForContext(ctx) {
           },
           action: {
             type: 'string',
-            enum: ['read', 'approve', 'deny', 'release', 'stop'],
+            enum: ['read', 'approve', 'deny', 'release', 'stop', 'handoff'],
             description: 'Management action to perform on the target worker.',
           },
           reason: {
             type: 'string',
-            description: 'Optional reason when denying an approval or stopping a worker.',
+            description: 'Optional reason when denying an approval or stopping a worker; for action="handoff", instructions for the new agent.',
+          },
+          agent: {
+            type: 'string',
+            description: 'For action="handoff": the Coding Agent that continues the task (codex, claude, antigravity or grok).',
           },
           force: {
             type: 'boolean',
@@ -630,6 +676,10 @@ function buildToolsForContext(ctx) {
           deleteBranch: {
             type: 'boolean',
             description: 'Delete the owned aha/worker/* branch on release (default: true).',
+          },
+          keepResident: {
+            type: 'boolean',
+            description: 'Keep this headless @role and its worktree after integrating, so a later message_worker starts its next wave of work on a fresh branch from the latest base instead of a new worker (default: false).',
           },
           force: {
             type: 'boolean',
@@ -767,6 +817,7 @@ function formatDelegateResultText(res) {
   if (res.status === 'awaiting_confirmation') {
     return `Remote dispatch awaiting_confirmation (proposalId=${res.proposalId}, taskId=${res.taskId}). The user approves it on the collaboration board. Do not repeat the call or use chat confirmation. Use read_board to see the result.`;
   }
+  if (res.status === 'queued') return `已排队 · ${res.task.id} · ${res.message}`;
   if (res.status === 'confirmation_required') {
     const p = res.proposal || {};
     const lines = [
@@ -784,7 +835,7 @@ function formatDelegateResultText(res) {
     return `Dispatch cancelled: ${res.message || 'Rejected by user.'}`;
   }
   const lines = [
-    `Worker started${res.role ? ` (@${res.role})` : ''}.`,
+    `${res.dispatch?.startObservation === 'observed' ? 'Worker started' : res.dispatch?.startObservation === 'permission' ? (res.dispatch.promptSentAt ? 'Sent; awaiting permission' : 'Awaiting permission; not sent') : res.dispatch?.startObservation === 'queued' ? 'Turn queued' : 'Dispatch sent; start unconfirmed'}${res.role ? ` (@${res.role})` : ''}.`,
     `Agent: ${res.agent}${res.fallbackFrom ? ` (fallback from ${res.fallbackFrom})` : ''}`,
     ...(res.selectionReason ? [`Selection: ${res.selectionReason}`] : []),
     ...(res.dispatch && res.dispatch.id ? [`Dispatch: ${res.dispatch.id}`] : []),
@@ -875,6 +926,8 @@ function formatManageWorkerText(res) {
       return `Released worker ${res.dispatch ? res.dispatch.id : ''} (closedPane=${Boolean(res.closedPane)}, removedWorktree=${Boolean(res.removedWorktree)}).`;
     case 'stop':
       return `Stopped worker ${res.dispatch ? res.dispatch.id : ''} (closedPane=${Boolean(res.closedPane)}, removedWorktree=${Boolean(res.removedWorktree)}).`;
+    case 'handoff':
+      return `Handed ${res.previousDispatchId || ''} to ${res.dispatch ? res.dispatch.cliId : ''} as ${res.dispatch ? res.dispatch.id : ''} (handoff ${res.handoffId || ''}); it continues in the same worktree.`;
     default:
       return JSON.stringify(res, null, 2);
   }
@@ -891,6 +944,12 @@ function nonEmptyStr(value) {
   if (typeof value !== 'string') return undefined;
   const trimmed = value.trim();
   return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function normalizeReplyTo(value) {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value === 'string') return nonEmptyStr(value);
+  return value;
 }
 
 function finiteNonNegativeInt(value) {
@@ -911,13 +970,14 @@ function positiveIntArray(value) {
 }
 
 async function handleToolCall(name, rawArgs, activeRequests) {
-  if (!process.env.AHA_WORKER_ID && !process.env.AHA_TERMINAL_ID) {
+  if (!callerIdentity()) {
     return toolText(
       'AhaStation orchestration tools are only available inside an AhaStation terminal.',
       true
     );
   }
   const args = rawArgs && typeof rawArgs === 'object' ? rawArgs : {};
+  const resolveRequestId = () => nonEmptyStr(args.requestId ?? args.request_id) || randomUUID();
 
   const callAction = async (action, payload) => {
     const res = await postOrchestrationAction(action, payload, activeRequests);
@@ -954,6 +1014,8 @@ async function handleToolCall(name, rawArgs, activeRequests) {
       const context = nonEmptyStr(args.context) || nonEmptyStr(args.background);
       const proposalId = nonEmptyStr(args.proposalId);
       const taskContext = args.taskContext;
+      const policy = nonEmptyStr(args.policy);
+      const rawAllowSubWorkers = args.allowSubWorkers !== undefined ? args.allowSubWorkers : args.allow_sub_workers;
 
       const payload = {
         ...(role ? { role } : {}),
@@ -966,6 +1028,9 @@ async function handleToolCall(name, rawArgs, activeRequests) {
         ...(proposalId ? { proposalId } : {}),
         ...(args.constraints !== undefined ? { constraints: args.constraints } : {}),
         ...(args.files !== undefined ? { files: args.files } : {}),
+        deps: args.deps,
+        codeDeps: args.codeDeps,
+        baseBranch: args.baseBranch,
         ...(args.acceptance !== undefined ? { acceptance: args.acceptance } : {}),
         ...(agent ? { agent } : {}),
         ...(taskKind ? { taskKind } : {}),
@@ -973,12 +1038,16 @@ async function handleToolCall(name, rawArgs, activeRequests) {
         ...(model ? { model } : {}),
         ...(effort ? { effort } : {}),
         ...(terminal ? { terminal } : {}),
+        ...(policy ? { policy } : {}),
+        ...(typeof args.network === 'boolean' ? { network: args.network } : {}),
+        ...(typeof rawAllowSubWorkers === 'boolean' ? { allowSubWorkers: rawAllowSubWorkers } : {}),
         ...(typeof args.confirmed === 'boolean' ? { confirmed: args.confirmed } : {}),
         ...(typeof (args.authorizeReviews ?? args.authorize_reviews) === 'boolean'
           ? { authorizeReviews: Boolean(args.authorizeReviews ?? args.authorize_reviews) }
           : {}),
         ...(planSummary ? { planSummary } : {}),
         callerCwd: process.cwd(),
+        requestId: resolveRequestId(),
       };
       const res = await callAction('delegate-task', payload);
       if (!res.ok) return toolText(res.errorText, true);
@@ -998,8 +1067,10 @@ async function handleToolCall(name, rawArgs, activeRequests) {
     case 'post_message': {
       const kind = nonEmptyStr(args.kind);
       const subject = nonEmptyStr(args.subject);
+      const replyTo = normalizeReplyTo(args.replyTo) ?? normalizeReplyTo(args.reply_to);
       const res = await callAction('board-post', {
         text: typeof args.text === 'string' ? args.text : '',
+        ...(replyTo !== undefined ? { replyTo } : {}),
         ...(kind ? { kind } : {}),
         ...(subject ? { subject } : {}),
       });
@@ -1029,20 +1100,8 @@ async function handleToolCall(name, rawArgs, activeRequests) {
             ? args.mentions_only
             : undefined;
       const timeoutMs = finiteNonNegativeInt(args.timeoutMs ?? args.timeout_ms);
-      if (peek) {
-        const res = await callAction('board-read', {
-          ...(since !== undefined ? { since } : {}),
-          markRead: false,
-        });
-        if (!res.ok) {
-          if (name === 'team_wait' && res.code === 'run_not_found') {
-            return toolText('No unread worker updates.');
-          }
-          return toolText(res.errorText, true);
-        }
-        return toolText(formatBoardReadText(res.result));
-      }
       const res = await callAction('board-wait', {
+        peek,
         ...(since !== undefined ? { since } : {}),
         ...(mentionsOnly !== undefined ? { mentionsOnly } : {}),
         ...(timeoutMs !== undefined ? { timeoutMs } : {}),
@@ -1050,9 +1109,9 @@ async function handleToolCall(name, rawArgs, activeRequests) {
       if (!res.ok) {
         if (name === 'team_wait' && res.code === 'run_not_found') {
           const fallback = await callAction('check', {
-            from: process.env.AHA_WORKER_ID || process.env.AHA_TERMINAL_ID,
-            wait: true,
-            peek: false,
+            from: callerIdentity(),
+            wait: !peek,
+            peek,
             format: true,
             ...(timeoutMs !== undefined ? { timeoutMs } : {}),
           });
@@ -1072,21 +1131,26 @@ async function handleToolCall(name, rawArgs, activeRequests) {
     case 'message_worker': {
       const subject = nonEmptyStr(args.subject);
       const res = await callAction('role-message', {
+        questionId: nonEmptyStr(args.questionId) || nonEmptyStr(args.question_id),
         role: typeof args.role === 'string' ? args.role : '',
         message: typeof args.message === 'string' ? args.message : '',
         ...(subject ? { subject } : {}),
+        requestId: resolveRequestId(),
       });
       if (!res.ok) return toolText(res.errorText, true);
       return toolText(formatMessageWorkerText(res.result));
     }
     case 'manage_worker': {
       const reason = nonEmptyStr(args.reason);
+      const manageAction = typeof args.action === 'string' ? args.action : '';
       const res = await callAction('role-manage', {
         role: typeof args.role === 'string' ? args.role : '',
-        action: typeof args.action === 'string' ? args.action : '',
+        action: manageAction,
         ...(reason ? { reason } : {}),
+        ...(nonEmptyStr(args.agent) ? { agent: nonEmptyStr(args.agent) } : {}),
         ...(typeof args.force === 'boolean' ? { force: args.force } : {}),
         ...(typeof args.screen === 'boolean' ? { screen: args.screen } : {}),
+        ...(manageAction !== 'read' ? { requestId: resolveRequestId() } : {}),
       });
       if (!res.ok) return toolText(res.errorText, true);
       return toolText(formatManageWorkerText(res.result));
@@ -1146,6 +1210,8 @@ async function handleToolCall(name, rawArgs, activeRequests) {
         ...(typeof args.releaseAfter === 'boolean' ? { releaseAfter: args.releaseAfter } : {}),
         ...(typeof args.deleteBranch === 'boolean' ? { deleteBranch: args.deleteBranch } : {}),
         ...(typeof args.force === 'boolean' ? { force: args.force } : {}),
+        ...(typeof (args.keepResident ?? args.keep_resident) === 'boolean' ? { keepResident: args.keepResident ?? args.keep_resident } : {}),
+        ...(mode !== 'check' ? { requestId: resolveRequestId() } : {}),
       });
       if (!res.ok) return toolText(res.errorText, true);
       const r = res.result || {};
@@ -1225,6 +1291,7 @@ async function handleToolCall(name, rawArgs, activeRequests) {
         ...(commitMessage ? { commitMessage } : {}),
         ...(typeof args.deleteBranch === 'boolean' ? { deleteBranch: args.deleteBranch } : {}),
         ...(typeof args.keepWorktree === 'boolean' ? { keepWorktree: args.keepWorktree } : {}),
+        ...(mode !== 'check' ? { requestId: resolveRequestId() } : {}),
       });
       if (!res.ok) return toolText(res.errorText, true);
       const r = res.result || {};
@@ -1373,6 +1440,7 @@ function runMcpServer(options = {}) {
   const input = options.input || process.stdin;
   const output = options.output || process.stdout;
   const activeRequests = new Set();
+  const requestsById = new Map();
   let buffer = Buffer.alloc(0);
   let inFlight = 0;
   let stdinEnded = false;
@@ -1395,6 +1463,21 @@ function runMcpServer(options = {}) {
     }
   };
 
+  const cancelRequestById = (requestId) => {
+    if (requestId === undefined || requestId === null) return;
+    const tracker = requestsById.get(requestId);
+    if (!tracker) return;
+    tracker.aborted = true;
+    for (const req of tracker.requests) {
+      try {
+        req.destroy();
+      } catch {
+        // ignore
+      }
+    }
+    tracker.requests.clear();
+  };
+
   const dispatchMessage = async (msg, framing) => {
     if (!msg || typeof msg !== 'object') return;
     const hasId = Object.prototype.hasOwnProperty.call(msg, 'id') && msg.id !== undefined;
@@ -1402,10 +1485,33 @@ function runMcpServer(options = {}) {
     const method = typeof msg.method === 'string' ? msg.method : '';
     const params = msg.params && typeof msg.params === 'object' ? msg.params : {};
 
-    // Notifications (no id) require no response.
+    // Notifications (no id) require no response; cancellation aborts any in-flight HTTP call for that requestId.
     if (!hasId) {
+      if (method === 'notifications/cancelled' || method === '$/cancelRequest') {
+        cancelRequestById(params.requestId !== undefined ? params.requestId : params.id);
+      }
       return;
     }
+
+    const tracker = { aborted: false, requests: new Set() };
+    const scopedRequests = {
+      add(req) {
+        activeRequests.add(req);
+        tracker.requests.add(req);
+        if (tracker.aborted) {
+          try {
+            req.destroy();
+          } catch {
+            // ignore
+          }
+        }
+      },
+      delete(req) {
+        activeRequests.delete(req);
+        tracker.requests.delete(req);
+      },
+    };
+    requestsById.set(id, tracker);
 
     try {
       if (method === 'initialize') {
@@ -1413,43 +1519,46 @@ function runMcpServer(options = {}) {
           typeof params.protocolVersion === 'string' && params.protocolVersion.trim()
             ? params.protocolVersion.trim()
             : DEFAULT_PROTOCOL_VERSION;
-        writeResponse(
-          {
-            jsonrpc: '2.0',
-            id,
-            result: {
-              protocolVersion,
-              capabilities: {
-                tools: { listChanged: false },
+        if (!tracker.aborted) {
+          writeResponse(
+            {
+              jsonrpc: '2.0',
+              id,
+              result: {
+                protocolVersion,
+                capabilities: {
+                  tools: { listChanged: false },
+                },
+                serverInfo: SERVER_INFO,
               },
-              serverInfo: SERVER_INFO,
             },
-          },
-          framing
-        );
+            framing
+          );
+        }
         return;
       }
 
       if (method === 'ping') {
-        writeResponse({ jsonrpc: '2.0', id, result: {} }, framing);
+        if (!tracker.aborted) writeResponse({ jsonrpc: '2.0', id, result: {} }, framing);
         return;
       }
 
       if (method === 'tools/list') {
-        if (!process.env.AHA_WORKER_ID && !process.env.AHA_TERMINAL_ID) {
-          writeResponse({ jsonrpc: '2.0', id, result: { tools: [] } }, framing);
+        if (!callerIdentity()) {
+          if (!tracker.aborted) writeResponse({ jsonrpc: '2.0', id, result: { tools: [] } }, framing);
           return;
         }
         let ctx = null;
         try {
-          const res = await postOrchestrationAction('mcp-context', {}, activeRequests);
+          const res = await postOrchestrationAction('mcp-context', {}, scopedRequests);
           if (res.body && res.body.ok === true && res.body.result) {
             ctx = res.body.result;
           }
         } catch {
-          writeResponse({ jsonrpc: '2.0', id, result: { tools: [] } }, framing);
+          if (!tracker.aborted) writeResponse({ jsonrpc: '2.0', id, result: { tools: [] } }, framing);
           return;
         }
+        if (tracker.aborted) return;
         if (!ctx) {
           writeResponse({ jsonrpc: '2.0', id, result: { tools: [] } }, framing);
           return;
@@ -1463,34 +1572,40 @@ function runMcpServer(options = {}) {
 
       if (method === 'tools/call') {
         const toolName = typeof params.name === 'string' ? params.name : '';
-        const result = await handleToolCall(toolName, params.arguments, activeRequests);
-        writeResponse({ jsonrpc: '2.0', id, result }, framing);
+        const result = await handleToolCall(toolName, params.arguments, scopedRequests);
+        if (!tracker.aborted) writeResponse({ jsonrpc: '2.0', id, result }, framing);
         return;
       }
 
-      writeResponse(
-        {
-          jsonrpc: '2.0',
-          id,
-          error: {
-            code: -32601,
-            message: `Method not found: ${method}`,
+      if (!tracker.aborted) {
+        writeResponse(
+          {
+            jsonrpc: '2.0',
+            id,
+            error: {
+              code: -32601,
+              message: `Method not found: ${method}`,
+            },
           },
-        },
-        framing
-      );
+          framing
+        );
+      }
     } catch (err) {
-      writeResponse(
-        {
-          jsonrpc: '2.0',
-          id,
-          error: {
-            code: -32603,
-            message: err instanceof Error ? err.message : String(err),
+      if (!tracker.aborted) {
+        writeResponse(
+          {
+            jsonrpc: '2.0',
+            id,
+            error: {
+              code: -32603,
+              message: err instanceof Error ? err.message : String(err),
+            },
           },
-        },
-        framing
-      );
+          framing
+        );
+      }
+    } finally {
+      requestsById.delete(id);
     }
   };
 

@@ -27,6 +27,7 @@ export interface WorkerTurnStopMonitorDependencies {
   onTurnResumed?: (runId: string) => void;
   cliCommand?: string;
   settleMs?: number;
+  enabled?: () => boolean;
 }
 
 export class WorkerTurnStopMonitor {
@@ -42,13 +43,15 @@ export class WorkerTurnStopMonitor {
     this.settleMs = Math.max(0, Math.floor(deps.settleMs ?? DEFAULT_TURN_STOP_SETTLE_MS));
     this.cliCommand = deps.cliCommand ?? 'aha';
 
-    this.unsubscribeStatus = deps.agentStatusStore.onChange((status) => {
-      this.handleStatusChange(status);
-    });
+    this.unsubscribeStatus = deps.enabled?.() === false
+      ? () => {}
+      : deps.agentStatusStore.onChange((status) => {
+          this.handleStatusChange(status);
+        });
   }
 
   notifyPaneExited(ptyId: string): void {
-    if (this.disposed) return;
+    if (this.disposed || this.deps.enabled?.() === false) return;
     const engaged = this.deps.store
       .getActiveDispatchesForPane(ptyId)
       .filter(
@@ -91,12 +94,13 @@ export class WorkerTurnStopMonitor {
   }
 
   private handleStatusChange(status: AgentPaneStatus): void {
-    if (this.disposed) return;
+    if (this.disposed || this.deps.enabled?.() === false) return;
     const ptyId = status.ptyId;
     if (status.state === 'working') {
       this.cancelForPane(ptyId);
       for (const active of this.deps.store.getActiveDispatchesForPane(ptyId)) {
-        if (active.turnStopReportedGeneration === (active.processGeneration ?? 1)) {
+        if (active.stage !== 'needs_reconciliation' &&
+            active.turnStopReportedGeneration === (active.processGeneration ?? 1)) {
           this.deps.store.bumpDispatchGenerationForSteering(active.id);
           if (active.stage === 'waiting_input') this.deps.onTurnResumed?.(active.runId);
         }
@@ -173,7 +177,7 @@ export class WorkerTurnStopMonitor {
     hasExited: boolean
   ): void {
     const fresh = this.deps.store.getDispatchContext(dispatch.id);
-    if (!fresh || fresh.executionLocation === 'remote') {
+    if (!fresh || fresh.executionLocation === 'remote' || fresh.stage === 'needs_reconciliation') {
       return;
     }
     if (!fresh.promptSentAt && !fresh.ownsPane) {

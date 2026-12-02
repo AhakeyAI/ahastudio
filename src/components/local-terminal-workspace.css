@@ -43,7 +43,7 @@
   --accent-soft: #dfe6f1;
   --sidebar-width: 246px;
   --right-panel-width: 0px;
-  display: grid; grid-template-columns: var(--sidebar-width) minmax(0, 1fr) var(--right-panel-width); grid-template-rows: 40px minmax(0, 1fr) 28px;
+  display: grid; grid-template-columns: var(--sidebar-width) minmax(0, 1fr) var(--right-panel-width); grid-template-rows: 40px minmax(0, 1fr);
   height: 100vh; overflow: hidden; background: var(--workspace-bg); color: var(--workspace-ink);
   font-family: 'Segoe UI Variable Text', 'Segoe UI', 'Microsoft YaHei UI', 'Microsoft YaHei', 'Noto Sans SC', sans-serif;
   font-size: 13px; font-weight: 400; line-height: 1.4;
@@ -98,10 +98,10 @@
 }
 .terminal-workspace-toolbar { grid-row: 1; grid-column: 1; display: flex; align-items: center; gap: 8px; padding: 0 10px; border-right: 1px solid var(--workspace-line); border-bottom: 1px solid var(--workspace-line); background: var(--workspace-sidebar); overflow: hidden; }
 .terminal-workspace-brand { font-weight: 600; letter-spacing: -0.01em; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.terminal-workspace-toolbar button, .terminal-workspace-toolbar-extra button, .terminal-directory-heading button, .terminal-directory-row button:last-child, .local-terminal-footer button {
+.terminal-workspace-toolbar button, .terminal-workspace-toolbar-extra button, .terminal-directory-heading button, .terminal-directory-row button:last-child {
   border: 0; background: transparent; color: var(--workspace-muted); display: flex; align-items: center; justify-content: center; width: 28px; height: 28px; border-radius: 4px; cursor: pointer; flex-shrink: 0;
 }
-.terminal-workspace-toolbar button:hover, .terminal-workspace-toolbar-extra button:hover, .terminal-directory-heading button:hover, .terminal-directory-row button:last-child:hover, .local-terminal-footer button:hover { background: var(--workspace-hover); color: var(--workspace-ink-strong); }
+.terminal-workspace-toolbar button:hover, .terminal-workspace-toolbar-extra button:hover, .terminal-directory-heading button:hover, .terminal-directory-row button:last-child:hover { background: var(--workspace-hover); color: var(--workspace-ink-strong); }
 .terminal-workspace-sidebar { grid-column: 1; grid-row: 2; display: flex; flex-direction: column; min-height: 0; background: var(--workspace-sidebar); border-right: 1px solid var(--workspace-line); padding: 14px 8px 8px; }
 .terminal-directory-search { display: flex; align-items: center; gap: 7px; padding: 7px 9px; border-radius: 5px; background: var(--workspace-input-bg); color: var(--workspace-muted); }
 .terminal-directory-search input { background: transparent; border: 0; width: 100%; min-width: 0; font: inherit; color: var(--workspace-ink); outline: none; }
@@ -169,16 +169,6 @@
 .local-terminal-workspace .local-terminal-empty p { font-size: 16px; color: var(--workspace-muted); }
 .local-terminal-workspace .local-terminal-empty button { display: flex; gap: 7px; align-items: center; padding: 7px 11px; margin-top: 8px; border: 1px solid var(--workspace-line); border-radius: 5px; background: var(--workspace-surface); color: var(--workspace-ink-soft); cursor: pointer; }
 .local-terminal-workspace .local-terminal-empty button:hover { background: var(--workspace-hover); color: var(--workspace-ink-strong); }
-.local-terminal-workspace .local-terminal-footer { display: flex; align-items: center; grid-column: 1 / -1; grid-row: 3; flex-wrap: nowrap; padding: 0 10px; gap: 14px; border-top: 1px solid var(--workspace-line); font-size: 11px; color: var(--workspace-muted); background: var(--workspace-chrome); min-width: 0; }
-.local-terminal-workspace .local-terminal-location { display: flex; align-items: center; gap: 6px; flex: 1; min-width: 0; }
-.local-terminal-workspace .local-terminal-location span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.local-terminal-workspace .local-terminal-font,
-.local-terminal-workspace .local-terminal-appearance { display: inline-flex; align-items: center; gap: 4px; }
-.local-terminal-workspace .local-terminal-font select,
-.local-terminal-workspace .local-terminal-appearance select { border: 0; background: transparent; color: var(--workspace-muted); padding: 0; font-size: 11px; cursor: pointer; }
-.local-terminal-workspace .local-terminal-font select option,
-.local-terminal-workspace .local-terminal-appearance select option { background: var(--workspace-surface); color: var(--workspace-ink); }
-.terminal-shortcut-hint { white-space: nowrap; }
 .local-terminal-workspace[data-sidebar="false"] .terminal-workspace-toolbar { grid-column: 2; width: 40px; padding: 0; justify-content: center; justify-self: start; z-index: 2; }
 .local-terminal-workspace[data-sidebar="false"] .terminal-workspace-toolbar > :not(.terminal-sidebar-toggle) { display: none; }
 .local-terminal-workspace[data-sidebar="false"] .terminal-workspace-tabs { padding-left: 40px; }
@@ -322,11 +312,11 @@
 @media (max-width: 620px) {
   .local-terminal-workspace:not([data-sidebar="false"]) { --sidebar-width: 150px; }
   .terminal-workspace-brand { font-size: 11px; } .terminal-workspace-toolbar { gap: 0; padding: 0 4px; }
-  .terminal-directory-session small, .terminal-shortcut-hint { display: none; }
+  .terminal-directory-session small { display: none; }
 }
 
 /* Handheld mode touch-target accommodation */
-html.handheld .local-terminal-workspace { grid-template-rows: 52px minmax(0, 1fr) auto; }
+html.handheld .local-terminal-workspace { grid-template-rows: 52px minmax(0, 1fr); }
 html.handheld .local-terminal-workspace .terminal-workspace-toolbar,
 html.handheld .local-terminal-workspace .stage-tab-bar,
 html.handheld .local-terminal-workspace .terminal-tab-actions,
@@ -337,4 +327,3 @@ html.handheld .local-terminal-workspace[data-sidebar="false"] .terminal-workspac
 html.handheld .local-terminal-workspace .stage-tab-close { width: 28px; height: 36px; min-height: 36px; }
 html.handheld .local-terminal-workspace .split-pane-header { height: auto; min-height: 44px; }
 html.handheld .local-terminal-workspace .split-pane-action { width: 32px; height: 44px; }
-html.handheld .local-terminal-workspace .local-terminal-footer { min-height: 48px; padding: 2px 10px; flex-wrap: wrap; }

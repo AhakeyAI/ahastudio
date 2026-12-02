@@ -3546,6 +3546,51 @@ html.popout-view #root {
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 
+
+/* ----- Orchestration persistence health banner ----- */
+.orchestration-persistence-banner {
+  position: fixed;
+  top: 6px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 10000;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  max-width: min(860px, calc(100vw - 32px));
+  padding: 7px 10px;
+  border: 1px solid rgba(255, 159, 10, 0.45);
+  border-radius: var(--radius-sm);
+  background: rgba(55, 42, 16, 0.94);
+  color: #ffe0a3;
+  box-shadow: var(--shadow-soft);
+  font-size: 12px;
+  line-height: 1.35;
+  pointer-events: auto;
+}
+
+.orchestration-persistence-banner--read_only,
+.orchestration-persistence-banner--write_failed,
+.orchestration-persistence-banner--state_unreadable {
+  border-color: rgba(255, 69, 58, 0.5);
+  background: rgba(74, 28, 28, 0.95);
+  color: #ffd0cc;
+}
+
+.orchestration-persistence-banner button {
+  flex: 0 0 auto;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  color: inherit;
+  font-size: 15px;
+  line-height: 1;
+}
+
+.orchestration-persistence-banner button:hover {
+  background: rgba(255, 255, 255, 0.14);
+}
+
 /* ----- Error banner ----- */
 
 /* Fixed stack so the error banner and the update notice never overlap —

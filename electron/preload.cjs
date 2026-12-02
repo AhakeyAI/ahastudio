@@ -2,6 +2,7 @@ const { contextBridge, ipcRenderer } = require('electron');
 
 const api = {
   pickCwd: () => ipcRenderer.invoke('dialog:pick-cwd'),
+  pickFolder: (defaultPath) => ipcRenderer.invoke('dialog:pick-folder', { defaultPath }),
   listDir: (path, showHidden) => ipcRenderer.invoke('dialog:list-dir', { path, showHidden }),
   confirmCwd: (path) => ipcRenderer.invoke('dialog:confirm-cwd', { path }),
 
@@ -213,12 +214,18 @@ const api = {
     send: (opts) => ipcRenderer.invoke('orchestration:send', opts),
     workerDone: (opts) => ipcRenderer.invoke('orchestration:worker-done', opts),
     workerStart: (opts) => ipcRenderer.invoke('orchestration:worker-start', opts),
+    workerAnswerQuestion: (opts) => ipcRenderer.invoke('orchestration:worker-answer-question', opts),
+    workerUpdateControls: (opts) => ipcRenderer.invoke('orchestration:worker-update-controls', opts),
     workerList: (opts) => ipcRenderer.invoke('orchestration:worker-list', opts),
     workerShow: (opts) => ipcRenderer.invoke('orchestration:worker-show', opts),
     workerRead: (opts) => ipcRenderer.invoke('orchestration:worker-read', opts),
     workerTimelineGet: (opts) => ipcRenderer.invoke('orchestration:worker-timeline-get', opts),
     workerInterrupt: (opts) => ipcRenderer.invoke('orchestration:worker-interrupt', opts),
     workerKeepOpen: (opts) => ipcRenderer.invoke('orchestration:worker-keep-open', opts),
+    cleanupResolve: (opts) => ipcRenderer.invoke('orchestration:cleanup-resolve', opts),
+    workerRetire: (opts) => ipcRenderer.invoke('orchestration:worker-retire', opts),
+    runOverview: (opts) => ipcRenderer.invoke('orchestration:run-overview', opts),
+    boardAsset: (opts) => ipcRenderer.invoke('orchestration:board-asset', opts),
     workerRelease: (opts) => ipcRenderer.invoke('orchestration:worker-release', opts),
     workerStop: (opts) => ipcRenderer.invoke('orchestration:worker-stop', opts),
     retryRemoteResult: (dispatchId) => ipcRenderer.invoke('orchestration:retry-remote-result', dispatchId),
@@ -227,6 +234,7 @@ const api = {
     workerIntegrate: (opts) => ipcRenderer.invoke('orchestration:worker-integrate', opts),
     setIntegrationIdentity: (opts) => ipcRenderer.invoke('orchestration:set-integration-identity', opts),
     runDiff: (opts) => ipcRenderer.invoke('orchestration:run-diff', opts),
+    reconcilePublication: (opts) => ipcRenderer.invoke('orchestration:reconcile-publication', opts),
     runFinalize: (opts) => ipcRenderer.invoke('orchestration:run-finalize', opts),
     runSetAutoReview: (opts) => ipcRenderer.invoke('orchestration:run-set-auto-review', opts),
     runSetCrossDevice: (opts) => ipcRenderer.invoke('orchestration:run-set-cross-device', opts),
@@ -269,6 +277,45 @@ const api = {
       const listener = (_, patch) => cb(patch);
       ipcRenderer.on('orchestration:worker-timeline-patch', listener);
       return () => ipcRenderer.removeListener('orchestration:worker-timeline-patch', listener);
+    },
+  },
+  agentSessions: {
+    runtime: (opts) => ipcRenderer.invoke('agent-sessions:runtime', opts),
+    revealRuntimeConfig: () => ipcRenderer.invoke('agent-sessions:runtime-config', {}),
+    reloadTools: (opts) => ipcRenderer.invoke('agent-sessions:reload-tools', opts),
+    list: () => ipcRenderer.invoke('agent-sessions:list', {}),
+    create: (opts) => ipcRenderer.invoke('agent-sessions:create', opts),
+    send: (opts) => ipcRenderer.invoke('agent-sessions:send', opts),
+    enqueue: (opts) => ipcRenderer.invoke('agent-sessions:enqueue', opts),
+    unqueue: (opts) => ipcRenderer.invoke('agent-sessions:unqueue', opts),
+    resumeQueue: (opts) => ipcRenderer.invoke('agent-sessions:resume-queue', opts),
+    interrupt: (opts) => ipcRenderer.invoke('agent-sessions:interrupt', opts),
+    respond: (opts) => ipcRenderer.invoke('agent-sessions:respond', opts),
+    answer: (opts) => ipcRenderer.invoke('agent-sessions:answer', opts),
+    close: (opts) => ipcRenderer.invoke('agent-sessions:close', opts),
+    timeline: (opts) => ipcRenderer.invoke('agent-sessions:timeline', opts),
+    setOrchestration: (opts) => ipcRenderer.invoke('agent-sessions:set-orchestration', opts),
+    rename: (opts) => ipcRenderer.invoke('agent-sessions:rename', opts),
+    goal: (opts) => ipcRenderer.invoke('agent-sessions:goal', opts),
+    uploadFeedback: (opts) => ipcRenderer.invoke('agent-sessions:upload-feedback', opts),
+    history: (opts) => ipcRenderer.invoke('agent-sessions:history', opts),
+    openHistory: (opts) => ipcRenderer.invoke('agent-sessions:open-history', opts),
+    archiveHistory: (opts) => ipcRenderer.invoke('agent-sessions:archive-history', opts),
+    drivers: () => ipcRenderer.invoke('agent-sessions:drivers', {}),
+    handoff: (opts) => ipcRenderer.invoke('agent-sessions:handoff', opts),
+    reclaim: (opts) => ipcRenderer.invoke('agent-sessions:reclaim', opts),
+    models: (opts) => ipcRenderer.invoke('agent-sessions:models', opts && opts.id ? { id: opts.id } : {}),
+    rateLimits: () => ipcRenderer.invoke('agent-sessions:rate-limits', {}),
+    skills: (opts) => ipcRenderer.invoke('agent-sessions:skills', opts),
+    setSkillEnabled: (opts) => ipcRenderer.invoke('agent-sessions:set-skill-enabled', opts),
+    plugins: (opts) => ipcRenderer.invoke('agent-sessions:plugins', opts),
+    searchFiles: (opts) => ipcRenderer.invoke('agent-sessions:search-files', opts),
+    attachImage: (opts) => ipcRenderer.invoke('agent-sessions:attach-image', opts),
+    attachFile: (opts) => ipcRenderer.invoke('agent-sessions:attach-file', opts),
+    onChanged: (cb) => {
+      const listener = (_, sessions) => cb(sessions);
+      ipcRenderer.on('agent-sessions:changed', listener);
+      return () => ipcRenderer.removeListener('agent-sessions:changed', listener);
     },
   },
 };

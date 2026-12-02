@@ -72,6 +72,7 @@ function useGitStatus(cwd: string | undefined) {
 }
 
 export function WorkspaceRightPanel({
+  boardRequest,
   cwd,
   tab,
   onTabChange,
@@ -82,9 +83,12 @@ export function WorkspaceRightPanel({
   onClose,
   worktreeActions,
   agentTargets,
+  sessionTargets,
   onAgentPromptSent,
+  onFocusAgentSession,
   activePtyId,
 }: {
+  boardRequest?: { runId: string };
   cwd: string | undefined;
   tab: RightPanelTab;
   onTabChange: (tab: RightPanelTab) => void;
@@ -97,7 +101,10 @@ export function WorkspaceRightPanel({
   worktreeActions: WorktreeHostActions;
   /** Terminal panes in the current project that can receive file/diff context. */
   agentTargets: AgentPromptTarget[];
+  /** Orchestrating Agent sessions open in this project folder. */
+  sessionTargets?: { sessionId: string; windowId: string; title: string; isActive: boolean }[];
   onAgentPromptSent: (target: AgentPromptTarget) => void;
+  onFocusAgentSession?: (windowId: string) => void;
   activePtyId?: string;
 }) {
   const { status, loading, token, refresh } = useGitStatus(cwd);
@@ -197,8 +204,9 @@ export function WorkspaceRightPanel({
     const proposals = (orchestration.pendingProposals ?? []).filter((p) => p.status === 'pending').length;
     const approvals = (orchestration.openApprovals ?? []).filter((a) => a.status === 'pending').length;
     const questions = orchestration.questions.filter((q) => q.status === 'pending').length;
+    const nativeQuestions = (orchestration.openNativeQuestions ?? []).filter((q) => q.status === 'pending').length;
     const gates = orchestration.gates.filter((g) => g.status === 'pending').length;
-    return proposals + approvals + questions + gates;
+    return proposals + approvals + questions + nativeQuestions + gates;
   }, [orchestration]);
   const boardWorking = useMemo(
     () =>
@@ -261,9 +269,12 @@ export function WorkspaceRightPanel({
   if (tab === 'board') {
     body = (
       <OrchestrationBoardPanel
+        boardRequest={boardRequest}
         activePtyId={activePtyId}
         agentTargets={agentTargets}
+        sessionTargets={sessionTargets}
         onFocusAgentTarget={onAgentPromptSent}
+        onFocusAgentSession={onFocusAgentSession}
         onNotify={onNotify}
       />
     );

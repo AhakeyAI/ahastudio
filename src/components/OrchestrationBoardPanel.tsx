@@ -26,9 +26,18 @@ import {
 import type {
   OrchestrationAgentRosterEntry,
   OrchestrationBoardPostKind,
+  OrchestrationCleanupAttention,
   OrchestrationDispatchProposal,
+  OrchestrationMessageRecord,
+  RunOverviewMember,
 } from '../types';
+import { backfillBoardMessages } from '../lib/board-cursor';
+import { memberLifecycleDetail, memberStandbyTag } from '../lib/orchestration-overview-model';
+import { useBoardCursor } from '../hooks/useBoardCursor';
+import { useRunOverview } from '../hooks/useRunOverview';
+import { OrchestrationBoardOverview } from './OrchestrationBoardOverview';
 import { agentStatusDetail, agentStatusLabel } from '../lib/agent-status-view';
+import { agentSessionClient } from '../lib/agent-session-client';
 import { agentStatusClient } from '../lib/agent-status-client';
 import { orchestrationClient } from '../lib/orchestration-client';
 import { RemoteTerminalDialog } from './RemoteTerminalDialog';
@@ -39,6 +48,7 @@ import {
   buildBoardViewModel,
   parseInlineBoardTokens,
   roleColorIndex,
+  sessionCoordinatorState,
   type BoardGraphNode,
   type BoardMemberCard,
   type BoardPostView,
@@ -47,10 +57,18 @@ import { dispatchFocusOrchestrationTarget } from '../lib/terminal-links/orchestr
 import { headlessDispatchForTarget } from '../lib/orchestration-view';
 import { useAgentStatuses } from './AgentStatusBadge';
 import type { AgentPromptTarget } from './PanelPreview';
+import {
+  proposalControlOverrides,
+  proposalControlsDefault,
+  type ProposalWorkerControlsDraft,
+} from '../lib/session-capabilities';
+import { CompactSelect } from './CompactSelect';
+import { ProposalWorkerControls } from './ProposalWorkerControls';
 import { TerminalProfileIcon } from './TerminalProfileIcon';
+import { WorkerNativeQuestionCard } from './WorkerNativeQuestionCard';
 import './orchestration-board-panel.css';
 
-type BoardSubTab = 'board' | 'members' | 'graph';
+type BoardSubTab = 'overview' | 'board' | 'members' | 'graph';
 
 const KIND_LABELS: Record<OrchestrationBoardPostKind, string> = {
   brief: '派发',
@@ -90,6 +108,31 @@ function isLongPost(body: string): boolean {
   return body.length > 420 || body.split(/\r?\n/).length > 6;
 }
 
+type LiveWorkspaceAgentItem =
+  | {
+      kind: 'pane';
+      target: AgentPromptTarget;
+      ptyId: string;
+      label: string;
+      cliId: string | null;
+      tone: string;
+      stageLabel: string;
+      detail: string;
+      isOrchestrationMode: boolean;
+      isActive: boolean;
+    }
+  | {
+      kind: 'session';
+      sessionId: string;
+      windowId: string;
+      label: string;
+      cliId: string;
+      tone: string;
+      stageLabel: string;
+      detail: string;
+      isActive: boolean;
+    };
+
 function renderAvatarContent(role: string, cliId: string | null) {
   if (cliId) return <TerminalProfileIcon id={cliId} size={14} />;
   const lower = role.toLowerCase();
@@ -99,14 +142,21 @@ function renderAvatarContent(role: string, cliId: string | null) {
 }
 
 export function OrchestrationBoardPanel({
+  boardRequest,
   activePtyId,
   agentTargets = [],
+  sessionTargets = [],
   onFocusAgentTarget,
+  onFocusAgentSession,
   onNotify,
 }: {
+  boardRequest?: { runId: string };
   activePtyId?: string;
   agentTargets?: AgentPromptTarget[];
+  /** Orchestrating Agent sessions open in this workspace folder (no PTY, not prompt targets). */
+  sessionTargets?: { sessionId: string; windowId: string; title: string; isActive: boolean }[];
   onFocusAgentTarget?: (target: AgentPromptTarget) => void;
+  onFocusAgentSession?: (windowId: string) => void;
   onNotify?: (message: string) => void;
 }) {
   const snapshot = useSyncExternalStore(
@@ -119,8 +169,9 @@ export function OrchestrationBoardPanel({
   );
   const agents = useAgentStatuses();
 
-  const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
+  const [selectedRunId, setSelectedRunId] = useState<string | null>(boardRequest?.runId ?? null);
   const [creatingRun, setCreatingRun] = useState(false);
+  useEffect(() => { if (boardRequest) setSelectedRunId(boardRequest.runId); }, [boardRequest]);
   const [subTab, setSubTab] = useState<BoardSubTab>('board');
 
   // Board filter & interaction state
@@ -143,7 +194,7 @@ export function OrchestrationBoardPanel({
   const [questionDrafts, setQuestionDrafts] = useState<Record<string, string>>({});
   const [agentsRoster, setAgentsRoster] = useState<OrchestrationAgentRosterEntry[]>([]);
   const [proposalDrafts, setProposalDrafts] = useState<
-    Record<string, { agent: string; worktree: boolean; authorizeReviews: boolean }>
+    Record<string, ProposalWorkerControlsDraft & { agent: string; worktree: boolean; authorizeReviews: boolean }>
   >({});
 
   // Members search state
@@ -169,6 +220,13 @@ export function OrchestrationBoardPanel({
     () => new Set(agentTargets.map((target) => target.ptyId)),
     [agentTargets],
   );
+  const agentSessions = useSyncExternalStore(agentSessionClient.subscribe, agentSessionClient.getSnapshot);
+  const sessionCoordinators = useMemo(
+    () => new Map(agentSessions.filter((session) => session.orchestration).map((session) => (
+      [session.id, { provider: session.provider, state: sessionCoordinatorState(session) }] as const
+    ))),
+    [agentSessions],
+  );
 
   // Sync fresh orchestration & agent statuses whenever the Board tab mounts.
   useEffect(() => {
@@ -192,15 +250,25 @@ export function OrchestrationBoardPanel({
     }
   }, [snapshot.runs]);
 
+  // The global snapshot keeps only the newest messages across runs; the selected run's board is
+  // followed by cursor and backfilled so long runs show every post.
+  const [cursorRunId, setCursorRunId] = useState<string | null>(null);
+  const boardCursor = useBoardCursor(cursorRunId);
+  const boardSnapshot = useMemo(() => {
+    const messages = backfillBoardMessages(snapshot.messages, boardCursor);
+    return messages === snapshot.messages ? snapshot : { ...snapshot, messages: messages as OrchestrationMessageRecord[] };
+  }, [snapshot, boardCursor]);
+
   const model = useMemo(
     () =>
-      buildBoardViewModel(snapshot, {
+      buildBoardViewModel(boardSnapshot, {
         runId: selectedRunId,
         agentStatuses: agents,
         activePtyId: activePtyId ?? null,
         livePaneIds,
+        sessionCoordinators,
       }),
-    [snapshot, selectedRunId, agents, agentStatusRev, activePtyId, livePaneIds],
+    [boardSnapshot, selectedRunId, agents, agentStatusRev, activePtyId, livePaneIds, sessionCoordinators],
   );
   const activeAgent = agentTargets.find((target) => target.ptyId === activePtyId && target.isAgent);
   const canCreateRun = activeAgent && !model.activePaneRun && window.vibeMeet.orchestration?.runCreate;
@@ -227,6 +295,13 @@ export function OrchestrationBoardPanel({
       setCreatingRun(false);
     }
   };
+  useEffect(() => setCursorRunId(model.run?.id ?? null), [model.run?.id]);
+  const { overview, error: overviewError, refresh: refreshOverview } = useRunOverview(model.run?.id ?? null);
+  const overviewMembers = useMemo(
+    () => new Map((overview?.members ?? []).map((member) => [member.dispatchId, member])),
+    [overview],
+  );
+  const overviewAlertCount = (overview?.cleanupAttention.length ?? 0) + (overview?.handoffAttention.length ?? 0);
 
   useEffect(() => {
     setReplaySeq(null);
@@ -420,7 +495,8 @@ export function OrchestrationBoardPanel({
     }
   };
 
-  const handleClearHistory = async () => {
+  const [retainedHistory, setRetainedHistory] = useState<Array<{ id: string; reason: string }>>([]);
+  const handleClearHistory = async (discardRunId?: string) => {
     if (model.hasAnyActiveRun) {
       onNotify?.('仍有进行中的协作任务，无法清理历史');
       return;
@@ -429,12 +505,13 @@ export function OrchestrationBoardPanel({
     if (!api) return;
     setBusyId('reset-history');
     try {
-      const res = await api({ all: true });
+      const res = await api({ all: true, historyOnly: true, discardRunId });
       if (!res.ok) {
         onNotify?.(res.error);
       } else {
-        setSelectedRunId(null);
-        onNotify?.('已清理历史协作记录');
+        setRetainedHistory(res.retained ?? []);
+        if (!res.retained?.length) setSelectedRunId(null);
+        onNotify?.(`已清理 ${res.removed.runs} 个协作记录，保留 ${res.retained?.length ?? 0} 个。`);
       }
     } finally {
       setBusyId(null);
@@ -517,6 +594,7 @@ export function OrchestrationBoardPanel({
     proposalDrafts[p.id] ?? {
       agent: p.resolvedAgent || p.requestedAgent || 'auto',
       worktree: p.worktree,
+      ...proposalControlsDefault(p),
       authorizeReviews: p.authorizeReviews ?? true,
     };
 
@@ -530,6 +608,7 @@ export function OrchestrationBoardPanel({
         id: proposal.id,
         agent: draft.agent,
         worktree: draft.worktree,
+        ...(proposal.targetDeviceId ? {} : proposalControlOverrides(proposal, draft.agent, draft, snapshot.dispatches)),
         authorizeReviews: proposal.targetDeviceId ? undefined : draft.authorizeReviews,
         targetDeviceId: proposal.targetDeviceId,
         projectId: proposal.projectId,
@@ -710,18 +789,57 @@ export function OrchestrationBoardPanel({
     }
   };
 
+  const releaseDispatch = async (dispatchId: string) => {
+    const api = window.vibeMeet.orchestration?.workerRelease;
+    if (!api) return;
+    setBusyId(`rel:${dispatchId}`);
+    try {
+      const res = await api({ dispatchId });
+      if (!res.ok) onNotify?.(res.error);
+      else onNotify?.(res.closedPane ? '已释放 Worker 资源' : '已释放工作树');
+    } finally {
+      setBusyId(null);
+      refreshOverview();
+    }
+  };
+
+  const handleRetire = async (member: Pick<RunOverviewMember, 'dispatchId' | 'role'>) => {
+    const api = window.vibeMeet.orchestration?.workerRetire;
+    if (!api) return;
+    if (!window.confirm(`退休常驻 Worker @${member.role}？将删除其工作树（有未提交改动时会被拒绝），之后无法再热唤醒。`)) return;
+    setBusyId(`retire:${member.dispatchId}`);
+    try {
+      const res = await api({ dispatchId: member.dispatchId });
+      if (!res.ok) onNotify?.(res.error);
+      else onNotify?.(res.removedWorktree ? `@${member.role} 已退休，工作树已删除` : `@${member.role} 已退休`);
+    } finally {
+      setBusyId(null);
+      refreshOverview();
+    }
+  };
+
+  const handleResolveCleanup = async (entry: OrchestrationCleanupAttention, action: 'recheck' | 'dismiss') => {
+    const api = window.vibeMeet.orchestration?.cleanupResolve;
+    if (!api) return;
+    if (action === 'dismiss' && !window.confirm('放弃这条清理？工作树和分支将保留在磁盘上，需要你自己处理；之后 Run 不再因此被锁定。')) return;
+    setBusyId(`cleanup:${entry.id}`);
+    try {
+      const res = await api({ entryId: entry.id, action });
+      if (!res.ok) onNotify?.(`仍无法清理：${res.error}`);
+      else if (res.status === 'done') onNotify?.('已清理');
+      else if (res.status === 'dismissed') onNotify?.('已放弃这条清理，资源保留在磁盘上');
+      else onNotify?.(`仍无法清理：${res.lastError ?? '稍后会继续重试'}`);
+    } finally {
+      setBusyId(null);
+      refreshOverview();
+    }
+  };
+
   const handleReleaseOrStop = async (member: BoardMemberCard, stop = !member.isSettled) => {
     if (!stop) {
-      const api = window.vibeMeet.orchestration?.workerRelease;
-      if (!api) return;
-      setBusyId(`rel:${member.dispatchId}`);
-      try {
-        const res = await api({ dispatchId: member.dispatchId });
-        if (!res.ok) onNotify?.(res.error);
-        else onNotify?.(res.closedPane ? '已释放 Worker 资源' : '已释放工作树');
-      } finally {
-        setBusyId(null);
-      }
+      const resident = overviewMembers.get(member.dispatchId);
+      if (resident?.canRetire && window.vibeMeet.orchestration?.workerRetire) await handleRetire(resident);
+      else await releaseDispatch(member.dispatchId);
     } else {
       const api = window.vibeMeet.orchestration?.workerStop;
       if (!api) return;
@@ -935,7 +1053,7 @@ export function OrchestrationBoardPanel({
   );
 
   // Live open Agent CLI terminals in the current workspace, synced with agentStatusClient & orchestration mode.
-  const liveWorkspaceAgents = useMemo(() => {
+  const liveWorkspaceAgents: LiveWorkspaceAgentItem[] = useMemo(() => {
     const runPaneIds = new Set<string>();
     if (model.isLive) {
       if (model.coordinator?.ptyId) runPaneIds.add(model.coordinator.ptyId);
@@ -943,7 +1061,7 @@ export function OrchestrationBoardPanel({
         if (m.ptyId && !m.released) runPaneIds.add(m.ptyId);
       }
     }
-    return agentTargets
+    const panes = agentTargets
       .filter((target) => target.isAgent && !runPaneIds.has(target.ptyId))
       .map((target) => {
         const liveStatus = agents.get(target.ptyId) ?? target.status ?? null;
@@ -961,6 +1079,7 @@ export function OrchestrationBoardPanel({
         const stageLabel = liveStatus ? agentStatusLabel(liveStatus) : '空闲';
         const detail = liveStatus ? agentStatusDetail(liveStatus) : '';
         return {
+          kind: 'pane' as const,
           target,
           ptyId: target.ptyId,
           label: target.label,
@@ -972,7 +1091,31 @@ export function OrchestrationBoardPanel({
           isActive: target.isActive,
         };
       });
-  }, [agentTargets, agents, agentStatusRev, model.isLive, model.coordinator?.ptyId, model.members, orchestrationModeSet]);
+    // Orchestrating Agent sessions in this folder appear alongside the terminals; they are the
+    // same kind of Coordinator the panes are, so a live run's coordinator is skipped identically.
+    const sessions = sessionTargets
+      .filter((target) => !runPaneIds.has(target.sessionId))
+      .map((target) => {
+        const coordinator = sessionCoordinators.get(target.sessionId);
+        const state = coordinator?.state ?? 'offline';
+        const tone =
+          state === 'working' ? 'accent' : state === 'waiting' ? 'warn' : state === 'idle' ? 'ok' : 'neutral';
+        const stageLabel =
+          state === 'working' ? '执行中' : state === 'waiting' ? '待回答' : state === 'idle' ? '在线' : '离线';
+        return {
+          kind: 'session' as const,
+          sessionId: target.sessionId,
+          windowId: target.windowId,
+          label: target.title,
+          cliId: coordinator?.provider ?? 'codex',
+          tone,
+          stageLabel,
+          detail: '',
+          isActive: target.isActive,
+        };
+      });
+    return [...sessions, ...panes];
+  }, [agentTargets, sessionTargets, agents, agentStatusRev, model.isLive, model.coordinator?.ptyId, model.members, orchestrationModeSet, sessionCoordinators]);
 
   const filteredLiveAgents = useMemo(() => {
     const q = memberSearch.trim().toLowerCase();
@@ -988,45 +1131,76 @@ export function OrchestrationBoardPanel({
   ) => (
     <div className="obp-live-section">
       {compactHeading && <div className="obp-team-heading">{compactHeading}</div>}
-      {items.map((item) => (
-        <div
-          key={item.ptyId}
-          className={`obp-member-card is-worker is-workspace-live ${item.isActive ? 'is-focused-pane' : ''}`}
-        >
-          <button
-            type="button"
-            className="obp-member-card-body"
-            onClick={() => onFocusAgentTarget?.(item.target)}
+      {items.map((item) =>
+        item.kind === 'session' ? (
+          <div
+            key={item.sessionId}
+            className={`obp-member-card is-worker is-workspace-live ${item.isActive ? 'is-focused-pane' : ''}`}
           >
-            <div className="obp-member-card-top">
-              <span className="obp-avatar-wrap">
-                <span className={`obp-avatar obp-avatar-c${roleColorIndex(item.cliId ?? item.label)}`}>
-                  {renderAvatarContent(item.label, item.cliId)}
-                </span>
-                <span className={`obp-status-dot tone-${item.tone}`} />
-              </span>
-              <div className="obp-member-title-col">
-                <div className="obp-member-name-row">
-                  <strong>{item.label}</strong>
-                  <span className={`obp-stage-pill tone-${item.tone}`}>{item.stageLabel}</span>
-                </div>
-                {item.detail && <p className="obp-member-live-activity">{item.detail}</p>}
-              </div>
-            </div>
-          </button>
-          <div className="obp-member-actions">
             <button
               type="button"
-              className={`obp-mode-chip ${item.isOrchestrationMode ? 'is-on' : ''}`}
-              title={item.isOrchestrationMode ? '点击关闭该终端编排模式' : '点击开启该终端编排模式'}
-              disabled={busyId === `mode:${item.ptyId}`}
-              onClick={() => void handleTogglePaneMode(item.ptyId, item.isOrchestrationMode)}
+              className="obp-member-card-body"
+              onClick={() => onFocusAgentSession?.(item.windowId)}
             >
-              {item.isOrchestrationMode ? '编排中' : '编排'}
+              <div className="obp-member-card-top">
+                <span className="obp-avatar-wrap">
+                  <span className={`obp-avatar obp-avatar-c${roleColorIndex(item.cliId ?? item.label)}`}>
+                    {renderAvatarContent(item.label, item.cliId)}
+                  </span>
+                  <span className={`obp-status-dot tone-${item.tone}`} />
+                </span>
+                <div className="obp-member-title-col">
+                  <div className="obp-member-name-row">
+                    <strong>{item.label}</strong>
+                    <span className={`obp-stage-pill tone-${item.tone}`}>{item.stageLabel}</span>
+                  </div>
+                </div>
+              </div>
             </button>
+            <div className="obp-member-actions">
+              <span className="obp-mode-chip is-on">协调者</span>
+            </div>
           </div>
-        </div>
-      ))}
+        ) : (
+          <div
+            key={item.ptyId}
+            className={`obp-member-card is-worker is-workspace-live ${item.isActive ? 'is-focused-pane' : ''}`}
+          >
+            <button
+              type="button"
+              className="obp-member-card-body"
+              onClick={() => onFocusAgentTarget?.(item.target)}
+            >
+              <div className="obp-member-card-top">
+                <span className="obp-avatar-wrap">
+                  <span className={`obp-avatar obp-avatar-c${roleColorIndex(item.cliId ?? item.label)}`}>
+                    {renderAvatarContent(item.label, item.cliId)}
+                  </span>
+                  <span className={`obp-status-dot tone-${item.tone}`} />
+                </span>
+                <div className="obp-member-title-col">
+                  <div className="obp-member-name-row">
+                    <strong>{item.label}</strong>
+                    <span className={`obp-stage-pill tone-${item.tone}`}>{item.stageLabel}</span>
+                  </div>
+                  {item.detail && <p className="obp-member-live-activity">{item.detail}</p>}
+                </div>
+              </div>
+            </button>
+            <div className="obp-member-actions">
+              <button
+                type="button"
+                className={`obp-mode-chip ${item.isOrchestrationMode ? 'is-on' : ''}`}
+                title={item.isOrchestrationMode ? '点击关闭该终端编排模式' : '点击开启该终端编排模式'}
+                disabled={busyId === `mode:${item.ptyId}`}
+                onClick={() => void handleTogglePaneMode(item.ptyId, item.isOrchestrationMode)}
+              >
+                {item.isOrchestrationMode ? '编排中' : '编排'}
+              </button>
+            </div>
+          </div>
+        ),
+      )}
     </div>
   );
 
@@ -1043,8 +1217,14 @@ export function OrchestrationBoardPanel({
         <div className="obp-empty-wrap">
           <div className="wrp-empty obp-empty">
             <Network size={22} />
-            <p>当前终端尚无协作 Run</p>
-            {createRunButton || <small>打开一个 Agent 终端后即可创建协作 Run。</small>}
+            {model.focusedSessionCoordinator ? (
+              <p>此会话是协调者，还没有协作。发消息让它派发 Worker。</p>
+            ) : (
+              <>
+                <p>当前终端尚无协作 Run</p>
+                {createRunButton || <small>打开一个 Agent 终端后即可创建协作 Run。</small>}
+              </>
+            )}
           </div>
           {liveWorkspaceAgents.length > 0 && (
             <div className="obp-members-list">
@@ -1131,25 +1311,22 @@ export function OrchestrationBoardPanel({
             </details>
           )}
           <div className="obp-inline-card-controls">
-            <select
+            <CompactSelect
               className="obp-select"
-              aria-label={`选择 @${roleLabel} 的 Coding Agent`}
+              ariaLabel={`选择 @${roleLabel} 的 Coding Agent`}
               value={draft.agent}
               disabled={Boolean(proposal.targetDeviceId) || busyId === `prop:${proposal.id}`}
-              onChange={(e) =>
+              options={[
+                ...(!hasSelected ? [{ value: draft.agent, label: draft.agent }] : []),
+                ...availableAgents.map((agent) => ({ value: agent.cliId, label: agent.label })),
+              ]}
+              onChange={(nextAgent) =>
                 setProposalDrafts((prev) => ({
                   ...prev,
-                  [proposal.id]: { ...draft, agent: e.target.value },
+                  [proposal.id]: { ...draft, agent: nextAgent },
                 }))
               }
-            >
-              {!hasSelected && <option value={draft.agent}>{draft.agent}</option>}
-              {availableAgents.map((agent) => (
-                <option key={agent.cliId} value={agent.cliId}>
-                  {agent.label}
-                </option>
-              ))}
-            </select>
+            />
             <label className="wrp-check obp-wt-check">
               <input
                 type="checkbox"
@@ -1164,6 +1341,17 @@ export function OrchestrationBoardPanel({
               />
               <span>worktree</span>
             </label>
+            <ProposalWorkerControls
+              variant="board"
+              proposal={proposal}
+              agent={draft.agent}
+              draft={draft}
+              dispatches={snapshot.dispatches}
+              disabled={busyId === `prop:${proposal.id}`}
+              onChange={(patch) =>
+                setProposalDrafts((prev) => ({ ...prev, [proposal.id]: { ...draft, ...patch } }))
+              }
+            />
             <label
               className="wrp-check obp-wt-check"
               title="批准后本轮 Run 内的后续异构审查与整体验收自动放行，不再重复弹窗确认"
@@ -1218,18 +1406,18 @@ export function OrchestrationBoardPanel({
       <header className="obp-header">
         <div className="obp-header-top">
           {model.runs.length > 1 ? (
-            <select
+            <CompactSelect
               className="obp-run-select"
-              aria-label="选择协作任务"
+              ariaLabel="选择协作任务"
+              matchTriggerWidth
               value={model.run?.id ?? ''}
-              onChange={(e) => setSelectedRunId(e.target.value || null)}
-            >
-              {model.runs.map((r) => (
-                <option key={r.id} value={r.id}>
-                  {r.objective || r.id}
-                </option>
-              ))}
-            </select>
+              options={model.runs.map((r) => ({
+                value: r.id,
+                label: r.objective || r.id,
+                title: r.objective || r.id,
+              }))}
+              onChange={(nextRunId) => setSelectedRunId(nextRunId || null)}
+            />
           ) : (
             <h3 className="obp-run-title" title={model.run?.objective ?? ''}>
               {model.run?.objective || '待确认派发'}
@@ -1239,6 +1427,56 @@ export function OrchestrationBoardPanel({
             <span className="obp-live-dot" aria-hidden="true" />
             {model.runStatusLabel}
           </span>
+          {model.run?.integrationIntent && <button type="button" onClick={async () => {
+            const run = model.run!;
+            const res = await window.vibeMeet.orchestration?.reconcilePublication?.({
+              runId: run.id, expectedCommit: run.integrationIntent!.commit,
+              acceptUnpublished: window.confirm('重新核对 Git。若目标仍在写入前的提交，允许关闭这次未发布的记录？'),
+            });
+            if (res) onNotify?.(res.ok ? res.message : res.error);
+          }}>核对 Git 交付位置 · {model.run.integrationIntent.target} · {model.run.integrationIntent.commit.slice(0, 8)}</button>}
+          {model.run?.integrationStatus === 'active' && <span>成果位于 {model.run.integrationBranch}，待合回 {model.run.integrationBaseBranch}</span>}
+          {model.run?.integrationStatus === 'finalized' && <span>已合回 {model.run.integrationBaseBranch} · {model.run.finalizedCommit?.slice(0, 8)}</span>}
+          {model.run && snapshot.tasks.filter(task => task.runId === model.run?.id && task.workerLaunchIntent?.state === 'needs_reconciliation').map(task => {
+            const intent = task.workerLaunchIntent!;
+            return <div key={task.id} className="obp-inline-card">
+              <strong>{task.taskTitle}</strong> · Worker 启动中断，请检查终端和工作区 · {intent.cwd}{intent.branch && ` · ${intent.branch}`}
+              <button type="button" onClick={async () => {
+                if (!window.confirm('已核对终端并处理相关工作树和分支？此操作只结束任务并移除记录，不会关闭终端或删除 Git 资源。')) return;
+                const res = await window.vibeMeet.orchestration?.taskUpdate({ id: task.id, status: 'failed', queueDecision: 'cancel' });
+                if (res && !res.ok) onNotify?.(res.error);
+              }}>已核对，结束任务</button>
+            </div>;
+          })}
+          {model.run && snapshot.tasks.filter(task => task.runId === model.run?.id && task.queuedLaunch && !task.workerLaunchIntent).map(task => {
+            const q = task.queuedLaunch!;
+            const blocked = task.codeDeps?.map(id => snapshot.tasks.find(t => t.id === id)).find(t => t?.latestDispatch?.integrationStatus === 'skipped');
+            const owner = sessionTargets.find(target => target.isActive)?.sessionId ?? activePtyId;
+            return <div key={task.id} className="obp-inline-card">
+              <strong>{task.taskTitle}</strong> · {q.reason ?? (blocked ? `上游 ${blocked.taskTitle} 尚无交付提交，下游无法读取工作区改动` : task.blockedReason ?? (task.status === 'pending' ? '等待上游成果' : '已排队，等待原协调者'))}
+              {q.state !== 'claimed' && <button type="button" onClick={async () => {
+                const res = await window.vibeMeet.orchestration?.taskUpdate({ id: task.id, status: 'failed', queueDecision: 'cancel' });
+                if (res && !res.ok) onNotify?.(res.error);
+              }}>取消排队</button>}
+              {q.state === 'needs_reconciliation' && <button type="button" onClick={async () => {
+                if (!window.confirm('已核对现场且没有仍在执行的 Worker？将按原方案重新领取任务。')) return;
+                const res = await window.vibeMeet.orchestration?.taskUpdate({ id: task.id, status: task.status, queueDecision: 'resume' });
+                if (res && !res.ok) onNotify?.(res.error);
+              }}>已核对，恢复排队</button>}
+              {owner && q.state === 'waiting' && (owner !== q.from || q.coordinatorGeneration !== model.run?.consumerGeneration) &&
+                <button type="button" onClick={async () => {
+                  const result = await window.vibeMeet.orchestration?.runUse({ id: task.runId, from: owner, paneId: owner, takeOverQueue: true });
+                  if (result && !result.ok) onNotify?.(result.error);
+                }}>接管本轮已批准队列</button>}
+            </div>;
+          })}
+          {retainedHistory.map(item => (
+            <div key={item.id}>{item.id} · {item.reason}
+              <button type="button" onClick={() => {
+                if (window.confirm(`放弃 ${item.id} 的交接记录？分支和工作树保留在磁盘上，清除后面板将无法追踪它们。`)) void handleClearHistory(item.id);
+              }}>放弃该记录</button>
+            </div>
+          ))}
           {!model.hasAnyActiveRun && model.runs.length > 0 && (
             <button
               type="button"
@@ -1339,6 +1577,16 @@ export function OrchestrationBoardPanel({
           <button
             type="button"
             role="tab"
+            aria-selected={subTab === 'overview'}
+            className={subTab === 'overview' ? 'is-active' : ''}
+            onClick={() => setSubTab('overview')}
+          >
+            <span>总览</span>
+            {overviewAlertCount > 0 && <span className="obp-subtab-count">{overviewAlertCount}</span>}
+          </button>
+          <button
+            type="button"
+            role="tab"
             aria-selected={subTab === 'board'}
             className={subTab === 'board' ? 'is-active' : ''}
             onClick={() => setSubTab('board')}
@@ -1368,6 +1616,26 @@ export function OrchestrationBoardPanel({
         </nav>
       </header>
 
+      {subTab === 'overview' && (model.run ? (
+        <OrchestrationBoardOverview
+          runId={model.run.id}
+          overview={overview}
+          error={overviewError}
+          busyId={busyId}
+          canRetire={Boolean(window.vibeMeet.orchestration?.workerRetire)}
+          canResolveCleanup={Boolean(window.vibeMeet.orchestration?.cleanupResolve)}
+          onRetire={(member) => void handleRetire(member)}
+          onRelease={(member) => void releaseDispatch(member.dispatchId)}
+          onResolveCleanup={(entry, action) => void handleResolveCleanup(entry, action)}
+          onFocusMember={(member) => {
+            if (!focusRole(member.role)) onNotify?.(`@${member.role} 终端已关闭或未关联`);
+          }}
+          onJumpToPost={jumpToSeq}
+        />
+      ) : (
+        <div className="obp-overview-view"><div className="obp-feed-empty">还没有协作 Run。</div></div>
+      ))}
+
       {/* Sub-view 1: Board */}
       {subTab === 'board' && (
         <div className="obp-board-view">
@@ -1392,32 +1660,29 @@ export function OrchestrationBoardPanel({
                 </button>
               )}
             </label>
-            <select
+            <CompactSelect
               className="obp-filter-select"
-              aria-label="按成员筛选"
+              ariaLabel="按成员筛选"
               value={roleFilter}
-              onChange={(e) => setRoleFilter(e.target.value)}
-            >
-              <option value="all">全部成员</option>
-              {filterRoles.map(([key, label]) => (
-                <option key={key} value={key}>
-                  @{label}
-                </option>
-              ))}
-            </select>
-            <select
+              options={[
+                { value: 'all', label: '全部成员' },
+                ...filterRoles.map(([key, label]) => ({ value: key, label: `@${label}` })),
+              ]}
+              onChange={setRoleFilter}
+            />
+            <CompactSelect
               className="obp-filter-select"
-              aria-label="按类型筛选"
+              ariaLabel="按类型筛选"
               value={kindFilter}
-              onChange={(e) => setKindFilter(e.target.value)}
-            >
-              <option value="all">全部类型</option>
-              {(Object.keys(KIND_LABELS) as OrchestrationBoardPostKind[]).map((kind) => (
-                <option key={kind} value={kind}>
-                  {KIND_LABELS[kind]}
-                </option>
-              ))}
-            </select>
+              options={[
+                { value: 'all', label: '全部类型' },
+                ...(Object.keys(KIND_LABELS) as OrchestrationBoardPostKind[]).map((kind) => ({
+                  value: kind,
+                  label: KIND_LABELS[kind],
+                })),
+              ]}
+              onChange={setKindFilter}
+            />
           </div>
 
           <div
@@ -1518,7 +1783,7 @@ export function OrchestrationBoardPanel({
                                   className="obp-target-btn"
                                   onClick={() => handleMentionClick(target)}
                                 >
-                                  @{target}
+                                  @{target}{target !== 'all' && target !== 'workers' && ` · ${{ notified: '已提醒查看', delivered: '已送达', replied: '已回复', published: '已发布' }[post.receipts?.[target.toLowerCase()] ?? 'published']}`}
                                 </button>
                               ))}
                             </span>
@@ -1701,9 +1966,35 @@ export function OrchestrationBoardPanel({
               })
             )}
 
-            {/* Unmatched pending approvals & decision gates */}
-            {(approvalByPostId.unclaimed.length > 0 || model.openGates.length > 0) && (
+            {/* Unmatched pending approvals, native questions & decision gates */}
+            {(approvalByPostId.unclaimed.length > 0 ||
+              model.openNativeQuestions.length > 0 ||
+              model.openGates.length > 0) && (
               <div className="obp-attention-stack">
+                {model.openNativeQuestions.map((nq) => {
+                  const member = model.members.find((m) => m.dispatchId === nq.dispatchId);
+                  const dispatch = snapshot.dispatches.find((d) => d.id === nq.dispatchId);
+                  return (
+                    <WorkerNativeQuestionCard
+                      key={nq.requestId}
+                      entry={nq}
+                      workerLabel={member?.label ?? nq.workerHandle}
+                      variant="board"
+                      onFocusWorker={() =>
+                        dispatchFocusOrchestrationTarget({
+                          kind: 'dispatch',
+                          label: member?.label ?? nq.workerHandle,
+                          ptyId: nq.workerHandle,
+                          dispatchId: nq.dispatchId,
+                          taskId: nq.taskId,
+                          cwd: member?.worktreePath ?? dispatch?.worktreePath ?? null,
+                          cliId: nq.provider,
+                        })
+                      }
+                      onNotify={onNotify}
+                    />
+                  );
+                })}
                 {approvalByPostId.unclaimed.map((app) => (
                   <div key={app.approvalId} className="obp-inline-card is-warn">
                     <div className="obp-inline-card-head">
@@ -1902,7 +2193,15 @@ export function OrchestrationBoardPanel({
             ) : (
               filteredMembers.map((member) => {
                 const colorIdx = roleColorIndex(member.role);
+                const dispatch = snapshot.dispatches.find(d => d.id === member.dispatchId);
+                const destination = !dispatch || !member.isSettled ? null : dispatch.noChanges ? '已核验：无代码差异'
+                  : dispatch.reviewOfDispatchId || dispatch.reviewOfRunId || dispatch.taskKind === 'research' || dispatch.taskKind === 'review' ? '报告已提交'
+                  : dispatch.integrationStatus === 'merged' ? `已合入 ${dispatch.integratedTargetBranch ?? '共享分支'}`
+                  : dispatch.integrationStatus === 'skipped' ? '共享工作区未生成交付提交'
+                  : dispatch.worktreePath ? `改动位置：${dispatch.worktreePath}` : '交付位置待核对';
                 const modelMeta = [member.cliId, member.model].filter(Boolean).join('/');
+                const lifecycle = overviewMembers.get(member.dispatchId);
+                const standbyTag = lifecycle ? memberStandbyTag(lifecycle) : null;
                 return (
                   <div key={member.key} className="obp-member-card is-worker">
                     <button
@@ -1931,6 +2230,15 @@ export function OrchestrationBoardPanel({
                           </div>
                           <div className="obp-member-sub-row">
                             <span className="obp-member-sub">{member.taskSummary}</span>
+                            {destination && <span className="obp-member-sub">{destination}</span>}
+                            {standbyTag && (
+                              <span
+                                className={`obp-stage-pill tone-${lifecycle?.standby === 'dormant' ? 'warn' : 'ok'}`}
+                                title={lifecycle ? memberLifecycleDetail(lifecycle) : undefined}
+                              >
+                                {standbyTag}
+                              </span>
+                            )}
                             {member.verificationBadge && (
                               <span className={`obp-stage-pill tone-${member.verificationBadge.tone}`}>
                                 {member.verificationBadge.label}
@@ -1986,6 +2294,21 @@ export function OrchestrationBoardPanel({
                           </button>
                         )}
                       </div>
+                    )}
+                    {dispatch?.codexDeliveryFailure === 'unknown_acceptance' && member.isSettled &&
+                      dispatch.lastFailureReason === 'worker_stopped' && !dispatch.releasedAt && (
+                      <button type="button" className="wrp-btn" disabled={busyId === dispatch.id} onClick={async () => {
+                        if (!window.confirm('确认已核对原执行现场？原工作树将保留，新 Worker 将从原基线开始。')) return;
+                        setBusyId(dispatch.id);
+                        try {
+                          const result = await window.vibeMeet.orchestration?.workerStart?.({
+                            runId: dispatch.runId, retryOfDispatchId: dispatch.id, agent: dispatch.cliId ?? undefined,
+                            model: dispatch.model ?? undefined, effort: dispatch.effort ?? undefined,
+                            readOnly: dispatch.taskKind === 'review' || dispatch.taskKind === 'research',
+                          });
+                          if (result && !result.ok) onNotify?.(result.error);
+                        } finally { setBusyId(null); }
+                      }}>保留原树，新树重派</button>
                     )}
                     {(member.remoteTerminalAvailable || member.canRetryRemoteResult || member.canTriggerReview || member.canIntegrate) && (
                       <div className="obp-member-workflow-bar">
@@ -2162,16 +2485,17 @@ export function OrchestrationBoardPanel({
                 />
                 <span>Expand @all</span>
               </label>
-              <select
+              <CompactSelect
                 className="obp-speed-select"
-                aria-label="回放倍速"
+                ariaLabel="回放倍速"
                 value={String(speed)}
-                onChange={(e) => setSpeed(Number(e.target.value))}
-              >
-                <option value="0.5">0.5×</option>
-                <option value="1">1×</option>
-                <option value="2">2×</option>
-              </select>
+                options={[
+                  { value: '0.5', label: '0.5×' },
+                  { value: '1', label: '1×' },
+                  { value: '2', label: '2×' },
+                ]}
+                onChange={(nextSpeed) => setSpeed(Number(nextSpeed))}
+              />
             </div>
           </div>
 

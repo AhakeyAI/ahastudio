@@ -1,4 +1,5 @@
 import type {
+  AgentSessionInfo,
   OrchestrationBoardPostKind,
   OrchestrationDispatchProposal,
   OrchestrationDispatchRecord,
@@ -12,6 +13,7 @@ import type {
   OrchestrationSnapshot,
   OrchestrationTaskRecord,
   WorkerApprovalPayload,
+  WorkerNativeQuestionPayload,
 } from '../types';
 import {
   collapseFollowUpLineages,
@@ -40,6 +42,7 @@ export interface BoardPostView {
   fromCliId: string | null;
   fromPtyId: string | null;
   mentions: string[];
+  receipts?: OrchestrationMessageRecord['receipts'];
   refs: number[];
   subject: string;
   body: string;
@@ -121,10 +124,13 @@ export interface BoardViewModel {
   members: BoardMemberCard[];
   openApprovals: WorkerApprovalPayload[];
   openQuestions: OrchestrationQuestionRecord[];
+  openNativeQuestions: WorkerNativeQuestionPayload[];
   openGates: OrchestrationGateRecord[];
   pendingProposals: OrchestrationDispatchProposal[];
   attentionCount: number;
   durationLabel: string;
+  /** Set when the focused Agent session is a Coordinator with no run of its own yet. */
+  focusedSessionCoordinator: { provider: string; state: SessionCoordinatorState } | null;
 }
 
 export interface BoardGraphNode {
@@ -409,6 +415,59 @@ function findRunForPane(
   return dispatch ? pool.find((r) => r.id === dispatch.runId) ?? null : null;
 }
 
+function pickTargetRun(
+  snapshot: OrchestrationSnapshot,
+  opts: { runId?: string | null; activePtyId?: string | null; sessionFocus?: boolean },
+): OrchestrationRunRecord | null {
+  const sorted = sortRuns(snapshot.runs);
+  if (opts.runId) {
+    const explicit = sorted.find((r) => r.id === opts.runId);
+    if (explicit) return explicit;
+  }
+  const activeRuns = sorted.filter((r) => r.status === 'active');
+
+  // Prefer active runs over historical stopped runs so a live collaboration is never hidden by old history.
+  if (activeRuns.length > 0) {
+    if (opts.activePtyId) {
+      const activeForPane = findRunForPane(snapshot, opts.activePtyId, activeRuns);
+      if (activeForPane) return activeForPane;
+    }
+    if (opts.sessionFocus) {
+      // A focused session Coordinator shows only its own runs, never an unrelated one.
+      return opts.activePtyId ? findRunForPane(snapshot, opts.activePtyId, sorted) : null;
+    }
+    const activeCoordRunId = snapshot.activeCoordinatorRun?.runId;
+    if (activeCoordRunId) {
+      const found = activeRuns.find((r) => r.id === activeCoordRunId);
+      if (found) return found;
+    }
+    return activeRuns[0] ?? null;
+  }
+
+  if (opts.activePtyId) {
+    const historicalForPane = findRunForPane(snapshot, opts.activePtyId, sorted);
+    if (historicalForPane) return historicalForPane;
+  }
+  if (opts.sessionFocus) return null;
+  const activeCoordRunId = snapshot.activeCoordinatorRun?.runId;
+  if (activeCoordRunId) {
+    const found = sorted.find((r) => r.id === activeCoordRunId);
+    if (found) return found;
+  }
+  return sorted[0] ?? null;
+}
+
+export type SessionCoordinatorState = 'working' | 'waiting' | 'idle' | 'offline';
+
+/** How an orchestrating Agent session looks as the Coordinator of its run. */
+export function sessionCoordinatorState(
+  info: Pick<AgentSessionInfo, 'status'> & { pendingQuestions: readonly unknown[] },
+): SessionCoordinatorState {
+  if (info.status === 'running') return info.pendingQuestions.length > 0 ? 'waiting' : 'working';
+  if (info.status === 'starting') return 'working';
+  return info.status === 'idle' ? 'idle' : 'offline';
+}
+
 export function buildBoardViewModel(
   snapshot: OrchestrationSnapshot,
   opts: {
@@ -416,16 +475,21 @@ export function buildBoardViewModel(
     agentStatuses?: AgentStatusLookup;
     activePtyId?: string | null;
     livePaneIds?: ReadonlySet<string>;
+    /** Orchestrating Agent sessions by id; they have no terminal status of their own. */
+    sessionCoordinators?: ReadonlyMap<string, { provider: string; state: SessionCoordinatorState }>;
   } = {},
 ): BoardViewModel {
   const runs = sortRuns(snapshot.runs);
   const activeRuns = runs.filter((r) => r.status === 'active');
   const hasAnyActiveRun = activeRuns.length > 0;
   const activePaneRun = opts.activePtyId ? findRunForPane(snapshot, opts.activePtyId, activeRuns) : null;
-  const eligibleRuns = hasAnyActiveRun ? activeRuns : runs;
-  const paneRun = !hasAnyActiveRun && opts.activePtyId ? findRunForPane(snapshot, opts.activePtyId, runs) : activePaneRun;
-  const run = runs.find((r) => r.id === opts.runId) ?? paneRun ??
-    eligibleRuns.find((r) => r.id === snapshot.activeCoordinatorRun?.runId) ?? eligibleRuns[0] ?? null;
+  const focusedSessionCoordinator =
+    (opts.activePtyId ? opts.sessionCoordinators?.get(opts.activePtyId) : undefined) ?? null;
+  const run = pickTargetRun(snapshot, {
+    runId: opts.runId,
+    activePtyId: opts.activePtyId,
+    sessionFocus: Boolean(focusedSessionCoordinator),
+  });
   const pendingProposalsAll = (snapshot.pendingProposals ?? []).filter(
     (p) => p.status === 'pending',
   );
@@ -449,10 +513,12 @@ export function buildBoardViewModel(
       members: [],
       openApprovals: [],
       openQuestions: [],
+      openNativeQuestions: [],
       openGates: [],
       pendingProposals: pendingProposalsAll,
       attentionCount: pendingProposalsAll.length,
       durationLabel: '0 posts',
+      focusedSessionCoordinator,
     };
   }
 
@@ -469,7 +535,8 @@ export function buildBoardViewModel(
     run.coordinatorPaneId ??
     (run.coordinatorHandle.startsWith('local-') ? run.coordinatorHandle : null);
   const coordAgentStatus = coordPtyId ? opts.agentStatuses?.get(coordPtyId) : undefined;
-  const coordCliId = coordAgentStatus?.agentId ?? null;
+  const coordSession = coordPtyId ? opts.sessionCoordinators?.get(coordPtyId) : undefined;
+  const coordCliId = coordAgentStatus?.agentId ?? coordSession?.provider ?? null;
 
   roleByHandle.set('coordinator', 'coordinator');
   roleByHandle.set(`run:${run.id}`, 'coordinator');
@@ -572,6 +639,7 @@ export function buildBoardViewModel(
       fromCliId: fromMeta?.cliId ?? null,
       fromPtyId: fromMeta?.ptyId ?? null,
       mentions: [...mentionSet],
+      receipts: msg.receipts,
       refs: [...refSet],
       subject: msg.subject?.trim() ?? '',
       body,
@@ -589,7 +657,9 @@ export function buildBoardViewModel(
 
   const coordLatestPost = latestPostByRole.get('coordinator') ?? null;
   const coordPaneAlive =
-    Boolean(coordAgentStatus) || Boolean(coordPtyId && opts.livePaneIds?.has(coordPtyId));
+    Boolean(coordAgentStatus) ||
+    Boolean(coordPtyId && opts.livePaneIds?.has(coordPtyId)) ||
+    Boolean(coordSession && coordSession.state !== 'offline');
   let coordStatus: BoardCoordinatorCard['status'];
   let coordStageLabel: string;
   let coordTone: StatusTone;
@@ -598,13 +668,13 @@ export function buildBoardViewModel(
     coordStageLabel =
       run.status === 'completed' ? '已完成' : run.status === 'failed' ? '失败' : '已结束';
     coordTone = run.status === 'completed' ? 'ok' : run.status === 'failed' ? 'error' : 'neutral';
-  } else if (coordAgentStatus?.state === 'working') {
+  } else if (coordAgentStatus?.state === 'working' || coordSession?.state === 'working') {
     coordStatus = 'working';
     coordStageLabel = '执行中';
     coordTone = 'accent';
-  } else if (coordAgentStatus?.state === 'waiting') {
+  } else if (coordAgentStatus?.state === 'waiting' || coordSession?.state === 'waiting') {
     coordStatus = 'waiting';
-    coordStageLabel = coordAgentStatus.waitKind === 'question' ? '待回答' : '待授权';
+    coordStageLabel = coordAgentStatus && coordAgentStatus.waitKind !== 'question' ? '待授权' : '待回答';
     coordTone = 'warn';
   } else if (coordPaneAlive) {
     coordStatus = 'idle';
@@ -640,6 +710,9 @@ export function buildBoardViewModel(
   const openQuestions = snapshot.questions.filter(
     (q) => q.status === 'pending' && q.runId === run.id,
   );
+  const openNativeQuestions = (snapshot.openNativeQuestions ?? []).filter(
+    (q) => q.status === 'pending' && q.runId === run.id,
+  );
   const openGates = snapshot.gates.filter((g) => g.status === 'pending' && g.runId === run.id);
   const pendingProposals = pendingProposalsAll.filter(
     (p) =>
@@ -656,7 +729,9 @@ export function buildBoardViewModel(
         (dispatch.assigneeHandle.startsWith('local-') ? dispatch.assigneeHandle : null);
       const agentStatus = ptyId ? opts.agentStatuses?.get(ptyId) : undefined;
       const hasOpenApproval = openApprovals.some((a) => a.dispatchId === dispatch.id);
-      const hasOpenQuestion = openQuestions.some((q) => q.dispatchId === dispatch.id);
+      const hasOpenQuestion =
+        openQuestions.some((q) => q.dispatchId === dispatch.id) ||
+        openNativeQuestions.some((q) => q.dispatchId === dispatch.id);
       const stage = deriveClientDispatchStage(
         dispatch,
         agentStatus,
@@ -667,7 +742,7 @@ export function buildBoardViewModel(
       const needsAttention =
         stage === 'waiting_permission' ||
         stage === 'waiting_input' ||
-        stage === 'awaiting_review' ||
+        stage === 'needs_reconciliation' || stage === 'awaiting_review' ||
         stage === 'failed';
       const cliId = dispatch.cliId ?? agentStatus?.agentId ?? null;
       const latestPost = latestPostByRole.get(role.toLowerCase()) ?? null;
@@ -795,6 +870,7 @@ export function buildBoardViewModel(
     pendingProposals.length +
     openApprovals.length +
     openQuestions.length +
+    openNativeQuestions.length +
     openGates.length;
 
   let runIntegrationBadge: { label: string; tone: StatusTone } | null = null;
@@ -858,10 +934,12 @@ export function buildBoardViewModel(
     members,
     openApprovals,
     openQuestions,
+    openNativeQuestions,
     openGates,
     pendingProposals,
     attentionCount,
     durationLabel: formatPostsDurationLabel(posts, run.createdAt),
+    focusedSessionCoordinator: null,
   };
 }
 

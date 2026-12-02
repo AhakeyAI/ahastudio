@@ -1,5 +1,8 @@
 // Pure helpers for the Agent session timeline: patch merging, step grouping, and formatting.
 import type {
+  AgentSessionInfo,
+  OrchestrationDispatchRecord,
+  OrchestrationDispatchStage,
   WorkerTimelineFileChange,
   WorkerTimelineItem,
   WorkerTimelinePatch,
@@ -124,9 +127,22 @@ const PREAMBLE_HEAD_RE = /^\[(?:Worker|ORCHESTRATION)\b[^\]]*\]\s*$/;
 const PREAMBLE_META_RE = /^(?:Workspace|Branch|Full Brief File): |^Read full context file first\.$/;
 // Matched against the exact protocol lines, so a task that merely starts a bullet the same way stays whole.
 const PREAMBLE_TAIL_RE =
-  /^(?:- Need clarification or blocked\? Call MCP tool |- When finished or blocked, call MCP tool |- Sub-tasks permitted: use MCP tools |Use MCP ask_coordinator or report_done\.$|Dispatch Capability: |Use \S+ orchestration worker-done with --capability )/;
+  /^(?:- Need clarification or blocked\? Call MCP tool |- When finished or blocked, call MCP tool |- Board: mention only the member who must act next |- Never write `\[done\]` in posts or summaries; |- Do not run `git commit`; |- Sub-tasks permitted: use MCP tools |Use MCP ask_coordinator or report_done\.$|Dispatch Capability: |Use \S+ orchestration worker-done with --capability )/;
 const SPEC_OPEN_RE = /^=== (?:TASK SPECIFICATION|FOLLOW-UP INSTRUCTIONS) ===$/;
 const SPEC_CLOSE_RE = /^=== END (?:TASK SPECIFICATION|FOLLOW-UP INSTRUCTIONS) ===$/;
+
+// The header line electron/orchestration/coordinator-prompt.ts puts on a session wake-up.
+const SYSTEM_WAKE_HEAD_RE = /^\[AhaStation system wake-up\b[^\]]*\]$/;
+
+/** Splits a system wake-up prompt into the messages it carries and the header meant for the agent. */
+export function splitSystemWake(prompt: string): { body: string; header: string | null } {
+  const text = prompt.replace(/\r\n?/g, '\n');
+  const newline = text.indexOf('\n');
+  const head = newline < 0 ? text : text.slice(0, newline);
+  const body = newline < 0 ? '' : text.slice(newline + 1).trim();
+  if (!SYSTEM_WAKE_HEAD_RE.test(head.trim()) || !body) return { body: text.trim(), header: null };
+  return { body, header: head.trim() };
+}
 
 /**
  * Separates a dispatch prompt into the task itself and the orchestration wrapper built by
@@ -205,6 +221,18 @@ export function formatTokenCount(count: number): string {
 }
 
 /** Sums per-turn token usage across the session. */
+/**
+ * Whether the current Codex thread holds a turn: turns before the last `/clear` belong to a thread
+ * that is no longer used, and a turn that never reached Codex (failed with no turn id) does not count.
+ */
+export function currentThreadHasTurns(turns: readonly WorkerTimelineTurn[]): boolean {
+  let start = 0;
+  turns.forEach((turn, index) => {
+    if (turn.freshContext) start = index;
+  });
+  return turns.slice(start).some((turn) => turn.turnId !== null || turn.status !== 'failed');
+}
+
 export function totalTokenUsage(snapshot: WorkerTimelineSnapshot | null): { input: number; output: number; total: number } | null {
   if (!snapshot) return null;
   let input = 0;
@@ -277,4 +305,69 @@ export function splitDiffByFile(diff: string): Array<{ path: string; diff: strin
 /** Whether the scroll position counts as "at the bottom" for stick-to-bottom behavior. */
 export function isNearBottom(el: { scrollTop: number; scrollHeight: number; clientHeight: number }, threshold = 48): boolean {
   return el.scrollHeight - el.scrollTop - el.clientHeight <= threshold;
+}
+
+export const SESSION_DISPATCH_STAGE_LABELS: Record<OrchestrationDispatchStage, string> = {
+  starting: '启动中',
+  working: '工作中',
+  waiting_permission: '等待授权',
+  waiting_input: '等待输入',
+  needs_reconciliation: '接单结果需核对',
+  awaiting_review: '待确认',
+  done: '已完成',
+  failed: '失败',
+  released: '已释放',
+  stopped: '已停止',
+};
+
+export const STANDALONE_SESSION_STATUS_LABELS: Record<AgentSessionInfo['status'], string> = {
+  starting: '启动中',
+  idle: '就绪',
+  running: '工作中',
+  suspended: '待恢复',
+  closed: '已结束',
+  failed: '失败',
+};
+
+/** Derives the header stage pill tone and Chinese label, surfacing dormant & resident Worker standby states. */
+export function deriveSessionStageBadge(opts: {
+  direct: boolean;
+  infoStatus?: AgentSessionInfo['status'];
+  dispatch?: Pick<OrchestrationDispatchRecord, 'stage' | 'headlessLive' | 'residentAfterIntegration'> | null;
+  hasOpenApproval: boolean;
+  hasOpenQuestion: boolean;
+  hasTimeline: boolean;
+  alive: boolean;
+}): { stageTone?: OrchestrationDispatchStage | 'dormant'; stageLabel: string } {
+  if (opts.direct) {
+    return {
+      stageTone: undefined,
+      stageLabel: opts.infoStatus ? STANDALONE_SESSION_STATUS_LABELS[opts.infoStatus] : '已结束',
+    };
+  }
+  const isDormant = Boolean(opts.dispatch?.headlessLive?.dormant);
+  const stage = opts.hasOpenApproval
+    ? 'waiting_permission'
+    : opts.hasOpenQuestion
+      ? 'waiting_input'
+      : opts.dispatch?.stage;
+  if (isDormant && (!stage || stage === 'done')) {
+    return {
+      stageTone: 'dormant',
+      stageLabel: opts.dispatch?.residentAfterIntegration ? '常驻休眠' : '休眠中',
+    };
+  }
+  if (stage === 'done' && opts.dispatch?.residentAfterIntegration) {
+    return { stageTone: 'done', stageLabel: '常驻待命' };
+  }
+  return {
+    stageTone: stage,
+    stageLabel: stage
+      ? SESSION_DISPATCH_STAGE_LABELS[stage] ?? stage
+      : opts.hasTimeline
+        ? opts.alive
+          ? '运行中'
+          : '已结束'
+        : '',
+  };
 }

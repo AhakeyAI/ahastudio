@@ -11,6 +11,12 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 
 let settingsWindow: BrowserWindow | null = null;
+export const getSettingsWindow = () => (
+  settingsWindow && !settingsWindow.isDestroyed() && !settingsWindow.webContents.isDestroyed()
+    ? settingsWindow
+    : null
+);
+export const settingsWindowSenderId = () => getSettingsWindow()?.webContents.id ?? null;
 
 export function getSettingsWindowSenderId(): number | null {
   return settingsWindow && !settingsWindow.isDestroyed() ? settingsWindow.webContents.id : null;

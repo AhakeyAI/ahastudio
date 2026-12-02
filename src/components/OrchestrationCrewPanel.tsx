@@ -17,7 +17,12 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import type { OrchestrationAgentRosterEntry, OrchestrationDispatchProposal } from '../types';
+import type {
+  AgentSessionPolicy,
+  OrchestrationAgentRosterEntry,
+  OrchestrationDispatchProposal,
+} from '../types';
+import { POLICY_LABELS } from '../lib/agent-session-client';
 import { ptyIdForLeaf } from '../lib/agent-status-view';
 import { agentStatusClient } from '../lib/agent-status-client';
 import { orchestrationClient } from '../lib/orchestration-client';
@@ -30,29 +35,57 @@ import {
 import { isMacSearchPlatform } from '../lib/terminal-search-options';
 import { dispatchFocusOrchestrationTarget } from '../lib/terminal-links/orchestration-terminal-links';
 import { headlessDispatchForTarget } from '../lib/orchestration-view';
+import {
+  headlessWorkerControls,
+  proposalControlOverrides,
+  proposalControlsDefault,
+  type ProposalWorkerControlsDraft,
+} from '../lib/session-capabilities';
+import { CompactSelect } from './CompactSelect';
+import { ProposalWorkerControls } from './ProposalWorkerControls';
 import { TerminalProfileIcon } from './TerminalProfileIcon';
+import { WorkerNativeQuestionCard } from './WorkerNativeQuestionCard';
 import './orchestration-crew-panel.css';
 
 export interface OrchestrationCrewPanelProps {
-  leafId: string;
+  leafId?: string;
+  /** Direct desktop sessions identify themselves by sessionId instead of a PTY leafId. */
+  consumerId?: string;
   cwd?: string;
   agentStatuses: AgentStatusLookup;
   isAgentPane?: boolean;
+  /** Overrides snapshot.orchestrationModePanes for direct desktop sessions. */
+  orchestrationMode?: boolean;
+  orchestrationToggleDisabled?: boolean;
+  orchestrationToggleBusy?: boolean;
+  orchestrationToggleTitle?: string;
+  onToggleOrchestrationMode?: () => void | Promise<void>;
+  /** Injects text (e.g. @mentions) into the active composer instead of a PTY. */
+  onInsertText?: (text: string) => void | Promise<void>;
   searchOpen?: boolean;
   onNotify?: (message: string) => void;
 }
 
-interface ProposalDraft {
+interface ProposalDraft extends ProposalWorkerControlsDraft {
   agent: string;
   worktree: boolean;
   reason: string;
 }
 
+import { RunAttention } from './RunAttention';
+
 export function OrchestrationCrewPanel({
   leafId,
+  consumerId,
   cwd,
   agentStatuses,
   isAgentPane = false,
+  orchestrationMode,
+  orchestrationToggleDisabled = false,
+  orchestrationToggleBusy = false,
+  orchestrationToggleTitle,
+  onToggleOrchestrationMode,
+  onInsertText,
   searchOpen = false,
   onNotify,
 }: OrchestrationCrewPanelProps) {
@@ -64,10 +97,13 @@ export function OrchestrationCrewPanel({
     agentStatusClient.subscribe,
     agentStatusClient.getSnapshot,
   );
-  const ptyId = ptyIdForLeaf(leafId);
+  const ptyId = consumerId ?? ptyIdForLeaf(leafId ?? '');
   const crew = useMemo(
-    () => buildCrewViewForPane(snapshot, ptyId, agentStatuses, { isAgentPane }),
-    [snapshot, ptyId, agentStatuses, agentStatusRevision, isAgentPane],
+    () => buildCrewViewForPane(snapshot, ptyId, agentStatuses, {
+      isAgentPane,
+      ...(orchestrationMode !== undefined ? { orchestrationMode } : {}),
+    }),
+    [snapshot, ptyId, agentStatuses, agentStatusRevision, isAgentPane, orchestrationMode],
   );
 
   const rootRef = useRef<HTMLDivElement | null>(null);
@@ -136,6 +172,7 @@ export function OrchestrationCrewPanel({
     if (!expanded) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
+        if (document.querySelector('[data-compact-select-menu]')) return;
         event.preventDefault();
         event.stopPropagation();
         setExpanded(false);
@@ -143,6 +180,7 @@ export function OrchestrationCrewPanel({
     };
     const onPointerDown = (event: MouseEvent) => {
       const target = event.target as Node | null;
+      if (target instanceof Element && target.closest('[data-compact-select-menu]')) return;
       if (target && rootRef.current && !rootRef.current.contains(target)) {
         setExpanded(false);
       }
@@ -158,12 +196,16 @@ export function OrchestrationCrewPanel({
   const insertTextIntoCurrentTerminal = useCallback(
     async (text: string) => {
       if (!text) return;
+      if (onInsertText) {
+        await onInsertText(text);
+        return;
+      }
       const res = await window.vibeMeet.shellPty.input(ptyId, text);
       if (!res.ok) {
         onNotify?.(res.error ?? '无法写入当前终端');
       }
     },
-    [ptyId, onNotify],
+    [ptyId, onInsertText, onNotify],
   );
 
   const focusMemberPane = useCallback(
@@ -197,6 +239,10 @@ export function OrchestrationCrewPanel({
   );
 
   const handleToggleOrchestrationMode = async () => {
+    if (onToggleOrchestrationMode) {
+      await onToggleOrchestrationMode();
+      return;
+    }
     const api = window.vibeMeet.orchestration?.setPaneMode;
     if (!api) {
       onNotify?.('编排模式接口不可用');
@@ -219,6 +265,7 @@ export function OrchestrationCrewPanel({
     proposalDrafts[proposal.id] ?? {
       agent: proposal.resolvedAgent || proposal.requestedAgent || 'auto',
       worktree: proposal.worktree,
+      ...proposalControlsDefault(proposal),
       reason: '',
     };
 
@@ -254,6 +301,7 @@ export function OrchestrationCrewPanel({
         id: proposal.id,
         agent: draft.agent,
         worktree: draft.worktree,
+        ...proposalControlOverrides(proposal, draft.agent, draft, snapshot.dispatches),
       });
       if (!res.ok) {
         onNotify?.(res.error);
@@ -321,7 +369,11 @@ export function OrchestrationCrewPanel({
       } else {
         setQuickInput('');
         const target = res.role ? `@${res.role}` : res.agent ?? parsed.agent;
-        onNotify?.(res.message ?? `已派发给 ${target}`);
+        const d = res.dispatch;
+        const receipt = d?.startObservation === 'observed' ? '已启动'
+          : d?.startObservation === 'permission' ? (d.promptSentAt ? '已发送，等待授权' : '等待授权，尚未发送')
+          : d?.startObservation === 'queued' ? '已发送，等待执行' : '已发送，启动待确认';
+        onNotify?.(res.message ?? `${target} · ${receipt}${d?.worktreePath ? ' · ' + d.worktreePath : ''}`);
       }
     } finally {
       setQuickBusy(false);
@@ -450,6 +502,23 @@ export function OrchestrationCrewPanel({
     }
   };
 
+  const handleWorkerControls = async (
+    entry: CrewMemberEntry,
+    patch: { policy?: AgentSessionPolicy; network?: boolean },
+  ) => {
+    const api = window.vibeMeet.orchestration?.workerUpdateControls;
+    if (!entry.dispatch || !api) return;
+    const dId = entry.dispatch.id;
+    setBusyId(`ctl:${dId}`);
+    try {
+      const res = await api({ dispatchId: dId, ...patch });
+      if (!res.ok) onNotify?.(res.error);
+      else onNotify?.(`已更新 ${entry.label} 的权限，下一条消息起生效`);
+    } finally {
+      setBusyId(null);
+    }
+  };
+
   const handleRelease = async (entry: CrewMemberEntry, force = false) => {
     const api = window.vibeMeet.orchestration?.workerRelease;
     if (!entry.dispatch || !api) return;
@@ -509,6 +578,7 @@ export function OrchestrationCrewPanel({
     crew.pendingProposals.length > 0 ||
     crew.openApprovals.length > 0 ||
     crew.openQuestions.length > 0 ||
+    crew.openNativeQuestions.length > 0 ||
     crew.openGates.length > 0 ||
     Boolean(crew.managedBy) ||
     crew.managing.length > 0 ||
@@ -528,8 +598,8 @@ export function OrchestrationCrewPanel({
           className={`aha-crew-mode-btn ${crew.isOrchestrationMode ? 'is-active' : ''}`}
           aria-pressed={crew.isOrchestrationMode}
           aria-label={crew.isOrchestrationMode ? '关闭编排模式' : '开启编排模式'}
-          title={`切换编排模式 (${modeShortcutLabel})`}
-          disabled={busyId === 'pane-mode'}
+          title={orchestrationToggleTitle ?? `切换编排模式 (${modeShortcutLabel})`}
+          disabled={busyId === 'pane-mode' || orchestrationToggleBusy || orchestrationToggleDisabled}
           onMouseDown={(e) => {
             e.preventDefault();
             e.stopPropagation();
@@ -540,8 +610,9 @@ export function OrchestrationCrewPanel({
             className={`aha-crew-dot tone-${crew.isOrchestrationMode ? 'accent' : crew.pillTone}`}
             aria-hidden="true"
           />
-          <span>{crew.isOrchestrationMode && !showRightSummary ? '编排中' : '编排'}</span>
+          <span>{orchestrationToggleBusy ? '切换中…' : crew.isOrchestrationMode && !showRightSummary ? '编排中' : '编排'}</span>
         </button>
+        {crew.isOrchestrationMode && <RunAttention snapshot={snapshot} runId={snapshot.currentRunByConsumer[ptyId]} />}
         <span className="aha-crew-pill-divider" aria-hidden="true" />
         <button
           type="button"
@@ -608,23 +679,20 @@ export function OrchestrationCrewPanel({
                       {proposal.planSummary?.trim() || proposal.task}
                     </p>
                     <div className="aha-crew-proposal-controls">
-                      <select
+                      <CompactSelect
                         className="aha-crew-select"
-                        aria-label={`选择 @${roleLabel} 的 Coding Agent`}
+                        ariaLabel={`选择 @${roleLabel} 的 Coding Agent`}
                         value={draft.agent}
                         disabled={busyId === proposal.id}
-                        onChange={(e) => updateProposalDraft(proposal, { agent: e.target.value })}
-                      >
-                        {!hasSelectedInRoster && (
-                          <option value={draft.agent}>{draft.agent}</option>
-                        )}
-                        {availableAgents.map((agent) => (
-                          <option key={agent.cliId} value={agent.cliId}>
-                            {agent.label}
-                            {agent.idlePanes.length > 0 ? ' (空闲窗格)' : ''}
-                          </option>
-                        ))}
-                      </select>
+                        options={[
+                          ...(!hasSelectedInRoster ? [{ value: draft.agent, label: draft.agent }] : []),
+                          ...availableAgents.map((agent) => ({
+                            value: agent.cliId,
+                            label: `${agent.label}${agent.idlePanes.length > 0 ? ' (空闲窗格)' : ''}`,
+                          })),
+                        ]}
+                        onChange={(nextAgent) => updateProposalDraft(proposal, { agent: nextAgent })}
+                      />
                       <label className="aha-crew-wt-check" title="在独立 Git worktree 中执行">
                         <input
                           type="checkbox"
@@ -636,6 +704,15 @@ export function OrchestrationCrewPanel({
                         />
                         <span>worktree</span>
                       </label>
+                      <ProposalWorkerControls
+                        variant="crew"
+                        proposal={proposal}
+                        agent={draft.agent}
+                        draft={draft}
+                        dispatches={snapshot.dispatches}
+                        disabled={busyId === proposal.id}
+                        onChange={(patch) => updateProposalDraft(proposal, patch)}
+                      />
                     </div>
                     <div className="aha-crew-inline-actions">
                       <input
@@ -716,11 +793,35 @@ export function OrchestrationCrewPanel({
             </section>
           )}
 
-          {crew.openQuestions.length > 0 && (
+          {(crew.openQuestions.length > 0 || crew.openNativeQuestions.length > 0) && (
             <section className="aha-crew-section is-alert">
               <header className="aha-crew-section-header">
-                <span>Worker 提问 ({crew.openQuestions.length})</span>
+                <span>Worker 提问 ({crew.openQuestions.length + crew.openNativeQuestions.length})</span>
               </header>
+              {crew.openNativeQuestions.map((nq) => {
+                const member = crew.managing.find((m) => m.dispatch?.id === nq.dispatchId);
+                const dispatch = snapshot.dispatches.find((d) => d.id === nq.dispatchId);
+                return (
+                  <WorkerNativeQuestionCard
+                    key={nq.requestId}
+                    entry={nq}
+                    workerLabel={member?.label ?? nq.workerHandle}
+                    variant="crew"
+                    onFocusWorker={() =>
+                      dispatchFocusOrchestrationTarget({
+                        kind: 'dispatch',
+                        label: member?.label ?? nq.workerHandle,
+                        ptyId: nq.workerHandle,
+                        dispatchId: nq.dispatchId,
+                        taskId: nq.taskId,
+                        cwd: member?.worktreePath ?? dispatch?.worktreePath ?? null,
+                        cliId: nq.provider,
+                      })
+                    }
+                    onNotify={onNotify}
+                  />
+                );
+              })}
               {crew.openQuestions.map((q) => (
                 <div key={q.messageId} className="aha-crew-alert-card">
                   <p className="aha-crew-question-text">{q.question}</p>
@@ -941,6 +1042,51 @@ export function OrchestrationCrewPanel({
                         )}
                       </div>
                     </div>
+                    {entry.workerControls && (() => {
+                      const controls = entry.workerControls;
+                      const caps = headlessWorkerControls(entry.cliId);
+                      const editable = Boolean(caps && controls.changeable &&
+                        window.vibeMeet.orchestration?.workerUpdateControls);
+                      const busy = busyId === `ctl:${dId}`;
+                      return (
+                        <div className="aha-crew-worker-controls">
+                          {editable && caps!.policies.includes(controls.policy) ? (
+                            <CompactSelect
+                              className="aha-crew-select"
+                              ariaLabel={`${entry.label} 的权限`}
+                              title="权限：下一条消息起生效"
+                              value={controls.policy}
+                              disabled={busy}
+                              options={caps!.policies.map((value) => ({ value, label: POLICY_LABELS[value] }))}
+                              onChange={(nextPolicy) =>
+                                void handleWorkerControls(entry, { policy: nextPolicy as AgentSessionPolicy })
+                              }
+                            />
+                          ) : (
+                            <span
+                              className="aha-crew-badge"
+                              title={controls.locked ? '审查任务锁定只读' : undefined}
+                            >
+                              {POLICY_LABELS[controls.policy]}
+                            </span>
+                          )}
+                          {editable && caps!.network ? (
+                            <label className="aha-crew-wt-check" title="命令能否联网：下一条消息起生效">
+                              <input
+                                type="checkbox"
+                                checked={controls.network}
+                                disabled={busy}
+                                onChange={(e) => void handleWorkerControls(entry, { network: e.target.checked })}
+                              />
+                              <span>联网</span>
+                            </label>
+                          ) : controls.network ? (
+                            <span className="aha-crew-badge">联网</span>
+                          ) : null}
+                          {controls.allowSubWorkers && <span className="aha-crew-badge">可派子 Worker</span>}
+                        </div>
+                      );
+                    })()}
                     {forceReleaseReason && (
                       <div className="aha-crew-force-confirm" role="alert">
                         <span>{forceReleaseReason}</span>

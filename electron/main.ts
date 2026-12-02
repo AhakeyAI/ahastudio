@@ -1,4 +1,5 @@
-import { app, BrowserWindow, dialog, nativeTheme, protocol, screen, session } from 'electron';
+import { app, BrowserWindow, dialog, nativeTheme, protocol, screen, session, shell } from 'electron';
+import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { extname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -15,6 +16,7 @@ import {
   type AgentMcpCliId,
 } from './agent/agent-mcp-installer.js';
 import { AgentStatusStore } from './agent/agent-status-store.js';
+import { coordinatorInstructions } from './orchestration/coordinator-prompt.js';
 import { registerAgentIpc } from './ipc/agent.js';
 import { registerAgentHooksIpc } from './ipc/agent-hooks.js';
 import { registerAgentMcpIpc } from './ipc/agent-mcp.js';
@@ -372,7 +374,19 @@ app.whenReady().then(async () => {
 
   const hookInstaller = new AgentHookInstaller();
   const mcpCliIdSet = new Set<string>(AGENT_MCP_CLI_IDS);
-  const { enabledCodexPilot, launchCodexPilot } = await import('./orchestration/codex-app-server-pilot.js');
+  const { coordinatorApprovedMcpTools, enabledCodexPilot, launchCodexPilot, workerApprovedMcpTools } =
+    await import('./orchestration/codex-app-server-pilot.js');
+  const { DriverRegistry, nativeDriverEntries, launchHeadlessWorkerDriver, headlessWorkerCommand } =
+    await import('./agent-drivers/driver-registry.js');
+  const { resolveAgentCommand } = await import('./agent-drivers/agent-process.js');
+  const { resolveBinaryFromPath } = await import('./bin-resolve.js');
+  // The Aha MCP server over stdio for one caller's credentials, the way the Codex pilot starts it.
+  const ahaMcpServer = (env: Record<string, string>) => {
+    const serverPath = resolveActiveMcpServerPath();
+    const node = resolveBinaryFromPath('node');
+    if (!serverPath || !node) throw new Error('Aha MCP Server is unavailable');
+    return { command: node, args: [serverPath], env };
+  };
   const orchestrationStore = OrchestrationStore.forUserDataDir(() => app.getPath('userData'));
   const orchestrationService = new OrchestrationService({
     store: orchestrationStore,
@@ -427,10 +441,26 @@ app.whenReady().then(async () => {
         normalizeOrchestrationSettings(getSettings().orchestration).codexAppServerPilot ?? false,
         process.env.AHA_CODEX_APP_SERVER_PILOT,
       ),
-      launch: (workerId, cwd, events) => {
+      launch: (workerId, cwd, events, options) => {
         const mcpServerPath = resolveActiveMcpServerPath();
         if (!agentHookServer || !mcpServerPath) throw new Error('Aha MCP Server is unavailable');
-        return launchCodexPilot({ cwd, events, mcpServerPath, mcpEnv: agentHookServer.envForWorker(workerId) });
+        return launchCodexPilot({
+          cwd, events,
+          mcp: {
+            serverPath: mcpServerPath, env: agentHookServer.envForWorker(workerId),
+            approvedTools: workerApprovedMcpTools(options),
+          },
+        });
+      },
+    },
+    headlessWorkers: {
+      available: (cliId) => resolveAgentCommand(headlessWorkerCommand(cliId)) !== null,
+      launch: (cliId, workerId, cwd, events, { policy, allowSubWorkers, resumeSessionId }) => {
+        if (!agentHookServer) throw new Error('Aha MCP Server is unavailable');
+        return launchHeadlessWorkerDriver(cliId, cwd, events, {
+          policy, allowSubWorkers, mcp: ahaMcpServer(agentHookServer.envForWorker(workerId)),
+          ...(resumeSessionId ? { resumeSessionId } : {}),
+        });
       },
     },
     closeWorkerPty: (ptyId) => shellPtyCtrl.closePty(ptyId),
@@ -447,6 +477,8 @@ app.whenReady().then(async () => {
     getPeerMessagingMode: () =>
       normalizeOrchestrationSettings(getSettings().orchestration).peerMessagingMode,
     stallWatchdogIntervalMs: 10_000,
+    headlessWorkerDormancyMs: 5 * 60_000,
+    headlessWorkerDormancySweepMs: 30_000,
     stallThresholdMs: 25_000,
     isMcpEnabledForCli: (cliId) => {
       if (!mcpCliIdSet.has(cliId)) return false;
@@ -535,31 +567,10 @@ app.whenReady().then(async () => {
     if (mcpCtx.role === 'worker' && !mcpCtx.canDelegate) {
       return null;
     }
-    const availableAgents = mcpCtx.roster.filter((entry) => entry.available);
-    const agentListText =
-      availableAgents.length > 0
-        ? availableAgents
-            .map((a) => {
-              const idleNote = a.idlePanes.length > 0 ? ` (${a.idlePanes.length} idle)` : '';
-              return `${a.cliId}${idleNote}: ${a.specialty}`;
-            })
-            .join('; ')
-        : '(no available coding agents detected)';
-    const lines = [
-      '[AhaStation Orchestration Mode Active — Coordinator]',
-      'Prefer AhaStation MCP tools (`delegate_task`, `post_message`, `read_board`, `board_wait`, `team_status`, `manage_worker`) over built-in subagents so tasks run in visible AhaStation Coding Agent terminals with optional isolated Git worktrees.',
-      `Available Coding Agents: ${agentListText}.`,
-      'Pick the Coding Agent best suited to each subtask (prefer a heterogeneous CLI for independent review/tests).',
-      ...(mcpCtx.confirmMode === 'chat-and-guard'
-        ? [
-            'Confirmation rule (2-step): before spawning new workers on a request, first call `delegate_task` with `confirmed=false` to register the dispatch plan without spawning, then give ONE short natural sentence confirming role, Coding Agent, task, and whether to use an isolated worktree; after the user replies to confirm, call `delegate_task` with `confirmed=true` (parallel batch calls in that confirmed turn all pass without re-confirming).',
-          ]
-        : []),
-    ];
     const hookStdout = formatAdditionalContextHookStdout(
       req.provider,
       req.eventName,
-      lines.join('\n'),
+      coordinatorInstructions(mcpCtx),
     );
     return hookStdout ? { hookStdout } : null;
   });
@@ -601,14 +612,98 @@ app.whenReady().then(async () => {
   registerRemoteTerminalIpc(collaboration, () => ipcCtx.liveWindow()?.webContents.id ?? null,
     id => orchestrationService.store.getDispatchContext(id));
   const orchestrationIpc = registerOrchestrationIpc(ipcCtx);
+  const { AgentSessionManager } = await import('./orchestration/agent-session-manager.js');
+  const { registerAgentSessionsIpc } = await import('./ipc/agent-sessions.js');
+  const { driverCapabilities } = await import('./agent-drivers/driver-capabilities.js');
+  // Codex keeps its own app-server pilot (catalog, history, orchestration); the rest are ACP or Pi.
+  const driverRegistry = new DriverRegistry([
+    {
+      id: 'codex', label: 'Codex', command: 'codex', capabilities: driverCapabilities('codex'),
+      launch: (sessionId, cwd, events, { orchestration, policy }) => {
+        if (!orchestration) return launchCodexPilot({ cwd, events });
+        const mcpServerPath = resolveActiveMcpServerPath();
+        if (!agentHookServer || !mcpServerPath) throw new Error('Aha MCP Server is unavailable');
+        return launchCodexPilot({
+          cwd, events,
+          mcp: {
+            serverPath: mcpServerPath, env: agentHookServer.envForSession(sessionId),
+            requiredTool: 'delegate_task', approvedTools: coordinatorApprovedMcpTools(policy),
+          },
+        });
+      },
+    },
+    ...nativeDriverEntries({
+      coordinatorMcp: (sessionId) => {
+        if (!agentHookServer) throw new Error('Aha MCP Server is unavailable');
+        return ahaMcpServer(agentHookServer.envForSession(sessionId));
+      },
+    }),
+  ]);
+  const agentSessions = new AgentSessionManager({
+    launch: (sessionId, cwd, events, options) => driverRegistry.launch(sessionId, cwd, events, options),
+    coordinatorInstructions: (sessionId, { policy }) =>
+      coordinatorInstructions({
+        ...orchestrationService.getMcpContextForPane(sessionId),
+        session: { policy },
+      }),
+    onCoordinatorEnded: (sessionId) => orchestrationService.endSessionCoordinator(sessionId),
+    onUserTurn: (sessionId) => orchestrationService.recordUserPromptTurn(sessionId, 'session'),
+    onCoordinatorIdle: (sessionId) => orchestrationService.sessionCoordinatorIdle(sessionId),
+    storageFile: () => join(app.getPath('userData'), 'agent-sessions.json'),
+  });
+  orchestrationService.setSessionCoordinators({
+    get: (id) => agentSessions.coordinatorState(id),
+    wake: (id, prompt) => agentSessions.wake(id, prompt),
+    requestApproval: (id, request, signal) => agentSessions.requestCoordinatorApproval(id, request, signal),
+  });
+  const { CodexCatalog } = await import('./orchestration/codex-catalog.js');
+  const noSessionEvents = {
+    onTurnStarted: () => {}, onTurnCompleted: () => {}, onExit: () => {},
+    onRequest: async () => ({ decision: 'decline' as const }),
+  };
+  // A separate app-server without a conversation, so catalogs never touch a session's thread.
+  const codexCatalog = new CodexCatalog(() => launchCodexPilot({ cwd: app.getPath('home'), events: noSessionEvents }));
+  const agentSessionsIpc = registerAgentSessionsIpc(ipcCtx, agentSessions, {
+    catalog: codexCatalog,
+    drivers: driverRegistry,
+    runtimeCwd: () => {
+      const state = getDefaultWorkspaceStateStore(() => app.getPath('userData')).read();
+      const windows = Array.isArray(state?.windows) ? state.windows : [];
+      const active = windows.find((value) => value && typeof value === 'object' && value.id === state?.activeWindowId);
+      return typeof active?.cwd === 'string' && existsSync(active.cwd) ? active.cwd : app.getPath('home');
+    },
+    inspectRuntime: async (cwd, probe) => {
+      const { inspectCodexRuntime } = await import('./orchestration/codex-runtime-diagnostics.js');
+      return inspectCodexRuntime(cwd, probe, () => launchCodexPilot({ cwd, events: noSessionEvents, diagnostics: true }));
+    },
+    revealRuntimeConfig: () => {
+      const file = join(process.env.CODEX_HOME || join(app.getPath('home'), '.codex'), 'config.toml');
+      shell.showItemInFolder(file);
+    },
+    attachmentsDir: () => join(app.getPath('userData'), 'agent-session-attachments'),
+    terminal: {
+      // Main opens the pane with the resume arguments it built, so the renderer never supplies argv.
+      open: ({ cliId, args, cwd }) => shellPtyCtrl.createPty({
+        terminalId: `handoff-${randomUUID().replace(/-/g, '').slice(0, 12)}`, cliId, cwd, extraArgs: args,
+        appearance: nativeTheme.shouldUseDarkColors ? 'dark' : 'light',
+      }),
+      isAlive: shellPtyCtrl.isPtyAlive,
+    },
+  });
   const offPtyExit = shellPtyCtrl.onPtyExit((ptyId) => {
     orchestrationService.markPtyExited(ptyId);
   });
-  stopCodexWorkersOnQuit = () => orchestrationService.hasCodexWorkers()
-    ? orchestrationService.stopCodexWorkers().then(() => orchestrationService.waitForPendingWrites())
-    : null;
+  stopCodexWorkersOnQuit = () => {
+    // Always disposed so the final state is saved; sessions resume on the next launch.
+    const sessions = agentSessions.dispose();
+    const workers = orchestrationService.hasCodexWorkers()
+      ? orchestrationService.stopCodexWorkers().then(() => orchestrationService.waitForPendingWrites())
+      : null;
+    return Promise.all([sessions, workers, codexCatalog.dispose()]).then(() => undefined);
+  };
   disposeOrchestration = () => {
     offPtyExit();
+    agentSessionsIpc.dispose();
     orchestrationIpc.dispose();
     orchestrationService.dispose();
   };

@@ -1,7 +1,14 @@
-import { CODEX_WORKER_ID } from './codex-app-server-pilot.js';
+import { AGENT_SESSION_ID } from './agent-session-manager.js';
+import { HEADLESS_SUB_WORKER_ACTIONS, HEADLESS_WORKER_ID } from './headless-workers.js';
 import { z } from 'zod';
 import { OrchestrationService } from './orchestration-service.js';
 import { parseRemoteAgent } from './dispatch-location-types.js';
+import {
+  IDEMPOTENT_ORCHESTRATION_ACTIONS,
+  isIdempotentOrchestrationRequest,
+  RequestReceipts,
+  parseRequestId,
+} from './request-idempotency.js';
 import { taskContextFields } from './task-context-schema.js';
 import {
   ORCHESTRATION_BOARD_POST_KINDS,
@@ -54,6 +61,7 @@ const taskCreateSchema = z.object({
   taskTitle: z.string().trim().min(1).optional(),
   displayName: z.string().trim().min(1).optional(),
   deps: z.array(z.string().trim().min(1)).optional(),
+  codeDeps: z.array(z.string().trim().min(1)).max(100).optional(),
   priority: priorityEnum.optional(),
   worktreePath: z.string().trim().min(1).optional(),
 });
@@ -153,6 +161,7 @@ const workerStartSchema = z.object({
   taskTitle: z.string().trim().min(1).optional(),
   displayName: z.string().trim().min(1).optional(),
   deps: z.array(z.string().trim().min(1)).optional(),
+  codeDeps: z.array(z.string().trim().min(1)).max(100).optional(),
   priority: priorityEnum.optional(),
   retryOfDispatchId: z.string().trim().min(1).optional(),
   reviewOf: z.string().trim().min(1).max(128).optional(),
@@ -169,6 +178,9 @@ const workerStartSchema = z.object({
   effort: z.string().trim().min(1).optional(),
   terminal: z.string().trim().min(1).optional(),
   readOnly: z.boolean().optional(),
+  policy: z.enum(['read-only', 'workspace-write', 'full-auto']).optional(),
+  network: z.boolean().optional(),
+  allowSubWorkers: z.boolean().optional(),
   worktree: z.union([z.string().trim(), z.boolean()]).optional(),
   noWorktree: z.boolean().optional(),
   branch: z.string().trim().min(1).optional(),
@@ -329,6 +341,15 @@ const workerIntegrateSchema = z.object({
   releaseAfter: z.boolean().optional(),
   deleteBranch: z.boolean().optional(),
   force: z.boolean().optional(),
+  keepResident: z.boolean().optional(),
+});
+
+const factsSchema = z.object({
+  runId: z.string().trim().min(1).optional(),
+  dispatchId: z.string().trim().min(1).optional(),
+  workerId: z.string().trim().min(1).optional(),
+  afterSeq: z.number().int().nonnegative().optional(),
+  limit: z.number().int().positive().max(1_000).optional(),
 });
 
 const runDiffSchema = z.object({
@@ -358,10 +379,16 @@ const delegateTaskSchema = z.object({
   ...taskContextFields,
   agent: z.string().trim().min(1).optional(),
   taskKind: taskKindEnum.optional(),
+  deps: z.array(z.string().trim().min(1)).max(100).optional(),
+  codeDeps: z.array(z.string().trim().min(1)).max(100).optional(),
+  baseBranch: z.string().trim().min(1).optional(),
   worktree: z.boolean().optional(),
   model: z.string().trim().min(1).optional(),
   effort: z.string().trim().min(1).optional(),
   terminal: z.string().trim().min(1).optional(),
+  policy: z.enum(['read-only', 'workspace-write', 'full-auto']).optional(),
+  network: z.boolean().optional(),
+  allowSubWorkers: z.boolean().optional(),
   confirmed: z.boolean().optional(),
   proposalId: z.string().trim().min(1).max(128).optional(),
   planSummary: z.string().trim().max(1_000).optional(),
@@ -393,6 +420,10 @@ const proposalApproveSchema = z.object({
   worktree: z.boolean().optional(),
   model: z.union([z.string().trim().min(1), z.null()]).optional(),
   effort: z.union([z.string().trim().min(1), z.null()]).optional(),
+  policy: z.union([z.enum(['read-only', 'workspace-write', 'full-auto']), z.null()]).optional(),
+  network: z.union([z.boolean(), z.null()]).optional(),
+  allowSubWorkers: z.boolean().optional(),
+  authorizeReviews: z.boolean().optional(),
 });
 
 const proposalRejectSchema = z.object({
@@ -406,6 +437,8 @@ const paneModeSetSchema = z.object({
 });
 
 const roleMessageSchema = z.object({
+  questionId: z.string().trim().nullish(),
+  question_id: z.string().trim().nullish(),
   from: z.string().trim().min(1).optional(),
   role: z.string().trim().min(1),
   message: z.string().trim().min(1),
@@ -415,13 +448,18 @@ const roleMessageSchema = z.object({
 const roleManageSchema = z.object({
   from: z.string().trim().min(1).optional(),
   role: z.string().trim().min(1),
-  action: z.enum(['read', 'approve', 'deny', 'release', 'stop']),
+  action: z.enum(['read', 'approve', 'deny', 'release', 'stop', 'handoff']),
   reason: z.string().max(4_000).optional(),
+  agent: z.string().trim().min(1).max(64).optional(),
   force: z.boolean().optional(),
   screen: z.boolean().optional(),
 });
 
+const replyToValueSchema = z.union([z.number().int().positive(), z.string().trim()]).nullish();
+
 const boardPostSchema = z.object({
+  replyTo: replyToValueSchema,
+  reply_to: replyToValueSchema,
   runId: z.string().trim().min(1).optional(),
   from: z.string().trim().min(1).optional(),
   text: z.string().trim().min(1).max(64_000),
@@ -440,6 +478,7 @@ const boardReadSchema = z.object({
 });
 
 const boardWaitSchema = z.object({
+  peek: z.boolean().optional(),
   runId: z.string().trim().min(1).optional(),
   from: z.string().trim().min(1).optional(),
   since: z.number().int().min(0).optional(),
@@ -458,7 +497,10 @@ export function isLongPollOrchestrationAction(action: string): boolean {
     action === 'ask' ||
     action === 'ask-self' ||
     action === 'delegate-task' ||
-    action === 'board-wait'
+    action === 'board-wait' ||
+    action === 'role-manage' ||
+    action === 'worker-integrate' ||
+    action === 'run-finalize'
   );
 }
 
@@ -486,7 +528,37 @@ const CODEX_WORKER_ACTIONS = new Set([
   'worker-diff',
 ]);
 
+// What the Coordinator MCP tools call, plus scoped reads. Raw starts (worker-start, dispatch) and
+// run binding stay closed so every new Worker passes through delegate-task and its user-confirmation gate.
+const AGENT_SESSION_COORDINATOR_ACTIONS = new Set([
+  'mcp-context',
+  'facts',
+  'agents',
+  'delegate-task',
+  'role-message',
+  'role-manage',
+  'board-post',
+  'board-read',
+  'board-wait',
+  'check',
+  'inbox',
+  'worker-diff',
+  'worker-integrate',
+  'run-diff',
+  'run-finalize',
+  'run-current',
+  'run-show',
+  'task-list',
+  'task-show',
+  'dispatch-show',
+  'worker-list',
+  'worker-show',
+  'worker-read',
+  'coordinator-status',
+]);
+
 const READ_ONLY_ORCHESTRATION_ACTIONS = new Set([
+  'facts',
   'run-current',
   'run-list',
   'run-show',
@@ -506,11 +578,77 @@ const READ_ONLY_ORCHESTRATION_ACTIONS = new Set([
   'mcp-context',
 ]);
 
+function isReadOnlyOrchestrationAction(action: string, payload: Record<string, unknown>, stateReadOnly: boolean): boolean {
+  if (READ_ONLY_ORCHESTRATION_ACTIONS.has(action)) return true;
+  if (action === 'role-manage' && payload.action === 'read') return true;
+  // Older clients, including MCP read_board, leave markRead out.
+  if (action === 'board-read') return payload.markRead === false || (stateReadOnly && payload.markRead === undefined);
+  return false;
+}
+
+type OrchestrationHttpContext = { signal: AbortSignal; callerPaneId?: string | null };
+
+const requestReceiptsByService = new WeakMap<OrchestrationService, RequestReceipts<OrchestrationHttpDispatchResult>>();
+
+/** A response that must not be kept as a receipt, so a retry runs the action again. */
+class UnsuccessfulResponse extends Error {
+  constructor(readonly response: OrchestrationHttpDispatchResult) {
+    super('unsuccessful orchestration response');
+  }
+}
+
+/**
+ * Runs an orchestration action. Write actions in `IDEMPOTENT_ORCHESTRATION_ACTIONS` that carry a
+ * `requestId` run once per (action, caller, requestId): a retry gets the first successful result
+ * with `replayed: true`, and reusing the id for a different payload fails with `request_mismatch`.
+ */
 export async function dispatchOrchestrationHttpAction(
   service: OrchestrationService,
   action: string,
   rawPayload: unknown,
-  context: { signal: AbortSignal; callerPaneId?: string | null }
+  context: OrchestrationHttpContext
+): Promise<OrchestrationHttpDispatchResult> {
+  const payload =
+    typeof rawPayload === 'object' && rawPayload !== null && !Array.isArray(rawPayload)
+      ? (rawPayload as Record<string, unknown>)
+      : {};
+  if (!isIdempotentOrchestrationRequest(action, payload) || payload.requestId === undefined) {
+    return runOrchestrationHttpAction(service, action, rawPayload, context);
+  }
+  try {
+    const requestId = parseRequestId(payload);
+    const { requestId: _requestId, ...actionPayload } = payload;
+    if (!requestId) return await runOrchestrationHttpAction(service, action, actionPayload, context);
+    let receipts = requestReceiptsByService.get(service);
+    if (!receipts) {
+      receipts = new RequestReceipts<OrchestrationHttpDispatchResult>();
+      requestReceiptsByService.set(service, receipts);
+    }
+    const { value, replayed } = await receipts.run(
+      { action, caller: context.callerPaneId ?? 'anonymous', requestId },
+      actionPayload,
+      async (signal) => {
+        const response = await runOrchestrationHttpAction(service, action, actionPayload, { ...context, signal });
+        if (response.status !== 200) throw new UnsuccessfulResponse(response);
+        return response;
+      },
+      {
+        signal: context.signal,
+        shouldCache: (res) =>
+          !(action === 'delegate-task' && (res.body.result as { status?: string } | undefined)?.status === 'rejected'),
+      },
+    );
+    return replayed ? { status: value.status, body: { ...value.body, replayed: true } } : value;
+  } catch (error) {
+    return error instanceof UnsuccessfulResponse ? error.response : orchestrationErrorResponse(error);
+  }
+}
+
+async function runOrchestrationHttpAction(
+  service: OrchestrationService,
+  action: string,
+  rawPayload: unknown,
+  context: OrchestrationHttpContext
 ): Promise<OrchestrationHttpDispatchResult> {
   const payload =
     typeof rawPayload === 'object' && rawPayload !== null && !Array.isArray(rawPayload)
@@ -518,13 +656,17 @@ export async function dispatchOrchestrationHttpAction(
       : {};
   const formatReceipt = payload.receiptText === true;
   const full = payload.full === true;
-  const codexCaller = context.callerPaneId && CODEX_WORKER_ID.test(context.callerPaneId)
+  const codexCaller = context.callerPaneId && HEADLESS_WORKER_ID.test(context.callerPaneId)
+    ? context.callerPaneId : null;
+  const sessionCaller = context.callerPaneId && AGENT_SESSION_ID.test(context.callerPaneId)
     ? context.callerPaneId : null;
   const requireCallerPane = (): string => {
-    if (!context.callerPaneId || !service.isAuthenticatedCallerActive(context.callerPaneId, action === 'mcp-context')) {
+    if (!context.callerPaneId || !service.isAuthenticatedCallerActive(context.callerPaneId, action === 'mcp-context', action === 'worker-done-self')) {
       throw new OrchestrationError(
         'operation_rejected',
-        'This action requires an authenticated AhaStation terminal or an active headless Worker.'
+        sessionCaller
+          ? 'This Agent session is not in orchestration mode.'
+          : 'This action requires an authenticated AhaStation terminal or an active headless Worker.'
       );
     }
     return context.callerPaneId;
@@ -541,11 +683,25 @@ export async function dispatchOrchestrationHttpAction(
   };
 
   try {
+    const stateReadOnly = service.isStateReadOnly();
+    const readOnlyAction = isReadOnlyOrchestrationAction(action, payload, stateReadOnly);
+    if (stateReadOnly && !readOnlyAction) {
+      service.assertStateWritable();
+    }
     if (codexCaller) {
       requireCallerPane();
-      if (!CODEX_WORKER_ACTIONS.has(action)) {
-        throw new OrchestrationError('operation_rejected', 'This action is unavailable to headless read-only Workers.');
+      // Sub-Worker actions open only while the Worker's own dispatch allows them.
+      if (!CODEX_WORKER_ACTIONS.has(action) &&
+          !(HEADLESS_SUB_WORKER_ACTIONS.has(action) && service.canHeadlessWorkerDelegate(codexCaller))) {
+        throw new OrchestrationError('operation_rejected', 'This action is unavailable to headless Workers.');
       }
+    }
+    if (sessionCaller) {
+      requireCallerPane();
+      if (!AGENT_SESSION_COORDINATOR_ACTIONS.has(action)) {
+        throw new OrchestrationError('operation_rejected', 'This action is unavailable to an Agent session Coordinator.');
+      }
+      await service.gateSessionCoordinatorAction(sessionCaller, action, payload, context.signal);
     }
     let result: unknown;
     switch (action) {
@@ -732,6 +888,9 @@ export async function dispatchOrchestrationHttpAction(
       case 'worker-show':
         result = service.workerShow(workerTargetSchema.parse(payload), httpCallerPane());
         break;
+      case 'facts':
+        result = service.listObservationFacts(factsSchema.parse(payload), httpCallerPane());
+        break;
       case 'worker-read':
         result = service.workerRead(workerReadSchema.parse(payload), httpCallerPane());
         break;
@@ -793,10 +952,14 @@ export async function dispatchOrchestrationHttpAction(
         break;
       }
       case 'check':
-        result = await service.check({ ...checkSchema.parse(payload), callerPaneId: httpCallerPane() }, context.signal);
+        result = await service.check({
+          ...checkSchema.parse(payload), ...(sessionCaller ? { from: sessionCaller } : {}), callerPaneId: httpCallerPane(),
+        }, context.signal);
         break;
       case 'inbox':
-        result = service.inbox({ ...inboxSchema.parse(payload), callerPaneId: httpCallerPane() });
+        result = service.inbox({
+          ...inboxSchema.parse(payload), ...(sessionCaller ? { from: sessionCaller } : {}), callerPaneId: httpCallerPane(),
+        });
         break;
       case 'ask':
         result = await service.ask(askSchema.parse(payload), context.signal);
@@ -832,8 +995,8 @@ export async function dispatchOrchestrationHttpAction(
       case 'agents': {
         const parsed = agentsSchema.parse(payload);
         result = {
-          agents: service.listCodingAgentAvailability(parsed.callerPaneId ?? context.callerPaneId ?? null),
-          remoteAgents: await service.listRemoteAgents(parsed.callerPaneId ?? context.callerPaneId ?? null),
+          agents: service.listCodingAgents(sessionCaller ?? parsed.callerPaneId ?? context.callerPaneId ?? null),
+          remoteAgents: await service.listRemoteAgents(sessionCaller ?? parsed.callerPaneId ?? context.callerPaneId ?? null),
         };
         break;
       }
@@ -909,6 +1072,10 @@ export async function dispatchOrchestrationHttpAction(
           worktree: parsed.worktree,
           model: parsed.model,
           effort: parsed.effort,
+          ...(parsed.policy !== undefined ? { policy: parsed.policy } : {}),
+          ...(parsed.network !== undefined ? { network: parsed.network } : {}),
+          ...(parsed.allowSubWorkers !== undefined ? { allowSubWorkers: parsed.allowSubWorkers } : {}),
+          ...(parsed.authorizeReviews !== undefined ? { authorizeReviews: parsed.authorizeReviews } : {}),
         });
         break;
       }
@@ -950,6 +1117,7 @@ export async function dispatchOrchestrationHttpAction(
         result = await service.messageWorkerByRole(caller, {
           role: parsed.role,
           message: parsed.message,
+          questionId: parsed.questionId || parsed.question_id || undefined,
           subject: parsed.subject,
         });
         break;
@@ -964,6 +1132,7 @@ export async function dispatchOrchestrationHttpAction(
           role: parsed.role,
           action: parsed.action,
           reason: parsed.reason,
+          agent: parsed.agent,
           force: parsed.force,
           screen: parsed.screen,
         });
@@ -985,6 +1154,7 @@ export async function dispatchOrchestrationHttpAction(
           runId: parsed.runId,
           from: caller,
           text: parsed.text,
+          replyTo: parsed.replyTo || parsed.reply_to || undefined,
           kind: parsed.kind,
           subject: parsed.subject,
           isUser: false,
@@ -1003,7 +1173,7 @@ export async function dispatchOrchestrationHttpAction(
           since: parsed.since,
           seqs: parsed.seqs,
           limit: parsed.limit,
-          markRead: parsed.markRead,
+          markRead: readOnlyAction ? false : parsed.markRead,
           isUser: false,
         });
         break;
@@ -1020,6 +1190,7 @@ export async function dispatchOrchestrationHttpAction(
             from: caller,
             since: parsed.since,
             mentionsOnly: parsed.mentionsOnly,
+            peek: parsed.peek,
             timeoutMs: parsed.timeoutMs,
           },
           context.signal
@@ -1033,7 +1204,7 @@ export async function dispatchOrchestrationHttpAction(
         };
     }
 
-    if (!READ_ONLY_ORCHESTRATION_ACTIONS.has(action)) {
+    if (!readOnlyAction) {
       // Do not acknowledge a mutation before the snapshot is durable on disk.
       await service.waitForPendingWrites();
     }
@@ -1051,56 +1222,62 @@ export async function dispatchOrchestrationHttpAction(
       },
     };
   } catch (error) {
-    if (error instanceof z.ZodError) {
-      return {
-        status: 400,
-        body: {
-          ok: false,
-          code: 'invalid_argument',
-          error: error.issues.map((i) => `${i.path.join('.') || 'input'}: ${i.message}`).join('; '),
-        },
-      };
-    }
-    if (error instanceof OrchestrationError) {
-      const status =
-        error.code === 'not_found' ||
-        error.code === 'run_not_found' ||
-        error.code === 'task_not_found' ||
-        error.code === 'dispatch_not_found' ||
-        error.code === 'delivery_not_found' ||
-        error.code === 'gate_not_found' ||
-        error.code === 'approval_not_found' ||
-        error.code === 'proposal_not_found'
-          ? 404
-          : error.code === 'answer_conflict' ||
-              error.code === 'gate_already_resolved' ||
-              error.code === 'approval_already_resolved' ||
-              error.code === 'proposal_already_resolved' ||
-              error.code === 'worker_busy' ||
-              error.code === 'duplicate_run' ||
-              error.code === 'duplicate_task' ||
-              error.code === 'coordinator_already_running'
-            ? 409
-            : error.code === 'terminal_unavailable' || error.code === 'prompt_delivery_failed'
-              ? 503
-              : 400;
-      return {
-        status,
-        body: {
-          ok: false,
-          code: error.code,
-          error: error.message,
-          ...(error.data ? { data: error.data } : {}),
-        },
-      };
-    }
+    return orchestrationErrorResponse(error);
+  }
+}
+
+function orchestrationErrorResponse(error: unknown): OrchestrationHttpDispatchResult {
+  if (error instanceof z.ZodError) {
     return {
-      status: 500,
+      status: 400,
       body: {
         ok: false,
-        code: 'internal_error',
-        error: error instanceof Error ? error.message : String(error),
+        code: 'invalid_argument',
+        error: error.issues.map((i) => `${i.path.join('.') || 'input'}: ${i.message}`).join('; '),
       },
     };
   }
+  if (error instanceof OrchestrationError) {
+    const status =
+      error.code === 'not_found' ||
+      error.code === 'run_not_found' ||
+      error.code === 'task_not_found' ||
+      error.code === 'dispatch_not_found' ||
+      error.code === 'delivery_not_found' ||
+      error.code === 'gate_not_found' ||
+      error.code === 'approval_not_found' ||
+      error.code === 'proposal_not_found'
+        ? 404
+        : error.code === 'answer_conflict' ||
+            error.code === 'gate_already_resolved' ||
+            error.code === 'approval_already_resolved' ||
+            error.code === 'proposal_already_resolved' ||
+            error.code === 'worker_busy' ||
+            error.code === 'duplicate_run' ||
+            error.code === 'duplicate_task' ||
+            error.code === 'coordinator_already_running' ||
+            error.code === 'request_mismatch' ||
+            error.code === 'state_read_only'
+          ? 409
+          : error.code === 'terminal_unavailable' || error.code === 'prompt_delivery_failed'
+            ? 503
+            : 400;
+    return {
+      status,
+      body: {
+        ok: false,
+        code: error.code,
+        error: error.message,
+        ...(error.data ? { data: error.data } : {}),
+      },
+    };
+  }
+  return {
+    status: 500,
+    body: {
+      ok: false,
+      code: 'internal_error',
+      error: error instanceof Error ? error.message : String(error),
+    },
+  };
 }
