@@ -340,6 +340,7 @@ export interface OrchestrationServiceDependencies {
     roster: readonly OrchestrationAgentRosterEntry[];
     requestedAgent?: string | null;
     taskKind?: OrchestrationTaskKind | null;
+    readOnly?: boolean;
     coordinatorCliId?: string | null;
     authorCliId?: string | null;
     authorCliIds?: readonly string[];
@@ -1611,15 +1612,52 @@ export class OrchestrationService {
     );
   }
 
+  private isDispatchReadOnly(dispatch: OrchestrationDispatchRecord): boolean {
+    if (dispatch.reviewOfDispatchId || dispatch.reviewOfRunId || dispatch.isDetachedReviewWorktree === true) {
+      return true;
+    }
+    if (dispatch.workerPolicy !== undefined) {
+      return dispatch.workerPolicy === 'read-only';
+    }
+    if (typeof dispatch.readOnly === 'boolean') {
+      return dispatch.readOnly;
+    }
+    return dispatch.taskKind === 'research' || dispatch.taskKind === 'review';
+  }
+
+  private hasParallelWritableSiblingsInRun(
+    run: OrchestrationRunRecord,
+    excludeDispatchId?: string | null,
+  ): boolean {
+    const dispatches = this.store.listDispatches({ runId: run.id });
+    const seenHeads = new Set<string>();
+    for (const d of dispatches) {
+      if (d.id === excludeDispatchId) continue;
+      const head = this.store.resolveDispatchLineage(d.id) ?? d;
+      if (head.id === excludeDispatchId || seenHeads.has(head.id)) continue;
+      seenHeads.add(head.id);
+      if (this.isDispatchReadOnly(head)) continue;
+      if (ACTIVE_DISPATCH_STATUSES.has(head.status)) return true;
+      if (!head.releasedAt && head.integrationStatus !== 'merged') {
+        if (head.status === 'completed') return true;
+        const peerFiles = this.store.getTask(head.taskId)?.taskContext?.files;
+        if (peerFiles && peerFiles.length > 0) return true;
+      }
+    }
+    return false;
+  }
+
   private buildWorkerDispatchBrief(input: BuildDispatchPreambleInput): string {
     const run = input.runId ? this.store.getRun(input.runId) : undefined;
-    const sharedForSiblings = run ? this.buildSharedRunContextForDispatch(run, input.dispatchId) : null;
+    const sharedContext = run && !input.isFollowUp
+      ? this.buildSharedRunContextForDispatch(run, input.dispatchId)
+      : null;
     const hasParallelWritableSiblings =
       input.hasParallelWritableSiblings ??
-      Boolean(sharedForSiblings?.activePeers?.some((peer) => peer.writable !== false));
+      (run ? this.hasParallelWritableSiblingsInRun(run, input.dispatchId) : false);
     const { preamble, briefFilePath } = buildDispatchPreambleWithBrief({
       ...input,
-      sharedContext: !input.isFollowUp ? sharedForSiblings : null,
+      sharedContext,
       hasParallelWritableSiblings,
       briefsDir: this.store.getBriefsDir(),
       cliCommand: this.cliCommand,
@@ -1643,12 +1681,7 @@ export class OrchestrationService {
       const head = this.store.resolveDispatchLineage(d.id) ?? d;
       if (head.id === excludeDispatchId || seenHeads.has(head.id)) continue;
       seenHeads.add(head.id);
-      const isReview = Boolean(head.reviewOfDispatchId || head.reviewOfRunId);
-      const isReadOnly =
-        isReview ||
-        head.isDetachedReviewWorktree === true ||
-        head.workerPolicy === 'read-only' ||
-        (head.workerPolicy === undefined && (head.taskKind === 'research' || head.taskKind === 'review'));
+      const isReadOnly = this.isDispatchReadOnly(head);
       const peerTask = this.store.getTask(head.taskId);
       // A settled writer still owns its files until they are integrated or it is released.
       const files = isReadOnly || (firewall && (firewall.targetDispatchIds.has(head.id) || firewall.targetTaskIds.has(head.taskId)))

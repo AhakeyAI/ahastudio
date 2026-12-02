@@ -73,6 +73,8 @@ export interface SelectAgentForTaskOptions {
   roster: readonly OrchestrationAgentRosterEntry[];
   requestedAgent?: string | null;
   taskKind?: OrchestrationTaskKind | null;
+  /** Explicit read-only intent (e.g. policy="read-only" on debug/architecture, or policy="workspace-write" on research). */
+  readOnly?: boolean;
   coordinatorCliId?: string | null;
   /** CLI that authored the work under review; review tasks strictly avoid it first. */
   authorCliId?: string | null;
@@ -210,10 +212,11 @@ function affinityScore(cliId: string, taskKind?: OrchestrationTaskKind | null): 
 }
 
 const READ_ONLY_TASK_KINDS = new Set<OrchestrationTaskKind>(['research', 'review']);
-const LIMITED_CLI_PENALTY = -200;
+const LIMITED_CLI_PENALTY = -250;
 const REVIEW_AVOID_AUTHOR_BONUS = 60;
 const REVIEW_AVOID_COORDINATOR_WITH_AUTHOR_BONUS = 36;
-const REVIEW_AVOID_COORDINATOR_ONLY_BONUS = 65;
+// Preserves the full +30 margin over affinity (30) + readOnlySandbox (30) + preferIdle (12) + mcpReady (0.5).
+const REVIEW_AVOID_COORDINATOR_ONLY_BONUS = 80;
 const READ_ONLY_SANDBOX_BONUS = 30;
 const PREFER_IDLE_BONUS = 12;
 const MCP_READY_TIE_BREAKER = 0.5;
@@ -222,6 +225,7 @@ function rankCandidates(
   candidates: readonly OrchestrationAgentRosterEntry[],
   opts: {
     taskKind?: OrchestrationTaskKind | null;
+    readOnly?: boolean;
     coordinatorCliId?: string | null;
     authorCliIds?: ReadonlySet<string>;
     preferIdle?: boolean;
@@ -236,7 +240,7 @@ function rankCandidates(
   penalizedByLimit: boolean;
 }> {
   const authorSet = opts.authorCliIds ?? new Set<string>();
-  const isReadOnlyTask = Boolean(opts.taskKind && READ_ONLY_TASK_KINDS.has(opts.taskKind));
+  const isReadOnlyTask = opts.readOnly ?? Boolean(opts.taskKind && READ_ONLY_TASK_KINDS.has(opts.taskKind));
   return candidates
     .map((entry, index) => {
       let score = affinityScore(entry.cliId, opts.taskKind);
@@ -352,14 +356,16 @@ export function selectAgentForTask(opts: SelectAgentForTaskOptions): SelectedAge
         : availableEntries.filter((item) => item.cliId !== entry.cliId);
     const fallbacks = rankCandidates(fallbackPool, {
       taskKind: opts.taskKind,
+      readOnly: opts.readOnly,
       coordinatorCliId,
       authorCliIds,
       preferIdle: opts.preferIdle,
     }).map((item) => item.entry.cliId);
 
+    const limitNote = entry.limitSignal ? `（注意：当前处于限额状态 ${entry.limitSignal}）` : '';
     return {
       cliId: entry.cliId,
-      reason: `按指定选择 ${entry.label} (${entry.cliId})`,
+      reason: `按指定选择 ${entry.label} (${entry.cliId})${limitNote}`,
       model: entry.defaultModel,
       effort: entry.defaultEffort,
       idlePaneId: opts.preferIdle && entry.idlePanes.length > 0 ? entry.idlePanes[0].ptyId : null,
@@ -383,6 +389,7 @@ export function selectAgentForTask(opts: SelectAgentForTaskOptions): SelectedAge
   const autoPool = heterogeneousReviewPool.length > 0 ? heterogeneousReviewPool : availableEntries;
   const ranked = rankCandidates(autoPool, {
     taskKind: opts.taskKind,
+    readOnly: opts.readOnly,
     coordinatorCliId,
     authorCliIds,
     preferIdle: opts.preferIdle,

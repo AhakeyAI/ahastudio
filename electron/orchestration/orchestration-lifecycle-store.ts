@@ -1070,6 +1070,7 @@ export class OrchestrationLifecycleStore extends OrchestrationStoreSlice {
     providerCwd?: string;
     authorCliIds?: readonly string[];
     workerPolicy?: AgentSessionPolicy;
+    readOnly?: boolean;
     workerNetwork?: boolean;
     allowSubWorkers?: boolean;
     assigneeHandle: string;
@@ -1222,6 +1223,7 @@ export class OrchestrationLifecycleStore extends OrchestrationStoreSlice {
         ...(typeof input.workerNetwork === 'boolean' ? { workerNetwork: input.workerNetwork } : {}),
         ...(input.allowSubWorkers ? { allowSubWorkers: true } : {}),
       } : {}),
+      ...(typeof input.readOnly === 'boolean' ? { readOnly: input.readOnly } : {}),
       assigneePaneId: input.assigneePaneId ?? null,
       processIncarnation: input.processIncarnation ?? null,
       worktreePath: resolvedWorktreePath,
@@ -1332,6 +1334,7 @@ export class OrchestrationLifecycleStore extends OrchestrationStoreSlice {
     let changed = false;
     if (patch.workerPolicy !== undefined && ctx.workerPolicy !== patch.workerPolicy) {
       ctx.workerPolicy = patch.workerPolicy;
+      ctx.readOnly = patch.workerPolicy === 'read-only';
       changed = true;
     }
     if (patch.workerNetwork !== undefined && ctx.workerNetwork !== patch.workerNetwork) {

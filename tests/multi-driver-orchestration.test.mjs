@@ -23,6 +23,7 @@ import { AGENT_DRIVER_CAPABILITIES } from '../dist-electron/agent-drivers/driver
 import { headlessWorkerCommand } from '../dist-electron/agent-drivers/driver-registry.js';
 import { ahaMcpSecrets, redactSecrets, redactTimelineEvent } from '../dist-electron/agent-drivers/secret-redaction.js';
 import { createRequire } from 'node:module';
+import { buildAgentRoster, selectAgentForTask } from '../dist-electron/orchestration/agent-roster.js';
 import { AgentSessionManager } from '../dist-electron/orchestration/agent-session-manager.js';
 import { ORCHESTRATION_ENDED_INSTRUCTIONS } from '../dist-electron/orchestration/coordinator-prompt.js';
 import {
@@ -559,7 +560,7 @@ for (const provider of ['claude', 'antigravity', 'grok']) {
 
 // --- Orchestration service: approval gate and multi-driver headless Workers ---
 
-async function serviceSetup(t, { allowPtySpawn = false, available = () => true, confirmMode = 'auto' } = {}) {
+async function serviceSetup(t, { allowPtySpawn = false, available = () => true, confirmMode = 'auto', listCodingAgents, selectAgentForTask: selectAgentDep, isMcpEnabledForCli } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'aha-multi-driver-'));
   const agentStatusStore = new AgentStatusStore();
   const store = new OrchestrationStore({ resolveFile: () => join(dir, 'state.json') });
@@ -568,14 +569,19 @@ async function serviceSetup(t, { allowPtySpawn = false, available = () => true, 
   const approvals = [];
   const launches = [];
   const spawnCalls = [];
+  const ptyWrites = [];
   const app = { scenario: 'normal', approve: true, publications: [], wakes: [], captureWakes: false };
   const service = new OrchestrationService({
     store, agentStatusStore, getDefaultCwd: () => cwd,
     settleDelayMs: 0, turnStartObserveTimeoutMs: 250, turnStopSettleMs: 10_000, handoffQuiescenceMs: 150,
     getConfirmMode: () => typeof confirmMode === 'function' ? confirmMode() : confirmMode,
+    ...(listCodingAgents ? { listCodingAgents } : {}),
+    ...(selectAgentDep ? { selectAgentForTask: selectAgentDep } : {}),
+    ...(isMcpEnabledForCli ? { isMcpEnabledForCli } : {}),
     confirmPublication: async details => { app.publications.push(details); return true; },
-    writePty: async (id) => {
-      agentStatusStore.ingestHookEvent({ ptyId: id, agentId: 'grok', state: 'working' });
+    writePty: async (id, data) => {
+      ptyWrites.push({ id, data });
+      agentStatusStore.ingestHookEvent({ ptyId: id, agentId: agentStatusStore.get(id)?.agentId ?? 'grok', state: 'working' });
       return { ok: true };
     },
     spawnWorkerPty: async (opts) => {
@@ -685,7 +691,7 @@ async function serviceSetup(t, { allowPtySpawn = false, available = () => true, 
     });
     return response.json();
   };
-  return Object.assign(app, { dir, service, store, hook, sessions, approvals, launches, spawnCalls, call, workerHttp });
+  return Object.assign(app, { dir, service, store, hook, sessions, approvals, launches, spawnCalls, ptyWrites, call, workerHttp });
 }
 
 /** A sparse clone of this repository, so the fallback diff runs against a real HEAD. */
@@ -937,6 +943,115 @@ test('a read-only research sibling neither claims writable file territory nor tr
   assert.match(secondPrompt, /- @builder \([^)]*\): src\/api\.ts/);
   assert.doesNotMatch(secondPrompt, /- @scout \([^)]*\): src\/api\.ts/);
   assert.match(secondPrompt, /Parallel writable siblings are active/);
+});
+
+test('delegate-task auto selection wires explicit read-only policy and live limitSignal through selectAgentForTask', async (t) => {
+  const roster = buildAgentRoster({
+    inventory: [
+      { id: 'claude', label: 'Claude Code', command: 'claude', binaryPath: '/bin/claude', installed: true },
+      { id: 'codex', label: 'Codex', command: 'codex', binaryPath: '/bin/codex', installed: true },
+      { id: 'grok', label: 'Grok', command: 'grok', binaryPath: '/bin/grok', installed: true },
+      { id: 'gemini', label: 'Gemini CLI', command: 'gemini', binaryPath: '/bin/gemini', installed: true },
+    ],
+  });
+  const app = await serviceSetup(t, {
+    allowPtySpawn: true,
+    listCodingAgents: () => roster,
+    selectAgentForTask,
+    isMcpEnabledForCli: () => true,
+  });
+  const repo = plainRepo(app.dir);
+  app.sessions.set(SESSION_A, { cwd: repo, provider: 'claude', active: true, idle: true, network: false, policy: 'full-auto' });
+  app.scenario = 'normal';
+
+  // Seed a live codex dispatch that reports a usage limit.
+  const codexWorker = await app.call(SESSION_A, 'delegate-task', {
+    role: 'limited-codex', task: 'Initial task', agent: 'codex', worktree: false,
+  });
+  assert.equal(codexWorker.ok, true, codexWorker.error);
+  const limitedHandle = codexWorker.result.dispatch.assigneeHandle;
+  t.mock.method(app.service.workers, 'getWorkerGoalLimit', (id) => (id === limitedHandle ? 'usageLimited' : undefined));
+
+  // Explicit policy="read-only" on debug must avoid limited codex AND pick sandboxed claude over grok (which rejects read-only).
+  const readOnlyDebug = await app.call(SESSION_A, 'delegate-task', {
+    role: 'diag', task: 'Trace deadlock', taskKind: 'debug', policy: 'read-only', agent: 'auto', worktree: false,
+  });
+  assert.equal(readOnlyDebug.ok, true, readOnlyDebug.error);
+  assert.equal(readOnlyDebug.result.agent, 'claude');
+  assert.match(readOnlyDebug.result.selectionReason, /优先只读沙箱/);
+  assert.match(readOnlyDebug.result.selectionReason, /避开已限额 CLI \(codex\)/);
+
+  // Explicit policy="workspace-write" on research must NOT apply readOnlySandbox bonus.
+  const writableResearch = await app.call(SESSION_A, 'delegate-task', {
+    role: 'notes', task: 'Write docs/notes.md', taskKind: 'research', policy: 'workspace-write', agent: 'auto', worktree: false,
+  });
+  assert.equal(writableResearch.ok, true, writableResearch.error);
+  assert.equal(writableResearch.result.agent, 'gemini');
+  assert.doesNotMatch(writableResearch.result.selectionReason, /优先只读沙箱/);
+});
+
+test('PTY read-only debug workers preserve readOnly across persistence/follow-ups, read-only scouts skip Territory Map edit locks, and settled unmerged file-less writers still count as parallel siblings', async (t) => {
+  const app = await serviceSetup(t, { allowPtySpawn: true, isMcpEnabledForCli: () => true });
+  const repo = plainRepo(app.dir);
+  app.sessions.set(SESSION_A, { cwd: repo, provider: 'claude', active: true, idle: true, network: false, policy: 'full-auto' });
+  app.scenario = 'normal';
+
+  // 1. Non-headless PTY worker with taskKind="debug" + policy="read-only" persists readOnly=true.
+  const diag = await app.call(SESSION_A, 'delegate-task', {
+    role: 'diag', task: 'Inspect auth race', taskKind: 'debug', policy: 'read-only', agent: 'gemini', worktree: false,
+    files: ['src/auth.ts'],
+  });
+  assert.equal(diag.ok, true, diag.error);
+  const diagDispatch = diag.result.dispatch;
+  assert.equal(diagDispatch.readOnly, true);
+  assert.equal(diagDispatch.workerPolicy, undefined);
+
+  // Verify readOnly persists cleanly across store export + reload without schema bump.
+  await app.service.waitForPendingWrites();
+  const reloaded = new OrchestrationStore({ resolveFile: () => join(app.dir, 'state.json') });
+  reloaded.load();
+  assert.equal(reloaded.getDispatchContext(diagDispatch.id)?.readOnly, true);
+
+  // 2. A solo writable Worker started while @diag is active must NOT treat @diag as a writable sibling.
+  app.scenario = 'report';
+  const builder = await app.call(SESSION_A, 'delegate-task', {
+    role: 'builder', task: 'Implement feature', agent: 'grok', worktree: false,
+  });
+  assert.equal(builder.ok, true, builder.error);
+  await until(() => app.launches[0]?.turns?.length);
+  const builderPrompt = app.launches[0].turns[0].prompt;
+  assert.match(builderPrompt, /Active Peers: @diag/);
+  assert.doesNotMatch(builderPrompt, /Territory Map|Parallel writable siblings|assigned file boundary/);
+
+  // 3. Settle @diag and send a follow-up: PTY follow-up must keep readOnly=true (no edit-only rules).
+  const diagDone = await app.call(diagDispatch.assigneePaneId, 'worker-done-self', { summary: 'Found race' });
+  assert.equal(diagDone.ok, true, diagDone.error);
+  const writesBeforeFollowUp = app.ptyWrites.length;
+  const followUp = await app.call(SESSION_A, 'role-message', { role: 'diag', message: 'Check retry path too' });
+  assert.equal(followUp.ok, true, followUp.error);
+  const followUpWrite = app.ptyWrites.slice(writesBeforeFollowUp).map((w) => w.data).join('');
+  assert.match(followUpWrite, /Check retry path too/);
+  assert.doesNotMatch(followUpWrite, /share a brief plan|Parallel writable siblings|assigned file boundary/);
+
+  // 4. @builder settled (completed) WITHOUT declared files and is still unmerged/unreleased.
+  await until(() => app.store.getDispatchContext(builder.result.dispatch.id)?.status === 'completed');
+  app.scenario = 'normal';
+  const secondWriter = await app.call(SESSION_A, 'delegate-task', {
+    role: 'ui', task: 'Build UI', agent: 'claude', worktree: false, files: ['src/ui.tsx'],
+  });
+  assert.equal(secondWriter.ok, true, secondWriter.error);
+  await until(() => app.launches[1]?.turns?.length);
+  assert.match(app.launches[1].turns[0].prompt, /Parallel writable siblings are active/);
+
+  // 5. A read-only scout started AFTER writable @ui (which declared files) must NOT receive Territory Map edit locks.
+  const lateScout = await app.call(SESSION_A, 'delegate-task', {
+    role: 'scout', task: 'Check callers', taskKind: 'research', agent: 'claude', worktree: false,
+  });
+  assert.equal(lateScout.ok, true, lateScout.error);
+  await until(() => app.launches[2]?.turns?.length);
+  const lateScoutPrompt = app.launches[2].turns[0].prompt;
+  assert.match(lateScoutPrompt, /Active Peers:.*@ui/);
+  assert.doesNotMatch(lateScoutPrompt, /Territory Map|do not edit them|Parallel writable siblings|assigned file boundary/);
 });
 
 function gitOut(cwdPath, ...args) {

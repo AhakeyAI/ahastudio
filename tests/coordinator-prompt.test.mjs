@@ -83,4 +83,6 @@ test('U1c delegate_task schema emphasizes disjoint files, upstream codeDeps, and
   assert.match(delegateTool.inputSchema.properties.files.description, /disjoint file sets/i);
   assert.match(delegateTool.inputSchema.properties.codeDeps.description, /contracts|types|schemas/i);
   assert.match(delegateTool.inputSchema.properties.acceptance.description, /locally executable/i);
+  assert.match(delegateTool.inputSchema.properties.agent.description, /read-only sandbox.*limit status/i);
+  assert.match(delegateTool.inputSchema.properties.taskKind.description, /read-only sandboxes.*heterogeneous/i);
 });

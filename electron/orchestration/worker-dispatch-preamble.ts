@@ -90,6 +90,7 @@ export function buildDispatchPreambleWithBrief(
     taskContext: input.taskContext,
     sharedContext: input.isFollowUp ? null : input.sharedContext,
     mcpEnabled: input.mcpEnabled,
+    readOnly: Boolean(input.readOnly || input.reviewer),
     cliCommand: cli,
     sanitizeText: clean,
   };

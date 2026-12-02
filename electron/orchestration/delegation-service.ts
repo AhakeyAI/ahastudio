@@ -407,11 +407,16 @@ export class OrchestrationDelegationService {
 
     if (this.host.selectAgentForTaskDep && roster.length > 0) {
       let selection: OrchestrationAgentSelectionResult;
+      const effectiveReadOnly =
+        workerPolicy !== undefined
+          ? workerPolicy === 'read-only'
+          : effectiveTaskKind === 'review' || effectiveTaskKind === 'research';
       try {
         selection = this.host.selectAgentForTaskDep({
           roster,
           requestedAgent,
           taskKind: effectiveTaskKind ?? null,
+          readOnly: effectiveReadOnly,
           coordinatorCliId,
           authorCliId,
           ...(authorCliIds && authorCliIds.length > 0 ? { authorCliIds } : {}),

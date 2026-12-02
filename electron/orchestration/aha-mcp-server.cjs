@@ -257,12 +257,12 @@ function buildDelegateTaskTool(ctx) {
         agent: {
           type: 'string',
           enum: agentEnum,
-          description: 'Target Coding Agent CLI or "auto" to pick the best fit by taskKind.',
+          description: 'Target Coding Agent CLI or "auto" to pick the best fit by taskKind, read-only sandbox support, and limit status.',
         },
         taskKind: {
           type: 'string',
           enum: TASK_KIND_ENUM,
-          description: 'Task category used when agent is "auto" (prefers heterogeneous review).',
+          description: 'Task category used when agent is "auto" (prefers read-only sandboxes for research/review and heterogeneous CLIs for review).',
         },
         worktree: {
           type: 'boolean',

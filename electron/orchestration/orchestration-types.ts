@@ -448,6 +448,8 @@ export interface OrchestrationDispatchRecord {
   residentAfterIntegration?: { targetBranch: string; integratedBranchOid: string | null; integratedSnapshotOid: string } | null;
   /** Headless Workers only. Records without them are read-only exactly when the timeline says so, with network off. */
   workerPolicy?: AgentSessionPolicy;
+  /** Transport-independent read-only intent (preserved for PTY Workers and PTY fallbacks). */
+  readOnly?: boolean;
   workerNetwork?: boolean;
   allowSubWorkers?: boolean;
   /**

@@ -524,6 +524,7 @@ export class OrchestrationStore implements OrchestrationUnitOfWork {
     workerLaunchIntentId?: string;
     providerSessionId?: string;
     workerPolicy?: AgentSessionPolicy;
+    readOnly?: boolean;
     workerNetwork?: boolean;
     allowSubWorkers?: boolean;
     assigneeHandle: string;

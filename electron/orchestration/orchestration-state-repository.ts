@@ -183,8 +183,10 @@ export function hydrateOrchestrationState(
         defaultStage = dispatch.lastFailureReason === 'worker_stopped' ? 'stopped' : 'failed';
       } else if (dispatch.startObservation === 'permission') defaultStage = 'waiting_permission';
       else if (dispatch.startObservation === 'observed') defaultStage = 'working';
+      const { readOnly: rawReadOnly, ...dispatchRest } = dispatch;
       state.dispatches.set(dispatch.id, {
-        ...dispatch,
+        ...dispatchRest,
+        ...(typeof rawReadOnly === 'boolean' ? { readOnly: rawReadOnly } : {}),
         ...(dispatch.reviewDecision ? { reviewDecision: { ...dispatch.reviewDecision } } : {}),
         creatorDispatchId: dispatch.creatorDispatchId ?? null,
         parentPaneId: dispatch.parentPaneId ?? null,

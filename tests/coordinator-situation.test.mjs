@@ -120,9 +120,17 @@ test('the Worker preamble scopes sibling territory constraints to parallel writa
   assert.match(onlyReadOnlyPeers, /Active Peers: @scout \(Trace auth\)/);
   assert.doesNotMatch(onlyReadOnlyPeers, /Territory Map|Parallel writable siblings|assigned file boundary/);
 
-  // Read-only research Workers skip edit-only rules while keeping pushback, stuck reporting, and uncertainties.
-  const readOnlyWorker = buildDispatchPreambleWithBrief({ ...base, readOnly: true }).preamble;
-  assert.doesNotMatch(readOnlyWorker, /share a brief plan|Parallel writable siblings|assigned file boundary/);
+  // Read-only research Workers skip edit-only rules and Territory Map edit locks even when writable siblings exist.
+  const readOnlyWorker = buildDispatchPreambleWithBrief({
+    ...base,
+    readOnly: true,
+    sharedContext: {
+      activePeers: [{ role: 'ui', taskTitle: 'Login form', files: ['src/Login.tsx'] }],
+      latestBoardSeq: 4,
+    },
+  }).preamble;
+  assert.match(readOnlyWorker, /Active Peers: @ui \(Login form\)/);
+  assert.doesNotMatch(readOnlyWorker, /Territory Map|do not edit them|share a brief plan|Parallel writable siblings|assigned file boundary/);
   assert.match(readOnlyWorker, /Verify key task assumptions/);
   assert.match(readOnlyWorker, /`uncertainties`/);
 
@@ -130,6 +138,14 @@ test('the Worker preamble scopes sibling territory constraints to parallel writa
   const withOwners = activePeers => buildDispatchPreambleWithBrief({ ...base, headless: true, sharedContext: { activePeers } }).preamble;
   assert.match(withOwners(many), /@owner6 .*src\/6\.ts/);
   assert.match(withOwners(many.map(peer => ({ ...peer, files: ['long-path/'.repeat(45)] }))), /Ask the coordinator for the full file assignments/);
-  const review = buildDispatchPreambleWithBrief({ ...base, reviewer: true }).preamble;
-  assert.doesNotMatch(review, /share a brief plan|assigned file boundary|uncertainties|outcome "blocked"/);
+  const review = buildDispatchPreambleWithBrief({
+    ...base,
+    reviewer: true,
+    sharedContext: {
+      activePeers: [{ role: 'builder', taskTitle: 'Implement API', files: ['src/api.ts'] }],
+      latestBoardSeq: 5,
+    },
+  }).preamble;
+  assert.match(review, /Active Peers: @builder \(Implement API\)/);
+  assert.doesNotMatch(review, /Territory Map|do not edit them|share a brief plan|assigned file boundary|uncertainties|outcome "blocked"/);
 });

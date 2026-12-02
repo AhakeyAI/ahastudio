@@ -1345,6 +1345,7 @@ export class OrchestrationWorkerLifecycleService {
         ...(pilot ? {
           providerSessionId: pilot.sessionId, providerCwd: pilot.cwd, workerPolicy, workerNetwork, allowSubWorkers,
         } : {}),
+        readOnly: workerPolicy === 'read-only',
         creator: from,
         creatorRunId: run.id,
         creatorDispatchId: callerDispatch?.id ?? null,
@@ -2550,6 +2551,17 @@ export class OrchestrationWorkerLifecycleService {
     // A new wave is new work: its author set starts over with whoever writes it.
     const authorCliIds = wave ? [handoff?.cliId ?? priorAuthors.at(-1) ?? ''].filter(Boolean)
       : handoff ? [...new Set([...priorAuthors, handoff.cliId])] : settledDispatch.authorCliIds;
+    const followUpIsReviewer = Boolean(settledDispatch.reviewOfDispatchId || settledDispatch.reviewOfRunId);
+    const followUpReadOnly =
+      followUpIsReviewer ||
+      settledDispatch.isDetachedReviewWorktree === true ||
+      (controls !== null
+        ? controls.policy === 'read-only'
+        : settledDispatch.workerPolicy !== undefined
+          ? settledDispatch.workerPolicy === 'read-only'
+          : typeof settledDispatch.readOnly === 'boolean'
+            ? settledDispatch.readOnly
+            : settledDispatch.taskKind === 'research' || settledDispatch.taskKind === 'review');
     let nextCtx: OrchestrationDispatchRecord;
     try {
       nextCtx = this.host.store.createDispatchContext({
@@ -2565,6 +2577,7 @@ export class OrchestrationWorkerLifecycleService {
         ...(controls ? {
           workerPolicy: controls.policy, workerNetwork: controls.network, allowSubWorkers: controls.allowSubWorkers,
         } : {}),
+        readOnly: followUpReadOnly,
         creator: from,
         creatorRunId: settledDispatch.runId,
         creatorDispatchId: settledDispatch.creatorDispatchId ?? null,
@@ -2671,13 +2684,8 @@ export class OrchestrationWorkerLifecycleService {
       headless: Boolean(session),
       leaveUncommitted: controls !== null && controls.policy !== 'read-only',
       role: followUpRole,
-      reviewer: Boolean(nextCtx.reviewOfDispatchId || nextCtx.reviewOfRunId),
-      readOnly:
-        controls !== null
-          ? controls.policy === 'read-only'
-          : settledDispatch.workerPolicy === 'read-only' ||
-            (settledDispatch.workerPolicy === undefined &&
-              (settledDispatch.taskKind === 'research' || settledDispatch.taskKind === 'review')),
+      reviewer: followUpIsReviewer,
+      readOnly: followUpReadOnly,
     });
 
     if (session) {

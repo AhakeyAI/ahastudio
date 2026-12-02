@@ -268,9 +268,44 @@ test('dispatch prompts split into the task body and the orchestration wrapper', 
   assert.match(writable.system, /Do not run `git commit`/);
 
   const followUp = model.splitDispatchPrompt(buildDispatchPreamble({
-    ...base, taskSpec: 'Also check tests', mcpEnabled: true, headless: true, role: 'reviewer', isFollowUp: true,
+    ...base, taskSpec: 'Also check tests', mcpEnabled: true, headless: true, role: 'reviewer', reviewer: true, isFollowUp: true,
   }));
   assert.deepEqual({ body: followUp.body, followUp: followUp.followUp }, { body: 'Also check tests', followUp: true });
+
+  const writableFollowUp = model.splitDispatchPrompt(buildDispatchPreamble({
+    ...base, taskSpec: 'Fix edge case', mcpEnabled: true, headless: true, role: 'builder', isFollowUp: true,
+    leaveUncommitted: true, hasParallelWritableSiblings: true,
+  }));
+  assert.equal(writableFollowUp.body, 'Fix edge case');
+  assert.equal(writableFollowUp.followUp, true);
+  assert.match(writableFollowUp.system, /Parallel writable siblings are active/);
+  assert.match(writableFollowUp.system, /Do not run `git commit`/);
+
+  const readOnlyScout = model.splitDispatchPrompt(buildDispatchPreamble({
+    ...base, taskSpec: 'Map callers', mcpEnabled: true, headless: true, role: 'scout', readOnly: true,
+  }));
+  assert.equal(readOnlyScout.body, 'Map callers');
+  assert.match(readOnlyScout.system, /Verify key task assumptions/);
+  assert.doesNotMatch(readOnlyScout.system, /Parallel writable siblings/);
+
+  // Archived pre-U1c (U1b) prompt still splits cleanly in AgentSessionView.
+  const archivedU1b = model.splitDispatchPrompt([
+    '[Worker @builder]',
+    'Workspace: C:/repo/wt',
+    '',
+    'Legacy task body',
+    '',
+    '- Need clarification or blocked? Call MCP tool `ask_coordinator` (wait=true).',
+    '- When finished or blocked, call MCP tool `report_done` with outcome & brief summary.',
+    '- Before editing, spend ~30 seconds checking the task\'s assumptions against the code.',
+    '- For a medium or large change, first post a 3-line plan (files, approach, checks) with `post_message`.',
+    '- Stay inside your own files. If you must change a sibling\'s file or a shared interface, post the contract change on the board first.',
+    '- If the same error survives 2 attempts without progress, stop and call `report_done` with outcome "blocked".',
+    '- In `report_done`, put anything you are unsure about or could not verify here in `uncertainties`.',
+  ].join('\n'));
+  assert.equal(archivedU1b.body, 'Legacy task body');
+  assert.match(archivedU1b.system, /3-line plan/);
+  assert.match(archivedU1b.system, /Stay inside your own files/);
 
   const cli = model.splitDispatchPrompt(buildDispatchPreamble({ ...base, taskSpec: spec, dispatchCapability: 'aha_dispatch_secret' }));
   assert.equal(cli.body, spec);

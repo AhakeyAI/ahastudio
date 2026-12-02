@@ -418,10 +418,50 @@ test('U1c selectAgentForTask weights readOnlySandbox for read-only tasks and avo
   assert.equal(researchFallbackCodex.cliId, 'codex');
   assert.match(researchFallbackCodex.reason, /优先只读沙箱/);
 
-  // 2. readOnlySandbox never overrides heterogeneous review against coordinatorCliId even vs lowest-affinity CLI.
-  const codexAndPi = baseRoster.filter((entry) => entry.cliId === 'codex' || entry.cliId === 'pi');
+  // 2. readOnlySandbox never overrides heterogeneous review against coordinatorCliId even vs lowest-affinity CLI + preferIdle.
+  const codexAndPi = baseRoster
+    .filter((entry) => entry.cliId === 'codex' || entry.cliId === 'pi')
+    .map((entry) =>
+      entry.cliId === 'codex'
+        ? { ...entry, idlePanes: [{ ptyId: 'pty-codex-idle', cliId: 'codex', cwd: '/repo' }] }
+        : entry,
+    );
   const reviewVsPi = selectAgentForTask({ roster: codexAndPi, taskKind: 'review', coordinatorCliId: 'codex' });
   assert.equal(reviewVsPi.cliId, 'pi');
+  const reviewVsPiPreferIdle = selectAgentForTask({
+    roster: codexAndPi,
+    taskKind: 'review',
+    coordinatorCliId: 'codex',
+    preferIdle: true,
+  });
+  assert.equal(reviewVsPiPreferIdle.cliId, 'pi');
+
+  // 2b. Explicit readOnly overrides taskKind heuristic (policy="read-only" on debug/architecture, or policy="workspace-write" on research).
+  const readOnlyDebug = selectAgentForTask({
+    roster: withLimits({ codex: 'usageLimited' }),
+    taskKind: 'debug',
+    readOnly: true,
+  });
+  assert.equal(readOnlyDebug.cliId, 'claude');
+  assert.match(readOnlyDebug.reason, /优先只读沙箱/);
+  assert.match(readOnlyDebug.reason, /避开已限额 CLI \(codex\)/);
+
+  const readOnlyArch = selectAgentForTask({
+    roster: withLimits({ claude: 'budgetLimited' }),
+    taskKind: 'architecture',
+    readOnly: true,
+  });
+  assert.equal(readOnlyArch.cliId, 'codex');
+  assert.match(readOnlyArch.reason, /优先只读沙箱/);
+  assert.match(readOnlyArch.reason, /避开已限额 CLI \(claude\)/);
+
+  const writableResearch = selectAgentForTask({
+    roster: baseRoster,
+    taskKind: 'research',
+    readOnly: false,
+  });
+  assert.equal(writableResearch.cliId, 'gemini');
+  assert.doesNotMatch(writableResearch.reason, /优先只读沙箱/);
 
   // 3. Auto selection avoids usageLimited and budgetLimited CLIs and explains skipped top contenders.
   const implAvoidClaude = selectAgentForTask({
@@ -478,13 +518,14 @@ test('U1c selectAgentForTask weights readOnlySandbox for read-only tasks and avo
   assert.equal(degraded.cliId, 'claude');
   assert.match(degraded.reason, /候选均处于限额状态 \(usageLimited\)，降级选用/);
 
-  // 6. Explicit requestedAgent still overrides limitSignal, with healthy fallbacks ranked first.
+  // 6. Explicit requestedAgent still overrides limitSignal (with warning), with healthy fallbacks ranked first.
   const explicitLimited = selectAgentForTask({
     roster: withLimits({ claude: 'usageLimited', codex: 'budgetLimited' }),
     requestedAgent: 'claude',
     taskKind: 'implementation',
   });
   assert.equal(explicitLimited.cliId, 'claude');
+  assert.match(explicitLimited.reason, /当前处于限额状态 usageLimited/);
   assert.equal(explicitLimited.fallbacks.at(-1), 'codex');
 });
 

@@ -899,6 +899,8 @@ export interface OrchestrationDispatchRecord {
   providerSessionId?: string;
   /** Headless Workers only: permission tier, network access, and sub-Worker opt-in. */
   workerPolicy?: AgentSessionPolicy;
+  /** Transport-independent read-only intent (preserved for PTY Workers and PTY fallbacks). */
+  readOnly?: boolean;
   workerNetwork?: boolean;
   allowSubWorkers?: boolean;
   /**

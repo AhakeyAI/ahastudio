@@ -144,8 +144,10 @@ export function formatSharedRunContextBlock(
   taskSpec: string,
   mcpEnabled: boolean,
   cliCommand: string,
+  options?: { readOnly?: boolean },
 ): string {
   if (!shared) return '';
+  const readOnlyRecipient = Boolean(options?.readOnly);
   const sections: string[] = [];
   const normalizedSpec = taskSpec.replace(/\s+/g, ' ').trim();
   const objective = shared.runObjective ? collapseSingleLine(shared.runObjective, 220) : '';
@@ -154,8 +156,10 @@ export function formatSharedRunContextBlock(
   }
   const allPeers = shared.activePeers ?? [];
   const peerLabel = (p: SharedRunPeerSummary) => `@${p.role.replace(/^@+/, '')} (${collapseSingleLine(p.taskTitle, 72)})`;
-  const owners = allPeers.filter((p) => p.writable !== false && Boolean(p.files?.length));
-  const peers = allPeers.filter((p) => !(p.writable !== false && Boolean(p.files?.length))).slice(0, 6);
+  const owners = readOnlyRecipient ? [] : allPeers.filter((p) => p.writable !== false && Boolean(p.files?.length));
+  const peers = readOnlyRecipient
+    ? allPeers.slice(0, 6)
+    : allPeers.filter((p) => !(p.writable !== false && Boolean(p.files?.length))).slice(0, 6);
   if (owners.length > 0) {
     sections.push('- Territory Map (sibling Workers own these files; do not edit them. To change a shared interface, first post the contract change on the board and mention its owner):');
     for (const owner of owners) {
@@ -186,7 +190,9 @@ export function formatSharedRunContextBlock(
   if (Buffer.byteLength(block, 'utf8') <= SHARED_RUN_CONTEXT_MAX_BYTES) {
     return block;
   }
-  const hint = '\n… Shared context truncated. Ask the coordinator for the full file assignments before editing.';
+  const hint = readOnlyRecipient
+    ? '\n… Shared context truncated.'
+    : '\n… Shared context truncated. Ask the coordinator for the full file assignments before editing.';
   return clipUtf8Bytes(block, SHARED_RUN_CONTEXT_MAX_BYTES - Buffer.byteLength(hint)).trimEnd() + hint;
 }
 
@@ -195,6 +201,7 @@ export function formatStructuredTaskBody(input: {
   taskContext?: OrchestrationTaskContext | null;
   sharedContext?: SharedRunContext | null;
   mcpEnabled?: boolean;
+  readOnly?: boolean;
   cliCommand?: string;
   maxFileBodyBytes?: number;
   sanitizeText?: (text: string) => string;
@@ -207,6 +214,7 @@ export function formatStructuredTaskBody(input: {
     spec,
     Boolean(input.mcpEnabled),
     input.cliCommand?.trim() || 'aha',
+    { readOnly: Boolean(input.readOnly) },
   ));
   if (!ctx && !sharedBlock) {
     return spec;
