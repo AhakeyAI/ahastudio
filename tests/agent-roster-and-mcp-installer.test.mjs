@@ -340,18 +340,26 @@ test('selectAgentForTask handles explicit aliases, auto taskKind affinity, heter
   assert.equal(reviewFromClaude.model, 'gpt-5-codex');
   assert.equal(reviewFromClaude.effort, 'medium');
 
-  // Heterogeneous review: when coordinator is codex, strongly prefer another CLI (grok).
+  // Heterogeneous review: when coordinator is codex, strongly prefer another CLI with readOnlySandbox (claude);
+  // falls back to grok when no readOnlySandbox alternative is available.
   assert.throws(() => selectAgentForTask({ roster, taskKind: 'review', authorCliIds: roster.map(a => a.cliId) }), /独立/);
   const reviewFromCodex = selectAgentForTask({
     roster,
     taskKind: 'review',
     coordinatorCliId: 'codex',
   });
-  assert.equal(reviewFromCodex.cliId, 'grok');
+  assert.equal(reviewFromCodex.cliId, 'claude');
+  assert.equal(reviewFromCodex.fallbacks[0], 'grok');
   assert.ok(reviewFromCodex.fallbacks.includes('codex'));
+  assert.equal(
+    selectAgentForTask({ roster, taskKind: 'review', coordinatorCliId: 'codex', excludeCliIds: ['claude'] }).cliId,
+    'grok',
+  );
 
-  // Research/docs prefer gemini.
-  assert.equal(selectAgentForTask({ roster, taskKind: 'research' }).cliId, 'gemini');
+  // Read-only research prefers readOnlySandbox CLIs (claude -> codex) before falling back to gemini; docs stays gemini.
+  assert.equal(selectAgentForTask({ roster, taskKind: 'research' }).cliId, 'claude');
+  assert.equal(selectAgentForTask({ roster, taskKind: 'research', excludeCliIds: ['claude'] }).cliId, 'codex');
+  assert.equal(selectAgentForTask({ roster, taskKind: 'research', excludeCliIds: ['claude', 'codex'] }).cliId, 'gemini');
   assert.equal(selectAgentForTask({ roster, taskKind: 'docs' }).cliId, 'gemini');
 
   // Architecture/implementation prefer claude.
@@ -382,6 +390,102 @@ test('selectAgentForTask handles explicit aliases, auto taskKind affinity, heter
   assert.throws(() => selectAgentForTask({ roster: allDisabled }), /禁用/);
   const noneInstalled = roster.map((entry) => ({ ...entry, installed: false, available: false }));
   assert.throws(() => selectAgentForTask({ roster: noneInstalled }), /未检测到已安装/);
+});
+
+test('U1c selectAgentForTask weights readOnlySandbox for read-only tasks and avoids memory-state limitSignal without breaking heterogeneity', () => {
+  const baseRoster = buildAgentRoster({
+    inventory: [
+      { id: 'claude', label: 'Claude Code', command: 'claude', binaryPath: '/bin/claude', installed: true },
+      { id: 'codex', label: 'Codex', command: 'codex', binaryPath: '/bin/codex', installed: true },
+      { id: 'gemini', label: 'Gemini CLI', command: 'gemini', binaryPath: '/bin/gemini', installed: true },
+      { id: 'antigravity', label: 'Antigravity', command: 'agy', binaryPath: '/bin/agy', installed: true },
+      { id: 'grok', label: 'Grok', command: 'grok', binaryPath: '/bin/grok', installed: true },
+      { id: 'pi', label: 'Pi', command: 'pi', binaryPath: '/bin/pi', installed: true },
+    ],
+  });
+  const withLimits = (limits) =>
+    baseRoster.map((entry) => ({ ...entry, limitSignal: limits[entry.cliId] ?? null }));
+
+  // 1. Read-only sandbox weighting for research/review, never applied to writable task kinds.
+  const researchPick = selectAgentForTask({ roster: baseRoster, taskKind: 'research' });
+  assert.equal(researchPick.cliId, 'claude');
+  assert.match(researchPick.reason, /优先只读沙箱/);
+  const researchFallbackCodex = selectAgentForTask({
+    roster: baseRoster,
+    taskKind: 'research',
+    excludeCliIds: ['claude'],
+  });
+  assert.equal(researchFallbackCodex.cliId, 'codex');
+  assert.match(researchFallbackCodex.reason, /优先只读沙箱/);
+
+  // 2. readOnlySandbox never overrides heterogeneous review against coordinatorCliId even vs lowest-affinity CLI.
+  const codexAndPi = baseRoster.filter((entry) => entry.cliId === 'codex' || entry.cliId === 'pi');
+  const reviewVsPi = selectAgentForTask({ roster: codexAndPi, taskKind: 'review', coordinatorCliId: 'codex' });
+  assert.equal(reviewVsPi.cliId, 'pi');
+
+  // 3. Auto selection avoids usageLimited and budgetLimited CLIs and explains skipped top contenders.
+  const implAvoidClaude = selectAgentForTask({
+    roster: withLimits({ claude: 'usageLimited' }),
+    taskKind: 'implementation',
+  });
+  assert.equal(implAvoidClaude.cliId, 'antigravity');
+  assert.match(implAvoidClaude.reason, /避开已限额 CLI \(claude\)/);
+  assert.equal(implAvoidClaude.fallbacks.at(-1), 'claude');
+
+  const researchAvoidClaude = selectAgentForTask({
+    roster: withLimits({ claude: 'budgetLimited' }),
+    taskKind: 'research',
+  });
+  assert.equal(researchAvoidClaude.cliId, 'codex');
+  assert.match(researchAvoidClaude.reason, /优先只读沙箱/);
+  assert.match(researchAvoidClaude.reason, /避开已限额 CLI \(claude\)/);
+
+  // Unrelated lower-ranked limited CLI does not clutter selection reason.
+  const implUnrelatedLimit = selectAgentForTask({
+    roster: withLimits({ grok: 'usageLimited' }),
+    taskKind: 'implementation',
+  });
+  assert.equal(implUnrelatedLimit.cliId, 'claude');
+  assert.doesNotMatch(implUnrelatedLimit.reason, /避开已限额/);
+
+  // 4. Review avoids limited non-author when another non-author is healthy,
+  //    but NEVER violates Red Line 6 when the only non-author is limited.
+  const reviewAvoidLimited = selectAgentForTask({
+    roster: withLimits({ grok: 'usageLimited' }),
+    taskKind: 'review',
+    coordinatorCliId: 'claude',
+    authorCliId: 'codex',
+  });
+  assert.equal(reviewAvoidLimited.cliId, 'claude');
+  assert.match(reviewAvoidLimited.reason, /避开已限额 CLI \(grok\)/);
+
+  const codexAndLimitedClaude = withLimits({ claude: 'usageLimited' }).filter(
+    (entry) => entry.cliId === 'codex' || entry.cliId === 'claude',
+  );
+  const reviewMustStillAvoidAuthor = selectAgentForTask({
+    roster: codexAndLimitedClaude,
+    taskKind: 'review',
+    authorCliId: 'codex',
+  });
+  assert.equal(reviewMustStillAvoidAuthor.cliId, 'claude');
+  assert.match(reviewMustStillAvoidAuthor.reason, /降级选用/);
+
+  // 5. All candidates limited: gracefully degrades instead of throwing.
+  const allLimited = baseRoster
+    .filter((entry) => entry.cliId === 'claude' || entry.cliId === 'codex')
+    .map((entry) => ({ ...entry, limitSignal: 'usageLimited' }));
+  const degraded = selectAgentForTask({ roster: allLimited, taskKind: 'implementation' });
+  assert.equal(degraded.cliId, 'claude');
+  assert.match(degraded.reason, /候选均处于限额状态 \(usageLimited\)，降级选用/);
+
+  // 6. Explicit requestedAgent still overrides limitSignal, with healthy fallbacks ranked first.
+  const explicitLimited = selectAgentForTask({
+    roster: withLimits({ claude: 'usageLimited', codex: 'budgetLimited' }),
+    requestedAgent: 'claude',
+    taskKind: 'implementation',
+  });
+  assert.equal(explicitLimited.cliId, 'claude');
+  assert.equal(explicitLimited.fallbacks.at(-1), 'codex');
 });
 
 test('AgentMcpInstaller handles launch-managed Claude/Codex and refreshes bridge server', (t) => {

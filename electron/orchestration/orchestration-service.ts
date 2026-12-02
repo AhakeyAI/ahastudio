@@ -1613,9 +1613,14 @@ export class OrchestrationService {
 
   private buildWorkerDispatchBrief(input: BuildDispatchPreambleInput): string {
     const run = input.runId ? this.store.getRun(input.runId) : undefined;
+    const sharedForSiblings = run ? this.buildSharedRunContextForDispatch(run, input.dispatchId) : null;
+    const hasParallelWritableSiblings =
+      input.hasParallelWritableSiblings ??
+      Boolean(sharedForSiblings?.activePeers?.some((peer) => peer.writable !== false));
     const { preamble, briefFilePath } = buildDispatchPreambleWithBrief({
       ...input,
-      sharedContext: run && !input.isFollowUp ? this.buildSharedRunContextForDispatch(run, input.dispatchId) : null,
+      sharedContext: !input.isFollowUp ? sharedForSiblings : null,
+      hasParallelWritableSiblings,
       briefsDir: this.store.getBriefsDir(),
       cliCommand: this.cliCommand,
       dispatchCapability: this.store.getDispatchCapability(input.dispatchId),
@@ -1639,17 +1644,23 @@ export class OrchestrationService {
       if (head.id === excludeDispatchId || seenHeads.has(head.id)) continue;
       seenHeads.add(head.id);
       const isReview = Boolean(head.reviewOfDispatchId || head.reviewOfRunId);
+      const isReadOnly =
+        isReview ||
+        head.isDetachedReviewWorktree === true ||
+        head.workerPolicy === 'read-only' ||
+        (head.workerPolicy === undefined && (head.taskKind === 'research' || head.taskKind === 'review'));
       const peerTask = this.store.getTask(head.taskId);
       // A settled writer still owns its files until they are integrated or it is released.
-      const files = isReview || (firewall && (firewall.targetDispatchIds.has(head.id) || firewall.targetTaskIds.has(head.taskId)))
+      const files = isReadOnly || (firewall && (firewall.targetDispatchIds.has(head.id) || firewall.targetTaskIds.has(head.taskId)))
         ? [] : (peerTask?.taskContext?.files ?? []).map((file) => this.store.redactDispatchCredentials(file));
-      const holdsTerritory = files.length > 0 && !head.releasedAt && head.integrationStatus !== 'merged';
+      const holdsTerritory = !isReadOnly && files.length > 0 && !head.releasedAt && head.integrationStatus !== 'merged';
       if (!ACTIVE_DISPATCH_STATUSES.has(head.status) && !holdsTerritory) continue;
       const role = this.delegation.resolveRoleNameForDispatch(head) || head.id;
       activePeers.push({
         role: this.store.redactDispatchCredentials(role),
         taskTitle: this.store.redactDispatchCredentials(peerTask?.taskTitle || head.taskId),
         ...(holdsTerritory ? { files } : {}),
+        ...(isReadOnly ? { writable: false } : {}),
       });
     }
 

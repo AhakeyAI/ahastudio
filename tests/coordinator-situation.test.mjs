@@ -75,7 +75,7 @@ test('the situation lists open Workers, collapses integrated ones and points to 
   assert.ok(long.length <= COORDINATOR_SITUATION_MAX_CHARS);
 });
 
-test('the Worker preamble carries the territory map and working rules, which reviewers do not get', () => {
+test('the Worker preamble scopes sibling territory constraints to parallel writable siblings and uses non-micromanaging rules', () => {
   const base = {
     taskId: 'task_1', dispatchId: 'ctx_1', runId: 'run_1', taskSpec: 'Build the endpoint',
     coordinatorHandle: 'run:run_1', workerHandle: 'w1', mcpEnabled: true, role: 'api',
@@ -91,13 +91,45 @@ test('the Worker preamble carries the territory map and working rules, which rev
   assert.match(preamble, /Territory Map \(sibling Workers own these files; do not edit them/);
   assert.match(preamble, /  - @ui \(Login form\): src\/Login\.tsx, src\/login\.css/);
   assert.match(preamble, /Active Peers: @docs \(Write docs\)/);
-  for (const rule of ['spend ~30 seconds checking', '3-line plan', 'post the contract change on the board first',
-    'same error survives 2 attempts', 'outcome "blocked"', '`uncertainties`']) assert.ok(preamble.includes(rule), rule);
+  for (const rule of [
+    'Verify key task assumptions against the codebase',
+    'share a brief plan via `post_message`',
+    'Parallel writable siblings are active',
+    'post the contract change on the board first',
+    'stuck looping on the same blocker',
+    'outcome "blocked"',
+    '`uncertainties`',
+  ]) assert.ok(preamble.includes(rule), rule);
+  assert.doesNotMatch(preamble, /spend ~30 seconds|3-line plan|same error survives 2 attempts/);
+
+  // Solo writable Worker (no parallel writable siblings) gets no sibling file-territory wall.
+  const solo = buildDispatchPreambleWithBrief({ ...base, sharedContext: null }).preamble;
+  assert.doesNotMatch(solo, /Territory Map|Parallel writable siblings|assigned file boundary/);
+  assert.match(solo, /Verify key task assumptions/);
+  assert.match(solo, /share a brief plan via `post_message`/);
+  assert.match(solo, /`uncertainties`/);
+
+  // Read-only siblings (writable: false) never populate Territory Map or trigger the sibling edit boundary rule.
+  const onlyReadOnlyPeers = buildDispatchPreambleWithBrief({
+    ...base,
+    sharedContext: {
+      activePeers: [{ role: 'scout', taskTitle: 'Trace auth', files: ['src/auth.ts'], writable: false }],
+      latestBoardSeq: 4,
+    },
+  }).preamble;
+  assert.match(onlyReadOnlyPeers, /Active Peers: @scout \(Trace auth\)/);
+  assert.doesNotMatch(onlyReadOnlyPeers, /Territory Map|Parallel writable siblings|assigned file boundary/);
+
+  // Read-only research Workers skip edit-only rules while keeping pushback, stuck reporting, and uncertainties.
+  const readOnlyWorker = buildDispatchPreambleWithBrief({ ...base, readOnly: true }).preamble;
+  assert.doesNotMatch(readOnlyWorker, /share a brief plan|Parallel writable siblings|assigned file boundary/);
+  assert.match(readOnlyWorker, /Verify key task assumptions/);
+  assert.match(readOnlyWorker, /`uncertainties`/);
 
   const many = Array.from({ length: 7 }, (_, i) => ({ role: 'owner' + i, taskTitle: 'Task', files: ['src/' + i + '.ts'] }));
   const withOwners = activePeers => buildDispatchPreambleWithBrief({ ...base, headless: true, sharedContext: { activePeers } }).preamble;
   assert.match(withOwners(many), /@owner6 .*src\/6\.ts/);
   assert.match(withOwners(many.map(peer => ({ ...peer, files: ['long-path/'.repeat(45)] }))), /Ask the coordinator for the full file assignments/);
   const review = buildDispatchPreambleWithBrief({ ...base, reviewer: true }).preamble;
-  assert.doesNotMatch(review, /3-line plan|uncertainties/);
+  assert.doesNotMatch(review, /share a brief plan|assigned file boundary|uncertainties|outcome "blocked"/);
 });

@@ -35,6 +35,13 @@ export interface BuildDispatchPreambleInput {
   role?: string | null;
   /** Adversarial reviewers get their own protocol, not the author-side working rules. */
   reviewer?: boolean;
+  /** Read-only research/scouting Workers do not edit files and skip edit-only working rules. */
+  readOnly?: boolean;
+  /**
+   * Whether parallel writable sibling Workers are active or hold unmerged territory in this Run.
+   * When omitted, derived from `sharedContext.activePeers` (any peer with `writable !== false`).
+   */
+  hasParallelWritableSiblings?: boolean;
 }
 
 export interface BuildDispatchPreambleResult {
@@ -162,6 +169,10 @@ function renderDispatchPreamble(
       : input.isFollowUp
         ? `[Worker ${input.dispatchId} · Follow-Up]`
         : `[Worker ${input.dispatchId}]`;
+    const hasParallelWritableSiblings =
+      input.hasParallelWritableSiblings ??
+      Boolean(!input.isFollowUp && input.sharedContext?.activePeers?.some((peer) => peer.writable !== false));
+    const showEditRules = !input.reviewer && !input.readOnly;
     const lines: string[] = [
       header,
       ...(input.worktreePath ? [`Workspace: ${input.worktreePath}`] : []),
@@ -176,10 +187,14 @@ function renderDispatchPreamble(
       `- Board: mention only the member who must act next (e.g. hand off to the next sibling @role), and cite earlier posts by #seq instead of pasting them.`,
       `- Never write \`[done]\` in posts or summaries; \`report_done\` alone marks your task finished.`,
       ...(input.reviewer ? [] : [
-        `- Before editing, spend ~30 seconds checking the task's assumptions against the code. If one is wrong or a clearly better approach exists, say so with \`ask_coordinator\` before you start.`,
-        `- For a medium or large change, first post a 3-line plan (files, approach, checks) with \`post_message\`, then keep working without waiting for approval.`,
-        `- Stay inside your own files. If you must change a sibling's file or a shared interface, post the contract change on the board first.`,
-        `- If the same error survives 2 attempts without progress, stop and call \`report_done\` with outcome "blocked": list what you ruled out and exactly where you are stuck, so the coordinator can hand the task to a stronger model or another agent.`,
+        `- Verify key task assumptions against the codebase; if a core premise is wrong or a clearly better approach exists, raise it with \`ask_coordinator\`.`,
+        ...(showEditRules ? [
+          `- For substantial or multi-file changes with non-obvious tradeoffs, share a brief plan via \`post_message\` so the coordinator can course-correct early, then keep working without waiting for approval.`,
+        ] : []),
+        ...(showEditRules && hasParallelWritableSiblings ? [
+          `- Parallel writable siblings are active: keep edits within your assigned file boundary; if you must change a sibling's file or a shared interface, post the contract change on the board first and mention its @owner.`,
+        ] : []),
+        `- If you are stuck looping on the same blocker with no new hypothesis to test, stop and call \`report_done\` with outcome "blocked" (note what you ruled out and the exact blocker) so the coordinator can escalate or hand off.`,
         `- In \`report_done\`, put anything you are unsure about or could not verify here (e.g. checks that could not run) in \`uncertainties\`.`,
       ]),
       ...(input.leaveUncommitted

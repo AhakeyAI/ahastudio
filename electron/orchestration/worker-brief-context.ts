@@ -31,6 +31,8 @@ export interface SharedRunPeerSummary {
   taskTitle: string;
   /** Files the Coordinator assigned to this sibling; listed in the territory map when present. */
   files?: readonly string[];
+  /** False for read-only siblings (e.g. research scouts, reviewers) that cannot conflict on file edits. */
+  writable?: boolean;
 }
 
 export interface SharedRunBoardPostSummary {
@@ -152,8 +154,8 @@ export function formatSharedRunContextBlock(
   }
   const allPeers = shared.activePeers ?? [];
   const peerLabel = (p: SharedRunPeerSummary) => `@${p.role.replace(/^@+/, '')} (${collapseSingleLine(p.taskTitle, 72)})`;
-  const owners = allPeers.filter((p) => p.files?.length);
-  const peers = allPeers.filter((p) => !p.files?.length).slice(0, 6);
+  const owners = allPeers.filter((p) => p.writable !== false && Boolean(p.files?.length));
+  const peers = allPeers.filter((p) => !(p.writable !== false && Boolean(p.files?.length))).slice(0, 6);
   if (owners.length > 0) {
     sections.push('- Territory Map (sibling Workers own these files; do not edit them. To change a shared interface, first post the contract change on the board and mention its owner):');
     for (const owner of owners) {

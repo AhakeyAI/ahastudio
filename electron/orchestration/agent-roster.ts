@@ -209,6 +209,15 @@ function affinityScore(cliId: string, taskKind?: OrchestrationTaskKind | null): 
   return 0;
 }
 
+const READ_ONLY_TASK_KINDS = new Set<OrchestrationTaskKind>(['research', 'review']);
+const LIMITED_CLI_PENALTY = -200;
+const REVIEW_AVOID_AUTHOR_BONUS = 60;
+const REVIEW_AVOID_COORDINATOR_WITH_AUTHOR_BONUS = 36;
+const REVIEW_AVOID_COORDINATOR_ONLY_BONUS = 65;
+const READ_ONLY_SANDBOX_BONUS = 30;
+const PREFER_IDLE_BONUS = 12;
+const MCP_READY_TIE_BREAKER = 0.5;
+
 function rankCandidates(
   candidates: readonly OrchestrationAgentRosterEntry[],
   opts: {
@@ -217,8 +226,17 @@ function rankCandidates(
     authorCliIds?: ReadonlySet<string>;
     preferIdle?: boolean;
   },
-): Array<{ entry: OrchestrationAgentRosterEntry; score: number; heterogeneousReview: boolean; usedIdleBoost: boolean }> {
+): Array<{
+  entry: OrchestrationAgentRosterEntry;
+  score: number;
+  index: number;
+  heterogeneousReview: boolean;
+  usedIdleBoost: boolean;
+  usedReadOnlySandboxBoost: boolean;
+  penalizedByLimit: boolean;
+}> {
   const authorSet = opts.authorCliIds ?? new Set<string>();
+  const isReadOnlyTask = Boolean(opts.taskKind && READ_ONLY_TASK_KINDS.has(opts.taskKind));
   return candidates
     .map((entry, index) => {
       let score = affinityScore(entry.cliId, opts.taskKind);
@@ -226,26 +244,42 @@ function rankCandidates(
       if (opts.taskKind === 'review') {
         if (authorSet.size > 0) {
           if (!authorSet.has(entry.cliId)) {
-            score += 60;
+            score += REVIEW_AVOID_AUTHOR_BONUS;
             heterogeneousReview = true;
           }
           if (opts.coordinatorCliId && entry.cliId !== opts.coordinatorCliId) {
-            score += 20;
+            score += REVIEW_AVOID_COORDINATOR_WITH_AUTHOR_BONUS;
           }
         } else if (opts.coordinatorCliId && entry.cliId !== opts.coordinatorCliId) {
-          score += 50;
+          score += REVIEW_AVOID_COORDINATOR_ONLY_BONUS;
           heterogeneousReview = true;
         }
       }
+      const usedReadOnlySandboxBoost = Boolean(isReadOnlyTask && entry.readOnlySandbox);
+      if (usedReadOnlySandboxBoost) {
+        score += READ_ONLY_SANDBOX_BONUS;
+      }
       const usedIdleBoost = Boolean(opts.preferIdle && entry.idlePanes.length > 0);
       if (usedIdleBoost) {
-        score += 12;
+        score += PREFER_IDLE_BONUS;
+      }
+      const penalizedByLimit = Boolean(entry.limitSignal);
+      if (penalizedByLimit) {
+        score += LIMITED_CLI_PENALTY;
       }
       // Small tie-breaker that never overrides task affinity, review heterogeneity, or idle preference.
       if (entry.mcpReady) {
-        score += 0.5;
+        score += MCP_READY_TIE_BREAKER;
       }
-      return { entry, score, index, heterogeneousReview, usedIdleBoost };
+      return {
+        entry,
+        score,
+        index,
+        heterogeneousReview,
+        usedIdleBoost,
+        usedReadOnlySandboxBoost,
+        penalizedByLimit,
+      };
     })
     .sort((a, b) => (b.score !== a.score ? b.score - a.score : a.index - b.index));
 }
@@ -354,6 +388,15 @@ export function selectAgentForTask(opts: SelectAgentForTaskOptions): SelectedAge
     preferIdle: opts.preferIdle,
   });
   const top = ranked[0];
+  const skippedLimitedCliIds = !top.penalizedByLimit
+    ? ranked
+        .filter((item) => {
+          if (!item.penalizedByLimit) return false;
+          const unpenalized = item.score - LIMITED_CLI_PENALTY;
+          return unpenalized > top.score || (unpenalized === top.score && item.index < top.index);
+        })
+        .map((item) => item.entry.cliId)
+    : [];
   const reasons: string[] = [];
   if (top.heterogeneousReview) {
     if (authorCliIds.size > 0) {
@@ -361,6 +404,14 @@ export function selectAgentForTask(opts: SelectAgentForTaskOptions): SelectedAge
     } else if (coordinatorCliId) {
       reasons.push(`异构评审（避开协调者 ${coordinatorCliId}）`);
     }
+  }
+  if (top.usedReadOnlySandboxBoost) {
+    reasons.push('优先只读沙箱');
+  }
+  if (skippedLimitedCliIds.length > 0) {
+    reasons.push(`避开已限额 CLI (${skippedLimitedCliIds.join('/')})`);
+  } else if (top.penalizedByLimit) {
+    reasons.push(`候选均处于限额状态 (${top.entry.limitSignal})，降级选用`);
   }
   if (opts.taskKind) {
     reasons.push(`匹配任务类型 ${opts.taskKind}`);

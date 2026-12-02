@@ -857,14 +857,17 @@ test('a running Worker is handed off only with stopIfActive, and never while its
   // A finished turn without report_done leaves the dispatch open.
   await until(() => app.launches[0]?.turns?.length && !app.service.workers.codexWorkers.get(source.assigneeHandle)?.busy);
 
-  // A sibling's dispatch names the files the builder owns.
+  // A solo Worker gets no sibling territory lock, whereas a parallel sibling sees the builder's Territory Map and boundary rule.
+  const soloPrompt = app.launches[0].turns[0].prompt;
+  assert.doesNotMatch(soloPrompt, /Territory Map|Parallel writable siblings|assigned file boundary/);
   const sibling = await app.call(SESSION_A, 'delegate-task', { role: 'ui', task: 'Build the form', agent: 'claude', worktree: false });
   assert.equal(sibling.ok, true, sibling.error);
   await until(() => app.launches[1]?.turns?.length);
   const siblingPrompt = app.launches[1].turns[0].prompt;
   assert.match(siblingPrompt, /Territory Map \(sibling Workers own these files/);
   assert.match(siblingPrompt, /- @builder \([^)]*\): src\/api\.ts, src\/types\.ts/);
-  assert.match(siblingPrompt, /3-line plan/);
+  assert.match(siblingPrompt, /share a brief plan via `post_message`/);
+  assert.match(siblingPrompt, /Parallel writable siblings are active/);
   await until(() => !app.service.workers.codexWorkers.get(sibling.result.dispatch.assigneeHandle)?.busy);
   const launchesBefore = app.launches.length;
 
@@ -897,6 +900,43 @@ test('a running Worker is handed off only with stopIfActive, and never while its
   assert.equal(app.store.getDispatchContext(source.id).status, 'failed', 'the running dispatch was stopped first');
   assert.deepEqual(handed.result.dispatch.authorCliIds, ['grok', 'claude']);
   await until(() => app.launches.at(-1).report);
+});
+
+test('a read-only research sibling neither claims writable file territory nor triggers sibling edit locks on a solo writer', async (t) => {
+  const app = await serviceSetup(t);
+  const repo = plainRepo(app.dir);
+  app.sessions.set(SESSION_A, { cwd: repo, provider: 'claude', active: true, idle: true, network: false, policy: 'full-auto' });
+  app.scenario = 'normal';
+
+  const scout = await app.call(SESSION_A, 'delegate-task', {
+    role: 'scout', task: 'Trace API entry points', taskKind: 'research', agent: 'claude', worktree: false,
+    files: ['src/api.ts'],
+  });
+  assert.equal(scout.ok, true, scout.error);
+  await until(() => app.launches[0]?.turns?.length);
+  const scoutPrompt = app.launches[0].turns[0].prompt;
+  assert.doesNotMatch(scoutPrompt, /share a brief plan|Parallel writable siblings|assigned file boundary/);
+
+  const writer = await app.call(SESSION_A, 'delegate-task', {
+    role: 'builder', task: 'Implement API', agent: 'grok', worktree: false,
+    files: ['src/api.ts'],
+  });
+  assert.equal(writer.ok, true, writer.error);
+  await until(() => app.launches[1]?.turns?.length);
+  const writerPrompt = app.launches[1].turns[0].prompt;
+  assert.match(writerPrompt, /Active Peers: @scout/);
+  assert.doesNotMatch(writerPrompt, /Territory Map|Parallel writable siblings|assigned file boundary/);
+
+  const secondWriter = await app.call(SESSION_A, 'delegate-task', {
+    role: 'ui', task: 'Build UI', agent: 'claude', worktree: false,
+  });
+  assert.equal(secondWriter.ok, true, secondWriter.error);
+  await until(() => app.launches[2]?.turns?.length);
+  const secondPrompt = app.launches[2].turns[0].prompt;
+  assert.match(secondPrompt, /Territory Map \(sibling Workers own these files/);
+  assert.match(secondPrompt, /- @builder \([^)]*\): src\/api\.ts/);
+  assert.doesNotMatch(secondPrompt, /- @scout \([^)]*\): src\/api\.ts/);
+  assert.match(secondPrompt, /Parallel writable siblings are active/);
 });
 
 function gitOut(cwdPath, ...args) {

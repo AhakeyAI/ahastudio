@@ -1457,6 +1457,7 @@ export class OrchestrationWorkerLifecycleService {
       leaveUncommitted: ctx.executionMode === 'codex-app-server' && workerPolicy !== 'read-only',
       role: preambleRole,
       reviewer: Boolean(ctx.reviewOfDispatchId || ctx.reviewOfRunId),
+      readOnly: workerPolicy === 'read-only',
     });
 
     let preamble = makePreamble();
@@ -2670,6 +2671,13 @@ export class OrchestrationWorkerLifecycleService {
       headless: Boolean(session),
       leaveUncommitted: controls !== null && controls.policy !== 'read-only',
       role: followUpRole,
+      reviewer: Boolean(nextCtx.reviewOfDispatchId || nextCtx.reviewOfRunId),
+      readOnly:
+        controls !== null
+          ? controls.policy === 'read-only'
+          : settledDispatch.workerPolicy === 'read-only' ||
+            (settledDispatch.workerPolicy === undefined &&
+              (settledDispatch.taskKind === 'research' || settledDispatch.taskKind === 'review')),
     });
 
     if (session) {
