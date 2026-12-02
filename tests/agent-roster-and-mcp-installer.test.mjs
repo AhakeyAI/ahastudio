@@ -488,16 +488,76 @@ test('U1c selectAgentForTask weights readOnlySandbox for read-only tasks and avo
   assert.equal(implUnrelatedLimit.cliId, 'claude');
   assert.doesNotMatch(implUnrelatedLimit.reason, /避开已限额/);
 
-  // 4. Review avoids limited non-author when another non-author is healthy,
-  //    but NEVER violates Red Line 6 when the only non-author is limited.
+  // 4. Review avoids author AND coordinator by preferring healthy third-party CLIs before falling back to coordinator,
+  //    and NEVER violates Red Line 6 when the only non-author is limited.
+  const authorCodexCoordClaudePi = baseRoster.filter(
+    (entry) => entry.cliId === 'codex' || entry.cliId === 'claude' || entry.cliId === 'pi',
+  );
+  const reviewThirdPartyOverCoord = selectAgentForTask({
+    roster: authorCodexCoordClaudePi,
+    taskKind: 'review',
+    coordinatorCliId: 'claude',
+    authorCliId: 'codex',
+    preferIdle: false,
+  });
+  assert.equal(reviewThirdPartyOverCoord.cliId, 'pi');
+  assert.match(reviewThirdPartyOverCoord.reason, /避开实现者 codex 与协调者 claude/);
+
+  const reviewThirdPartyLimitedFallbackCoord = selectAgentForTask({
+    roster: authorCodexCoordClaudePi.map((entry) => ({
+      ...entry,
+      limitSignal: entry.cliId === 'pi' ? 'usageLimited' : null,
+    })),
+    taskKind: 'review',
+    coordinatorCliId: 'claude',
+    authorCliId: 'codex',
+    preferIdle: false,
+  });
+  assert.equal(reviewThirdPartyLimitedFallbackCoord.cliId, 'claude');
+  assert.match(reviewThirdPartyLimitedFallbackCoord.reason, /避开已限额 CLI \(pi\)/);
+
   const reviewAvoidLimited = selectAgentForTask({
     roster: withLimits({ grok: 'usageLimited' }),
     taskKind: 'review',
     coordinatorCliId: 'claude',
     authorCliId: 'codex',
   });
-  assert.equal(reviewAvoidLimited.cliId, 'claude');
+  assert.equal(reviewAvoidLimited.cliId, 'antigravity');
   assert.match(reviewAvoidLimited.reason, /避开已限额 CLI \(grok\)/);
+  assert.match(reviewAvoidLimited.reason, /避开实现者 codex 与协调者 claude/);
+
+  // 4b. Explicit policy="read-only" excludes non-sandboxed CLIs BEFORE limit ranking, and refuses explicit non-sandboxed picks.
+  const limitedCodexAndHealthyGrok = withLimits({ codex: 'usageLimited' }).filter(
+    (entry) => entry.cliId === 'codex' || entry.cliId === 'grok',
+  );
+  const explicitReadOnlySkipsUnsupported = selectAgentForTask({
+    roster: limitedCodexAndHealthyGrok,
+    taskKind: 'debug',
+    policy: 'read-only',
+  });
+  assert.equal(explicitReadOnlySkipsUnsupported.cliId, 'codex');
+  assert.match(explicitReadOnlySkipsUnsupported.reason, /降级选用/);
+
+  assert.throws(
+    () =>
+      selectAgentForTask({
+        roster: baseRoster.filter((entry) => entry.cliId === 'grok' || entry.cliId === 'gemini'),
+        taskKind: 'debug',
+        policy: 'read-only',
+      }),
+    (err) => err?.code === 'operation_rejected',
+  );
+
+  assert.throws(
+    () =>
+      selectAgentForTask({
+        roster: baseRoster,
+        requestedAgent: 'gemini',
+        taskKind: 'debug',
+        policy: 'read-only',
+      }),
+    (err) => err?.code === 'operation_rejected' && /cannot enforce the read-only policy/i.test(err.message),
+  );
 
   const codexAndLimitedClaude = withLimits({ claude: 'usageLimited' }).filter(
     (entry) => entry.cliId === 'codex' || entry.cliId === 'claude',

@@ -1071,6 +1071,7 @@ export class OrchestrationLifecycleStore extends OrchestrationStoreSlice {
     authorCliIds?: readonly string[];
     workerPolicy?: AgentSessionPolicy;
     readOnly?: boolean;
+    hadWriteAccess?: boolean;
     workerNetwork?: boolean;
     allowSubWorkers?: boolean;
     assigneeHandle: string;
@@ -1224,6 +1225,7 @@ export class OrchestrationLifecycleStore extends OrchestrationStoreSlice {
         ...(input.allowSubWorkers ? { allowSubWorkers: true } : {}),
       } : {}),
       ...(typeof input.readOnly === 'boolean' ? { readOnly: input.readOnly } : {}),
+      ...(input.hadWriteAccess ? { hadWriteAccess: true } : {}),
       assigneePaneId: input.assigneePaneId ?? null,
       processIncarnation: input.processIncarnation ?? null,
       worktreePath: resolvedWorktreePath,
@@ -1333,6 +1335,10 @@ export class OrchestrationLifecycleStore extends OrchestrationStoreSlice {
     if (!ctx || ctx.executionMode !== 'codex-app-server') return null;
     let changed = false;
     if (patch.workerPolicy !== undefined && ctx.workerPolicy !== patch.workerPolicy) {
+      const wasWritable = ctx.workerPolicy !== 'read-only' && ctx.readOnly !== true;
+      if (wasWritable && patch.workerPolicy === 'read-only' && !ctx.releasedAt && ctx.integrationStatus !== 'merged') {
+        ctx.hadWriteAccess = true;
+      }
       ctx.workerPolicy = patch.workerPolicy;
       ctx.readOnly = patch.workerPolicy === 'read-only';
       changed = true;
@@ -1514,7 +1520,11 @@ export class OrchestrationLifecycleStore extends OrchestrationStoreSlice {
     return { ...ctx };
   }
 
-  switchUnacceptedCodexDispatchToPane(dispatchId: string, ptyId: string): OrchestrationDispatchRecord {
+  switchUnacceptedCodexDispatchToPane(
+    dispatchId: string,
+    ptyId: string,
+    options?: { readOnly?: boolean },
+  ): OrchestrationDispatchRecord {
     const ctx = this.state.dispatches.get(dispatchId);
     if (!ctx || ctx.executionMode !== 'codex-app-server' || ctx.startObservation !== 'pending' ||
         !ACTIVE_DISPATCH_STATUSES.has(ctx.status) || this.getActiveDispatchForIdentity(ptyId, ptyId)) {
@@ -1529,6 +1539,7 @@ export class OrchestrationLifecycleStore extends OrchestrationStoreSlice {
     delete ctx.workerPolicy;
     delete ctx.workerNetwork;
     delete ctx.allowSubWorkers;
+    ctx.readOnly = Boolean(options?.readOnly);
     ctx.updatedAt = this.now();
     this.persist();
     return { ...ctx };

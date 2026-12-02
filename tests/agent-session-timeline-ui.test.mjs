@@ -282,11 +282,19 @@ test('dispatch prompts split into the task body and the orchestration wrapper', 
   assert.match(writableFollowUp.system, /Do not run `git commit`/);
 
   const readOnlyScout = model.splitDispatchPrompt(buildDispatchPreamble({
-    ...base, taskSpec: 'Map callers', mcpEnabled: true, headless: true, role: 'scout', readOnly: true,
+    ...base, taskSpec: 'Map callers', mcpEnabled: true, headless: true, role: 'scout', readOnly: true, readOnlyIntent: true,
   }));
   assert.equal(readOnlyScout.body, 'Map callers');
+  assert.match(readOnlyScout.system, /Read-only sandbox:/);
   assert.match(readOnlyScout.system, /Verify key task assumptions/);
   assert.doesNotMatch(readOnlyScout.system, /Parallel writable siblings/);
+
+  const unsandboxedScout = model.splitDispatchPrompt(buildDispatchPreamble({
+    ...base, taskSpec: 'Map callers in terminal', mcpEnabled: true, headless: false, role: 'scout', readOnly: false, readOnlyIntent: true,
+  }));
+  assert.equal(unsandboxedScout.body, 'Map callers in terminal');
+  assert.match(unsandboxedScout.system, /Read-only task \(no sandbox enforcement on this terminal\):/);
+  assert.doesNotMatch(unsandboxedScout.system, /Parallel writable siblings|share a brief plan/);
 
   // Archived pre-U1c (U1b) prompt still splits cleanly in AgentSessionView.
   const archivedU1b = model.splitDispatchPrompt([

@@ -35,11 +35,13 @@ export interface BuildDispatchPreambleInput {
   role?: string | null;
   /** Adversarial reviewers get their own protocol, not the author-side working rules. */
   reviewer?: boolean;
-  /** Read-only research/scouting Workers do not edit files and skip edit-only working rules. */
+  /** Launch-enforced read-only sandbox; skips edit-only rules and Territory Map edit locks. */
   readOnly?: boolean;
+  /** Requested read-only task (even on an unsandboxed PTY); adds an explicit non-edit instruction. */
+  readOnlyIntent?: boolean;
   /**
    * Whether parallel writable sibling Workers are active or hold unmerged territory in this Run.
-   * When omitted, derived from `sharedContext.activePeers` (any peer with `writable !== false`).
+   * When omitted, derived from `sharedContext.activePeers` (any peer that can write or holds unmerged changes).
    */
   hasParallelWritableSiblings?: boolean;
 }
@@ -172,8 +174,14 @@ function renderDispatchPreamble(
         : `[Worker ${input.dispatchId}]`;
     const hasParallelWritableSiblings =
       input.hasParallelWritableSiblings ??
-      Boolean(!input.isFollowUp && input.sharedContext?.activePeers?.some((peer) => peer.writable !== false));
-    const showEditRules = !input.reviewer && !input.readOnly;
+      Boolean(
+        !input.isFollowUp &&
+          input.sharedContext?.activePeers?.some(
+            (peer) => peer.writable !== false || peer.holdsUnmergedChanges === true,
+          ),
+      );
+    const showEditRules = !input.reviewer && !input.readOnly && !input.readOnlyIntent;
+    const showReadOnlyNotice = !input.reviewer && Boolean(input.readOnly || input.readOnlyIntent);
     const lines: string[] = [
       header,
       ...(input.worktreePath ? [`Workspace: ${input.worktreePath}`] : []),
@@ -187,6 +195,13 @@ function renderDispatchPreamble(
       `- When finished or blocked, call MCP tool \`report_done\` with outcome & brief summary.`,
       `- Board: mention only the member who must act next (e.g. hand off to the next sibling @role), and cite earlier posts by #seq instead of pasting them.`,
       `- Never write \`[done]\` in posts or summaries; \`report_done\` alone marks your task finished.`,
+      ...(showReadOnlyNotice
+        ? [
+            input.readOnly
+              ? `- Read-only sandbox: inspect and report findings only; do not modify workspace files.`
+              : `- Read-only task (no sandbox enforcement on this terminal): inspect and report findings only; do not modify workspace files.`,
+          ]
+        : []),
       ...(input.reviewer ? [] : [
         `- Verify key task assumptions against the codebase; if a core premise is wrong or a clearly better approach exists, raise it with \`ask_coordinator\`.`,
         ...(showEditRules ? [
@@ -232,6 +247,13 @@ function renderDispatchPreamble(
     input.isFollowUp ? '=== END FOLLOW-UP INSTRUCTIONS ===' : '=== END TASK SPECIFICATION ===',
     '',
     '=== ORCHESTRATION PROTOCOL ===',
+    ...(!input.reviewer && (input.readOnly || input.readOnlyIntent)
+      ? [
+          input.readOnly
+            ? `- Read-only sandbox: inspect and report findings only; do not modify workspace files.`
+            : `- Read-only task (no sandbox enforcement on this terminal): inspect and report findings only; do not modify workspace files.`,
+        ]
+      : []),
     `- Ask coordinator if requirements are ambiguous (waits for reply):`,
     `  ${cli} orchestration ask ${fromFlag} --to ${input.coordinatorHandle} --question "<question>" --wait${capabilityFlag}`,
     `- Escalate an unresolvable blocker:`,

@@ -124,15 +124,41 @@ test('the Worker preamble scopes sibling territory constraints to parallel writa
   const readOnlyWorker = buildDispatchPreambleWithBrief({
     ...base,
     readOnly: true,
+    readOnlyIntent: true,
     sharedContext: {
       activePeers: [{ role: 'ui', taskTitle: 'Login form', files: ['src/Login.tsx'] }],
       latestBoardSeq: 4,
     },
   }).preamble;
   assert.match(readOnlyWorker, /Active Peers: @ui \(Login form\)/);
+  assert.match(readOnlyWorker, /Read-only sandbox: inspect and report findings only; do not modify workspace files\./);
   assert.doesNotMatch(readOnlyWorker, /Territory Map|do not edit them|share a brief plan|Parallel writable siblings|assigned file boundary/);
   assert.match(readOnlyWorker, /Verify key task assumptions/);
   assert.match(readOnlyWorker, /`uncertainties`/);
+
+  // Unsandboxed plain-terminal read-only task explicitly tells the Worker not to edit files and skips edit-planning rules.
+  const unsandboxedReadOnly = buildDispatchPreambleWithBrief({
+    ...base,
+    readOnly: false,
+    readOnlyIntent: true,
+    sharedContext: {
+      activePeers: [{ role: 'ui', taskTitle: 'Login form', files: ['src/Login.tsx'] }],
+      latestBoardSeq: 4,
+    },
+  }).preamble;
+  assert.match(unsandboxedReadOnly, /Read-only task \(no sandbox enforcement on this terminal\): inspect and report findings only; do not modify workspace files\./);
+  assert.doesNotMatch(unsandboxedReadOnly, /share a brief plan|Parallel writable siblings|assigned file boundary/);
+
+  // A sibling lowered to read-only while holding unmerged edits STILL populates Territory Map and triggers parallel-sibling boundaries.
+  const downgradedSibling = buildDispatchPreambleWithBrief({
+    ...base,
+    sharedContext: {
+      activePeers: [{ role: 'api', taskTitle: 'API refactor', files: ['src/api.ts'], writable: false, holdsUnmergedChanges: true }],
+      latestBoardSeq: 4,
+    },
+  }).preamble;
+  assert.match(downgradedSibling, /Territory Map[\s\S]*@api \(API refactor\): src\/api\.ts/);
+  assert.match(downgradedSibling, /Parallel writable siblings are active/);
 
   const many = Array.from({ length: 7 }, (_, i) => ({ role: 'owner' + i, taskTitle: 'Task', files: ['src/' + i + '.ts'] }));
   const withOwners = activePeers => buildDispatchPreambleWithBrief({ ...base, headless: true, sharedContext: { activePeers } }).preamble;

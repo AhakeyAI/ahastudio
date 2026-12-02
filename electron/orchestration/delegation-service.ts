@@ -4,6 +4,7 @@ import type { TerminalRuntimeTracker } from '../terminal-runtime-tracker.js';
 import type { AgentSessionPolicy } from './agent-session-driver.js';
 import {
   headlessWorkerControlsError,
+  headlessWorkerSupports,
   isHeadlessWorkerDriver,
 } from './headless-workers.js';
 import type { OrchestrationBoardService } from './board-service.js';
@@ -407,16 +408,12 @@ export class OrchestrationDelegationService {
 
     if (this.host.selectAgentForTaskDep && roster.length > 0) {
       let selection: OrchestrationAgentSelectionResult;
-      const effectiveReadOnly =
-        workerPolicy !== undefined
-          ? workerPolicy === 'read-only'
-          : effectiveTaskKind === 'review' || effectiveTaskKind === 'research';
       try {
         selection = this.host.selectAgentForTaskDep({
           roster,
           requestedAgent,
           taskKind: effectiveTaskKind ?? null,
-          readOnly: effectiveReadOnly,
+          ...(workerPolicy !== undefined ? { policy: workerPolicy, readOnly: workerPolicy === 'read-only' } : {}),
           coordinatorCliId,
           authorCliId,
           ...(authorCliIds && authorCliIds.length > 0 ? { authorCliIds } : {}),
@@ -442,7 +439,18 @@ export class OrchestrationDelegationService {
       resolvedAgent = normalizeWorkerCliId(requestedAgent);
       selectionReason = 'explicit';
     } else {
-      const firstAvailable = roster.find((entry) => entry.available);
+      const eligibleRoster =
+        workerPolicy === 'read-only'
+          ? roster.filter((entry) => entry.available && (entry.readOnlySandbox ?? headlessWorkerSupports(entry.cliId, 'read-only')))
+          : roster.filter((entry) => entry.available);
+      if (workerPolicy === 'read-only' && roster.length > 0 && eligibleRoster.length === 0) {
+        throw new OrchestrationError(
+          'operation_rejected',
+          '没有支持策略 "read-only" 的可用 Coding Agent；请启用支持只读沙箱的 CLI（如 Codex 或 Claude Code），或改用不强制 policy="read-only" 的派发。',
+          { policy: 'read-only' },
+        );
+      }
+      const firstAvailable = eligibleRoster[0];
       resolvedAgent = firstAvailable?.cliId ?? coordinatorCliId ?? 'claude';
       selectionReason = firstAvailable ? 'roster-default' : 'default';
       if (!resolvedModel && firstAvailable?.defaultModel) {
@@ -451,8 +459,8 @@ export class OrchestrationDelegationService {
       if (!resolvedEffort && firstAvailable?.defaultEffort) {
         resolvedEffort = firstAvailable.defaultEffort;
       }
-      fallbacks = roster
-        .filter((entry) => entry.available && entry.cliId !== resolvedAgent)
+      fallbacks = eligibleRoster
+        .filter((entry) => entry.cliId !== resolvedAgent)
         .map((entry) => entry.cliId);
     }
 
@@ -596,6 +604,12 @@ export class OrchestrationDelegationService {
               ...(workerNetwork !== undefined ? { network: workerNetwork } : {}),
             });
             if (unsupported) throw new OrchestrationError('operation_rejected', unsupported, { proposalId: held.proposal.id });
+          } else if (workerPolicy === 'read-only') {
+            throw new OrchestrationError(
+              'operation_rejected',
+              `${resolvedAgent} Workers run in a plain terminal and cannot enforce the read-only policy.`,
+              { proposalId: held.proposal.id },
+            );
           }
           if (allowSubWorkers && this.host.resolveCallerDepth(from) + 1 >= this.host.maxDepth) allowSubWorkers = false;
         }
@@ -714,9 +728,14 @@ export class OrchestrationDelegationService {
           ...(started.briefBoardSeq !== undefined ? { briefBoardSeq: started.briefBoardSeq } : {}),
         };
       } catch (err) {
-        const canRetryFallback =
+        const retryableError =
           err instanceof OrchestrationError &&
-          err.code === 'terminal_unavailable' &&
+          (err.code === 'terminal_unavailable' ||
+            (requestedAgent.toLowerCase() === 'auto' &&
+              err.code === 'operation_rejected' &&
+              err.data?.retryableAutoFallback === true));
+        const canRetryFallback =
+          retryableError &&
           err.data?.launchNeedsReconciliation !== true &&
           !input.terminal?.trim() &&
           i + 1 < candidates.length;

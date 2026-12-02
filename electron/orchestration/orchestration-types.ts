@@ -448,8 +448,10 @@ export interface OrchestrationDispatchRecord {
   residentAfterIntegration?: { targetBranch: string; integratedBranchOid: string | null; integratedSnapshotOid: string } | null;
   /** Headless Workers only. Records without them are read-only exactly when the timeline says so, with network off. */
   workerPolicy?: AgentSessionPolicy;
-  /** Transport-independent read-only intent (preserved for PTY Workers and PTY fallbacks). */
+  /** Whether the Worker's launch mode enforces a read-only sandbox (headless read-only or sandboxed Codex PTY). */
   readOnly?: boolean;
+  /** True when a Worker in this unmerged wave had write capability before its permission tier was lowered to read-only. */
+  hadWriteAccess?: boolean;
   workerNetwork?: boolean;
   allowSubWorkers?: boolean;
   /**

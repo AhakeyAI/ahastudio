@@ -31,8 +31,10 @@ export interface SharedRunPeerSummary {
   taskTitle: string;
   /** Files the Coordinator assigned to this sibling; listed in the territory map when present. */
   files?: readonly string[];
-  /** False for read-only siblings (e.g. research scouts, reviewers) that cannot conflict on file edits. */
+  /** False for siblings whose next turns run in a read-only sandbox. */
   writable?: boolean;
+  /** True when a sibling still holds unmerged edits/territory (even if its next turns were lowered to read-only). */
+  holdsUnmergedChanges?: boolean;
 }
 
 export interface SharedRunBoardPostSummary {
@@ -156,10 +158,12 @@ export function formatSharedRunContextBlock(
   }
   const allPeers = shared.activePeers ?? [];
   const peerLabel = (p: SharedRunPeerSummary) => `@${p.role.replace(/^@+/, '')} (${collapseSingleLine(p.taskTitle, 72)})`;
-  const owners = readOnlyRecipient ? [] : allPeers.filter((p) => p.writable !== false && Boolean(p.files?.length));
+  const ownsTerritory = (p: SharedRunPeerSummary) =>
+    Boolean(p.files?.length) && (p.writable !== false || p.holdsUnmergedChanges === true);
+  const owners = readOnlyRecipient ? [] : allPeers.filter(ownsTerritory);
   const peers = readOnlyRecipient
     ? allPeers.slice(0, 6)
-    : allPeers.filter((p) => !(p.writable !== false && Boolean(p.files?.length))).slice(0, 6);
+    : allPeers.filter((p) => !ownsTerritory(p)).slice(0, 6);
   if (owners.length > 0) {
     sections.push('- Territory Map (sibling Workers own these files; do not edit them. To change a shared interface, first post the contract change on the board and mention its owner):');
     for (const owner of owners) {

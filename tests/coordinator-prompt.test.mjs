@@ -68,7 +68,7 @@ test('U1c puts Step 0 triage ladder, three veto gates, parallel topologies, and 
   ]) {
     assert.ok(prompt.includes(clause), `missing U1c triage clause: ${clause}`);
   }
-  assert.ok(prompt.length < 4800, `coordinator prompt grew too large (${prompt.length} chars)`);
+  assert.ok(prompt.length < 4000, `coordinator prompt grew too large (${prompt.length} chars)`);
 });
 
 test('U1c delegate_task schema emphasizes disjoint files, upstream codeDeps, and locally executable acceptance checks', () => {

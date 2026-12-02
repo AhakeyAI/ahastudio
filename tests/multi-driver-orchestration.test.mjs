@@ -988,70 +988,166 @@ test('delegate-task auto selection wires explicit read-only policy and live limi
   assert.equal(writableResearch.ok, true, writableResearch.error);
   assert.equal(writableResearch.result.agent, 'gemini');
   assert.doesNotMatch(writableResearch.result.selectionReason, /优先只读沙箱/);
+
+  // P2 regression: when ONLY limited codex and healthy grok exist, explicit policy="read-only" on debug
+  // must filter out unsupported grok BEFORE limit ranking and still start codex headlessly.
+  const codexAndGrok = roster.filter((entry) => entry.cliId === 'codex' || entry.cliId === 'grok');
+  const app2 = await serviceSetup(t, {
+    allowPtySpawn: true,
+    listCodingAgents: () => codexAndGrok,
+    selectAgentForTask,
+    isMcpEnabledForCli: () => true,
+  });
+  const repo2 = plainRepo(app2.dir);
+  app2.sessions.set(SESSION_A, { cwd: repo2, provider: 'codex', active: true, idle: true, network: false, policy: 'full-auto' });
+  app2.scenario = 'normal';
+  const seed = await app2.call(SESSION_A, 'delegate-task', {
+    role: 'seed', task: 'Seed limit', agent: 'codex', worktree: false,
+  });
+  assert.equal(seed.ok, true, seed.error);
+  const seedHandle = seed.result.dispatch.assigneeHandle;
+  t.mock.method(app2.service.workers, 'getWorkerGoalLimit', (id) => (id === seedHandle ? 'usageLimited' : undefined));
+
+  const limitedCodexReadOnly = await app2.call(SESSION_A, 'delegate-task', {
+    role: 'ro-debug', task: 'Inspect crash', taskKind: 'debug', policy: 'read-only', agent: 'auto', worktree: false,
+  });
+  assert.equal(limitedCodexReadOnly.ok, true, limitedCodexReadOnly.error);
+  assert.equal(limitedCodexReadOnly.result.agent, 'codex');
+  assert.equal(limitedCodexReadOnly.result.dispatch.readOnly, true);
+  assert.match(limitedCodexReadOnly.result.selectionReason, /降级选用/);
 });
 
-test('PTY read-only debug workers preserve readOnly across persistence/follow-ups, read-only scouts skip Territory Map edit locks, and settled unmerged file-less writers still count as parallel siblings', async (t) => {
+test('P1: explicit policy="read-only" refuses unsandboxed PTYs and fallbacks; implied read-only PTYs emit non-edit notice and keep sibling territory', async (t) => {
   const app = await serviceSetup(t, { allowPtySpawn: true, isMcpEnabledForCli: () => true });
   const repo = plainRepo(app.dir);
   app.sessions.set(SESSION_A, { cwd: repo, provider: 'claude', active: true, idle: true, network: false, policy: 'full-auto' });
   app.scenario = 'normal';
 
-  // 1. Non-headless PTY worker with taskKind="debug" + policy="read-only" persists readOnly=true.
-  const diag = await app.call(SESSION_A, 'delegate-task', {
-    role: 'diag', task: 'Inspect auth race', taskKind: 'debug', policy: 'read-only', agent: 'gemini', worktree: false,
+  // 1. Explicit policy="read-only" on plain-terminal Gemini MUST be rejected before spawning any PTY.
+  const refusedGemini = await app.call(SESSION_A, 'delegate-task', {
+    role: 'bad-ro', task: 'Inspect auth race', taskKind: 'debug', policy: 'read-only', agent: 'gemini', worktree: false,
     files: ['src/auth.ts'],
   });
-  assert.equal(diag.ok, true, diag.error);
-  const diagDispatch = diag.result.dispatch;
-  assert.equal(diagDispatch.readOnly, true);
-  assert.equal(diagDispatch.workerPolicy, undefined);
+  assert.equal(refusedGemini.ok, false);
+  assert.equal(refusedGemini.code, 'operation_rejected');
+  assert.equal(app.spawnCalls.length, 0);
 
-  // Verify readOnly persists cleanly across store export + reload without schema bump.
+  // 2. Explicit policy="read-only" on headless Claude that fails not_accepted MUST NOT fall back to an unsandboxed PTY.
+  app.scenario = 'refuse';
+  const refusedFallback = await app.call(SESSION_A, 'delegate-task', {
+    role: 'ro-claude-refuse', task: 'Inspect safely', taskKind: 'debug', policy: 'read-only', agent: 'claude', worktree: false,
+  });
+  assert.equal(refusedFallback.ok, false);
+  assert.equal(refusedFallback.code, 'operation_rejected');
+  assert.equal(app.spawnCalls.length, 0);
+  app.scenario = 'normal';
+
+  // 3. Implied read-only on plain-terminal Gemini (taskKind="research", no explicit policy) launches a plain PTY with
+  //    readOnly=false (not sandboxed), includes an explicit non-edit instruction, and sibling writers DO NOT ignore its territory.
+  const plainScout = await app.call(SESSION_A, 'delegate-task', {
+    role: 'plain-scout', task: 'Inspect auth race', taskKind: 'research', agent: 'gemini', worktree: false,
+    files: ['src/auth.ts'],
+  });
+  assert.equal(plainScout.ok, true, plainScout.error);
+  assert.equal(plainScout.result.dispatch.readOnly, false);
+  const plainScoutPrompt = app.ptyWrites.map((w) => w.data).join('');
+  assert.match(plainScoutPrompt, /Read-only task \(no sandbox enforcement on this terminal\): inspect and report findings only; do not modify workspace files\./);
+  assert.doesNotMatch(plainScoutPrompt, /share a brief plan|Parallel writable siblings/);
+
+  const besidePlain = await app.call(SESSION_A, 'delegate-task', {
+    role: 'beside-plain', task: 'Edit feature', agent: 'grok', worktree: false,
+  });
+  assert.equal(besidePlain.ok, true, besidePlain.error);
+  const besideLaunch = app.launches.at(-1);
+  await until(() => besideLaunch?.turns?.length);
+  assert.match(besideLaunch.turns[0].prompt, /Territory Map[\s\S]*@plain-scout.*src\/auth\.ts/);
+  assert.match(besideLaunch.turns[0].prompt, /Parallel writable siblings are active/);
+});
+
+test('P2: sandboxed read-only scouts skip Territory Map edit locks, and lowering a writer to read-only preserves unmerged territory until release', async (t) => {
+  const app = await serviceSetup(t, { allowPtySpawn: true, isMcpEnabledForCli: () => true });
+  const repo = plainRepo(app.dir);
+  app.sessions.set(SESSION_A, { cwd: repo, provider: 'claude', active: true, idle: true, network: false, policy: 'full-auto' });
+  app.scenario = 'normal';
+
+  // 1. Sandboxed headless read-only Worker persists readOnly=true, emits Read-only sandbox notice, and does not lock a solo writer.
+  const sandboxedScout = await app.call(SESSION_A, 'delegate-task', {
+    role: 'sandbox-scout', task: 'Trace calls', taskKind: 'debug', policy: 'read-only', agent: 'claude', worktree: false,
+    files: ['src/trace.ts'],
+  });
+  assert.equal(sandboxedScout.ok, true, sandboxedScout.error);
+  assert.equal(sandboxedScout.result.dispatch.readOnly, true);
+  const scoutLaunch = app.launches.at(-1);
+  await until(() => scoutLaunch?.turns?.length);
+  assert.match(scoutLaunch.turns[0].prompt, /Read-only sandbox: inspect and report findings only; do not modify workspace files\./);
+
   await app.service.waitForPendingWrites();
   const reloaded = new OrchestrationStore({ resolveFile: () => join(app.dir, 'state.json') });
   reloaded.load();
-  assert.equal(reloaded.getDispatchContext(diagDispatch.id)?.readOnly, true);
+  assert.equal(reloaded.getDispatchContext(sandboxedScout.result.dispatch.id)?.readOnly, true);
 
-  // 2. A solo writable Worker started while @diag is active must NOT treat @diag as a writable sibling.
   app.scenario = 'report';
   const builder = await app.call(SESSION_A, 'delegate-task', {
-    role: 'builder', task: 'Implement feature', agent: 'grok', worktree: false,
+    role: 'builder', task: 'Implement API', agent: 'claude', worktree: false, files: ['src/api.ts'],
   });
   assert.equal(builder.ok, true, builder.error);
-  await until(() => app.launches[0]?.turns?.length);
-  const builderPrompt = app.launches[0].turns[0].prompt;
-  assert.match(builderPrompt, /Active Peers: @diag/);
-  assert.doesNotMatch(builderPrompt, /Territory Map|Parallel writable siblings|assigned file boundary/);
-
-  // 3. Settle @diag and send a follow-up: PTY follow-up must keep readOnly=true (no edit-only rules).
-  const diagDone = await app.call(diagDispatch.assigneePaneId, 'worker-done-self', { summary: 'Found race' });
-  assert.equal(diagDone.ok, true, diagDone.error);
-  const writesBeforeFollowUp = app.ptyWrites.length;
-  const followUp = await app.call(SESSION_A, 'role-message', { role: 'diag', message: 'Check retry path too' });
-  assert.equal(followUp.ok, true, followUp.error);
-  const followUpWrite = app.ptyWrites.slice(writesBeforeFollowUp).map((w) => w.data).join('');
-  assert.match(followUpWrite, /Check retry path too/);
-  assert.doesNotMatch(followUpWrite, /share a brief plan|Parallel writable siblings|assigned file boundary/);
-
-  // 4. @builder settled (completed) WITHOUT declared files and is still unmerged/unreleased.
+  const builderLaunch = app.launches.at(-1);
+  await until(() => builderLaunch?.turns?.length);
+  assert.match(builderLaunch.turns[0].prompt, /Active Peers:.*@sandbox-scout/);
+  assert.doesNotMatch(builderLaunch.turns[0].prompt, /Territory Map|Parallel writable siblings|assigned file boundary/);
   await until(() => app.store.getDispatchContext(builder.result.dispatch.id)?.status === 'completed');
+
+  // 2. Lowering @builder's permission tier to read-only while its edits are still unmerged MUST preserve its territory
+  //    and parallel-sibling signal for subsequent writable Workers (both before and after a read-only follow-up).
+  await until(() => !app.service.workers.codexWorkers.get(builder.result.dispatch.assigneeHandle)?.busy);
+  const lowered = app.service.workerUpdateControls({ dispatchId: builder.result.dispatch.id, policy: 'read-only' });
+  assert.equal(lowered.policy, 'read-only');
+  assert.equal(lowered.dispatch.readOnly, true);
+  assert.equal(lowered.dispatch.hadWriteAccess, true);
+
   app.scenario = 'normal';
-  const secondWriter = await app.call(SESSION_A, 'delegate-task', {
+  const uiAfterDowngrade = await app.call(SESSION_A, 'delegate-task', {
     role: 'ui', task: 'Build UI', agent: 'claude', worktree: false, files: ['src/ui.tsx'],
   });
-  assert.equal(secondWriter.ok, true, secondWriter.error);
-  await until(() => app.launches[1]?.turns?.length);
-  assert.match(app.launches[1].turns[0].prompt, /Parallel writable siblings are active/);
+  assert.equal(uiAfterDowngrade.ok, true, uiAfterDowngrade.error);
+  const uiLaunch = app.launches.at(-1);
+  await until(() => uiLaunch?.turns?.length);
+  assert.match(uiLaunch.turns[0].prompt, /Territory Map[\s\S]*@builder.*src\/api\.ts/);
+  assert.match(uiLaunch.turns[0].prompt, /Parallel writable siblings are active/);
 
-  // 5. A read-only scout started AFTER writable @ui (which declared files) must NOT receive Territory Map edit locks.
+  // Even after @builder takes a read-only follow-up turn, the new lineage head keeps hadWriteAccess=true until integrated/released.
+  const roFollowUp = await app.call(SESSION_A, 'role-message', { role: 'builder', message: 'Summarize your API notes without editing' });
+  assert.equal(roFollowUp.ok, true, roFollowUp.error);
+  const builderHead = app.store.resolveDispatchLineage(builder.result.dispatch.id);
+  assert.equal(builderHead.readOnly, true);
+  assert.equal(builderHead.hadWriteAccess, true);
+  assert.match(builderLaunch.turns.at(-1).prompt, /Read-only sandbox:/);
+
+  // 3. A read-only scout started AFTER writable @ui (which declared files) must NOT receive Territory Map edit locks.
   const lateScout = await app.call(SESSION_A, 'delegate-task', {
-    role: 'scout', task: 'Check callers', taskKind: 'research', agent: 'claude', worktree: false,
+    role: 'late-scout', task: 'Check callers', taskKind: 'research', agent: 'claude', worktree: false,
   });
   assert.equal(lateScout.ok, true, lateScout.error);
-  await until(() => app.launches[2]?.turns?.length);
-  const lateScoutPrompt = app.launches[2].turns[0].prompt;
+  const lateScoutLaunch = app.launches.at(-1);
+  await until(() => lateScoutLaunch?.turns?.length);
+  const lateScoutPrompt = lateScoutLaunch.turns[0].prompt;
   assert.match(lateScoutPrompt, /Active Peers:.*@ui/);
   assert.doesNotMatch(lateScoutPrompt, /Territory Map|do not edit them|Parallel writable siblings|assigned file boundary/);
+
+  // 4. Stopping and releasing both @builder and @ui clears their unmerged territory; a new solo writer sees no sibling boundary lock.
+  for (const role of ['builder', 'ui']) {
+    const stopped = await app.call(SESSION_A, 'role-manage', { role, action: 'stop', force: true });
+    assert.equal(stopped.ok, true, `${role} stop: ${stopped.error}`);
+    const released = await app.call(SESSION_A, 'role-manage', { role, action: 'release', force: true });
+    assert.equal(released.ok, true, `${role} release: ${released.error}`);
+  }
+  const freshSolo = await app.call(SESSION_A, 'delegate-task', {
+    role: 'fresh-solo', task: 'Solo refactor', agent: 'grok', worktree: false,
+  });
+  assert.equal(freshSolo.ok, true, freshSolo.error);
+  const soloLaunch = app.launches.at(-1);
+  await until(() => soloLaunch?.turns?.length);
+  assert.doesNotMatch(soloLaunch.turns[0].prompt, /Territory Map|Parallel writable siblings|assigned file boundary/);
 });
 
 function gitOut(cwdPath, ...args) {
