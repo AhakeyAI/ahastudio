@@ -272,7 +272,7 @@ export class OrchestrationStore implements OrchestrationUnitOfWork {
     return this.mailbox.advanceMemberCursor(runId, memberKey, patch);
   }
 
-  listBoardPosts(runId: string, opts?: { since?: number; seqs?: readonly number[]; limit?: number; matches?: (post: OrchestrationMessageRecord) => boolean }): OrchestrationMessageRecord[] {
+  listBoardPosts(runId: string, opts?: { includeUncertainties?: boolean; since?: number; seqs?: readonly number[]; limit?: number; matches?: (post: OrchestrationMessageRecord) => boolean }): OrchestrationMessageRecord[] {
     return this.mailbox.listBoardPosts(runId, opts);
   }
 

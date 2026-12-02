@@ -568,7 +568,7 @@ async function serviceSetup(t, { allowPtySpawn = false, available = () => true, 
   const approvals = [];
   const launches = [];
   const spawnCalls = [];
-  const app = { scenario: 'normal', approve: true, publications: [] };
+  const app = { scenario: 'normal', approve: true, publications: [], wakes: [], captureWakes: false };
   const service = new OrchestrationService({
     store, agentStatusStore, getDefaultCwd: () => cwd,
     settleDelayMs: 0, turnStartObserveTimeoutMs: 250, turnStopSettleMs: 10_000, handoffQuiescenceMs: 150,
@@ -617,6 +617,14 @@ async function serviceSetup(t, { allowPtySpawn = false, available = () => true, 
             launch.report = await workerHttp(workerId, 'worker-done-self', { summary: 'Reported by report_done' });
             launch.reports = (launch.reports ?? 0) + 1;
           }
+          if (scenario === 'report-unsure') {
+            const capability = store.getDispatchCapability(store.getActiveDispatchForIdentity(workerId, null).id);
+            launch.report = await workerHttp(workerId, 'worker-done-self', {
+              outcome: 'blocked', summary: 'Stuck on the path check',
+              uncertainties: ['Windows path handling untested', `  saw ${capability}  `, 'Windows path handling untested'],
+            });
+            launch.reports = (launch.reports ?? 0) + 1;
+          }
           agent.send({ jsonrpc: '2.0', id: message.id, result: { stopReason: 'end_turn' } });
         });
         const launch = { cliId, workerId, cwd: workdir, policy, env, io, child };
@@ -628,15 +636,26 @@ async function serviceSetup(t, { allowPtySpawn = false, available = () => true, 
         });
         // The fake Grok agent stands in for every CLI, but Grok itself has no read-only mode.
         const open = driver.open.bind(driver);
-        driver.open = (options) => open({ ...options, policy: options.policy === 'read-only' ? 'workspace-write' : options.policy });
+        driver.open = (options) => {
+          launch.openOptions = options;
+          return open({ ...options, policy: options.policy === 'read-only' ? 'workspace-write' : options.policy });
+        };
         const startTurn = driver.startTurn.bind(driver);
-        driver.startTurn = (turn) => startTurn({ ...turn, policy: turn.policy === 'read-only' ? 'workspace-write' : turn.policy });
+        driver.startTurn = (turn) => {
+          (launch.turns ??= []).push(turn);
+          return startTurn({ ...turn, policy: turn.policy === 'read-only' ? 'workspace-write' : turn.policy });
+        };
         return driver;
       },
     },
   });
   service.setSessionCoordinators({
     get: (id) => sessions.get(id) ?? null,
+    wake: async (id, prompt) => {
+      if (!app.captureWakes) return { status: 'not_accepted', reason: 'wakes are off in this test' };
+      app.wakes.push({ id, prompt });
+      return { status: 'accepted' };
+    },
     requestApproval: async (id, request) => {
       approvals.push({ id, ...request });
       return app.approve;
@@ -739,6 +758,145 @@ test('cross-CLI handoff keeps the worktree, starts the new agent from redacted c
   await until(() => app.store.getDispatchContext(next.id).status === 'completed');
   // The report's HTTP reply is sent after the state is durable; let it land before teardown.
   await until(() => launch.report);
+});
+
+test('a same-CLI handoff upgrades model and effort in place, carries pitfall notes, and the wake-up reports the Run state', async (t) => {
+  const app = await serviceSetup(t);
+  const repo = plainRepo(app.dir);
+  app.sessions.set(SESSION_A, { cwd: repo, provider: 'claude', active: true, idle: true, network: false, policy: 'full-auto' });
+  app.scenario = 'report-unsure';
+  app.captureWakes = true;
+  const started = await app.call(SESSION_A, 'delegate-task', { role: 'builder', task: 'Implement it', agent: 'grok', worktree: true });
+  assert.equal(started.ok, true, started.error);
+  const source = started.result.dispatch;
+  await until(() => app.store.getDispatchContext(source.id).status !== 'running' && app.launches[0].report);
+  const capability = app.store.getDispatchCapability(source.id);
+
+  // report_done uncertainties are trimmed, de-duplicated and redacted before anyone reads them.
+  const report = app.store.findLatestWorkerDoneMessage(source.id);
+  assert.deepEqual(report.artifacts.uncertainties, ['Windows path handling untested', 'saw <redacted>']);
+  assert.equal(JSON.parse(report.payload).uncertainties, undefined);
+  // The Coordinator's wake-up carries the Run state, the doubts and the next accepted step, never a credential.
+  const wake = await until(() => app.wakes.find((w) => w.prompt.includes('[Run situation')));
+  assert.equal(wake.id, SESSION_A);
+  assert.match(wake.prompt, /@builder\(grok\) settled \(blocked\)/);
+  assert.match(wake.prompt, /rework 0/);
+  assert.match(wake.prompt, /unsure: Windows path handling untested; saw <redacted>/);
+  assert.match(wake.prompt, /manage_worker\(role="@builder", action="handoff", model\/effort\/agent\)/);
+  assert.doesNotMatch(wake.prompt, new RegExp(capability));
+
+  const board = await app.call(SESSION_A, 'board-read', { runId: source.runId });
+  assert.match(board.result.formatted, /Uncertainties:\n- Windows path handling untested/);
+
+
+  const tooHigh = await app.call(SESSION_A, 'role-manage', { role: 'builder', action: 'handoff', effort: 'ultra' });
+  assert.equal(tooHigh.ok, false);
+  assert.equal(app.launches.length, 1, 'an effort the CLI lacks starts nothing');
+
+  app.scenario = 'normal';
+  const sibling = await app.call(SESSION_A, 'delegate-task', { role: 'ui', task: 'Inspect forms', agent: 'claude', files: ['ui.ts'], worktree: false });
+  assert.ok(sibling.ok, sibling.error);
+  const privateBoard = await app.workerHttp(sibling.result.dispatch.assigneeHandle, 'board-read', { seqs: [report.boardSeq] });
+  assert.ok(privateBoard.ok, privateBoard.error);
+  assert.equal(privateBoard.result.posts.length, 1);
+  assert.doesNotMatch(JSON.stringify(privateBoard.result), /Windows path handling untested|uncertainties/);
+  app.scenario = 'edit-report';
+  const handed = await app.call(SESSION_A, 'role-manage', {
+    role: 'builder', action: 'handoff', model: 'grok-4', effort: 'high', notes: ['Ruled out: the cache layer'],
+  });
+  assert.equal(handed.ok, true, handed.error);
+  const next = handed.result.dispatch;
+  assert.equal(handed.result.stoppedFirst, false);
+  assert.match(next.assigneeHandle, /^grok-worker-/);
+  assert.notEqual(next.assigneeHandle, source.assigneeHandle);
+  assert.deepEqual([next.cliId, next.model, next.effort], ['grok', 'grok-4', 'high']);
+  assert.deepEqual(next.authorCliIds, ['grok'], 'the same CLI does not grow the author set');
+  const launch = app.launches.at(-1);
+  assert.equal(launch.openOptions.model, 'grok-4');
+  assert.equal(launch.turns[0].effort, 'high');
+  const prompt = launch.io.seen.find((m) => m.method === 'session/prompt').params.prompt.map((block) => block.text ?? '').join('');
+  assert.match(prompt, /@ui .*ui\.ts/);
+  assert.doesNotMatch(app.store.getTask(next.taskId).spec, /Pitfall Notes|Windows path handling untested/);
+  assert.match(prompt, /continuing this task on Grok with model grok-4, effort high/);
+  assert.match(prompt, /### Pitfall Notes[^\n]*\n- Ruled out: the cache layer\n- Unsure: Windows path handling untested\n- Unsure: saw <redacted>/);
+  assert.match(prompt, /### What the previous agent reported\n- worker_done [^\n]+ \(blocked\)\n  Stuck on the path check/);
+  assert.doesNotMatch(prompt, new RegExp(capability));
+  const [record] = app.store.listWorkerHandoffs({ runId: source.runId });
+  assert.deepEqual([record.fromCli, record.toCli, record.toModel, record.toEffort, record.status], ['grok', 'grok', 'grok-4', 'high', 'completed']);
+  const fact = app.store.listObservationFacts({ runId: source.runId }).filter((f) => f.kind === 'handoff').at(-1);
+  assert.deepEqual([fact.data.toModel, fact.data.toEffort], ['grok-4', 'high']);
+
+  await until(() => launch.report && !app.service.workers.codexWorkers.get(next.assigneeHandle)?.busy);
+  const again = await app.call(SESSION_A, 'role-manage', { role: 'builder', action: 'handoff', effort: 'high' });
+  assert.equal(again.ok, false);
+  assert.match(again.error, /already runs on Grok with this model and effort/);
+  app.scenario = 'normal';
+  const situation = app.service.buildCoordinatorSituation([app.store.findLatestWorkerDoneMessage(next.id)], SESSION_A);
+  assert.match(situation, /@builder[^\n]*rework 1/);
+  const review = await app.call(SESSION_A, 'delegate-task', { role: 'reviewer', reviewOf: 'builder', agent: 'claude' });
+  assert.ok(review.ok, review.error);
+  const reviewer = app.launches.at(-1);
+  await until(() => reviewer.turns?.length);
+  assert.match(reviewer.turns[0].prompt, /Implement it/);
+  assert.doesNotMatch(reviewer.turns[0].prompt, /Pitfall Notes|Windows path handling untested|Ruled out: the cache layer/);
+  const verdict = await app.workerHttp(reviewer.workerId, 'worker-done-self', { summary: 'Verified', verdict: 'pass', uncertainties: ['reviewer private doubt'] });
+  assert.ok(verdict.ok, verdict.error);
+  assert.doesNotMatch(JSON.stringify(app.store.findLatestWorkerDoneMessage(review.result.dispatch.id)), /reviewer private doubt/);
+});
+
+test('a running Worker is handed off only with stopIfActive, and never while its last turn has an unknown result', async (t) => {
+  const app = await serviceSetup(t);
+  const repo = plainRepo(app.dir);
+  app.sessions.set(SESSION_A, { cwd: repo, provider: 'claude', active: true, idle: true, network: false, policy: 'full-auto' });
+  app.scenario = 'normal';
+  const started = await app.call(SESSION_A, 'delegate-task', {
+    role: 'builder', task: 'Implement it', agent: 'grok', worktree: false, files: ['src/api.ts', 'src/types.ts'],
+  });
+  assert.equal(started.ok, true, started.error);
+  const source = started.result.dispatch;
+  // A finished turn without report_done leaves the dispatch open.
+  await until(() => app.launches[0]?.turns?.length && !app.service.workers.codexWorkers.get(source.assigneeHandle)?.busy);
+
+  // A sibling's dispatch names the files the builder owns.
+  const sibling = await app.call(SESSION_A, 'delegate-task', { role: 'ui', task: 'Build the form', agent: 'claude', worktree: false });
+  assert.equal(sibling.ok, true, sibling.error);
+  await until(() => app.launches[1]?.turns?.length);
+  const siblingPrompt = app.launches[1].turns[0].prompt;
+  assert.match(siblingPrompt, /Territory Map \(sibling Workers own these files/);
+  assert.match(siblingPrompt, /- @builder \([^)]*\): src\/api\.ts, src\/types\.ts/);
+  assert.match(siblingPrompt, /3-line plan/);
+  await until(() => !app.service.workers.codexWorkers.get(sibling.result.dispatch.assigneeHandle)?.busy);
+  const launchesBefore = app.launches.length;
+
+  const refused = await app.call(SESSION_A, 'role-manage', { role: 'builder', action: 'handoff', agent: 'claude' });
+  assert.equal(refused.ok, false);
+  assert.match(refused.error, /stopIfActive=true/);
+
+  const badModel = await app.call(SESSION_A, 'role-manage', { role: 'builder', action: 'handoff', model: 'missing-model', stopIfActive: true });
+  assert.equal(badModel.data.code, 'model_unsupported');
+  assert.equal(app.store.getDispatchContext(source.id).status, 'dispatched');
+  assert.equal(app.launches.length, launchesBefore);
+  app.store.updateDispatchStage(source.id, 'needs_reconciliation');
+  const unknown = await app.call(SESSION_A, 'role-manage', { role: 'builder', action: 'handoff', agent: 'claude', stopIfActive: true });
+  assert.equal(unknown.ok, false);
+  assert.equal(unknown.data.code, 'needs_reconciliation');
+  assert.equal(app.launches.length, launchesBefore, 'nothing restarts a turn whose result is unknown');
+  assert.equal(app.store.getDispatchContext(source.id).status, 'dispatched', 'the Worker is left as it is');
+
+  const peer = sibling.result.dispatch;
+  app.store.recordCodexDeliveryFailure(peer.id, 'unknown_acceptance');
+  app.store.failDispatch(peer.id, 'worker_stopped', { forceFailTask: true, summary: 'Worker stopped' });
+  const failedUnknown = await app.call(SESSION_A, 'role-manage', { role: 'ui', action: 'handoff', agent: 'grok', stopIfActive: true });
+  assert.equal(failedUnknown.data.code, 'needs_reconciliation');
+  assert.equal(app.launches.length, launchesBefore);
+  app.store.updateDispatchStage(source.id, 'working');
+  app.scenario = 'report';
+  const handed = await app.call(SESSION_A, 'role-manage', { role: 'builder', action: 'handoff', agent: 'claude', stopIfActive: true });
+  assert.equal(handed.ok, true, handed.error);
+  assert.equal(handed.result.stoppedFirst, true);
+  assert.equal(app.store.getDispatchContext(source.id).status, 'failed', 'the running dispatch was stopped first');
+  assert.deepEqual(handed.result.dispatch.authorCliIds, ['grok', 'claude']);
+  await until(() => app.launches.at(-1).report);
 });
 
 function gitOut(cwdPath, ...args) {
@@ -1387,6 +1545,9 @@ test('resident Worker: keepResident honors noChanges, prepareNextWave enforces q
   assert.equal(second.effort, 'high');
   await until(() => app.store.getDispatchContext(second.id).status === 'completed');
   await until(() => app.launches.at(-1).reports >= 1);
+
+  const situation = app.service.buildCoordinatorSituation([app.store.findLatestWorkerDoneMessage(second.id)], SESSION_A);
+  assert.match(situation, /@builder[^\n]*rework 0/);
 
   // 4. Integrate Wave 2 with keepResident=true, remove worktree, and verify replacement preserves model & effort.
   const integratedWave2 = await app.call(SESSION_A, 'worker-integrate', {

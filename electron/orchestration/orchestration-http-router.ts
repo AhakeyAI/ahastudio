@@ -145,6 +145,7 @@ const workerDoneSchema = z.object({
   summary: z.string().optional(),
   verdict: reviewVerdictEnum.optional(),
   findings: z.array(reviewFindingSchema).max(25).optional(),
+  uncertainties: z.array(z.string().trim().min(1).max(1_000)).max(20).optional(),
 });
 
 const workerStartSchema = z.object({
@@ -399,6 +400,7 @@ const workerDoneSelfSchema = z.object({
   summary: z.string().trim().min(1),
   verdict: reviewVerdictEnum.optional(),
   findings: z.array(reviewFindingSchema).max(25).optional(),
+  uncertainties: z.array(z.string().trim().min(1).max(1_000)).max(20).optional(),
 });
 
 const askSelfSchema = z.object({
@@ -446,6 +448,10 @@ const roleManageSchema = z.object({
   action: z.enum(['read', 'approve', 'deny', 'release', 'stop', 'handoff']),
   reason: z.string().max(4_000).optional(),
   agent: z.string().trim().min(1).max(64).optional(),
+  model: z.string().trim().min(1).max(128).optional(),
+  effort: z.string().trim().min(1).max(32).optional(),
+  notes: z.array(z.string().trim().min(1).max(400)).max(5).optional(),
+  stopIfActive: z.boolean().optional(),
   force: z.boolean().optional(),
   screen: z.boolean().optional(),
 });
@@ -1028,6 +1034,7 @@ async function runOrchestrationHttpAction(
           summary: parsed.summary,
           verdict: parsed.verdict,
           findings: parsed.findings,
+          uncertainties: parsed.uncertainties,
         });
         break;
       }
@@ -1123,6 +1130,10 @@ async function runOrchestrationHttpAction(
           action: parsed.action,
           reason: parsed.reason,
           agent: parsed.agent,
+          model: parsed.model,
+          effort: parsed.effort,
+          notes: parsed.notes,
+          stopIfActive: parsed.stopIfActive,
           force: parsed.force,
           screen: parsed.screen,
         });

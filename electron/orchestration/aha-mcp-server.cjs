@@ -470,6 +470,12 @@ function buildToolsForContext(ctx) {
                 required: ['severity', 'location', 'title', 'evidence'],
               },
             },
+            uncertainties: {
+              type: 'array',
+              maxItems: 8,
+              items: { type: 'string', maxLength: 300 },
+              description: 'Optional: boundaries you are unsure about and checks you could not run or verify here (one short line each). Only the coordinator and a successor agent see them; reviewers do not.',
+            },
           },
           required: ['summary'],
         },
@@ -574,7 +580,7 @@ function buildToolsForContext(ctx) {
     {
       name: 'manage_worker',
       description:
-        'Inspect terminal output, approve/deny a pending permission request, release resources, stop a worker, or hand a stopped/finished headless worker\'s task to another Coding Agent in the same worktree (action="handoff" with agent, e.g. when its CLI hit a usage limit) by @role (or dispatch id).',
+        'Inspect terminal output, approve/deny a pending permission request, release resources, stop a worker, or hand a headless worker\'s task over in the same worktree by @role (or dispatch id). action="handoff" continues it on another Coding Agent (agent) and/or a stronger model or effort (model, effort; the same agent is allowed), e.g. after a usage limit, a stuck Worker or a rejected review; pass stopIfActive=true to stop a running Worker first, and notes for the pitfalls the new agent must not repeat.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -593,7 +599,25 @@ function buildToolsForContext(ctx) {
           },
           agent: {
             type: 'string',
-            description: 'For action="handoff": the Coding Agent that continues the task (codex, claude, antigravity or grok).',
+            description: 'For action="handoff": the Coding Agent that continues the task (codex, claude, antigravity or grok). Omit it to keep the Worker\'s own agent and change only model/effort.',
+          },
+          model: {
+            type: 'string',
+            description: 'For action="handoff": model for the agent that continues the task (see list_coding_agents). The same agent keeps its model when omitted.',
+          },
+          effort: {
+            type: 'string',
+            description: 'For action="handoff": reasoning effort (e.g. high, xhigh) for the agent that continues the task.',
+          },
+          notes: {
+            type: 'array',
+            maxItems: 5,
+            items: { type: 'string', maxLength: 400 },
+            description: 'For action="handoff": up to 5 short pitfall lines for the new agent: approaches already ruled out, the exact stuck point, remaining risks.',
+          },
+          stopIfActive: {
+            type: 'boolean',
+            description: 'For action="handoff": stop the Worker first if it is still running (refused when its last turn has an unknown result).',
           },
           force: {
             type: 'boolean',
@@ -910,7 +934,7 @@ function formatManageWorkerText(res) {
     case 'stop':
       return `Stopped worker ${res.dispatch ? res.dispatch.id : ''} (closedPane=${Boolean(res.closedPane)}, removedWorktree=${Boolean(res.removedWorktree)}).`;
     case 'handoff':
-      return `Handed ${res.previousDispatchId || ''} to ${res.dispatch ? res.dispatch.cliId : ''} as ${res.dispatch ? res.dispatch.id : ''} (handoff ${res.handoffId || ''}); it continues in the same worktree.`;
+      return `${res.stoppedFirst ? 'Stopped and handed' : 'Handed'} ${res.previousDispatchId || ''} to ${res.dispatch ? [res.dispatch.cliId, res.dispatch.model, res.dispatch.effort].filter(Boolean).join(' / ') : ''} as ${res.dispatch ? res.dispatch.id : ''} (handoff ${res.handoffId || ''}); it continues in the same worktree.`;
     default:
       return JSON.stringify(res, null, 2);
   }
@@ -1131,6 +1155,10 @@ async function handleToolCall(name, rawArgs, activeRequests) {
         action: manageAction,
         ...(reason ? { reason } : {}),
         ...(nonEmptyStr(args.agent) ? { agent: nonEmptyStr(args.agent) } : {}),
+        ...(nonEmptyStr(args.model) ? { model: nonEmptyStr(args.model) } : {}),
+        ...(nonEmptyStr(args.effort) ? { effort: nonEmptyStr(args.effort) } : {}),
+        ...(Array.isArray(args.notes) ? { notes: args.notes.map(nonEmptyStr).filter(Boolean).slice(0, 5) } : {}),
+        ...(typeof args.stopIfActive === 'boolean' ? { stopIfActive: args.stopIfActive } : {}),
         ...(typeof args.force === 'boolean' ? { force: args.force } : {}),
         ...(typeof args.screen === 'boolean' ? { screen: args.screen } : {}),
         ...(manageAction !== 'read' ? { requestId: resolveRequestId() } : {}),
@@ -1306,6 +1334,9 @@ async function handleToolCall(name, rawArgs, activeRequests) {
         ...(outcome ? { outcome } : {}),
         ...(verdict ? { verdict } : {}),
         ...(Array.isArray(args.findings) ? { findings: args.findings } : {}),
+        ...(Array.isArray(args.uncertainties)
+          ? { uncertainties: args.uncertainties.map(nonEmptyStr).filter(Boolean).slice(0, 8) }
+          : {}),
         summary: typeof args.summary === 'string' ? args.summary : '',
       });
       if (!res.ok) return toolText(res.errorText, true);

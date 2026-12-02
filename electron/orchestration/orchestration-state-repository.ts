@@ -99,6 +99,7 @@ export function cloneMessageRecord(msg: OrchestrationMessageRecord): Orchestrati
           artifacts: {
             ...msg.artifacts,
             ...(msg.artifacts.changedFiles ? { changedFiles: [...msg.artifacts.changedFiles] } : {}),
+            ...(msg.artifacts.uncertainties ? { uncertainties: [...msg.artifacts.uncertainties] } : {}),
           },
         }
       : {}),
@@ -368,6 +369,12 @@ export function hydrateOrchestrationState(
   state.workerHandoffs.clear();
   for (const handoff of parsed.workerHandoffs ?? []) {
     if (!handoff || typeof handoff.id !== 'string' || typeof handoff.sourceDispatchId !== 'string') continue;
+    // Older handoffs embedded private author notes in the successor's persisted task spec.
+    const successor = handoff.targetDispatchId && state.dispatches.get(handoff.targetDispatchId);
+    const task = successor && state.tasks.get(successor.taskId);
+    if (task && typeof task.spec === 'string' && handoff.context) {
+      task.spec = task.spec.replace(`### Handoff Context\n\n${handoff.context}\n\n### Original Task`, '### Original Task');
+    }
     // A handoff cut off mid-way may have left a second agent running; a person decides what happens next.
     const interrupted = handoff.status === 'pending' || handoff.status === 'active';
     state.workerHandoffs.set(handoff.id, interrupted

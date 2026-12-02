@@ -785,6 +785,7 @@ export class OrchestrationBoardService {
     });
     const firewall = input.isUser ? null : this.host.getReviewFirewallContext(input.from);
     const posts = this.host.store.listBoardPosts(caller.runId, {
+      includeUncertainties: caller.isPrivileged,
       since: input.since,
       seqs: input.seqs,
       limit: input.limit,
@@ -864,6 +865,7 @@ export class OrchestrationBoardService {
 
     const firewall = this.host.getReviewFirewallContext(input.from);
     const findMatchingBatch = () => this.host.store.listBoardPosts(runId, {
+      includeUncertainties: caller.isPrivileged,
       since: explicitSince ?? readPosition(this.host.store.getMemberCursor(runId, caller.memberKey)),
       limit: 200,
       matches: (post) => {

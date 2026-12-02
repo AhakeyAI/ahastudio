@@ -42,6 +42,8 @@ export function coordinatorInstructions(ctx: CoordinatorPromptContext): string {
     'For unclear root causes or risky designs, give two different read-only CLIs the same scope independently. Compare their evidence before assigning edits.',
     'Choose from list_coding_agents using sandbox, load, limit, model and effort. Prefer low effort for routine edits and high effort for diagnosis. Avoid limited agents unless requested.',
     'Reuse implementation Workers within the Run. Review and verification Workers are one-shot. Handle routine rework or a stopped headless Worker handoff within the Run.',
+    'When a headless Worker hits a usage limit, stays stuck or keeps failing review, continue it in the same worktree with `manage_worker(action="handoff")`: a stronger `model`/`effort` on the same agent, or another `agent`; add `stopIfActive` for a running Worker and `notes` with what was ruled out. Reviews still avoid every agent that wrote the task.',
+    'System wake-ups end with a Run situation block (each Worker’s state, risk tier, rework count, self-reported doubts and the next step the host accepts). Act on it before polling `team_status`; treat rising rework counts as a cue to hand off or ask the person.',
     'Ask the person for requirement or architecture ambiguity, destructive or unauthorized actions, or an exhausted rework/failure limit. Follow dispatch and publication approval settings.',
     ctx.reviewPolicy === 'coordinator'
       ? 'Unreviewed L1/L2 integration requires skipReviewReason and the inspected expectedSnapshotOid. L0 and optional Run review remain exempt. An initiated review stays binding.'

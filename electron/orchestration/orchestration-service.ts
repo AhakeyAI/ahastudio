@@ -17,7 +17,8 @@ import {
 import { WorkerNativeQuestionManager } from './worker-native-questions.js';
 import { formatActionReceiptText } from './orchestration-text-views.js';
 import { OrchestrationBoardService, type BoardPostInput } from './board-service.js';
-import { OrchestrationWorkerLifecycleService } from './worker-lifecycle-service.js';
+import { OrchestrationWorkerLifecycleService, type WorkerHandoffInput } from './worker-lifecycle-service.js';
+import { formatCoordinatorSituation, type CoordinatorSituationWorker } from './coordinator-situation.js';
 import { OrchestrationDelegationService } from './delegation-service.js';
 import { OrchestrationIntegrationService, type OrchestrationIntegrationHost } from './integration-service.js';
 import { OrchestrationReviewService } from './review-service.js';
@@ -69,6 +70,8 @@ import {
   type OrchestrationMessageType,
   type OrchestrationPeerMessagingMode,
   type OrchestrationQuestionRecord,
+  MAX_REPORT_UNCERTAINTIES,
+  MAX_REPORT_UNCERTAINTY_CHARS,
   type OrchestrationReportArtifacts,
   type OrchestrationReviewFinding,
   type OrchestrationReviewVerdict,
@@ -404,6 +407,18 @@ import { executeCleanup, guardCleanup } from './cleanup-git.js';
 import { boardAssetScope, parseBoardAssetId, parseBoardScreenshots, readBoardScreenshot, type BoardAsset } from './board-assets.js';
 import { buildRunOverview, type OrchestrationRunOverview } from './run-overview.js';
 
+/** Trimmed, de-duplicated, redacted and size-capped `report_done` uncertainties. */
+export function normalizeReportUncertainties(items: readonly unknown[] | undefined, redact: (text: string) => string): string[] {
+  const out: string[] = [];
+  for (const item of items ?? []) {
+    if (typeof item !== 'string') continue;
+    const text = redact(item).replace(/\s+/g, ' ').trim().slice(0, MAX_REPORT_UNCERTAINTY_CHARS);
+    if (text && !out.includes(text)) out.push(text);
+    if (out.length >= MAX_REPORT_UNCERTAINTIES) break;
+  }
+  return out;
+}
+
 export class OrchestrationService {
   private readonly cleanup: CleanupOutbox;
   readonly store: OrchestrationStore;
@@ -710,6 +725,7 @@ export class OrchestrationService {
         const rendered = msgs.map((m) => formatBoardPostForAgent(m)).join('\n\n');
         return rendered.length <= 1000 ? rendered : null;
       },
+      formatCoordinatorSituation: (msgs, ptyId) => this.buildCoordinatorSituation(msgs, ptyId),
       turnTarget: (id) => this.sessionWakeTarget(id),
       cliCommand: this.cliCommand,
     });
@@ -1614,20 +1630,29 @@ export class OrchestrationService {
     excludeDispatchId?: string | null,
   ): SharedRunContext | null {
     const dispatches = this.store.listDispatches({ runId: run.id });
+    const firewall = excludeDispatchId ? this.review.getReviewFirewallContext(excludeDispatchId) : null;
     const activePeers: SharedRunPeerSummary[] = [];
+    const seenHeads = new Set<string>();
     for (const d of dispatches) {
       if (d.id === excludeDispatchId) continue;
-      if (!ACTIVE_DISPATCH_STATUSES.has(d.status)) continue;
-      const peerTask = this.store.getTask(d.taskId);
-      const role = this.delegation.resolveRoleNameForDispatch(d) || d.id;
+      const head = this.store.resolveDispatchLineage(d.id) ?? d;
+      if (head.id === excludeDispatchId || seenHeads.has(head.id)) continue;
+      seenHeads.add(head.id);
+      const isReview = Boolean(head.reviewOfDispatchId || head.reviewOfRunId);
+      const peerTask = this.store.getTask(head.taskId);
+      // A settled writer still owns its files until they are integrated or it is released.
+      const files = isReview || (firewall && (firewall.targetDispatchIds.has(head.id) || firewall.targetTaskIds.has(head.taskId)))
+        ? [] : (peerTask?.taskContext?.files ?? []).map((file) => this.store.redactDispatchCredentials(file));
+      const holdsTerritory = files.length > 0 && !head.releasedAt && head.integrationStatus !== 'merged';
+      if (!ACTIVE_DISPATCH_STATUSES.has(head.status) && !holdsTerritory) continue;
+      const role = this.delegation.resolveRoleNameForDispatch(head) || head.id;
       activePeers.push({
         role: this.store.redactDispatchCredentials(role),
-        taskTitle: this.store.redactDispatchCredentials(peerTask?.taskTitle || d.taskId),
+        taskTitle: this.store.redactDispatchCredentials(peerTask?.taskTitle || head.taskId),
+        ...(holdsTerritory ? { files } : {}),
       });
-      if (activePeers.length >= 6) break;
     }
 
-    const firewall = excludeDispatchId ? this.review.getReviewFirewallContext(excludeDispatchId) : null;
     const redact = (text: string) => this.store.redactDispatchCredentials(text);
     const messages = this.store.listBoardPosts(run.id, { limit: 80 });
     const latestBoardSeq = this.store.getHeadBoardSeq(run.id);
@@ -2971,6 +2996,7 @@ export class OrchestrationService {
     artifacts?: OrchestrationReportArtifacts | null;
     verdict?: OrchestrationReviewVerdict;
     findings?: OrchestrationReviewFinding[];
+    uncertainties?: readonly string[];
     mutatedReviewWorkspace?: boolean;
     reviewVerificationFailed?: boolean;
   }): {
@@ -3164,6 +3190,11 @@ export class OrchestrationService {
       }
     }
 
+    // Reviewers report findings; self-declared doubts are an author signal for the Coordinator.
+    const uncertainties = resolvedDispatch.reviewOfDispatchId || resolvedDispatch.reviewOfRunId
+      ? [] : normalizeReportUncertainties(input.uncertainties, (text) => this.store.redactDispatchCredentials(text));
+    if (uncertainties.length > 0) effectiveArtifacts = { ...(effectiveArtifacts ?? {}), uncertainties };
+
     const reportMentions = ['coordinator'];
     if (resolvedDispatch.reviewOfDispatchId) {
       const reviewedTarget = this.store.getDispatchContext(resolvedDispatch.reviewOfDispatchId);
@@ -3236,6 +3267,7 @@ export class OrchestrationService {
     fromRole?: string;
     verdict?: OrchestrationReviewVerdict;
     findings?: OrchestrationReviewFinding[];
+    uncertainties?: readonly string[];
   }): Promise<ReturnType<OrchestrationService['workerDone']>> {
     const from = input.from?.trim();
     const resolvedDispatch = input.dispatchId?.trim()
@@ -4403,11 +4435,11 @@ export class OrchestrationService {
     return { asset: await readBoardScreenshot({ ref, ...scope }) };
   }
 
-  /** Hands a stopped or settled headless Worker's task to another Coding Agent in the same worktree. */
+  /** Hands a stopped or settled headless Worker's task to another Coding Agent, model or effort in the same worktree. */
   handoffWorker(
     source: OrchestrationDispatchRecord,
-    input: { toCli: string; from: string; instructions?: string },
-  ): Promise<OrchestrationSendResult & { handoffId: string }> {
+    input: WorkerHandoffInput,
+  ): Promise<OrchestrationSendResult & { handoffId: string; stoppedFirst: boolean }> {
     return this.workers.handoffWorker(source, input);
   }
 
@@ -4726,6 +4758,7 @@ export class OrchestrationService {
       summary: string;
       verdict?: OrchestrationReviewVerdict;
       findings?: OrchestrationReviewFinding[];
+      uncertainties?: readonly string[];
     }
   ): Promise<ReturnType<OrchestrationService['workerDone']>> {
     const cleanCaller = callerPaneId.trim();
@@ -4749,6 +4782,7 @@ export class OrchestrationService {
       summary: input.summary,
       verdict: input.verdict,
       findings: input.findings,
+      uncertainties: input.uncertainties,
       capability,
       fromRole,
     });
@@ -4869,6 +4903,82 @@ export class OrchestrationService {
 
   buildBoardTeamSummary(runId: string): string {
     return this.board.buildBoardTeamSummary(runId);
+  }
+
+  /** The Run state a Coordinator wake-up carries: new events, each Worker's state and its next accepted step. */
+  buildCoordinatorSituation(msgs: readonly OrchestrationMessageRecord[], coordinatorId: string): string | null {
+    const run = msgs.map((m) => this.store.getRun(m.runId)).find((r) =>
+      r && (r.coordinatorPaneId === coordinatorId || r.coordinatorHandle === coordinatorId));
+    if (!run) return null;
+    const heads = new Map<string, OrchestrationDispatchRecord>();
+    const dispatches = this.store.listDispatches({ runId: run.id });
+    for (const d of dispatches) {
+      const head = this.store.resolveDispatchLineage(d.id) ?? d;
+      heads.set(head.id, head);
+    }
+    const workers: CoordinatorSituationWorker[] = [];
+    for (const head of heads.values()) {
+      if (head.releasedAt && head.integrationStatus !== 'merged') continue;
+      // Nearest first, starting with the head itself.
+      const lineage = this.store.listDispatchAncestorIds(head.id);
+      const report = this.store.findLatestWorkerDoneMessage(head.id);
+      let reworkRounds = 0;
+      for (const id of lineage.slice(1)) {
+        const prior = this.store.getDispatchContext(id);
+        if (!prior || prior.integrationStatus === 'merged' || prior.residentAfterIntegration) break;
+        if (prior.reviewStatus === 'rejected' || prior.reviewStatus === 'escalated' ||
+          (prior.status === 'failed' && prior.lastFailureReason !== 'worker_stopped') ||
+          this.store.getTask(prior.taskId)?.status === 'blocked') reworkRounds++;
+      }
+      let lastOutcome: string | null = null;
+      try {
+        const outcome = report?.payload ? (JSON.parse(report.payload) as { outcome?: unknown }).outcome : undefined;
+        if (typeof outcome === 'string') lastOutcome = outcome;
+      } catch {
+        // A malformed payload only loses the outcome hint.
+      }
+      const summary = this.workers.toWorkerSummary(head);
+      workers.push({
+        role: this.delegation.resolveRoleNameForDispatch(head) || summary.task?.displayName?.trim().replace(/^@+/, '') || head.id,
+        cliId: head.cliId ?? null, model: head.model ?? null, effort: head.effort ?? null,
+        stage: head.stage === 'needs_reconciliation' || head.codexDeliveryFailure === 'unknown_acceptance' ? 'needs_reconciliation' : summary.stage,
+        ownsWorktree: Boolean(head.ownsWorktree),
+        nativeQuestions: summary.openNativeQuestions.length,
+        isReview: Boolean(head.reviewOfDispatchId || head.reviewOfRunId),
+        reviewStatus: head.reviewStatus ?? 'none',
+        reviewRound: head.reviewRound ?? 0,
+        integrationStatus: head.integrationStatus ?? 'none',
+        integratedTargetBranch: head.integratedTargetBranch ?? null,
+        reviewTier: report?.artifacts?.reviewTier ?? null,
+        changedFileCount: typeof report?.artifacts?.changedFileCount === 'number' ? report.artifacts.changedFileCount : null,
+        reworkRounds,
+        lastOutcome: ACTIVE_DISPATCH_STATUSES.has(head.status) ? null : lastOutcome,
+        openApprovals: summary.openApprovals.length,
+        openQuestions: summary.openQuestions.length,
+        limited: this.workers.getWorkerGoalLimit(head.assigneeHandle) ?? null,
+        uncertainties: report?.artifacts?.uncertainties ?? [],
+      });
+    }
+    const reviewAllowsPublication = !run.runReviewStatus || run.runReviewStatus === 'none' ||
+      (run.runReviewStatus === 'passed' && Boolean(run.runReviewSnapshotOid));
+    const workersSettled = !dispatches.some(d => ACTIVE_DISPATCH_STATUSES.has(d.status));
+    const text = formatCoordinatorSituation({
+      headSeq: this.store.getHeadBoardSeq(run.id),
+      reviewPolicy: this.getReviewPolicy(),
+      maxReviewRounds: MAX_ADVERSARIAL_REVIEW_ROUNDS,
+      integrationBranch: this.integration.isRunIntegrationBranchLive(run) ? run.integrationBranch ?? null : null,
+      publicationTarget: !run.integrationIntent && workersSettled && reviewAllowsPublication
+        ? run.integrationBaseBranch ?? null : null,
+      pendingProposals: this.proposals.listPendingProposals({ runId: run.id }).length,
+      events: msgs.filter((m) => m.runId === run.id).map((m) => ({
+        seq: m.boardSeq ?? m.seq,
+        from: m.fromRole || m.fromHandle,
+        kind: m.kind ?? m.type,
+        text: (m.subject || m.body || '').split(/\r?\n/)[0] ?? '',
+      })),
+      workers,
+    });
+    return this.store.redactDispatchCredentials(text);
   }
 
   boardPost(input: BoardPostInput) {

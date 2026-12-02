@@ -1074,6 +1074,7 @@ function buildPayload(verb, flags, positional, namespace = 'orchestration') {
               : {}),
           ...(flags.verdict ? { verdict: String(flags.verdict).toLowerCase() } : {}),
           ...(flags.findingsJson ? { findings: JSON.parse(String(flags.findingsJson)) } : {}),
+          ...(flags.uncertaintiesJson ? { uncertainties: JSON.parse(String(flags.uncertaintiesJson)) } : {}),
           receiptText: !wantJson,
           full,
         }),

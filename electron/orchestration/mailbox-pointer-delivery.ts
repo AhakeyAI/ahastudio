@@ -26,6 +26,8 @@ export interface MailboxPointerDeliveryDependencies {
   findPendingBoardPostsForPane?: (ptyId: string) => OrchestrationMessageRecord[];
   shouldDeliverMessageToPane?: (msg: OrchestrationMessageRecord, ptyId: string) => boolean;
   formatDirectDeliveryText?: (msgs: OrchestrationMessageRecord[], ptyId: string) => string | null;
+  /** Run state appended to a Coordinator's wake-up so it can act without polling first. */
+  formatCoordinatorSituation?: (msgs: OrchestrationMessageRecord[], ptyId: string) => string | null;
   /**
    * Targets woken by starting a whole turn instead of typing into a terminal (orchestrating Agent
    * sessions); null for terminal panes. Delivery waits until the target is idle.
@@ -426,6 +428,11 @@ export class MailboxPointerDelivery {
           held?.id
         );
       }
+      // The summary names MCP tools, so CLI-only Coordinators keep the plain pointer.
+      const situation = mcpEnabled && this.isCoordinatorPane(ptyId)
+        ? this.deps.formatCoordinatorSituation?.(eligible, ptyId)?.trim()
+        : '';
+      if (situation) promptText = `${promptText.trim()}\n\n${situation}`;
       const target = this.deps.turnTarget?.(ptyId);
       // After unknown acceptance the agent may already have the messages; sending them again
       // would repeat the wake-up, so only a turn that never started gives them back.
