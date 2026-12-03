@@ -94,8 +94,10 @@ export function parseVerificationRepoConfig(raw: unknown):
     if (!path) return { ok: false, error: `invalid copyIgnored path: ${String(entry)}` };
     if (!copyIgnored.includes(path)) copyIgnored.push(path);
   }
-  if (policy !== 'off' && !commands.some((c) => c.required)) {
-    return { ok: false, error: 'required/advisory verification needs at least one required command' };
+  // A record that only ran optional commands would always pass, so it could never prove anything
+  // (and under policy off it could still back a red line 15 review skip).
+  if ((policy !== 'off' || commands.length > 0) && !commands.some((c) => c.required)) {
+    return { ok: false, error: 'verification needs at least one required command' };
   }
   return { ok: true, config: { policy, commands, copyIgnored } };
 }

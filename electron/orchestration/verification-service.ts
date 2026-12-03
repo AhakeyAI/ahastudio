@@ -73,7 +73,8 @@ export class OrchestrationVerificationService {
 
   configFor(repoRootPath: string | null | undefined): { config: VerificationRepoConfig; configHash: string } | null {
     const config = repoRootPath ? this.host.getConfig(repoRootPath) : null;
-    return config && config.commands.length > 0 ? { config, configHash: verificationConfigHash(config) } : null;
+    // Only a configuration with a required command can produce a meaningful pass.
+    return config && config.commands.some((c) => c.required) ? { config, configHash: verificationConfigHash(config) } : null;
   }
 
   policyFor(repoRootPath: string | null | undefined): OrchestrationVerificationPolicy {
@@ -173,10 +174,12 @@ export class OrchestrationVerificationService {
   /** `report_done(completed)` settled an implementation Worker: queue it under required/advisory. */
   async onWorkerSettled(dispatch: OrchestrationDispatchRecord): Promise<void> {
     if (dispatch.reviewOfDispatchId || dispatch.reviewOfRunId || !dispatch.worktreePath || this.host.disposed()) return;
-    // Settings are keyed by the main repository root, which a Worker records; skip Git otherwise.
-    const repo = [dispatch.repoRootPath, dispatch.worktreePath].find((path) => path && this.policyFor(path) !== 'off');
-    if (!repo) return;
+    // Settings are keyed by the main repository root; try the recorded paths before asking Git.
     try {
+      // A Worker in a subdirectory without a recorded root needs Git to find its repository.
+      const repo = [dispatch.repoRootPath, dispatch.worktreePath].find((path) => path && this.policyFor(path) !== 'off') ??
+        (dispatch.repoRootPath ? null : await this.resolveWorkerRepo(dispatch));
+      if (!repo || this.policyFor(repo) === 'off') return;
       const snap = await captureWorkerSnapshotOid(dispatch.worktreePath, { rejectStagedDivergence: true });
       if (!snap.snapshotOid || this.host.disposed() || this.host.store.isReadOnly()) return;
       this.enqueue({ scope: 'worker', runId: dispatch.runId, dispatchId: dispatch.id, snapshotOid: snap.snapshotOid,
@@ -236,7 +239,7 @@ export class OrchestrationVerificationService {
     }
     const status: OrchestrationVerificationRecord['status'] = this.abort.signal.aborted ? 'interrupted'
       : error ? 'error'
-        : results.every((r) => !r.required || (r.exitCode === 0 && !r.timedOut)) ? 'passed' : 'failed';
+        : results.some((r) => r.required) && results.every((r) => !r.required || (r.exitCode === 0 && !r.timedOut)) ? 'passed' : 'failed';
     store.updateVerification(id, {
       status, results, endedAt: new Date(this.host.now()).toISOString(),
       ...(error ? { error } : status === 'interrupted' ? { error: 'AhaStation 退出时验证被中断，可重跑。' } : {}),

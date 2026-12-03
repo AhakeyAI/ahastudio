@@ -5,6 +5,7 @@ import type {
   OrchestrationVerificationPolicy,
   VerificationCommandConfig,
 } from '../types';
+import { findVerificationRepoKey, normalizeVerificationRepoInput } from '../lib/verification-repo-key';
 
 interface CommandDraft {
   name: string;
@@ -38,21 +39,27 @@ export function VerificationSettingsPanel({ settings, saving, onSave }: {
 }) {
   const repos = useMemo(() => Object.keys(settings.verification ?? {}).sort(), [settings.verification]);
   const [repoPath, setRepoPath] = useState(repos[0] ?? '');
-  const existing = settings.verification?.[repoPath];
+  // Saved keys are normalized by the main process (slashes, case on Windows); match the same way.
+  const repoKey = useMemo(() => findVerificationRepoKey(repoPath, repos), [repoPath, repos]);
+  const existing = repoKey ? settings.verification?.[repoKey] : undefined;
   const [policy, setPolicy] = useState<OrchestrationVerificationPolicy>(existing?.policy ?? 'off');
   const [commands, setCommands] = useState<CommandDraft[]>(toDrafts(existing?.commands));
   const [copyIgnored, setCopyIgnored] = useState((existing?.copyIgnored ?? []).join('\n'));
   const [confirmed, setConfirmed] = useState(false);
   const [saved, setSaved] = useState<string | null>(null);
 
+  // Load the draft whenever the selected repository or its saved configuration changes.
   useEffect(() => {
-    const current = settings.verification?.[repoPath];
-    setPolicy(current?.policy ?? 'off');
-    setCommands(toDrafts(current?.commands));
-    setCopyIgnored((current?.copyIgnored ?? []).join('\n'));
+    setPolicy(existing?.policy ?? 'off');
+    setCommands(toDrafts(existing?.commands));
+    setCopyIgnored((existing?.copyIgnored ?? []).join('\n'));
     setConfirmed(false);
+  }, [existing]);
+
+  // A save notice belongs to the repository it was shown for.
+  useEffect(() => {
     setSaved(null);
-  }, [repoPath, settings.verification]);
+  }, [repoKey]);
 
   const updateCommand = (index: number, patch: Partial<CommandDraft>) =>
     setCommands((list) => list.map((c, i) => (i === index ? { ...c, ...patch } : c)));
@@ -83,6 +90,11 @@ export function VerificationSettingsPanel({ settings, saving, onSave }: {
   const remove = async () => {
     if (await onSave({ verification: { repoRootPath: repoPath.trim(), config: null } })) setSaved('已删除该仓库的验证配置。');
   };
+
+  // After a save the typed path may differ from the normalized key; keep the notice on the same repo.
+  useEffect(() => {
+    if (repoKey && repoKey !== repoPath && normalizeVerificationRepoInput(repoPath) === repoKey) setRepoPath(repoKey);
+  }, [repoKey, repoPath]);
 
   return (
     <section className="settings-card">

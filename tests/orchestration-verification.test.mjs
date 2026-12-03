@@ -3,6 +3,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { pathToFileURL } from 'node:url';
+import ts from 'typescript';
 
 import { AgentStatusStore } from '../dist-electron/agent/agent-status-store.js';
 import { runGitCommand } from '../dist-electron/git/git-exec.js';
@@ -94,6 +96,8 @@ async function harness(t, opts = {}) {
   const run = app.service.runCreate({ objective: 'Verify', from: 'local-coord', paneId: 'local-coord' }).run;
   return {
     root, repo, baseHead, run, setConfig, file,
+    /** Bypasses settings validation, e.g. a hand-edited or older settings file. */
+    setRawConfig: (config) => configs.set(verificationRepoKey(repo), config),
     get store() { return app.store; },
     get service() { return app.service; },
     reopen() { app.service.dispose(); app = open(); return app; },
@@ -121,6 +125,10 @@ test('config parsing validates commands and the hash changes with any field', ()
   assert.equal(parseVerificationRepoConfig({ policy: 'off', copyIgnored: ['../x'] }).ok, false);
   assert.equal(parseVerificationRepoConfig({ policy: 'off', copyIgnored: ['.git/config'] }).ok, false);
   assert.equal(parseVerificationRepoConfig({ commands: [{ command: 'a', timeoutMs: 10 }] }).ok, false);
+  // Only optional commands could never fail, so they cannot back a review skip even under policy off.
+  assert.equal(parseVerificationRepoConfig({ policy: 'off', commands: [{ command: 'a', required: false }] }).ok, false);
+  assert.equal(parseVerificationRepoConfig({ policy: 'off', commands: [] }).ok, true);
+  assert.equal(parseVerificationRepoConfig({ policy: 'off', commands: [{ command: 'a', required: false }, { command: 'b' }] }).ok, true);
   const base = parseVerificationRepoConfig({ policy: 'required', commands: [{ name: 'test', command: 'npm test' }] });
   assert.ok(base.ok);
   assert.equal(base.config.commands[0].timeoutMs, 600_000);
@@ -365,4 +373,33 @@ test('manual verify_worker over HTTP (Coordinator only, no caller commands), and
   assert.notEqual(rerun.verification.id, running.id);
   await h.settled((r) => r.id === rerun.verification.id && r.status === 'passed');
   rmSync(dir, { recursive: true, force: true, maxRetries: 30, retryDelay: 100 });
+});
+
+test('optional-only commands never produce a pass that could back a review skip', { timeout: 120_000 }, async (t) => {
+  const h = await harness(t, { reviewPolicy: 'coordinator' });
+  const impl = await h.builder();
+  const dispatchId = impl.dispatch.id;
+  const { snapshotOid } = await h.service.workerDiff({ dispatchId }, 'local-coord');
+  h.setRawConfig({ policy: 'off', copyIgnored: [], commands: [
+    { name: 'lint', command: `${node} -e "process.exit(1)"`, timeoutMs: 30_000, required: false },
+  ] });
+  await assert.rejects(h.service.verificationStart({ dispatchId }, 'local-coord'), /尚未配置/);
+  await assert.rejects(h.service.workerIntegrate({ dispatchId, releaseAfter: false, skipReviewReason: 'Checked',
+    expectedSnapshotOid: snapshotOid }, 'local-coord'), /尚未配置验证命令/);
+  assert.equal(h.store.listVerifications({ runId: h.run.id }).length, 0);
+});
+
+test('settings panel looks saved repositories up by the normalized key', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'aha-verify-key-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const source = readFileSync(new URL('../src/lib/verification-repo-key.ts', import.meta.url), 'utf8');
+  const file = join(dir, 'verification-repo-key.mjs');
+  writeFileSync(file, ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText);
+  const { findVerificationRepoKey, normalizeVerificationRepoInput } = await import(pathToFileURL(file).href);
+  const typed = process.platform === 'win32' ? 'C:\\Users\\JHJ\\Desktop\\My Repo\\' : '/Work/Repo/';
+  const key = verificationRepoKey(typed);
+  assert.equal(normalizeVerificationRepoInput(typed), key, 'renderer and main process agree on the key');
+  assert.equal(findVerificationRepoKey(typed, ['other', key]), key);
+  assert.equal(findVerificationRepoKey('', [key]), null);
+  assert.equal(normalizeVerificationRepoInput('/'), '/');
 });
