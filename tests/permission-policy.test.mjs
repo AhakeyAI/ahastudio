@@ -16,6 +16,7 @@ import {
   WORKER_HTTP_ACTIONS, httpActionsForRole, mcpToolRoleFor, mcpToolsForRole,
 } from '../dist-electron/orchestration/mcp-tool-permissions.js';
 import { dispatchOrchestrationHttpAction } from '../dist-electron/orchestration/orchestration-http-router.js';
+import { PermissionApprovalManager } from '../dist-electron/orchestration/permission-approvals.js';
 import { OrchestrationStore } from '../dist-electron/orchestration/orchestration-store.js';
 import {
   DEFAULT_PERMISSION_POLICY, evaluatePermissionRequest, permissionFactsFromHook, summarizePermissionArgs,
@@ -100,6 +101,54 @@ test('a link inside the worktree that points outside it is not whitelisted', (t)
   assert.equal(evaluatePermissionRequest(shell('git status', join(worktree, 'out')), ctx).decision, 'hold', 'cwd through the link');
 });
 
+test('backslash escapes, abbreviated or clustered options and PowerShell parameters cannot reach forbidden behavior', (t) => {
+  const { worktree } = worktreeFixture(t);
+  const ctx = { settings: policy({ whitelistReadOnly: true }), worktreePath: worktree, verificationCommands: [] };
+  for (const command of [
+    'rg --p\\re=sh foo', 'git diff --out\\put=pwn.txt', 'find . \\-exec sh +', 'cat src\\a.ts',
+    'git diff --outp=pwn.txt', 'git log --ext-d', 'git grep -Ovim a', 'grep -nR a src', 'grep --dereference-rec a src',
+    'rg -nL a src', 'rg --fol a src', 'rg --pre-g x a', 'ls -lL src', 'ls --deref src', 'ls -Recurse', 'ls -r src', 'dir -Fol',
+    'Get-ChildItem -Fol', 'gci -FollowSymlink src', 'GCI -RECURSE', 'Get-ChildItem -Depth:2', 'du -L src', 'du -sH src',
+    'stat -L src/a.ts', 'stat --deref src/a.ts', 'find -H src', 'find src -L', 'cat src/a.ts,../secret.txt', 'gc src/a.ts,x',
+    'Get-Content -Path:../secret.txt', 'cat src/../../secret.txt',
+  ]) {
+    assert.notEqual(evaluatePermissionRequest(shell(command, worktree), ctx).decision, 'allow', command);
+  }
+  for (const command of [
+    'ls -la src', 'ls -lh', 'git log --oneline -n 5', 'git diff HEAD~1..HEAD', 'git diff --stat', 'rg -n "a,b" src',
+    'grep -rn a src', 'Get-ChildItem src', 'du -sh src', 'stat src/a.ts', 'find src -type f', 'Get-Content -Path:src/a.ts',
+  ]) {
+    const decision = evaluatePermissionRequest(shell(command, worktree), ctx);
+    assert.equal(decision.decision, 'allow', `${command}: ${decision.reason}`);
+  }
+});
+
+test('missing leaves and wildcards under a link are resolved through the link', (t) => {
+  const { root, worktree } = worktreeFixture(t);
+  const outside = join(root, 'outside');
+  mkdirSync(outside);
+  writeFileSync(join(outside, 'secret.txt'), 'outside');
+  symlinkSync(outside, join(worktree, 'out'), 'junction');
+  const ctx = { settings: policy({ whitelistReadOnly: true }), worktreePath: worktree, verificationCommands: [] };
+  for (const command of ['cat out/missing.txt', 'rg foo "out/**"', 'find out/sub -type f', 'ls -L out', 'cat out/../secret.txt']) {
+    assert.equal(evaluatePermissionRequest(shell(command, worktree), ctx).decision, 'hold', command);
+  }
+  assert.equal(evaluatePermissionRequest({ toolName: 'Glob', paths: ['out/**'] }, ctx).decision, 'hold');
+  assert.equal(evaluatePermissionRequest({ toolName: 'Read', paths: [join(worktree, 'out', 'nope', 'x.txt')] }, ctx).decision, 'hold');
+  assert.equal(evaluatePermissionRequest({ toolName: 'Glob', paths: ['src/**/*.ts'] }, ctx).decision, 'allow');
+  assert.equal(evaluatePermissionRequest(shell('cat src/missing.txt', worktree), ctx).decision, 'allow', 'missing file inside');
+});
+
+test('search tools without a path search the confined working directory; reads still need a path', (t) => {
+  const { root, worktree } = worktreeFixture(t);
+  const ctx = { settings: policy({ whitelistReadOnly: true }), worktreePath: worktree, verificationCommands: [] };
+  for (const toolName of ['Grep', 'Glob', 'LS', 'search_file_content', 'list_directory']) {
+    assert.equal(evaluatePermissionRequest({ toolName }, ctx).decision, 'allow', toolName);
+  }
+  assert.equal(evaluatePermissionRequest({ toolName: 'Grep', cwd: root }, ctx).decision, 'hold', 'cwd outside the worktree');
+  assert.equal(evaluatePermissionRequest({ toolName: 'Read' }, ctx).decision, 'hold');
+  assert.equal(evaluatePermissionRequest({ toolName: 'read_file' }, ctx).decision, 'hold');
+});
 test('verification whitelist matches only the commands the person configured', (t) => {
   const { worktree } = worktreeFixture(t);
   const ctx = { settings: policy({ whitelistVerification: true }), worktreePath: worktree, verificationCommands: ['npm run typecheck', 'npm test'] };
@@ -131,7 +180,7 @@ test('audit summaries redact secrets', () => {
   assert.deepEqual(facts, { toolName: 'Bash', command: 'git status', cwd: '/w' });
 });
 
-function createService(t, worktree, permissionPolicy, extra = {}) {
+function createService(t, worktree, permissionPolicy, extra = {}, dispatchOptions = {}) {
   const agents = new AgentStatusStore();
   agents.registerPane('coordinator', { agentId: 'claude' });
   agents.registerPane('worker', { agentId: 'claude' });
@@ -147,7 +196,7 @@ function createService(t, worktree, permissionPolicy, extra = {}) {
   const { task } = service.taskCreate({ runId: run.id, spec: 'fixture' });
   const dispatch = store.createDispatchContext({
     taskId: task.id, assigneeHandle: 'worker', assigneePaneId: 'worker', cliId: 'claude',
-    worktreePath: worktree, repoRootPath: worktree, ownsWorktree: true,
+    worktreePath: worktree, repoRootPath: worktree, ownsWorktree: true, ...dispatchOptions,
   });
   return { service, store, run, dispatch };
 }
@@ -220,6 +269,39 @@ test('unattended mode auto-denies with guidance, audits each denial and flags re
   assert.equal(store.getDispatchContext(dispatch.id).id, dispatch.id);
 });
 
+test('a Worker without its own worktree (shared checkout) is never whitelisted', async (t) => {
+  const { worktree } = worktreeFixture(t);
+  const { service, store, run } = createService(t, worktree, policy({ whitelistReadOnly: true, whitelistVerification: true, unattended: true }),
+    {}, { ownsWorktree: false });
+  for (const command of ['git status', 'npm test']) {
+    const reply = await service.handlePermissionHookRequest(hookRequest(command, worktree));
+    assert.match(reply.hookStdout, /"behavior":"deny"/, command);
+  }
+  const facts = store.listObservationFacts({ runId: run.id }).filter((f) => f.kind === 'permission_auto');
+  assert.deepEqual(facts.map((f) => f.data.rule), ['unattended', 'unattended']);
+  assert.ok(facts.every((f) => /no isolated worktree/.test(f.data.reason)));
+});
+
+test('a read-only store never auto-answers or writes audit state', async () => {
+  let evaluated = 0;
+  const writes = [];
+  const store = {
+    isReadOnly: () => true,
+    getActiveDispatchesForPane: () => [{ id: 'd1', runId: 'r1', taskId: 't1', assigneeHandle: 'worker', status: 'dispatched' }],
+    getDispatchCapability: () => null,
+    appendObservationFact: (fact) => writes.push(fact),
+    insertMessage: (message) => writes.push(message),
+  };
+  const manager = new PermissionApprovalManager({
+    store, agentStatusStore: { get: () => undefined }, notifyMailbox: () => {},
+    evaluatePolicy: () => { evaluated += 1; return { decision: 'deny', rule: 'unattended', reason: 'x', guidance: 'y' }; },
+  });
+  const signal = new AbortController().signal;
+  assert.deepEqual(await manager.maybeHoldHookRequest({ ptyId: 'worker', eventName: 'PermissionRequest', rawPayload: {}, toolName: 'Bash', signal }), { held: false });
+  assert.deepEqual(await manager.holdCodexRequest(store.getActiveDispatchesForPane()[0], { method: 'item/commandExecution/requestApproval', toolInput: 'ls', signal }), { allow: false });
+  assert.equal(evaluated, 0);
+  assert.deepEqual(writes, []);
+});
 test('permission policy is writable only through the settings IPC patch, never over HTTP, MCP or the aha CLI', async (t) => {
   const updated = buildOrchestrationSettingsUpdate({ permissionPolicy: { unattended: true, autoDenyAlertThreshold: 5 } }, undefined);
   assert.equal(updated.ok, true);

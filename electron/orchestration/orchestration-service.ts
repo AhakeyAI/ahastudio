@@ -777,7 +777,9 @@ export class OrchestrationService {
       resolveRoleName: (dispatch) => this.delegation.resolveRoleNameForDispatch(dispatch) || null,
       evaluatePolicy: (dispatch, facts) => evaluatePermissionRequest(facts, {
         settings: this.getPermissionPolicy(),
-        worktreePath: dispatch.worktreePath ?? null,
+        // --no-worktree and reused-terminal Workers also record a worktreePath (the shared checkout),
+        // so only a worktree the dispatch owns can confine a whitelisted request.
+        worktreePath: dispatch.ownsWorktree ? dispatch.worktreePath ?? null : null,
         verificationCommands: dispatch.repoRootPath
           ? (deps.getVerificationConfig?.(dispatch.repoRootPath)?.commands ?? []).map((c) => c.command)
           : [],

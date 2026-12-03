@@ -269,7 +269,8 @@ export class PermissionApprovalManager {
     input: { ptyId: string; eventName: string; toolName: string; toolInput?: string; message?: string },
     provider: string,
   ): { allow: boolean; reason?: string } | null {
-    if (!this.deps.evaluatePolicy) return null;
+    // Auto-answers write facts and mailbox messages, which a read-only snapshot must not (red line 11).
+    if (!this.deps.evaluatePolicy || this.deps.store.isReadOnly()) return null;
     let decision: PermissionPolicyDecision;
     try {
       decision = this.deps.evaluatePolicy(dispatch, facts);

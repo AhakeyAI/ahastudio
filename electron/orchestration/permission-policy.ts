@@ -126,6 +126,11 @@ const READ_TOOLS = new Set([
   'search_file_content', 'glob_search', 'view', 'search', 'find_files', 'read_text_file',
 ]);
 
+/** Read tools that search or list a directory and default to the working directory without a path. */
+const SEARCH_TOOLS = new Set([
+  'grep', 'glob', 'ls', 'list_directory', 'list_dir', 'search_file_content', 'glob_search', 'search', 'find_files',
+]);
+
 function toolKey(toolName: string): string {
   const name = toolName.trim().toLowerCase();
   return name.includes('/') ? name.slice(name.lastIndexOf('/') + 1) : name;
@@ -180,12 +185,23 @@ function pathApiFor(root: string): PathApi {
   return /^[A-Za-z]:[\\/]/.test(root) || root.startsWith('\\\\') ? path.win32 : path.posix;
 }
 
+/**
+ * The physical location of `target`: the nearest existing ancestor is resolved through links and
+ * the rest is appended, so "link/missing" or "link/**" lands where the link points.
+ */
 function canonical(target: string, fs: PermissionPolicyFs, api: PathApi): string {
   const resolved = api.resolve(target);
-  try {
-    return api.resolve(fs.realpath(resolved));
-  } catch {
-    return resolved;
+  const rest: string[] = [];
+  let current = resolved;
+  for (;;) {
+    try {
+      return api.resolve(fs.realpath(current), ...rest);
+    } catch {
+      const parent = api.dirname(current);
+      if (parent === current) return resolved;
+      rest.unshift(api.basename(current));
+      current = parent;
+    }
   }
 }
 
@@ -210,17 +226,18 @@ function pathTokenProblem(token: string, scope: Scope): string | null {
     // Git Bash maps "/c/..." onto drives, so a rooted path cannot be confined lexically on Windows.
     if (windows) return `rooted path "${token}"`;
   }
-  const segments = token.split(/[\\/]+/);
-  const looksAbsolute = api.isAbsolute(token);
-  if (!looksAbsolute && !segments.includes('..') && !fs.exists(api.resolve(cwd, token))) return null;
+  // Shells resolve "link/.." through the link, while path.resolve drops it lexically.
+  if (token.split(/[\\/]+/).includes('..')) return `parent-directory path "${token}"`;
   const target = canonical(api.resolve(cwd, token), fs, api);
   return isInside(root, target, api) ? null : `path "${token}" is outside the Worker's worktree`;
 }
 
-interface Token { text: string; quoted: boolean; unquotedGlob: boolean }
+interface Token { text: string; quoted: boolean; unquotedGlob: boolean; unquotedComma: boolean }
 
 // Operators, substitution, redirection and expansion in POSIX shells, cmd.exe and PowerShell.
-const FORBIDDEN_CHARS = /[;&|<>`$(){}!^%\r\n]/;
+// Backslash escapes in POSIX shells and Git Bash ("--p\re" runs as "--pre"), so it is refused outright;
+// every whitelisted program accepts forward-slash paths on Windows too.
+const FORBIDDEN_CHARS = /[;&|<>`$(){}!^%\\\r\n]/;
 
 function tokenize(command: string): Token[] | string {
   const tokens: Token[] = [];
@@ -237,13 +254,14 @@ function tokenize(command: string): Token[] | string {
       current = null;
       continue;
     }
-    current ??= { text: '', quoted: false, unquotedGlob: false };
+    current ??= { text: '', quoted: false, unquotedGlob: false, unquotedComma: false };
     if (char === '"' || char === "'") {
       quote = char;
       current.quoted = true;
       continue;
     }
     if (char === '*' || char === '?' || char === '[' || char === ']') current.unquotedGlob = true;
+    if (char === ',') current.unquotedComma = true;
     current.text += char;
   }
   if (quote) return 'an unterminated quote';
@@ -253,13 +271,29 @@ function tokenize(command: string): Token[] | string {
 
 type ArgCheck = (args: readonly Token[]) => string | null;
 
-function forbidFlags(flags: readonly string[], prefixes: readonly string[] = []): ArgCheck {
+interface OptionRules {
+  /** "--long" options; any prefix of at least 4 characters also matches (GNU and git accept abbreviations). */
+  long?: readonly string[];
+  /** Letters refused anywhere in a single-dash cluster such as "-nR" (case-sensitive). */
+  short?: string;
+  /** Single-dash words matched exactly ("find -exec"). */
+  words?: readonly string[];
+  /** PowerShell parameters with the shortest prefix PowerShell would accept (case-insensitive). */
+  powershell?: readonly (readonly [name: string, minLength: number])[];
+}
+
+function forbidOptions(rules: OptionRules): ArgCheck {
   return (args) => {
     for (const { text } of args) {
-      const flag = text.split('=')[0]!;
-      if (flags.includes(flag) || prefixes.some((prefix) => text.startsWith(prefix))) {
-        return `option "${flag}" can run programs, write files or follow links out of the worktree`;
-      }
+      if (!text.startsWith('-')) continue;
+      const name = text.split('=')[0]!;
+      const lower = text.split(/[=:]/)[0]!.toLowerCase();
+      const hit =
+        (name.startsWith('--') && name.length >= 4 && (rules.long ?? []).some((option) => option.startsWith(name))) ||
+        (/^-[A-Za-z0-9]+$/.test(name) && [...(rules.short ?? '')].some((letter) => name.includes(letter))) ||
+        (rules.words ?? []).includes(name) ||
+        (!lower.startsWith('--') && (rules.powershell ?? []).some(([option, min]) => lower.length >= min && option.startsWith(lower)));
+      if (hit) return `option "${name}" can run programs, write files or follow links out of the worktree`;
     }
     return null;
   };
@@ -272,10 +306,10 @@ const GIT_READ_SUBCOMMANDS = new Set([
 const GIT_BRANCH_FLAGS = new Set([
   '-a', '-r', '-v', '-vv', '-l', '--list', '--all', '--remotes', '--verbose', '--show-current', '--no-color',
 ]);
-const GIT_FORBIDDEN = forbidFlags(
-  ['--output', '--ext-diff', '--textconv', '-O', '--open-files-in-pager', '--upload-pack', '--filters'],
-  ['--output=', '--open-files-in-pager=', '-O'],
-);
+const GIT_FORBIDDEN = forbidOptions({
+  long: ['--output', '--ext-diff', '--textconv', '--open-files-in-pager', '--upload-pack', '--filters'],
+  short: 'O',
+});
 
 const checkGit: ArgCheck = (args) => {
   const sub = args[0]?.text;
@@ -293,25 +327,37 @@ const checkGit: ArgCheck = (args) => {
 
 const noExtraChecks: ArgCheck = () => null;
 
+// In PowerShell "ls" and "dir" are Get-ChildItem, whose recursion followed directory links before
+// PowerShell 6 and whose -FollowSymlink always does.
+const GET_CHILD_ITEM_PARAMETERS = [['-followsymlink', 3], ['-recurse', 2], ['-depth', 3]] as const;
+const LS_RULES = forbidOptions({
+  short: 'LH',
+  long: ['--dereference', '--dereference-command-line', '--dereference-command-line-symlink-to-dir'],
+  powershell: GET_CHILD_ITEM_PARAMETERS,
+});
+const GREP_RULES = forbidOptions({ short: 'R', long: ['--dereference-recursive'] });
+
 const READ_ONLY_PROGRAMS: Readonly<Record<string, ArgCheck>> = {
   pwd: noExtraChecks,
-  ls: noExtraChecks,
-  dir: noExtraChecks,
+  ls: LS_RULES,
+  dir: LS_RULES,
   cat: noExtraChecks,
   type: noExtraChecks,
   head: noExtraChecks,
   tail: noExtraChecks,
   wc: noExtraChecks,
-  stat: noExtraChecks,
-  du: noExtraChecks,
-  grep: forbidFlags(['-R', '--dereference-recursive']),
-  egrep: forbidFlags(['-R', '--dereference-recursive']),
-  fgrep: forbidFlags(['-R', '--dereference-recursive']),
-  rg: forbidFlags(['--pre', '-L', '--follow', '-z', '--search-zip'], ['--pre=', '--hostname-bin']),
-  find: forbidFlags(['-exec', '-execdir', '-ok', '-okdir', '-delete', '-fprint', '-fprint0', '-fprintf', '-fls', '-L', '-follow']),
+  stat: forbidOptions({ short: 'L', long: ['--dereference'] }),
+  du: forbidOptions({ short: 'LHD', long: ['--dereference', '--dereference-args'] }),
+  grep: GREP_RULES,
+  egrep: GREP_RULES,
+  fgrep: GREP_RULES,
+  rg: forbidOptions({ short: 'Lz', long: ['--pre', '--pre-glob', '--follow', '--search-zip', '--hostname-bin'] }),
+  find: forbidOptions({
+    words: ['-exec', '-execdir', '-ok', '-okdir', '-delete', '-fprint', '-fprint0', '-fprintf', '-fls', '-L', '-H', '-follow'],
+  }),
   git: checkGit,
-  'get-childitem': noExtraChecks,
-  gci: noExtraChecks,
+  'get-childitem': forbidOptions({ powershell: GET_CHILD_ITEM_PARAMETERS }),
+  gci: forbidOptions({ powershell: GET_CHILD_ITEM_PARAMETERS }),
   'get-content': noExtraChecks,
   gc: noExtraChecks,
   'select-string': noExtraChecks,
@@ -320,7 +366,6 @@ const READ_ONLY_PROGRAMS: Readonly<Record<string, ArgCheck>> = {
   'test-path': noExtraChecks,
   'get-item': noExtraChecks,
 };
-
 /** Programs that interpret quoted wildcards themselves without following links out of the tree. */
 const PATTERN_PROGRAMS = new Set(['rg', 'grep', 'egrep', 'fgrep', 'find', 'git']);
 
@@ -356,6 +401,10 @@ export function readOnlyCommandProblem(command: string, scope: Scope): string | 
     }
   }
   const patterns = PATTERN_PROGRAMS.has(program);
+  for (const arg of [programToken!, ...args]) {
+    // PowerShell reads an unquoted comma as an array of arguments, each a separate path.
+    if (arg.unquotedComma) return `comma-separated argument "${arg.text}"`;
+  }
   for (const arg of args) {
     if (arg.text.startsWith('@')) return 'PowerShell splatting is not whitelisted';
     // Unquoted globs expand in the shell, and PowerShell cmdlets expand wildcards even when quoted,
@@ -366,9 +415,10 @@ export function readOnlyCommandProblem(command: string, scope: Scope): string | 
   if (problem) return problem;
   for (const { text } of args) {
     const values = [text];
-    const eq = text.indexOf('=');
-    if (text.startsWith('-') && eq > 0) values.push(text.slice(eq + 1));
-    if (text.startsWith('-') && eq < 0 && /[\\/~]|\.\./.test(text)) {
+    // GNU and git attach values with "=", PowerShell with ":".
+    const sep = text.search(/[=:]/);
+    if (text.startsWith('-') && sep > 0) values.push(text.slice(sep + 1));
+    if (text.startsWith('-') && sep < 0 && /[/~]|\.\./.test(text)) {
       return `option "${text}" has an attached path that cannot be confined to the worktree`;
     }
     for (const value of values) {
@@ -416,13 +466,11 @@ function whitelistVerdict(
   }
   if (isReadPermissionTool(facts.toolName)) {
     if (!settings.whitelistReadOnly) return { allowed: false, reason: 'read-only tools are not whitelisted' };
-    const paths = facts.paths ?? [];
+    // Search and listing tools default to the working directory, which is already confined above.
+    const paths = facts.paths?.length ? facts.paths : SEARCH_TOOLS.has(toolKey(facts.toolName)) ? [cwd] : [];
     if (paths.length === 0) return { allowed: false, reason: 'the request does not name the path it reads' };
     for (const target of paths) {
-      const problem = /[*?[\]]/.test(target) && target.split(/[\\/]+/).includes('..')
-        ? `path "${target}" is outside the Worker's worktree`
-        : pathTokenProblem(target, scope) ??
-          (isInside(root, canonical(api.resolve(cwd, target), fs, api), api) ? null : `path "${target}" is outside the Worker's worktree`);
+      const problem = pathTokenProblem(target, scope);
       if (problem) return { allowed: false, reason: problem };
     }
     return { allowed: true, rule: 'read-only-tool', reason: 'read-only tool inside the Worker\'s worktree' };
