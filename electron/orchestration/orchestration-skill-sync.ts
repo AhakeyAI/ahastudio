@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { ORCHESTRATION_PLAYBOOK_NAMES, ORCHESTRATION_PLAYBOOKS } from './orchestration-playbooks.js';
 import type { IntegratedWorkerCliId } from './worker-launch-catalog.js';
 
 export const ORCHESTRATION_SKILL_NAME = 'orchestration';
@@ -13,25 +14,31 @@ description: Coordinate autonomous multi-agent workers, isolated Git worktrees, 
 
 # Multi-Agent Orchestration Guide (\`aha orchestration\` & Native MCP Tools)
 
-Use native AhaStation MCP tools when available, or fall back to \`aha orchestration\`, \`aha terminal\`, and \`aha worktree\` to coordinate parallel AI coding workers inside AhaStation.
+Use native AhaStation MCP tools when available, or fall back to \`aha orchestration\`, \`aha terminal\`, and \`aha worktree\` to coordinate parallel AI coding workers inside AhaStation. This file indexes the mechanisms; \`playbooks/\` holds the strategy.
 
 ## Native MCP Tools (Preferred When Mounted)
 
 - Coordinator tools: \`list_coding_agents\`, \`delegate_task\`, \`team_status\`, \`team_wait\`, \`message_worker\`, \`manage_worker\`, \`inspect_worker_diff\`, \`integrate_worker\`, \`inspect_run_diff\`, \`finalize_run_integration\`.
 - Worker tools: \`ask_coordinator\`, \`report_done\` (plus \`delegate_task\` / \`team_wait\` when sub-workers are permitted).
-- **Autonomous Close-Out & Adversarial Verification (Coordinator SOP)**:
-  1. **Confirm once per Run**: In \`chat-and-guard\` mode, when registering your initial worker plan(s) (\`confirmed: false\`), pass \`authorizeReviews: true\` and note in your single confirmation sentence that the Coordinator may start independent reviews without a second dispatch confirmation. Once the user confirms, all subsequent \`reviewOf\` (including R2 rework rounds & parallel L2) and \`reviewRun\` dispatches in that Run execute without re-prompting the user.
-  2. When a worker calls \`report_done\`, AhaStation automatically attaches real diff metrics, \`snapshotOid\`, review tier (\`L0\` / \`L1\` / \`L2\`), and a \`recommendedNextStep\` hint to the report (call \`inspect_worker_diff\` whenever you want the full unified diff). Never trust verbal summaries blindly.
-  3. For substantive code changes (\`L1\` / \`L2\`), strict policy requires a passing **heterogeneous code review** before \`squash\`/\`merge\` integration (only \`L0\` changes are exempt). Call \`delegate_task(reviewOf="<@role or dispatchId>", reviewFocus="...")\`: AhaStation avoids the author's CLI, freezes an unambiguous Git snapshot into a fresh detached review worktree, firewalls the author's reports, and requires an explicit \`verdict\` (\`pass\` | \`reject\`; any P0/P1 or workspace mutation forces \`reject\`). For \`L2\`, launch one heterogeneous review by default; add a second parallel \`reviewOf\` reviewer on the same snapshot with a distinct \`reviewFocus\` only when the change touches auth/security/permission/approval or persistence/state code.
-  4. If a reviewer reports \`REJECT\` (or stops/fails without explicit \`PASS\`), send the concrete findings back to the original implementation worker via \`message_worker\` and re-verify (max 2 rounds; escalate to the user if still unresolved).
-  5. Once verified (\`PASS\`), call \`integrate_worker(role="<@role>", mode="squash", releaseAfter=true)\` to squash-merge the server-approved snapshot as one clean commit and release panes. \`targetBranch\` defaults to \`"auto"\`: automatic dispatch mode always stages to the Run branch; other modes require human confirmation for direct integration into a clean main. A dirty main routes into an isolated Run integration branch \`aha/run/<runId>\` without touching dirty local edits. Automatically removes only clean author worktrees and safely deletable \`aha/worker/*\` branches.
-  6. **Post-Integration Run-Level Secondary Review & Finalization**: After integrating multiple workers, call \`inspect_run_diff\` to inspect the combined Run diff and optionally call \`delegate_task(reviewRun=true, reviewFocus="...")\` to launch a heterogeneous Run-level secondary review across the combined changes (avoiding all integrated author CLIs). When an \`aha/run/<runId>\` branch is active and the main workspace is clean, call \`finalize_run_integration(mode="squash")\` to promote the combined Run changes back into the main branch and clean up the \`_run-*\` worktree and \`aha/run/*\` branch. Run final integration tests (typecheck/test) in the main workspace before reporting final results to the user.
-- In \`chat-and-guard\` mode, use the 2-step confirmation flow: first call \`delegate_task\` with \`confirmed: false\` to register the dispatch plan without spawning, confirm role, Coding Agent, task, and worktree isolation with the user in one short sentence, then after the user replies call \`delegate_task\` with \`confirmed: true\` with the original proposal ID. Register each worker's plan before asking for batch confirmation. In the confirmed turn, matching plans can start in parallel and omitted context fields are inherited.
-- Triage first (default single-agent): handle clear small tasks or direct checks yourself (S0); for large tightly-coupled work start one Worker (S1) and scale vertically (\`effort\`/\`model\`/\`handoff\`) before fanning out. For unclear root causes or risky designs, compare two independent heterogeneous read-only proposals. Split parallel writable Workers only when interface alignment stays <= 1 round, file ownership/contracts are disjoint and self-contained, and each subtask is locally verifiable; default to Centralized star, open targeted Hybrid \`@owner\` sync when needed, or use Swarm peer handoffs for open-ended exploration.
-- Choose CLI/model/effort from the capability card. Reuse implementation Workers within the Run; reviews and verification are one-shot. Routine failures: rework or hand a stopped headless task to another supported CLI.
-- Under coordinator review policy an unreviewed L1/L2 snapshot needs expectedSnapshotOid and skipReviewReason. Verified L0 and optional Run review remain exempt. A review already started stays binding.
-- Ask the person for ambiguity, destructive or unauthorized actions, or an exhausted retry limit. Before human-confirmed main publication, use inspect_run_diff to check cross-worker seams and report four sections: requirements, skipped reviews and reasons, checks actually run, and one or two risks.
-- **Provide curated coordinator context** when calling \`delegate_task\` (or \`worker-start\`): workers start with a blank conversation and cannot see your prior chat. Populate \`context\` (goal, confirmed decisions, pitfalls), \`constraints\` (boundaries/files not to touch), \`files\` (already-located paths or design docs), and \`acceptance\` (verification commands). Long briefs use a brief file outside the worktree. If marked as truncated, retrieve the full task with the CLI or ask the coordinator.
+- Review, integration, Run branch and confirmation mechanics: \`references/review-and-integration.md\`.
+
+## Hard Rules (Enforced by AhaStation)
+
+- A Worker's task settles only through \`report_done\` (or \`worker-done\`); a finished turn is not completion.
+- Reviews run on a frozen snapshot in a detached worktree, on a CLI that avoids every author CLI; author reports are firewalled from reviewers.
+- L1/L2 snapshots integrate only after a passing review (strict policy) or with \`skipReviewReason\` + \`expectedSnapshotOid\` (coordinator policy).
+- Autonomous integration targets the isolated Run branch \`aha/run/<runId>\`; publishing to main needs human confirmation.
+- One writer per worktree; a delivery with an unknown result is never re-sent.
+
+## Strategy Playbooks
+
+Read the matching playbook before acting; they are guidance, not rules.
+- \`playbooks/triage-ladder.md\` — Step 0 before any delegation: S0 → S1 → multi-agent, three veto gates, topologies, agent/model/effort choice.
+- \`playbooks/advisor.md\` — one heterogeneous read-only second opinion, with forwarded skills.
+- \`playbooks/dual-blind.md\` — two blind heterogeneous read-only diagnoses for unknown root causes or risky designs.
+- \`playbooks/review-verify.md\` — when to review, review requests, verification, the four-section brief before main.
+- \`playbooks/handoff-briefing.md\` — delegation briefs, when and how to hand off, handoff notes.
+- \`playbooks/rework-escalation.md\` — rework rounds, what to close yourself, when to ask the person.
 
 ## Core Coordinator Loop (CLI)
 
@@ -106,6 +113,7 @@ When running inside a dispatched worker terminal:
 - \`references/approvals.md\` — Hook-held permission interception and remote \`approve\` / \`deny\`.
 - \`references/tasks-and-gates.md\` — Explicit \`run\` & \`task\` DAGs and human \`gate-create\` / \`gate-resolve\`.
 - \`references/terminals-and-worktrees.md\` — Companion \`aha terminal\` and \`aha worktree\` commands.
+- \`references/review-and-integration.md\` — Report metadata, \`reviewOf\` / \`reviewRun\`, \`integrate_worker\` targets, \`finalize_run_integration\`, and \`chat-and-guard\` confirmation.
 `;
 
 export const ORCHESTRATION_SKILL_REFERENCES: Record<string, string> = {
@@ -227,6 +235,27 @@ aha worktree create --branch feat/auth-refactor --agent claude
 aha worktree remove --path <worktreePath>
 \`\`\`
 `,
+  'review-and-integration.md': `# Review, Integration, and Confirmation Mechanics
+
+## Report Metadata
+When a worker calls \`report_done\`, AhaStation attaches real diff metrics, \`snapshotOid\`, review tier (\`L0\` / \`L1\` / \`L2\`), and a \`recommendedNextStep\` hint. \`inspect_worker_diff\` returns the full unified diff.
+
+## Snapshot Reviews (\`reviewOf\` / \`reviewRun\`)
+- \`delegate_task(reviewOf="<@role or dispatchId>", reviewFocus="...")\` avoids every author CLI, freezes the Git snapshot into a fresh detached review worktree, firewalls the author's reports, and requires an explicit \`verdict\` (\`pass\` | \`reject\`). Any P0/P1 finding or workspace mutation forces \`reject\`.
+- Several \`reviewOf\` reviewers may run in parallel on the same snapshot with distinct \`reviewFocus\` values.
+- \`delegate_task(reviewRun=true, reviewFocus="...")\` reviews the combined Run diff, avoiding all integrated author CLIs.
+- Reviews are limited to 2 rounds per Worker; after that the review is escalated.
+
+## Integration
+- \`integrate_worker(role="<@role>", mode="squash", releaseAfter=true)\` squash-merges the server-approved snapshot as one commit and releases panes. It removes only clean author worktrees and safely deletable \`aha/worker/*\` branches.
+- \`targetBranch\` defaults to \`"auto"\`: automatic dispatch mode stages to the Run branch \`aha/run/<runId>\`; other modes need human confirmation for direct integration into a clean main; a dirty main always routes to the Run branch without touching local edits.
+- \`inspect_run_diff\` shows the combined Run diff. With an active \`aha/run/<runId>\` branch and a clean main workspace, \`finalize_run_integration(mode="squash")\` promotes the Run into main after human confirmation and cleans up the \`_run-*\` worktree and \`aha/run/*\` branch.
+
+## \`chat-and-guard\` Confirmation
+1. Register each worker plan with \`delegate_task(confirmed: false)\` (no spawn). Pass \`authorizeReviews: true\` to pre-authorize the Run's later \`reviewOf\` / \`reviewRun\` dispatches.
+2. Confirm role, Coding Agent, task, and worktree isolation with the user in one short sentence (mention review pre-authorization if requested).
+3. After the user replies, call \`delegate_task(confirmed: true)\` with the original proposal ID. Matching plans in that turn start in parallel and inherit omitted context fields.
+`,
 };
 
 export interface SkillProviderTarget {
@@ -239,11 +268,53 @@ export interface SyncOrchestrationSkillsOptions {
   env?: NodeJS.ProcessEnv;
 }
 
-export interface SyncOrchestrationSkillsResult {
+interface SkillSyncReport {
+  updatedFiles: string[];
+  /** Files left as found on disk: edited by the user or owned by another tool. */
+  skippedFiles: string[];
+  /** Kept user edits whose bundled version changed since AhaStation last wrote them. */
+  updatesAvailable: string[];
+  /** Retired managed files deleted because they were still unmodified. */
+  removedFiles: string[];
+}
+
+export interface SyncOrchestrationSkillsResult extends SkillSyncReport {
   skillName: string;
   targets: SkillProviderTarget[];
-  updatedFiles: string[];
-  skippedFiles: string[];
+  /** Per target, the directory that actually holds AhaStation's skill (the fallback when another owner holds `orchestration`). */
+  installedSkillDirs: SkillProviderTarget[];
+}
+
+/**
+ * Records the sha256 of the content AhaStation last wrote per managed file. A file that no longer
+ * matches it was edited by the user (or belongs to another owner) and is never overwritten.
+ */
+const SKILL_MANIFEST_FILE = '.aha-skill-digests.json';
+const MANAGED_SKILL_FILE = /^(?:SKILL\.md|(?:references|playbooks)\/[A-Za-z0-9._-]+\.md)$/;
+
+function parseSkillManifest(text: string | undefined): Record<string, string> {
+  if (!text) return {};
+  let decoded: unknown;
+  try {
+    decoded = JSON.parse(text);
+  } catch {
+    // A corrupt marker cannot establish ownership of existing content.
+    return {};
+  }
+  if (!decoded || typeof decoded !== 'object' || Array.isArray(decoded)) return {};
+  return Object.fromEntries(
+    Object.entries(decoded).filter(
+      (entry): entry is [string, string] => MANAGED_SKILL_FILE.test(entry[0]) && /^[0-9a-f]{64}$/.test(String(entry[1]))
+    )
+  );
+}
+
+function bundledSkillFiles(entryMarkdown: string): [string, string][] {
+  return [
+    ['SKILL.md', entryMarkdown],
+    ...Object.entries(ORCHESTRATION_SKILL_REFERENCES).map(([name, content]): [string, string] => [`references/${name}`, content]),
+    ...Object.entries(ORCHESTRATION_PLAYBOOKS).map(([name, content]): [string, string] => [`playbooks/${name}`, content]),
+  ];
 }
 
 function readOptional(filePath: string): string | undefined {
@@ -323,50 +394,60 @@ export function resolveSkillInstallTargets(
 function syncSkillDirectory(
   skillDir: string,
   entryMarkdown: string,
-  references: Record<string, string>,
-  updatedFiles: string[],
-  skippedFiles: string[]
+  report: SkillSyncReport
 ): { entrySkipped: boolean } {
-  const files = [
-    ['SKILL.md', entryMarkdown] as const,
-    ...Object.entries(references).map(([name, content]) => [`references/${name}`, content] as const),
-  ];
-  const markerPath = join(skillDir, '.aha-skill-digests.json');
+  const files = bundledSkillFiles(entryMarkdown);
+  const markerPath = join(skillDir, SKILL_MANIFEST_FILE);
   const marker = readOptional(markerPath);
-  let known: Record<string, string> = {};
-  if (marker) {
-    try {
-      const decoded: unknown = JSON.parse(marker);
-      if (decoded && typeof decoded === 'object') known = decoded as Record<string, string>;
-    } catch {
-      // A corrupt marker cannot establish ownership of existing content.
-    }
-  }
+  const known = parseSkillManifest(marker);
+  // Keeps a user's edit and flags it only when the bundled content moved past what AhaStation last wrote.
+  const keepUserFile = (filePath: string, name: string, content: string) => {
+    report.skippedFiles.push(filePath);
+    if (known[name] !== undefined && known[name] !== digest(content)) report.updatesAvailable.push(filePath);
+  };
   const entryPath = join(skillDir, 'SKILL.md');
   const entry = readOptional(entryPath);
-  if (entry !== undefined && entry !== entryMarkdown && digest(entry) !== known['SKILL.md']) {
-    skippedFiles.push(entryPath);
+  // A changed SKILL.md stays ours (a user edit, kept by the loop below) only if AhaStation wrote it
+  // before and it still describes AhaStation; otherwise another tool such as Orca owns the directory.
+  const foreignEntry = entry !== undefined && entry !== entryMarkdown && digest(entry) !== known['SKILL.md'] &&
+    (known['SKILL.md'] === undefined || !entry.includes('AhaStation'));
+  if (foreignEntry) {
+    report.skippedFiles.push(entryPath);
     return { entrySkipped: true };
   }
   const next: Record<string, string> = {};
   for (const [name, content] of files) {
     const filePath = join(skillDir, name);
     const existing = readOptional(filePath);
-    if (existing !== content) {
-      if (existing !== undefined && digest(existing) !== known[name]) {
-        skippedFiles.push(filePath);
-        continue;
-      }
-      try {
-        writeManagedFile(filePath, content, existing === undefined);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-        skippedFiles.push(filePath);
-        continue;
-      }
-      updatedFiles.push(filePath);
+    if (existing === content) {
+      next[name] = digest(content);
+      continue;
     }
+    if (existing !== undefined && digest(existing) !== known[name]) {
+      keepUserFile(filePath, name, content);
+      if (known[name] !== undefined) next[name] = known[name];
+      continue;
+    }
+    try {
+      writeManagedFile(filePath, content, existing === undefined);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      report.skippedFiles.push(filePath);
+      continue;
+    }
+    report.updatedFiles.push(filePath);
     next[name] = digest(content);
+  }
+  const bundledNames = new Set(files.map(([name]) => name));
+  for (const [name, hash] of Object.entries(known)) {
+    if (bundledNames.has(name)) continue;
+    const filePath = join(skillDir, name);
+    const existing = readOptional(filePath);
+    // A retired file is removed only while it still holds exactly what AhaStation wrote.
+    if (existing !== undefined && digest(existing) === hash) {
+      rmSync(filePath, { force: true });
+      report.removedFiles.push(filePath);
+    }
   }
   const nextMarker = JSON.stringify(next);
   if (marker !== nextMarker) writeManagedFile(markerPath, nextMarker, false);
@@ -386,38 +467,25 @@ export function syncBundledOrchestrationSkills(
   options: SyncOrchestrationSkillsOptions = {}
 ): SyncOrchestrationSkillsResult {
   const targets = resolveSkillInstallTargets(options);
-  const updatedFiles: string[] = [];
-  const skippedFiles: string[] = [];
+  const report: SkillSyncReport = { updatedFiles: [], skippedFiles: [], updatesAvailable: [], removedFiles: [] };
+  const installedSkillDirs: SkillProviderTarget[] = [];
   const fallbackMarkdown = buildFallbackSkillMarkdown();
 
   for (const target of targets) {
-    const { entrySkipped } = syncSkillDirectory(
-      target.skillDir,
-      ORCHESTRATION_SKILL_MARKDOWN,
-      ORCHESTRATION_SKILL_REFERENCES,
-      updatedFiles,
-      skippedFiles
-    );
+    const { entrySkipped } = syncSkillDirectory(target.skillDir, ORCHESTRATION_SKILL_MARKDOWN, report);
+    if (!entrySkipped) {
+      installedSkillDirs.push(target);
+      continue;
+    }
     // When another tool (e.g. Orca) or the user owns `orchestration/SKILL.md`, keep it untouched
     // and publish `aha-orchestration` alongside it so AhaStation coordinators still discover `aha`.
-    if (entrySkipped) {
-      const fallbackDir = join(dirname(target.skillDir), AHA_ORCHESTRATION_FALLBACK_SKILL_NAME);
-      syncSkillDirectory(
-        fallbackDir,
-        fallbackMarkdown,
-        ORCHESTRATION_SKILL_REFERENCES,
-        updatedFiles,
-        skippedFiles
-      );
+    const fallbackDir = join(dirname(target.skillDir), AHA_ORCHESTRATION_FALLBACK_SKILL_NAME);
+    if (!syncSkillDirectory(fallbackDir, fallbackMarkdown, report).entrySkipped) {
+      installedSkillDirs.push({ provider: target.provider, skillDir: fallbackDir });
     }
   }
 
-  return {
-    skillName: ORCHESTRATION_SKILL_NAME,
-    targets,
-    updatedFiles,
-    skippedFiles,
-  };
+  return { skillName: ORCHESTRATION_SKILL_NAME, targets, installedSkillDirs, ...report };
 }
 
 export function listBundledSkills(options: SyncOrchestrationSkillsOptions = {}) {
@@ -428,10 +496,25 @@ export function listBundledSkills(options: SyncOrchestrationSkillsOptions = {}) 
         description:
           'Coordinate autonomous multi-agent workers, Git worktrees, mailboxes, approvals, and terminals.',
         references: Object.keys(ORCHESTRATION_SKILL_REFERENCES),
+        playbooks: [...ORCHESTRATION_PLAYBOOK_NAMES],
         targets: resolveSkillInstallTargets(options),
       },
     ],
   };
+}
+
+function lookupBundledDocument(reference: string): { reference: string; content: string } | null {
+  const match = /^(?:(references|playbooks)\/)?([^/]+)$/.exec(reference.trim().replace(/\\/g, '/'));
+  if (!match) return null;
+  const [, folder, file] = match;
+  const playbooks: Record<string, string> = ORCHESTRATION_PLAYBOOKS;
+  if (folder !== 'playbooks' && Object.hasOwn(ORCHESTRATION_SKILL_REFERENCES, file)) {
+    return { reference: file, content: ORCHESTRATION_SKILL_REFERENCES[file] };
+  }
+  if (folder !== 'references' && Object.hasOwn(playbooks, file)) {
+    return { reference: `playbooks/${file}`, content: playbooks[file] };
+  }
+  return null;
 }
 
 export function getBundledSkillContent(
@@ -450,18 +533,20 @@ export function getBundledSkillContent(
       ? buildFallbackSkillMarkdown()
       : ORCHESTRATION_SKILL_MARKDOWN;
   if (input.reference?.trim()) {
-    const cleanRef = input.reference.trim().replace(/^references[\\/]/, '');
-    const content = ORCHESTRATION_SKILL_REFERENCES[cleanRef];
-    if (!content) {
-      throw new Error(
-        `Unknown reference "${input.reference}" for skill ${name}. Available: ${Object.keys(ORCHESTRATION_SKILL_REFERENCES).join(', ')}`
-      );
+    const found = lookupBundledDocument(input.reference);
+    if (!found) {
+      const available = [
+        ...Object.keys(ORCHESTRATION_SKILL_REFERENCES),
+        ...ORCHESTRATION_PLAYBOOK_NAMES.map((file) => `playbooks/${file}`),
+      ];
+      throw new Error(`Unknown reference "${input.reference}" for skill ${name}. Available: ${available.join(', ')}`);
     }
-    return { name, reference: cleanRef, content };
+    return { name, ...found };
   }
   if (input.full) {
-    const appended = Object.entries(ORCHESTRATION_SKILL_REFERENCES)
-      .map(([refName, refBody]) => `---\n<!-- reference: ${refName} -->\n\n${refBody}`)
+    const appended = bundledSkillFiles(baseMarkdown)
+      .slice(1)
+      .map(([path, body]) => `---\n<!-- ${path.startsWith('playbooks/') ? 'playbook' : 'reference'}: ${path.replace(/^references\//, '')} -->\n\n${body}`)
       .join('\n\n');
     return {
       name,

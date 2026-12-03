@@ -589,7 +589,7 @@ export async function dispatchCompanionHttpAction(
         const result = listBundledSkills();
         const receiptText = formatReceipt
           ? result.skills
-              .map((s) => `${s.name}: ${s.description} (refs: ${s.references.join(', ')})`)
+              .map((s) => `${s.name}: ${s.description} (refs: ${s.references.join(', ')}; playbooks: ${s.playbooks.join(', ')})`)
               .join('\n')
           : undefined;
         return {
@@ -621,8 +621,11 @@ export async function dispatchCompanionHttpAction(
                 ['Targets', String(result.targets.length)],
                 ['UpdatedFiles', String(result.updatedFiles.length)],
                 ['SkippedFiles', String(result.skippedFiles.length)],
+                ['UpdatesAvailable', result.updatesAvailable.join(', ') || '0'],
               ],
-              'Bundled orchestration skills synced.'
+              result.updatesAvailable.length > 0
+                ? 'Kept your edited skill files. Delete one and sync again to take the new bundled version.'
+                : 'Bundled orchestration skills synced.'
             )
           : undefined;
         return {

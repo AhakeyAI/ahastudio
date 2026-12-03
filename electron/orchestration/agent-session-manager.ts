@@ -119,7 +119,7 @@ export interface AgentSessionManagerDependencies {
     },
   ) => AgentSessionDriver;
   /** Coordinator rules for an orchestrating session's conversation; without it orchestration mode is unavailable. */
-  coordinatorInstructions?: (sessionId: string, options: { policy: AgentSessionPolicy }) => string;
+  coordinatorInstructions?: (sessionId: string, options: { policy: AgentSessionPolicy; provider: AgentProvider }) => string;
   /** A session stopped coordinating (switched off or closed); its pending orchestration state can go. */
   onCoordinatorEnded?: (sessionId: string) => void;
   /**
@@ -957,7 +957,7 @@ export class AgentSessionManager {
     try {
       const orchestration = info.orchestration;
       const developerInstructions = orchestration
-        ? this.deps.coordinatorInstructions?.(info.id, { policy: info.policy })
+        ? this.deps.coordinatorInstructions?.(info.id, { policy: info.policy, provider: info.provider })
         : rejoin && session.hadOrchestrationTurn && info.provider === 'grok'
           ? ORCHESTRATION_ENDED_INSTRUCTIONS
           : undefined;
