@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import { app, safeStorage } from 'electron';
-import { flushSettingsWrites, getSettings } from '../dist-electron/store.js';
+import { getSettings } from '../dist-electron/store.js';
 
 test('v1 settings migrate voice polish secrets and remove obsolete broadcast preferences', () => {
   const userData = app.getPath('userData');
@@ -43,19 +43,32 @@ test('v1 settings migrate voice polish secrets and remove obsolete broadcast pre
     assert.equal(Object.hasOwn(migrated, removed), false, `${removed} must not survive migration`);
   }
 
-  flushSettingsWrites();
   const disk = JSON.parse(readFileSync(file, 'utf8'));
   assert.equal(disk.schemaVersion, 2);
   assert.equal(disk.voicePolishApiKey, undefined);
   assert.equal(typeof disk.voicePolishApiKeyEncrypted, 'string');
   assert.equal(disk.xfyunAsr, undefined);
   assert.equal(typeof disk.xfyunAsrEncrypted, 'string');
-  assert.deepEqual(JSON.parse(readFileSync(join(userData, 'settings.json.v1.bak'), 'utf8')), legacy);
+  const backup = JSON.parse(readFileSync(join(userData, 'settings.json.v1.bak'), 'utf8'));
+  assert.equal(backup.xfyunAsr, undefined);
+  assert.deepEqual(JSON.parse(safeStorage.decryptString(Buffer.from(backup.xfyunAsrEncrypted, 'base64'))), legacy.xfyunAsr);
+  assert.equal(backup.anthropicApiKeyEncrypted, legacy.anthropicApiKeyEncrypted);
+  assert.equal(backup.selectedVoiceName, legacy.selectedVoiceName);
 });
 
 test('migration is idempotent when v2 settings are loaded again', () => {
   const migrated = getSettings();
   assert.equal(migrated.schemaVersion, 2);
-  flushSettingsWrites();
   assert.equal(existsSync(join(app.getPath('userData'), 'settings.json.v1.bak')), true);
+});
+
+test('a corrupted legacy backup does not block loading healthy v2 settings', async () => {
+  const userData = app.getPath('userData');
+  const backup = join(userData, 'settings.json.v1.bak');
+  writeFileSync(backup, '{corrupt json', 'utf8');
+  const freshStore = await import('../dist-electron/store.js?corrupt-bak');
+  const loaded = freshStore.getSettings();
+  assert.equal(loaded.schemaVersion, 2);
+  assert.equal(loaded.voicePolishApiKey, 'legacy-secret');
+  assert.equal(readFileSync(backup, 'utf8'), '{corrupt json');
 });

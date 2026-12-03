@@ -670,14 +670,14 @@ test('manager: Pi restarts onto the same conversation when its tool tier changes
   const log = [];
   const manager = new AgentSessionManager({ launch: fakeDriverLaunch(log) });
   const pi = await manager.create({ cwd: tmpdir(), policy: 'workspace-write', provider: 'pi' });
-  assert.equal(pi.policy, 'full-auto', 'Pi cannot ask, so it starts in its default tier');
+  assert.equal(pi.policy, 'read-only', 'a workspace-write request must not grant full-auto');
   assert.equal((await manager.send(pi.id, { text: 'one' })).status, 'accepted');
   await until(() => manager.list()[0].status === 'idle');
-  assert.equal((await manager.send(pi.id, { text: 'two', policy: 'read-only' })).status, 'accepted');
+  assert.equal((await manager.send(pi.id, { text: 'two', policy: 'full-auto' })).status, 'accepted');
   assert.deepEqual(log.map(({ policy, resumeSessionId }) => [policy, resumeSessionId ?? null]), [
-    ['full-auto', null], ['read-only', 'prov-1'],
+    ['read-only', null], ['full-auto', 'prov-1'],
   ]);
-  assert.equal(manager.list()[0].policy, 'read-only');
+  assert.equal(manager.list()[0].policy, 'full-auto');
   await manager.dispose();
 });
 

@@ -18,8 +18,8 @@ function messageFor(health: OrchestrationPersistenceHealth): string {
   if (health.status === 'recovered_from_backup') {
     return '编排状态主文件损坏，已从备份恢复。';
   }
-  if (health.status === 'state_unreadable') {
-    return '编排状态文件损坏且无法从备份恢复，已隔离原文件并以空状态启动。';
+  if (health.readOnlyReason === 'state_unreadable' || health.status === 'state_unreadable') {
+    return '编排状态与备份均无法读取。已停止写入，请检查文件或从备份恢复后重启。';
   }
   return '';
 }

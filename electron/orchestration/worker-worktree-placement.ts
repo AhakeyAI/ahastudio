@@ -6,7 +6,7 @@ import {
   listGitWorktrees,
   removeGitWorktree,
 } from '../git/git-service.js';
-import { runGitCommand, validateGitRefName } from '../git/git-exec.js';
+import { FULL_GIT_OID, runGitCommand, validateGitRefName } from '../git/git-exec.js';
 import { OrchestrationError } from './orchestration-types.js';
 
 export const WORKER_BRANCH_PREFIX = 'aha/worker/';
@@ -313,7 +313,7 @@ async function deletePrefixedOwnedBranch(
   if (checkedOut) return false;
 
   if (cleanExpectedOid) {
-    if (!/^[0-9a-f]{40}$/i.test(cleanExpectedOid)) return false;
+    if (!FULL_GIT_OID.test(cleanExpectedOid)) return false;
     if (opts?.allowSquashCasDelete) {
       // Atomic CAS delete for verified squash-integrated owned branches:
       // refuses deletion if the branch moved concurrently after integration.

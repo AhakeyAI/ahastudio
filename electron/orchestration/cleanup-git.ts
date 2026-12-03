@@ -1,5 +1,5 @@
 import { basename, dirname, join } from 'node:path';
-import { runGitCommand, validateGitRefName } from '../git/git-exec.js';
+import { FULL_GIT_OID, runGitCommand, validateGitRefName } from '../git/git-exec.js';
 import { getGitStatus, listGitWorktrees, removeGitWorktree } from '../git/git-service.js';
 import { assertCleanupKind, CleanupAttention, CleanupBranchRetained, CleanupDeferred, CleanupLocked, pathKey, type CleanupIntent } from './cleanup-outbox.js';
 import { ACTIVE_DISPATCH_STATUSES } from './orchestration-lifecycle-graph.js';
@@ -31,7 +31,7 @@ export async function cleanupBranchOid(repo: string, branch: string) {
   if (!validateGitRefName(branch)) throw new CleanupAttention('Invalid cleanup branch name');
   const ref = await runGitCommand(['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`], { cwd: repo, readOnly: true });
   if (ref.exitCode === 1) return undefined;
-  if (ref.exitCode !== 0 || !/^[a-f0-9]{40}$/.test(ref.stdout.trim())) throw new Error('Cannot inspect cleanup branch');
+  if (ref.exitCode !== 0 || !FULL_GIT_OID.test(ref.stdout.trim())) throw new Error('Cannot inspect cleanup branch');
   return ref.stdout.trim();
 }
 

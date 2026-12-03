@@ -106,7 +106,7 @@ export const AGENT_DRIVER_CAPABILITIES: Readonly<Record<AgentDriverId, AgentDriv
   // Pi never asks before using a tool, so its only tiers are its read-only tool set or all tools.
   // No orchestration: its RPC mode has no per-process MCP configuration.
   pi: {
-    ...NONE, policies: ['full-auto', 'read-only'], policyNeedsRelaunch: true, models: true, efforts: true,
+    ...NONE, policies: ['read-only', 'full-auto'], policyNeedsRelaunch: true, models: true, efforts: true,
     images: true, compact: true, rename: true, resume: true, terminalResume: true, nativeThreadIds: 'weak', supportsSteer: true,
   },
 };

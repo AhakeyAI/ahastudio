@@ -5,7 +5,7 @@
 
 import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
-import { dirname, join, relative } from 'node:path';
+import { basename, dirname, join, relative } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import ts from 'typescript';
 
@@ -48,15 +48,15 @@ const FORBIDDEN_TRACKED_PATH_PATTERNS = [
   /\.aha-worktrees\//,
 ];
 
-function walkTsFiles(dirPath) {
+function walkSourceFiles(dirPath) {
   if (!existsSync(dirPath)) return [];
   const results = [];
   for (const entry of readdirSync(dirPath)) {
     const full = join(dirPath, entry);
     const stat = statSync(full);
     if (stat.isDirectory()) {
-      results.push(...walkTsFiles(full));
-    } else if (/\.(ts|tsx|mts|cts)$/.test(entry) && !entry.endsWith('.d.ts')) {
+      results.push(...walkSourceFiles(full));
+    } else if (/\.(ts|tsx|mts|cts|js|mjs|cjs)$/.test(entry) && !entry.endsWith('.d.ts')) {
       results.push(full);
     }
   }
@@ -114,6 +114,16 @@ export function collectImports(filePath, sourceText) {
     }
   }
 
+  function visit(node) {
+    if (ts.isCallExpression(node) && node.arguments.length && ts.isStringLiteral(node.arguments[0]) &&
+        (node.expression.kind === ts.SyntaxKind.ImportKeyword ||
+         (ts.isIdentifier(node.expression) && node.expression.text === 'require'))) {
+      const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+      imports.push({ specifier: node.arguments[0].text, isTypeOnly: false, line });
+    }
+    ts.forEachChild(node, visit);
+  }
+  visit(sf);
   return imports;
 }
 
@@ -137,12 +147,16 @@ export function checkArchitecture({ repoRoot, trackedFiles } = {}) {
   // 1. Orchestration sub-service & sub-store runtime import boundaries.
   const orchDir = join(root, 'electron', 'orchestration');
   if (existsSync(orchDir)) {
-    for (const name of readdirSync(orchDir)) {
-      if (!ORCHESTRATION_SUB_SERVICES.has(name) && !ORCHESTRATION_SUB_STORES.has(name)) continue;
-      const fullPath = join(orchDir, name);
-      if (!existsSync(fullPath)) continue;
+    for (const fullPath of walkSourceFiles(orchDir)) {
+      const name = basename(fullPath);
       const text = readFileSync(fullPath, 'utf8');
       const imports = collectImports(fullPath, text);
+      for (const imp of imports) {
+        if (/^electron(?:\/|$)/.test(imp.specifier) || imp.specifier === 'node:sqlite') {
+          violations.push(`${rel(fullPath)}:${imp.line}: orchestration must not import ${imp.specifier}`);
+        }
+      }
+      if (!ORCHESTRATION_SUB_SERVICES.has(name) && !ORCHESTRATION_SUB_STORES.has(name)) continue;
       const forbidden = ORCHESTRATION_SUB_SERVICES.has(name)
         ? FORBIDDEN_SUB_SERVICE_RUNTIME_IMPORTS
         : FORBIDDEN_SUB_STORE_RUNTIME_IMPORTS;
@@ -157,9 +171,19 @@ export function checkArchitecture({ repoRoot, trackedFiles } = {}) {
     }
   }
 
+  const manifest = join(root, 'package.json');
+  if (existsSync(manifest)) {
+    const pkg = JSON.parse(readFileSync(manifest, 'utf8'));
+    for (const name of Object.keys({ ...pkg.dependencies, ...pkg.devDependencies, ...pkg.optionalDependencies })) {
+      if (['effect', 'tailwindcss', 'node:sqlite'].includes(name) || name.startsWith('@tiptap/') || name.startsWith('@base-ui/')) {
+        violations.push(`package.json: prohibited dependency ${name}`);
+      }
+    }
+  }
+
   // 2. Renderer (`src/`) isolation from `electron/` and Node built-ins.
   const srcDir = join(root, 'src');
-  for (const fullPath of walkTsFiles(srcDir)) {
+  for (const fullPath of walkSourceFiles(srcDir)) {
     const text = readFileSync(fullPath, 'utf8');
     for (const imp of collectImports(fullPath, text)) {
       if (imp.specifier.startsWith('node:')) {

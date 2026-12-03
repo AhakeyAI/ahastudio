@@ -1,7 +1,7 @@
 import test from 'node:test';
 import { createTrackedTestService } from './fixtures/tracked-orchestration-service.mjs';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync, existsSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -85,18 +85,18 @@ test('mutating HTTP actions return only after the snapshot is durable, and corru
     recovered.close();
 
     // When every copy including the retained generations is unreadable the state is not
-    // loaded and the primary is quarantined. (Generation fallback itself is covered in
+    // loaded and the primary stays in place. (Generation fallback itself is covered in
     // orchestration-state-migrations.test.mjs.)
     writeFileSync(h.file, 'not json', 'utf8');
     writeFileSync(`${h.file}.bak`, 'also not json', 'utf8');
     rmSync(join(h.dir, 'orchestration-state-backups'), { recursive: true, force: true });
     const lost = new OrchestrationStore({ resolveFile: () => h.file });
     lost.load();
-    assert.equal(lost.getPersistenceHealth().status, 'state_unreadable');
-    assert.ok(lost.getPersistenceHealth().detail?.includes('.corrupt-'));
+    assert.equal(lost.getPersistenceHealth().status, 'read_only');
+    assert.equal(lost.getPersistenceHealth().readOnlyReason, 'state_unreadable');
     assert.equal(lost.getRun('run_durable'), undefined);
-    assert.ok(readdirSync(h.dir).some((name) => name.includes('.corrupt-')));
     lost.close();
+    assert.equal(readFileSync(h.file, 'utf8'), 'not json');
   } finally {
     h.dispose();
   }

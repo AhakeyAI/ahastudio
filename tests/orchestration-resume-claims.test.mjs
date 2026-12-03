@@ -98,6 +98,16 @@ test('killing an agent process tree stops the process and its liveness check fol
   assert.equal(isProcessTreeAlive(-1), false);
 });
 
+test('an agent exiting before its helper releases the whole POSIX group', {
+  skip: !SPAWN_AGENT_PROCESS_GROUP, timeout: 5000,
+}, async () => {
+  const script = "require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 10000)'], { stdio: 'inherit' }).unref()";
+  const leader = markProcessGroupLeader(spawn(process.execPath, ['-e', script], { detached: true, stdio: 'pipe' }));
+  // The helper inherits stdout: close cannot fire until both processes release it.
+  const [code] = await new Promise(resolve => leader.once('close', (...args) => resolve(args)));
+  assert.equal(code, 0);
+});
+
 test('a child AhaStation did not make a group leader is never signalled as a group', () => {
   const signals = [];
   const realKill = process.kill;

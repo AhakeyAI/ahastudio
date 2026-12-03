@@ -65,6 +65,9 @@ test('run-tests splits fast suite from long real-Git E2E and applies Windows con
 });
 
 test('verify-release-version enforces tag/package version parity and detects prereleases', () => {
+  const dryRun = resolveReleasePlan({ packageVersion: '1.2.3', eventName: 'workflow_dispatch', githubRef: 'refs/tags/v1.2.3' });
+  assert.equal(dryRun.shouldPublish, false);
+  assert.equal(dryRun.isDraft, true);
   assert.equal(normalizeTag('refs/tags/v1.2.3'), 'v1.2.3');
   assert.equal(isPrereleaseVersion('1.2.3'), false);
   assert.equal(isPrereleaseVersion('1.2.3-beta.1'), true);

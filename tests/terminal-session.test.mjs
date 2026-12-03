@@ -97,7 +97,8 @@ const storeUrl = moduleUrl(storeSource.replace("'./terminal-session'", JSON.stri
   .replace("'./terminal-appearance'", JSON.stringify(appearanceUrl)));
 const { terminalSessionStore } = await import(storeUrl);
 globalThis.__browserTest = { setVisible: async () => {} };
-const stageSource = await readFile(new URL('../src/lib/stage-window-store.ts', import.meta.url), 'utf8');
+const stageSource = (await readFile(new URL('../src/lib/stage-window-store.ts', import.meta.url), 'utf8'))
+  .replace("import { toast } from './toast';", 'const toast = { error() {} };');
 const { stageWindowStore } = await import(moduleUrl(stageSource
   .replace("import { browserStore } from './browser-store';", 'const browserStore = globalThis.__browserTest;')
   .replace("'./terminal-session-store'", JSON.stringify(storeUrl))
@@ -336,7 +337,7 @@ test('tabs changed before the saved state loads neither lose the saved tabs nor 
   } finally { delete globalThis.window; }
 });
 
-test('a failed restore does not block later saves', async () => {
+test('a failed restore protects the saved layout from later tab changes', async () => {
   const sets = [];
   const warn = console.warn;
   console.warn = () => {};
@@ -345,7 +346,7 @@ test('a failed restore does not block later saves', async () => {
     const store = await loadFreshStageStore('restore-failure');
     await tick();
     await store.createWindow('terminal', { localCliId: 'shell', title: 'after failure' });
-    assert.equal(sets.length, 1);
+    assert.equal(sets.length, 0);
   } finally { delete globalThis.window; console.warn = warn; }
 });
 

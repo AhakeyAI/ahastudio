@@ -1296,7 +1296,7 @@ export type OrchestrationPersistenceStatus = 'ok' | 'write_failed' | 'recovered_
 export interface OrchestrationPersistenceHealth {
   status: OrchestrationPersistenceStatus;
   detail: string | null;
-  readOnlyReason?: 'newer_snapshot' | 'migration_failed';
+  readOnlyReason?: 'newer_snapshot' | 'migration_failed' | 'state_unreadable';
   snapshotVersion?: number;
   historyAvailable?: boolean;
   supportedVersion: number;

@@ -2,6 +2,7 @@
 // Follows the same subscribe/getSnapshot pattern as browser-store for
 // useSyncExternalStore compatibility.
 
+import { toast } from './toast';
 import { browserStore } from './browser-store';
 import { terminalSessionStore } from './terminal-session-store';
 import type { PersistedWorkspaceState } from '../types';
@@ -113,8 +114,9 @@ class StageWindowStore {
   private async hydrateFromDisk(): Promise<void> {
     try {
       const res = await window.vibeMeet?.workspaceState?.get();
-      if (res && !res.ok) console.warn('[workspace-state] restore failed:', res.error);
-      const saved = res && res.ok ? res.state : null;
+      if (!res?.ok) throw new Error(res?.error ?? '工作区读取失败');
+      this.hydrated = true;
+      const saved = res.state;
       if (!saved) return;
       const restored = saved.windows
         .filter((w) =>
@@ -146,8 +148,8 @@ class StageWindowStore {
       this.notify();
     } catch (error) {
       console.warn('[workspace-state] restore failed:', error);
+      toast.error('工作区布局读取失败，已暂停自动保存。请检查文件后重新打开窗口。');
     } finally {
-      this.hydrated = true;
       if (this.modifiedBeforeHydrate) this.persistWorkspace();
     }
   }

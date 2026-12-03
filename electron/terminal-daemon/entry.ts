@@ -1,5 +1,5 @@
 import './emulation/xterm-env-polyfill.js';
-import { createServer, type Socket } from 'node:net';
+import { createConnection, createServer, type Server, type Socket } from 'node:net';
 import { warmWindowsConptyOnce } from './windows-conpty-warmup.js';
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { readFile, chmod, unlink } from 'node:fs/promises';
@@ -9,6 +9,36 @@ import { PtyHost } from '../pty-host.js';
 import { TerminalSessions } from '../terminal-sessions.js';
 import { PROTOCOL_VERSION, CAPABILITIES, receive, requestSchema, send, type Descriptor, type DaemonEvent, type Request } from './protocol.js';
 import { endpointFor, atomicJson, restrictPipeAccess } from './storage.js';
+
+// Skip stale Unix socket nodes without unlinking a concurrent launcher's listener.
+async function bindEndpoint(server: Server, base: string): Promise<{ endpoint: string; stalePaths: string[] }> {
+  const stalePaths: string[] = [];
+  for (let slot = 0; ; slot++) {
+    const path = slot ? `${base}.${slot}` : base;
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const onListening = () => { server.off('error', onError); resolve(); };
+        const onError = (error: Error) => { server.off('listening', onListening); reject(error); };
+        server.once('error', onError);
+        server.once('listening', onListening);
+        server.listen({ path, readableAll: false, writableAll: false });
+      });
+      return { endpoint: path, stalePaths };
+    } catch (error) {
+      if (process.platform === 'win32' || (error as NodeJS.ErrnoException).code !== 'EADDRINUSE') throw error;
+      const stale = await new Promise<boolean>((resolve, reject) => {
+        const probe = createConnection(path);
+        probe.once('connect', () => { probe.destroy(); resolve(false); });
+        probe.once('error', err => {
+          if ((err as NodeJS.ErrnoException).code === 'ECONNREFUSED') resolve(true);
+          else reject(err);
+        });
+      });
+      if (!stale) throw error;
+      stalePaths.push(path);
+    }
+  }
+}
 
 export async function startTerminalDaemon(dataDir: string, secureEndpoint = restrictPipeAccess) {
   dataDir = resolve(dataDir);
@@ -161,10 +191,8 @@ export async function startTerminalDaemon(dataDir: string, secureEndpoint = rest
     });
   });
   // Only the successful binder writes discovery. No PID-based stale lock stealing.
-  await new Promise<void>((resolve, reject) => {
-    server.once('error', reject);
-    server.listen({ path: descriptor.endpoint, readableAll: false, writableAll: false }, resolve);
-  });
+  const bound = await bindEndpoint(server, descriptor.endpoint);
+  descriptor.endpoint = bound.endpoint;
   // This process now owns the endpoint; clear any stale discovery record from a prior exited daemon
   // before running ACL setup so polling clients wait instead of dialing a pre-ready pipe.
   await unlink(join(dataDir, 'daemon.json')).catch(() => {});
@@ -177,18 +205,21 @@ export async function startTerminalDaemon(dataDir: string, secureEndpoint = rest
   } catch (error) {
     ready = false;
     server.close();
+    if (process.platform !== 'win32') await unlink(descriptor.endpoint).catch(() => {});
     throw error;
   }
   idle();
   const stopWarmup = warmWindowsConptyOnce();
   server.on('close', () => {
     stopWarmup();
-    if (process.platform !== 'win32') void unlink(descriptor.endpoint).catch(() => {});
     // node-pty's Windows conout workers can outlive a naturally closed socket.
     // No live terminals or clients remain; flush metadata and release the host
     // process (and its native handles/threads) rather than leave an empty daemon.
     void Promise.allSettled([
       metadata,
+      ...(process.platform !== 'win32'
+        ? [descriptor.endpoint, ...bound.stalePaths].map(path => unlink(path).catch(() => {}))
+        : []),
       unlink(join(dataDir, 'daemon.json')).catch(() => {}),
     ]).then(([metaResult]) => process.exit(metaResult.status === 'fulfilled' ? 0 : 1));
   });

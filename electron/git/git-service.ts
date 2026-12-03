@@ -496,7 +496,7 @@ export async function discardGitPaths(opts: {
     }
     for (const trackedPath of lsRes.stdout.split('\0')) {
       if (trackedPath) {
-        trackedSet.add(trackedPath.replace(/\\/g, '/'));
+        trackedSet.add(trackedPath);
       }
     }
   }

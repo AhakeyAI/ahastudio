@@ -999,7 +999,7 @@ async function handleToolCall(name, rawArgs, activeRequests) {
       const errMsg = (res.body && res.body.error) || `HTTP ${res.status}`;
       return { ok: false, code: rawCode, errorText: `${code}${errMsg}` };
     }
-    return { ok: true, result: res.body.result };
+    return { ok: true, result: res.body.result, replayText: res.body.replayed ? res.body.receiptText : undefined };
   };
 
   switch (name) {
@@ -1063,6 +1063,7 @@ async function handleToolCall(name, rawArgs, activeRequests) {
       };
       const res = await callAction('delegate-task', payload);
       if (!res.ok) return toolText(res.errorText, true);
+      if (res.replayText) return toolText(res.replayText);
       return toolText(formatDelegateResultText(res.result));
     }
     case 'team_status': {
@@ -1150,6 +1151,7 @@ async function handleToolCall(name, rawArgs, activeRequests) {
         requestId: resolveRequestId(),
       });
       if (!res.ok) return toolText(res.errorText, true);
+      if (res.replayText) return toolText(res.replayText);
       return toolText(formatMessageWorkerText(res.result));
     }
     case 'manage_worker': {
@@ -1169,6 +1171,7 @@ async function handleToolCall(name, rawArgs, activeRequests) {
         ...(manageAction !== 'read' ? { requestId: resolveRequestId() } : {}),
       });
       if (!res.ok) return toolText(res.errorText, true);
+      if (res.replayText) return toolText(res.replayText);
       return toolText(formatManageWorkerText(res.result));
     }
     case 'inspect_worker_diff': {
@@ -1231,6 +1234,7 @@ async function handleToolCall(name, rawArgs, activeRequests) {
         ...(mode !== 'check' ? { requestId: resolveRequestId() } : {}),
       });
       if (!res.ok) return toolText(res.errorText, true);
+      if (res.replayText) return toolText(res.replayText);
       const r = res.result || {};
       const lines = [
         `Integration [${r.mode || 'squash'}] for @${r.role || target}${r.targetBranch ? ` -> ${r.targetBranch}` : ''}: ${r.message || ''}`,
@@ -1312,6 +1316,7 @@ async function handleToolCall(name, rawArgs, activeRequests) {
         ...(mode !== 'check' ? { requestId: resolveRequestId() } : {}),
       });
       if (!res.ok) return toolText(res.errorText, true);
+      if (res.replayText) return toolText(res.replayText);
       const r = res.result || {};
       const lines = [
         `Run finalization [${r.mode || 'squash'}] ${r.integrationBranch || ''} -> ${r.targetBranch || 'main'}: ${r.message || ''}`,

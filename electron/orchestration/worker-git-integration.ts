@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
-import { runGitCommand, validateGitRefName, validateRepoRelativePath } from '../git/git-exec.js';
+import { FULL_GIT_OID, runGitCommand, validateGitRefName, validateRepoRelativePath } from '../git/git-exec.js';
 import {
   addGitWorktree,
   getGitStatus,
@@ -20,8 +20,7 @@ import {
   RUN_INTEGRATION_BRANCH_PREFIX,
 } from './worker-worktree-placement.js';
 
-const GIT_SHA_RE = /^[0-9a-f]{7,40}$/i;
-const FULL_GIT_SHA_RE = /^[0-9a-f]{40}$/i;
+const GIT_SHA_RE = /^[0-9a-f]{7,64}$/i;
 const DEFAULT_MAX_DIFF_BYTES = 32 * 1024;
 const MAX_DIFF_CAP_BYTES = 128 * 1024;
 const HIGH_RISK_WORDS = new Set([
@@ -239,7 +238,7 @@ async function resolveFullHeadCommit(cwd: string): Promise<string | null> {
     timeoutMs: 10_000,
   }).catch(() => null);
   const sha = res && res.exitCode === 0 ? res.stdout.trim() : '';
-  return FULL_GIT_SHA_RE.test(sha) ? sha : null;
+  return FULL_GIT_OID.test(sha) ? sha : null;
 }
 
 export async function resolveTargetSymbolicRef(cwd: string): Promise<string | null> {
@@ -265,7 +264,7 @@ export async function resolveBranchRefOid(
     timeoutMs: 10_000,
   }).catch(() => null);
   const sha = res && res.exitCode === 0 ? res.stdout.trim() : '';
-  return FULL_GIT_SHA_RE.test(sha) ? sha : null;
+  return FULL_GIT_OID.test(sha) ? sha : null;
 }
 
 async function resolveCanonicalGitCommonDir(repoPath: string): Promise<string> {
@@ -702,14 +701,14 @@ export async function resolveIntegrationMergeBase(
   snapshotOid: string,
 ): Promise<string | null> {
   const targetHead = await resolveFullHeadCommit(targetRepoPath);
-  if (!targetHead || !FULL_GIT_SHA_RE.test(snapshotOid.trim())) return null;
+  if (!targetHead || !FULL_GIT_OID.test(snapshotOid.trim())) return null;
   const res = await runGitCommand(['merge-base', targetHead, snapshotOid.trim()], {
     cwd: targetRepoPath,
     readOnly: true,
     timeoutMs: 15_000,
   }).catch(() => null);
   const base = res && res.exitCode === 0 ? res.stdout.trim() : '';
-  return FULL_GIT_SHA_RE.test(base) ? base : null;
+  return FULL_GIT_OID.test(base) ? base : null;
 }
 
 export async function resolveMainRepoRoot(
@@ -793,7 +792,7 @@ async function detectMergeTreeConflicts(
   );
   if (res.exitCode === 0) {
     const firstLine = res.stdout.split(/\r?\n/)[0]?.trim() || null;
-    if (!firstLine || !FULL_GIT_SHA_RE.test(firstLine)) {
+    if (!firstLine || !FULL_GIT_OID.test(firstLine)) {
       return {
         status: 'unverifiable',
         conflictFiles: [],
@@ -814,7 +813,7 @@ async function detectMergeTreeConflicts(
   const conflictFiles = new Set<string>();
   const lines = res.stdout.split(/\r?\n/);
   // With --write-tree --name-only, line 0 is tree OID, lines until blank line are conflicted paths.
-  if (lines.length > 1 && FULL_GIT_SHA_RE.test(lines[0]?.trim() ?? '')) {
+  if (lines.length > 1 && FULL_GIT_OID.test(lines[0]?.trim() ?? '')) {
     for (let i = 1; i < lines.length; i += 1) {
       const line = lines[i]!.trim();
       if (!line) break;
@@ -865,7 +864,7 @@ async function resolveVerifiedCommit(repoPath: string, rawSha: string): Promise<
     timeoutMs: 10_000,
   }).catch(() => null);
   const out = verifyRes && verifyRes.exitCode === 0 ? verifyRes.stdout.trim() : '';
-  return FULL_GIT_SHA_RE.test(out) ? out : null;
+  return FULL_GIT_OID.test(out) ? out : null;
 }
 
 async function assertWorkerBaseCompatibleWithTarget(opts: {
@@ -937,7 +936,7 @@ async function assertWorkerBaseCompatibleWithTarget(opts: {
             : '';
         if (
           !targetTreeOid ||
-          !FULL_GIT_SHA_RE.test(targetTreeOid) ||
+          !FULL_GIT_OID.test(targetTreeOid) ||
           !mergedBaseTreeOid ||
           mergedBaseTreeOid !== targetTreeOid
         ) {
@@ -1038,7 +1037,7 @@ async function assertMergedResultMatchesReviewedScope(opts: {
           : '';
       if (
         snapTreeOid &&
-        FULL_GIT_SHA_RE.test(snapTreeOid) &&
+        FULL_GIT_OID.test(snapTreeOid) &&
         expectedSnapTreeOid &&
         expectedSnapTreeOid === snapTreeOid
       ) {
@@ -1103,7 +1102,7 @@ export async function checkWorkerIntegration(opts: {
     resolveTargetSymbolicRef(opts.targetRepoPath),
   ]);
   const overrideHead =
-    opts.targetCommitOverride && FULL_GIT_SHA_RE.test(opts.targetCommitOverride.trim())
+    opts.targetCommitOverride && FULL_GIT_OID.test(opts.targetCommitOverride.trim())
       ? opts.targetCommitOverride.trim()
       : null;
   const targetHead = overrideHead ?? resolvedTargetHead;
@@ -1325,7 +1324,7 @@ async function prepareIntegrationCommit(
       }
     }
     const tree = await runGitCommand(['rev-parse', '--verify', commit + '^{tree}'], { cwd: workspace, readOnly: true });
-    if (tree.exitCode !== 0 || !FULL_GIT_SHA_RE.test(tree.stdout.trim())) {
+    if (tree.exitCode !== 0 || !FULL_GIT_OID.test(tree.stdout.trim())) {
       throw new OrchestrationError('worktree_failed', 'Could not resolve the prepared integration tree. The target was left untouched.');
     }
     const preparedTreeOid = tree.stdout.trim();
@@ -2115,7 +2114,7 @@ export async function inspectCommitRangeDiff(opts: {
       timeoutMs: 10_000,
     }).catch(() => null);
     const out = res && res.exitCode === 0 ? res.stdout.trim() : '';
-    return FULL_GIT_SHA_RE.test(out) ? out : null;
+    return FULL_GIT_OID.test(out) ? out : null;
   };
 
   const [baseCommit, targetCommit] = await Promise.all([

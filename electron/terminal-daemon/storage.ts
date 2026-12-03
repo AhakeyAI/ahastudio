@@ -34,7 +34,11 @@ export async function prepareDataDir(dataDir: string) {
 }
 export async function readDescriptor(dataDir: string): Promise<Descriptor> {
   const value = JSON.parse(await readFile(join(dataDir, 'daemon.json'), 'utf8')) as Descriptor;
-  if (value.schemaVersion !== 1 || value.endpoint !== endpointFor(dataDir) || typeof value.instanceId !== 'string') {
+  const base = endpointFor(dataDir);
+  const validEndpoint = value.endpoint === base || (process.platform !== 'win32' &&
+    typeof value.endpoint === 'string' && value.endpoint.startsWith(base + '.') &&
+    /^[1-9]\d*$/.test(value.endpoint.slice(base.length + 1)));
+  if (value.schemaVersion !== 1 || !validEndpoint || typeof value.instanceId !== 'string') {
     throw new Error('Invalid terminal daemon discovery record');
   }
   return value;

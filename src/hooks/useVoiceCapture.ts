@@ -7,9 +7,7 @@ import {
   type MicrophoneCaptureStatus,
 } from '../lib/microphone-ui-state';
 
-// Below this many samples (~0.3s @ 16 kHz) we skip the voice-lock gate
-// entirely - embeddings on very short clips are unreliable and we'd rather
-// pass through brief responses ("ok", "yes") than reject them.
+// Short segments cannot be verified against an enrolled voiceprint.
 const MIN_SAMPLES_FOR_GATE = 4800;
 // Grace window after TTS playback ends during which a segment that STARTED
 // during playback is still echo-gated (the VAD redemption tail + audio
@@ -257,6 +255,7 @@ export function useVoiceCapture({
 
     let cancelled = false;
     let createdVad: MicVAD | null = null;
+    let segmentTranscript = onTranscriptRef.current;
 
     const previousInitialization = initializationRef.current;
     const initialization = (async () => {
@@ -333,6 +332,7 @@ export function useVoiceCapture({
           minSpeechMs: 100,
           preSpeechPadMs: 256,
           onSpeechStart: () => {
+            segmentTranscript = onTranscriptRef.current;
             if (pausedRef.current) return;
             // Enrollment is a user-driven capture - never let TTS suppression
             // swallow it, otherwise the panel hangs at "waiting for mic" while
@@ -395,6 +395,7 @@ export function useVoiceCapture({
             }
           },
           onSpeechEnd: async (audio: Float32Array) => {
+            const deliverTranscript = segmentTranscript;
             cloudLiveFramesRef.current = false;
             if (pausedRef.current) {
               if (cloudStreamAttemptedRef.current) void window.vibeMeet.cancelAsrStream();
@@ -526,59 +527,18 @@ export function useVoiceCapture({
               segmentProbSumRef.current = 0;
             }
 
-            // Voice-lock gate: drop segments that don't match the enrolled
-            // speaker. Skip the gate on very short clips - embeddings on
-            // <0.5s of audio are too noisy to act on, and forcing the user to
-            // re-say "yes"/"ok" hurts UX more than letting a stray short
-            // utterance through.
-            const lockOn = voiceLockEnabledRef.current;
-            const enrolled = voicePrintEmbeddingRef.current;
-            const durationSec = audio.length / 16000;
-            if (bargeVerified) {
-              // Already confirmed as the enrolled user by the suppressed-segment
-              // echo gate above - skip the redundant embed + compare.
-              console.info('[voice-lock] barge-in already verified, passing', {
-                durationSec: +durationSec.toFixed(2),
-              });
-            } else if (!lockOn) {
-              console.info('[voice-lock] gate=off, passing segment', {
-                hasEmbedding: !!enrolled,
-                durationSec: +durationSec.toFixed(2),
-              });
-            } else if (!enrolled) {
-              console.info('[voice-lock] gate=on but no enrolled voiceprint, passing');
-            } else if (audio.length < MIN_SAMPLES_FOR_GATE) {
-              console.info('[voice-lock] segment too short for gate, passing', {
-                durationSec: +durationSec.toFixed(2),
-                minSec: MIN_SAMPLES_FOR_GATE / 16000,
-              });
-            } else {
+            if (voiceLockEnabledRef.current && !bargeVerified) {
+              const enrolled = voicePrintEmbeddingRef.current;
+              let matched = false;
               try {
-                const emb = await embedSpeaker(audio);
-                if (emb) {
-                  const sim = cosineSimilarity(emb, enrolled);
-                  const pass = sim >= VOICE_LOCK_THRESHOLD;
-                  console.info('[voice-lock] check', {
-                    sim: +sim.toFixed(3),
-                    threshold: VOICE_LOCK_THRESHOLD,
-                    durationSec: +durationSec.toFixed(2),
-                    decision: pass ? 'PASS' : 'REJECT',
-                    embDim: emb.length,
-                    enrolledDim: enrolled.length,
-                  });
-                  if (!pass) {
-                    onVoiceLockRejectRef.current?.();
-                    return;
-                  }
-                } else {
-                  console.warn('[voice-lock] embedSpeaker returned null (segment likely too short post-fbank), passing through');
-                }
-              } catch (e) {
-                // Embedding failed - historically we let the segment through so
-                // a flaky model load wouldn't silently swallow legitimate
-                // speech. But that also masks a misconfigured gate (the user
-                // thinks they're protected when they aren't), so log loudly.
-                console.error('[voice-lock] embedding failed, passing through - gate is NOT enforcing:', e);
+                const embedding = enrolled && audio.length >= MIN_SAMPLES_FOR_GATE ? await embedSpeaker(audio) : null;
+                matched = !!(embedding && enrolled && cosineSimilarity(embedding, enrolled) >= VOICE_LOCK_THRESHOLD);
+              } catch (error) {
+                console.warn('[voice-lock] could not verify this segment:', error);
+              }
+              if (!matched) {
+                onVoiceLockRejectRef.current?.();
+                return;
               }
             }
 
@@ -616,7 +576,7 @@ export function useVoiceCapture({
                 r = await window.vibeMeet.finishAsrStream(started.sessionId);
               }
               if (r.ok && r.text.trim()) {
-                onTranscriptRef.current(r.text.trim());
+                deliverTranscript(r.text.trim());
               } else if (!r.ok) {
                 // Benign stream-churn races ("superseded by a new
                 // stream-start", "WebSocket was closed before the connection

@@ -21,12 +21,12 @@ export class WorkspaceStateStore {
       this.writer.primeCommittedContent(raw);
       const parsed = JSON.parse(raw) as unknown;
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        this.latestState = parsed as WorkspaceSnapshotData;
-        return this.latestState;
+        return parsed as WorkspaceSnapshotData;
       }
-      return null;
-    } catch {
-      return null;
+      throw new Error('保存的工作区布局格式无效');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+      throw error;
     }
   }
 

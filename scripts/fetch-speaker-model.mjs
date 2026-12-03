@@ -3,10 +3,11 @@
 // public/voice-id/. The renderer fetches it via the dev server (and from
 // dist/voice-id/ in the packaged app via Vite's public-asset pipeline).
 //
-// Idempotent — skips when the file already exists with a plausible size.
+// Idempotent — skips when the file already exists with the pinned SHA-256 digest.
 
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, statSync, unlinkSync, renameSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { readFileSync, mkdirSync, statSync, unlinkSync, renameSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { cachePath, ensureCacheDir, materializeFromCache } from './lib/asset-cache.mjs';
@@ -21,11 +22,15 @@ const MODEL_NAME = '3dspeaker_campplus_sv_zh_en_16k.onnx';
 // currently-reachable copy. ~28 MB. We rename to MODEL_NAME locally so the
 // renderer URL (referenced from speaker-embedding.ts) stays stable.
 const MIRRORS = [
-  `https://hf-mirror.com/welcomyou/campplus-3dspeaker-200k-onnx/resolve/main/campplus_cn_en_common_200k.onnx`,
-  `https://huggingface.co/welcomyou/campplus-3dspeaker-200k-onnx/resolve/main/campplus_cn_en_common_200k.onnx`,
+  `https://hf-mirror.com/welcomyou/campplus-3dspeaker-200k-onnx/resolve/6265ff7af2a104d745b4389026ed9815c6c1c6ff/campplus_cn_en_common_200k.onnx`,
+  `https://huggingface.co/welcomyou/campplus-3dspeaker-200k-onnx/resolve/6265ff7af2a104d745b4389026ed9815c6c1c6ff/campplus_cn_en_common_200k.onnx`,
 ];
-const MIN_SIZE = 20_000_000; // ~28 MB upstream; reject obvious failures
-const MAX_SIZE = 80_000_000;
+const MODEL_BYTES = 28_283_928;
+const MODEL_SHA256 = 'dd1740aa1e1ffa3895f96aef2166b8af2bb2ad09c00769dd275ee36aef6a2a7f';
+
+function validModel(path) {
+  return fileSize(path) === MODEL_BYTES && createHash('sha256').update(readFileSync(path)).digest('hex') === MODEL_SHA256;
+}
 
 function log(msg) {
   process.stdout.write(`[fetch-speaker] ${msg}\n`);
@@ -68,19 +73,19 @@ async function main() {
   mkdirSync(outDir, { recursive: true });
   const dest = join(outDir, MODEL_NAME);
   const existing = fileSize(dest);
-  if (existing >= MIN_SIZE && existing <= MAX_SIZE) {
+  if (validModel(dest)) {
     log(`already present (${existing} bytes), skipping`);
     return;
   }
   if (existing > 0) {
-    log(`existing file size ${existing} out of expected range — re-downloading`);
+    log(`existing model failed verification — re-downloading`);
     try { unlinkSync(dest); } catch { /* ignore */ }
   }
 
   // Reuse a previously-downloaded copy from the durable cache before hitting the network.
   const cached = cachePath('voice-id', MODEL_NAME);
   const cachedSize = fileSize(cached);
-  if (cachedSize >= MIN_SIZE && cachedSize <= MAX_SIZE) {
+  if (validModel(cached)) {
     const how = materializeFromCache(cached, dest);
     log(`restored from cache (${how}): ${cached}`);
     return;
@@ -98,8 +103,8 @@ async function main() {
       // Survives `rm -rf public/voice-id/` and fresh git checkouts.
       await downloadWithCurl(url, cached);
       const size = fileSize(cached);
-      if (size < MIN_SIZE) {
-        throw new Error(`downloaded size ${size} below expected ${MIN_SIZE}`);
+      if (!validModel(cached)) {
+        throw new Error('downloaded model failed size or SHA-256 verification');
       }
       const how = materializeFromCache(cached, dest);
       log(`done (${size} bytes) — cached at ${cached}, ${how}ed to ${dest}`);

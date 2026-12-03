@@ -199,7 +199,7 @@ export function parsePorcelainV1Status(stdout: string): ParsedGitStatus {
 
     const indexStatus = field[0]!;
     const worktreeStatus = field[1]!;
-    const filePath = field.slice(3).replace(/\\/g, '/');
+    const filePath = field.slice(3);
 
     let origPath: string | null = null;
     if (
@@ -210,7 +210,7 @@ export function parsePorcelainV1Status(stdout: string): ParsedGitStatus {
     ) {
       const next = fields[index + 1];
       if (next !== undefined) {
-        origPath = next ? next.replace(/\\/g, '/') : null;
+        origPath = next || null;
         index += 1;
       }
     }

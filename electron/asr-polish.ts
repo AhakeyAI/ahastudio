@@ -70,15 +70,12 @@ export async function polishAsrText(rawText: string): Promise<string> {
   const systemPrompt = lang === 'zh' ? SYSTEM_PROMPT_ZH : SYSTEM_PROMPT_EN;
 
   try {
-    const result = await withTimeout(
-      ctx.client.messages.create({
-        model: ctx.model,
-        max_tokens: 1024,
-        system: systemPrompt,
-        messages: [{ role: 'user', content: trimmed }],
-      }),
-      POLISH_TIMEOUT_MS,
-    );
+    const result = await ctx.client.messages.create({
+      model: ctx.model,
+      max_tokens: 1024,
+      system: systemPrompt,
+      messages: [{ role: 'user', content: trimmed }],
+    }, { signal: AbortSignal.timeout(POLISH_TIMEOUT_MS), maxRetries: 0 });
 
     const text = extractText(result);
     return text || rawText;
@@ -86,16 +83,6 @@ export async function polishAsrText(rawText: string): Promise<string> {
     console.warn('[asr-polish] LLM call failed, using raw text:', err);
     return rawText;
   }
-}
-
-function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error('timeout')), ms);
-    promise.then(
-      (v) => { clearTimeout(timer); resolve(v); },
-      (e) => { clearTimeout(timer); reject(e); },
-    );
-  });
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any

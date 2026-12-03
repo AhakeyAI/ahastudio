@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -23,7 +23,7 @@ test('workspace state IPC hands the renderer only a schema-valid state and repor
 
   // A hand-edited or older file must not reach the renderer as if it were valid.
   await writeFile(file, JSON.stringify({ version: 1, windows: 'not-an-array', activeWindowId: null }));
-  assert.deepEqual(await call('get', {}), { ok: true, state: null });
+  assert.equal((await call('get', {})).ok, false);
   assert.equal(warn.mock.callCount(), 1, 'the ignored state is logged');
 
   const valid = {
@@ -31,6 +31,10 @@ test('workspace state IPC hands the renderer only a schema-valid state and repor
     windows: [{ id: 'activity-default', type: 'activity', title: '工作区' }],
     activeWindowId: 'activity-default',
   };
+  assert.equal((await call('set', valid)).ok, false);
+  assert.equal(JSON.parse(await readFile(file, 'utf8')).windows, 'not-an-array');
+  await unlink(file);
+  assert.deepEqual(await call('get', {}), { ok: true, state: null });
   assert.deepEqual(await call('set', valid), { ok: true });
   assert.deepEqual(JSON.parse(await readFile(file, 'utf8')), valid);
   assert.deepEqual(await call('get', {}), { ok: true, state: valid });
