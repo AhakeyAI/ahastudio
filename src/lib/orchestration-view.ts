@@ -436,6 +436,10 @@ export function mergeRunSnapshot(
           ),
         }
       : {}),
+    remoteDispatchIssues: mergeScopedRecords(
+      prev.remoteDispatchIssues ?? [], incoming.remoteDispatchIssues ?? [], runId, validRunIds, (issue) => issue.id,
+      (a, b) => byCreatedAt(b, a) || (b.boardSeq ?? 0) - (a.boardSeq ?? 0),
+    ),
     runs: incoming.runs,
     tasks: mergeScopedRecords(prev.tasks, incoming.tasks, runId, validRunIds, (t) => t.id, byCreatedAt),
     dispatches: mergeScopedRecords(prev.dispatches, incoming.dispatches, runId, validRunIds, (d) => d.id, byCreatedAt),

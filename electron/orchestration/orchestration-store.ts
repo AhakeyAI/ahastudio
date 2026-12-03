@@ -600,8 +600,8 @@ export class OrchestrationStore implements OrchestrationUnitOfWork {
     }
     const task = this.repository.state.tasks.get(approval.taskId);
     const proposal = task?.remoteProposal;
-    if (proposal?.proposalId === approval.proposal.id) {
-      task!.remoteProposal = { ...proposal, status: 'approved', reason: null };
+    if (task && (!proposal || proposal.proposalId === approval.proposal.id)) {
+      task.remoteProposal = { proposalId: approval.proposal.id, status: 'approved', reason: null };
     }
     this.repository.state.remoteDispatchApprovals.set(approval.proposal.id, structuredClone(approval));
     try { this.repository.flushSync(); }

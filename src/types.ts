@@ -1,5 +1,6 @@
 import type { RemoteTerminalPage } from '../electron/collaboration/remote-terminal-view.js';
 import type { OrchestrationDispatchLocationFields } from '../electron/orchestration/dispatch-location-types.js';
+import type { RemoteDispatchIssue } from '../electron/orchestration/remote-dispatch-issues.js';
 
 export interface VoicePrint {
   embedding: number[];
@@ -417,7 +418,7 @@ export interface VibeMeetApi {
       view?: CollaborationSettingsView; recoveryCode: string; connectionError?: string;
     }>;
     disconnect(): Promise<CollaborationSettingsView>;
-    configureDevice(payload: { acceptingTasks: boolean; maxConcurrency: number }): Promise<CollaborationSettingsView>;
+    configureDevice(payload: { acceptingTasks: boolean; maxConcurrency?: number }): Promise<CollaborationSettingsView>;
     configureAutoPrepare(payload: Omit<CollaborationSettingsView['autoPrepare'], 'revision'>): Promise<CollaborationSettingsView>;
     authorizeProject(payload: { projectId: string; allowRemotePush: boolean; allowOriginApproval?: boolean }): Promise<CollaborationSettingsView>;
     revokeProject(projectId: string): Promise<CollaborationSettingsView>;
@@ -457,6 +458,8 @@ export interface VibeMeetApi {
           sequence: number;
           exited?: boolean;
           exitCode?: number | null;
+          cols?: number;
+          rows?: number;
           screenSnapshot?: TerminalScreenSnapshot;
         }
       | { ok: false; error?: string }
@@ -1344,6 +1347,7 @@ export interface OrchestrationPersistenceHealth {
 }
 
 export interface OrchestrationSnapshot {
+  remoteDispatchIssues?: RemoteDispatchIssue[];
   runs: OrchestrationRunRecord[];
   tasks: OrchestrationTaskWithDispatch[];
   dispatches: OrchestrationDispatchRecord[];
@@ -1456,6 +1460,7 @@ export interface OrchestrationRunOverview {
   members: RunOverviewMember[];
   threads: RunOverviewThread[];
   visuals: RunOverviewVisualPost[];
+  remoteDispatchIssues: RemoteDispatchIssue[];
   cleanupAttention: OrchestrationCleanupAttention[];
   handoffAttention: Array<{ id: string; sourceDispatchId: string; fromCli: string; toCli: string; cwd: string; reason: string | null; updatedAt: string }>;
   facts: RunOverviewFact[];
@@ -2296,6 +2301,8 @@ export interface TerminalRestoreEvent {
   exitCode?: number | null;
   exited?: boolean;
   replay: string;
+  cols?: number;
+  rows?: number;
   screenSnapshot?: TerminalScreenSnapshot;
 }
 

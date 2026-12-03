@@ -7,7 +7,7 @@ import type { TerminalRestoreEvent, TerminalScreenSnapshot } from '../types';
 import { createTerminalOscTracker } from './terminal-osc-tracker';
 
 export interface PtyTerminalHandle {
-  attach: (size: { rows: number; cols: number }) => Promise<
+  attach: (size: { rows?: number; cols?: number }) => Promise<
     {
       ok: true;
       ptyId: string;
@@ -15,6 +15,8 @@ export interface PtyTerminalHandle {
       sequence?: number;
       exited?: boolean;
       exitCode?: number | null;
+      rows?: number;
+      cols?: number;
       screenSnapshot?: TerminalScreenSnapshot;
     }
     | { ok: false; error: string }
@@ -27,6 +29,7 @@ export interface PtyTerminalHandle {
   dispose: (ptyId: string) => void | Promise<void>;
   /** A tab has a stable process id before create resolves. */
   expectedPtyId?: string;
+  fixedSize?: { rows: number; cols: number };
 }
 
 export interface TerminalSessionState {
@@ -112,6 +115,7 @@ export class TerminalSession {
   private state = INITIAL_TERMINAL_STATE;
   private decoder = new TextDecoder('utf-8', { fatal: false });
   private replayDepth = 0;
+  private replayWrites = 0;
   private colorSchemeReporting = false;
   private oscTracker = createTerminalOscTracker({
     onUpdate: (osc) => {
@@ -136,6 +140,7 @@ export class TerminalSession {
       disableStdin: !transport.input, allowProposedApi: true, cursorBlink: true, cursorInactiveStyle: 'outline', scrollback: 5000,
       fontFamily: '"Cascadia Mono", "Consolas", "Menlo", "Sarasa Mono SC", "Noto Sans Mono CJK SC", "Microsoft YaHei UI", "Microsoft YaHei", monospace',
       fontSize, theme,
+      ...transport.fixedSize,
       ...(minimumContrastRatio !== undefined ? { minimumContrastRatio } : {}),
       fontWeight: '300', fontWeightBold: '400',
     });
@@ -252,8 +257,8 @@ export class TerminalSession {
     if (!this.opened) {
       this.terminal.open(this.element);
       this.opened = true;
-      this.fitVisible();
-      this.connection = this.connect();
+      const fitted = this.fitVisible();
+      this.connection = this.connect(fitted ? { rows: this.terminal.rows, cols: this.terminal.cols } : {});
     }
     this.terminal.options.cursorBlink = shouldFocus;
     this.observer.observe(host);
@@ -273,9 +278,9 @@ export class TerminalSession {
     this.host = null;
   }
 
-  private async connect() {
+  private async connect(size: { rows?: number; cols?: number }) {
     try {
-      const result = await this.transport.attach({ rows: this.terminal.rows, cols: this.terminal.cols });
+      const result = await this.transport.attach(size);
       if (!result.ok) {
         this.releaseStream();
         if (!this.closeRequested) this.setState({ phase: 'error', error: result.error });
@@ -368,20 +373,26 @@ export class TerminalSession {
     });
   }
 
-  private writeSuppressed(data: string | Uint8Array) {
-    if (!this.terminal.parser) {
-      this.terminal.write(data);
-      return;
-    }
-    this.replayDepth += 1;
+  private writeReplay(data: string | Uint8Array, suppressReplies: boolean) {
+    this.replayWrites += 1;
+    if (suppressReplies) this.replayDepth += 1;
     this.terminal.write(data, () => {
-      this.replayDepth = Math.max(0, this.replayDepth - 1);
+      if (suppressReplies) this.replayDepth -= 1;
+      this.replayWrites -= 1;
+      if (!this.replayWrites && !this.destroyed && !this.closeRequested) this.scheduleFit();
     });
   }
 
   private restoreScreen(result: TerminalRestoreEvent, replacing: boolean): void {
     this.sequence = result.sequence ?? 0;
     const snapshot = result.screenSnapshot;
+    const size = this.transport.fixedSize ?? snapshot ?? result;
+    if (size.cols && size.rows) {
+      if (this.terminal.cols !== size.cols || this.terminal.rows !== size.rows) {
+        this.terminal.resize(size.cols, size.rows);
+      }
+      this.lastSize = `${size.cols}:${size.rows}`;
+    }
     if (replacing) {
       this.oscTracker.reset();
       this.decoder = new TextDecoder('utf-8', { fatal: false });
@@ -394,19 +405,19 @@ export class TerminalSession {
       ...(snapshot?.lastTitle ? { title: snapshot.lastTitle } : {}),
       ...(snapshot?.cwd ? { cwd: snapshot.cwd } : {}),
     });
-    const clear = replacing ? '\x18\x1b[?1049l\x1b[3J\x1b[2J\x1b[H' : '\x18\x1b[?1049l\x1b[2J\x1b[H';
+    const clear = replacing && this.transport.fixedSize ? '\x18\x1bc' :
+      replacing ? '\x18\x1b[?1049l\x1b[3J\x1b[2J\x1b[H' : '\x18\x1b[?1049l\x1b[2J\x1b[H';
     if (snapshot && (snapshot.snapshotAnsi || snapshot.scrollbackAnsi)) {
       const normal = snapshot.modes?.alternateScreen
         ? (snapshot.scrollbackAnsi ?? '') + '\x1b[?1049h\x1b[2J\x1b[H' : '';
-      this.writeSuppressed(new TextEncoder().encode(clear + normal + (snapshot.snapshotAnsi ?? '') +
-        (snapshot.rehydrateSequences ?? '') + (snapshot.pendingEscapeTailAnsi ?? '')));
+      this.writeReplay(new TextEncoder().encode(clear + normal + (snapshot.snapshotAnsi ?? '') +
+        (snapshot.rehydrateSequences ?? '') + (snapshot.pendingEscapeTailAnsi ?? '')), true);
     } else {
-      if (replacing) this.writeSuppressed(clear);
+      if (replacing) this.writeReplay(clear, true);
       if (result.replay) {
         const bytes = decode(result.replay);
         this.oscTracker.feed(this.decoder.decode(bytes, { stream: true }));
-        if (replacing) this.writeSuppressed(bytes);
-        else this.terminal.write(bytes);
+        this.writeReplay(bytes, replacing);
       }
     }
   }
@@ -439,7 +450,9 @@ export class TerminalSession {
   }
 
   private fitVisible() {
-    if (!this.host?.isConnected || !this.host.clientWidth || !this.host.clientHeight) return;
+    if (this.transport.fixedSize || this.replayWrites ||
+        !this.host?.isConnected || !this.host.clientWidth || !this.host.clientHeight) return false;
+    if (!this.fit.proposeDimensions()) return false;
     this.fit.fit();
     const size = `${this.terminal.cols}:${this.terminal.rows}`;
     if (this.ptyId && this.state.phase === 'running' && size !== this.lastSize) {
@@ -447,6 +460,7 @@ export class TerminalSession {
       this.lastSize = size;
     }
     this.terminal.refresh(0, this.terminal.rows - 1);
+    return true;
   }
 
   setFontSize(value: number) {

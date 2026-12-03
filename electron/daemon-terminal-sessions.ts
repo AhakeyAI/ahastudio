@@ -11,6 +11,7 @@ import { applyShellIntegration } from './shell-integration/index.js';
 import { clampTerminalDim } from './terminal-size.js';
 import { PtyInputQueue } from './pty-input-queue.js';
 import {
+  isRemoteWorkerTerminalId,
   mergeCliLaunchArgs,
   type LocalTerminalData,
   type LocalTerminalExit,
@@ -183,9 +184,13 @@ export class DaemonTerminalSessions {
 
   private async attach(client: TerminalClient, daemonId: string): Promise<Snapshot> {
     const snapshot = await client.attach(daemonId, true);
+    this.notifyAttached(daemonId, snapshot);
+    return snapshot;
+  }
+
+  private notifyAttached(daemonId: string, snapshot: Snapshot): void {
     const ptyId = this.daemonToPtyId.get(daemonId) ?? daemonId;
     this.events.attached?.({ ...snapshot, ptyId });
-    return snapshot;
   }
 
   private async reattachAll(client: TerminalClient, buffers: Map<string, DaemonEvent[]>): Promise<void> {
@@ -267,20 +272,31 @@ export class DaemonTerminalSessions {
     const rows = clampTerminalDim(payload.rows, 30);
 
     return this.withClient(async (client) => {
+      let snapshot: Snapshot | undefined;
       try {
-        const attached = await this.attach(client, daemonId);
+        snapshot = await client.attach(daemonId, true);
+      } catch (error) {
+        if (!(error instanceof Error) || !error.message.includes('Unknown terminal')) throw error;
+      }
+      if (snapshot) {
         this.attachedDaemonIds.add(daemonId);
-        if (attached.cols !== cols || attached.rows !== rows) {
+        const nextCols = payload.cols === undefined ? snapshot.cols : cols;
+        const nextRows = payload.rows === undefined ? snapshot.rows : rows;
+        if (!snapshot.exited && (snapshot.cols !== nextCols || snapshot.rows !== nextRows)) {
           try {
-            await client.resize(daemonId, cols, rows);
-          } catch {
-            /* ignore resize error on already-exited attached session */
+            await client.resize(daemonId, nextCols, nextRows);
+          } catch (error) {
+            // A process can exit between attach and resize. Read its final snapshot below.
+            snapshot = await client.attach(daemonId, true);
+            if (!snapshot.exited) throw error;
           }
+          if (!snapshot.exited) snapshot = await client.attach(daemonId, true);
         }
-        return { ...attached, ptyId };
-      } catch (err) {
-        const message = err instanceof Error ? err.message : '';
-        if (!message.includes('Unknown terminal')) throw err;
+        this.notifyAttached(daemonId, snapshot);
+        return { ...snapshot, ptyId };
+      }
+      if (!payload.worker && isRemoteWorkerTerminalId(payload.terminalId)) {
+        throw new Error('远端 Worker 终端已结束或找不到。');
       }
 
       const mergedArgs = payload.cliId

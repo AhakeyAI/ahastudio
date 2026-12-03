@@ -58,7 +58,10 @@ export async function verifyPushOrigin(cwd: string, canonicalUrl: string): Promi
 export async function publishResult(cwd: string, result: RemoteSnapshot): Promise<void> {
   const ref = `refs/heads/${result.branch}`;
   const push = await runGitCommand(['push', '--porcelain', 'origin', `${result.snapshotOid}:${ref}`], { cwd, timeoutMs: 45_000 });
-  if (push.exitCode !== 0) throw new Error('无法推送成果分支，请检查 Git 权限、远端连通性和分支限制。');
+  if (push.exitCode !== 0) {
+    const reason = push.stderr.trim() || push.stdout.trim() || '请检查 Git 权限、远端连通性和分支限制。';
+    throw new Error('无法推送成果分支：' + reason);
+  }
   const check = await runGitCommand(['ls-remote', '--refs', 'origin', ref], { cwd, readOnly: true });
   if (check.exitCode !== 0 || check.stdout.trim() !== `${result.snapshotOid}\t${ref}`) {
     throw new Error('远端成果分支未能确认指向完整 snapshotOid。');

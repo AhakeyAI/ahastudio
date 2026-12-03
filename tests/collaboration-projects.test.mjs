@@ -8,7 +8,7 @@ import { fixtureAvailable, startDevice, startHub, until } from './fixtures/colla
 
 const ready = device => until(() => device.call('getStatus'), result => result.connected);
 
-test('automatic repository preparation is off until the device has a verified GitHub login', {
+test('auto-prepare defaults allow origin approval and explicit legacy configuration validates GitHub login', {
   skip: !fixtureAvailable, timeout: 45_000,
 }, async t => {
   const root = await mkdtemp(join(tmpdir(), 'aha-project-preferences-'));
@@ -27,7 +27,7 @@ test('automatic repository preparation is off until the device has a verified Gi
   assert.equal(defaults.enabled, false);
   assert.ok(defaults.directory.endsWith(join('AhaStation', 'repos')));
   assert.equal(defaults.allowRemotePush, true);
-  assert.equal(defaults.allowOriginApproval, false);
+  assert.equal(defaults.allowOriginApproval, true);
   const settings = { enabled: true, directory: join(root, 'managed'), allowRemotePush: true, allowOriginApproval: false };
   await assert.rejects(b.call('configuration.configureAutoPrepare', settings), /gh auth login/);
   assert.equal((await b.call('configuration.getAutoPrepare')).enabled, false);

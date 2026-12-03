@@ -42,7 +42,6 @@ import { agentStatusClient } from '../lib/agent-status-client';
 import { orchestrationClient } from '../lib/orchestration-client';
 import { RemoteTerminalDialog } from './RemoteTerminalDialog';
 import { IntegrationIssueDialog, type IntegrationIssue } from './IntegrationIssueDialog';
-import { RemoteDispatchForm } from './RemoteDispatchForm';
 import {
   buildBoardGraphModel,
   buildBoardViewModel,
@@ -188,6 +187,7 @@ export function OrchestrationBoardPanel({
   const [composerBusy, setComposerBusy] = useState(false);
 
   // Inline action states
+  const [dismissedRemoteIssues, setDismissedRemoteIssues] = useState<Record<string, string>>({});
   const [terminalViewer, setTerminalViewer] = useState<{ dispatchId: string; label: string }>();
   const [integrationIssue, setIntegrationIssue] = useState<IntegrationIssue>();
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -301,7 +301,10 @@ export function OrchestrationBoardPanel({
     () => new Map((overview?.members ?? []).map((member) => [member.dispatchId, member])),
     [overview],
   );
-  const overviewAlertCount = (overview?.cleanupAttention.length ?? 0) + (overview?.handoffAttention.length ?? 0);
+  const remoteIssues = (snapshot.remoteDispatchIssues ?? []).filter(issue =>
+    issue.runId === model.run?.id && dismissedRemoteIssues[issue.id] !== issue.message);
+  const overviewAlertCount = (overview?.cleanupAttention.length ?? 0) +
+    (overview?.handoffAttention.length ?? 0) + (overview?.remoteDispatchIssues?.length ?? 0);
 
   useEffect(() => {
     setReplaySeq(null);
@@ -1561,8 +1564,6 @@ export function OrchestrationBoardPanel({
             )}
           </div>
         )}
-        {model.run && model.isLive && isCurrentRun &&
-          <RemoteDispatchForm runId={model.run.id} paneId={activePtyId} onNotify={onNotify} />}
         {model.run && !isCurrentRun && activeAgent && (
           <div className="obp-header-controls">
             <small>{model.activePaneRun ? '正在查看其他 Run' : '当前终端尚未加入此 Run'}</small>
@@ -1573,6 +1574,25 @@ export function OrchestrationBoardPanel({
             )}
           </div>
         )}
+        {remoteIssues.length > 0 && <div className="obp-remote-issues">
+          {remoteIssues.map(issue => (
+            <div key={issue.id} className="obp-remote-issue">
+              <div role="alert">
+                <strong>{issue.label} · {issue.deviceName} · {issue.agentId}</strong>
+                {issue.taskTitle && <div>{issue.taskTitle}</div>}
+                <div className="obp-remote-error">{issue.message}</div>
+              </div>
+              <button type="button" className="wrp-btn obp-btn-sm" onClick={() => {
+                if (issue.boardSeq !== undefined) jumpToSeq(issue.boardSeq);
+                else setSubTab('overview');
+              }}>定位</button>
+              <button type="button" className="wrp-icon-btn" aria-label={'关闭提示 · ' + issue.label}
+                onClick={() => setDismissedRemoteIssues(current => ({ ...current, [issue.id]: issue.message }))}>
+                <X size={13} />
+              </button>
+            </div>
+          ))}
+        </div>}
         <nav className="obp-subtabs" role="tablist" aria-label="协作视图">
           <button
             type="button"
@@ -2258,7 +2278,9 @@ export function OrchestrationBoardPanel({
                           <strong>需执行端处理</strong> · {member.remoteInputPrompt}
                         </p>
                       )}
-                      {member.latestPostPreview && (
+                      {member.remoteError ? (
+                        <p className="obp-remote-error">{member.remoteError}</p>
+                      ) : member.latestPostPreview && (
                         <p className="obp-member-preview" title={member.latestPostPreview}>{member.latestPostPreview}</p>
                       )}
                     </button>

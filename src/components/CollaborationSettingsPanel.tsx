@@ -79,36 +79,6 @@ export function CollaborationSettingsPanel() {
     }
   }
 
-  function configure(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const data = new FormData(event.currentTarget);
-    void run(() => api.configureDevice({
-      acceptingTasks: data.has('acceptingTasks'), maxConcurrency: Number(data.get('maxConcurrency')),
-    }));
-  }
-
-  function authorize(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const form = event.currentTarget;
-    const data = new FormData(form);
-    const pushInput = form.elements.namedItem('allowRemotePush') as HTMLInputElement;
-    pushInput.checked = false;
-    (form.elements.namedItem('allowOriginApproval') as HTMLInputElement).checked = false;
-    void run(() => api.authorizeProject({
-      projectId: String(data.get('projectId') ?? ''), allowRemotePush: data.has('allowRemotePush'),
-      allowOriginApproval: data.has('allowOriginApproval'),
-    }));
-  }
-
-  function configureAutoPrepare(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const data = new FormData(event.currentTarget);
-    void run(() => api.configureAutoPrepare({
-      enabled: data.has('enabled'), directory: String(data.get('directory') ?? ''),
-      allowRemotePush: data.has('allowRemotePush'), allowOriginApproval: data.has('allowOriginApproval'),
-    }));
-  }
-
   if (!view) return <p role="status">正在读取协作状态…</p>;
   return (
     <div className="settings-panel">
@@ -173,50 +143,13 @@ export function CollaborationSettingsPanel() {
             </div>
           ))}
         </section>}
-        <form className="settings-card" onSubmit={configure} key={`${view.acceptingTasks}/${view.maxConcurrency}`}>
-          <fieldset disabled={busy} className="collaboration-form">
-            <label><input name="acceptingTasks" type="checkbox" defaultChecked={view.acceptingTasks} /> 接收远端任务</label>
-            <label>并发上限<input name="maxConcurrency" type="number" min="1" max={view.maxLocalWorkers} required defaultValue={view.maxConcurrency} /></label>
-            <button className="settings-button" type="submit">保存接单设置</button>
-          </fieldset>
-        </form>
-        <form className="settings-card" onSubmit={configureAutoPrepare} key={view.autoPrepare.revision}>
-          <fieldset disabled={busy} className="collaboration-form">
-            <label><input name="enabled" type="checkbox" defaultChecked={view.autoPrepare.enabled} /> 自动准备新仓库</label>
-            <p>自动准备使用本机 GitHub 账号自有的私有仓库。</p>
-            <label>托管目录<input name="directory" type="text" required defaultValue={view.autoPrepare.directory} /></label>
-            <label><input name="allowRemotePush" type="checkbox" defaultChecked={view.autoPrepare.allowRemotePush} /> 默认允许成果推送</label>
-            <label><input name="allowOriginApproval" type="checkbox" defaultChecked={view.autoPrepare.allowOriginApproval} /> 默认允许发起设备审批</label>
-            <button type="submit" className="settings-button">保存自动准备设置</button>
-          </fieldset>
-        </form>
         <section className="settings-card">
-          <div className="settings-row"><h3>项目授权</h3></div>
-          {view.projects.length ? <form onSubmit={authorize}>
-            <fieldset disabled={busy} className="collaboration-form">
-              <label>共享仓库<select name="projectId" required>{view.projects.map(project =>
-                <option key={project.projectId} value={project.projectId}>{project.name}</option>)}</select></label>
-              <label><input name="allowRemotePush" type="checkbox" /> 允许把成果推送到 <code>aha/remote/</code> 分支</label>
-              <label><input name="allowOriginApproval" type="checkbox" /> 允许发起设备审批</label>
-              <button className="settings-button" type="submit">选择本机仓库并授权</button>
-            </fieldset>
-          </form> : <p className="collaboration-empty">当前账号没有共享仓库项目</p>}
-          {view.projects.filter(project => project.binding || project.preparation).map(project => (
-            <div className="settings-row" key={project.projectId}>
-              <div>
-                <h3>{project.name}</h3>
-                {project.binding && <p>{project.binding.path}</p>}
-                {project.binding && <p>{project.binding.authorized ? '已授权' : '已撤权'} · {project.binding.allowRemotePush ? '允许推送' : '推送关闭'}
-                  {project.binding?.allowOriginApproval && ' · 允许发起设备审批'}
-                  {project.binding?.pending && ' · 待上报'}</p>}
-                {!project.binding && project.preparation && <p>
-                  {project.preparation.status === 'preparing' ? '正在准备仓库' : project.preparation.reason}
-                </p>}
-              </div>
-              {(project.binding?.authorized || project.preparation?.status === 'preparing') && <button className="settings-button" type="button" disabled={busy}
-                onClick={() => void run(() => api.revokeProject(project.projectId))}>撤销授权</button>}
-            </div>
-          ))}
+          <label>
+            <input type="checkbox" checked={view.acceptingTasks} disabled={busy} onChange={event => {
+              const acceptingTasks = event.target.checked;
+              void run(() => api.configureDevice({ acceptingTasks }));
+            }} /> 接受远端任务
+          </label>
         </section>
       </>}
       {error && <p role="alert">{error}</p>}

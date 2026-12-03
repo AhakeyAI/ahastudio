@@ -8,6 +8,7 @@ import type { HubCommand, HubEntity } from '../collaboration/protocol.js';
 import type { CollaborationService } from '../collaboration/service.js';
 import type { ProjectAuthorization } from '../collaboration/state.js';
 import { toDaemonUuid } from '../daemon-terminal-sessions.js';
+import { remoteErrorMessage } from '../format-error.js';
 import { runGitCommand } from '../git/git-exec.js';
 import { AtomicSnapshotWriter } from '../persistence/atomic-snapshot-writer.js';
 import { isActiveLocalDispatch } from './orchestration-lifecycle-graph.js';
@@ -85,11 +86,6 @@ class Refusal extends Error {
 
 function digest(...parts: string[]): string {
   return createHash('sha256').update(JSON.stringify(parts)).digest('hex');
-}
-
-function evidence(value: unknown): Failure {
-  return value instanceof Refusal ? { code: value.code, message: value.message } :
-    { code: 'WORKER_START_FAILED', message: '执行设备未能启动指定 Worker。' };
 }
 
 function launchKey(row: Intent, directory: string, baseCommit: string): RemoteWorkerLaunchKey {
@@ -553,6 +549,13 @@ export class RemoteWorkerService {
       this.current(entry)?.stopRequested !== true;
   }
 
+  private evidence(error: unknown, code: string, fallback: string): Failure {
+    return {
+      code: error instanceof Refusal ? error.code : code,
+      message: remoteErrorMessage(error, fallback, text => this.options.orchestration.store.redactDispatchCredentials(text)),
+    };
+  }
+
   private async process(row: Intent): Promise<void> {
     const task = this.current(row);
     if (!task || task.stopRequested || task.releaseRequested) return;
@@ -615,32 +618,38 @@ export class RemoteWorkerService {
         else await this.reconcile(row, '无法复核原 Worker 的执行身份。');
         return;
       }
-      if (!completedDone && (!this.attached.has(row.key) || dispatch.status === 'failed' || dispatch.status === 'circuit_broken')) {
-        const terminal = await this.options.recoverPty(launch.terminalId, launch.worktreePath, String(task.agentId))
-          .catch(() => 'unknown');
+      const failed = dispatch.status === 'failed' || dispatch.status === 'circuit_broken';
+      const failureReason = dispatch.lastFailureReason;
+      const failureDetail = dispatch.failureSummary || row.failure?.message || failureReason;
+      if (!completedDone && (!this.attached.has(row.key) || failed)) {
+        let terminal: Awaited<ReturnType<RemoteWorkerOptions['recoverPty']>>;
+        try {
+          terminal = await this.options.recoverPty(launch.terminalId, launch.worktreePath, String(task.agentId));
+        } catch (error) {
+          await this.reconcile(row, '无法复核原 Worker 窗格。', error);
+          return;
+        }
         if (terminal !== 'alive') {
-          if (terminal === 'exited' && (dispatch.status === 'failed' || dispatch.status === 'circuit_broken')) {
-            await this.publish(await this.save(row, { phase: 'failed', failure: {
-              code: 'WORKER_EXITED', message: '远端 Worker 已退出，成果未发布。',
-            } }), task);
+          if (terminal === 'exited' && failed) {
+            const failure = this.evidence(failureDetail, 'WORKER_EXITED', '远端 Worker 已退出，成果未发布。');
+            await this.publish(await this.save(row, { phase: 'failed', failure }), task);
           } else {
-            await this.reconcile(row, '无法复核原 Worker 窗格。');
+            await this.reconcile(row, '无法复核原 Worker 窗格。', failureDetail);
           }
           return;
         }
         this.attached.add(row.key);
       }
-      const failureReason = dispatch.lastFailureReason;
       if (dispatch.status === 'failed' && failureReason?.startsWith(DISPATCH_HEARTBEAT_TIMEOUT_ERROR)) {
         if (row.phase !== 'possible' || row.failure?.code !== DISPATCH_HEARTBEAT_TIMEOUT_ERROR) {
           row = await this.save(row, { phase: 'possible',
-            failure: { code: DISPATCH_HEARTBEAT_TIMEOUT_ERROR, message: failureReason } });
+            failure: this.evidence(failureReason, DISPATCH_HEARTBEAT_TIMEOUT_ERROR, '远端 Worker 心跳超时。') });
         }
         await this.publish(row, task);
         return;
       }
-      if (dispatch.status === 'failed' || dispatch.status === 'circuit_broken') {
-        await this.reconcile(row, '远端 Worker 未能继续，尚未确认退出。');
+      if (failed) {
+        await this.reconcile(row, '远端 Worker 未能继续，尚未确认退出。', failureDetail);
         return;
       }
       if (row.phase === 'possible') {
@@ -703,7 +712,8 @@ export class RemoteWorkerService {
         if (error instanceof HubHttpError) return;
         const now = this.current(row);
         if (now?.status === 'offered' && !now.stopRequested) {
-          await this.publish(await this.save(row, { phase: 'rejected', failure: evidence(error) }), now);
+          const failure = this.evidence(error, 'WORKER_START_FAILED', '执行设备未能接单。');
+          await this.publish(await this.save(row, { phase: 'rejected', failure }), now);
         }
         return;
       }
@@ -733,15 +743,17 @@ export class RemoteWorkerService {
       if (result.ok && !result.promptDeferred && ['observed', 'queued', 'permission'].includes(result.startObservation)) {
         row = await this.save(row, { phase: 'confirmed' });
       } else {
-        row = await this.save(row, { failure: { code: 'UNKNOWN_ACCEPTANCE',
-          message: result.ok && !result.promptDeferred ? '提示词已写入，未确认 Codex 开跑。' : '无法确认 Worker 的提示词已送达。' } });
+        const failure = this.evidence(result.ok ? result.observationReason : result.error, 'UNKNOWN_ACCEPTANCE',
+          result.ok && !result.promptDeferred ? '提示词已写入，未确认 Codex 开跑。' : '无法确认 Worker 的提示词已送达。');
+        row = await this.save(row, { failure });
       }
       await this.publish(row, latest);
     } catch (error) {
       if (row.phase === 'received' || row.phase === 'launching' && row.launch && await this.noLaunchEvidence(row, latest)) {
-        await this.publish(await this.save(row, { phase: 'failed', failure: evidence(error) }), latest);
+        const failure = this.evidence(error, 'WORKER_START_FAILED', '执行设备未能启动指定 Worker。');
+        await this.publish(await this.save(row, { phase: 'failed', failure }), latest);
       } else {
-        await this.reconcile(row, '无法确认 Worker 的启动或送达状态。');
+        await this.reconcile(row, '无法确认 Worker 的启动或送达状态。', error);
       }
     }
   }
@@ -840,8 +852,8 @@ export class RemoteWorkerService {
         deliveredTo = result.dispatch.id;
       }
       orchestration.store.flushRemoteDispatch();
-    } catch {
-      await this.reconcile(row, '补充送达不确定，请在执行设备核对。');
+    } catch (error) {
+      await this.reconcile(row, '补充送达不确定，请在执行设备核对。', error);
       return;
     }
     const checkpoint = { id: followup.id, previous, deliveredTo };
@@ -949,8 +961,7 @@ export class RemoteWorkerService {
     } catch (error) {
       const attempts = publication.failures + 1;
       const lastAttemptAt = Date.now();
-      const failure = { code: 'DELIVERY_FAILED', attempts, lastAttemptAt,
-        message: (error instanceof Error ? error.message : '成果推送失败。').slice(0, 1000) };
+      const failure = { ...this.evidence(error, 'DELIVERY_FAILED', '成果推送失败。'), attempts, lastAttemptAt };
       const retryAt = lastAttemptAt + Math.min(60_000, 1_000 * 2 ** Math.min(6, attempts));
       await this.save(row, { publication: { dispatchId: dispatch.id, snapshot, error: failure, failures: attempts, retryAt } });
       await collaboration.send('task.event', {
@@ -1019,7 +1030,8 @@ export class RemoteWorkerService {
     return this.save(row, { phase: 'bound', localDispatchId: worker.dispatch.id, processGeneration: worker.dispatch.processGeneration ?? 1 });
   }
 
-  private async reconcile(row: Intent, message: string): Promise<Intent> {
+  private async reconcile(row: Intent, fallback: string, error?: unknown): Promise<Intent> {
+    const { message } = this.evidence(error, 'UNKNOWN_ACCEPTANCE', fallback);
     const next = await this.save(row, { phase: 'reconcile', failure: { code: 'UNKNOWN_ACCEPTANCE', message } });
     const current = this.current(next);
     if (current) await this.publish(next, current);

@@ -26,7 +26,9 @@ test('MCP roster lists remote availability and the delegate schema accepts fresh
   assert.match(ready.handle, new RegExp(remote.pattern));
   assert.doesNotMatch('remote:device/request', new RegExp(remote.pattern));
   assert.match(delegate.inputSchema.properties.agent.description, /latest list_coding_agents result/);
-  assert.match(delegate.inputSchema.properties.agent.description, /separate user confirmation/);
+  assert.match(delegate.inputSchema.properties.agent.description, /follows the current confirmation mode/);
+  assert.match(delegate.description, /local or remote workers/);
+  assert.match(delegate.description, /confirmed plan dispatches directly/);
 });
 
 test('A uses one approved request per dispatch across manual, delegated and scheduled remote entry points', {
@@ -43,7 +45,7 @@ test('A uses one approved request per dispatch across manual, delegated and sche
   const b = await startDevice(t, bPath, environment);
   await Promise.all([a.call('connect', hub.account, hub.token), b.call('connect', hub.account, hub.token)]);
   const [, bStatus] = await Promise.all([connected(a), connected(b)]);
-  await a.call('startOrchestration', aRepo);
+  await a.call('startOrchestration', aRepo, null, { confirmMode: 'always-ui' });
   await b.call('configuration.configureDevice', true, 1);
   const to = 'remote-agent:' + bStatus.deviceId + '/claude';
   const run = (await a.call('orchestration.runCreate', {
@@ -123,22 +125,32 @@ test('A uses one approved request per dispatch across manual, delegated and sche
   assert.equal(await a.call('posts', 'dispatch.create'), approved.before + 1);
   assert.deepEqual((await a.call('dispatchPosts'))[0].payload.taskContext.files, ['test.txt']);
   assert.equal((await settle(proxy)).lastFailureReason, 'BASE_COMMIT_UNAVAILABLE');
+  const overview = await a.call('orchestration.getRunOverview', run.id);
+  const issue = overview.remoteDispatchIssues.find(item => item.dispatchId === proxy.id);
+  assert.equal(issue.label, '远端执行失败');
+  assert.equal(issue.agentId, 'claude');
+  assert.equal(issue.targetDeviceId, bStatus.deviceId);
+  assert.equal(issue.message, 'Fixture rejection');
+  const [failurePost] = (await a.call('store.listBoardPosts', run.id))
+    .filter(post => post.boardSeq === issue.boardSeq);
+  assert.match(failurePost.subject, /远端执行失败/);
+  assert.equal(failurePost.body, issue.message);
 
   await a.close();
   a = await startDevice(t, aPath, environment);
   await a.call('connect', hub.account);
   await connected(a);
-  await a.call('startOrchestration', aRepo);
+  await a.call('startOrchestration', aRepo, null, { confirmMode: 'always-ui' });
   assert.equal((await a.call('orchestration.dispatchRemote', manual.id, target, approved.proposal.id)).requestId, proxy.requestId);
   assert.equal(await a.call('posts', 'dispatch.create'), 0);
 
   const delegated = await a.call('orchestration.delegateTask', {
-    runId: run.id, agent: to, task: 'Delegate despite auto and review authorization', userInitiated: true,
+    runId: run.id, agent: to, task: 'Delegate directly from a user action', userInitiated: true,
   });
-  assert.equal(delegated.status, 'awaiting_confirmation');
-  assert.equal(await a.call('posts', 'dispatch.create'), 0);
-  await approve();
-  await settle(await dispatched(delegated.taskId));
+  assert.equal(delegated.status, 'started');
+  assert.equal(await a.call('posts', 'dispatch.create'), 1);
+  assert.deepEqual(await pending(), []);
+  await settle(delegated.dispatch);
   await a.call('startMcpCall', 'proxy-invalid', 'delegate_task', { agent: proxyHandle, task: 'Invalid MCP target' });
   const invalid = await a.call('orchestrationResult', 'proxy-invalid');
   assert.equal(invalid.isError, true);
@@ -178,6 +190,11 @@ test('A uses one approved request per dispatch across manual, delegated and sche
   await settle((await a.call('store.listDispatches')).find(row => row.taskId === scheduled.id));
   const outside = await makeTask('Read ' + aRepo + '-unshared/private.txt');
   await assert.rejects(a.call('orchestration.dispatchTask', { taskId: outside.id, to }), /共享仓库之外的绝对路径/);
+  const preflightOverview = await a.call('orchestration.getRunOverview', run.id);
+  const preflightIssue = preflightOverview.remoteDispatchIssues.find(item => item.taskId === outside.id);
+  assert.equal(preflightIssue?.label, '远端派发失败');
+  assert.equal(preflightIssue?.agentId, 'claude');
+  assert.match(preflightIssue?.message ?? '', /共享仓库之外的绝对路径/);
   git(aRepo, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@local.invalid', 'commit', '--allow-empty', '-qm', 'Unpushed');
   const unpushed = await makeTask('Unpushed HEAD');
   await assert.rejects(a.call('orchestration.dispatchTask', { taskId: unpushed.id, to }), /尚未推送/);
@@ -195,7 +212,7 @@ test('remote MCP proposals return immediately, deduplicate outstanding tasks and
   const b = await startDevice(t, join(root, 'B'), environment);
   await Promise.all([a.call('connect', hub.account, hub.token), b.call('connect', hub.account, hub.token)]);
   const [, bStatus] = await Promise.all([connected(a), connected(b)]);
-  await a.call('startOrchestration', aRepo, 8_000);
+  await a.call('startOrchestration', aRepo, 8_000, { confirmMode: 'always-ui' });
   await b.call('configuration.configureDevice', true, 8);
   const agent = 'remote-agent:' + bStatus.deviceId + '/claude';
   const run = (await a.call('orchestration.runCreate', {
@@ -277,9 +294,10 @@ test('a Run uses local and remote slots independently and supports dispatch in e
   const bAgent = 'remote-agent:' + bStatus.deviceId + '/claude';
   const run = (await a.call('orchestration.runCreate', { objective: 'Mixed dispatch' })).run;
   await a.call('orchestration.setRunCrossDevice', { runId: run.id, enabled: true });
-  await assert.rejects(a.call('orchestration.delegateTask', { runId: run.id, agent: bAgent, task: 'Register project' }),
+  await assert.rejects(a.call('orchestration.delegateTask', { runId: run.id, agent: bAgent, task: 'Register project', userInitiated: true }),
     /B 未授权该项目/);
   const [project] = await until(() => b.call('configuration.listProjects'), rows => rows.length);
+  await until(() => a.call('configuration.listProjects'), rows => rows.some(row => row.projectId === project.projectId));
   await Promise.all([
     a.call('configuration.authorizeProject', project.projectId, aRepo, true),
     b.call('configuration.authorizeProject', project.projectId, bRepo, true),
@@ -315,19 +333,39 @@ test('a Run uses local and remote slots independently and supports dispatch in e
   const secondConfirmation = await a.call('orchestration.delegateTask', {
     ...planInput, confirmed: true, proposalId: changed.proposal.id,
   });
-  assert.equal(secondConfirmation.status, 'awaiting_confirmation');
-  assert.equal(await a.call('posts', 'dispatch.create'), 0);
-  await a.call('orchestration.rejectDispatchProposal', secondConfirmation.proposalId, 'Plan rejected in fixture');
+  assert.equal(secondConfirmation.status, 'started');
+  assert.equal(await a.call('posts', 'dispatch.create'), 1);
+  assert.deepEqual((await a.call('orchestration.getSnapshot', run.id)).pendingProposals.map(row => row.id), [proposal.id]);
+  const rejectForCapacity = async (dispatch) => {
+    await b.call('send', 'task.event', {
+      taskId: dispatch.hubTaskId, attemptId: dispatch.attemptId, status: 'rejected',
+      dispatchFailure: { code: 'FIXTURE_REFUSAL', message: 'Fixture freed its remote slot' },
+    });
+    await until(() => a.call('orchestration.listRemoteAgents'), rows => rows.some(row => row.handle === bAgent && !row.reason));
+  };
+  await rejectForCapacity(secondConfirmation.dispatch);
+
+  const explicit = { runId: run.id, task: 'Explicit remote after chat', agent: bAgent };
+  const unconfirmed = await a.call('orchestration.delegateTask', { ...explicit, confirmed: true });
+  assert.equal(unconfirmed.status, 'confirmation_required');
+  assert.equal(await a.call('posts', 'dispatch.create'), 1);
+  await a.call('orchestration.recordUserPromptTurn', 'coordinator', 'pty');
+  const confirmed = await a.call('orchestration.delegateTask', {
+    ...explicit, confirmed: true, proposalId: unconfirmed.proposal.id,
+  });
+  assert.equal(confirmed.status, 'started');
+  assert.equal(await a.call('posts', 'dispatch.create'), 2);
+  assert.deepEqual((await a.call('orchestration.getSnapshot', run.id)).pendingProposals.map(row => row.id), [proposal.id]);
+  await rejectForCapacity(confirmed.dispatch);
   await a.call('orchestration.approveDispatchProposal', proposal.id);
   await until(() => a.call('store.getLatestDispatchForTask', remote.id), row => row?.hubTaskId);
   await a.call('orchestration.coordinatorStop');
 
   const bRun = (await b.call('orchestration.runCreate', { objective: 'Reverse dispatch' })).run;
   const reverse = await b.call('orchestration.delegateTask', { runId: bRun.id, agent: aAgent, task: 'From B to A' });
-  assert.equal(reverse.status, 'awaiting_confirmation');
-  assert.equal(await b.call('posts', 'dispatch.create'), 0);
-  await b.call('orchestration.approveDispatchProposal', reverse.proposalId);
-  const proxy = await until(() => b.call('store.getLatestDispatchForTask', reverse.taskId), row => row?.hubTaskId);
+  assert.equal(reverse.status, 'started');
+  assert.deepEqual((await b.call('orchestration.getSnapshot', bRun.id)).pendingProposals, []);
+  const proxy = reverse.dispatch;
   const receiver = await until(async () => (await a.call('getSnapshot')).entities.task.find(row => row.id === proxy.hubTaskId));
   assert.equal(receiver.targetDeviceId, aStatus.deviceId);
   assert.equal(receiver.sourceDeviceId, bStatus.deviceId);

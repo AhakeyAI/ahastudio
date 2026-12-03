@@ -413,6 +413,7 @@ export interface SettledWorkerFollowUpInput {
 import { CleanupOutbox } from './cleanup-outbox.js';
 import { executeCleanup, guardCleanup } from './cleanup-git.js';
 import { boardAssetScope, parseBoardAssetId, parseBoardScreenshots, readBoardScreenshot, type BoardAsset } from './board-assets.js';
+import { collectRemoteDispatchIssues } from './remote-dispatch-issues.js';
 import { buildRunOverview, type OrchestrationRunOverview } from './run-overview.js';
 
 export class OrchestrationService {
@@ -1911,6 +1912,7 @@ export class OrchestrationService {
       const result = await this.requireRemoteDispatch().propose({
         task, selection: remote, from, cwd: this.remoteDispatchCwd(from, task, input.callerCwd),
         proposalId: input.proposalId, projectId: input.projectId, taskVersion: input.taskVersion,
+        requireUi: this.effectiveConfirmMode(from) !== 'auto',
       });
       return 'dispatch' in result ? { dispatch: result.dispatch, injected: false } : { dispatch: null, injected: false, ...result };
     }
@@ -2178,6 +2180,7 @@ export class OrchestrationService {
         task, selection: candidate, from: from ?? 'coordinator',
         cwd: this.remoteDispatchCwd(from ?? 'coordinator', task, cwd),
         projectId: candidate.projectId, selectionReason,
+        requireUi: this.effectiveConfirmMode(from ?? 'coordinator') !== 'auto',
       }),
       launchDependent: async (task, cliId) => {
         const run = this.store.requireRun(task.runId);
@@ -5250,6 +5253,7 @@ export class OrchestrationService {
     }
     return {
       ...base,
+      remoteDispatchIssues: collectRemoteDispatchIssues(base.dispatches, base.messages, base.tasks),
       openApprovals: [...this.approvals.listOpenApprovals(scope ? { runId: scope } : undefined),
         ...(this.remoteDispatch?.listApprovals(scope) ?? [])],
       openNativeQuestions: this.nativeQuestions.listOpenQuestions(scope ? { runId: scope } : undefined),

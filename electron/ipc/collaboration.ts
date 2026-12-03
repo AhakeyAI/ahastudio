@@ -12,7 +12,7 @@ import { DEFAULT_MAX_ACTIVE_WORKERS } from '../orchestration/orchestration-types
 const signInInput = z.object({
   hubUrl: z.string().max(2048), login: z.string().min(1).max(128), password: z.string().min(1).max(1024),
 }).strict();
-const deviceInput = z.object({ acceptingTasks: z.boolean(), maxConcurrency: z.number().int() }).strict();
+const deviceInput = z.object({ acceptingTasks: z.boolean(), maxConcurrency: z.number().int().optional() }).strict();
 const repositoryPreparationInput = z.object({
   enabled: z.boolean(), directory: z.string().trim().min(1).max(1024),
   allowRemotePush: z.boolean(), allowOriginApproval: z.boolean(),
@@ -93,7 +93,8 @@ export function registerCollaborationIpc(
     if (settings) updateSettings({ collaboration: { ...settings, enabled: false } });
     return view();
   });
-  ipcMain.handle('collaboration:configure-device', async (_event, value: unknown) => {
+  ipcMain.handle('collaboration:configure-device', async (event, value: unknown) => {
+    if (!authorizeSettingsAction(event)) throw new Error('请在 AhaStation 的设置窗口设置远端接单。');
     const input = deviceInput.parse(value);
     await service.configuration.configureDevice(input.acceptingTasks, input.maxConcurrency);
     return view();

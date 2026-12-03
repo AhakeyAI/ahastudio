@@ -1261,21 +1261,6 @@
   margin-top: 6px;
 }
 
-.obp-repository-publication {
-  flex: 0 0 100%;
-  min-width: 0;
-  padding: 6px 8px;
-  border: 1px solid var(--wrp-border);
-  border-radius: 6px;
-  font-size: 11px;
-  overflow-wrap: anywhere;
-}
-
-.obp-repository-publication-error {
-  white-space: pre-wrap;
-  color: var(--wrp-err-ink);
-}
-
 .obp-auto-review-pill {
   display: inline-flex;
   align-items: center;
@@ -1318,6 +1303,37 @@
   font-size: 11px;
   padding: 2px 8px;
   height: 22px;
+}
+
+.obp-remote-issues {
+  display: grid;
+  gap: 6px;
+  max-height: 32vh;
+  overflow: auto;
+}
+
+.obp-remote-issue,
+.obp-overview-alert.obp-remote-issue {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--wrp-danger-border, var(--wrp-err-ink));
+  border-radius: 8px;
+  background: var(--wrp-err-bg);
+  color: var(--wrp-err-ink);
+}
+
+.obp-remote-issue > div {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.obp-remote-error {
+  color: var(--wrp-err-ink);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .obp-terminal-dialog {
@@ -1396,5 +1412,12 @@
   flex: 1;
   min-height: 0;
   min-width: 0;
-  overflow: hidden;
+  overflow: auto;
+}
+
+.obp-terminal-canvas .terminal-session-surface {
+  width: max-content;
+  height: max-content;
+  min-width: 100%;
+  min-height: 100%;
 }

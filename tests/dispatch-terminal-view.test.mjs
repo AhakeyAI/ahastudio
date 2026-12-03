@@ -39,7 +39,7 @@ test('real dispatch terminal replay, resume, takeover, rework and 10 independent
   b = await startDevice(t, bPath, environment);
   await Promise.all([a.call('connect', hub.account, hub.token), b.call('connect', hub.account, hub.token)]);
   const [, bStatus] = await Promise.all([connected(a), connected(b)]);
-  await a.call('startOrchestration', aRepo);
+  await a.call('startOrchestration', aRepo, null, { confirmMode: 'always-ui' });
   await b.call('startOrchestration', bRepo);
   await b.call('enableRemoteWorkers', proof);
   await b.call('configuration.configureDevice', true, 8);

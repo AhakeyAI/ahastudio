@@ -36,6 +36,8 @@ export function RemoteTerminalDialog({ dispatchId, label, onClose }: {
     let onRestore: ((snapshot: TerminalRestoreEvent) => void) | undefined;
     const session = terminalSessionStore.acquire(ptyId, {
       expectedPtyId: ptyId,
+      // The Hub stream carries ANSI and sequence numbers, so use the Worker launch geometry.
+      fixedSize: { cols: 120, rows: 32 },
       attach: async () => ({ ok: true, ptyId, replay: '' }),
       onData: listener => { onData = listener; return () => { onData = undefined; }; },
       onRestore: listener => { onRestore = listener; return () => { onRestore = undefined; }; },

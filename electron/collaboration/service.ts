@@ -383,6 +383,8 @@ export class CollaborationService {
       return this.getStatus();
     }
     signal.throwIfAborted();
+    await this.configuration.ensureAcceptingAutoPrepare(key);
+    signal.throwIfAborted();
     const connection: HubConnection = new HubConnection({
       url: account.hubUrl, token, deviceId: device.deviceId, fetch: this.fetcher,
       onReady: link => this.synchronize(key, connection, link),

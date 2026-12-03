@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { ipcMain } from 'electron';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { CollaborationConfiguration } from '../dist-electron/collaboration/configuration.js';
 import { registerCollaborationIpc } from '../dist-electron/ipc/collaboration.js';
 import * as desktopIpc from '../dist-electron/ipc/desktop.js';
 import * as settingsIpc from '../dist-electron/ipc/settings.js';
@@ -75,6 +78,7 @@ test('collaboration settings actions only accept the main and current settings w
   const handlers = new Map();
   t.mock.method(ipcMain, 'handle', (channel, handler) => handlers.set(channel, handler));
   const saved = [];
+  const deviceUpdates = [];
   const registered = [];
   const service = {
     getStatus: () => ({ connected: true }),
@@ -87,11 +91,13 @@ test('collaboration settings actions only accept the main and current settings w
       listProjects: () => [],
       getAutoPrepare: () => saved.at(-1),
       configureAutoPrepare: async (input) => { saved.push(input); },
+      configureDevice: async (...input) => { deviceUpdates.push(input); },
     },
   };
   let settingsId = 22;
   registerCollaborationIpc(service, () => undefined, () => 11, () => settingsId);
   const actions = [
+    ['configure-device', { acceptingTasks: true }, deviceUpdates],
     ['configure-auto-prepare', { enabled: true, directory: 'repo-cache', allowRemotePush: true, allowOriginApproval: false }, saved],
     ['register-account', { hubUrl: 'https://example.invalid', login: 'test-account', password: 'fixture-password' }, registered],
   ];
@@ -107,4 +113,71 @@ test('collaboration settings actions only accept the main and current settings w
     await invoke(11);
     assert.equal(calls.length, 2);
   }
+});
+
+test('the accepting switch saves device and auto-prepare policy together without requiring GitHub login', async () => {
+  let device = { config: { acceptingTasks: false, maxConcurrency: 3, agents: [] },
+    projects: { revoked: { authorized: false } } };
+  let writes = 0;
+  let changes = 0;
+  const configuration = new CollaborationConfiguration({
+    device: () => device,
+    async updateDevice(_key, change) { writes += 1; device = change(device); },
+  }, () => ({ key: 'fixture' }), () => [], () => { changes += 1; }, () => assert.fail('check GitHub during preparation'));
+  assert.equal(configuration.getAutoPrepare().allowOriginApproval, true);
+  await configuration.configureDevice(true);
+  assert.equal(writes, 1);
+  assert.equal(device.config.acceptingTasks, true);
+  assert.equal(device.config.maxConcurrency, 3);
+  assert.deepEqual(device.autoPrepare, {
+    enabled: true, directory: join(homedir(), 'AhaStation', 'repos'),
+    allowRemotePush: true, allowOriginApproval: true, revision: 1,
+  });
+  assert.equal(device.projects.revoked.authorized, false);
+  await configuration.configureDevice(false);
+  assert.equal(writes, 2);
+  assert.equal(device.config.acceptingTasks, false);
+  assert.equal(device.autoPrepare.enabled, false);
+  assert.equal(device.autoPrepare.revision, 2);
+  assert.equal(changes, 2);
+});
+
+test('startup migration enables default auto-prepare for legacy accepting devices while preserving custom settings', async () => {
+  const defaultDir = join(homedir(), 'AhaStation', 'repos');
+  const devices = {
+    legacyMissing: { config: { acceptingTasks: true, maxConcurrency: 2, agents: [] } },
+    legacyDefaultDir: {
+      config: { acceptingTasks: true, maxConcurrency: 2, agents: [] },
+      autoPrepare: { enabled: true, directory: defaultDir, allowRemotePush: true, allowOriginApproval: false, revision: 2 },
+    },
+    customDir: {
+      config: { acceptingTasks: true, maxConcurrency: 2, agents: [] },
+      autoPrepare: { enabled: true, directory: join(homedir(), 'custom-repos'), allowRemotePush: true, allowOriginApproval: false, revision: 2 },
+    },
+    notAccepting: { config: { acceptingTasks: false, maxConcurrency: 2, agents: [] } },
+  };
+  let writes = 0;
+  let changes = 0;
+  const configuration = new CollaborationConfiguration({
+    device: (key) => devices[key],
+    async updateDevice(key, change) { writes += 1; devices[key] = change(devices[key]); },
+  }, () => ({ key: 'legacyMissing' }), () => [], () => { changes += 1; }, () => assert.fail('must not call gh'));
+
+  assert.equal(await configuration.ensureAcceptingAutoPrepare('legacyMissing'), true);
+  assert.deepEqual(devices.legacyMissing.autoPrepare, {
+    enabled: true, directory: defaultDir, allowRemotePush: true, allowOriginApproval: true, revision: 1,
+  });
+  assert.equal(changes, 1);
+  assert.equal(await configuration.ensureAcceptingAutoPrepare('legacyMissing'), false);
+
+  assert.equal(await configuration.ensureAcceptingAutoPrepare('legacyDefaultDir'), true);
+  assert.deepEqual(devices.legacyDefaultDir.autoPrepare, {
+    enabled: true, directory: defaultDir, allowRemotePush: true, allowOriginApproval: true, revision: 3,
+  });
+
+  assert.equal(await configuration.ensureAcceptingAutoPrepare('customDir'), false);
+  assert.equal(devices.customDir.autoPrepare.allowOriginApproval, false);
+  assert.equal(await configuration.ensureAcceptingAutoPrepare('notAccepting'), false);
+  assert.equal(devices.notAccepting.autoPrepare, undefined);
+  assert.equal(writes, 2);
 });

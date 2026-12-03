@@ -28,6 +28,45 @@ test('daemon input preserves a large UTF-8 paste through the actual byte limiter
   assert.ok(delivered.every(s => Buffer.byteLength(s) <= 8192));
 });
 
+test('daemon attach keeps the existing size unless the renderer provides measured dimensions', async () => {
+  let cols = 120;
+  let rows = 32;
+  const operations = [];
+  const checkpoints = [];
+  const service = new DaemonTerminalSessions({ dataDir: '/unused' }, {
+    data() {}, exit() {}, attached: snapshot => checkpoints.push(snapshot),
+  }, () => '/unused');
+  service.getClient = async () => ({
+    attach: async () => {
+      operations.push(['attach', cols, rows]);
+      return { ok: true, cols, rows, screenSnapshot: { cols, rows } };
+    },
+    resize: async (_id, nextCols, nextRows) => {
+      operations.push(['resize', nextCols, nextRows]);
+      cols = nextCols;
+      rows = nextRows;
+    },
+  });
+  const terminalId = 'remote-background';
+  const original = await service.create({ terminalId });
+  assert.deepEqual(original.screenSnapshot, { cols: 120, rows: 32 });
+  assert.deepEqual(operations, [['attach', 120, 32]]);
+
+  operations.length = 0;
+  checkpoints.length = 0;
+  const fitted = await service.create({ terminalId, cols: 93, rows: 25 });
+  assert.deepEqual(operations, [['attach', 120, 32], ['resize', 93, 25], ['attach', 93, 25]]);
+  assert.equal(fitted.ptyId, 'local-' + terminalId);
+  assert.deepEqual(fitted.screenSnapshot, { cols: 93, rows: 25 });
+  assert.deepEqual(checkpoints.map(snapshot => snapshot.screenSnapshot), [{ cols: 93, rows: 25 }]);
+
+  service.getClient = async () => ({
+    attach: async () => { throw new Error('Unknown terminal'); },
+    spawn: async () => assert.fail('a restored Worker tab cannot spawn a new process'),
+  });
+  await assert.rejects(service.create({ terminalId: 'remote-' + 'a'.repeat(32) }), /远端 Worker 终端已结束或找不到/);
+});
+
 test('IPC accepts a large paste but rejects oversize UTF-8 before delivery', () => {
   assert.equal(shellPtyInputSchema.safeParse({ ptyId: 'local-test', data: '中文🙂'.repeat(3000) }).success, true);
   assert.equal(shellPtyInputSchema.safeParse({ ptyId: 'local-test', data: '中'.repeat(PTY_INPUT_PENDING_BYTES / 3 + 1) }).success, false);

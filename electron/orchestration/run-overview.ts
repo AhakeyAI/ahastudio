@@ -1,4 +1,5 @@
 import { parseBoardScreenshots, type BoardScreenshotRef } from './board-assets.js';
+import { collectRemoteDispatchIssues, isRemoteDispatchFailure, type RemoteDispatchIssue } from './remote-dispatch-issues.js';
 import { ACTIVE_DISPATCH_STATUSES } from './orchestration-lifecycle-graph.js';
 import type {
   OrchestrationDispatchRecord,
@@ -77,6 +78,7 @@ export interface OrchestrationRunOverview {
   members: RunOverviewMember[];
   threads: RunOverviewThread[];
   visuals: RunOverviewVisualPost[];
+  remoteDispatchIssues: RemoteDispatchIssue[];
   cleanupAttention: NonNullable<OrchestrationSnapshot['cleanupAttention']>;
   handoffAttention: Array<Pick<OrchestrationWorkerHandoff, 'id' | 'sourceDispatchId' | 'fromCli' | 'toCli' | 'cwd' | 'reason' | 'updatedAt'>>;
   facts: RunOverviewFact[];
@@ -161,7 +163,7 @@ export function buildRunOverview(input: {
       lifecycle,
       standby,
       resident,
-      failed: d.status === 'failed' || d.status === 'circuit_broken',
+      failed: d.executionLocation === 'remote' ? isRemoteDispatchFailure(d) : d.status === 'failed' || d.status === 'circuit_broken',
       reviewer: isReviewer(d),
       canRetire: lifecycle === 'standby' && resident,
       canRelease: lifecycle === 'standby' && !resident,
@@ -238,6 +240,7 @@ export function buildRunOverview(input: {
     members,
     threads,
     visuals: visuals.slice(-MAX_OVERVIEW_VISUAL_POSTS),
+    remoteDispatchIssues: collectRemoteDispatchIssues(dispatches, input.posts.filter(post => post.runId === runId), snapshot.tasks),
     cleanupAttention: (snapshot.cleanupAttention ?? []).filter((entry) => entry.runId === runId),
     handoffAttention: input.handoffs
       .filter((h) => h.runId === runId && h.status === 'needs_attention')

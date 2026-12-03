@@ -118,6 +118,32 @@ function makeMessage(id, extra = {}) {
   };
 }
 
+test('remote failure and stop have distinct member labels, with the full transfer reason', () => {
+  const reason = 'git transport failed: ' + '详细原因 '.repeat(40);
+  const snapshot = {
+    ...view.EMPTY_SNAPSHOT, runs: [makeRun('run_1')], tasks: [makeTask('failed'), makeTask('stopped')],
+    dispatches: [
+      makeDispatch('failed-id', 'failed', { executionLocation: 'remote', remoteState: 'stopped',
+        status: 'circuit_broken', stage: 'failed', failureSummary: 'launch failed', remoteDeliveryError: reason }),
+      makeDispatch('stopped-id', 'stopped', { executionLocation: 'remote', remoteState: 'stopped',
+        status: 'failed', stage: 'stopped', lastFailureReason: 'worker_stopped', failureSummary: 'stopped by the user' }),
+    ],
+  };
+  const model = board.buildBoardViewModel(snapshot, { runId: 'run_1' });
+  const failed = model.members.find(member => member.taskId === 'failed');
+  const stopped = model.members.find(member => member.taskId === 'stopped');
+  assert.equal(failed.stageLabel, '远端执行失败');
+  assert.equal(failed.tone, 'error');
+  assert.equal(failed.remoteError, reason);
+  assert.ok(failed.latestPostPreview.length < reason.length);
+  assert.equal(stopped.stageLabel, '已停止');
+  assert.equal(stopped.remoteError, undefined);
+  const issue = { id: 'failed-id:execution', runId: 'run_1', createdAt: isoAt(2), message: 'launch failed' };
+  const populated = view.mergeRunSnapshot(snapshot, 'run_1', { ...snapshot, remoteDispatchIssues: [issue] });
+  assert.deepEqual(populated.remoteDispatchIssues, [issue]);
+  assert.deepEqual(view.mergeRunSnapshot(populated, 'run_1', snapshot).remoteDispatchIssues, []);
+});
+
 test('parseInlineBoardTokens parses bold, inline code, @mentions, and #seq while skipping emails and hex colors', () => {
   const tokens = board.parseInlineBoardTokens(
     '@verifier **fixed** `npm test` for #13 (email a@b.com, color #ffffff, heading ## 1, zero #0).',

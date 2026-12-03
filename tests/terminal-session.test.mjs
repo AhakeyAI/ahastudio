@@ -8,6 +8,8 @@ import ts from 'typescript';
 class TestTerminal {
   constructor(opts = {}) {
     this.options = { ...opts };
+    this.cols = opts.cols ?? this.cols;
+    this.rows = opts.rows ?? this.rows;
     this._oscHandlers = new Map();
     this._csiHandlers = [];
     this.parser = {
@@ -28,17 +30,20 @@ class TestTerminal {
   rows = 24;
   cols = 80;
   writes = [];
+  writeSizes = [];
   disposed = false;
   loadAddon() {}
   open() {}
   focus() {}
   blur() {}
   refresh() {}
+  resize(cols, rows) { this.cols = cols; this.rows = rows; }
   onData(cb) { this.send = cb; return { dispose() {} }; }
   onTitleChange() { return { dispose() {} }; }
   write(data, cb) {
     const value = typeof data === 'string' ? data : new TextDecoder().decode(data);
     this.writes.push(value);
+    this.writeSizes.push([this.cols, this.rows]);
     if (value.includes('\x1b[5n')) this.send?.('\x1b[0n');
     for (const m of value.matchAll(/\x1b\](\d+);([^\x07\x1b]*)(?:\x07|\x1b\\)/g)) {
       const ident = Number(m[1]);
@@ -56,7 +61,7 @@ class TestTerminal {
   }
   dispose() { this.disposed = true; }
 }
-globalThis.__terminalTest = { Terminal: TestTerminal, FitAddon: class { fit() {} }, Unicode11Addon: class {} };
+globalThis.__terminalTest = { Terminal: TestTerminal, FitAddon: class { fit() {} proposeDimensions() { return { cols: 80, rows: 24 }; } }, Unicode11Addon: class {} };
 globalThis.document = { createElement: () => ({ remove() {} }) };
 globalThis.ResizeObserver = class { observe() {} disconnect() {} };
 globalThis.requestAnimationFrame = () => 1;
@@ -127,8 +132,11 @@ function fixture() {
 
 test('read-only terminal omits the input and terminal query reply handlers', async () => {
   const replay = encoded('output\x1b[5n\x1b]10;?\x07');
+  let restore;
   const session = new TerminalSession({
+    fixedSize: { cols: 120, rows: 32 },
     attach: async () => ({ ok: true, ptyId: 'view', replay }),
+    onRestore: cb => { restore = cb; return () => {}; },
     onData: () => () => {}, onExit: () => () => {}, dispose() {},
   }, 14, () => {});
   session.mount(host);
@@ -138,6 +146,11 @@ test('read-only terminal omits the input and terminal query reply handlers', asy
   assert.equal(session.terminal._oscHandlers.size, 0);
   assert.equal(session.terminal._csiHandlers.length, 0);
   assert.ok(session.terminal.writes.some(value => value.includes('output')));
+  session.fit.fit = () => assert.fail('read-only terminal must keep the remote standard geometry');
+  session.fitVisible();
+  restore({ ptyId: 'view', sequence: 5, replay: encoded('next frame') });
+  assert.deepEqual(session.terminal.writes.slice(-2), ['\x18\x1bc', 'next frame']);
+  assert.deepEqual(session.terminal.writeSizes, [[120, 32], [120, 32], [120, 32]]);
   assert.equal(await session.close(), undefined);
 });
 
@@ -276,6 +289,38 @@ test('a non-empty screen snapshot is replayed instead of the raw tail, then live
   assert.ok(!f.session.terminal.writes.join('').includes('RAW_TAIL'));
   assert.deepEqual(rest, ['live-after-snapshot']);
   assert.equal(f.session.getSnapshot().title, 'restored title');
+  await f.session.close();
+});
+
+test('a hidden terminal attaches without dimensions and replays at daemon size before the first visible fit', async () => {
+  const f = fixture();
+  const hidden = { ...host, clientWidth: 0 };
+  const resizes = [];
+  f.transport.attach = size => {
+    assert.deepEqual(size, {});
+    return f.create.promise;
+  };
+  f.transport.resize = (_id, rows, cols) => resizes.push([cols, rows]);
+  f.session.mount(hidden, { focus: false });
+  let finishReplay;
+  const write = f.session.terminal.write.bind(f.session.terminal);
+  f.session.terminal.write = (data, callback) => {
+    write(data);
+    finishReplay = callback;
+  };
+  await f.ready({ cols: 120, rows: 32, screenSnapshot: {
+    cols: 120, rows: 32, snapshotAnsi: 'TUI at 120 columns',
+  } });
+  assert.deepEqual(f.session.terminal.writeSizes, [[120, 32]]);
+  assert.deepEqual(resizes, []);
+
+  hidden.clientWidth = 800;
+  f.session.fit.fit = () => f.session.terminal.resize(92, 26);
+  f.session.fitVisible();
+  assert.deepEqual(resizes, [], 'visible fit waits for the replay write callback');
+  finishReplay();
+  f.session.fitVisible();
+  assert.deepEqual(resizes, [[92, 26]]);
   await f.session.close();
 });
 

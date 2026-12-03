@@ -82,10 +82,10 @@ test('A confirms repository creation and push separately, then dispatches and in
     rows.some(row => row.handle === agent && row.projectId === created.projectId && !row.reason));
   const { run } = await a.call('orchestration.runCreate', { objective: 'Repository one-click fixture' });
   const task = await a.call('orchestration.delegateTask', { runId: run.id, task: 'prepare-fixture-one-click', agent });
-  assert.equal(task.status, 'awaiting_confirmation');
-  assert.equal(await a.call('posts', 'dispatch.create'), 0);
-  await a.call('orchestration.approveDispatchProposal', task.proposalId);
-  const result = await until(() => a.call('store.getLatestDispatchForTask', task.taskId), row => row?.remoteState === 'delivered');
+  assert.equal(task.status, 'started');
+  assert.equal(await a.call('posts', 'dispatch.create'), 1);
+  assert.deepEqual((await a.call('orchestration.getSnapshot', run.id)).pendingProposals, []);
+  const result = await until(() => a.call('store.getLatestDispatchForTask', task.task.id), row => row?.remoteState === 'delivered');
   const reviewer = await a.call('orchestration.workerStart', {
     runId: run.id, role: 'reviewer', cliId: 'codex', cwd: aRepo, reviewOf: result.id,
   });

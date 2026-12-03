@@ -18,6 +18,10 @@ export interface LocalTerminalLaunch {
   appearance?: 'light' | 'dark';
 }
 
+export function isRemoteWorkerTerminalId(terminalId?: string): boolean {
+  return /^remote-[a-f0-9]{32}$/.test(terminalId ?? '');
+}
+
 export interface LocalTerminalData { ptyId: string; data: string; sequence: number }
 export interface LocalTerminalExit { ptyId: string; exitCode: number | null }
 
@@ -64,6 +68,9 @@ export class LocalTerminalSessions {
     const ptyId = payload.terminalId ? `local-${payload.terminalId}` : `shell-${randomUUID()}`;
     const existing = this.core.get(ptyId);
     if (existing) return existing;
+    if (!payload.worker && isRemoteWorkerTerminalId(payload.terminalId)) {
+      throw new Error('远端 Worker 终端已结束或找不到。');
+    }
     const mergedArgs = payload.cliId
       ? mergeCliLaunchArgs(this.mcpLaunchArgsForCli?.(payload.cliId, payload.worker) ?? [], payload.extraArgs)
       : payload.extraArgs;

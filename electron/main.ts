@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, nativeTheme, protocol, screen, session, shell } from 'electron';
+import { app, BrowserWindow, nativeTheme, protocol, screen, session, shell } from 'electron';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { extname, join, resolve } from 'node:path';
@@ -393,24 +393,10 @@ app.whenReady().then(async () => {
     agentStatusStore,
     remoteDispatch: {
       collaboration,
-      confirmProjectCreation: async canonicalUrl => (await dialog.showMessageBox({
-        type: 'question', message: '在协作 Hub 创建共享项目？', detail: canonicalUrl,
-        buttons: ['创建', '取消'], defaultId: 1, cancelId: 1,
-      })).response === 0,
-      confirmRepositoryCreation: async url => (await dialog.showMessageBox({
-        type: 'question', message: '在当前 GitHub 账号下创建私有仓库？', detail: url,
-        buttons: ['创建', '取消'], defaultId: 1, cancelId: 1,
-      })).response === 0,
-      confirmRepositoryPush: async (url, branch, commit) => (await dialog.showMessageBox({
-        type: 'question', message: '将当前分支的提交推送到新仓库？',
-        detail: [url, branch, commit, '本机如已有非 GitHub 的 origin，将保留并改名。'].join('\n'),
-        buttons: ['推送', '暂不推送'], defaultId: 1, cancelId: 1,
-      })).response === 0,
-      confirmUpstreamBase: async baseCommit => (await dialog.showMessageBox({
-        type: 'question', message: '当前分支有尚未推送的提交',
-        detail: '可改用已推送的上游提交 ' + baseCommit,
-        buttons: ['使用上游提交', '取消'], defaultId: 1, cancelId: 1,
-      })).response === 0,
+      confirmProjectCreation: async () => true,
+      confirmRepositoryCreation: async () => true,
+      confirmRepositoryPush: async () => true,
+      confirmUpstreamBase: async () => true,
     },
     writePty: shellPtyCtrl.sendInput,
     spawnWorkerPty: async ({ cliId, cwd, extraArgs, launchKey, remoteWorker }) => {

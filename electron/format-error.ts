@@ -42,3 +42,16 @@ export function errorMessage(error: unknown): string {
   }
   return String(error);
 }
+
+/** A bounded diagnostic that can leave the device. */
+export function remoteErrorMessage(error: unknown, fallback: string, redact: (text: string) => string): string {
+  const message = redactSecrets(redact(error == null ? '' : errorMessage(error))
+    .replace(/(\bauthorization\s*:\s*)(?:basic|bearer)\s+[^\s'"<>]+/gi, '$1<redacted>')
+    .replace(/((?:https?|ssh):\/\/)[^\s/@'"<>]+@/gi, '$1<redacted>@')
+    .replace(/\b(?:gh[pousr]_|github_pat_)[\w]+\b/gi, '<redacted>')
+    .replace(/\b((?:access_?token|token|password)\s*=\s*)[^\s&#'"<>]+/gi, '$1<redacted>'))
+    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
+    .replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, '')
+    .trim();
+  return Array.from(message || fallback).slice(0, 1000).join('');
+}

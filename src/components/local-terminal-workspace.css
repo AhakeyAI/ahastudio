@@ -227,6 +227,14 @@
 
 /* Link hover tooltip & status banners */
 .terminal-link-tooltip { position: absolute; z-index: 25; pointer-events: none; padding: 3px 8px; border-radius: 4px; background: var(--workspace-tooltip-bg); color: var(--workspace-tooltip-ink); border: 1px solid var(--workspace-tooltip-border); font-size: 11px; max-width: 320px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.28); }
+.terminal-workspace-toast.is-error {
+  background: var(--wrp-err-bg);
+  color: var(--wrp-err-ink);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  overflow: auto;
+  max-height: 35vh;
+}
 .terminal-workspace-toast { position: absolute; bottom: 12px; right: 16px; z-index: 30; padding: 6px 12px; border-radius: 6px; background: var(--workspace-tooltip-bg); color: var(--workspace-tooltip-ink); border: 1px solid var(--workspace-tooltip-border); font-size: 12px; box-shadow: 0 4px 14px rgba(0, 0, 0, 0.28); max-width: 360px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .shell-terminal-error { padding: 4px 8px; background: #fee2e2; color: #991b1b; font-size: 12px; border-radius: 4px; margin-bottom: 4px; }
 .local-terminal-workspace[data-appearance="dark"] .shell-terminal-error { background: #451a1a; color: #fca5a5; border: 1px solid #7f1d1d; }

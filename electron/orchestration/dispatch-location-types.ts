@@ -69,6 +69,7 @@ export interface OrchestrationDispatchLocationFields {
     nextAt?: number;
   };
   remoteDeliveryError?: string;
+  remoteReconcileError?: string;
   remoteResidualBranches?: string[];
   remoteMirrors?: { path: string; branch: string; oid: string }[];
 }

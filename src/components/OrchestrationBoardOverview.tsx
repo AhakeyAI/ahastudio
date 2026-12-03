@@ -210,7 +210,8 @@ export function OrchestrationBoardOverview(props: OrchestrationBoardOverviewProp
   }
   const groups = groupMembersByLifecycle(overview.members);
   const order: RunOverviewLifecycle[] = ['working', 'standby', 'retired'];
-  const alerts = overview.cleanupAttention.length + overview.handoffAttention.length;
+  const remoteIssues = overview.remoteDispatchIssues ?? [];
+  const alerts = overview.cleanupAttention.length + overview.handoffAttention.length + remoteIssues.length;
 
   return (
     <div className="obp-overview-view">
@@ -230,6 +231,19 @@ export function OrchestrationBoardOverview(props: OrchestrationBoardOverviewProp
       {alerts > 0 && (
         <section className="obp-overview-section">
           <div className="obp-overview-section-title">需要处理 · {alerts}</div>
+          {remoteIssues.map(issue => (
+            <div key={issue.id} className="obp-overview-alert obp-remote-issue">
+              <div>
+                <strong>{issue.label} · {issue.deviceName} · {issue.agentId}</strong>
+                {issue.taskTitle && <div>{issue.taskTitle}</div>}
+                <div className="obp-remote-error">{issue.message}</div>
+              </div>
+              {issue.boardSeq !== undefined && (
+                <button type="button" className="obp-overview-link"
+                  onClick={() => props.onJumpToPost(issue.boardSeq!)}>#{issue.boardSeq}</button>
+              )}
+            </div>
+          ))}
           {overview.cleanupAttention.map((entry) => (
             <CleanupRow key={entry.id} entry={entry} busyId={busyId} canResolve={props.canResolveCleanup} onResolve={props.onResolveCleanup} />
           ))}

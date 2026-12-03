@@ -75,6 +75,7 @@ export interface BoardMemberCard {
   remoteStopAvailable?: boolean;
   remoteTerminalAvailable?: boolean;
   remoteInputPrompt?: string;
+  remoteError?: string;
   canRetryRemoteResult?: boolean;
   taskId: string;
   ptyId: string | null;
@@ -720,6 +721,11 @@ export function buildBoardViewModel(
       (p.runId === null && (p.coordinatorPaneId === coordPtyId || run.status === 'active')),
   );
 
+  const remoteFailureByDispatch = new Map(
+    (snapshot.remoteDispatchIssues ?? [])
+      .filter(issue => issue.dispatchId && (issue.kind === 'execution' || issue.kind === 'dispatch'))
+      .map(issue => [issue.dispatchId, issue.message]),
+  );
   const members: BoardMemberCard[] = collapsedDispatches
     .map((dispatch) => {
       const task = taskById.get(dispatch.taskId) ?? null;
@@ -739,7 +745,16 @@ export function buildBoardViewModel(
         hasOpenQuestion,
       );
       const isSettled = dispatch.status !== 'pending' && dispatch.status !== 'dispatched';
-      const needsAttention =
+      const remoteFailed = dispatch.executionLocation === 'remote' && !dispatch.releasedAt &&
+        dispatch.remoteState !== 'released' && stage !== 'stopped' && dispatch.lastFailureReason !== 'worker_stopped' &&
+        dispatch.lastFailureReason !== 'worker_released' && dispatch.lastFailureReason !== 'REQUEST_CANCELLED' &&
+        (dispatch.status === 'failed' || dispatch.status === 'circuit_broken');
+      const remoteError = dispatch.executionLocation === 'remote'
+        ? dispatch.remoteDeliveryError || dispatch.remoteResultError || dispatch.remoteReconcileError || (remoteFailed
+          ? dispatch.failureSummary || remoteFailureByDispatch.get(dispatch.id) || dispatch.lastFailureReason || '远端执行失败。'
+          : undefined)
+        : undefined;
+      const needsAttention = Boolean(remoteError) ||
         stage === 'waiting_permission' ||
         stage === 'waiting_input' ||
         stage === 'needs_reconciliation' || stage === 'awaiting_review' ||
@@ -812,6 +827,7 @@ export function buildBoardViewModel(
             !['stopped', 'released', 'release_pending'].includes(dispatch.remoteState ?? '')),
           remoteStopAvailable: !['stopped', 'released', 'release_pending', 'stop_pending'].includes(dispatch.remoteState ?? ''),
           remoteInputPrompt: dispatch.remoteInputPrompt,
+          remoteError,
           canRetryRemoteResult: dispatch.remoteState === 'awaiting_pull' && dispatch.remotePullFailure?.retryable === true,
         } : {}),
         taskId: dispatch.taskId,
@@ -821,6 +837,7 @@ export function buildBoardViewModel(
         effort: dispatch.effort ?? null,
         stage,
         stageLabel: dispatch.remoteState === 'released' ? '已释放' :
+          remoteFailed ? '远端执行失败' :
           dispatch.remoteState === 'stopped' ? '已停止' :
           dispatch.remoteState === 'release_pending' ? '释放待确认' :
           dispatch.remoteState === 'stop_pending' ? '停止待确认' :
@@ -829,14 +846,14 @@ export function buildBoardViewModel(
           dispatch.remoteSyncStale ? '待同步' :
           dispatch.remoteState === 'offered' ? '待接单' :
           dispatch.remoteState === 'awaiting_pull' ? dispatch.remoteResultError ? '成果核对失败' : '成果待拉取' :
-          STAGE_LABELS[stage],
-        tone: stageTone(stage),
+          dispatch.remoteDeliveryError ? '成果推送失败' : STAGE_LABELS[stage],
+        tone: remoteError ? 'error' : stageTone(stage),
         branch: dispatch.branch ?? null,
         worktreePath: dispatch.worktreePath ?? task?.worktreePath ?? null,
         taskSummary: summary,
         liveActivity,
         latestPostSeq: latestPost?.boardSeq ?? null,
-        latestPostPreview: dispatch.remoteResultError || dispatch.remoteDeliveryError ||
+        latestPostPreview: remoteError ? compactPreview(remoteError, 110) :
           (dispatch.remoteResidualBranches?.length ? '残留远端分支 ' + dispatch.remoteResidualBranches.join('、') : null) ||
           (dispatch.executionLocation === 'remote' && dispatch.failureSummary ? dispatch.failureSummary : latestPost
           ? compactPreview(latestPost.body, 110)

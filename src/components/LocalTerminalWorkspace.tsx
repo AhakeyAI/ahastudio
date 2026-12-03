@@ -136,7 +136,7 @@ export function LocalTerminalWorkspace({
   const [defaultCwd, setDefaultCwd] = useState<string>();
   const [searchOpen, setSearchOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
-  const [toast, setToast] = useState<string | null>(null);
+  const [toast, setToast] = useState<string | { error: string } | null>(null);
   const [pendingClosePane, setPendingClosePane] = useState<{ windowId: string; leafId: string } | null>(null);
   const [rightPanel, setRightPanel] = useState(() => localStorage.getItem('aha.rightPanel.open') === '1');
   const [boardRequest, setBoardRequest] = useState<{ runId: string }>();
@@ -303,7 +303,7 @@ export function LocalTerminalWorkspace({
 
   useEffect(() => {
     if (!toast) return;
-    const timer = setTimeout(() => setToast(null), 3200);
+    const timer = setTimeout(() => setToast(null), typeof toast === 'string' ? 3200 : 8000);
     return () => clearTimeout(timer);
   }, [toast]);
 
@@ -471,8 +471,8 @@ export function LocalTerminalWorkspace({
       }
       for (const dispatch of next.dispatches) {
         const ptyId = dispatch.assigneePaneId;
-        if (!ptyId) continue;
-        if (!leafIdForSpawnedPty(ptyId)?.startsWith('orch-')) continue;
+        const leafId = ptyId && leafIdForSpawnedPty(ptyId);
+        if (!ptyId || !leafId || !/^(?:orch|remote)-/.test(leafId)) continue;
         const task = next.tasks.find((item) => item.id === dispatch.taskId);
         const hit = findLeafByPtyId(ptyId);
         if (hit && task) {
@@ -484,7 +484,7 @@ export function LocalTerminalWorkspace({
         }
         if (dispatch.status !== 'pending' && dispatch.status !== 'dispatched') continue;
         if (seenWorkerPanes.current!.has(ptyId)) continue;
-        if (!agentStatusClient.get(ptyId)) continue;
+        if (!leafId.startsWith('remote-') && !agentStatusClient.get(ptyId)) continue;
         openWorkerPane(
           {
             ptyId,
@@ -501,7 +501,7 @@ export function LocalTerminalWorkspace({
           const prevDispatch = prev.dispatches.find((d) => d.id === dispatch.id);
           if (prevDispatch?.releasedAt) continue;
           const ptyId = dispatch.assigneePaneId ?? dispatch.assigneeHandle;
-          if (!leafIdForSpawnedPty(ptyId)?.startsWith('orch-')) continue;
+          if (!/^(?:orch|remote)-/.test(leafIdForSpawnedPty(ptyId) ?? '')) continue;
           if (!agentStatusClient.get(ptyId)) {
             closeWorkerPane(ptyId);
           }
@@ -520,7 +520,12 @@ export function LocalTerminalWorkspace({
       const newNativeQuestions = (next.openNativeQuestions ?? []).filter(
         (q) => q.status === 'pending' && !prevNativeQuestionIds.has(q.requestId),
       );
-      if (freshProposals.length) {
+      const previousIssues = new Map(prev?.remoteDispatchIssues?.map(issue => [issue.id, issue.message]));
+      const newRemoteIssue = prev && next.remoteDispatchIssues?.find(issue => previousIssues.get(issue.id) !== issue.message);
+      if (newRemoteIssue) {
+        const target = newRemoteIssue.taskTitle || newRemoteIssue.deviceName;
+        setToast({ error: newRemoteIssue.label + ' · ' + target + '：' + newRemoteIssue.message });
+      } else if (freshProposals.length) {
         const proposal = freshProposals[0]!;
         const role = proposal.role?.trim().replace(/^@+/, '') || 'worker';
         const agent = proposal.resolvedAgent || proposal.requestedAgent || 'auto';
@@ -1274,8 +1279,9 @@ export function LocalTerminalWorkspace({
           </div>
         )}
         {toast && (
-          <div className="terminal-workspace-toast" role="status">
-            {toast}
+          <div className={'terminal-workspace-toast' + (typeof toast === 'string' ? '' : ' is-error')}
+            role={typeof toast === 'string' ? 'status' : 'alert'}>
+            {typeof toast === 'string' ? toast : toast.error}
           </div>
         )}
       </main>

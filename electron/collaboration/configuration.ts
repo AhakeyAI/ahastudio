@@ -10,6 +10,11 @@ import type { HubEntity, HubSnapshot } from './protocol.js';
 import type { AutoPrepareSettings, CollaborationState, DeviceConfig, LocalDevice, PreparationState, ProjectAuthorization } from './state.js';
 import type { RepositoryIdentity } from './types.js';
 
+const DEFAULT_AUTO_PREPARE: AutoPrepareSettings = {
+  enabled: false, directory: join(homedir(), 'AhaStation', 'repos'),
+  allowRemotePush: true, allowOriginApproval: true, revision: 0,
+};
+
 interface ConfigurationScope {
   key: string;
   snapshot?: HubSnapshot;
@@ -44,10 +49,7 @@ export class CollaborationConfiguration {
   getAutoPrepare(): AutoPrepareSettings {
     const scope = this.scope();
     const saved = scope && this.state.device(scope.key)?.autoPrepare;
-    return saved ?? {
-      enabled: false, directory: join(homedir(), 'AhaStation', 'repos'),
-      allowRemotePush: true, allowOriginApproval: false, revision: 0,
-    };
+    return saved ?? { ...DEFAULT_AUTO_PREPARE };
   }
 
   async configureAutoPrepare(input: Omit<AutoPrepareSettings, 'revision'>): Promise<AutoPrepareSettings> {
@@ -99,19 +101,60 @@ export class CollaborationConfiguration {
     });
   }
 
-  async configureDevice(acceptingTasks: boolean, maxConcurrency: number): Promise<DeviceConfig> {
-    if (typeof acceptingTasks !== 'boolean' || !Number.isInteger(maxConcurrency) ||
-        maxConcurrency < 1 || maxConcurrency > DEFAULT_MAX_ACTIVE_WORKERS) {
+  async configureDevice(acceptingTasks: boolean, maxConcurrency?: number): Promise<DeviceConfig> {
+    if (typeof acceptingTasks !== 'boolean' || (maxConcurrency !== undefined &&
+        (!Number.isInteger(maxConcurrency) || maxConcurrency < 1 || maxConcurrency > DEFAULT_MAX_ACTIVE_WORKERS))) {
       throw new Error('接单设置或本机并发上限无效');
     }
     const { key } = this.requireScope();
     await this.state.updateDevice(key, device => {
       this.assertScope(key);
-      return { ...device!, config: { ...device!.config, acceptingTasks, maxConcurrency, agents: this.agents() },
-        reportDeviceConfig: true };
+      const current = device!;
+      let autoPrepare = current.autoPrepare;
+      // The settings switch updates both policies in one write. Older callers may still set capacity separately.
+      if (maxConcurrency === undefined) {
+        const previous = autoPrepare ?? DEFAULT_AUTO_PREPARE;
+        if (acceptingTasks && (!previous.enabled || !previous.allowRemotePush ||
+            !previous.allowOriginApproval || previous.directory !== DEFAULT_AUTO_PREPARE.directory)) {
+          autoPrepare = { ...DEFAULT_AUTO_PREPARE, enabled: true, revision: previous.revision + 1 };
+        } else if (!acceptingTasks && autoPrepare?.enabled) {
+          autoPrepare = { ...autoPrepare, enabled: false, revision: autoPrepare.revision + 1 };
+        }
+      }
+      return {
+        ...current, autoPrepare, reportDeviceConfig: true,
+        config: { ...current.config, acceptingTasks, maxConcurrency: maxConcurrency ?? current.config.maxConcurrency,
+          agents: this.agents() },
+      };
     });
+    if (maxConcurrency === undefined) this.onRevoked();
     await this.flush();
     return this.state.device(key)!.config;
+  }
+
+  async ensureAcceptingAutoPrepare(key?: string): Promise<boolean> {
+    const targetKey = key ?? this.scope()?.key;
+    if (!targetKey) return false;
+    const needsMigration = (device?: LocalDevice): boolean => {
+      if (!device?.config.acceptingTasks) return false;
+      const current = device.autoPrepare;
+      if (!current?.enabled) return true;
+      return current.directory === DEFAULT_AUTO_PREPARE.directory &&
+        (!current.allowRemotePush || !current.allowOriginApproval);
+    };
+    if (!needsMigration(this.state.device(targetKey))) return false;
+    let updated = false;
+    await this.state.updateDevice(targetKey, device => {
+      if (!needsMigration(device)) return device!;
+      const previous = device!.autoPrepare ?? DEFAULT_AUTO_PREPARE;
+      updated = true;
+      return {
+        ...device!,
+        autoPrepare: { ...DEFAULT_AUTO_PREPARE, enabled: true, revision: previous.revision + 1 },
+      };
+    });
+    if (updated && this.scope()?.key === targetKey) this.onRevoked();
+    return updated;
   }
 
   async authorizeProject(

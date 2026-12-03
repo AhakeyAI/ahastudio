@@ -11,10 +11,11 @@ import { runGitHubCli, type GitHubCli } from '../collaboration/github-cli.js';
 import {
   createPrivateRepository, readRepositoryPublication, repositorySetup, saveRepositoryPublication, type PrivateRepositorySetup,
 } from '../collaboration/repository-creation.js';
-import { errorMessage } from '../format-error.js';
+import { errorMessage, remoteErrorMessage } from '../format-error.js';
 import { runGitCommand } from '../git/git-exec.js';
-import type { DispatchProposalManager } from './dispatch-proposals.js';
+import type { CreateHeldProposalInput, DispatchProposalManager } from './dispatch-proposals.js';
 import { remoteAgentHandle, type RemoteAgentSelection, type RemoteTarget } from './dispatch-location-types.js';
+import { REMOTE_DISPATCH_ISSUE_LABELS, type RemoteDispatchIssueKind } from './remote-dispatch-issues.js';
 import { ACTIVE_DISPATCH_STATUSES } from './orchestration-lifecycle-graph.js';
 import type { OrchestrationStore } from './orchestration-store.js';
 import { fetchResult, RemoteResultFetchError, type RemoteSnapshot } from './remote-result-git.js';
@@ -63,6 +64,8 @@ type ProposalRequest = ({
   model?: string;
   effort?: string;
   selectionReason?: string;
+  requireUi?: boolean;
+  confirmedProposalId?: string;
   proposalId?: string;
   projectId?: string;
   taskVersion?: number;
@@ -415,8 +418,9 @@ export class RemoteDispatchService {
     const key = JSON.stringify(input.proposalId
       ? [input.proposalId, 'id' in task ? task.id : null, deviceId, agentId, input.projectId,
         input.taskVersion, input.model, input.effort]
-      : [accountScope(this.options.collaboration.getStatus()), task.runId, input.from, task.spec,
-        task.taskContext ?? null, deviceId, agentId]);
+      : [accountScope(this.options.collaboration.getStatus()), task.runId, 'id' in task ? task.id : null,
+        input.from, task.spec, task.taskContext ?? null, deviceId, agentId, input.projectId, input.taskVersion,
+        input.role, input.model, input.effort, input.requireUi, input.confirmedProposalId]);
     const pending = this.pending.get(key);
     if (pending && this.proposals.getProposal(pending.proposalId)?.status === 'pending') return Promise.resolve(pending);
     const inFlight = this.requests.get(key);
@@ -430,7 +434,15 @@ export class RemoteDispatchService {
     const { selection, from } = input;
     const { collaboration } = this.options;
     const account = accountScope(collaboration.getStatus());
-    if (!account || !collaboration.getStatus().connected) throw rejected('请先连接协作 Hub。');
+    const plan = 'task' in input ? input.task : input;
+    const reportPreflight = (error: unknown, taskId?: string): never => {
+      if (this.store.getRun(plan.runId)) {
+        this.postIssue(plan.runId, selection.deviceId, selection.agentId, 'dispatch', error,
+          { taskId: taskId ?? ('task' in input ? input.task.id : undefined), taskTitle: plan.spec.split('\n', 1)[0]?.trim().slice(0, 120) });
+      }
+      throw error;
+    };
+    if (!account || !collaboration.getStatus().connected) return reportPreflight(rejected('请先连接协作 Hub。'));
     if (input.proposalId) {
       if (!('task' in input)) throw rejected('远端派发需要当前任务的用户批准。');
       const { task } = input;
@@ -447,67 +459,87 @@ export class RemoteDispatchService {
     if ('task' in input && (input.task.status !== 'ready' || input.task.remoteProposal)) {
       throw rejected('任务当前无法派发。已有远端提案的任务需新建后改派。');
     }
-    if (!input.cwd) throw rejected('请选择共享 GitHub 仓库中的工作目录。');
-    const evidence = await discoverProject(input.cwd);
-    if (evidence.status !== 'resolved' || !evidence.repository || evidence.repositoryIdentity.provider !== 'github') {
-      throw rejected('当前目录缺少可验证的 GitHub 仓库身份。');
-    }
-    const project = await this.resolveProject(evidence.repository, evidence.repositoryIdentity, evidence.path, account);
-    const target: RemoteTarget = { kind: 'remote', ...selection, projectId: project.id };
-    const taskVersion = 'task' in input ? input.task.taskVersion ?? 1 : 1;
-    if ((input.projectId && input.projectId !== target.projectId) ||
-        (input.taskVersion !== undefined && input.taskVersion !== taskVersion)) {
-      throw rejected('远端项目或任务版本已变更，请重新确认派发。');
-    }
-    const { deviceName } = this.assertAvailable(target);
-    const baseCommit = await remoteBase(evidence.path, this.options.confirmUpstreamBase);
-    const cwd = resolve(input.cwd);
-    relativePath(cwd, evidence.path, evidence.path);
+    const { root, cwd, target, deviceName, baseCommit, taskVersion } =
+      await this.prepareTarget(input, account).catch(error => reportPreflight(error));
     const task = 'task' in input ? this.store.requireTask(input.task.id) : input.createTask();
     if (task.status !== 'ready' || task.remoteProposal || (task.taskVersion ?? 1) !== taskVersion) {
-      throw rejected('任务已变更或已有远端提案，请新建任务后改派。');
+      return reportPreflight(rejected('任务已变更或已有远端提案，请新建任务后改派。'), task.id);
     }
-    const pathText = (value: string) => relativeText(value, evidence.path, cwd);
-    const taskText = pathText(task.spec);
-    const title = Array.from(pathText(task.taskTitle)).slice(0, 80).join('');
-    const role = Array.from(pathText(input.role || task.displayName || 'worker')).slice(0, 80).join('');
-    const context = task.taskContext;
-    const files = context?.files?.map(file => relativePath(file, evidence.path, cwd));
-    const payload = {
-      task: taskText, taskTitle: title, role, model: input.model ?? null, effort: input.effort ?? null,
-      ...(context ? { taskContext: {
-        ...(context.background ? { context: pathText(context.background) } : {}),
-        ...(context.constraints ? { constraints: context.constraints.map(pathText) } : {}),
-        ...(context.acceptance ? { acceptance: pathText(context.acceptance) } : {}),
-        ...(files ? { files } : {}),
-      } } : {}),
-      targetDeviceId: target.deviceId, projectId: target.projectId, agentId: target.agentId, taskVersion, baseCommit,
-    };
-    assertHubCommand({ protocol: 2, action: 'dispatch.create', requestId: 'approval-check', payload });
-    const held = this.proposals.openHeldProposal({
-      coordinatorPaneId: from, runId: task.runId, role, task: taskText,
-      taskContext: context && {
-        background: payload.taskContext?.context, constraints: payload.taskContext?.constraints,
-        files, acceptance: payload.taskContext?.acceptance,
-      },
-      planSummary: title, requestedAgent: target.agentId, resolvedAgent: target.agentId,
-      executionLabel: deviceName + ' · ' + target.agentId,
-      selectionReason: input.selectionReason ?? '指定远端 Agent',
-      taskKind: 'implementation', worktree: true, model: payload.model, effort: payload.effort, terminal: null,
-      targetDeviceId: target.deviceId, projectId: target.projectId, agentId: target.agentId, taskVersion,
-    }, undefined, proposal => {
+    const { title, payload, proposalInput } = (() => {
+      try {
+        const pathText = (value: string) => relativeText(value, root, cwd);
+        const taskText = pathText(task.spec);
+        const title = Array.from(pathText(task.taskTitle)).slice(0, 80).join('');
+        const role = Array.from(pathText(input.role || task.displayName || 'worker')).slice(0, 80).join('');
+        const context = task.taskContext;
+        const files = context?.files?.map(file => relativePath(file, root, cwd));
+        const payload = {
+          task: taskText, taskTitle: title, role, model: input.model ?? null, effort: input.effort ?? null,
+          ...(context ? { taskContext: {
+            ...(context.background ? { context: pathText(context.background) } : {}),
+            ...(context.constraints ? { constraints: context.constraints.map(pathText) } : {}),
+            ...(context.acceptance ? { acceptance: pathText(context.acceptance) } : {}),
+            ...(files ? { files } : {}),
+          } } : {}),
+          targetDeviceId: target.deviceId, projectId: target.projectId, agentId: target.agentId, taskVersion, baseCommit,
+        };
+        assertHubCommand({ protocol: 2, action: 'dispatch.create', requestId: 'approval-check', payload });
+        const proposalInput: CreateHeldProposalInput = {
+          coordinatorPaneId: from, runId: task.runId, role, task: taskText,
+          taskContext: context && {
+            background: payload.taskContext?.context, constraints: payload.taskContext?.constraints,
+            files, acceptance: payload.taskContext?.acceptance,
+          },
+          planSummary: title, requestedAgent: target.agentId, resolvedAgent: target.agentId,
+          executionLabel: deviceName + ' · ' + target.agentId,
+          selectionReason: input.selectionReason ?? '指定远端 Agent',
+          taskKind: 'implementation', worktree: true, model: payload.model, effort: payload.effort, terminal: null,
+          targetDeviceId: target.deviceId, projectId: target.projectId, agentId: target.agentId, taskVersion,
+        };
+        return { title, payload, proposalInput };
+      } catch (error) {
+        return reportPreflight(error, task.id);
+      }
+    })();
+    const saveApproval = (proposal: OrchestrationDispatchProposal) => {
       const current = this.store.requireTask(task.id);
-      if ((current.taskVersion ?? 1) !== taskVersion || current.status !== 'ready' ||
-          current.remoteProposal?.status !== 'pending' || current.remoteProposal.proposalId !== proposal.id ||
-          accountScope(collaboration.getStatus()) !== account) {
+      const pending = current.remoteProposal;
+      const validProposal = input.requireUi === false ? !pending :
+        pending?.status === 'pending' && pending.proposalId === proposal.id;
+      if ((current.taskVersion ?? 1) !== taskVersion || current.status !== 'ready' || !validProposal ||
+          this.disposed || accountScope(collaboration.getStatus()) !== account) {
         throw rejected('任务或账号已变更，请重新确认派发。');
       }
       const approved = { ...payload, model: proposal.model, effort: proposal.effort };
       const requestId = randomUUID();
       assertHubCommand({ protocol: 2, action: 'dispatch.create', requestId, payload: approved });
       this.store.saveRemoteDispatchApproval({ proposal, taskId: task.id, target, account, requestId, payload: approved,
-        repositoryPath: evidence.path });
-    });
+        repositoryPath: root });
+    };
+    const dispatchApproved = async (proposalId: string) => {
+      try {
+        return await this.dispatchRemote(task.id, target, proposalId);
+      } catch (error) {
+        const reason = this.issueMessage(error, 'dispatch');
+        if (this.store.getTask(task.id)?.remoteProposal?.status === 'approved') {
+          this.store.setRemoteTaskProposal(task.id, { proposalId, status: 'failed', reason });
+        }
+        if (!this.store.getLatestDispatchForTask(task.id)?.failureSummary) {
+          this.postIssue(task.runId, target.deviceId, target.agentId, 'dispatch', reason, { taskId: task.id });
+        }
+        throw error;
+      }
+    };
+    if (input.requireUi === false) {
+      const now = new Date().toISOString();
+      const proposal: OrchestrationDispatchProposal = {
+        ...proposalInput, id: input.confirmedProposalId ?? 'prop_' + randomUUID(),
+        createdAt: now, resolvedAt: now, reason: null, status: 'approved',
+      };
+      try { saveApproval(proposal); } catch (error) { return reportPreflight(error, task.id); }
+      return { dispatch: await dispatchApproved(proposal.id) };
+    }
+    const held = this.proposals.openHeldProposal(proposalInput, undefined, saveApproval);
     const pending: PendingRemoteProposal = {
       status: 'awaiting_confirmation', proposalId: held.proposal.id, taskId: task.id,
     };
@@ -515,7 +547,7 @@ export class RemoteDispatchService {
       this.store.setRemoteTaskProposal(task.id, { proposalId: held.proposal.id, status: 'pending', reason: null });
     } catch (error) {
       this.proposals.rejectProposal(held.proposal.id, '无法保存远端提案。');
-      throw error;
+      return reportPreflight(error, task.id);
     }
     this.pending.set(key, pending);
     void held.resolution.then(async result => {
@@ -531,18 +563,30 @@ export class RemoteDispatchService {
         return;
       }
       this.postProposalResult(task, title, deviceName, target.agentId, '远端提案已批准', '用户已在协作板批准。');
-      try {
-        await this.dispatchRemote(task.id, target, result.proposal.id);
-      } catch (error) {
-        const reason = error instanceof Error ? error.message : String(error);
-        if (this.store.getTask(task.id)?.remoteProposal?.status === 'approved') {
-          this.store.setRemoteTaskProposal(task.id, { proposalId: held.proposal.id, status: 'failed', reason });
-        }
-        this.postProposalResult(task, title, deviceName, target.agentId, '远端派发失败',
-          reason);
-      }
+      await dispatchApproved(result.proposal.id).catch(() => undefined);
     }).catch(error => console.warn('[orchestration] Remote proposal result failed:', error));
     return pending;
+  }
+
+  private async prepareTarget(input: ProposalRequest, account: string) {
+    if (!input.cwd) throw rejected('请选择共享 GitHub 仓库中的工作目录。');
+    const evidence = await discoverProject(input.cwd);
+    if (evidence.status !== 'resolved' || !evidence.repository || evidence.repositoryIdentity.provider !== 'github') {
+      throw rejected('当前目录缺少可验证的 GitHub 仓库身份。');
+    }
+    const root = evidence.path;
+    const project = await this.resolveProject(evidence.repository, evidence.repositoryIdentity, root, account);
+    const target: RemoteTarget = { kind: 'remote', ...input.selection, projectId: project.id };
+    const taskVersion = 'task' in input ? input.task.taskVersion ?? 1 : 1;
+    if ((input.projectId && input.projectId !== target.projectId) ||
+        (input.taskVersion !== undefined && input.taskVersion !== taskVersion)) {
+      throw rejected('远端项目或任务版本已变更，请重新确认派发。');
+    }
+    const { deviceName } = this.assertAvailable(target);
+    const baseCommit = await remoteBase(root, this.options.confirmUpstreamBase);
+    const cwd = resolve(input.cwd);
+    relativePath(cwd, root, root);
+    return { root, cwd, target, deviceName, baseCommit, taskVersion };
   }
 
   private postProposalResult(task: OrchestrationTaskRecord, title: string, device: string, agent: string,
@@ -627,8 +671,7 @@ export class RemoteDispatchService {
       }
     } catch (error) {
       if (!(error instanceof HubHttpError)) throw error;
-      this.store.failDispatch(proxy.id, error.code ?? 'remote_dispatch_failed', { summary: error.message, forceFailTask: true });
-      this.emit('dispatch:remote-failed', proxy.runId);
+      this.fail(proxy, error.code ?? 'remote_dispatch_failed', error, 'dispatch');
       throw error;
     }
     return this.store.getDispatchContext(proxy.id)!;
@@ -654,7 +697,7 @@ export class RemoteDispatchService {
       const row = snapshot?.entities.task.find(task => task.requestId === proxy.requestId && task.sourceDeviceId === status.deviceId);
       const cancelled = collaboration.getDispatchCancellation(proxy.requestId);
       if (cancelled?.status === 'cancelled') {
-        this.fail(proxy, 'REQUEST_CANCELLED', 'Hub 已确认作废。');
+        this.fail(proxy, 'worker_stopped', 'Hub 已确认作废。');
       } else if (cancelled?.status === 'pending' && (!row || row.status === 'offered')) {
         if (this.store.updateRemoteDispatch(proxy.id, { remoteState: 'needs_reconciliation', remoteSyncStale: !online })) {
           this.emit('dispatch:remote-sync', proxy.runId);
@@ -672,9 +715,43 @@ export class RemoteDispatchService {
     }
   }
 
-  private fail(proxy: OrchestrationDispatchRecord, code: string, message: string): void {
-    this.store.failDispatch(proxy.id, code, { summary: message, forceFailTask: true });
-    this.emit('dispatch:remote-failed', proxy.runId);
+  private issueMessage(error: unknown, kind: RemoteDispatchIssueKind): string {
+    return remoteErrorMessage(error, REMOTE_DISPATCH_ISSUE_LABELS[kind] + '。', text => this.store.redactDispatchCredentials(text));
+  }
+
+  private postIssue(runId: string, targetDeviceId: string, agentId: string, kind: RemoteDispatchIssueKind,
+    error: unknown, links: { dispatchId?: string; taskId?: string; taskTitle?: string }): void {
+    const device = this.options.collaboration.getSnapshot()?.entities.device.find(row => row.id === targetDeviceId);
+    const deviceName = typeof device?.name === 'string' ? device.name : targetDeviceId;
+    const payload = JSON.stringify({ remoteDispatchIssue: { targetDeviceId, deviceName, agentId, kind, ...links } });
+    const body = this.issueMessage(error, kind);
+    if (!links.dispatchId && this.store.listBoardPosts(runId, { limit: 1, matches: post =>
+      post.fromHandle === 'system' && post.body === body && post.payload === payload,
+    }).length > 0) return;
+    const mailbox = 'run:' + runId;
+    this.store.insertMessage({
+      runId, from: 'system', to: mailbox, type: 'status', kind: 'report',
+      subject: REMOTE_DISPATCH_ISSUE_LABELS[kind] + ' · ' + deviceName + ' · ' + agentId,
+      body, payload,
+    });
+    this.store.flushRemoteDispatch();
+    this.notify(mailbox, 'status');
+    this.emit('dispatch:remote-issue', runId);
+  }
+
+  private postDispatchIssue(proxy: OrchestrationDispatchRecord, kind: RemoteDispatchIssueKind, error: unknown): void {
+    this.postIssue(proxy.runId, proxy.targetDeviceId ?? '', proxy.cliId ?? '', kind, error,
+      { dispatchId: proxy.id, taskId: proxy.taskId });
+  }
+
+  private fail(proxy: OrchestrationDispatchRecord, code: string, error: unknown, kind?: 'dispatch' | 'execution'): void {
+    const current = this.store.getDispatchContext(proxy.id);
+    if (!current || !ACTIVE_DISPATCH_STATUSES.has(current.status)) return;
+    this.store.updateRemoteDispatch(proxy.id, { remoteState: 'stopped' });
+    const summary = this.issueMessage(error, kind ?? 'execution');
+    this.store.failDispatch(proxy.id, code, { summary, forceFailTask: true });
+    if (kind) this.postDispatchIssue(proxy, kind, summary);
+    else this.emit('dispatch:remote-stopped', proxy.runId);
   }
 
   private apply(proxy: OrchestrationDispatchRecord, row: HubEntity, online: boolean): void {
@@ -692,7 +769,11 @@ export class RemoteDispatchService {
       row.status === 'snapshot-ready' ? latest?.snapshotOid === proxy.remoteSnapshotOid && proxy.ownsWorktree
         ? 'delivered' : 'awaiting_pull' :
       offered ? 'offered' : 'running';
-    const deliveryError = (row.deliveryError as { message?: string } | undefined)?.message;
+    const lastOutput = row.status === 'reconcile' && Array.isArray(row.output) ? row.output.at(-1) : undefined;
+    const reconcileError = typeof lastOutput === 'string' ? this.issueMessage(lastOutput, 'reconcile') : undefined;
+    const deliveryMessage = (row.deliveryError as { message?: unknown } | undefined)?.message;
+    const deliveryError = !terminal && row.status !== 'released' && typeof deliveryMessage === 'string'
+      ? this.issueMessage(deliveryMessage, 'push') : undefined;
     const changed = this.store.updateRemoteDispatch(proxy.id, {
       hubTaskId: row.id, attemptId: row.attemptId, remoteState, remoteSyncStale: !online,
       remoteRevision: row.revision,
@@ -702,20 +783,26 @@ export class RemoteDispatchService {
         typeof row.dispatchInputPrompt === 'string' ? row.dispatchInputPrompt : undefined,
       ...(ACTIVE_DISPATCH_STATUSES.has(proxy.status) ? { status: offered ? 'pending' as const : 'dispatched' as const } : {}),
       remoteDeliveryError: deliveryError,
+      remoteReconcileError: reconcileError,
       ...(remoteState !== 'awaiting_pull' ? { remoteResultError: undefined, remotePullFailure: undefined } : {}),
       ...(Array.isArray(row.residualBranches) ? { remoteResidualBranches: row.residualBranches as string[] } : {}),
       ...(typeof row.remoteDispatchId === 'string' ? { remoteDispatchId: row.remoteDispatchId } : {}),
     });
     this.applyMessages(proxy, row);
-    if (terminal) {
+    if (row.status === 'failed' || row.status === 'rejected') {
       const failure = row.dispatchFailure as { code: string; message: string } | undefined;
-      this.fail(proxy, failure?.code ?? 'worker_stopped',
-        failure?.message ?? (row.stopReason === 'authorization-revoked' ? '授权已撤销' : '远端任务已停止。'));
+      this.fail(proxy, failure?.code ?? 'remote_worker_failed', failure?.message, 'execution');
+    } else if (terminal) {
+      this.fail(proxy, 'worker_stopped', row.stopReason === 'authorization-revoked' ? '授权已撤销' : '远端任务已停止。');
     } else if (row.status === 'released') {
       if (ACTIVE_DISPATCH_STATUSES.has(proxy.status)) this.store.failDispatch(proxy.id, 'worker_released', { forceFailTask: true });
       this.store.markDispatchReleased(proxy.id);
       this.store.flushRemoteDispatch();
       this.emit('dispatch:remote-released', proxy.runId);
+    } else if (deliveryError && deliveryError !== proxy.remoteDeliveryError) {
+      this.postDispatchIssue(proxy, 'push', deliveryError);
+    } else if (reconcileError && reconcileError !== proxy.remoteReconcileError) {
+      this.postDispatchIssue(proxy, 'reconcile', reconcileError);
     } else if (changed) this.emit('dispatch:remote-sync', proxy.runId);
     if (remoteState !== 'awaiting_pull' || !latest || this.pulls.has(proxy.id) || !this.currentResult(proxy, row, latest)) return;
     const failure = proxy.remotePullFailure;
@@ -733,7 +820,7 @@ export class RemoteDispatchService {
       await this.pull(proxy, row, latest);
     } catch (error) {
       if (!this.currentResult(proxy, row, latest)) return;
-      const message = error instanceof Error ? error.message : '远端成果无法核对。';
+      const message = this.issueMessage(error, 'pull');
       const retryable = error instanceof RemoteResultFetchError;
       const delay = retryable ? PULL_RETRY_DELAYS_MS[priorFailures] : undefined;
       this.store.updateRemoteDispatch(proxy.id, {
@@ -743,7 +830,9 @@ export class RemoteDispatchService {
           nextAt: delay === undefined ? undefined : Date.now() + delay,
         },
       });
-      this.emit('dispatch:remote-pull-error', proxy.runId);
+      const firstOrChanged = proxy.remoteResultError !== message;
+      if (firstOrChanged) this.postDispatchIssue(proxy, 'pull', message);
+      else this.emit('dispatch:remote-pull-error', proxy.runId);
       return message;
     } finally {
       this.pulls.delete(proxy.id);

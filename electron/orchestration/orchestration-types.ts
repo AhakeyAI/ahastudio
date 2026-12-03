@@ -773,6 +773,7 @@ export interface OrchestrationPersistenceHealth {
 }
 
 export interface OrchestrationSnapshot {
+  remoteDispatchIssues?: import('./remote-dispatch-issues.js').RemoteDispatchIssue[];
   cleanupAttention?: Array<Pick<import('./cleanup-outbox.js').OrchestrationCleanupOutboxEntry,
     'id' | 'kind' | 'runId' | 'dispatchId' | 'worktreePath' | 'attempts' | 'lastError' | 'updatedAt' | 'nextAttemptAt'> & {
       status: 'needs_attention' | 'pending'; branch: string | null;

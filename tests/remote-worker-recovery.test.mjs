@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
+import { remoteErrorMessage } from '../dist-electron/format-error.js';
 import { TerminalClient } from '../dist-electron/terminal-daemon/client.js';
 import { createDispatchRepositories, git } from './fixtures/collaboration-git.mjs';
 import { cleanupTerminalFixture, fixtureAvailable, startDevice, startHub, until } from './fixtures/collaboration-harness.mjs';
@@ -14,6 +15,15 @@ const taskFor = async (device, id, status) => until(async () =>
 const text = path => readFile(path, 'utf8').catch(error => {
   if (error.code === 'ENOENT') return '';
   throw error;
+});
+
+test('remote diagnostics preserve the useful error, redact credentials and bound the message', () => {
+  const error = new Error('ConPTY launch failed: https://fixture:private@github.com/repo token=private ' +
+    'ghp_fixturetoken aha_dispatch_fixture ' + '🙂'.repeat(1100));
+  const result = remoteErrorMessage(error, 'fallback', text => text.replaceAll('aha_dispatch_fixture', '<redacted>'));
+  assert.match(result, /^ConPTY launch failed: https:\/\/<redacted>@github\.com\/repo token=<redacted>/);
+  assert.doesNotMatch(result, /private|ghp_fixturetoken|aha_dispatch_fixture|Error:/);
+  assert.equal(Array.from(result).length, 1000);
 });
 
 test('an unobserved turn reconciles, resumes and settles once on its original Worker', {
@@ -32,7 +42,7 @@ test('an unobserved turn reconciles, resumes and settles once on its original Wo
   devices.push(a, b);
   await Promise.all([a.call('connect', hub.account, hub.token), b.call('connect', hub.account, hub.token)]);
   const [, bStatus] = await Promise.all([connected(a), connected(b)]);
-  await a.call('startOrchestration', aRepo);
+  await a.call('startOrchestration', aRepo, null, { confirmMode: 'always-ui' });
   await b.call('startOrchestration', bRepo, null, { suppressTurnStart: true });
   await b.call('enableRemoteWorkers', proofDir);
   await b.call('configuration.configureDevice', true, 1);
@@ -131,7 +141,7 @@ test('B launch recovery uses the original Worker and never resends uncertain del
   b = await startDevice(t, bPath, environment);
   await Promise.all([a.call('connect', hub.account, hub.token), b.call('connect', hub.account, hub.token)]);
   const [, bStatus] = await Promise.all([connected(a), connected(b)]);
-  await a.call('startOrchestration', aRepo);
+  await a.call('startOrchestration', aRepo, null, { confirmMode: 'always-ui' });
   await b.call('configuration.configureDevice', true, 8);
   const baseCommit = git(aRepo, 'rev-parse', 'HEAD');
   const project = (await a.call('send', 'project.create', { config: {
@@ -490,7 +500,7 @@ test('generation-advanced possible and persisted reconcile Workers recover and d
   devices.push(a, b);
   await Promise.all([a.call('connect', hub.account, hub.token), b.call('connect', hub.account, hub.token)]);
   const [, bStatus] = await Promise.all([connected(a), connected(b)]);
-  await a.call('startOrchestration', aRepo);
+  await a.call('startOrchestration', aRepo, null, { confirmMode: 'always-ui' });
   await b.call('startOrchestration', bRepo, null, { suppressTurnStart: true });
   await b.call('enableRemoteWorkers', proofDir);
   await b.call('configuration.configureDevice', true, 4);

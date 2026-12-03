@@ -399,8 +399,17 @@ export class OrchestrationDelegationService {
       : (input.worktree ?? this.host.getDefaultWorktreeDep?.() ?? true);
     const requestedAgent = input.agent?.trim() || 'auto';
     const explicitRemote = parseRemoteAgent(requestedAgent);
-    const launchRemote = async (remote: RemoteAgentSelection, approvedRef?: string,
-      selected?: RemoteAgentCandidate, reason?: string, plannedRunId?: string): Promise<OrchestrationDelegateTaskResult> => {
+    const launchRemote = async (remote: RemoteAgentSelection, options: {
+      approvedRef?: string;
+      projectId?: string;
+      reason?: string;
+      runId?: string;
+      model?: string;
+      effort?: string;
+      requireUi?: boolean;
+      confirmedProposalId?: string;
+    }): Promise<OrchestrationDelegateTaskResult> => {
+      const { approvedRef } = options;
       if (isAdversarialReview || effectiveTaskKind === 'review' || input.terminal) {
         throw new OrchestrationError('operation_rejected', '评审在本机执行，远端派发使用独立 Worker。');
       }
@@ -409,7 +418,7 @@ export class OrchestrationDelegationService {
         throw new OrchestrationError('operation_rejected', '远端派发需要当前提案的用户批准。');
       }
       const task = prior && this.host.store.requireTask(prior.taskId);
-      const runId = task ? task.runId : this.host.resolveRunIdForCaller(plannedRunId ?? input.runId, from);
+      const runId = task ? task.runId : this.host.resolveRunIdForCaller(options.runId ?? input.runId, from);
       if (task && (task.spec !== taskText || task.taskTitle !== taskTitle ||
           JSON.stringify(task.taskContext ?? null) !== JSON.stringify(normalizedTaskContext))) {
         throw new OrchestrationError('operation_rejected', '任务内容已变更，请重新确认远端派发。');
@@ -423,8 +432,9 @@ export class OrchestrationDelegationService {
           }).task,
         }),
         selection: remote, from, cwd: this.host.remoteDispatchCwd(from, task || undefined, input.callerCwd),
-        role, model: input.model, effort: input.effort, proposalId: approvedRef,
-        projectId: input.projectId ?? selected?.projectId, taskVersion: input.taskVersion, selectionReason: reason,
+        role, model: options.model, effort: options.effort, proposalId: approvedRef,
+        projectId: input.projectId ?? options.projectId, taskVersion: input.taskVersion, selectionReason: options.reason,
+        requireUi: options.requireUi, confirmedProposalId: options.confirmedProposalId,
       });
       if ('status' in result) return result;
       return {
@@ -433,7 +443,12 @@ export class OrchestrationDelegationService {
         ptyId: null, worktreePath: null, branch: null,
       };
     };
-    if (explicitRemote) return launchRemote(explicitRemote, input.proposalId);
+    if (explicitRemote && input.proposalId && this.host.store.getRemoteDispatchApproval(input.proposalId)) {
+      return launchRemote(explicitRemote, { approvedRef: input.proposalId, model: input.model, effort: input.effort });
+    }
+    if (explicitRemote && (isAdversarialReview || effectiveTaskKind === 'review' || input.terminal)) {
+      throw new OrchestrationError('operation_rejected', '评审在本机执行，远端派发使用独立 Worker。');
+    }
 
     const explicitRunId = input.runId?.trim();
     const inferredRunId =
@@ -476,7 +491,13 @@ export class OrchestrationDelegationService {
     let selectedRemote: RemoteAgentCandidate | undefined;
     const select = unified ? selectAgentForTask : this.host.selectAgentForTaskDep;
 
-    if (select && (unified || roster.length > 0)) {
+    if (explicitRemote) {
+      resolvedAgent = explicitRemote.agentId;
+      selectionReason = '指定远端 Agent';
+      selectedRemote = (await this.host.listRemoteAgents(from, input.callerCwd)).find(
+        candidate => candidate.deviceId === explicitRemote.deviceId && candidate.agentId === explicitRemote.agentId,
+      );
+    } else if (select && (unified || roster.length > 0)) {
       let selection: OrchestrationAgentSelectionResult;
       try {
         selection = select({
@@ -527,8 +548,9 @@ export class OrchestrationDelegationService {
       resolvedEffort = undefined;
     }
 
-    const executionLabel = unified
-      ? (selectedRemote?.deviceName ?? '本机') + ' · ' +
+    const remote = explicitRemote ?? selectedRemote;
+    const executionLabel = unified || remote
+      ? (selectedRemote?.deviceName ?? (remote ? remote.deviceId : '本机')) + ' · ' +
         (selectedRemote?.agentId ?? localRoster.find(entry => entry.cliId === resolvedAgent)?.label ?? resolvedAgent)
       : undefined;
     const planSummary =
@@ -554,13 +576,13 @@ export class OrchestrationDelegationService {
       requestedAgent,
       resolvedAgent,
       taskKind: effectiveTaskKind ?? null,
-      worktree: selectedRemote ? true : worktree,
+      worktree: remote ? true : worktree,
       model: resolvedModel ?? null,
       effort: resolvedEffort ?? null,
       terminal: input.terminal?.trim() || null,
       ...(executionLabel ? { executionLabel, selectionReason } : {}),
-      ...(selectedRemote ? { targetDeviceId: selectedRemote.deviceId, projectId: selectedRemote.projectId,
-        agentId: selectedRemote.agentId } : {}),
+      ...(remote ? { targetDeviceId: remote.deviceId, projectId: input.projectId ?? selectedRemote?.projectId,
+        agentId: remote.agentId, taskVersion: input.taskVersion ?? 1 } : {}),
       ...(workerPolicy !== undefined ? { policy: workerPolicy } : {}),
       ...(workerNetwork !== undefined ? { network: workerNetwork } : {}),
       ...(allowSubWorkers ? { allowSubWorkers: true } : {}),
@@ -587,6 +609,7 @@ export class OrchestrationDelegationService {
       autoReviewBypass;
 
     let grantRunAutoReview = Boolean(input.userInitiated === true && requestedAuthorizeReviews === true);
+    let confirmedProposalId: string | undefined;
 
     if (!bypassGate) {
       if (confirmMode === 'chat-and-guard') {
@@ -606,11 +629,12 @@ export class OrchestrationDelegationService {
           };
         }
         normalizedTaskContext = guard.taskContext;
+        confirmedProposalId = guard.proposal.id;
         dispatchRunId = guard.proposal.runId ?? undefined;
         if (isReviewDispatch || guard.proposal.authorizeReviews === true) {
           grantRunAutoReview = true;
         }
-      } else if (confirmMode === 'always-ui' && !selectedRemote) {
+      } else if (confirmMode === 'always-ui' && !remote) {
         const held = await this.host.proposals.createHeldProposal(proposalInput, signal);
         if (held.decision !== 'approved') {
           return {
@@ -671,6 +695,16 @@ export class OrchestrationDelegationService {
       }
     }
 
+    if (remote) {
+      if (proposalInput.deps.length || proposalInput.codeDeps.length) {
+        throw new OrchestrationError('operation_rejected', '远端派发暂不支持依赖队列，请在依赖完成后再派发。');
+      }
+      return launchRemote(remote, {
+        projectId: selectedRemote?.projectId, reason: selectionReason, runId: dispatchRunId ?? inferredRunId ?? undefined,
+        model: resolvedModel, effort: resolvedEffort, requireUi: !bypassGate && confirmMode === 'always-ui', confirmedProposalId,
+      });
+    }
+
     if (proposalInput.deps.length || proposalInput.codeDeps.length) {
       const run = this.host.store.requireRun(dispatchRunId ?? inferredRunId ?? '');
       if (isReviewDispatch) throw new OrchestrationError('invalid_argument', 'Review dispatches already target an immutable snapshot.');
@@ -692,10 +726,6 @@ export class OrchestrationDelegationService {
       });
       this.host.emitChanged('task:queued', run.id);
       return { status: 'queued', task, message: '依赖和派发条件满足后启动。' };
-    }
-
-    if (selectedRemote) {
-      return launchRemote(selectedRemote, undefined, selectedRemote, selectionReason, dispatchRunId ?? inferredRunId ?? undefined);
     }
 
     const candidates = input.terminal?.trim()
