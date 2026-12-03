@@ -42,7 +42,7 @@
 ### 1.1 已完成与在途
 
 - **已合入**：v7 的 Stage 0 / 1A / 1B / 2A / 2B / 3A / 3B-1 / 3B-2a / 3B-2b / 3C-a / 3C-b / 4B / 4C，以及 #32（清理人工处置）、#33（audit-p1）。
-- **v8 已合入（截至 2026-11-30）**：
+- **v8 已合入（截至 2026-12-02）**：
   - #35 audit-p2（阶段 0）：幂等扩展到 `delegate-task` / `role-message` / `role-manage`，架构边界检查，休眠/常驻徽标。
   - #39 5A：快照迁移、只读降级、代际备份、持久化健康状态。
   - #40 5B：崩溃点故障注入测试台。
@@ -50,6 +50,8 @@
   - #42 U0：停摆唤醒退避与"用户在场"抑制；评审分级收窄（测试/文档免审、整词匹配、L2 默认一个评审、`.txt` 不再免审）。
   - #45 U1a：评审策略（`协调者决定` 跳审需理由并留审计）、集成分支 `aha/run/<runId>` 免审批合入（进 `main` 保留人工确认）、Agent 能力卡、协调者分诊与 4 段缝隙验收简报。
   - #46 U1b：`manage_worker(action="handoff")` 支持 `model` / `effort`（同 CLI 原地升级）、`stopIfActive`（结果未知时拒绝，停机前校验模型/强度）与 ≤5 行踩坑笔记 `notes`；协调者唤醒消息附 Run 态势摘要（新事件 `#seq`、各 Worker 状态、L0/L1/L2、评审轮次、按波次返工轮数、不确定点、当前策略下可接受的下一步）；`report_done` 增加可选 `uncertainties[]`（脱敏，仅特权读与接力运行时简报可见，严格隔离兄弟 Worker 与评审者）；Worker preamble 注入兄弟领地地图与质疑权 / 3 行计划 / 卡壳自报规则。
+  - #47 `feat/live-steer`：Codex / Claude Code / Pi 会话层支持进行中 turn 的实时 `steer` 注入（为第二层 `message_worker` 可选 `steer` 铺好底层能力）。
+  - #48 U1c：协调者 Step 0 分诊阶梯、三否决门与多 Agent 平行拓扑策略；`selectAgentForTask` 补齐只读沙箱加权与限额规避；只读启动保障与跨兄弟作用域加固。
 - **试跑中**：用编排系统自身完成轻量版 5D（W1 日志模块、W2 替换 `console.*`、W3 诊断包导出），同时记录使用摩擦。
 
 ### 1.2 关键文件体量（`9e11b71`）
@@ -89,7 +91,7 @@
 
 ## 2. 红线
 
-v7 §2 的 10 条全部沿用，零退化。v8 新增 4 条：
+v7 §2 的 10 条全部沿用，零退化。v8 新增 5 条：
 
 11. **状态不静默丢失**：读到无法识别的版本或损坏的状态文件时，原文件原样保留，编排进入只读降级并告知用户，绝不用空状态覆盖。
 12. **验证结果绑定快照**：一条验证记录只对它的 `snapshotOid` 和当时的验证配置有效，任一变化即失效。合入与终验只认宿主执行的记录，不认 Worker 自述。
@@ -191,12 +193,13 @@ Paseo 是同生态位的开源 ADE（桌面 / 移动 / Web / CLI，多 Provider�
 
 | 维度 | Paseo | Aha | 取舍 |
 | --- | --- | --- | --- |
-| 消息 | SQLite 按收件人有序队列；`queue / steer / interrupt` 三档；fingerprint 幂等；pending receipt 抛 `agent_request_outcome_unknown` 不重发 | JSON 快照 mailbox + cursor + waiter；`not_accepted` / `unknown_acceptance` | 两边独立得出"结果未知不重跑"；学 **`steer` 注入**（第二层） |
-| 完成判定 | 无显式协议：turn 结束 + pending work 分析 + follow 窗口 + `awaitsDelegates` 等待链 | 只认 `report_done` | 保留 `report_done`；学**等待传递性**用于停摆判定（第二层） |
-| 权限 | 子 Agent 的权限请求通知父 Agent，可 `respond_to_permission` 代答；插件也可代答 | 全部上人 | 学**白名单代答**（U5，守红线 13） |
-| 策略文本 | 机制手册与模式 playbook 分层；sha256 漂移检测，用户改过的不覆盖 | 一份大 skill + prompt + preamble 三处重复 | 学**分层与漂移检测**（U1d）；**不学**"硬规则只写在 prompt 里" |
+| 消息 | SQLite 按收件人有序队列；`queue / steer / interrupt` 三档；2s 静默聚合窗（`collecting`）+ `Stop` 暂留（`held`）；回执自带状态感知行动指引（`guidance.ts`）；fingerprint 幂等；pending receipt 抛 `agent_request_outcome_unknown` 不重发 | JSON 快照 mailbox + cursor + waiter；`not_accepted` / `unknown_acceptance` | 两边独立得出"结果未知不重跑"；学 **`steer` 注入**、**唤醒聚合窗 / `Stop` 暂留**与**回执状态指引**（第二层） |
+| 完成判定 | 无显式协议：turn 结束 + pending work 分析 + follow 窗口 + `awaitsDelegates` 等待链 + `report-tracker`（已汇报且无新工具时抑制重复唤醒） | 只认 `report_done` | 保留 `report_done`；学**等待传递性**与**冗余唤醒抑制**（第二层） |
+| 权限 | 子 Agent 的权限请求通知父 Agent，可 `respond_to_permission` 代答（无服务端白名单）；插件也可经异步事件代答；Hub 无人值守任务（`owner.kind === "daemon"`）直接自动拒绝并附改写指引（`unattended-permission-policy.ts`）；内置工具由 `tool-metadata.ts` 声明 `{ group, scope, permission }` 统一裁剪 | 全部上人；工具暴露边界分散 | 学**白名单代答 + 无人值守自动拒绝附指引 + 声明式工具权限表**（U5，守红线 13） |
+| 策略文本 | 机制手册与模式 playbook（`committee / handoff / advisor`）分层；sha256 漂移检测，但更新现有文件时直接覆盖，仅删旧文件/退役旧目录时按 `.paseo-managed-files.json` 保留用户修改 | 一份大 skill + prompt + preamble 三处重复 | 学**分层、manifest hash 追踪与 `advisor` 轻量单顾问模式**，并补齐“更新前比对上次写入 hash、用户改过的不覆盖”（U1d）；**不学**"硬规则只写在 prompt 里" |
+| 接力与工作区环境 | `activity-curator` 从 timeline 自动策展接力上下文；用户级 `Agent Profiles`（带 `notes`）；`worktree-include` 安全拷贝被忽略文件（`COPYFILE_FICLONE` + 防 symlink 逃逸）+ 服务端口隔离 | 接力靠前任报告 + 手写 5 行笔记；能力卡按 CLI 粒度；无忽略文件拷贝与端口分配 | 学 **timeline 自动策展**（U6）、**应用侧受控忽略文件安全拷贝**（6B/6A，守红线 13）、**角色档位预设**（U4）与**端口隔离**（6A 按需） |
 | 迁移 | SQLite append-only migrations + `min_reader_version` | 迁移框架就绪，尚无 step；新版本只读降级 | 学 **`min_reader_version`**：附加式变更不触发只读降级（5A 首次升版时） |
-| 评审 / 验证 / 合入 | 未发现 | 快照评审、防火墙、L0–L2、集成分支、CAS 清理 | Aha 独有 |
+| 评审 / 验证 / 合入 | 未发现自动化评审、验证门或合入门禁（有基于仓库内 `paseo.json` 的 worktree setup 和人工 diff 评论 UI） | 快照评审、防火墙、L0–L2、集成分支、CAS 清理 | Aha 独有；setup/验证配置坚持放应用侧（守红线 13），不信仓库内文件 |
 | 跨主机 / 移动端 | 一等能力（`serverId` 路由、E2EE relay、iOS / Android） | 无 | **不做**，把单机自治做透是差异化 |
 | 存储 | 生产使用 `node:sqlite` | JSON 快照 | 结论不变；"实验 API"这条理由在变弱，Stage 8 重评时参考 |
 
@@ -245,7 +248,7 @@ flowchart LR
 
 2026-12-02 起主线锁定近期步骤：**U1a（#45）→ U1b（#46）→ U1c（分诊阶梯与选人信号）→ U2 + 7C（合入引导与冲突自愈闭环）**。所有虚线节点（Swarm 模式完备化、第二层宿主机械智能、第三层 Repo Playbook 与决策卡 UI、Stage 6 最小版、7A / 7D / 7F、6A / 6D、U3）均为**试跑后候选方向**，不提前写死先后顺序，等 MU 真实试跑后按摩擦记录排序。
 
-> **2026-12-02 修订二**：MU 改为 **U1c → U1d + 6B/6C 最小版 → U2 + 7C**；Swarm 移到 Stage 8 按需项。
+> **2026-12-02 修订二 / 三**：MU 改为 **U1c（#48）→ U1d + 6B/6C 最小版 → U5 + U6 → U2 + 7C**；Swarm 移到 Stage 8 按需项。
 
 ---
 
@@ -387,7 +390,7 @@ flowchart LR
 **原则**
 - 把"每个动作都问人"改成"授权一次，范围内自主，超出才问"。
 - 协调者的每个自主决定都留一条带理由的审计记录，在看板上可见。
-- 红线 1–14 不动。评审一旦发起，红线 6 的防火墙一条都不放松；放开的只是"要不要评审"。
+- 红线 1–15 不动。评审一旦发起，红线 6 的防火墙一条都不放松；放开的只是"要不要评审"（且受红线 15 约束）。
 - 新增策略一律默认保持现行为，用户主动选择才生效，换机器或新用户不会悄悄变成不审。
 
 ### PR U0：唤醒退避与评审分级（D6 / D7，#42 已合入）
@@ -464,9 +467,9 @@ flowchart LR
 **问题**：同一套策略散在 `coordinator-prompt.ts`、`worker-dispatch-preamble.ts` 与 `orchestration-skill-sync.ts` 内置 `SKILL.md` 三处。D9（skill 写明先评审，协调者却引导用户去面板合入）就是三处文本不一致的结果。协调者自主权越大，策略文本越是决策质量的本体。
 
 **改动范围**
-1. 内置 skill 分层：`SKILL.md` 瘦身为机制索引 + 红线摘要 + playbook 索引；`references/*.md` 仍是机制手册；新增 `playbooks/`：`triage-ladder.md`（分诊阶梯与三否决门）、`dual-blind.md`（异构双盲诊断）、`review-verify.md`（评审与验证纪律）、`handoff-briefing.md`（交接模板，扩展 U1b 的 5 行笔记）、`rework-escalation.md`（返工轮数与升级给人）。
+1. 内置 skill 分层：`SKILL.md` 瘦身为机制索引 + 红线摘要 + playbook 索引；`references/*.md` 仍是机制手册；新增 `playbooks/`：`triage-ladder.md`（分诊阶梯与三否决门）、`advisor.md`（单异构只读顾问给第二意见与转发 skill，介于 S0 与双盲之间、省一半成本，借鉴 Paseo `paseo-advisor`）、`dual-blind.md`（异构双盲诊断）、`review-verify.md`（评审与验证纪律）、`handoff-briefing.md`（交接模板，扩展 U1b 的 5 行笔记）、`rework-escalation.md`（返工轮数与升级给人）。
 2. `coordinator-prompt.ts` 与 Worker preamble 只保留红线和指向 playbook 的一句话指针，删除重复正文；总 token 不增。
-3. 同步加漂移检测：按文件 sha256 记录上次写入的内容，用户改过的文件不覆盖，只提示有新版本（参考 Paseo `orchestration-skills/internal/operations.ts`）。
+3. 同步加漂移检测：用 manifest 记录每个受管文件上次写入的 sha256，更新前比对磁盘当前 hash，用户改过的文件不覆盖、只提示有新版本（借鉴 Paseo `orchestration-skills/internal/operations.ts` + `sync.ts` 的 manifest hash 思路，并补齐其 `syncDirectoryFiles` 更新现有文件时仍会覆盖的缺口）。
 4. **边界**：违反后会出事故的规则（结算、投递、防火墙、合入门禁、快照绑定）留在服务端代码；playbook 只承载"怎么做更好"，不承载"必须做"。
 
 **验收**：三处不再出现同一策略的重复正文；用户改过的 playbook 在应用升级后保持不变；U1c 的 5 类典型任务试跑中，协调者引用的策略与 playbook 一致。
@@ -474,15 +477,16 @@ flowchart LR
 ### PR U5：白名单权限代答与无人值守权限策略（2026-12-02 修订三提进 MU，排在验证门之后）
 
 1. **白名单代答**（借鉴 Paseo 父 Agent 的 `respond_to_permission`）：Worker 的权限请求先到协调者，属于服务端白名单的低风险类别（例如 worktree 内只读命令、已授权的验证命令）由协调者代答并留审计。
-2. **无人值守权限策略**（借鉴 Paseo `unattended-permission-policy.ts`）：新增设置"无人值守"；开启后，白名单外的请求不再挂起等人，而是**自动拒绝并附指引**（说明被拒原因与可行替代做法），让 Worker 换路径完成；连续被拒达到阈值时进态势摘要，由协调者决定换 Worker / 换 CLI / 升级给人。
-3. 红线 13 不动：宿主执行的命令仍须经人授权，白名单与无人值守开关只能由用户在应用侧配置。
+2. **无人值守权限策略**（借鉴 Paseo `unattended-permission-policy.ts` 对 Hub 无人值守任务“直接拒绝并附改写指引”的思路，并叠加白名单分层）：新增设置"无人值守"；开启后，白名单外的请求不再挂起等人，而是**自动拒绝并附指引**（说明被拒原因与可行替代做法），让 Worker 换路径完成；连续被拒达到阈值时进态势摘要，由协调者决定换 Worker / 换 CLI / 升级给人。
+3. **声明式工具权限元数据表**（借鉴 Paseo `tool-metadata.ts`）：用统一元数据表声明内置 MCP 工具的 `{ group, scope, permission }`，按调用方角色（协调者 / 可写 Worker / 只读 Worker / 评审者）统一裁剪暴露给模型的工具列表，并为后续角色级外部 MCP 隔离打底。
+4. 红线 13 不动：宿主执行的命令仍须经人授权，白名单与无人值守开关只能由用户在应用侧配置。
 
 **验收**：白名单内请求零人工完成；无人值守下白名单外请求不阻塞 Run，拒绝原因写回 Worker；所有代答与自动拒绝都有审计记录。
 
 ### PR U6：无人值守收尾（2026-12-02 修订三新增）
 
 1. **验证就绪后默认 `协调者决定`**：仓库已配置验证命令时，新 Run 的评审策略默认 `协调者决定`（受红线 15 约束）；未配置时保持 `强制评审`。
-2. **评审轮次耗尽先自动接力**：2 轮评审仍未通过时，不直接升级给人，先由协调者用 `manage_worker(action="handoff")` 换更强模型或异构 CLI 再做一轮（含返工与评审），仍不通过再升级给人。接力只发生一次，计入返工轮数与 7F 软预算。
+2. **评审轮次耗尽先自动接力**：2 轮评审仍未通过时，不直接升级给人，先由协调者用 `manage_worker(action="handoff")` 换更强模型或异构 CLI 再做一轮（含返工与评审），仍不通过再升级给人。接力只发生一次，计入返工轮数与 7F 软预算。同时增强接力上下文：宿主从 `WorkerTimeline` 自动策展最近改动文件、失败命令与报错尾部（过滤冗长外部工具入参、按字符预算倒序保留，借鉴 Paseo `handoff-context.ts` + `activity-curator.ts`），不完全依赖前任 `report_done` 或手工笔记。
 3. **结果未知由协调者裁定**（红线 14 修订）：`needs_reconciliation` 的 dispatch 进态势摘要，协调者调用只读检查（Worker 时间线、diff、工作区状态）后选择续做 / 重开 / 放弃，决定与证据摘要记为观测事实；宿主不自动重发。
 4. **opt-in 全自动发布到 `main`**（决策 11 修订）：新增设置"全自动发布"，默认关闭。开启后，`aha/run/<runId>` 的 Run 级宿主验证通过，且 Run 评审通过（或按策略有理由跳过）时，协调者可直接 `finalize_run_integration`，免人工确认。只合入本地目标分支、不推远端，可 `git revert` 回滚；发布后发一条带 4 段验收简报的回顾帖。
 5. **可选（试跑后）**：借鉴 Paseo 的 heartbeat（长任务定时唤醒协调者继续推进）与 PR/CI 订阅（CI 失败、新评论自动喂回协调者返工）。
@@ -517,7 +521,7 @@ flowchart LR
 
 ### PR U4：项目协作记忆（Repo Playbook）与角色简介（跨 Run 复利，候选）
 
-触发条件：试跑中反复出现"每次都要给新 Worker 重新解释项目/环境坑/个人偏好"。把原“角色简介”升级为更通用的仓库级协作档案（项目构建与测试坑、高冲突目录、各 CLI 在本仓库的实测强项、个人偏好与角色简介）：每次 Run 结束后从本次返工与排查自动提炼 1–2 条极短教训，经用户一键确认后沉淀，新 Run 自动注入。做法与下方第 3 层保持一致（纯文本/结构化档案，不持久化长会话）。
+触发条件：试跑中反复出现"每次都要给新 Worker 重新解释项目/环境坑/个人偏好"。把原“角色简介”升级为更通用的仓库级协作档案（项目构建与测试坑、高冲突目录、各 CLI 在本仓库的实测强项、个人偏好与角色简介）：每次 Run 结束后从本次返工与排查自动提炼 1–2 条极短教训，经用户一键确认后沉淀，新 Run 自动注入。同步支持用户级**角色档位预设（Agent Profile）**（在 CLI 能力卡之上配置 `名称 + CLI + 模型 + 强度 + 适用场景 notes`，供协调者按场景选档位，借鉴 Paseo `list_profiles`）。做法与下方第 3 层保持一致（纯文本/结构化档案，不持久化长会话）。
 
 ### 智能增强三层演进清单（2026-12-01 补充）
 
@@ -526,7 +530,7 @@ flowchart LR
 | 层级 | 包含项 | 落点与节奏 |
 | --- | --- | --- |
 | **第一层：顺手带走**（极低成本，无重型状态机） | 异构双盲诊断/方案竞速、“一键进 `main`”4 段缝隙验收简报；Worker 领地地图注入、开干前 30 秒质疑权与 3 行计划、`report_done` 自报 `uncertainties[]`、卡壳自报与 5 行踩坑交接笔记 | 直接并入 **U1a / U1b**（近期锁定） |
-| **第二层：宿主“机械智能”小模块**（百行级确定性感知） | ① **原地打转探测器（Thrashing Detector）**：监测 `WorkerTimeline`，同文件反复改且命令持续失败 ≥ 3 轮即在态势摘要亮黄灯，配合 `handoff` 自动升模型破局；② **领地越界实时预警**：可写 Worker 动到兄弟声明的 `files` 时实时轻量提醒（与 7B 合并）；③ **契约底座并行扇出**：允许新 Worker 直接基于 `aha/run/<runId>` 的类型/接口底座 commit 切 worktree 并行开跑；④ **动态负载均衡提示**：态势摘要标出“空闲常驻 Worker vs 长尾卡顿 Worker”，提示协调者分流收尾；⑤ **等待传递性**（2026-12-02，借鉴 Paseo `awaitsDelegates`）：Worker 在等兄弟 Worker 时不判停摆，停摆判定跟随被等待者；⑥ **`message_worker` 可选 `steer`**（2026-12-02）：协调者纠偏时注入进行中的 turn，不必等 turn 结束 | **试跑后候选**，随 U2 + 7C 之后按真实摩擦逐个插拔 |
+| **第二层：宿主“机械智能”小模块**（百行级确定性感知） | ① **原地打转探测器（Thrashing Detector）**：监测 `WorkerTimeline`，同文件反复改且命令持续失败 ≥ 3 轮即在态势摘要亮黄灯，配合 `handoff` 自动升模型破局；② **领地越界实时预警**：可写 Worker 动到兄弟声明的 `files` 时实时轻量提醒（与 7B 合并）；③ **契约底座并行扇出**：允许新 Worker 直接基于 `aha/run/<runId>` 的类型/接口底座 commit 切 worktree 并行开跑；④ **动态负载均衡提示**：态势摘要标出“空闲常驻 Worker vs 长尾卡顿 Worker”，提示协调者分流收尾；⑤ **等待传递性**（2026-12-02，借鉴 Paseo `awaitsDelegates`）：Worker 在等兄弟 Worker 时不判停摆，停摆判定跟随被等待者；⑥ **`message_worker` 可选 `steer`**（2026-12-02，#47 已铺底层）：协调者纠偏时注入进行中的 turn，不必等 turn 结束；⑦ **唤醒聚合窗、`Stop` 暂留与回执状态指引**（2026-12-03，借鉴 Paseo `delivery.ts` / `guidance.ts` / `report-tracker.ts`）：2s 静默窗合并短时间内连续到达的多个 Worker 结算/验证唤醒，人工 `Stop` 后队列进入 `held` 暂留，`message_worker` / `delegate_task` 回执附带接收方实时状态与下一步指引（防重复催单与盲目轮询），已显式汇报且无新工具活动时抑制冗余唤醒 | **试跑后候选**，随 U2 + 7C 之后按真实摩擦逐个插拔 |
 | **第三层：跨 Run 复利与决策 UI** | ① **项目协作记忆（Repo Playbook）**：Run 结束自动提炼 1–2 条教训，一键确认沉淀（并入 U4 / 7F）；② **面板一键合入决策卡 UI**：将协调者的 4 段缝隙验收简报直接渲染为面板确认卡，点击即触发 `finalize_run_integration` 进 `main`（承接 U2） | **试跑后候选**，配合 U4 / 7F / U2 迭代 |
 
 ### Worker 生命周期策略（2026-11-30 决策）
@@ -588,12 +592,13 @@ flowchart LR
 
 **配置内容**
 - `setup[]`：工作区准备命令，例如本仓库是 `npm ci` 加 `node node_modules/electron/install.js`。
+- `copyIgnored[]`（按需，借鉴 Paseo `worktree-include/copy.ts`，配置放应用侧以守红线 13）：允许从主仓复制到新建 worktree 的本地未追踪忽略文件（如 `.env.local`），严格校验源与目标均被 gitignore、逐段禁止 symlink 逃逸，优先使用 `COPYFILE_FICLONE`（写时复制）。
 - `verify[]`：验证命令，每条有 `name / command / timeoutMs / required`，例如 `npm run typecheck`、`npm run test:fast`。
 - 策略：`required | advisory | off`，默认 `off`，不影响现有用户。
 - 配置整体算一个 `configHash`，验证记录绑定它。
 
 **工作区准备**
-1. Worker worktree 创建后执行 `setup`。失败则本次启动失败，归类为可重试的 `setup_failed`（见 7D），不投递 prompt。
+1. Worker worktree 创建后执行 `setup`（以及按需的 `copyIgnored` 与并行服务端口防冲突环境变量分配，借鉴 Paseo `worktree-bootstrap.ts`）。失败则本次启动失败，归类为可重试的 `setup_failed`（见 7D），不投递 prompt。
 2. 常驻 Worker 原地切新分支续波次时，仅当 `setup` 声明的缓存键文件（如 `package-lock.json`）变化才重跑。
 3. 验证用的 worktree 同样执行 `setup`。
 4. **评审 worktree 第一版不执行 `setup`**（已决策，§10）：有了宿主验证，评审者不再需要自己跑全量测试，只读代码和宿主给的验证结果；也不动篡改检测（红线 5）。`detectReviewWorktreeMutation` 用 `git status` 判断，被 `.gitignore` 忽略的产物不算变更，但 `setup` 产生未忽略文件时会被判为篡改——若以后评审者确实需要跑定向检查，再单独设计。
@@ -609,7 +614,7 @@ flowchart LR
 - `cleanup-outbox.ts` 增加 `verify_worktree.cleanup`。
 
 **设计要点**
-1. **在哪跑**：专用的 detached worktree，检出到待验证的 `snapshotOid`，复用 `createDetachedReviewWorktree` 的机制，用独立前缀。不在 Worker 的 worktree 里跑：Worker 可能还在写，而且验证要对不可变快照负责。
+1. **在哪跑**：专用的 detached worktree，检出到待验证的 `snapshotOid`，复用 `createDetachedReviewWorktree` 的机制，用独立前缀。不在 Worker 的 worktree 里跑：Worker 可能还在写，而且验证要对不可变快照负责。（最小版在 6A `setup` 尚未落地前，可先支持应用侧配置的少量忽略文件/只读依赖安全复制，复用 `COPYFILE_FICLONE` 与 symlink 防逃逸校验，避免裸 worktree 因缺 `.env` 或依赖直接跑不起来。）
 2. **记录**：`id / runId / dispatchId / scope(worker|run) / snapshotOid / configHash / results[] / status / 起止时间`。`results[]` 每项是 `name / exitCode / durationMs / timedOut / outputTail`（脱敏，限长）。都是可选字段，不升状态版本。
 3. **进程回收**：复用现有 Windows job 对象和 POSIX 进程组，超时后整棵树回收。
 4. **并发**：验证串行排队，默认同时 1 个，避免和 Worker 抢 CPU。
@@ -820,7 +825,7 @@ flowchart LR
 | M2 可追溯 | 轻量 5D（5C 暂缓） | 用户能导出诊断包 |
 | MU 协调者与执行者闭环自主（当前主线） | U0（#42）、U1a（#45）、U1b（#46）、U1c（#48）、U1d、6B + 6C 最小版（提前）、U5（提前）、U6、U2、7C（提前） | 授权一次后，协调者按四级阶梯理性分诊（强耦合不硬拆、常规任务不盲目并行烧 token），协调者与执行者按第一层智能规范闭环协作：自主探路分诊、异构双盲诊断、一键升级模型/换异构 CLI 接力、领地感知与不确定点自报、自动跑完返工和解冲突并免审合入 `aha/run/<runId>`，最后产出 4 段缝隙验收简报由人一键确认进 `main`；每个自主决定有审计记录；自主合入集成分支的每个快照都有宿主验证记录；开启无人值守与全自动发布后，典型 Run 从授权到进 `main` 零人工接触（人只做一次性的验证配置与目标授权） |
 | M3 确定性验证门补全（候选） | 6A、6D 视试跑补（6B + 6C 最小版已提进 MU） | 开启 `required` 后，未通过宿主验证的快照无法合入和收尾 |
-| M4 宿主机械智能、平行拓扑与复利（候选） | 第二层宿主探测器（打转/越界/契约底座/负载均衡）、第三层（Repo Playbook + 决策卡 UI）、7A / 7D / 7F、U5，7B / 7E 按需 | 原地打转自动预警破局、限额不消耗熔断并自动接力、Run 软预算与组织指标回顾自动沉淀为跨 Run 项目协作记忆，并支持中心化 / 受控混合按需切换（Swarm 见 Stage 8） |
+| M4 宿主机械智能、平行拓扑与复利（候选） | 第二层宿主探测器（打转/越界/契约底座/负载均衡）、第三层（Repo Playbook + 决策卡 UI）、7A / 7D / 7F，7B / 7E 按需 | 原地打转自动预警破局、限额不消耗熔断并自动接力、Run 软预算与组织指标回顾自动沉淀为跨 Run 项目协作记忆，并支持中心化 / 受控混合按需切换（Swarm 见 Stage 8） |
 
 2026-12-02 修订三起的顺序：锁定 **MU（U1a #45 → U1b #46 → U1c #48 → U1d + 6B/6C 最小版 → U5 + U6 → U2 + 7C）** 优先，M2 随试跑完成；**M3 与 M4 均作为候选方向**，待 MU 真实试跑后根据摩擦记录决定下一批先做哪项。
 
@@ -833,6 +838,6 @@ flowchart LR
 1. 在 `../ahastation-local-cli.aha-worktrees/<branch>` 独立 worktree 开发，从 `main` 切出。
 2. 补对应的回归测试。
 3. `npm run typecheck` + `npm run test:fast`（5E 合入后改为 `npm run check`）。触及 review / integration / worktree / 生命周期 / Store 持久化边界时加跑 `npm run test:e2e`。
-4. 逐条核对 14 条红线。
+4. 逐条核对 15 条红线。
 5. 从 Orca 移植的逻辑保留署名头并登记到 `THIRD_PARTY_NOTICES.md`。
 6. 新增的持久化记录预留 `hostId`（默认 `'local'`）和 `actor`，路径用仓库相对的 POSIX 形式（v7 §6 的远程控制前瞻约束）。
