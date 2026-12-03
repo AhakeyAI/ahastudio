@@ -366,11 +366,22 @@ app.whenReady().then(async () => {
   );
   const { registerOrchestrationIpc } = await import('./ipc/orchestration.js');
 
+  let installedSkillDirs: { provider: string; skillDir: string }[] = [];
   try {
-    syncBundledOrchestrationSkills();
+    const skillSync = syncBundledOrchestrationSkills();
+    installedSkillDirs = skillSync.installedSkillDirs;
+    if (skillSync.updatesAvailable.length > 0) {
+      console.info('[orchestration] kept edited skill files that have a newer bundled version:', skillSync.updatesAvailable);
+    }
   } catch (error) {
     console.warn('[orchestration] failed to sync bundled orchestration skills:', error);
   }
+  // Points each Coordinator at the playbooks its own CLI loads, falling back to the shared skill root.
+  const playbookDirFor = (provider?: string): string | undefined => {
+    const dir = installedSkillDirs.find((entry) => entry.provider === provider)?.skillDir
+      ?? installedSkillDirs.find((entry) => entry.provider === 'shared')?.skillDir;
+    return dir ? join(dir, 'playbooks') : undefined;
+  };
 
   const resolveFallbackCwd = (): string | undefined =>
     currentCwd ?? shellPtyCtrl.tracker.listTerminals()[0]?.cwd;
@@ -559,7 +570,7 @@ app.whenReady().then(async () => {
     const hookStdout = formatAdditionalContextHookStdout(
       req.provider,
       req.eventName,
-      coordinatorInstructions(mcpCtx),
+      coordinatorInstructions({ ...mcpCtx, playbookDir: playbookDirFor(req.provider) }),
     );
     return hookStdout ? { hookStdout } : null;
   });
@@ -624,9 +635,10 @@ app.whenReady().then(async () => {
   ]);
   const agentSessions = new AgentSessionManager({
     launch: (sessionId, cwd, events, options) => driverRegistry.launch(sessionId, cwd, events, options),
-    coordinatorInstructions: (sessionId, { policy }) =>
+    coordinatorInstructions: (sessionId, { policy, provider }) =>
       coordinatorInstructions({
         ...orchestrationService.getMcpContextForPane(sessionId),
+        playbookDir: playbookDirFor(provider),
         session: { policy },
       }),
     onCoordinatorEnded: (sessionId) => orchestrationService.endSessionCoordinator(sessionId),

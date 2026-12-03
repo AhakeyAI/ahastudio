@@ -93,6 +93,10 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   `board-service.ts`, `review-service.ts`, `integration-service.ts`, `delegation-service.ts` and
   `worker-lifecycle-service.ts` (receipt text: `orchestration-text-views.ts`). Each sub-service reaches
   the service only through its explicit `*Host` interface and imports it as a type only.
+- Coordinator strategy has one source: `orchestration-playbooks.ts` (synced as the skill's `playbooks/*.md`).
+  `coordinator-prompt.ts` and the Worker preamble keep only red lines and playbook pointers; hard rules stay
+  enforced in services. `orchestration-skill-sync.ts` never overwrites a file whose sha256 differs from the one
+  it last wrote (`.aha-skill-digests.json`); it reports `updatesAvailable` instead.
 - `cleanup-outbox.ts` in `electron/orchestration/` persists and retries only Git cleanup intents; `cleanup-git.ts` verifies ownership, worktree identity, liveness fences and branch CAS.
 - `run-overview.ts` derives the Board overview (member lifecycle, delivery threads, visuals, alerts) and
   `board-assets.ts` resolves `Screenshot:` board lines by asset id inside the run's workspaces;

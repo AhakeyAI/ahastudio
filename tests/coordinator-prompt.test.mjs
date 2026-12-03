@@ -4,6 +4,9 @@ import { resolve } from 'node:path';
 import test from 'node:test';
 
 import { coordinatorInstructions } from '../dist-electron/orchestration/coordinator-prompt.js';
+import { ORCHESTRATION_PLAYBOOKS } from '../dist-electron/orchestration/orchestration-playbooks.js';
+import { ORCHESTRATION_SKILL_MARKDOWN, ORCHESTRATION_SKILL_REFERENCES } from '../dist-electron/orchestration/orchestration-skill-sync.js';
+import { buildDispatchPreamble } from '../dist-electron/orchestration/worker-dispatch-preamble.js';
 
 const require = createRequire(import.meta.url);
 const { buildToolsForContext } = require(resolve('electron/orchestration/aha-mcp-server.cjs'));
@@ -16,8 +19,8 @@ const ctx = (extra = {}) => ({
 
 test('the terminal Coordinator triages, preserves board guardrails and checks integration seams', () => {
   const prompt = coordinatorInstructions(ctx());
-  for (const clause of ['Handle clear small tasks', 'independently', 'inspect_run_diff', 'skipped reviews',
-    'board_wait', 'message_worker', 'report_done', '#seq', 'split file ownership', 'human confirmation']) assert.ok(prompt.includes(clause), clause);
+  for (const clause of ['handle clear small tasks yourself', 'inspect_run_diff', 'four-section brief',
+    'board_wait', 'message_worker', 'report_done', '#seq', '3 veto gates', 'human confirmation']) assert.ok(prompt.includes(clause), clause);
   assert.match(
     coordinatorInstructions(ctx({ confirmMode: 'chat-and-guard' })),
     /Confirmation rule \(2-step\): before spawning new workers/,
@@ -26,8 +29,8 @@ test('the terminal Coordinator triages, preserves board guardrails and checks in
 
 test('a session Coordinator is told to use the MCP tools directly and delegate read-only work', () => {
   const text = coordinatorInstructions(ctx({ session: { policy: 'workspace-write' } }));
-  assert.match(text, /Call the Aha MCP tools directly; do not run the `aha` CLI or read the aha-orchestration skill/);
-  assert.match(text, /Handle clear small tasks directly/);
+  assert.match(text, /Call the Aha MCP tools directly; do not run the `aha` CLI \(read playbooks as plain files\)/);
+  assert.match(text, /handle clear small tasks yourself/);
   assert.match(text, /Codex, Claude Code, Antigravity, and Grok Workers run as headless sessions; for read-only work \(searching, counting, reading, reviewing\) pass `taskKind: "research"` \(or `"review"`\) so the Worker uses a read-only sandbox/);
   assert.match(text, /Autonomous integrate_worker targets the isolated Run branch/);
 });
@@ -37,38 +40,49 @@ test('the integration note appears only for a full-auto session Coordinator', ()
   assert.match(text, /confirm the exact snapshot and target/);
 });
 
-test('U1c puts Step 0 triage ladder, three veto gates, parallel topologies, and transparent triage note before delegation tools', () => {
-  const prompt = coordinatorInstructions(ctx({ session: { policy: 'workspace-write' } }));
-  const step0Idx = prompt.indexOf('Step 0 — Triage & Topology');
-  const level0Idx = prompt.indexOf('Level 0 (deterministic tool / direct S0)');
-  const level1Idx = prompt.indexOf('Level 1 (single Worker S1 + vertical upgrade)');
-  const level2Idx = prompt.indexOf('Level 2+ (Multi-Agent — 3 veto gates)');
-  const topologiesIdx = prompt.indexOf('Parallel topologies:');
-  const triageNoteIdx = prompt.indexOf('Triage note:');
-  const delegateToolsIdx = prompt.indexOf('When delegating, prefer AhaStation MCP tools');
-  const agentsIdx = prompt.indexOf('Available Coding Agents:');
+const promptVariants = () => [
+  coordinatorInstructions(ctx()),
+  coordinatorInstructions(ctx({ reviewPolicy: 'coordinator', confirmMode: 'chat-and-guard' })),
+  coordinatorInstructions(ctx({ reviewPolicy: 'coordinator', session: { policy: 'full-auto' } })),
+];
 
-  assert.ok(step0Idx > 0, 'Step 0 must be present');
-  assert.ok(step0Idx < level0Idx && level0Idx < level1Idx && level1Idx < level2Idx, 'ladder must escalate Level 0 -> Level 1 -> Level 2+');
-  assert.ok(level2Idx < topologiesIdx && topologiesIdx < triageNoteIdx, 'topologies and triage note must follow Level 2+');
-  assert.ok(triageNoteIdx < delegateToolsIdx && delegateToolsIdx < agentsIdx, 'Step 0 triage must lead before delegation tool instructions');
+test('U1d keeps Step 0 first and points at every playbook without growing the prompt', () => {
+  const prompt = coordinatorInstructions(ctx({ session: { policy: 'workspace-write' }, playbookDir: 'C:\\Users\\me\\.claude\\skills\\orchestration\\playbooks' }));
+  assert.ok(prompt.includes('playbooks at C:/Users/me/.claude/skills/orchestration/playbooks;'));
+  for (const name of Object.keys(ORCHESTRATION_PLAYBOOKS)) assert.ok(prompt.includes(name), `missing pointer to ${name}`);
+  const step0Idx = prompt.indexOf('Step 0 — Triage before any delegation (triage-ladder.md)');
+  assert.ok(step0Idx > 0 && step0Idx < prompt.indexOf('When delegating, prefer AhaStation MCP tools'));
+  assert.ok(prompt.indexOf('default single-agent') > step0Idx);
+  // Budget from U1c (terminal 3176 / full session 4241 chars); the policy text moved to playbooks.
+  const [terminal, guarded, fullAuto] = promptVariants();
+  assert.ok(terminal.length < 2000, `terminal prompt grew (${terminal.length})`);
+  assert.ok(Math.max(guarded.length, fullAuto.length) < 3000, 'session prompt grew');
+});
 
-  for (const clause of [
-    'default single-agent',
-    'task kind, certainty, coupling/decomposability, and risk tier',
-    'scale vertically',
-    'interface alignment <= 1 round',
-    'codeDeps',
-    'self-contained',
-    'verified locally/independently',
-    'Centralized',
-    'Hybrid',
-    'Swarm',
-    'no extra approval gate',
-  ]) {
-    assert.ok(prompt.includes(clause), `missing U1c triage clause: ${clause}`);
+test('U1d keeps the non-negotiable red lines in the prompt', () => {
+  const [strict, coordinatorGuarded, coordinatorFullAuto] = promptVariants();
+  for (const prompt of [strict, coordinatorGuarded, coordinatorFullAuto]) {
+    for (const clause of ['Workers finish only via `report_done`', 'never pass author/handoff #seq to reviewers', 'human confirmation', 'isolated Run branch']) {
+      assert.ok(prompt.includes(clause), clause);
+    }
   }
-  assert.ok(prompt.length < 4000, `coordinator prompt grew too large (${prompt.length} chars)`);
+  assert.match(strict, /passing independent review \(avoiding all author CLIs\) before integrating L1\/L2/);
+  assert.match(coordinatorGuarded, /skipReviewReason and expectedSnapshotOid/);
+  assert.match(coordinatorFullAuto, /confirm the exact snapshot and target/);
+});
+
+test('U1d playbooks are the only home of their strategy text', () => {
+  const preamble = buildDispatchPreamble({ taskId: 't', dispatchId: 'd', taskSpec: 'x', coordinatorHandle: 'c', workerHandle: 'w', mcpEnabled: true, headless: true, hasParallelWritableSiblings: true });
+  const elsewhere = [...promptVariants(), ORCHESTRATION_SKILL_MARKDOWN, ...Object.values(ORCHESTRATION_SKILL_REFERENCES), preamble].join('\n');
+  const strategy = Object.values(ORCHESTRATION_PLAYBOOKS).join('\n');
+  for (const clause of ['Communication rounds', 'interface alignment', 'Centralized', 'Hybrid', 'Swarm', 'Self-contained', 'Forward skills', 'Keep them blind', 'four short sections', 'Ruled out', 'Ask the Person Only When']) {
+    assert.ok(strategy.includes(clause), `playbooks lost: ${clause}`);
+  }
+  for (const body of Object.values(ORCHESTRATION_PLAYBOOKS)) {
+    for (const line of body.split('\n').map((l) => l.replace(/^[-\d.|\s]+/, '').trim()).filter((l) => l.length >= 60)) {
+      assert.ok(!elsewhere.includes(line.slice(0, 60)), `duplicated outside playbooks: ${line.slice(0, 60)}`);
+    }
+  }
 });
 
 test('U1c delegate_task schema emphasizes disjoint files, upstream codeDeps, and locally executable acceptance checks', () => {
