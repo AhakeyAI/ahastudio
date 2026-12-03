@@ -1311,3 +1311,17 @@ test('capability cards count historical CLI aliases and retain their live limit 
   assert.equal(card.activeWorkers, 1);
   assert.equal(card.limitSignal, 'usageLimited');
 });
+
+test('both integration routes forward a full SHA-256 snapshot OID', async () => {
+  const expectedSnapshotOid = 'abc123de'.repeat(8);
+  for (const [action, method] of [['worker-integrate', 'workerIntegrate'], ['run-finalize', 'runFinalizeIntegration']]) {
+    const service = {
+      isStateReadOnly: () => false,
+      waitForPendingWrites: async () => {},
+      [method]: (input) => input.expectedSnapshotOid,
+    };
+    const response = await dispatchOrchestrationHttpAction(service, action, { mode: 'check', expectedSnapshotOid }, {});
+    assert.equal(response.status, 200);
+    assert.equal(response.body.result, expectedSnapshotOid);
+  }
+});

@@ -374,6 +374,7 @@ app.whenReady().then(async () => {
   try {
     const skillSync = syncBundledOrchestrationSkills();
     installedSkillDirs = skillSync.installedSkillDirs;
+    if (skillSync.failedTargets.length) console.warn('[orchestration] skill sync failed for:', skillSync.failedTargets);
     if (skillSync.updatesAvailable.length > 0) {
       console.info('[orchestration] kept edited skill files that have a newer bundled version:', skillSync.updatesAvailable);
     }
@@ -667,17 +668,12 @@ app.whenReady().then(async () => {
   // A separate app-server without a conversation, so catalogs never touch a session's thread.
   const codexCatalog = new CodexCatalog(() => launchCodexPilot({ cwd: app.getPath('home'), events: noSessionEvents }));
   cachedCodexModels = () => codexCatalog.cachedModelIds();
+  const { inspectCodexRuntime, resolveRuntimeCwd } = await import('./orchestration/codex-runtime-diagnostics.js');
   const agentSessionsIpc = registerAgentSessionsIpc(ipcCtx, agentSessions, {
     catalog: codexCatalog,
     drivers: driverRegistry,
-    runtimeCwd: () => {
-      const state = getDefaultWorkspaceStateStore(() => app.getPath('userData')).read();
-      const windows = Array.isArray(state?.windows) ? state.windows : [];
-      const active = windows.find((value) => value && typeof value === 'object' && value.id === state?.activeWindowId);
-      return typeof active?.cwd === 'string' && existsSync(active.cwd) ? active.cwd : app.getPath('home');
-    },
+    runtimeCwd: () => resolveRuntimeCwd(getDefaultWorkspaceStateStore(() => app.getPath('userData')), app.getPath('home')),
     inspectRuntime: async (cwd, probe) => {
-      const { inspectCodexRuntime } = await import('./orchestration/codex-runtime-diagnostics.js');
       return inspectCodexRuntime(cwd, probe, () => launchCodexPilot({ cwd, events: noSessionEvents, diagnostics: true }));
     },
     revealRuntimeConfig: () => {

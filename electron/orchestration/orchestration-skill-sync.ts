@@ -289,6 +289,7 @@ export interface SyncOrchestrationSkillsResult extends SkillSyncReport {
   targets: SkillProviderTarget[];
   /** Per target, the directory that actually holds AhaStation's skill (the fallback when another owner holds `orchestration`). */
   installedSkillDirs: SkillProviderTarget[];
+  failedTargets: Array<SkillProviderTarget & { error: string }>;
 }
 
 /**
@@ -475,23 +476,28 @@ export function syncBundledOrchestrationSkills(
   const targets = resolveSkillInstallTargets(options);
   const report: SkillSyncReport = { updatedFiles: [], skippedFiles: [], updatesAvailable: [], removedFiles: [] };
   const installedSkillDirs: SkillProviderTarget[] = [];
+  const failedTargets: SyncOrchestrationSkillsResult['failedTargets'] = [];
   const fallbackMarkdown = buildFallbackSkillMarkdown();
 
   for (const target of targets) {
-    const { entrySkipped } = syncSkillDirectory(target.skillDir, ORCHESTRATION_SKILL_MARKDOWN, report);
-    if (!entrySkipped) {
-      installedSkillDirs.push(target);
-      continue;
-    }
-    // When another tool (e.g. Orca) or the user owns `orchestration/SKILL.md`, keep it untouched
-    // and publish `aha-orchestration` alongside it so AhaStation coordinators still discover `aha`.
-    const fallbackDir = join(dirname(target.skillDir), AHA_ORCHESTRATION_FALLBACK_SKILL_NAME);
-    if (!syncSkillDirectory(fallbackDir, fallbackMarkdown, report).entrySkipped) {
-      installedSkillDirs.push({ provider: target.provider, skillDir: fallbackDir });
+    try {
+      const { entrySkipped } = syncSkillDirectory(target.skillDir, ORCHESTRATION_SKILL_MARKDOWN, report);
+      if (!entrySkipped) {
+        installedSkillDirs.push(target);
+        continue;
+      }
+      // When another tool (e.g. Orca) or the user owns `orchestration/SKILL.md`, keep it untouched
+      // and publish `aha-orchestration` alongside it so AhaStation coordinators still discover `aha`.
+      const fallbackDir = join(dirname(target.skillDir), AHA_ORCHESTRATION_FALLBACK_SKILL_NAME);
+      if (!syncSkillDirectory(fallbackDir, fallbackMarkdown, report).entrySkipped) {
+        installedSkillDirs.push({ provider: target.provider, skillDir: fallbackDir });
+      }
+    } catch (error) {
+      failedTargets.push({ ...target, error: error instanceof Error ? error.message : String(error) });
     }
   }
 
-  return { skillName: ORCHESTRATION_SKILL_NAME, targets, installedSkillDirs, ...report };
+  return { skillName: ORCHESTRATION_SKILL_NAME, targets, installedSkillDirs, failedTargets, ...report };
 }
 
 export function listBundledSkills(options: SyncOrchestrationSkillsOptions = {}) {

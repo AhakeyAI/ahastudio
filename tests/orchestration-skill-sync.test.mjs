@@ -158,3 +158,15 @@ test('another tool overwriting an AhaStation-written SKILL.md still moves AhaSta
   assert.ok(result.installedSkillDirs.some((e) => e.provider === 'shared' && e.skillDir === fallbackDir));
   assert.deepEqual(result.updatesAvailable, []);
 });
+
+test('one failed directory preserves earlier and later playbook installs', (t) => {
+  const { home } = fixtureHome(t);
+  writeFileSync(join(home, '.claude'), 'blocked');
+  const result = sync(home);
+  assert.deepEqual(result.failedTargets.map(target => target.provider), ['claude']);
+  for (const provider of ['shared', 'gemini']) {
+    const target = result.installedSkillDirs.find(entry => entry.provider === provider);
+    assert.ok(target);
+    assert.ok(existsSync(join(target.skillDir, 'playbooks', 'triage-ladder.md')));
+  }
+});
