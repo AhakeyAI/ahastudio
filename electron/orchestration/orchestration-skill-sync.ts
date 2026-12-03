@@ -407,8 +407,12 @@ function syncSkillDirectory(
   };
   const entryPath = join(skillDir, 'SKILL.md');
   const entry = readOptional(entryPath);
-  if (entry !== undefined && entry !== entryMarkdown && digest(entry) !== known['SKILL.md']) {
-    keepUserFile(entryPath, 'SKILL.md', entryMarkdown);
+  // A changed SKILL.md stays ours (a user edit, kept by the loop below) only if AhaStation wrote it
+  // before and it still describes AhaStation; otherwise another tool such as Orca owns the directory.
+  const foreignEntry = entry !== undefined && entry !== entryMarkdown && digest(entry) !== known['SKILL.md'] &&
+    (known['SKILL.md'] === undefined || !entry.includes('AhaStation'));
+  if (foreignEntry) {
+    report.skippedFiles.push(entryPath);
     return { entrySkipped: true };
   }
   const next: Record<string, string> = {};

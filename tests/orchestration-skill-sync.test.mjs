@@ -125,3 +125,36 @@ test('bundled playbooks are readable through the skills API', () => {
   for (const body of Object.values(ORCHESTRATION_PLAYBOOKS)) assert.ok(full.includes(body));
   for (const name of Object.keys(ORCHESTRATION_PLAYBOOKS)) assert.ok(ORCHESTRATION_SKILL_MARKDOWN.includes(`playbooks/${name}`), name);
 });
+
+test('an edited AhaStation SKILL.md keeps its directory, playbooks and references in sync', (t) => {
+  const { home, skillDir } = fixtureHome(t);
+  sync(home);
+  const entry = join(skillDir, 'SKILL.md');
+  const userEntry = `${ORCHESTRATION_SKILL_MARKDOWN}\n## My house rules\n`;
+  const oldPlaybook = '# old triage\n';
+  writeFileSync(entry, userEntry);
+  writeFileSync(join(skillDir, 'playbooks', 'triage-ladder.md'), oldPlaybook);
+  writeFileSync(manifestPath(skillDir), JSON.stringify({
+    ...readManifest(skillDir),
+    'SKILL.md': sha('# older bundled entry\n'),
+    'playbooks/triage-ladder.md': sha(oldPlaybook),
+  }));
+
+  const result = sync(home);
+  assert.equal(readFileSync(entry, 'utf8'), userEntry);
+  assert.deepEqual(result.updatesAvailable, [entry]);
+  assert.equal(readFileSync(join(skillDir, 'playbooks', 'triage-ladder.md'), 'utf8'), ORCHESTRATION_PLAYBOOKS['triage-ladder.md']);
+  assert.equal(existsSync(join(home, '.agents', 'skills', 'aha-orchestration')), false);
+  assert.ok(result.installedSkillDirs.some((e) => e.provider === 'shared' && e.skillDir === skillDir));
+});
+
+test('another tool overwriting an AhaStation-written SKILL.md still moves AhaStation to the fallback skill', (t) => {
+  const { home, skillDir } = fixtureHome(t);
+  sync(home);
+  writeFileSync(join(skillDir, 'SKILL.md'), '---\nname: orchestration\n---\n# Orca workers\n');
+  const result = sync(home);
+  const fallbackDir = join(home, '.agents', 'skills', 'aha-orchestration');
+  assert.ok(existsSync(join(fallbackDir, 'playbooks', 'triage-ladder.md')));
+  assert.ok(result.installedSkillDirs.some((e) => e.provider === 'shared' && e.skillDir === fallbackDir));
+  assert.deepEqual(result.updatesAvailable, []);
+});
