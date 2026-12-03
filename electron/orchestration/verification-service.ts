@@ -222,8 +222,9 @@ export class OrchestrationVerificationService {
     if (this.host.disposed()) return;
     const current = this.configFor(record.repoRootPath);
     if (!current || current.configHash !== record.configHash) {
-      store.updateVerification(id, { status: 'error', error: '验证配置在排队期间已变更，此记录作废。', endedAt: new Date(this.host.now()).toISOString() });
-      await this.finish(id);
+      await this.finish(id, {
+        status: 'error', error: '验证配置在排队期间已变更，此记录作废。', endedAt: new Date(this.host.now()).toISOString(),
+      });
       return;
     }
     const slug = (record.scope === 'run' ? `run-${record.runId}` : record.dispatchId ?? 'worker').replace(/[^a-zA-Z0-9._-]+/g, '-').slice(0, 40);
@@ -256,31 +257,42 @@ export class OrchestrationVerificationService {
     const status: OrchestrationVerificationRecord['status'] = this.abort.signal.aborted ? 'interrupted'
       : error ? 'error'
         : results.some((r) => r.required) && results.every((r) => !r.required || (r.exitCode === 0 && !r.timedOut)) ? 'passed' : 'failed';
-    store.updateVerification(id, {
+    await this.finish(id, {
       status, results, endedAt: new Date(this.host.now()).toISOString(),
       ...(error ? { error } : status === 'interrupted' ? { error: 'AhaStation 退出时验证被中断，可重跑。' } : {}),
     });
-    await this.finish(id);
   }
 
-  private async finish(id: string): Promise<void> {
+  private async finish(
+    id: string,
+    terminalPatch: Partial<Pick<OrchestrationVerificationRecord, 'status' | 'results' | 'error' | 'endedAt'>>,
+  ): Promise<void> {
     const { store } = this.host;
-    const record = store.getVerification(id);
-    if (!record) return this.settle(id);
-    const failed = verificationFailures(record);
-    store.appendObservationFact({
-      runId: record.runId, dispatchId: record.dispatchId, workerId: null, kind: 'verification',
-      data: {
-        verificationId: record.id, scope: record.scope, status: record.status, snapshotOid: record.snapshotOid,
-        configHash: record.configHash, policy: record.policy, trigger: record.trigger, actor: record.actor,
-        commands: record.results.length, failed: failed.map((r) => r.name).join(', ') || null,
-        durationMs: record.results.reduce((sum, r) => sum + r.durationMs, 0),
-      },
+    // Commit terminal status, observation fact and board post in one synchronous mutation so no
+    // observer can see a settled verification before its Coordinator notice exists in the store.
+    const settled = store.runMutation(() => {
+      const record = store.updateVerification(id, terminalPatch);
+      if (!record) return null;
+      const failed = verificationFailures(record);
+      store.appendObservationFact({
+        runId: record.runId, dispatchId: record.dispatchId, workerId: null, kind: 'verification',
+        data: {
+          verificationId: record.id, scope: record.scope, status: record.status, snapshotOid: record.snapshotOid,
+          configHash: record.configHash, policy: record.policy, trigger: record.trigger, actor: record.actor,
+          commands: record.results.length, failed: failed.map((r) => r.name).join(', ') || null,
+          durationMs: record.results.reduce((sum, r) => sum + r.durationMs, 0),
+        },
+      });
+      const announcedMessage = (record.status !== 'interrupted' || !this.host.disposed())
+        ? this.recordAnnouncement(record)
+        : null;
+      return { record, announcedMessage };
     });
+    if (!settled) return this.settle(id);
     await store.flushDurable().catch(() => {});
-    if (record.status !== 'interrupted' || !this.host.disposed()) this.announce(record);
-    await this.cleanupWorktree(record);
-    this.host.emitChanged('verification:settled', record.runId);
+    if (settled.announcedMessage) this.host.notifyCoordinator(settled.record.runId, settled.announcedMessage);
+    await this.cleanupWorktree(settled.record);
+    this.host.emitChanged('verification:settled', settled.record.runId);
     this.settle(id);
   }
 
@@ -298,11 +310,11 @@ export class OrchestrationVerificationService {
     }
   }
 
-  /** Posts the result to the Run board for the Coordinator, once per record. */
-  private announce(record: OrchestrationVerificationRecord): void {
+  /** Inserts the one-time board post for `record` and marks `announcedAt`; caller notifies the Coordinator. */
+  private recordAnnouncement(record: OrchestrationVerificationRecord): OrchestrationMessageRecord | null {
     const { store } = this.host;
     const fresh = store.getVerification(record.id);
-    if (!fresh || fresh.announcedAt || !store.getRun(record.runId) || store.isReadOnly()) return;
+    if (!fresh || fresh.announcedAt || !store.getRun(record.runId) || store.isReadOnly()) return null;
     const dispatch = record.dispatchId ? store.getDispatchContext(record.dispatchId) : undefined;
     const role = dispatch ? this.host.resolveRoleNameForDispatch(dispatch) || dispatch.id : null;
     const subject = `${record.scope === 'run' ? 'Run 级验证' : `验证 @${role ?? record.dispatchId}`} ${STATUS_LABELS[record.status]}`;
@@ -329,7 +341,13 @@ export class OrchestrationVerificationService {
       artifacts: { snapshotOid: record.snapshotOid },
     });
     store.updateVerification(record.id, { announcedAt: message.createdAt });
-    this.host.notifyCoordinator(record.runId, message);
+    return message;
+  }
+
+  /** Posts the result to the Run board for the Coordinator, once per record. */
+  private announce(record: OrchestrationVerificationRecord): void {
+    const message = this.recordAnnouncement(record);
+    if (message) this.host.notifyCoordinator(record.runId, message);
   }
 
   /**

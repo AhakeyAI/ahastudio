@@ -1243,9 +1243,12 @@ test('a handoff is refused and starts nothing while the worktree keeps changing'
   const started = await app.call(SESSION_A, 'delegate-task', { role: 'builder', task: 'Implement it', agent: 'grok', worktree: false });
   assert.equal(started.ok, true, started.error);
   await until(() => app.store.getDispatchContext(started.result.dispatch.id).status === 'completed');
-  // A leftover background process the old agent started, still writing.
+  // A leftover background process the old agent started, still writing. Stage outside the repo
+  // and rename in so git never collides with an open NTFS write handle on Windows.
+  writeFileSync(join(repo, 'bg.txt'), '0');
+  const stage = join(app.dir, 'bg-stage.txt');
   const writer = spawn(process.execPath, ['-e',
-    `const fs = require('fs'); let i = 0; setInterval(() => fs.writeFileSync(${JSON.stringify(join(repo, 'bg.txt'))}, String(i++)), 15);`,
+    `const fs = require('fs'); let i = 1; setInterval(() => { fs.writeFileSync(${JSON.stringify(stage)}, String(i)); fs.renameSync(${JSON.stringify(stage)}, ${JSON.stringify(join(repo, 'bg-'))} + (i++) + '.txt'); }, 25);`,
   ], { stdio: 'ignore', windowsHide: true });
   t.after(() => writer.kill());
   await delay(100);
