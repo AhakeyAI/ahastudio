@@ -56,6 +56,7 @@ export function App() {
     });
   }, [voiceLock.enrollment, voiceLock.enrollmentToast]);
 
+  const targetPaneId = active?.type === 'terminal' ? active.activeLeafId ?? active.id : null;
   const handleTranscript = useCallback(
     async (rawText: string) => {
       const cleaned = rawText.trim();
@@ -70,17 +71,16 @@ export function App() {
         } catch { /* fall back to raw ASR transcript */ }
       }
       const target = activeRef.current;
-      if (!target || target.type !== 'terminal') {
+      if (!targetPaneId || target?.type !== 'terminal' || (target.activeLeafId ?? target.id) !== targetPaneId) {
         setNotice(`语音识别：${textToSend}`);
         return;
       }
-      const targetPaneId = target.activeLeafId ?? target.id;
       const res = await window.vibeMeet.shellPty.input(`local-${targetPaneId}`, textToSend);
       if (!res.ok) {
         setNotice(res.error ?? '无法写入当前终端');
       }
     },
-    [preferences.voicePolishEnabled],
+    [preferences.voicePolishEnabled, targetPaneId],
   );
 
   const asr = useAsr({

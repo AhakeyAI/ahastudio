@@ -101,7 +101,7 @@ export function gitStatusTone(letter: string): 'added' | 'deleted' | 'modified' 
 }
 
 export function splitRepoPath(path: string): { name: string; dir: string } {
-  const clean = path.replace(/\\/g, '/').replace(/\/+$/, '');
+  const clean = path.replace(/\/+$/, '');
   const idx = clean.lastIndexOf('/');
   return idx < 0 ? { name: clean, dir: '' } : { name: clean.slice(idx + 1), dir: clean.slice(0, idx) };
 }

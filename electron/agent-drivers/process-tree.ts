@@ -10,8 +10,18 @@ export const SPAWN_AGENT_PROCESS_GROUP = process.platform !== 'win32';
 const groupLeaders = new WeakSet<object>();
 
 /** Records that `child` was spawned with `detached: SPAWN_AGENT_PROCESS_GROUP`, so it leads its group. */
-export function markProcessGroupLeader<T extends object>(child: T): T {
-  if (SPAWN_AGENT_PROCESS_GROUP) groupLeaders.add(child);
+export function markProcessGroupLeader<T extends ChildProcess>(child: T): T {
+  if (SPAWN_AGENT_PROCESS_GROUP) {
+    groupLeaders.add(child);
+    child.once('exit', () => {
+      // Reap the owned group now, while its id still belongs to this launch.
+      if (!groupLeaders.delete(child) || !child.pid) return;
+      try { process.kill(-child.pid, 'SIGKILL'); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ESRCH') console.warn('Agent process group cleanup failed:', error);
+      }
+    });
+  }
   return child;
 }
 
@@ -24,6 +34,7 @@ export function killProcessTree(child: Pick<ChildProcess, 'pid' | 'exitCode' | '
   if (groupLeaders.has(child) && child.pid) {
     try {
       process.kill(-child.pid, 'SIGKILL');
+      groupLeaders.delete(child);
       return;
     } catch {
       // The group is gone or was never created; fall back to the child itself.

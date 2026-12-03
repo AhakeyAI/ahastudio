@@ -37,6 +37,8 @@ test('architecture check passes on the repository and catches boundary & hygiene
     mkdirSync(join(dir, 'electron', 'orchestration'), { recursive: true });
     mkdirSync(join(dir, 'src', 'components'), { recursive: true });
 
+    writeFileSync(join(dir, 'package.json'), JSON.stringify({ dependencies: { effect: '1' } }));
+    writeFileSync(join(dir, 'electron', 'orchestration', 'other.cjs'), "const { app } = require('electron');");
     // Sub-service runtime importing orchestration-service.js and orchestration-store.js -> rejected.
     writeFileSync(
       join(dir, 'electron', 'orchestration', 'board-service.ts'),
@@ -67,6 +69,8 @@ test('architecture check passes on the repository and catches boundary & hygiene
       trackedFiles: ['README.md', '.codex-pilot-test-abc123/state.json'],
     });
     assert.equal(synthetic.ok, false);
+    assert.ok(synthetic.violations.some(v => v.includes('other.cjs')));
+    assert.ok(synthetic.violations.some(v => v.includes('prohibited dependency effect')));
     assert.ok(synthetic.violations.some((v) => v.includes('board-service.ts') && v.includes('./orchestration-service.js')));
     assert.ok(!synthetic.violations.some((v) => v.includes('board-service.ts') && v.includes('./orchestration-store.js')), 'import type is allowed');
     assert.ok(synthetic.violations.some((v) => v.includes('orchestration-mailbox-store.ts')));

@@ -6,6 +6,7 @@ import {
   IDEMPOTENT_ORCHESTRATION_ACTIONS,
   isIdempotentOrchestrationRequest,
   RequestReceipts,
+  requestPayloadHash,
   parseRequestId,
 } from './request-idempotency.js';
 import { taskContextFields } from './task-context-schema.js';
@@ -620,6 +621,10 @@ export async function dispatchOrchestrationHttpAction(
     const requestId = parseRequestId(payload);
     const { requestId: _requestId, ...actionPayload } = payload;
     if (!requestId) return await runOrchestrationHttpAction(service, action, actionPayload, context);
+    service.assertStateWritable();
+    if (context.callerPaneId !== undefined && (!context.callerPaneId || !service.isAuthenticatedCallerActive(context.callerPaneId))) {
+      throw new OrchestrationError('operation_rejected', 'Inactive orchestration caller');
+    }
     let receipts = requestReceiptsByService.get(service);
     if (!receipts) {
       receipts = new RequestReceipts<OrchestrationHttpDispatchResult>();
@@ -629,7 +634,18 @@ export async function dispatchOrchestrationHttpAction(
       { action, caller: context.callerPaneId ?? 'anonymous', requestId },
       actionPayload,
       async (signal) => {
+        const key = JSON.stringify([action, context.callerPaneId ?? null, requestId]);
+        const prior = await service.store.beginRequest(key, requestPayloadHash(actionPayload));
+        if (prior === 'completed') {
+          return { status: 200, body: {
+            ok: true, replayed: true, result: { requestId, status: 'completed' },
+            receiptText: `请求 ${requestId} 已处理，请查看当前任务状态。`,
+          } };
+        }
         const response = await runOrchestrationHttpAction(service, action, actionPayload, { ...context, signal });
+        const rejected = action === 'delegate-task' && (response.body.result as { status?: string } | undefined)?.status === 'rejected';
+        // A failed durability/transport acknowledgement can follow a successful side effect.
+        if (response.status < 500) await service.store.finishRequest(key, response.status === 200 && !rejected);
         if (response.status !== 200) throw new UnsuccessfulResponse(response);
         return response;
       },
@@ -1258,6 +1274,7 @@ function orchestrationErrorResponse(error: unknown): OrchestrationHttpDispatchRe
             error.code === 'duplicate_task' ||
             error.code === 'coordinator_already_running' ||
             error.code === 'request_mismatch' ||
+            error.code === 'request_outcome_unknown' ||
             error.code === 'state_read_only'
           ? 409
           : error.code === 'terminal_unavailable' || error.code === 'prompt_delivery_failed'

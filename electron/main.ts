@@ -2,6 +2,7 @@ import { app, BrowserWindow, dialog, nativeTheme, protocol, screen, session, she
 import { homedir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import { extname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -38,7 +39,6 @@ import {
   themeBackgroundColor,
 } from './renderer-security.js';
 import {
-  flushSettingsWrites,
   getSettings,
   normalizeOrchestrationSettings,
 } from './store.js';
@@ -163,15 +163,17 @@ function registerAppProtocol(): void {
     });
   });
 
-  protocol.handle('app', (request) => {
+  protocol.handle('app', async (request) => {
     const resolved = resolveAppAssetPath(DIST_DIR, request.url);
     if (!resolved) {
       return new Response('Forbidden', { status: 403 });
     }
-    if (!existsSync(resolved) || !statSync(resolved).isFile()) {
+    let body: Buffer<ArrayBuffer>;
+    try {
+      body = await readFile(resolved);
+    } catch {
       return new Response('Not found', { status: 404 });
     }
-    const body = readFileSync(resolved);
     const mime = MIME_TYPES[extname(resolved).toLowerCase()] ?? 'application/octet-stream';
     const headers = new Headers({ 'content-type': mime });
     for (const [k, vals] of Object.entries(securityHeaders)) {
@@ -767,7 +769,6 @@ app.on('before-quit', (event) => {
   } catch (error) {
     console.error('[workspace-state] flush on quit failed:', error);
   }
-  flushSettingsWrites();
 });
 
 app.on('window-all-closed', () => {

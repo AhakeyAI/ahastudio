@@ -1,3 +1,4 @@
+import { OrchestrationError } from './orchestration-types.js';
 import { cleanupNeedsUser } from './cleanup-outbox.js';
 import { join } from 'node:path';
 import type { AgentSessionPolicy } from './agent-session-driver.js';
@@ -168,6 +169,38 @@ export class OrchestrationStore implements OrchestrationUnitOfWork {
 
   close(): void {
     this.repository.close();
+  }
+
+  async beginRequest(key: string, payloadHash: string): Promise<'new' | 'completed'> {
+    const state = this.repository.state;
+    const now = this.getClockMs();
+    state.requestReceipts = state.requestReceipts.filter(r => now - r.createdAt < 86_400_000);
+    const previous = state.requestReceipts.find(r => r.key === key);
+    if (previous) {
+      if (previous.payloadHash !== payloadHash) throw new OrchestrationError('request_mismatch', 'Request ID reused with different input');
+      if (previous.status !== 'completed') throw new OrchestrationError('request_outcome_unknown', '上次操作的结果未知，请先核对任务状态。');
+      await this.flushDurable();
+      return 'completed';
+    }
+    if (state.requestReceipts.length >= 500) {
+      const oldest = state.requestReceipts.findIndex(r => r.status === 'completed');
+      if (oldest < 0) throw new OrchestrationError('operation_rejected', '待核对的请求已达上限');
+      state.requestReceipts.splice(oldest, 1);
+    }
+    state.requestReceipts.push({ key, payloadHash, createdAt: now, status: 'started' });
+    this.repository.persist();
+    await this.flushDurable();
+    return 'new';
+  }
+
+  async finishRequest(key: string, completed: boolean): Promise<void> {
+    const receipts = this.repository.state.requestReceipts;
+    const index = receipts.findIndex(r => r.key === key);
+    if (index < 0) return;
+    if (completed) receipts[index]!.status = 'completed';
+    else receipts.splice(index, 1);
+    this.repository.persist();
+    await this.flushDurable();
   }
 
   listCleanupEntries() { return this.lifecycle.listCleanupEntries(); }

@@ -1,14 +1,11 @@
 import { app, safeStorage } from 'electron';
 import {
-  constants,
-  copyFileSync,
   existsSync,
   mkdirSync,
   readFileSync,
-  renameSync,
-  writeFileSync,
 } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { durableWriteTempPath, writeFileDurableSync } from './persistence/durable-file-write.js';
 import { migrateSettings, type LegacySettings } from './settings-migration.js';
 
 export interface VoicePrint {
@@ -158,7 +155,6 @@ export interface Settings {
 }
 
 let cachedSettings: Settings | null = null;
-let writeTimer: ReturnType<typeof setTimeout> | null = null;
 
 function settingsFilePath(): string {
   return join(app.getPath('userData'), 'settings.json');
@@ -193,8 +189,12 @@ function decodeLoadedSettings(raw: Settings): Settings {
   return out;
 }
 
-function encodeSettingsForDisk(settings: Settings): Settings {
-  const disk: Settings = { ...settings };
+function encodeSettingsForDisk(settings: LegacySettings): LegacySettings {
+  const disk = { ...settings };
+  if (disk.anthropicApiKey) {
+    disk.anthropicApiKeyEncrypted = encryptString(disk.anthropicApiKey);
+    delete disk.anthropicApiKey;
+  }
   if (disk.voicePolishApiKey) {
     disk.voicePolishApiKeyEncrypted = encryptString(disk.voicePolishApiKey);
     delete disk.voicePolishApiKey;
@@ -211,34 +211,35 @@ function encodeSettingsForDisk(settings: Settings): Settings {
   return disk;
 }
 
-function writeSettingsNow(settings: Settings): void {
-  const file = settingsFilePath();
+function writeSettingsFile(file: string, settings: LegacySettings): void {
   mkdirSync(dirname(file), { recursive: true });
-  const tmp = `${file}.${process.pid}.tmp`;
-  writeFileSync(tmp, JSON.stringify(encodeSettingsForDisk(settings), null, 2), 'utf8');
-  renameSync(tmp, file);
+  writeFileDurableSync(durableWriteTempPath(file), file, JSON.stringify(settings, null, 2), 0o600);
 }
 
-function backupV1Settings(): void {
-  const file = settingsFilePath();
-  const backup = `${file}.v1.bak`;
-  if (!existsSync(file) || existsSync(backup)) return;
-  copyFileSync(file, backup, constants.COPYFILE_EXCL);
-}
-
-function scheduleSettingsWrite(): void {
-  if (writeTimer) clearTimeout(writeTimer);
-  writeTimer = setTimeout(() => {
-    writeTimer = null;
-    if (cachedSettings) writeSettingsNow(cachedSettings);
-  }, 50);
-  writeTimer.unref();
+function protectLegacyBackup(file: string, original?: LegacySettings): void {
+  const backup = file + '.v1.bak';
+  const existing = existsSync(backup);
+  let legacy: LegacySettings | undefined = original;
+  if (existing) {
+    try {
+      const parsed: unknown = JSON.parse(readFileSync(backup, 'utf8'));
+      legacy = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? parsed as LegacySettings
+        : undefined;
+    } catch (error) {
+      console.warn('[settings] failed to read legacy backup; leaving it untouched:', error);
+      return;
+    }
+  }
+  if (!legacy || (existing && !legacy.anthropicApiKey && !legacy.voicePolishApiKey && !legacy.xfyunAsr)) return;
+  writeSettingsFile(backup, encodeSettingsForDisk(legacy));
 }
 
 export function getSettings(): Settings {
   if (cachedSettings) return cachedSettings;
   const file = settingsFilePath();
   if (!existsSync(file)) {
+    protectLegacyBackup(file);
     cachedSettings = { schemaVersion: 2 };
     return cachedSettings;
   }
@@ -248,9 +249,9 @@ export function getSettings(): Settings {
   if (migration.settings.orchestration !== undefined) {
     migration.settings.orchestration = normalizeOrchestrationSettings(migration.settings.orchestration);
   }
+  protectLegacyBackup(file, migration.changed ? raw : undefined);
   if (migration.changed) {
-    backupV1Settings();
-    writeSettingsNow(migration.settings);
+    writeSettingsFile(file, encodeSettingsForDisk(migration.settings));
   }
   cachedSettings = decodeLoadedSettings(migration.settings);
   return cachedSettings;
@@ -267,20 +268,11 @@ export function updateSettings(patch: Partial<Settings>): Settings {
   if (Object.prototype.hasOwnProperty.call(patch, 'xfyunAsr')) {
     delete next.xfyunAsrEncrypted;
   }
-  encodeSettingsForDisk(next);
+  writeSettingsFile(settingsFilePath(), encodeSettingsForDisk(next));
   cachedSettings = next;
-  scheduleSettingsWrite();
   return cachedSettings;
 }
 
 export function clearVoicePrint(): Settings {
   return updateSettings({ voicePrint: undefined, voiceLockEnabled: false });
-}
-
-export function flushSettingsWrites(): void {
-  if (writeTimer) {
-    clearTimeout(writeTimer);
-    writeTimer = null;
-  }
-  if (cachedSettings) writeSettingsNow(cachedSettings);
 }

@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import ts from 'typescript';
+import { createWsWebSocketFactory } from '../dist-electron/asr/ws-transport.js';
 
 async function transpileDataUrl(relativePath, replacements = []) {
   let source = await readFile(new URL(relativePath, import.meta.url), 'utf8');
@@ -148,4 +150,33 @@ test('stream sends 1280-byte audio frames, a final frame, and returns final text
     }),
   });
   assert.deepEqual(await finishing, { ok: true, text: '实时测试成功' });
+});
+
+test('ws-transport bounds unexpected HTTP error bodies and terminates streaming responses', { timeout: 10_000 }, async (t) => {
+  const server = createServer((_req, res) => {
+    res.writeHead(502, 'Bad Gateway', { 'content-type': 'text/plain' });
+    // Send >4 KiB without ending the response to prove the transport destroys the stream immediately.
+    res.write('X'.repeat(16_384));
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => {
+    server.closeAllConnections?.();
+    server.close(() => resolve());
+  }));
+
+  const { port } = server.address();
+  const ws = createWsWebSocketFactory()(`ws://127.0.0.1:${port}/v2/iat`);
+  const errors = [];
+  const firstError = new Promise((resolve) => {
+    ws.addEventListener('error', (event) => {
+      errors.push(String(event.message ?? ''));
+      resolve(String(event.message ?? ''));
+    });
+  });
+
+  const message = await firstError;
+  await wait(50);
+  assert.match(message, /^HTTP 502 Bad Gateway: X+$/);
+  assert.ok(message.length <= 4096 + 64, `expected bounded message, got ${message.length}`);
+  assert.equal(errors.length, 1);
 });

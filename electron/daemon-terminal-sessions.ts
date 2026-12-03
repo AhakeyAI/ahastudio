@@ -83,7 +83,7 @@ export interface DaemonSessionConfig {
 }
 
 export class DaemonTerminalSessions {
-  private readonly inputQueue = new PtyInputQueue();
+  private inputQueue = new PtyInputQueue();
   private clientPromise: Promise<TerminalClient> | null = null;
   private activeClient: TerminalClient | null = null;
   private unsubEvents: (() => void) | null = null;
@@ -353,6 +353,7 @@ export class DaemonTerminalSessions {
   /** Disconnect client socket on window close without terminating daemon-hosted PTYs. */
   detachAll(): void {
     this.inputQueue.cancelAll();
+    this.inputQueue = new PtyInputQueue();
     this.connectionGeneration += 1;
     this.attachedDaemonIds.clear();
     this.resetClientConnection();

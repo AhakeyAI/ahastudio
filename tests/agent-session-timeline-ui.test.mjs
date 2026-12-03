@@ -83,6 +83,7 @@ async function loadStageStore(disk) {
     },
   };
   const url = emit('stage-window-store', (s) => s
+    .replace("'./toast'", JSON.stringify(emit('toast')))
     .replace("import { browserStore } from './browser-store';", 'const { browserStore } = globalThis.__stageTest;')
     .replace("import { terminalSessionStore } from './terminal-session-store';", 'const { terminalSessionStore } = globalThis.__stageTest;')
     .replace("'./terminal-pane-tree'", JSON.stringify(paneTreeUrl)));

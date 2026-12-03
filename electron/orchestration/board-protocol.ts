@@ -4,7 +4,7 @@ import { runGitCommand } from '../git/git-exec.js';
 export const DEFAULT_PEER_PING_PONG_LIMIT = 3;
 const MAX_REPORT_CHANGED_FILES = 20;
 const MAX_INLINE_ARTIFACT_FILES = 8;
-const GIT_SHA_RE = /^[0-9a-f]{7,40}$/i;
+const GIT_SHA_RE = /^[0-9a-f]{7,64}$/i;
 
 const MENTION_PATTERN = /(?:^|[\s([{"'（【「,，、:：;；])@([a-zA-Z0-9][a-zA-Z0-9._-]{0,63})/g;
 const REF_PATTERN = /(?:^|[\s([{"'（【「,])#([1-9]\d{0,5})\b/g;

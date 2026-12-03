@@ -28,6 +28,17 @@ test('daemon input preserves a large UTF-8 paste through the actual byte limiter
   assert.ok(delivered.every(s => Buffer.byteLength(s) <= 8192));
 });
 
+test('detaching a window cancels its queued input and permits input in a reopened window', async () => {
+  const service = new DaemonTerminalSessions({ dataDir: '/unused' }, { data() {}, exit() {} }, () => '/unused');
+  const sent = [];
+  service.getClient = async () => ({ input: async (_id, data) => { sent.push(data); return { ok: true }; } });
+  const stale = service.input('one', 'old');
+  service.detachAll();
+  assert.equal((await stale).ok, false);
+  assert.equal((await service.input('one', 'new')).ok, true);
+  assert.deepEqual(sent, ['new']);
+});
+
 test('IPC accepts a large paste but rejects oversize UTF-8 before delivery', () => {
   assert.equal(shellPtyInputSchema.safeParse({ ptyId: 'local-test', data: '中文🙂'.repeat(3000) }).success, true);
   assert.equal(shellPtyInputSchema.safeParse({ ptyId: 'local-test', data: '中'.repeat(PTY_INPUT_PENDING_BYTES / 3 + 1) }).success, false);

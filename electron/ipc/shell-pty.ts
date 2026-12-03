@@ -461,18 +461,24 @@ export function registerShellPtyIpc(ctx: IpcContext): {
       return { ok: true, existing };
     },
   });
+  let workspaceReadFailed = false;
   handleSecure('workspace-state:get', {
     schema: z.object({}).strict(), authorize, authorizeError,
     handler: () => {
       if (!ctx.userDataDir) return { ok: true, state: null };
+      workspaceReadFailed = true;
       const raw = getDefaultWorkspaceStateStore(ctx.userDataDir).read();
-      if (raw === null) return { ok: true, state: null };
+      if (raw === null) {
+        workspaceReadFailed = false;
+        return { ok: true, state: null };
+      }
       // The file is user-editable and may predate the current schema; only hand the renderer a known shape.
       const parsed = workspaceStateSetSchema.safeParse(raw);
       if (!parsed.success) {
         console.warn('[workspace-state] ignoring saved state that does not match the schema:', parsed.error.issues[0]?.message);
-        return { ok: true, state: null };
+        throw new Error('无法读取保存的布局，已暂停自动保存');
       }
+      workspaceReadFailed = false;
       return { ok: true, state: parsed.data };
     },
   });
@@ -481,6 +487,7 @@ export function registerShellPtyIpc(ctx: IpcContext): {
     handler: async (payload) => {
       if (!ctx.userDataDir) return { ok: true };
       try {
+        if (workspaceReadFailed) throw new Error('布局读取失败，请恢复原文件并重新打开窗口');
         return await getDefaultWorkspaceStateStore(ctx.userDataDir).write(payload);
       } catch (error) {
         console.error('[workspace-state] failed to write:', error);

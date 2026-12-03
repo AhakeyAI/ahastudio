@@ -32,3 +32,21 @@ test('voice polish uses its dedicated settings and returns the polished response
   assert.equal(requests[0].body.model, 'local-test-model');
   assert.equal(requests[0].body.messages[0].content, '嗯 今天 测试');
 });
+
+test('a polish deadline aborts the local HTTP request and returns the transcript', { timeout: 5000 }, async t => {
+  const deadline = new AbortController();
+  const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+  t.mock.method(AbortSignal, 'timeout', ms => ms === 10000 ? deadline.signal : realTimeout(ms));
+  let disconnected;
+  const closed = new Promise(resolve => { disconnected = resolve; });
+  const server = http.createServer((_req, res) => {
+    res.once('close', disconnected);
+    deadline.abort(new Error('fixture deadline'));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  updateSettings({ voicePolishEnabled: true, voicePolishApiKey: 'local-test-key',
+    voicePolishBaseUrl: 'http://127.0.0.1:' + server.address().port });
+  assert.equal(await polishAsrText('原文'), '原文');
+  await closed;
+});

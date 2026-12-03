@@ -35,6 +35,8 @@ export function hasAlternateDataStreamColon(candidate: string): boolean {
   return withoutDrive.includes(':');
 }
 
+export const FULL_GIT_OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i;
+
 export interface GitCommandOptions {
   cwd: string;
   stdin?: string | Buffer;
@@ -205,7 +207,7 @@ export function validateRepoRelativePath(rawPath: string, repoRoot: string): str
     return null;
   }
 
-  const normalizedRel = rel.replace(/\\/g, '/');
+  const normalizedRel = rel.split(sep).join('/');
   if (normalizedRel === '.git' || normalizedRel.startsWith('.git/')) {
     return null;
   }

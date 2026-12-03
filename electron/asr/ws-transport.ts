@@ -36,8 +36,11 @@ function wrapWsSocket(socket: WebSocket): WebSocketLike {
   socket.on('close', () => emit('close'));
   socket.on('unexpected-response', (_request, response) => {
     const chunks: Buffer[] = [];
-    response.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
-    response.on('end', () => {
+    let remaining = 4096;
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
       const body = Buffer.concat(chunks).toString('utf8');
       let message = `HTTP ${response.statusCode ?? 0} ${response.statusMessage ?? 'Error'}`;
       try {
@@ -49,7 +52,20 @@ function wrapWsSocket(socket: WebSocket): WebSocketLike {
         if (body.trim()) message += `: ${body.trim()}`;
       }
       emit('error', { message });
+    };
+    response.on('data', (chunk: Buffer) => {
+      if (settled || !remaining) return;
+      const prefix = Buffer.from(chunk.subarray(0, remaining));
+      chunks.push(prefix);
+      remaining -= prefix.length;
+      if (!remaining) {
+        finish();
+        response.destroy();
+      }
     });
+    response.on('end', finish);
+    response.on('close', finish);
+    response.on('error', finish);
   });
 
   return {

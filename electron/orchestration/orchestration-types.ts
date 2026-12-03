@@ -284,6 +284,7 @@ export type OrchestrationErrorCode =
   | 'task_not_found'
   | 'duplicate_task'
   | 'request_mismatch'
+  | 'request_outcome_unknown'
   | 'task_not_ready'
   | 'task_cycle'
   | 'cyclic_dependency'
@@ -749,7 +750,15 @@ export interface OrchestrationObservationFact {
   data: Record<string, string | number | boolean | null>;
 }
 
+export interface OrchestrationRequestReceipt {
+  key: string;
+  payloadHash: string;
+  createdAt: number;
+  status: 'started' | 'completed';
+}
+
 export interface OrchestrationPersistedState {
+  requestReceipts?: OrchestrationRequestReceipt[];
   version: number;
   nextSequence: number;
   currentRunByConsumer: Record<string, string>;
@@ -781,7 +790,7 @@ export type OrchestrationPersistenceStatus = 'ok' | 'write_failed' | 'recovered_
 export interface OrchestrationPersistenceHealth {
   status: OrchestrationPersistenceStatus;
   detail: string | null;
-  readOnlyReason?: 'newer_snapshot' | 'migration_failed';
+  readOnlyReason?: 'newer_snapshot' | 'migration_failed' | 'state_unreadable';
   snapshotVersion?: number;
   /** Read-only mode only: false when the snapshot could not even be hydrated for viewing. */
   historyAvailable?: boolean;

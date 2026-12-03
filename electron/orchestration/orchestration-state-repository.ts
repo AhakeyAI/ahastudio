@@ -24,6 +24,7 @@ import type {
   OrchestrationMemberCursor,
   OrchestrationMessageRecord,
   OrchestrationPersistedState,
+  OrchestrationRequestReceipt,
   OrchestrationQuestionRecord,
   OrchestrationRunRecord,
   OrchestrationTaskRecord,
@@ -42,6 +43,7 @@ export interface DeferredDispatchPrompt {
 
 /** In-memory orchestration state shared by every sub-store. */
 export class OrchestrationStoreState {
+  requestReceipts: OrchestrationRequestReceipt[] = [];
   nextSequence = 1;
   currentRunByConsumer = new Map<string, string>();
   runs = new Map<string, OrchestrationRunRecord>();
@@ -142,6 +144,7 @@ export function hydrateOrchestrationState(
   now: string,
   mode: SnapshotHydrationMode = 'normal',
 ): void {
+  state.requestReceipts = (parsed.requestReceipts ?? []).map(receipt => ({ ...receipt }));
   state.nextSequence = typeof parsed.nextSequence === 'number' && parsed.nextSequence > 0
     ? parsed.nextSequence
     : 1;
@@ -440,6 +443,7 @@ export function exportOrchestrationState(state: OrchestrationStoreState): Orches
   return {
     version: 1,
     nextSequence: state.nextSequence,
+    ...(state.requestReceipts.length ? { requestReceipts: state.requestReceipts } : {}),
     currentRunByConsumer: Object.fromEntries(state.currentRunByConsumer.entries()),
     runs: [...state.runs.values()],
     tasks: [...state.tasks.values()],
@@ -487,6 +491,7 @@ export function exportMemberCursorsByRun(
 }
 
 export function clearOrchestrationStoreState(state: OrchestrationStoreState): void {
+  state.requestReceipts = [];
   state.nextSequence = 1;
   state.currentRunByConsumer.clear();
   state.runs.clear();
@@ -538,7 +543,7 @@ export class OrchestrationStateRepository {
   private writeFailed = false;
   private writeFailureDetail: string | null = null;
   private readOnly = false;
-  private readOnlyReason: 'newer_snapshot' | 'migration_failed' | undefined;
+  private readOnlyReason: 'newer_snapshot' | 'migration_failed' | 'state_unreadable' | undefined;
   private readOnlyHistoryAvailable = false;
   private snapshotVersion: number | undefined;
   private loadStatus: 'ok' | 'recovered_from_backup' | 'state_unreadable' = 'ok';
@@ -652,7 +657,7 @@ export class OrchestrationStateRepository {
     this.updateHealth();
   }
 
-  private enterReadOnly(reason: 'newer_snapshot' | 'migration_failed', detail: string, snapshotVersion: number): void {
+  private enterReadOnly(reason: 'newer_snapshot' | 'migration_failed' | 'state_unreadable', detail: string, snapshotVersion?: number): void {
     this.readOnly = true;
     this.readOnlyReason = reason;
     this.snapshotVersion = snapshotVersion;
@@ -768,17 +773,18 @@ export class OrchestrationStateRepository {
       return null;
     }
 
+    let foundSnapshot = false;
     for (const candidate of [filePath, `${filePath}.bak`, ...this.listGenerationalBackupCandidates(filePath)]) {
-      if (!existsSync(candidate)) {
-        continue;
-      }
       let raw: string;
       try {
         raw = readFileSync(candidate, 'utf8');
       } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
+        foundSnapshot = true;
         console.warn(`[orchestration] failed to read ${candidate}:`, error);
         continue;
       }
+      foundSnapshot = true;
       if (!raw.trim()) {
         continue;
       }
@@ -884,12 +890,9 @@ export class OrchestrationStateRepository {
       return recovery;
     }
 
-    if (existsSync(filePath)) {
-      const quarantined = this.quarantineUnreadablePrimary(filePath);
-      const recovery = 'Orchestration snapshot, backup and retained generations were all unreadable' +
-        (quarantined ? `; primary quarantined to ${quarantined}` : '');
-      console.warn(`[orchestration] ${recovery}; state was not loaded`);
-      this.setLoadNotice('state_unreadable', recovery);
+    if (foundSnapshot) {
+      const recovery = 'Orchestration snapshot and its backups are unreadable; original files preserved';
+      this.enterReadOnly('state_unreadable', recovery);
       return recovery;
     }
     return null;

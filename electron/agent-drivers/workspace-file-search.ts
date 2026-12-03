@@ -68,7 +68,8 @@ export function scoreWorkspacePath(path: string, query: string): number | null {
 
 /** `@` file search for every session driver, rooted at the session's folder. */
 export class WorkspaceFileSearch {
-  private readonly lists = new Map<string, { at: number; files: Promise<string[]> }>();
+  private cached?: { cwd: string; at: number; files: Promise<string[]> };
+  private expiry?: NodeJS.Timeout;
 
   constructor(private readonly now: () => number = Date.now) {}
 
@@ -85,10 +86,13 @@ export class WorkspaceFileSearch {
   }
 
   private files(cwd: string): Promise<string[]> {
-    const cached = this.lists.get(cwd);
-    if (cached && this.now() - cached.at < LIST_TTL_MS) return cached.files;
+    const cached = this.cached;
+    if (cached?.cwd === cwd && this.now() - cached.at < LIST_TTL_MS) return cached.files;
     const files = gitFiles(cwd).then((listed) => listed ?? walk(cwd));
-    this.lists.set(cwd, { at: this.now(), files });
+    this.cached = { cwd, at: this.now(), files };
+    clearTimeout(this.expiry);
+    this.expiry = setTimeout(() => { this.cached = undefined; }, LIST_TTL_MS);
+    this.expiry.unref();
     return files;
   }
 }

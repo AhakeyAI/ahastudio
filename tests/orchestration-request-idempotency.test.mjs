@@ -1,8 +1,12 @@
 // Idempotent orchestration writes: one execution per (action, caller, requestId).
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { createRequire } from 'node:module';
 import test from 'node:test';
 import { dispatchOrchestrationHttpAction } from '../dist-electron/orchestration/orchestration-http-router.js';
+import { OrchestrationStore } from '../dist-electron/orchestration/orchestration-store.js';
 import { RequestReceipts, requestPayloadHash } from '../dist-electron/orchestration/request-idempotency.js';
 
 const require = createRequire(import.meta.url);
@@ -16,6 +20,7 @@ function fakeService({ fail = false } = {}) {
     calls,
     release: () => release(),
     service: {
+      store: new OrchestrationStore(),
       isAuthenticatedCallerActive: () => true,
       isStateReadOnly: () => false,
       assertStateWritable: () => {},
@@ -49,6 +54,30 @@ test('a retried write with the same requestId runs once and replays the first re
   assert.equal(later.body.replayed, true);
 });
 
+test('after restart a completed request replays and a started request requires reconciliation', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'aha-request-restart-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const options = { resolveFile: () => join(dir, 'state.json') };
+  const payload = { id: 'appr-1', requestId: 'req-restart-01' };
+  const first = fakeService();
+  first.service.store = new OrchestrationStore(options);
+  first.release();
+  assert.equal((await dispatchOrchestrationHttpAction(first.service, 'approve', payload, ctx())).status, 200);
+  const interrupted = 'req-restart-02';
+  await first.service.store.beginRequest(JSON.stringify(['approve', 'pane-1', interrupted]), requestPayloadHash({ id: payload.id }));
+  const next = fakeService();
+  next.service.store = new OrchestrationStore(options);
+  next.service.store.load();
+  next.release();
+  const replay = await dispatchOrchestrationHttpAction(next.service, 'approve', payload, ctx());
+  assert.equal(replay.body.replayed, true);
+  const unknown = await dispatchOrchestrationHttpAction(next.service, 'approve', { ...payload, requestId: interrupted }, ctx());
+  assert.equal(unknown.status, 409);
+  assert.equal(unknown.body.code, 'request_outcome_unknown');
+  assert.equal(next.calls.length, 0);
+  next.service.store.close();
+});
+
 test('reusing a requestId for a different payload is refused with request_mismatch', async () => {
   const fake = fakeService();
   fake.release();
@@ -59,7 +88,7 @@ test('reusing a requestId for a different payload is refused with request_mismat
   assert.equal(fake.calls.length, 1);
 });
 
-test('receipts are scoped by caller and action, and failures are not kept', async () => {
+test('receipts are scoped by caller and an internal failure with unknown effects is fenced', async () => {
   const fake = fakeService();
   fake.release();
   const payload = { id: 'appr-1', requestId: 'req-00000003' };
@@ -71,8 +100,9 @@ test('receipts are scoped by caller and action, and failures are not kept', asyn
   failing.release();
   const failed = await dispatchOrchestrationHttpAction(failing.service, 'approve', payload, ctx());
   assert.equal(failed.status, 500);
-  await dispatchOrchestrationHttpAction(failing.service, 'approve', payload, ctx());
-  assert.equal(failing.calls.length, 2, 'a failed request runs again on retry');
+  const retry = await dispatchOrchestrationHttpAction(failing.service, 'approve', payload, ctx());
+  assert.equal(retry.body.code, 'request_outcome_unknown');
+  assert.equal(failing.calls.length, 1);
 });
 
 test('malformed requestIds are rejected and calls without one are not deduplicated', async () => {
@@ -126,6 +156,7 @@ test('AbortSignal decoupling: dropping the first HTTP caller during a concurrent
   let finishExec;
   const execGate = new Promise((resolve) => { finishExec = resolve; });
   const service = {
+    store: new OrchestrationStore(),
     isAuthenticatedCallerActive: () => true,
     isStateReadOnly: () => false,
     assertStateWritable: () => {},
@@ -171,6 +202,7 @@ test('AbortSignal decoupling: dropping the first HTTP caller during a concurrent
   let singleSignal = null;
   let singleRuns = 0;
   const singleService = {
+    store: new OrchestrationStore(),
     isAuthenticatedCallerActive: () => true,
     isStateReadOnly: () => false,
     assertStateWritable: () => {},
@@ -179,8 +211,8 @@ test('AbortSignal decoupling: dropping the first HTTP caller during a concurrent
       singleRuns += 1;
       singleSignal = signal;
       if (singleRuns === 1) {
-        return new Promise((_resolve, reject) => {
-          signal.addEventListener('abort', () => reject(new Error('cancelled by caller')), { once: true });
+        return new Promise(resolve => {
+          signal.addEventListener('abort', () => resolve({ status: 'rejected' }), { once: true });
         });
       }
       return { status: 'started', role: 'builder' };
@@ -219,6 +251,7 @@ test('delegate-task, role-message, and role-manage writes are idempotent while r
   let rejectNextDelegate = true;
 
   const service = {
+    store: new OrchestrationStore(),
     isAuthenticatedCallerActive: () => true,
     isStateReadOnly: () => false,
     assertStateWritable: () => {},
@@ -340,7 +373,11 @@ test('aha-mcp-server attaches requestId on mutating orchestration tools and omit
       const body = JSON.parse(raw || '{}');
       received.push({ url: req.url, body });
       res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ ok: true, result: { status: 'started', action: body.action || 'ok', output: { text: 'hi' } } }));
+      if (body.requestId === 'explicit-req-0001') {
+        res.end(JSON.stringify({ ok: true, replayed: true, result: { status: 'completed' }, receiptText: 'Previously completed' }));
+      } else {
+        res.end(JSON.stringify({ ok: true, result: { status: 'started', action: body.action || 'ok', output: { text: 'hi' } } }));
+      }
     });
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -376,6 +413,7 @@ test('aha-mcp-server attaches requestId on mutating orchestration tools and omit
 
     assert.match(received[0].body.requestId, /^[0-9a-f-]{36}$/);
     assert.equal(received[1].body.requestId, 'explicit-req-0001');
+    assert.equal(replies.get(2).result.content[0].text, 'Previously completed');
     assert.match(received[2].body.requestId, /^[0-9a-f-]{36}$/);
     assert.equal(received[3].body.requestId, undefined);
     assert.equal(received[4].body.requestId, undefined);

@@ -637,6 +637,7 @@ test('StageWindowStore splitPane inherits live OSC 7 CWD and closePane closes on
   ).toString('base64')}`;
 
   const stageSource = (await readFile(join(rootDir, 'src/lib/stage-window-store.ts'), 'utf8'))
+    .replace("import { toast } from './toast';", 'const toast = { error() {} };')
     .replace("import { browserStore } from './browser-store';", 'const browserStore = { setVisible: async () => {} };')
     .replace("'./terminal-session-store'", JSON.stringify(storeUrl))
     .replace("'./terminal-pane-tree'", JSON.stringify(paneTreeUrl));

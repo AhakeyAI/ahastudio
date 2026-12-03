@@ -39,6 +39,23 @@ test('discard uses the selected path literally even when Git glob characters app
   assert.equal(readFileSync(join(cwd, other), 'utf8'), 'edited');
 });
 
+test('discard preserves a literal backslash in a POSIX Git filename', { skip: process.platform === 'win32' }, async t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'aha-backslash-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  mkdirSync(join(cwd, 'dir'));
+  const literal = 'dir\\file';
+  const nested = 'dir/file';
+  runGitSync(['init'], cwd);
+  for (const name of [literal, nested]) writeFileSync(join(cwd, name), 'original');
+  runGitSync(['add', '--', literal, nested], cwd);
+  for (const name of [literal, nested]) writeFileSync(join(cwd, name), 'edit');
+  const paths = parsePorcelainV1Status(runGitSync(['status', '--porcelain=v1', '-z'], cwd)).entries.map(e => e.path);
+  assert.ok(paths.includes(literal));
+  assert.deepEqual((await discardGitPaths({ cwd, paths: [literal] })).restored, [literal]);
+  assert.equal(readFileSync(join(cwd, nested), 'utf8'), 'edit');
+  assert.equal(readFileSync(join(cwd, literal), 'utf8'), 'original');
+});
+
 function createIpcHarness(t, registerFn) {
   const handlers = new Map();
   t.mock.method(ipcMain, 'handle', (channel, fn) => {

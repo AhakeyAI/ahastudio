@@ -34,7 +34,7 @@ export function resolveReleasePlan({
   const expectedTag = `v${packageVersion}`;
   const refTag = githubRef?.startsWith('refs/tags/') ? normalizeTag(githubRef) : '';
 
-  if (refTag) {
+  if (eventName === 'push' && refTag) {
     if (refTag !== expectedTag) {
       throw new Error(
         `Release tag "${refTag}" does not match package.json version "${packageVersion}" (expected "${expectedTag}"). ` +
