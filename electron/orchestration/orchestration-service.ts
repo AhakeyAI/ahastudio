@@ -24,6 +24,10 @@ import { OrchestrationIntegrationService, type OrchestrationIntegrationHost } fr
 import { OrchestrationReviewService } from './review-service.js';
 import { OrchestrationVerificationService } from './verification-service.js';
 import type { VerificationRepoConfig } from './verification-config.js';
+import { mcpToolRoleFor, mcpToolsForRole, type McpToolName, type McpToolRole } from './mcp-tool-permissions.js';
+import {
+  DEFAULT_PERMISSION_POLICY, evaluatePermissionRequest, type PermissionPolicySettings,
+} from './permission-policy.js';
 import {
   WorkerTimeline,
   type WorkerTimelineChange,
@@ -263,6 +267,9 @@ export interface OrchestrationMcpContext {
   confirmMode: OrchestrationConfirmMode;
   activeDispatch: OrchestrationDispatchRecord | null;
   canDelegate: boolean;
+  /** The caller's row in the MCP tool permission table and the tools it may list. */
+  toolRole: McpToolRole;
+  tools: McpToolName[];
   roster: OrchestrationAgentRosterEntry[];
   workers: OrchestrationMcpWorkerBrief[];
   pendingProposals: OrchestrationDispatchProposal[];
@@ -356,6 +363,11 @@ export interface OrchestrationServiceDependencies {
   getReviewPolicy?: () => 'strict' | 'coordinator';
   /** Person-confirmed host verification settings for a repository root (red line 13). */
   getVerificationConfig?: (repoRootPath: string) => VerificationRepoConfig | null;
+  /**
+   * Person-configured whitelist and unattended permission policy (red line 13). Read only from the
+   * app settings; no orchestration action, MCP tool or CLI verb writes it.
+   */
+  getPermissionPolicy?: () => PermissionPolicySettings;
   getConfirmMode?: () => OrchestrationConfirmMode;
   getDefaultWorktree?: () => boolean;
   getPeerMessagingMode?: () => OrchestrationPeerMessagingMode;
@@ -462,6 +474,7 @@ export class OrchestrationService {
   private readonly listCodingAgentsDep?: OrchestrationServiceDependencies['listCodingAgents'];
   private readonly selectAgentForTaskDep?: OrchestrationServiceDependencies['selectAgentForTask'];
   private readonly getReviewPolicy: () => 'strict' | 'coordinator';
+  private readonly getPermissionPolicy: () => PermissionPolicySettings;
   private readonly getConfirmModeDep?: () => OrchestrationConfirmMode;
   private readonly getDefaultWorktreeDep?: () => boolean;
   private readonly getPeerMessagingModeDep?: () => OrchestrationPeerMessagingMode;
@@ -516,6 +529,7 @@ export class OrchestrationService {
     this.listCodingAgentsDep = deps.listCodingAgents;
     this.selectAgentForTaskDep = deps.selectAgentForTask;
     this.getReviewPolicy = deps.getReviewPolicy ?? (() => 'strict');
+    this.getPermissionPolicy = deps.getPermissionPolicy ?? (() => ({ ...DEFAULT_PERMISSION_POLICY }));
     this.getConfirmModeDep = deps.getConfirmMode;
     this.getDefaultWorktreeDep = deps.getDefaultWorktree;
     this.getPeerMessagingModeDep = deps.getPeerMessagingMode;
@@ -761,6 +775,16 @@ export class OrchestrationService {
       onChanged: (reason, runId) => this.emitChanged(reason, runId),
       onApprovalChanged: (approval) => this.timelineApproval(approval),
       resolveRoleName: (dispatch) => this.delegation.resolveRoleNameForDispatch(dispatch) || null,
+      evaluatePolicy: (dispatch, facts) => evaluatePermissionRequest(facts, {
+        settings: this.getPermissionPolicy(),
+        // --no-worktree and reused-terminal Workers also record a worktreePath (the shared checkout),
+        // so only a worktree the dispatch owns can confine a whitelisted request.
+        worktreePath: dispatch.ownsWorktree ? dispatch.worktreePath ?? null : null,
+        verificationCommands: dispatch.repoRootPath
+          ? (deps.getVerificationConfig?.(dispatch.repoRootPath)?.commands ?? []).map((c) => c.command)
+          : [],
+      }),
+      autoDenyAlertThreshold: () => this.getPermissionPolicy().autoDenyAlertThreshold,
       cliCommand: this.cliCommand,
       holdTimeoutMs: deps.approvalHoldTimeoutMs,
       now: this.clock,
@@ -4995,6 +5019,8 @@ export class OrchestrationService {
     const canDelegate = HEADLESS_WORKER_ID.test(cleanCaller)
       ? this.canHeadlessWorkerDelegate(cleanCaller)
       : this.resolveCallerDepth(cleanCaller) < this.maxDepth;
+    const toolRole = mcpToolRoleFor(activeDispatch, role === 'worker');
+    const tools = mcpToolsForRole(toolRole, { canDelegate });
     const roster = this.listCodingAgents(cleanCaller);
     const managed = this.delegation.listManagedDispatchesForCaller(cleanCaller);
     const workers: OrchestrationMcpWorkerBrief[] = managed.map((d) => {
@@ -5029,6 +5055,8 @@ export class OrchestrationService {
       confirmMode,
       activeDispatch,
       canDelegate,
+      toolRole,
+      tools,
       roster,
       workers,
       pendingProposals,
@@ -5104,6 +5132,7 @@ export class OrchestrationService {
         openQuestions: summary.openQuestions.length,
         limited: this.workers.getWorkerGoalLimit(head.assigneeHandle) ?? null,
         uncertainties: report?.artifacts?.uncertainties ?? [],
+        autoDenials: this.approvals.consecutiveAutoDenials(head.assigneeHandle),
       });
     }
     const reviewAllowsPublication = !run.runReviewStatus || run.runReviewStatus === 'none' ||
@@ -5113,6 +5142,7 @@ export class OrchestrationService {
       headSeq: this.store.getHeadBoardSeq(run.id),
       reviewPolicy: this.getReviewPolicy(),
       maxReviewRounds: MAX_ADVERSARIAL_REVIEW_ROUNDS,
+      autoDenyAlertThreshold: this.getPermissionPolicy().autoDenyAlertThreshold,
       integrationBranch: this.integration.isRunIntegrationBranchLive(run) ? run.integrationBranch ?? null : null,
       publicationTarget: !run.integrationIntent && workersSettled && reviewAllowsPublication
         ? run.integrationBaseBranch ?? null : null,

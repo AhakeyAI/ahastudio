@@ -8,6 +8,11 @@ import { dirname, join } from 'node:path';
 import { durableWriteTempPath, writeFileDurableSync } from './persistence/durable-file-write.js';
 import { migrateSettings, type LegacySettings } from './settings-migration.js';
 import { normalizeVerificationSettings, type VerificationRepoConfig } from './orchestration/verification-config.js';
+import {
+  isDefaultPermissionPolicy,
+  normalizePermissionPolicy,
+  type PermissionPolicySettings,
+} from './orchestration/permission-policy.js';
 
 export interface VoicePrint {
   embedding: number[];
@@ -55,6 +60,8 @@ export interface OrchestrationSettings {
   agentProfiles: Record<string, OrchestrationAgentProfile>;
   /** Host verification per repository root (`verificationRepoKey`), edited only in the settings UI. */
   verification?: Record<string, VerificationRepoConfig>;
+  /** Worker permission whitelist and unattended mode (red line 13), edited only in the settings UI. */
+  permissionPolicy?: PermissionPolicySettings;
 }
 
 export const DEFAULT_ORCHESTRATION_SETTINGS: OrchestrationSettings = {
@@ -141,7 +148,14 @@ export function normalizeOrchestrationSettings(
     agentProfiles,
     ...(raw.verification && Object.keys(normalizeVerificationSettings(raw.verification)).length > 0
       ? { verification: normalizeVerificationSettings(raw.verification) } : {}),
+    ...permissionPolicyField(raw.permissionPolicy),
   };
+}
+
+function permissionPolicyField(raw: unknown): { permissionPolicy?: PermissionPolicySettings } {
+  if (raw === undefined) return {};
+  const policy = normalizePermissionPolicy(raw);
+  return isDefaultPermissionPolicy(policy) ? {} : { permissionPolicy: policy };
 }
 
 export interface Settings {

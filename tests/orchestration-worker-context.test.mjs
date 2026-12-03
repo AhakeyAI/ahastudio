@@ -277,6 +277,7 @@ test('CLI worker-start and MCP delegate_task accept structured context flags and
     ptyId: 'local-coord',
     role: 'coordinator',
     canDelegate: true,
+    tools: ['delegate_task'],
     roster: [{ cliId: 'claude', label: 'Claude', available: true, specialty: 'general' }],
     workers: [],
     pendingProposals: [],

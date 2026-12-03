@@ -735,7 +735,7 @@ export interface OrchestrationWorkerHandoff {
 export type OrchestrationObservationFactKind =
   | 'turn_started' | 'turn_completed' | 'approval' | 'native_question' | 'snapshot'
   | 'dormant' | 'resumed' | 'handoff' | 'integrated' | 'wave_started' | 'cleanup_dismissed' | 'review_decision' | 'single_cli_review'
-  | 'verification';
+  | 'verification' | 'permission_auto';
 
 /** Verification policy for one repository: gate merges (`required`), report only (`advisory`), or `off`. */
 export type OrchestrationVerificationPolicy = 'required' | 'advisory' | 'off';

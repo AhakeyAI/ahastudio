@@ -1,5 +1,6 @@
 import { AGENT_SESSION_ID } from './agent-session-manager.js';
 import { HEADLESS_SUB_WORKER_ACTIONS, HEADLESS_WORKER_ID } from './headless-workers.js';
+import { COORDINATOR_HTTP_ACTIONS, WORKER_HTTP_ACTIONS } from './mcp-tool-permissions.js';
 import { z } from 'zod';
 import { OrchestrationService } from './orchestration-service.js';
 import {
@@ -515,58 +516,14 @@ export function isLongPollOrchestrationAction(action: string): boolean {
 }
 
 /** Reads skip the durability barrier; every mutation is fsynced before its receipt is returned. */
-// Worker MCP tools, scoped reads, and mailbox operations. check handles acknowledgments
-// and send handles heartbeats without exposing the Coordinator's management actions.
-const CODEX_WORKER_ACTIONS = new Set([
-  'mcp-context',
-  'worker-done-self',
-  'ask-self',
-  'board-post',
-  'board-read',
-  'board-wait',
-  'check',
-  'inbox',
-  'send',
-  'run-current',
-  'run-show',
-  'task-list',
-  'task-show',
-  'dispatch-show',
-  'worker-list',
-  'worker-show',
-  'worker-read',
-  'worker-diff',
-]);
+// Worker MCP tools, scoped reads, and mailbox operations, derived from the MCP tool permission
+// table. check handles acknowledgments and send handles heartbeats without exposing the
+// Coordinator's management actions.
+const CODEX_WORKER_ACTIONS = WORKER_HTTP_ACTIONS;
 
 // What the Coordinator MCP tools call, plus scoped reads. Raw starts (worker-start, dispatch) and
 // run binding stay closed so every new Worker passes through delegate-task and its user-confirmation gate.
-const AGENT_SESSION_COORDINATOR_ACTIONS = new Set([
-  'mcp-context',
-  'facts',
-  'agents',
-  'delegate-task',
-  'role-message',
-  'role-manage',
-  'board-post',
-  'board-read',
-  'board-wait',
-  'check',
-  'inbox',
-  'worker-diff',
-  'worker-integrate',
-  'verification-start',
-  'run-diff',
-  'run-finalize',
-  'run-current',
-  'run-show',
-  'task-list',
-  'task-show',
-  'dispatch-show',
-  'worker-list',
-  'worker-show',
-  'worker-read',
-  'coordinator-status',
-]);
+const AGENT_SESSION_COORDINATOR_ACTIONS = COORDINATOR_HTTP_ACTIONS;
 
 const READ_ONLY_ORCHESTRATION_ACTIONS = new Set([
   'facts',

@@ -41,6 +41,11 @@ export interface AgentRuntimeRequest {
   kind: 'approval' | 'question';
   method: string;
   toolInput: string;
+  /** Raw shell command and working directory, when the request runs one, for the host permission policy. */
+  command?: string;
+  cwd?: string;
+  /** Files or directories the request reads, when the provider names them. */
+  paths?: string[];
   message?: string;
   questions?: AgentQuestion[];
   /** Aborts when the session ends, so a held request stops waiting. */
@@ -59,7 +64,8 @@ export interface AgentQuestion {
 }
 
 export type AgentRuntimeResponse =
-  | { decision: 'accept' | 'decline' }
+  /** `reason` tells the agent why it was declined, where the provider's protocol can carry it. */
+  | { decision: 'accept' | 'decline'; reason?: string }
   | { answers: Record<string, string[]> };
 
 export type AgentGoalStatus = 'active' | 'paused' | 'blocked' | 'usageLimited' | 'budgetLimited' | 'complete';

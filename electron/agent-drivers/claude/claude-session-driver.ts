@@ -136,6 +136,19 @@ export interface ClaudeDriverOptions {
 
 const AHA_MCP_FINAL_STATES = new Set(['connected', 'failed', 'needs-auth', 'disabled']);
 
+/** The raw command or paths of a tool request, for the host's person-configured permission policy. */
+function claudePolicyFacts(toolName: string, input: Record<string, unknown>): { command?: string; paths?: string[] } {
+  const lower = toolName.toLowerCase();
+  if ((lower === 'bash' || lower === 'powershell') && typeof input.command === 'string' && input.command.trim()) {
+    return { command: input.command };
+  }
+  const paths = ['file_path', 'notebook_path', 'path']
+    .map((key) => input[key])
+    .filter((value): value is string => typeof value === 'string' && value.trim() !== '');
+  if (lower === 'glob' && typeof input.pattern === 'string' && input.pattern.trim()) paths.push(input.pattern);
+  return paths.length ? { paths } : {};
+}
+
 /** One Claude Code conversation driven over bidirectional stream-json stdio. */
 export class ClaudeSessionDriver implements AgentSessionDriver {
   readonly provider = 'claude' as const;
@@ -1379,6 +1392,7 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
         kind: 'approval',
         method: `claude/${toolName}`,
         toolInput: this.redact(formatClaudeApprovalInput(toolName, input, req)),
+        ...claudePolicyFacts(toolName, input),
         ...(message ? { message: this.redact(message) } : {}),
         signal,
       });
@@ -1398,7 +1412,7 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
     if (toolUseId) turn.declinedTools.add(toolUseId);
     const denial = toolName === 'ExitPlanMode'
       ? 'The user asked you to keep planning. Revise the plan and call ExitPlanMode again.'
-      : 'User denied this action.';
+      : 'decision' in response && response.reason ? response.reason : 'User denied this action.';
     return {
       behavior: 'deny',
       message: denial,

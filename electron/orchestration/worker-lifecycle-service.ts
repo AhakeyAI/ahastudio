@@ -1727,8 +1727,9 @@ export class OrchestrationWorkerLifecycleService {
             });
           }
           // Anything that is neither a question nor an approval fails closed.
-          const allowed = request.kind === 'approval' && await this.host.approvals.holdCodexRequest(dispatch, request);
-          return { decision: allowed ? 'accept' : 'decline' };
+          if (request.kind !== 'approval') return { decision: 'decline' };
+          const answer = await this.host.approvals.holdCodexRequest(dispatch, request);
+          return answer.allow ? { decision: 'accept' } : { decision: 'decline', ...(answer.reason ? { reason: answer.reason } : {}) };
         },
         onExit: (reason, exitCode) => {
           const dispatchId = session?.latestTurnKey;

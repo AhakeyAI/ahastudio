@@ -1203,6 +1203,15 @@ export interface OrchestrationSettings {
   agentProfiles: Record<string, OrchestrationAgentProfile>;
   /** Host verification per repository root key. */
   verification?: Record<string, VerificationRepoConfig>;
+  /** Worker permission whitelist and unattended mode; absent means all defaults (off). */
+  permissionPolicy?: PermissionPolicySettings;
+}
+
+export interface PermissionPolicySettings {
+  whitelistReadOnly: boolean;
+  whitelistVerification: boolean;
+  unattended: boolean;
+  autoDenyAlertThreshold: number;
 }
 
 export interface VerificationCommandConfig {
@@ -1226,6 +1235,7 @@ export interface OrchestrationSettingsPatch {
   codexAppServerPilot?: boolean;
   agentProfiles?: Record<string, OrchestrationAgentProfile | null>;
   verification?: { repoRootPath: string; config: VerificationRepoConfig | null };
+  permissionPolicy?: Partial<PermissionPolicySettings>;
 }
 
 export type AgentMcpCliId = 'claude' | 'codex' | 'antigravity' | 'grok' | 'gemini' | 'qwen' | 'opencode';

@@ -19,6 +19,7 @@ import { ACP_LAUNCH_SPECS } from '../dist-electron/agent-drivers/acp/acp-dialect
 import { AGENT_DRIVER_CAPABILITIES } from '../dist-electron/agent-drivers/driver-capabilities.js';
 import { ahaMcpSecrets } from '../dist-electron/agent-drivers/secret-redaction.js';
 import { workerApprovedMcpTools } from '../dist-electron/orchestration/codex-app-server-pilot.js';
+import { mcpToolsForRole } from '../dist-electron/orchestration/mcp-tool-permissions.js';
 import {
   HEADLESS_SUB_WORKER_ACTIONS, HEADLESS_WORKER_DRIVERS, ahaToolDecision, headlessWorkerControlsError,
 } from '../dist-electron/orchestration/headless-workers.js';
@@ -269,13 +270,16 @@ test('controls tables: driver tiers and network, sub-Worker Aha tools, and the r
   // The MCP server lists the same sub-Worker tools, and only to a Worker that may delegate.
   const require = createRequire(import.meta.url);
   const { buildToolsForContext } = require('../electron/orchestration/aha-mcp-server.cjs');
+  const workerCtx = (canDelegate) => ({
+    role: 'worker', canDelegate, tools: mcpToolsForRole('writable-worker', { canDelegate }), confirmMode: 'always-ui', roster: [],
+  });
   const names = (ctx) => buildToolsForContext(ctx).map((tool) => tool.name);
-  const plainTools = names({ role: 'worker', canDelegate: false, confirmMode: 'always-ui', roster: [] });
+  const plainTools = names(workerCtx(false));
   for (const tool of subTools) assert.ok(!plainTools.includes(tool), tool);
-  const leadTools = names({ role: 'worker', canDelegate: true, confirmMode: 'always-ui', roster: [] });
+  const leadTools = names(workerCtx(true));
   for (const tool of subTools) assert.ok(leadTools.includes(tool), tool);
   for (const tool of ['integrate_worker', 'manage_worker', 'finalize_run_integration']) assert.ok(!leadTools.includes(tool), tool);
-  const delegateTool = buildToolsForContext({ role: 'worker', canDelegate: true, confirmMode: 'always-ui', roster: [] })
+  const delegateTool = buildToolsForContext(workerCtx(true))
     .find((tool) => tool.name === 'delegate_task');
   assert.match(delegateTool.description, /waits for the user to approve/);
   assert.doesNotMatch(delegateTool.description, /confirmed=false/);

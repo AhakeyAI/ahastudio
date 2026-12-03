@@ -15,6 +15,7 @@ import {
 } from '../store.js';
 import { isAbsolute } from 'node:path';
 import { parseVerificationRepoConfig, verificationRepoKey } from '../orchestration/verification-config.js';
+import { applyPermissionPolicyPatch, type PermissionPolicySettings } from '../orchestration/permission-policy.js';
 
 function broadcastVoiceConfigChanged(excludeWebContentsId?: number): void {
   for (const wc of webContents.getAllWebContents()) {
@@ -44,6 +45,8 @@ export interface OrchestrationSettingsPatch {
   agentProfiles?: Record<string, OrchestrationAgentProfile | null>;
   /** Sets (or with `config: null` removes) one repository's host verification settings. */
   verification?: { repoRootPath: string; config: unknown };
+  /** Partial update of the Worker permission whitelist / unattended mode. */
+  permissionPolicy?: Partial<PermissionPolicySettings>;
 }
 
 const ORCHESTRATION_SETTING_KEYS = new Set([
@@ -54,6 +57,7 @@ const ORCHESTRATION_SETTING_KEYS = new Set([
   'codexAppServerPilot',
   'agentProfiles',
   'verification',
+  'permissionPolicy',
 ]);
 
 const ORCHESTRATION_PROFILE_KEYS = new Set([
@@ -215,6 +219,12 @@ export function buildOrchestrationSettingsUpdate(
       verification[key] = parsed.config;
     }
     next.verification = verification;
+  }
+
+  if (Object.prototype.hasOwnProperty.call(patchObj, 'permissionPolicy')) {
+    const result = applyPermissionPolicyPatch(next.permissionPolicy, patchObj.permissionPolicy);
+    if (!result.ok) return { ok: false, error: result.error };
+    next.permissionPolicy = result.policy;
   }
 
   return { ok: true, settings: normalizeOrchestrationSettings(next) };
