@@ -33,6 +33,7 @@ import {
   type WorkerIntegrationResult,
 } from './worker-git-integration.js';
 import { WORKER_BRANCH_PREFIX } from './worker-worktree-placement.js';
+import type { OrchestrationVerificationService } from './verification-service.js';
 
 /** Service capabilities the OrchestrationIntegrationService relies on; supplied by OrchestrationService. */
 export interface OrchestrationIntegrationHost {
@@ -42,6 +43,7 @@ export interface OrchestrationIntegrationHost {
     signal?: AbortSignal, readOnlyOnly?: boolean) => Promise<void>;
   readonly confirmPublication?: (details: { runId: string; dispatchId?: string; mode: string; sourceOid: string; targetRef: string; targetHead: string }, signal?: AbortSignal) => Promise<boolean>;
   readonly cleanup: import('./cleanup-outbox.js').CleanupOutbox;
+  readonly verification: OrchestrationVerificationService;
   readonly assertRunCoordinator: (runId: string, callerPaneId: string) => void;
   readonly assertWorkerController: (targetInput: { dispatchId?: string; worker?: string; taskId?: string; }, callerPaneId: string) => void;
   readonly authorizeRunAccess: (runId: string | undefined, callerPaneId: string) => string;
@@ -647,6 +649,15 @@ export class OrchestrationIntegrationService {
       const manualUserOverride = callerPaneId === undefined && input.force === true;
       const callerExpectedOid = input.expectedSnapshotOid?.trim() || undefined;
       let authoritativeExpectedOid: string | undefined = callerExpectedOid;
+      let coordinatorSkippedReview = false;
+
+      // Verification comes before review: under `required`, an unreviewed snapshot is told its
+      // verification state first, so the Coordinator does not start a review that cannot count.
+      if (mode !== 'check' && !manualUserOverride && (latestDispatch.reviewStatus ?? 'none') === 'none' &&
+          this.host.verification.policyFor(mainRepoRoot) === 'required') {
+        const early = (await captureWorkerSnapshotOid(worktreePath, { rejectStagedDivergence: true })).snapshotOid;
+        if (early) this.host.verification.requirePassed({ scope: 'worker', runId: run.id, dispatchId: latestDispatch.id, snapshotOid: early, repoRootPath: mainRepoRoot }, '合入');
+      }
 
       if (mode !== 'check') {
         const reviewStatus = latestDispatch.reviewStatus ?? 'none';
@@ -726,7 +737,27 @@ export class OrchestrationIntegrationService {
             throw new OrchestrationError('operation_rejected', 'Worker snapshot changed since inspection. Inspect it again.');
           }
           authoritativeExpectedOid = diffPreview.snapshotOid;
+          coordinatorSkippedReview = diffPreview.recommendedReviewTier !== 'L0';
         }
+      }
+
+      // Host verification gate (red lines 12 and 15): `required` gates every write merge, L0 included;
+      // a Coordinator skipping review of an L1/L2 snapshot needs a passed record under any policy.
+      const verificationPolicy = this.host.verification.policyFor(mainRepoRoot);
+      const verificationGated = mode !== 'check' && (verificationPolicy === 'required' || coordinatorSkippedReview);
+      let verifiedTarget: Parameters<OrchestrationVerificationService['requirePassed']>[0] | null = null;
+      let verificationOverride = false;
+      if (verificationGated) {
+        const snapshotOid = authoritativeExpectedOid ??
+          (await captureWorkerSnapshotOid(worktreePath, { rejectStagedDivergence: true })).snapshotOid;
+        if (!snapshotOid) throw new OrchestrationError('operation_rejected', `Could not capture a snapshot of ${latestDispatch.id} for host verification.`);
+        verifiedTarget = { scope: 'worker', runId: run.id, dispatchId: latestDispatch.id, snapshotOid, repoRootPath: mainRepoRoot };
+        if (manualUserOverride && !coordinatorSkippedReview) {
+          verificationOverride = !this.host.verification.findPassed(verifiedTarget);
+        } else {
+          this.host.verification.requirePassed(verifiedTarget, coordinatorSkippedReview ? '跳过评审合入（红线 15）' : '合入');
+        }
+        authoritativeExpectedOid = snapshotOid;
       }
 
       const branchOidBeforeIntegrate =
@@ -789,9 +820,12 @@ export class OrchestrationIntegrationService {
         }
         if (signal?.aborted || !current || current.reviewStatus !== latestDispatch.reviewStatus || current.reviewSnapshotOid !== latestDispatch.reviewSnapshotOid ||
             current.reviewBatchId !== latestDispatch.reviewBatchId || live.snapshotOid !== evidence.sourceHead ||
-            this.host.getReviewPolicy() !== reviewPolicy || this.host.store.isReadOnly()) {
+            this.host.getReviewPolicy() !== reviewPolicy || this.host.store.isReadOnly() ||
+            (verifiedTarget && verifiedTarget.snapshotOid !== evidence.sourceHead) ||
+            this.host.verification.policyFor(mainRepoRoot) !== verificationPolicy) {
           throw new OrchestrationError('operation_rejected', '快照或评审状态已变化，请重新检查。');
         }
+        if (verifiedTarget && !verificationOverride) this.host.verification.requirePassed(verifiedTarget, '合入');
         const reviewDecision = this.auditDecision(callerPaneId === undefined ? 'person' : 'coordinator', reviewPolicy, current.reviewStatus, manualUserOverride, reason, evidence.sourceHead);
         this.host.store.updateRunIntegrationState(run.id, { integrationIntent: { ...evidence, reviewDecision, repo: mainRepoRoot, dispatchId: latestDispatch.id } });
         await this.host.store.flushDurable();
@@ -884,6 +918,7 @@ export class OrchestrationIntegrationService {
         });
 
         this.recordReviewDecision(run.id);
+        if (verifiedTarget && verificationOverride) this.host.verification.recordOverride(verifiedTarget);
         this.host.store.updateRunIntegrationState(run.id, { integrationIntent: null });
         if (effectiveUsedRunBranch && runBranchResult) {
           this.host.store.updateRunIntegrationState(run.id, {
@@ -1259,6 +1294,23 @@ export class OrchestrationIntegrationService {
         }
       }
 
+      // Run-level final verification: under `required`, publication needs a passed record bound to
+      // the integration branch head; a missing one is queued and the Coordinator is told the result.
+      const runVerificationPolicy = this.host.verification.policyFor(run.integrationRepoRootPath);
+      let runVerifiedTarget: Parameters<OrchestrationVerificationService['requirePassed']>[0] | null = null;
+      let runVerificationOverride = false;
+      if (mode !== 'check' && runVerificationPolicy === 'required') {
+        const head = (await captureWorkerSnapshotOid(run.integrationWorktreePath, { rejectStagedDivergence: true })).snapshotOid;
+        if (!head) throw new OrchestrationError('operation_rejected', `Could not read the head of ${run.integrationBranch} for Run-level verification.`);
+        if (authoritativeExpectedOid && authoritativeExpectedOid !== head) {
+          throw new OrchestrationError('operation_rejected', `${run.integrationBranch} moved since its approved snapshot (${authoritativeExpectedOid.slice(0, 10)} → ${head.slice(0, 10)}).`);
+        }
+        runVerifiedTarget = { scope: 'run', runId: run.id, dispatchId: null, snapshotOid: head, repoRootPath: run.integrationRepoRootPath };
+        if (manualUserOverride) runVerificationOverride = !this.host.verification.findPassed(runVerifiedTarget);
+        else this.host.verification.requirePassed(runVerifiedTarget, 'Run 收尾发布');
+        authoritativeExpectedOid = head;
+      }
+
       const expectedBaseBranch = run.integrationBaseBranch?.trim() || '';
       if (!expectedBaseBranch) {
         throw new OrchestrationError(
@@ -1300,9 +1352,11 @@ export class OrchestrationIntegrationService {
               current.integrationBranch !== run.integrationBranch || current.runReviewStatus !== run.runReviewStatus || current.runReviewSnapshotOid !== run.runReviewSnapshotOid ||
               current.runReviewBatchId !== run.runReviewBatchId || this.host.getReviewPolicy() !== reviewPolicy ||
               this.host.store.isReadOnly() || this.host.store.listDispatches({ runId: run.id }).some(d => ACTIVE_DISPATCH_STATUSES.has(d.status)) ||
-              live.snapshotOid !== sourceHead) {
+              live.snapshotOid !== sourceHead || (runVerifiedTarget && runVerifiedTarget.snapshotOid !== sourceHead) ||
+              this.host.verification.policyFor(run.integrationRepoRootPath) !== runVerificationPolicy) {
             throw new OrchestrationError('operation_rejected', '集成分支或评审状态已变化，请重新检查。');
           }
+          if (runVerifiedTarget && !runVerificationOverride) this.host.verification.requirePassed(runVerifiedTarget, 'Run 收尾发布');
           const reviewDecision = this.auditDecision(callerPaneId === undefined ? 'person' : 'coordinator', reviewPolicy, current.runReviewStatus, manualUserOverride, reason, sourceHead);
           this.host.store.updateRunIntegrationState(run.id, { integrationIntent: { ...evidence, reviewDecision, repo: run.integrationRepoRootPath!, members } });
           await this.host.store.flushDurable();
@@ -1379,6 +1433,7 @@ export class OrchestrationIntegrationService {
 
       this.host.store.runMutation(() => {
         this.recordReviewDecision(run.id);
+        if (runVerifiedTarget && runVerificationOverride) this.host.verification.recordOverride(runVerifiedTarget);
         this.host.store.updateRunIntegrationState(run.id, {
           integrationIntent: null,
           ...(sourceHead && finalized.result.integratedCommit ? { finalizedBatch: {

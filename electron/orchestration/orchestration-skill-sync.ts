@@ -18,15 +18,16 @@ Use native AhaStation MCP tools when available, or fall back to \`aha orchestrat
 
 ## Native MCP Tools (Preferred When Mounted)
 
-- Coordinator tools: \`list_coding_agents\`, \`delegate_task\`, \`team_status\`, \`team_wait\`, \`message_worker\`, \`manage_worker\`, \`inspect_worker_diff\`, \`integrate_worker\`, \`inspect_run_diff\`, \`finalize_run_integration\`.
+- Coordinator tools: \`list_coding_agents\`, \`delegate_task\`, \`team_status\`, \`team_wait\`, \`message_worker\`, \`manage_worker\`, \`inspect_worker_diff\`, \`verify_worker\`, \`integrate_worker\`, \`inspect_run_diff\`, \`finalize_run_integration\`.
 - Worker tools: \`ask_coordinator\`, \`report_done\` (plus \`delegate_task\` / \`team_wait\` when sub-workers are permitted).
-- Review, integration, Run branch and confirmation mechanics: \`references/review-and-integration.md\`.
+- Review, host verification, integration, Run branch and confirmation mechanics: \`references/review-and-integration.md\`.
 
 ## Hard Rules (Enforced by AhaStation)
 
 - A Worker's task settles only through \`report_done\` (or \`worker-done\`); a finished turn is not completion.
 - Reviews run on a frozen snapshot in a detached worktree, on a CLI that avoids every author CLI; author reports are firewalled from reviewers.
-- L1/L2 snapshots integrate only after a passing review (strict policy) or with \`skipReviewReason\` + \`expectedSnapshotOid\` (coordinator policy).
+- Host verification runs only person-confirmed commands from AhaStation settings on an immutable snapshot; under \`required\` policy it gates review start, integration (including L0) and Run finalization.
+- L1/L2 snapshots integrate only after a passing review (strict policy) or with \`skipReviewReason\`, \`expectedSnapshotOid\` and a passed host verification record (coordinator policy).
 - Autonomous integration targets the isolated Run branch \`aha/run/<runId>\`; publishing to main needs human confirmation.
 - One writer per worktree; a delivery with an unknown result is never re-sent.
 
@@ -245,6 +246,11 @@ When a worker calls \`report_done\`, AhaStation attaches real diff metrics, \`sn
 - Several \`reviewOf\` reviewers may run in parallel on the same snapshot with distinct \`reviewFocus\` values.
 - \`delegate_task(reviewRun=true, reviewFocus="...")\` reviews the combined Run diff, avoiding all integrated author CLIs.
 - Reviews are limited to 2 rounds per Worker; after that the review is escalated.
+
+## Host Verification (\`verify_worker\` / \`worker-verify\`)
+- Verification commands live per repository in AhaStation settings (never read from repo files); Coordinators and Workers cannot add or modify commands. Each record binds a \`snapshotOid\` and \`configHash\`; changing either invalidates older records.
+- Under \`required\` or \`advisory\` policy, \`report_done(completed)\` automatically queues verification in a detached \`_verify-*\` worktree. You can also queue manually with \`verify_worker(role="<@role>")\`, \`verify_worker(run=true)\`, or \`aha orchestration worker-verify\`.
+- Each verification posts its result once to \`@coordinator\` and never wakes Workers. Under \`required\`, a passing record is required before per-Worker review start, \`integrate_worker\` (including L0), and \`finalize_run_integration\` (on the \`aha/run/<runId>\` head); under \`coordinator\` review policy, skipping an L1/L2 review always requires a passing record regardless of verification policy.
 
 ## Integration
 - \`integrate_worker(role="<@role>", mode="squash", releaseAfter=true)\` squash-merges the server-approved snapshot as one commit and releases panes. It removes only clean author worktrees and safely deletable \`aha/worker/*\` branches.

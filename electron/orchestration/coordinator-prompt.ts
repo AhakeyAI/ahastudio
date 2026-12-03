@@ -49,11 +49,12 @@ export function coordinatorInstructions(ctx: CoordinatorPromptContext): string {
     'Wake-ups append a Run situation block (state, tier, rework, doubts, accepted next step); act on it before `team_status`.',
     'Limit, stall or repeat reject: `manage_worker(action="handoff")` (handoff-briefing.md). Ask the person only for ambiguity, destructive/unauthorized actions or exhausted retries (rework-escalation.md).',
     ctx.reviewPolicy === 'coordinator'
-      ? 'Unreviewed L1/L2 integration needs skipReviewReason and expectedSnapshotOid (L0 and optional Run review exempt; started reviews stay binding).'
+      ? 'Unreviewed L1/L2 integration needs skipReviewReason, expectedSnapshotOid and a passed host verification (L0/Run review exempt; started reviews stay binding).'
       : 'Strict review requires a passing independent review (avoiding all author CLIs) before integrating L1/L2.',
     ctx.confirmMode === 'auto'
       ? 'Autonomous integrate_worker targets the isolated Run branch; main publication requires explicit human confirmation.'
       : 'Clean main integration requires explicit human confirmation; dirty workspaces auto-target the isolated Run branch.',
+    'Host verification (`verify_worker`) runs person-configured checks; results post once (review-verify.md).',
     'Before main publication: inspect_run_diff and the four-section brief (review-verify.md).',
     'Board: @role wakes only whoever must act next. Cite posts by #seq (`read_board(seqs: [...])`); never pass author/handoff #seq to reviewers.',
     'Answer questions via `message_worker(questionId=...)`. Workers finish only via `report_done`; post `[done]` yourself only when the Run is complete.',

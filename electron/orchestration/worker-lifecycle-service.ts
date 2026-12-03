@@ -152,6 +152,8 @@ export interface OrchestrationWorkerLifecycleHost {
   readonly terminalTracker: TerminalRuntimeTracker | undefined;
   readonly turnStopMonitor: WorkerTurnStopMonitor;
   readonly verifyCodeInputs: (task: OrchestrationTaskRecord, cwd?: string | null) => Promise<void>;
+  /** Under the `required` policy a review starts only on a snapshot that passed host verification. */
+  readonly assertVerifiedBeforeReview: (target: OrchestrationDispatchRecord, snapshotOid: string, repoRootPath: string) => void;
   readonly waiters: RuntimeMessageWaiters;
   readonly workerTimelines: Map<string, WorkerTimeline>;
 }
@@ -831,6 +833,7 @@ export class OrchestrationWorkerLifecycleService {
         );
       }
 
+      this.host.assertVerifiedBeforeReview(target, reviewSnapshotOid, mainRepoRoot);
       if (reviewSnapshotOid) {
         this.host.store.appendObservationFact({
           runId: target.runId, dispatchId: target.id, workerId: target.assigneeHandle, kind: 'snapshot',

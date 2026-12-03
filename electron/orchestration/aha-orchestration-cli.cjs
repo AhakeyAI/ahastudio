@@ -839,6 +839,18 @@ function buildPayload(verb, flags, positional, namespace = 'orchestration') {
         },
       };
     }
+    case 'worker-verify':
+      return {
+        action: 'verification-start',
+        payload: {
+          ...(flags.run === true ? { run: true } : {}),
+          ...(flags.run && flags.run !== true ? { run: true, runId: String(flags.run) } : {}),
+          ...(flags.runId ? { runId: String(flags.runId) } : {}),
+          ...(flags.dispatch || flags.dispatchId ? { dispatchId: String(flags.dispatch ?? flags.dispatchId) } : {}),
+          ...(positional[0] ? { worker: String(positional[0]) } : {}),
+          ...(flags.worker ? { worker: String(flags.worker) } : {}),
+        },
+      };
     case 'worker-integrate':
       return {
         action: 'worker-integrate',
@@ -1261,7 +1273,7 @@ async function main() {
         '',
         'Orchestration Commands:',
         '  agents',
-        '  worker-start | worker-list | worker-show | worker-read | worker-diff | worker-integrate | worker-keep-open | worker-release | worker-stop | worker-abandon',
+        '  worker-start | worker-list | worker-show | worker-read | worker-diff | worker-verify | worker-integrate | worker-keep-open | worker-release | worker-stop | worker-abandon',
         '  approve | deny | reset',
         '  run-create | run-use | run-current | run-list | run-show | run-diff | run-finalize',
         '  (worker-start, worker-integrate, run-finalize, worker-release, approve and deny run once per request;',

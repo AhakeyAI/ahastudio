@@ -15,6 +15,7 @@ const ORCHESTRATION_SUB_SERVICES = new Set([
   'integration-service.ts',
   'delegation-service.ts',
   'worker-lifecycle-service.ts',
+  'verification-service.ts',
 ]);
 
 const ORCHESTRATION_SUB_STORES = new Set([
@@ -33,6 +34,7 @@ const FORBIDDEN_SUB_SERVICE_RUNTIME_IMPORTS = new Set([
   './integration-service.js',
   './delegation-service.js',
   './worker-lifecycle-service.js',
+  './verification-service.js',
 ]);
 
 const FORBIDDEN_SUB_STORE_RUNTIME_IMPORTS = new Set([

@@ -31,6 +31,7 @@ import type {
   OrchestrationResumeClaim,
   OrchestrationWorkerHandoff,
   OrchestrationObservationFact,
+  OrchestrationVerificationRecord,
   OrchestrationPersistenceHealth,
   OrchestrationPersistenceStatus,
 } from './orchestration-types.js';
@@ -67,6 +68,7 @@ export class OrchestrationStoreState {
   cleanupOutbox: import('./cleanup-outbox.js').OrchestrationCleanupOutboxEntry[] = [];
   observationFacts: OrchestrationObservationFact[] = [];
   nextObservationFactSeq = 1;
+  verifications = new Map<string, OrchestrationVerificationRecord>();
 }
 
 export function emptyPersistedState(): OrchestrationPersistedState {
@@ -420,6 +422,21 @@ export function hydrateOrchestrationState(
     Number.isSafeInteger(parsed.nextObservationFactSeq) ? parsed.nextObservationFactSeq! : 1,
     ...state.observationFacts.map((fact) => fact.seq + 1),
   );
+  state.verifications.clear();
+  for (const record of parsed.verifications ?? []) {
+    if (!record || typeof record.id !== 'string' || typeof record.runId !== 'string' ||
+        typeof record.snapshotOid !== 'string' || typeof record.configHash !== 'string') continue;
+    // The process that ran it is gone; the result is unknown and the record may be re-run.
+    const interrupted = record.status === 'queued' || record.status === 'running';
+    state.verifications.set(record.id, {
+      ...record,
+      results: Array.isArray(record.results) ? record.results.map((result) => ({ ...result })) : [],
+      ...(interrupted ? {
+        status: 'interrupted' as const, endedAt: now, announcedAt: null,
+        error: 'AhaStation stopped while this verification was running. Run it again.',
+      } : {}),
+    });
+  }
   state.deferredPrompts.clear();
   if (mode === 'readonly') return;
   for (const [id, prompt] of Object.entries(parsed.deferredDispatchPrompts ?? {})) {
@@ -471,6 +488,7 @@ export function exportOrchestrationState(state: OrchestrationStoreState): Orches
     cleanupOutbox: state.cleanupOutbox.map((entry) => ({ ...entry })),
     observationFacts: state.observationFacts,
     nextObservationFactSeq: state.nextObservationFactSeq,
+    verifications: [...state.verifications.values()],
   };
 }
 
@@ -515,6 +533,7 @@ export function clearOrchestrationStoreState(state: OrchestrationStoreState): vo
   state.cleanupOutbox = [];
   state.observationFacts = [];
   state.nextObservationFactSeq = 1;
+  state.verifications.clear();
 }
 
 export type OrchestrationPersistenceTestPoint = 'persist' | 'flushDurable:before' | 'flushDurable:after' | 'flushSync:before';

@@ -7,8 +7,19 @@ import type {
   OrchestrationObservationFact,
   OrchestrationObservationFactKind,
   OrchestrationSnapshot,
+  OrchestrationVerificationRecord,
   OrchestrationWorkerHandoff,
 } from './orchestration-types.js';
+
+/** A verification record's state as shown next to review; `stale` = configuration or head changed since. */
+export type RunOverviewVerificationStatus = OrchestrationVerificationRecord['status'] | 'none' | 'stale';
+
+export interface RunOverviewVerification {
+  status: RunOverviewVerificationStatus;
+  verificationId: string | null;
+  snapshotOid: string | null;
+  failed: string[];
+}
 
 export type RunOverviewLifecycle = 'working' | 'standby' | 'retired';
 /** Why a standby member can be reached again: a dormant conversation, a live process, or a terminal. */
@@ -45,6 +56,7 @@ export interface RunOverviewThread {
   reviewRound: number | null;
   reviewerRoles: string[];
   integrationStatus: string;
+  verification: RunOverviewVerification;
   blockers: { approvals: number; questions: number; gates: number };
   lastPostSeq: number | null;
   screenshots: number;
@@ -82,6 +94,7 @@ export interface OrchestrationRunOverview {
   cleanupAttention: NonNullable<OrchestrationSnapshot['cleanupAttention']>;
   handoffAttention: Array<Pick<OrchestrationWorkerHandoff, 'id' | 'sourceDispatchId' | 'fromCli' | 'toCli' | 'cwd' | 'reason' | 'updatedAt'>>;
   facts: RunOverviewFact[];
+  runVerification: RunOverviewVerification;
 }
 
 export const MAX_OVERVIEW_VISUAL_POSTS = 40;
@@ -102,6 +115,24 @@ function threadTitle(task: OrchestrationSnapshot['tasks'][number]): string {
   return line.length > 80 ? `${line.slice(0, 79)}…` : line;
 }
 
+function summarizeVerification(
+  records: readonly OrchestrationVerificationRecord[],
+  currentConfigHash: ((repoRootPath: string) => string | null) | undefined,
+  expectedSnapshotOid: string | null,
+): RunOverviewVerification {
+  const latest = [...records].sort((a, b) => a.createdAt.localeCompare(b.createdAt)).at(-1);
+  if (!latest) return { status: 'none', verificationId: null, snapshotOid: null, failed: [] };
+  const settled = latest.status !== 'queued' && latest.status !== 'running';
+  const stale = settled && ((currentConfigHash && currentConfigHash(latest.repoRootPath) !== latest.configHash) ||
+    (expectedSnapshotOid !== null && expectedSnapshotOid !== latest.snapshotOid));
+  return {
+    status: stale ? 'stale' : latest.status,
+    verificationId: latest.id,
+    snapshotOid: latest.snapshotOid,
+    failed: latest.results.filter((r) => r.required && (r.timedOut || r.exitCode !== 0)).map((r) => r.name),
+  };
+}
+
 /**
  * The run's delivery overview, derived entirely from the store snapshot, board and fact log so
  * any client (desktop, future remote) renders the same states without re-deriving them.
@@ -112,6 +143,8 @@ export function buildRunOverview(input: {
   posts: readonly OrchestrationMessageRecord[];
   handoffs: readonly OrchestrationWorkerHandoff[];
   facts: readonly OrchestrationObservationFact[];
+  verifications?: readonly OrchestrationVerificationRecord[];
+  currentConfigHash?: (repoRootPath: string) => string | null;
   roleOf: (dispatch: OrchestrationDispatchRecord) => string;
   isPaneAlive: (paneId: string) => boolean;
   now: string;
@@ -214,6 +247,9 @@ export function buildRunOverview(input: {
         reviewRound: head?.reviewRound ?? null,
         reviewerRoles: [...new Set(reviewers.map((d) => lower(roleByDispatch.get(d.id))))],
         integrationStatus: head?.integrationStatus ?? 'none',
+        verification: summarizeVerification(
+          (input.verifications ?? []).filter((r) => r.scope === 'worker' && r.dispatchId !== null && ids.has(r.dispatchId)),
+          input.currentConfigHash, null),
         blockers: {
           approvals: approvals.filter((a) => a.dispatchId && ids.has(a.dispatchId)).length,
           questions: questions.filter((q) => ids.has(q.dispatchId)).length + nativeQuestions.filter((q) => ids.has(q.dispatchId)).length,
@@ -229,6 +265,9 @@ export function buildRunOverview(input: {
   threads.sort((a, b) => threadRank(a) - threadRank(b) || b.updatedAt.localeCompare(a.updatedAt));
 
   const counts: Record<RunOverviewLifecycle, number> = { working: 0, standby: 0, retired: 0 };
+  const runVerifications = (input.verifications ?? []).filter((r) => r.runId === runId);
+  const runVerification = summarizeVerification(
+    runVerifications.filter((r) => r.scope === 'run'), input.currentConfigHash, run.integrationHeadCommit ?? null);
   for (const member of members) counts[member.lifecycle] += 1;
   return {
     runId,
@@ -245,6 +284,7 @@ export function buildRunOverview(input: {
     handoffAttention: input.handoffs
       .filter((h) => h.runId === runId && h.status === 'needs_attention')
       .map(({ id, sourceDispatchId, fromCli, toCli, cwd, reason, updatedAt }) => ({ id, sourceDispatchId, fromCli, toCli, cwd, reason, updatedAt })),
+    runVerification,
     facts: input.facts
       .filter((fact) => fact.runId === runId)
       .slice(-MAX_OVERVIEW_FACTS)

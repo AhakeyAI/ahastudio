@@ -769,6 +769,21 @@ export function OrchestrationBoardPanel({
     }
   };
 
+  const handleVerify = async (target: { dispatchId: string; role: string | null } | { run: true }) => {
+    const api = window.vibeMeet.orchestration?.verificationStart;
+    if (!api) return;
+    const key = 'run' in target ? 'verify:run' : `verify:${target.dispatchId}`;
+    setBusyId(key);
+    try {
+      const res = await api('run' in target ? { run: true, runId: model.run?.id } : { dispatchId: target.dispatchId });
+      if (!res.ok) onNotify?.(res.error);
+      else onNotify?.(`宿主验证${res.verification.status === 'passed' ? '已通过（沿用当前快照的记录）' : '已排队'}`);
+    } finally {
+      setBusyId(null);
+      refreshOverview();
+    }
+  };
+
   const handleResolveCleanup = async (entry: OrchestrationCleanupAttention, action: 'recheck' | 'dismiss') => {
     const api = window.vibeMeet.orchestration?.cleanupResolve;
     if (!api) return;
@@ -1552,6 +1567,8 @@ export function OrchestrationBoardPanel({
           busyId={busyId}
           canRetire={Boolean(window.vibeMeet.orchestration?.workerRetire)}
           canResolveCleanup={Boolean(window.vibeMeet.orchestration?.cleanupResolve)}
+          canVerify={Boolean(window.vibeMeet.orchestration?.verificationStart)}
+          onVerify={(target) => void handleVerify(target)}
           onRetire={(member) => void handleRetire(member)}
           onRelease={(member) => void releaseDispatch(member.dispatchId)}
           onResolveCleanup={(entry, action) => void handleResolveCleanup(entry, action)}

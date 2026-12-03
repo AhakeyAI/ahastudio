@@ -98,9 +98,9 @@ ${STRATEGY_ONLY}
 - Judge from the host's report metadata (tier, \`snapshotOid\`, diff metrics) and \`inspect_worker_diff\`, not from the Worker's summary.
 
 ## When to Review
-- L0 (tests or docs only): no review.
-- L1: one heterogeneous review under strict policy. Under coordinator policy skip only with a concrete reason (small, mechanical, covered by checks you actually ran).
-- L2: one review by default; add a second parallel \`reviewOf\` with a different \`reviewFocus\` only for auth, security, permission, approval or persistence and state code.
+- L0 (tests or docs only): no review (still subject to host verification when \`required\`).
+- L1: one heterogeneous review under strict policy. Under coordinator policy, skip only with a concrete reason (small, mechanical) **and** a passed host verification record for the exact snapshot.
+- L2: one review by default; add a second parallel \`reviewOf\` with a different \`reviewFocus\` only for auth, security, permission, approval or persistence and state code. Skipping under coordinator policy still requires a passed host verification record.
 - After integrating several Workers: \`inspect_run_diff\`, and optionally \`reviewRun=true\` for a Run-level review of the combined change.
 
 ## Writing the Review Request
@@ -112,8 +112,10 @@ ${STRATEGY_ONLY}
 - \`reject\` (or no explicit verdict): send the concrete findings back to the author, see \`rework-escalation.md\`.
 
 ## Verification
-- Run deterministic checks yourself when they are cheap, or start a one-shot read-only Worker to run tests; say which checks actually ran.
-- A Worker's "tests pass" is a claim. Report what you saw, and list checks that could not run.
+- Prefer host verification (\`verify_worker\` or the auto-queued run after \`report_done\`); wait for its single board post instead of polling.
+- When host verification fails, judge whether it is a code defect (forward the failing command and output tail to the author via \`message_worker\`) or an environment/config error (ask the person or re-run with \`verify_worker\` once fixed).
+- When host verification is unconfigured or extra spot checks help, run cheap deterministic checks yourself or delegate a one-shot read-only Worker.
+- A Worker's "tests pass" is a claim. Distinguish host-verified results from self-reported claims, and list checks that could not run.
 
 ## Before Main Publication
 Run \`inspect_run_diff\` for cross-Worker seams, missed wiring and duplicated logic, then report four short sections:

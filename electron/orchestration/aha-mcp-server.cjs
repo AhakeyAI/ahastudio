@@ -713,6 +713,19 @@ function buildToolsForContext(ctx) {
       },
     },
     {
+      name: 'verify_worker',
+      description:
+        'Queue host verification of a settled worker current snapshot (or with run=true, of the Run integration branch head) using the verification commands the person configured in AhaStation settings; you cannot add or change commands. Runs in a separate detached worktree; the result is posted to you once on the board. Under the "required" policy, integration, review start and Run finalization need a passed record; skipping review of an L1/L2 snapshot always does.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          role: { type: 'string', description: 'Target worker @role name or dispatch id (omit with run=true).' },
+          run: { type: 'boolean', description: 'Verify the head of aha/run/<runId> instead of a worker.' },
+          runId: { type: 'string', description: 'Optional run ID for run=true (defaults to this coordinator active run).' },
+        },
+      },
+    },
+    {
       name: 'inspect_run_diff',
       description:
         'Read-only inspection of the combined integrated changes across a Run (baseCommit..integrationHead on aha/run/<runId> or main), including integrated workers, commits, diff stat, bounded unified diff, integration status, and Run-level secondary adversarial review status.',
@@ -1299,6 +1312,22 @@ async function handleToolCall(name, rawArgs, activeRequests) {
         lines.push('', r.diff);
       }
       return toolText(lines.join('\n'));
+    }
+    case 'verify_worker': {
+      const target = nonEmptyStr(args.role ?? args.worker ?? args.dispatchId ?? args.dispatch_id);
+      const runId = nonEmptyStr(args.runId ?? args.run_id);
+      const res = await callAction('verification-start', {
+        ...(args.run === true ? { run: true } : target ? { worker: target } : {}),
+        ...(runId ? { runId } : {}),
+      });
+      if (!res.ok) return toolText(res.errorText, true);
+      const v = (res.result && res.result.verification) || {};
+      return toolText([
+        `Verification ${v.id || ''} (${v.scope || 'worker'}) is ${v.status || 'queued'} for snapshot ${String(v.snapshotOid || '').slice(0, 10)}.`,
+        v.status === 'queued' || v.status === 'running'
+          ? 'You will get one board post when it finishes; do not poll.'
+          : (Array.isArray(v.results) ? v.results.map((r) => `${r.required && (r.timedOut || r.exitCode !== 0) ? 'FAIL' : 'ok'} ${r.name}`).join('\n') : ''),
+      ].filter(Boolean).join('\n'));
     }
     case 'finalize_run_integration': {
       const runId = nonEmptyStr(args.runId ?? args.run_id);

@@ -67,7 +67,8 @@ test('U1d keeps the non-negotiable red lines in the prompt', () => {
     }
   }
   assert.match(strict, /passing independent review \(avoiding all author CLIs\) before integrating L1\/L2/);
-  assert.match(coordinatorGuarded, /skipReviewReason and expectedSnapshotOid/);
+  assert.match(coordinatorGuarded, /skipReviewReason, expectedSnapshotOid and a passed host verification/);
+  assert.match(coordinatorGuarded, /verify_worker/);
   assert.match(coordinatorFullAuto, /confirm the exact snapshot and target/);
 });
 

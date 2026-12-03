@@ -97,6 +97,11 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   `coordinator-prompt.ts` and the Worker preamble keep only red lines and playbook pointers; hard rules stay
   enforced in services. `orchestration-skill-sync.ts` never overwrites a file whose sha256 differs from the one
   it last wrote (`.aha-skill-digests.json`); it reports `updatesAvailable` instead.
+- Host verification (red lines 12/13/15): `verification-config.ts` (app-side per-repo settings,
+  `configHash`), `verification-runner.ts` (shell command, process-tree kill, output redaction,
+  `copyIgnored` with link checks) and `verification-service.ts` (serial queue, detached `_verify-*`
+  worktree cleaned via `verify_worktree.cleanup`, records in `state.verifications`, gates used by
+  `integration-service.ts` and review start). Commands come only from the settings UI, never from the repo.
 - `cleanup-outbox.ts` in `electron/orchestration/` persists and retries only Git cleanup intents; `cleanup-git.ts` verifies ownership, worktree identity, liveness fences and branch CAS.
 - `run-overview.ts` derives the Board overview (member lifecycle, delivery threads, visuals, alerts) and
   `board-assets.ts` resolves `Screenshot:` board lines by asset id inside the run's workspaces;
