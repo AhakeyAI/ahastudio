@@ -317,6 +317,7 @@ export function registerShellPtyIpc(ctx: IpcContext, remoteOutput?: RemoteTermin
         ctx.agentHookEnv,
         ctx.mcpLaunchArgsForCli,
       );
+  if (daemonService) remoteOutput?.setSnapshotReader(ptyId => daemonService.readRemoteSnapshot(ptyId));
   let cleanupBound = false;
 
   handleSecure('shell-pty:list-clis', {
@@ -387,8 +388,12 @@ export function registerShellPtyIpc(ctx: IpcContext, remoteOutput?: RemoteTermin
   handleSecure('shell-pty:resize', {
     schema: shellPtyResizeSchema, authorize, authorizeError,
     handler: ({ ptyId, rows, cols }) => {
-      tracker.resizePty(ptyId, rows, cols);
-      return service.resize(ptyId, rows, cols);
+      const resize = async () => {
+        const result = await service.resize(ptyId, rows, cols);
+        if (result.ok) tracker.resizePty(ptyId, rows, cols);
+        return result;
+      };
+      return remoteOutput?.duringResize(ptyId, resize) ?? resize();
     },
   });
   handleSecure('shell-pty:kill', {

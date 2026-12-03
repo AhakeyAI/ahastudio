@@ -9,6 +9,8 @@ const terminalClosedMessages: Record<string, string> = {
   STREAM_REVOKED: '授权已撤销，终端查看已关闭。',
   STREAM_CLOSED: '远端执行已结束，终端查看已关闭。',
   STREAM_FORBIDDEN: '当前设备无权查看该终端。',
+  STREAM_UPGRADE_REQUIRED: '请将协作 Hub 和两端 AhaStation 升级后重新打开终端。',
+  STREAM_ENCRYPTION_UNSUPPORTED: '当前版本无法读取加密终端流，查看已关闭。',
   STREAM_PROTOCOL_ERROR: '终端输出格式无效，查看已关闭。',
 };
 
@@ -29,21 +31,22 @@ export function RemoteTerminalDialog({ dispatchId, label, onClose }: {
     const host = canvas.current!;
     const api = window.vibeMeet.collaboration;
     const ptyId = 'readonly-' + crypto.randomUUID();
-    let viewerId: string | undefined;
-    let timer: ReturnType<typeof setTimeout>;
+    const viewerId = crypto.randomUUID();
     let disposed = false;
+    let opened = false;
+    let localSequence = 0;
+    let rendering = Promise.resolve();
     let onData: ((event: { ptyId: string; data: string; sequence: number }) => void) | undefined;
     let onRestore: ((snapshot: TerminalRestoreEvent) => void) | undefined;
     const session = terminalSessionStore.acquire(ptyId, {
       expectedPtyId: ptyId,
-      // The Hub stream carries ANSI and sequence numbers, so use the Worker launch geometry.
-      fixedSize: { cols: 120, rows: 32 },
+      remoteGeometry: true,
       attach: async () => ({ ok: true, ptyId, replay: '' }),
       onData: listener => { onData = listener; return () => { onData = undefined; }; },
       onRestore: listener => { onRestore = listener; return () => { onRestore = undefined; }; },
       onExit: () => () => {},
       dispose: async () => {
-        if (viewerId) await api.closeTerminalView(viewerId).catch(() => undefined);
+        if (opened) await api.closeTerminalView(viewerId).catch(() => undefined);
       },
     });
     session.mount(host, { focus: false });
@@ -52,42 +55,44 @@ export function RemoteTerminalDialog({ dispatchId, label, onClose }: {
       if (!disposed) setStatus(error instanceof Error ? error.message : '终端查看已关闭。');
     }
 
-    async function read() {
-      const result = await api.readTerminalView(viewerId!);
-      if (disposed) return;
-      if (!result.ok) throw new Error(result.error);
-      const { page } = result;
-      if (page.state === 'closed') {
-        setTakenOver(false);
-        setStatus(terminalClosedMessages[page.code] ?? '终端查看已关闭。');
-        return;
-      }
-      if (page.state === 'reconnecting') {
-        setStatus('正在重新连接…');
-      } else {
+    const unsubscribe = api.onTerminalView(update => {
+      if (disposed || update.viewerId !== viewerId) return;
+      const { page } = update;
+      rendering = rendering.then(async () => {
+        if (disposed) return;
+        if (page.state === 'closed') {
+          setTakenOver(false);
+          setStatus(terminalClosedMessages[page.code] ?? '终端查看已关闭。');
+          return;
+        }
+        if (page.state === 'reconnecting') {
+          setStatus('正在重新连接…');
+          return;
+        }
         setTakenOver(page.takenOver);
         setStatus(page.state === 'waiting' ? '正在等待终端输出…' : '');
         for (const frame of page.frames) {
-          if (frame.kind === 'snapshot') onRestore?.({ ptyId, sequence: frame.sequence, replay: frame.data });
-          else onData?.({ ptyId, sequence: frame.sequence, data: frame.data });
-        }
-        if (page.frames.length) {
-          // A slow renderer must finish writing before fetching another page.
+          const sequence = ++localSequence;
+          if (frame.kind === 'resize' && frame.cols && frame.rows) {
+            session.terminal.resize(frame.cols, frame.rows);
+          } else if (frame.kind === 'snapshot') {
+            onRestore?.({ ptyId, sequence, cols: frame.cols, rows: frame.rows, replay: frame.data });
+          } else onData?.({ ptyId, sequence, data: frame.data });
           await new Promise<void>(resolve => session.terminal.write('', resolve));
+          if (!disposed && page.streamId) await api.ackTerminalView(viewerId, page.streamId, frame.sequence);
         }
-      }
-      if (!disposed) timer = setTimeout(() => void read().catch(fail), 300);
-    }
+      }).catch(fail);
+    });
 
-    void api.openTerminalView(dispatchId).then(async result => {
+    void api.openTerminalView(dispatchId, viewerId).then(async result => {
       if (!result.ok) throw new Error(result.error);
-      if (disposed) { await api.closeTerminalView(result.viewerId); return; }
-      viewerId = result.viewerId;
-      await read();
+      if (disposed) { await api.closeTerminalView(viewerId); return; }
+      opened = true;
     }).catch(fail);
+
     return () => {
       disposed = true;
-      clearTimeout(timer);
+      unsubscribe();
       session.unmount(host);
       void terminalSessionStore.close(ptyId);
     };

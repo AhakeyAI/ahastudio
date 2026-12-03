@@ -45,6 +45,22 @@ async function main() {
   const terminalViewers = new Map();
   const terminalOperations = new Map();
   const publishedTerminalFrames = [];
+  const terminalSampleTimes = new Map();
+  let nextTerminalViewer = 0;
+  let legacyStreamRequests = 0;
+  let remoteOutput;
+  if (process.env.AHA_TEST_TERMINAL_VIEW) {
+    const { HubWsRelayConnection } = await import('../../dist-electron/collaboration/hub-ws-relay-channel.js');
+    const { FrameType } = await import('../../dist-electron/collaboration/peer-data-channel.js');
+    const send = HubWsRelayConnection.prototype.send;
+    HubWsRelayConnection.prototype.send = function(channel, frame) {
+      if (frame.frameType === FrameType.OUTPUT || frame.frameType === FrameType.SNAPSHOT) {
+        const body = Buffer.from(frame.payload).subarray(frame.frameType === FrameType.SNAPSHOT ? 5 : 0);
+        publishedTerminalFrames.push({ data: body.toString('base64') });
+      }
+      return send.call(this, channel, frame);
+    };
+  }
   let orchestration;
   let store;
   let agentStatusStore;
@@ -121,9 +137,7 @@ async function main() {
       if (blocked) throw new Error('Fixture network unavailable');
       if (holdIdentity && url.endsWith('/v2/identity')) await never();
       const body = init?.body && JSON.parse(init.body);
-      if (process.env.AHA_TEST_TERMINAL_VIEW && url.endsWith('/dispatch-streams') && body?.operation === 'publish') {
-        publishedTerminalFrames.push(body.frame);
-      }
+      if (url.endsWith('/dispatch-streams')) legacyStreamRequests++;
       const action = body?.action;
       if (action && url.endsWith('/commands')) posts.set(action, (posts.get(action) ?? 0) + 1);
       if (url.endsWith('/v2/auth/register')) posts.set('auth.register', (posts.get('auth.register') ?? 0) + 1);
@@ -199,17 +213,42 @@ async function main() {
       }
       else if (method === 'rejectInputContaining') rejectInputContaining = args[0];
       else if (method === 'openTerminalViewer') {
-        const id = String(terminalViewers.size) + ':' + args[0];
-        terminalViewers.set(id, new RemoteTerminalViewer(service, store.getDispatchContext(args[0])));
+        const id = String(++nextTerminalViewer) + ':' + args[0];
+        const next = { status: { state: 'waiting' }, frames: [] };
+        next.viewer = new RemoteTerminalViewer(service, store.getDispatchContext(args[0]), page => {
+          if (page.frames?.length) {
+            next.frames.push(page);
+            for (const frame of page.frames) {
+              const sample = /Output (90\d{2}) <redacted>/.exec(Buffer.from(frame.data ?? '', 'base64').toString());
+              if (sample) terminalSampleTimes.set(sample[1], Date.now());
+              next.viewer.acknowledge(page.streamId, frame.sequence);
+            }
+          }
+          next.status = { ...page, ...(page.frames ? { frames: [] } : {}) };
+        });
+        terminalViewers.set(id, next);
         value = id;
       }
-      else if (method === 'readTerminalViewer') value = await terminalViewers.get(args[0]).read();
+      else if (method === 'readTerminalViewer') {
+        const entry = terminalViewers.get(args[0]);
+        value = entry.frames.shift() ?? entry.status;
+      }
       else if (method === 'closeTerminalViewer') {
-        await terminalViewers.get(args[0]).close();
+        await terminalViewers.get(args[0]).viewer.close();
         terminalViewers.delete(args[0]);
       }
       else if (method === 'terminalOperations') value = terminalOperations.get(toDaemonUuid(args[0])) ?? {};
       else if (method === 'publishedTerminalFrames') value = publishedTerminalFrames;
+      else if (method === 'terminalSampleTimes') value = Object.fromEntries(terminalSampleTimes);
+      else if (method === 'streamCommand') value = await service.streamCommand(...args);
+      else if (method === 'legacyStreamRequests') value = legacyStreamRequests;
+      else if (method === 'dataSocketOpen') value = service.connection?.relay?.ready === true;
+      else if (method === 'dropTerminalDataSocket') service.connection?.relay?.socket?.terminate();
+      else if (method === 'dropControlSocket') service.connection?.socket?.terminate();
+      else if (method === 'resizeTerminal') {
+        const [ptyId, cols, rows] = args;
+        value = await remoteOutput.duringResize(ptyId, () => daemon.resize(ptyId, rows, cols));
+      }
       else if (method === 'workerStopExact') value = await workers.workerStopExact(args[0]);
       else if (method === 'setTakeover') value = await workers.setTakeover(...args);
       else if (method === 'beginTranscript') value = workers.beginTranscript(...args);
@@ -297,14 +336,15 @@ async function main() {
         await mkdir(proofDir, { recursive: true });
         await writeFile(join(proofDir, 'worker-api'), 'http://127.0.0.1:' + workerApi.address().port);
         daemonDir = join(app.getPath('userData'), 'terminal-daemon');
-        const output = process.env.AHA_TEST_TERMINAL_VIEW
+        const output = remoteOutput = process.env.AHA_TEST_TERMINAL_VIEW
           ? new RemoteTerminalOutput(data => store.redactDispatchCredentials(data)) : undefined;
         if (output) {
           for (const operation of ['attach', 'detach', 'input', 'resize', 'terminate']) {
             const invoke = TerminalClient.prototype[operation];
             TerminalClient.prototype[operation] = function(terminalId, ...params) {
               const counts = terminalOperations.get(terminalId) ?? {};
-              counts[operation] = (counts[operation] ?? 0) + 1;
+              const operationName = operation === 'attach' && params[0] === false ? 'readOnlyAttach' : operation;
+              counts[operationName] = (counts[operationName] ?? 0) + 1;
               terminalOperations.set(terminalId, counts);
               return invoke.call(this, terminalId, ...params);
             };
@@ -315,10 +355,15 @@ async function main() {
           data(event) {
             const utf8 = Buffer.from(event.data, 'base64').toString('utf8');
             terminalTracker?.ingestUtf8Data(event.ptyId, utf8);
-            output?.data(event, utf8);
+            if (output) {
+              const sample = /Output (90\d{2}) /.exec(utf8);
+              if (sample) terminalSampleTimes.set(sample[1], Date.now());
+              output.data(event, utf8);
+            }
           },
           exit(event) { output?.exit(event.ptyId); live.delete(event.ptyId); },
         }, () => undefined);
+        output?.setSnapshotReader(ptyId => daemon.readRemoteSnapshot(ptyId));
         workers = new RemoteWorkerService({
           collaboration: service, orchestration, userData: app.getPath('userData'), terminalOutput: output,
           async recoverPty(terminalId, _cwd, cliId) {

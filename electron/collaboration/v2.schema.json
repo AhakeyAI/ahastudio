@@ -2,6 +2,111 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://ahastation.local/contracts/collaboration/v2.schema.json",
   "$defs": {
+    "e2eeEnvelopeV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "alg": {
+          "const": "chacha20-poly1305"
+        },
+        "keyId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "nonce": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{16}$"
+        },
+        "ct": {
+          "type": "string",
+          "minLength": 22,
+          "maxLength": 8192,
+          "pattern": "^[A-Za-z0-9_-]+$"
+        }
+      },
+      "required": [
+        "v",
+        "alg",
+        "keyId",
+        "nonce",
+        "ct"
+      ]
+    },
+    "streamSubscribe": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "subscriptionId": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        },
+        "taskId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "attemptId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "terminalId": {
+          "$ref": "#/$defs/dispatchTerminalId"
+        }
+      },
+      "required": [
+        "subscriptionId",
+        "taskId",
+        "attemptId",
+        "terminalId"
+      ]
+    },
+    "streamUnsubscribe": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "subscriptionId": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        }
+      },
+      "required": [
+        "subscriptionId"
+      ]
+    },
+    "peerSignal": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "sessionId": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        },
+        "toDeviceId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "providerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "encryptedSignal": {
+          "$ref": "#/$defs/e2eeEnvelopeV1"
+        }
+      },
+      "required": [
+        "sessionId",
+        "toDeviceId",
+        "providerId",
+        "encryptedSignal"
+      ]
+    },
     "deviceRegister": {
       "type": "object",
       "additionalProperties": false,
@@ -891,6 +996,7 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "encryptedPayload": { "$ref": "#/$defs/e2eeEnvelopeV1" },
         "task": {
           "type": "string",
           "$ref": "#/$defs/taskCreate/properties/objective",
@@ -5728,6 +5834,84 @@
         },
         "payload": {
           "$ref": "#/$defs/projectResolve"
+        }
+      },
+      "required": [
+        "protocol",
+        "requestId",
+        "action",
+        "payload"
+      ]
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "protocol": {
+          "const": 2
+        },
+        "requestId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "action": {
+          "const": "stream.subscribe"
+        },
+        "payload": {
+          "$ref": "#/$defs/streamSubscribe"
+        }
+      },
+      "required": [
+        "protocol",
+        "requestId",
+        "action",
+        "payload"
+      ]
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "protocol": {
+          "const": 2
+        },
+        "requestId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "action": {
+          "const": "stream.unsubscribe"
+        },
+        "payload": {
+          "$ref": "#/$defs/streamUnsubscribe"
+        }
+      },
+      "required": [
+        "protocol",
+        "requestId",
+        "action",
+        "payload"
+      ]
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "protocol": {
+          "const": 2
+        },
+        "requestId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "action": {
+          "const": "peer.signal"
+        },
+        "payload": {
+          "$ref": "#/$defs/peerSignal"
         }
       },
       "required": [

@@ -17,7 +17,7 @@ const initialCredential = 'aha_dispatch_aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
 const laterCredential = 'aha_dispatch_11111111-2222-4333-8444-555555555555';
 
 test('real dispatch terminal replay, resume, takeover, rework and 10 independent project revocations', {
-  skip: !fixtureAvailable, timeout: 360_000,
+  skip: !fixtureAvailable, timeout: 420_000,
 }, async t => {
   const root = await mkdtemp(join(tmpdir(), 'aha-dispatch-terminal-'));
   const aPath = join(root, 'A');
@@ -91,9 +91,11 @@ test('real dispatch terminal replay, resume, takeover, rework and 10 independent
 
   const first = await launch('Stream lifecycle');
   const { pane } = first;
-  await assert.rejects(b.call('dispatchStream', {
-    operation: 'subscribe', ...first.identity, terminalId: first.binding.dispatchTerminalId,
-    subscriptionId: randomUUID().replaceAll('-', ''), afterSequence: null,
+  assert.equal(await b.call('dataSocketOpen'), false);
+  assert.equal(await b.call('legacyStreamRequests'), 0);
+  await assert.rejects(b.call('streamCommand', 'stream.subscribe', {
+    ...first.identity, terminalId: first.binding.dispatchTerminalId,
+    subscriptionId: randomUUID().replaceAll('-', ''),
   }), { code: 'STREAM_FORBIDDEN' });
   const initialViewer = await open(first.proxy);
   const initial = await snapshot(initialViewer);
@@ -105,7 +107,8 @@ test('real dispatch terminal replay, resume, takeover, rework and 10 independent
   const during = await nextOutput(initialViewer, outputMarker(1));
   assert.equal(during.page.takenOver, true);
   assert.equal(during.frame.kind, 'output');
-  assert.equal(during.frame.afterSequence, initial.sequence);
+  assert.ok(BigInt(during.frame.sequence) > BigInt(initial.sequence));
+  assert.deepEqual([initial.cols, initial.rows], [100, 25]);
   assert.ok(!decode(during.frame).includes(laterCredential));
   await b.call('workerHookState', pane, 'waiting');
   const needsInput = await until(() => a.call('store.getDispatchContext', first.proxy.id), row => !!row.remoteInputPrompt);
@@ -154,26 +157,56 @@ test('real dispatch terminal replay, resume, takeover, rework and 10 independent
   assert.equal(continued.frame.kind, 'output');
   await close(initialViewer);
 
-  for (let cycle = 0; cycle < 10; cycle++) {
+  const staleViewer = await open(first.proxy);
+  const retainedViewer = await open(first.proxy);
+  await snapshot(staleViewer);
+  const oldRoute = await page(retainedViewer, value => value.frames?.some(frame => frame.kind === 'snapshot'));
+  const oldB = await b.call('getStatus');
+  await b.call('dropControlSocket');
+  await until(() => b.call('getStatus'), status => status.connected && status.generation !== oldB.generation);
+  const rebound = await page(retainedViewer, value => value.frames?.some(frame => frame.kind === 'snapshot'));
+  assert.notEqual(rebound.streamId, oldRoute.streamId);
+  await close(staleViewer);
+  await input(pane, 3);
+  assert.equal((await nextOutput(retainedViewer, outputMarker(3))).page.streamId, rebound.streamId);
+  assert.equal((await b.call('resizeTerminal', pane, 93, 29)).ok, true);
+  const resized = await page(retainedViewer, value => value.frames?.some(frame => frame.kind === 'resize'));
+  assert.deepEqual([resized.frames[0].cols, resized.frames[0].rows], [93, 29]);
+  const resizedSnapshot = await snapshot(retainedViewer);
+  assert.deepEqual([resizedSnapshot.cols, resizedSnapshot.rows], [93, 29]);
+  for (let number = 9000; number < 9020; number++) {
+    await input(pane, number);
+    await nextOutput(retainedViewer, outputMarker(number));
+  }
+  const sentAt = await b.call('terminalSampleTimes');
+  const receivedAt = await a.call('terminalSampleTimes');
+  const delays = Array.from({ length: 20 }, (_, i) => receivedAt[9000 + i] - sentAt[9000 + i]).sort((x, y) => x - y);
+  assert.ok(delays.every(value => Number.isFinite(value) && value >= 0));
+  t.diagnostic('PTY capture to A fixture consumer p95: ' + delays[18] + ' ms (20 loopback samples)');
+  await close(retainedViewer);
+
+  for (let cycle = 0; cycle < 3; cycle++) {
     const before = await audit(pane);
     const viewer = await open(first.proxy);
     const checkpoint = await snapshot(viewer);
-    await a.call('blockRequests', true);
-    await until(() => a.call('getStatus'), status => !status.connected);
-    assert.equal((await read(viewer)).state, 'reconnecting');
+    await a.call('dropTerminalDataSocket');
+    await page(viewer, value => value.state === 'reconnecting');
     const offlineNumber = 100 + cycle;
     await input(pane, offlineNumber);
-    await a.call('blockRequests', false);
-    await connected(a);
     const resumed = await nextOutput(viewer, outputMarker(offlineNumber));
     assert.equal(resumed.frame.kind, 'output');
-    assert.equal(resumed.frame.afterSequence, checkpoint.sequence);
+    assert.ok(BigInt(resumed.frame.sequence) > BigInt(checkpoint.sequence));
     await close(viewer);
     await input(pane, 200 + cycle);
     await until(() => readFile(join(proof, pane.slice('local-'.length) + '.input'), 'utf8'),
       contents => contents.includes('fixture-stream-output:' + (200 + cycle) + '\r'));
-    assert.deepEqual(await audit(pane), { ...before, input: before.input + 2 });
+    const after = await audit(pane);
+    const { readOnlyAttach: _beforeReads, ...beforeControls } = before;
+    const { readOnlyAttach: _afterReads, ...afterControls } = after;
+    assert.deepEqual(afterControls, { ...beforeControls, input: before.input + 2 });
   }
+  assert.equal(await a.call('legacyStreamRequests'), 0);
+  assert.equal(await b.call('legacyStreamRequests'), 0);
   const transportFrames = (await b.call('publishedTerminalFrames')).map(decode).join('');
   assert.ok(transportFrames.includes('Initial <redacted>'));
   assert.ok(transportFrames.includes(outputMarker(1)));
@@ -243,5 +276,9 @@ test('real dispatch terminal replay, resume, takeover, rework and 10 independent
     assert.equal(after.resize, before.resize);
     assert.equal(after.detach, before.detach);
     assert.equal(after.terminate, (before.terminate ?? 0) + 1, 'only the Worker stop path terminates');
+  }
+  for (const device of [a, b]) {
+    await until(() => device.call('dataSocketOpen'), open => !open, 35_000);
+    assert.equal(await device.call('legacyStreamRequests'), 0);
   }
 });

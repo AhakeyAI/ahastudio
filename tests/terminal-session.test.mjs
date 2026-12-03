@@ -134,8 +134,8 @@ test('read-only terminal omits the input and terminal query reply handlers', asy
   const replay = encoded('output\x1b[5n\x1b]10;?\x07');
   let restore;
   const session = new TerminalSession({
-    fixedSize: { cols: 120, rows: 32 },
-    attach: async () => ({ ok: true, ptyId: 'view', replay }),
+    remoteGeometry: true,
+    attach: async () => ({ ok: true, ptyId: 'view', cols: 120, rows: 32, replay }),
     onRestore: cb => { restore = cb; return () => {}; },
     onData: () => () => {}, onExit: () => () => {}, dispose() {},
   }, 14, () => {});
@@ -146,11 +146,12 @@ test('read-only terminal omits the input and terminal query reply handlers', asy
   assert.equal(session.terminal._oscHandlers.size, 0);
   assert.equal(session.terminal._csiHandlers.length, 0);
   assert.ok(session.terminal.writes.some(value => value.includes('output')));
-  session.fit.fit = () => assert.fail('read-only terminal must keep the remote standard geometry');
-  session.fitVisible();
-  restore({ ptyId: 'view', sequence: 5, replay: encoded('next frame') });
+  session.fit.fit = () => assert.fail('read-only terminal must keep the remote geometry');
+  assert.equal(session.fitVisible(), false);
+  restore({ ptyId: 'view', sequence: 5, cols: 93, rows: 29, replay: encoded('next frame') });
+  assert.equal(session.fitVisible(), false);
   assert.deepEqual(session.terminal.writes.slice(-2), ['\x18\x1bc', 'next frame']);
-  assert.deepEqual(session.terminal.writeSizes, [[120, 32], [120, 32], [120, 32]]);
+  assert.deepEqual(session.terminal.writeSizes, [[120, 32], [93, 29], [93, 29]]);
   assert.equal(await session.close(), undefined);
 });
 

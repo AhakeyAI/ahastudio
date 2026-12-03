@@ -1,8 +1,32 @@
 import WebSocket from 'ws';
+import { z } from 'zod';
+import { HubWsRelayConnection } from './hub-ws-relay-channel.js';
 import { assertHubCommand, assertHubEvent, assertHubSnapshot, type HubCommand, type HubEvent } from './protocol.js';
 
 const API = '/api/collaboration/v2';
-const FEATURES = 'unified-meeting-v1,unified-review-fixes-v1,unified-stability-v1,unified-hardening-v1,text-artifacts-v1,delivery-review-v1,scope-revision-v1';
+const routeId = z.string().regex(/^[0-9a-f]{32}$/);
+const streamNotice = z.discriminatedUnion('type', [
+  z.object({ type: z.literal('stream_route'), subscriptionId: routeId, streamId: routeId.nullable() }),
+  z.object({ type: z.literal('stream_closed'), subscriptionId: routeId, code: z.string().max(80) }),
+  z.object({
+    type: z.literal('stream_demand'), subscriptionId: routeId, streamId: routeId,
+    taskId: z.string().max(80), attemptId: z.string().max(80), terminalId: z.string().uuid(),
+    activeWatchers: z.literal(0).or(z.literal(1)), peerDeviceId: z.string().max(80).optional(),
+    ackedSeq: z.string().regex(/^\d{1,20}$/).optional(),
+    windowBytes: z.number().int().min(0).max(1024 * 1024).optional(),
+  }),
+  z.object({
+    type: z.literal('peer_signal'), sessionId: routeId, fromDeviceId: z.string().max(80),
+    toDeviceId: z.string().max(80), providerId: z.string().max(80),
+    encryptedSignal: z.object({
+      v: z.literal(1), alg: z.literal('chacha20-poly1305'), keyId: z.string().min(1).max(160),
+      nonce: z.string().regex(/^[A-Za-z0-9_-]{16}$/), ct: z.string().regex(/^[A-Za-z0-9_-]{22,8192}$/),
+    }).strict(),
+  }),
+]);
+export type StreamNotice = z.infer<typeof streamNotice>;
+
+const FEATURES = 'stream-ws-v1,unified-meeting-v1,unified-review-fixes-v1,unified-stability-v1,unified-hardening-v1,text-artifacts-v1,delivery-review-v1,scope-revision-v1';
 
 export class HubHttpError extends Error {
   constructor(readonly status: number, readonly code?: string) {
@@ -28,8 +52,7 @@ export async function hubRequest(
 ): Promise<unknown> {
   const { token, body, generation, signal } = options;
   const json = body === undefined ? undefined : JSON.stringify(body);
-  const maxBody = route === `${API}/dispatch-streams` ? 1024 * 1024 : 64_000;
-  if (json && Buffer.byteLength(json) > maxBody) throw new Error(`Hub 请求超过 ${maxBody} 字节`);
+  if (json && Buffer.byteLength(json) > 64_000) throw new Error('Hub 请求超过 64000 字节');
   const headers: Record<string, string> = { 'X-Station-Features': FEATURES };
   if (token) headers.Authorization = 'Bearer ' + token;
   if (json) headers['Content-Type'] = 'application/json';
@@ -63,6 +86,7 @@ export async function hubRequest(
 
 export interface HubLink {
   generation: number;
+  streamWs: boolean;
   signal: AbortSignal;
   current(): boolean;
 }
@@ -74,6 +98,7 @@ interface ConnectionOptions {
   fetch: typeof fetch;
   onReady(link: HubLink): Promise<void>;
   onChanged(link: HubLink): Promise<void>;
+  onStreamNotice?(notice: StreamNotice): void;
   onStatus(connected: boolean, generation?: number): void;
 }
 
@@ -83,6 +108,7 @@ export class HubConnection {
   private timer?: ReturnType<typeof setTimeout>;
   private link?: HubLink;
   private retry = 0;
+  private relay?: HubWsRelayConnection;
 
   constructor(private readonly options: ConnectionOptions) {}
 
@@ -100,6 +126,8 @@ export class HubConnection {
     this.socket = undefined;
     this.link = undefined;
     this.controller?.abort();
+    this.relay?.stop();
+    this.relay = undefined;
     socket?.close();
     this.options.onStatus(false);
   }
@@ -134,8 +162,14 @@ export class HubConnection {
     return this.request(link, 'task-command-receipts', command, signal);
   }
 
-  dispatchStream(link: HubLink, body: object, signal?: AbortSignal): Promise<unknown> {
-    return this.request(link, 'dispatch-streams', body, signal);
+  acquireStream(streamId: string) {
+    const link = this.link;
+    if (!link?.current()) throw new Error('Hub 尚未连接');
+    this.relay ??= new HubWsRelayConnection(this.options.url.replace(/^http/, 'ws') + '/ws/stream?protocol=2', {
+      Authorization: 'Bearer ' + this.options.token, 'X-Station-Device': this.options.deviceId,
+      'X-Station-Generation': String(link.generation), 'X-Station-Features': FEATURES,
+    });
+    return this.relay.acquire(streamId);
   }
 
   private async request(link: HubLink, route: string, body?: unknown, signal?: AbortSignal) {
@@ -156,13 +190,15 @@ export class HubConnection {
 
   private connect(): void {
     const socket = new WebSocket(this.options.url.replace(/^http/, 'ws') + '/ws/station?protocol=2', {
-      headers: { Authorization: 'Bearer ' + this.options.token, 'X-Station-Device': this.options.deviceId },
+      headers: { Authorization: 'Bearer ' + this.options.token, 'X-Station-Device': this.options.deviceId,
+        'X-Station-Features': FEATURES },
       maxPayload: 65_536, handshakeTimeout: 15_000, followRedirects: false,
     });
     this.socket = socket;
     const controller = new AbortController();
     this.controller = controller;
     let ready: HubLink | undefined;
+    const earlyNotices: StreamNotice[] = [];
     let heartbeat: ReturnType<typeof setInterval> | undefined;
     let watchdog: ReturnType<typeof setTimeout> | undefined;
     const expectPong = () => {
@@ -185,7 +221,9 @@ export class HubConnection {
     socket.on('message', raw => {
       if (this.socket !== socket) return;
       void (async () => {
-        const message = JSON.parse(raw.toString()) as { protocol: number; type: string; generation: number };
+        const message = JSON.parse(raw.toString()) as {
+          protocol: number; type: string; generation: number; capabilities?: unknown;
+        };
         if (message.protocol !== 2 || !Number.isSafeInteger(message.generation) || message.generation < 1) {
           throw new Error('无效的 Hub 心跳协议');
         }
@@ -193,6 +231,7 @@ export class HubConnection {
           clearTimeout(handshake);
           const link: HubLink = {
             generation: message.generation,
+            streamWs: Array.isArray(message.capabilities) && message.capabilities.includes('stream-ws-v1'),
             signal: controller.signal,
             current: () => this.socket === socket && !controller.signal.aborted,
           };
@@ -208,12 +247,18 @@ export class HubConnection {
           this.retry = 0;
           this.link = link;
           this.options.onStatus(true, link.generation);
+          for (const notice of earlyNotices.splice(0)) this.options.onStreamNotice?.(notice);
           await drain();
         } else if (ready?.generation === message.generation && message.type === 'pong') {
           expectPong();
         } else if (ready?.generation === message.generation && message.type === 'changed') {
           dirty = true;
           await drain();
+        } else if (ready?.generation === message.generation) {
+          const notice = streamNotice.parse(message);
+          if (this.link === ready) this.options.onStreamNotice?.(notice);
+          else if (earlyNotices.length < 128) earlyNotices.push(notice);
+          else throw new Error('终端通知队列已满');
         } else throw new Error('无效的 Hub 通知');
       })().catch(() => { if (this.socket === socket) socket.close(1013); });
     });
@@ -231,6 +276,8 @@ export class HubConnection {
       if (this.socket !== socket) return;
       this.socket = undefined;
       this.link = undefined;
+      this.relay?.stop();
+      this.relay = undefined;
       this.options.onStatus(false);
       if ([4001,4401,4406].includes(code)) return;
       const delay = Math.min(30_000, 500 * 2 ** Math.min(this.retry++, 6)) + Math.random() * 250;

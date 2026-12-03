@@ -246,6 +246,13 @@ export class DaemonTerminalSessions {
     }
   }
 
+  async readRemoteSnapshot(ptyId: string): Promise<Snapshot | undefined> {
+    const daemonId = this.ptyToDaemonId.get(ptyId);
+    if (!daemonId) return;
+    const snapshot = await this.withClient(client => client.attach(daemonId, false));
+    return { ...snapshot, ptyId };
+  }
+
   async recoverRemoteTerminal(terminalId: string): Promise<{ state: 'missing' | 'exited' | 'alive'; snapshot?: Snapshot }> {
     const ptyId = 'local-' + terminalId;
     const daemonId = toDaemonUuid(ptyId);

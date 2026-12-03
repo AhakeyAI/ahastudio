@@ -29,7 +29,7 @@ export interface PtyTerminalHandle {
   dispose: (ptyId: string) => void | Promise<void>;
   /** A tab has a stable process id before create resolves. */
   expectedPtyId?: string;
-  fixedSize?: { rows: number; cols: number };
+  remoteGeometry?: boolean;
 }
 
 export interface TerminalSessionState {
@@ -140,7 +140,6 @@ export class TerminalSession {
       disableStdin: !transport.input, allowProposedApi: true, cursorBlink: true, cursorInactiveStyle: 'outline', scrollback: 5000,
       fontFamily: '"Cascadia Mono", "Consolas", "Menlo", "Sarasa Mono SC", "Noto Sans Mono CJK SC", "Microsoft YaHei UI", "Microsoft YaHei", monospace',
       fontSize, theme,
-      ...transport.fixedSize,
       ...(minimumContrastRatio !== undefined ? { minimumContrastRatio } : {}),
       fontWeight: '300', fontWeightBold: '400',
     });
@@ -386,7 +385,7 @@ export class TerminalSession {
   private restoreScreen(result: TerminalRestoreEvent, replacing: boolean): void {
     this.sequence = result.sequence ?? 0;
     const snapshot = result.screenSnapshot;
-    const size = this.transport.fixedSize ?? snapshot ?? result;
+    const size = snapshot ?? result;
     if (size.cols && size.rows) {
       if (this.terminal.cols !== size.cols || this.terminal.rows !== size.rows) {
         this.terminal.resize(size.cols, size.rows);
@@ -405,7 +404,7 @@ export class TerminalSession {
       ...(snapshot?.lastTitle ? { title: snapshot.lastTitle } : {}),
       ...(snapshot?.cwd ? { cwd: snapshot.cwd } : {}),
     });
-    const clear = replacing && this.transport.fixedSize ? '\x18\x1bc' :
+    const clear = replacing && this.transport.remoteGeometry ? '\x18\x1bc' :
       replacing ? '\x18\x1b[?1049l\x1b[3J\x1b[2J\x1b[H' : '\x18\x1b[?1049l\x1b[2J\x1b[H';
     if (snapshot && (snapshot.snapshotAnsi || snapshot.scrollbackAnsi)) {
       const normal = snapshot.modes?.alternateScreen
@@ -450,7 +449,7 @@ export class TerminalSession {
   }
 
   private fitVisible() {
-    if (this.transport.fixedSize || this.replayWrites ||
+    if (this.transport.remoteGeometry || this.replayWrites ||
         !this.host?.isConnected || !this.host.clientWidth || !this.host.clientHeight) return false;
     if (!this.fit.proposeDimensions()) return false;
     this.fit.fit();

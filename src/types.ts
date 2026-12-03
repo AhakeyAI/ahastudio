@@ -405,8 +405,9 @@ export interface VibeMeetApi {
   requestMicPermission: () => Promise<boolean>;
 
   collaboration: {
-    openTerminalView(dispatchId: string): Promise<{ ok: true; viewerId: string } | { ok: false; error: string }>;
-    readTerminalView(viewerId: string): Promise<{ ok: true; page: RemoteTerminalPage } | { ok: false; error: string }>;
+    openTerminalView(dispatchId: string, viewerId: string): Promise<{ ok: true; viewerId: string } | { ok: false; error: string }>;
+    ackTerminalView(viewerId: string, streamId: string, sequence: string): Promise<{ ok: boolean }>;
+    onTerminalView(callback: (update: { viewerId: string; page: RemoteTerminalPage }) => void): () => void;
     closeTerminalView(viewerId: string): Promise<{ ok: boolean }>;
     getPaneControl(ptyId: string): Promise<CollaborationPaneControl | undefined>;
     setTakeover(payload: { ptyId: string; takenOver: boolean }): Promise<CollaborationPaneControl>;

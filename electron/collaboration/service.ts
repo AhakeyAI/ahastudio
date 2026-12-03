@@ -2,7 +2,9 @@ import { createHash, randomUUID } from 'node:crypto';
 import { hostname } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { HubConnection, HubHttpError, hubRequest, normalizeHubUrl, type HubLink } from './connection.js';
+import { SmartPeerChannel } from './smart-peer-channel.js';
+import type { DirectTransportProvider } from './peer-data-channel.js';
+import { HubConnection, HubHttpError, hubRequest, normalizeHubUrl, type HubLink, type StreamNotice } from './connection.js';
 import { encryptDeviceCredential, decryptDeviceCredential, LocalCredentialError } from './device-credential.js';
 import { assertHubCommand, assertHubSnapshot, commandContent, type HubCommand, type HubEntity, type HubSnapshot } from './protocol.js';
 import { CollaborationState, type DeviceConfig, type DispatchCancellation } from './state.js';
@@ -57,7 +59,15 @@ function entity(value: unknown): HubEntity {
   return row as HubEntity;
 }
 
+type PeerSignalEnvelope = Extract<StreamNotice, { type: 'peer_signal' }>['encryptedSignal'];
+interface DirectTransportOptions {
+  provider: DirectTransportProvider;
+  seal(streamId: string, peerDeviceId: string, signal: Uint8Array): Promise<PeerSignalEnvelope>;
+  open(streamId: string, peerDeviceId: string, envelope: PeerSignalEnvelope): Promise<Uint8Array>;
+}
+
 interface ServiceOptions {
+  directTransport?: DirectTransportOptions;
   userData: string;
   fetch?: typeof fetch;
   allowLoopback?: boolean;
@@ -95,6 +105,7 @@ export class CollaborationService {
   private readonly inFlight = new Map<string, { content: string; job: Promise<CollaborationSendResult> }>();
   private closed = false;
   private readonly changeListeners = new Set<() => void>();
+  private readonly streamListeners = new Set<(notice: StreamNotice) => void>();
   private receiptGuard?: (command: HubCommand) => Promise<boolean>;
   private pendingOpen: Promise<void> = Promise.resolve();
 
@@ -124,11 +135,44 @@ export class CollaborationService {
     return task && structuredClone(task);
   }
 
-  dispatchStream(body: object, signal?: AbortSignal): Promise<unknown> {
+  supportsStream() { return this.projected?.capabilities?.includes('stream-ws-v1') === true; }
+
+  streamCommand(action: 'stream.subscribe' | 'stream.unsubscribe' | 'peer.signal', payload: Record<string, unknown>) {
     const connection = this.connection;
-    const link = connection?.connectedLink;
-    if (!connection || !link) return Promise.reject(new HubHttpError(409, 'CONNECTION_GENERATION_CHANGED'));
-    return connection.dispatchStream(link, body, signal);
+    if (!connection?.connectedLink) return Promise.reject(new HubHttpError(409, 'CONNECTION_GENERATION_CHANGED'));
+    return connection.command({ protocol: 2, requestId: randomUUID(), action, payload });
+  }
+
+  openPeerChannel(streamId: string, peerDeviceId: string, role: 'initiator' | 'responder') {
+    if (!this.connection) throw new HubHttpError(409, 'CONNECTION_GENERATION_CHANGED');
+    const relay = this.connection.acquireStream(streamId);
+    const direct = this.options.directTransport;
+    const channel = new SmartPeerChannel(relay, direct && {
+      provider: direct.provider, peerDeviceId, role,
+      sendSignal: async signal => {
+        const encryptedSignal = await direct.seal(streamId, peerDeviceId, signal);
+        await this.streamCommand('peer.signal', {
+          sessionId: streamId, toDeviceId: peerDeviceId, providerId: direct.provider.id, encryptedSignal,
+        });
+      },
+      onSignal: handler => {
+        let subscribed = true;
+        const stop = this.onStreamNotice(notice => {
+          if (notice.type !== 'peer_signal' || notice.sessionId !== streamId ||
+              notice.fromDeviceId !== peerDeviceId || notice.providerId !== direct.provider.id) return;
+          void direct.open(streamId, peerDeviceId, notice.encryptedSignal).then(signal => {
+            if (subscribed) handler(signal);
+          }).catch(() => {});
+        });
+        return () => { subscribed = false; stop(); };
+      },
+    });
+    return { relay, channel };
+  }
+
+  onStreamNotice(listener: (notice: StreamNotice) => void) {
+    this.streamListeners.add(listener);
+    return () => { this.streamListeners.delete(listener); };
   }
 
   subscribe(listener: () => void): () => void {
@@ -389,6 +433,9 @@ export class CollaborationService {
       url: account.hubUrl, token, deviceId: device.deviceId, fetch: this.fetcher,
       onReady: link => this.synchronize(key, connection, link),
       onChanged: link => this.synchronize(key, connection, link),
+      onStreamNotice: notice => {
+        if (connection === this.connection) for (const listener of this.streamListeners) listener(notice);
+      },
       onStatus: (connected, generation) => {
         if (connection === this.connection) {
           diagnostic(connected ? 'socket-connected' : 'socket-disconnected');
@@ -408,7 +455,7 @@ export class CollaborationService {
   private async synchronize(key: string, connection: HubConnection, link: HubLink): Promise<void> {
     let snapshot = this.state.device(key)?.snapshot;
     if (snapshot) assertHubSnapshot(snapshot);
-    if (snapshot) {
+    if (snapshot && link.streamWs === (snapshot.capabilities?.includes('stream-ws-v1') === true)) {
       try {
         await this.pull(key, connection, link, snapshot);
         return;

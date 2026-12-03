@@ -1,4 +1,3 @@
-import { randomUUID } from 'node:crypto';
 import { dialog, ipcMain } from 'electron';
 import { z } from 'zod';
 import { getSettings, updateSettings } from '../store.js';
@@ -152,16 +151,21 @@ export function registerRemoteTerminalIpc(
   const watchedSenders = new Set<number>();
 
   handleSecure('collaboration:open-terminal-view', {
-    authorize, schema: z.string().min(1).max(160),
-    handler(dispatchId, event) {
+    authorize, schema: z.object({ dispatchId: z.string().min(1).max(160), viewerId: id }).strict(),
+    handler({ dispatchId, viewerId }, event) {
       const proxy = getProxy(dispatchId);
       if (!proxy) throw new Error('找不到远端任务。');
       const sender = event.sender.id;
       if ([...viewers.values()].filter(entry => entry.sender === sender).length >= 4) {
         throw new Error('只读终端窗口已达上限。');
       }
-      const viewerId = randomUUID();
-      viewers.set(viewerId, { sender, viewer: new RemoteTerminalViewer(service, proxy) });
+      if (viewers.has(viewerId)) throw new Error('终端窗口标识已存在。');
+      const contents = event.sender;
+      viewers.set(viewerId, { sender, viewer: new RemoteTerminalViewer(service, proxy, page => {
+        if (!contents.isDestroyed() && viewers.get(viewerId)?.sender === sender) {
+          contents.send('collaboration:terminal-view', { viewerId, page });
+        }
+      }) });
       if (!watchedSenders.has(sender)) {
         watchedSenders.add(sender);
         event.sender.once('destroyed', () => {
@@ -177,12 +181,13 @@ export function registerRemoteTerminalIpc(
     },
   });
 
-  handleSecure('collaboration:read-terminal-view', {
-    authorize, schema: id,
-    async handler(viewerId, event) {
+  handleSecure('collaboration:ack-terminal-view', {
+    authorize, schema: z.object({ viewerId: id, streamId: z.string().regex(/^[0-9a-f]{32}$/),
+      sequence: z.string().regex(/^\d{1,20}$/) }).strict(),
+    handler({ viewerId, streamId, sequence }, event) {
       const entry = viewers.get(viewerId);
-      if (!entry || entry.sender !== event.sender.id) throw new Error('只读终端已经关闭。');
-      return { ok: true, page: await entry.viewer.read() };
+      if (entry?.sender === event.sender.id) entry.viewer.acknowledge(streamId, sequence);
+      return { ok: true };
     },
   });
 

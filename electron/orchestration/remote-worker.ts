@@ -199,6 +199,7 @@ export class RemoteWorkerService {
       while (!this.closed && this.scheduled) {
         this.scheduled = false;
         await this.advance();
+        this.terminalPublisher?.synchronize();
       }
     }).catch(error => console.warn('[collaboration] Remote Worker could not be advanced:', error))
       .finally(() => { this.pending = undefined; if (this.scheduled) this.schedule(); });

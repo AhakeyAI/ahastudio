@@ -1,157 +1,187 @@
 import { randomUUID } from 'node:crypto';
-import { z } from 'zod';
-import type { HubEntity } from './protocol.js';
-import { HubHttpError } from './connection.js';
+import { HubHttpError, type StreamNotice } from './connection.js';
 import type { CollaborationService, CollaborationStatus } from './service.js';
+import { flowPayload, FrameType, type PeerDataFrame } from './peer-data-channel.js';
+import type { SmartPeerChannel } from './smart-peer-channel.js';
 import type { OrchestrationDispatchLocationFields } from '../orchestration/dispatch-location-types.js';
 
-const cursor = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER);
-const pageSchema = z.object({
-  dispatchId: z.string().min(1).max(80),
-  takenOver: z.boolean(),
-  frames: z.array(z.object({
-    offset: cursor, sequence: cursor, afterSequence: cursor.nullable(),
-    kind: z.enum(['snapshot', 'output']),
-    data: z.string().max(700_000).base64(),
-  })).max(64),
-});
-
-type StreamPage = z.infer<typeof pageSchema>;
+export interface RemoteTerminalFrame {
+  kind: 'snapshot' | 'output' | 'resize';
+  sequence: string;
+  data: string;
+  cols?: number;
+  rows?: number;
+}
 export type RemoteTerminalPage =
-  | (StreamPage & { state: 'waiting' | 'streaming' })
+  | { state: 'waiting' | 'streaming'; dispatchId: string; takenOver: boolean; streamId?: string; frames: RemoteTerminalFrame[] }
   | { state: 'reconnecting' }
   | { state: 'closed'; code: string };
-
-interface Route {
-  taskId: string;
-  attemptId: string;
-  terminalId: string;
-  subscriptionId: string;
-}
 
 function accountKey(status: CollaborationStatus): string {
   return JSON.stringify([status.account?.hubUrl, status.account?.ownerId, status.deviceId]);
 }
 
-/** Reads a single A-side proxy for one account and one attempt. */
+/** Push-based view of one dispatch attempt. ACKs follow actual rendering. */
 export class RemoteTerminalViewer {
   private readonly taskId: string;
   private readonly attemptId: string;
   private readonly account: string;
-  private readonly signal = new AbortController();
-  private route?: Route;
   private generation?: number;
-  private subscribed = false;
-  private offset = 0;
-  private sequence: number | null = null;
-  private pending?: Promise<RemoteTerminalPage>;
-  private closed?: string;
+  private subscriptionId?: string;
+  private terminalId?: string;
+  private pending?: Promise<unknown>;
+  private channel?: SmartPeerChannel;
+  private outgoing = 0n;
+  private received = 0n;
+  private applied = 0n;
+  private closed = false;
+  private lastStatus?: string;
+  private readonly cleanup: Array<() => void> = [];
 
-  constructor(private readonly collaboration: CollaborationService, proxy: OrchestrationDispatchLocationFields) {
+  constructor(private readonly collaboration: CollaborationService, proxy: OrchestrationDispatchLocationFields,
+    private readonly notify: (page: RemoteTerminalPage) => void) {
     if (proxy.executionLocation !== 'remote' || !proxy.hubTaskId || !proxy.attemptId) {
       throw new Error('远端任务尚无可查看的执行。');
     }
     this.taskId = proxy.hubTaskId;
     this.attemptId = proxy.attemptId;
     this.account = accountKey(collaboration.getStatus());
+    this.cleanup.push(collaboration.subscribe(() => this.update()),
+      collaboration.onStreamNotice(notice => this.notice(notice)));
+    queueMicrotask(() => this.update());
   }
 
-  read(): Promise<RemoteTerminalPage> {
-    if (!this.pending) this.pending = this.readPage().finally(() => { this.pending = undefined; });
-    return this.pending;
+  private emit(page: RemoteTerminalPage) {
+    const key = JSON.stringify(page);
+    if (page.state === 'streaming' && page.frames.length) this.notify(page);
+    else if (key !== this.lastStatus) this.notify(page);
+    this.lastStatus = key;
   }
 
-  private async readPage(): Promise<RemoteTerminalPage> {
-    if (this.closed) return { state: 'closed', code: this.closed };
+  private update() {
+    if (this.closed) return;
     const status = this.collaboration.getStatus();
     if (accountKey(status) !== this.account) return this.end('AUTH_INVALID');
-    if (!status.connected || status.generation === undefined) return { state: 'reconnecting' };
+    if (!status.connected || status.generation === undefined) {
+      this.detach();
+      this.subscriptionId = undefined;
+      this.emit({ state: 'reconnecting' });
+      return;
+    }
+    if (!this.collaboration.supportsStream()) return this.end('STREAM_UPGRADE_REQUIRED');
     const task = this.collaboration.getTask(this.taskId);
     if (!task) return this.end('STREAM_UNAVAILABLE');
     if (task.sourceDeviceId !== status.deviceId) return this.end('STREAM_FORBIDDEN');
     if (task.attemptId !== this.attemptId) return this.end('STALE_STREAM_BINDING');
-    if (typeof task.dispatchTerminalId !== 'string') {
-      if (task.stopReason === 'authorization-revoked') return this.end('STREAM_REVOKED');
-      if (task.releaseRequested || task.exitConfirmed ||
-          ['stopped', 'released', 'failed', 'rejected'].includes(String(task.status))) return this.end('STREAM_CLOSED');
-      return this.waiting(task);
-    }
-    if (!this.route || this.generation !== status.generation) {
-      this.route = { taskId: this.taskId, attemptId: this.attemptId, terminalId: task.dispatchTerminalId,
-        subscriptionId: randomUUID().replaceAll('-', '') };
-      this.generation = status.generation;
-      this.offset = 0;
-      this.subscribed = false;
-    }
-    try {
-      if (!this.subscribed) {
-        await this.collaboration.dispatchStream({
-          operation: 'subscribe', ...this.route, afterSequence: this.sequence,
-        }, this.signal.signal);
-        this.subscribed = true;
-      }
-      const raw = await this.collaboration.dispatchStream({
-        operation: 'read', ...this.route, offset: this.offset,
-      }, this.signal.signal);
-      const result = pageSchema.safeParse(raw);
-      if (!result.success) return this.end('STREAM_PROTOCOL_ERROR');
-      const { frames } = result.data;
-      let offset = this.offset;
-      let sequence = this.sequence;
-      for (const frame of frames) {
-        if (frame.offset !== offset + 1 ||
-            (frame.kind === 'snapshot' ? frame.afterSequence !== null :
-              sequence === null || frame.afterSequence !== sequence || frame.sequence <= sequence)) {
-          return this.end('STREAM_PROTOCOL_ERROR');
-        }
-        offset = frame.offset;
-        sequence = frame.sequence;
-      }
-      this.offset = offset;
-      this.sequence = sequence;
-      return { ...result.data, state: sequence === null ? 'waiting' : 'streaming' };
-    } catch (error) {
-      if (this.closed) return { state: 'closed', code: this.closed };
-      if (error instanceof HubHttpError) {
-        const { code, status: httpStatus } = error;
-        if (code === 'SUBSCRIPTION_CLOSED' || code === 'STREAM_CURSOR_INVALID') {
-          await this.dropRoute();
-          if (code === 'STREAM_CURSOR_INVALID') this.sequence = null;
-        } else if (code === 'STREAM_UNAVAILABLE') {
-          return this.waiting(task);
-        } else if (httpStatus >= 400 && httpStatus < 500 &&
-            httpStatus !== 408 && httpStatus !== 429 && code !== 'CONNECTION_GENERATION_CHANGED') {
-          return this.end(code ?? 'STREAM_UNAVAILABLE');
-        }
-      }
-      return { state: 'reconnecting' };
+    if (task.stopReason === 'authorization-revoked') return this.end('STREAM_REVOKED');
+    if (task.releaseRequested || task.exitConfirmed ||
+        ['stopped', 'released', 'failed', 'rejected'].includes(String(task.status))) return this.end('STREAM_CLOSED');
+    this.emit({ state: this.applied > 0n ? 'streaming' : 'waiting', dispatchId: String(task.remoteDispatchId ?? ''),
+      takenOver: task.takenOver === true, frames: [] });
+    if (typeof task.dispatchTerminalId !== 'string') return;
+    if (this.subscriptionId && this.terminalId !== task.dispatchTerminalId) return this.end('STALE_STREAM_BINDING');
+    if (this.pending || this.subscriptionId && this.generation === status.generation) return;
+    this.terminalId = task.dispatchTerminalId;
+    this.generation = status.generation;
+    const subscriptionId = this.subscriptionId = randomUUID().replaceAll('-', '');
+    this.pending = this.collaboration.streamCommand('stream.subscribe', {
+      subscriptionId, taskId: this.taskId, attemptId: this.attemptId, terminalId: this.terminalId,
+    }).catch(error => {
+      if (this.closed || this.subscriptionId !== subscriptionId) return;
+      this.subscriptionId = undefined;
+      if (error instanceof HubHttpError && error.code === 'CONNECTION_GENERATION_CHANGED') return;
+      this.end(error instanceof HubHttpError ? error.code ?? 'STREAM_UNAVAILABLE' : 'STREAM_UNAVAILABLE');
+    }).finally(() => {
+      this.pending = undefined;
+      if (!this.closed && this.collaboration.getStatus().generation !== this.generation) this.update();
+    });
+  }
+
+  private notice(notice: StreamNotice) {
+    if (this.closed || !('subscriptionId' in notice) || notice.subscriptionId !== this.subscriptionId) return;
+    if (notice.type === 'stream_closed') this.end(notice.code);
+    if (notice.type === 'stream_route') {
+      if (notice.streamId) this.bind(notice.streamId);
+      else { this.detach(); this.emit({ state: 'reconnecting' }); }
     }
   }
 
-  private waiting(task: HubEntity): RemoteTerminalPage {
-    return { state: 'waiting', frames: [], dispatchId: String(task.remoteDispatchId ?? ''), takenOver: task.takenOver === true };
+  private detach() {
+    void this.channel?.close();
+    this.channel = undefined;
+    this.received = this.applied = this.outgoing = 0n;
   }
 
-  private end(code: string): RemoteTerminalPage {
-    this.closed = code;
+  private bind(streamId: string) {
+    if (this.channel?.streamId === streamId || this.closed) return;
+    this.detach();
+    const peer = this.collaboration.getTask(this.taskId)?.targetDeviceId;
+    if (typeof peer !== 'string') return this.end('STREAM_UNAVAILABLE');
+    let transport;
+    try { transport = this.collaboration.openPeerChannel(streamId, peer, 'initiator'); }
+    catch { this.emit({ state: 'reconnecting' }); return; }
+    const { relay, channel } = transport;
+    this.channel = channel;
+    relay.onError(error => this.end(error.code));
+    channel.onFrame(frame => this.deliver(frame));
+    channel.onAvailability(ready => {
+      if (this.channel !== channel) return;
+      if (ready) this.ack();
+      else this.emit({ state: 'reconnecting' });
+    });
+  }
+
+  private deliver(frame: PeerDataFrame) {
+    const body = Buffer.from(frame.payload);
+    let next: RemoteTerminalFrame;
+    if (frame.frameType === FrameType.SNAPSHOT || frame.frameType === FrameType.RESIZE) {
+      const header = frame.frameType === FrameType.SNAPSHOT ? 5 : 4;
+      if (body.length < header || (header === 4 && body.length !== 4)) return this.end('STREAM_PROTOCOL_ERROR');
+      const cols = body.readUInt16BE(), rows = body.readUInt16BE(2);
+      if (!cols || !rows || cols > 500 || rows > 500 || (header === 5 && body[4]! > 1)) {
+        return this.end('STREAM_PROTOCOL_ERROR');
+      }
+      next = { kind: header === 5 ? 'snapshot' : 'resize', cols, rows,
+        sequence: String(frame.sequence), data: body.subarray(header).toString('base64') };
+    } else if (frame.frameType === FrameType.OUTPUT && this.received > 0n) {
+      next = { kind: 'output', sequence: String(frame.sequence), data: body.toString('base64') };
+    } else return this.end('STREAM_PROTOCOL_ERROR');
+    this.received = frame.sequence;
+    const task = this.collaboration.getTask(this.taskId);
+    this.emit({ state: 'streaming', streamId: frame.streamId, dispatchId: String(task?.remoteDispatchId ?? ''),
+      takenOver: task?.takenOver === true, frames: [next] });
+  }
+
+  acknowledge(streamId: string, sequence: string) {
+    if (this.channel?.streamId !== streamId || !/^\d{1,20}$/.test(sequence)) return;
+    const cursor = BigInt(sequence);
+    if (cursor > this.received || cursor <= this.applied) return;
+    this.applied = cursor;
+    this.ack();
+  }
+
+  private ack() {
+    const channel = this.channel;
+    if (!channel) return;
+    void channel.send({ streamId: channel.streamId, frameType: FrameType.ACK_FLOW,
+      sequence: ++this.outgoing, payload: flowPayload(this.applied) }).catch(() => {});
+  }
+
+  private end(code: string) {
+    this.emit({ state: 'closed', code });
     void this.close();
-    return { state: 'closed', code };
   }
 
-  private async dropRoute(): Promise<void> {
-    const route = this.route;
-    this.route = undefined;
+  async close() {
+    if (this.closed) return;
+    this.closed = true;
+    for (const stop of this.cleanup) stop();
+    this.detach();
+    await this.pending;
     const status = this.collaboration.getStatus();
-    if (route && status.connected && status.generation === this.generation && this.account === accountKey(status)) {
-      await this.collaboration.dispatchStream({
-        operation: 'close', ...route,
-      }, AbortSignal.timeout(1000)).catch(() => undefined);
+    if (this.subscriptionId && status.connected && status.generation === this.generation &&
+        accountKey(status) === this.account) {
+      await this.collaboration.streamCommand('stream.unsubscribe', { subscriptionId: this.subscriptionId }).catch(() => {});
     }
-  }
-
-  async close(): Promise<void> {
-    this.closed ??= 'SUBSCRIPTION_CLOSED';
-    this.signal.abort();
-    await this.dropRoute();
   }
 }

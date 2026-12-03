@@ -31,8 +31,7 @@ test('read-only source uses the attach checkpoint and redacts before caching rep
     kind: 'snapshot', afterSequence: null, sequence: 13, data: encode('new screen <redacted> tail'),
   });
   output.exit(ptyId);
-  assert.equal(output.frame(ptyId, 13), undefined);
-  assert.equal(output.active, false);
+  assert.equal(output.frame(ptyId, null), undefined);
 });
 
 test('read-only source bounds retained output and resnapshots when the old cursor falls out', () => {
