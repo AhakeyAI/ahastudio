@@ -10,6 +10,7 @@ import {
 } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { migrateSettings, type LegacySettings } from './settings-migration.js';
+import { normalizeVerificationSettings, type VerificationRepoConfig } from './orchestration/verification-config.js';
 
 export interface VoicePrint {
   embedding: number[];
@@ -55,6 +56,8 @@ export interface OrchestrationSettings {
   peerMessagingMode: OrchestrationPeerMessagingMode;
   codexAppServerPilot?: boolean;
   agentProfiles: Record<string, OrchestrationAgentProfile>;
+  /** Host verification per repository root (`verificationRepoKey`), edited only in the settings UI. */
+  verification?: Record<string, VerificationRepoConfig>;
 }
 
 export const DEFAULT_ORCHESTRATION_SETTINGS: OrchestrationSettings = {
@@ -139,6 +142,8 @@ export function normalizeOrchestrationSettings(
     peerMessagingMode,
     ...(typeof raw.codexAppServerPilot === 'boolean' ? { codexAppServerPilot: raw.codexAppServerPilot } : {}),
     agentProfiles,
+    ...(raw.verification && Object.keys(normalizeVerificationSettings(raw.verification)).length > 0
+      ? { verification: normalizeVerificationSettings(raw.verification) } : {}),
   };
 }
 

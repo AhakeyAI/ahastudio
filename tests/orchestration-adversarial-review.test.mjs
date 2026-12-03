@@ -116,6 +116,7 @@ async function createRepoHarness(t, opts = {}) {
     isMcpEnabledForCli: () => true,
     confirmPublication: opts.confirmPublication ?? (async () => true),
     getReviewPolicy: () => opts.reviewPolicy ?? 'strict',
+    getVerificationConfig: () => (typeof opts.verificationConfig === 'function' ? opts.verificationConfig() : opts.verificationConfig) ?? null,
     getConfirmMode: () => typeof opts.confirmMode === 'function' ? opts.confirmMode() : opts.confirmMode ?? 'chat-and-guard',
     getDefaultWorktree: () => true,
     getDefaultCwd: () => repo,
@@ -2745,6 +2746,78 @@ test('a reviewer spawn failure does not leave a dispatchable review task behind'
   );
 });
 
+const passingVerification = {
+  policy: 'off', copyIgnored: [],
+  commands: [{ name: 'unit', command: `${JSON.stringify(process.execPath)} -e "process.exit(0)"`, timeoutMs: 60_000, required: true }],
+};
+
+async function settledVerification(store, runId, predicate) {
+  for (let n = 0; n < 600; n++) {
+    const records = store.listVerifications({ runId });
+    const match = records.find(predicate);
+    if (match && !records.some((r) => r.status === 'queued' || r.status === 'running')) return match;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  throw new Error('verification did not settle');
+}
+
+test('host verification precedes review: a failing snapshot cannot start review, rework passes, review and merge follow, Run-level verification gates finalize', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'aha-adv-verify-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 30, retryDelay: 100 }));
+  const check = join(dir, 'check.js');
+  writeFileSync(check, "process.exit(require('fs').readFileSync('feature.ts', 'utf8').includes('hello') ? 0 : 1);");
+  const verificationConfig = {
+    policy: 'required', copyIgnored: [],
+    commands: [{ name: 'feature', command: `${JSON.stringify(process.execPath)} ${JSON.stringify(check)}`, timeoutMs: 60_000, required: true }],
+  };
+  const { service, store, run } = await createRepoHarness(t, { confirmMode: 'auto', verificationConfig });
+  const common = { from: 'local-coord', callerPaneId: 'local-coord', runId: run.id, userInitiated: true };
+  const impl = await service.delegateTask({ ...common, role: 'backend', task: 'Make greet() return hello', agent: 'codex', worktree: true });
+  writeFileSync(join(impl.worktreePath, 'feature.ts'), 'export function greet() { return "typo"; }');
+  await service.workerDoneByPane(impl.ptyId, { outcome: 'completed', summary: 'done' });
+
+  // 1. report_done(completed) queued verification automatically; it fails and the Coordinator is told once.
+  const failed = await settledVerification(store, run.id, (r) => r.status === 'failed');
+  assert.equal(failed.trigger, 'auto');
+  assert.equal(failed.dispatchId, impl.dispatch.id);
+  const notices = store.listBoardPosts(run.id).filter((p) => p.subject.startsWith('验证 @backend'));
+  assert.equal(notices.length, 1);
+  assert.deepEqual(notices[0].mentions, ['coordinator'], 'verification never wakes the Worker');
+
+  // 2. Verification precedes review: no reviewer starts on a snapshot that failed.
+  const blockedReview = await service.delegateTask({ ...common, role: 'review-1', reviewOf: 'backend' }).catch((error) => error);
+  assert.ok(blockedReview instanceof Error, 'review start must be rejected');
+  assert.match(blockedReview.message, /对抗评审启动被拦截/);
+  assert.equal(store.listDispatches({ runId: run.id }).filter((d) => d.reviewOfDispatchId).length, 0);
+  const blockedMerge = await service.workerIntegrate({ dispatchId: impl.dispatch.id, releaseAfter: false }, 'local-coord').catch((error) => error);
+  assert.equal(blockedMerge.data?.reason, 'verification_required');
+
+  // 3. The Coordinator forwards the failure; the reworked snapshot passes.
+  const rework = await service.messageWorkerByRole('local-coord', { role: 'backend', message: 'Fix the failing feature check.' });
+  writeFileSync(join(rework.dispatch.worktreePath, 'feature.ts'), 'export function greet() { return "hello"; }');
+  await service.workerDoneByPane(rework.dispatch.assigneePaneId, { outcome: 'completed', summary: 'fixed' });
+  const passed = await settledVerification(store, run.id, (r) => r.dispatchId === rework.dispatch.id && r.status === 'passed');
+  assert.notEqual(passed.snapshotOid, failed.snapshotOid);
+
+  // 4. Review and merge proceed normally on the verified snapshot.
+  const rev = await service.delegateTask({ ...common, role: 'review-1', reviewOf: 'backend' });
+  assert.equal(rev.dispatch.reviewSnapshotOid, passed.snapshotOid);
+  await service.workerDoneByPane(rev.ptyId, { outcome: 'completed', summary: 'ok', verdict: 'pass' });
+  assert.equal(store.getDispatchContext(rework.dispatch.id).reviewStatus, 'passed');
+  const merged = await service.workerIntegrate({ dispatchId: rework.dispatch.id, releaseAfter: false }, 'local-coord');
+  assert.equal(merged.integrated, true);
+  assert.equal(merged.usedRunIntegrationBranch, true);
+
+  // 5. Run-level final verification binds the integration branch head before publication.
+  await assert.rejects(service.runFinalizeIntegration({ runId: run.id }, 'local-coord'), /Run 收尾发布被拦截/);
+  const runRecord = await settledVerification(store, run.id, (r) => r.scope === 'run' && r.status === 'passed');
+  assert.equal(runRecord.snapshotOid, store.requireRun(run.id).integrationHeadCommit);
+  const overview = service.getRunOverview(run.id);
+  assert.equal(overview.runVerification.status, 'passed');
+  const final = await service.runFinalizeIntegration({ runId: run.id }, 'local-coord');
+  assert.equal(final.integrated, true);
+});
+
 for (const reviewPolicy of ['strict', 'coordinator']) {
   test(`U1a clean main, bound decisions and immutable skips under ${reviewPolicy}`, async t => {
     const confirmations = [];
@@ -2752,6 +2825,7 @@ for (const reviewPolicy of ['strict', 'coordinator']) {
     const { service, store, repo, run, baseHead } = await createRepoHarness(t, {
       confirmMode: 'auto', reviewPolicy,
       confirmPublication: async proof => { confirmations.push(proof); return consent; },
+      verificationConfig: reviewPolicy === 'coordinator' ? passingVerification : null,
     });
     const impl = await service.delegateTask({ from: 'local-coord', runId: run.id, role: 'builder', task: 'Change two modules', worktree: true });
     writeFileSync(join(impl.worktreePath, 'feature.ts'), 'export const feature = 1;\n');
@@ -2759,6 +2833,11 @@ for (const reviewPolicy of ['strict', 'coordinator']) {
     await service.workerDoneByPane(impl.ptyId, { outcome: 'completed', summary: 'done' });
     const dispatchId = impl.dispatch.id;
     const { snapshotOid } = await service.workerDiff({ dispatchId }, 'local-coord');
+    // Red line 15: skipping review of this L1 snapshot is only possible with a passed host verification.
+    if (reviewPolicy === 'coordinator') {
+      const { verification } = await service.verificationStart({ dispatchId }, 'local-coord');
+      assert.equal((await service.verification.waitFor(verification.id)).status, 'passed');
+    }
     const integrate = patch => service.workerIntegrate({ dispatchId, releaseAfter: false, ...patch }, 'local-coord');
     const reason = 'Compared both module interfaces';
     await assert.rejects(integrate({ expectedSnapshotOid: snapshotOid }));

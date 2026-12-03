@@ -93,6 +93,11 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   `board-service.ts`, `review-service.ts`, `integration-service.ts`, `delegation-service.ts` and
   `worker-lifecycle-service.ts` (receipt text: `orchestration-text-views.ts`). Each sub-service reaches
   the service only through its explicit `*Host` interface and imports it as a type only.
+- Host verification (red lines 12/13/15): `verification-config.ts` (app-side per-repo settings,
+  `configHash`), `verification-runner.ts` (shell command, process-tree kill, output redaction,
+  `copyIgnored` with link checks) and `verification-service.ts` (serial queue, detached `_verify-*`
+  worktree cleaned via `verify_worktree.cleanup`, records in `state.verifications`, gates used by
+  `integration-service.ts` and review start). Commands come only from the settings UI, never from the repo.
 - `cleanup-outbox.ts` in `electron/orchestration/` persists and retries only Git cleanup intents; `cleanup-git.ts` verifies ownership, worktree identity, liveness fences and branch CAS.
 - `run-overview.ts` derives the Board overview (member lifecycle, delivery threads, visuals, alerts) and
   `board-assets.ts` resolves `Screenshot:` board lines by asset id inside the run's workspaces;

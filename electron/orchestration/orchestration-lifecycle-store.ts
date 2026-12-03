@@ -44,6 +44,7 @@ import {
   type OrchestrationResumeClaim,
   type OrchestrationWorkerHandoff,
   type OrchestrationObservationFact,
+  type OrchestrationVerificationRecord,
   type OrchestrationRunIntegrationStatus,
   type OrchestrationRunRecord,
   type OrchestrationStartObservation,
@@ -66,6 +67,13 @@ import { type OrchestrationStoreContext, OrchestrationStoreSlice } from './orche
 /** Bounds on the append-only observation log. */
 const MAX_FACTS_PER_RUN = 400;
 const MAX_FACTS = 4_000;
+/** Bounds on settled verification records; the newest are kept. */
+const MAX_VERIFICATIONS_PER_RUN = 50;
+const MAX_VERIFICATIONS = 500;
+
+function cloneVerification(record: OrchestrationVerificationRecord): OrchestrationVerificationRecord {
+  return { ...record, results: record.results.map((result) => ({ ...result })) };
+}
 
 type ReleaseOptions = { keepPane?: boolean; keepWorktree?: boolean; keepBranch?: boolean };
 
@@ -915,7 +923,7 @@ export class OrchestrationLifecycleStore extends OrchestrationStoreSlice {
       } else {
         releaseDispatch(ctx, now, { keepPane: true, ...(entry.deleteBranch ? { keepBranch: false } : {}) });
       }
-    } else if (run?.integrationStatus === 'finalized') {
+    } else if (entry.kind === 'run_branch.cleanup' && run?.integrationStatus === 'finalized') {
       run.integrationWorktreePath = null;
       if (entry.deleteBranch) run.integrationBranch = null;
       run.updatedAt = now;
@@ -966,6 +974,49 @@ export class OrchestrationLifecycleStore extends OrchestrationStoreSlice {
     if (statusChanged) this.recordHandoffFact(handoff);
     this.persist();
     return { ...handoff };
+  }
+
+  createVerification(
+    input: Omit<OrchestrationVerificationRecord, 'id' | 'createdAt' | 'startedAt' | 'endedAt' | 'announcedAt' | 'hostId' | 'results' | 'status'>,
+  ): OrchestrationVerificationRecord {
+    const record: OrchestrationVerificationRecord = {
+      ...input, id: `verify-${randomUUID()}`, status: 'queued', results: [],
+      createdAt: this.now(), startedAt: null, endedAt: null, announcedAt: null, hostId: 'local',
+    };
+    this.state.verifications.set(record.id, record);
+    // Keep the newest records; queued and running ones are never dropped.
+    const settled = [...this.state.verifications.values()]
+      .filter((r) => r.status !== 'queued' && r.status !== 'running');
+    const forRun = settled.filter((r) => r.runId === record.runId);
+    for (const old of forRun.slice(0, Math.max(0, forRun.length - MAX_VERIFICATIONS_PER_RUN))) this.state.verifications.delete(old.id);
+    const all = settled.filter((r) => this.state.verifications.has(r.id));
+    for (const old of all.slice(0, Math.max(0, all.length - MAX_VERIFICATIONS))) this.state.verifications.delete(old.id);
+    this.persist();
+    return cloneVerification(record);
+  }
+
+  updateVerification(
+    id: string,
+    patch: Partial<Pick<OrchestrationVerificationRecord, 'status' | 'results' | 'error' | 'worktreeName' | 'startedAt' | 'endedAt' | 'announcedAt'>>,
+  ): OrchestrationVerificationRecord | undefined {
+    const record = this.state.verifications.get(id);
+    if (!record) return undefined;
+    Object.assign(record, patch, patch.results ? { results: patch.results.map((r) => ({ ...r })) } : {});
+    if (record.error) record.error = this.security.redactDispatchCredentials(record.error).slice(0, 1000);
+    this.persist();
+    return cloneVerification(record);
+  }
+
+  getVerification(id: string): OrchestrationVerificationRecord | undefined {
+    const record = this.state.verifications.get(id);
+    return record && cloneVerification(record);
+  }
+
+  listVerifications(filter: { runId?: string; dispatchId?: string; scope?: OrchestrationVerificationRecord['scope'] } = {}): OrchestrationVerificationRecord[] {
+    return [...this.state.verifications.values()]
+      .filter((r) => (!filter.runId || r.runId === filter.runId) && (!filter.dispatchId || r.dispatchId === filter.dispatchId) &&
+        (!filter.scope || r.scope === filter.scope))
+      .map(cloneVerification);
   }
 
   listWorkerHandoffs(filter: { runId?: string; status?: OrchestrationWorkerHandoff['status'] } = {}): OrchestrationWorkerHandoff[] {

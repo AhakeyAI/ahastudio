@@ -11,6 +11,7 @@ import type {
 import { AgentHooksPanel } from './AgentHooksPanel';
 import { AgentMcpPanel } from './AgentMcpPanel';
 import { CodexRuntimePanel } from './CodexRuntimePanel';
+import { VerificationSettingsPanel } from './VerificationSettingsPanel';
 
 const DEFAULT_ORCHESTRATION_SETTINGS: OrchestrationSettings = {
   reviewPolicy: 'strict',
@@ -289,6 +290,9 @@ export function CliAgentSettingsPanel() {
             </label>
           </div>
         </section>
+      )}
+      {orchApi && (
+        <VerificationSettingsPanel settings={orchSettings} saving={orchSaving} onSave={persistOrchestrationPatch} />
       )}
 
       <section className="settings-card">

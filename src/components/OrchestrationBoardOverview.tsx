@@ -17,6 +17,7 @@ import {
   memberLifecycleDetail,
   screenshotLabels,
   threadChips,
+  verificationChip,
 } from '../lib/orchestration-overview-model';
 import './orchestration-board-overview.css';
 
@@ -166,6 +167,8 @@ export interface OrchestrationBoardOverviewProps {
   busyId: string | null;
   canRetire: boolean;
   canResolveCleanup: boolean;
+  canVerify?: boolean;
+  onVerify?: (target: { dispatchId: string; role: string | null } | { run: true }) => void;
   onRetire: (member: RunOverviewMember) => void;
   onRelease: (member: RunOverviewMember) => void;
   onResolveCleanup: (entry: OrchestrationCleanupAttention, action: 'recheck' | 'dismiss') => void;
@@ -225,6 +228,19 @@ export function OrchestrationBoardOverview(props: OrchestrationBoardOverviewProp
           ))}
           {overview.headSeq > 0 && <span className="obp-overview-dim">看板 #{overview.headSeq}</span>}
         </div>
+        {(overview.runVerification.status !== 'none' || overview.integrationStatus === 'active') && (
+          <div className="obp-overview-chips">
+            {(() => {
+              const chip = verificationChip(overview.runVerification, 'Run 级验证');
+              return chip ? <span className={`obp-stage-pill tone-${chip.tone}`}>{chip.label}</span> : <span className="obp-overview-dim">Run 级验证：未运行</span>;
+            })()}
+            {props.canVerify && overview.integrationStatus === 'active' && (
+              <button type="button" className="wrp-btn obp-btn-sm" disabled={busyId === 'verify:run'} onClick={() => props.onVerify?.({ run: true })}>
+                验证集成分支
+              </button>
+            )}
+          </div>
+        )}
       </section>
 
       {alerts > 0 && (
@@ -268,6 +284,12 @@ export function OrchestrationBoardOverview(props: OrchestrationBoardOverviewProp
                 <span className="obp-overview-dim">评审 {thread.reviewerRoles.map((r) => `@${r}`).join(' ')}</span>
               )}
               {thread.screenshots > 0 && <span className="obp-overview-dim"><ImageIcon size={10} /> {thread.screenshots}</span>}
+              {props.canVerify && thread.dispatchId && thread.taskStatus === 'completed' && thread.integrationStatus !== 'merged' && (
+                <button type="button" className="wrp-btn obp-btn-sm" disabled={busyId === `verify:${thread.dispatchId}`}
+                  onClick={() => props.onVerify?.({ dispatchId: thread.dispatchId!, role: thread.role })}>
+                  {thread.verification.status === 'none' ? '验证' : '重新验证'}
+                </button>
+              )}
             </div>
           </div>
         ))}

@@ -260,6 +260,11 @@ test('report_done: the successful MCP receipt already has a durable task, dispat
   assertNoAutomaticWork(h, h.app);
 });
 
+const passingVerification = {
+  policy: 'off', copyIgnored: [],
+  commands: [{ name: 'unit', command: `${JSON.stringify(process.execPath)} -e "process.exit(0)"`, timeoutMs: 30_000, required: true }],
+};
+
 function ownedWorker(app, repo, run, { headless = false } = {}) {
   const branch = 'aha/worker/author';
   const tree = join(repo, '..', 'repo.aha-worktrees', 'author');
@@ -279,13 +284,18 @@ for (const reviewPolicy of ['strict', 'coordinator']) for (const finalize of [fa
   for (const published of [false, true]) {
     const operation = finalize ? 'Run finalization' : 'Worker integration';
     test(`${operation} (${reviewPolicy}): crash ${published ? 'after' : 'before'} Git publication`, options, async t => {
-      const h = crashHarness(t, { gitRepo: true, reviewPolicy });
+      // Red line 15: a Coordinator skipping review needs a passed host verification of the snapshot.
+      const h = crashHarness(t, { gitRepo: true, reviewPolicy, verificationConfig: reviewPolicy === 'coordinator' ? passingVerification : null });
       const { app, repo } = h;
       const run = newRun(app);
       const worker = ownedWorker(app, repo, run);
       writeFileSync(join(worker.worktreePath, 'artifact.txt'), 'unique contribution\n');
       git(worker.worktreePath, 'add', 'artifact.txt');
       git(worker.worktreePath, 'commit', '-m', 'worker change');
+      if (reviewPolicy === 'coordinator') {
+        const { verification } = await app.service.verificationStart({ dispatchId: worker.id });
+        assert.equal((await app.service.verification.waitFor(verification.id)).status, 'passed');
+      }
       const integrate = targetBranch => app.service.workerIntegrate({
         dispatchId: worker.id, mode: 'squash', targetBranch, releaseAfter: false, force: reviewPolicy === 'strict',
         ...(reviewPolicy === 'coordinator' ? { skipReviewReason: 'Checked generated artifact', expectedSnapshotOid: git(worker.worktreePath, 'rev-parse', 'HEAD') } : {}),
@@ -545,4 +555,46 @@ test('a throwing cleanup completion preserves ownership until replay can record 
   assert.equal(reclaimed.ownsWorktree, false);
   assert.equal(reclaimed.ownsBranch, false);
   assertNoAutomaticWork(h, restarted);
+});
+
+test('verification: crash while a command runs leaves an interrupted record, a cleaned worktree and one notice', options, async t => {
+  const quick = `${JSON.stringify(process.execPath)} -e "process.exit(0)"`;
+  const slow = `${JSON.stringify(process.execPath)} -e "setTimeout(() => {}, 3000)"`;
+  const h = crashHarness(t, { gitRepo: true, verificationConfig: {
+    policy: 'required', copyIgnored: [],
+    commands: [{ name: 'quick', command: quick, timeoutMs: 30_000, required: true }, { name: 'slow', command: slow, timeoutMs: 30_000, required: true }],
+  } });
+  const { app, repo } = h;
+  const run = newRun(app);
+  const worker = ownedWorker(app, repo, run);
+  writeFileSync(join(worker.worktreePath, 'artifact.txt'), 'change');
+  await app.store.flushDurable();
+  // Cut on the write that records the first command's result, while the worktree exists.
+  const hit = app.arm('persist', { when: store => store.listVerifications().some(r => r.status === 'running' && r.results.length === 1) });
+  const { verification } = await app.service.verificationStart({ dispatchId: worker.id });
+  await hit;
+  const onDisk = h.disk().verifications.find(r => r.id === verification.id);
+  assert.equal(onDisk.status, 'running');
+  const worktree = join(repo, '..', 'repo.aha-worktrees', onDisk.worktreeName);
+  assert.ok(existsSync(worktree), 'verification worktree existed at the cut');
+  const settle = async app => {
+    for (let n = 0; n < 200 && (existsSync(worktree) || !app.store.getVerification(verification.id)?.announcedAt); n++) {
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+  };
+  const restarted = await h.restart({ settle });
+  const record = restarted.store.getVerification(verification.id);
+  assert.equal(record.status, 'interrupted');
+  assert.equal(existsSync(worktree), false, 'interrupted verification worktree went through the cleanup outbox');
+  assert.ok(record.announcedAt);
+  assert.equal(restarted.store.listBoardPosts(run.id).filter(p => p.subject.includes('被中断')).length, 1);
+  // Only the Coordinator is told (red line 10); no Worker is started or prompted.
+  assert.deepEqual(h.starts.filter(event => event.epoch === restarted.generation), []);
+  assert.deepEqual(h.deliveries.filter(event => event.epoch === restarted.generation && event.target !== 'coord'), []);
+  // Nothing re-ran by itself; a merge still needs a passed record, and a re-run is allowed.
+  assert.equal(restarted.store.listVerifications().length, 1);
+  await assert.rejects(restarted.service.workerIntegrate({ dispatchId: worker.id, releaseAfter: false, force: false }), /宿主验证/);
+  const rerun = restarted.store.listVerifications().find(r => r.id !== verification.id);
+  assert.ok(rerun, 'the gate queued a fresh verification for the interrupted snapshot');
+  assert.equal((await restarted.service.verification.waitFor(rerun.id)).status, 'passed');
 });

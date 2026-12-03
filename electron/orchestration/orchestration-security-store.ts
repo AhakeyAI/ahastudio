@@ -245,6 +245,9 @@ export class OrchestrationSecurityStore extends OrchestrationStoreSlice {
     for (const [id, handoff] of this.state.workerHandoffs.entries()) {
       if (deletedRunIds.has(handoff.runId)) this.state.workerHandoffs.delete(id);
     }
+    for (const [id, record] of this.state.verifications.entries()) {
+      if (deletedRunIds.has(record.runId)) this.state.verifications.delete(id);
+    }
     this.state.cleanupOutbox = this.state.cleanupOutbox.filter(e => !deletedRunIds.has(e.runId));
     this.state.observationFacts = this.state.observationFacts.filter((fact) => !deletedRunIds.has(fact.runId));
     for (const [id, d] of this.state.deliveries.entries()) {
@@ -330,6 +333,7 @@ export class OrchestrationSecurityStore extends OrchestrationStoreSlice {
       this.state.resumeClaims.clear();
       this.state.workerHandoffs.clear();
       this.state.observationFacts = [];
+      this.state.verifications.clear();
     } else if (scope === 'tasks') {
       removed.tasks = this.state.tasks.size;
       removed.dispatches = this.state.dispatches.size;
@@ -344,6 +348,7 @@ export class OrchestrationSecurityStore extends OrchestrationStoreSlice {
       this.state.resumeClaims.clear();
       this.state.workerHandoffs.clear();
       this.state.observationFacts = [];
+      this.state.verifications.clear();
     } else {
       removed.messages = this.state.messages.size;
       this.state.boardReadersByMessageId.clear();

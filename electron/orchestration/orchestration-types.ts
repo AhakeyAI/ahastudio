@@ -733,7 +733,58 @@ export interface OrchestrationWorkerHandoff {
 
 export type OrchestrationObservationFactKind =
   | 'turn_started' | 'turn_completed' | 'approval' | 'native_question' | 'snapshot'
-  | 'dormant' | 'resumed' | 'handoff' | 'integrated' | 'wave_started' | 'cleanup_dismissed' | 'review_decision' | 'single_cli_review';
+  | 'dormant' | 'resumed' | 'handoff' | 'integrated' | 'wave_started' | 'cleanup_dismissed' | 'review_decision' | 'single_cli_review'
+  | 'verification';
+
+/** Verification policy for one repository: gate merges (`required`), report only (`advisory`), or `off`. */
+export type OrchestrationVerificationPolicy = 'required' | 'advisory' | 'off';
+export type OrchestrationVerificationScope = 'worker' | 'run';
+/**
+ * `interrupted`: AhaStation stopped while the record was queued or running; it may be re-run.
+ * `error`: the host could not run the commands at all (worktree, copy or spawn failure).
+ */
+export type OrchestrationVerificationStatus = 'queued' | 'running' | 'passed' | 'failed' | 'error' | 'interrupted';
+
+export interface OrchestrationVerificationCommandResult {
+  name: string;
+  required: boolean;
+  exitCode: number | null;
+  durationMs: number;
+  timedOut: boolean;
+  /** Redacted, size-capped end of the combined stdout/stderr. */
+  outputTail: string;
+}
+
+/**
+ * A host-run verification of one immutable snapshot (red line 12). It only counts for its
+ * `snapshotOid` and the `configHash` it ran with; any change to either makes it stale.
+ */
+export interface OrchestrationVerificationRecord {
+  id: string;
+  runId: string;
+  /** The implementation dispatch for `worker` scope; null for `run` scope. */
+  dispatchId: string | null;
+  scope: OrchestrationVerificationScope;
+  snapshotOid: string;
+  configHash: string;
+  policy: OrchestrationVerificationPolicy;
+  status: OrchestrationVerificationStatus;
+  results: OrchestrationVerificationCommandResult[];
+  /** Host-side failure detail (status `error` / `interrupted`), redacted. */
+  error?: string;
+  trigger: 'auto' | 'manual';
+  /** Main repository root on `hostId`; command output never contains paths outside the worktree. */
+  repoRootPath: string;
+  /** Directory name of the detached verification worktree next to the repository (`_verify-*`). */
+  worktreeName: string | null;
+  createdAt: string;
+  startedAt: string | null;
+  endedAt: string | null;
+  /** When the Coordinator was told the result; it is told once. */
+  announcedAt: string | null;
+  hostId: 'local';
+  actor: 'orchestrator' | 'coordinator' | 'person';
+}
 
 /**
  * Append-only record of something that happened to a Worker attempt, for audit and recovery.
@@ -774,6 +825,7 @@ export interface OrchestrationPersistedState {
   cleanupOutbox?: import('./cleanup-outbox.js').OrchestrationCleanupOutboxEntry[];
   observationFacts?: OrchestrationObservationFact[];
   nextObservationFactSeq?: number;
+  verifications?: OrchestrationVerificationRecord[];
 }
 
 export type OrchestrationPersistenceStatus = 'ok' | 'write_failed' | 'recovered_from_backup' | 'state_unreadable' | 'read_only';
@@ -809,4 +861,5 @@ export interface OrchestrationSnapshot {
   activeCoordinatorRun: OrchestrationCoordinatorRunRecord | null;
   currentRunByConsumer: Record<string, string>;
   persistenceHealth?: OrchestrationPersistenceHealth;
+  verifications?: OrchestrationVerificationRecord[];
 }

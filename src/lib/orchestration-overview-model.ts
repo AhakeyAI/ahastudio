@@ -5,6 +5,7 @@ import type {
   RunOverviewLifecycle,
   RunOverviewMember,
   RunOverviewThread,
+  RunOverviewVerification,
 } from '../types';
 
 export const LIFECYCLE_LABELS: Record<RunOverviewLifecycle, string> = {
@@ -18,6 +19,7 @@ export const CLEANUP_KIND_LABELS: Record<OrchestrationCleanupKind, string> = {
   'worker.stop_worktree': '停止时工作树',
   'review_worktree.cleanup': '评审工作树',
   'run_branch.cleanup': 'Run 集成分支',
+  'verify_worktree.cleanup': '验证工作树',
 };
 
 const STANDBY_LABELS = {
@@ -72,6 +74,25 @@ const INTEGRATION_LABELS: Record<string, string> = {
   skipped: '无需合入',
 };
 
+const VERIFICATION_LABELS: Record<string, { label: string; tone: 'ok' | 'warn' | 'error' | 'accent' | 'muted' }> = {
+  queued: { label: '验证排队中', tone: 'accent' },
+  running: { label: '验证中', tone: 'accent' },
+  passed: { label: '验证通过', tone: 'ok' },
+  failed: { label: '验证未通过', tone: 'error' },
+  error: { label: '验证无法执行', tone: 'error' },
+  interrupted: { label: '验证被中断', tone: 'warn' },
+  stale: { label: '验证已过期', tone: 'warn' },
+};
+
+/** Host verification chip, shown next to the review chip; null when nothing ran yet. */
+export function verificationChip(verification: RunOverviewVerification | undefined, prefix = '')
+  : { label: string; tone: 'ok' | 'warn' | 'error' | 'accent' | 'muted' } | null {
+  const entry = verification && VERIFICATION_LABELS[verification.status];
+  if (!entry) return null;
+  const failed = verification.status === 'failed' && verification.failed.length ? `：${verification.failed.join('、')}` : '';
+  return { label: `${prefix ? `${prefix} · ` : ''}${entry.label}${failed}`, tone: entry.tone };
+}
+
 export function threadBlockerCount(thread: RunOverviewThread): number {
   return thread.blockers.approvals + thread.blockers.questions + thread.blockers.gates;
 }
@@ -91,6 +112,8 @@ export function threadChips(thread: RunOverviewThread): Array<{ label: string; t
     const round = thread.reviewStatus === 'rejected' && thread.reviewRound ? ` R${thread.reviewRound}` : '';
     chips.push({ label: review + round, tone: thread.reviewStatus === 'passed' ? 'ok' : thread.reviewStatus === 'pending' ? 'accent' : thread.reviewStatus === 'escalated' ? 'error' : 'warn' });
   }
+  const verification = verificationChip(thread.verification);
+  if (verification) chips.push(verification);
   const integration = INTEGRATION_LABELS[thread.integrationStatus];
   if (integration) chips.push({ label: integration, tone: thread.integrationStatus === 'conflict' ? 'error' : thread.integrationStatus === 'merged' ? 'ok' : 'muted' });
   const parts = [
@@ -114,6 +137,8 @@ const FACT_LABELS: Record<string, string> = {
   integrated: '已合入',
   wave_started: '开始下一波',
   cleanup_dismissed: '放弃清理',
+  verification: '宿主验证',
+  review_decision: '评审决定',
 };
 
 export function describeFact(fact: RunOverviewFact): string {

@@ -22,6 +22,8 @@ import { formatCoordinatorSituation, type CoordinatorSituationWorker } from './c
 import { OrchestrationDelegationService } from './delegation-service.js';
 import { OrchestrationIntegrationService, type OrchestrationIntegrationHost } from './integration-service.js';
 import { OrchestrationReviewService } from './review-service.js';
+import { OrchestrationVerificationService } from './verification-service.js';
+import type { VerificationRepoConfig } from './verification-config.js';
 import {
   WorkerTimeline,
   type WorkerTimelineChange,
@@ -81,6 +83,7 @@ import {
   type OrchestrationTaskKind,
   type OrchestrationTaskRecord,
   type OrchestrationObservationFact,
+  type OrchestrationVerificationRecord,
   type OrchestrationTaskShowResult,
   type OrchestrationTaskStatus,
   type OrchestrationTaskWithDispatch,
@@ -124,6 +127,7 @@ import {
   normalizeReviewFindings,
 } from './adversarial-review.js';
 import {
+  captureWorkerSnapshotOid,
   detectReviewWorktreeMutation,
   inspectWorkerDiff,
   isGitCommitAncestor,
@@ -350,6 +354,8 @@ export interface OrchestrationServiceDependencies {
   }) => OrchestrationAgentSelectionResult;
   confirmPublication?: OrchestrationIntegrationHost['confirmPublication'];
   getReviewPolicy?: () => 'strict' | 'coordinator';
+  /** Person-confirmed host verification settings for a repository root (red line 13). */
+  getVerificationConfig?: (repoRootPath: string) => VerificationRepoConfig | null;
   getConfirmMode?: () => OrchestrationConfirmMode;
   getDefaultWorktree?: () => boolean;
   getPeerMessagingMode?: () => OrchestrationPeerMessagingMode;
@@ -437,6 +443,7 @@ export class OrchestrationService {
   private readonly delegation: OrchestrationDelegationService;
   private readonly integration: OrchestrationIntegrationService;
   private readonly review: OrchestrationReviewService;
+  readonly verification: OrchestrationVerificationService;
 
   private readonly agentStatusStore: AgentStatusStore;
   private readonly writePty: PtyWriteFn;
@@ -539,8 +546,22 @@ export class OrchestrationService {
         return dispatch ? this.workers.mutateWorkerResources(dispatch, fn) : this.integration.withRunIntegrationLock(e.runId, fn);
       },
     });
+    this.verification = new OrchestrationVerificationService({
+      cleanup: this.cleanup,
+      getConfig: repo => deps.getVerificationConfig?.(repo) ?? null,
+      emitChanged: (...args) => this.emitChanged(...args),
+      notifyCoordinator: (runId, message) => this.notifyTargetAndAliases(`run:${runId}`, message.type, message),
+      resolveRoleNameForDispatch: (...args) => this.delegation.resolveRoleNameForDispatch(...args),
+      disposed: () => this.disposed,
+      now: () => this.clock(),
+      get store() { return svc.store; },
+    });
     this.workers = new OrchestrationWorkerLifecycleService({
       cleanup: this.cleanup,
+      assertVerifiedBeforeReview: (target, snapshotOid, repoRootPath) => {
+        if (this.verification.policyFor(repoRootPath) !== 'required') return;
+        this.verification.requirePassed({ scope: 'worker', runId: target.runId, dispatchId: target.id, snapshotOid, repoRootPath }, '对抗评审启动');
+      },
       get agentStatusStore() { return svc.agentStatusStore; },
       get approvals() { return svc.approvals; },
       archiveWorkerTimeline: (...args) => this.archiveWorkerTimeline(...args),
@@ -648,6 +669,7 @@ export class OrchestrationService {
         await this.gateSessionCoordinatorAction(caller, action, payload, signal ?? new AbortController().signal);
       },
       cleanup: this.cleanup,
+      get verification() { return svc.verification; },
       assertRunCoordinator: (...args) => this.assertRunCoordinator(...args),
       assertWorkerController: (...args) => this.assertWorkerController(...args),
       authorizeRunAccess: (...args) => this.authorizeRunAccess(...args),
@@ -849,6 +871,7 @@ export class OrchestrationService {
     if (!stateReadOnly) {
       void this.integration.recoverGitPublications().catch(error => console.warn('[orchestration] Git recovery:', error)).finally(() => this.delegation.scheduleQueuedLaunches());
       void this.cleanup.recover(true).catch(error => console.warn('[orchestration] Cleanup recovery:', error));
+      void this.verification.recover().catch(error => console.warn('[orchestration] Verification recovery:', error));
     }
     const staleSweepIntervalMs = stateReadOnly ? 0 : (deps.staleSweepIntervalMs ?? 0);
     if (staleSweepIntervalMs > 0) {
@@ -3302,6 +3325,11 @@ export class OrchestrationService {
       artifacts: effectiveArtifacts,
     }, settleReview);
 
+    if (sent.lifecycle?.action === 'settled' && outcome === 'completed' &&
+        !resolvedDispatch.reviewOfDispatchId && !resolvedDispatch.reviewOfRunId) {
+      const settled = this.store.getDispatchContext(resolvedDispatch.id);
+      if (settled) void this.verification.onWorkerSettled(settled);
+    }
     if (resolvedDispatch.executionMode === 'codex-app-server' && sent.lifecycle?.action === 'settled') {
       this.workers.cancelPendingWorkerSteer(resolvedDispatch.assigneeHandle, 'Worker 已通过 report_done 结算，引导未发送');
     }
@@ -4493,6 +4521,8 @@ export class OrchestrationService {
       posts: this.store.listBoardPosts(runId, { limit: 500 }),
       handoffs: this.store.listWorkerHandoffs({ runId, status: 'needs_attention' }),
       facts: this.store.listObservationFacts({ runId, limit: 100 }),
+      verifications: this.store.listVerifications({ runId }),
+      currentConfigHash: (repo) => this.verification.configFor(repo)?.configHash ?? null,
       roleOf: (dispatch) => this.delegation.resolveRoleNameForDispatch(dispatch),
       isPaneAlive: (paneId) => this.isPaneAlive(paneId),
       now: new Date(this.clock()).toISOString(),
@@ -4740,6 +4770,46 @@ export class OrchestrationService {
     recommendedNextStep?: string;
   }> {
     return this.integration.workerIntegrate(input, callerPaneId, signal);
+  }
+
+  /**
+   * Queues a host verification of a settled Worker's current snapshot, or with `run` of the Run
+   * integration branch head. The commands are the person-confirmed settings; callers cannot change them.
+   */
+  async verificationStart(input: { worker?: string; dispatchId?: string; run?: boolean; runId?: string; rerun?: boolean },
+    callerPaneId?: string): Promise<{ verification: OrchestrationVerificationRecord }> {
+    this.assertStateWritable();
+    const actor = callerPaneId === undefined ? 'person' as const : 'coordinator' as const;
+    const rerun = input.rerun !== false;
+    if (input.run) {
+      const run = this.integration.resolveTargetRunForOperation(input.runId, callerPaneId);
+      if (!this.integration.isRunIntegrationBranchLive(run) || !run.integrationWorktreePath || !run.integrationRepoRootPath) {
+        throw new OrchestrationError('operation_rejected', `Run ${run.id} has no active integration branch to verify.`);
+      }
+      const head = (await captureWorkerSnapshotOid(run.integrationWorktreePath, { rejectStagedDivergence: true })).snapshotOid;
+      if (!head) throw new OrchestrationError('operation_rejected', `Could not read the head of ${run.integrationBranch}.`);
+      return { verification: this.verification.enqueue({ scope: 'run', runId: run.id, dispatchId: null, snapshotOid: head,
+        repoRootPath: run.integrationRepoRootPath, trigger: 'manual', actor, rerun }) };
+    }
+    const target = input.dispatchId?.trim() || input.worker?.trim() || '';
+    if (!target) throw new OrchestrationError('invalid_argument', 'Specify a worker (@role or dispatch id), or run=true.');
+    const dispatch = this.delegation.resolveDispatchByRoleOrTarget(target, callerPaneId, input.runId);
+    if (callerPaneId !== undefined) {
+      this.authorizeRunAccess(dispatch.runId, callerPaneId);
+      this.assertRunCoordinator(dispatch.runId, callerPaneId);
+    }
+    if (dispatch.reviewOfDispatchId || dispatch.reviewOfRunId) {
+      throw new OrchestrationError('operation_rejected', 'Review Workers have nothing to verify.');
+    }
+    if (ACTIVE_DISPATCH_STATUSES.has(dispatch.status)) {
+      throw new OrchestrationError('operation_rejected', `Worker ${dispatch.id} is still active (${dispatch.status}); verify it after report_done.`);
+    }
+    const repo = await this.verification.resolveWorkerRepo(dispatch);
+    if (!repo || !dispatch.worktreePath) throw new OrchestrationError('operation_rejected', `Worker ${dispatch.id} has no Git workspace to verify.`);
+    const snap = await captureWorkerSnapshotOid(dispatch.worktreePath, { rejectStagedDivergence: true });
+    if (!snap.snapshotOid) throw new OrchestrationError('operation_rejected', `Could not capture a snapshot of ${dispatch.id}.`);
+    return { verification: this.verification.enqueue({ scope: 'worker', runId: dispatch.runId, dispatchId: dispatch.id,
+      snapshotOid: snap.snapshotOid, repoRootPath: repo, trigger: 'manual', actor, rerun }) };
   }
 
   runDiff(input: {
@@ -5179,6 +5249,7 @@ export class OrchestrationService {
 
   async stopCodexWorkers(): Promise<void> {
     this.disposed = true;
+    this.verification.dispose();
     await this.workers.closeAllCodexWorkers();
   }
 

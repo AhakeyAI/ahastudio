@@ -214,6 +214,7 @@ const api = {
     workerAbandon: (opts) => ipcRenderer.invoke('orchestration:worker-abandon', opts),
     workerDiff: (opts) => ipcRenderer.invoke('orchestration:worker-diff', opts),
     workerIntegrate: (opts) => ipcRenderer.invoke('orchestration:worker-integrate', opts),
+    verificationStart: (opts) => ipcRenderer.invoke('orchestration:verification-start', opts),
     runDiff: (opts) => ipcRenderer.invoke('orchestration:run-diff', opts),
     reconcilePublication: (opts) => ipcRenderer.invoke('orchestration:reconcile-publication', opts),
     runFinalize: (opts) => ipcRenderer.invoke('orchestration:run-finalize', opts),

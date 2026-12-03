@@ -791,6 +791,7 @@ test('Stdio MCP server (aha-mcp-server.cjs): outside AhaStation returns [], insi
     'manage_worker',
     'inspect_worker_diff',
     'integrate_worker',
+    'verify_worker',
     'inspect_run_diff',
     'finalize_run_integration',
   ]);

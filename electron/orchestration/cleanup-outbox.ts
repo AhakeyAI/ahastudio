@@ -3,8 +3,8 @@ import { resolve } from 'node:path';
 import { OrchestrationError } from './orchestration-types.js';
 import type { OrchestrationStore } from './orchestration-store.js';
 
-export type CleanupOutboxKind = 'worker.release' | 'worker.stop_worktree' | 'review_worktree.cleanup' | 'run_branch.cleanup';
-const kinds: ReadonlySet<CleanupOutboxKind> = new Set(['worker.release', 'worker.stop_worktree', 'review_worktree.cleanup', 'run_branch.cleanup']);
+export type CleanupOutboxKind = 'worker.release' | 'worker.stop_worktree' | 'review_worktree.cleanup' | 'run_branch.cleanup' | 'verify_worktree.cleanup';
+const kinds: ReadonlySet<CleanupOutboxKind> = new Set(['worker.release', 'worker.stop_worktree', 'review_worktree.cleanup', 'run_branch.cleanup', 'verify_worktree.cleanup']);
 export function assertCleanupKind(kind: CleanupOutboxKind) {
   if (!kinds.has(kind)) throw new CleanupAttention('Unknown cleanup kind');
 }

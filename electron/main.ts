@@ -1,3 +1,4 @@
+import { verificationRepoKey } from './orchestration/verification-config.js';
 import { app, BrowserWindow, dialog, nativeTheme, protocol, screen, session, shell } from 'electron';
 import { homedir } from 'node:os';
 import { randomUUID } from 'node:crypto';
@@ -443,6 +444,8 @@ app.whenReady().then(async () => {
     terminalTracker: shellPtyCtrl.tracker,
     getDefaultCwd: resolveFallbackCwd,
     getReviewPolicy: () => normalizeOrchestrationSettings(getSettings().orchestration).reviewPolicy,
+    getVerificationConfig: (repoRootPath) =>
+      normalizeOrchestrationSettings(getSettings().orchestration).verification?.[verificationRepoKey(repoRootPath)] ?? null,
     confirmPublication: async (details, signal) => {
       const parent = ipcCtx.liveWindow();
       if (!parent || parent.isDestroyed() || signal?.aborted) return false;

@@ -13,6 +13,8 @@ import {
   type VoicePrint,
   type XfyunAsrCredentials,
 } from '../store.js';
+import { isAbsolute } from 'node:path';
+import { parseVerificationRepoConfig, verificationRepoKey } from '../orchestration/verification-config.js';
 
 function broadcastVoiceConfigChanged(excludeWebContentsId?: number): void {
   for (const wc of webContents.getAllWebContents()) {
@@ -40,6 +42,8 @@ export interface OrchestrationSettingsPatch {
   peerMessagingMode?: OrchestrationPeerMessagingMode;
   codexAppServerPilot?: boolean;
   agentProfiles?: Record<string, OrchestrationAgentProfile | null>;
+  /** Sets (or with `config: null` removes) one repository's host verification settings. */
+  verification?: { repoRootPath: string; config: unknown };
 }
 
 const ORCHESTRATION_SETTING_KEYS = new Set([
@@ -49,6 +53,7 @@ const ORCHESTRATION_SETTING_KEYS = new Set([
   'peerMessagingMode',
   'codexAppServerPilot',
   'agentProfiles',
+  'verification',
 ]);
 
 const ORCHESTRATION_PROFILE_KEYS = new Set([
@@ -192,6 +197,24 @@ export function buildOrchestrationSettingsUpdate(
       }
     }
     next.agentProfiles = nextProfiles;
+  }
+
+  if (Object.prototype.hasOwnProperty.call(patchObj, 'verification')) {
+    const raw = patchObj.verification as Record<string, unknown> | null;
+    const repoRootPath = raw && typeof raw === 'object' && typeof raw.repoRootPath === 'string' ? raw.repoRootPath.trim() : '';
+    if (!repoRootPath || repoRootPath.length > 1024 || repoRootPath.includes('\0') || !isAbsolute(repoRootPath)) {
+      return { ok: false, error: 'verification.repoRootPath must be an absolute path' };
+    }
+    const verification = { ...(next.verification ?? {}) };
+    const key = verificationRepoKey(repoRootPath);
+    if (raw!.config === null) {
+      delete verification[key];
+    } else {
+      const parsed = parseVerificationRepoConfig(raw!.config);
+      if (!parsed.ok) return { ok: false, error: parsed.error };
+      verification[key] = parsed.config;
+    }
+    next.verification = verification;
   }
 
   return { ok: true, settings: normalizeOrchestrationSettings(next) };

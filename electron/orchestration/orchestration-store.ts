@@ -228,6 +228,7 @@ export class OrchestrationStore implements OrchestrationUnitOfWork {
       activeCoordinatorRun,
       currentRunByConsumer: Object.fromEntries(state.currentRunByConsumer.entries()),
       persistenceHealth: this.getPersistenceHealth(),
+      verifications: this.lifecycle.listVerifications(runId ? { runId } : undefined),
     };
   }
 
@@ -492,6 +493,22 @@ export class OrchestrationStore implements OrchestrationUnitOfWork {
     ...args: Parameters<OrchestrationLifecycleStore['listWorkerHandoffs']>
   ): OrchestrationWorkerHandoff[] {
     return this.lifecycle.listWorkerHandoffs(...args);
+  }
+
+  createVerification(...args: Parameters<OrchestrationLifecycleStore['createVerification']>) {
+    return this.lifecycle.createVerification(...args);
+  }
+
+  updateVerification(...args: Parameters<OrchestrationLifecycleStore['updateVerification']>) {
+    return this.lifecycle.updateVerification(...args);
+  }
+
+  getVerification(...args: Parameters<OrchestrationLifecycleStore['getVerification']>) {
+    return this.lifecycle.getVerification(...args);
+  }
+
+  listVerifications(...args: Parameters<OrchestrationLifecycleStore['listVerifications']>) {
+    return this.lifecycle.listVerifications(...args);
   }
 
   appendObservationFact(

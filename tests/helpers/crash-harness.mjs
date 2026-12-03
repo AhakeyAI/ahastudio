@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
 import { AgentStatusStore } from '../../dist-electron/agent/agent-status-store.js';
 import { pathKey } from '../../dist-electron/orchestration/cleanup-outbox.js';
@@ -98,6 +98,10 @@ export function assertInvariants(store, { repo, before, deliveries = [] } = {}) 
     ownPath(run.integrationIntent?.worktree);
     ownBranch(run.integrationIntent?.target);
   }
+  for (const record of store.listVerifications()) {
+    assert.ok(record.status !== 'queued' && record.status !== 'running', `verification ${record.id}: stranded ${record.status}`);
+    if (record.worktreeName) ownPath(join(dirname(record.repoRootPath), `${basename(record.repoRootPath)}.aha-worktrees`, record.worktreeName));
+  }
   for (const entry of store.listCleanupEntries()) {
     if (entry.status !== 'pending' && entry.status !== 'needs_attention') continue;
     assert.ok(runs.has(entry.runId), `cleanup ${entry.id}: missing Run ${entry.runId}`);
@@ -173,7 +177,7 @@ function createCrashProbe(readSnapshots) {
 }
 
 export function crashHarness(t, {
-  reviewPolicy = 'strict', gitRepo = false, pilotEnabled = false, providerOutcome = 'accepted',
+  reviewPolicy = 'strict', gitRepo = false, pilotEnabled = false, providerOutcome = 'accepted', verificationConfig = null,
   beforePtySpawn, beforePtyWrite, afterPtyWrite, afterProviderSubmit,
 } = {}) {
   // Git may report the physical path (e.g. /private/var instead of /var on macOS).
@@ -231,6 +235,7 @@ export function crashHarness(t, {
     const service = createTrackedTestService({
       store, agentStatusStore: agents, getDefaultCwd: () => cwd,
       getReviewPolicy: () => reviewPolicy,
+      getVerificationConfig: () => verificationConfig,
       confirmPublication: async () => true,
       getConfirmMode: () => 'auto', handoffQuiescenceMs: 0, settleDelayMs: 0,
       isPtyAlive: id => panes.has(id),

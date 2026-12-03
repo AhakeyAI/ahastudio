@@ -339,6 +339,14 @@ const workerIntegrateSchema = z.object({
   keepResident: z.boolean().optional(),
 });
 
+const verificationStartSchema = z.object({
+  dispatchId: z.string().trim().min(1).max(128).optional(),
+  worker: z.string().trim().min(1).max(128).optional(),
+  run: z.boolean().optional(),
+  runId: z.string().trim().min(1).max(128).optional(),
+  rerun: z.boolean().optional(),
+}).strict();
+
 const factsSchema = z.object({
   runId: z.string().trim().min(1).optional(),
   dispatchId: z.string().trim().min(1).optional(),
@@ -545,6 +553,7 @@ const AGENT_SESSION_COORDINATOR_ACTIONS = new Set([
   'inbox',
   'worker-diff',
   'worker-integrate',
+  'verification-start',
   'run-diff',
   'run-finalize',
   'run-current',
@@ -893,6 +902,9 @@ async function runOrchestrationHttpAction(
         break;
       case 'worker-integrate':
         result = await service.workerIntegrate(workerIntegrateSchema.parse(payload), httpCallerPane(), context.signal);
+        break;
+      case 'verification-start':
+        result = await service.verificationStart(verificationStartSchema.parse(payload), httpCallerPane());
         break;
       case 'worker-keep-open':
       case 'worker-retain': {

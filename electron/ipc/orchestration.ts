@@ -1046,6 +1046,13 @@ export function registerOrchestrationIpc(ctx: IpcContext): { dispose: () => void
     handler: (payload) => act(async () => ({ ...(await requireService().workerIntegrate(payload)) }), { drain: false }),
   });
 
+  handleSecure('orchestration:verification-start', {
+    schema: z.object({ dispatchId: nonEmptyId.optional(), run: z.boolean().optional(), runId: nonEmptyId.optional() }).strict(),
+    authorize,
+    authorizeError,
+    handler: (payload) => act(async () => ({ ...(await requireService().verificationStart(payload)) })),
+  });
+
   handleSecure('orchestration:run-diff', {
     schema: runDiffSchema,
     authorize,

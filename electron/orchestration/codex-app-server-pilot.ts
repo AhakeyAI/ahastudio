@@ -279,7 +279,7 @@ export function workerApprovedMcpTools(options?: {
  */
 export const COORDINATOR_APPROVED_MCP_TOOLS = [
   'delegate_task', 'team_status', 'list_coding_agents', 'read_board', 'board_wait', 'team_wait',
-  'post_message', 'message_worker', 'inspect_worker_diff', 'inspect_run_diff',
+  'post_message', 'message_worker', 'inspect_worker_diff', 'inspect_run_diff', 'verify_worker',
 ] as const;
 
 /**

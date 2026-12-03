@@ -1201,6 +1201,21 @@ export interface OrchestrationSettings {
   peerMessagingMode?: OrchestrationPeerMessagingMode;
   codexAppServerPilot?: boolean;
   agentProfiles: Record<string, OrchestrationAgentProfile>;
+  /** Host verification per repository root key. */
+  verification?: Record<string, VerificationRepoConfig>;
+}
+
+export interface VerificationCommandConfig {
+  name: string;
+  command: string;
+  timeoutMs: number;
+  required: boolean;
+}
+
+export interface VerificationRepoConfig {
+  policy: OrchestrationVerificationPolicy;
+  commands: VerificationCommandConfig[];
+  copyIgnored: string[];
 }
 
 export interface OrchestrationSettingsPatch {
@@ -1210,6 +1225,7 @@ export interface OrchestrationSettingsPatch {
   peerMessagingMode?: OrchestrationPeerMessagingMode;
   codexAppServerPilot?: boolean;
   agentProfiles?: Record<string, OrchestrationAgentProfile | null>;
+  verification?: { repoRootPath: string; config: VerificationRepoConfig | null };
 }
 
 export type AgentMcpCliId = 'claude' | 'codex' | 'antigravity' | 'grok' | 'gemini' | 'qwen' | 'opencode';
@@ -1320,13 +1336,50 @@ export interface OrchestrationSnapshot {
   currentRunByConsumer: Record<string, string>;
   cleanupAttention?: OrchestrationCleanupAttention[];
   persistenceHealth?: OrchestrationPersistenceHealth;
+  verifications?: OrchestrationVerificationRecord[];
+}
+
+export type OrchestrationVerificationPolicy = 'required' | 'advisory' | 'off';
+export type OrchestrationVerificationStatus = 'queued' | 'running' | 'passed' | 'failed' | 'error' | 'interrupted';
+
+export interface OrchestrationVerificationCommandResult {
+  name: string;
+  required: boolean;
+  exitCode: number | null;
+  durationMs: number;
+  timedOut: boolean;
+  outputTail: string;
+}
+
+/** A host-run verification of one snapshot; valid only for its `snapshotOid` and `configHash`. */
+export interface OrchestrationVerificationRecord {
+  id: string;
+  runId: string;
+  dispatchId: string | null;
+  scope: 'worker' | 'run';
+  snapshotOid: string;
+  configHash: string;
+  policy: OrchestrationVerificationPolicy;
+  status: OrchestrationVerificationStatus;
+  results: OrchestrationVerificationCommandResult[];
+  error?: string;
+  trigger: 'auto' | 'manual';
+  repoRootPath: string;
+  worktreeName: string | null;
+  createdAt: string;
+  startedAt: string | null;
+  endedAt: string | null;
+  announcedAt: string | null;
+  hostId: 'local';
+  actor: 'orchestrator' | 'coordinator' | 'person';
 }
 
 export type OrchestrationCleanupKind =
   | 'worker.release'
   | 'worker.stop_worktree'
   | 'review_worktree.cleanup'
-  | 'run_branch.cleanup';
+  | 'run_branch.cleanup'
+  | 'verify_worktree.cleanup';
 
 /** A Git cleanup that stopped for a person, or keeps failing (`pending` after six attempts). */
 export interface OrchestrationCleanupAttention {
@@ -1377,10 +1430,19 @@ export interface RunOverviewThread {
   reviewRound: number | null;
   reviewerRoles: string[];
   integrationStatus: string;
+  verification: RunOverviewVerification;
   blockers: { approvals: number; questions: number; gates: number };
   lastPostSeq: number | null;
   screenshots: number;
   updatedAt: string;
+}
+
+/** Latest host verification of a thread or the Run branch; `stale` = configuration or head changed. */
+export interface RunOverviewVerification {
+  status: OrchestrationVerificationStatus | 'none' | 'stale';
+  verificationId: string | null;
+  snapshotOid: string | null;
+  failed: string[];
 }
 
 export interface RunOverviewScreenshot {
@@ -1421,6 +1483,7 @@ export interface OrchestrationRunOverview {
   cleanupAttention: OrchestrationCleanupAttention[];
   handoffAttention: Array<{ id: string; sourceDispatchId: string; fromCli: string; toCli: string; cwd: string; reason: string | null; updatedAt: string }>;
   facts: RunOverviewFact[];
+  runVerification: RunOverviewVerification;
 }
 
 export interface OrchestrationBoardAsset {
@@ -2156,6 +2219,10 @@ export interface OrchestrationApi {
       message: string;
       recommendedNextStep?: string;
     }>
+  >;
+  /** Queues host verification of a Worker snapshot or (`run`) the Run integration branch head. */
+  verificationStart?: (opts: { dispatchId?: string; run?: boolean; runId?: string }) => Promise<
+    OrchestrationResult<{ verification: OrchestrationVerificationRecord }>
   >;
   runDiff?: (opts?: {
     runId?: string;
