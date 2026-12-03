@@ -237,7 +237,12 @@ function protectLegacyBackup(file: string, original?: LegacySettings): void {
     }
   }
   if (!legacy || (existing && !legacy.anthropicApiKey && !legacy.voicePolishApiKey && !legacy.xfyunAsr)) return;
-  writeSettingsFile(backup, encodeSettingsForDisk(legacy));
+  try {
+    writeSettingsFile(backup, encodeSettingsForDisk(legacy));
+  } catch (error) {
+    if (!existing) throw error;
+    console.warn('[settings] could not protect existing legacy backup:', error);
+  }
 }
 
 export function getSettings(): Settings {

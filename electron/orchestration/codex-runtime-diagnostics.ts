@@ -1,3 +1,4 @@
+import type { WorkspaceStateStore } from '../persistence/workspace-state-store.js';
 import { existsSync } from 'node:fs';
 import { homedir, userInfo } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
@@ -126,4 +127,16 @@ export async function inspectCodexRuntime(cwd: string, probe: boolean, launch: (
   } catch (error) { report.findings.push(runtimeFailure(error)); }
   finally { await connection?.close(); }
   return report;
+}
+
+export function resolveRuntimeCwd(store: WorkspaceStateStore, home: string): string {
+  try {
+    const state = store.read();
+    const windows = Array.isArray(state?.windows) ? state.windows : [];
+    const active = windows.find((value) => value && typeof value === 'object' && value.id === state?.activeWindowId);
+    return typeof active?.cwd === 'string' && existsSync(active.cwd) ? active.cwd : home;
+  } catch {
+    console.warn('[codex-runtime] could not read workspace layout, using home directory');
+    return home;
+  }
 }

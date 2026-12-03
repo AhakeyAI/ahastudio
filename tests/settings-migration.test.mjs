@@ -72,3 +72,17 @@ test('a corrupted legacy backup does not block loading healthy v2 settings', asy
   assert.equal(loaded.voicePolishApiKey, 'legacy-secret');
   assert.equal(readFileSync(backup, 'utf8'), '{corrupt json');
 });
+
+test('healthy settings load when backup encryption is unavailable', async (t) => {
+  const dir = app.getPath('userData');
+  mkdirSync(dir, { recursive: true });
+  const settings = { schemaVersion: 2, handheldMode: 'desktop' };
+  const backup = join(dir, 'settings.json.v1.bak');
+  const legacy = JSON.stringify({ anthropicApiKey: 'fixture-key' });
+  writeFileSync(join(dir, 'settings.json'), JSON.stringify(settings));
+  writeFileSync(backup, legacy);
+  t.mock.method(safeStorage, 'isEncryptionAvailable', () => false);
+  const store = await import('../dist-electron/store.js?backup-encryption');
+  assert.deepEqual(store.getSettings(), settings);
+  assert.equal(readFileSync(backup, 'utf8'), legacy);
+});
