@@ -1,4 +1,5 @@
 import { verificationRepoKey } from './orchestration/verification-config.js';
+import { normalizePermissionPolicy } from './orchestration/permission-policy.js';
 import { app, BrowserWindow, dialog, nativeTheme, protocol, screen, session, shell } from 'electron';
 import { homedir } from 'node:os';
 import { randomUUID } from 'node:crypto';
@@ -473,6 +474,8 @@ app.whenReady().then(async () => {
       });
       return !signal?.aborted && result.response === 1;
     },
+    getPermissionPolicy: () =>
+      normalizePermissionPolicy(normalizeOrchestrationSettings(getSettings().orchestration).permissionPolicy),
     getConfirmMode: () =>
       normalizeOrchestrationSettings(getSettings().orchestration).confirmBeforeDispatch,
     getDefaultWorktree: () =>

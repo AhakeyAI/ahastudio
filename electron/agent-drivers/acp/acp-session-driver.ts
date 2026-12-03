@@ -128,6 +128,19 @@ function fileChanges(update: AcpToolUpdate): WorkerTimelineFileChange[] {
     });
 }
 
+/** The raw command, working directory and paths of a permission request, for the host permission policy. */
+function acpPolicyFacts(toolCall: Obj, command: string | undefined): { command?: string; cwd?: string; paths?: string[] } {
+  const raw = object(toolCall.rawInput);
+  const cwd = text(raw.cwd) ?? text(raw.Cwd) ?? text(raw.working_dir) ?? text(raw.workingDir);
+  const paths = array(toolCall.locations).map((location) => text(object(location).path))
+    .filter((path): path is string => Boolean(path));
+  return {
+    ...(command ? { command } : {}),
+    ...(cwd ? { cwd } : {}),
+    ...(paths.length ? { paths } : {}),
+  };
+}
+
 /** One ACP session over `session/new|load|resume` and `session/prompt`. */
 export class AcpSessionDriver implements AgentSessionDriver {
   readonly provider: AcpLaunchSpec['driver'];
@@ -751,6 +764,7 @@ export class AcpSessionDriver implements AgentSessionDriver {
         kind: 'approval',
         method: `session/request_permission/${text(toolCall.kind) ?? 'tool'}`,
         toolInput: this.redact(command ?? title),
+        ...acpPolicyFacts(toolCall, command),
         ...(claimed?.kind === 'approval' ? { message: this.redact(claimed.warning) }
           : command && title !== command ? { message: this.redact(title) } : {}),
         signal,

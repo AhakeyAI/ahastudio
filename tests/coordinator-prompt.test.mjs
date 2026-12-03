@@ -7,6 +7,7 @@ import { coordinatorInstructions } from '../dist-electron/orchestration/coordina
 import { ORCHESTRATION_PLAYBOOKS } from '../dist-electron/orchestration/orchestration-playbooks.js';
 import { ORCHESTRATION_SKILL_MARKDOWN, ORCHESTRATION_SKILL_REFERENCES } from '../dist-electron/orchestration/orchestration-skill-sync.js';
 import { buildDispatchPreamble } from '../dist-electron/orchestration/worker-dispatch-preamble.js';
+import { mcpToolsForRole } from '../dist-electron/orchestration/mcp-tool-permissions.js';
 
 const require = createRequire(import.meta.url);
 const { buildToolsForContext } = require(resolve('electron/orchestration/aha-mcp-server.cjs'));
@@ -89,6 +90,7 @@ test('U1d playbooks are the only home of their strategy text', () => {
 test('U1c delegate_task schema emphasizes disjoint files, upstream codeDeps, and locally executable acceptance checks', () => {
   const tools = buildToolsForContext({
     role: 'coordinator',
+    tools: mcpToolsForRole('coordinator'),
     confirmMode: 'auto',
     roster: [{ cliId: 'codex', specialty: 'coding', available: true, idlePanes: [] }],
   });

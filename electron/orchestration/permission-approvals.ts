@@ -12,6 +12,10 @@ import {
   type OrchestrationMessageType,
   type WorkerApprovalPayload,
 } from './orchestration-types.js';
+import {
+  permissionFactsFromHook, permissionFactsFromRuntime, summarizePermissionArgs,
+  type PermissionPolicyDecision, type PermissionRequestFacts,
+} from './permission-policy.js';
 import { redactDispatchCapability } from './worker-dispatch-preamble.js';
 
 export const DEFAULT_APPROVAL_HOLD_TIMEOUT_MS = 115_000;
@@ -42,6 +46,10 @@ export interface PermissionApprovalManagerDependencies {
   /** Receives a copy of the approval each time it is created or resolved. */
   onApprovalChanged?: (approval: WorkerApprovalPayload) => void;
   resolveRoleName?: (dispatch: OrchestrationDispatchRecord) => string | null;
+  /** The person-configured whitelist / unattended policy; omitted holds every request for a person. */
+  evaluatePolicy?: (dispatch: OrchestrationDispatchRecord, facts: PermissionRequestFacts) => PermissionPolicyDecision;
+  /** Consecutive auto-denials of one Worker that wake its Coordinator; 0 or omitted never does. */
+  autoDenyAlertThreshold?: () => number;
   cliCommand?: string;
   holdTimeoutMs?: number;
   now?: () => number;
@@ -140,6 +148,7 @@ export function buildProviderDecisionStdout(
 export class PermissionApprovalManager {
   private readonly openByApprovalId = new Map<string, HeldApprovalEntry>();
   private readonly historyByApprovalId = new Map<string, WorkerApprovalPayload>();
+  private readonly autoDenyStreaks = new Map<string, number>();
   private readonly holdTimeoutMs: number;
   private readonly cliCommand: string;
   private readonly clock: () => number;
@@ -197,6 +206,18 @@ export class PermissionApprovalManager {
       dispatch.cliId ||
       this.deps.agentStatusStore.get(input.ptyId)?.agentId ||
       'claude';
+    const toolName = input.toolName || 'tool';
+    const auto = this.answerByPolicy(
+      dispatch, permissionFactsFromHook(toolName, input.rawPayload, input.toolInput),
+      { ptyId: input.ptyId, eventName: input.eventName, toolName, toolInput: input.toolInput, message: input.message },
+      provider,
+    );
+    if (auto) {
+      return {
+        held: true,
+        hookStdout: buildProviderDecisionStdout(provider, input.eventName, auto.allow ? 'allow' : 'deny', auto.reason),
+      };
+    }
     const decision = await this.holdRequest(dispatch, input, provider);
     const hookStdout = buildProviderDecisionStdout(
       provider, input.eventName, decision.allow ? 'allow' : 'deny', decision.reason, decision.updatedInput,
@@ -206,20 +227,144 @@ export class PermissionApprovalManager {
 
   async holdCodexRequest(
     dispatch: OrchestrationDispatchRecord,
-    input: { method: string; toolInput: string; message?: string; signal: AbortSignal },
-  ): Promise<boolean> {
+    input: {
+      method: string; toolInput: string; message?: string; signal: AbortSignal;
+      command?: string; cwd?: string; paths?: readonly string[];
+    },
+  ): Promise<{ allow: boolean; reason?: string }> {
     // A hold created in read-only mode can never be resolved, so deny instead of hanging the tool call.
-    if (input.signal.aborted || !ACTIVE_DISPATCH_STATUSES.has(dispatch.status) || this.deps.store.isReadOnly()) return false;
+    if (input.signal.aborted || !ACTIVE_DISPATCH_STATUSES.has(dispatch.status) || this.deps.store.isReadOnly()) {
+      return { allow: false };
+    }
     const provider = headlessWorkerDriver(dispatch.assigneeHandle) ?? dispatch.cliId ?? 'codex';
+    const toolName = approvalToolName(input.method);
+    const auto = this.answerByPolicy(dispatch, permissionFactsFromRuntime(toolName, input), {
+      ptyId: dispatch.assigneeHandle, eventName: input.method, toolName, toolInput: input.toolInput, message: input.message,
+    }, provider);
+    if (auto) return auto;
     const decision = await this.holdRequest(dispatch, {
       ptyId: dispatch.assigneeHandle,
       eventName: input.method,
-      toolName: approvalToolName(input.method),
+      toolName,
       toolInput: input.toolInput,
       message: input.message,
       signal: input.signal,
     }, provider);
-    return decision.allow;
+    return { allow: decision.allow };
+  }
+
+  /** Permission requests the unattended policy denied in a row for this Worker since one was allowed. */
+  consecutiveAutoDenials(workerHandle: string): number {
+    return this.autoDenyStreaks.get(workerHandle) ?? 0;
+  }
+
+  /**
+   * Answers a request from the person-configured whitelist or unattended policy, recording the
+   * decision as an approval, an observation fact and, for denials, guidance in the Worker's inbox.
+   * Returns null when the request must wait for a person as before.
+   */
+  private answerByPolicy(
+    dispatch: OrchestrationDispatchRecord,
+    facts: PermissionRequestFacts,
+    input: { ptyId: string; eventName: string; toolName: string; toolInput?: string; message?: string },
+    provider: string,
+  ): { allow: boolean; reason?: string } | null {
+    if (!this.deps.evaluatePolicy) return null;
+    let decision: PermissionPolicyDecision;
+    try {
+      decision = this.deps.evaluatePolicy(dispatch, facts);
+    } catch (error) {
+      console.warn('[orchestration] permission policy failed; holding for a person:', error);
+      return null;
+    }
+    if (decision.decision === 'hold') return null;
+
+    const allow = decision.decision === 'allow';
+    const capability = this.deps.store.getDispatchCapability(dispatch.id);
+    const redact = (text: string) => redactDispatchCapability(text, capability);
+    const args = redact(summarizePermissionArgs(facts, input.toolInput));
+    const reason = redact(decision.reason);
+    const handle = dispatch.assigneeHandle;
+    const streak = allow ? 0 : this.consecutiveAutoDenials(handle) + 1;
+    if (allow) this.autoDenyStreaks.delete(handle);
+    else this.autoDenyStreaks.set(handle, streak);
+
+    const approvalId = `perm_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    const nowIso = new Date(this.clock()).toISOString();
+    const payload: WorkerApprovalPayload = {
+      approvalId,
+      dispatchId: dispatch.id,
+      taskId: dispatch.taskId,
+      runId: dispatch.runId,
+      workerHandle: handle,
+      ptyId: input.ptyId,
+      provider,
+      eventName: input.eventName,
+      toolName: input.toolName,
+      ...(args ? { toolInput: args } : {}),
+      status: allow ? 'approved' : 'denied',
+      createdAt: nowIso,
+      resolvedAt: nowIso,
+      resolvedBy: allow ? 'policy:whitelist' : 'policy:unattended',
+      reason,
+    };
+    this.historyByApprovalId.set(approvalId, payload);
+    this.deps.store.appendObservationFact({
+      runId: dispatch.runId, dispatchId: dispatch.id, workerId: handle, kind: 'permission_auto',
+      data: {
+        approvalId, decision: allow ? 'allowed' : 'denied', rule: decision.rule, toolName: input.toolName,
+        args, reason, consecutiveDenials: streak, hostId: 'local', actor: 'orchestrator',
+      },
+    });
+    this.notifyApproval(payload);
+
+    let guidance: string | undefined;
+    if (decision.decision === 'deny') {
+      guidance = redact(decision.guidance);
+      const workerMailbox = `dispatch:${dispatch.id}`;
+      this.deps.store.insertMessage({
+        runId: dispatch.runId,
+        from: 'system',
+        to: workerMailbox,
+        type: 'status',
+        priority: 'high',
+        subject: `Permission auto-denied: ${input.toolName} (${approvalId})`,
+        body: [...(args ? [`Request: ${args}`] : []), guidance].join('\n'),
+        payload: JSON.stringify({ permissionAutoDecision: true, advisory: true, approvalId, decision: 'denied', rule: decision.rule }),
+        fromRole: 'system',
+      });
+      this.deps.notifyMailbox(workerMailbox, 'status');
+      const threshold = this.deps.autoDenyAlertThreshold?.() ?? 0;
+      if (threshold > 0 && streak === threshold) this.alertRepeatedDenials(dispatch, streak, args, reason);
+    }
+    this.deps.onChanged?.(allow ? 'approval:auto-approved' : 'approval:auto-denied', dispatch.runId);
+    return { allow, ...(guidance ? { reason: guidance } : {}) };
+  }
+
+  /** Wakes the Coordinator once when a Worker keeps hitting denied permissions. */
+  private alertRepeatedDenials(dispatch: OrchestrationDispatchRecord, streak: number, args: string, reason: string): void {
+    const parentMailbox = this.resolveParentMailbox(dispatch);
+    const roleName = this.deps.resolveRoleName?.(dispatch)?.trim().replace(/^@+/, '') || null;
+    const label = roleName ? `@${roleName}` : dispatch.assigneeHandle;
+    this.deps.store.insertMessage({
+      runId: dispatch.runId,
+      from: 'system',
+      to: parentMailbox,
+      type: 'status',
+      priority: 'high',
+      subject: `${label} was auto-denied ${streak} permission requests in a row (unattended)`,
+      body: [
+        `Latest: ${args || '(no arguments)'}`,
+        `Reason: ${reason}`,
+        roleName
+          ? `Steer it with message_worker(role="${roleName}") toward a permitted approach, or ask the person to grant the permission.`
+          : 'Steer it toward a permitted approach, or ask the person to grant the permission.',
+      ].join('\n'),
+      payload: JSON.stringify({ permissionAutoDenyAlert: true, advisory: true, dispatchId: dispatch.id, consecutiveDenials: streak }),
+      fromRole: 'system',
+      mentions: ['coordinator'],
+    });
+    this.deps.notifyMailbox(parentMailbox, 'status');
   }
 
   private holdRequest(
@@ -350,6 +495,7 @@ export class PermissionApprovalManager {
 
     this.removeOpenEntry(entry);
     entry.payload.status = 'approved';
+    this.autoDenyStreaks.delete(entry.payload.workerHandle);
     entry.payload.resolvedAt = nowIso;
     entry.payload.resolvedBy = actor;
     entry.payload.reason = input.reason?.trim() || null;

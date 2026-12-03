@@ -431,101 +431,105 @@ function buildTeamWaitTool() {
   };
 }
 
-const SUB_WORKER_TOOLS = new Set([
-  'list_coding_agents', 'delegate_task', 'team_status', 'team_wait', 'message_worker', 'inspect_worker_diff',
-]);
-
+/**
+ * The tools this caller may list. The host decides which ones from its declarative tool permission
+ * table (`mcp-tool-permissions.ts`) and sends their names as `ctx.tools`; this server only owns
+ * the schemas. A context without that list exposes nothing.
+ */
 function buildToolsForContext(ctx) {
-  if (ctx && ctx.role === 'worker') {
-    const tools = [
-      {
-        name: 'report_done',
-        description: 'Report task completion, failure, or blocker back to your coordinator. This is the only way to finish a task; never write [done] on the board.',
-        inputSchema: {
-          type: 'object',
-          properties: {
-            outcome: {
-              type: 'string',
-              enum: ['completed', 'failed', 'blocked', 'escalated', 'abandoned'],
-              description: 'Final outcome (default: completed).',
-            },
-            summary: {
-              type: 'string',
-              description: 'Concise summary of what changed, verification results, or root cause.',
-            },
-            verdict: {
-              type: 'string',
-              enum: ['pass', 'reject'],
-              description:
-                'For adversarial review tasks only: final verdict ("pass" or "reject"). Any P0/P1 finding forces reject.',
-            },
-            findings: {
-              type: 'array',
-              maxItems: 25,
-              description: 'For adversarial review tasks only: concrete verified findings.',
-              items: {
-                type: 'object',
-                properties: {
-                  severity: { type: 'string', enum: ['P0', 'P1', 'P2'] },
-                  location: { type: 'string', maxLength: 240 },
-                  title: { type: 'string', maxLength: 240 },
-                  evidence: { type: 'string', maxLength: 1200 },
-                  fix: { type: 'string', maxLength: 800 },
-                },
-                required: ['severity', 'location', 'title', 'evidence'],
-              },
-            },
-            uncertainties: {
-              type: 'array',
-              maxItems: 8,
-              items: { type: 'string', maxLength: 300 },
-              description: 'Optional: boundaries you are unsure about and checks you could not run or verify here (one short line each). Only the coordinator and a successor agent see them; reviewers do not.',
-            },
-          },
-          required: ['summary'],
-        },
-      },
-      {
-        name: 'ask_coordinator',
-        description:
-          'Ask your coordinator a clarifying or blocking question instead of guessing (waits for reply by default).',
-        inputSchema: {
-          type: 'object',
-          properties: {
-            question: {
-              type: 'string',
-              description: 'The question to ask the coordinator.',
-            },
-            options: {
-              type: 'array',
-              items: { type: 'string' },
-              description: 'Optional discrete choices.',
-            },
-            wait: {
-              type: 'boolean',
-              description: 'Wait for the coordinator answer before returning (default: true).',
-            },
-            timeoutMs: {
-              type: 'number',
-              description: 'Wait timeout in milliseconds.',
-            },
-          },
-          required: ['question'],
-        },
-      },
-      buildPostMessageTool(ctx),
-      buildReadBoardTool(),
-      buildBoardWaitTool(),
-    ];
-    if (ctx.canDelegate) {
-      // A Worker that may start sub-Workers gets the non-destructive Coordinator tools to run them;
-      // stopping, releasing, and integrating stay with the Coordinator and the person.
-      const coordinatorTools = buildToolsForContext({ ...ctx, role: 'coordinator' });
-      tools.push(...coordinatorTools.filter((tool) => SUB_WORKER_TOOLS.has(tool.name)));
-    }
-    return tools;
-  }
+  if (!ctx || !Array.isArray(ctx.tools)) return [];
+  const allowed = new Set(ctx.tools.filter((name) => typeof name === 'string'));
+  const ordered = ctx.role === 'worker'
+    ? [...buildWorkerContractTools(ctx), ...buildCoordinatorTools({ ...ctx, role: 'coordinator' })]
+    : [...buildCoordinatorTools(ctx), ...buildWorkerContractTools(ctx)];
+  const seen = new Set();
+  return ordered.filter((tool) => allowed.has(tool.name) && !seen.has(tool.name) && seen.add(tool.name));
+}
 
+function buildWorkerContractTools(ctx) {
+  return [
+    {
+      name: 'report_done',
+      description: 'Report task completion, failure, or blocker back to your coordinator. This is the only way to finish a task; never write [done] on the board.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          outcome: {
+            type: 'string',
+            enum: ['completed', 'failed', 'blocked', 'escalated', 'abandoned'],
+            description: 'Final outcome (default: completed).',
+          },
+          summary: {
+            type: 'string',
+            description: 'Concise summary of what changed, verification results, or root cause.',
+          },
+          verdict: {
+            type: 'string',
+            enum: ['pass', 'reject'],
+            description:
+              'For adversarial review tasks only: final verdict ("pass" or "reject"). Any P0/P1 finding forces reject.',
+          },
+          findings: {
+            type: 'array',
+            maxItems: 25,
+            description: 'For adversarial review tasks only: concrete verified findings.',
+            items: {
+              type: 'object',
+              properties: {
+                severity: { type: 'string', enum: ['P0', 'P1', 'P2'] },
+                location: { type: 'string', maxLength: 240 },
+                title: { type: 'string', maxLength: 240 },
+                evidence: { type: 'string', maxLength: 1200 },
+                fix: { type: 'string', maxLength: 800 },
+              },
+              required: ['severity', 'location', 'title', 'evidence'],
+            },
+          },
+          uncertainties: {
+            type: 'array',
+            maxItems: 8,
+            items: { type: 'string', maxLength: 300 },
+            description: 'Optional: boundaries you are unsure about and checks you could not run or verify here (one short line each). Only the coordinator and a successor agent see them; reviewers do not.',
+          },
+        },
+        required: ['summary'],
+      },
+    },
+    {
+      name: 'ask_coordinator',
+      description:
+        'Ask your coordinator a clarifying or blocking question instead of guessing (waits for reply by default).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          question: {
+            type: 'string',
+            description: 'The question to ask the coordinator.',
+          },
+          options: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Optional discrete choices.',
+          },
+          wait: {
+            type: 'boolean',
+            description: 'Wait for the coordinator answer before returning (default: true).',
+          },
+          timeoutMs: {
+            type: 'number',
+            description: 'Wait timeout in milliseconds.',
+          },
+        },
+        required: ['question'],
+      },
+    },
+    buildPostMessageTool(ctx),
+    buildReadBoardTool(),
+    buildBoardWaitTool(),
+  ];
+}
+
+function buildCoordinatorTools(ctx) {
   return [
     {
       name: 'list_coding_agents',

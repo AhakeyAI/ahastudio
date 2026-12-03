@@ -11,6 +11,7 @@ import type {
 import { AgentHooksPanel } from './AgentHooksPanel';
 import { AgentMcpPanel } from './AgentMcpPanel';
 import { CodexRuntimePanel } from './CodexRuntimePanel';
+import { PermissionPolicySettingsPanel } from './PermissionPolicySettingsPanel';
 import { VerificationSettingsPanel } from './VerificationSettingsPanel';
 
 const DEFAULT_ORCHESTRATION_SETTINGS: OrchestrationSettings = {
@@ -290,6 +291,9 @@ export function CliAgentSettingsPanel() {
             </label>
           </div>
         </section>
+      )}
+      {orchApi && (
+        <PermissionPolicySettingsPanel settings={orchSettings} saving={orchSaving} onSave={persistOrchestrationPatch} />
       )}
       {orchApi && (
         <VerificationSettingsPanel settings={orchSettings} saving={orchSaving} onSave={persistOrchestrationPatch} />

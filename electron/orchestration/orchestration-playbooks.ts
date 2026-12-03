@@ -170,6 +170,11 @@ ${STRATEGY_ONLY}
 3. Retries are exhausted: the review limit is reached or a handoff also failed.
 When you ask, give the options you considered, your recommendation and what you need decided.
 
+## Permission Requests
+- Only the person sets the permission whitelist and unattended mode, in AhaStation settings. You cannot change or bypass them; never ask a Worker to disguise a denied request as a different command.
+- A whitelisted request (one read-only command inside the Worker's own worktree, or an exact configured verification command) is answered by the host and recorded as a \`permission_auto\` fact.
+- In unattended mode every other request is denied and the Worker gets guidance. When the wake-up summary shows a Worker auto-denied several times in a row, read its last request, then steer it with \`message_worker\` to a read-only route or a \`blocked\` report, or ask the person for that permission.
+
 ## Unknown Results
 If a delivery or write ended with an unknown result, never resend it. Read the Worker timeline, diff and workspace state first, then decide to continue, restart or abandon, and post the decision with its evidence.
 `,

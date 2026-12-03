@@ -8,6 +8,7 @@ import type {
   AgentGoalStatus, AgentOutputSlice, AgentSessionDriver, AgentSessionEvents, AgentSessionGoal, AgentSessionPolicy,
   AgentTurnAttachment, TurnDelivery,
 } from './agent-session-driver.js';
+import { MCP_TOOL_PERMISSIONS, mcpSubWorkerTools, mcpToolsForRole, type McpToolRole } from './mcp-tool-permissions.js';
 import { spawnWindowsCodexJob } from './windows-codex-job.js';
 import { SPAWN_AGENT_PROCESS_GROUP, killProcessTree, markProcessGroupLeader } from '../agent-drivers/process-tree.js';
 import type {
@@ -250,12 +251,10 @@ export function enabledCodexPilot(platform: NodeJS.Platform, setting: boolean, o
 }
 
 // These calls are part of the Worker dispatch contract and still use Worker-scoped auth.
-export const WORKER_APPROVED_MCP_TOOLS = ['report_done', 'read_board', 'board_wait', 'ask_coordinator', 'post_message'] as const;
+export const WORKER_APPROVED_MCP_TOOLS: readonly string[] = mcpToolsForRole('writable-worker');
 
 /** Coordinator tools a Worker allowed to start sub-Workers runs to manage them; none is destructive. */
-export const SUB_WORKER_APPROVED_MCP_TOOLS = [
-  'list_coding_agents', 'delegate_task', 'team_status', 'team_wait', 'message_worker', 'inspect_worker_diff',
-] as const;
+export const SUB_WORKER_APPROVED_MCP_TOOLS: readonly string[] = mcpSubWorkerTools('writable-worker');
 
 /**
  * Aha tools a headless Worker runs without a driver prompt: the dispatch contract (the same for
@@ -266,10 +265,9 @@ export const SUB_WORKER_APPROVED_MCP_TOOLS = [
 export function workerApprovedMcpTools(options?: {
   policy?: AgentSessionPolicy;
   allowSubWorkers?: boolean;
+  role?: Exclude<McpToolRole, 'coordinator'>;
 }): readonly string[] {
-  return options?.allowSubWorkers
-    ? [...WORKER_APPROVED_MCP_TOOLS, ...SUB_WORKER_APPROVED_MCP_TOOLS]
-    : [...WORKER_APPROVED_MCP_TOOLS];
+  return mcpToolsForRole(options?.role ?? 'writable-worker', { canDelegate: options?.allowSubWorkers === true });
 }
 
 /**
@@ -277,10 +275,8 @@ export function workerApprovedMcpTools(options?: {
  * service already gates (delegate_task waits for the person's confirmation in chat or in the UI).
  * Argument-sensitive tools go through the authenticated service gate.
  */
-export const COORDINATOR_APPROVED_MCP_TOOLS = [
-  'delegate_task', 'team_status', 'list_coding_agents', 'read_board', 'board_wait', 'team_wait',
-  'post_message', 'message_worker', 'inspect_worker_diff', 'inspect_run_diff', 'verify_worker',
-] as const;
+export const COORDINATOR_APPROVED_MCP_TOOLS: readonly string[] = mcpToolsForRole('coordinator')
+  .filter((name) => MCP_TOOL_PERMISSIONS[name].permission !== 'gated');
 
 /**
  * The launch list is independent of the current tier. The host authorizes management and
@@ -288,7 +284,7 @@ export const COORDINATOR_APPROVED_MCP_TOOLS = [
  */
 export function coordinatorApprovedMcpTools(_policy: AgentSessionPolicy): readonly string[] {
   // Argument-sensitive authorization runs in the authenticated orchestration service.
-  return [...COORDINATOR_APPROVED_MCP_TOOLS, 'manage_worker', 'integrate_worker', 'finalize_run_integration'];
+  return mcpToolsForRole('coordinator');
 }
 
 /**
@@ -1007,6 +1003,8 @@ export class CodexAppServerPilot implements AgentSessionDriver {
           toolInput: this.redact(mcpConfirmation
             ? JSON.stringify({ server: params.serverName, metadata: params._meta, schema })
             : string(params.command) ?? JSON.stringify(params.permissions ?? params.grantRoot ?? {})),
+          ...(!mcpConfirmation && method.includes('commandExecution') && string(params.command)
+            ? { command: string(params.command)!, ...(string(params.cwd) ? { cwd: string(params.cwd)! } : {}) } : {}),
           message: this.redact(string(params.reason ?? params.message) ?? '') || undefined,
           signal: this.disconnect.signal,
         });

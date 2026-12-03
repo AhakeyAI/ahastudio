@@ -4,6 +4,7 @@ import {
 } from '../agent-drivers/driver-capabilities.js';
 import type { AgentSessionPolicy } from './agent-session-driver.js';
 import { workerApprovedMcpTools } from './codex-app-server-pilot.js';
+import { GATED_COORDINATOR_ACTIONS, SUB_WORKER_HTTP_ACTIONS } from './mcp-tool-permissions.js';
 
 /**
  * Drivers that run session-coordinated Workers headless, over their native protocol, with the Aha
@@ -144,9 +145,7 @@ export function ahaToolDecision(
  * sub-Workers (`allowSubWorkers`); every other Worker keeps the narrow Worker action set. Stopping,
  * releasing, and approving (`role-manage`) stay with the Coordinator, where the person gates them.
  */
-export const HEADLESS_SUB_WORKER_ACTIONS: ReadonlySet<string> = new Set([
-  'agents', 'delegate-task', 'role-message',
-]);
+export const HEADLESS_SUB_WORKER_ACTIONS: ReadonlySet<string> = SUB_WORKER_HTTP_ACTIONS;
 
 /**
  * Why `driver` cannot run a headless Worker with these controls, or null when it can. Policies
@@ -166,11 +165,7 @@ export function headlessWorkerControlsError(
 }
 
 /** Coordinator actions that change Workers or Git history, by the Aha tool that calls them. */
-export const SESSION_GATED_COORDINATOR_ACTIONS: Readonly<Record<string, string>> = {
-  'role-manage': 'manage_worker',
-  'worker-integrate': 'integrate_worker',
-  'run-finalize': 'finalize_run_integration',
-};
+export const SESSION_GATED_COORDINATOR_ACTIONS: Readonly<Record<string, string>> = GATED_COORDINATOR_ACTIONS;
 
 /**
  * Baseline action gate outside process autonomy. Target-bound publication consent is separate.

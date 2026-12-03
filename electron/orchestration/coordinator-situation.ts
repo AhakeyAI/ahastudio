@@ -28,6 +28,8 @@ export interface CoordinatorSituationWorker {
   openQuestions: number;
   limited: 'usageLimited' | 'budgetLimited' | null;
   uncertainties: readonly string[];
+  /** Permission requests the unattended policy denied in a row since the Worker's last allowed one. */
+  autoDenials?: number;
 }
 
 export interface CoordinatorSituationEvent {
@@ -41,6 +43,8 @@ export interface CoordinatorSituationInput {
   headSeq: number;
   reviewPolicy: 'strict' | 'coordinator';
   maxReviewRounds: number;
+  /** Consecutive auto-denials that flag a Worker; absent never flags. */
+  autoDenyAlertThreshold?: number;
   /** The Run's isolated integration branch while it is live. */
   integrationBranch: string | null;
   publicationTarget: string | null;
@@ -65,6 +69,12 @@ function tag(worker: CoordinatorSituationWorker): string {
   return `@${worker.role}${setup ? `(${setup})` : ''}`;
 }
 
+function deniedInARow(worker: CoordinatorSituationWorker, input: Pick<CoordinatorSituationInput, 'autoDenyAlertThreshold'>): boolean {
+  const threshold = input.autoDenyAlertThreshold;
+  return threshold !== undefined && threshold > 0 && (worker.autoDenials ?? 0) >= threshold &&
+    RUNNING_STAGES.has(worker.stage);
+}
+
 function workerState(worker: CoordinatorSituationWorker): string {
   if (worker.stage === 'awaiting_review') return 'turn ended, awaiting confirmation';
   if (worker.isReview) return RUNNING_STAGES.has(worker.stage) ? 'reviewing' : worker.stage;
@@ -80,11 +90,17 @@ function workerState(worker: CoordinatorSituationWorker): string {
 }
 
 /** The next step the host would accept for this Worker under the current review policy. */
-export function nextCoordinatorAction(worker: CoordinatorSituationWorker, input: Pick<CoordinatorSituationInput, 'reviewPolicy' | 'maxReviewRounds'>): string {
+export function nextCoordinatorAction(
+  worker: CoordinatorSituationWorker,
+  input: Pick<CoordinatorSituationInput, 'reviewPolicy' | 'maxReviewRounds' | 'autoDenyAlertThreshold'>,
+): string {
   const role = `@${worker.role}`;
   const upgrade = `manage_worker(role="${role}", action="handoff", model/effort/agent)`;
   if (worker.stage === 'needs_reconciliation') return 'ask the person to reconcile it; never resend the turn';
   if (worker.nativeQuestions) return 'ask the person to answer the CLI question in the Worker session';
+  if (deniedInARow(worker, input)) {
+    return `steer it to a permitted approach with message_worker(role="${role}"), or ask the person for the permission`;
+  }
   if (worker.openQuestions > 0) return `answer with message_worker(role="${role}", questionId=…)`;
   if (worker.openApprovals > 0) return `manage_worker(role="${role}", action="approve" | "deny")`;
   if (worker.stage === 'awaiting_review') return 'inspect the final output and confirm the result; report_done is still pending';
@@ -136,6 +152,7 @@ export function formatCoordinatorSituation(input: CoordinatorSituationInput): st
   for (const worker of open.slice(0, MAX_WORKERS)) {
     const facts = [
       workerState(worker),
+      ...(deniedInARow(worker, input) ? [`auto-denied ${worker.autoDenials}x in a row (unattended)`] : []),
       ...(worker.isReview ? [] : [
         ...(worker.reviewTier ? [worker.reviewTier] : []),
         `review ${worker.reviewStatus} R${worker.reviewRound}/${input.maxReviewRounds}`,
