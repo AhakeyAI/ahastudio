@@ -11,6 +11,7 @@ import type {
 import { MCP_TOOL_PERMISSIONS, mcpSubWorkerTools, mcpToolsForRole, type McpToolRole } from './mcp-tool-permissions.js';
 import { spawnWindowsCodexJob } from './windows-codex-job.js';
 import { SPAWN_AGENT_PROCESS_GROUP, killProcessTree, markProcessGroupLeader } from '../agent-drivers/process-tree.js';
+import { ahaMcpSecrets, redactSecrets, redactTimelineEvent } from '../agent-drivers/secret-redaction.js';
 import type {
   WorkerTimelineEvent, WorkerTimelineFileChange, WorkerTimelineItemStatus, WorkerTimelineItemUpdate,
 } from './worker-timeline.js';
@@ -329,8 +330,15 @@ export function launchCodexPilot(options: {
    * Aha MCP wiring for an orchestration Worker or an orchestrating session; a plain session runs
    * without it. `requiredTool` must be listed before the thread is usable (default report_done) and
    * `approvedTools` run without a Codex approval prompt (default report_done, read_board, ask_coordinator, and post_message).
+   * `secrets` adds explicit secret strings to redact alongside standard `AHA_*` tokens in `env`.
    */
-  mcp?: { serverPath: string; env: Record<string, string>; requiredTool?: string | null; approvedTools?: readonly string[] };
+  mcp?: {
+    serverPath: string;
+    env: Record<string, string>;
+    requiredTool?: string | null;
+    approvedTools?: readonly string[];
+    secrets?: readonly string[];
+  };
   events: AgentSessionEvents;
 }): CodexAppServerPilot {
   const codex = resolveBinaryFromPath('codex');
@@ -353,9 +361,14 @@ export function launchCodexPilot(options: {
   const child = process.platform === 'win32'
     ? spawnWindowsCodexJob(executable, argv, options.cwd, env)
     : markProcessGroupLeader(spawn(executable, argv, { cwd: options.cwd, env, windowsHide: true, stdio: 'pipe', detached: SPAWN_AGENT_PROCESS_GROUP }));
-  return new CodexAppServerPilot(child, options.events, 30_000, [
-    options.mcp?.env.AHA_WORKER_TOKEN, options.mcp?.env.AHA_SESSION_TOKEN, options.mcp?.env.AHA_AGENT_HOOK_TOKEN,
-  ].filter((value): value is string => Boolean(value)), options.mcp ? (options.mcp.requiredTool === undefined ? 'report_done' : options.mcp.requiredTool) : null, options.diagnostics === true);
+  return new CodexAppServerPilot(
+    child,
+    options.events,
+    30_000,
+    ahaMcpSecrets(options.mcp?.env, options.mcp?.secrets),
+    options.mcp ? (options.mcp.requiredTool === undefined ? 'report_done' : options.mcp.requiredTool) : null,
+    options.diagnostics === true,
+  );
 }
 
 export class CodexAppServerPilot implements AgentSessionDriver {
@@ -897,16 +910,7 @@ export class CodexAppServerPilot implements AgentSessionDriver {
   }
 
   private redactEvent(event: WorkerTimelineEvent): WorkerTimelineEvent {
-    if (this.secrets.length === 0) return event;
-    const walk = (value: unknown): unknown => {
-      if (typeof value === 'string') return this.redact(value);
-      if (Array.isArray(value)) return value.map(walk);
-      if (value && typeof value === 'object') {
-        return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, walk(entry)]));
-      }
-      return value;
-    };
-    return walk(event) as WorkerTimelineEvent;
+    return redactTimelineEvent(event, this.secrets);
   }
 
   private finishTurn(turn: ActiveTurn): void {
@@ -928,8 +932,7 @@ export class CodexAppServerPilot implements AgentSessionDriver {
   }
 
   private redact(text: string): string {
-    for (const secret of this.secrets) text = text.replaceAll(secret, '<redacted>');
-    return text;
+    return redactSecrets(text, this.secrets);
   }
 
   private append(text: string): void {

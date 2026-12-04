@@ -2,13 +2,16 @@ import type { WorkerTimelineEvent } from '../orchestration/worker-timeline.js';
 
 /** Replaces every credential the driver was launched with; tokens are long hex, so plain matching is exact. */
 export function redactSecrets(text: string, secrets: readonly string[]): string {
-  for (const secret of secrets) if (secret) text = text.replaceAll(secret, '<redacted>');
+  const ordered = secrets.length > 1
+    ? [...secrets].sort((a, b) => b.length - a.length)
+    : secrets;
+  for (const secret of ordered) if (secret) text = text.replaceAll(secret, '<redacted>');
   return text;
 }
 
 /** Redacts every string inside a timeline event before it leaves the driver. */
 export function redactTimelineEvent(event: WorkerTimelineEvent, secrets: readonly string[]): WorkerTimelineEvent {
-  if (secrets.length === 0) return event;
+  if (!secrets.some(Boolean)) return event;
   const walk = (value: unknown): unknown => {
     if (typeof value === 'string') return redactSecrets(value, secrets);
     if (Array.isArray(value)) return value.map(walk);
@@ -20,11 +23,27 @@ export function redactTimelineEvent(event: WorkerTimelineEvent, secrets: readonl
   return walk(event) as WorkerTimelineEvent;
 }
 
-/** The Aha MCP credentials in a launch environment, which no transcript, diff, or error may show. */
-export function ahaMcpSecrets(env: Readonly<Record<string, string>> | undefined): string[] {
-  if (!env) return [];
-  return [env.AHA_WORKER_TOKEN, env.AHA_SESSION_TOKEN, env.AHA_AGENT_HOOK_TOKEN]
-    .filter((value): value is string => typeof value === 'string' && value.length > 0);
+/** The Aha MCP credentials in a launch environment (plus any explicit secrets), which no transcript, diff, or error may show. */
+export function ahaMcpSecrets(
+  env: Readonly<Record<string, string>> | undefined,
+  extraSecrets?: readonly string[],
+): string[] {
+  const candidates = [
+    env?.AHA_WORKER_TOKEN,
+    env?.AHA_SESSION_TOKEN,
+    env?.AHA_AGENT_HOOK_TOKEN,
+    env?.AHA_SWARM_TOKEN,
+    ...(extraSecrets ?? []),
+  ];
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const value of candidates) {
+    if (typeof value === 'string' && value.length > 0 && !seen.has(value)) {
+      seen.add(value);
+      result.push(value);
+    }
+  }
+  return result;
 }
 
 /**

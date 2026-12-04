@@ -31,6 +31,8 @@ export interface AhaMcpServerSpec {
   requiredTool?: string | null;
   /** Explicit Aha MCP tools auto-approved for a worker; omitted falls back to the legacy allowlist. */
   approvedTools?: readonly string[];
+  /** Additional secret values to redact from driver output, timeline, and errors (merged with `ahaMcpSecrets(env)`). */
+  secrets?: readonly string[];
 }
 
 export interface NativeDriverOptions {
@@ -85,8 +87,8 @@ function launchClaude(cwd: string, events: AgentSessionEvents, options: {
           ...(allowSubWorkers ? { allowSubWorkers: true } : {}),
           ...(effectiveApprovedTools !== undefined ? { approvedTools: effectiveApprovedTools } : {}),
         },
-        secrets: ahaMcpSecrets(mcp.env),
       } : {}),
+      ...(mcp ? { secrets: ahaMcpSecrets(mcp.env, mcp.secrets) } : {}),
     },
   );
 }
@@ -107,7 +109,7 @@ function launchAcp(spec: AcpLaunchSpec, cwd: string, events: AgentSessionEvents,
         ...(allowSubWorkers ? { allowSubWorkers: true } : {}),
         ...(effectiveApprovedTools !== undefined ? { approvedTools: effectiveApprovedTools } : {}),
       },
-      secrets: ahaMcpSecrets(mcp.env),
+      secrets: ahaMcpSecrets(mcp.env, mcp.secrets),
     } : {},
   );
 }

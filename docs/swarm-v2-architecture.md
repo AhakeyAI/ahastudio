@@ -122,7 +122,7 @@ export interface SwarmSession {
   objective: string;
   repoRootPath: string;
   targetBranch: string;                 // e.g. "main"
-  integrationBranch: string | null;     // e.g. "aha/swarm/<id>"
+  integrationBranch: string | null;     // e.g. "aha/run/<id>"
   integrationBaseCommit: string | null; // targetBranch head when created
   coordinatorSessionId: string;
   blueprint?: TeamworkBlueprint;        // Only for mode === 'teamwork'

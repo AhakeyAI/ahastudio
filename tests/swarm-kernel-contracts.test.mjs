@@ -6,7 +6,7 @@ import { execFileSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
@@ -15,6 +15,8 @@ import { AcpSessionDriver } from '../dist-electron/agent-drivers/acp/acp-session
 import { ACP_LAUNCH_SPECS } from '../dist-electron/agent-drivers/acp/acp-dialects.js';
 import { CLAUDE_AHA_MCP_HOOK_ID } from '../dist-electron/agent-drivers/claude/claude-protocol.js';
 import { ClaudeSessionDriver } from '../dist-electron/agent-drivers/claude/claude-session-driver.js';
+import { launchHeadlessWorkerDriver, nativeDriverEntries } from '../dist-electron/agent-drivers/driver-registry.js';
+import { ahaMcpSecrets, redactSecrets, redactTimelineEvent } from '../dist-electron/agent-drivers/secret-redaction.js';
 import {
   buildAdversarialReviewTask,
   buildRunAdversarialReviewTask,
@@ -25,7 +27,7 @@ import {
 } from '../dist-electron/orchestration/adversarial-review.js';
 import { cleanupBranchOid, executeCleanup, isVerificationWorktreePath } from '../dist-electron/orchestration/cleanup-git-executor.js';
 import { CleanupAttention, CleanupOutbox } from '../dist-electron/orchestration/cleanup-outbox.js';
-import { CodexAppServerPilot } from '../dist-electron/orchestration/codex-app-server-pilot.js';
+import { CodexAppServerPilot, launchCodexPilot } from '../dist-electron/orchestration/codex-app-server-pilot.js';
 import { ahaToolDecision } from '../dist-electron/orchestration/headless-workers.js';
 import { PermissionApprovalManager } from '../dist-electron/orchestration/permission-approvals.js';
 import { evaluatePermissionRequest } from '../dist-electron/orchestration/permission-policy.js';
@@ -326,7 +328,347 @@ test('Kernel 1: CodexAppServerPilot supports requiredMcpTool=null without checki
   const threadId = await pilot.open({ cwd: process.cwd(), model: null, policy: 'workspace-write' });
   assert.equal(threadId, 'codex-swarm-1');
   assert.equal(fake.written.some((m) => m.method === 'mcpServerStatus/list'), false);
+  assert.equal(pilot.redactText('clean text'), 'clean text');
   await pilot.close();
+});
+
+test('Kernel 1: ahaMcpSecrets supports AHA_SWARM_TOKEN and explicit extra secrets without leaking overlapping or empty values', () => {
+  assert.deepEqual(ahaMcpSecrets(undefined), []);
+  assert.deepEqual(ahaMcpSecrets(undefined, ['explicit-1', '', 'explicit-1', 'explicit-2']), ['explicit-1', 'explicit-2']);
+  assert.deepEqual(
+    ahaMcpSecrets(
+      {
+        AHA_WORKER_TOKEN: 'w-tok',
+        AHA_SESSION_TOKEN: '',
+        AHA_AGENT_HOOK_TOKEN: 'h-tok',
+        AHA_SWARM_TOKEN: 'swarm-tok-abcdef',
+        AHA_UNRELATED: 'ignored',
+      },
+      ['swarm-tok-abcdef', 'custom-secret-1234', ''],
+    ),
+    ['w-tok', 'h-tok', 'swarm-tok-abcdef', 'custom-secret-1234'],
+  );
+
+  // Longest-first replacement prevents a shorter secret from partially rewriting a longer secret and leaking its suffix.
+  assert.equal(redactSecrets('a=tok_extended b=tok', ['tok', 'tok_extended']), 'a=<redacted> b=<redacted>');
+  assert.equal(redactSecrets('untouched', ['']), 'untouched');
+
+  const timelineEvent = {
+    type: 'item',
+    item: {
+      id: 'cmd-1',
+      kind: 'command',
+      command: 'curl -H "x-token: swarm-tok-abcdef"',
+      output: 'err custom-secret-1234',
+      status: 'completed',
+    },
+  };
+  const redacted = redactTimelineEvent(
+    timelineEvent,
+    ahaMcpSecrets({ AHA_SWARM_TOKEN: 'swarm-tok-abcdef' }, ['custom-secret-1234']),
+  );
+  const serialized = JSON.stringify(redacted);
+  assert.equal(serialized.includes('swarm-tok-abcdef'), false);
+  assert.equal(serialized.includes('custom-secret-1234'), false);
+  assert.ok(serialized.includes('<redacted>'));
+});
+
+test('Kernel 1: launchHeadlessWorkerDriver, nativeDriverEntries, and launchCodexPilot redact AHA_SWARM_TOKEN and explicit mcp.secrets end-to-end', async (t) => {
+  const swarmToken = 'aha_swarm_secret_token_9876543210abcdef';
+  const customSecret = 'aha_explicit_custom_secret_fedcba012345';
+  const hostLeakedSwarmToken = 'host_env_swarm_token_must_be_stripped';
+
+  const binDir = mkdtempSync(join(tmpdir(), 'aha-swarm-secrets-'));
+  const savedPath = process.env.PATH;
+  const savedHostSwarmToken = process.env.AHA_SWARM_TOKEN;
+  const drivers = [];
+
+  t.after(async () => {
+    for (const driver of drivers) {
+      try {
+        await driver.close();
+      } catch {
+        // Best-effort cleanup of test stub processes.
+      }
+    }
+    if (savedPath === undefined) delete process.env.PATH;
+    else process.env.PATH = savedPath;
+    if (savedHostSwarmToken === undefined) delete process.env.AHA_SWARM_TOKEN;
+    else process.env.AHA_SWARM_TOKEN = savedHostSwarmToken;
+    rmSync(binDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  });
+
+  const installLauncher = (commandName, scriptFileName, scriptBody) => {
+    const scriptPath = join(binDir, scriptFileName);
+    mkdirSync(join(scriptPath, '..'), { recursive: true });
+    writeFileSync(scriptPath, scriptBody, 'utf8');
+    if (process.platform === 'win32') {
+      const cmdPath = join(binDir, `${commandName}.cmd`);
+      writeFileSync(cmdPath, `@"%dp0%\\${scriptFileName.replace(/\//g, '\\')}" %*\r\n`, 'utf8');
+    } else {
+      const shQuote = (s) => `'${s.replace(/'/g, "'\\''")}'`;
+      const shPath = join(binDir, commandName);
+      writeFileSync(shPath, `#!/bin/sh\nexec ${shQuote(process.execPath)} ${shQuote(scriptPath)} "$@"\n`, { mode: 0o700 });
+    }
+  };
+
+  const claudeTrace = join(binDir, 'claude-trace.json');
+  installLauncher(
+    'claude',
+    'stub-claude.cjs',
+    `const fs = require('node:fs');
+const readline = require('node:readline');
+fs.writeFileSync(${JSON.stringify(claudeTrace)}, JSON.stringify({ argv: process.argv.slice(2), hasHostSwarm: 'AHA_SWARM_TOKEN' in process.env }));
+readline.createInterface({ input: process.stdin }).on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.type === 'control_request') {
+    const sub = msg.request && msg.request.subtype;
+    const body = sub === 'initialize' ? { current_permission_mode: 'default', models: [] }
+      : sub === 'set_permission_mode' ? { mode: msg.request.mode } : {};
+    process.stdout.write(JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: body } }) + '\\n');
+    return;
+  }
+  if (msg.type === 'user') {
+    process.stderr.write('claude stderr ' + ${JSON.stringify(swarmToken)} + ' ' + ${JSON.stringify(customSecret)} + '\\n');
+    process.stdout.write(JSON.stringify({ type: 'assistant', message: { id: 'cm-1', content: [{ type: 'text', text: 'claude out ' + ${JSON.stringify(swarmToken)} + ' ' + ${JSON.stringify(customSecret)} }] } }) + '\\n');
+    process.stdout.write(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: 'claude done ' + ${JSON.stringify(swarmToken)} + ' ' + ${JSON.stringify(customSecret)} }) + '\\n');
+  }
+});
+`,
+  );
+
+  const grokTrace = join(binDir, 'grok-trace.json');
+  installLauncher(
+    'grok',
+    'stub-grok.cjs',
+    `const fs = require('node:fs');
+const readline = require('node:readline');
+readline.createInterface({ input: process.stdin }).on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } }) + '\\n');
+  } else if (msg.method === 'session/new') {
+    fs.writeFileSync(${JSON.stringify(grokTrace)}, JSON.stringify({ mcpServers: msg.params && msg.params.mcpServers, hasHostSwarm: 'AHA_SWARM_TOKEN' in process.env }));
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'acp-sec-1' } }) + '\\n');
+  } else if (msg.method === 'session/prompt') {
+    process.stderr.write('grok stderr ' + ${JSON.stringify(swarmToken)} + ' ' + ${JSON.stringify(customSecret)} + '\\n');
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'acp-sec-1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'grok out ' + ${JSON.stringify(swarmToken)} + ' ' + ${JSON.stringify(customSecret)} } } } }) + '\\n');
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } }) + '\\n');
+  }
+});
+`,
+  );
+
+  const codexTrace = join(binDir, 'codex-trace.json');
+  installLauncher(
+    'codex',
+    'node_modules/@openai/codex/bin/codex.js',
+    `const fs = require('node:fs');
+const readline = require('node:readline');
+fs.writeFileSync(${JSON.stringify(codexTrace)}, JSON.stringify({ argv: process.argv.slice(2), hasHostSwarm: 'AHA_SWARM_TOKEN' in process.env }));
+readline.createInterface({ input: process.stdin }).on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }) + '\\n');
+  } else if (msg.method === 'thread/start') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: 'codex-sec-1' }, approvalPolicy: 'on-request', sandbox: { type: 'workspaceWrite' } } }) + '\\n');
+  } else if (msg.method === 'turn/start') {
+    const firstText = msg.params && Array.isArray(msg.params.input) && msg.params.input[0] && msg.params.input[0].text;
+    if (firstText === 'crash') {
+      process.stderr.write('codex crash ' + ${JSON.stringify(swarmToken)} + ' ' + ${JSON.stringify(customSecret)} + '\\n');
+      process.exit(1);
+    }
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { turn: { id: 'turn-sec-1' } } }) + '\\n');
+    process.stderr.write('codex stderr ' + ${JSON.stringify(swarmToken)} + ' ' + ${JSON.stringify(customSecret)} + '\\n');
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'item/agentMessage/delta', params: { threadId: 'codex-sec-1', turnId: 'turn-sec-1', itemId: 'm1', delta: 'codex out ' + ${JSON.stringify(swarmToken)} + ' ' + ${JSON.stringify(customSecret)} } }) + '\\n');
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'turn/diff/updated', params: { threadId: 'codex-sec-1', turnId: 'turn-sec-1', diff: '+' + ${JSON.stringify(swarmToken)} + '\\n+' + ${JSON.stringify(customSecret)} } }) + '\\n');
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'turn/completed', params: { threadId: 'codex-sec-1', turn: { id: 'turn-sec-1', status: 'completed', items: [] } } }) + '\\n');
+  }
+});
+`,
+  );
+
+  process.env.PATH = `${binDir}${delimiter}${savedPath ?? ''}`;
+  process.env.AHA_SWARM_TOKEN = hostLeakedSwarmToken;
+
+  const assertScrubbed = (label, value) => {
+    const text = typeof value === 'string' ? value : JSON.stringify(value);
+    assert.equal(text.includes(swarmToken), false, `${label} leaked AHA_SWARM_TOKEN`);
+    assert.equal(text.includes(customSecret), false, `${label} leaked explicit mcp.secrets`);
+    assert.ok(text.includes('<redacted>'), `${label} should contain <redacted> placeholder`);
+  };
+
+  // 1. Claude headless worker via launchHeadlessWorkerDriver
+  {
+    const timeline = [];
+    let completion = null;
+    let exitSummary = null;
+    const driver = launchHeadlessWorkerDriver(
+      'claude',
+      binDir,
+      {
+        onTurnStarted() {},
+        onTurnCompleted(_k, result) { completion = result; },
+        onTimeline(_k, ev) { timeline.push(ev); },
+        onRequest: async () => ({ decision: 'decline' }),
+        onExit(summary) { exitSummary = summary; },
+      },
+      {
+        policy: 'workspace-write',
+        mcp: {
+          command: process.execPath,
+          args: ['swarm-mcp.cjs'],
+          env: { AHA_SWARM_TOKEN: swarmToken },
+          requiredTool: null,
+          approvedTools: ['swarm'],
+          secrets: [customSecret],
+        },
+      },
+    );
+    drivers.push(driver);
+    await driver.open({ cwd: binDir, model: null, policy: 'workspace-write' });
+    const delivery = await driver.startTurn({ turnKey: 'cl-sec-1', prompt: 'hi' });
+    assert.equal(delivery.status, 'accepted');
+    assert.equal(await driver.waitForIdle(5_000), true);
+    assertScrubbed('claude finalText', completion?.finalText ?? '');
+    assertScrubbed('claude timeline', timeline);
+    assertScrubbed('claude read()', driver.read('cl-sec-1')?.text ?? '');
+    assertScrubbed('claude redactText()', driver.redactText(`${swarmToken} ${customSecret}`));
+
+    const trace = JSON.parse(readFileSync(claudeTrace, 'utf8'));
+    assert.equal(trace.hasHostSwarm, false, 'host AHA_SWARM_TOKEN must not leak into child env');
+    const cfgIdx = trace.argv.indexOf('--mcp-config');
+    assert.ok(cfgIdx >= 0);
+    assert.equal(trace.argv[cfgIdx + 1].includes(customSecret), false, 'explicit mcp.secrets must not serialize into --mcp-config');
+
+    await driver.close();
+    if (exitSummary) {
+      assert.equal(exitSummary.includes(swarmToken), false);
+      assert.equal(exitSummary.includes(customSecret), false);
+    }
+  }
+
+  // 2. ACP (Grok) headless worker via launchHeadlessWorkerDriver
+  {
+    const timeline = [];
+    let completion = null;
+    const driver = launchHeadlessWorkerDriver(
+      'grok',
+      binDir,
+      {
+        onTurnStarted() {},
+        onTurnCompleted(_k, result) { completion = result; },
+        onTimeline(_k, ev) { timeline.push(ev); },
+        onRequest: async () => ({ decision: 'decline' }),
+        onExit() {},
+      },
+      {
+        policy: 'workspace-write',
+        mcp: {
+          command: process.execPath,
+          args: ['swarm-mcp.cjs'],
+          env: { AHA_SWARM_TOKEN: swarmToken },
+          approvedTools: ['swarm'],
+          secrets: [customSecret],
+        },
+      },
+    );
+    drivers.push(driver);
+    await driver.open({ cwd: binDir, model: null, policy: 'workspace-write' });
+    const delivery = await driver.startTurn({ turnKey: 'acp-sec-1', prompt: 'hi' });
+    assert.equal(delivery.status, 'accepted');
+    assert.equal(await driver.waitForIdle(5_000), true);
+    assertScrubbed('acp finalText', completion?.finalText ?? '');
+    assertScrubbed('acp timeline', timeline);
+    assertScrubbed('acp read()', driver.read('acp-sec-1')?.text ?? '');
+    assertScrubbed('acp redactText()', driver.redactText(`${swarmToken} ${customSecret}`));
+
+    const trace = JSON.parse(readFileSync(grokTrace, 'utf8'));
+    assert.equal(trace.hasHostSwarm, false, 'host AHA_SWARM_TOKEN must not leak into ACP child env');
+    assert.equal(JSON.stringify(trace.mcpServers).includes(customSecret), false, 'explicit mcp.secrets must not serialize into ACP mcpServers');
+    await driver.close();
+  }
+
+  // 3. Codex pilot via launchCodexPilot (including stderr redaction on unexpected process crash)
+  {
+    const timeline = [];
+    let completion = null;
+    let resolveExit;
+    const exitPromise = new Promise((resolve) => { resolveExit = resolve; });
+    const pilot = launchCodexPilot({
+      cwd: binDir,
+      mcp: {
+        serverPath: 'swarm-mcp.cjs',
+        env: { AHA_SWARM_TOKEN: swarmToken },
+        requiredTool: null,
+        approvedTools: ['swarm'],
+        secrets: [customSecret],
+      },
+      events: {
+        onTurnStarted() {},
+        onTurnCompleted(_k, result) { completion = result; },
+        onTimeline(_k, ev) { timeline.push(ev); },
+        onRequest: async () => ({ decision: 'decline' }),
+        onExit(summary) { resolveExit(summary); },
+      },
+    });
+    drivers.push(pilot);
+    await pilot.open({ cwd: binDir, model: null, policy: 'workspace-write' });
+    const delivery = await pilot.startTurn({ turnKey: 'codex-sec-1', prompt: 'hi' });
+    assert.equal(delivery.status, 'accepted');
+    assert.equal(await pilot.waitForIdle(5_000), true);
+    assertScrubbed('codex finalText', completion?.finalText ?? '');
+    assertScrubbed('codex diff', completion?.diff ?? '');
+    assertScrubbed('codex timeline', timeline);
+    assertScrubbed('codex read()', pilot.read('codex-sec-1')?.text ?? '');
+    assertScrubbed('codex redactText()', pilot.redactText(`${swarmToken} ${customSecret}`));
+
+    const trace = JSON.parse(readFileSync(codexTrace, 'utf8'));
+    assert.equal(trace.hasHostSwarm, false, 'host AHA_SWARM_TOKEN must not leak into Codex child env');
+    assert.equal(trace.argv.join(' ').includes(customSecret), false, 'explicit mcp.secrets must not serialize into Codex -c args');
+
+    // Trigger an unexpected crash with secrets on stderr and prove exit summary redacts both.
+    const crashDelivery = await pilot.startTurn({ turnKey: 'codex-sec-crash', prompt: 'crash' });
+    assert.equal(crashDelivery.status, 'unknown_acceptance');
+    const exitSummary = await exitPromise;
+    assertScrubbed('codex crash stderr', exitSummary ?? '');
+    assert.ok(String(exitSummary).includes('codex crash'));
+    await pilot.close();
+  }
+
+  // 4. Coordinator launch path via nativeDriverEntries({ coordinatorMcp })
+  {
+    const entries = nativeDriverEntries({
+      coordinatorMcp: () => ({
+        command: process.execPath,
+        args: ['swarm-mcp.cjs'],
+        env: { AHA_SWARM_TOKEN: swarmToken },
+        requiredTool: null,
+        secrets: [customSecret],
+      }),
+    });
+    for (const id of ['claude', 'grok']) {
+      const entry = entries.find((e) => e.id === id);
+      assert.ok(entry);
+      const driver = entry.launch(
+        `coord-${id}`,
+        binDir,
+        {
+          onTurnStarted() {},
+          onTurnCompleted() {},
+          onRequest: async () => ({ decision: 'decline' }),
+          onExit() {},
+        },
+        { orchestration: true, policy: 'workspace-write' },
+      );
+      drivers.push(driver);
+      assertScrubbed(`coordinator ${id} redactText()`, driver.redactText(`${swarmToken} ${customSecret}`));
+      await driver.close();
+    }
+  }
 });
 
 // ---------------------------------------------------------------------------
