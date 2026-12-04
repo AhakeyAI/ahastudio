@@ -1,4 +1,5 @@
 import type { AgentSessionPolicy } from './agent-session-driver.js';
+import type { EffectiveReviewPolicy } from './review-policy.js';
 import { ORCHESTRATION_PLAYBOOK_NAMES } from './orchestration-playbooks.js';
 
 /**
@@ -14,7 +15,8 @@ export const ORCHESTRATION_ENDED_INSTRUCTIONS =
 
 /** What the Coordinator prompt needs from the caller's MCP context. */
 export interface CoordinatorPromptContext {
-  reviewPolicy?: 'strict' | 'coordinator';
+  /** The policy in effect for the caller's Run (`auto` already resolved per repository). */
+  reviewPolicy?: EffectiveReviewPolicy;
   confirmMode: string;
   roster: readonly { cliId: string; specialty: string; capabilitySummary?: string; available: boolean; idlePanes: readonly unknown[] }[];
   /** Absolute `playbooks/` directory of the installed AhaStation skill, when the sync resolved one. */
@@ -47,7 +49,8 @@ export function coordinatorInstructions(ctx: CoordinatorPromptContext): string {
     `Available Coding Agents: ${agentListText}.`,
     'Pick via list_coding_agents (sandbox, load, limit, model, effort).',
     'Wake-ups append a Run situation block (state, tier, rework, doubts, accepted next step); act on it before `team_status`.',
-    'Limit, stall or repeat reject: `manage_worker(action="handoff")` (handoff-briefing.md). Ask the person only for ambiguity, destructive/unauthorized actions or exhausted retries (rework-escalation.md).',
+    'Limit, stall or repeat reject: `manage_worker(action="handoff")` (handoff-briefing.md; one salvage at the review limit). Ask the person only for ambiguity, destructive/unauthorized actions or exhausted retries (rework-escalation.md).',
+    'Unknown result: never resend; `reconcile_worker` inspect, then decide.',
     ctx.reviewPolicy === 'coordinator'
       ? 'Unreviewed L1/L2 integration needs skipReviewReason, expectedSnapshotOid and a passed host verification (L0/Run review exempt; started reviews stay binding).'
       : 'Strict review requires a passing independent review (avoiding all author CLIs) before integrating L1/L2.',

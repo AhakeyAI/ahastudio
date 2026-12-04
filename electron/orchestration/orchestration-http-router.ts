@@ -466,6 +466,15 @@ const roleManageSchema = z.object({
   screen: z.boolean().optional(),
 });
 
+const workerReconcileSchema = z.object({
+  from: z.string().trim().min(1).optional(),
+  role: z.string().trim().min(1),
+  action: z.enum(['inspect', 'decide']),
+  verdict: z.enum(['continue', 'restart', 'abandon']).optional(),
+  evidenceId: z.string().trim().regex(/^rinsp_[0-9a-f]{12}$/).optional(),
+  reason: z.string().max(4_000).optional(),
+});
+
 const replyToValueSchema = z.union([z.number().int().positive(), z.string().trim()]).nullish();
 
 const boardPostSchema = z.object({
@@ -510,6 +519,7 @@ export function isLongPollOrchestrationAction(action: string): boolean {
     action === 'delegate-task' ||
     action === 'board-wait' ||
     action === 'role-manage' ||
+    action === 'worker-reconcile' ||
     action === 'worker-integrate' ||
     action === 'run-finalize'
   );
@@ -1121,6 +1131,14 @@ async function runOrchestrationHttpAction(
           stopIfActive: parsed.stopIfActive,
           force: parsed.force,
           screen: parsed.screen,
+        });
+        break;
+      }
+      case 'worker-reconcile': {
+        const parsed = workerReconcileSchema.parse(payload);
+        const caller = context.callerPaneId !== undefined ? requireCallerPane() : parsed.from || 'coordinator';
+        result = await service.reconcileWorkerByRole(caller, {
+          role: parsed.role, action: parsed.action, verdict: parsed.verdict, evidenceId: parsed.evidenceId, reason: parsed.reason,
         });
         break;
       }

@@ -29,9 +29,11 @@ import type {
   OrchestrationCleanupAttention,
   OrchestrationDispatchProposal,
   OrchestrationMessageRecord,
+  OrchestrationReviewPolicySetting,
   RunOverviewMember,
 } from '../types';
 import { backfillBoardMessages } from '../lib/board-cursor';
+import { findVerificationRepoKey } from '../lib/verification-repo-key';
 import { memberLifecycleDetail, memberStandbyTag } from '../lib/orchestration-overview-model';
 import { useBoardCursor } from '../hooks/useBoardCursor';
 import { useRunOverview } from '../hooks/useRunOverview';
@@ -185,17 +187,33 @@ export function OrchestrationBoardPanel({
   const [composerBusy, setComposerBusy] = useState(false);
 
   // Inline action states
-  const [reviewPolicy, setReviewPolicy] = useState<'strict' | 'coordinator'>('strict');
+  const [reviewPolicy, setReviewPolicy] = useState<OrchestrationReviewPolicySetting>('auto');
+  const [verifiedRepoKeys, setVerifiedRepoKeys] = useState<string[]>([]);
   const [skipReasons, setSkipReasons] = useState<Record<string, string>>({});
   useEffect(() => {
     const api = window.vibeMeet.orchestrationSettings;
     if (!api) return;
     let active = true;
-    const refresh = () => { void api.get().then(settings => { if (active) setReviewPolicy(settings.reviewPolicy); }).catch(() => {}); };
+    const refresh = () => {
+      void api.get().then(settings => {
+        if (!active) return;
+        setReviewPolicy(settings.reviewPolicy);
+        setVerifiedRepoKeys(
+          Object.entries(settings.verification ?? {})
+            .filter(([, cfg]) => cfg.commands.some(cmd => cmd.required))
+            .map(([key]) => key),
+        );
+      }).catch(() => {});
+    };
     refresh();
     const unsubscribe = api.onChanged(refresh);
     return () => { active = false; unsubscribe(); };
   }, []);
+  const allowsCoordinatorSkipForRepo = (repoRootPath: string | null | undefined): boolean => {
+    if (reviewPolicy === 'coordinator') return true;
+    if (reviewPolicy === 'strict') return false;
+    return Boolean(repoRootPath && findVerificationRepoKey(repoRootPath, verifiedRepoKeys));
+  };
   const [busyId, setBusyId] = useState<string | null>(null);
   const [questionDrafts, setQuestionDrafts] = useState<Record<string, string>>({});
   const [agentsRoster, setAgentsRoster] = useState<OrchestrationAgentRosterEntry[]>([]);
@@ -1488,7 +1506,11 @@ export function OrchestrationBoardPanel({
                 <ShieldCheck size={11} /> 整体验收
               </button>
             )}
-            {model.canFinalizeRun && model.run && reviewPolicy === 'coordinator' && (model.run.runReviewStatus ?? 'none') === 'none' && (
+            {model.canFinalizeRun && model.run && (model.run.runReviewStatus ?? 'none') === 'none' &&
+              allowsCoordinatorSkipForRepo(
+                model.run.integrationRepoRootPath ??
+                snapshot.dispatches.find(d => d.runId === model.run!.id && d.repoRootPath)?.repoRootPath,
+              ) && (
               <input
                 type="text"
                 className="obp-skip-reason-input"
@@ -2239,7 +2261,11 @@ export function OrchestrationBoardPanel({
                             <ShieldCheck size={11} /> {member.reviewStatus === 'rejected' || member.reviewStatus === 'escalated' ? '重新审查' : '异构审查'}
                           </button>
                         )}
-                        {member.canIntegrate && member.reviewStatus === 'none' && reviewPolicy === 'coordinator' && (
+                        {(() => {
+                          const memberDispatch = snapshot.dispatches.find(d => d.id === member.dispatchId);
+                          return member.canIntegrate && member.reviewStatus === 'none' && (memberDispatch?.reviewRound ?? 0) === 0 &&
+                            allowsCoordinatorSkipForRepo(memberDispatch?.repoRootPath ?? model.run?.integrationRepoRootPath);
+                        })() && (
                           <input
                             type="text"
                             className="obp-skip-reason-input"

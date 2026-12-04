@@ -74,6 +74,10 @@ for (const afterDispatch of [false, true]) {
       assert.equal(dispatch.stage, 'needs_reconciliation');
       assert.equal(dispatch.promptSentAt, null);
       assert.equal(restarted.store.getTask(task.id).queuedLaunch, undefined);
+      const blindRetry = await restarted.service.workerStart({
+        from: 'coord', callerPaneId: 'coord', runId: run.id, retryOfDispatchId: dispatch.id,
+      }).catch(error => error);
+      assert.equal(blindRetry.data?.code, 'reconciliation_evidence_required', 'crash-recovered needs_reconciliation also requires reconciliation');
     } else {
       assert.equal(restarted.store.getTask(task.id).queuedLaunch.state, 'needs_reconciliation');
       assert.deepEqual(restarted.store.listDispatches({ taskId: task.id }), []);
@@ -184,6 +188,155 @@ test('unknown_acceptance: a recorded provider submission never falls back or rep
   assertNoAutomaticWork(h, restarted);
 });
 
+test('needs_reconciliation after restart: never resent, a blind verdict is refused, an evidence-backed verdict is recorded once', options, async t => {
+  const h = crashHarness(t, { pilotEnabled: true, providerOutcome: 'unknown_acceptance' });
+  const { app } = h;
+  const run = newRun(app);
+  await app.store.flushDurable();
+  const hit = app.arm('flushDurable:after', {
+    when: store => store.listDispatches().some(d => d.stage === 'needs_reconciliation'),
+  });
+  await assert.rejects(launch(app, run, { noWorktree: true, readOnly: true }), app.caught);
+  await hit;
+  const sent = only(h.deliveries);
+  const restarted = await h.restart();
+  restarted.service.reconcileStaleDispatches();
+  assertNoAutomaticWork(h, restarted);
+  const call = (payload) => dispatchOrchestrationHttpAction(restarted.service, 'worker-reconcile', { role: sent.dispatchId, ...payload },
+    { signal: new AbortController().signal, callerPaneId: 'coord' }).then(reply => reply.body);
+
+  // The wake-up situation tells the Coordinator to inspect before deciding, and never to resend.
+  const situation = restarted.service.buildCoordinatorSituation(
+    [restarted.store.insertMessage({ runId: run.id, from: 'orchestrator', to: 'coord', type: 'status', subject: 'tick' })], 'coord');
+  assert.match(situation ?? '', /never resend: inspect evidence with reconcile_worker/);
+
+  const blind = await call({ action: 'decide', verdict: 'continue', reason: 'Looks fine to me, continuing' });
+  assert.equal(blind.ok, false);
+  assert.equal(blind.data.code, 'reconciliation_evidence_required');
+  const forged = await call({ action: 'decide', verdict: 'continue', evidenceId: 'rinsp_000000000000', reason: 'Looks fine to me, continuing' });
+  assert.equal(forged.data.code, 'reconciliation_evidence_required');
+  const retried = await restarted.service.workerStart({ from: 'coord', callerPaneId: 'coord', runId: run.id, retryOfDispatchId: sent.dispatchId })
+    .catch(error => error);
+  assert.equal(retried.data?.code, 'reconciliation_evidence_required', 'a blind retry is refused too');
+  const blindMsg = await dispatchOrchestrationHttpAction(restarted.service, 'role-message', {
+    role: sent.dispatchId, message: 'Keep working without reconciling',
+  }, { signal: new AbortController().signal, callerPaneId: 'coord' }).then(reply => reply.body);
+  assert.equal(blindMsg.ok, false);
+  assert.equal(blindMsg.data?.code, 'needs_reconciliation', 'message_worker cannot bypass reconciliation');
+  assertNoAutomaticWork(h, restarted);
+
+  const workerToken = 'f'.repeat(64);
+  const apiKey = 'sk-live-' + '9'.repeat(32);
+  restarted.store.archiveDispatchTimeline(sent.dispatchId, {
+    turns: [{
+      key: 't1', dispatchId: sent.dispatchId, turnId: null, generation: 0, prompt: '', startedAt: 0, completedAt: 1,
+      status: 'failed', stopReason: null, usage: null, error: null,
+      items: [{
+        id: 'cmd1', kind: 'command', status: 'failed', command: `curl -H "Authorization: Bearer ${apiKey}"`,
+        cwd: null, output: `AHA_WORKER_TOKEN=${workerToken} raw=${workerToken}`, outputTruncated: false, exitCode: 1, durationMs: 1, startedAt: 0, completedAt: 1,
+      }],
+    }],
+  });
+  restarted.store.recordReconciliationDiff(sent.dispatchId, `+const secret = "${apiKey}";\n+const tok = "${workerToken}";`);
+
+  const inspected = await call({ action: 'inspect' });
+  assert.equal(inspected.ok, true, inspected.error);
+  assert.match(inspected.result.evidenceId, /^rinsp_[0-9a-f]{12}$/);
+  assert.match(inspected.result.evidence, /Timeline: /);
+  assert.match(inspected.result.evidence, /Diff captured/);
+  assert.ok(!inspected.result.evidence.includes(workerToken), 'raw 64-hex Worker token must be redacted from inspect evidence');
+  assert.ok(!inspected.result.evidence.includes(apiKey), 'API secrets must be redacted from inspect evidence');
+  assert.equal(restarted.store.getDispatchContext(sent.dispatchId).reconciliation, undefined, 'inspection changes nothing');
+  assertNoAutomaticWork(h, restarted);
+
+  // Restart on a Worker without a verified worktree base fails up front without wedging reconciliation.
+  const noBaseRestart = await call({
+    action: 'decide', verdict: 'restart', evidenceId: inspected.result.evidenceId,
+    reason: 'Trying to restart even though this read-only Worker had no worktree base.',
+  });
+  assert.equal(noBaseRestart.ok, false);
+  assert.equal(noBaseRestart.data?.code, 'restart_base_unavailable');
+  assert.equal(restarted.store.getDispatchContext(sent.dispatchId).reconciliation, undefined, 'failed restart precondition leaves reconciliation unset');
+  assert.equal(restarted.store.listObservationFacts({ runId: run.id }).filter(f => f.kind === 'reconciliation_verdict').length, 0);
+
+  const tooShort = await call({ action: 'decide', verdict: 'abandon', evidenceId: inspected.result.evidenceId, reason: 'no' });
+  assert.equal(tooShort.ok, false);
+  const reason = 'Timeline shows no turn started and the workspace has no changes; abandoning this attempt.';
+  const decided = await call({ action: 'decide', verdict: 'abandon', evidenceId: inspected.result.evidenceId, reason });
+  assert.equal(decided.ok, true, decided.error);
+  const record = restarted.store.getDispatchContext(sent.dispatchId).reconciliation;
+  assert.deepEqual([record.verdict, record.evidenceId, record.summary, record.actor, record.hostId],
+    ['abandon', inspected.result.evidenceId, reason, 'coordinator', 'local']);
+  const facts = restarted.store.listObservationFacts({ runId: run.id });
+  assert.equal(facts.filter(f => f.kind === 'reconciliation_inspected').length, 1);
+  const verdicts = facts.filter(f => f.kind === 'reconciliation_verdict');
+  assert.equal(verdicts.length, 1);
+  assert.deepEqual([verdicts[0].data.verdict, verdicts[0].data.evidenceId, verdicts[0].data.hostId], ['abandon', inspected.result.evidenceId, 'local']);
+  const posts = restarted.store.listBoardPosts(run.id).filter(p => p.subject.startsWith('核对结论'));
+  assert.equal(posts.length, 1);
+  assert.match(posts[0].body, /原回合未重发/);
+
+  // An abandoned Worker cannot be resurrected through message_worker or followUpSettledWorker, and situation says release.
+  const msgAfterAbandon = await dispatchOrchestrationHttpAction(restarted.service, 'role-message', {
+    role: sent.dispatchId, message: 'Try reviving abandoned worker',
+  }, { signal: new AbortController().signal, callerPaneId: 'coord' }).then(reply => reply.body);
+  assert.equal(msgAfterAbandon.ok, false);
+  assert.equal(msgAfterAbandon.data?.code, 'needs_reconciliation');
+  await assert.rejects(
+    restarted.service.workers.followUpSettledWorker(restarted.store.getDispatchContext(sent.dispatchId), {
+      from: 'coord', subject: 'Revive', body: 'Should fail',
+    }),
+    err => err.data?.code === 'needs_reconciliation',
+  );
+  const situationAfterAbandon = restarted.service.buildCoordinatorSituation(
+    [restarted.store.insertMessage({ runId: run.id, from: 'orchestrator', to: 'coord', type: 'status', subject: 'tick2' })], 'coord');
+  assert.match(situationAfterAbandon ?? '', /abandoned after reconciliation: manage_worker[\s\S]*action="release"/);
+
+  const again = await call({ action: 'decide', verdict: 'continue', evidenceId: inspected.result.evidenceId, reason });
+  assert.equal(again.ok, false);
+  assert.equal(restarted.store.listObservationFacts({ runId: run.id }).filter(f => f.kind === 'reconciliation_verdict').length, 1, 'no double write');
+  assertNoAutomaticWork(h, restarted);
+});
+
+test('needs_reconciliation restart verdict retries the task once from a new dispatch, never replaying the old turn', options, async t => {
+  const h = crashHarness(t, { pilotEnabled: true, providerOutcome: 'unknown_acceptance', gitRepo: true });
+  const { app } = h;
+  const run = newRun(app);
+  await app.store.flushDurable();
+  const hit = app.arm('flushDurable:after', {
+    when: store => store.listDispatches().some(d => d.stage === 'needs_reconciliation'),
+  });
+  await assert.rejects(launch(app, run, { readOnly: true }), app.caught);
+  await hit;
+  const sent = only(h.deliveries);
+  const restarted = await h.restart();
+  const call = (payload) => dispatchOrchestrationHttpAction(restarted.service, 'worker-reconcile', { role: sent.dispatchId, ...payload },
+    { signal: new AbortController().signal, callerPaneId: 'coord' }).then(reply => reply.body);
+  const inspected = await call({ action: 'inspect' });
+  const decided = await call({ action: 'decide', verdict: 'restart', evidenceId: inspected.result.evidenceId,
+    reason: 'No turn reached the provider timeline; restarting from the same base.' });
+  // The fake provider still answers unknown_acceptance, so the retry parks again; what matters is that it is a new dispatch.
+  const fresh = h.deliveries.filter(event => event.epoch === restarted.generation);
+  assert.equal(fresh.length, 1, decided.error);
+  assert.notEqual(fresh[0].dispatchId, sent.dispatchId, 'the old turn is never resent');
+  assert.equal(restarted.store.getDispatchContext(sent.dispatchId).reconciliation.verdict, 'restart');
+
+  // One-shot adversarial reviewers cannot use verdict="restart"; they must be abandoned and re-delegated.
+  const revTask = restarted.store.createTask({ runId: run.id, spec: 'Review', singleShot: true });
+  const revDispatch = restarted.store.createDispatchContext({
+    taskId: revTask.id, assigneeHandle: 'codex-worker-rev', reviewOfDispatchId: sent.dispatchId,
+    repoRootPath: h.repo, baseCommit: git(h.repo, 'rev-parse', 'HEAD'), stage: 'needs_reconciliation',
+  });
+  restarted.store.updateDispatchStage(revDispatch.id, 'needs_reconciliation');
+  const revInspect = await dispatchOrchestrationHttpAction(restarted.service, 'worker-reconcile',
+    { role: revDispatch.id, action: 'inspect' }, { signal: new AbortController().signal, callerPaneId: 'coord' }).then(r => r.body);
+  const revRestart = await dispatchOrchestrationHttpAction(restarted.service, 'worker-reconcile',
+    { role: revDispatch.id, action: 'decide', verdict: 'restart', evidenceId: revInspect.result.evidenceId, reason: 'Try restarting reviewer' },
+    { signal: new AbortController().signal, callerPaneId: 'coord' }).then(r => r.body);
+  assert.equal(revRestart.ok, false);
+  assert.equal(revRestart.data?.code, 'reviewer_not_restartable');
+  assert.equal(restarted.store.getDispatchContext(revDispatch.id).reconciliation, undefined);
+});
 async function reportFixture(t) {
   const h = crashHarness(t);
   const { app } = h;

@@ -24,6 +24,7 @@ import { OrchestrationIntegrationService, type OrchestrationIntegrationHost } fr
 import { OrchestrationReviewService } from './review-service.js';
 import { OrchestrationVerificationService } from './verification-service.js';
 import type { VerificationRepoConfig } from './verification-config.js';
+import { resolveReviewPolicy, type EffectiveReviewPolicy, type ReviewPolicySetting } from './review-policy.js';
 import { mcpToolRoleFor, mcpToolsForRole, type McpToolName, type McpToolRole } from './mcp-tool-permissions.js';
 import {
   DEFAULT_PERMISSION_POLICY, evaluatePermissionRequest, type PermissionPolicySettings,
@@ -128,6 +129,8 @@ import {
   evaluateAdversarialVerdict,
   formatReviewVerdictForBoard,
   MAX_ADVERSARIAL_REVIEW_ROUNDS,
+  reviewRoundLimitFor,
+  salvageHandoffUsed,
   normalizeReviewFindings,
 } from './adversarial-review.js';
 import {
@@ -263,7 +266,7 @@ export interface OrchestrationMcpContext {
   ptyId: string;
   role: 'worker' | 'coordinator';
   orchestrationMode: boolean;
-  reviewPolicy: 'strict' | 'coordinator';
+  reviewPolicy: EffectiveReviewPolicy;
   confirmMode: OrchestrationConfirmMode;
   activeDispatch: OrchestrationDispatchRecord | null;
   canDelegate: boolean;
@@ -360,7 +363,13 @@ export interface OrchestrationServiceDependencies {
     preferIdle?: boolean;
   }) => OrchestrationAgentSelectionResult;
   confirmPublication?: OrchestrationIntegrationHost['confirmPublication'];
-  getReviewPolicy?: () => 'strict' | 'coordinator';
+  /** The person's review policy setting; `auto` resolves per repository (review-policy.ts). */
+  getReviewPolicy?: () => ReviewPolicySetting;
+  /**
+   * Person-enabled local auto-publish (decision 25). Read only from the app settings; no
+   * orchestration action, MCP tool or CLI verb reads or writes it.
+   */
+  getAutoPublish?: () => boolean;
   /** Person-confirmed host verification settings for a repository root (red line 13). */
   getVerificationConfig?: (repoRootPath: string) => VerificationRepoConfig | null;
   /**
@@ -473,7 +482,8 @@ export class OrchestrationService {
   private readonly getDefaultCwd?: () => string | undefined;
   private readonly listCodingAgentsDep?: OrchestrationServiceDependencies['listCodingAgents'];
   private readonly selectAgentForTaskDep?: OrchestrationServiceDependencies['selectAgentForTask'];
-  private readonly getReviewPolicy: () => 'strict' | 'coordinator';
+  private readonly getReviewPolicySetting: () => ReviewPolicySetting;
+  private readonly getAutoPublish: () => boolean;
   private readonly getPermissionPolicy: () => PermissionPolicySettings;
   private readonly getConfirmModeDep?: () => OrchestrationConfirmMode;
   private readonly getDefaultWorktreeDep?: () => boolean;
@@ -528,7 +538,8 @@ export class OrchestrationService {
     this.getDefaultCwd = deps.getDefaultCwd;
     this.listCodingAgentsDep = deps.listCodingAgents;
     this.selectAgentForTaskDep = deps.selectAgentForTask;
-    this.getReviewPolicy = deps.getReviewPolicy ?? (() => 'strict');
+    this.getReviewPolicySetting = deps.getReviewPolicy ?? (() => 'auto');
+    this.getAutoPublish = deps.getAutoPublish ?? (() => false);
     this.getPermissionPolicy = deps.getPermissionPolicy ?? (() => ({ ...DEFAULT_PERMISSION_POLICY }));
     this.getConfirmModeDep = deps.getConfirmMode;
     this.getDefaultWorktreeDep = deps.getDefaultWorktree;
@@ -670,10 +681,14 @@ export class OrchestrationService {
       workerStart: (...args) => this.workers.workerStart(...args),
       workerStop: (...args) => this.workers.workerStop(...args),
       handoffWorker: (...args) => this.handoffWorker(...args),
+      assertReconciledForContinuation: (...args) => this.workers.assertReconciledForContinuation(...args),
+      inspectReconciliation: (...args) => this.workers.inspectReconciliation(...args),
+      reconcileWorker: (...args) => this.workers.reconcileWorker(...args),
     });
     this.integration = new OrchestrationIntegrationService({
       autonomous: () => this.getConfirmModeDep?.() === 'auto',
-      getReviewPolicy: this.getReviewPolicy,
+      getReviewPolicy: (repoRootPath) => this.effectiveReviewPolicy(repoRootPath),
+      getAutoPublish: () => this.getAutoPublish(),
       confirmPublication: deps.confirmPublication,
       authorizeIntegrationStep: async (caller, action, payload, signal, readOnlyOnly) => {
         if (!caller || !AGENT_SESSION_ID.test(caller)) return;
@@ -1013,10 +1028,10 @@ export class OrchestrationService {
   async gateSessionCoordinatorAction(id: string, action: string, payload: Record<string, unknown>, signal: AbortSignal): Promise<void> {
     const state = this.sessionCoordinator(id);
     if (!state) return;
-    if (action === 'role-manage' && payload.action === 'read') return;
+    if ((action === 'role-manage' && payload.action === 'read') || (action === 'worker-reconcile' && payload.action === 'inspect')) return;
     if (state.policy !== 'read-only' && (action === 'worker-integrate' || action === 'run-finalize') && payload.mode === 'check') return;
     if (state.policy !== 'read-only' && this.effectiveConfirmMode(id) === 'auto' &&
-        (action === 'role-manage' || action === 'worker-integrate')) return;
+        (action === 'role-manage' || action === 'worker-reconcile' || action === 'worker-integrate')) return;
     const decision = sessionGateDecision(action, state.policy ?? 'workspace-write');
     if (decision === 'allow') return;
     const tool = SESSION_GATED_COORDINATOR_ACTIONS[action]!;
@@ -3231,7 +3246,9 @@ export class OrchestrationService {
           resolvedDispatch.reviewRound ??
           (isRunReview ? targetRun?.runReviewRound : targetDispatch?.reviewRound) ??
           1;
-        const escalated = evaluation.effectiveVerdict === 'reject' && reviewRound >= MAX_ADVERSARIAL_REVIEW_ROUNDS;
+        const roundLimit = isRunReview ? MAX_ADVERSARIAL_REVIEW_ROUNDS : reviewRoundLimitFor(targetDispatch);
+        const salvageAvailable = !isRunReview && !salvageHandoffUsed(targetDispatch);
+        const escalated = evaluation.effectiveVerdict === 'reject' && reviewRound >= roundLimit;
         const targetRole = isRunReview
           ? (resolvedDispatch.reviewOfRunId ?? resolvedDispatch.runId)
           : targetDispatch
@@ -3240,7 +3257,7 @@ export class OrchestrationService {
         summary = formatReviewVerdictForBoard({
           targetRole,
           reviewRound,
-          maxRounds: MAX_ADVERSARIAL_REVIEW_ROUNDS,
+          maxRounds: roundLimit,
           evaluation,
           escalated,
           mutatedWorkspace: workspaceCompromised,
@@ -3281,12 +3298,14 @@ export class OrchestrationService {
           }
         } else if (escalated) {
           reviewNextStep = isRunReview
-            ? `Run-level review reached max rounds (${reviewRound}/${MAX_ADVERSARIAL_REVIEW_ROUNDS}) and escalated — summarize remaining findings for the user to approve or direct fixes.`
-            : `Review for @${targetRole} reached max rounds (${reviewRound}/${MAX_ADVERSARIAL_REVIEW_ROUNDS}) and escalated — summarize remaining findings for the user to decide (or approve/rework from the Board panel).`;
+            ? `Run-level review reached max rounds (${reviewRound}/${roundLimit}) and escalated — summarize remaining findings for the user to approve or direct fixes.`
+            : salvageAvailable
+              ? `Review for @${targetRole} reached max rounds (${reviewRound}/${roundLimit}) and escalated — either hand it off once as a salvage attempt via manage_worker(role="@${targetRole}", action="handoff", toCli/model = a stronger model or another Coding Agent) for one more rework + review round, or summarize remaining findings for the user to decide.`
+              : `Review for @${targetRole} reached max rounds (${reviewRound}/${roundLimit}) after its salvage handoff and escalated — summarize remaining findings for the user to decide (or approve/rework from the Board panel).`;
         } else {
           reviewNextStep = isRunReview
-            ? `Run-level review rejected (Round ${reviewRound}/${MAX_ADVERSARIAL_REVIEW_ROUNDS}) — dispatch a fix worker for the findings, integrate it, then re-run reviewRun.`
-            : `Review rejected (Round ${reviewRound}/${MAX_ADVERSARIAL_REVIEW_ROUNDS}) — send these findings to @${targetRole} via message_worker(role="@${targetRole}", ...) to fix, then re-review.`;
+            ? `Run-level review rejected (Round ${reviewRound}/${roundLimit}) — dispatch a fix worker for the findings, integrate it, then re-run reviewRun.`
+            : `Review rejected (Round ${reviewRound}/${roundLimit}) — send these findings to @${targetRole} via message_worker(role="@${targetRole}", ...) to fix, then re-review.`;
         }
         effectiveArtifacts = {
           ...(effectiveArtifacts ?? {}),
@@ -3463,9 +3482,15 @@ export class OrchestrationService {
                 recommendedNextStep = `Staged vs working-tree divergence in ${diffSummary.stagedDivergentFiles.slice(0, 4).join(', ')} — ask @${cleanRole} to reconcile staged changes before integrating.`;
               } else if (diffSummary.changedFiles.length === 0) {
                 recommendedNextStep = `No code diff relative to target — verify via inspect_worker_diff(role="@${cleanRole}") or release.`;
+              } else if ((resolvedDispatch.reviewRound ?? 0) >= reviewRoundLimitFor(resolvedDispatch)) {
+                recommendedNextStep = salvageHandoffUsed(resolvedDispatch)
+                  ? `Review limit (${reviewRoundLimitFor(resolvedDispatch)} rounds) already exhausted after salvage — summarize remaining findings for the user to decide.`
+                  : `Review limit (${reviewRoundLimitFor(resolvedDispatch)} rounds) already reached — use one salvage manage_worker(role="@${cleanRole}", action="handoff") to a stronger model or another Coding Agent, or ask the user.`;
+              } else if ((resolvedDispatch.reviewRound ?? 0) > 0) {
+                recommendedNextStep = `Started review stays binding (round ${(resolvedDispatch.reviewRound ?? 0) + 1}/${reviewRoundLimitFor(resolvedDispatch)}) — re-review via delegate_task(reviewOf="@${cleanRole}") before integrating${autoAuthNote}.`;
               } else if (diffSummary.recommendedReviewTier === 'L0') {
                 recommendedNextStep = `L0 (${diffSummary.tierReason}) — can integrate directly via integrate_worker(role="@${cleanRole}") (targetBranch defaults to "auto").`;
-              } else if (this.getReviewPolicy() === 'coordinator') {
+              } else if (this.effectiveReviewPolicy(mainRepoRoot) === 'coordinator') {
                 recommendedNextStep = 'Inspect this snapshot. Start independent review, or for an unreviewed change integrate with its expectedSnapshotOid and a skipReviewReason.';
               } else if (diffSummary.recommendedReviewTier === 'L2') {
                 recommendedNextStep = `L2 (${diffSummary.tierReason}) — launch one heterogeneous review by default via delegate_task(reviewOf="@${cleanRole}", reviewFocus="...") before integrating; add a second parallel reviewer with a distinct reviewFocus only when the change touches auth/security/permission/approval or persistence/state code${autoAuthNote}.`;
@@ -5003,6 +5028,14 @@ export class OrchestrationService {
     return this.delegation.messageWorkerByRole(callerPaneId, input);
   }
 
+  /** `reconcile_worker`: evidence check, then one verdict on a Worker turn with an unknown result. */
+  reconcileWorkerByRole(
+    callerPaneId: string,
+    input: Parameters<OrchestrationDelegationService['reconcileWorkerByRole']>[1],
+  ): Promise<Record<string, unknown>> {
+    return this.delegation.reconcileWorkerByRole(callerPaneId, input);
+  }
+
   manageWorkerByRole(
     callerPaneId: string,
     input: Parameters<OrchestrationDelegationService['manageWorkerByRole']>[1],
@@ -5051,7 +5084,7 @@ export class OrchestrationService {
       ptyId: cleanCaller,
       role,
       orchestrationMode,
-      reviewPolicy: this.getReviewPolicy(),
+      reviewPolicy: this.reviewPolicyForRun(this.inferRunIdOptional(cleanCaller), cleanCaller),
       confirmMode,
       activeDispatch,
       canDelegate,
@@ -5078,6 +5111,26 @@ export class OrchestrationService {
 
   buildBoardTeamSummary(runId: string): string {
     return this.board.buildBoardTeamSummary(runId);
+  }
+
+  /** The review policy in force for a repository (or a directory inside one): `auto` becomes `coordinator` only where host verification is configured. */
+  effectiveReviewPolicy(repoOrCwd: string | null | undefined): EffectiveReviewPolicy {
+    return resolveReviewPolicy(this.getReviewPolicySetting(), this.verification.configuredRepoForPath(repoOrCwd) !== null);
+  }
+
+  /** The policy for a Run's repository (its integration repository, first Worker's repository, or its Coordinator's cwd). */
+  reviewPolicyForRun(runId: string | undefined, callerId?: string): EffectiveReviewPolicy {
+    const run = runId ? this.store.getRun(runId) : undefined;
+    const coordId = callerId ?? run?.coordinatorPaneId ?? run?.coordinatorHandle ?? null;
+    const callerCwd = coordId
+      ? this.sessionCoordinator(coordId)?.cwd ?? this.terminalTracker?.getTerminal(coordId)?.cwd ?? null
+      : null;
+    const repo = run?.integrationRepoRootPath ??
+      (run ? this.store.listDispatches({ runId: run.id }).find((d) => d.repoRootPath)?.repoRootPath : null) ??
+      callerCwd ??
+      this.getDefaultCwd?.() ??
+      null;
+    return this.effectiveReviewPolicy(repo);
   }
 
   /** The Run state a Coordinator wake-up carries: new events, each Worker's state and its next accepted step. */
@@ -5116,7 +5169,7 @@ export class OrchestrationService {
       workers.push({
         role: this.delegation.resolveRoleNameForDispatch(head) || summary.task?.displayName?.trim().replace(/^@+/, '') || head.id,
         cliId: head.cliId ?? null, model: head.model ?? null, effort: head.effort ?? null,
-        stage: head.stage === 'needs_reconciliation' || head.codexDeliveryFailure === 'unknown_acceptance' ? 'needs_reconciliation' : summary.stage,
+        stage: this.workers.needsReconciliationVerdict(head) ? 'needs_reconciliation' : summary.stage,
         ownsWorktree: Boolean(head.ownsWorktree),
         nativeQuestions: summary.openNativeQuestions.length,
         isReview: Boolean(head.reviewOfDispatchId || head.reviewOfRunId),
@@ -5133,6 +5186,8 @@ export class OrchestrationService {
         limited: this.workers.getWorkerGoalLimit(head.assigneeHandle) ?? null,
         uncertainties: report?.artifacts?.uncertainties ?? [],
         autoDenials: this.approvals.consecutiveAutoDenials(head.assigneeHandle),
+        ...(head.reconciliation ? { reconciledVerdict: head.reconciliation.verdict } : {}),
+        ...(salvageHandoffUsed(head) ? { salvageUsed: true, reviewRoundLimit: reviewRoundLimitFor(head) } : {}),
       });
     }
     const reviewAllowsPublication = !run.runReviewStatus || run.runReviewStatus === 'none' ||
@@ -5140,7 +5195,9 @@ export class OrchestrationService {
     const workersSettled = !dispatches.some(d => ACTIVE_DISPATCH_STATUSES.has(d.status));
     const text = formatCoordinatorSituation({
       headSeq: this.store.getHeadBoardSeq(run.id),
-      reviewPolicy: this.getReviewPolicy(),
+      reviewPolicy: this.reviewPolicyForRun(run.id, coordinatorId),
+      reviewPolicySetting: this.getReviewPolicySetting(),
+      autoPublish: this.getAutoPublish(),
       maxReviewRounds: MAX_ADVERSARIAL_REVIEW_ROUNDS,
       autoDenyAlertThreshold: this.getPermissionPolicy().autoDenyAlertThreshold,
       integrationBranch: this.integration.isRunIntegrationBranchLive(run) ? run.integrationBranch ?? null : null,

@@ -9,7 +9,7 @@ import {
   type OrchestrationReviewVerdict,
   type OrchestrationRunRecord,
 } from './orchestration-types.js';
-import { MAX_ADVERSARIAL_REVIEW_ROUNDS } from './adversarial-review.js';
+import { MAX_ADVERSARIAL_REVIEW_ROUNDS, reviewRoundLimitFor } from './adversarial-review.js';
 
 /** Read-isolation scope of a review Worker: the dispatches, tasks, panes and roles it must not see. */
 export interface ReviewFirewallContext {
@@ -242,7 +242,7 @@ export class OrchestrationReviewService {
     }
 
     if (anyRejected) {
-      const escalated = batchRound >= MAX_ADVERSARIAL_REVIEW_ROUNDS;
+      const escalated = batchRound >= reviewRoundLimitFor(targetDispatch);
       this.host.store.updateDispatchReviewState(targetDispatch.id, {
         reviewStatus: escalated ? 'escalated' : 'rejected',
         reviewFindings: mergedFindings,

@@ -15,12 +15,14 @@ export const IDEMPOTENT_ORCHESTRATION_ACTIONS: ReadonlySet<string> = new Set([
   'delegate-task',
   'role-message',
   'role-manage',
+  'worker-reconcile',
 ]);
 
 /** Whether this specific `(action, payload)` call is a mutating write eligible for `RequestReceipts`. */
 export function isIdempotentOrchestrationRequest(action: string, payload: Record<string, unknown>): boolean {
   if (!IDEMPOTENT_ORCHESTRATION_ACTIONS.has(action)) return false;
   if (action === 'role-manage' && payload.action === 'read') return false;
+  if (action === 'worker-reconcile' && payload.action === 'inspect') return false;
   if ((action === 'worker-integrate' || action === 'run-finalize') && payload.mode === 'check') return false;
   return true;
 }

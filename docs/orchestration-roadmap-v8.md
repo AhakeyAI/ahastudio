@@ -55,7 +55,8 @@
   - #49 `codex/audit-fixes`：全仓审计 F-01 至 F-20 修复与架构守门加固。
   - **#50 U1d（`4d364c7` 已合入）**：新增 `orchestration-playbooks.ts` 作为 6 篇策略 playbook（`triage-ladder` / `advisor` / `dual-blind` / `review-verify` / `handoff-briefing` / `rework-escalation`）单一事实源；`SKILL.md` 与 `coordinator-prompt.ts` 瘦身去重并加字符预算/防重复回归测试；`orchestration-skill-sync.ts` 基于 `.aha-skill-digests.json` 保护用户改动、区分第三方（如 Orca）占用并上报 `updatesAvailable`。
   - **6B + 6C 最小版（`abfd97f` 已合入）**：应用侧按仓库配置宿主验证（`verification-config.ts` / `VerificationSettingsPanel.tsx`，守红线 13，含安全拷贝 `copyIgnored` 与 `configHash`）；串行执行器在独立 detached `_verify-*` worktree 上跑验证、超时回收进程树、脱敏截尾、崩溃重启标 `interrupted`、结果仅通知 `@coordinator` 一次并经 `CleanupOutbox` 清理（守红线 12）；`required` 策略拦截单 Worker 评审启动、合入（含 L0）与 Run 级终验发布，UI 强制放行留审计；**红线 15 正式落地**（`协调者决定` 下跳审 L1/L2 无论验证策略均需该快照的 `passed` 验证记录）；补齐 `verify_worker` MCP 工具、`aha worker-verify` CLI 与看板总览验证状态芯片。
-  - **U5（`feat/orchestration-u5`）**：应用侧可配 Worker 权限白名单与无人值守模式（`permission-policy.ts` / `PermissionPolicySettingsPanel.tsx`，守红线 13），仅对拥有独立 worktree（`ownsWorktree`）的 Worker 放行受限只读检查命令/只读工具与逐字匹配的已配置验证命令，封堵反斜杠转义、长短选项缩写/合并、PowerShell 参数前缀、软链与 `..` 逃逸；无人值守（默认关闭）下白名单外自动拒绝并向 Worker 附指引、写脱敏 `permission_auto` 观测事实与审批记录、连续被拒达阈值进态势摘要并告警协调者；新增声明式内置 MCP 工具权限元数据表（`mcp-tool-permissions.ts`）统一驱动工具暴露、headless 放行与 HTTP 路由动作集合，`aha-mcp-server.cjs` 对缺失工具列表 fail-closed。
+  - **#51 U5（`490c304` 已合入）**：应用侧可配 Worker 权限白名单与无人值守模式（`permission-policy.ts` / `PermissionPolicySettingsPanel.tsx`，守红线 13），仅对拥有独立 worktree（`ownsWorktree`）的 Worker 放行受限只读检查命令/只读工具与逐字匹配的已配置验证命令，封堵反斜杠转义、长短选项缩写/合并、PowerShell 参数前缀、软链与 `..` 逃逸；无人值守（默认关闭）下白名单外自动拒绝并向 Worker 附指引、写脱敏 `permission_auto` 观测事实与审批记录、连续被拒达阈值进态势摘要并告警协调者；新增声明式内置 MCP 工具权限元数据表（`mcp-tool-permissions.ts`）统一驱动工具暴露、headless 放行与 HTTP 路由动作集合，`aha-mcp-server.cjs` 对缺失工具列表 fail-closed。
+  - **U6（`feat/orchestration-u6`）**：无人值守收尾闭环——评审策略默认改为 `auto`（按仓库宿主验证配置解析为 `coordinator` 或 `strict`，保留显式固定 `strict`/`coordinator` 且兼容旧配置迁移）；2 轮评审耗尽先允许一次挽救接力（`salvage` handoff，多 1 轮返工+评审并附宿主策展的脱敏 `WorkerTimeline` 摘要，已发起评审在返工/挽救后保持约束力且新波次重置 `reviewRound`）；新增 `reconcile_worker`（`inspect` 脱敏只读证据 → `decide` 一次落盘 `continue`/`restart`/`abandon` 观测事实与看板帖，前置校验 `restart` 基线并拦截 `message_worker`/续做绕过）；新增仅限应用设置页编辑的 opt-in「自动发布到本地目标分支」（`AutoPublishSettingsPanel.tsx`，守红线 13），仅在 Run 级宿主验证通过、评审门满足且目标分支干净未漂移时免确认合入本地主分支（永不推远端）并贴出四段复盘帖。
 - **试跑中**：用编排系统自身完成轻量版 5D（W1 日志模块、W2 替换 `console.*`、W3 诊断包导出），同时记录使用摩擦。
 
 ### 1.2 关键文件体量（`9e11b71`）
@@ -237,8 +238,8 @@ flowchart LR
     S5A -. "按需补全" .-> S6A["6A 验证配置 + 工作区准备"]
     S6A -.-> S6B
     S6B --> S6C["6C 合入门禁 + Run 级终验 + 跳审需验证（最小版，已合入）"]
-    S6C --> U5["U5 白名单权限代答 + 无人值守权限策略 + 工具权限表（已合入）"]
-    S6C --> U6["U6 无人值守收尾（轮次耗尽自动接力 / 结果未知协调者裁定 / opt-in 全自动发布）"]
+    S6C --> U5["U5 白名单权限代答 + 无人值守权限策略 + 工具权限表（#51 已合入）"]
+    S6C --> U6["U6 无人值守收尾（自动策略 / 挽救接力 / 结果未知裁定 / opt-in 全自动发布，已完成）"]
     S6C -. "按需补全" .-> S6D["6D 回报证据 + 评审上下文"]
     S7C -. "试跑后候选" .-> S7A["7A 调度: 优先级 / 按 CLI 并发 / 限额自切换"]
     S7C -. "试跑后候选" .-> S7D["7D 失败分类（限额不计熔断）"]
@@ -252,7 +253,7 @@ flowchart LR
 
 2026-12-02 起主线锁定近期步骤：**U1a（#45）→ U1b（#46）→ U1c（分诊阶梯与选人信号）→ U2 + 7C（合入引导与冲突自愈闭环）**。所有虚线节点（Swarm 模式完备化、第二层宿主机械智能、第三层 Repo Playbook 与决策卡 UI、Stage 6 最小版、7A / 7D / 7F、6A / 6D、U3）均为**试跑后候选方向**，不提前写死先后顺序，等 MU 真实试跑后按摩擦记录排序。
 
-> **2026-12-03 进度**：MU 已推进至 **U0（#42）→ U1a（#45）→ U1b（#46）→ U1c（#48）→ U1d（#50）+ 6B/6C 最小版（`abfd97f`）→ U5**；当前待推进主线为 **U6 → U2 + 7C**，Swarm 保持在 Stage 8 按需项。
+> **2026-12-04 进度**：MU 已推进至 **U0（#42）→ U1a（#45）→ U1b（#46）→ U1c（#48）→ U1d（#50）+ 6B/6C 最小版（`abfd97f`）→ U5（#51）→ U6**；当前待推进主线为 **U2 + 7C**，Swarm 保持在 Stage 8 按需项。
 
 ---
 
@@ -827,11 +828,11 @@ flowchart LR
 | --- | --- | --- |
 | M1 状态不丢 | 阶段 0、5A、5B（5E 暂缓） | 高版本文件原样保留；崩溃矩阵全绿。**已达成**（#35、#39、#40、#41） |
 | M2 可追溯 | 轻量 5D（5C 暂缓） | 用户能导出诊断包 |
-| MU 协调者与执行者闭环自主（当前主线） | **已合入**：U0（#42）、U1a（#45）、U1b（#46）、U1c（#48）、U1d（#50）、6B + 6C 最小版（`abfd97f`）、U5；**待推进**：U6、U2、7C（提前） | 授权一次后，协调者按四级阶梯理性分诊（强耦合不硬拆、常规任务不盲目并行烧 token），协调者与执行者按第一层智能规范闭环协作：自主探路分诊、异构双盲诊断、一键升级模型/换异构 CLI 接力、领地感知与不确定点自报、自动跑完返工和解冲突并免审合入 `aha/run/<runId>`，最后产出 4 段缝隙验收简报由人一键确认进 `main`；每个自主决定有审计记录；自主合入集成分支的每个快照都有宿主验证记录；开启无人值守与全自动发布后，典型 Run 从授权到进 `main` 零人工接触（人只做一次性的验证配置与目标授权） |
+| MU 协调者与执行者闭环自主（当前主线） | **已合入/完成**：U0（#42）、U1a（#45）、U1b（#46）、U1c（#48）、U1d（#50）、6B + 6C 最小版（`abfd97f`）、U5（#51）、U6；**待推进**：U2、7C（提前） | 授权一次后，协调者按四级阶梯理性分诊（强耦合不硬拆、常规任务不盲目并行烧 token），协调者与执行者按第一层智能规范闭环协作：自主探路分诊、异构双盲诊断、一键升级模型/换异构 CLI 接力、领地感知与不确定点自报、自动跑完返工和解冲突并免审合入 `aha/run/<runId>`，最后产出 4 段缝隙验收简报由人一键确认进 `main`；每个自主决定有审计记录；自主合入集成分支的每个快照都有宿主验证记录；开启无人值守与全自动发布后，典型 Run 从授权到进 `main` 零人工接触（人只做一次性的验证配置与目标授权） |
 | M3 确定性验证门补全（候选） | 6A、6D 视试跑补（6B + 6C 最小版已合入） | 开启 `required` 后，未通过宿主验证的快照无法合入和收尾 |
 | M4 宿主机械智能、平行拓扑与复利（候选） | 第二层宿主探测器（打转/越界/契约底座/负载均衡）、第三层（Repo Playbook + 决策卡 UI）、7A / 7D / 7F，7B / 7E 按需 | 原地打转自动预警破局、限额不消耗熔断并自动接力、Run 软预算与组织指标回顾自动沉淀为跨 Run 项目协作记忆，并支持中心化 / 受控混合按需切换（Swarm 见 Stage 8） |
 
-2026-12-03 起的剩余主线顺序：锁定 **MU 剩余项（U6 → U2 + 7C）** 优先（U0–U1d、6B/6C 最小版与 U5 已完成），M2 随试跑完成；**M3 与 M4 均作为候选方向**，待 MU 真实试跑后根据摩擦记录决定下一批先做哪项。
+2026-12-04 起的剩余主线顺序：锁定 **MU 剩余项（U2 + 7C）** 优先（U0–U1d、6B/6C 最小版、U5 与 U6 已完成），M2 随试跑完成；**M3 与 M4 均作为候选方向**，待 MU 真实试跑后根据摩擦记录决定下一批先做哪项。
 
 ---
 

@@ -45,6 +45,7 @@ import {
   type OrchestrationTaskContext,
   type OrchestrationTaskKind,
   type OrchestrationTaskRecord,
+  type OrchestrationReconciliationVerdict,
 } from './orchestration-types.js';
 import { formatBoardPostForAgent, boardLookupCommands } from './board-protocol.js';
 import { PermissionApprovalManager } from './permission-approvals.js';
@@ -53,10 +54,15 @@ import { mergeTaskContext, normalizeTaskContext } from './worker-brief-context.j
 import { normalizeWorkerCliId, resolveWorkerLaunchConfig, WORKER_LAUNCH_OPTION_CATALOG } from './worker-launch-catalog.js';
 import { WorkerTurnStopMonitor } from './worker-turn-stops.js';
 import {
+  atReviewRoundLimit,
   buildAdversarialReviewTask,
   buildRunAdversarialReviewTask,
   MAX_ADVERSARIAL_REVIEW_ROUNDS,
+  reviewRoundLimitFor,
+  salvageHandoffUsed,
 } from './adversarial-review.js';
+import { curateHandoffTimeline } from './handoff-timeline-digest.js';
+import { redactVerificationOutput } from './verification-runner.js';
 import {
   captureWorkerSnapshotOid,
   createDetachedReviewWorktree,
@@ -727,9 +733,17 @@ export class OrchestrationWorkerLifecycleService {
     }
     if (input.retryOfDispatchId) {
       const previous = this.host.store.getDispatchContext(input.retryOfDispatchId);
-      if (previous?.codexDeliveryFailure === 'unknown_acceptance') {
+      if (previous && this.isUnknownResultAttempt(previous)) {
+        if (from !== 'user' && !input.userInitiated && previous.reconciliation?.verdict !== 'restart') {
+          throw new OrchestrationError('operation_rejected',
+            'Check the evidence (reconcile_worker action="inspect") and record a restart verdict (reconcile_worker action="decide", verdict="restart") before retrying an unknown-result turn.',
+            { code: 'reconciliation_evidence_required' });
+        }
         return this.mutateWorkerResources(previous, () => {
-          if (this.host.store.getLatestDispatchForTask(previous.taskId)?.id !== previous.id || previous.lastFailureReason !== 'worker_stopped') {
+          const fresh = this.host.store.getDispatchContext(previous.id) ?? previous;
+          if (this.host.store.getLatestDispatchForTask(fresh.taskId)?.id !== fresh.id ||
+              ACTIVE_DISPATCH_STATUSES.has(fresh.status) ||
+              (!fresh.reconciliation && fresh.lastFailureReason !== 'worker_stopped')) {
             throw new OrchestrationError('operation_rejected', '请先停止旧派发。每次待核对派发只能重试一次。');
           }
           return this.executeWorkerStartCore(input, from, callerDispatch, callerStatus, reusingTerminal, launchConfig);
@@ -873,19 +887,22 @@ export class OrchestrationWorkerLifecycleService {
         reviewRoundForTarget = target.reviewRound!;
       } else {
         reviewRoundForTarget = (target.reviewRound ?? 0) + 1;
-        if (reviewRoundForTarget > MAX_ADVERSARIAL_REVIEW_ROUNDS) {
+        const roundLimit = reviewRoundLimitFor(target);
+        if (reviewRoundForTarget > roundLimit) {
           if (target.reviewStatus === 'passed' && target.reviewSnapshotOid === reviewSnapshotOid) {
             throw new OrchestrationError(
               'operation_rejected',
-              `Adversarial review limit reached (${MAX_ADVERSARIAL_REVIEW_ROUNDS} rounds) for ${target.id}, and this exact snapshot already passed. Integrate it instead of requesting another review.`,
-              { targetDispatchId: target.id, maxRounds: MAX_ADVERSARIAL_REVIEW_ROUNDS },
+              `Adversarial review limit reached (${roundLimit} rounds) for ${target.id}, and this exact snapshot already passed. Integrate it instead of requesting another review.`,
+              { targetDispatchId: target.id, maxRounds: roundLimit },
             );
           }
           this.host.store.updateDispatchReviewState(target.id, { reviewStatus: 'escalated' });
           throw new OrchestrationError(
             'operation_rejected',
-            `Adversarial review limit reached (${MAX_ADVERSARIAL_REVIEW_ROUNDS} rounds) for ${target.id}. Escalate the remaining disagreement to the user.`,
-            { targetDispatchId: target.id, maxRounds: MAX_ADVERSARIAL_REVIEW_ROUNDS },
+            salvageHandoffUsed(target)
+              ? `Adversarial review limit reached (${roundLimit} rounds, salvage handoff already used) for ${target.id}. Escalate the remaining disagreement to the person.`
+              : `Adversarial review limit reached (${roundLimit} rounds) for ${target.id}. Hand the task once to a stronger model or another Coding Agent (manage_worker action="handoff") for one more round, or escalate to the person.`,
+            { targetDispatchId: target.id, maxRounds: roundLimit, salvageAvailable: !salvageHandoffUsed(target) },
           );
         }
         reviewBatchId = `rbat_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
@@ -902,7 +919,7 @@ export class OrchestrationWorkerLifecycleService {
         diff,
         reviewFocus: input.reviewFocus ?? (input.spec?.trim() || undefined),
         reviewRound: reviewRoundForTarget,
-        maxRounds: MAX_ADVERSARIAL_REVIEW_ROUNDS,
+        maxRounds: reviewRoundLimitFor(target),
         mcpEnabled: effectiveMcpForReview,
         cliCommand: this.host.cliCommand,
       });
@@ -1068,15 +1085,15 @@ export class OrchestrationWorkerLifecycleService {
       run = this.host.store.requireRun(prior.runId);
       if (input.callerPaneId !== undefined) this.host.board.resolveBoardCallerContext({ from: input.callerPaneId, runId: run.id });
       const priorTask = this.host.store.requireTask(prior.taskId);
-      if (prior.codexDeliveryFailure === 'unknown_acceptance' && (ACTIVE_DISPATCH_STATUSES.has(prior.status) || this.codexWorkers.get(prior.assigneeHandle)?.alive)) {
+      if (this.isUnknownResultAttempt(prior) && (ACTIVE_DISPATCH_STATUSES.has(prior.status) || this.codexWorkers.get(prior.assigneeHandle)?.alive)) {
         throw new OrchestrationError('operation_rejected', '请先核对结果并停止原执行者，再从已核实的基线重新派发。');
       }
-      if (prior.codexDeliveryFailure === 'unknown_acceptance') {
+      if (this.isUnknownResultAttempt(prior)) {
         if (!prior.repoRootPath || !prior.baseCommit || input.terminal || input.noWorktree) {
           throw new OrchestrationError('operation_rejected', '无法确认独立工作树的基线，请先人工核对。');
         }
         input = { ...input, cwd: prior.repoRootPath, baseBranch: prior.baseCommit, worktree: true, branch: undefined,
-          readOnly: prior.taskKind === 'research' || prior.taskKind === 'review', taskKind: prior.taskKind };
+          readOnly: prior.readOnly ?? (prior.taskKind === 'research' || prior.taskKind === 'review'), taskKind: prior.taskKind };
       }
       if (priorTask.status === 'completed') {
         const retryContext = mergeTaskContext(priorTask.taskContext, normalizedInputContext);
@@ -2040,10 +2057,12 @@ export class OrchestrationWorkerLifecycleService {
     input: SettledWorkerFollowUpInput,
   ): Promise<OrchestrationSendResult> {
     return this.mutateWorkerResources(settledDispatch, async () => {
-      if (!settledDispatch.residentAfterIntegration || settledDispatch.releasedAt) return this.startFollowUp(settledDispatch, input);
-      const next = await this.prepareNextWave(settledDispatch);
+      const current = this.host.store.getDispatchContext(settledDispatch.id) ?? settledDispatch;
+      this.assertReconciledForContinuation(current);
+      if (!current.residentAfterIntegration || current.releasedAt) return this.startFollowUp(current, input);
+      const next = await this.prepareNextWave(current);
       try {
-        const result = await this.startFollowUp(settledDispatch, input, next.replacement, next.wave, {
+        const result = await this.startFollowUp(current, input, next.replacement, next.wave, {
           wokenSession: next.wokenSession,
         });
         await next.commitWave();
@@ -2053,7 +2072,7 @@ export class OrchestrationWorkerLifecycleService {
             runId: started.runId, dispatchId: started.id, workerId: started.assigneeHandle, kind: 'wave_started',
             data: {
               branch: next.wave.branch, baseCommit: next.wave.baseCommit, worktreePath: next.wave.worktreePath,
-              inPlace: !next.replacement, previousDispatchId: settledDispatch.id,
+              inPlace: !next.replacement, previousDispatchId: current.id,
             },
           });
         }
@@ -2297,13 +2316,15 @@ export class OrchestrationWorkerLifecycleService {
     if (source.executionMode !== 'codex-app-server') reject('Only headless Workers can be handed to another Coding Agent.');
     if (source.releasedAt) reject(`Worker dispatch ${source.id} has been released.`);
     if (source.reviewOfDispatchId || source.reviewOfRunId) reject('Adversarial reviewers are one-shot and cannot be handed off.');
-    if (source.stage === 'needs_reconciliation' || source.codexDeliveryFailure === 'unknown_acceptance') {
-      // The last turn may or may not have run; a person checks it before anyone continues the task.
-      reject('This Worker\'s last turn has an unknown result. A person must reconcile it before another agent continues the task.',
-        { code: 'needs_reconciliation' });
+    this.assertReconciledForContinuation(source, 'be handed off');
+    // A handoff out of an exhausted review is the lineage's one salvage attempt (decision 23).
+    const isActive = ACTIVE_DISPATCH_STATUSES.has(source.status);
+    const salvage = !isActive && atReviewRoundLimit(source);
+    if (salvage && salvageHandoffUsed(source)) {
+      reject('This task already used its salvage handoff and still did not pass review. Escalate the remaining findings to the person.',
+        { code: 'salvage_exhausted', maxRounds: reviewRoundLimitFor(source) });
     }
-    const active = ACTIVE_DISPATCH_STATUSES.has(source.status);
-    if (active && !input.stopIfActive) {
+    if (isActive && !input.stopIfActive) {
       reject('Stop the Worker (manage_worker action="stop") before handing its task to another Coding Agent, or pass stopIfActive=true.');
     }
     const fromCli = headlessWorkerDriver(source.assigneeHandle);
@@ -2353,13 +2374,13 @@ export class OrchestrationWorkerLifecycleService {
     if (!cwd || !existsSync(cwd)) reject('The Worker\'s working directory no longer exists.');
     this.host.store.assertDispatchCapacity();
 
-    if (active) {
+    if (isActive) {
       await this.stopWorker(source, { dispatchId: source.id, reason: `Stopped to hand off to ${HEADLESS_DRIVER_LABELS[target]}` }, new Set());
       source = this.host.store.getDispatchContext(source.id) ?? source;
     }
     const snapshotOid = await this.waitForWriteQuiescence(source, cwd!);
     const targetWorkerId = `${target}-worker-${randomUUID()}`;
-    const context = this.buildHandoffContext(source, fromCli!, target, { ...input, model, effort });
+    const context = this.buildHandoffContext(source, fromCli!, target, { ...input, model, effort, salvage });
     const handoff = this.host.store.createWorkerHandoff({
       runId: source.runId, sourceDispatchId: source.id, sourceWorkerId: source.assigneeHandle,
       fromCli: fromCli!, toCli: target, cwd: cwd!, targetWorkerId, snapshotOid, context,
@@ -2377,14 +2398,25 @@ export class OrchestrationWorkerLifecycleService {
         from: input.from, to: `dispatch:${source.id}`, type: 'status',
         subject: `Continue this task on ${HEADLESS_DRIVER_LABELS[target]}${formatModelEffort(model, effort, ' with ')}`,
         body: input.instructions?.trim() || undefined,
-      }, { session, workerId: targetWorkerId, cliId: target, cwd: cwd!, context, model, effort }, undefined, {
+      }, { session, workerId: targetWorkerId, cliId: target, cwd: cwd!, context, model, effort, salvage }, undefined, {
         onDispatchCreated: (dispatchId) => {
           this.host.store.updateWorkerHandoff(handoff.id, { targetDispatchId: dispatchId });
+          if (salvage) {
+            this.host.store.appendObservationFact({
+              runId: source.runId, dispatchId, workerId: targetWorkerId, kind: 'salvage_handoff',
+              data: {
+                sourceDispatchId: source.id, handoffId: handoff.id, fromCli: fromCli!, toCli: target,
+                fromModel: source.model ?? null, toModel: model, toEffort: effort,
+                reviewRound: source.reviewRound ?? 0, maxRounds: MAX_ADVERSARIAL_REVIEW_ROUNDS + 1,
+                hostId: 'local', actor: input.from === 'user' ? 'person' : 'coordinator',
+              },
+            });
+          }
         },
       });
       this.host.store.updateWorkerHandoff(handoff.id, { status: 'completed', targetDispatchId: result.followUp?.dispatch.id ?? null });
       this.host.emitChanged('worker:handed-off', source.runId);
-      return { ...result, handoffId: handoff.id, stoppedFirst: active };
+      return { ...result, handoffId: handoff.id, stoppedFirst: isActive, ...(salvage ? { salvage: true } : {}) };
     } catch (error) {
       const unknownAcceptance = error instanceof OrchestrationError && error.data?.acceptance === 'unknown_acceptance';
       this.host.store.updateWorkerHandoff(handoff.id, {
@@ -2441,9 +2473,19 @@ export class OrchestrationWorkerLifecycleService {
    */
   private buildHandoffContext(
     source: OrchestrationDispatchRecord, fromCli: HeadlessWorkerDriver, toCli: HeadlessWorkerDriver,
-    input: { instructions?: string; notes?: readonly string[]; model: string | null; effort: string | null },
+    input: { instructions?: string; notes?: readonly string[]; model: string | null; effort: string | null; salvage?: boolean },
   ): string {
     const lineage = this.host.store.listDispatchAncestorIds(source.id);
+    const redact = (text: string) => this.host.store.redactDispatchCredentials(text);
+    const timelineSnapshot = this.host.workerTimelines.get(source.assigneeHandle)?.snapshot() ??
+      lineage.map((id) => this.host.store.getArchivedTimeline(id)).find(Boolean) ?? null;
+    const timelineDigest = curateHandoffTimeline(timelineSnapshot, {
+      redact: (text) => this.redactToolOutput(text), dispatchIds: new Set(lineage), cwd: source.worktreePath ?? source.providerCwd ?? null,
+    });
+    const findings = input.salvage
+      ? (source.reviewFindings ?? []).slice(0, 8).map((f) =>
+        `- [${f.severity}] ${f.title.replace(/\s+/g, ' ').trim().slice(0, 200)}${f.location ? ` (${f.location.slice(0, 120)})` : ''}`)
+      : [];
     // A headless Worker reports under its own id, so its latest report is looked up by dispatch.
     const lastReport = lineage.map((id) => this.host.store.findLatestWorkerDoneMessage(id)).find(Boolean);
     const messages = [...new Map([
@@ -2469,12 +2511,19 @@ export class OrchestrationWorkerLifecycleService {
         ? `You are continuing this task on ${HEADLESS_DRIVER_LABELS[toCli]}${formatModelEffort(input.model, input.effort, ' with ')}; the previous attempt ran${formatModelEffort(source.model ?? null, source.effort ?? null, ' with ') || ' with the default model and effort'}.`
         : `You are taking over this task from ${HEADLESS_DRIVER_LABELS[fromCli]}; you now run on ${HEADLESS_DRIVER_LABELS[toCli]}${formatModelEffort(input.model, input.effort, ' with ')}.`,
       'The worktree still holds the previous agent\'s uncommitted changes. Inspect them (git status, git diff) before editing, and keep the work that is correct.',
+      ...(input.salvage ? [
+        '',
+        `### Salvage attempt`,
+        `Review rejected this task ${source.reviewRound ?? MAX_ADVERSARIAL_REVIEW_ROUNDS} times. You get one more rework and review round; if it fails again, a person decides. Fix the findings below at their root, then report_done.`,
+        ...findings,
+      ] : []),
       ...(input.instructions?.trim() ? ['', '### Handoff Instructions', input.instructions.trim()] : []),
       ...(pitfalls.length ? ['', '### Pitfall Notes (ruled out, stuck points, open risks; do not repeat these dead ends)', ...pitfalls.map((line) => `- ${line}`)] : []),
+      ...(timelineDigest ? ['', '### From the previous agent\'s timeline (host-curated)', timelineDigest] : []),
       ...(reports.length ? ['', '### What the previous agent reported', ...reports] : []),
       ...(lastText ? ['', '### The previous agent\'s last output', lastText] : []),
     ].join('\n');
-    return this.host.store.redactDispatchCredentials(text).slice(0, 12_000);
+    return redact(text).slice(0, 12_000);
   }
 
   private async startFollowUp(
@@ -2488,6 +2537,8 @@ export class OrchestrationWorkerLifecycleService {
       context: string;
       model?: string | null;
       effort?: string | null;
+      /** A salvage handoff: the lineage gets one review round beyond the regular limit. */
+      salvage?: boolean;
     },
     wave?: NextWavePlacement,
     options?: {
@@ -2501,6 +2552,7 @@ export class OrchestrationWorkerLifecycleService {
         `Worker dispatch ${settledDispatch.id} has already been released; start a new worker with worker-start.`
       );
     }
+    this.assertReconciledForContinuation(settledDispatch);
 
     const from = input.from?.trim() || 'coordinator';
     const run = this.host.store.requireRun(settledDispatch.runId);
@@ -2659,7 +2711,9 @@ export class OrchestrationWorkerLifecycleService {
         repoRootPath: wave ? wave.repoRootPath : settledDispatch.repoRootPath ?? null,
         ownsWorktree: wave ? wave.ownsWorktree : Boolean(settledDispatch.ownsWorktree),
         ownsBranch: wave ? wave.ownsBranch : Boolean(settledDispatch.ownsBranch),
-        reviewRound: settledDispatch.reviewRound ?? 0,
+        reviewRound: wave ? 0 : (settledDispatch.reviewRound ?? 0),
+        ...(wave ? {} : handoff?.salvage ? { reviewRoundLimit: MAX_ADVERSARIAL_REVIEW_ROUNDS + 1 }
+          : settledDispatch.reviewRoundLimit ? { reviewRoundLimit: settledDispatch.reviewRoundLimit } : {}),
         ownsPane: spawnedNewPane ? true : Boolean(settledDispatch.ownsPane),
         cliId: handoff ? handoff.cliId : settledDispatch.cliId ?? null,
         model: handoff ? handoff.model ?? null : settledDispatch.model ?? null,
@@ -3456,6 +3510,198 @@ export class OrchestrationWorkerLifecycleService {
     };
   }
 
+  /** Timeline and captured diff are arbitrary tool output: strip dispatch credentials, common secret shapes and bare 64-hex tokens. */
+  private redactToolOutput(text: string): string {
+    return redactVerificationOutput(this.host.store.redactDispatchCredentials(text))
+      .replace(/\b[a-f0-9]{64}\b/gi, '<redacted>');
+  }
+
+  /** Whether a dispatch had an unknown-result turn (either awaiting reconciliation or already reconciled). */
+  isUnknownResultAttempt(dispatch: OrchestrationDispatchRecord): boolean {
+    return dispatch.stage === 'needs_reconciliation' ||
+      dispatch.codexDeliveryFailure === 'unknown_acceptance' ||
+      Boolean(dispatch.reconciliation);
+  }
+
+  /** A turn whose result is unknown, not yet given a verdict: the host never resends it. */
+  needsReconciliationVerdict(dispatch: OrchestrationDispatchRecord): boolean {
+    return !dispatch.reconciliation &&
+      (dispatch.stage === 'needs_reconciliation' || dispatch.codexDeliveryFailure === 'unknown_acceptance');
+  }
+
+  /** Guards follow-up messaging and handoffs from touching an unreconciled or non-`continue` attempt. */
+  assertReconciledForContinuation(dispatch: OrchestrationDispatchRecord, verb = 'continue this task'): void {
+    if (this.needsReconciliationVerdict(dispatch) ||
+        (dispatch.reconciliation && dispatch.reconciliation.verdict !== 'continue')) {
+      throw new OrchestrationError(
+        'operation_rejected',
+        dispatch.reconciliation
+          ? `This Worker's unknown-result turn was reconciled as ${dispatch.reconciliation.verdict}; it cannot ${verb}.`
+          : 'This Worker\'s last turn has an unknown result. Check the evidence (reconcile_worker action="inspect") and record a verdict (reconcile_worker action="decide") before another agent continues the task.',
+        { code: 'needs_reconciliation' },
+      );
+    }
+  }
+
+  private assertCanRestartReconciled(dispatch: OrchestrationDispatchRecord): void {
+    if (dispatch.reviewOfDispatchId || dispatch.reviewOfRunId) {
+      throw new OrchestrationError(
+        'operation_rejected',
+        'Adversarial reviewers are one-shot and cannot be restarted with verdict="restart"; record verdict="abandon" and start a fresh delegate_task(reviewOf=...).',
+        { code: 'reviewer_not_restartable' },
+      );
+    }
+    if (this.host.store.getLatestDispatchForTask(dispatch.taskId)?.id !== dispatch.id) {
+      throw new OrchestrationError('operation_rejected', '请先停止旧派发。每次待核对派发只能重试一次。', { code: 'already_retried' });
+    }
+    if (!dispatch.repoRootPath || !dispatch.baseCommit) {
+      throw new OrchestrationError(
+        'operation_rejected',
+        '无法确认独立工作树的基线，不能使用 restart；请改判 continue / abandon 或由人工核对。',
+        { code: 'restart_base_unavailable' },
+      );
+    }
+  }
+
+  /**
+   * Read-only evidence check of an unknown-result turn: the Worker's timeline, the diff captured
+   * when delivery failed, and the worktree as it is now. Records the inspection so a verdict can
+   * cite it; nothing in the worktree or the dispatch changes.
+   */
+  async inspectReconciliation(dispatch: OrchestrationDispatchRecord, from: string): Promise<{ evidenceId: string; snapshotOid: string | null; evidence: string }> {
+    if (!this.needsReconciliationVerdict(dispatch)) {
+      throw new OrchestrationError('operation_rejected', `Worker dispatch ${dispatch.id} has no unknown-result turn to reconcile.`, { code: 'not_reconcilable' });
+    }
+    const redact = (text: string) => this.host.store.redactDispatchCredentials(text);
+    const cwd = dispatch.worktreePath ?? dispatch.providerCwd ?? null;
+    const snapshot = cwd && existsSync(cwd)
+      ? await captureWorkerSnapshotOid(cwd, { rejectStagedDivergence: false }).catch(() => null)
+      : null;
+    const timeline = this.host.workerTimelines.get(dispatch.assigneeHandle)?.snapshot() ?? this.host.store.getArchivedTimeline(dispatch.id);
+    const turns = (timeline?.turns ?? []).filter((turn) => turn.dispatchId === dispatch.id);
+    const lastTurn = turns.at(-1);
+    const digest = curateHandoffTimeline(timeline, {
+      redact: (text) => this.redactToolOutput(text), dispatchIds: new Set([dispatch.id]), cwd, maxChars: 1_500,
+    });
+    const rawDiff = dispatch.reconciliationDiff?.trim() ?? '';
+    const diff = rawDiff ? this.redactToolOutput(rawDiff) : '';
+    const dirty = (snapshot?.dirtyFiles ?? []).map((path) => path.replace(/\\/g, '/'));
+    const evidenceId = `rinsp_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    const evidence = [
+      `Evidence ${evidenceId} for dispatch ${dispatch.id} (stage ${dispatch.stage}${dispatch.codexDeliveryFailure ? `, delivery ${dispatch.codexDeliveryFailure}` : ''}).`,
+      lastTurn
+        ? `Timeline: ${turns.length} turn(s); last turn ${lastTurn.status}${lastTurn.stopReason ? ` (${lastTurn.stopReason})` : ''}, ${lastTurn.items.length} item(s).`
+        : 'Timeline: no turn of this dispatch was recorded.',
+      ...(digest ? [digest] : []),
+      cwd
+        ? snapshot?.snapshotOid
+          ? `Worktree now: snapshot ${snapshot.snapshotOid.slice(0, 12)}, ${dirty.length} uncommitted path(s)${dirty.length ? `: ${dirty.slice(0, 20).join(', ')}` : ''}.`
+          : 'Worktree now: missing or not a Git worktree.'
+        : 'Worktree: none.',
+      diff ? `Diff captured when delivery failed (${diff.split('\n').length} line(s)):\n${diff.slice(0, 2_000)}` : 'No diff was captured when delivery failed.',
+    ].join('\n');
+    this.host.store.appendObservationFact({
+      runId: dispatch.runId, dispatchId: dispatch.id, workerId: dispatch.assigneeHandle, kind: 'reconciliation_inspected',
+      data: {
+        evidenceId, snapshotOid: snapshot?.snapshotOid ?? null, dirtyFiles: dirty.length,
+        turns: turns.length, lastTurnStatus: lastTurn?.status ?? null, capturedDiff: diff.length > 0,
+        hostId: 'local', actor: from === 'user' ? 'person' : 'coordinator',
+      },
+    });
+    await this.host.store.flushDurable();
+    return { evidenceId, snapshotOid: snapshot?.snapshotOid ?? null, evidence: redact(evidence) };
+  }
+
+  /**
+   * Records the verdict on an unknown-result turn after an evidence check, once: `continue` keeps
+   * the worktree for a follow-up or handoff, `restart` stops the attempt and retries the task once
+   * from its verified base, `abandon` stops it for good. The old turn is never resent.
+   */
+  async reconcileWorker(
+    dispatch: OrchestrationDispatchRecord,
+    input: { from: string; verdict: OrchestrationReconciliationVerdict; evidenceId?: string; summary?: string },
+  ): Promise<Record<string, unknown>> {
+    const verdict = input.verdict;
+    if (verdict !== 'continue' && verdict !== 'restart' && verdict !== 'abandon') {
+      throw new OrchestrationError('invalid_argument', 'verdict must be continue, restart or abandon.');
+    }
+    const summary = this.host.store.redactDispatchCredentials(input.summary?.replace(/\s+/g, ' ').trim() ?? '');
+    const recorded = await this.mutateWorkerResources(dispatch, async () => {
+      const current = this.host.store.getDispatchContext(dispatch.id) ?? dispatch;
+      if (current.reconciliation) {
+        throw new OrchestrationError('operation_rejected', `Dispatch ${current.id} was already reconciled (${current.reconciliation.verdict}).`,
+          { code: 'already_reconciled', verdict: current.reconciliation.verdict });
+      }
+      if (!this.needsReconciliationVerdict(current)) {
+        throw new OrchestrationError('operation_rejected', `Worker dispatch ${current.id} has no unknown-result turn to reconcile.`, { code: 'not_reconcilable' });
+      }
+      const inspected = this.host.store.listObservationFacts({ runId: current.runId, dispatchId: current.id })
+        .filter((fact) => fact.kind === 'reconciliation_inspected').at(-1);
+      if (!inspected || !input.evidenceId?.trim() || inspected.data.evidenceId !== input.evidenceId.trim()) {
+        throw new OrchestrationError('operation_rejected',
+          'Check the evidence first: reconcile_worker(action="inspect") reads the timeline, the captured diff and the worktree, then pass its evidenceId with the verdict.',
+          { code: 'reconciliation_evidence_required' });
+      }
+      if (summary.length < 10) {
+        throw new OrchestrationError('invalid_argument', 'Give the verdict a short evidence summary (reason): what the timeline, diff and worktree showed.');
+      }
+      if (verdict === 'restart') {
+        this.assertCanRestartReconciled(current);
+        this.host.store.assertDispatchCapacity();
+      }
+      const cwd = current.worktreePath ?? current.providerCwd ?? null;
+      const now = cwd && existsSync(cwd)
+        ? await captureWorkerSnapshotOid(cwd, { rejectStagedDivergence: false }).catch(() => null)
+        : null;
+      if ((now?.snapshotOid ?? null) !== (inspected.data.snapshotOid ?? null)) {
+        throw new OrchestrationError('operation_rejected', 'The worktree changed since the evidence check; inspect again before deciding.',
+          { code: 'reconciliation_evidence_stale' });
+      }
+      if (ACTIVE_DISPATCH_STATUSES.has(current.status) || this.codexWorkers.get(current.assigneeHandle)?.alive) {
+        await this.stopWorker(current, { dispatchId: current.id, reason: `Reconciled: ${verdict}` }, new Set());
+      }
+      const actor = input.from === 'user' ? 'person' as const : 'coordinator' as const;
+      let saved!: OrchestrationDispatchRecord;
+      this.host.store.runMutation(() => {
+        saved = this.host.store.recordDispatchReconciliation(current.id, {
+          verdict, evidenceId: input.evidenceId!.trim(), snapshotOid: now?.snapshotOid ?? null, summary, actor, hostId: 'local',
+        });
+        this.host.store.appendObservationFact({
+          runId: current.runId, dispatchId: current.id, workerId: current.assigneeHandle, kind: 'reconciliation_verdict',
+          data: { verdict, evidenceId: input.evidenceId!.trim(), snapshotOid: now?.snapshotOid ?? null, summary, hostId: 'local', actor },
+        });
+        const role = this.host.delegation.resolveRoleNameForDispatch(current) || current.id;
+        this.host.store.insertMessage({
+          runId: current.runId, from: input.from, to: `run:${current.runId}`, type: 'status',
+          subject: `核对结论 @${role}：${verdict === 'continue' ? '继续' : verdict === 'restart' ? '重启' : '放弃'}`,
+          body: `${summary}\n（证据 ${input.evidenceId!.trim()}，快照 ${now?.snapshotOid?.slice(0, 12) ?? '无'}；原回合未重发）`,
+          kind: 'update',
+        });
+      });
+      await this.host.store.flushDurable();
+      this.host.emitChanged('worker:reconciled', current.runId);
+      return saved;
+    });
+    if (verdict !== 'restart') {
+      return {
+        action: 'reconcile', verdict, dispatch: recorded,
+        nextStep: verdict === 'continue'
+          ? 'Continue in the same worktree with message_worker, or hand it off with manage_worker(action="handoff").'
+          : 'The attempt is stopped. Release it with manage_worker(action="release", force=true) once nothing in the worktree is needed.',
+      };
+    }
+    const restarted = await this.workerStart({
+      from: input.from, runId: recorded.runId, retryOfDispatchId: recorded.id,
+      ...(recorded.readOnly ? { readOnly: true } : {}),
+      ...(recorded.workerPolicy ? { policy: recorded.workerPolicy } : {}),
+      ...(typeof recorded.workerNetwork === 'boolean' ? { network: recorded.workerNetwork } : {}),
+      ...(recorded.allowSubWorkers ? { allowSubWorkers: true } : {}),
+      ...(recorded.cliId ? { cliId: recorded.cliId } : {}),
+      ...(recorded.model ? { model: recorded.model } : {}),
+      ...(recorded.effort ? { effort: recorded.effort } : {}),
+    });
+    return { action: 'reconcile', verdict, dispatch: recorded, restartedDispatch: restarted.dispatch };
+  }
   hasCodexWorkers(): boolean {
     return this.codexWorkers.size > 0;
   }

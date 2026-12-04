@@ -18,7 +18,7 @@ Use native AhaStation MCP tools when available, or fall back to \`aha orchestrat
 
 ## Native MCP Tools (Preferred When Mounted)
 
-- Coordinator tools: \`list_coding_agents\`, \`delegate_task\`, \`team_status\`, \`team_wait\`, \`message_worker\`, \`manage_worker\`, \`inspect_worker_diff\`, \`verify_worker\`, \`integrate_worker\`, \`inspect_run_diff\`, \`finalize_run_integration\`.
+- Coordinator tools: \`list_coding_agents\`, \`delegate_task\`, \`team_status\`, \`team_wait\`, \`message_worker\`, \`manage_worker\`, \`reconcile_worker\`, \`inspect_worker_diff\`, \`verify_worker\`, \`integrate_worker\`, \`inspect_run_diff\`, \`finalize_run_integration\`.
 - Worker tools: \`ask_coordinator\`, \`report_done\` (plus \`delegate_task\` / \`team_wait\` when sub-workers are permitted).
 - Review, host verification, integration, Run branch and confirmation mechanics: \`references/review-and-integration.md\`.
 
@@ -27,9 +27,10 @@ Use native AhaStation MCP tools when available, or fall back to \`aha orchestrat
 - A Worker's task settles only through \`report_done\` (or \`worker-done\`); a finished turn is not completion.
 - Reviews run on a frozen snapshot in a detached worktree, on a CLI that avoids every author CLI; author reports are firewalled from reviewers.
 - Host verification runs only person-confirmed commands from AhaStation settings on an immutable snapshot; under \`required\` policy it gates review start, integration (including L0) and Run finalization.
-- L1/L2 snapshots integrate only after a passing review (strict policy) or with \`skipReviewReason\`, \`expectedSnapshotOid\` and a passed host verification record (coordinator policy).
-- Autonomous integration targets the isolated Run branch \`aha/run/<runId>\`; publishing to main needs human confirmation.
-- One writer per worktree; a delivery with an unknown result is never re-sent.
+- L1/L2 snapshots integrate only after a passing review (strict policy) or with \`skipReviewReason\`, \`expectedSnapshotOid\` and a passed host verification record (coordinator policy). The default \`auto\` policy is coordinator only for repositories with a required host verification command.
+- Autonomous integration targets the isolated Run branch \`aha/run/<runId>\`; publishing to main needs human confirmation, unless the person enabled local auto-publish and every machine gate passed (never pushes).
+- After the review limit, one salvage handoff earns one more rework and review round; then the person decides.
+- One writer per worktree; a delivery with an unknown result is never re-sent, and continuing, restarting or abandoning it needs a verdict backed by \`reconcile_worker\` evidence.
 
 ## Strategy Playbooks
 
@@ -39,7 +40,7 @@ Read the matching playbook before acting; they are guidance, not rules.
 - \`playbooks/dual-blind.md\` — two blind heterogeneous read-only diagnoses for unknown root causes or risky designs.
 - \`playbooks/review-verify.md\` — when to review, review requests, verification, the four-section brief before main.
 - \`playbooks/handoff-briefing.md\` — delegation briefs, when and how to hand off, handoff notes.
-- \`playbooks/rework-escalation.md\` — rework rounds, what to close yourself, when to ask the person, permission auto-answers.
+- \`playbooks/rework-escalation.md\` — rework rounds, the salvage handoff, when to ask the person, permission auto-answers, unknown results.
 
 ## Core Coordinator Loop (CLI)
 

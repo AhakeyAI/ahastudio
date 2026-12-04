@@ -443,6 +443,11 @@ export interface OrchestrationDispatchRecord {
    */
   authorCliIds?: string[];
   /**
+   * Review round limit after a salvage handoff (`MAX_ADVERSARIAL_REVIEW_ROUNDS` + 1); inherited by
+   * the lineage's follow-ups. Absent means the regular limit and an unused salvage.
+   */
+  reviewRoundLimit?: number;
+  /**
    * Set when integration kept this Worker resident instead of releasing it: its worktree stays,
    * and the next follow-up starts a new wave on a fresh branch from `targetBranch`.
    */
@@ -495,6 +500,11 @@ export interface OrchestrationDispatchRecord {
   integratedCommit?: string | null;
   noChanges?: boolean;
   reconciliationDiff?: string | null;
+  /**
+   * The Coordinator's (or person's) verdict on a turn with an unknown result, recorded once after a
+   * read-only evidence check; the host never resends the turn on its own.
+   */
+  reconciliation?: OrchestrationReconciliationVerdictRecord;
   taskKind?: OrchestrationTaskKind;
   integratedTargetBranch?: string | null;
   ownsPane?: boolean;
@@ -732,10 +742,24 @@ export interface OrchestrationWorkerHandoff {
   updatedAt: string;
 }
 
+export type OrchestrationReconciliationVerdict = 'continue' | 'restart' | 'abandon';
+
+export interface OrchestrationReconciliationVerdictRecord {
+  verdict: OrchestrationReconciliationVerdict;
+  /** The `reconciliation_inspected` evidence the verdict rests on. */
+  evidenceId: string;
+  snapshotOid: string | null;
+  summary: string;
+  at: string;
+  actor: 'coordinator' | 'person';
+  hostId: 'local';
+}
+
 export type OrchestrationObservationFactKind =
   | 'turn_started' | 'turn_completed' | 'approval' | 'native_question' | 'snapshot'
   | 'dormant' | 'resumed' | 'handoff' | 'integrated' | 'wave_started' | 'cleanup_dismissed' | 'review_decision' | 'single_cli_review'
-  | 'verification' | 'permission_auto';
+  | 'verification' | 'permission_auto' | 'salvage_handoff' | 'reconciliation_inspected' | 'reconciliation_verdict'
+  | 'auto_publish';
 
 /** Verification policy for one repository: gate merges (`required`), report only (`advisory`), or `off`. */
 export type OrchestrationVerificationPolicy = 'required' | 'advisory' | 'off';

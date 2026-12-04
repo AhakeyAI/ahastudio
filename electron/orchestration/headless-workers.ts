@@ -172,7 +172,7 @@ export const SESSION_GATED_COORDINATOR_ACTIONS: Readonly<Record<string, string>>
  */
 export function sessionGateDecision(action: string, policy: AgentSessionPolicy): 'allow' | 'ask' | 'deny' {
   const tool = SESSION_GATED_COORDINATOR_ACTIONS[action];
-  if (!tool || (tool === 'manage_worker' && policy === 'full-auto')) return 'allow';
+  if (!tool || ((tool === 'manage_worker' || tool === 'reconcile_worker') && policy === 'full-auto')) return 'allow';
   return policy === 'full-auto' ? 'deny' : 'ask';
 }
 

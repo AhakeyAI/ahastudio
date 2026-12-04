@@ -9,6 +9,7 @@ import {
 } from './headless-workers.js';
 import type { OrchestrationBoardService } from './board-service.js';
 import type { OrchestrationIntegrationService } from './integration-service.js';
+import type { OrchestrationWorkerLifecycleService } from './worker-lifecycle-service.js';
 import { ACTIVE_DISPATCH_STATUSES } from './orchestration-lifecycle-graph.js';
 import type { OrchestrationStore } from './orchestration-store.js';
 import {
@@ -16,6 +17,7 @@ import {
   type OrchestrationConfirmMode,
   type OrchestrationDispatchProposal,
   type OrchestrationDispatchRecord,
+  type OrchestrationReconciliationVerdict,
   type OrchestrationTaskContext,
   type OrchestrationTaskKind,
   type OrchestrationTaskRecord,
@@ -74,6 +76,9 @@ export interface OrchestrationDelegationHost {
   readonly workerStart: OrchestrationService['workerStart'];
   readonly workerStop: OrchestrationService['workerStop'];
   readonly handoffWorker: OrchestrationService['handoffWorker'];
+  readonly assertReconciledForContinuation: OrchestrationWorkerLifecycleService['assertReconciledForContinuation'];
+  readonly inspectReconciliation: OrchestrationWorkerLifecycleService['inspectReconciliation'];
+  readonly reconcileWorker: OrchestrationWorkerLifecycleService['reconcileWorker'];
 }
 
 /** Dispatch proposals, semantic delegate_task, queued launches and role-based Worker routing. */
@@ -833,6 +838,7 @@ export class OrchestrationDelegationService {
       });
       return { mode: 'replied', dispatch, ...replied };
     }
+    this.host.assertReconciledForContinuation(dispatch, 'receive follow-up messages');
     const callerDispatch = this.host.store.getActiveDispatchForIdentity(callerPaneId, callerPaneId);
     const senderRole = callerDispatch
       ? this.resolveRoleNameForDispatch(callerDispatch).toLowerCase() || 'worker'
@@ -863,6 +869,21 @@ export class OrchestrationDelegationService {
       dispatch: sent.followUp?.dispatch ?? dispatch,
       ...sent,
     };
+  }
+
+  async reconcileWorkerByRole(
+    callerPaneId: string,
+    input: { role: string; action: 'inspect' | 'decide'; verdict?: OrchestrationReconciliationVerdict; evidenceId?: string; reason?: string },
+  ): Promise<Record<string, unknown>> {
+    const dispatch = this.resolveWorkerByRoleOrId(callerPaneId, input.role);
+    this.host.assertWorkerController({ dispatchId: dispatch.id }, callerPaneId);
+    if (input.action === 'inspect') {
+      return { action: 'inspect', dispatchId: dispatch.id, ...await this.host.inspectReconciliation(dispatch, callerPaneId) };
+    }
+    if (!input.verdict) throw new OrchestrationError('invalid_argument', 'action="decide" needs verdict: continue, restart or abandon.');
+    return this.host.reconcileWorker(dispatch, {
+      from: callerPaneId, verdict: input.verdict, evidenceId: input.evidenceId, summary: input.reason,
+    });
   }
 
   async manageWorkerByRole(
@@ -961,6 +982,7 @@ export class OrchestrationDelegationService {
         return {
           action: 'handoff', handoffId: res.handoffId, dispatch: res.followUp?.dispatch ?? dispatch,
           previousDispatchId: dispatch.id, stoppedFirst: res.stoppedFirst,
+          ...('salvage' in res && res.salvage ? { salvage: true } : {}),
         };
       }
     }

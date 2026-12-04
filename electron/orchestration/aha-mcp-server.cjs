@@ -641,6 +641,22 @@ function buildCoordinatorTools(ctx) {
       },
     },
     {
+      name: 'reconcile_worker',
+      description:
+        'Decide what happens to a Worker whose last turn has an unknown result (needs_reconciliation). The host never resends that turn. First action="inspect" reads its timeline, the diff captured when delivery failed and the worktree as it is now (read-only) and returns an evidenceId; then action="decide" records one verdict with that evidenceId and a short evidence summary in reason: continue (keep the worktree, then message_worker or manage_worker handoff), restart (stop it and retry the task once from its verified base) or abandon (stop it for good).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          role: { type: 'string', description: 'Target worker @role name or dispatch id.' },
+          action: { type: 'string', enum: ['inspect', 'decide'], description: 'inspect first, then decide.' },
+          verdict: { type: 'string', enum: ['continue', 'restart', 'abandon'], description: 'For action="decide": the verdict.' },
+          evidenceId: { type: 'string', description: 'For action="decide": the evidenceId the inspect step returned.' },
+          reason: { type: 'string', description: 'For action="decide": what the timeline, diff and worktree showed (recorded on the board).' },
+        },
+        required: ['role', 'action'],
+      },
+    },
+    {
       name: 'inspect_worker_diff',
       description:
         'Read-only inspection of a worker real Git changes (baseCommit..snapshot including committed and uncommitted files), diff stat, bounded unified diff, and recommended adversarial review tier (L0/L1/L2).',
@@ -956,7 +972,7 @@ function formatManageWorkerText(res) {
     case 'stop':
       return `Stopped worker ${res.dispatch ? res.dispatch.id : ''} (closedPane=${Boolean(res.closedPane)}, removedWorktree=${Boolean(res.removedWorktree)}).`;
     case 'handoff':
-      return `${res.stoppedFirst ? 'Stopped and handed' : 'Handed'} ${res.previousDispatchId || ''} to ${res.dispatch ? [res.dispatch.cliId, res.dispatch.model, res.dispatch.effort].filter(Boolean).join(' / ') : ''} as ${res.dispatch ? res.dispatch.id : ''} (handoff ${res.handoffId || ''}); it continues in the same worktree.`;
+      return `${res.stoppedFirst ? 'Stopped and handed' : 'Handed'} ${res.previousDispatchId || ''} to ${res.dispatch ? [res.dispatch.cliId, res.dispatch.model, res.dispatch.effort].filter(Boolean).join(' / ') : ''} as ${res.dispatch ? res.dispatch.id : ''} (handoff ${res.handoffId || ''}); it continues in the same worktree.${res.salvage ? ' This is the salvage attempt: one more rework + review round, then the person decides.' : ''}`;
     default:
       return JSON.stringify(res, null, 2);
   }
@@ -1190,6 +1206,28 @@ async function handleToolCall(name, rawArgs, activeRequests) {
       if (!res.ok) return toolText(res.errorText, true);
       if (res.replayText) return toolText(res.replayText);
       return toolText(formatManageWorkerText(res.result));
+    }
+    case 'reconcile_worker': {
+      const reconcileAction = typeof args.action === 'string' ? args.action : '';
+      const res = await callAction('worker-reconcile', {
+        role: typeof args.role === 'string' ? args.role : '',
+        action: reconcileAction,
+        ...(nonEmptyStr(args.verdict) ? { verdict: nonEmptyStr(args.verdict) } : {}),
+        ...(nonEmptyStr(args.evidenceId ?? args.evidence_id) ? { evidenceId: nonEmptyStr(args.evidenceId ?? args.evidence_id) } : {}),
+        ...(nonEmptyStr(args.reason) ? { reason: nonEmptyStr(args.reason) } : {}),
+        ...(reconcileAction === 'decide' ? { requestId: resolveRequestId() } : {}),
+      });
+      if (!res.ok) return toolText(res.errorText, true);
+      if (res.replayText) return toolText(res.replayText);
+      const r = res.result || {};
+      if (r.action === 'inspect') {
+        return toolText(`${r.evidence || ''}\nNext: reconcile_worker(role="${args.role}", action="decide", evidenceId="${r.evidenceId}", verdict=continue|restart|abandon, reason=<what the evidence showed>).`);
+      }
+      return toolText([
+        `Recorded verdict ${r.verdict} for ${r.dispatch ? r.dispatch.id : ''}; the unknown-result turn was not resent.`,
+        ...(r.restartedDispatch ? [`Restarted as ${r.restartedDispatch.id}.`] : []),
+        ...(r.nextStep ? [r.nextStep] : []),
+      ].join('\n'));
     }
     case 'inspect_worker_diff': {
       const target = nonEmptyStr(args.role ?? args.worker ?? args.dispatchId ?? args.dispatch_id);
