@@ -2,8 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { addGitWorktree } from '../git/git-service.js';
-import type { CleanupOutbox } from './cleanup-outbox.js';
-import type { OrchestrationStore } from './orchestration-store.js';
+import type { CleanupIntent, CleanupResult } from './cleanup-outbox.js';
 import {
   OrchestrationError,
   type OrchestrationDispatchRecord,
@@ -17,16 +16,86 @@ import { verificationConfigHash, type VerificationRepoConfig } from './verificat
 import { copyIgnoredFiles, runVerificationCommand, verificationEnvironment } from './verification-runner.js';
 import { captureWorkerSnapshotOid, resolveMainRepoRoot } from './worker-git-integration.js';
 
-/** Service capabilities the OrchestrationVerificationService relies on; supplied by OrchestrationService. */
+export interface VerificationCleanupSubmitter {
+  submit(intent: CleanupIntent, force?: boolean, manualForce?: boolean): Promise<CleanupResult>;
+}
+
+export interface VerificationCreateInput {
+  runId: string;
+  dispatchId: string | null;
+  scope: OrchestrationVerificationScope;
+  snapshotOid: string;
+  configHash: string;
+  policy: OrchestrationVerificationPolicy;
+  trigger: OrchestrationVerificationRecord['trigger'];
+  repoRootPath: string;
+  worktreeName: string | null;
+  actor: OrchestrationVerificationRecord['actor'];
+}
+
+export interface VerificationUpdatePatch {
+  status?: OrchestrationVerificationRecord['status'];
+  results?: OrchestrationVerificationCommandResult[];
+  error?: string | null;
+  worktreeName?: string | null;
+  startedAt?: string | null;
+  endedAt?: string | null;
+  announcedAt?: string | null;
+}
+
+/** Narrow persistence contract required by OrchestrationVerificationService (satisfied by both OrchestrationStore and Swarm stores). */
+export interface VerificationStore {
+  isReadOnly(): boolean;
+  listVerifications(filter?: { runId?: string; dispatchId?: string; scope?: OrchestrationVerificationScope }): OrchestrationVerificationRecord[];
+  getVerification(id: string): OrchestrationVerificationRecord | undefined;
+  createVerification(input: VerificationCreateInput): OrchestrationVerificationRecord;
+  updateVerification(id: string, patch: VerificationUpdatePatch): OrchestrationVerificationRecord | undefined;
+  runMutation<T>(fn: () => T): T;
+  flushDurable(): Promise<void>;
+  redactDispatchCredentials?(text: string): string;
+  appendObservationFact?(fact: {
+    runId: string;
+    dispatchId: string | null;
+    workerId: string | null;
+    kind: 'verification';
+    data: Record<string, string | number | boolean | null>;
+  }): unknown;
+  getRun?(runId: string): unknown;
+  getDispatchContext?(dispatchId: string): OrchestrationDispatchRecord | undefined;
+  insertMessage?(input: {
+    runId?: string | null;
+    from: string;
+    to: string;
+    type?: 'status';
+    priority?: 'normal' | 'high';
+    subject: string;
+    body?: string;
+    fromRole?: string;
+    mentions?: readonly string[];
+    kind?: 'post' | 'update';
+    artifacts?: { snapshotOid?: string } | null;
+  }): OrchestrationMessageRecord;
+}
+
+/** Service capabilities OrchestrationVerificationService relies on; supplied by OrchestrationService or SwarmService. */
 export interface OrchestrationVerificationHost {
-  readonly store: OrchestrationStore;
-  readonly cleanup: CleanupOutbox;
+  readonly store: VerificationStore;
+  readonly cleanup: VerificationCleanupSubmitter;
   /** The person-confirmed settings for a repository root, or null when none are configured. */
   readonly getConfig: (repoRootPath: string) => VerificationRepoConfig | null;
   readonly emitChanged: (reason: string, runId?: string) => void;
+  /** Optional custom redactor for command output and error text; falls back to store.redactDispatchCredentials. */
+  readonly redactOutput?: (text: string) => string;
+  /**
+   * Optional custom announcement hook for non-v1 hosts (e.g. Swarm 2.0). Runs inside `store.runMutation`
+   * when a verification settles or recovers; may return a post-flush callback invoked after `flushDurable()`.
+   */
+  readonly announceVerification?: (record: OrchestrationVerificationRecord) => (() => void) | void;
+  /** Optional custom retry hint appended to `requirePassed` rejection errors. */
+  readonly retryHint?: string;
   /** Wakes the Run's Coordinator for a board post that mentions it; never a Worker (red line 10). */
-  readonly notifyCoordinator: (runId: string, message: OrchestrationMessageRecord) => void;
-  readonly resolveRoleNameForDispatch: (dispatch: OrchestrationDispatchRecord) => string;
+  readonly notifyCoordinator?: (runId: string, message: OrchestrationMessageRecord) => void;
+  readonly resolveRoleNameForDispatch?: (dispatch: OrchestrationDispatchRecord) => string;
   readonly disposed: () => boolean;
   readonly now: () => number;
 }
@@ -114,9 +183,10 @@ export class OrchestrationVerificationService {
       latest = this.enqueue({ ...target, trigger: 'auto', actor: 'orchestrator' });
     }
     const pending = latest.status === 'queued' || latest.status === 'running';
+    const retryHint = this.host.retryHint ?? '修复后重新 report_done，或用 verify_worker 重跑。';
     const detail = pending
       ? `宿主验证 ${latest.id} ${STATUS_LABELS[latest.status]}（快照 ${target.snapshotOid.slice(0, 10)}），完成后会通知 @coordinator，届时重试。`
-      : `宿主验证 ${latest.id} ${STATUS_LABELS[latest.status]}（快照 ${target.snapshotOid.slice(0, 10)}）：\n${formatVerificationFailures(latest)}\n修复后重新 report_done，或用 verify_worker 重跑。`;
+      : `宿主验证 ${latest.id} ${STATUS_LABELS[latest.status]}（快照 ${target.snapshotOid.slice(0, 10)}）：\n${formatVerificationFailures(latest)}\n${retryHint}`;
     throw new OrchestrationError('operation_rejected', `${purpose}被拦截：${detail}`, {
       reason: 'verification_required', verificationId: latest.id, status: latest.status,
       snapshotOid: target.snapshotOid, configHash: current.configHash,
@@ -166,9 +236,9 @@ export class OrchestrationVerificationService {
   }
 
   /** Where a Worker's snapshot is verified: its main repository root. */
-  async resolveWorkerRepo(dispatch: OrchestrationDispatchRecord): Promise<string | null> {
-    if (!dispatch.worktreePath) return null;
-    return resolveMainRepoRoot(dispatch.worktreePath, dispatch.repoRootPath ?? null).catch(() => null);
+  async resolveWorkerRepo(target: Pick<OrchestrationDispatchRecord, 'worktreePath' | 'repoRootPath'>): Promise<string | null> {
+    if (!target.worktreePath) return null;
+    return resolveMainRepoRoot(target.worktreePath, target.repoRootPath ?? null).catch(() => null);
   }
 
   /** Finds a configured repository root (with a required command) among `path` and its ancestors without spawning Git. */
@@ -217,6 +287,12 @@ export class OrchestrationVerificationService {
     }
   }
 
+  private redact(text: string): string {
+    if (this.host.redactOutput) return this.host.redactOutput(text);
+    if (this.host.store.redactDispatchCredentials) return this.host.store.redactDispatchCredentials(text);
+    return text;
+  }
+
   private worktreeDir(repoRootPath: string): string {
     return join(dirname(repoRootPath), `${basename(repoRootPath)}.aha-worktrees`);
   }
@@ -259,12 +335,12 @@ export class OrchestrationVerificationService {
         const result = await runVerificationCommand({
           ...command, cwd: worktreePath, env, secrets, signal: this.abort.signal, now: this.host.now,
         });
-        results.push({ ...result, outputTail: store.redactDispatchCredentials(result.outputTail) });
+        results.push({ ...result, outputTail: this.redact(result.outputTail) });
         store.updateVerification(id, { results });
         this.host.emitChanged('verification:progress', record.runId);
       }
     } catch (err) {
-      error = store.redactDispatchCredentials(err instanceof Error ? err.message : String(err));
+      error = this.redact(err instanceof Error ? err.message : String(err));
     }
     const status: OrchestrationVerificationRecord['status'] = this.abort.signal.aborted ? 'interrupted'
       : error ? 'error'
@@ -286,7 +362,7 @@ export class OrchestrationVerificationService {
       const record = store.updateVerification(id, terminalPatch);
       if (!record) return null;
       const failed = verificationFailures(record);
-      store.appendObservationFact({
+      store.appendObservationFact?.({
         runId: record.runId, dispatchId: record.dispatchId, workerId: null, kind: 'verification',
         data: {
           verificationId: record.id, scope: record.scope, status: record.status, snapshotOid: record.snapshotOid,
@@ -295,14 +371,17 @@ export class OrchestrationVerificationService {
           durationMs: record.results.reduce((sum, r) => sum + r.durationMs, 0),
         },
       });
-      const announcedMessage = (record.status !== 'interrupted' || !this.host.disposed())
-        ? this.recordAnnouncement(record)
-        : null;
-      return { record, announcedMessage };
+      const shouldAnnounce = record.status !== 'interrupted' || !this.host.disposed();
+      const announced = shouldAnnounce ? this.recordAnnouncementInMutation(record) : null;
+      return { record, announced };
     });
     if (!settled) return this.settle(id);
     await store.flushDurable().catch(() => {});
-    if (settled.announcedMessage) this.host.notifyCoordinator(settled.record.runId, settled.announcedMessage);
+    if (settled.announced?.postFlushNotify) {
+      settled.announced.postFlushNotify();
+    } else if (settled.announced?.message) {
+      this.host.notifyCoordinator?.(settled.record.runId, settled.announced.message);
+    }
     await this.cleanupWorktree(settled.record);
     this.host.emitChanged('verification:settled', settled.record.runId);
     this.settle(id);
@@ -322,13 +401,30 @@ export class OrchestrationVerificationService {
     }
   }
 
+  private recordAnnouncementInMutation(
+    record: OrchestrationVerificationRecord,
+  ): { message?: OrchestrationMessageRecord; postFlushNotify?: () => void } | null {
+    const { store } = this.host;
+    if (this.host.announceVerification) {
+      const fresh = store.getVerification(record.id);
+      if (!fresh || fresh.announcedAt || store.isReadOnly()) return null;
+      const postFlush = this.host.announceVerification(fresh);
+      if (!store.getVerification(record.id)?.announcedAt) {
+        store.updateVerification(record.id, { announcedAt: new Date(this.host.now()).toISOString() });
+      }
+      return typeof postFlush === 'function' ? { postFlushNotify: postFlush } : {};
+    }
+    const message = this.recordAnnouncement(record);
+    return message ? { message } : null;
+  }
+
   /** Inserts the one-time board post for `record` and marks `announcedAt`; caller notifies the Coordinator. */
   private recordAnnouncement(record: OrchestrationVerificationRecord): OrchestrationMessageRecord | null {
     const { store } = this.host;
     const fresh = store.getVerification(record.id);
-    if (!fresh || fresh.announcedAt || !store.getRun(record.runId) || store.isReadOnly()) return null;
-    const dispatch = record.dispatchId ? store.getDispatchContext(record.dispatchId) : undefined;
-    const role = dispatch ? this.host.resolveRoleNameForDispatch(dispatch) || dispatch.id : null;
+    if (!fresh || fresh.announcedAt || !store.getRun?.(record.runId) || !store.insertMessage || store.isReadOnly()) return null;
+    const dispatch = record.dispatchId ? store.getDispatchContext?.(record.dispatchId) : undefined;
+    const role = dispatch ? this.host.resolveRoleNameForDispatch?.(dispatch) || dispatch.id : null;
     const subject = `${record.scope === 'run' ? 'Run 级验证' : `验证 @${role ?? record.dispatchId}`} ${STATUS_LABELS[record.status]}`;
     const summary = record.results.map((r) =>
       `${!r.required || (r.exitCode === 0 && !r.timedOut) ? '✓' : '✗'} ${r.name}${r.required ? '' : '（可选）'}: ${r.timedOut ? '超时' : `exit ${r.exitCode ?? 'n/a'}`} (${Math.round(r.durationMs / 100) / 10}s)`);
@@ -357,9 +453,16 @@ export class OrchestrationVerificationService {
   }
 
   /** Posts the result to the Run board for the Coordinator, once per record. */
-  private announce(record: OrchestrationVerificationRecord): void {
+  private async announce(record: OrchestrationVerificationRecord): Promise<void> {
+    if (this.host.announceVerification) {
+      const announced = this.host.store.runMutation(() => this.recordAnnouncementInMutation(record));
+      if (!announced) return;
+      await this.host.store.flushDurable().catch(() => {});
+      announced.postFlushNotify?.();
+      return;
+    }
     const message = this.recordAnnouncement(record);
-    if (message) this.host.notifyCoordinator(record.runId, message);
+    if (message) this.host.notifyCoordinator?.(record.runId, message);
   }
 
   /**
@@ -370,7 +473,7 @@ export class OrchestrationVerificationService {
     if (this.host.store.isReadOnly()) return;
     for (const record of this.host.store.listVerifications()) {
       if (record.status === 'queued' || record.status === 'running') continue;
-      if (!record.announcedAt) this.announce(record);
+      if (!record.announcedAt) await this.announce(record);
       await this.cleanupWorktree(record);
     }
   }
@@ -381,12 +484,12 @@ export class OrchestrationVerificationService {
     const current = this.configFor(input.repoRootPath);
     const latest = current ? this.matching(input, current.configHash).at(-1) : undefined;
     store.runMutation(() => {
-      store.appendObservationFact({
+      store.appendObservationFact?.({
         runId: input.runId, dispatchId: input.dispatchId, workerId: null, kind: 'verification',
         data: { override: true, actor: 'person', scope: input.scope, snapshotOid: input.snapshotOid,
           configHash: current?.configHash ?? null, status: latest?.status ?? 'none', verificationId: latest?.id ?? null },
       });
-      store.insertMessage({
+      store.insertMessage?.({
         runId: input.runId, from: 'person', to: `run:${input.runId}`, type: 'status',
         subject: '人工放行：未通过宿主验证',
         body: `${input.scope === 'run' ? 'Run 收尾' : '合入'}在没有通过的宿主验证记录时由人工强制放行（快照 ${input.snapshotOid.slice(0, 10)}，最近验证 ${latest ? STATUS_LABELS[latest.status] : '无'}）。`,

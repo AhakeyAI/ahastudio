@@ -40,6 +40,7 @@ import type { OrchestrationStateMigration } from './orchestration-state-migratio
 import { OrchestrationLifecycleStore } from './orchestration-lifecycle-store.js';
 import { OrchestrationMailboxStore, isBroadcastMailbox } from './orchestration-mailbox-store.js';
 import { OrchestrationSecurityStore } from './orchestration-security-store.js';
+import { beginDurableRequest, finishDurableRequest, type DurableRequestReceiptStore } from './request-idempotency.js';
 import type { OrchestrationStoreContext, OrchestrationStoreLimits } from './orchestration-store-slice.js';
 
 export const ORCHESTRATION_STATE_FILENAME = 'orchestration-state.json';
@@ -171,36 +172,24 @@ export class OrchestrationStore implements OrchestrationUnitOfWork {
     this.repository.close();
   }
 
+  private durableRequestStore(): DurableRequestReceiptStore {
+    return {
+      getReceipts: () => this.repository.state.requestReceipts,
+      setReceipts: (receipts) => {
+        this.repository.state.requestReceipts = receipts;
+      },
+      now: () => this.getClockMs(),
+      persist: () => this.repository.persist(),
+      flushDurable: () => this.flushDurable(),
+    };
+  }
+
   async beginRequest(key: string, payloadHash: string): Promise<'new' | 'completed'> {
-    const state = this.repository.state;
-    const now = this.getClockMs();
-    state.requestReceipts = state.requestReceipts.filter(r => now - r.createdAt < 86_400_000);
-    const previous = state.requestReceipts.find(r => r.key === key);
-    if (previous) {
-      if (previous.payloadHash !== payloadHash) throw new OrchestrationError('request_mismatch', 'Request ID reused with different input');
-      if (previous.status !== 'completed') throw new OrchestrationError('request_outcome_unknown', '上次操作的结果未知，请先核对任务状态。');
-      await this.flushDurable();
-      return 'completed';
-    }
-    if (state.requestReceipts.length >= 500) {
-      const oldest = state.requestReceipts.findIndex(r => r.status === 'completed');
-      if (oldest < 0) throw new OrchestrationError('operation_rejected', '待核对的请求已达上限');
-      state.requestReceipts.splice(oldest, 1);
-    }
-    state.requestReceipts.push({ key, payloadHash, createdAt: now, status: 'started' });
-    this.repository.persist();
-    await this.flushDurable();
-    return 'new';
+    return beginDurableRequest(this.durableRequestStore(), key, payloadHash);
   }
 
   async finishRequest(key: string, completed: boolean): Promise<void> {
-    const receipts = this.repository.state.requestReceipts;
-    const index = receipts.findIndex(r => r.key === key);
-    if (index < 0) return;
-    if (completed) receipts[index]!.status = 'completed';
-    else receipts.splice(index, 1);
-    this.repository.persist();
-    await this.flushDurable();
+    return finishDurableRequest(this.durableRequestStore(), key, completed);
   }
 
   listCleanupEntries() { return this.lifecycle.listCleanupEntries(); }

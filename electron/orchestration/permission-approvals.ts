@@ -4,12 +4,15 @@ import {
   AGENT_DRIVER_IDS, driverCapabilities, type AgentDriverId, type HookApprovalDialect,
 } from '../agent-drivers/driver-capabilities.js';
 import { approvalToolName, headlessWorkerDriver } from './headless-workers.js';
-import { ACTIVE_DISPATCH_STATUSES } from './orchestration-lifecycle-graph.js';
-import type { OrchestrationStore } from './orchestration-store.js';
 import {
   OrchestrationError,
+  type OrchestrationBoardPostKind,
   type OrchestrationDispatchRecord,
+  type OrchestrationDispatchStage,
+  type OrchestrationMessagePriority,
   type OrchestrationMessageType,
+  type OrchestrationRunRecord,
+  type OrchestrationStartObservation,
   type WorkerApprovalPayload,
 } from './orchestration-types.js';
 import {
@@ -19,6 +22,45 @@ import {
 import { redactDispatchCapability } from './worker-dispatch-preamble.js';
 
 export const DEFAULT_APPROVAL_HOLD_TIMEOUT_MS = 115_000;
+
+function isApprovalTargetActive(status: OrchestrationDispatchRecord['status']): boolean {
+  return status === 'pending' || status === 'dispatched';
+}
+
+export interface PermissionApprovalStore {
+  isReadOnly(): boolean;
+  getActiveDispatchesForPane(ptyId: string): OrchestrationDispatchRecord[];
+  getDispatchCapability(dispatchId: string): string | undefined;
+  appendObservationFact(input: {
+    runId: string;
+    dispatchId: string | null;
+    workerId: string | null;
+    kind: 'permission_auto';
+    data: Record<string, string | number | boolean | null>;
+  }): unknown;
+  insertMessage(input: {
+    runId?: string | null;
+    from: string;
+    to: string;
+    type?: OrchestrationMessageType;
+    priority?: OrchestrationMessagePriority;
+    subject: string;
+    body?: string;
+    payload?: string | null;
+    fromRole?: string;
+    mentions?: readonly string[];
+    kind?: OrchestrationBoardPostKind;
+  }): unknown;
+  updateDispatchObservation(
+    dispatchId: string,
+    observation: OrchestrationStartObservation,
+    options?: { reason?: string; refreshHeartbeat?: boolean },
+  ): unknown;
+  updateDispatchStage(dispatchId: string, stage: OrchestrationDispatchStage): unknown;
+  getDispatchContext(dispatchId: string): OrchestrationDispatchRecord | undefined;
+  resolveDispatchLineage(dispatchId: string): OrchestrationDispatchRecord | undefined;
+  getRun(runId: string): Pick<OrchestrationRunRecord, 'coordinatorPaneId'> | undefined;
+}
 
 interface HeldApprovalEntry {
   payload: WorkerApprovalPayload;
@@ -39,7 +81,7 @@ export interface PermissionHookInterceptInput {
 }
 
 export interface PermissionApprovalManagerDependencies {
-  store: OrchestrationStore;
+  store: PermissionApprovalStore;
   agentStatusStore: AgentStatusStore;
   notifyMailbox: (mailboxHandle: string, type: OrchestrationMessageType) => void;
   onChanged?: (reason: string, runId: string) => void;
@@ -233,7 +275,7 @@ export class PermissionApprovalManager {
     },
   ): Promise<{ allow: boolean; reason?: string }> {
     // A hold created in read-only mode can never be resolved, so deny instead of hanging the tool call.
-    if (input.signal.aborted || !ACTIVE_DISPATCH_STATUSES.has(dispatch.status) || this.deps.store.isReadOnly()) {
+    if (input.signal.aborted || !isApprovalTargetActive(dispatch.status) || this.deps.store.isReadOnly()) {
       return { allow: false };
     }
     const provider = headlessWorkerDriver(dispatch.assigneeHandle) ?? dispatch.cliId ?? 'codex';
@@ -622,7 +664,7 @@ export class PermissionApprovalManager {
     if (
       callerPaneId !== entry.payload.ptyId &&
       (callerPaneId === run?.coordinatorPaneId ||
-        (parent && ACTIVE_DISPATCH_STATUSES.has(parent.status) && callerPaneId === parent.assigneePaneId))
+        (parent && isApprovalTargetActive(parent.status) && callerPaneId === parent.assigneePaneId))
     ) return;
     throw new OrchestrationError(
       'operation_rejected',
@@ -702,7 +744,7 @@ export class PermissionApprovalManager {
       const dispatch = this.deps.store.getDispatchContext(entry.payload.dispatchId);
       if (
         dispatch &&
-        ACTIVE_DISPATCH_STATUSES.has(dispatch.status) &&
+        isApprovalTargetActive(dispatch.status) &&
         dispatch.stage === 'waiting_permission'
       ) {
         const alive = this.deps.agentStatusStore.get(entry.payload.ptyId);
@@ -742,7 +784,7 @@ export class PermissionApprovalManager {
       const parent =
         this.deps.store.resolveDispatchLineage(dispatch.creatorDispatchId) ??
         this.deps.store.getDispatchContext(dispatch.creatorDispatchId);
-      if (parent && ACTIVE_DISPATCH_STATUSES.has(parent.status)) {
+      if (parent && isApprovalTargetActive(parent.status)) {
         return `dispatch:${parent.id}`;
       }
     }

@@ -203,3 +203,71 @@ export class RequestReceipts<T> {
     }
   }
 }
+
+export interface DurableRequestReceipt {
+  key: string;
+  payloadHash: string;
+  createdAt: number;
+  status: 'started' | 'completed';
+}
+
+export interface DurableRequestReceiptStore {
+  getReceipts(): DurableRequestReceipt[];
+  setReceipts(receipts: DurableRequestReceipt[]): void;
+  now(): number;
+  persist(): void;
+  flushDurable(): Promise<void>;
+}
+
+/**
+ * Crash-safe durable write idempotency (I4): records `started` on disk before the side effect runs.
+ * Re-using a key after a completed write returns `'completed'`; re-using a key left `started` after
+ * a crash refuses with `request_outcome_unknown` so the host never blindly replays an uncertain write.
+ */
+export async function beginDurableRequest(
+  store: DurableRequestReceiptStore,
+  key: string,
+  payloadHash: string,
+  options: { ttlMs?: number; capacity?: number } = {},
+): Promise<'new' | 'completed'> {
+  const ttlMs = options.ttlMs ?? DEFAULT_TTL_MS;
+  const capacity = options.capacity ?? DEFAULT_CAPACITY;
+  const now = store.now();
+  const active = store.getReceipts().filter((r) => now - r.createdAt < ttlMs);
+  store.setReceipts(active);
+  const previous = active.find((r) => r.key === key);
+  if (previous) {
+    if (previous.payloadHash !== payloadHash) {
+      throw new OrchestrationError('request_mismatch', 'Request ID reused with different input');
+    }
+    if (previous.status !== 'completed') {
+      throw new OrchestrationError('request_outcome_unknown', '上次操作的结果未知，请先核对任务状态。');
+    }
+    await store.flushDurable();
+    return 'completed';
+  }
+  if (active.length >= capacity) {
+    const oldest = active.findIndex((r) => r.status === 'completed');
+    if (oldest < 0) throw new OrchestrationError('operation_rejected', '待核对的请求已达上限');
+    active.splice(oldest, 1);
+  }
+  active.push({ key, payloadHash, createdAt: now, status: 'started' });
+  store.persist();
+  await store.flushDurable();
+  return 'new';
+}
+
+/** Marks a durable request receipt completed, or removes it when the write failed before side effects. */
+export async function finishDurableRequest(
+  store: DurableRequestReceiptStore,
+  key: string,
+  completed: boolean,
+): Promise<void> {
+  const receipts = store.getReceipts();
+  const index = receipts.findIndex((r) => r.key === key);
+  if (index < 0) return;
+  if (completed) receipts[index]!.status = 'completed';
+  else receipts.splice(index, 1);
+  store.persist();
+  await store.flushDurable();
+}

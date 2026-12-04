@@ -133,10 +133,11 @@ export const AHA_TOOL_DENIED = 'Full-auto cannot ask the person, and this AhaSta
 
 export function ahaToolDecision(
   role: 'coordinator' | 'worker', tool: string, policy: AgentSessionPolicy,
-  options: { allowSubWorkers?: boolean } = {},
+  options: { allowSubWorkers?: boolean; approvedTools?: readonly string[] } = {},
 ): 'allow' | 'ask' | 'deny' {
   if (role === 'coordinator') return 'allow';
-  if (workerApprovedMcpTools({ policy, allowSubWorkers: options.allowSubWorkers }).includes(tool)) return 'allow';
+  const approved = options.approvedTools ?? workerApprovedMcpTools({ policy, allowSubWorkers: options.allowSubWorkers });
+  if (approved.includes(tool)) return 'allow';
   return policy === 'full-auto' ? 'deny' : 'ask';
 }
 

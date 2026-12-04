@@ -330,7 +330,7 @@ export function launchCodexPilot(options: {
    * without it. `requiredTool` must be listed before the thread is usable (default report_done) and
    * `approvedTools` run without a Codex approval prompt (default report_done, read_board, ask_coordinator, and post_message).
    */
-  mcp?: { serverPath: string; env: Record<string, string>; requiredTool?: string; approvedTools?: readonly string[] };
+  mcp?: { serverPath: string; env: Record<string, string>; requiredTool?: string | null; approvedTools?: readonly string[] };
   events: AgentSessionEvents;
 }): CodexAppServerPilot {
   const codex = resolveBinaryFromPath('codex');
@@ -355,7 +355,7 @@ export function launchCodexPilot(options: {
     : markProcessGroupLeader(spawn(executable, argv, { cwd: options.cwd, env, windowsHide: true, stdio: 'pipe', detached: SPAWN_AGENT_PROCESS_GROUP }));
   return new CodexAppServerPilot(child, options.events, 30_000, [
     options.mcp?.env.AHA_WORKER_TOKEN, options.mcp?.env.AHA_SESSION_TOKEN, options.mcp?.env.AHA_AGENT_HOOK_TOKEN,
-  ].filter((value): value is string => Boolean(value)), options.mcp ? options.mcp.requiredTool ?? 'report_done' : null, options.diagnostics === true);
+  ].filter((value): value is string => Boolean(value)), options.mcp ? (options.mcp.requiredTool === undefined ? 'report_done' : options.mcp.requiredTool) : null, options.diagnostics === true);
 }
 
 export class CodexAppServerPilot implements AgentSessionDriver {
