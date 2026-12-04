@@ -302,6 +302,8 @@ export class PermissionApprovalManager<
     input: {
       method: string; toolInput: string; message?: string; signal: AbortSignal;
       command?: string; cwd?: string; paths?: readonly string[];
+      /** The driver's own secret redaction (Aha MCP credentials), applied before dispatch credentials. */
+      redact?: (text: string) => string;
     },
   ): Promise<{ allow: boolean; reason?: string }> {
     // A hold created in read-only mode can never be resolved, so deny instead of hanging the tool call.
@@ -312,6 +314,7 @@ export class PermissionApprovalManager<
     const toolName = approvalToolName(input.method);
     const auto = this.answerByPolicy(dispatch, permissionFactsFromRuntime(toolName, input), {
       ptyId: dispatch.assigneeHandle, eventName: input.method, toolName, toolInput: input.toolInput, message: input.message,
+      redact: input.redact,
     }, provider);
     if (auto) return auto;
     const decision = await this.holdRequest(dispatch, {
@@ -321,6 +324,7 @@ export class PermissionApprovalManager<
       toolInput: input.toolInput,
       message: input.message,
       signal: input.signal,
+      redact: input.redact,
     }, provider);
     return { allow: decision.allow };
   }
@@ -338,7 +342,7 @@ export class PermissionApprovalManager<
   private answerByPolicy(
     dispatch: TTarget,
     facts: PermissionRequestFacts,
-    input: { ptyId: string; eventName: string; toolName: string; toolInput?: string; message?: string },
+    input: { ptyId: string; eventName: string; toolName: string; toolInput?: string; message?: string; redact?: (text: string) => string },
     provider: string,
   ): { allow: boolean; reason?: string } | null {
     // Auto-answers write facts and mailbox messages, which a read-only snapshot must not (red line 11).
@@ -354,7 +358,8 @@ export class PermissionApprovalManager<
 
     const allow = decision.decision === 'allow';
     const capability = this.deps.store?.getDispatchCapability?.(dispatch.id);
-    const redact = (text: string) => redactDispatchCapability(text, capability);
+    const driverRedact = input.redact ?? ((text: string) => text);
+    const redact = (text: string) => redactDispatchCapability(driverRedact(text), capability);
     const args = redact(summarizePermissionArgs(facts, input.toolInput));
     const reason = redact(decision.reason);
     const handle = dispatch.assigneeHandle;
@@ -455,19 +460,17 @@ export class PermissionApprovalManager<
 
   private holdRequest(
     dispatch: TTarget,
-    input: Omit<PermissionHookInterceptInput, 'rawPayload'>,
+    input: Omit<PermissionHookInterceptInput, 'rawPayload'> & { redact?: (text: string) => string },
     provider: string,
   ): Promise<{ allow: boolean; reason?: string; updatedInput?: Record<string, unknown> }> {
     const approvalId = `perm_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
     const nowIso = new Date(this.clock()).toISOString();
     const toolName = input.toolName || 'tool';
     const capability = this.deps.store?.getDispatchCapability?.(dispatch.id);
-    const safeToolInput = input.toolInput
-      ? redactDispatchCapability(input.toolInput, capability)
-      : undefined;
-    const safeMessage = input.message
-      ? redactDispatchCapability(input.message, capability)
-      : undefined;
+    const driverRedact = input.redact ?? ((text: string) => text);
+    const redact = (text: string) => redactDispatchCapability(driverRedact(text), capability);
+    const safeToolInput = input.toolInput ? redact(input.toolInput) : undefined;
+    const safeMessage = input.message ? redact(input.message) : undefined;
 
     const payload: WorkerApprovalPayload = {
       approvalId,

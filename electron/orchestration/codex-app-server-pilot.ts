@@ -605,12 +605,13 @@ export class CodexAppServerPilot implements AgentSessionDriver {
 
   read(turnKey: string, cursor = 0, limit = 8_000, screen = false): AgentOutputSlice | null {
     if (this.outputTurnKey !== turnKey) return null;
-    const start = screen ? this.offset : Math.min(Math.max(Math.floor(cursor), this.offset), this.offset + this.output.length);
+    const safe = this.redact(this.output);
+    const start = screen ? this.offset : Math.min(Math.max(Math.floor(cursor), this.offset), this.offset + safe.length);
     limit = Math.max(1, Math.min(256_000, Math.floor(limit)));
-    const text = this.output.slice(start - this.offset, screen ? undefined : start - this.offset + limit);
+    const text = safe.slice(start - this.offset, screen ? undefined : start - this.offset + limit);
     return {
-      screen, text: this.redact(text), cursor: start, nextCursor: start + text.length, truncated: cursor < this.offset,
-      hasMore: start + text.length < this.offset + this.output.length,
+      screen, text, cursor: start, nextCursor: start + text.length, truncated: cursor < this.offset,
+      hasMore: start + text.length < this.offset + safe.length,
       alive: this.alive, exitCode: this.child.exitCode,
     };
   }
@@ -705,7 +706,7 @@ export class CodexAppServerPilot implements AgentSessionDriver {
   async getGoal(): Promise<AgentSessionGoal | null> {
     if (!this.alive || !this.threadId) throw new Error('Codex 会话尚未连接');
     const result = object(await this.request('thread/goal/get', { threadId: this.threadId }, 10_000));
-    return parseCodexGoal(result.goal);
+    return this.redactGoal(parseCodexGoal(result.goal));
   }
 
   async setGoal(input: { objective?: string; status?: 'active' | 'paused' }): Promise<AgentSessionGoal | null> {
@@ -715,7 +716,7 @@ export class CodexAppServerPilot implements AgentSessionDriver {
       ...(input.objective !== undefined ? { objective: input.objective } : {}),
       ...(input.status !== undefined ? { status: input.status } : {}),
     }, 10_000));
-    return parseCodexGoal(result.goal);
+    return this.redactGoal(parseCodexGoal(result.goal));
   }
 
   async clearGoal(): Promise<boolean> {
@@ -819,7 +820,7 @@ export class CodexAppServerPilot implements AgentSessionDriver {
     }
     if (this.threadId && params.threadId === this.threadId) {
       if (method === 'thread/goal/updated') {
-        this.events.onGoalChanged?.(parseCodexGoal(params.goal));
+        this.events.onGoalChanged?.(this.redactGoal(parseCodexGoal(params.goal)));
         return;
       }
       if (method === 'thread/goal/cleared') {
@@ -935,12 +936,19 @@ export class CodexAppServerPilot implements AgentSessionDriver {
     return redactSecrets(text, this.secrets);
   }
 
+  private redactGoal(goal: AgentSessionGoal | null): AgentSessionGoal | null {
+    return goal ? { ...goal, objective: this.redact(goal.objective) } : null;
+  }
+
   private append(text: string): void {
     this.output += text;
-    const overflow = this.output.length - OUTPUT_LIMIT;
-    if (overflow > 0) {
-      this.offset += overflow;
-      this.output = this.output.slice(overflow);
+    if (this.output.length > OUTPUT_LIMIT) {
+      if (this.secrets.length > 0) this.output = this.redact(this.output);
+      const overflow = this.output.length - OUTPUT_LIMIT;
+      if (overflow > 0) {
+        this.offset += overflow;
+        this.output = this.output.slice(overflow);
+      }
     }
   }
 
@@ -954,7 +962,7 @@ export class CodexAppServerPilot implements AgentSessionDriver {
       allowOther: question.isOther === true || !Array.isArray(question.options) || question.options.length === 0,
       ...(question.multiSelect === true ? { multiSelect: true } : {}),
       options: (Array.isArray(question.options) ? question.options : []).map(object).map((option) => ({
-        label: string(option.label) ?? '', description: string(option.description) ?? '',
+        label: this.redact(string(option.label) ?? ''), description: this.redact(string(option.description) ?? ''),
       })),
     }));
     try {

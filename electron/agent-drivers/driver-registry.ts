@@ -101,16 +101,17 @@ function launchAcp(spec: AcpLaunchSpec, cwd: string, events: AgentSessionEvents,
   const serverName = AHA_ACP_SERVER_NAME[spec.driver];
   return new AcpSessionDriver(
     spawnAgentProcess({ command: spec.command, args: spec.args, cwd, env: spec.env }), spec, events,
-    mcp && role ? {
-      mcpServers: acpMcpServers(mcp, serverName),
-      ahaMcp: {
-        role,
-        serverName,
-        ...(allowSubWorkers ? { allowSubWorkers: true } : {}),
-        ...(effectiveApprovedTools !== undefined ? { approvedTools: effectiveApprovedTools } : {}),
-      },
-      secrets: ahaMcpSecrets(mcp.env, mcp.secrets),
-    } : {},
+    {
+      ...(mcp ? { mcpServers: acpMcpServers(mcp, serverName), secrets: ahaMcpSecrets(mcp.env, mcp.secrets) } : {}),
+      ...(mcp && role ? {
+        ahaMcp: {
+          role,
+          serverName,
+          ...(allowSubWorkers ? { allowSubWorkers: true } : {}),
+          ...(effectiveApprovedTools !== undefined ? { approvedTools: effectiveApprovedTools } : {}),
+        },
+      } : {}),
+    },
   );
 }
 

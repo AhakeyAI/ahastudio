@@ -19,7 +19,7 @@ import type { CodexModelOption } from '../../orchestration/codex-catalog.js';
 import { AHA_TOOL_DENIED, ahaToolDecision, parseAhaMcpToolName } from '../../orchestration/headless-workers.js';
 import type { WorkerTimelineEvent } from '../../orchestration/worker-timeline.js';
 import { AgentProcessHandle, type AgentChild } from '../agent-process.js';
-import { redactSecrets, redactTimelineEvent } from '../secret-redaction.js';
+import { maxSecretLength, redactAgentQuestions, redactSecrets, redactTimelineEvent } from '../secret-redaction.js';
 import { driverCapabilities } from '../driver-capabilities.js';
 import {
   JsonlRpc,
@@ -202,7 +202,7 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
     this.setupTimeoutMs = options.setupTimeoutMs ?? 60_000;
     this.ahaMcp = options.ahaMcp ?? null;
     this.secrets = options.secrets ?? [];
-    this.proc = new AgentProcessHandle(child);
+    this.proc = new AgentProcessHandle(child, maxSecretLength(this.secrets));
     this.rpc = new JsonlRpc(child.stdout, child.stdin, CLAUDE_CONTROL_ENVELOPE, {
       onRecord: (record) => this.receive(record),
       onClose: () => {
@@ -400,18 +400,19 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
 
   read(turnKey: string, cursor = 0, limit = 8_000, screen = false): AgentOutputSlice | null {
     if (this.outputTurnKey !== turnKey) return null;
+    const safe = this.redact(this.output);
     const start = screen
       ? this.offset
-      : Math.min(Math.max(Math.floor(cursor), this.offset), this.offset + this.output.length);
+      : Math.min(Math.max(Math.floor(cursor), this.offset), this.offset + safe.length);
     const size = Math.max(1, Math.min(256_000, Math.floor(limit)));
-    const slice = this.output.slice(start - this.offset, screen ? undefined : start - this.offset + size);
+    const slice = safe.slice(start - this.offset, screen ? undefined : start - this.offset + size);
     return {
       screen,
-      text: this.redact(slice),
+      text: slice,
       cursor: start,
       nextCursor: start + slice.length,
       truncated: cursor < this.offset,
-      hasMore: start + slice.length < this.offset + this.output.length,
+      hasMore: start + slice.length < this.offset + safe.length,
       alive: this.alive,
       exitCode: this.proc.exitCode,
     };
@@ -504,14 +505,14 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
       if (input.policy && input.policy !== this.policy) await this.applyPolicy(input.policy);
     } catch (error) {
       // Pre-dispatch controls failed before the user message was ever written.
-      return { status: 'not_accepted', reason: describe(error) };
+      return { status: 'not_accepted', reason: this.redact(describe(error)) };
     }
 
     let content: Obj[];
     try {
       content = buildClaudeUserContent(input.prompt, input.attachments);
     } catch (error) {
-      return { status: 'not_accepted', reason: describe(error) };
+      return { status: 'not_accepted', reason: this.redact(describe(error)) };
     }
 
     let finish!: () => void;
@@ -562,7 +563,7 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
     } catch (error) {
       this.dropTurn(turn);
       const safe = error instanceof JsonlRpcWriteError;
-      return { status: safe ? 'not_accepted' : 'unknown_acceptance', reason: describe(error) };
+      return { status: safe ? 'not_accepted' : 'unknown_acceptance', reason: this.redact(describe(error)) };
     }
 
     const delivery = await new Promise<TurnDelivery>((resolve) => {
@@ -1361,7 +1362,7 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
             kind: 'question',
             method: 'claude/AskUserQuestion',
             toolInput: '',
-            questions: parsed.questions,
+            questions: redactAgentQuestions(parsed.questions, this.secrets),
             signal,
           });
           answers = 'answers' in response ? response.answers : null;
@@ -1498,10 +1499,13 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
 
   private append(chunk: string): void {
     this.output += chunk;
-    const overflow = this.output.length - OUTPUT_LIMIT;
-    if (overflow > 0) {
-      this.offset += overflow;
-      this.output = this.output.slice(overflow);
+    if (this.output.length > OUTPUT_LIMIT) {
+      if (this.secrets.length > 0) this.output = this.redact(this.output);
+      const overflow = this.output.length - OUTPUT_LIMIT;
+      if (overflow > 0) {
+        this.offset += overflow;
+        this.output = this.output.slice(overflow);
+      }
     }
   }
 }

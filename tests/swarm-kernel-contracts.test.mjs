@@ -13,10 +13,17 @@ import test from 'node:test';
 
 import { AcpSessionDriver } from '../dist-electron/agent-drivers/acp/acp-session-driver.js';
 import { ACP_LAUNCH_SPECS } from '../dist-electron/agent-drivers/acp/acp-dialects.js';
+import { AgentProcessHandle } from '../dist-electron/agent-drivers/agent-process.js';
 import { CLAUDE_AHA_MCP_HOOK_ID } from '../dist-electron/agent-drivers/claude/claude-protocol.js';
 import { ClaudeSessionDriver } from '../dist-electron/agent-drivers/claude/claude-session-driver.js';
 import { launchHeadlessWorkerDriver, nativeDriverEntries } from '../dist-electron/agent-drivers/driver-registry.js';
-import { ahaMcpSecrets, redactSecrets, redactTimelineEvent } from '../dist-electron/agent-drivers/secret-redaction.js';
+import {
+  ahaMcpSecrets,
+  maxSecretLength,
+  redactAgentQuestions,
+  redactSecrets,
+  redactTimelineEvent,
+} from '../dist-electron/agent-drivers/secret-redaction.js';
 import {
   buildAdversarialReviewTask,
   buildRunAdversarialReviewTask,
@@ -332,7 +339,7 @@ test('Kernel 1: CodexAppServerPilot supports requiredMcpTool=null without checki
   await pilot.close();
 });
 
-test('Kernel 1: ahaMcpSecrets supports AHA_SWARM_TOKEN and explicit extra secrets without leaking overlapping or empty values', () => {
+test('Kernel 1: ahaMcpSecrets supports AHA_SWARM_TOKEN and explicit extra secrets without leaking overlapping or empty values', async () => {
   assert.deepEqual(ahaMcpSecrets(undefined), []);
   assert.deepEqual(ahaMcpSecrets(undefined, ['explicit-1', '', 'explicit-1', 'explicit-2']), ['explicit-1', 'explicit-2']);
   assert.deepEqual(
@@ -349,9 +356,17 @@ test('Kernel 1: ahaMcpSecrets supports AHA_SWARM_TOKEN and explicit extra secret
     ['w-tok', 'h-tok', 'swarm-tok-abcdef', 'custom-secret-1234'],
   );
 
-  // Longest-first replacement prevents a shorter secret from partially rewriting a longer secret and leaking its suffix.
+  // Longest-first single-pass replacement prevents shorter secrets from partially rewriting longer
+  // secrets, avoids corrupting `<redacted>` when an explicit secret is a substring of it, handles
+  // regex metacharacters, and stays idempotent under repeated redaction.
   assert.equal(redactSecrets('a=tok_extended b=tok', ['tok', 'tok_extended']), 'a=<redacted> b=<redacted>');
   assert.equal(redactSecrets('untouched', ['']), 'untouched');
+  const overlapOnce = redactSecrets('Bearer long_swarm_token_xyz and short=red', ['long_swarm_token_xyz', 'red']);
+  assert.equal(overlapOnce, 'Bearer <redacted> and short=<redacted>');
+  assert.equal(redactSecrets(overlapOnce, ['long_swarm_token_xyz', 'red']), overlapOnce);
+  assert.equal(redactSecrets(redactSecrets('k=ed', ['ed']), ['ed']), 'k=<redacted>');
+  const metaSecret = 'tok$1+(a)[b]?.*\\end';
+  assert.equal(redactSecrets(`val=${metaSecret}!`, [metaSecret]), 'val=<redacted>!');
 
   const timelineEvent = {
     type: 'item',
@@ -363,14 +378,49 @@ test('Kernel 1: ahaMcpSecrets supports AHA_SWARM_TOKEN and explicit extra secret
       status: 'completed',
     },
   };
-  const redacted = redactTimelineEvent(
-    timelineEvent,
-    ahaMcpSecrets({ AHA_SWARM_TOKEN: 'swarm-tok-abcdef' }, ['custom-secret-1234']),
-  );
+  const combinedSecrets = ahaMcpSecrets({ AHA_SWARM_TOKEN: 'swarm-tok-abcdef' }, ['custom-secret-1234']);
+  const redacted = redactTimelineEvent(timelineEvent, combinedSecrets);
   const serialized = JSON.stringify(redacted);
   assert.equal(serialized.includes('swarm-tok-abcdef'), false);
   assert.equal(serialized.includes('custom-secret-1234'), false);
   assert.ok(serialized.includes('<redacted>'));
+
+  const redactedQuestions = redactAgentQuestions(
+    [
+      {
+        id: 'q1',
+        header: 'Header swarm-tok-abcdef',
+        prompt: 'Prompt custom-secret-1234',
+        allowOther: false,
+        options: [{ label: 'Opt swarm-tok-abcdef', description: 'Desc custom-secret-1234' }],
+      },
+    ],
+    combinedSecrets,
+  );
+  const serializedQuestions = JSON.stringify(redactedQuestions);
+  assert.equal(serializedQuestions.includes('swarm-tok-abcdef'), false);
+  assert.equal(serializedQuestions.includes('custom-secret-1234'), false);
+  assert.equal(redactedQuestions[0].options[0].label, 'Opt <redacted>');
+  assert.equal(redactedQuestions[0].options[0].description, 'Desc <redacted>');
+
+  // AgentProcessHandle sized with maxSecretLength must not leak the trailing suffix of a secret
+  // straddling the 4 KiB stderr tail cut.
+  const tok = 'aha_swarm_secret_token_9876543210abcdef';
+  const fakeChild = Object.assign(new EventEmitter(), {
+    stdin: new PassThrough(),
+    stdout: new PassThrough(),
+    stderr: new PassThrough(),
+    exitCode: null,
+    signalCode: null,
+    pid: null,
+    kill() {},
+  });
+  const handle = new AgentProcessHandle(fakeChild, maxSecretLength([tok]));
+  fakeChild.stderr.write(tok + 'z'.repeat(4096 - 10));
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  const stderrTail = handle.stderrTail((text) => redactSecrets(text, [tok]));
+  assert.equal(stderrTail.includes(tok.slice(-10)), false, 'boundary-straddling secret suffix must not leak');
+  assert.ok(stderrTail.length <= 4096);
 });
 
 test('Kernel 1: launchHeadlessWorkerDriver, nativeDriverEntries, and launchCodexPilot redact AHA_SWARM_TOKEN and explicit mcp.secrets end-to-end', async (t) => {
@@ -424,13 +474,23 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
   const msg = JSON.parse(line);
   if (msg.type === 'control_request') {
     const sub = msg.request && msg.request.subtype;
+    if (sub === 'set_model' && msg.request.model === 'bad-secret-model') {
+      process.stdout.write(JSON.stringify({ type: 'control_response', response: { subtype: 'error', request_id: msg.request_id, error: 'bad model ' + ${JSON.stringify(swarmToken)} + ' ' + ${JSON.stringify(customSecret)} } }) + '\\n');
+      return;
+    }
     const body = sub === 'initialize' ? { current_permission_mode: 'default', models: [] }
       : sub === 'set_permission_mode' ? { mode: msg.request.mode } : {};
     process.stdout.write(JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: body } }) + '\\n');
     return;
   }
   if (msg.type === 'user') {
+    const first = msg.message && Array.isArray(msg.message.content) && msg.message.content[0] && msg.message.content[0].text;
+    if (first === 'crash') {
+      process.stderr.write('claude crash ' + ${JSON.stringify(swarmToken)} + ' ' + ${JSON.stringify(customSecret)} + '\\n');
+      process.exit(1);
+    }
     process.stderr.write('claude stderr ' + ${JSON.stringify(swarmToken)} + ' ' + ${JSON.stringify(customSecret)} + '\\n');
+    process.stdout.write(JSON.stringify({ type: 'control_request', request_id: 'cl-q-1', request: { subtype: 'can_use_tool', tool_name: 'AskUserQuestion', tool_use_id: 'tu-q-1', input: { questions: [{ header: 'H ' + ${JSON.stringify(swarmToken)}, question: 'Q ' + ${JSON.stringify(customSecret)}, options: [{ label: 'L ' + ${JSON.stringify(swarmToken)}, description: 'D ' + ${JSON.stringify(customSecret)} }] }] } } }) + '\\n');
     process.stdout.write(JSON.stringify({ type: 'assistant', message: { id: 'cm-1', content: [{ type: 'text', text: 'claude out ' + ${JSON.stringify(swarmToken)} + ' ' + ${JSON.stringify(customSecret)} }] } }) + '\\n');
     process.stdout.write(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: 'claude done ' + ${JSON.stringify(swarmToken)} + ' ' + ${JSON.stringify(customSecret)} }) + '\\n');
   }
@@ -451,9 +511,17 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } }) + '\\n');
   } else if (msg.method === 'session/new') {
     fs.writeFileSync(${JSON.stringify(grokTrace)}, JSON.stringify({ mcpServers: msg.params && msg.params.mcpServers, hasHostSwarm: 'AHA_SWARM_TOKEN' in process.env }));
-    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'acp-sec-1' } }) + '\\n');
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'acp-sec-1', models: { currentModelId: 'm1', availableModels: [{ modelId: 'm1', name: 'm1' }, { modelId: 'bad-secret-model', name: 'bad' }] } } }) + '\\n');
+  } else if (msg.method === 'session/set_model' && msg.params && msg.params.modelId === 'bad-secret-model') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32001, message: 'bad acp model ' + ${JSON.stringify(swarmToken)} + ' ' + ${JSON.stringify(customSecret)} } }) + '\\n');
   } else if (msg.method === 'session/prompt') {
+    const first = msg.params && Array.isArray(msg.params.prompt) && msg.params.prompt[0] && msg.params.prompt[0].text;
+    if (first === 'crash') {
+      process.stderr.write('grok crash ' + ${JSON.stringify(swarmToken)} + ' ' + ${JSON.stringify(customSecret)} + '\\n');
+      process.exit(1);
+    }
     process.stderr.write('grok stderr ' + ${JSON.stringify(swarmToken)} + ' ' + ${JSON.stringify(customSecret)} + '\\n');
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: 'acp-q-1', method: 'elicitation/create', params: { mode: 'form', message: 'Ask ' + ${JSON.stringify(customSecret)}, requestedSchema: { type: 'object', properties: { ans: { type: 'string', title: 'T ' + ${JSON.stringify(swarmToken)}, enum: ['Opt ' + ${JSON.stringify(swarmToken)}] } }, required: ['ans'] } } }) + '\\n');
     process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'acp-sec-1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'grok out ' + ${JSON.stringify(swarmToken)} + ' ' + ${JSON.stringify(customSecret)} } } } }) + '\\n');
     process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } }) + '\\n');
   }
@@ -483,6 +551,8 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     }
     process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { turn: { id: 'turn-sec-1' } } }) + '\\n');
     process.stderr.write('codex stderr ' + ${JSON.stringify(swarmToken)} + ' ' + ${JSON.stringify(customSecret)} + '\\n');
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'thread/goal/updated', params: { threadId: 'codex-sec-1', goal: { objective: 'Goal ' + ${JSON.stringify(swarmToken)} + ' ' + ${JSON.stringify(customSecret)}, status: 'active' } } }) + '\\n');
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: 'cx-q-1', method: 'item/tool/requestUserInput', params: { threadId: 'codex-sec-1', turnId: 'turn-sec-1', questions: [{ id: 'q1', header: 'H', question: 'Q', options: [{ label: 'L ' + ${JSON.stringify(swarmToken)}, description: 'D ' + ${JSON.stringify(customSecret)} }] }] } }) + '\\n');
     process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'item/agentMessage/delta', params: { threadId: 'codex-sec-1', turnId: 'turn-sec-1', itemId: 'm1', delta: 'codex out ' + ${JSON.stringify(swarmToken)} + ' ' + ${JSON.stringify(customSecret)} } }) + '\\n');
     process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'turn/diff/updated', params: { threadId: 'codex-sec-1', turnId: 'turn-sec-1', diff: '+' + ${JSON.stringify(swarmToken)} + '\\n+' + ${JSON.stringify(customSecret)} } }) + '\\n');
     process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'turn/completed', params: { threadId: 'codex-sec-1', turn: { id: 'turn-sec-1', status: 'completed', items: [] } } }) + '\\n');
@@ -501,11 +571,28 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     assert.ok(text.includes('<redacted>'), `${label} should contain <redacted> placeholder`);
   };
 
-  // 1. Claude headless worker via launchHeadlessWorkerDriver
+  const readPaginated = (driver, turnKey, pageSize = 16) => {
+    let cursor = 0;
+    let joined = '';
+    for (let i = 0; i < 64; i += 1) {
+      const slice = driver.read(turnKey, cursor, pageSize, false);
+      assert.ok(slice, `paginated read(${turnKey}) returned null`);
+      assert.equal(slice.text.includes(swarmToken.slice(0, 12)), false, `paginated chunk leaked swarmToken prefix`);
+      assert.equal(slice.text.includes(customSecret.slice(0, 12)), false, `paginated chunk leaked customSecret prefix`);
+      joined += slice.text;
+      cursor = slice.nextCursor;
+      if (!slice.hasMore) break;
+    }
+    return joined;
+  };
+
+  // 1. Claude headless worker via launchHeadlessWorkerDriver (including paginated read, question, delivery error & crash stderr)
   {
     const timeline = [];
     let completion = null;
-    let exitSummary = null;
+    let capturedQuestion = null;
+    let resolveExit;
+    const exitPromise = new Promise((resolve) => { resolveExit = resolve; });
     const driver = launchHeadlessWorkerDriver(
       'claude',
       binDir,
@@ -513,8 +600,11 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
         onTurnStarted() {},
         onTurnCompleted(_k, result) { completion = result; },
         onTimeline(_k, ev) { timeline.push(ev); },
-        onRequest: async () => ({ decision: 'decline' }),
-        onExit(summary) { exitSummary = summary; },
+        onRequest: async (_k, req) => {
+          if (req.kind === 'question') capturedQuestion = req.questions;
+          return { decision: 'decline' };
+        },
+        onExit(summary) { resolveExit(summary); },
       },
       {
         policy: 'workspace-write',
@@ -530,12 +620,20 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     );
     drivers.push(driver);
     await driver.open({ cwd: binDir, model: null, policy: 'workspace-write' });
+
+    const badDelivery = await driver.startTurn({ turnKey: 'cl-bad', prompt: 'hi', model: 'bad-secret-model' });
+    assert.equal(badDelivery.status, 'not_accepted');
+    assertScrubbed('claude delivery.reason', badDelivery.reason);
+
     const delivery = await driver.startTurn({ turnKey: 'cl-sec-1', prompt: 'hi' });
     assert.equal(delivery.status, 'accepted');
     assert.equal(await driver.waitForIdle(5_000), true);
     assertScrubbed('claude finalText', completion?.finalText ?? '');
     assertScrubbed('claude timeline', timeline);
     assertScrubbed('claude read()', driver.read('cl-sec-1')?.text ?? '');
+    assertScrubbed('claude paginated read()', readPaginated(driver, 'cl-sec-1'));
+    assert.equal(readPaginated(driver, 'cl-sec-1'), driver.read('cl-sec-1')?.text ?? '');
+    assertScrubbed('claude question', capturedQuestion);
     assertScrubbed('claude redactText()', driver.redactText(`${swarmToken} ${customSecret}`));
 
     const trace = JSON.parse(readFileSync(claudeTrace, 'utf8'));
@@ -544,17 +642,21 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     assert.ok(cfgIdx >= 0);
     assert.equal(trace.argv[cfgIdx + 1].includes(customSecret), false, 'explicit mcp.secrets must not serialize into --mcp-config');
 
+    const crashDelivery = await driver.startTurn({ turnKey: 'cl-sec-crash', prompt: 'crash' });
+    assert.equal(crashDelivery.status, 'unknown_acceptance');
+    const exitSummary = await exitPromise;
+    assertScrubbed('claude crash stderr', exitSummary ?? '');
+    assert.ok(String(exitSummary).includes('claude crash'));
     await driver.close();
-    if (exitSummary) {
-      assert.equal(exitSummary.includes(swarmToken), false);
-      assert.equal(exitSummary.includes(customSecret), false);
-    }
   }
 
-  // 2. ACP (Grok) headless worker via launchHeadlessWorkerDriver
+  // 2. ACP (Grok) headless worker via launchHeadlessWorkerDriver (including paginated read, question, delivery error & crash stderr)
   {
     const timeline = [];
     let completion = null;
+    let capturedQuestion = null;
+    let resolveExit;
+    const exitPromise = new Promise((resolve) => { resolveExit = resolve; });
     const driver = launchHeadlessWorkerDriver(
       'grok',
       binDir,
@@ -562,8 +664,11 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
         onTurnStarted() {},
         onTurnCompleted(_k, result) { completion = result; },
         onTimeline(_k, ev) { timeline.push(ev); },
-        onRequest: async () => ({ decision: 'decline' }),
-        onExit() {},
+        onRequest: async (_k, req) => {
+          if (req.kind === 'question') capturedQuestion = req.questions;
+          return { decision: 'decline' };
+        },
+        onExit(summary) { resolveExit(summary); },
       },
       {
         policy: 'workspace-write',
@@ -578,24 +683,40 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     );
     drivers.push(driver);
     await driver.open({ cwd: binDir, model: null, policy: 'workspace-write' });
+
+    const badDelivery = await driver.startTurn({ turnKey: 'acp-bad', prompt: 'hi', model: 'bad-secret-model' });
+    assert.equal(badDelivery.status, 'not_accepted');
+    assertScrubbed('acp delivery.reason', badDelivery.reason);
+
     const delivery = await driver.startTurn({ turnKey: 'acp-sec-1', prompt: 'hi' });
     assert.equal(delivery.status, 'accepted');
     assert.equal(await driver.waitForIdle(5_000), true);
     assertScrubbed('acp finalText', completion?.finalText ?? '');
     assertScrubbed('acp timeline', timeline);
     assertScrubbed('acp read()', driver.read('acp-sec-1')?.text ?? '');
+    assertScrubbed('acp paginated read()', readPaginated(driver, 'acp-sec-1'));
+    assert.equal(readPaginated(driver, 'acp-sec-1'), driver.read('acp-sec-1')?.text ?? '');
+    assertScrubbed('acp question', capturedQuestion);
     assertScrubbed('acp redactText()', driver.redactText(`${swarmToken} ${customSecret}`));
 
     const trace = JSON.parse(readFileSync(grokTrace, 'utf8'));
     assert.equal(trace.hasHostSwarm, false, 'host AHA_SWARM_TOKEN must not leak into ACP child env');
     assert.equal(JSON.stringify(trace.mcpServers).includes(customSecret), false, 'explicit mcp.secrets must not serialize into ACP mcpServers');
+
+    const crashDelivery = await driver.startTurn({ turnKey: 'acp-sec-crash', prompt: 'crash' });
+    assert.equal(crashDelivery.status, 'unknown_acceptance');
+    const exitSummary = await exitPromise;
+    assertScrubbed('acp crash stderr', exitSummary ?? '');
+    assert.ok(String(exitSummary).includes('grok crash'));
     await driver.close();
   }
 
-  // 3. Codex pilot via launchCodexPilot (including stderr redaction on unexpected process crash)
+  // 3. Codex pilot via launchCodexPilot (including paginated read, question options, goal objective & crash stderr)
   {
     const timeline = [];
     let completion = null;
+    let capturedQuestion = null;
+    let capturedGoal = null;
     let resolveExit;
     const exitPromise = new Promise((resolve) => { resolveExit = resolve; });
     const pilot = launchCodexPilot({
@@ -611,7 +732,11 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
         onTurnStarted() {},
         onTurnCompleted(_k, result) { completion = result; },
         onTimeline(_k, ev) { timeline.push(ev); },
-        onRequest: async () => ({ decision: 'decline' }),
+        onGoalChanged(goal) { capturedGoal = goal; },
+        onRequest: async (_k, req) => {
+          if (req.kind === 'question') capturedQuestion = req.questions;
+          return { decision: 'decline' };
+        },
         onExit(summary) { resolveExit(summary); },
       },
     });
@@ -624,6 +749,10 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     assertScrubbed('codex diff', completion?.diff ?? '');
     assertScrubbed('codex timeline', timeline);
     assertScrubbed('codex read()', pilot.read('codex-sec-1')?.text ?? '');
+    assertScrubbed('codex paginated read()', readPaginated(pilot, 'codex-sec-1'));
+    assert.equal(readPaginated(pilot, 'codex-sec-1'), pilot.read('codex-sec-1')?.text ?? '');
+    assertScrubbed('codex question options', capturedQuestion);
+    assertScrubbed('codex goal objective', capturedGoal);
     assertScrubbed('codex redactText()', pilot.redactText(`${swarmToken} ${customSecret}`));
 
     const trace = JSON.parse(readFileSync(codexTrace, 'utf8'));
@@ -1156,13 +1285,19 @@ test('Kernel 3: PermissionApprovalManager drives Swarm members (status="working"
   assert.deepEqual(allowed, { allow: true });
   assert.equal(approvals.consecutiveAutoDenials(member.assigneeHandle), 0);
 
-  // Two consecutive unattended denials trigger onAutoDenyAlert without any v1 mailbox or OrchestrationStore.
+  const swarmTok = 'aha_swarm_secret_token_9876543210abcdef';
+  const customTok = 'aha_explicit_custom_secret_fedcba012345';
+  const driverRedact = (text) => redactSecrets(text, [swarmTok, customTok]);
+
+  // Two consecutive unattended denials trigger onAutoDenyAlert without any v1 mailbox or OrchestrationStore,
+  // and redact driver secrets from raw `command` before recording args/toolInput/alerts.
   const deny1 = await approvals.holdCodexRequest(member, {
     method: 'item/commandExecution/requestApproval',
     toolInput: 'rm -rf /tmp/x',
     command: 'rm -rf /tmp/x',
     cwd: worktree,
     signal: ac.signal,
+    redact: driverRedact,
   });
   assert.equal(deny1.allow, false);
   assert.ok(deny1.reason?.includes('Post @coordinator on the Swarm board'));
@@ -1170,32 +1305,44 @@ test('Kernel 3: PermissionApprovalManager drives Swarm members (status="working"
 
   const deny2 = await approvals.holdCodexRequest(member, {
     method: 'item/commandExecution/requestApproval',
-    toolInput: 'curl https://example.com',
-    command: 'curl https://example.com',
+    toolInput: 'curl https://example.com/<redacted>',
+    command: `curl https://example.com/${swarmTok}?k=${customTok}`,
     cwd: worktree,
     signal: ac.signal,
+    redact: driverRedact,
   });
   assert.equal(deny2.allow, false);
   assert.equal(alerts.length, 1);
   assert.equal(alerts[0].streak, 2);
   assert.equal(alerts[0].target.id, 'member-parser');
+  assert.equal(alerts[0].args.includes(swarmTok), false, 'auto-deny alert args must redact AHA_SWARM_TOKEN');
+  assert.equal(alerts[0].args.includes(customTok), false, 'auto-deny alert args must redact explicit secrets');
+  assert.ok(alerts[0].args.includes('<redacted>'));
+  assert.equal(alerts[0].approval.toolInput.includes(swarmTok), false);
+  assert.equal(alerts[0].approval.toolInput.includes(customTok), false);
 
-  // Switch off unattended -> manual hold, list, approve, and deny work standalone.
+  // Switch off unattended -> manual hold, list, approve, and deny work standalone (and redact held payload too).
   policySettings = { ...policySettings, unattended: false };
   const heldPromise = approvals.holdCodexRequest(member, {
     method: 'item/commandExecution/requestApproval',
-    toolInput: 'npm publish',
-    command: 'npm publish',
+    toolInput: `npm publish --opt ${swarmTok}`,
+    message: `details ${customTok}`,
+    command: `npm publish --opt ${swarmTok}`,
     cwd: worktree,
     signal: ac.signal,
+    redact: driverRedact,
   });
   const pendingList = approvals.listOpenApprovals({ runId: 'swarm-1' });
   assert.equal(pendingList.length, 1);
   assert.equal(pendingList[0].provider, 'claude');
+  assert.equal(pendingList[0].toolInput.includes(swarmTok), false);
+  assert.equal(pendingList[0].message.includes(customTok), false);
   approvals.approve({ id: pendingList[0].approvalId, from: 'user' });
   assert.deepEqual(await heldPromise, { allow: true });
   assert.equal(approvals.listOpenApprovals({ runId: 'swarm-1' }).length, 0);
   assert.ok(changed.some((a) => a.status === 'approved' && a.resolvedBy === 'user'));
+  assert.equal(JSON.stringify(changed).includes(swarmTok), false);
+  assert.equal(JSON.stringify(changed).includes(customTok), false);
 });
 
 test('Kernel 3: OrchestrationVerificationService cleans up worktree and resolves waitFor even if announceVerification throws', async (t) => {
