@@ -2334,7 +2334,7 @@ export function OrchestrationBoardPanel({
                             disabled={busyId === `rev:${member.dispatchId}`}
                             onClick={() => void handleTriggerWorkerReview(member)}
                           >
-                            <ShieldCheck size={11} /> {guidance.primary === 'review' ? `${guidance.primaryLabel} · 异构审查` : '异构审查'}
+                            <ShieldCheck size={11} /> {guidance.kind === 'review-first' ? `${guidance.primaryLabel} · 异构审查` : guidance.primary === 'review' ? guidance.primaryLabel : '异构审查'}
                           </button>
                         )}
                         {member.canIntegrate && guidance.needsSkipReason && (
@@ -2387,7 +2387,7 @@ export function OrchestrationBoardPanel({
                         )}
                       </div>
                     )}
-                    {guidance && (member.canTriggerReview || member.canIntegrate || guidance.kind === 'merged') && (
+                    {guidance && (member.canTriggerReview || member.canIntegrate || guidance.kind === 'merged' || guidance.kind === 'wait-review') && (
                       <p className={`obp-merge-hint tone-${guidance.tone}`}>{guidance.hint}</p>
                     )}
                     {blockNotes[member.dispatchId] && (

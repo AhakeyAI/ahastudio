@@ -120,14 +120,16 @@ function summarizeVerification(
   records: readonly OrchestrationVerificationRecord[],
   currentConfigHash: ((repoRootPath: string) => string | null) | undefined,
   expectedSnapshotOid: string | null,
-  staleBefore: string | null = null,
+  /** A `sync_base` replaced every snapshot recorded up to `at` with `snapshotOid` (red line 12). */
+  synced: { at: string; snapshotOid: string } | null = null,
 ): RunOverviewVerification {
   const latest = [...records].sort((a, b) => a.createdAt.localeCompare(b.createdAt)).at(-1);
   if (!latest) return { status: 'none', verificationId: null, snapshotOid: null, failed: [] };
   const settled = latest.status !== 'queued' && latest.status !== 'running';
   const stale = (settled && ((currentConfigHash && currentConfigHash(latest.repoRootPath) !== latest.configHash) ||
     (expectedSnapshotOid !== null && expectedSnapshotOid !== latest.snapshotOid))) ||
-    (staleBefore !== null && latest.createdAt < staleBefore);
+    // Queued or running checks of a replaced snapshot are stale too; equal timestamps count as before.
+    (synced !== null && latest.snapshotOid !== synced.snapshotOid && latest.createdAt <= synced.at);
   return {
     status: stale ? 'stale' : latest.status,
     verificationId: latest.id,
@@ -254,7 +256,7 @@ export function buildRunOverview(input: {
         verification: summarizeVerification(
           (input.verifications ?? []).filter((r) => r.scope === 'worker' && r.dispatchId !== null && ids.has(r.dispatchId)),
           // A sync_base moved the snapshot after these records ran (red line 12).
-          input.currentConfigHash, null, head?.baseSync?.status === 'synced' ? head.baseSync.at : null),
+          input.currentConfigHash, null, head?.baseSync?.status === 'synced' ? head.baseSync : null),
         blockers: {
           approvals: approvals.filter((a) => a.dispatchId && ids.has(a.dispatchId)).length,
           questions: questions.filter((q) => ids.has(q.dispatchId)).length + nativeQuestions.filter((q) => ids.has(q.dispatchId)).length,

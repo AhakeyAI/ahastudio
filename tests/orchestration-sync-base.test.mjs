@@ -47,9 +47,9 @@ function fingerprint(wt) {
   return { files, head: git(wt, 'rev-parse', 'HEAD'), status: git(wt, 'status', '--porcelain=v1', '--untracked-files=all') };
 }
 
-async function preview(wt, targetCommit, priorConflict) {
+async function preview(wt, targetCommit, pendingConflicts) {
   const snap = await captureWorkerSnapshotOid(wt);
-  return previewWorkerBaseSync({ worktreePath: wt, headCommit: snap.headCommit, snapshotOid: snap.snapshotOid, targetCommit, priorConflict });
+  return previewWorkerBaseSync({ worktreePath: wt, headCommit: snap.headCommit, snapshotOid: snap.snapshotOid, targetCommit, pendingConflicts });
 }
 
 test('clean sync moves HEAD to the target and keeps the Worker changes uncommitted on top', async (t) => {
@@ -105,12 +105,14 @@ test('a resolved conflict keeps the Worker version of those files and still merg
   const target = commitAll(repo, 'target conflicts');
   const first = await preview(wt, target);
   assert.equal(first.status, 'conflict');
-  const prior = { targetCommit: target, snapshotOid: first.snapshotOid, files: first.conflictFiles };
+  const prior = first.pendingConflicts;
+  assert.deepEqual(prior, [{ file: 'a.txt', targetCommit: target, snapshotOid: first.snapshotOid }]);
 
   // Untouched since the conflict: reported again, nothing applied.
   const untouched = await preview(wt, target, prior);
   assert.equal(untouched.status, 'conflict');
   assert.deepEqual(untouched.unresolvedFiles, ['a.txt']);
+  assert.deepEqual(untouched.pendingConflicts, prior, 'the handed-over file is remembered as it was');
 
   // The Worker ports the target change into its version; meanwhile the target moves elsewhere.
   writeFileSync(join(wt, 'a.txt'), 'one\ntwo (target + worker)\nthree\n');
@@ -162,4 +164,75 @@ test('sync works in a SHA-256 repository (64-hex object ids)', async (t) => {
   const applied = await applyWorkerBaseSync(wt, result);
   assert.match(applied.snapshotOid, /^[0-9a-f]{64}$/);
   assert.equal(git(wt, 'rev-parse', 'HEAD'), target);
+});
+
+test('a partial fix keeps every handed-over file: the second sync never drops the one already resolved', async (t) => {
+  const { repo, wt } = setup(t);
+  writeFileSync(join(wt, 'a.txt'), 'one\ntwo (worker)\nthree\n');
+  writeFileSync(join(wt, 'b.txt'), 'b (worker)\n');
+  writeFileSync(join(repo, 'a.txt'), 'one\ntwo (target)\nthree\n');
+  writeFileSync(join(repo, 'b.txt'), 'b (target)\n');
+  const target = commitAll(repo, 'target conflicts twice');
+  const first = await preview(wt, target);
+  assert.deepEqual(first.conflictFiles.sort(), ['a.txt', 'b.txt']);
+
+  // The Worker fixes a.txt only: b.txt is reported, a.txt stays remembered as resolved.
+  writeFileSync(join(wt, 'a.txt'), 'one\ntwo (target + worker)\nthree\n');
+  const partial = await preview(wt, target, first.pendingConflicts);
+  assert.equal(partial.status, 'conflict');
+  assert.deepEqual(partial.unresolvedFiles, ['b.txt']);
+  assert.deepEqual(partial.pendingConflicts.map((e) => e.file).sort(), ['a.txt', 'b.txt']);
+
+  writeFileSync(join(wt, 'b.txt'), 'b (target + worker)\n');
+  const done = await preview(wt, target, partial.pendingConflicts);
+  assert.equal(done.status, 'clean', done.reason);
+  assert.deepEqual(done.resolvedFiles.sort(), ['a.txt', 'b.txt']);
+  assert.deepEqual(done.pendingConflicts, []);
+  await applyWorkerBaseSync(wt, done);
+  assert.equal(readFileSync(join(wt, 'a.txt'), 'utf8'), 'one\ntwo (target + worker)\nthree\n');
+  assert.equal(readFileSync(join(wt, 'b.txt'), 'utf8'), 'b (target + worker)\n');
+});
+
+test('chained conflicts accumulate per file and target, so a later target never re-opens a resolved file', async (t) => {
+  const { repo, wt } = setup(t);
+  writeFileSync(join(wt, 'a.txt'), 'one\ntwo (worker)\nthree\n');
+  writeFileSync(join(wt, 'b.txt'), 'b (worker)\n');
+  writeFileSync(join(repo, 'a.txt'), 'one\ntwo (T1)\nthree\n');
+  const t1 = commitAll(repo, 'T1 touches a');
+  const first = await preview(wt, t1);
+  assert.deepEqual(first.conflictFiles, ['a.txt']);
+
+  // The Worker resolves a.txt against T1; meanwhile a sibling lands T2, which conflicts on b.txt.
+  writeFileSync(join(wt, 'a.txt'), 'one\ntwo (T1 + worker)\nthree\n');
+  writeFileSync(join(repo, 'b.txt'), 'b (T2)\n');
+  const t2 = commitAll(repo, 'T2 touches b');
+  const second = await preview(wt, t2, first.pendingConflicts);
+  assert.equal(second.status, 'conflict');
+  assert.deepEqual(second.conflictFiles, ['b.txt']);
+  assert.deepEqual(second.resolvedFiles, ['a.txt']);
+  const entries = Object.fromEntries(second.pendingConflicts.map((e) => [e.file, e.targetCommit]));
+  assert.deepEqual(entries, { 'a.txt': t1, 'b.txt': t2 }, 'each file keeps the target it was resolved against');
+
+  writeFileSync(join(wt, 'b.txt'), 'b (T2 + worker)\n');
+  const third = await preview(wt, t2, second.pendingConflicts);
+  assert.equal(third.status, 'clean', third.reason);
+  await applyWorkerBaseSync(wt, third);
+  assert.equal(git(wt, 'rev-parse', 'HEAD'), t2);
+  assert.equal(readFileSync(join(wt, 'a.txt'), 'utf8'), 'one\ntwo (T1 + worker)\nthree\n');
+  assert.equal(readFileSync(join(wt, 'b.txt'), 'utf8'), 'b (T2 + worker)\n');
+});
+
+test('a resolved file the target changes again is re-reported against the newer target', async (t) => {
+  const { repo, wt } = setup(t);
+  writeFileSync(join(wt, 'a.txt'), 'one\ntwo (worker)\nthree\n');
+  writeFileSync(join(repo, 'a.txt'), 'one\ntwo (T1)\nthree\n');
+  const t1 = commitAll(repo, 'T1');
+  const first = await preview(wt, t1);
+  writeFileSync(join(wt, 'a.txt'), 'one\ntwo (T1 + worker)\nthree\n');
+  writeFileSync(join(repo, 'a.txt'), 'one\ntwo (T2)\nthree\n');
+  const t2 = commitAll(repo, 'T2 rewrites the same line');
+  const second = await preview(wt, t2, first.pendingConflicts);
+  assert.equal(second.status, 'conflict');
+  assert.deepEqual(second.conflictFiles, ['a.txt']);
+  assert.deepEqual(second.pendingConflicts.map((e) => [e.file, e.targetCommit]), [['a.txt', t2]]);
 });

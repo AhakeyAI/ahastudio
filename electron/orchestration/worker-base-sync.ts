@@ -18,12 +18,19 @@ import {
  */
 export type WorkerBaseSyncStatus = 'clean' | 'up_to_date' | 'conflict' | 'unverifiable';
 
-/** The conflict an earlier sync reported and the original Worker was asked to resolve by hand. */
-export interface PriorBaseSyncConflict {
+/**
+ * A file an earlier sync handed to the original Worker: the target it must be rebased onto and the
+ * snapshot it conflicted in. Entries accumulate across attempts (partial fixes, a target that moved
+ * on with new conflicts) until one sync succeeds, so a resolved file is never merged against its old
+ * target again.
+ */
+export interface PendingBaseSyncConflict {
+  file: string;
   targetCommit: string;
   snapshotOid: string;
-  files: readonly string[];
 }
+
+export const MAX_PENDING_BASE_SYNC_CONFLICTS = 200;
 
 export interface WorkerBaseSyncPreview {
   status: WorkerBaseSyncStatus;
@@ -40,6 +47,8 @@ export interface WorkerBaseSyncPreview {
   resolvedFiles: string[];
   /** Repository-relative POSIX paths the sync rewrites in the worktree. */
   changedFiles: string[];
+  /** What a sync that did not apply must remember for the next attempt; empty after a clean result. */
+  pendingConflicts: PendingBaseSyncConflict[];
   reason?: string;
 }
 
@@ -79,17 +88,17 @@ async function commitExists(cwd: string, oid: string): Promise<boolean> {
  * Worker resolved against, so the Worker's resolution of those files wins over that target while
  * every other path, and any later target change to those files, still merges three-way.
  */
-async function buildResolvedMergeBase(cwd: string, mergeBase: string, prior: PriorBaseSyncConflict): Promise<string> {
+async function buildResolvedMergeBase(cwd: string, mergeBase: string, entries: readonly PendingBaseSyncConflict[]): Promise<string> {
   const tempDir = mkdtempSync(join(tmpdir(), 'aha-sync-base-'));
   const env = { ...SYNTHETIC_COMMIT_ENV, GIT_INDEX_FILE: join(tempDir, 'index') };
   try {
     await git(cwd, ['read-tree', mergeBase], { env });
-    for (const file of prior.files) {
-      const entry = (await git(cwd, ['ls-tree', '-z', prior.targetCommit, '--', file], { readOnly: true })).split('\0')[0] ?? '';
+    for (const { file, targetCommit } of entries) {
+      const entry = (await git(cwd, ['ls-tree', '-z', targetCommit, '--', file], { readOnly: true })).split('\0')[0] ?? '';
       const match = /^(\d{6}) blob ([0-9a-f]{40,64})\t/.exec(entry);
       if (match) await git(cwd, ['update-index', '--add', '--cacheinfo', `${match[1]},${match[2]},${file}`], { env });
       else if (!entry) await git(cwd, ['update-index', '--force-remove', '--', file], { env });
-      else throw new Error(`${file} is not a regular file in ${prior.targetCommit.slice(0, 10)}`);
+      else throw new Error(`${file} is not a regular file in ${targetCommit.slice(0, 10)}`);
     }
     const tree = (await git(cwd, ['write-tree'], { env })).trim();
     return (await git(cwd, ['commit-tree', tree, '-p', mergeBase, '-m', 'AhaStation sync_base resolved merge base'], { env })).trim();
@@ -104,7 +113,7 @@ export async function previewWorkerBaseSync(opts: {
   headCommit: string;
   snapshotOid: string;
   targetCommit: string;
-  priorConflict?: PriorBaseSyncConflict | null;
+  pendingConflicts?: readonly PendingBaseSyncConflict[] | null;
 }): Promise<WorkerBaseSyncPreview> {
   const { worktreePath: cwd, headCommit, snapshotOid, targetCommit } = opts;
   for (const oid of [headCommit, snapshotOid, targetCommit]) {
@@ -112,7 +121,7 @@ export async function previewWorkerBaseSync(opts: {
   }
   const base: WorkerBaseSyncPreview = {
     status: 'up_to_date', headCommit, snapshotOid, targetCommit, mergeBase: null, mergedTreeOid: null,
-    conflictFiles: [], ignoredCollisionFiles: [], unresolvedFiles: [], resolvedFiles: [], changedFiles: [],
+    conflictFiles: [], ignoredCollisionFiles: [], unresolvedFiles: [], resolvedFiles: [], changedFiles: [], pendingConflicts: [],
   };
   if (headCommit === targetCommit || await isGitCommitAncestor(cwd, targetCommit, headCommit)) return base;
   const mergeBaseRes = await runGitCommand(['merge-base', targetCommit, snapshotOid], { cwd, readOnly: true, timeoutMs: 15_000 });
@@ -121,35 +130,47 @@ export async function previewWorkerBaseSync(opts: {
     return { ...base, status: 'unverifiable', reason: 'The Worker snapshot and the target base share no common Git ancestor.' };
   }
 
+  // Entries whose target was rewritten (no longer an ancestor of this target) merge normally again.
+  const pending: PendingBaseSyncConflict[] = [];
+  for (const entry of opts.pendingConflicts ?? []) {
+    if (!FULL_GIT_OID.test(entry.targetCommit) || !FULL_GIT_OID.test(entry.snapshotOid)) continue;
+    if (pending.some((e) => e.file === entry.file)) continue;
+    if (entry.targetCommit === targetCommit || await isGitCommitAncestor(cwd, entry.targetCommit, targetCommit)) pending.push({ ...entry });
+  }
+  const unresolvedFiles: string[] = [];
+  for (const entry of pending) {
+    // A conflict snapshot that is gone (garbage-collected) cannot prove the file is untouched.
+    if (await commitExists(cwd, entry.snapshotOid) &&
+        await blobAt(cwd, entry.snapshotOid, entry.file) === await blobAt(cwd, snapshotOid, entry.file)) unresolvedFiles.push(entry.file);
+  }
+  if (unresolvedFiles.length > 0) {
+    return {
+      ...base, status: 'conflict', mergeBase, conflictFiles: unresolvedFiles, unresolvedFiles, pendingConflicts: pending,
+      reason: 'The Worker has not changed these conflicting files since they were reported.',
+    };
+  }
   let mergeBaseOverride: string | undefined;
-  let resolvedFiles: string[] = [];
-  const prior = opts.priorConflict;
-  if (prior && prior.files.length > 0 && FULL_GIT_OID.test(prior.targetCommit) && FULL_GIT_OID.test(prior.snapshotOid) &&
-      await commitExists(cwd, prior.snapshotOid) &&
-      (prior.targetCommit === targetCommit || await isGitCommitAncestor(cwd, prior.targetCommit, targetCommit))) {
-    const unresolvedFiles: string[] = [];
-    for (const file of prior.files) {
-      if (await blobAt(cwd, prior.snapshotOid, file) === await blobAt(cwd, snapshotOid, file)) unresolvedFiles.push(file);
-    }
-    if (unresolvedFiles.length > 0) {
-      return {
-        ...base, status: 'conflict', mergeBase, conflictFiles: unresolvedFiles, unresolvedFiles,
-        reason: 'The Worker has not changed these conflicting files since the last sync attempt.',
-      };
-    }
+  if (pending.length > 0) {
     try {
-      mergeBaseOverride = await buildResolvedMergeBase(cwd, mergeBase, prior);
-      resolvedFiles = [...prior.files];
+      mergeBaseOverride = await buildResolvedMergeBase(cwd, mergeBase, pending);
     } catch (error) {
-      return { ...base, status: 'unverifiable', mergeBase, reason: error instanceof Error ? error.message : String(error) };
+      return { ...base, status: 'unverifiable', mergeBase, pendingConflicts: pending, reason: error instanceof Error ? error.message : String(error) };
     }
   }
+  const resolvedFiles = pending.map((e) => e.file);
 
   const merged = await detectMergeTreeConflicts(cwd, targetCommit, snapshotOid, mergeBaseOverride);
   if (merged.status !== 'clean' || !merged.treeOid) {
+    const status = merged.status === 'clean' ? 'unverifiable' : merged.status;
+    // A file that conflicts again (its target moved on) is re-reported against this target.
+    const reported = status === 'conflict' ? merged.conflictFiles : [];
     return {
-      ...base, status: merged.status === 'clean' ? 'unverifiable' : merged.status, mergeBase,
-      conflictFiles: merged.conflictFiles, resolvedFiles,
+      ...base, status, mergeBase, conflictFiles: merged.conflictFiles,
+      resolvedFiles: resolvedFiles.filter((f) => !reported.includes(f)),
+      pendingConflicts: [
+        ...pending.filter((e) => !reported.includes(e.file)),
+        ...reported.map((file) => ({ file, targetCommit, snapshotOid })),
+      ].slice(0, MAX_PENDING_BASE_SYNC_CONFLICTS),
       ...(merged.reason ? { reason: merged.reason } : {}),
     };
   }
@@ -157,7 +178,7 @@ export async function previewWorkerBaseSync(opts: {
   const ignoredCollisionFiles = await detectIgnoredFileCollisions(cwd, snapshotOid, snapshotOid, merged.treeOid);
   if (ignoredCollisionFiles.length > 0) {
     return {
-      ...base, status: 'conflict', mergeBase, conflictFiles: [], ignoredCollisionFiles, resolvedFiles,
+      ...base, status: 'conflict', mergeBase, conflictFiles: [], ignoredCollisionFiles, resolvedFiles, pendingConflicts: pending,
       reason: 'Incoming files would overwrite ignored local files in the Worker worktree.',
     };
   }

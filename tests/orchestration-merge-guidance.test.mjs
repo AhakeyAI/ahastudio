@@ -147,9 +147,9 @@ test('host verification from before a sync_base shows as stale on the delivery t
     reviewStatus: 'none', reviewRound: 1, integrationStatus: 'none', createdAt: at(0), updatedAt: at(5),
     baseSync: { status: 'synced', at: at(5), targetRef: 'aha/run/run_1', targetCommit: 'a'.repeat(40), previousBaseCommit: null, snapshotOid: 'b'.repeat(40), previousSnapshotOid: 'c'.repeat(40), conflictFiles: [], hostId: 'local', actor: 'coordinator' },
   };
-  const record = (createdAt) => ({
-    id: `ver_${createdAt}`, runId: 'run_1', dispatchId: 'ctx_1', scope: 'worker', snapshotOid: 'c'.repeat(40), configHash: 'h', policy: 'required',
-    status: 'passed', results: [], trigger: 'auto', repoRootPath: '/repo', worktreeName: null, createdAt, startedAt: createdAt, endedAt: createdAt, announcedAt: null, hostId: 'local', actor: 'orchestrator',
+  const record = (createdAt, snapshotOid = 'c'.repeat(40), status = 'passed') => ({
+    id: `ver_${createdAt}_${status}`, runId: 'run_1', dispatchId: 'ctx_1', scope: 'worker', snapshotOid, configHash: 'h', policy: 'required',
+    status, results: [], trigger: 'auto', repoRootPath: '/repo', worktreeName: null, createdAt, startedAt: createdAt, endedAt: createdAt, announcedAt: null, hostId: 'local', actor: 'orchestrator',
   });
   const build = (records, d = dispatch) => buildRunOverview({
     runId: 'run_1',
@@ -164,4 +164,7 @@ test('host verification from before a sync_base shows as stale on the delivery t
   assert.equal(build([record(at(3))]).threads[0].verification.status, 'stale');
   assert.equal(build([record(at(7))]).threads[0].verification.status, 'passed', 'a verification after the sync counts');
   assert.equal(build([record(at(3))], { ...dispatch, baseSync: undefined }).threads[0].verification.status, 'passed');
+  assert.equal(build([record(at(5))]).threads[0].verification.status, 'stale', 'same timestamp as the sync still counts as before it');
+  assert.equal(build([record(at(5), 'b'.repeat(40))]).threads[0].verification.status, 'passed', 'a check of the synced snapshot counts');
+  assert.equal(build([record(at(4), 'c'.repeat(40), 'queued')]).threads[0].verification.status, 'stale', 'a queued check of a replaced snapshot is stale');
 });

@@ -559,7 +559,14 @@ export interface OrchestrationBaseSyncRecord {
   /** After `synced`: the new worktree snapshot. After `conflict`: the snapshot that conflicted. */
   snapshotOid: string;
   previousSnapshotOid: string | null;
+  /** Files this attempt reported (conflicting, or untouched since they were handed over). */
   conflictFiles: string[];
+  /**
+   * After `conflict`: every file handed to the Worker since the last successful sync, each with the
+   * target it must be rebased onto and the snapshot it conflicted in. The next sync takes the
+   * Worker's version of each against its own target.
+   */
+  pendingConflicts?: Array<{ file: string; targetCommit: string; snapshotOid: string }>;
   hostId: 'local';
   actor: 'coordinator' | 'person';
 }

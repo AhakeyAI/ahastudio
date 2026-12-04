@@ -189,6 +189,33 @@ function pushTextToken(tokens: InlineBoardToken[], chunk: string) {
 }
 
 /**
+ * Risk tier from this dispatch's own latest report. Null (handled as L1/L2) when it has not
+ * reported, or a sync_base moved its snapshot after the report: a tier never carries over from
+ * another wave or an older snapshot.
+ */
+function reportedReviewTier(
+  dispatch: OrchestrationDispatchRecord,
+  messages: readonly OrchestrationMessageRecord[],
+): 'L0' | 'L1' | 'L2' | null {
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const msg = messages[i]!;
+    if (msg.type !== 'worker_done' || msg.lifecycleRejectedReason) continue;
+    let own = msg.fromHandle === `dispatch:${dispatch.id}`;
+    if (!own && msg.payload) {
+      try {
+        own = (JSON.parse(msg.payload) as { dispatchId?: unknown }).dispatchId === dispatch.id;
+      } catch {
+        own = false;
+      }
+    }
+    if (!own) continue;
+    if (dispatch.baseSync?.status === 'synced' && dispatch.baseSync.at >= msg.createdAt) return null;
+    return msg.artifacts?.reviewTier ?? null;
+  }
+  return null;
+}
+
+/**
  * Safely tokenizes board message text into inline spans (`bold`, `code`, `@mention`, `#seq`, `text`)
  * without HTML parsing. Ignores email addresses (e.g. `a@b.com`), hex colors (`#ffffff`), and headings (`## 1`).
  */
@@ -662,10 +689,8 @@ export function buildBoardViewModel(
   });
 
   const latestPostByRole = new Map<string, BoardPostView>();
-  const latestTierByRole = new Map<string, 'L0' | 'L1' | 'L2'>();
   for (const post of posts) {
     latestPostByRole.set(post.fromRole.toLowerCase(), post);
-    if (post.artifacts?.reviewTier) latestTierByRole.set(post.fromRole.toLowerCase(), post.artifacts.reviewTier);
   }
 
   const coordLatestPost = latestPostByRole.get('coordinator') ?? null;
@@ -852,7 +877,7 @@ export function buildBoardViewModel(
         canIntegrate,
         canForceIntegrate,
         reviewRound: dispatch.reviewRound ?? 0,
-        reviewTier: latestTierByRole.get(role.toLowerCase()) ?? null,
+        reviewTier: reportedReviewTier(dispatch, rawMessages),
         integratedTargetBranch: dispatch.integratedTargetBranch ?? null,
         repoRootPath: dispatch.repoRootPath ?? null,
         baseSynced: dispatch.baseSync?.status === 'synced',

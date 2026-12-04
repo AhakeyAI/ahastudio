@@ -2026,7 +2026,8 @@ test('sync_base onto the target branch moves the snapshot, voids the old review 
   const mainHead = commitIn(repo, 'upstream change');
   const { captureWorkerSnapshotOid } = await import('../dist-electron/orchestration/worker-git-integration.js');
   const oldSnapshot = (await captureWorkerSnapshotOid(wt)).snapshotOid;
-  app.store.updateDispatchReviewState(worker.id, { reviewStatus: 'passed', reviewRound: 1, reviewSnapshotOid: oldSnapshot, reviewBaseCommit: worker.baseCommit });
+  // Passed in the last regular round: the sync must not exhaust the review limit.
+  app.store.updateDispatchReviewState(worker.id, { reviewStatus: 'passed', reviewRound: 2, reviewSnapshotOid: oldSnapshot, reviewBaseCommit: worker.baseCommit });
 
   const payload = { role: 'builder', action: 'sync_base', requestId: 'sync-base-request-0001' };
   const synced = await app.call(SESSION_A, 'role-manage', payload);
@@ -2047,7 +2048,7 @@ test('sync_base onto the target branch moves the snapshot, voids the old review 
   assert.equal(after.baseCommit, mainHead);
   assert.equal(after.reviewStatus, 'none');
   assert.equal(after.reviewSnapshotOid, null);
-  assert.equal(after.reviewRound, 1, 'the started review stays binding');
+  assert.equal(after.reviewRound, 1, 'the voided pass gives its round back but the started review stays binding');
   assert.equal(after.baseSync.status, 'synced');
   const facts = () => app.store.listObservationFacts({ runId: worker.runId }).filter((f) => f.kind === 'base_sync');
   assert.equal(facts().length, 1);
@@ -2061,6 +2062,37 @@ test('sync_base onto the target branch moves the snapshot, voids the old review 
   const blocked = await app.call(SESSION_A, 'worker-integrate', { worker: 'builder', mode: 'squash' });
   assert.equal(blocked.ok, false, 'the old pass no longer counts');
   assert.equal(blocked.data?.code, 'review_binding');
+
+  app.scenario = 'normal';
+  const review = await app.call(SESSION_A, 'delegate-task', { reviewOf: 'builder', agent: 'claude', task: 'Review the synced snapshot' });
+  assert.equal(review.ok, true, review.error);
+  assert.equal(app.store.getDispatchContext(worker.id).reviewRound, 2, 'the re-review fits inside the regular limit');
+  assert.notEqual(app.store.getDispatchContext(worker.id).reviewStatus, 'escalated');
+});
+
+test('sync_base waits for the Run integration lock and the review start lock of its Worker', async (t) => {
+  const app = await serviceSetup(t);
+  const repo = plainRepo(app.dir);
+  app.sessions.set(SESSION_A, { cwd: repo, provider: 'claude', active: true, idle: true, network: false, policy: 'full-auto' });
+  app.scenario = 'report';
+  const worker = await settledWorker(app, 'builder');
+  writeFileSync(join(repo, 'upstream.md'), 'landed\n');
+  commitIn(repo, 'upstream');
+  for (const hold of [
+    (fn) => app.service.integration.withRunIntegrationLock(worker.runId, fn),
+    (fn) => app.service.review.withReviewStartLock(worker.id, fn),
+  ]) {
+    let release;
+    const held = hold(() => new Promise((resolve) => { release = resolve; }));
+    let settled = false;
+    const sync = app.call(SESSION_A, 'role-manage', { role: 'builder', action: 'sync_base' }).then((reply) => { settled = true; return reply; });
+    await delay(400);
+    assert.equal(settled, false, 'sync_base must not run while an integration or review start holds the lock');
+    release();
+    await held;
+    const reply = await sync;
+    assert.equal(reply.ok, true, reply.error);
+  }
 });
 
 test('sync_base aligns with aha/run/<runId>; a conflict leaves the worktree untouched, reworks the original Worker, and the next sync keeps its resolution', async (t) => {
@@ -2075,6 +2107,7 @@ test('sync_base aligns with aha/run/<runId>; a conflict leaves the worktree unto
   writeFileSync(join(alpha.worktreePath, 'shared.md'), 'title\nbody by alpha\n');
   writeFileSync(join(beta.worktreePath, 'shared.md'), 'title\nbody by beta\n');
   writeFileSync(join(beta.worktreePath, 'beta-only.md'), 'beta notes\n');
+  app.store.updateDispatchReviewState(beta.id, { reviewStatus: 'passed', reviewRound: 2, reviewSnapshotOid: 'f'.repeat(40) });
 
   const merged = await app.call(SESSION_A, 'worker-integrate', { worker: 'alpha', releaseAfter: false });
   assert.equal(merged.ok, true, merged.error);
@@ -2096,6 +2129,9 @@ test('sync_base aligns with aha/run/<runId>; a conflict leaves the worktree unto
   const rework = conflict.result.dispatch;
   assert.equal(rework.followUpOfDispatchId, beta.id);
   assert.equal(app.store.getDispatchContext(beta.id).integrationStatus, 'conflict');
+  assert.equal(conflict.result.reviewInvalidated, true, 'a conflicting snapshot can never merge, so its pass is void');
+  assert.deepEqual([app.store.getDispatchContext(beta.id).reviewStatus, app.store.getDispatchContext(beta.id).reviewRound], ['none', 1]);
+  assert.equal(rework.reviewRound, 1, 'the rework inherits the returned round');
   const reworkLaunch = app.launches.find((l) => l.workerId === rework.assigneeHandle);
   const prompt = JSON.stringify(reworkLaunch.io.seen.filter((m) => m.method === 'session/prompt').at(-1));
   assert.ok(prompt.includes('shared.md'));

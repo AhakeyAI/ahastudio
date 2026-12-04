@@ -173,7 +173,7 @@ ${STRATEGY_ONLY}
 ## Base Drift and Merge Conflicts
 - When to sync: \`integrate_worker\` reported a conflict, the wake-up shows a Worker in merge conflict, or a sibling just landed in \`aha/run/<runId>\` and touched the same files. Do not sync a Worker that is still running or under review; wait for its report or verdict.
 - \`manage_worker(action="sync_base")\` merges the live Run branch (or, before it exists, the Run's target branch) into the Worker's own worktree after an in-memory pre-check. A clean result keeps the Worker's uncommitted changes on top of the new base.
-- The snapshot moves, so the old review pass and host verification stop counting. Inspect the diff again; a review started this wave stays binding, otherwise follow the current policy. Verification re-runs on the new snapshot.
+- The snapshot moves, so the old review pass and host verification stop counting. Inspect the diff again; a review started this wave stays binding (a voided pass returns its round, so syncing never uses up the review limit), otherwise follow the current policy. Verification re-runs on the new snapshot.
 - On a conflict the worktree is untouched and you get the conflicting files. Pass \`rework=true\` to send the files and the target base to the original Worker as one instruction, or add a \`reason\` note with the intent of the sibling change.
 - After the Worker reports, run \`sync_base\` again: the host keeps the Worker's version of the files it was asked to resolve and merges everything else; files it left untouched are reported again instead of being taken.
 - Two failed resolution rounds on the same files mean the split was wrong: hand the files to one Worker (\`handoff-briefing.md\`) instead of syncing a third time.

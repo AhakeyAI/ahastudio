@@ -73,7 +73,7 @@ import {
   resolveMainRepoRoot,
   resolveTargetSymbolicRef,
 } from './worker-git-integration.js';
-import { applyWorkerBaseSync, previewWorkerBaseSync, type PriorBaseSyncConflict } from './worker-base-sync.js';
+import { applyWorkerBaseSync, previewWorkerBaseSync, type PendingBaseSyncConflict } from './worker-base-sync.js';
 import {
   assertWorkerWorktreeClean,
   deleteOwnedWorkerBranch,
@@ -2464,137 +2464,144 @@ export class OrchestrationWorkerLifecycleService {
    * The snapshot moves, so the old review pass and host verification no longer count (red line 12).
    */
   async syncWorkerBase(source: OrchestrationDispatchRecord, input: WorkerBaseSyncInput): Promise<WorkerBaseSyncResult> {
-    return this.mutateWorkerResources(source, async () => {
-      const reject = (message: string, code: string, data?: Record<string, unknown>): never => {
-        throw new OrchestrationError('operation_rejected', message, { code, ...data });
-      };
-      const dispatch = this.host.store.getDispatchContext(source.id) ?? source;
-      if (this.host.store.isReadOnly()) reject('Orchestration state is read-only; sync_base is disabled.', 'state_read_only');
-      if (dispatch.reviewOfDispatchId || dispatch.reviewOfRunId) reject('Adversarial reviewers are one-shot and have no base to sync.', 'reviewer_not_syncable');
-      if (dispatch.releasedAt) reject(`Worker dispatch ${dispatch.id} has been released.`, 'worker_released');
-      const cwd = dispatch.worktreePath ?? '';
-      if (!dispatch.ownsWorktree || !cwd) reject('sync_base needs a Worker that owns an isolated worktree.', 'no_isolated_worktree');
-      if (!existsSync(cwd)) reject(`The Worker's worktree ${cwd} no longer exists.`, 'worktree_missing');
-      this.assertReconciledForContinuation(dispatch, 'sync its base');
-      if (dispatch.integrationStatus === 'merged') reject('This Worker is already integrated; its next wave starts from the latest base.', 'already_integrated');
-      if ((dispatch.reviewStatus ?? 'none') === 'pending') {
-        reject('A review of the current snapshot is still running. Wait for its verdict before syncing the base.', 'review_pending');
-      }
-      const workerId = dispatch.assigneeHandle;
-      const live = this.codexWorkers.get(workerId);
-      if (ACTIVE_DISPATCH_STATUSES.has(dispatch.status) || live?.busy || this.codexSubmitting.has(dispatch.id)) {
-        reject('The Worker is still running a turn. Sync its base once it is idle.', 'worker_active');
-      }
-      if (!live?.alive) {
-        const pid = this.lastWorkerPid.get(workerId);
-        if (pid !== undefined && isProcessTreeAlive(pid)) {
-          reject(`Processes started by the Worker (pid ${pid}) are still running in ${cwd}. The worktree was left as it is.`, 'writer_still_running', { pid });
-        }
-      }
-      this.host.store.assertNoConflictingResumeClaim(workerId, cwd, { allowOwnActive: Boolean(live?.alive) });
-      const run = this.host.store.requireRun(dispatch.runId);
-      if (run.integrationIntent) reject('A Git delivery of this Run is still being reconciled. Retry once it is settled.', 'integration_intent_pending');
-      const repoRoot = await resolveMainRepoRoot(cwd, dispatch.repoRootPath);
-      if (!repoRoot) return reject(`Cannot find the main repository of ${cwd}.`, 'repository_missing');
-      const target = await this.resolveSyncTarget(run, repoRoot);
+    // Same lock order as workerIntegrate / runFinalizeIntegration (Run lock) and review starts (Run
+    // lock, then review start lock), so the worktree and the Run branch never move under either.
+    return this.host.integration.withRunIntegrationLock(source.runId, () =>
+      this.host.review.withReviewStartLock(source.id, () =>
+        this.mutateWorkerResources(source, () => this.syncWorkerBaseLocked(source, input))));
+  }
 
-      const first = await captureWorkerSnapshotOid(cwd);
-      const headCommit = first.headCommit ?? '';
-      const snapshotOid = first.snapshotOid ?? '';
-      if (!snapshotOid || !headCommit) reject(`${cwd} is not a Git worktree.`, 'not_a_worktree');
-      if (this.host.handoffQuiescenceMs > 0) {
-        await new Promise((resolve) => setTimeout(resolve, this.host.handoffQuiescenceMs));
-        const second = await captureWorkerSnapshotOid(cwd);
-        if (second.snapshotOid !== snapshotOid) {
-          reject(`Files in ${cwd} are still changing. The worktree was left as it is; retry once it is quiet.`, 'worktree_still_changing');
-        }
+  private async syncWorkerBaseLocked(source: OrchestrationDispatchRecord, input: WorkerBaseSyncInput): Promise<WorkerBaseSyncResult> {
+    const reject = (message: string, code: string, data?: Record<string, unknown>): never => {
+      throw new OrchestrationError('operation_rejected', message, { code, ...data });
+    };
+    const dispatch = this.host.store.getDispatchContext(source.id) ?? source;
+    if (this.host.store.isReadOnly()) reject('Orchestration state is read-only; sync_base is disabled.', 'state_read_only');
+    if (dispatch.reviewOfDispatchId || dispatch.reviewOfRunId) reject('Adversarial reviewers are one-shot and have no base to sync.', 'reviewer_not_syncable');
+    if (dispatch.releasedAt) reject(`Worker dispatch ${dispatch.id} has been released.`, 'worker_released');
+    const cwd = dispatch.worktreePath ?? '';
+    if (!dispatch.ownsWorktree || !cwd) reject('sync_base needs a Worker that owns an isolated worktree.', 'no_isolated_worktree');
+    if (!existsSync(cwd)) reject(`The Worker's worktree ${cwd} no longer exists.`, 'worktree_missing');
+    this.assertReconciledForContinuation(dispatch, 'sync its base');
+    if (dispatch.integrationStatus === 'merged') reject('This Worker is already integrated; its next wave starts from the latest base.', 'already_integrated');
+    if ((dispatch.reviewStatus ?? 'none') === 'pending') {
+      reject('A review of the current snapshot is still running. Wait for its verdict before syncing the base.', 'review_pending');
+    }
+    const workerId = dispatch.assigneeHandle;
+    const live = this.codexWorkers.get(workerId);
+    if (ACTIVE_DISPATCH_STATUSES.has(dispatch.status) || live?.busy || this.codexSubmitting.has(dispatch.id)) {
+      reject('The Worker is still running a turn. Sync its base once it is idle.', 'worker_active');
+    }
+    if (!live?.alive) {
+      const pid = this.lastWorkerPid.get(workerId);
+      if (pid !== undefined && isProcessTreeAlive(pid)) {
+        reject(`Processes started by the Worker (pid ${pid}) are still running in ${cwd}. The worktree was left as it is.`, 'writer_still_running', { pid });
       }
-      const preview = await previewWorkerBaseSync({
-        worktreePath: cwd, headCommit, snapshotOid, targetCommit: target.commit,
-        priorConflict: this.priorBaseSyncConflict(dispatch),
-      });
-      const role = this.host.delegation.resolveRoleNameForDispatch(dispatch) || dispatch.id;
-      const actor = input.from === 'user' ? 'person' as const : 'coordinator' as const;
-      const previousBaseCommit = dispatch.baseCommit ?? null;
-      const common = {
-        dispatchId: dispatch.id, targetRef: target.ref, targetCommit: target.commit,
-        previousBaseCommit, previousSnapshotOid: snapshotOid,
-        conflictFiles: preview.conflictFiles, ignoredCollisionFiles: preview.ignoredCollisionFiles,
-        resolvedFiles: preview.resolvedFiles, ...(preview.reason ? { reason: preview.reason } : {}),
-      };
-      if (preview.status === 'up_to_date') {
-        return {
-          ...common, status: 'up_to_date', snapshotOid, changedFiles: [],
-          reviewInvalidated: false, verificationInvalidated: false,
-          recommendedNextStep: `Already on ${target.ref}; continue with review or integrate_worker(role="@${role}").`,
-        };
-      }
-      const fact = (status: string, extra: Record<string, string | number | boolean | null>) => this.host.store.appendObservationFact({
-        runId: dispatch.runId, dispatchId: dispatch.id, workerId, kind: 'base_sync',
-        data: {
-          status, targetRef: target.ref, targetCommit: target.commit, previousBaseCommit,
-          previousSnapshotOid: snapshotOid, hostId: 'local', actor, ...extra,
-        },
-      });
-      if (preview.status !== 'clean') {
-        const files = [...preview.conflictFiles, ...preview.ignoredCollisionFiles];
-        this.host.store.runMutation(() => {
-          // Only content conflicts are handed to the Worker; the next sync takes its version of them.
-          this.host.store.recordDispatchBaseSync(dispatch.id, {
-            status: 'conflict', at: new Date().toISOString(), targetRef: target.ref, targetCommit: target.commit,
-            previousBaseCommit, snapshotOid, previousSnapshotOid: null,
-            conflictFiles: preview.status === 'conflict' && preview.ignoredCollisionFiles.length === 0 ? preview.conflictFiles.slice(0, 200) : [],
-            hostId: 'local', actor,
-          });
-          fact(preview.status, { conflictFiles: files.slice(0, 20).join(', ') || null, conflictCount: files.length });
-        });
-        await this.host.store.flushDurable();
-        this.host.emitChanged('worker:base-sync-conflict', dispatch.runId);
-        return {
-          ...common, status: preview.status, snapshotOid, changedFiles: [],
-          reviewInvalidated: false, verificationInvalidated: false,
-          reworkInstruction: this.buildBaseSyncReworkInstruction(target, preview, input.reason),
-          recommendedNextStep: `The worktree is unchanged. Hand the conflict list to @${role} with manage_worker(role="@${role}", action="sync_base", rework=true) or message_worker; after it reports, run sync_base again.`,
-        };
-      }
+    }
+    this.host.store.assertNoConflictingResumeClaim(workerId, cwd, { allowOwnActive: Boolean(live?.alive) });
+    const run = this.host.store.requireRun(dispatch.runId);
+    if (run.integrationIntent) reject('A Git delivery of this Run is still being reconciled. Retry once it is settled.', 'integration_intent_pending');
+    const repoRoot = await resolveMainRepoRoot(cwd, dispatch.repoRootPath);
+    if (!repoRoot) return reject(`Cannot find the main repository of ${cwd}.`, 'repository_missing');
+    const target = await this.resolveSyncTarget(run, repoRoot);
 
-      // Hold the single-writer claim while the worktree is rewritten, unless the Worker's own live,
-      // idle session already holds it (that session cannot start a turn while this lock is held).
-      const claim = live?.alive ? null : this.host.store.acquireResumeClaim({
-        workerId, runId: dispatch.runId, dispatchId: dispatch.id, cwd, driver: dispatch.cliId ?? 'unknown', providerSessionId: '',
-      });
-      let applied: { snapshotOid: string };
-      try {
-        if (claim) await this.host.store.flushDurable();
-        applied = await applyWorkerBaseSync(cwd, preview);
-      } finally {
-        if (claim) this.host.store.releaseResumeClaims(workerId);
+    const first = await captureWorkerSnapshotOid(cwd);
+    const headCommit = first.headCommit ?? '';
+    const snapshotOid = first.snapshotOid ?? '';
+    if (!snapshotOid || !headCommit) reject(`${cwd} is not a Git worktree.`, 'not_a_worktree');
+    if (this.host.handoffQuiescenceMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, this.host.handoffQuiescenceMs));
+      const second = await captureWorkerSnapshotOid(cwd);
+      if (second.snapshotOid !== snapshotOid) {
+        reject(`Files in ${cwd} are still changing. The worktree was left as it is; retry once it is quiet.`, 'worktree_still_changing');
       }
-      const lineage = new Set(this.host.store.listDispatchAncestorIds(dispatch.id));
-      const reviewInvalidated = dispatch.reviewStatus === 'passed';
-      const verificationInvalidated = this.host.store.listVerifications({ runId: dispatch.runId, scope: 'worker' })
-        .some((r) => r.dispatchId !== null && lineage.has(r.dispatchId));
+    }
+    const preview = await previewWorkerBaseSync({
+      worktreePath: cwd, headCommit, snapshotOid, targetCommit: target.commit,
+      pendingConflicts: this.pendingBaseSyncConflicts(dispatch),
+    });
+    const role = this.host.delegation.resolveRoleNameForDispatch(dispatch) || dispatch.id;
+    const actor = input.from === 'user' ? 'person' as const : 'coordinator' as const;
+    const previousBaseCommit = dispatch.baseCommit ?? null;
+    const reviewInvalidated = dispatch.reviewStatus === 'passed';
+    const common = {
+      dispatchId: dispatch.id, targetRef: target.ref, targetCommit: target.commit,
+      previousBaseCommit, previousSnapshotOid: snapshotOid,
+      conflictFiles: preview.conflictFiles, ignoredCollisionFiles: preview.ignoredCollisionFiles,
+      resolvedFiles: preview.resolvedFiles, ...(preview.reason ? { reason: preview.reason } : {}),
+    };
+    if (preview.status === 'up_to_date') {
+      return {
+        ...common, status: 'up_to_date', snapshotOid, changedFiles: [],
+        reviewInvalidated: false, verificationInvalidated: false,
+        recommendedNextStep: `Already on ${target.ref}; continue with review or integrate_worker(role="@${role}").`,
+      };
+    }
+    const fact = (status: string, extra: Record<string, string | number | boolean | null>) => this.host.store.appendObservationFact({
+      runId: dispatch.runId, dispatchId: dispatch.id, workerId, kind: 'base_sync',
+      data: {
+        status, targetRef: target.ref, targetCommit: target.commit, previousBaseCommit,
+        previousSnapshotOid: snapshotOid, hostId: 'local', actor, ...extra,
+      },
+    });
+    if (preview.status !== 'clean') {
+      const files = [...preview.conflictFiles, ...preview.ignoredCollisionFiles];
       this.host.store.runMutation(() => {
+        // Content conflicts accumulate per file until a sync succeeds; the next sync takes the
+        // Worker's version of each against the target it was reported for.
         this.host.store.recordDispatchBaseSync(dispatch.id, {
-          status: 'synced', at: new Date().toISOString(), targetRef: target.ref, targetCommit: target.commit,
-          previousBaseCommit, snapshotOid: applied.snapshotOid, previousSnapshotOid: snapshotOid,
-          conflictFiles: [], hostId: 'local', actor,
+          status: 'conflict', at: new Date().toISOString(), targetRef: target.ref, targetCommit: target.commit,
+          previousBaseCommit, snapshotOid, previousSnapshotOid: null,
+          conflictFiles: files.slice(0, 200), pendingConflicts: preview.pendingConflicts,
+          hostId: 'local', actor,
         });
-        fact('synced', {
-          snapshotOid: applied.snapshotOid, changedCount: preview.changedFiles.length,
-          resolvedFiles: preview.resolvedFiles.slice(0, 20).join(', ') || null, reviewInvalidated, verificationInvalidated,
-        });
+        fact(preview.status, { conflictFiles: files.slice(0, 20).join(', ') || null, conflictCount: files.length, reviewInvalidated });
       });
       await this.host.store.flushDurable();
-      this.host.emitChanged('worker:base-synced', dispatch.runId);
+      this.host.emitChanged('worker:base-sync-conflict', dispatch.runId);
       return {
-        ...common, status: 'synced', snapshotOid: applied.snapshotOid, changedFiles: preview.changedFiles.slice(0, 200),
-        reviewInvalidated, verificationInvalidated,
-        recommendedNextStep: (dispatch.reviewRound ?? 0) > 0
-          ? `Snapshot moved: a review was already started this wave, so pass a new one (delegate_task(reviewOf="@${role}")) before integrate_worker; host verification re-runs on the new snapshot.`
-          : `Snapshot moved: inspect_worker_diff(role="@${role}") again, then review or integrate under the current policy; host verification re-runs on the new snapshot.`,
+        ...common, status: preview.status, snapshotOid, changedFiles: [],
+        reviewInvalidated, verificationInvalidated: false,
+        reworkInstruction: this.buildBaseSyncReworkInstruction(target, preview, input.reason),
+        recommendedNextStep: `The worktree is unchanged. Hand the conflict list to @${role} with manage_worker(role="@${role}", action="sync_base", rework=true) or message_worker; after it reports, run sync_base again.`,
       };
+    }
+
+    // Hold the single-writer claim while the worktree is rewritten, unless the Worker's own live,
+    // idle session already holds it (that session cannot start a turn while this lock is held).
+    const claim = live?.alive ? null : this.host.store.acquireResumeClaim({
+      workerId, runId: dispatch.runId, dispatchId: dispatch.id, cwd, driver: dispatch.cliId ?? 'unknown', providerSessionId: '',
     });
+    let applied: { snapshotOid: string };
+    try {
+      if (claim) await this.host.store.flushDurable();
+      applied = await applyWorkerBaseSync(cwd, preview);
+    } finally {
+      if (claim) this.host.store.releaseResumeClaims(workerId);
+    }
+    const lineage = new Set(this.host.store.listDispatchAncestorIds(dispatch.id));
+    const verificationInvalidated = this.host.store.listVerifications({ runId: dispatch.runId, scope: 'worker' })
+      .some((r) => r.dispatchId !== null && lineage.has(r.dispatchId));
+    this.host.store.runMutation(() => {
+      this.host.store.recordDispatchBaseSync(dispatch.id, {
+        status: 'synced', at: new Date().toISOString(), targetRef: target.ref, targetCommit: target.commit,
+        previousBaseCommit, snapshotOid: applied.snapshotOid, previousSnapshotOid: snapshotOid,
+        conflictFiles: [], hostId: 'local', actor,
+      });
+      fact('synced', {
+        snapshotOid: applied.snapshotOid, changedCount: preview.changedFiles.length,
+        resolvedFiles: preview.resolvedFiles.slice(0, 20).join(', ') || null, reviewInvalidated, verificationInvalidated,
+      });
+    });
+    await this.host.store.flushDurable();
+    this.host.emitChanged('worker:base-synced', dispatch.runId);
+    return {
+      ...common, status: 'synced', snapshotOid: applied.snapshotOid, changedFiles: preview.changedFiles.slice(0, 200),
+      reviewInvalidated, verificationInvalidated,
+      recommendedNextStep: (this.host.store.getDispatchContext(dispatch.id)?.reviewRound ?? 0) > 0
+        ? `Snapshot moved: a review was already started this wave, so pass a new one (delegate_task(reviewOf="@${role}")) before integrate_worker; host verification re-runs on the new snapshot.`
+        : `Snapshot moved: inspect_worker_diff(role="@${role}") again, then review or integrate under the current policy; host verification re-runs on the new snapshot.`,
+    };
   }
 
   /** The Run branch while it is live, otherwise the branch the Run integrates into. */
@@ -2616,16 +2623,14 @@ export class OrchestrationWorkerLifecycleService {
     return { ref: branch, commit };
   }
 
-  /** The conflict the nearest earlier sync in this lineage handed to the Worker, unless a sync succeeded since. */
-  private priorBaseSyncConflict(dispatch: OrchestrationDispatchRecord): PriorBaseSyncConflict | null {
+  /** Files handed to the Worker by the nearest earlier sync in this lineage, unless a sync succeeded since. */
+  private pendingBaseSyncConflicts(dispatch: OrchestrationDispatchRecord): PendingBaseSyncConflict[] {
     for (const id of this.host.store.listDispatchAncestorIds(dispatch.id)) {
       const sync = this.host.store.getDispatchContext(id)?.baseSync;
       if (!sync) continue;
-      return sync.status === 'conflict' && sync.conflictFiles.length > 0
-        ? { targetCommit: sync.targetCommit, snapshotOid: sync.snapshotOid, files: sync.conflictFiles }
-        : null;
+      return sync.status === 'conflict' ? (sync.pendingConflicts ?? []) : [];
     }
-    return null;
+    return [];
   }
 
   private buildBaseSyncReworkInstruction(
