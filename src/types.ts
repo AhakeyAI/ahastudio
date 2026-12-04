@@ -1194,8 +1194,14 @@ export interface OrchestrationAgentProfile {
   defaultEffort?: string;
 }
 
+export type OrchestrationReviewPolicySetting = 'auto' | 'strict' | 'coordinator';
+
 export interface OrchestrationSettings {
-  reviewPolicy: 'strict' | 'coordinator';
+  /** `auto` follows each repository's host verification settings. */
+  reviewPolicy: OrchestrationReviewPolicySetting;
+  reviewPolicyPinned?: true;
+  /** Opt-in local auto-publish (never pushes); only the settings UI changes it. */
+  autoPublish?: boolean;
   confirmBeforeDispatch: OrchestrationConfirmMode;
   defaultWorktree: boolean;
   peerMessagingMode?: OrchestrationPeerMessagingMode;
@@ -1228,7 +1234,8 @@ export interface VerificationRepoConfig {
 }
 
 export interface OrchestrationSettingsPatch {
-  reviewPolicy?: 'strict' | 'coordinator';
+  reviewPolicy?: OrchestrationReviewPolicySetting;
+  autoPublish?: boolean;
   confirmBeforeDispatch?: OrchestrationConfirmMode;
   defaultWorktree?: boolean;
   peerMessagingMode?: OrchestrationPeerMessagingMode;

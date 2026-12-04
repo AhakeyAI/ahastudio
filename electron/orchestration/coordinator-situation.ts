@@ -1,3 +1,4 @@
+import { describeReviewPolicy, type EffectiveReviewPolicy, type ReviewPolicySetting } from './review-policy.js';
 import type {
   OrchestrationDispatchStage,
   OrchestrationIntegrationStatus,
@@ -30,6 +31,10 @@ export interface CoordinatorSituationWorker {
   uncertainties: readonly string[];
   /** Permission requests the unattended policy denied in a row since the Worker's last allowed one. */
   autoDenials?: number;
+  /** The lineage already used its one salvage handoff after the review limit (decision 23). */
+  salvageUsed?: boolean;
+  /** Review round limit of the lineage when a salvage handoff raised it. */
+  reviewRoundLimit?: number;
 }
 
 export interface CoordinatorSituationEvent {
@@ -41,8 +46,12 @@ export interface CoordinatorSituationEvent {
 
 export interface CoordinatorSituationInput {
   headSeq: number;
-  reviewPolicy: 'strict' | 'coordinator';
+  reviewPolicy: EffectiveReviewPolicy;
+  /** The person's setting behind `reviewPolicy` (`auto` resolves per repository). */
+  reviewPolicySetting?: ReviewPolicySetting;
   maxReviewRounds: number;
+  /** The person enabled local auto-publish once every machine gate passed (decision 25). */
+  autoPublish?: boolean;
   /** Consecutive auto-denials that flag a Worker; absent never flags. */
   autoDenyAlertThreshold?: number;
   /** The Run's isolated integration branch while it is live. */
@@ -89,6 +98,12 @@ function workerState(worker: CoordinatorSituationWorker): string {
   return 'settled';
 }
 
+function reviewLimitAction(worker: CoordinatorSituationWorker, role: string): string {
+  return worker.salvageUsed
+    ? 'review limit reached after salvage: ask the person'
+    : `review limit reached: one salvage manage_worker(role="${role}", action="handoff") to a stronger model or another CLI, else ask the person`;
+}
+
 /** The next step the host would accept for this Worker under the current review policy. */
 export function nextCoordinatorAction(
   worker: CoordinatorSituationWorker,
@@ -96,7 +111,9 @@ export function nextCoordinatorAction(
 ): string {
   const role = `@${worker.role}`;
   const upgrade = `manage_worker(role="${role}", action="handoff", model/effort/agent)`;
-  if (worker.stage === 'needs_reconciliation') return 'ask the person to reconcile it; never resend the turn';
+  if (worker.stage === 'needs_reconciliation') {
+    return `never resend: inspect evidence with reconcile_worker(role="${role}", action="inspect"), then reconcile_worker(action="decide", evidenceId, verdict="continue" | "restart" | "abandon", reason)`;
+  }
   if (worker.nativeQuestions) return 'ask the person to answer the CLI question in the Worker session';
   if (deniedInARow(worker, input)) {
     return `steer it to a permitted approach with message_worker(role="${role}"), or ask the person for the permission`;
@@ -112,6 +129,11 @@ export function nextCoordinatorAction(
     return `rework with message_worker or ${upgrade}`;
   }
   if (worker.integrationStatus === 'merged') return 'none';
+  // An exhausted review outranks the "release" advice: its findings are still unresolved.
+  if (worker.reviewStatus === 'escalated' ||
+      (worker.reviewStatus === 'rejected' && worker.reviewRound >= (worker.reviewRoundLimit ?? input.maxReviewRounds))) {
+    return reviewLimitAction(worker, role);
+  }
   if (!worker.ownsWorktree) return `read the report, then manage_worker(role="${role}", action="release")`;
   if (worker.integrationStatus === 'conflict') return `resolve the conflict: message_worker(role="${role}") to rebase, or ask the person`;
   if (worker.changedFileCount === 0) return `no changes: manage_worker(role="${role}", action="release")`;
@@ -120,12 +142,8 @@ export function nextCoordinatorAction(
       return 'wait for the review';
     case 'passed':
       return `integrate_worker(role="${role}")`;
-    case 'escalated':
-      return 'review limit reached: ask the person';
     case 'rejected':
-      return worker.reviewRound >= input.maxReviewRounds
-        ? 'review limit reached: ask the person'
-        : `rework the findings via message_worker(role="${role}") or ${upgrade}, then re-review`;
+      return `rework the findings via message_worker(role="${role}") or ${upgrade}, then re-review`;
     default:
       if (worker.reviewTier === 'L0') return `integrate_worker(role="${role}") (L0, no review needed)`;
       if (input.reviewPolicy === 'coordinator') {
@@ -140,7 +158,7 @@ export function nextCoordinatorAction(
  * risk tier, rework count and self-reported doubts, and the next step the host would accept.
  */
 export function formatCoordinatorSituation(input: CoordinatorSituationInput): string {
-  const lines = [`[Run situation · board head #${input.headSeq} · review policy ${input.reviewPolicy}]`];
+  const lines = [`[Run situation · board head #${input.headSeq} · review policy ${describeReviewPolicy(input.reviewPolicySetting ?? input.reviewPolicy, input.reviewPolicy)}${input.autoPublish ? ' · auto-publish on' : ''}]`];
   const events = input.events.slice(-MAX_EVENTS);
   if (events.length > 0) {
     lines.push(`New: ${events.map((e) => `#${e.seq} @${e.from.replace(/^@+/, '')} ${e.kind}: ${oneLine(e.text, 80)}`).join(' · ')}`);
@@ -155,7 +173,7 @@ export function formatCoordinatorSituation(input: CoordinatorSituationInput): st
       ...(deniedInARow(worker, input) ? [`auto-denied ${worker.autoDenials}x in a row (unattended)`] : []),
       ...(worker.isReview ? [] : [
         ...(worker.reviewTier ? [worker.reviewTier] : []),
-        `review ${worker.reviewStatus} R${worker.reviewRound}/${input.maxReviewRounds}`,
+        `review ${worker.reviewStatus} R${worker.reviewRound}/${worker.reviewRoundLimit ?? input.maxReviewRounds}`,
         `rework ${worker.reworkRounds}`,
       ]),
     ];
@@ -173,7 +191,9 @@ export function formatCoordinatorSituation(input: CoordinatorSituationInput): st
   const writers = visible.filter(w => !w.isReview && (w.ownsWorktree || w.integrationStatus === 'merged'));
   if (input.publicationTarget && input.integrationBranch && writers.length > 0 && writers.every(w => integrated.includes(w) && w.integratedTargetBranch === input.integrationBranch)) {
     // Keep the publication gate visible when the roster exceeds the wake-up budget.
-    lines.splice(1, 0, `All implementation Workers are on ${input.integrationBranch}: inspect_run_diff, give the four-section brief, then ask the person to confirm finalize_run_integration into ${input.publicationTarget}.`);
+    lines.splice(1, 0, input.autoPublish
+      ? `All implementation Workers are on ${input.integrationBranch}: inspect_run_diff, then finalize_run_integration into ${input.publicationTarget} with the four-section brief (auto-publish: host gates decide, local merge only).`
+      : `All implementation Workers are on ${input.integrationBranch}: inspect_run_diff, give the four-section brief, then ask the person to confirm finalize_run_integration into ${input.publicationTarget}.`);
   }
   const text = lines.join('\n');
   return text.length <= COORDINATOR_SITUATION_MAX_CHARS ? text : `${text.slice(0, COORDINATOR_SITUATION_MAX_CHARS - 1)}…`;

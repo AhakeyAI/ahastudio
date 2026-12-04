@@ -5,17 +5,19 @@ import type {
   OrchestrationAgentProfile,
   OrchestrationConfirmMode,
   OrchestrationPeerMessagingMode,
+  OrchestrationReviewPolicySetting,
   OrchestrationSettings,
   OrchestrationSettingsPatch,
 } from '../types';
 import { AgentHooksPanel } from './AgentHooksPanel';
 import { AgentMcpPanel } from './AgentMcpPanel';
+import { AutoPublishSettingsPanel } from './AutoPublishSettingsPanel';
 import { CodexRuntimePanel } from './CodexRuntimePanel';
 import { PermissionPolicySettingsPanel } from './PermissionPolicySettingsPanel';
 import { VerificationSettingsPanel } from './VerificationSettingsPanel';
 
 const DEFAULT_ORCHESTRATION_SETTINGS: OrchestrationSettings = {
-  reviewPolicy: 'strict',
+  reviewPolicy: 'auto',
   confirmBeforeDispatch: 'chat-and-guard',
   defaultWorktree: true,
   peerMessagingMode: 'controlled-p2p',
@@ -204,7 +206,9 @@ export function CliAgentSettingsPanel() {
               <div>
                 <div className="settings-orchestration-label">评审策略</div>
                 <p className="settings-orchestration-hint">
-                  「强制评审」要求 L1/L2 改动先通过异构审查；「协调者决定」允许填写理由并留审计记录后跳过未发起的评审。
+                  「自动」按仓库的宿主验证配置决定：配置了至少一条必需验证命令的仓库按「协调者决定」，否则按「强制评审」。
+                  「强制评审」要求 L1/L2 改动先通过异构审查；「协调者决定」允许填写理由并留审计记录后跳过未发起的评审，
+                  但跳过前仍须该快照在当前验证配置下宿主验证通过。
                 </p>
               </div>
               <select
@@ -214,11 +218,12 @@ export function CliAgentSettingsPanel() {
                 value={orchSettings.reviewPolicy}
                 onChange={(e) =>
                   void persistOrchestrationPatch({
-                    reviewPolicy: e.target.value === 'coordinator' ? 'coordinator' : 'strict',
+                    reviewPolicy: e.target.value as OrchestrationReviewPolicySetting,
                   })
                 }
               >
-                <option value="strict">强制评审（默认）</option>
+                <option value="auto">自动（按验证配置，默认）</option>
+                <option value="strict">强制评审</option>
                 <option value="coordinator">协调者决定</option>
               </select>
             </div>
@@ -297,6 +302,9 @@ export function CliAgentSettingsPanel() {
       )}
       {orchApi && (
         <VerificationSettingsPanel settings={orchSettings} saving={orchSaving} onSave={persistOrchestrationPatch} />
+      )}
+      {orchApi && (
+        <AutoPublishSettingsPanel settings={orchSettings} saving={orchSaving} onSave={persistOrchestrationPatch} />
       )}
 
       <section className="settings-card">

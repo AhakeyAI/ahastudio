@@ -335,7 +335,7 @@ test('the MCP tool table drives role filtering, MCP listing and HTTP action sets
     assert.ok(coordinator.includes(name), name);
   }
   assert.ok(!coordinator.includes('report_done'));
-  const destructive = ['manage_worker', 'integrate_worker', 'finalize_run_integration'];
+  const destructive = ['manage_worker', 'reconcile_worker', 'integrate_worker', 'finalize_run_integration'];
   assert.deepEqual(Object.values(GATED_COORDINATOR_ACTIONS).sort(), [...destructive].sort());
   for (const role of ['writable-worker', 'readonly-worker', 'reviewer']) {
     const plain = mcpToolsForRole(role);
@@ -362,7 +362,7 @@ test('the MCP tool table drives role filtering, MCP listing and HTTP action sets
   assert.deepEqual([...COORDINATOR_HTTP_ACTIONS].sort(), [
     'agents', 'board-post', 'board-read', 'board-wait', 'check', 'coordinator-status', 'delegate-task', 'dispatch-show', 'facts', 'inbox',
     'mcp-context', 'role-manage', 'role-message', 'run-current', 'run-diff', 'run-finalize', 'run-show', 'task-list', 'task-show',
-    'verification-start', 'worker-diff', 'worker-integrate', 'worker-list', 'worker-read', 'worker-show',
+    'verification-start', 'worker-diff', 'worker-integrate', 'worker-list', 'worker-read', 'worker-reconcile', 'worker-show',
   ]);
   assert.ok(!httpActionsForRole('reviewer', { canDelegate: true }).has('delegate-task'));
 

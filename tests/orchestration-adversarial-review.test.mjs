@@ -115,7 +115,8 @@ async function createRepoHarness(t, opts = {}) {
     isPtyAlive: (id) => (id === 'local-coord' ? coordAlive : true),
     isMcpEnabledForCli: () => true,
     confirmPublication: opts.confirmPublication ?? (async () => true),
-    getReviewPolicy: () => opts.reviewPolicy ?? 'strict',
+    getReviewPolicy: () => (typeof opts.reviewPolicy === 'function' ? opts.reviewPolicy() : opts.reviewPolicy) ?? 'strict',
+    getAutoPublish: () => (typeof opts.autoPublish === 'function' ? opts.autoPublish() : opts.autoPublish) ?? false,
     getVerificationConfig: () => (typeof opts.verificationConfig === 'function' ? opts.verificationConfig() : opts.verificationConfig) ?? null,
     getConfirmMode: () => typeof opts.confirmMode === 'function' ? opts.confirmMode() : opts.confirmMode ?? 'chat-and-guard',
     getDefaultWorktree: () => true,
@@ -2880,6 +2881,121 @@ for (const reviewPolicy of ['strict', 'coordinator']) {
     assert.equal(store.requireRun(run.id).reviewDecision, undefined);
   });
 }
+
+test('U6 zero-touch: two writable Workers reach local main under the auto review policy with auto-publish on', async t => {
+  const confirmations = [];
+  const verificationConfig = { ...passingVerification, policy: 'required' };
+  const { service, store, repo, run, baseHead } = await createRepoHarness(t, {
+    confirmMode: 'auto', reviewPolicy: 'auto', autoPublish: true, verificationConfig,
+    confirmPublication: async proof => { confirmations.push(proof); return false; },
+  });
+  const common = { from: 'local-coord', callerPaneId: 'local-coord', runId: run.id };
+  const backend = await service.delegateTask({ ...common, role: 'backend', task: 'Make greet() return hello', agent: 'codex', worktree: true });
+  const frontend = await service.delegateTask({ ...common, role: 'frontend', task: 'Bump extra', agent: 'claude', worktree: true });
+  writeFileSync(join(backend.worktreePath, 'feature.ts'), 'export function greet() { return "hello"; }\n');
+  writeFileSync(join(frontend.worktreePath, 'extra.ts'), 'export const extra = 2;\n');
+  await service.workerDoneByPane(backend.ptyId, { outcome: 'completed', summary: 'greet done' });
+  await service.workerDoneByPane(frontend.ptyId, { outcome: 'completed', summary: 'extra done' });
+
+  // Auto policy resolves to coordinator because the repository has a required host verification.
+  for (const worker of [backend, frontend]) {
+    const dispatchId = worker.dispatch.id;
+    const verified = await settledVerification(store, run.id, (r) => r.dispatchId === dispatchId && r.status === 'passed');
+    const { snapshotOid } = await service.workerDiff({ dispatchId }, 'local-coord');
+    assert.equal(verified.snapshotOid, snapshotOid);
+    const merged = await service.workerIntegrate({ dispatchId, releaseAfter: false, expectedSnapshotOid: snapshotOid,
+      skipReviewReason: `Host verification ${verified.id} passed on a one-line change` }, 'local-coord');
+    assert.equal(merged.integrated, true);
+    assert.equal(merged.usedRunIntegrationBranch, true);
+  }
+
+  const finalize = () => service.runFinalizeIntegration({ runId: run.id, skipReviewReason: 'Two independent one-line changes, each host-verified' }, 'local-coord');
+  await assert.rejects(finalize(), /自动发布被拦截/, 'the Run-level verification is queued first');
+  const runRecord = await settledVerification(store, run.id, (r) => r.scope === 'run' && r.status === 'passed');
+  const final = await finalize();
+  assert.equal(final.integrated, true);
+  assert.deepEqual(confirmations, [], 'no person was asked');
+  const head = await git(repo, 'rev-parse', 'HEAD');
+  assert.notEqual(head, baseHead);
+  assert.equal(head, final.integratedCommit);
+  assert.match(readFileSync(join(repo, 'feature.ts'), 'utf8'), /hello/);
+  assert.match(readFileSync(join(repo, 'extra.ts'), 'utf8'), /extra = 2/);
+  assert.equal(await git(repo, 'remote'), '', 'nothing to push to, and nothing pushed');
+
+  const facts = store.listObservationFacts({ runId: run.id }).filter((f) => f.kind === 'auto_publish');
+  assert.equal(facts.length, 1);
+  assert.equal(facts[0].data.pushed, false);
+  assert.equal(facts[0].data.hostId, 'local');
+  assert.equal(facts[0].data.actor, 'coordinator');
+  assert.equal(facts[0].data.commit, head);
+  assert.equal(facts[0].data.snapshotOid, runRecord.snapshotOid);
+  assert.equal(facts[0].data.configHash, runRecord.configHash);
+  const briefs = store.listBoardPosts(run.id).filter((p) => p.subject.startsWith('自动发布复盘'));
+  assert.equal(briefs.length, 1);
+  for (const section of ['① 需求与完成情况', '② 跳过的评审及理由', '③ 已运行的检查', '④ 风险']) assert.ok(briefs[0].body.includes(section), section);
+  assert.match(briefs[0].body, /未推送远端/);
+  assert.match(briefs[0].body, /@backend：Host verification/);
+  assert.ok(briefs[0].body.includes(runRecord.id));
+});
+
+test('U6 auto-publish is off by default, and each failed gate rejects with a reason and leaves main untouched', async t => {
+  const confirmations = [];
+  let autoPublish = false;
+  let reviewPolicy = 'coordinator';
+  const original = { ...passingVerification, policy: 'required' };
+  let verificationConfig = original;
+  const { service, store, repo, run, baseHead } = await createRepoHarness(t, {
+    confirmMode: 'auto', reviewPolicy: () => reviewPolicy, autoPublish: () => autoPublish, verificationConfig: () => verificationConfig,
+    confirmPublication: async proof => { confirmations.push(proof); return false; },
+  });
+  const impl = await service.delegateTask({ from: 'local-coord', runId: run.id, role: 'builder', task: 'Change greet', worktree: true });
+  writeFileSync(join(impl.worktreePath, 'feature.ts'), 'export function greet() { return "hello"; }\n');
+  await service.workerDoneByPane(impl.ptyId, { outcome: 'completed', summary: 'done' });
+  const dispatchId = impl.dispatch.id;
+  await settledVerification(store, run.id, (r) => r.dispatchId === dispatchId && r.status === 'passed');
+  const { snapshotOid } = await service.workerDiff({ dispatchId }, 'local-coord');
+  await service.workerIntegrate({ dispatchId, releaseAfter: false, expectedSnapshotOid: snapshotOid, skipReviewReason: 'Verified one-liner' }, 'local-coord');
+  const skipReviewReason = 'Single verified one-line change';
+  const finalize = (patch = {}) => service.runFinalizeIntegration({ runId: run.id, skipReviewReason, ...patch }, 'local-coord').then(() => null, (error) => error);
+
+  // Off (the default): publication still needs the person.
+  assert.match((await finalize()).message, /Run 收尾发布被拦截/);
+  await settledVerification(store, run.id, (r) => r.scope === 'run' && r.status === 'passed');
+  assert.match((await finalize()).message, /人工确认/);
+  assert.equal(confirmations.length, 1);
+
+  autoPublish = true;
+  const blocked = async (patch, gate, label) => {
+    const error = await finalize(patch);
+    assert.ok(error, `${label} must be rejected`);
+    assert.equal(error.data?.reason, gate === 'verification_required' ? 'verification_required' : 'auto_publish_blocked', `${label}: ${error.message}`);
+    if (gate !== 'verification_required') assert.equal(error.data.gate, gate, label);
+    assert.match(error.message, /自动发布被拦截/);
+    assert.equal(await git(repo, 'rev-parse', 'HEAD'), baseHead, `${label} left main untouched`);
+  };
+  await blocked({ force: true }, 'force', 'force');
+  await blocked({ skipReviewReason: undefined }, 'review', 'coordinator policy without a skip reason');
+  reviewPolicy = 'strict';
+  await blocked({}, 'review', 'pinned strict without a passed Run review');
+  reviewPolicy = 'coordinator';
+  writeFileSync(join(repo, 'feature.ts'), 'dirty\n');
+  await blocked({}, 'target', 'dirty main');
+  await git(repo, 'checkout', '--', 'feature.ts');
+  await git(repo, 'checkout', '-b', 'side');
+  await blocked({}, 'target', 'main worktree on another branch');
+  await git(repo, 'checkout', 'main');
+  verificationConfig = null;
+  await blocked({}, 'verification', 'no host verification configured');
+  verificationConfig = { ...original, commands: [{ ...original.commands[0], name: 'changed' }] };
+  await blocked({}, 'verification_required', 'verification config drift');
+  assert.equal(store.listObservationFacts({ runId: run.id }).filter((f) => f.kind === 'auto_publish').length, 0);
+
+  verificationConfig = original;
+  assert.equal(await finalize(), null);
+  assert.equal(confirmations.length, 1, 'auto-publish never asked');
+  assert.notEqual(await git(repo, 'rev-parse', 'HEAD'), baseHead);
+  assert.equal(store.listObservationFacts({ runId: run.id }).filter((f) => f.kind === 'auto_publish').length, 1);
+});
 
 test('U1a verified L0 exemption and main target changing during consent', async t => {
   let repo;

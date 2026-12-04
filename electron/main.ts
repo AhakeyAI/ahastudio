@@ -459,6 +459,7 @@ app.whenReady().then(async () => {
     terminalTracker: shellPtyCtrl.tracker,
     getDefaultCwd: resolveFallbackCwd,
     getReviewPolicy: () => normalizeOrchestrationSettings(getSettings().orchestration).reviewPolicy,
+    getAutoPublish: () => normalizeOrchestrationSettings(getSettings().orchestration).autoPublish === true,
     getVerificationConfig: (repoRootPath) =>
       normalizeOrchestrationSettings(getSettings().orchestration).verification?.[verificationRepoKey(repoRootPath)] ?? null,
     confirmPublication: async (details, signal) => {

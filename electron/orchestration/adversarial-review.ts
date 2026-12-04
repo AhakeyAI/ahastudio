@@ -10,6 +10,27 @@ import type {
 } from './worker-git-integration.js';
 
 export const MAX_ADVERSARIAL_REVIEW_ROUNDS = 2;
+/** The one extra rework + review round a salvage handoff buys after the regular limit (decision 23). */
+export const SALVAGE_REVIEW_ROUNDS = 1;
+
+/** The review round limit of a Worker's lineage: the regular limit, or one more after a salvage handoff. */
+export function reviewRoundLimitFor(dispatch: { reviewRoundLimit?: number } | null | undefined): number {
+  const limit = dispatch?.reviewRoundLimit;
+  return typeof limit === 'number' && limit > MAX_ADVERSARIAL_REVIEW_ROUNDS
+    ? MAX_ADVERSARIAL_REVIEW_ROUNDS + SALVAGE_REVIEW_ROUNDS
+    : MAX_ADVERSARIAL_REVIEW_ROUNDS;
+}
+
+/** Whether this lineage already spent its salvage handoff. */
+export function salvageHandoffUsed(dispatch: { reviewRoundLimit?: number } | null | undefined): boolean {
+  return reviewRoundLimitFor(dispatch) > MAX_ADVERSARIAL_REVIEW_ROUNDS;
+}
+
+/** A single-Worker review that ran out of rounds without a pass. */
+export function atReviewRoundLimit(dispatch: { reviewStatus?: string; reviewRound?: number; reviewRoundLimit?: number }): boolean {
+  return dispatch.reviewStatus === 'escalated' ||
+    (dispatch.reviewStatus === 'rejected' && (dispatch.reviewRound ?? 0) >= reviewRoundLimitFor(dispatch));
+}
 const MAX_FINDINGS = 25;
 const MAX_REVIEW_FOCUS_CHARS = 400;
 const FOCUS_HINT_GUIDELINE =

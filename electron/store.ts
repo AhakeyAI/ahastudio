@@ -13,6 +13,7 @@ import {
   normalizePermissionPolicy,
   type PermissionPolicySettings,
 } from './orchestration/permission-policy.js';
+import { normalizeReviewPolicySetting, type ReviewPolicySetting } from './orchestration/review-policy.js';
 
 export interface VoicePrint {
   embedding: number[];
@@ -52,7 +53,18 @@ export interface OrchestrationAgentProfile {
 }
 
 export interface OrchestrationSettings {
-  reviewPolicy: 'strict' | 'coordinator';
+  /** `auto` resolves per repository from its host verification settings (review-policy.ts). */
+  reviewPolicy: ReviewPolicySetting;
+  /**
+   * Marks a pinned `strict`: a plain saved `strict` predates `auto` and reads as `auto`. Older
+   * builds ignore this field and read `auto` as `strict`.
+   */
+  reviewPolicyPinned?: true;
+  /**
+   * Opt-in: the Coordinator may finalize a Run into its local target branch without a person's
+   * confirmation once every machine gate passed. Never pushes. Edited only in the settings UI.
+   */
+  autoPublish?: boolean;
   confirmBeforeDispatch: OrchestrationConfirmMode;
   defaultWorktree: boolean;
   peerMessagingMode: OrchestrationPeerMessagingMode;
@@ -65,7 +77,7 @@ export interface OrchestrationSettings {
 }
 
 export const DEFAULT_ORCHESTRATION_SETTINGS: OrchestrationSettings = {
-  reviewPolicy: 'strict',
+  reviewPolicy: 'auto',
   confirmBeforeDispatch: 'chat-and-guard',
   defaultWorktree: true,
   peerMessagingMode: 'controlled-p2p',
@@ -140,7 +152,8 @@ export function normalizeOrchestrationSettings(
   }
 
   return {
-    reviewPolicy: raw.reviewPolicy === 'coordinator' ? 'coordinator' : 'strict',
+    ...reviewPolicyFields(normalizeReviewPolicySetting(raw.reviewPolicy, raw.reviewPolicyPinned)),
+    ...(raw.autoPublish === true ? { autoPublish: true } : {}),
     confirmBeforeDispatch,
     defaultWorktree,
     peerMessagingMode,
@@ -150,6 +163,10 @@ export function normalizeOrchestrationSettings(
       ? { verification: normalizeVerificationSettings(raw.verification) } : {}),
     ...permissionPolicyField(raw.permissionPolicy),
   };
+}
+
+export function reviewPolicyFields(policy: ReviewPolicySetting): Pick<OrchestrationSettings, 'reviewPolicy' | 'reviewPolicyPinned'> {
+  return policy === 'strict' ? { reviewPolicy: 'strict', reviewPolicyPinned: true } : { reviewPolicy: policy };
 }
 
 function permissionPolicyField(raw: unknown): { permissionPolicy?: PermissionPolicySettings } {

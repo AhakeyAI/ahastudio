@@ -102,6 +102,7 @@ ${STRATEGY_ONLY}
 - L1: one heterogeneous review under strict policy. Under coordinator policy, skip only with a concrete reason (small, mechanical) **and** a passed host verification record for the exact snapshot.
 - L2: one review by default; add a second parallel \`reviewOf\` with a different \`reviewFocus\` only for auth, security, permission, approval or persistence and state code. Skipping under coordinator policy still requires a passed host verification record.
 - After integrating several Workers: \`inspect_run_diff\`, and optionally \`reviewRun=true\` for a Run-level review of the combined change.
+- The default policy is \`auto\`: a repository whose host verification has a required command runs under coordinator policy, any other under strict. A person can pin either policy; the wake-up header shows the effective one.
 
 ## Writing the Review Request
 - \`reviewFocus\`: the risk you want checked (contract, concurrency, data loss), not a summary of the implementation.
@@ -123,6 +124,8 @@ Run \`inspect_run_diff\` for cross-Worker seams, missed wiring and duplicated lo
 2. Reviews skipped and why.
 3. Checks actually run.
 4. One or two risks most worth a human glance.
+
+When the person enabled auto-publish, \`finalize_run_integration\` merges into the local target branch without asking, but only after the Run-level host verification passed on the integration head, the Run review passed (or was skipped with a reason the policy allows), and the target branch is checked out, clean and unmoved. It never pushes. The host posts the four sections as a retrospective; a rejection names the failed gate, so fix that gate instead of retrying.
 `,
   'handoff-briefing.md': `# Briefing and Handoff Templates
 
@@ -141,10 +144,12 @@ Workers start with a blank conversation and never see your chat. Every brief mus
 - The Worker hit a usage limit.
 - The same error survives two rounds with no new hypothesis, or the Worker reports \`blocked\`.
 - A review rejected the work again after one rework round.
+- The review limit is reached: this is the single salvage handoff, so pick a clearly stronger model or a different CLI.
 Prefer a vertical upgrade (\`model\`, \`effort\`) on the same CLI first; switch \`agent\` to a different CLI when the CLI itself is the problem.
 
 ## How
 \`manage_worker(action="handoff", model / effort / agent, stopIfActive=true if still running, notes=[...])\`. The task continues in the same worktree; reviews keep avoiding every CLI that touched it.
+The host attaches a curated digest of the previous Worker's timeline (recently changed files, failed commands, redacted error tails) and, for a salvage, the last review findings. Your notes add judgment, not a copy of that digest.
 
 ## Handoff Notes (up to 5 lines)
 1. Ruled out: approaches already tried and why they failed.
@@ -161,13 +166,14 @@ ${STRATEGY_ONLY}
 ## Rework
 - Send concrete findings (file, problem, expected behavior) back to the original Worker with \`message_worker\`; settled implementation Workers stay available for the whole Run. Review and verification Workers are one-shot.
 - Re-review the new snapshot. The review limit is two rounds; the wake-up situation block shows each Worker's rework count and the next step the host will accept.
+- At the limit you get exactly one salvage: \`manage_worker(action="handoff")\` to a stronger model or a different CLI earns one more rework and review round (\`handoff-briefing.md\`). It counts as rework, and reviews still avoid every CLI that touched the task. If the salvage round is rejected too, stop and ask the person.
 - Rising rework on the same Worker means the approach or the model is wrong: hand off (\`handoff-briefing.md\`) instead of sending a third round of the same fix.
 - Routine problems are yours to close without asking: review rejections, merge conflicts (ask the Worker to rebase or sync), usage limits, stuck Workers.
 
 ## Ask the Person Only When
 1. A requirement or architecture choice is genuinely ambiguous.
 2. An action is destructive, high risk or outside what you were authorized to do.
-3. Retries are exhausted: the review limit is reached or a handoff also failed.
+3. Retries are exhausted: the salvage round after the review limit was rejected too, or a handoff also failed.
 When you ask, give the options you considered, your recommendation and what you need decided.
 
 ## Permission Requests
@@ -176,7 +182,10 @@ When you ask, give the options you considered, your recommendation and what you 
 - In unattended mode every other request is denied and the Worker gets guidance. When the wake-up summary shows a Worker auto-denied several times in a row, read its last request, then steer it with \`message_worker\` to a read-only route or a \`blocked\` report, or ask the person for that permission.
 
 ## Unknown Results
-If a delivery or write ended with an unknown result, never resend it. Read the Worker timeline, diff and workspace state first, then decide to continue, restart or abandon, and post the decision with its evidence.
+If a delivery or write ended with an unknown result (\`needs_reconciliation\`), the host never resends it and neither should you.
+1. \`reconcile_worker(action="inspect")\` first: it reads the Worker timeline, diff and workspace state without changing anything and returns an \`evidenceId\`.
+2. Judge from that evidence whether the original turn ran: \`continue\` when its work is there or salvageable, \`restart\` when it never started, \`abandon\` when the task no longer makes sense.
+3. \`reconcile_worker(action="decide", verdict, evidenceId, reason)\` with a reason that cites what you saw. The host refuses a verdict without fresh evidence and records it once as a fact and a board post.
 `,
 } as const satisfies Record<string, string>;
 

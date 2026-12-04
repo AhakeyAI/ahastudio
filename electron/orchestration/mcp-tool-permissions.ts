@@ -52,6 +52,7 @@ export const MCP_TOOL_PERMISSIONS = {
   team_wait: { group: 'team', scope: 'managed-workers', permission: 'read', roles: ['coordinator'], delegatingRoles: SUB_WORKER_ROLES, actions: ['board-wait', 'check'] },
   message_worker: { group: 'team', scope: 'managed-workers', permission: 'write', roles: ['coordinator'], delegatingRoles: SUB_WORKER_ROLES, actions: ['role-message'] },
   manage_worker: { group: 'management', scope: 'managed-workers', permission: 'gated', roles: ['coordinator'], actions: ['role-manage'] },
+  reconcile_worker: { group: 'management', scope: 'managed-workers', permission: 'gated', roles: ['coordinator'], actions: ['worker-reconcile'] },
   inspect_worker_diff: { group: 'inspection', scope: 'managed-workers', permission: 'read', roles: ['coordinator'], delegatingRoles: SUB_WORKER_ROLES, actions: ['worker-diff'] },
   integrate_worker: { group: 'integration', scope: 'repository', permission: 'gated', roles: ['coordinator'], actions: ['worker-integrate'] },
   verify_worker: { group: 'verification', scope: 'repository', permission: 'write', roles: ['coordinator'], actions: ['verification-start'] },

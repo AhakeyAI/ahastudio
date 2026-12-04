@@ -34,11 +34,18 @@ import {
 } from './worker-git-integration.js';
 import { WORKER_BRANCH_PREFIX } from './worker-worktree-placement.js';
 import type { OrchestrationVerificationService } from './verification-service.js';
+import type { EffectiveReviewPolicy } from './review-policy.js';
+import { runGitCommand } from '../git/git-exec.js';
+import { formatAutoPublishBrief } from './auto-publish-brief.js';
+import type { OrchestrationVerificationRecord } from './orchestration-types.js';
 
 /** Service capabilities the OrchestrationIntegrationService relies on; supplied by OrchestrationService. */
 export interface OrchestrationIntegrationHost {
   readonly autonomous: () => boolean;
-  readonly getReviewPolicy: () => 'strict' | 'coordinator';
+  /** The review policy in force for a repository (`auto` already resolved, review-policy.ts). */
+  readonly getReviewPolicy: (repoRootPath: string | null | undefined) => EffectiveReviewPolicy;
+  /** Person-enabled local auto-publish of a finalized Run (settings UI only). */
+  readonly getAutoPublish: () => boolean;
   readonly authorizeIntegrationStep: (caller: string | undefined, action: string, payload: Record<string, unknown>,
     signal?: AbortSignal, readOnlyOnly?: boolean) => Promise<void>;
   readonly confirmPublication?: (details: { runId: string; dispatchId?: string; mode: string; sourceOid: string; targetRef: string; targetHead: string }, signal?: AbortSignal) => Promise<boolean>;
@@ -644,7 +651,7 @@ export class OrchestrationIntegrationService {
       }
       // Server-side adversarial review gate for write modes (`squash` / `merge`).
       // Terminal/HTTP callers (`callerPaneId !== undefined`) cannot override review gates with `force`.
-      const reviewPolicy = this.host.getReviewPolicy();
+      const reviewPolicy = this.host.getReviewPolicy(mainRepoRoot);
       const reason = this.skipReason(input.skipReviewReason);
       const manualUserOverride = callerPaneId === undefined && input.force === true;
       const callerExpectedOid = input.expectedSnapshotOid?.trim() || undefined;
@@ -820,7 +827,7 @@ export class OrchestrationIntegrationService {
         }
         if (signal?.aborted || !current || current.reviewStatus !== latestDispatch.reviewStatus || current.reviewSnapshotOid !== latestDispatch.reviewSnapshotOid ||
             current.reviewBatchId !== latestDispatch.reviewBatchId || live.snapshotOid !== evidence.sourceHead ||
-            this.host.getReviewPolicy() !== reviewPolicy || this.host.store.isReadOnly() ||
+            this.host.getReviewPolicy(mainRepoRoot) !== reviewPolicy || this.host.store.isReadOnly() ||
             (verifiedTarget && verifiedTarget.snapshotOid !== evidence.sourceHead) ||
             this.host.verification.policyFor(mainRepoRoot) !== verificationPolicy) {
           throw new OrchestrationError('operation_rejected', '快照或评审状态已变化，请重新检查。');
@@ -1203,6 +1210,86 @@ export class OrchestrationIntegrationService {
     };
   }
 
+  /** Every machine gate auto-publish needs besides the Run verification and the publish-time CAS. */
+  private async assertAutoPublishGates(run: OrchestrationRunRecord, reviewPolicy: EffectiveReviewPolicy,
+    skipReason: string | undefined, force: boolean): Promise<void> {
+    const blocked = (why: string, data: Record<string, unknown> = {}): never => {
+      throw new OrchestrationError('operation_rejected',
+        `自动发布被拦截：${why}。本次未合入；修复后重试，或由用户在看板手动确认收尾。`,
+        { reason: 'auto_publish_blocked', ...data });
+    };
+    if (force) blocked('自动发布不接受 force', { gate: 'force' });
+    const repo = run.integrationRepoRootPath!;
+    const status = run.runReviewStatus ?? 'none';
+    if (status !== 'passed' && !(reviewPolicy === 'coordinator' && status === 'none' && skipReason)) {
+      blocked(reviewPolicy === 'coordinator'
+        ? `Run 级评审为 ${status}；需要评审通过，或在 coordinator 策略下附 skipReviewReason 跳过`
+        : `Run 级评审为 ${status}；strict 策略需要 Run 级评审通过（delegate_task(reviewRun=true)）`,
+      { gate: 'review', runReviewStatus: status, reviewPolicy });
+    }
+    if (!this.host.verification.configFor(repo)) {
+      blocked('该仓库未配置宿主验证命令（设置 → 编排 → 宿主验证）', { gate: 'verification' });
+    }
+    const target = run.integrationBaseBranch?.trim();
+    if (!target) blocked('Run 从分离 HEAD 开始，没有目标分支', { gate: 'target' });
+    const ref = await resolveTargetSymbolicRef(repo).catch(() => null);
+    if (ref !== `refs/heads/${target}`) blocked(`主工作区当前不在目标分支 ${target} 上`, { gate: 'target', ref });
+    const dirty = await runGitCommand(['status', '--porcelain', '--untracked-files=no'], { cwd: repo, readOnly: true, timeoutMs: 15_000 })
+      .catch(() => null);
+    if (!dirty || dirty.exitCode !== 0 || dirty.stdout.trim()) blocked('主工作区有未提交的改动', { gate: 'target' });
+  }
+
+  /** The retrospective board post and audit fact of an auto-published Run. */
+  private recordAutoPublish(runId: string, done: {
+    commit: string; targetBranch: string; integrationBranch: string; changedFileCount: number;
+    members: Record<string, string>; verification: OrchestrationVerificationRecord; reviewPolicy: EffectiveReviewPolicy;
+    skipReason: string | null; actor: string;
+  }): void {
+    const run = this.host.store.requireRun(runId);
+    const workers = Object.keys(done.members).map((id) => this.host.store.getDispatchContext(id)).filter((d): d is OrchestrationDispatchRecord => Boolean(d))
+      .map((d) => {
+        const report = this.host.store.findLatestWorkerDoneMessage(d.id);
+        return {
+          role: this.host.resolveRoleNameForDispatch(d) || d.id,
+          title: this.host.store.getTask(d.taskId)?.taskTitle ?? d.taskId,
+          reviewStatus: d.reviewStatus ?? 'none',
+          reviewTier: report?.artifacts?.reviewTier ?? null,
+          skipReason: d.reviewDecision?.reason ?? null,
+          uncertainties: report?.artifacts?.uncertainties ?? [],
+        };
+      });
+    const advisory = [
+      ...(run.runReviewFindings ?? []),
+      ...Object.keys(done.members).flatMap((id) => this.host.store.getDispatchContext(id)?.reviewFindings ?? []),
+    ].filter((f) => f.severity !== 'P0' && f.severity !== 'P1').map((f) => f.title);
+    const brief = formatAutoPublishBrief({
+      objective: run.objective, targetBranch: done.targetBranch, commit: done.commit, integrationBranch: done.integrationBranch,
+      changedFileCount: done.changedFileCount, workers,
+      runReview: { status: run.runReviewStatus ?? 'none', skipReason: run.reviewDecision?.reason ?? done.skipReason },
+      verification: {
+        id: done.verification.id, commands: done.verification.results.map((r) => r.name),
+        snapshotOid: done.verification.snapshotOid, configHash: done.verification.configHash,
+      },
+      advisoryFindings: advisory,
+    });
+    this.host.store.runMutation(() => {
+      this.host.store.appendObservationFact({
+        runId, dispatchId: null, workerId: null, kind: 'auto_publish',
+        data: {
+          commit: done.commit, targetRef: `refs/heads/${done.targetBranch}`, integrationBranch: done.integrationBranch,
+          snapshotOid: done.verification.snapshotOid, verificationId: done.verification.id, configHash: done.verification.configHash,
+          runReviewStatus: run.runReviewStatus ?? 'none', reviewPolicy: done.reviewPolicy, skipReason: done.skipReason,
+          pushed: false, hostId: 'local', actor: 'coordinator',
+        },
+      });
+      this.host.store.insertMessage({
+        runId, from: done.actor, to: `run:${runId}`, type: 'status', subject: `自动发布复盘：${done.integrationBranch} → ${done.targetBranch}`,
+        body: brief, fromRole: 'coordinator', kind: 'update',
+        artifacts: { branch: done.targetBranch, headCommit: done.commit.slice(0, 10), snapshotOid: done.verification.snapshotOid },
+      });
+    });
+  }
+
   async runFinalizeIntegration(
     input: {
       runId?: string;
@@ -1243,7 +1330,7 @@ export class OrchestrationIntegrationService {
         );
       }
 
-      const reviewPolicy = this.host.getReviewPolicy();
+      const reviewPolicy = this.host.getReviewPolicy(run.integrationRepoRootPath);
       const reason = this.skipReason(input.skipReviewReason);
       const manualUserOverride = callerPaneId === undefined && input.force === true;
       const callerExpectedOid = input.expectedSnapshotOid?.trim() || undefined;
@@ -1294,12 +1381,21 @@ export class OrchestrationIntegrationService {
         }
       }
 
-      // Run-level final verification: under `required`, publication needs a passed record bound to
-      // the integration branch head; a missing one is queued and the Coordinator is told the result.
+      // Opt-in auto-publish (decision 25): a Coordinator may publish into the local target branch
+      // without a person's confirmation only when every machine gate below holds. Never pushes.
+      const autoPublish = mode !== 'check' && callerPaneId !== undefined && this.host.getAutoPublish();
+      if (autoPublish) {
+        await this.assertAutoPublishGates(run, reviewPolicy, reason, input.force === true);
+      }
+
+      // Run-level final verification: under `required` (and always for auto-publish), publication
+      // needs a passed record bound to the integration branch head; a missing one is queued and the
+      // Coordinator is told the result.
       const runVerificationPolicy = this.host.verification.policyFor(run.integrationRepoRootPath);
       let runVerifiedTarget: Parameters<OrchestrationVerificationService['requirePassed']>[0] | null = null;
       let runVerificationOverride = false;
-      if (mode !== 'check' && runVerificationPolicy === 'required') {
+      let runVerificationRecord: OrchestrationVerificationRecord | null = null;
+      if (mode !== 'check' && (runVerificationPolicy === 'required' || autoPublish)) {
         const head = (await captureWorkerSnapshotOid(run.integrationWorktreePath, { rejectStagedDivergence: true })).snapshotOid;
         if (!head) throw new OrchestrationError('operation_rejected', `Could not read the head of ${run.integrationBranch} for Run-level verification.`);
         if (authoritativeExpectedOid && authoritativeExpectedOid !== head) {
@@ -1307,7 +1403,7 @@ export class OrchestrationIntegrationService {
         }
         runVerifiedTarget = { scope: 'run', runId: run.id, dispatchId: null, snapshotOid: head, repoRootPath: run.integrationRepoRootPath };
         if (manualUserOverride) runVerificationOverride = !this.host.verification.findPassed(runVerifiedTarget);
-        else this.host.verification.requirePassed(runVerifiedTarget, 'Run 收尾发布');
+        else runVerificationRecord = this.host.verification.requirePassed(runVerifiedTarget, autoPublish ? '自动发布' : 'Run 收尾发布');
         authoritativeExpectedOid = head;
       }
 
@@ -1341,6 +1437,9 @@ export class OrchestrationIntegrationService {
           signal?.throwIfAborted();
           if (evidence.commit === evidence.before) {
             await this.host.authorizeIntegrationStep(callerPaneId, 'run-finalize', input, signal, true);
+          } else if (autoPublish) {
+            // A read-only Coordinator session still asks the person; any other gate already held.
+            await this.host.authorizeIntegrationStep(callerPaneId, 'run-finalize', input, signal, true);
           } else if (!await this.host.confirmPublication?.({ runId: run.id, mode, sourceOid: sourceHead,
             targetRef: expectedTargetRef, targetHead: evidence.before }, signal)) {
             throw new OrchestrationError('operation_rejected', '合回主工作区需要人工确认。');
@@ -1350,13 +1449,16 @@ export class OrchestrationIntegrationService {
           const current = this.host.store.requireRun(run.id);
           if (signal?.aborted || current.status !== run.status || current.integrationStatus !== run.integrationStatus ||
               current.integrationBranch !== run.integrationBranch || current.runReviewStatus !== run.runReviewStatus || current.runReviewSnapshotOid !== run.runReviewSnapshotOid ||
-              current.runReviewBatchId !== run.runReviewBatchId || this.host.getReviewPolicy() !== reviewPolicy ||
+              current.runReviewBatchId !== run.runReviewBatchId || this.host.getReviewPolicy(run.integrationRepoRootPath) !== reviewPolicy ||
               this.host.store.isReadOnly() || this.host.store.listDispatches({ runId: run.id }).some(d => ACTIVE_DISPATCH_STATUSES.has(d.status)) ||
               live.snapshotOid !== sourceHead || (runVerifiedTarget && runVerifiedTarget.snapshotOid !== sourceHead) ||
-              this.host.verification.policyFor(run.integrationRepoRootPath) !== runVerificationPolicy) {
+              this.host.verification.policyFor(run.integrationRepoRootPath) !== runVerificationPolicy ||
+              (autoPublish && !this.host.getAutoPublish())) {
             throw new OrchestrationError('operation_rejected', '集成分支或评审状态已变化，请重新检查。');
           }
-          if (runVerifiedTarget && !runVerificationOverride) this.host.verification.requirePassed(runVerifiedTarget, 'Run 收尾发布');
+          if (runVerifiedTarget && !runVerificationOverride) {
+            runVerificationRecord = this.host.verification.requirePassed(runVerifiedTarget, autoPublish ? '自动发布' : 'Run 收尾发布');
+          }
           const reviewDecision = this.auditDecision(callerPaneId === undefined ? 'person' : 'coordinator', reviewPolicy, current.runReviewStatus, manualUserOverride, reason, sourceHead);
           this.host.store.updateRunIntegrationState(run.id, { integrationIntent: { ...evidence, reviewDecision, repo: run.integrationRepoRootPath!, members } });
           await this.host.store.flushDurable();
@@ -1467,6 +1569,13 @@ export class OrchestrationIntegrationService {
         },
       });
       this.host.store.markAsReadAndDelivered([boardMsg.id]);
+      if (autoPublish && finalized.result.integratedCommit && runVerificationRecord) {
+        this.recordAutoPublish(run.id, {
+          commit: finalized.result.integratedCommit, targetBranch: finalized.result.targetBranch ?? expectedBaseBranch,
+          integrationBranch: finalized.integrationBranch, changedFileCount: finalized.result.changedFiles.length,
+          members, verification: runVerificationRecord, reviewPolicy, skipReason: reason ?? null, actor: callerPaneId!,
+        });
+      }
 
       this.host.emitChanged('run:integration-finalized', run.id);
       return {

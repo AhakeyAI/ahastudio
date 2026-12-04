@@ -5,6 +5,7 @@ import {
   updateSettings,
   clearVoicePrint,
   normalizeOrchestrationSettings,
+  reviewPolicyFields,
   type OrchestrationAgentProfile,
   type OrchestrationConfirmMode,
   type OrchestrationPeerMessagingMode,
@@ -37,7 +38,9 @@ function broadcastOrchestrationSettingsChanged(): void {
 }
 
 export interface OrchestrationSettingsPatch {
-  reviewPolicy?: 'strict' | 'coordinator';
+  reviewPolicy?: 'auto' | 'strict' | 'coordinator';
+  /** Opt-in local auto-publish after every machine gate passed; settings UI only (never MCP/HTTP/CLI). */
+  autoPublish?: boolean;
   confirmBeforeDispatch?: OrchestrationConfirmMode;
   defaultWorktree?: boolean;
   peerMessagingMode?: OrchestrationPeerMessagingMode;
@@ -51,6 +54,7 @@ export interface OrchestrationSettingsPatch {
 
 const ORCHESTRATION_SETTING_KEYS = new Set([
   'reviewPolicy',
+  'autoPublish',
   'confirmBeforeDispatch',
   'defaultWorktree',
   'peerMessagingMode',
@@ -86,8 +90,15 @@ export function buildOrchestrationSettingsUpdate(
   const next = normalizeOrchestrationSettings(current);
 
   if (Object.prototype.hasOwnProperty.call(patchObj, 'reviewPolicy')) {
-    if (patchObj.reviewPolicy !== 'strict' && patchObj.reviewPolicy !== 'coordinator') return { ok: false, error: 'invalid reviewPolicy' };
-    next.reviewPolicy = patchObj.reviewPolicy;
+    const policy = patchObj.reviewPolicy;
+    if (policy !== 'auto' && policy !== 'strict' && policy !== 'coordinator') return { ok: false, error: 'invalid reviewPolicy' };
+    delete next.reviewPolicyPinned;
+    Object.assign(next, reviewPolicyFields(policy));
+  }
+  if (Object.prototype.hasOwnProperty.call(patchObj, 'autoPublish')) {
+    if (typeof patchObj.autoPublish !== 'boolean') return { ok: false, error: 'autoPublish must be a boolean' };
+    if (patchObj.autoPublish) next.autoPublish = true;
+    else delete next.autoPublish;
   }
   if (Object.prototype.hasOwnProperty.call(patchObj, 'confirmBeforeDispatch')) {
     const mode = patchObj.confirmBeforeDispatch;

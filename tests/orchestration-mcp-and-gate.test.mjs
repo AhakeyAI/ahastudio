@@ -789,6 +789,7 @@ test('Stdio MCP server (aha-mcp-server.cjs): outside AhaStation returns [], insi
     'team_wait',
     'message_worker',
     'manage_worker',
+    'reconcile_worker',
     'inspect_worker_diff',
     'integrate_worker',
     'verify_worker',

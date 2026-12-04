@@ -116,7 +116,7 @@ test('normalizeOrchestrationSettings and buildOrchestrationSettingsUpdate enforc
       },
     }),
     {
-      reviewPolicy: 'strict',
+      reviewPolicy: 'auto',
       confirmBeforeDispatch: 'chat-and-guard',
       defaultWorktree: true,
       peerMessagingMode: 'controlled-p2p',
@@ -138,7 +138,7 @@ test('normalizeOrchestrationSettings and buildOrchestrationSettingsUpdate enforc
   );
   assert.equal(step1.ok, true);
   assert.deepEqual(step1.settings, {
-    reviewPolicy: 'strict',
+    reviewPolicy: 'auto',
     confirmBeforeDispatch: 'always-ui',
     defaultWorktree: false,
     peerMessagingMode: 'controlled-p2p',
@@ -164,7 +164,7 @@ test('normalizeOrchestrationSettings and buildOrchestrationSettingsUpdate enforc
   });
 
   // Strict rejection of invalid inputs.
-  assert.equal(normalizeOrchestrationSettings({ reviewPolicy: 'invalid' }).reviewPolicy, 'strict');
+  assert.equal(normalizeOrchestrationSettings({ reviewPolicy: 'invalid' }).reviewPolicy, 'auto');
   assert.equal(buildOrchestrationSettingsUpdate({ reviewPolicy: 'invalid' }).ok, false);
   assert.equal(buildOrchestrationSettingsUpdate({ reviewPolicy: 'coordinator' }).settings.reviewPolicy, 'coordinator');
   assert.equal(buildOrchestrationSettingsUpdate(null).ok, false);

@@ -379,6 +379,7 @@ const IDEMPOTENT_ACTIONS = new Set([
   'delegate-task',
   'role-message',
   'role-manage',
+  'worker-reconcile',
 ]);
 
 /** Gives an idempotent write a requestId: the one from --retry-request, or a fresh one. */

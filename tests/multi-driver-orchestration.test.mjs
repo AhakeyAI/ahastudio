@@ -908,6 +908,69 @@ test('a running Worker is handed off only with stopIfActive, and never while its
   await until(() => app.launches.at(-1).report);
 });
 
+test('after the review limit one salvage handoff earns one more round with a curated timeline; a second failure goes to the person', async (t) => {
+  const app = await serviceSetup(t);
+  const repo = plainRepo(app.dir);
+  app.sessions.set(SESSION_A, { cwd: repo, provider: 'claude', active: true, idle: true, network: false, policy: 'full-auto' });
+  app.scenario = 'report';
+  const started = await app.call(SESSION_A, 'delegate-task', { role: 'builder', task: 'Implement it', agent: 'grok', worktree: true });
+  assert.equal(started.ok, true, started.error);
+  const source = started.result.dispatch;
+  await until(() => app.store.getDispatchContext(source.id).status === 'completed' && app.launches[0].report);
+  const token = app.launches[0].env.AHA_WORKER_TOKEN;
+  // The Worker's timeline: a failed build that printed its credential, a bulky failed tool call and a file change.
+  const snap = app.service.workerTimelines.get(source.assigneeHandle).snapshot();
+  const turn = snap.turns.findLast((entry) => entry.dispatchId === source.id);
+  turn.items.push(
+    { id: 'c1', kind: 'command', status: 'failed', command: `npm run build --token=${token}`, cwd: repo, output: `${'log\n'.repeat(200)}TS2322 at src/a.ts ${token}`, outputTruncated: false, exitCode: 2, durationMs: 1, startedAt: 0, completedAt: 1 },
+    { id: 't1', kind: 'tool_call', status: 'failed', toolType: 'mcp', server: 'web', tool: 'fetch', args: `{"body":"${'Q'.repeat(4000)}"}`, progress: null, output: '', error: 'timeout', durationMs: 1, startedAt: 0, completedAt: 1 },
+    { id: 'f1', kind: 'file_change', status: 'completed', files: [{ path: join(app.store.getDispatchContext(source.id).worktreePath, 'src', 'a.ts'), change: 'update', movePath: null, diff: 'DIFF BODY' }], startedAt: 0, completedAt: 1 },
+  );
+  app.service.workerTimelines.get(source.assigneeHandle).snapshot = () => snap;
+  const archived = app.store.getArchivedTimeline.bind(app.store);
+  app.store.getArchivedTimeline = (id) => (id === source.id ? snap : archived(id));
+  const findings = [{ severity: 'P1', location: 'src/a.ts:3', title: 'Null deref in the parser', evidence: 'x' }];
+  app.store.updateDispatchReviewState(source.id, { reviewStatus: 'escalated', reviewRound: 2, reviewFindings: findings });
+
+  const situation = app.service.buildCoordinatorSituation([app.store.findLatestWorkerDoneMessage(source.id)], SESSION_A);
+  assert.match(situation, /review limit reached: one salvage manage_worker\(role="@builder", action="handoff"\)/);
+
+  const handed = await app.call(SESSION_A, 'role-manage', { role: 'builder', action: 'handoff', agent: 'claude', reason: 'Two review rounds failed on the parser' });
+  assert.equal(handed.ok, true, handed.error);
+  assert.equal(handed.result.salvage, true);
+  const next = handed.result.dispatch;
+  assert.deepEqual(next.authorCliIds, ['grok', 'claude'], 'reviews must avoid both authors');
+  assert.equal(next.reviewRoundLimit, 3);
+  assert.equal(next.reviewRound, 2, 'the salvage round counts on top of the two spent rounds');
+  const launch = app.launches.at(-1);
+  const prompt = launch.io.seen.find((m) => m.method === 'session/prompt').params.prompt.map((block) => block.text ?? '').join('');
+  assert.match(prompt, /### Salvage attempt/);
+  assert.match(prompt, /Null deref in the parser/);
+  assert.match(prompt, /Recently changed files: src\/a\.ts/);
+  assert.match(prompt, /- Failed: `npm run build --token=<redacted>` \(exit 2\)/);
+  assert.match(prompt, /TS2322 at src\/a\.ts <redacted>/);
+  assert.match(prompt, /- Tool web\.fetch failed: timeout/);
+  assert.doesNotMatch(prompt, /QQQQ|DIFF BODY/);
+  assert.ok(!prompt.includes(token));
+  const salvageFacts = app.store.listObservationFacts({ runId: source.runId }).filter((f) => f.kind === 'salvage_handoff');
+  assert.equal(salvageFacts.length, 1);
+  assert.deepEqual([salvageFacts[0].data.fromCli, salvageFacts[0].data.toCli, salvageFacts[0].data.hostId, salvageFacts[0].data.actor],
+    ['grok', 'claude', 'local', 'coordinator']);
+  const roster = buildAgentRoster({ inventory: ['grok', 'claude', 'codex'].map((id) => ({ id, label: id, command: id, binaryPath: `/bin/${id}`, installed: true })) });
+  assert.equal(selectAgentForTask({ roster, requestedAgent: 'auto', taskKind: 'review', authorCliIds: next.authorCliIds }).cliId, 'codex');
+  await until(() => launch.report && !app.service.workers.codexWorkers.get(next.assigneeHandle)?.busy);
+
+  // The salvage round is rejected too: no second salvage, the person decides.
+  app.store.updateDispatchReviewState(next.id, { reviewStatus: 'escalated', reviewRound: 3, reviewFindings: findings });
+  const situationAfter = app.service.buildCoordinatorSituation([app.store.findLatestWorkerDoneMessage(next.id)], SESSION_A);
+  assert.match(situationAfter, /review limit reached after salvage: ask the person/);
+  const launchesBefore = app.launches.length;
+  const second = await app.call(SESSION_A, 'role-manage', { role: 'builder', action: 'handoff', agent: 'grok' });
+  assert.equal(second.ok, false);
+  assert.equal(second.data.code, 'salvage_exhausted');
+  assert.equal(app.launches.length, launchesBefore);
+});
+
 test('a read-only research sibling neither claims writable file territory nor triggers sibling edit locks on a solo writer', async (t) => {
   const app = await serviceSetup(t);
   const repo = plainRepo(app.dir);

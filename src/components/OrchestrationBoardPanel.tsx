@@ -29,6 +29,7 @@ import type {
   OrchestrationCleanupAttention,
   OrchestrationDispatchProposal,
   OrchestrationMessageRecord,
+  OrchestrationReviewPolicySetting,
   RunOverviewMember,
 } from '../types';
 import { backfillBoardMessages } from '../lib/board-cursor';
@@ -185,7 +186,7 @@ export function OrchestrationBoardPanel({
   const [composerBusy, setComposerBusy] = useState(false);
 
   // Inline action states
-  const [reviewPolicy, setReviewPolicy] = useState<'strict' | 'coordinator'>('strict');
+  const [reviewPolicy, setReviewPolicy] = useState<OrchestrationReviewPolicySetting>('auto');
   const [skipReasons, setSkipReasons] = useState<Record<string, string>>({});
   useEffect(() => {
     const api = window.vibeMeet.orchestrationSettings;
@@ -1488,7 +1489,7 @@ export function OrchestrationBoardPanel({
                 <ShieldCheck size={11} /> 整体验收
               </button>
             )}
-            {model.canFinalizeRun && model.run && reviewPolicy === 'coordinator' && (model.run.runReviewStatus ?? 'none') === 'none' && (
+            {model.canFinalizeRun && model.run && reviewPolicy !== 'strict' && (model.run.runReviewStatus ?? 'none') === 'none' && (
               <input
                 type="text"
                 className="obp-skip-reason-input"
@@ -2239,7 +2240,7 @@ export function OrchestrationBoardPanel({
                             <ShieldCheck size={11} /> {member.reviewStatus === 'rejected' || member.reviewStatus === 'escalated' ? '重新审查' : '异构审查'}
                           </button>
                         )}
-                        {member.canIntegrate && member.reviewStatus === 'none' && reviewPolicy === 'coordinator' && (
+                        {member.canIntegrate && member.reviewStatus === 'none' && reviewPolicy !== 'strict' && (
                           <input
                             type="text"
                             className="obp-skip-reason-input"

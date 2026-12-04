@@ -44,6 +44,7 @@ import {
   type OrchestrationResumeClaim,
   type OrchestrationWorkerHandoff,
   type OrchestrationObservationFact,
+  type OrchestrationReconciliationVerdictRecord,
   type OrchestrationVerificationRecord,
   type OrchestrationRunIntegrationStatus,
   type OrchestrationRunRecord,
@@ -1147,6 +1148,7 @@ export class OrchestrationLifecycleStore extends OrchestrationStoreSlice {
     reviewSnapshotOid?: string | null;
     reviewBaseCommit?: string | null;
     reviewRound?: number;
+    reviewRoundLimit?: number;
     ownsPane?: boolean;
     cliId?: string | null;
     model?: string | null;
@@ -1293,6 +1295,7 @@ export class OrchestrationLifecycleStore extends OrchestrationStoreSlice {
       ...(input.reviewSnapshotOid ? { reviewSnapshotOid: input.reviewSnapshotOid } : {}),
       ...(input.reviewBaseCommit ? { reviewBaseCommit: input.reviewBaseCommit } : {}),
       ...(typeof input.reviewRound === 'number' && input.reviewRound > 0 ? { reviewRound: input.reviewRound } : {}),
+      ...(typeof input.reviewRoundLimit === 'number' && input.reviewRoundLimit > 0 ? { reviewRoundLimit: input.reviewRoundLimit } : {}),
       taskKind: input.taskKind,
       ownsPane: input.ownsPane ?? false,
       cliId: input.cliId ?? null,
@@ -1621,6 +1624,20 @@ export class OrchestrationLifecycleStore extends OrchestrationStoreSlice {
     if (failure === 'unknown_acceptance') ctx.stage = 'needs_reconciliation';
     ctx.updatedAt = this.now();
     this.persist();
+  }
+
+  /** Writes a reconciliation verdict once; a second verdict for the same dispatch is refused. */
+  recordDispatchReconciliation(dispatchId: string, record: Omit<OrchestrationReconciliationVerdictRecord, 'at'>): OrchestrationDispatchRecord {
+    const dispatch = this.state.dispatches.get(dispatchId);
+    if (!dispatch) throw new OrchestrationError('dispatch_not_found', `Dispatch not found: ${dispatchId}`);
+    if (dispatch.reconciliation) {
+      throw new OrchestrationError('operation_rejected', `Dispatch ${dispatchId} was already reconciled (${dispatch.reconciliation.verdict}).`,
+        { code: 'already_reconciled', verdict: dispatch.reconciliation.verdict });
+    }
+    dispatch.reconciliation = { ...record, summary: this.security.redactDispatchCredentials(record.summary).slice(0, 1_000), at: this.now() };
+    dispatch.updatedAt = this.now();
+    this.persist();
+    return { ...dispatch };
   }
 
   recordReconciliationDiff(dispatchId: string, diff: string | null): void {

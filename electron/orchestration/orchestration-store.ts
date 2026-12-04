@@ -702,6 +702,12 @@ export class OrchestrationStore implements OrchestrationUnitOfWork {
     return this.lifecycle.recordCodexDeliveryFailure(dispatchId, failure);
   }
 
+  recordDispatchReconciliation(
+    ...args: Parameters<OrchestrationLifecycleStore['recordDispatchReconciliation']>
+  ): OrchestrationDispatchRecord {
+    return this.lifecycle.recordDispatchReconciliation(...args);
+  }
+
   recordReconciliationDiff(dispatchId: string, diff: string | null): void {
     return this.lifecycle.recordReconciliationDiff(dispatchId, diff);
   }
