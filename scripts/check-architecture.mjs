@@ -5,7 +5,7 @@
 
 import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
-import { basename, dirname, join, relative } from 'node:path';
+import { basename, dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import ts from 'typescript';
 
@@ -43,6 +43,65 @@ const FORBIDDEN_SUB_STORE_RUNTIME_IMPORTS = new Set([
   './orchestration-service.js',
   './orchestration-service.ts',
 ]);
+
+/**
+ * Audited Golden Kernel modules inside `electron/orchestration/` that `electron/swarm/` is
+ * permitted to import (docs/swarm-v2-architecture.md §3.1). Every other module in
+ * `electron/orchestration/` is legacy v1 runtime and must stay unreachable from `electron/swarm/`.
+ */
+export const SWARM_ALLOWED_ORCHESTRATION_KERNELS = new Set([
+  // Kernel 1: Multi-CLI session & process drivers
+  'agent-session-driver',
+  'codex-app-server-pilot',
+  'headless-workers',
+  'agent-roster',
+  'worker-launch-catalog',
+  'codex-catalog',
+  'worker-timeline',
+  'handoff-timeline-digest',
+  'windows-codex-job',
+  'orchestration-bin-shim',
+  // Kernel 2: Git worktree / base-sync / cleanup safety
+  'worker-git-integration',
+  'worker-base-sync',
+  'worker-worktree-placement',
+  'cleanup-outbox',
+  'cleanup-git-executor',
+  // Kernel 3: Host verification, permission/review policy & blind-review brief
+  'verification-config',
+  'verification-runner',
+  'verification-service',
+  'permission-policy',
+  'permission-approvals',
+  'worker-native-questions',
+  'adversarial-review',
+  'review-policy',
+  // Kernel 4: Idempotency, schema migrations & shared value types/errors
+  'request-idempotency',
+  'orchestration-state-migrations',
+  'orchestration-types',
+]);
+
+/**
+ * Small pure helper modules in `electron/orchestration/` that Golden Kernels may internally depend
+ * on, without exposing legacy v1 orchestration runtime/store/service logic.
+ */
+export const GOLDEN_KERNEL_INTERNAL_HELPERS = new Set([
+  'mcp-tool-permissions',
+  'codex-thread-history',
+  'worker-brief-context',
+  'worker-dispatch-preamble',
+]);
+
+function stripModuleExt(pathText) {
+  return pathText.replace(/\.(ts|tsx|mts|cts|js|mjs|cjs)$/, '');
+}
+
+function resolveRepoRelativeTarget(root, fromFile, specifier) {
+  if (!specifier.startsWith('.')) return null;
+  const resolved = resolve(dirname(fromFile), specifier);
+  return stripModuleExt(relative(root, resolved).replace(/\\/g, '/'));
+}
 
 const FORBIDDEN_TRACKED_PATH_PATTERNS = [
   /^\.codex-pilot-test-[^/]+(\/|$)/,
@@ -146,16 +205,32 @@ export function checkArchitecture({ repoRoot, trackedFiles } = {}) {
   const violations = [];
   const rel = (full) => relative(root, full).replace(/\\/g, '/');
 
-  // 1. Orchestration sub-service & sub-store runtime import boundaries.
+  // 1. Orchestration sub-service, sub-store, Golden Kernel purity & Strangler boundaries.
   const orchDir = join(root, 'electron', 'orchestration');
   if (existsSync(orchDir)) {
     for (const fullPath of walkSourceFiles(orchDir)) {
       const name = basename(fullPath);
+      const stem = stripModuleExt(name);
+      const isGoldenKernel = SWARM_ALLOWED_ORCHESTRATION_KERNELS.has(stem) || GOLDEN_KERNEL_INTERNAL_HELPERS.has(stem);
       const text = readFileSync(fullPath, 'utf8');
       const imports = collectImports(fullPath, text);
       for (const imp of imports) {
         if (/^electron(?:\/|$)/.test(imp.specifier) || imp.specifier === 'node:sqlite') {
           violations.push(`${rel(fullPath)}:${imp.line}: orchestration must not import ${imp.specifier}`);
+        }
+        const target = resolveRepoRelativeTarget(root, fullPath, imp.specifier);
+        if (target && (target === 'electron/swarm' || target.startsWith('electron/swarm/'))) {
+          violations.push(
+            `${rel(fullPath)}:${imp.line}: Legacy orchestration module "${name}" must not import Swarm module "${imp.specifier}".`,
+          );
+        }
+        if (isGoldenKernel && target && target.startsWith('electron/orchestration/')) {
+          const targetModule = target.slice('electron/orchestration/'.length);
+          if (!SWARM_ALLOWED_ORCHESTRATION_KERNELS.has(targetModule) && !GOLDEN_KERNEL_INTERNAL_HELPERS.has(targetModule)) {
+            violations.push(
+              `${rel(fullPath)}:${imp.line}: Golden kernel module "${name}" must not import legacy orchestration module "${imp.specifier}" (keep kernel interfaces decoupled from v1 runtime/store).`,
+            );
+          }
         }
       }
       if (!ORCHESTRATION_SUB_SERVICES.has(name) && !ORCHESTRATION_SUB_STORES.has(name)) continue;
@@ -168,6 +243,42 @@ export function checkArchitecture({ repoRoot, trackedFiles } = {}) {
           violations.push(
             `${rel(fullPath)}:${imp.line}: ${roleLabel} "${name}" must not runtime-import "${imp.specifier}" (use \`import type\` and reach collaborators via its explicit Host/Context interface).`,
           );
+        }
+      }
+    }
+  }
+
+  // 1b. Swarm 2.0 (`electron/swarm/`) boundary checks: headless purity + strict Golden Kernel allowlist.
+  const swarmDir = join(root, 'electron', 'swarm');
+  if (existsSync(swarmDir)) {
+    for (const fullPath of walkSourceFiles(swarmDir)) {
+      const text = readFileSync(fullPath, 'utf8');
+      for (const imp of collectImports(fullPath, text)) {
+        if (/^electron(?:\/|$)/.test(imp.specifier) || imp.specifier === 'node:sqlite') {
+          violations.push(`${rel(fullPath)}:${imp.line}: swarm must not import ${imp.specifier}`);
+          continue;
+        }
+        if (/(^|\/)dist-electron(\/|$)/.test(imp.specifier)) {
+          violations.push(`${rel(fullPath)}:${imp.line}: swarm must not import compiled output "${imp.specifier}".`);
+          continue;
+        }
+        const target = resolveRepoRelativeTarget(root, fullPath, imp.specifier);
+        if (!target) continue;
+        if (target === 'electron/main' || target === 'electron/ipc' || target.startsWith('electron/ipc/')) {
+          violations.push(`${rel(fullPath)}:${imp.line}: swarm must not import main/IPC module "${imp.specifier}".`);
+        } else if (target === 'src' || target.startsWith('src/')) {
+          violations.push(`${rel(fullPath)}:${imp.line}: swarm must not import renderer module "${imp.specifier}".`);
+        } else if (!imp.isTypeOnly && target === 'electron/store') {
+          violations.push(
+            `${rel(fullPath)}:${imp.line}: swarm must not runtime-import Electron-coupled "${imp.specifier}" (inject settings via host callbacks or use \`import type\`).`,
+          );
+        } else if (target === 'electron/orchestration' || target.startsWith('electron/orchestration/')) {
+          const orchTarget = target.slice('electron/orchestration/'.length);
+          if (!SWARM_ALLOWED_ORCHESTRATION_KERNELS.has(orchTarget)) {
+            violations.push(
+              `${rel(fullPath)}:${imp.line}: swarm must not import legacy orchestration module "${imp.specifier}" (only audited Golden Kernel modules are allowed).`,
+            );
+          }
         }
       }
     }

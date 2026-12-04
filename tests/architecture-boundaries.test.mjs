@@ -6,7 +6,7 @@ import test from 'node:test';
 import { build } from 'esbuild';
 import ts from 'typescript';
 import { ipcMain } from 'electron';
-import { checkArchitecture } from '../scripts/check-architecture.mjs';
+import { checkArchitecture, SWARM_ALLOWED_ORCHESTRATION_KERNELS } from '../scripts/check-architecture.mjs';
 import { registerOrchestrationIpc } from '../dist-electron/ipc/orchestration.js';
 import { buildRunOverview } from '../dist-electron/orchestration/run-overview.js';
 
@@ -78,6 +78,112 @@ test('architecture check passes on the repository and catches boundary & hygiene
     assert.ok(synthetic.violations.some((v) => v.includes('../../electron/main.js')));
     assert.ok(synthetic.violations.some((v) => v.includes('IDEMPOTENT_ACTIONS is out of sync')));
     assert.ok(synthetic.violations.some((v) => v.includes('.codex-pilot-test-abc123/state.json')));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('architecture check enforces electron/swarm boundaries and Golden Kernel purity', () => {
+  // Every audited Golden Kernel listed in SWARM_ALLOWED_ORCHESTRATION_KERNELS must exist in the repo.
+  for (const stem of SWARM_ALLOWED_ORCHESTRATION_KERNELS) {
+    const filePath = join(repoRoot, 'electron', 'orchestration', `${stem}.ts`);
+    assert.ok(readFileSync(filePath, 'utf8').length > 0, `expected Golden Kernel file ${stem}.ts`);
+  }
+
+  const dir = mkdtempSync(join(tmpdir(), 'aha-swarm-arch-check-'));
+  try {
+    mkdirSync(join(dir, 'electron', 'swarm', 'sub'), { recursive: true });
+    mkdirSync(join(dir, 'electron', 'orchestration'), { recursive: true });
+    mkdirSync(join(dir, 'electron', 'persistence'), { recursive: true });
+    mkdirSync(join(dir, 'electron', 'agent-drivers'), { recursive: true });
+    mkdirSync(join(dir, 'src'), { recursive: true });
+
+    // Clean Swarm file using only audited Golden Kernels, persistence, drivers, and type-only store import -> allowed.
+    writeFileSync(
+      join(dir, 'electron', 'swarm', 'good-swarm.ts'),
+      [
+        `import type { OrchestrationSettings } from '../store.js';`,
+        `import { previewWorkerBaseSync } from '../orchestration/worker-base-sync.js';`,
+        `import { OrchestrationVerificationService } from '../orchestration/verification-service.js';`,
+        `import { CleanupOutbox } from '../orchestration/cleanup-outbox.js';`,
+        `import { executeCleanup } from '../orchestration/cleanup-git-executor.js';`,
+        `import { evaluateAdversarialVerdict } from '../orchestration/adversarial-review.js';`,
+        `import { beginDurableRequest } from '../orchestration/request-idempotency.js';`,
+        `import { VersionedSnapshotRepository } from '../persistence/versioned-snapshot-repository.js';`,
+        `import { launchHeadlessWorkerDriver } from '../agent-drivers/driver-registry.js';`,
+        `export type Settings = OrchestrationSettings;`,
+        `export const ok = [previewWorkerBaseSync, OrchestrationVerificationService, CleanupOutbox, executeCleanup, evaluateAdversarialVerdict, beginDurableRequest, VersionedSnapshotRepository, launchHeadlessWorkerDriver];`,
+      ].join('\n'),
+    );
+
+    // Forbidden Swarm imports: electron, node:sqlite, legacy orchestration (runtime + type-only), ipc, main, runtime store, src, dist-electron.
+    writeFileSync(
+      join(dir, 'electron', 'swarm', 'bad-swarm.ts'),
+      [
+        `import { app } from 'electron';`,
+        `import sqlite from 'node:sqlite';`,
+        `import type { OrchestrationService } from '../orchestration/orchestration-service.js';`,
+        `import { OrchestrationStore } from '../orchestration/orchestration-store.js';`,
+        `import { guardCleanup } from '../orchestration/cleanup-git.js';`,
+        `import { registerOrchestrationIpc } from '../ipc/orchestration.js';`,
+        `import { mainBoot } from '../main.js';`,
+        `import { loadSettings } from '../store.js';`,
+        `import { App } from '../../src/App.js';`,
+        `import { compiled } from '../../dist-electron/main.js';`,
+        `export type Svc = OrchestrationService;`,
+        `export const bad = [app, sqlite, OrchestrationStore, guardCleanup, registerOrchestrationIpc, mainBoot, loadSettings, App, compiled];`,
+      ].join('\n'),
+    );
+
+    // Nested Swarm file attempting deep relative import of legacy sub-service -> rejected.
+    writeFileSync(
+      join(dir, 'electron', 'swarm', 'sub', 'nested-bad.ts'),
+      `import { OrchestrationWorkerLifecycleService } from '../../orchestration/worker-lifecycle-service.js';\nexport const x = OrchestrationWorkerLifecycleService;\n`,
+    );
+
+    // Legacy orchestration reverse-importing electron/swarm -> rejected (one-way Strangler boundary).
+    writeFileSync(
+      join(dir, 'electron', 'orchestration', 'legacy-reverse.ts'),
+      `import { ok } from '../swarm/good-swarm.js';\nexport const r = ok;\n`,
+    );
+
+    // Golden Kernel module importing legacy orchestration store / lifecycle-graph -> rejected (even type-only).
+    writeFileSync(
+      join(dir, 'electron', 'orchestration', 'verification-service.ts'),
+      `import type { OrchestrationStore } from './orchestration-store.js';\nimport { ACTIVE_DISPATCH_STATUSES } from './orchestration-lifecycle-graph.js';\nexport type S = OrchestrationStore;\nexport const a = ACTIVE_DISPATCH_STATUSES;\n`,
+    );
+
+    const result = checkArchitecture({ repoRoot: dir, trackedFiles: [] });
+    assert.equal(result.ok, false);
+
+    // good-swarm.ts must have zero violations.
+    assert.equal(
+      result.violations.some((v) => v.includes('good-swarm.ts')),
+      false,
+      `unexpected violations for good-swarm.ts: ${result.violations.join('\n')}`,
+    );
+
+    // bad-swarm.ts violations.
+    assert.ok(result.violations.some((v) => v.includes('bad-swarm.ts') && v.includes('electron')));
+    assert.ok(result.violations.some((v) => v.includes('bad-swarm.ts') && v.includes('node:sqlite')));
+    assert.ok(result.violations.some((v) => v.includes('bad-swarm.ts') && v.includes('orchestration-service.js')));
+    assert.ok(result.violations.some((v) => v.includes('bad-swarm.ts') && v.includes('orchestration-store.js')));
+    assert.ok(result.violations.some((v) => v.includes('bad-swarm.ts') && v.includes('cleanup-git.js')));
+    assert.ok(result.violations.some((v) => v.includes('bad-swarm.ts') && v.includes('../ipc/orchestration.js')));
+    assert.ok(result.violations.some((v) => v.includes('bad-swarm.ts') && v.includes('../main.js')));
+    assert.ok(result.violations.some((v) => v.includes('bad-swarm.ts') && v.includes('../store.js')));
+    assert.ok(result.violations.some((v) => v.includes('bad-swarm.ts') && v.includes('../../src/App.js')));
+    assert.ok(result.violations.some((v) => v.includes('bad-swarm.ts') && v.includes('../../dist-electron/main.js')));
+
+    // Nested swarm file violation.
+    assert.ok(result.violations.some((v) => v.includes('nested-bad.ts') && v.includes('worker-lifecycle-service.js')));
+
+    // Legacy reverse-import violation.
+    assert.ok(result.violations.some((v) => v.includes('legacy-reverse.ts') && v.includes('../swarm/good-swarm.js')));
+
+    // Golden Kernel purity violations (both type-only store import and runtime lifecycle-graph import).
+    assert.ok(result.violations.some((v) => v.includes('verification-service.ts') && v.includes('./orchestration-store.js')));
+    assert.ok(result.violations.some((v) => v.includes('verification-service.ts') && v.includes('./orchestration-lifecycle-graph.js')));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
