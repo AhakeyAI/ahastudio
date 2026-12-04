@@ -71,8 +71,10 @@ export function summarizeVerificationForReview(
   if (!record || record.status === 'queued' || record.status === 'running') {
     return { status: 'none' };
   }
-  const commandSummaries = record.results.map((r) =>
-    `${!r.required || (r.exitCode === 0 && !r.timedOut) ? 'PASS' : 'FAIL'} ${r.name}${r.required ? '' : ' (optional)'}: ${r.timedOut ? 'timed out' : `exit ${r.exitCode ?? 'n/a'}`} (${Math.round(r.durationMs / 100) / 10}s)`);
+  const commandSummaries = record.results.map((r) => {
+    const outcome = r.exitCode === 0 && !r.timedOut ? 'PASS' : r.required ? 'FAIL' : 'WARN';
+    return `${outcome} ${r.name}${r.required ? '' : ' (optional)'}: ${r.timedOut ? 'timed out' : `exit ${r.exitCode ?? 'n/a'}`} (${Math.round(r.durationMs / 100) / 10}s)`;
+  });
   const failedLines: string[] = [];
   if (record.error) failedLines.push(record.error);
   for (const r of record.results) {
@@ -110,7 +112,7 @@ export function formatHostVerificationForReview(
 
 export function normalizeReviewFindings(raw: unknown): OrchestrationReviewFinding[] {
   if (!Array.isArray(raw)) return [];
-  const out: OrchestrationReviewFinding[] = [];
+  const all: OrchestrationReviewFinding[] = [];
   for (const item of raw) {
     if (!item || typeof item !== 'object') continue;
     const rec = item as Record<string, unknown>;
@@ -122,16 +124,21 @@ export function normalizeReviewFindings(raw: unknown): OrchestrationReviewFindin
     const evidence = typeof rec.evidence === 'string' ? rec.evidence.trim().slice(0, 1200) : '';
     const fix = typeof rec.fix === 'string' ? rec.fix.trim().slice(0, 800) : '';
     if (!title && !evidence) continue;
-    out.push({
+    all.push({
       severity,
       location: location || '(unspecified)',
       title: title || evidence.slice(0, 120),
       evidence: evidence || title,
       ...(fix ? { fix } : {}),
     });
-    if (out.length >= MAX_FINDINGS) break;
   }
-  return out;
+  if (all.length <= MAX_FINDINGS) return all;
+  // When truncating, keep blocking severities (P0 > P1) ahead of advisory P2 items so high-severity
+  // findings can never be crowded out by P2 noise.
+  const p0 = all.filter((f) => f.severity === 'P0');
+  const p1 = all.filter((f) => f.severity === 'P1');
+  const p2 = all.filter((f) => f.severity === 'P2');
+  return [...p0, ...p1, ...p2].slice(0, MAX_FINDINGS);
 }
 
 /**
@@ -165,9 +172,23 @@ export function evaluateAdversarialVerdict(input: {
   let overriddenByWorkspaceIntegrity = false;
   let downgradedFromP2OnlyReject = false;
 
+  const rawFindings = Array.isArray(input.findings) ? input.findings : [];
+  const allRawExplicitP2 =
+    rawFindings.length > 0 &&
+    rawFindings.every((item) => {
+      if (!item || typeof item !== 'object') return false;
+      const rec = item as unknown as Record<string, unknown>;
+      const rawSev = typeof rec.severity === 'string' ? rec.severity.trim().toUpperCase() : '';
+      const hasContent =
+        (typeof rec.title === 'string' && rec.title.trim().length > 0) ||
+        (typeof rec.evidence === 'string' && rec.evidence.trim().length > 0);
+      return rawSev === 'P2' && hasContent;
+    });
+
   if (
     input.downgradeP2OnlyReject === true &&
     input.verdict === 'reject' &&
+    allRawExplicitP2 &&
     blockingFindings.length === 0 &&
     advisoryFindings.length > 0 &&
     !input.mutatedWorkspace &&

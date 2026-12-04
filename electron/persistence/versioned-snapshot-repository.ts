@@ -483,6 +483,14 @@ export class VersionedSnapshotRepository<TPersisted extends { version: number }>
           );
           return null;
         }
+        let recovery: string | null = null;
+        if (candidate !== filePath) {
+          const quarantined = this.quarantineUnreadablePrimary(filePath);
+          recovery =
+            `Primary snapshot unreadable; recovered from ${candidate}` +
+            (quarantined ? `; primary quarantined to ${quarantined}` : '');
+          console.warn(`${this.logPrefix} ${recovery}`);
+        }
         this.saveGenerationalBackup(filePath, raw);
         this.getWriter()?.primeCommittedContent(null);
         try {
@@ -490,7 +498,10 @@ export class VersionedSnapshotRepository<TPersisted extends { version: number }>
         } catch (error) {
           console.warn(`${this.logPrefix} failed to write migrated snapshot:`, error);
         }
-        return null;
+        if (recovery) {
+          this.setLoadNotice('recovered_from_backup', recovery);
+        }
+        return recovery;
       }
 
       try {

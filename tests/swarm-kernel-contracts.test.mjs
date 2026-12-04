@@ -27,6 +27,7 @@ import { cleanupBranchOid, executeCleanup, isVerificationWorktreePath } from '..
 import { CleanupAttention, CleanupOutbox } from '../dist-electron/orchestration/cleanup-outbox.js';
 import { CodexAppServerPilot } from '../dist-electron/orchestration/codex-app-server-pilot.js';
 import { ahaToolDecision } from '../dist-electron/orchestration/headless-workers.js';
+import { PermissionApprovalManager } from '../dist-electron/orchestration/permission-approvals.js';
 import { evaluatePermissionRequest } from '../dist-electron/orchestration/permission-policy.js';
 import {
   beginDurableRequest,
@@ -591,6 +592,44 @@ test('Kernel 3: evaluateAdversarialVerdict P2-only reject downgrade enforces all
   assert.equal(unverified.effectiveVerdict, 'reject');
   assert.equal(unverified.downgradedFromP2OnlyReject, false);
 
+  // 5. Unknown severity (e.g. CRITICAL) MUST NOT be coerced to P2 and downgraded to pass.
+  const unknownSeverity = evaluateAdversarialVerdict({
+    verdict: 'reject',
+    findings: [{ severity: 'CRITICAL', location: 'src/auth.ts:1', title: 'Auth bypass', evidence: 'Missing check' }],
+    downgradeP2OnlyReject: true,
+  });
+  assert.equal(unknownSeverity.effectiveVerdict, 'reject');
+  assert.equal(unknownSeverity.downgradedFromP2OnlyReject, false);
+
+  // 6. Malformed/dropped P0 item alongside a P2 MUST NOT downgrade to pass.
+  const malformedBlocking = evaluateAdversarialVerdict({
+    verdict: 'reject',
+    findings: [{ severity: 'P0', location: 'src/auth.ts:1', title: '', evidence: '' }, ...p2],
+    downgradeP2OnlyReject: true,
+  });
+  assert.equal(malformedBlocking.effectiveVerdict, 'reject');
+  assert.equal(malformedBlocking.downgradedFromP2OnlyReject, false);
+
+  // 7. A P0 finding after 25 P2 findings MUST NOT be truncated out by MAX_FINDINGS (both reject downgrade and pass override).
+  const manyP2PlusP0 = [
+    ...Array.from({ length: 25 }, (_, i) => ({
+      severity: 'P2',
+      location: `src/f${i}.ts:1`,
+      title: `Nit ${i}`,
+      evidence: `Minor style ${i}`,
+    })),
+    { severity: 'P0', location: 'src/core.ts:99', title: 'Data loss', evidence: 'Truncates file' },
+  ];
+  const rejectWithLateP0 = evaluateAdversarialVerdict({ verdict: 'reject', findings: manyP2PlusP0, downgradeP2OnlyReject: true });
+  assert.equal(rejectWithLateP0.effectiveVerdict, 'reject');
+  assert.equal(rejectWithLateP0.downgradedFromP2OnlyReject, false);
+  assert.equal(rejectWithLateP0.blockingFindings.length, 1);
+
+  const passWithLateP0 = evaluateAdversarialVerdict({ verdict: 'pass', findings: manyP2PlusP0 });
+  assert.equal(passWithLateP0.effectiveVerdict, 'reject');
+  assert.equal(passWithLateP0.overriddenByBlockingFindings, true);
+  assert.equal(passWithLateP0.blockingFindings.length, 1);
+
   // Board formatting surfaces the P2 downgrade explicitly.
   const boardText = formatReviewVerdictForBoard({
     targetRole: 'integration',
@@ -621,6 +660,8 @@ test('Kernel 3: host verification evidence injects cleanly into blind-review bri
   const formatted = formatHostVerificationForReview(evidence);
   assert.ok(formatted?.includes('Status: passed'));
   assert.ok(formatted?.includes('PASS typecheck'));
+  assert.ok(formatted?.includes('WARN lint (optional): exit 1'));
+  assert.equal(formatted?.includes('PASS lint'), false, 'failed optional command must not be labeled PASS');
 
   const runBrief = buildRunAdversarialReviewTask({
     runId: 'swarm-1',
@@ -726,6 +767,174 @@ test('Kernel 3: permission policy custom blockedInstruction and WorkerNativeQues
   assert.deepEqual(await pending, { answers: { q1: ['safe'] } });
 });
 
+test('Kernel 3: PermissionApprovalManager drives Swarm members (status="working") without OrchestrationStore or AgentStatusStore', async (t) => {
+  const worktree = mkdtempSync(join(tmpdir(), 'aha-swarm-perm-wt-'));
+  t.after(() => rmSync(worktree, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+
+  const alerts = [];
+  const changed = [];
+  const member = {
+    id: 'member-parser',
+    taskId: 'swarm-1',
+    runId: 'swarm-1',
+    assigneeHandle: 'swarm-parser',
+    cliId: 'claude',
+    status: 'working',
+  };
+
+  let policySettings = {
+    whitelistReadOnly: true,
+    whitelistVerification: false,
+    unattended: true,
+    autoDenyAlertThreshold: 2,
+  };
+  const approvals = new PermissionApprovalManager({
+    evaluatePolicy: (_target, facts) =>
+      evaluatePermissionRequest(facts, {
+        settings: policySettings,
+        worktreePath: worktree,
+        verificationCommands: [],
+        blockedInstruction: 'Post @coordinator on the Swarm board with the exact command needed.',
+      }),
+    autoDenyAlertThreshold: () => policySettings.autoDenyAlertThreshold,
+    onAutoDenyAlert: (alert) => alerts.push(alert),
+    onApprovalChanged: (approval) => changed.push(approval),
+  });
+  t.after(() => approvals.dispose());
+
+  const ac = new AbortController();
+  // Whitelisted read-only command auto-approves cleanly.
+  const allowed = await approvals.holdCodexRequest(member, {
+    method: 'item/commandExecution/requestApproval',
+    toolInput: 'git status',
+    command: 'git status',
+    cwd: worktree,
+    signal: ac.signal,
+  });
+  assert.deepEqual(allowed, { allow: true });
+  assert.equal(approvals.consecutiveAutoDenials(member.assigneeHandle), 0);
+
+  // Two consecutive unattended denials trigger onAutoDenyAlert without any v1 mailbox or OrchestrationStore.
+  const deny1 = await approvals.holdCodexRequest(member, {
+    method: 'item/commandExecution/requestApproval',
+    toolInput: 'rm -rf /tmp/x',
+    command: 'rm -rf /tmp/x',
+    cwd: worktree,
+    signal: ac.signal,
+  });
+  assert.equal(deny1.allow, false);
+  assert.ok(deny1.reason?.includes('Post @coordinator on the Swarm board'));
+  assert.equal(alerts.length, 0);
+
+  const deny2 = await approvals.holdCodexRequest(member, {
+    method: 'item/commandExecution/requestApproval',
+    toolInput: 'curl https://example.com',
+    command: 'curl https://example.com',
+    cwd: worktree,
+    signal: ac.signal,
+  });
+  assert.equal(deny2.allow, false);
+  assert.equal(alerts.length, 1);
+  assert.equal(alerts[0].streak, 2);
+  assert.equal(alerts[0].target.id, 'member-parser');
+
+  // Switch off unattended -> manual hold, list, approve, and deny work standalone.
+  policySettings = { ...policySettings, unattended: false };
+  const heldPromise = approvals.holdCodexRequest(member, {
+    method: 'item/commandExecution/requestApproval',
+    toolInput: 'npm publish',
+    command: 'npm publish',
+    cwd: worktree,
+    signal: ac.signal,
+  });
+  const pendingList = approvals.listOpenApprovals({ runId: 'swarm-1' });
+  assert.equal(pendingList.length, 1);
+  assert.equal(pendingList[0].provider, 'claude');
+  approvals.approve({ id: pendingList[0].approvalId, from: 'user' });
+  assert.deepEqual(await heldPromise, { allow: true });
+  assert.equal(approvals.listOpenApprovals({ runId: 'swarm-1' }).length, 0);
+  assert.ok(changed.some((a) => a.status === 'approved' && a.resolvedBy === 'user'));
+});
+
+test('Kernel 3: OrchestrationVerificationService cleans up worktree and resolves waitFor even if announceVerification throws', async (t) => {
+  const { repo, head } = makeTempRepo(t, 'aha-swarm-k3-err-');
+  const records = new Map();
+  let seq = 0;
+  const cleanupIntents = [];
+
+  const minimalStore = {
+    isReadOnly: () => false,
+    listVerifications: (filter = {}) =>
+      [...records.values()].filter(
+        (r) => (!filter.runId || r.runId === filter.runId) && (!filter.scope || r.scope === filter.scope),
+      ),
+    getVerification: (id) => records.get(id),
+    createVerification: (input) => {
+      const rec = {
+        ...input,
+        id: `sv-err-${++seq}`,
+        status: 'queued',
+        results: [],
+        createdAt: new Date(1_700_000_000_000 + seq * 1000).toISOString(),
+        startedAt: null,
+        endedAt: null,
+        announcedAt: null,
+        hostId: 'local',
+      };
+      records.set(rec.id, rec);
+      return { ...rec };
+    },
+    updateVerification: (id, patch) => {
+      const cur = records.get(id);
+      if (!cur) return undefined;
+      const next = { ...cur, ...patch };
+      records.set(id, next);
+      return { ...next };
+    },
+    runMutation: (fn) => fn(),
+    flushDurable: async () => {},
+  };
+
+  const service = new OrchestrationVerificationService({
+    store: minimalStore,
+    cleanup: {
+      submit: async (intent) => {
+        cleanupIntents.push(intent);
+        rmSync(intent.worktreePath, { recursive: true, force: true });
+        return { removed: true, removedBranch: false };
+      },
+    },
+    getConfig: (repoPath) =>
+      repoPath === repo
+        ? {
+            policy: 'required',
+            commands: [{ name: 'ok', command: `"${process.execPath}" -e "process.exit(0)"`, timeoutMs: 15_000, required: true }],
+            copyIgnored: [],
+          }
+        : null,
+    emitChanged: () => {},
+    announceVerification: () => () => {
+      throw new Error('simulated post-flush notifier failure');
+    },
+    disposed: () => false,
+    now: () => 1_700_000_200_000,
+  });
+  t.after(() => service.dispose());
+
+  const queued = service.enqueue({
+    scope: 'run',
+    runId: 'swarm-err',
+    dispatchId: null,
+    snapshotOid: head,
+    repoRootPath: repo,
+    trigger: 'manual',
+    actor: 'coordinator',
+  });
+  const settled = await service.waitFor(queued.id);
+  assert.equal(settled?.status, 'passed');
+  assert.equal(cleanupIntents.length, 1, 'detached verification worktree must still be cleaned up');
+});
+
 // ---------------------------------------------------------------------------
 // Kernel 4: VersionedSnapshotRepository + Durable Request Idempotency
 // ---------------------------------------------------------------------------
@@ -826,9 +1035,39 @@ test('Kernel 4: VersionedSnapshotRepository supports standalone swarm-state.json
   await assert.rejects(repoOld.flushDurable(), (err) => err instanceof SnapshotReadOnlyError && err.code === 'state_read_only');
   repoOld.close();
   assert.equal(JSON.parse(readFileSync(file, 'utf8')).version, 2);
+
+  // 4. Corrupt primary + valid older-schema .bak -> quarantines corrupt primary, migrates .bak v1 -> v2, reports recovered_from_backup.
+  const dirBakMig = mkdtempSync(join(tmpdir(), 'aha-swarm-k4-bakmig-'));
+  t.after(() => rmSync(dirBakMig, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+  const bakMigFile = join(dirBakMig, 'swarm-state.json');
+  writeFileSync(bakMigFile, '{corrupt-primary', 'utf8');
+  writeFileSync(`${bakMigFile}.bak`, JSON.stringify({ version: 1, sessions: [{ id: 'sw-bak', title: 'From bak' }] }), 'utf8');
+  let bakMigSessions = [];
+  const repoBakMig = new VersionedSnapshotRepository({
+    resolveFile: () => bakMigFile,
+    version: 2,
+    migrations: {
+      1: (state) => ({
+        ...state,
+        sessions: state.sessions.map((s) => ({ ...s, migratedFromBak: true })),
+      }),
+    },
+    exportSnapshot: () => ({ version: 2, sessions: bakMigSessions }),
+    resetState: () => { bakMigSessions = []; },
+    logPrefix: '[swarm]',
+    migrationLabel: 'swarm state',
+  });
+  const bakMigNotice = repoBakMig.load((parsed) => { bakMigSessions = parsed.sessions ?? []; });
+  assert.ok(bakMigNotice?.includes('swarm-state.json.bak'));
+  assert.equal(repoBakMig.getPersistenceHealth().status, 'recovered_from_backup');
+  assert.equal(existsSync(join(dirBakMig, 'swarm-state.v1.json')), true);
+  assert.ok(readdirSync(dirBakMig).some((n) => n.startsWith('swarm-state.json.corrupt-')));
+  assert.deepEqual(bakMigSessions, [{ id: 'sw-bak', title: 'From bak', migratedFromBak: true }]);
+  assert.equal(JSON.parse(readFileSync(bakMigFile, 'utf8')).version, 2);
+  repoBakMig.close();
 });
 
-test('Kernel 4: beginDurableRequest / finishDurableRequest enforce crash-safe idempotency on standalone Swarm store', async (t) => {
+test('Kernel 4: beginDurableRequest / finishDurableRequest enforce crash-safe idempotency on standalone Swarm store (including defensive-copy stores)', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'aha-swarm-idemp-'));
   t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const file = join(dir, 'swarm-state.json');
@@ -843,8 +1082,9 @@ test('Kernel 4: beginDurableRequest / finishDurableRequest enforce crash-safe id
     });
     repo.load((parsed) => { receipts = parsed.receipts ?? []; });
     const store = {
-      getReceipts: () => receipts,
-      setReceipts: (next) => { receipts = next; },
+      // Defensive copies on both read and write — proves helpers never rely on aliasing a mutable array.
+      getReceipts: () => receipts.map((r) => ({ ...r })),
+      setReceipts: (next) => { receipts = next.map((r) => ({ ...r })); },
       now: () => 1_700_000_000_000,
       persist: () => repo.persist(),
       flushDurable: () => repo.flushDurable(),

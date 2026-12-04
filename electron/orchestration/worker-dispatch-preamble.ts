@@ -1,5 +1,8 @@
 import { formatAgentPromptPayload, sanitizeBracketedPasteText } from '../agent/agent-prompt-delivery.js';
+import { redactDispatchCapability } from '../agent-drivers/secret-redaction.js';
 import { PTY_INPUT_MAX_BYTES } from '../pty-input-limiter.js';
+
+export { redactDispatchCapability };
 import type { OrchestrationTaskContext } from './orchestration-types.js';
 import {
   BRIEF_FILE_MAX_BYTES,
@@ -56,17 +59,6 @@ export interface BuildDispatchPreambleResult {
  * brief file (outside the user's git worktree) or read through the CLI.
  */
 export const INLINE_SPEC_MAX_BYTES = 4_096;
-
-/**
- * Audit messages and previews are readable by other workers and the renderer, so they must never
- * carry the assignee's credential. Only the PTY write may contain the clear-text capability.
- */
-export function redactDispatchCapability(text: string, capability?: string | null): string {
-  if (!capability) {
-    return text;
-  }
-  return text.split(capability).join('<redacted>');
-}
 
 export function buildDispatchPreambleWithBrief(
   raw: BuildDispatchPreambleInput,

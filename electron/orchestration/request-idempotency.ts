@@ -212,7 +212,7 @@ export interface DurableRequestReceipt {
 }
 
 export interface DurableRequestReceiptStore {
-  getReceipts(): DurableRequestReceipt[];
+  getReceipts(): readonly DurableRequestReceipt[];
   setReceipts(receipts: DurableRequestReceipt[]): void;
   now(): number;
   persist(): void;
@@ -233,10 +233,10 @@ export async function beginDurableRequest(
   const ttlMs = options.ttlMs ?? DEFAULT_TTL_MS;
   const capacity = options.capacity ?? DEFAULT_CAPACITY;
   const now = store.now();
-  const active = store.getReceipts().filter((r) => now - r.createdAt < ttlMs);
-  store.setReceipts(active);
+  const active = store.getReceipts().filter((r) => now - r.createdAt < ttlMs).map((r) => ({ ...r }));
   const previous = active.find((r) => r.key === key);
   if (previous) {
+    store.setReceipts(active);
     if (previous.payloadHash !== payloadHash) {
       throw new OrchestrationError('request_mismatch', 'Request ID reused with different input');
     }
@@ -248,10 +248,14 @@ export async function beginDurableRequest(
   }
   if (active.length >= capacity) {
     const oldest = active.findIndex((r) => r.status === 'completed');
-    if (oldest < 0) throw new OrchestrationError('operation_rejected', '待核对的请求已达上限');
+    if (oldest < 0) {
+      store.setReceipts(active);
+      throw new OrchestrationError('operation_rejected', '待核对的请求已达上限');
+    }
     active.splice(oldest, 1);
   }
   active.push({ key, payloadHash, createdAt: now, status: 'started' });
+  store.setReceipts(active);
   store.persist();
   await store.flushDurable();
   return 'new';
@@ -263,11 +267,12 @@ export async function finishDurableRequest(
   key: string,
   completed: boolean,
 ): Promise<void> {
-  const receipts = store.getReceipts();
+  const receipts = store.getReceipts().map((r) => ({ ...r }));
   const index = receipts.findIndex((r) => r.key === key);
   if (index < 0) return;
   if (completed) receipts[index]!.status = 'completed';
   else receipts.splice(index, 1);
+  store.setReceipts(receipts);
   store.persist();
   await store.flushDurable();
 }

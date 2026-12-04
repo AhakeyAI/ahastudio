@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { basename, isAbsolute, normalize, relative, resolve, sep } from 'node:path';
 import { augmentedPath, resolveBinaryFromPath } from '../bin-resolve.js';
-import { isUncOrDevicePath } from '../ipc/shell-pty.js';
+import { isUncOrDevicePath } from '../shared/path-safety.js';
 
 const DEFAULT_TIMEOUT_MS = 20_000;
 const DEFAULT_MAX_BYTES = 4 * 1024 * 1024;

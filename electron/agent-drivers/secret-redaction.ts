@@ -26,3 +26,14 @@ export function ahaMcpSecrets(env: Readonly<Record<string, string>> | undefined)
   return [env.AHA_WORKER_TOKEN, env.AHA_SESSION_TOKEN, env.AHA_AGENT_HOOK_TOKEN]
     .filter((value): value is string => typeof value === 'string' && value.length > 0);
 }
+
+/**
+ * Audit messages and previews are readable by other workers and the renderer, so they must never
+ * carry a per-dispatch capability token.
+ */
+export function redactDispatchCapability(text: string, capability?: string | null): string {
+  if (!capability) {
+    return text;
+  }
+  return text.split(capability).join('<redacted>');
+}

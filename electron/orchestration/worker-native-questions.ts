@@ -6,7 +6,7 @@ import {
   type OrchestrationDispatchStage,
   type WorkerNativeQuestionPayload,
 } from './orchestration-types.js';
-import { redactDispatchCapability } from './worker-dispatch-preamble.js';
+import { redactDispatchCapability } from '../agent-drivers/secret-redaction.js';
 
 const DECLINE: AgentRuntimeResponse = { decision: 'decline' };
 

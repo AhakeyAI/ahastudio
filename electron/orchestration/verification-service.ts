@@ -356,35 +356,57 @@ export class OrchestrationVerificationService {
     terminalPatch: Partial<Pick<OrchestrationVerificationRecord, 'status' | 'results' | 'error' | 'endedAt'>>,
   ): Promise<void> {
     const { store } = this.host;
-    // Commit terminal status, observation fact and board post in one synchronous mutation so no
-    // observer can see a settled verification before its Coordinator notice exists in the store.
-    const settled = store.runMutation(() => {
-      const record = store.updateVerification(id, terminalPatch);
-      if (!record) return null;
-      const failed = verificationFailures(record);
-      store.appendObservationFact?.({
-        runId: record.runId, dispatchId: record.dispatchId, workerId: null, kind: 'verification',
-        data: {
-          verificationId: record.id, scope: record.scope, status: record.status, snapshotOid: record.snapshotOid,
-          configHash: record.configHash, policy: record.policy, trigger: record.trigger, actor: record.actor,
-          commands: record.results.length, failed: failed.map((r) => r.name).join(', ') || null,
-          durationMs: record.results.reduce((sum, r) => sum + r.durationMs, 0),
-        },
+    let settled: {
+      record: OrchestrationVerificationRecord;
+      announced: { message?: OrchestrationMessageRecord; postFlushNotify?: () => void } | null;
+    } | null = null;
+    try {
+      // Commit terminal status, observation fact and board post in one synchronous mutation so no
+      // observer can see a settled verification before its Coordinator notice exists in the store.
+      settled = store.runMutation(() => {
+        const record = store.updateVerification(id, terminalPatch);
+        if (!record) return null;
+        const failed = verificationFailures(record);
+        store.appendObservationFact?.({
+          runId: record.runId, dispatchId: record.dispatchId, workerId: null, kind: 'verification',
+          data: {
+            verificationId: record.id, scope: record.scope, status: record.status, snapshotOid: record.snapshotOid,
+            configHash: record.configHash, policy: record.policy, trigger: record.trigger, actor: record.actor,
+            commands: record.results.length, failed: failed.map((r) => r.name).join(', ') || null,
+            durationMs: record.results.reduce((sum, r) => sum + r.durationMs, 0),
+          },
+        });
+        const shouldAnnounce = record.status !== 'interrupted' || !this.host.disposed();
+        let announced: { message?: OrchestrationMessageRecord; postFlushNotify?: () => void } | null = null;
+        if (shouldAnnounce) {
+          try {
+            announced = this.recordAnnouncementInMutation(record);
+          } catch (error) {
+            console.warn('[verification] announcement mutation failed:', error);
+          }
+        }
+        return { record, announced };
       });
-      const shouldAnnounce = record.status !== 'interrupted' || !this.host.disposed();
-      const announced = shouldAnnounce ? this.recordAnnouncementInMutation(record) : null;
-      return { record, announced };
-    });
-    if (!settled) return this.settle(id);
-    await store.flushDurable().catch(() => {});
-    if (settled.announced?.postFlushNotify) {
-      settled.announced.postFlushNotify();
-    } else if (settled.announced?.message) {
-      this.host.notifyCoordinator?.(settled.record.runId, settled.announced.message);
+      if (!settled) return;
+      await store.flushDurable().catch(() => {});
+      if (settled.announced?.postFlushNotify) {
+        try {
+          settled.announced.postFlushNotify();
+        } catch (error) {
+          console.warn('[verification] post-flush announcement callback failed:', error);
+        }
+      } else if (settled.announced?.message) {
+        try {
+          this.host.notifyCoordinator?.(settled.record.runId, settled.announced.message);
+        } catch (error) {
+          console.warn('[verification] coordinator notification failed:', error);
+        }
+      }
+      await this.cleanupWorktree(settled.record);
+      this.host.emitChanged('verification:settled', settled.record.runId);
+    } finally {
+      this.settle(id);
     }
-    await this.cleanupWorktree(settled.record);
-    this.host.emitChanged('verification:settled', settled.record.runId);
-    this.settle(id);
   }
 
   private async cleanupWorktree(record: OrchestrationVerificationRecord): Promise<void> {
@@ -455,10 +477,20 @@ export class OrchestrationVerificationService {
   /** Posts the result to the Run board for the Coordinator, once per record. */
   private async announce(record: OrchestrationVerificationRecord): Promise<void> {
     if (this.host.announceVerification) {
-      const announced = this.host.store.runMutation(() => this.recordAnnouncementInMutation(record));
+      let announced: { message?: OrchestrationMessageRecord; postFlushNotify?: () => void } | null = null;
+      try {
+        announced = this.host.store.runMutation(() => this.recordAnnouncementInMutation(record));
+      } catch (error) {
+        console.warn('[verification] recovery announcement mutation failed:', error);
+        return;
+      }
       if (!announced) return;
       await this.host.store.flushDurable().catch(() => {});
-      announced.postFlushNotify?.();
+      try {
+        announced.postFlushNotify?.();
+      } catch (error) {
+        console.warn('[verification] recovery post-flush announcement callback failed:', error);
+      }
       return;
     }
     const message = this.recordAnnouncement(record);

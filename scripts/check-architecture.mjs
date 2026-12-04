@@ -76,6 +76,7 @@ export const SWARM_ALLOWED_ORCHESTRATION_KERNELS = new Set([
   'worker-native-questions',
   'adversarial-review',
   'review-policy',
+  'orchestration-settings',
   // Kernel 4: Idempotency, schema migrations & shared value types/errors
   'request-idempotency',
   'orchestration-state-migrations',
@@ -90,7 +91,6 @@ export const GOLDEN_KERNEL_INTERNAL_HELPERS = new Set([
   'mcp-tool-permissions',
   'codex-thread-history',
   'worker-brief-context',
-  'worker-dispatch-preamble',
 ]);
 
 function stripModuleExt(pathText) {
@@ -158,6 +158,17 @@ export function collectImports(filePath, sourceText) {
       }
       const line = sf.getLineAndCharacterOfPosition(stmt.getStart(sf)).line + 1;
       imports.push({ specifier, isTypeOnly, line });
+    } else if (
+      ts.isImportEqualsDeclaration(stmt) &&
+      ts.isExternalModuleReference(stmt.moduleReference) &&
+      ts.isStringLiteral(stmt.moduleReference.expression)
+    ) {
+      const line = sf.getLineAndCharacterOfPosition(stmt.getStart(sf)).line + 1;
+      imports.push({
+        specifier: stmt.moduleReference.expression.text,
+        isTypeOnly: Boolean(stmt.isTypeOnly),
+        line,
+      });
     } else if (ts.isExportDeclaration(stmt) && stmt.moduleSpecifier && ts.isStringLiteral(stmt.moduleSpecifier)) {
       const specifier = stmt.moduleSpecifier.text;
       let isTypeOnly = Boolean(stmt.isTypeOnly);
@@ -181,6 +192,13 @@ export function collectImports(filePath, sourceText) {
          (ts.isIdentifier(node.expression) && node.expression.text === 'require'))) {
       const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
       imports.push({ specifier: node.arguments[0].text, isTypeOnly: false, line });
+    } else if (
+      ts.isImportTypeNode(node) &&
+      ts.isLiteralTypeNode(node.argument) &&
+      ts.isStringLiteral(node.argument.literal)
+    ) {
+      const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+      imports.push({ specifier: node.argument.literal.text, isTypeOnly: true, line });
     }
     ts.forEachChild(node, visit);
   }
@@ -205,16 +223,56 @@ export function checkArchitecture({ repoRoot, trackedFiles } = {}) {
   const violations = [];
   const rel = (full) => relative(root, full).replace(/\\/g, '/');
 
+  const checkHeadlessTargetBoundary = (fullPath, imp, label, { allowInternalHelpers = false, forbidSwarm = false } = {}) => {
+    if (/^electron(?:\/|$)/.test(imp.specifier) || imp.specifier === 'node:sqlite') {
+      violations.push(`${rel(fullPath)}:${imp.line}: ${label} must not import ${imp.specifier}`);
+      return;
+    }
+    if (/(^|\/)dist-electron(\/|$)/.test(imp.specifier)) {
+      violations.push(`${rel(fullPath)}:${imp.line}: ${label} must not import compiled output "${imp.specifier}".`);
+      return;
+    }
+    const target = resolveRepoRelativeTarget(root, fullPath, imp.specifier);
+    if (!target) return;
+    if (forbidSwarm && (target === 'electron/swarm' || target.startsWith('electron/swarm/'))) {
+      violations.push(`${rel(fullPath)}:${imp.line}: ${label} must not import Swarm module "${imp.specifier}".`);
+    } else if (target === 'electron/main' || target === 'electron/ipc' || target.startsWith('electron/ipc/')) {
+      violations.push(`${rel(fullPath)}:${imp.line}: ${label} must not import main/IPC module "${imp.specifier}".`);
+    } else if (target === 'src' || target.startsWith('src/')) {
+      violations.push(`${rel(fullPath)}:${imp.line}: ${label} must not import renderer module "${imp.specifier}".`);
+    } else if (!imp.isTypeOnly && target === 'electron/store') {
+      violations.push(
+        `${rel(fullPath)}:${imp.line}: ${label} must not runtime-import Electron-coupled "${imp.specifier}" (use pure orchestration-settings or \`import type\`).`,
+      );
+    } else if (target === 'electron/orchestration' || target.startsWith('electron/orchestration/')) {
+      const orchTarget = target.slice('electron/orchestration/'.length);
+      const allowed = SWARM_ALLOWED_ORCHESTRATION_KERNELS.has(orchTarget) ||
+        (allowInternalHelpers && GOLDEN_KERNEL_INTERNAL_HELPERS.has(orchTarget));
+      if (!allowed) {
+        violations.push(
+          `${rel(fullPath)}:${imp.line}: ${label} must not import legacy orchestration module "${imp.specifier}" (only audited Golden Kernel modules are allowed).`,
+        );
+      }
+    }
+  };
+
   // 1. Orchestration sub-service, sub-store, Golden Kernel purity & Strangler boundaries.
   const orchDir = join(root, 'electron', 'orchestration');
   if (existsSync(orchDir)) {
     for (const fullPath of walkSourceFiles(orchDir)) {
       const name = basename(fullPath);
-      const stem = stripModuleExt(name);
-      const isGoldenKernel = SWARM_ALLOWED_ORCHESTRATION_KERNELS.has(stem) || GOLDEN_KERNEL_INTERNAL_HELPERS.has(stem);
+      const orchRelStem = stripModuleExt(relative(orchDir, fullPath).replace(/\\/g, '/'));
+      const isGoldenKernel = SWARM_ALLOWED_ORCHESTRATION_KERNELS.has(orchRelStem) || GOLDEN_KERNEL_INTERNAL_HELPERS.has(orchRelStem);
       const text = readFileSync(fullPath, 'utf8');
       const imports = collectImports(fullPath, text);
       for (const imp of imports) {
+        if (isGoldenKernel) {
+          checkHeadlessTargetBoundary(fullPath, imp, `Golden kernel module "${orchRelStem}"`, {
+            allowInternalHelpers: true,
+            forbidSwarm: true,
+          });
+          continue;
+        }
         if (/^electron(?:\/|$)/.test(imp.specifier) || imp.specifier === 'node:sqlite') {
           violations.push(`${rel(fullPath)}:${imp.line}: orchestration must not import ${imp.specifier}`);
         }
@@ -223,14 +281,6 @@ export function checkArchitecture({ repoRoot, trackedFiles } = {}) {
           violations.push(
             `${rel(fullPath)}:${imp.line}: Legacy orchestration module "${name}" must not import Swarm module "${imp.specifier}".`,
           );
-        }
-        if (isGoldenKernel && target && target.startsWith('electron/orchestration/')) {
-          const targetModule = target.slice('electron/orchestration/'.length);
-          if (!SWARM_ALLOWED_ORCHESTRATION_KERNELS.has(targetModule) && !GOLDEN_KERNEL_INTERNAL_HELPERS.has(targetModule)) {
-            violations.push(
-              `${rel(fullPath)}:${imp.line}: Golden kernel module "${name}" must not import legacy orchestration module "${imp.specifier}" (keep kernel interfaces decoupled from v1 runtime/store).`,
-            );
-          }
         }
       }
       if (!ORCHESTRATION_SUB_SERVICES.has(name) && !ORCHESTRATION_SUB_STORES.has(name)) continue;
@@ -248,38 +298,35 @@ export function checkArchitecture({ repoRoot, trackedFiles } = {}) {
     }
   }
 
-  // 1b. Swarm 2.0 (`electron/swarm/`) boundary checks: headless purity + strict Golden Kernel allowlist.
+  // 1b. Shared headless kernel directories (`electron/agent-drivers/`, `electron/persistence/`, `electron/git/`).
+  for (const [subDir, label] of [
+    ['agent-drivers', 'Agent driver module'],
+    ['persistence', 'Persistence kernel module'],
+    ['git', 'Git kernel module'],
+  ]) {
+    const dir = join(root, 'electron', subDir);
+    if (!existsSync(dir)) continue;
+    for (const fullPath of walkSourceFiles(dir)) {
+      const text = readFileSync(fullPath, 'utf8');
+      for (const imp of collectImports(fullPath, text)) {
+        checkHeadlessTargetBoundary(fullPath, imp, label, {
+          allowInternalHelpers: true,
+          forbidSwarm: true,
+        });
+      }
+    }
+  }
+
+  // 1c. Swarm 2.0 (`electron/swarm/`) boundary checks: headless purity + strict Golden Kernel allowlist.
   const swarmDir = join(root, 'electron', 'swarm');
   if (existsSync(swarmDir)) {
     for (const fullPath of walkSourceFiles(swarmDir)) {
       const text = readFileSync(fullPath, 'utf8');
       for (const imp of collectImports(fullPath, text)) {
-        if (/^electron(?:\/|$)/.test(imp.specifier) || imp.specifier === 'node:sqlite') {
-          violations.push(`${rel(fullPath)}:${imp.line}: swarm must not import ${imp.specifier}`);
-          continue;
-        }
-        if (/(^|\/)dist-electron(\/|$)/.test(imp.specifier)) {
-          violations.push(`${rel(fullPath)}:${imp.line}: swarm must not import compiled output "${imp.specifier}".`);
-          continue;
-        }
-        const target = resolveRepoRelativeTarget(root, fullPath, imp.specifier);
-        if (!target) continue;
-        if (target === 'electron/main' || target === 'electron/ipc' || target.startsWith('electron/ipc/')) {
-          violations.push(`${rel(fullPath)}:${imp.line}: swarm must not import main/IPC module "${imp.specifier}".`);
-        } else if (target === 'src' || target.startsWith('src/')) {
-          violations.push(`${rel(fullPath)}:${imp.line}: swarm must not import renderer module "${imp.specifier}".`);
-        } else if (!imp.isTypeOnly && target === 'electron/store') {
-          violations.push(
-            `${rel(fullPath)}:${imp.line}: swarm must not runtime-import Electron-coupled "${imp.specifier}" (inject settings via host callbacks or use \`import type\`).`,
-          );
-        } else if (target === 'electron/orchestration' || target.startsWith('electron/orchestration/')) {
-          const orchTarget = target.slice('electron/orchestration/'.length);
-          if (!SWARM_ALLOWED_ORCHESTRATION_KERNELS.has(orchTarget)) {
-            violations.push(
-              `${rel(fullPath)}:${imp.line}: swarm must not import legacy orchestration module "${imp.specifier}" (only audited Golden Kernel modules are allowed).`,
-            );
-          }
-        }
+        checkHeadlessTargetBoundary(fullPath, imp, 'swarm', {
+          allowInternalHelpers: false,
+          forbidSwarm: false,
+        });
       }
     }
   }
