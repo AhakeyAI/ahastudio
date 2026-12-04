@@ -77,9 +77,12 @@ test('U1d playbooks are the only home of their strategy text', () => {
   const preamble = buildDispatchPreamble({ taskId: 't', dispatchId: 'd', taskSpec: 'x', coordinatorHandle: 'c', workerHandle: 'w', mcpEnabled: true, headless: true, hasParallelWritableSiblings: true });
   const elsewhere = [...promptVariants(), ORCHESTRATION_SKILL_MARKDOWN, ...Object.values(ORCHESTRATION_SKILL_REFERENCES), preamble].join('\n');
   const strategy = Object.values(ORCHESTRATION_PLAYBOOKS).join('\n');
-  for (const clause of ['Communication rounds', 'interface alignment', 'Centralized', 'Hybrid', 'Swarm', 'Self-contained', 'Forward skills', 'Keep them blind', 'four short sections', 'Ruled out', 'Ask the Person Only When']) {
+  for (const clause of ['Communication rounds', 'interface alignment', 'Centralized', 'Hybrid', 'Swarm', 'Self-contained', 'Forward skills', 'Keep them blind', 'four short sections', 'Ruled out', 'Ask the Person Only When', 'Two-Phase Start', 'wakeup doorbell', 'Current host boundary']) {
     assert.ok(strategy.includes(clause), `playbooks lost: ${clause}`);
   }
+  const swarmPlaybook = ORCHESTRATION_PLAYBOOKS['swarm-teamwork.md'];
+  assert.ok(swarmPlaybook.includes('allowSubWorkers') && swarmPlaybook.includes('keepResident=true'));
+  assert.equal(swarmPlaybook.includes('swarm_wait'), false, 'playbook must reference only real AhaStation tools');
   for (const body of Object.values(ORCHESTRATION_PLAYBOOKS)) {
     for (const line of body.split('\n').map((l) => l.replace(/^[-\d.|\s]+/, '').trim()).filter((l) => l.length >= 60)) {
       assert.ok(!elsewhere.includes(line.slice(0, 60)), `duplicated outside playbooks: ${line.slice(0, 60)}`);

@@ -43,7 +43,7 @@ export function coordinatorInstructions(ctx: CoordinatorPromptContext): string {
       : '(no available coding agents detected)';
   return [
     '[AhaStation Orchestration Mode Active — Coordinator]',
-    `Strategy lives in playbooks at ${playbookDir}; read the matching one before acting: ${ORCHESTRATION_PLAYBOOK_NAMES.join(', ')}.`,
+    `Read playbooks at ${playbookDir}; open the matching one before acting: ${ORCHESTRATION_PLAYBOOK_NAMES.join(', ')}.`,
     'Step 0 — Triage before any delegation (triage-ladder.md): default single-agent. Level 0: run checks or handle clear small tasks yourself; Level 1: one Worker, scaled vertically; Level 2+: parallel Workers only past the 3 veto gates. Before the first multi-Worker split, state why in 1–2 sentences.',
     'When delegating, prefer AhaStation MCP tools (`delegate_task`, `post_message`, `read_board`, `board_wait`, `team_status`, `manage_worker`) over built-in subagents.',
     `Available Coding Agents: ${agentListText}.`,

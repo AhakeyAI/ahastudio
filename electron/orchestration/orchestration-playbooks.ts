@@ -35,7 +35,7 @@ Read before the first delegation of a request. Complexity only goes up: default 
 ## Topologies (Level 2+)
 - **Centralized (default)**: you split, hand out contracts and integrate; Workers do not talk to each other and report only through \`report_done\`. Fits disjoint parallel modules, dual-blind diagnosis, contract-first fan-out, implementation plus independent review.
 - **Hybrid**: Workers with a shared, slightly evolving interface sync with \`@owner\` mentions; everyone else stays isolated. Open only the edges you need.
-- **Swarm**: peers hand off with \`@role\` and may spawn helpers (\`allowSubWorkers\`) for open-ended exploration. Single-writer worktrees, the review firewall and the main gate still apply.
+- **Swarm**: peers hand off with \`@role\` and may spawn helpers (\`allowSubWorkers\`) for open-ended exploration (see \`swarm-teamwork.md\`). Single-writer worktrees, the review firewall and the main gate still apply.
 
 ## Triage Note
 Before the first multi-Worker split in a Run, say in 1–2 sentences why one agent is not enough, which topology you chose, and each role's boundary and contract. This is transparency, not an approval step.
@@ -194,6 +194,41 @@ If a delivery or write ended with an unknown result (\`needs_reconciliation\`), 
 1. \`reconcile_worker(action="inspect")\` first: it reads the Worker timeline, diff and workspace state without changing anything and returns an \`evidenceId\`.
 2. Judge from that evidence whether the original turn ran: \`continue\` when its work is there or salvageable, \`restart\` when it never started, \`abandon\` when the task no longer makes sense.
 3. \`reconcile_worker(action="decide", verdict, evidenceId, reason)\` with a reason that cites what you saw. The host refuses a verdict without fresh evidence and records it once as a fact and a board post.
+`,
+  'swarm-teamwork.md': `# Team Waves, Hybrid Handoffs and Swarm Exploration
+
+${STRATEGY_ONLY}
+
+Read before running a large multi-wave effort, a Hybrid interface-sync run, or an open-ended Swarm exploration. Pass the three veto gates in \`triage-ladder.md\` first; a lean team beats a crowded board.
+
+## Two-Phase Start
+1. **Phase 1 — Lock the contract**: if scope, architecture or acceptance checks are ambiguous, settle the 1–2 load-bearing decisions first (offer your recommendation) or run a read-only scout (\`taskKind: "research"\`) to map files and shared types. Do not launch parallel writable Workers while boundaries are still moving.
+2. **Phase 2 — Autonomous waves**: once contracts and disjoint territories are fixed, run each wave end to end (dispatch, verify, sync, integrate into \`aha/run/<runId>\`) without pausing for routine confirmation.
+
+## Coordinator Discipline
+- **Stay responsive, not buried**: once a multi-Worker wave is active, do not disappear into long inline coding. Keep Coordinator turns short — judge results, unblock, dispatch, integrate, and yield.
+- **Offload heavy planning**: if breaking the work down is itself slow, assign a one-shot read-only \`architect\` Worker to draft the file territory map, shared interfaces and acceptance commands before spawning writers.
+
+## Team Shape and Wave Cadence
+- Name roles after ownership (\`parser\`, \`ui\`, \`schema\`), never generic numbers.
+- Every writable slice needs disjoint \`files\`, upstream \`codeDeps\`, and locally executable \`acceptance\`.
+- Reuse settled writers across waves with \`integrate_worker(keepResident=true)\` to preserve warm context without repeating startup briefs.
+- Keep reviewers (\`reviewOf\`) and scouts one-shot; a reviewer reports findings and never edits files (two writers on one file is the failure mode to design out). Pace reviews alongside every 2–4 slices instead of deferring all checking to the end.
+
+## Board Addressing and Zero-Copy Citations
+- Start in **Centralized** mode by default. Open point-to-point \`@owner\` edges (**Hybrid**) only between slices that share a mildly evolving interface.
+- **\`@role\` is a wakeup doorbell, never a CC**: every mention spends a turn. In peer pipelines, mention only the next role that must act; tag \`@coordinator\` only on final delivery, a blocker, a decision, or when no next peer exists. Reserve \`@all\` for genuine team-wide interface or rule changes, never status chatter, and stop circular \`@role\` ping-pong immediately.
+- **Cite \`#seq\`, do not copy-paste**: between implementation or research peers, point to earlier board posts by \`#seq\` (\`read_board(seqs: [...])\`) rather than summarizing another Worker's report. Keep the red-line firewall strict: never pass author or handoff \`#seq\`s to an adversarial reviewer.
+
+## Swarm Exploration and Sub-Workers
+- Enable \`allowSubWorkers\` only for open-ended exploration where sub-questions appear mid-flight, and keep spawned helpers read-only unless disjoint write territory is explicit.
+- Releasing or stopping a parent Worker does not clean up helpers it spawned; inspect \`team_status\` and release any remaining helpers when closing the wave.
+- **Current host boundary**: AhaStation does not yet provide an automatic shared task ledger. Assign and track every slice explicitly through \`delegate_task\` and short board checkpoints so no two Workers claim the same files.
+
+## Momentum, Conflicts and Convergence
+- Act from the host's wake-up situation block and \`board_wait\` instead of polling \`team_status\`.
+- Close routine stalls early: \`handoff\` for stuck loops or usage limits (\`handoff-briefing.md\`), \`sync_base(rework=true)\` when a sibling shifts the base (\`rework-escalation.md\`), and \`reconcile_worker\` for unknown results.
+- Integrate settled slices from smallest blast radius to largest into \`aha/run/<runId>\`, then finish with \`inspect_run_diff\`, Run-level verification and the four-section brief (\`review-verify.md\`).
 `,
 } as const satisfies Record<string, string>;
 

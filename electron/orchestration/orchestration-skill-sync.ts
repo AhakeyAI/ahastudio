@@ -41,6 +41,7 @@ Read the matching playbook before acting; they are guidance, not rules.
 - \`playbooks/review-verify.md\` — when to review, review requests, verification, the four-section brief before main.
 - \`playbooks/handoff-briefing.md\` — delegation briefs, when and how to hand off, handoff notes.
 - \`playbooks/rework-escalation.md\` — rework rounds, the salvage handoff, base drift and merge conflicts (\`sync_base\`), when to ask the person, permission auto-answers, unknown results.
+- \`playbooks/swarm-teamwork.md\` — large multi-wave teamwork, Hybrid \`@owner\` handoffs, Swarm exploration (\`allowSubWorkers\`), \`@role\` doorbell discipline, and wave convergence.
 
 ## Core Coordinator Loop (CLI)
 
