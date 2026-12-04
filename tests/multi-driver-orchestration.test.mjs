@@ -2187,3 +2187,44 @@ test('sync_base refuses reviewers, released, active, unreconciled or abandoned W
   assert.equal(app.store.listObservationFacts({ runId: worker.runId }).filter((f) => f.kind === 'base_sync').length, 0);
   await until(() => app.launches.at(-1).report);
 });
+
+test('sync_base on a resident Worker next wave does not inherit pendingConflicts from a merged earlier wave', async (t) => {
+  const app = await serviceSetup(t);
+  const repo = plainRepo(app.dir);
+  writeFileSync(join(repo, 'shared.md'), 'title\nbody\n');
+  commitIn(repo, 'shared file');
+  app.sessions.set(SESSION_A, { cwd: repo, provider: 'claude', active: true, idle: true, network: false, policy: 'full-auto' });
+  app.scenario = 'report';
+  const worker = await settledWorker(app, 'builder');
+  // Wave 1 hits a sync_base conflict on shared.md, then reverts shared.md so integration lands directly without another sync_base.
+  writeFileSync(join(worker.worktreePath, 'shared.md'), 'title\nbody by worker\n');
+  writeFileSync(join(repo, 'shared.md'), 'title\nbody by upstream\n');
+  commitIn(repo, 'upstream edits shared');
+  const conflict = await app.call(SESSION_A, 'role-manage', { role: 'builder', action: 'sync_base' });
+  assert.equal(conflict.ok, true, conflict.error);
+  assert.equal(conflict.result.status, 'conflict');
+  assert.deepEqual(conflict.result.conflictFiles, ['shared.md']);
+
+  writeFileSync(join(worker.worktreePath, 'shared.md'), 'title\nbody\n');
+  writeFileSync(join(worker.worktreePath, 'wave1.md'), 'wave1\n');
+  const merged = await app.call(SESSION_A, 'worker-integrate', { worker: 'builder', targetBranch: 'main', keepResident: true });
+  assert.equal(merged.ok, true, merged.error);
+
+  // Wave 2 starts on the latest main and touches only wave2.md; upstream updates shared.md again.
+  const wave2Msg = await app.call(SESSION_A, 'role-message', { role: 'builder', message: 'Wave 2 work' });
+  assert.equal(wave2Msg.ok, true, wave2Msg.error);
+  const wave2 = wave2Msg.result.dispatch;
+  await until(() => app.store.getDispatchContext(wave2.id).status === 'completed');
+  await until(() => !app.service.workers.codexWorkers.get(wave2.assigneeHandle)?.busy);
+  writeFileSync(join(wave2.worktreePath, 'wave2.md'), 'wave2\n');
+  writeFileSync(join(repo, 'shared.md'), 'title\nbody by upstream v2\n');
+  const latestMain = commitIn(repo, 'upstream edits shared v2');
+
+  const synced = await app.call(SESSION_A, 'role-manage', { role: 'builder', action: 'sync_base' });
+  assert.equal(synced.ok, true, synced.error);
+  assert.equal(synced.result.status, 'synced', synced.result.reason);
+  assert.deepEqual(synced.result.resolvedFiles, [], 'wave 1 pendingConflicts must not bleed into wave 2');
+  assert.equal(gitIn(wave2.worktreePath, 'rev-parse', 'HEAD'), latestMain);
+  assert.equal(readFileSync(join(wave2.worktreePath, 'shared.md'), 'utf8'), 'title\nbody by upstream v2\n');
+  assert.equal(readFileSync(join(wave2.worktreePath, 'wave2.md'), 'utf8'), 'wave2\n');
+});

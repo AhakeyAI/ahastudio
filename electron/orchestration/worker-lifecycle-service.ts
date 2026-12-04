@@ -2623,10 +2623,14 @@ export class OrchestrationWorkerLifecycleService {
     return { ref: branch, commit };
   }
 
-  /** Files handed to the Worker by the nearest earlier sync in this lineage, unless a sync succeeded since. */
+  /** Files handed to the Worker by the nearest earlier sync in this wave, unless a sync succeeded since. */
   private pendingBaseSyncConflicts(dispatch: OrchestrationDispatchRecord): PendingBaseSyncConflict[] {
     for (const id of this.host.store.listDispatchAncestorIds(dispatch.id)) {
-      const sync = this.host.store.getDispatchContext(id)?.baseSync;
+      const ancestor = this.host.store.getDispatchContext(id);
+      if (!ancestor) continue;
+      if (ancestor.id !== dispatch.id &&
+          (ancestor.integrationStatus === 'merged' || ancestor.worktreePath !== dispatch.worktreePath)) return [];
+      const sync = ancestor.baseSync;
       if (!sync) continue;
       return sync.status === 'conflict' ? (sync.pendingConflicts ?? []) : [];
     }
