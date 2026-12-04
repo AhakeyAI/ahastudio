@@ -57,7 +57,8 @@
   - **6B + 6C 最小版（`abfd97f` 已合入）**：应用侧按仓库配置宿主验证（`verification-config.ts` / `VerificationSettingsPanel.tsx`，守红线 13，含安全拷贝 `copyIgnored` 与 `configHash`）；串行执行器在独立 detached `_verify-*` worktree 上跑验证、超时回收进程树、脱敏截尾、崩溃重启标 `interrupted`、结果仅通知 `@coordinator` 一次并经 `CleanupOutbox` 清理（守红线 12）；`required` 策略拦截单 Worker 评审启动、合入（含 L0）与 Run 级终验发布，UI 强制放行留审计；**红线 15 正式落地**（`协调者决定` 下跳审 L1/L2 无论验证策略均需该快照的 `passed` 验证记录）；补齐 `verify_worker` MCP 工具、`aha worker-verify` CLI 与看板总览验证状态芯片。
   - **#51 U5（`490c304` 已合入）**：应用侧可配 Worker 权限白名单与无人值守模式（`permission-policy.ts` / `PermissionPolicySettingsPanel.tsx`，守红线 13），仅对拥有独立 worktree（`ownsWorktree`）的 Worker 放行受限只读检查命令/只读工具与逐字匹配的已配置验证命令，封堵反斜杠转义、长短选项缩写/合并、PowerShell 参数前缀、软链与 `..` 逃逸；无人值守（默认关闭）下白名单外自动拒绝并向 Worker 附指引、写脱敏 `permission_auto` 观测事实与审批记录、连续被拒达阈值进态势摘要并告警协调者；新增声明式内置 MCP 工具权限元数据表（`mcp-tool-permissions.ts`）统一驱动工具暴露、headless 放行与 HTTP 路由动作集合，`aha-mcp-server.cjs` 对缺失工具列表 fail-closed。
   - **#53 U6（`89257c4` 已合入）**：无人值守收尾闭环——评审策略默认改为 `auto`（按仓库宿主验证配置解析为 `coordinator` 或 `strict`，保留显式固定 `strict`/`coordinator` 且兼容旧配置迁移）；2 轮评审耗尽先允许一次挽救接力（`salvage` handoff，多 1 轮返工+评审并附宿主策展的脱敏 `WorkerTimeline` 摘要，已发起评审在返工/挽救后保持约束力且新波次重置 `reviewRound`）；新增 `reconcile_worker`（`inspect` 脱敏只读证据 → `decide` 一次落盘 `continue`/`restart`/`abandon` 观测事实与看板帖，前置校验 `restart` 基线并拦截 `message_worker`/续做绕过）；新增仅限应用设置页编辑的 opt-in「自动发布到本地目标分支」（`AutoPublishSettingsPanel.tsx`，守红线 13），仅在 Run 级宿主验证通过、评审门满足且目标分支干净未漂移时免确认合入本地主分支（永不推远端）并贴出四段复盘帖。
-  - **U2 + 7C（`feat/orchestration-u2-7c`）**：MU 收官——新增 `manage_worker(action="sync_base")`（MCP / HTTP / `aha orchestration worker-sync-base` CLI）与内存 `git merge-tree` 预检引擎（`worker-base-sync.ts`）：按 `Run 集成锁 → 评审启动锁 → Worker 资源锁` 串行，干净时将 `HEAD` 前移到目标基线并保留未提交改动，冲突时零改动工作区并返回冲突文件清单，支持 `rework=true` 一步转交原 `@role`、按文件+目标累积 `pendingConflicts` 杜绝部分解决/连环冲突死循环（且跨波次不串扰）；同步作废旧评审通过态并退回一轮（`Math.max(1, reviewRound - 1)`，保约束力且不耗尽轮次上限）、自然失效旧验证、记录脱敏 `base_sync` 观测事实；看板补齐合入引导（`orchestration-merge-guidance.ts`）：按有效评审策略、当次派发风险分级与评审轮次切换按钮与跳审理由输入、完整中文显示拦截原因、清晰区分单 Worker 合入 `aha/run/<runId>` 与 Run 级发布到主分支。
+  - **#54 U2 + 7C（`a9ea268` 已合入）**：MU 收官——新增 `manage_worker(action="sync_base")`（MCP / HTTP / `aha orchestration worker-sync-base` CLI）与内存 `git merge-tree` 预检引擎（`worker-base-sync.ts`）：按 `Run 集成锁 → 评审启动锁 → Worker 资源锁` 串行，干净时将 `HEAD` 前移到目标基线并保留未提交改动，冲突时零改动工作区并返回冲突文件清单，支持 `rework=true` 一步转交原 `@role`、按文件+目标累积 `pendingConflicts` 杜绝部分解决/连环冲突死循环（且跨波次不串扰）；同步作废旧评审通过态并退回一轮（`Math.max(1, reviewRound - 1)`，保约束力且不耗尽轮次上限）、自然失效旧验证、记录脱敏 `base_sync` 观测事实；看板补齐合入引导（`orchestration-merge-guidance.ts`）：按有效评审策略、当次派发风险分级与评审轮次切换按钮与跳审理由输入、完整中文显示拦截原因、清晰区分单 Worker 合入 `aha/run/<runId>` 与 Run 级发布到主分支。
+  - **`playbooks/swarm-teamwork.md`（`feat/orchestration-swarm-playbook`）**：零内核侵入吸收 `/teamwork` 与 `/swarm` 实战策略——新增第 7 篇 playbook，固化两阶段锁契约启动、协调者短回合防瓶颈、波次与评审配比、`@role` 门铃纪律与 `#seq` 零拷贝引用（保留红线 6 评审防火墙）、`allowSubWorkers` 探索护栏与孤儿子助手清理，并如实注明当前无自动共享任务账本的边界。
 - **试跑中**：用编排系统自身完成轻量版 5D（W1 日志模块、W2 替换 `console.*`、W3 诊断包导出），同时记录使用摩擦。
 
 ### 1.2 关键文件体量（`9e11b71`）
@@ -210,6 +211,16 @@ Paseo 是同生态位的开源 ADE（桌面 / 移动 / Web / CLI，多 Provider�
 | 存储 | 生产使用 `node:sqlite` | JSON 快照 | 结论不变；"实验 API"这条理由在变弱，Stage 8 重评时参考 |
 
 观察项：Paseo `packages/workflows`（durable 状态机 + YAML + 人工 gate，Slice 1，仓库内尚无调用方）若接上其云端 Hub，可能从"云端触发、本地执行"一侧切入同一场景，每季度看一次。
+
+### 4.2 与 Antigravity 多模式编排的对照与"减摩擦、做弹性"原则（2026-12-04）
+
+Antigravity 将复杂协作拆成 `/grill-me` + `/plan`（前置锁边界）、`/goal`（不验完不停）、`/boost`（纵向深算）、`run_workflow`（Python 异步脚本 + 强 JSON schema 批量扇出）、`/swarm`（共享看板 + `@name` 门铃 + `narrator`/`monitor` 后台角色 + `channels`/`fork`/`tasks`）与 `/teamwork`（两阶段里程碑框架）。
+
+- **已领先且死守的底线**：AhaStudio 用零 Token 确定性宿主代码（`run-overview.ts`、`stall-watchdog.ts`、`coordinator-situation.ts`）替代了持续烧模型的 `narrator`/`monitor`；跨厂商异构盲审（红线 6）、应用侧不可变快照验证（红线 12/13/15）、内存 `merge-tree` 预检与崩溃恢复构成了生产无人值守的核心护城河。
+- **反观代价与后续准则（减摩擦、做弹性）**：硬底座已到复杂度甜点区上沿，后续不再惯性叠新状态机，转向：
+  1. **策略优先薄层化**：新协作范式先落 `playbooks/*.md`（如 `playbooks/swarm-teamwork.md` 吸收两阶段启动、`@role` 门铃纪律、`#seq` 零拷贝与孤儿子助手回收），不把可变策略写死进内核；
+  2. **优先削掉现有门禁的误伤**：下一批代码优先做 **6D + 7E（P2-only reject 降级、宿主验证事实与需求变更注入评审 brief、第 2 轮 findings 回归清单）+ 7D（限额/setup 失败不计熔断）**，把"防错"变成"少误杀、少绕弯"；
+  3. **宿主参考候选**：批量分片扇出（类似 `run_workflow` / `swarm.tasks`）、热上下文 `fork` 与大群频道视野裁剪继续留在 Stage 8 按需池，由真实试跑痛点触发。
 
 ---
 
