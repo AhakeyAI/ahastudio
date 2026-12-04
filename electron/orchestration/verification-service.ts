@@ -171,6 +171,18 @@ export class OrchestrationVerificationService {
     return resolveMainRepoRoot(dispatch.worktreePath, dispatch.repoRootPath ?? null).catch(() => null);
   }
 
+  /** Finds a configured repository root (with a required command) among `path` and its ancestors without spawning Git. */
+  configuredRepoForPath(path: string | null | undefined): string | null {
+    let current = path?.trim() || '';
+    while (current) {
+      if (this.configFor(current)) return current;
+      const parent = dirname(current);
+      if (parent === current) return null;
+      current = parent;
+    }
+    return null;
+  }
+
   /** Finds a configured repository root among `path` and its ancestors without spawning Git. */
   private configuredAncestor(path: string): string | null {
     let current = path;

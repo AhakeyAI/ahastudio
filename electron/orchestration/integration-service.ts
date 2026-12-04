@@ -35,7 +35,6 @@ import {
 import { WORKER_BRANCH_PREFIX } from './worker-worktree-placement.js';
 import type { OrchestrationVerificationService } from './verification-service.js';
 import type { EffectiveReviewPolicy } from './review-policy.js';
-import { runGitCommand } from '../git/git-exec.js';
 import { formatAutoPublishBrief } from './auto-publish-brief.js';
 import type { OrchestrationVerificationRecord } from './orchestration-types.js';
 
@@ -697,7 +696,20 @@ export class OrchestrationIntegrationService {
               `Integration blocked: adversarial review for ${latestDispatch.id} is ${reviewStatus}. Fix blocking findings and pass a new review round before integrating.`,
             );
           }
-          // reviewStatus === 'none': only explicit L0 changes are exempt from adversarial review.
+          const priorReviewStarted = (latestDispatch.reviewRound ?? 0) > 0;
+          if (priorReviewStarted) {
+            throw new OrchestrationError(
+              'operation_rejected',
+              `Integration blocked: adversarial review was already started on ${latestDispatch.id} (round ${latestDispatch.reviewRound}) and remains binding. Pass a new review round before ${mode} integration.`,
+              {
+                code: 'review_binding',
+                reviewRound: latestDispatch.reviewRound,
+                dispatchId: latestDispatch.id,
+              },
+            );
+          }
+          // reviewStatus === 'none' with no prior review in this wave: L0 changes are exempt, and
+          // coordinator policy may skip unstarted L1/L2 reviews with a reason + expectedSnapshotOid.
           // Evaluate L0 against the exact merge-base(targetHead, snapshotOid)..snapshotOid range
           // that integration will actually merge (never a stale or fallback HEAD~1).
           const l0Snap = await captureWorkerSnapshotOid(worktreePath, { rejectStagedDivergence: true });
@@ -1232,11 +1244,20 @@ export class OrchestrationIntegrationService {
     }
     const target = run.integrationBaseBranch?.trim();
     if (!target) blocked('Run 从分离 HEAD 开始，没有目标分支', { gate: 'target' });
-    const ref = await resolveTargetSymbolicRef(repo).catch(() => null);
+    const baseCommit = run.integrationBaseCommit?.trim() || null;
+    if (!baseCommit) blocked('Run 没有记录的目标分支基准提交', { gate: 'target' });
+    const [ref, targetHead, statusResult] = await Promise.all([
+      resolveTargetSymbolicRef(repo).catch(() => null),
+      resolveBranchRefOid(repo, target).catch(() => null),
+      getGitStatus(repo).catch(() => null),
+    ]);
     if (ref !== `refs/heads/${target}`) blocked(`主工作区当前不在目标分支 ${target} 上`, { gate: 'target', ref });
-    const dirty = await runGitCommand(['status', '--porcelain', '--untracked-files=no'], { cwd: repo, readOnly: true, timeoutMs: 15_000 })
-      .catch(() => null);
-    if (!dirty || dirty.exitCode !== 0 || dirty.stdout.trim()) blocked('主工作区有未提交的改动', { gate: 'target' });
+    if (!targetHead || targetHead !== baseCommit) {
+      blocked(`目标分支 ${target} 在集成分支创建后已移动`, { gate: 'target', baseCommit, targetHead });
+    }
+    if (!statusResult || !statusResult.ok || !statusResult.isGitRepo || statusResult.entries.length > 0) {
+      blocked('主工作区有未提交的改动', { gate: 'target' });
+    }
   }
 
   /** The retrospective board post and audit fact of an auto-published Run. */
@@ -1447,6 +1468,13 @@ export class OrchestrationIntegrationService {
           await this.verifyPublicationTarget(evidence);
           const live = await captureWorkerSnapshotOid(run.integrationWorktreePath!, { rejectStagedDivergence: true });
           const current = this.host.store.requireRun(run.id);
+          if (autoPublish && (!current.integrationBaseCommit || evidence.before !== current.integrationBaseCommit)) {
+            throw new OrchestrationError(
+              'operation_rejected',
+              `自动发布被拦截：目标分支 ${expectedBaseBranch} 在集成分支创建后已移动。本次未合入；修复后重试，或由用户在看板手动确认收尾。`,
+              { reason: 'auto_publish_blocked', gate: 'target', baseCommit: current.integrationBaseCommit ?? null, targetHead: evidence.before },
+            );
+          }
           if (signal?.aborted || current.status !== run.status || current.integrationStatus !== run.integrationStatus ||
               current.integrationBranch !== run.integrationBranch || current.runReviewStatus !== run.runReviewStatus || current.runReviewSnapshotOid !== run.runReviewSnapshotOid ||
               current.runReviewBatchId !== run.runReviewBatchId || this.host.getReviewPolicy(run.integrationRepoRootPath) !== reviewPolicy ||

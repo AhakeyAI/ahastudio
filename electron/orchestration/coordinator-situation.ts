@@ -2,6 +2,7 @@ import { describeReviewPolicy, type EffectiveReviewPolicy, type ReviewPolicySett
 import type {
   OrchestrationDispatchStage,
   OrchestrationIntegrationStatus,
+  OrchestrationReconciliationVerdict,
   OrchestrationReviewStatus,
 } from './orchestration-types.js';
 
@@ -35,6 +36,8 @@ export interface CoordinatorSituationWorker {
   salvageUsed?: boolean;
   /** Review round limit of the lineage when a salvage handoff raised it. */
   reviewRoundLimit?: number;
+  /** Recorded verdict once an unknown-result turn was reconciled. */
+  reconciledVerdict?: OrchestrationReconciliationVerdict;
 }
 
 export interface CoordinatorSituationEvent {
@@ -88,6 +91,8 @@ function workerState(worker: CoordinatorSituationWorker): string {
   if (worker.stage === 'awaiting_review') return 'turn ended, awaiting confirmation';
   if (worker.isReview) return RUNNING_STAGES.has(worker.stage) ? 'reviewing' : worker.stage;
   if (worker.stage === 'needs_reconciliation') return 'result unknown';
+  if (worker.reconciledVerdict === 'abandon') return 'abandoned';
+  if (worker.reconciledVerdict === 'restart') return 'restarted';
   if (worker.openQuestions || worker.nativeQuestions) return 'asking';
   if (worker.openApprovals > 0) return 'waiting approval';
   if (worker.limited) return worker.limited === 'usageLimited' ? 'usage limited' : 'budget limited';
@@ -114,6 +119,12 @@ export function nextCoordinatorAction(
   if (worker.stage === 'needs_reconciliation') {
     return `never resend: inspect evidence with reconcile_worker(role="${role}", action="inspect"), then reconcile_worker(action="decide", evidenceId, verdict="continue" | "restart" | "abandon", reason)`;
   }
+  if (worker.reconciledVerdict === 'abandon') {
+    return `abandoned after reconciliation: manage_worker(role="${role}", action="release", force=true) once nothing in the worktree is needed`;
+  }
+  if (worker.reconciledVerdict === 'restart') {
+    return 'restarted on a new dispatch';
+  }
   if (worker.nativeQuestions) return 'ask the person to answer the CLI question in the Worker session';
   if (deniedInARow(worker, input)) {
     return `steer it to a permitted approach with message_worker(role="${role}"), or ask the person for the permission`;
@@ -130,8 +141,9 @@ export function nextCoordinatorAction(
   }
   if (worker.integrationStatus === 'merged') return 'none';
   // An exhausted review outranks the "release" advice: its findings are still unresolved.
+  const reviewLimit = worker.reviewRoundLimit ?? input.maxReviewRounds;
   if (worker.reviewStatus === 'escalated' ||
-      (worker.reviewStatus === 'rejected' && worker.reviewRound >= (worker.reviewRoundLimit ?? input.maxReviewRounds))) {
+      (worker.reviewStatus !== 'passed' && worker.reviewStatus !== 'pending' && worker.reviewRound >= reviewLimit)) {
     return reviewLimitAction(worker, role);
   }
   if (!worker.ownsWorktree) return `read the report, then manage_worker(role="${role}", action="release")`;
@@ -145,6 +157,7 @@ export function nextCoordinatorAction(
     case 'rejected':
       return `rework the findings via message_worker(role="${role}") or ${upgrade}, then re-review`;
     default:
+      if (worker.reviewRound > 0) return `started review stays binding: delegate_task(reviewOf="${role}")`;
       if (worker.reviewTier === 'L0') return `integrate_worker(role="${role}") (L0, no review needed)`;
       if (input.reviewPolicy === 'coordinator') {
         return `review via delegate_task(reviewOf="${role}"), or integrate_worker with skipReviewReason + expectedSnapshotOid`;

@@ -733,14 +733,17 @@ export class OrchestrationWorkerLifecycleService {
     }
     if (input.retryOfDispatchId) {
       const previous = this.host.store.getDispatchContext(input.retryOfDispatchId);
-      if (previous?.codexDeliveryFailure === 'unknown_acceptance') {
-        if (from !== 'user' && previous.reconciliation?.verdict !== 'restart') {
+      if (previous && this.isUnknownResultAttempt(previous)) {
+        if (from !== 'user' && !input.userInitiated && previous.reconciliation?.verdict !== 'restart') {
           throw new OrchestrationError('operation_rejected',
             'Check the evidence (reconcile_worker action="inspect") and record a restart verdict (reconcile_worker action="decide", verdict="restart") before retrying an unknown-result turn.',
             { code: 'reconciliation_evidence_required' });
         }
         return this.mutateWorkerResources(previous, () => {
-          if (this.host.store.getLatestDispatchForTask(previous.taskId)?.id !== previous.id || previous.lastFailureReason !== 'worker_stopped') {
+          const fresh = this.host.store.getDispatchContext(previous.id) ?? previous;
+          if (this.host.store.getLatestDispatchForTask(fresh.taskId)?.id !== fresh.id ||
+              ACTIVE_DISPATCH_STATUSES.has(fresh.status) ||
+              (!fresh.reconciliation && fresh.lastFailureReason !== 'worker_stopped')) {
             throw new OrchestrationError('operation_rejected', '请先停止旧派发。每次待核对派发只能重试一次。');
           }
           return this.executeWorkerStartCore(input, from, callerDispatch, callerStatus, reusingTerminal, launchConfig);
@@ -1082,15 +1085,15 @@ export class OrchestrationWorkerLifecycleService {
       run = this.host.store.requireRun(prior.runId);
       if (input.callerPaneId !== undefined) this.host.board.resolveBoardCallerContext({ from: input.callerPaneId, runId: run.id });
       const priorTask = this.host.store.requireTask(prior.taskId);
-      if (prior.codexDeliveryFailure === 'unknown_acceptance' && (ACTIVE_DISPATCH_STATUSES.has(prior.status) || this.codexWorkers.get(prior.assigneeHandle)?.alive)) {
+      if (this.isUnknownResultAttempt(prior) && (ACTIVE_DISPATCH_STATUSES.has(prior.status) || this.codexWorkers.get(prior.assigneeHandle)?.alive)) {
         throw new OrchestrationError('operation_rejected', '请先核对结果并停止原执行者，再从已核实的基线重新派发。');
       }
-      if (prior.codexDeliveryFailure === 'unknown_acceptance') {
+      if (this.isUnknownResultAttempt(prior)) {
         if (!prior.repoRootPath || !prior.baseCommit || input.terminal || input.noWorktree) {
           throw new OrchestrationError('operation_rejected', '无法确认独立工作树的基线，请先人工核对。');
         }
         input = { ...input, cwd: prior.repoRootPath, baseBranch: prior.baseCommit, worktree: true, branch: undefined,
-          readOnly: prior.taskKind === 'research' || prior.taskKind === 'review', taskKind: prior.taskKind };
+          readOnly: prior.readOnly ?? (prior.taskKind === 'research' || prior.taskKind === 'review'), taskKind: prior.taskKind };
       }
       if (priorTask.status === 'completed') {
         const retryContext = mergeTaskContext(priorTask.taskContext, normalizedInputContext);
@@ -2054,10 +2057,12 @@ export class OrchestrationWorkerLifecycleService {
     input: SettledWorkerFollowUpInput,
   ): Promise<OrchestrationSendResult> {
     return this.mutateWorkerResources(settledDispatch, async () => {
-      if (!settledDispatch.residentAfterIntegration || settledDispatch.releasedAt) return this.startFollowUp(settledDispatch, input);
-      const next = await this.prepareNextWave(settledDispatch);
+      const current = this.host.store.getDispatchContext(settledDispatch.id) ?? settledDispatch;
+      this.assertReconciledForContinuation(current);
+      if (!current.residentAfterIntegration || current.releasedAt) return this.startFollowUp(current, input);
+      const next = await this.prepareNextWave(current);
       try {
-        const result = await this.startFollowUp(settledDispatch, input, next.replacement, next.wave, {
+        const result = await this.startFollowUp(current, input, next.replacement, next.wave, {
           wokenSession: next.wokenSession,
         });
         await next.commitWave();
@@ -2067,7 +2072,7 @@ export class OrchestrationWorkerLifecycleService {
             runId: started.runId, dispatchId: started.id, workerId: started.assigneeHandle, kind: 'wave_started',
             data: {
               branch: next.wave.branch, baseCommit: next.wave.baseCommit, worktreePath: next.wave.worktreePath,
-              inPlace: !next.replacement, previousDispatchId: settledDispatch.id,
+              inPlace: !next.replacement, previousDispatchId: current.id,
             },
           });
         }
@@ -2311,14 +2316,7 @@ export class OrchestrationWorkerLifecycleService {
     if (source.executionMode !== 'codex-app-server') reject('Only headless Workers can be handed to another Coding Agent.');
     if (source.releasedAt) reject(`Worker dispatch ${source.id} has been released.`);
     if (source.reviewOfDispatchId || source.reviewOfRunId) reject('Adversarial reviewers are one-shot and cannot be handed off.');
-    if (this.needsReconciliationVerdict(source) ||
-        (source.reconciliation && source.reconciliation.verdict !== 'continue')) {
-      // The last turn may or may not have run; its evidence is checked before anyone continues the task.
-      reject(source.reconciliation
-        ? `This Worker's unknown-result turn was reconciled as ${source.reconciliation.verdict}; it cannot be handed off.`
-        : 'This Worker\'s last turn has an unknown result. Check the evidence (reconcile_worker action="inspect") and record a verdict (reconcile_worker action="decide") before another agent continues the task.',
-        { code: 'needs_reconciliation' });
-    }
+    this.assertReconciledForContinuation(source, 'be handed off');
     // A handoff out of an exhausted review is the lineage's one salvage attempt (decision 23).
     const isActive = ACTIVE_DISPATCH_STATUSES.has(source.status);
     const salvage = !isActive && atReviewRoundLimit(source);
@@ -2478,14 +2476,11 @@ export class OrchestrationWorkerLifecycleService {
     input: { instructions?: string; notes?: readonly string[]; model: string | null; effort: string | null; salvage?: boolean },
   ): string {
     const lineage = this.host.store.listDispatchAncestorIds(source.id);
-    // Timeline output is arbitrary tool output: strip dispatch credentials, common token shapes and
-    // bare 64-hex values (Worker tokens are not dispatch capabilities).
     const redact = (text: string) => this.host.store.redactDispatchCredentials(text);
-    const redactToolOutput = (text: string) => redactVerificationOutput(redact(text)).replace(/\b[a-f0-9]{64}\b/gi, '<redacted>');
     const timelineSnapshot = this.host.workerTimelines.get(source.assigneeHandle)?.snapshot() ??
       lineage.map((id) => this.host.store.getArchivedTimeline(id)).find(Boolean) ?? null;
     const timelineDigest = curateHandoffTimeline(timelineSnapshot, {
-      redact: redactToolOutput, dispatchIds: new Set(lineage), cwd: source.worktreePath ?? source.providerCwd ?? null,
+      redact: (text) => this.redactToolOutput(text), dispatchIds: new Set(lineage), cwd: source.worktreePath ?? source.providerCwd ?? null,
     });
     const findings = input.salvage
       ? (source.reviewFindings ?? []).slice(0, 8).map((f) =>
@@ -2557,6 +2552,7 @@ export class OrchestrationWorkerLifecycleService {
         `Worker dispatch ${settledDispatch.id} has already been released; start a new worker with worker-start.`
       );
     }
+    this.assertReconciledForContinuation(settledDispatch);
 
     const from = input.from?.trim() || 'coordinator';
     const run = this.host.store.requireRun(settledDispatch.runId);
@@ -2715,7 +2711,7 @@ export class OrchestrationWorkerLifecycleService {
         repoRootPath: wave ? wave.repoRootPath : settledDispatch.repoRootPath ?? null,
         ownsWorktree: wave ? wave.ownsWorktree : Boolean(settledDispatch.ownsWorktree),
         ownsBranch: wave ? wave.ownsBranch : Boolean(settledDispatch.ownsBranch),
-        reviewRound: settledDispatch.reviewRound ?? 0,
+        reviewRound: wave ? 0 : (settledDispatch.reviewRound ?? 0),
         ...(wave ? {} : handoff?.salvage ? { reviewRoundLimit: MAX_ADVERSARIAL_REVIEW_ROUNDS + 1 }
           : settledDispatch.reviewRoundLimit ? { reviewRoundLimit: settledDispatch.reviewRoundLimit } : {}),
         ownsPane: spawnedNewPane ? true : Boolean(settledDispatch.ownsPane),
@@ -3514,10 +3510,57 @@ export class OrchestrationWorkerLifecycleService {
     };
   }
 
+  /** Timeline and captured diff are arbitrary tool output: strip dispatch credentials, common secret shapes and bare 64-hex tokens. */
+  private redactToolOutput(text: string): string {
+    return redactVerificationOutput(this.host.store.redactDispatchCredentials(text))
+      .replace(/\b[a-f0-9]{64}\b/gi, '<redacted>');
+  }
+
+  /** Whether a dispatch had an unknown-result turn (either awaiting reconciliation or already reconciled). */
+  isUnknownResultAttempt(dispatch: OrchestrationDispatchRecord): boolean {
+    return dispatch.stage === 'needs_reconciliation' ||
+      dispatch.codexDeliveryFailure === 'unknown_acceptance' ||
+      Boolean(dispatch.reconciliation);
+  }
+
   /** A turn whose result is unknown, not yet given a verdict: the host never resends it. */
   needsReconciliationVerdict(dispatch: OrchestrationDispatchRecord): boolean {
     return !dispatch.reconciliation &&
       (dispatch.stage === 'needs_reconciliation' || dispatch.codexDeliveryFailure === 'unknown_acceptance');
+  }
+
+  /** Guards follow-up messaging and handoffs from touching an unreconciled or non-`continue` attempt. */
+  assertReconciledForContinuation(dispatch: OrchestrationDispatchRecord, verb = 'continue this task'): void {
+    if (this.needsReconciliationVerdict(dispatch) ||
+        (dispatch.reconciliation && dispatch.reconciliation.verdict !== 'continue')) {
+      throw new OrchestrationError(
+        'operation_rejected',
+        dispatch.reconciliation
+          ? `This Worker's unknown-result turn was reconciled as ${dispatch.reconciliation.verdict}; it cannot ${verb}.`
+          : 'This Worker\'s last turn has an unknown result. Check the evidence (reconcile_worker action="inspect") and record a verdict (reconcile_worker action="decide") before another agent continues the task.',
+        { code: 'needs_reconciliation' },
+      );
+    }
+  }
+
+  private assertCanRestartReconciled(dispatch: OrchestrationDispatchRecord): void {
+    if (dispatch.reviewOfDispatchId || dispatch.reviewOfRunId) {
+      throw new OrchestrationError(
+        'operation_rejected',
+        'Adversarial reviewers are one-shot and cannot be restarted with verdict="restart"; record verdict="abandon" and start a fresh delegate_task(reviewOf=...).',
+        { code: 'reviewer_not_restartable' },
+      );
+    }
+    if (this.host.store.getLatestDispatchForTask(dispatch.taskId)?.id !== dispatch.id) {
+      throw new OrchestrationError('operation_rejected', '请先停止旧派发。每次待核对派发只能重试一次。', { code: 'already_retried' });
+    }
+    if (!dispatch.repoRootPath || !dispatch.baseCommit) {
+      throw new OrchestrationError(
+        'operation_rejected',
+        '无法确认独立工作树的基线，不能使用 restart；请改判 continue / abandon 或由人工核对。',
+        { code: 'restart_base_unavailable' },
+      );
+    }
   }
 
   /**
@@ -3537,8 +3580,11 @@ export class OrchestrationWorkerLifecycleService {
     const timeline = this.host.workerTimelines.get(dispatch.assigneeHandle)?.snapshot() ?? this.host.store.getArchivedTimeline(dispatch.id);
     const turns = (timeline?.turns ?? []).filter((turn) => turn.dispatchId === dispatch.id);
     const lastTurn = turns.at(-1);
-    const digest = curateHandoffTimeline(timeline, { redact, dispatchIds: new Set([dispatch.id]), cwd, maxChars: 1_500 });
-    const diff = dispatch.reconciliationDiff?.trim() ?? '';
+    const digest = curateHandoffTimeline(timeline, {
+      redact: (text) => this.redactToolOutput(text), dispatchIds: new Set([dispatch.id]), cwd, maxChars: 1_500,
+    });
+    const rawDiff = dispatch.reconciliationDiff?.trim() ?? '';
+    const diff = rawDiff ? this.redactToolOutput(rawDiff) : '';
     const dirty = (snapshot?.dirtyFiles ?? []).map((path) => path.replace(/\\/g, '/'));
     const evidenceId = `rinsp_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
     const evidence = [
@@ -3599,6 +3645,10 @@ export class OrchestrationWorkerLifecycleService {
       if (summary.length < 10) {
         throw new OrchestrationError('invalid_argument', 'Give the verdict a short evidence summary (reason): what the timeline, diff and worktree showed.');
       }
+      if (verdict === 'restart') {
+        this.assertCanRestartReconciled(current);
+        this.host.store.assertDispatchCapacity();
+      }
       const cwd = current.worktreePath ?? current.providerCwd ?? null;
       const now = cwd && existsSync(cwd)
         ? await captureWorkerSnapshotOid(cwd, { rejectStagedDivergence: false }).catch(() => null)
@@ -3607,7 +3657,7 @@ export class OrchestrationWorkerLifecycleService {
         throw new OrchestrationError('operation_rejected', 'The worktree changed since the evidence check; inspect again before deciding.',
           { code: 'reconciliation_evidence_stale' });
       }
-      if (ACTIVE_DISPATCH_STATUSES.has(current.status)) {
+      if (ACTIVE_DISPATCH_STATUSES.has(current.status) || this.codexWorkers.get(current.assigneeHandle)?.alive) {
         await this.stopWorker(current, { dispatchId: current.id, reason: `Reconciled: ${verdict}` }, new Set());
       }
       const actor = input.from === 'user' ? 'person' as const : 'coordinator' as const;
@@ -3643,6 +3693,9 @@ export class OrchestrationWorkerLifecycleService {
     const restarted = await this.workerStart({
       from: input.from, runId: recorded.runId, retryOfDispatchId: recorded.id,
       ...(recorded.readOnly ? { readOnly: true } : {}),
+      ...(recorded.workerPolicy ? { policy: recorded.workerPolicy } : {}),
+      ...(typeof recorded.workerNetwork === 'boolean' ? { network: recorded.workerNetwork } : {}),
+      ...(recorded.allowSubWorkers ? { allowSubWorkers: true } : {}),
       ...(recorded.cliId ? { cliId: recorded.cliId } : {}),
       ...(recorded.model ? { model: recorded.model } : {}),
       ...(recorded.effort ? { effort: recorded.effort } : {}),

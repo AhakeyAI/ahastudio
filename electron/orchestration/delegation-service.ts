@@ -76,6 +76,7 @@ export interface OrchestrationDelegationHost {
   readonly workerStart: OrchestrationService['workerStart'];
   readonly workerStop: OrchestrationService['workerStop'];
   readonly handoffWorker: OrchestrationService['handoffWorker'];
+  readonly assertReconciledForContinuation: OrchestrationWorkerLifecycleService['assertReconciledForContinuation'];
   readonly inspectReconciliation: OrchestrationWorkerLifecycleService['inspectReconciliation'];
   readonly reconcileWorker: OrchestrationWorkerLifecycleService['reconcileWorker'];
 }
@@ -837,6 +838,7 @@ export class OrchestrationDelegationService {
       });
       return { mode: 'replied', dispatch, ...replied };
     }
+    this.host.assertReconciledForContinuation(dispatch, 'receive follow-up messages');
     const callerDispatch = this.host.store.getActiveDispatchForIdentity(callerPaneId, callerPaneId);
     const senderRole = callerDispatch
       ? this.resolveRoleNameForDispatch(callerDispatch).toLowerCase() || 'worker'

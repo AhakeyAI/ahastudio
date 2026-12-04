@@ -681,6 +681,7 @@ export class OrchestrationService {
       workerStart: (...args) => this.workers.workerStart(...args),
       workerStop: (...args) => this.workers.workerStop(...args),
       handoffWorker: (...args) => this.handoffWorker(...args),
+      assertReconciledForContinuation: (...args) => this.workers.assertReconciledForContinuation(...args),
       inspectReconciliation: (...args) => this.workers.inspectReconciliation(...args),
       reconcileWorker: (...args) => this.workers.reconcileWorker(...args),
     });
@@ -3481,6 +3482,12 @@ export class OrchestrationService {
                 recommendedNextStep = `Staged vs working-tree divergence in ${diffSummary.stagedDivergentFiles.slice(0, 4).join(', ')} — ask @${cleanRole} to reconcile staged changes before integrating.`;
               } else if (diffSummary.changedFiles.length === 0) {
                 recommendedNextStep = `No code diff relative to target — verify via inspect_worker_diff(role="@${cleanRole}") or release.`;
+              } else if ((resolvedDispatch.reviewRound ?? 0) >= reviewRoundLimitFor(resolvedDispatch)) {
+                recommendedNextStep = salvageHandoffUsed(resolvedDispatch)
+                  ? `Review limit (${reviewRoundLimitFor(resolvedDispatch)} rounds) already exhausted after salvage — summarize remaining findings for the user to decide.`
+                  : `Review limit (${reviewRoundLimitFor(resolvedDispatch)} rounds) already reached — use one salvage manage_worker(role="@${cleanRole}", action="handoff") to a stronger model or another Coding Agent, or ask the user.`;
+              } else if ((resolvedDispatch.reviewRound ?? 0) > 0) {
+                recommendedNextStep = `Started review stays binding (round ${(resolvedDispatch.reviewRound ?? 0) + 1}/${reviewRoundLimitFor(resolvedDispatch)}) — re-review via delegate_task(reviewOf="@${cleanRole}") before integrating${autoAuthNote}.`;
               } else if (diffSummary.recommendedReviewTier === 'L0') {
                 recommendedNextStep = `L0 (${diffSummary.tierReason}) — can integrate directly via integrate_worker(role="@${cleanRole}") (targetBranch defaults to "auto").`;
               } else if (this.effectiveReviewPolicy(mainRepoRoot) === 'coordinator') {
@@ -5077,7 +5084,7 @@ export class OrchestrationService {
       ptyId: cleanCaller,
       role,
       orchestrationMode,
-      reviewPolicy: this.reviewPolicyForRun(this.inferRunIdOptional(cleanCaller)),
+      reviewPolicy: this.reviewPolicyForRun(this.inferRunIdOptional(cleanCaller), cleanCaller),
       confirmMode,
       activeDispatch,
       canDelegate,
@@ -5106,16 +5113,23 @@ export class OrchestrationService {
     return this.board.buildBoardTeamSummary(runId);
   }
 
-  /** The review policy in force for a repository: `auto` becomes `coordinator` only where host verification is configured. */
-  effectiveReviewPolicy(repoRootPath: string | null | undefined): EffectiveReviewPolicy {
-    return resolveReviewPolicy(this.getReviewPolicySetting(), this.verification.configFor(repoRootPath) !== null);
+  /** The review policy in force for a repository (or a directory inside one): `auto` becomes `coordinator` only where host verification is configured. */
+  effectiveReviewPolicy(repoOrCwd: string | null | undefined): EffectiveReviewPolicy {
+    return resolveReviewPolicy(this.getReviewPolicySetting(), this.verification.configuredRepoForPath(repoOrCwd) !== null);
   }
 
-  /** The policy for a Run's repository (its integration repository, else its first Worker's). */
-  reviewPolicyForRun(runId: string | undefined): EffectiveReviewPolicy {
+  /** The policy for a Run's repository (its integration repository, first Worker's repository, or its Coordinator's cwd). */
+  reviewPolicyForRun(runId: string | undefined, callerId?: string): EffectiveReviewPolicy {
     const run = runId ? this.store.getRun(runId) : undefined;
+    const coordId = callerId ?? run?.coordinatorPaneId ?? run?.coordinatorHandle ?? null;
+    const callerCwd = coordId
+      ? this.sessionCoordinator(coordId)?.cwd ?? this.terminalTracker?.getTerminal(coordId)?.cwd ?? null
+      : null;
     const repo = run?.integrationRepoRootPath ??
-      (run ? this.store.listDispatches({ runId: run.id }).find((d) => d.repoRootPath)?.repoRootPath : null) ?? null;
+      (run ? this.store.listDispatches({ runId: run.id }).find((d) => d.repoRootPath)?.repoRootPath : null) ??
+      callerCwd ??
+      this.getDefaultCwd?.() ??
+      null;
     return this.effectiveReviewPolicy(repo);
   }
 
@@ -5172,6 +5186,7 @@ export class OrchestrationService {
         limited: this.workers.getWorkerGoalLimit(head.assigneeHandle) ?? null,
         uncertainties: report?.artifacts?.uncertainties ?? [],
         autoDenials: this.approvals.consecutiveAutoDenials(head.assigneeHandle),
+        ...(head.reconciliation ? { reconciledVerdict: head.reconciliation.verdict } : {}),
         ...(salvageHandoffUsed(head) ? { salvageUsed: true, reviewRoundLimit: reviewRoundLimitFor(head) } : {}),
       });
     }
@@ -5180,7 +5195,7 @@ export class OrchestrationService {
     const workersSettled = !dispatches.some(d => ACTIVE_DISPATCH_STATUSES.has(d.status));
     const text = formatCoordinatorSituation({
       headSeq: this.store.getHeadBoardSeq(run.id),
-      reviewPolicy: this.reviewPolicyForRun(run.id),
+      reviewPolicy: this.reviewPolicyForRun(run.id, coordinatorId),
       reviewPolicySetting: this.getReviewPolicySetting(),
       autoPublish: this.getAutoPublish(),
       maxReviewRounds: MAX_ADVERSARIAL_REVIEW_ROUNDS,

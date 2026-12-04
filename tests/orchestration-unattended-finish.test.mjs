@@ -187,8 +187,20 @@ test('the wake-up situation offers one salvage handoff at the review limit, then
   const input = { reviewPolicy: 'strict', maxReviewRounds: 2 };
   assert.match(nextCoordinatorAction({ ...base }, input), /handoff/);
   assert.match(nextCoordinatorAction({ ...base, salvageUsed: true, reviewRoundLimit: 3, reviewRound: 3 }, input), /person|user/i);
+  // Even if a post-salvage follow-up reset reviewStatus to 'none', round 3 >= limit 3 still escalates to the person.
+  assert.match(nextCoordinatorAction({ ...base, reviewStatus: 'none', salvageUsed: true, reviewRoundLimit: 3, reviewRound: 3 },
+    { reviewPolicy: 'coordinator', maxReviewRounds: 2 }), /person|user/i);
+  // Once a review was started in this wave (reviewRound > 0), coordinator policy cannot suggest skipReviewReason.
+  const binding = nextCoordinatorAction({ ...base, reviewStatus: 'none', reviewRound: 1 }, { reviewPolicy: 'coordinator', maxReviewRounds: 2 });
+  assert.match(binding, /started review stays binding/);
+  assert.doesNotMatch(binding, /skipReviewReason/);
   assert.match(nextCoordinatorAction({ ...base, stage: 'needs_reconciliation', reviewStatus: 'none' }, input),
     /reconcile_worker[\s\S]*inspect[\s\S]*decide/);
+  // Reconciled as abandon advises release, never rework via message_worker or handoff.
+  const abandoned = nextCoordinatorAction({ ...base, stage: 'stopped', reviewStatus: 'none', reconciledVerdict: 'abandon' }, input);
+  assert.match(abandoned, /action="release"/);
+  assert.doesNotMatch(abandoned, /message_worker|handoff/);
+  assert.match(nextCoordinatorAction({ ...base, stage: 'stopped', reviewStatus: 'none', reconciledVerdict: 'restart' }, input), /restarted/);
   const text = formatCoordinatorSituation({
     headSeq: 1, reviewPolicy: 'coordinator', reviewPolicySetting: 'auto', maxReviewRounds: 2, events: [], workers: [base],
     integrationBranch: null, publicationTarget: null, pendingProposals: 0,

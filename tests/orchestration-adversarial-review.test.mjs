@@ -2984,6 +2984,16 @@ test('U6 auto-publish is off by default, and each failed gate rejects with a rea
   await git(repo, 'checkout', '-b', 'side');
   await blocked({}, 'target', 'main worktree on another branch');
   await git(repo, 'checkout', 'main');
+  writeFileSync(join(repo, 'unrelated-drift.ts'), 'export const drift = 1;\n');
+  await git(repo, 'add', 'unrelated-drift.ts');
+  await git(repo, 'commit', '-m', 'advance main after run integration branch forked');
+  const driftedHead = await git(repo, 'rev-parse', 'HEAD');
+  const driftError = await finalize();
+  assert.ok(driftError, 'drifted main must block auto-publish');
+  assert.equal(driftError.data?.reason, 'auto_publish_blocked');
+  assert.equal(driftError.data?.gate, 'target');
+  assert.equal(await git(repo, 'rev-parse', 'HEAD'), driftedHead, 'drifted main left untouched');
+  await git(repo, 'reset', '--hard', baseHead);
   verificationConfig = null;
   await blocked({}, 'verification', 'no host verification configured');
   verificationConfig = { ...original, commands: [{ ...original.commands[0], name: 'changed' }] };
@@ -2995,6 +3005,56 @@ test('U6 auto-publish is off by default, and each failed gate rejects with a rea
   assert.equal(confirmations.length, 1, 'auto-publish never asked');
   assert.notEqual(await git(repo, 'rev-parse', 'HEAD'), baseHead);
   assert.equal(store.listObservationFacts({ runId: run.id }).filter((f) => f.kind === 'auto_publish').length, 1);
+});
+
+test('U6 started reviews stay binding under auto/coordinator policy after rework, and reset on a new resident wave', async t => {
+  const verificationConfig = { ...passingVerification, policy: 'required' };
+  const { service, store, run } = await createRepoHarness(t, {
+    confirmMode: 'auto', reviewPolicy: 'auto', verificationConfig,
+  });
+  // Before any Worker is delegated, auto reviewPolicy already resolves to coordinator from default cwd.
+  assert.equal(service.getMcpContextForPane('local-coord').reviewPolicy, 'coordinator');
+
+  const impl = await service.delegateTask({
+    from: 'local-coord', callerPaneId: 'local-coord', runId: run.id, role: 'builder', task: 'Update greet', agent: 'codex', worktree: true,
+  });
+  writeFileSync(join(impl.worktreePath, 'feature.ts'), 'export function greet() { return "draft"; }\n');
+  await service.workerDoneByPane(impl.ptyId, { outcome: 'completed', summary: 'draft done' });
+  await settledVerification(store, run.id, (r) => r.dispatchId === impl.dispatch.id && r.status === 'passed');
+
+  const r1 = await service.delegateTask({
+    from: 'local-coord', callerPaneId: 'local-coord', runId: run.id, reviewOf: '@builder', agent: 'claude',
+  });
+  await service.workerDoneByPane(r1.ptyId, {
+    outcome: 'completed', verdict: 'reject', summary: 'Bug in greet',
+    findings: [{ severity: 'P1', location: 'feature.ts:1', title: 'Wrong return string', evidence: 'returns draft' }],
+  });
+
+  // Rework creates a follow-up dispatch with reviewStatus='none' and reviewRound=1; skipping review is forbidden.
+  const reworked = await service.messageWorkerByRole('local-coord', { role: 'builder', message: 'Return hello instead' });
+  const reworkedId = reworked.dispatch.id;
+  writeFileSync(join(impl.worktreePath, 'feature.ts'), 'export function greet() { return "hello"; }\n');
+  await service.workerDoneByPane(reworked.dispatch.assigneePaneId, { outcome: 'completed', summary: 'fixed greet' });
+  await settledVerification(store, run.id, (r) => r.dispatchId === reworkedId && r.status === 'passed');
+  const { snapshotOid } = await service.workerDiff({ dispatchId: reworkedId }, 'local-coord');
+
+  await assert.rejects(
+    service.workerIntegrate({
+      dispatchId: reworkedId, releaseAfter: false, expectedSnapshotOid: snapshotOid,
+      skipReviewReason: 'Try skipping binding review after rework',
+    }, 'local-coord'),
+    (err) => err.data?.code === 'review_binding',
+  );
+
+  // Passing Round 2 unlocks integration.
+  const r2 = await service.delegateTask({
+    from: 'local-coord', callerPaneId: 'local-coord', runId: run.id, reviewOf: '@builder', agent: 'claude',
+  });
+  await service.workerDoneByPane(r2.ptyId, { outcome: 'completed', verdict: 'pass', summary: 'Clean', findings: [] });
+  const merged = await service.workerIntegrate({
+    dispatchId: reworkedId, releaseAfter: false, expectedSnapshotOid: snapshotOid,
+  }, 'local-coord');
+  assert.equal(merged.integrated, true);
 });
 
 test('U1a verified L0 exemption and main target changing during consent', async t => {

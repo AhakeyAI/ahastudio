@@ -1252,6 +1252,7 @@ test('a resident Worker keeps its worktree after integration and starts its next
   rmSync(stray);
 
   const mainHead = gitOut(repo, 'rev-parse', 'main');
+  app.store.updateDispatchReviewState(first.id, { reviewRound: 2 });
   const wave = await app.call(SESSION_A, 'role-message', { role: 'builder', message: 'Wave two: add the next feature' });
   assert.equal(wave.ok, true, wave.error);
   const next = app.store.listDispatches({ runId: first.runId }).find((d) => d.followUpOfDispatchId === first.id);
@@ -1260,6 +1261,7 @@ test('a resident Worker keeps its worktree after integration and starts its next
   assert.notEqual(next.branch, first.branch);
   assert.equal(next.baseCommit, mainHead);
   assert.deepEqual(next.authorCliIds, ['grok'], 'a new wave starts its own author set');
+  assert.equal(next.reviewRound ?? 0, 0, 'a new wave resets reviewRound');
   assert.equal(gitOut(first.worktreePath, 'branch', '--show-current'), next.branch);
   assert.equal(gitOut(repo, 'branch', '--list', first.branch), '', 'the integrated wave-one branch is gone');
   assert.equal(app.store.getDispatchContext(first.id).residentAfterIntegration, undefined);
