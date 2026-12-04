@@ -726,7 +726,7 @@ export async function resolveMainRepoRoot(
   return null;
 }
 
-async function detectIgnoredFileCollisions(
+export async function detectIgnoredFileCollisions(
   targetRepoPath: string,
   targetHead: string,
   snapshotOid: string,
@@ -761,33 +761,36 @@ async function detectIgnoredFileCollisions(
   return [...collisions];
 }
 
-async function detectMergeTreeConflicts(
+export async function detectMergeTreeConflicts(
   targetRepoPath: string,
   targetHead: string,
   snapshotOid: string,
+  mergeBaseOverride?: string,
 ): Promise<{
   status: WorkerIntegrationCheckStatus;
   conflictFiles: string[];
   treeOid: string | null;
   reason?: string;
 }> {
-  // Use the exact same merge-base semantics as real `git merge` (no forced --merge-base override).
-  const mergeBaseRes = await runGitCommand(['merge-base', targetHead, snapshotOid], {
-    cwd: targetRepoPath,
-    readOnly: true,
-    timeoutMs: 15_000,
-  });
-  if (mergeBaseRes.exitCode !== 0 || !mergeBaseRes.stdout.trim()) {
-    return {
-      status: 'unverifiable',
-      conflictFiles: [],
-      treeOid: null,
-      reason: 'Target HEAD and worker snapshot share no common Git ancestor.',
-    };
+  // Use the exact same merge-base semantics as real `git merge` unless the caller supplies one.
+  if (!mergeBaseOverride) {
+    const mergeBaseRes = await runGitCommand(['merge-base', targetHead, snapshotOid], {
+      cwd: targetRepoPath,
+      readOnly: true,
+      timeoutMs: 15_000,
+    });
+    if (mergeBaseRes.exitCode !== 0 || !mergeBaseRes.stdout.trim()) {
+      return {
+        status: 'unverifiable',
+        conflictFiles: [],
+        treeOid: null,
+        reason: 'Target HEAD and worker snapshot share no common Git ancestor.',
+      };
+    }
   }
 
   const res = await runGitCommand(
-    ['merge-tree', '--write-tree', '--name-only', targetHead, snapshotOid],
+    ['merge-tree', '--write-tree', '--name-only', ...(mergeBaseOverride ? [`--merge-base=${mergeBaseOverride}`] : []), targetHead, snapshotOid],
     { cwd: targetRepoPath, readOnly: true, timeoutMs: 30_000 },
   );
   if (res.exitCode === 0) {

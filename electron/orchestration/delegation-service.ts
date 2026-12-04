@@ -76,6 +76,7 @@ export interface OrchestrationDelegationHost {
   readonly workerStart: OrchestrationService['workerStart'];
   readonly workerStop: OrchestrationService['workerStop'];
   readonly handoffWorker: OrchestrationService['handoffWorker'];
+  readonly syncWorkerBase: OrchestrationWorkerLifecycleService['syncWorkerBase'];
   readonly assertReconciledForContinuation: OrchestrationWorkerLifecycleService['assertReconciledForContinuation'];
   readonly inspectReconciliation: OrchestrationWorkerLifecycleService['inspectReconciliation'];
   readonly reconcileWorker: OrchestrationWorkerLifecycleService['reconcileWorker'];
@@ -890,8 +891,10 @@ export class OrchestrationDelegationService {
     callerPaneId: string,
     input: {
       role: string;
-      action: 'read' | 'approve' | 'deny' | 'release' | 'stop' | 'handoff';
+      action: 'read' | 'approve' | 'deny' | 'release' | 'stop' | 'handoff' | 'sync_base';
       reason?: string;
+      /** For `sync_base`: on a conflict, send the conflict list straight back to the Worker. */
+      rework?: boolean;
       /** For `handoff`: the Coding Agent that continues the task (default: the Worker's own). */
       agent?: string;
       /** For `handoff`: model and reasoning effort of the agent that continues the task. */
@@ -983,6 +986,21 @@ export class OrchestrationDelegationService {
           action: 'handoff', handoffId: res.handoffId, dispatch: res.followUp?.dispatch ?? dispatch,
           previousDispatchId: dispatch.id, stoppedFirst: res.stoppedFirst,
           ...('salvage' in res && res.salvage ? { salvage: true } : {}),
+        };
+      }
+      case 'sync_base': {
+        const { reworkInstruction, ...res } = await this.host.syncWorkerBase(dispatch, { from: callerPaneId, reason: input.reason });
+        if ((res.status !== 'conflict' && res.status !== 'unverifiable') || !input.rework || !reworkInstruction) {
+          return { action: 'sync_base', ...res, ...(reworkInstruction ? { reworkInstruction } : {}) };
+        }
+        const sent = await this.messageWorkerByRole(callerPaneId, {
+          role: input.role, message: reworkInstruction,
+          subject: `Resolve conflicts with ${res.targetRef} (${res.targetCommit.slice(0, 10)})`,
+        });
+        return {
+          action: 'sync_base', ...res, reworkSent: true,
+          dispatch: sent.dispatch, reworkMode: sent.mode,
+          recommendedNextStep: 'The conflict list went to the Worker. Wait for its report_done, then run sync_base again.',
         };
       }
     }

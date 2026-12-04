@@ -35,6 +35,12 @@ import type {
 import { backfillBoardMessages } from '../lib/board-cursor';
 import { findVerificationRepoKey } from '../lib/verification-repo-key';
 import { memberLifecycleDetail, memberStandbyTag } from '../lib/orchestration-overview-model';
+import {
+  deriveMemberMergeGuidance,
+  deriveRunPublishGuidance,
+  explainOrchestrationBlock,
+  type BlockExplanation,
+} from '../lib/orchestration-merge-guidance';
 import { useBoardCursor } from '../hooks/useBoardCursor';
 import { useRunOverview } from '../hooks/useRunOverview';
 import { OrchestrationBoardOverview } from './OrchestrationBoardOverview';
@@ -189,7 +195,18 @@ export function OrchestrationBoardPanel({
   // Inline action states
   const [reviewPolicy, setReviewPolicy] = useState<OrchestrationReviewPolicySetting>('auto');
   const [verifiedRepoKeys, setVerifiedRepoKeys] = useState<string[]>([]);
+  const [requiredRepoKeys, setRequiredRepoKeys] = useState<string[]>([]);
+  const [autoPublish, setAutoPublish] = useState(false);
   const [skipReasons, setSkipReasons] = useState<Record<string, string>>({});
+  // Full Chinese explanation of the last refused merge or Run finish, by dispatch or run id.
+  const [blockNotes, setBlockNotes] = useState<Record<string, BlockExplanation>>({});
+  const noteBlock = (key: string, note: BlockExplanation | null) =>
+    setBlockNotes((prev) => {
+      const next = { ...prev };
+      if (note) next[key] = note;
+      else delete next[key];
+      return next;
+    });
   useEffect(() => {
     const api = window.vibeMeet.orchestrationSettings;
     if (!api) return;
@@ -198,11 +215,10 @@ export function OrchestrationBoardPanel({
       void api.get().then(settings => {
         if (!active) return;
         setReviewPolicy(settings.reviewPolicy);
-        setVerifiedRepoKeys(
-          Object.entries(settings.verification ?? {})
-            .filter(([, cfg]) => cfg.commands.some(cmd => cmd.required))
-            .map(([key]) => key),
-        );
+        const configured = Object.entries(settings.verification ?? {}).filter(([, cfg]) => cfg.commands.some(cmd => cmd.required));
+        setVerifiedRepoKeys(configured.map(([key]) => key));
+        setRequiredRepoKeys(configured.filter(([, cfg]) => cfg.policy === 'required').map(([key]) => key));
+        setAutoPublish(settings.autoPublish === true);
       }).catch(() => {});
     };
     refresh();
@@ -214,6 +230,8 @@ export function OrchestrationBoardPanel({
     if (reviewPolicy === 'strict') return false;
     return Boolean(repoRootPath && findVerificationRepoKey(repoRootPath, verifiedRepoKeys));
   };
+  const verificationRequiredForRepo = (repoRootPath: string | null | undefined): boolean =>
+    Boolean(repoRootPath && findVerificationRepoKey(repoRootPath, requiredRepoKeys));
   const [busyId, setBusyId] = useState<string | null>(null);
   const [questionDrafts, setQuestionDrafts] = useState<Record<string, string>>({});
   const [agentsRoster, setAgentsRoster] = useState<OrchestrationAgentRosterEntry[]>([]);
@@ -663,13 +681,20 @@ export function OrchestrationBoardPanel({
         mode: 'squash',
         ...(force ? { force: true } : {}),
       });
-      if (!res.ok) onNotify?.(res.error);
-      else if (res.integrated) {
+      if (!res.ok) {
+        const note = explainOrchestrationBlock(res.error, res.data);
+        noteBlock(model.run.id, note);
+        onNotify?.(`${note.title}：${note.detail}`);
+      } else if (res.integrated) {
+        noteBlock(model.run.id, null);
         onNotify?.(`已将 ${res.integrationBranch} 合并回 ${res.targetBranch ?? 'main'}`);
       } else if (res.noChanges) {
+        noteBlock(model.run.id, null);
         onNotify?.('集成分支与主分支无差异，已标记收尾');
       } else {
-        onNotify?.(res.message || '合回主分支未完成，请检查冲突');
+        const note = explainOrchestrationBlock(res.message || '合回主分支未完成，请检查冲突');
+        noteBlock(model.run.id, note);
+        onNotify?.(`${note.title}：${note.detail}`);
       }
     } finally {
       setBusyId(null);
@@ -700,6 +725,7 @@ export function OrchestrationBoardPanel({
   const handleIntegrateWorker = async (member: BoardMemberCard, force = false) => {
     const api = window.vibeMeet.orchestration?.workerIntegrate;
     if (!api) return;
+    if (force && !window.confirm(`人工放行将跳过 ${member.label} 的评审门禁并合入集成分支，此决定会以你的名义记入审计。确认继续？`)) return;
     setBusyId(`int:${member.dispatchId}`);
     try {
       const reason = skipReasons[member.dispatchId]?.trim();
@@ -712,20 +738,24 @@ export function OrchestrationBoardPanel({
         dispatchId: member.dispatchId,
         ...(reason && inspected?.ok && inspected.snapshotOid ? { skipReviewReason: reason, expectedSnapshotOid: inspected.snapshotOid } : {}),
         mode: 'squash',
-        targetBranch: 'auto',
+        // A single Worker always lands on the isolated Run branch; main is published once per Run.
+        targetBranch: 'integration',
         ...(force ? { force: true } : {}),
       });
-      if (!res.ok) onNotify?.(res.error);
-      else if (res.integrated) {
-        onNotify?.(
-          res.usedRunIntegrationBranch
-            ? `已将 ${member.label} 暂存至集成分支 ${res.targetBranch ?? ''}`
-            : `已将 ${member.label} 合入 ${res.targetBranch ?? 'main'}`,
-        );
+      if (!res.ok) {
+        const note = explainOrchestrationBlock(res.error, res.data);
+        noteBlock(member.dispatchId, note);
+        onNotify?.(`${note.title}：${note.detail}`);
+      } else if (res.integrated) {
+        noteBlock(member.dispatchId, null);
+        onNotify?.(`已将 ${member.label} 合入集成分支 ${res.targetBranch ?? ''}`);
       } else if (res.noChanges) {
+        noteBlock(member.dispatchId, null);
         onNotify?.(`${member.label} 无代码差异，已标记集成`);
       } else {
-        onNotify?.(res.message || '集成存在冲突，请处理后重试');
+        const note = explainOrchestrationBlock(res.message || '集成存在冲突，请处理后重试');
+        noteBlock(member.dispatchId, note);
+        onNotify?.(`${note.title}：${note.detail}`);
       }
     } finally {
       setBusyId(null);
@@ -1527,15 +1557,44 @@ export function OrchestrationBoardPanel({
                 className={`wrp-btn obp-btn-sm ${model.canForceFinalizeRun ? 'is-danger' : 'is-primary'}`}
                 title={
                   model.canForceFinalizeRun
-                    ? '强制忽略未通过的整体验收并将集成分支合并回主分支'
-                    : '将当前 Run 集成分支合并回主分支并清理临时 worktree'
+                    ? `强制忽略未通过的整体验收，将 ${model.run.integrationBranch ?? '集成分支'} 合并到 ${model.run.integrationBaseBranch ?? 'main'}`
+                    : `将整轮集成结果 ${model.run.integrationBranch ?? '集成分支'} 一键合并到主分支 ${model.run.integrationBaseBranch ?? 'main'}，并清理临时 worktree`
                 }
                 disabled={busyId === `run-finalize:${model.run.id}`}
                 onClick={() => void handleFinalizeRun(model.canForceFinalizeRun)}
               >
-                <GitMerge size={11} /> {model.canForceFinalizeRun ? '人工放行合回' : '合并回主分支'}
+                <GitMerge size={11} /> {model.canForceFinalizeRun ? '人工放行合回' : `合并到主分支 ${model.run.integrationBaseBranch ?? 'main'}`}
               </button>
             )}
+          </div>
+        )}
+        {model.run && model.isLive && (() => {
+          const run = model.run;
+          const repo = run.integrationRepoRootPath ?? snapshot.dispatches.find(d => d.runId === run.id && d.repoRootPath)?.repoRootPath;
+          const publish = deriveRunPublishGuidance({
+            integrationStatus: run.integrationStatus ?? null,
+            integrationBranch: run.integrationBranch ?? null,
+            targetBranch: run.integrationBaseBranch ?? null,
+            runReviewStatus: run.runReviewStatus ?? null,
+            runVerificationStatus: overview?.runVerification.status ?? null,
+            verificationRequired: verificationRequiredForRepo(repo),
+            autoPublish,
+            finalizedCommit: run.finalizedCommit ?? null,
+          });
+          return (
+            <div className={`obp-publish-summary tone-${publish.tone}`}>
+              <strong>{publish.label}</strong>
+              <span>{publish.hint}</span>
+            </div>
+          );
+        })()}
+        {model.run && blockNotes[model.run.id] && (
+          <div className="obp-block-note" role="alert">
+            <div className="obp-block-note-head">
+              <strong>{blockNotes[model.run.id].title}</strong>
+              <button type="button" className="wrp-icon-btn" aria-label="关闭拦截说明" onClick={() => noteBlock(model.run!.id, null)}>×</button>
+            </div>
+            <p>{blockNotes[model.run.id].detail}</p>
           </div>
         )}
         <nav className="obp-subtabs" role="tablist" aria-label="协作视图">
@@ -2153,6 +2212,23 @@ export function OrchestrationBoardPanel({
                 const modelMeta = [member.cliId, member.model].filter(Boolean).join('/');
                 const lifecycle = overviewMembers.get(member.dispatchId);
                 const standbyTag = lifecycle ? memberStandbyTag(lifecycle) : null;
+                const repoRootPath = member.repoRootPath ?? model.run?.integrationRepoRootPath ?? null;
+                const guidance = model.run && !member.isReviewWorker && member.worktreePath && !member.released
+                  ? deriveMemberMergeGuidance({
+                    policySetting: reviewPolicy,
+                    verificationConfigured: Boolean(repoRootPath && findVerificationRepoKey(repoRootPath, verifiedRepoKeys)),
+                    verificationRequired: verificationRequiredForRepo(repoRootPath),
+                    reviewStatus: member.reviewStatus,
+                    reviewRound: member.reviewRound,
+                    reviewTier: member.reviewTier,
+                    integrationStatus: member.integrationStatus,
+                    integratedTargetBranch: member.integratedTargetBranch,
+                    verificationStatus: overview?.threads.find((t) => t.taskId === member.taskId)?.verification.status ?? null,
+                    runIntegrationBranch: model.hasLiveIntegrationBranch ? model.run.integrationBranch ?? null : null,
+                    runId: model.run.id,
+                    baseSynced: member.baseSynced,
+                  })
+                  : null;
                 return (
                   <div key={member.key} className="obp-member-card is-worker">
                     <button
@@ -2248,24 +2324,20 @@ export function OrchestrationBoardPanel({
                         } finally { setBusyId(null); }
                       }}>保留原树，新树重派</button>
                     )}
-                    {(member.canTriggerReview || member.canIntegrate) && (
+                    {guidance && (member.canTriggerReview || member.canIntegrate) && (
                       <div className="obp-member-workflow-bar">
                         {member.canTriggerReview && (
                           <button
                             type="button"
-                            className="wrp-btn obp-btn-sm"
+                            className={`wrp-btn obp-btn-sm ${guidance.primary === 'review' ? 'is-primary' : ''}`}
                             title={`对 ${member.label} 发起独立只读异构审查`}
                             disabled={busyId === `rev:${member.dispatchId}`}
                             onClick={() => void handleTriggerWorkerReview(member)}
                           >
-                            <ShieldCheck size={11} /> {member.reviewStatus === 'rejected' || member.reviewStatus === 'escalated' ? '重新审查' : '异构审查'}
+                            <ShieldCheck size={11} /> {guidance.primary === 'review' ? `${guidance.primaryLabel} · 异构审查` : '异构审查'}
                           </button>
                         )}
-                        {(() => {
-                          const memberDispatch = snapshot.dispatches.find(d => d.id === member.dispatchId);
-                          return member.canIntegrate && member.reviewStatus === 'none' && (memberDispatch?.reviewRound ?? 0) === 0 &&
-                            allowsCoordinatorSkipForRepo(memberDispatch?.repoRootPath ?? model.run?.integrationRepoRootPath);
-                        })() && (
+                        {member.canIntegrate && guidance.needsSkipReason && (
                           <input
                             type="text"
                             className="obp-skip-reason-input"
@@ -2276,19 +2348,26 @@ export function OrchestrationBoardPanel({
                             onChange={(e) => setSkipReasons({ ...skipReasons, [member.dispatchId]: e.target.value })}
                           />
                         )}
-                        {member.canIntegrate && (
+                        {member.canIntegrate && guidance.primary === 'integrate' && (
                           <button
                             type="button"
-                            className={`wrp-btn obp-btn-sm ${member.canForceIntegrate ? 'is-danger' : 'is-primary'}`}
-                            title={
-                              member.canForceIntegrate
-                                ? `人工跳过审查门禁并将 ${member.label} 合入（主分支脏时自动暂存到 Run 集成分支）`
-                                : `将 ${member.label} squash 合入（主分支脏时自动暂存到 Run 集成分支）`
-                            }
+                            className="wrp-btn obp-btn-sm is-primary"
+                            title={`将 ${member.label} squash 合入${guidance.targetLabel}（不会直接改动主分支）`}
                             disabled={busyId === `int:${member.dispatchId}`}
-                            onClick={() => void handleIntegrateWorker(member, member.canForceIntegrate)}
+                            onClick={() => void handleIntegrateWorker(member)}
                           >
-                            <GitMerge size={11} /> {member.canForceIntegrate ? '人工放行合入' : '合入'}
+                            <GitMerge size={11} /> {guidance.primaryLabel}
+                          </button>
+                        )}
+                        {member.canIntegrate && guidance.allowForce && (
+                          <button
+                            type="button"
+                            className="wrp-btn obp-btn-sm is-danger"
+                            title={`人工跳过评审门禁并将 ${member.label} 合入${guidance.targetLabel}（留审计记录；宿主验证门禁不变）`}
+                            disabled={busyId === `int:${member.dispatchId}`}
+                            onClick={() => void handleIntegrateWorker(member, true)}
+                          >
+                            <GitMerge size={11} /> 人工放行合入
                           </button>
                         )}
                         {(member.reviewStatus === 'rejected' || member.reviewStatus === 'escalated') && (
@@ -2306,6 +2385,18 @@ export function OrchestrationBoardPanel({
                             查看意见
                           </button>
                         )}
+                      </div>
+                    )}
+                    {guidance && (member.canTriggerReview || member.canIntegrate || guidance.kind === 'merged') && (
+                      <p className={`obp-merge-hint tone-${guidance.tone}`}>{guidance.hint}</p>
+                    )}
+                    {blockNotes[member.dispatchId] && (
+                      <div className="obp-block-note" role="alert">
+                        <div className="obp-block-note-head">
+                          <strong>{blockNotes[member.dispatchId].title}</strong>
+                          <button type="button" className="wrp-icon-btn" aria-label="关闭拦截说明" onClick={() => noteBlock(member.dispatchId, null)}>×</button>
+                        </div>
+                        <p>{blockNotes[member.dispatchId].detail}</p>
                       </div>
                     )}
                   </div>

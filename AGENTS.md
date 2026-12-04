@@ -102,6 +102,11 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   `copyIgnored` with link checks) and `verification-service.ts` (serial queue, detached `_verify-*`
   worktree cleaned via `verify_worktree.cleanup`, records in `state.verifications`, gates used by
   `integration-service.ts` and review start). Commands come only from the settings UI, never from the repo.
+- `worker-base-sync.ts` holds the Git steps of `manage_worker action="sync_base"` (PR 7C): an in-memory
+  `merge-tree` pre-check, apply only while the worktree still holds that snapshot, restore on mismatch;
+  a conflict never touches the worktree. `syncWorkerBase` in `worker-lifecycle-service.ts` owns the gates.
+- `src/lib/orchestration-merge-guidance.ts` derives the Board's merge button state from the effective review
+  policy and explains merge / Run-finish refusals in Chinese (PR U2); keep it in sync with the host gates.
 - `cleanup-outbox.ts` in `electron/orchestration/` persists and retries only Git cleanup intents; `cleanup-git.ts` verifies ownership, worktree identity, liveness fences and branch CAS.
 - `run-overview.ts` derives the Board overview (member lifecycle, delivery threads, visuals, alerts) and
   `board-assets.ts` resolves `Screenshot:` board lines by asset id inside the run's workspaces;

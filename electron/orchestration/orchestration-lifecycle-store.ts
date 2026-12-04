@@ -33,6 +33,7 @@ import {
   DISPATCH_CIRCUIT_BREAK_FAILURES,
   OrchestrationError,
   UNBOUND_RUN_ID,
+  type OrchestrationBaseSyncRecord,
   type OrchestrationCoordinatorRunRecord,
   type OrchestrationDispatchRecord,
   type OrchestrationDispatchStage,
@@ -1845,6 +1846,31 @@ export class OrchestrationLifecycleStore extends OrchestrationStoreSlice {
     if (patch.integratedCommit !== undefined) dispatch.integratedCommit = patch.integratedCommit;
     if (patch.integratedTargetBranch !== undefined) {
       dispatch.integratedTargetBranch = patch.integratedTargetBranch;
+    }
+    dispatch.updatedAt = this.now();
+    this.persist();
+    return { ...dispatch };
+  }
+
+  /**
+   * Records a `sync_base` outcome. A synced worktree moves `baseCommit` to the target and drops the
+   * review pass and integration check bound to the old snapshot (red line 12); the review round is
+   * kept, so a review already started this wave stays binding. A conflict marks the dispatch so.
+   */
+  recordDispatchBaseSync(dispatchId: string, record: OrchestrationBaseSyncRecord): OrchestrationDispatchRecord | null {
+    const dispatch = this.state.dispatches.get(dispatchId);
+    if (!dispatch) return null;
+    dispatch.baseSync = { ...record, conflictFiles: [...record.conflictFiles] };
+    if (record.status === 'synced') {
+      dispatch.baseCommit = record.targetCommit;
+      if (dispatch.reviewStatus === 'passed') {
+        dispatch.reviewStatus = 'none';
+        dispatch.reviewSnapshotOid = null;
+        dispatch.reviewBaseCommit = null;
+      }
+      if (dispatch.integrationStatus === 'conflict' || dispatch.integrationStatus === 'checked') dispatch.integrationStatus = 'none';
+    } else {
+      dispatch.integrationStatus = 'conflict';
     }
     dispatch.updatedAt = this.now();
     this.persist();

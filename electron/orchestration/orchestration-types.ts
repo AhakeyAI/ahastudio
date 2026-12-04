@@ -452,6 +452,12 @@ export interface OrchestrationDispatchRecord {
    * and the next follow-up starts a new wave on a fresh branch from `targetBranch`.
    */
   residentAfterIntegration?: { targetBranch: string; integratedBranchOid: string | null; integratedSnapshotOid: string } | null;
+  /**
+   * The latest `manage_worker action="sync_base"` outcome for this dispatch (PR 7C). `synced` moved
+   * the worktree onto `targetCommit`; `conflict` left it untouched and lists the files the original
+   * Worker was asked to resolve, which the next sync takes from the Worker as already rebased.
+   */
+  baseSync?: OrchestrationBaseSyncRecord;
   /** Headless Workers only. Records without them are read-only exactly when the timeline says so, with network off. */
   workerPolicy?: AgentSessionPolicy;
   /** Whether the Worker's launch mode enforces a read-only sandbox (headless read-only or sandboxed Codex PTY). */
@@ -541,6 +547,21 @@ export interface OrchestrationDispatchRecord {
   queuedWorkingBaseline?: number | null;
   /** When the one-shot "no progress" advisory was emitted; prevents repeated warnings. */
   staleWarningAt?: string | null;
+}
+
+export interface OrchestrationBaseSyncRecord {
+  status: 'synced' | 'conflict';
+  at: string;
+  /** `aha/run/<runId>` while the Run branch is live, otherwise the recorded target branch. */
+  targetRef: string;
+  targetCommit: string;
+  previousBaseCommit: string | null;
+  /** After `synced`: the new worktree snapshot. After `conflict`: the snapshot that conflicted. */
+  snapshotOid: string;
+  previousSnapshotOid: string | null;
+  conflictFiles: string[];
+  hostId: 'local';
+  actor: 'coordinator' | 'person';
 }
 
 export interface OrchestrationTaskWithDispatch extends OrchestrationTaskRecord {
@@ -759,7 +780,7 @@ export type OrchestrationObservationFactKind =
   | 'turn_started' | 'turn_completed' | 'approval' | 'native_question' | 'snapshot'
   | 'dormant' | 'resumed' | 'handoff' | 'integrated' | 'wave_started' | 'cleanup_dismissed' | 'review_decision' | 'single_cli_review'
   | 'verification' | 'permission_auto' | 'salvage_handoff' | 'reconciliation_inspected' | 'reconciliation_verdict'
-  | 'auto_publish';
+  | 'auto_publish' | 'base_sync';
 
 /** Verification policy for one repository: gate merges (`required`), report only (`advisory`), or `off`. */
 export type OrchestrationVerificationPolicy = 'required' | 'advisory' | 'off';

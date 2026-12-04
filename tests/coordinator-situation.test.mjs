@@ -31,6 +31,18 @@ test('the next step matches what the host would accept for each Worker state', (
   assert.match(nextCoordinatorAction(worker({ changedFileCount: 0 }), strict), /action="release"/);
 });
 
+test('a Worker in merge conflict is pointed at sync_base first (PR 7C)', () => {
+  const conflicted = worker({ integrationStatus: 'conflict', reviewStatus: 'passed', reviewRound: 1 });
+  for (const policy of [strict, { ...strict, reviewPolicy: 'coordinator' }]) {
+    const next = nextCoordinatorAction(conflicted, policy);
+    assert.match(next, /^merge conflict with the base: manage_worker\(role="@api", action="sync_base"\)/);
+    assert.match(next, /rework=true/);
+  }
+  const text = formatCoordinatorSituation({ headSeq: 1, ...strict, integrationBranch: 'aha/run/run_1', pendingProposals: 0, events: [], workers: [conflicted] });
+  assert.match(text, /@api\(codex\).*action="sync_base"/);
+  assert.ok(text.length <= COORDINATOR_SITUATION_MAX_CHARS);
+});
+
 test('pending turns and native questions need confirmation, while settled scouts only deliver a report', () => {
   assert.match(nextCoordinatorAction(worker({ stage: 'awaiting_review' }), strict), /report_done is still pending/);
   assert.match(nextCoordinatorAction(worker({ nativeQuestions: 1 }), strict), /CLI question/);

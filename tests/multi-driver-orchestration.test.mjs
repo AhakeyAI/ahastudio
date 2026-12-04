@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { driverCapabilities } from '../dist-electron/agent-drivers/driver-capabilities.js';
 import { execFileSync, spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -1991,3 +1991,163 @@ for (const [provider, policy] of [['codex', 'full-auto'], ['claude', 'workspace-
     }
   });
 }
+
+// --- PR 7C: manage_worker action="sync_base" ---
+
+const gitIn = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8', windowsHide: true }).trim();
+const commitIn = (cwd, message) => {
+  gitIn(cwd, 'add', '-A');
+  gitIn(cwd, '-c', 'user.name=Aha', '-c', 'user.email=aha@example.invalid', 'commit', '--quiet', '-m', message);
+  return gitIn(cwd, 'rev-parse', 'HEAD');
+};
+const worktreeState = (wt) => ({
+  head: gitIn(wt, 'rev-parse', 'HEAD'),
+  status: execFileSync('git', ['status', '--porcelain=v1', '--untracked-files=all'], { cwd: wt, encoding: 'utf8', windowsHide: true }),
+});
+
+async function settledWorker(app, role) {
+  const started = await app.call(SESSION_A, 'delegate-task', { role, task: `Implement ${role}`, agent: 'grok', worktree: true });
+  assert.equal(started.ok, true, started.error);
+  const { id, assigneeHandle } = started.result.dispatch;
+  await until(() => app.store.getDispatchContext(id).status === 'completed' && app.launches.find((l) => l.workerId === assigneeHandle)?.report);
+  await until(() => !app.service.workers.codexWorkers.get(assigneeHandle)?.busy);
+  return app.store.getDispatchContext(id);
+}
+
+test('sync_base onto the target branch moves the snapshot, voids the old review pass, records one fact and is idempotent', async (t) => {
+  const app = await serviceSetup(t);
+  const repo = plainRepo(app.dir);
+  app.sessions.set(SESSION_A, { cwd: repo, provider: 'claude', active: true, idle: true, network: false, policy: 'full-auto' });
+  app.scenario = 'report';
+  const worker = await settledWorker(app, 'builder');
+  const wt = worker.worktreePath;
+  writeFileSync(join(wt, 'feature.js'), 'export const feature = 1;\n');
+  writeFileSync(join(repo, 'upstream.md'), 'landed on main\n');
+  const mainHead = commitIn(repo, 'upstream change');
+  const { captureWorkerSnapshotOid } = await import('../dist-electron/orchestration/worker-git-integration.js');
+  const oldSnapshot = (await captureWorkerSnapshotOid(wt)).snapshotOid;
+  app.store.updateDispatchReviewState(worker.id, { reviewStatus: 'passed', reviewRound: 1, reviewSnapshotOid: oldSnapshot, reviewBaseCommit: worker.baseCommit });
+
+  const payload = { role: 'builder', action: 'sync_base', requestId: 'sync-base-request-0001' };
+  const synced = await app.call(SESSION_A, 'role-manage', payload);
+  assert.equal(synced.ok, true, synced.error);
+  assert.equal(synced.result.action, 'sync_base');
+  assert.equal(synced.result.status, 'synced');
+  assert.equal(synced.result.targetRef, 'main');
+  assert.equal(synced.result.targetCommit, mainHead);
+  assert.equal(synced.result.previousSnapshotOid, oldSnapshot);
+  assert.notEqual(synced.result.snapshotOid, oldSnapshot);
+  assert.equal(synced.result.reviewInvalidated, true);
+  assert.deepEqual(app.approvals, [], 'like handoff, sync_base runs without a prompt in autonomous mode');
+  assert.ok(existsSync(join(wt, 'upstream.md')), 'the target change is in the worktree');
+  assert.equal(readFileSync(join(wt, 'feature.js'), 'utf8'), 'export const feature = 1;\n', 'Worker changes are kept');
+  assert.equal(gitIn(wt, 'rev-parse', 'HEAD'), mainHead);
+
+  const after = app.store.getDispatchContext(worker.id);
+  assert.equal(after.baseCommit, mainHead);
+  assert.equal(after.reviewStatus, 'none');
+  assert.equal(after.reviewSnapshotOid, null);
+  assert.equal(after.reviewRound, 1, 'the started review stays binding');
+  assert.equal(after.baseSync.status, 'synced');
+  const facts = () => app.store.listObservationFacts({ runId: worker.runId }).filter((f) => f.kind === 'base_sync');
+  assert.equal(facts().length, 1);
+  assert.deepEqual([facts()[0].data.status, facts()[0].data.hostId, facts()[0].data.actor], ['synced', 'local', 'coordinator']);
+
+  const replay = await app.call(SESSION_A, 'role-manage', payload);
+  assert.equal(replay.ok, true);
+  assert.equal(replay.replayed, true);
+  assert.equal(facts().length, 1, 'a replayed request does not sync twice');
+
+  const blocked = await app.call(SESSION_A, 'worker-integrate', { worker: 'builder', mode: 'squash' });
+  assert.equal(blocked.ok, false, 'the old pass no longer counts');
+  assert.equal(blocked.data?.code, 'review_binding');
+});
+
+test('sync_base aligns with aha/run/<runId>; a conflict leaves the worktree untouched, reworks the original Worker, and the next sync keeps its resolution', async (t) => {
+  const app = await serviceSetup(t);
+  const repo = plainRepo(app.dir);
+  writeFileSync(join(repo, 'shared.md'), 'title\nbody\n');
+  commitIn(repo, 'shared file');
+  app.sessions.set(SESSION_A, { cwd: repo, provider: 'claude', active: true, idle: true, network: false, policy: 'full-auto' });
+  app.scenario = 'report';
+  const alpha = await settledWorker(app, 'alpha');
+  const beta = await settledWorker(app, 'beta');
+  writeFileSync(join(alpha.worktreePath, 'shared.md'), 'title\nbody by alpha\n');
+  writeFileSync(join(beta.worktreePath, 'shared.md'), 'title\nbody by beta\n');
+  writeFileSync(join(beta.worktreePath, 'beta-only.md'), 'beta notes\n');
+
+  const merged = await app.call(SESSION_A, 'worker-integrate', { worker: 'alpha', releaseAfter: false });
+  assert.equal(merged.ok, true, merged.error);
+  assert.equal(merged.result.usedRunIntegrationBranch, true);
+  const run = app.store.requireRun(alpha.runId);
+  assert.match(run.integrationBranch, /^aha\/run\//);
+  const runHead = gitIn(repo, 'rev-parse', `refs/heads/${run.integrationBranch}`);
+
+  const before = { ...worktreeState(beta.worktreePath), shared: readFileSync(join(beta.worktreePath, 'shared.md'), 'utf8') };
+  const conflict = await app.call(SESSION_A, 'role-manage', { role: 'beta', action: 'sync_base', rework: true, reason: 'alpha reworded the body' });
+  assert.equal(conflict.ok, true, conflict.error);
+  assert.equal(conflict.result.status, 'conflict');
+  assert.equal(conflict.result.targetRef, run.integrationBranch);
+  assert.equal(conflict.result.targetCommit, runHead);
+  assert.deepEqual(conflict.result.conflictFiles, ['shared.md']);
+  assert.deepEqual({ ...worktreeState(beta.worktreePath), shared: readFileSync(join(beta.worktreePath, 'shared.md'), 'utf8') }, before,
+    'no conflict markers, no half merge');
+  assert.equal(conflict.result.reworkSent, true);
+  const rework = conflict.result.dispatch;
+  assert.equal(rework.followUpOfDispatchId, beta.id);
+  assert.equal(app.store.getDispatchContext(beta.id).integrationStatus, 'conflict');
+  const reworkLaunch = app.launches.find((l) => l.workerId === rework.assigneeHandle);
+  const prompt = JSON.stringify(reworkLaunch.io.seen.filter((m) => m.method === 'session/prompt').at(-1));
+  assert.ok(prompt.includes('shared.md'));
+  assert.ok(prompt.includes(run.integrationBranch));
+  assert.ok(prompt.includes('alpha reworded the body'));
+  await until(() => app.store.getDispatchContext(rework.id).status === 'completed');
+  await until(() => !app.service.workers.codexWorkers.get(rework.assigneeHandle)?.busy);
+
+  // Nothing resolved yet: the same file comes back and nothing is applied.
+  const again = await app.call(SESSION_A, 'role-manage', { role: 'beta', action: 'sync_base' });
+  assert.equal(again.ok, true, again.error);
+  assert.equal(again.result.status, 'conflict');
+  assert.deepEqual(again.result.conflictFiles, ['shared.md']);
+  assert.match(again.result.reworkInstruction, /have not changed since/);
+
+  writeFileSync(join(beta.worktreePath, 'shared.md'), 'title\nbody by alpha and beta\n');
+  const resolved = await app.call(SESSION_A, 'role-manage', { role: 'beta', action: 'sync_base' });
+  assert.equal(resolved.ok, true, resolved.error);
+  assert.equal(resolved.result.status, 'synced', resolved.result.reason);
+  assert.deepEqual(resolved.result.resolvedFiles, ['shared.md']);
+  assert.equal(gitIn(beta.worktreePath, 'rev-parse', 'HEAD'), runHead);
+  assert.equal(readFileSync(join(beta.worktreePath, 'shared.md'), 'utf8'), 'title\nbody by alpha and beta\n');
+  assert.ok(existsSync(join(beta.worktreePath, 'beta-only.md')));
+});
+
+test('sync_base refuses reviewers, released, active, unreconciled or abandoned Workers and Workers without their own worktree', async (t) => {
+  const app = await serviceSetup(t);
+  const repo = plainRepo(app.dir);
+  app.sessions.set(SESSION_A, { cwd: repo, provider: 'claude', active: true, idle: true, network: false, policy: 'full-auto' });
+  app.scenario = 'report';
+  const worker = await settledWorker(app, 'builder');
+  const before = gitIn(worker.worktreePath, 'rev-parse', 'HEAD');
+  let n = 0;
+  const sync = (extra) => app.service.workers.syncWorkerBase({ ...worker, id: `ctx_fake_${++n}`, ...extra }, { from: SESSION_A });
+  const code = (expected) => (error) => error.data?.code === expected;
+  await assert.rejects(sync({ reviewOfDispatchId: worker.id }), code('reviewer_not_syncable'));
+  await assert.rejects(sync({ releasedAt: new Date().toISOString() }), code('worker_released'));
+  await assert.rejects(sync({ ownsWorktree: false }), code('no_isolated_worktree'));
+  await assert.rejects(sync({ status: 'dispatched' }), code('worker_active'));
+  await assert.rejects(sync({ stage: 'needs_reconciliation' }), code('needs_reconciliation'));
+  await assert.rejects(sync({ reconciliation: { verdict: 'abandon' } }), code('needs_reconciliation'));
+  await assert.rejects(sync({ reconciliation: { verdict: 'restart' } }), code('needs_reconciliation'));
+  await assert.rejects(sync({ reviewStatus: 'pending' }), code('review_pending'));
+  await assert.rejects(sync({ integrationStatus: 'merged' }), code('already_integrated'));
+  assert.equal(gitIn(worker.worktreePath, 'rev-parse', 'HEAD'), before);
+
+  const inPlace = await app.call(SESSION_A, 'delegate-task', { role: 'inplace', task: 'Edit in place', agent: 'grok', worktree: false });
+  assert.equal(inPlace.ok, true, inPlace.error);
+  await until(() => app.store.getDispatchContext(inPlace.result.dispatch.id).status === 'completed');
+  const refused = await app.call(SESSION_A, 'role-manage', { role: 'inplace', action: 'sync_base' });
+  assert.equal(refused.ok, false);
+  assert.equal(refused.data.code, 'no_isolated_worktree');
+  assert.equal(app.store.listObservationFacts({ runId: worker.runId }).filter((f) => f.kind === 'base_sync').length, 0);
+  await until(() => app.launches.at(-1).report);
+});

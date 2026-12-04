@@ -681,6 +681,7 @@ export class OrchestrationService {
       workerStart: (...args) => this.workers.workerStart(...args),
       workerStop: (...args) => this.workers.workerStop(...args),
       handoffWorker: (...args) => this.handoffWorker(...args),
+      syncWorkerBase: (...args) => this.workers.syncWorkerBase(...args),
       assertReconciledForContinuation: (...args) => this.workers.assertReconciledForContinuation(...args),
       inspectReconciliation: (...args) => this.workers.inspectReconciliation(...args),
       reconcileWorker: (...args) => this.workers.reconcileWorker(...args),

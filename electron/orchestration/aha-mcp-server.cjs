@@ -589,7 +589,7 @@ function buildCoordinatorTools(ctx) {
     {
       name: 'manage_worker',
       description:
-        'Inspect terminal output, approve/deny a pending permission request, release resources, stop a worker, or hand a headless worker\'s task over in the same worktree by @role (or dispatch id). action="handoff" continues it on another Coding Agent (agent) and/or a stronger model or effort (model, effort; the same agent is allowed), e.g. after a usage limit, a stuck Worker or a rejected review; pass stopIfActive=true to stop a running Worker first, and notes for the pitfalls the new agent must not repeat.',
+        'Inspect terminal output, approve/deny a pending permission request, release resources, stop a worker, or hand a headless worker\'s task over in the same worktree by @role (or dispatch id). action="handoff" continues it on another Coding Agent (agent) and/or a stronger model or effort (model, effort; the same agent is allowed), e.g. after a usage limit, a stuck Worker or a rejected review; pass stopIfActive=true to stop a running Worker first, and notes for the pitfalls the new agent must not repeat. action="sync_base" merges the Run branch aha/run/<runId> (or the target branch before it exists) into an idle Worker\'s own worktree after a pre-check; on a conflict the worktree is left untouched and the conflict files come back (rework=true sends them to the Worker as a rework instruction).',
       inputSchema: {
         type: 'object',
         properties: {
@@ -599,12 +599,16 @@ function buildCoordinatorTools(ctx) {
           },
           action: {
             type: 'string',
-            enum: ['read', 'approve', 'deny', 'release', 'stop', 'handoff'],
+            enum: ['read', 'approve', 'deny', 'release', 'stop', 'handoff', 'sync_base'],
             description: 'Management action to perform on the target worker.',
           },
           reason: {
             type: 'string',
-            description: 'Optional reason when denying an approval or stopping a worker; for action="handoff", instructions for the new agent.',
+            description: 'Optional reason when denying an approval or stopping a worker; for action="handoff", instructions for the new agent; for action="sync_base", a note added to the rework instruction.',
+          },
+          rework: {
+            type: 'boolean',
+            description: 'For action="sync_base": when the merge conflicts, send the conflict files and target base to the Worker as a rework instruction in the same call.',
           },
           agent: {
             type: 'string',
@@ -973,9 +977,31 @@ function formatManageWorkerText(res) {
       return `Stopped worker ${res.dispatch ? res.dispatch.id : ''} (closedPane=${Boolean(res.closedPane)}, removedWorktree=${Boolean(res.removedWorktree)}).`;
     case 'handoff':
       return `${res.stoppedFirst ? 'Stopped and handed' : 'Handed'} ${res.previousDispatchId || ''} to ${res.dispatch ? [res.dispatch.cliId, res.dispatch.model, res.dispatch.effort].filter(Boolean).join(' / ') : ''} as ${res.dispatch ? res.dispatch.id : ''} (handoff ${res.handoffId || ''}); it continues in the same worktree.${res.salvage ? ' This is the salvage attempt: one more rework + review round, then the person decides.' : ''}`;
+    case 'sync_base':
+      return formatSyncBaseText(res);
     default:
       return JSON.stringify(res, null, 2);
   }
+}
+
+function formatSyncBaseText(res) {
+  const target = `${res.targetRef || 'target'} (${String(res.targetCommit || '').slice(0, 10)})`;
+  const list = (title, files) => (Array.isArray(files) && files.length ? [`${title}:`, ...files.slice(0, 40).map((f) => `- ${f}`)] : []);
+  const lines = [];
+  if (res.status === 'synced') {
+    lines.push(`Synced ${res.dispatchId || ''} onto ${target}; snapshot ${String(res.previousSnapshotOid || '').slice(0, 10)} -> ${String(res.snapshotOid || '').slice(0, 10)}.`);
+    if (res.reviewInvalidated) lines.push('The previous review pass no longer counts.');
+    if (res.verificationInvalidated) lines.push('Earlier host verification records were for the old snapshot and no longer count.');
+    lines.push(...list('Kept the Worker\'s resolution of', res.resolvedFiles));
+  } else if (res.status === 'up_to_date') {
+    lines.push(`${res.dispatchId || ''} already contains ${target}; nothing changed.`);
+  } else {
+    lines.push(`Sync of ${res.dispatchId || ''} onto ${target} stopped (${res.status}); the worktree was left untouched.${res.reason ? ` ${res.reason}` : ''}`);
+    lines.push(...list('Conflicting files', res.conflictFiles), ...list('Ignored local files in the way', res.ignoredCollisionFiles));
+    if (res.reworkSent) lines.push(`Sent the conflict list to the Worker${res.dispatch ? ` (${res.dispatch.id})` : ''}.`);
+  }
+  if (res.recommendedNextStep) lines.push(`Next: ${res.recommendedNextStep}`);
+  return lines.join('\n');
 }
 
 function toolText(text, isError = false) {
@@ -1199,6 +1225,7 @@ async function handleToolCall(name, rawArgs, activeRequests) {
         ...(nonEmptyStr(args.effort) ? { effort: nonEmptyStr(args.effort) } : {}),
         ...(Array.isArray(args.notes) ? { notes: args.notes.map(nonEmptyStr).filter(Boolean).slice(0, 5) } : {}),
         ...(typeof args.stopIfActive === 'boolean' ? { stopIfActive: args.stopIfActive } : {}),
+        ...(typeof args.rework === 'boolean' ? { rework: args.rework } : {}),
         ...(typeof args.force === 'boolean' ? { force: args.force } : {}),
         ...(typeof args.screen === 'boolean' ? { screen: args.screen } : {}),
         ...(manageAction !== 'read' ? { requestId: resolveRequestId() } : {}),

@@ -115,7 +115,9 @@ export function threadChips(thread: RunOverviewThread): Array<{ label: string; t
   const verification = verificationChip(thread.verification);
   if (verification) chips.push(verification);
   const integration = INTEGRATION_LABELS[thread.integrationStatus];
-  if (integration) chips.push({ label: integration, tone: thread.integrationStatus === 'conflict' ? 'error' : thread.integrationStatus === 'merged' ? 'ok' : 'muted' });
+  if (integration) chips.push({ label: thread.integrationStatus === 'merged' && thread.integratedTargetBranch
+    ? (thread.integratedTargetBranch.startsWith('aha/run/') ? `已合入集成分支 ${thread.integratedTargetBranch}` : `已合入 ${thread.integratedTargetBranch}`)
+    : integration, tone: thread.integrationStatus === 'conflict' ? 'error' : thread.integrationStatus === 'merged' ? 'ok' : 'muted' });
   const parts = [
     thread.blockers.approvals ? `${thread.blockers.approvals} 个待授权` : '',
     thread.blockers.questions ? `${thread.blockers.questions} 个待答问题` : '',
@@ -139,12 +141,18 @@ const FACT_LABELS: Record<string, string> = {
   cleanup_dismissed: '放弃清理',
   verification: '宿主验证',
   review_decision: '评审决定',
+  base_sync: '同步基线',
 };
 
 export function describeFact(fact: RunOverviewFact): string {
   const label = FACT_LABELS[fact.kind] ?? fact.kind;
   if (fact.kind === 'handoff' && typeof fact.data.fromCli === 'string' && typeof fact.data.toCli === 'string') {
     return `${label} ${fact.data.fromCli} → ${fact.data.toCli}`;
+  }
+  if (fact.kind === 'base_sync' && typeof fact.data.targetRef === 'string') {
+    if (fact.data.status === 'synced') return `${label}：已并入 ${fact.data.targetRef}，旧评审与验证失效`;
+    const count = typeof fact.data.conflictCount === 'number' ? `（${fact.data.conflictCount} 个文件）` : '';
+    return `${label}：与 ${fact.data.targetRef} 冲突${count}，工作区未改动`;
   }
   return label;
 }

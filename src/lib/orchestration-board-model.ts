@@ -96,6 +96,13 @@ export interface BoardMemberCard {
   canTriggerReview: boolean;
   canIntegrate: boolean;
   canForceIntegrate: boolean;
+  reviewRound: number;
+  /** Risk tier from the Worker's latest report; null before it reported a diff. */
+  reviewTier: 'L0' | 'L1' | 'L2' | null;
+  integratedTargetBranch: string | null;
+  repoRootPath: string | null;
+  /** The snapshot moved onto a newer base after the last review or verification (sync_base). */
+  baseSynced: boolean;
   reviewerRoles: string[];
   verificationBadge?: { label: string; tone: StatusTone } | null;
 }
@@ -655,8 +662,10 @@ export function buildBoardViewModel(
   });
 
   const latestPostByRole = new Map<string, BoardPostView>();
+  const latestTierByRole = new Map<string, 'L0' | 'L1' | 'L2'>();
   for (const post of posts) {
     latestPostByRole.set(post.fromRole.toLowerCase(), post);
+    if (post.artifacts?.reviewTier) latestTierByRole.set(post.fromRole.toLowerCase(), post.artifacts.reviewTier);
   }
 
   const coordLatestPost = latestPostByRole.get('coordinator') ?? null;
@@ -755,7 +764,10 @@ export function buildBoardViewModel(
         !isSettled && !dispatch.releasedAt ? formatLiveAgentActivity(agentStatus) : null;
       let verificationBadge: { label: string; tone: StatusTone } | null = null;
       if (dispatch.integrationStatus === 'merged') {
-        verificationBadge = { label: '已合入', tone: 'ok' };
+        verificationBadge = {
+          label: dispatch.integratedTargetBranch?.startsWith('aha/run/') ? '已合入集成分支' : dispatch.integratedTargetBranch ? `已合入 ${dispatch.integratedTargetBranch}` : '已合入',
+          tone: 'ok',
+        };
       } else if (dispatch.integrationStatus === 'conflict') {
         verificationBadge = { label: '合入冲突', tone: 'error' };
       } else if (dispatch.reviewStatus === 'escalated') {
@@ -839,6 +851,11 @@ export function buildBoardViewModel(
         canTriggerReview,
         canIntegrate,
         canForceIntegrate,
+        reviewRound: dispatch.reviewRound ?? 0,
+        reviewTier: latestTierByRole.get(role.toLowerCase()) ?? null,
+        integratedTargetBranch: dispatch.integratedTargetBranch ?? null,
+        repoRootPath: dispatch.repoRootPath ?? null,
+        baseSynced: dispatch.baseSync?.status === 'synced',
         reviewerRoles,
         verificationBadge,
       };

@@ -188,6 +188,26 @@ export function formatActionReceiptText(
     );
   }
 
+  if (action === 'role-manage' && record.action === 'sync_base') {
+    const files = (value: unknown) => (Array.isArray(value) && value.length ? value.slice(0, 40).join(', ') : undefined);
+    const status = typeof record.status === 'string' ? record.status : 'unknown';
+    return formatAgentFieldsText(
+      [
+        ['Dispatch', typeof record.dispatchId === 'string' ? record.dispatchId : undefined],
+        ['Status', status],
+        ['Target', `${String(record.targetRef ?? '')} ${String(record.targetCommit ?? '').slice(0, 10)}`.trim()],
+        ['Snapshot', `${String(record.previousSnapshotOid ?? '').slice(0, 10)} -> ${String(record.snapshotOid ?? '').slice(0, 10)}`],
+        ['ConflictFiles', files(record.conflictFiles)],
+        ['IgnoredCollisions', files(record.ignoredCollisionFiles)],
+        ['ReviewInvalidated', record.reviewInvalidated ? 'true' : undefined],
+        ['VerificationInvalidated', record.verificationInvalidated ? 'true' : undefined],
+        ['ReworkSent', record.reworkSent ? 'true' : undefined],
+        ['Reason', typeof record.reason === 'string' ? record.reason : undefined],
+      ],
+      typeof record.recommendedNextStep === 'string' ? record.recommendedNextStep : `sync_base ${status}.`
+    );
+  }
+
   if (action === 'worker-abandon') {
     const dispatch = record.dispatch as OrchestrationDispatchRecord | undefined;
     return formatAgentFieldsText(

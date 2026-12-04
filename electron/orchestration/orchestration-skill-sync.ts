@@ -40,7 +40,7 @@ Read the matching playbook before acting; they are guidance, not rules.
 - \`playbooks/dual-blind.md\` — two blind heterogeneous read-only diagnoses for unknown root causes or risky designs.
 - \`playbooks/review-verify.md\` — when to review, review requests, verification, the four-section brief before main.
 - \`playbooks/handoff-briefing.md\` — delegation briefs, when and how to hand off, handoff notes.
-- \`playbooks/rework-escalation.md\` — rework rounds, the salvage handoff, when to ask the person, permission auto-answers, unknown results.
+- \`playbooks/rework-escalation.md\` — rework rounds, the salvage handoff, base drift and merge conflicts (\`sync_base\`), when to ask the person, permission auto-answers, unknown results.
 
 ## Core Coordinator Loop (CLI)
 

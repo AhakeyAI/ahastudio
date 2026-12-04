@@ -56,6 +56,7 @@ export interface RunOverviewThread {
   reviewRound: number | null;
   reviewerRoles: string[];
   integrationStatus: string;
+  integratedTargetBranch?: string | null;
   verification: RunOverviewVerification;
   blockers: { approvals: number; questions: number; gates: number };
   lastPostSeq: number | null;
@@ -119,12 +120,14 @@ function summarizeVerification(
   records: readonly OrchestrationVerificationRecord[],
   currentConfigHash: ((repoRootPath: string) => string | null) | undefined,
   expectedSnapshotOid: string | null,
+  staleBefore: string | null = null,
 ): RunOverviewVerification {
   const latest = [...records].sort((a, b) => a.createdAt.localeCompare(b.createdAt)).at(-1);
   if (!latest) return { status: 'none', verificationId: null, snapshotOid: null, failed: [] };
   const settled = latest.status !== 'queued' && latest.status !== 'running';
-  const stale = settled && ((currentConfigHash && currentConfigHash(latest.repoRootPath) !== latest.configHash) ||
-    (expectedSnapshotOid !== null && expectedSnapshotOid !== latest.snapshotOid));
+  const stale = (settled && ((currentConfigHash && currentConfigHash(latest.repoRootPath) !== latest.configHash) ||
+    (expectedSnapshotOid !== null && expectedSnapshotOid !== latest.snapshotOid))) ||
+    (staleBefore !== null && latest.createdAt < staleBefore);
   return {
     status: stale ? 'stale' : latest.status,
     verificationId: latest.id,
@@ -247,9 +250,11 @@ export function buildRunOverview(input: {
         reviewRound: head?.reviewRound ?? null,
         reviewerRoles: [...new Set(reviewers.map((d) => lower(roleByDispatch.get(d.id))))],
         integrationStatus: head?.integrationStatus ?? 'none',
+        integratedTargetBranch: head?.integratedTargetBranch ?? null,
         verification: summarizeVerification(
           (input.verifications ?? []).filter((r) => r.scope === 'worker' && r.dispatchId !== null && ids.has(r.dispatchId)),
-          input.currentConfigHash, null),
+          // A sync_base moved the snapshot after these records ran (red line 12).
+          input.currentConfigHash, null, head?.baseSync?.status === 'synced' ? head.baseSync.at : null),
         blockers: {
           approvals: approvals.filter((a) => a.dispatchId && ids.has(a.dispatchId)).length,
           questions: questions.filter((q) => ids.has(q.dispatchId)).length + nativeQuestions.filter((q) => ids.has(q.dispatchId)).length,
