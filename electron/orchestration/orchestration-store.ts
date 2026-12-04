@@ -790,6 +790,10 @@ export class OrchestrationStore implements OrchestrationUnitOfWork {
     return this.lifecycle.updateDispatchIntegrationState(dispatchId, patch);
   }
 
+  recordDispatchBaseSync(...args: Parameters<OrchestrationLifecycleStore['recordDispatchBaseSync']>): OrchestrationDispatchRecord | null {
+    return this.lifecycle.recordDispatchBaseSync(...args);
+  }
+
   setDispatchBriefFilePath(dispatchId: string, briefFilePath: string | null): OrchestrationDispatchRecord | null {
     return this.lifecycle.setDispatchBriefFilePath(dispatchId, briefFilePath);
   }

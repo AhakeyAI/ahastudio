@@ -1322,3 +1322,57 @@
   padding: 2px 8px;
   height: 22px;
 }
+
+/* U2 merge guidance: why the next step is what it is, and full refusal explanations. */
+.obp-merge-hint {
+  margin: 0;
+  padding: 0 10px 8px 46px;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--wrp-chip-ink);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.obp-merge-hint.tone-warn { color: var(--wrp-warn-ink); }
+.obp-merge-hint.tone-error { color: var(--wrp-err-ink); }
+.obp-merge-hint.tone-ok { color: var(--wrp-ok-ink); }
+
+.obp-block-note {
+  margin: 0 10px 8px 46px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--wrp-err-bg);
+  color: var(--wrp-err-ink);
+  font-size: 11px;
+  line-height: 1.5;
+}
+header .obp-block-note,
+.obp-publish-summary + .obp-block-note { margin-left: 10px; }
+.obp-block-note-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.obp-block-note p {
+  margin: 2px 0 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.obp-publish-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  margin: 4px 10px 6px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  font-size: 11px;
+  line-height: 1.5;
+  background: var(--wrp-accent-soft);
+  color: var(--wrp-accent-ink);
+  overflow-wrap: anywhere;
+}
+.obp-publish-summary.tone-ok { background: var(--wrp-ok-bg); color: var(--wrp-ok-ink); }
+.obp-publish-summary.tone-warn { background: var(--wrp-warn-bg); color: var(--wrp-warn-ink); }
+.obp-publish-summary.tone-error { background: var(--wrp-err-bg); color: var(--wrp-err-ink); }

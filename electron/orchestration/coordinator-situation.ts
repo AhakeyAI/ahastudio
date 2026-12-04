@@ -147,7 +147,9 @@ export function nextCoordinatorAction(
     return reviewLimitAction(worker, role);
   }
   if (!worker.ownsWorktree) return `read the report, then manage_worker(role="${role}", action="release")`;
-  if (worker.integrationStatus === 'conflict') return `resolve the conflict: message_worker(role="${role}") to rebase, or ask the person`;
+  if (worker.integrationStatus === 'conflict') {
+    return `merge conflict with the base: manage_worker(role="${role}", action="sync_base") to merge the latest base, rework=true hands the conflict files back to the Worker`;
+  }
   if (worker.changedFileCount === 0) return `no changes: manage_worker(role="${role}", action="release")`;
   switch (worker.reviewStatus) {
     case 'pending':

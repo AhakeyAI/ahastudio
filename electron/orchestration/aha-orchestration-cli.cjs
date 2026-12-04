@@ -936,6 +936,17 @@ function buildPayload(verb, flags, positional, namespace = 'orchestration') {
           ...(flags.keepOpen !== undefined ? { keepOpen: toBoolean(flags.keepOpen) } : {}),
         },
       };
+    case 'worker-sync-base':
+      return {
+        action: 'role-manage',
+        payload: {
+          role: String(flags.worker ?? flags.role ?? flags.dispatch ?? flags.dispatchId ?? positional[0] ?? ''),
+          action: 'sync_base',
+          ...(flags.rework !== undefined ? { rework: toBoolean(flags.rework) } : {}),
+          ...(flags.reason ? { reason: String(flags.reason) } : {}),
+          receiptText: !wantJson,
+        },
+      };
     case 'worker-release':
       return {
         action: 'worker-release',
@@ -1274,7 +1285,7 @@ async function main() {
         '',
         'Orchestration Commands:',
         '  agents',
-        '  worker-start | worker-list | worker-show | worker-read | worker-diff | worker-verify | worker-integrate | worker-keep-open | worker-release | worker-stop | worker-abandon',
+        '  worker-start | worker-list | worker-show | worker-read | worker-diff | worker-verify | worker-sync-base | worker-integrate | worker-keep-open | worker-release | worker-stop | worker-abandon',
         '  approve | deny | reset',
         '  run-create | run-use | run-current | run-list | run-show | run-diff | run-finalize',
         '  (worker-start, worker-integrate, run-finalize, worker-release, approve and deny run once per request;',

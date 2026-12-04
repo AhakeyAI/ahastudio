@@ -455,8 +455,9 @@ const roleMessageSchema = z.object({
 const roleManageSchema = z.object({
   from: z.string().trim().min(1).optional(),
   role: z.string().trim().min(1),
-  action: z.enum(['read', 'approve', 'deny', 'release', 'stop', 'handoff']),
+  action: z.enum(['read', 'approve', 'deny', 'release', 'stop', 'handoff', 'sync_base']),
   reason: z.string().max(4_000).optional(),
+  rework: z.boolean().optional(),
   agent: z.string().trim().min(1).max(64).optional(),
   model: z.string().trim().min(1).max(128).optional(),
   effort: z.string().trim().min(1).max(32).optional(),
@@ -1124,6 +1125,7 @@ async function runOrchestrationHttpAction(
           role: parsed.role,
           action: parsed.action,
           reason: parsed.reason,
+          rework: parsed.rework,
           agent: parsed.agent,
           model: parsed.model,
           effort: parsed.effort,

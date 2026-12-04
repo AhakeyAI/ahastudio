@@ -33,6 +33,7 @@ import {
   DISPATCH_CIRCUIT_BREAK_FAILURES,
   OrchestrationError,
   UNBOUND_RUN_ID,
+  type OrchestrationBaseSyncRecord,
   type OrchestrationCoordinatorRunRecord,
   type OrchestrationDispatchRecord,
   type OrchestrationDispatchStage,
@@ -1845,6 +1846,37 @@ export class OrchestrationLifecycleStore extends OrchestrationStoreSlice {
     if (patch.integratedCommit !== undefined) dispatch.integratedCommit = patch.integratedCommit;
     if (patch.integratedTargetBranch !== undefined) {
       dispatch.integratedTargetBranch = patch.integratedTargetBranch;
+    }
+    dispatch.updatedAt = this.now();
+    this.persist();
+    return { ...dispatch };
+  }
+
+  /**
+   * Records a `sync_base` outcome. A synced worktree moves `baseCommit` to the target and drops the
+   * integration check bound to the old snapshot; a conflict marks the dispatch so. Either way a
+   * review pass can no longer count (red line 12): the passed snapshot can only merge after it
+   * changes. The review round stays above zero, so the re-review stays binding, but the voided pass
+   * gives its round back so a sibling moving the base cannot exhaust the review limit.
+   */
+  recordDispatchBaseSync(dispatchId: string, record: OrchestrationBaseSyncRecord): OrchestrationDispatchRecord | null {
+    const dispatch = this.state.dispatches.get(dispatchId);
+    if (!dispatch) return null;
+    dispatch.baseSync = {
+      ...record, conflictFiles: [...record.conflictFiles],
+      ...(record.pendingConflicts ? { pendingConflicts: record.pendingConflicts.map((e) => ({ ...e })) } : {}),
+    };
+    if (dispatch.reviewStatus === 'passed') {
+      dispatch.reviewStatus = 'none';
+      dispatch.reviewSnapshotOid = null;
+      dispatch.reviewBaseCommit = null;
+      dispatch.reviewRound = Math.max(1, (dispatch.reviewRound ?? 1) - 1);
+    }
+    if (record.status === 'synced') {
+      dispatch.baseCommit = record.targetCommit;
+      if (dispatch.integrationStatus === 'conflict' || dispatch.integrationStatus === 'checked') dispatch.integrationStatus = 'none';
+    } else {
+      dispatch.integrationStatus = 'conflict';
     }
     dispatch.updatedAt = this.now();
     this.persist();

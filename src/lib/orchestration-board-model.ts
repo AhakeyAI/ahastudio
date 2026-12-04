@@ -96,6 +96,13 @@ export interface BoardMemberCard {
   canTriggerReview: boolean;
   canIntegrate: boolean;
   canForceIntegrate: boolean;
+  reviewRound: number;
+  /** Risk tier from the Worker's latest report; null before it reported a diff. */
+  reviewTier: 'L0' | 'L1' | 'L2' | null;
+  integratedTargetBranch: string | null;
+  repoRootPath: string | null;
+  /** The snapshot moved onto a newer base after the last review or verification (sync_base). */
+  baseSynced: boolean;
   reviewerRoles: string[];
   verificationBadge?: { label: string; tone: StatusTone } | null;
 }
@@ -179,6 +186,33 @@ function pushTextToken(tokens: InlineBoardToken[], chunk: string) {
   } else {
     tokens.push({ kind: 'text', text: chunk });
   }
+}
+
+/**
+ * Risk tier from this dispatch's own latest report. Null (handled as L1/L2) when it has not
+ * reported, or a sync_base moved its snapshot after the report: a tier never carries over from
+ * another wave or an older snapshot.
+ */
+function reportedReviewTier(
+  dispatch: OrchestrationDispatchRecord,
+  messages: readonly OrchestrationMessageRecord[],
+): 'L0' | 'L1' | 'L2' | null {
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const msg = messages[i]!;
+    if (msg.type !== 'worker_done' || msg.lifecycleRejectedReason) continue;
+    let own = msg.fromHandle === `dispatch:${dispatch.id}`;
+    if (!own && msg.payload) {
+      try {
+        own = (JSON.parse(msg.payload) as { dispatchId?: unknown }).dispatchId === dispatch.id;
+      } catch {
+        own = false;
+      }
+    }
+    if (!own) continue;
+    if (dispatch.baseSync?.status === 'synced' && dispatch.baseSync.at >= msg.createdAt) return null;
+    return msg.artifacts?.reviewTier ?? null;
+  }
+  return null;
 }
 
 /**
@@ -755,7 +789,10 @@ export function buildBoardViewModel(
         !isSettled && !dispatch.releasedAt ? formatLiveAgentActivity(agentStatus) : null;
       let verificationBadge: { label: string; tone: StatusTone } | null = null;
       if (dispatch.integrationStatus === 'merged') {
-        verificationBadge = { label: '已合入', tone: 'ok' };
+        verificationBadge = {
+          label: dispatch.integratedTargetBranch?.startsWith('aha/run/') ? '已合入集成分支' : dispatch.integratedTargetBranch ? `已合入 ${dispatch.integratedTargetBranch}` : '已合入',
+          tone: 'ok',
+        };
       } else if (dispatch.integrationStatus === 'conflict') {
         verificationBadge = { label: '合入冲突', tone: 'error' };
       } else if (dispatch.reviewStatus === 'escalated') {
@@ -839,6 +876,11 @@ export function buildBoardViewModel(
         canTriggerReview,
         canIntegrate,
         canForceIntegrate,
+        reviewRound: dispatch.reviewRound ?? 0,
+        reviewTier: reportedReviewTier(dispatch, rawMessages),
+        integratedTargetBranch: dispatch.integratedTargetBranch ?? null,
+        repoRootPath: dispatch.repoRootPath ?? null,
+        baseSynced: dispatch.baseSync?.status === 'synced',
         reviewerRoles,
         verificationBadge,
       };

@@ -914,6 +914,17 @@ export interface OrchestrationDispatchRecord {
   headlessLive?: { alive: boolean; busy: boolean; dormant?: boolean };
   /** Integrated Worker kept alive for its next wave until retired or the run is finalized. */
   residentAfterIntegration?: { targetBranch: string; integratedBranchOid?: string | null; integratedSnapshotOid?: string | null } | null;
+  /** Latest `manage_worker action="sync_base"` outcome (PR 7C). */
+  baseSync?: {
+    status: 'synced' | 'conflict';
+    at: string;
+    targetRef: string;
+    targetCommit: string;
+    previousBaseCommit: string | null;
+    snapshotOid: string;
+    previousSnapshotOid: string | null;
+    conflictFiles: string[];
+  };
   codexTurn?: {
     turnId: string;
     stopReason: string;
@@ -1447,6 +1458,7 @@ export interface RunOverviewThread {
   reviewRound: number | null;
   reviewerRoles: string[];
   integrationStatus: string;
+  integratedTargetBranch?: string | null;
   verification: RunOverviewVerification;
   blockers: { approvals: number; questions: number; gates: number };
   lastPostSeq: number | null;

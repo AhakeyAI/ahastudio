@@ -700,3 +700,29 @@ test('a focused session Coordinator with no run of its own shows no run instead 
   assert.equal(pane.run.id, 'run_live');
   assert.equal(pane.focusedSessionCoordinator, null);
 });
+
+test('member risk tier comes from the dispatch own report and resets after sync_base (U2)', () => {
+  const snapshotWith = (headExtra, messages) => ({
+    ...view.EMPTY_SNAPSHOT,
+    runs: [makeRun('run_1')],
+    tasks: [makeTask('t_w', { displayName: 'builder', taskTitle: '@builder: build' })],
+    dispatches: [
+      makeDispatch('d_w1', 't_w', { status: 'completed', worktreePath: '/wt', ownsWorktree: false, createdAt: isoAt(2) }),
+      makeDispatch('d_w2', 't_w', { status: 'completed', followUpOfDispatchId: 'd_w1', worktreePath: '/wt', ownsWorktree: true, createdAt: isoAt(20), ...headExtra }),
+    ],
+    messages,
+  });
+  const report = (id, extra) => makeMessage(id, { type: 'worker_done', kind: 'report', fromRole: 'builder', ...extra });
+  const oldWaveL0 = report('r1', { seq: 1, boardSeq: 1, fromHandle: 'dispatch:d_w1', artifacts: { reviewTier: 'L0' }, createdAt: isoAt(10) });
+  const tierOf = (snapshot) => board.buildBoardViewModel(snapshot, { activePtyId: 'local-coord' }).members.find((m) => m.dispatchId === 'd_w2')?.reviewTier;
+
+  assert.equal(tierOf(snapshotWith({}, [oldWaveL0])), null, 'an earlier wave L0 never carries over');
+  const ownL2 = report('r2', { seq: 2, boardSeq: 2, fromHandle: 'builder-worker', payload: JSON.stringify({ dispatchId: 'd_w2' }), artifacts: { reviewTier: 'L2' }, createdAt: isoAt(30) });
+  assert.equal(tierOf(snapshotWith({}, [oldWaveL0, ownL2])), 'L2');
+  const ownL0 = report('r3', { seq: 3, boardSeq: 3, fromHandle: 'dispatch:d_w2', artifacts: { reviewTier: 'L0' }, createdAt: isoAt(30) });
+  assert.equal(tierOf(snapshotWith({}, [ownL0])), 'L0');
+  const synced = { baseSync: { status: 'synced', at: isoAt(40), targetRef: 'aha/run/run_1', targetCommit: 'a'.repeat(40), previousBaseCommit: null, snapshotOid: 'b'.repeat(40), previousSnapshotOid: null, conflictFiles: [] } };
+  assert.equal(tierOf(snapshotWith(synced, [ownL0])), null, 'a report from before the sync no longer describes the snapshot');
+  const member = board.buildBoardViewModel(snapshotWith(synced, [ownL0]), { activePtyId: 'local-coord' }).members.find((m) => m.dispatchId === 'd_w2');
+  assert.equal(member.baseSynced, true);
+});
