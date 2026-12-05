@@ -9,8 +9,14 @@ import type {
   AgentTurnResult,
 } from '../orchestration/agent-session-driver.js';
 import { isVerificationWorktreePath } from '../orchestration/cleanup-git-executor.js';
-import { headlessWorkerSupportError } from '../orchestration/headless-workers.js';
+import { approvalToolName, headlessWorkerSupportError } from '../orchestration/headless-workers.js';
 import { OrchestrationError } from '../orchestration/orchestration-types.js';
+import {
+  confinedWriteProblem,
+  evaluatePermissionRequest,
+  permissionFactsFromRuntime,
+  type PermissionPolicySettings,
+} from '../orchestration/permission-policy.js';
 import type { VerificationRepoConfig } from '../orchestration/verification-config.js';
 import { OrchestrationVerificationService } from '../orchestration/verification-service.js';
 import { removeDetachedReviewWorktree } from '../orchestration/worker-git-integration.js';
@@ -68,7 +74,8 @@ export interface SwarmServiceDeps {
   availableClis: () => readonly string[];
   /** Opt-in local auto-publish (never pushes); off unless the person enabled it. */
   autoPublish?: () => boolean;
-  /** Approval prompts and questions from members; the default declines (members run unattended). */
+  /** Approval prompts and questions from members the unattended permission policy does not
+   * auto-answer first; the default declines approvals and blanks questions (members run unattended). */
   onMemberRequest?: (member: SwarmMember, request: AgentRuntimeRequest) => Promise<AgentRuntimeResponse>;
   onChanged?: (swarmId: string, reason: string) => void;
   peerWakeLimit?: number;
@@ -108,6 +115,17 @@ const DEFAULT_MAX_TURNS_WARNING = 200;
 const DEFAULT_BOARD_WAIT_MS = 60_000;
 const MAX_BOARD_WAIT_MS = 600_000;
 const UNATTENDED_DECLINE = 'Swarm members run unattended; this action needs the person. Ask @coordinator on the board instead.';
+
+/**
+ * Swarm members run unattended, so the host answers every prompt itself: strictly confined
+ * read-only inspection and the repository's verification commands are allowed, everything else
+ * is denied with guidance (there is no person to hold for). Writable members additionally get
+ * plain write tool calls confined to their own workspace, which a real CLI sandbox would enforce
+ * itself if it had one — CLIs without one (ACP) ask the host instead.
+ */
+const SWARM_PERMISSION_SETTINGS: PermissionPolicySettings = {
+  whitelistReadOnly: true, whitelistVerification: true, unattended: true, autoDenyAlertThreshold: 0,
+};
 
 function emptyGate(): SwarmLandingGate {
   return {
@@ -778,7 +796,38 @@ export class SwarmService {
 
   private async onRequest(memberId: string, request: AgentRuntimeRequest): Promise<AgentRuntimeResponse> {
     const member = this.store.getMember(memberId);
-    if (member && this.deps.onMemberRequest) return this.deps.onMemberRequest(member, request);
+    if (!member) return request.kind === 'question' ? { answers: {} } : { decision: 'decline', reason: UNATTENDED_DECLINE };
+    if (request.kind !== 'question') {
+      const verdict = this.answerApprovalByPolicy(member, request);
+      if (verdict) return verdict;
+    }
+    if (this.deps.onMemberRequest) return this.deps.onMemberRequest(member, request);
     return request.kind === 'question' ? { answers: {} } : { decision: 'decline', reason: UNATTENDED_DECLINE };
+  }
+
+  /**
+   * The unattended policy answer for one approval request, or null when it must wait for the
+   * person's `onMemberRequest` hook (unreachable with the unattended Swarm settings, kept for
+   * the S2 wiring). Confined writes and the read-only/verification whitelist accept; everything
+   * else declines with guidance the member can adapt to.
+   */
+  private answerApprovalByPolicy(member: SwarmMember, request: AgentRuntimeRequest): AgentRuntimeResponse | null {
+    const facts = permissionFactsFromRuntime(approvalToolName(request.method), request);
+    if (!member.readOnly && !confinedWriteProblem(facts, member.cwd)) return { decision: 'accept' };
+    const session = this.store.getSession(member.swarmId);
+    const verificationCommands = session
+      ? (this.verificationConfig(session.repoRootPath)?.commands ?? []).map((c) => c.command)
+      : [];
+    const decision = evaluatePermissionRequest(facts, {
+      settings: SWARM_PERMISSION_SETTINGS,
+      // Every member workspace is confined to its own root: a member's worktree, the teammate's
+      // worktree it inherits, or the blind reviewer's disposable copy.
+      worktreePath: member.cwd,
+      verificationCommands,
+      blockedInstruction: 'If the work cannot continue without it, post @coordinator on the board naming the exact command or access you need.',
+    });
+    if (decision.decision === 'allow') return { decision: 'accept' };
+    if (decision.decision === 'deny') return { decision: 'decline', reason: decision.guidance ?? decision.reason };
+    return null;
   }
 }

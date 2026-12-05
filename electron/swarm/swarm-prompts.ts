@@ -37,6 +37,7 @@ export function buildMemberPreamble(session: SwarmSession, member: SwarmMember, 
       '- `verify` runs the app-configured checks on your current snapshot.',
     ]),
     '- Do not ask the person questions mid-turn; you run unattended. Ask @coordinator on the board instead.',
+    `- Some tool calls need host permission. Auto-approved inside your workspace: read-only inspection commands (git status/diff/log/show, ls, cat, rg; no pipes, chaining or redirection), the configured verification commands${member.readOnly ? '' : ', and plain file edits'}. Anything else is auto-denied — adapt with a permitted approach instead of retrying.`,
   ].join('\n');
 }
 

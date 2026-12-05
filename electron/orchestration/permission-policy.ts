@@ -432,6 +432,31 @@ export function readOnlyCommandProblem(command: string, scope: Scope): string | 
   return null;
 }
 
+/**
+ * Why a write-ish tool call is not provably confined to `worktreePath`, or null when it is.
+ * Shell commands and read tools are not writes: they belong to `readOnlyCommandProblem` and the
+ * read-tool branch instead, so they always report a problem here. Callers use this to auto-answer
+ * plain file edits for workspace-write members whose CLI cannot enforce the tier itself (ACP);
+ * anything that does not name every path it writes is unconfined and must fall through.
+ */
+export function confinedWriteProblem(
+  facts: PermissionRequestFacts, worktreePath: string, fs: PermissionPolicyFs = NODE_FS,
+): string | null {
+  if (isShellPermissionTool(facts.toolName) || facts.command) return 'shell commands are not confined writes';
+  if (isReadPermissionTool(facts.toolName)) return 'read-only tools are not writes';
+  if (!facts.paths?.length) return 'the request does not name the path it writes';
+  const api = pathApiFor(worktreePath);
+  const root = canonical(worktreePath, fs, api);
+  const cwd = canonical(facts.cwd ? api.resolve(root, facts.cwd) : root, fs, api);
+  if (!isInside(root, cwd, api)) return 'the working directory is outside the worktree';
+  const scope: Scope = { root, cwd, api, fs };
+  for (const target of facts.paths) {
+    const problem = pathTokenProblem(target, scope);
+    if (problem) return problem;
+  }
+  return null;
+}
+
 function normalizeCommand(command: string): string {
   return command.trim().replace(/\s+/g, ' ');
 }

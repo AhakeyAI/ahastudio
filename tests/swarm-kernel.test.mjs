@@ -502,3 +502,47 @@ test('a failing integration verification blocks publish, and a member that exits
   await waitFor(() => relaunched.openInput, { label: 'flaky open' });
   assert.equal(relaunched.openInput.resumeSessionId, flaky.providerSessionId);
 });
+
+test('the unattended permission policy confines writes, whitelists read-only inspection and denies the rest', async (t) => {
+  const { repo } = makeRepo(t, { 'calc.js': 'exports.add = (a, b) => a + b;\n' });
+  const probes = [];
+  const probe = async (spec, request) => {
+    const response = await spec.events.onRequest('probe', { kind: 'approval', toolInput: '', signal: new AbortController().signal, ...request });
+    probes.push({ member: spec.memberName, method: request.method, command: request.command, paths: request.paths, decision: response.decision, reason: response.reason ?? null });
+    return response;
+  };
+  const { service } = await makeSwarm(t, {
+    repo,
+    verification: { policy: 'required', commands: [{ name: 'check', command: `"${process.execPath}" check.js`, timeoutMs: 30_000, required: true }], copyIgnored: [] },
+    behaviors: {
+      writer: async ({ spec }) => {
+        const inside = join(spec.cwd, 'calc.js');
+        await probe(spec, { method: 'session/request_permission/edit', paths: [inside] }); // confined write → accept
+        await probe(spec, { method: 'session/request_permission/edit', paths: [join(dirname(spec.cwd), 'outside.js')] }); // outside → decline
+        await probe(spec, { method: 'session/request_permission/edit' }); // no paths → decline
+        await probe(spec, { method: 'session/request_permission/execute', command: 'git status' }); // read-only command → accept
+        await probe(spec, { method: 'session/request_permission/execute', command: `"${process.execPath}" check.js` }); // exact verification command → accept
+        await probe(spec, { method: 'session/request_permission/execute', command: 'git status && echo hi' }); // chaining → decline
+        await probe(spec, { method: 'session/request_permission/execute', command: 'node -e "1"' }); // not whitelisted → decline
+        await spec.events; // keep lint quiet about async shape
+        return '';
+      },
+      reader: async ({ spec }) => {
+        await probe(spec, { method: 'session/request_permission/edit', paths: [join(spec.cwd, 'calc.js')] }); // read-only member write → decline
+        await probe(spec, { method: 'session/request_permission/read', paths: [join(spec.cwd, 'calc.js')] }); // read inside → accept
+        return '';
+      },
+    },
+  });
+  const swarm = await service.createSwarm({ title: 'perm', objective: 'perm', repoPath: repo });
+  const coordinator = { swarmId: swarm.id, role: 'coordinator', name: 'coordinator', memberId: null };
+  await service.addMember(coordinator, { name: 'writer', cli: 'codex', brief: 'write' });
+  await service.addMember(coordinator, { name: 'reader', cli: 'claude', readOnly: true, inheritFrom: 'writer', brief: 'read' });
+  await waitFor(() => probes.length >= 9, { label: 'all probes answered' });
+
+  const byMember = (name) => probes.filter((p) => p.member === name).map((p) => p.decision);
+  assert.deepEqual(byMember('writer'), ['accept', 'decline', 'decline', 'accept', 'accept', 'decline', 'decline']);
+  assert.deepEqual(byMember('reader'), ['decline', 'accept']);
+  const denial = probes.find((p) => p.member === 'writer' && p.command === 'node -e "1"');
+  assert.match(denial.reason ?? '', /@coordinator/, 'denials carry unattended guidance pointing at the board');
+});
