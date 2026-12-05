@@ -5,7 +5,7 @@ import type { SwarmCaller, SwarmCallerRole } from './swarm-types.js';
 export const SWARM_TOOL_NAMES = ['swarm', 'post_message', 'read_board', 'board_wait', 'verify', 'publish_to_main'] as const;
 export type SwarmToolName = (typeof SWARM_TOOL_NAMES)[number];
 
-export const SWARM_ACTIONS = ['title', 'status', 'models', 'add', 'model', 'channel', 'sync', 'land', 'kill'] as const;
+export const SWARM_ACTIONS = ['title', 'status', 'models', 'add', 'model', 'channel', 'sync', 'land', 'kill', 'plan'] as const;
 export type SwarmAction = (typeof SWARM_ACTIONS)[number];
 
 /** Every member session must list this tool before it is usable (the board is its only voice). */

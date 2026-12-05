@@ -13,7 +13,7 @@
 import type { CodexSkillOption } from '../types';
 import { insertRankedSearchResult, normalizeSearchQuery, scoreQueryMatch } from './search-ranking';
 
-export type BuiltInSlashCommandId = 'model' | 'clear' | 'history' | 'rename' | 'orchestration';
+export type BuiltInSlashCommandId = 'model' | 'clear' | 'history' | 'rename' | 'orchestration' | 'swarm' | 'teamwork';
 export type ProviderSlashCommandId = 'compact' | 'usage-limits' | 'goal' | 'feedback';
 export type SkillSourceKind = 'app' | 'repo' | 'project' | 'personal' | 'system' | 'other';
 
@@ -183,6 +183,8 @@ export interface SlashMenuContext {
   readonly canFeedback?: boolean;
   /** The driver lists models for `/model`; defaults to true. */
   readonly canModel?: boolean;
+  /** The session can coordinate a Swarm 2.0 team (`/swarm`, `/teamwork`). */
+  readonly canSwarm?: boolean;
 }
 
 /**
@@ -256,6 +258,27 @@ export function buildSlashCommandItems(ctx: SlashMenuContext): SlashCommandItem[
             : '开启编排模式（派发与管理 Worker）',
           hint: 'on / off',
           keywords: ['orchestration', 'coordinator', 'worker', 'orch', '编排', '协调'],
+          promptStartOnly: true,
+        }]
+      : []),
+    ...(ctx.canSwarm
+      ? [{
+          type: 'builtin' as const,
+          id: 'slash:swarm',
+          command: 'swarm' as const,
+          label: '/swarm',
+          description: '直接拉起一支 Swarm 团队并行完成目标（本会话成为协调者）',
+          hint: '目标',
+          keywords: ['swarm', 'team', 'parallel', 'workers', '团队', '蜂群', '并行'],
+          promptStartOnly: true,
+        }, {
+          type: 'builtin' as const,
+          id: 'slash:teamwork',
+          command: 'teamwork' as const,
+          label: '/teamwork',
+          description: '先与协调者讨论并确认团队蓝图，再启动 Swarm',
+          hint: '目标',
+          keywords: ['teamwork', 'blueprint', 'plan', 'team', '蓝图', '团队', '协作'],
           promptStartOnly: true,
         }]
       : []),
@@ -448,6 +471,12 @@ export function parseOrchestrationCommand(text: string): { mode: 'toggle' | 'on'
   return null;
 }
 
+/** `/swarm <goal>` or `/teamwork <goal>`; the goal may be empty (the composer then asks for one). */
+export function parseSwarmCommand(text: string): { mode: 'swarm' | 'teamwork'; objective: string } | null {
+  const match = /^\/(swarm|teamwork)(?:\s+([\s\S]*))?$/iu.exec(text.trim());
+  return match ? { mode: match[1]!.toLowerCase() as 'swarm' | 'teamwork', objective: match[2]?.trim() ?? '' } : null;
+}
+
 export function parseFeedbackCommand(text: string): { reason?: string } | null {
   const match = /^\/feedback(?:\s+([\s\S]*))?$/iu.exec(text.trim());
   if (!match) return null;
@@ -492,6 +521,7 @@ export function runsSlashCommandLocally(input: {
   readonly canFeedback?: boolean;
   /** `/model` opens the picker only when the driver lists models; defaults to true. */
   readonly canModel?: boolean;
+  readonly canSwarm?: boolean;
 }): boolean {
   if (!input.holdsOnlyText) return false;
   const { text } = input;
@@ -503,5 +533,6 @@ export function runsSlashCommandLocally(input: {
   if (input.canHistory && isHistoryCommand(text)) return true;
   if (input.canRename && parseRenameCommand(text) !== null) return true;
   if (input.canOrchestration && parseOrchestrationCommand(text) !== null) return true;
+  if (input.canSwarm && parseSwarmCommand(text) !== null) return true;
   return false;
 }

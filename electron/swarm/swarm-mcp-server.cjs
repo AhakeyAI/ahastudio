@@ -24,11 +24,11 @@ const FINDING_SCHEMA = {
 
 const TOOL_DEFS = {
   swarm: {
-    description: 'Team and workspace management. action: status | add | kill | sync | land (coordinator), status (members). add: name, cli, brief, model?, effort?, readOnly?, workspace? ("worktree"|"inherit"), inheritFrom?, channels?. sync/land/kill: name. land: message?. kill: force?.',
+    description: 'Team and workspace management. action: status | add | kill | sync | land | plan (coordinator), status (members). add: name, cli, brief, model?, effort?, readOnly?, workspace? ("worktree"|"inherit"), inheritFrom?, channels?. sync/land/kill: name. land: message?. kill: force?. plan: summary, threads [{ title, members }], inScope?, outOfScope?, acceptanceChecks? — in /teamwork this is the blueprint the person must approve before any add.',
     inputSchema: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['status', 'add', 'kill', 'sync', 'land', 'title', 'models', 'model', 'channel'] },
+        action: { type: 'string', enum: ['status', 'add', 'kill', 'sync', 'land', 'plan', 'title', 'models', 'model', 'channel'] },
         name: { type: 'string' },
         cli: { type: 'string', description: 'codex | claude | antigravity | grok' },
         brief: { type: 'string' },
@@ -40,6 +40,15 @@ const TOOL_DEFS = {
         channels: { type: 'array', items: { type: 'string' } },
         message: { type: 'string' },
         force: { type: 'boolean' },
+        summary: { type: 'string', description: 'plan: one-paragraph goal and approach.' },
+        threads: {
+          type: 'array',
+          description: 'plan: work groups by deliverable, each naming the members that own it.',
+          items: { type: 'object', properties: { title: { type: 'string' }, members: { type: 'array', items: { type: 'string' } } }, required: ['title'] },
+        },
+        inScope: { type: 'array', items: { type: 'string' } },
+        outOfScope: { type: 'array', items: { type: 'string' } },
+        acceptanceChecks: { type: 'array', items: { type: 'string' } },
       },
       required: ['action'],
     },

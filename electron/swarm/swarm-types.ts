@@ -50,6 +50,27 @@ export interface SwarmLandingGate {
   publishedAt: string | null;
 }
 
+/** One work group of the plan; Threads on the board overview are grouped by these. */
+export interface SwarmPlanThread {
+  title: string;
+  members: string[];
+}
+
+/**
+ * Lightweight plan metadata (§5.5). For `/teamwork` it is the blueprint the person approves before
+ * any member may be added; for `/swarm` it only groups members into Threads on the overview.
+ */
+export interface SwarmPlan {
+  summary: string;
+  inScope: string[];
+  outOfScope: string[];
+  acceptanceChecks: string[];
+  threads: SwarmPlanThread[];
+  proposedAt: string;
+  approvedAt: string | null;
+  approvedBy: 'person' | null;
+}
+
 export interface SwarmSession {
   id: string;
   mode: SwarmMode;
@@ -70,6 +91,11 @@ export interface SwarmSession {
   peerWakeCounts: Record<string, number>;
   budget: { maxTurnsWarning: number; totalTurns: number; startedAt: string; warnedAt: string | null };
   nextSeq: number;
+  /** The person's main conversation that coordinates this Swarm through `swarm-mcp-server.cjs`. */
+  coordinatorSessionId?: string | null;
+  /** Newest post already delivered to (or written by) the coordinator conversation. */
+  coordinatorSeenSeq?: number;
+  plan?: SwarmPlan | null;
   createdAt: string;
   updatedAt: string;
   hostId: 'local';

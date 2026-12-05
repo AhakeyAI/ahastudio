@@ -1,0 +1,142 @@
+import { useMemo, useState } from 'react';
+import { ChevronDown, ChevronUp, GitMerge, PanelRightOpen, RefreshCw, Search, Skull } from 'lucide-react';
+import type { SwarmDetail } from '../../lib/swarm-client';
+import { getSwarmTransport } from '../../lib/swarm-transport';
+import { ACTIVITY_LABELS, COORDINATOR, latestPostBy, memberActivity, postHeadline, teamMembers } from '../../lib/swarm-view-model';
+import type { SwarmMemberView } from '../../types';
+import { SwarmAvatar } from './SwarmAvatar';
+
+function folder(path: string | null): string {
+  if (!path) return '';
+  const parts = path.replace(/[\\/]+$/, '').split(/[\\/]/);
+  return parts.at(-1) ?? path;
+}
+
+function workspaceSummary(member: SwarmMemberView): string {
+  if (member.readOnly) return `只读 · ${folder(member.cwd)}`;
+  return member.branch ? `worktree · ${member.branch}` : `worktree · ${folder(member.worktreePath)}`;
+}
+
+export function SwarmMembers({
+  detail, onOpenMember, onNotify,
+}: { detail: SwarmDetail; onOpenMember: (memberId: string) => void; onNotify?: (message: string) => void }) {
+  const { session, members, posts } = detail;
+  const [query, setQuery] = useState('');
+  const [retiredOpen, setRetiredOpen] = useState(true);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [confirmKill, setConfirmKill] = useState<string | null>(null);
+  const q = query.trim().toLowerCase();
+  const team = useMemo(() => teamMembers(members).filter((m) => !q || m.name.includes(q) || m.cliId.includes(q)), [members, q]);
+  const live = team.filter((m) => m.state !== 'killed');
+  const retired = team.filter((m) => m.state === 'killed');
+  const coordinatorPost = latestPostBy(posts, COORDINATOR);
+  const showCoordinator = !q || COORDINATOR.includes(q);
+
+  const act = async (member: SwarmMemberView, action: 'sync' | 'land' | 'kill') => {
+    const key = `${member.id}:${action}`;
+    setBusy(key);
+    try {
+      const res = await getSwarmTransport().memberAction({ swarmId: session.id, name: member.name, action });
+      if (!res.ok) {
+        onNotify?.(res.error);
+        return;
+      }
+      const result = res.result as { status?: string; landed?: boolean; noChanges?: boolean; message?: string };
+      if (action === 'sync') onNotify?.(result.status === 'conflict' ? `@${member.name} 同步有冲突，已交回作者处理` : `@${member.name} 已同步（${result.status ?? 'ok'}）`);
+      else if (action === 'land') onNotify?.(result.landed ? `@${member.name} 已落盘到集成分支` : result.message ?? (result.noChanges ? '没有可落盘的改动' : '未落盘'));
+      else onNotify?.(`@${member.name} 已结束`);
+    } finally {
+      setBusy(null);
+      setConfirmKill(null);
+    }
+  };
+
+  const row = (member: SwarmMemberView) => {
+    const activity = memberActivity(member);
+    const latest = latestPostBy(posts, member.name);
+    const retiredRow = member.state === 'killed';
+    return (
+      <li key={member.id} className={`swarm-member${retiredRow ? ' is-retired' : ''}`}>
+        <button type="button" className="swarm-member-open" onClick={() => onOpenMember(member.id)} title={`打开 @${member.name} 的会话`}>
+          <SwarmAvatar name={member.name} size={36} activity={activity} retired={retiredRow} />
+        </button>
+        <div className="swarm-member-main">
+          <div className="swarm-member-head">
+            <button type="button" className="swarm-member-name" onClick={() => onOpenMember(member.id)}>@{member.name}</button>
+            <span className="swarm-member-role" title={member.cwd}>{workspaceSummary(member)}</span>
+            <span className="swarm-spacer" />
+            <span className="swarm-member-model swarm-tnum">{member.cliId}{member.model ? ` · ${member.model}` : ''}{latest ? ` · #${latest.seq}` : ''}</span>
+          </div>
+          <p className="swarm-member-last">{latest ? postHeadline(latest.text) : postHeadline(member.brief)}</p>
+          {!retiredRow && (
+            <div className="swarm-member-foot">
+              <span className={`swarm-state is-${activity}`}><i />{ACTIVITY_LABELS[activity]}</span>
+              {member.pendingConflicts.length > 0 && <span className="swarm-chip is-warn" title={member.pendingConflicts.join('\n')}>冲突 {member.pendingConflicts.length}</span>}
+              {member.lastOutcomeUnknown && <span className="swarm-chip is-warn" title={member.lastError ?? ''}>结果未知</span>}
+              {member.pendingWakes > 0 && <span className="swarm-chip">待投递 {member.pendingWakes}</span>}
+              <span className="swarm-spacer" />
+              <button type="button" className="swarm-mini-btn" onClick={() => onOpenMember(member.id)} title="右侧打开会话"><PanelRightOpen size={12} /></button>
+              {!member.readOnly && (
+                <>
+                  <button type="button" className="swarm-mini-btn" disabled={busy !== null || member.state === 'working' || detail.readOnly} onClick={() => void act(member, 'sync')} title="同步到最新集成头（内存 merge-tree 预检）">
+                    <RefreshCw size={12} className={busy === `${member.id}:sync` ? 'swarm-spin' : ''} /> sync
+                  </button>
+                  <button type="button" className="swarm-mini-btn" disabled={busy !== null || member.state === 'working' || detail.readOnly} onClick={() => void act(member, 'land')} title="把成员快照落盘到集成分支">
+                    <GitMerge size={12} /> land
+                  </button>
+                </>
+              )}
+              <button
+                type="button"
+                className={`swarm-mini-btn is-danger${confirmKill === member.id ? ' is-armed' : ''}`}
+                disabled={busy !== null || detail.readOnly}
+                onClick={() => (confirmKill === member.id ? void act(member, 'kill') : setConfirmKill(member.id))}
+                onBlur={() => setConfirmKill((c) => (c === member.id ? null : c))}
+                title="结束成员；有未落盘改动时保留其分支"
+              >
+                <Skull size={12} /> {confirmKill === member.id ? '确认 kill' : 'kill'}
+              </button>
+            </div>
+          )}
+        </div>
+      </li>
+    );
+  };
+
+  return (
+    <div className="swarm-members">
+      <label className="swarm-search">
+        <Search size={13} />
+        <input value={query} placeholder="搜索成员" onChange={(e) => setQuery(e.target.value)} />
+      </label>
+      <ul className="swarm-member-list">
+        {showCoordinator && (
+          <li className="swarm-member is-coordinator">
+            <SwarmAvatar name={COORDINATOR} size={36} />
+            <div className="swarm-member-main">
+              <div className="swarm-member-head">
+                <span className="swarm-member-name">@coordinator</span>
+                <span className="swarm-member-role">协调者 · 主对话</span>
+                <span className="swarm-spacer" />
+                {coordinatorPost && <span className="swarm-member-model swarm-tnum">#{coordinatorPost.seq}</span>}
+              </div>
+              <p className="swarm-member-last">{coordinatorPost ? postHeadline(coordinatorPost.text) : '在中间主对话里与你协作'}</p>
+            </div>
+          </li>
+        )}
+        {live.map(row)}
+      </ul>
+      {retired.length > 0 && (
+        <section className="swarm-retired">
+          <button type="button" className="swarm-retired-head" aria-expanded={retiredOpen} onClick={() => setRetiredOpen((v) => !v)}>
+            <span>已退场 · RETIRED</span><span className="swarm-muted">{retired.length}</span>
+            <span className="swarm-spacer" />
+            {retiredOpen ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+          </button>
+          {retiredOpen && <ul className="swarm-member-list">{retired.map(row)}</ul>}
+        </section>
+      )}
+      {live.length === 0 && retired.length === 0 && !showCoordinator && <div className="swarm-empty">没有匹配的成员。</div>}
+    </div>
+  );
+}

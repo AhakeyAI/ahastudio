@@ -71,6 +71,7 @@ import { AgentSessionView } from './AgentSessionView';
 import type { WorktreeHostActions } from './GitWorktreesPanel';
 import type { AgentPromptTarget } from './PanelPreview';
 import { clampRightPanelWidth, WorkspaceRightPanel, type RightPanelTab } from './WorkspaceRightPanel';
+import { OPEN_SWARM_EVENT } from '../lib/swarm-client';
 import './local-terminal-workspace.css';
 
 function readDirectories(): string[] {
@@ -88,7 +89,9 @@ export const OPEN_ORCHESTRATION_BOARD_EVENT = 'aha:open-orchestration-board';
 
 function readRightPanelTab(): RightPanelTab {
   const value = localStorage.getItem('aha.rightPanel.tab');
-  return value === 'files' || value === 'worktrees' || value === 'board' ? value : 'changes';
+  // The v1 `board` tab was replaced in place by Swarm (Phase S2).
+  if (value === 'board') return 'swarm';
+  return value === 'files' || value === 'worktrees' || value === 'swarm' ? value : 'changes';
 }
 
 function paneCwd(win: { cwd?: string; panes?: Record<string, { cwd?: string }> }, leafId: string) {
@@ -139,7 +142,7 @@ export function LocalTerminalWorkspace({
   const [toast, setToast] = useState<string | null>(null);
   const [pendingClosePane, setPendingClosePane] = useState<{ windowId: string; leafId: string } | null>(null);
   const [rightPanel, setRightPanel] = useState(() => localStorage.getItem('aha.rightPanel.open') === '1');
-  const [boardRequest, setBoardRequest] = useState<{ runId: string }>();
+  const [swarmRequest, setSwarmRequest] = useState<{ swarmId?: string; memberId?: string; nonce: number }>();
   const [rightTab, setRightTab] = useState<RightPanelTab>(readRightPanelTab);
   const [rightWidth, setRightWidth] = useState(() =>
     clampRightPanelWidth(Number(localStorage.getItem('aha.rightPanel.width')) || 360),
@@ -229,15 +232,6 @@ export function LocalTerminalWorkspace({
         status,
       };
     });
-  });
-
-  // Orchestrating Agent sessions in this folder are workspace Coordinators, not prompt targets.
-  const sessionTargets = folderWindows.flatMap((win) => {
-    if (win.type !== 'agent-session' || !win.workerId) return [];
-    const session = agentSessions.find((item) => item.id === win.workerId);
-    return session?.orchestration
-      ? [{ sessionId: session.id, windowId: win.id, title: win.title, isActive: win.id === active?.id }]
-      : [];
   });
 
   const panelCwd = activePaneCwd ?? selectedCwd;
@@ -622,13 +616,23 @@ export function LocalTerminalWorkspace({
           }
           if (findLeafByPtyId(id)) { agentEventsRef.current?.focus(id); return; }
         }
-        setBoardRequest({ runId: detail.runId });
       }
-      changeRightTab('board');
+      // The v1 collaboration board has no UI entry any more; its links open the Swarm tab.
+      changeRightTab('swarm');
+      toggleRightPanel(true);
+    };
+    const onOpenSwarm = (event: Event) => {
+      const detail = (event as CustomEvent<{ swarmId?: string; memberId?: string }>).detail ?? {};
+      setSwarmRequest({ ...detail, nonce: Date.now() });
+      changeRightTab('swarm');
       toggleRightPanel(true);
     };
     window.addEventListener(OPEN_ORCHESTRATION_BOARD_EVENT, onOpenBoard);
-    return () => window.removeEventListener(OPEN_ORCHESTRATION_BOARD_EVENT, onOpenBoard);
+    window.addEventListener(OPEN_SWARM_EVENT, onOpenSwarm);
+    return () => {
+      window.removeEventListener(OPEN_ORCHESTRATION_BOARD_EVENT, onOpenBoard);
+      window.removeEventListener(OPEN_SWARM_EVENT, onOpenSwarm);
+    };
   }, [changeRightTab, toggleRightPanel]);
 
   useEffect(() => {
@@ -1182,7 +1186,8 @@ export function LocalTerminalWorkspace({
 
       {rightPanel && (
         <WorkspaceRightPanel
-          boardRequest={boardRequest}
+          swarmRequest={swarmRequest}
+          activeSessionId={activeIsSession ? active?.workerId : undefined}
           cwd={panelCwd}
           tab={rightTab}
           onTabChange={changeRightTab}
@@ -1193,10 +1198,7 @@ export function LocalTerminalWorkspace({
           onClose={() => toggleRightPanel(false)}
           worktreeActions={worktreeActions}
           agentTargets={agentTargets}
-          sessionTargets={sessionTargets}
           onAgentPromptSent={focusAgentTarget}
-          onFocusAgentSession={selectTab}
-          activePtyId={activePtyId ?? (activeIsSession ? active?.workerId : undefined)}
         />
       )}
 

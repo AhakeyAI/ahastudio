@@ -1,0 +1,122 @@
+import { formatPostsForPrompt } from './swarm-prompts.js';
+import type { SwarmService } from './swarm-service.js';
+import type { SwarmPost, SwarmSession } from './swarm-types.js';
+
+/** Posts gathered into one coordinator wake: the 2-second aggregation window (§5.2 guard 3). */
+export const COORDINATOR_WAKE_WINDOW_MS = 2_000;
+const MAX_WAKE_POSTS = 30;
+
+/**
+ * Rules for the person's main conversation while it coordinates a Swarm through
+ * `swarm-mcp-server.cjs`. Hard rules (permissions, single-writer worktrees, gates) are enforced
+ * by the host; this only explains the protocol.
+ */
+export function buildSwarmCoordinatorInstructions(session: SwarmSession, availableClis: readonly string[]): string {
+  const teamwork = session.mode === 'teamwork';
+  return [
+    `You are @coordinator of the AhaStudio Swarm "${session.title}" (${session.id}), talking with the person in this conversation.`,
+    `Objective: ${session.objective}`,
+    `Repository: ${session.repoRootPath} (target branch ${session.targetBranch}). Installed member CLIs: ${availableClis.join(', ') || '(none)'}.`,
+    '',
+    'Tools (Swarm MCP): `swarm` (status | plan | add | sync | land | kill), `post_message`, `read_board`, `board_wait`, `verify`, `publish_to_main`.',
+    '',
+    'How a Swarm runs:',
+    '- You plan and steer; members do the work. Do not edit repository files yourself.',
+    '- `swarm(action="plan", summary, threads:[{title, members}])` records the work groups shown to the person as Threads. Keep it current when the plan changes.',
+    '- `swarm(action="add", name, cli, brief, readOnly?)` starts a persistent named member. Writers get their own Git worktree; add a read-only `verifier` (prefer a different CLI than the main authors) that checks work and talks directly with the authors.',
+    '- Members collaborate on the board with `@name`. A post that mentions @coordinator wakes you with the new posts; you do not need to poll. Answer on the board with `post_message`.',
+    '- When a member posts `[done]`, `swarm(action="land", name)` squashes its worktree onto the integration branch; `sync` moves a member onto the latest integration head. Conflicts never touch a worktree: the author resolves them.',
+    '- To finish: `verify(scope="integration")`, then `publish_to_main(summary)` with a four-part brief (what changed, how it was verified, risks, follow-ups). The host runs the exit blind review; the person confirms the merge in the Landing Gate. Nothing is ever pushed.',
+    '- Keep the person informed in this conversation with short progress notes; ask them only for scope or priority decisions.',
+    ...(teamwork ? [
+      '',
+      '/teamwork protocol (two phases):',
+      '- Phase 1 (scoping, now): explore the repository read-only and ask the person 1–2 rounds of focused questions, each with a recommended answer.',
+      '- Then submit the blueprint with `swarm(action="plan", summary, inScope, outOfScope, acceptanceChecks, threads:[{title, members}])` and tell the person to review it and click 「启动团队」. `add` is refused until they approve.',
+      '- Phase 2 starts when you are woken with `[blueprint approved]`: add the members of each Thread and drive the milestones autonomously.',
+    ] : [
+      '',
+      '/swarm: start right away — plan the Threads, add the members, and let them work.',
+    ]),
+  ].join('\n');
+}
+
+/** The prompt of a system turn that hands the coordinator what the board said since it last looked. */
+export function formatCoordinatorWake(session: SwarmSession, posts: readonly SwarmPost[]): string {
+  return [
+    `[Swarm ${session.title} · board update]`,
+    formatPostsForPrompt(posts.slice(-MAX_WAKE_POSTS)),
+    'Act on what concerns you with the Swarm tools, then give the person a one-line status here.',
+  ].join('\n');
+}
+
+export interface SwarmCoordinatorBridgeDeps {
+  service: SwarmService;
+  /** Whether the bound conversation can take a system turn right now. */
+  isIdle: (sessionId: string) => boolean;
+  wake: (sessionId: string, prompt: string) => Promise<{ status: string }>;
+  windowMs?: number;
+}
+
+/**
+ * Wakes the person's coordinator conversation when the board mentions @coordinator: posts that
+ * arrive within the aggregation window are delivered as one system turn, and a busy conversation
+ * gets them as soon as it is idle again. Nothing is resent once the conversation accepted it.
+ */
+export class SwarmCoordinatorBridge {
+  private readonly timers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly delivering = new Set<string>();
+  private disposed = false;
+
+  constructor(private readonly deps: SwarmCoordinatorBridgeDeps) {}
+
+  /** Posts the coordinator still has to see: mentions of @coordinator it has not read yet. */
+  pendingPosts(swarmId: string): SwarmPost[] {
+    const session = this.deps.service.store.getSession(swarmId);
+    if (!session) return [];
+    const seen = session.coordinatorSeenSeq ?? 0;
+    return this.deps.service.store.listPosts(swarmId)
+      .filter((p) => p.seq > seen && p.from !== 'coordinator' && p.mentions.includes('coordinator'));
+  }
+
+  /** A board change: schedule a wake after the aggregation window. */
+  notify(swarmId: string): void {
+    if (this.disposed || this.timers.has(swarmId)) return;
+    if (this.pendingPosts(swarmId).length === 0) return;
+    this.timers.set(swarmId, setTimeout(() => {
+      this.timers.delete(swarmId);
+      void this.flush(swarmId);
+    }, this.deps.windowMs ?? COORDINATOR_WAKE_WINDOW_MS));
+  }
+
+  /** The conversation `sessionId` became idle: deliver whatever is waiting for it. */
+  sessionIdle(sessionId: string): void {
+    for (const session of this.deps.service.store.listSessions()) {
+      if (session.coordinatorSessionId === sessionId) this.notify(session.id);
+    }
+  }
+
+  async flush(swarmId: string): Promise<boolean> {
+    if (this.disposed || this.delivering.has(swarmId)) return false;
+    const session = this.deps.service.store.getSession(swarmId);
+    const sessionId = session?.coordinatorSessionId;
+    const posts = this.pendingPosts(swarmId);
+    if (!session || !sessionId || posts.length === 0 || !this.deps.isIdle(sessionId)) return false;
+    this.delivering.add(swarmId);
+    try {
+      const lastSeq = posts.at(-1)!.seq;
+      const delivery = await this.deps.wake(sessionId, formatCoordinatorWake(session, posts));
+      // `unknown_acceptance` may already be running: marking it seen keeps it from being resent (I4).
+      if (delivery.status !== 'not_accepted') this.deps.service.markCoordinatorSeen(swarmId, lastSeq);
+      return delivery.status === 'accepted';
+    } finally {
+      this.delivering.delete(swarmId);
+    }
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    for (const timer of this.timers.values()) clearTimeout(timer);
+    this.timers.clear();
+  }
+}

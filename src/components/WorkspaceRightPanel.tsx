@@ -8,19 +8,25 @@ import {
   type PointerEvent as ReactPointerEvent,
   type ReactElement,
 } from 'react';
-import { FolderTree, GitBranch, GitFork, Maximize2, Minimize2, Network, RefreshCw, X } from 'lucide-react';
-import { agentStatusClient } from '../lib/agent-status-client';
+import { Bot, Columns2, FolderTree, GitBranch, GitFork, Maximize2, Minimize2, Network, PanelRightClose, RefreshCw, X } from 'lucide-react';
 import { buildTreeDecorations } from '../lib/git-panel-model';
-import { orchestrationClient } from '../lib/orchestration-client';
+import { swarmClient } from '../lib/swarm-client';
 import type { GitStatusResult } from '../types';
 import { GitChangesPanel } from './GitChangesPanel';
 import { GitWorktreesPanel, type WorktreeHostActions } from './GitWorktreesPanel';
-import { OrchestrationBoardPanel } from './OrchestrationBoardPanel';
 import { PanelPreview, previewKey, type AgentPromptTarget, type PanelPreviewTarget } from './PanelPreview';
+import { SwarmMemberSessionView } from './swarm/SwarmMemberSessionView';
+import { SwarmPanel } from './swarm/SwarmPanel';
 import { WorkspaceFilesPanel } from './WorkspaceFilesPanel';
 import './workspace-right-panel.css';
 
-export type RightPanelTab = 'changes' | 'files' | 'worktrees' | 'board';
+export type RightPanelTab = 'changes' | 'files' | 'worktrees' | 'swarm';
+
+/** A Swarm member's session opened as a closable tab next to Swarm. */
+interface MemberTab {
+  swarmId: string;
+  memberId: string;
+}
 
 export const RIGHT_PANEL_MIN_WIDTH = 260;
 export const RIGHT_PANEL_MAX_WIDTH = 1100;
@@ -72,7 +78,8 @@ function useGitStatus(cwd: string | undefined) {
 }
 
 export function WorkspaceRightPanel({
-  boardRequest,
+  swarmRequest,
+  activeSessionId,
   cwd,
   tab,
   onTabChange,
@@ -83,12 +90,12 @@ export function WorkspaceRightPanel({
   onClose,
   worktreeActions,
   agentTargets,
-  sessionTargets,
   onAgentPromptSent,
-  onFocusAgentSession,
-  activePtyId,
 }: {
-  boardRequest?: { runId: string };
+  /** Opens the Swarm tab on a Swarm (and optionally one member's session); `nonce` repeats a request. */
+  swarmRequest?: { swarmId?: string; memberId?: string; nonce: number };
+  /** The conversation in the middle column, so Swarm shows the Swarm it coordinates. */
+  activeSessionId?: string;
   cwd: string | undefined;
   tab: RightPanelTab;
   onTabChange: (tab: RightPanelTab) => void;
@@ -101,17 +108,14 @@ export function WorkspaceRightPanel({
   worktreeActions: WorktreeHostActions;
   /** Terminal panes in the current project that can receive file/diff context. */
   agentTargets: AgentPromptTarget[];
-  /** Orchestrating Agent sessions open in this project folder. */
-  sessionTargets?: { sessionId: string; windowId: string; title: string; isActive: boolean }[];
   onAgentPromptSent: (target: AgentPromptTarget) => void;
-  onFocusAgentSession?: (windowId: string) => void;
-  activePtyId?: string;
 }) {
   const { status, loading, token, refresh } = useGitStatus(cwd);
-  const orchestration = useSyncExternalStore(
-    orchestrationClient.subscribe,
-    orchestrationClient.getSnapshot,
-  );
+  const swarmState = useSyncExternalStore(swarmClient.subscribe, swarmClient.getSnapshot);
+  const [memberTabs, setMemberTabs] = useState<MemberTab[]>([]);
+  const [activeMember, setActiveMember] = useState<string | null>(null);
+  const [requestedSwarm, setRequestedSwarm] = useState<string | null>(null);
+  const wideRestore = useRef<number | null>(null);
   const [fsSignal, setFsSignal] = useState(0);
   const [preview, setPreview] = useState<PanelPreviewTarget | null>(null);
   const [previewMax, setPreviewMax] = useState(false);
@@ -150,33 +154,17 @@ export function WorkspaceRightPanel({
   }, [commandSignal, scheduleRefresh]);
 
   useEffect(() => {
-    const syncBoard = () => {
-      if (tab === 'board') {
-        void orchestrationClient.refresh();
-        void agentStatusClient.refresh();
-      }
-    };
     const onFocus = () => {
       scheduleRefresh(true);
-      syncBoard();
+      if (tab === 'swarm') void swarmClient.refreshList();
     };
     const onVisible = () => {
-      if (document.visibilityState === 'visible') {
-        scheduleRefresh(true);
-        syncBoard();
-      }
+      if (document.visibilityState === 'visible') onFocus();
     };
     window.addEventListener('focus', onFocus);
     document.addEventListener('visibilitychange', onVisible);
     const timer = setInterval(() => {
-      if (document.visibilityState === 'visible' && document.hasFocus()) {
-        if (tab === 'board') {
-          void orchestrationClient.refresh();
-          void agentStatusClient.refresh();
-        } else {
-          void refresh();
-        }
-      }
+      if (document.visibilityState === 'visible' && document.hasFocus() && tab !== 'swarm') void refresh();
     }, STATUS_POLL_MS);
     return () => {
       window.removeEventListener('focus', onFocus);
@@ -200,22 +188,50 @@ export function WorkspaceRightPanel({
   );
 
   const changeCount = status?.ok ? status.entries.length : 0;
-  const boardAttention = useMemo(() => {
-    const proposals = (orchestration.pendingProposals ?? []).filter((p) => p.status === 'pending').length;
-    const approvals = (orchestration.openApprovals ?? []).filter((a) => a.status === 'pending').length;
-    const questions = orchestration.questions.filter((q) => q.status === 'pending').length;
-    const nativeQuestions = (orchestration.openNativeQuestions ?? []).filter((q) => q.status === 'pending').length;
-    const gates = orchestration.gates.filter((g) => g.status === 'pending').length;
-    return proposals + approvals + questions + nativeQuestions + gates;
-  }, [orchestration]);
-  const boardWorking = useMemo(
-    () =>
-      orchestration.dispatches.filter(
-        (d) => !d.releasedAt && (d.status === 'pending' || d.status === 'dispatched'),
-      ).length,
-    [orchestration.dispatches],
-  );
-  const boardBadge = boardAttention > 0 ? boardAttention : boardWorking;
+  // Badge: Swarms waiting for the person's merge confirmation, else Swarms still running.
+  const swarmAttention = swarmState.swarms.filter((s) => s.gateStatus === 'awaiting_confirmation').length;
+  const swarmRunning = swarmState.swarms.filter((s) => s.phase !== 'completed' && s.activeCount > 0).length;
+  const swarmBadge = swarmAttention > 0 ? swarmAttention : swarmRunning;
+
+  const openMember = useCallback((swarmId: string, memberId: string) => {
+    setMemberTabs((tabs) => (tabs.some((t) => t.memberId === memberId) ? tabs : [...tabs, { swarmId, memberId }]));
+    setActiveMember(memberId);
+  }, []);
+  const closeMember = (memberId: string) => {
+    setMemberTabs((tabs) => tabs.filter((t) => t.memberId !== memberId));
+    setActiveMember((current) => (current === memberId ? null : current));
+  };
+
+  const memberSwarmKey = [...new Set(memberTabs.map((t) => t.swarmId))].sort().join(',');
+  useEffect(() => {
+    // Open member tabs keep their Swarm live even while the Swarm panel itself is not mounted.
+    const offs = memberSwarmKey ? memberSwarmKey.split(',').map((id) => swarmClient.watch(id)) : [];
+    return () => offs.forEach((off) => off());
+  }, [memberSwarmKey]);
+
+  useEffect(() => {
+    if (!swarmRequest) return;
+    if (swarmRequest.swarmId) setRequestedSwarm(swarmRequest.swarmId);
+    if (swarmRequest.swarmId && swarmRequest.memberId) openMember(swarmRequest.swarmId, swarmRequest.memberId);
+    else setActiveMember(null);
+  }, [swarmRequest?.nonce]);
+
+  const memberTabViews = memberTabs.flatMap((t) => {
+    const detail = swarmState.details[t.swarmId];
+    const member = detail?.members.find((m) => m.id === t.memberId);
+    return detail && member ? [{ ...t, detail, member }] : [];
+  });
+  const shownMember = tab === 'swarm' && activeMember ? memberTabViews.find((t) => t.memberId === activeMember) ?? null : null;
+  const wide = width >= Math.min(RIGHT_PANEL_MAX_WIDTH, clampRightPanelWidth(RIGHT_PANEL_MAX_WIDTH)) - 4;
+  const toggleWide = () => {
+    if (wide) {
+      onWidthChange(clampRightPanelWidth(wideRestore.current ?? 360), true);
+      wideRestore.current = null;
+    } else {
+      wideRestore.current = width;
+      onWidthChange(clampRightPanelWidth(RIGHT_PANEL_MAX_WIDTH), true);
+    }
+  };
 
   const startResize = (event: ReactPointerEvent<HTMLDivElement>) => {
     event.preventDefault();
@@ -257,24 +273,30 @@ export function WorkspaceRightPanel({
     { id: 'files', label: '文件', icon: <FolderTree size={13} /> },
     { id: 'worktrees', label: '工作树', icon: <GitFork size={13} />, disabled: !isRepo },
     {
-      id: 'board',
-      label: '协作',
+      id: 'swarm',
+      label: 'Swarm',
       icon: <Network size={13} />,
-      badge: boardBadge || undefined,
-      badgeWarn: boardAttention > 0,
+      badge: swarmBadge || undefined,
+      badgeWarn: swarmAttention > 0,
     },
   ];
 
   let body: ReactElement;
-  if (tab === 'board') {
-    body = (
-      <OrchestrationBoardPanel
-        boardRequest={boardRequest}
-        activePtyId={activePtyId}
-        agentTargets={agentTargets}
-        sessionTargets={sessionTargets}
-        onFocusAgentTarget={onAgentPromptSent}
-        onFocusAgentSession={onFocusAgentSession}
+  if (tab === 'swarm') {
+    body = shownMember ? (
+      <SwarmMemberSessionView
+        key={shownMember.memberId}
+        detail={shownMember.detail}
+        member={shownMember.member}
+        onNotify={onNotify}
+        onBackToSwarm={() => setActiveMember(null)}
+      />
+    ) : (
+      <SwarmPanel
+        cwd={cwd}
+        activeSessionId={activeSessionId}
+        requestedSwarmId={requestedSwarm}
+        onOpenMember={openMember}
         onNotify={onNotify}
       />
     );
@@ -349,15 +371,18 @@ export function WorkspaceRightPanel({
               key={item.id}
               type="button"
               role="tab"
-              aria-selected={tab === item.id}
-              className={tab === item.id ? 'is-active' : ''}
+              aria-selected={tab === item.id && !(item.id === 'swarm' && shownMember)}
+              className={tab === item.id && !(item.id === 'swarm' && shownMember) ? 'is-active' : ''}
               disabled={item.disabled}
               title={
                 item.disabled
                   ? '当前目录不是 Git 仓库'
                   : item.label
               }
-              onClick={() => onTabChange(item.id)}
+              onClick={() => {
+                if (item.id === 'swarm') setActiveMember(null);
+                onTabChange(item.id);
+              }}
             >
               {item.icon}
               <span>{item.label}</span>
@@ -368,19 +393,48 @@ export function WorkspaceRightPanel({
               )}
             </button>
           ))}
+          {memberTabViews.map((t) => {
+            const selected = shownMember?.memberId === t.memberId;
+            return (
+              <span key={t.memberId} className={`wrp-member-tab${selected ? ' is-active' : ''}`}>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={selected}
+                  title={`Swarm Worker (@${t.member.name})`}
+                  onClick={() => {
+                    setActiveMember(t.memberId);
+                    onTabChange('swarm');
+                  }}
+                >
+                  <Bot size={13} />
+                  <span>@{t.member.name}</span>
+                </button>
+                <button type="button" className="wrp-member-tab-close" aria-label={`关闭 @${t.member.name}`} onClick={() => closeMember(t.memberId)}>
+                  <X size={11} />
+                </button>
+              </span>
+            );
+          })}
         </div>
+        <button
+          type="button"
+          className="wrp-header-btn"
+          title={wide ? '还原面板宽度' : '宽屏展开'}
+          aria-label={wide ? '还原面板宽度' : '宽屏展开'}
+          aria-pressed={wide}
+          onClick={toggleWide}
+        >
+          {wide ? <PanelRightClose size={13} /> : <Columns2 size={13} />}
+        </button>
         <button
           type="button"
           className="wrp-header-btn"
           title="刷新"
           aria-label="刷新"
           onClick={() => {
-            if (tab === 'board') {
-              void orchestrationClient.refresh();
-              void agentStatusClient.refresh();
-            } else {
-              scheduleRefresh(true);
-            }
+            if (tab === 'swarm') void swarmClient.refreshList();
+            else scheduleRefresh(true);
           }}
         >
           <RefreshCw size={13} className={loading ? 'wrp-spin' : ''} />
@@ -389,9 +443,9 @@ export function WorkspaceRightPanel({
           <X size={14} />
         </button>
       </header>
-      <div className={`wrp-body ${tab !== 'board' && preview ? 'has-preview' : ''} ${tab !== 'board' && preview && previewMax ? 'is-preview-max' : ''}`}>
+      <div className={`wrp-body ${tab !== 'swarm' && preview ? 'has-preview' : ''} ${tab !== 'swarm' && preview && previewMax ? 'is-preview-max' : ''}`}>
         <div className="wrp-main">{body}</div>
-        {tab !== 'board' && preview && filesRoot && (
+        {tab !== 'swarm' && preview && filesRoot && (
           <div className="wrp-preview-host">
             <PanelPreview
               key={previewKey(preview)}

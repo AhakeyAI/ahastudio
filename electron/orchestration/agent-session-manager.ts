@@ -37,6 +37,8 @@ export interface AgentSessionInfo {
   network: boolean;
   /** Acts as a Coordinator through Aha MCP; only switched while idle, and kept across restarts. */
   orchestration: boolean;
+  /** Coordinates this Swarm 2.0 session through the Swarm MCP server instead (never with `orchestration`). */
+  swarmId?: string | null;
   providerSessionId: string | null;
   status: AgentSessionStatus;
   error: string | null;
@@ -116,8 +118,14 @@ export interface AgentSessionManagerDependencies {
       orchestration: boolean; policy: AgentSessionPolicy; provider: AgentProvider; resumeSessionId?: string;
       /** Coordinator rules, for drivers that take them at launch (Claude Code) rather than in `open`. */
       developerInstructions?: string;
+      /** The Swarm this coordinator session drives; its MCP server is the Swarm one, not Aha v1. */
+      swarmId?: string;
     },
   ) => AgentSessionDriver;
+  /** Coordinator rules for a session bound to a Swarm; without it Swarm binding is unavailable. */
+  swarmInstructions?: (sessionId: string, swarmId: string) => string;
+  /** A Swarm coordinator session became idle and can take a system turn (see `wakeSwarm`). */
+  onSwarmCoordinatorIdle?: (sessionId: string) => void;
   /** Coordinator rules for an orchestrating session's conversation; without it orchestration mode is unavailable. */
   coordinatorInstructions?: (sessionId: string, options: { policy: AgentSessionPolicy; provider: AgentProvider }) => string;
   /** A session stopped coordinating (switched off or closed); its pending orchestration state can go. */
@@ -653,6 +661,64 @@ export class AgentSessionManager {
     }
   }
 
+  /** Whether a Swarm coordinator session can take a system turn now (no turn, request, or queue). */
+  swarmCoordinatorIdle(id: string): boolean {
+    const session = this.sessions.get(id);
+    if (!session?.info.swarmId || session.info.handoff) return false;
+    const { info, driver } = session;
+    return info.status === 'idle' && Boolean(driver?.alive) && !driver?.busy && session.requests.size === 0 &&
+      !(info.queued.length && !info.queuePaused);
+  }
+
+  /** Starts a system turn in an idle Swarm coordinator session with board news; never resumes a stopped one. */
+  async wakeSwarm(id: string, prompt: string): Promise<TurnDelivery> {
+    const session = this.sessions.get(id);
+    const text = prompt.trim();
+    if (!session || !text) return { status: 'not_accepted', reason: 'Nothing to deliver' };
+    if (!this.swarmCoordinatorIdle(id)) return { status: 'not_accepted', reason: 'Session is not an idle Swarm coordinator' };
+    return this.startTurn(session, text, {}, 'system');
+  }
+
+  /**
+   * Binds (or unbinds) this conversation as the coordinator of a Swarm between turns. A running
+   * process is replaced and the same conversation resumed with the Swarm MCP server; a session
+   * that is not running takes the binding on its next start. Turns off v1 orchestration mode.
+   */
+  async setSwarm(id: string, swarmId: string | null): Promise<{ ok: true } | { ok: false; error: string }> {
+    const session = this.sessions.get(id);
+    if (!session) return { ok: false, error: '会话不存在' };
+    const { info } = session;
+    if ((info.swarmId ?? null) === swarmId) return { ok: true };
+    if (swarmId && !info.capabilities.orchestration) return { ok: false, error: '当前会话驱动不支持作为 Swarm 协调者' };
+    if (swarmId && !this.deps.swarmInstructions) return { ok: false, error: 'Swarm 当前不可用' };
+    if (info.handoff) return { ok: false, error: '会话正在终端中继续，回到这里后才能启动 Swarm' };
+    if (info.status === 'starting' || info.status === 'running' || session.driver?.busy || session.requests.size > 0) {
+      return { ok: false, error: '请等本轮结束后再启动 Swarm' };
+    }
+    if (info.status === 'closed') return { ok: false, error: '这个会话已经结束' };
+    const previous = { swarmId: info.swarmId ?? null, orchestration: info.orchestration };
+    if (info.orchestration) this.deps.onCoordinatorEnded?.(id);
+    info.orchestration = false;
+    info.swarmId = swarmId;
+    const driver = session.driver;
+    if (!driver?.alive) {
+      this.sessionsChanged();
+      return { ok: true };
+    }
+    session.generation++;
+    session.driver = null;
+    info.status = 'starting';
+    this.sessionsChanged();
+    await driver.close();
+    await this.connect(session, true);
+    if ((info.status as AgentSessionStatus) === 'idle') return { ok: true };
+    const error = info.error ?? '会话没有恢复';
+    info.swarmId = previous.swarmId;
+    info.orchestration = previous.orchestration;
+    this.sessionsChanged();
+    return { ok: false, error };
+  }
+
   /** Coordinator state the orchestration service checks before trusting the session's MCP calls. */
   coordinatorState(id: string): {
     cwd: string; provider: string; active: boolean; idle: boolean; network: boolean; policy: AgentSessionPolicy;
@@ -722,6 +788,7 @@ export class AgentSessionManager {
     const { info } = session;
     if (info.orchestration === enabled) return { ok: true };
     if (enabled && !info.capabilities.orchestration) return { ok: false, error: '当前会话驱动不支持编排模式' };
+    if (enabled && info.swarmId) return { ok: false, error: '这个会话正在协调 Swarm，不能同时开启旧版编排模式' };
     if (enabled && !this.deps.coordinatorInstructions) return { ok: false, error: '编排模式当前不可用' };
     if (info.handoff) return { ok: false, error: '会话正在终端中继续，回到这里后才能切换编排模式' };
     if (info.status === 'starting' || info.status === 'running' || session.driver?.busy || session.requests.size > 0) {
@@ -898,6 +965,7 @@ export class AgentSessionManager {
     if (!info.capabilities.terminalResume) return { ok: false, error: '当前会话驱动不支持在终端中继续' };
     if (info.handoff) return { ok: false, error: '这个会话已经在终端中继续' };
     if (info.orchestration) return { ok: false, error: '请先关闭编排模式，再在终端中继续' };
+    if (info.swarmId) return { ok: false, error: '这个会话正在协调 Swarm，不能在终端中继续' };
     if (!info.providerSessionId || !session.hasTurns) return { ok: false, error: '请先发送至少一条消息，终端才能接着这个会话' };
     if (info.status === 'starting' || info.status === 'running' || session.driver?.busy || session.requests.size > 0) {
       return { ok: false, error: '请等本轮结束后再在终端中继续' };
@@ -955,17 +1023,21 @@ export class AgentSessionManager {
     if (resume) this.sessionsChanged();
     const generation = ++session.generation;
     try {
-      const orchestration = info.orchestration;
-      const developerInstructions = orchestration
-        ? this.deps.coordinatorInstructions?.(info.id, { policy: info.policy, provider: info.provider })
-        : rejoin && session.hadOrchestrationTurn && info.provider === 'grok'
-          ? ORCHESTRATION_ENDED_INSTRUCTIONS
-          : undefined;
+      const swarmId = info.swarmId && this.deps.swarmInstructions ? info.swarmId : null;
+      const orchestration = info.orchestration || Boolean(swarmId);
+      const developerInstructions = swarmId
+        ? this.deps.swarmInstructions!(info.id, swarmId)
+        : orchestration
+          ? this.deps.coordinatorInstructions?.(info.id, { policy: info.policy, provider: info.provider })
+          : rejoin && session.hadOrchestrationTurn && info.provider === 'grok'
+            ? ORCHESTRATION_ENDED_INSTRUCTIONS
+            : undefined;
       const events = this.eventsFor(session, generation);
       session.events = events;
       session.driver = this.deps.launch(info.id, info.cwd, events, {
         orchestration, policy: info.policy, provider: info.provider,
         ...(developerInstructions ? { developerInstructions } : {}),
+        ...(swarmId ? { swarmId } : {}),
         ...(rejoin && info.providerSessionId ? { resumeSessionId: info.providerSessionId } : {}),
       });
       session.launchedPolicy = info.policy;
@@ -999,6 +1071,7 @@ export class AgentSessionManager {
   }
 
   private coordinatorSettled(session: Session): void {
+    if (session.info.swarmId && session.info.status === 'idle') this.deps.onSwarmCoordinatorIdle?.(session.info.id);
     if (session.info.orchestration && session.info.status === 'idle') this.deps.onCoordinatorIdle?.(session.info.id);
   }
 
@@ -1140,7 +1213,8 @@ export class AgentSessionManager {
       const session = this.track({
         ...rest, provider, capabilities, handoff, policy: supportedPolicy(provider, rest.policy),
         network: capabilities.network && rest.network === true,
-        orchestration: capabilities.orchestration && rest.orchestration === true,
+        orchestration: capabilities.orchestration && rest.orchestration === true && !rest.swarmId,
+        swarmId: capabilities.orchestration && typeof rest.swarmId === 'string' ? rest.swarmId : null,
         status: 'suspended', error: null, pendingQuestions: [], queued: [], queuePaused: false, goal: null,
       }, timeline);
       session.timeline.setMeta({ alive: false });

@@ -20,6 +20,7 @@ import {
 import type { VerificationRepoConfig } from '../orchestration/verification-config.js';
 import { OrchestrationVerificationService } from '../orchestration/verification-service.js';
 import { removeDetachedReviewWorktree } from '../orchestration/worker-git-integration.js';
+import { WorkerTimeline, type WorkerTimelineChange, type WorkerTimelineSnapshot } from '../orchestration/worker-timeline.js';
 import { prepareWorkerWorktreePlacement, removeOwnedWorkerWorktree } from '../orchestration/worker-worktree-placement.js';
 import {
   applyPeerWakeLimit,
@@ -41,6 +42,7 @@ import {
   type SwarmLandingGate,
   type SwarmMember,
   type SwarmMemberRoleKind,
+  type SwarmPlan,
   type SwarmPost,
   type SwarmSession,
 } from './swarm-types.js';
@@ -78,6 +80,8 @@ export interface SwarmServiceDeps {
    * auto-answer first; the default declines approvals and blanks questions (members run unattended). */
   onMemberRequest?: (member: SwarmMember, request: AgentRuntimeRequest) => Promise<AgentRuntimeResponse>;
   onChanged?: (swarmId: string, reason: string) => void;
+  /** Live process events of every member's turns, for the renderer's member session view. */
+  onMemberTimeline?: (change: WorkerTimelineChange) => void;
   peerWakeLimit?: number;
   maxTurnsWarning?: number;
   now?: () => number;
@@ -114,6 +118,16 @@ const MAX_PROMPT_POSTS = 20;
 const DEFAULT_MAX_TURNS_WARNING = 200;
 const DEFAULT_BOARD_WAIT_MS = 60_000;
 const MAX_BOARD_WAIT_MS = 600_000;
+const MAX_PLAN_ITEMS = 24;
+const MAX_PLAN_TEXT = 400;
+/** Timeline handle of a member, distinct from v1 Worker handles and direct session ids. */
+export const swarmMemberTimelineHandle = (memberId: string) => `swarm:${memberId}`;
+
+function planList(value: unknown, max = MAX_PLAN_ITEMS): string[] {
+  return (Array.isArray(value) ? value : [])
+    .map((item) => String(item ?? '').trim().slice(0, MAX_PLAN_TEXT)).filter(Boolean).slice(0, max);
+}
+
 const UNATTENDED_DECLINE = 'Swarm members run unattended; this action needs the person. Ask @coordinator on the board instead.';
 
 /**
@@ -155,6 +169,7 @@ export class SwarmService {
   /** Members whose worktree a host Git step (sync / land / kill) is rewriting; no turn starts meanwhile (I1). */
   private readonly gitHeld = new Set<string>();
   private readonly waiters = new Set<BoardWaiter>();
+  private readonly timelines = new Map<string, WorkerTimeline>();
   private disposed = false;
 
   constructor(private readonly deps: SwarmServiceDeps) {
@@ -290,7 +305,10 @@ export class SwarmService {
 
   // Sessions -------------------------------------------------------------------------------------
 
-  async createSwarm(input: { title: string; objective: string; repoPath: string; targetBranch?: string; mode?: 'swarm' | 'teamwork' }): Promise<SwarmSession> {
+  async createSwarm(input: {
+    title: string; objective: string; repoPath: string; targetBranch?: string; mode?: 'swarm' | 'teamwork';
+    coordinatorSessionId?: string | null;
+  }): Promise<SwarmSession> {
     const inspected = await inspectGitRepo(input.repoPath);
     if (!inspected.ok || !inspected.isGitRepo || !inspected.rootPath || !inspected.head) {
       throw new OrchestrationError('invalid_argument', `${input.repoPath} 不是带提交的 Git 仓库。`);
@@ -301,7 +319,8 @@ export class SwarmService {
     const session: SwarmSession = {
       id: swarmId('sw'),
       mode: input.mode ?? 'swarm',
-      phase: 'executing',
+      // `/teamwork` scopes first: no member starts until the person approves the blueprint (§5.5).
+      phase: input.mode === 'teamwork' ? 'scoping' : 'executing',
       title: input.title.trim().slice(0, 120) || 'Swarm',
       objective: input.objective.trim().slice(0, 4_000),
       repoRootPath: inspected.rootPath,
@@ -315,6 +334,9 @@ export class SwarmService {
       peerWakeCounts: {},
       budget: { maxTurnsWarning: this.deps.maxTurnsWarning ?? DEFAULT_MAX_TURNS_WARNING, totalTurns: 0, startedAt: at, warnedAt: null },
       nextSeq: 1,
+      coordinatorSessionId: input.coordinatorSessionId ?? null,
+      coordinatorSeenSeq: 0,
+      plan: null,
       createdAt: at,
       updatedAt: at,
       hostId: 'local',
@@ -331,7 +353,9 @@ export class SwarmService {
       id: session.id,
       title: session.title,
       phase: session.phase,
+      mode: session.mode,
       objective: session.objective,
+      plan: session.plan ?? null,
       targetBranch: session.targetBranch,
       integrationBranch: session.integrationBranch,
       authorCliHistory: session.authorCliHistory,
@@ -358,6 +382,81 @@ export class SwarmService {
     };
   }
 
+  /** The live state the person sees: a member whose turn is being delivered already counts as working. */
+  liveState(member: SwarmMember): SwarmMember['state'] {
+    return this.delivering.has(member.id) && member.state !== 'working' && member.state !== 'killed' ? 'working' : member.state;
+  }
+
+  /** Binds the person's main conversation as this Swarm's coordinator. */
+  bindCoordinatorSession(swarmIdValue: string, sessionId: string | null): void {
+    const session = this.requireSession(swarmIdValue);
+    this.store.runMutation(() => {
+      session.coordinatorSessionId = sessionId;
+      session.updatedAt = this.iso();
+    });
+    this.changed(session.id, 'swarm:coordinator');
+  }
+
+  /** Records that the coordinator conversation has seen the board up to `seq`. */
+  markCoordinatorSeen(swarmIdValue: string, seq: number): void {
+    const session = this.store.getSession(swarmIdValue);
+    if (!session || (session.coordinatorSeenSeq ?? 0) >= seq) return;
+    this.store.runMutation(() => { session.coordinatorSeenSeq = seq; });
+  }
+
+  /**
+   * `swarm(action="plan")`: the coordinator's lightweight plan. In `/teamwork` scoping it is the
+   * blueprint awaiting the person's approval; a new proposal replaces an unapproved one.
+   */
+  setPlan(caller: SwarmCaller, input: Record<string, unknown>): SwarmPlan {
+    const session = this.requireSession(caller.swarmId);
+    const summary = String(input.summary ?? '').trim().slice(0, 4_000);
+    const threads = (Array.isArray(input.threads) ? input.threads : []).slice(0, MAX_PLAN_ITEMS).flatMap((raw) => {
+      const item = raw && typeof raw === 'object' ? raw as Record<string, unknown> : {};
+      const title = String(item.title ?? '').trim().slice(0, 120);
+      const members = planList(item.members).map((name) => name.replace(/^@/, '').toLowerCase()).filter((name) => SWARM_NAME_PATTERN.test(name));
+      return title ? [{ title, members }] : [];
+    });
+    if (!summary && threads.length === 0) throw new OrchestrationError('invalid_argument', 'plan 需要 summary 或 threads。');
+    const previous = session.plan;
+    const plan: SwarmPlan = {
+      summary, threads,
+      inScope: planList(input.inScope), outOfScope: planList(input.outOfScope), acceptanceChecks: planList(input.acceptanceChecks),
+      proposedAt: this.iso(),
+      // Once approved, the coordinator may refine Threads during execution without a new approval.
+      approvedAt: previous?.approvedAt ?? null,
+      approvedBy: previous?.approvedBy ?? null,
+    };
+    this.store.runMutation(() => {
+      session.plan = plan;
+      session.updatedAt = plan.proposedAt;
+    });
+    if (session.phase === 'scoping') {
+      this.hostPost(session, `[blueprint] 协调者提交了团队蓝图（${threads.length} 个工作组），等待人在主对话中确认后启动团队。`);
+    }
+    this.changed(session.id, 'swarm:plan');
+    return plan;
+  }
+
+  /** The person's approval of a `/teamwork` blueprint: the Swarm leaves scoping and may add members. */
+  approvePlan(swarmIdValue: string, proposedAt: string): SwarmSession {
+    const session = this.requireSession(swarmIdValue);
+    const plan = session.plan;
+    if (!plan || plan.proposedAt !== proposedAt) {
+      throw new OrchestrationError('operation_rejected', '蓝图已被协调者更新，请查看最新版本后再确认。');
+    }
+    if (session.phase !== 'scoping') return session;
+    this.store.runMutation(() => {
+      plan.approvedAt = this.iso();
+      plan.approvedBy = 'person';
+      session.phase = 'executing';
+      session.updatedAt = plan.approvedAt;
+    });
+    this.hostPost(session, '@coordinator [blueprint approved] 人已确认团队蓝图，可以按工作组 swarm(action="add") 拉起成员开工。');
+    this.changed(session.id, 'swarm:plan-approved');
+    return session;
+  }
+
   // Members --------------------------------------------------------------------------------------
 
   private ensureChannels(session: SwarmSession, names: readonly string[], createdBy: string): string[] {
@@ -375,6 +474,9 @@ export class SwarmService {
   /** `swarm(action="add")`: a persistent named member that lives until `kill`, briefed on the board. */
   async addMember(caller: SwarmCaller, input: AddMemberInput): Promise<SwarmMember> {
     const session = this.requireSession(caller.swarmId);
+    if (session.phase === 'scoping') {
+      throw new OrchestrationError('operation_rejected', '/teamwork 仍在蓝图阶段：先用 swarm(action="plan") 提交蓝图，等人确认后再 add 成员。', { reason: 'blueprint_pending' });
+    }
     const name = String(input.name ?? '').trim().toLowerCase();
     if (!SWARM_NAME_PATTERN.test(name) || SWARM_RESERVED_NAMES.has(name)) {
       throw new OrchestrationError('invalid_argument', `成员名无效或被保留：${input.name}`);
@@ -505,6 +607,9 @@ export class SwarmService {
   private async stopRuntime(memberId: string): Promise<void> {
     const rt = this.runtime.get(memberId);
     if (!rt) return;
+    const timeline = this.timelines.get(memberId);
+    timeline?.endActiveTurn('interrupted', 'stopped');
+    timeline?.setMeta({ alive: false });
     this.runtime.delete(memberId);
     this.tokens.delete(rt.token);
     await rt.driver.close(true).catch(() => undefined);
@@ -654,6 +759,36 @@ export class SwarmService {
     }
   }
 
+  // Member timelines ------------------------------------------------------------------------------
+
+  /** A member's live process timeline (kept in memory; the board is the durable record). */
+  memberTimeline(memberId: string): WorkerTimelineSnapshot | null {
+    const member = this.store.getMember(memberId);
+    return member ? this.timelineFor(member).snapshot() : null;
+  }
+
+  private timelineFor(member: SwarmMember): WorkerTimeline {
+    let timeline = this.timelines.get(member.id);
+    if (!timeline) {
+      timeline = new WorkerTimeline({
+        workerHandle: swarmMemberTimelineHandle(member.id), cliId: member.cliId, model: member.model, readOnly: member.readOnly,
+        policy: member.readOnly ? 'read-only' : 'workspace-write',
+        redact: (text) => this.runtime.get(member.id)?.driver.redactText(text) ?? text,
+        now: () => this.now(),
+        onPatch: (change) => {
+          try {
+            this.deps.onMemberTimeline?.(change);
+          } catch (error) {
+            console.warn('[swarm] timeline listener failed:', error);
+          }
+        },
+      });
+      timeline.setMeta({ alive: this.runtime.has(member.id), providerSessionId: member.providerSessionId });
+      this.timelines.set(member.id, timeline);
+    }
+    return timeline;
+  }
+
   // Turn delivery --------------------------------------------------------------------------------
 
   /** Delivers pending wakes once the member is idle; posts that arrive mid-turn wait for its end. */
@@ -688,6 +823,8 @@ export class SwarmService {
       });
       rt.turnKey = turnKey;
       rt.needsPreamble = false;
+      const timeline = this.timelineFor(member);
+      timeline.beginTurn({ dispatchId: turnKey, prompt, origin: 'system' });
       await this.store.flushDurable();
       const delivery = await rt.driver.startTurn({ turnKey, prompt });
       if (delivery.status === 'accepted') {
@@ -696,6 +833,7 @@ export class SwarmService {
         return;
       }
       failed = true;
+      timeline.endActiveTurn('failed', delivery.reason);
       const lost = delivery.status === 'unknown_acceptance';
       this.store.runMutation(() => {
         if (rt.turnKey === turnKey) rt.turnKey = null;
@@ -709,6 +847,7 @@ export class SwarmService {
     } catch (error) {
       failed = true;
       const reason = error instanceof Error ? error.message : String(error);
+      this.timelines.get(memberId)?.endActiveTurn('failed', reason);
       this.store.runMutation(() => {
         if (member.state !== 'killed') member.state = 'stopped';
         member.lastError = reason;
@@ -739,6 +878,10 @@ export class SwarmService {
     let rt: MemberRuntime | null = null;
     const events: AgentSessionEvents = {
       onTurnStarted: () => {},
+      onTimeline: (turnKey, event) => {
+        const timeline = this.timelines.get(member.id);
+        if (rt && this.runtime.get(member.id) === rt && timeline?.activeTurn?.dispatchId === turnKey) timeline.apply(event);
+      },
       onTurnCompleted: (turnKey, result) => this.onTurnCompleted(member.id, turnKey, result),
       onRequest: (_turnKey, request) => this.onRequest(member.id, request),
       onExit: (reason) => { if (rt) this.onDriverExit(member.id, rt, reason); },
@@ -778,6 +921,7 @@ export class SwarmService {
         member.providerSessionId = sessionIdValue;
         if (member.state === 'stopped') member.state = 'waiting';
       });
+      this.timelineFor(member).setMeta({ alive: true, providerSessionId: sessionIdValue, model: driver.effectiveModel ?? member.model });
       return rt;
     } catch (error) {
       if (this.runtime.get(member.id) === rt) this.runtime.delete(member.id);
@@ -792,6 +936,10 @@ export class SwarmService {
     const member = this.store.getMember(memberId);
     if (!rt || !member || rt.turnKey !== turnKey) return;
     rt.turnKey = null;
+    this.timelines.get(memberId)?.completeTurn({
+      turnId: result.turnId, stopReason: result.stopReason, usage: result.usage, error: result.error,
+      status: result.stopReason === 'completed' ? 'completed' : result.stopReason === 'interrupted' ? 'interrupted' : 'failed',
+    });
     const session = this.store.getSession(member.swarmId);
     if (!session) return;
     const silent = member.postsThisTurn === 0;
@@ -823,6 +971,9 @@ export class SwarmService {
     this.runtime.delete(memberId);
     this.tokens.delete(rt.token);
     void rt.driver.close(true).catch(() => undefined);
+    const exitedTimeline = this.timelines.get(memberId);
+    exitedTimeline?.endActiveTurn('failed', reason);
+    exitedTimeline?.setMeta({ alive: false });
     const member = this.store.getMember(memberId);
     if (!member || member.state === 'killed') return;
     const session = this.store.getSession(member.swarmId);
@@ -844,7 +995,15 @@ export class SwarmService {
     if (!member) return request.kind === 'question' ? { answers: {} } : { decision: 'decline', reason: UNATTENDED_DECLINE };
     if (request.kind !== 'question') {
       const verdict = this.answerApprovalByPolicy(member, request);
-      if (verdict) return verdict;
+      if (verdict) {
+        const accepted = 'decision' in verdict && verdict.decision === 'accept';
+        const reason = !accepted && 'reason' in verdict && verdict.reason ? `（${tail(verdict.reason, 200)}）` : '';
+        this.timelines.get(member.id)?.apply({
+          type: 'notice', level: accepted ? 'info' : 'warning',
+          text: `宿主权限策略${accepted ? '已允许' : '已拒绝'}：${approvalToolName(request.method)}${reason}`,
+        });
+        return verdict;
+      }
     }
     if (this.deps.onMemberRequest) return this.deps.onMemberRequest(member, request);
     return request.kind === 'question' ? { answers: {} } : { decision: 'decline', reason: UNATTENDED_DECLINE };

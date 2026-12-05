@@ -20,6 +20,7 @@ import {
   parseFeedbackCommand,
   parseGoalCommand,
   parseOrchestrationCommand,
+  parseSwarmCommand,
   parseRenameCommand,
   resolveMenuActiveItemId,
   resolveSkillSourceKind,
@@ -320,6 +321,8 @@ export interface ComposerSlashControl {
   onOpenHistory: () => void;
   onRename: (title: string) => Promise<boolean>;
   onSetOrchestration: (mode: 'toggle' | 'on' | 'off') => void;
+  /** Starts a Swarm 2.0 team from this conversation; omitted hides `/swarm` and `/teamwork`. */
+  onSwarmCommand?: (mode: 'swarm' | 'teamwork', objective: string) => Promise<boolean>;
   onGoalCommand: (action: GoalCommandAction) => Promise<boolean>;
   onFeedbackCommand: (reason?: string) => void;
   onDismissFeedback: () => void;
@@ -562,6 +565,7 @@ export function SessionComposer(props: SessionComposerProps) {
         canRename: slash.canRename,
         canOrchestration: slash.canOrchestration,
         orchestrationOn: slash.orchestrationOn,
+        canSwarm: Boolean(slash.onSwarmCommand),
         skills: catalog.skills ?? [],
         ...(slash.canGoal === false ? { canGoal: false } : {}),
         ...(slash.canFeedback === false ? { canFeedback: false } : {}),
@@ -612,6 +616,7 @@ export function SessionComposer(props: SessionComposerProps) {
     canHistory: Boolean(slash?.canHistory),
     canRename: Boolean(slash?.canRename),
     canOrchestration: Boolean(slash?.canOrchestration),
+    canSwarm: Boolean(slash?.onSwarmCommand),
     canGoal: slash?.canGoal !== false,
     canFeedback: slash?.canFeedback !== false,
     canModel: slash?.canModel !== false,
@@ -728,6 +733,10 @@ export function SessionComposer(props: SessionComposerProps) {
       if (cmd.command === 'orchestration') {
         stripTrigger(true);
         slash?.onSetOrchestration('toggle');
+        return;
+      }
+      if (cmd.command === 'swarm' || cmd.command === 'teamwork') {
+        replaceTrigger(`/${cmd.command}`);
         return;
       }
       return;
@@ -916,6 +925,15 @@ export function SessionComposer(props: SessionComposerProps) {
       if (orchCmd && slash.canOrchestration) {
         clearDraft();
         slash.onSetOrchestration(orchCmd.mode);
+        return;
+      }
+      const swarmCmd = slash.onSwarmCommand ? parseSwarmCommand(text) : null;
+      if (swarmCmd) {
+        if (!swarmCmd.objective) {
+          toolbar?.onNotify?.(`请写上目标，例如 /${swarmCmd.mode} 重构登录模块并补齐测试`);
+          return;
+        }
+        if (await slash.onSwarmCommand!(swarmCmd.mode, swarmCmd.objective)) clearDraft();
         return;
       }
       const feedbackCmd = parseFeedbackCommand(text);

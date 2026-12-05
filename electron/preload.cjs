@@ -258,6 +258,28 @@ const api = {
       return () => ipcRenderer.removeListener('orchestration:worker-timeline-patch', listener);
     },
   },
+  swarm: {
+    list: () => ipcRenderer.invoke('swarm:list', {}),
+    snapshot: (opts) => ipcRenderer.invoke('swarm:snapshot', opts),
+    start: (opts) => ipcRenderer.invoke('swarm:start', opts),
+    unbind: (opts) => ipcRenderer.invoke('swarm:unbind', opts),
+    approvePlan: (opts) => ipcRenderer.invoke('swarm:approve-plan', opts),
+    post: (opts) => ipcRenderer.invoke('swarm:post', opts),
+    memberAction: (opts) => ipcRenderer.invoke('swarm:member-action', opts),
+    verify: (opts) => ipcRenderer.invoke('swarm:verify', opts),
+    confirmPublish: (opts) => ipcRenderer.invoke('swarm:confirm-publish', opts),
+    memberTimeline: (opts) => ipcRenderer.invoke('swarm:member-timeline', opts),
+    onChanged: (cb) => {
+      const listener = (_, event) => cb(event);
+      ipcRenderer.on('swarm:changed', listener);
+      return () => ipcRenderer.removeListener('swarm:changed', listener);
+    },
+    onMemberTimelinePatch: (cb) => {
+      const listener = (_, patch) => cb(patch);
+      ipcRenderer.on('swarm:member-timeline-patch', listener);
+      return () => ipcRenderer.removeListener('swarm:member-timeline-patch', listener);
+    },
+  },
   agentSessions: {
     runtime: (opts) => ipcRenderer.invoke('agent-sessions:runtime', opts),
     revealRuntimeConfig: () => ipcRenderer.invoke('agent-sessions:runtime-config', {}),

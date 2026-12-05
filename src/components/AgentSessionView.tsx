@@ -12,6 +12,8 @@ import { createSessionFileLinkChecker } from '../lib/session-file-link-checker';
 import { folderName } from '../lib/session-title';
 import { selectTurnAnswerItemIds } from '../lib/session-turn-model';
 import { orchestrationClient } from '../lib/orchestration-client';
+import { openSwarmPanel } from '../lib/swarm-client';
+import { getSwarmTransport } from '../lib/swarm-transport';
 import { stageWindowStore, type StageWindow } from '../lib/stage-window-store';
 import { terminalSessionStore } from '../lib/terminal-session-store';
 import {
@@ -44,6 +46,7 @@ import {
   useSessionDisclosures,
   useSessionReplyReveals,
 } from './agent-session/session-disclosure-store';
+import { SwarmSessionDock } from './swarm/SwarmSessionDock';
 import { TerminalProfileIcon } from './TerminalProfileIcon';
 import './agent-session-view.css';
 
@@ -529,6 +532,25 @@ export function AgentSessionView({ win, onNotify }: { win: StageWindow; onNotify
     );
   }, [sessionId, onNotify]);
 
+  const runSwarmCommand = useCallback(async (mode: 'swarm' | 'teamwork', objective: string) => {
+    if (!sessionId) return false;
+    setBusy('swarm');
+    try {
+      const res = await getSwarmTransport().start({ sessionId, mode, objective });
+      if (!res.ok) {
+        onNotify?.(res.error);
+        return false;
+      }
+      openSwarmPanel(res.swarmId);
+      onNotify?.(mode === 'teamwork' ? '已创建 /teamwork：先和协调者确认团队蓝图' : 'Swarm 已启动，右侧面板实时展示进展');
+      scroll.scrollToEnd();
+      return true;
+    } finally {
+      setBusy(null);
+    }
+  }, [sessionId, onNotify, scroll]);
+  const canSwarm = caps.orchestration && Boolean(window.vibeMeet?.swarm);
+
   const slashControl = useMemo<ComposerSlashControl | undefined>(() => {
     if (!direct || !sessionId || !info || info.status === 'closed') return undefined;
     return {
@@ -559,6 +581,7 @@ export function AgentSessionView({ win, onNotify }: { win: StageWindow; onNotify
       onOpenHistory: openHistory,
       onRename: rename,
       onSetOrchestration: setOrchestrationMode,
+      ...(canSwarm ? { onSwarmCommand: runSwarmCommand } : {}),
       onGoalCommand: runGoalCommand,
       onFeedbackCommand: runFeedbackCommand,
       onDismissFeedback: dismissFeedback,
@@ -567,7 +590,7 @@ export function AgentSessionView({ win, onNotify }: { win: StageWindow; onNotify
     direct, sessionId, info, caps, canHistory, title, timeline?.turns, freshSessionArmed, goalBusy,
     usageLimitsOpen, usageLimitsRefreshing, feedbackState, armFreshSession, disarmFreshSession,
     openUsageLimits, refreshUsageLimits, closeUsageLimits, openHistory, rename, setOrchestrationMode,
-    runGoalCommand, runFeedbackCommand, dismissFeedback,
+    canSwarm, runSwarmCommand, runGoalCommand, runFeedbackCommand, dismissFeedback,
   ]);
 
   const stage = approvals.length > 0
@@ -651,7 +674,7 @@ export function AgentSessionView({ win, onNotify }: { win: StageWindow; onNotify
           )}
         </header>
 
-        {direct && sessionId && info && caps.orchestration && info.status !== 'closed' && !historyOpen && (
+        {direct && sessionId && info && caps.orchestration && !info.swarmId && info.status !== 'closed' && !historyOpen && (
           <OrchestrationCrewPanel
             consumerId={sessionId}
             cwd={cwd ?? undefined}
@@ -706,6 +729,9 @@ export function AgentSessionView({ win, onNotify }: { win: StageWindow; onNotify
         )}
 
         <div className="asv-dock" ref={dockRef}>
+          {direct && sessionId && info?.swarmId && info.status !== 'closed' && (
+            <SwarmSessionDock sessionId={sessionId} swarmId={info.swarmId} {...(onNotify ? { onNotify } : {})} />
+          )}
           {direct && handoff && (
             <div className="asv-handoff" role="status">
               <SquareTerminal size={14} aria-hidden="true" />

@@ -136,6 +136,13 @@
 .wrp-tabs button:hover:not(:disabled) { color: var(--wrp-ink); background: var(--wrp-hover-soft); }
 .wrp-tabs button.is-active { color: var(--wrp-ink-strong); box-shadow: inset 0 -2px var(--wrp-tab-indicator); }
 .wrp-tabs button:disabled { opacity: 0.45; cursor: default; }
+.wrp-member-tab { display: flex; align-items: stretch; flex-shrink: 0; border-left: 1px solid var(--wrp-line-subtle); }
+.wrp-tabs .wrp-member-tab button { padding: 0 4px 0 8px; max-width: 150px; }
+.wrp-tabs .wrp-member-tab button span { overflow: hidden; text-overflow: ellipsis; }
+.wrp-tabs .wrp-member-tab .wrp-member-tab-close { padding: 0 6px 0 2px; opacity: 0.6; }
+.wrp-tabs .wrp-member-tab .wrp-member-tab-close:hover { opacity: 1; }
+.wrp-member-tab.is-active { box-shadow: inset 0 -2px var(--wrp-tab-indicator); }
+.wrp-member-tab.is-active button { color: var(--wrp-ink-strong); }
 .wrp-badge { min-width: 16px; padding: 0 5px; border-radius: 8px; background: var(--wrp-accent-soft); color: var(--wrp-accent-ink); font-size: 10px; line-height: 16px; text-align: center; font-variant-numeric: tabular-nums; }
 .wrp-badge.is-warn { background: var(--wrp-warn-bg); color: var(--wrp-warn-ink); }
 .wrp-header-btn, .wrp-icon-btn, .wrp-preview-header button {

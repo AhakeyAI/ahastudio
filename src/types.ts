@@ -160,6 +160,8 @@ export interface AgentSessionInfo {
   network: boolean;
   /** Acts as a Coordinator through Aha MCP. */
   orchestration: boolean;
+  /** Coordinates this Swarm 2.0 session through the Swarm MCP server. */
+  swarmId?: string | null;
   providerSessionId: string | null;
   status: 'starting' | 'idle' | 'running' | 'suspended' | 'closed' | 'failed';
   error: string | null;
@@ -464,6 +466,7 @@ export interface VibeMeetApi {
   };
   orchestration?: OrchestrationApi;
   agentSessions?: AgentSessionsApi;
+  swarm?: SwarmApi;
 
   browser?: BrowserApi;
 }
@@ -2391,6 +2394,163 @@ export interface PersistedWorkspaceState {
     panes?: Record<string, PersistedPaneMeta>;
   }>;
   activeWindowId: string | null;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Swarm 2.0 — mirrors electron/swarm/swarm-types.ts and electron/swarm/swarm-view.ts.
+
+export type SwarmMode = 'swarm' | 'teamwork';
+export type SwarmPhase = 'scoping' | 'executing' | 'landing' | 'completed';
+export type SwarmMemberState = 'working' | 'waiting' | 'stopped' | 'killed';
+
+export interface SwarmPlanThread {
+  title: string;
+  members: string[];
+}
+
+export interface SwarmPlan {
+  summary: string;
+  inScope: string[];
+  outOfScope: string[];
+  acceptanceChecks: string[];
+  threads: SwarmPlanThread[];
+  proposedAt: string;
+  approvedAt: string | null;
+  approvedBy: 'person' | null;
+}
+
+export interface SwarmLandingGate {
+  status: 'idle' | 'verifying' | 'blind_reviewing' | 'ready' | 'awaiting_confirmation' | 'published';
+  headCommit: string | null;
+  verificationId: string | null;
+  blindReviewRequired: boolean;
+  blindReviewMemberId: string | null;
+  blindReviewStatus: 'none' | 'running' | 'passed' | 'rejected' | 'skipped';
+  blindReviewCliId: string | null;
+  blindReviewSingleCli: boolean;
+  blindReviewFindings: OrchestrationReviewFinding[];
+  blindReviewSummary: string | null;
+  blindReviewNudges?: number;
+  skipBlindReviewReason: string | null;
+  publishSummary: string | null;
+  publishedCommit: string | null;
+  publishedAt: string | null;
+}
+
+export interface SwarmChannel {
+  name: string;
+  topic: string;
+  createdBy: string;
+  archived: boolean;
+  createdAt: string;
+}
+
+export interface SwarmSessionView {
+  id: string;
+  mode: SwarmMode;
+  phase: SwarmPhase;
+  title: string;
+  objective: string;
+  repoRootPath: string;
+  targetBranch: string;
+  integrationBranch: string | null;
+  integrationWorktreePath: string | null;
+  integrationBaseCommit: string | null;
+  channels: SwarmChannel[];
+  authorCliHistory: string[];
+  landingGate: SwarmLandingGate;
+  budget: { maxTurnsWarning: number; totalTurns: number; startedAt: string; warnedAt: string | null };
+  nextSeq: number;
+  lastSeq: number;
+  coordinatorSessionId?: string | null;
+  coordinatorSeenSeq?: number;
+  plan?: SwarmPlan | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SwarmMemberView {
+  id: string;
+  name: string;
+  roleKind: 'member' | 'blind-reviewer';
+  state: SwarmMemberState;
+  cliId: string;
+  model: string | null;
+  effort: string | null;
+  readOnly: boolean;
+  workspaceMode: 'worktree' | 'inherit';
+  cwd: string;
+  worktreePath: string | null;
+  branch: string | null;
+  channels: string[];
+  brief: string;
+  pendingConflicts: string[];
+  pendingWakes: number;
+  lastOutcomeUnknown: boolean;
+  lastError: string | null;
+  lastTurnText: string | null;
+  turnCount: number;
+  timelineHandle: string;
+  createdAt: string;
+  updatedAt: string;
+  killedAt: string | null;
+}
+
+export interface SwarmPost {
+  seq: number;
+  swarmId: string;
+  channel: string;
+  from: string;
+  text: string;
+  mentions: string[];
+  channelMentions: string[];
+  refs: number[];
+  isDone: boolean;
+  replyToSeq?: number;
+  blindScopeMemberId?: string;
+  createdAt: string;
+}
+
+export interface SwarmSummaryView {
+  id: string;
+  mode: SwarmMode;
+  phase: SwarmPhase;
+  title: string;
+  objective: string;
+  repoRootPath: string;
+  coordinatorSessionId: string | null;
+  gateStatus: SwarmLandingGate['status'];
+  memberCount: number;
+  activeCount: number;
+  lastSeq: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SwarmSnapshotView {
+  session: SwarmSessionView;
+  members: SwarmMemberView[];
+  posts: SwarmPost[];
+  since: number;
+  verifications: OrchestrationVerificationRecord[];
+  readOnly: boolean;
+}
+
+export type SwarmResult<T = Record<string, never>> = Promise<({ ok: true } & T) | { ok: false; error: string }>;
+
+export interface SwarmApi {
+  list: () => SwarmResult<{ swarms: SwarmSummaryView[] }>;
+  snapshot: (opts: { swarmId: string; since?: number }) => SwarmResult<{ snapshot: SwarmSnapshotView }>;
+  start: (opts: { sessionId: string; mode: SwarmMode; objective: string }) => SwarmResult<{ swarmId: string }>;
+  unbind: (opts: { sessionId: string }) => SwarmResult;
+  approvePlan: (opts: { swarmId: string; proposedAt: string }) => SwarmResult;
+  post: (opts: { swarmId: string; text: string; channel?: string; replyTo?: number }) => SwarmResult<{ seq: number; woke: string[] }>;
+  memberAction: (opts: { swarmId: string; name: string; action: 'sync' | 'land' | 'kill'; force?: boolean }) => SwarmResult<{ result: Record<string, unknown> }>;
+  verify: (opts: { swarmId: string; scope: 'member' | 'integration'; name?: string }) => SwarmResult<{ verificationId: string }>;
+  confirmPublish: (opts: { swarmId: string; headCommit: string }) => SwarmResult<{ landingGate: SwarmLandingGate }>;
+  memberTimeline: (opts: { swarmId: string; memberId: string }) => SwarmResult<{ timeline: WorkerTimelineSnapshot | null }>;
+  onChanged: (cb: (event: { swarmId: string; reason: string }) => void) => () => void;
+  onMemberTimelinePatch: (cb: (patch: WorkerTimelinePatch) => void) => () => void;
 }
 
 declare global {

@@ -616,6 +616,82 @@ app.whenReady().then(async () => {
     )
   );
   const orchestrationIpc = registerOrchestrationIpc(ipcCtx);
+
+  // Swarm 2.0 (docs/swarm-v2-architecture.md): its own state file, HTTP endpoint and MCP server,
+  // parallel to the v1 OrchestrationService above and never routed through it.
+  const { SwarmStore } = await import('./swarm/swarm-store.js');
+  const { SwarmService } = await import('./swarm/swarm-service.js');
+  const { SwarmHttpServer } = await import('./swarm/swarm-http.js');
+  const { createSwarmDriverLauncher } = await import('./swarm/swarm-drivers.js');
+  const { SWARM_TOOL_NAMES } = await import('./swarm/swarm-permissions.js');
+  const { SwarmCoordinatorBridge, buildSwarmCoordinatorInstructions } = await import('./swarm/swarm-coordinator.js');
+  const { registerSwarmIpc } = await import('./ipc/swarm.js');
+  // External node cannot read inside app.asar, so the stateless MCP server runs from userData.
+  const swarmMcpServerPath = (() => {
+    const source = join(__dirname, 'swarm', 'swarm-mcp-server.cjs');
+    try {
+      const target = join(app.getPath('userData'), 'swarm', 'swarm-mcp-server.cjs');
+      const text = readFileSync(source, 'utf8');
+      if (!existsSync(target) || readFileSync(target, 'utf8') !== text) {
+        mkdirSync(join(app.getPath('userData'), 'swarm'), { recursive: true });
+        writeFileSync(target, text, 'utf8');
+      }
+      return target;
+    } catch (error) {
+      console.warn('[swarm] failed to stage the Swarm MCP server:', error);
+      return source;
+    }
+  })();
+  const SWARM_CLIS = ['codex', 'claude', 'antigravity', 'grok'] as const;
+  let swarmCliCache: { at: number; clis: string[] } | null = null;
+  const swarmAvailableClis = (): string[] => {
+    if (swarmCliCache && Date.now() - swarmCliCache.at < 30_000) return swarmCliCache.clis;
+    const clis = SWARM_CLIS.filter((cli) => resolveAgentCommand(cli === 'codex' ? 'codex' : headlessWorkerCommand(cli)) !== null);
+    swarmCliCache = { at: Date.now(), clis };
+    return clis;
+  };
+  const swarmChangeListeners = new Set<(swarmId: string, reason: string) => void>();
+  const swarmTimelineListeners = new Set<(change: import('./orchestration/worker-timeline.js').WorkerTimelineChange) => void>();
+  let swarmBridge: InstanceType<typeof SwarmCoordinatorBridge> | null = null;
+  const swarmStore = new SwarmStore(() => join(app.getPath('userData'), 'swarm-state.json'));
+  let swarmHttp: InstanceType<typeof SwarmHttpServer>;
+  const swarmService = new SwarmService({
+    store: swarmStore,
+    launchDriver: createSwarmDriverLauncher({ mcpServerPath: swarmMcpServerPath, nodePath: resolveBinaryFromPath('node') ?? 'node' }),
+    endpointUrl: () => swarmHttp.url,
+    getVerificationConfig: (repoRootPath) =>
+      normalizeOrchestrationSettings(getSettings().orchestration).verification?.[verificationRepoKey(repoRootPath)] ?? null,
+    availableClis: swarmAvailableClis,
+    autoPublish: () => normalizeOrchestrationSettings(getSettings().orchestration).autoPublish === true,
+    onChanged: (swarmId, reason) => {
+      swarmBridge?.notify(swarmId);
+      for (const listener of swarmChangeListeners) listener(swarmId, reason);
+    },
+    onMemberTimeline: (change) => {
+      for (const listener of swarmTimelineListeners) listener(change);
+    },
+  });
+  swarmHttp = new SwarmHttpServer(swarmService);
+  try {
+    await swarmHttp.listen();
+    await swarmService.start();
+  } catch (error) {
+    console.warn('[swarm] failed to start the Swarm endpoint:', error);
+  }
+  const swarmCoordinatorMcp = (swarmId: string) => {
+    const node = resolveBinaryFromPath('node');
+    if (!node) throw new Error('Swarm MCP Server needs node on PATH');
+    const credentials = swarmService.coordinatorCredentials(swarmId);
+    return {
+      serverPath: swarmMcpServerPath, command: node, args: [swarmMcpServerPath],
+      env: { AHA_SWARM_URL: credentials.url, AHA_SWARM_TOKEN: credentials.token },
+      requiredTool: 'swarm', approvedTools: [...SWARM_TOOL_NAMES], secrets: [credentials.token],
+    };
+  };
+  const swarmIdleSweep = setInterval(() => {
+    void swarmService.stopIdleMembers(15 * 60_000).catch((error) => console.warn('[swarm] idle sweep failed:', error));
+  }, 60_000);
+  swarmIdleSweep.unref?.();
   const { AgentSessionManager } = await import('./orchestration/agent-session-manager.js');
   const { registerAgentSessionsIpc } = await import('./ipc/agent-sessions.js');
   const { driverCapabilities } = await import('./agent-drivers/driver-capabilities.js');
@@ -623,7 +699,11 @@ app.whenReady().then(async () => {
   const driverRegistry = new DriverRegistry([
     {
       id: 'codex', label: 'Codex', command: 'codex', capabilities: driverCapabilities('codex'),
-      launch: (sessionId, cwd, events, { orchestration, policy }) => {
+      launch: (sessionId, cwd, events, { orchestration, policy, swarmId }) => {
+        if (swarmId) {
+          const { serverPath, env, requiredTool, approvedTools, secrets } = swarmCoordinatorMcp(swarmId);
+          return launchCodexPilot({ cwd, events, mcp: { serverPath, env, requiredTool, approvedTools, secrets } });
+        }
         if (!orchestration) return launchCodexPilot({ cwd, events });
         const mcpServerPath = resolveActiveMcpServerPath();
         if (!agentHookServer || !mcpServerPath) throw new Error('Aha MCP Server is unavailable');
@@ -637,7 +717,11 @@ app.whenReady().then(async () => {
       },
     },
     ...nativeDriverEntries({
-      coordinatorMcp: (sessionId) => {
+      coordinatorMcp: (sessionId, options) => {
+        if (options?.swarmId) {
+          const { command, args, env, requiredTool, approvedTools, secrets } = swarmCoordinatorMcp(options.swarmId);
+          return { command, args, env, requiredTool, approvedTools, secrets };
+        }
         if (!agentHookServer) throw new Error('Aha MCP Server is unavailable');
         return ahaMcpServer(agentHookServer.envForSession(sessionId));
       },
@@ -654,12 +738,60 @@ app.whenReady().then(async () => {
     onCoordinatorEnded: (sessionId) => orchestrationService.endSessionCoordinator(sessionId),
     onUserTurn: (sessionId) => orchestrationService.recordUserPromptTurn(sessionId, 'session'),
     onCoordinatorIdle: (sessionId) => orchestrationService.sessionCoordinatorIdle(sessionId),
+    swarmInstructions: (_sessionId, swarmId) =>
+      buildSwarmCoordinatorInstructions(swarmService.requireSession(swarmId), swarmAvailableClis()),
+    onSwarmCoordinatorIdle: (sessionId) => swarmBridge?.sessionIdle(sessionId),
     storageFile: () => join(app.getPath('userData'), 'agent-sessions.json'),
   });
   orchestrationService.setSessionCoordinators({
     get: (id) => agentSessions.coordinatorState(id),
     wake: (id, prompt) => agentSessions.wake(id, prompt),
     requestApproval: (id, request, signal) => agentSessions.requestCoordinatorApproval(id, request, signal),
+  });
+  swarmBridge = new SwarmCoordinatorBridge({
+    service: swarmService,
+    isIdle: (sessionId) => agentSessions.swarmCoordinatorIdle(sessionId),
+    wake: (sessionId, prompt) => agentSessions.wakeSwarm(sessionId, prompt),
+  });
+  const swarmIpc = registerSwarmIpc(ipcCtx, {
+    service: swarmService,
+    start: async ({ sessionId, mode, objective }) => {
+      const info = agentSessions.list().find((entry) => entry.id === sessionId);
+      if (!info) throw new Error('会话不存在');
+      if (!info.capabilities.orchestration) throw new Error('当前会话驱动不支持作为 Swarm 协调者');
+      if (info.status === 'running' || info.status === 'starting') throw new Error('请等本轮结束后再启动 Swarm');
+      const firstLine = objective.split(/\r?\n/u).map((line) => line.trim()).find(Boolean) ?? objective;
+      const swarm = await swarmService.createSwarm({
+        title: firstLine.slice(0, 60), objective, repoPath: info.cwd, mode, coordinatorSessionId: sessionId,
+      });
+      // A conversation coordinates one Swarm at a time; its earlier Swarm keeps running unbound.
+      for (const other of swarmService.store.listSessions()) {
+        if (other.id !== swarm.id && other.coordinatorSessionId === sessionId) swarmService.bindCoordinatorSession(other.id, null);
+      }
+      const bound = await agentSessions.setSwarm(sessionId, swarm.id);
+      if (!bound.ok) {
+        swarmService.bindCoordinatorSession(swarm.id, null);
+        throw new Error(bound.error);
+      }
+      const delivery = await agentSessions.send(sessionId, { text: `/${mode} ${objective}` });
+      if (delivery.status === 'not_accepted') throw new Error(`Swarm 已创建，但协调者没有收到启动消息：${delivery.reason}`);
+      return { swarmId: swarm.id };
+    },
+    unbind: async (sessionId) => {
+      const bound = await agentSessions.setSwarm(sessionId, null);
+      if (!bound.ok) throw new Error(bound.error);
+      for (const other of swarmService.store.listSessions()) {
+        if (other.coordinatorSessionId === sessionId) swarmService.bindCoordinatorSession(other.id, null);
+      }
+    },
+    onMemberTimeline: (listener) => {
+      swarmTimelineListeners.add(listener);
+      return () => swarmTimelineListeners.delete(listener);
+    },
+    onChanged: (listener) => {
+      swarmChangeListeners.add(listener);
+      return () => swarmChangeListeners.delete(listener);
+    },
   });
   const { CodexCatalog } = await import('./orchestration/codex-catalog.js');
   const noSessionEvents = {
@@ -700,11 +832,17 @@ app.whenReady().then(async () => {
     const workers = orchestrationService.hasCodexWorkers()
       ? orchestrationService.stopCodexWorkers().then(() => orchestrationService.waitForPendingWrites())
       : null;
-    return Promise.all([sessions, workers, codexCatalog.dispose()]).then(() => undefined);
+    clearInterval(swarmIdleSweep);
+    swarmBridge?.dispose();
+    const swarm = swarmService.dispose().then(() => swarmHttp.close()).then(() => swarmStore.flushDurable()).catch((error) => {
+      console.warn('[swarm] shutdown did not complete:', error);
+    });
+    return Promise.all([sessions, workers, swarm, codexCatalog.dispose()]).then(() => undefined);
   };
   disposeOrchestration = () => {
     offPtyExit();
     agentSessionsIpc.dispose();
+    swarmIpc.dispose();
     orchestrationIpc.dispose();
     orchestrationService.dispose();
   };

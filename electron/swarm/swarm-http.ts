@@ -19,6 +19,13 @@ function postView(p: SwarmPost) {
   };
 }
 
+/** Posts the coordinator read itself never come back to it as a wake. */
+function markCoordinatorRead(service: SwarmService, caller: SwarmCaller, posts: readonly SwarmPost[], channel: unknown): void {
+  const last = posts.at(-1);
+  // A channel-filtered read may have skipped mentions elsewhere, so only a full read counts.
+  if (caller.role === 'coordinator' && last && (channel === undefined || channel === '*')) service.markCoordinatorSeen(caller.swarmId, last.seq);
+}
+
 /** Executes one Swarm MCP tool for an authenticated caller; permissions are checked here, never in prompts. */
 export async function dispatchSwarmTool(
   service: SwarmService, caller: SwarmCaller, tool: string, args: Record<string, unknown>, signal?: AbortSignal,
@@ -47,6 +54,7 @@ export async function dispatchSwarmTool(
       }
       if (action === 'sync') return service.landing.sync(caller.swarmId, str(args.name) ?? '');
       if (action === 'land') return service.landing.land(caller.swarmId, str(args.name) ?? '', str(args.message));
+      if (action === 'plan') return { plan: service.setPlan(caller, args) };
       if (S3_ACTIONS.has(action)) throw new OrchestrationError('operation_rejected', `swarm(action="${action}") 将在 Phase S3 开放。`);
       throw new OrchestrationError('invalid_argument', `未知的 swarm action：${action}`);
     }
@@ -68,6 +76,7 @@ export async function dispatchSwarmTool(
         ...(Array.isArray(args.seqs) ? { seqs: args.seqs.map(Number) } : {}),
         ...(Number.isFinite(Number(args.limit)) ? { limit: Number(args.limit) } : {}),
       });
+      markCoordinatorRead(service, caller, posts, args.channel);
       return { posts: posts.map(postView), lastSeq: service.requireSession(caller.swarmId).nextSeq - 1 };
     }
     case 'board_wait': {
@@ -77,6 +86,7 @@ export async function dispatchSwarmTool(
         mentionsOnly: args.mentions_only !== false,
         ...(Number.isFinite(Number(args.timeoutMs)) ? { timeoutMs: Number(args.timeoutMs) } : {}),
       }, signal);
+      markCoordinatorRead(service, caller, posts, args.channel);
       return { posts: posts.map(postView), timedOut: posts.length === 0, lastSeq: service.requireSession(caller.swarmId).nextSeq - 1 };
     }
     case 'verify': {
