@@ -68,6 +68,11 @@ export function resolveWakeTargets(input: {
       skipped.push({ target, reason: 'blind reviewers can only be reached by the host and coordinator' });
       return;
     }
+    if (member.lastOutcomeUnknown && !privileged) {
+      // I4: after a lost turn the coordinator checks the evidence before anyone resumes it.
+      skipped.push({ target, reason: `@${member.name}'s last turn has an unknown outcome; only the coordinator or the person can resume it` });
+      return;
+    }
     wake.add(member.name);
   };
   for (const mention of parsed.mentions) {
