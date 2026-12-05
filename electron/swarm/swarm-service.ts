@@ -829,7 +829,11 @@ export class SwarmService {
         : 'If the work cannot continue without it, post @coordinator on the board naming the exact command or access you need.',
     });
     if (decision.decision === 'allow') return { decision: 'accept' };
-    if (decision.decision === 'deny') return { decision: 'decline', reason: decision.guidance ?? decision.reason };
+    if (decision.decision === 'deny') {
+      // Unattended debugging needs a trail: one line per auto-denial, args already redacted.
+      console.warn(`[swarm] auto-denied ${facts.toolName} for @${member.name}: ${decision.reason}`);
+      return { decision: 'decline', reason: decision.guidance ?? decision.reason };
+    }
     return null;
   }
 }

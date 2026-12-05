@@ -84,10 +84,29 @@ const waitFor = async (predicate, label) => {
 
 let exitCode = 1;
 try {
-  await service.addMember(coordinator, {
-    name: 'backend', cli: backendCli,
-    brief: 'Fix `add` in calc.js so that `node check.js` prints ok. Then post `@verifier ready for review`. Fix whatever @verifier reports and post `@verifier fixed`. Do not commit.',
-  });
+  // The scripted coordinator stands in for the coordinator LLM: when a member goes silent mid-work
+  // (e.g. a permission denial killed its turn), re-engage it once per silent notice, like a real
+  // coordinator would after reading the board.
+  const nudged = new Set();
+  let nudgeCount = 0;
+  const nudger = setInterval(() => {
+    if (nudgeCount >= 6) return;
+    for (const p of store.listPosts(swarm.id)) {
+      if (nudged.has(p.seq) || p.from !== 'host' || !p.text.includes('[silent]')) continue;
+      const match = p.text.match(/\[silent\] @([a-z][a-z0-9-]*)/);
+      if (!match || ['backend', 'verifier'].includes(match[1]) === false) continue;
+      nudged.add(p.seq);
+      nudgeCount += 1;
+      service.postMessage(coordinator, {
+        text: `@${match[1]} You went silent mid-work (a denied permission can end your turn without warning). Finish the task now within the permission rules — single simple commands, nothing chained — and report on the board.`,
+      });
+    }
+  }, 1_000);
+  try {
+    await service.addMember(coordinator, {
+      name: 'backend', cli: backendCli,
+      brief: 'Fix `add` in calc.js so that `node check.js` prints ok. Then post `@verifier ready for review`. Fix whatever @verifier reports and post `@verifier fixed`. Do not commit.',
+    });
   await service.addMember(coordinator, {
     name: 'verifier', cli: verifierCli, readOnly: true, inheritFrom: 'backend',
     brief: 'You review @backend\'s worktree (your workspace). Until @backend says "ready" or "fixed", reply once with "standing by". When it does, run `node check.js` and read calc.js. If anything is wrong, post `@backend <what is wrong>`. If it is right, post `[done] @coordinator verified`.',
@@ -117,8 +136,11 @@ try {
   printBoard();
   console.log(`[acceptance] main:calc.js = ${git(repo, 'show', 'main:calc.js')}`);
   console.log(`[acceptance] node check.js on main: ${execFileSync(process.execPath, ['check.js'], { cwd: repo, encoding: 'utf8' }).trim()}`);
-  console.log('[acceptance] PASSED');
-  exitCode = 0;
+    console.log('[acceptance] PASSED');
+    exitCode = 0;
+  } finally {
+    clearInterval(nudger);
+  }
 } catch (error) {
   printBoard();
   console.error(`[acceptance] FAILED: ${error instanceof Error ? error.message : String(error)}`);

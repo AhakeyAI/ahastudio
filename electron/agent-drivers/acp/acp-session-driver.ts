@@ -134,16 +134,23 @@ function fileChanges(update: AcpToolUpdate): WorkerTimelineFileChange[] {
     });
 }
 
+/** Keys ACP tools use for the file or directory they act on, same set the hook dialects read. */
+const ACP_PATH_INPUT_KEYS = ['file_path', 'path', 'notebook_path', 'absolute_path', 'dir_path', 'directory', 'filePath'];
+
 /** The raw command, working directory and paths of a permission request, for the host permission policy. */
 function acpPolicyFacts(toolCall: Obj, command: string | undefined): { command?: string; cwd?: string; paths?: string[] } {
   const raw = object(toolCall.rawInput);
   const cwd = text(raw.cwd) ?? text(raw.Cwd) ?? text(raw.working_dir) ?? text(raw.workingDir);
-  const paths = array(toolCall.locations).map((location) => text(object(location).path))
-    .filter((path): path is string => Boolean(path));
+  // `locations` can still be empty at permission time (agents fill it in a later tool_call_update),
+  // while the file a write tool acts on already sits in its rawInput.
+  const paths = [
+    ...array(toolCall.locations).map((location) => text(object(location).path)),
+    ...ACP_PATH_INPUT_KEYS.map((key) => text(raw[key])),
+  ].filter((path): path is string => Boolean(path));
   return {
     ...(command ? { command } : {}),
     ...(cwd ? { cwd } : {}),
-    ...(paths.length ? { paths } : {}),
+    ...(paths.length ? { paths: [...new Set(paths)] } : {}),
   };
 }
 
