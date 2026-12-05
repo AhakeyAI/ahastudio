@@ -9,7 +9,7 @@ import {
   normalizeOrchestrationSettings,
   type OrchestrationSettings,
   type OrchestrationTaskKind,
-} from '../store.js';
+} from './orchestration-settings.js';
 
 import type { AgentSessionPolicy } from './agent-session-driver.js';
 import {

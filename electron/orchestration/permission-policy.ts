@@ -113,6 +113,8 @@ export interface PermissionPolicyContext {
   worktreePath: string | null;
   /** Commands the person configured for this repository's host verification. */
   verificationCommands: readonly string[];
+  /** Optional guidance line telling an unattended worker how to escalate a blocker (defaults to legacy `report_done`). */
+  blockedInstruction?: string;
   fs?: PermissionPolicyFs;
 }
 
@@ -478,14 +480,17 @@ function whitelistVerdict(
   return { allowed: false, reason: `"${facts.toolName}" is not a whitelisted read-only tool` };
 }
 
-export function autoDenyGuidance(reason: string): string {
+const DEFAULT_BLOCKED_INSTRUCTION =
+  'If the task cannot continue without this permission, finish with report_done(outcome="blocked") and name the exact command or access you need.';
+
+export function autoDenyGuidance(reason: string, blockedInstruction?: string): string {
   return [
     `AhaStation auto-denied this permission request (unattended mode: no person is watching approvals). Reason: ${reason}.`,
     'Do not repeat the same request. Instead:',
     '- Inspect with one read-only command inside your worktree (git status/diff/log/show, rg, grep, ls, cat): no pipes, chaining (&&, ;), redirection or subshells.',
     '- Avoid unquoted wildcards, paths outside your worktree (absolute, ~ or ..), and anything that waits for an interactive prompt.',
     '- Run repository checks exactly as the verification commands configured in AhaStation settings.',
-    '- If the task cannot continue without this permission, finish with report_done(outcome="blocked") and name the exact command or access you need.',
+    `- ${blockedInstruction?.trim() || DEFAULT_BLOCKED_INSTRUCTION}`,
   ].join('\n');
 }
 
@@ -500,7 +505,7 @@ export function evaluatePermissionRequest(
   const verdict = whitelistVerdict(facts, context);
   if (verdict.allowed) return { decision: 'allow', rule: verdict.rule, reason: verdict.reason };
   if (settings.unattended) {
-    return { decision: 'deny', rule: 'unattended', reason: verdict.reason, guidance: autoDenyGuidance(verdict.reason) };
+    return { decision: 'deny', rule: 'unattended', reason: verdict.reason, guidance: autoDenyGuidance(verdict.reason, context.blockedInstruction) };
   }
   return { decision: 'hold', reason: verdict.reason };
 }

@@ -1,13 +1,9 @@
 import type { AgentSessionPolicy } from './agent-session-driver.js';
 import type { EffectiveReviewPolicy } from './review-policy.js';
 import { ORCHESTRATION_PLAYBOOK_NAMES } from './orchestration-playbooks.js';
+import { SESSION_WAKE_HEADER } from './worker-timeline.js';
 
-/**
- * First line of every system turn AhaStation starts in an orchestrating Agent session. The session
- * view hides it (src/lib/worker-timeline-model.ts `splitSystemWake`) and labels the turn instead.
- */
-export const SESSION_WAKE_HEADER =
-  '[AhaStation system wake-up — not a message from the user. The user has not replied; do not treat this as their confirmation.]';
+export { SESSION_WAKE_HEADER };
 
 /** Sent once when an ACP session turns orchestration off after an orchestrated turn, since ACP keeps prior rules in message history. */
 export const ORCHESTRATION_ENDED_INSTRUCTIONS =

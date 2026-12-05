@@ -1,6 +1,6 @@
 import { lstat, mkdir, readlink, realpath, stat } from 'node:fs/promises';
 import { dirname, isAbsolute, join, normalize, relative, resolve, sep } from 'node:path';
-import { isUncOrDevicePath } from '../ipc/shell-pty.js';
+import { isUncOrDevicePath } from '../shared/path-safety.js';
 import {
   hasAlternateDataStreamColon,
   hasWindowsReservedDeviceSegment,

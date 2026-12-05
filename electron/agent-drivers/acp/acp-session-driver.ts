@@ -13,7 +13,7 @@ import type { CodexModelOption } from '../../orchestration/codex-catalog.js';
 import { ahaToolDecision, parseAhaMcpToolName } from '../../orchestration/headless-workers.js';
 import type { WorkerTimelineEvent, WorkerTimelineFileChange, WorkerTimelineItemStatus } from '../../orchestration/worker-timeline.js';
 import { AgentProcessHandle, type AgentChild } from '../agent-process.js';
-import { redactSecrets, redactTimelineEvent } from '../secret-redaction.js';
+import { RedactedOutputBuffer, redactAgentQuestions, redactSecrets, redactTimelineEvent } from '../secret-redaction.js';
 import { driverCapabilities } from '../driver-capabilities.js';
 import {
   JSON_RPC_2_ENVELOPE, JsonlRpc, JsonlRpcClosedError, JsonlRpcError, JsonlRpcWriteError, type JsonlRecord,
@@ -70,7 +70,13 @@ export interface AcpDriverOptions {
    * (the orchestration service gates the ones that change Workers or Git history); a Worker's only
    * for its dispatch contract.
    */
-  ahaMcp?: { role: 'coordinator' | 'worker'; serverName?: string; allowSubWorkers?: boolean };
+  ahaMcp?: {
+    role: 'coordinator' | 'worker';
+    serverName?: string;
+    allowSubWorkers?: boolean;
+    /** Explicit Aha MCP tools auto-approved for a worker; omitted falls back to the legacy dispatch contract. */
+    approvedTools?: readonly string[];
+  };
   /** Credentials the process was given, redacted from everything the driver reports. */
   secrets?: readonly string[];
 }
@@ -173,8 +179,7 @@ export class AcpSessionDriver implements AgentSessionDriver {
   private modeConfigId: string | null = null;
   private modeValues: string[] = [];
   private currentMode: string | null = null;
-  private output = '';
-  private offset = 0;
+  private readonly outputBuffer: RedactedOutputBuffer;
   private outputTurnKey: string | null = null;
   private disconnected = false;
   private stopping = false;
@@ -194,7 +199,8 @@ export class AcpSessionDriver implements AgentSessionDriver {
     this.mcpServers = options.mcpServers ?? [];
     this.ahaMcp = options.ahaMcp ?? null;
     this.secrets = options.secrets ?? [];
-    this.proc = new AgentProcessHandle(child);
+    this.outputBuffer = new RedactedOutputBuffer(this.secrets, OUTPUT_LIMIT);
+    this.proc = new AgentProcessHandle(child, this.secrets);
     this.rpc = new JsonlRpc(child.stdout, child.stdin, JSON_RPC_2_ENVELOPE, {
       onRecord: (record) => this.receive(record),
       onClose: () => {
@@ -285,14 +291,14 @@ export class AcpSessionDriver implements AgentSessionDriver {
       if (effort && effort !== this.currentEffort) await this.setEffort(effort);
       if (policy) await this.applyPolicy(policy);
     } catch (error) {
-      return { status: this.alive ? 'not_accepted' : 'unknown_acceptance', reason: this.describe(error) };
+      return { status: this.alive ? 'not_accepted' : 'unknown_acceptance', reason: this.redact(this.describe(error)) };
     }
     const instructions = withInstructions ? this.pendingInstructions : null;
     let blocks: Obj[];
     try {
       blocks = this.promptBlocks(instructions ? acpPromptWithInstructions(instructions, prompt) : prompt, attachments);
     } catch (error) {
-      return { status: 'not_accepted', reason: this.describe(error) };
+      return { status: 'not_accepted', reason: this.redact(this.describe(error)) };
     }
     let finish!: () => void;
     const idle = new Promise<void>((resolve) => { finish = resolve; });
@@ -305,8 +311,7 @@ export class AcpSessionDriver implements AgentSessionDriver {
     this.active = turn;
     if (this.outputTurnKey !== turnKey) {
       this.outputTurnKey = turnKey;
-      this.output = '';
-      this.offset = 0;
+      this.outputBuffer.reset();
     }
     const reply = this.rpc.request('session/prompt', { sessionId: this.acpSessionId, prompt: blocks }, { timeoutMs: null });
     const delivery = await new Promise<TurnDelivery>((resolve) => {
@@ -382,13 +387,7 @@ export class AcpSessionDriver implements AgentSessionDriver {
 
   read(turnKey: string, cursor = 0, limit = 8_000, screen = false): AgentOutputSlice | null {
     if (this.outputTurnKey !== turnKey) return null;
-    const start = screen ? this.offset : Math.min(Math.max(Math.floor(cursor), this.offset), this.offset + this.output.length);
-    const size = Math.max(1, Math.min(256_000, Math.floor(limit)));
-    const slice = this.output.slice(start - this.offset, screen ? undefined : start - this.offset + size);
-    return {
-      screen, text: this.redact(slice), cursor: start, nextCursor: start + slice.length, truncated: cursor < this.offset,
-      hasMore: start + slice.length < this.offset + this.output.length, alive: this.alive, exitCode: this.proc.exitCode,
-    };
+    return { screen, ...this.outputBuffer.slice(cursor, limit, screen), alive: this.alive, exitCode: this.proc.exitCode };
   }
 
   redactText(value: string): string {
@@ -415,7 +414,10 @@ export class AcpSessionDriver implements AgentSessionDriver {
       isAhaServer(rawServer) && rawTool ? `${rawServer}__${rawTool}` : undefined,
     ];
     const tool = names.map(parseAhaMcpToolName).find(Boolean);
-    return tool ? ahaToolDecision(this.ahaMcp.role, tool, this.policy, { allowSubWorkers: this.ahaMcp.allowSubWorkers }) : null;
+    return tool ? ahaToolDecision(this.ahaMcp.role, tool, this.policy, {
+      allowSubWorkers: this.ahaMcp.allowSubWorkers,
+      ...(this.ahaMcp.approvedTools !== undefined ? { approvedTools: this.ahaMcp.approvedTools } : {}),
+    }) : null;
   }
 
   close(interrupt = false): Promise<void> {
@@ -785,7 +787,7 @@ export class AcpSessionDriver implements AgentSessionDriver {
     let answers: Record<string, string[]> | null = null;
     try {
       const response = await this.events.onRequest(turn.turnKey, {
-        kind: 'question', method, toolInput: '', questions: claimed.questions, signal,
+        kind: 'question', method, toolInput: '', questions: redactAgentQuestions(claimed.questions, this.secrets), signal,
       });
       answers = 'answers' in response ? response.answers : null;
     } catch {
@@ -832,6 +834,7 @@ export class AcpSessionDriver implements AgentSessionDriver {
 
   private finishTurn(turn: AcpTurn): void {
     if (this.active === turn) this.active = null;
+    if (this.outputTurnKey === turn.turnKey) this.outputBuffer.settle();
     turn.onEvidence = null;
     turn.abort.abort();
     turn.finish();
@@ -859,12 +862,7 @@ export class AcpSessionDriver implements AgentSessionDriver {
   }
 
   private append(chunk: string): void {
-    this.output += chunk;
-    const overflow = this.output.length - OUTPUT_LIMIT;
-    if (overflow > 0) {
-      this.offset += overflow;
-      this.output = this.output.slice(overflow);
-    }
+    this.outputBuffer.append(chunk);
   }
 
   private describe(error: unknown): string {

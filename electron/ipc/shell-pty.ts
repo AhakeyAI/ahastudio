@@ -22,6 +22,9 @@ import { getDefaultWorkspaceStateStore } from '../persistence/workspace-state-st
 import { parseFileUriPathParts } from '../terminal-daemon/emulation/osc7-file-uri.js';
 import { TerminalRuntimeTracker } from '../terminal-runtime-tracker.js';
 import { inspectLinkedFile } from './linked-file-inspection.js';
+import { isUncOrDevicePath } from '../shared/path-safety.js';
+
+export { isUncOrDevicePath };
 
 const PTY_ID_RE = /^[a-zA-Z0-9._-]{1,128}$/;
 export const shellPtyCreateSchema = z.object({
@@ -110,11 +113,6 @@ export const shellPtyCheckPathsSchema = z.object({
 }).strict();
 
 const WINDOWS_DEVICE_RE = /^(CON|PRN|AUX|NUL|COM\d|LPT\d)(\.|$)/i;
-const UNC_OR_DEVICE_PREFIX_RE = /^(?:[\\/]{2}|[\\/]\?\?(?:[\\/]|$))/;
-
-export function isUncOrDevicePath(candidate: string): boolean {
-  return UNC_OR_DEVICE_PREFIX_RE.test(candidate.trim());
-}
 
 function isReservedDevicePath(candidate: string): boolean {
   if (process.platform !== 'win32') return false;

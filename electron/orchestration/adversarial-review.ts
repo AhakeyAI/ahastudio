@@ -3,6 +3,7 @@ import type {
   OrchestrationReviewSeverity,
   OrchestrationReviewVerdict,
   OrchestrationTaskContext,
+  OrchestrationVerificationRecord,
 } from './orchestration-types.js';
 import type {
   RunCommitRangeDiffInspection,
@@ -45,14 +46,73 @@ export interface AdversarialVerdictEvaluation {
   effectiveVerdict: OrchestrationReviewVerdict;
   overriddenByBlockingFindings: boolean;
   overriddenByWorkspaceIntegrity: boolean;
+  /** True when `downgradeP2OnlyReject` turned an explicit P2-only reject into a non-blocking pass. */
+  downgradedFromP2OnlyReject: boolean;
   blockingFindings: OrchestrationReviewFinding[];
   advisoryFindings: OrchestrationReviewFinding[];
   findings: OrchestrationReviewFinding[];
 }
 
+export interface ReviewHostVerificationEvidence {
+  status: 'passed' | 'failed' | 'error' | 'interrupted' | 'none';
+  verificationId?: string | null;
+  snapshotOid?: string | null;
+  configHash?: string | null;
+  commandSummaries?: readonly string[];
+  failureDetails?: string | null;
+}
+
+const HOST_VERIFICATION_FAILURE_TAIL_CHARS = 800;
+
+/** Extracts a concise, host-authoritative verification summary suitable for blind-review briefs. */
+export function summarizeVerificationForReview(
+  record: Pick<OrchestrationVerificationRecord, 'id' | 'status' | 'snapshotOid' | 'configHash' | 'results' | 'error'> | null | undefined,
+): ReviewHostVerificationEvidence {
+  if (!record || record.status === 'queued' || record.status === 'running') {
+    return { status: 'none' };
+  }
+  const commandSummaries = record.results.map((r) => {
+    const outcome = r.exitCode === 0 && !r.timedOut ? 'PASS' : r.required ? 'FAIL' : 'WARN';
+    return `${outcome} ${r.name}${r.required ? '' : ' (optional)'}: ${r.timedOut ? 'timed out' : `exit ${r.exitCode ?? 'n/a'}`} (${Math.round(r.durationMs / 100) / 10}s)`;
+  });
+  const failedLines: string[] = [];
+  if (record.error) failedLines.push(record.error);
+  for (const r of record.results) {
+    if (!r.required || (!r.timedOut && r.exitCode === 0)) continue;
+    failedLines.push(`${r.name}: ${r.timedOut ? 'timed out' : `exit ${r.exitCode ?? 'n/a'}`}`);
+    if (r.outputTail) failedLines.push(r.outputTail.slice(-HOST_VERIFICATION_FAILURE_TAIL_CHARS));
+  }
+  return {
+    status: record.status,
+    verificationId: record.id,
+    snapshotOid: record.snapshotOid,
+    configHash: record.configHash,
+    commandSummaries,
+    ...(failedLines.length > 0 ? { failureDetails: failedLines.join('\n') } : {}),
+  };
+}
+
+/** Formats host verification evidence for injection into a blind-reviewer's brief. */
+export function formatHostVerificationForReview(
+  evidence: ReviewHostVerificationEvidence | null | undefined,
+): string | null {
+  if (!evidence) return null;
+  const headerParts = [`Status: ${evidence.status}`];
+  if (evidence.verificationId) headerParts.push(`id=${evidence.verificationId}`);
+  if (evidence.snapshotOid) headerParts.push(`snapshot=${evidence.snapshotOid.slice(0, 12)}`);
+  if (evidence.configHash) headerParts.push(`config=${evidence.configHash.slice(0, 8)}`);
+  const lines = [
+    'Host Verification Report (authoritative app-side checks; rely on this over any verbal claims):',
+    headerParts.join(' · '),
+    ...(evidence.commandSummaries ?? []).map((line) => `- ${line}`),
+    ...(evidence.failureDetails?.trim() ? ['Failure Details:', evidence.failureDetails.trim()] : []),
+  ];
+  return lines.join('\n');
+}
+
 export function normalizeReviewFindings(raw: unknown): OrchestrationReviewFinding[] {
   if (!Array.isArray(raw)) return [];
-  const out: OrchestrationReviewFinding[] = [];
+  const all: OrchestrationReviewFinding[] = [];
   for (const item of raw) {
     if (!item || typeof item !== 'object') continue;
     const rec = item as Record<string, unknown>;
@@ -64,22 +124,29 @@ export function normalizeReviewFindings(raw: unknown): OrchestrationReviewFindin
     const evidence = typeof rec.evidence === 'string' ? rec.evidence.trim().slice(0, 1200) : '';
     const fix = typeof rec.fix === 'string' ? rec.fix.trim().slice(0, 800) : '';
     if (!title && !evidence) continue;
-    out.push({
+    all.push({
       severity,
       location: location || '(unspecified)',
       title: title || evidence.slice(0, 120),
       evidence: evidence || title,
       ...(fix ? { fix } : {}),
     });
-    if (out.length >= MAX_FINDINGS) break;
   }
-  return out;
+  if (all.length <= MAX_FINDINGS) return all;
+  // When truncating, keep blocking severities (P0 > P1) ahead of advisory P2 items so high-severity
+  // findings can never be crowded out by P2 noise.
+  const p0 = all.filter((f) => f.severity === 'P0');
+  const p1 = all.filter((f) => f.severity === 'P1');
+  const p2 = all.filter((f) => f.severity === 'P2');
+  return [...p0, ...p1, ...p2].slice(0, MAX_FINDINGS);
 }
 
 /**
  * Enforces the fail-closed adversarial verdict contract:
  * - Missing or invalid verdict defaults to `reject` (never auto-passes incomplete reports).
- * - Explicit `reject` is always respected and never downgraded to `pass`.
+ * - Explicit `reject` is preserved by default; when `downgradeP2OnlyReject` is true (Swarm 2.0 I5),
+ *   an explicit `reject` whose reported findings are non-empty and strictly P2 (with clean workspace
+ *   integrity) is downgraded to `pass` while preserving the advisory findings.
  * - Any P0 or P1 finding forces `reject` even if the reviewer wrote `pass`.
  * - Workspace mutation or unverifiable read-only integrity forces `reject`.
  * - Explicit `pass` with only P2 findings (or none) passes without blocking.
@@ -90,6 +157,8 @@ export function evaluateAdversarialVerdict(input: {
   summary?: string;
   mutatedWorkspace?: boolean;
   verificationFailed?: boolean;
+  /** Swarm 2.0 I5: downgrade an explicit `reject` to `pass` when all reported findings are non-blocking P2. */
+  downgradeP2OnlyReject?: boolean;
 }): AdversarialVerdictEvaluation {
   const findings = normalizeReviewFindings(input.findings ?? []);
   const blockingFindings = findings.filter((f) => f.severity === 'P0' || f.severity === 'P1');
@@ -101,6 +170,33 @@ export function evaluateAdversarialVerdict(input: {
   let effectiveVerdict: OrchestrationReviewVerdict = requestedVerdict;
   let overriddenByBlockingFindings = false;
   let overriddenByWorkspaceIntegrity = false;
+  let downgradedFromP2OnlyReject = false;
+
+  const rawFindings = Array.isArray(input.findings) ? input.findings : [];
+  const allRawExplicitP2 =
+    rawFindings.length > 0 &&
+    rawFindings.every((item) => {
+      if (!item || typeof item !== 'object') return false;
+      const rec = item as unknown as Record<string, unknown>;
+      const rawSev = typeof rec.severity === 'string' ? rec.severity.trim().toUpperCase() : '';
+      const hasContent =
+        (typeof rec.title === 'string' && rec.title.trim().length > 0) ||
+        (typeof rec.evidence === 'string' && rec.evidence.trim().length > 0);
+      return rawSev === 'P2' && hasContent;
+    });
+
+  if (
+    input.downgradeP2OnlyReject === true &&
+    input.verdict === 'reject' &&
+    allRawExplicitP2 &&
+    blockingFindings.length === 0 &&
+    advisoryFindings.length > 0 &&
+    !input.mutatedWorkspace &&
+    !input.verificationFailed
+  ) {
+    effectiveVerdict = 'pass';
+    downgradedFromP2OnlyReject = true;
+  }
 
   if (blockingFindings.length > 0 && effectiveVerdict === 'pass') {
     effectiveVerdict = 'reject';
@@ -116,6 +212,7 @@ export function evaluateAdversarialVerdict(input: {
     effectiveVerdict,
     overriddenByBlockingFindings,
     overriddenByWorkspaceIntegrity,
+    downgradedFromP2OnlyReject,
     blockingFindings,
     advisoryFindings,
     findings,
@@ -138,11 +235,18 @@ export function buildAdversarialReviewTask(input: {
   maxRounds?: number;
   mcpEnabled: boolean;
   cliCommand?: string;
+  /** Optional authoritative host verification report injected into the review brief. */
+  hostVerification?: ReviewHostVerificationEvidence | null;
+  /** Optional custom completion instruction (e.g. Swarm 2.0 `post_message` instead of legacy `report_done`). */
+  reportInstruction?: string;
 }): { taskSpec: string; taskContext: OrchestrationTaskContext } {
   const maxRounds = input.maxRounds ?? MAX_ADVERSARIAL_REVIEW_ROUNDS;
   const cleanRole = input.targetRole.replace(/^@+/, '') || input.targetDispatchId;
   const focus = normalizeReviewFocus(input.reviewFocus);
   const focusLine = focus ? `Focus Area: ${focus}` : 'Focus Area: Full-spectrum code review (correctness, validation, state transitions, edge cases, tests)';
+  const defaultReportLine = input.mcpEnabled
+    ? '- When finished, call `report_done` with structured `verdict` ("pass" | "reject"), `findings` ([{ severity: "P0"|"P1"|"P2", location, title, evidence, fix }]), and a concise `summary`. Any P0/P1 blocks merge; P2 is advisory only.'
+    : `- When finished, report with \`${input.cliCommand || 'aha'} orchestration worker-done --outcome completed --verdict pass|reject --summary "<verdict + findings>"\`.`;
 
   const taskSpecLines = [
     `Independent Read-Only Code Review (Round ${input.reviewRound}/${maxRounds}) of @${cleanRole} (${input.targetDispatchId}).`,
@@ -156,9 +260,7 @@ export function buildAdversarialReviewTask(input: {
     ...(focus ? [FOCUS_HINT_GUIDELINE] : []),
     '- Look carefully for hidden bugs, regressions, permission or validation gaps, edge-case failures, or missing cleanup, and verify directly by inspecting code or running checks.',
     '- Report ONLY real, verifiable defects with exact `file:line` location and concrete failure scenario/evidence. Do not block on cosmetic style nitpicks.',
-    input.mcpEnabled
-      ? '- When finished, call `report_done` with structured `verdict` ("pass" | "reject"), `findings` ([{ severity: "P0"|"P1"|"P2", location, title, evidence, fix }]), and a concise `summary`. Any P0/P1 blocks merge; P2 is advisory only.'
-      : `- When finished, report with \`${input.cliCommand || 'aha'} orchestration worker-done --outcome completed --verdict pass|reject --summary "<verdict + findings>"\`.`,
+    input.reportInstruction?.trim() || defaultReportLine,
   ];
 
   const changedPreview =
@@ -166,11 +268,13 @@ export function buildAdversarialReviewTask(input: {
       ? input.diff.changedFiles.slice(0, 25)
       : (input.targetTaskContext?.files ?? []);
 
+  const verificationBlock = formatHostVerificationForReview(input.hostVerification);
   const backgroundParts = [
     ...(input.diff.baseCommit
       ? [`Git Scope: compare ${input.diff.baseCommit.slice(0, 12)}..${(input.diff.snapshotOid ?? input.diff.headCommit ?? 'HEAD').slice(0, 12)} (${input.diff.changedFiles.length} file(s), ${input.diff.commitsAhead} commit(s), ${input.diff.uncommittedFiles.length} uncommitted).`]
       : []),
     ...(input.diff.diffStat ? [`Diff Stat:\n${input.diff.diffStat}`] : []),
+    ...(verificationBlock ? [verificationBlock] : []),
     ...(input.targetTaskContext?.background ? [`Original Coordinator Background:\n${input.targetTaskContext.background}`] : []),
   ];
 
@@ -218,12 +322,19 @@ export function buildRunAdversarialReviewTask(input: {
   maxRounds?: number;
   mcpEnabled: boolean;
   cliCommand?: string;
+  /** Optional authoritative host verification report injected into the blind-review brief. */
+  hostVerification?: ReviewHostVerificationEvidence | null;
+  /** Optional custom completion instruction (e.g. Swarm 2.0 `post_message` instead of legacy `report_done`). */
+  reportInstruction?: string;
 }): { taskSpec: string; taskContext: OrchestrationTaskContext } {
   const maxRounds = input.maxRounds ?? MAX_ADVERSARIAL_REVIEW_ROUNDS;
   const focus = normalizeReviewFocus(input.reviewFocus);
   const focusLine = focus
     ? `Focus Area: ${focus}`
     : 'Focus Area: Combined Run-level secondary code review (cross-worker contract/wiring mismatches, end-to-end regressions, permission/validation invariants, concurrency/cleanup, and test coverage)';
+  const defaultReportLine = input.mcpEnabled
+    ? '- When finished, call `report_done` with structured `verdict` ("pass" | "reject"), `findings` ([{ severity: "P0"|"P1"|"P2", location, title, evidence, fix }]), and a concise `summary`. Any P0/P1 blocks promotion/sign-off; P2 is advisory only.'
+    : `- When finished, report with \`${input.cliCommand || 'aha'} orchestration worker-done --outcome completed --verdict pass|reject --summary "<verdict + findings>"\`.`;
 
   const workerSections: string[] = [];
   const allConstraints = new Set<string>(['Strictly read-only review: do not modify repository files']);
@@ -259,12 +370,11 @@ export function buildRunAdversarialReviewTask(input: {
     ...(focus ? [FOCUS_HINT_GUIDELINE] : []),
     '- Focus on the COMBINED diff across all integrated changes: look for cross-worker integration bugs, broken contracts/types/wiring, duplicated or conflicting state transitions, permission or validation gaps, cleanup leaks, and missing end-to-end test coverage.',
     '- Report ONLY real, verifiable defects with exact `file:line` location and concrete failure scenario/evidence. Do not block on cosmetic style nitpicks.',
-    input.mcpEnabled
-      ? '- When finished, call `report_done` with structured `verdict` ("pass" | "reject"), `findings` ([{ severity: "P0"|"P1"|"P2", location, title, evidence, fix }]), and a concise `summary`. Any P0/P1 blocks promotion/sign-off; P2 is advisory only.'
-      : `- When finished, report with \`${input.cliCommand || 'aha'} orchestration worker-done --outcome completed --verdict pass|reject --summary "<verdict + findings>"\`.`,
+    input.reportInstruction?.trim() || defaultReportLine,
   ];
 
   const changedPreview = input.diff.changedFiles.slice(0, 30);
+  const verificationBlock = formatHostVerificationForReview(input.hostVerification);
   const backgroundParts = [
     ...(input.diff.baseCommit && input.diff.targetCommit
       ? [
@@ -280,6 +390,7 @@ export function buildRunAdversarialReviewTask(input: {
         ]
       : []),
     ...(input.diff.diffStat ? [`Combined Diff Stat:\n${input.diff.diffStat}`] : []),
+    ...(verificationBlock ? [verificationBlock] : []),
   ];
 
   return {
@@ -321,6 +432,9 @@ export function formatReviewVerdictForBoard(input: {
       : []),
     ...(evaluation.overriddenByBlockingFindings
       ? ['Verdict overridden to REJECT because blocking P0/P1 findings were reported.']
+      : []),
+    ...(evaluation.downgradedFromP2OnlyReject
+      ? ['Verdict downgraded to PASS because only non-blocking P2 advisory findings were reported.']
       : []),
     ...(input.summary.trim() ? [input.summary.trim()] : []),
   ];

@@ -1773,7 +1773,10 @@ export class OrchestrationWorkerLifecycleService {
           }
           // Anything that is neither a question nor an approval fails closed.
           if (request.kind !== 'approval') return { decision: 'decline' };
-          const answer = await this.host.approvals.holdCodexRequest(dispatch, request);
+          const answer = await this.host.approvals.holdCodexRequest(dispatch, {
+            ...request,
+            redact: (text) => session?.redactText(text) ?? text,
+          });
           return answer.allow ? { decision: 'accept' } : { decision: 'decline', ...(answer.reason ? { reason: answer.reason } : {}) };
         },
         onExit: (reason, exitCode) => {

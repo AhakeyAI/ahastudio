@@ -1,15 +1,42 @@
 import { randomUUID } from 'node:crypto';
 import type { AgentQuestion, AgentRuntimeResponse } from './agent-session-driver.js';
-import { ACTIVE_DISPATCH_STATUSES } from './orchestration-lifecycle-graph.js';
-import type { OrchestrationStore } from './orchestration-store.js';
 import {
   OrchestrationError,
   type OrchestrationDispatchRecord,
+  type OrchestrationDispatchStage,
   type WorkerNativeQuestionPayload,
 } from './orchestration-types.js';
-import { redactDispatchCapability } from './worker-dispatch-preamble.js';
+import { redactDispatchCapability } from '../agent-drivers/secret-redaction.js';
 
 const DECLINE: AgentRuntimeResponse = { decision: 'decline' };
+
+export interface WorkerNativeQuestionTarget {
+  id: string;
+  taskId: string;
+  runId: string;
+  assigneeHandle: string;
+  /** Active v1 dispatch status (`pending` | `dispatched`) or Swarm member state (`working`). */
+  status: OrchestrationDispatchRecord['status'] | 'working';
+  releasedAt?: string | null;
+}
+
+function isTargetActive(status: WorkerNativeQuestionTarget['status']): boolean {
+  return status === 'pending' || status === 'dispatched' || status === 'working';
+}
+
+export interface WorkerNativeQuestionStore {
+  getDispatchCapability?(dispatchId: string): string | undefined;
+  redactDispatchCredentials?(text: string): string;
+  updateDispatchObservation?(
+    dispatchId: string,
+    observation: 'observed',
+    options?: { reason?: string; refreshHeartbeat?: boolean },
+  ): unknown;
+  updateDispatchStage?(dispatchId: string, stage: OrchestrationDispatchStage): unknown;
+  resolveDispatchLineage?(dispatchId: string): { id: string } | undefined;
+  getDispatchContext?(dispatchId: string): Pick<OrchestrationDispatchRecord, 'id' | 'status' | 'stage' | 'releasedAt'> | undefined;
+  listQuestions?(filter?: { dispatchId?: string; status?: 'pending' }): readonly unknown[];
+}
 
 interface HeldNativeQuestionEntry {
   payload: WorkerNativeQuestionPayload;
@@ -20,7 +47,7 @@ interface HeldNativeQuestionEntry {
 }
 
 export interface WorkerNativeQuestionManagerDependencies {
-  store: OrchestrationStore;
+  store?: WorkerNativeQuestionStore;
   hasOpenApprovalForDispatch: (dispatchId: string) => boolean;
   onChanged?: (reason: string, runId: string) => void;
   onAnswered?: (payload: WorkerNativeQuestionPayload, answers: Record<string, string[]>) => void;
@@ -95,16 +122,19 @@ export class WorkerNativeQuestionManager {
   }
 
   /** Resolves with the person's answers, or a decline when skipped, expired, or cancelled. */
-  holdQuestion(dispatch: OrchestrationDispatchRecord, input: HoldNativeQuestionInput): Promise<AgentRuntimeResponse> {
-    if (input.signal.aborted || !ACTIVE_DISPATCH_STATUSES.has(dispatch.status) || dispatch.releasedAt ||
+  holdQuestion(dispatch: WorkerNativeQuestionTarget, input: HoldNativeQuestionInput): Promise<AgentRuntimeResponse> {
+    if (input.signal.aborted || !isTargetActive(dispatch.status) || dispatch.releasedAt ||
         input.questions.length === 0) {
       return Promise.resolve(DECLINE);
     }
     const requestId = `wq_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
-    const capability = this.deps.store.getDispatchCapability(dispatch.id);
+    const capability = this.deps.store?.getDispatchCapability?.(dispatch.id);
     const driverRedact = input.redact ?? ((text: string) => text);
+    const storeRedact = this.deps.store?.redactDispatchCredentials
+      ? (text: string) => this.deps.store!.redactDispatchCredentials!(text)
+      : (text: string) => text;
     const redact = (text: string): string =>
-      this.deps.store.redactDispatchCredentials(redactDispatchCapability(driverRedact(text), capability));
+      storeRedact(redactDispatchCapability(driverRedact(text), capability));
     const questions: AgentQuestion[] = input.questions.map((question) => ({
       id: question.id,
       header: redact(question.header),
@@ -147,12 +177,12 @@ export class WorkerNativeQuestionManager {
       this.historyByRequestId.set(requestId, clonePayload(payload));
     });
 
-    this.deps.store.updateDispatchObservation(dispatch.id, 'observed', {
+    this.deps.store?.updateDispatchObservation?.(dispatch.id, 'observed', {
       reason: `Waiting for the person to answer (${requestId})`,
       refreshHeartbeat: true,
     });
     if (!this.deps.hasOpenApprovalForDispatch(dispatch.id)) {
-      this.deps.store.updateDispatchStage(dispatch.id, 'waiting_input');
+      this.deps.store?.updateDispatchStage?.(dispatch.id, 'waiting_input');
     }
     this.deps.onChanged?.('worker-question:requested', dispatch.runId);
     return response;
@@ -251,7 +281,7 @@ export class WorkerNativeQuestionManager {
     const expected = expectedDispatchId?.trim() ? stripDispatchPrefix(expectedDispatchId.trim()) : undefined;
     const checkDispatch = (entry: HeldNativeQuestionEntry): HeldNativeQuestionEntry => {
       if (expected && entry.payload.dispatchId !== expected &&
-          this.deps.store.resolveDispatchLineage(expected)?.id !== entry.payload.dispatchId) {
+          this.deps.store?.resolveDispatchLineage?.(expected)?.id !== entry.payload.dispatchId) {
         throw new OrchestrationError(
           'invalid_argument',
           `Worker question ${entry.payload.requestId} belongs to dispatch ${entry.payload.dispatchId}, not ${expected}.`,
@@ -267,7 +297,7 @@ export class WorkerNativeQuestionManager {
         requestId: target, status: historical.status,
       });
     }
-    const latestId = this.deps.store.resolveDispatchLineage(target)?.id;
+    const latestId = this.deps.store?.resolveDispatchLineage?.(target)?.id;
     const matches = [...this.openByRequestId.values()].filter((entry) =>
       entry.payload.dispatchId === target ||
       (latestId !== undefined && entry.payload.dispatchId === latestId) ||
@@ -293,23 +323,23 @@ export class WorkerNativeQuestionManager {
   }
 
   private restoreDispatchStage(dispatchId: string, reason?: string): void {
-    const dispatch = this.deps.store.getDispatchContext(dispatchId);
-    if (!dispatch || !ACTIVE_DISPATCH_STATUSES.has(dispatch.status) || dispatch.releasedAt) return;
+    const dispatch = this.deps.store?.getDispatchContext?.(dispatchId);
+    if (!dispatch || !isTargetActive(dispatch.status) || dispatch.releasedAt) return;
     if (this.deps.hasOpenApprovalForDispatch(dispatchId)) {
-      this.deps.store.updateDispatchStage(dispatchId, 'waiting_permission');
+      this.deps.store?.updateDispatchStage?.(dispatchId, 'waiting_permission');
       return;
     }
     if (this.hasOpenQuestionForDispatch(dispatchId) ||
-        this.deps.store.listQuestions({ dispatchId, status: 'pending' }).length > 0) {
-      this.deps.store.updateDispatchStage(dispatchId, 'waiting_input');
+        (this.deps.store?.listQuestions?.({ dispatchId, status: 'pending' }).length ?? 0) > 0) {
+      this.deps.store?.updateDispatchStage?.(dispatchId, 'waiting_input');
       return;
     }
     if (dispatch.stage === 'waiting_input') {
-      this.deps.store.updateDispatchObservation(dispatchId, 'observed', {
+      this.deps.store?.updateDispatchObservation?.(dispatchId, 'observed', {
         ...(reason ? { reason } : {}),
         refreshHeartbeat: true,
       });
-      this.deps.store.updateDispatchStage(dispatchId, 'working');
+      this.deps.store?.updateDispatchStage?.(dispatchId, 'working');
     }
   }
 

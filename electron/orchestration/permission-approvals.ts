@@ -4,21 +4,77 @@ import {
   AGENT_DRIVER_IDS, driverCapabilities, type AgentDriverId, type HookApprovalDialect,
 } from '../agent-drivers/driver-capabilities.js';
 import { approvalToolName, headlessWorkerDriver } from './headless-workers.js';
-import { ACTIVE_DISPATCH_STATUSES } from './orchestration-lifecycle-graph.js';
-import type { OrchestrationStore } from './orchestration-store.js';
 import {
   OrchestrationError,
+  type OrchestrationBoardPostKind,
   type OrchestrationDispatchRecord,
+  type OrchestrationDispatchStage,
+  type OrchestrationMessagePriority,
   type OrchestrationMessageType,
+  type OrchestrationRunRecord,
+  type OrchestrationStartObservation,
   type WorkerApprovalPayload,
 } from './orchestration-types.js';
 import {
   permissionFactsFromHook, permissionFactsFromRuntime, summarizePermissionArgs,
   type PermissionPolicyDecision, type PermissionRequestFacts,
 } from './permission-policy.js';
-import { redactDispatchCapability } from './worker-dispatch-preamble.js';
+import { redactDispatchCapability } from '../agent-drivers/secret-redaction.js';
 
 export const DEFAULT_APPROVAL_HOLD_TIMEOUT_MS = 115_000;
+
+export interface PermissionApprovalTarget {
+  id: string;
+  taskId: string;
+  runId: string;
+  assigneeHandle: string;
+  cliId?: string | null;
+  /** Active v1 dispatch status (`pending` | `dispatched`) or Swarm member state (`working`). */
+  status: OrchestrationDispatchRecord['status'] | 'working';
+  releasedAt?: string | null;
+  creatorDispatchId?: string | null;
+}
+
+function isApprovalTargetActive(status: PermissionApprovalTarget['status']): boolean {
+  return status === 'pending' || status === 'dispatched' || status === 'working';
+}
+
+export interface PermissionApprovalStore<
+  TTarget extends PermissionApprovalTarget = OrchestrationDispatchRecord,
+> {
+  isReadOnly?(): boolean;
+  getActiveDispatchesForPane?(ptyId: string): TTarget[];
+  getDispatchCapability?(dispatchId: string): string | undefined;
+  appendObservationFact?(input: {
+    runId: string;
+    dispatchId: string | null;
+    workerId: string | null;
+    kind: 'permission_auto';
+    data: Record<string, string | number | boolean | null>;
+  }): unknown;
+  insertMessage?(input: {
+    runId?: string | null;
+    from: string;
+    to: string;
+    type?: OrchestrationMessageType;
+    priority?: OrchestrationMessagePriority;
+    subject: string;
+    body?: string;
+    payload?: string | null;
+    fromRole?: string;
+    mentions?: readonly string[];
+    kind?: OrchestrationBoardPostKind;
+  }): unknown;
+  updateDispatchObservation?(
+    dispatchId: string,
+    observation: OrchestrationStartObservation,
+    options?: { reason?: string; refreshHeartbeat?: boolean },
+  ): unknown;
+  updateDispatchStage?(dispatchId: string, stage: OrchestrationDispatchStage): unknown;
+  getDispatchContext?(dispatchId: string): OrchestrationDispatchRecord | undefined;
+  resolveDispatchLineage?(dispatchId: string): OrchestrationDispatchRecord | undefined;
+  getRun?(runId: string): Pick<OrchestrationRunRecord, 'coordinatorPaneId'> | undefined;
+}
 
 interface HeldApprovalEntry {
   payload: WorkerApprovalPayload;
@@ -38,16 +94,26 @@ export interface PermissionHookInterceptInput {
   signal: AbortSignal;
 }
 
-export interface PermissionApprovalManagerDependencies {
-  store: OrchestrationStore;
-  agentStatusStore: AgentStatusStore;
-  notifyMailbox: (mailboxHandle: string, type: OrchestrationMessageType) => void;
+export interface PermissionApprovalManagerDependencies<
+  TTarget extends PermissionApprovalTarget = OrchestrationDispatchRecord,
+> {
+  store?: PermissionApprovalStore<TTarget>;
+  agentStatusStore?: AgentStatusStore;
+  notifyMailbox?: (mailboxHandle: string, type: OrchestrationMessageType) => void;
   onChanged?: (reason: string, runId: string) => void;
   /** Receives a copy of the approval each time it is created or resolved. */
   onApprovalChanged?: (approval: WorkerApprovalPayload) => void;
-  resolveRoleName?: (dispatch: OrchestrationDispatchRecord) => string | null;
+  /** Optional alert hook when unattended auto-denials reach `autoDenyAlertThreshold` (replaces v1 mailbox alert). */
+  onAutoDenyAlert?: (input: {
+    target: TTarget;
+    streak: number;
+    args: string;
+    reason: string;
+    approval: WorkerApprovalPayload;
+  }) => void;
+  resolveRoleName?: (dispatch: TTarget) => string | null;
   /** The person-configured whitelist / unattended policy; omitted holds every request for a person. */
-  evaluatePolicy?: (dispatch: OrchestrationDispatchRecord, facts: PermissionRequestFacts) => PermissionPolicyDecision;
+  evaluatePolicy?: (dispatch: TTarget, facts: PermissionRequestFacts) => PermissionPolicyDecision;
   /** Consecutive auto-denials of one Worker that wake its Coordinator; 0 or omitted never does. */
   autoDenyAlertThreshold?: () => number;
   cliCommand?: string;
@@ -145,7 +211,9 @@ export function buildProviderDecisionStdout(
   }
 }
 
-export class PermissionApprovalManager {
+export class PermissionApprovalManager<
+  TTarget extends PermissionApprovalTarget = OrchestrationDispatchRecord,
+> {
   private readonly openByApprovalId = new Map<string, HeldApprovalEntry>();
   private readonly historyByApprovalId = new Map<string, WorkerApprovalPayload>();
   private readonly autoDenyStreaks = new Map<string, number>();
@@ -153,10 +221,14 @@ export class PermissionApprovalManager {
   private readonly cliCommand: string;
   private readonly clock: () => number;
 
-  constructor(private readonly deps: PermissionApprovalManagerDependencies) {
+  constructor(private readonly deps: PermissionApprovalManagerDependencies<TTarget> = {}) {
     this.holdTimeoutMs = Math.max(500, Math.floor(deps.holdTimeoutMs ?? DEFAULT_APPROVAL_HOLD_TIMEOUT_MS));
     this.cliCommand = deps.cliCommand ?? 'aha';
     this.clock = deps.now ?? (() => Date.now());
+  }
+
+  private isReadOnly(): boolean {
+    return this.deps.store?.isReadOnly?.() === true;
   }
 
   hasOpenApprovalForDispatch(dispatchId: string): boolean {
@@ -190,12 +262,12 @@ export class PermissionApprovalManager {
     input: PermissionHookInterceptInput
   ): Promise<{ held: false } | { held: true; hookStdout?: string }> {
     if (input.signal.aborted ||
-        this.deps.store.isReadOnly() ||
+        this.isReadOnly() ||
         !shouldHoldPermissionEvent(input.eventName, input.rawPayload, input.toolName)) {
       return { held: false };
     }
 
-    const activeDispatches = this.deps.store.getActiveDispatchesForPane(input.ptyId);
+    const activeDispatches = this.deps.store?.getActiveDispatchesForPane?.(input.ptyId) ?? [];
     const dispatch = activeDispatches[activeDispatches.length - 1];
     if (!dispatch) {
       return { held: false };
@@ -204,7 +276,7 @@ export class PermissionApprovalManager {
     const provider =
       input.providerHint ||
       dispatch.cliId ||
-      this.deps.agentStatusStore.get(input.ptyId)?.agentId ||
+      this.deps.agentStatusStore?.get(input.ptyId)?.agentId ||
       'claude';
     const toolName = input.toolName || 'tool';
     const auto = this.answerByPolicy(
@@ -226,20 +298,23 @@ export class PermissionApprovalManager {
   }
 
   async holdCodexRequest(
-    dispatch: OrchestrationDispatchRecord,
+    dispatch: TTarget,
     input: {
       method: string; toolInput: string; message?: string; signal: AbortSignal;
       command?: string; cwd?: string; paths?: readonly string[];
+      /** The driver's own secret redaction (Aha MCP credentials), applied before dispatch credentials. */
+      redact?: (text: string) => string;
     },
   ): Promise<{ allow: boolean; reason?: string }> {
     // A hold created in read-only mode can never be resolved, so deny instead of hanging the tool call.
-    if (input.signal.aborted || !ACTIVE_DISPATCH_STATUSES.has(dispatch.status) || this.deps.store.isReadOnly()) {
+    if (input.signal.aborted || !isApprovalTargetActive(dispatch.status) || dispatch.releasedAt || this.isReadOnly()) {
       return { allow: false };
     }
     const provider = headlessWorkerDriver(dispatch.assigneeHandle) ?? dispatch.cliId ?? 'codex';
     const toolName = approvalToolName(input.method);
     const auto = this.answerByPolicy(dispatch, permissionFactsFromRuntime(toolName, input), {
       ptyId: dispatch.assigneeHandle, eventName: input.method, toolName, toolInput: input.toolInput, message: input.message,
+      redact: input.redact,
     }, provider);
     if (auto) return auto;
     const decision = await this.holdRequest(dispatch, {
@@ -249,6 +324,7 @@ export class PermissionApprovalManager {
       toolInput: input.toolInput,
       message: input.message,
       signal: input.signal,
+      redact: input.redact,
     }, provider);
     return { allow: decision.allow };
   }
@@ -264,13 +340,13 @@ export class PermissionApprovalManager {
    * Returns null when the request must wait for a person as before.
    */
   private answerByPolicy(
-    dispatch: OrchestrationDispatchRecord,
+    dispatch: TTarget,
     facts: PermissionRequestFacts,
-    input: { ptyId: string; eventName: string; toolName: string; toolInput?: string; message?: string },
+    input: { ptyId: string; eventName: string; toolName: string; toolInput?: string; message?: string; redact?: (text: string) => string },
     provider: string,
   ): { allow: boolean; reason?: string } | null {
     // Auto-answers write facts and mailbox messages, which a read-only snapshot must not (red line 11).
-    if (!this.deps.evaluatePolicy || this.deps.store.isReadOnly()) return null;
+    if (!this.deps.evaluatePolicy || this.isReadOnly()) return null;
     let decision: PermissionPolicyDecision;
     try {
       decision = this.deps.evaluatePolicy(dispatch, facts);
@@ -281,8 +357,9 @@ export class PermissionApprovalManager {
     if (decision.decision === 'hold') return null;
 
     const allow = decision.decision === 'allow';
-    const capability = this.deps.store.getDispatchCapability(dispatch.id);
-    const redact = (text: string) => redactDispatchCapability(text, capability);
+    const capability = this.deps.store?.getDispatchCapability?.(dispatch.id);
+    const driverRedact = input.redact ?? ((text: string) => text);
+    const redact = (text: string) => redactDispatchCapability(driverRedact(text), capability);
     const args = redact(summarizePermissionArgs(facts, input.toolInput));
     const reason = redact(decision.reason);
     const handle = dispatch.assigneeHandle;
@@ -310,7 +387,7 @@ export class PermissionApprovalManager {
       reason,
     };
     this.historyByApprovalId.set(approvalId, payload);
-    this.deps.store.appendObservationFact({
+    this.deps.store?.appendObservationFact?.({
       runId: dispatch.runId, dispatchId: dispatch.id, workerId: handle, kind: 'permission_auto',
       data: {
         approvalId, decision: allow ? 'allowed' : 'denied', rule: decision.rule, toolName: input.toolName,
@@ -322,28 +399,41 @@ export class PermissionApprovalManager {
     let guidance: string | undefined;
     if (decision.decision === 'deny') {
       guidance = redact(decision.guidance);
-      const workerMailbox = `dispatch:${dispatch.id}`;
-      this.deps.store.insertMessage({
-        runId: dispatch.runId,
-        from: 'system',
-        to: workerMailbox,
-        type: 'status',
-        priority: 'high',
-        subject: `Permission auto-denied: ${input.toolName} (${approvalId})`,
-        body: [...(args ? [`Request: ${args}`] : []), guidance].join('\n'),
-        payload: JSON.stringify({ permissionAutoDecision: true, advisory: true, approvalId, decision: 'denied', rule: decision.rule }),
-        fromRole: 'system',
-      });
-      this.deps.notifyMailbox(workerMailbox, 'status');
+      if (this.deps.store?.insertMessage) {
+        const workerMailbox = `dispatch:${dispatch.id}`;
+        this.deps.store.insertMessage({
+          runId: dispatch.runId,
+          from: 'system',
+          to: workerMailbox,
+          type: 'status',
+          priority: 'high',
+          subject: `Permission auto-denied: ${input.toolName} (${approvalId})`,
+          body: [...(args ? [`Request: ${args}`] : []), guidance].join('\n'),
+          payload: JSON.stringify({ permissionAutoDecision: true, advisory: true, approvalId, decision: 'denied', rule: decision.rule }),
+          fromRole: 'system',
+        });
+        this.deps.notifyMailbox?.(workerMailbox, 'status');
+      }
       const threshold = this.deps.autoDenyAlertThreshold?.() ?? 0;
-      if (threshold > 0 && streak === threshold) this.alertRepeatedDenials(dispatch, streak, args, reason);
+      if (threshold > 0 && streak === threshold) {
+        if (this.deps.onAutoDenyAlert) {
+          try {
+            this.deps.onAutoDenyAlert({ target: dispatch, streak, args, reason, approval: { ...payload } });
+          } catch (error) {
+            console.warn('[orchestration] auto-deny alert listener failed:', error);
+          }
+        } else {
+          this.alertRepeatedDenials(dispatch, streak, args, reason);
+        }
+      }
     }
     this.deps.onChanged?.(allow ? 'approval:auto-approved' : 'approval:auto-denied', dispatch.runId);
     return { allow, ...(guidance ? { reason: guidance } : {}) };
   }
 
   /** Wakes the Coordinator once when a Worker keeps hitting denied permissions. */
-  private alertRepeatedDenials(dispatch: OrchestrationDispatchRecord, streak: number, args: string, reason: string): void {
+  private alertRepeatedDenials(dispatch: TTarget, streak: number, args: string, reason: string): void {
+    if (!this.deps.store?.insertMessage) return;
     const parentMailbox = this.resolveParentMailbox(dispatch);
     const roleName = this.deps.resolveRoleName?.(dispatch)?.trim().replace(/^@+/, '') || null;
     const label = roleName ? `@${roleName}` : dispatch.assigneeHandle;
@@ -365,24 +455,22 @@ export class PermissionApprovalManager {
       fromRole: 'system',
       mentions: ['coordinator'],
     });
-    this.deps.notifyMailbox(parentMailbox, 'status');
+    this.deps.notifyMailbox?.(parentMailbox, 'status');
   }
 
   private holdRequest(
-    dispatch: OrchestrationDispatchRecord,
-    input: Omit<PermissionHookInterceptInput, 'rawPayload'>,
+    dispatch: TTarget,
+    input: Omit<PermissionHookInterceptInput, 'rawPayload'> & { redact?: (text: string) => string },
     provider: string,
   ): Promise<{ allow: boolean; reason?: string; updatedInput?: Record<string, unknown> }> {
     const approvalId = `perm_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
     const nowIso = new Date(this.clock()).toISOString();
     const toolName = input.toolName || 'tool';
-    const capability = this.deps.store.getDispatchCapability(dispatch.id);
-    const safeToolInput = input.toolInput
-      ? redactDispatchCapability(input.toolInput, capability)
-      : undefined;
-    const safeMessage = input.message
-      ? redactDispatchCapability(input.message, capability)
-      : undefined;
+    const capability = this.deps.store?.getDispatchCapability?.(dispatch.id);
+    const driverRedact = input.redact ?? ((text: string) => text);
+    const redact = (text: string) => redactDispatchCapability(driverRedact(text), capability);
+    const safeToolInput = input.toolInput ? redact(input.toolInput) : undefined;
+    const safeMessage = input.message ? redact(input.message) : undefined;
 
     const payload: WorkerApprovalPayload = {
       approvalId,
@@ -403,51 +491,54 @@ export class PermissionApprovalManager {
       reason: null,
     };
 
-    this.deps.store.updateDispatchObservation(dispatch.id, 'permission', {
+    this.deps.store?.updateDispatchObservation?.(dispatch.id, 'permission', {
       reason: `Waiting for coordinator approval (${approvalId}) on ${toolName}`,
       refreshHeartbeat: true,
     });
-    this.deps.store.updateDispatchStage(dispatch.id, 'waiting_permission');
+    this.deps.store?.updateDispatchStage?.(dispatch.id, 'waiting_permission');
 
-    const parentMailbox = this.resolveParentMailbox(dispatch);
-    const roleName =
-      this.deps.resolveRoleName?.(dispatch)?.trim().replace(/^@+/, '') || null;
-    const workerLabel = roleName
-      ? `@${roleName} (${dispatch.assigneeHandle}, dispatch ${dispatch.id})`
-      : `${dispatch.assigneeHandle} (dispatch ${dispatch.id})`;
-    const bodyLines = [
-      `Worker ${workerLabel} is requesting permission to run tool "${toolName}".`,
-      ...(safeToolInput ? [`Input: ${safeToolInput}`] : []),
-      ...(safeMessage ? [`Details: ${safeMessage}`] : []),
-      '',
-      ...(roleName
-        ? [
-            `MCP: manage_worker(role="${roleName}", action="approve") or manage_worker(role="${roleName}", action="deny", reason="...")`,
-          ]
-        : []),
-      `Approve: ${this.cliCommand} orchestration approve --id ${approvalId}`,
-      `Deny:    ${this.cliCommand} orchestration deny --id ${approvalId} --reason "<reason>"`,
-    ];
+    let parentMailbox: string | null = null;
+    if (this.deps.store?.insertMessage) {
+      parentMailbox = this.resolveParentMailbox(dispatch);
+      const roleName =
+        this.deps.resolveRoleName?.(dispatch)?.trim().replace(/^@+/, '') || null;
+      const workerLabel = roleName
+        ? `@${roleName} (${dispatch.assigneeHandle}, dispatch ${dispatch.id})`
+        : `${dispatch.assigneeHandle} (dispatch ${dispatch.id})`;
+      const bodyLines = [
+        `Worker ${workerLabel} is requesting permission to run tool "${toolName}".`,
+        ...(safeToolInput ? [`Input: ${safeToolInput}`] : []),
+        ...(safeMessage ? [`Details: ${safeMessage}`] : []),
+        '',
+        ...(roleName
+          ? [
+              `MCP: manage_worker(role="${roleName}", action="approve") or manage_worker(role="${roleName}", action="deny", reason="...")`,
+            ]
+          : []),
+        `Approve: ${this.cliCommand} orchestration approve --id ${approvalId}`,
+        `Deny:    ${this.cliCommand} orchestration deny --id ${approvalId} --reason "<reason>"`,
+      ];
 
-    this.deps.store.insertMessage({
-      runId: dispatch.runId,
-      from: `dispatch:${dispatch.id}`,
-      to: parentMailbox,
-      type: 'escalation',
-      priority: 'urgent',
-      subject: roleName
-        ? `Permission approval needed from @${roleName}: ${toolName} (${approvalId})`
-        : `Permission approval needed: ${toolName} (${approvalId})`,
-      body: bodyLines.join('\n'),
-      payload: JSON.stringify({
-        permissionApproval: true,
-        advisory: true,
-        ...payload,
-      }),
-      fromRole: roleName ?? undefined,
-      mentions: ['coordinator'],
-      kind: 'approval',
-    });
+      this.deps.store.insertMessage({
+        runId: dispatch.runId,
+        from: `dispatch:${dispatch.id}`,
+        to: parentMailbox,
+        type: 'escalation',
+        priority: 'urgent',
+        subject: roleName
+          ? `Permission approval needed from @${roleName}: ${toolName} (${approvalId})`
+          : `Permission approval needed: ${toolName} (${approvalId})`,
+        body: bodyLines.join('\n'),
+        payload: JSON.stringify({
+          permissionApproval: true,
+          advisory: true,
+          ...payload,
+        }),
+        fromRole: roleName ?? undefined,
+        mentions: ['coordinator'],
+        kind: 'approval',
+      });
+    }
 
     const decision = new Promise<{ allow: boolean; reason?: string; updatedInput?: Record<string, unknown> }>((resolve) => {
       const timer = setTimeout(() => {
@@ -475,7 +566,7 @@ export class PermissionApprovalManager {
       this.historyByApprovalId.set(approvalId, payload);
     });
 
-    this.deps.notifyMailbox(parentMailbox, 'escalation');
+    if (parentMailbox) this.deps.notifyMailbox?.(parentMailbox, 'escalation');
     this.notifyApproval(payload);
     this.deps.onChanged?.('approval:requested', dispatch.runId);
 
@@ -506,7 +597,7 @@ export class PermissionApprovalManager {
 
     const nextPending = this.listOpenApprovals({ dispatchId: entry.payload.dispatchId })[0];
     if (nextPending) {
-      if (!entry.payload.eventName.includes('/')) this.deps.agentStatusStore.ingestHookEvent({
+      if (!entry.payload.eventName.includes('/')) this.deps.agentStatusStore?.ingestHookEvent({
         ptyId: entry.payload.ptyId,
         agentId: entry.payload.provider,
         state: 'waiting',
@@ -514,19 +605,19 @@ export class PermissionApprovalManager {
         toolName: nextPending.toolName,
         toolInput: nextPending.toolInput,
       });
-      this.deps.store.updateDispatchStage(entry.payload.dispatchId, 'waiting_permission');
+      this.deps.store?.updateDispatchStage?.(entry.payload.dispatchId, 'waiting_permission');
     } else {
-      if (!entry.payload.eventName.includes('/')) this.deps.agentStatusStore.ingestHookEvent({
+      if (!entry.payload.eventName.includes('/')) this.deps.agentStatusStore?.ingestHookEvent({
         ptyId: entry.payload.ptyId,
         agentId: entry.payload.provider,
         state: 'working',
         toolName: entry.payload.toolName,
         toolInput: entry.payload.toolInput,
       });
-      this.deps.store.updateDispatchObservation(entry.payload.dispatchId, 'observed', {
+      this.deps.store?.updateDispatchObservation?.(entry.payload.dispatchId, 'observed', {
         refreshHeartbeat: true,
       });
-      this.deps.store.updateDispatchStage(entry.payload.dispatchId, 'working');
+      this.deps.store?.updateDispatchStage?.(entry.payload.dispatchId, 'working');
     }
     this.notifyApproval(entry.payload);
     this.deps.onChanged?.('approval:approved', entry.payload.runId);
@@ -557,7 +648,7 @@ export class PermissionApprovalManager {
 
     const nextPending = this.listOpenApprovals({ dispatchId: entry.payload.dispatchId })[0];
     if (nextPending) {
-      if (!entry.payload.eventName.includes('/')) this.deps.agentStatusStore.ingestHookEvent({
+      if (!entry.payload.eventName.includes('/')) this.deps.agentStatusStore?.ingestHookEvent({
         ptyId: entry.payload.ptyId,
         agentId: entry.payload.provider,
         state: 'waiting',
@@ -566,19 +657,19 @@ export class PermissionApprovalManager {
         toolInput: nextPending.toolInput,
         message: `Permission denied: ${reason}`,
       });
-      this.deps.store.updateDispatchStage(entry.payload.dispatchId, 'waiting_permission');
+      this.deps.store?.updateDispatchStage?.(entry.payload.dispatchId, 'waiting_permission');
     } else {
-      if (!entry.payload.eventName.includes('/')) this.deps.agentStatusStore.ingestHookEvent({
+      if (!entry.payload.eventName.includes('/')) this.deps.agentStatusStore?.ingestHookEvent({
         ptyId: entry.payload.ptyId,
         agentId: entry.payload.provider,
         state: 'working',
         clearTool: true,
         message: `Permission denied: ${reason}`,
       });
-      this.deps.store.updateDispatchObservation(entry.payload.dispatchId, 'observed', {
+      this.deps.store?.updateDispatchObservation?.(entry.payload.dispatchId, 'observed', {
         refreshHeartbeat: true,
       });
-      this.deps.store.updateDispatchStage(entry.payload.dispatchId, 'working');
+      this.deps.store?.updateDispatchStage?.(entry.payload.dispatchId, 'working');
     }
     this.notifyApproval(entry.payload);
     this.deps.onChanged?.('approval:denied', entry.payload.runId);
@@ -614,15 +705,15 @@ export class PermissionApprovalManager {
   }
 
   private assertApprovalOwner(entry: HeldApprovalEntry, callerPaneId: string): void {
-    const dispatch = this.deps.store.getDispatchContext(entry.payload.dispatchId);
+    const dispatch = this.deps.store?.getDispatchContext?.(entry.payload.dispatchId);
     const parent = dispatch?.creatorDispatchId
-      ? this.deps.store.resolveDispatchLineage(dispatch.creatorDispatchId)
+      ? this.deps.store?.resolveDispatchLineage?.(dispatch.creatorDispatchId)
       : undefined;
-    const run = this.deps.store.getRun(entry.payload.runId);
+    const run = this.deps.store?.getRun?.(entry.payload.runId);
     if (
       callerPaneId !== entry.payload.ptyId &&
       (callerPaneId === run?.coordinatorPaneId ||
-        (parent && ACTIVE_DISPATCH_STATUSES.has(parent.status) && callerPaneId === parent.assigneePaneId))
+        (parent && isApprovalTargetActive(parent.status) && callerPaneId === parent.assigneePaneId))
     ) return;
     throw new OrchestrationError(
       'operation_rejected',
@@ -643,7 +734,7 @@ export class PermissionApprovalManager {
 
     const assertMatchesDispatch = (entry: HeldApprovalEntry): HeldApprovalEntry => {
       if (cleanExpectedDispatchId && entry.payload.dispatchId !== cleanExpectedDispatchId) {
-        const latestExpected = this.deps.store.resolveDispatchLineage(cleanExpectedDispatchId);
+        const latestExpected = this.deps.store?.resolveDispatchLineage?.(cleanExpectedDispatchId);
         if (!latestExpected || latestExpected.id !== entry.payload.dispatchId) {
           throw new OrchestrationError(
             'invalid_argument',
@@ -666,7 +757,7 @@ export class PermissionApprovalManager {
       );
     }
 
-    const latestLineageId = this.deps.store.resolveDispatchLineage(trimmed)?.id;
+    const latestLineageId = this.deps.store?.resolveDispatchLineage?.(trimmed)?.id;
     const byDispatch = [...this.openByApprovalId.values()].filter(
       (e) =>
         e.payload.dispatchId === trimmed ||
@@ -699,15 +790,15 @@ export class PermissionApprovalManager {
     this.historyByApprovalId.set(approvalId, { ...entry.payload });
     entry.resolveDecision(false, reason);
     if (!this.hasOpenApprovalForDispatch(entry.payload.dispatchId)) {
-      const dispatch = this.deps.store.getDispatchContext(entry.payload.dispatchId);
+      const dispatch = this.deps.store?.getDispatchContext?.(entry.payload.dispatchId);
       if (
         dispatch &&
-        ACTIVE_DISPATCH_STATUSES.has(dispatch.status) &&
+        isApprovalTargetActive(dispatch.status) &&
         dispatch.stage === 'waiting_permission'
       ) {
-        const alive = this.deps.agentStatusStore.get(entry.payload.ptyId);
+        const alive = this.deps.agentStatusStore?.get(entry.payload.ptyId);
         if (alive?.state === 'waiting' && alive.waitKind === 'permission') {
-          this.deps.agentStatusStore.ingestHookEvent({
+          this.deps.agentStatusStore?.ingestHookEvent({
             ptyId: entry.payload.ptyId,
             agentId: entry.payload.provider,
             state: 'working',
@@ -715,7 +806,7 @@ export class PermissionApprovalManager {
             message: reason,
           });
         }
-        this.deps.store.updateDispatchObservation(dispatch.id, 'observed', { reason, refreshHeartbeat: true });
+        this.deps.store?.updateDispatchObservation?.(dispatch.id, 'observed', { reason, refreshHeartbeat: true });
       }
     }
     this.notifyApproval(entry.payload);
@@ -737,12 +828,12 @@ export class PermissionApprovalManager {
     this.openByApprovalId.delete(entry.payload.approvalId);
   }
 
-  private resolveParentMailbox(dispatch: OrchestrationDispatchRecord): string {
+  private resolveParentMailbox(dispatch: TTarget): string {
     if (dispatch.creatorDispatchId) {
       const parent =
-        this.deps.store.resolveDispatchLineage(dispatch.creatorDispatchId) ??
-        this.deps.store.getDispatchContext(dispatch.creatorDispatchId);
-      if (parent && ACTIVE_DISPATCH_STATUSES.has(parent.status)) {
+        this.deps.store?.resolveDispatchLineage?.(dispatch.creatorDispatchId) ??
+        this.deps.store?.getDispatchContext?.(dispatch.creatorDispatchId);
+      if (parent && isApprovalTargetActive(parent.status)) {
         return `dispatch:${parent.id}`;
       }
     }

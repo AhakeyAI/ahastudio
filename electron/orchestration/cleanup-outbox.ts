@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
 import { OrchestrationError } from './orchestration-types.js';
-import type { OrchestrationStore } from './orchestration-store.js';
 
 export type CleanupOutboxKind = 'worker.release' | 'worker.stop_worktree' | 'review_worktree.cleanup' | 'run_branch.cleanup' | 'verify_worktree.cleanup';
 const kinds: ReadonlySet<CleanupOutboxKind> = new Set(['worker.release', 'worker.stop_worktree', 'review_worktree.cleanup', 'run_branch.cleanup', 'verify_worktree.cleanup']);
@@ -50,8 +49,28 @@ export class CleanupBranchRetained extends Error {
 }
 export class CleanupDeferred extends Error {}
 export interface CleanupResult { removed: boolean; removedBranch: boolean }
+export interface CleanupOutboxStore {
+  listCleanupEntries(): readonly OrchestrationCleanupOutboxEntry[];
+  saveCleanupEntry(entry: OrchestrationCleanupOutboxEntry): void;
+  completeCleanupEntry(entry: OrchestrationCleanupOutboxEntry, completedAt: number): void;
+  runMutation<T>(fn: () => T): T;
+  flushDurable(): Promise<void>;
+  appendObservationFact?(fact: {
+    kind: 'cleanup_dismissed';
+    runId: string;
+    dispatchId: string | null;
+    workerId: string | null;
+    data: {
+      entryId: string;
+      cleanupKind: CleanupOutboxKind;
+      worktreePath: string;
+      branch: string | null;
+    };
+  }): unknown;
+}
+
 export interface CleanupHost {
-  store: OrchestrationStore;
+  store: CleanupOutboxStore;
   now(): number;
   disposed(): boolean;
   guard(intent: CleanupIntent): void;
@@ -142,7 +161,7 @@ export class CleanupOutbox {
       if (action === 'dismiss') {
         store.runMutation(() => {
           store.saveCleanupEntry({ ...entry, status: 'dismissed', updatedAt, nextAttemptAt: undefined });
-          store.appendObservationFact({ kind: 'cleanup_dismissed', runId: entry.runId, dispatchId: entry.dispatchId ?? null, workerId: null,
+          store.appendObservationFact?.({ kind: 'cleanup_dismissed', runId: entry.runId, dispatchId: entry.dispatchId ?? null, workerId: null,
             data: { entryId, cleanupKind: entry.kind, worktreePath: entry.worktreePath, branch: entry.worktreeBranch } });
         });
         await store.flushDurable();

@@ -1,6 +1,6 @@
 import { codexItemUpdate } from './codex-app-server-pilot.js';
-import { SESSION_WAKE_HEADER } from './coordinator-prompt.js';
 import {
+  SESSION_WAKE_HEADER,
   WorkerTimeline,
   type WorkerTimelineAttachment,
   type WorkerTimelineSnapshot,

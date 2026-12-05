@@ -3,6 +3,7 @@ import { existsSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
+import { StringDecoder } from 'node:string_decoder';
 import { augmentedPath, resolveBinaryFromPath } from '../bin-resolve.js';
 import type {
   AgentGoalStatus, AgentOutputSlice, AgentSessionDriver, AgentSessionEvents, AgentSessionGoal, AgentSessionPolicy,
@@ -11,6 +12,9 @@ import type {
 import { MCP_TOOL_PERMISSIONS, mcpSubWorkerTools, mcpToolsForRole, type McpToolRole } from './mcp-tool-permissions.js';
 import { spawnWindowsCodexJob } from './windows-codex-job.js';
 import { SPAWN_AGENT_PROCESS_GROUP, killProcessTree, markProcessGroupLeader } from '../agent-drivers/process-tree.js';
+import {
+  RedactedOutputBuffer, StreamingSecretRedactor, ahaMcpSecrets, redactSecrets, redactTimelineEvent,
+} from '../agent-drivers/secret-redaction.js';
 import type {
   WorkerTimelineEvent, WorkerTimelineFileChange, WorkerTimelineItemStatus, WorkerTimelineItemUpdate,
 } from './worker-timeline.js';
@@ -329,8 +333,15 @@ export function launchCodexPilot(options: {
    * Aha MCP wiring for an orchestration Worker or an orchestrating session; a plain session runs
    * without it. `requiredTool` must be listed before the thread is usable (default report_done) and
    * `approvedTools` run without a Codex approval prompt (default report_done, read_board, ask_coordinator, and post_message).
+   * `secrets` adds explicit secret strings to redact alongside standard `AHA_*` tokens in `env`.
    */
-  mcp?: { serverPath: string; env: Record<string, string>; requiredTool?: string; approvedTools?: readonly string[] };
+  mcp?: {
+    serverPath: string;
+    env: Record<string, string>;
+    requiredTool?: string | null;
+    approvedTools?: readonly string[];
+    secrets?: readonly string[];
+  };
   events: AgentSessionEvents;
 }): CodexAppServerPilot {
   const codex = resolveBinaryFromPath('codex');
@@ -353,9 +364,14 @@ export function launchCodexPilot(options: {
   const child = process.platform === 'win32'
     ? spawnWindowsCodexJob(executable, argv, options.cwd, env)
     : markProcessGroupLeader(spawn(executable, argv, { cwd: options.cwd, env, windowsHide: true, stdio: 'pipe', detached: SPAWN_AGENT_PROCESS_GROUP }));
-  return new CodexAppServerPilot(child, options.events, 30_000, [
-    options.mcp?.env.AHA_WORKER_TOKEN, options.mcp?.env.AHA_SESSION_TOKEN, options.mcp?.env.AHA_AGENT_HOOK_TOKEN,
-  ].filter((value): value is string => Boolean(value)), options.mcp ? options.mcp.requiredTool ?? 'report_done' : null, options.diagnostics === true);
+  return new CodexAppServerPilot(
+    child,
+    options.events,
+    30_000,
+    ahaMcpSecrets(options.mcp?.env, options.mcp?.secrets),
+    options.mcp ? (options.mcp.requiredTool === undefined ? 'report_done' : options.mcp.requiredTool) : null,
+    options.diagnostics === true,
+  );
 }
 
 export class CodexAppServerPilot implements AgentSessionDriver {
@@ -376,9 +392,9 @@ export class CodexAppServerPilot implements AgentSessionDriver {
   private network = false;
   private threadId: string | null = null;
   private active: ActiveTurn | null = null;
-  private output = '';
-  private stderrTail = Buffer.alloc(0);
-  private offset = 0;
+  private readonly outputBuffer: RedactedOutputBuffer;
+  private stderrTail = '';
+  private readonly stderrRedactor: StreamingSecretRedactor;
   private outputTurnKey: string | null = null;
   private disconnected = false;
   private stopping = false;
@@ -397,6 +413,7 @@ export class CodexAppServerPilot implements AgentSessionDriver {
     private readonly requiredMcpTool: string | null = 'report_done',
     private readonly diagnostics = false,
   ) {
+    this.outputBuffer = new RedactedOutputBuffer(secrets, OUTPUT_LIMIT);
     this.childClosed = new Promise((resolve) => {
       child.once('close', (code, signal) => {
         resolve();
@@ -409,10 +426,12 @@ export class CodexAppServerPilot implements AgentSessionDriver {
     });
     child.stdin.on('error', () => this.transportLost('Codex app-server stdin disconnected'));
     child.stdout.on('error', () => this.transportLost('Codex app-server stdout disconnected'));
-    const stderrCapacity = STDERR_LIMIT + secrets.reduce((max, secret) => Math.max(max, Buffer.byteLength(secret)), 0);
-    child.stderr.on('data', (chunk: Buffer) => {
-      this.stderrTail = Buffer.concat([this.stderrTail, chunk.subarray(-stderrCapacity)])
-        .subarray(-stderrCapacity);
+    // Redact while streaming so the bounded tail never keeps a fragment of a cut-off secret.
+    this.stderrRedactor = new StreamingSecretRedactor(secrets);
+    const stderrDecoder = new StringDecoder('utf8');
+    child.stderr.on('data', (chunk: Buffer | string) => {
+      const text = typeof chunk === 'string' ? chunk : stderrDecoder.write(chunk);
+      this.stderrTail = (this.stderrTail + this.stderrRedactor.push(text)).slice(-STDERR_LIMIT);
     });
     const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
     lines.on('line', (line) => {
@@ -560,8 +579,7 @@ export class CodexAppServerPilot implements AgentSessionDriver {
     this.active = turn;
     if (this.outputTurnKey !== turnKey) {
       this.outputTurnKey = turnKey;
-      this.output = '';
-      this.offset = 0;
+      this.outputBuffer.reset();
     }
     try {
       const result = object(await this.request('turn/start', {
@@ -592,14 +610,7 @@ export class CodexAppServerPilot implements AgentSessionDriver {
 
   read(turnKey: string, cursor = 0, limit = 8_000, screen = false): AgentOutputSlice | null {
     if (this.outputTurnKey !== turnKey) return null;
-    const start = screen ? this.offset : Math.min(Math.max(Math.floor(cursor), this.offset), this.offset + this.output.length);
-    limit = Math.max(1, Math.min(256_000, Math.floor(limit)));
-    const text = this.output.slice(start - this.offset, screen ? undefined : start - this.offset + limit);
-    return {
-      screen, text: this.redact(text), cursor: start, nextCursor: start + text.length, truncated: cursor < this.offset,
-      hasMore: start + text.length < this.offset + this.output.length,
-      alive: this.alive, exitCode: this.child.exitCode,
-    };
+    return { screen, ...this.outputBuffer.slice(cursor, limit, screen), alive: this.alive, exitCode: this.child.exitCode };
   }
 
   async steer(expectedTurnId: string, text: string): Promise<{ turnId: string }> {
@@ -662,8 +673,7 @@ export class CodexAppServerPilot implements AgentSessionDriver {
     this.active = turn;
     if (this.outputTurnKey !== turnKey) {
       this.outputTurnKey = turnKey;
-      this.output = '';
-      this.offset = 0;
+      this.outputBuffer.reset();
     }
     try {
       await this.request('thread/compact/start', { threadId: this.threadId });
@@ -692,7 +702,7 @@ export class CodexAppServerPilot implements AgentSessionDriver {
   async getGoal(): Promise<AgentSessionGoal | null> {
     if (!this.alive || !this.threadId) throw new Error('Codex 会话尚未连接');
     const result = object(await this.request('thread/goal/get', { threadId: this.threadId }, 10_000));
-    return parseCodexGoal(result.goal);
+    return this.redactGoal(parseCodexGoal(result.goal));
   }
 
   async setGoal(input: { objective?: string; status?: 'active' | 'paused' }): Promise<AgentSessionGoal | null> {
@@ -702,7 +712,7 @@ export class CodexAppServerPilot implements AgentSessionDriver {
       ...(input.objective !== undefined ? { objective: input.objective } : {}),
       ...(input.status !== undefined ? { status: input.status } : {}),
     }, 10_000));
-    return parseCodexGoal(result.goal);
+    return this.redactGoal(parseCodexGoal(result.goal));
   }
 
   async clearGoal(): Promise<boolean> {
@@ -806,7 +816,7 @@ export class CodexAppServerPilot implements AgentSessionDriver {
     }
     if (this.threadId && params.threadId === this.threadId) {
       if (method === 'thread/goal/updated') {
-        this.events.onGoalChanged?.(parseCodexGoal(params.goal));
+        this.events.onGoalChanged?.(this.redactGoal(parseCodexGoal(params.goal)));
         return;
       }
       if (method === 'thread/goal/cleared') {
@@ -897,20 +907,12 @@ export class CodexAppServerPilot implements AgentSessionDriver {
   }
 
   private redactEvent(event: WorkerTimelineEvent): WorkerTimelineEvent {
-    if (this.secrets.length === 0) return event;
-    const walk = (value: unknown): unknown => {
-      if (typeof value === 'string') return this.redact(value);
-      if (Array.isArray(value)) return value.map(walk);
-      if (value && typeof value === 'object') {
-        return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, walk(entry)]));
-      }
-      return value;
-    };
-    return walk(event) as WorkerTimelineEvent;
+    return redactTimelineEvent(event, this.secrets);
   }
 
   private finishTurn(turn: ActiveTurn): void {
     if (this.active === turn) this.active = null;
+    if (this.outputTurnKey === turn.turnKey) this.outputBuffer.settle();
     turn.ended.abort();
     turn.finish();
   }
@@ -918,7 +920,7 @@ export class CodexAppServerPilot implements AgentSessionDriver {
   private withStderr(reason: string): string {
     const safeReason = this.redact(reason);
     if (safeReason.includes('\nCodex stderr:\n')) return safeReason;
-    const tail = Buffer.from(this.redact(this.stderrTail.toString('utf8')))
+    const tail = Buffer.from(this.redact(this.stderrTail + this.stderrRedactor.peek()))
       .subarray(-STDERR_LIMIT).toString('utf8').trim();
     return tail ? `${safeReason}\nCodex stderr:\n${tail}` : safeReason;
   }
@@ -928,17 +930,15 @@ export class CodexAppServerPilot implements AgentSessionDriver {
   }
 
   private redact(text: string): string {
-    for (const secret of this.secrets) text = text.replaceAll(secret, '<redacted>');
-    return text;
+    return redactSecrets(text, this.secrets);
+  }
+
+  private redactGoal(goal: AgentSessionGoal | null): AgentSessionGoal | null {
+    return goal ? { ...goal, objective: this.redact(goal.objective) } : null;
   }
 
   private append(text: string): void {
-    this.output += text;
-    const overflow = this.output.length - OUTPUT_LIMIT;
-    if (overflow > 0) {
-      this.offset += overflow;
-      this.output = this.output.slice(overflow);
-    }
+    this.outputBuffer.append(text);
   }
 
   private async askUser(turn: ActiveTurn, method: string, params: Obj): Promise<Record<string, string[]> | null> {
@@ -951,7 +951,7 @@ export class CodexAppServerPilot implements AgentSessionDriver {
       allowOther: question.isOther === true || !Array.isArray(question.options) || question.options.length === 0,
       ...(question.multiSelect === true ? { multiSelect: true } : {}),
       options: (Array.isArray(question.options) ? question.options : []).map(object).map((option) => ({
-        label: string(option.label) ?? '', description: string(option.description) ?? '',
+        label: this.redact(string(option.label) ?? ''), description: this.redact(string(option.description) ?? ''),
       })),
     }));
     try {
