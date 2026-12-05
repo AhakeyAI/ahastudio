@@ -111,6 +111,12 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
 - `run-overview.ts` derives the Board overview (member lifecycle, delivery threads, visuals, alerts) and
   `board-assets.ts` resolves `Screenshot:` board lines by asset id inside the run's workspaces;
   renderer reads go through `src/lib/orchestration-transport.ts` (IPC today, remote-ready contract).
+- `electron/swarm/` — Swarm 2.0 kernel (Phase S1, not wired into `main.ts` yet): `swarm-service.ts` (members in
+  4 states, board doorbells, ring breaker, turn delivery), `swarm-landing.ts` (sync / land / verify / exit blind
+  review / `publish_to_main`), `swarm-http.ts` (loopback `/swarm/<tool>` + role checks), `swarm-mcp-server.cjs`
+  (stdio MCP, separate from `aha-mcp-server.cjs`), state in its own `swarm-state.json`. It may import only the
+  Golden Kernel allowlist in `scripts/check-architecture.mjs`. Tests: `tests/swarm-kernel.test.mjs` (scripted
+  agents over the real MCP server); real-CLI acceptance: `node scripts/swarm-acceptance.mjs` (uses CLI quota).
 - `src/components/AgentSessionView.tsx` + `src/components/agent-session/` — headless Worker
   session UI; pure logic lives in `src/lib/worker-timeline-model.ts` and
   `src/lib/timeline-scroll-anchoring.ts`.
