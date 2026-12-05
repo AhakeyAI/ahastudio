@@ -57,7 +57,7 @@ const service = new SwarmService({
   launchDriver: createSwarmDriverLauncher({ mcpServerPath: join(root, 'dist-electron', 'swarm', 'swarm-mcp-server.cjs'), nodePath: node }),
   endpointUrl: () => http.url,
   getVerificationConfig: (r) => (r === repo ? {
-    policy: 'required', commands: [{ name: 'check', command: `"${process.execPath}" check.js`, timeoutMs: 60_000, required: true }], copyIgnored: [],
+    policy: 'required', commands: [{ name: 'check', command: 'node check.js', timeoutMs: 60_000, required: true }], copyIgnored: [],
   } : null),
   availableClis: () => clis,
 });

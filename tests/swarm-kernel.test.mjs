@@ -546,3 +546,41 @@ test('the unattended permission policy confines writes, whitelists read-only ins
   const denial = probes.find((p) => p.member === 'writer' && p.command === 'node -e "1"');
   assert.match(denial.reason ?? '', /@coordinator/, 'denials carry unattended guidance pointing at the board');
 });
+
+test('a verdictless reviewer is nudged with feedback and can still pass; persistent silence fails closed', async (t) => {
+  const { repo } = makeRepo(t, { 'calc.js': 'exports.add = (a, b) => a - b;\n', 'check.js': "if (require('./calc').add(2, 3) !== 5) process.exit(1);\nconsole.log('ok');\n" });
+  const reviewerPrompts = [];
+  const { service } = await makeSwarm(t, {
+    repo,
+    verification: { policy: 'required', commands: [{ name: 'check', command: `"${process.execPath}" check.js`, timeoutMs: 30_000, required: true }], copyIgnored: [] },
+    behaviors: {
+      builder: async ({ cwd, call }) => {
+        writeFileSync(join(cwd, 'calc.js'), 'exports.add = (a, b) => a + b;\n');
+        await call('post_message', { text: '[done] @coordinator fixed add' });
+      },
+      'blind-reviewer': async ({ call, prompt, turn }) => {
+        reviewerPrompts.push(prompt);
+        if (turn === 1) return 'I will look at the diff first.'; // silent: no verdict, like a permission-killed turn
+        await call('post_message', {
+          text: 'Read the diff; correct. Could not run the check, host verification already passed.',
+          verdict: 'pass', findings: [],
+        });
+        return 'reviewed';
+      },
+    },
+  });
+  const swarm = await service.createSwarm({ title: 'nudge', objective: 'nudge', repoPath: repo });
+  const coordinator = { swarmId: swarm.id, role: 'coordinator', name: 'coordinator', memberId: null };
+  await service.addMember(coordinator, { name: 'builder', cli: 'codex', brief: 'fix add' });
+  await waitFor(() => posts(service, swarm.id).some((p) => p.from === 'builder' && p.isDone), { label: 'builder done' });
+  await waitFor(() => !service.isMemberBusy(service.store.findMember(swarm.id, 'builder')), { label: 'builder idle' });
+  await service.landing.land(swarm.id, 'builder');
+  await service.landing.publishToMain(coordinator, { summary: 'try' });
+  const session = service.requireSession(swarm.id);
+  await waitFor(() => session.landingGate.status === 'awaiting_confirmation', { timeoutMs: 60_000, label: 'gate green after nudge' });
+  assert.equal(session.landingGate.blindReviewStatus, 'passed');
+  assert.equal(session.landingGate.blindReviewNudges, 1, 'the first verdictless turn cost exactly one nudge');
+  assert.equal(reviewerPrompts.length, 2);
+  assert.match(reviewerPrompts[1], /ended before you called `post_message`/, 'the nudge explains what happened');
+  assert.match(reviewerPrompts[1], /auto-denied/, 'the nudge teaches the permission rules');
+});

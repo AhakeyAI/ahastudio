@@ -42,6 +42,8 @@ export interface SwarmLandingGate {
   blindReviewSingleCli: boolean;
   blindReviewFindings: OrchestrationReviewFinding[];
   blindReviewSummary: string | null;
+  /** Feedback nudges the reviewer already got for ending a turn without a verdict (bounded, then fail closed). */
+  blindReviewNudges?: number;
   skipBlindReviewReason: string | null;
   publishSummary: string | null;
   publishedCommit: string | null;

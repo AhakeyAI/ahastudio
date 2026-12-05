@@ -30,6 +30,8 @@ export type SwarmSyncResult =
   | { status: 'conflict' | 'unverifiable'; targetCommit: string; conflictFiles: string[]; reason?: string };
 
 const STATUS_LABELS: Record<string, string> = { passed: '通过', failed: '未通过', error: '无法执行', interrupted: '被中断' };
+/** Verdictless turns a reviewer may retry with host feedback before the review fails closed. */
+const MAX_BLIND_REVIEW_NUDGES = 2;
 
 function resetGateResults(gate: SwarmLandingGate, headCommit: string | null): void {
   Object.assign(gate, {
@@ -413,12 +415,23 @@ export class SwarmLanding {
     return { seq: post.seq, effectiveVerdict: evaluation.effectiveVerdict, blocking: evaluation.blockingFindings.length };
   }
 
-  /** A reviewer whose turn ended without a verdict fails closed (I5). */
+  /**
+   * A reviewer whose turn ended without a verdict first gets bounded feedback nudges — a CLI like
+   * Grok ends the whole turn on a single denied permission, so without guidance it can never
+   * finish — and only then fails closed (I5).
+   */
   async onBlindReviewerTurnEnded(member: SwarmMember): Promise<void> {
     const session = this.host.store.getSession(member.swarmId);
     if (!session) return;
     const gate = session.landingGate;
     if (gate.blindReviewMemberId === member.id && gate.blindReviewStatus === 'running') {
+      const nudges = gate.blindReviewNudges ?? 0;
+      if (member.state !== 'killed' && nudges < MAX_BLIND_REVIEW_NUDGES) {
+        this.host.store.runMutation(() => { gate.blindReviewNudges = nudges + 1; });
+        await this.host.store.flushDurable();
+        this.host.hostPost(session, this.buildReviewerNudge(session, member), { wake: [member.name], blindScopeMemberId: member.id });
+        return;
+      }
       this.host.store.runMutation(() => {
         gate.blindReviewStatus = 'rejected';
         gate.blindReviewSummary = member.lastError ?? '盲审者结束本轮但没有提交 verdict。';
@@ -428,6 +441,17 @@ export class SwarmLanding {
       this.host.hostPost(session, `@coordinator [blind review REJECT] ${member.cliId} 结束时没有提交 verdict，按失败关闭处理。修复问题或重新 land 后再 publish_to_main。`);
     }
     await this.closeBlindReviewer(member);
+  }
+
+  /** The feedback a reviewer gets after a verdictless turn, in the same language as its brief. */
+  private buildReviewerNudge(session: SwarmSession, member: SwarmMember): string {
+    const commands = (this.host.verificationConfig(session.repoRootPath)?.commands ?? []).map((c) => `\`${c.command}\``);
+    return [
+      `@${member.name} Your turn ended before you called \`post_message\` with the verdict, so nothing was recorded. Finish the review now:`,
+      '- Prefer your read-only file/search tools and single simple git commands (`git diff`, `git log`, `git show`; no chaining, pipes or redirection). Most other shell commands are auto-denied in this sandbox, and a denial may end your whole turn.',
+      ...(commands.length ? [`- If you really need to run the repository check, it must be exactly: ${commands.join(' or ')} — nothing chained or appended.`] : []),
+      '- Even when a check cannot run, complete the review from the code and diff you can read and say what you could not verify. End by calling `post_message` exactly once with `verdict`, `findings` and a concise `text` summary.',
+    ].join('\n');
   }
 
   private async closeBlindReviewer(member: SwarmMember): Promise<void> {

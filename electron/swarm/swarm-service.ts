@@ -824,7 +824,9 @@ export class SwarmService {
       // worktree it inherits, or the blind reviewer's disposable copy.
       worktreePath: member.cwd,
       verificationCommands,
-      blockedInstruction: 'If the work cannot continue without it, post @coordinator on the board naming the exact command or access you need.',
+      blockedInstruction: verificationCommands.length
+        ? `Repository checks run only exactly as configured: ${verificationCommands.map((c) => `\`${c}\``).join(', ')} — nothing chained or appended. Otherwise post @coordinator on the board naming the exact command or access you need.`
+        : 'If the work cannot continue without it, post @coordinator on the board naming the exact command or access you need.',
     });
     if (decision.decision === 'allow') return { decision: 'accept' };
     if (decision.decision === 'deny') return { decision: 'decline', reason: decision.guidance ?? decision.reason };
