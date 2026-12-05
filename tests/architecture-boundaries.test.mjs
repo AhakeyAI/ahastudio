@@ -232,6 +232,9 @@ test('architecture check enforces electron/swarm boundaries and Golden Kernel pu
     `await import('./dist-electron/agent-drivers/driver-registry.js');`,
     `await import('./dist-electron/persistence/versioned-snapshot-repository.js');`,
     `await import('./dist-electron/git/git-service.js');`,
+    `for (const name of ['swarm-service', 'swarm-http', 'swarm-drivers', 'swarm-store', 'swarm-landing']) {`,
+    `  await import('./dist-electron/swarm/' + name + '.js');`,
+    `}`,
   ].join('\n');
   execFileSync(process.execPath, ['--input-type=module', '-e', probeScript], {
     cwd: repoRoot,

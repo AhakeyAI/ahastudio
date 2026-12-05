@@ -1,0 +1,147 @@
+import type {
+  OrchestrationReviewFinding,
+  OrchestrationVerificationRecord,
+} from '../orchestration/orchestration-types.js';
+import type { PendingBaseSyncConflict } from '../orchestration/worker-base-sync.js';
+
+/**
+ * Swarm 2.0 domain model (docs/swarm-v2-architecture.md §4). One Swarm is a shared board plus
+ * long-lived named members; there are no tasks, dispatches or follow-up chains.
+ */
+export type SwarmMode = 'swarm' | 'teamwork';
+export type SwarmPhase = 'scoping' | 'executing' | 'landing' | 'completed';
+export type SwarmMemberState = 'working' | 'waiting' | 'stopped' | 'killed';
+export type SwarmMemberRoleKind = 'member' | 'blind-reviewer';
+export type SwarmWorkspaceMode = 'worktree' | 'inherit';
+/** Who is calling a Swarm tool: the coordinator, the person, or a member by name. */
+export type SwarmCallerRole = 'coordinator' | 'user' | 'member' | 'blind-reviewer';
+
+export const SWARM_MAIN_CHANNEL = 'main';
+export const SWARM_RESERVED_NAMES: ReadonlySet<string> = new Set(['coordinator', 'user', 'all', 'host', 'system']);
+
+export interface SwarmChannel {
+  name: string;
+  topic: string;
+  createdBy: string;
+  archived: boolean;
+  createdAt: string;
+}
+
+export type SwarmBlindReviewStatus = 'none' | 'running' | 'passed' | 'rejected' | 'skipped';
+
+export interface SwarmLandingGate {
+  status: 'idle' | 'verifying' | 'blind_reviewing' | 'ready' | 'awaiting_confirmation' | 'published';
+  /** Integration-branch head the gate results below are bound to; any land resets them. */
+  headCommit: string | null;
+  verificationId: string | null;
+  blindReviewRequired: boolean;
+  blindReviewMemberId: string | null;
+  blindReviewStatus: SwarmBlindReviewStatus;
+  blindReviewCliId: string | null;
+  /** True when every installed CLI already wrote code, so the reviewer could not be heterogeneous. */
+  blindReviewSingleCli: boolean;
+  blindReviewFindings: OrchestrationReviewFinding[];
+  blindReviewSummary: string | null;
+  /** Feedback nudges the reviewer already got for ending a turn without a verdict (bounded, then fail closed). */
+  blindReviewNudges?: number;
+  skipBlindReviewReason: string | null;
+  publishSummary: string | null;
+  publishedCommit: string | null;
+  publishedAt: string | null;
+}
+
+export interface SwarmSession {
+  id: string;
+  mode: SwarmMode;
+  phase: SwarmPhase;
+  title: string;
+  objective: string;
+  repoRootPath: string;
+  targetBranch: string;
+  /** `aha/run/<id>`; null until the first `land` creates it. */
+  integrationBranch: string | null;
+  integrationWorktreePath: string | null;
+  integrationBaseCommit: string | null;
+  channels: SwarmChannel[];
+  /** Every CLI that wrote code landed here; the exit blind reviewer avoids all of them (I5). */
+  authorCliHistory: string[];
+  landingGate: SwarmLandingGate;
+  /** Consecutive member-to-member wakes per unordered pair since the coordinator or person spoke. */
+  peerWakeCounts: Record<string, number>;
+  budget: { maxTurnsWarning: number; totalTurns: number; startedAt: string; warnedAt: string | null };
+  nextSeq: number;
+  createdAt: string;
+  updatedAt: string;
+  hostId: 'local';
+}
+
+export interface SwarmMember {
+  id: string;
+  swarmId: string;
+  name: string;
+  roleKind: SwarmMemberRoleKind;
+  state: SwarmMemberState;
+  cliId: string;
+  model: string | null;
+  effort: string | null;
+  authorCliHistory: string[];
+  readOnly: boolean;
+  workspaceMode: SwarmWorkspaceMode;
+  /** Where the agent runs: its own worktree, an inherited read-only path, or a blind-review snapshot. */
+  cwd: string;
+  worktreePath: string | null;
+  branch: string | null;
+  ownsBranch: boolean;
+  baseCommit: string | null;
+  pendingConflicts: PendingBaseSyncConflict[];
+  channels: string[];
+  brief: string;
+  providerSessionId: string | null;
+  lastSeenSeq: number;
+  /** Board posts that woke this member and have not been delivered in a turn yet. */
+  pendingWakeSeqs: number[];
+  /** A turn whose outcome the host cannot know (crash, lost delivery); never re-sent automatically (I4). */
+  lastOutcomeUnknown: boolean;
+  lastError: string | null;
+  lastTurnText: string | null;
+  turnCount: number;
+  /** Posts this member wrote during its current turn; a silent turn end tells the coordinator. */
+  postsThisTurn: number;
+  /** Blind reviewer only: the integration head it reviews and its read-only snapshot worktree. */
+  reviewHeadCommit: string | null;
+  createdAt: string;
+  updatedAt: string;
+  killedAt: string | null;
+}
+
+export interface SwarmPost {
+  seq: number;
+  swarmId: string;
+  channel: string;
+  from: string;
+  text: string;
+  mentions: string[];
+  channelMentions: string[];
+  refs: number[];
+  isDone: boolean;
+  replyToSeq?: number;
+  /** Set on a blind reviewer's brief and report; nobody else in the team can see these posts. */
+  blindScopeMemberId?: string;
+  createdAt: string;
+}
+
+export interface SwarmPersistedState {
+  version: number;
+  sessions: SwarmSession[];
+  members: SwarmMember[];
+  posts: SwarmPost[];
+  verifications: OrchestrationVerificationRecord[];
+}
+
+export interface SwarmCaller {
+  swarmId: string;
+  role: SwarmCallerRole;
+  /** `coordinator`, `user`, or the member name. */
+  name: string;
+  memberId: string | null;
+}

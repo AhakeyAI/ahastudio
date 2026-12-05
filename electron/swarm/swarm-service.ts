@@ -1,0 +1,839 @@
+import { randomBytes, randomUUID } from 'node:crypto';
+import { inspectGitRepo } from '../git/git-service.js';
+import type {
+  AgentRuntimeRequest,
+  AgentRuntimeResponse,
+  AgentSessionDriver,
+  AgentSessionEvents,
+  AgentSessionPolicy,
+  AgentTurnResult,
+} from '../orchestration/agent-session-driver.js';
+import { isVerificationWorktreePath } from '../orchestration/cleanup-git-executor.js';
+import { approvalToolName, headlessWorkerSupportError } from '../orchestration/headless-workers.js';
+import { OrchestrationError } from '../orchestration/orchestration-types.js';
+import {
+  confinedWriteProblem,
+  evaluatePermissionRequest,
+  permissionFactsFromRuntime,
+  type PermissionPolicySettings,
+} from '../orchestration/permission-policy.js';
+import type { VerificationRepoConfig } from '../orchestration/verification-config.js';
+import { OrchestrationVerificationService } from '../orchestration/verification-service.js';
+import { removeDetachedReviewWorktree } from '../orchestration/worker-git-integration.js';
+import { prepareWorkerWorktreePlacement, removeOwnedWorkerWorktree } from '../orchestration/worker-worktree-placement.js';
+import {
+  applyPeerWakeLimit,
+  canSeePost,
+  DEFAULT_PEER_WAKE_LIMIT,
+  parsePostText,
+  resolveWakeTargets,
+  SWARM_NAME_PATTERN,
+} from './swarm-board.js';
+import { SwarmLanding } from './swarm-landing.js';
+import { swarmApprovedTools, SWARM_REQUIRED_TOOL } from './swarm-permissions.js';
+import { buildMemberPreamble, formatPostsForPrompt } from './swarm-prompts.js';
+import { swarmId, type SwarmStore } from './swarm-store.js';
+import {
+  SWARM_MAIN_CHANNEL,
+  SWARM_RESERVED_NAMES,
+  type SwarmCaller,
+  type SwarmChannel,
+  type SwarmLandingGate,
+  type SwarmMember,
+  type SwarmMemberRoleKind,
+  type SwarmPost,
+  type SwarmSession,
+} from './swarm-types.js';
+
+/** What the host gives a launcher to start one member's agent session (wired to real CLIs in main). */
+export interface SwarmDriverLaunchSpec {
+  swarmId: string;
+  memberId: string;
+  memberName: string;
+  roleKind: SwarmMemberRoleKind;
+  cliId: string;
+  cwd: string;
+  policy: AgentSessionPolicy;
+  /** The member's own Swarm MCP credentials; the token is redacted from everything the driver reports. */
+  credentials: { url: string; token: string };
+  approvedTools: string[];
+  requiredTool: string;
+  events: AgentSessionEvents;
+}
+
+export type SwarmDriverLauncher = (spec: SwarmDriverLaunchSpec) => AgentSessionDriver;
+
+export interface SwarmServiceDeps {
+  store: SwarmStore;
+  launchDriver: SwarmDriverLauncher;
+  /** Base URL of the Swarm HTTP endpoint the MCP server calls, e.g. `http://127.0.0.1:1234/swarm`. */
+  endpointUrl: () => string;
+  /** Person-confirmed verification settings for a repository root (settings UI only, I3). */
+  getVerificationConfig: (repoRootPath: string) => VerificationRepoConfig | null;
+  /** Installed headless CLIs, in preference order; the exit blind reviewer picks from these. */
+  availableClis: () => readonly string[];
+  /** Opt-in local auto-publish (never pushes); off unless the person enabled it. */
+  autoPublish?: () => boolean;
+  /** Approval prompts and questions from members the unattended permission policy does not
+   * auto-answer first; the default declines approvals and blanks questions (members run unattended). */
+  onMemberRequest?: (member: SwarmMember, request: AgentRuntimeRequest) => Promise<AgentRuntimeResponse>;
+  onChanged?: (swarmId: string, reason: string) => void;
+  peerWakeLimit?: number;
+  maxTurnsWarning?: number;
+  now?: () => number;
+}
+
+export interface AddMemberInput {
+  name: string;
+  cli: string;
+  brief: string;
+  model?: string | null;
+  effort?: string | null;
+  readOnly?: boolean;
+  workspace?: 'worktree' | 'inherit';
+  /** For `inherit`: a teammate whose worktree this read-only member works in (default: the repository root). */
+  inheritFrom?: string;
+  channels?: string[];
+}
+
+interface MemberRuntime {
+  driver: AgentSessionDriver;
+  token: string;
+  turnKey: string | null;
+  /** A fresh (not resumed) conversation still needs the team preamble in its first prompt. */
+  needsPreamble: boolean;
+}
+
+interface BoardWaiter {
+  swarmId: string;
+  match: (post: SwarmPost) => boolean;
+  resolve: (posts: SwarmPost[]) => void;
+}
+
+const MAX_PROMPT_POSTS = 20;
+const DEFAULT_MAX_TURNS_WARNING = 200;
+const DEFAULT_BOARD_WAIT_MS = 60_000;
+const MAX_BOARD_WAIT_MS = 600_000;
+const UNATTENDED_DECLINE = 'Swarm members run unattended; this action needs the person. Ask @coordinator on the board instead.';
+
+/**
+ * Swarm members run unattended, so the host answers every prompt itself: strictly confined
+ * read-only inspection and the repository's verification commands are allowed, everything else
+ * is denied with guidance (there is no person to hold for). Writable members additionally get
+ * plain write tool calls confined to their own workspace, which a real CLI sandbox would enforce
+ * itself if it had one — CLIs without one (ACP) ask the host instead.
+ */
+const SWARM_PERMISSION_SETTINGS: PermissionPolicySettings = {
+  whitelistReadOnly: true, whitelistVerification: true, unattended: true, autoDenyAlertThreshold: 0,
+};
+
+function emptyGate(): SwarmLandingGate {
+  return {
+    status: 'idle', headCommit: null, verificationId: null, blindReviewRequired: true, blindReviewMemberId: null,
+    blindReviewStatus: 'none', blindReviewCliId: null, blindReviewSingleCli: false, blindReviewFindings: [],
+    blindReviewSummary: null, skipBlindReviewReason: null, publishSummary: null, publishedCommit: null, publishedAt: null,
+  };
+}
+
+function tail(text: string, max: number): string {
+  return text.length > max ? `…${text.slice(-max)}` : text;
+}
+
+/**
+ * Swarm 2.0 runtime (docs/swarm-v2-architecture.md §5): sessions, persistent named members in four
+ * states, the shared board with `@` doorbells and the ring breaker. A finished turn simply returns a
+ * member to `waiting`; Git exits (sync / land / verify / blind review / publish) live in `SwarmLanding`.
+ */
+export class SwarmService {
+  readonly store: SwarmStore;
+  readonly verification: OrchestrationVerificationService;
+  readonly landing: SwarmLanding;
+  private readonly runtime = new Map<string, MemberRuntime>();
+  private readonly tokens = new Map<string, SwarmCaller>();
+  private readonly coordinatorTokens = new Map<string, string>();
+  private readonly delivering = new Set<string>();
+  private readonly waiters = new Set<BoardWaiter>();
+  private disposed = false;
+
+  constructor(private readonly deps: SwarmServiceDeps) {
+    this.store = deps.store;
+    this.verification = new OrchestrationVerificationService({
+      store: this.store,
+      cleanup: {
+        submit: async (intent) => {
+          if (!isVerificationWorktreePath(intent.repoRootPath, intent.worktreePath)) return { removed: false, removedBranch: false };
+          const removed = await removeDetachedReviewWorktree(intent.repoRootPath, intent.worktreePath);
+          return { removed: removed.removed, removedBranch: false };
+        },
+      },
+      getConfig: (repo) => this.deps.getVerificationConfig(repo),
+      emitChanged: (reason, runId) => { if (runId) this.changed(runId, reason); },
+      announceVerification: (record) => this.landing.announceVerification(record),
+      retryHint: '修复后用 verify 重跑。',
+      disposed: () => this.disposed,
+      now: () => this.now(),
+    });
+    this.landing = new SwarmLanding(this);
+  }
+
+  now(): number {
+    return this.deps.now?.() ?? Date.now();
+  }
+
+  private iso(): string {
+    return new Date(this.now()).toISOString();
+  }
+
+  changed(swarmIdValue: string, reason: string): void {
+    try {
+      this.deps.onChanged?.(swarmIdValue, reason);
+    } catch (error) {
+      console.warn('[swarm] change listener failed:', error);
+    }
+  }
+
+  get autoPublishEnabled(): boolean {
+    return this.deps.autoPublish?.() === true;
+  }
+
+  availableClis(): readonly string[] {
+    return this.deps.availableClis();
+  }
+
+  verificationConfig(repoRootPath: string): VerificationRepoConfig | null {
+    return this.deps.getVerificationConfig(repoRootPath);
+  }
+
+  /** Starts host-side work after a restart: settles verifications left queued or running. */
+  async start(): Promise<void> {
+    await this.verification.recover();
+  }
+
+  async dispose(): Promise<void> {
+    this.disposed = true;
+    this.verification.dispose();
+    for (const waiter of this.waiters) waiter.resolve([]);
+    this.waiters.clear();
+    await Promise.all([...this.runtime.values()].map((rt) => rt.driver.close(true).catch(() => undefined)));
+    this.runtime.clear();
+    this.tokens.clear();
+  }
+
+  // Credentials ----------------------------------------------------------------------------------
+
+  private issueToken(caller: SwarmCaller): string {
+    const token = randomBytes(32).toString('hex');
+    this.tokens.set(token, caller);
+    return token;
+  }
+
+  /** The caller a Swarm MCP token belongs to, or null (tokens live in memory and die with the app). */
+  authenticate(token: string | null | undefined): SwarmCaller | null {
+    if (!token) return null;
+    const caller = this.tokens.get(token);
+    if (!caller) return null;
+    if (caller.memberId) {
+      const member = this.store.getMember(caller.memberId);
+      if (!member || member.state === 'killed' || this.runtime.get(member.id)?.token !== token) return null;
+    }
+    return caller;
+  }
+
+  /** Swarm MCP credentials for the coordinator session of `swarmId`. */
+  coordinatorCredentials(swarmIdValue: string): { url: string; token: string } {
+    this.requireSession(swarmIdValue);
+    let token = this.coordinatorTokens.get(swarmIdValue);
+    if (!token) {
+      token = this.issueToken({ swarmId: swarmIdValue, role: 'coordinator', name: 'coordinator', memberId: null });
+      this.coordinatorTokens.set(swarmIdValue, token);
+    }
+    return { url: this.deps.endpointUrl(), token };
+  }
+
+  // Lookups --------------------------------------------------------------------------------------
+
+  requireSession(id: string): SwarmSession {
+    const session = this.store.getSession(id);
+    if (!session) throw new OrchestrationError('not_found', `Swarm ${id} 不存在。`);
+    return session;
+  }
+
+  requireMember(swarmIdValue: string, name: string): SwarmMember {
+    const member = this.store.findMember(swarmIdValue, String(name ?? '').trim().toLowerCase());
+    if (!member) throw new OrchestrationError('not_found', `成员 @${name} 不存在或已结束。`);
+    return member;
+  }
+
+  isMemberBusy(member: SwarmMember): boolean {
+    return member.state === 'working' || this.delivering.has(member.id);
+  }
+
+  // Sessions -------------------------------------------------------------------------------------
+
+  async createSwarm(input: { title: string; objective: string; repoPath: string; targetBranch?: string; mode?: 'swarm' | 'teamwork' }): Promise<SwarmSession> {
+    const inspected = await inspectGitRepo(input.repoPath);
+    if (!inspected.ok || !inspected.isGitRepo || !inspected.rootPath || !inspected.head) {
+      throw new OrchestrationError('invalid_argument', `${input.repoPath} 不是带提交的 Git 仓库。`);
+    }
+    const targetBranch = input.targetBranch?.trim() || inspected.branch;
+    if (!targetBranch) throw new OrchestrationError('invalid_argument', '主仓处于分离 HEAD，请指定 targetBranch。');
+    const at = this.iso();
+    const session: SwarmSession = {
+      id: swarmId('sw'),
+      mode: input.mode ?? 'swarm',
+      phase: 'executing',
+      title: input.title.trim().slice(0, 120) || 'Swarm',
+      objective: input.objective.trim().slice(0, 4_000),
+      repoRootPath: inspected.rootPath,
+      targetBranch,
+      integrationBranch: null,
+      integrationWorktreePath: null,
+      integrationBaseCommit: null,
+      channels: [{ name: SWARM_MAIN_CHANNEL, topic: 'Team board', createdBy: 'host', archived: false, createdAt: at }],
+      authorCliHistory: [],
+      landingGate: emptyGate(),
+      peerWakeCounts: {},
+      budget: { maxTurnsWarning: this.deps.maxTurnsWarning ?? DEFAULT_MAX_TURNS_WARNING, totalTurns: 0, startedAt: at, warnedAt: null },
+      nextSeq: 1,
+      createdAt: at,
+      updatedAt: at,
+      hostId: 'local',
+    };
+    this.store.insertSession(session);
+    await this.store.flushDurable();
+    this.changed(session.id, 'swarm:created');
+    return session;
+  }
+
+  status(swarmIdValue: string): Record<string, unknown> {
+    const session = this.requireSession(swarmIdValue);
+    return {
+      id: session.id,
+      title: session.title,
+      phase: session.phase,
+      objective: session.objective,
+      targetBranch: session.targetBranch,
+      integrationBranch: session.integrationBranch,
+      authorCliHistory: session.authorCliHistory,
+      budget: session.budget,
+      landingGate: session.landingGate,
+      lastSeq: session.nextSeq - 1,
+      members: this.store.listMembers(session.id).filter((m) => m.state !== 'killed').map((m) => ({
+        name: m.name,
+        roleKind: m.roleKind,
+        state: this.delivering.has(m.id) && m.state !== 'working' ? 'working' : m.state,
+        cli: m.cliId,
+        model: m.model,
+        readOnly: m.readOnly,
+        workspace: m.workspaceMode,
+        worktreePath: m.worktreePath,
+        channels: m.channels,
+        pendingWakes: m.pendingWakeSeqs.length,
+        pendingConflicts: m.pendingConflicts.map((c) => c.file),
+        turnCount: m.turnCount,
+        lastOutcomeUnknown: m.lastOutcomeUnknown,
+        lastError: m.lastError,
+        lastTurnText: m.lastTurnText ? tail(m.lastTurnText, 400) : null,
+      })),
+    };
+  }
+
+  // Members --------------------------------------------------------------------------------------
+
+  private ensureChannels(session: SwarmSession, names: readonly string[], createdBy: string): string[] {
+    const clean = [...new Set(names.map((n) => String(n).trim().toLowerCase().replace(/^#/, '')).filter(Boolean))];
+    for (const name of clean) {
+      if (!SWARM_NAME_PATTERN.test(name)) throw new OrchestrationError('invalid_argument', `频道名无效：${name}`);
+      if (!session.channels.some((c) => c.name === name)) {
+        const channel: SwarmChannel = { name, topic: '', createdBy, archived: false, createdAt: this.iso() };
+        session.channels.push(channel);
+      }
+    }
+    return clean.filter((n) => n !== SWARM_MAIN_CHANNEL);
+  }
+
+  /** `swarm(action="add")`: a persistent named member that lives until `kill`, briefed on the board. */
+  async addMember(caller: SwarmCaller, input: AddMemberInput): Promise<SwarmMember> {
+    const session = this.requireSession(caller.swarmId);
+    const name = String(input.name ?? '').trim().toLowerCase();
+    if (!SWARM_NAME_PATTERN.test(name) || SWARM_RESERVED_NAMES.has(name)) {
+      throw new OrchestrationError('invalid_argument', `成员名无效或被保留：${input.name}`);
+    }
+    if (this.store.findMember(session.id, name)) throw new OrchestrationError('invalid_argument', `已有成员 @${name}。`);
+    const brief = String(input.brief ?? '').trim();
+    if (!brief) throw new OrchestrationError('invalid_argument', 'add 需要 brief。');
+    const readOnly = input.readOnly === true;
+    const workspaceMode = input.workspace ?? (readOnly ? 'inherit' : 'worktree');
+    if (!readOnly && workspaceMode !== 'worktree') {
+      throw new OrchestrationError('invalid_argument', '可写成员必须使用独立 worktree（单写者，I1）。');
+    }
+    const cliId = String(input.cli ?? '').trim();
+    const policy: AgentSessionPolicy = readOnly ? 'read-only' : 'workspace-write';
+    const refusal = headlessWorkerSupportError(cliId, policy);
+    if (refusal) throw new OrchestrationError('invalid_argument', refusal.message);
+    if (!this.availableClis().includes(cliId)) throw new OrchestrationError('invalid_argument', `本机未安装或未启用 ${cliId}。`);
+
+    const memberId = swarmId('swm');
+    let cwd = session.repoRootPath;
+    let worktree: { worktreePath: string | null; branch: string | null; baseCommit: string | null; ownsBranch: boolean } = {
+      worktreePath: null, branch: null, baseCommit: null, ownsBranch: false,
+    };
+    if (workspaceMode === 'worktree') {
+      const placed = await prepareWorkerWorktreePlacement({
+        baseCwd: session.repoRootPath,
+        taskId: memberId,
+        name: `swarm-${name}`,
+        worktree: true,
+        baseBranch: session.integrationBranch ?? session.targetBranch,
+      });
+      if (!placed.worktreePath) throw new OrchestrationError('worktree_failed', '无法为成员创建 worktree。');
+      cwd = placed.worktreePath;
+      worktree = { worktreePath: placed.worktreePath, branch: placed.branch, baseCommit: placed.baseCommit, ownsBranch: placed.ownsBranch };
+    } else if (input.inheritFrom) {
+      const source = this.requireMember(session.id, input.inheritFrom);
+      if (!source.worktreePath) throw new OrchestrationError('invalid_argument', `@${source.name} 没有独立 worktree 可继承。`);
+      cwd = source.worktreePath;
+    } else if (session.integrationWorktreePath) {
+      cwd = session.integrationWorktreePath;
+    }
+
+    const at = this.iso();
+    const member: SwarmMember = {
+      id: memberId, swarmId: session.id, name, roleKind: 'member', state: 'waiting', cliId,
+      model: input.model?.trim() || null, effort: input.effort?.trim() || null, authorCliHistory: readOnly ? [] : [cliId],
+      readOnly, workspaceMode, cwd, ...worktree, pendingConflicts: [], channels: [], brief,
+      providerSessionId: null, lastSeenSeq: 0, pendingWakeSeqs: [], lastOutcomeUnknown: false, lastError: null,
+      lastTurnText: null, turnCount: 0, postsThisTurn: 0, reviewHeadCommit: null, createdAt: at, updatedAt: at, killedAt: null,
+    };
+    this.store.runMutation(() => {
+      member.channels = this.ensureChannels(session, input.channels ?? [], caller.name);
+      this.store.insertMember(member);
+    });
+    this.postMessage(caller, { text: `@${name} ${brief}` });
+    this.changed(session.id, 'member:added');
+    return member;
+  }
+
+  /** Creates the one-shot exit reviewer (§5.3); only `SwarmLanding` calls this. */
+  addBlindReviewer(session: SwarmSession, input: { cliId: string; cwd: string; headCommit: string; brief: string }): SwarmMember {
+    const at = this.iso();
+    const member: SwarmMember = {
+      id: swarmId('swm'), swarmId: session.id, name: `gate-review-${randomUUID().slice(0, 6)}`, roleKind: 'blind-reviewer',
+      state: 'waiting', cliId: input.cliId, model: null, effort: null, authorCliHistory: [], readOnly: true,
+      workspaceMode: 'inherit', cwd: input.cwd, worktreePath: null, branch: null, ownsBranch: false, baseCommit: null,
+      pendingConflicts: [], channels: [], brief: input.brief, providerSessionId: null, lastSeenSeq: 0, pendingWakeSeqs: [],
+      lastOutcomeUnknown: false, lastError: null, lastTurnText: null, turnCount: 0, postsThisTurn: 0,
+      reviewHeadCommit: input.headCommit, createdAt: at, updatedAt: at, killedAt: null,
+    };
+    this.store.runMutation(() => {
+      this.store.insertMember(member);
+      const post = this.store.appendPost(session, {
+        channel: SWARM_MAIN_CHANNEL, from: 'host', text: input.brief, mentions: [member.name], channelMentions: [], refs: [],
+        isDone: false, blindScopeMemberId: member.id,
+      });
+      member.pendingWakeSeqs.push(post.seq);
+      this.notifyWaiters(post);
+    });
+    this.pump(member.id);
+    return member;
+  }
+
+  /** `swarm(action="kill")`: ends the member for good; its worktree goes unless it holds unlanded work. */
+  async killMember(swarmIdValue: string, name: string, opts: { force?: boolean } = {}): Promise<void> {
+    const member = this.requireMember(swarmIdValue, name);
+    await this.stopRuntime(member.id);
+    if (member.worktreePath) {
+      await removeOwnedWorkerWorktree({
+        worktreePath: member.worktreePath,
+        repoRootPath: this.requireSession(swarmIdValue).repoRootPath,
+        force: opts.force === true,
+        deleteBranch: member.ownsBranch ? member.branch : null,
+        // Without force, `git branch -d` keeps a branch that holds commits nobody merged.
+        expectedBranchOid: opts.force ? null : member.baseCommit,
+      });
+    }
+    await this.retireMember(member, 'killed');
+  }
+
+  /** Marks a member killed without touching Git (blind reviewers clean up their own snapshot). */
+  async retireMember(member: SwarmMember, reason: string): Promise<void> {
+    await this.stopRuntime(member.id);
+    this.store.runMutation(() => {
+      member.state = 'killed';
+      member.killedAt = this.iso();
+      member.updatedAt = member.killedAt;
+      member.pendingWakeSeqs = [];
+    });
+    await this.store.flushDurable();
+    this.changed(member.swarmId, `member:${reason}`);
+  }
+
+  private async stopRuntime(memberId: string): Promise<void> {
+    const rt = this.runtime.get(memberId);
+    if (!rt) return;
+    this.runtime.delete(memberId);
+    this.tokens.delete(rt.token);
+    await rt.driver.close(true).catch(() => undefined);
+  }
+
+  /** Lets a member that has been idle for `idleMs` go dormant; a later `@name` resumes its conversation. */
+  async stopIdleMembers(idleMs: number): Promise<string[]> {
+    const stopped: string[] = [];
+    for (const session of this.store.listSessions()) {
+      for (const member of this.store.listMembers(session.id)) {
+        if (member.state !== 'waiting' || this.delivering.has(member.id) || member.roleKind !== 'member') continue;
+        if (this.now() - Date.parse(member.updatedAt) < idleMs || !member.providerSessionId) continue;
+        await this.stopRuntime(member.id);
+        this.store.runMutation(() => {
+          member.state = 'stopped';
+          member.updatedAt = this.iso();
+        });
+        stopped.push(member.name);
+      }
+    }
+    return stopped;
+  }
+
+  // Board ----------------------------------------------------------------------------------------
+
+  /** `post_message`: records a post and rings every doorbell it names, behind the four guards (§5.2). */
+  postMessage(caller: SwarmCaller, input: { text: string; channel?: string; replyTo?: number }): {
+    seq: number; woke: string[]; wokeCoordinator: boolean; skipped: Array<{ target: string; reason: string }>; pingPongLimited: string[];
+  } {
+    const session = this.requireSession(caller.swarmId);
+    const text = String(input.text ?? '').trim().slice(0, 20_000);
+    if (!text) throw new OrchestrationError('invalid_argument', 'post_message 需要 text。');
+    const member = caller.memberId ? this.store.getMember(caller.memberId) ?? null : null;
+    const channel = String(input.channel ?? SWARM_MAIN_CHANNEL).trim().toLowerCase().replace(/^#/, '') || SWARM_MAIN_CHANNEL;
+    if (!session.channels.some((c) => c.name === channel)) throw new OrchestrationError('invalid_argument', `频道 #${channel} 不存在。`);
+    if (caller.role === 'member' && channel !== SWARM_MAIN_CHANNEL && !member?.channels.includes(channel)) {
+      throw new OrchestrationError('operation_rejected', `@${caller.name} 未订阅 #${channel}。`);
+    }
+    const blind = caller.role === 'blind-reviewer';
+    const parsed = parsePostText(text);
+    const resolution = blind
+      ? { members: [], coordinator: true, skipped: [] }
+      : resolveWakeTargets({ author: caller, parsed, members: this.store.listMembers(session.id) });
+    return this.store.runMutation(() => {
+      const { allowed, tripped } = applyPeerWakeLimit(session, caller, resolution.members, this.deps.peerWakeLimit ?? DEFAULT_PEER_WAKE_LIMIT);
+      const post = this.store.appendPost(session, {
+        channel: blind ? SWARM_MAIN_CHANNEL : channel,
+        from: caller.name,
+        text,
+        mentions: blind ? [...new Set(['coordinator', ...parsed.mentions])] : parsed.mentions,
+        channelMentions: blind ? [] : parsed.channelMentions,
+        refs: parsed.refs,
+        isDone: parsed.isDone,
+        ...(Number.isSafeInteger(input.replyTo) && (input.replyTo as number) > 0 ? { replyToSeq: input.replyTo } : {}),
+        ...(blind && member ? { blindScopeMemberId: member.id } : {}),
+      });
+      if (member) {
+        member.postsThisTurn += 1;
+        member.updatedAt = post.createdAt;
+      }
+      session.updatedAt = post.createdAt;
+      for (const name of allowed) this.enqueueWake(session.id, name, post.seq);
+      this.notifyWaiters(post);
+      if (tripped.length > 0) {
+        this.hostPost(session, `@coordinator [ping-pong limit] @${caller.name} 与 ${tripped.map((n) => `@${n}`).join(' ')} 已连续互相唤醒 ${this.deps.peerWakeLimit ?? DEFAULT_PEER_WAKE_LIMIT} 次，本次未唤醒对方（#${post.seq}）。请裁决后再 @ 他们。`);
+      }
+      this.changed(session.id, 'board:post');
+      return { seq: post.seq, woke: allowed, wokeCoordinator: resolution.coordinator, skipped: resolution.skipped, pingPongLimited: tripped };
+    });
+  }
+
+  /** A host notice. It wakes the coordinator through its mentions and only the members named in `wake`. */
+  hostPost(session: SwarmSession, text: string, opts: { wake?: readonly string[]; blindScopeMemberId?: string } = {}): SwarmPost {
+    return this.store.runMutation(() => {
+      const parsed = parsePostText(text);
+      const post = this.store.appendPost(session, {
+        channel: SWARM_MAIN_CHANNEL, from: 'host', text, mentions: parsed.mentions, channelMentions: [], refs: parsed.refs,
+        isDone: false, ...(opts.blindScopeMemberId ? { blindScopeMemberId: opts.blindScopeMemberId } : {}),
+      });
+      for (const name of opts.wake ?? []) this.enqueueWake(session.id, name, post.seq);
+      this.notifyWaiters(post);
+      this.changed(session.id, 'board:host');
+      return post;
+    });
+  }
+
+  private enqueueWake(swarmIdValue: string, name: string, seq: number): void {
+    const member = this.store.findMember(swarmIdValue, name);
+    if (!member) return;
+    if (!member.pendingWakeSeqs.includes(seq)) member.pendingWakeSeqs.push(seq);
+    this.pump(member.id);
+  }
+
+  readBoard(caller: SwarmCaller, input: { channel?: string; since?: number; seqs?: number[]; limit?: number }): SwarmPost[] {
+    const session = this.requireSession(caller.swarmId);
+    const member = caller.memberId ? this.store.getMember(caller.memberId) ?? null : null;
+    const channel = input.channel === undefined ? null : String(input.channel).replace(/^#/, '').toLowerCase();
+    const limit = Math.max(1, Math.min(200, Math.floor(Number(input.limit) || 50)));
+    const seqs = Array.isArray(input.seqs) ? new Set(input.seqs.map(Number)) : null;
+    const since = Number(input.since) || 0;
+    const visible = this.store.listPosts(session.id).filter((p) => canSeePost(p, caller, member) &&
+      (seqs ? seqs.has(p.seq) : p.seq > since) && (!channel || channel === '*' || p.channel === channel));
+    return seqs ? visible : visible.slice(-limit);
+  }
+
+  /** `board_wait`: resolves with the first visible posts after `since` that concern the caller. */
+  boardWait(caller: SwarmCaller, input: { since?: number; channel?: string; mentionsOnly?: boolean; timeoutMs?: number }, signal?: AbortSignal): Promise<SwarmPost[]> {
+    const session = this.requireSession(caller.swarmId);
+    const member = caller.memberId ? this.store.getMember(caller.memberId) ?? null : null;
+    const since = Number(input.since) || 0;
+    const channel = input.channel ? String(input.channel).replace(/^#/, '').toLowerCase() : null;
+    const mentionsOnly = input.mentionsOnly !== false;
+    const self = caller.role === 'user' ? 'coordinator' : caller.name;
+    const match = (p: SwarmPost) => p.seq > since && p.from !== caller.name && canSeePost(p, caller, member) &&
+      (!channel || p.channel === channel) &&
+      (!mentionsOnly || p.mentions.includes(self) || (caller.role === 'member' && Boolean(member?.pendingWakeSeqs.includes(p.seq))));
+    const ready = this.store.listPosts(session.id).filter(match);
+    if (ready.length > 0 || this.disposed) return Promise.resolve(ready);
+    const timeoutMs = Math.max(0, Math.min(MAX_BOARD_WAIT_MS, Number(input.timeoutMs) || DEFAULT_BOARD_WAIT_MS));
+    return new Promise((resolve) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const waiter: BoardWaiter = {
+        swarmId: session.id,
+        match,
+        resolve: (posts) => {
+          if (timer) clearTimeout(timer);
+          this.waiters.delete(waiter);
+          signal?.removeEventListener('abort', onAbort);
+          resolve(posts);
+        },
+      };
+      const onAbort = () => waiter.resolve([]);
+      timer = setTimeout(() => waiter.resolve([]), timeoutMs);
+      signal?.addEventListener('abort', onAbort, { once: true });
+      this.waiters.add(waiter);
+    });
+  }
+
+  private notifyWaiters(post: SwarmPost): void {
+    for (const waiter of [...this.waiters]) {
+      if (waiter.swarmId === post.swarmId && waiter.match(post)) waiter.resolve([post]);
+    }
+  }
+
+  // Turn delivery --------------------------------------------------------------------------------
+
+  /** Delivers pending wakes once the member is idle; posts that arrive mid-turn wait for its end. */
+  pump(memberId: string): void {
+    if (this.disposed) return;
+    setImmediate(() => { void this.deliver(memberId); });
+  }
+
+  private async deliver(memberId: string): Promise<void> {
+    if (this.disposed || this.delivering.has(memberId)) return;
+    const member = this.store.getMember(memberId);
+    if (!member || member.state === 'killed' || member.state === 'working' || member.pendingWakeSeqs.length === 0) return;
+    const session = this.store.getSession(member.swarmId);
+    if (!session) return;
+    this.delivering.add(memberId);
+    let seqs: number[] = [];
+    let failed = false;
+    try {
+      const rt = this.runtime.get(memberId) ?? await this.startDriver(session, member);
+      seqs = [...member.pendingWakeSeqs];
+      const turnKey = `${member.id}:${member.turnCount + 1}:${randomUUID().slice(0, 8)}`;
+      const prompt = this.composePrompt(session, member, seqs, rt.needsPreamble);
+      this.store.runMutation(() => {
+        member.state = 'working';
+        member.pendingWakeSeqs = member.pendingWakeSeqs.filter((s) => !seqs.includes(s));
+        member.postsThisTurn = 0;
+        member.lastSeenSeq = Math.max(member.lastSeenSeq, session.nextSeq - 1);
+        member.lastError = null;
+        member.updatedAt = this.iso();
+      });
+      rt.turnKey = turnKey;
+      rt.needsPreamble = false;
+      await this.store.flushDurable();
+      const delivery = await rt.driver.startTurn({ turnKey, prompt });
+      if (delivery.status === 'accepted') return;
+      failed = true;
+      const lost = delivery.status === 'unknown_acceptance';
+      this.store.runMutation(() => {
+        if (rt.turnKey === turnKey) rt.turnKey = null;
+        if (member.state === 'working') member.state = 'waiting';
+        // Only a prompt the provider never took may be delivered again (I4).
+        if (lost) member.lastOutcomeUnknown = true;
+        else member.pendingWakeSeqs = [...new Set([...seqs, ...member.pendingWakeSeqs])];
+        member.lastError = delivery.reason;
+      });
+      this.hostPost(session, `@coordinator [delivery ${lost ? 'unknown' : 'failed'}] @${member.name}：${delivery.reason}${lost ? '（可能已开始执行，宿主不会重发；请先查看 status/diff）' : ''}`);
+    } catch (error) {
+      failed = true;
+      const reason = error instanceof Error ? error.message : String(error);
+      this.store.runMutation(() => {
+        if (member.state !== 'killed') member.state = 'stopped';
+        member.lastError = reason;
+      });
+      this.hostPost(session, `@coordinator [launch failed] @${member.name}（${member.cliId}）无法启动：${reason}`);
+    } finally {
+      this.delivering.delete(memberId);
+      const fresh = this.store.getMember(memberId);
+      if (fresh && fresh.state === 'waiting' && fresh.pendingWakeSeqs.length > 0 && !failed) this.pump(memberId);
+    }
+  }
+
+  private composePrompt(session: SwarmSession, member: SwarmMember, seqs: readonly number[], withPreamble: boolean): string {
+    const caller: SwarmCaller = { swarmId: session.id, role: member.roleKind, name: member.name, memberId: member.id };
+    const wanted = new Set(seqs);
+    const posts = this.store.listPosts(session.id)
+      .filter((p) => (wanted.has(p.seq) || p.seq > member.lastSeenSeq) && p.from !== member.name && canSeePost(p, caller, member))
+      .slice(-MAX_PROMPT_POSTS);
+    const board = formatPostsForPrompt(posts);
+    if (member.roleKind === 'blind-reviewer') return board;
+    const roster = this.store.listMembers(session.id).filter((m) => m.state !== 'killed' && m.roleKind === 'member');
+    return withPreamble ? `${buildMemberPreamble(session, member, roster)}\n\n${board}` : board;
+  }
+
+  private async startDriver(session: SwarmSession, member: SwarmMember): Promise<MemberRuntime> {
+    const caller: SwarmCaller = { swarmId: session.id, role: member.roleKind, name: member.name, memberId: member.id };
+    const token = this.issueToken(caller);
+    let rt: MemberRuntime | null = null;
+    const events: AgentSessionEvents = {
+      onTurnStarted: () => {},
+      onTurnCompleted: (turnKey, result) => this.onTurnCompleted(member.id, turnKey, result),
+      onRequest: (_turnKey, request) => this.onRequest(member.id, request),
+      onExit: (reason) => { if (rt) this.onDriverExit(member.id, rt, reason); },
+    };
+    // A blind reviewer works in a disposable snapshot whose integrity is checked afterwards, so a CLI
+    // without an enforced read-only tier may still review there; read-only teammates may not.
+    const policy: AgentSessionPolicy = !member.readOnly ? 'workspace-write'
+      : member.roleKind === 'blind-reviewer' && headlessWorkerSupportError(member.cliId, 'read-only') ? 'workspace-write' : 'read-only';
+    const driver = this.deps.launchDriver({
+      swarmId: session.id, memberId: member.id, memberName: member.name, roleKind: member.roleKind, cliId: member.cliId,
+      cwd: member.cwd, policy, credentials: { url: this.deps.endpointUrl(), token },
+      approvedTools: swarmApprovedTools(member.roleKind), requiredTool: SWARM_REQUIRED_TOOL, events,
+    });
+    rt = { driver, token, turnKey: null, needsPreamble: true };
+    this.runtime.set(member.id, rt);
+    const roster = this.store.listMembers(session.id).filter((m) => m.state !== 'killed' && m.roleKind === 'member');
+    const developerInstructions = member.roleKind === 'member' ? buildMemberPreamble(session, member, roster) : undefined;
+    const open = (resumeSessionId?: string) => driver.open({
+      cwd: member.cwd, model: member.model, effort: member.effort, policy,
+      ...(resumeSessionId ? { resumeSessionId } : {}),
+      ...(developerInstructions ? { developerInstructions } : {}),
+    });
+    try {
+      let sessionIdValue: string;
+      if (member.providerSessionId) {
+        try {
+          sessionIdValue = await open(member.providerSessionId);
+          rt.needsPreamble = false;
+        } catch (error) {
+          if (!driver.alive) throw error;
+          sessionIdValue = await open();
+        }
+      } else {
+        sessionIdValue = await open();
+      }
+      this.store.runMutation(() => {
+        member.providerSessionId = sessionIdValue;
+        if (member.state === 'stopped') member.state = 'waiting';
+      });
+      return rt;
+    } catch (error) {
+      if (this.runtime.get(member.id) === rt) this.runtime.delete(member.id);
+      this.tokens.delete(token);
+      await driver.close(true).catch(() => undefined);
+      throw error;
+    }
+  }
+
+  private onTurnCompleted(memberId: string, turnKey: string, result: AgentTurnResult): void {
+    const rt = this.runtime.get(memberId);
+    const member = this.store.getMember(memberId);
+    if (!rt || !member || rt.turnKey !== turnKey) return;
+    rt.turnKey = null;
+    const session = this.store.getSession(member.swarmId);
+    if (!session) return;
+    const silent = member.postsThisTurn === 0;
+    this.store.runMutation(() => {
+      if (member.state === 'working') member.state = 'waiting';
+      member.turnCount += 1;
+      member.lastTurnText = result.finalText ? tail(result.finalText, 2_000) : null;
+      member.lastError = result.error;
+      member.providerSessionId = rt.driver.sessionId ?? member.providerSessionId;
+      member.updatedAt = this.iso();
+      session.budget.totalTurns += 1;
+    });
+    if (member.roleKind === 'blind-reviewer') {
+      void this.landing.onBlindReviewerTurnEnded(member);
+    } else if (silent && member.state !== 'killed') {
+      const text = result.finalText ? tail(result.finalText.trim(), 600) : '(无输出)';
+      this.hostPost(session, `@coordinator [silent] @${member.name} 本轮结束但没有在看板发帖${result.error ? `（错误：${result.error}）` : ''}。末尾输出：${text}`);
+    }
+    if (session.budget.totalTurns >= session.budget.maxTurnsWarning && !session.budget.warnedAt) {
+      this.store.runMutation(() => { session.budget.warnedAt = this.iso(); });
+      this.hostPost(session, `@coordinator [budget] 本 Swarm 已累计 ${session.budget.totalTurns} 轮（软预算 ${session.budget.maxTurnsWarning}）。请主动收敛：落盘、验证并准备发布。`);
+    }
+    this.changed(session.id, 'member:turn-completed');
+    this.pump(memberId);
+  }
+
+  private onDriverExit(memberId: string, rt: MemberRuntime, reason: string): void {
+    if (this.runtime.get(memberId) !== rt) return;
+    this.runtime.delete(memberId);
+    this.tokens.delete(rt.token);
+    void rt.driver.close(true).catch(() => undefined);
+    const member = this.store.getMember(memberId);
+    if (!member || member.state === 'killed') return;
+    const session = this.store.getSession(member.swarmId);
+    const midTurn = member.state === 'working';
+    this.store.runMutation(() => {
+      member.state = 'stopped';
+      member.lastError = reason;
+      if (midTurn) member.lastOutcomeUnknown = true;
+      member.updatedAt = this.iso();
+    });
+    if (session && midTurn) {
+      this.hostPost(session, `@coordinator [exited] @${member.name} 的 ${member.cliId} 进程在本轮中退出：${reason}。结果未知，宿主不会重发；请查看改动后再 @ 它续做或 kill。`);
+    }
+    if (member.roleKind === 'blind-reviewer') void this.landing.onBlindReviewerTurnEnded(member);
+  }
+
+  private async onRequest(memberId: string, request: AgentRuntimeRequest): Promise<AgentRuntimeResponse> {
+    const member = this.store.getMember(memberId);
+    if (!member) return request.kind === 'question' ? { answers: {} } : { decision: 'decline', reason: UNATTENDED_DECLINE };
+    if (request.kind !== 'question') {
+      const verdict = this.answerApprovalByPolicy(member, request);
+      if (verdict) return verdict;
+    }
+    if (this.deps.onMemberRequest) return this.deps.onMemberRequest(member, request);
+    return request.kind === 'question' ? { answers: {} } : { decision: 'decline', reason: UNATTENDED_DECLINE };
+  }
+
+  /**
+   * The unattended policy answer for one approval request, or null when it must wait for the
+   * person's `onMemberRequest` hook (unreachable with the unattended Swarm settings, kept for
+   * the S2 wiring). Confined writes and the read-only/verification whitelist accept; everything
+   * else declines with guidance the member can adapt to.
+   */
+  private answerApprovalByPolicy(member: SwarmMember, request: AgentRuntimeRequest): AgentRuntimeResponse | null {
+    const facts = permissionFactsFromRuntime(approvalToolName(request.method), request);
+    if (!member.readOnly && !confinedWriteProblem(facts, member.cwd)) return { decision: 'accept' };
+    const session = this.store.getSession(member.swarmId);
+    const verificationCommands = session
+      ? (this.verificationConfig(session.repoRootPath)?.commands ?? []).map((c) => c.command)
+      : [];
+    const decision = evaluatePermissionRequest(facts, {
+      settings: SWARM_PERMISSION_SETTINGS,
+      // Every member workspace is confined to its own root: a member's worktree, the teammate's
+      // worktree it inherits, or the blind reviewer's disposable copy.
+      worktreePath: member.cwd,
+      verificationCommands,
+      blockedInstruction: verificationCommands.length
+        ? `Repository checks run only exactly as configured: ${verificationCommands.map((c) => `\`${c}\``).join(', ')} — nothing chained or appended. Otherwise post @coordinator on the board naming the exact command or access you need.`
+        : 'If the work cannot continue without it, post @coordinator on the board naming the exact command or access you need.',
+    });
+    if (decision.decision === 'allow') return { decision: 'accept' };
+    if (decision.decision === 'deny') {
+      // Unattended debugging needs a trail: one line per auto-denial, args already redacted.
+      console.warn(`[swarm] auto-denied ${facts.toolName} for @${member.name}: ${decision.reason}`);
+      return { decision: 'decline', reason: decision.guidance ?? decision.reason };
+    }
+    return null;
+  }
+}
