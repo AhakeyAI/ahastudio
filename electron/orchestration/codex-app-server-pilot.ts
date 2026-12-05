@@ -3,6 +3,7 @@ import { existsSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
+import { StringDecoder } from 'node:string_decoder';
 import { augmentedPath, resolveBinaryFromPath } from '../bin-resolve.js';
 import type {
   AgentGoalStatus, AgentOutputSlice, AgentSessionDriver, AgentSessionEvents, AgentSessionGoal, AgentSessionPolicy,
@@ -11,7 +12,9 @@ import type {
 import { MCP_TOOL_PERMISSIONS, mcpSubWorkerTools, mcpToolsForRole, type McpToolRole } from './mcp-tool-permissions.js';
 import { spawnWindowsCodexJob } from './windows-codex-job.js';
 import { SPAWN_AGENT_PROCESS_GROUP, killProcessTree, markProcessGroupLeader } from '../agent-drivers/process-tree.js';
-import { ahaMcpSecrets, redactSecrets, redactTimelineEvent } from '../agent-drivers/secret-redaction.js';
+import {
+  RedactedOutputBuffer, StreamingSecretRedactor, ahaMcpSecrets, redactSecrets, redactTimelineEvent,
+} from '../agent-drivers/secret-redaction.js';
 import type {
   WorkerTimelineEvent, WorkerTimelineFileChange, WorkerTimelineItemStatus, WorkerTimelineItemUpdate,
 } from './worker-timeline.js';
@@ -389,9 +392,9 @@ export class CodexAppServerPilot implements AgentSessionDriver {
   private network = false;
   private threadId: string | null = null;
   private active: ActiveTurn | null = null;
-  private output = '';
-  private stderrTail = Buffer.alloc(0);
-  private offset = 0;
+  private readonly outputBuffer: RedactedOutputBuffer;
+  private stderrTail = '';
+  private readonly stderrRedactor: StreamingSecretRedactor;
   private outputTurnKey: string | null = null;
   private disconnected = false;
   private stopping = false;
@@ -410,6 +413,7 @@ export class CodexAppServerPilot implements AgentSessionDriver {
     private readonly requiredMcpTool: string | null = 'report_done',
     private readonly diagnostics = false,
   ) {
+    this.outputBuffer = new RedactedOutputBuffer(secrets, OUTPUT_LIMIT);
     this.childClosed = new Promise((resolve) => {
       child.once('close', (code, signal) => {
         resolve();
@@ -422,10 +426,12 @@ export class CodexAppServerPilot implements AgentSessionDriver {
     });
     child.stdin.on('error', () => this.transportLost('Codex app-server stdin disconnected'));
     child.stdout.on('error', () => this.transportLost('Codex app-server stdout disconnected'));
-    const stderrCapacity = STDERR_LIMIT + secrets.reduce((max, secret) => Math.max(max, Buffer.byteLength(secret)), 0);
-    child.stderr.on('data', (chunk: Buffer) => {
-      this.stderrTail = Buffer.concat([this.stderrTail, chunk.subarray(-stderrCapacity)])
-        .subarray(-stderrCapacity);
+    // Redact while streaming so the bounded tail never keeps a fragment of a cut-off secret.
+    this.stderrRedactor = new StreamingSecretRedactor(secrets);
+    const stderrDecoder = new StringDecoder('utf8');
+    child.stderr.on('data', (chunk: Buffer | string) => {
+      const text = typeof chunk === 'string' ? chunk : stderrDecoder.write(chunk);
+      this.stderrTail = (this.stderrTail + this.stderrRedactor.push(text)).slice(-STDERR_LIMIT);
     });
     const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
     lines.on('line', (line) => {
@@ -573,8 +579,7 @@ export class CodexAppServerPilot implements AgentSessionDriver {
     this.active = turn;
     if (this.outputTurnKey !== turnKey) {
       this.outputTurnKey = turnKey;
-      this.output = '';
-      this.offset = 0;
+      this.outputBuffer.reset();
     }
     try {
       const result = object(await this.request('turn/start', {
@@ -605,15 +610,7 @@ export class CodexAppServerPilot implements AgentSessionDriver {
 
   read(turnKey: string, cursor = 0, limit = 8_000, screen = false): AgentOutputSlice | null {
     if (this.outputTurnKey !== turnKey) return null;
-    const safe = this.redact(this.output);
-    const start = screen ? this.offset : Math.min(Math.max(Math.floor(cursor), this.offset), this.offset + safe.length);
-    limit = Math.max(1, Math.min(256_000, Math.floor(limit)));
-    const text = safe.slice(start - this.offset, screen ? undefined : start - this.offset + limit);
-    return {
-      screen, text, cursor: start, nextCursor: start + text.length, truncated: cursor < this.offset,
-      hasMore: start + text.length < this.offset + safe.length,
-      alive: this.alive, exitCode: this.child.exitCode,
-    };
+    return { screen, ...this.outputBuffer.slice(cursor, limit, screen), alive: this.alive, exitCode: this.child.exitCode };
   }
 
   async steer(expectedTurnId: string, text: string): Promise<{ turnId: string }> {
@@ -676,8 +673,7 @@ export class CodexAppServerPilot implements AgentSessionDriver {
     this.active = turn;
     if (this.outputTurnKey !== turnKey) {
       this.outputTurnKey = turnKey;
-      this.output = '';
-      this.offset = 0;
+      this.outputBuffer.reset();
     }
     try {
       await this.request('thread/compact/start', { threadId: this.threadId });
@@ -916,6 +912,7 @@ export class CodexAppServerPilot implements AgentSessionDriver {
 
   private finishTurn(turn: ActiveTurn): void {
     if (this.active === turn) this.active = null;
+    if (this.outputTurnKey === turn.turnKey) this.outputBuffer.settle();
     turn.ended.abort();
     turn.finish();
   }
@@ -923,7 +920,7 @@ export class CodexAppServerPilot implements AgentSessionDriver {
   private withStderr(reason: string): string {
     const safeReason = this.redact(reason);
     if (safeReason.includes('\nCodex stderr:\n')) return safeReason;
-    const tail = Buffer.from(this.redact(this.stderrTail.toString('utf8')))
+    const tail = Buffer.from(this.redact(this.stderrTail + this.stderrRedactor.peek()))
       .subarray(-STDERR_LIMIT).toString('utf8').trim();
     return tail ? `${safeReason}\nCodex stderr:\n${tail}` : safeReason;
   }
@@ -941,15 +938,7 @@ export class CodexAppServerPilot implements AgentSessionDriver {
   }
 
   private append(text: string): void {
-    this.output += text;
-    if (this.output.length > OUTPUT_LIMIT) {
-      if (this.secrets.length > 0) this.output = this.redact(this.output);
-      const overflow = this.output.length - OUTPUT_LIMIT;
-      if (overflow > 0) {
-        this.offset += overflow;
-        this.output = this.output.slice(overflow);
-      }
-    }
+    this.outputBuffer.append(text);
   }
 
   private async askUser(turn: ActiveTurn, method: string, params: Obj): Promise<Record<string, string[]> | null> {

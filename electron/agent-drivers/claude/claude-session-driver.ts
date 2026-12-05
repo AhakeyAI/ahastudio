@@ -19,7 +19,7 @@ import type { CodexModelOption } from '../../orchestration/codex-catalog.js';
 import { AHA_TOOL_DENIED, ahaToolDecision, parseAhaMcpToolName } from '../../orchestration/headless-workers.js';
 import type { WorkerTimelineEvent } from '../../orchestration/worker-timeline.js';
 import { AgentProcessHandle, type AgentChild } from '../agent-process.js';
-import { maxSecretLength, redactAgentQuestions, redactSecrets, redactTimelineEvent } from '../secret-redaction.js';
+import { RedactedOutputBuffer, redactAgentQuestions, redactSecrets, redactTimelineEvent } from '../secret-redaction.js';
 import { driverCapabilities } from '../driver-capabilities.js';
 import {
   JsonlRpc,
@@ -183,8 +183,7 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
   private currentModel: string | null = null;
   private currentEffort: string | null = null;
   private active: ClaudeTurn | null = null;
-  private output = '';
-  private offset = 0;
+  private readonly outputBuffer: RedactedOutputBuffer;
   private outputTurnKey: string | null = null;
   private disconnected = false;
   private stopping = false;
@@ -202,7 +201,8 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
     this.setupTimeoutMs = options.setupTimeoutMs ?? 60_000;
     this.ahaMcp = options.ahaMcp ?? null;
     this.secrets = options.secrets ?? [];
-    this.proc = new AgentProcessHandle(child, maxSecretLength(this.secrets));
+    this.outputBuffer = new RedactedOutputBuffer(this.secrets, OUTPUT_LIMIT);
+    this.proc = new AgentProcessHandle(child, this.secrets);
     this.rpc = new JsonlRpc(child.stdout, child.stdin, CLAUDE_CONTROL_ENVELOPE, {
       onRecord: (record) => this.receive(record),
       onClose: () => {
@@ -400,22 +400,7 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
 
   read(turnKey: string, cursor = 0, limit = 8_000, screen = false): AgentOutputSlice | null {
     if (this.outputTurnKey !== turnKey) return null;
-    const safe = this.redact(this.output);
-    const start = screen
-      ? this.offset
-      : Math.min(Math.max(Math.floor(cursor), this.offset), this.offset + safe.length);
-    const size = Math.max(1, Math.min(256_000, Math.floor(limit)));
-    const slice = safe.slice(start - this.offset, screen ? undefined : start - this.offset + size);
-    return {
-      screen,
-      text: slice,
-      cursor: start,
-      nextCursor: start + slice.length,
-      truncated: cursor < this.offset,
-      hasMore: start + slice.length < this.offset + safe.length,
-      alive: this.alive,
-      exitCode: this.proc.exitCode,
-    };
+    return { screen, ...this.outputBuffer.slice(cursor, limit, screen), alive: this.alive, exitCode: this.proc.exitCode };
   }
 
   redactText(value: string): string {
@@ -548,8 +533,7 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
     this.active = turn;
     if (this.outputTurnKey !== input.turnKey) {
       this.outputTurnKey = input.turnKey;
-      this.output = '';
-      this.offset = 0;
+      this.outputBuffer.reset();
     }
 
     try {
@@ -1470,6 +1454,7 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
   private dropTurn(turn: ClaudeTurn): void {
     turn.steer?.settle('本轮已结束，引导未发送');
     if (this.active === turn) this.active = null;
+    if (this.outputTurnKey === turn.turnKey) this.outputBuffer.settle();
     turn.onEvidence = null;
     turn.finish();
   }
@@ -1498,15 +1483,7 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
   }
 
   private append(chunk: string): void {
-    this.output += chunk;
-    if (this.output.length > OUTPUT_LIMIT) {
-      if (this.secrets.length > 0) this.output = this.redact(this.output);
-      const overflow = this.output.length - OUTPUT_LIMIT;
-      if (overflow > 0) {
-        this.offset += overflow;
-        this.output = this.output.slice(overflow);
-      }
-    }
+    this.outputBuffer.append(chunk);
   }
 }
 

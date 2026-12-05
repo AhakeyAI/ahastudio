@@ -4,6 +4,7 @@ import { win32 } from 'node:path';
 import { augmentedPath, resolveBinaryFromPath } from '../bin-resolve.js';
 import { spawnWindowsCodexJob } from '../orchestration/windows-codex-job.js';
 import { SPAWN_AGENT_PROCESS_GROUP, killProcessTree, markProcessGroupLeader } from './process-tree.js';
+import { StreamingSecretRedactor } from './secret-redaction.js';
 
 export type AgentChild = ChildProcessWithoutNullStreams;
 
@@ -70,15 +71,16 @@ const CHILD_CLOSE_TIMEOUT_MS = 3_000;
 /** Lifecycle shared by drivers: bounded stderr for failure messages and a bounded, idempotent teardown. */
 export class AgentProcessHandle {
   private stderr = '';
-  private readonly stderrCapacity: number;
+  private readonly stderrRedactor: StreamingSecretRedactor;
   private closePromise: Promise<void> | null = null;
   readonly closed: Promise<{ code: number | null; signal: string | null }>;
 
-  constructor(readonly child: AgentChild, stderrExtraChars = 0) {
-    this.stderrCapacity = STDERR_LIMIT + Math.max(0, Math.floor(stderrExtraChars));
+  /** `secrets` are redacted as stderr streams in, so the bounded tail never keeps a secret fragment. */
+  constructor(readonly child: AgentChild, secrets: readonly string[] = []) {
+    this.stderrRedactor = new StreamingSecretRedactor(secrets);
     child.stderr.setEncoding('utf8');
     child.stderr.on('data', (chunk: string) => {
-      this.stderr = (this.stderr + chunk).slice(-this.stderrCapacity);
+      this.stderr = (this.stderr + this.stderrRedactor.push(chunk)).slice(-STDERR_LIMIT);
     });
     child.stderr.on('error', () => {});
     child.stdin.on('error', () => {});
@@ -97,7 +99,7 @@ export class AgentProcessHandle {
   }
 
   stderrTail(redact: (text: string) => string = (text) => text): string {
-    return redact(this.stderr).slice(-STDERR_LIMIT).trim();
+    return redact(this.stderr + this.stderrRedactor.peek()).slice(-STDERR_LIMIT).trim();
   }
 
   withStderr(reason: string, redact?: (text: string) => string): string {

@@ -18,8 +18,9 @@ import { CLAUDE_AHA_MCP_HOOK_ID } from '../dist-electron/agent-drivers/claude/cl
 import { ClaudeSessionDriver } from '../dist-electron/agent-drivers/claude/claude-session-driver.js';
 import { launchHeadlessWorkerDriver, nativeDriverEntries } from '../dist-electron/agent-drivers/driver-registry.js';
 import {
+  RedactedOutputBuffer,
+  StreamingSecretRedactor,
   ahaMcpSecrets,
-  maxSecretLength,
   redactAgentQuestions,
   redactSecrets,
   redactTimelineEvent,
@@ -403,8 +404,7 @@ test('Kernel 1: ahaMcpSecrets supports AHA_SWARM_TOKEN and explicit extra secret
   assert.equal(redactedQuestions[0].options[0].label, 'Opt <redacted>');
   assert.equal(redactedQuestions[0].options[0].description, 'Desc <redacted>');
 
-  // AgentProcessHandle sized with maxSecretLength must not leak the trailing suffix of a secret
-  // straddling the 4 KiB stderr tail cut.
+  // AgentProcessHandle must not leak the trailing suffix of a secret straddling the 4 KiB stderr tail cut.
   const tok = 'aha_swarm_secret_token_9876543210abcdef';
   const fakeChild = Object.assign(new EventEmitter(), {
     stdin: new PassThrough(),
@@ -415,12 +415,111 @@ test('Kernel 1: ahaMcpSecrets supports AHA_SWARM_TOKEN and explicit extra secret
     pid: null,
     kill() {},
   });
-  const handle = new AgentProcessHandle(fakeChild, maxSecretLength([tok]));
+  const handle = new AgentProcessHandle(fakeChild, [tok]);
   fakeChild.stderr.write(tok + 'z'.repeat(4096 - 10));
   await new Promise((resolve) => setTimeout(resolve, 20));
   const stderrTail = handle.stderrTail((text) => redactSecrets(text, [tok]));
   assert.equal(stderrTail.includes(tok.slice(-10)), false, 'boundary-straddling secret suffix must not leak');
   assert.ok(stderrTail.length <= 4096);
+});
+
+/** Longest run of `secret` characters (any substring of length >= 8) that appears in `text`. */
+function longestLeakedFragment(text, secret) {
+  let worst = 0;
+  for (let i = 0; i < secret.length; i += 1) {
+    for (let j = Math.max(i + 8, i + worst + 1); j <= secret.length; j += 1) {
+      if (text.includes(secret.slice(i, j))) worst = j - i;
+      else break;
+    }
+  }
+  return worst;
+}
+
+function makeStderrChild() {
+  return Object.assign(new EventEmitter(), {
+    stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
+    exitCode: null, signalCode: null, pid: null, kill() {},
+  });
+}
+
+test('Kernel 1: StreamingSecretRedactor never emits a secret fragment across any chunk split', () => {
+  const long = 'a1b2c3d4'.repeat(8);
+  const short = long.slice(0, 20);
+  const secrets = [long, short, 'tok-<red'];
+  const body = `start ${long} mid ${short}x ${long}${long} tail <redacted> tok-<red end `;
+  // The stream ends inside a secret: that unfinished prefix stays held and is masked on flush.
+  const source = body + long.slice(0, 40);
+  const expected = redactSecrets(body, secrets) + '<redacted>';
+  for (let size = 1; size <= 70; size += 1) {
+    const stream = new StreamingSecretRedactor(secrets);
+    let out = '';
+    for (let i = 0; i < source.length; i += size) {
+      out += stream.push(source.slice(i, i + size));
+      assert.equal(longestLeakedFragment(out, long), 0, `chunk size ${size}: emitted a fragment before flush`);
+    }
+    const flushed = out + stream.flush();
+    assert.equal(longestLeakedFragment(flushed, long), 0, `chunk size ${size}: fragment after flush`);
+    assert.equal(flushed, expected, `chunk size ${size}`);
+  }
+  const plain = new StreamingSecretRedactor([]);
+  assert.equal(plain.push('no secrets'), 'no secrets');
+});
+
+test('Kernel 1: RedactedOutputBuffer keeps cursors stable while secrets stream in and the front is trimmed', () => {
+  const secret = 'f0e1d2c3'.repeat(8);
+  const source = Array.from({ length: 40 }, (_, i) => `line ${i} ${secret}\n`).join('');
+  const buffer = new RedactedOutputBuffer([secret], 256);
+  let cursor = 0;
+  let collected = '';
+  for (let i = 0; i < source.length; i += 7) {
+    buffer.append(source.slice(i, i + 7));
+    const page = buffer.slice(cursor, 50, false);
+    assert.equal(page.truncated, false, 'reader keeps up, so nothing it asked for was trimmed');
+    collected += page.text;
+    cursor = page.nextCursor;
+    assert.equal(longestLeakedFragment(page.text, secret), 0);
+  }
+  buffer.settle();
+  for (let page = buffer.slice(cursor, 50, false); page.text; page = buffer.slice(cursor, 50, false)) {
+    collected += page.text;
+    cursor = page.nextCursor;
+  }
+  assert.equal(collected, redactSecrets(source, [secret]));
+  const screen = buffer.slice(0, 1, true);
+  assert.equal(screen.text.length <= 256, true);
+  assert.equal(longestLeakedFragment(screen.text, secret), 0);
+});
+
+test('Kernel 1: stderr tails of AgentProcessHandle and CodexAppServerPilot never leak a cut-off secret', async () => {
+  const secret = 'a1b2c3d4'.repeat(8);
+  let worstHandle = 0;
+  let worstCodex = 0;
+  for (let pad = 0; pad < 65; pad += 1) {
+    const payload = (secret + '\n').repeat(200) + 'y'.repeat(pad);
+
+    const child = makeStderrChild();
+    const handle = new AgentProcessHandle(child, [secret]);
+    child.stderr.write(payload.slice(0, 1_000));
+    child.stderr.write(payload.slice(1_000));
+    await new Promise((resolve) => setImmediate(resolve));
+    worstHandle = Math.max(worstHandle, longestLeakedFragment(handle.stderrTail(), secret));
+
+    const fake = makeFakeChild(() => {});
+    let exitSummary = '';
+    const pilot = new CodexAppServerPilot(fake.child, {
+      onTurnStarted() {}, onTurnCompleted() {}, onRequest: async () => ({ decision: 'decline' }),
+      onExit(summary) { exitSummary = summary; },
+    }, 5_000, [secret], null);
+    fake.child.stderr.write(Buffer.from(payload));
+    await new Promise((resolve) => setImmediate(resolve));
+    fake.child.exitCode = 1;
+    fake.child.emit('close', 1, null);
+    await pilot.close().catch(() => {});
+    assert.match(exitSummary, /Codex stderr:/);
+    worstCodex = Math.max(worstCodex, longestLeakedFragment(exitSummary, secret));
+  }
+  assert.equal(worstHandle, 0, 'AgentProcessHandle stderr tail leaked a secret fragment');
+  assert.equal(worstCodex, 0, 'Codex stderr tail leaked a secret fragment');
 });
 
 test('Kernel 1: launchHeadlessWorkerDriver, nativeDriverEntries, and launchCodexPilot redact AHA_SWARM_TOKEN and explicit mcp.secrets end-to-end', async (t) => {
