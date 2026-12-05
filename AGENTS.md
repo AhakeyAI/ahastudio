@@ -35,6 +35,9 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   `node node_modules/electron/install.js` (or copy `node_modules/electron/dist/` and `path.txt`
   from another checkout with the same Electron version).
 - If the shell has `ELECTRON_RUN_AS_NODE=1`, unset it before launching `electron.exe` directly.
+- A worktree's `node_modules` is often a junction to the main checkout's (`mklink /J`). Remove the
+  junction first (`cmd //c rmdir node_modules`) before deleting a worktree directory: `rm -rf` follows
+  it and empties the main checkout's `node_modules`.
 - GitHub Actions CI/CD lives in `.github/workflows/` (`ci.yml` for PR/push typecheck, build, and
   3-OS fast tests; `e2e-adversarial-review.yml` for `main`/daily/manual real-Git E2E; `release.yml`
   for `v*` tag packaging across Windows NSIS, macOS arm64 DMG, and Linux AppImage). Run typecheck

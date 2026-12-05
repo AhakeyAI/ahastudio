@@ -128,6 +128,16 @@ const READ_TOOLS = new Set([
   'search_file_content', 'glob_search', 'view', 'search', 'find_files', 'read_text_file',
 ]);
 
+/**
+ * Tools that only create or edit the files they name: ACP `edit`, Claude Code's edit tools, Codex
+ * `fileChange`, and common editor tool names. Moves, deletes, fetches, sandbox escalations
+ * (`permissions`) and unknown tools are never confined writes, whatever paths they carry.
+ */
+const FILE_WRITE_TOOLS = new Set([
+  'edit', 'write', 'multiedit', 'notebookedit', 'filechange', 'apply_patch', 'write_file', 'write_text_file',
+  'create_file', 'edit_file', 'replace', 'search_replace', 'str_replace', 'str_replace_editor',
+]);
+
 /** Read tools that search or list a directory and default to the working directory without a path. */
 const SEARCH_TOOLS = new Set([
   'grep', 'glob', 'ls', 'list_directory', 'list_dir', 'search_file_content', 'glob_search', 'search', 'find_files',
@@ -140,6 +150,10 @@ function toolKey(toolName: string): string {
 
 export function isShellPermissionTool(toolName: string): boolean {
   return SHELL_TOOLS.has(toolKey(toolName));
+}
+
+export function isFileWritePermissionTool(toolName: string): boolean {
+  return FILE_WRITE_TOOLS.has(toolKey(toolName));
 }
 
 export function isReadPermissionTool(toolName: string): boolean {
@@ -433,17 +447,18 @@ export function readOnlyCommandProblem(command: string, scope: Scope): string | 
 }
 
 /**
- * Why a write-ish tool call is not provably confined to `worktreePath`, or null when it is.
- * Shell commands and read tools are not writes: they belong to `readOnlyCommandProblem` and the
- * read-tool branch instead, so they always report a problem here. Callers use this to auto-answer
- * plain file edits for workspace-write members whose CLI cannot enforce the tier itself (ACP);
- * anything that does not name every path it writes is unconfined and must fall through.
+ * Why a tool call is not a file edit provably confined to `worktreePath`, or null when it is.
+ * Only allowlisted file-write tools qualify (`FILE_WRITE_TOOLS`); shell commands, read tools and
+ * every other tool always report a problem here. Callers use this to auto-answer plain file edits
+ * for workspace-write members whose CLI cannot enforce the tier itself (ACP); anything that does
+ * not name every path it writes is unconfined and must fall through.
  */
 export function confinedWriteProblem(
   facts: PermissionRequestFacts, worktreePath: string, fs: PermissionPolicyFs = NODE_FS,
 ): string | null {
   if (isShellPermissionTool(facts.toolName) || facts.command) return 'shell commands are not confined writes';
   if (isReadPermissionTool(facts.toolName)) return 'read-only tools are not writes';
+  if (!isFileWritePermissionTool(facts.toolName)) return `"${facts.toolName}" is not an allowlisted file-edit tool`;
   if (!facts.paths?.length) return 'the request does not name the path it writes';
   const api = pathApiFor(worktreePath);
   const root = canonical(worktreePath, fs, api);

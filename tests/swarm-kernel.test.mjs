@@ -134,7 +134,7 @@ class FakeDriver {
   }
 }
 
-async function makeSwarm(t, { repo, behaviors, verification = null, availableClis = ['codex', 'claude', 'grok'], storeFile, peerWakeLimit }) {
+async function makeSwarm(t, { repo, behaviors, verification = null, availableClis = ['codex', 'claude', 'grok'], storeFile, peerWakeLimit, autoPublish }) {
   const drivers = [];
   const store = new SwarmStore(storeFile ? () => storeFile : undefined);
   store.load();
@@ -146,6 +146,7 @@ async function makeSwarm(t, { repo, behaviors, verification = null, availableCli
     getVerificationConfig: (root) => (verification && root === repo ? verification : null),
     availableClis: () => availableClis,
     ...(peerWakeLimit ? { peerWakeLimit } : {}),
+    ...(autoPublish ? { autoPublish: () => true } : {}),
   });
   http = new SwarmHttpServer(service);
   await http.listen();
@@ -182,6 +183,13 @@ test('board parsing, doorbell routing and the ring breaker follow §5.2', () => 
   const asCoordinator = { swarmId: 's', role: 'coordinator', name: 'coordinator', memberId: null };
   assert.deepEqual(resolveWakeTargets({ author: asCoordinator, parsed: parsePostText('@all'), members }).members.sort(),
     ['audit-1', 'audit-2', 'backend', 'ui-dev']);
+
+  // I4: an unknown-outcome member is resumed only by the coordinator or the person.
+  const unknown = [member('flaky', { lastOutcomeUnknown: true })];
+  const peerWake = resolveWakeTargets({ author: asMember, parsed: parsePostText('@flaky go on'), members: unknown });
+  assert.deepEqual(peerWake.members, []);
+  assert.match(peerWake.skipped[0].reason, /unknown outcome/);
+  assert.deepEqual(resolveWakeTargets({ author: asCoordinator, parsed: parsePostText('@flaky go on'), members: unknown }).members, ['flaky']);
 
   const session = { peerWakeCounts: {} };
   for (let i = 0; i < 3; i += 1) assert.deepEqual(applyPeerWakeLimit(session, asMember, ['audit-1'], 3).allowed, ['audit-1']);
@@ -501,6 +509,7 @@ test('a failing integration verification blocks publish, and a member that exits
   const relaunched = drivers.filter((d) => d.spec.memberName === 'flaky')[1];
   await waitFor(() => relaunched.openInput, { label: 'flaky open' });
   assert.equal(relaunched.openInput.resumeSessionId, flaky.providerSessionId);
+  await waitFor(() => !service.store.findMember(swarm.id, 'flaky').lastOutcomeUnknown, { label: 'unknown outcome cleared' });
 });
 
 test('the unattended permission policy confines writes, whitelists read-only inspection and denies the rest', async (t) => {
@@ -524,6 +533,10 @@ test('the unattended permission policy confines writes, whitelists read-only ins
         await probe(spec, { method: 'session/request_permission/execute', command: `"${process.execPath}" check.js` }); // exact verification command → accept
         await probe(spec, { method: 'session/request_permission/execute', command: 'git status && echo hi' }); // chaining → decline
         await probe(spec, { method: 'session/request_permission/execute', command: 'node -e "1"' }); // not whitelisted → decline
+        await probe(spec, { method: 'session/request_permission/move', paths: [inside] }); // move is not a plain edit → decline
+        await probe(spec, { method: 'session/request_permission/other', paths: [inside] }); // unknown tool → decline
+        await probe(spec, { method: 'item/fileChange/requestApproval', paths: [inside] }); // Codex file change → accept
+        await probe(spec, { method: 'item/permissions/requestApproval', paths: [inside] }); // sandbox escalation → decline
         await spec.events; // keep lint quiet about async shape
         return '';
       },
@@ -538,10 +551,10 @@ test('the unattended permission policy confines writes, whitelists read-only ins
   const coordinator = { swarmId: swarm.id, role: 'coordinator', name: 'coordinator', memberId: null };
   await service.addMember(coordinator, { name: 'writer', cli: 'codex', brief: 'write' });
   await service.addMember(coordinator, { name: 'reader', cli: 'claude', readOnly: true, inheritFrom: 'writer', brief: 'read' });
-  await waitFor(() => probes.length >= 9, { label: 'all probes answered' });
+  await waitFor(() => probes.length >= 13, { label: 'all probes answered' });
 
   const byMember = (name) => probes.filter((p) => p.member === name).map((p) => p.decision);
-  assert.deepEqual(byMember('writer'), ['accept', 'decline', 'decline', 'accept', 'accept', 'decline', 'decline']);
+  assert.deepEqual(byMember('writer'), ['accept', 'decline', 'decline', 'accept', 'accept', 'decline', 'decline', 'decline', 'decline', 'accept', 'decline']);
   assert.deepEqual(byMember('reader'), ['decline', 'accept']);
   const denial = probes.find((p) => p.member === 'writer' && p.command === 'node -e "1"');
   assert.match(denial.reason ?? '', /@coordinator/, 'denials carry unattended guidance pointing at the board');
@@ -583,4 +596,145 @@ test('a verdictless reviewer is nudged with feedback and can still pass; persist
   assert.equal(reviewerPrompts.length, 2);
   assert.match(reviewerPrompts[1], /ended before you called `post_message`/, 'the nudge explains what happened');
   assert.match(reviewerPrompts[1], /auto-denied/, 'the nudge teaches the permission rules');
+});
+
+const CHECK_JS = "if (require('./calc').add(2, 3) !== 5) process.exit(1);\nconsole.log('ok');\n";
+const checkConfig = () => ({ policy: 'required', commands: [{ name: 'check', command: `"${process.execPath}" check.js`, timeoutMs: 30_000, required: true }], copyIgnored: [] });
+const builderIdle = (service, swarmId, turns) => waitFor(() => {
+  const m = service.store.findMember(swarmId, 'builder');
+  return m.turnCount >= turns && !service.isMemberBusy(m);
+}, { label: `builder idle after turn ${turns}` });
+
+test('S1.5: blind review judges raw severities, and a new head drops the old publish request and nudges', async (t) => {
+  const { repo } = makeRepo(t, { 'calc.js': 'exports.add = (a, b) => a - b;\n', 'check.js': CHECK_JS });
+  let reviews = 0;
+  const { service } = await makeSwarm(t, {
+    repo,
+    verification: checkConfig(),
+    behaviors: {
+      builder: async ({ cwd, call, turn }) => {
+        writeFileSync(join(cwd, 'calc.js'), `exports.add = (a, b) => a + b;\n${'// pass\n'.repeat(turn - 1)}`);
+        await call('post_message', { text: `[done] @coordinator round ${turn}` });
+      },
+      'blind-reviewer': async ({ call }) => {
+        reviews += 1;
+        const findings = reviews === 1
+          ? [{ severity: 'CRITICAL', location: 'calc.js:1', title: 'unknown level', evidence: 'coerced before' }]
+          : reviews === 2
+            ? [{ severity: 'P0', location: 'calc.js:1', title: '', evidence: '' }, { severity: 'P2', location: 'calc.js:1', title: 'nit', evidence: 'style' }]
+            : [{ severity: 'P2', location: 'calc.js:1', title: 'nit', evidence: 'style' }];
+        await call('post_message', { text: `review ${reviews}`, verdict: 'reject', findings });
+        return '';
+      },
+    },
+  });
+  const swarm = await service.createSwarm({ title: 'raw', objective: 'raw', repoPath: repo });
+  const coordinator = { swarmId: swarm.id, role: 'coordinator', name: 'coordinator', memberId: null };
+  const session = service.requireSession(swarm.id);
+  await service.addMember(coordinator, { name: 'builder', cli: 'codex', brief: 'fix add' });
+
+  for (let round = 1; round <= 3; round += 1) {
+    if (round > 1) service.postMessage(coordinator, { text: `@builder round ${round}` });
+    await builderIdle(service, swarm.id, round);
+    if (round > 1) session.landingGate.blindReviewNudges = 2; // as if the last reviewer used every nudge
+    await service.landing.land(swarm.id, 'builder', `round ${round}`);
+    assert.equal(session.landingGate.blindReviewNudges, 0, 'a new head gives the next reviewer fresh nudges');
+    if (round > 1) {
+      assert.equal(session.landingGate.publishSummary, null, 'the request made for the old head is dropped');
+      assert.ok(posts(service, swarm.id).some((p) => p.text.includes('[landed]') && p.text.includes('已作废')));
+    }
+    await service.landing.publishToMain(coordinator, { summary: `round ${round}` });
+    await waitFor(() => reviews === round && ['rejected', 'passed'].includes(session.landingGate.blindReviewStatus), { timeoutMs: 60_000, label: `review ${round}` });
+    if (round < 3) {
+      assert.equal(session.landingGate.blindReviewStatus, 'rejected', `review ${round}: a reject with a non-P2 raw severity is never downgraded`);
+      assert.equal(session.landingGate.status, 'idle');
+    }
+  }
+  await waitFor(() => session.landingGate.status === 'awaiting_confirmation', { timeoutMs: 60_000, label: 'P2-only reject downgraded' });
+  assert.equal(session.landingGate.blindReviewStatus, 'passed');
+  assert.equal(git(repo, 'show', 'main:calc.js'), 'exports.add = (a, b) => a - b;');
+});
+
+test('S1.5: a skip reason never carries over to a new head, and auto-publish needs a passed verification', async (t) => {
+  const { repo } = makeRepo(t, { 'calc.js': 'exports.add = (a, b) => a - b;\n', 'check.js': CHECK_JS });
+  const behaviors = {
+    builder: async ({ cwd, call, turn }) => {
+      writeFileSync(join(cwd, 'calc.js'), turn === 1 ? 'exports.add = (a, b) => a * b;\n' : 'exports.add = (a, b) => a + b;\n');
+      await call('post_message', { text: `[done] @coordinator attempt ${turn}` });
+    },
+  };
+  const { service } = await makeSwarm(t, { repo, verification: checkConfig(), autoPublish: true, behaviors });
+  const swarm = await service.createSwarm({ title: 'skip', objective: 'skip', repoPath: repo });
+  const coordinator = { swarmId: swarm.id, role: 'coordinator', name: 'coordinator', memberId: null };
+  const session = service.requireSession(swarm.id);
+  await service.addMember(coordinator, { name: 'builder', cli: 'codex', brief: 'fix add' });
+  await builderIdle(service, swarm.id, 1);
+  await service.landing.land(swarm.id, 'builder');
+  await service.landing.publishToMain(coordinator, { summary: 'small', skipBlindReviewReason: 'tiny change' });
+  await waitFor(() => posts(service, swarm.id).some((p) => p.text.includes('不能发布到 main')), { timeoutMs: 60_000, label: 'verification block' });
+
+  service.postMessage(coordinator, { text: '@builder fix it properly' });
+  await builderIdle(service, swarm.id, 2);
+  await service.landing.land(swarm.id, 'builder', 'a much bigger change');
+  assert.equal(session.landingGate.skipBlindReviewReason, null);
+  assert.equal(session.landingGate.publishSummary, null);
+  const before = posts(service, swarm.id).length;
+  await service.landing.verify(coordinator, { scope: 'integration' });
+  await waitFor(() => posts(service, swarm.id).slice(before).some((p) => p.text.includes('宿主验证通过')), { timeoutMs: 60_000, label: 'verification passed' });
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.equal(session.landingGate.status, 'idle', 'a passing verification alone never revives the old skip-review request');
+  assert.equal(git(repo, 'show', 'main:calc.js'), 'exports.add = (a, b) => a - b;');
+
+  // Auto-publish on a repository without host verification falls back to the person's confirmation.
+  const bare = makeRepo(t, { 'calc.js': 'exports.add = (a, b) => a - b;\n' }).repo;
+  const second = await makeSwarm(t, { repo: bare, autoPublish: true, behaviors });
+  const swarm2 = await second.service.createSwarm({ title: 'auto', objective: 'auto', repoPath: bare });
+  const coordinator2 = { swarmId: swarm2.id, role: 'coordinator', name: 'coordinator', memberId: null };
+  await second.service.addMember(coordinator2, { name: 'builder', cli: 'codex', brief: 'fix add' });
+  await builderIdle(second.service, swarm2.id, 1);
+  await second.service.landing.land(swarm2.id, 'builder');
+  await second.service.landing.publishToMain(coordinator2, { summary: 'auto', skipBlindReviewReason: 'tiny' });
+  const gate2 = second.service.requireSession(swarm2.id).landingGate;
+  await waitFor(() => gate2.status === 'awaiting_confirmation', { timeoutMs: 30_000, label: 'manual confirmation' });
+  assert.ok(posts(second.service, swarm2.id).some((p) => p.text.includes('自动发布需要')));
+  assert.equal(git(bare, 'show', 'main:calc.js'), 'exports.add = (a, b) => a - b;');
+});
+
+test('S1.5: no turn starts while land rewrites a worktree, and a late member starts from its own brief', async (t) => {
+  const { repo } = makeRepo(t, { 'calc.js': 'exports.add = (a, b) => a - b;\n' });
+  const order = [];
+  let latePrompt = null;
+  const { service } = await makeSwarm(t, {
+    repo,
+    behaviors: {
+      builder: async ({ cwd, call, turn }) => {
+        if (turn === 1) {
+          writeFileSync(join(cwd, 'calc.js'), 'exports.add = (a, b) => a + b;\n');
+          await call('post_message', { text: '[done] @coordinator early history' });
+        } else {
+          order.push('turn 2');
+        }
+        return '';
+      },
+      late: async ({ prompt }) => { latePrompt = prompt; return ''; },
+    },
+  });
+  const swarm = await service.createSwarm({ title: 'hold', objective: 'hold', repoPath: repo });
+  const coordinator = { swarmId: swarm.id, role: 'coordinator', name: 'coordinator', memberId: null };
+  await service.addMember(coordinator, { name: 'builder', cli: 'codex', brief: 'fix add' });
+  await builderIdle(service, swarm.id, 1);
+
+  const landing = service.landing.land(swarm.id, 'builder');
+  service.postMessage(coordinator, { text: '@builder keep going' });
+  const landed = await landing;
+  order.push('land done');
+  assert.equal(landed.landed, true);
+  await waitFor(() => order.includes('turn 2'), { label: 'queued wake delivered after land' });
+  assert.deepEqual(order, ['land done', 'turn 2'], 'the wake waited for the host Git step');
+
+  await service.addMember(coordinator, { name: 'late', cli: 'claude', readOnly: true, channels: ['ui'], brief: 'review the ui' });
+  await waitFor(() => latePrompt, { label: 'late prompt' });
+  assert.match(latePrompt, /review the ui/);
+  assert.doesNotMatch(latePrompt, /early history/, 'history before the brief is not replayed');
+  assert.equal(posts(service, swarm.id).find((p) => p.text.includes('review the ui')).channel, 'ui');
 });

@@ -152,6 +152,8 @@ export class SwarmService {
   private readonly tokens = new Map<string, SwarmCaller>();
   private readonly coordinatorTokens = new Map<string, string>();
   private readonly delivering = new Set<string>();
+  /** Members whose worktree a host Git step (sync / land / kill) is rewriting; no turn starts meanwhile (I1). */
+  private readonly gitHeld = new Set<string>();
   private readonly waiters = new Set<BoardWaiter>();
   private disposed = false;
 
@@ -265,7 +267,25 @@ export class SwarmService {
   }
 
   isMemberBusy(member: SwarmMember): boolean {
-    return member.state === 'working' || this.delivering.has(member.id);
+    return member.state === 'working' || this.delivering.has(member.id) || this.gitHeld.has(member.id);
+  }
+
+  /**
+   * Runs a host Git step on an idle member's worktree while holding it: wakes that arrive meanwhile
+   * queue and are delivered once the step ends, so a turn never writes the tree the host is
+   * rewriting (I1). The idle check and the claim are one synchronous step.
+   */
+  async holdMemberWorktree<T>(member: SwarmMember, fn: () => Promise<T>): Promise<T> {
+    if (this.isMemberBusy(member)) {
+      throw new OrchestrationError('operation_rejected', `@${member.name} 正在工作中；等它本轮结束（回到 waiting）再同步或落盘（单写者，I1）。`, { reason: 'member_busy' });
+    }
+    this.gitHeld.add(member.id);
+    try {
+      return await fn();
+    } finally {
+      this.gitHeld.delete(member.id);
+      this.pump(member.id);
+    }
   }
 
   // Sessions -------------------------------------------------------------------------------------
@@ -402,14 +422,15 @@ export class SwarmService {
       id: memberId, swarmId: session.id, name, roleKind: 'member', state: 'waiting', cliId,
       model: input.model?.trim() || null, effort: input.effort?.trim() || null, authorCliHistory: readOnly ? [] : [cliId],
       readOnly, workspaceMode, cwd, ...worktree, pendingConflicts: [], channels: [], brief,
-      providerSessionId: null, lastSeenSeq: 0, pendingWakeSeqs: [], lastOutcomeUnknown: false, lastError: null,
+      // A member joining mid-Swarm starts from its brief, not the history before it.
+      providerSessionId: null, lastSeenSeq: session.nextSeq - 1, pendingWakeSeqs: [], lastOutcomeUnknown: false, lastError: null,
       lastTurnText: null, turnCount: 0, postsThisTurn: 0, reviewHeadCommit: null, createdAt: at, updatedAt: at, killedAt: null,
     };
     this.store.runMutation(() => {
       member.channels = this.ensureChannels(session, input.channels ?? [], caller.name);
       this.store.insertMember(member);
     });
-    this.postMessage(caller, { text: `@${name} ${brief}` });
+    this.postMessage(caller, { text: `@${name} ${brief}`, channel: member.channels[0] ?? SWARM_MAIN_CHANNEL });
     this.changed(session.id, 'member:added');
     return member;
   }
@@ -441,6 +462,19 @@ export class SwarmService {
   /** `swarm(action="kill")`: ends the member for good; its worktree goes unless it holds unlanded work. */
   async killMember(swarmIdValue: string, name: string, opts: { force?: boolean } = {}): Promise<void> {
     const member = this.requireMember(swarmIdValue, name);
+    if (this.gitHeld.has(member.id)) {
+      throw new OrchestrationError('operation_rejected', `@${member.name} 的 worktree 正在同步或落盘，结束后再 kill。`, { reason: 'member_busy' });
+    }
+    // Kill may stop a working member, but nothing may restart it while its worktree is removed.
+    this.gitHeld.add(member.id);
+    try {
+      await this.killMemberHeld(swarmIdValue, member, opts);
+    } finally {
+      this.gitHeld.delete(member.id);
+    }
+  }
+
+  private async killMemberHeld(swarmIdValue: string, member: SwarmMember, opts: { force?: boolean }): Promise<void> {
     await this.stopRuntime(member.id);
     if (member.worktreePath) {
       await removeOwnedWorkerWorktree({
@@ -550,7 +584,12 @@ export class SwarmService {
         channel: SWARM_MAIN_CHANNEL, from: 'host', text, mentions: parsed.mentions, channelMentions: [], refs: parsed.refs,
         isDone: false, ...(opts.blindScopeMemberId ? { blindScopeMemberId: opts.blindScopeMemberId } : {}),
       });
-      for (const name of opts.wake ?? []) this.enqueueWake(session.id, name, post.seq);
+      for (const name of opts.wake ?? []) {
+        // Host notices never resume a member whose last turn has an unknown outcome (I4); the blind
+        // reviewer's own nudges are exempt, since it only reads a disposable snapshot.
+        if (!opts.blindScopeMemberId && this.store.findMember(session.id, name)?.lastOutcomeUnknown) continue;
+        this.enqueueWake(session.id, name, post.seq);
+      }
       this.notifyWaiters(post);
       this.changed(session.id, 'board:host');
       return post;
@@ -624,7 +663,7 @@ export class SwarmService {
   }
 
   private async deliver(memberId: string): Promise<void> {
-    if (this.disposed || this.delivering.has(memberId)) return;
+    if (this.disposed || this.delivering.has(memberId) || this.gitHeld.has(memberId)) return;
     const member = this.store.getMember(memberId);
     if (!member || member.state === 'killed' || member.state === 'working' || member.pendingWakeSeqs.length === 0) return;
     const session = this.store.getSession(member.swarmId);
@@ -634,6 +673,8 @@ export class SwarmService {
     let failed = false;
     try {
       const rt = this.runtime.get(memberId) ?? await this.startDriver(session, member);
+      // A kill that began while the driver was starting owns the worktree now.
+      if (this.gitHeld.has(memberId) || this.store.getMember(memberId)?.state === 'killed') return;
       seqs = [...member.pendingWakeSeqs];
       const turnKey = `${member.id}:${member.turnCount + 1}:${randomUUID().slice(0, 8)}`;
       const prompt = this.composePrompt(session, member, seqs, rt.needsPreamble);
@@ -649,7 +690,11 @@ export class SwarmService {
       rt.needsPreamble = false;
       await this.store.flushDurable();
       const delivery = await rt.driver.startTurn({ turnKey, prompt });
-      if (delivery.status === 'accepted') return;
+      if (delivery.status === 'accepted') {
+        // Only the coordinator or the person can wake an unknown-outcome member, so this turn is their decision.
+        if (member.lastOutcomeUnknown) this.store.runMutation(() => { member.lastOutcomeUnknown = false; });
+        return;
+      }
       failed = true;
       const lost = delivery.status === 'unknown_acceptance';
       this.store.runMutation(() => {

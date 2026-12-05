@@ -1,12 +1,12 @@
 import {
   buildRunAdversarialReviewTask,
   evaluateAdversarialVerdict,
-  normalizeReviewFindings,
   summarizeVerificationForReview,
 } from '../orchestration/adversarial-review.js';
 import { headlessWorkerSupportError } from '../orchestration/headless-workers.js';
 import {
   OrchestrationError,
+  type OrchestrationReviewFinding,
   type OrchestrationReviewVerdict,
   type OrchestrationVerificationRecord,
 } from '../orchestration/orchestration-types.js';
@@ -33,11 +33,18 @@ const STATUS_LABELS: Record<string, string> = { passed: '通过', failed: '未�
 /** Verdictless turns a reviewer may retry with host feedback before the review fails closed. */
 const MAX_BLIND_REVIEW_NUDGES = 2;
 
-function resetGateResults(gate: SwarmLandingGate, headCommit: string | null): void {
+/**
+ * Rebinds the gate to `headCommit`, dropping every result earned on another head. With
+ * `dropRequest` the pending `publish_to_main` request (summary and skip reason) goes too: it was
+ * made for a different head, so a new head needs a new request (I5, I6).
+ */
+function resetGateResults(gate: SwarmLandingGate, headCommit: string | null, opts: { dropRequest: boolean }): void {
   Object.assign(gate, {
     status: 'idle', headCommit, verificationId: null, blindReviewMemberId: null, blindReviewStatus: 'none',
     blindReviewCliId: null, blindReviewSingleCli: false, blindReviewFindings: [], blindReviewSummary: null,
+    blindReviewNudges: 0,
   } satisfies Partial<SwarmLandingGate>);
+  if (opts.dropRequest) Object.assign(gate, { publishSummary: null, skipBlindReviewReason: null } satisfies Partial<SwarmLandingGate>);
 }
 
 /**
@@ -47,6 +54,8 @@ function resetGateResults(gate: SwarmLandingGate, headCommit: string | null): vo
  */
 export class SwarmLanding {
   private readonly advancing = new Set<string>();
+  /** Per-Swarm tail of host Git steps: sync, land and publish never interleave on one Swarm's state. */
+  private readonly gitQueue = new Map<string, Promise<void>>();
 
   constructor(private readonly host: SwarmService) {}
 
@@ -54,10 +63,24 @@ export class SwarmLanding {
     const session = this.host.requireSession(swarmId);
     const member = this.host.requireMember(swarmId, name);
     if (member.readOnly || !member.worktreePath) throw new OrchestrationError('invalid_argument', `@${member.name} 是只读成员，没有可同步或落盘的 worktree。`);
-    if (this.host.isMemberBusy(member)) {
-      throw new OrchestrationError('operation_rejected', `@${member.name} 正在工作中；等它本轮结束（回到 waiting）再同步或落盘（单写者，I1）。`, { reason: 'member_busy' });
-    }
     return { session, member, worktreePath: member.worktreePath };
+  }
+
+  private serialized<T>(swarmId: string, fn: () => Promise<T>): Promise<T> {
+    const previous = this.gitQueue.get(swarmId) ?? Promise.resolve();
+    const run = previous.then(fn, fn);
+    const tail = run.then(() => undefined, () => undefined);
+    this.gitQueue.set(swarmId, tail);
+    void tail.then(() => { if (this.gitQueue.get(swarmId) === tail) this.gitQueue.delete(swarmId); });
+    return run;
+  }
+
+  /** A Git step on one member's worktree: serialized per Swarm and holding the member idle (I1). */
+  private onMemberWorktree<T>(swarmId: string, name: string, fn: (ctx: { session: SwarmSession; member: SwarmMember; worktreePath: string }) => Promise<T>): Promise<T> {
+    return this.serialized(swarmId, () => {
+      const ctx = this.writer(swarmId, name);
+      return this.host.holdMemberWorktree(ctx.member, () => fn(ctx));
+    });
   }
 
   private async snapshot(worktreePath: string): Promise<{ headCommit: string; snapshotOid: string }> {
@@ -78,8 +101,14 @@ export class SwarmLanding {
   }
 
   /** `swarm(action="sync")`: moves the member onto the latest base; a conflict leaves its worktree untouched. */
-  async sync(swarmId: string, name: string, opts: { quiet?: boolean } = {}): Promise<SwarmSyncResult> {
-    const { session, member, worktreePath } = this.writer(swarmId, name);
+  sync(swarmId: string, name: string, opts: { quiet?: boolean } = {}): Promise<SwarmSyncResult> {
+    return this.onMemberWorktree(swarmId, name, (ctx) => this.syncHeld(ctx, opts));
+  }
+
+  private async syncHeld(
+    { session, member, worktreePath }: { session: SwarmSession; member: SwarmMember; worktreePath: string },
+    opts: { quiet?: boolean },
+  ): Promise<SwarmSyncResult> {
     const targetCommit = await this.baseHead(session);
     const snap = await this.snapshot(worktreePath);
     const preview = await previewWorkerBaseSync({
@@ -105,8 +134,14 @@ export class SwarmLanding {
   }
 
   /** `swarm(action="land")`: squashes the member snapshot into `aha/run/<id>`; the member stays resident. */
-  async land(swarmId: string, name: string, message?: string): Promise<Record<string, unknown>> {
-    const { session, member, worktreePath } = this.writer(swarmId, name);
+  land(swarmId: string, name: string, message?: string): Promise<Record<string, unknown>> {
+    return this.onMemberWorktree(swarmId, name, (ctx) => this.landHeld(ctx, message));
+  }
+
+  private async landHeld(
+    { session, member, worktreePath }: { session: SwarmSession; member: SwarmMember; worktreePath: string },
+    message?: string,
+  ): Promise<Record<string, unknown>> {
     if (member.pendingConflicts.length > 0) {
       throw new OrchestrationError('operation_rejected', `@${member.name} 还有未解决的同步冲突：${member.pendingConflicts.map((c) => c.file).join(', ')}；先解决并 sync。`);
     }
@@ -127,20 +162,21 @@ export class SwarmLanding {
     });
     const { result } = landed;
     if (result.integrated) {
+      const droppedRequest = session.landingGate.publishSummary !== null && session.landingGate.status !== 'published';
       this.host.store.runMutation(() => {
         session.integrationBranch = landed.integrationBranch;
         session.integrationWorktreePath = landed.integrationWorktreePath;
         session.integrationBaseCommit = session.integrationBaseCommit ?? landed.integrationBaseCommit;
         session.authorCliHistory = [...new Set([...session.authorCliHistory, ...member.authorCliHistory])];
-        resetGateResults(session.landingGate, result.integratedCommit);
+        resetGateResults(session.landingGate, result.integratedCommit, { dropRequest: true });
         session.updatedAt = new Date(this.host.now()).toISOString();
       });
       await this.host.store.flushDurable();
       // The member continues from the new head; its landed work is already in it.
-      const synced = await this.sync(swarmId, member.name, { quiet: true }).catch((error: unknown) => ({
+      const synced = await this.syncHeld({ session, member, worktreePath }, { quiet: true }).catch((error: unknown) => ({
         status: 'unverifiable' as const, reason: error instanceof Error ? error.message : String(error),
       }));
-      this.host.hostPost(session, `[landed] @${member.name} → ${landed.integrationBranch} @ ${result.integratedCommit?.slice(0, 10)}（${result.changedFiles.length} 个文件）。`);
+      this.host.hostPost(session, `[landed] @${member.name} → ${landed.integrationBranch} @ ${result.integratedCommit?.slice(0, 10)}（${result.changedFiles.length} 个文件）。${droppedRequest ? ' @coordinator 之前的 publish_to_main 请求针对旧集成头，已作废；需要发布时请重新调用。' : ''}`);
       this.host.changed(session.id, 'landing:landed');
       return { landed: true, integrationBranch: landed.integrationBranch, commit: result.integratedCommit, changedFiles: result.changedFiles, memberSync: synced.status };
     }
@@ -208,7 +244,10 @@ export class SwarmLanding {
     if (skip && session.landingGate.blindReviewStatus === 'rejected') {
       throw new OrchestrationError('operation_rejected', '出口盲审已对当前集成头给出 REJECT，不能跳过；修复并重新 land 后再发布（I5）。');
     }
+    const head = await this.baseHead(session);
     this.host.store.runMutation(() => {
+      // The request binds to the head it was made on; results from another head never carry over.
+      if (session.landingGate.headCommit !== head) resetGateResults(session.landingGate, head, { dropRequest: true });
       session.landingGate.publishSummary = summary.slice(0, 8_000);
       session.landingGate.skipBlindReviewReason = skip;
       session.phase = 'landing';
@@ -235,7 +274,12 @@ export class SwarmLanding {
     const gate = session.landingGate;
     if (gate.publishSummary === null || gate.status === 'published') return;
     const head = await this.baseHead(session);
-    if (gate.headCommit !== head) this.host.store.runMutation(() => resetGateResults(gate, head));
+    if (gate.headCommit !== head) {
+      // The integration branch moved under a pending request: it was meant for another head.
+      this.host.store.runMutation(() => resetGateResults(gate, head, { dropRequest: true }));
+      this.host.hostPost(session, `@coordinator [gate] 集成头已变为 ${head.slice(0, 10)}，之前的 publish_to_main 请求作废；确认后请重新调用。`);
+      return;
+    }
     const target = { scope: 'run' as const, runId: session.id, snapshotOid: head, repoRootPath: session.repoRootPath };
 
     const configured = this.host.verification.configFor(session.repoRootPath);
@@ -280,18 +324,34 @@ export class SwarmLanding {
       this.host.store.runMutation(() => { gate.blindReviewStatus = 'skipped'; });
     }
 
-    if (this.host.autoPublishEnabled) {
-      await this.finalize(session, head);
+    // Opt-in auto-publish needs a passed host verification on this exact head, like v1 (U6);
+    // without one the person confirms instead.
+    const verified = gate.verificationId ? this.host.store.getVerification(gate.verificationId) : null;
+    const autoPublishable = Boolean(configured && verified?.status === 'passed' && verified.snapshotOid === head);
+    if (this.host.autoPublishEnabled && autoPublishable) {
+      await this.serialized(session.id, async () => {
+        // A land queued ahead of this publish moves the head; the gate then starts over.
+        if (await this.baseHead(session) !== head) return;
+        await this.finalize(session, head);
+      });
       return;
     }
     if (gate.status !== 'awaiting_confirmation') {
       this.host.store.runMutation(() => { gate.status = 'awaiting_confirmation'; });
-      this.host.hostPost(session, `@coordinator [gate] 集成头 ${head.slice(0, 10)} 已全部绿灯${gate.skipBlindReviewReason ? `（盲审已跳过：${gate.skipBlindReviewReason}）` : ''}，等待人工确认发布到 ${session.targetBranch}。`);
+      const notes = [
+        ...(gate.skipBlindReviewReason ? [`盲审已跳过：${gate.skipBlindReviewReason}`] : []),
+        ...(this.host.autoPublishEnabled ? ['自动发布需要该集成头的宿主验证通过，已改为人工确认'] : []),
+      ];
+      this.host.hostPost(session, `@coordinator [gate] 集成头 ${head.slice(0, 10)} 已全部绿灯${notes.length ? `（${notes.join('；')}）` : ''}，等待人工确认发布到 ${session.targetBranch}。`);
     }
   }
 
   /** The person's one-click confirmation, bound to the exact head they saw. */
-  async confirmPublish(swarmId: string, headCommit: string): Promise<SwarmLandingGate> {
+  confirmPublish(swarmId: string, headCommit: string): Promise<SwarmLandingGate> {
+    return this.serialized(swarmId, () => this.confirmPublishSerialized(swarmId, headCommit));
+  }
+
+  private async confirmPublishSerialized(swarmId: string, headCommit: string): Promise<SwarmLandingGate> {
     const session = this.host.requireSession(swarmId);
     const gate = session.landingGate;
     if (gate.status !== 'awaiting_confirmation' || gate.headCommit !== headCommit) {
@@ -385,10 +445,11 @@ export class SwarmLanding {
       throw new OrchestrationError('operation_rejected', '这次盲审已结束或已过期，结论只能提交一次。');
     }
     const verdict: OrchestrationReviewVerdict | null = input.verdict === 'pass' || input.verdict === 'reject' ? input.verdict : null;
-    const findings = normalizeReviewFindings(input.findings);
     const integrity = await detectReviewWorktreeMutation(member.cwd, member.reviewHeadCommit);
+    // The raw findings go in untouched: the P2-only downgrade must see the reviewer's own severities,
+    // so an unknown level or a content-less P0 can never be coerced into an advisory P2 (I5).
     const evaluation = evaluateAdversarialVerdict({
-      verdict, findings, summary: input.text ?? '', mutatedWorkspace: integrity.mutated,
+      verdict, findings: input.findings as OrchestrationReviewFinding[] | undefined, summary: input.text ?? '', mutatedWorkspace: integrity.mutated,
       verificationFailed: integrity.verificationFailed, downgradeP2OnlyReject: true,
     });
     const passed = evaluation.effectiveVerdict === 'pass';
