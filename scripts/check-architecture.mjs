@@ -225,6 +225,31 @@ function extractStringSetLiteral(sourceText, varName) {
   return new Set(items);
 }
 
+// Read literal declarations without executing the MCP server or its imports.
+function workstreamToolNames(file, declarationName) {
+  if (!existsSync(file)) return null;
+  const source = ts.createSourceFile(file, readFileSync(file, 'utf8'), ts.ScriptTarget.Latest, true);
+  for (const statement of source.statements.filter(ts.isVariableStatement)) {
+    const decl = statement.declarationList.declarations.find((d) => d.name.getText(source) === declarationName);
+    let value = decl?.initializer;
+    if (!value) continue;
+    while (ts.isAsExpression(value) || ts.isSatisfiesExpression(value) || ts.isParenthesizedExpression(value)) value = value.expression;
+    if (declarationName === 'TOOL_DEFS') {
+      if (!ts.isObjectLiteralExpression(value)) return null;
+      const names = [];
+      for (const prop of value.properties) {
+        if (!ts.isPropertyAssignment(prop) || !(ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name))) return null;
+        names.push(prop.name.text);
+      }
+      return new Set(names);
+    }
+    if (ts.isArrayLiteralExpression(value) && value.elements.every(ts.isStringLiteral)) {
+      return new Set(value.elements.map((name) => name.text));
+    }
+  }
+  return null;
+}
+
 export function checkArchitecture({ repoRoot, trackedFiles } = {}) {
   const root = repoRoot ?? join(dirname(fileURLToPath(import.meta.url)), '..');
   const violations = [];
@@ -411,6 +436,22 @@ export function checkArchitecture({ repoRoot, trackedFiles } = {}) {
         violations.push(
           `CLI IDEMPOTENT_ACTIONS is out of sync with request-idempotency.ts (missingInCli=[${missingInCli.join(', ')}], extraInCli=[${extraInCli.join(', ')}]).`,
         );
+      }
+    }
+  }
+
+  const workstreamMcp = join(workstreamDir, 'workstream-mcp-server.cjs');
+  const workstreamPermissions = join(workstreamDir, 'workstream-permissions.ts');
+  if (existsSync(workstreamMcp) || existsSync(workstreamPermissions)) {
+    const tools = workstreamToolNames(workstreamMcp, 'TOOL_DEFS');
+    const permissions = workstreamToolNames(workstreamPermissions, 'WORKSTREAM_TOOL_NAMES');
+    if (!tools || !permissions) {
+      violations.push('Workstream MCP requires literal TOOL_DEFS and WORKSTREAM_TOOL_NAMES declarations.');
+    } else {
+      const missing = [...tools].filter((name) => !permissions.has(name));
+      const extra = [...permissions].filter((name) => !tools.has(name));
+      if (missing.length || extra.length) {
+        violations.push(`Workstream MCP permissions out of sync: missing=[${missing}], extra=[${extra}].`);
       }
     }
   }

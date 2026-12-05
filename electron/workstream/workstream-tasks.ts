@@ -30,11 +30,9 @@ interface TaskFile {
   task: WorkstreamTask;
 }
 
-interface CachedTask {
-  task: WorkstreamTask;
-  /** True when task.json was written by a newer build: readable, never rewritten (I10). */
-  readOnly: boolean;
-}
+type CachedTask =
+  | { task: WorkstreamTask; readOnly: false }
+  | { task: WorkstreamTask | null; readOnly: true };
 
 export function isTaskId(id: unknown): id is string {
   return typeof id === 'string' && TASK_ID_RE.test(id);
@@ -228,12 +226,15 @@ export class WorkstreamTaskStore {
       }
       const version = parsed?.version;
       const task = parsed?.task;
-      if (!Number.isSafeInteger(version) || (version as number) <= 0 || !task || task.id !== taskId || task.workstreamId !== workstreamId) {
+      if (typeof version !== 'number' || !Number.isSafeInteger(version) || version <= 0) continue;
+      const readOnly = version > WORKSTREAM_TASK_VERSION;
+      if (!task || task.id !== taskId || task.workstreamId !== workstreamId) {
+        if (readOnly) return { task: null, readOnly: true };
         continue;
       }
       return {
         task: { ...task, links: Array.isArray(task.links) ? task.links : [] },
-        readOnly: (version as number) > WORKSTREAM_TASK_VERSION,
+        readOnly,
       };
     }
     return null;
@@ -346,7 +347,7 @@ export class WorkstreamTaskStore {
   readTask(workstreamId: string, taskId: string, opts: { includeDeleted?: boolean } = {}): WorkstreamTask | null {
     if (!isTaskId(taskId)) return null;
     const cached = this.tasksFor(workstreamId).get(taskId);
-    if (!cached || (cached.task.deletedAt && !opts.includeDeleted)) return null;
+    if (!cached?.task || (cached.task.deletedAt && !opts.includeDeleted)) return null;
     return clone(cached.task);
   }
 
@@ -354,13 +355,13 @@ export class WorkstreamTaskStore {
     return this.tasksFor(workstreamId).get(taskId)?.readOnly === true;
   }
 
-  private requireWritableTask(workstreamId: string, taskId: string): CachedTask {
+  private requireWritableTask(workstreamId: string, taskId: string): Extract<CachedTask, { readOnly: false }> {
     this.store.assertWritable(workstreamId);
     const cached = isTaskId(taskId) ? this.tasksFor(workstreamId).get(taskId) : undefined;
-    if (!cached || cached.task.deletedAt) throw new WorkstreamError('not_found', `任务不存在：${taskId}`);
-    if (cached.readOnly) {
+    if (cached?.readOnly) {
       throw new WorkstreamError('state_read_only', `${taskId} 由更新版本写入，只能查看不能修改。`);
     }
+    if (!cached || cached.task.deletedAt) throw new WorkstreamError('not_found', `任务不存在：${taskId}`);
     return cached;
   }
 
@@ -426,6 +427,7 @@ export class WorkstreamTaskStore {
     const query = filter.query?.trim().toLowerCase();
     return [...this.tasksFor(workstreamId).values()]
       .map((c) => c.task)
+      .filter((t): t is WorkstreamTask => t !== null)
       .filter((t) => filter.includeDeleted || !t.deletedAt)
       .filter((t) => !statuses || statuses.has(t.status))
       .filter((t) => filter.repoId === undefined || t.repoId === filter.repoId)

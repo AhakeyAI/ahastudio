@@ -11,6 +11,7 @@ import {
   writeSync,
 } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
+import { driverCapabilities, normalizeDriverId } from '../agent-drivers/driver-capabilities.js';
 import type { AgentSessionPolicy } from '../orchestration/agent-session-driver.js';
 import {
   VersionedSnapshotRepository,
@@ -102,6 +103,16 @@ function requireAbsolutePath(value: unknown, field: string): string {
     throw new WorkstreamError('invalid_argument', `${field} 必须是绝对路径：${text}`);
   }
   return resolve(text);
+}
+
+function orchestratorCli(value: unknown): string {
+  const cli = requireText(value, 'cliId', 64);
+  const driver = normalizeDriverId(cli);
+  const caps = driverCapabilities(driver);
+  if (driver !== cli || ORCHESTRATOR_FORBIDDEN_CLIS.has(cli) || !caps.orchestration || !caps.resume) {
+    throw new WorkstreamError('invalid_argument', `${cli} 不能作为 Workstream Orchestrator。`);
+  }
+  return cli;
 }
 
 function slugify(label: string): string {
@@ -325,7 +336,7 @@ export class WorkstreamStore {
       const entry = this.openEntry(id);
       const notice = entry.repo.load((parsed) => {
         entry.state = this.hydrateState(id, parsed);
-      });
+      }, { readOnly: this.indexRepo.isReadOnly() });
       if (notice) notices.push(notice);
       if (!entry.state && !entry.repo.isReadOnly()) {
         console.warn(`[workstream] ${id} has no readable workstream.json; skipped`);
@@ -599,15 +610,11 @@ export class WorkstreamStore {
     if (input.isDefault === true && this.findDefaultWorkstream()) {
       throw new WorkstreamError('duplicate', `默认的「${UNCATEGORIZED_WORKSTREAM_TITLE}」已存在，不能再创建第二个。`);
     }
-    const cliId = (input.cliId ?? DEFAULT_ORCHESTRATOR_CLI).trim();
-    if (!cliId) throw new WorkstreamError('invalid_argument', 'cliId 不能为空。');
-    if (ORCHESTRATOR_FORBIDDEN_CLIS.has(cliId)) {
-      throw new WorkstreamError('invalid_argument', `${cliId} 不能作为 Workstream Orchestrator。`);
-    }
+    const cliId = orchestratorCli(input.cliId ?? DEFAULT_ORCHESTRATOR_CLI);
     const autonomy = this.normalizeAutonomy(input.autonomy);
     const at = this.nowIso();
     const repos: WorkstreamRepoBinding[] = [];
-    for (const repo of input.repos ?? []) repos.push(this.buildRepoBinding(repos, repo, at));
+    for (const repo of input.repos ?? []) repos.push(this.buildRepoBinding(repos, repo, at, 'initial'));
     const primaryRepoId = input.primaryRepoId === undefined ? repos[0]?.repoId ?? null : input.primaryRepoId;
     if (primaryRepoId !== null && !repos.some((r) => r.repoId === primaryRepoId)) {
       throw new WorkstreamError('invalid_argument', `primaryRepoId 未绑定：${primaryRepoId}`);
@@ -734,7 +741,7 @@ export class WorkstreamStore {
 
   // Repo bindings -------------------------------------------------------------------------------
 
-  private buildRepoBinding(existing: WorkstreamRepoBinding[], input: { rootPath: string; label?: string; defaultBranch?: string }, at: string): WorkstreamRepoBinding {
+  private buildRepoBinding(existing: WorkstreamRepoBinding[], input: { rootPath: string; label?: string; defaultBranch?: string }, at: string, phase: 'initial' | 'later'): WorkstreamRepoBinding {
     const rootPath = requireAbsolutePath(input.rootPath, 'rootPath');
     if (existing.some((r) => samePath(r.rootPath, rootPath))) {
       throw new WorkstreamError('duplicate', `仓库已绑定：${rootPath}`);
@@ -742,14 +749,20 @@ export class WorkstreamStore {
     const label = input.label !== undefined ? requireText(input.label, 'label', 120) : rootPath.split(/[\\/]/).filter(Boolean).pop() ?? 'repo';
     const defaultBranch = input.defaultBranch !== undefined ? requireText(input.defaultBranch, 'defaultBranch', 200) : 'main';
     const base = `repo_${slugify(label)}`;
+    // Initial ids may be named in CreateWorkstreamInput.primaryRepoId. Later ids must
+    // never alias a historical binding, including ones removed by older builds.
     let repoId = base;
-    for (let n = 2; existing.some((r) => r.repoId === repoId); n += 1) repoId = `${base}-${n}`;
+    if (phase === 'initial') {
+      for (let n = 2; existing.some((r) => r.repoId === repoId); n += 1) repoId = `${base}-${n}`;
+    } else {
+      repoId = `${base}_${randomUUID()}`;
+    }
     return { repoId, label, rootPath, defaultBranch, hostId: 'local', addedAt: at };
   }
 
   bindRepo(workstreamId: string, input: { rootPath: string; label?: string; defaultBranch?: string }): WorkstreamRepoBinding {
     const entry = this.writableEntry(workstreamId);
-    const binding = this.buildRepoBinding(entry.state.workstream.repos, input, this.nowIso());
+    const binding = this.buildRepoBinding(entry.state.workstream.repos, input, this.nowIso(), 'later');
     return this.runMutation(workstreamId, (state) => {
       state.workstream.repos.push(binding);
       state.workstream.primaryRepoId ??= binding.repoId;
@@ -916,11 +929,19 @@ export class WorkstreamStore {
     if (agent.lastOutcomeUnknown && (patch.status === 'running' || patch.status === 'pending')) {
       throw new WorkstreamError('outcome_unknown_requires_ack', `@${agent.handle} 上一轮结果未知，需先核对确认才能续做。`);
     }
-    return this.runMutation(workstreamId, () => {
+    if (agent.role === 'orchestrator') {
+      if ('cliId' in patch) patch = { ...patch, cliId: orchestratorCli(patch.cliId) };
+      if ('cwd' in patch && patch.cwd !== this.requireEntry(workstreamId).state.workstream.orchestratorCwd) {
+        throw new WorkstreamError('invalid_argument', 'Orchestrator 工作目录不可更改。');
+      }
+    }
+    const updated = this.runMutation(workstreamId, () => {
       Object.assign(agent, patch);
       agent.updatedAt = this.nowIso();
       return clone(agent);
     });
+    if (patch.status === 'running') this.flushWorkstreamSync(workstreamId);
+    return updated;
   }
 
   /** Marks a turn whose outcome is unknown (crash, or `unknown_acceptance` delivery). Sticky until acked. */
@@ -935,6 +956,7 @@ export class WorkstreamStore {
       agent.updatedAt = this.nowIso();
       return clone(agent);
     });
+    this.flushWorkstreamSync(workstreamId);
     this.appendBoardEvent(workstreamId, {
       kind: 'agent-outcome',
       from: 'host',
@@ -1066,6 +1088,9 @@ export class WorkstreamStore {
     if (!agent.lastOutcomeUnknown) {
       return { ok: false, code: 'not_unknown', message: `@${agent.handle} 没有待确认的未知结果。` };
     }
+    if (ack?.via !== 'person' && ack?.via !== 'ack-token') {
+      throw new WorkstreamError('invalid_argument', '无效的结果确认方式。');
+    }
     if (ack.via === 'ack-token') {
       if (agent.role === 'orchestrator') {
         return { ok: false, code: 'person_ack_required', message: 'Orchestrator 自身的未知结果只能由人在界面确认解除。' };
@@ -1080,7 +1105,7 @@ export class WorkstreamStore {
       const failure: OutcomeAckResult | null =
         typeof ack.ackToken !== 'string' || !tokensEqual(ack.ackToken, inspection.ackToken)
           ? { ok: false, code: 'ack_token_mismatch', message: 'ackToken 不匹配；请重新核对后再试。' }
-          : !sameSnapshot(inspection, ack.current)
+          : !ack.current || !sameSnapshot(inspection, ack.current)
             ? { ok: false, code: 'outcome_changed', message: `核对之后 @${agent.handle} 的工作区或时间线又有变化；请重新核对。` }
             : null;
       if (failure) {
@@ -1098,6 +1123,7 @@ export class WorkstreamStore {
       agent.updatedAt = this.nowIso();
       return clone(agent);
     });
+    this.flushWorkstreamSync(workstreamId);
     this.appendBoardEvent(workstreamId, {
       kind: 'agent-outcome',
       from: ack.via === 'person' ? 'user' : (ack.actor ?? ORCHESTRATOR_HANDLE),

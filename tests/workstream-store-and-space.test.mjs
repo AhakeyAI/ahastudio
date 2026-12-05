@@ -3,6 +3,7 @@
 // the non-blocking AskUser queue, backup recovery / newer-version read-only degradation, and the
 // sticky `lastOutcomeUnknown` crash gate (docs/workstreams-plan-a-architecture.md v6 §4, §5.1, §8.2).
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import {
   appendFileSync,
@@ -117,7 +118,7 @@ test('workstreams: create with multiple repos, default Orchestrator, repo bindin
   const dupRoot = process.platform === 'win32' ? join(root, 'REPOS', 'AhaStudio') : join(root, 'repos', 'ahastudio');
   assertCode(() => store.bindRepo(ws.id, { rootPath: dupRoot }), 'duplicate');
   const third = store.bindRepo(ws.id, { rootPath: join(root, 'other', 'ahastudio'), label: 'ahastudio' });
-  assert.equal(third.repoId, 'repo_ahastudio-2');
+  assert.notEqual(third.repoId, ws.primaryRepoId);
   assert.equal(store.updateRepo(ws.id, third.repoId, { defaultBranch: 'dev' }).defaultBranch, 'dev');
 
   // Unbinding the primary falls back to the first remaining repo; the Orchestrator cwd never drifts.
@@ -946,6 +947,7 @@ test('review P2-4: a clean cold start writes nothing; a crash recovery is durabl
   assert.equal(existsSync(board), false, 'clean load logs no board event');
 
   store.updateAgent(ws.id, agent.id, { status: 'running' });
+  assert.equal(JSON.parse(readFileSync(file)).agents.find(a => a.id === agent.id).status, 'running');
   store.close();
   ({ store } = openStore(root));
   // Before any close(): the recovered snapshot is already on disk next to its board event.
@@ -1006,5 +1008,273 @@ test('review P2-6: createWorkstream({ isDefault: true }) is refused once a defau
   assertCode(() => store.createWorkstream({ title: 'after reload', orchestratorCwd: root, isDefault: true }), 'duplicate');
   assert.equal(store.createWorkstream({ title: 'normal', orchestratorCwd: root }).isDefault, false);
   assert.equal(store.listWorkstreams().filter((w) => w.isDefault).length, 1);
+  store.close();
+});
+
+test('crash-sensitive state is durable when the caller returns without closing the store', (t) => {
+  const root = tmpRoot(t);
+  const { store } = openStore(root);
+  const ws = makeWorkstream(store, root);
+  const worker = store.insertAgent(ws.id, { role: 'task-agent', title: 'W', handle: 'worker', cliId: 'claude', cwd: root });
+  store.close();
+  // Exit in the same JS turn, before pending async writes can run.
+  execFileSync(process.execPath, ['--input-type=module', '-e', `
+    import { WorkstreamStore } from './dist-electron/workstream/workstream-store.js';
+    import { AskUserQueue } from './dist-electron/workstream/ask-user-queue.js';
+    const [root, id, orch, worker] = process.argv.slice(1);
+    const store = new WorkstreamStore({ rootDir: () => root });
+    store.load();
+    const queue = new AskUserQueue(store);
+    const questions = JSON.parse(process.argv[5]);
+    const enqueue = () => queue.enqueue(id, { askedByAgentId: orch, questions, replacePending: true }).item;
+    enqueue();
+    const settled = enqueue();
+    const answers = Object.fromEntries(questions.map((_, i) => [i, { selectedLabels: [], customText: 'x'.repeat(4000) }]));
+    queue.answer(id, settled.id, answers);
+    queue.dismiss(id, enqueue().id);
+    enqueue();
+    store.updateAgent(id, worker, { status: 'running' });
+    store.markAgentOutcomeUnknown(id, orch, 'unknown delivery');
+    process.exit(0);
+  `, join(root, 'workstreams'), ws.id, ws.orchestratorAgentId, worker.id, JSON.stringify(Array.from({ length: 4 }, () => question()))]);
+  const recovered = openStore(root).store;
+  assert.equal(recovered.checkAgentWake(ws.id, ws.orchestratorAgentId, 'system').allowed, false);
+  assert.equal(recovered.checkAgentWake(ws.id, worker.id, 'message').allowed, false);
+  const items = recovered.listAskUserItems(ws.id);
+  assert.deepEqual(items.map(i => i.status), ['superseded', 'answered', 'dismissed', 'pending']);
+  assert.equal(items[1].answers[3].customText.length, 4000);
+  assert.ok(recovered.listBoardEvents(ws.id).some(e => e.summary.startsWith('已答复') && e.summary.endsWith('…')));
+  recovered.close();
+});
+
+test('each AskUser operation is on disk before notifying callers', (t) => {
+  const root = tmpRoot(t);
+  const { store } = openStore(root);
+  const ws = makeWorkstream(store, root);
+  const file = join(store.workstreamDir(ws.id), WORKSTREAM_STATE_FILENAME);
+  const states = () => JSON.parse(readFileSync(file)).askUserQueue.map(q => q.status);
+  const queue = new AskUserQueue(store);
+  const ask = () => queue.enqueue(ws.id, { askedByAgentId: ws.orchestratorAgentId, questions: [question()], replacePending: true }).item;
+  ask();
+  assert.deepEqual(states(), ['pending']);
+  const second = ask();
+  assert.deepEqual(states(), ['superseded', 'pending']);
+  queue.answer(ws.id, second.id, { 0: { selectedLabels: ['A'] } });
+  assert.deepEqual(states(), ['superseded', 'answered']);
+  queue.dismiss(ws.id, ask().id);
+  assert.deepEqual(states(), ['superseded', 'answered', 'dismissed']);
+  store.close();
+});
+
+test('repo identity survives rebind and a future task envelope blocks every mutation', (t) => {
+  const root = tmpRoot(t);
+  let { store } = openStore(root);
+  const ws = makeWorkstream(store, root);
+  let tasks = new WorkstreamTaskStore(store);
+  const old = tasks.createTask(ws.id, { title: 'old repo' });
+  store.unbindRepo(ws.id, old.repoId);
+  ({ store } = reopen(store, root));
+  const next = store.bindRepo(ws.id, { rootPath: join(root, 'replacement'), label: ws.repos[0].label });
+  tasks = new WorkstreamTaskStore(store);
+  assert.notEqual(next.repoId, old.repoId);
+  assert.equal(tasks.readTask(ws.id, old.id).repoId, old.repoId);
+  const file = tasks.taskFile(ws.id, old.id);
+  const future = JSON.stringify({ version: 2, record: { key: old.id } });
+  writeFileSync(file, future);
+  tasks.invalidate();
+  assert.equal(tasks.isTaskReadOnly(ws.id, old.id), true);
+  assert.equal(tasks.readTask(ws.id, old.id), null);
+  assert.deepEqual(tasks.listTasks(ws.id), []);
+  assertCode(() => tasks.updateTask(ws.id, old.id, { title: 'new' }), 'state_read_only');
+  assertCode(() => tasks.deleteTask(ws.id, old.id, { purge: true }), 'state_read_only');
+  assert.equal(readFileSync(file, 'utf8'), future);
+  store.close();
+});
+
+test('orchestrator changes preserve capability and cwd constraints, malformed acknowledgements fail closed', (t) => {
+  const { root, store, ws, parser } = crashFixture(t);
+  const orch = ws.orchestratorAgentId;
+  for (const cliId of ['opencode', 'pi', 'unknown-driver', undefined]) {
+    assertCode(() => store.updateAgent(ws.id, orch, { cliId }), 'invalid_argument');
+  }
+  assertCode(() => store.updateAgent(ws.id, orch, { cwd: join(root, 'another') }), 'invalid_argument');
+  assert.equal(store.updateAgent(ws.id, orch, { cliId: 'claude', cwd: ws.orchestratorCwd }).cliId, 'claude');
+  for (const ack of [undefined, null, {}, { via: 'other' }]) {
+    assertCode(() => store.acknowledgeUnknownOutcome(ws.id, parser.id, ack), 'invalid_argument');
+    assert.equal(store.checkAgentWake(ws.id, parser.id, 'message').allowed, false);
+  }
+  const { ackToken } = store.recordOutcomeInspection(ws.id, parser.id, { timelineSeq: 0, dirtyHash: null, worktreeHead: null });
+  assert.equal(store.acknowledgeUnknownOutcome(ws.id, parser.id, { via: 'ack-token', ackToken }).ok, false);
+  assert.equal(store.getAgent(ws.id, parser.id).outcomeInspection, null);
+  store.close();
+});
+
+test('space protects unindexed bytes and external edits and refuses overlapping replacements', async (t) => {
+  const root = tmpRoot(t);
+  const { store } = openStore(root);
+  const ws = makeWorkstream(store, root);
+  const provider = openSpace(root, store);
+  const dir = provider.spaceRoot(ws.id);
+  mkdirSync(dir);
+  const file = join(dir, 'note.md');
+  writeFileSync(file, 'saved before manifest');
+  const write = (expectedVersion) => provider.writeDoc({ workstreamId: ws.id, path: 'note.md', mime: 'text/markdown', actor: 'a', content: Buffer.from('aaa'), expectedVersion });
+  const orphan = await write();
+  assert.equal(orphan.code, 'version_conflict');
+  assert.equal(readFileSync(file, 'utf8'), 'saved before manifest');
+  assert.equal((await provider.getDoc(ws.id, 'note.md')).doc.version, 1);
+  writeFileSync(file, 'saved by editor');
+  const stale = await write(1);
+  assert.equal(stale.code, 'version_conflict');
+  assert.equal(stale.currentVersion, 2);
+  assert.equal(readFileSync(file, 'utf8'), 'saved by editor');
+  assert.equal(readFileSync(join(dir, stale.conflictCopyPath), 'utf8'), 'aaa');
+  assert.ok((await write(2)).ok);
+  assert.equal((await provider.editTextDoc({ workstreamId: ws.id, path: 'note.md', actor: 'a', oldText: 'aa', newText: 'b' })).code, 'edit_no_match');
+  assert.equal(readFileSync(file, 'utf8'), 'aaa');
+  provider.close();
+  store.close();
+});
+
+test('parent read-only mode views the backup manifest without repair, reconciliation or backup rotation', async (t) => {
+  const root = tmpRoot(t);
+  let { store } = openStore(root);
+  const ws = makeWorkstream(store, root);
+  let provider = openSpace(root, store);
+  const dir = provider.spaceRoot(ws.id);
+  await provider.writeDoc({ workstreamId: ws.id, path: 'a.md', content: Buffer.from('old'), mime: 'text/plain', actor: 'user' });
+  provider.close();
+  store.close();
+  writeFileSync(join(dir, 'a.md'), 'external edit');
+  const file = join(dir, '.space-manifest.json');
+  writeFileSync(file, '{');
+  const wsFile = join(store.workstreamDir(ws.id), WORKSTREAM_STATE_FILENAME);
+  writeFileSync(wsFile, JSON.stringify({ ...JSON.parse(readFileSync(wsFile)), version: 2 }));
+  const before = readdirSync(dir).sort();
+  ({ store } = openStore(root));
+  provider = openSpace(root, store);
+  assert.equal((await provider.listDocs(ws.id))[0].version, 1);
+  assert.equal((await provider.getDoc(ws.id, 'a.md')).content.toString(), 'external edit');
+  provider.close();
+  assert.deepEqual(readdirSync(dir).sort(), before);
+  assert.equal(readFileSync(file, 'utf8'), '{');
+  store.close();
+});
+
+test('shared space validates the storage root before cold and cached access', async (t) => {
+  const root = tmpRoot(t);
+  const { store } = openStore(root);
+  const ws = makeWorkstream(store, root);
+  const cached = openSpace(root, store);
+  await cached.listDocs(ws.id);
+  const fixture = join(root, 'fixture');
+  mkdirSync(fixture);
+  symlinkSync(fixture, cached.spaceRoot(ws.id), process.platform === 'win32' ? 'junction' : 'dir');
+  for (const provider of [cached, openSpace(root, store)]) {
+    await assert.rejects(provider.listDocs(ws.id), { code: 'invalid_argument' });
+    provider.close();
+  }
+  assert.deepEqual(readdirSync(fixture), []);
+  store.close();
+});
+
+test('an interrupted first publication is discoverable exactly when its body was published', async (t) => {
+  const root = tmpRoot(t);
+  const { store } = openStore(root);
+  const ws = makeWorkstream(store, root);
+  const child = `
+    import fs from 'node:fs';
+    import { basename } from 'node:path';
+    import { syncBuiltinESMExports } from 'node:module';
+    const [dir, id, point] = process.argv.slice(1);
+    const rename = fs.renameSync;
+    fs.renameSync = (from, to) => {
+      if (basename(to) !== 'first.md') return rename(from, to);
+      if (point === 'after') rename(from, to);
+      process.exit(0);
+    };
+    syncBuiltinESMExports();
+    const { LocalSharedSpaceProvider } = await import('./dist-electron/workstream/local-shared-space.js');
+    const space = new LocalSharedSpaceProvider({ workstreamsRoot: () => dir });
+    await space.writeDoc({ workstreamId: id, path: 'first.md', content: Buffer.from('published'), mime: 'text/markdown', actor: 'author' });
+    throw Error('did not reach the publication fault point');
+  `;
+  for (const point of ['before', 'after']) {
+    execFileSync(process.execPath, ['--input-type=module', '-e', child, join(root, 'workstreams'), ws.id, point]);
+    const recovered = openSpace(root, store);
+    const docs = await recovered.listDocs(ws.id);
+    if (point === 'before') assert.deepEqual(docs, []);
+    else {
+      assert.deepEqual(docs.map(d => [d.path, d.createdByAgentId, d.version]), [['first.md', 'author', 1]]);
+      assert.equal((await recovered.getDoc(ws.id, 'first.md')).content.toString(), 'published');
+    }
+    recovered.close();
+  }
+  store.close();
+});
+
+test('editTextDoc judges baseVersion against the bytes on disk: an external edit becomes its own version first', async (t) => {
+  const root = tmpRoot(t);
+  const { store } = openStore(root);
+  const ws = makeWorkstream(store, root);
+  const space = openSpace(root, store);
+  const file = join(root, 'workstreams', ws.id, 'space', 'plan.md');
+  await space.writeDoc({ workstreamId: ws.id, path: 'plan.md', content: Buffer.from('one\ntwo\n'), mime: 'text/markdown', actor: 'author' });
+
+  // Unrelated external line: v2 is recorded as host-recovery, the v1-based edit replays onto it as v3.
+  writeFileSync(file, 'one\ntwo\nEXTERNAL\n');
+  const replay = await space.editTextDoc({ workstreamId: ws.id, path: 'plan.md', oldText: 'two', newText: 'TWO', actor: 'a', baseVersion: 1 });
+  assert.equal(replay.ok, true);
+  assert.equal(replay.doc.version, 3);
+  assert.equal(replay.doc.updatedByAgentId, 'a');
+  assert.equal(readFileSync(file, 'utf8'), 'one\nTWO\nEXTERNAL\n');
+
+  // The external edit removed the caller's original text: stale base -> conflict, external bytes kept.
+  writeFileSync(file, 'rewritten outside\n');
+  const stale = await space.editTextDoc({ workstreamId: ws.id, path: 'plan.md', oldText: 'TWO', newText: 'X', actor: 'a', baseVersion: 3 });
+  assert.equal(stale.ok, false);
+  assert.equal(stale.code, 'version_conflict');
+  assert.equal(stale.currentVersion, 4);
+  assert.equal(readFileSync(file, 'utf8'), 'rewritten outside\n');
+  const doc = (await space.getDoc(ws.id, 'plan.md')).doc;
+  assert.equal(doc.version, 4);
+  assert.equal(doc.updatedByAgentId, 'host-recovery');
+  space.close();
+  store.close();
+});
+
+test('a busy file (EBUSY / EACCES / EPERM) makes writeDoc and editTextDoc return busy without throwing or writing', async (t) => {
+  const root = tmpRoot(t);
+  const { store } = openStore(root);
+  const ws = makeWorkstream(store, root);
+  let space = openSpace(root, store);
+  await space.writeDoc({ workstreamId: ws.id, path: 'locked.md', content: Buffer.from('original'), mime: 'text/markdown', actor: 'u' });
+  space.close();
+  const file = join(root, 'workstreams', ws.id, 'space', 'locked.md');
+
+  for (const code of ['EBUSY', 'EACCES', 'EPERM']) {
+    let locked = false;
+    space = new LocalSharedSpaceProvider({
+      workstreamsRoot: () => join(root, 'workstreams'),
+      assertWritable: (id) => store.assertWritable(id),
+      readFile: (path) => {
+        if (locked && path.endsWith('locked.md')) throw Object.assign(new Error(`${code}: simulated`), { code });
+        return readFileSync(path);
+      },
+    });
+    await space.listDocs(ws.id);
+    locked = true;
+    const write = await space.writeDoc({ workstreamId: ws.id, path: 'locked.md', content: Buffer.from('new'), mime: 'text/markdown', actor: 'u', expectedVersion: 1 });
+    assert.equal(write.ok, false);
+    assert.equal(write.code, 'busy', `writeDoc ${code}`);
+    const edit = await space.editTextDoc({ workstreamId: ws.id, path: 'locked.md', oldText: 'original', newText: 'x', actor: 'u', baseVersion: 1 });
+    assert.equal(edit.code, 'busy', `editTextDoc ${code}`);
+    assert.match(write.message, new RegExp(code));
+    space.close();
+    assert.equal(readFileSync(file, 'utf8'), 'original');
+  }
+  space = openSpace(root, store);
+  assert.equal((await space.getDoc(ws.id, 'locked.md')).doc.version, 1, 'no version was minted by a refused write');
+  space.close();
   store.close();
 });

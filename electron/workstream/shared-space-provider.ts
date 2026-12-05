@@ -11,7 +11,7 @@ export type SharedDocWriteResult =
   | { ok: false; code: 'version_conflict'; currentVersion: number; conflictCopyPath: string; message: string }
   | {
       ok: false;
-      code: 'invalid_path' | 'too_large' | 'unsupported_mime' | 'not_found' | 'edit_no_match' | 'read_only';
+      code: 'invalid_path' | 'too_large' | 'unsupported_mime' | 'not_found' | 'edit_no_match' | 'read_only' | 'busy';
       message: string;
     };
 

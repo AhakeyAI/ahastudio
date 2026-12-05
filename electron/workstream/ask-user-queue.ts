@@ -139,6 +139,7 @@ export class AskUserQueue {
       this.store.pruneAskUserQueue(state);
       return replaced;
     });
+    this.store.flushWorkstreamSync(workstreamId);
     this.store.appendBoardEvent(workstreamId, {
       kind: 'ask-user',
       from: asker.handle,
@@ -184,15 +185,17 @@ export class AskUserQueue {
     const current = this.get(workstreamId, askId);
     if (!current) throw new WorkstreamError('not_found', `问题不存在：${askId}`);
     const validated = validateAnswers(current.questions, answers);
+    const summary = `已答复：${current.questions.map((q, i) => `${q.header}=${[...validated[i]!.selectedLabels, validated[i]!.customText].filter(Boolean).join('、')}`).join('；')}`;
     const item = this.settle(workstreamId, askId, (live) => {
       live.status = 'answered';
       live.answers = validated;
     });
+    this.store.flushWorkstreamSync(workstreamId);
     this.store.appendBoardEvent(workstreamId, {
       kind: 'ask-user',
       from: 'user',
       taskId: item.taskId,
-      summary: `已答复：${item.questions.map((q, i) => `${q.header}=${[...validated[i]!.selectedLabels, validated[i]!.customText].filter(Boolean).join('、')}`).join('；')}`,
+      summary: summary.length > 8000 ? summary.slice(0, 7999) + '…' : summary,
       refs: item.taskId ? [{ type: 'task', value: item.taskId }] : [],
     });
     return item;
@@ -203,6 +206,7 @@ export class AskUserQueue {
     const item = this.settle(workstreamId, askId, (live) => {
       live.status = 'dismissed';
     });
+    this.store.flushWorkstreamSync(workstreamId);
     this.store.appendBoardEvent(workstreamId, {
       kind: 'ask-user',
       from: 'user',

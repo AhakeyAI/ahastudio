@@ -525,3 +525,20 @@ test('frontend/IPC contracts: workerIntegrate IPC accepts keepResident, RunAtten
     { stageTone: 'done', stageLabel: '常驻待命' },
   );
 });
+
+test('Workstream MCP tools and permissions must be declared together and have the same names', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'aha-tool-parity-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dir = join(root, 'electron', 'workstream');
+  mkdirSync(dir, { recursive: true });
+  const check = () => checkArchitecture({ repoRoot: root, trackedFiles: [] });
+  const permissions = join(dir, 'workstream-permissions.ts');
+  writeFileSync(join(dir, 'workstream-mcp-server.cjs'), "const TOOL_DEFS = { read: {}, 'list': {} };");
+  assert.equal(check().ok, false);
+  writeFileSync(permissions, "export const WORKSTREAM_TOOL_NAMES = ['list', 'read'] as const;");
+  assert.equal(check().ok, true);
+  writeFileSync(permissions, "export const WORKSTREAM_TOOL_NAMES = ['read', 'other'] as const;");
+  assert.match(check().violations.join('\n'), /missing=\[list\], extra=\[other\]/);
+  writeFileSync(permissions, 'export const WORKSTREAM_TOOL_NAMES = dynamicNames();');
+  assert.equal(check().ok, false);
+});
