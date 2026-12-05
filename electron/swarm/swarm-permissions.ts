@@ -1,0 +1,58 @@
+import { OrchestrationError } from '../orchestration/orchestration-types.js';
+import type { SwarmCaller, SwarmCallerRole } from './swarm-types.js';
+
+/** The Swarm 2.0 MCP surface (§6.1). */
+export const SWARM_TOOL_NAMES = ['swarm', 'post_message', 'read_board', 'board_wait', 'verify', 'publish_to_main'] as const;
+export type SwarmToolName = (typeof SWARM_TOOL_NAMES)[number];
+
+export const SWARM_ACTIONS = ['title', 'status', 'models', 'add', 'model', 'channel', 'sync', 'land', 'kill'] as const;
+export type SwarmAction = (typeof SWARM_ACTIONS)[number];
+
+/** Every member session must list this tool before it is usable (the board is its only voice). */
+export const SWARM_REQUIRED_TOOL: SwarmToolName = 'post_message';
+
+/** Declarative role matrix (§6.2): which tools each caller sees and may call. */
+const TOOLS_BY_ROLE: Readonly<Record<SwarmCallerRole, readonly SwarmToolName[]>> = {
+  coordinator: SWARM_TOOL_NAMES,
+  user: SWARM_TOOL_NAMES,
+  member: ['swarm', 'post_message', 'read_board', 'board_wait', 'verify'],
+  'blind-reviewer': ['post_message', 'read_board'],
+};
+
+/** Swarm actions a member may run on its own; the rest are coordinator-only in S1. */
+const MEMBER_SWARM_ACTIONS: ReadonlySet<string> = new Set(['status']);
+
+export function swarmToolsForRole(role: SwarmCallerRole): readonly SwarmToolName[] {
+  return TOOLS_BY_ROLE[role];
+}
+
+/** Tools a member's driver runs without an approval prompt: exactly the ones its role may call. */
+export function swarmApprovedTools(roleKind: 'member' | 'blind-reviewer'): string[] {
+  return [...TOOLS_BY_ROLE[roleKind]];
+}
+
+function deny(message: string): never {
+  throw new OrchestrationError('operation_rejected', message, { reason: 'permission_denied' });
+}
+
+/** Throws unless `caller` may call `tool` with `args`; argument-level rules live here, not in prompts. */
+export function assertSwarmToolAllowed(caller: SwarmCaller, tool: string, args: Record<string, unknown>): asserts tool is SwarmToolName {
+  if (!(SWARM_TOOL_NAMES as readonly string[]).includes(tool)) {
+    throw new OrchestrationError('not_found', `Unknown Swarm tool: ${tool}`);
+  }
+  if (!TOOLS_BY_ROLE[caller.role].includes(tool as SwarmToolName)) {
+    deny(`${caller.role === 'blind-reviewer' ? '盲审者' : '成员'} @${caller.name} 不能调用 ${tool}。`);
+  }
+  if (caller.role !== 'member') return;
+  if (tool === 'swarm') {
+    const action = typeof args.action === 'string' ? args.action : '';
+    if (!MEMBER_SWARM_ACTIONS.has(action)) deny(`成员只能执行 swarm(action="status")；${action || '该动作'} 由 @coordinator 执行。`);
+  }
+  if (tool === 'verify') {
+    if (args.scope !== undefined && args.scope !== 'member') deny('成员只能验证自己的快照（scope="member"）。');
+    if (args.name !== undefined && args.name !== caller.name) deny('成员只能验证自己的快照。');
+  }
+  if (tool === 'post_message' && (args.verdict !== undefined || args.findings !== undefined)) {
+    deny('只有出口盲审者可以提交 verdict / findings。');
+  }
+}
