@@ -64,6 +64,7 @@
 .swarm-chip { display: inline-flex; align-items: center; gap: 3px; padding: 0 6px; border-radius: 999px; background: var(--sw-chip); color: var(--sw-muted); font-size: 10.5px; line-height: 17px; font-weight: 500; white-space: nowrap; }
 .swarm-chip.is-warn { background: var(--sw-warn-soft); color: var(--sw-warn); }
 .swarm-chip.is-blind { background: rgba(124, 58, 237, 0.12); color: #7c3aed; }
+.swarm-chip.is-auto { background: var(--sw-ok-soft); color: var(--sw-ok); }
 .swarm-pill { display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 999px; font-size: 11px; line-height: 17px; white-space: nowrap; background: var(--sw-chip); color: var(--sw-muted); }
 .swarm-pill.is-ok { background: var(--sw-ok-soft); color: var(--sw-ok); }
 .swarm-pill.is-bad { background: var(--sw-bad-soft); color: var(--sw-bad); }

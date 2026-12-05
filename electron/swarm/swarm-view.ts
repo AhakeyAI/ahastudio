@@ -1,4 +1,5 @@
 import type { OrchestrationVerificationRecord } from '../orchestration/orchestration-types.js';
+import { effectiveMemberPolicy } from './swarm-autonomy.js';
 import type { SwarmService } from './swarm-service.js';
 import type { SwarmMember, SwarmPost, SwarmSession } from './swarm-types.js';
 
@@ -14,6 +15,8 @@ export interface SwarmMemberView {
   model: string | null;
   effort: string | null;
   readOnly: boolean;
+  /** The tier the member effectively runs at (`full-auto` = autonomous inside its worktree). */
+  policy: 'read-only' | 'workspace-write' | 'full-auto';
   workspaceMode: SwarmMember['workspaceMode'];
   cwd: string;
   worktreePath: string | null;
@@ -65,7 +68,9 @@ function tail(text: string | null, max: number): string | null {
 }
 
 export function memberView(service: SwarmService, member: SwarmMember, timelineHandle: string): SwarmMemberView {
+  const session = service.store.getSession(member.swarmId);
   return {
+    policy: session ? effectiveMemberPolicy(session, member) : member.readOnly ? 'read-only' : 'workspace-write',
     id: member.id, name: member.name, roleKind: member.roleKind, state: service.liveState(member), cliId: member.cliId,
     model: member.model, effort: member.effort, readOnly: member.readOnly, workspaceMode: member.workspaceMode, cwd: member.cwd,
     worktreePath: member.worktreePath, branch: member.branch, channels: [...member.channels], brief: member.brief,

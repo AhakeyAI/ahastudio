@@ -763,6 +763,7 @@ app.whenReady().then(async () => {
       const firstLine = objective.split(/\r?\n/u).map((line) => line.trim()).find(Boolean) ?? objective;
       const swarm = await swarmService.createSwarm({
         title: firstLine.slice(0, 60), objective, repoPath: info.cwd, mode, coordinatorSessionId: sessionId,
+        memberCeiling: { policy: info.policy, network: info.network },
       });
       // A conversation coordinates one Swarm at a time; its earlier Swarm keeps running unbound.
       for (const other of swarmService.store.listSessions()) {
@@ -792,6 +793,13 @@ app.whenReady().then(async () => {
       swarmChangeListeners.add(listener);
       return () => swarmChangeListeners.delete(listener);
     },
+  });
+  // Members follow the coordinator conversation's tier: switching it to 自动 frees them too.
+  const offSwarmCeiling = agentSessions.onSessionsChanged((sessions) => {
+    for (const info of sessions) {
+      if (!info.swarmId || !swarmService.store.getSession(info.swarmId)) continue;
+      swarmService.setMemberCeiling(info.swarmId, { policy: info.policy, network: info.network });
+    }
   });
   const { CodexCatalog } = await import('./orchestration/codex-catalog.js');
   const noSessionEvents = {
@@ -842,6 +850,7 @@ app.whenReady().then(async () => {
   disposeOrchestration = () => {
     offPtyExit();
     agentSessionsIpc.dispose();
+    offSwarmCeiling();
     swarmIpc.dispose();
     orchestrationIpc.dispose();
     orchestrationService.dispose();

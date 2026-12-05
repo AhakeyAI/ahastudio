@@ -1,3 +1,4 @@
+import type { AgentSessionPolicy } from '../orchestration/agent-session-driver.js';
 import type {
   OrchestrationReviewFinding,
   OrchestrationVerificationRecord,
@@ -96,6 +97,11 @@ export interface SwarmSession {
   /** Newest post already delivered to (or written by) the coordinator conversation. */
   coordinatorSeenSeq?: number;
   plan?: SwarmPlan | null;
+  /**
+   * The coordinator conversation's tier, the ceiling for every member: `full-auto` lets writers act
+   * on their own inside their worktree (installs, scripts, builds) without anyone approving.
+   */
+  memberCeiling?: { policy: AgentSessionPolicy; network: boolean };
   createdAt: string;
   updatedAt: string;
   hostId: 'local';
@@ -112,6 +118,8 @@ export interface SwarmMember {
   effort: string | null;
   authorCliHistory: string[];
   readOnly: boolean;
+  /** A lower tier the coordinator chose for this member; the Swarm ceiling still applies. */
+  policyCap?: AgentSessionPolicy;
   workspaceMode: SwarmWorkspaceMode;
   /** Where the agent runs: its own worktree, an inherited read-only path, or a blind-review snapshot. */
   cwd: string;

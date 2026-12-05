@@ -12,6 +12,8 @@ function folder(path: string | null): string {
   return parts.at(-1) ?? path;
 }
 
+const POLICY_LABELS = { 'read-only': '只读', 'workspace-write': '工作区可写', 'full-auto': '自动' } as const;
+
 function workspaceSummary(member: SwarmMemberView): string {
   if (member.readOnly) return `只读 · ${folder(member.cwd)}`;
   return member.branch ? `worktree · ${member.branch}` : `worktree · ${folder(member.worktreePath)}`;
@@ -71,6 +73,11 @@ export function SwarmMembers({
           {!retiredRow && (
             <div className="swarm-member-foot">
               <span className={`swarm-state is-${activity}`}><i />{ACTIVITY_LABELS[activity]}</span>
+              {member.policy && (
+                <span className={`swarm-chip${member.policy === 'full-auto' ? ' is-auto' : ''}`} title={member.policy === 'full-auto' ? '在自己的 worktree 内自动执行，无需审批；越界写、宿主负责的 Git 操作会被拒绝' : '继承自主对话的权限档位'}>
+                  {POLICY_LABELS[member.policy]}
+                </span>
+              )}
               {member.pendingConflicts.length > 0 && <span className="swarm-chip is-warn" title={member.pendingConflicts.join('\n')}>冲突 {member.pendingConflicts.length}</span>}
               {member.lastOutcomeUnknown && <span className="swarm-chip is-warn" title={member.lastError ?? ''}>结果未知</span>}
               {member.pendingWakes > 0 && <span className="swarm-chip">待投递 {member.pendingWakes}</span>}

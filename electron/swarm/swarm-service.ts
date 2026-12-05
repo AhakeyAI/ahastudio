@@ -30,6 +30,7 @@ import {
   resolveWakeTargets,
   SWARM_NAME_PATTERN,
 } from './swarm-board.js';
+import { autonomyProblem, effectiveMemberPolicy, memberNetwork } from './swarm-autonomy.js';
 import { SwarmLanding } from './swarm-landing.js';
 import { swarmApprovedTools, SWARM_REQUIRED_TOOL } from './swarm-permissions.js';
 import { buildMemberPreamble, formatPostsForPrompt } from './swarm-prompts.js';
@@ -98,6 +99,8 @@ export interface AddMemberInput {
   /** For `inherit`: a teammate whose worktree this read-only member works in (default: the repository root). */
   inheritFrom?: string;
   channels?: string[];
+  /** A tier below the Swarm ceiling for this member (e.g. `workspace-write` under a `full-auto` coordinator). */
+  policy?: AgentSessionPolicy;
 }
 
 interface MemberRuntime {
@@ -106,6 +109,9 @@ interface MemberRuntime {
   turnKey: string | null;
   /** A fresh (not resumed) conversation still needs the team preamble in its first prompt. */
   needsPreamble: boolean;
+  /** Tier and network the process was started with; a ceiling change relaunches before the next turn. */
+  policy: AgentSessionPolicy;
+  network: boolean;
 }
 
 interface BoardWaiter {
@@ -308,6 +314,7 @@ export class SwarmService {
   async createSwarm(input: {
     title: string; objective: string; repoPath: string; targetBranch?: string; mode?: 'swarm' | 'teamwork';
     coordinatorSessionId?: string | null;
+    memberCeiling?: { policy: AgentSessionPolicy; network: boolean };
   }): Promise<SwarmSession> {
     const inspected = await inspectGitRepo(input.repoPath);
     if (!inspected.ok || !inspected.isGitRepo || !inspected.rootPath || !inspected.head) {
@@ -336,6 +343,7 @@ export class SwarmService {
       nextSeq: 1,
       coordinatorSessionId: input.coordinatorSessionId ?? null,
       coordinatorSeenSeq: 0,
+      ...(input.memberCeiling ? { memberCeiling: { ...input.memberCeiling } } : {}),
       plan: null,
       createdAt: at,
       updatedAt: at,
@@ -358,6 +366,7 @@ export class SwarmService {
       plan: session.plan ?? null,
       targetBranch: session.targetBranch,
       integrationBranch: session.integrationBranch,
+      memberCeiling: session.memberCeiling ?? { policy: 'workspace-write', network: false },
       authorCliHistory: session.authorCliHistory,
       budget: session.budget,
       landingGate: session.landingGate,
@@ -369,6 +378,7 @@ export class SwarmService {
         cli: m.cliId,
         model: m.model,
         readOnly: m.readOnly,
+        policy: effectiveMemberPolicy(session, m),
         workspace: m.workspaceMode,
         worktreePath: m.worktreePath,
         channels: m.channels,
@@ -395,6 +405,22 @@ export class SwarmService {
       session.updatedAt = this.iso();
     });
     this.changed(session.id, 'swarm:coordinator');
+  }
+
+  /**
+   * Follows the coordinator conversation's tier and network. Members pick it up at their next turn
+   * (a process started under the old tier is relaunched on the same conversation first).
+   */
+  setMemberCeiling(swarmIdValue: string, ceiling: { policy: AgentSessionPolicy; network: boolean }): boolean {
+    const session = this.store.getSession(swarmIdValue);
+    const current = session?.memberCeiling;
+    if (!session || this.store.isReadOnly() || (current && current.policy === ceiling.policy && current.network === ceiling.network)) return false;
+    this.store.runMutation(() => {
+      session.memberCeiling = { ...ceiling };
+      session.updatedAt = this.iso();
+    });
+    this.changed(session.id, 'swarm:ceiling');
+    return true;
   }
 
   /** Records that the coordinator conversation has seen the board up to `seq`. */
@@ -485,6 +511,15 @@ export class SwarmService {
     const brief = String(input.brief ?? '').trim();
     if (!brief) throw new OrchestrationError('invalid_argument', 'add 需要 brief。');
     const readOnly = input.readOnly === true;
+    if (!readOnly && session.memberCeiling?.policy === 'read-only') {
+      throw new OrchestrationError('operation_rejected', '主对话是只读权限，这个 Swarm 只能添加只读成员（readOnly=true）。');
+    }
+    if (input.policy !== undefined && !['read-only', 'workspace-write', 'full-auto'].includes(input.policy)) {
+      throw new OrchestrationError('invalid_argument', `未知的权限档位：${String(input.policy)}`);
+    }
+    if (input.policy === 'read-only' && !readOnly) {
+      throw new OrchestrationError('invalid_argument', '只读档位请用 readOnly=true 添加成员。');
+    }
     const workspaceMode = input.workspace ?? (readOnly ? 'inherit' : 'worktree');
     if (!readOnly && workspaceMode !== 'worktree') {
       throw new OrchestrationError('invalid_argument', '可写成员必须使用独立 worktree（单写者，I1）。');
@@ -523,7 +558,7 @@ export class SwarmService {
     const member: SwarmMember = {
       id: memberId, swarmId: session.id, name, roleKind: 'member', state: 'waiting', cliId,
       model: input.model?.trim() || null, effort: input.effort?.trim() || null, authorCliHistory: readOnly ? [] : [cliId],
-      readOnly, workspaceMode, cwd, ...worktree, pendingConflicts: [], channels: [], brief,
+      readOnly, ...(!readOnly && input.policy ? { policyCap: input.policy } : {}), workspaceMode, cwd, ...worktree, pendingConflicts: [], channels: [], brief,
       // A member joining mid-Swarm starts from its brief, not the history before it.
       providerSessionId: null, lastSeenSeq: session.nextSeq - 1, pendingWakeSeqs: [], lastOutcomeUnknown: false, lastError: null,
       lastTurnText: null, turnCount: 0, postsThisTurn: 0, reviewHeadCommit: null, createdAt: at, updatedAt: at, killedAt: null,
@@ -807,7 +842,13 @@ export class SwarmService {
     let seqs: number[] = [];
     let failed = false;
     try {
-      const rt = this.runtime.get(memberId) ?? await this.startDriver(session, member);
+      let rt = this.runtime.get(memberId);
+      if (rt && (rt.policy !== this.driverPolicy(session, member) || rt.network !== memberNetwork(session, member))) {
+        // The tier changed since this process started: rejoin the same conversation under the new one.
+        await this.stopRuntime(memberId);
+        rt = undefined;
+      }
+      rt ??= await this.startDriver(session, member);
       // A kill that began while the driver was starting owns the worktree now.
       if (this.gitHeld.has(memberId) || this.store.getMember(memberId)?.state === 'killed') return;
       seqs = [...member.pendingWakeSeqs];
@@ -869,7 +910,7 @@ export class SwarmService {
     const board = formatPostsForPrompt(posts);
     if (member.roleKind === 'blind-reviewer') return board;
     const roster = this.store.listMembers(session.id).filter((m) => m.state !== 'killed' && m.roleKind === 'member');
-    return withPreamble ? `${buildMemberPreamble(session, member, roster)}\n\n${board}` : board;
+    return withPreamble ? `${buildMemberPreamble(session, member, roster, effectiveMemberPolicy(session, member) === 'full-auto')}\n\n${board}` : board;
   }
 
   private async startDriver(session: SwarmSession, member: SwarmMember): Promise<MemberRuntime> {
@@ -888,19 +929,19 @@ export class SwarmService {
     };
     // A blind reviewer works in a disposable snapshot whose integrity is checked afterwards, so a CLI
     // without an enforced read-only tier may still review there; read-only teammates may not.
-    const policy: AgentSessionPolicy = !member.readOnly ? 'workspace-write'
-      : member.roleKind === 'blind-reviewer' && headlessWorkerSupportError(member.cliId, 'read-only') ? 'workspace-write' : 'read-only';
+    const policy = this.driverPolicy(session, member);
+    const network = memberNetwork(session, member);
     const driver = this.deps.launchDriver({
       swarmId: session.id, memberId: member.id, memberName: member.name, roleKind: member.roleKind, cliId: member.cliId,
       cwd: member.cwd, policy, credentials: { url: this.deps.endpointUrl(), token },
       approvedTools: swarmApprovedTools(member.roleKind), requiredTool: SWARM_REQUIRED_TOOL, events,
     });
-    rt = { driver, token, turnKey: null, needsPreamble: true };
+    rt = { driver, token, turnKey: null, needsPreamble: true, policy, network };
     this.runtime.set(member.id, rt);
     const roster = this.store.listMembers(session.id).filter((m) => m.state !== 'killed' && m.roleKind === 'member');
-    const developerInstructions = member.roleKind === 'member' ? buildMemberPreamble(session, member, roster) : undefined;
+    const developerInstructions = member.roleKind === 'member' ? buildMemberPreamble(session, member, roster, effectiveMemberPolicy(session, member) === 'full-auto') : undefined;
     const open = (resumeSessionId?: string) => driver.open({
-      cwd: member.cwd, model: member.model, effort: member.effort, policy,
+      cwd: member.cwd, model: member.model, effort: member.effort, policy, network,
       ...(resumeSessionId ? { resumeSessionId } : {}),
       ...(developerInstructions ? { developerInstructions } : {}),
     });
@@ -929,6 +970,18 @@ export class SwarmService {
       await driver.close(true).catch(() => undefined);
       throw error;
     }
+  }
+
+  /**
+   * The tier the member's CLI runs at. Codex keeps its OS sandbox under `full-auto` (approvals
+   * off, writes still confined), so it runs there directly; CLIs without such a sandbox stay at
+   * `workspace-write` and the host answers their prompts with the autonomy rule instead.
+   */
+  private driverPolicy(session: SwarmSession, member: SwarmMember): AgentSessionPolicy {
+    if (member.readOnly) {
+      return member.roleKind === 'blind-reviewer' && headlessWorkerSupportError(member.cliId, 'read-only') ? 'workspace-write' : 'read-only';
+    }
+    return effectiveMemberPolicy(session, member) === 'full-auto' && member.cliId === 'codex' ? 'full-auto' : 'workspace-write';
   }
 
   private onTurnCompleted(memberId: string, turnKey: string, result: AgentTurnResult): void {
@@ -1019,6 +1072,14 @@ export class SwarmService {
     const facts = permissionFactsFromRuntime(approvalToolName(request.method), request);
     if (!member.readOnly && !confinedWriteProblem(facts, member.cwd)) return { decision: 'accept' };
     const session = this.store.getSession(member.swarmId);
+    if (session && effectiveMemberPolicy(session, member) === 'full-auto') {
+      // Autonomous members: everything inside their own worktree runs; only the host's Git steps
+      // and other people's worktrees are off limits. Nobody is asked either way.
+      const problem = autonomyProblem(facts, { worktreePath: member.cwd, repoRootPath: session.repoRootPath, network: memberNetwork(session, member) });
+      if (!problem) return { decision: 'accept' };
+      console.warn(`[swarm] auto-denied ${facts.toolName} for @${member.name}: ${problem}`);
+      return { decision: 'decline', reason: `Not allowed for Swarm members: ${problem}. Do it another way inside your own worktree, or ask @coordinator on the board.` };
+    }
     const verificationCommands = session
       ? (this.verificationConfig(session.repoRootPath)?.commands ?? []).map((c) => c.command)
       : [];

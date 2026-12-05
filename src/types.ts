@@ -2465,6 +2465,7 @@ export interface SwarmSessionView {
   coordinatorSessionId?: string | null;
   coordinatorSeenSeq?: number;
   plan?: SwarmPlan | null;
+  memberCeiling?: { policy: AgentSessionPolicy; network: boolean };
   createdAt: string;
   updatedAt: string;
 }
@@ -2478,6 +2479,8 @@ export interface SwarmMemberView {
   model: string | null;
   effort: string | null;
   readOnly: boolean;
+  /** Older main processes omit it. `full-auto`: runs on its own inside its worktree. */
+  policy?: AgentSessionPolicy;
   workspaceMode: 'worktree' | 'inherit';
   cwd: string;
   worktreePath: string | null;

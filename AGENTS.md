@@ -128,6 +128,12 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   until the person approves it. Renderer: `src/lib/swarm-transport.ts` / `swarm-client.ts` / `swarm-view-model.ts`
   and `src/components/swarm/` (the right panel's `Swarm` tab replaced the v1 `协作` board tab). Local visual harness:
   `screenshot/swarm-preview.html` (gitignored; capture with `screenshot/capture.cjs` and `ASV_URL`/`ASV_SHOTS`).
+- Swarm member tiers: `swarm-autonomy.ts`. Members inherit the coordinator conversation's policy as a ceiling
+  (`SwarmSession.memberCeiling`, kept in sync from `main.ts`); `swarm(add, policy)` may only lower it. Under
+  `full-auto` the host auto-allows everything inside the member's own worktree and refuses only writes outside it,
+  the main checkout / sibling worktrees, and host-owned Git steps (commit/reset/rebase/checkout/merge/push/stash).
+  Codex members run at Codex `full-auto` (OS sandbox stays on); sandbox-less CLIs stay at `workspace-write` and the
+  host answers their prompts. A tier change relaunches the member on the same conversation before its next turn.
 - `src/components/AgentSessionView.tsx` + `src/components/agent-session/` — headless Worker
   session UI; pure logic lives in `src/lib/worker-timeline-model.ts` and
   `src/lib/timeline-scroll-anchoring.ts`.

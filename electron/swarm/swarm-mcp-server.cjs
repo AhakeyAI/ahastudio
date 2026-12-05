@@ -37,6 +37,7 @@ const TOOL_DEFS = {
         readOnly: { type: 'boolean' },
         workspace: { type: 'string', enum: ['worktree', 'inherit'] },
         inheritFrom: { type: 'string' },
+        policy: { type: 'string', enum: ['workspace-write', 'full-auto'], description: 'add: lower this writer below the Swarm ceiling (the coordinator conversation\'s tier); never above it.' },
         channels: { type: 'array', items: { type: 'string' } },
         message: { type: 'string' },
         force: { type: 'boolean' },

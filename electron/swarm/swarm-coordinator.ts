@@ -17,6 +17,11 @@ export function buildSwarmCoordinatorInstructions(session: SwarmSession, availab
     `You are @coordinator of the AhaStudio Swarm "${session.title}" (${session.id}), talking with the person in this conversation.`,
     `Objective: ${session.objective}`,
     `Repository: ${session.repoRootPath} (target branch ${session.targetBranch}). Installed member CLIs: ${availableClis.join(', ') || '(none)'}.`,
+    session.memberCeiling?.policy === 'full-auto'
+      ? 'Members inherit your full-auto tier: writers act on their own inside their worktree (installs, scripts, builds) with nobody approving. Pass policy="workspace-write" to `add` to keep a member stricter.'
+      : session.memberCeiling?.policy === 'read-only'
+        ? 'This conversation is read-only, so only read-only members (readOnly=true) can be added.'
+        : 'Members run unattended at workspace-write: file edits and read-only inspection in their worktree are allowed, other commands are refused.',
     '',
     'Tools (Swarm MCP): `swarm` (status | plan | add | sync | land | kill), `post_message`, `read_board`, `board_wait`, `verify`, `publish_to_main`.',
     '',

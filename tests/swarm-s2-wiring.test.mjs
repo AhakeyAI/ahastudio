@@ -220,16 +220,21 @@ test('the coordinator bridge wakes the bound conversation once per window and ne
   assert.equal(wakes.length, 1, 'delivered posts are not resent');
 
   // Posts the coordinator read itself through read_board never come back as a wake.
+  // (The conversation is busy while it reads, so the wake window cannot race the read.)
+  idle = false;
   service.postMessage(user, { text: '@coordinator third' });
   const coord = startMcp({ AHA_SWARM_URL: service.coordinatorCredentials(swarm.id).url, AHA_SWARM_TOKEN: service.coordinatorCredentials(swarm.id).token });
   t.after(() => coord.close());
   await coord.call('read_board', {});
+  idle = true;
+  bridge.sessionIdle('agent-session-c');
   await delay(150);
   assert.equal(wakes.length, 1);
 
   // An unbound Swarm wakes nobody.
   service.bindCoordinatorSession(swarm.id, null);
   service.postMessage(user, { text: '@coordinator fourth' });
+  bridge.sessionIdle('agent-session-c');
   await delay(150);
   assert.equal(wakes.length, 1);
 });
@@ -279,4 +284,92 @@ test('a conversation bound to a Swarm relaunches with the Swarm MCP and instruct
   assert.equal(launches.at(-1).orchestration, false);
   const sent = readFileSync(trace, 'utf8');
   assert.ok(sent.includes('thread/resume'), 'binding resumes the same provider thread');
+});
+
+// ---------------------------------------------------------------------------------------------
+// Members inherit the coordinator conversation's tier (自动 = autonomous inside their worktree).
+
+import { autonomyProblem, effectiveMemberPolicy } from '../dist-electron/swarm/swarm-autonomy.js';
+
+test('autonomy rule: anything inside the own worktree runs; host Git steps and other worktrees are refused', () => {
+  const repo = join(tmpdir(), 'aha-auto', 'repo');
+  const wt = join(tmpdir(), 'aha-auto', 'repo.aha-worktrees', 'swarm-api');
+  const scope = { worktreePath: wt, repoRootPath: repo, network: true };
+  const shell = (command, cwd) => autonomyProblem({ toolName: 'Bash', command, ...(cwd ? { cwd } : {}) }, scope);
+  for (const ok of ['npm install', 'npm run build && npm test', 'node scripts/gen.mjs > out.txt', 'git status', 'git diff HEAD', 'python -m pytest -q', 'rm -rf dist']) {
+    assert.equal(shell(ok), null, ok);
+  }
+  for (const [bad, pattern] of [
+    ['git commit -am wip', /host/], ['git reset --hard', /host/], ['npm test && git push', /host/], ['git -C ../other status', /own worktree/],
+    ['git stash', /host/], [`cp a.txt ${join(repo, 'a.txt')}`, /outside your own worktree/],
+    [`echo x > "${join(tmpdir(), 'aha-auto', 'repo.aha-worktrees', 'swarm-ui', 'f')}"`, /outside your own worktree/], ['cat ../swarm-ui/secret', /outside/],
+  ]) {
+    assert.match(shell(bad) ?? '', pattern, bad);
+  }
+  assert.match(shell('npm test', repo) ?? '', /working directory/);
+  assert.equal(autonomyProblem({ toolName: 'Edit', paths: [join(wt, 'src', 'a.ts')] }, scope), null);
+  assert.match(autonomyProblem({ toolName: 'Edit', paths: [join(repo, 'src', 'a.ts')] }, scope) ?? '', /inside your own worktree/);
+  assert.match(autonomyProblem({ toolName: 'Read', paths: [join(repo, 'a.txt')] }, scope) ?? '', /main checkout/);
+  assert.equal(autonomyProblem({ toolName: 'Read', paths: [join(tmpdir(), 'toolchain', 'x')] }, scope), null, 'toolchains elsewhere stay readable');
+  assert.match(autonomyProblem({ toolName: 'WebFetch' }, { ...scope, network: false }) ?? '', /network/);
+});
+
+test('members follow the coordinator tier as a ceiling, per-member caps, and relaunch after a change', async (t) => {
+  const repo = makeRepo(t);
+  const store = new SwarmStore();
+  store.load();
+  let http;
+  const launches = [];
+  const service = new SwarmService({
+    store,
+    launchDriver: (spec) => {
+      launches.push({ name: spec.memberName, cli: spec.cliId, policy: spec.policy });
+      const driver = new TimelineDriver(spec, service);
+      const open = driver.open.bind(driver);
+      driver.open = async (input) => { launches.at(-1).network = input.network; return open(input); };
+      return driver;
+    },
+    endpointUrl: () => http.url,
+    getVerificationConfig: () => null,
+    availableClis: () => ['codex', 'claude'],
+  });
+  http = new SwarmHttpServer(service);
+  await http.listen();
+  t.after(async () => { await service.dispose(); await http.close(); store.close(); });
+
+  const readOnlySwarm = await service.createSwarm({ title: 'ro', objective: 'o', repoPath: repo, memberCeiling: { policy: 'read-only', network: false } });
+  const roCaller = { swarmId: readOnlySwarm.id, role: 'coordinator', name: 'coordinator', memberId: null };
+  await assert.rejects(service.addMember(roCaller, { name: 'w', cli: 'codex', brief: 'write' }), /只读/);
+
+  const swarm = await service.createSwarm({ title: 'auto', objective: 'o', repoPath: repo, memberCeiling: { policy: 'full-auto', network: true } });
+  const coordinator = { swarmId: swarm.id, role: 'coordinator', name: 'coordinator', memberId: null };
+  const codex = await service.addMember(coordinator, { name: 'api', cli: 'codex', brief: 'build api' });
+  const claude = await service.addMember(coordinator, { name: 'ui', cli: 'claude', brief: 'build ui' });
+  const strict = await service.addMember(coordinator, { name: 'docs', cli: 'claude', brief: 'docs', policy: 'workspace-write' });
+  const verifier = await service.addMember(coordinator, { name: 'verifier', cli: 'claude', readOnly: true, brief: 'check' });
+  await waitFor(() => launches.length === 4, 'four launches');
+  const session = service.requireSession(swarm.id);
+  assert.deepEqual([codex, claude, strict, verifier].map((m) => effectiveMemberPolicy(session, m)), ['full-auto', 'full-auto', 'workspace-write', 'read-only']);
+  const byName = Object.fromEntries(launches.map((l) => [l.name, l]));
+  assert.deepEqual([byName.api.policy, byName.api.network], ['full-auto', true], 'Codex keeps its sandbox under full-auto');
+  assert.deepEqual([byName.ui.policy, byName.ui.network], ['workspace-write', true], 'CLIs without a sandbox stay at workspace-write; the host answers');
+  assert.equal(byName.docs.network, false);
+  assert.equal(byName.verifier.policy, 'read-only');
+
+  // The host answers prompts by the autonomy rule for autonomous members only.
+  const ask = (member, command) => service.onRequest(member.id, { kind: 'approval', method: 'item/commandExecution/requestApproval', toolInput: command, command, cwd: member.cwd, signal: new AbortController().signal });
+  assert.equal((await ask(claude, 'npm install')).decision, 'accept');
+  assert.equal((await ask(claude, 'git commit -am x')).decision, 'decline');
+  assert.equal((await ask(strict, 'npm install')).decision, 'decline', 'a capped member keeps the strict rule');
+  assert.ok(service.memberTimeline(claude.id), 'answers are recorded on the timeline');
+
+  // The coordinator conversation drops to workspace-write: the next turn relaunches under it.
+  await waitFor(() => !service.isMemberBusy(service.store.getMember(codex.id)), 'api idle');
+  assert.equal(service.setMemberCeiling(swarm.id, { policy: 'workspace-write', network: false }), true);
+  assert.equal(service.setMemberCeiling(swarm.id, { policy: 'workspace-write', network: false }), false, 'no-op when unchanged');
+  assert.equal(effectiveMemberPolicy(service.requireSession(swarm.id), service.store.getMember(codex.id)), 'workspace-write');
+  service.postMessage(coordinator, { text: '@api next step' });
+  await waitFor(() => launches.filter((l) => l.name === 'api').length === 2, 'api relaunch');
+  assert.deepEqual(launches.filter((l) => l.name === 'api').map((l) => l.policy), ['full-auto', 'workspace-write']);
+  assert.equal((await ask(claude, 'npm install')).decision, 'decline', 'autonomy ends with the ceiling');
 });

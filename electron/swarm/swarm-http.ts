@@ -1,6 +1,7 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { OrchestrationError } from '../orchestration/orchestration-types.js';
+import { effectiveMemberPolicy } from './swarm-autonomy.js';
 import { assertSwarmToolAllowed, swarmToolsForRole } from './swarm-permissions.js';
 import type { SwarmService } from './swarm-service.js';
 import type { SwarmCaller, SwarmPost } from './swarm-types.js';
@@ -45,8 +46,9 @@ export async function dispatchSwarmTool(
           ...(args.workspace === 'inherit' || args.workspace === 'worktree' ? { workspace: args.workspace } : {}),
           ...(str(args.inheritFrom) ? { inheritFrom: str(args.inheritFrom) } : {}),
           ...(Array.isArray(args.channels) ? { channels: args.channels.map(String) } : {}),
+          ...(args.policy === 'workspace-write' || args.policy === 'full-auto' || args.policy === 'read-only' ? { policy: args.policy } : {}),
         });
-        return { name: member.name, cli: member.cliId, state: member.state, worktreePath: member.worktreePath, cwd: member.cwd };
+        return { name: member.name, cli: member.cliId, state: member.state, worktreePath: member.worktreePath, cwd: member.cwd, policy: effectiveMemberPolicy(service.requireSession(caller.swarmId), member) };
       }
       if (action === 'kill') {
         await service.killMember(caller.swarmId, str(args.name) ?? '', { force: args.force === true });

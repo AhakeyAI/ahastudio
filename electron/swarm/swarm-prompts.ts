@@ -16,7 +16,7 @@ export function formatPostsForPrompt(posts: readonly SwarmPost[]): string {
  * The only rules a member gets in prose (§5); everything enforceable is enforced by the host
  * (permissions, single-writer worktrees, sync/land, gates), so this stays short.
  */
-export function buildMemberPreamble(session: SwarmSession, member: SwarmMember, roster: readonly SwarmMember[]): string {
+export function buildMemberPreamble(session: SwarmSession, member: SwarmMember, roster: readonly SwarmMember[], autonomous = false): string {
   const team = roster.map((m) => `- @${m.name} (${m.cliId}${m.readOnly ? ', read-only' : ''}${m.channels.length ? `, #${m.channels.join(' #')}` : ''})`);
   return [
     `You are @${member.name}, a member of the AhaStudio Swarm "${session.title}".`,
@@ -37,7 +37,9 @@ export function buildMemberPreamble(session: SwarmSession, member: SwarmMember, 
       '- `verify` runs the app-configured checks on your current snapshot.',
     ]),
     '- Do not ask the person questions mid-turn; you run unattended. Ask @coordinator on the board instead.',
-    `- Some tool calls need host permission. Auto-approved inside your workspace: read-only inspection commands (git status/diff/log/show, ls, cat, rg; no pipes, chaining or redirection), the configured verification commands${member.readOnly ? '' : ', and plain file edits'}. Anything else is auto-denied — adapt with a permitted approach instead of retrying.`,
+    autonomous
+      ? '- You run autonomously: any command inside your own worktree is allowed without approval (installing dependencies, scripts, builds, tests, edits). Only these are refused: writing outside your worktree, touching the main checkout or other members\' worktrees, and the Git steps the host owns (commit, reset, rebase, checkout, merge, push, stash). Adapt instead of retrying a refused call.'
+      : `- Some tool calls need host permission. Auto-approved inside your workspace: read-only inspection commands (git status/diff/log/show, ls, cat, rg; no pipes, chaining or redirection), the configured verification commands${member.readOnly ? '' : ', and plain file edits'}. Anything else is auto-denied — adapt with a permitted approach instead of retrying.`,
   ].join('\n');
 }
 
