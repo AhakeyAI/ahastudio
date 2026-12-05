@@ -168,8 +168,9 @@ test('a lobby conversation starts its own Swarm with start_swarm and its token b
   assert.equal((await lobby.call('swarm', { action: 'status' })).id, started.swarmId, 'the same token now coordinates');
   assert.ok(service.store.listPosts(started.swarmId).some((p) => p.text.startsWith('[start]')));
 
-  const again = await lobby.call('start_swarm', { mode: 'swarm', objective: 'split the parser' });
+  const again = await lobby.call('start_swarm', { mode: 'teamwork', objective: 'split the parser' });
   assert.equal(again.swarmId, started.swarmId, 'a fresh Swarm (e.g. made by /swarm) is handed back, not duplicated');
+  assert.equal(again.mode, 'swarm', 'reusing a fresh Swarm reports its actual session mode, not the input');
   assert.equal(starts.length, 1);
 });
 
@@ -198,6 +199,28 @@ test('a refused request can be granted once from chat; Git and worktree boundari
   assert.ok(service.store.listPosts(swarm.id).some((p) => p.text.includes('[permission granted]') && p.mentions.includes('api')));
   assert.equal((await ask('npm install left-pad')).decision, 'accept', 'the grant works once');
   assert.equal((await ask('npm install left-pad')).decision, 'decline', 'and only once');
+
+  // Under default workspace-write too, Git and worktree boundaries are never grantable and cannot be bypassed by grants.
+  const beforeStrict = service.store.listPosts(swarm.id).filter((p) => p.text.includes('[permission]')).length;
+  assert.equal((await ask('git push origin main')).decision, 'decline');
+  assert.equal((await ask('git reset --hard')).decision, 'decline');
+  assert.equal((await service.onRequest(member.id, {
+    kind: 'approval', method: 'item/fileChange/requestApproval', toolInput: join(repo, 'a.txt'), paths: [join(repo, 'a.txt')], cwd: member.cwd, signal: new AbortController().signal,
+  })).decision, 'decline');
+  assert.equal(service.store.listPosts(swarm.id).filter((p) => p.text.includes('[permission]')).length, beforeStrict, 'I1/I2 violations never generate a grant offer in workspace-write');
+  // Even a pre-existing grant entry cannot override hard I1/I2 boundaries.
+  service.store.runMutation(() => { service.store.getMember(member.id).grants = ['commandexecution\ngit push origin main']; });
+  assert.equal((await ask('git push origin main')).decision, 'decline');
+
+  // Refused requests with secrets are redacted before saving or posting to the board; empty-arg tools are never grantable.
+  assert.equal((await ask('npm run deploy --token ghp_topsecret1234567890')).decision, 'decline');
+  const secretPost = service.store.listPosts(swarm.id).filter((p) => p.text.includes('[permission]')).at(-1);
+  assert.ok(secretPost && !secretPost.text.includes('ghp_topsecret1234567890'), 'secrets are redacted from board permission notices');
+  const beforeEmpty = service.store.listPosts(swarm.id).filter((p) => p.text.includes('[permission]')).length;
+  assert.equal((await service.onRequest(member.id, {
+    kind: 'approval', method: 'mcp__unknown__op', toolInput: '', cwd: member.cwd, signal: new AbortController().signal,
+  })).decision, 'decline');
+  assert.equal(service.store.listPosts(swarm.id).filter((p) => p.text.includes('[permission]')).length, beforeEmpty, 'empty-arg tool requests cannot create wildcard grants');
 
   // Under full-auto, Git and worktree boundaries are refused without a grant offer.
   service.setMemberCeiling(swarm.id, { policy: 'full-auto', network: false });

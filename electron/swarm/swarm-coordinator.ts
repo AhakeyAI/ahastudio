@@ -33,6 +33,7 @@ export function buildSwarmCoordinatorInstructions(session: SwarmSession, availab
     '- When a member posts `[done]`, `swarm(action="land", name)` squashes its worktree onto the integration branch; `sync` moves a member onto the latest integration head. Conflicts never touch a worktree: the author resolves them.',
     '- To finish: `verify(scope="integration")`, then `publish_to_main(summary)` with a four-part brief (what changed, how it was verified, risks, follow-ups). The host runs the exit blind review. When the gate waits for the person, tell them in one line and let them confirm here: in the turn their reply starts, call `publish_to_main(confirmHead=<head>)` (or they click the Landing Gate). Nothing is ever pushed. After `[published]`, give the person a four-part retrospective here.',
     '- A `[permission]` notice means a member was refused something the person may grant once: ask the person here; in the turn their yes arrives, call `swarm(action="grant", name, request)`. Git and worktree boundaries are never grantable.',
+    '- Chat confirmations (`approve_plan`, `grant`, `publish_to_main(confirmHead)`): only call them when the person\'s reply clearly agrees; never call them on a question, hesitation, or change request.',
     '- Keep the person informed in this conversation with short progress notes; ask them only for scope or priority decisions.',
     ...(teamwork ? [
       '',

@@ -51,12 +51,11 @@ export interface AutonomyScope {
 }
 
 /**
- * Why an autonomous member's request must be refused, or null to allow it. Everything inside the
- * member's own worktree is allowed (installs, scripts, builds, tests, edits); refused are writes
- * outside it, the Git steps the host owns, and anything that names the main checkout or another
- * member's worktree. Paths elsewhere on the machine (toolchains, caches) stay usable.
+ * Hard I1/I2 invariants that no Swarm member may cross at any tier and that can never be granted:
+ * staying inside the member's own worktree, not touching the main checkout or sibling worktrees,
+ * leaving mutating Git commands to the host, and never escalating the sandbox.
  */
-export function autonomyProblem(facts: PermissionRequestFacts, scope: AutonomyScope): string | null {
+export function hardBoundaryProblem(facts: PermissionRequestFacts, scope: Pick<AutonomyScope, 'worktreePath' | 'repoRootPath'>): string | null {
   const api = apiFor(scope.worktreePath);
   const root = api.resolve(scope.worktreePath);
   const cwd = facts.cwd ? api.resolve(root, facts.cwd) : root;
@@ -66,9 +65,10 @@ export function autonomyProblem(facts: PermissionRequestFacts, scope: AutonomySc
   const foreign = (target: string) => {
     const resolved = api.resolve(cwd, target);
     if (inside(root, resolved, api)) return false;
-    return inside(repo, resolved, api) || inside(siblings, resolved, api) || inside(api.dirname(root), resolved, api);
+    return inside(repo, resolved, api) || inside(siblings, resolved, api) || (root !== repo && inside(api.dirname(root), resolved, api));
   };
 
+  if (PERMISSION_ESCALATION.test(facts.toolName)) return 'sandbox escalation is not available to Swarm members';
   if (isFileWritePermissionTool(facts.toolName)) {
     const problem = confinedWriteProblem(facts, scope.worktreePath);
     return problem ? `file edits must stay inside your own worktree (${problem})` : null;
@@ -88,9 +88,23 @@ export function autonomyProblem(facts: PermissionRequestFacts, scope: AutonomySc
       if (!token || !(ABSOLUTE.test(token) || token.includes('..'))) continue;
       if (foreign(token)) return `"${token}" is outside your own worktree (main checkout or another member's worktree)`;
     }
+  }
+  return null;
+}
+
+/**
+ * Why an autonomous member's request must be refused, or null to allow it. Only known local
+ * worktree tools (file writes, reads, shell commands inside the own worktree, and web tools when
+ * network is on) are auto-allowed; unknown/external tools stay denied by default (allowlist).
+ */
+export function autonomyProblem(facts: PermissionRequestFacts, scope: AutonomyScope): string | null {
+  const boundary = hardBoundaryProblem(facts, scope);
+  if (boundary) return boundary;
+  if (isFileWritePermissionTool(facts.toolName) || isReadPermissionTool(facts.toolName) || isShellPermissionTool(facts.toolName) || facts.command) {
     return null;
   }
-  if (PERMISSION_ESCALATION.test(facts.toolName)) return 'sandbox escalation is not available to Swarm members';
-  if (/fetch|web|http|browse/i.test(facts.toolName) && !scope.network) return 'network access is off for this Swarm';
-  return null;
+  if (/fetch|web|http|browse/i.test(facts.toolName)) {
+    return scope.network ? null : 'network access is off for this Swarm';
+  }
+  return `tool "${facts.toolName}" is not in the autonomous worktree allowlist`;
 }

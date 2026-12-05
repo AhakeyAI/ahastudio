@@ -15,7 +15,9 @@ import {
   confinedWriteProblem,
   evaluatePermissionRequest,
   permissionFactsFromRuntime,
+  summarizePermissionArgs,
   type PermissionPolicySettings,
+  type PermissionRequestFacts,
 } from '../orchestration/permission-policy.js';
 import type { VerificationRepoConfig } from '../orchestration/verification-config.js';
 import { OrchestrationVerificationService } from '../orchestration/verification-service.js';
@@ -30,7 +32,7 @@ import {
   resolveWakeTargets,
   SWARM_NAME_PATTERN,
 } from './swarm-board.js';
-import { autonomyProblem, effectiveMemberPolicy, memberNetwork } from './swarm-autonomy.js';
+import { autonomyProblem, effectiveMemberPolicy, hardBoundaryProblem, memberNetwork } from './swarm-autonomy.js';
 import { SwarmLanding } from './swarm-landing.js';
 import { swarmApprovedTools, SWARM_REQUIRED_TOOL } from './swarm-permissions.js';
 import { buildMemberPreamble, formatPostsForPrompt } from './swarm-prompts.js';
@@ -138,9 +140,11 @@ const MAX_PLAN_TEXT = 400;
 /** Timeline handle of a member, distinct from v1 Worker handles and direct session ids. */
 export const swarmMemberTimelineHandle = (memberId: string) => `swarm:${memberId}`;
 
-/** Identity of a permission request for one-time grants: same tool, same command or paths. */
-function grantKey(facts: { toolName: string; command?: string; paths?: readonly string[] }): string {
-  return `${facts.toolName.toLowerCase()}\n${(facts.command ?? (facts.paths ?? []).join('\n')).trim().replace(/\s+/g, ' ')}`;
+/** Identity of a permission request for one-time grants: same tool and non-empty arguments. */
+function grantKey(facts: { toolName: string; command?: string; paths?: readonly string[] }, toolInput?: string): string | null {
+  const detail = (facts.command ?? (facts.paths?.length ? facts.paths.join('\n') : toolInput ?? '')).trim().replace(/\s+/g, ' ');
+  if (!detail) return null;
+  return `${facts.toolName.toLowerCase()}\n${detail}`;
 }
 
 function planList(value: unknown, max = MAX_PLAN_ITEMS): string[] {
@@ -338,7 +342,7 @@ export class SwarmService {
     const session = this.requireSession(swarmId);
     const reason = String(input.reason ?? '').trim();
     if (reason) this.hostPost(session, `[start] 协调者判断需要${mode === 'teamwork' ? '先出蓝图的团队' : '团队并行'}：${reason.slice(0, 400)}`);
-    return { swarmId, mode, phase: session.phase };
+    return { swarmId, mode: session.mode, phase: session.phase };
   }
 
   /**
@@ -1088,10 +1092,13 @@ export class SwarmService {
     }
   }
 
-  /** Tells the coordinator once per distinct refused request, so it can get the person to grant it. */
-  private recordGrantRequest(session: SwarmSession, member: SwarmMember, facts: { toolName: string; command?: string; paths?: readonly string[] }, key: string, reason: string): void {
+  /** Tells the coordinator once per distinct refused request, redacted before saving or posting. */
+  private recordGrantRequest(
+    session: SwarmSession, member: SwarmMember, facts: PermissionRequestFacts, toolInput: string, key: string, reason: string,
+  ): void {
     if (member.grantRequests?.some((r) => r.key === key)) return;
-    const summary = facts.command ? `${facts.toolName}: ${facts.command}` : `${facts.toolName}${facts.paths?.length ? ` ${facts.paths.join(', ')}` : ''}`;
+    const argsSummary = summarizePermissionArgs(facts, toolInput, 260);
+    const summary = argsSummary ? `${facts.toolName}: ${argsSummary}` : facts.toolName;
     const request = { id: `g${randomUUID().slice(0, 6)}`, key, summary: tail(summary, 300), reason: tail(reason, 300), at: this.iso() };
     this.store.runMutation(() => { member.grantRequests = [...(member.grantRequests ?? []), request].slice(-5); });
     this.hostPost(session, `@coordinator [permission] @${member.name} 的请求被自动拒绝：${request.summary}（${request.reason}）。如确有必要：先在主对话里征得人的同意，再在人回复的那一轮调用 swarm(action="grant", name="${member.name}", request="${request.id}") 放行一次。`);
@@ -1195,22 +1202,30 @@ export class SwarmService {
    */
   private answerApprovalByPolicy(member: SwarmMember, request: AgentRuntimeRequest): AgentRuntimeResponse | null {
     const facts = permissionFactsFromRuntime(approvalToolName(request.method), request);
+    const session = this.store.getSession(member.swarmId);
+    // Hard I1/I2 invariants (worktree confinement, host-owned Git steps, no escalation) apply at
+    // every tier and can never be granted or bypassed by a one-time grant.
+    if (session) {
+      const boundary = hardBoundaryProblem(facts, { worktreePath: member.cwd, repoRootPath: session.repoRootPath });
+      if (boundary) {
+        console.warn(`[swarm] auto-denied ${facts.toolName} for @${member.name}: ${boundary}`);
+        return { decision: 'decline', reason: `Not allowed for Swarm members: ${boundary}. Do it another way inside your own worktree, or ask @coordinator on the board.` };
+      }
+    }
     if (!member.readOnly && !confinedWriteProblem(facts, member.cwd)) return { decision: 'accept' };
-    const key = grantKey(facts);
-    if (member.grants?.includes(key)) {
+    const key = grantKey(facts, request.toolInput);
+    if (key && member.grants?.includes(key)) {
       this.store.runMutation(() => { member.grants = (member.grants ?? []).filter((g) => g !== key); });
       return { decision: 'accept' };
     }
-    const session = this.store.getSession(member.swarmId);
     if (session && effectiveMemberPolicy(session, member) === 'full-auto') {
-      // Autonomous members: everything inside their own worktree runs; only the host's Git steps
-      // and other people's worktrees are off limits. Nobody is asked either way.
+      // Autonomous members: known worktree tools run; unknown external tools or disabled network are
+      // refused and may be granted once by the person.
       const problem = autonomyProblem(facts, { worktreePath: member.cwd, repoRootPath: session.repoRootPath, network: memberNetwork(session, member) });
       if (!problem) return { decision: 'accept' };
       console.warn(`[swarm] auto-denied ${facts.toolName} for @${member.name}: ${problem}`);
-      // Only the network switch is the person's to grant; worktree and Git boundaries are invariants (I1/I2).
-      const grantable = problem.startsWith('network access');
-      if (grantable) this.recordGrantRequest(session, member, facts, key, problem);
+      const grantable = key !== null && member.roleKind === 'member' && !member.readOnly;
+      if (grantable) this.recordGrantRequest(session, member, facts, request.toolInput, key, problem);
       return { decision: 'decline', reason: `Not allowed for Swarm members: ${problem}.${grantable ? ' The coordinator can ask the person to grant it once; carry on with the rest meanwhile.' : ' Do it another way inside your own worktree, or ask @coordinator on the board.'}` };
     }
     const verificationCommands = session
@@ -1230,7 +1245,9 @@ export class SwarmService {
     if (decision.decision === 'deny') {
       // Unattended debugging needs a trail: one line per auto-denial, args already redacted.
       console.warn(`[swarm] auto-denied ${facts.toolName} for @${member.name}: ${decision.reason}`);
-      if (session && member.roleKind === 'member' && !member.readOnly) this.recordGrantRequest(session, member, facts, key, decision.reason);
+      if (session && member.roleKind === 'member' && !member.readOnly && key) {
+        this.recordGrantRequest(session, member, facts, request.toolInput, key, decision.reason);
+      }
       return { decision: 'decline', reason: decision.guidance ?? decision.reason };
     }
     return null;

@@ -674,7 +674,7 @@ export function AgentSessionView({ win, onNotify }: { win: StageWindow; onNotify
           )}
         </header>
 
-        {direct && sessionId && info && caps.orchestration && !info.swarmId && info.status !== 'closed' && !historyOpen && (
+        {direct && sessionId && info && caps.orchestration && !info.swarmId && (!canSwarm || info.orchestration) && info.status !== 'closed' && !historyOpen && (
           <OrchestrationCrewPanel
             consumerId={sessionId}
             cwd={cwd ?? undefined}

@@ -684,9 +684,11 @@ app.whenReady().then(async () => {
     autoCleanup: () => swarmSettings().swarmAutoCleanup !== false,
   });
   swarmHttp = new SwarmHttpServer(swarmService);
+  let swarmEndpointReady = false;
   try {
     await swarmHttp.listen();
     await swarmService.start();
+    swarmEndpointReady = true;
   } catch (error) {
     console.warn('[swarm] failed to start the Swarm endpoint:', error);
   }
@@ -754,7 +756,9 @@ app.whenReady().then(async () => {
     swarmInstructions: (_sessionId, swarmId) =>
       buildSwarmCoordinatorInstructions(swarmService.requireSession(swarmId), swarmAvailableClis()),
     onSwarmCoordinatorIdle: (sessionId) => swarmBridge?.sessionIdle(sessionId),
-    swarmLobby: () => swarmSettings().swarmAutoTeam !== false,
+    // Only mount lobby MCP when the local Swarm endpoint and node are actually available, so a
+    // failed Swarm startup never breaks plain conversations.
+    swarmLobby: () => swarmEndpointReady && Boolean(resolveBinaryFromPath('node')) && swarmSettings().swarmAutoTeam !== false,
     swarmLobbyInstructions: () => buildSwarmLobbyInstructions(swarmAvailableClis()),
     storageFile: () => join(app.getPath('userData'), 'agent-sessions.json'),
   });

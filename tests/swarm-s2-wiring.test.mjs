@@ -312,6 +312,9 @@ test('autonomy rule: anything inside the own worktree runs; host Git steps and o
   assert.match(autonomyProblem({ toolName: 'Read', paths: [join(repo, 'a.txt')] }, scope) ?? '', /main checkout/);
   assert.equal(autonomyProblem({ toolName: 'Read', paths: [join(tmpdir(), 'toolchain', 'x')] }, scope), null, 'toolchains elsewhere stay readable');
   assert.match(autonomyProblem({ toolName: 'WebFetch' }, { ...scope, network: false }) ?? '', /network/);
+  assert.equal(autonomyProblem({ toolName: 'WebFetch' }, { ...scope, network: true }), null);
+  assert.match(autonomyProblem({ toolName: 'mcp__github__push_files' }, scope) ?? '', /allowlist/);
+  assert.match(autonomyProblem({ toolName: 'mcp__slack__post_message' }, scope) ?? '', /allowlist/);
 });
 
 test('members follow the coordinator tier as a ceiling, per-member caps, and relaunch after a change', async (t) => {
