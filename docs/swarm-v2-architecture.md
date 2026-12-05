@@ -1,6 +1,6 @@
 # AhaStudio 编排 2.0 架构设计：跨 CLI 原生 `/swarm` 与 `/teamwork` 工作台
 
-> **状态**：架构蓝图草案（2026-12-04，基于 `main @ a9ea268`）  
+> **状态**：架构蓝图定版（2026-12-05，基于 `main @ 5f705ba`；S0 黄金核解耦、S1 内核 MVP、S1.5 边界加固已合入，S2 UI 已对齐 Antigravity 右侧 4-Tab 面板方案）  
 > **定位**：取代 v1–v8 延续下来的“重流程任务工单机”范式，将 AhaStudio 编排体系全面转向 **Antigravity `/swarm` + `/teamwork` 风格的自由看板协作模型**，同时保留并抽纯 AhaStudio 独有的 **4 块黄金安全底座**（跨厂商多 CLI 混编、无损 Git 隔离、应用侧确定性验证、崩溃级持久化）。
 
 ---
@@ -58,9 +58,9 @@
 
 ```mermaid
 flowchart TB
-    subgraph UI["前端：Swarm Workspace UI"]
-        Entry["入口：直聊 / /swarm / /teamwork 两阶段"]
-        BoardUI["三栏工作台：成员花名册 + 频道看板 + AgentSessionView"]
+    subgraph UI["前端：主对话 + 右侧 4-Tab Swarm 面板"]
+        Entry["中栏主对话：直聊 / /swarm / /teamwork 两阶段（始终与 Coordinator 对话）"]
+        BoardUI["右侧 Swarm 面板（替换原协作 tab）：总览 / 看板 / 成员 / 图谱 + 侧边 Worker 会话"]
         GateUI["底部唯一出口闸门：verify + 出口盲审 + publish_to_main"]
     end
 
@@ -341,21 +341,35 @@ sequenceDiagram
 
 ---
 
-## 7. 新一代 Swarm Workspace UI 蓝图
+## 7. 新一代 Swarm UI 蓝图（对齐 Antigravity 右侧 4-Tab 面板）
 
-沿用 AhaStudio 现有技术栈（React 18 + Plain CSS + 现有 `AgentSessionView.tsx` + 中文 UI）：
+沿用 AhaStudio 现有技术栈（React 18 + Plain CSS + 现有 `AgentSessionView.tsx` + 中文 UI），与 Antigravity 原生 Swarm UI 的三区心智完全一致，**不另起抢占主画布的独立全幅三栏**：
 
-1. **会话入口模式栏**：
-   - **直聊**（单 Agent，零编排仪式）
-   - **`/swarm` 并行协作**（一句话直接拉起团队，展示频道看板）
-   - **`/teamwork` 里程碑工程**（Phase 1 在对话内呈现结构化蓝图确认卡，含目标/范围/验收命令/里程碑，点击「启动团队」切入 Phase 2 工作台）
-2. **三栏 Swarm 工作台**：
-   - **左栏（花名册 & 里程碑）**：每个成员一张紧凑行卡——4 态指示灯（`工作中 / 待命中 / 已休眠 / 已结束`）、CLI + 模型徽标、所属频道标签、worktree 改动行数；悬浮快捷按钮：`换模型` / `注入纠偏` / `同步落盘` / `终止`。上方折叠区展示 Teamwork 里程碑勾选条。
-   - **中栏（频道化共享看板）**：顶部频道 Tab（`#main` + `#backend` / `#ui` + 归档折叠），消息流原生高亮 `@role`、`@#channel`、`#seq` 点击跳锚点、`[done]` 成果胶囊；底部输入框支持人直接 `@某成员` 插话。
-   - **右栏（成员透视抽屉）**：点击左栏任意成员，直接复用现有 [AgentSessionView.tsx](file:///C:/Users/JHJ/Desktop/ahastation-local-cli/src/components/AgentSessionView.tsx) 渲染其完整实时时间线与 diff，支持单写者人工接管。
-3. **底部常驻「出口总闸门」条**：
-   - 一眼展示 3 个状态芯片：**集成分支改动**、**宿主验证状态**、**出口跨 CLI 盲审状态**；
-   - 点击「查看四段验收简报并合并到 `main`」弹出绑定确切快照的确认卡（复用现有 `AutoPublishSettingsPanel`、`VerificationSettingsPanel`、`PermissionPolicySettingsPanel` 设置页）。
+1. **三区原位融合（不挤占主对话与代码工具）**：
+   - **左栏**：保留现有项目 / 会话树不变；
+   - **中栏**：始终保留用户与主 Agent（`@coordinator`）的 [AgentSessionView.tsx](../src/components/AgentSessionView.tsx) 主对话，支持直聊、`/swarm`（一句话直接拉起团队）以及 `/teamwork`（Phase 1 在对话内呈现结构化蓝图确认卡，用户确认后再拉起 Swarm）；
+   - **右栏（`WorkspaceRightPanel`）**：保留原有 `变更`、`文件`、`工作树` 三个 tab，将旧版 v1 `协作`（`board`）tab **原位替换为 `Swarm` tab**（界面不再并存两套协作入口；支持拖拽拉宽及一键宽屏展开）。
+2. **`Swarm` 面板内部 4-Tab 结构**（顶部保留 Swarm 标题 + 右侧 `• Live` 实时状态）：
+   - **`总览 (Overview)`**：
+     - 启动态展示简洁的“中心协调者分发到各 Worker”状态引导与 `团队` 栏；
+     - 运行/完成态展示顶部 `目标 (GOAL)` 摘要卡、可折叠任务进度卡（已完成数 + 任务进展一句话 + 右侧成员徽章）、按产出目标分组的 `工作组 (Threads)` 折叠进度条（支持由轻量计划元数据驱动，无计划时从成员/频道兜底推导），以及底部 `团队 (The team)` 快捷头像栏（区分活跃绿点 / 休眠待命 / 待确认状态）。
+   - **`看板 (Board <数量>)`**：
+     - 顶部提供搜索与筛选（频道 / 成员 / 盲审隔离帖）；
+     - 紧凑时间流列表（不采用笨重聊天气泡）：成员图标 + **`@发送者 → @接收者`** + 右侧 `#seq · 时间`，正文高亮代码片与可点击 `#seq` 引用徽章（点击跳回原帖），长消息折叠展开，清楚标识宿主事件（`[landed]`、`[sync conflict]`、`[verify]`、`[blind review]`）与出口盲审隔离帖；
+     - 底部输入框支持人类直接向当前频道发帖或 `@指定成员` 插话纠偏。
+   - **`成员 (Members <活跃数>)`**：
+     - 顶部按名称搜索；活跃成员置顶（包含 `@coordinator`），显示角色/工作区摘要、CLI/模型、最新 `#seq` 与最近发言摘要，并提供 `sync` / `land` / `kill` 等快捷控制；
+     - 已终止/退场成员收纳进可折叠的 **`已退场 (RETIRED)`** 分区，保留历史摘要。
+   - **`图谱 (Graph)`（协作过程可视化与回放）**：
+     - 顶部提供**时间轴回放条**（回到起点 / 上一步 / 播放暂停 / 下一步 / 进度滑块 / 倍速 / `• Live`），按 `#seq` 逐步回放全员协作流转；
+     - 提供两种固定几何布局（不使用无序抖动的力导向图）：
+       - **`蜂巢 (Hive)`**：中心为 `Coordinator`，周围六边形单元对应各工作组 `Threads` 及成员，连线区分“已完成 / 刚发消息 / 等待中”；
+       - **`互 @ 关系 (Mentions)`**：成员按固定圆环排布，有向箭头粗细与数字标注成员间互 `@` 频次，支持“隐藏不活跃”与“展开 `@all`”。
+3. **右侧就地 Worker 会话透视**：
+   - 在 `总览` / `成员` / `团队` 点击任意成员时，在右侧面板以可关闭的临时标签/视图直接打开该成员的 [AgentSessionView.tsx](../src/components/AgentSessionView.tsx)（渲染其来自 `electron/swarm/` 的实时时间线与 Worktree Diff，支持单写者人工接管），实现“中间跟协调者聊、右边看某个 Worker 实时干活”，随时一键切回 `Swarm` tab。
+4. **底部常驻「出口总闸门 (`Landing Gate`)」条**：
+   - 固定在 `Swarm` 面板底部，聚合展示 3 个状态芯片：**集成分支改动**、**宿主验证状态**、**出口跨 CLI 盲审状态**（P0/P1 阻断与 P2 建议分离展示）；
+   - 当门禁进入 `awaiting_confirmation` 且目标 `headCommit` 明确时，展示提交摘要与一键「确认合入主线」（复用现有 `AutoPublishSettingsPanel`、`VerificationSettingsPanel`、`PermissionPolicySettingsPanel` 设置页）。
 
 ---
 
@@ -363,13 +377,14 @@ sequenceDiagram
 
 每期控制在可独立评审、独立跑 E2E 验证的粒度，**不破坏现有 `main` 可用性**，绝不大爆炸烂尾。
 
-| 阶段 | 代号 | 核心交付 | 验收标准（DoD） |
-| --- | --- | --- | --- |
-| **S0** | **黄金核解耦** | 检查并抽纯 4 块黄金核对外接口，确保 `electron/swarm/` 可纯接口调用多 CLI 驱动、`worker-base-sync.ts`、`verification-service.ts`、`AtomicSnapshotWriter`；同步更新 `scripts/check-architecture.mjs` 守住新模块边界。 | `npm run typecheck`（含 `check:arch`）全绿，现有 800+ 测试零回归。 |
-| **S1** | **Swarm 2.0 内核 MVP** | 新建 `electron/swarm/`：`SwarmSession` / `SwarmMember`（4 态）/ `SwarmChannel` / `SwarmPost` + 持久化 `swarm-state.json` + 全员 `@role` 唤醒与环形熔断 + 自然 `waiting` + `swarm` 5 工具 MCP 桥接 + `sync`/`land` + 出口 `blind-reviewer`（P2 降级 + 注入宿主验证结果）+ `publish_to_main`。 | 端到端真仓测试通过：Codex `backend` + Claude `verifier` 在板上自主 `@` 互审修复（无需 Coordinator 中转）→ `land` 到集成分支 → 宿主验证 + 第三 CLI 一次性盲审通过 → 发布到 `main`。 |
-| **S2** | **`/swarm` & `/teamwork` 入口与三栏 UI** | 上线会话模式入口、`/teamwork` 两阶段蓝图确认卡、三栏 Swarm Workspace（花名册 + 频道看板 + 右侧 `AgentSessionView` 透视 + 底部出口闸门条）与配套精简 Playbook（`swarm-coordinator.md` / `teamwork-scoping.md`）。 | Electron 界面真实跑通 1 个 `/swarm` 任务和 1 个 `/teamwork` 多里程碑任务，人工零过程介入直达出口确认。 |
-| **S3** | **大群规模与丝滑度打磨** | 补齐 `tasks[]`/`n` 批量分片与 `@group` 组播、`channels` 分区与 `@#channel`、`post_message(steer=true)` 实时纠偏 + 2 秒唤醒聚合窗、`swarm(model)` 同 CLI 热切与跨 CLI 摘要接力、父停级联清理 helpers、限额错误不触发熔断。 | 8+ 成员并发分频道演练通过；跨 CLI 限额热切换不断工作区；孤儿 helper 零残留。 |
-| **S4** | **切默认与旧工单层大瘦身** | 经过 3–5 次真实项目试跑稳定后，将 Swarm 2.0 切换为默认编排引擎；下线旧工单 lineage/custody、单 Worker 过程评审状态机与旧工单看板，仅保留旧 `orchestration-state.json` 历史只读视图。 | 编排层代码体量净减 40%–50%+，全量 `test:fast` 与新 Swarm E2E 全绿。 |
+| 阶段 | 代号 | 状态 | 核心交付 | 验收标准（DoD） |
+| --- | --- | --- | --- | --- |
+| **S0** | **黄金核解耦** | 已完成（PR #57） | 抽纯 4 块黄金核对外接口，确保 `electron/swarm/` 可纯接口调用多 CLI 驱动、`worker-base-sync.ts`、`verification-service.ts`、`VersionedSnapshotRepository`；在 `scripts/check-architecture.mjs` 落闭环门禁。 | `npm run typecheck`、`check:arch`、全量 `test:fast` 与 `test:e2e` 全绿。 |
+| **S1** | **Swarm 2.0 内核 MVP** | 已完成（PR #58） | 新建 `electron/swarm/`：`SwarmSession` / `SwarmMember`（4 态）/ `SwarmChannel` / `SwarmPost` + 持久化 `swarm-state.json` + 全员 `@role` 唤醒与环形熔断 + 自然 `waiting` + `swarm` 5 工具 MCP 桥接 + `sync`/`land` + 出口 `blind-reviewer` + `publish_to_main`。 | 脚本化 MCP 内核测试 + 真实多 CLI 验收脚本通过，3-OS CI 全绿。 |
+| **S1.5** | **内核边界加固** | 已完成（PR #59） | 补齐盲审原始 findings fail-closed、同 Swarm/成员 Git 并发互斥、Gate 完整重置与无验证不自动合入、`lastOutcomeUnknown` 唤醒阻断与恢复清除、写权限白名单、新成员初始游标与首频道简报。 | 6 项不变量均有回归测试覆盖，CI 全绿。 |
+| **S2** | **`/swarm` & `/teamwork` 入口与右侧 4-Tab Swarm 面板** | 待实施 | 接入 `main.ts` 与并行 `SwarmTransport`（含成员时间线推送）；主对话支持 `/swarm` 与 `/teamwork` 两阶段确认并挂载 `swarm-mcp-server.cjs`；右侧面板原位替换老 `协作` tab 为 Antigravity 同款 4-Tab Swarm 面板（总览 / 看板 / 成员 / Hive+Mentions 图谱回放）、右侧可关闭 Worker `AgentSessionView` 标签与底部 `Landing Gate` 条。 | Electron 界面真实跑通 `/swarm` 与 `/teamwork` 会话，主对话与 `变更/文件/工作树` 无退化，界面中仅保留 Swarm 2.0 单一协作入口，直达出口确认合入 `main`。 |
+| **S3** | **大群规模与丝滑度打磨** | 待实施 | 补齐 `tasks[]`/`n` 批量分片与 `@group` 组播、`channels` 分区与 `@#channel`、`post_message(steer=true)` 实时纠偏 + 2 秒唤醒聚合窗、`swarm(model)` 同 CLI 热切与跨 CLI 摘要接力、父停级联清理 helpers、限额错误不触发熔断。 | 8+ 成员并发分频道演练通过；跨 CLI 限额热切换不断工作区；孤儿 helper 零残留。 |
+| **S4** | **旧工单后端清债与归档** | 待实施 | 经过实战试跑稳定后，下线旧工单 lineage/custody、单 Worker 过程评审状态机与残留旧编排组件，仅保留旧 `orchestration-state.json` 历史只读读取。 | 编排层代码体量净减 40%–50%+，全量 `test:fast` 与新 Swarm E2E 全绿。 |
 
 ---
 
@@ -377,5 +392,5 @@ sequenceDiagram
 
 1. **不做全量事件溯源 / SQLite 迁移**：继续用 `AtomicSnapshotWriter` + 代际备份（单机吞吐足够，不把架构切换和存储引擎切换混在同一个周期）。
 2. **不做移动端 / 跨主机联邦**：保持单机多 CLI 极致自治，沿用 `hostId` / 相对路径前瞻约束即可。
-3. **不在 Phase S1 提前做复杂语义 LLM `monitor`**：先靠确定性 4 态视图 + 唤醒聚合 + 环形熔断跑通；只有 S2/S3 真实试跑暴露出高频“语义级互相踢皮球”痛点时，再加按需触发的轻量语义巡检。
-4. **不在 S1–S3 期间边重构边删旧代码**：新旧两套存储文件（`swarm-state.json` vs `orchestration-state.json`）物理隔离，确保随时可回退、不耽误日常使用；S4 验证达标后再一次性干脆清理旧债。
+3. **不在 Phase S1–S2 提前做复杂语义 LLM `monitor`**：先靠确定性 4 态视图 + 唤醒聚合 + 环形熔断跑通；只有真实试跑暴露出高频“语义级互相踢皮球”痛点时，再加按需触发的轻量语义巡检。
+4. **UI 单入口先行，后端存储隔离至 S4 清债**：S2 起右侧面板直接以 Swarm 2.0 替换旧 `协作` tab（界面不并存两套协作入口）；同时后端状态文件（`swarm-state.json` vs `orchestration-state.json`）保持物理隔离，待 S2 实战稳定后在 S4 独立 PR 中一次性干脆清理旧工单后端代码。
