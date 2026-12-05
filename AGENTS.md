@@ -134,6 +134,13 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   the main checkout / sibling worktrees, and host-owned Git steps (commit/reset/rebase/checkout/merge/push/stash).
   Codex members run at Codex `full-auto` (OS sandbox stays on); sandbox-less CLIs stay at `workspace-write` and the
   host answers their prompts. A tier change relaunches the member on the same conversation before its next turn.
+- Swarm chat-first flow (S2.5): with `swarmAutoTeam` (default on) every plain main conversation mounts the Swarm MCP
+  in lobby mode (`SwarmService.sessionCredentials`, one token per conversation) and starts a team itself via
+  `start_swarm`; binding a Swarm then only rebinds the token (no process restart). Chat confirmations — blueprint
+  (`swarm(action="approve_plan")`), merge (`publish_to_main(confirmHead)`), one-time grants (`swarm(action="grant")`) —
+  count only inside a turn the person's own message started after the request (`requirePersonConfirmation`, fed by
+  `AgentSessionManager.activeTurnOrigin`). Worktree/Git boundaries are never grantable. `swarmAutoCleanup` (default
+  on) ends members and removes clean worktrees after publish (`SwarmLanding.cleanupAfterPublish`).
 - `src/components/AgentSessionView.tsx` + `src/components/agent-session/` — headless Worker
   session UI; pure logic lives in `src/lib/worker-timeline-model.ts` and
   `src/lib/timeline-scroll-anchoring.ts`.

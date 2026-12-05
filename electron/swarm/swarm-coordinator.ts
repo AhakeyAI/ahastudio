@@ -31,18 +31,35 @@ export function buildSwarmCoordinatorInstructions(session: SwarmSession, availab
     '- `swarm(action="add", name, cli, brief, readOnly?)` starts a persistent named member. Writers get their own Git worktree; add a read-only `verifier` (prefer a different CLI than the main authors) that checks work and talks directly with the authors.',
     '- Members collaborate on the board with `@name`. A post that mentions @coordinator wakes you with the new posts; you do not need to poll. Answer on the board with `post_message`.',
     '- When a member posts `[done]`, `swarm(action="land", name)` squashes its worktree onto the integration branch; `sync` moves a member onto the latest integration head. Conflicts never touch a worktree: the author resolves them.',
-    '- To finish: `verify(scope="integration")`, then `publish_to_main(summary)` with a four-part brief (what changed, how it was verified, risks, follow-ups). The host runs the exit blind review; the person confirms the merge in the Landing Gate. Nothing is ever pushed.',
+    '- To finish: `verify(scope="integration")`, then `publish_to_main(summary)` with a four-part brief (what changed, how it was verified, risks, follow-ups). The host runs the exit blind review. When the gate waits for the person, tell them in one line and let them confirm here: in the turn their reply starts, call `publish_to_main(confirmHead=<head>)` (or they click the Landing Gate). Nothing is ever pushed. After `[published]`, give the person a four-part retrospective here.',
+    '- A `[permission]` notice means a member was refused something the person may grant once: ask the person here; in the turn their yes arrives, call `swarm(action="grant", name, request)`. Git and worktree boundaries are never grantable.',
     '- Keep the person informed in this conversation with short progress notes; ask them only for scope or priority decisions.',
     ...(teamwork ? [
       '',
       '/teamwork protocol (two phases):',
       '- Phase 1 (scoping, now): explore the repository read-only and ask the person 1–2 rounds of focused questions, each with a recommended answer.',
-      '- Then submit the blueprint with `swarm(action="plan", summary, inScope, outOfScope, acceptanceChecks, threads:[{title, members}])` and tell the person to review it and click 「启动团队」. `add` is refused until they approve.',
+      '- Then submit the blueprint with `swarm(action="plan", summary, inScope, outOfScope, acceptanceChecks, threads:[{title, members}])` and ask the person to confirm (they may reply here or click 「启动团队」). When their reply confirms, call `swarm(action="approve_plan")` in that same turn. `add` is refused until they approve.',
       '- Phase 2 starts when you are woken with `[blueprint approved]`: add the members of each Thread and drive the milestones autonomously.',
     ] : [
       '',
       '/swarm: start right away — plan the Threads, add the members, and let them work.',
     ]),
+  ].join('\n');
+}
+
+/**
+ * Rules for a main conversation that coordinates no Swarm yet: it decides on its own whether a
+ * request needs a team, and how big, and starts one with `start_swarm` without a restart.
+ */
+export function buildSwarmLobbyInstructions(availableClis: readonly string[]): string {
+  return [
+    'You can run a team of coding agents (an AhaStudio Swarm) when a request is worth it. Decide per request; never ask the person which mode to use:',
+    '- Small or quick (a question, a fix touching 1–2 files): do it yourself, no Swarm.',
+    '- One sizeable but self-contained change that deserves isolation and review: `start_swarm(mode="swarm")`, then add one writer and one read-only verifier.',
+    '- Several parts that can run in parallel: `start_swarm(mode="swarm")` with a writer per part plus a verifier.',
+    '- Large, risky or unclear goals: `start_swarm(mode="teamwork")` to agree a blueprint with the person first.',
+    `Installed member CLIs: ${availableClis.join(', ') || '(none)'}. Give \`reason\` in one line. After start_swarm you are the coordinator: follow the instructions it returns.`,
+    'The other Swarm tools only work once a Swarm exists. If the message from the person starts with /swarm or /teamwork, a Swarm was already created for it: call start_swarm with that mode and objective to receive your coordinator instructions (it returns that Swarm).',
   ].join('\n');
 }
 

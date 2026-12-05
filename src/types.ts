@@ -1216,6 +1216,10 @@ export interface OrchestrationSettings {
   reviewPolicyPinned?: true;
   /** Opt-in local auto-publish (never pushes); only the settings UI changes it. */
   autoPublish?: boolean;
+  /** Swarm: main conversations start teams on their own (default on; `false` when off). */
+  swarmAutoTeam?: false;
+  /** Swarm: end members and clean worktrees after publishing (default on; `false` when off). */
+  swarmAutoCleanup?: false;
   confirmBeforeDispatch: OrchestrationConfirmMode;
   defaultWorktree: boolean;
   peerMessagingMode?: OrchestrationPeerMessagingMode;
@@ -1250,6 +1254,8 @@ export interface VerificationRepoConfig {
 export interface OrchestrationSettingsPatch {
   reviewPolicy?: OrchestrationReviewPolicySetting;
   autoPublish?: boolean;
+  swarmAutoTeam?: boolean;
+  swarmAutoCleanup?: boolean;
   confirmBeforeDispatch?: OrchestrationConfirmMode;
   defaultWorktree?: boolean;
   peerMessagingMode?: OrchestrationPeerMessagingMode;

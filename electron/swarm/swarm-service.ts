@@ -83,6 +83,15 @@ export interface SwarmServiceDeps {
   onChanged?: (swarmId: string, reason: string) => void;
   /** Live process events of every member's turns, for the renderer's member session view. */
   onMemberTimeline?: (change: WorkerTimelineChange) => void;
+  /**
+   * The running turn of a main conversation: who started it and when. Confirmations made in chat
+   * (blueprint, merge, one-time grants) count only inside a turn the person's own message started.
+   */
+  coordinatorTurn?: (sessionId: string) => { origin: 'person' | 'system'; startedAt: number; prompt: string } | null;
+  /** `start_swarm` from a lobby conversation: creates the Swarm and binds that conversation as coordinator. */
+  startFromLobby?: (sessionId: string, input: { mode: 'swarm' | 'teamwork'; objective: string; title?: string }) => Promise<{ swarmId: string }>;
+  /** End every member and clean up its worktree once the Swarm is published (default on). */
+  autoCleanup?: () => boolean;
   peerWakeLimit?: number;
   maxTurnsWarning?: number;
   now?: () => number;
@@ -129,6 +138,11 @@ const MAX_PLAN_TEXT = 400;
 /** Timeline handle of a member, distinct from v1 Worker handles and direct session ids. */
 export const swarmMemberTimelineHandle = (memberId: string) => `swarm:${memberId}`;
 
+/** Identity of a permission request for one-time grants: same tool, same command or paths. */
+function grantKey(facts: { toolName: string; command?: string; paths?: readonly string[] }): string {
+  return `${facts.toolName.toLowerCase()}\n${(facts.command ?? (facts.paths ?? []).join('\n')).trim().replace(/\s+/g, ' ')}`;
+}
+
 function planList(value: unknown, max = MAX_PLAN_ITEMS): string[] {
   return (Array.isArray(value) ? value : [])
     .map((item) => String(item ?? '').trim().slice(0, MAX_PLAN_TEXT)).filter(Boolean).slice(0, max);
@@ -171,6 +185,9 @@ export class SwarmService {
   private readonly runtime = new Map<string, MemberRuntime>();
   private readonly tokens = new Map<string, SwarmCaller>();
   private readonly coordinatorTokens = new Map<string, string>();
+  /** One Swarm MCP token per main conversation (lobby until a Swarm is bound to it). */
+  private readonly sessionTokens = new Map<string, string>();
+  private readonly sessionTokenOwners = new Map<string, string>();
   private readonly delivering = new Set<string>();
   /** Members whose worktree a host Git step (sync / land / kill) is rewriting; no turn starts meanwhile (I1). */
   private readonly gitHeld = new Set<string>();
@@ -253,6 +270,13 @@ export class SwarmService {
   /** The caller a Swarm MCP token belongs to, or null (tokens live in memory and die with the app). */
   authenticate(token: string | null | undefined): SwarmCaller | null {
     if (!token) return null;
+    const sessionId = this.sessionTokenOwners.get(token);
+    if (sessionId) {
+      const bound = this.boundSwarmFor(sessionId);
+      return bound
+        ? { swarmId: bound.id, role: 'coordinator', name: 'coordinator', memberId: null, sessionId }
+        : { swarmId: '', role: 'lobby', name: 'coordinator', memberId: null, sessionId };
+    }
     const caller = this.tokens.get(token);
     if (!caller) return null;
     if (caller.memberId) {
@@ -271,6 +295,95 @@ export class SwarmService {
       this.coordinatorTokens.set(swarmIdValue, token);
     }
     return { url: this.deps.endpointUrl(), token };
+  }
+
+  /**
+   * Swarm MCP credentials for a main conversation. The token stays the same for the conversation's
+   * life: it acts as a lobby until a Swarm binds the conversation, then as that Swarm's coordinator,
+   * so starting a team needs no process restart.
+   */
+  sessionCredentials(sessionId: string): { url: string; token: string } {
+    let token = this.sessionTokens.get(sessionId);
+    if (!token) {
+      token = randomBytes(32).toString('hex');
+      this.sessionTokens.set(sessionId, token);
+      this.sessionTokenOwners.set(token, sessionId);
+    }
+    return { url: this.deps.endpointUrl(), token };
+  }
+
+  /** The newest Swarm a main conversation coordinates, if any. */
+  boundSwarmFor(sessionId: string): SwarmSession | null {
+    return this.store.listSessions()
+      .filter((s) => s.coordinatorSessionId === sessionId)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0] ?? null;
+  }
+
+  /** `start_swarm` from a lobby conversation; only a turn the person started may spawn a team. */
+  async startFromLobby(caller: SwarmCaller, input: Record<string, unknown>): Promise<{ swarmId: string; mode: string; phase: string }> {
+    if (!caller.sessionId || !this.deps.startFromLobby) throw new OrchestrationError('operation_rejected', '这个会话不能启动 Swarm。');
+    const turn = this.deps.coordinatorTurn?.(caller.sessionId);
+    if (!turn || turn.origin !== 'person') {
+      throw new OrchestrationError('operation_rejected', '只有在人亲自发来的消息这一轮里才能启动 Swarm；系统唤醒的回合不能拉起团队。', { reason: 'person_turn_required' });
+    }
+    const mode = input.mode === 'teamwork' ? 'teamwork' : 'swarm';
+    const objective = String(input.objective ?? '').trim();
+    if (!objective) throw new OrchestrationError('invalid_argument', 'start_swarm 需要 objective。');
+    const title = String(input.title ?? '').trim();
+    // `/swarm` already created this conversation's Swarm before the turn: hand that one back.
+    const fresh = this.boundSwarmFor(caller.sessionId);
+    const reusable = fresh && fresh.phase !== 'completed' && this.store.listMembers(fresh.id).length === 0 &&
+      !this.store.listPosts(fresh.id).some((p) => p.from === 'coordinator');
+    const { swarmId } = reusable ? { swarmId: fresh.id } : await this.deps.startFromLobby(caller.sessionId, { mode, objective, ...(title ? { title } : {}) });
+    const session = this.requireSession(swarmId);
+    const reason = String(input.reason ?? '').trim();
+    if (reason) this.hostPost(session, `[start] 协调者判断需要${mode === 'teamwork' ? '先出蓝图的团队' : '团队并行'}：${reason.slice(0, 400)}`);
+    return { swarmId, mode, phase: session.phase };
+  }
+
+  /**
+   * The person's own words behind a chat confirmation: the coordinator's running turn must have been
+   * started by the person's message after `since`. Returns an excerpt for the audit post.
+   */
+  requirePersonConfirmation(session: SwarmSession, since: string | null | undefined, what: string): string {
+    const sessionId = session.coordinatorSessionId;
+    const turn = sessionId ? this.deps.coordinatorTurn?.(sessionId) : null;
+    if (!turn || turn.origin !== 'person' || (since && turn.startedAt <= Date.parse(since))) {
+      throw new OrchestrationError(
+        'operation_rejected',
+        `${what}需要人的确认：只有人在主对话里亲自发来的、晚于该请求的消息这一轮才算数。请先把要点讲给人，等人回复后再调用。`,
+        { reason: 'person_turn_required' },
+      );
+    }
+    const text = turn.prompt.replace(/\s+/g, ' ').trim();
+    return text.length > 120 ? `${text.slice(0, 119)}…` : text;
+  }
+
+  /** `swarm(action="approve_plan")`: the person approved the blueprint in the main conversation. */
+  approvePlanFromChat(swarmIdValue: string): SwarmSession {
+    const session = this.requireSession(swarmIdValue);
+    if (!session.plan || session.plan.approvedAt) throw new OrchestrationError('operation_rejected', '没有待确认的蓝图。');
+    const words = this.requirePersonConfirmation(session, session.plan.proposedAt, '启动团队');
+    return this.approvePlan(swarmIdValue, session.plan.proposedAt, { chatWords: words });
+  }
+
+  /** `swarm(action="grant")`: a one-time grant the person approved in the main conversation. */
+  grantFromChat(swarmIdValue: string, name: string, requestId: string): { granted: string } {
+    const session = this.requireSession(swarmIdValue);
+    const member = this.requireMember(swarmIdValue, name);
+    const request = member.grantRequests?.find((r) => r.id === requestId);
+    if (!request) throw new OrchestrationError('not_found', `@${member.name} 没有编号为 ${requestId} 的权限请求。`);
+    const words = this.requirePersonConfirmation(session, request.at, '放行权限');
+    this.store.runMutation(() => {
+      member.grants = [...new Set([...(member.grants ?? []), request.key])].slice(-10);
+      member.grantRequests = (member.grantRequests ?? []).filter((r) => r.id !== requestId);
+    });
+    this.hostPost(session, `@${member.name} [permission granted] 人在主对话中同意（「${words}」）放行一次：${request.summary}。可以重试这一步。`, { wake: [member.name] });
+    return { granted: request.summary };
+  }
+
+  get autoCleanupEnabled(): boolean {
+    return this.deps.autoCleanup?.() !== false;
   }
 
   // Lookups --------------------------------------------------------------------------------------
@@ -458,14 +571,14 @@ export class SwarmService {
       session.updatedAt = plan.proposedAt;
     });
     if (session.phase === 'scoping') {
-      this.hostPost(session, `[blueprint] 协调者提交了团队蓝图（${threads.length} 个工作组），等待人在主对话中确认后启动团队。`);
+      this.hostPost(session, `[blueprint] 协调者提交了团队蓝图（${threads.length} 个工作组），等待人确认：点「启动团队」，或在主对话里直接回复确认。`);
     }
     this.changed(session.id, 'swarm:plan');
     return plan;
   }
 
   /** The person's approval of a `/teamwork` blueprint: the Swarm leaves scoping and may add members. */
-  approvePlan(swarmIdValue: string, proposedAt: string): SwarmSession {
+  approvePlan(swarmIdValue: string, proposedAt: string, via: { chatWords?: string } = {}): SwarmSession {
     const session = this.requireSession(swarmIdValue);
     const plan = session.plan;
     if (!plan || plan.proposedAt !== proposedAt) {
@@ -478,7 +591,10 @@ export class SwarmService {
       session.phase = 'executing';
       session.updatedAt = plan.approvedAt;
     });
-    this.hostPost(session, '@coordinator [blueprint approved] 人已确认团队蓝图，可以按工作组 swarm(action="add") 拉起成员开工。');
+    // Approved in chat the coordinator is already in that turn; from the card it must be woken.
+    this.hostPost(session, via.chatWords
+      ? `[blueprint approved] 人在主对话中确认了团队蓝图（「${via.chatWords}」），可以按工作组 swarm(action="add") 拉起成员开工。`
+      : '@coordinator [blueprint approved] 人已确认团队蓝图，可以按工作组 swarm(action="add") 拉起成员开工。');
     this.changed(session.id, 'swarm:plan-approved');
     return session;
   }
@@ -972,6 +1088,15 @@ export class SwarmService {
     }
   }
 
+  /** Tells the coordinator once per distinct refused request, so it can get the person to grant it. */
+  private recordGrantRequest(session: SwarmSession, member: SwarmMember, facts: { toolName: string; command?: string; paths?: readonly string[] }, key: string, reason: string): void {
+    if (member.grantRequests?.some((r) => r.key === key)) return;
+    const summary = facts.command ? `${facts.toolName}: ${facts.command}` : `${facts.toolName}${facts.paths?.length ? ` ${facts.paths.join(', ')}` : ''}`;
+    const request = { id: `g${randomUUID().slice(0, 6)}`, key, summary: tail(summary, 300), reason: tail(reason, 300), at: this.iso() };
+    this.store.runMutation(() => { member.grantRequests = [...(member.grantRequests ?? []), request].slice(-5); });
+    this.hostPost(session, `@coordinator [permission] @${member.name} 的请求被自动拒绝：${request.summary}（${request.reason}）。如确有必要：先在主对话里征得人的同意，再在人回复的那一轮调用 swarm(action="grant", name="${member.name}", request="${request.id}") 放行一次。`);
+  }
+
   /**
    * The tier the member's CLI runs at. Codex keeps its OS sandbox under `full-auto` (approvals
    * off, writes still confined), so it runs there directly; CLIs without such a sandbox stay at
@@ -1071,6 +1196,11 @@ export class SwarmService {
   private answerApprovalByPolicy(member: SwarmMember, request: AgentRuntimeRequest): AgentRuntimeResponse | null {
     const facts = permissionFactsFromRuntime(approvalToolName(request.method), request);
     if (!member.readOnly && !confinedWriteProblem(facts, member.cwd)) return { decision: 'accept' };
+    const key = grantKey(facts);
+    if (member.grants?.includes(key)) {
+      this.store.runMutation(() => { member.grants = (member.grants ?? []).filter((g) => g !== key); });
+      return { decision: 'accept' };
+    }
     const session = this.store.getSession(member.swarmId);
     if (session && effectiveMemberPolicy(session, member) === 'full-auto') {
       // Autonomous members: everything inside their own worktree runs; only the host's Git steps
@@ -1078,7 +1208,10 @@ export class SwarmService {
       const problem = autonomyProblem(facts, { worktreePath: member.cwd, repoRootPath: session.repoRootPath, network: memberNetwork(session, member) });
       if (!problem) return { decision: 'accept' };
       console.warn(`[swarm] auto-denied ${facts.toolName} for @${member.name}: ${problem}`);
-      return { decision: 'decline', reason: `Not allowed for Swarm members: ${problem}. Do it another way inside your own worktree, or ask @coordinator on the board.` };
+      // Only the network switch is the person's to grant; worktree and Git boundaries are invariants (I1/I2).
+      const grantable = problem.startsWith('network access');
+      if (grantable) this.recordGrantRequest(session, member, facts, key, problem);
+      return { decision: 'decline', reason: `Not allowed for Swarm members: ${problem}.${grantable ? ' The coordinator can ask the person to grant it once; carry on with the rest meanwhile.' : ' Do it another way inside your own worktree, or ask @coordinator on the board.'}` };
     }
     const verificationCommands = session
       ? (this.verificationConfig(session.repoRootPath)?.commands ?? []).map((c) => c.command)
@@ -1097,6 +1230,7 @@ export class SwarmService {
     if (decision.decision === 'deny') {
       // Unattended debugging needs a trail: one line per auto-denial, args already redacted.
       console.warn(`[swarm] auto-denied ${facts.toolName} for @${member.name}: ${decision.reason}`);
+      if (session && member.roleKind === 'member' && !member.readOnly) this.recordGrantRequest(session, member, facts, key, decision.reason);
       return { decision: 'decline', reason: decision.guidance ?? decision.reason };
     }
     return null;

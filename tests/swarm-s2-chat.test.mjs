@@ -1,0 +1,259 @@
+// Phase S2.5: confirmations in the main conversation, the lobby (start_swarm without a restart),
+// one-time permission grants, and cleanup after publishing.
+import assert from 'node:assert/strict';
+import { execFileSync, spawn } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { createInterface } from 'node:readline';
+import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+
+import { AgentSessionManager } from '../dist-electron/orchestration/agent-session-manager.js';
+import { CodexAppServerPilot } from '../dist-electron/orchestration/codex-app-server-pilot.js';
+import { SwarmHttpServer } from '../dist-electron/swarm/swarm-http.js';
+import { SwarmService } from '../dist-electron/swarm/swarm-service.js';
+import { SwarmStore } from '../dist-electron/swarm/swarm-store.js';
+
+const MCP_SERVER = join(dirname(fileURLToPath(import.meta.url)), '..', 'dist-electron', 'swarm', 'swarm-mcp-server.cjs');
+
+function makeRepo(t) {
+  const parent = mkdtempSync(join(tmpdir(), 'aha-swarm-chat-'));
+  t.after(() => rmSync(parent, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
+  const repo = join(parent, 'repo');
+  mkdirSync(repo);
+  const git = (...args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8', windowsHide: true });
+  git('init', '-q', '-b', 'main');
+  git('config', 'user.email', 'swarm@test.local');
+  git('config', 'user.name', 'Swarm Test');
+  writeFileSync(join(repo, 'a.txt'), 'a\n');
+  git('add', '-A');
+  git('commit', '-q', '-m', 'init');
+  return repo;
+}
+
+async function waitFor(predicate, label = 'condition', timeoutMs = 15_000) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const value = await predicate();
+    if (value) return value;
+    if (Date.now() > deadline) throw new Error(`Timed out waiting for ${label}`);
+    await delay(20);
+  }
+}
+
+function startMcp(t, credentials) {
+  const child = spawn(process.execPath, [MCP_SERVER], {
+    env: { ...process.env, AHA_SWARM_URL: credentials.url, AHA_SWARM_TOKEN: credentials.token }, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
+  });
+  t.after(() => { child.stdin.end(); child.kill(); });
+  let nextId = 0;
+  const pending = new Map();
+  createInterface({ input: child.stdout }).on('line', (line) => {
+    const msg = JSON.parse(line);
+    pending.get(msg.id)?.(msg);
+    pending.delete(msg.id);
+  });
+  const rpc = (method, params = {}) => new Promise((resolve) => {
+    const id = ++nextId;
+    pending.set(id, resolve);
+    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+  });
+  return {
+    async tools() {
+      await rpc('initialize', { protocolVersion: '2024-11-05' });
+      return (await rpc('tools/list')).result.tools.map((tool) => tool.name);
+    },
+    async call(name, args = {}) {
+      const msg = await rpc('tools/call', { name, arguments: args });
+      const text = msg.result.content[0].text;
+      if (msg.result.isError) throw new Error(text);
+      return JSON.parse(text);
+    },
+  };
+}
+
+class IdleDriver {
+  constructor(spec) { this.spec = spec; this.provider = spec.cliId; this.alive = true; this.busy = false; this.sessionId = null; }
+  async open() { this.sessionId = `fake-${this.spec.memberName}`; return this.sessionId; }
+  async startTurn({ turnKey }) {
+    setImmediate(() => this.spec.events.onTurnCompleted(turnKey, { turnId: turnKey, stopReason: 'completed', finalText: '', diff: null, usage: null, error: null }));
+    return { status: 'accepted' };
+  }
+  redactText(text) { return text; }
+  async close() { this.alive = false; }
+}
+
+/** A service whose "main conversation" turn the test controls. */
+async function makeService(t, extra = {}) {
+  const store = new SwarmStore();
+  store.load();
+  let http;
+  const turn = { value: null };
+  const service = new SwarmService({
+    store,
+    launchDriver: (spec) => new IdleDriver(spec),
+    endpointUrl: () => http.url,
+    getVerificationConfig: () => null,
+    availableClis: () => ['codex', 'claude'],
+    coordinatorTurn: () => turn.value,
+    ...extra,
+  });
+  http = new SwarmHttpServer(service);
+  await http.listen();
+  t.after(async () => { await service.dispose(); await http.close(); store.close(); });
+  const personTurn = (prompt = '可以，开工') => { turn.value = { origin: 'person', startedAt: Date.now() + 5, prompt }; };
+  const systemTurn = () => { turn.value = { origin: 'system', startedAt: Date.now() + 5, prompt: '[board update]' }; };
+  return { service, store, turn, personTurn, systemTurn };
+}
+
+test('the blueprint and the merge can be confirmed in chat, only inside a later turn the person started', async (t) => {
+  const repo = makeRepo(t);
+  const { service, personTurn, systemTurn, turn } = await makeService(t);
+  const swarm = await service.createSwarm({ title: 'tw', objective: 'o', repoPath: repo, mode: 'teamwork', coordinatorSessionId: 'agent-session-1' });
+  const coord = startMcp(t, service.coordinatorCredentials(swarm.id));
+  await coord.tools();
+  await coord.call('swarm', { action: 'plan', summary: 'two groups', threads: [{ title: 'A', members: ['a'] }] });
+
+  turn.value = { origin: 'person', startedAt: Date.parse(service.requireSession(swarm.id).plan.proposedAt) - 1000, prompt: 'earlier message' };
+  await assert.rejects(coord.call('swarm', { action: 'approve_plan' }), /需要人的确认/, 'a reply from before the proposal does not count');
+  systemTurn();
+  await assert.rejects(coord.call('swarm', { action: 'approve_plan' }), /需要人的确认/, 'a system wake cannot confirm');
+  await delay(10);
+  personTurn('好的，开工吧');
+  assert.equal((await coord.call('swarm', { action: 'approve_plan' })).phase, 'executing');
+  const approved = service.store.listPosts(swarm.id).find((p) => p.text.startsWith('[blueprint approved]'));
+  assert.match(approved.text, /好的，开工吧/);
+  assert.deepEqual(approved.mentions, [], 'approved in chat, the coordinator is not woken again');
+
+  // Merge confirmation relays the exact head the gate waits on.
+  const session = service.requireSession(swarm.id);
+  service.store.runMutation(() => Object.assign(session.landingGate, {
+    status: 'awaiting_confirmation', headCommit: 'abcdef1234567', awaitingSince: new Date().toISOString(),
+  }));
+  await assert.rejects(coord.call('publish_to_main', { confirmHead: 'fffffff' }), /不符/);
+  turn.value = { origin: 'person', startedAt: Date.parse(session.landingGate.awaitingSince) - 1000, prompt: '好的' };
+  await assert.rejects(coord.call('publish_to_main', { confirmHead: 'abcdef1234567' }), /需要人的确认/, 'the person spoke before the gate waited');
+  await delay(10);
+  personTurn('合吧');
+  // Past the person gate the host still checks the real branch (none here), so it refuses there.
+  await assert.rejects(coord.call('publish_to_main', { confirmHead: 'abcdef1234567' }), /分支|集成|移动|不存在/);
+  assert.ok(service.store.listPosts(swarm.id).some((p) => p.text.startsWith('[confirmed in chat]') && p.text.includes('合吧')));
+});
+
+test('a lobby conversation starts its own Swarm with start_swarm and its token becomes the coordinator', async (t) => {
+  const repo = makeRepo(t);
+  const starts = [];
+  let service;
+  const made = await makeService(t, {
+    startFromLobby: async (sessionId, input) => {
+      starts.push({ sessionId, ...input });
+      const swarm = await service.createSwarm({ title: input.title ?? input.objective, objective: input.objective, repoPath: repo, mode: input.mode, coordinatorSessionId: sessionId });
+      return { swarmId: swarm.id };
+    },
+  });
+  service = made.service;
+  const lobby = startMcp(t, service.sessionCredentials('agent-session-lobby'));
+  const tools = await lobby.tools();
+  assert.ok(tools.includes('start_swarm') && tools.includes('swarm') && tools.includes('publish_to_main'), 'all tools are listed up front, so no restart is needed');
+  await assert.rejects(lobby.call('swarm', { action: 'status' }), /start_swarm/);
+
+  made.systemTurn();
+  await assert.rejects(lobby.call('start_swarm', { mode: 'swarm', objective: 'build it' }), /人亲自发来/);
+  made.personTurn('帮我把解析器拆成三个模块并补测试');
+  const started = await lobby.call('start_swarm', { mode: 'swarm', objective: 'split the parser', reason: 'three independent modules' });
+  assert.equal(starts.length, 1);
+  assert.match(started.instructions, /You are @coordinator/);
+  assert.equal((await lobby.call('swarm', { action: 'status' })).id, started.swarmId, 'the same token now coordinates');
+  assert.ok(service.store.listPosts(started.swarmId).some((p) => p.text.startsWith('[start]')));
+
+  const again = await lobby.call('start_swarm', { mode: 'swarm', objective: 'split the parser' });
+  assert.equal(again.swarmId, started.swarmId, 'a fresh Swarm (e.g. made by /swarm) is handed back, not duplicated');
+  assert.equal(starts.length, 1);
+});
+
+test('a refused request can be granted once from chat; Git and worktree boundaries are never offered', async (t) => {
+  const repo = makeRepo(t);
+  const { service, personTurn } = await makeService(t);
+  const swarm = await service.createSwarm({ title: 'g', objective: 'o', repoPath: repo, coordinatorSessionId: 'agent-session-g' });
+  const coordinator = { swarmId: swarm.id, role: 'coordinator', name: 'coordinator', memberId: null };
+  const member = await service.addMember(coordinator, { name: 'api', cli: 'claude', brief: 'build' });
+  const ask = (command) => service.onRequest(member.id, { kind: 'approval', method: 'item/commandExecution/requestApproval', toolInput: command, command, cwd: member.cwd, signal: new AbortController().signal });
+
+  assert.equal((await ask('npm install left-pad')).decision, 'decline');
+  assert.equal((await ask('npm install left-pad')).decision, 'decline');
+  const notices = service.store.listPosts(swarm.id).filter((p) => p.text.includes('[permission]'));
+  assert.equal(notices.length, 1, 'one notice per distinct request');
+  assert.ok(notices[0].mentions.includes('coordinator'));
+  assert.equal(service.store.getMember(member.id).pendingWakeSeqs.includes(notices[0].seq), false, 'the notice does not wake the member');
+  const requestId = service.store.getMember(member.id).grantRequests[0].id;
+
+  const coord = startMcp(t, service.coordinatorCredentials(swarm.id));
+  await coord.tools();
+  await assert.rejects(coord.call('swarm', { action: 'grant', name: 'api', request: requestId }), /需要人的确认/);
+  await delay(10);
+  personTurn('可以装');
+  assert.match((await coord.call('swarm', { action: 'grant', name: 'api', request: requestId })).granted, /npm install left-pad/);
+  assert.ok(service.store.listPosts(swarm.id).some((p) => p.text.includes('[permission granted]') && p.mentions.includes('api')));
+  assert.equal((await ask('npm install left-pad')).decision, 'accept', 'the grant works once');
+  assert.equal((await ask('npm install left-pad')).decision, 'decline', 'and only once');
+
+  // Under full-auto, Git and worktree boundaries are refused without a grant offer.
+  service.setMemberCeiling(swarm.id, { policy: 'full-auto', network: false });
+  const before = service.store.listPosts(swarm.id).filter((p) => p.text.includes('[permission]')).length;
+  assert.equal((await ask('git push origin main')).decision, 'decline');
+  assert.equal(service.store.listPosts(swarm.id).filter((p) => p.text.includes('[permission]')).length, before);
+});
+
+test('after publishing, members end and clean worktrees go; one holding unlanded work is kept', async (t) => {
+  const repo = makeRepo(t);
+  const { service } = await makeService(t);
+  const swarm = await service.createSwarm({ title: 'c', objective: 'o', repoPath: repo });
+  const coordinator = { swarmId: swarm.id, role: 'coordinator', name: 'coordinator', memberId: null };
+  await service.addMember(coordinator, { name: 'scout', cli: 'claude', readOnly: true, brief: 'look' });
+  const clean = await service.addMember(coordinator, { name: 'clean', cli: 'codex', brief: 'nothing to do' });
+  const dirty = await service.addMember(coordinator, { name: 'dirty', cli: 'codex', brief: 'edits' });
+  writeFileSync(join(dirty.worktreePath, 'a.txt'), 'changed\n');
+  await waitFor(() => service.store.listMembers(swarm.id).every((m) => !service.isMemberBusy(m)), 'members idle');
+
+  const result = await service.landing.cleanupAfterPublish(swarm.id);
+  assert.deepEqual(result.ended.sort(), ['clean', 'scout']);
+  assert.deepEqual(result.kept.map((k) => k.name), ['dirty']);
+  assert.equal(service.store.getMember(clean.id).state, 'killed');
+  assert.notEqual(service.store.getMember(dirty.id).state, 'killed');
+  assert.ok(service.store.listPosts(swarm.id).some((p) => p.text.startsWith('[cleanup]') && p.text.includes('@dirty')));
+  assert.equal(service.autoCleanupEnabled, true, 'on by default');
+});
+
+test('lobby conversations mount the Swarm MCP and bind a Swarm mid-turn without a restart', async (t) => {
+  const cwd = process.cwd();
+  const dir = mkdtempSync(join(cwd, '.agent-session-test-'));
+  const trace = join(dir, 'rpc.jsonl');
+  const launches = [];
+  const manager = new AgentSessionManager({
+    launch: (_id, workdir, events, options) => {
+      launches.push({ ...options });
+      return new CodexAppServerPilot(
+        spawn(process.execPath, [join(cwd, 'tests/fixtures/mock-codex-app-server.mjs'), 'normal', trace], { cwd: workdir, stdio: 'pipe', windowsHide: true }),
+        events, 850, [], null,
+      );
+    },
+    swarmInstructions: (_id, swarmId) => `[swarm ${swarmId}]`,
+    swarmLobby: () => true,
+    swarmLobbyInstructions: () => '[lobby]',
+  });
+  t.after(async () => { await manager.dispose(); rmSync(dir, { force: true, recursive: true }); });
+  const session = await manager.create({ cwd, policy: 'workspace-write' });
+  assert.deepEqual([launches[0].orchestration, launches[0].swarmLobby, launches[0].developerInstructions], [true, true, '[lobby]']);
+
+  assert.equal((await manager.send(session.id, { text: 'WAIT_FOR_INTERRUPT' })).status, 'accepted');
+  await waitFor(() => manager.list()[0].status === 'running', 'running');
+  assert.equal(manager.activeTurnOrigin(session.id).origin, 'person');
+  assert.equal((await manager.setSwarm(session.id, 'sw_mid')).ok, true, 'start_swarm binds from inside the running turn');
+  assert.equal(launches.length, 1, 'no relaunch');
+  assert.equal(manager.list()[0].swarmId, 'sw_mid');
+  await manager.interrupt(session.id);
+  await waitFor(() => manager.list()[0].status === 'idle', 'idle');
+  assert.equal(manager.activeTurnOrigin(session.id), null);
+});

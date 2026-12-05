@@ -41,6 +41,8 @@ export interface OrchestrationSettingsPatch {
   reviewPolicy?: 'auto' | 'strict' | 'coordinator';
   /** Opt-in local auto-publish after every machine gate passed; settings UI only (never MCP/HTTP/CLI). */
   autoPublish?: boolean;
+  swarmAutoTeam?: boolean;
+  swarmAutoCleanup?: boolean;
   confirmBeforeDispatch?: OrchestrationConfirmMode;
   defaultWorktree?: boolean;
   peerMessagingMode?: OrchestrationPeerMessagingMode;
@@ -55,6 +57,8 @@ export interface OrchestrationSettingsPatch {
 const ORCHESTRATION_SETTING_KEYS = new Set([
   'reviewPolicy',
   'autoPublish',
+  'swarmAutoTeam',
+  'swarmAutoCleanup',
   'confirmBeforeDispatch',
   'defaultWorktree',
   'peerMessagingMode',
@@ -99,6 +103,12 @@ export function buildOrchestrationSettingsUpdate(
     if (typeof patchObj.autoPublish !== 'boolean') return { ok: false, error: 'autoPublish must be a boolean' };
     if (patchObj.autoPublish) next.autoPublish = true;
     else delete next.autoPublish;
+  }
+  for (const key of ['swarmAutoTeam', 'swarmAutoCleanup'] as const) {
+    if (!Object.prototype.hasOwnProperty.call(patchObj, key)) continue;
+    if (typeof patchObj[key] !== 'boolean') return { ok: false, error: `${key} must be a boolean` };
+    if (patchObj[key]) delete next[key];
+    else next[key] = false;
   }
   if (Object.prototype.hasOwnProperty.call(patchObj, 'confirmBeforeDispatch')) {
     const mode = patchObj.confirmBeforeDispatch;

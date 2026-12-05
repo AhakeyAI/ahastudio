@@ -79,7 +79,7 @@ export function SwarmSessionDock({ sessionId, swarmId, onNotify }: { sessionId: 
             </ul>
           )}
           <footer>
-            <span className="swarm-muted">想调整就直接在对话里告诉协调者，它会提交新版本。</span>
+            <span className="swarm-muted">可以点「启动团队」，也可以直接在对话里回复确认；想调整就告诉协调者。</span>
             <span className="swarm-spacer" />
             <button type="button" className="swarm-btn is-primary" disabled={busy !== null || detail.readOnly} onClick={() => void approve()}>
               {busy === 'approve' ? '启动中…' : '启动团队'}

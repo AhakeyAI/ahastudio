@@ -624,7 +624,13 @@ app.whenReady().then(async () => {
   const { SwarmHttpServer } = await import('./swarm/swarm-http.js');
   const { createSwarmDriverLauncher } = await import('./swarm/swarm-drivers.js');
   const { SWARM_TOOL_NAMES } = await import('./swarm/swarm-permissions.js');
-  const { SwarmCoordinatorBridge, buildSwarmCoordinatorInstructions } = await import('./swarm/swarm-coordinator.js');
+  const { SwarmCoordinatorBridge, buildSwarmCoordinatorInstructions, buildSwarmLobbyInstructions } = await import('./swarm/swarm-coordinator.js');
+  const swarmSettings = () => normalizeOrchestrationSettings(getSettings().orchestration);
+  // Late-bound: the main conversations live in AgentSessionManager, created further down.
+  let swarmSessionHost: {
+    turn: (sessionId: string) => { origin: 'person' | 'system'; startedAt: number; prompt: string } | null;
+    start: (sessionId: string, input: { mode: 'swarm' | 'teamwork'; objective: string; title?: string }) => Promise<{ swarmId: string }>;
+  } | null = null;
   const { registerSwarmIpc } = await import('./ipc/swarm.js');
   // External node cannot read inside app.asar, so the stateless MCP server runs from userData.
   const swarmMcpServerPath = (() => {
@@ -670,6 +676,12 @@ app.whenReady().then(async () => {
     onMemberTimeline: (change) => {
       for (const listener of swarmTimelineListeners) listener(change);
     },
+    coordinatorTurn: (sessionId) => swarmSessionHost?.turn(sessionId) ?? null,
+    startFromLobby: (sessionId, input) => {
+      if (!swarmSessionHost) throw new Error('Swarm 当前不可用');
+      return swarmSessionHost.start(sessionId, input);
+    },
+    autoCleanup: () => swarmSettings().swarmAutoCleanup !== false,
   });
   swarmHttp = new SwarmHttpServer(swarmService);
   try {
@@ -678,14 +690,15 @@ app.whenReady().then(async () => {
   } catch (error) {
     console.warn('[swarm] failed to start the Swarm endpoint:', error);
   }
-  const swarmCoordinatorMcp = (swarmId: string) => {
+  // One token per main conversation: lobby until a Swarm binds it, then that Swarm's coordinator.
+  const swarmCoordinatorMcp = (sessionId: string) => {
     const node = resolveBinaryFromPath('node');
     if (!node) throw new Error('Swarm MCP Server needs node on PATH');
-    const credentials = swarmService.coordinatorCredentials(swarmId);
+    const credentials = swarmService.sessionCredentials(sessionId);
     return {
       serverPath: swarmMcpServerPath, command: node, args: [swarmMcpServerPath],
       env: { AHA_SWARM_URL: credentials.url, AHA_SWARM_TOKEN: credentials.token },
-      requiredTool: 'swarm', approvedTools: [...SWARM_TOOL_NAMES], secrets: [credentials.token],
+      requiredTool: 'start_swarm', approvedTools: ['start_swarm', ...SWARM_TOOL_NAMES], secrets: [credentials.token],
     };
   };
   const swarmIdleSweep = setInterval(() => {
@@ -699,9 +712,9 @@ app.whenReady().then(async () => {
   const driverRegistry = new DriverRegistry([
     {
       id: 'codex', label: 'Codex', command: 'codex', capabilities: driverCapabilities('codex'),
-      launch: (sessionId, cwd, events, { orchestration, policy, swarmId }) => {
-        if (swarmId) {
-          const { serverPath, env, requiredTool, approvedTools, secrets } = swarmCoordinatorMcp(swarmId);
+      launch: (sessionId, cwd, events, { orchestration, policy, swarmId, swarmLobby }) => {
+        if (swarmId || swarmLobby) {
+          const { serverPath, env, requiredTool, approvedTools, secrets } = swarmCoordinatorMcp(sessionId);
           return launchCodexPilot({ cwd, events, mcp: { serverPath, env, requiredTool, approvedTools, secrets } });
         }
         if (!orchestration) return launchCodexPilot({ cwd, events });
@@ -718,8 +731,8 @@ app.whenReady().then(async () => {
     },
     ...nativeDriverEntries({
       coordinatorMcp: (sessionId, options) => {
-        if (options?.swarmId) {
-          const { command, args, env, requiredTool, approvedTools, secrets } = swarmCoordinatorMcp(options.swarmId);
+        if (options?.swarmId || options?.swarmLobby) {
+          const { command, args, env, requiredTool, approvedTools, secrets } = swarmCoordinatorMcp(sessionId);
           return { command, args, env, requiredTool, approvedTools, secrets };
         }
         if (!agentHookServer) throw new Error('Aha MCP Server is unavailable');
@@ -741,6 +754,8 @@ app.whenReady().then(async () => {
     swarmInstructions: (_sessionId, swarmId) =>
       buildSwarmCoordinatorInstructions(swarmService.requireSession(swarmId), swarmAvailableClis()),
     onSwarmCoordinatorIdle: (sessionId) => swarmBridge?.sessionIdle(sessionId),
+    swarmLobby: () => swarmSettings().swarmAutoTeam !== false,
+    swarmLobbyInstructions: () => buildSwarmLobbyInstructions(swarmAvailableClis()),
     storageFile: () => join(app.getPath('userData'), 'agent-sessions.json'),
   });
   orchestrationService.setSessionCoordinators({
@@ -753,27 +768,37 @@ app.whenReady().then(async () => {
     isIdle: (sessionId) => agentSessions.swarmCoordinatorIdle(sessionId),
     wake: (sessionId, prompt) => agentSessions.wakeSwarm(sessionId, prompt),
   });
+  /** Creates a Swarm for a main conversation and binds the conversation as its coordinator. */
+  const createBoundSwarm = async (sessionId: string, input: { mode: 'swarm' | 'teamwork'; objective: string; title?: string }, opts: { midTurn: boolean }) => {
+    const info = agentSessions.list().find((entry) => entry.id === sessionId);
+    if (!info) throw new Error('会话不存在');
+    if (!info.capabilities.orchestration) throw new Error('当前会话驱动不支持作为 Swarm 协调者');
+    if (!opts.midTurn && (info.status === 'running' || info.status === 'starting')) throw new Error('请等本轮结束后再启动 Swarm');
+    const firstLine = input.objective.split(/\r?\n/u).map((line) => line.trim()).find(Boolean) ?? input.objective;
+    const swarm = await swarmService.createSwarm({
+      title: (input.title ?? firstLine).slice(0, 60), objective: input.objective, repoPath: info.cwd, mode: input.mode, coordinatorSessionId: sessionId,
+      memberCeiling: { policy: info.policy, network: info.network },
+    });
+    // A conversation coordinates one Swarm at a time; its earlier Swarm keeps running unbound.
+    for (const other of swarmService.store.listSessions()) {
+      if (other.id !== swarm.id && other.coordinatorSessionId === sessionId) swarmService.bindCoordinatorSession(other.id, null);
+    }
+    // Mid-turn (start_swarm from a lobby) the process already has the tools; only the binding changes.
+    const bound = await agentSessions.setSwarm(sessionId, swarm.id);
+    if (!bound.ok) {
+      swarmService.bindCoordinatorSession(swarm.id, null);
+      throw new Error(bound.error);
+    }
+    return swarm;
+  };
+  swarmSessionHost = {
+    turn: (sessionId) => agentSessions.activeTurnOrigin(sessionId),
+    start: async (sessionId, input) => ({ swarmId: (await createBoundSwarm(sessionId, input, { midTurn: true })).id }),
+  };
   const swarmIpc = registerSwarmIpc(ipcCtx, {
     service: swarmService,
     start: async ({ sessionId, mode, objective }) => {
-      const info = agentSessions.list().find((entry) => entry.id === sessionId);
-      if (!info) throw new Error('会话不存在');
-      if (!info.capabilities.orchestration) throw new Error('当前会话驱动不支持作为 Swarm 协调者');
-      if (info.status === 'running' || info.status === 'starting') throw new Error('请等本轮结束后再启动 Swarm');
-      const firstLine = objective.split(/\r?\n/u).map((line) => line.trim()).find(Boolean) ?? objective;
-      const swarm = await swarmService.createSwarm({
-        title: firstLine.slice(0, 60), objective, repoPath: info.cwd, mode, coordinatorSessionId: sessionId,
-        memberCeiling: { policy: info.policy, network: info.network },
-      });
-      // A conversation coordinates one Swarm at a time; its earlier Swarm keeps running unbound.
-      for (const other of swarmService.store.listSessions()) {
-        if (other.id !== swarm.id && other.coordinatorSessionId === sessionId) swarmService.bindCoordinatorSession(other.id, null);
-      }
-      const bound = await agentSessions.setSwarm(sessionId, swarm.id);
-      if (!bound.ok) {
-        swarmService.bindCoordinatorSession(swarm.id, null);
-        throw new Error(bound.error);
-      }
+      const swarm = await createBoundSwarm(sessionId, { mode, objective }, { midTurn: false });
       const delivery = await agentSessions.send(sessionId, { text: `/${mode} ${objective}` });
       if (delivery.status === 'not_accepted') throw new Error(`Swarm 已创建，但协调者没有收到启动消息：${delivery.reason}`);
       return { swarmId: swarm.id };

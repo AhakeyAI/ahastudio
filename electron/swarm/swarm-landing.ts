@@ -42,7 +42,7 @@ function resetGateResults(gate: SwarmLandingGate, headCommit: string | null, opt
   Object.assign(gate, {
     status: 'idle', headCommit, verificationId: null, blindReviewMemberId: null, blindReviewStatus: 'none',
     blindReviewCliId: null, blindReviewSingleCli: false, blindReviewFindings: [], blindReviewSummary: null,
-    blindReviewNudges: 0,
+    blindReviewNudges: 0, awaitingSince: null,
   } satisfies Partial<SwarmLandingGate>);
   if (opts.dropRequest) Object.assign(gate, { publishSummary: null, skipBlindReviewReason: null } satisfies Partial<SwarmLandingGate>);
 }
@@ -337,13 +337,31 @@ export class SwarmLanding {
       return;
     }
     if (gate.status !== 'awaiting_confirmation') {
-      this.host.store.runMutation(() => { gate.status = 'awaiting_confirmation'; });
+      this.host.store.runMutation(() => {
+        gate.status = 'awaiting_confirmation';
+        gate.awaitingSince = new Date(this.host.now()).toISOString();
+      });
       const notes = [
         ...(gate.skipBlindReviewReason ? [`盲审已跳过：${gate.skipBlindReviewReason}`] : []),
         ...(this.host.autoPublishEnabled ? ['自动发布需要该集成头的宿主验证通过，已改为人工确认'] : []),
       ];
-      this.host.hostPost(session, `@coordinator [gate] 集成头 ${head.slice(0, 10)} 已全部绿灯${notes.length ? `（${notes.join('；')}）` : ''}，等待人工确认发布到 ${session.targetBranch}。`);
+      this.host.hostPost(session, `@coordinator [gate] 集成头 ${head.slice(0, 10)} 已全部绿灯${notes.length ? `（${notes.join('；')}）` : ''}，等待人工确认发布到 ${session.targetBranch}：人可以点「确认合入主线」，也可以在主对话里回复确认，你再在那一轮调用 publish_to_main(confirmHead="${head}")。`);
     }
+  }
+
+  /**
+   * The person's confirmation given in the main conversation: the coordinator relays it with the
+   * exact head, inside the turn the person's own message started after the gate began waiting.
+   */
+  async confirmPublishFromChat(caller: SwarmCaller, headCommit: string): Promise<SwarmLandingGate> {
+    const session = this.host.requireSession(caller.swarmId);
+    const gate = session.landingGate;
+    if (gate.status !== 'awaiting_confirmation' || gate.headCommit !== headCommit) {
+      throw new OrchestrationError('operation_rejected', `确认的提交与闸门不符：当前${gate.status === 'awaiting_confirmation' ? `等待确认的是 ${gate.headCommit}` : '闸门还没有全部绿灯'}。`);
+    }
+    const words = this.host.requirePersonConfirmation(session, gate.awaitingSince, '合入主线');
+    this.host.hostPost(session, `[confirmed in chat] 人在主对话中确认合入（「${words}」），集成头 ${headCommit.slice(0, 10)}。`);
+    return this.confirmPublish(caller.swarmId, headCommit);
   }
 
   /** The person's one-click confirmation, bound to the exact head they saw. */
@@ -388,8 +406,33 @@ export class SwarmLanding {
       session.phase = 'completed';
     });
     await this.host.store.flushDurable();
-    this.host.hostPost(session, `@coordinator [published] 已发布到本地 ${session.targetBranch} @ ${result.integratedCommit?.slice(0, 10) ?? '(no changes)'}；未推送远端。`);
+    this.host.hostPost(session, `@coordinator [published] 已发布到本地 ${session.targetBranch} @ ${result.integratedCommit?.slice(0, 10) ?? '(no changes)'}；未推送远端。请在主对话里给人一段四段式复盘（改了什么、怎么验证的、风险、后续）。`);
     this.host.changed(session.id, 'landing:published');
+    if (this.host.autoCleanupEnabled) setImmediate(() => { void this.cleanupAfterPublish(session.id); });
+  }
+
+  /**
+   * After publishing, ends every member and removes its worktree. A worktree still holding work that
+   * never landed is kept (no force), and the board says which.
+   */
+  async cleanupAfterPublish(swarmId: string): Promise<{ ended: string[]; kept: Array<{ name: string; reason: string }> }> {
+    const session = this.host.store.getSession(swarmId);
+    const ended: string[] = [];
+    const kept: Array<{ name: string; reason: string }> = [];
+    if (!session) return { ended, kept };
+    for (const member of this.host.store.listMembers(swarmId)) {
+      if (member.state === 'killed' || member.roleKind !== 'member') continue;
+      try {
+        await this.host.killMember(swarmId, member.name);
+        ended.push(member.name);
+      } catch (error) {
+        kept.push({ name: member.name, reason: error instanceof Error ? error.message : String(error) });
+      }
+    }
+    if (ended.length || kept.length) {
+      this.host.hostPost(session, `[cleanup] 合入后已自动结束 ${ended.length} 名成员并清理 worktree${ended.length ? `（${ended.map((n) => `@${n}`).join(' ')}）` : ''}${kept.length ? `；保留：${kept.map((k) => `@${k.name}（${k.reason.slice(0, 120)}）`).join('；')}` : ''}。`);
+    }
+    return { ended, kept };
   }
 
   // Exit blind review (I5) ------------------------------------------------------------------------

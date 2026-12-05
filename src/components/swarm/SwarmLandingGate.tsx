@@ -144,6 +144,7 @@ export function SwarmLandingGate({ detail, onNotify }: { detail: SwarmDetail; on
             {busy === 'confirm' ? '合入中…' : armed ? `再次点击确认 @ ${raw.headCommit!.slice(0, 8)}` : '确认合入主线'}
           </button>
         )}
+        {gate.canConfirm && <span className="swarm-muted swarm-gate-chat-hint">或在主对话里回复确认</span>}
         {raw.status === 'published' && raw.publishedCommit && <span className="swarm-pill is-ok">已合入 {raw.publishedCommit.slice(0, 8)}</span>}
       </div>
     </footer>

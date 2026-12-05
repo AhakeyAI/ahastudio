@@ -5,7 +5,7 @@ import type { SwarmCaller, SwarmCallerRole } from './swarm-types.js';
 export const SWARM_TOOL_NAMES = ['swarm', 'post_message', 'read_board', 'board_wait', 'verify', 'publish_to_main'] as const;
 export type SwarmToolName = (typeof SWARM_TOOL_NAMES)[number];
 
-export const SWARM_ACTIONS = ['title', 'status', 'models', 'add', 'model', 'channel', 'sync', 'land', 'kill', 'plan'] as const;
+export const SWARM_ACTIONS = ['title', 'status', 'models', 'add', 'model', 'channel', 'sync', 'land', 'kill', 'plan', 'approve_plan', 'grant'] as const;
 export type SwarmAction = (typeof SWARM_ACTIONS)[number];
 
 /** Every member session must list this tool before it is usable (the board is its only voice). */
@@ -17,6 +17,8 @@ const TOOLS_BY_ROLE: Readonly<Record<SwarmCallerRole, readonly SwarmToolName[]>>
   user: SWARM_TOOL_NAMES,
   member: ['swarm', 'post_message', 'read_board', 'board_wait', 'verify'],
   'blind-reviewer': ['post_message', 'read_board'],
+  // A lobby can only start a Swarm (`start_swarm`, checked in the dispatcher); everything else needs one.
+  lobby: [],
 };
 
 /** Swarm actions a member may run on its own; the rest are coordinator-only in S1. */
@@ -39,6 +41,9 @@ function deny(message: string): never {
 export function assertSwarmToolAllowed(caller: SwarmCaller, tool: string, args: Record<string, unknown>): asserts tool is SwarmToolName {
   if (!(SWARM_TOOL_NAMES as readonly string[]).includes(tool)) {
     throw new OrchestrationError('not_found', `Unknown Swarm tool: ${tool}`);
+  }
+  if (caller.role === 'lobby') {
+    deny(`还没有 Swarm：小任务直接自己完成；需要团队时先调用 start_swarm。`);
   }
   if (!TOOLS_BY_ROLE[caller.role].includes(tool as SwarmToolName)) {
     deny(`${caller.role === 'blind-reviewer' ? '盲审者' : '成员'} @${caller.name} 不能调用 ${tool}。`);

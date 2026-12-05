@@ -105,6 +105,8 @@ interface Session {
   goalTurnInterrupted?: boolean;
   /** Policy the live process was launched with; Aha MCP approvals are baked in at that point. */
   launchedPolicy: AgentSessionPolicy | null;
+  /** The live process already has the Swarm MCP (lobby or coordinator): binding needs no restart. */
+  launchedSwarmMcp?: boolean;
   /** A title the person chose that the provider has not stored yet; sent when a process is next up. */
   unsyncedName: string | null;
   /** Events of the live process, so orchestration can ask the person inside the running turn. */
@@ -120,8 +122,14 @@ export interface AgentSessionManagerDependencies {
       developerInstructions?: string;
       /** The Swarm this coordinator session drives; its MCP server is the Swarm one, not Aha v1. */
       swarmId?: string;
+      /** No Swarm yet, but the Swarm MCP is mounted so the conversation can start one itself. */
+      swarmLobby?: boolean;
     },
   ) => AgentSessionDriver;
+  /** Whether plain conversations get the Swarm MCP in lobby mode (they decide on teams themselves). */
+  swarmLobby?: (sessionId: string) => boolean;
+  /** Rules for a lobby conversation (when and how big a team to start). */
+  swarmLobbyInstructions?: (sessionId: string) => string;
   /** Coordinator rules for a session bound to a Swarm; without it Swarm binding is unavailable. */
   swarmInstructions?: (sessionId: string, swarmId: string) => string;
   /** A Swarm coordinator session became idle and can take a system turn (see `wakeSwarm`). */
@@ -661,6 +669,12 @@ export class AgentSessionManager {
     }
   }
 
+  /** Who started the running turn and when (Swarm chat confirmations accept only the person's turns). */
+  activeTurnOrigin(id: string): { origin: 'person' | 'system'; startedAt: number; prompt: string } | null {
+    const turn = this.sessions.get(id)?.timeline.activeTurn;
+    return turn ? { origin: turn.origin === 'system' ? 'system' : 'person', startedAt: turn.startedAt, prompt: turn.prompt } : null;
+  }
+
   /** Whether a Swarm coordinator session can take a system turn now (no turn, request, or queue). */
   swarmCoordinatorIdle(id: string): boolean {
     const session = this.sessions.get(id);
@@ -692,7 +706,11 @@ export class AgentSessionManager {
     if (swarmId && !info.capabilities.orchestration) return { ok: false, error: '当前会话驱动不支持作为 Swarm 协调者' };
     if (swarmId && !this.deps.swarmInstructions) return { ok: false, error: 'Swarm 当前不可用' };
     if (info.handoff) return { ok: false, error: '会话正在终端中继续，回到这里后才能启动 Swarm' };
-    if (info.status === 'starting' || info.status === 'running' || session.driver?.busy || session.requests.size > 0) {
+    // A process started with the Swarm MCP (lobby) keeps its tools: the host only rebinds its token,
+    // which is also what `start_swarm` does from inside a running turn.
+    const rebindOnly = Boolean(session.driver?.alive) && Boolean(session.launchedSwarmMcp) && !info.orchestration &&
+      (Boolean(swarmId) || this.lobbyFor(info));
+    if (!rebindOnly && (info.status === 'starting' || info.status === 'running' || session.driver?.busy || session.requests.size > 0)) {
       return { ok: false, error: '请等本轮结束后再启动 Swarm' };
     }
     if (info.status === 'closed') return { ok: false, error: '这个会话已经结束' };
@@ -701,8 +719,9 @@ export class AgentSessionManager {
     info.orchestration = false;
     info.swarmId = swarmId;
     const driver = session.driver;
-    if (!driver?.alive) {
+    if (!driver?.alive || rebindOnly) {
       this.sessionsChanged();
+      if (swarmId && driver?.alive && info.status === 'idle') this.coordinatorSettled(session);
       return { ok: true };
     }
     session.generation++;
@@ -1024,10 +1043,13 @@ export class AgentSessionManager {
     const generation = ++session.generation;
     try {
       const swarmId = info.swarmId && this.deps.swarmInstructions ? info.swarmId : null;
-      const orchestration = info.orchestration || Boolean(swarmId);
+      const lobby = !swarmId && this.lobbyFor(info);
+      const orchestration = info.orchestration || Boolean(swarmId) || lobby;
       const developerInstructions = swarmId
         ? this.deps.swarmInstructions!(info.id, swarmId)
-        : orchestration
+        : lobby
+          ? this.deps.swarmLobbyInstructions?.(info.id)
+          : info.orchestration
           ? this.deps.coordinatorInstructions?.(info.id, { policy: info.policy, provider: info.provider })
           : rejoin && session.hadOrchestrationTurn && info.provider === 'grok'
             ? ORCHESTRATION_ENDED_INSTRUCTIONS
@@ -1038,9 +1060,11 @@ export class AgentSessionManager {
         orchestration, policy: info.policy, provider: info.provider,
         ...(developerInstructions ? { developerInstructions } : {}),
         ...(swarmId ? { swarmId } : {}),
+        ...(lobby ? { swarmLobby: true } : {}),
         ...(rejoin && info.providerSessionId ? { resumeSessionId: info.providerSessionId } : {}),
       });
       session.launchedPolicy = info.policy;
+      session.launchedSwarmMcp = Boolean(swarmId) || lobby;
       info.provider = session.driver.provider;
       info.providerSessionId = await session.driver.open({
         cwd: info.cwd, model: info.model, policy: info.policy, network: info.network,
@@ -1068,6 +1092,12 @@ export class AgentSessionManager {
     }
     this.sessionsChanged();
     this.coordinatorSettled(session);
+  }
+
+  /** Plain conversations (no v1 orchestration) get the Swarm MCP in lobby mode when enabled. */
+  private lobbyFor(info: AgentSessionInfo): boolean {
+    return !info.orchestration && info.capabilities.orchestration && Boolean(this.deps.swarmLobbyInstructions) &&
+      this.deps.swarmLobby?.(info.id) === true;
   }
 
   private coordinatorSettled(session: Session): void {

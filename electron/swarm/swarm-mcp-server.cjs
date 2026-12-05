@@ -23,12 +23,26 @@ const FINDING_SCHEMA = {
 };
 
 const TOOL_DEFS = {
-  swarm: {
-    description: 'Team and workspace management. action: status | add | kill | sync | land | plan (coordinator), status (members). add: name, cli, brief, model?, effort?, readOnly?, workspace? ("worktree"|"inherit"), inheritFrom?, channels?. sync/land/kill: name. land: message?. kill: force?. plan: summary, threads [{ title, members }], inScope?, outOfScope?, acceptanceChecks? — in /teamwork this is the blueprint the person must approve before any add.',
+  start_swarm: {
+    description: 'Start a Swarm team for this conversation (you become its coordinator). Only for work worth a team: one isolated writer + verifier, several parallel parts, or a large/unclear goal (mode "teamwork" scopes a blueprint first). Do small changes yourself instead.',
     inputSchema: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['status', 'add', 'kill', 'sync', 'land', 'plan', 'title', 'models', 'model', 'channel'] },
+        mode: { type: 'string', enum: ['swarm', 'teamwork'] },
+        objective: { type: 'string' },
+        title: { type: 'string' },
+        reason: { type: 'string', description: 'One line on why this needs a team and of what size.' },
+      },
+      required: ['mode', 'objective'],
+    },
+  },
+  swarm: {
+    description: 'Team and workspace management. action: status | add | kill | sync | land | plan | approve_plan | grant (coordinator), status (members). approve_plan / grant: only in the turn where the person just confirmed in chat. add: name, cli, brief, model?, effort?, readOnly?, workspace? ("worktree"|"inherit"), inheritFrom?, channels?. sync/land/kill: name. land: message?. kill: force?. plan: summary, threads [{ title, members }], inScope?, outOfScope?, acceptanceChecks? — in /teamwork this is the blueprint the person must approve before any add.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['status', 'add', 'kill', 'sync', 'land', 'plan', 'approve_plan', 'grant', 'title', 'models', 'model', 'channel'] },
+        request: { type: 'string', description: 'grant: the request id from a [permission] board notice.' },
         name: { type: 'string' },
         cli: { type: 'string', description: 'codex | claude | antigravity | grok' },
         brief: { type: 'string' },
@@ -109,8 +123,8 @@ const TOOL_DEFS = {
       properties: {
         summary: { type: 'string', description: 'Four-part acceptance brief: what changed, how it was verified, risks, follow-ups.' },
         skipBlindReviewReason: { type: 'string' },
+        confirmHead: { type: 'string', description: 'Relay the person\'s merge confirmation given in this turn of the main conversation: the exact head the gate is waiting on.' },
       },
-      required: ['summary'],
     },
   },
 };

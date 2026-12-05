@@ -2,6 +2,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from 'node:net';
 import { OrchestrationError } from '../orchestration/orchestration-types.js';
 import { effectiveMemberPolicy } from './swarm-autonomy.js';
+import { buildSwarmCoordinatorInstructions } from './swarm-coordinator.js';
 import { assertSwarmToolAllowed, swarmToolsForRole } from './swarm-permissions.js';
 import type { SwarmService } from './swarm-service.js';
 import type { SwarmCaller, SwarmPost } from './swarm-types.js';
@@ -32,7 +33,16 @@ export async function dispatchSwarmTool(
   service: SwarmService, caller: SwarmCaller, tool: string, args: Record<string, unknown>, signal?: AbortSignal,
 ): Promise<unknown> {
   if (tool === '_context') {
-    return { swarmId: caller.swarmId, role: caller.role, name: caller.name, tools: swarmToolsForRole(caller.role) };
+    // A main conversation sees the coordinator tools from the start, so binding a Swarm needs no
+    // restart (clients cache this list); the host still refuses them until a Swarm exists.
+    const tools = caller.sessionId ? ['start_swarm', ...swarmToolsForRole('coordinator')] : swarmToolsForRole(caller.role);
+    return { swarmId: caller.swarmId, role: caller.role, name: caller.name, tools };
+  }
+  if (tool === 'start_swarm') {
+    if (!caller.sessionId) throw new OrchestrationError('operation_rejected', '只有主对话可以启动 Swarm。', { reason: 'permission_denied' });
+    const started = await service.startFromLobby(caller, args);
+    const session = service.requireSession(started.swarmId);
+    return { ...started, instructions: buildSwarmCoordinatorInstructions(session, service.availableClis()) };
   }
   assertSwarmToolAllowed(caller, tool, args);
   switch (tool) {
@@ -57,6 +67,8 @@ export async function dispatchSwarmTool(
       if (action === 'sync') return service.landing.sync(caller.swarmId, str(args.name) ?? '');
       if (action === 'land') return service.landing.land(caller.swarmId, str(args.name) ?? '', str(args.message));
       if (action === 'plan') return { plan: service.setPlan(caller, args) };
+      if (action === 'approve_plan') return { phase: service.approvePlanFromChat(caller.swarmId).phase };
+      if (action === 'grant') return service.grantFromChat(caller.swarmId, str(args.name) ?? '', str(args.request) ?? '');
       if (S3_ACTIONS.has(action)) throw new OrchestrationError('operation_rejected', `swarm(action="${action}") 将在 Phase S3 开放。`);
       throw new OrchestrationError('invalid_argument', `未知的 swarm action：${action}`);
     }
@@ -99,6 +111,10 @@ export async function dispatchSwarmTool(
       return { verificationId: record.id, status: record.status, snapshotOid: record.snapshotOid };
     }
     case 'publish_to_main': {
+      if (str(args.confirmHead)) {
+        if (caller.role !== 'coordinator') throw new OrchestrationError('operation_rejected', '只有协调者可以转达人的合入确认。', { reason: 'permission_denied' });
+        return { landingGate: await service.landing.confirmPublishFromChat(caller, str(args.confirmHead)!) };
+      }
       const gate = await service.landing.publishToMain(caller, {
         summary: str(args.summary) ?? '',
         ...(str(args.skipBlindReviewReason) ? { skipBlindReviewReason: str(args.skipBlindReviewReason) } : {}),

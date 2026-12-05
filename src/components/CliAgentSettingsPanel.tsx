@@ -12,6 +12,7 @@ import type {
 import { AgentHooksPanel } from './AgentHooksPanel';
 import { AgentMcpPanel } from './AgentMcpPanel';
 import { AutoPublishSettingsPanel } from './AutoPublishSettingsPanel';
+import { SwarmSettingsPanel } from './SwarmSettingsPanel';
 import { CodexRuntimePanel } from './CodexRuntimePanel';
 import { PermissionPolicySettingsPanel } from './PermissionPolicySettingsPanel';
 import { VerificationSettingsPanel } from './VerificationSettingsPanel';
@@ -304,7 +305,10 @@ export function CliAgentSettingsPanel() {
         <VerificationSettingsPanel settings={orchSettings} saving={orchSaving} onSave={persistOrchestrationPatch} />
       )}
       {orchApi && (
-        <AutoPublishSettingsPanel settings={orchSettings} saving={orchSaving} onSave={persistOrchestrationPatch} />
+        <>
+          <SwarmSettingsPanel settings={orchSettings} saving={orchSaving} onSave={persistOrchestrationPatch} />
+          <AutoPublishSettingsPanel settings={orchSettings} saving={orchSaving} onSave={persistOrchestrationPatch} />
+        </>
       )}
 
       <section className="settings-card">

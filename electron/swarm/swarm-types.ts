@@ -15,7 +15,8 @@ export type SwarmMemberState = 'working' | 'waiting' | 'stopped' | 'killed';
 export type SwarmMemberRoleKind = 'member' | 'blind-reviewer';
 export type SwarmWorkspaceMode = 'worktree' | 'inherit';
 /** Who is calling a Swarm tool: the coordinator, the person, or a member by name. */
-export type SwarmCallerRole = 'coordinator' | 'user' | 'member' | 'blind-reviewer';
+/** `lobby`: a main conversation that may start a Swarm (`start_swarm`) but coordinates none yet. */
+export type SwarmCallerRole = 'coordinator' | 'user' | 'member' | 'blind-reviewer' | 'lobby';
 
 export const SWARM_MAIN_CHANNEL = 'main';
 export const SWARM_RESERVED_NAMES: ReadonlySet<string> = new Set(['coordinator', 'user', 'all', 'host', 'system']);
@@ -46,6 +47,8 @@ export interface SwarmLandingGate {
   /** Feedback nudges the reviewer already got for ending a turn without a verdict (bounded, then fail closed). */
   blindReviewNudges?: number;
   skipBlindReviewReason: string | null;
+  /** When the gate started waiting for the person; a chat confirmation must come after it. */
+  awaitingSince?: string | null;
   publishSummary: string | null;
   publishedCommit: string | null;
   publishedAt: string | null;
@@ -120,6 +123,10 @@ export interface SwarmMember {
   readOnly: boolean;
   /** A lower tier the coordinator chose for this member; the Swarm ceiling still applies. */
   policyCap?: AgentSessionPolicy;
+  /** Refused requests the coordinator may get the person to grant once (newest last, bounded). */
+  grantRequests?: SwarmGrantRequest[];
+  /** One-shot grants the person approved in the main conversation, by request key. */
+  grants?: string[];
   workspaceMode: SwarmWorkspaceMode;
   /** Where the agent runs: its own worktree, an inherited read-only path, or a blind-review snapshot. */
   cwd: string;
@@ -146,6 +153,15 @@ export interface SwarmMember {
   createdAt: string;
   updatedAt: string;
   killedAt: string | null;
+}
+
+export interface SwarmGrantRequest {
+  id: string;
+  /** Tool plus normalized command or paths; an identical retry consumes a grant. */
+  key: string;
+  summary: string;
+  reason: string;
+  at: string;
 }
 
 export interface SwarmPost {
@@ -178,4 +194,6 @@ export interface SwarmCaller {
   /** `coordinator`, `user`, or the member name. */
   name: string;
   memberId: string | null;
+  /** The person's main conversation behind a coordinator or lobby token. */
+  sessionId?: string;
 }

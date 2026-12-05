@@ -43,6 +43,10 @@ export interface OrchestrationSettings {
    * confirmation once every machine gate passed. Never pushes. Edited only in the settings UI.
    */
   autoPublish?: boolean;
+  /** Swarm: plain main conversations decide on their own when to start a team (default on; stored only when off). */
+  swarmAutoTeam?: false;
+  /** Swarm: end members and remove their worktrees after publishing (default on; stored only when off). */
+  swarmAutoCleanup?: false;
   confirmBeforeDispatch: OrchestrationConfirmMode;
   defaultWorktree: boolean;
   peerMessagingMode: OrchestrationPeerMessagingMode;
@@ -132,6 +136,8 @@ export function normalizeOrchestrationSettings(
   return {
     ...reviewPolicyFields(normalizeReviewPolicySetting(raw.reviewPolicy, raw.reviewPolicyPinned)),
     ...(raw.autoPublish === true ? { autoPublish: true } : {}),
+    ...(raw.swarmAutoTeam === false ? { swarmAutoTeam: false as const } : {}),
+    ...(raw.swarmAutoCleanup === false ? { swarmAutoCleanup: false as const } : {}),
     confirmBeforeDispatch,
     defaultWorktree,
     peerMessagingMode,

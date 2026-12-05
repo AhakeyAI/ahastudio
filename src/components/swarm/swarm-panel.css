@@ -360,3 +360,4 @@
   --sw-muted: var(--workspace-muted, var(--aha-text-secondary, #5b6470));
   --sw-chip: color-mix(in srgb, var(--workspace-ink, #14171a) 8%, transparent);
 }
+.swarm-gate-chat-hint { font-size: 11px; }
