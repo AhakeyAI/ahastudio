@@ -12,6 +12,7 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
@@ -800,5 +801,210 @@ test('crash gate: a computer-deleted agent can never be woken, inspected or revi
   assertCode(() => store.updateAgent(ws.id, idle.id, { status: 'running' }), 'agent_deleted');
   // The handle of a deleted agent may be reused by a new one.
   assert.equal(store.insertAgent(ws.id, { role: 'task-agent', title: 'Idle 2', handle: 'idle', cliId: 'codex', cwd: ws.orchestratorCwd }).handle, 'idle');
+  store.close();
+});
+
+// 7. Review fixes (P1 x3, P2 x3) -------------------------------------------------------------------
+
+test('review P1-1: archiveAgent refuses running / pending / waiting agents unless forced; forcing a running turn marks it unknown', (t) => {
+  const root = tmpRoot(t);
+  const { store } = openStore(root);
+  const ws = makeWorkstream(store, root);
+  const mk = (handle) => store.insertAgent(ws.id, { role: 'task-agent', title: handle, handle, cliId: 'claude', cwd: root });
+  const running = mk('running');
+  const pending = mk('pending');
+  const waiting = mk('waiting');
+  store.updateAgent(ws.id, running.id, { status: 'running' });
+  store.updateAgent(ws.id, pending.id, { status: 'pending', pendingMessageCount: 1 });
+  store.updateAgent(ws.id, waiting.id, { waitingOn: 'ask-user' });
+
+  for (const agent of [running, pending, waiting]) {
+    for (const keepWorkspace of [true, false]) {
+      assertCode(() => store.archiveAgent(ws.id, agent.id, { keepWorkspace }), 'invalid_argument');
+      assertCode(() => store.archiveAgent(ws.id, agent.id, { keepWorkspace, force: false }), 'invalid_argument');
+    }
+    assert.equal(store.getAgent(ws.id, agent.id).archived, undefined, 'a refused archive changes nothing');
+  }
+
+  const forcedRunning = store.archiveAgent(ws.id, running.id, { keepWorkspace: true, force: true });
+  assert.equal(forcedRunning.archived, 'computer-kept');
+  assert.equal(forcedRunning.status, 'idle');
+  assert.equal(forcedRunning.lastOutcomeUnknown, true, 'an interrupted turn has an unknown outcome');
+  assert.equal(store.restoreArchivedAgent(ws.id, running.id).code, 'outcome_unknown_requires_ack');
+
+  const forcedPending = store.archiveAgent(ws.id, pending.id, { keepWorkspace: true, force: true });
+  assert.equal(forcedPending.lastOutcomeUnknown, false, 'a queued, never-started turn is not unknown');
+  assert.equal(forcedPending.pendingMessageCount, 0);
+  const forcedWaiting = store.archiveAgent(ws.id, waiting.id, { keepWorkspace: false, force: true });
+  assert.equal(forcedWaiting.waitingOn, null);
+  assert.equal(forcedWaiting.archived, 'computer-deleted');
+  store.close();
+});
+
+test('review P1-2a: writes to an existing doc re-walk its stored path, so a swapped-in link (any casing) is refused; a vanished file edits as not_found', async (t) => {
+  const root = tmpRoot(t);
+  const { store } = openStore(root);
+  const ws = makeWorkstream(store, root);
+  const space = openSpace(root, store);
+  const spaceRoot = join(root, 'workstreams', ws.id, 'space');
+  assert.equal((await space.writeDoc({ workstreamId: ws.id, path: 'notes/a.md', content: Buffer.from('safe'), mime: 'text/markdown', actor: 'u' })).ok, true);
+
+  // Out of band, `notes/` is replaced by a link to a directory outside the space.
+  const outside = join(root, 'outside');
+  mkdirSync(outside);
+  writeFileSync(join(outside, 'a.md'), 'outside bytes');
+  rmSync(join(spaceRoot, 'notes'), { recursive: true, force: true });
+  symlinkSync(outside, join(spaceRoot, 'notes'), process.platform === 'win32' ? 'junction' : 'dir');
+
+  for (const path of ['notes/a.md', 'NOTES/a.md', 'Notes/A.md']) {
+    const write = await space.writeDoc({ workstreamId: ws.id, path, content: Buffer.from('pwn'), mime: 'text/markdown', actor: 'u', expectedVersion: 1 });
+    assert.equal(write.code, 'invalid_path', `writeDoc via ${path}`);
+    const edit = await space.editTextDoc({ workstreamId: ws.id, path, oldText: 'outside', newText: 'pwn', actor: 'u', baseVersion: 1 });
+    assert.equal(edit.code, 'invalid_path', `editTextDoc via ${path}`);
+  }
+  assert.equal(readFileSync(join(outside, 'a.md'), 'utf8'), 'outside bytes', 'nothing written through the link');
+  assert.deepEqual(readdirSync(outside), ['a.md']);
+  assert.equal(space.resolveReadableLocalPath(ws.id, 'notes/a.md'), null);
+  assert.equal(await space.getDoc(ws.id, 'notes/a.md'), null);
+
+  // The file under an existing manifest entry vanished: edit reports not_found instead of throwing.
+  await space.writeDoc({ workstreamId: ws.id, path: 'gone.md', content: Buffer.from('soon gone'), mime: 'text/markdown', actor: 'u' });
+  rmSync(join(spaceRoot, 'gone.md'));
+  const missing = await space.editTextDoc({ workstreamId: ws.id, path: 'gone.md', oldText: 'soon', newText: 'x', actor: 'u', baseVersion: 1 });
+  assert.equal(missing.ok, false);
+  assert.equal(missing.code, 'not_found');
+  space.close();
+  store.close();
+});
+
+test('review P1-2b: reconcile drops a manifest entry only on ENOENT; EBUSY / EACCES / EPERM keep it', async (t) => {
+  const root = tmpRoot(t);
+  const { store } = openStore(root);
+  const ws = makeWorkstream(store, root);
+  let space = openSpace(root, store);
+  const spaceRoot = join(root, 'workstreams', ws.id, 'space');
+  for (const name of ['busy.md', 'denied.md', 'perm.md', 'missing.md', 'ok.md']) {
+    await space.writeDoc({ workstreamId: ws.id, path: name, content: Buffer.from(name), mime: 'text/markdown', actor: 'u' });
+  }
+  space.close();
+  rmSync(join(spaceRoot, 'missing.md'));
+
+  const failing = { 'busy.md': 'EBUSY', 'denied.md': 'EACCES', 'perm.md': 'EPERM' };
+  space = new LocalSharedSpaceProvider({
+    workstreamsRoot: () => join(root, 'workstreams'),
+    readFile: (file) => {
+      const code = Object.entries(failing).find(([name]) => file.endsWith(name))?.[1];
+      if (code) throw Object.assign(new Error(`${code}: simulated`), { code });
+      return readFileSync(file);
+    },
+  });
+  assert.deepEqual((await space.listDocs(ws.id)).map((d) => d.path), ['busy.md', 'denied.md', 'ok.md', 'perm.md']);
+  space.close();
+  const manifest = JSON.parse(readFileSync(join(spaceRoot, '.space-manifest.json'), 'utf8'));
+  assert.deepEqual(manifest.docs.map((d) => d.path).sort(), ['busy.md', 'denied.md', 'ok.md', 'perm.md']);
+  assert.ok(manifest.docs.every((d) => d.version === 1), 'unreadable files are not re-versioned either');
+
+  space = openSpace(root, store);
+  assert.equal((await space.getDoc(ws.id, 'busy.md')).content.toString('utf8'), 'busy.md', 'once the lock clears the doc is intact');
+  space.close();
+  store.close();
+});
+
+test('review P1-3: the Orchestrator cannot inspect or ackToken-clear its own unknown outcome; only a person can', (t) => {
+  const { store, ws } = crashFixture(t);
+  const orch = ws.orchestratorAgentId;
+  const snap = { worktreeHead: null, dirtyHash: null, timelineSeq: 0 };
+  assertCode(() => store.recordOutcomeInspection(ws.id, orch, snap), 'invalid_argument');
+  const viaToken = store.acknowledgeUnknownOutcome(ws.id, orch, { via: 'ack-token', ackToken: 'anything', current: snap });
+  assert.equal(viaToken.ok, false);
+  assert.equal(viaToken.code, 'person_ack_required');
+  assert.equal(store.getAgent(ws.id, orch).lastOutcomeUnknown, true);
+  assert.equal(store.isWakeSuspended(ws.id), true);
+  const gate = store.checkAgentWake(ws.id, orch, 'system');
+  assert.equal(gate.allowed, false);
+  assert.match(gate.message, /由人/);
+
+  assert.equal(store.acknowledgeUnknownOutcome(ws.id, orch, { via: 'person' }).ok, true);
+  assert.equal(store.isWakeSuspended(ws.id), false);
+  store.close();
+});
+
+test('review P2-4: a clean cold start writes nothing; a crash recovery is durable before its board events', (t) => {
+  const root = tmpRoot(t);
+  let { store } = openStore(root);
+  const ws = makeWorkstream(store, root);
+  const agent = store.insertAgent(ws.id, { role: 'task-agent', title: 'Parser', handle: 'parser', cliId: 'claude', cwd: root });
+  store.close();
+  const file = join(root, 'workstreams', ws.id, WORKSTREAM_STATE_FILENAME);
+  const board = join(root, 'workstreams', ws.id, WORKSTREAM_BOARD_FILENAME);
+  const cleanBytes = readFileSync(file, 'utf8');
+  const cleanMtime = statSync(file).mtimeMs;
+
+  ({ store } = openStore(root));
+  assert.equal(readFileSync(file, 'utf8'), cleanBytes);
+  assert.equal(statSync(file).mtimeMs, cleanMtime, 'clean load does not touch workstream.json');
+  assert.equal(existsSync(board), false, 'clean load logs no board event');
+
+  store.updateAgent(ws.id, agent.id, { status: 'running' });
+  store.close();
+  ({ store } = openStore(root));
+  // Before any close(): the recovered snapshot is already on disk next to its board event.
+  const onDisk = JSON.parse(readFileSync(file, 'utf8'));
+  const persisted = onDisk.agents.find((a) => a.id === agent.id);
+  assert.equal(persisted.status, 'idle');
+  assert.equal(persisted.lastOutcomeUnknown, true);
+  const events = readFileSync(board, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  assert.deepEqual(events.map((e) => e.kind), ['agent-outcome']);
+  store.close();
+});
+
+test('review P2-5: read-only space calls and refused writes never create the space/ folder', async (t) => {
+  const root = tmpRoot(t);
+  let { store } = openStore(root);
+  const ws = makeWorkstream(store, root);
+  const spaceRoot = join(root, 'workstreams', ws.id, 'space');
+  let space = openSpace(root, store);
+  assert.deepEqual(await space.listDocs(ws.id), []);
+  assert.equal(await space.getDoc(ws.id, 'a.md'), null);
+  assert.deepEqual(await space.listComments(ws.id), []);
+  assert.equal(space.resolveReadableLocalPath(ws.id, 'a.md'), null);
+  assert.equal((await space.writeDoc({ workstreamId: ws.id, path: '../x.md', content: Buffer.from('x'), mime: 'text/plain', actor: 'u' })).code, 'invalid_path');
+  assert.equal((await space.writeDoc({ workstreamId: ws.id, path: 'x.exe', content: Buffer.from('x'), mime: 'application/x-msdownload', actor: 'u' })).code, 'unsupported_mime');
+  assert.equal((await space.editTextDoc({ workstreamId: ws.id, path: 'x.md', oldText: 'a', newText: 'b', actor: 'u' })).code, 'not_found');
+  assert.equal(existsSync(spaceRoot), false);
+  space.close();
+
+  // A read-only Workstream refuses the write before any folder is created.
+  store.close();
+  const file = join(root, 'workstreams', ws.id, WORKSTREAM_STATE_FILENAME);
+  const original = readFileSync(file, 'utf8');
+  writeFileSync(file, JSON.stringify({ ...JSON.parse(original), version: 99 }));
+  ({ store } = openStore(root));
+  space = openSpace(root, store);
+  assert.equal((await space.writeDoc({ workstreamId: ws.id, path: 'a.md', content: Buffer.from('a'), mime: 'text/markdown', actor: 'u' })).code, 'read_only');
+  assert.equal(existsSync(spaceRoot), false);
+  space.close();
+  store.close();
+
+  // The first accepted write creates it.
+  writeFileSync(file, original);
+  ({ store } = openStore(root));
+  space = openSpace(root, store);
+  assert.equal((await space.writeDoc({ workstreamId: ws.id, path: 'a.md', content: Buffer.from('a'), mime: 'text/markdown', actor: 'u' })).ok, true);
+  assert.ok(existsSync(join(spaceRoot, 'a.md')));
+  space.close();
+  store.close();
+});
+
+test('review P2-6: createWorkstream({ isDefault: true }) is refused once a default Workstream exists', (t) => {
+  const root = tmpRoot(t);
+  let { store } = openStore(root);
+  const first = store.createWorkstream({ title: '未分类', orchestratorCwd: root, isDefault: true });
+  assertCode(() => store.createWorkstream({ title: 'second default', orchestratorCwd: root, isDefault: true }), 'duplicate');
+  assert.equal(store.ensureUncategorizedWorkstream({ orchestratorCwd: root }).id, first.id);
+  ({ store } = reopen(store, root));
+  assertCode(() => store.createWorkstream({ title: 'after reload', orchestratorCwd: root, isDefault: true }), 'duplicate');
+  assert.equal(store.createWorkstream({ title: 'normal', orchestratorCwd: root }).isDefault, false);
+  assert.equal(store.listWorkstreams().filter((w) => w.isDefault).length, 1);
   store.close();
 });

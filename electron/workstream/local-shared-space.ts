@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { lstatSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative } from 'node:path';
 import { durableWriteTempPath, writeFileDurableSync } from '../persistence/durable-file-write.js';
 import { VersionedSnapshotRepository } from '../persistence/versioned-snapshot-repository.js';
@@ -69,6 +69,8 @@ export interface LocalSharedSpaceOptions {
   /** Optional host gate, e.g. `WorkstreamStore.assertWritable`; a throw maps to `read_only`. */
   assertWritable?: (workstreamId: string) => void;
   now?: () => number;
+  /** File reader seam for fault injection (EBUSY / EACCES); defaults to `readFileSync`. */
+  readFile?: (file: string) => Buffer;
 }
 
 /**
@@ -81,9 +83,11 @@ export class LocalSharedSpaceProvider implements SharedSpaceProvider {
   readonly kind = 'local' as const;
   private readonly spaces = new Map<string, SpaceEntry>();
   private readonly now: () => number;
+  private readonly readFile: (file: string) => Buffer;
 
   constructor(private readonly options: LocalSharedSpaceOptions) {
     this.now = options.now ?? (() => Date.now());
+    this.readFile = options.readFile ?? ((file) => readFileSync(file));
   }
 
   private nowIso(): string {
@@ -100,8 +104,8 @@ export class LocalSharedSpaceProvider implements SharedSpaceProvider {
   private open(workstreamId: string): SpaceEntry {
     const existing = this.spaces.get(workstreamId);
     if (existing) return existing;
+    // Reads never create `space/`; the folder appears with the first accepted write.
     const root = this.spaceRoot(workstreamId);
-    mkdirSync(root, { recursive: true });
     const entry: SpaceEntry = {
       root,
       docs: new Map(),
@@ -143,14 +147,23 @@ export class LocalSharedSpaceProvider implements SharedSpaceProvider {
     let changed = false;
     for (const [key, doc] of [...entry.docs]) {
       const file = this.safeFile(entry, doc.path);
+      if (!file) {
+        console.warn(`[workstream-space ${workstreamId}] ${doc.path} now resolves through a link or outside the space; kept in manifest, not read`);
+        continue;
+      }
       let content: Buffer;
       try {
-        if (!file) throw new Error('unsafe path');
-        content = readFileSync(file);
-      } catch {
-        console.warn(`[workstream-space ${workstreamId}] ${doc.path} is missing on disk; dropped from manifest`);
-        entry.docs.delete(key);
-        changed = true;
+        content = this.readFile(file);
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === 'ENOENT') {
+          console.warn(`[workstream-space ${workstreamId}] ${doc.path} is missing on disk; dropped from manifest`);
+          entry.docs.delete(key);
+          changed = true;
+        } else {
+          // EBUSY / EACCES / EPERM (antivirus, sync clients, locks): never drop an index entry for a file that may exist.
+          console.warn(`[workstream-space ${workstreamId}] could not read ${doc.path} (${code ?? 'error'}); kept in manifest`);
+        }
         continue;
       }
       const digest = sha256(content);
@@ -180,7 +193,11 @@ export class LocalSharedSpaceProvider implements SharedSpaceProvider {
    */
   private safeFile(entry: SpaceEntry, logicalPath: string): string | null {
     const check = checkSharedSpacePath(logicalPath);
-    if (!check.ok) return null;
+    return check.ok ? this.safeSegments(entry, check.segments) : null;
+  }
+
+  /** Link/escape walk shared by user paths and host-owned paths such as `.conflicts/`. */
+  private safeSegments(entry: SpaceEntry, segments: string[]): string | null {
     let rootReal: string;
     try {
       rootReal = realpathSync.native(entry.root);
@@ -189,7 +206,7 @@ export class LocalSharedSpaceProvider implements SharedSpaceProvider {
     }
     let current = entry.root;
     let deepestExisting = entry.root;
-    for (const segment of check.segments) {
+    for (const segment of segments) {
       current = join(current, segment);
       let stat;
       try {
@@ -206,7 +223,7 @@ export class LocalSharedSpaceProvider implements SharedSpaceProvider {
     } catch {
       return null;
     }
-    return join(entry.root, ...check.segments);
+    return join(entry.root, ...segments);
   }
 
   private writableFailure(workstreamId: string, entry: SpaceEntry): Failure | null {
@@ -221,9 +238,11 @@ export class LocalSharedSpaceProvider implements SharedSpaceProvider {
     return null;
   }
 
+  /** Call only after `writableFailure` passed: it creates `space/` on the first write. */
   private resolveForWrite(entry: SpaceEntry, path: string): { file: string } | Failure {
     const check = checkSharedSpacePath(path);
     if (!check.ok) return { ok: false, code: 'invalid_path', message: check.message };
+    mkdirSync(entry.root, { recursive: true });
     const file = this.safeFile(entry, path);
     if (!file) return { ok: false, code: 'invalid_path', message: `路径越出共享空间或经过符号链接：${path}` };
     try {
@@ -244,7 +263,8 @@ export class LocalSharedSpaceProvider implements SharedSpaceProvider {
     const ext = dot > 0 ? name.slice(dot) : '';
     const dir = slash >= 0 ? `${path.slice(0, slash)}/` : '';
     const rel = `${SHARED_SPACE_CONFLICTS_DIRNAME}/${dir}${stem}.conflict-${stamp}-${randomUUID().slice(0, 8)}${suffix}${ext}`;
-    const file = join(entry.root, ...rel.split('/'));
+    const file = this.safeSegments(entry, rel.split('/'));
+    if (!file) throw new WorkstreamError('invalid_argument', `冲突副本区经过符号链接或越出共享空间：${rel}`);
     mkdirSync(dirname(file), { recursive: true });
     writeFileDurableSync(durableWriteTempPath(file), file, content);
     return rel;
@@ -299,7 +319,7 @@ export class LocalSharedSpaceProvider implements SharedSpaceProvider {
     if (!doc || !file) return null;
     let content: Buffer;
     try {
-      content = readFileSync(file);
+      content = this.readFile(file);
     } catch {
       return null;
     }
@@ -320,8 +340,8 @@ export class LocalSharedSpaceProvider implements SharedSpaceProvider {
     expectedVersion?: number;
   }): Promise<SharedDocWriteResult> {
     const entry = this.open(input.workstreamId);
-    const resolved = this.resolveForWrite(entry, input.path);
-    if ('ok' in resolved) return resolved;
+    const check = checkSharedSpacePath(input.path);
+    if (!check.ok) return { ok: false, code: 'invalid_path', message: check.message };
     if (!SHARED_DOC_MIMES.has(input.mime)) {
       return { ok: false, code: 'unsupported_mime', message: `不支持的文件类型：${String(input.mime)}` };
     }
@@ -333,6 +353,10 @@ export class LocalSharedSpaceProvider implements SharedSpaceProvider {
     if (readOnly) return readOnly;
 
     const existing = entry.docs.get(docKey(input.path));
+    // Re-resolve the stored name: on case-sensitive filesystems `existing.path` may be a different
+    // directory than `input.path`, so its own link/escape walk is what guards the real target.
+    const resolved = this.resolveForWrite(entry, existing?.path ?? input.path);
+    if ('ok' in resolved) return resolved;
     const currentVersion = existing?.version ?? 0;
     const expected = input.expectedVersion;
     const conflict = existing ? expected !== existing.version : expected !== undefined && expected !== 0;
@@ -349,8 +373,7 @@ export class LocalSharedSpaceProvider implements SharedSpaceProvider {
       };
     }
     // An existing doc keeps its original path casing so one file never has two names.
-    const doc = this.publish(input.workstreamId, entry, existing ? join(entry.root, ...existing.path.split('/')) : resolved.file,
-      existing?.path ?? input.path, content, input.mime, input.actor, existing);
+    const doc = this.publish(input.workstreamId, entry, resolved.file, existing?.path ?? input.path, content, input.mime, input.actor, existing);
     return { ok: true, doc };
   }
 
@@ -363,8 +386,8 @@ export class LocalSharedSpaceProvider implements SharedSpaceProvider {
     baseVersion?: number;
   }): Promise<SharedDocWriteResult> {
     const entry = this.open(input.workstreamId);
-    const resolved = this.resolveForWrite(entry, input.path);
-    if ('ok' in resolved) return resolved;
+    const check = checkSharedSpacePath(input.path);
+    if (!check.ok) return { ok: false, code: 'invalid_path', message: check.message };
     const existing = entry.docs.get(docKey(input.path));
     if (!existing) return { ok: false, code: 'not_found', message: `文档不存在：${input.path}` };
     if (!SHARED_DOC_TEXT_MIMES.has(existing.mime)) {
@@ -375,8 +398,18 @@ export class LocalSharedSpaceProvider implements SharedSpaceProvider {
     }
     const readOnly = this.writableFailure(input.workstreamId, entry);
     if (readOnly) return readOnly;
-    const file = join(entry.root, ...existing.path.split('/'));
-    const current = readFileSync(file, 'utf8');
+    const resolved = this.resolveForWrite(entry, existing.path);
+    if ('ok' in resolved) return resolved;
+    const file = resolved.file;
+    let current: string;
+    try {
+      current = this.readFile(file).toString('utf8');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        return { ok: false, code: 'not_found', message: `${existing.path} 已不在磁盘上。` };
+      }
+      throw error;
+    }
     const base = input.baseVersion;
     const stale = base !== undefined && base !== existing.version;
     const matches = countOccurrences(current, input.oldText);
@@ -477,7 +510,8 @@ export class LocalSharedSpaceProvider implements SharedSpaceProvider {
 
   close(): void {
     for (const entry of this.spaces.values()) {
-      if (!entry.repo.isReadOnly()) entry.repo.close();
+      // A space that was only read has no folder yet; closing must not create one with an empty manifest.
+      if (!entry.repo.isReadOnly() && existsSync(entry.root)) entry.repo.close();
     }
     this.spaces.clear();
   }

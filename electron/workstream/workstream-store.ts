@@ -229,14 +229,14 @@ export type AgentWakeGate =
 export type OutcomeAcknowledgement =
   /** Person clicked 「确认并继续」 after reviewing the diff and timeline (privileged path). */
   | { via: 'person'; actor?: string }
-  /** Orchestrator two-step check: the token from `recordOutcomeInspection` plus a fresh host measurement. */
+  /** Orchestrator two-step check on another agent: the token from `recordOutcomeInspection` plus a fresh host measurement. Never valid for the Orchestrator itself. */
   | { via: 'ack-token'; ackToken: string; current: WorkstreamOutcomeSnapshot; actor?: string };
 
 export type OutcomeAckResult =
   | { ok: true; agent: WorkstreamAgent }
   | {
       ok: false;
-      code: 'not_unknown' | 'not_inspected' | 'ack_token_mismatch' | 'outcome_changed' | 'agent_deleted';
+      code: 'not_unknown' | 'not_inspected' | 'ack_token_mismatch' | 'outcome_changed' | 'agent_deleted' | 'person_ack_required';
       message: string;
     };
 
@@ -431,10 +431,12 @@ export class WorkstreamStore {
     const state = entry.state!;
     const at = this.nowIso();
     const crashed: WorkstreamAgent[] = [];
+    let anyChanged = false;
     entry.repo.runMutation(() => {
       // Seq numbers already on disk in the append-only log win over a lagging snapshot.
       if (state.workstream.nextBoardSeq <= entry.board.lastSeq) {
         state.workstream.nextBoardSeq = entry.board.lastSeq + 1;
+        anyChanged = true;
       }
       for (const agent of state.agents.values()) {
         let changed = false;
@@ -462,10 +464,16 @@ export class WorkstreamStore {
           agent.outcomeInspection = null;
           changed = true;
         }
-        if (changed) agent.updatedAt = at;
+        if (changed) {
+          agent.updatedAt = at;
+          anyChanged = true;
+        }
       }
-      entry.repo.persist();
+      if (anyChanged) entry.repo.persist();
     });
+    // A clean cold start writes nothing; a recovery is durable before its board events are logged.
+    if (!anyChanged) return;
+    entry.repo.flushSync();
     for (const agent of crashed) {
       this.appendBoardEvent(entry.id, {
         kind: 'agent-outcome',
@@ -588,6 +596,9 @@ export class WorkstreamStore {
     this.assertIndexWritable();
     const title = requireText(input.title, 'title', 200);
     const goal = typeof input.goal === 'string' ? input.goal.trim() : '';
+    if (input.isDefault === true && this.findDefaultWorkstream()) {
+      throw new WorkstreamError('duplicate', `默认的「${UNCATEGORIZED_WORKSTREAM_TITLE}」已存在，不能再创建第二个。`);
+    }
     const cliId = (input.cliId ?? DEFAULT_ORCHESTRATOR_CLI).trim();
     if (!cliId) throw new WorkstreamError('invalid_argument', 'cliId 不能为空。');
     if (ORCHESTRATOR_FORBIDDEN_CLIS.has(cliId)) {
@@ -658,11 +669,14 @@ export class WorkstreamStore {
     return clone(workstream);
   }
 
+  private findDefaultWorkstream(): WorkstreamMutableState | undefined {
+    const indexed = this.index.defaultWorkstreamId ? this.entries.get(this.index.defaultWorkstreamId)?.state : undefined;
+    return indexed ?? [...this.entries.values()].find((e) => e.state?.workstream.isDefault)?.state ?? undefined;
+  }
+
   /** Returns the built-in 「未分类 Workstream」, creating it once (D1 strong binding). */
   ensureUncategorizedWorkstream(input: { orchestratorCwd: string; cliId?: string }): Workstream {
-    const existingId = this.index.defaultWorkstreamId;
-    const existing = (existingId && this.entries.get(existingId)?.state) ||
-      [...this.entries.values()].find((e) => e.state?.workstream.isDefault)?.state;
+    const existing = this.findDefaultWorkstream();
     if (existing) {
       if (this.index.defaultWorkstreamId !== existing.workstream.id && !this.indexRepo.isReadOnly()) {
         this.indexRepo.runMutation(() => {
@@ -935,12 +949,22 @@ export class WorkstreamStore {
   /**
    * Archives an agent. `keepWorkspace` maps to 'computer-kept' (revivable) vs 'computer-deleted'.
    * Never clears `lastOutcomeUnknown`: archiving and reviving cannot bypass the crash gate.
+   * A running, queued or waiting agent is refused unless `force` is set; force-archiving a running
+   * turn marks its outcome unknown, since nobody saw how it ended.
    */
-  archiveAgent(workstreamId: string, agentId: string, opts: { keepWorkspace: boolean }): WorkstreamAgent {
+  archiveAgent(workstreamId: string, agentId: string, opts: { keepWorkspace: boolean; force?: boolean }): WorkstreamAgent {
     const agent = this.requireAgent(workstreamId, agentId);
     if (agent.role === 'orchestrator') {
       throw new WorkstreamError('invalid_argument', 'Orchestrator 不能被归档。');
     }
+    const busy = agent.status === 'running' || agent.status === 'pending' || agent.waitingOn !== null;
+    if (busy && opts.force !== true) {
+      throw new WorkstreamError(
+        'invalid_argument',
+        `@${agent.handle} 仍在${agent.status === 'running' ? '执行' : agent.status === 'pending' ? '排队' : '等待审批或答复'}，请先停止或等它结束后再归档。`,
+      );
+    }
+    const interrupted = agent.status === 'running';
     const state: WorkstreamArchiveState = opts.keepWorkspace ? 'computer-kept' : 'computer-deleted';
     if (agent.archived === 'computer-deleted' && state === 'computer-kept') {
       throw new WorkstreamError('agent_deleted', `@${agent.handle} 的工作区已删除，不能改回保留。`);
@@ -948,6 +972,10 @@ export class WorkstreamStore {
     return this.runMutation(workstreamId, () => {
       agent.archived = state;
       agent.archivedAt = this.nowIso();
+      if (interrupted) {
+        agent.lastOutcomeUnknown = true;
+        agent.lastError = '执行中被强制归档，本轮结果未知；请先核对改动再决定续做。';
+      }
       agent.status = 'idle';
       agent.waitingOn = null;
       agent.pendingMessageCount = 0;
@@ -975,7 +1003,9 @@ export class WorkstreamStore {
       };
     }
     if (agent.lastOutcomeUnknown) {
-      const how = agent.outcomeInspection
+      const how = agent.role === 'orchestrator'
+        ? '需由人在主对话发新消息或在界面确认后才能恢复。'
+        : agent.outcomeInspection
         ? '请携带 InspectAgentOutcome 签发的 ackToken 续做，或由人在界面确认。'
         : '请先调用 InspectAgentOutcome 核对改动并取得 ackToken，或由人在界面确认。';
       return {
@@ -1000,6 +1030,9 @@ export class WorkstreamStore {
    */
   recordOutcomeInspection(workstreamId: string, agentId: string, snapshot: WorkstreamOutcomeSnapshot): WorkstreamOutcomeInspection {
     const agent = this.requireAgent(workstreamId, agentId);
+    if (agent.role === 'orchestrator') {
+      throw new WorkstreamError('invalid_argument', 'Orchestrator 自身的未知结果只能由人在界面确认解除，不能用 ackToken 核验。');
+    }
     if (!agent.lastOutcomeUnknown) {
       throw new WorkstreamError('invalid_argument', `@${agent.handle} 的结果是已知的，无需核对。`);
     }
@@ -1034,6 +1067,9 @@ export class WorkstreamStore {
       return { ok: false, code: 'not_unknown', message: `@${agent.handle} 没有待确认的未知结果。` };
     }
     if (ack.via === 'ack-token') {
+      if (agent.role === 'orchestrator') {
+        return { ok: false, code: 'person_ack_required', message: 'Orchestrator 自身的未知结果只能由人在界面确认解除。' };
+      }
       if (agent.archived === 'computer-deleted') {
         return { ok: false, code: 'agent_deleted', message: `@${agent.handle} 已归档且工作区已删除。` };
       }
