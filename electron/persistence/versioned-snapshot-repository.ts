@@ -44,6 +44,8 @@ export interface SnapshotPersistenceHealth {
   snapshotVersion?: number;
   /** Read-only mode only: false when the snapshot could not even be hydrated for viewing. */
   historyAvailable?: boolean;
+  /** True when the caller loaded view-only because an owning store is read-only (`load(..., { readOnly })`). */
+  parentReadOnly?: boolean;
   supportedVersion: number;
   since: string | null;
 }
@@ -150,6 +152,7 @@ export class VersionedSnapshotRepository<TPersisted extends { version: number }>
   private readOnly = false;
   private readOnlyReason: SnapshotReadOnlyReason | undefined;
   private readOnlyHistoryAvailable = false;
+  private parentReadOnly = false;
   private snapshotVersion: number | undefined;
   private loadStatus: 'ok' | 'recovered_from_backup' | 'state_unreadable' = 'ok';
   private loadDetail: string | null = null;
@@ -230,7 +233,8 @@ export class VersionedSnapshotRepository<TPersisted extends { version: number }>
       this.health.readOnlyReason === this.readOnlyReason &&
       this.health.snapshotVersion === this.snapshotVersion &&
       this.health.supportedVersion === this.schemaVersion &&
-      this.health.historyAvailable === historyAvailable;
+      this.health.historyAvailable === historyAvailable &&
+      this.health.parentReadOnly === (this.parentReadOnly || undefined);
     if (unchanged) return;
     this.health = {
       status,
@@ -238,6 +242,7 @@ export class VersionedSnapshotRepository<TPersisted extends { version: number }>
       ...(this.readOnlyReason ? { readOnlyReason: this.readOnlyReason } : {}),
       ...(this.snapshotVersion !== undefined ? { snapshotVersion: this.snapshotVersion } : {}),
       ...(historyAvailable !== undefined ? { historyAvailable } : {}),
+      ...(this.parentReadOnly ? { parentReadOnly: true } : {}),
       supportedVersion: this.schemaVersion,
       since: this.health.status === status ? this.health.since : new Date().toISOString(),
     };
@@ -273,7 +278,7 @@ export class VersionedSnapshotRepository<TPersisted extends { version: number }>
   }
 
   private enterReadOnly(
-    reason: SnapshotReadOnlyReason,
+    reason: SnapshotReadOnlyReason | undefined,
     detail: string,
     snapshotVersion?: number,
   ): void {
@@ -393,12 +398,18 @@ export class VersionedSnapshotRepository<TPersisted extends { version: number }>
   }
 
   /** Loads the primary snapshot, falling back to the backup and retained generations newest-first. */
-  load(hydrate: (parsed: Partial<TPersisted>, mode: SnapshotHydrationMode) => void): string | null {
+  load(hydrate: (parsed: Partial<TPersisted>, mode: SnapshotHydrationMode) => void, options: { readOnly?: boolean } = {}): string | null {
     const filePath = this.options.resolveFile?.();
     if (!filePath) {
       return null;
     }
 
+    if (options.readOnly) {
+      // View-only load: never quarantine, migrate in place or rotate backups. A newer snapshot
+      // below still reports `newer_snapshot` as its reason.
+      this.parentReadOnly = true;
+      this.enterReadOnly(undefined, 'Parent store is read-only; snapshot opened view-only');
+    }
     let foundSnapshot = false;
     for (const candidate of [filePath, `${filePath}.bak`, ...this.listGenerationalBackupCandidates(filePath)]) {
       let raw: string;
@@ -449,6 +460,19 @@ export class VersionedSnapshotRepository<TPersisted extends { version: number }>
         return null;
       }
 
+      if (options.readOnly) {
+        try {
+          const view = snapshotVersion === this.schemaVersion ? parsed : migrateVersionedSnapshot(
+            parsed as Record<string, unknown>, { currentVersion: this.schemaVersion, migrations: this.migrations }, this.migrationLabel,
+          ) as Partial<TPersisted>;
+          hydrate(view, 'readonly');
+          this.setReadOnlyHistoryAvailable(true);
+          return null;
+        } catch {
+          this.options.resetState();
+          continue;
+        }
+      }
       if (snapshotVersion < this.schemaVersion) {
         if (!this.copyVersionedSnapshot(filePath, snapshotVersion, raw)) {
           this.enterReadOnly(
