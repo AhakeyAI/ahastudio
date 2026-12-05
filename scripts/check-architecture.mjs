@@ -83,6 +83,9 @@ export const SWARM_ALLOWED_ORCHESTRATION_KERNELS = new Set([
   'orchestration-types',
 ]);
 
+/** Same allowlist under its platform-wide name: `electron/workstream/` shares it with `electron/swarm/`. */
+export const GOLDEN_KERNEL_ORCHESTRATION_MODULES = SWARM_ALLOWED_ORCHESTRATION_KERNELS;
+
 /**
  * Small pure helper modules in `electron/orchestration/` that Golden Kernels may internally depend
  * on, without exposing legacy v1 orchestration runtime/store/service logic.
@@ -92,6 +95,10 @@ export const GOLDEN_KERNEL_INTERNAL_HELPERS = new Set([
   'codex-thread-history',
   'worker-brief-context',
 ]);
+
+function isWorkstreamTarget(target) {
+  return target === 'electron/workstream' || target.startsWith('electron/workstream/');
+}
 
 function stripModuleExt(pathText) {
   return pathText.replace(/\.(ts|tsx|mts|cts|js|mjs|cjs)$/, '');
@@ -223,7 +230,12 @@ export function checkArchitecture({ repoRoot, trackedFiles } = {}) {
   const violations = [];
   const rel = (full) => relative(root, full).replace(/\\/g, '/');
 
-  const checkHeadlessTargetBoundary = (fullPath, imp, label, { allowInternalHelpers = false, forbidSwarm = false } = {}) => {
+  const checkHeadlessTargetBoundary = (
+    fullPath,
+    imp,
+    label,
+    { allowInternalHelpers = false, forbidSwarm = false, forbidWorkstream = false } = {},
+  ) => {
     if (/^electron(?:\/|$)/.test(imp.specifier) || imp.specifier === 'node:sqlite') {
       violations.push(`${rel(fullPath)}:${imp.line}: ${label} must not import ${imp.specifier}`);
       return;
@@ -234,7 +246,9 @@ export function checkArchitecture({ repoRoot, trackedFiles } = {}) {
     }
     const target = resolveRepoRelativeTarget(root, fullPath, imp.specifier);
     if (!target) return;
-    if (forbidSwarm && (target === 'electron/swarm' || target.startsWith('electron/swarm/'))) {
+    if (forbidWorkstream && isWorkstreamTarget(target)) {
+      violations.push(`${rel(fullPath)}:${imp.line}: ${label} must not import Workstream module "${imp.specifier}" (one-way DAG).`);
+    } else if (forbidSwarm && (target === 'electron/swarm' || target.startsWith('electron/swarm/'))) {
       violations.push(`${rel(fullPath)}:${imp.line}: ${label} must not import Swarm module "${imp.specifier}".`);
     } else if (target === 'electron/main' || target === 'electron/ipc' || target.startsWith('electron/ipc/')) {
       violations.push(`${rel(fullPath)}:${imp.line}: ${label} must not import main/IPC module "${imp.specifier}".`);
@@ -270,6 +284,7 @@ export function checkArchitecture({ repoRoot, trackedFiles } = {}) {
           checkHeadlessTargetBoundary(fullPath, imp, `Golden kernel module "${orchRelStem}"`, {
             allowInternalHelpers: true,
             forbidSwarm: true,
+            forbidWorkstream: true,
           });
           continue;
         }
@@ -280,6 +295,11 @@ export function checkArchitecture({ repoRoot, trackedFiles } = {}) {
         if (target && (target === 'electron/swarm' || target.startsWith('electron/swarm/'))) {
           violations.push(
             `${rel(fullPath)}:${imp.line}: Legacy orchestration module "${name}" must not import Swarm module "${imp.specifier}".`,
+          );
+        }
+        if (target && isWorkstreamTarget(target)) {
+          violations.push(
+            `${rel(fullPath)}:${imp.line}: Legacy orchestration module "${name}" must not import Workstream module "${imp.specifier}".`,
           );
         }
       }
@@ -312,6 +332,7 @@ export function checkArchitecture({ repoRoot, trackedFiles } = {}) {
         checkHeadlessTargetBoundary(fullPath, imp, label, {
           allowInternalHelpers: true,
           forbidSwarm: true,
+          forbidWorkstream: true,
         });
       }
     }
@@ -326,6 +347,23 @@ export function checkArchitecture({ repoRoot, trackedFiles } = {}) {
         checkHeadlessTargetBoundary(fullPath, imp, 'swarm', {
           allowInternalHelpers: false,
           forbidSwarm: false,
+          forbidWorkstream: true,
+        });
+      }
+    }
+  }
+
+  // 1d. Workstreams platform (`electron/workstream/`): headless purity + the same Golden Kernel
+  // allowlist; it may import `electron/swarm/*` one way (nested Swarm bridge, swarm-autonomy).
+  const workstreamDir = join(root, 'electron', 'workstream');
+  if (existsSync(workstreamDir)) {
+    for (const fullPath of walkSourceFiles(workstreamDir)) {
+      const text = readFileSync(fullPath, 'utf8');
+      for (const imp of collectImports(fullPath, text)) {
+        checkHeadlessTargetBoundary(fullPath, imp, 'workstream', {
+          allowInternalHelpers: false,
+          forbidSwarm: false,
+          forbidWorkstream: false,
         });
       }
     }
