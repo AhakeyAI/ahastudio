@@ -31,7 +31,22 @@ function broadcastVoiceInputChanged(): void {
   }
 }
 
+const orchestrationSettingsListeners = new Set<() => void>();
+
+/** Main-process observers of orchestration settings changes (e.g. Workstream autonomy follows swarmAutoTeam). */
+export function onOrchestrationSettingsChanged(listener: () => void): () => void {
+  orchestrationSettingsListeners.add(listener);
+  return () => orchestrationSettingsListeners.delete(listener);
+}
+
 function broadcastOrchestrationSettingsChanged(): void {
+  for (const listener of [...orchestrationSettingsListeners]) {
+    try {
+      listener();
+    } catch (error) {
+      console.warn('[settings] orchestration listener failed:', error);
+    }
+  }
   for (const wc of webContents.getAllWebContents()) {
     wc.send('settings:orchestration-changed');
   }
@@ -43,6 +58,7 @@ export interface OrchestrationSettingsPatch {
   autoPublish?: boolean;
   swarmAutoTeam?: boolean;
   swarmAutoCleanup?: boolean;
+  workstreamsEnabled?: boolean;
   confirmBeforeDispatch?: OrchestrationConfirmMode;
   defaultWorktree?: boolean;
   peerMessagingMode?: OrchestrationPeerMessagingMode;
@@ -59,6 +75,7 @@ const ORCHESTRATION_SETTING_KEYS = new Set([
   'autoPublish',
   'swarmAutoTeam',
   'swarmAutoCleanup',
+  'workstreamsEnabled',
   'confirmBeforeDispatch',
   'defaultWorktree',
   'peerMessagingMode',
@@ -104,7 +121,7 @@ export function buildOrchestrationSettingsUpdate(
     if (patchObj.autoPublish) next.autoPublish = true;
     else delete next.autoPublish;
   }
-  for (const key of ['swarmAutoTeam', 'swarmAutoCleanup'] as const) {
+  for (const key of ['swarmAutoTeam', 'swarmAutoCleanup', 'workstreamsEnabled'] as const) {
     if (!Object.prototype.hasOwnProperty.call(patchObj, key)) continue;
     if (typeof patchObj[key] !== 'boolean') return { ok: false, error: `${key} must be a boolean` };
     if (patchObj[key]) delete next[key];

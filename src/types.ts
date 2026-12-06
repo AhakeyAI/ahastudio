@@ -162,6 +162,8 @@ export interface AgentSessionInfo {
   orchestration: boolean;
   /** Coordinates this Swarm 2.0 session through the Swarm MCP server. */
   swarmId?: string | null;
+  /** The resident Orchestrator conversation of this Workstream (W2a). */
+  workstreamId?: string | null;
   providerSessionId: string | null;
   status: 'starting' | 'idle' | 'running' | 'suspended' | 'closed' | 'failed';
   error: string | null;
@@ -467,6 +469,8 @@ export interface VibeMeetApi {
   orchestration?: OrchestrationApi;
   agentSessions?: AgentSessionsApi;
   swarm?: SwarmApi;
+  /** Workstreams platform (W2a); absent when disabled or in older preloads. */
+  workstream?: WorkstreamApi;
 
   browser?: BrowserApi;
 }
@@ -1220,6 +1224,8 @@ export interface OrchestrationSettings {
   swarmAutoTeam?: false;
   /** Swarm: end members and clean worktrees after publishing (default on; `false` when off). */
   swarmAutoCleanup?: false;
+  /** Workstreams platform (default on; `false` falls back to plain S2 conversations after a restart). */
+  workstreamsEnabled?: false;
   confirmBeforeDispatch: OrchestrationConfirmMode;
   defaultWorktree: boolean;
   peerMessagingMode?: OrchestrationPeerMessagingMode;
@@ -1256,6 +1262,7 @@ export interface OrchestrationSettingsPatch {
   autoPublish?: boolean;
   swarmAutoTeam?: boolean;
   swarmAutoCleanup?: boolean;
+  workstreamsEnabled?: boolean;
   confirmBeforeDispatch?: OrchestrationConfirmMode;
   defaultWorktree?: boolean;
   peerMessagingMode?: OrchestrationPeerMessagingMode;
@@ -2560,6 +2567,268 @@ export interface SwarmApi {
   memberTimeline: (opts: { swarmId: string; memberId: string }) => SwarmResult<{ timeline: WorkerTimelineSnapshot | null }>;
   onChanged: (cb: (event: { swarmId: string; reason: string }) => void) => () => void;
   onMemberTimelinePatch: (cb: (patch: WorkerTimelinePatch) => void) => () => void;
+}
+
+// Workstreams (W2a) — mirrors electron/workstream/workstream-types.ts and workstream-view.ts.
+export type WorkstreamTaskStatus = 'todo' | 'in_progress' | 'in_review' | 'done' | 'canceled';
+export type WorkstreamAgentRole = 'orchestrator' | 'task-agent' | 'swarm-member' | 'blind-reviewer' | 'listener';
+export type WorkstreamTaskFieldValue = string | number | boolean | null;
+
+export interface WorkstreamRepoBinding {
+  repoId: string;
+  label: string;
+  rootPath: string;
+  defaultBranch: string;
+  hostId: string;
+  addedAt: string;
+}
+
+export interface WorkstreamAutonomyConfig {
+  isolateWritableTasks: boolean;
+  defaultBlindReview: boolean;
+  memberCeiling: { policy: AgentSessionPolicy; network: boolean };
+  autoTeamForComplexTasks: boolean;
+  autoCleanupAfterPublish: boolean;
+  enabledReadConnectors: string[];
+  idleDormancyMs: number;
+  swarmMaxTurnsWarning: number;
+}
+
+export interface Workstream {
+  id: string;
+  title: string;
+  goal: string;
+  status: 'active' | 'paused' | 'archived';
+  isDefault: boolean;
+  repos: WorkstreamRepoBinding[];
+  primaryRepoId: string | null;
+  orchestratorAgentId: string;
+  orchestratorCwd: string;
+  swarmSessionIds: string[];
+  autonomy: WorkstreamAutonomyConfig;
+  nextTaskNumber: number;
+  nextBoardSeq: number;
+  createdAt: string;
+  updatedAt: string;
+  archivedAt: string | null;
+  hostId: string;
+}
+
+export type WorkstreamTaskLink =
+  | { kind: 'session'; sessionId: string; label?: string }
+  | { kind: 'pr'; prUrl: string; title?: string; state?: 'open' | 'merged' | 'closed' }
+  | { kind: 'document'; path: string; label?: string }
+  | { kind: 'url'; url: string; label?: string }
+  | { kind: 'experiment'; path: string; label?: string }
+  | { kind: 'swarm'; swarmSessionId: string; label?: string };
+
+export interface WorkstreamTask {
+  id: string;
+  workstreamId: string;
+  title: string;
+  notes: string;
+  status: WorkstreamTaskStatus;
+  stage?: string;
+  fields?: Record<string, WorkstreamTaskFieldValue>;
+  executionMode: 'standalone' | 'swarm';
+  repoId: string | null;
+  assigneeAgentId: string | null;
+  swarmSessionId?: string | null;
+  deliveryTarget: 'local-main' | 'pr-only' | 'none';
+  landingGate?: SwarmLandingGate | null;
+  links: WorkstreamTaskLink[];
+  createdBySessionId: string | null;
+  createdAt: string;
+  updatedAt: string;
+  completedAt: string | null;
+  deletedAt?: string | null;
+}
+
+export interface UnreadableWorkstreamTask {
+  taskId: string;
+  path: string;
+  reason: string;
+}
+
+/** Host view of an agent: the one-time `ackToken` never reaches the renderer. */
+export interface WorkstreamAgentView {
+  id: string;
+  workstreamId: string;
+  role: WorkstreamAgentRole;
+  title: string;
+  renamedByUser?: boolean;
+  handle: string;
+  status: 'idle' | 'pending' | 'running';
+  waitingOn: 'permission' | 'ask-user' | null;
+  archived?: 'computer-kept' | 'computer-deleted';
+  cliId: string;
+  model: string | null;
+  readOnly: boolean;
+  repoId: string | null;
+  workspaceMode: 'worktree' | 'inherit' | 'none';
+  cwd: string;
+  worktreePath: string | null;
+  branch: string | null;
+  taskId: string | null;
+  swarmSessionId: string | null;
+  swarmMemberId: string | null;
+  lastOutcomeUnknown: boolean;
+  hasOutcomeInspection: boolean;
+  lastError: string | null;
+  lastTurnText: string | null;
+  turnCount: number;
+  pendingMessageCount: number;
+  pendingPermissions: Array<{ id: string; summary: string; reason: string; at: string }>;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AskUserOption {
+  label: string;
+  description: string;
+}
+
+export interface AskUserQuestionItem {
+  header: string;
+  question: string;
+  context: string;
+  multiSelect: boolean;
+  options: AskUserOption[];
+}
+
+export type AskUserAnswers = Record<number, { selectedLabels: string[]; customText?: string }>;
+
+export interface AskUserQueueItem {
+  id: string;
+  workstreamId: string;
+  askedByAgentId: string;
+  taskId: string | null;
+  status: 'pending' | 'answered' | 'superseded' | 'dismissed';
+  supersededById?: string | null;
+  questions: AskUserQuestionItem[];
+  answers?: AskUserAnswers;
+  createdAt: string;
+  answeredAt: string | null;
+}
+
+export interface SharedSpaceDocument {
+  id: string;
+  workstreamId: string;
+  path: string;
+  mime: string;
+  sizeBytes: number;
+  version: number;
+  sha256: string;
+  createdByAgentId: string;
+  updatedByAgentId: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SharedDocComment {
+  id: string;
+  docPath: string;
+  anchorText?: string;
+  author: string;
+  body: string;
+  status: 'open' | 'resolved';
+  createdAt: string;
+  resolvedAt: string | null;
+}
+
+export interface WorkstreamBoardEvent {
+  seq: number;
+  workstreamId: string;
+  kind: string;
+  taskId: string | null;
+  swarmSessionId: string | null;
+  swarmSeq?: number;
+  channel: string;
+  from: string;
+  to?: string[];
+  summary: string;
+  refs: Array<{ type: 'task' | 'doc' | 'seq' | 'pr'; value: string }>;
+  createdAt: string;
+}
+
+export interface WorkstreamPermissionRequestView {
+  id: string;
+  workstreamId: string;
+  agentId: string;
+  handle: string;
+  toolName: string;
+  summary: string;
+  reason: string;
+  at: string;
+}
+
+export interface WorkstreamSummaryCounts {
+  inProgress: number;
+  inReview: number;
+  pendingAsks: number;
+  waitingOnYou: number;
+  readOnly: boolean;
+}
+
+export interface WorkstreamSnapshot {
+  workstreams: Workstream[];
+  activeWorkstreamId: string | null;
+  defaultWorkstreamId: string | null;
+  summaries: Record<string, WorkstreamSummaryCounts>;
+  tasks: WorkstreamTask[];
+  unreadableTasks: UnreadableWorkstreamTask[];
+  agents: WorkstreamAgentView[];
+  askUserQueue: AskUserQueueItem[];
+  docs: SharedSpaceDocument[];
+  docComments: SharedDocComment[];
+  automations: Array<Record<string, unknown>>;
+  swarms: Record<string, SwarmSummaryView>;
+  permissionRequests: WorkstreamPermissionRequestView[];
+  orchestratorSessionId: string | null;
+  readOnly: boolean;
+  persistenceHealth: { status: string; detail: string | null } | null;
+}
+
+export interface WorkstreamEvent {
+  workstreamId: string;
+  reason: string;
+  seq?: number;
+  entityId?: string;
+}
+
+export type WorkstreamResult<T = Record<string, never>> = Promise<({ ok: true } & T) | { ok: false; error: string }>;
+
+export interface WorkstreamApi {
+  snapshot: (opts?: { workstreamId?: string }) => WorkstreamResult<{ snapshot: WorkstreamSnapshot }>;
+  setActive: (opts: { workstreamId: string }) => WorkstreamResult;
+  boardSince: (opts: { workstreamId: string; since: number; limit: number; channel?: string }) => WorkstreamResult<{ headSeq: number; events: WorkstreamBoardEvent[] }>;
+  agentTimeline: (opts: { workstreamId: string; agentId: string }) => WorkstreamResult<{ timeline: WorkerTimelineSnapshot | null }>;
+  createWorkstream: (opts: { title: string; goal: string; repoPaths: string[]; cliId?: string }) => WorkstreamResult<{ workstream: Workstream }>;
+  bindRepo: (opts: { workstreamId: string; repoPath: string; label?: string }) => WorkstreamResult<{ repo: WorkstreamRepoBinding }>;
+  unbindRepo: (opts: { workstreamId: string; repoId: string }) => WorkstreamResult<{ removed: boolean }>;
+  importLegacy: (opts: { directories: string[] }) => WorkstreamResult<{ workstreamId: string; imported: string[]; skipped: string[] }>;
+  ensureOrchestrator: (opts: { workstreamId: string }) => WorkstreamResult<{ sessionId: string }>;
+  sendToAgent: (opts: { workstreamId: string; agentId: string; text: string; taskId?: string; attachments?: AgentTurnAttachment[]; steer?: boolean }) => WorkstreamResult<{ accepted: boolean }>;
+  interruptAgent: (opts: { workstreamId: string; agentId: string }) => WorkstreamResult<{ interrupted: boolean }>;
+  renameAgent: (opts: { workstreamId: string; agentId: string; title: string }) => WorkstreamResult<{ agent: WorkstreamAgentView }>;
+  answerAskUser: (opts: { workstreamId: string; askId: string; answers: Record<string, { selectedLabels: string[]; customText?: string }> | null }) => WorkstreamResult<{ item: AskUserQueueItem }>;
+  respondAgentPermission: (opts: { workstreamId: string; agentId: string; requestId: string; allow: boolean; reason?: string }) => WorkstreamResult<{ resolved: boolean }>;
+  acknowledgeUnknownOutcome: (opts: { workstreamId: string; agentId: string }) => WorkstreamResult<{ agent: WorkstreamAgentView }>;
+  updateTaskStatus: (opts: { workstreamId: string; taskId: string; status: WorkstreamTaskStatus }) => WorkstreamResult<{ task: WorkstreamTask }>;
+  deleteTask: (opts: { workstreamId: string; taskId: string }) => WorkstreamResult<{ deleted: boolean }>;
+  archiveAgent: (opts: { workstreamId: string; agentId: string; keepWorkspace: boolean; force?: boolean }) => WorkstreamResult<{ agent: WorkstreamAgentView }>;
+  readDoc: (opts: { workstreamId: string; path: string }) => WorkstreamResult<{ doc: SharedSpaceDocument; text?: string; dataUrl?: string }>;
+  writeDoc: (opts: { workstreamId: string; path: string; text: string; expectedVersion?: number }) => WorkstreamResult<{ doc: SharedSpaceDocument }>;
+  addDocComment: (opts: { workstreamId: string; path: string; body: string; anchorText?: string }) => WorkstreamResult<{ comment: SharedDocComment }>;
+  resolveDocComment: (opts: { workstreamId: string; commentId: string }) => WorkstreamResult<{ comment: SharedDocComment }>;
+  startSwarm: (opts: { workstreamId: string; taskId?: string; mode: SwarmMode; repoId?: string; objective: string }) => WorkstreamResult<{ swarmId: string; taskId: string }>;
+  postBoardMessage: (opts: { workstreamId: string; swarmId?: string; channel?: string; text: string }) => WorkstreamResult<{ seq: number | null }>;
+  confirmLandingPublish: (opts: { workstreamId: string; targetType: 'task' | 'swarm'; targetId: string; headCommit: string }) => WorkstreamResult<{ gate: SwarmLandingGate }>;
+  triggerVerification: (opts: { workstreamId: string; targetType: 'task' | 'swarm' | 'agent'; targetId: string }) => WorkstreamResult<{ verificationId: string | null }>;
+  upsertAutomation: (opts: { workstreamId: string; automation: Record<string, unknown> }) => WorkstreamResult<{ automation: Record<string, unknown> }>;
+  runAutomationNow: (opts: { workstreamId: string; automationId: string }) => WorkstreamResult<{ runStatus: string }>;
+  onEvent: (cb: (event: WorkstreamEvent) => void) => () => void;
+  onAgentTimelinePatch: (cb: (patch: WorkerTimelinePatch) => void) => () => void;
 }
 
 declare global {

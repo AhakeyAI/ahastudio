@@ -415,6 +415,8 @@ export class WorkstreamService {
 
   /** UI 「确认并继续」 (IPC `workstream:acknowledge-unknown-outcome`, via person). */
   acknowledgeUnknownOutcomeByPerson(workstreamId: string, agentId: string): WorkstreamAgent {
+    const target = this.store.getAgent(workstreamId, agentId);
+    if (target?.lastOutcomeUnknown && target.role !== 'orchestrator') this.assertWriterStopped(target);
     const result = this.store.acknowledgeUnknownOutcome(workstreamId, agentId, { via: 'person' });
     if (!result.ok) throw new WorkstreamError('operation_rejected', result.message, { reason: result.code });
     if (agentId === this.requireWorkstream(workstreamId).orchestratorAgentId) this.wakeQueue.notifySessionIdle(workstreamId);

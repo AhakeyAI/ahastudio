@@ -47,6 +47,8 @@ export interface OrchestrationSettings {
   swarmAutoTeam?: false;
   /** Swarm: end members and remove their worktrees after publishing (default on; stored only when off). */
   swarmAutoCleanup?: false;
+  /** Workstreams platform (W2a); `false` rolls the desktop back to plain S2 conversations. Default on; stored only when off. */
+  workstreamsEnabled?: false;
   confirmBeforeDispatch: OrchestrationConfirmMode;
   defaultWorktree: boolean;
   peerMessagingMode: OrchestrationPeerMessagingMode;
@@ -138,6 +140,7 @@ export function normalizeOrchestrationSettings(
     ...(raw.autoPublish === true ? { autoPublish: true } : {}),
     ...(raw.swarmAutoTeam === false ? { swarmAutoTeam: false as const } : {}),
     ...(raw.swarmAutoCleanup === false ? { swarmAutoCleanup: false as const } : {}),
+    ...(raw.workstreamsEnabled === false ? { workstreamsEnabled: false as const } : {}),
     confirmBeforeDispatch,
     defaultWorktree,
     peerMessagingMode,

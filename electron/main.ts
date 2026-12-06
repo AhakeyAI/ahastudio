@@ -29,7 +29,7 @@ import type { IpcContext } from './ipc/context.js';
 import { registerDesktopIpc } from './ipc/desktop.js';
 import { registerDialogIpc } from './ipc/dialog.js';
 import { registerGitIpc } from './ipc/git.js';
-import { registerSettingsIpc } from './ipc/settings.js';
+import { onOrchestrationSettingsChanged, registerSettingsIpc } from './ipc/settings.js';
 import { registerSettingsWindowIpc } from './ipc/settings-window.js';
 import { registerShellPtyIpc } from './ipc/shell-pty.js';
 import { isOrchestrationCliId, resolveMcpLaunchArgs } from './local-cli.js';
@@ -659,6 +659,98 @@ app.whenReady().then(async () => {
   const swarmChangeListeners = new Set<(swarmId: string, reason: string) => void>();
   const swarmTimelineListeners = new Set<(change: import('./orchestration/worker-timeline.js').WorkerTimelineChange) => void>();
   let swarmBridge: InstanceType<typeof SwarmCoordinatorBridge> | null = null;
+
+  // Workstreams platform (docs/workstreams-plan-a-architecture.md, W2a): its own `<userData>/workstreams/`
+  // store, loopback endpoint and stateless MCP server. `workstreamsEnabled: false` keeps plain S2.
+  const workstreamsEnabled = swarmSettings().workstreamsEnabled !== false;
+  const { WorkstreamStore } = await import('./workstream/workstream-store.js');
+  const { WorkstreamService } = await import('./workstream/workstream-service.js');
+  const { WorkstreamHttpServer } = await import('./workstream/workstream-http.js');
+  const { WORKSTREAM_TOOL_NAMES } = await import('./workstream/workstream-permissions.js');
+  const {
+    buildWorkstreamOrchestratorInstructions, canServeAsOrchestrator, createWorkstreamDriverLauncher,
+  } = await import('./workstream/workstream-agent-runner.js');
+  const { registerWorkstreamIpc } = await import('./ipc/workstream.js');
+  const { inspectGitRepo } = await import('./git/git-service.js');
+  const workstreamMcpServerPath = (() => {
+    const source = join(__dirname, 'workstream', 'workstream-mcp-server.cjs');
+    try {
+      const target = join(app.getPath('userData'), 'workstream', 'workstream-mcp-server.cjs');
+      const text = readFileSync(source, 'utf8');
+      if (!existsSync(target) || readFileSync(target, 'utf8') !== text) {
+        mkdirSync(join(app.getPath('userData'), 'workstream'), { recursive: true });
+        writeFileSync(target, text, 'utf8');
+      }
+      return target;
+    } catch (error) {
+      console.warn('[workstream] failed to stage the Workstream MCP server:', error);
+      return source;
+    }
+  })();
+  // Late-bound: the Orchestrator conversations live in AgentSessionManager, created further down.
+  let workstreamSessions: {
+    turn: (sessionId: string) => { origin: 'person' | 'system'; startedAt: number; prompt: string } | null;
+    wake: (sessionId: string, prompt: string) => Promise<import('./orchestration/agent-session-driver.js').TurnDelivery>;
+    busy: (sessionId: string) => boolean;
+  } | null = null;
+  const workstreamTimelineListeners = new Set<(change: import('./orchestration/worker-timeline.js').WorkerTimelineChange) => void>();
+  const workstreamStore = workstreamsEnabled ? WorkstreamStore.forUserDataDir(() => app.getPath('userData')) : null;
+  try {
+    for (const notice of workstreamStore?.load() ?? []) console.warn('[workstream]', notice);
+  } catch (error) {
+    console.warn('[workstream] failed to load Workstreams:', error);
+  }
+  let workstreamHttp: InstanceType<typeof WorkstreamHttpServer> | null = null;
+  const workstreamService = workstreamStore ? new WorkstreamService({
+    store: workstreamStore,
+    endpointUrl: () => workstreamHttp?.url ?? '',
+    // Same real AgentSessionManager session id everywhere: turn origin, busy, wakes and idle.
+    getActiveTurnOrigin: (sessionId) => workstreamSessions?.turn(sessionId) ?? null,
+    isOrchestratorBusy: (_workstreamId, sessionId) => workstreamSessions?.busy(sessionId) ?? true,
+    deliverOrchestratorWake: async ({ sessionId, prompt }) => (workstreamSessions
+      ? workstreamSessions.wake(sessionId, prompt)
+      : { status: 'not_accepted', reason: 'Orchestrator 会话尚未就绪' }),
+    launchDriver: createWorkstreamDriverLauncher({ mcpServerPath: workstreamMcpServerPath, nodePath: resolveBinaryFromPath('node') ?? 'node' }),
+    availableClis: swarmAvailableClis,
+    getVerificationConfig: (repoRootPath) =>
+      normalizeOrchestrationSettings(getSettings().orchestration).verification?.[verificationRepoKey(repoRootPath)] ?? null,
+    onAgentTimelinePatch: (change) => {
+      for (const listener of workstreamTimelineListeners) listener(change);
+    },
+    dormancySweepMs: 60_000,
+  }) : null;
+  const defaultOrchestratorCli = () => ['codex', 'claude', ...swarmAvailableClis()]
+    .find((cli) => swarmAvailableClis().includes(cli) && canServeAsOrchestrator(cli)) ?? 'codex';
+  const workstreamAutonomyDefaults = () => {
+    const settings = swarmSettings();
+    return { autoTeamForComplexTasks: settings.swarmAutoTeam !== false, autoCleanupAfterPublish: settings.swarmAutoCleanup !== false };
+  };
+  // swarmAutoTeam / swarmAutoCleanup map onto every Workstream's autonomy (I3: settings UI only).
+  const syncWorkstreamAutonomy = () => {
+    if (!workstreamStore) return;
+    const wanted = workstreamAutonomyDefaults();
+    for (const ws of workstreamStore.listWorkstreams()) {
+      if (workstreamStore.isWorkstreamReadOnly(ws.id)) continue;
+      if (ws.autonomy.autoTeamForComplexTasks === wanted.autoTeamForComplexTasks && ws.autonomy.autoCleanupAfterPublish === wanted.autoCleanupAfterPublish) continue;
+      try {
+        workstreamStore.updateWorkstream(ws.id, { autonomy: wanted });
+      } catch (error) {
+        console.warn('[workstream] autonomy sync failed:', error);
+      }
+    }
+  };
+  const swarmDownstream = {
+    onChanged: (swarmId: string, reason: string) => {
+      // A Swarm nested in a Workstream wakes its Orchestrator only through the unified wake queue,
+      // so the plain-chat coordinator bridge never gets it (no double wake).
+      if (!workstreamService?.bridge.workstreamForSwarm(swarmId)) swarmBridge?.notify(swarmId);
+      for (const listener of swarmChangeListeners) listener(swarmId, reason);
+    },
+    onMemberTimeline: (change: import('./orchestration/worker-timeline.js').WorkerTimelineChange) => {
+      for (const listener of swarmTimelineListeners) listener(change);
+    },
+    coordinatorTurn: (sessionId: string) => swarmSessionHost?.turn(sessionId) ?? null,
+  };
   const swarmStore = new SwarmStore(() => join(app.getPath('userData'), 'swarm-state.json'));
   let swarmHttp: InstanceType<typeof SwarmHttpServer>;
   const swarmService = new SwarmService({
@@ -669,14 +761,7 @@ app.whenReady().then(async () => {
       normalizeOrchestrationSettings(getSettings().orchestration).verification?.[verificationRepoKey(repoRootPath)] ?? null,
     availableClis: swarmAvailableClis,
     autoPublish: () => normalizeOrchestrationSettings(getSettings().orchestration).autoPublish === true,
-    onChanged: (swarmId, reason) => {
-      swarmBridge?.notify(swarmId);
-      for (const listener of swarmChangeListeners) listener(swarmId, reason);
-    },
-    onMemberTimeline: (change) => {
-      for (const listener of swarmTimelineListeners) listener(change);
-    },
-    coordinatorTurn: (sessionId) => swarmSessionHost?.turn(sessionId) ?? null,
+    ...(workstreamService ? workstreamService.swarmHooks(swarmDownstream) : swarmDownstream),
     startFromLobby: (sessionId, input) => {
       if (!swarmSessionHost) throw new Error('Swarm 当前不可用');
       return swarmSessionHost.start(sessionId, input);
@@ -692,6 +777,33 @@ app.whenReady().then(async () => {
   } catch (error) {
     console.warn('[swarm] failed to start the Swarm endpoint:', error);
   }
+  if (workstreamService && workstreamStore) {
+    workstreamService.attachSwarm(swarmService);
+    workstreamHttp = new WorkstreamHttpServer(workstreamService);
+    try {
+      await workstreamHttp.listen();
+    } catch (error) {
+      console.warn('[workstream] failed to start the Workstream endpoint:', error);
+    }
+    try {
+      // D1: the built-in 「未分类 Workstream」 always exists and hosts quick and migrated conversations.
+      if (!workstreamStore.isReadOnly()) workstreamStore.ensureUncategorizedWorkstream({ orchestratorCwd: app.getPath('home'), cliId: defaultOrchestratorCli() });
+      syncWorkstreamAutonomy();
+    } catch (error) {
+      console.warn('[workstream] could not prepare the default Workstream:', error);
+    }
+  }
+  const offWorkstreamSettings = onOrchestrationSettingsChanged(syncWorkstreamAutonomy);
+  const workstreamMcp = (sessionId: string, workstreamId: string) => {
+    const node = resolveBinaryFromPath('node');
+    if (!node || !workstreamService) throw new Error('Workstream MCP Server needs node on PATH');
+    const credentials = workstreamService.orchestratorCredentials(workstreamId, sessionId);
+    return {
+      serverPath: workstreamMcpServerPath, command: node, args: [workstreamMcpServerPath],
+      env: { AHA_WS_URL: credentials.url, AHA_WS_TOKEN: credentials.token },
+      requiredTool: 'CreateTask', approvedTools: [...WORKSTREAM_TOOL_NAMES], secrets: [credentials.token],
+    };
+  };
   // One token per main conversation: lobby until a Swarm binds it, then that Swarm's coordinator.
   const swarmCoordinatorMcp = (sessionId: string) => {
     const node = resolveBinaryFromPath('node');
@@ -714,7 +826,11 @@ app.whenReady().then(async () => {
   const driverRegistry = new DriverRegistry([
     {
       id: 'codex', label: 'Codex', command: 'codex', capabilities: driverCapabilities('codex'),
-      launch: (sessionId, cwd, events, { orchestration, policy, swarmId, swarmLobby }) => {
+      launch: (sessionId, cwd, events, { orchestration, policy, swarmId, swarmLobby, workstreamId }) => {
+        if (workstreamId) {
+          const { serverPath, env, requiredTool, approvedTools, secrets } = workstreamMcp(sessionId, workstreamId);
+          return launchCodexPilot({ cwd, events, mcp: { serverPath, env, requiredTool, approvedTools, secrets } });
+        }
         if (swarmId || swarmLobby) {
           const { serverPath, env, requiredTool, approvedTools, secrets } = swarmCoordinatorMcp(sessionId);
           return launchCodexPilot({ cwd, events, mcp: { serverPath, env, requiredTool, approvedTools, secrets } });
@@ -733,6 +849,10 @@ app.whenReady().then(async () => {
     },
     ...nativeDriverEntries({
       coordinatorMcp: (sessionId, options) => {
+        if (options?.workstreamId) {
+          const { command, args, env, requiredTool, approvedTools, secrets } = workstreamMcp(sessionId, options.workstreamId);
+          return { command, args, env, requiredTool, approvedTools, secrets };
+        }
         if (options?.swarmId || options?.swarmLobby) {
           const { command, args, env, requiredTool, approvedTools, secrets } = swarmCoordinatorMcp(sessionId);
           return { command, args, env, requiredTool, approvedTools, secrets };
@@ -742,6 +862,8 @@ app.whenReady().then(async () => {
       },
     }),
   ]);
+  const workstreamOfSession = (sessionId: string): string | null =>
+    agentSessions.list().find((info) => info.id === sessionId)?.workstreamId ?? null;
   const agentSessions = new AgentSessionManager({
     launch: (sessionId, cwd, events, options) => driverRegistry.launch(sessionId, cwd, events, options),
     coordinatorInstructions: (sessionId, { policy, provider }) =>
@@ -755,7 +877,28 @@ app.whenReady().then(async () => {
     onCoordinatorIdle: (sessionId) => orchestrationService.sessionCoordinatorIdle(sessionId),
     swarmInstructions: (_sessionId, swarmId) =>
       buildSwarmCoordinatorInstructions(swarmService.requireSession(swarmId), swarmAvailableClis()),
-    onSwarmCoordinatorIdle: (sessionId) => swarmBridge?.sessionIdle(sessionId),
+    // One idle signal for Swarm coordinators and Workstream Orchestrators, routed by who owns the session.
+    onSessionIdle: (sessionId) => {
+      const workstreamId = workstreamOfSession(sessionId);
+      if (workstreamId && workstreamService) workstreamService.notifySessionIdle(workstreamId);
+      else swarmBridge?.sessionIdle(sessionId);
+    },
+    onPersonTurn: (sessionId) => {
+      const workstreamId = workstreamOfSession(sessionId);
+      if (!workstreamId || !workstreamService) return;
+      try {
+        workstreamService.notePersonMessage(workstreamId);
+      } catch (error) {
+        console.warn('[workstream] person message bookkeeping failed:', error);
+      }
+    },
+    ...(workstreamService ? {
+      workstreamInstructions: (_sessionId: string, workstreamId: string) => {
+        const ws = workstreamService.store.getWorkstream(workstreamId);
+        if (!ws) return 'This conversation was the Orchestrator of a Workstream that no longer exists. Talk with the person normally.';
+        return buildWorkstreamOrchestratorInstructions(ws, { availableClis: swarmAvailableClis(), tasks: workstreamService.tasks.listTasks(ws.id) });
+      },
+    } : {}),
     // Only mount lobby MCP when the local Swarm endpoint and node are actually available, so a
     // failed Swarm startup never breaks plain conversations.
     swarmLobby: () => swarmEndpointReady && Boolean(resolveBinaryFromPath('node')) && swarmSettings().swarmAutoTeam !== false,
@@ -767,6 +910,44 @@ app.whenReady().then(async () => {
     wake: (id, prompt) => agentSessions.wake(id, prompt),
     requestApproval: (id, request, signal) => agentSessions.requestCoordinatorApproval(id, request, signal),
   });
+  workstreamSessions = {
+    turn: (sessionId) => agentSessions.activeTurnOrigin(sessionId),
+    wake: (sessionId, prompt) => agentSessions.wakeSession(sessionId, prompt),
+    busy: (sessionId) => agentSessions.sessionBusy(sessionId),
+  };
+  const orchestratorSessionFor = (workstreamId: string): string | null =>
+    agentSessions.list().find((info) => info.workstreamId === workstreamId && info.status !== 'closed')?.id ?? null;
+  // Restart: each Orchestrator credential speaks for its real conversation again, and its nested Swarm
+  // is rebound only when exactly one is active (old requests never go to whichever came last).
+  if (workstreamService) {
+    for (const info of agentSessions.list()) {
+      if (!info.workstreamId || info.status === 'closed' || !workstreamService.store.getWorkstream(info.workstreamId)) continue;
+      const restored = workstreamService.restoreOrchestratorSession(info.workstreamId, info.id);
+      if (restored.candidates.length > 1) console.warn(`[workstream] ${info.workstreamId}: ${restored.candidates.length} active Swarms; none rebound until StartTaskSwarm picks one`);
+    }
+  }
+  const ensuringOrchestrator = new Map<string, Promise<string>>();
+  const ensureOrchestratorSession = (workstreamId: string): Promise<string> => {
+    const existing = orchestratorSessionFor(workstreamId);
+    if (existing) return Promise.resolve(existing);
+    const inFlight = ensuringOrchestrator.get(workstreamId);
+    if (inFlight) return inFlight;
+    const run = (async () => {
+      if (!workstreamService) throw new Error('Workstream 当前不可用');
+      const ws = workstreamService.store.getWorkstream(workstreamId);
+      if (!ws) throw new Error(`Workstream 不存在：${workstreamId}`);
+      const orchestrator = workstreamService.store.getAgent(ws.id, ws.orchestratorAgentId);
+      const info = await agentSessions.create({
+        cwd: ws.orchestratorCwd, policy: ws.autonomy.memberCeiling.policy, network: ws.autonomy.memberCeiling.network,
+        provider: (orchestrator?.cliId ?? 'codex') as import('./orchestration/agent-session-driver.js').AgentProvider,
+        title: `${ws.title} · Orchestrator`, workstreamId: ws.id,
+      });
+      workstreamService.restoreOrchestratorSession(ws.id, info.id);
+      return info.id;
+    })().finally(() => ensuringOrchestrator.delete(workstreamId));
+    ensuringOrchestrator.set(workstreamId, run);
+    return run;
+  };
   swarmBridge = new SwarmCoordinatorBridge({
     service: swarmService,
     isIdle: (sessionId) => agentSessions.swarmCoordinatorIdle(sessionId),
@@ -823,9 +1004,52 @@ app.whenReady().then(async () => {
       return () => swarmChangeListeners.delete(listener);
     },
   });
+  if (workstreamService) ipcCtx.workstreamService = workstreamService;
+  const workstreamIpc = workstreamService ? registerWorkstreamIpc(ipcCtx, {
+    service: workstreamService,
+    swarm: swarmService,
+    orchestratorSessionId: orchestratorSessionFor,
+    ensureOrchestratorSession,
+    sendToOrchestrator: async (sessionId, input) => {
+      const res = await agentSessions.enqueue(sessionId, { text: input.text, ...(input.attachments ? { attachments: input.attachments } : {}) });
+      if (!res.ok) throw new Error(res.error);
+      return { accepted: true, queued: res.queued };
+    },
+    interruptOrchestrator: (sessionId) => agentSessions.interrupt(sessionId),
+    orchestratorTimeline: (sessionId) => agentSessions.getTimeline(sessionId),
+    onAgentTimeline: (listener) => {
+      workstreamTimelineListeners.add(listener);
+      return () => workstreamTimelineListeners.delete(listener);
+    },
+    resolveRepo: async (path) => {
+      const repo = await inspectGitRepo(path);
+      return repo.ok && repo.isGitRepo && repo.rootPath ? { rootPath: repo.rootPath, defaultBranch: repo.branch ?? 'main' } : null;
+    },
+    defaultOrchestratorCli,
+    defaultAutonomy: workstreamAutonomyDefaults,
+    announceSwarmStart: async ({ sessionId, swarmId, taskId, mode, objective }) => {
+      const res = await agentSessions.enqueue(sessionId, {
+        text: `/${mode} ${objective}\n\n（宿主已为 ${taskId} 挂载嵌套 Swarm ${swarmId}；调用 StartTaskSwarm(taskId="${taskId}") 取回协调者指引后开始。）`,
+      });
+      if (!res.ok) console.warn('[workstream] could not tell the Orchestrator about the new Swarm:', res.error);
+    },
+  }) : null;
   // Members follow the coordinator conversation's tier: switching it to 自动 frees them too.
   const offSwarmCeiling = agentSessions.onSessionsChanged((sessions) => {
     for (const info of sessions) {
+      // A Workstream's sub-agents inherit its Orchestrator conversation's tier as their ceiling (I3).
+      if (info.workstreamId && workstreamStore && workstreamService?.store.getWorkstream(info.workstreamId)) {
+        const ws = workstreamStore.getWorkstream(info.workstreamId)!;
+        const ceiling = ws.autonomy.memberCeiling;
+        if (!workstreamStore.isWorkstreamReadOnly(ws.id) && (ceiling.policy !== info.policy || ceiling.network !== info.network)) {
+          try {
+            workstreamStore.updateWorkstream(ws.id, { autonomy: { memberCeiling: { policy: info.policy, network: info.network } } });
+          } catch (error) {
+            console.warn('[workstream] ceiling sync failed:', error);
+          }
+        }
+        continue;
+      }
       if (!info.swarmId || !swarmService.store.getSession(info.swarmId)) continue;
       swarmService.setMemberCeiling(info.swarmId, { policy: info.policy, network: info.network });
     }
@@ -871,15 +1095,25 @@ app.whenReady().then(async () => {
       : null;
     clearInterval(swarmIdleSweep);
     swarmBridge?.dispose();
+    // Workstream runtime first (it stops sub-agent processes and revokes tokens), then its endpoint and store.
+    const workstream = workstreamService
+      ? workstreamService.close()
+        .then(() => workstreamHttp?.close())
+        .then(() => workstreamStore?.flushDurable())
+        .then(() => workstreamStore?.close())
+        .catch((error) => console.warn('[workstream] shutdown did not complete:', error))
+      : null;
     const swarm = swarmService.dispose().then(() => swarmHttp.close()).then(() => swarmStore.flushDurable()).catch((error) => {
       console.warn('[swarm] shutdown did not complete:', error);
     });
-    return Promise.all([sessions, workers, swarm, codexCatalog.dispose()]).then(() => undefined);
+    return Promise.all([sessions, workers, swarm, workstream, codexCatalog.dispose()]).then(() => undefined);
   };
   disposeOrchestration = () => {
     offPtyExit();
     agentSessionsIpc.dispose();
     offSwarmCeiling();
+    offWorkstreamSettings();
+    workstreamIpc?.dispose();
     swarmIpc.dispose();
     orchestrationIpc.dispose();
     orchestrationService.dispose();

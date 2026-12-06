@@ -1,0 +1,130 @@
+import type {
+  AgentTurnAttachment,
+  AskUserQueueItem,
+  SharedDocComment,
+  SharedSpaceDocument,
+  SwarmLandingGate,
+  SwarmMode,
+  WorkerTimelinePatch,
+  WorkerTimelineSnapshot,
+  Workstream,
+  WorkstreamAgentView,
+  WorkstreamApi,
+  WorkstreamBoardEvent,
+  WorkstreamEvent,
+  WorkstreamRepoBinding,
+  WorkstreamSnapshot,
+  WorkstreamTask,
+  WorkstreamTaskStatus,
+} from '../types';
+
+export type TransportResult<T> = ({ ok: true } & T) | { ok: false; error: string };
+
+/**
+ * Everything the Workstream UI reads and does, independent of how it travels
+ * (docs/workstreams-plan-a-architecture.md §6.3). The desktop build uses the `workstream:*` IPC;
+ * a remote client can supply the same contract. Every action runs as the person on the host side.
+ */
+export interface WorkstreamTransport {
+  // Reads and events
+  snapshot(opts?: { workstreamId?: string }): Promise<TransportResult<{ snapshot: WorkstreamSnapshot }>>;
+  onEvent(cb: (event: WorkstreamEvent) => void): () => void;
+  boardSince(opts: { workstreamId: string; since: number; limit: number; channel?: string }): Promise<TransportResult<{ headSeq: number; events: WorkstreamBoardEvent[] }>>;
+  agentTimeline(opts: { workstreamId: string; agentId: string }): Promise<TransportResult<{ timeline: WorkerTimelineSnapshot | null }>>;
+  onAgentTimelinePatch(cb: (patch: WorkerTimelinePatch) => void): () => void;
+
+  // Workstreams and repositories
+  setActive(opts: { workstreamId: string }): Promise<TransportResult<object>>;
+  createWorkstream(input: { title: string; goal: string; repoPaths: string[]; cliId?: string }): Promise<TransportResult<{ workstream: Workstream }>>;
+  bindRepo(input: { workstreamId: string; repoPath: string; label?: string }): Promise<TransportResult<{ repo: WorkstreamRepoBinding }>>;
+  unbindRepo(input: { workstreamId: string; repoId: string }): Promise<TransportResult<{ removed: boolean }>>;
+  importLegacy(input: { directories: string[] }): Promise<TransportResult<{ workstreamId: string; imported: string[]; skipped: string[] }>>;
+  ensureOrchestrator(input: { workstreamId: string }): Promise<TransportResult<{ sessionId: string }>>;
+
+  // Conversation, tasks and decisions
+  sendToAgent(input: { workstreamId: string; agentId: string; text: string; taskId?: string; attachments?: AgentTurnAttachment[]; steer?: boolean }): Promise<TransportResult<{ accepted: boolean }>>;
+  interruptAgent(input: { workstreamId: string; agentId: string }): Promise<TransportResult<{ interrupted: boolean }>>;
+  renameAgent(input: { workstreamId: string; agentId: string; title: string }): Promise<TransportResult<{ agent: WorkstreamAgentView }>>;
+  answerAskUser(input: { workstreamId: string; askId: string; answers: AskUserQueueItem['answers'] | null }): Promise<TransportResult<{ item: AskUserQueueItem }>>;
+  respondAgentPermission(input: { workstreamId: string; agentId: string; requestId: string; allow: boolean; reason?: string }): Promise<TransportResult<{ resolved: boolean }>>;
+  acknowledgeUnknownOutcome(input: { workstreamId: string; agentId: string }): Promise<TransportResult<{ agent: WorkstreamAgentView }>>;
+  updateTaskStatus(input: { workstreamId: string; taskId: string; status: WorkstreamTaskStatus }): Promise<TransportResult<{ task: WorkstreamTask }>>;
+  deleteTask(input: { workstreamId: string; taskId: string }): Promise<TransportResult<{ deleted: boolean }>>;
+  archiveAgent(input: { workstreamId: string; agentId: string; keepWorkspace: boolean }): Promise<TransportResult<{ agent: WorkstreamAgentView }>>;
+
+  // Shared File Space
+  readDoc(input: { workstreamId: string; path: string }): Promise<TransportResult<{ doc: SharedSpaceDocument; text?: string; dataUrl?: string }>>;
+  writeDoc(input: { workstreamId: string; path: string; text: string; expectedVersion?: number }): Promise<TransportResult<{ doc: SharedSpaceDocument }>>;
+  addDocComment(input: { workstreamId: string; path: string; body: string; anchorText?: string }): Promise<TransportResult<{ comment: SharedDocComment }>>;
+  resolveDocComment(input: { workstreamId: string; commentId: string }): Promise<TransportResult<{ comment: SharedDocComment }>>;
+
+  // Nested Swarm and the single exit gate (I6)
+  startSwarm(input: { workstreamId: string; taskId?: string; mode: SwarmMode; repoId?: string; objective: string }): Promise<TransportResult<{ swarmId: string; taskId: string }>>;
+  postBoardMessage(input: { workstreamId: string; swarmId?: string; channel?: string; text: string }): Promise<TransportResult<{ seq: number | null }>>;
+  confirmLandingPublish(input: { workstreamId: string; targetType: 'task' | 'swarm'; targetId: string; headCommit: string }): Promise<TransportResult<{ gate: SwarmLandingGate }>>;
+  triggerVerification(input: { workstreamId: string; targetType: 'task' | 'swarm' | 'agent'; targetId: string }): Promise<TransportResult<{ verificationId: string | null }>>;
+
+  // Automations (W4)
+  upsertAutomation(input: { workstreamId: string; automation: Record<string, unknown> }): Promise<TransportResult<{ automation: Record<string, unknown> }>>;
+  runAutomationNow(input: { workstreamId: string; automationId: string }): Promise<TransportResult<{ runStatus: string }>>;
+}
+
+const unavailable = { ok: false as const, error: 'Workstream 接口不可用' };
+
+async function call<T>(fn: (() => Promise<TransportResult<T>>) | undefined): Promise<TransportResult<T>> {
+  if (!fn) return unavailable;
+  try {
+    return await fn();
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+// Looks the bridge up on every call so tests and late preload injection see the current one.
+const ipc = (): WorkstreamApi | undefined => (typeof window !== 'undefined' ? window.vibeMeet?.workstream : undefined);
+type Method = Exclude<keyof WorkstreamApi, 'onEvent' | 'onAgentTimelinePatch'>;
+const via = <K extends Method>(key: K) =>
+  (input?: unknown): Promise<TransportResult<never>> => call(ipc()?.[key] ? () => (ipc()![key] as (arg?: unknown) => Promise<TransportResult<never>>)(input) : undefined);
+
+export function workstreamAvailable(): boolean {
+  return Boolean(ipc());
+}
+
+export const desktopWorkstreamTransport: WorkstreamTransport = {
+  snapshot: via('snapshot'),
+  onEvent: (cb) => ipc()?.onEvent?.(cb) ?? (() => {}),
+  boardSince: via('boardSince'),
+  agentTimeline: via('agentTimeline'),
+  onAgentTimelinePatch: (cb) => ipc()?.onAgentTimelinePatch?.(cb) ?? (() => {}),
+  setActive: via('setActive'),
+  createWorkstream: via('createWorkstream'),
+  bindRepo: via('bindRepo'),
+  unbindRepo: via('unbindRepo'),
+  importLegacy: via('importLegacy'),
+  ensureOrchestrator: via('ensureOrchestrator'),
+  sendToAgent: via('sendToAgent'),
+  interruptAgent: via('interruptAgent'),
+  renameAgent: via('renameAgent'),
+  answerAskUser: via('answerAskUser'),
+  respondAgentPermission: via('respondAgentPermission'),
+  acknowledgeUnknownOutcome: via('acknowledgeUnknownOutcome'),
+  updateTaskStatus: via('updateTaskStatus'),
+  deleteTask: via('deleteTask'),
+  archiveAgent: via('archiveAgent'),
+  readDoc: via('readDoc'),
+  writeDoc: via('writeDoc'),
+  addDocComment: via('addDocComment'),
+  resolveDocComment: via('resolveDocComment'),
+  startSwarm: via('startSwarm'),
+  postBoardMessage: via('postBoardMessage'),
+  confirmLandingPublish: via('confirmLandingPublish'),
+  triggerVerification: via('triggerVerification'),
+  upsertAutomation: via('upsertAutomation'),
+  runAutomationNow: via('runAutomationNow'),
+};
+
+let current: WorkstreamTransport = desktopWorkstreamTransport;
+export const getWorkstreamTransport = () => current;
+export function setWorkstreamTransport(transport: WorkstreamTransport) {
+  current = transport;
+}
