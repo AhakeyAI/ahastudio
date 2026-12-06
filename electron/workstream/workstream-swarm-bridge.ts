@@ -466,7 +466,8 @@ export class WorkstreamSwarmBridge {
    */
   async dispatch(caller: WorkstreamCaller, tool: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> {
     // Read-only snapshots (I10) keep status / read_board / board_wait; every Swarm change is refused here.
-    assertWorkstreamCallWritable(this.host.store.isWorkstreamReadOnly(caller.workstreamId), tool, args);
+    const readOnly = this.host.store.isWorkstreamReadOnly(caller.workstreamId);
+    assertWorkstreamCallWritable(readOnly, tool, args);
     const service = this.requireService();
     const swarmCaller = this.swarmCallerFor(caller, args);
     const { swarmId: _ignored, ...swarmArgs } = args;
@@ -490,9 +491,9 @@ export class WorkstreamSwarmBridge {
       }
     }
     try {
-      return await dispatchSwarmTool(service, swarmCaller, tool, swarmArgs, signal);
+      return await dispatchSwarmTool(service, swarmCaller, tool, swarmArgs, signal, { persistCursor: !readOnly });
     } finally {
-      this.sync(swarmCaller.swarmId);
+      if (!readOnly) this.sync(swarmCaller.swarmId);
     }
   }
 

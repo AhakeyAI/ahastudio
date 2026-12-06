@@ -2,7 +2,7 @@
 // real stdio `workstream-mcp-server.cjs` (docs/workstreams-plan-a-architecture.md §5.1–§5.3, §6.1–§6.2).
 // Sub-agents are scripted drivers that act only through the MCP server with their own tokens.
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 
@@ -1109,10 +1109,13 @@ test('W2a: InterruptAgent ends the running turn through the fence, keeps convers
   const hardResult = await orch.call('InterruptAgent', { sessionId: 'hard' });
   assert.deepEqual([hardResult.interrupted, hardResult.via], [true, 'process']);
   assert.equal(hard.alive, false);
+  assert.equal(hardResult.lastOutcomeUnknown, true, 'a force-killed turn has an unknown outcome (I4)');
   const hardAgent = agentByHandle(store, ws.id, 'hard');
-  assert.deepEqual([hardAgent.status, hardAgent.lastOutcomeUnknown, hardAgent.archived], ['idle', false, undefined]);
+  assert.deepEqual([hardAgent.status, hardAgent.lastOutcomeUnknown, hardAgent.archived], ['idle', true, undefined]);
   assert.ok(existsSync(spawned.worktreePath), 'the worktree is kept');
-  await orch.call('SendMessage', { sessionId: 'hard', message: 'redirect: do this instead' });
+  await rejects(orch.call('SendMessage', { sessionId: 'hard', message: 'redirect: do this instead' }), 'outcome_unknown_requires_ack');
+  const inspected = await orch.call('InspectAgentOutcome', { sessionId: 'hard' });
+  await orch.call('SendMessage', { sessionId: 'hard', message: 'redirect: do this instead', acknowledgeUnknownOutcome: inspected.ackToken });
   await waitFor(() => agentByHandle(store, ws.id, 'hard').lastTurnText === 'redirected', { label: 'redirected' });
   assert.equal(drivers.at(-1).openInput.resumeSessionId, hard.sessionId, 'the same conversation resumes');
 });
@@ -1172,6 +1175,7 @@ test('W2a: a person taking over a sub-agent (message or stop) sends the Orchestr
   await waitFor(() => agentByHandle(store, ws.id, 'dev').status === 'running', { label: 'running' });
   const stopped = await service.personInterruptAgent(ws.id, dev.id);
   assert.equal(stopped.interrupted, true);
+  assert.equal(stopped.lastOutcomeUnknown, true, 'the scripted driver cannot stop a turn: force-killed, outcome unknown');
   await waitFor(() => wakes.some((w) => /人手动中断了 @dev/.test(w)), { timeoutMs: 10_000, label: 'interrupt sync' });
 });
 
@@ -1234,4 +1238,43 @@ test('W2a I10: a newer-version Workstream refuses every write at the HTTP entry 
   assert.equal((await rawCall(orch, 'ReadTask', { taskId: 'TASK-1' })).status, 200);
   assert.equal((await rawCall(orch, 'ListAgents')).status, 200);
   assert.equal((await rawCall(orch, 'SpaceDoc', { action: 'list' })).status, 200);
+});
+
+
+test('W2a.1 P1-4: the snapshot never follows symlinks, a vanishing path is unmeasurable, and index vs worktree are bound separately', async (t) => {
+  const root = tmpDir(t);
+  const repo = makeRepo(root, { 'a.txt': 'base\n' });
+  const { service } = await makeRuntime(t, { root, repo });
+  const probe = { id: 'wsa_probe', handle: 'probe', worktreePath: repo, cwd: repo, workspaceMode: 'worktree', repoId: 'repo_app', lastTurnText: null, lastError: null };
+  // MM: same working-tree content, different staged content → different hash.
+  writeFileSync(join(repo, 'a.txt'), 'staged one\n');
+  git(repo, 'add', 'a.txt');
+  writeFileSync(join(repo, 'a.txt'), 'worktree\n');
+  const first = await service.runner.measureOutcome(probe);
+  writeFileSync(join(repo, 'a.txt'), 'staged two\n');
+  git(repo, 'add', 'a.txt');
+  writeFileSync(join(repo, 'a.txt'), 'worktree\n');
+  const second = await service.runner.measureOutcome(probe);
+  assert.notEqual(second.snapshot.dirtyHash, first.snapshot.dirtyHash, 'staged content is part of the snapshot');
+
+  const outside = join(root, 'outside');
+  mkdirSync(outside);
+  writeFileSync(join(outside, 'one.txt'), 'same');
+  writeFileSync(join(outside, 'two.txt'), 'same');
+  try {
+    symlinkSync(join(outside, 'one.txt'), join(repo, 'link'), 'file');
+  } catch (error) {
+    t.diagnostic(`symlinks unavailable here (${error.code}); symlink part skipped`);
+    return;
+  }
+  const viaOne = await service.runner.measureOutcome(probe);
+  rmSync(join(repo, 'link'));
+  symlinkSync(join(outside, 'two.txt'), join(repo, 'link'), 'file');
+  const viaTwo = await service.runner.measureOutcome(probe);
+  assert.notEqual(viaTwo.snapshot.dirtyHash, viaOne.snapshot.dirtyHash, 'targets with equal content still differ: the link text is hashed, not the target');
+  writeFileSync(join(outside, 'two.txt'), 'changed outside the worktree');
+  assert.equal((await service.runner.measureOutcome(probe)).snapshot.dirtyHash, viaTwo.snapshot.dirtyHash, 'the target file is never read');
+  rmSync(join(repo, 'link'));
+  symlinkSync(join(outside, 'missing.txt'), join(repo, 'link'), 'file');
+  assert.ok((await service.runner.measureOutcome(probe)).snapshot.dirtyHash, 'a dangling link is hashed by its text, not reported missing');
 });

@@ -130,6 +130,8 @@ export class FakeTaskDriver {
     this.latestTurnKey = null;
     this.turns = 0;
     this.prompts = [];
+    this.processExited = false;
+    this.exitConfirmed = new Promise((resolve) => { this.confirmExit = () => { this.processExited = true; resolve(); }; });
     registry.push(this);
   }
 
@@ -177,6 +179,8 @@ export class FakeTaskDriver {
     this.alive = false;
     this.turnAbort?.abort();
     this.mcp?.close();
+    // A scripted process "exits" when closed unless a test holds it (`holdExit`).
+    if (!this.holdExit) this.confirmExit();
   }
 }
 

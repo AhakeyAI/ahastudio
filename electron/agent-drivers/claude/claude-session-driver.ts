@@ -218,6 +218,8 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
   }
 
   get alive(): boolean { return !this.disconnected && !this.stopping; }
+  get processExited(): boolean { return this.proc.processExited; }
+  get exitConfirmed(): Promise<void> { return this.proc.exitConfirmed; }
   get busy(): boolean { return this.active !== null; }
   get closing(): boolean { return this.stopping; }
   get sessionId(): string | null { return this.claudeSessionId; }

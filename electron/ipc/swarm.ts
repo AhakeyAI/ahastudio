@@ -10,6 +10,7 @@ const swarmId = z.string().regex(/^sw_[A-Za-z0-9_-]{1,64}$/);
 const sessionId = z.string().min(1).max(128);
 const memberName = z.string().regex(/^[a-z][a-z0-9-]{0,31}$/);
 const CHANGE_THROTTLE_MS = 120;
+const SWARM_WRITE_CHANNELS: ReadonlySet<string> = new Set(['start', 'unbind', 'approve-plan', 'post', 'member-action', 'verify', 'confirm-publish']);
 
 export interface SwarmIpcHost {
   service: SwarmService;
@@ -19,6 +20,10 @@ export interface SwarmIpcHost {
   unbind: (sessionId: string) => Promise<void>;
   onMemberTimeline: (listener: (change: WorkerTimelineChange) => void) => () => void;
   onChanged: (listener: (swarmId: string, reason: string) => void) => () => void;
+  /** Throws when the Swarm's owner (e.g. a newer-version, read-only Workstream) refuses writes (I10). */
+  assertSwarmWritable?: (swarmId: string) => void;
+  /** Same for the conversation behind `start` / `unbind`. */
+  assertSessionWritable?: (sessionId: string) => void;
 }
 
 /** The person acting from the Swarm panel; the board shows them as `@user`. */
@@ -33,7 +38,14 @@ export function registerSwarmIpc(ctx: IpcContext, host: SwarmIpcHost): { dispose
   const secure = <T extends z.ZodTypeAny>(name: string, schema: T, handler: (input: z.infer<T>) => unknown) =>
     handleSecure(`swarm:${name}`, {
       authorize, schema,
-      handler: async (input) => ({ ok: true, ...(await handler(input) as Record<string, unknown>) }),
+      handler: async (input) => {
+        const target = input as { swarmId?: unknown; sessionId?: unknown } | null;
+        if (SWARM_WRITE_CHANNELS.has(name)) {
+          if (typeof target?.swarmId === 'string') host.assertSwarmWritable?.(target.swarmId);
+          if (typeof target?.sessionId === 'string') host.assertSessionWritable?.(target.sessionId);
+        }
+        return { ok: true, ...(await handler(input) as Record<string, unknown>) };
+      },
     });
   const { service } = host;
 

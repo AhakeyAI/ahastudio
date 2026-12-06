@@ -72,8 +72,11 @@ const CHILD_CLOSE_TIMEOUT_MS = 3_000;
 export class AgentProcessHandle {
   private stderr = '';
   private readonly stderrRedactor: StreamingSecretRedactor;
-  private closePromise: Promise<void> | null = null;
+  private closePromise: Promise<boolean> | null = null;
+  private exited = false;
   readonly closed: Promise<{ code: number | null; signal: string | null }>;
+  /** Resolves only when the OS reports the process gone (`exit` / `close`, or a spawn that never started). */
+  readonly exitConfirmed: Promise<void>;
 
   /** `secrets` are redacted as stderr streams in, so the bounded tail never keeps a secret fragment. */
   constructor(readonly child: AgentChild, secrets: readonly string[] = []) {
@@ -88,6 +91,22 @@ export class AgentProcessHandle {
       child.once('close', (code, signal) => resolve({ code, signal }));
       child.once('error', () => resolve({ code: null, signal: null }));
     });
+    this.exitConfirmed = new Promise((resolve) => {
+      const done = () => {
+        this.exited = true;
+        resolve();
+      };
+      if (child.exitCode !== null || child.signalCode !== null) done();
+      child.once('exit', done);
+      child.once('close', done);
+      // An `error` only proves the process is gone when it never started (no pid).
+      child.once('error', () => { if (!child.pid) done(); });
+    });
+  }
+
+  /** True once the OS process is confirmed gone; a closed pipe or a timed-out kill never sets it. */
+  get processExited(): boolean {
+    return this.exited;
   }
 
   get exitCode(): number | null {
@@ -107,7 +126,11 @@ export class AgentProcessHandle {
     return tail && !reason.includes(tail) ? `${reason}\n${tail}` : reason;
   }
 
-  kill(): Promise<void> {
+  /**
+   * Kills the process tree and waits (bounded) for the OS to report it gone. Resolves `true` when the
+   * exit was confirmed, `false` when the wait timed out: the process may still be running.
+   */
+  kill(): Promise<boolean> {
     this.closePromise ??= (async () => {
       try {
         killProcessTree(this.child);
@@ -117,12 +140,13 @@ export class AgentProcessHandle {
       this.child.stdin.destroy();
       let timer: ReturnType<typeof setTimeout> | undefined;
       await Promise.race([
-        this.closed,
+        this.exitConfirmed,
         new Promise<void>((resolve) => { timer = setTimeout(resolve, CHILD_CLOSE_TIMEOUT_MS); }),
       ]);
       clearTimeout(timer);
       this.child.stdout.destroy();
       this.child.stderr.destroy();
+      return this.exited;
     })();
     return this.closePromise;
   }

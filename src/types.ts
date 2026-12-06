@@ -162,8 +162,10 @@ export interface AgentSessionInfo {
   orchestration: boolean;
   /** Coordinates this Swarm 2.0 session through the Swarm MCP server. */
   swarmId?: string | null;
-  /** The resident Orchestrator conversation of this Workstream (W2a). */
+  /** The Workstream this conversation belongs to (D1). */
   workstreamId?: string | null;
+  /** Its role there; only `orchestrator` is the Workstream's resident Orchestrator. */
+  sessionRole?: 'orchestrator' | 'member' | 'standalone' | null;
   providerSessionId: string | null;
   status: 'starting' | 'idle' | 'running' | 'suspended' | 'closed' | 'failed';
   error: string | null;

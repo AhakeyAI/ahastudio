@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
+import { durableWriteTempPath, writeFileDurableSync } from '../persistence/durable-file-write.js';
 import { isVerificationWorktreePath } from '../orchestration/cleanup-git-executor.js';
 import type { OrchestrationVerificationRecord } from '../orchestration/orchestration-types.js';
 import type { VerificationRepoConfig } from '../orchestration/verification-config.js';
@@ -79,8 +81,13 @@ class MemoryVerificationStore implements VerificationStore {
 export interface WorkstreamAgentVerifierDeps {
   /** Person-confirmed verification settings for a repository root (settings UI only, I3). Never read from the repo. */
   getVerificationConfig: (repoRootPath: string) => VerificationRepoConfig | null;
-  /** A verification of `agentId` settled (passed / failed / error / interrupted). */
-  onSettled?: (input: { workstreamId: string; agentId: string; record: OrchestrationVerificationRecord; summary: string }) => void;
+  /**
+   * A verification of `agentId` settled. `taskId` and `snapshotOid` are the ones captured when it
+   * was started (the agent may have been given another task since).
+   */
+  onSettled?: (input: { workstreamId: string; agentId: string; taskId: string | null; snapshotOid: string; record: OrchestrationVerificationRecord; summary: string }) => void;
+  /** Durable outbox of `_verify-*` worktree cleanups (ownership recorded before removal, retried on start). */
+  outboxFile?: () => string;
   now?: () => number;
 }
 
@@ -89,9 +96,16 @@ export interface WorkstreamAgentVerifierDeps {
  * app-configured commands run serially on an immutable snapshot of the agent's own worktree, in a
  * detached `_verify-*` worktree of its repository that is removed afterwards.
  */
+interface CleanupIntentRecord {
+  repoRootPath: string;
+  worktreePath: string;
+  recordedAt: string;
+}
+
 export class WorkstreamAgentVerifier {
   readonly verification: OrchestrationVerificationService;
   private readonly store: MemoryVerificationStore;
+  private readonly started = new Map<string, { taskId: string | null; snapshotOid: string }>();
   private disposed = false;
 
   constructor(private readonly deps: WorkstreamAgentVerifierDeps) {
@@ -102,8 +116,7 @@ export class WorkstreamAgentVerifier {
       cleanup: {
         submit: async (intent) => {
           if (!isVerificationWorktreePath(intent.repoRootPath, intent.worktreePath)) return { removed: false, removedBranch: false };
-          const removed = await removeDetachedReviewWorktree(intent.repoRootPath, intent.worktreePath);
-          return { removed: removed.removed, removedBranch: false };
+          return this.cleanup(intent.repoRootPath, intent.worktreePath);
         },
       },
       getConfig: (repo) => this.deps.getVerificationConfig(repo),
@@ -115,15 +128,61 @@ export class WorkstreamAgentVerifier {
     });
   }
 
+  // Cleanup outbox --------------------------------------------------------------------------------
+
+  private readOutbox(): CleanupIntentRecord[] {
+    const file = this.deps.outboxFile?.();
+    if (!file || !existsSync(file)) return [];
+    try {
+      const parsed = JSON.parse(readFileSync(file, 'utf8')) as { intents?: CleanupIntentRecord[] };
+      return Array.isArray(parsed.intents) ? parsed.intents.filter((i) => typeof i?.worktreePath === 'string' && typeof i?.repoRootPath === 'string') : [];
+    } catch {
+      return [];
+    }
+  }
+
+  private writeOutbox(intents: CleanupIntentRecord[]): void {
+    const file = this.deps.outboxFile?.();
+    if (!file) return;
+    writeFileDurableSync(durableWriteTempPath(file), file, JSON.stringify({ version: 1, intents }, null, 2));
+  }
+
+  /** Records ownership first, removes the detached worktree, and drops the intent only once it is gone. */
+  private async cleanup(repoRootPath: string, worktreePath: string): Promise<{ removed: boolean; removedBranch: boolean }> {
+    const intents = this.readOutbox().filter((i) => i.worktreePath !== worktreePath);
+    this.writeOutbox([...intents, { repoRootPath, worktreePath, recordedAt: new Date().toISOString() }]);
+    const removed = await removeDetachedReviewWorktree(repoRootPath, worktreePath).catch(() => ({ removed: false }));
+    if (removed.removed || !existsSync(worktreePath)) this.writeOutbox(this.readOutbox().filter((i) => i.worktreePath !== worktreePath));
+    return { removed: removed.removed, removedBranch: false };
+  }
+
+  /** Start-up reconciliation: retries cleanups a crash or failed removal left behind. Returns the paths still pending. */
+  async recover(): Promise<string[]> {
+    for (const intent of this.readOutbox()) {
+      if (!isVerificationWorktreePath(intent.repoRootPath, intent.worktreePath)) {
+        this.writeOutbox(this.readOutbox().filter((i) => i.worktreePath !== intent.worktreePath));
+        continue;
+      }
+      if (!existsSync(intent.worktreePath)) {
+        this.writeOutbox(this.readOutbox().filter((i) => i.worktreePath !== intent.worktreePath));
+        continue;
+      }
+      await this.cleanup(intent.repoRootPath, intent.worktreePath);
+    }
+    return this.readOutbox().map((i) => i.worktreePath);
+  }
+
   private announce(record: OrchestrationVerificationRecord): void {
     if (!record.dispatchId) return;
+    const origin = this.started.get(record.id) ?? { taskId: null, snapshotOid: record.snapshotOid };
+    this.started.delete(record.id);
     const label = record.status === 'passed' ? '通过' : record.status === 'failed' ? '未通过' : record.status === 'error' ? '无法执行' : '被中断';
     const detail = record.status === 'passed'
       ? record.results.map((r) => `✓ ${r.name}`).join(' · ')
       : formatVerificationFailures(record, 600);
     try {
       this.deps.onSettled?.({
-        workstreamId: record.runId, agentId: record.dispatchId, record,
+        workstreamId: record.runId, agentId: record.dispatchId, taskId: origin.taskId, snapshotOid: origin.snapshotOid, record,
         summary: `宿主验证${label}（快照 ${record.snapshotOid.slice(0, 10)}）${detail ? `：${detail}` : ''}`,
       });
     } catch (error) {
@@ -150,6 +209,7 @@ export class WorkstreamAgentVerifier {
       scope: 'worker', runId: workstream.id, dispatchId: agent.id, snapshotOid: snap.snapshotOid,
       repoRootPath: repo.rootPath, trigger: 'manual', actor, rerun: true,
     });
+    if (!this.started.has(record.id)) this.started.set(record.id, { taskId: agent.taskId, snapshotOid: snap.snapshotOid });
     return {
       verificationId: record.id, status: record.status, snapshotOid: record.snapshotOid,
       note: '已排队，在独立的只读快照工作树中运行设置页确认的命令；结果出来后会作为消息发给你，并记入看板。',
@@ -162,6 +222,18 @@ export class WorkstreamAgentVerifier {
 
   waitFor(id: string): Promise<OrchestrationVerificationRecord | undefined> {
     return this.verification.waitFor(id);
+  }
+
+  /** Waits for queued / running verifications (and their cleanups) to settle, then stops. */
+  async drainAndDispose(timeoutMs = 60_000): Promise<void> {
+    const pending = this.store.listVerifications().filter((r) => r.status === 'queued' || r.status === 'running');
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      Promise.all(pending.map((r) => this.verification.waitFor(r.id))),
+      new Promise<void>((resolve) => { timer = setTimeout(resolve, timeoutMs); }),
+    ]);
+    clearTimeout(timer);
+    this.dispose();
   }
 
   dispose(): void {

@@ -1,4 +1,5 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { join } from 'node:path';
 import type { VerificationRepoConfig } from '../orchestration/verification-config.js';
 import type { WorkerTimelineChange, WorkerTimelineSnapshot } from '../orchestration/worker-timeline.js';
 import type { SwarmService } from '../swarm/swarm-service.js';
@@ -211,9 +212,15 @@ export class WorkstreamService {
       ? new WorkstreamAgentVerifier({
         getVerificationConfig: deps.getVerificationConfig,
         now,
-        onSettled: ({ workstreamId, agentId, record, summary }) => this.onAgentVerificationSettled(workstreamId, agentId, record.id, summary),
+        outboxFile: () => join(this.store.rootDir(), 'verify-cleanup-outbox.json'),
+        onSettled: ({ workstreamId, agentId, taskId, record, summary }) => this.onAgentVerificationSettled(workstreamId, agentId, taskId, record.id, summary),
       })
       : null;
+  }
+
+  /** Start-up reconciliation of host-owned leftovers (verification worktree cleanups). */
+  async recover(): Promise<void> {
+    await this.verifier?.recover().catch((error) => console.warn('[workstream] verify cleanup recovery failed:', error));
   }
 
   /** The person acting through the desktop UI: always `user`, never taken from renderer input. */
@@ -235,18 +242,19 @@ export class WorkstreamService {
     return this.runner.agentTimeline(agentId);
   }
 
-  private onAgentVerificationSettled(workstreamId: string, agentId: string, verificationId: string, summary: string): void {
+  private onAgentVerificationSettled(workstreamId: string, agentId: string, taskId: string | null, verificationId: string, summary: string): void {
     if (this.closed || this.store.isWorkstreamReadOnly(workstreamId)) return;
     const agent = this.store.getAgent(workstreamId, agentId);
     if (!agent) return;
+    // Bound to the task the verification was started for, not the agent's task now.
     this.store.appendBoardEvent(workstreamId, {
-      kind: 'verification', from: 'host', to: [agent.handle], taskId: agent.taskId,
-      summary: `@${agent.handle} 的${summary}（${verificationId}）`,
-      refs: agent.taskId ? [{ type: 'task', value: agent.taskId }] : [],
+      kind: 'verification', from: 'host', to: [agent.handle], taskId,
+      summary: `@${agent.handle} 的${summary}${taskId ? `（${taskId}）` : ''}（${verificationId}）`,
+      refs: taskId ? [{ type: 'task', value: taskId }] : [],
     });
     if (agent.archived || agent.lastOutcomeUnknown || this.runner.lifecycleHold(agentId)) return;
     try {
-      this.runner.enqueueMessage(workstreamId, agentId, `[verify] ${summary}`);
+      this.runner.enqueueMessage(workstreamId, agentId, `[verify]${taskId && taskId !== agent.taskId ? `（针对 ${taskId}）` : ''} ${summary}`);
     } catch (error) {
       console.warn('[workstream] could not deliver a verification result:', error);
     }
@@ -404,13 +412,20 @@ export class WorkstreamService {
     this.wakeQueue.notifySessionIdle(workstreamId);
   }
 
-  /** The person sent a new message in the Orchestrator conversation: it clears the Orchestrator's own unknown outcome. */
-  notePersonMessage(workstreamId: string): void {
+  /**
+   * The person sent a new message in the Orchestrator conversation: it clears the Orchestrator's own
+   * unknown outcome, but only a message submitted after the flag was set (a message queued earlier
+   * and released later never counts). Returns whether it cleared the flag.
+   */
+  notePersonMessage(workstreamId: string, submittedAt: number = this.deps.now?.() ?? Date.now()): boolean {
     const ws = this.requireWorkstream(workstreamId);
     const orchestrator = this.store.getAgent(workstreamId, ws.orchestratorAgentId);
-    if (orchestrator?.lastOutcomeUnknown) {
+    const flaggedAt = orchestrator?.lastOutcomeUnknownAt ? Date.parse(orchestrator.lastOutcomeUnknownAt) : Number.NaN;
+    if (orchestrator?.lastOutcomeUnknown && (!Number.isFinite(flaggedAt) || submittedAt > flaggedAt)) {
       this.store.acknowledgeUnknownOutcome(workstreamId, orchestrator.id, { via: 'person', actor: 'person-message' });
+      return true;
     }
+    return false;
   }
 
   /** UI 「确认并继续」 (IPC `workstream:acknowledge-unknown-outcome`, via person). */
@@ -472,6 +487,8 @@ export class WorkstreamService {
     });
     let agent: WorkstreamAgent | null = null;
     try {
+      // The worktree took time: the task may have been closed, deleted or become read-only meanwhile.
+      if (task) this.requireAssignableTask(ws.id, task.id, '派发');
       agent = this.store.insertAgent(ws.id, prepared);
       if (task) {
         this.tasks.updateTask(ws.id, task.id, {
@@ -610,6 +627,16 @@ export class WorkstreamService {
     // Validate a task hand-over before anything changes (ack, revival, queue).
     const newTaskId = str(args.taskId);
     const newTask = newTaskId ? this.requireAssignableTask(ws.id, newTaskId, '分配') : null;
+    if (newTask && newTask.id !== target.taskId) {
+      // A busy agent keeps the task it is working on: re-assigning mid-turn would mislabel that turn.
+      if (target.status !== 'idle' || target.waitingOn || this.runner.isRunning(target.id)) {
+        throw new WorkstreamError('operation_rejected', `@${target.handle} 正在执行 ${target.taskId ?? '当前回合'}，请等它空闲后再改派 ${newTask.id}（或先 InterruptAgent）。`, { reason: 'agent_busy' });
+      }
+      // Its worktree belongs to one repository: binding a task of another repository would be wrong.
+      if (target.repoId && newTask.repoId && newTask.repoId !== target.repoId && target.workspaceMode === 'worktree') {
+        throw new WorkstreamError('operation_rejected', `${newTask.id} 属于仓库 ${newTask.repoId}，而 @${target.handle} 的 worktree 在 ${target.repoId}；请为它另派一个 Agent。`, { reason: 'repo_mismatch' });
+      }
+    }
     let agent = target;
     let acknowledged = false;
     const ackToken = str(args.acknowledgeUnknownOutcome);
@@ -851,7 +878,11 @@ export class WorkstreamService {
     }
     return {
       interrupted: result.interrupted, via: result.via, droppedMessages: result.dropped, status: after.status,
-      note: result.interrupted ? '已中断，可以立刻用 SendMessage 重新指派。' : '它没有运行中的回合（幂等）。',
+      lastOutcomeUnknown: after.lastOutcomeUnknown,
+      note: !result.interrupted ? '它没有运行中的回合（幂等）。'
+        : result.via === 'process'
+          ? '回合没有正常收尾，进程已被强制停止：结果未知。先 InspectAgentOutcome 核对改动，再带 acknowledgeUnknownOutcome=<ackToken> 用 SendMessage 续派（或由人在界面确认）。'
+          : '已中断，可以立刻用 SendMessage 重新指派。',
     };
   }
 
@@ -1119,8 +1150,12 @@ export class WorkstreamService {
     this.userKeys.clear();
     this.wakeQueue.close();
     this.bridge.close();
-    this.verifier?.dispose();
-    await this.runner.close();
-    if (this.ownsSpace && this.space instanceof LocalSharedSpaceProvider) this.space.close();
+    // Running verifications finish and clean their worktrees before the runtime goes away.
+    await this.verifier?.drainAndDispose().catch(() => this.verifier?.dispose());
+    try {
+      await this.runner.close();
+    } finally {
+      if (this.ownsSpace && this.space instanceof LocalSharedSpaceProvider) this.space.close();
+    }
   }
 }

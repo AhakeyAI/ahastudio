@@ -317,10 +317,29 @@ export function linkTaskRefs(tree: MdNode): void {
   walk(tree);
 }
 
+// Nested Swarm of a Workstream conversation ------------------------------------------------------------
+
+/** The single unfinished nested Swarm of a Workstream (its /teamwork blueprint dock), or null when none or several. */
+export function activeNestedSwarmId(swarms: Readonly<Record<string, { phase: string }>> | null | undefined): string | null {
+  const live = Object.entries(swarms ?? {}).filter(([, summary]) => summary.phase !== 'completed').map(([id]) => id);
+  return live.length === 1 ? live[0]! : null;
+}
+
 // Sidebar: Workstream folders and the legacy import ---------------------------------------------------
 
-function normPath(path: string): string {
-  return path.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+/** Windows paths (drive letter or UNC) compare case-insensitively; POSIX paths keep their case. */
+export function normPath(path: string): string {
+  const slashed = path.replace(/\\/g, '/').replace(/\/+$/, '');
+  return /^[A-Za-z]:\//.test(slashed) || slashed.startsWith('//') ? slashed.toLowerCase() : slashed;
+}
+
+export const LEGACY_IMPORT_BATCH = 50;
+
+/** Splits the legacy folders into IPC-sized batches (the host accepts at most 50 per call). */
+export function legacyImportBatches(directories: readonly string[], size = LEGACY_IMPORT_BATCH): string[][] {
+  const batches: string[][] = [];
+  for (let i = 0; i < directories.length; i += size) batches.push(directories.slice(i, i + size));
+  return batches;
 }
 
 export function isPathWithin(root: string, path: string): boolean {

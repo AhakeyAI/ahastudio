@@ -20,8 +20,10 @@ const EMPTY_DRAFT: AskDraft = { picked: {}, custom: {} };
  * follow `WorkerNativeQuestionCard`'s visual language.
  */
 export function WorkstreamAskUserCard({ workstreamId, onNotify }: { workstreamId: string; onNotify?: (message: string) => void }) {
-  const state = useSyncExternalStore(workstreamClient.subscribe, workstreamClient.getSnapshot);
-  const snapshot = state.snapshot?.activeWorkstreamId === workstreamId ? state.snapshot : null;
+  useSyncExternalStore(workstreamClient.subscribe, workstreamClient.getSnapshot);
+  // The conversation's own Workstream: switching the sidebar never hides these cards.
+  useEffect(() => workstreamClient.watchSpace(workstreamId), [workstreamId]);
+  const snapshot = workstreamClient.spaceSnapshot(workstreamId);
   const cards = useMemo(() => pendingAskCards(snapshot?.askUserQueue ?? []), [snapshot?.askUserQueue]);
   const [index, setIndex] = useState(0);
   const [drafts, setDrafts] = useState<Record<string, AskDraft>>({});

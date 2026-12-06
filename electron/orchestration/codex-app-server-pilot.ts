@@ -401,6 +401,9 @@ export class CodexAppServerPilot implements AgentSessionDriver {
   private stopPromise: Promise<void> | null = null;
   private initialized: Promise<void> | null = null;
   private readonly childClosed: Promise<void>;
+  private exited = false;
+  /** Resolves only when the OS reports the app-server gone; transport loss alone never resolves it. */
+  readonly exitConfirmed: Promise<void>;
   effectiveModel: string | null = null;
   effectiveEffort: string | null = null;
 
@@ -414,6 +417,16 @@ export class CodexAppServerPilot implements AgentSessionDriver {
     private readonly diagnostics = false,
   ) {
     this.outputBuffer = new RedactedOutputBuffer(secrets, OUTPUT_LIMIT);
+    this.exitConfirmed = new Promise((resolve) => {
+      const done = () => {
+        this.exited = true;
+        resolve();
+      };
+      if (child.exitCode !== null || child.signalCode !== null) done();
+      child.once('exit', done);
+      child.once('close', done);
+      child.once('error', () => { if (!child.pid) done(); });
+    });
     this.childClosed = new Promise((resolve) => {
       child.once('close', (code, signal) => {
         resolve();
@@ -454,6 +467,8 @@ export class CodexAppServerPilot implements AgentSessionDriver {
   }
 
   get alive(): boolean { return !this.disconnected && !this.stopping; }
+  /** True once the OS process is confirmed gone (never on a lost transport or a timed-out close). */
+  get processExited(): boolean { return this.exited; }
   get sessionId(): string | null { return this.threadId; }
   get busy(): boolean { return this.active !== null; }
   get closing(): boolean { return this.stopping; }
@@ -748,7 +763,7 @@ export class CodexAppServerPilot implements AgentSessionDriver {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const timedOut = await Promise.race([
-        this.childClosed.then(() => false),
+        this.exitConfirmed.then(() => false),
         new Promise<boolean>((resolve) => {
           timer = setTimeout(() => resolve(true), CHILD_CLOSE_TIMEOUT_MS);
         }),

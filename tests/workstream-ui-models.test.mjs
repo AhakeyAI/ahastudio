@@ -139,3 +139,15 @@ test('sidebar: Workstream folders follow its repos; the default one keeps unowne
   assert.equal(raw, JSON.stringify(['C:\\code\\old', 'c:\\code\\OLD', 'relative/path', 42, '/home/me/repo', 'C:\\code\\new']), 'the stored list is never rewritten');
   assert.equal(m.LEGACY_DIRECTORIES_KEY, 'aha.terminal.directories');
 });
+
+
+test('W2a.1: nested Swarm dock resolution, batched legacy import and platform-aware path comparison', () => {
+  assert.equal(m.activeNestedSwarmId({ sw_a: { phase: 'executing' }, sw_b: { phase: 'completed' } }), 'sw_a');
+  assert.equal(m.activeNestedSwarmId({ sw_a: { phase: 'scoping' }, sw_b: { phase: 'executing' } }), null, 'two live Swarms: no guess');
+  assert.equal(m.activeNestedSwarmId(null), null);
+  const many = Array.from({ length: 120 }, (_, i) => `/home/me/repo${i}`);
+  assert.deepEqual(m.legacyImportBatches(many).map((b) => b.length), [50, 50, 20], 'no folder is cut off by the per-call cap');
+  assert.equal(m.normPath('C:\\Code\\App\\'), 'c:/code/app');
+  assert.equal(m.normPath('/home/Me/Repo'), '/home/Me/Repo', 'POSIX paths keep their case');
+  assert.deepEqual(m.readLegacyDirectories(JSON.stringify(['/home/me/Repo', '/home/me/repo'])), ['/home/me/Repo', '/home/me/repo'], 'distinct POSIX folders stay distinct');
+});

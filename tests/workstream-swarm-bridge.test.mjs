@@ -384,3 +384,31 @@ test('W2a: after a restart the Orchestrator rebinds a nested Swarm only when exa
   assert.equal(caller.sessionId, 'agent-session-restored', 'the credential speaks for the real conversation id');
   assert.equal(caller.swarmId, first.swarmId);
 });
+
+
+test('W2a.1 P1-6: lowering the Orchestrator conversation tier reaches nested Swarms that already exist', async (t) => {
+  const rt = await makeBridged(t);
+  const { orch, service, ws, swarm } = rt;
+  const started = await orch.call('StartTaskSwarm', { objective: 'Ceiling', mode: 'swarm' });
+  swarm.setMemberCeiling(started.swarmId, { policy: 'full-auto', network: true });
+  const { WorkstreamSessionSync } = await import('../dist-electron/workstream/workstream-session-sync.js');
+  const sync = new WorkstreamSessionSync(service, () => null);
+  sync.onSessionsChanged([{ id: 'agent-session-orch', status: 'idle', policy: 'read-only', network: false, workstreamId: ws.id, sessionRole: 'orchestrator' }]);
+  assert.deepEqual(swarm.store.getSession(started.swarmId).memberCeiling, { policy: 'read-only', network: false });
+  assert.deepEqual(service.store.getWorkstream(ws.id).autonomy.memberCeiling, { policy: 'read-only', network: false });
+});
+
+test('W2a.1 P1-5: board reads on a read-only Workstream never move the persisted coordinator cursor', async (t) => {
+  const rt = await makeBridged(t);
+  const { orch, store, ws, swarm } = rt;
+  const started = await orch.call('StartTaskSwarm', { objective: 'Cursor', mode: 'swarm' });
+  swarm.postMessage({ swarmId: started.swarmId, role: 'user', name: 'user', memberId: null }, { text: '@coordinator please look' });
+  const seenBefore = swarm.store.getSession(started.swarmId).coordinatorSeenSeq ?? 0;
+  const realReadOnly = store.isWorkstreamReadOnly.bind(store);
+  store.isWorkstreamReadOnly = (id) => id === ws.id || realReadOnly(id);
+  t.after(() => { store.isWorkstreamReadOnly = realReadOnly; });
+  const read = await orch.call('read_board', { channel: '*' });
+  assert.ok(read.posts.length > 0);
+  await orch.call('board_wait', { since: 0, mentions_only: false, timeoutMs: 50 });
+  assert.equal(swarm.store.getSession(started.swarmId).coordinatorSeenSeq ?? 0, seenBefore, 'the cursor did not move');
+});

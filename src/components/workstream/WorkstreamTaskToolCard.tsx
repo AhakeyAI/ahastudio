@@ -1,7 +1,7 @@
-import { memo, useMemo, useState } from 'react';
+import { memo, useContext, useMemo, useState } from 'react';
 import { ExternalLink, FileText, GitPullRequest, Link2, ListTodo, Network, UserRound } from 'lucide-react';
 import { openSwarmPanel } from '../../lib/swarm-client';
-import { openWorkstreamAgent, openWorkstreamDoc, openWorkstreamTask } from '../../lib/workstream-client';
+import { openWorkstreamAgent, openWorkstreamDoc, openWorkstreamTask, WorkstreamScopeContext } from '../../lib/workstream-client';
 import { parseDocumentHref, parseTaskToolCard, type TaskCardLink, type TaskToolItemLike } from '../../lib/workstream-ui-model';
 import { openSessionTarget, useAgentSession } from '../agent-session/session-context';
 import './workstream.css';
@@ -21,6 +21,7 @@ const LINK_ICONS = { document: FileText, experiment: FileText, pr: GitPullReques
  */
 export const WorkstreamTaskToolCard = memo(function WorkstreamTaskToolCard({ item }: { item: TaskToolItemLike }) {
   const session = useAgentSession();
+  const scope = useContext(WorkstreamScopeContext);
   const card = useMemo(() => parseTaskToolCard(item), [item]);
   const [notesOpen, setNotesOpen] = useState(false);
   const [linksOpen, setLinksOpen] = useState(false);
@@ -29,9 +30,9 @@ export const WorkstreamTaskToolCard = memo(function WorkstreamTaskToolCard({ ite
   const openLink = (link: TaskCardLink) => {
     if (link.kind === 'document' || link.kind === 'experiment') {
       const doc = parseDocumentHref(link.target);
-      if (doc) openWorkstreamDoc(doc.path, doc.heading);
+      if (doc) openWorkstreamDoc(doc.path, doc.heading, scope);
     } else if (link.kind === 'session') {
-      openWorkstreamAgent(link.target);
+      openWorkstreamAgent(link.target, scope);
     } else if (link.kind === 'swarm') {
       openSwarmPanel(link.target);
     } else {
@@ -52,7 +53,7 @@ export const WorkstreamTaskToolCard = memo(function WorkstreamTaskToolCard({ ite
         )}
       </div>
       {card.taskId ? (
-        <button type="button" className="ws-linkbtn ws-taskcard-title" onClick={() => openWorkstreamTask(card.taskId!)}>{card.title}</button>
+        <button type="button" className="ws-linkbtn ws-taskcard-title" onClick={() => openWorkstreamTask(card.taskId!, scope)}>{card.title}</button>
       ) : (
         <div className="ws-taskcard-title">{card.title}</div>
       )}

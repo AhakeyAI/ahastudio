@@ -47,6 +47,11 @@ export interface WorkstreamIpcHost {
   defaultAutonomy?: () => Partial<WorkstreamAutonomyConfig>;
   /** After `/swarm` or `/teamwork` mounted a nested Swarm: tell the Orchestrator in its conversation. */
   announceSwarmStart?: (input: { workstreamId: string; sessionId: string; swarmId: string; taskId: string; mode: 'swarm' | 'teamwork'; objective: string }) => Promise<void>;
+  /**
+   * The same attachment / skill authorization as `agent-sessions:send` (files saved for that
+   * session, skills listed for its folder), run before anything reaches the provider.
+   */
+  checkAttachments?: (sessionId: string, attachments: readonly AgentTurnAttachment[]) => Promise<void>;
   /** Overrides the main-window sender policy (tests). */
   authorize?: SenderPolicy;
 }
@@ -65,6 +70,11 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
     });
   const { service } = host;
   const person = (id: string) => service.personCaller(id);
+  /** I10: newer-version snapshots open read-only; side effects are refused before anything starts. */
+  const writable = (id: string) => {
+    if (service.store.isWorkstreamReadOnly(id)) throw new WorkstreamError('state_read_only', '这个 Workstream 的快照来自更新版本，只能查看。', { reason: 'state_read_only' });
+    service.store.assertWritable(id);
+  };
   const agentOf = (wsId: string, id: string) => {
     const agent = service.store.getAgent(wsId, id);
     if (!agent) throw new WorkstreamError('not_found', `Agent 不存在：${id}`);
@@ -147,7 +157,8 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
     for (const path of input.directories) {
       const repo = host.resolveRepo ? await host.resolveRepo(path).catch(() => null) : { rootPath: path, defaultBranch: 'main' };
       const bound = service.store.getWorkstream(ws.id)!.repos;
-      if (!repo || bound.some((r) => r.rootPath.toLowerCase() === repo.rootPath.toLowerCase())) {
+      const same = (a: string, b: string) => (process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b);
+      if (!repo || bound.some((r) => same(r.rootPath, repo.rootPath))) {
         skipped.push(path);
         continue;
       }
@@ -160,18 +171,28 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
     }
     return { workstreamId: ws.id, imported, skipped };
   });
-  secure('ensure-orchestrator', z.object({ workstreamId }).strict(), async (input) => ({
-    sessionId: await host.ensureOrchestratorSession(input.workstreamId),
-  }));
+  secure('ensure-orchestrator', z.object({ workstreamId }).strict(), async (input) => {
+    // Starting the Orchestrator CLI is a side effect: refused on a read-only Workstream (I10).
+    writable(input.workstreamId);
+    return { sessionId: await host.ensureOrchestratorSession(input.workstreamId) };
+  });
 
   // Conversation, tasks and decisions (always as the person) ----------------------------------------
   secure('send-to-agent', z.object({
     workstreamId, agentId, text: z.string().trim().min(1).max(100_000), taskId: taskId.optional(),
     attachments: attachments.optional(), steer: z.boolean().optional(),
   }).strict(), async (input) => {
+    writable(input.workstreamId);
     const agent = agentOf(input.workstreamId, input.agentId);
+    if (input.attachments?.length && agent.role !== 'orchestrator') {
+      throw new WorkstreamError('invalid_argument', '子 Agent 的消息暂不支持附件。');
+    }
     if (agent.role === 'orchestrator') {
       const sessionId = await host.ensureOrchestratorSession(input.workstreamId);
+      if (input.attachments?.length) {
+        if (!host.checkAttachments) throw new WorkstreamError('invalid_argument', '当前环境不支持附件。');
+        await host.checkAttachments(sessionId, input.attachments);
+      }
       const delivery = await host.sendToOrchestrator(sessionId, {
         text: input.text, ...(input.attachments ? { attachments: input.attachments } : {}), ...(input.steer ? { steer: true } : {}),
       });
@@ -181,6 +202,7 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
     return { accepted: true, result };
   });
   secure('interrupt-agent', z.object({ workstreamId, agentId }).strict(), async (input) => {
+    writable(input.workstreamId);
     const agent = agentOf(input.workstreamId, input.agentId);
     if (agent.role === 'orchestrator') {
       const sessionId = host.orchestratorSessionId(input.workstreamId);
@@ -200,7 +222,7 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
   secure('respond-permission', z.object({
     workstreamId, agentId, requestId: z.string().regex(/^perm_[a-f0-9]{4,32}$/), allow: z.boolean(), reason: z.string().max(1_000).optional(),
   }).strict(), (input) => {
-    service.store.assertWritable(input.workstreamId);
+    writable(input.workstreamId);
     if (input.allow) return { resolved: true, result: service.grantAgentPermission(input.workstreamId, input.agentId, input.requestId, { via: 'ui' }) };
     return { resolved: service.denyAgentPermission(input.workstreamId, input.agentId, input.requestId, input.reason) };
   });
@@ -232,13 +254,13 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
     })
   ));
   secure('add-doc-comment', z.object({ workstreamId, path: docPath, body: z.string().trim().min(1).max(8_000), anchorText: z.string().max(500).optional() }).strict(), async (input) => {
-    service.store.assertWritable(input.workstreamId);
+    writable(input.workstreamId);
     const res = await service.dispatchDocComment(input.workstreamId, { docPath: input.path, body: input.body, ...(input.anchorText ? { anchorText: input.anchorText } : {}) });
     service.store.notifyChanged(input.workstreamId, 'doc:comment');
     return res;
   });
   secure('resolve-doc-comment', z.object({ workstreamId, commentId: z.string().min(1).max(64) }).strict(), async (input) => {
-    service.store.assertWritable(input.workstreamId);
+    writable(input.workstreamId);
     const comment = await service.space.resolveComment(input.workstreamId, input.commentId);
     if (!comment) throw new WorkstreamError('not_found', `评论不存在：${input.commentId}`);
     service.store.notifyChanged(input.workstreamId, 'doc:comment');
@@ -288,7 +310,7 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
   }).strict(), async (input) => {
     const ws = service.store.getWorkstream(input.workstreamId);
     if (!ws) throw new WorkstreamError('not_found', `Workstream 不存在：${input.workstreamId}`);
-    service.store.assertWritable(ws.id);
+    writable(ws.id);
     if (input.targetType === 'agent') {
       const res = await service.verifyAgent(ws, agentOf(ws.id, input.targetId), 'person');
       return { verificationId: res.verificationId ?? null };
@@ -347,4 +369,3 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
     },
   };
 }
-

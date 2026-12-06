@@ -1,5 +1,5 @@
 import { createHash, randomBytes, randomUUID, type Hash } from 'node:crypto';
-import { createReadStream, existsSync, readFileSync, statSync } from 'node:fs';
+import { createReadStream, existsSync, lstatSync, readFileSync, readlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   AGENT_DRIVER_CAPABILITIES,
@@ -266,6 +266,21 @@ export function workstreamAgentTimelineHandle(agentId: string): string {
 }
 
 const STREAM_HASH_BYTES = 8 * 1024 * 1024;
+/** How long a stop waits for the OS to confirm the process is gone after `close()` returned. */
+export const EXIT_CONFIRM_MS = 5_000;
+
+/** Waits (bounded) for the OS-level exit confirmation of a driver's process; never trusts `alive`. */
+async function waitForProcessExit(driver: AgentSessionDriver, timeoutMs: number): Promise<boolean> {
+  if (driver.processExited) return true;
+  if (!driver.exitConfirmed) return false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const confirmed = await Promise.race([
+    driver.exitConfirmed.then(() => true),
+    new Promise<boolean>((resolve) => { timer = setTimeout(() => resolve(false), timeoutMs); }),
+  ]);
+  clearTimeout(timer);
+  return confirmed || Boolean((driver as { processExited?: boolean }).processExited);
+}
 
 /** Hashes a file's bytes; large files are streamed in chunks instead of read at once. */
 async function hashFileInto(hash: Hash, file: string, size: number): Promise<void> {
@@ -389,12 +404,16 @@ export class WorkstreamAgentRunner {
     if (agent.workspaceMode !== 'worktree' || !agent.worktreePath) return;
     const repoRoot = this.repoRoot(workstream, agent.repoId);
     if (this.deps.removeWorktree) return this.deps.removeWorktree(agent, repoRoot);
+    const deleteBranch = agent.ownsBranch ? agent.branch : null;
     const removed = await removeOwnedWorkerWorktree({
       worktreePath: agent.worktreePath, repoRootPath: repoRoot, force: false,
-      deleteBranch: agent.ownsBranch ? agent.branch : null, expectedBranchOid: agent.baseCommit,
+      deleteBranch, expectedBranchOid: agent.baseCommit,
     });
     if (!removed.removed && existsSync(agent.worktreePath)) {
       throw new WorkstreamError('operation_rejected', `无法删除 @${agent.handle} 的 worktree：${agent.worktreePath}`);
+    }
+    if (deleteBranch && !removed.removedBranch) {
+      throw new WorkstreamError('operation_rejected', `worktree 已删除，但分支 ${deleteBranch} 未能删除（可能有新提交）；请手动核对。`, { reason: 'branch_not_removed' });
     }
   }
 
@@ -602,6 +621,9 @@ export class WorkstreamAgentRunner {
     }
     rt = { workstreamId: workstream.id, driver, turnKey: null, needsPreamble: true, policy: driverPolicy, network, lastActivity: this.now(), stopping: false };
     this.runtimes.set(agent.id, rt);
+    const registered = rt;
+    // Only the OS exit releases the writer slot (a lost transport or a timed-out close does not).
+    void driver.exitConfirmed?.then(() => this.onProcessExited(agent.id, registered));
     return rt;
   }
 
@@ -682,29 +704,43 @@ export class WorkstreamAgentRunner {
   private onDriverExit(agentId: string, rt: AgentRuntime, reason: string): void {
     if (this.runtimes.get(agentId) !== rt) return;
     if (rt.stopping) {
-      // The host is stopping this process: its exit only settles the stop (the stopper owns the state).
-      this.runtimes.delete(agentId);
+      // The host is stopping this process: the stopper owns the state; the slot frees on the OS exit.
       this.release(this.turnWaiters, agentId);
       return;
     }
-    this.runtimes.delete(agentId);
-    this.deps.revokeCredentials(agentId);
+    // The transport ended (or the process died). It stays registered as a possible writer until the
+    // OS confirms the exit, so no new process starts and no outcome check runs meanwhile (I1/I4).
+    rt.stopping = true;
+    if (rt.driver.processExited) this.runtimes.delete(agentId);
     void rt.driver.close(true).catch(() => undefined);
+    this.release(this.turnWaiters, agentId);
+    this.onUnexpectedExitBookkeeping(agentId, rt, reason);
+  }
+
+  /** The OS confirmed the process gone: the writer slot of that runtime is free. */
+  private onProcessExited(agentId: string, rt: AgentRuntime): void {
+    if (this.runtimes.get(agentId) !== rt) return;
+    this.runtimes.delete(agentId);
+    this.release(this.turnWaiters, agentId);
+    if (!rt.stopping) {
+      // Exited without a host stop or a transport notice: same as an unexpected exit.
+      rt.stopping = true;
+      this.onUnexpectedExitBookkeeping(agentId, rt, 'process exited');
+    }
+  }
+
+  private onUnexpectedExitBookkeeping(agentId: string, rt: AgentRuntime, reason: string): void {
+    this.deps.revokeCredentials(agentId);
     this.declineHeld(agentId, 'agent process exited');
     const midTurn = rt.turnKey !== null;
     rt.turnKey = null;
     const timeline = this.workerTimelines.get(agentId);
     if (midTurn) timeline?.endActiveTurn('failed', reason);
     timeline?.setMeta({ alive: false });
-    this.release(this.turnWaiters, agentId);
     const agent = this.deps.store.getAgent(rt.workstreamId, agentId);
     if (!agent || agent.archived === 'computer-deleted' || this.deps.store.isWorkstreamReadOnly(rt.workstreamId)) return;
-    if (midTurn) {
-      // Nobody saw how the turn ended: sticky unknown outcome, never re-sent (I4).
-      this.deps.store.markAgentOutcomeUnknown(rt.workstreamId, agentId, `${agent.cliId} 进程在本轮中退出：${reason}`);
-    } else if (agent.status !== 'idle' || agent.waitingOn) {
-      this.deps.store.updateAgent(rt.workstreamId, agentId, { status: 'idle', waitingOn: null, lastError: reason });
-    }
+    if (midTurn) this.deps.store.markAgentOutcomeUnknown(rt.workstreamId, agentId, `${agent.cliId} 进程在本轮中退出：${reason}`);
+    else if (agent.status !== 'idle' || agent.waitingOn) this.deps.store.updateAgent(rt.workstreamId, agentId, { status: 'idle', waitingOn: null, lastError: reason });
   }
 
   private release(waiters: Map<string, Array<() => void>>, agentId: string): void {
@@ -811,10 +847,14 @@ export class WorkstreamAgentRunner {
     if (headRes.exitCode !== 0 && headRes.exitCode !== 1) throw unmeasurable(`无法读取 HEAD（退出码 ${headRes.exitCode}）`);
     const head = headRes.exitCode === 0 ? headRes.stdout.trim() || null : null;
     const range = head ? ['HEAD'] : [];
-    const diff = await git(['-c', 'core.quotepath=false', 'diff', '--binary', ...range], 16 * 1024 * 1024);
-    if (diff.exitCode !== 0 || diff.truncated) throw unmeasurable(diff.truncated ? 'git diff 输出超过上限被截断' : `git diff 退出码 ${diff.exitCode}`);
+    // The index and the working tree are bound separately: two `MM` states whose staged content
+    // differs must not share a hash. Either diff failing or truncating fails the measurement.
+    const staged = await git(['-c', 'core.quotepath=false', 'diff', '--cached', '--binary', '--no-ext-diff'], 16 * 1024 * 1024);
+    if (staged.exitCode !== 0 || staged.truncated) throw unmeasurable(staged.truncated ? 'git diff --cached 输出超过上限被截断' : `git diff --cached 退出码 ${staged.exitCode}`);
+    const unstaged = await git(['-c', 'core.quotepath=false', 'diff', '--binary', '--no-ext-diff'], 16 * 1024 * 1024);
+    if (unstaged.exitCode !== 0 || unstaged.truncated) throw unmeasurable(unstaged.truncated ? 'git diff 输出超过上限被截断' : `git diff 退出码 ${unstaged.exitCode}`);
     const stat = await git(['-c', 'core.quotepath=false', 'diff', '--stat', ...range]);
-    const hash = createHash('sha256').update(status.stdout).update('\0').update(diff.stdout).update('\0');
+    const hash = createHash('sha256').update(status.stdout).update('\0index\0').update(staged.stdout).update('\0worktree\0').update(unstaged.stdout).update('\0');
     // `-z` entries are `XY path`, NUL-separated and never quoted (renames add the source as its own entry).
     const entries = status.stdout.split('\0').filter(Boolean);
     for (const entry of entries) {
@@ -823,12 +863,14 @@ export class WorkstreamAgentRunner {
       const file = join(cwd, rel);
       hash.update(`\0${rel}\0`);
       try {
-        const info = statSync(file);
-        if (info.isFile()) await hashFileInto(hash, file, info.size);
+        // Never follow a symlink (it may point outside the worktree): bind its literal target instead.
+        const info = lstatSync(file);
+        if (info.isSymbolicLink()) hash.update(`symlink:${readlinkSync(file)}`);
+        else if (info.isFile()) await hashFileInto(hash, file, info.size);
         else hash.update(`${info.isDirectory() ? 'dir' : 'other'}:${info.size}`);
       } catch (error) {
-        if ((error as NodeJS.ErrnoException | null)?.code === 'ENOENT') hash.update('missing');
-        else throw unmeasurable(`无法读取未跟踪文件 ${rel}`);
+        // A path that vanished while measuring means the tree is still changing: measure again later.
+        throw unmeasurable((error as NodeJS.ErrnoException | null)?.code === 'ENOENT' ? `未跟踪文件 ${rel} 在测量中消失` : `无法读取未跟踪文件 ${rel}`);
       }
     }
     const statusText = entries.join('\n');
@@ -996,12 +1038,16 @@ export class WorkstreamAgentRunner {
     rt.stopping = true;
     const midTurn = rt.turnKey !== null;
     const run = (async () => {
+      let closeError: unknown = null;
       try {
         await rt.driver.close(true);
       } catch (error) {
-        if (rt.driver.alive) {
-          throw new WorkstreamError('operation_rejected', `无法确认 Agent 进程已退出：${error instanceof Error ? error.message : String(error)}`, { reason: 'stop_unconfirmed' });
-        }
+        closeError = error;
+      }
+      // `close()` resolving (or `alive` turning false) is not proof: wait for the OS exit itself.
+      if (!await waitForProcessExit(rt.driver, EXIT_CONFIRM_MS)) {
+        const detail = closeError instanceof Error ? `：${closeError.message}` : '';
+        throw new WorkstreamError('operation_rejected', `无法确认 Agent 进程已退出${detail}；写入栅栏保持关闭，稍后会自动重试。`, { reason: 'stop_unconfirmed' });
       }
       if (this.runtimes.get(agentId) === rt) this.runtimes.delete(agentId);
       rt.turnKey = null;
@@ -1064,11 +1110,10 @@ export class WorkstreamAgentRunner {
       }
       // The provider could not stop the turn: stop the process and wait until it has exited.
       await this.stopInstance(agentId, rt, opts.reason ?? 'interrupted');
-      const agent = this.deps.store.getAgent(workstreamId, agentId);
-      if (agent && !agent.lastOutcomeUnknown && !this.deps.store.isWorkstreamReadOnly(workstreamId)) {
-        this.deps.store.updateAgent(workstreamId, agentId, {
-          status: 'idle', waitingOn: null, pendingMessageCount: 0, lastError: '本轮已被中断（进程已停止，会话与工作区保留）。',
-        });
+      // No turn-completion receipt: the host cannot know how far a multi-step write got, so the
+      // outcome is sticky-unknown (I4) even though the process is confirmed gone.
+      if (this.deps.store.getAgent(workstreamId, agentId) && !this.deps.store.isWorkstreamReadOnly(workstreamId)) {
+        this.deps.store.markAgentOutcomeUnknown(workstreamId, agentId, '本轮被强制中断（进程已停止，会话与工作区保留）；续做前须 InspectAgentOutcome + ackToken 或由人确认。');
       }
       this.bumpTimeline(agentId, `process stopped to interrupt the turn (${opts.reason ?? 'interrupt'})`);
       return { interrupted: true, via: 'process' as const, dropped };
@@ -1118,8 +1163,19 @@ export class WorkstreamAgentRunner {
       this.deps.revokeCredentials(agentId);
     }
     await Promise.all(runtimes.map(([, rt]) => rt.driver.close(true).catch(() => undefined)));
-    this.runtimes.clear();
-    for (const [agentId] of runtimes) this.release(this.turnWaiters, agentId);
+    const unconfirmed: string[] = [];
+    await Promise.all(runtimes.map(async ([agentId, rt]) => {
+      if (await waitForProcessExit(rt.driver, EXIT_CONFIRM_MS)) {
+        if (this.runtimes.get(agentId) === rt) this.runtimes.delete(agentId);
+        this.release(this.turnWaiters, agentId);
+      } else {
+        unconfirmed.push(agentId);
+      }
+    }));
+    // Never clear the table on a failed shutdown: what is left may still be writing.
+    if (unconfirmed.length) {
+      throw new WorkstreamError('operation_rejected', `关闭时无法确认 ${unconfirmed.length} 个子 Agent 进程已退出：${unconfirmed.join(', ')}`, { reason: 'stop_unconfirmed', agentIds: unconfirmed });
+    }
   }
 }
 

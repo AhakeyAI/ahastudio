@@ -224,7 +224,7 @@ export type WorkstreamAgentPatch = Partial<Pick<WorkstreamAgent,
   | 'pendingMessageCount'
 >>;
 
-const GATED_AGENT_FIELDS = new Set(['lastOutcomeUnknown', 'outcomeInspection', 'archived', 'archivedAt', 'id', 'workstreamId', 'role', 'handle', 'createdAt', 'hostId']);
+const GATED_AGENT_FIELDS = new Set(['lastOutcomeUnknown', 'lastOutcomeUnknownAt', 'outcomeInspection', 'archived', 'archivedAt', 'id', 'workstreamId', 'role', 'handle', 'createdAt', 'hostId']);
 
 /** Why a wake is being attempted; every intent is gated the same way while the outcome is unknown. */
 export type AgentWakeIntent = 'message' | 'mention' | 'system' | 'retry' | 'revive';
@@ -472,6 +472,7 @@ export class WorkstreamStore {
         let changed = false;
         if (agent.status === 'running') {
           agent.lastOutcomeUnknown = true;
+          agent.lastOutcomeUnknownAt = at;
           agent.lastError = CRASH_OUTCOME_MESSAGE;
           crashed.push(agent);
           changed = true;
@@ -984,6 +985,7 @@ export class WorkstreamStore {
     const agent = this.requireAgent(workstreamId, agentId);
     const updated = this.runMutation(workstreamId, () => {
       agent.lastOutcomeUnknown = true;
+      agent.lastOutcomeUnknownAt = this.nowIso();
       agent.outcomeInspection = null;
       agent.status = 'idle';
       agent.waitingOn = null;
@@ -1031,6 +1033,7 @@ export class WorkstreamStore {
       agent.archivedAt = this.nowIso();
       if (interrupted) {
         agent.lastOutcomeUnknown = true;
+        agent.lastOutcomeUnknownAt = this.nowIso();
         agent.lastError = '执行中被强制归档，本轮结果未知；请先核对改动再决定续做。';
       }
       agent.status = 'idle';
@@ -1153,6 +1156,7 @@ export class WorkstreamStore {
     }
     const updated = this.runMutation(workstreamId, () => {
       agent.lastOutcomeUnknown = false;
+      agent.lastOutcomeUnknownAt = null;
       agent.outcomeInspection = null;
       agent.lastError = null;
       agent.updatedAt = this.nowIso();

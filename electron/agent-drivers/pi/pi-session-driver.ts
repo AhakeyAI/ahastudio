@@ -103,6 +103,8 @@ export class PiSessionDriver implements AgentSessionDriver {
   }
 
   get alive(): boolean { return !this.disconnected && !this.stopping; }
+  get processExited(): boolean { return this.proc.processExited; }
+  get exitConfirmed(): Promise<void> { return this.proc.exitConfirmed; }
   get busy(): boolean { return this.active !== null; }
   get closing(): boolean { return this.stopping; }
   /** Pi resumes from its session file, so that path is the provider session id. */

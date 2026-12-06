@@ -242,7 +242,7 @@ test('AgentSessionManager: a Workstream Orchestrator mounts the Workstream MCP (
     await manager.dispose();
     rmSync(dir, { force: true, recursive: true });
   });
-  const session = await manager.create({ cwd, policy: 'workspace-write', workstreamId: 'ws_abc123' });
+  const session = await manager.create({ cwd, policy: 'workspace-write', workstreamId: 'ws_abc123', sessionRole: 'orchestrator' });
   assert.deepEqual(
     [launches[0].orchestration, launches[0].workstreamId, launches[0].swarmLobby, launches[0].developerInstructions],
     [true, 'ws_abc123', undefined, '[workstream ws_abc123]'],

@@ -147,11 +147,16 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
 - Workstreams W2a wiring: `electron/workstream/` runs headless (store, tasks, space, runner, service, bridge,
   `workstream-verification.ts` for standalone task-agent `verify`, `workstream-view.ts` for renderer snapshots).
   The runner owns a per-agent single-writer stop fence (`stopInstance`, lifecycle holds for archive/interrupt);
-  never delete a runtime before `driver.close` confirms the exit, and refuse outcome checks while
-  `hasLiveWriter`. `main.ts` wraps `SwarmService` hooks with `workstreamService.swarmHooks(...)`; nested Swarms
-  never reach `SwarmCoordinatorBridge`. A Workstream Orchestrator is an `AgentSessionManager` session with
-  `workstreamId` (Workstream MCP, no Swarm lobby; `onSessionIdle` / `wakeSession` / `onPersonTurn`; legacy
-  `onSwarmCoordinatorIdle` / `wakeSwarm` stay as aliases). IPC: `electron/ipc/workstream.ts` (person identity
+  a runtime is released only on the driver's OS-level exit confirmation (`processExited` / `exitConfirmed`;
+  a lost transport or a timed-out `close()` never counts), and outcome checks are refused while
+  `hasLiveWriter`. A force-killed `InterruptAgent` marks the outcome unknown. `main.ts` wraps `SwarmService` hooks with `workstreamService.swarmHooks(...)`; nested Swarms
+  never reach `SwarmCoordinatorBridge`. Sessions carry `workstreamId` (owner, D1) and `sessionRole`; only
+  `sessionRole: 'orchestrator'` gets the Workstream MCP (no Swarm lobby; `onSessionIdle` / `wakeSession` /
+  `onPersonTurn(submittedAt)`; legacy `onSwarmCoordinatorIdle` / `wakeSwarm` stay as aliases). Person
+  confirmations count from the message's original `queuedAt`; host-composed text is a system turn.
+  `WorkstreamSessionSync` persists the Orchestrator's `running` state and pushes its tier into the
+  Workstream and its nested Swarms. With Workstreams on, sessions live in `<userData>/workstreams/agent-sessions.json`;
+  the old `agent-sessions.json` is imported read-only once and never written. IPC: `electron/ipc/workstream.ts` (person identity
   only, strict zod); renderer: `src/lib/workstream-transport.ts` / `workstream-client.ts` / `workstream-ui-model.ts`
   and `src/components/workstream/`. `orchestration.workstreamsEnabled: false` is the rollback switch.
   Tests: `tests/workstream-{runtime-mcp,swarm-bridge,ipc-transport,ui-models}.test.mjs`.

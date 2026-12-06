@@ -39,11 +39,13 @@ export interface AgentSessionInfo {
   orchestration: boolean;
   /** Coordinates this Swarm 2.0 session through the Swarm MCP server instead (never with `orchestration`). */
   swarmId?: string | null;
-  /**
-   * The resident Orchestrator of this Workstream: launched with the Workstream MCP server and its
-   * instructions, never with the Swarm lobby (nested Swarms are hot-bound by the Workstream host).
-   */
+  /** The Workstream this conversation belongs to (D1: every session has one while Workstreams are on). */
   workstreamId?: string | null;
+  /**
+   * Its role there. Only `orchestrator` is launched with the Workstream MCP server and instructions
+   * (never the Swarm lobby); `standalone` / `member` conversations behave like plain S2 sessions.
+   */
+  sessionRole?: 'orchestrator' | 'member' | 'standalone' | null;
   providerSessionId: string | null;
   status: AgentSessionStatus;
   error: string | null;
@@ -73,12 +75,19 @@ export interface QueuedMessage {
   policy?: AgentSessionPolicy;
   network?: boolean;
   freshContext?: boolean;
+  /** When the person submitted it (kept through the queue: confirmations are judged by this time). */
   queuedAt: number;
+  /** Composed by the host (e.g. a Swarm start notice), never the person's own words. */
+  hostComposed?: boolean;
 }
 
 type MessageInput = {
   text: string; model?: string | null; effort?: string | null; policy?: AgentSessionPolicy; network?: boolean;
   freshContext?: boolean; attachments?: readonly AgentTurnAttachment[];
+  /** Original submission time (a dequeued message keeps the time it was queued). */
+  submittedAt?: number;
+  /** Host-composed text: runs as a system turn and never counts as the person's message. */
+  hostComposed?: boolean;
 };
 
 // The queue lives only as long as the process: after a restart nothing is sent on its own.
@@ -116,6 +125,10 @@ interface Session {
   unsyncedName: string | null;
   /** Events of the live process, so orchestration can ask the person inside the running turn. */
   events?: AgentSessionEvents;
+  /** When the person submitted the message behind the running turn (not when it was dequeued). */
+  turnSubmittedAt?: number;
+  /** The Workstream the live process was launched to orchestrate (its MCP server), if any. */
+  launchedWorkstreamId?: string | null;
 }
 
 export interface AgentSessionManagerDependencies {
@@ -145,8 +158,17 @@ export interface AgentSessionManagerDependencies {
   onSessionIdle?: (sessionId: string) => void;
   /** Orchestrator rules for a Workstream conversation; without it Workstream binding is unavailable. */
   workstreamInstructions?: (sessionId: string, workstreamId: string) => string;
-  /** The person's own message started a turn (any session); system wakes never call this. */
-  onPersonTurn?: (sessionId: string) => void;
+  /** Whether Workstreams are on now; off ignores Workstream roles so stored sessions fall back to plain S2. */
+  workstreamsEnabled?: () => boolean;
+  /** The Workstream a new or adopted session belongs to when none is given (D1: the active one). */
+  defaultWorkstreamId?: () => string | null;
+  /** Pre-Workstream `agent-sessions.json`: read once, only when `storageFile` does not exist yet; never written. */
+  legacyStorageFile?: () => string;
+  /**
+   * The person's own message started a turn (any session); system wakes and host-composed text
+   * never call this. `submittedAt` is when the person submitted it, not when the queue released it.
+   */
+  onPersonTurn?: (sessionId: string, submittedAt: number) => void;
   /** Coordinator rules for an orchestrating session's conversation; without it orchestration mode is unavailable. */
   coordinatorInstructions?: (sessionId: string, options: { policy: AgentSessionPolicy; provider: AgentProvider }) => string;
   /** A session stopped coordinating (switched off or closed); its pending orchestration state can go. */
@@ -218,18 +240,20 @@ export class AgentSessionManager {
 
   async create(input: {
     cwd: string; policy: AgentSessionPolicy; model?: string | null; effort?: string | null; network?: boolean;
-    title?: string; provider?: AgentProvider; workstreamId?: string;
+    title?: string; provider?: AgentProvider; workstreamId?: string; sessionRole?: 'orchestrator' | 'member' | 'standalone';
   }): Promise<AgentSessionInfo> {
     const provider = normalizeDriverId(input.provider);
     const capabilities = driverCapabilities(provider);
-    if (input.workstreamId && (!capabilities.orchestration || !this.deps.workstreamInstructions)) {
+    if (input.sessionRole === 'orchestrator' && (!input.workstreamId || !capabilities.orchestration || !this.workstreamsOn())) {
       throw new Error('当前会话驱动不能作为 Workstream Orchestrator');
     }
+    const owner = this.ownerFor(input.workstreamId);
     const info: AgentSessionInfo = {
       id: `agent-session-${randomUUID()}`, provider, capabilities, handoff: null, title: input.title?.trim() || '', cwd: input.cwd,
       model: input.model ?? null, effort: capabilities.efforts ? input.effort ?? null : null,
       policy: supportedPolicy(provider, input.policy), network: capabilities.network && (input.network ?? false),
-      orchestration: false, ...(input.workstreamId ? { workstreamId: input.workstreamId } : {}),
+      orchestration: false,
+      ...(owner ? { workstreamId: owner, sessionRole: input.sessionRole ?? 'standalone' } : {}),
       providerSessionId: null, status: 'starting', error: null, pendingQuestions: [],
       queued: [], queuePaused: false, goal: null, createdAt: this.now(),
     };
@@ -255,7 +279,8 @@ export class AgentSessionManager {
     const info: AgentSessionInfo = {
       id, provider: 'codex', capabilities: driverCapabilities('codex'), handoff: null, title: input.title.trim(), cwd: input.cwd,
       model: input.model ?? null, effort: input.effort ?? null, policy: input.policy, network: false,
-      orchestration: false, providerSessionId: input.providerSessionId, status: 'suspended', error: null,
+      orchestration: false, ...(this.ownerFor(undefined) ? { workstreamId: this.ownerFor(undefined), sessionRole: 'standalone' as const } : {}),
+      providerSessionId: input.providerSessionId, status: 'suspended', error: null,
       pendingQuestions: [], queued: [], queuePaused: false, goal: null, createdAt: this.now(),
     };
     const session = this.track(info, input.timeline(id));
@@ -273,6 +298,7 @@ export class AgentSessionManager {
   async send(id: string, input: MessageInput): Promise<TurnDelivery> {
     const session = this.sessions.get(id);
     const text = input.text.trim();
+    const submittedAt = input.submittedAt ?? this.now();
     if (!session) return { status: 'not_accepted', reason: 'Session not found' };
     if (!text && !input.attachments?.length) return { status: 'not_accepted', reason: 'Message is empty' };
     const { info } = session;
@@ -370,9 +396,10 @@ export class AgentSessionManager {
       const firstSkill = input.attachments?.find((item) => item.type === 'skill');
       session.info.title = (text.split('\n')[0] || (firstSkill?.type === 'skill' ? `$${firstSkill.name}` : '附件')).slice(0, 60);
     }
-    const delivery = await this.startTurn(session, text, input);
-    if (delivery.status === 'accepted' && session.info.orchestration) this.deps.onUserTurn?.(id);
-    if (delivery.status === 'accepted') this.deps.onPersonTurn?.(id);
+    session.turnSubmittedAt = input.hostComposed ? undefined : submittedAt;
+    const delivery = await this.startTurn(session, text, input, input.hostComposed ? 'system' : undefined);
+    if (delivery.status === 'accepted' && session.info.orchestration && !input.hostComposed) this.deps.onUserTurn?.(id);
+    if (delivery.status === 'accepted' && !input.hostComposed) this.deps.onPersonTurn?.(id, submittedAt);
     // Codex may refuse to name a thread before its first turn; try again once it has one.
     if (delivery.status === 'accepted' && session.unsyncedName) void this.syncName(session);
     return delivery;
@@ -404,7 +431,8 @@ export class AgentSessionManager {
       ...(input.policy ? { policy: input.policy } : {}),
       ...(input.network !== undefined ? { network: input.network } : {}),
       ...(input.freshContext ? { freshContext: true } : {}),
-      queuedAt: this.now(),
+      ...(input.hostComposed ? { hostComposed: true } : {}),
+      queuedAt: input.submittedAt ?? this.now(),
     });
     this.sessionsChanged();
     return { ok: true, queued: true };
@@ -439,9 +467,9 @@ export class AgentSessionManager {
     if (!idle && !this.resumable(session)) return false;
     const next = info.queued.shift()!;
     this.sessionsChanged();
-    const { id: _id, queuedAt: _at, ...message } = next;
+    const { id: _id, queuedAt, ...message } = next;
     // send() moves the status off idle before its first await, so nothing else takes this turn.
-    void this.send(info.id, message).then((delivery) => {
+    void this.send(info.id, { ...message, submittedAt: queuedAt }).then((delivery) => {
       if (delivery.status === 'accepted' || !this.sessions.has(info.id)) return;
       info.queuePaused = true;
       this.sessionsChanged();
@@ -689,14 +717,19 @@ export class AgentSessionManager {
 
   /** Who started the running turn and when (Swarm chat confirmations accept only the person's turns). */
   activeTurnOrigin(id: string): { origin: 'person' | 'system'; startedAt: number; prompt: string } | null {
-    const turn = this.sessions.get(id)?.timeline.activeTurn;
-    return turn ? { origin: turn.origin === 'system' ? 'system' : 'person', startedAt: turn.startedAt, prompt: turn.prompt } : null;
+    const session = this.sessions.get(id);
+    const turn = session?.timeline.activeTurn;
+    if (!turn) return null;
+    // A person turn counts from when the person submitted the message, never from when a queue released it.
+    return turn.origin === 'system'
+      ? { origin: 'system', startedAt: turn.startedAt, prompt: turn.prompt }
+      : { origin: 'person', startedAt: Math.min(session!.turnSubmittedAt ?? turn.startedAt, turn.startedAt), prompt: turn.prompt };
   }
 
   /** Whether a Swarm coordinator or Workstream Orchestrator session can take a system turn now (no turn, request, or queue). */
   sessionIdle(id: string): boolean {
     const session = this.sessions.get(id);
-    if (!session || !(session.info.swarmId || session.info.workstreamId) || session.info.handoff) return false;
+    if (!session || !(session.info.swarmId || this.orchestratorOf(session.info)) || session.info.handoff) return false;
     const { info, driver } = session;
     return info.status === 'idle' && Boolean(driver?.alive) && !driver?.busy && session.requests.size === 0 &&
       !(info.queued.length && !info.queuePaused);
@@ -728,7 +761,7 @@ export class AgentSessionManager {
     const session = this.sessions.get(id);
     const text = prompt.trim();
     if (!session || !text) return { status: 'not_accepted', reason: 'Nothing to deliver' };
-    if (!this.sessionIdle(id) && session.info.workstreamId && !this.sessionBusy(id) && this.resumable(session)) {
+    if (!this.sessionIdle(id) && this.orchestratorOf(session.info) && !this.sessionBusy(id) && this.resumable(session)) {
       await this.connect(session, true);
     }
     if (!this.sessionIdle(id)) return { status: 'not_accepted', reason: 'Session is not idle for a system turn' };
@@ -750,8 +783,9 @@ export class AgentSessionManager {
     const session = this.sessions.get(id);
     if (!session) return { ok: false, error: '会话不存在' };
     const { info } = session;
-    if ((info.workstreamId ?? null) === workstreamId) return { ok: true };
-    if (workstreamId && (!info.capabilities.orchestration || !this.deps.workstreamInstructions)) {
+    const launchedMatches = !session.driver?.alive || (session.launchedWorkstreamId ?? null) === workstreamId;
+    if ((this.orchestratorOf(info) ?? null) === workstreamId && launchedMatches) return { ok: true };
+    if (workstreamId && (!info.capabilities.orchestration || !this.workstreamsOn())) {
       return { ok: false, error: '当前会话驱动不能作为 Workstream Orchestrator' };
     }
     if (info.handoff) return { ok: false, error: '会话正在终端中继续，回到这里后才能绑定 Workstream' };
@@ -759,11 +793,16 @@ export class AgentSessionManager {
       return { ok: false, error: '请等本轮结束后再绑定 Workstream' };
     }
     if (info.status === 'closed') return { ok: false, error: '这个会话已经结束' };
-    const previous = { workstreamId: info.workstreamId ?? null, swarmId: info.swarmId ?? null, orchestration: info.orchestration };
+    const previous = { workstreamId: info.workstreamId ?? null, sessionRole: info.sessionRole ?? null, swarmId: info.swarmId ?? null, orchestration: info.orchestration };
     if (info.orchestration) this.deps.onCoordinatorEnded?.(id);
     info.orchestration = false;
     info.swarmId = null;
-    info.workstreamId = workstreamId;
+    if (workstreamId) {
+      info.workstreamId = workstreamId;
+      info.sessionRole = 'orchestrator';
+    } else if (info.sessionRole === 'orchestrator') {
+      info.sessionRole = 'standalone';
+    }
     const driver = session.driver;
     if (!driver?.alive) {
       this.sessionsChanged();
@@ -792,7 +831,7 @@ export class AgentSessionManager {
     if (!session) return { ok: false, error: '会话不存在' };
     const { info } = session;
     if ((info.swarmId ?? null) === swarmId) return { ok: true };
-    if (info.workstreamId) return { ok: false, error: 'Workstream Orchestrator 的嵌套 Swarm 由 Workstream 热绑定（StartTaskSwarm / /swarm），不在这里切换' };
+    if (this.orchestratorOf(info)) return { ok: false, error: 'Workstream Orchestrator 的嵌套 Swarm 由 Workstream 热绑定（StartTaskSwarm / /swarm），不在这里切换' };
     if (swarmId && !info.capabilities.orchestration) return { ok: false, error: '当前会话驱动不支持作为 Swarm 协调者' };
     if (swarmId && !this.deps.swarmInstructions) return { ok: false, error: 'Swarm 当前不可用' };
     if (info.handoff) return { ok: false, error: '会话正在终端中继续，回到这里后才能启动 Swarm' };
@@ -898,7 +937,7 @@ export class AgentSessionManager {
     if (info.orchestration === enabled) return { ok: true };
     if (enabled && !info.capabilities.orchestration) return { ok: false, error: '当前会话驱动不支持编排模式' };
     if (enabled && info.swarmId) return { ok: false, error: '这个会话正在协调 Swarm，不能同时开启旧版编排模式' };
-    if (enabled && info.workstreamId) return { ok: false, error: '这个会话是 Workstream Orchestrator，不能同时开启旧版编排模式' };
+    if (enabled && this.orchestratorOf(info)) return { ok: false, error: '这个会话是 Workstream Orchestrator，不能同时开启旧版编排模式' };
     if (enabled && !this.deps.coordinatorInstructions) return { ok: false, error: '编排模式当前不可用' };
     if (info.handoff) return { ok: false, error: '会话正在终端中继续，回到这里后才能切换编排模式' };
     if (info.status === 'starting' || info.status === 'running' || session.driver?.busy || session.requests.size > 0) {
@@ -1076,7 +1115,7 @@ export class AgentSessionManager {
     if (info.handoff) return { ok: false, error: '这个会话已经在终端中继续' };
     if (info.orchestration) return { ok: false, error: '请先关闭编排模式，再在终端中继续' };
     if (info.swarmId) return { ok: false, error: '这个会话正在协调 Swarm，不能在终端中继续' };
-    if (info.workstreamId) return { ok: false, error: 'Workstream Orchestrator 会话不能在终端中继续' };
+    if (this.orchestratorOf(info)) return { ok: false, error: 'Workstream Orchestrator 会话不能在终端中继续' };
     if (!info.providerSessionId || !session.hasTurns) return { ok: false, error: '请先发送至少一条消息，终端才能接着这个会话' };
     if (info.status === 'starting' || info.status === 'running' || session.driver?.busy || session.requests.size > 0) {
       return { ok: false, error: '请等本轮结束后再在终端中继续' };
@@ -1134,7 +1173,7 @@ export class AgentSessionManager {
     if (resume) this.sessionsChanged();
     const generation = ++session.generation;
     try {
-      const workstreamId = info.workstreamId && this.deps.workstreamInstructions ? info.workstreamId : null;
+      const workstreamId = this.orchestratorOf(info);
       const swarmId = !workstreamId && info.swarmId && this.deps.swarmInstructions ? info.swarmId : null;
       const lobby = !workstreamId && !swarmId && this.lobbyFor(info);
       const orchestration = info.orchestration || Boolean(workstreamId) || Boolean(swarmId) || lobby;
@@ -1161,6 +1200,7 @@ export class AgentSessionManager {
       });
       session.launchedPolicy = info.policy;
       session.launchedSwarmMcp = Boolean(swarmId) || lobby;
+      session.launchedWorkstreamId = workstreamId;
       info.provider = session.driver.provider;
       info.providerSessionId = await session.driver.open({
         cwd: info.cwd, model: info.model, policy: info.policy, network: info.network,
@@ -1190,15 +1230,30 @@ export class AgentSessionManager {
     this.coordinatorSettled(session);
   }
 
+  private workstreamsOn(): boolean {
+    return Boolean(this.deps.workstreamInstructions) && this.deps.workstreamsEnabled?.() !== false;
+  }
+
+  /** The Workstream this session orchestrates, or null (not an Orchestrator, or Workstreams are off). */
+  private orchestratorOf(info: AgentSessionInfo): string | null {
+    return this.workstreamsOn() && info.sessionRole === 'orchestrator' && info.workstreamId ? info.workstreamId : null;
+  }
+
+  /** D1 ownership for a new session: the given Workstream, else the active / default one while Workstreams are on. */
+  private ownerFor(workstreamId: string | undefined): string | null {
+    if (workstreamId) return workstreamId;
+    return this.workstreamsOn() ? this.deps.defaultWorkstreamId?.() ?? null : null;
+  }
+
   /** Plain conversations (no v1 orchestration, not a Workstream Orchestrator) get the Swarm MCP in lobby mode when enabled. */
   private lobbyFor(info: AgentSessionInfo): boolean {
-    return !info.orchestration && !info.workstreamId && info.capabilities.orchestration && Boolean(this.deps.swarmLobbyInstructions) &&
+    return !info.orchestration && !this.orchestratorOf(info) && info.capabilities.orchestration && Boolean(this.deps.swarmLobbyInstructions) &&
       this.deps.swarmLobby?.(info.id) === true;
   }
 
   private coordinatorSettled(session: Session): void {
     const idle = session.info.status === 'idle';
-    if (idle && (session.info.swarmId || session.info.workstreamId)) this.deps.onSessionIdle?.(session.info.id);
+    if (idle && (session.info.swarmId || this.orchestratorOf(session.info))) this.deps.onSessionIdle?.(session.info.id);
     if (session.info.swarmId && idle) this.deps.onSwarmCoordinatorIdle?.(session.info.id);
     if (session.info.orchestration && session.info.status === 'idle') this.deps.onCoordinatorIdle?.(session.info.id);
   }
@@ -1301,7 +1356,11 @@ export class AgentSessionManager {
   }
 
   private load(): void {
-    const file = this.deps.storageFile?.();
+    const own = this.deps.storageFile?.();
+    // First start with Workstreams: import the pre-Workstream file read-only (it is never written).
+    const legacy = own && !existsSync(own) ? this.deps.legacyStorageFile?.() : undefined;
+    const importing = Boolean(legacy && existsSync(legacy));
+    const file = importing ? legacy : own;
     if (!file || !existsSync(file)) return;
     let saved: SavedSession[] = [];
     let savedModels: Record<string, unknown> | null = null;
@@ -1332,6 +1391,11 @@ export class AgentSessionManager {
     for (const entry of saved) {
       if (!entry?.id || !AGENT_SESSION_ID.test(entry.id) || !entry.providerSessionId || !entry.timeline) continue;
       const { timeline, ...rest } = entry;
+      const role = rest.sessionRole === 'orchestrator' || rest.sessionRole === 'member' || rest.sessionRole === 'standalone'
+        ? rest.sessionRole
+        // Files from the first W2a build marked only Orchestrators with a workstreamId.
+        : typeof rest.workstreamId === 'string' ? 'orchestrator' : null;
+      const owner = typeof rest.workstreamId === 'string' ? rest.workstreamId : this.ownerFor(undefined);
       // Sessions saved before multiple drivers carry no provider (or a placeholder): they are Codex.
       const provider = normalizeDriverId(rest.provider);
       const capabilities = driverCapabilities(provider);
@@ -1341,9 +1405,10 @@ export class AgentSessionManager {
       const session = this.track({
         ...rest, provider, capabilities, handoff, policy: supportedPolicy(provider, rest.policy),
         network: capabilities.network && rest.network === true,
-        orchestration: capabilities.orchestration && rest.orchestration === true && !rest.swarmId && !rest.workstreamId,
-        swarmId: capabilities.orchestration && typeof rest.swarmId === 'string' && !rest.workstreamId ? rest.swarmId : null,
-        workstreamId: capabilities.orchestration && typeof rest.workstreamId === 'string' ? rest.workstreamId : null,
+        orchestration: capabilities.orchestration && rest.orchestration === true && !rest.swarmId && role !== 'orchestrator',
+        swarmId: capabilities.orchestration && typeof rest.swarmId === 'string' && role !== 'orchestrator' ? rest.swarmId : null,
+        workstreamId: owner,
+        sessionRole: owner ? (role === 'orchestrator' && !capabilities.orchestration ? 'standalone' : role ?? 'standalone') : null,
         status: 'suspended', error: null, pendingQuestions: [], queued: [], queuePaused: false, goal: null,
       }, timeline);
       session.timeline.setMeta({ alive: false });
@@ -1355,9 +1420,9 @@ export class AgentSessionManager {
     const saved = [...this.sessions.values()]
       .filter((session) => session.info.providerSessionId)
       .sort((a, b) => b.info.createdAt - a.info.createdAt);
-    const plain = saved.filter((session) => !session.info.workstreamId).slice(0, MAX_SAVED_SESSIONS);
+    const plain = saved.filter((session) => session.info.sessionRole !== 'orchestrator').slice(0, MAX_SAVED_SESSIONS);
     const sessions: SavedSession[] = saved
-      .filter((session) => session.info.workstreamId || plain.includes(session))
+      .filter((session) => session.info.sessionRole === 'orchestrator' || plain.includes(session))
       .map(({ info, timeline }) => {
         const {
           status: _status, error: _error, pendingQuestions: _questions, queued: _queued, queuePaused: _paused, goal: _goal,

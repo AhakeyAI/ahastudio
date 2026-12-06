@@ -15,6 +15,8 @@ import { orchestrationClient } from '../lib/orchestration-client';
 import { openSwarmPanel } from '../lib/swarm-client';
 import { getSwarmTransport } from '../lib/swarm-transport';
 import { getWorkstreamTransport } from '../lib/workstream-transport';
+import { workstreamClient, WorkstreamScopeContext } from '../lib/workstream-client';
+import { activeNestedSwarmId } from '../lib/workstream-ui-model';
 import { stageWindowStore, type StageWindow } from '../lib/stage-window-store';
 import { terminalSessionStore } from '../lib/terminal-session-store';
 import {
@@ -534,12 +536,22 @@ export function AgentSessionView({ win, onNotify }: { win: StageWindow; onNotify
     );
   }, [sessionId, onNotify]);
 
+  // Workstream role only while the host serves Workstreams (`workstreamsEnabled`); otherwise plain S2.
+  const workstreamState = useSyncExternalStore(workstreamClient.subscribe, workstreamClient.getSnapshot);
+  const orchestratorOf = workstreamState.available && info?.sessionRole === 'orchestrator' ? info.workstreamId ?? null : null;
+  const scopeWorkstreamId = workstreamState.available ? info?.workstreamId ?? null : null;
+  useEffect(() => (scopeWorkstreamId ? workstreamClient.watchSpace(scopeWorkstreamId) : undefined), [scopeWorkstreamId]);
+  // A nested /teamwork blueprint is confirmed in chat through the existing dock (actions stay gated by the host).
+  const nestedSwarmId = orchestratorOf && !workstreamClient.spaceSnapshot(orchestratorOf)?.readOnly
+    ? activeNestedSwarmId(workstreamClient.spaceSnapshot(orchestratorOf)?.swarms)
+    : null;
   const runSwarmCommand = useCallback(async (mode: 'swarm' | 'teamwork', objective: string) => {
     if (!sessionId) return false;
     setBusy('swarm');
     try {
-      // A Workstream Orchestrator mounts nested Swarms through its Workstream (zero-restart hot bind).
-      const workstreamId = info?.workstreamId;
+      // A Workstream Orchestrator mounts nested Swarms through its Workstream (zero-restart hot bind);
+      // with Workstreams off the same conversation falls back to the plain S2 Swarm IPC.
+      const workstreamId = orchestratorOf;
       const res = workstreamId
         ? await getWorkstreamTransport().startSwarm({ workstreamId, mode, objective })
         : await getSwarmTransport().start({ sessionId, mode, objective });
@@ -554,8 +566,8 @@ export function AgentSessionView({ win, onNotify }: { win: StageWindow; onNotify
     } finally {
       setBusy(null);
     }
-  }, [sessionId, info?.workstreamId, onNotify, scroll]);
-  const canSwarm = caps.orchestration && Boolean(info?.workstreamId ? window.vibeMeet?.workstream : window.vibeMeet?.swarm);
+  }, [sessionId, orchestratorOf, onNotify, scroll]);
+  const canSwarm = caps.orchestration && Boolean(orchestratorOf ? window.vibeMeet?.workstream : window.vibeMeet?.swarm);
 
   const slashControl = useMemo<ComposerSlashControl | undefined>(() => {
     if (!direct || !sessionId || !info || info.status === 'closed') return undefined;
@@ -617,6 +629,7 @@ export function AgentSessionView({ win, onNotify }: { win: StageWindow; onNotify
         : info.status === 'starting' ? '正在启动会话…' : '发一条消息开始。';
 
   return (
+    <WorkstreamScopeContext.Provider value={scopeWorkstreamId}>
     <AgentSessionContext.Provider value={session}>
       <SessionDisclosureContext.Provider value={disclosures}>
         <SessionReplyRevealsContext.Provider value={replyReveals}>
@@ -738,8 +751,11 @@ export function AgentSessionView({ win, onNotify }: { win: StageWindow; onNotify
           {direct && sessionId && info?.swarmId && info.status !== 'closed' && (
             <SwarmSessionDock sessionId={sessionId} swarmId={info.swarmId} {...(onNotify ? { onNotify } : {})} />
           )}
-          {direct && info?.workstreamId && info.status !== 'closed' && (
-            <WorkstreamAskUserCard workstreamId={info.workstreamId} {...(onNotify ? { onNotify } : {})} />
+          {direct && sessionId && orchestratorOf && nestedSwarmId && info?.status !== 'closed' && (
+            <SwarmSessionDock sessionId={sessionId} swarmId={nestedSwarmId} {...(onNotify ? { onNotify } : {})} />
+          )}
+          {direct && orchestratorOf && info?.status !== 'closed' && (
+            <WorkstreamAskUserCard workstreamId={orchestratorOf} {...(onNotify ? { onNotify } : {})} />
           )}
           {direct && handoff && (
             <div className="asv-handoff" role="status">
@@ -826,5 +842,6 @@ export function AgentSessionView({ win, onNotify }: { win: StageWindow; onNotify
         </SessionReplyRevealsContext.Provider>
       </SessionDisclosureContext.Provider>
     </AgentSessionContext.Provider>
+    </WorkstreamScopeContext.Provider>
   );
 }

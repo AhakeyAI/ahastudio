@@ -32,7 +32,7 @@ import { routeNativeChatHref } from '../../lib/shared/native-chat/native-chat-hr
 import { markdownWordTokens } from '../../lib/shared/native-chat/native-chat-text-reveal';
 import { CodeBlock } from './SessionCode';
 import { FileText } from 'lucide-react';
-import { openWorkstreamDoc, openWorkstreamTask, workstreamClient } from '../../lib/workstream-client';
+import { openWorkstreamDoc, openWorkstreamTask, workstreamClient, WorkstreamScopeContext } from '../../lib/workstream-client';
 import { isWorkstreamHref, linkTaskRefs, parseDocumentHref, parseTaskHref, TASK_STATUS_LABELS, TASK_STATUS_TONES } from '../../lib/workstream-ui-model';
 import '../workstream/workstream.css';
 import { openSessionTarget, useAgentSession } from './session-context';
@@ -265,9 +265,11 @@ const activate = (open: () => void) => (event: KeyboardEvent) => {
 
 /** A `TASK-N` chip with the task's status dot; clicking asks the right panel to show the task. */
 function TaskChip({ taskId }: { taskId: string }) {
-  const state = useSyncExternalStore(workstreamClient.subscribe, workstreamClient.getSnapshot);
-  const task = state.snapshot?.tasks.find((t) => t.id === taskId) ?? null;
-  const open = () => openWorkstreamTask(taskId);
+  // Resolved in the conversation's own Workstream, never in whichever one the sidebar shows.
+  const scope = useContext(WorkstreamScopeContext);
+  useSyncExternalStore(workstreamClient.subscribe, workstreamClient.getSnapshot);
+  const task = workstreamClient.findTask(taskId, scope);
+  const open = () => openWorkstreamTask(taskId, scope);
   return (
     <a
       className="ws-ui ws-inline-chip"
@@ -285,7 +287,8 @@ function TaskChip({ taskId }: { taskId: string }) {
 
 /** A Shared File Space document chip: dispatches an app event for the right panel, never navigates. */
 function DocumentChip({ path, heading, children }: { path: string; heading: string | null; children?: ReactNode }) {
-  const open = () => openWorkstreamDoc(path, heading);
+  const scope = useContext(WorkstreamScopeContext);
+  const open = () => openWorkstreamDoc(path, heading, scope);
   return (
     <a className="ws-ui ws-inline-chip is-doc" role="link" tabIndex={0} title={heading ? `${path}#${heading}` : path} onClick={open} onKeyDown={activate(open)}>
       <FileText size={11} aria-hidden="true" />

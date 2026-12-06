@@ -31,6 +31,8 @@ function markCoordinatorRead(service: SwarmService, caller: SwarmCaller, posts: 
 /** Executes one Swarm MCP tool for an authenticated caller; permissions are checked here, never in prompts. */
 export async function dispatchSwarmTool(
   service: SwarmService, caller: SwarmCaller, tool: string, args: Record<string, unknown>, signal?: AbortSignal,
+  /** `persistCursor: false`: a read-only owner (I10) reads the board without moving the coordinator cursor. */
+  opts: { persistCursor?: boolean } = {},
 ): Promise<unknown> {
   if (tool === '_context') {
     // A main conversation sees the coordinator tools from the start, so binding a Swarm needs no
@@ -90,7 +92,7 @@ export async function dispatchSwarmTool(
         ...(Array.isArray(args.seqs) ? { seqs: args.seqs.map(Number) } : {}),
         ...(Number.isFinite(Number(args.limit)) ? { limit: Number(args.limit) } : {}),
       });
-      markCoordinatorRead(service, caller, posts, args.channel);
+      if (opts.persistCursor !== false) markCoordinatorRead(service, caller, posts, args.channel);
       return { posts: posts.map(postView), lastSeq: service.requireSession(caller.swarmId).nextSeq - 1 };
     }
     case 'board_wait': {
@@ -100,7 +102,7 @@ export async function dispatchSwarmTool(
         mentionsOnly: args.mentions_only !== false,
         ...(Number.isFinite(Number(args.timeoutMs)) ? { timeoutMs: Number(args.timeoutMs) } : {}),
       }, signal);
-      markCoordinatorRead(service, caller, posts, args.channel);
+      if (opts.persistCursor !== false) markCoordinatorRead(service, caller, posts, args.channel);
       return { posts: posts.map(postView), timedOut: posts.length === 0, lastSeq: service.requireSession(caller.swarmId).nextSeq - 1 };
     }
     case 'verify': {

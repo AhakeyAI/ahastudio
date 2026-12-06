@@ -82,12 +82,13 @@ import { getWorkstreamTransport } from '../lib/workstream-transport';
 import {
   LEGACY_DIRECTORIES_KEY,
   LEGACY_IMPORT_MARKER_KEY,
+  legacyImportBatches,
   planLegacyImport,
   readLegacyDirectories,
-  TASK_STATUS_LABELS,
   workstreamFolders,
 } from '../lib/workstream-ui-model';
 import { WorkstreamSidebarSwitcher } from './workstream/WorkstreamSidebarSwitcher';
+import { WorkstreamPeekDrawer, type WorkstreamPeekRequest } from './workstream/WorkstreamPeekDrawer';
 import './local-terminal-workspace.css';
 
 function readDirectories(): string[] {
@@ -158,6 +159,7 @@ export function LocalTerminalWorkspace({
   const [toast, setToast] = useState<string | null>(null);
   const [pendingClosePane, setPendingClosePane] = useState<{ windowId: string; leafId: string } | null>(null);
   const [rightPanel, setRightPanel] = useState(() => localStorage.getItem('aha.rightPanel.open') === '1');
+  const [peek, setPeek] = useState<WorkstreamPeekRequest | null>(null);
   const [swarmRequest, setSwarmRequest] = useState<{ swarmId?: string; memberId?: string; nonce: number }>();
   const [rightTab, setRightTab] = useState<RightPanelTab>(readRightPanelTab);
   const [rightWidth, setRightWidth] = useState(() =>
@@ -651,15 +653,11 @@ export function LocalTerminalWorkspace({
     };
     // Task / document / agent chips: open the right panel (its Workstream tabs arrive in W2b).
     const onOpenWorkstream = (event: Event) => {
-      const detail = (event as CustomEvent<{ taskId?: string; path?: string; heading?: string | null; agentId?: string }>).detail ?? {};
-      changeRightTab('swarm');
-      toggleRightPanel(true);
-      if (detail.taskId) {
-        const task = workstreamClient.findTask(detail.taskId);
-        setToast(task ? `${task.id} · ${task.title}（${TASK_STATUS_LABELS[task.status]}）` : `${detail.taskId} 不在当前 Workstream`);
-      } else if (detail.path) {
-        setToast(`共享文档：${detail.path}${detail.heading ? `#${detail.heading}` : ''}`);
-      }
+      const detail = (event as CustomEvent<{ taskId?: string; path?: string; heading?: string | null; agentId?: string; workstreamId?: string | null }>).detail ?? {};
+      const workstreamId = detail.workstreamId ?? null;
+      if (detail.taskId) setPeek({ kind: 'task', workstreamId, taskId: detail.taskId });
+      else if (detail.path) setPeek({ kind: 'doc', workstreamId, path: detail.path, heading: detail.heading ?? null });
+      else if (detail.agentId) setPeek({ kind: 'agent', workstreamId, agentId: detail.agentId });
     };
     window.addEventListener(OPEN_ORCHESTRATION_BOARD_EVENT, onOpenBoard);
     window.addEventListener(OPEN_SWARM_EVENT, onOpenSwarm);
@@ -774,14 +772,25 @@ export function LocalTerminalWorkspace({
   // One-time, read-only import of the legacy sidebar folders into the built-in 「未分类 Workstream」
   // (D1 / I10): the stored list is never rewritten; a marker keeps it from running again.
   const defaultWorkstream = workstreamSnapshot?.workstreams.find((ws) => ws.id === workstreamSnapshot.defaultWorkstreamId) ?? null;
+  const legacyImporting = useRef(false);
   useEffect(() => {
-    if (!defaultWorkstream || workstreamSnapshot?.readOnly || localStorage.getItem(LEGACY_IMPORT_MARKER_KEY)) return;
+    if (!defaultWorkstream || workstreamSnapshot?.readOnly || legacyImporting.current || localStorage.getItem(LEGACY_IMPORT_MARKER_KEY)) return;
     const pending = planLegacyImport(readLegacyDirectories(localStorage.getItem(LEGACY_DIRECTORIES_KEY)), defaultWorkstream);
-    localStorage.setItem(LEGACY_IMPORT_MARKER_KEY, new Date().toISOString());
-    if (!pending.length) return;
-    void getWorkstreamTransport().importLegacy({ directories: pending }).then((res) => {
-      if (res.ok && res.imported.length) void workstreamClient.refresh();
-    });
+    if (!pending.length) {
+      localStorage.setItem(LEGACY_IMPORT_MARKER_KEY, new Date().toISOString());
+      return;
+    }
+    legacyImporting.current = true;
+    void (async () => {
+      let allOk = true;
+      for (const batch of legacyImportBatches(pending)) {
+        const res = await getWorkstreamTransport().importLegacy({ directories: batch });
+        if (!res.ok) allOk = false;
+      }
+      // Marked done only once every batch was accepted; a failed batch is retried next start.
+      if (allOk) localStorage.setItem(LEGACY_IMPORT_MARKER_KEY, new Date().toISOString());
+      void workstreamClient.refresh();
+    })().finally(() => { legacyImporting.current = false; });
   }, [defaultWorkstream, workstreamSnapshot?.readOnly]);
 
   const openOrchestratorSession = (sessionId: string, orchestratorCwd: string) => {
@@ -1341,6 +1350,7 @@ export function LocalTerminalWorkspace({
             </div>
           </div>
         )}
+        {peek && <WorkstreamPeekDrawer request={peek} onClose={() => setPeek(null)} />}
         {toast && (
           <div className="terminal-workspace-toast" role="status">
             {toast}

@@ -671,9 +671,11 @@ app.whenReady().then(async () => {
     buildWorkstreamOrchestratorInstructions, canServeAsOrchestrator, createWorkstreamDriverLauncher,
   } = await import('./workstream/workstream-agent-runner.js');
   const { registerWorkstreamIpc } = await import('./ipc/workstream.js');
+  const { WorkstreamSessionSync } = await import('./workstream/workstream-session-sync.js');
   const { inspectGitRepo } = await import('./git/git-service.js');
   const workstreamMcpServerPath = (() => {
     const source = join(__dirname, 'workstream', 'workstream-mcp-server.cjs');
+    if (!workstreamsEnabled) return source;
     try {
       const target = join(app.getPath('userData'), 'workstream', 'workstream-mcp-server.cjs');
       const text = readFileSync(source, 'utf8');
@@ -779,6 +781,7 @@ app.whenReady().then(async () => {
   }
   if (workstreamService && workstreamStore) {
     workstreamService.attachSwarm(swarmService);
+    void workstreamService.recover();
     workstreamHttp = new WorkstreamHttpServer(workstreamService);
     try {
       await workstreamHttp.listen();
@@ -862,8 +865,18 @@ app.whenReady().then(async () => {
       },
     }),
   ]);
-  const workstreamOfSession = (sessionId: string): string | null =>
-    agentSessions.list().find((info) => info.id === sessionId)?.workstreamId ?? null;
+  /** The Workstream a session orchestrates (only Orchestrator conversations, only while Workstreams are on). */
+  const workstreamOfSession = (sessionId: string): string | null => {
+    if (!workstreamService) return null;
+    const info = agentSessions.list().find((entry) => entry.id === sessionId);
+    return info?.sessionRole === 'orchestrator' ? info.workstreamId ?? null : null;
+  };
+  const workstreamSessionsFile = join(app.getPath('userData'), 'workstreams', 'agent-sessions.json');
+  // Once sessions moved into the Workstream file they stay there, so turning Workstreams off keeps them.
+  const sessionStorageFile = workstreamsEnabled || existsSync(workstreamSessionsFile)
+    ? workstreamSessionsFile
+    : join(app.getPath('userData'), 'agent-sessions.json');
+  if (sessionStorageFile === workstreamSessionsFile) mkdirSync(join(app.getPath('userData'), 'workstreams'), { recursive: true });
   const agentSessions = new AgentSessionManager({
     launch: (sessionId, cwd, events, options) => driverRegistry.launch(sessionId, cwd, events, options),
     coordinatorInstructions: (sessionId, { policy, provider }) =>
@@ -883,11 +896,11 @@ app.whenReady().then(async () => {
       if (workstreamId && workstreamService) workstreamService.notifySessionIdle(workstreamId);
       else swarmBridge?.sessionIdle(sessionId);
     },
-    onPersonTurn: (sessionId) => {
+    onPersonTurn: (sessionId, submittedAt) => {
       const workstreamId = workstreamOfSession(sessionId);
-      if (!workstreamId || !workstreamService) return;
+      if (!workstreamId || !workstreamService || workstreamService.store.isWorkstreamReadOnly(workstreamId)) return;
       try {
-        workstreamService.notePersonMessage(workstreamId);
+        workstreamService.notePersonMessage(workstreamId, submittedAt);
       } catch (error) {
         console.warn('[workstream] person message bookkeeping failed:', error);
       }
@@ -903,7 +916,12 @@ app.whenReady().then(async () => {
     // failed Swarm startup never breaks plain conversations.
     swarmLobby: () => swarmEndpointReady && Boolean(resolveBinaryFromPath('node')) && swarmSettings().swarmAutoTeam !== false,
     swarmLobbyInstructions: () => buildSwarmLobbyInstructions(swarmAvailableClis()),
-    storageFile: () => join(app.getPath('userData'), 'agent-sessions.json'),
+    // D1 / I10: with Workstreams the sessions live in their own file; the pre-Workstream
+    // agent-sessions.json is imported read-only once and never written again.
+    storageFile: () => sessionStorageFile,
+    ...(workstreamsEnabled ? { legacyStorageFile: () => join(app.getPath('userData'), 'agent-sessions.json') } : {}),
+    workstreamsEnabled: () => workstreamsEnabled,
+    defaultWorkstreamId: () => workstreamStore?.getActiveWorkstreamId() ?? workstreamStore?.getDefaultWorkstreamId() ?? null,
   });
   orchestrationService.setSessionCoordinators({
     get: (id) => agentSessions.coordinatorState(id),
@@ -916,16 +934,33 @@ app.whenReady().then(async () => {
     busy: (sessionId) => agentSessions.sessionBusy(sessionId),
   };
   const orchestratorSessionFor = (workstreamId: string): string | null =>
-    agentSessions.list().find((info) => info.workstreamId === workstreamId && info.status !== 'closed')?.id ?? null;
+    agentSessions.list().find((info) => info.sessionRole === 'orchestrator' && info.workstreamId === workstreamId && info.status !== 'closed')?.id ?? null;
   // Restart: each Orchestrator credential speaks for its real conversation again, and its nested Swarm
   // is rebound only when exactly one is active (old requests never go to whichever came last).
   if (workstreamService) {
     for (const info of agentSessions.list()) {
-      if (!info.workstreamId || info.status === 'closed' || !workstreamService.store.getWorkstream(info.workstreamId)) continue;
+      if (info.sessionRole !== 'orchestrator' || !info.workstreamId || info.status === 'closed' || !workstreamService.store.getWorkstream(info.workstreamId)) continue;
+      // I10: a newer-version (read-only) Workstream gets no recovery side effects.
+      if (workstreamService.store.isWorkstreamReadOnly(info.workstreamId)) continue;
       const restored = workstreamService.restoreOrchestratorSession(info.workstreamId, info.id);
       if (restored.candidates.length > 1) console.warn(`[workstream] ${info.workstreamId}: ${restored.candidates.length} active Swarms; none rebound until StartTaskSwarm picks one`);
     }
   }
+  /** I10: a session or Swarm owned by a newer-version (read-only) Workstream takes no writes or side effects. */
+  const readOnlyRefusal = (workstreamId: string | null | undefined) => {
+    if (workstreamId && workstreamService?.store.isWorkstreamReadOnly(workstreamId)) {
+      throw new Error('这个会话所属的 Workstream 快照来自更新版本，只能查看，不能发送或启动进程。');
+    }
+  };
+  const assertSessionWritable = (sessionId: string | null) => {
+    if (!workstreamService) return;
+    if (sessionId === null) {
+      readOnlyRefusal(workstreamStore?.getActiveWorkstreamId() ?? workstreamStore?.getDefaultWorkstreamId());
+      return;
+    }
+    readOnlyRefusal(agentSessions.list().find((info) => info.id === sessionId)?.workstreamId);
+  };
+  let agentSessionsIpcRef: { checkAttachments: (sessionId: string, attachments: readonly import('./orchestration/agent-session-driver.js').AgentTurnAttachment[]) => Promise<void> } | null = null;
   const ensuringOrchestrator = new Map<string, Promise<string>>();
   const ensureOrchestratorSession = (workstreamId: string): Promise<string> => {
     const existing = orchestratorSessionFor(workstreamId);
@@ -936,11 +971,12 @@ app.whenReady().then(async () => {
       if (!workstreamService) throw new Error('Workstream 当前不可用');
       const ws = workstreamService.store.getWorkstream(workstreamId);
       if (!ws) throw new Error(`Workstream 不存在：${workstreamId}`);
+      workstreamService.store.assertWritable(ws.id);
       const orchestrator = workstreamService.store.getAgent(ws.id, ws.orchestratorAgentId);
       const info = await agentSessions.create({
         cwd: ws.orchestratorCwd, policy: ws.autonomy.memberCeiling.policy, network: ws.autonomy.memberCeiling.network,
         provider: (orchestrator?.cliId ?? 'codex') as import('./orchestration/agent-session-driver.js').AgentProvider,
-        title: `${ws.title} · Orchestrator`, workstreamId: ws.id,
+        title: `${ws.title} · Orchestrator`, workstreamId: ws.id, sessionRole: 'orchestrator',
       });
       workstreamService.restoreOrchestratorSession(ws.id, info.id);
       return info.id;
@@ -982,6 +1018,8 @@ app.whenReady().then(async () => {
   };
   const swarmIpc = registerSwarmIpc(ipcCtx, {
     service: swarmService,
+    assertSwarmWritable: (swarmId) => readOnlyRefusal(workstreamService?.bridge.workstreamForSwarm(swarmId)),
+    assertSessionWritable: (sessionId) => assertSessionWritable(sessionId),
     start: async ({ sessionId, mode, objective }) => {
       const swarm = await createBoundSwarm(sessionId, { mode, objective }, { midTurn: false });
       const delivery = await agentSessions.send(sessionId, { text: `/${mode} ${objective}` });
@@ -1010,6 +1048,10 @@ app.whenReady().then(async () => {
     swarm: swarmService,
     orchestratorSessionId: orchestratorSessionFor,
     ensureOrchestratorSession,
+    checkAttachments: (sessionId, attachments) => {
+      if (!agentSessionsIpcRef) throw new Error('附件校验尚未就绪');
+      return agentSessionsIpcRef.checkAttachments(sessionId, attachments);
+    },
     sendToOrchestrator: async (sessionId, input) => {
       const res = await agentSessions.enqueue(sessionId, { text: input.text, ...(input.attachments ? { attachments: input.attachments } : {}) });
       if (!res.ok) throw new Error(res.error);
@@ -1029,27 +1071,19 @@ app.whenReady().then(async () => {
     defaultAutonomy: workstreamAutonomyDefaults,
     announceSwarmStart: async ({ sessionId, swarmId, taskId, mode, objective }) => {
       const res = await agentSessions.enqueue(sessionId, {
+        hostComposed: true,
         text: `/${mode} ${objective}\n\n（宿主已为 ${taskId} 挂载嵌套 Swarm ${swarmId}；调用 StartTaskSwarm(taskId="${taskId}") 取回协调者指引后开始。）`,
       });
       if (!res.ok) console.warn('[workstream] could not tell the Orchestrator about the new Swarm:', res.error);
     },
   }) : null;
+  const workstreamSessionSync = workstreamService ? new WorkstreamSessionSync(workstreamService, (id) => agentSessions.activeTurnOrigin(id)) : null;
   // Members follow the coordinator conversation's tier: switching it to 自动 frees them too.
   const offSwarmCeiling = agentSessions.onSessionsChanged((sessions) => {
+    workstreamSessionSync?.onSessionsChanged(sessions);
     for (const info of sessions) {
-      // A Workstream's sub-agents inherit its Orchestrator conversation's tier as their ceiling (I3).
-      if (info.workstreamId && workstreamStore && workstreamService?.store.getWorkstream(info.workstreamId)) {
-        const ws = workstreamStore.getWorkstream(info.workstreamId)!;
-        const ceiling = ws.autonomy.memberCeiling;
-        if (!workstreamStore.isWorkstreamReadOnly(ws.id) && (ceiling.policy !== info.policy || ceiling.network !== info.network)) {
-          try {
-            workstreamStore.updateWorkstream(ws.id, { autonomy: { memberCeiling: { policy: info.policy, network: info.network } } });
-          } catch (error) {
-            console.warn('[workstream] ceiling sync failed:', error);
-          }
-        }
-        continue;
-      }
+      // Orchestrator conversations: running state and the sub-agent ceiling (incl. nested Swarms) sync via WorkstreamSessionSync.
+      if (workstreamSessionSync && info.sessionRole === 'orchestrator' && info.workstreamId) continue;
       if (!info.swarmId || !swarmService.store.getSession(info.swarmId)) continue;
       swarmService.setMemberCeiling(info.swarmId, { policy: info.policy, network: info.network });
     }
@@ -1075,6 +1109,7 @@ app.whenReady().then(async () => {
       shell.showItemInFolder(file);
     },
     attachmentsDir: () => join(app.getPath('userData'), 'agent-session-attachments'),
+    assertWritable: assertSessionWritable,
     terminal: {
       // Main opens the pane with the resume arguments it built, so the renderer never supplies argv.
       open: ({ cliId, args, cwd }) => shellPtyCtrl.createPty({
@@ -1084,6 +1119,7 @@ app.whenReady().then(async () => {
       isAlive: shellPtyCtrl.isPtyAlive,
     },
   });
+  agentSessionsIpcRef = agentSessionsIpc;
   const offPtyExit = shellPtyCtrl.onPtyExit((ptyId) => {
     orchestrationService.markPtyExited(ptyId);
   });
