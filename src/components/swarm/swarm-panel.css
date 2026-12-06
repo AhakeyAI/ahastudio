@@ -46,7 +46,7 @@
 .swarm-banner { margin: 6px 12px 0; padding: 6px 10px; border-radius: var(--aha-r-sm, 6px); background: var(--sw-warn-soft); color: var(--sw-warn); font-size: 12px; }
 
 /* Header + tabs */
-.swarm-head { display: flex; align-items: center; gap: 10px; padding: 12px 14px 4px; }
+.swarm-head { display: flex; align-items: center; gap: 10px; padding: 12px 14px 4px; flex-shrink: 0; }
 .swarm-head-title { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1; }
 .swarm-head h2 { margin: 0; font-size: 15px; font-weight: 650; color: var(--sw-ink-strong); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .swarm-picker { min-width: 0; max-width: 100%; font-size: 14px; font-weight: 650; color: var(--sw-ink-strong); border: 0; background: transparent; padding: 0 2px; text-overflow: ellipsis; }
@@ -54,7 +54,7 @@
 .swarm-live { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--sw-muted); flex: none; }
 .swarm-live i { width: 7px; height: 7px; border-radius: 50%; background: var(--sw-faint); }
 .swarm-live.is-live i { background: var(--sw-ok); box-shadow: 0 0 0 3px var(--sw-ok-soft); }
-.swarm-tabs { display: flex; gap: 18px; padding: 4px 14px 0; border-bottom: 1px solid var(--sw-line); }
+.swarm-tabs { display: flex; gap: 18px; padding: 4px 14px 0; border-bottom: 1px solid var(--sw-line); flex-shrink: 0; }
 .swarm-tabs button { position: relative; display: inline-flex; align-items: baseline; gap: 5px; padding: 8px 0 9px; border: 0; background: none; font-size: 13px; color: var(--sw-muted); cursor: pointer; }
 .swarm-tabs button:hover { color: var(--sw-ink); }
 .swarm-tabs button.is-active { color: var(--sw-ink-strong); font-weight: 600; }
@@ -291,7 +291,8 @@
 .swarm-gate { flex: none; border-top: 1px solid var(--sw-line-strong); background: var(--sw-surface); }
 .swarm-gate.is-ready { background: linear-gradient(0deg, var(--sw-ok-soft), var(--sw-ok-soft)), var(--sw-surface); }
 .swarm-gate-bar { display: flex; align-items: center; gap: 8px; padding: 7px 12px; min-height: 40px; box-sizing: border-box; flex-wrap: wrap; }
-.swarm-gate-toggle { display: inline-flex; align-items: center; gap: 6px; border: 0; background: none; padding: 0; color: var(--sw-ink-strong); font-size: 12px; cursor: pointer; }
+.swarm-gate-toggle { display: inline-flex; align-items: center; gap: 6px; border: 0; background: none; padding: 0; color: var(--sw-ink-strong); font-size: 12px; cursor: pointer; white-space: nowrap; max-width: 100%; }
+.swarm-gate-toggle > span.swarm-muted { overflow: hidden; text-overflow: ellipsis; }
 .swarm-gate-chips { display: inline-flex; gap: 4px; flex-wrap: wrap; }
 .swarm-gate-detail { max-height: 46vh; overflow: auto; padding: 10px 12px 2px; border-bottom: 1px solid var(--sw-line); }
 .swarm-gate-detail section { margin-bottom: 12px; }
@@ -381,6 +382,14 @@
   container-type: inline-size;
   container-name: ws-panel;
 }
+
+/* Keep Workstream status pills theme-aligned in both light and dark right-panel themes. */
+.swarm-panel .ws-status.ws-tone-active { background: var(--sw-info-soft); color: var(--sw-info); }
+.swarm-panel .ws-status.ws-tone-active .ws-dot { background: var(--sw-info); }
+.swarm-panel .ws-status.ws-tone-review { background: var(--sw-warn-soft); color: var(--sw-warn); }
+.swarm-panel .ws-status.ws-tone-review .ws-dot { background: var(--sw-warn); }
+.swarm-panel .ws-status.ws-tone-done { background: var(--sw-ok-soft); color: var(--sw-ok); }
+.swarm-panel .ws-status.ws-tone-done .ws-dot { background: var(--sw-ok); }
 
 .ws-nested-swarm-picker {
   max-width: 140px;
