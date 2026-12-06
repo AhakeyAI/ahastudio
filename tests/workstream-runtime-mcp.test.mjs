@@ -1496,4 +1496,24 @@ test('W2b review regressions: prefix-aware 4 KiB SendMessage, single-event >4 Ki
   assert.equal(limited.foldedClosedCount, 0, 'page truncated by limit before reaching closed tasks must not claim closed tasks were folded');
   assert.equal(limited.hasMore, true);
   assert.equal(limited.nextCursor, 'offset:5');
+
+  // 6. If Orchestrator becomes busy while persistOverflow is awaiting, WakeQueue re-queues batch instead of colliding.
+  let releaseBusyPersist;
+  let orchBusy = false;
+  let busyDelivered = 0;
+  const qBusy = new WorkstreamWakeQueue({
+    store,
+    isBusy: () => orchBusy,
+    persistOverflow: () => new Promise((resolve) => { releaseBusyPersist = resolve; }),
+    deliverWake: async () => { busyDelivered += 1; return { status: 'accepted' }; },
+    maxBatchBytes: 300,
+  });
+  qBusy.enqueue(ws.id, { priority: 'P0', kind: 'notice', text: 'Y'.repeat(600) });
+  await waitFor(() => typeof releaseBusyPersist === 'function', { label: 'busy persistOverflow entered' });
+  orchBusy = true;
+  releaseBusyPersist('system/overflow/requeued.md');
+  await delay(30);
+  assert.equal(busyDelivered, 0, 'must not call deliverWake when Orchestrator became busy during persistOverflow');
+  assert.equal(qBusy.pending(ws.id).length, 1, 'batch is re-queued for next idle signal');
+  qBusy.close();
 });

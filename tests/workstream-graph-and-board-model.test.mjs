@@ -797,3 +797,69 @@ test('W2b review regressions (round 2): requestedDoc consume-once, Swarm channel
   });
   assert.equal(resolvedDeleted?.canVerify, false);
 });
+
+test('W2b review regressions (round 3): summarizeLandingGate blocks confirm on failed/running verify or rejected blind review, and archived agent filter matches', () => {
+  const ws = makeWorkstream();
+  const head = 'abcdef1234567890abcdef1234567890abcdef12';
+  const agent = makeAgent('a_1', 'dev', { taskId: 'TASK-9', branch: 'aha/dev', worktreePath: '/wt/dev' });
+  const task = makeTask('TASK-9', {
+    deliveryTarget: 'local-main',
+    assigneeAgentId: 'a_1',
+    landingGate: makeGate({ status: 'awaiting_confirmation', headCommit: head, verificationId: 'wsver_pass' }),
+  });
+
+  const makeVer = (id, status, createdAt) => ({
+    id, scope: 'worker', runId: 'ws_1', dispatchId: 'a_1', snapshotOid: head, repoRootPath: '/repo/app',
+    status, results: [], createdAt, startedAt: createdAt, endedAt: createdAt, announcedAt: createdAt, hostId: 'local',
+  });
+
+  // Running or failed verification blocks canConfirm even while gate.status === 'awaiting_confirmation'.
+  for (const badStatus of ['queued', 'running', 'failed', 'error', 'interrupted']) {
+    const resolved = m.resolveVisibleLandingGate({
+      workstreamMode: true, readOnly: false, workstream: ws, tasks: [task], agents: [agent],
+      verifications: [makeVer('wsver_pass', 'passed', '2026-12-06T10:00:00.000Z'), makeVer('wsver_bad', badStatus, '2026-12-06T10:05:00.000Z')],
+      selectedTaskId: 'TASK-9',
+    });
+    const summary = m.summarizeLandingGate(resolved);
+    assert.equal(summary.verification.status, badStatus);
+    assert.equal(summary.canConfirm, false, `canConfirm must be false when verification is ${badStatus}`);
+  }
+
+  // Demoted idle gate after restart (verifications empty) must NEVER infer passed.
+  const demotedTask = makeTask('TASK-9', {
+    deliveryTarget: 'local-main',
+    assigneeAgentId: 'a_1',
+    landingGate: makeGate({ status: 'idle', headCommit: head, verificationId: 'wsver_bad' }),
+  });
+  const afterRestartDemoted = m.summarizeLandingGate(m.resolveVisibleLandingGate({
+    workstreamMode: true, readOnly: false, workstream: ws, tasks: [demotedTask], agents: [agent],
+    verifications: [], selectedTaskId: 'TASK-9',
+  }));
+  assert.equal(afterRestartDemoted.verification.status, 'none');
+  assert.equal(afterRestartDemoted.canConfirm, false);
+
+  // Rejected or running blind review blocks canConfirm.
+  for (const blindStatus of ['rejected', 'running']) {
+    const blindTask = makeTask('TASK-9', {
+      deliveryTarget: 'local-main',
+      assigneeAgentId: 'a_1',
+      landingGate: makeGate({ status: 'awaiting_confirmation', headCommit: head, verificationId: 'wsver_pass', blindReviewStatus: blindStatus }),
+    });
+    const summary = m.summarizeLandingGate(m.resolveVisibleLandingGate({
+      workstreamMode: true, readOnly: false, workstream: ws, tasks: [blindTask], agents: [agent],
+      verifications: [makeVer('wsver_pass', 'passed', '2026-12-06T10:00:00.000Z')],
+      selectedTaskId: 'TASK-9',
+    }));
+    assert.equal(summary.canConfirm, false, `canConfirm must be false when blind review is ${blindStatus}`);
+  }
+
+  // Explicitly filtering Overview tasks by an archived agent returns tasks linked via taskId/session link.
+  const archivedAgent = makeAgent('a_old', 'old-dev', { archived: 'computer-kept', taskId: 'TASK-10' });
+  const tLinked = makeTask('TASK-10', { assigneeAgentId: null, links: [{ kind: 'session', sessionId: 'a_old' }] });
+  const tOther = makeTask('TASK-11', { assigneeAgentId: null });
+  const filteredArchived = m.filterAndSortTasks([tLinked, tOther], [archivedAgent], {
+    ...m.DEFAULT_OVERVIEW_TASK_PREFS,
+    agentFilter: 'a_old',
+  });
+  assert.deepEqual(filteredArchived.map((t) => t.id), ['TASK-10']);
+});

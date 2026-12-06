@@ -213,7 +213,9 @@ export function SwarmMemberSessionView({
   const retired = isStandalone ? wsAgent!.archived === 'computer-deleted' : member!.state === 'killed';
   const lastOutcomeUnknown = isStandalone ? wsAgent!.lastOutcomeUnknown : member!.lastOutcomeUnknown;
   const lastError = isStandalone ? wsAgent!.lastError : member!.lastError;
-  const pendingConflicts: string[] = isStandalone ? [] : member!.pendingConflicts;
+  const pendingConflicts: string[] = isStandalone
+    ? (wsAgent?.pendingConflicts ?? []).map((c) => (typeof c === 'string' ? c : c.path))
+    : member!.pendingConflicts;
   const activity = isStandalone
     ? (wsAgent!.archived
       ? 'retired'

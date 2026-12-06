@@ -340,10 +340,14 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
     }
     const task = input.targetType === 'task' ? service.tasks.readTask(ws.id, input.targetId) : null;
     if (task && !task.swarmSessionId) {
-      const standaloneAgent = (task.assigneeAgentId ? service.store.getAgent(ws.id, task.assigneeAgentId) : undefined)
-        ?? service.store.listAgents(ws.id).find((a) => a.taskId === task.id && !a.readOnly && Boolean(a.worktreePath));
+      const assigned = task.assigneeAgentId ? service.store.getAgent(ws.id, task.assigneeAgentId) : undefined;
+      const standaloneAgent = (assigned && assigned.archived !== 'computer-deleted' ? assigned : undefined)
+        ?? service.store.listAgents(ws.id, { includeArchived: true }).find(
+          (a) => a.taskId === task.id && !a.readOnly && a.archived !== 'computer-deleted' && Boolean(a.worktreePath),
+        )
+        ?? assigned;
       if (standaloneAgent) {
-        const res = await service.verifyAgent(ws, standaloneAgent, 'person');
+        const res = await service.verifyAgent(ws, standaloneAgent, 'person', { taskId: task.id });
         return { verificationId: res.verificationId ?? null };
       }
     }

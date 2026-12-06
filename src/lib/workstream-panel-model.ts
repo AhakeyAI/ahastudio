@@ -199,10 +199,11 @@ export function filterAndSortTasks(
       if (statusSet && !statusSet.has(task.status)) return false;
       if (q && !`${task.id}\n${task.title}\n${task.notes}`.toLowerCase().includes(q)) return false;
       if (prefs.agentFilter) {
-        const assoc = taskAssociatedAgents(task, agents).filter((a) => !a.archived);
+        const assocAll = taskAssociatedAgents(task, agents);
         if (prefs.agentFilter === 'unassigned') {
-          if (task.assigneeAgentId || assoc.length > 0) return false;
-        } else if (task.assigneeAgentId !== prefs.agentFilter && !assoc.some((a) => a.id === prefs.agentFilter)) {
+          const assocActive = assocAll.filter((a) => !a.archived);
+          if (task.assigneeAgentId || assocActive.length > 0) return false;
+        } else if (task.assigneeAgentId !== prefs.agentFilter && !assocAll.some((a) => a.id === prefs.agentFilter)) {
           return false;
         }
       }
@@ -1251,6 +1252,15 @@ export function summarizeLandingGate(target: ResolvedLandingGateTarget): Normali
   const landed = target.posts.length > 0
     ? target.posts.filter((p) => p.from === 'host' && /^\s*\[landed\]/.test(p.text)).length
     : head ? 1 : 0;
+  const verificationBlocking =
+    verificationStatus === 'failed' ||
+    verificationStatus === 'error' ||
+    verificationStatus === 'interrupted' ||
+    verificationStatus === 'running' ||
+    verificationStatus === 'queued';
+  const blindBlocking =
+    gate.blindReviewStatus === 'rejected' ||
+    gate.blindReviewStatus === 'running';
   return {
     integration: { branch: target.integrationBranch, head, landed },
     verification: { status: verificationStatus, record },
@@ -1260,7 +1270,7 @@ export function summarizeLandingGate(target: ResolvedLandingGateTarget): Normali
       blocking: findings.filter((f) => f.severity === 'P0' || f.severity === 'P1'),
       advisory: findings.filter((f) => f.severity !== 'P0' && f.severity !== 'P1'),
     },
-    canConfirm: gate.status === 'awaiting_confirmation' && Boolean(head),
+    canConfirm: gate.status === 'awaiting_confirmation' && Boolean(head) && !verificationBlocking && !blindBlocking,
     stage: GATE_STAGE_LABELS[gate.status],
   };
 }

@@ -327,6 +327,17 @@ export class WorkstreamWakeQueue {
       state.inFlight = null;
       return { status: 'closed' };
     }
+    // Re-check after async overflow persistence: a person message or crash may have arrived meanwhile.
+    if (this.deps.store.isWakeSuspended(workstreamId)) {
+      state.inFlight = null;
+      state.events = [...batch, ...state.events];
+      return { status: 'suspended' };
+    }
+    if (this.deps.isBusy(workstreamId)) {
+      state.inFlight = null;
+      state.events = [...batch, ...state.events];
+      return { status: 'busy' };
+    }
     const prompt = formatWorkstreamWake(title, formattedEvents, state.events.length, { maxBytes: maxBatchBytes, maxEventBytes, overflowPath });
     let delivery: WakeDeliveryResult;
     try {

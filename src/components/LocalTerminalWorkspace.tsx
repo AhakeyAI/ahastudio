@@ -1320,7 +1320,9 @@ export function LocalTerminalWorkspace({
       {rightPanel && (
         <WorkspaceRightPanel
           swarmRequest={swarmRequest}
+          onConsumeSwarmRequest={(nonce) => setSwarmRequest((curr) => (curr?.nonce === nonce ? undefined : curr))}
           workstreamNavRequest={workstreamNavRequest}
+          onConsumeWorkstreamNavRequest={(nonce) => setWorkstreamNavRequest((curr) => (curr?.nonce === nonce ? null : curr))}
           activeSessionId={activeIsSession ? active?.workerId : undefined}
           cwd={panelCwd}
           tab={rightTab}

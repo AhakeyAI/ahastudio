@@ -2680,6 +2680,7 @@ export interface WorkstreamAgentView {
   lastTurnText: string | null;
   turnCount: number;
   pendingMessageCount: number;
+  pendingConflicts?: Array<{ path: string; kind?: string } | string>;
   pendingPermissions: Array<{ id: string; summary: string; reason: string; at: string }>;
   createdAt: string;
   updatedAt: string;

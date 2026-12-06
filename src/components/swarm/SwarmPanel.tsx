@@ -182,7 +182,7 @@ function WorkstreamFusedPanel({
   }, []);
 
   const activeWorkstreamId = snapshot?.activeWorkstreamId ?? null;
-  const activeSpace = (activeWorkstreamId ? spaces[activeWorkstreamId] : null) ?? snapshot;
+  const activeSpace = snapshot ?? (activeWorkstreamId ? spaces[activeWorkstreamId] : null);
   const activeWorkstream: Workstream | null = useMemo(
     () => (activeWorkstreamId && activeSpace ? activeSpace.workstreams.find((w) => w.id === activeWorkstreamId) ?? null : null),
     [activeWorkstreamId, activeSpace],

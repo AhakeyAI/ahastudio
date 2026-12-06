@@ -309,7 +309,14 @@ test('N-1: Orchestrator turns ending in failed or suspended mark lastOutcomeUnkn
   assert.ok(afterSuspend.lastOutcomeUnknownAt, 'suspended mid-turn records lastOutcomeUnknownAt');
   assert.equal(rt.store.isWakeSuspended(rt.ws.id), true, 'wakes stay suspended after suspended turn');
 
-  // Only confirmed idle clears back to idle without setting lastOutcomeUnknown.
+  // Only confirmed idle clears back to idle without setting lastOutcomeUnknown; running → starting also marks unknown.
+  rt.service.acknowledgeUnknownOutcomeByPerson(rt.ws.id, rt.ws.orchestratorAgentId);
+  sync.onSessionsChanged([fakeInfo]);
+  assert.equal(rt.store.getAgent(rt.ws.id, rt.ws.orchestratorAgentId).status, 'running');
+  sync.onSessionsChanged([{ ...fakeInfo, status: 'starting' }]);
+  assert.equal(rt.store.getAgent(rt.ws.id, rt.ws.orchestratorAgentId).lastOutcomeUnknown, true, 'running → starting marks unknown');
+  assert.equal(rt.store.isWakeSuspended(rt.ws.id), true);
+
   rt.service.acknowledgeUnknownOutcomeByPerson(rt.ws.id, rt.ws.orchestratorAgentId);
   sync.onSessionsChanged([fakeInfo]);
   assert.equal(rt.store.getAgent(rt.ws.id, rt.ws.orchestratorAgentId).status, 'running');

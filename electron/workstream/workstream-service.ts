@@ -1,5 +1,6 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { join } from 'node:path';
+import type { OrchestrationVerificationRecord } from '../orchestration/orchestration-types.js';
 import type { VerificationRepoConfig } from '../orchestration/verification-config.js';
 import { integrateWorkerChanges } from '../orchestration/worker-git-integration.js';
 import type { WorkerTimelineChange, WorkerTimelineSnapshot } from '../orchestration/worker-timeline.js';
@@ -248,7 +249,7 @@ export class WorkstreamService {
           if (!this.closed) this.store.notifyChanged(workstreamId, reason);
         },
         onSettled: ({ workstreamId, agentId, taskId, snapshotOid, record, summary }) =>
-          this.onAgentVerificationSettled(workstreamId, agentId, taskId, snapshotOid, record.id, summary),
+          this.onAgentVerificationSettled(workstreamId, agentId, taskId, snapshotOid, record, summary),
       })
       : null;
   }
@@ -282,7 +283,7 @@ export class WorkstreamService {
     agentId: string,
     taskId: string | null,
     snapshotOid: string,
-    verificationId: string,
+    record: OrchestrationVerificationRecord,
     summary: string,
   ): void {
     if (this.closed || this.store.isWorkstreamReadOnly(workstreamId)) return;
@@ -297,15 +298,27 @@ export class WorkstreamService {
         task.landingGate.status !== 'published' &&
         (!task.landingGate.headCommit || task.landingGate.headCommit === snapshotOid)
       ) {
-        this.tasks.updateTask(workstreamId, task.id, {
-          landingGate: { ...task.landingGate, verificationId },
-        });
+        if (record.status === 'passed') {
+          this.tasks.updateTask(workstreamId, task.id, {
+            landingGate: { ...task.landingGate, verificationId: record.id },
+          });
+        } else {
+          // I6: a non-passing rerun must never keep `awaiting_confirmation` greenlit or masquerade as passed after restart.
+          const configured = this.verifier?.verification.configFor(record.repoRootPath);
+          const demoteToIdle = configured?.config.policy === 'required' || task.landingGate.status === 'verifying';
+          this.tasks.updateTask(workstreamId, task.id, {
+            landingGate: {
+              ...task.landingGate,
+              ...(demoteToIdle ? { status: 'idle' as const, verificationId: record.id } : { verificationId: null }),
+            },
+          });
+        }
       }
     }
     // Bound to the task the verification was started for, not the agent's task now.
     this.store.appendBoardEvent(workstreamId, {
       kind: 'verification', from: 'host', to: [agent.handle], taskId,
-      summary: `@${agent.handle} 的${summary}${taskId ? `（${taskId}）` : ''}（${verificationId}）`,
+      summary: `@${agent.handle} 的${summary}${taskId ? `（${taskId}）` : ''}（${record.id}）`,
       refs: taskId ? [{ type: 'task', value: taskId }] : [],
     });
     if (agent.archived || agent.lastOutcomeUnknown || this.runner.lifecycleHold(agentId)) return;
@@ -1319,12 +1332,24 @@ export class WorkstreamService {
   }
 
   /** Host verification of a standalone agent's own worktree snapshot (commands come only from app settings, I3). */
-  async verifyAgent(workstream: Workstream, agent: WorkstreamAgent, actor: 'person' | 'orchestrator'): Promise<Record<string, unknown>> {
+  async verifyAgent(
+    workstream: Workstream,
+    agent: WorkstreamAgent,
+    actor: 'person' | 'orchestrator',
+    opts: { taskId?: string | null } = {},
+  ): Promise<Record<string, unknown>> {
     this.store.assertWritable(workstream.id);
+    if (agent.archived === 'computer-deleted') {
+      throw new WorkstreamError('agent_deleted', `@${agent.handle} 已归档且工作区已删除，无法运行宿主验证。`);
+    }
+    const hold = this.runner.lifecycleHold(agent.id);
+    if (hold) {
+      throw new WorkstreamError('operation_rejected', `@${agent.handle} 正在${hold}，请等它完成后再运行宿主验证。`, { reason: 'lifecycle_busy' });
+    }
     if (agent.workspaceMode !== 'worktree' || !agent.worktreePath) throw new WorkstreamError('operation_rejected', `@${agent.handle} 没有独立 worktree，无需宿主验证。`);
     if (this.deps.verifyAgentSnapshot) return this.deps.verifyAgentSnapshot({ workstream, agent });
     if (!this.verifier) throw new WorkstreamError('operation_rejected', '宿主验证不可用；请把需要验证的内容告诉 Orchestrator。', { reason: 'not_available' });
-    return this.verifier.verifyAgent(workstream, agent, actor);
+    return this.verifier.verifyAgent(workstream, agent, actor, opts);
   }
 
   /**
@@ -1388,6 +1413,34 @@ export class WorkstreamService {
       const repo = currentWs.repos.find((r) => r.repoId === (agent.repoId ?? task.repoId));
       if (!repo) {
         throw new WorkstreamError('operation_rejected', `找不到 ${task.id} 绑定的目标仓库，无法合入。`);
+      }
+      // I5: exit blind review gate must not be rejected or unfulfilled.
+      if (gate.blindReviewStatus === 'rejected') {
+        throw new WorkstreamError('operation_rejected', `${task.id} 的出口盲审已驳回（I5），修复并重新验证后再合入。`);
+      }
+      if (gate.blindReviewRequired && !gate.skipBlindReviewReason && gate.blindReviewStatus !== 'passed') {
+        throw new WorkstreamError('operation_rejected', `${task.id} 尚未通过出口盲审（I5），不能合入本地 ${repo.defaultBranch}。`);
+      }
+      // I6: host verification must not be running/failed, and required repos must have passed verification on this head.
+      if (this.verifier) {
+        const configured = this.verifier.verification.configFor(repo.rootPath);
+        const matchingRecords = this.verifier.listForWorkstream(ws.id).filter(
+          (v) => v.snapshotOid === headCommit && (v.dispatchId === agent.id || (Boolean(gate.verificationId) && v.id === gate.verificationId)),
+        );
+        if (matchingRecords.some((v) => v.status === 'queued' || v.status === 'running')) {
+          throw new WorkstreamError('operation_rejected', `${task.id} 当前提交的宿主验证正在运行中，请等待完成后再确认合入。`);
+        }
+        const latest = matchingRecords.at(-1) ?? null;
+        if (latest && (latest.status === 'failed' || latest.status === 'error' || (latest.status === 'interrupted' && configured?.config.policy === 'required'))) {
+          throw new WorkstreamError('operation_rejected', `${task.id} 当前提交的宿主验证未通过（${latest.status}），不能合入本地 ${repo.defaultBranch}（I6）。`);
+        }
+        if (configured && configured.config.policy === 'required') {
+          const passedInMemory = matchingRecords.some((v) => v.status === 'passed' && v.configHash === configured.configHash);
+          const passedPersisted = matchingRecords.length === 0 && Boolean(gate.verificationId);
+          if (!passedInMemory && !passedPersisted) {
+            throw new WorkstreamError('operation_rejected', `${task.id} 所属仓库已启用必需宿主验证，当前提交尚无通过的验证记录，不能合入本地 ${repo.defaultBranch}（I6）。`);
+          }
+        }
       }
       const result = await integrateWorkerChanges({
         targetRepoPath: repo.rootPath,

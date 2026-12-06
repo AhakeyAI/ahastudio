@@ -246,4 +246,47 @@ test('W2b N-4 & N-6: legacy import auto-attempt guard and WorkstreamClient refre
   await client.refresh();
   assert.equal(client.getSnapshot().spaces.ws_1, undefined, 'removed Workstream evicted from spaces cache');
   keepWatch();
+
+  // Round 3: refresh() keeps watched spaces[activeId] in lockstep (never shadowed by stale space),
+  // and setActive(ws_b) during an in-flight refresh(ws_a) drops stale ws_a and waits until ws_b lands.
+  let versionA = 1;
+  let holdWsARefresh = null;
+  const raceTransport = {
+    onEvent: () => () => {},
+    setActive: async () => ({ ok: true }),
+    snapshot: ({ workstreamId } = {}) => {
+      const id = workstreamId ?? 'ws_a';
+      if (id === 'ws_a' && holdWsARefresh === 'ARM') {
+        return new Promise((resolve) => {
+          holdWsARefresh = () => resolve({ ok: true, snapshot: mkSnap('ws_a', ['ws_a', 'ws_b'], `A-v${versionA}`) });
+        });
+      }
+      return Promise.resolve({
+        ok: true,
+        snapshot: mkSnap(id, ['ws_a', 'ws_b'], id === 'ws_a' ? `A-v${versionA}` : 'B-v1'),
+      });
+    },
+  };
+  const raceClient = new WorkstreamClient({ transport: () => raceTransport, isAvailable: () => true });
+  await raceClient.refresh();
+  const stopWatchA = raceClient.watchSpace('ws_a');
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(raceClient.spaceSnapshot('ws_a').workstreams[0].title, 'A-v1');
+  // Mutate ws_a on host and call refresh(): BOTH snapshot and watched spaces['ws_a'] must advance to A-v2.
+  versionA = 2;
+  await raceClient.refresh();
+  assert.equal(raceClient.getSnapshot().snapshot.workstreams[0].title, 'A-v2');
+  assert.equal(raceClient.getSnapshot().spaces.ws_a.workstreams[0].title, 'A-v2', 'refresh() syncs watched spaces[activeId]');
+  assert.equal(raceClient.spaceSnapshot('ws_a').workstreams[0].title, 'A-v2');
+
+  // Start a slow refresh() for ws_a, then call setActive('ws_b') concurrently.
+  holdWsARefresh = 'ARM';
+  const slowRefreshA = raceClient.refresh();
+  assert.equal(typeof holdWsARefresh, 'function');
+  const switchingToB = raceClient.setActive('ws_b');
+  // Release the stale ws_a response while setActive('ws_b') is waiting.
+  holdWsARefresh();
+  await Promise.all([slowRefreshA, switchingToB]);
+  assert.equal(raceClient.getSnapshot().snapshot.activeWorkstreamId, 'ws_b', 'setActive(ws_b) awaits actual ws_b snapshot and never flashes stale ws_a');
+  stopWatchA();
 });

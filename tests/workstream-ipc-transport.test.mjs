@@ -548,3 +548,136 @@ test('W2b IPC & snapshot: standalone detached-HEAD trigger-verification exposes 
   const updatedTask = snapRes.snapshot.tasks.find((tItem) => tItem.id === task.id);
   assert.equal(updatedTask?.landingGate?.verificationId, triggered.verificationId, 'onAgentVerificationSettled links verificationId to task.landingGate');
 });
+
+test('W2b review regressions (round 3): standalone I5/I6 landing gate refuses failed/running/missing verification, demotes gate on failure, and binds explicit taskId', async (t) => {
+  const root = tmpDir(t, 'aha-ws-standalone-i6-');
+  const gitRepo = join(root, 'repo');
+  const wtPath = join(root, 'wt-i6');
+  mkdirSync(gitRepo, { recursive: true });
+  const git = (cwd, args) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+  git(gitRepo, ['init', '-b', 'main']);
+  git(gitRepo, ['config', 'user.email', 'test@example.com']);
+  git(gitRepo, ['config', 'user.name', 'Test User']);
+  writeFileSync(join(gitRepo, 'README.md'), 'init\n', 'utf8');
+  git(gitRepo, ['add', '.']);
+  git(gitRepo, ['commit', '-m', 'init']);
+  const baseCommit = git(gitRepo, ['rev-parse', 'HEAD']);
+  git(gitRepo, ['worktree', 'add', '--detach', wtPath, baseCommit]);
+  writeFileSync(join(wtPath, 'feature.txt'), 'change\n', 'utf8');
+  const { snapshotOid } = await captureWorkerSnapshotOid(wtPath);
+
+  let shouldFail = true;
+  const store = new WorkstreamStore({ rootDir: () => join(root, 'workstreams') });
+  store.load();
+  const space = new LocalSharedSpaceProvider({
+    workstreamsRoot: () => join(root, 'workstreams'),
+    assertWritable: (id) => store.assertWritable(id),
+  });
+  const service = new WorkstreamService({
+    store,
+    space,
+    launchDriver: async () => { throw new Error('unused'); },
+    getVerificationConfig: (repoRootPath) =>
+      repoRootPath.toLowerCase() === gitRepo.toLowerCase()
+        ? {
+            policy: 'required',
+            commands: [{
+              name: 'check',
+              command: `"${process.execPath}" -e "process.exit(${shouldFail ? 1 : 0})"`,
+              required: true,
+              timeoutMs: 30_000,
+            }],
+            copyIgnored: [],
+          }
+        : null,
+  });
+  t.after(async () => { await service.close(); space.close(); store.close(); });
+
+  const ws = store.createWorkstream({
+    title: 'I6 Gate WS',
+    goal: 'Guard standalone local-main merges',
+    repos: [{ rootPath: gitRepo, defaultBranch: 'main' }],
+  });
+  const repoId = ws.repos[0].repoId;
+  const task = service.tasks.createTask(ws.id, { title: 'Standalone I6 task', repoId, deliveryTarget: 'local-main' });
+  const otherTask = service.tasks.createTask(ws.id, { title: 'Reassigned task', repoId, deliveryTarget: 'none' });
+  // Agent is task.assigneeAgentId, even though agent.taskId moved to otherTask — trigger-verification must still bind TASK-1!
+  const agent = store.insertAgent(ws.id, {
+    role: 'task-agent', title: 'Worker', handle: 'w1', cliId: 'codex', repoId, readOnly: false,
+    workspaceMode: 'worktree', cwd: wtPath, worktreePath: wtPath, branch: null, baseCommit, taskId: otherTask.id,
+  });
+  service.tasks.updateTask(ws.id, task.id, {
+    assigneeAgentId: agent.id,
+    landingGate: {
+      status: 'awaiting_confirmation', headCommit: snapshotOid, verificationId: null, blindReviewRequired: false,
+      blindReviewMemberId: null, blindReviewStatus: 'skipped', blindReviewCliId: null, blindReviewSingleCli: false,
+      blindReviewFindings: [], blindReviewSummary: null, skipBlindReviewReason: 'test', publishSummary: 'Ship feature',
+      publishedCommit: null, publishedAt: null,
+    },
+  });
+
+  const ipc = captureIpc(t);
+  const reg = registerWorkstreamIpc(ipc.ctx, {
+    service,
+    orchestratorSessionId: () => null,
+    ensureOrchestratorSession: async () => 'orch-1',
+    sendToOrchestrator: async () => ({ accepted: true }),
+  });
+  t.after(() => reg.dispose());
+
+  // 1. Required verification with no passed record must refuse confirm-landing (I6).
+  const noVerify = await ipc.invoke('confirm-landing', { workstreamId: ws.id, targetType: 'task', targetId: task.id, headCommit: snapshotOid });
+  assert.equal(noVerify.ok, false);
+  assert.match(noVerify.error, /宿主验证/);
+
+  // 2. Failed verification binds explicitly to TASK-1 (not otherTask) and demotes awaiting_confirmation -> idle.
+  const failTrig = await ipc.invoke('trigger-verification', { workstreamId: ws.id, targetType: 'task', targetId: task.id });
+  assert.equal(failTrig.ok, true, failTrig.error);
+  const failRec = await service.verifier.waitFor(failTrig.verificationId);
+  assert.equal(failRec?.status, 'failed');
+  const afterFailTask = service.tasks.readTask(ws.id, task.id);
+  assert.equal(afterFailTask?.landingGate?.status, 'idle', 'failed required verification must demote awaiting_confirmation to idle so restart never infers passed');
+  assert.equal(afterFailTask?.landingGate?.verificationId, failTrig.verificationId);
+
+  // Even if status were awaiting_confirmation while latest record failed, confirm-landing must refuse.
+  service.tasks.updateTask(ws.id, task.id, { landingGate: { ...afterFailTask.landingGate, status: 'awaiting_confirmation' } });
+  const failMerge = await ipc.invoke('confirm-landing', { workstreamId: ws.id, targetType: 'task', targetId: task.id, headCommit: snapshotOid });
+  assert.equal(failMerge.ok, false);
+  assert.match(failMerge.error, /未通过/);
+
+  // 3. Re-run passes, then blind review rejected must still block confirm-landing (I5).
+  shouldFail = false;
+  const passTrig = await ipc.invoke('trigger-verification', { workstreamId: ws.id, targetType: 'task', targetId: task.id });
+  assert.equal(passTrig.ok, true, passTrig.error);
+  const passRec = await service.verifier.waitFor(passTrig.verificationId);
+  assert.equal(passRec?.status, 'passed');
+  const afterPassTask = service.tasks.readTask(ws.id, task.id);
+  assert.equal(afterPassTask?.landingGate?.verificationId, passTrig.verificationId);
+
+  service.tasks.updateTask(ws.id, task.id, {
+    landingGate: { ...afterPassTask.landingGate, status: 'awaiting_confirmation', blindReviewRequired: true, blindReviewStatus: 'rejected', skipBlindReviewReason: null },
+  });
+  const blindBlocked = await ipc.invoke('confirm-landing', { workstreamId: ws.id, targetType: 'task', targetId: task.id, headCommit: snapshotOid });
+  assert.equal(blindBlocked.ok, false);
+  assert.match(blindBlocked.error, /盲审/);
+
+  // 4. Once blind review passes and verification passed, confirm-landing succeeds.
+  service.tasks.updateTask(ws.id, task.id, {
+    landingGate: { ...afterPassTask.landingGate, status: 'awaiting_confirmation', blindReviewRequired: true, blindReviewStatus: 'passed', skipBlindReviewReason: null },
+  });
+  const okMerge = await ipc.invoke('confirm-landing', { workstreamId: ws.id, targetType: 'task', targetId: task.id, headCommit: snapshotOid });
+  assert.equal(okMerge.ok, true, okMerge.error);
+  assert.equal(readFileSync(join(gitRepo, 'feature.txt'), 'utf8'), 'change\n');
+
+  // 5. Computer-deleted agent is rejected cleanly by trigger-verification.
+  const delTask = service.tasks.createTask(ws.id, { title: 'Deleted agent task', repoId, deliveryTarget: 'local-main' });
+  const delAgent = store.insertAgent(ws.id, {
+    role: 'task-agent', title: 'Deleted', handle: 'gone', cliId: 'codex', repoId, readOnly: false,
+    workspaceMode: 'worktree', cwd: wtPath, worktreePath: wtPath, branch: null, baseCommit, taskId: delTask.id,
+  });
+  store.archiveAgent(ws.id, delAgent.id, { keepWorkspace: false, force: true });
+  service.tasks.updateTask(ws.id, delTask.id, { assigneeAgentId: delAgent.id });
+  const delTrig = await ipc.invoke('trigger-verification', { workstreamId: ws.id, targetType: 'task', targetId: delTask.id });
+  assert.equal(delTrig.ok, false);
+  assert.match(delTrig.error, /已归档|已删除/);
+});

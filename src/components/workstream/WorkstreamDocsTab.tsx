@@ -270,9 +270,10 @@ export function WorkstreamDocsTab({
     }
   };
 
-  const handleOpenLocal = () => {
+  const handleOpenLocal = async () => {
     if (!loaded?.localPath) return;
-    void window.vibeMeet?.shellPty?.openLink?.({ target: loaded.localPath });
+    const res = await window.vibeMeet?.shellPty?.openLink?.({ target: loaded.localPath });
+    if (res && !res.ok) onNotify?.(res.error || '无法打开本地文件');
   };
 
   const handleCopyPath = async () => {

@@ -227,6 +227,11 @@ function WorkstreamUnifiedBoard({
     setChannel((prev) => resolveComposerChannel(prev, swarmChannels));
   }, [activeSwarmId, swarmChannels]);
 
+  // Clear a stale channel filter if switching nested Swarms removes that channel from the list.
+  useEffect(() => {
+    setFilter((prev) => (prev.channel && !channels.includes(prev.channel) ? { ...prev, channel: null } : prev));
+  }, [channels]);
+
   const starTargets = useMemo(
     () => ws.agents.filter((a) => (a.role === 'task-agent' || a.role === 'listener' || a.role === 'orchestrator') && a.archived !== 'computer-deleted'),
     [ws.agents],

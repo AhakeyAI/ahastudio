@@ -122,13 +122,15 @@ export class WorkstreamSessionSync {
     } else if (!running && agent.status === 'running') {
       if (info.status === 'idle') {
         this.service.store.updateAgent(workstreamId, orchestratorId, { status: 'idle' });
-      } else if (info.status === 'failed' || info.status === 'suspended' || info.status === 'closed') {
+      } else {
         const detail = info.error?.trim() ? `：${info.error.trim()}` : '';
         const reason = info.status === 'failed'
           ? `Orchestrator 回合异常结束（failed${detail}），本轮结果未知`
           : info.status === 'suspended'
             ? 'Orchestrator 回合在执行中挂起（suspended），本轮结果未知'
-            : 'Orchestrator 会话在回合执行中关闭（closed），本轮结果未知';
+            : info.status === 'closed'
+              ? 'Orchestrator 会话在回合执行中关闭（closed），本轮结果未知'
+              : `Orchestrator 回合未正常返回空闲态（${info.status}${detail}），本轮结果未知`;
         this.service.store.markAgentOutcomeUnknown(workstreamId, orchestratorId, reason);
       }
     }

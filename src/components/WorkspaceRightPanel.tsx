@@ -120,7 +120,9 @@ function useGitStatus(cwd: string | undefined) {
 
 export function WorkspaceRightPanel({
   swarmRequest,
+  onConsumeSwarmRequest,
   workstreamNavRequest,
+  onConsumeWorkstreamNavRequest,
   activeSessionId,
   cwd,
   tab,
@@ -136,8 +138,10 @@ export function WorkspaceRightPanel({
 }: {
   /** Opens the Swarm tab on a Swarm (and optionally one member's session); `nonce` repeats a request. */
   swarmRequest?: { swarmId?: string; memberId?: string; nonce: number };
+  onConsumeSwarmRequest?: (nonce: number) => void;
   /** Opens a Workstream task detail tab, document anchor, or agent session tab directly in the right panel. */
   workstreamNavRequest?: WorkstreamRightNavRequest | null;
+  onConsumeWorkstreamNavRequest?: (nonce: number) => void;
   /** The conversation in the middle column, so Swarm shows the Swarm it coordinates. */
   activeSessionId?: string;
   cwd: string | undefined;
@@ -164,6 +168,12 @@ export function WorkspaceRightPanel({
   const [swarmSubTab, setSwarmSubTab] = useState<SwarmPanelTab>('overview');
   const [selectedTask, setSelectedTask] = useState<{ workstreamId: string; taskId: string } | null>(null);
   const panelNonceRef = useRef(0);
+  const lastConsumedSwarmNonceRef = useRef<number | null>(null);
+  const lastConsumedNavNonceRef = useRef<number | null>(null);
+  const onConsumeSwarmRequestRef = useRef(onConsumeSwarmRequest);
+  onConsumeSwarmRequestRef.current = onConsumeSwarmRequest;
+  const onConsumeNavRequestRef = useRef(onConsumeWorkstreamNavRequest);
+  onConsumeNavRequestRef.current = onConsumeWorkstreamNavRequest;
   const wideRestore = useRef<number | null>(null);
   const [fsSignal, setFsSignal] = useState(0);
   const [preview, setPreview] = useState<PanelPreviewTarget | null>(null);
@@ -335,13 +345,19 @@ export function WorkspaceRightPanel({
 
   useEffect(() => {
     if (!swarmRequest) return;
+    if (lastConsumedSwarmNonceRef.current === swarmRequest.nonce) return;
+    lastConsumedSwarmNonceRef.current = swarmRequest.nonce;
     if (swarmRequest.swarmId) setRequestedSwarm(swarmRequest.swarmId);
     if (swarmRequest.swarmId && swarmRequest.memberId) openSwarmMember(swarmRequest.swarmId, swarmRequest.memberId);
     else setActiveDetailKey(null);
+    onConsumeSwarmRequestRef.current?.(swarmRequest.nonce);
   }, [swarmRequest?.nonce, openSwarmMember]);
 
   useEffect(() => {
     if (!workstreamNavRequest) return;
+    if (lastConsumedNavNonceRef.current === workstreamNavRequest.nonce) return;
+    lastConsumedNavNonceRef.current = workstreamNavRequest.nonce;
+    onConsumeNavRequestRef.current?.(workstreamNavRequest.nonce);
     const snap = workstreamClient.getSnapshot().snapshot;
     const targetWorkstreamId = workstreamNavRequest.workstreamId ?? snap?.activeWorkstreamId ?? null;
     if (workstreamNavRequest.workstreamId && snap?.activeWorkstreamId !== workstreamNavRequest.workstreamId) {
@@ -380,6 +396,37 @@ export function WorkspaceRightPanel({
       }
     }
   }, [workstreamNavRequest?.nonce, openTaskTab, openWorkstreamAgentTab]);
+
+  // If an agent tab opened before its Workstream snapshot loaded turns out to be a nested Swarm member,
+  // upgrade it to a Swarm member tab so live timeline patches and board replies route through Swarm.
+  useEffect(() => {
+    const replacements = new Map<string, Extract<RightDetailTab, { kind: 'swarm-member' }>>();
+    for (const t of detailTabs) {
+      if (t.kind !== 'workstream-agent') continue;
+      const agent = workstreamClient.spaceSnapshot(t.workstreamId)?.agents.find((a) => a.id === t.agentId);
+      if (agent?.role === 'swarm-member' && agent.swarmSessionId && agent.swarmMemberId) {
+        replacements.set(t.key, {
+          kind: 'swarm-member',
+          key: `swm:${agent.swarmMemberId}`,
+          swarmId: agent.swarmSessionId,
+          memberId: agent.swarmMemberId,
+        });
+      }
+    }
+    if (replacements.size === 0) return;
+    setDetailTabs((tabs) => {
+      const seen = new Set<string>();
+      const next: RightDetailTab[] = [];
+      for (const t of tabs) {
+        const mapped = replacements.get(t.key) ?? t;
+        if (seen.has(mapped.key)) continue;
+        seen.add(mapped.key);
+        next.push(mapped);
+      }
+      return next;
+    });
+    setActiveDetailKey((current) => (current && replacements.has(current) ? replacements.get(current)!.key : current));
+  }, [detailTabs, wsState]);
 
   // Resolve renderable metadata for every open detail tab.
   const resolvedDetailTabs: ResolvedDetailTab[] = detailTabs.flatMap((t): ResolvedDetailTab[] => {
@@ -519,6 +566,9 @@ export function WorkspaceRightPanel({
           onOpenAgent={openWorkstreamAgentTab}
           onOpenDoc={(wsId, path, heading) => openDocInPanel(wsId, path, heading)}
           onOpenSwarm={(swarmId) => {
+            if (workstreamClient.getSnapshot().snapshot?.activeWorkstreamId !== taskTab.workstreamId) {
+              void workstreamClient.setActive(taskTab.workstreamId);
+            }
             setRequestedSwarm(swarmId);
             setActiveDetailKey(null);
             onTabChange('swarm');

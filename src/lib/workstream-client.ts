@@ -123,12 +123,26 @@ export class WorkstreamClient {
       const workstreamId = this.wanted ?? prevActiveId ?? undefined;
       const res = await this.transport().snapshot(workstreamId ? { workstreamId } : {});
       if (res.ok) {
+        const activeId = res.snapshot.activeWorkstreamId;
         const existingIds = new Set(res.snapshot.workstreams.map((ws) => ws.id));
-        const switched = prevActiveId !== null && prevActiveId !== res.snapshot.activeWorkstreamId;
-        const spaces = this.pruneSpaces({
+        // Drop a stale in-flight snapshot if `setActive` already moved `wanted` to another existing Workstream.
+        if (this.wanted && activeId !== this.wanted && existingIds.has(this.wanted)) {
+          this.again = true;
+          return;
+        }
+        if (this.wanted && !existingIds.has(this.wanted)) {
+          this.wanted = activeId;
+        }
+        const switched = prevActiveId !== null && prevActiveId !== activeId;
+        let spaces = this.pruneSpaces({
           existingIds,
-          ...(switched ? { dropUnwatchedExcept: res.snapshot.activeWorkstreamId } : {}),
+          ...(switched ? { dropUnwatchedExcept: activeId } : {}),
         });
+        // Keep watched/cached space snapshot in sync with active `snapshot` and fence older `refreshSpace` calls.
+        if (activeId && (this.watched.has(activeId) || Object.prototype.hasOwnProperty.call(spaces, activeId))) {
+          this.spaceSeq.set(activeId, (this.spaceSeq.get(activeId) ?? 0) + 1);
+          spaces = { ...spaces, [activeId]: res.snapshot };
+        }
         this.set({ loaded: true, available: true, snapshot: res.snapshot, spaces, error: null });
       } else {
         this.set({ loaded: true, available: this.state.available, error: res.error });
@@ -177,7 +191,13 @@ export class WorkstreamClient {
     const res = await this.transport().snapshot({ workstreamId });
     if (this.spaceSeq.get(workstreamId) !== seq) return;
     if (res.ok && res.snapshot.activeWorkstreamId === workstreamId) {
-      this.set({ spaces: { ...this.state.spaces, [workstreamId]: res.snapshot } });
+      const syncActive =
+        this.state.snapshot?.activeWorkstreamId === workstreamId &&
+        (!this.wanted || this.wanted === workstreamId);
+      this.set({
+        spaces: { ...this.state.spaces, [workstreamId]: res.snapshot },
+        ...(syncActive ? { snapshot: res.snapshot } : {}),
+      });
     } else if (res.ok && !res.snapshot.workstreams.some((ws) => ws.id === workstreamId)) {
       this.spaceSeq.delete(workstreamId);
       this.watched.delete(workstreamId);
@@ -202,6 +222,10 @@ export class WorkstreamClient {
     if (pruned !== this.state.spaces) this.set({ spaces: pruned });
     const res = await this.transport().setActive({ workstreamId });
     await this.refresh();
+    while (this.inflight) await this.inflight;
+    if (this.wanted === workstreamId && this.state.snapshot?.activeWorkstreamId !== workstreamId) {
+      await this.refresh();
+    }
     return res.ok ? null : res.error;
   }
 

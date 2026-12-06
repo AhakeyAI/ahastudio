@@ -199,9 +199,17 @@ export class WorkstreamAgentVerifier {
   }
 
   /** Queues the configured checks on the agent's current worktree snapshot and returns at once. */
-  async verifyAgent(workstream: Workstream, agent: WorkstreamAgent, actor: 'person' | 'orchestrator' = 'orchestrator'): Promise<Record<string, unknown>> {
+  async verifyAgent(
+    workstream: Workstream,
+    agent: WorkstreamAgent,
+    actor: 'person' | 'orchestrator' = 'orchestrator',
+    opts: { taskId?: string | null } = {},
+  ): Promise<Record<string, unknown>> {
     if (this.draining || this.disposed) {
       throw new WorkstreamError('operation_rejected', '宿主验证服务正在关闭，无法排队新的验证任务。');
+    }
+    if (agent.archived === 'computer-deleted') {
+      throw new WorkstreamError('agent_deleted', `@${agent.handle} 已归档且工作区已删除，无法运行宿主验证。`);
     }
     if (agent.workspaceMode !== 'worktree' || !agent.worktreePath) {
       throw new WorkstreamError('operation_rejected', `@${agent.handle} 没有独立 worktree，无需宿主验证。`);
@@ -220,7 +228,8 @@ export class WorkstreamAgentVerifier {
       scope: 'worker', runId: workstream.id, dispatchId: agent.id, snapshotOid: snap.snapshotOid,
       repoRootPath: repo.rootPath, trigger: 'manual', actor, rerun: true,
     });
-    if (!this.started.has(record.id)) this.started.set(record.id, { taskId: agent.taskId, snapshotOid: snap.snapshotOid });
+    const boundTaskId = opts.taskId !== undefined ? opts.taskId : agent.taskId;
+    if (!this.started.has(record.id)) this.started.set(record.id, { taskId: boundTaskId, snapshotOid: snap.snapshotOid });
     return {
       verificationId: record.id, status: record.status, snapshotOid: record.snapshotOid,
       note: '已排队，在独立的只读快照工作树中运行设置页确认的命令；结果出来后会作为消息发给你，并记入看板。',
