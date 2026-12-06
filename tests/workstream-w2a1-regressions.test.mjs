@@ -5,6 +5,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import electron from 'electron';
@@ -90,7 +91,7 @@ test('P1-10: host-composed text runs as a system turn and is never a person turn
 });
 
 test('P1-7: sessions belong to the active Workstream; the legacy agent-sessions.json is imported read-only and never written', async (t) => {
-  const dir = mkdtempSync(join(cwd, '.agent-session-legacy-'));
+  const dir = mkdtempSync(join(tmpdir(), 'aha-agent-session-legacy-'));
   // Runs last (after both managers are disposed) and waits out any pending snapshot write.
   t.after(async () => {
     await new Promise((resolve) => setTimeout(resolve, 300));
