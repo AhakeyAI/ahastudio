@@ -1328,3 +1328,31 @@ test('W2b §5.2.2 helpers: summarizeTaskNotes, listTasksPage pagination and form
 
   store.close();
 });
+
+test('W2b shared space: .versions/ is reserved and text overwrites/edits record prior versions for diffing', async (t) => {
+  const root = tmpRoot(t);
+  const { store } = openStore(root);
+  const ws = makeWorkstream(store, root);
+  const space = openSpace(root, store);
+
+  assert.equal(checkSharedSpacePath('.versions/secret.txt').ok, false);
+  assert.equal((await space.writeDoc({ workstreamId: ws.id, path: '.versions/v1.txt', content: Buffer.from('x'), mime: 'text/plain', actor: 'u' })).code, 'invalid_path');
+
+  await space.writeDoc({ workstreamId: ws.id, path: 'design.md', content: Buffer.from('v1 line\n'), mime: 'text/markdown', actor: 'orch' });
+  assert.deepEqual(await space.listDocVersions(ws.id, 'design.md'), []);
+
+  await space.writeDoc({ workstreamId: ws.id, path: 'design.md', content: Buffer.from('v2 line\n'), mime: 'text/markdown', actor: 'orch', expectedVersion: 1 });
+  await space.editTextDoc({ workstreamId: ws.id, path: 'design.md', oldText: 'v2 line', newText: 'v3 line', actor: 'dev', baseVersion: 2 });
+
+  const versions = await space.listDocVersions(ws.id, 'design.md');
+  assert.deepEqual(
+    versions,
+    [
+      { version: 1, text: 'v1 line\n' },
+      { version: 2, text: 'v2 line\n' },
+    ],
+  );
+
+  space.close();
+  store.close();
+});

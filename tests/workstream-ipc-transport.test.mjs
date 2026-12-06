@@ -3,8 +3,9 @@
 // AgentSessionManager generalization the desktop wiring relies on (Workstream MCP without the lobby,
 // onSessionIdle / wakeSession, person-turn signal).
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { execFileSync, spawn } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import electron from 'electron';
@@ -12,6 +13,11 @@ import electron from 'electron';
 import { registerWorkstreamIpc, WORKSTREAM_CHANGE_THROTTLE_MS } from '../dist-electron/ipc/workstream.js';
 import { AgentSessionManager } from '../dist-electron/orchestration/agent-session-manager.js';
 import { CodexAppServerPilot } from '../dist-electron/orchestration/codex-app-server-pilot.js';
+import { captureWorkerSnapshotOid } from '../dist-electron/orchestration/worker-git-integration.js';
+import { LocalSharedSpaceProvider } from '../dist-electron/workstream/local-shared-space.js';
+import { WorkstreamService } from '../dist-electron/workstream/workstream-service.js';
+import { WorkstreamStore } from '../dist-electron/workstream/workstream-store.js';
+import { buildWorkstreamSnapshot } from '../dist-electron/workstream/workstream-view.js';
 import { delay, makeRepo, makeRuntime, startMcp, tmpDir, waitFor } from './helpers/workstream-harness.mjs';
 
 const MAIN_WINDOW_ID = 7;
@@ -273,4 +279,120 @@ test('AgentSessionManager: a Workstream Orchestrator mounts the Workstream MCP (
   const plain = await manager.create({ cwd, policy: 'workspace-write' });
   assert.equal(launches.at(-1).swarmLobby, true, 'plain conversations keep the S2.5 lobby');
   assert.equal(manager.sessionIdle(plain.id), false);
+});
+
+// ---------------------------------------------------------------------------------------------
+// W2b: doc versions, deferred comment dispatch, index persistenceHealth, and real Git task landing.
+
+test('W2b IPC & service: doc version history, dispatch-doc-comment, index persistenceHealth, and standalone task confirm-landing (real Git)', async (t) => {
+  const rt = await setup(t);
+  const { store, service, invoke, ws, wakes } = rt;
+
+  // 1. Doc version history + add-doc-comment(dispatch: false) + explicit dispatch-doc-comment P0 wake.
+  const w1 = await invoke('write-doc', { workstreamId: ws.id, path: 'design.md', text: 'first version\n' });
+  assert.equal(w1.ok, true);
+  const w2 = await invoke('write-doc', { workstreamId: ws.id, path: 'design.md', text: 'second version\n', expectedVersion: 1 });
+  assert.equal(w2.ok, true);
+  const read = await invoke('read-doc', { workstreamId: ws.id, path: 'design.md' });
+  assert.equal(read.ok, true);
+  assert.equal(read.text, 'second version\n');
+  assert.ok(read.localPath && read.localPath.endsWith('design.md'));
+  assert.deepEqual(read.versions, [{ version: 1, text: 'first version\n' }]);
+
+  const wakesBefore = wakes.length;
+  const savedComment = await invoke('add-doc-comment', { workstreamId: ws.id, path: 'design.md', body: 'Need diagrams', dispatch: false });
+  assert.equal(savedComment.ok, true);
+  await delay(50);
+  assert.equal(wakes.length, wakesBefore, 'dispatch: false saves comment without waking Orchestrator');
+
+  const dispatched = await invoke('dispatch-doc-comment', { workstreamId: ws.id, path: 'design.md', commentId: savedComment.comment.id });
+  assert.equal(dispatched.ok, true);
+  assert.equal(dispatched.dispatched, 1);
+  await waitFor(() => wakes.length > wakesBefore, { timeoutMs: 2_000, label: 'P0 doc comment wake' });
+
+  // 2. Real Git standalone task landing via confirm-landing (I2/I6: refuses non-local-main, stale headCommit; merges real commits).
+  const gitRepo = join(rt.root, 'git-repo');
+  const wtPath = join(rt.root, 'git-wt');
+  mkdirSync(gitRepo, { recursive: true });
+  const git = (cwd, args) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+  git(gitRepo, ['init', '-b', 'main']);
+  git(gitRepo, ['config', 'user.email', 'test@example.com']);
+  git(gitRepo, ['config', 'user.name', 'Test User']);
+  writeFileSync(join(gitRepo, 'README.md'), 'base\n', 'utf8');
+  git(gitRepo, ['add', '.']);
+  git(gitRepo, ['commit', '-m', 'init']);
+  const baseCommit = git(gitRepo, ['rev-parse', 'HEAD']);
+  git(gitRepo, ['worktree', 'add', '-b', 'aha/task-land', wtPath, baseCommit]);
+  writeFileSync(join(wtPath, 'feature.txt'), 'shipped via standalone landing gate\n', 'utf8');
+  const { snapshotOid } = await captureWorkerSnapshotOid(wtPath);
+  assert.ok(snapshotOid, 'captured real worktree snapshot oid');
+
+  const bound = store.bindRepo(ws.id, { rootPath: gitRepo, label: 'git-repo', defaultBranch: 'main' });
+  const agent = store.insertAgent(ws.id, {
+    role: 'task-agent', title: 'Landing Dev', handle: 'lander', cliId: 'codex',
+    repoId: bound.repoId, readOnly: false, workspaceMode: 'worktree',
+    cwd: wtPath, worktreePath: wtPath, branch: 'aha/task-land', baseCommit,
+  });
+  const prOnlyTask = service.tasks.createTask(ws.id, {
+    title: 'PR only', repoId: bound.repoId, deliveryTarget: 'pr-only', assigneeAgentId: agent.id,
+  });
+  const localTask = service.tasks.createTask(ws.id, {
+    title: 'Land standalone feature', repoId: bound.repoId, deliveryTarget: 'local-main', assigneeAgentId: agent.id,
+  });
+  service.tasks.updateTask(ws.id, localTask.id, {
+    landingGate: {
+      status: 'awaiting_confirmation',
+      headCommit: snapshotOid,
+      verificationId: null,
+      blindReviewRequired: false,
+      blindReviewMemberId: null,
+      blindReviewStatus: 'skipped',
+      blindReviewCliId: null,
+      blindReviewSingleCli: false,
+      blindReviewFindings: [],
+      blindReviewSummary: null,
+      skipBlindReviewReason: 'test',
+      publishSummary: 'Add feature.txt',
+      publishedCommit: null,
+      publishedAt: null,
+    },
+  });
+
+  // Refuses pr-only target and drifted headCommit.
+  const wrongTarget = await invoke('confirm-landing', { workstreamId: ws.id, targetType: 'task', targetId: prOnlyTask.id, headCommit: snapshotOid });
+  assert.equal(wrongTarget.ok, false);
+  const drifted = await invoke('confirm-landing', { workstreamId: ws.id, targetType: 'task', targetId: localTask.id, headCommit: '0'.repeat(40) });
+  assert.equal(drifted.ok, false);
+
+  // Real Git squash merge into local main!
+  const landed = await invoke('confirm-landing', { workstreamId: ws.id, targetType: 'task', targetId: localTask.id, headCommit: snapshotOid });
+  assert.equal(landed.ok, true, landed.error);
+  assert.equal(landed.gate.status, 'published');
+  assert.equal(git(gitRepo, ['rev-parse', 'refs/heads/main']), landed.gate.publishedCommit);
+  assert.equal(readFileSync(join(gitRepo, 'feature.txt'), 'utf8'), 'shipped via standalone landing gate\n');
+  assert.equal(service.tasks.readTask(ws.id, localTask.id).status, 'done');
+
+  // 3. Index-level persistenceHealth is surfaced by buildWorkstreamSnapshot even when active workstream is ok.
+  const roRoot = mkdtempSync(join(tmpdir(), 'aha-ws-index-health-'));
+  t.after(() => rmSync(roRoot, { recursive: true, force: true }));
+  mkdirSync(join(roRoot, 'workstreams'), { recursive: true });
+  writeFileSync(join(roRoot, 'workstreams', 'index.json'), JSON.stringify({
+    version: 99,
+    activeWorkstreamId: null,
+    defaultWorkstreamId: null,
+    workstreamIds: [],
+  }), 'utf8');
+  const roStore = new WorkstreamStore({ rootDir: () => join(roRoot, 'workstreams') });
+  roStore.load();
+  const roSpace = new LocalSharedSpaceProvider({ rootDir: () => join(roRoot, 'workstreams'), isWorkstreamReadOnly: (id) => roStore.isWorkstreamReadOnly(id) });
+  const roService = new WorkstreamService({
+    store: roStore,
+    space: roSpace,
+    launchDriver: async () => { throw new Error('unused'); },
+  });
+  t.after(async () => { await roService.close(); roSpace.close(); roStore.close(); });
+  const snap = await buildWorkstreamSnapshot(roService);
+  assert.equal(snap.readOnly, true);
+  assert.equal(snap.persistenceHealth?.status, 'read_only');
+  assert.equal(snap.persistenceHealth?.readOnlyReason, 'newer_snapshot');
 });
