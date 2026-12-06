@@ -85,6 +85,7 @@ import {
   legacyImportBatches,
   planLegacyImport,
   readLegacyDirectories,
+  shouldAutoAttemptLegacyImport,
   workstreamFolders,
 } from '../lib/workstream-ui-model';
 import { WorkstreamSidebarSwitcher } from './workstream/WorkstreamSidebarSwitcher';
@@ -770,28 +771,63 @@ export function LocalTerminalWorkspace({
   };
 
   // One-time, read-only import of the legacy sidebar folders into the built-in 「未分类 Workstream」
-  // (D1 / I10): the stored list is never rewritten; a marker keeps it from running again.
+  // (D1 / I10): automatic import tries at most once per launch to avoid high-frequency IPC retry loops;
+  // on failure a manual retry entry is shown in the sidebar.
   const defaultWorkstream = workstreamSnapshot?.workstreams.find((ws) => ws.id === workstreamSnapshot.defaultWorkstreamId) ?? null;
   const legacyImporting = useRef(false);
-  useEffect(() => {
-    if (!defaultWorkstream || workstreamSnapshot?.readOnly || legacyImporting.current || localStorage.getItem(LEGACY_IMPORT_MARKER_KEY)) return;
-    const pending = planLegacyImport(readLegacyDirectories(localStorage.getItem(LEGACY_DIRECTORIES_KEY)), defaultWorkstream);
+  const legacyImportAttempted = useRef(false);
+  const [legacyImportError, setLegacyImportError] = useState<string | null>(null);
+  const [legacyImportBusy, setLegacyImportBusy] = useState(false);
+
+  const runLegacyImport = useCallback(async (target: NonNullable<typeof defaultWorkstream>) => {
+    if (legacyImporting.current || workstreamSnapshot?.readOnly) return;
+    const pending = planLegacyImport(readLegacyDirectories(localStorage.getItem(LEGACY_DIRECTORIES_KEY)), target);
     if (!pending.length) {
       localStorage.setItem(LEGACY_IMPORT_MARKER_KEY, new Date().toISOString());
+      setLegacyImportError(null);
       return;
     }
     legacyImporting.current = true;
-    void (async () => {
-      let allOk = true;
+    setLegacyImportBusy(true);
+    setLegacyImportError(null);
+    let anySucceeded = false;
+    let firstError: string | null = null;
+    try {
       for (const batch of legacyImportBatches(pending)) {
         const res = await getWorkstreamTransport().importLegacy({ directories: batch });
-        if (!res.ok) allOk = false;
+        if (res.ok) {
+          anySucceeded = true;
+        } else {
+          firstError = res.error || '导入旧项目目录失败';
+          break;
+        }
       }
-      // Marked done only once every batch was accepted; a failed batch is retried next start.
-      if (allOk) localStorage.setItem(LEGACY_IMPORT_MARKER_KEY, new Date().toISOString());
-      void workstreamClient.refresh();
-    })().finally(() => { legacyImporting.current = false; });
-  }, [defaultWorkstream, workstreamSnapshot?.readOnly]);
+      if (!firstError) {
+        localStorage.setItem(LEGACY_IMPORT_MARKER_KEY, new Date().toISOString());
+        setLegacyImportError(null);
+      } else {
+        setLegacyImportError(firstError);
+      }
+      if (anySucceeded) void workstreamClient.refresh();
+    } catch (error) {
+      setLegacyImportError(error instanceof Error ? error.message : String(error));
+    } finally {
+      legacyImporting.current = false;
+      setLegacyImportBusy(false);
+    }
+  }, [workstreamSnapshot?.readOnly]);
+
+  useEffect(() => {
+    if (!shouldAutoAttemptLegacyImport({
+      hasDefaultWorkstream: Boolean(defaultWorkstream),
+      readOnly: Boolean(workstreamSnapshot?.readOnly),
+      inFlight: legacyImporting.current,
+      attemptedThisLaunch: legacyImportAttempted.current,
+      markerPresent: Boolean(localStorage.getItem(LEGACY_IMPORT_MARKER_KEY)),
+    })) return;
+    legacyImportAttempted.current = true;
+    void runLegacyImport(defaultWorkstream!);
+  }, [defaultWorkstream, workstreamSnapshot?.readOnly, runLegacyImport]);
 
   const openOrchestratorSession = (sessionId: string, orchestratorCwd: string) => {
     const existing = windows.find((win) => win.type === 'agent-session' && win.workerId === sessionId);
@@ -1009,6 +1045,17 @@ export function LocalTerminalWorkspace({
             onOpenOrchestrator={openOrchestratorSession}
             onNotify={handleNotify}
           />
+          {legacyImportError && defaultWorkstream && !workstreamSnapshot?.readOnly && (
+            <div className="ws-ui ws-legacy-retry" role="status">
+              <span title={legacyImportError}>旧目录导入失败：{legacyImportError}</span>
+              <div className="ws-legacy-retry-actions">
+                <button type="button" className="ws-btn" disabled={legacyImportBusy} onClick={() => void runLegacyImport(defaultWorkstream)}>
+                  {legacyImportBusy ? '重试中…' : '重试导入'}
+                </button>
+                <button type="button" className="ws-btn is-ghost" aria-label="忽略提示" onClick={() => setLegacyImportError(null)}>忽略</button>
+              </div>
+            </div>
+          )}
           <label className="terminal-directory-search">
             <Search size={15} />
             <input

@@ -63,7 +63,7 @@ const TOOL_DEFS = {
     },
   },
   ListTasks: {
-    description: 'List Workstream tasks, optionally filtered by status, repo, stage or a text query. `unreadable` lists task files that could not be read (repair them; they never block the list).',
+    description: 'List Workstream tasks with compact notesPreview (<= 240 chars) and pagination (default limit 50; excess done/canceled tasks fold unless statuses is specified). Use ReadTask for full notes. `unreadable` lists unreadable task files.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -72,6 +72,9 @@ const TOOL_DEFS = {
         stage: { type: 'string' },
         query: { type: 'string' },
         includeDeleted: { type: 'boolean' },
+        limit: { type: 'integer', description: 'Max tasks per page (default 50, max 200).' },
+        cursor: { type: 'string', description: 'Pagination cursor from the previous response.' },
+        includeNotes: { type: 'boolean', description: 'Include full markdown notes instead of <=240-char notesPreview (default false).' },
       },
     },
   },
@@ -197,13 +200,15 @@ const TOOL_DEFS = {
     },
   },
   SpaceDoc: {
-    description: 'Shared File Space. action: list (prefix?) | read (path) | write (path, content or contentBase64, mime?, expectedVersion required when the doc exists) | edit (path, oldText, newText, baseVersion?) | comment (path, body, anchorText?).',
+    description: 'Shared File Space. action: list (prefix?) | read (path, offsetLine?, limitLines?; reads over 24 KiB return head/tail preview, totalLines and pagination guidance) | write (path, content or contentBase64, mime?, expectedVersion required when the doc exists) | edit (path, oldText, newText, baseVersion?) | comment (path, body, anchorText?).',
     inputSchema: {
       type: 'object',
       properties: {
         action: { type: 'string', enum: ['list', 'read', 'write', 'edit', 'comment'] },
         path: { type: 'string' },
         prefix: { type: 'string' },
+        offsetLine: { type: 'integer', description: '1-based start line for segmented text reads.' },
+        limitLines: { type: 'integer', description: 'Max lines to return for segmented text reads.' },
         content: { type: 'string' },
         contentBase64: { type: 'string' },
         mime: { type: 'string' },

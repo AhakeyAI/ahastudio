@@ -1,5 +1,5 @@
 import { createContext } from 'react';
-import { getWorkstreamTransport, workstreamAvailable } from './workstream-transport';
+import { getWorkstreamTransport, workstreamAvailable, type WorkstreamTransport } from './workstream-transport';
 import type { WorkstreamSnapshot, WorkstreamTask } from '../types';
 
 export interface WorkstreamClientState {
@@ -17,19 +17,33 @@ type Listener = () => void;
 
 const REFRESH_DEBOUNCE_MS = 80;
 
+export interface WorkstreamClientDeps {
+  transport?: () => WorkstreamTransport;
+  isAvailable?: () => boolean;
+}
+
 /**
- * The active Workstream as the left and middle columns hold it, kept current from the throttled
- * `workstream:changed` pushes (the host already collapses bursts into one event per 120 ms).
+ * The active Workstream as the left, middle and right columns hold it, kept current from the
+ * throttled `workstream:changed` pushes (the host already collapses bursts into one event per 120 ms).
  */
-class WorkstreamClient {
+export class WorkstreamClient {
   private state: WorkstreamClientState = { loaded: false, available: false, snapshot: null, spaces: {}, error: null };
   private readonly watched = new Map<string, number>();
+  /** Monotonic per-Workstream sequence for `refreshSpace` so out-of-order responses never overwrite newer ones. */
+  private readonly spaceSeq = new Map<string, number>();
   private readonly listeners = new Set<Listener>();
   private offEvent: (() => void) | null = null;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private inflight: Promise<void> | null = null;
   private again = false;
   private wanted: string | null = null;
+  private readonly transport: () => WorkstreamTransport;
+  private readonly isAvailable: () => boolean;
+
+  constructor(deps: WorkstreamClientDeps = {}) {
+    this.transport = deps.transport ?? getWorkstreamTransport;
+    this.isAvailable = deps.isAvailable ?? workstreamAvailable;
+  }
 
   subscribe = (listener: Listener): (() => void) => {
     this.listeners.add(listener);
@@ -47,13 +61,36 @@ class WorkstreamClient {
     for (const listener of [...this.listeners]) listener();
   }
 
+  private pruneSpaces(opts: { existingIds?: ReadonlySet<string>; dropUnwatchedExcept?: string | null } = {}): Readonly<Record<string, WorkstreamSnapshot>> {
+    const current = this.state.spaces;
+    let changed = false;
+    const next: Record<string, WorkstreamSnapshot> = {};
+    for (const [id, snap] of Object.entries(current)) {
+      const removed = opts.existingIds !== undefined && !opts.existingIds.has(id);
+      const staleUnwatched = opts.dropUnwatchedExcept !== undefined && !this.watched.has(id) && id !== opts.dropUnwatchedExcept;
+      if (removed || staleUnwatched) {
+        changed = true;
+        this.spaceSeq.delete(id);
+        if (removed) this.watched.delete(id);
+        continue;
+      }
+      next[id] = snap;
+    }
+    if (opts.existingIds) {
+      for (const id of [...this.spaceSeq.keys()]) {
+        if (!opts.existingIds.has(id)) this.spaceSeq.delete(id);
+      }
+    }
+    return changed ? next : current;
+  }
+
   private connect(): void {
     if (this.offEvent) return;
-    if (!workstreamAvailable()) {
+    if (!this.isAvailable()) {
       this.set({ loaded: true, available: false });
       return;
     }
-    this.offEvent = getWorkstreamTransport().onEvent((event) => {
+    this.offEvent = this.transport().onEvent((event) => {
       this.schedule();
       if (this.watched.has(event.workstreamId)) void this.refreshSpace(event.workstreamId);
     });
@@ -82,10 +119,20 @@ class WorkstreamClient {
       return this.inflight;
     }
     const run = (async () => {
-      const workstreamId = this.wanted ?? this.state.snapshot?.activeWorkstreamId ?? undefined;
-      const res = await getWorkstreamTransport().snapshot(workstreamId ? { workstreamId } : {});
-      if (res.ok) this.set({ loaded: true, available: true, snapshot: res.snapshot, error: null });
-      else this.set({ loaded: true, available: this.state.available, error: res.error });
+      const prevActiveId = this.state.snapshot?.activeWorkstreamId ?? null;
+      const workstreamId = this.wanted ?? prevActiveId ?? undefined;
+      const res = await this.transport().snapshot(workstreamId ? { workstreamId } : {});
+      if (res.ok) {
+        const existingIds = new Set(res.snapshot.workstreams.map((ws) => ws.id));
+        const switched = prevActiveId !== null && prevActiveId !== res.snapshot.activeWorkstreamId;
+        const spaces = this.pruneSpaces({
+          existingIds,
+          ...(switched ? { dropUnwatchedExcept: res.snapshot.activeWorkstreamId } : {}),
+        });
+        this.set({ loaded: true, available: true, snapshot: res.snapshot, spaces, error: null });
+      } else {
+        this.set({ loaded: true, available: this.state.available, error: res.error });
+      }
     })().finally(() => {
       this.inflight = null;
       if (this.again) {
@@ -103,16 +150,37 @@ class WorkstreamClient {
     void this.refreshSpace(workstreamId);
     return () => {
       const count = (this.watched.get(workstreamId) ?? 1) - 1;
-      if (count <= 0) this.watched.delete(workstreamId);
-      else this.watched.set(workstreamId, count);
+      if (count <= 0) {
+        this.watched.delete(workstreamId);
+        // Drop the cached snapshot and invalidate any in-flight refresh once nobody watches it.
+        this.spaceSeq.delete(workstreamId);
+        if (Object.prototype.hasOwnProperty.call(this.state.spaces, workstreamId)) {
+          const next = { ...this.state.spaces };
+          delete next[workstreamId];
+          this.set({ spaces: next });
+        }
+      } else {
+        this.watched.set(workstreamId, count);
+      }
     };
   }
 
   async refreshSpace(workstreamId: string): Promise<void> {
-    if (!workstreamAvailable()) return;
-    const res = await getWorkstreamTransport().snapshot({ workstreamId });
+    if (!this.isAvailable()) return;
+    const seq = (this.spaceSeq.get(workstreamId) ?? 0) + 1;
+    this.spaceSeq.set(workstreamId, seq);
+    const res = await this.transport().snapshot({ workstreamId });
+    if (this.spaceSeq.get(workstreamId) !== seq) return;
     if (res.ok && res.snapshot.activeWorkstreamId === workstreamId) {
       this.set({ spaces: { ...this.state.spaces, [workstreamId]: res.snapshot } });
+    } else if (res.ok && !res.snapshot.workstreams.some((ws) => ws.id === workstreamId)) {
+      this.spaceSeq.delete(workstreamId);
+      this.watched.delete(workstreamId);
+      if (Object.prototype.hasOwnProperty.call(this.state.spaces, workstreamId)) {
+        const next = { ...this.state.spaces };
+        delete next[workstreamId];
+        this.set({ spaces: next });
+      }
     }
   }
 
@@ -125,7 +193,9 @@ class WorkstreamClient {
   /** Switches the active Workstream (persisted by the host) and loads its details. */
   async setActive(workstreamId: string): Promise<string | null> {
     this.wanted = workstreamId;
-    const res = await getWorkstreamTransport().setActive({ workstreamId });
+    const pruned = this.pruneSpaces({ dropUnwatchedExcept: workstreamId });
+    if (pruned !== this.state.spaces) this.set({ spaces: pruned });
+    const res = await this.transport().setActive({ workstreamId });
     await this.refresh();
     return res.ok ? null : res.error;
   }

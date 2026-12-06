@@ -151,3 +151,94 @@ test('W2a.1: nested Swarm dock resolution, batched legacy import and platform-aw
   assert.equal(m.normPath('/home/Me/Repo'), '/home/Me/Repo', 'POSIX paths keep their case');
   assert.deepEqual(m.readLegacyDirectories(JSON.stringify(['/home/me/Repo', '/home/me/repo'])), ['/home/me/Repo', '/home/me/repo'], 'distinct POSIX folders stay distinct');
 });
+
+test('W2b N-4 & N-6: legacy import auto-attempt guard and WorkstreamClient refreshSpace ordering + cache cleanup', async () => {
+  assert.equal(m.shouldAutoAttemptLegacyImport({
+    hasDefaultWorkstream: true, readOnly: false, inFlight: false, attemptedThisLaunch: false, markerPresent: false,
+  }), true);
+  assert.equal(m.shouldAutoAttemptLegacyImport({
+    hasDefaultWorkstream: true, readOnly: false, inFlight: false, attemptedThisLaunch: true, markerPresent: false,
+  }), false, 'a failed first attempt never auto-loops in the same launch');
+  assert.equal(m.shouldAutoAttemptLegacyImport({
+    hasDefaultWorkstream: true, readOnly: true, inFlight: false, attemptedThisLaunch: false, markerPresent: false,
+  }), false);
+
+  // Transpile workstream-transport + workstream-client into the temp dir (rewriting relative import extension).
+  const transportOut = ts.transpileModule(readFileSync(new URL('../src/lib/workstream-transport.ts', import.meta.url), 'utf8'), {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  writeFileSync(join(dir, 'workstream-transport.mjs'), transportOut, 'utf8');
+  const clientOut = ts.transpileModule(readFileSync(new URL('../src/lib/workstream-client.ts', import.meta.url), 'utf8'), {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+  }).outputText
+    .replace(/import\s+\{\s*createContext\s*\}\s+from\s+'react';/, 'const createContext = (value) => ({ _default: value });')
+    .replace(/from '\.\/workstream-transport'/g, "from './workstream-transport.mjs'");
+  writeFileSync(join(dir, 'workstream-client.mjs'), clientOut, 'utf8');
+  const { WorkstreamClient } = await import(pathToFileURL(join(dir, 'workstream-client.mjs')).href);
+
+  const mkSnap = (activeWorkstreamId, ids, title = activeWorkstreamId) => ({
+    workstreams: ids.map((id) => ({ id, title: id === activeWorkstreamId ? title : id, isDefault: id === 'ws_1', repos: [] })),
+    activeWorkstreamId,
+    defaultWorkstreamId: 'ws_1',
+    summaries: {},
+    tasks: [],
+    unreadableTasks: [],
+    agents: [],
+    askUserQueue: [],
+    docs: [],
+    docComments: [],
+    automations: [],
+    swarms: {},
+    permissionRequests: [],
+    orchestratorSessionId: null,
+    readOnly: false,
+    persistenceHealth: null,
+  });
+
+  const resolvers = [];
+  let activeIds = ['ws_1', 'ws_2'];
+  let activeCurrent = 'ws_1';
+  const transport = {
+    onEvent: () => () => {},
+    setActive: async ({ workstreamId }) => { activeCurrent = workstreamId; return { ok: true }; },
+    snapshot: ({ workstreamId } = {}) => {
+      if (workstreamId === 'ws_race') {
+        return new Promise((resolve) => { resolvers.push(resolve); });
+      }
+      const id = workstreamId ?? activeCurrent;
+      return Promise.resolve({ ok: true, snapshot: mkSnap(id, activeIds) });
+    },
+  };
+  const client = new WorkstreamClient({ transport: () => transport, isAvailable: () => true });
+
+  // Concurrent refreshSpace: older slow response must NOT overwrite newer fast response.
+  const first = client.refreshSpace('ws_race');
+  const second = client.refreshSpace('ws_race');
+  assert.equal(resolvers.length, 2);
+  resolvers[1]({ ok: true, snapshot: mkSnap('ws_race', ['ws_1', 'ws_2', 'ws_race'], 'NEWER') });
+  await second;
+  assert.equal(client.getSnapshot().spaces.ws_race.workstreams.find((w) => w.id === 'ws_race').title, 'NEWER');
+  resolvers[0]({ ok: true, snapshot: mkSnap('ws_race', ['ws_1', 'ws_2', 'ws_race'], 'STALE') });
+  await first;
+  assert.equal(client.getSnapshot().spaces.ws_race.workstreams.find((w) => w.id === 'ws_race').title, 'NEWER', 'stale response dropped');
+
+  // Unwatching drops the cached space snapshot; switching prunes unwatched caches; removing a Workstream prunes even watched caches.
+  const unwatch = client.watchSpace('ws_2');
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(client.getSnapshot().spaces.ws_2);
+  unwatch();
+  assert.equal(client.getSnapshot().spaces.ws_2, undefined, 'unwatched space evicted');
+
+  await client.refreshSpace('ws_1');
+  assert.ok(client.getSnapshot().spaces.ws_1);
+  await client.setActive('ws_2');
+  assert.equal(client.getSnapshot().spaces.ws_1, undefined, 'unwatched previous space pruned on switch');
+
+  const keepWatch = client.watchSpace('ws_1');
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(client.getSnapshot().spaces.ws_1);
+  activeIds = ['ws_2'];
+  await client.refresh();
+  assert.equal(client.getSnapshot().spaces.ws_1, undefined, 'removed Workstream evicted from spaces cache');
+  keepWatch();
+});

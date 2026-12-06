@@ -671,7 +671,11 @@ app.whenReady().then(async () => {
     buildWorkstreamOrchestratorInstructions, canServeAsOrchestrator, createWorkstreamDriverLauncher,
   } = await import('./workstream/workstream-agent-runner.js');
   const { registerWorkstreamIpc } = await import('./ipc/workstream.js');
-  const { WorkstreamSessionSync } = await import('./workstream/workstream-session-sync.js');
+  const {
+    resolveAgentSessionStorageFiles,
+    shutdownWorkstreamRuntime,
+    WorkstreamSessionSync,
+  } = await import('./workstream/workstream-session-sync.js');
   const { inspectGitRepo } = await import('./git/git-service.js');
   const workstreamMcpServerPath = (() => {
     const source = join(__dirname, 'workstream', 'workstream-mcp-server.cjs');
@@ -871,12 +875,8 @@ app.whenReady().then(async () => {
     const info = agentSessions.list().find((entry) => entry.id === sessionId);
     return info?.sessionRole === 'orchestrator' ? info.workstreamId ?? null : null;
   };
-  const workstreamSessionsFile = join(app.getPath('userData'), 'workstreams', 'agent-sessions.json');
-  // Once sessions moved into the Workstream file they stay there, so turning Workstreams off keeps them.
-  const sessionStorageFile = workstreamsEnabled || existsSync(workstreamSessionsFile)
-    ? workstreamSessionsFile
-    : join(app.getPath('userData'), 'agent-sessions.json');
-  if (sessionStorageFile === workstreamSessionsFile) mkdirSync(join(app.getPath('userData'), 'workstreams'), { recursive: true });
+  const sessionStorage = resolveAgentSessionStorageFiles({ userDataDir: app.getPath('userData'), workstreamsEnabled });
+  if (sessionStorage.ensureWorkstreamsDir) mkdirSync(join(app.getPath('userData'), 'workstreams'), { recursive: true });
   const agentSessions = new AgentSessionManager({
     launch: (sessionId, cwd, events, options) => driverRegistry.launch(sessionId, cwd, events, options),
     coordinatorInstructions: (sessionId, { policy, provider }) =>
@@ -918,8 +918,8 @@ app.whenReady().then(async () => {
     swarmLobbyInstructions: () => buildSwarmLobbyInstructions(swarmAvailableClis()),
     // D1 / I10: with Workstreams the sessions live in their own file; the pre-Workstream
     // agent-sessions.json is imported read-only once and never written again.
-    storageFile: () => sessionStorageFile,
-    ...(workstreamsEnabled ? { legacyStorageFile: () => join(app.getPath('userData'), 'agent-sessions.json') } : {}),
+    storageFile: () => sessionStorage.storageFile,
+    ...(sessionStorage.legacyStorageFile ? { legacyStorageFile: () => sessionStorage.legacyStorageFile! } : {}),
     workstreamsEnabled: () => workstreamsEnabled,
     defaultWorkstreamId: () => workstreamStore?.getActiveWorkstreamId() ?? workstreamStore?.getDefaultWorkstreamId() ?? null,
   });
@@ -1131,13 +1131,9 @@ app.whenReady().then(async () => {
       : null;
     clearInterval(swarmIdleSweep);
     swarmBridge?.dispose();
-    // Workstream runtime first (it stops sub-agent processes and revokes tokens), then its endpoint and store.
-    const workstream = workstreamService
-      ? workstreamService.close()
-        .then(() => workstreamHttp?.close())
-        .then(() => workstreamStore?.flushDurable())
-        .then(() => workstreamStore?.close())
-        .catch((error) => console.warn('[workstream] shutdown did not complete:', error))
+    // Workstream runtime first (it stops sub-agent processes and revokes tokens); endpoint and store always close in finally.
+    const workstream = workstreamService || workstreamHttp || workstreamStore
+      ? shutdownWorkstreamRuntime({ service: workstreamService, http: workstreamHttp, store: workstreamStore })
       : null;
     const swarm = swarmService.dispose().then(() => swarmHttp.close()).then(() => swarmStore.flushDurable()).catch((error) => {
       console.warn('[swarm] shutdown did not complete:', error);

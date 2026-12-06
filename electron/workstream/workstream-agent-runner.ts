@@ -226,6 +226,8 @@ export interface WorkstreamAgentRunnerDeps {
   onTimelinePatch?: (change: WorkerTimelineChange) => void;
   /** Interval for the idle-dormancy sweep (0/undefined: no timer; call `stopIdleAgents` yourself). */
   dormancySweepMs?: number;
+  /** Optional `lstatSync` seam for outcome-measurement fault injection (tests). */
+  lstat?: typeof lstatSync;
   now?: () => number;
 }
 
@@ -864,7 +866,7 @@ export class WorkstreamAgentRunner {
       hash.update(`\0${rel}\0`);
       try {
         // Never follow a symlink (it may point outside the worktree): bind its literal target instead.
-        const info = lstatSync(file);
+        const info = (this.deps.lstat ?? lstatSync)(file);
         if (info.isSymbolicLink()) hash.update(`symlink:${readlinkSync(file)}`);
         else if (info.isFile()) await hashFileInto(hash, file, info.size);
         else hash.update(`${info.isDirectory() ? 'dir' : 'other'}:${info.size}`);
@@ -1047,7 +1049,7 @@ export class WorkstreamAgentRunner {
       // `close()` resolving (or `alive` turning false) is not proof: wait for the OS exit itself.
       if (!await waitForProcessExit(rt.driver, EXIT_CONFIRM_MS)) {
         const detail = closeError instanceof Error ? `：${closeError.message}` : '';
-        throw new WorkstreamError('operation_rejected', `无法确认 Agent 进程已退出${detail}；写入栅栏保持关闭，稍后会自动重试。`, { reason: 'stop_unconfirmed' });
+        throw new WorkstreamError('operation_rejected', `无法确认 Agent 进程已退出${detail}；写入栅栏保持关闭，请人工确认进程已结束或重启应用后再继续。`, { reason: 'stop_unconfirmed' });
       }
       if (this.runtimes.get(agentId) === rt) this.runtimes.delete(agentId);
       rt.turnKey = null;
@@ -1174,7 +1176,7 @@ export class WorkstreamAgentRunner {
     }));
     // Never clear the table on a failed shutdown: what is left may still be writing.
     if (unconfirmed.length) {
-      throw new WorkstreamError('operation_rejected', `关闭时无法确认 ${unconfirmed.length} 个子 Agent 进程已退出：${unconfirmed.join(', ')}`, { reason: 'stop_unconfirmed', agentIds: unconfirmed });
+      throw new WorkstreamError('operation_rejected', `关闭时无法确认 ${unconfirmed.length} 个子 Agent 进程已退出：${unconfirmed.join(', ')}；请人工确认残留进程已结束或重启应用后再继续。`, { reason: 'stop_unconfirmed', agentIds: unconfirmed });
     }
   }
 }

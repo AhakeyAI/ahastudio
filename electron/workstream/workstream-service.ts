@@ -4,7 +4,11 @@ import type { VerificationRepoConfig } from '../orchestration/verification-confi
 import type { WorkerTimelineChange, WorkerTimelineSnapshot } from '../orchestration/worker-timeline.js';
 import type { SwarmService } from '../swarm/swarm-service.js';
 import { AskUserQueue } from './ask-user-queue.js';
-import { LocalSharedSpaceProvider } from './local-shared-space.js';
+import {
+  DEFAULT_SPACE_DOC_READ_MAX_BYTES,
+  formatSpaceDocTextRead,
+  LocalSharedSpaceProvider,
+} from './local-shared-space.js';
 import type { SharedDocWriteResult, SharedSpaceProvider } from './shared-space-provider.js';
 import {
   buildTaskAgentPreamble,
@@ -18,7 +22,11 @@ import {
 import { assertWorkstreamCallWritable, workstreamToolsForRole, type WorkstreamCaller, type WorkstreamCallerRole } from './workstream-permissions.js';
 import { ORCHESTRATOR_HANDLE, type WorkstreamStore } from './workstream-store.js';
 import { turnStartedMs, WorkstreamSwarmBridge, type ActiveTurnOrigin } from './workstream-swarm-bridge.js';
-import { WorkstreamTaskStore, type UpdateTaskPatch } from './workstream-tasks.js';
+import {
+  WorkstreamTaskStore,
+  type ListTasksPageResult,
+  type UpdateTaskPatch,
+} from './workstream-tasks.js';
 import { WorkstreamAgentVerifier } from './workstream-verification.js';
 import {
   WorkstreamError,
@@ -28,10 +36,15 @@ import {
   type Workstream,
   type WorkstreamAgent,
   type WorkstreamTask,
-  type UnreadableWorkstreamTask,
   type WorkstreamTaskStatus,
 } from './workstream-types.js';
-import { WorkstreamWakeQueue, type WakeDeliveryResult, type WorkstreamWakeEvent } from './workstream-wake-queue.js';
+import {
+  DEFAULT_WAKE_BATCH_MAX_BYTES,
+  formatBudgetedExcerpt,
+  WorkstreamWakeQueue,
+  type WakeDeliveryResult,
+  type WorkstreamWakeEvent,
+} from './workstream-wake-queue.js';
 
 export type { ActiveTurnOrigin } from './workstream-swarm-bridge.js';
 
@@ -59,6 +72,14 @@ export interface WorkstreamServiceDeps {
   onAgentTimelinePatch?: (change: WorkerTimelineChange) => void;
   /** Overrides the git-based outcome measurement (tests, remote hosts). */
   measureOutcome?: (agent: WorkstreamAgent) => Promise<AgentOutcomeMeasurement>;
+  /** Hard UTF-8 byte budget for a single `SendMessage` body to the Orchestrator (default 4 KiB, §5.2.2). */
+  orchestratorMessageMaxBytes?: number;
+  /** Hard UTF-8 byte budget for one coalesced wake batch (default 16 KiB, §5.2.2). */
+  wakeBatchMaxBytes?: number;
+  /** Hard UTF-8 byte budget for one MCP `SpaceDoc(read)` response (default 24 KiB, §5.2.2). */
+  spaceDocReadMaxBytes?: number;
+  /** Explicit total timeout for draining verifications on `close()` (default 10 s, N-2). */
+  verifyDrainTimeoutMs?: number;
   wakeWindowMs?: number;
   dormancySweepMs?: number;
   now?: () => number;
@@ -74,6 +95,11 @@ interface CredentialRecord {
 }
 
 const MAX_INLINE_BINARY = 1024 * 1024;
+const MAX_UI_IMAGE_BINARY = 10 * 1024 * 1024;
+/** Default hard byte cap for a single `SendMessage` sent to the Orchestrator (§5.2.2: 4 KiB). */
+export const DEFAULT_ORCHESTRATOR_MESSAGE_MAX_BYTES = 4 * 1024;
+/** Read-only Shared File Space prefix where host-managed overflow payloads are stored (§5.2.2). */
+export const SYSTEM_OVERFLOW_PREFIX = 'system/overflow/';
 const TASK_STATUSES: ReadonlySet<string> = new Set(['todo', 'in_progress', 'in_review', 'done', 'canceled']);
 
 function str(value: unknown): string | undefined {
@@ -173,11 +199,13 @@ export class WorkstreamService {
     this.wakeQueue = new WorkstreamWakeQueue({
       store: this.store,
       windowMs: deps.wakeWindowMs,
+      maxBatchBytes: deps.wakeBatchMaxBytes ?? DEFAULT_WAKE_BATCH_MAX_BYTES,
       isBusy: (workstreamId) => deps.isOrchestratorBusy?.(workstreamId, this.orchestratorSessionId(workstreamId)) ?? false,
       deliverWake: async (workstreamId, prompt) => {
         if (!deps.deliverOrchestratorWake) return { status: 'not_accepted', reason: 'Orchestrator 会话尚未接线（W2a）。' };
         return deps.deliverOrchestratorWake({ workstreamId, sessionId: this.orchestratorSessionId(workstreamId), prompt });
       },
+      persistOverflow: ({ workstreamId, agentId, content }) => this.saveOverflowDocument(workstreamId, agentId, content),
     });
     this.runner = new WorkstreamAgentRunner({
       store: this.store,
@@ -604,15 +632,51 @@ export class WorkstreamService {
 
     if (target.role === 'orchestrator') {
       if (caller.role === 'orchestrator') throw new WorkstreamError('invalid_argument', 'Orchestrator 不能给自己发消息。');
+      const maxMsgBytes = Math.max(256, this.deps.orchestratorMessageMaxBytes ?? DEFAULT_ORCHESTRATOR_MESSAGE_MAX_BYTES);
+      const rawBytes = Buffer.byteLength(message, 'utf8');
+      const senderPrefix = `@${from}${caller.taskId ? `（${caller.taskId}）` : ''}：`;
+      let overflowPath: string | null = null;
+      let wakeBody = message;
+      if (rawBytes > maxMsgBytes) {
+        const overflowHeader = [
+          `# Overflow Message from @${from}`,
+          '',
+          `- Workstream: ${ws.id}`,
+          `- Sender: @${from}${caller.agentId ? ` (${caller.agentId})` : ''}`,
+          ...(caller.taskId ? [`- Task: ${caller.taskId}`] : []),
+          `- Size: ${rawBytes} bytes`,
+          `- RecordedAt: ${new Date(this.deps.now?.() ?? Date.now()).toISOString()}`,
+          '',
+          '---',
+          '',
+        ].join('\n');
+        overflowPath = await this.saveOverflowDocument(ws.id, caller.agentId ?? from, `${overflowHeader}${message}\n`);
+        const bodyBudget = Math.max(128, maxMsgBytes - Buffer.byteLength(senderPrefix, 'utf8'));
+        wakeBody = formatBudgetedExcerpt(message, bodyBudget, {
+          overflowPath,
+          label: `@${from} 汇报正文`,
+        });
+      }
+      const refs: Array<{ type: 'task' | 'doc'; value: string }> = [
+        ...(caller.taskId ? [{ type: 'task' as const, value: caller.taskId }] : []),
+        ...(overflowPath ? [{ type: 'doc' as const, value: overflowPath }] : []),
+      ];
       this.store.appendBoardEvent(ws.id, {
         kind: 'agent-message', from, to: [ORCHESTRATOR_HANDLE], taskId: caller.taskId,
-        summary: excerpt(message, 8_000), refs: caller.taskId ? [{ type: 'task', value: caller.taskId }] : [],
+        summary: excerpt(wakeBody, 8_000), refs,
       });
       this.notifyOrchestrator(ws.id, {
         priority: caller.role === 'user' ? 'P0' : 'P1', kind: 'agent-message',
-        text: `@${from}${caller.taskId ? `（${caller.taskId}）` : ''}：${message}`,
+        text: `${senderPrefix}${wakeBody}`,
       });
-      return { delivered: 'queued', to: ORCHESTRATOR_HANDLE, note: 'Orchestrator 会在下一次系统唤醒时收到。' };
+      return {
+        delivered: 'queued',
+        to: ORCHESTRATOR_HANDLE,
+        ...(overflowPath ? { overflowPath, truncated: true } : {}),
+        note: overflowPath
+          ? `正文超过 ${maxMsgBytes} 字节，完整内容已自动转存到 ${overflowPath}；Orchestrator 会在下一次系统唤醒时收到摘要与文档链接。`
+          : 'Orchestrator 会在下一次系统唤醒时收到。',
+      };
     }
     if (caller.role !== 'orchestrator' && caller.role !== 'user') {
       throw new WorkstreamError('permission_denied', `@${caller.handle} 只能给 Orchestrator 发消息。`, { reason: 'permission_denied' });
@@ -807,18 +871,18 @@ export class WorkstreamService {
     });
   }
 
-  listTasks(caller: WorkstreamCaller, args: Record<string, unknown> = {}): { tasks: WorkstreamTask[]; unreadable: UnreadableWorkstreamTask[] } {
+  listTasks(caller: WorkstreamCaller, args: Record<string, unknown> = {}): ListTasksPageResult {
     const statuses = Array.isArray(args.statuses) ? args.statuses.filter((s): s is WorkstreamTaskStatus => TASK_STATUSES.has(String(s))) : undefined;
-    return {
-      tasks: this.tasks.listTasks(caller.workstreamId, {
-        ...(statuses ? { statuses } : {}),
-        ...(args.repoId !== undefined ? { repoId: args.repoId as string | null } : {}),
-        ...(str(args.stage) ? { stage: str(args.stage) } : {}),
-        ...(str(args.query) ? { query: str(args.query) } : {}),
-        includeDeleted: args.includeDeleted === true && (caller.role === 'orchestrator' || caller.role === 'user'),
-      }),
-      unreadable: this.tasks.listUnreadable(caller.workstreamId),
-    };
+    return this.tasks.listTasksPage(caller.workstreamId, {
+      ...(statuses ? { statuses } : {}),
+      ...(args.repoId !== undefined ? { repoId: args.repoId as string | null } : {}),
+      ...(str(args.stage) ? { stage: str(args.stage) } : {}),
+      ...(str(args.query) ? { query: str(args.query) } : {}),
+      includeDeleted: args.includeDeleted === true && (caller.role === 'orchestrator' || caller.role === 'user'),
+      ...(args.limit !== undefined ? { limit: Number(args.limit) } : {}),
+      ...(args.cursor !== undefined && args.cursor !== null ? { cursor: String(args.cursor) } : {}),
+      ...(args.includeNotes !== undefined ? { includeNotes: args.includeNotes === true } : {}),
+    });
   }
 
   /** DeleteTask: soft delete (hidden, number never reused). Only for tasks created by mistake or duplicates. */
@@ -995,6 +1059,48 @@ export class WorkstreamService {
 
   // Shared File Space (I8) ------------------------------------------------------------------------
 
+  /** Saves an over-budget payload under `system/overflow/<timestamp>-<agentId>.md` (§5.2.2). */
+  private async saveOverflowDocument(workstreamId: string, agentId: string, content: string): Promise<string | null> {
+    if (this.store.isWorkstreamReadOnly(workstreamId)) return null;
+    const stamp = new Date(this.deps.now?.() ?? Date.now()).toISOString().replace(/[:.]/g, '-');
+    const safeAgent = (agentId || 'host').replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 48) || 'host';
+    const bytes = Buffer.from(content, 'utf8');
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      const suffix = attempt === 0 ? '' : `-${attempt}`;
+      const path = `${SYSTEM_OVERFLOW_PREFIX}${stamp}-${safeAgent}${suffix}.md`;
+      const res = await this.space.writeDoc({
+        workstreamId,
+        path,
+        content: bytes,
+        mime: 'text/markdown',
+        actor: 'host',
+        expectedVersion: 0,
+      });
+      if (res.ok) {
+        this.store.notifyChanged(workstreamId, 'doc:overflow', res.doc.path);
+        return res.doc.path;
+      }
+      if (res.code !== 'version_conflict') return null;
+    }
+    return null;
+  }
+
+  /** Full document read for the desktop UI (no 24 KiB MCP context cap; includes localPath for PDF/ZIP). */
+  async readDocForUi(workstreamId: string, path: string): Promise<{ doc: SharedSpaceDocument; text?: string; dataUrl?: string; localPath?: string | null }> {
+    this.requireWorkstream(workstreamId);
+    const found = await this.space.getDoc(workstreamId, path);
+    if (!found) throw new WorkstreamError('not_found', `文档不存在：${path}`);
+    const localPath = this.space.resolveReadableLocalPath(workstreamId, found.doc.path);
+    if (isTextMime(found.doc.mime)) {
+      return { doc: found.doc, text: found.content.toString('utf8'), localPath };
+    }
+    const isImage = found.doc.mime.startsWith('image/');
+    const inlineLimit = isImage ? MAX_UI_IMAGE_BINARY : MAX_INLINE_BINARY;
+    return found.content.length <= inlineLimit
+      ? { doc: found.doc, dataUrl: `data:${found.doc.mime};base64,${found.content.toString('base64')}`, localPath }
+      : { doc: found.doc, localPath };
+  }
+
   async spaceDoc(caller: WorkstreamCaller, args: Record<string, unknown>): Promise<Record<string, unknown>> {
     const workstreamId = caller.workstreamId;
     const action = str(args.action);
@@ -1007,12 +1113,25 @@ export class WorkstreamService {
       case 'read': {
         const found = await this.space.getDoc(workstreamId, path);
         if (!found) throw new WorkstreamError('not_found', `文档不存在：${path}`);
-        if (isTextMime(found.doc.mime)) return { doc: found.doc, content: found.content.toString('utf8') };
+        if (isTextMime(found.doc.mime)) {
+          const offsetLine = args.offsetLine === undefined ? undefined : Number(args.offsetLine);
+          const limitLines = args.limitLines === undefined ? undefined : Number(args.limitLines);
+          const formatted = formatSpaceDocTextRead(found.content.toString('utf8'), {
+            offsetLine,
+            limitLines,
+            maxBytes: this.deps.spaceDocReadMaxBytes ?? DEFAULT_SPACE_DOC_READ_MAX_BYTES,
+            path: found.doc.path,
+          });
+          return { doc: found.doc, ...formatted };
+        }
         return found.content.length <= MAX_INLINE_BINARY
           ? { doc: found.doc, contentBase64: found.content.toString('base64') }
           : { doc: found.doc, localPath: this.space.resolveReadableLocalPath(workstreamId, found.doc.path) };
       }
       case 'write': {
+        if (path.replace(/^\/+/, '').toLowerCase().startsWith(SYSTEM_OVERFLOW_PREFIX)) {
+          throw new WorkstreamError('operation_rejected', `${SYSTEM_OVERFLOW_PREFIX} 是宿主自动转存的只读溢出目录，不能写入或覆盖。`, { reason: 'overflow_read_only' });
+        }
         const content = typeof args.contentBase64 === 'string'
           ? Buffer.from(args.contentBase64, 'base64')
           : typeof args.content === 'string' ? Buffer.from(args.content, 'utf8') : null;
@@ -1026,6 +1145,9 @@ export class WorkstreamService {
         return { doc };
       }
       case 'edit': {
+        if (path.replace(/^\/+/, '').toLowerCase().startsWith(SYSTEM_OVERFLOW_PREFIX)) {
+          throw new WorkstreamError('operation_rejected', `${SYSTEM_OVERFLOW_PREFIX} 是宿主自动转存的只读溢出目录，不能修改。`, { reason: 'overflow_read_only' });
+        }
         if (typeof args.oldText !== 'string' || typeof args.newText !== 'string') {
           throw new WorkstreamError('invalid_argument', 'edit 需要 oldText 与 newText。');
         }
@@ -1150,8 +1272,8 @@ export class WorkstreamService {
     this.userKeys.clear();
     this.wakeQueue.close();
     this.bridge.close();
-    // Running verifications finish and clean their worktrees before the runtime goes away.
-    await this.verifier?.drainAndDispose().catch(() => this.verifier?.dispose());
+    // Running verifications finish (with explicit total timeout) and clean their worktrees before the runtime goes away.
+    await this.verifier?.drainAndDispose(this.deps.verifyDrainTimeoutMs).catch(() => this.verifier?.dispose());
     try {
       await this.runner.close();
     } finally {

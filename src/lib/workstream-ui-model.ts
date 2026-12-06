@@ -394,3 +394,23 @@ export function planLegacyImport(directories: readonly string[], defaultWorkstre
   if (!defaultWorkstream) return [];
   return directories.filter((dir) => !defaultWorkstream.repos.some((repo) => normPath(repo.rootPath) === normPath(dir)));
 }
+
+/**
+ * Guards automatic legacy-directory import so a failed IPC never triggers an endless re-render
+ * retry loop (N-4): automatic import runs at most once per startup; retries are explicit user clicks.
+ */
+export function shouldAutoAttemptLegacyImport(input: {
+  hasDefaultWorkstream: boolean;
+  readOnly: boolean;
+  inFlight: boolean;
+  attemptedThisLaunch: boolean;
+  markerPresent: boolean;
+}): boolean {
+  return (
+    input.hasDefaultWorkstream &&
+    !input.readOnly &&
+    !input.inFlight &&
+    !input.attemptedThisLaunch &&
+    !input.markerPresent
+  );
+}

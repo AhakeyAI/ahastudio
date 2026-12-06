@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
 import { durableWriteTempPath, writeFileDurableSync } from '../persistence/durable-file-write.js';
 import { isVerificationWorktreePath } from '../orchestration/cleanup-git-executor.js';
 import type { OrchestrationVerificationRecord } from '../orchestration/orchestration-types.js';
@@ -15,6 +16,8 @@ import { captureWorkerSnapshotOid, removeDetachedReviewWorktree } from '../orche
 import { WorkstreamError, type Workstream, type WorkstreamAgent } from './workstream-types.js';
 
 const MAX_RECORDS_PER_AGENT = 10;
+/** Explicit total timeout when draining verifications on app quit (never hang on queued jobs). */
+export const DEFAULT_VERIFY_DRAIN_TIMEOUT_MS = 10_000;
 
 function cloneRecord(record: OrchestrationVerificationRecord): OrchestrationVerificationRecord {
   return { ...record, results: record.results.map((r) => ({ ...r })) };
@@ -106,6 +109,7 @@ export class WorkstreamAgentVerifier {
   readonly verification: OrchestrationVerificationService;
   private readonly store: MemoryVerificationStore;
   private readonly started = new Map<string, { taskId: string | null; snapshotOid: string }>();
+  private draining = false;
   private disposed = false;
 
   constructor(private readonly deps: WorkstreamAgentVerifierDeps) {
@@ -192,6 +196,9 @@ export class WorkstreamAgentVerifier {
 
   /** Queues the configured checks on the agent's current worktree snapshot and returns at once. */
   async verifyAgent(workstream: Workstream, agent: WorkstreamAgent, actor: 'person' | 'orchestrator' = 'orchestrator'): Promise<Record<string, unknown>> {
+    if (this.draining || this.disposed) {
+      throw new WorkstreamError('operation_rejected', '宿主验证服务正在关闭，无法排队新的验证任务。');
+    }
     if (agent.workspaceMode !== 'worktree' || !agent.worktreePath) {
       throw new WorkstreamError('operation_rejected', `@${agent.handle} 没有独立 worktree，无需宿主验证。`);
     }
@@ -224,16 +231,66 @@ export class WorkstreamAgentVerifier {
     return this.verification.waitFor(id);
   }
 
-  /** Waits for queued / running verifications (and their cleanups) to settle, then stops. */
-  async drainAndDispose(timeoutMs = 60_000): Promise<void> {
-    const pending = this.store.listVerifications().filter((r) => r.status === 'queued' || r.status === 'running');
+  /**
+   * Cancels queued (unstarted) verifications so a backlog never stalls exit, waits with an explicit
+   * total timeout for any currently running verification to settle, records any leftover `_verify-*`
+   * worktree in the durable outbox if the timeout expires, and always disposes.
+   */
+  async drainAndDispose(timeoutMs = DEFAULT_VERIFY_DRAIN_TIMEOUT_MS): Promise<{ drained: boolean; timedOut: boolean; cancelledQueued: number }> {
+    this.draining = true;
+    const nowIso = new Date((this.deps.now ?? (() => Date.now()))()).toISOString();
+    const records = this.store.listVerifications();
+    let cancelledQueued = 0;
+    const running: OrchestrationVerificationRecord[] = [];
+    for (const record of records) {
+      if (record.status === 'queued') {
+        this.store.updateVerification(record.id, {
+          status: 'interrupted',
+          error: '应用正在退出，排队中的宿主验证已取消。',
+          endedAt: nowIso,
+        });
+        cancelledQueued += 1;
+      } else if (record.status === 'running') {
+        running.push(record);
+      }
+    }
+    const boundedTimeout = Math.max(0, Number.isFinite(timeoutMs) ? timeoutMs : DEFAULT_VERIFY_DRAIN_TIMEOUT_MS);
+    let timedOut = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    await Promise.race([
-      Promise.all(pending.map((r) => this.verification.waitFor(r.id))),
-      new Promise<void>((resolve) => { timer = setTimeout(resolve, timeoutMs); }),
-    ]);
-    clearTimeout(timer);
-    this.dispose();
+    try {
+      if (running.length > 0) {
+        if (boundedTimeout === 0) {
+          timedOut = true;
+        } else {
+          const outcome = await Promise.race([
+            Promise.all(running.map((r) => this.verification.waitFor(r.id))).then(() => 'drained' as const),
+            new Promise<'timeout'>((resolve) => {
+              timer = setTimeout(() => resolve('timeout'), boundedTimeout);
+            }),
+          ]);
+          timedOut = outcome === 'timeout';
+        }
+      }
+      if (timedOut) {
+        // Persist any still-running `_verify-*` worktree to the outbox before dispose aborts cleanup.
+        const intents = this.readOutbox();
+        let added = false;
+        for (const r of this.store.listVerifications()) {
+          if (r.status !== 'running' || !r.worktreeName) continue;
+          const worktreePath = join(dirname(r.repoRootPath), `${basename(r.repoRootPath)}.aha-worktrees`, r.worktreeName);
+          if (!isVerificationWorktreePath(r.repoRootPath, worktreePath)) continue;
+          if (!intents.some((i) => i.worktreePath === worktreePath)) {
+            intents.push({ repoRootPath: r.repoRootPath, worktreePath, recordedAt: nowIso });
+            added = true;
+          }
+        }
+        if (added) this.writeOutbox(intents);
+      }
+    } finally {
+      if (timer) clearTimeout(timer);
+      this.dispose();
+    }
+    return { drained: !timedOut, timedOut, cancelledQueued };
   }
 
   dispose(): void {

@@ -239,15 +239,9 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
   });
 
   // Shared File Space -----------------------------------------------------------------------------
-  secure('read-doc', z.object({ workstreamId, path: docPath }).strict(), async (input) => {
-    const res = await service.spaceDoc(person(input.workstreamId), { action: 'read', path: input.path });
-    const doc = res.doc as { mime: string };
-    return {
-      doc: res.doc,
-      ...(typeof res.content === 'string' ? { text: res.content } : {}),
-      ...(typeof res.contentBase64 === 'string' ? { dataUrl: `data:${doc.mime};base64,${res.contentBase64}` } : {}),
-    };
-  });
+  secure('read-doc', z.object({ workstreamId, path: docPath }).strict(), async (input) => (
+    service.readDocForUi(input.workstreamId, input.path)
+  ));
   secure('write-doc', z.object({ workstreamId, path: docPath, text: z.string().max(5 * 1024 * 1024), expectedVersion: z.number().int().positive().optional() }).strict(), async (input) => (
     service.spaceDoc(person(input.workstreamId), {
       action: 'write', path: input.path, content: input.text, ...(input.expectedVersion !== undefined ? { expectedVersion: input.expectedVersion } : {}),

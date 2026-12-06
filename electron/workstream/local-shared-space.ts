@@ -23,6 +23,189 @@ import {
 
 export const SHARED_SPACE_DIRNAME = 'space';
 export const SHARED_SPACE_MANIFEST_VERSION = 1;
+/** Default single-read text budget for MCP `SpaceDoc(read)` (§5.2.2: 24 KiB). */
+export const DEFAULT_SPACE_DOC_READ_MAX_BYTES = 24 * 1024;
+
+export interface SpaceDocTextReadOptions {
+  /** 1-based start line for segmented reading. */
+  offsetLine?: number;
+  /** Maximum number of lines to return when reading a segment. */
+  limitLines?: number;
+  /** Hard UTF-8 byte cap for the returned content (default 24 KiB). */
+  maxBytes?: number;
+  /** Logical path used in pagination guidance. */
+  path?: string;
+}
+
+export interface SpaceDocTextReadResult {
+  content: string;
+  truncated: boolean;
+  totalLines: number;
+  totalBytes: number;
+  startLine: number;
+  endLine: number;
+  hasMore: boolean;
+  nextOffsetLine: number | null;
+  headPreview?: string;
+  tailPreview?: string;
+  guidance?: string;
+}
+
+function sliceUtf8Prefix(text: string, maxBytes: number): string {
+  if (maxBytes <= 0 || !text) return '';
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text;
+  let bytes = 0;
+  let out = '';
+  for (const ch of text) {
+    const len = Buffer.byteLength(ch, 'utf8');
+    if (bytes + len > maxBytes) break;
+    bytes += len;
+    out += ch;
+  }
+  return out;
+}
+
+function sliceUtf8Suffix(text: string, maxBytes: number): string {
+  if (maxBytes <= 0 || !text) return '';
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text;
+  const chars = [...text];
+  let bytes = 0;
+  let start = chars.length;
+  for (let i = chars.length - 1; i >= 0; i -= 1) {
+    const len = Buffer.byteLength(chars[i]!, 'utf8');
+    if (bytes + len > maxBytes) break;
+    bytes += len;
+    start = i;
+  }
+  return chars.slice(start).join('');
+}
+
+function requirePositiveInt(value: number | undefined, field: string): number | undefined {
+  if (value === undefined) return undefined;
+  if (!Number.isFinite(value) || !Number.isInteger(value) || value < 1) {
+    throw new WorkstreamError('invalid_argument', `${field} 必须是 >= 1 的整数（收到 ${String(value)}）。`);
+  }
+  return value;
+}
+
+/**
+ * Formats a Shared File Space text document read under the §5.2.2 context budget:
+ * - small documents (≤ 24 KiB) without line range return full `content`;
+ * - documents > 24 KiB without line range return a head/tail preview, `totalLines`, and
+ *   `offsetLine` / `limitLines` segmented-reading guidance instead of flooding the context;
+ * - segmented reads (`offsetLine` / `limitLines`) return the requested line slice, still bounded by `maxBytes`.
+ */
+export function formatSpaceDocTextRead(text: string, opts: SpaceDocTextReadOptions = {}): SpaceDocTextReadResult {
+  const offsetLine = requirePositiveInt(opts.offsetLine, 'offsetLine');
+  const limitLines = requirePositiveInt(opts.limitLines, 'limitLines');
+  const maxBytes = Math.max(512, opts.maxBytes ?? DEFAULT_SPACE_DOC_READ_MAX_BYTES);
+  const pathLabel = opts.path ?? '<path>';
+  const lines = text === '' ? [] : text.split(/\r?\n/);
+  const totalLines = lines.length;
+  const totalBytes = Buffer.byteLength(text, 'utf8');
+  const segmented = offsetLine !== undefined || limitLines !== undefined;
+
+  if (!segmented && totalBytes <= maxBytes) {
+    return {
+      content: text,
+      truncated: false,
+      totalLines,
+      totalBytes,
+      startLine: totalLines > 0 ? 1 : 0,
+      endLine: totalLines,
+      hasMore: false,
+      nextOffsetLine: null,
+    };
+  }
+
+  if (!segmented) {
+    // Whole-document read exceeds 24 KiB: return head + tail preview + segmented-reading guidance.
+    const guidance = `文档共 ${totalLines} 行（${totalBytes} 字节），超过单次读取上限 ${maxBytes} 字节，已返回首尾预览。请用 SpaceDoc(action="read", path="${pathLabel}", offsetLine=1, limitLines=200) 分段读取。`;
+    const separator = `\n\n…（中间内容已省略，共 ${totalLines} 行 / ${totalBytes} 字节；使用 offsetLine 与 limitLines 分段读取）…\n\n`;
+    const overhead = Buffer.byteLength(separator, 'utf8');
+    const available = Math.max(256, maxBytes - overhead);
+    const headBudget = Math.floor(available * 0.6);
+    const tailBudget = available - headBudget;
+
+    // Prefer clean line boundaries for head and tail previews, falling back to UTF-8 slicing for giant single lines.
+    const headLines: string[] = [];
+    let headBytes = 0;
+    for (const line of lines) {
+      const add = Buffer.byteLength(line, 'utf8') + (headLines.length > 0 ? 1 : 0);
+      if (headBytes + add > headBudget) break;
+      headLines.push(line);
+      headBytes += add;
+    }
+    const headPreview = headLines.length > 0 ? headLines.join('\n') : sliceUtf8Prefix(text, headBudget);
+
+    const tailLines: string[] = [];
+    let tailBytes = 0;
+    for (let i = lines.length - 1; i >= headLines.length; i -= 1) {
+      const line = lines[i]!;
+      const add = Buffer.byteLength(line, 'utf8') + (tailLines.length > 0 ? 1 : 0);
+      if (tailBytes + add > tailBudget) break;
+      tailLines.unshift(line);
+      tailBytes += add;
+    }
+    const tailPreview = tailLines.length > 0 ? tailLines.join('\n') : sliceUtf8Suffix(text, tailBudget);
+    const preview = `${headPreview}${separator}${tailPreview}`;
+    const nextOffsetLine = headLines.length > 0 && headLines.length < totalLines ? headLines.length + 1 : 1;
+
+    return {
+      content: Buffer.byteLength(preview, 'utf8') <= maxBytes ? preview : sliceUtf8Prefix(preview, maxBytes),
+      truncated: true,
+      totalLines,
+      totalBytes,
+      startLine: totalLines > 0 ? 1 : 0,
+      endLine: headLines.length,
+      hasMore: true,
+      nextOffsetLine,
+      headPreview,
+      tailPreview,
+      guidance,
+    };
+  }
+
+  // Segmented read (`offsetLine` and/or `limitLines`).
+  const startIdx = Math.min(totalLines, (offsetLine ?? 1) - 1);
+  const requestedEndIdx = limitLines !== undefined ? Math.min(totalLines, startIdx + limitLines) : totalLines;
+  const taken: string[] = [];
+  let bytes = 0;
+  let truncatedByBudget = false;
+  for (let i = startIdx; i < requestedEndIdx; i += 1) {
+    const line = lines[i]!;
+    const add = Buffer.byteLength(line, 'utf8') + (taken.length > 0 ? 1 : 0);
+    if (bytes + add > maxBytes) {
+      if (taken.length === 0) {
+        taken.push(sliceUtf8Prefix(line, maxBytes));
+      }
+      truncatedByBudget = true;
+      break;
+    }
+    taken.push(line);
+    bytes += add;
+  }
+  const actualEndIdx = startIdx + taken.length;
+  const hasMore = actualEndIdx < totalLines;
+  const nextOffsetLine = hasMore ? actualEndIdx + 1 : null;
+  const guidance = truncatedByBudget
+    ? `本次分段读取达到 ${maxBytes} 字节上限，已返回第 ${startIdx + 1}-${actualEndIdx} 行（共 ${totalLines} 行）。${nextOffsetLine ? `继续读取请传 offsetLine=${nextOffsetLine}。` : ''}`
+    : hasMore
+      ? `已返回第 ${startIdx + 1}-${actualEndIdx} 行（共 ${totalLines} 行）。继续读取请传 offsetLine=${nextOffsetLine}。`
+      : undefined;
+
+  return {
+    content: taken.join('\n'),
+    truncated: truncatedByBudget,
+    totalLines,
+    totalBytes,
+    startLine: taken.length > 0 ? startIdx + 1 : 0,
+    endLine: taken.length > 0 ? actualEndIdx : 0,
+    hasMore,
+    nextOffsetLine,
+    ...(guidance ? { guidance } : {}),
+  };
+}
 
 interface SpaceManifestState {
   version: number;

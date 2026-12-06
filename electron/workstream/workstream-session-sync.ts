@@ -1,3 +1,5 @@
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
 import type { AgentSessionPolicy } from '../orchestration/agent-session-driver.js';
 import type { ActiveTurnOrigin } from './workstream-swarm-bridge.js';
 import type { WorkstreamService } from './workstream-service.js';
@@ -6,6 +8,7 @@ import type { WorkstreamService } from './workstream-service.js';
 export interface WorkstreamSessionLike {
   id: string;
   status: string;
+  error?: string | null;
   policy: AgentSessionPolicy;
   network: boolean;
   workstreamId?: string | null;
@@ -17,10 +20,67 @@ export function isOrchestratorSession(info: WorkstreamSessionLike): boolean {
 }
 
 /**
+ * Picks which `agent-sessions.json` file main loads and writes (D1 / I10). Once sessions moved
+ * into `<userData>/workstreams/agent-sessions.json` they stay there across on → off → on toggles,
+ * so turning Workstreams off never drops sessions and the legacy file is never rewritten.
+ */
+export function resolveAgentSessionStorageFiles(input: {
+  userDataDir: string;
+  workstreamsEnabled: boolean;
+  exists?: (path: string) => boolean;
+}): { storageFile: string; legacyStorageFile?: string; ensureWorkstreamsDir: boolean } {
+  const legacyFile = join(input.userDataDir, 'agent-sessions.json');
+  const workstreamFile = join(input.userDataDir, 'workstreams', 'agent-sessions.json');
+  const fileExists = input.exists ?? existsSync;
+  const useWorkstreamFile = input.workstreamsEnabled || fileExists(workstreamFile);
+  return {
+    storageFile: useWorkstreamFile ? workstreamFile : legacyFile,
+    ...(input.workstreamsEnabled ? { legacyStorageFile: legacyFile } : {}),
+    ensureWorkstreamsDir: useWorkstreamFile,
+  };
+}
+
+/**
+ * App-exit shutdown for the Workstream stack: stops runtime/sub-agents first, and in `finally`
+ * always closes the loopback HTTP server, flushes durable state and closes the store even if
+ * `service.close()` throws (e.g. `stop_unconfirmed`).
+ */
+export async function shutdownWorkstreamRuntime(parts: {
+  service?: { close: () => Promise<void> } | null;
+  http?: { close: () => Promise<void> } | null;
+  store?: { flushDurable: () => Promise<void>; close: () => void } | null;
+  warn?: (message: string, error: unknown) => void;
+}): Promise<void> {
+  const warn = parts.warn ?? ((message, error) => console.warn(message, error));
+  try {
+    await parts.service?.close();
+  } catch (error) {
+    warn('[workstream] runtime shutdown did not complete:', error);
+  } finally {
+    try {
+      await parts.http?.close();
+    } catch (error) {
+      warn('[workstream] HTTP shutdown did not complete:', error);
+    }
+    try {
+      await parts.store?.flushDurable();
+    } catch (error) {
+      warn('[workstream] store durable flush did not complete:', error);
+    }
+    try {
+      parts.store?.close();
+    } catch (error) {
+      warn('[workstream] store close did not complete:', error);
+    }
+  }
+}
+
+/**
  * Keeps the Workstream records in step with the real Orchestrator conversation:
  * - a running turn is persisted (and flushed) as `running` on the Orchestrator agent before the
- *   provider gets it, and set back to `idle` once the turn settled, so a crash mid-turn reopens with
- *   `lastOutcomeUnknown` (I4); a person turn submitted after the flag first clears it;
+ *   provider gets it, set back to `idle` only on confirmed normal completion (`idle`), and marked
+ *   `lastOutcomeUnknown` if the turn ended abnormally (`failed` / `suspended` / `closed`), so a
+ *   crash or process drop never silently clears back to `idle` and resumes wakes (I4);
  * - the conversation's tier is every sub-agent's ceiling (I3), pushed into the Workstream and into
  *   each of its unfinished nested Swarms (lowering it applies before their next delivery).
  */
@@ -60,7 +120,17 @@ export class WorkstreamSessionSync {
         this.service.store.updateAgent(workstreamId, orchestratorId, { status: 'running' });
       }
     } else if (!running && agent.status === 'running') {
-      this.service.store.updateAgent(workstreamId, orchestratorId, { status: 'idle' });
+      if (info.status === 'idle') {
+        this.service.store.updateAgent(workstreamId, orchestratorId, { status: 'idle' });
+      } else if (info.status === 'failed' || info.status === 'suspended' || info.status === 'closed') {
+        const detail = info.error?.trim() ? `：${info.error.trim()}` : '';
+        const reason = info.status === 'failed'
+          ? `Orchestrator 回合异常结束（failed${detail}），本轮结果未知`
+          : info.status === 'suspended'
+            ? 'Orchestrator 回合在执行中挂起（suspended），本轮结果未知'
+            : 'Orchestrator 会话在回合执行中关闭（closed），本轮结果未知';
+        this.service.store.markAgentOutcomeUnknown(workstreamId, orchestratorId, reason);
+      }
     }
   }
 

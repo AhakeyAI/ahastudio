@@ -9,7 +9,15 @@ import test from 'node:test';
 import { canServeAsOrchestrator, buildWorkstreamOrchestratorInstructions } from '../dist-electron/workstream/workstream-agent-runner.js';
 import { WORKSTREAM_TOOL_NAMES, workstreamToolsForRole } from '../dist-electron/workstream/workstream-permissions.js';
 import { WorkstreamStore } from '../dist-electron/workstream/workstream-store.js';
-import { MAX_WAKE_BATCH, WORKSTREAM_WAKE_WINDOW_MS, WorkstreamWakeQueue } from '../dist-electron/workstream/workstream-wake-queue.js';
+import {
+  DEFAULT_WAKE_BATCH_MAX_BYTES,
+  formatWorkstreamWake,
+  MAX_WAKE_BATCH,
+  WORKSTREAM_WAKE_WINDOW_MS,
+  WorkstreamWakeQueue,
+} from '../dist-electron/workstream/workstream-wake-queue.js';
+import { DEFAULT_ORCHESTRATOR_MESSAGE_MAX_BYTES } from '../dist-electron/workstream/workstream-service.js';
+import { DEFAULT_SPACE_DOC_READ_MAX_BYTES } from '../dist-electron/workstream/local-shared-space.js';
 import { prepareWorkerWorktreePlacement } from '../dist-electron/orchestration/worker-worktree-placement.js';
 import {
   delay, FakeTaskDriver, git, makeRepo, makeRuntime, McpToolError, rawCall, startMcp, tmpDir, waitFor,
@@ -1277,4 +1285,137 @@ test('W2a.1 P1-4: the snapshot never follows symlinks, a vanishing path is unmea
   rmSync(join(repo, 'link'));
   symlinkSync(join(outside, 'missing.txt'), join(repo, 'link'), 'file');
   assert.ok((await service.runner.measureOutcome(probe)).snapshot.dirtyHash, 'a dangling link is hashed by its text, not reported missing');
+});
+
+test('W2b §5.2.2: SendMessage > 4 KiB and wake batch > 16 KiB auto-overflow to system/overflow/ with bounded summaries', async (t) => {
+  const root = tmpDir(t);
+  const repo = makeRepo(root);
+  const bigReport = `HEAD_MARKER_BEGIN\n${'A'.repeat(2_600)}\nMIDDLE_SECRET_CHUNK\n${'中'.repeat(1_000)}\nTAIL_MARKER_END`;
+  assert.ok(Buffer.byteLength(bigReport, 'utf8') > DEFAULT_ORCHESTRATOR_MESSAGE_MAX_BYTES);
+
+  const rt = await makeRuntime(t, {
+    root, repo,
+    behaviors: {
+      reporter: async ({ call }) => {
+        const res = await call('SendMessage', { sessionId: 'orchestrator', message: bigReport });
+        assert.equal(res.truncated, true);
+        assert.match(res.overflowPath, /^system\/overflow\/.+\.md$/);
+        return 'reported';
+      },
+    },
+  });
+  const { service, store, ws, wakes } = rt;
+  const orch = startMcp(service.orchestratorCredentials(ws.id));
+  t.after(() => orch.close());
+  await orch.call('CreateTask', { title: 'Long report task' });
+  await orch.call('SpawnAgent', { handle: 'reporter', cli: 'codex', readOnly: true, taskId: 'TASK-1', brief: 'send big report' });
+  await waitFor(() => wakes.length >= 1, { label: 'overflow wake received' });
+
+  const wakeText = wakes[0];
+  assert.ok(Buffer.byteLength(wakeText, 'utf8') <= DEFAULT_WAKE_BATCH_MAX_BYTES);
+  assert.match(wakeText, /HEAD_MARKER_BEGIN/);
+  assert.match(wakeText, /TAIL_MARKER_END/);
+  assert.doesNotMatch(wakeText, /MIDDLE_SECRET_CHUNK/, 'full middle payload was offloaded instead of flooding Orchestrator');
+  const linkMatch = /\[查看完整内容\]\(document:\/\/(system\/overflow\/[^)]+\.md)\)/.exec(wakeText);
+  assert.ok(linkMatch, `expected document:// overflow link in wake: ${wakeText}`);
+  const overflowPath = linkMatch[1];
+
+  // Orchestrator can read the overflow file back via SpaceDoc(read), but direct writes into system/overflow/ are refused.
+  const fullDoc = await orch.call('SpaceDoc', { action: 'read', path: overflowPath });
+  assert.match(fullDoc.content, /MIDDLE_SECRET_CHUNK/);
+  assert.match(fullDoc.content, /TAIL_MARKER_END/);
+  await rejects(orch.call('SpaceDoc', { action: 'write', path: overflowPath, content: 'overwrite', expectedVersion: 1 }), 'operation_rejected');
+  await rejects(orch.call('SpaceDoc', { action: 'edit', path: overflowPath, oldText: 'HEAD', newText: 'X' }), 'operation_rejected');
+
+  // Batch overflow > 16 KiB across many events in one wake window.
+  const wakesBefore = wakes.length;
+  for (let i = 0; i < 8; i += 1) {
+    service.wakeQueue.enqueue(ws.id, {
+      priority: 'P1',
+      kind: 'notice',
+      text: `BATCH_ITEM_${i}_START ${'B'.repeat(2_600)} BATCH_ITEM_${i}_END`,
+    });
+  }
+  await waitFor(() => wakes.length > wakesBefore, { label: 'batch overflow wake delivered' });
+  const batchWake = wakes.at(-1);
+  assert.ok(Buffer.byteLength(batchWake, 'utf8') <= DEFAULT_WAKE_BATCH_MAX_BYTES, 'wake batch stays within 16 KiB hard budget');
+  assert.match(batchWake, /BATCH_ITEM_0_START/);
+  assert.match(batchWake, /BATCH_ITEM_7_END/);
+  const batchLink = /\[查看完整内容\]\(document:\/\/(system\/overflow\/[^)]+\.md)\)/.exec(batchWake);
+  assert.ok(batchLink, 'over-budget wake batch writes full content to system/overflow/ and links it');
+  const batchDoc = await service.space.getDoc(ws.id, batchLink[1]);
+  assert.ok(batchDoc);
+  const batchFullText = batchDoc.content.toString('utf8');
+  assert.match(batchFullText, /BATCH_ITEM_3_START/);
+  assert.match(batchFullText, /BATCH_ITEM_7_END/);
+
+  // Standalone formatWorkstreamWake also enforces the 16 KiB hard cap without an overflow writer.
+  const giantEvents = Array.from({ length: 10 }, (_, i) => ({ priority: 'P1', kind: 'notice', text: `E${i}:${'Z'.repeat(3_500)}` }));
+  const standalone = formatWorkstreamWake('BigWS', giantEvents);
+  assert.ok(Buffer.byteLength(standalone, 'utf8') <= DEFAULT_WAKE_BATCH_MAX_BYTES);
+  assert.ok(store.listBoardEvents(ws.id).some((e) => e.refs.some((r) => r.type === 'doc' && r.value === overflowPath)));
+});
+
+test('W2b §5.2.2: ListTasks compacts notesPreview, folds excess done/canceled, paginates with cursor; SpaceDoc(read) caps at 24 KiB and supports line ranges', async (t) => {
+  const root = tmpDir(t);
+  const repo = makeRepo(root);
+  const rt = await makeRuntime(t, { root, repo });
+  const { service, ws } = rt;
+  const orch = startMcp(service.orchestratorCredentials(ws.id));
+  t.after(() => orch.close());
+
+  const longNotes = '说明段落 '.repeat(120);
+  await orch.call('CreateTask', { title: 'Active task 1', notes: longNotes, status: 'in_progress' });
+  await orch.call('CreateTask', { title: 'Active task 2', notes: 'short note', status: 'todo' });
+  for (let i = 0; i < 15; i += 1) {
+    await orch.call('CreateTask', { title: `Closed task ${i + 1}`, status: i % 2 === 0 ? 'done' : 'canceled', notes: `done notes ${i}` });
+  }
+
+  // Default ListTasks: compact notesPreview (<= 240 chars, no full `notes`), active first, excess closed folded.
+  const page1 = await orch.call('ListTasks', {});
+  assert.equal(page1.total, 17);
+  assert.deepEqual(page1.counts, { active: 2, done: 8, canceled: 7 });
+  assert.equal(page1.foldedClosedCount, 5, '15 closed tasks fold down to 10 on page 1 when statuses is omitted');
+  assert.equal(page1.tasks.length, 12);
+  assert.equal(page1.hasMore, true);
+  assert.ok(page1.nextCursor);
+  assert.equal(page1.tasks[0].id, 'TASK-1');
+  assert.equal('notes' in page1.tasks[0], false, 'full notes omitted by default');
+  assert.equal(page1.tasks[0].notesTruncated, true);
+  assert.ok([...page1.tasks[0].notesPreview].length <= 240);
+
+  // Follow cursor to fetch the remaining 5 folded closed tasks.
+  const page2 = await orch.call('ListTasks', { cursor: page1.nextCursor });
+  assert.equal(page2.tasks.length, 5);
+  assert.equal(page2.hasMore, false);
+  assert.equal(page2.nextCursor, null);
+
+  // Explicit statuses + limit + includeNotes=true returns full notes without folding.
+  const explicitDone = await orch.call('ListTasks', { statuses: ['done'], limit: 4, includeNotes: true });
+  assert.equal(explicitDone.foldedClosedCount, 0);
+  assert.equal(explicitDone.tasks.length, 4);
+  assert.equal(explicitDone.hasMore, true);
+  assert.equal(typeof explicitDone.tasks[0].notes, 'string');
+
+  // SpaceDoc(read): > 24 KiB returns head/tail preview + totalLines + guidance; offsetLine/limitLines reads exact lines.
+  const lines = Array.from({ length: 400 }, (_, i) => `LINE-${String(i + 1).padStart(3, '0')}: ${'x'.repeat(80)}`);
+  const bigDocText = lines.join('\n');
+  assert.ok(Buffer.byteLength(bigDocText, 'utf8') > DEFAULT_SPACE_DOC_READ_MAX_BYTES);
+  await orch.call('SpaceDoc', { action: 'write', path: 'big-spec.md', content: bigDocText });
+
+  const preview = await orch.call('SpaceDoc', { action: 'read', path: 'big-spec.md' });
+  assert.equal(preview.truncated, true);
+  assert.equal(preview.totalLines, 400);
+  assert.ok(Buffer.byteLength(preview.content, 'utf8') <= DEFAULT_SPACE_DOC_READ_MAX_BYTES);
+  assert.match(preview.content, /LINE-001:/);
+  assert.match(preview.content, /LINE-400:/);
+  assert.match(preview.guidance, /offsetLine/);
+
+  const seg = await orch.call('SpaceDoc', { action: 'read', path: 'big-spec.md', offsetLine: 200, limitLines: 5 });
+  assert.equal(seg.truncated, false);
+  assert.equal(seg.startLine, 200);
+  assert.equal(seg.endLine, 204);
+  assert.equal(seg.hasMore, true);
+  assert.equal(seg.nextOffsetLine, 205);
+  assert.deepEqual(seg.content.split('\n'), lines.slice(199, 204));
 });

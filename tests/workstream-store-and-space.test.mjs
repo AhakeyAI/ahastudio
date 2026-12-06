@@ -22,7 +22,11 @@ import { join } from 'node:path';
 import test from 'node:test';
 
 import { AskUserQueue } from '../dist-electron/workstream/ask-user-queue.js';
-import { LocalSharedSpaceProvider } from '../dist-electron/workstream/local-shared-space.js';
+import {
+  DEFAULT_SPACE_DOC_READ_MAX_BYTES,
+  formatSpaceDocTextRead,
+  LocalSharedSpaceProvider,
+} from '../dist-electron/workstream/local-shared-space.js';
 import { checkSharedSpacePath, SHARED_SPACE_MAX_DOC_BYTES } from '../dist-electron/workstream/shared-space-provider.js';
 import {
   ORCHESTRATOR_HANDLE,
@@ -31,7 +35,7 @@ import {
   WORKSTREAM_STATE_FILENAME,
   WorkstreamStore,
 } from '../dist-electron/workstream/workstream-store.js';
-import { WorkstreamTaskStore } from '../dist-electron/workstream/workstream-tasks.js';
+import { summarizeTaskNotes, WorkstreamTaskStore } from '../dist-electron/workstream/workstream-tasks.js';
 
 function tmpRoot(t) {
   const dir = mkdtempSync(join(tmpdir(), 'aha-ws-w1a-'));
@@ -1276,5 +1280,51 @@ test('a busy file (EBUSY / EACCES / EPERM) makes writeDoc and editTextDoc return
   space = openSpace(root, store);
   assert.equal((await space.getDoc(ws.id, 'locked.md')).doc.version, 1, 'no version was minted by a refused write');
   space.close();
+  store.close();
+});
+
+test('W2b §5.2.2 helpers: summarizeTaskNotes, listTasksPage pagination and formatSpaceDocTextRead edge cases', (t) => {
+  const root = tmpRoot(t);
+  const { store } = openStore(root);
+  const ws = makeWorkstream(store, root);
+  const tasks = new WorkstreamTaskStore(store);
+
+  const short = summarizeTaskNotes('短备注');
+  assert.deepEqual(short, { notesPreview: '短备注', notesTruncated: false });
+  const chineseLong = '汉'.repeat(300);
+  const clipped = summarizeTaskNotes(chineseLong);
+  assert.equal(clipped.notesTruncated, true);
+  assert.equal([...clipped.notesPreview].length, 240);
+  assert.ok(clipped.notesPreview.endsWith('…'));
+
+  for (let i = 0; i < 60; i += 1) {
+    tasks.createTask(ws.id, { title: `Task ${i + 1}`, notes: `note ${i + 1}`, status: 'todo' });
+  }
+  const p1 = tasks.listTasksPage(ws.id);
+  assert.equal(p1.tasks.length, 50, 'default limit is 50');
+  assert.equal(p1.total, 60);
+  assert.equal(p1.hasMore, true);
+  assert.equal(p1.nextCursor, 'offset:50');
+  const p2 = tasks.listTasksPage(ws.id, { cursor: p1.nextCursor });
+  assert.equal(p2.tasks.length, 10);
+  assert.equal(p2.hasMore, false);
+  assert.equal(p2.nextCursor, null);
+  assert.throws(() => tasks.listTasksPage(ws.id, { cursor: 'bad-cursor' }), { code: 'invalid_argument' });
+  assert.throws(() => tasks.listTasksPage(ws.id, { limit: 0 }), { code: 'invalid_argument' });
+
+  // formatSpaceDocTextRead edge cases: empty doc, giant single line > 24 KiB, segmented read capped at 24 KiB.
+  const empty = formatSpaceDocTextRead('');
+  assert.deepEqual({ content: empty.content, truncated: empty.truncated, totalLines: empty.totalLines }, { content: '', truncated: false, totalLines: 0 });
+  const giantLine = '中'.repeat(12_000); // 36,000 UTF-8 bytes on 1 line
+  const giantPreview = formatSpaceDocTextRead(giantLine, { path: 'one-line.json' });
+  assert.equal(giantPreview.truncated, true);
+  assert.equal(giantPreview.totalLines, 1);
+  assert.ok(Buffer.byteLength(giantPreview.content, 'utf8') <= DEFAULT_SPACE_DOC_READ_MAX_BYTES);
+  const giantSeg = formatSpaceDocTextRead(giantLine, { offsetLine: 1, limitLines: 1, path: 'one-line.json' });
+  assert.equal(giantSeg.truncated, true);
+  assert.ok(Buffer.byteLength(giantSeg.content, 'utf8') <= DEFAULT_SPACE_DOC_READ_MAX_BYTES);
+  assert.throws(() => formatSpaceDocTextRead('a\nb', { offsetLine: 0 }), { code: 'invalid_argument' });
+  assert.throws(() => formatSpaceDocTextRead('a\nb', { limitLines: -2 }), { code: 'invalid_argument' });
+
   store.close();
 });
