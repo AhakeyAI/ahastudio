@@ -1,4 +1,6 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import type { VerificationRepoConfig } from '../orchestration/verification-config.js';
+import type { WorkerTimelineChange, WorkerTimelineSnapshot } from '../orchestration/worker-timeline.js';
 import type { SwarmService } from '../swarm/swarm-service.js';
 import { AskUserQueue } from './ask-user-queue.js';
 import { LocalSharedSpaceProvider } from './local-shared-space.js';
@@ -12,10 +14,11 @@ import {
   type WorkstreamDriverLauncher,
   type WorktreeFactory,
 } from './workstream-agent-runner.js';
-import { workstreamToolsForRole, type WorkstreamCaller, type WorkstreamCallerRole } from './workstream-permissions.js';
+import { assertWorkstreamCallWritable, workstreamToolsForRole, type WorkstreamCaller, type WorkstreamCallerRole } from './workstream-permissions.js';
 import { ORCHESTRATOR_HANDLE, type WorkstreamStore } from './workstream-store.js';
 import { turnStartedMs, WorkstreamSwarmBridge, type ActiveTurnOrigin } from './workstream-swarm-bridge.js';
 import { WorkstreamTaskStore, type UpdateTaskPatch } from './workstream-tasks.js';
+import { WorkstreamAgentVerifier } from './workstream-verification.js';
 import {
   WorkstreamError,
   type AskUserAnswers,
@@ -24,6 +27,7 @@ import {
   type Workstream,
   type WorkstreamAgent,
   type WorkstreamTask,
+  type UnreadableWorkstreamTask,
   type WorkstreamTaskStatus,
 } from './workstream-types.js';
 import { WorkstreamWakeQueue, type WakeDeliveryResult, type WorkstreamWakeEvent } from './workstream-wake-queue.js';
@@ -46,8 +50,12 @@ export interface WorkstreamServiceDeps {
   createWorktree?: WorktreeFactory;
   removeWorktree?: (agent: WorkstreamAgent, repoRootPath: string) => Promise<void>;
   availableClis?: () => readonly string[];
-  /** Host verification of a standalone task-agent's own snapshot (`verify(scope="member")`). */
+  /** Host verification of a standalone task-agent's own snapshot (`verify(scope="member")`); overrides the built-in verifier. */
   verifyAgentSnapshot?: (input: { workstream: Workstream; agent: WorkstreamAgent }) => Promise<Record<string, unknown>>;
+  /** Person-confirmed verification settings per repository root (app settings only, I3); enables the built-in verifier. */
+  getVerificationConfig?: (repoRootPath: string) => VerificationRepoConfig | null;
+  /** Live timeline patches of standalone sub-agents (pushed to the renderer, coalesced). */
+  onAgentTimelinePatch?: (change: WorkerTimelineChange) => void;
   /** Overrides the git-based outcome measurement (tests, remote hosts). */
   measureOutcome?: (agent: WorkstreamAgent) => Promise<AgentOutcomeMeasurement>;
   wakeWindowMs?: number;
@@ -145,6 +153,7 @@ export class WorkstreamService {
   readonly wakeQueue: WorkstreamWakeQueue;
   readonly runner: WorkstreamAgentRunner;
   readonly bridge: WorkstreamSwarmBridge;
+  readonly verifier: WorkstreamAgentVerifier | null;
   private readonly ownsSpace: boolean;
   private readonly credentials = new Map<string, CredentialRecord>();
   private readonly orchestratorKeys = new Map<string, string>();
@@ -181,6 +190,7 @@ export class WorkstreamService {
       revokeCredentials: (agentId) => this.revokeAgentCredentials(agentId),
       buildPreamble: (ws, agent, policy) => buildTaskAgentPreamble(ws, agent, agent.taskId ? this.tasks.readTask(ws.id, agent.taskId) : null, policy),
       onPermissionRequest: (request) => this.onPermissionRequest(request),
+      onTimelinePatch: (change) => deps.onAgentTimelinePatch?.(change),
       onDeliveryFailed: (agent, delivery) => this.notifyOrchestrator(agent.workstreamId, {
         priority: 'P1', kind: 'notice',
         text: delivery.status === 'unknown_acceptance'
@@ -197,6 +207,49 @@ export class WorkstreamService {
       orchestratorSessionId: (workstreamId) => this.orchestratorSessionId(workstreamId),
       bindOrchestratorSwarm: (workstreamId, swarmId) => this.bindOrchestratorSwarm(workstreamId, swarmId),
     });
+    this.verifier = deps.getVerificationConfig && !deps.verifyAgentSnapshot
+      ? new WorkstreamAgentVerifier({
+        getVerificationConfig: deps.getVerificationConfig,
+        now,
+        onSettled: ({ workstreamId, agentId, record, summary }) => this.onAgentVerificationSettled(workstreamId, agentId, record.id, summary),
+      })
+      : null;
+  }
+
+  /** The person acting through the desktop UI: always `user`, never taken from renderer input. */
+  personCaller(workstreamId: string): WorkstreamCaller {
+    const ws = this.requireWorkstream(workstreamId);
+    return {
+      workstreamId: ws.id, role: 'user', agentId: null, handle: 'user', sessionId: null,
+      swarmId: this.userSwarmId(ws.id), taskId: null, orchestratorAgentId: ws.orchestratorAgentId,
+    };
+  }
+
+  private userSwarmId(workstreamId: string): string | null {
+    const key = this.userKeys.get(workstreamId);
+    return (key ? this.credentials.get(key)?.swarmId : null) ?? null;
+  }
+
+  /** A standalone sub-agent's live timeline (in-process only). */
+  agentTimeline(agentId: string): WorkerTimelineSnapshot | null {
+    return this.runner.agentTimeline(agentId);
+  }
+
+  private onAgentVerificationSettled(workstreamId: string, agentId: string, verificationId: string, summary: string): void {
+    if (this.closed || this.store.isWorkstreamReadOnly(workstreamId)) return;
+    const agent = this.store.getAgent(workstreamId, agentId);
+    if (!agent) return;
+    this.store.appendBoardEvent(workstreamId, {
+      kind: 'verification', from: 'host', to: [agent.handle], taskId: agent.taskId,
+      summary: `@${agent.handle} 的${summary}（${verificationId}）`,
+      refs: agent.taskId ? [{ type: 'task', value: agent.taskId }] : [],
+    });
+    if (agent.archived || agent.lastOutcomeUnknown || this.runner.lifecycleHold(agentId)) return;
+    try {
+      this.runner.enqueueMessage(workstreamId, agentId, `[verify] ${summary}`);
+    } catch (error) {
+      console.warn('[workstream] could not deliver a verification result:', error);
+    }
   }
 
   /** Hooks for `new SwarmService({ ...deps, ...service.swarmHooks(downstream) })`; then call `attachSwarm`. */
@@ -311,6 +364,12 @@ export class WorkstreamService {
     if (user) user.swarmId = swarmId;
   }
 
+  /** Restart recovery: binds the Orchestrator conversation's identity and, when unambiguous, its nested Swarm. */
+  restoreOrchestratorSession(workstreamId: string, sessionId: string): { swarmId: string | null; candidates: string[] } {
+    this.orchestratorCredentials(workstreamId, sessionId);
+    return this.bridge.restoreOrchestratorBinding(workstreamId, sessionId);
+  }
+
   // Person-turn guard ------------------------------------------------------------------------------
 
   /**
@@ -399,9 +458,8 @@ export class WorkstreamService {
       throw new WorkstreamError('duplicate', `@${handle} 已存在；同一任务的后续工作请用 SendMessage 复用它。`);
     }
     const taskId = str(args.taskId) ?? null;
-    const task = taskId ? this.tasks.readTask(ws.id, taskId) : null;
-    if (taskId && !task) throw new WorkstreamError('not_found', `任务不存在：${taskId}`);
-    if (task && (task.status === 'done' || task.status === 'canceled')) throw new WorkstreamError('operation_rejected', `${task.id} 已关闭，不能再派发。`);
+    // Pre-check the task before any worktree exists: present, open, writable.
+    const task = taskId ? this.requireAssignableTask(ws.id, taskId, '派发') : null;
     const role = args.role === 'listener' ? 'listener' : 'task-agent';
     const cliId = str(args.cli) ?? this.deps.availableClis?.()[0] ?? 'codex';
     const prepared = await this.runner.prepareAgent(ws, {
@@ -410,23 +468,38 @@ export class WorkstreamService {
       ...(args.policyCap !== undefined ? { policyCap: args.policyCap as 'workspace-write' | 'full-auto' } : {}),
       taskId,
     });
-    let agent: WorkstreamAgent;
+    let agent: WorkstreamAgent | null = null;
     try {
       agent = this.store.insertAgent(ws.id, prepared);
-    } catch (error) {
-      if (prepared.workspaceMode === 'worktree' && prepared.worktreePath) {
-        const orphan = { ...prepared, workspaceMode: 'worktree', worktreePath: prepared.worktreePath, branch: prepared.branch ?? null,
-          ownsBranch: prepared.ownsBranch ?? false, baseCommit: prepared.baseCommit ?? null, repoId: prepared.repoId ?? null } as WorkstreamAgent;
-        await this.runner.removeWorkspace(ws, orphan).catch((cleanup) => console.warn('[workstream] could not remove an orphaned worktree:', cleanup));
+      if (task) {
+        this.tasks.updateTask(ws.id, task.id, {
+          assigneeAgentId: agent.id,
+          addLinks: [{ kind: 'session', sessionId: agent.id, label: `@${agent.handle}` }],
+          ...(task.status === 'todo' ? { status: 'in_progress' as const } : {}),
+        });
       }
-      throw error;
-    }
-    if (task) {
-      this.tasks.updateTask(ws.id, task.id, {
-        assigneeAgentId: agent.id,
-        addLinks: [{ kind: 'session', sessionId: agent.id, label: `@${agent.handle}` }],
-        ...(task.status === 'todo' ? { status: 'in_progress' as const } : {}),
-      });
+    } catch (error) {
+      // Roll back what this spawn created: the agent record, then its fresh worktree (checked, never ignored).
+      const problems: string[] = [];
+      if (agent) {
+        try {
+          this.store.deleteAgent(ws.id, agent.id);
+        } catch (rollback) {
+          problems.push(`未能删除 Agent 记录：${rollback instanceof Error ? rollback.message : String(rollback)}`);
+        }
+      }
+      if (prepared.workspaceMode === 'worktree' && prepared.worktreePath) {
+        const orphan = { ...prepared, id: agent?.id ?? 'pending', workspaceMode: 'worktree', worktreePath: prepared.worktreePath, branch: prepared.branch ?? null,
+          ownsBranch: prepared.ownsBranch ?? false, baseCommit: prepared.baseCommit ?? null, repoId: prepared.repoId ?? null } as WorkstreamAgent;
+        try {
+          await this.runner.removeWorkspace(ws, orphan);
+        } catch (cleanup) {
+          problems.push(`未能清理刚创建的 worktree ${prepared.worktreePath}：${cleanup instanceof Error ? cleanup.message : String(cleanup)}`);
+        }
+      }
+      if (problems.length === 0) throw error;
+      const message = `${error instanceof Error ? error.message : String(error)}；回滚未完成：${problems.join('；')}`;
+      throw new WorkstreamError(error instanceof WorkstreamError ? error.code : 'operation_rejected', message, { reason: 'spawn_rollback_incomplete' });
     }
     const policy = resolveAgentPolicy(ws.autonomy, agent);
     this.store.appendBoardEvent(ws.id, {
@@ -484,6 +557,7 @@ export class WorkstreamService {
       throw new WorkstreamError('person_ack_required', 'Orchestrator 自身的未知结果只能由人在主对话发新消息或在界面确认解除，不能自证。', { reason: 'person_ack_required' });
     }
     if (agent.archived === 'computer-deleted') throw new WorkstreamError('agent_deleted', `@${agent.handle} 已归档且工作区已删除，无法核对。`);
+    if (agent.lastOutcomeUnknown) this.assertWriterStopped(agent);
     const measured = await this.measure(agent);
     const view = { agentId: agent.id, handle: agent.handle, lastOutcomeUnknown: agent.lastOutcomeUnknown, snapshot: measured.snapshot, ...measured.summary };
     if (!agent.lastOutcomeUnknown) return { ...view, ackToken: null, note: '结果已知，无需确认。' };
@@ -529,10 +603,17 @@ export class WorkstreamService {
     }
 
     this.store.assertWritable(ws.id);
+    const hold = this.runner.lifecycleHold(target.id);
+    if (hold) throw new WorkstreamError('operation_rejected', `@${target.handle} 正在${hold}，请等它完成后再发消息。`, { reason: 'lifecycle_busy' });
+    // Validate a task hand-over before anything changes (ack, revival, queue).
+    const newTaskId = str(args.taskId);
+    const newTask = newTaskId ? this.requireAssignableTask(ws.id, newTaskId, '分配') : null;
     let agent = target;
     let acknowledged = false;
     const ackToken = str(args.acknowledgeUnknownOutcome);
     if (ackToken && agent.lastOutcomeUnknown) {
+      // The old writer must have stopped before its outcome can be checked against a fresh measurement (I4).
+      this.assertWriterStopped(agent);
       const measured = await this.measure(agent);
       const ack = this.store.acknowledgeUnknownOutcome(ws.id, agent.id, { via: 'ack-token', ackToken, current: measured.snapshot, actor: from });
       if (!ack.ok) {
@@ -554,13 +635,55 @@ export class WorkstreamService {
       if (!restored.allowed) throw await this.outcomeRefusal(restored.agent, restored.message, restored.code);
       revived = true;
     }
+    if (newTask && newTask.id !== agent.taskId) agent = this.assignTask(ws.id, agent, newTask, from);
+    else if (newTask && newTask.status === 'todo') this.tasks.updateTask(ws.id, newTask.id, { status: 'in_progress' });
     this.store.appendBoardEvent(ws.id, {
       kind: 'agent-message', from, to: [agent.handle], taskId: agent.taskId,
       summary: `${revived ? '（复活）' : ''}${acknowledged ? '（核验后续做）' : ''}${excerpt(message, 7_900)}`,
       refs: agent.taskId ? [{ type: 'task', value: agent.taskId }] : [],
     });
-    const queued = this.runner.enqueueMessage(ws.id, agent.id, `[from @${from}] ${message}`);
-    return { delivered: 'queued', to: agent.handle, agentId: agent.id, status: queued.status, revived, acknowledged };
+    const prefix = newTask ? `[from @${from}] [task ${newTask.id}: ${newTask.title}] ` : `[from @${from}] `;
+    const queued = this.runner.enqueueMessage(ws.id, agent.id, `${prefix}${message}`);
+    return {
+      delivered: 'queued', to: agent.handle, agentId: agent.id, status: queued.status, revived, acknowledged,
+      ...(newTask ? { taskId: newTask.id } : {}),
+    };
+  }
+
+  /** A task an agent may be bound to: present, not deleted, open, writable and not owned by a nested Swarm. */
+  private requireAssignableTask(workstreamId: string, taskId: string, verb: string): WorkstreamTask {
+    const task = this.tasks.readTask(workstreamId, taskId);
+    if (!task) throw new WorkstreamError('not_found', `任务不存在：${taskId}`);
+    if (this.tasks.isTaskReadOnly(workstreamId, task.id)) throw new WorkstreamError('state_read_only', `${task.id} 由更新版本写入，只能查看，不能${verb}。`);
+    if (task.status === 'done' || task.status === 'canceled') throw new WorkstreamError('operation_rejected', `${task.id} 已关闭，不能再${verb}。`);
+    if (task.executionMode === 'swarm') throw new WorkstreamError('operation_rejected', `${task.id} 由嵌套 Swarm 交付，不能${verb}给独立 Agent。`);
+    return task;
+  }
+
+  /** Re-binds an agent to another open task (SendMessage taskId): agent.taskId, assignee, session link, todo → in_progress. */
+  private assignTask(workstreamId: string, agent: WorkstreamAgent, task: WorkstreamTask, from: string): WorkstreamAgent {
+    this.tasks.updateTask(workstreamId, task.id, {
+      assigneeAgentId: agent.id,
+      addLinks: [{ kind: 'session', sessionId: agent.id, label: `@${agent.handle}` }],
+      ...(task.status === 'todo' ? { status: 'in_progress' as const } : {}),
+    });
+    const updated = this.store.updateAgent(workstreamId, agent.id, { taskId: task.id });
+    this.store.appendBoardEvent(workstreamId, {
+      kind: 'task-transition', from, to: [agent.handle], taskId: task.id,
+      summary: `${task.id}「${task.title}」交给 @${agent.handle}${agent.taskId ? `（之前负责 ${agent.taskId}）` : ''}`,
+      refs: [{ type: 'task', value: task.id }],
+    });
+    return updated;
+  }
+
+  /** I4: refuses outcome checks while a process of the agent may still be writing. */
+  private assertWriterStopped(agent: WorkstreamAgent): void {
+    if (!this.runner.hasLiveWriter(agent.id)) return;
+    throw new WorkstreamError(
+      'operation_rejected',
+      `@${agent.handle} 的旧进程还没有确认退出，现在核对的改动可能还在变化；请稍后再试。`,
+      { reason: 'writer_still_running' },
+    );
   }
 
   /**
@@ -582,19 +705,22 @@ export class WorkstreamService {
     if (busy && !force) {
       throw new WorkstreamError('invalid_argument', `@${agent.handle} 仍在${agent.status === 'running' ? '执行' : agent.status === 'pending' ? '排队' : '等待审批'}，请等它结束后再归档（或 force=true）。`);
     }
-    this.revokeAgentCredentials(agent.id);
-    await this.runner.stopAgent(agent.id);
-    let state: 'computer-kept' | 'computer-deleted' = keepWorkspace ? 'computer-kept' : 'computer-deleted';
-    let warning: string | null = null;
-    if (!keepWorkspace) {
-      try {
-        await this.runner.removeWorkspace(ws, agent);
-      } catch (error) {
-        state = 'computer-kept';
-        warning = `工作区未删除（${error instanceof Error ? error.message : String(error)}），已改为保留归档。`;
+    // The hold keeps SendMessage from queueing or reviving the agent while it stops and its worktree goes (I1).
+    const { archived, state, warning } = await this.runner.withLifecycleHold(agent.id, '归档', async () => {
+      this.revokeAgentCredentials(agent.id);
+      await this.runner.stopAgent(agent.id);
+      let state: 'computer-kept' | 'computer-deleted' = keepWorkspace ? 'computer-kept' : 'computer-deleted';
+      let warning: string | null = null;
+      if (!keepWorkspace) {
+        try {
+          await this.runner.removeWorkspace(ws, agent);
+        } catch (error) {
+          state = 'computer-kept';
+          warning = `工作区未删除（${error instanceof Error ? error.message : String(error)}），已改为保留归档。`;
+        }
       }
-    }
-    const archived = this.store.archiveAgent(ws.id, agent.id, { keepWorkspace: state === 'computer-kept', force: true });
+      return { archived: this.store.archiveAgent(ws.id, agent.id, { keepWorkspace: state === 'computer-kept', force: true }), state, warning };
+    });
     this.store.appendBoardEvent(ws.id, {
       kind: 'agent-message', from: caller.role === 'user' ? 'user' : caller.handle, to: [agent.handle], taskId: agent.taskId,
       summary: `@${agent.handle} 已归档（${state === 'computer-kept' ? '保留工作区，可用 SendMessage 复活' : '工作区已删除'}）${warning ? `；${warning}` : ''}`,
@@ -652,7 +778,7 @@ export class WorkstreamService {
     });
   }
 
-  listTasks(caller: WorkstreamCaller, args: Record<string, unknown> = {}): { tasks: WorkstreamTask[] } {
+  listTasks(caller: WorkstreamCaller, args: Record<string, unknown> = {}): { tasks: WorkstreamTask[]; unreadable: UnreadableWorkstreamTask[] } {
     const statuses = Array.isArray(args.statuses) ? args.statuses.filter((s): s is WorkstreamTaskStatus => TASK_STATUSES.has(String(s))) : undefined;
     return {
       tasks: this.tasks.listTasks(caller.workstreamId, {
@@ -662,7 +788,99 @@ export class WorkstreamService {
         ...(str(args.query) ? { query: str(args.query) } : {}),
         includeDeleted: args.includeDeleted === true && (caller.role === 'orchestrator' || caller.role === 'user'),
       }),
+      unreadable: this.tasks.listUnreadable(caller.workstreamId),
     };
+  }
+
+  /** DeleteTask: soft delete (hidden, number never reused). Only for tasks created by mistake or duplicates. */
+  deleteTask(caller: WorkstreamCaller, args: Record<string, unknown>): Record<string, unknown> {
+    const taskId = str(args.taskId) ?? '';
+    const task = this.tasks.readTask(caller.workstreamId, taskId);
+    if (!task) throw new WorkstreamError('not_found', `任务不存在：${taskId}`);
+    const deleted = this.tasks.deleteTask(caller.workstreamId, task.id);
+    return { deleted, taskId: task.id, note: deleted ? '已软删除；编号不会复用。' : '任务已是删除状态。' };
+  }
+
+  /** RenameAgent: the person's title wins; once they renamed an agent the Orchestrator may not overwrite it. */
+  renameAgent(caller: WorkstreamCaller, args: Record<string, unknown>): Record<string, unknown> {
+    this.store.assertWritable(caller.workstreamId);
+    const agent = this.resolveAgent(caller.workstreamId, args.sessionId ?? args.agentId);
+    const title = str(args.title);
+    if (!title) throw new WorkstreamError('invalid_argument', 'RenameAgent 需要非空 title。');
+    if (title.length > 200) throw new WorkstreamError('invalid_argument', 'title 过长（上限 200 字符）。');
+    if (agent.archived === 'computer-deleted') throw new WorkstreamError('agent_deleted', `@${agent.handle} 已归档且工作区已删除。`);
+    const byPerson = caller.role === 'user';
+    if (!byPerson) {
+      if (agent.role !== 'task-agent' && agent.role !== 'listener') {
+        throw new WorkstreamError('operation_rejected', `只能重命名独立子 Agent；@${agent.handle} 是 ${agent.role}。`);
+      }
+      if (agent.renamedByUser) {
+        throw new WorkstreamError('operation_rejected', `@${agent.handle} 的名字是人起的，不能覆盖。`, { reason: 'renamed_by_user' });
+      }
+    } else if (agent.role === 'swarm-member' || agent.role === 'blind-reviewer') {
+      throw new WorkstreamError('operation_rejected', `@${agent.handle} 是嵌套 Swarm 成员，名字由 Swarm 维护。`);
+    }
+    const updated = this.store.updateAgent(caller.workstreamId, agent.id, { title, ...(byPerson ? { renamedByUser: true } : {}) });
+    return { agent: workstreamAgentView(updated) };
+  }
+
+  /**
+   * InterruptAgent: soft-interrupts a standalone sub-agent's running turn through the stop fence.
+   * Its conversation, worktree and (unless the process had to stop) credentials stay; idle is a no-op.
+   */
+  async interruptAgent(caller: WorkstreamCaller, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+    this.store.assertWritable(caller.workstreamId);
+    const agent = this.resolveAgent(caller.workstreamId, args.sessionId ?? args.agentId);
+    if (agent.role !== 'task-agent' && agent.role !== 'listener') {
+      throw new WorkstreamError('operation_rejected', agent.role === 'orchestrator'
+        ? 'Orchestrator 的回合由人在主对话里停止。'
+        : `@${agent.handle} 属于嵌套 Swarm：请在 Swarm 看板上用 post_message 引导，或 swarm(action="kill")。`);
+    }
+    if (agent.archived) throw new WorkstreamError('operation_rejected', `@${agent.handle} 已归档，没有运行中的回合。`);
+    const from = caller.role === 'user' ? 'user' : caller.handle;
+    const result = await this.runner.interrupt(caller.workstreamId, agent.id, { reason: `interrupted by @${from}` });
+    const after = this.store.getAgent(caller.workstreamId, agent.id) ?? agent;
+    if (result.interrupted || result.dropped) {
+      this.store.appendBoardEvent(caller.workstreamId, {
+        kind: 'agent-message', from, to: [agent.handle], taskId: agent.taskId,
+        summary: `@${from} 中断了 @${agent.handle}${result.interrupted ? '的当前回合' : ''}${result.dropped ? `（丢弃 ${result.dropped} 条排队消息）` : ''}；会话与工作区保留。`,
+        refs: agent.taskId ? [{ type: 'task', value: agent.taskId }] : [],
+      });
+    }
+    return {
+      interrupted: result.interrupted, via: result.via, droppedMessages: result.dropped, status: after.status,
+      note: result.interrupted ? '已中断，可以立刻用 SendMessage 重新指派。' : '它没有运行中的回合（幂等）。',
+    };
+  }
+
+  /**
+   * The person typed to a sub-agent directly (right-panel takeover). Delivered like the person's
+   * SendMessage, then the Orchestrator gets a P1 direction-sync note so its plan does not drift.
+   */
+  async personSendToAgent(workstreamId: string, agentId: string, text: string, opts: { taskId?: string } = {}): Promise<Record<string, unknown>> {
+    const caller = this.personCaller(workstreamId);
+    const agent = this.resolveAgent(workstreamId, agentId);
+    const result = await this.sendMessage(caller, { sessionId: agent.id, message: text, ...(opts.taskId ? { taskId: opts.taskId } : {}) });
+    if (agent.role !== 'orchestrator') {
+      this.notifyOrchestrator(workstreamId, {
+        priority: 'P1', kind: 'notice',
+        text: `[human-takeover] 人直接给 @${agent.handle}${opts.taskId ? `（改派 ${opts.taskId}）` : agent.taskId ? `（${agent.taskId}）` : ''} 发了指令：「${excerpt(text, 300)}」。请据此更新你的计划，不要重复下达冲突的指令。`,
+      });
+    }
+    return result;
+  }
+
+  /** The person stopped a sub-agent's turn from the UI: interrupt, then a P1 direction-sync note. */
+  async personInterruptAgent(workstreamId: string, agentId: string): Promise<Record<string, unknown>> {
+    const agent = this.resolveAgent(workstreamId, agentId);
+    const result = await this.interruptAgent(this.personCaller(workstreamId), { sessionId: agent.id });
+    if (result.interrupted || result.droppedMessages) {
+      this.notifyOrchestrator(workstreamId, {
+        priority: 'P1', kind: 'notice',
+        text: `[human-takeover] 人手动中断了 @${agent.handle}${agent.taskId ? `（${agent.taskId}）` : ''} 的当前回合；它现在空闲待命。继续前先确认人的意图，再决定是否重新指派。`,
+      });
+    }
+    return result;
   }
 
   readTask(caller: WorkstreamCaller, args: Record<string, unknown>): WorkstreamTask {
@@ -852,13 +1070,12 @@ export class WorkstreamService {
    * proxied to the hot-bound nested Swarm.
    */
   async swarmTool(caller: WorkstreamCaller, tool: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> {
+    assertWorkstreamCallWritable(this.store.isWorkstreamReadOnly(caller.workstreamId), tool, args);
     if (caller.role === 'task-agent' && tool === 'verify') {
       const ws = this.requireWorkstream(caller.workstreamId);
       const agent = this.store.getAgent(ws.id, caller.agentId!);
       if (!agent) throw new WorkstreamError('not_found', 'Agent 不存在。');
-      if (agent.workspaceMode !== 'worktree' || !agent.worktreePath) throw new WorkstreamError('operation_rejected', `@${agent.handle} 没有独立 worktree，无需宿主验证。`);
-      if (!this.deps.verifyAgentSnapshot) throw new WorkstreamError('operation_rejected', '独立 task-agent 的宿主验证尚未接线（W2a）；请把需要验证的内容告诉 Orchestrator。', { reason: 'not_available' });
-      return this.deps.verifyAgentSnapshot({ workstream: ws, agent });
+      return this.verifyAgent(ws, agent, 'orchestrator');
     }
     if ((caller.role === 'orchestrator' || caller.role === 'user') && tool === 'swarm' && args.action === 'grant') {
       const name = str(args.name);
@@ -873,6 +1090,15 @@ export class WorkstreamService {
       }
     }
     return this.bridge.dispatch(caller, tool, args, signal);
+  }
+
+  /** Host verification of a standalone agent's own worktree snapshot (commands come only from app settings, I3). */
+  async verifyAgent(workstream: Workstream, agent: WorkstreamAgent, actor: 'person' | 'orchestrator'): Promise<Record<string, unknown>> {
+    this.store.assertWritable(workstream.id);
+    if (agent.workspaceMode !== 'worktree' || !agent.worktreePath) throw new WorkstreamError('operation_rejected', `@${agent.handle} 没有独立 worktree，无需宿主验证。`);
+    if (this.deps.verifyAgentSnapshot) return this.deps.verifyAgentSnapshot({ workstream, agent });
+    if (!this.verifier) throw new WorkstreamError('operation_rejected', '宿主验证不可用；请把需要验证的内容告诉 Orchestrator。', { reason: 'not_available' });
+    return this.verifier.verifyAgent(workstream, agent, actor);
   }
 
   /** `POST /workstream/_context`: who the caller is and which tools it sees. */
@@ -891,6 +1117,7 @@ export class WorkstreamService {
     this.userKeys.clear();
     this.wakeQueue.close();
     this.bridge.close();
+    this.verifier?.dispose();
     await this.runner.close();
     if (this.ownsSpace && this.space instanceof LocalSharedSpaceProvider) this.space.close();
   }

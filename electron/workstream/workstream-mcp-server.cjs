@@ -63,7 +63,7 @@ const TOOL_DEFS = {
     },
   },
   ListTasks: {
-    description: 'List Workstream tasks, optionally filtered by status, repo, stage or a text query.',
+    description: 'List Workstream tasks, optionally filtered by status, repo, stage or a text query. `unreadable` lists task files that could not be read (repair them; they never block the list).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -102,6 +102,10 @@ const TOOL_DEFS = {
       required: ['taskId'],
     },
   },
+  DeleteTask: {
+    description: 'Soft-delete a task created by mistake or a duplicate (hidden from lists; its number is never reused). Finished or abandoned work goes to done / canceled instead.',
+    inputSchema: { type: 'object', properties: { taskId: { type: 'string' } }, required: ['taskId'] },
+  },
   SpawnAgent: {
     description: 'Start a standalone task agent (or a read-only listener) with a brief. Returns immediately; the agent reports back with SendMessage when done or blocked. Writable code agents get their own Git worktree.',
     inputSchema: {
@@ -137,9 +141,22 @@ const TOOL_DEFS = {
       properties: {
         sessionId: { type: 'string', description: 'Agent id or @handle (use "orchestrator" to report back).' },
         message: { type: 'string' },
+        taskId: { type: 'string', description: 'Orchestrator only: hand this idle agent another open task (binds it and moves todo to in_progress).' },
         acknowledgeUnknownOutcome: { type: 'string' },
       },
       required: ['sessionId', 'message'],
+    },
+  },
+  InterruptAgent: {
+    description: 'Soft-interrupt the running turn of a sub-agent (drops its queued messages). Its conversation, worktree and credentials stay; it falls back to idle so you can redirect it with SendMessage right away. A no-op when it is idle.',
+    inputSchema: { type: 'object', properties: { sessionId: { type: 'string', description: 'Agent id or @handle.' } }, required: ['sessionId'] },
+  },
+  RenameAgent: {
+    description: 'Rename a sub-agent when its responsibility changes. Refused when the person renamed it.',
+    inputSchema: {
+      type: 'object',
+      properties: { sessionId: { type: 'string' }, title: { type: 'string' } },
+      required: ['sessionId', 'title'],
     },
   },
   ArchiveAgent: {

@@ -1,7 +1,12 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { OrchestrationError } from '../orchestration/orchestration-types.js';
-import { assertWorkstreamToolAllowed, WORKSTREAM_SWARM_TOOLS, type WorkstreamCaller } from './workstream-permissions.js';
+import {
+  assertWorkstreamCallWritable,
+  assertWorkstreamToolAllowed,
+  WORKSTREAM_SWARM_TOOLS,
+  type WorkstreamCaller,
+} from './workstream-permissions.js';
 import type { WorkstreamService } from './workstream-service.js';
 import { WorkstreamError } from './workstream-types.js';
 
@@ -13,16 +18,21 @@ export async function dispatchWorkstreamTool(
 ): Promise<unknown> {
   if (tool === '_context') return service.context(caller);
   assertWorkstreamToolAllowed(caller, tool, args);
+  // A newer-version snapshot opens read-only: every state change or side effect is refused at the entry (I10).
+  assertWorkstreamCallWritable(service.store.isWorkstreamReadOnly(caller.workstreamId), tool, args);
   if (WORKSTREAM_SWARM_TOOLS.has(tool)) return service.swarmTool(caller, tool, args, signal);
   switch (tool) {
     case 'CreateTask': return { task: service.createTask(caller, args) };
     case 'ListTasks': return service.listTasks(caller, args);
     case 'ReadTask': return { task: service.readTask(caller, args) };
     case 'UpdateTask': return { task: service.updateTask(caller, args) };
+    case 'DeleteTask': return service.deleteTask(caller, args);
     case 'SpawnAgent': return service.spawnAgent(caller, args);
     case 'ListAgents': return service.listAgents(caller, args);
     case 'InspectAgentOutcome': return service.inspectAgentOutcome(caller, args);
     case 'SendMessage': return service.sendMessage(caller, args);
+    case 'InterruptAgent': return service.interruptAgent(caller, args);
+    case 'RenameAgent': return service.renameAgent(caller, args);
     case 'ArchiveAgent': return service.archiveAgent(caller, args);
     case 'AskUser': return service.askUserQuestions(caller, args);
     case 'SpaceDoc': return service.spaceDoc(caller, args);

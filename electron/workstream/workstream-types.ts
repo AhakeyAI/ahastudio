@@ -108,6 +108,8 @@ export interface WorkstreamAgent {
   workstreamId: string;
   role: WorkstreamAgentRole;
   title: string;
+  /** Set when the person renamed the agent; the Orchestrator's RenameAgent is then refused (W2a). */
+  renamedByUser?: boolean;
   /** Unique lowercase @handle within the Workstream. */
   handle: string;
   status: WorkstreamAgentStatus;
@@ -189,6 +191,13 @@ export interface WorkstreamTask {
   completedAt: string | null;
   /** Soft-delete marker: hidden from default listings, number never reused. */
   deletedAt?: string | null;
+}
+
+/** A `tasks/TASK-N/task.json` that could not be read; listed so it can be repaired, never blocking the rest (W2a). */
+export interface UnreadableWorkstreamTask {
+  taskId: string;
+  path: string;
+  reason: string;
 }
 
 /** Non-blocking AskUser queue (I7). */
