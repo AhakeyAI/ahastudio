@@ -34,6 +34,11 @@ test('remote Codex Worker launch args scope trusted workspace-write never strict
   assert.deepEqual(resolveRemoteWorkerLaunchArgs('codex', undefined), []);
   assert.deepEqual(resolveRemoteWorkerLaunchArgs('claude', worktree), []);
   assert.deepEqual(resolveRemoteWorkerLaunchArgs('gemini', worktree), []);
+  const gitDir = join(tmpdir(), 'aha-remote-worktree', 'repo with spaces', '.git');
+  assert.deepEqual(resolveRemoteWorkerLaunchArgs('codex', worktree, [
+    '', '   ', worktree, join(worktree, 'nested'), gitDir, join(gitDir, '.'),
+  ]), [...remoteArgs, '--add-dir', gitDir]);
+  assert.deepEqual(resolveRemoteWorkerLaunchArgs('claude', worktree, [gitDir]), []);
 
   const mcpArgs = resolveMcpLaunchArgs('codex', {
     mcpServerPath: 'C:/tmp/aha-mcp-server.cjs',

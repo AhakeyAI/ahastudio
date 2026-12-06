@@ -26,6 +26,7 @@ import { registerDesktopIpc } from './ipc/desktop.js';
 import { registerDialogIpc } from './ipc/dialog.js';
 import { registerGitIpc } from './ipc/git.js';
 import { registerSettingsIpc } from './ipc/settings.js';
+import { registerSystemMetricsIpc } from './ipc/system-metrics.js';
 import { getSettingsWindowSenderId, registerSettingsWindowIpc } from './ipc/settings-window.js';
 import { registerCollaborationIpc, registerRemoteTerminalIpc } from './ipc/collaboration.js';
 import type { CollaborationService } from './collaboration/service.js';
@@ -33,6 +34,7 @@ import { RemoteTerminalOutput } from './collaboration/dispatch-stream.js';
 import { RemoteWorkerService } from './orchestration/remote-worker.js';
 import { registerShellPtyIpc } from './ipc/shell-pty.js';
 import { isOrchestrationCliId, resolveMcpLaunchArgs, resolveRemoteWorkerLaunchArgs } from './local-cli.js';
+import { resolveLinkedWorktreeGitCommonDir } from './git/git-exec.js';
 import { registerWorkspaceFsIpc } from './ipc/workspace-fs.js';
 import { getPtyHost } from './pty-host.js';
 import {
@@ -403,9 +405,12 @@ app.whenReady().then(async () => {
       if (!cliId || !isOrchestrationCliId(cliId)) {
         throw new Error(`Worker CLI must be an agent CLI: ${cliId ?? '(none)'}`);
       }
-      const remoteArgs = (launchKey || remoteWorker)
-        ? resolveRemoteWorkerLaunchArgs(cliId, launchKey?.worktreePath ?? cwd)
-        : [];
+      const targetCwd = launchKey?.worktreePath ?? cwd;
+      let remoteArgs: string[] = [];
+      if ((launchKey || remoteWorker) && cliId === 'codex' && targetCwd) {
+        const gitCommonDir = await resolveLinkedWorktreeGitCommonDir(targetCwd);
+        remoteArgs = resolveRemoteWorkerLaunchArgs(cliId, targetCwd, gitCommonDir ? [gitCommonDir] : []);
+      }
       const mergedExtraArgs = remoteArgs.length > 0
         ? [...(extraArgs ?? []), ...remoteArgs]
         : extraArgs;
@@ -702,6 +707,8 @@ app.whenReady().then(async () => {
   registerSettingsIpc();
   registerSettingsWindowIpc();
   registerDesktopIpc();
+  const systemMetrics = registerSystemMetricsIpc(ipcCtx.liveWindow);
+  app.once('will-quit', systemMetrics.dispose);
 
   const broadcastDisplayChanged = () => {
     for (const win of BrowserWindow.getAllWindows()) {

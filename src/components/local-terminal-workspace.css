@@ -128,7 +128,7 @@
 .terminal-tab-actions button { position: relative; }
 .terminal-tab-attention-dot { position: absolute; top: 4px; right: 4px; width: 7px; height: 7px; border-radius: 50%; background: #f59e0b; box-shadow: 0 0 0 2px var(--workspace-chrome); pointer-events: none; }
 .terminal-tab-actions .terminal-tab-actions-sep { width: 1px; height: 16px; margin: 0 4px; background: var(--workspace-line); }
-.terminal-workspace-toolbar-extra { display: flex; align-items: center; min-width: 0; flex: 0 1 auto; padding: 0 8px; height: 40px; background: var(--workspace-chrome); border-bottom: 1px solid var(--workspace-line); border-left: 1px solid var(--workspace-line); overflow: hidden; }
+.terminal-workspace-toolbar-extra { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 0 1 auto; padding: 0 8px; height: 40px; background: var(--workspace-chrome); border-bottom: 1px solid var(--workspace-line); border-left: 1px solid var(--workspace-line); overflow: hidden; }
 .terminal-workspace-toolbar-extra > * { min-width: 0; }
 .local-terminal-workspace .stage-tab-list { flex: 0 1 auto; height: 100%; gap: 0; }
 .local-terminal-workspace .stage-tab { height: 40px; min-width: 130px; max-width: 240px; padding: 0 12px; border: 0; border-right: 1px solid var(--workspace-line); border-radius: 0; color: var(--workspace-tab-muted); font-size: 12px; }
@@ -335,3 +335,98 @@ html.handheld .local-terminal-workspace[data-sidebar="false"] .terminal-workspac
 html.handheld .local-terminal-workspace .stage-tab-close { width: 28px; height: 36px; min-height: 36px; }
 html.handheld .local-terminal-workspace .split-pane-header { height: auto; min-height: 44px; }
 html.handheld .local-terminal-workspace .split-pane-action { width: 32px; height: 44px; }
+
+/* Local system resources */
+.system-resource-monitor { flex: 0 0 auto; font-variant-numeric: tabular-nums; }
+.system-resource-monitor [data-load-tone="normal"] { --resource-load: var(--workspace-status-ok); }
+.system-resource-monitor [data-load-tone="warning"] { --resource-load: var(--warn); }
+.system-resource-monitor [data-load-tone="critical"] { --resource-load: var(--workspace-status-err); }
+.terminal-workspace-toolbar-extra .system-resource-pill {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: auto;
+  height: 26px;
+  padding: 0 8px;
+  border: 1px solid var(--workspace-line);
+  border-radius: 999px;
+  background: var(--workspace-surface);
+  color: var(--workspace-ink);
+  cursor: pointer;
+  white-space: nowrap;
+  font-size: 11px;
+}
+.terminal-workspace-toolbar-extra .system-resource-pill:hover,
+.terminal-workspace-toolbar-extra .system-resource-pill[aria-expanded="true"] {
+  border-color: var(--workspace-accent);
+}
+.system-resource-pill:focus-visible { outline: 2px solid var(--workspace-accent); outline-offset: 1px; }
+.system-resource-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--resource-load, var(--workspace-muted));
+}
+.system-resource-base, .system-resource-extra, .system-resource-extra > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.system-resource-delimiter { color: var(--workspace-muted); }
+.system-resource-pill strong[data-load-tone="warning"],
+.system-resource-pill strong[data-load-tone="critical"] { color: var(--resource-load); }
+
+.system-resource-popover {
+  box-sizing: border-box;
+  position: fixed;
+  inset: var(--system-monitor-top, 44px) clamp(12px, var(--system-monitor-right, 12px), max(12px, calc(100vw - 348px))) auto auto;
+  width: min(336px, calc(100vw - 24px));
+  max-height: calc(100dvh - var(--system-monitor-top, 44px) - 12px);
+  overflow: auto;
+  margin: 0;
+  padding: 13px;
+  border: 1px solid var(--workspace-line);
+  border-radius: 12px;
+  background: var(--workspace-surface);
+  color: var(--workspace-muted);
+  box-shadow: var(--workspace-shadow);
+  font-size: 12px;
+}
+.system-resource-popover:popover-open { display: grid; gap: 10px; }
+.system-resource-popover header { border-bottom: 1px solid var(--workspace-line); padding-bottom: 8px; }
+.system-resource-popover h2 { margin: 0; color: var(--workspace-ink-strong); font-size: 13px; }
+.system-resource-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
+.system-resource-row > :last-child { flex-shrink: 0; white-space: nowrap; }
+.system-resource-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.system-resource-card {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+  padding: 8px;
+  border: 1px solid var(--workspace-line);
+  border-radius: 8px;
+  background: var(--workspace-bg);
+}
+.system-resource-card small { font-size: 11px; }
+.system-resource-load, .system-resource-sparkline { color: var(--resource-load, var(--workspace-accent)); }
+.system-resource-sparkline { display: block; width: 100%; height: 30px; }
+.system-resource-track { overflow: hidden; height: 5px; border-radius: 999px; background: var(--workspace-input-bg); }
+.system-resource-track span { display: block; height: 100%; background: var(--resource-load, var(--workspace-accent)); }
+.system-resource-sensors { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 10px; }
+.system-resource-sensors > span, .system-resource-battery > span { display: inline-flex; align-items: center; gap: 4px; }
+.system-resource-sensors strong { color: var(--workspace-ink-strong); }
+.system-resource-battery .system-resource-track { margin-top: 3px; }
+.system-resource-process-label { margin-bottom: 5px; }
+.system-resource-processes { display: grid; gap: 4px; margin: 0; padding: 0; list-style: none; }
+.system-resource-processes li { padding: 4px 7px; border: 1px solid var(--workspace-line); border-radius: 5px; background: var(--workspace-bg); }
+.system-resource-processes li > :first-child { color: var(--workspace-ink); }
+.system-resource-processes small { color: var(--workspace-muted); }
+.system-resource-truncate { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+@container workspace-tabs (max-width: 660px) {
+  .system-resource-monitor .system-resource-extra { display: none; }
+}
+@container workspace-tabs (max-width: 330px) {
+  .system-resource-monitor .system-resource-base { display: none; }
+  .terminal-workspace-toolbar-extra .system-resource-pill { justify-content: center; width: 24px; padding: 0; }
+}

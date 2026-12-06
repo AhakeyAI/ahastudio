@@ -1,6 +1,9 @@
 import type { RemoteTerminalPage } from '../electron/collaboration/remote-terminal-view.js';
 import type { OrchestrationDispatchLocationFields } from '../electron/orchestration/dispatch-location-types.js';
 import type { RemoteDispatchIssue } from '../electron/orchestration/remote-dispatch-issues.js';
+import type { SystemMetricsSnapshot } from '../electron/system-metrics.js';
+
+export type { SystemMetricsSnapshot };
 
 export interface VoicePrint {
   embedding: number[];
@@ -356,6 +359,11 @@ export interface AgentSessionsApi {
 }
 
 export interface VibeMeetApi {
+  systemMetrics: {
+    setSubscribed: (enabled: boolean) => Promise<{ ok: boolean; error?: string }>;
+    setDetailActive: (enabled: boolean) => Promise<{ ok: boolean; error?: string }>;
+    onUpdate: (cb: (snapshot: SystemMetricsSnapshot) => void) => () => void;
+  };
   pickCwd: () => Promise<string | null>;
   pickFolder?: (defaultPath?: string) => Promise<string | null>;
   listDir: (path: string | null, showHidden?: boolean) => Promise<ListDirResult>;

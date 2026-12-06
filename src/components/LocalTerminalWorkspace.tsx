@@ -71,6 +71,7 @@ import { AgentSessionView } from './AgentSessionView';
 import type { WorktreeHostActions } from './GitWorktreesPanel';
 import type { AgentPromptTarget } from './PanelPreview';
 import { clampRightPanelWidth, WorkspaceRightPanel, type RightPanelTab } from './WorkspaceRightPanel';
+import { SystemResourceMonitor } from './SystemResourceMonitor';
 import './local-terminal-workspace.css';
 
 function readDirectories(): string[] {
@@ -1178,11 +1179,10 @@ export function LocalTerminalWorkspace({
             <PanelRight size={14} />
           </button>
         </div>
-        {toolbarExtra && (
-          <div className="terminal-workspace-toolbar-extra">
-            {toolbarExtra}
-          </div>
-        )}
+        <div className="terminal-workspace-toolbar-extra">
+          {toolbarExtra}
+          <SystemResourceMonitor />
+        </div>
       </div>
 
       {rightPanel && (

@@ -9,7 +9,7 @@ import type { CollaborationService } from '../collaboration/service.js';
 import type { ProjectAuthorization } from '../collaboration/state.js';
 import { toDaemonUuid } from '../daemon-terminal-sessions.js';
 import { remoteErrorMessage } from '../format-error.js';
-import { runGitCommand } from '../git/git-exec.js';
+import { runGitCommand, runNetworkGitCommand } from '../git/git-exec.js';
 import { AtomicSnapshotWriter } from '../persistence/atomic-snapshot-writer.js';
 import { isActiveLocalDispatch } from './orchestration-lifecycle-graph.js';
 import type { OrchestrationService } from './orchestration-service.js';
@@ -691,7 +691,7 @@ export class RemoteWorkerService {
           if (grant.revision !== row.bindingRevision) {
             const base = String(task.baseCommit);
             if (!/^[a-f0-9]{40}$/.test(base) ||
-                (await runGitCommand(['fetch', '--no-tags', 'origin', base], { cwd: grant.mount.path })
+                (await runNetworkGitCommand(['fetch', '--no-tags', 'origin', base], { cwd: grant.mount.path })
                   .catch(() => undefined))?.exitCode !== 0 ||
                 (await runGitCommand(['cat-file', '-e', base + '^{commit}'], { cwd: grant.mount.path, readOnly: true })).exitCode !== 0) {
               throw new Refusal('BASE_COMMIT_UNAVAILABLE', '共享仓库的 origin 无法提供批准的基线提交。');

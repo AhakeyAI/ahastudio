@@ -3,6 +3,7 @@ import { type PtyHost, resolveDefaultShell } from './pty-host.js';
 import { mergeTerminalProcessEnv, resolveLocalTerminal, type LocalShellId, type OrchestrationCliId } from './local-cli.js';
 import { mergedSubprocessEnv } from './settings-loader.js';
 import { TerminalSessions } from './terminal-sessions.js';
+import type { Snapshot } from './terminal-daemon/protocol.js';
 import { applyShellIntegration } from './shell-integration/index.js';
 
 export interface LocalTerminalLaunch {
@@ -99,6 +100,9 @@ export class LocalTerminalSessions {
     }, payload.cliId ?? payload.shellId, !!payload.terminalId);
     console.log(`[shell-pty] AUDIT create: ptyId=${ptyId} cwd=${cwd} shell=${integration.file}`);
     return result;
+  }
+  async readRemoteSnapshot(ptyId: string): Promise<Snapshot | undefined> {
+    return this.core.get(ptyId);
   }
   input(ptyId: string, data: string) { return this.core.input(ptyId, data); }
   resize(ptyId: string, rows: number, cols: number) { return this.core.resize(ptyId, rows, cols); }

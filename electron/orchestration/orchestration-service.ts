@@ -4774,7 +4774,7 @@ export class OrchestrationService {
 
   createPrivateRepository(input: { callerPaneId?: string; name: string }) {
     const cwd = this.remoteDispatchCwd(input.callerPaneId ?? 'coordinator');
-    if (!cwd) throw new OrchestrationError('operation_rejected', '请先打开本机 Git 仓库。');
+    if (!cwd) throw new OrchestrationError('operation_rejected', '请先打开一个本机项目目录。');
     return this.requireRemoteDispatch().createRepository(cwd, input.name);
   }
 

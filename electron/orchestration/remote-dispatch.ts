@@ -339,7 +339,14 @@ export class RemoteDispatchService {
     const canCreate = this.options.collaboration.getStatus().connected &&
       this.options.confirmRepositoryCreation && this.options.confirmRepositoryPush;
     const setup = canCreate ? await repositorySetup(cwd) : undefined;
-    if (setup || publication) return { suggestedName: setup?.suggestedName, publication };
+    if (setup || publication) {
+      return {
+        suggestedName: setup?.suggestedName,
+        ...(setup?.needsInit ? { needsGitInit: true } : {}),
+        ...(setup?.needsInitialCommit ? { needsInitialCommit: true } : {}),
+        publication,
+      };
+    }
   }
 
   async createRepository(cwd: string, name: string) {

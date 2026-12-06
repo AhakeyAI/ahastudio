@@ -3,12 +3,15 @@ import type { StreamNotice } from './connection.js';
 import { FRAME_LIMIT, FrameType, readFlow, type PeerDataFrame } from './peer-data-channel.js';
 import type { SmartPeerChannel } from './smart-peer-channel.js';
 import type { Snapshot } from '../terminal-daemon/protocol.js';
+import { advanceTerminalEscapeBoundary } from '../shared/terminal/protocol/escape/terminal-partial-escape-tail.js';
 import type { LocalTerminalData } from '../local-terminal-sessions.js';
 import type { CollaborationService } from './service.js';
 
 const MAX_FRAME_DATA = FRAME_LIMIT - 5;
 const MAX_EVENTS = 4096;
 const MAX_TERMINALS = 64;
+const RESET_ATTRIBUTES = '\x1b[0m';
+const ENTER_ALTERNATE = '\x1b[?1049h\x1b[2J\x1b[H';
 const remotePane = /^local-remote-[a-f0-9]{32}$/;
 type Geometry = { cols: number; rows: number; alternate?: boolean };
 interface Frame {
@@ -29,13 +32,39 @@ interface History {
   checkpoint?: Pick<Chunk, 'sequence' | 'data'> & { geometry?: Geometry };
   output: Chunk[];
   bytes: number;
+  latest: number;
+  refreshId: number;
 }
 
-function tail(data: string): string {
-  const bytes = Buffer.from(data, 'utf8');
-  let offset = Math.max(0, bytes.length - MAX_FRAME_DATA);
-  while (offset < bytes.length && (bytes[offset]! & 0xc0) === 0x80) offset++;
-  return bytes.toString('utf8', offset);
+function trimOldLines(data: string, budget: number): string {
+  let remaining = Buffer.byteLength(data);
+  if (remaining <= budget) return data;
+  const available = budget - Buffer.byteLength(RESET_ATTRIBUTES);
+  if (available <= 0) return '';
+
+  let boundary = '';
+  let start = 0;
+  for (let end = data.indexOf('\n'); end >= 0; end = data.indexOf('\n', start)) {
+    const line = data.slice(start, end + 1);
+    remaining -= Buffer.byteLength(line);
+    boundary = advanceTerminalEscapeBoundary(boundary, line);
+    start = end + 1;
+    // A newline inside OSC/DCS or a pending CSI is not a replay boundary.
+    if (!boundary && remaining <= available) {
+      return remaining ? RESET_ATTRIBUTES + data.slice(start) : '';
+    }
+  }
+  return '';
+}
+
+function screenReplay(screen: NonNullable<Snapshot['screenSnapshot']>, redact: (data: string) => string): string {
+  const enter = screen.modes.alternateScreen ? ENTER_ALTERNATE : '';
+  const end = redact(screen.rehydrateSequences + (screen.pendingEscapeTailAnsi ?? ''));
+  const visible = trimOldLines(redact(screen.snapshotAnsi), MAX_FRAME_DATA - Buffer.byteLength(enter + end));
+  const scrollback = enter
+    ? trimOldLines(redact(screen.scrollbackAnsi), MAX_FRAME_DATA - Buffer.byteLength(enter + visible + end))
+    : '';
+  return scrollback + enter + visible + end;
 }
 
 function encode(data: string): string {
@@ -52,8 +81,13 @@ export class RemoteTerminalOutput {
   setSnapshotReader(reader: (ptyId: string) => Promise<Snapshot | undefined>) { this.reader = reader; }
 
   async refresh(ptyId: string) {
-    const snapshot = await this.reader?.(ptyId);
-    if (snapshot) this.attached(snapshot);
+    if (!this.reader) return false;
+    const history = this.history(ptyId);
+    const request = ++history.refreshId;
+    const snapshot = await this.reader(ptyId);
+    if (!snapshot || this.histories.get(ptyId) !== history || history.refreshId !== request) return false;
+    this.attached(snapshot);
+    return !snapshot.exited;
   }
 
   subscribe(listener: (ptyId: string) => void) {
@@ -87,7 +121,7 @@ export class RemoteTerminalOutput {
     let history = this.histories.get(ptyId);
     if (!history) {
       if (this.histories.size >= MAX_TERMINALS) this.histories.delete(this.histories.keys().next().value!);
-      history = { output: [], bytes: 0 };
+      history = { output: [], bytes: 0, latest: 0, refreshId: 0 };
       this.histories.set(ptyId, history);
     }
     return history;
@@ -99,12 +133,10 @@ export class RemoteTerminalOutput {
     if (snapshot.exited) { this.exit(ptyId); return; }
     const history = this.history(ptyId);
     if (history.checkpoint && history.checkpoint.sequence > sequence) return;
-    // A non-empty screen snapshot replaces replay on the normal daemon attach path.
-    const data = replay ? Buffer.from(replay, 'base64').toString('utf8') : screenSnapshot
-      ? (screenSnapshot.modes.alternateScreen ? screenSnapshot.scrollbackAnsi + '\x1b[?1049h\x1b[2J\x1b[H' : '') +
-        screenSnapshot.snapshotAnsi + screenSnapshot.rehydrateSequences + (screenSnapshot.pendingEscapeTailAnsi ?? '')
-      : '';
-    const clean = tail(this.redact(data));
+    // A serialized screen preserves cursor state and parser continuation across attach.
+    const clean = screenSnapshot ? screenReplay(screenSnapshot, this.redact)
+      : trimOldLines(this.redact(Buffer.from(replay, 'base64').toString('utf8')), MAX_FRAME_DATA);
+    history.latest = Math.max(history.latest, sequence);
     const geometry = snapshot.cols && snapshot.rows ? {
       cols: snapshot.cols, rows: snapshot.rows, alternate: screenSnapshot?.modes.alternateScreen,
     } : undefined;
@@ -115,9 +147,17 @@ export class RemoteTerminalOutput {
   data(event: LocalTerminalData, decoded: string): void {
     if (!remotePane.test(event.ptyId)) return;
     const history = this.history(event.ptyId);
-    if (event.sequence <= Math.max(history.output.at(-1)?.sequence ?? 0, history.checkpoint?.sequence ?? 0)) return;
-    const data = tail(this.redact(decoded));
+    if (event.sequence <= history.latest) return;
+    history.latest = event.sequence;
+    const data = this.redact(decoded);
     const bytes = Buffer.byteLength(data);
+    if (bytes > MAX_FRAME_DATA) {
+      // Leave a cursor gap so the publisher requests a full screen instead of clipping a delta.
+      history.output = [];
+      history.bytes = 0;
+      this.changed(event.ptyId);
+      return;
+    }
     history.output.push({ sequence: event.sequence, data, bytes });
     history.bytes += bytes;
     while (history.bytes > MAX_FRAME_DATA || history.output.length > MAX_EVENTS) {
@@ -135,7 +175,7 @@ export class RemoteTerminalOutput {
     const history = this.histories.get(ptyId);
     const checkpoint = history?.checkpoint;
     if (!history || !checkpoint || this.isResizing(ptyId)) return;
-    const newest = Math.max(checkpoint.sequence, history.output.at(-1)?.sequence ?? 0);
+    const newest = history.latest;
     if (afterSequence === newest) return;
     const start = afterSequence === null ? -1 : history.output.findIndex(chunk => chunk.sequence === afterSequence + 1);
     if (start >= 0 && afterSequence !== null) {
@@ -151,12 +191,15 @@ export class RemoteTerminalOutput {
       // If the daemon reattached across a gap, the next request sends its newer checkpoint.
       return { kind: 'output', afterSequence, sequence, data: encode(chunks.join('')) };
     }
-    const recent = history.output.filter(chunk => chunk.sequence > checkpoint.sequence);
-    const replay = recent.length === 0 || recent[0]!.sequence === checkpoint.sequence + 1 ? checkpoint.data : '';
+    return this.snapshotFrame(ptyId);
+  }
+
+  snapshotFrame(ptyId: string): Frame | undefined {
+    const checkpoint = this.histories.get(ptyId)?.checkpoint;
+    if (!checkpoint || this.isResizing(ptyId)) return;
     return {
-      kind: 'snapshot', afterSequence: null, sequence: newest,
-      data: encode(tail(replay + recent.map(chunk => chunk.data).join(''))),
-      ...(checkpoint.geometry ? { geometry: checkpoint.geometry } : {}),
+      kind: 'snapshot', afterSequence: null, sequence: checkpoint.sequence,
+      data: encode(checkpoint.data), ...(checkpoint.geometry ? { geometry: checkpoint.geometry } : {}),
     };
   }
 }
@@ -177,6 +220,7 @@ interface Publishing {
   channel: SmartPeerChannel;
   ready: boolean;
   cursor: number | null;
+  // Geometry announced to the viewer, including a RESIZE whose snapshot is pending.
   geometry?: Geometry;
   next: bigint;
   acknowledged: bigint;
@@ -302,18 +346,23 @@ export class RemoteTerminalPublisher {
     if (!publisher.ready || publisher.inFlight || this.streams.get(publisher.demand.streamId) !== publisher) return;
     const binding = this.binding(publisher.demand);
     if (!binding || this.output.isResizing(binding.ptyId)) return;
-    let frame = publisher.snapshot ?? this.output.frame(binding.ptyId, publisher.cursor);
     const geometry = this.output.geometry(binding.ptyId);
     const changedSize = geometry && publisher.geometry &&
       (geometry.cols !== publisher.geometry.cols || geometry.rows !== publisher.geometry.rows);
-    if (changedSize) frame = this.output.frame(binding.ptyId, null);
-    if (frame?.kind === 'snapshot' && !publisher.snapshot && !changedSize) {
+    if (changedSize) publisher.snapshot = undefined;
+    let frame = publisher.snapshot ?? this.output.frame(binding.ptyId, publisher.cursor);
+    if (!publisher.snapshot && (changedSize || frame?.kind === 'snapshot' || publisher.cursor === null)) {
       publisher.reading = true;
-      try { await this.output.refresh(binding.ptyId); }
+      let refreshed: boolean;
+      try { refreshed = await this.output.refresh(binding.ptyId); }
       finally { publisher.reading = false; }
-      if (!publisher.ready || this.output.isResizing(binding.ptyId) ||
-          this.streams.get(publisher.demand.streamId) !== publisher) return;
-      frame = this.output.frame(binding.ptyId, null);
+      if (!publisher.ready || this.streams.get(publisher.demand.streamId) !== publisher) return;
+      if (!refreshed) {
+        // A concurrent resize may have finished while this read was pending.
+        if (this.output.geometry(binding.ptyId) !== geometry) this.schedule(publisher);
+        return;
+      }
+      frame = this.output.snapshotFrame(binding.ptyId);
     }
     if (!frame) return;
     let kind: number = FrameType.OUTPUT;
@@ -325,23 +374,24 @@ export class RemoteTerminalPublisher {
       header.writeUInt16BE(size.cols);
       header.writeUInt16BE(size.rows, 2);
       header[4] = size.alternate ? 1 : 0;
-      const needsResize = !publisher.snapshot && publisher.geometry &&
+      const needsResize = publisher.geometry &&
         (size.cols !== publisher.geometry.cols || size.rows !== publisher.geometry.rows);
       if (needsResize) {
         kind = FrameType.RESIZE;
         payload = header.subarray(0, 4);
-        publisher.snapshot = frame;
       } else {
         kind = FrameType.SNAPSHOT;
         payload = Buffer.concat([header, payload]);
       }
     }
     if (payload.length + 40 > publisher.window) return;
-    if (kind !== FrameType.RESIZE) {
+    if (kind === FrameType.RESIZE) {
+      publisher.snapshot = frame;
+    } else {
       publisher.snapshot = undefined;
       publisher.cursor = frame.sequence;
-      if (frame.geometry) publisher.geometry = frame.geometry;
     }
+    if (frame.geometry) publisher.geometry = frame.geometry;
     publisher.inFlight = { streamId: publisher.demand.streamId,
       frameType: kind, sequence: ++publisher.next, payload };
     this.send(publisher, publisher.inFlight);

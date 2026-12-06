@@ -1,4 +1,6 @@
 import { spawn } from 'node:child_process';
+import { readFile, realpath } from 'node:fs/promises';
+import { setTimeout as delay } from 'node:timers/promises';
 import { basename, isAbsolute, normalize, relative, resolve, sep } from 'node:path';
 import { augmentedPath, resolveBinaryFromPath } from '../bin-resolve.js';
 import { isUncOrDevicePath } from '../ipc/shell-pty.js';
@@ -172,6 +174,77 @@ export function runGitCommand(args: string[], opts: GitCommandOptions): Promise<
       child.stdin?.end();
     }
   });
+}
+
+const SCHANNEL_TLS_ERROR = /\bschannel\b|\bSEC_E_/i;
+const TRANSIENT_NETWORK_ERROR = /\b(?:SSL(?:\/TLS)?|TLS|HTTP\/2)\b|\bSSL_ERROR|connection (?:was )?(?:reset|closed|refused)|failed to connect|could not resolve host|unexpected EOF|tim(?:e|ed) out|timeout|超时/i;
+
+const GIT_REJECTION = /^!\t|\[(?:remote )?rejected\]|\((?:stale info|fetch first|already exists)\)|hook declined|rejected by (?:a )?hook|non-fast-forward|failed to push some refs|cannot lock ref/im;
+
+function isTransientGitNetworkError(message: string): boolean {
+  return !/unsupported SSL backend/i.test(message) &&
+    (SCHANNEL_TLS_ERROR.test(message) || TRANSIENT_NETWORK_ERROR.test(message));
+}
+
+interface NetworkGitOptions extends GitCommandOptions {
+  retryDelaysMs?: readonly [number, number];
+  beforeRetry?: () => Promise<void> | void;
+}
+
+export async function runNetworkGitCommand(
+  args: string[],
+  { retryDelaysMs = [800, 2_000], beforeRetry, ...opts }: NetworkGitOptions,
+): Promise<GitCommandResult> {
+  let attemptArgs = args;
+  let triedOpenSsl = false;
+  for (let attempt = 0; ; attempt++) {
+    opts.signal?.throwIfAborted();
+    let result: GitCommandResult | undefined;
+    let failure: unknown;
+    try { result = await runGitCommand(attemptArgs, opts); }
+    catch (error) { failure = error; }
+    opts.signal?.throwIfAborted();
+
+    const message = result ? result.stderr || result.stdout : String(failure);
+    const diagnostics = result ? result.stderr + '\n' + result.stdout : message;
+    const unsupportedFallback = attemptArgs !== args && /unsupported SSL backend ['"]?openssl/i.test(message);
+    if (result?.exitCode === 0 || result?.truncated || attempt >= retryDelaysMs.length ||
+        GIT_REJECTION.test(diagnostics) || isGitAuthenticationError(diagnostics) ||
+        (!unsupportedFallback && !isTransientGitNetworkError(message))) {
+      if (result) return result;
+      throw failure;
+    }
+
+    attemptArgs = args;
+    if (process.platform === 'win32' && !triedOpenSsl && SCHANNEL_TLS_ERROR.test(message)) {
+      triedOpenSsl = true;
+      attemptArgs = ['-c', 'http.sslBackend=openssl', '-c', 'http.version=HTTP/1.1', ...args];
+    }
+    await delay(retryDelaysMs[attempt], undefined, { signal: opts.signal });
+    opts.signal?.throwIfAborted();
+    await beforeRetry?.();
+  }
+}
+
+/** Return only the canonical Git metadata root of a standard linked worktree. */
+export async function resolveLinkedWorktreeGitCommonDir(cwd: string): Promise<string | undefined> {
+  try {
+    const info = await runGitCommand(['rev-parse', '--path-format=absolute', '--git-dir', '--git-common-dir'], {
+      cwd, readOnly: true,
+    });
+    if (info.exitCode !== 0 || info.truncated) return;
+    const [gitDir, commonDir, extra] = info.stdout.trimEnd().split(/\r?\n/);
+    if (!gitDir || !commonDir || extra !== undefined || !isAbsolute(gitDir) || !isAbsolute(commonDir)) return;
+    const [gitPath, commonPath] = await Promise.all([realpath(gitDir), realpath(commonDir)]);
+    const entry = relative(commonPath, gitPath);
+    if (basename(commonPath) !== '.git' || entry.split(sep).length !== 2 || !entry.startsWith('worktrees' + sep)) return;
+    const registeredGitFile = (await readFile(resolve(gitPath, 'gitdir'), 'utf8')).trimEnd();
+    if (await realpath(resolve(gitPath, registeredGitFile)) === await realpath(resolve(cwd, '.git'))) {
+      return commonPath;
+    }
+  } catch {
+    // A failed probe must never widen the worker sandbox.
+  }
 }
 
 export function validateLocalDirectoryPath(rawPath: string): string | null {

@@ -2,7 +2,7 @@
 // configuration. They do not use meeting backends, SDKs, or app API keys.
 import { homedir } from 'node:os';
 import { existsSync, readFileSync } from 'node:fs';
-import { basename, delimiter, dirname, join, resolve } from 'node:path';
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { augmentedPath, resolveBinaryFromPath } from './bin-resolve.js';
 import { resolveDefaultShell } from './pty-host.js';
 
@@ -104,11 +104,24 @@ export function resolveMcpLaunchArgs(
 export function resolveRemoteWorkerLaunchArgs(
   cliId: OrchestrationCliId,
   cwd?: string,
+  extraWritableDirs: readonly string[] = [],
 ): string[] {
   if (cliId !== 'codex') return [];
   const trimmedCwd = cwd?.trim();
   if (!trimmedCwd) return [];
   const absoluteCwd = resolve(trimmedCwd);
+  const extraArgs: string[] = [];
+  const seen = new Set<string>();
+  for (const candidate of extraWritableDirs) {
+    if (!candidate.trim()) continue;
+    const directory = resolve(candidate);
+    const fromCwd = relative(absoluteCwd, directory);
+    if (!isAbsolute(fromCwd) && fromCwd !== '..' && !fromCwd.startsWith('..' + sep)) continue;
+    const key = process.platform === 'win32' ? directory.toLowerCase() : directory;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    extraArgs.push('--add-dir', directory);
+  }
   return [
     '-c',
     `projects={${JSON.stringify(absoluteCwd)}={trust_level="trusted"}}`,
@@ -116,6 +129,7 @@ export function resolveRemoteWorkerLaunchArgs(
     'workspace-write',
     '--ask-for-approval',
     'never',
+    ...extraArgs,
   ];
 }
 

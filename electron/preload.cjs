@@ -6,6 +6,16 @@ const api = {
   listDir: (path, showHidden) => ipcRenderer.invoke('dialog:list-dir', { path, showHidden }),
   confirmCwd: (path) => ipcRenderer.invoke('dialog:confirm-cwd', { path }),
 
+  systemMetrics: {
+    setSubscribed: (enabled) => ipcRenderer.invoke('system-metrics:set-subscribed', enabled),
+    setDetailActive: (enabled) => ipcRenderer.invoke('system-metrics:set-detail-active', enabled),
+    onUpdate: (cb) => {
+      const listener = (_event, snapshot) => cb(snapshot);
+      ipcRenderer.on('system-metrics:update', listener);
+      return () => ipcRenderer.removeListener('system-metrics:update', listener);
+    },
+  },
+
   getVoiceConfig: () => ipcRenderer.invoke('settings:get-voice-config'),
   setVoiceLockEnabled: (on) => ipcRenderer.invoke('settings:set-voice-lock-enabled', on),
   setVoicePrint: (vp) => ipcRenderer.invoke('settings:set-voice-print', vp),

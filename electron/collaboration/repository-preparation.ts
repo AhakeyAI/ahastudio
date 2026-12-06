@@ -1,6 +1,6 @@
 import { mkdir, lstat, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
-import { isGitAuthenticationError, runGitCommand, validateLocalDirectoryPath } from '../git/git-exec.js';
+import { isGitAuthenticationError, runNetworkGitCommand, validateLocalDirectoryPath } from '../git/git-exec.js';
 import { HubHttpError } from './connection.js';
 import { inspectProjectMount, sameProjectPath } from './local-project-access.js';
 import { normalizeGithubRepository } from './repository-identity.js';
@@ -76,19 +76,34 @@ async function verifiedPrivateRepository(project: HubEntity, gh: GitHubCli, sign
   return { owner, repo, canonicalUrl: repository.canonicalUrl };
 }
 
-export async function removePreparationStage(stage: string, operationId: string): Promise<void> {
-  if (basename(stage) !== '.aha-prepare-' + operationId || !await entry(stage)) return;
+const stagePrefix = '.aha-prepare-';
+const stageRemovalOptions = { recursive: true, force: true, maxRetries: 4, retryDelay: 150 } as const;
+
+async function ownsPreparationStage(stage: string, operationId: string): Promise<boolean> {
+  if (!operationId || basename(stage) !== stagePrefix + operationId || !await entry(stage)) return false;
   await checkPlainDirectory(stage);
   const marker = join(stage, temporaryMarker);
-  if (!(await entry(marker))?.isFile() || await readFile(marker, 'utf8') !== operationId) return;
-  await rm(stage, { recursive: true, force: true, maxRetries: 4, retryDelay: 150 });
+  return (await entry(marker))?.isFile() === true && await readFile(marker, 'utf8') === operationId;
+}
+
+export async function removePreparationStage(stage: string, operationId: string): Promise<void> {
+  if (await ownsPreparationStage(stage, operationId)) await rm(stage, stageRemovalOptions);
 }
 
 export type RepositoryClone = (canonicalUrl: string, checkout: string, cwd: string, signal: AbortSignal) =>
-  ReturnType<typeof runGitCommand>;
+  ReturnType<typeof runNetworkGitCommand>;
 
 export const cloneRepository: RepositoryClone = (canonicalUrl, checkout, cwd, signal) =>
-  runGitCommand(['clone', '--', canonicalUrl, checkout], { cwd, timeoutMs: 600_000, signal });
+  runNetworkGitCommand(['clone', '--', canonicalUrl, checkout], {
+    cwd, timeoutMs: 600_000, signal,
+    beforeRetry: async () => {
+      const stage = dirname(checkout);
+      if (basename(checkout) !== 'repo' || !await ownsPreparationStage(stage, basename(stage).slice(stagePrefix.length))) {
+        throw new Error('Clone staging directory is no longer owned by this operation');
+      }
+      await rm(checkout, stageRemovalOptions);
+    },
+  });
 
 export async function prepareRepositoryDirectory(input: {
   project: HubEntity;
@@ -131,7 +146,7 @@ export async function prepareRepositoryDirectory(input: {
     }
   }
 
-  const stage = join(parent, '.aha-prepare-' + operationId);
+  const stage = join(parent, stagePrefix + operationId);
   await recordStage(stage);
   current();
   await mkdir(stage, { mode: 0o700 });

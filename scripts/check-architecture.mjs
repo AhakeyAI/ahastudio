@@ -5,7 +5,7 @@
 
 import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
-import { dirname, join, relative } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import ts from 'typescript';
 
@@ -159,6 +159,12 @@ export function checkArchitecture({ repoRoot, trackedFiles } = {}) {
 
   // 2. Renderer (`src/`) isolation from `electron/` and Node built-ins.
   const srcDir = join(root, 'src');
+  // One pure implementation keeps xterm cell widths identical in the renderer and daemon.
+  const unicodeProvider = resolve(root, 'electron/shared/terminal/appearance/terminal-unicode-provider');
+  const unicodeSource = unicodeProvider + '.ts';
+  if (existsSync(unicodeSource) && collectImports(unicodeSource, readFileSync(unicodeSource, 'utf8')).some(imp => !imp.isTypeOnly)) {
+    violations.push('The shared terminal Unicode provider must have no runtime imports.');
+  }
   for (const fullPath of walkTsFiles(srcDir)) {
     const text = readFileSync(fullPath, 'utf8');
     for (const imp of collectImports(fullPath, text)) {
@@ -166,7 +172,8 @@ export function checkArchitecture({ repoRoot, trackedFiles } = {}) {
         violations.push(
           `${rel(fullPath)}:${imp.line}: Renderer module must not import Node built-in "${imp.specifier}".`,
         );
-      } else if (!imp.isTypeOnly && /(^|\/)(electron|dist-electron)(\/|$)/.test(imp.specifier)) {
+      } else if (!imp.isTypeOnly && /(^|\/)(electron|dist-electron)(\/|$)/.test(imp.specifier) &&
+          resolve(dirname(fullPath), imp.specifier) !== unicodeProvider) {
         violations.push(
           `${rel(fullPath)}:${imp.line}: Renderer module must not runtime-import main-process module "${imp.specifier}".`,
         );

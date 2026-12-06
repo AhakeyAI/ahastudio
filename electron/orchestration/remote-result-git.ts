@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { isGitAuthenticationError, runGitCommand } from '../git/git-exec.js';
+import { isGitAuthenticationError, runGitCommand, runNetworkGitCommand } from '../git/git-exec.js';
 import { normalizeGithubRepository } from '../collaboration/repository-identity.js';
 
 export interface RemoteSnapshot {
@@ -57,12 +57,12 @@ export async function verifyPushOrigin(cwd: string, canonicalUrl: string): Promi
 
 export async function publishResult(cwd: string, result: RemoteSnapshot): Promise<void> {
   const ref = `refs/heads/${result.branch}`;
-  const push = await runGitCommand(['push', '--porcelain', 'origin', `${result.snapshotOid}:${ref}`], { cwd, timeoutMs: 45_000 });
+  const push = await runNetworkGitCommand(['push', '--porcelain', 'origin', `${result.snapshotOid}:${ref}`], { cwd, timeoutMs: 45_000 });
   if (push.exitCode !== 0) {
     const reason = push.stderr.trim() || push.stdout.trim() || '请检查 Git 权限、远端连通性和分支限制。';
     throw new Error('无法推送成果分支：' + reason);
   }
-  const check = await runGitCommand(['ls-remote', '--refs', 'origin', ref], { cwd, readOnly: true });
+  const check = await runNetworkGitCommand(['ls-remote', '--refs', 'origin', ref], { cwd, readOnly: true });
   if (check.exitCode !== 0 || check.stdout.trim() !== `${result.snapshotOid}\t${ref}`) {
     throw new Error('远端成果分支未能确认指向完整 snapshotOid。');
   }
@@ -75,7 +75,7 @@ export async function fetchResult(
     throw new Error('上报的成果分支与派发和 snapshotOid 不符。');
   }
   const ref = `refs/aha/remote-snapshot/${randomUUID()}`;
-  const fetched = await runGitCommand(['fetch', '--no-tags', '--no-write-fetch-head', 'origin',
+  const fetched = await runNetworkGitCommand(['fetch', '--no-tags', '--no-write-fetch-head', 'origin',
     `refs/heads/${snapshot.branch}:${ref}`], { cwd }).catch((error: unknown) => {
       throw new RemoteResultFetchError(error instanceof Error ? error.message : '', redact);
     });
@@ -94,13 +94,13 @@ export async function fetchResult(
 export async function deleteResultBranches(cwd: string, requestId: string, known: string[]): Promise<string[]> {
   if (!/^[a-zA-Z0-9_-]+$/.test(requestId)) return known;
   const prefix = `refs/heads/aha/remote/${requestId}/`;
-  const listed = await runGitCommand(['ls-remote', '--refs', 'origin', prefix + '*'], { cwd, readOnly: true });
+  const listed = await runNetworkGitCommand(['ls-remote', '--refs', 'origin', prefix + '*'], { cwd, readOnly: true });
   if (listed.exitCode !== 0 || listed.truncated) return known;
   const residual: string[] = [];
   for (const line of listed.stdout.trim().split(/\r?\n/)) {
     const [oid, ref] = line.split('\t');
     if (!/^[a-f0-9]{40}$/.test(oid) || !ref?.startsWith(prefix)) continue;
-    const erased = await runGitCommand(['push', '--porcelain', `--force-with-lease=${ref}:${oid}`, 'origin', ':' + ref],
+    const erased = await runNetworkGitCommand(['push', '--porcelain', `--force-with-lease=${ref}:${oid}`, 'origin', ':' + ref],
       { cwd, timeoutMs: 45_000 }).catch(() => undefined);
     if (erased?.exitCode !== 0) residual.push(ref.slice('refs/heads/'.length));
   }

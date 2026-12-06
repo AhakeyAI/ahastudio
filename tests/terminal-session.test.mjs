@@ -26,7 +26,14 @@ class TestTerminal {
       },
     };
   }
-  unicode = {};
+  unicode = { versions: ['11'], register: provider => {
+    this._core.unicodeService._providers[provider.version] = provider;
+    this.unicode.versions.push(provider.version);
+  } };
+  _core = { unicodeService: { _providers: { '11': {
+    wcwidth: code => code === 0x200d ? 0 : 2,
+    charProperties: code => (code << 3) | 4,
+  } } } };
   rows = 24;
   cols = 80;
   writes = [];
@@ -92,8 +99,10 @@ const oscTrackerUrl = await loadPureTs('../src/lib/terminal-osc-tracker.ts', {
 const paneTreeUrl = await loadPureTs('../src/lib/terminal-pane-tree.ts');
 
 const sessionSource = await readFile(new URL('../src/lib/terminal-session.ts', import.meta.url), 'utf8');
+const unicodeUrl = await loadPureTs('../electron/shared/terminal/appearance/terminal-unicode-provider.ts');
 const sessionUrl = moduleUrl('const {Terminal, FitAddon, Unicode11Addon} = globalThis.__terminalTest;\n'
   + `import { createTerminalOscTracker } from ${JSON.stringify(oscTrackerUrl)};\n`
+  + 'import { activateAhaTerminalUnicodeProvider } from ' + JSON.stringify(unicodeUrl) + ';\n'
   + sessionSource.replace(/^import .*;\r?\n/gm, ''));
 const { TerminalSession } = await import(sessionUrl);
 const storeSource = await readFile(new URL('../src/lib/terminal-session-store.ts', import.meta.url), 'utf8');
@@ -142,6 +151,13 @@ test('read-only terminal omits the input and terminal query reply handlers', asy
   session.mount(host);
   await session.connection;
   assert.equal(session.terminal.options.disableStdin, true);
+  assert.equal(session.terminal.unicode.activeVersion, 'aha-11-zwj');
+  const provider = session.terminal._core.unicodeService._providers['aha-11-zwj'];
+  const first = provider.charProperties(0x1f469, 0);
+  const joiner = provider.charProperties(0x200d, first);
+  const last = provider.charProperties(0x1f4bb, joiner);
+  assert.equal(last & 1, 1, 'the renderer joins the second emoji into the same cell');
+  assert.equal((last >> 1) & 3, 2);
   assert.equal(session.terminal.send, undefined);
   assert.equal(session.terminal._oscHandlers.size, 0);
   assert.equal(session.terminal._csiHandlers.length, 0);

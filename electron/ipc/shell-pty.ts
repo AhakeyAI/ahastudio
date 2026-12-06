@@ -317,7 +317,8 @@ export function registerShellPtyIpc(ctx: IpcContext, remoteOutput?: RemoteTermin
         ctx.agentHookEnv,
         ctx.mcpLaunchArgsForCli,
       );
-  if (daemonService) remoteOutput?.setSnapshotReader(ptyId => daemonService.readRemoteSnapshot(ptyId));
+  const service = daemonService ?? localService!;
+  remoteOutput?.setSnapshotReader(ptyId => service.readRemoteSnapshot(ptyId));
   let cleanupBound = false;
 
   handleSecure('shell-pty:list-clis', {
@@ -328,7 +329,6 @@ export function registerShellPtyIpc(ctx: IpcContext, remoteOutput?: RemoteTermin
     schema: z.object({}).strict(), authorize, authorizeError,
     handler: () => ({ ok: true, shells: listLocalShells(), defaultCwd: homedir() }),
   });
-  const service = daemonService ?? localService!;
   handleSecure('shell-pty:create', {
     schema: shellPtyCreateSchema, authorize, authorizeError,
     handler: async (payload) => {

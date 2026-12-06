@@ -2,6 +2,7 @@ import { Terminal } from '@xterm/xterm';
 import type { ITheme, ITerminalAddon, ILinkProvider, IDisposable } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { Unicode11Addon } from '@xterm/addon-unicode11';
+import { activateAhaTerminalUnicodeProvider } from '../../electron/shared/terminal/appearance/terminal-unicode-provider';
 import '@xterm/xterm/css/xterm.css';
 import type { TerminalRestoreEvent, TerminalScreenSnapshot } from '../types';
 import { createTerminalOscTracker } from './terminal-osc-tracker';
@@ -145,7 +146,7 @@ export class TerminalSession {
     });
     this.terminal.loadAddon(this.fit);
     this.terminal.loadAddon(new Unicode11Addon());
-    this.terminal.unicode.activeVersion = '11';
+    activateAhaTerminalUnicodeProvider(this.terminal);
     this.observer = new ResizeObserver(() => this.scheduleFit());
     const input = transport.input && this.terminal.onData((data) => {
       // Includes xterm's device/cursor replies, including the initial replay.

@@ -1261,6 +1261,21 @@
   margin-top: 6px;
 }
 
+.obp-repository-publication {
+  flex: 0 0 100%;
+  min-width: 0;
+  padding: 6px 8px;
+  border: 1px solid var(--wrp-border);
+  border-radius: 6px;
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.obp-repository-publication-error {
+  white-space: pre-wrap;
+  color: var(--wrp-err-ink);
+}
+
 .obp-auto-review-pill {
   display: inline-flex;
   align-items: center;

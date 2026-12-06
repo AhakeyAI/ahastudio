@@ -608,7 +608,7 @@ test('StageWindowStore splitPane inherits live OSC 7 CWD and closePane closes on
   }
   globalThis.__phase2Test = {
     Terminal: FakeTerm,
-    FitAddon: class { fit() {} },
+    FitAddon: class { fit() {} proposeDimensions() { return { cols: 80, rows: 24 }; } },
     Unicode11Addon: class {},
   };
   globalThis.document = { createElement: () => ({ remove() {} }) };
@@ -618,10 +618,12 @@ test('StageWindowStore splitPane inherits live OSC 7 CWD and closePane closes on
   globalThis.localStorage = { getItem: () => null, setItem() {} };
 
   const oscUrl = await loadRendererTsModule(join(rootDir, 'src/lib/terminal-osc-tracker.ts'));
+  const unicodeUrl = await loadRendererTsModule(join(rootDir, 'electron/shared/terminal/appearance/terminal-unicode-provider.ts'));
   const paneTreeUrl = await loadRendererTsModule(join(rootDir, 'src/lib/terminal-pane-tree.ts'));
   const tsModUrl = ts.transpileModule(
     `const { Terminal, FitAddon, Unicode11Addon } = globalThis.__phase2Test;\n` +
       `import { createTerminalOscTracker } from ${JSON.stringify(oscUrl)};\n` +
+      'import { activateAhaTerminalUnicodeProvider } from ' + JSON.stringify(unicodeUrl) + ';\n' +
       (await readFile(join(rootDir, 'src/lib/terminal-session.ts'), 'utf8')).replace(/^import .*;\r?\n/gm, ''),
     { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } }
   ).outputText;

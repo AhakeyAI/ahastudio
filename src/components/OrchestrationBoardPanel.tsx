@@ -42,6 +42,7 @@ import { agentStatusClient } from '../lib/agent-status-client';
 import { orchestrationClient } from '../lib/orchestration-client';
 import { RemoteTerminalDialog } from './RemoteTerminalDialog';
 import { IntegrationIssueDialog, type IntegrationIssue } from './IntegrationIssueDialog';
+import { PrivateRepositoryAction } from './PrivateRepositoryAction';
 import {
   buildBoardGraphModel,
   buildBoardViewModel,
@@ -1228,6 +1229,7 @@ export function OrchestrationBoardPanel({
                 {createRunButton || <small>打开一个 Agent 终端后即可创建协作 Run。</small>}
               </>
             )}
+            <PrivateRepositoryAction key={'empty:' + (activePtyId ?? '')} paneId={activePtyId} onNotify={onNotify} />
           </div>
           {liveWorkspaceAgents.length > 0 && (
             <div className="obp-members-list">
@@ -1564,6 +1566,7 @@ export function OrchestrationBoardPanel({
             )}
           </div>
         )}
+        <PrivateRepositoryAction key={(model.run?.id ?? 'none') + ':' + (activePtyId ?? '')} paneId={activePtyId} onNotify={onNotify} />
         {model.run && !isCurrentRun && activeAgent && (
           <div className="obp-header-controls">
             <small>{model.activePaneRun ? '正在查看其他 Run' : '当前终端尚未加入此 Run'}</small>

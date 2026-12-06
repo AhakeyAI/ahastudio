@@ -19,7 +19,7 @@ export const app = {
   getPath: name => name === 'userData' ? testUserData() : '/tmp',
   isPackaged: false,
 };
-export const ipcMain = { handle: () => {}, on: () => {} };
+export const ipcMain = { handle: () => {}, removeHandler: () => {}, on: () => {} };
 export const desktopCapturer = {};
 export const systemPreferences = {
   getMediaAccessStatus: () => 'granted',
