@@ -31,6 +31,10 @@ import type { NativeChatFileLinkSnapshot } from '../../lib/shared/native-chat/na
 import { routeNativeChatHref } from '../../lib/shared/native-chat/native-chat-href-routing';
 import { markdownWordTokens } from '../../lib/shared/native-chat/native-chat-text-reveal';
 import { CodeBlock } from './SessionCode';
+import { FileText } from 'lucide-react';
+import { openWorkstreamDoc, openWorkstreamTask, workstreamClient } from '../../lib/workstream-client';
+import { isWorkstreamHref, linkTaskRefs, parseDocumentHref, parseTaskHref, TASK_STATUS_LABELS, TASK_STATUS_TONES } from '../../lib/workstream-ui-model';
+import '../workstream/workstream.css';
 import { openSessionTarget, useAgentSession } from './session-context';
 
 const WORD_FADE_SETTLE_MS = 300;
@@ -74,6 +78,11 @@ function remarkFileDestinations(): (tree: MarkdownAstNode) => void {
   return rewriteFileDestinationLinks;
 }
 
+/** `TASK-N` in prose becomes a `task://` link, rendered as a task chip (never inside code or links). */
+function remarkWorkstreamTaskRefs(): (tree: MarkdownAstNode) => void {
+  return (tree) => linkTaskRefs(tree as unknown as Parameters<typeof linkTaskRefs>[0]);
+}
+
 function createRemarkWorkspaceFileLinks(exists: FileLinkExists): () => (tree: MarkdownAstNode) => void {
   return () => (tree: MarkdownAstNode) => {
     linkNativeChatFilePaths(tree, exists);
@@ -84,6 +93,7 @@ function createRemarkWorkspaceFileLinks(exists: FileLinkExists): () => (tree: Ma
 const BASE_REMARK_PLUGINS: NonNullable<Options['remarkPlugins']> = [
   [remarkGfm, { singleTilde: false }],
   remarkFileDestinations,
+  remarkWorkstreamTaskRefs,
 ];
 
 const WORD_FADE_REHYPE_PLUGINS: NonNullable<Options['rehypePlugins']> = [rehypeWordFade];
@@ -243,10 +253,56 @@ export function resolveSessionLinkTarget(href: string | undefined): ResolvedSess
   return null;
 }
 
-/** Hrefs are kept only as data: every link is opened through IPC and never navigates the window. */
-const keepRoutableHref = (url: string): string => (resolveSessionLinkTarget(url) ? url : '');
+/** Hrefs are kept only as data: every link is opened through IPC or an app event and never navigates the window. */
+const keepRoutableHref = (url: string): string => (resolveSessionLinkTarget(url) || isWorkstreamHref(url) ? url : '');
+
+const activate = (open: () => void) => (event: KeyboardEvent) => {
+  if (event.key === 'Enter' || event.key === ' ') {
+    event.preventDefault();
+    open();
+  }
+};
+
+/** A `TASK-N` chip with the task's status dot; clicking asks the right panel to show the task. */
+function TaskChip({ taskId }: { taskId: string }) {
+  const state = useSyncExternalStore(workstreamClient.subscribe, workstreamClient.getSnapshot);
+  const task = state.snapshot?.tasks.find((t) => t.id === taskId) ?? null;
+  const open = () => openWorkstreamTask(taskId);
+  return (
+    <a
+      className="ws-ui ws-inline-chip"
+      role="link"
+      tabIndex={0}
+      title={task ? `${task.id} · ${task.title}（${TASK_STATUS_LABELS[task.status]}）` : taskId}
+      onClick={open}
+      onKeyDown={activate(open)}
+    >
+      <span className={`ws-dot${task ? ` ws-tone-${TASK_STATUS_TONES[task.status]}` : ''}`} aria-hidden="true" />
+      {taskId}
+    </a>
+  );
+}
+
+/** A Shared File Space document chip: dispatches an app event for the right panel, never navigates. */
+function DocumentChip({ path, heading, children }: { path: string; heading: string | null; children?: ReactNode }) {
+  const open = () => openWorkstreamDoc(path, heading);
+  return (
+    <a className="ws-ui ws-inline-chip is-doc" role="link" tabIndex={0} title={heading ? `${path}#${heading}` : path} onClick={open} onKeyDown={activate(open)}>
+      <FileText size={11} aria-hidden="true" />
+      {children}
+    </a>
+  );
+}
 
 function SessionLink({ href, children }: { href?: string; children?: ReactNode }) {
+  const taskId = parseTaskHref(href);
+  if (taskId) return <TaskChip taskId={taskId} />;
+  const doc = parseDocumentHref(href);
+  if (doc) return <DocumentChip path={doc.path} heading={doc.heading}>{children}</DocumentChip>;
+  return <FileOrWebLink href={href}>{children}</FileOrWebLink>;
+}
+
+function FileOrWebLink({ href, children }: { href?: string; children?: ReactNode }) {
   const session = useAgentSession();
   const resolved = resolveSessionLinkTarget(href);
   if (!resolved) return <span className="asv-md-deadlink">{children}</span>;

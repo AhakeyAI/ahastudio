@@ -118,3 +118,10 @@ export function openWorkstreamTask(taskId: string): void {
 export function openWorkstreamDoc(path: string, heading?: string | null): void {
   window.dispatchEvent(new CustomEvent(OPEN_WORKSTREAM_DOC_EVENT, { detail: { path, heading: heading ?? null } }));
 }
+
+/** Opens a Workstream agent (session link) in the right panel; the member tab arrives in W2b. */
+export const OPEN_WORKSTREAM_AGENT_EVENT = 'aha:open-workstream-agent';
+
+export function openWorkstreamAgent(agentId: string): void {
+  window.dispatchEvent(new CustomEvent(OPEN_WORKSTREAM_AGENT_EVENT, { detail: { agentId } }));
+}

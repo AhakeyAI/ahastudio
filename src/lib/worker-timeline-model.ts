@@ -61,7 +61,8 @@ export function turnHasLiveItem(turn: Pick<WorkerTimelineTurn, 'items'>): boolea
 }
 
 /** Collapses consecutive exploration steps (reasoning, commands, tool calls) into one group. */
-export function groupTimelineItems(items: readonly WorkerTimelineItem[]): TimelineBlock[] {
+/** `standalone` items (e.g. Workstream task receipts) never fold into an exploration group. */
+export function groupTimelineItems(items: readonly WorkerTimelineItem[], standalone?: (item: WorkerTimelineItem) => boolean): TimelineBlock[] {
   const blocks: TimelineBlock[] = [];
   let run: WorkerTimelineItem[] = [];
   const flush = () => {
@@ -81,7 +82,7 @@ export function groupTimelineItems(items: readonly WorkerTimelineItem[]): Timeli
     run = [];
   };
   for (const item of items) {
-    if (EXPLORATION_KINDS.has(item.kind)) run.push(item);
+    if (EXPLORATION_KINDS.has(item.kind) && !standalone?.(item)) run.push(item);
     else {
       flush();
       blocks.push({ type: 'item', item });

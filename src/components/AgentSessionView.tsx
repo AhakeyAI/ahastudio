@@ -14,6 +14,7 @@ import { selectTurnAnswerItemIds } from '../lib/session-turn-model';
 import { orchestrationClient } from '../lib/orchestration-client';
 import { openSwarmPanel } from '../lib/swarm-client';
 import { getSwarmTransport } from '../lib/swarm-transport';
+import { getWorkstreamTransport } from '../lib/workstream-transport';
 import { stageWindowStore, type StageWindow } from '../lib/stage-window-store';
 import { terminalSessionStore } from '../lib/terminal-session-store';
 import {
@@ -47,6 +48,7 @@ import {
   useSessionReplyReveals,
 } from './agent-session/session-disclosure-store';
 import { SwarmSessionDock } from './swarm/SwarmSessionDock';
+import { WorkstreamAskUserCard } from './workstream/WorkstreamAskUserCard';
 import { TerminalProfileIcon } from './TerminalProfileIcon';
 import './agent-session-view.css';
 
@@ -536,7 +538,11 @@ export function AgentSessionView({ win, onNotify }: { win: StageWindow; onNotify
     if (!sessionId) return false;
     setBusy('swarm');
     try {
-      const res = await getSwarmTransport().start({ sessionId, mode, objective });
+      // A Workstream Orchestrator mounts nested Swarms through its Workstream (zero-restart hot bind).
+      const workstreamId = info?.workstreamId;
+      const res = workstreamId
+        ? await getWorkstreamTransport().startSwarm({ workstreamId, mode, objective })
+        : await getSwarmTransport().start({ sessionId, mode, objective });
       if (!res.ok) {
         onNotify?.(res.error);
         return false;
@@ -548,8 +554,8 @@ export function AgentSessionView({ win, onNotify }: { win: StageWindow; onNotify
     } finally {
       setBusy(null);
     }
-  }, [sessionId, onNotify, scroll]);
-  const canSwarm = caps.orchestration && Boolean(window.vibeMeet?.swarm);
+  }, [sessionId, info?.workstreamId, onNotify, scroll]);
+  const canSwarm = caps.orchestration && Boolean(info?.workstreamId ? window.vibeMeet?.workstream : window.vibeMeet?.swarm);
 
   const slashControl = useMemo<ComposerSlashControl | undefined>(() => {
     if (!direct || !sessionId || !info || info.status === 'closed') return undefined;
@@ -731,6 +737,9 @@ export function AgentSessionView({ win, onNotify }: { win: StageWindow; onNotify
         <div className="asv-dock" ref={dockRef}>
           {direct && sessionId && info?.swarmId && info.status !== 'closed' && (
             <SwarmSessionDock sessionId={sessionId} swarmId={info.swarmId} {...(onNotify ? { onNotify } : {})} />
+          )}
+          {direct && info?.workstreamId && info.status !== 'closed' && (
+            <WorkstreamAskUserCard workstreamId={info.workstreamId} {...(onNotify ? { onNotify } : {})} />
           )}
           {direct && handoff && (
             <div className="asv-handoff" role="status">

@@ -144,3 +144,15 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
 - `src/components/AgentSessionView.tsx` + `src/components/agent-session/` — headless Worker
   session UI; pure logic lives in `src/lib/worker-timeline-model.ts` and
   `src/lib/timeline-scroll-anchoring.ts`.
+- Workstreams W2a wiring: `electron/workstream/` runs headless (store, tasks, space, runner, service, bridge,
+  `workstream-verification.ts` for standalone task-agent `verify`, `workstream-view.ts` for renderer snapshots).
+  The runner owns a per-agent single-writer stop fence (`stopInstance`, lifecycle holds for archive/interrupt);
+  never delete a runtime before `driver.close` confirms the exit, and refuse outcome checks while
+  `hasLiveWriter`. `main.ts` wraps `SwarmService` hooks with `workstreamService.swarmHooks(...)`; nested Swarms
+  never reach `SwarmCoordinatorBridge`. A Workstream Orchestrator is an `AgentSessionManager` session with
+  `workstreamId` (Workstream MCP, no Swarm lobby; `onSessionIdle` / `wakeSession` / `onPersonTurn`; legacy
+  `onSwarmCoordinatorIdle` / `wakeSwarm` stay as aliases). IPC: `electron/ipc/workstream.ts` (person identity
+  only, strict zod); renderer: `src/lib/workstream-transport.ts` / `workstream-client.ts` / `workstream-ui-model.ts`
+  and `src/components/workstream/`. `orchestration.workstreamsEnabled: false` is the rollback switch.
+  Tests: `tests/workstream-{runtime-mcp,swarm-bridge,ipc-transport,ui-models}.test.mjs`.
+- On Windows, Python `open(..., 'w')` writes CRLF; pass `newline='\n'` when scripting edits.
