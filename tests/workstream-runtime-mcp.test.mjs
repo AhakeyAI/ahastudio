@@ -1,0 +1,787 @@
+// Workstreams W1b: the runtime service, unified wake queue and the Workstream MCP surface over the
+// real stdio `workstream-mcp-server.cjs` (docs/workstreams-plan-a-architecture.md §5.1–§5.3, §6.1–§6.2).
+// Sub-agents are scripted drivers that act only through the MCP server with their own tokens.
+import assert from 'node:assert/strict';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import test from 'node:test';
+
+import { canServeAsOrchestrator, buildWorkstreamOrchestratorInstructions } from '../dist-electron/workstream/workstream-agent-runner.js';
+import { WORKSTREAM_TOOL_NAMES, workstreamToolsForRole } from '../dist-electron/workstream/workstream-permissions.js';
+import { WorkstreamStore } from '../dist-electron/workstream/workstream-store.js';
+import { MAX_WAKE_BATCH, WORKSTREAM_WAKE_WINDOW_MS, WorkstreamWakeQueue } from '../dist-electron/workstream/workstream-wake-queue.js';
+import { prepareWorkerWorktreePlacement } from '../dist-electron/orchestration/worker-worktree-placement.js';
+import {
+  delay, FakeTaskDriver, git, makeRepo, makeRuntime, McpToolError, rawCall, startMcp, tmpDir, waitFor,
+} from './helpers/workstream-harness.mjs';
+
+const question = (header = '方案') => ({
+  header,
+  question: `选哪个${header}？`,
+  context: '影响后续实现，先做无依赖部分。',
+  multiSelect: false,
+  options: [{ label: 'A', description: '推荐' }, { label: 'B', description: '备选' }],
+});
+
+function agentByHandle(store, wsId, handle) {
+  return store.listAgents(wsId, { includeArchived: true }).find((a) => a.handle === handle);
+}
+
+async function rejects(promise, code) {
+  await assert.rejects(promise, (error) => {
+    assert.ok(error instanceof McpToolError, `expected a tool error, got ${error}`);
+    assert.equal(error.code, code, error.message);
+    return true;
+  });
+}
+
+// ---------------------------------------------------------------------------------------------
+
+test('capabilities, tool catalog and Orchestrator prompt follow D6 and §5.3.1', (t) => {
+  assert.equal(WORKSTREAM_TOOL_NAMES.length, 19);
+  assert.equal(canServeAsOrchestrator('codex'), true);
+  assert.equal(canServeAsOrchestrator('claude'), true);
+  for (const cli of ['opencode', 'pi', 'gemini', '', null]) assert.equal(canServeAsOrchestrator(cli), false, String(cli));
+
+  const root = tmpDir(t);
+  const store = new WorkstreamStore({ rootDir: () => join(root, 'workstreams') });
+  store.load();
+  t.after(() => store.close());
+  const ws = store.createWorkstream({ title: 'Prompt', orchestratorCwd: root, autonomy: { autoTeamForComplexTasks: false } });
+  const prompt = buildWorkstreamOrchestratorInstructions(ws, { availableClis: ['codex', 'claude'] });
+  for (const needle of [/Do it yourself/, /standalone task-agent \(the default\)/, /Nested team/, /Fire and return/, /Silent execution/, /Reuse sessions by responsibility/, /Verify before you report/, /Auto-teaming is OFF/]) {
+    assert.match(prompt, needle);
+  }
+});
+
+test('E2E star flow over the real MCP server: CreateTask → SpawnAgent → non-blocking AskUser → P0 wake → SpaceDoc → in_review → archive → SendMessage revives', async (t) => {
+  const root = tmpDir(t);
+  const repo = makeRepo(root);
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const rt = await makeRuntime(t, {
+    root, repo,
+    behaviors: {
+      writer: async ({ call, prompt }) => {
+        // A revived agent runs in a fresh process, so branch on the message, not the driver's turn count.
+        if (!prompt.includes('Windows section')) {
+          assert.match(prompt, /You are @writer/);
+          await call('SpaceDoc', { action: 'write', path: 'setup-notes/env.md', content: '# Env\n\nNode 22.\n' });
+          await gate;
+          await call('UpdateTask', { taskId: 'TASK-1', status: 'in_review', appendNotes: 'draft in setup-notes/env.md' });
+          await call('SendMessage', { sessionId: 'orchestrator', message: 'TASK-1 ready: setup-notes/env.md v1' });
+          return 'drafted';
+        }
+        assert.doesNotMatch(prompt, /You are @writer/, 'a resumed conversation gets no second preamble');
+        const read = await call('SpaceDoc', { action: 'read', path: 'setup-notes/env.md' });
+        await call('SpaceDoc', { action: 'edit', path: 'setup-notes/env.md', oldText: 'Node 22.', newText: 'Node 22.\n\n## Windows\n\nUse Git Bash.', baseVersion: read.doc.version });
+        await call('SendMessage', { sessionId: 'orchestrator', message: 'added the Windows section' });
+        return 'revised';
+      },
+    },
+  });
+  const { service, store, ws, wakes, drivers } = rt;
+  const orch = startMcp(service.orchestratorCredentials(ws.id));
+  t.after(() => orch.close());
+  assert.deepEqual((await orch.tools()).sort(), [...WORKSTREAM_TOOL_NAMES].sort());
+
+  const { task } = await orch.call('CreateTask', { title: 'Write setup notes', notes: 'Env setup for new devs.' });
+  assert.equal(task.id, 'TASK-1');
+
+  const started = Date.now();
+  const spawned = await orch.call('SpawnAgent', { handle: 'writer', cli: 'codex', taskId: 'TASK-1', readOnly: true, brief: 'Draft setup-notes/env.md, then report.' });
+  assert.ok(Date.now() - started < 5_000, 'SpawnAgent returns without waiting for the agent');
+  assert.equal(spawned.status, 'pending');
+  assert.equal(spawned.policy, 'read-only');
+  assert.equal(spawned.worktreePath, null, 'a read-only agent gets no worktree');
+  await waitFor(() => agentByHandle(store, ws.id, 'writer')?.status === 'running', { label: 'writer running' });
+  assert.equal(service.tasks.readTask(ws.id, 'TASK-1').status, 'in_progress');
+  assert.equal(service.tasks.readTask(ws.id, 'TASK-1').assigneeAgentId, spawned.agentId);
+
+  // AskUser returns at once while the writer keeps working (I7).
+  const asked = await orch.call('AskUser', { questions: [question('文档语言')], taskId: 'TASK-1' });
+  assert.equal(asked.status, 'pending');
+  assert.equal(asked.pendingCount, 1);
+  assert.equal(agentByHandle(store, ws.id, 'writer').status, 'running');
+  const askedAt = Date.now();
+  service.answerAskUser(ws.id, asked.askId, { 0: { selectedLabels: ['A'] } });
+  await waitFor(() => wakes.some((w) => w.includes('人答复了问题')), { timeoutMs: 1_000, label: 'P0 AskUser wake' });
+  assert.ok(Date.now() - askedAt < 1_000, 'the AskUser answer is a P0 wake (no aggregation window)');
+  assert.match(wakes.at(-1), /\[P0\]\[ask-user-answer\].*文档语言：A/);
+
+  // Shared File Space: optimistic edit, refused stale whole-doc write (kept as a conflict copy), comment.
+  const read = await orch.call('SpaceDoc', { action: 'read', path: 'setup-notes/env.md' });
+  assert.equal(read.doc.version, 1);
+  assert.equal(read.content, '# Env\n\nNode 22.\n');
+  const edited = await orch.call('SpaceDoc', { action: 'edit', path: 'setup-notes/env.md', oldText: '# Env', newText: '# Environment', baseVersion: 1 });
+  assert.equal(edited.doc.version, 2);
+  await assert.rejects(orch.call('SpaceDoc', { action: 'write', path: 'setup-notes/env.md', content: 'stale', expectedVersion: 1 }), (error) => {
+    assert.equal(error.code, 'operation_rejected');
+    assert.equal(error.data.reason, 'version_conflict');
+    assert.equal(error.data.currentVersion, 2);
+    assert.match(error.data.conflictCopyPath, /\.conflicts/);
+    return true;
+  });
+  const commented = await orch.call('SpaceDoc', { action: 'comment', path: 'setup-notes/env.md', body: 'Mention Git Bash.', anchorText: 'Environment' });
+  assert.equal(commented.comment.author, 'orchestrator');
+
+  // The writer finishes: in_review + its report coalesce into one P1 wake.
+  const wakesBefore = wakes.length;
+  release();
+  await waitFor(() => wakes.length > wakesBefore, { timeoutMs: 10_000, label: 'P1 wake' });
+  await delay(200);
+  assert.equal(wakes.length, wakesBefore + 1, 'in_review and the report arrive in one system turn');
+  assert.match(wakes.at(-1), /\[P1\]\[task-in-review\] TASK-1/);
+  assert.match(wakes.at(-1), /\[P1\]\[agent-message\] @writer（TASK-1）：TASK-1 ready/);
+  const reviewed = (await orch.call('ReadTask', { taskId: 'TASK-1' })).task;
+  assert.equal(reviewed.status, 'in_review');
+  assert.match(reviewed.notes, /\[@writer .*\] draft in setup-notes\/env\.md/);
+
+  await waitFor(() => agentByHandle(store, ws.id, 'writer').status === 'idle', { label: 'writer idle' });
+  const firstDriver = drivers[0];
+  const archived = await orch.call('ArchiveAgent', { sessionId: 'writer', keepWorkspace: true });
+  assert.equal(archived.archived, 'computer-kept');
+  assert.equal(firstDriver.alive, false, 'archiving stops the agent process');
+  const revoked = await rawCall(firstDriver.spec.credentials, '_context');
+  assert.equal(revoked.status, 401, 'the archived agent token is revoked at once');
+  assert.equal(JSON.stringify(revoked.body).includes(firstDriver.spec.credentials.token), false);
+
+  const revived = await orch.call('SendMessage', { sessionId: 'writer', message: 'Please add a Windows section.' });
+  assert.equal(revived.revived, true);
+  await waitFor(() => wakes.some((w) => w.includes('added the Windows section')), { timeoutMs: 15_000, label: 'revived report' });
+  assert.equal(drivers.length, 2, 'the revived agent runs in a fresh process');
+  assert.equal(drivers[1].openInput.resumeSessionId, firstDriver.sessionId, 'it resumes the same conversation');
+  assert.equal(drivers[1].spec.resumeSessionId, firstDriver.sessionId, 'launch-time resume (Claude --resume) gets the conversation too');
+  assert.notEqual(drivers[1].spec.credentials.token, firstDriver.spec.credentials.token);
+  assert.equal(agentByHandle(store, ws.id, 'writer').archived, undefined);
+  assert.match((await orch.call('SpaceDoc', { action: 'read', path: 'setup-notes/env.md' })).content, /## Windows/);
+
+  const kinds = new Set(store.listBoardEvents(ws.id).map((e) => e.kind));
+  for (const kind of ['task-transition', 'agent-message', 'ask-user', 'doc-published']) assert.ok(kinds.has(kind), kind);
+});
+
+test('the six roles see only their tools, and every out-of-role call is refused with HTTP 403', async (t) => {
+  const root = tmpDir(t);
+  const repo = makeRepo(root);
+  const { service, store, ws } = await makeRuntime(t, { root, repo });
+  const user = { ...service.userCredentials(ws.id) };
+  const orchCreds = service.orchestratorCredentials(ws.id);
+  service.tasks.createTask(ws.id, { title: 'mine' });
+  service.tasks.createTask(ws.id, { title: 'other' });
+  const insert = (role, handle, extra = {}) => store.insertAgent(ws.id, { role, title: handle, handle, cliId: 'codex', cwd: repo, ...extra });
+  const taskAgent = insert('task-agent', 'dev', { taskId: 'TASK-1' });
+  const listener = insert('listener', 'watcher', { readOnly: true });
+  const member = insert('swarm-member', 'backend', { swarmSessionId: 'sw_x', swarmMemberId: 'swm_x' });
+  const reviewer = insert('blind-reviewer', 'gate-review', { readOnly: true, swarmSessionId: 'sw_x', swarmMemberId: 'swm_y' });
+  const creds = {
+    orchestrator: orchCreds,
+    user,
+    'task-agent': service.issueAgentCredentials(ws.id, taskAgent.id),
+    listener: service.issueAgentCredentials(ws.id, listener.id),
+    'swarm-member': service.issueAgentCredentials(ws.id, member.id),
+    'blind-reviewer': service.issueAgentCredentials(ws.id, reviewer.id),
+  };
+
+  const expected = {
+    orchestrator: [...WORKSTREAM_TOOL_NAMES],
+    user: WORKSTREAM_TOOL_NAMES.filter((n) => n !== 'AskUser'),
+    'task-agent': ['ListTasks', 'ReadTask', 'UpdateTask', 'SendMessage', 'SpaceDoc', 'verify'],
+    listener: ['CreateTask', 'ListTasks', 'ReadTask', 'UpdateTask', 'ListAgents', 'SendMessage', 'SpaceDoc', 'Automation'],
+    'swarm-member': ['SpaceDoc', 'swarm', 'post_message', 'read_board', 'board_wait', 'verify'],
+    'blind-reviewer': ['post_message', 'read_board'],
+  };
+  for (const [role, names] of Object.entries(expected)) {
+    assert.deepEqual([...workstreamToolsForRole(role)].sort(), [...names].sort(), role);
+    const mcp = startMcp(creds[role]);
+    t.after(() => mcp.close());
+    assert.deepEqual((await mcp.tools()).sort(), [...names].sort(), `tools/list for ${role}`);
+    const context = await rawCall(creds[role], '_context');
+    assert.equal(context.body.result.role, role);
+  }
+
+  const expectStatus = async (role, tool, args, status) => {
+    const res = await rawCall(creds[role], tool, args);
+    assert.equal(res.status, status, `${role} ${tool} ${JSON.stringify(args)} → ${JSON.stringify(res.body)}`);
+    if (status === 403) assert.equal(res.body.code, 'permission_denied');
+    return res.body;
+  };
+  // task-agent: own task only, never done, messages only to the Orchestrator, verify itself only.
+  await expectStatus('task-agent', 'UpdateTask', { taskId: 'TASK-1', status: 'done' }, 403);
+  await expectStatus('task-agent', 'UpdateTask', { taskId: 'TASK-2', notes: 'x' }, 403);
+  await expectStatus('task-agent', 'UpdateTask', { taskId: 'TASK-1', assigneeAgentId: null }, 403);
+  await expectStatus('task-agent', 'SendMessage', { sessionId: 'watcher', message: 'hi' }, 403);
+  for (const tool of ['SpawnAgent', 'ArchiveAgent', 'InspectAgentOutcome', 'AskUser', 'StartTaskSwarm', 'Automation', 'publish_to_main', 'CreateTask']) {
+    await expectStatus('task-agent', tool, {}, 403);
+  }
+  await expectStatus('task-agent', 'verify', { scope: 'integration' }, 403);
+  await expectStatus('task-agent', 'verify', { scope: 'member', name: 'someone-else' }, 403);
+  assert.equal((await expectStatus('task-agent', 'UpdateTask', { taskId: 'TASK-1', status: 'in_review' }, 200)).result.task.status, 'in_review');
+  // listener: proposals and appends only, read-only space, its own automation cursor only.
+  await expectStatus('listener', 'SpaceDoc', { action: 'write', path: 'a.md', content: 'x' }, 403);
+  await expectStatus('listener', 'UpdateTask', { taskId: 'TASK-2', status: 'canceled' }, 403);
+  await expectStatus('listener', 'UpdateTask', { taskId: 'TASK-2', assigneeAgentId: listener.id }, 403);
+  await expectStatus('listener', 'CreateTask', { title: 'alert', assigneeAgentId: taskAgent.id }, 403);
+  await expectStatus('listener', 'CreateTask', { title: 'alert', status: 'done' }, 403);
+  await expectStatus('listener', 'Automation', { action: 'create' }, 403);
+  await expectStatus('listener', 'SendMessage', { sessionId: 'dev', message: 'x' }, 403);
+  assert.equal((await expectStatus('listener', 'CreateTask', { title: 'Sentry alert #12', fields: { severity: 'high' } }, 200)).result.task.status, 'todo');
+  assert.match((await expectStatus('listener', 'UpdateTask', { taskId: 'TASK-2', appendNotes: 'seen again', fields: { repeats: 2 } }, 200)).result.task.notes, /seen again/);
+  await expectStatus('listener', 'Automation', { action: 'read', automationId: 'auto_missing' }, 404);
+  await expectStatus('listener', 'SpaceDoc', { action: 'list' }, 200);
+  // swarm-member / blind-reviewer: read-only space, no SpaceDoc at all for the reviewer (I5).
+  await expectStatus('swarm-member', 'SpaceDoc', { action: 'edit', path: 'a.md', oldText: 'a', newText: 'b' }, 403);
+  await expectStatus('swarm-member', 'swarm', { action: 'add', name: 'x' }, 403);
+  await expectStatus('swarm-member', 'post_message', { text: 'x', verdict: 'pass' }, 403);
+  await expectStatus('swarm-member', 'SpaceDoc', { action: 'list' }, 200);
+  await expectStatus('blind-reviewer', 'SpaceDoc', { action: 'read', path: 'a.md' }, 403);
+  await expectStatus('blind-reviewer', 'ListTasks', {}, 403);
+  // The person never asks itself; Automation writes stay closed until W4 for everyone.
+  await expectStatus('user', 'AskUser', { questions: [question()] }, 403);
+  const w4 = await expectStatus('orchestrator', 'Automation', { action: 'create' }, 409);
+  assert.equal(w4.code, 'operation_rejected');
+  assert.match(w4.error, /W4/);
+  assert.deepEqual((await expectStatus('orchestrator', 'Automation', { action: 'list' }, 200)).result.automations, []);
+  const noSwarm = await expectStatus('orchestrator', 'swarm', { action: 'status' }, 409);
+  assert.equal(noSwarm.code, 'operation_rejected');
+
+  // Through MCP the 403 arrives as a structured tool error.
+  const devMcp = startMcp(creds['task-agent']);
+  t.after(() => devMcp.close());
+  await devMcp.tools();
+  await rejects(devMcp.call('UpdateTask', { taskId: 'TASK-1', status: 'done' }), 'permission_denied');
+
+  assert.equal((await rawCall({ ...user, token: 'f'.repeat(64) }, 'ListTasks')).status, 401);
+  assert.equal((await rawCall({ ...user, token: '' }, '_context')).status, 401);
+});
+
+test('a writable task-agent is confined by swarm-autonomy.ts: hard boundaries are refused and never grantable, the rest pauses only that agent', async (t) => {
+  const root = tmpDir(t);
+  const repo = makeRepo(root);
+  const results = {};
+  let heldDone;
+  const allHeld = new Promise((resolve) => { heldDone = resolve; });
+  const rt = await makeRuntime(t, {
+    root, repo,
+    behaviors: {
+      builder: async ({ request, cwd, call }) => {
+        results.push = await request({ command: 'git push origin main', cwd });
+        results.outside = await request({ method: 'item/fileChange/requestApproval', paths: [join(repo, 'README.md')], cwd });
+        results.inside = await request({ method: 'item/fileChange/requestApproval', paths: [join(cwd, 'src.txt')], cwd });
+        results.npm = await request({ command: 'npm install left-pad', cwd });
+        results.pip = await request({ command: 'pip install requests', cwd });
+        heldDone();
+        await call('SendMessage', { sessionId: 'orchestrator', message: 'permissions checked' });
+        return 'ok';
+      },
+    },
+  });
+  const { service, store, ws, personTurn, systemTurn } = rt;
+  const orch = startMcp(service.orchestratorCredentials(ws.id));
+  t.after(() => orch.close());
+  await orch.tools();
+
+  await orch.call('CreateTask', { title: 'Build it', repoId: ws.primaryRepoId });
+  const spawned = await orch.call('SpawnAgent', { handle: 'builder', cli: 'codex', taskId: 'TASK-1', brief: 'build' });
+  assert.equal(spawned.policy, 'workspace-write');
+  assert.equal(spawned.workspaceMode, 'worktree');
+  assert.ok(spawned.worktreePath && existsSync(spawned.worktreePath));
+  assert.ok(spawned.worktreePath.includes('.aha-worktrees'), 'the writable agent works in its own worktree (I1)');
+
+  const builder = () => agentByHandle(store, ws.id, 'builder');
+  await waitFor(() => builder()?.waitingOn === 'permission', { label: 'builder waiting on permission' });
+  assert.equal(results.push.decision, 'decline');
+  assert.match(results.push.reason, /host|cannot be granted/);
+  assert.equal(results.outside.decision, 'decline');
+  assert.equal(results.inside.decision, 'accept');
+  const [npm] = service.listPermissionRequests(ws.id);
+  assert.match(npm.summary, /npm install left-pad/);
+  assert.equal(builder().status, 'running', 'only this agent pauses; the Workstream is not frozen');
+  assert.ok((await orch.call('ListAgents')).agents.find((a) => a.handle === 'builder').pendingPermissions.some((p) => p.id === npm.id));
+
+  // Chat grant needs a turn the person started after the request.
+  systemTurn();
+  await rejects(orch.call('swarm', { action: 'grant', name: 'builder', request: npm.id }), 'operation_rejected');
+  rt.turn.value = { origin: 'person', startedAt: Date.parse(npm.at) - 1_000, prompt: 'earlier' };
+  await rejects(orch.call('swarm', { action: 'grant', name: 'builder', request: npm.id }), 'operation_rejected');
+  await delay(10);
+  personTurn('可以装 left-pad');
+  assert.match((await orch.call('swarm', { action: 'grant', name: 'builder', request: npm.id })).granted, /npm install/);
+  await waitFor(() => results.npm, { label: 'npm settled' });
+  assert.equal(results.npm.decision, 'accept');
+
+  // The next held request is approved from the right-side panel (UI path).
+  const pip = await waitFor(() => service.listPermissionRequests(ws.id)[0], { label: 'pip request' });
+  service.grantAgentPermission(ws.id, pip.agentId, pip.id, { via: 'ui' });
+  await allHeld;
+  assert.equal(results.pip.decision, 'accept');
+  await waitFor(() => builder().waitingOn === null && builder().status === 'idle', { label: 'builder idle' });
+
+  // Hard boundaries are judged before any grant, at every tier.
+  const agent = builder();
+  const verdict = (facts, a = agent, w = ws) => service.runner.permissionVerdict(w, a, facts);
+  const sibling = join(`${repo}.aha-worktrees`, 'someone-else', 'x.txt');
+  for (const facts of [
+    { toolName: 'edit', paths: [join(repo, 'README.md')], cwd: agent.cwd },
+    { toolName: 'edit', paths: [sibling], cwd: agent.cwd },
+    { toolName: 'bash', command: 'git commit -am wip', cwd: agent.cwd },
+    { toolName: 'bash', command: 'git push --force', cwd: agent.cwd },
+    { toolName: 'bash', command: `cat "${join(repo, 'README.md')}"`, cwd: agent.cwd },
+    { toolName: 'request_permissions', cwd: agent.cwd },
+    { toolName: 'bash', command: 'ls', cwd: repo },
+  ]) {
+    const v = verdict(facts);
+    assert.equal(v.kind, 'decline', JSON.stringify(facts));
+    assert.equal(v.hard, true);
+  }
+  assert.equal(verdict({ toolName: 'edit', paths: [join(agent.cwd, 'a.txt')], cwd: agent.cwd }).kind, 'accept');
+  assert.equal(verdict({ toolName: 'bash', command: 'npm test', cwd: agent.cwd }).kind, 'hold');
+  // Under a full-auto ceiling worktree commands run unasked, the network stays off unless granted.
+  const fullAuto = { ...ws, autonomy: { ...ws.autonomy, memberCeiling: { policy: 'full-auto', network: false } } };
+  assert.equal(verdict({ toolName: 'bash', command: 'npm install', cwd: agent.cwd }, agent, fullAuto).kind, 'accept');
+  assert.equal(verdict({ toolName: 'web_fetch', cwd: agent.cwd }, agent, fullAuto).kind, 'hold');
+  assert.equal(verdict({ toolName: 'bash', command: 'git rebase main', cwd: agent.cwd }, agent, fullAuto).kind, 'decline');
+  // policyCap lowers, never raises.
+  assert.equal(verdict({ toolName: 'bash', command: 'npm install', cwd: agent.cwd }, { ...agent, policyCap: 'workspace-write' }, fullAuto).kind, 'hold');
+});
+
+test('requirePersonTurnConfirmation accepts only a person turn started strictly after a known request time', async (t) => {
+  const root = tmpDir(t);
+  const { service, turn } = await makeRuntime(t, { root, repo: makeRepo(root) });
+  const since = new Date(Date.now() - 50).toISOString();
+  const refuse = () => assert.throws(() => service.requirePersonTurnConfirmation('s1', since, '合入主线'), (error) => {
+    assert.equal(error.code, 'operation_rejected');
+    assert.equal(error.data.reason, 'person_turn_required');
+    assert.match(error.message, /需要人的确认/);
+    return true;
+  });
+  turn.value = null;
+  refuse();
+  turn.value = { origin: 'system', startedAt: Date.now(), prompt: 'wake' };
+  refuse();
+  turn.value = { origin: 'person', startedAt: Date.parse(since) - 1, prompt: 'older' };
+  refuse();
+  turn.value = { origin: 'person', startedAt: since, prompt: 'same millisecond' };
+  refuse();
+  turn.value = { origin: 'person', startedAt: new Date().toISOString(), prompt: '好的，合吧' };
+  assert.throws(() => service.requirePersonTurnConfirmation('s1', null, 'x'), /需要人的确认/, 'a missing request time is refused');
+  assert.throws(() => service.requirePersonTurnConfirmation('s1', 'not a date', 'x'), /需要人的确认/);
+  assert.equal(service.requirePersonTurnConfirmation('s1', since, '合入主线'), '好的，合吧');
+  assert.throws(() => service.requirePersonTurnConfirmation(null, since, 'x'), /需要人的确认/);
+});
+
+test('wake queue: P0 flushes at once, P1 coalesces in the 2 s window, one wake in flight, unknown_acceptance is never re-sent', async (t) => {
+  assert.equal(WORKSTREAM_WAKE_WINDOW_MS, 2_000);
+  let suspended = false;
+  let busy = false;
+  const marked = [];
+  const deliveries = [];
+  let inFlight = 0;
+  let maxInFlight = 0;
+  let next = () => Promise.resolve({ status: 'accepted' });
+  const queue = new WorkstreamWakeQueue({
+    store: {
+      isWakeSuspended: () => suspended,
+      markAgentOutcomeUnknown: (_ws, id, reason) => { suspended = true; marked.push({ id, reason }); },
+      getWorkstream: () => ({ title: 'T', orchestratorAgentId: 'orch' }),
+    },
+    isBusy: () => busy,
+    deliverWake: async (_ws, prompt, events) => {
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      deliveries.push({ prompt, events, at: Date.now() });
+      try {
+        return await next();
+      } finally {
+        inFlight -= 1;
+      }
+    },
+  });
+  t.after(() => queue.close());
+
+  // P0: immediate.
+  const t0 = Date.now();
+  queue.enqueue('ws', { priority: 'P0', kind: 'ask-user-answer', text: 'answer' });
+  await waitFor(() => deliveries.length === 1, { timeoutMs: 500, label: 'P0' });
+  assert.ok(deliveries[0].at - t0 < 200);
+
+  // P1: three events (two sub-agent messages and a Swarm post) become one wake after ~2 s.
+  const t1 = Date.now();
+  const consumed = [];
+  queue.enqueue('ws', { priority: 'P1', kind: 'agent-message', text: '@a: done' });
+  queue.enqueue('ws', { priority: 'P1', kind: 'agent-message', text: '@b: blocked' });
+  queue.enqueue('ws', { priority: 'P1', kind: 'swarm-post', text: '[Swarm] #3 @backend: @coordinator [done]', dedupeKey: 'swarm:s:3', consume: () => consumed.push(3) });
+  assert.equal(queue.enqueue('ws', { priority: 'P1', kind: 'swarm-post', text: 'dup', dedupeKey: 'swarm:s:3' }), false, 'deduped');
+  await delay(1_000);
+  assert.equal(deliveries.length, 1, 'still aggregating');
+  await waitFor(() => deliveries.length === 2, { timeoutMs: 3_000, label: 'P1 batch' });
+  assert.ok(deliveries[1].at - t1 >= 1_900, 'P1 waits for the window');
+  assert.equal(deliveries[1].events.length, 3);
+  assert.match(deliveries[1].prompt, /@a: done[\s\S]*@b: blocked[\s\S]*#3 @backend/);
+  assert.deepEqual(consumed, [3]);
+
+  // Single flight: a P0 arriving mid-delivery waits; a busy Orchestrator holds everything until idle.
+  let finish;
+  next = () => new Promise((resolve) => { finish = () => resolve({ status: 'accepted' }); });
+  queue.enqueue('ws', { priority: 'P0', kind: 'doc-comment', text: 'comment 1' });
+  await waitFor(() => deliveries.length === 3, { label: 'in flight' });
+  queue.enqueue('ws', { priority: 'P0', kind: 'doc-comment', text: 'comment 2' });
+  await delay(50);
+  assert.equal(deliveries.length, 3, 'no second wake while one is in flight');
+  busy = true;
+  next = () => Promise.resolve({ status: 'accepted' });
+  finish();
+  await delay(50);
+  assert.equal(deliveries.length, 3, 'busy Orchestrator: still queued');
+  assert.equal(queue.pending('ws').length, 1);
+  busy = false;
+  queue.notifySessionIdle('ws');
+  await waitFor(() => deliveries.length === 4, { label: 'idle flush' });
+  assert.match(deliveries[3].prompt, /comment 2/);
+  assert.equal(maxInFlight, 1);
+
+  // not_accepted keeps the batch (cursor not committed) for the next idle signal.
+  const kept = [];
+  next = () => Promise.resolve({ status: 'not_accepted', reason: 'session closed' });
+  queue.enqueue('ws', { priority: 'P0', kind: 'notice', text: 'retry me', consume: () => kept.push('x') });
+  await waitFor(() => deliveries.length === 5, { label: 'not accepted' });
+  assert.equal(queue.pending('ws').length, 1);
+  assert.deepEqual(kept, []);
+
+  // unknown_acceptance: consumed, Orchestrator flagged, never re-sent, later wakes suspended.
+  next = () => Promise.resolve({ status: 'unknown_acceptance', reason: 'timeout after send' });
+  queue.notifySessionIdle('ws');
+  await waitFor(() => deliveries.length === 6, { label: 'unknown' });
+  assert.deepEqual(kept, ['x'], 'the cursor is committed so it is never re-sent (I4)');
+  assert.equal(queue.pending('ws').length, 0);
+  assert.equal(marked.length, 1);
+  assert.equal(marked[0].id, 'orch');
+  next = () => Promise.resolve({ status: 'accepted' });
+  queue.enqueue('ws', { priority: 'P0', kind: 'notice', text: 'after crash' });
+  await delay(50);
+  assert.equal(deliveries.length, 6, 'suspended while the Orchestrator outcome is unknown');
+  assert.equal((await queue.flush('ws')).status, 'suspended');
+  suspended = false;
+  queue.notifySessionIdle('ws');
+  await waitFor(() => deliveries.length === 7, { label: 'resumed' });
+  assert.doesNotMatch(deliveries[6].prompt, /retry me/);
+  assert.match(deliveries[6].prompt, /after crash/);
+
+  // A throw counts as unknown acceptance.
+  next = () => Promise.reject(new Error('socket hang up'));
+  queue.enqueue('ws', { priority: 'P0', kind: 'notice', text: 'boom' });
+  await waitFor(() => marked.length === 2, { label: 'throw → unknown' });
+  queue.close();
+  queue.enqueue('ws', { priority: 'P1', kind: 'notice', text: 'after close' });
+});
+
+test('service wake integration: an unknown_acceptance wake flags the Orchestrator, suspends wakes, and a person message resumes them', async (t) => {
+  const root = tmpDir(t);
+  const rt = await makeRuntime(t, { root, repo: makeRepo(root) });
+  const { service, store, ws, wakes, wakeResult } = rt;
+  await store.flushDurable();
+  rt.wakeResult.value = { status: 'unknown_acceptance', reason: 'provider timeout' };
+  service.answerAskUser(ws.id, service.askUser.enqueue(ws.id, { askedByAgentId: ws.orchestratorAgentId, questions: [question()] }).item.id, { 0: { selectedLabels: ['B'] } });
+  await waitFor(() => store.getAgent(ws.id, ws.orchestratorAgentId).lastOutcomeUnknown, { label: 'orchestrator unknown' });
+  assert.equal(store.isWakeSuspended(ws.id), true);
+  assert.equal(wakes.length, 1);
+  wakeResult.value = { status: 'accepted' };
+  await service.dispatchDocComment(ws.id, { docPath: 'missing.md', body: 'x' }).catch(() => null);
+  await service.space.writeDoc({ workstreamId: ws.id, path: 'plan.md', content: Buffer.from('# plan'), mime: 'text/markdown', actor: 'user' });
+  await service.dispatchDocComment(ws.id, { docPath: 'plan.md', body: '请补充风险' });
+  await delay(100);
+  assert.equal(wakes.length, 1, 'suspended: the comment waits');
+  service.notePersonMessage(ws.id);
+  assert.equal(store.getAgent(ws.id, ws.orchestratorAgentId).lastOutcomeUnknown, false);
+  service.notifySessionIdle(ws.id);
+  await waitFor(() => wakes.length === 2, { label: 'resumed wake' });
+  assert.match(wakes[1], /\[P0\]\[doc-comment\].*请补充风险/);
+  assert.doesNotMatch(wakes[1], /人答复了问题/, 'the unknown batch is never re-sent');
+});
+
+test('I4 crash recovery: lastOutcomeUnknown blocks SendMessage (incl. archive revival) with a diff summary until a fresh ackToken matches; the Orchestrator needs a person', async (t) => {
+  const root = tmpDir(t);
+  const repo = makeRepo(root, { 'app.js': 'module.exports = 1;\n' });
+  // Run 1: the fixer is mid-turn (it edited its worktree) when the app "crashes".
+  const first = await makeRuntime(t, {
+    root, repo,
+    behaviors: {
+      fixer: async ({ cwd, driver }) => {
+        writeFileSync(join(cwd, 'app.js'), 'module.exports = 2;\n');
+        driver.hung = true;
+        await new Promise(() => {});
+      },
+    },
+  });
+  const wsId = first.ws.id;
+  const orchCreds1 = first.service.orchestratorCredentials(wsId);
+  const orch1 = startMcp(orchCreds1);
+  await orch1.tools();
+  await orch1.call('CreateTask', { title: 'Fix app' });
+  const spawned = await orch1.call('SpawnAgent', { handle: 'fixer', cli: 'codex', taskId: 'TASK-1', brief: 'fix app.js' });
+  const worktree = spawned.worktreePath;
+  await waitFor(() => existsSync(join(worktree, 'app.js')) && readFileSync(join(worktree, 'app.js'), 'utf8').includes('2'), { label: 'fixer edited' });
+  await waitFor(() => agentByHandle(first.store, wsId, 'fixer').status === 'running', { label: 'fixer running' });
+  first.store.updateAgent(wsId, first.ws.orchestratorAgentId, { status: 'running' });
+  orch1.close();
+  await first.close();
+
+  // Run 2: reload from disk.
+  const behaviors = {
+    fixer: async ({ call, prompt }) => {
+      assert.match(prompt, /continue/);
+      await call('SendMessage', { sessionId: 'orchestrator', message: 'resumed after the crash check' });
+      return 'resumed';
+    },
+  };
+  const second = await makeRuntime(t, { root, workstreamId: wsId, behaviors });
+  const { service, store, wakes } = second;
+  const fixer = () => agentByHandle(store, wsId, 'fixer');
+  assert.equal(fixer().lastOutcomeUnknown, true);
+  assert.equal(fixer().status, 'idle');
+  assert.equal(store.getAgent(wsId, second.ws.orchestratorAgentId).lastOutcomeUnknown, true);
+  assert.equal(store.isWakeSuspended(wsId), true);
+  // Archiving keeps the flag; reviving through SendMessage is still refused.
+  store.archiveAgent(wsId, fixer().id, { keepWorkspace: true });
+  const orch = startMcp(service.orchestratorCredentials(wsId));
+  t.after(() => orch.close());
+  await orch.tools();
+  await assert.rejects(orch.call('SendMessage', { sessionId: 'fixer', message: 'continue' }), (error) => {
+    assert.equal(error.code, 'outcome_unknown_requires_ack');
+    assert.match(error.data.worktree.statusPorcelain, /app\.js/);
+    assert.match(error.data.worktree.diffStat, /app\.js/);
+    assert.ok(Array.isArray(error.data.timeline));
+    assert.equal(error.data.archived, 'computer-kept');
+    return true;
+  });
+  assert.equal(second.drivers.length, 0, 'nothing was sent');
+
+  // The Orchestrator may not self-certify.
+  await rejects(orch.call('InspectAgentOutcome', { sessionId: 'orchestrator' }), 'person_ack_required');
+
+  // Inspect → unobserved change → the token fails and is burned.
+  const inspected = await orch.call('InspectAgentOutcome', { sessionId: 'fixer' });
+  assert.ok(inspected.ackToken);
+  assert.match(inspected.diffStat, /app\.js/);
+  assert.ok(inspected.snapshot.worktreeHead && inspected.snapshot.dirtyHash);
+  writeFileSync(join(worktree, 'app.js'), 'module.exports = 3;\n');
+  await assert.rejects(orch.call('SendMessage', { sessionId: 'fixer', message: 'continue', acknowledgeUnknownOutcome: inspected.ackToken }), (error) => {
+    assert.equal(error.code, 'outcome_unknown_requires_ack');
+    assert.equal(error.data.reason, 'outcome_changed');
+    return true;
+  });
+  assert.equal(fixer().outcomeInspection, null, 'a failed check burns the token');
+  await assert.rejects(orch.call('SendMessage', { sessionId: 'fixer', message: 'continue', acknowledgeUnknownOutcome: inspected.ackToken }), (error) => {
+    assert.equal(error.data.reason, 'not_inspected');
+    return true;
+  });
+  // An empty message is refused before the token is spent.
+  const again = await orch.call('InspectAgentOutcome', { sessionId: 'fixer' });
+  assert.notEqual(again.ackToken, inspected.ackToken);
+  await rejects(orch.call('SendMessage', { sessionId: 'fixer', message: '  ', acknowledgeUnknownOutcome: again.ackToken }), 'invalid_argument');
+  assert.ok(fixer().outcomeInspection, 'the token survives an argument error');
+  const sent = await orch.call('SendMessage', { sessionId: 'fixer', message: 'continue from app.js = 3', acknowledgeUnknownOutcome: again.ackToken });
+  assert.equal(sent.acknowledged, true);
+  assert.equal(sent.revived, true);
+  assert.equal(fixer().lastOutcomeUnknown, false);
+  assert.ok(store.listBoardEvents(wsId).some((e) => e.kind === 'agent-outcome' && /outcome_acknowledged/.test(e.summary)));
+
+  // The Orchestrator's own unknown outcome keeps system wakes suspended until the person acts in the UI.
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.equal(wakes.length, 0, 'the fixer report waits while the Orchestrator is unknown');
+  service.acknowledgeUnknownOutcomeByPerson(wsId, second.ws.orchestratorAgentId);
+  assert.equal(store.isWakeSuspended(wsId), false);
+  await waitFor(() => wakes.some((w) => w.includes('resumed after the crash check')), { timeoutMs: 10_000, label: 'wake after person ack' });
+  assert.equal(git(worktree, 'status', '--porcelain').includes('app.js'), true);
+});
+
+// ---------------------------------------------------------------------------------------------
+// Review fixes (a0808e1): each test pins one finding.
+
+function userCaller(service, wsId) {
+  return service.authenticate(service.userCredentials(wsId).token);
+}
+
+test('review: archiving in a read-only (newer-version) snapshot is refused before any process stops or worktree is deleted', async (t) => {
+  const root = tmpDir(t);
+  const repo = makeRepo(root);
+  const first = await makeRuntime(t, { root, repo, behaviors: { dev: async () => 'done' } });
+  const spawned = await first.service.spawnAgent(userCaller(first.service, first.ws.id), { handle: 'dev', cli: 'codex', brief: 'work' });
+  await waitFor(() => agentByHandle(first.store, first.ws.id, 'dev').turnCount === 1, { label: 'dev turn' });
+  await first.close();
+  const file = join(root, 'workstreams', first.ws.id, 'workstream.json');
+  const parsed = JSON.parse(readFileSync(file, 'utf8'));
+  parsed.version = 99;
+  writeFileSync(file, JSON.stringify(parsed));
+
+  const second = await makeRuntime(t, { root, workstreamId: first.ws.id });
+  assert.equal(second.store.isWorkstreamReadOnly(first.ws.id), true);
+  await assert.rejects(second.service.archiveAgent(userCaller(second.service, first.ws.id), { sessionId: 'dev', keepWorkspace: false }), (error) => error.code === 'state_read_only');
+  assert.ok(existsSync(spawned.worktreePath), 'the worktree is untouched');
+  await assert.rejects(second.service.sendMessage(userCaller(second.service, first.ws.id), { sessionId: 'dev', message: 'x' }), (error) => error.code === 'state_read_only');
+});
+
+test('review: non-ASCII and spaced untracked files change dirtyHash, so a stale ackToken fails', async (t) => {
+  const root = tmpDir(t);
+  const repo = makeRepo(root);
+  const { service } = await makeRuntime(t, { root, repo });
+  const agent = { id: 'wsa_probe', worktreePath: repo, cwd: repo, lastTurnText: null, lastError: null };
+  writeFileSync(join(repo, '中文 文档.md'), 'v1');
+  const before = await service.runner.measureOutcome(agent);
+  assert.match(before.summary.statusPorcelain, /中文 文档\.md/, 'paths are reported unquoted');
+  writeFileSync(join(repo, '中文 文档.md'), 'v2');
+  const after = await service.runner.measureOutcome(agent);
+  assert.notEqual(after.snapshot.dirtyHash, before.snapshot.dirtyHash);
+});
+
+test('review: a read-only agent needs a CLI that enforces read-only itself', async (t) => {
+  const root = tmpDir(t);
+  const { service, ws } = await makeRuntime(t, { root, repo: makeRepo(root), availableClis: ['codex', 'claude', 'grok', 'antigravity'] });
+  const caller = userCaller(service, ws.id);
+  for (const cli of ['grok', 'antigravity']) {
+    await assert.rejects(service.spawnAgent(caller, { handle: `ro-${cli}`, cli, readOnly: true, brief: 'look' }), (error) => {
+      assert.equal(error.code, 'invalid_argument');
+      assert.match(error.message, /不能强制只读/);
+      return true;
+    });
+    await assert.rejects(service.spawnAgent(caller, { handle: `listen-${cli}`, cli, role: 'listener', brief: 'watch' }), /不能强制只读/);
+  }
+  assert.equal((await service.spawnAgent(caller, { handle: 'ro-claude', cli: 'claude', readOnly: true, brief: 'look' })).policy, 'read-only');
+});
+
+test('review: a grant must name the agent the request belongs to', async (t) => {
+  const root = tmpDir(t);
+  const results = {};
+  const holder = (name) => async ({ request, cwd }) => {
+    results[name] = await request({ command: `npm install ${name}`, cwd });
+    return 'ok';
+  };
+  const rt = await makeRuntime(t, { root, repo: makeRepo(root), behaviors: { alpha: holder('alpha'), beta: holder('beta') } });
+  const { service, ws } = rt;
+  const orch = startMcp(service.orchestratorCredentials(ws.id));
+  t.after(() => orch.close());
+  await orch.tools();
+  await orch.call('SpawnAgent', { handle: 'alpha', cli: 'codex', brief: 'a' });
+  await orch.call('SpawnAgent', { handle: 'beta', cli: 'codex', brief: 'b' });
+  const requests = await waitFor(() => (service.listPermissionRequests(ws.id).length === 2 ? service.listPermissionRequests(ws.id) : null), { label: 'two held requests' });
+  const betaRequest = requests.find((r) => r.handle === 'beta');
+  const alphaRequest = requests.find((r) => r.handle === 'alpha');
+  await delay(10);
+  rt.personTurn('可以');
+  await rejects(orch.call('swarm', { action: 'grant', name: 'alpha', request: betaRequest.id }), 'not_found');
+  assert.throws(() => service.grantAgentPermission(ws.id, alphaRequest.agentId, betaRequest.id, { via: 'ui' }), (error) => error.code === 'not_found');
+  assert.equal(service.denyAgentPermission(ws.id, alphaRequest.agentId, betaRequest.id), false);
+  assert.equal(service.listPermissionRequests(ws.id).length, 2, 'nothing was released');
+  await orch.call('swarm', { action: 'grant', name: 'beta', request: betaRequest.id });
+  await waitFor(() => results.beta, { label: 'beta released' });
+  assert.equal(results.beta.decision, 'accept');
+  assert.equal(results.alpha, undefined);
+  assert.equal(service.denyAgentPermission(ws.id, alphaRequest.agentId, alphaRequest.id), true);
+  await waitFor(() => results.alpha, { label: 'alpha declined' });
+  assert.equal(results.alpha.decision, 'decline');
+});
+
+class ThrowingDriver extends FakeTaskDriver {
+  async startTurn(input) {
+    this.sent = [...(this.sent ?? []), input.prompt];
+    if (this.sent.length === 1) {
+      const error = new Error(this.spec.handle === 'retry' ? 'never sent' : 'socket closed after write');
+      if (this.spec.handle === 'retry') error.status = 'not_accepted';
+      throw error;
+    }
+    return super.startTurn(input);
+  }
+}
+
+test('review: a startTurn throw is unknown_acceptance (never re-sent); only an explicit not_accepted is retried with its preamble', async (t) => {
+  const root = tmpDir(t);
+  const drivers = [];
+  const rt = await makeRuntime(t, {
+    root, repo: makeRepo(root),
+    extra: { launchDriver: (spec) => new ThrowingDriver(spec, async () => 'ok', drivers) },
+  });
+  const { service, store, ws } = rt;
+  const caller = userCaller(service, ws.id);
+  await service.spawnAgent(caller, { handle: 'lost', cli: 'codex', readOnly: true, brief: 'first brief' });
+  await waitFor(() => agentByHandle(store, ws.id, 'lost')?.lastOutcomeUnknown, { label: 'unknown outcome' });
+  const lost = agentByHandle(store, ws.id, 'lost');
+  assert.equal(lost.status, 'idle');
+  assert.equal(service.runner.queuedMessages(lost.id), 0, 'the message is consumed, never re-queued');
+  await delay(100);
+  assert.equal(drivers.find((d) => d.spec.handle === 'lost').sent.length, 1, 'never re-sent');
+
+  await service.spawnAgent(caller, { handle: 'retry', cli: 'codex', readOnly: true, brief: 'second brief' });
+  const retry = () => agentByHandle(store, ws.id, 'retry');
+  await waitFor(() => retry()?.lastError === 'never sent', { label: 'not accepted' });
+  assert.equal(retry().lastOutcomeUnknown, false);
+  assert.equal(service.runner.queuedMessages(retry().id), 1, 'kept for a retry');
+  await service.sendMessage(caller, { sessionId: 'retry', message: 'nudge' });
+  await waitFor(() => retry().turnCount === 1, { label: 'retried turn' });
+  const prompts = drivers.find((d) => d.spec.handle === 'retry').sent;
+  assert.equal(prompts.length, 2);
+  assert.match(prompts[1], /You are @retry/, 'the preamble survives a not_accepted first attempt');
+  assert.match(prompts[1], /second brief[\s\S]*nudge/);
+});
+
+test('review: dormancy follows each Workstream\'s own idleDormancyMs (0 disables it)', async (t) => {
+  const root = tmpDir(t);
+  const repo = makeRepo(root);
+  const rt = await makeRuntime(t, { root, repo, autonomy: { idleDormancyMs: 1 } });
+  const { service, store } = rt;
+  const keep = store.createWorkstream({ title: 'Keep', repos: [{ rootPath: repo, label: 'app' }], autonomy: { idleDormancyMs: 0 } });
+  await service.spawnAgent(userCaller(service, rt.ws.id), { handle: 'napper', cli: 'codex', readOnly: true, brief: 'x' });
+  await service.spawnAgent(userCaller(service, keep.id), { handle: 'stayer', cli: 'codex', readOnly: true, brief: 'x' });
+  const napper = () => agentByHandle(store, rt.ws.id, 'napper');
+  const stayer = () => agentByHandle(store, keep.id, 'stayer');
+  await waitFor(() => napper()?.turnCount === 1 && stayer()?.turnCount === 1, { label: 'both idle' });
+  await delay(20);
+  const stopped = await service.runner.stopIdleAgents();
+  assert.deepEqual(stopped, [napper().id]);
+  assert.equal(service.runner.hasRuntime(stayer().id), true, 'dormancy is off in the other Workstream');
+  assert.ok(napper().providerSessionId, 'the conversation is kept for resume');
+});
+
+test('review: SendMessage reports acknowledged only when a check actually cleared the flag', async (t) => {
+  const root = tmpDir(t);
+  const { service, store, ws } = await makeRuntime(t, { root, repo: makeRepo(root) });
+  const caller = userCaller(service, ws.id);
+  await service.spawnAgent(caller, { handle: 'plain', cli: 'codex', readOnly: true, brief: 'x' });
+  await waitFor(() => agentByHandle(store, ws.id, 'plain')?.turnCount === 1, { label: 'idle' });
+  const sent = await service.sendMessage(caller, { sessionId: 'plain', message: 'hi', acknowledgeUnknownOutcome: 'bogus-token' });
+  assert.equal(sent.acknowledged, false);
+});
+
+test('review: a rejected spawn leaves no worktree or branch behind', async (t) => {
+  const root = tmpDir(t);
+  const repo = makeRepo(root);
+  let rt;
+  // While the worktree is being prepared another agent takes the same handle, so the insert is refused.
+  const createWorktree = async (input) => {
+    const placed = await prepareWorkerWorktreePlacement({ baseCwd: input.repoRootPath, taskId: input.handle, name: input.handle, worktree: true });
+    rt.store.insertAgent(rt.ws.id, { role: 'task-agent', title: 'racer', handle: input.handle, cliId: 'codex', cwd: repo, readOnly: true });
+    return { cwd: placed.cwd, worktreePath: placed.worktreePath, branch: placed.branch, baseCommit: placed.baseCommit, ownsBranch: placed.ownsBranch };
+  };
+  rt = await makeRuntime(t, { root, repo, extra: { createWorktree } });
+  await assert.rejects(rt.service.spawnAgent(userCaller(rt.service, rt.ws.id), { handle: 'twin', cli: 'codex', brief: 'a' }), (error) => error.code === 'duplicate');
+  const worktrees = git(repo, 'worktree', 'list', '--porcelain').split(/\r?\n/).filter((l) => l.startsWith('worktree '));
+  assert.equal(worktrees.length, 1, 'only the main checkout is left');
+  assert.equal(git(repo, 'branch', '--list', 'aha/worker/*'), '', 'the agent branch is deleted');
+});
+
+test('review: a wake batch hands over only what its prompt shows; the rest is delivered next', async (t) => {
+  const deliveries = [];
+  const queue = new WorkstreamWakeQueue({
+    store: { isWakeSuspended: () => false, markAgentOutcomeUnknown: () => {}, getWorkstream: () => ({ title: 'T', orchestratorAgentId: 'o' }) },
+    isBusy: () => false,
+    deliverWake: async (_ws, prompt, events) => { deliveries.push({ prompt, events }); return { status: 'accepted' }; },
+    windowMs: 20,
+  });
+  t.after(() => queue.close());
+  const consumed = [];
+  for (let i = 0; i < 45; i += 1) queue.enqueue('ws', { priority: 'P1', kind: 'agent-message', text: `msg ${i}`, consume: () => consumed.push(i) });
+  await waitFor(() => deliveries.length === 2, { label: 'two batches' });
+  assert.equal(deliveries[0].events.length, MAX_WAKE_BATCH);
+  assert.match(deliveries[0].prompt, /另有 5 条更新在排队/);
+  assert.equal(deliveries[1].events.length, 5);
+  assert.match(deliveries[1].prompt, /msg 44/);
+  assert.deepEqual(consumed, [...Array(45).keys()]);
+});
