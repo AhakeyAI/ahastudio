@@ -334,3 +334,81 @@ test('review: chat confirmations without a pending request are refused before re
   await assert.rejects(orch.call('swarm', { action: 'grant', name: 'nobody', request: 'g1' }), (error) => error.code === 'not_found');
   await assert.rejects(orch.call('publish_to_main', { confirmHead: 'abc' }), /还没有等待人确认/);
 });
+
+// ---------------------------------------------------------------------------------------------
+// W2a I10: a read-only (newer-version) Workstream keeps Swarm reads but refuses every Swarm change.
+
+test('W2a I10: on a read-only Workstream the hot-bound Swarm primitives refuse every change at the host entry', async (t) => {
+  const rt = await makeBridged(t);
+  const { orch, service, store, ws, swarm } = rt;
+  const started = await orch.call('StartTaskSwarm', { objective: 'Fix calc', mode: 'swarm' });
+  const postsBefore = swarm.store.listPosts(started.swarmId).length;
+  const realReadOnly = store.isWorkstreamReadOnly.bind(store);
+  store.isWorkstreamReadOnly = (id) => id === ws.id || realReadOnly(id);
+  t.after(() => { store.isWorkstreamReadOnly = realReadOnly; });
+  const refused = async (tool, args) => {
+    await assert.rejects(orch.call(tool, args), (error) => {
+      assert.ok(error instanceof McpToolError);
+      assert.equal(error.code, 'state_read_only', `${tool} ${JSON.stringify(args)}`);
+      return true;
+    });
+  };
+  for (const action of ['add', 'kill', 'sync', 'land', 'plan', 'approve_plan', 'grant']) await refused('swarm', { action, name: 'backend', cli: 'codex', brief: 'x', request: 'r1' });
+  await refused('post_message', { text: '@backend hi' });
+  await refused('publish_to_main', { summary: 'ship', confirmHead: 'abcdef1' });
+  await refused('verify', { scope: 'integration' });
+  // The same gate holds for callers that reach the bridge without HTTP (desktop IPC adapters).
+  const user = service.authenticate(service.userCredentials(ws.id).token);
+  await assert.rejects(service.bridge.dispatch({ ...user, swarmId: started.swarmId }, 'post_message', { text: 'x' }), (error) => error.code === 'state_read_only');
+  const status = await orch.call('swarm', { action: 'status' });
+  assert.ok(status);
+  assert.ok(await orch.call('read_board', { channel: '*' }));
+  assert.equal(swarm.store.listPosts(started.swarmId).length, postsBefore, 'no post or member change reached the Swarm');
+  assert.equal(swarm.store.listMembers(started.swarmId).length, 0);
+});
+
+test('W2a: after a restart the Orchestrator rebinds a nested Swarm only when exactly one active Swarm is coordinated by its conversation', async (t) => {
+  const rt = await makeBridged(t);
+  const { orch, service, ws, swarm } = rt;
+  const first = await orch.call('StartTaskSwarm', { objective: 'First team', mode: 'swarm' });
+  const second = await orch.call('StartTaskSwarm', { objective: 'Second team', mode: 'swarm' });
+  const sessionId = service.orchestratorSessionId(ws.id);
+  const ambiguous = service.restoreOrchestratorSession(ws.id, sessionId);
+  assert.equal(ambiguous.swarmId, null, 'two candidates: nothing is silently routed to the last one');
+  assert.deepEqual(ambiguous.candidates.sort(), [first.swarmId, second.swarmId].sort());
+
+  swarm.bindCoordinatorSession(first.swarmId, 'agent-session-restored');
+  const single = service.restoreOrchestratorSession(ws.id, 'agent-session-restored');
+  assert.deepEqual(single, { swarmId: first.swarmId, candidates: [first.swarmId] });
+  const caller = service.authenticate(service.orchestratorCredentials(ws.id).token);
+  assert.equal(caller.sessionId, 'agent-session-restored', 'the credential speaks for the real conversation id');
+  assert.equal(caller.swarmId, first.swarmId);
+});
+
+
+test('W2a.1 P1-6: lowering the Orchestrator conversation tier reaches nested Swarms that already exist', async (t) => {
+  const rt = await makeBridged(t);
+  const { orch, service, ws, swarm } = rt;
+  const started = await orch.call('StartTaskSwarm', { objective: 'Ceiling', mode: 'swarm' });
+  swarm.setMemberCeiling(started.swarmId, { policy: 'full-auto', network: true });
+  const { WorkstreamSessionSync } = await import('../dist-electron/workstream/workstream-session-sync.js');
+  const sync = new WorkstreamSessionSync(service, () => null);
+  sync.onSessionsChanged([{ id: 'agent-session-orch', status: 'idle', policy: 'read-only', network: false, workstreamId: ws.id, sessionRole: 'orchestrator' }]);
+  assert.deepEqual(swarm.store.getSession(started.swarmId).memberCeiling, { policy: 'read-only', network: false });
+  assert.deepEqual(service.store.getWorkstream(ws.id).autonomy.memberCeiling, { policy: 'read-only', network: false });
+});
+
+test('W2a.1 P1-5: board reads on a read-only Workstream never move the persisted coordinator cursor', async (t) => {
+  const rt = await makeBridged(t);
+  const { orch, store, ws, swarm } = rt;
+  const started = await orch.call('StartTaskSwarm', { objective: 'Cursor', mode: 'swarm' });
+  swarm.postMessage({ swarmId: started.swarmId, role: 'user', name: 'user', memberId: null }, { text: '@coordinator please look' });
+  const seenBefore = swarm.store.getSession(started.swarmId).coordinatorSeenSeq ?? 0;
+  const realReadOnly = store.isWorkstreamReadOnly.bind(store);
+  store.isWorkstreamReadOnly = (id) => id === ws.id || realReadOnly(id);
+  t.after(() => { store.isWorkstreamReadOnly = realReadOnly; });
+  const read = await orch.call('read_board', { channel: '*' });
+  assert.ok(read.posts.length > 0);
+  await orch.call('board_wait', { since: 0, mentions_only: false, timeoutMs: 50 });
+  assert.equal(swarm.store.getSession(started.swarmId).coordinatorSeenSeq ?? 0, seenBefore, 'the cursor did not move');
+});

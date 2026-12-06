@@ -280,6 +280,46 @@ const api = {
       return () => ipcRenderer.removeListener('swarm:member-timeline-patch', listener);
     },
   },
+  workstream: {
+    snapshot: (opts) => ipcRenderer.invoke('workstream:snapshot', opts || {}),
+    setActive: (opts) => ipcRenderer.invoke('workstream:set-active', opts),
+    boardSince: (opts) => ipcRenderer.invoke('workstream:board-since', opts),
+    agentTimeline: (opts) => ipcRenderer.invoke('workstream:agent-timeline', opts),
+    createWorkstream: (opts) => ipcRenderer.invoke('workstream:create', opts),
+    bindRepo: (opts) => ipcRenderer.invoke('workstream:bind-repo', opts),
+    unbindRepo: (opts) => ipcRenderer.invoke('workstream:unbind-repo', opts),
+    importLegacy: (opts) => ipcRenderer.invoke('workstream:import-legacy', opts),
+    ensureOrchestrator: (opts) => ipcRenderer.invoke('workstream:ensure-orchestrator', opts),
+    sendToAgent: (opts) => ipcRenderer.invoke('workstream:send-to-agent', opts),
+    interruptAgent: (opts) => ipcRenderer.invoke('workstream:interrupt-agent', opts),
+    renameAgent: (opts) => ipcRenderer.invoke('workstream:rename-agent', opts),
+    answerAskUser: (opts) => ipcRenderer.invoke('workstream:answer-ask-user', opts),
+    respondAgentPermission: (opts) => ipcRenderer.invoke('workstream:respond-permission', opts),
+    acknowledgeUnknownOutcome: (opts) => ipcRenderer.invoke('workstream:acknowledge-unknown-outcome', opts),
+    updateTaskStatus: (opts) => ipcRenderer.invoke('workstream:update-task-status', opts),
+    deleteTask: (opts) => ipcRenderer.invoke('workstream:delete-task', opts),
+    archiveAgent: (opts) => ipcRenderer.invoke('workstream:archive-agent', opts),
+    readDoc: (opts) => ipcRenderer.invoke('workstream:read-doc', opts),
+    writeDoc: (opts) => ipcRenderer.invoke('workstream:write-doc', opts),
+    addDocComment: (opts) => ipcRenderer.invoke('workstream:add-doc-comment', opts),
+    resolveDocComment: (opts) => ipcRenderer.invoke('workstream:resolve-doc-comment', opts),
+    startSwarm: (opts) => ipcRenderer.invoke('workstream:start-swarm', opts),
+    postBoardMessage: (opts) => ipcRenderer.invoke('workstream:post-board', opts),
+    confirmLandingPublish: (opts) => ipcRenderer.invoke('workstream:confirm-landing', opts),
+    triggerVerification: (opts) => ipcRenderer.invoke('workstream:trigger-verification', opts),
+    upsertAutomation: (opts) => ipcRenderer.invoke('workstream:upsert-automation', opts),
+    runAutomationNow: (opts) => ipcRenderer.invoke('workstream:run-automation', opts),
+    onEvent: (cb) => {
+      const listener = (_, event) => cb(event);
+      ipcRenderer.on('workstream:changed', listener);
+      return () => ipcRenderer.removeListener('workstream:changed', listener);
+    },
+    onAgentTimelinePatch: (cb) => {
+      const listener = (_, patch) => cb(patch);
+      ipcRenderer.on('workstream:agent-timeline-patch', listener);
+      return () => ipcRenderer.removeListener('workstream:agent-timeline-patch', listener);
+    },
+  },
   agentSessions: {
     runtime: (opts) => ipcRenderer.invoke('agent-sessions:runtime', opts),
     revealRuntimeConfig: () => ipcRenderer.invoke('agent-sessions:runtime-config', {}),

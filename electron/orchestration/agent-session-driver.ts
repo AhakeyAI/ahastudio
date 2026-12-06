@@ -120,6 +120,13 @@ export interface AgentSessionDriver {
   readonly alive: boolean;
   readonly busy: boolean;
   readonly closing: boolean;
+  /**
+   * True only once the OS process is confirmed gone (its `exit` / `close` event). A lost transport or a
+   * `close()` whose wait timed out never sets it: the process may still be writing (single-writer I1/I4).
+   */
+  readonly processExited?: boolean;
+  /** Resolves when `processExited` becomes true. */
+  readonly exitConfirmed?: Promise<void>;
   /** The provider's own conversation id, once `open` resolved. */
   readonly sessionId: string | null;
   /** The agent process (Windows: its job launcher), for single-writer claims. */

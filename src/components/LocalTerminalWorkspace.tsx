@@ -72,6 +72,23 @@ import type { WorktreeHostActions } from './GitWorktreesPanel';
 import type { AgentPromptTarget } from './PanelPreview';
 import { clampRightPanelWidth, WorkspaceRightPanel, type RightPanelTab } from './WorkspaceRightPanel';
 import { OPEN_SWARM_EVENT } from '../lib/swarm-client';
+import {
+  OPEN_WORKSTREAM_AGENT_EVENT,
+  OPEN_WORKSTREAM_DOC_EVENT,
+  OPEN_WORKSTREAM_TASK_EVENT,
+  workstreamClient,
+} from '../lib/workstream-client';
+import { getWorkstreamTransport } from '../lib/workstream-transport';
+import {
+  LEGACY_DIRECTORIES_KEY,
+  LEGACY_IMPORT_MARKER_KEY,
+  legacyImportBatches,
+  planLegacyImport,
+  readLegacyDirectories,
+  workstreamFolders,
+} from '../lib/workstream-ui-model';
+import { WorkstreamSidebarSwitcher } from './workstream/WorkstreamSidebarSwitcher';
+import { WorkstreamPeekDrawer, type WorkstreamPeekRequest } from './workstream/WorkstreamPeekDrawer';
 import './local-terminal-workspace.css';
 
 function readDirectories(): string[] {
@@ -142,6 +159,7 @@ export function LocalTerminalWorkspace({
   const [toast, setToast] = useState<string | null>(null);
   const [pendingClosePane, setPendingClosePane] = useState<{ windowId: string; leafId: string } | null>(null);
   const [rightPanel, setRightPanel] = useState(() => localStorage.getItem('aha.rightPanel.open') === '1');
+  const [peek, setPeek] = useState<WorkstreamPeekRequest | null>(null);
   const [swarmRequest, setSwarmRequest] = useState<{ swarmId?: string; memberId?: string; nonce: number }>();
   const [rightTab, setRightTab] = useState<RightPanelTab>(readRightPanelTab);
   const [rightWidth, setRightWidth] = useState(() =>
@@ -155,6 +173,9 @@ export function LocalTerminalWorkspace({
   );
   const agents = useAgentStatuses();
   const agentSessions = useSyncExternalStore(agentSessionClient.subscribe, agentSessionClient.getSnapshot);
+  const workstreamState = useSyncExternalStore(workstreamClient.subscribe, workstreamClient.getSnapshot);
+  const workstreamSnapshot = workstreamState.snapshot;
+  const activeWorkstream = workstreamSnapshot?.workstreams.find((ws) => ws.id === workstreamSnapshot.activeWorkstreamId) ?? null;
   const appearance = terminalSessionStore.getAppearance();
   const windows = stage.windows.filter((win) => win.localCliId);
   const windowLineage = buildSidebarWindowLineage(
@@ -208,6 +229,9 @@ export function LocalTerminalWorkspace({
     (list, path) => (list.some((item) => isSamePath(item, path)) ? list : [...list, path]),
     [],
   );
+
+  // D1: the sidebar groups folders by the active Workstream's repos; the built-in default keeps the rest.
+  const visibleFolders = workstreamFolders(folders, activeWorkstream, workstreamSnapshot?.workstreams ?? []);
 
   const windowAgentStatus = (win: { id: string }) =>
     pickAttentionStatus(stage.getWindowLeafIds(win.id).map((leafId) => agents.get(ptyIdForLeaf(leafId))));
@@ -627,11 +651,25 @@ export function LocalTerminalWorkspace({
       changeRightTab('swarm');
       toggleRightPanel(true);
     };
+    // Task / document / agent chips: open the right panel (its Workstream tabs arrive in W2b).
+    const onOpenWorkstream = (event: Event) => {
+      const detail = (event as CustomEvent<{ taskId?: string; path?: string; heading?: string | null; agentId?: string; workstreamId?: string | null }>).detail ?? {};
+      const workstreamId = detail.workstreamId ?? null;
+      if (detail.taskId) setPeek({ kind: 'task', workstreamId, taskId: detail.taskId });
+      else if (detail.path) setPeek({ kind: 'doc', workstreamId, path: detail.path, heading: detail.heading ?? null });
+      else if (detail.agentId) setPeek({ kind: 'agent', workstreamId, agentId: detail.agentId });
+    };
     window.addEventListener(OPEN_ORCHESTRATION_BOARD_EVENT, onOpenBoard);
     window.addEventListener(OPEN_SWARM_EVENT, onOpenSwarm);
+    window.addEventListener(OPEN_WORKSTREAM_TASK_EVENT, onOpenWorkstream);
+    window.addEventListener(OPEN_WORKSTREAM_DOC_EVENT, onOpenWorkstream);
+    window.addEventListener(OPEN_WORKSTREAM_AGENT_EVENT, onOpenWorkstream);
     return () => {
       window.removeEventListener(OPEN_ORCHESTRATION_BOARD_EVENT, onOpenBoard);
       window.removeEventListener(OPEN_SWARM_EVENT, onOpenSwarm);
+      window.removeEventListener(OPEN_WORKSTREAM_TASK_EVENT, onOpenWorkstream);
+      window.removeEventListener(OPEN_WORKSTREAM_DOC_EVENT, onOpenWorkstream);
+      window.removeEventListener(OPEN_WORKSTREAM_AGENT_EVENT, onOpenWorkstream);
     };
   }, [changeRightTab, toggleRightPanel]);
 
@@ -729,6 +767,37 @@ export function LocalTerminalWorkspace({
     },
     forgetProject: forgetFolder,
     pickDirectory: pickCwd,
+  };
+
+  // One-time, read-only import of the legacy sidebar folders into the built-in 「未分类 Workstream」
+  // (D1 / I10): the stored list is never rewritten; a marker keeps it from running again.
+  const defaultWorkstream = workstreamSnapshot?.workstreams.find((ws) => ws.id === workstreamSnapshot.defaultWorkstreamId) ?? null;
+  const legacyImporting = useRef(false);
+  useEffect(() => {
+    if (!defaultWorkstream || workstreamSnapshot?.readOnly || legacyImporting.current || localStorage.getItem(LEGACY_IMPORT_MARKER_KEY)) return;
+    const pending = planLegacyImport(readLegacyDirectories(localStorage.getItem(LEGACY_DIRECTORIES_KEY)), defaultWorkstream);
+    if (!pending.length) {
+      localStorage.setItem(LEGACY_IMPORT_MARKER_KEY, new Date().toISOString());
+      return;
+    }
+    legacyImporting.current = true;
+    void (async () => {
+      let allOk = true;
+      for (const batch of legacyImportBatches(pending)) {
+        const res = await getWorkstreamTransport().importLegacy({ directories: batch });
+        if (!res.ok) allOk = false;
+      }
+      // Marked done only once every batch was accepted; a failed batch is retried next start.
+      if (allOk) localStorage.setItem(LEGACY_IMPORT_MARKER_KEY, new Date().toISOString());
+      void workstreamClient.refresh();
+    })().finally(() => { legacyImporting.current = false; });
+  }, [defaultWorkstream, workstreamSnapshot?.readOnly]);
+
+  const openOrchestratorSession = (sessionId: string, orchestratorCwd: string) => {
+    const existing = windows.find((win) => win.type === 'agent-session' && win.workerId === sessionId);
+    setCwd(orchestratorCwd);
+    if (existing) stage.setActiveWindow(existing.id);
+    else void stageWindowStore.createWindow('agent-session', { cwd: orchestratorCwd, workerId: sessionId, title: 'Orchestrator' });
   };
 
   const selectTab = (id: string) => {
@@ -934,6 +1003,12 @@ export function LocalTerminalWorkspace({
 
       {sidebar && (
         <aside className="terminal-workspace-sidebar" aria-label="项目目录">
+          <WorkstreamSidebarSwitcher
+            knownFolders={folders}
+            pickFolder={() => pickCwd(selectedCwd)}
+            onOpenOrchestrator={openOrchestratorSession}
+            onNotify={handleNotify}
+          />
           <label className="terminal-directory-search">
             <Search size={15} />
             <input
@@ -955,7 +1030,7 @@ export function LocalTerminalWorkspace({
             </button>
           </div>
           <div className="terminal-directory-list">
-            {folders.map((path) => {
+            {visibleFolders.map((path) => {
               const lineageItems = filterLineageForFolder(windowLineage, path);
               const tabs = lineageItems.map((item) => item.win);
               const matchingLineage = lineageItems.filter((item) =>
@@ -1084,7 +1159,7 @@ export function LocalTerminalWorkspace({
                 </div>
               );
             })}
-            {!folders.length && (
+            {!visibleFolders.length && (
               <p className="terminal-directory-hint">添加项目目录，在项目中打开终端。</p>
             )}
           </div>
@@ -1275,6 +1350,7 @@ export function LocalTerminalWorkspace({
             </div>
           </div>
         )}
+        {peek && <WorkstreamPeekDrawer request={peek} onClose={() => setPeek(null)} />}
         {toast && (
           <div className="terminal-workspace-toast" role="status">
             {toast}

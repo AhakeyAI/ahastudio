@@ -39,6 +39,8 @@ import { SessionPacedMarkdown } from './SessionPacedMarkdown';
 import { SessionTurnActivityLine, SessionTurnStatusBar } from './SessionTurnChrome';
 import { FileChangeRows, SessionNoticeRow, WorkGroup, WorkItemRow } from './SessionWorkLog';
 import { TurnChangesCard } from './TurnChangesCard';
+import { isWorkstreamTaskToolItem } from '../../lib/workstream-ui-model';
+import { WorkstreamTaskToolCard } from '../workstream/WorkstreamTaskToolCard';
 import { useAgentSession } from './session-context';
 import { useSessionDisclosure } from './session-disclosure-store';
 
@@ -291,6 +293,7 @@ const TimelineItem = memo(function TimelineItem({
   latestResponseKey: string | null;
 }) {
   if (item.kind === 'settlement') return <SettlementBlock item={item} />;
+  if (isWorkstreamTaskToolItem(item)) return <WorkstreamTaskToolCard item={item} />;
   if (item.kind !== 'message') {
     return <WorkItemRow item={item} inlineDiff={inlineDiff} turnKey={turnKey} turnRunning={turnRunning} />;
   }
@@ -366,7 +369,7 @@ export const TurnView = memo(function TurnView({
       }),
     [turn.items, liveReasoningId, expanded, fold.foldedItemIds],
   );
-  const blocks = useMemo(() => groupTimelineItems(visibleItems), [visibleItems]);
+  const blocks = useMemo(() => groupTimelineItems(visibleItems, isWorkstreamTaskToolItem), [visibleItems]);
   const isCompactTurn = turn.commandKind === 'compact';
   const renderBlock = (block: (typeof blocks)[number]) =>
     block.type === 'group' ? (

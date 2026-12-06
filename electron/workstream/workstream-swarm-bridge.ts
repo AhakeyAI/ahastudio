@@ -3,7 +3,7 @@ import { buildSwarmCoordinatorInstructions } from '../swarm/swarm-coordinator.js
 import { dispatchSwarmTool } from '../swarm/swarm-http.js';
 import type { SwarmService, SwarmServiceDeps } from '../swarm/swarm-service.js';
 import type { SwarmCaller, SwarmLandingGate, SwarmMember, SwarmPost, SwarmSession } from '../swarm/swarm-types.js';
-import type { WorkstreamCaller } from './workstream-permissions.js';
+import { assertWorkstreamCallWritable, type WorkstreamCaller } from './workstream-permissions.js';
 import type { WorkstreamStore } from './workstream-store.js';
 import type { WorkstreamTaskStore } from './workstream-tasks.js';
 import { WorkstreamError, type WorkstreamAgent, type WorkstreamAgentStatus, type WorkstreamTask } from './workstream-types.js';
@@ -319,6 +319,24 @@ export class WorkstreamSwarmBridge {
     }
   }
 
+  /**
+   * After a restart the Orchestrator's credential has no Swarm bound. It is rebound only when exactly
+   * one unfinished Swarm of this Workstream is coordinated by `sessionId`; with several, nothing is
+   * bound (old requests are never routed to whichever came last) and StartTaskSwarm(taskId) picks one.
+   */
+  restoreOrchestratorBinding(workstreamId: string, sessionId: string): { swarmId: string | null; candidates: string[] } {
+    const service = this.service;
+    const workstream = this.host.store.getWorkstream(workstreamId);
+    if (!service || !workstream) return { swarmId: null, candidates: [] };
+    const candidates = workstream.swarmSessionIds.filter((id) => {
+      const session = service.store.getSession(id);
+      return Boolean(session && session.phase !== 'completed' && session.coordinatorSessionId === sessionId);
+    });
+    if (candidates.length !== 1) return { swarmId: null, candidates };
+    this.host.bindOrchestratorSwarm(workstreamId, candidates[0]!);
+    return { swarmId: candidates[0]!, candidates };
+  }
+
   // StartTaskSwarm ---------------------------------------------------------------------------------
 
   /**
@@ -447,6 +465,9 @@ export class WorkstreamSwarmBridge {
    * `publish_to_main(confirmHead)`) first pass the platform person-turn guard; the Swarm then checks again.
    */
   async dispatch(caller: WorkstreamCaller, tool: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> {
+    // Read-only snapshots (I10) keep status / read_board / board_wait; every Swarm change is refused here.
+    const readOnly = this.host.store.isWorkstreamReadOnly(caller.workstreamId);
+    assertWorkstreamCallWritable(readOnly, tool, args);
     const service = this.requireService();
     const swarmCaller = this.swarmCallerFor(caller, args);
     const { swarmId: _ignored, ...swarmArgs } = args;
@@ -470,9 +491,9 @@ export class WorkstreamSwarmBridge {
       }
     }
     try {
-      return await dispatchSwarmTool(service, swarmCaller, tool, swarmArgs, signal);
+      return await dispatchSwarmTool(service, swarmCaller, tool, swarmArgs, signal, { persistCursor: !readOnly });
     } finally {
-      this.sync(swarmCaller.swarmId);
+      if (!readOnly) this.sync(swarmCaller.swarmId);
     }
   }
 

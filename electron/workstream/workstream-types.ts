@@ -108,6 +108,8 @@ export interface WorkstreamAgent {
   workstreamId: string;
   role: WorkstreamAgentRole;
   title: string;
+  /** Set when the person renamed the agent; the Orchestrator's RenameAgent is then refused (W2a). */
+  renamedByUser?: boolean;
   /** Unique lowercase @handle within the Workstream. */
   handle: string;
   status: WorkstreamAgentStatus;
@@ -138,6 +140,8 @@ export interface WorkstreamAgent {
   providerSessionId: string | null;
   /** Sticky crash flag (I4): only a person ack or a matching `ackToken` clears it; archiving never does. */
   lastOutcomeUnknown: boolean;
+  /** When `lastOutcomeUnknown` was set; a person message clears it only if submitted after this. */
+  lastOutcomeUnknownAt?: string | null;
   /** One-time inspection token, issued only while `lastOutcomeUnknown` is true. */
   outcomeInspection?: WorkstreamOutcomeInspection | null;
   lastError: string | null;
@@ -189,6 +193,13 @@ export interface WorkstreamTask {
   completedAt: string | null;
   /** Soft-delete marker: hidden from default listings, number never reused. */
   deletedAt?: string | null;
+}
+
+/** A `tasks/TASK-N/task.json` that could not be read; listed so it can be repaired, never blocking the rest (W2a). */
+export interface UnreadableWorkstreamTask {
+  taskId: string;
+  path: string;
+  reason: string;
 }
 
 /** Non-blocking AskUser queue (I7). */

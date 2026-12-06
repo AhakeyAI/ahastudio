@@ -2,7 +2,7 @@ import { SWARM_TOOL_NAMES } from '../swarm/swarm-permissions.js';
 import { WorkstreamError, type WorkstreamTaskStatus } from './workstream-types.js';
 
 /**
- * The unified Workstream MCP surface (docs/workstreams-plan-a-architecture.md §6.1): 13 platform
+ * The unified Workstream MCP surface (docs/workstreams-plan-a-architecture.md §6.1): 16 platform
  * primitives plus the 6 retained Swarm primitives. `scripts/check-architecture.mjs` reads this
  * literal array and requires it to equal the keys of `TOOL_DEFS` in `workstream-mcp-server.cjs`.
  */
@@ -11,10 +11,13 @@ export const WORKSTREAM_TOOL_NAMES = [
   'ListTasks',
   'ReadTask',
   'UpdateTask',
+  'DeleteTask',
   'SpawnAgent',
   'ListAgents',
   'InspectAgentOutcome',
   'SendMessage',
+  'InterruptAgent',
+  'RenameAgent',
   'ArchiveAgent',
   'AskUser',
   'SpaceDoc',
@@ -75,6 +78,34 @@ const LISTENER_UPDATE_KEYS: ReadonlySet<string> = new Set(['taskId', 'appendNote
 const LISTENER_CREATE_KEYS: ReadonlySet<string> = new Set(['title', 'notes', 'repoId', 'stage', 'fields', 'links']);
 const MEMBER_SWARM_ACTIONS: ReadonlySet<string> = new Set(['status']);
 
+/** Calls that only read state: the only ones a read-only (newer-version) Workstream still serves (I10). */
+export function isWorkstreamReadCall(tool: string, args: Record<string, unknown>): boolean {
+  const action = typeof args.action === 'string' ? args.action : '';
+  switch (tool) {
+    case '_context':
+    case 'ListTasks':
+    case 'ReadTask':
+    case 'ListAgents':
+    case 'read_board':
+    case 'board_wait':
+      return true;
+    case 'SpaceDoc':
+    case 'Automation':
+      return READ_ONLY_SPACE_ACTIONS.has(action);
+    case 'swarm':
+      return action === 'status';
+    default:
+      return false;
+  }
+}
+
+/** Throws `state_read_only` for any state-changing or side-effecting call on a read-only Workstream. */
+export function assertWorkstreamCallWritable(readOnly: boolean, tool: string, args: Record<string, unknown>): void {
+  if (readOnly && !isWorkstreamReadCall(tool, args)) {
+    throw new WorkstreamError('state_read_only', `这个 Workstream 的快照来自更新版本，只能查看；${tool} 已被拒绝。`, { reason: 'state_read_only' });
+  }
+}
+
 export function workstreamToolsForRole(role: WorkstreamCallerRole): readonly WorkstreamToolName[] {
   return TOOLS_BY_ROLE[role];
 }
@@ -124,6 +155,7 @@ export function assertWorkstreamToolAllowed(
       if (tool === 'SendMessage' && !targetsOrchestrator(caller, args.sessionId ?? args.to)) {
         deny(`${label} 只能给 Orchestrator 发消息。`);
       }
+      if (tool === 'SendMessage' && args.taskId !== undefined) deny(`${label} 不能用 SendMessage 重新分配任务。`);
       if (tool === 'verify') {
         if (args.scope !== undefined && args.scope !== 'member') deny(`${label} 只能验证自己的快照（scope="member"）。`);
         if (args.name !== undefined && args.name !== caller.handle) deny(`${label} 只能验证自己的快照。`);
@@ -141,6 +173,7 @@ export function assertWorkstreamToolAllowed(
       if (tool === 'SendMessage' && !targetsOrchestrator(caller, args.sessionId ?? args.to)) {
         deny(`${label} 只能给 Orchestrator 发消息。`);
       }
+      if (tool === 'SendMessage' && args.taskId !== undefined) deny(`${label} 不能用 SendMessage 重新分配任务。`);
       if (tool === 'SpaceDoc' && !READ_ONLY_SPACE_ACTIONS.has(action)) deny(`${label} 只能 list / read 共享文档。`);
       if (tool === 'Automation' && action !== 'read') deny(`${label} 只能读取自己的自动化游标（action="read"）。`);
       return;

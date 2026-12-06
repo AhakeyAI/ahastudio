@@ -197,6 +197,7 @@ export interface NewAgentInput {
 /** Fields a runtime may patch directly. Crash-gate fields and archive state have dedicated methods. */
 export type WorkstreamAgentPatch = Partial<Pick<WorkstreamAgent,
   | 'title'
+  | 'renamedByUser'
   | 'status'
   | 'waitingOn'
   | 'cliId'
@@ -223,7 +224,7 @@ export type WorkstreamAgentPatch = Partial<Pick<WorkstreamAgent,
   | 'pendingMessageCount'
 >>;
 
-const GATED_AGENT_FIELDS = new Set(['lastOutcomeUnknown', 'outcomeInspection', 'archived', 'archivedAt', 'id', 'workstreamId', 'role', 'handle', 'createdAt', 'hostId']);
+const GATED_AGENT_FIELDS = new Set(['lastOutcomeUnknown', 'lastOutcomeUnknownAt', 'outcomeInspection', 'archived', 'archivedAt', 'id', 'workstreamId', 'role', 'handle', 'createdAt', 'hostId']);
 
 /** Why a wake is being attempted; every intent is gated the same way while the outcome is unknown. */
 export type AgentWakeIntent = 'message' | 'mention' | 'system' | 'retry' | 'revive';
@@ -270,6 +271,7 @@ export class WorkstreamStore {
   private index: Omit<WorkstreamIndexState, 'version'> = { workstreamIds: [], activeWorkstreamId: null, defaultWorkstreamId: null };
   private readonly now: () => number;
   private readonly maxActiveBoardEvents: number;
+  private readonly changeListeners = new Set<(workstreamId: string, reason: string, entityId?: string) => void>();
 
   constructor(private readonly options: WorkstreamStoreOptions) {
     this.now = options.now ?? (() => Date.now());
@@ -295,6 +297,23 @@ export class WorkstreamStore {
 
   rootDir(): string {
     return this.options.rootDir();
+  }
+
+  /** Observes committed changes (state mutations, board events, task writes); used by the desktop push channel. */
+  onChanged(listener: (workstreamId: string, reason: string, entityId?: string) => void): () => void {
+    this.changeListeners.add(listener);
+    return () => this.changeListeners.delete(listener);
+  }
+
+  /** Tells observers that something of the Workstream changed (task files and the space call this too). */
+  notifyChanged(workstreamId: string, reason: string, entityId?: string): void {
+    for (const listener of [...this.changeListeners]) {
+      try {
+        listener(workstreamId, reason, entityId);
+      } catch (error) {
+        console.warn('[workstream] change listener failed:', error);
+      }
+    }
   }
 
   workstreamDir(workstreamId: string): string {
@@ -453,6 +472,7 @@ export class WorkstreamStore {
         let changed = false;
         if (agent.status === 'running') {
           agent.lastOutcomeUnknown = true;
+          agent.lastOutcomeUnknownAt = at;
           agent.lastError = CRASH_OUTCOME_MESSAGE;
           crashed.push(agent);
           changed = true;
@@ -552,6 +572,7 @@ export class WorkstreamStore {
       const result = fn(entry.state);
       entry.state.workstream.updatedAt = this.nowIso();
       entry.repo.persist();
+      this.notifyChanged(workstreamId, 'state');
       return result;
     });
   }
@@ -601,6 +622,7 @@ export class WorkstreamStore {
       this.index.activeWorkstreamId = workstreamId;
       this.indexRepo.persist();
     });
+    if (workstreamId) this.notifyChanged(workstreamId, 'workstream:activated');
   }
 
   createWorkstream(input: CreateWorkstreamInput): Workstream {
@@ -673,6 +695,7 @@ export class WorkstreamStore {
       this.indexRepo.persist();
     });
     this.indexRepo.flushSync();
+    this.notifyChanged(id, 'workstream:created');
     return clone(workstream);
   }
 
@@ -900,6 +923,19 @@ export class WorkstreamStore {
     });
   }
 
+  /**
+   * Removes an agent that never ran (rollback of a spawn whose later steps failed). Refused once the
+   * agent has a provider conversation or has taken a turn.
+   */
+  deleteAgent(workstreamId: string, agentId: string): boolean {
+    const agent = this.writableEntry(workstreamId).state.agents.get(agentId);
+    if (!agent) return false;
+    if (agent.role === 'orchestrator' || agent.providerSessionId || agent.turnCount > 0) {
+      throw new WorkstreamError('operation_rejected', `@${agent.handle} 已经运行过，不能删除，只能归档。`);
+    }
+    return this.runMutation(workstreamId, (state) => state.agents.delete(agentId));
+  }
+
   getAgent(workstreamId: string, agentId: string): WorkstreamAgent | undefined {
     const agent = this.entries.get(workstreamId)?.state?.agents.get(agentId);
     return agent ? clone(agent) : undefined;
@@ -949,6 +985,7 @@ export class WorkstreamStore {
     const agent = this.requireAgent(workstreamId, agentId);
     const updated = this.runMutation(workstreamId, () => {
       agent.lastOutcomeUnknown = true;
+      agent.lastOutcomeUnknownAt = this.nowIso();
       agent.outcomeInspection = null;
       agent.status = 'idle';
       agent.waitingOn = null;
@@ -996,6 +1033,7 @@ export class WorkstreamStore {
       agent.archivedAt = this.nowIso();
       if (interrupted) {
         agent.lastOutcomeUnknown = true;
+        agent.lastOutcomeUnknownAt = this.nowIso();
         agent.lastError = '执行中被强制归档，本轮结果未知；请先核对改动再决定续做。';
       }
       agent.status = 'idle';
@@ -1118,6 +1156,7 @@ export class WorkstreamStore {
     }
     const updated = this.runMutation(workstreamId, () => {
       agent.lastOutcomeUnknown = false;
+      agent.lastOutcomeUnknownAt = null;
       agent.outcomeInspection = null;
       agent.lastError = null;
       agent.updatedAt = this.nowIso();
@@ -1273,6 +1312,7 @@ export class WorkstreamStore {
     entry.board.count += 1;
     entry.board.firstSeq ??= event.seq;
     entry.board.lastSeq = event.seq;
+    this.notifyChanged(workstreamId, 'board:event', String(event.seq));
     return clone(event);
   }
 

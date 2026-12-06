@@ -100,6 +100,12 @@ const isInside = (root: string, path: string) => {
   return Boolean(rel) && !rel.startsWith('..') && !isAbsolute(rel);
 };
 
+/** Channels that change a session, start a provider process, or have an outside side effect. */
+const WRITE_CHANNELS: ReadonlySet<string> = new Set([
+  'create', 'send', 'enqueue', 'unqueue', 'resume-queue', 'steer', 'interrupt', 'respond', 'answer', 'close',
+  'set-orchestration', 'rename', 'handoff', 'reclaim', 'goal', 'reload-tools', 'upload-feedback', 'open-history',
+]);
+
 export function registerAgentSessionsIpc(
   ctx: IpcContext,
   manager: AgentSessionManager,
@@ -118,8 +124,13 @@ export function registerAgentSessionsIpc(
       open: (input: { cliId: string; args: string[]; cwd: string }) => Promise<{ ptyId: string; cwd?: string }>;
       isAlive: (ptyId: string) => boolean;
     };
+    /**
+     * Throws when a write to this session (or, for `null`, a new session) is not allowed, e.g. its
+     * Workstream snapshot is from a newer version and opens read-only (I10).
+     */
+    assertWritable?: (sessionId: string | null) => void;
   } = {},
-): { dispose: () => void } {
+): { dispose: () => void; checkAttachments: (sessionId: string, attachments: readonly AgentTurnAttachment[]) => Promise<void> } {
   const authorize = mainWindowSenderPolicy(() => ctx.liveWindow()?.webContents.id ?? null);
   const { catalog } = options;
   const fileSearch = new WorkspaceFileSearch();
@@ -177,6 +188,10 @@ export function registerAgentSessionsIpc(
     authorizeError: 'Sender is not an authorized application window',
     handler: async (input) => {
       try {
+        if (WRITE_CHANNELS.has(channel)) {
+          const target = (input as { id?: unknown } | null)?.id;
+          options.assertWritable?.(typeof target === 'string' ? target : null);
+        }
         return { ok: true, ...(await handler(input)) };
       } catch (error) {
         return fail(error);
@@ -390,6 +405,7 @@ export function registerAgentSessionsIpc(
   });
 
   return {
+    checkAttachments,
     dispose: () => {
       offTimeline();
       offSessions();

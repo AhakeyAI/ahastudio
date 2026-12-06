@@ -4,6 +4,7 @@ import { durableWriteTempPath, writeFileDurableSync } from '../persistence/durab
 import type { WorkstreamStore } from './workstream-store.js';
 import {
   WorkstreamError,
+  type UnreadableWorkstreamTask,
   type WorkstreamTask,
   type WorkstreamTaskDeliveryTarget,
   type WorkstreamTaskFieldValue,
@@ -188,6 +189,7 @@ export interface ListTasksFilter {
  */
 export class WorkstreamTaskStore {
   private readonly cache = new Map<string, Map<string, CachedTask>>();
+  private readonly unreadable = new Map<string, UnreadableWorkstreamTask[]>();
 
   constructor(private readonly store: WorkstreamStore, private readonly now: () => number = () => Date.now()) {}
 
@@ -212,24 +214,42 @@ export class WorkstreamTaskStore {
 
   /** Drops cached tasks so the next read rescans disk (e.g. after a store reload). */
   invalidate(workstreamId?: string): void {
-    if (workstreamId) this.cache.delete(workstreamId);
-    else this.cache.clear();
+    if (workstreamId) {
+      this.cache.delete(workstreamId);
+      this.unreadable.delete(workstreamId);
+    } else {
+      this.cache.clear();
+      this.unreadable.clear();
+    }
   }
 
-  private readTaskFile(file: string, taskId: string, workstreamId: string): CachedTask | null {
+  /** Reads a task file (falling back to its `.bak` twin); on failure returns why, for `unreadable`. */
+  private readTaskFile(file: string, taskId: string, workstreamId: string): CachedTask | { failed: string } {
+    let reason = '文件不存在';
     for (const candidate of [file, `${file}.bak`]) {
       let parsed: Partial<TaskFile>;
       try {
         parsed = JSON.parse(readFileSync(candidate, 'utf8')) as Partial<TaskFile>;
-      } catch {
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException | null)?.code !== 'ENOENT' || candidate === file) {
+          reason = (error as NodeJS.ErrnoException | null)?.code === 'ENOENT' ? '文件不存在' : `无法解析 JSON：${error instanceof Error ? error.message : String(error)}`;
+        }
         continue;
       }
       const version = parsed?.version;
       const task = parsed?.task;
-      if (typeof version !== 'number' || !Number.isSafeInteger(version) || version <= 0) continue;
+      if (typeof version !== 'number' || !Number.isSafeInteger(version) || version <= 0) {
+        reason = '缺少有效的 version';
+        continue;
+      }
       const readOnly = version > WORKSTREAM_TASK_VERSION;
-      if (!task || task.id !== taskId || task.workstreamId !== workstreamId) {
+      if (!task || typeof task !== 'object' || task.id !== taskId || task.workstreamId !== workstreamId) {
         if (readOnly) return { task: null, readOnly: true };
+        reason = '任务编号或所属 Workstream 与目录不符';
+        continue;
+      }
+      if (typeof task.title !== 'string' || typeof task.status !== 'string') {
+        reason = '任务字段不完整（title / status）';
         continue;
       }
       return {
@@ -237,7 +257,7 @@ export class WorkstreamTaskStore {
         readOnly,
       };
     }
-    return null;
+    return { failed: reason };
   }
 
   private tasksFor(workstreamId: string): Map<string, CachedTask> {
@@ -245,6 +265,7 @@ export class WorkstreamTaskStore {
     let tasks = this.cache.get(workstreamId);
     if (tasks) return tasks;
     tasks = new Map();
+    const unreadable: UnreadableWorkstreamTask[] = [];
     let maxNumber = 0;
     let names: string[] = [];
     try {
@@ -254,12 +275,21 @@ export class WorkstreamTaskStore {
     }
     for (const id of names) {
       maxNumber = Math.max(maxNumber, taskNumber(id));
-      const cached = this.readTaskFile(this.taskFile(workstreamId, id), id, workstreamId);
-      if (cached) tasks.set(id, cached);
-      else console.warn(`[workstream] ${workstreamId}/${id}/task.json is unreadable; left untouched`);
+      const file = this.taskFile(workstreamId, id);
+      const cached = this.readTaskFile(file, id, workstreamId);
+      if ('failed' in cached) {
+        unreadable.push({ taskId: id, path: file, reason: cached.failed });
+        console.warn(`[workstream] ${workstreamId}/${id}/task.json is unreadable; left untouched`);
+      } else if (cached.task === null) {
+        unreadable.push({ taskId: id, path: file, reason: '由更新版本写入且内容无法识别（只读保留）' });
+        tasks.set(id, cached);
+      } else {
+        tasks.set(id, cached);
+      }
     }
     if (maxNumber > 0) this.store.ensureTaskNumberAtLeast(workstreamId, maxNumber + 1);
     this.cache.set(workstreamId, tasks);
+    this.unreadable.set(workstreamId, unreadable);
     return tasks;
   }
 
@@ -334,6 +364,7 @@ export class WorkstreamTaskStore {
     };
     this.writeTask(task);
     tasks.set(task.id, { task, readOnly: false });
+    this.store.notifyChanged(workstreamId, 'task:created', task.id);
     this.store.appendBoardEvent(workstreamId, {
       kind: 'task-transition',
       from: 'host',
@@ -349,6 +380,12 @@ export class WorkstreamTaskStore {
     const cached = this.tasksFor(workstreamId).get(taskId);
     if (!cached?.task || (cached.task.deletedAt && !opts.includeDeleted)) return null;
     return clone(cached.task);
+  }
+
+  /** Task folders whose `task.json` (and backup) could not be read; the rest of the list still loads. */
+  listUnreadable(workstreamId: string): UnreadableWorkstreamTask[] {
+    this.tasksFor(workstreamId);
+    return (this.unreadable.get(workstreamId) ?? []).map((u) => ({ ...u }));
   }
 
   isTaskReadOnly(workstreamId: string, taskId: string): boolean {
@@ -410,6 +447,7 @@ export class WorkstreamTaskStore {
 
     this.writeTask(next);
     cached.task = next;
+    this.store.notifyChanged(workstreamId, 'task:updated', taskId);
     if (statusChanged) {
       this.store.appendBoardEvent(workstreamId, {
         kind: 'task-transition',
