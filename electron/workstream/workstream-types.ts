@@ -388,7 +388,13 @@ export type WorkstreamErrorCode =
   | 'duplicate'
   | 'state_read_only'
   | 'outcome_unknown_requires_ack'
-  | 'agent_deleted';
+  | 'agent_deleted'
+  /** The caller's role may not call this tool or pass these arguments (HTTP 403). */
+  | 'permission_denied'
+  /** A valid request the host refuses in the current state (HTTP 409). */
+  | 'operation_rejected'
+  /** Only a person (UI ack or a new person message) may clear the Orchestrator's own unknown outcome. */
+  | 'person_ack_required';
 
 export class WorkstreamError extends Error {
   readonly code: WorkstreamErrorCode;

@@ -1151,6 +1151,21 @@ export class WorkstreamStore {
     });
   }
 
+  // Nested Swarms and automations ---------------------------------------------------------------
+
+  /** Records a nested Swarm under the Workstream (idempotent). */
+  linkSwarmSession(workstreamId: string, swarmSessionId: string): void {
+    const id = requireText(swarmSessionId, 'swarmSessionId', 120);
+    if (this.requireEntry(workstreamId).state.workstream.swarmSessionIds.includes(id)) return;
+    this.runMutation(workstreamId, (state) => {
+      state.workstream.swarmSessionIds.push(id);
+    });
+  }
+
+  listAutomations(workstreamId: string): WorkstreamAutomation[] {
+    return (this.entries.get(workstreamId)?.state?.automations ?? []).map(clone);
+  }
+
   // AskUser queue storage (validated by ask-user-queue.ts) ---------------------------------------
 
   listAskUserItems(workstreamId: string): AskUserQueueItem[] {

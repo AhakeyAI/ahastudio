@@ -366,7 +366,7 @@ test('architecture check enforces electron/workstream boundaries (rule 1d) and t
 
   // Every Workstreams module must import cleanly in plain Node WITHOUT the Electron stub.
   const probeScript = [
-    `for (const name of ['workstream-types', 'workstream-store', 'workstream-tasks', 'shared-space-provider', 'local-shared-space', 'ask-user-queue']) {`,
+    `for (const name of ['workstream-types', 'workstream-store', 'workstream-tasks', 'shared-space-provider', 'local-shared-space', 'ask-user-queue', 'workstream-permissions', 'workstream-wake-queue', 'workstream-agent-runner', 'workstream-swarm-bridge', 'workstream-service', 'workstream-http']) {`,
     `  await import('./dist-electron/workstream/' + name + '.js');`,
     `}`,
   ].join('\n');
