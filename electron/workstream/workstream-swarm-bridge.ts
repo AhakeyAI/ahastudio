@@ -66,6 +66,8 @@ export class WorkstreamSwarmBridge {
   private readonly syncing = new Set<string>();
   private readonly dirty = new Set<string>();
   private readonly scheduled = new Set<string>();
+  /** One StartTaskSwarm at a time per task (and per Workstream for task-less starts), so racing calls never create two Swarms. */
+  private readonly starting = new Map<string, Promise<unknown>>();
   private closed = false;
 
   constructor(private readonly host: WorkstreamSwarmBridgeHost) {}
@@ -324,6 +326,22 @@ export class WorkstreamSwarmBridge {
    * credential, so the same MCP process can call the Swarm primitives right away (no restart).
    */
   async startTaskSwarm(caller: WorkstreamCaller, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const key = `${caller.workstreamId}:${str(args.taskId) ?? '*'}`;
+    for (;;) {
+      const running = this.starting.get(key);
+      if (!running) break;
+      await running.catch(() => undefined);
+    }
+    const run = this.startTaskSwarmOnce(caller, args);
+    this.starting.set(key, run);
+    try {
+      return await run;
+    } finally {
+      if (this.starting.get(key) === run) this.starting.delete(key);
+    }
+  }
+
+  private async startTaskSwarmOnce(caller: WorkstreamCaller, args: Record<string, unknown>): Promise<Record<string, unknown>> {
     const service = this.requireService();
     const workstreamId = caller.workstreamId;
     const workstream = this.host.store.getWorkstream(workstreamId);
@@ -436,13 +454,19 @@ export class WorkstreamSwarmBridge {
       const session = service.requireSession(swarmCaller.swarmId);
       const action = str(args.action);
       if (tool === 'swarm' && action === 'approve_plan') {
-        this.host.requirePersonTurnConfirmation(caller.sessionId, session.plan?.proposedAt ?? null, '启动团队');
+        if (!session.plan || session.plan.approvedAt) throw new WorkstreamError('operation_rejected', '没有待确认的蓝图。');
+        this.host.requirePersonTurnConfirmation(caller.sessionId, session.plan.proposedAt, '启动团队');
       } else if (tool === 'swarm' && action === 'grant') {
         const member = service.requireMember(session.id, str(args.name) ?? '');
         const request = member.grantRequests?.find((r) => r.id === str(args.request));
-        this.host.requirePersonTurnConfirmation(caller.sessionId, request?.at ?? null, '放行权限');
+        if (!request) throw new WorkstreamError('not_found', `@${member.name} 没有编号为 ${String(args.request)} 的权限请求。`);
+        this.host.requirePersonTurnConfirmation(caller.sessionId, request.at, '放行权限');
       } else if (tool === 'publish_to_main' && str(args.confirmHead)) {
-        this.host.requirePersonTurnConfirmation(caller.sessionId, session.landingGate.awaitingSince ?? null, '合入主线');
+        const gate = session.landingGate;
+        if (gate.status !== 'awaiting_confirmation' || !gate.awaitingSince) {
+          throw new WorkstreamError('operation_rejected', '出口闸门还没有等待人确认，不能转达合入确认。');
+        }
+        this.host.requirePersonTurnConfirmation(caller.sessionId, gate.awaitingSince, '合入主线');
       }
     }
     try {

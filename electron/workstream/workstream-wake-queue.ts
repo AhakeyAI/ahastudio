@@ -56,12 +56,13 @@ function clip(text: string): string {
 }
 
 /** The system-turn prompt for one batch, highest priority first. */
-export function formatWorkstreamWake(title: string, events: readonly WorkstreamWakeEvent[]): string {
-  const shown = events.slice(0, MAX_WAKE_EVENTS);
+export const MAX_WAKE_BATCH = MAX_WAKE_EVENTS;
+
+export function formatWorkstreamWake(title: string, events: readonly WorkstreamWakeEvent[], remaining = 0): string {
   return [
     `[Workstream ${title} · system wake]`,
-    ...shown.map((e) => `- [${e.priority}][${e.kind}] ${clip(e.text)}`),
-    ...(events.length > shown.length ? [`- …另有 ${events.length - shown.length} 条更新，用 ListTasks / read_board 查看。`] : []),
+    ...events.map((e) => `- [${e.priority}][${e.kind}] ${clip(e.text)}`),
+    ...(remaining > 0 ? [`- …另有 ${remaining} 条更新在排队，会在下一次唤醒送达。`] : []),
     '',
     'Act on what concerns you with the Workstream tools, then give the person a one-line status here.',
   ].join('\n');
@@ -156,16 +157,18 @@ export class WorkstreamWakeQueue {
     if (this.deps.isBusy(workstreamId)) return { status: 'busy' };
     if (state.timer) clearTimeout(state.timer);
     state.timer = null;
-    const batch = state.events
+    const ordered = state.events
       .map((event, index) => ({ event, index }))
       .sort((a, b) => PRIORITY_ORDER[a.event.priority] - PRIORITY_ORDER[b.event.priority] || a.index - b.index)
       .map((entry) => entry.event);
-    state.events = [];
+    // Only what the prompt shows counts as handed over; the rest waits for the next wake.
+    const batch = ordered.slice(0, MAX_WAKE_EVENTS);
+    state.events = ordered.slice(MAX_WAKE_EVENTS);
     state.inFlight = batch;
     const title = this.deps.store.getWorkstream(workstreamId)?.title ?? workstreamId;
     let delivery: WakeDeliveryResult;
     try {
-      delivery = await this.deps.deliverWake(workstreamId, formatWorkstreamWake(title, batch), batch);
+      delivery = await this.deps.deliverWake(workstreamId, formatWorkstreamWake(title, batch, state.events.length), batch);
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
       delivery = (error as { status?: unknown } | null)?.status === 'not_accepted'

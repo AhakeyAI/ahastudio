@@ -306,3 +306,31 @@ test('/teamwork approve_plan and grant need a later person turn; a killed member
   await waitFor(() => mirror(store, ws.id, helper.id)?.archived === 'computer-deleted', { label: 'helper archived' });
   assert.equal(service.tasks.readTask(ws.id, 'TASK-1').swarmSessionId, swarmId);
 });
+
+test('review: concurrent StartTaskSwarm calls for one task create a single Swarm', async (t) => {
+  const rt = await makeBridged(t, {});
+  const { service, store, ws, orch, swarm } = rt;
+  await orch.call('CreateTask', { title: 'Race' });
+  rt.personTurn('/swarm 一起做');
+  const [a, b] = await Promise.all([
+    orch.call('StartTaskSwarm', { taskId: 'TASK-1', objective: 'race one' }),
+    orch.call('StartTaskSwarm', { taskId: 'TASK-1', objective: 'race two' }),
+  ]);
+  assert.equal(a.swarmId, b.swarmId);
+  assert.equal([a.reused, b.reused].filter(Boolean).length, 1, 'the second call reuses the first Swarm');
+  assert.deepEqual(store.getWorkstream(ws.id).swarmSessionIds, [a.swarmId]);
+  assert.equal(swarm.store.listSessions().length, 1);
+  assert.equal(service.tasks.readTask(ws.id, 'TASK-1').swarmSessionId, a.swarmId);
+});
+
+test('review: chat confirmations without a pending request are refused before reaching the Swarm', async (t) => {
+  const rt = await makeBridged(t, {});
+  const { orch } = rt;
+  rt.personTurn('/swarm go');
+  await orch.call('StartTaskSwarm', { objective: 'no plan, no gate' });
+  await delay(10);
+  rt.personTurn('好的');
+  await assert.rejects(orch.call('swarm', { action: 'approve_plan' }), /没有待确认的蓝图/);
+  await assert.rejects(orch.call('swarm', { action: 'grant', name: 'nobody', request: 'g1' }), (error) => error.code === 'not_found');
+  await assert.rejects(orch.call('publish_to_main', { confirmHead: 'abc' }), /还没有等待人确认/);
+});

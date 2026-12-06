@@ -85,7 +85,11 @@ export function resolveAgentNetwork(autonomy: WorkstreamAutonomyConfig, agent: P
  */
 export function driverPolicyFor(cliId: string, policy: AgentSessionPolicy): AgentSessionPolicy {
   const driver = (AGENT_DRIVER_IDS as readonly string[]).includes(cliId) ? cliId as AgentDriverId : 'codex';
-  if (policy === 'read-only') return supportedPolicy(driver, 'read-only');
+  if (policy === 'read-only') {
+    const enforced = supportedPolicy(driver, 'read-only');
+    if (enforced !== 'read-only') throw new WorkstreamError('invalid_argument', `${cliId} 不能强制只读，不能运行只读 Agent。`);
+    return enforced;
+  }
   return policy === 'full-auto' && cliId === 'codex' ? 'full-auto' : 'workspace-write';
 }
 
@@ -104,6 +108,8 @@ export interface WorkstreamDriverLaunchSpec {
   approvedTools: string[];
   requiredTool: string;
   developerInstructions: string;
+  /** Provider conversation to rejoin. CLIs that resume at launch (Claude `--resume`) need it here, not only in `open`. */
+  resumeSessionId: string | null;
   events: AgentSessionEvents;
 }
 
@@ -121,6 +127,7 @@ export function createWorkstreamDriverLauncher(opts: { mcpServerPath: string; no
       return launchHeadlessWorkerDriver(spec.cliId, spec.cwd, spec.events, {
         policy: spec.policy,
         developerInstructions: spec.developerInstructions,
+        ...(spec.resumeSessionId ? { resumeSessionId: spec.resumeSessionId } : {}),
         mcp: { command: opts.nodePath, args: [opts.mcpServerPath], ...common },
       });
     }
@@ -310,8 +317,14 @@ export class WorkstreamAgentRunner {
     if (!readOnly && policy === 'read-only') {
       throw new WorkstreamError('operation_rejected', '这个 Workstream 的权限天花板是只读，只能派发只读 Agent（readOnly=true）。');
     }
-    const refusal = headlessWorkerSupportError(cliId, driverPolicyFor(cliId, policy));
-    if (refusal) throw new WorkstreamError('invalid_argument', refusal.message);
+    // A read-only agent runs in the main checkout, so its CLI must enforce read-only itself; a
+    // degraded workspace-write tier there would let it edit the person's working tree.
+    const refusal = headlessWorkerSupportError(cliId, readOnly ? 'read-only' : driverPolicyFor(cliId, policy));
+    if (refusal) {
+      throw new WorkstreamError('invalid_argument', readOnly
+        ? `${cliId} 不能强制只读，不能作为只读 Agent（它会在主检出目录里运行）。请换用 codex 或 claude。`
+        : refusal.message);
+    }
     const installed = this.deps.availableClis?.();
     if (installed && !installed.includes(cliId)) throw new WorkstreamError('invalid_argument', `本机未安装或未启用 ${cliId}。`);
     const repoId = input.repoId === undefined ? workstream.primaryRepoId : input.repoId;
@@ -388,29 +401,51 @@ export class WorkstreamAgentRunner {
     // Archived or unknown-outcome agents never start a turn; the service gates before queueing.
     if (!workstream || !agent || agent.archived || agent.lastOutcomeUnknown) return;
     this.delivering.add(agentId);
-    let messages: string[] = [];
-    let rt: AgentRuntime | undefined;
     try {
-      const policy = resolveAgentPolicy(workstream.autonomy, agent);
-      const network = resolveAgentNetwork(workstream.autonomy, agent);
-      rt = this.runtimes.get(agentId);
-      if (rt && (rt.policy !== driverPolicyFor(agent.cliId, policy) || rt.network !== network)) {
-        // The ceiling changed since this process started: rejoin the same conversation under the new tier.
-        await this.stopRuntime(agentId);
-        rt = undefined;
+      let rt: AgentRuntime;
+      let policy: AgentSessionPolicy;
+      try {
+        policy = resolveAgentPolicy(workstream.autonomy, agent);
+        const network = resolveAgentNetwork(workstream.autonomy, agent);
+        let current = this.runtimes.get(agentId);
+        if (current && (current.policy !== driverPolicyFor(agent.cliId, policy) || current.network !== network)) {
+          // The ceiling changed since this process started: rejoin the same conversation under the new tier.
+          await this.stopRuntime(agentId);
+          current = undefined;
+        }
+        rt = current ?? await this.startDriver(workstream, agent, policy, network);
+      } catch (error) {
+        // Nothing was handed to the provider yet, so the messages stay queued.
+        const reason = error instanceof Error ? error.message : String(error);
+        const current = this.deps.store.getAgent(workstreamId, agentId);
+        if (current && !current.lastOutcomeUnknown) {
+          this.deps.store.updateAgent(workstreamId, agentId, { status: 'idle', pendingMessageCount: queue.messages.length, lastError: reason });
+        }
+        this.deps.onDeliveryFailed?.(current ?? agent, { status: 'not_accepted', reason });
+        return;
       }
-      rt ??= await this.startDriver(workstream, agent, policy, network);
-      messages = queue.messages.splice(0);
+      const messages = queue.messages.splice(0);
       const body = messages.length === 1 ? messages[0]! : messages.map((m, i) => `(${i + 1}) ${m}`).join('\n\n');
       const prompt = rt.needsPreamble ? `${this.preamble(workstream, agent, policy)}\n\n${body}` : body;
       const turnKey = `${agentId}:${agent.turnCount + 1}:${randomUUID().slice(0, 8)}`;
       this.deps.store.updateAgent(workstreamId, agentId, { status: 'running', pendingMessageCount: 0, lastError: null });
       rt.turnKey = turnKey;
-      rt.needsPreamble = false;
       rt.lastActivity = this.now();
       this.bumpTimeline(agentId, 'turn delivered');
-      const delivery = await rt.driver.startTurn({ turnKey, prompt });
-      if (delivery.status === 'accepted') return;
+      let delivery: TurnDelivery;
+      try {
+        delivery = await rt.driver.startTurn({ turnKey, prompt });
+      } catch (error) {
+        // The prompt may already be with the provider: only an explicit not_accepted may be retried (I4).
+        const reason = error instanceof Error ? error.message : String(error);
+        delivery = (error as { status?: unknown } | null)?.status === 'not_accepted'
+          ? { status: 'not_accepted', reason }
+          : { status: 'unknown_acceptance', reason };
+      }
+      if (delivery.status === 'accepted') {
+        rt.needsPreamble = false;
+        return;
+      }
       if (rt.turnKey === turnKey) rt.turnKey = null;
       if (delivery.status === 'unknown_acceptance') {
         // It may be running already: the messages are consumed and never re-sent (I4).
@@ -420,16 +455,6 @@ export class WorkstreamAgentRunner {
         this.deps.store.updateAgent(workstreamId, agentId, { status: 'idle', pendingMessageCount: queue.messages.length, lastError: delivery.reason });
       }
       this.deps.onDeliveryFailed?.(this.deps.store.getAgent(workstreamId, agentId) ?? agent, delivery);
-    } catch (error) {
-      const reason = error instanceof Error ? error.message : String(error);
-      if (rt?.turnKey) rt.turnKey = null;
-      // A launch failure happened before any prompt was handed over, so the messages stay queued.
-      queue.messages.unshift(...messages);
-      const current = this.deps.store.getAgent(workstreamId, agentId);
-      if (current && !current.lastOutcomeUnknown) {
-        this.deps.store.updateAgent(workstreamId, agentId, { status: 'idle', pendingMessageCount: queue.messages.length, lastError: reason });
-      }
-      this.deps.onDeliveryFailed?.(current ?? agent, { status: 'not_accepted', reason });
     } finally {
       this.delivering.delete(agentId);
     }
@@ -463,7 +488,7 @@ export class WorkstreamAgentRunner {
       driver = this.deps.launchDriver({
         workstreamId: workstream.id, agentId: agent.id, handle: agent.handle, role, cliId: agent.cliId, cwd: agent.cwd,
         policy: driverPolicy, network, credentials, approvedTools: [...workstreamToolsForRole(role)], requiredTool: 'SendMessage',
-        developerInstructions, events,
+        developerInstructions, resumeSessionId: agent.providerSessionId, events,
       });
     } catch (error) {
       this.deps.revokeCredentials(agent.id);
@@ -574,17 +599,19 @@ export class WorkstreamAgentRunner {
     };
     if (!existsSync(cwd)) return empty;
     const git = (args: string[], maxBytes = 4 * 1024 * 1024) => runGitCommand(args, { cwd, readOnly: true, timeoutMs: 30_000, maxBytes });
-    const status = await git(['status', '--porcelain=v1', '--untracked-files=all']).catch(() => null);
+    const status = await git(['-c', 'core.quotepath=false', 'status', '--porcelain=v1', '--untracked-files=all', '-z']).catch(() => null);
     if (!status || status.exitCode !== 0) return empty;
     const headRes = await git(['rev-parse', '--verify', '--quiet', 'HEAD^{commit}']);
     const head = headRes.exitCode === 0 ? headRes.stdout.trim() || null : null;
     const range = head ? ['HEAD'] : [];
-    const diff = await git(['diff', '--binary', ...range], 16 * 1024 * 1024);
-    const stat = await git(['diff', '--stat', ...range]);
+    const diff = await git(['-c', 'core.quotepath=false', 'diff', '--binary', ...range], 16 * 1024 * 1024);
+    const stat = await git(['-c', 'core.quotepath=false', 'diff', '--stat', ...range]);
     const hash = createHash('sha256').update(status.stdout).update('\0').update(diff.stdout).update(diff.truncated ? '\0truncated' : '\0');
-    for (const line of status.stdout.split('\n')) {
-      if (!line.startsWith('?? ')) continue;
-      const rel = line.slice(3).replace(/^"|"$/g, '');
+    // `-z` entries are `XY path`, NUL-separated and never quoted (renames add the source as its own entry).
+    const entries = status.stdout.split('\0').filter(Boolean);
+    for (const entry of entries) {
+      if (!entry.startsWith('?? ')) continue;
+      const rel = entry.slice(3);
       const file = join(cwd, rel);
       try {
         const info = statSync(file);
@@ -594,9 +621,10 @@ export class WorkstreamAgentRunner {
         hash.update(`\0${rel}\0missing`);
       }
     }
+    const statusText = entries.join('\n');
     return {
       snapshot: { worktreeHead: head, dirtyHash: hash.digest('hex'), timelineSeq },
-      summary: { ...base, worktreeHead: head, statusPorcelain: tail(status.stdout.trim(), 4_000), diffStat: tail(stat.stdout.trim(), 4_000) },
+      summary: { ...base, worktreeHead: head, statusPorcelain: tail(statusText, 4_000), diffStat: tail(stat.stdout.trim(), 4_000) },
     };
   }
 
@@ -711,9 +739,9 @@ export class WorkstreamAgentRunner {
   }
 
   /** A one-time grant: settles the held request, or lets an identical retry through once. Hard boundaries never reach here. */
-  grantOnce(requestId: string, via: string): { granted: string; retryNeeded: boolean } {
+  grantOnce(requestId: string, via: string, expectedAgentId: string): { granted: string; retryNeeded: boolean } {
     const found = this.findPermissionRequest(requestId);
-    if (!found) throw new WorkstreamError('not_found', `没有编号为 ${requestId} 的权限请求。`);
+    if (!found || found.request.agentId !== expectedAgentId) throw new WorkstreamError('not_found', `没有编号为 ${requestId} 的权限请求。`);
     if (found.pending) {
       this.settle(requestId, 'accept', via);
       return { granted: found.request.summary, retryNeeded: false };
@@ -750,11 +778,16 @@ export class WorkstreamAgentRunner {
     await this.stopRuntime(agentId);
   }
 
-  /** Idle agents past the dormancy delay release their process; a later SendMessage resumes the conversation. */
-  async stopIdleAgents(idleMs: number): Promise<string[]> {
+  /**
+   * Idle agents past their Workstream's dormancy delay release their process (keeping the
+   * conversation and worktree); a later SendMessage resumes it. Each runtime is judged by its own
+   * Workstream's `idleDormancyMs` (0 disables dormancy there); `overrideIdleMs` applies one delay to all.
+   */
+  async stopIdleAgents(overrideIdleMs?: number): Promise<string[]> {
     const stopped: string[] = [];
     for (const [agentId, rt] of [...this.runtimes]) {
-      if (rt.turnKey || this.delivering.has(agentId) || this.queuedMessages(agentId) > 0) continue;
+      const idleMs = overrideIdleMs ?? this.deps.store.getWorkstream(rt.workstreamId)?.autonomy.idleDormancyMs ?? 0;
+      if (!(idleMs > 0) || rt.turnKey || this.delivering.has(agentId) || this.queuedMessages(agentId) > 0) continue;
       if ([...this.held.values()].some((h) => h.record.agentId === agentId)) continue;
       if (this.now() - rt.lastActivity < idleMs) continue;
       const agent = this.deps.store.getAgent(rt.workstreamId, agentId);
@@ -766,12 +799,7 @@ export class WorkstreamAgentRunner {
   }
 
   private async sweepDormancy(): Promise<void> {
-    const byWorkstream = new Map<string, number>();
-    for (const rt of this.runtimes.values()) {
-      byWorkstream.set(rt.workstreamId, this.deps.store.getWorkstream(rt.workstreamId)?.autonomy.idleDormancyMs ?? 0);
-    }
-    const delays = [...byWorkstream.values()].filter((ms) => ms > 0);
-    if (delays.length) await this.stopIdleAgents(Math.min(...delays)).catch(() => undefined);
+    await this.stopIdleAgents().catch(() => undefined);
   }
 
   async close(): Promise<void> {

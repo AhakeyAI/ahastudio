@@ -315,17 +315,19 @@ export class WorkstreamService {
 
   /**
    * Platform guard for chat confirmations (`approve_plan`, `grant`, `publish_to_main(confirmHead)`,
-   * W4 connector writes): only a running turn the person's own message started, no earlier than the
-   * request (`sinceIso`), counts. System wake turns never do. Returns an excerpt for audit posts.
+   * W4 connector writes): only a running turn the person's own message started strictly after the
+   * request (`sinceIso`, required) counts. System wake turns never do. Returns an excerpt for audit posts.
    */
   requirePersonTurnConfirmation(sessionId: string | null | undefined, sinceIso: string | null | undefined, actionLabel: string): string {
     const turn = sessionId ? this.activeTurn(sessionId) : null;
     const since = sinceIso ? Date.parse(sinceIso) : Number.NaN;
     const started = turn ? turnStartedMs(turn) : Number.NaN;
-    if (!turn || turn.origin !== 'person' || !Number.isFinite(started) || (Number.isFinite(since) && !(started >= since))) {
+    // Strictly later than the request (as SwarmService does): a turn that started in the same
+    // millisecond could be the one that raised the request, so it can never approve it.
+    if (!turn || turn.origin !== 'person' || !Number.isFinite(started) || !Number.isFinite(since) || !(started > since)) {
       throw new WorkstreamError(
         'operation_rejected',
-        `${actionLabel}需要人的确认：只有人在主对话里亲自发来的、不早于该请求的消息这一轮才算数；系统唤醒的回合不能代替人确认。请先把要点讲给人，等人回复后再调用。`,
+        `${actionLabel}需要人的确认：只有人在主对话里亲自发来的、晚于该请求的消息这一轮才算数；系统唤醒的回合不能代替人确认。请先把要点讲给人，等人回复后再调用。`,
         { reason: 'person_turn_required' },
       );
     }
@@ -408,7 +410,17 @@ export class WorkstreamService {
       ...(args.policyCap !== undefined ? { policyCap: args.policyCap as 'workspace-write' | 'full-auto' } : {}),
       taskId,
     });
-    const agent = this.store.insertAgent(ws.id, prepared);
+    let agent: WorkstreamAgent;
+    try {
+      agent = this.store.insertAgent(ws.id, prepared);
+    } catch (error) {
+      if (prepared.workspaceMode === 'worktree' && prepared.worktreePath) {
+        const orphan = { ...prepared, workspaceMode: 'worktree', worktreePath: prepared.worktreePath, branch: prepared.branch ?? null,
+          ownsBranch: prepared.ownsBranch ?? false, baseCommit: prepared.baseCommit ?? null, repoId: prepared.repoId ?? null } as WorkstreamAgent;
+        await this.runner.removeWorkspace(ws, orphan).catch((cleanup) => console.warn('[workstream] could not remove an orphaned worktree:', cleanup));
+      }
+      throw error;
+    }
     if (task) {
       this.tasks.updateTask(ws.id, task.id, {
         assigneeAgentId: agent.id,
@@ -516,7 +528,9 @@ export class WorkstreamService {
       throw new WorkstreamError('operation_rejected', `@${target.handle} 是嵌套 Swarm 成员：请用 post_message @成员名 在 Swarm 看板上沟通。`);
     }
 
+    this.store.assertWritable(ws.id);
     let agent = target;
+    let acknowledged = false;
     const ackToken = str(args.acknowledgeUnknownOutcome);
     if (ackToken && agent.lastOutcomeUnknown) {
       const measured = await this.measure(agent);
@@ -527,6 +541,7 @@ export class WorkstreamService {
         throw await this.outcomeRefusal(this.store.getAgent(ws.id, agent.id) ?? agent, `${ack.message}（旧 ackToken 已作废）`, ack.code);
       }
       agent = ack.agent;
+      acknowledged = true;
     }
     const gate = this.store.checkAgentWake(ws.id, agent.id, agent.archived ? 'revive' : 'message');
     if (!gate.allowed) {
@@ -541,11 +556,11 @@ export class WorkstreamService {
     }
     this.store.appendBoardEvent(ws.id, {
       kind: 'agent-message', from, to: [agent.handle], taskId: agent.taskId,
-      summary: `${revived ? '（复活）' : ''}${ackToken ? '（核验后续做）' : ''}${excerpt(message, 7_900)}`,
+      summary: `${revived ? '（复活）' : ''}${acknowledged ? '（核验后续做）' : ''}${excerpt(message, 7_900)}`,
       refs: agent.taskId ? [{ type: 'task', value: agent.taskId }] : [],
     });
     const queued = this.runner.enqueueMessage(ws.id, agent.id, `[from @${from}] ${message}`);
-    return { delivered: 'queued', to: agent.handle, agentId: agent.id, status: queued.status, revived, acknowledged: Boolean(ackToken) };
+    return { delivered: 'queued', to: agent.handle, agentId: agent.id, status: queued.status, revived, acknowledged };
   }
 
   /**
@@ -554,6 +569,7 @@ export class WorkstreamService {
    */
   async archiveAgent(caller: WorkstreamCaller, args: Record<string, unknown>): Promise<Record<string, unknown>> {
     const ws = this.requireWorkstream(caller.workstreamId);
+    this.store.assertWritable(ws.id);
     const agent = this.resolveAgent(ws.id, args.sessionId ?? args.agentId);
     if (agent.role === 'orchestrator') throw new WorkstreamError('invalid_argument', 'Orchestrator 不能被归档。');
     if (agent.role === 'swarm-member' || agent.role === 'blind-reviewer') {
@@ -596,11 +612,13 @@ export class WorkstreamService {
    * One-time grant of a paused sub-agent's request: from the UI (the person) or relayed in chat by
    * the Orchestrator inside a later person turn. Hard boundaries never reach a pending request.
    */
-  grantAgentPermission(workstreamId: string, requestId: string, via: { via: 'ui' } | { via: 'chat'; sessionId: string | null }): Record<string, unknown> {
+  grantAgentPermission(
+    workstreamId: string, agentId: string, requestId: string, via: { via: 'ui' } | { via: 'chat'; sessionId: string | null },
+  ): Record<string, unknown> {
     const found = this.runner.findPermissionRequest(requestId);
-    if (!found || found.request.workstreamId !== workstreamId) throw new WorkstreamError('not_found', `没有编号为 ${requestId} 的权限请求。`);
+    if (!found || found.request.workstreamId !== workstreamId || found.request.agentId !== agentId) throw new WorkstreamError('not_found', `没有编号为 ${requestId} 的权限请求。`);
     const words = via.via === 'chat' ? this.requirePersonTurnConfirmation(via.sessionId, found.request.at, '放行权限') : null;
-    const result = this.runner.grantOnce(requestId, via.via);
+    const result = this.runner.grantOnce(requestId, via.via, agentId);
     this.store.appendBoardEvent(workstreamId, {
       kind: 'agent-message', from: 'user', to: [found.request.handle],
       summary: `人${via.via === 'chat' ? `在主对话中同意（「${words}」）` : '在界面上'}放行一次 @${found.request.handle}：${result.granted}${result.retryNeeded ? '（请重试这一步）' : ''}`,
@@ -611,9 +629,9 @@ export class WorkstreamService {
     return { granted: result.granted, requestId, retryNeeded: result.retryNeeded };
   }
 
-  denyAgentPermission(workstreamId: string, requestId: string, reason = '人拒绝了这个请求。'): boolean {
+  denyAgentPermission(workstreamId: string, agentId: string, requestId: string, reason = '人拒绝了这个请求。'): boolean {
     const found = this.runner.findPermissionRequest(requestId);
-    if (!found || found.request.workstreamId !== workstreamId) return false;
+    if (!found || found.request.workstreamId !== workstreamId || found.request.agentId !== agentId) return false;
     return this.runner.settle(requestId, 'decline', 'ui', reason);
   }
 
@@ -850,8 +868,8 @@ export class WorkstreamService {
       if (standalone) {
         const requestId = str(args.request) ?? '';
         return caller.role === 'user'
-          ? this.grantAgentPermission(caller.workstreamId, requestId, { via: 'ui' })
-          : this.grantAgentPermission(caller.workstreamId, requestId, { via: 'chat', sessionId: caller.sessionId });
+          ? this.grantAgentPermission(caller.workstreamId, standalone.id, requestId, { via: 'ui' })
+          : this.grantAgentPermission(caller.workstreamId, standalone.id, requestId, { via: 'chat', sessionId: caller.sessionId });
       }
     }
     return this.bridge.dispatch(caller, tool, args, signal);
