@@ -2785,6 +2785,7 @@ export interface WorkstreamSnapshot {
   docComments: SharedDocComment[];
   automations: Array<Record<string, unknown>>;
   swarms: Record<string, SwarmSummaryView>;
+  verifications?: OrchestrationVerificationRecord[];
   permissionRequests: WorkstreamPermissionRequestView[];
   orchestratorSessionId: string | null;
   readOnly: boolean;

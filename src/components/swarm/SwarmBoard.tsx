@@ -10,6 +10,7 @@ import {
   EMPTY_UNIFIED_BOARD_FILTER,
   filterUnifiedBoard,
   mergeUnifiedBoardEntries,
+  resolveComposerChannel,
   resolveStarModeBoardMessage,
   type UnifiedBoardEntry,
   type UnifiedBoardFilter,
@@ -219,6 +220,12 @@ function WorkstreamUnifiedBoard({
     () => (detail ? detail.session.channels.filter((c) => !c.archived).map((c) => c.name) : []),
     [detail],
   );
+  const activeSwarmId = detail?.session.id ?? null;
+  const effectiveChannel = resolveComposerChannel(channel, swarmChannels);
+
+  useEffect(() => {
+    setChannel((prev) => resolveComposerChannel(prev, swarmChannels));
+  }, [activeSwarmId, swarmChannels]);
 
   const starTargets = useMemo(
     () => ws.agents.filter((a) => (a.role === 'task-agent' || a.role === 'listener' || a.role === 'orchestrator') && a.archived !== 'computer-deleted'),
@@ -271,7 +278,8 @@ function WorkstreamUnifiedBoard({
     setSending(true);
     try {
       if (activeSwarm && detail) {
-        const res = await getSwarmTransport().post({ swarmId: detail.session.id, text, ...(channel !== 'main' ? { channel } : {}) });
+        const targetChannel = resolveComposerChannel(channel, swarmChannels);
+        const res = await getSwarmTransport().post({ swarmId: detail.session.id, text, ...(targetChannel !== 'main' ? { channel: targetChannel } : {}) });
         if (!res.ok) {
           onNotify?.(res.error);
           return;
@@ -399,7 +407,7 @@ function WorkstreamUnifiedBoard({
             readOnly
               ? '当前快照只读，不能发送消息'
               : activeSwarm
-                ? `向嵌套 Swarm #${channel} 发帖；@成员 可唤醒插话纠偏（Enter 发送）`
+                ? `向嵌套 Swarm #${effectiveChannel} 发帖；@成员 可唤醒插话纠偏（Enter 发送）`
                 : '星型模式：输入 @handle 消息内容 快速发给指定 Agent（受 I4 门禁保护，Enter 发送）'
           }
           onChange={(e) => setDraft(e.target.value)}
@@ -407,7 +415,7 @@ function WorkstreamUnifiedBoard({
         />
         <div className="swarm-board-composer-row">
           {activeSwarm && swarmChannels.length > 0 && (
-            <select value={channel} onChange={(e) => setChannel(e.target.value)} aria-label="发帖频道">
+            <select value={effectiveChannel} onChange={(e) => setChannel(e.target.value)} aria-label="发帖频道">
               {swarmChannels.map((c) => <option key={c} value={c}>#{c}</option>)}
             </select>
           )}
@@ -470,7 +478,11 @@ function S2SwarmBoard({
   const knownSeqs = useMemo(() => new Set(posts.map((p) => p.seq)), [posts]);
   const blindNames = useMemo(() => new Map(members.filter((m) => m.roleKind === 'blind-reviewer').map((m) => [m.id, m.cliId])), [members]);
   const team = teamMembers(members);
-  const channels = session.channels.filter((c) => !c.archived).map((c) => c.name);
+  const channels = useMemo(() => session.channels.filter((c) => !c.archived).map((c) => c.name), [session.channels]);
+  const effectiveChannel = resolveComposerChannel(channel, channels);
+  useEffect(() => {
+    setChannel((prev) => resolveComposerChannel(prev, channels));
+  }, [session.id, channels]);
   const filtered = filter !== EMPTY_FILTER && (filter.query || filter.channel || filter.member || filter.blind !== 'all');
 
   useLayoutEffect(() => {
@@ -496,7 +508,8 @@ function S2SwarmBoard({
     if (!text || sending) return;
     setSending(true);
     try {
-      const res = await getSwarmTransport().post({ swarmId: session.id, text, ...(channel !== 'main' ? { channel } : {}) });
+      const targetChannel = resolveComposerChannel(channel, channels);
+      const res = await getSwarmTransport().post({ swarmId: session.id, text, ...(targetChannel !== 'main' ? { channel: targetChannel } : {}) });
       if (!res.ok) {
         onNotify?.(res.error);
         return;
@@ -585,12 +598,12 @@ function S2SwarmBoard({
           value={draft}
           rows={2}
           disabled={detail.readOnly}
-          placeholder={detail.readOnly ? 'Swarm 状态只读' : `向 #${channel} 发帖；@成员 可唤醒插话纠偏（Enter 发送）`}
+          placeholder={detail.readOnly ? 'Swarm 状态只读' : `向 #${effectiveChannel} 发帖；@成员 可唤醒插话纠偏（Enter 发送）`}
           onChange={(e) => setDraft(e.target.value)}
           onKeyDown={onKeyDown}
         />
         <div className="swarm-board-composer-row">
-          <select value={channel} onChange={(e) => setChannel(e.target.value)} aria-label="发帖频道">
+          <select value={effectiveChannel} onChange={(e) => setChannel(e.target.value)} aria-label="发帖频道">
             {channels.map((c) => <option key={c} value={c}>#{c}</option>)}
           </select>
           <div className="swarm-mention-chips">

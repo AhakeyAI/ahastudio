@@ -339,9 +339,13 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
       return { verificationId: res.verificationId ?? null };
     }
     const task = input.targetType === 'task' ? service.tasks.readTask(ws.id, input.targetId) : null;
-    if (task && !task.swarmSessionId && task.assigneeAgentId) {
-      const res = await service.verifyAgent(ws, agentOf(ws.id, task.assigneeAgentId), 'person');
-      return { verificationId: res.verificationId ?? null };
+    if (task && !task.swarmSessionId) {
+      const standaloneAgent = (task.assigneeAgentId ? service.store.getAgent(ws.id, task.assigneeAgentId) : undefined)
+        ?? service.store.listAgents(ws.id).find((a) => a.taskId === task.id && !a.readOnly && Boolean(a.worktreePath));
+      if (standaloneAgent) {
+        const res = await service.verifyAgent(ws, standaloneAgent, 'person');
+        return { verificationId: res.verificationId ?? null };
+      }
     }
     const id = swarmTarget(ws.id, input.targetType, input.targetId);
     const caller: SwarmCaller = { swarmId: id, role: 'user', name: 'user', memberId: null };

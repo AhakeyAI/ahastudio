@@ -675,3 +675,125 @@ test('W2b review regressions: incremental board pagination >200 & >500 tail, cro
   assert.equal(m.formatSpaceActorLabel('wsa_b1', wsBAgents), '@bob');
   assert.equal(m.formatSpaceActorLabel('wsa_unknown', wsBAgents), 'wsa_unknown');
 });
+
+test('W2b review regressions (round 2): requestedDoc consume-once, Swarm channel reset, detached-HEAD canVerify & standalone verification status', () => {
+  // 1. requestedDoc consumes once and never replays on Docs tab remount or Workstream switch.
+  const req1 = { workstreamId: 'ws_1', path: 'setup-notes/env.md', heading: 'ports', nonce: 1 };
+  assert.equal(m.matchRequestedDocForWorkstream(req1, 'ws_2'), null, 'foreign Workstream must not consume ws_1 doc request');
+  assert.deepEqual(m.matchRequestedDocForWorkstream(req1, 'ws_1'), req1);
+  const afterConsume = m.consumeRequestedDoc(req1, 1);
+  assert.equal(afterConsume, null, 'consumed request is cleared immediately');
+  // A newer nonce must not be clobbered by a stale consume callback.
+  const req2 = { workstreamId: 'ws_1', path: 'README.md', heading: null, nonce: 2 };
+  assert.deepEqual(m.consumeRequestedDoc(req2, 1), req2);
+  // After consuming req1 and selecting another doc, remounting Docs tab stays on the user-selected doc.
+  const docs = [{ path: 'README.md' }, { path: 'setup-notes/env.md' }, { path: 'tasks/TASK-1/spec.md' }];
+  assert.equal(
+    m.resolveInitialDocPath({ requestedPath: afterConsume?.path ?? null, rememberedPath: 'tasks/TASK-1/spec.md', docs }),
+    'tasks/TASK-1/spec.md',
+  );
+  assert.equal(
+    m.resolveInitialDocPath({ requestedPath: null, rememberedPath: 'deleted.md', docs }),
+    'README.md',
+  );
+
+  // 2. Switching nested Swarms resets composer channel when the new Swarm lacks the previous channel.
+  assert.equal(m.resolveComposerChannel('frontend', ['main', 'backend']), 'main');
+  assert.equal(m.resolveComposerChannel('frontend', ['ops', 'qa']), 'ops');
+  assert.equal(m.resolveComposerChannel('frontend', ['main', 'frontend']), 'frontend');
+  assert.equal(m.resolveComposerChannel('frontend', []), 'main');
+
+  // 3. Standalone task on detached HEAD (worktreePath without branch) keeps Verify button enabled (`canVerify: true`).
+  const ws = makeWorkstream();
+  const head = 'abcdef1234567890abcdef1234567890abcdef12';
+  const detachedAgent = makeAgent('a_det', 'det', {
+    taskId: 'TASK-8',
+    workspaceMode: 'worktree',
+    worktreePath: '/wt/detached',
+    branch: null,
+  });
+  const detachedTask = makeTask('TASK-8', {
+    deliveryTarget: 'local-main',
+    assigneeAgentId: null, // resolved via taskId fallback too!
+    landingGate: makeGate({ status: 'awaiting_confirmation', headCommit: head, verificationId: 'wsver_1' }),
+  });
+
+  // 3a. Live `scope: 'worker'` verification record from WorkstreamSnapshot is matched and displayed.
+  const workerPassed = {
+    id: 'wsver_1',
+    scope: 'worker',
+    runId: 'ws_1',
+    dispatchId: 'a_det',
+    snapshotOid: head,
+    repoRootPath: '/repo/app',
+    status: 'passed',
+    results: [{ name: 'test', command: 'npm test', required: true, exitCode: 0, timedOut: false, durationMs: 1200, outputTail: '' }],
+    createdAt: '2026-12-06T10:00:00.000Z',
+    startedAt: '2026-12-06T10:00:01.000Z',
+    endedAt: '2026-12-06T10:00:02.000Z',
+    announcedAt: '2026-12-06T10:00:02.000Z',
+    hostId: 'local',
+  };
+  const resolvedDetached = m.resolveVisibleLandingGate({
+    workstreamMode: true,
+    readOnly: false,
+    workstream: ws,
+    tasks: [detachedTask],
+    agents: [detachedAgent],
+    verifications: [workerPassed],
+    selectedTaskId: 'TASK-8',
+  });
+  assert.equal(resolvedDetached?.targetType, 'task');
+  assert.equal(resolvedDetached?.integrationBranch, null);
+  assert.equal(resolvedDetached?.canVerify, true, 'detached HEAD worktree stays verifiable');
+  const summaryWithRecord = m.summarizeLandingGate(resolvedDetached);
+  assert.equal(summaryWithRecord.verification.status, 'passed');
+  assert.equal(summaryWithRecord.verification.record?.id, 'wsver_1');
+
+  // 3b. A newer rerun record for the same agent & head supersedes an older gate.verificationId.
+  const workerRerunRunning = {
+    ...workerPassed,
+    id: 'wsver_2',
+    status: 'running',
+    results: [],
+    createdAt: '2026-12-06T10:05:00.000Z',
+  };
+  const resolvedRerun = m.resolveVisibleLandingGate({
+    workstreamMode: true,
+    readOnly: false,
+    workstream: ws,
+    tasks: [detachedTask],
+    agents: [detachedAgent],
+    verifications: [workerPassed, workerRerunRunning],
+    selectedTaskId: 'TASK-8',
+  });
+  const summaryRerun = m.summarizeLandingGate(resolvedRerun);
+  assert.equal(summaryRerun.verification.status, 'running');
+  assert.equal(summaryRerun.verification.record?.id, 'wsver_2');
+
+  // 3c. After restart (in-memory verifications empty), a standalone task with gate.verificationId in awaiting_confirmation still reports 'passed' instead of 'none'.
+  const resolvedRestarted = m.resolveVisibleLandingGate({
+    workstreamMode: true,
+    readOnly: false,
+    workstream: ws,
+    tasks: [detachedTask],
+    agents: [detachedAgent],
+    verifications: [],
+    selectedTaskId: 'TASK-8',
+  });
+  const summaryRestarted = m.summarizeLandingGate(resolvedRestarted);
+  assert.equal(summaryRestarted.verification.status, 'passed');
+  assert.equal(summaryRestarted.verification.record, null);
+
+  // 3d. Deleted or read-only agent cannot be verified.
+  const deletedAgent = makeAgent('a_gone', 'gone', { taskId: 'TASK-8', archived: 'computer-deleted', branch: null });
+  const resolvedDeleted = m.resolveVisibleLandingGate({
+    workstreamMode: true,
+    readOnly: false,
+    workstream: ws,
+    tasks: [detachedTask],
+    agents: [deletedAgent],
+    selectedTaskId: 'TASK-8',
+  });
+  assert.equal(resolvedDeleted?.canVerify, false);
+});

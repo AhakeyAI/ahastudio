@@ -89,6 +89,8 @@ export interface WorkstreamAgentVerifierDeps {
    * was started (the agent may have been given another task since).
    */
   onSettled?: (input: { workstreamId: string; agentId: string; taskId: string | null; snapshotOid: string; record: OrchestrationVerificationRecord; summary: string }) => void;
+  /** Fires on queued / running / progress / settled transitions so the UI snapshot refreshes live. */
+  onChanged?: (workstreamId: string, reason: string) => void;
   /** Durable outbox of `_verify-*` worktree cleanups (ownership recorded before removal, retried on start). */
   outboxFile?: () => string;
   now?: () => number;
@@ -124,7 +126,9 @@ export class WorkstreamAgentVerifier {
         },
       },
       getConfig: (repo) => this.deps.getVerificationConfig(repo),
-      emitChanged: () => {},
+      emitChanged: (reason, runId) => {
+        if (runId) this.deps.onChanged?.(runId, reason);
+      },
       announceVerification: (record) => () => this.announce(record),
       retryHint: '修复后用 verify 重跑。',
       disposed: () => this.disposed,
@@ -225,6 +229,11 @@ export class WorkstreamAgentVerifier {
 
   latestFor(agentId: string): OrchestrationVerificationRecord | null {
     return this.store.listVerifications({ dispatchId: agentId }).sort((a, b) => a.createdAt.localeCompare(b.createdAt)).at(-1) ?? null;
+  }
+
+  /** All in-memory standalone verification records for a Workstream, sorted oldest to newest. */
+  listForWorkstream(workstreamId: string): OrchestrationVerificationRecord[] {
+    return this.store.listVerifications({ runId: workstreamId }).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
   }
 
   waitFor(id: string): Promise<OrchestrationVerificationRecord | undefined> {

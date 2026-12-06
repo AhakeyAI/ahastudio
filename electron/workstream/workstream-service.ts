@@ -244,7 +244,11 @@ export class WorkstreamService {
         getVerificationConfig: deps.getVerificationConfig,
         now,
         outboxFile: () => join(this.store.rootDir(), 'verify-cleanup-outbox.json'),
-        onSettled: ({ workstreamId, agentId, taskId, record, summary }) => this.onAgentVerificationSettled(workstreamId, agentId, taskId, record.id, summary),
+        onChanged: (workstreamId, reason) => {
+          if (!this.closed) this.store.notifyChanged(workstreamId, reason);
+        },
+        onSettled: ({ workstreamId, agentId, taskId, snapshotOid, record, summary }) =>
+          this.onAgentVerificationSettled(workstreamId, agentId, taskId, snapshotOid, record.id, summary),
       })
       : null;
   }
@@ -273,10 +277,31 @@ export class WorkstreamService {
     return this.runner.agentTimeline(agentId);
   }
 
-  private onAgentVerificationSettled(workstreamId: string, agentId: string, taskId: string | null, verificationId: string, summary: string): void {
+  private onAgentVerificationSettled(
+    workstreamId: string,
+    agentId: string,
+    taskId: string | null,
+    snapshotOid: string,
+    verificationId: string,
+    summary: string,
+  ): void {
     if (this.closed || this.store.isWorkstreamReadOnly(workstreamId)) return;
     const agent = this.store.getAgent(workstreamId, agentId);
     if (!agent) return;
+    if (taskId) {
+      const task = this.tasks.readTask(workstreamId, taskId);
+      if (
+        task &&
+        !task.swarmSessionId &&
+        task.landingGate &&
+        task.landingGate.status !== 'published' &&
+        (!task.landingGate.headCommit || task.landingGate.headCommit === snapshotOid)
+      ) {
+        this.tasks.updateTask(workstreamId, task.id, {
+          landingGate: { ...task.landingGate, verificationId },
+        });
+      }
+    }
     // Bound to the task the verification was started for, not the agent's task now.
     this.store.appendBoardEvent(workstreamId, {
       kind: 'verification', from: 'host', to: [agent.handle], taskId,

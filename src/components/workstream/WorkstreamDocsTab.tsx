@@ -22,6 +22,7 @@ import {
   computeSimpleLineDiff,
   formatSpaceActorLabel,
   matchHeadingAnchor,
+  resolveInitialDocPath,
 } from '../../lib/workstream-panel-model';
 import { TASK_STATUS_LABELS, TASK_STATUS_TONES } from '../../lib/workstream-ui-model';
 import type { SharedDocComment, SharedSpaceDocument, WorkstreamAgentView, WorkstreamTask } from '../../types';
@@ -55,6 +56,9 @@ export function WorkstreamDocsTab({
   agents = [],
   readOnly,
   requestedDoc,
+  onConsumeRequestedDoc,
+  initialSelectedPath,
+  onSelectPath,
   onOpenTask,
   onNotify,
 }: {
@@ -66,11 +70,18 @@ export function WorkstreamDocsTab({
   readOnly: boolean;
   /** External navigation target (e.g. clicking a `document://path#heading` chip). */
   requestedDoc?: { path: string; heading: string | null; nonce: number } | null;
+  /** Called once `requestedDoc` has been consumed so remounts never replay stale links. */
+  onConsumeRequestedDoc?: (nonce: number) => void;
+  /** Remembered selection for this Workstream across tab switches. */
+  initialSelectedPath?: string | null;
+  onSelectPath?: (path: string | null) => void;
   onOpenTask?: (taskId: string) => void;
   onNotify?: (message: string) => void;
 }) {
   const groups = useMemo(() => buildDocTreeGroups(docs, comments, tasks), [docs, comments, tasks]);
-  const [selectedPath, setSelectedPath] = useState<string | null>(() => requestedDoc?.path ?? docs[0]?.path ?? null);
+  const [selectedPath, setSelectedPath] = useState<string | null>(() =>
+    resolveInitialDocPath({ requestedPath: requestedDoc?.path, rememberedPath: initialSelectedPath, docs }),
+  );
   const [activeAnchor, setActiveAnchor] = useState<string | null>(() => requestedDoc?.heading ?? null);
   const [loaded, setLoaded] = useState<LoadedDoc | null>(null);
   const [loading, setLoading] = useState(false);
@@ -85,22 +96,42 @@ export function WorkstreamDocsTab({
   const [dispatchingId, setDispatchingId] = useState<string | null>(null);
   const previewRef = useRef<HTMLDivElement>(null);
   const loadSeqRef = useRef(0);
+  const pendingExternalPathRef = useRef<string | null>(requestedDoc?.path ?? null);
+  const onSelectPathRef = useRef(onSelectPath);
+  onSelectPathRef.current = onSelectPath;
 
-  // Follow external `document://path#heading` navigation requests.
+  // Follow external `document://path#heading` navigation requests and immediately mark consumed.
   useEffect(() => {
     if (!requestedDoc?.path) return;
+    pendingExternalPathRef.current = requestedDoc.path;
     setSelectedPath(requestedDoc.path);
     setActiveAnchor(requestedDoc.heading ?? null);
     setPreviewMode('render');
-  }, [requestedDoc?.nonce]);
+    onConsumeRequestedDoc?.(requestedDoc.nonce);
+  }, [requestedDoc?.nonce, onConsumeRequestedDoc]);
+
+  useEffect(() => {
+    onSelectPathRef.current?.(selectedPath);
+  }, [selectedPath]);
 
   // Keep a valid document selected when switching Workstreams or adding first doc,
   // without clobbering an explicit external `document://` target before docs refresh.
   useEffect(() => {
-    if (selectedPath && docs.some((d) => d.path.toLowerCase() === selectedPath.toLowerCase())) return;
-    if (selectedPath && requestedDoc?.path && selectedPath.toLowerCase() === requestedDoc.path.toLowerCase()) return;
+    if (selectedPath && docs.some((d) => d.path.toLowerCase() === selectedPath.toLowerCase())) {
+      if (pendingExternalPathRef.current?.toLowerCase() === selectedPath.toLowerCase()) {
+        pendingExternalPathRef.current = null;
+      }
+      return;
+    }
+    if (
+      selectedPath &&
+      pendingExternalPathRef.current &&
+      selectedPath.toLowerCase() === pendingExternalPathRef.current.toLowerCase()
+    ) {
+      return;
+    }
     setSelectedPath(docs[0]?.path ?? null);
-  }, [docs, selectedPath, requestedDoc?.path]);
+  }, [docs, selectedPath]);
 
   const currentDocMeta = useMemo(
     () => (selectedPath ? docs.find((d) => d.path.toLowerCase() === selectedPath.toLowerCase()) ?? null : null),
@@ -316,25 +347,35 @@ export function WorkstreamDocsTab({
               <ul className="ws-docs-list">
                 {group.items.map((item) => {
                   const active = currentDocMeta?.path === item.doc.path;
+                  const updater = formatSpaceActorLabel(item.doc.updatedByAgentId, agents);
                   return (
                     <li key={item.doc.id}>
                       <button
                         type="button"
                         className={`ws-docs-item${active ? ' is-active' : ''}`}
                         onClick={() => {
+                          pendingExternalPathRef.current = null;
+                          setActiveAnchor(null);
                           setSelectedPath(item.doc.path);
                           setPreviewMode('render');
                         }}
-                        title={`${item.doc.path} · v${item.doc.version} · 更新者 ${formatSpaceActorLabel(item.doc.updatedByAgentId, agents)}`}
+                        title={`${item.doc.path} · v${item.doc.version} · 更新者 ${updater}`}
                       >
-                        {docIcon(item.doc.mime)}
-                        <span className="ws-docs-item-name">{item.name}</span>
-                        <span className="swarm-chip swarm-tnum">v{item.doc.version}</span>
-                        {item.openComments > 0 && (
-                          <span className="swarm-chip is-warn swarm-tnum" title={`${item.openComments} 条未解决评论`}>
-                            <MessageSquare size={9} /> {item.openComments}
+                        <span className="ws-docs-item-icon">{docIcon(item.doc.mime)}</span>
+                        <span className="ws-docs-item-body">
+                          <span className="ws-docs-item-top">
+                            <span className="ws-docs-item-name">{item.name}</span>
                           </span>
-                        )}
+                          <span className="ws-docs-item-meta">
+                            <span className="swarm-chip swarm-tnum">v{item.doc.version}</span>
+                            <span className="ws-docs-item-updater">{updater}</span>
+                            {item.openComments > 0 && (
+                              <span className="swarm-chip is-warn swarm-tnum" title={`${item.openComments} 条未解决评论`}>
+                                <MessageSquare size={9} /> {item.openComments}
+                              </span>
+                            )}
+                          </span>
+                        </span>
                       </button>
                     </li>
                   );

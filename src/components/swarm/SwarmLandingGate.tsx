@@ -8,13 +8,20 @@ import {
   resolveVisibleLandingGate,
   summarizeLandingGate,
 } from '../../lib/workstream-panel-model';
-import type { OrchestrationReviewFinding, Workstream, WorkstreamAgentView, WorkstreamTask } from '../../types';
+import type {
+  OrchestrationReviewFinding,
+  OrchestrationVerificationRecord,
+  Workstream,
+  WorkstreamAgentView,
+  WorkstreamTask,
+} from '../../types';
 
 export interface WorkstreamLandingGateContext {
   workstreamId: string;
   workstream: Workstream | null;
   tasks: readonly WorkstreamTask[];
   agents?: readonly WorkstreamAgentView[];
+  verifications?: readonly OrchestrationVerificationRecord[];
   selectedTaskId?: string | null;
   readOnly: boolean;
 }
@@ -73,6 +80,7 @@ export function SwarmLandingGate({
         workstream: workstreamContext?.workstream ?? null,
         tasks: workstreamContext?.tasks ?? [],
         agents: workstreamContext?.agents,
+        verifications: workstreamContext?.verifications,
         selectedTaskId: workstreamContext?.selectedTaskId ?? null,
         swarmDetail: detail ?? null,
       }),
@@ -158,20 +166,23 @@ export function SwarmLandingGate({
         <div className="swarm-gate-detail">
           <section>
             <h5>
-              <GitBranch size={12} /> 集成分支
+              <span className="swarm-gate-heading-label"><GitBranch size={12} /> 集成分支</span>
               {workstreamContext && (
-                <span className="swarm-chip">
+                <span className="swarm-chip swarm-gate-target-chip" title={`${resolved.targetType === 'task' ? '独立任务' : '嵌套 Swarm'} · ${resolved.label}`}>
                   {resolved.targetType === 'task' ? '独立任务' : '嵌套 Swarm'} · {resolved.label}
                 </span>
               )}
             </h5>
-            <p>{gate.integration.branch ?? '还没有成员落盘'}{gate.integration.head ? ` @ ${gate.integration.head.slice(0, 10)}` : ''} · 已落盘 {gate.integration.landed} 次 → 目标 {resolved.targetBranch}</p>
+            <p>
+              {gate.integration.branch ?? (resolved.targetType === 'task' && resolved.canVerify ? 'detached HEAD（独立 worktree）' : '还没有成员落盘')}
+              {gate.integration.head ? ` @ ${gate.integration.head.slice(0, 10)}` : ''} · 已落盘 {gate.integration.landed} 次 → 目标 {resolved.targetBranch}
+            </p>
           </section>
           <section>
             <h5>
               <TestTube2 size={12} /> 宿主验证 <span className={`swarm-pill is-${tone(gate.verification.status)}`}>{VERIFY_LABELS[gate.verification.status] ?? gate.verification.status}</span>
               <span className="swarm-spacer" />
-              <button type="button" className="swarm-mini-btn" disabled={busy !== null || !resolved.integrationBranch || resolved.readOnly} onClick={() => void rerun()}>
+              <button type="button" className="swarm-mini-btn" disabled={busy !== null || !resolved.canVerify || resolved.readOnly} onClick={() => void rerun()}>
                 <RotateCw size={11} className={busy === 'verify' ? 'swarm-spin' : ''} /> 重跑
               </button>
             </h5>
@@ -186,6 +197,8 @@ export function SwarmLandingGate({
                 {record.error && <li className="is-bad">{record.error}</li>}
                 {record.results.length === 0 && !record.error && <li className="swarm-muted">快照 {record.snapshotOid.slice(0, 10)} · {VERIFY_LABELS[record.status]}</li>}
               </ul>
+            ) : gate.verification.status === 'passed' && raw.verificationId ? (
+              <p className="swarm-muted">已通过宿主验证（记录 {raw.verificationId}{gate.integration.head ? ` · 快照 ${gate.integration.head.slice(0, 10)}` : ''}）。</p>
             ) : <p className="swarm-muted">未配置或尚未运行；验证命令只在设置页的「宿主验证」里维护。</p>}
           </section>
           <section>

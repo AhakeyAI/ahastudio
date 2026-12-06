@@ -1,3 +1,4 @@
+import type { OrchestrationVerificationRecord } from '../orchestration/orchestration-types.js';
 import type { SnapshotPersistenceHealth } from '../persistence/versioned-snapshot-repository.js';
 import type { SwarmService } from '../swarm/swarm-service.js';
 import { listSwarmSummaries, type SwarmSummaryView } from '../swarm/swarm-view.js';
@@ -37,6 +38,8 @@ export interface WorkstreamSnapshotView {
   docComments: SharedDocComment[];
   automations: WorkstreamAutomation[];
   swarms: Record<string, SwarmSummaryView>;
+  /** Standalone task-agent host verification records for the active Workstream (in-memory). */
+  verifications: OrchestrationVerificationRecord[];
   permissionRequests: PendingPermissionRequest[];
   /** The resident Orchestrator conversation (AgentSessionManager id), when one exists. */
   orchestratorSessionId: string | null;
@@ -92,7 +95,7 @@ export async function buildWorkstreamSnapshot(
   const empty: WorkstreamSnapshotView = {
     workstreams, activeWorkstreamId: activeId, defaultWorkstreamId: service.store.getDefaultWorkstreamId(), summaries,
     tasks: [], unreadableTasks: [], agents: [], askUserQueue: [], docs: [], docComments: [], automations: [], swarms: {},
-    permissionRequests: [], orchestratorSessionId: null, readOnly: service.store.isReadOnly(),
+    verifications: [], permissionRequests: [], orchestratorSessionId: null, readOnly: service.store.isReadOnly(),
     persistenceHealth: pickPersistenceHealth(allHealth.index, undefined),
   };
   const active = activeId ? workstreams.find((w) => w.id === activeId) : undefined;
@@ -119,6 +122,7 @@ export async function buildWorkstreamSnapshot(
     docComments,
     automations: service.store.listAutomations(active.id),
     swarms,
+    verifications: service.verifier?.listForWorkstream(active.id) ?? [],
     permissionRequests: requests,
     orchestratorSessionId: opts.orchestratorSessionId?.(active.id) ?? null,
     readOnly: service.store.isWorkstreamReadOnly(active.id),

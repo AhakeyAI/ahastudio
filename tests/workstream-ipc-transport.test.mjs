@@ -434,3 +434,117 @@ test('W2b IPC & service: doc version history, dispatch-doc-comment, index persis
   assert.equal(snap.persistenceHealth?.status, 'read_only');
   assert.equal(snap.persistenceHealth?.readOnlyReason, 'newer_snapshot');
 });
+
+test('W2b IPC & snapshot: standalone detached-HEAD trigger-verification exposes verifications[] and links task.landingGate.verificationId', async (t) => {
+  const root = tmpDir(t, 'aha-ws-standalone-verify-');
+  const gitRepo = join(root, 'repo');
+  const wtPath = join(root, 'wt-detached');
+  mkdirSync(gitRepo, { recursive: true });
+  const git = (cwd, args) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+  git(gitRepo, ['init', '-b', 'main']);
+  git(gitRepo, ['config', 'user.email', 'test@example.com']);
+  git(gitRepo, ['config', 'user.name', 'Test User']);
+  writeFileSync(join(gitRepo, 'README.md'), 'hello\n', 'utf8');
+  git(gitRepo, ['add', '.']);
+  git(gitRepo, ['commit', '-m', 'init']);
+  const baseCommit = git(gitRepo, ['rev-parse', 'HEAD']);
+  git(gitRepo, ['worktree', 'add', '--detach', wtPath, baseCommit]);
+  writeFileSync(join(wtPath, 'work.txt'), 'detached change\n', 'utf8');
+  const { snapshotOid } = await captureWorkerSnapshotOid(wtPath);
+  assert.ok(snapshotOid);
+
+  const store = new WorkstreamStore({ rootDir: () => join(root, 'workstreams') });
+  store.load();
+  const space = new LocalSharedSpaceProvider({
+    workstreamsRoot: () => join(root, 'workstreams'),
+    assertWritable: (id) => store.assertWritable(id),
+  });
+  const service = new WorkstreamService({
+    store,
+    space,
+    launchDriver: async () => { throw new Error('unused'); },
+    getVerificationConfig: (repoRootPath) =>
+      repoRootPath.toLowerCase() === gitRepo.toLowerCase()
+        ? {
+            policy: 'required',
+            commands: [{ name: 'smoke', command: `"${process.execPath}" -e "process.exit(0)"`, required: true, timeoutMs: 30_000 }],
+            copyIgnored: [],
+          }
+        : null,
+  });
+  t.after(async () => { await service.close(); space.close(); store.close(); });
+
+  const ws = store.createWorkstream({
+    title: 'Standalone Verify WS',
+    goal: 'Verify detached worktree',
+    repos: [{ rootPath: gitRepo, defaultBranch: 'main' }],
+  });
+  const repoId = ws.repos[0].repoId;
+  const task = service.tasks.createTask(ws.id, {
+    title: 'Detached task',
+    repoId,
+    deliveryTarget: 'local-main',
+  });
+  // Intentionally omit task.assigneeAgentId and branch (detached HEAD) to verify fallback lookup + detached worktree verification.
+  const agent = store.insertAgent(ws.id, {
+    role: 'task-agent',
+    title: 'Detached Worker',
+    handle: 'detached',
+    cliId: 'codex',
+    repoId,
+    readOnly: false,
+    workspaceMode: 'worktree',
+    cwd: wtPath,
+    worktreePath: wtPath,
+    branch: null,
+    baseCommit,
+    taskId: task.id,
+  });
+  service.tasks.updateTask(ws.id, task.id, {
+    landingGate: {
+      status: 'awaiting_confirmation',
+      headCommit: snapshotOid,
+      verificationId: null,
+      blindReviewRequired: false,
+      blindReviewMemberId: null,
+      blindReviewStatus: 'skipped',
+      blindReviewCliId: null,
+      blindReviewSingleCli: false,
+      blindReviewFindings: [],
+      blindReviewSummary: null,
+      skipBlindReviewReason: 'test',
+      publishSummary: 'Detached summary',
+      publishedCommit: null,
+      publishedAt: null,
+    },
+  });
+
+  const ipc = captureIpc(t);
+  const reg = registerWorkstreamIpc(ipc.ctx, {
+    service,
+    orchestratorSessionId: () => null,
+    ensureOrchestratorSession: async () => 'orch-1',
+    sendToOrchestrator: async () => ({ accepted: true }),
+  });
+  t.after(() => reg.dispose());
+
+  const triggered = await ipc.invoke('trigger-verification', {
+    workstreamId: ws.id,
+    targetType: 'task',
+    targetId: task.id,
+  });
+  assert.equal(triggered.ok, true, triggered.error);
+  assert.ok(triggered.verificationId, 'returns verificationId');
+
+  const settled = await service.verifier.waitFor(triggered.verificationId);
+  assert.equal(settled?.status, 'passed');
+
+  const snapRes = await ipc.invoke('snapshot', { workstreamId: ws.id });
+  assert.equal(snapRes.ok, true);
+  assert.ok(
+    snapRes.snapshot.verifications.some((v) => v.id === triggered.verificationId && v.dispatchId === agent.id && v.status === 'passed'),
+    'Workstream snapshot exposes standalone worker verification record',
+  );
+  const updatedTask = snapRes.snapshot.tasks.find((tItem) => tItem.id === task.id);
+  assert.equal(updatedTask?.landingGate?.verificationId, triggered.verificationId, 'onAgentVerificationSettled links verificationId to task.landingGate');
+});

@@ -481,6 +481,16 @@ export async function loadWorkstreamBoardEvents(
   return { ok: true, events: merged.events, lastSeq: merged.lastSeq, headSeq };
 }
 
+/** Keeps the current Swarm composer channel if valid for the active Swarm; otherwise resets to `'main'` or the first channel. */
+export function resolveComposerChannel(
+  currentChannel: string,
+  availableChannels: readonly string[],
+): string {
+  if (availableChannels.length === 0) return 'main';
+  if (availableChannels.includes(currentChannel)) return currentChannel;
+  return availableChannels.includes('main') ? 'main' : availableChannels[0]!;
+}
+
 /** Replaces a leading `@handle` or prepends `@handle ` in the star-mode board composer. */
 export function applyStarModeMentionChip(draft: string, handle: string): string {
   const rest = draft.replace(/^\s*@[a-z][a-z0-9-]*[\s,，:：]*/i, '');
@@ -632,7 +642,47 @@ export function groupUnifiedMembers(
     .filter((group) => group.entries.length > 0);
 }
 
-// 4. Shared File Space Docs: directory tree, heading slugs, line diff ----------------------------
+// 4. Shared File Space Docs: directory tree, navigation state, heading slugs, line diff ---------
+
+export interface RequestedDocTarget {
+  workstreamId: string | null;
+  path: string;
+  heading: string | null;
+  nonce: number;
+}
+
+/** Returns `requested` only when it targets `activeWorkstreamId` (or has no explicit Workstream scope). */
+export function matchRequestedDocForWorkstream(
+  requested: RequestedDocTarget | null | undefined,
+  activeWorkstreamId: string | null | undefined,
+): RequestedDocTarget | null {
+  if (!requested || !activeWorkstreamId) return null;
+  if (requested.workstreamId && requested.workstreamId !== activeWorkstreamId) return null;
+  return requested;
+}
+
+/** Clears `current` once `WorkstreamDocsTab` has consumed `consumedNonce`, without discarding a newer request. */
+export function consumeRequestedDoc(
+  current: RequestedDocTarget | null,
+  consumedNonce: number,
+): RequestedDocTarget | null {
+  if (!current || current.nonce !== consumedNonce) return current;
+  return null;
+}
+
+/** Resolves the initial Docs tab selection on mount: explicit request > remembered doc (if present) > first doc. */
+export function resolveInitialDocPath(opts: {
+  requestedPath?: string | null;
+  rememberedPath?: string | null;
+  docs: readonly Pick<SharedSpaceDocument, 'path'>[];
+}): string | null {
+  if (opts.requestedPath) return opts.requestedPath;
+  if (opts.rememberedPath) {
+    const match = opts.docs.find((d) => d.path.toLowerCase() === opts.rememberedPath!.toLowerCase());
+    if (match) return match.path;
+  }
+  return opts.docs[0]?.path ?? null;
+}
 
 export interface DocTreeItem {
   doc: SharedSpaceDocument;
@@ -942,6 +992,10 @@ export interface ResolvedLandingGateTarget {
   label: string;
   targetBranch: string;
   integrationBranch: string | null;
+  /** True when host verification can be triggered (Swarm integration branch or standalone writable worktree, even on detached HEAD). */
+  canVerify: boolean;
+  /** Standalone writable agent owning the worktree when `targetType === 'task'`. */
+  agentId?: string | null;
   gate: SwarmLandingGate;
   verifications: readonly OrchestrationVerificationRecord[];
   posts: readonly SwarmPost[];
@@ -955,8 +1009,10 @@ export interface ConditionalLandingGateInput {
   readOnly: boolean;
   workstream: Workstream | null;
   tasks: readonly WorkstreamTask[];
-  /** Agents in the Workstream, used to display the real branch name for standalone tasks. */
+  /** Agents in the Workstream, used to resolve standalone branch / worktree availability. */
   agents?: readonly WorkstreamAgentView[];
+  /** Standalone task-agent host verification records from the Workstream snapshot. */
+  verifications?: readonly OrchestrationVerificationRecord[];
   /** Currently focused task (e.g. open TaskDetailTab or selected task). */
   selectedTaskId?: string | null;
   /** Active nested Swarm detail, if loaded. */
@@ -984,11 +1040,40 @@ function standaloneTaskHasChanges(task: WorkstreamTask): boolean {
   return Boolean(gate.headCommit) || gate.status !== 'idle';
 }
 
-function standaloneTaskBranch(task: WorkstreamTask, agents: readonly WorkstreamAgentView[] | undefined): string | null {
+function standaloneTaskAgent(
+  task: WorkstreamTask,
+  agents: readonly WorkstreamAgentView[] | undefined,
+): WorkstreamAgentView | null {
   if (!agents) return null;
-  const assignee = (task.assigneeAgentId ? agents.find((a) => a.id === task.assigneeAgentId) : undefined)
-    ?? agents.find((a) => a.taskId === task.id && !a.readOnly && Boolean(a.branch));
-  return assignee?.branch ?? null;
+  const direct = task.assigneeAgentId ? agents.find((a) => a.id === task.assigneeAgentId) : undefined;
+  if (direct && !direct.readOnly && Boolean(direct.worktreePath || direct.branch)) return direct;
+  return agents.find((a) => a.taskId === task.id && !a.readOnly && Boolean(a.worktreePath || a.branch))
+    ?? direct
+    ?? null;
+}
+
+function canVerifyStandaloneAgent(agent: WorkstreamAgentView | null): boolean {
+  return Boolean(
+    agent &&
+    !agent.readOnly &&
+    agent.archived !== 'computer-deleted' &&
+    agent.workspaceMode === 'worktree' &&
+    agent.worktreePath,
+  );
+}
+
+function standaloneTaskVerifications(
+  task: WorkstreamTask,
+  agent: WorkstreamAgentView | null,
+  verifications: readonly OrchestrationVerificationRecord[] | undefined,
+): OrchestrationVerificationRecord[] {
+  if (!verifications || verifications.length === 0) return [];
+  const gateVerId = task.landingGate?.verificationId ?? null;
+  return verifications.filter(
+    (v) =>
+      (gateVerId !== null && v.id === gateVerId) ||
+      (agent !== null && v.dispatchId === agent.id),
+  );
 }
 
 function repoDefaultBranch(workstream: Workstream | null, repoId: string | null): string {
@@ -1015,6 +1100,7 @@ export function resolveVisibleLandingGate(input: ConditionalLandingGateInput): R
       label: session.title,
       targetBranch: session.targetBranch,
       integrationBranch: session.integrationBranch,
+      canVerify: Boolean(session.integrationBranch),
       gate: session.landingGate,
       verifications,
       posts,
@@ -1039,6 +1125,7 @@ export function resolveVisibleLandingGate(input: ConditionalLandingGateInput): R
         label: `${selected.id} · ${selected.title}`,
         targetBranch: swarmDetail.session.targetBranch,
         integrationBranch: swarmDetail.session.integrationBranch,
+        canVerify: Boolean(swarmDetail.session.integrationBranch),
         gate: swarmDetail.session.landingGate,
         verifications: swarmDetail.verifications,
         posts: swarmDetail.posts,
@@ -1047,14 +1134,17 @@ export function resolveVisibleLandingGate(input: ConditionalLandingGateInput): R
       };
     }
     if (!standaloneTaskHasChanges(selected)) return null;
+    const agent = standaloneTaskAgent(selected, input.agents);
     return {
       targetType: 'task',
       targetId: selected.id,
       label: `${selected.id} · ${selected.title}`,
       targetBranch: repoDefaultBranch(input.workstream, selected.repoId),
-      integrationBranch: standaloneTaskBranch(selected, input.agents),
+      integrationBranch: agent?.branch ?? null,
+      canVerify: canVerifyStandaloneAgent(agent),
+      agentId: agent?.id ?? null,
       gate: selected.landingGate!,
-      verifications: [],
+      verifications: standaloneTaskVerifications(selected, agent, input.verifications),
       posts: [],
       readOnly: input.readOnly,
     };
@@ -1072,6 +1162,7 @@ export function resolveVisibleLandingGate(input: ConditionalLandingGateInput): R
         label: ownerTask ? `${ownerTask.id} · ${ownerTask.title}` : swarmDetail.session.title,
         targetBranch: swarmDetail.session.targetBranch,
         integrationBranch: swarmDetail.session.integrationBranch,
+        canVerify: Boolean(swarmDetail.session.integrationBranch),
         gate: swarmDetail.session.landingGate,
         verifications: swarmDetail.verifications,
         posts: swarmDetail.posts,
@@ -1089,14 +1180,17 @@ export function resolveVisibleLandingGate(input: ConditionalLandingGateInput): R
       standaloneTaskHasChanges(t),
   );
   if (!standaloneCandidate) return null;
+  const agent = standaloneTaskAgent(standaloneCandidate, input.agents);
   return {
     targetType: 'task',
     targetId: standaloneCandidate.id,
     label: `${standaloneCandidate.id} · ${standaloneCandidate.title}`,
     targetBranch: repoDefaultBranch(input.workstream, standaloneCandidate.repoId),
-    integrationBranch: standaloneTaskBranch(standaloneCandidate, input.agents),
+    integrationBranch: agent?.branch ?? null,
+    canVerify: canVerifyStandaloneAgent(agent),
+    agentId: agent?.id ?? null,
     gate: standaloneCandidate.landingGate!,
-    verifications: [],
+    verifications: standaloneTaskVerifications(standaloneCandidate, agent, input.verifications),
     posts: [],
     readOnly: input.readOnly,
   };
@@ -1127,16 +1221,39 @@ const GATE_STAGE_LABELS: Record<SwarmLandingGate['status'], string> = {
 export function summarizeLandingGate(target: ResolvedLandingGateTarget): NormalizedGateSummary {
   const gate = target.gate;
   const head = gate.headCommit;
-  const record = (gate.verificationId ? target.verifications.find((v) => v.id === gate.verificationId) : undefined)
-    ?? [...target.verifications].reverse().find((v) => v.scope === 'run' && (!head || v.snapshotOid === head))
-    ?? null;
+  const byId = gate.verificationId
+    ? target.verifications.find((v) => v.id === gate.verificationId) ?? null
+    : null;
+  const latestMatching = [...target.verifications]
+    .reverse()
+    .find((v) => {
+      if (target.targetType === 'task') {
+        const matchesScope = v.scope === 'worker' || v.scope === 'run';
+        const matchesAgent = !target.agentId || v.dispatchId === target.agentId;
+        return matchesScope && matchesAgent && (!head || v.snapshotOid === head);
+      }
+      return v.scope === 'run' && (!head || v.snapshotOid === head);
+    }) ?? null;
+  // For standalone tasks, a newer in-progress or rerun verification on the same head supersedes an older `gate.verificationId`.
+  const record = target.targetType === 'task'
+    ? (latestMatching && (!byId || latestMatching.createdAt >= byId.createdAt) ? latestMatching : byId)
+    : (byId ?? latestMatching);
+  const inferredPassed =
+    !record &&
+    Boolean(gate.verificationId) &&
+    (gate.status === 'blind_reviewing' ||
+      gate.status === 'ready' ||
+      gate.status === 'awaiting_confirmation' ||
+      gate.status === 'published');
+  const verificationStatus: NormalizedGateSummary['verification']['status'] =
+    record?.status ?? (gate.status === 'verifying' ? 'running' : inferredPassed ? 'passed' : 'none');
   const findings = gate.blindReviewFindings ?? [];
   const landed = target.posts.length > 0
     ? target.posts.filter((p) => p.from === 'host' && /^\s*\[landed\]/.test(p.text)).length
     : head ? 1 : 0;
   return {
     integration: { branch: target.integrationBranch, head, landed },
-    verification: { status: record?.status ?? (gate.status === 'verifying' ? 'running' : 'none'), record },
+    verification: { status: verificationStatus, record },
     blind: {
       status: gate.blindReviewStatus,
       cli: gate.blindReviewCliId,

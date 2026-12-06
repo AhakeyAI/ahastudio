@@ -22,6 +22,8 @@
   --sw-bad-soft: var(--aha-danger-soft, rgba(217, 45, 32, 0.12));
   --sw-info: var(--aha-info, #2563eb);
   --sw-info-soft: var(--aha-info-soft, rgba(37, 99, 235, 0.12));
+  --sw-blind: #7c3aed;
+  --sw-blind-soft: rgba(124, 58, 237, 0.12);
   --sw-mono: var(--wrp-mono, 'Cascadia Mono', 'Consolas', 'Menlo', monospace);
   --sw-r: var(--aha-r-md, 10px);
   --ws-surface: var(--sw-surface);
@@ -34,6 +36,26 @@
   --ws-accent: var(--sw-warn);
   --ws-accent-soft: var(--sw-warn-soft);
   color: var(--sw-ink);
+}
+
+.local-terminal-workspace[data-appearance="dark"] .swarm-panel,
+.local-terminal-workspace[data-appearance="dark"] .swarm-dock,
+.local-terminal-workspace[data-appearance="dark"] .swarm-member-session {
+  --sw-faint: #7c8490;
+  --sw-ok: #34c97a;
+  --sw-ok-soft: rgba(52, 201, 122, 0.16);
+  --sw-warn: #f5a524;
+  --sw-warn-soft: rgba(245, 165, 36, 0.16);
+  --sw-bad: #f87171;
+  --sw-bad-soft: rgba(248, 113, 113, 0.16);
+  --sw-info: #6cb0f6;
+  --sw-info-soft: rgba(108, 176, 246, 0.18);
+  --sw-blind: #c4b5fd;
+  --sw-blind-soft: rgba(196, 181, 253, 0.18);
+}
+
+.local-terminal-workspace[data-appearance="dark"] .swarm-btn.is-armed {
+  color: #0a1f14;
 }
 
 .swarm-panel { position: relative; display: flex; flex-direction: column; height: 100%; min-height: 0; background: var(--sw-bg); }
@@ -72,7 +94,7 @@
 .swarm-eyebrow { font-size: 10.5px; letter-spacing: 0.08em; color: var(--sw-muted); font-weight: 600; }
 .swarm-chip { display: inline-flex; align-items: center; gap: 3px; padding: 0 6px; border-radius: 999px; background: var(--sw-chip); color: var(--sw-muted); font-size: 10.5px; line-height: 17px; font-weight: 500; white-space: nowrap; }
 .swarm-chip.is-warn { background: var(--sw-warn-soft); color: var(--sw-warn); }
-.swarm-chip.is-blind { background: rgba(124, 58, 237, 0.12); color: #7c3aed; }
+.swarm-chip.is-blind { background: var(--sw-blind-soft); color: var(--sw-blind); }
 .swarm-chip.is-auto { background: var(--sw-ok-soft); color: var(--sw-ok); }
 .swarm-pill { display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 999px; font-size: 11px; line-height: 17px; white-space: nowrap; background: var(--sw-chip); color: var(--sw-muted); }
 .swarm-pill.is-ok { background: var(--sw-ok-soft); color: var(--sw-ok); }
@@ -191,7 +213,7 @@
 .swarm-post + .swarm-post { border-top: 1px solid var(--sw-line); }
 .swarm-post.is-highlighted { background: var(--sw-info-soft); }
 .swarm-post.is-host .swarm-post-text { color: var(--sw-muted); }
-.swarm-post.is-blind { box-shadow: inset 2px 0 0 #7c3aed; }
+.swarm-post.is-blind { box-shadow: inset 2px 0 0 var(--sw-blind); }
 .swarm-post-main { flex: 1; min-width: 0; }
 .swarm-post-main header { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 12.5px; }
 .swarm-post-main header b { color: var(--sw-ink-strong); }
@@ -296,7 +318,9 @@
 .swarm-gate-chips { display: inline-flex; gap: 4px; flex-wrap: wrap; }
 .swarm-gate-detail { max-height: 46vh; overflow: auto; padding: 10px 12px 2px; border-bottom: 1px solid var(--sw-line); }
 .swarm-gate-detail section { margin-bottom: 12px; }
-.swarm-gate-detail h5 { display: flex; align-items: center; gap: 6px; margin: 0 0 5px; font-size: 12px; font-weight: 650; color: var(--sw-ink-strong); }
+.swarm-gate-detail h5 { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 6px; margin: 0 0 5px; font-size: 12px; font-weight: 650; color: var(--sw-ink-strong); min-width: 0; }
+.swarm-gate-heading-label { display: inline-flex; align-items: center; gap: 5px; flex: none; white-space: nowrap; }
+.swarm-gate-target-chip { display: inline-block; max-width: 100%; min-width: 0; overflow: hidden; text-overflow: ellipsis; vertical-align: middle; }
 .swarm-gate-detail p { margin: 0 0 4px; font-size: 12px; color: var(--sw-ink); line-height: 1.5; overflow-wrap: anywhere; }
 .swarm-gate-results { margin: 0; padding: 0; list-style: none; font-size: 12px; }
 .swarm-gate-results li { display: flex; flex-wrap: wrap; gap: 4px 8px; padding: 3px 0; }
@@ -383,13 +407,16 @@
   container-name: ws-panel;
 }
 
-/* Keep Workstream status pills theme-aligned in both light and dark right-panel themes. */
+/* Keep Workstream status pills and dots theme-aligned in both light and dark right-panel themes. */
 .swarm-panel .ws-status.ws-tone-active { background: var(--sw-info-soft); color: var(--sw-info); }
-.swarm-panel .ws-status.ws-tone-active .ws-dot { background: var(--sw-info); }
+.swarm-panel .ws-status.ws-tone-active .ws-dot,
+.swarm-panel .ws-dot.ws-tone-active { background: var(--sw-info); }
 .swarm-panel .ws-status.ws-tone-review { background: var(--sw-warn-soft); color: var(--sw-warn); }
-.swarm-panel .ws-status.ws-tone-review .ws-dot { background: var(--sw-warn); }
+.swarm-panel .ws-status.ws-tone-review .ws-dot,
+.swarm-panel .ws-dot.ws-tone-review { background: var(--sw-warn); }
 .swarm-panel .ws-status.ws-tone-done { background: var(--sw-ok-soft); color: var(--sw-ok); }
-.swarm-panel .ws-status.ws-tone-done .ws-dot { background: var(--sw-ok); }
+.swarm-panel .ws-status.ws-tone-done .ws-dot,
+.swarm-panel .ws-dot.ws-tone-done { background: var(--sw-ok); }
 
 .ws-nested-swarm-picker {
   max-width: 140px;
@@ -913,7 +940,7 @@
 }
 .ws-docs-tree {
   flex: 0 0 auto;
-  max-height: 168px;
+  max-height: 184px;
   overflow-y: auto;
   padding: 8px 10px;
   border-bottom: 1px solid var(--sw-line);
@@ -948,10 +975,10 @@
 .ws-docs-list { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 2px; }
 .ws-docs-item {
   display: flex;
-  align-items: center;
-  gap: 5px;
+  align-items: flex-start;
+  gap: 6px;
   width: 100%;
-  padding: 4px 7px;
+  padding: 5px 7px;
   border: 0;
   border-radius: 6px;
   background: transparent;
@@ -967,7 +994,44 @@
   color: var(--sw-ink-strong);
   font-weight: 600;
 }
+.ws-docs-item-icon {
+  display: inline-flex;
+  align-items: center;
+  margin-top: 2px;
+  color: var(--sw-muted);
+  flex: none;
+}
+.ws-docs-item.is-active .ws-docs-item-icon { color: var(--sw-info); }
+.ws-docs-item-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.ws-docs-item-top {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
 .ws-docs-item-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ws-docs-item-meta {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  font-size: 10.5px;
+  font-weight: 400;
+  color: var(--sw-muted);
+}
+.ws-docs-item-updater {
   flex: 1;
   min-width: 0;
   overflow: hidden;

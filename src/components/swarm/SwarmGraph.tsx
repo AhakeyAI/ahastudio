@@ -500,7 +500,16 @@ function HiveView({
 }) {
   const cells = hiveLayout(groups, HEX, 0, 0);
   const labels = cells.labels ?? [];
-  const xs = [...cells.map((c) => c.x), ...labels.map((l) => l.x + (l.anchor === 'start' ? 90 : l.anchor === 'end' ? -90 : 0))];
+  const xs = [
+    ...cells.map((c) => c.x),
+    ...labels.flatMap((l) =>
+      l.anchor === 'start'
+        ? [l.x, l.x + 150]
+        : l.anchor === 'end'
+          ? [l.x - 150, l.x]
+          : [l.x - 95, l.x + 95],
+    ),
+  ];
   const ys = [...cells.map((c) => c.y), ...labels.map((l) => l.y)];
   const pad = HEX + 16;
   const minX = Math.min(...xs) - pad;

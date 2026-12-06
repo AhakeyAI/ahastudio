@@ -1,13 +1,16 @@
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { Clock, Layers, Network } from 'lucide-react';
 import { swarmClient } from '../../lib/swarm-client';
 import { teamMembers } from '../../lib/swarm-view-model';
 import { workstreamClient } from '../../lib/workstream-client';
 import { getWorkstreamTransport } from '../../lib/workstream-transport';
 import {
+  consumeRequestedDoc,
   loadWorkstreamBoardEvents,
+  matchRequestedDocForWorkstream,
   mergeUnifiedBoardEntries,
   overviewAttentionBadgeCount,
+  type RequestedDocTarget,
 } from '../../lib/workstream-panel-model';
 import type {
   SwarmSummaryView,
@@ -163,12 +166,20 @@ function WorkstreamFusedPanel({
     onActiveTabChange?.(next);
   };
   const [chosenSwarmId, setChosenSwarmId] = useState<string | null>(null);
-  const [requestedDoc, setRequestedDoc] = useState<{ workstreamId: string | null; path: string; heading: string | null; nonce: number } | null>(null);
+  const [requestedDoc, setRequestedDoc] = useState<RequestedDocTarget | null>(null);
   const [boardEvents, setBoardEvents] = useState<WorkstreamBoardEvent[]>([]);
   const boardReqSeqRef = useRef(0);
   const boardEventsRef = useRef<WorkstreamBoardEvent[]>([]);
   const boardLastSeqRef = useRef(0);
   const docNonceRef = useRef(0);
+  const lastConsumedReqNonceRef = useRef<number | null>(null);
+  const onConsumeWorkstreamRequestRef = useRef(onConsumeWorkstreamRequest);
+  onConsumeWorkstreamRequestRef.current = onConsumeWorkstreamRequest;
+  const lastSelectedDocByWsRef = useRef<Record<string, string>>({});
+
+  const handleConsumeRequestedDoc = useCallback((nonce: number) => {
+    setRequestedDoc((prev) => consumeRequestedDoc(prev, nonce));
+  }, []);
 
   const activeWorkstreamId = snapshot?.activeWorkstreamId ?? null;
   const activeSpace = (activeWorkstreamId ? spaces[activeWorkstreamId] : null) ?? snapshot;
@@ -180,6 +191,8 @@ function WorkstreamFusedPanel({
   // Follow external tab / document navigation requests (e.g. clicking a `document://` chip).
   useEffect(() => {
     if (!workstreamRequest) return;
+    if (lastConsumedReqNonceRef.current === workstreamRequest.nonce) return;
+    lastConsumedReqNonceRef.current = workstreamRequest.nonce;
     if (workstreamRequest.tab) setTab(workstreamRequest.tab);
     if (workstreamRequest.docPath) {
       setTab('docs');
@@ -191,8 +204,8 @@ function WorkstreamFusedPanel({
         nonce: docNonceRef.current,
       });
     }
-    onConsumeWorkstreamRequest?.(workstreamRequest.nonce);
-  }, [workstreamRequest?.nonce, onConsumeWorkstreamRequest]);
+    onConsumeWorkstreamRequestRef.current?.(workstreamRequest.nonce);
+  }, [workstreamRequest?.nonce]);
 
   // Reset nested Swarm manual selection when switching Workstreams or receiving explicit Swarm request.
   useEffect(() => {
@@ -290,6 +303,7 @@ function WorkstreamFusedPanel({
   const agents = activeSpace?.agents ?? [];
   const docs = activeSpace?.docs ?? [];
   const docComments = activeSpace?.docComments ?? [];
+  const verifications = activeSpace?.verifications ?? [];
   const readOnly = Boolean(activeSpace?.readOnly);
 
   const swarmTaskId = useMemo(
@@ -409,7 +423,10 @@ function WorkstreamFusedPanel({
             role="tab"
             aria-selected={tab === item.id}
             className={tab === item.id ? 'is-active' : ''}
-            onClick={() => setTab(item.id)}
+            onClick={() => {
+              if (item.id !== 'docs') setRequestedDoc(null);
+              setTab(item.id);
+            }}
           >
             {item.label}
             {item.count !== undefined && (
@@ -482,7 +499,13 @@ function WorkstreamFusedPanel({
             tasks={tasks}
             agents={agents}
             readOnly={readOnly}
-            requestedDoc={requestedDoc && (!requestedDoc.workstreamId || requestedDoc.workstreamId === activeWorkstream.id) ? requestedDoc : null}
+            requestedDoc={matchRequestedDocForWorkstream(requestedDoc, activeWorkstream.id)}
+            onConsumeRequestedDoc={handleConsumeRequestedDoc}
+            initialSelectedPath={lastSelectedDocByWsRef.current[activeWorkstream.id] ?? null}
+            onSelectPath={(path) => {
+              if (path) lastSelectedDocByWsRef.current[activeWorkstream.id] = path;
+              else delete lastSelectedDocByWsRef.current[activeWorkstream.id];
+            }}
             onOpenTask={handleOpenTask}
             onNotify={onNotify}
           />
@@ -509,6 +532,7 @@ function WorkstreamFusedPanel({
           workstream: activeWorkstream,
           tasks,
           agents,
+          verifications,
           selectedTaskId,
           readOnly,
         }}
