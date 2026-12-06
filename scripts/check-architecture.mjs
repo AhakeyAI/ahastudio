@@ -83,6 +83,9 @@ export const SWARM_ALLOWED_ORCHESTRATION_KERNELS = new Set([
   'orchestration-types',
 ]);
 
+/** Same allowlist under its platform-wide name: `electron/workstream/` shares it with `electron/swarm/`. */
+export const GOLDEN_KERNEL_ORCHESTRATION_MODULES = SWARM_ALLOWED_ORCHESTRATION_KERNELS;
+
 /**
  * Small pure helper modules in `electron/orchestration/` that Golden Kernels may internally depend
  * on, without exposing legacy v1 orchestration runtime/store/service logic.
@@ -92,6 +95,10 @@ export const GOLDEN_KERNEL_INTERNAL_HELPERS = new Set([
   'codex-thread-history',
   'worker-brief-context',
 ]);
+
+function isWorkstreamTarget(target) {
+  return target === 'electron/workstream' || target.startsWith('electron/workstream/');
+}
 
 function stripModuleExt(pathText) {
   return pathText.replace(/\.(ts|tsx|mts|cts|js|mjs|cjs)$/, '');
@@ -218,12 +225,42 @@ function extractStringSetLiteral(sourceText, varName) {
   return new Set(items);
 }
 
+// Read literal declarations without executing the MCP server or its imports.
+function workstreamToolNames(file, declarationName) {
+  if (!existsSync(file)) return null;
+  const source = ts.createSourceFile(file, readFileSync(file, 'utf8'), ts.ScriptTarget.Latest, true);
+  for (const statement of source.statements.filter(ts.isVariableStatement)) {
+    const decl = statement.declarationList.declarations.find((d) => d.name.getText(source) === declarationName);
+    let value = decl?.initializer;
+    if (!value) continue;
+    while (ts.isAsExpression(value) || ts.isSatisfiesExpression(value) || ts.isParenthesizedExpression(value)) value = value.expression;
+    if (declarationName === 'TOOL_DEFS') {
+      if (!ts.isObjectLiteralExpression(value)) return null;
+      const names = [];
+      for (const prop of value.properties) {
+        if (!ts.isPropertyAssignment(prop) || !(ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name))) return null;
+        names.push(prop.name.text);
+      }
+      return new Set(names);
+    }
+    if (ts.isArrayLiteralExpression(value) && value.elements.every(ts.isStringLiteral)) {
+      return new Set(value.elements.map((name) => name.text));
+    }
+  }
+  return null;
+}
+
 export function checkArchitecture({ repoRoot, trackedFiles } = {}) {
   const root = repoRoot ?? join(dirname(fileURLToPath(import.meta.url)), '..');
   const violations = [];
   const rel = (full) => relative(root, full).replace(/\\/g, '/');
 
-  const checkHeadlessTargetBoundary = (fullPath, imp, label, { allowInternalHelpers = false, forbidSwarm = false } = {}) => {
+  const checkHeadlessTargetBoundary = (
+    fullPath,
+    imp,
+    label,
+    { allowInternalHelpers = false, forbidSwarm = false, forbidWorkstream = false } = {},
+  ) => {
     if (/^electron(?:\/|$)/.test(imp.specifier) || imp.specifier === 'node:sqlite') {
       violations.push(`${rel(fullPath)}:${imp.line}: ${label} must not import ${imp.specifier}`);
       return;
@@ -234,7 +271,9 @@ export function checkArchitecture({ repoRoot, trackedFiles } = {}) {
     }
     const target = resolveRepoRelativeTarget(root, fullPath, imp.specifier);
     if (!target) return;
-    if (forbidSwarm && (target === 'electron/swarm' || target.startsWith('electron/swarm/'))) {
+    if (forbidWorkstream && isWorkstreamTarget(target)) {
+      violations.push(`${rel(fullPath)}:${imp.line}: ${label} must not import Workstream module "${imp.specifier}" (one-way DAG).`);
+    } else if (forbidSwarm && (target === 'electron/swarm' || target.startsWith('electron/swarm/'))) {
       violations.push(`${rel(fullPath)}:${imp.line}: ${label} must not import Swarm module "${imp.specifier}".`);
     } else if (target === 'electron/main' || target === 'electron/ipc' || target.startsWith('electron/ipc/')) {
       violations.push(`${rel(fullPath)}:${imp.line}: ${label} must not import main/IPC module "${imp.specifier}".`);
@@ -270,6 +309,7 @@ export function checkArchitecture({ repoRoot, trackedFiles } = {}) {
           checkHeadlessTargetBoundary(fullPath, imp, `Golden kernel module "${orchRelStem}"`, {
             allowInternalHelpers: true,
             forbidSwarm: true,
+            forbidWorkstream: true,
           });
           continue;
         }
@@ -280,6 +320,11 @@ export function checkArchitecture({ repoRoot, trackedFiles } = {}) {
         if (target && (target === 'electron/swarm' || target.startsWith('electron/swarm/'))) {
           violations.push(
             `${rel(fullPath)}:${imp.line}: Legacy orchestration module "${name}" must not import Swarm module "${imp.specifier}".`,
+          );
+        }
+        if (target && isWorkstreamTarget(target)) {
+          violations.push(
+            `${rel(fullPath)}:${imp.line}: Legacy orchestration module "${name}" must not import Workstream module "${imp.specifier}".`,
           );
         }
       }
@@ -312,6 +357,7 @@ export function checkArchitecture({ repoRoot, trackedFiles } = {}) {
         checkHeadlessTargetBoundary(fullPath, imp, label, {
           allowInternalHelpers: true,
           forbidSwarm: true,
+          forbidWorkstream: true,
         });
       }
     }
@@ -326,6 +372,23 @@ export function checkArchitecture({ repoRoot, trackedFiles } = {}) {
         checkHeadlessTargetBoundary(fullPath, imp, 'swarm', {
           allowInternalHelpers: false,
           forbidSwarm: false,
+          forbidWorkstream: true,
+        });
+      }
+    }
+  }
+
+  // 1d. Workstreams platform (`electron/workstream/`): headless purity + the same Golden Kernel
+  // allowlist; it may import `electron/swarm/*` one way (nested Swarm bridge, swarm-autonomy).
+  const workstreamDir = join(root, 'electron', 'workstream');
+  if (existsSync(workstreamDir)) {
+    for (const fullPath of walkSourceFiles(workstreamDir)) {
+      const text = readFileSync(fullPath, 'utf8');
+      for (const imp of collectImports(fullPath, text)) {
+        checkHeadlessTargetBoundary(fullPath, imp, 'workstream', {
+          allowInternalHelpers: false,
+          forbidSwarm: false,
+          forbidWorkstream: false,
         });
       }
     }
@@ -373,6 +436,22 @@ export function checkArchitecture({ repoRoot, trackedFiles } = {}) {
         violations.push(
           `CLI IDEMPOTENT_ACTIONS is out of sync with request-idempotency.ts (missingInCli=[${missingInCli.join(', ')}], extraInCli=[${extraInCli.join(', ')}]).`,
         );
+      }
+    }
+  }
+
+  const workstreamMcp = join(workstreamDir, 'workstream-mcp-server.cjs');
+  const workstreamPermissions = join(workstreamDir, 'workstream-permissions.ts');
+  if (existsSync(workstreamMcp) || existsSync(workstreamPermissions)) {
+    const tools = workstreamToolNames(workstreamMcp, 'TOOL_DEFS');
+    const permissions = workstreamToolNames(workstreamPermissions, 'WORKSTREAM_TOOL_NAMES');
+    if (!tools || !permissions) {
+      violations.push('Workstream MCP requires literal TOOL_DEFS and WORKSTREAM_TOOL_NAMES declarations.');
+    } else {
+      const missing = [...tools].filter((name) => !permissions.has(name));
+      const extra = [...permissions].filter((name) => !tools.has(name));
+      if (missing.length || extra.length) {
+        violations.push(`Workstream MCP permissions out of sync: missing=[${missing}], extra=[${extra}].`);
       }
     }
   }

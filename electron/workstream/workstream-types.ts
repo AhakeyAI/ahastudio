@@ -1,0 +1,403 @@
+import type { AgentSessionPolicy } from '../orchestration/agent-session-driver.js';
+import type { PendingBaseSyncConflict } from '../orchestration/worker-base-sync.js';
+import type { SwarmLandingGate } from '../swarm/swarm-types.js';
+
+/**
+ * Workstreams platform domain model (docs/workstreams-plan-a-architecture.md §4.1). Every persisted
+ * entity carries `hostId` (`'local'` today) and ISO-8601 timestamps; in-repo paths are POSIX-relative.
+ */
+export type HostId = 'local' | (string & {});
+
+/** One local Git repository mounted into a Workstream (a Workstream binds 1..N repos). */
+export interface WorkstreamRepoBinding {
+  /** Stable short id, e.g. "repo_ahastudio". */
+  repoId: string;
+  label: string;
+  /** Absolute local Git root path. */
+  rootPath: string;
+  defaultBranch: string;
+  hostId: HostId;
+  addedAt: string;
+}
+
+/** Workstream autonomy policy, capped by the app-level settings (I3) and aligned with S2.5. */
+export interface WorkstreamAutonomyConfig {
+  /** Writable code tasks always get their own worktree (I1). */
+  isolateWritableTasks: boolean;
+  /** Cross-CLI exit blind review before landing on the local target branch (I5). */
+  defaultBlindReview: boolean;
+  /** Permission ceiling inherited by sub-agents; fed to swarm-autonomy.ts. */
+  memberCeiling: {
+    policy: AgentSessionPolicy;
+    network: boolean;
+  };
+  /** Mirrors S2.5 `settings.swarmAutoTeam` (default true). */
+  autoTeamForComplexTasks: boolean;
+  /** Mirrors S2.5 `settings.swarmAutoCleanup` (default true). */
+  autoCleanupAfterPublish: boolean;
+  /** Read-only external connectors enabled for this Workstream, e.g. ['github']. */
+  enabledReadConnectors: string[];
+  /** Idle sub-agent dormancy delay in ms (default 5 minutes). */
+  idleDormancyMs: number;
+  /** Soft turn-count warning line for one nested Swarm. */
+  swarmMaxTurnsWarning: number;
+}
+
+/** Workstream aggregate root. */
+export interface Workstream {
+  /** e.g. "ws_a1b2c3d4e5f6". */
+  id: string;
+  title: string;
+  /** Long-lived mission statement. */
+  goal: string;
+  status: 'active' | 'paused' | 'archived';
+  /** True only for the built-in 「未分类 Workstream」 that hosts quick and migrated sessions (D1). */
+  isDefault: boolean;
+  repos: WorkstreamRepoBinding[];
+  /** Optional default repo so single-repo flows need not pass `repoId`. */
+  primaryRepoId: string | null;
+  /** WorkstreamAgent.id of the single resident Orchestrator (default CLI `codex`, D6). */
+  orchestratorAgentId: string;
+  /** Fixed Orchestrator working directory; never drifts with sidebar repo switches (D6). */
+  orchestratorCwd: string;
+  /** Nested SwarmSession ids (records live in swarm-state.json). */
+  swarmSessionIds: string[];
+  autonomy: WorkstreamAutonomyConfig;
+  /** Monotonic counter for TASK-1, TASK-2, ... */
+  nextTaskNumber: number;
+  /** Monotonic sequence for the unified Workstream board. */
+  nextBoardSeq: number;
+  createdAt: string;
+  updatedAt: string;
+  archivedAt: string | null;
+  hostId: HostId;
+}
+
+export type WorkstreamAgentRole =
+  | 'orchestrator'
+  | 'task-agent'
+  | 'swarm-member'
+  | 'blind-reviewer'
+  | 'listener';
+
+/** External run state: running / pending (queued for delivery) / idle (zero-cost standby). */
+export type WorkstreamAgentStatus = 'idle' | 'pending' | 'running';
+
+/** Blocks only this agent, never the rest of the Workstream (I7). */
+export type WorkstreamWaitingOn = 'permission' | 'ask-user' | null;
+
+export type WorkstreamArchiveState = 'computer-kept' | 'computer-deleted';
+
+export type AgentWorkspaceMode = 'worktree' | 'inherit' | 'none';
+
+/** Host-measured snapshot that a crash-recovery `ackToken` is bound to (§5.1, I4). */
+export interface WorkstreamOutcomeSnapshot {
+  worktreeHead: string | null;
+  dirtyHash: string | null;
+  timelineSeq: number;
+}
+
+export interface WorkstreamOutcomeInspection extends WorkstreamOutcomeSnapshot {
+  ackToken: string;
+  inspectedAt: string;
+}
+
+export interface WorkstreamAgent {
+  /** e.g. "wsa_..." (also the sessionId used by SendMessage). */
+  id: string;
+  workstreamId: string;
+  role: WorkstreamAgentRole;
+  title: string;
+  /** Unique lowercase @handle within the Workstream. */
+  handle: string;
+  status: WorkstreamAgentStatus;
+  waitingOn: WorkstreamWaitingOn;
+  archived?: WorkstreamArchiveState;
+  archivedAt?: string | null;
+  cliId: string;
+  model: string | null;
+  effort: string | null;
+  /** Optional tighter cap; may only be below `autonomy.memberCeiling.policy`. */
+  policyCap?: 'workspace-write' | 'full-auto';
+  /** Every CLI that ever wrote code in this agent's workspace, for I5 reviewer avoidance. */
+  authorCliHistory: string[];
+  readOnly: boolean;
+  repoId: string | null;
+  workspaceMode: AgentWorkspaceMode;
+  cwd: string;
+  worktreePath: string | null;
+  branch: string | null;
+  ownsBranch: boolean;
+  baseCommit: string | null;
+  pendingConflicts: PendingBaseSyncConflict[];
+  /** e.g. "TASK-3". */
+  taskId: string | null;
+  /** Non-null when role is 'swarm-member' | 'blind-reviewer'. */
+  swarmSessionId: string | null;
+  swarmMemberId: string | null;
+  providerSessionId: string | null;
+  /** Sticky crash flag (I4): only a person ack or a matching `ackToken` clears it; archiving never does. */
+  lastOutcomeUnknown: boolean;
+  /** One-time inspection token, issued only while `lastOutcomeUnknown` is true. */
+  outcomeInspection?: WorkstreamOutcomeInspection | null;
+  lastError: string | null;
+  lastTurnText: string | null;
+  turnCount: number;
+  pendingMessageCount: number;
+  hostId: HostId;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** First-class task; `workstreams/<wsId>/tasks/<taskId>/task.json` is its only source of truth. */
+export type WorkstreamTaskStatus = 'todo' | 'in_progress' | 'in_review' | 'done' | 'canceled';
+
+export type WorkstreamTaskLink =
+  | { kind: 'session'; sessionId: string; label?: string }
+  | { kind: 'pr'; prUrl: string; title?: string; state?: 'open' | 'merged' | 'closed' }
+  | { kind: 'document'; path: string; label?: string }
+  | { kind: 'url'; url: string; label?: string }
+  | { kind: 'experiment'; path: string; label?: string }
+  | { kind: 'swarm'; swarmSessionId: string; label?: string };
+
+export type WorkstreamTaskFieldValue = string | number | boolean | null;
+
+export type WorkstreamTaskDeliveryTarget = 'local-main' | 'pr-only' | 'none';
+
+export interface WorkstreamTask {
+  /** e.g. "TASK-3". */
+  id: string;
+  workstreamId: string;
+  title: string;
+  /** Markdown spec, acceptance criteria and updates. */
+  notes: string;
+  status: WorkstreamTaskStatus;
+  /** Optional free-form stage label, e.g. "scoping" | "implementing" | "verifying". */
+  stage?: string;
+  /** Extra structured fields such as priority, severity, dedupeKey, sourceAlertId. */
+  fields?: Record<string, WorkstreamTaskFieldValue>;
+  executionMode: 'standalone' | 'swarm';
+  repoId: string | null;
+  assigneeAgentId: string | null;
+  swarmSessionId?: string | null;
+  deliveryTarget: WorkstreamTaskDeliveryTarget;
+  landingGate?: SwarmLandingGate | null;
+  links: WorkstreamTaskLink[];
+  createdBySessionId: string | null;
+  createdAt: string;
+  updatedAt: string;
+  completedAt: string | null;
+  /** Soft-delete marker: hidden from default listings, number never reused. */
+  deletedAt?: string | null;
+}
+
+/** Non-blocking AskUser queue (I7). */
+export interface AskUserOption {
+  label: string;
+  description: string;
+}
+
+export interface AskUserQuestionItem {
+  /** Short chip label, <= 12 chars. */
+  header: string;
+  question: string;
+  /** 1-4 sentences explaining the stakes and the interim work. */
+  context: string;
+  multiSelect: boolean;
+  options: AskUserOption[];
+}
+
+export type AskUserAnswers = Record<number, { selectedLabels: string[]; customText?: string }>;
+
+export interface AskUserQueueItem {
+  /** e.g. "ask_...". */
+  id: string;
+  workstreamId: string;
+  askedByAgentId: string;
+  taskId: string | null;
+  status: 'pending' | 'answered' | 'superseded' | 'dismissed';
+  supersededById?: string | null;
+  questions: AskUserQuestionItem[];
+  answers?: AskUserAnswers;
+  createdAt: string;
+  answeredAt: string | null;
+}
+
+/** Shared File Space document metadata with optimistic versioning (I8). */
+export type SharedDocMime =
+  | 'text/markdown'
+  | 'text/plain'
+  | 'application/json'
+  | 'image/png'
+  | 'image/jpeg'
+  | 'image/gif'
+  | 'image/webp'
+  | 'application/pdf'
+  | 'application/zip';
+
+export const SHARED_DOC_TEXT_MIMES: ReadonlySet<SharedDocMime> = new Set<SharedDocMime>([
+  'text/markdown',
+  'text/plain',
+  'application/json',
+]);
+
+export const SHARED_DOC_MIMES: ReadonlySet<SharedDocMime> = new Set<SharedDocMime>([
+  ...SHARED_DOC_TEXT_MIMES,
+  'image/png',
+  'image/jpeg',
+  'image/gif',
+  'image/webp',
+  'application/pdf',
+  'application/zip',
+]);
+
+export interface SharedSpaceDocument {
+  /** Stable doc id, e.g. "doc_...". */
+  id: string;
+  workstreamId: string;
+  /** Logical POSIX path inside the space, e.g. "setup-notes/env.md". */
+  path: string;
+  mime: SharedDocMime;
+  sizeBytes: number;
+  /** Monotonic positive integer starting at 1. */
+  version: number;
+  sha256: string;
+  createdByAgentId: string | 'user';
+  updatedByAgentId: string | 'user';
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SharedDocComment {
+  id: string;
+  docPath: string;
+  /** Optional quoted snippet or heading slug. */
+  anchorText?: string;
+  /** 'user' or an agent handle. */
+  author: 'user' | string;
+  body: string;
+  status: 'open' | 'resolved';
+  createdAt: string;
+  resolvedAt: string | null;
+}
+
+/** Alias kept for callers that name it after the space. */
+export type SharedSpaceComment = SharedDocComment;
+
+/** Unified board event (Workstream lifecycle events plus projected Swarm posts). */
+export type WorkstreamBoardEventKind =
+  | 'task-transition'
+  | 'agent-message'
+  | 'agent-outcome'
+  | 'swarm-post'
+  | 'ask-user'
+  | 'doc-published'
+  | 'verification'
+  | 'blind-review'
+  | 'landing'
+  | 'automation-run';
+
+export interface WorkstreamBoardEvent {
+  /** Monotonic per Workstream. */
+  seq: number;
+  workstreamId: string;
+  kind: WorkstreamBoardEventKind;
+  taskId: string | null;
+  swarmSessionId: string | null;
+  /** Original #seq when projected from a SwarmPost. */
+  swarmSeq?: number;
+  /** 'workstream' or a Swarm channel name. */
+  channel: string;
+  /** 'user' | 'host' | agent handle. */
+  from: string;
+  to?: string[];
+  summary: string;
+  refs: Array<{ type: 'task' | 'doc' | 'seq' | 'pr'; value: string }>;
+  /** Enforces I5 visibility isolation. */
+  blindScopeAgentId?: string;
+  createdAt: string;
+}
+
+/** Automations and resident listener cursors (W4). */
+export type AutomationTrigger =
+  | { type: 'cron'; expression: string; timezone?: string }
+  | { type: 'interval'; everyMs: number }
+  | { type: 'manual' };
+
+export type AutomationDeliveryMode =
+  | { mode: 'standalone' }
+  | { mode: 'deliver-to-session'; targetAgentId: string };
+
+export interface WorkstreamAutomation {
+  id: string;
+  workstreamId: string;
+  name: string;
+  description: string;
+  enabled: boolean;
+  trigger: AutomationTrigger;
+  delivery: AutomationDeliveryMode;
+  /** Optional local read-only probe; only a non-empty delta wakes the LLM. */
+  preflightScriptPath?: string | null;
+  promptTemplate: string;
+  cliId: string;
+  model: string | null;
+  readOnly: boolean;
+  maxConsecutiveFailures: number;
+  consecutiveFailures: number;
+  lastRunAt: string | null;
+  lastRunStatus: 'ok' | 'noop' | 'failed' | null;
+  nextRunAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ListenerCursorState {
+  automationId: string;
+  workstreamId: string;
+  /** Opaque cursor, e.g. last processed PR update time, alert id or log byte offset. */
+  cursor: string | null;
+  seenFingerprints: Record<string, {
+    firstSeenAt: string;
+    lastSeenAt: string;
+    linkedTaskId: string | null;
+    lastResolvedAt: string | null;
+  }>;
+  updatedAt: string;
+}
+
+/** Persisted shape of `workstreams/index.json`. */
+export interface WorkstreamIndexState {
+  version: number;
+  workstreamIds: string[];
+  activeWorkstreamId: string | null;
+  defaultWorkstreamId: string | null;
+}
+
+/** Persisted shape of `workstreams/<id>/workstream.json`. */
+export interface WorkstreamPersistedState {
+  version: number;
+  workstream: Workstream;
+  agents: WorkstreamAgent[];
+  askUserQueue: AskUserQueueItem[];
+  automations: WorkstreamAutomation[];
+}
+
+export type WorkstreamErrorCode =
+  | 'invalid_argument'
+  | 'not_found'
+  | 'duplicate'
+  | 'state_read_only'
+  | 'outcome_unknown_requires_ack'
+  | 'agent_deleted';
+
+export class WorkstreamError extends Error {
+  readonly code: WorkstreamErrorCode;
+  readonly data?: Record<string, unknown>;
+
+  constructor(code: WorkstreamErrorCode, message: string, data?: Record<string, unknown>) {
+    super(message);
+    this.name = 'WorkstreamError';
+    this.code = code;
+    this.data = data;
+  }
+}
