@@ -70,7 +70,7 @@ import { AgentStatusBadge, useAgentStatuses } from './AgentStatusBadge';
 import { AgentSessionView } from './AgentSessionView';
 import type { WorktreeHostActions } from './GitWorktreesPanel';
 import type { AgentPromptTarget } from './PanelPreview';
-import { clampRightPanelWidth, WorkspaceRightPanel, type RightPanelTab } from './WorkspaceRightPanel';
+import { clampRightPanelWidth, WorkspaceRightPanel, type RightPanelTab, type WorkstreamRightNavRequest } from './WorkspaceRightPanel';
 import { OPEN_SWARM_EVENT } from '../lib/swarm-client';
 import {
   OPEN_WORKSTREAM_AGENT_EVENT,
@@ -89,7 +89,6 @@ import {
   workstreamFolders,
 } from '../lib/workstream-ui-model';
 import { WorkstreamSidebarSwitcher } from './workstream/WorkstreamSidebarSwitcher';
-import { WorkstreamPeekDrawer, type WorkstreamPeekRequest } from './workstream/WorkstreamPeekDrawer';
 import './local-terminal-workspace.css';
 
 function readDirectories(): string[] {
@@ -160,7 +159,7 @@ export function LocalTerminalWorkspace({
   const [toast, setToast] = useState<string | null>(null);
   const [pendingClosePane, setPendingClosePane] = useState<{ windowId: string; leafId: string } | null>(null);
   const [rightPanel, setRightPanel] = useState(() => localStorage.getItem('aha.rightPanel.open') === '1');
-  const [peek, setPeek] = useState<WorkstreamPeekRequest | null>(null);
+  const [workstreamNavRequest, setWorkstreamNavRequest] = useState<WorkstreamRightNavRequest | null>(null);
   const [swarmRequest, setSwarmRequest] = useState<{ swarmId?: string; memberId?: string; nonce: number }>();
   const [rightTab, setRightTab] = useState<RightPanelTab>(readRightPanelTab);
   const [rightWidth, setRightWidth] = useState(() =>
@@ -652,13 +651,22 @@ export function LocalTerminalWorkspace({
       changeRightTab('swarm');
       toggleRightPanel(true);
     };
-    // Task / document / agent chips: open the right panel (its Workstream tabs arrive in W2b).
+    // Task / document / agent chips and tool cards route directly to the right-panel Workstream tabs.
     const onOpenWorkstream = (event: Event) => {
       const detail = (event as CustomEvent<{ taskId?: string; path?: string; heading?: string | null; agentId?: string; workstreamId?: string | null }>).detail ?? {};
       const workstreamId = detail.workstreamId ?? null;
-      if (detail.taskId) setPeek({ kind: 'task', workstreamId, taskId: detail.taskId });
-      else if (detail.path) setPeek({ kind: 'doc', workstreamId, path: detail.path, heading: detail.heading ?? null });
-      else if (detail.agentId) setPeek({ kind: 'agent', workstreamId, agentId: detail.agentId });
+      const nonce = Date.now();
+      if (detail.taskId) {
+        setWorkstreamNavRequest({ kind: 'task', workstreamId, taskId: detail.taskId, nonce });
+      } else if (detail.path) {
+        setWorkstreamNavRequest({ kind: 'doc', workstreamId, path: detail.path, heading: detail.heading ?? null, nonce });
+      } else if (detail.agentId) {
+        setWorkstreamNavRequest({ kind: 'agent', workstreamId, agentId: detail.agentId, nonce });
+      } else {
+        return;
+      }
+      changeRightTab('swarm');
+      toggleRightPanel(true);
     };
     window.addEventListener(OPEN_ORCHESTRATION_BOARD_EVENT, onOpenBoard);
     window.addEventListener(OPEN_SWARM_EVENT, onOpenSwarm);
@@ -1309,6 +1317,7 @@ export function LocalTerminalWorkspace({
       {rightPanel && (
         <WorkspaceRightPanel
           swarmRequest={swarmRequest}
+          workstreamNavRequest={workstreamNavRequest}
           activeSessionId={activeIsSession ? active?.workerId : undefined}
           cwd={panelCwd}
           tab={rightTab}
@@ -1397,7 +1406,6 @@ export function LocalTerminalWorkspace({
             </div>
           </div>
         )}
-        {peek && <WorkstreamPeekDrawer request={peek} onClose={() => setPeek(null)} />}
         {toast && (
           <div className="terminal-workspace-toast" role="status">
             {toast}

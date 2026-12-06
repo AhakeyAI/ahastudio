@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative } from 'node:path';
 import { durableWriteTempPath, writeFileDurableSync } from '../persistence/durable-file-write.js';
 import { VersionedSnapshotRepository } from '../persistence/versioned-snapshot-repository.js';
@@ -8,6 +8,7 @@ import {
   SHARED_SPACE_CONFLICTS_DIRNAME,
   SHARED_SPACE_MANIFEST_FILENAME,
   SHARED_SPACE_MAX_DOC_BYTES,
+  SHARED_SPACE_VERSIONS_DIRNAME,
   type SharedDocWriteResult,
   type SharedSpaceProvider,
 } from './shared-space-provider.js';
@@ -23,6 +24,8 @@ import {
 
 export const SHARED_SPACE_DIRNAME = 'space';
 export const SHARED_SPACE_MANIFEST_VERSION = 1;
+const MAX_VERSION_SNAPSHOT_BYTES = 512 * 1024;
+const MAX_STORED_VERSIONS = 10;
 /** Default single-read text budget for MCP `SpaceDoc(read)` (§5.2.2: 24 KiB). */
 export const DEFAULT_SPACE_DOC_READ_MAX_BYTES = 24 * 1024;
 
@@ -514,6 +517,56 @@ export class LocalSharedSpaceProvider implements SharedSpaceProvider {
         };
   }
 
+  /** Saves a lightweight snapshot of the prior text version under `.versions/<docId>/v<N>.txt` for UI diffing. */
+  private archivePreviousTextVersion(entry: SpaceEntry, previous: SharedSpaceDocument, file: string): void {
+    if (!SHARED_DOC_TEXT_MIMES.has(previous.mime) || previous.sizeBytes > MAX_VERSION_SNAPSHOT_BYTES) return;
+    try {
+      const priorBytes = this.readFile(file);
+      if (priorBytes.length > MAX_VERSION_SNAPSHOT_BYTES) return;
+      const target = this.safeSegments(entry, [SHARED_SPACE_VERSIONS_DIRNAME, previous.id, `v${previous.version}.txt`]);
+      if (!target) return;
+      mkdirSync(dirname(target), { recursive: true });
+      writeFileDurableSync(durableWriteTempPath(target), target, priorBytes);
+      // Trim older snapshots beyond MAX_STORED_VERSIONS.
+      const dir = dirname(target);
+      const versions = readdirSync(dir)
+        .map((name) => ({ name, num: /^v(\d+)\.txt$/.exec(name)?.[1] ? Number(/^v(\d+)\.txt$/.exec(name)![1]) : -1 }))
+        .filter((item) => item.num > 0)
+        .sort((a, b) => a.num - b.num);
+      for (const stale of versions.slice(0, Math.max(0, versions.length - MAX_STORED_VERSIONS))) {
+        rmSync(join(dir, stale.name), { force: true });
+      }
+    } catch {
+      // Best-effort history archive: never block a document update.
+    }
+  }
+
+  /** Lists stored prior text versions for a document (oldest to newest), for UI version Diff. */
+  listDocVersions(workstreamId: string, docPath: string): Array<{ version: number; text: string }> {
+    const entry = this.open(workstreamId);
+    const doc = entry.docs.get(docKey(String(docPath)));
+    if (!doc || !SHARED_DOC_TEXT_MIMES.has(doc.mime)) return [];
+    const dir = this.safeSegments(entry, [SHARED_SPACE_VERSIONS_DIRNAME, doc.id]);
+    if (!dir || !existsSync(dir)) return [];
+    try {
+      return readdirSync(dir)
+        .map((name) => ({ name, version: /^v(\d+)\.txt$/.exec(name)?.[1] ? Number(/^v(\d+)\.txt$/.exec(name)![1]) : -1 }))
+        .filter((item) => item.version > 0 && item.version < doc.version)
+        .sort((a, b) => a.version - b.version)
+        .flatMap((item) => {
+          const full = this.safeSegments(entry, [SHARED_SPACE_VERSIONS_DIRNAME, doc.id, item.name]);
+          if (!full) return [];
+          try {
+            return [{ version: item.version, text: this.readFile(full).toString('utf8') }];
+          } catch {
+            return [];
+          }
+        });
+    } catch {
+      return [];
+    }
+  }
+
   private publish(
     workstreamId: string, entry: SpaceEntry, file: string, path: string, content: Buffer,
     mime: SharedDocMime, actor: string, previous: SharedSpaceDocument | undefined,
@@ -533,6 +586,7 @@ export class LocalSharedSpaceProvider implements SharedSpaceProvider {
         throw error;
       }
     } else {
+      this.archivePreviousTextVersion(entry, previous, file);
       writeFileDurableSync(durableWriteTempPath(file), file, content);
       entry.docs.set(key, doc);
       this.commitManifest(entry);

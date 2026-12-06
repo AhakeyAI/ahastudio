@@ -2788,7 +2788,7 @@ export interface WorkstreamSnapshot {
   permissionRequests: WorkstreamPermissionRequestView[];
   orchestratorSessionId: string | null;
   readOnly: boolean;
-  persistenceHealth: { status: string; detail: string | null } | null;
+  persistenceHealth: OrchestrationPersistenceHealth | null;
 }
 
 export interface WorkstreamEvent {
@@ -2819,9 +2819,16 @@ export interface WorkstreamApi {
   updateTaskStatus: (opts: { workstreamId: string; taskId: string; status: WorkstreamTaskStatus }) => WorkstreamResult<{ task: WorkstreamTask }>;
   deleteTask: (opts: { workstreamId: string; taskId: string }) => WorkstreamResult<{ deleted: boolean }>;
   archiveAgent: (opts: { workstreamId: string; agentId: string; keepWorkspace: boolean; force?: boolean }) => WorkstreamResult<{ agent: WorkstreamAgentView }>;
-  readDoc: (opts: { workstreamId: string; path: string }) => WorkstreamResult<{ doc: SharedSpaceDocument; text?: string; dataUrl?: string }>;
+  readDoc: (opts: { workstreamId: string; path: string }) => WorkstreamResult<{
+    doc: SharedSpaceDocument;
+    text?: string;
+    dataUrl?: string;
+    localPath?: string | null;
+    versions?: Array<{ version: number; text: string }>;
+  }>;
   writeDoc: (opts: { workstreamId: string; path: string; text: string; expectedVersion?: number }) => WorkstreamResult<{ doc: SharedSpaceDocument }>;
-  addDocComment: (opts: { workstreamId: string; path: string; body: string; anchorText?: string }) => WorkstreamResult<{ comment: SharedDocComment }>;
+  addDocComment: (opts: { workstreamId: string; path: string; body: string; anchorText?: string; dispatch?: boolean }) => WorkstreamResult<{ comment: SharedDocComment }>;
+  dispatchDocComment?: (opts: { workstreamId: string; path: string; commentId?: string }) => WorkstreamResult<{ dispatched: number }>;
   resolveDocComment: (opts: { workstreamId: string; commentId: string }) => WorkstreamResult<{ comment: SharedDocComment }>;
   startSwarm: (opts: { workstreamId: string; taskId?: string; mode: SwarmMode; repoId?: string; objective: string }) => WorkstreamResult<{ swarmId: string; taskId: string }>;
   postBoardMessage: (opts: { workstreamId: string; swarmId?: string; channel?: string; text: string }) => WorkstreamResult<{ seq: number | null }>;

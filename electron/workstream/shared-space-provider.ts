@@ -4,6 +4,7 @@ import type { SharedDocComment, SharedDocMime, SharedSpaceDocument } from './wor
 export const SHARED_SPACE_MAX_DOC_BYTES = 50 * 1024 * 1024;
 export const SHARED_SPACE_MANIFEST_FILENAME = '.space-manifest.json';
 export const SHARED_SPACE_CONFLICTS_DIRNAME = '.conflicts';
+export const SHARED_SPACE_VERSIONS_DIRNAME = '.versions';
 const MAX_PATH_LENGTH = 512;
 
 export type SharedDocWriteResult =
@@ -80,6 +81,7 @@ export function checkSharedSpacePath(candidate: unknown): SpacePathCheck {
   const last = segments[segments.length - 1]!.toLowerCase();
   if (first.startsWith('.space-manifest')) return { ok: false, message: `保留路径（空间索引）：${candidate}` };
   if (first === SHARED_SPACE_CONFLICTS_DIRNAME) return { ok: false, message: `保留路径（冲突副本区）：${candidate}` };
+  if (first === SHARED_SPACE_VERSIONS_DIRNAME) return { ok: false, message: `保留路径（历史版本区）：${candidate}` };
   if (first === 'tasks' && last === 'task.json') {
     return { ok: false, message: `保留路径：任务元数据只存于任务库（tasks/TASK-N/task.json 不在共享空间中）：${candidate}` };
   }

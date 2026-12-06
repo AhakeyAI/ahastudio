@@ -53,9 +53,16 @@ export interface WorkstreamTransport {
   archiveAgent(input: { workstreamId: string; agentId: string; keepWorkspace: boolean }): Promise<TransportResult<{ agent: WorkstreamAgentView }>>;
 
   // Shared File Space
-  readDoc(input: { workstreamId: string; path: string }): Promise<TransportResult<{ doc: SharedSpaceDocument; text?: string; dataUrl?: string }>>;
+  readDoc(input: { workstreamId: string; path: string }): Promise<TransportResult<{
+    doc: SharedSpaceDocument;
+    text?: string;
+    dataUrl?: string;
+    localPath?: string | null;
+    versions?: Array<{ version: number; text: string }>;
+  }>>;
   writeDoc(input: { workstreamId: string; path: string; text: string; expectedVersion?: number }): Promise<TransportResult<{ doc: SharedSpaceDocument }>>;
-  addDocComment(input: { workstreamId: string; path: string; body: string; anchorText?: string }): Promise<TransportResult<{ comment: SharedDocComment }>>;
+  addDocComment(input: { workstreamId: string; path: string; body: string; anchorText?: string; dispatch?: boolean }): Promise<TransportResult<{ comment: SharedDocComment }>>;
+  dispatchDocComment(input: { workstreamId: string; path: string; commentId?: string }): Promise<TransportResult<{ dispatched: number }>>;
   resolveDocComment(input: { workstreamId: string; commentId: string }): Promise<TransportResult<{ comment: SharedDocComment }>>;
 
   // Nested Swarm and the single exit gate (I6)
@@ -114,6 +121,7 @@ export const desktopWorkstreamTransport: WorkstreamTransport = {
   readDoc: via('readDoc'),
   writeDoc: via('writeDoc'),
   addDocComment: via('addDocComment'),
+  dispatchDocComment: via('dispatchDocComment'),
   resolveDocComment: via('resolveDocComment'),
   startSwarm: via('startSwarm'),
   postBoardMessage: via('postBoardMessage'),

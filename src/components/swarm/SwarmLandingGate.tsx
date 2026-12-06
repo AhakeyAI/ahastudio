@@ -1,9 +1,23 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { ChevronDown, ChevronUp, EyeOff, GitBranch, RotateCw, ShieldCheck, TestTube2 } from 'lucide-react';
 import type { SwarmDetail } from '../../lib/swarm-client';
 import { getSwarmTransport } from '../../lib/swarm-transport';
-import { deriveGate } from '../../lib/swarm-view-model';
-import type { OrchestrationReviewFinding } from '../../types';
+import { workstreamClient } from '../../lib/workstream-client';
+import { getWorkstreamTransport } from '../../lib/workstream-transport';
+import {
+  resolveVisibleLandingGate,
+  summarizeLandingGate,
+} from '../../lib/workstream-panel-model';
+import type { OrchestrationReviewFinding, Workstream, WorkstreamAgentView, WorkstreamTask } from '../../types';
+
+export interface WorkstreamLandingGateContext {
+  workstreamId: string;
+  workstream: Workstream | null;
+  tasks: readonly WorkstreamTask[];
+  agents?: readonly WorkstreamAgentView[];
+  selectedTaskId?: string | null;
+  readOnly: boolean;
+}
 
 const VERIFY_LABELS: Record<string, string> = {
   none: '未运行', queued: '排队中', running: '运行中', passed: '通过', failed: '未通过', error: '无法执行', interrupted: '被中断', stale: '已过期',
@@ -35,36 +49,103 @@ function Findings({ title, items, kind }: { title: string; items: OrchestrationR
   );
 }
 
-/** The single exit gate pinned under the Swarm panel: integration changes, host verify, blind review, confirm. */
-export function SwarmLandingGate({ detail, onNotify }: { detail: SwarmDetail; onNotify?: (message: string) => void }) {
-  const { session, verifications, posts } = detail;
-  const gate = useMemo(() => deriveGate(session, verifications, posts), [session, verifications, posts]);
+/**
+ * Conditional exit gate pinned under the panel (§7.5):
+ * - Hidden in Workstream mode unless the active/selected task or nested Swarm has
+ *   `deliveryTarget === 'local-main'` with integration branch changes;
+ * - Always shown in S2 rollback mode (`!workstreamContext`) when a Swarm is loaded;
+ * - Handles both standalone writable tasks (`targetType: 'task'`) and nested Swarms (`targetType: 'swarm'`).
+ */
+export function SwarmLandingGate({
+  detail,
+  workstreamContext,
+  onNotify,
+}: {
+  detail?: SwarmDetail | null;
+  workstreamContext?: WorkstreamLandingGateContext | null;
+  onNotify?: (message: string) => void;
+}) {
+  const resolved = useMemo(
+    () =>
+      resolveVisibleLandingGate({
+        workstreamMode: Boolean(workstreamContext),
+        readOnly: workstreamContext?.readOnly ?? Boolean(detail?.readOnly),
+        workstream: workstreamContext?.workstream ?? null,
+        tasks: workstreamContext?.tasks ?? [],
+        agents: workstreamContext?.agents,
+        selectedTaskId: workstreamContext?.selectedTaskId ?? null,
+        swarmDetail: detail ?? null,
+      }),
+    [workstreamContext, detail],
+  );
+
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState<'verify' | 'confirm' | null>(null);
   const [armed, setArmed] = useState(false);
-  const raw = session.landingGate;
+
+  const gateHead = resolved?.gate.headCommit ?? null;
+  const gateTargetKey = resolved ? `${resolved.targetType}:${resolved.targetId}` : null;
+
+  // Disarm confirmation whenever the target or headCommit drifts (I6).
+  useEffect(() => {
+    setArmed(false);
+  }, [gateHead, gateTargetKey]);
+
+  const gate = useMemo(() => (resolved ? summarizeLandingGate(resolved) : null), [resolved]);
+
+  if (!resolved || !gate) return null;
+
+  const raw = resolved.gate;
   const record = gate.verification.record;
 
   const rerun = async () => {
+    if (resolved.readOnly) return;
     setBusy('verify');
     try {
-      const res = await getSwarmTransport().verify({ swarmId: session.id, scope: 'integration' });
-      onNotify?.(res.ok ? '已排队集成分支宿主验证' : res.error);
+      if (workstreamContext) {
+        const res = await getWorkstreamTransport().triggerVerification({
+          workstreamId: workstreamContext.workstreamId,
+          targetType: resolved.targetType,
+          targetId: resolved.targetId,
+        });
+        onNotify?.(res.ok ? '已触发宿主验证' : res.error);
+        if (res.ok) {
+          void workstreamClient.refreshSpace(workstreamContext.workstreamId);
+          void workstreamClient.refresh();
+        }
+      } else {
+        const res = await getSwarmTransport().verify({ swarmId: resolved.targetId, scope: 'integration' });
+        onNotify?.(res.ok ? '已排队集成分支宿主验证' : res.error);
+      }
     } finally {
       setBusy(null);
     }
   };
 
   const confirm = async () => {
-    if (!raw.headCommit) return;
+    if (!raw.headCommit || resolved.readOnly) return;
     if (!armed) {
       setArmed(true);
       return;
     }
     setBusy('confirm');
     try {
-      const res = await getSwarmTransport().confirmPublish({ swarmId: session.id, headCommit: raw.headCommit });
-      onNotify?.(res.ok ? `已合入本地 ${session.targetBranch}（未推送远端）` : res.error);
+      if (workstreamContext) {
+        const res = await getWorkstreamTransport().confirmLandingPublish({
+          workstreamId: workstreamContext.workstreamId,
+          targetType: resolved.targetType,
+          targetId: resolved.targetId,
+          headCommit: raw.headCommit,
+        });
+        onNotify?.(res.ok ? `已合入本地 ${resolved.targetBranch}（未推送远端）` : res.error);
+        if (res.ok) {
+          void workstreamClient.refreshSpace(workstreamContext.workstreamId);
+          void workstreamClient.refresh();
+        }
+      } else {
+        const res = await getSwarmTransport().confirmPublish({ swarmId: resolved.targetId, headCommit: raw.headCommit });
+        onNotify?.(res.ok ? `已合入本地 ${resolved.targetBranch}（未推送远端）` : res.error);
+      }
     } finally {
       setBusy(null);
       setArmed(false);
@@ -76,14 +157,21 @@ export function SwarmLandingGate({ detail, onNotify }: { detail: SwarmDetail; on
       {open && (
         <div className="swarm-gate-detail">
           <section>
-            <h5><GitBranch size={12} /> 集成分支</h5>
-            <p>{gate.integration.branch ?? '还没有成员落盘'}{gate.integration.head ? ` @ ${gate.integration.head.slice(0, 10)}` : ''} · 已落盘 {gate.integration.landed} 次 → 目标 {session.targetBranch}</p>
+            <h5>
+              <GitBranch size={12} /> 集成分支
+              {workstreamContext && (
+                <span className="swarm-chip">
+                  {resolved.targetType === 'task' ? '独立任务' : '嵌套 Swarm'} · {resolved.label}
+                </span>
+              )}
+            </h5>
+            <p>{gate.integration.branch ?? '还没有成员落盘'}{gate.integration.head ? ` @ ${gate.integration.head.slice(0, 10)}` : ''} · 已落盘 {gate.integration.landed} 次 → 目标 {resolved.targetBranch}</p>
           </section>
           <section>
             <h5>
               <TestTube2 size={12} /> 宿主验证 <span className={`swarm-pill is-${tone(gate.verification.status)}`}>{VERIFY_LABELS[gate.verification.status] ?? gate.verification.status}</span>
               <span className="swarm-spacer" />
-              <button type="button" className="swarm-mini-btn" disabled={busy !== null || !session.integrationBranch || detail.readOnly} onClick={() => void rerun()}>
+              <button type="button" className="swarm-mini-btn" disabled={busy !== null || !resolved.integrationBranch || resolved.readOnly} onClick={() => void rerun()}>
                 <RotateCw size={11} className={busy === 'verify' ? 'swarm-spin' : ''} /> 重跑
               </button>
             </h5>
@@ -91,7 +179,7 @@ export function SwarmLandingGate({ detail, onNotify }: { detail: SwarmDetail; on
               <ul className="swarm-gate-results">
                 {record.results.map((r) => (
                   <li key={r.name} className={r.required && (r.timedOut || r.exitCode !== 0) ? 'is-bad' : 'is-ok'}>
-                    <span>{r.required && (r.timedOut || r.exitCode !== 0) ? '✗' : '✓'} {r.name}</span><span className="swarm-muted swarm-tnum">{Math.round(r.durationMs / 1000)}s{r.timedOut ? " · 超时" : r.exitCode !== null && r.exitCode !== 0 ? ` · exit ${r.exitCode}` : ""}</span>
+                    <span>{r.required && (r.timedOut || r.exitCode !== 0) ? '✗' : '✓'} {r.name}</span><span className="swarm-muted swarm-tnum">{Math.round(r.durationMs / 1000)}s{r.timedOut ? ' · 超时' : r.exitCode !== null && r.exitCode !== 0 ? ` · exit ${r.exitCode}` : ''}</span>
                     {(r.timedOut || r.exitCode !== 0) && r.outputTail && <pre>{r.outputTail}</pre>}
                   </li>
                 ))}
@@ -121,6 +209,7 @@ export function SwarmLandingGate({ detail, onNotify }: { detail: SwarmDetail; on
         <button type="button" className="swarm-gate-toggle" aria-expanded={open} onClick={() => setOpen((v) => !v)} title={open ? '收起闸门详情' : '查看闸门详情'}>
           <ShieldCheck size={13} />
           <b>Landing Gate</b>
+          {workstreamContext && <span className="swarm-chip">{resolved.targetType === 'task' ? resolved.targetId : 'Swarm'}</span>}
           <span className="swarm-muted">{gate.stage}</span>
           {open ? <ChevronDown size={13} /> : <ChevronUp size={13} />}
         </button>
@@ -136,8 +225,8 @@ export function SwarmLandingGate({ detail, onNotify }: { detail: SwarmDetail; on
           <button
             type="button"
             className={`swarm-btn is-primary${armed ? ' is-armed' : ''}`}
-            disabled={busy !== null || detail.readOnly}
-            title={`按精确集成头 ${raw.headCommit} 合入本地 ${session.targetBranch}；HEAD 漂移则拒绝，永不推送远端`}
+            disabled={busy !== null || resolved.readOnly}
+            title={`按精确集成头 ${raw.headCommit} 合入本地 ${resolved.targetBranch}；HEAD 漂移则拒绝，永不推送远端`}
             onClick={() => void confirm()}
             onBlur={() => setArmed(false)}
           >

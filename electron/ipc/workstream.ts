@@ -247,11 +247,23 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
       action: 'write', path: input.path, content: input.text, ...(input.expectedVersion !== undefined ? { expectedVersion: input.expectedVersion } : {}),
     })
   ));
-  secure('add-doc-comment', z.object({ workstreamId, path: docPath, body: z.string().trim().min(1).max(8_000), anchorText: z.string().max(500).optional() }).strict(), async (input) => {
+  secure('add-doc-comment', z.object({ workstreamId, path: docPath, body: z.string().trim().min(1).max(8_000), anchorText: z.string().max(500).optional(), dispatch: z.boolean().optional() }).strict(), async (input) => {
     writable(input.workstreamId);
-    const res = await service.dispatchDocComment(input.workstreamId, { docPath: input.path, body: input.body, ...(input.anchorText ? { anchorText: input.anchorText } : {}) });
+    const res = await service.dispatchDocComment(input.workstreamId, {
+      docPath: input.path,
+      body: input.body,
+      ...(input.anchorText ? { anchorText: input.anchorText } : {}),
+      ...(input.dispatch !== undefined ? { dispatch: input.dispatch } : {}),
+    });
     service.store.notifyChanged(input.workstreamId, 'doc:comment');
     return res;
+  });
+  secure('dispatch-doc-comment', z.object({ workstreamId, path: docPath, commentId: z.string().min(1).max(64).optional() }).strict(), async (input) => {
+    writable(input.workstreamId);
+    return service.dispatchExistingDocComments(input.workstreamId, {
+      docPath: input.path,
+      ...(input.commentId ? { commentId: input.commentId } : {}),
+    });
   });
   secure('resolve-doc-comment', z.object({ workstreamId, commentId: z.string().min(1).max(64) }).strict(), async (input) => {
     writable(input.workstreamId);
@@ -294,6 +306,23 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
   secure('confirm-landing', z.object({
     workstreamId, targetType: z.enum(['task', 'swarm']), targetId: z.string().min(1).max(80), headCommit: z.string().regex(/^[0-9a-f]{7,64}$/),
   }).strict(), async (input) => {
+    writable(input.workstreamId);
+    if (input.targetType === 'task') {
+      const task = service.tasks.readTask(input.workstreamId, input.targetId);
+      if (!task) throw new WorkstreamError('not_found', `任务不存在：${input.targetId}`);
+      if (task.deliveryTarget !== 'local-main') {
+        throw new WorkstreamError('operation_rejected', `${task.id} 的交付目标不是 local-main，无需本地合入闸门。`);
+      }
+      if (task.swarmSessionId) {
+        const id = swarmOfWorkstream(input.workstreamId, task.swarmSessionId);
+        const gate = await requireSwarm().landing.confirmPublish(id, input.headCommit);
+        service.bridge.sync(id);
+        return { gate };
+      }
+      // Standalone writable task-agent exit gate: runs real Git integration via integrateWorkerChanges (I2/I6).
+      const gate = await service.confirmStandaloneTaskLanding(input.workstreamId, task.id, input.headCommit);
+      return { gate };
+    }
     const id = swarmTarget(input.workstreamId, input.targetType, input.targetId);
     const gate = await requireSwarm().landing.confirmPublish(id, input.headCommit);
     service.bridge.sync(id);

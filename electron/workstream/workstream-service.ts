@@ -1,8 +1,10 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { join } from 'node:path';
 import type { VerificationRepoConfig } from '../orchestration/verification-config.js';
+import { integrateWorkerChanges } from '../orchestration/worker-git-integration.js';
 import type { WorkerTimelineChange, WorkerTimelineSnapshot } from '../orchestration/worker-timeline.js';
 import type { SwarmService } from '../swarm/swarm-service.js';
+import type { SwarmLandingGate } from '../swarm/swarm-types.js';
 import { AskUserQueue } from './ask-user-queue.js';
 import {
   DEFAULT_SPACE_DOC_READ_MAX_BYTES,
@@ -1085,14 +1087,28 @@ export class WorkstreamService {
     return null;
   }
 
-  /** Full document read for the desktop UI (no 24 KiB MCP context cap; includes localPath for PDF/ZIP). */
-  async readDocForUi(workstreamId: string, path: string): Promise<{ doc: SharedSpaceDocument; text?: string; dataUrl?: string; localPath?: string | null }> {
+  /** Full document read for the desktop UI (no 24 KiB MCP context cap; includes localPath and text version history). */
+  async readDocForUi(workstreamId: string, path: string): Promise<{
+    doc: SharedSpaceDocument;
+    text?: string;
+    dataUrl?: string;
+    localPath?: string | null;
+    versions?: Array<{ version: number; text: string }>;
+  }> {
     this.requireWorkstream(workstreamId);
     const found = await this.space.getDoc(workstreamId, path);
     if (!found) throw new WorkstreamError('not_found', `文档不存在：${path}`);
     const localPath = this.space.resolveReadableLocalPath(workstreamId, found.doc.path);
     if (isTextMime(found.doc.mime)) {
-      return { doc: found.doc, text: found.content.toString('utf8'), localPath };
+      const versions = this.space instanceof LocalSharedSpaceProvider
+        ? this.space.listDocVersions(workstreamId, found.doc.path)
+        : [];
+      return {
+        doc: found.doc,
+        text: found.content.toString('utf8'),
+        localPath,
+        ...(versions.length > 0 ? { versions } : {}),
+      };
     }
     const isImage = found.doc.mime.startsWith('image/');
     const inlineLimit = isImage ? MAX_UI_IMAGE_BINARY : MAX_INLINE_BINARY;
@@ -1177,14 +1193,42 @@ export class WorkstreamService {
     });
   }
 
-  /** The person dispatches a document comment to the Orchestrator (P0 wake). */
-  async dispatchDocComment(workstreamId: string, input: { docPath: string; body: string; anchorText?: string }): Promise<Record<string, unknown>> {
+  /** The person adds a document comment, optionally dispatching it to the Orchestrator (P0 wake, default true). */
+  async dispatchDocComment(workstreamId: string, input: { docPath: string; body: string; anchorText?: string; dispatch?: boolean }): Promise<Record<string, unknown>> {
     const comment = await this.space.addComment(workstreamId, { docPath: input.docPath, author: 'user', body: input.body, ...(input.anchorText ? { anchorText: input.anchorText } : {}) });
-    this.notifyOrchestrator(workstreamId, {
-      priority: 'P0', kind: 'doc-comment', dedupeKey: `comment:${comment.id}`,
-      text: `人在 ${comment.docPath} 留下评论（${comment.id}）${comment.anchorText ? `「${excerpt(comment.anchorText, 80)}」` : ''}：${comment.body}`,
-    });
+    if (input.dispatch !== false) {
+      this.notifyOrchestrator(workstreamId, {
+        priority: 'P0', kind: 'doc-comment', dedupeKey: `comment:${comment.id}`,
+        text: `人在 ${comment.docPath} 留下评论（${comment.id}）${comment.anchorText ? `「${excerpt(comment.anchorText, 80)}」` : ''}：${comment.body}`,
+      });
+    }
     return { comment };
+  }
+
+  /** Dispatches one open comment (or all open comments on `docPath`) to the Orchestrator as a P0 wake. */
+  async dispatchExistingDocComments(workstreamId: string, input: { docPath: string; commentId?: string }): Promise<{ dispatched: number }> {
+    this.store.assertWritable(workstreamId);
+    const comments = await this.space.listComments(workstreamId, input.docPath);
+    const open = comments.filter((c) => c.status === 'open' && (!input.commentId || c.id === input.commentId));
+    if (open.length === 0) {
+      throw new WorkstreamError('not_found', input.commentId ? `未找到未解决评论：${input.commentId}` : `${input.docPath} 没有未解决的评论。`);
+    }
+    const digest = open
+      .map((c) => `- (${c.id})${c.anchorText ? `「${excerpt(c.anchorText, 60)}」` : ''}：${excerpt(c.body, 300)}`)
+      .join('\n');
+    this.notifyOrchestrator(workstreamId, {
+      priority: 'P0',
+      kind: 'doc-comment',
+      text: `人要求处理文档 ${input.docPath} 的 ${open.length} 条未解决评论：\n${digest}\n请根据评论更新文档或给出回复。`,
+    });
+    this.store.appendBoardEvent(workstreamId, {
+      kind: 'doc-published',
+      from: 'user',
+      to: [ORCHESTRATOR_HANDLE],
+      summary: `派发 ${input.docPath} 的 ${open.length} 条文档评论给 @${ORCHESTRATOR_HANDLE} 处理`,
+      refs: [{ type: 'doc', value: input.docPath }],
+    });
+    return { dispatched: open.length };
   }
 
   // Automations (W4: read-only in W1b) -------------------------------------------------------------
@@ -1254,6 +1298,72 @@ export class WorkstreamService {
     if (this.deps.verifyAgentSnapshot) return this.deps.verifyAgentSnapshot({ workstream, agent });
     if (!this.verifier) throw new WorkstreamError('operation_rejected', '宿主验证不可用；请把需要验证的内容告诉 Orchestrator。', { reason: 'not_available' });
     return this.verifier.verifyAgent(workstream, agent, actor);
+  }
+
+  /**
+   * Real Git exit gate for a standalone writable task-agent (`deliveryTarget === 'local-main'`, I2/I6).
+   * Verifies single-writer stop, `expectedSnapshotOid === headCommit`, in-memory merge-tree safety,
+   * and integrates into the local target branch via `integrateWorkerChanges` without ever pushing.
+   */
+  async confirmStandaloneTaskLanding(workstreamId: string, taskId: string, headCommit: string): Promise<SwarmLandingGate> {
+    this.store.assertWritable(workstreamId);
+    const ws = this.requireWorkstream(workstreamId);
+    const task = this.tasks.readTask(ws.id, taskId);
+    if (!task) throw new WorkstreamError('not_found', `任务不存在：${taskId}`);
+    if (task.deliveryTarget !== 'local-main') {
+      throw new WorkstreamError('operation_rejected', `${task.id} 的交付目标不是 local-main，无需本地合入闸门。`);
+    }
+    if (task.swarmSessionId) {
+      throw new WorkstreamError('operation_rejected', `${task.id} 绑定了嵌套 Swarm，请走 Swarm 出口闸门。`);
+    }
+    const gate = task.landingGate;
+    if (!gate || gate.status !== 'awaiting_confirmation' || !gate.headCommit) {
+      throw new WorkstreamError('operation_rejected', `${task.id} 当前不在等待确认合入状态。`);
+    }
+    if (gate.headCommit !== headCommit) {
+      throw new WorkstreamError('operation_rejected', `提交已变化（期望 ${headCommit.slice(0, 10)}，当前 ${gate.headCommit.slice(0, 10)}），请重新核对后再确认。`);
+    }
+    const agent = (task.assigneeAgentId ? this.store.getAgent(ws.id, task.assigneeAgentId) : undefined)
+      ?? this.store.listAgents(ws.id).find((a) => a.taskId === task.id && !a.readOnly && Boolean(a.worktreePath));
+    if (!agent || agent.readOnly || !agent.worktreePath) {
+      throw new WorkstreamError('operation_rejected', `${task.id} 没有可合入的独立 worktree，无法执行本地合入。`);
+    }
+    if (this.runner.hasLiveWriter(agent.id)) {
+      throw new WorkstreamError('operation_rejected', `@${agent.handle} 仍在写入 worktree，请等其回合结束后再合入。`);
+    }
+    const repo = ws.repos.find((r) => r.repoId === (agent.repoId ?? task.repoId));
+    if (!repo) {
+      throw new WorkstreamError('operation_rejected', `找不到 ${task.id} 绑定的目标仓库，无法合入。`);
+    }
+    const result = await integrateWorkerChanges({
+      targetRepoPath: repo.rootPath,
+      worktreePath: agent.worktreePath,
+      recordedBaseCommit: agent.baseCommit,
+      expectedSnapshotOid: headCommit,
+      expectedTargetRef: `refs/heads/${repo.defaultBranch}`,
+      mode: 'squash',
+      commitMessage: `${task.id}: ${task.title}\n\n${gate.publishSummary ?? ''}`.trim(),
+    });
+    if (!result.integrated && !result.noChanges) {
+      throw new WorkstreamError('operation_rejected', result.message, { conflictFiles: result.conflictFiles });
+    }
+    const nowIso = new Date((this.deps.now ?? Date.now)()).toISOString();
+    const publishedGate: SwarmLandingGate = {
+      ...gate,
+      status: 'published',
+      publishedCommit: result.integratedCommit ?? headCommit,
+      publishedAt: nowIso,
+    };
+    this.tasks.updateTask(ws.id, task.id, { landingGate: publishedGate, status: 'done' });
+    await this.store.flushDurable();
+    this.store.appendBoardEvent(ws.id, {
+      kind: 'landing',
+      from: 'user',
+      taskId: task.id,
+      summary: `人确认合入 ${task.id} 至本地 ${repo.defaultBranch}（${(publishedGate.publishedCommit ?? headCommit).slice(0, 10)}，未推送远端）`,
+      refs: [{ type: 'task', value: task.id }],
+    });
+    return publishedGate;
   }
 
   /** `POST /workstream/_context`: who the caller is and which tools it sees. */

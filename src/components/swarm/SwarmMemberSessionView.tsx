@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState, useSyncExternalStore, type KeyboardEvent } from 'react';
-import { ArrowDown, Folder, GitBranch, Network, RefreshCw, Send } from 'lucide-react';
+import { ArrowDown, Check, Folder, GitBranch, ListTodo, Network, Pencil, RefreshCw, Send, ShieldAlert, Square, X } from 'lucide-react';
 import { useTimelineScroll } from '../../hooks/useTimelineScroll';
 import type { SwarmDetail } from '../../lib/swarm-client';
 import { getSwarmTransport } from '../../lib/swarm-transport';
@@ -7,7 +7,16 @@ import { ACTIVITY_LABELS, memberActivity, postHeadline } from '../../lib/swarm-v
 import { selectTurnAnswerItemIds } from '../../lib/session-turn-model';
 import { terminalSessionStore } from '../../lib/terminal-session-store';
 import { applyWorkerTimelinePatch } from '../../lib/worker-timeline-model';
-import type { GitStatusResult, SwarmMemberView, WorkerTimelinePatch, WorkerTimelineSnapshot } from '../../types';
+import { workstreamClient, WorkstreamScopeContext } from '../../lib/workstream-client';
+import { getWorkstreamTransport } from '../../lib/workstream-transport';
+import { isAgentWaitingOnYou } from '../../lib/workstream-panel-model';
+import type {
+  GitStatusResult,
+  SwarmMemberView,
+  WorkerTimelinePatch,
+  WorkerTimelineSnapshot,
+  WorkstreamAgentView,
+} from '../../types';
 import { TurnView } from '../agent-session/SessionTurnView';
 import { AgentSessionContext } from '../agent-session/session-context';
 import {
@@ -21,11 +30,12 @@ import { SwarmAvatar } from './SwarmAvatar';
 import '../agent-session-view.css';
 
 /** A member's live timeline straight from `electron/swarm/`, kept current by `swarm:member-timeline-patch`. */
-function useSwarmMemberTimeline(swarmId: string, member: SwarmMemberView, reloadKey: number) {
+function useSwarmMemberTimeline(swarmId: string | null, member: SwarmMemberView | null, reloadKey: number) {
   const [state, setState] = useState<{ timeline: WorkerTimelineSnapshot | null; loading: boolean; error: string | null }>({
-    timeline: null, loading: true, error: null,
+    timeline: null, loading: Boolean(swarmId && member), error: null,
   });
   useEffect(() => {
+    if (!swarmId || !member) return;
     let cancelled = false;
     let loaded = false;
     let current: WorkerTimelineSnapshot | null = null;
@@ -56,12 +66,53 @@ function useSwarmMemberTimeline(swarmId: string, member: SwarmMemberView, reload
       cancelled = true;
       off();
     };
-  }, [swarmId, member.id, member.timelineHandle, reloadKey]);
+  }, [swarmId, member?.id, member?.timelineHandle, reloadKey]);
   return state;
 }
 
-function WorktreeDiff({ member }: { member: SwarmMemberView }) {
-  const cwd = member.worktreePath ?? member.cwd;
+/** A standalone Workstream agent's live timeline from `WorkstreamTransport.agentTimeline` + patches. */
+function useWorkstreamAgentTimeline(workstreamId: string | null, agentId: string | null, reloadKey: number) {
+  const [state, setState] = useState<{ timeline: WorkerTimelineSnapshot | null; loading: boolean; error: string | null }>({
+    timeline: null, loading: Boolean(workstreamId && agentId), error: null,
+  });
+  useEffect(() => {
+    if (!workstreamId || !agentId) return;
+    let cancelled = false;
+    let loaded = false;
+    let current: WorkerTimelineSnapshot | null = null;
+    const buffered: WorkerTimelinePatch[] = [];
+    const transport = getWorkstreamTransport();
+    const expectedHandle = `workstream:${agentId}`;
+    const off = transport.onAgentTimelinePatch((patch) => {
+      if (patch.workerHandle !== expectedHandle) return;
+      if (!loaded) {
+        buffered.push(patch);
+        return;
+      }
+      current = applyWorkerTimelinePatch(current, patch);
+      setState({ timeline: current, loading: false, error: null });
+    });
+    setState((prev) => ({ ...prev, loading: true }));
+    void transport.agentTimeline({ workstreamId, agentId }).then((res) => {
+      if (cancelled) return;
+      loaded = true;
+      if (!res.ok) {
+        setState({ timeline: null, loading: false, error: res.error });
+        return;
+      }
+      current = res.timeline;
+      for (const patch of buffered.splice(0)) current = applyWorkerTimelinePatch(current, patch);
+      setState({ timeline: current, loading: false, error: null });
+    });
+    return () => {
+      cancelled = true;
+      off();
+    };
+  }, [workstreamId, agentId, reloadKey]);
+  return state;
+}
+
+function WorktreeDiff({ cwd, branch, readOnly, updatedAt }: { cwd: string; branch: string | null; readOnly: boolean; updatedAt: string }) {
   const [status, setStatus] = useState<GitStatusResult | null>(null);
   const [diff, setDiff] = useState<string>('');
   const [loading, setLoading] = useState(false);
@@ -79,13 +130,13 @@ function WorktreeDiff({ member }: { member: SwarmMemberView }) {
   }, [cwd]);
   useEffect(() => {
     void load();
-  }, [load, member.updatedAt]);
+  }, [load, updatedAt]);
   const entries = status?.ok ? status.entries : [];
   return (
     <div className="swarm-diff">
       <div className="swarm-diff-head">
         <GitBranch size={12} />
-        <span>{member.branch ?? (member.readOnly ? '只读工作区' : 'worktree')}</span>
+        <span>{branch ?? (readOnly ? '只读工作区' : 'worktree')}</span>
         <span className="swarm-muted">{entries.length} 个文件有改动</span>
         <span className="swarm-spacer" />
         <button type="button" className="swarm-mini-btn" onClick={() => void load()} disabled={loading}><RefreshCw size={11} className={loading ? 'swarm-spin' : ''} /> 刷新</button>
@@ -109,23 +160,70 @@ function WorktreeDiff({ member }: { member: SwarmMemberView }) {
 }
 
 /**
- * A Swarm member's session opened in the right panel: the same timeline rows as AgentSessionView
- * (turns, tools, approvals answered by the host policy) plus its worktree diff. The person steers it
- * on the board (`@name …`), so the coordinator conversation in the middle column is never interrupted.
+ * Right-panel session view shared by nested Swarm members AND standalone Workstream task-agents.
+ * For standalone task-agents, direct human messages and soft interrupts go through `WorkstreamTransport`
+ * so the host automatically delivers the P1 direction-sync summary to the Orchestrator.
  */
 export function SwarmMemberSessionView({
-  detail, member, onNotify, onBackToSwarm,
-}: { detail: SwarmDetail; member: SwarmMemberView; onNotify?: (message: string) => void; onBackToSwarm: () => void }) {
+  detail,
+  member,
+  workstreamAgent,
+  onNotify,
+  onBackToSwarm,
+  onOpenTask,
+}: {
+  detail?: SwarmDetail;
+  member?: SwarmMemberView;
+  workstreamAgent?: { workstreamId: string; agent: WorkstreamAgentView; readOnly: boolean };
+  onNotify?: (message: string) => void;
+  onBackToSwarm: () => void;
+  onOpenTask?: (taskId: string) => void;
+}) {
+  const isStandalone = Boolean(workstreamAgent && !member);
   const [view, setView] = useState<'timeline' | 'diff'>('timeline');
   const [reloadKey, setReloadKey] = useState(0);
   const [draft, setDraft] = useState('');
   const [sending, setSending] = useState(false);
-  const { timeline, loading, error } = useSwarmMemberTimeline(detail.session.id, member, reloadKey);
+  const [busyAction, setBusyAction] = useState(false);
+  const [renaming, setRenaming] = useState(false);
+  const [renameDraft, setRenameDraft] = useState('');
+
+  const swarmTimeline = useSwarmMemberTimeline(detail?.session.id ?? null, member ?? null, reloadKey);
+  const wsTimeline = useWorkstreamAgentTimeline(
+    isStandalone ? workstreamAgent!.workstreamId : null,
+    isStandalone ? workstreamAgent!.agent.id : null,
+    reloadKey,
+  );
+  const { timeline, loading, error } = isStandalone ? wsTimeline : swarmTimeline;
+
   const appearance = useSyncExternalStore(terminalSessionStore.subscribe, terminalSessionStore.getAppearance);
   const disclosures = useSessionDisclosures();
   const scroll = useTimelineScroll({ lastTurnKey: timeline?.turns.at(-1)?.key ?? null, composerInset: 12 });
-  const activity = memberActivity(member);
-  const cwd = member.worktreePath ?? member.cwd;
+
+  const wsAgent = workstreamAgent?.agent ?? null;
+  const readOnly = isStandalone ? Boolean(workstreamAgent?.readOnly) : Boolean(detail?.readOnly);
+  const handle = isStandalone ? wsAgent!.handle : member!.name;
+  const displayTitle = isStandalone ? `${wsAgent!.title} (@${wsAgent!.handle})` : `Swarm Worker (@${member!.name})`;
+  const cliId = isStandalone ? wsAgent!.cliId : member!.cliId;
+  const model = isStandalone ? wsAgent!.model : member!.model;
+  const cwd = isStandalone ? (wsAgent!.worktreePath ?? wsAgent!.cwd) : (member!.worktreePath ?? member!.cwd);
+  const branch = isStandalone ? wsAgent!.branch : member!.branch;
+  const isReadOnlyAgent = isStandalone ? wsAgent!.readOnly : member!.readOnly;
+  const updatedAt = isStandalone ? wsAgent!.updatedAt : member!.updatedAt;
+  const retired = isStandalone ? wsAgent!.archived === 'computer-deleted' : member!.state === 'killed';
+  const lastOutcomeUnknown = isStandalone ? wsAgent!.lastOutcomeUnknown : member!.lastOutcomeUnknown;
+  const lastError = isStandalone ? wsAgent!.lastError : member!.lastError;
+  const pendingConflicts: string[] = isStandalone ? [] : member!.pendingConflicts;
+  const activity = isStandalone
+    ? (wsAgent!.archived
+      ? 'retired'
+      : isAgentWaitingOnYou(wsAgent!)
+        ? 'attention'
+        : wsAgent!.status === 'running' || wsAgent!.status === 'pending'
+          ? 'working'
+          : 'waiting')
+    : memberActivity(member!);
+
   const { rowKeys, loadedIds, latestResponseKey } = useMemo(() => {
     const keys: string[] = [];
     let latest: string | null = null;
@@ -142,13 +240,33 @@ export function SwarmMemberSessionView({
   }, [timeline?.turns]);
   const reveals = useSessionReplyReveals(rowKeys, loadedIds, !loading && timeline !== null);
   const session = useMemo(() => ({ cwd, appearance, onNotify, scrollElementToTop: scroll.scrollElementToTop }), [cwd, appearance, onNotify, scroll.scrollElementToTop]);
-  const retired = member.state === 'killed';
+
+  const refreshWs = () => {
+    if (!workstreamAgent) return;
+    void workstreamClient.refreshSpace(workstreamAgent.workstreamId);
+    void workstreamClient.refresh();
+  };
 
   const send = async () => {
     const text = draft.trim();
-    if (!text || sending) return;
+    if (!text || sending || readOnly) return;
     setSending(true);
     try {
+      if (isStandalone && workstreamAgent) {
+        const res = await getWorkstreamTransport().sendToAgent({
+          workstreamId: workstreamAgent.workstreamId,
+          agentId: workstreamAgent.agent.id,
+          text,
+        });
+        if (!res.ok) onNotify?.(res.error);
+        else {
+          setDraft('');
+          onNotify?.(`已发给 @${workstreamAgent.agent.handle}（宿主已自动向 Orchestrator 同步方向摘要）`);
+          refreshWs();
+        }
+        return;
+      }
+      if (!detail || !member) return;
       const res = await getSwarmTransport().post({ swarmId: detail.session.id, text: text.startsWith(`@${member.name}`) ? text : `@${member.name} ${text}` });
       if (!res.ok) onNotify?.(res.error);
       else {
@@ -159,6 +277,83 @@ export function SwarmMemberSessionView({
       setSending(false);
     }
   };
+
+  const handleInterrupt = async () => {
+    if (!workstreamAgent || readOnly || busyAction) return;
+    setBusyAction(true);
+    try {
+      const res = await getWorkstreamTransport().interruptAgent({
+        workstreamId: workstreamAgent.workstreamId,
+        agentId: workstreamAgent.agent.id,
+      });
+      if (!res.ok) onNotify?.(res.error);
+      else {
+        onNotify?.(res.interrupted ? `已中断 @${workstreamAgent.agent.handle} 并同步给 Orchestrator` : '当前没有运行中的回合');
+        refreshWs();
+      }
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleRename = async () => {
+    if (!workstreamAgent || readOnly || !renameDraft.trim() || busyAction) return;
+    setBusyAction(true);
+    try {
+      const res = await getWorkstreamTransport().renameAgent({
+        workstreamId: workstreamAgent.workstreamId,
+        agentId: workstreamAgent.agent.id,
+        title: renameDraft.trim(),
+      });
+      if (!res.ok) onNotify?.(res.error);
+      else {
+        setRenaming(false);
+        onNotify?.(`已重命名为「${renameDraft.trim()}」`);
+        refreshWs();
+      }
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handlePermission = async (requestId: string, allow: boolean) => {
+    if (!workstreamAgent || readOnly || busyAction) return;
+    setBusyAction(true);
+    try {
+      const res = await getWorkstreamTransport().respondAgentPermission({
+        workstreamId: workstreamAgent.workstreamId,
+        agentId: workstreamAgent.agent.id,
+        requestId,
+        allow,
+      });
+      if (!res.ok) onNotify?.(res.error);
+      else {
+        onNotify?.(allow ? '已批准权限请求' : '已拒绝权限请求');
+        refreshWs();
+      }
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleAckUnknown = async () => {
+    if (!workstreamAgent || readOnly || busyAction) return;
+    setBusyAction(true);
+    try {
+      const res = await getWorkstreamTransport().acknowledgeUnknownOutcome({
+        workstreamId: workstreamAgent.workstreamId,
+        agentId: workstreamAgent.agent.id,
+      });
+      if (!res.ok) onNotify?.(res.error);
+      else {
+        onNotify?.('已确认上一轮结果，可继续发送消息');
+        refreshWs();
+      }
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
       event.preventDefault();
@@ -166,42 +361,123 @@ export function SwarmMemberSessionView({
     }
   };
 
-  return (
+  const content = (
     <AgentSessionContext.Provider value={session}>
       <SessionDisclosureContext.Provider value={disclosures}>
         <SessionReplyRevealsContext.Provider value={reveals}>
           <div className="swarm-member-session agent-session-view" data-running={activity === 'working' || undefined}>
             <header className="swarm-ms-head">
-              <SwarmAvatar name={member.name} size={26} activity={activity} retired={retired} />
+              <SwarmAvatar name={handle} size={26} activity={activity} retired={retired} />
               <div className="swarm-ms-title">
-                <b>Swarm Worker (@{member.name})</b>
+                <b title={displayTitle}>{displayTitle}</b>
                 <span>
-                  <TerminalProfileIcon id={member.cliId} size={11} /> {member.cliId}{member.model ? ` · ${member.model}` : ''}
+                  <TerminalProfileIcon id={cliId} size={11} /> {cliId}{model ? ` · ${model}` : ''}
                   <span className="swarm-ms-chip" title={cwd}><Folder size={10} /> {cwd.split(/[\\/]/).filter(Boolean).at(-1)}</span>
                 </span>
               </div>
               <span className="swarm-spacer" />
               <span className={`swarm-state is-${activity}`}><i />{ACTIVITY_LABELS[activity]}</span>
-              <button type="button" className="swarm-mini-btn" onClick={onBackToSwarm} title="切回 Swarm 面板"><Network size={12} /> Swarm</button>
+              {isStandalone && wsAgent && (wsAgent.role === 'task-agent' || wsAgent.role === 'listener') && !retired && (
+                <>
+                  <button
+                    type="button"
+                    className="swarm-mini-btn"
+                    disabled={readOnly || busyAction}
+                    title="重命名 Agent"
+                    onClick={() => {
+                      setRenaming((v) => !v);
+                      setRenameDraft(wsAgent.title);
+                    }}
+                  >
+                    <Pencil size={11} />
+                  </button>
+                  {(wsAgent.status === 'running' || wsAgent.status === 'pending') && (
+                    <button
+                      type="button"
+                      className="swarm-mini-btn is-danger"
+                      disabled={readOnly || busyAction}
+                      title="软中断当前回合并通知 Orchestrator"
+                      onClick={() => void handleInterrupt()}
+                    >
+                      <Square size={10} /> 中断
+                    </button>
+                  )}
+                </>
+              )}
+              <button type="button" className="swarm-mini-btn" onClick={onBackToSwarm} title={isStandalone ? '切回工作流面板' : '切回 Swarm 面板'}>
+                <Network size={12} /> {isStandalone ? '工作流' : 'Swarm'}
+              </button>
             </header>
-            <div className="swarm-segmented swarm-ms-tabs" role="tablist">
-              <button type="button" role="tab" aria-selected={view === 'timeline'} className={view === 'timeline' ? 'is-active' : ''} onClick={() => setView('timeline')}>执行过程</button>
-              <button type="button" role="tab" aria-selected={view === 'diff'} className={view === 'diff' ? 'is-active' : ''} onClick={() => setView('diff')}>Worktree Diff</button>
-            </div>
-            {(member.lastOutcomeUnknown || member.pendingConflicts.length > 0) && (
-              <div className="swarm-ms-alert">
-                {member.lastOutcomeUnknown ? `上一轮结果未知：${member.lastError ?? '进程中途退出'}。宿主不会重发，只有你或协调者 @ 它才会续做。` : `同步冲突：${member.pendingConflicts.join(', ')}`}
+
+            {renaming && isStandalone && (
+              <div className="ws-mem-inline-form ws-ms-rename">
+                <input
+                  value={renameDraft}
+                  placeholder="输入新名称"
+                  onChange={(e) => setRenameDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') void handleRename();
+                    if (e.key === 'Escape') setRenaming(false);
+                  }}
+                />
+                <button type="button" className="swarm-mini-btn" disabled={readOnly || !renameDraft.trim() || busyAction} onClick={() => void handleRename()}>保存</button>
+                <button type="button" className="swarm-mini-btn" onClick={() => setRenaming(false)}>取消</button>
               </div>
             )}
-            {view === 'diff' ? <WorktreeDiff member={member} /> : (
+
+            <div className="ws-ms-subbar">
+              <div className="swarm-segmented swarm-ms-tabs" role="tablist">
+                <button type="button" role="tab" aria-selected={view === 'timeline'} className={view === 'timeline' ? 'is-active' : ''} onClick={() => setView('timeline')}>执行过程</button>
+                <button type="button" role="tab" aria-selected={view === 'diff'} className={view === 'diff' ? 'is-active' : ''} onClick={() => setView('diff')}>Worktree Diff</button>
+              </div>
+              {isStandalone && wsAgent?.taskId && (
+                <button type="button" className="swarm-chip ws-board-ref-btn" onClick={() => onOpenTask?.(wsAgent.taskId!)}>
+                  <ListTodo size={10} /> {wsAgent.taskId}
+                </button>
+              )}
+            </div>
+
+            {isStandalone && wsAgent && wsAgent.pendingPermissions.length > 0 && (
+              <div className="ws-mem-perm-box ws-ms-perm-box">
+                {wsAgent.pendingPermissions.map((req) => (
+                  <div key={req.id} className="ws-mem-perm-item">
+                    <div className="ws-mem-perm-text">
+                      <ShieldAlert size={12} />
+                      <span><b>{req.summary}</b> · {req.reason}</span>
+                    </div>
+                    <div className="ws-mem-perm-actions">
+                      <button type="button" className="swarm-mini-btn is-approve" disabled={readOnly || busyAction} onClick={() => void handlePermission(req.id, true)}><Check size={11} /> 批准</button>
+                      <button type="button" className="swarm-mini-btn is-danger" disabled={readOnly || busyAction} onClick={() => void handlePermission(req.id, false)}><X size={11} /> 拒绝</button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {(lastOutcomeUnknown || pendingConflicts.length > 0) && (
+              <div className="swarm-ms-alert ws-ms-alert-row">
+                <span>
+                  {lastOutcomeUnknown
+                    ? `上一轮结果未知：${lastError ?? '进程中途退出'}。宿主不会自动重发。`
+                    : `同步冲突：${pendingConflicts.join(', ')}`}
+                </span>
+                {isStandalone && lastOutcomeUnknown && (
+                  <button type="button" className="swarm-mini-btn" disabled={readOnly || busyAction} onClick={() => void handleAckUnknown()}>
+                    确认并继续
+                  </button>
+                )}
+              </div>
+            )}
+
+            {view === 'diff' ? <WorktreeDiff cwd={cwd} branch={branch} readOnly={isReadOnlyAgent} updatedAt={updatedAt} /> : (
               <>
                 <div className="asv-scroll" ref={scroll.scrollerRef} onScroll={scroll.onScroll} onClickCapture={scroll.onClickCapture}>
                   <div className="asv-content" ref={scroll.contentRef} style={{ paddingBottom: 24 }}>
-                    <div className="swarm-ms-brief"><b>任务简报</b><p>{postHeadline(member.brief, 600)}</p></div>
-                    {loading && !timeline && <div className="asv-empty">正在加载成员过程…</div>}
+                    {member && <div className="swarm-ms-brief"><b>任务简报</b><p>{postHeadline(member.brief, 600)}</p></div>}
+                    {loading && !timeline && <div className="asv-empty">正在加载过程记录…</div>}
                     {error && <div className="asv-empty">{error}<button type="button" className="asv-btn" onClick={() => setReloadKey((k) => k + 1)}>重试</button></div>}
                     {!loading && !error && !timeline?.turns.length && (
-                      <div className="asv-empty">{retired ? '这个成员已退场；进程记录只保留在本次应用运行期间。' : '成员还没有开始本次运行中的回合。被 @ 唤醒后，执行过程会实时出现在这里。'}</div>
+                      <div className="asv-empty">{retired ? '这个 Agent 已归档且工作区已删除；进程记录只保留在本次应用运行期间。' : '还没有本次运行中的回合记录。发送消息唤醒后，执行过程会实时出现在这里。'}</div>
                     )}
                     {timeline?.turns.map((turn) => (
                       <TurnView key={turn.key} turn={turn} minHeight={turn.key === scroll.anchoredTurnKey ? scroll.anchoredMinHeight : undefined} latestResponseKey={latestResponseKey} />
@@ -213,17 +489,24 @@ export function SwarmMemberSessionView({
                 )}
               </>
             )}
+
             {!retired && (
               <div className="swarm-ms-composer">
                 <textarea
                   rows={2}
                   value={draft}
-                  disabled={detail.readOnly}
-                  placeholder={`在看板上 @${member.name} 插话纠偏（Enter 发送；正在工作时会排到本轮结束后）`}
+                  disabled={readOnly || (isStandalone && lastOutcomeUnknown)}
+                  placeholder={
+                    readOnly
+                      ? '当前快照只读'
+                      : isStandalone
+                        ? (lastOutcomeUnknown ? '请先核对改动并点击上方「确认并继续」解除 I4 门禁' : `直接给 @${handle} 发指令（Enter 发送；宿主会自动向 Orchestrator 同步方向摘要）`)
+                        : `在看板上 @${handle} 插话纠偏（Enter 发送；正在工作时会排到本轮结束后）`
+                  }
                   onChange={(e) => setDraft(e.target.value)}
                   onKeyDown={onKeyDown}
                 />
-                <button type="button" className="swarm-btn is-primary" disabled={!draft.trim() || sending || detail.readOnly} onClick={() => void send()}><Send size={12} /> 发送</button>
+                <button type="button" className="swarm-btn is-primary" disabled={!draft.trim() || sending || readOnly || (isStandalone && lastOutcomeUnknown)} onClick={() => void send()}><Send size={12} /> 发送</button>
               </div>
             )}
           </div>
@@ -231,4 +514,8 @@ export function SwarmMemberSessionView({
       </SessionDisclosureContext.Provider>
     </AgentSessionContext.Provider>
   );
+
+  return isStandalone && workstreamAgent ? (
+    <WorkstreamScopeContext.Provider value={workstreamAgent.workstreamId}>{content}</WorkstreamScopeContext.Provider>
+  ) : content;
 }

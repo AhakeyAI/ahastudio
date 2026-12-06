@@ -56,6 +56,23 @@ export function summarizeWorkstream(service: WorkstreamService, workstreamId: st
   };
 }
 
+function pickPersistenceHealth(
+  index: SnapshotPersistenceHealth | undefined,
+  workstream: SnapshotPersistenceHealth | undefined,
+): SnapshotPersistenceHealth | null {
+  const rank = (h: SnapshotPersistenceHealth | undefined): number => {
+    if (!h) return 0;
+    switch (h.status) {
+      case 'read_only': return 5;
+      case 'state_unreadable': return 4;
+      case 'write_failed': return 3;
+      case 'recovered_from_backup': return 2;
+      default: return 1;
+    }
+  };
+  return rank(workstream) >= rank(index) ? (workstream ?? index ?? null) : (index ?? workstream ?? null);
+}
+
 /** Builds the renderer snapshot of every Workstream (list + counters) and the details of the active one. */
 export async function buildWorkstreamSnapshot(
   service: WorkstreamService,
@@ -71,10 +88,12 @@ export async function buildWorkstreamSnapshot(
     ?? null;
   const summaries: Record<string, WorkstreamSummaryCounts> = {};
   for (const ws of workstreams) summaries[ws.id] = summarizeWorkstream(service, ws.id);
+  const allHealth = service.store.getPersistenceHealth();
   const empty: WorkstreamSnapshotView = {
     workstreams, activeWorkstreamId: activeId, defaultWorkstreamId: service.store.getDefaultWorkstreamId(), summaries,
     tasks: [], unreadableTasks: [], agents: [], askUserQueue: [], docs: [], docComments: [], automations: [], swarms: {},
-    permissionRequests: [], orchestratorSessionId: null, readOnly: false, persistenceHealth: null,
+    permissionRequests: [], orchestratorSessionId: null, readOnly: service.store.isReadOnly(),
+    persistenceHealth: pickPersistenceHealth(allHealth.index, undefined),
   };
   const active = activeId ? workstreams.find((w) => w.id === activeId) : undefined;
   if (!active) return empty;
@@ -103,6 +122,6 @@ export async function buildWorkstreamSnapshot(
     permissionRequests: requests,
     orchestratorSessionId: opts.orchestratorSessionId?.(active.id) ?? null,
     readOnly: service.store.isWorkstreamReadOnly(active.id),
-    persistenceHealth: service.store.getPersistenceHealth().workstreams[active.id] ?? null,
+    persistenceHealth: pickPersistenceHealth(allHealth.index, allHealth.workstreams[active.id]),
   };
 }

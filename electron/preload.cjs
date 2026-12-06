@@ -302,6 +302,7 @@ const api = {
     readDoc: (opts) => ipcRenderer.invoke('workstream:read-doc', opts),
     writeDoc: (opts) => ipcRenderer.invoke('workstream:write-doc', opts),
     addDocComment: (opts) => ipcRenderer.invoke('workstream:add-doc-comment', opts),
+    dispatchDocComment: (opts) => ipcRenderer.invoke('workstream:dispatch-doc-comment', opts),
     resolveDocComment: (opts) => ipcRenderer.invoke('workstream:resolve-doc-comment', opts),
     startSwarm: (opts) => ipcRenderer.invoke('workstream:start-swarm', opts),
     postBoardMessage: (opts) => ipcRenderer.invoke('workstream:post-board', opts),
