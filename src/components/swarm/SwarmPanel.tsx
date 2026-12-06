@@ -5,6 +5,7 @@ import { teamMembers } from '../../lib/swarm-view-model';
 import { workstreamClient } from '../../lib/workstream-client';
 import { getWorkstreamTransport } from '../../lib/workstream-transport';
 import {
+  loadWorkstreamBoardEvents,
   mergeUnifiedBoardEntries,
   overviewAttentionBadgeCount,
 } from '../../lib/workstream-panel-model';
@@ -61,7 +62,10 @@ export function SwarmPanel({
   cwd,
   activeSessionId,
   requestedSwarmId,
+  activeTab,
+  onActiveTabChange,
   workstreamRequest,
+  onConsumeWorkstreamRequest,
   selectedTaskId,
   onSelectTask,
   onOpenMember,
@@ -72,7 +76,10 @@ export function SwarmPanel({
   cwd?: string;
   activeSessionId?: string;
   requestedSwarmId?: string | null;
+  activeTab?: SwarmPanelTab;
+  onActiveTabChange?: (tab: SwarmPanelTab) => void;
   workstreamRequest?: WorkstreamPanelRequest | null;
+  onConsumeWorkstreamRequest?: (nonce: number) => void;
   selectedTaskId?: string | null;
   onSelectTask?: (taskId: string) => void;
   onOpenMember: (swarmId: string, memberId: string) => void;
@@ -103,7 +110,10 @@ export function SwarmPanel({
       spaces={wsState.spaces}
       error={wsState.error}
       requestedSwarmId={requestedSwarmId}
+      activeTab={activeTab}
+      onActiveTabChange={onActiveTabChange}
       workstreamRequest={workstreamRequest}
+      onConsumeWorkstreamRequest={onConsumeWorkstreamRequest}
       selectedTaskId={selectedTaskId}
       onSelectTask={onSelectTask}
       onOpenMember={onOpenMember}
@@ -119,7 +129,10 @@ function WorkstreamFusedPanel({
   spaces,
   error,
   requestedSwarmId,
+  activeTab,
+  onActiveTabChange,
   workstreamRequest,
+  onConsumeWorkstreamRequest,
   selectedTaskId,
   onSelectTask,
   onOpenMember,
@@ -131,7 +144,10 @@ function WorkstreamFusedPanel({
   spaces: Readonly<Record<string, WorkstreamSnapshot>>;
   error: string | null;
   requestedSwarmId?: string | null;
+  activeTab?: SwarmPanelTab;
+  onActiveTabChange?: (tab: SwarmPanelTab) => void;
   workstreamRequest?: WorkstreamPanelRequest | null;
+  onConsumeWorkstreamRequest?: (nonce: number) => void;
   selectedTaskId?: string | null;
   onSelectTask?: (taskId: string) => void;
   onOpenMember: (swarmId: string, memberId: string) => void;
@@ -140,11 +156,19 @@ function WorkstreamFusedPanel({
   onNotify?: (message: string) => void;
 }) {
   const swarmState = useSyncExternalStore(swarmClient.subscribe, swarmClient.getSnapshot);
-  const [tab, setTab] = useState<SwarmPanelTab>('overview');
+  const [internalTab, setInternalTab] = useState<SwarmPanelTab>('overview');
+  const tab = activeTab ?? internalTab;
+  const setTab = (next: SwarmPanelTab) => {
+    setInternalTab(next);
+    onActiveTabChange?.(next);
+  };
   const [chosenSwarmId, setChosenSwarmId] = useState<string | null>(null);
   const [requestedDoc, setRequestedDoc] = useState<{ workstreamId: string | null; path: string; heading: string | null; nonce: number } | null>(null);
   const [boardEvents, setBoardEvents] = useState<WorkstreamBoardEvent[]>([]);
-  const boardSeqRef = useRef(0);
+  const boardReqSeqRef = useRef(0);
+  const boardEventsRef = useRef<WorkstreamBoardEvent[]>([]);
+  const boardLastSeqRef = useRef(0);
+  const docNonceRef = useRef(0);
 
   const activeWorkstreamId = snapshot?.activeWorkstreamId ?? null;
   const activeSpace = (activeWorkstreamId ? spaces[activeWorkstreamId] : null) ?? snapshot;
@@ -159,35 +183,64 @@ function WorkstreamFusedPanel({
     if (workstreamRequest.tab) setTab(workstreamRequest.tab);
     if (workstreamRequest.docPath) {
       setTab('docs');
+      docNonceRef.current += 1;
       setRequestedDoc({
         workstreamId: workstreamRequest.workstreamId ?? null,
         path: workstreamRequest.docPath,
         heading: workstreamRequest.docHeading ?? null,
-        nonce: workstreamRequest.nonce,
+        nonce: docNonceRef.current,
       });
     }
-  }, [workstreamRequest?.nonce]);
+    onConsumeWorkstreamRequest?.(workstreamRequest.nonce);
+  }, [workstreamRequest?.nonce, onConsumeWorkstreamRequest]);
 
   // Reset nested Swarm manual selection when switching Workstreams or receiving explicit Swarm request.
   useEffect(() => {
     setChosenSwarmId(null);
   }, [activeWorkstreamId, requestedSwarmId]);
 
-  // Fetch and keep Workstream board events fresh as workstream:changed events arrive.
+  // Fetch initial tail window and incrementally append Workstream board events as workstream:changed arrives.
   useEffect(() => {
+    boardEventsRef.current = [];
+    boardLastSeqRef.current = 0;
     if (!activeWorkstreamId) {
       setBoardEvents([]);
       return;
     }
     let cancelled = false;
+    let inFlight = false;
+    let pendingAgain = false;
+    const transport = getWorkstreamTransport();
     const loadEvents = async () => {
-      const seq = ++boardSeqRef.current;
-      const res = await getWorkstreamTransport().boardSince({ workstreamId: activeWorkstreamId, since: 0, limit: 200 });
-      if (cancelled || boardSeqRef.current !== seq) return;
-      if (res.ok) setBoardEvents(res.events);
+      if (inFlight) {
+        pendingAgain = true;
+        return;
+      }
+      inFlight = true;
+      const reqSeq = ++boardReqSeqRef.current;
+      try {
+        const res = await loadWorkstreamBoardEvents(
+          (opts) => transport.boardSince(opts),
+          activeWorkstreamId,
+          boardEventsRef.current,
+          boardLastSeqRef.current,
+        );
+        if (cancelled || boardReqSeqRef.current !== reqSeq) return;
+        if (res.ok) {
+          boardEventsRef.current = res.events;
+          boardLastSeqRef.current = res.lastSeq;
+          setBoardEvents(res.events);
+        }
+      } finally {
+        inFlight = false;
+        if (pendingAgain && !cancelled) {
+          pendingAgain = false;
+          void loadEvents();
+        }
+      }
     };
     void loadEvents();
-    const off = getWorkstreamTransport().onEvent((ev) => {
+    const off = transport.onEvent((ev) => {
       if (ev.workstreamId === activeWorkstreamId) void loadEvents();
     });
     return () => {
@@ -289,7 +342,8 @@ function WorkstreamFusedPanel({
   };
   const openDoc = (path: string, heading?: string | null) => {
     setTab('docs');
-    setRequestedDoc({ workstreamId: activeWorkstream.id, path, heading: heading ?? null, nonce: Date.now() });
+    docNonceRef.current += 1;
+    setRequestedDoc({ workstreamId: activeWorkstream.id, path, heading: heading ?? null, nonce: docNonceRef.current });
   };
   const handleOpenTask = (taskId: string) => {
     onSelectTask?.(taskId);
@@ -372,6 +426,7 @@ function WorkstreamFusedPanel({
       <div className={`swarm-body is-${tab}`}>
         {tab === 'overview' && (
           <SwarmOverview
+            key={activeWorkstream.id}
             detail={swarmDetail}
             onOpenMember={openSwarmMember}
             workstreamContext={{
@@ -389,6 +444,7 @@ function WorkstreamFusedPanel({
         )}
         {tab === 'board' && (
           <SwarmBoard
+            key={activeWorkstream.id}
             detail={swarmDetail}
             onNotify={onNotify}
             workstreamContext={{
@@ -404,6 +460,7 @@ function WorkstreamFusedPanel({
         )}
         {tab === 'members' && (
           <SwarmMembers
+            key={activeWorkstream.id}
             detail={swarmDetail}
             onOpenMember={openSwarmMember}
             onNotify={onNotify}
@@ -423,6 +480,7 @@ function WorkstreamFusedPanel({
             docs={docs}
             comments={docComments}
             tasks={tasks}
+            agents={agents}
             readOnly={readOnly}
             requestedDoc={requestedDoc && (!requestedDoc.workstreamId || requestedDoc.workstreamId === activeWorkstream.id) ? requestedDoc : null}
             onOpenTask={handleOpenTask}
@@ -431,6 +489,7 @@ function WorkstreamFusedPanel({
         )}
         {tab === 'graph' && (
           <SwarmGraph
+            key={activeWorkstream.id}
             detail={swarmDetail}
             onOpenMember={openSwarmMember}
             workstreamContext={{

@@ -14,10 +14,14 @@ export function OrchestrationPersistenceBanner() {
   );
   const [dismissed, setDismissed] = useState<ReadonlySet<string>>(new Set());
 
+  const activeWsScope = workstreamState.snapshot?.activeWorkstreamId ?? 'global';
+  const bannerKey = (entry: { source: 'orchestration' | 'workstream'; status: string }) =>
+    entry.source === 'workstream' ? `${entry.source}:${activeWsScope}:${entry.status}` : `${entry.source}:${entry.status}`;
+
   const banners = resolvePersistenceBanners({
     orchestration: orchestrationSnapshot.persistenceHealth,
     workstream: workstreamState.snapshot?.persistenceHealth ?? null,
-  }).filter((entry) => !(entry.dismissible && dismissed.has(`${entry.source}:${entry.status}`)));
+  }).filter((entry) => !(entry.dismissible && dismissed.has(bannerKey(entry))));
 
   if (banners.length === 0) return null;
 
@@ -32,7 +36,7 @@ export function OrchestrationPersistenceBanner() {
   return (
     <div className="orchestration-persistence-banner-stack">
       {banners.map((entry) => {
-        const key = `${entry.source}:${entry.status}`;
+        const key = bannerKey(entry);
         return (
           <div
             key={key}

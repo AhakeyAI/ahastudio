@@ -559,8 +559,9 @@ export class WorkstreamTaskStore {
     let foldedClosedCount = 0;
     if (!explicitStatuses && offset === 0 && closed.length > closedFoldLimit) {
       const cappedEnd = Math.min(pageEnd, active.length + closedFoldLimit);
-      const includedClosed = Math.max(0, cappedEnd - active.length);
-      if (cappedEnd < pageEnd || closed.length > includedClosed) {
+      // Only report folding when closedFoldLimit actually truncated the page earlier than `limit` allowed.
+      if (cappedEnd < pageEnd) {
+        const includedClosed = Math.max(0, cappedEnd - active.length);
         pageEnd = cappedEnd;
         foldedClosedCount = closed.length - includedClosed;
       }

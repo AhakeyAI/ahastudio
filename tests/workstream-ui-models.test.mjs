@@ -224,10 +224,15 @@ test('W2b N-4 & N-6: legacy import auto-attempt guard and WorkstreamClient refre
 
   // Unwatching drops the cached space snapshot; switching prunes unwatched caches; removing a Workstream prunes even watched caches.
   const unwatch = client.watchSpace('ws_2');
+  const unwatch2 = client.watchSpace('ws_2');
   await new Promise((r) => setTimeout(r, 10));
   assert.ok(client.getSnapshot().spaces.ws_2);
   unwatch();
-  assert.equal(client.getSnapshot().spaces.ws_2, undefined, 'unwatched space evicted');
+  // Calling the same disposer twice must be idempotent and never evict the second watcher.
+  unwatch();
+  assert.ok(client.getSnapshot().spaces.ws_2, 'idempotent unwatch preserves active second watcher');
+  unwatch2();
+  assert.equal(client.getSnapshot().spaces.ws_2, undefined, 'unwatched space evicted once all watchers release');
 
   await client.refreshSpace('ws_1');
   assert.ok(client.getSnapshot().spaces.ws_1);

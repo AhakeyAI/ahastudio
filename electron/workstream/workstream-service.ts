@@ -202,6 +202,7 @@ export class WorkstreamService {
       store: this.store,
       windowMs: deps.wakeWindowMs,
       maxBatchBytes: deps.wakeBatchMaxBytes ?? DEFAULT_WAKE_BATCH_MAX_BYTES,
+      maxEventBytes: deps.orchestratorMessageMaxBytes ?? DEFAULT_ORCHESTRATOR_MESSAGE_MAX_BYTES,
       isBusy: (workstreamId) => deps.isOrchestratorBusy?.(workstreamId, this.orchestratorSessionId(workstreamId)) ?? false,
       deliverWake: async (workstreamId, prompt) => {
         if (!deps.deliverOrchestratorWake) return { status: 'not_accepted', reason: 'Orchestrator 会话尚未接线（W2a）。' };
@@ -637,9 +638,10 @@ export class WorkstreamService {
       const maxMsgBytes = Math.max(256, this.deps.orchestratorMessageMaxBytes ?? DEFAULT_ORCHESTRATOR_MESSAGE_MAX_BYTES);
       const rawBytes = Buffer.byteLength(message, 'utf8');
       const senderPrefix = `@${from}${caller.taskId ? `（${caller.taskId}）` : ''}：`;
+      const prefixBytes = Buffer.byteLength(senderPrefix, 'utf8');
       let overflowPath: string | null = null;
       let wakeBody = message;
-      if (rawBytes > maxMsgBytes) {
+      if (prefixBytes + rawBytes > maxMsgBytes) {
         const overflowHeader = [
           `# Overflow Message from @${from}`,
           '',
@@ -653,7 +655,7 @@ export class WorkstreamService {
           '',
         ].join('\n');
         overflowPath = await this.saveOverflowDocument(ws.id, caller.agentId ?? from, `${overflowHeader}${message}\n`);
-        const bodyBudget = Math.max(128, maxMsgBytes - Buffer.byteLength(senderPrefix, 'utf8'));
+        const bodyBudget = Math.max(64, maxMsgBytes - prefixBytes);
         wakeBody = formatBudgetedExcerpt(message, bodyBudget, {
           overflowPath,
           label: `@${from} 汇报正文`,
@@ -1308,62 +1310,120 @@ export class WorkstreamService {
   async confirmStandaloneTaskLanding(workstreamId: string, taskId: string, headCommit: string): Promise<SwarmLandingGate> {
     this.store.assertWritable(workstreamId);
     const ws = this.requireWorkstream(workstreamId);
-    const task = this.tasks.readTask(ws.id, taskId);
-    if (!task) throw new WorkstreamError('not_found', `任务不存在：${taskId}`);
-    if (task.deliveryTarget !== 'local-main') {
-      throw new WorkstreamError('operation_rejected', `${task.id} 的交付目标不是 local-main，无需本地合入闸门。`);
+    const initialTask = this.tasks.readTask(ws.id, taskId);
+    if (!initialTask) throw new WorkstreamError('not_found', `任务不存在：${taskId}`);
+    if (initialTask.deliveryTarget !== 'local-main') {
+      throw new WorkstreamError('operation_rejected', `${initialTask.id} 的交付目标不是 local-main，无需本地合入闸门。`);
     }
-    if (task.swarmSessionId) {
-      throw new WorkstreamError('operation_rejected', `${task.id} 绑定了嵌套 Swarm，请走 Swarm 出口闸门。`);
+    if (initialTask.swarmSessionId) {
+      throw new WorkstreamError('operation_rejected', `${initialTask.id} 绑定了嵌套 Swarm，请走 Swarm 出口闸门。`);
     }
-    const gate = task.landingGate;
-    if (!gate || gate.status !== 'awaiting_confirmation' || !gate.headCommit) {
-      throw new WorkstreamError('operation_rejected', `${task.id} 当前不在等待确认合入状态。`);
+    const initialGate = initialTask.landingGate;
+    if (!initialGate || initialGate.status !== 'awaiting_confirmation' || !initialGate.headCommit) {
+      throw new WorkstreamError('operation_rejected', `${initialTask.id} 当前不在等待确认合入状态。`);
     }
-    if (gate.headCommit !== headCommit) {
-      throw new WorkstreamError('operation_rejected', `提交已变化（期望 ${headCommit.slice(0, 10)}，当前 ${gate.headCommit.slice(0, 10)}），请重新核对后再确认。`);
+    if (initialGate.headCommit !== headCommit) {
+      throw new WorkstreamError('operation_rejected', `提交已变化（期望 ${headCommit.slice(0, 10)}，当前 ${initialGate.headCommit.slice(0, 10)}），请重新核对后再确认。`);
     }
-    const agent = (task.assigneeAgentId ? this.store.getAgent(ws.id, task.assigneeAgentId) : undefined)
-      ?? this.store.listAgents(ws.id).find((a) => a.taskId === task.id && !a.readOnly && Boolean(a.worktreePath));
-    if (!agent || agent.readOnly || !agent.worktreePath) {
-      throw new WorkstreamError('operation_rejected', `${task.id} 没有可合入的独立 worktree，无法执行本地合入。`);
+    const initialAgent = (initialTask.assigneeAgentId ? this.store.getAgent(ws.id, initialTask.assigneeAgentId) : undefined)
+      ?? this.store.listAgents(ws.id).find((a) => a.taskId === initialTask.id && !a.readOnly && Boolean(a.worktreePath));
+    if (!initialAgent || initialAgent.readOnly || !initialAgent.worktreePath) {
+      throw new WorkstreamError('operation_rejected', `${initialTask.id} 没有可合入的独立 worktree，无法执行本地合入。`);
     }
-    if (this.runner.hasLiveWriter(agent.id)) {
-      throw new WorkstreamError('operation_rejected', `@${agent.handle} 仍在写入 worktree，请等其回合结束后再合入。`);
-    }
-    const repo = ws.repos.find((r) => r.repoId === (agent.repoId ?? task.repoId));
-    if (!repo) {
-      throw new WorkstreamError('operation_rejected', `找不到 ${task.id} 绑定的目标仓库，无法合入。`);
-    }
-    const result = await integrateWorkerChanges({
-      targetRepoPath: repo.rootPath,
-      worktreePath: agent.worktreePath,
-      recordedBaseCommit: agent.baseCommit,
-      expectedSnapshotOid: headCommit,
-      expectedTargetRef: `refs/heads/${repo.defaultBranch}`,
-      mode: 'squash',
-      commitMessage: `${task.id}: ${task.title}\n\n${gate.publishSummary ?? ''}`.trim(),
+
+    // Hold the agent lifecycle lock across the Git integration and optional post-publish cleanup (I1).
+    return this.runner.withLifecycleHold(initialAgent.id, '合入', async () => {
+      this.store.assertWritable(workstreamId);
+      const currentWs = this.requireWorkstream(ws.id);
+      const task = this.tasks.readTask(ws.id, taskId);
+      if (!task) throw new WorkstreamError('not_found', `任务不存在：${taskId}`);
+      if (task.deliveryTarget !== 'local-main') {
+        throw new WorkstreamError('operation_rejected', `${task.id} 的交付目标不是 local-main，无需本地合入闸门。`);
+      }
+      if (task.swarmSessionId) {
+        throw new WorkstreamError('operation_rejected', `${task.id} 绑定了嵌套 Swarm，请走 Swarm 出口闸门。`);
+      }
+      const gate = task.landingGate;
+      if (!gate || gate.status !== 'awaiting_confirmation' || !gate.headCommit) {
+        throw new WorkstreamError('operation_rejected', `${task.id} 当前不在等待确认合入状态。`);
+      }
+      if (gate.headCommit !== headCommit) {
+        throw new WorkstreamError('operation_rejected', `提交已变化（期望 ${headCommit.slice(0, 10)}，当前 ${gate.headCommit.slice(0, 10)}），请重新核对后再确认。`);
+      }
+      const agent = this.store.getAgent(ws.id, initialAgent.id);
+      if (!agent || agent.readOnly || !agent.worktreePath) {
+        throw new WorkstreamError('operation_rejected', `${task.id} 没有可合入的独立 worktree，无法执行本地合入。`);
+      }
+      if (agent.lastOutcomeUnknown) {
+        throw await this.outcomeRefusal(agent, `@${agent.handle} 上一轮结果未知（I4 门禁），请先核对并确认结果后再合入。`, 'outcome_unknown_requires_ack');
+      }
+      if (this.runner.hasLiveWriter(agent.id)) {
+        throw new WorkstreamError('operation_rejected', `@${agent.handle} 仍在写入 worktree，请等其回合结束后再合入。`);
+      }
+      const repo = currentWs.repos.find((r) => r.repoId === (agent.repoId ?? task.repoId));
+      if (!repo) {
+        throw new WorkstreamError('operation_rejected', `找不到 ${task.id} 绑定的目标仓库，无法合入。`);
+      }
+      const result = await integrateWorkerChanges({
+        targetRepoPath: repo.rootPath,
+        worktreePath: agent.worktreePath,
+        recordedBaseCommit: agent.baseCommit,
+        expectedSnapshotOid: headCommit,
+        expectedTargetRef: `refs/heads/${repo.defaultBranch}`,
+        mode: 'squash',
+        commitMessage: `${task.id}: ${task.title}\n\n${gate.publishSummary ?? ''}`.trim(),
+      });
+      if (!result.integrated && !result.noChanges) {
+        throw new WorkstreamError('operation_rejected', result.message, { conflictFiles: result.conflictFiles });
+      }
+      const nowIso = new Date((this.deps.now ?? Date.now)()).toISOString();
+      const publishedGate: SwarmLandingGate = {
+        ...gate,
+        status: 'published',
+        publishedCommit: result.integratedCommit ?? headCommit,
+        publishedAt: nowIso,
+      };
+      this.tasks.updateTask(ws.id, task.id, { landingGate: publishedGate, status: 'done' });
+      await this.store.flushDurable();
+      this.store.appendBoardEvent(ws.id, {
+        kind: 'landing',
+        from: 'user',
+        taskId: task.id,
+        summary: `人确认合入 ${task.id} 至本地 ${repo.defaultBranch}（${(publishedGate.publishedCommit ?? headCommit).slice(0, 10)}，未推送远端）`,
+        refs: [{ type: 'task', value: task.id }],
+      });
+
+      // §7.5: honor autoCleanupAfterPublish (swarmAutoCleanup) by removing clean worktrees after publish; dirty ones stay kept.
+      if (currentWs.autonomy.autoCleanupAfterPublish && !agent.archived) {
+        try {
+          this.revokeAgentCredentials(agent.id);
+          await this.runner.stopAgent(agent.id);
+          let removedWorkspace = false;
+          let keepReason: string | null = null;
+          try {
+            await this.runner.removeWorkspace(currentWs, agent);
+            removedWorkspace = true;
+          } catch (error) {
+            keepReason = error instanceof Error ? error.message : String(error);
+          }
+          this.store.archiveAgent(ws.id, agent.id, { keepWorkspace: !removedWorkspace, force: true });
+          this.store.appendBoardEvent(ws.id, {
+            kind: 'landing',
+            from: 'host',
+            to: [agent.handle],
+            taskId: task.id,
+            summary: removedWorkspace
+              ? `[cleanup] 合入后已自动归档 @${agent.handle} 并清理干净 worktree。`
+              : `[cleanup] 合入后已归档 @${agent.handle}，但保留了 worktree（${keepReason ?? '存在未提交改动'}）。`,
+            refs: [{ type: 'task', value: task.id }],
+          });
+        } catch (error) {
+          console.warn('[workstream] standalone post-publish cleanup skipped:', error);
+        }
+      }
+
+      return publishedGate;
     });
-    if (!result.integrated && !result.noChanges) {
-      throw new WorkstreamError('operation_rejected', result.message, { conflictFiles: result.conflictFiles });
-    }
-    const nowIso = new Date((this.deps.now ?? Date.now)()).toISOString();
-    const publishedGate: SwarmLandingGate = {
-      ...gate,
-      status: 'published',
-      publishedCommit: result.integratedCommit ?? headCommit,
-      publishedAt: nowIso,
-    };
-    this.tasks.updateTask(ws.id, task.id, { landingGate: publishedGate, status: 'done' });
-    await this.store.flushDurable();
-    this.store.appendBoardEvent(ws.id, {
-      kind: 'landing',
-      from: 'user',
-      taskId: task.id,
-      summary: `人确认合入 ${task.id} 至本地 ${repo.defaultBranch}（${(publishedGate.publishedCommit ?? headCommit).slice(0, 10)}，未推送远端）`,
-      refs: [{ type: 'task', value: task.id }],
-    });
-    return publishedGate;
   }
 
   /** `POST /workstream/_context`: who the caller is and which tools it sees. */

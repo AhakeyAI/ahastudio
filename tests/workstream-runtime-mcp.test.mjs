@@ -1407,6 +1407,9 @@ test('W2b §5.2.2: ListTasks compacts notesPreview, folds excess done/canceled, 
   assert.equal(preview.truncated, true);
   assert.equal(preview.totalLines, 400);
   assert.ok(Buffer.byteLength(preview.content, 'utf8') <= DEFAULT_SPACE_DOC_READ_MAX_BYTES);
+  assert.equal('headPreview' in preview, false, 'do not duplicate headPreview and double the 24 KiB MCP payload');
+  assert.equal('tailPreview' in preview, false, 'do not duplicate tailPreview and double the 24 KiB MCP payload');
+  assert.ok(Buffer.byteLength(JSON.stringify(preview), 'utf8') < DEFAULT_SPACE_DOC_READ_MAX_BYTES + 2_048, 'serialized MCP read stays near the 24 KiB budget');
   assert.match(preview.content, /LINE-001:/);
   assert.match(preview.content, /LINE-400:/);
   assert.match(preview.guidance, /offsetLine/);
@@ -1418,4 +1421,79 @@ test('W2b §5.2.2: ListTasks compacts notesPreview, folds excess done/canceled, 
   assert.equal(seg.hasMore, true);
   assert.equal(seg.nextOffsetLine, 205);
   assert.deepEqual(seg.content.split('\n'), lines.slice(199, 204));
+});
+
+test('W2b review regressions: prefix-aware 4 KiB SendMessage, single-event >4 KiB wake overflow, close() mid-overflow, and active>limit ListTasks folding', async (t) => {
+  const root = tmpDir(t);
+  const repo = makeRepo(root);
+  const rt = await makeRuntime(t, { root, repo });
+  const { service, store, ws, wakes } = rt;
+  const orch = startMcp(service.orchestratorCredentials(ws.id));
+  t.after(() => orch.close());
+
+  // 1. SendMessage where raw message <= 4 KiB but `senderPrefix + message` > 4 KiB must still overflow instead of being silently clipped!
+  await orch.call('CreateTask', { title: 'Prefix boundary' });
+  const reporter = store.insertAgent(ws.id, {
+    role: 'task-agent', title: 'Prefix Reporter', handle: 'prefixdev', cliId: 'codex',
+    readOnly: true, cwd: repo, workspaceMode: 'none', taskId: 'TASK-1',
+  });
+  const nearCap = `START_BOUNDARY_${'x'.repeat(DEFAULT_ORCHESTRATOR_MESSAGE_MAX_BYTES - 34)}_END_BOUNDARY`;
+  assert.ok(Buffer.byteLength(nearCap, 'utf8') <= DEFAULT_ORCHESTRATOR_MESSAGE_MAX_BYTES);
+  const sent = await service.sendMessage(
+    { workstreamId: ws.id, role: 'task-agent', agentId: reporter.id, handle: reporter.handle, sessionId: null, swarmId: null, taskId: 'TASK-1', orchestratorAgentId: ws.orchestratorAgentId },
+    { sessionId: 'orchestrator', message: nearCap },
+  );
+  assert.equal(sent.truncated, true, 'prefix + body exceeding 4 KiB must trigger overflow persistence');
+  assert.match(sent.overflowPath, /^system\/overflow\/.+\.md$/);
+  await waitFor(() => wakes.length >= 1, { label: 'prefix-boundary wake' });
+  assert.match(wakes.at(-1), new RegExp(sent.overflowPath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+
+  // 2. A single non-SendMessage wake event > 4 KiB (with batch <= 16 KiB) must overflow to system/overflow/ rather than silently losing bytes.
+  const beforeSingle = wakes.length;
+  const bigComment = `COMMENT_HEAD_${'C'.repeat(2_600)}_MIDDLE_UNIQUE_TOKEN_${'D'.repeat(2_600)}_COMMENT_TAIL`;
+  service.wakeQueue.enqueue(ws.id, { priority: 'P0', kind: 'doc-comment', text: bigComment });
+  await waitFor(() => wakes.length > beforeSingle, { label: 'single-event overflow wake' });
+  const singleWake = wakes.at(-1);
+  assert.match(singleWake, /COMMENT_HEAD_/);
+  assert.match(singleWake, /COMMENT_TAIL/);
+  assert.doesNotMatch(singleWake, /MIDDLE_UNIQUE_TOKEN/);
+  const singleLink = /\[查看完整内容\]\(document:\/\/(system\/overflow\/[^)]+\.md)\)/.exec(singleWake);
+  assert.ok(singleLink, `single >4 KiB wake event must link its saved overflow file: ${singleWake}`);
+  const savedSingle = await service.space.getDoc(ws.id, singleLink[1]);
+  assert.ok(savedSingle && savedSingle.content.toString('utf8').includes('MIDDLE_UNIQUE_TOKEN'));
+
+  // 3. formatWorkstreamWake with very long Workstream title preserves the overflow link within maxBytes.
+  const longTitle = '极长工作流名称'.repeat(40);
+  const tight = formatWorkstreamWake(longTitle, [{ priority: 'P1', kind: 'notice', text: 'A'.repeat(2_000) }], 0, {
+    maxBytes: 320,
+    overflowPath: 'system/overflow/test-link.md',
+  });
+  assert.ok(Buffer.byteLength(tight, 'utf8') <= 320);
+  assert.match(tight, /document:\/\/system\/overflow\/test-link\.md/);
+
+  // 4. Closing WakeQueue while persistOverflow is awaiting never calls deliverWake.
+  let releasePersist;
+  let deliveredAfterClose = 0;
+  const q = new WorkstreamWakeQueue({
+    store,
+    isBusy: () => false,
+    persistOverflow: () => new Promise((resolve) => { releasePersist = resolve; }),
+    deliverWake: async () => { deliveredAfterClose += 1; return { status: 'accepted' }; },
+    maxBatchBytes: 300,
+  });
+  q.enqueue(ws.id, { priority: 'P0', kind: 'notice', text: 'X'.repeat(600) });
+  await waitFor(() => typeof releasePersist === 'function', { label: 'persistOverflow entered' });
+  q.close();
+  releasePersist('system/overflow/closed.md');
+  await delay(30);
+  assert.equal(deliveredAfterClose, 0, 'closed queue must abort delivery after persistOverflow resolves');
+
+  // 5. ListTasks: when active tasks fill `limit`, do NOT falsely report closed tasks as folded.
+  for (let i = 0; i < 6; i += 1) await orch.call('CreateTask', { title: `Active ${i}`, status: 'in_progress' });
+  for (let i = 0; i < 12; i += 1) await orch.call('CreateTask', { title: `Done ${i}`, status: 'done' });
+  const limited = await orch.call('ListTasks', { limit: 5 });
+  assert.equal(limited.tasks.length, 5);
+  assert.equal(limited.foldedClosedCount, 0, 'page truncated by limit before reaching closed tasks must not claim closed tasks were folded');
+  assert.equal(limited.hasMore, true);
+  assert.equal(limited.nextCursor, 'offset:5');
 });

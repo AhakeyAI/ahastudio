@@ -13,8 +13,8 @@ const PRIORITY_ORDER: Record<WorkstreamWakePriority, number> = { P0: 0, P1: 1, P
 const MAX_WAKE_EVENTS = 40;
 /** Default hard byte budget for a single coalesced wake batch delivered to the Orchestrator (§5.2.2). */
 export const DEFAULT_WAKE_BATCH_MAX_BYTES = 16 * 1024;
-/** Default per-event line cap when formatting a non-overflowing batch. */
-const MAX_EVENT_BYTES = 4 * 1024;
+/** Default per-event hard byte cap in a wake batch (§5.2.2: 4 KiB). */
+export const DEFAULT_WAKE_EVENT_MAX_BYTES = 4 * 1024;
 
 export interface WorkstreamWakeEvent {
   priority: WorkstreamWakePriority;
@@ -48,6 +48,7 @@ export interface WorkstreamWakeQueueDeps {
   onFlushed?: (workstreamId: string, result: WakeFlushResult) => void;
   windowMs?: number;
   maxBatchBytes?: number;
+  maxEventBytes?: number;
 }
 
 interface QueueState {
@@ -120,18 +121,25 @@ export function formatBudgetedExcerpt(
   return `${head}${mid}${tail}${link}`;
 }
 
-function clipEvent(text: string): string {
+function clipEvent(text: string, maxEventBytes = DEFAULT_WAKE_EVENT_MAX_BYTES): string {
   const flat = text.trim();
-  return Buffer.byteLength(flat, 'utf8') > MAX_EVENT_BYTES
-    ? formatBudgetedExcerpt(flat, MAX_EVENT_BYTES, { label: '单条唤醒内容' })
+  return Buffer.byteLength(flat, 'utf8') > maxEventBytes
+    ? formatBudgetedExcerpt(flat, maxEventBytes, { label: '单条唤醒内容' })
     : flat;
 }
 
 /** Full uncompressed batch text (used when checking the 16 KiB budget and saving to `system/overflow/`). */
-function buildRawWorkstreamWake(title: string, events: readonly WorkstreamWakeEvent[], remaining = 0, rawEvents = false): string {
+function buildRawWorkstreamWake(
+  title: string,
+  events: readonly WorkstreamWakeEvent[],
+  remaining = 0,
+  rawEvents = false,
+  maxEventBytes = DEFAULT_WAKE_EVENT_MAX_BYTES,
+): string {
+  const safeTitle = Buffer.byteLength(title, 'utf8') > 120 ? `${sliceUtf8Head(title, 117).trimEnd()}…` : title;
   return [
-    `[Workstream ${title} · system wake]`,
-    ...events.map((e) => `- [${e.priority}][${e.kind}] ${rawEvents ? e.text.trim() : clipEvent(e.text)}`),
+    `[Workstream ${safeTitle} · system wake]`,
+    ...events.map((e) => `- [${e.priority}][${e.kind}] ${rawEvents ? e.text.trim() : clipEvent(e.text, maxEventBytes)}`),
     ...(remaining > 0 ? [`- …另有 ${remaining} 条更新在排队，会在下一次唤醒送达。`] : []),
     '',
     'Act on what concerns you with the Workstream tools, then give the person a one-line status here.',
@@ -145,21 +153,26 @@ export function formatWorkstreamWake(
   title: string,
   events: readonly WorkstreamWakeEvent[],
   remaining = 0,
-  opts: { maxBytes?: number; overflowPath?: string | null } = {},
+  opts: { maxBytes?: number; maxEventBytes?: number; overflowPath?: string | null } = {},
 ): string {
   const maxBytes = Math.max(256, opts.maxBytes ?? DEFAULT_WAKE_BATCH_MAX_BYTES);
-  const full = buildRawWorkstreamWake(title, events, remaining, false);
+  const maxEventBytes = Math.max(256, opts.maxEventBytes ?? DEFAULT_WAKE_EVENT_MAX_BYTES);
+  const full = buildRawWorkstreamWake(title, events, remaining, false, maxEventBytes);
   if (Buffer.byteLength(full, 'utf8') <= maxBytes && !opts.overflowPath) return full;
 
-  const header = `[Workstream ${title} · system wake]`;
+  const safeTitle = Buffer.byteLength(title, 'utf8') > 120 ? `${sliceUtf8Head(title, 117).trimEnd()}…` : title;
+  const header = `[Workstream ${safeTitle} · system wake]`;
   const remainingLine = remaining > 0 ? `- …另有 ${remaining} 条更新在排队，会在下一次唤醒送达。` : '';
   const footer = 'Act on what concerns you with the Workstream tools, then give the person a one-line status here.';
   const body = events.map((e) => `- [${e.priority}][${e.kind}] ${e.text.trim()}`).join('\n');
-  const frameOverhead = Buffer.byteLength(
-    [header, '', remainingLine, '', footer].filter((line, idx) => idx === 1 || idx === 3 || line.length > 0).join('\n'),
-    'utf8',
-  ) + 2;
-  const bodyBudget = Math.max(128, maxBytes - frameOverhead);
+  const frameLines = [header, '', ...(remainingLine ? [remainingLine] : []), '', footer];
+  const frameOverhead = Buffer.byteLength(frameLines.join('\n'), 'utf8');
+  const bodyBudget = Math.max(0, maxBytes - frameOverhead);
+  const linkOnly = opts.overflowPath ? `[查看完整内容](document://${opts.overflowPath})` : '';
+  if (linkOnly && bodyBudget < Buffer.byteLength(linkOnly, 'utf8')) {
+    const compact = `${header}\n${linkOnly}`;
+    return Buffer.byteLength(compact, 'utf8') <= maxBytes ? compact : linkOnly;
+  }
   const compactBody = formatBudgetedExcerpt(body, bodyBudget, {
     overflowPath: opts.overflowPath ?? null,
     label: `本批 ${events.length} 条唤醒更新`,
@@ -171,7 +184,12 @@ export function formatWorkstreamWake(
     '',
     footer,
   ].join('\n');
-  return Buffer.byteLength(assembled, 'utf8') <= maxBytes ? assembled : sliceUtf8Head(assembled, maxBytes);
+  if (Buffer.byteLength(assembled, 'utf8') <= maxBytes) return assembled;
+  if (linkOnly) {
+    const fallback = `${header}\n${formatBudgetedExcerpt(body, Math.max(0, maxBytes - Buffer.byteLength(`${header}\n`, 'utf8')), { overflowPath: opts.overflowPath })}`;
+    if (Buffer.byteLength(fallback, 'utf8') <= maxBytes) return fallback;
+  }
+  return sliceUtf8Head(assembled, maxBytes);
 }
 
 /**
@@ -274,16 +292,42 @@ export class WorkstreamWakeQueue {
     const ws = this.deps.store.getWorkstream(workstreamId);
     const title = ws?.title ?? workstreamId;
     const maxBatchBytes = Math.max(256, this.deps.maxBatchBytes ?? DEFAULT_WAKE_BATCH_MAX_BYTES);
-    const rawPrompt = buildRawWorkstreamWake(title, batch, state.events.length, true);
+    const maxEventBytes = Math.max(256, this.deps.maxEventBytes ?? DEFAULT_WAKE_EVENT_MAX_BYTES);
+    const rawPrompt = buildRawWorkstreamWake(title, batch, state.events.length, true, maxEventBytes);
     let overflowPath: string | null = null;
+    let formattedEvents: readonly WorkstreamWakeEvent[] = batch;
     if (Buffer.byteLength(rawPrompt, 'utf8') > maxBatchBytes && this.deps.persistOverflow) {
       overflowPath = await this.deps.persistOverflow({
         workstreamId,
         agentId: ws?.orchestratorAgentId ?? 'orchestrator',
         content: rawPrompt,
       }).catch(() => null);
+    } else if (this.deps.persistOverflow && batch.some((e) => Buffer.byteLength(e.text.trim(), 'utf8') > maxEventBytes)) {
+      // Persist oversized individual wake events (e.g. long doc-comment / swarm-post / notice) so nothing is silently truncated.
+      const nextEvents: WorkstreamWakeEvent[] = [];
+      for (const ev of batch) {
+        const flat = ev.text.trim();
+        if (Buffer.byteLength(flat, 'utf8') <= maxEventBytes) {
+          nextEvents.push(ev);
+          continue;
+        }
+        const evPath = await this.deps.persistOverflow({
+          workstreamId,
+          agentId: ws?.orchestratorAgentId ?? 'orchestrator',
+          content: `# Overflow Wake Event (${ev.kind})\n\n${flat}\n`,
+        }).catch(() => null);
+        nextEvents.push({
+          ...ev,
+          text: formatBudgetedExcerpt(flat, maxEventBytes, { overflowPath: evPath, label: '单条唤醒内容' }),
+        });
+      }
+      formattedEvents = nextEvents;
     }
-    const prompt = formatWorkstreamWake(title, batch, state.events.length, { maxBytes: maxBatchBytes, overflowPath });
+    if (this.closed) {
+      state.inFlight = null;
+      return { status: 'closed' };
+    }
+    const prompt = formatWorkstreamWake(title, formattedEvents, state.events.length, { maxBytes: maxBatchBytes, maxEventBytes, overflowPath });
     let delivery: WakeDeliveryResult;
     try {
       delivery = await this.deps.deliverWake(workstreamId, prompt, batch);

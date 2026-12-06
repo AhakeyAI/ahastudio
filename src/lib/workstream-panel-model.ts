@@ -179,6 +179,14 @@ export function saveOverviewTaskPrefs(
   }
 }
 
+export function resolveEffectiveAgentFilter(
+  agentFilter: string,
+  agents: readonly Pick<WorkstreamAgentView, 'id'>[],
+): string {
+  if (!agentFilter || agentFilter === 'unassigned') return agentFilter;
+  return agents.some((a) => a.id === agentFilter) ? agentFilter : '';
+}
+
 export function filterAndSortTasks(
   tasks: readonly WorkstreamTask[],
   agents: readonly WorkstreamAgentView[],
@@ -404,6 +412,93 @@ export type StarModeTargetResult =
  * Resolves a star-mode Board composer message (`@handle <message>`) to a Workstream agent,
  * enforcing the read-only snapshot, deleted-agent, and I4 unknown-outcome gates.
  */
+export const WORKSTREAM_BOARD_PAGE_LIMIT = 500;
+export const WORKSTREAM_BOARD_WINDOW_MAX = 1000;
+
+/**
+ * Merges a `boardSince` response into the local sliding tail window:
+ * - resets cleanly if the host `headSeq` dropped below our previous cursor;
+ * - deduplicates by `seq`, sorts ascending, and keeps the newest `maxWindow` events.
+ */
+export function mergeWorkstreamBoardPages(
+  previous: readonly WorkstreamBoardEvent[],
+  incoming: readonly WorkstreamBoardEvent[],
+  headSeq: number,
+  maxWindow = WORKSTREAM_BOARD_WINDOW_MAX,
+): { events: WorkstreamBoardEvent[]; lastSeq: number } {
+  const prevLast = previous.at(-1)?.seq ?? 0;
+  const base = headSeq < prevLast ? [] : previous;
+  const bySeq = new Map<number, WorkstreamBoardEvent>();
+  for (const ev of base) bySeq.set(ev.seq, ev);
+  for (const ev of incoming) bySeq.set(ev.seq, ev);
+  const sorted = [...bySeq.values()].sort((a, b) => a.seq - b.seq);
+  const bounded = sorted.length > maxWindow ? sorted.slice(sorted.length - maxWindow) : sorted;
+  return { events: bounded, lastSeq: bounded.at(-1)?.seq ?? 0 };
+}
+
+/**
+ * Loads the initial or incremental tail of `WorkstreamBoardEvent`s without freezing at event #200:
+ * if `since === 0` and the host already has more than `pageLimit` events, jumps directly to the
+ * newest tail window (`headSeq - pageLimit`), then appends incrementally on subsequent calls.
+ */
+export async function loadWorkstreamBoardEvents(
+  fetchPage: (opts: { workstreamId: string; since: number; limit: number }) => Promise<{ ok: true; headSeq: number; events: WorkstreamBoardEvent[] } | { ok: false; error: string }>,
+  workstreamId: string,
+  previous: readonly WorkstreamBoardEvent[],
+  lastSeq: number,
+  opts: { pageLimit?: number; maxWindow?: number } = {},
+): Promise<{ ok: true; events: WorkstreamBoardEvent[]; lastSeq: number; headSeq: number } | { ok: false; error: string }> {
+  const pageLimit = Math.max(1, Math.min(WORKSTREAM_BOARD_PAGE_LIMIT, opts.pageLimit ?? WORKSTREAM_BOARD_PAGE_LIMIT));
+  const maxWindow = Math.max(pageLimit, opts.maxWindow ?? WORKSTREAM_BOARD_WINDOW_MAX);
+  const first = await fetchPage({ workstreamId, since: lastSeq, limit: pageLimit });
+  if (!first.ok) return first;
+
+  // Host counter reset (e.g. fresh Workstream snapshot): reload from start.
+  if (lastSeq > 0 && first.headSeq < lastSeq) {
+    return loadWorkstreamBoardEvents(fetchPage, workstreamId, [], 0, { pageLimit, maxWindow });
+  }
+
+  let merged = mergeWorkstreamBoardPages(previous, first.events, first.headSeq, maxWindow);
+  let headSeq = first.headSeq;
+  // If we are still behind `headSeq` (e.g. >500 historical events or large burst), jump to the newest tail window.
+  let guard = 0;
+  while (headSeq > merged.lastSeq && guard < 4) {
+    guard += 1;
+    const gap = headSeq - merged.lastSeq;
+    const nextSince = gap > pageLimit ? Math.max(merged.lastSeq, headSeq - pageLimit) : merged.lastSeq;
+    const page = await fetchPage({ workstreamId, since: nextSince, limit: pageLimit });
+    if (!page.ok) break;
+    headSeq = page.headSeq;
+    const prevLast = merged.lastSeq;
+    merged = mergeWorkstreamBoardPages(
+      nextSince > prevLast ? [] : merged.events,
+      page.events,
+      page.headSeq,
+      maxWindow,
+    );
+    if (merged.lastSeq <= prevLast || page.events.length === 0) break;
+  }
+  return { ok: true, events: merged.events, lastSeq: merged.lastSeq, headSeq };
+}
+
+/** Replaces a leading `@handle` or prepends `@handle ` in the star-mode board composer. */
+export function applyStarModeMentionChip(draft: string, handle: string): string {
+  const rest = draft.replace(/^\s*@[a-z][a-z0-9-]*[\s,，:：]*/i, '');
+  return `@${handle} ${rest}`;
+}
+
+export function formatSpaceActorLabel(
+  actorId: string,
+  agents: readonly Pick<WorkstreamAgentView, 'id' | 'handle'>[] = [],
+): string {
+  if (actorId === 'user') return '你';
+  if (actorId === 'host') return '宿主';
+  if (actorId === 'host-recovery') return '宿主恢复';
+  const hit = agents.find((a) => a.id === actorId);
+  if (hit) return `@${hit.handle}`;
+  return actorId;
+}
+
 export function resolveStarModeBoardMessage(
   rawText: string,
   agents: readonly WorkstreamAgentView[],

@@ -261,7 +261,11 @@ export function SwarmMemberSessionView({
         if (!res.ok) onNotify?.(res.error);
         else {
           setDraft('');
-          onNotify?.(`已发给 @${workstreamAgent.agent.handle}（宿主已自动向 Orchestrator 同步方向摘要）`);
+          onNotify?.(
+            workstreamAgent.agent.role === 'orchestrator'
+              ? `已发送给 @${workstreamAgent.agent.handle}`
+              : `已发给 @${workstreamAgent.agent.handle}（宿主已自动向 Orchestrator 同步方向摘要）`,
+          );
           refreshWs();
         }
         return;
@@ -500,7 +504,11 @@ export function SwarmMemberSessionView({
                     readOnly
                       ? '当前快照只读'
                       : isStandalone
-                        ? (lastOutcomeUnknown ? '请先核对改动并点击上方「确认并继续」解除 I4 门禁' : `直接给 @${handle} 发指令（Enter 发送；宿主会自动向 Orchestrator 同步方向摘要）`)
+                        ? (lastOutcomeUnknown
+                          ? '请先核对改动并点击上方「确认并继续」解除 I4 门禁'
+                          : wsAgent?.role === 'orchestrator'
+                            ? `直接给 @${handle} 发送消息（Enter 发送）`
+                            : `直接给 @${handle} 发指令（Enter 发送；宿主会自动向 Orchestrator 同步方向摘要）`)
                         : `在看板上 @${handle} 插话纠偏（Enter 发送；正在工作时会排到本轮结束后）`
                   }
                   onChange={(e) => setDraft(e.target.value)}

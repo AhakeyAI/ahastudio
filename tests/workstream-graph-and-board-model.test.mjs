@@ -617,3 +617,61 @@ test('Persistence banners: surfaces Workstream + Orchestration higher-version re
     [],
   );
 });
+
+test('W2b review regressions: incremental board pagination >200 & >500 tail, cross-Workstream agentFilter, star-mode chip replace, actor labels', async () => {
+  // 1. Board pagination > 250 and > 600 events: never freezes at event #200, always shows newest tail and appends incrementally.
+  const allEvents = Array.from({ length: 650 }, (_, i) => ({
+    seq: i + 1,
+    workstreamId: 'ws_1',
+    kind: 'agent-message',
+    taskId: null,
+    swarmSessionId: null,
+    channel: 'workstream',
+    from: 'dev',
+    summary: `event #${i + 1}`,
+    refs: [],
+    createdAt: at,
+  }));
+  const calls = [];
+  const fetchPage = async ({ since, limit }) => {
+    calls.push({ since, limit });
+    const slice = allEvents.filter((e) => e.seq > since).slice(0, limit);
+    return { ok: true, headSeq: allEvents.at(-1).seq, events: slice };
+  };
+  const initial = await m.loadWorkstreamBoardEvents(fetchPage, 'ws_1', [], 0, { pageLimit: 200, maxWindow: 300 });
+  assert.equal(initial.ok, true);
+  assert.equal(initial.lastSeq, 650, 'jumped straight to tail window instead of stopping at #200');
+  assert.equal(initial.events.at(-1).seq, 650);
+  assert.equal(initial.events[0].seq, 451);
+
+  // Incremental append fetches only events > 650.
+  allEvents.push({ ...allEvents[0], seq: 651, summary: 'newest #651' });
+  const inc = await m.loadWorkstreamBoardEvents(fetchPage, 'ws_1', initial.events, initial.lastSeq, { pageLimit: 200, maxWindow: 300 });
+  assert.equal(inc.ok, true);
+  assert.equal(inc.lastSeq, 651);
+  assert.equal(inc.events.at(-1).summary, 'newest #651');
+  assert.equal(calls.at(-1).since, 650, 'incremental refresh uses lastSeq cursor');
+
+  // Lower headSeq resets cleanly.
+  const reset = m.mergeWorkstreamBoardPages(inc.events, [{ ...allEvents[0], seq: 1, summary: 'fresh #1' }], 1, 300);
+  assert.deepEqual(reset.events.map((e) => e.seq), [1]);
+  assert.equal(reset.lastSeq, 1);
+
+  // 2. Cross-Workstream agentFilter: foreign agentId from another Workstream is normalized to '' instead of hiding all tasks.
+  const wsBAgents = [makeAgent('wsa_b1', 'bob')];
+  assert.equal(m.resolveEffectiveAgentFilter('wsa_a1', wsBAgents), '');
+  assert.equal(m.resolveEffectiveAgentFilter('wsa_b1', wsBAgents), 'wsa_b1');
+  assert.equal(m.resolveEffectiveAgentFilter('unassigned', wsBAgents), 'unassigned');
+
+  // 3. Star-mode mention chip switches leading @handle cleanly instead of no-oping.
+  assert.equal(m.applyStarModeMentionChip('', 'dev'), '@dev ');
+  assert.equal(m.applyStarModeMentionChip('check logs', 'dev'), '@dev check logs');
+  assert.equal(m.applyStarModeMentionChip('@alice check logs', 'bob'), '@bob check logs');
+
+  // 4. Shared File Space actor labels resolve raw IDs to human/handle labels.
+  assert.equal(m.formatSpaceActorLabel('user', wsBAgents), '你');
+  assert.equal(m.formatSpaceActorLabel('host', wsBAgents), '宿主');
+  assert.equal(m.formatSpaceActorLabel('host-recovery', wsBAgents), '宿主恢复');
+  assert.equal(m.formatSpaceActorLabel('wsa_b1', wsBAgents), '@bob');
+  assert.equal(m.formatSpaceActorLabel('wsa_unknown', wsBAgents), 'wsa_unknown');
+});

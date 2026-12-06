@@ -18,7 +18,7 @@ import { GitChangesPanel } from './GitChangesPanel';
 import { GitWorktreesPanel, type WorktreeHostActions } from './GitWorktreesPanel';
 import { PanelPreview, previewKey, type AgentPromptTarget, type PanelPreviewTarget } from './PanelPreview';
 import { SwarmMemberSessionView } from './swarm/SwarmMemberSessionView';
-import { SwarmPanel, type WorkstreamPanelRequest } from './swarm/SwarmPanel';
+import { SwarmPanel, type SwarmPanelTab, type WorkstreamPanelRequest } from './swarm/SwarmPanel';
 import { WorkstreamTaskDetailTab } from './workstream/WorkstreamTaskDetailTab';
 import { WorkspaceFilesPanel } from './WorkspaceFilesPanel';
 import './workspace-right-panel.css';
@@ -161,7 +161,9 @@ export function WorkspaceRightPanel({
   const [activeDetailKey, setActiveDetailKey] = useState<string | null>(null);
   const [requestedSwarm, setRequestedSwarm] = useState<string | null>(null);
   const [panelRequest, setPanelRequest] = useState<WorkstreamPanelRequest | null>(null);
-  const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
+  const [swarmSubTab, setSwarmSubTab] = useState<SwarmPanelTab>('overview');
+  const [selectedTask, setSelectedTask] = useState<{ workstreamId: string; taskId: string } | null>(null);
+  const panelNonceRef = useRef(0);
   const wideRestore = useRef<number | null>(null);
   const [fsSignal, setFsSignal] = useState(0);
   const [preview, setPreview] = useState<PanelPreviewTarget | null>(null);
@@ -280,7 +282,7 @@ export function WorkspaceRightPanel({
 
   const openTaskTab = useCallback((workstreamId: string, taskId: string) => {
     const key = `task:${workstreamId}:${taskId}`;
-    setSelectedTaskId(taskId);
+    setSelectedTask({ workstreamId, taskId });
     setDetailTabs((tabs) =>
       tabs.some((t) => t.key === key)
         ? tabs
@@ -294,9 +296,15 @@ export function WorkspaceRightPanel({
       void workstreamClient.setActive(workstreamId);
     }
     setActiveDetailKey(null);
-    setPanelRequest({ workstreamId, tab: 'docs', docPath: path, docHeading: heading, nonce: Date.now() });
+    setSwarmSubTab('docs');
+    panelNonceRef.current += 1;
+    setPanelRequest({ workstreamId, tab: 'docs', docPath: path, docHeading: heading, nonce: panelNonceRef.current });
     onTabChange('swarm');
   }, [onTabChange]);
+
+  const handleConsumePanelRequest = useCallback((nonce: number) => {
+    setPanelRequest((current) => (current?.nonce === nonce ? null : current));
+  }, []);
 
   const closeDetailTab = (key: string) => {
     setDetailTabs((tabs) => tabs.filter((t) => t.key !== key));
@@ -345,12 +353,14 @@ export function WorkspaceRightPanel({
     }
     if (workstreamNavRequest.kind === 'doc' && workstreamNavRequest.path) {
       setActiveDetailKey(null);
+      setSwarmSubTab('docs');
+      panelNonceRef.current += 1;
       setPanelRequest({
         workstreamId: targetWorkstreamId,
         tab: 'docs',
         docPath: workstreamNavRequest.path,
         docHeading: workstreamNavRequest.heading ?? null,
-        nonce: workstreamNavRequest.nonce,
+        nonce: panelNonceRef.current,
       });
       return;
     }
@@ -519,14 +529,21 @@ export function WorkspaceRightPanel({
         />
       );
     } else {
+      const activeWsId = wsState.snapshot?.activeWorkstreamId ?? null;
+      const scopedSelectedTaskId = selectedTask && activeWsId && selectedTask.workstreamId === activeWsId ? selectedTask.taskId : null;
       body = (
         <SwarmPanel
           cwd={cwd}
           activeSessionId={activeSessionId}
           requestedSwarmId={requestedSwarm}
+          activeTab={swarmSubTab}
+          onActiveTabChange={setSwarmSubTab}
           workstreamRequest={panelRequest}
-          selectedTaskId={selectedTaskId}
-          onSelectTask={setSelectedTaskId}
+          onConsumeWorkstreamRequest={handleConsumePanelRequest}
+          selectedTaskId={scopedSelectedTaskId}
+          onSelectTask={(taskId) => {
+            if (activeWsId) setSelectedTask({ workstreamId: activeWsId, taskId });
+          }}
           onOpenMember={openSwarmMember}
           onOpenTask={openTaskTab}
           onOpenWorkstreamAgent={openWorkstreamAgentTab}
@@ -637,7 +654,7 @@ export function WorkspaceRightPanel({
                   aria-selected={selected}
                   title={entry.title}
                   onClick={() => {
-                    if (entry.tab.kind === 'task') setSelectedTaskId(entry.tab.taskId);
+                    if (entry.tab.kind === 'task') setSelectedTask({ workstreamId: entry.tab.workstreamId, taskId: entry.tab.taskId });
                     setActiveDetailKey(entry.tab.key);
                     onTabChange('swarm');
                   }}

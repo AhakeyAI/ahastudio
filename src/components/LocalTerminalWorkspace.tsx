@@ -196,6 +196,7 @@ export function LocalTerminalWorkspace({
   const folderLineage = filterLineageForFolder(windowLineage, selectedCwd);
   const folderWindows = folderLineage.map((item) => item.win);
   const lastActiveByFolder = useRef(new Map<string, string>());
+  const navNonceRef = useRef(0);
   const rememberedId = selectedCwd ? lastActiveByFolder.current.get(selectedCwd.toLowerCase()) : undefined;
   const active =
     folderWindows.find((win) => win.id === stage.activeWindowId) ??
@@ -647,7 +648,8 @@ export function LocalTerminalWorkspace({
     };
     const onOpenSwarm = (event: Event) => {
       const detail = (event as CustomEvent<{ swarmId?: string; memberId?: string }>).detail ?? {};
-      setSwarmRequest({ ...detail, nonce: Date.now() });
+      navNonceRef.current += 1;
+      setSwarmRequest({ ...detail, nonce: navNonceRef.current });
       changeRightTab('swarm');
       toggleRightPanel(true);
     };
@@ -655,7 +657,8 @@ export function LocalTerminalWorkspace({
     const onOpenWorkstream = (event: Event) => {
       const detail = (event as CustomEvent<{ taskId?: string; path?: string; heading?: string | null; agentId?: string; workstreamId?: string | null }>).detail ?? {};
       const workstreamId = detail.workstreamId ?? null;
-      const nonce = Date.now();
+      navNonceRef.current += 1;
+      const nonce = navNonceRef.current;
       if (detail.taskId) {
         setWorkstreamNavRequest({ kind: 'task', workstreamId, taskId: detail.taskId, nonce });
       } else if (detail.path) {

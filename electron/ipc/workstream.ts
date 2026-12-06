@@ -300,7 +300,7 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
   const swarmTarget = (wsId: string, targetType: 'task' | 'swarm', targetId: string) => {
     if (targetType === 'swarm') return swarmOfWorkstream(wsId, targetId);
     const task = service.tasks.readTask(wsId, targetId);
-    if (!task?.swarmSessionId) throw new WorkstreamError('operation_rejected', `${targetId} 没有嵌套 Swarm 出口闸门（独立任务的闸门在 W2b 开放）。`);
+    if (!task?.swarmSessionId) throw new WorkstreamError('operation_rejected', `${targetId} 没有绑定嵌套 Swarm 或可验证的独立 Agent。`);
     return swarmOfWorkstream(wsId, task.swarmSessionId);
   };
   secure('confirm-landing', z.object({

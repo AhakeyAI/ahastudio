@@ -20,10 +20,11 @@ import { getWorkstreamTransport } from '../../lib/workstream-transport';
 import {
   buildDocTreeGroups,
   computeSimpleLineDiff,
+  formatSpaceActorLabel,
   matchHeadingAnchor,
 } from '../../lib/workstream-panel-model';
 import { TASK_STATUS_LABELS, TASK_STATUS_TONES } from '../../lib/workstream-ui-model';
-import type { SharedDocComment, SharedSpaceDocument, WorkstreamTask } from '../../types';
+import type { SharedDocComment, SharedSpaceDocument, WorkstreamAgentView, WorkstreamTask } from '../../types';
 import { SessionMarkdown } from '../agent-session/SessionMarkdown';
 
 interface LoadedDoc {
@@ -51,6 +52,7 @@ export function WorkstreamDocsTab({
   docs,
   comments,
   tasks,
+  agents = [],
   readOnly,
   requestedDoc,
   onOpenTask,
@@ -60,6 +62,7 @@ export function WorkstreamDocsTab({
   docs: readonly SharedSpaceDocument[];
   comments: readonly SharedDocComment[];
   tasks: readonly WorkstreamTask[];
+  agents?: readonly WorkstreamAgentView[];
   readOnly: boolean;
   /** External navigation target (e.g. clicking a `document://path#heading` chip). */
   requestedDoc?: { path: string; heading: string | null; nonce: number } | null;
@@ -81,6 +84,7 @@ export function WorkstreamDocsTab({
   const [commentBusy, setCommentBusy] = useState(false);
   const [dispatchingId, setDispatchingId] = useState<string | null>(null);
   const previewRef = useRef<HTMLDivElement>(null);
+  const loadSeqRef = useRef(0);
 
   // Follow external `document://path#heading` navigation requests.
   useEffect(() => {
@@ -104,10 +108,12 @@ export function WorkstreamDocsTab({
   );
 
   const loadSelected = useCallback(async (path: string) => {
+    const seq = ++loadSeqRef.current;
     setLoading(true);
     setLoadError(null);
     try {
       const res = await getWorkstreamTransport().readDoc({ workstreamId, path });
+      if (loadSeqRef.current !== seq) return;
       if (!res.ok) {
         setLoaded(null);
         setLoadError(res.error);
@@ -120,28 +126,34 @@ export function WorkstreamDocsTab({
         localPath: res.localPath,
         versions: res.versions,
       });
+      if (res.text !== undefined && res.doc.mime !== 'text/markdown') {
+        setPreviewMode((mode) => (mode === 'render' ? 'raw' : mode));
+      }
       setDiffBaseVersion((prev) => {
         if (prev && res.versions?.some((v) => v.version === prev)) return prev;
         return res.versions?.at(-1)?.version ?? null;
       });
     } finally {
-      setLoading(false);
+      if (loadSeqRef.current === seq) setLoading(false);
     }
   }, [workstreamId]);
 
   useEffect(() => {
     if (!selectedPath) {
+      loadSeqRef.current += 1;
       setLoaded(null);
       setLoadError(null);
+      setLoading(false);
       return;
     }
     setZoom(1);
     void loadSelected(selectedPath);
   }, [selectedPath, currentDocMeta?.version, loadSelected]);
 
-  // Smoothly scroll to `#heading` anchor once Markdown content renders.
+  // Smoothly scroll to `#heading` anchor once the target Markdown document actually finishes loading.
   useEffect(() => {
     if (!activeAnchor || loading || previewMode !== 'render' || !loaded?.text) return;
+    if (!selectedPath || loaded.doc.path.toLowerCase() !== selectedPath.toLowerCase()) return;
     const container = previewRef.current;
     if (!container) return;
     const frame = requestAnimationFrame(() => {
@@ -156,7 +168,7 @@ export function WorkstreamDocsTab({
       setActiveAnchor(null);
     });
     return () => cancelAnimationFrame(frame);
-  }, [activeAnchor, loading, previewMode, loaded?.doc.path, loaded?.text]);
+  }, [activeAnchor, loading, previewMode, selectedPath, loaded?.doc.path, loaded?.text]);
 
   const docComments = useMemo(
     () => (currentDocMeta
@@ -258,7 +270,10 @@ export function WorkstreamDocsTab({
     a.href = href;
     a.download = filename;
     a.click();
-    if (revoke) URL.revokeObjectURL(href);
+    if (revoke) {
+      const blobUrl = href;
+      window.setTimeout(() => URL.revokeObjectURL(blobUrl), 5_000);
+    }
   };
 
   if (docs.length === 0) {
@@ -310,7 +325,7 @@ export function WorkstreamDocsTab({
                           setSelectedPath(item.doc.path);
                           setPreviewMode('render');
                         }}
-                        title={`${item.doc.path} · v${item.doc.version} · 更新者 ${item.doc.updatedByAgentId}`}
+                        title={`${item.doc.path} · v${item.doc.version} · 更新者 ${formatSpaceActorLabel(item.doc.updatedByAgentId, agents)}`}
                       >
                         {docIcon(item.doc.mime)}
                         <span className="ws-docs-item-name">{item.name}</span>
@@ -336,7 +351,7 @@ export function WorkstreamDocsTab({
               <div className="ws-docs-meta">
                 <b title={currentDocMeta.path}>{currentDocMeta.path}</b>
                 <span className="swarm-muted swarm-tnum">
-                  v{currentDocMeta.version} · {formatBytes(currentDocMeta.sizeBytes)} · 更新者 {currentDocMeta.updatedByAgentId}
+                  v{currentDocMeta.version} · {formatBytes(currentDocMeta.sizeBytes)} · 更新者 {formatSpaceActorLabel(currentDocMeta.updatedByAgentId, agents)}
                 </span>
               </div>
               <div className="ws-docs-actions">
@@ -422,7 +437,7 @@ export function WorkstreamDocsTab({
                     <img
                       src={loaded.dataUrl}
                       alt={loaded.doc.path}
-                      style={{ transform: `scale(${zoom})`, transformOrigin: 'top left' }}
+                      style={zoom === 1 ? undefined : { width: `${Math.round(zoom * 100)}%`, maxWidth: zoom > 1 ? 'none' : '100%' }}
                     />
                   </div>
                 ) : (
@@ -434,7 +449,7 @@ export function WorkstreamDocsTab({
                       <div><dt>大小</dt><dd className="swarm-tnum">{formatBytes(loaded.doc.sizeBytes)}</dd></div>
                       <div><dt>版本</dt><dd className="swarm-tnum">v{loaded.doc.version}</dd></div>
                       <div><dt>SHA-256</dt><dd><code>{loaded.doc.sha256.slice(0, 16)}…</code></dd></div>
-                      <div><dt>更新者</dt><dd>{loaded.doc.updatedByAgentId}</dd></div>
+                      <div><dt>更新者</dt><dd>{formatSpaceActorLabel(loaded.doc.updatedByAgentId, agents)}</dd></div>
                       <div><dt>更新时间</dt><dd className="swarm-tnum">{new Date(loaded.doc.updatedAt).toLocaleString()}</dd></div>
                     </dl>
                     <div className="ws-docs-binary-actions">

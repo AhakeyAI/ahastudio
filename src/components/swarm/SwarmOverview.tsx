@@ -35,6 +35,7 @@ import {
   inProgressIconState,
   isAgentWaitingOnYou,
   loadOverviewTaskPrefs,
+  resolveEffectiveAgentFilter,
   saveOverviewTaskPrefs,
   taskAssociatedAgents,
   type OverviewTaskPrefs,
@@ -167,11 +168,19 @@ function WorkstreamTasksOverview({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
-  const filteredTasks = useMemo(() => filterAndSortTasks(tasks, agents, prefs), [tasks, agents, prefs]);
+  const selectableAgents = useMemo(() => agents.filter((a) => a.role !== 'orchestrator' && a.role !== 'blind-reviewer'), [agents]);
+  const effectiveAgentFilter = useMemo(
+    () => resolveEffectiveAgentFilter(prefs.agentFilter, selectableAgents),
+    [prefs.agentFilter, selectableAgents],
+  );
+  const effectivePrefs = useMemo<OverviewTaskPrefs>(
+    () => (effectiveAgentFilter === prefs.agentFilter ? prefs : { ...prefs, agentFilter: effectiveAgentFilter }),
+    [prefs, effectiveAgentFilter],
+  );
+  const filteredTasks = useMemo(() => filterAndSortTasks(tasks, agents, effectivePrefs), [tasks, agents, effectivePrefs]);
   const taskGroups = useMemo(() => groupOverviewTasks(filteredTasks, agents), [filteredTasks, agents]);
   const boardColumns = useMemo(() => deriveReadOnlyTaskBoardColumns(filteredTasks), [filteredTasks]);
-  const selectableAgents = useMemo(() => agents.filter((a) => a.role !== 'orchestrator' && a.role !== 'blind-reviewer'), [agents]);
-  const hasFilters = Boolean(prefs.query.trim() || prefs.statuses.length > 0 || prefs.agentFilter);
+  const hasFilters = Boolean(effectivePrefs.query.trim() || effectivePrefs.statuses.length > 0 || effectivePrefs.agentFilter);
 
   const swarmTasks = useMemo(() => (detail ? deriveTasks(detail.members, detail.posts) : []), [detail]);
   const swarmThreads = useMemo(() => (detail ? deriveThreads(detail.session, swarmTasks) : []), [detail, swarmTasks]);
@@ -293,7 +302,7 @@ function WorkstreamTasksOverview({
           </label>
           <select
             aria-label="按 Agent 筛选"
-            value={prefs.agentFilter}
+            value={effectivePrefs.agentFilter}
             onChange={(e) => setPrefs((p) => ({ ...p, agentFilter: e.target.value }))}
           >
             <option value="">全部 Agent</option>
@@ -346,9 +355,9 @@ function WorkstreamTasksOverview({
                 <button type="button" aria-label={`移除 ${TASK_STATUS_LABELS[st]}`} onClick={() => toggleStatusFilter(st)}><X size={10} /></button>
               </span>
             ))}
-            {prefs.agentFilter && (
+            {effectivePrefs.agentFilter && (
               <span className="swarm-chip">
-                Agent: {prefs.agentFilter === 'unassigned' ? '未分配' : `@${selectableAgents.find((a) => a.id === prefs.agentFilter)?.handle ?? prefs.agentFilter}`}
+                Agent: {effectivePrefs.agentFilter === 'unassigned' ? '未分配' : `@${selectableAgents.find((a) => a.id === effectivePrefs.agentFilter)?.handle ?? effectivePrefs.agentFilter}`}
                 <button type="button" aria-label="清除 Agent 筛选" onClick={() => setPrefs((p) => ({ ...p, agentFilter: '' }))}><X size={10} /></button>
               </span>
             )}

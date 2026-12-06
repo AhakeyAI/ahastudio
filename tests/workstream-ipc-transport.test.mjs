@@ -358,11 +358,17 @@ test('W2b IPC & service: doc version history, dispatch-doc-comment, index persis
     },
   });
 
-  // Refuses pr-only target and drifted headCommit.
+  // Refuses pr-only target, drifted headCommit, and I4 lastOutcomeUnknown agents before touching Git.
   const wrongTarget = await invoke('confirm-landing', { workstreamId: ws.id, targetType: 'task', targetId: prOnlyTask.id, headCommit: snapshotOid });
   assert.equal(wrongTarget.ok, false);
   const drifted = await invoke('confirm-landing', { workstreamId: ws.id, targetType: 'task', targetId: localTask.id, headCommit: '0'.repeat(40) });
   assert.equal(drifted.ok, false);
+
+  store.markAgentOutcomeUnknown(ws.id, agent.id, 'crash before landing');
+  const blockedByUnknown = await invoke('confirm-landing', { workstreamId: ws.id, targetType: 'task', targetId: localTask.id, headCommit: snapshotOid });
+  assert.equal(blockedByUnknown.ok, false, 'I4: must refuse standalone landing while agent outcome is unknown');
+  assert.match(blockedByUnknown.error, /结果未知/);
+  service.acknowledgeUnknownOutcomeByPerson(ws.id, agent.id);
 
   // Real Git squash merge into local main!
   const landed = await invoke('confirm-landing', { workstreamId: ws.id, targetType: 'task', targetId: localTask.id, headCommit: snapshotOid });
@@ -371,6 +377,38 @@ test('W2b IPC & service: doc version history, dispatch-doc-comment, index persis
   assert.equal(git(gitRepo, ['rev-parse', 'refs/heads/main']), landed.gate.publishedCommit);
   assert.equal(readFileSync(join(gitRepo, 'feature.txt'), 'utf8'), 'shipped via standalone landing gate\n');
   assert.equal(service.tasks.readTask(ws.id, localTask.id).status, 'done');
+  // autoCleanupAfterPublish is on by default: dirty uncommitted worktree is archived as computer-kept (never force-deleted).
+  const afterAgent = store.getAgent(ws.id, agent.id);
+  assert.equal(afterAgent.archived, 'computer-kept', 'uncommitted standalone worktree stays kept after auto-cleanup');
+
+  // Clean committed worktree IS removed and archived as computer-deleted when autoCleanupAfterPublish is enabled.
+  const cleanWtPath = join(rt.root, 'git-wt-clean');
+  const headNow = git(gitRepo, ['rev-parse', 'refs/heads/main']);
+  git(gitRepo, ['worktree', 'add', '-b', 'aha/task-clean', cleanWtPath, headNow]);
+  writeFileSync(join(cleanWtPath, 'clean.txt'), 'committed clean worktree\n', 'utf8');
+  git(cleanWtPath, ['add', 'clean.txt']);
+  git(cleanWtPath, ['commit', '-m', 'clean feature']);
+  const cleanSnap = (await captureWorkerSnapshotOid(cleanWtPath)).snapshotOid;
+  const cleanAgent = store.insertAgent(ws.id, {
+    role: 'task-agent', title: 'Clean Dev', handle: 'cleaner', cliId: 'codex',
+    repoId: bound.repoId, readOnly: false, workspaceMode: 'worktree',
+    cwd: cleanWtPath, worktreePath: cleanWtPath, branch: 'aha/task-clean', baseCommit: headNow, ownsBranch: false,
+  });
+  const cleanTask = service.tasks.createTask(ws.id, {
+    title: 'Clean standalone feature', repoId: bound.repoId, deliveryTarget: 'local-main', assigneeAgentId: cleanAgent.id,
+  });
+  service.tasks.updateTask(ws.id, cleanTask.id, {
+    landingGate: {
+      status: 'awaiting_confirmation', headCommit: cleanSnap, verificationId: null, blindReviewRequired: false,
+      blindReviewMemberId: null, blindReviewStatus: 'skipped', blindReviewCliId: null, blindReviewSingleCli: false,
+      blindReviewFindings: [], blindReviewSummary: null, skipBlindReviewReason: 'test', publishSummary: 'Add clean.txt',
+      publishedCommit: null, publishedAt: null,
+    },
+  });
+  const cleanLanded = await invoke('confirm-landing', { workstreamId: ws.id, targetType: 'task', targetId: cleanTask.id, headCommit: cleanSnap });
+  assert.equal(cleanLanded.ok, true, cleanLanded.error);
+  assert.equal(readFileSync(join(gitRepo, 'clean.txt'), 'utf8'), 'committed clean worktree\n');
+  assert.equal(store.getAgent(ws.id, cleanAgent.id).archived, 'computer-deleted', 'clean standalone worktree removed by autoCleanupAfterPublish');
 
   // 3. Index-level persistenceHealth is surfaced by buildWorkstreamSnapshot even when active workstream is ok.
   const roRoot = mkdtempSync(join(tmpdir(), 'aha-ws-index-health-'));
@@ -384,7 +422,7 @@ test('W2b IPC & service: doc version history, dispatch-doc-comment, index persis
   }), 'utf8');
   const roStore = new WorkstreamStore({ rootDir: () => join(roRoot, 'workstreams') });
   roStore.load();
-  const roSpace = new LocalSharedSpaceProvider({ rootDir: () => join(roRoot, 'workstreams'), isWorkstreamReadOnly: (id) => roStore.isWorkstreamReadOnly(id) });
+  const roSpace = new LocalSharedSpaceProvider({ workstreamsRoot: () => join(roRoot, 'workstreams'), assertWritable: (id) => roStore.assertWritable(id) });
   const roService = new WorkstreamService({
     store: roStore,
     space: roSpace,

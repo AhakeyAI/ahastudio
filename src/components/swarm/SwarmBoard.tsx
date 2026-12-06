@@ -6,6 +6,7 @@ import { filterPosts, hostEvent, teamMembers, type BoardFilter } from '../../lib
 import { getWorkstreamTransport } from '../../lib/workstream-transport';
 import { workstreamClient } from '../../lib/workstream-client';
 import {
+  applyStarModeMentionChip,
   EMPTY_UNIFIED_BOARD_FILTER,
   filterUnifiedBoard,
   mergeUnifiedBoardEntries,
@@ -104,7 +105,7 @@ function UnifiedBoardItem({
   entry: UnifiedBoardEntry;
   blindName: string | null;
   highlighted: boolean;
-  onRef: (seq: number) => void;
+  onRef: (seq: number, preferSource?: 'swarm' | 'workstream') => void;
   knownSeqs: ReadonlySet<number>;
   onOpenTask?: (taskId: string) => void;
   onOpenDoc?: (path: string) => void;
@@ -119,7 +120,7 @@ function UnifiedBoardItem({
 
   return (
     <article
-      id={`swarm-post-${displaySeq}`}
+      id={`ws-board-item-${entry.id}`}
       className={`swarm-post${highlighted ? ' is-highlighted' : ''}${entry.from === 'host' ? ' is-host' : ''}${entry.blindScopeMemberId ? ' is-blind' : ''}`}
     >
       <PostAuthor from={entry.from} />
@@ -143,7 +144,7 @@ function UnifiedBoardItem({
           <span className="swarm-post-meta swarm-tnum">#{displaySeq} · {formatPostTime(entry.createdAt)}</span>
         </header>
         <div className={`swarm-post-body${long && !expanded ? ' is-clamped' : ''}`}>
-          <SwarmPostText text={entry.text} onRef={onRef} knownSeqs={knownSeqs} />
+          <SwarmPostText text={entry.text} onRef={(seq) => onRef(seq, entry.source)} knownSeqs={knownSeqs} />
         </div>
         {docRefs.length > 0 && (
           <div className="ws-board-doc-refs">
@@ -175,7 +176,7 @@ function WorkstreamUnifiedBoard({
 }) {
   const [filter, setFilter] = useState<UnifiedBoardFilter>(EMPTY_UNIFIED_BOARD_FILTER);
   const [filtersOpen, setFiltersOpen] = useState(false);
-  const [highlight, setHighlight] = useState<number | null>(null);
+  const [highlightId, setHighlightId] = useState<string | null>(null);
   const [draft, setDraft] = useState('');
   const [channel, setChannel] = useState('main');
   const [sending, setSending] = useState(false);
@@ -233,14 +234,32 @@ function WorkstreamUnifiedBoard({
     if (el && atEnd.current) el.scrollTop = el.scrollHeight;
   }, [shown.length]);
 
-  const jumpTo = useCallback((seq: number) => {
-    if (!shown.some((e) => (e.swarmSeq ?? e.seq) === seq)) setFilter(EMPTY_UNIFIED_BOARD_FILTER);
-    setHighlight(seq);
+  const jumpTo = useCallback((seq: number, preferSource?: 'swarm' | 'workstream') => {
+    const matchTarget = (list: readonly UnifiedBoardEntry[]) => {
+      if (preferSource === 'swarm') {
+        return list.find((e) => e.source === 'swarm' && e.swarmSeq === seq)
+          ?? list.find((e) => (e.swarmSeq ?? e.seq) === seq);
+      }
+      if (preferSource === 'workstream') {
+        return list.find((e) => e.source === 'workstream' && e.seq === seq)
+          ?? list.find((e) => (e.swarmSeq ?? e.seq) === seq);
+      }
+      return list.find((e) => e.source === 'swarm' && e.swarmSeq === seq)
+        ?? list.find((e) => (e.swarmSeq ?? e.seq) === seq);
+    };
+    let target = matchTarget(shown);
+    if (!target) {
+      target = matchTarget(entries);
+      if (target) setFilter(EMPTY_UNIFIED_BOARD_FILTER);
+    }
+    if (!target) return;
+    const targetId = target.id;
+    setHighlightId(targetId);
     requestAnimationFrame(() => {
-      document.getElementById(`swarm-post-${seq}`)?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      document.getElementById(`ws-board-item-${targetId}`)?.scrollIntoView({ block: 'center', behavior: 'smooth' });
     });
-    window.setTimeout(() => setHighlight((current) => (current === seq ? null : current)), 2_200);
-  }, [shown]);
+    window.setTimeout(() => setHighlightId((current) => (current === targetId ? null : current)), 2_200);
+  }, [shown, entries]);
 
   useEffect(() => {
     if (focusSeq) jumpTo(focusSeq);
@@ -363,7 +382,7 @@ function WorkstreamUnifiedBoard({
             key={entry.id}
             entry={entry}
             blindName={entry.blindScopeMemberId ? blindNames.get(entry.blindScopeMemberId) ?? null : null}
-            highlighted={highlight === (entry.swarmSeq ?? entry.seq)}
+            highlighted={highlightId === entry.id}
             onRef={jumpTo}
             knownSeqs={knownSeqs}
             onOpenTask={ws.onOpenTask}
@@ -398,7 +417,7 @@ function WorkstreamUnifiedBoard({
                 <button key={m.name} type="button" onClick={() => setDraft((d) => `${d}${d && !d.endsWith(' ') ? ' ' : ''}@${m.name} `)}>@{m.name}</button>
               ))
               : starTargets.slice(0, 8).map((a) => (
-                <button key={a.id} type="button" onClick={() => setDraft((d) => (d.startsWith('@') ? d : `@${a.handle} ${d}`))}>@{a.handle}</button>
+                <button key={a.id} type="button" onClick={() => setDraft((d) => applyStarModeMentionChip(d, a.handle))}>@{a.handle}</button>
               ))}
           </div>
           <span className="swarm-spacer" />

@@ -148,8 +148,13 @@ export class WorkstreamClient {
   watchSpace(workstreamId: string): () => void {
     this.watched.set(workstreamId, (this.watched.get(workstreamId) ?? 0) + 1);
     void this.refreshSpace(workstreamId);
+    let released = false;
     return () => {
-      const count = (this.watched.get(workstreamId) ?? 1) - 1;
+      if (released) return;
+      released = true;
+      const current = this.watched.get(workstreamId);
+      if (current === undefined) return;
+      const count = current - 1;
       if (count <= 0) {
         this.watched.delete(workstreamId);
         // Drop the cached snapshot and invalidate any in-flight refresh once nobody watches it.

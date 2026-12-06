@@ -49,8 +49,6 @@ export interface SpaceDocTextReadResult {
   endLine: number;
   hasMore: boolean;
   nextOffsetLine: number | null;
-  headPreview?: string;
-  tailPreview?: string;
   guidance?: string;
 }
 
@@ -126,7 +124,7 @@ export function formatSpaceDocTextRead(text: string, opts: SpaceDocTextReadOptio
     const guidance = `文档共 ${totalLines} 行（${totalBytes} 字节），超过单次读取上限 ${maxBytes} 字节，已返回首尾预览。请用 SpaceDoc(action="read", path="${pathLabel}", offsetLine=1, limitLines=200) 分段读取。`;
     const separator = `\n\n…（中间内容已省略，共 ${totalLines} 行 / ${totalBytes} 字节；使用 offsetLine 与 limitLines 分段读取）…\n\n`;
     const overhead = Buffer.byteLength(separator, 'utf8');
-    const available = Math.max(256, maxBytes - overhead);
+    const available = Math.max(0, maxBytes - overhead);
     const headBudget = Math.floor(available * 0.6);
     const tailBudget = available - headBudget;
 
@@ -151,7 +149,7 @@ export function formatSpaceDocTextRead(text: string, opts: SpaceDocTextReadOptio
       tailBytes += add;
     }
     const tailPreview = tailLines.length > 0 ? tailLines.join('\n') : sliceUtf8Suffix(text, tailBudget);
-    const preview = `${headPreview}${separator}${tailPreview}`;
+    const preview = available > 0 ? `${headPreview}${separator}${tailPreview}` : sliceUtf8Prefix(text, maxBytes);
     const nextOffsetLine = headLines.length > 0 && headLines.length < totalLines ? headLines.length + 1 : 1;
 
     return {
@@ -163,8 +161,6 @@ export function formatSpaceDocTextRead(text: string, opts: SpaceDocTextReadOptio
       endLine: headLines.length,
       hasMore: true,
       nextOffsetLine,
-      headPreview,
-      tailPreview,
       guidance,
     };
   }
