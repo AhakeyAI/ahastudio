@@ -43,7 +43,6 @@ const ROLE_LABELS: Record<WorkstreamAgentView['role'], string> = {
   orchestrator: '总控协调者',
   'task-agent': '独立任务 Agent',
   'swarm-member': '嵌套 Swarm 成员',
-  'blind-reviewer': '出口盲审',
   listener: '常驻监听器',
 };
 
@@ -175,7 +174,7 @@ function WorkstreamUnifiedMembers({
     }
   };
 
-  const actSwarm = async (member: SwarmMemberView, action: 'sync' | 'land' | 'kill') => {
+  const actSwarm = async (member: SwarmMemberView, action: 'kill') => {
     if (!detail || readOnly || detail.readOnly) return;
     const key = `${member.id}:${action}`;
     setBusy(key);
@@ -185,10 +184,7 @@ function WorkstreamUnifiedMembers({
         onNotify?.(res.error);
         return;
       }
-      const result = res.result as { status?: string; landed?: boolean; noChanges?: boolean; message?: string };
-      if (action === 'sync') onNotify?.(result.status === 'conflict' ? `@${member.name} 同步有冲突，已交回作者处理` : `@${member.name} 已同步（${result.status ?? 'ok'}）`);
-      else if (action === 'land') onNotify?.(result.landed ? `@${member.name} 已落盘到集成分支` : result.message ?? (result.noChanges ? '没有可落盘的改动' : '未落盘'));
-      else onNotify?.(`@${member.name} 已结束`);
+      onNotify?.(`@${member.name} 已结束`);
     } finally {
       setBusy(null);
       setConfirmKill(null);
@@ -328,9 +324,6 @@ function WorkstreamUnifiedMembers({
               <span className={`swarm-chip${swarmMember.policy === 'full-auto' ? ' is-auto' : ''}`}>{POLICY_LABELS[swarmMember.policy]}</span>
             )}
             {agent.readOnly && <span className="swarm-chip">只读</span>}
-            {swarmMember && swarmMember.pendingConflicts.length > 0 && (
-              <span className="swarm-chip is-warn" title={swarmMember.pendingConflicts.join('\n')}>冲突 {swarmMember.pendingConflicts.length}</span>
-            )}
             {agent.pendingMessageCount > 0 && <span className="swarm-chip">待投递 {agent.pendingMessageCount}</span>}
             <span className="swarm-spacer" />
 
@@ -382,16 +375,6 @@ function WorkstreamUnifiedMembers({
 
             {entry.canSyncLandKill && swarmMember && (
               <>
-                {!swarmMember.readOnly && (
-                  <>
-                    <button type="button" className="swarm-mini-btn" disabled={busy !== null || swarmMember.state === 'working' || readOnly || Boolean(detail?.readOnly)} onClick={() => void actSwarm(swarmMember, 'sync')} title="同步到最新集成头">
-                      <RefreshCw size={11} className={busy === `${swarmMember.id}:sync` ? 'swarm-spin' : ''} /> sync
-                    </button>
-                    <button type="button" className="swarm-mini-btn" disabled={busy !== null || swarmMember.state === 'working' || readOnly || Boolean(detail?.readOnly)} onClick={() => void actSwarm(swarmMember, 'land')} title="落盘到集成分支">
-                      <GitMerge size={11} /> land
-                    </button>
-                  </>
-                )}
                 <button
                   type="button"
                   className={`swarm-mini-btn is-danger${confirmKill === swarmMember.id ? ' is-armed' : ''}`}
@@ -483,7 +466,7 @@ function S2SwarmMembers({
   const coordinatorPost = latestPostBy(posts, COORDINATOR);
   const showCoordinator = !q || COORDINATOR.includes(q);
 
-  const act = async (member: SwarmMemberView, action: 'sync' | 'land' | 'kill') => {
+  const act = async (member: SwarmMemberView, action: 'kill') => {
     const key = `${member.id}:${action}`;
     setBusy(key);
     try {
@@ -492,10 +475,7 @@ function S2SwarmMembers({
         onNotify?.(res.error);
         return;
       }
-      const result = res.result as { status?: string; landed?: boolean; noChanges?: boolean; message?: string };
-      if (action === 'sync') onNotify?.(result.status === 'conflict' ? `@${member.name} 同步有冲突，已交回作者处理` : `@${member.name} 已同步（${result.status ?? 'ok'}）`);
-      else if (action === 'land') onNotify?.(result.landed ? `@${member.name} 已落盘到集成分支` : result.message ?? (result.noChanges ? '没有可落盘的改动' : '未落盘'));
-      else onNotify?.(`@${member.name} 已结束`);
+      onNotify?.(`@${member.name} 已结束`);
     } finally {
       setBusy(null);
       setConfirmKill(null);
@@ -527,28 +507,17 @@ function S2SwarmMembers({
                   {POLICY_LABELS[member.policy]}
                 </span>
               )}
-              {member.pendingConflicts.length > 0 && <span className="swarm-chip is-warn" title={member.pendingConflicts.join('\n')}>冲突 {member.pendingConflicts.length}</span>}
               {member.lastOutcomeUnknown && <span className="swarm-chip is-warn" title={member.lastError ?? ''}>结果未知</span>}
               {member.pendingWakes > 0 && <span className="swarm-chip">待投递 {member.pendingWakes}</span>}
               <span className="swarm-spacer" />
               <button type="button" className="swarm-mini-btn" onClick={() => onOpenMember?.(member.id)} title="右侧打开会话"><PanelRightOpen size={12} /></button>
-              {!member.readOnly && (
-                <>
-                  <button type="button" className="swarm-mini-btn" disabled={busy !== null || member.state === 'working' || detail.readOnly} onClick={() => void act(member, 'sync')} title="同步到最新集成头（内存 merge-tree 预检）">
-                    <RefreshCw size={12} className={busy === `${member.id}:sync` ? 'swarm-spin' : ''} /> sync
-                  </button>
-                  <button type="button" className="swarm-mini-btn" disabled={busy !== null || member.state === 'working' || detail.readOnly} onClick={() => void act(member, 'land')} title="把成员快照落盘到集成分支">
-                    <GitMerge size={12} /> land
-                  </button>
-                </>
-              )}
               <button
                 type="button"
                 className={`swarm-mini-btn is-danger${confirmKill === member.id ? ' is-armed' : ''}`}
                 disabled={busy !== null || detail.readOnly}
                 onClick={() => (confirmKill === member.id ? void act(member, 'kill') : setConfirmKill(member.id))}
                 onBlur={() => setConfirmKill((c) => (c === member.id ? null : c))}
-                title="结束成员；有未落盘改动时保留其分支"
+                title="结束成员；有未合并改动时保留其分支"
               >
                 <Skull size={12} /> {confirmKill === member.id ? '确认 kill' : 'kill'}
               </button>

@@ -315,7 +315,6 @@ export interface UnifiedBoardEntry {
   to: string[];
   text: string;
   refs: Array<{ type: 'task' | 'doc' | 'seq' | 'pr'; value: string }>;
-  blindScopeMemberId: string | null;
   isDone: boolean;
   createdAt: string;
   rawSwarmPost?: SwarmPost;
@@ -326,7 +325,6 @@ export interface UnifiedBoardFilter {
   channel: string | null;
   member: string | null;
   taskId: string | null;
-  blind: 'all' | 'only' | 'exclude';
 }
 
 export const EMPTY_UNIFIED_BOARD_FILTER: UnifiedBoardFilter = {
@@ -334,7 +332,6 @@ export const EMPTY_UNIFIED_BOARD_FILTER: UnifiedBoardFilter = {
   channel: null,
   member: null,
   taskId: null,
-  blind: 'all',
 };
 
 /**
@@ -377,7 +374,6 @@ export function mergeUnifiedBoardEntries(opts: {
       to: event.to ?? [],
       text: event.summary,
       refs: event.refs ?? [],
-      blindScopeMemberId: event.kind === 'blind-review' ? event.from : null,
       isDone: false,
       createdAt: event.createdAt,
     });
@@ -398,7 +394,6 @@ export function mergeUnifiedBoardEntries(opts: {
       to: post.mentions,
       text: post.text,
       refs: projected?.refs ?? (opts.swarmTaskId ? [{ type: 'task', value: opts.swarmTaskId }] : []),
-      blindScopeMemberId: post.blindScopeMemberId ?? null,
       isDone: post.isDone,
       createdAt: post.createdAt,
       rawSwarmPost: post,
@@ -423,8 +418,6 @@ export function filterUnifiedBoard(
     if (filter.taskId && entry.taskId !== filter.taskId && !entry.refs.some((r) => r.type === 'task' && r.value === filter.taskId)) {
       return false;
     }
-    if (filter.blind === 'only' && !entry.blindScopeMemberId) return false;
-    if (filter.blind === 'exclude' && entry.blindScopeMemberId) return false;
     if (q) {
       const seqHit = `#${entry.swarmSeq ?? entry.seq}` === q;
       const taskHit = entry.taskId?.toLowerCase().includes(q) ?? false;
@@ -561,7 +554,7 @@ export function resolveStarModeBoardMessage(
     .filter((a) => a.handle.toLowerCase() === handle)
     .sort((a, b) => Number(a.archived === 'computer-deleted') - Number(b.archived === 'computer-deleted'))[0];
   if (!agent) return { ok: false, error: `未找到成员 @${handle}。` };
-  if (agent.role === 'swarm-member' || agent.role === 'blind-reviewer') {
+  if (agent.role === 'swarm-member') {
     return { ok: false, error: `@${agent.handle} 属于嵌套 Swarm，请在活跃 Swarm 频道发帖。` };
   }
   if (agent.archived === 'computer-deleted') {
@@ -616,7 +609,7 @@ export interface MemberTierGroup {
 }
 
 /**
- * Fuses `@orchestrator`, standalone `task-agent`, nested `swarm-member`, `blind-reviewer`, and
+ * Fuses `@orchestrator`, standalone `task-agent`, nested `swarm-member`, and
  * `listener` into the exact 4-tier layout (§7.4):
  * `Waiting on you` → `Working` → `Idle` → (collapsible) `Archived`.
  */
@@ -929,7 +922,6 @@ export function buildWorkstreamGraphProjection(opts: {
 
   const filteredAgents = opts.agents.filter((a) => {
     if (a.role === 'orchestrator') return false;
-    if (a.role === 'blind-reviewer') return false;
     if (hideArchived && a.archived) return false;
     if (taskFilter) {
       const task = opts.tasks.find((t) => t.id === taskFilter);

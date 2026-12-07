@@ -761,10 +761,7 @@ app.whenReady().then(async () => {
     store: swarmStore,
     launchDriver: createSwarmDriverLauncher({ mcpServerPath: swarmMcpServerPath, nodePath: resolveBinaryFromPath('node') ?? 'node' }),
     endpointUrl: () => swarmHttp.url,
-    getVerificationConfig: (repoRootPath) =>
-      normalizeOrchestrationSettings(getSettings().orchestration).verification?.[verificationRepoKey(repoRootPath)] ?? null,
     availableClis: swarmAvailableClis,
-    autoPublish: () => normalizeOrchestrationSettings(getSettings().orchestration).autoPublish === true,
     ...(workstreamService ? workstreamService.swarmHooks(swarmDownstream) : swarmDownstream),
     startFromLobby: (sessionId, input) => {
       if (!swarmSessionHost) throw new Error('Swarm 当前不可用');

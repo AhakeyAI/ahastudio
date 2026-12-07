@@ -32,7 +32,7 @@ const agent = (workstreamId, id, handle, repoId, extra = {}) => ({
 });
 const task = (workstreamId, repoId, extra = {}) => ({
   id: 'TASK-1', workstreamId, title: 'Same number', notes: '', status: 'in_progress', repoId, assigneeAgentId: null, executionMode: 'standalone',
-  deliveryTarget: 'none', swarmSessionId: null, landingGate: null, links: [], createdAt: at, updatedAt: at, completedAt: null, deletedAt: null, ...extra,
+  deliveryTarget: 'none', swarmSessionId: null, links: [], createdAt: at, updatedAt: at, completedAt: null, deletedAt: null, ...extra,
 });
 
 const reposA = [{ repoId: 'repo_a', rootPath: '/repos/A' }];

@@ -10,18 +10,6 @@ const http = require('node:http');
 const SERVER_INFO = { name: 'aha-swarm', version: '1.0.0' };
 const DEFAULT_PROTOCOL_VERSION = '2024-11-05';
 
-const FINDING_SCHEMA = {
-  type: 'object',
-  properties: {
-    severity: { type: 'string', enum: ['P0', 'P1', 'P2'] },
-    location: { type: 'string', description: 'file:line' },
-    title: { type: 'string' },
-    evidence: { type: 'string' },
-    fix: { type: 'string' },
-  },
-  required: ['severity', 'location', 'title', 'evidence'],
-};
-
 const TOOL_DEFS = {
   start_swarm: {
     description: 'Start a Swarm team for this conversation (you become its coordinator). Only for work worth a team: one isolated writer + verifier, several parallel parts, or a large/unclear goal (mode "teamwork" scopes a blueprint first). Do small changes yourself instead.',
@@ -37,11 +25,11 @@ const TOOL_DEFS = {
     },
   },
   swarm: {
-    description: 'Team and workspace management. action: status | add | kill | sync | land | plan | approve_plan | grant (coordinator), status (members). approve_plan / grant: only in the turn where the person just confirmed in chat. add: name, cli, brief, model?, effort?, readOnly?, workspace? ("worktree"|"inherit"), inheritFrom?, channels?. sync/land/kill: name. land: message?. kill: force?. plan: summary, threads [{ title, members }], inScope?, outOfScope?, acceptanceChecks? — in /teamwork this is the blueprint the person must approve before any add.',
+    description: 'Team and workspace management. action: status | add | kill | plan | approve_plan | grant (coordinator), status (members). approve_plan / grant: only in the turn where the person just confirmed in chat. add: name, cli, brief, model?, effort?, readOnly?, workspace? ("worktree"|"inherit"), inheritFrom?, channels?. kill: name, force?. plan: summary, threads [{ title, members }], inScope?, outOfScope?, acceptanceChecks? — in /teamwork this is the blueprint the person must approve before any add. There is no sync/land/verify/publish: members leave changes uncommitted in their worktrees and the person reviews and merges them.',
     inputSchema: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['status', 'add', 'kill', 'sync', 'land', 'plan', 'approve_plan', 'grant', 'title', 'models', 'model', 'channel'] },
+        action: { type: 'string', enum: ['status', 'add', 'kill', 'plan', 'approve_plan', 'grant', 'title', 'models', 'model', 'channel'] },
         request: { type: 'string', description: 'grant: the request id from a [permission] board notice.' },
         name: { type: 'string' },
         cli: { type: 'string', description: 'codex | claude | antigravity | grok' },
@@ -53,7 +41,6 @@ const TOOL_DEFS = {
         inheritFrom: { type: 'string' },
         policy: { type: 'string', enum: ['workspace-write', 'full-auto'], description: 'add: lower this writer below the Swarm ceiling (the coordinator conversation\'s tier); never above it.' },
         channels: { type: 'array', items: { type: 'string' } },
-        message: { type: 'string' },
         force: { type: 'boolean' },
         summary: { type: 'string', description: 'plan: one-paragraph goal and approach.' },
         threads: {
@@ -106,48 +93,12 @@ const TOOL_DEFS = {
       required: ['since'],
     },
   },
-  verify: {
-    description: 'Run the app-configured host verification on a member snapshot (scope "member") or the integration head (scope "integration").',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        scope: { type: 'string', enum: ['member', 'integration'] },
-        name: { type: 'string' },
-      },
-    },
-  },
-  publish_to_main: {
-    description: 'Ask the host to publish the integration branch to the local target branch once host verification and the exit blind review pass; the person confirms. Never pushes.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        summary: { type: 'string', description: 'Four-part acceptance brief: what changed, how it was verified, risks, follow-ups.' },
-        skipBlindReviewReason: { type: 'string' },
-        confirmHead: { type: 'string', description: 'Relay the person\'s merge confirmation given in this turn of the main conversation: the exact head the gate is waiting on.' },
-      },
-    },
-  },
 };
 
 function toolsFor(context) {
   const names = Array.isArray(context && context.tools) ? context.tools : [];
   return names.filter((name) => TOOL_DEFS[name]).map((name) => {
     const def = TOOL_DEFS[name];
-    if (name === 'post_message' && context.role === 'blind-reviewer') {
-      return {
-        name,
-        description: 'Submit your single structured review verdict to @coordinator.',
-        inputSchema: {
-          type: 'object',
-          properties: {
-            text: { type: 'string', description: 'Concise review summary.' },
-            verdict: { type: 'string', enum: ['pass', 'reject'] },
-            findings: { type: 'array', items: FINDING_SCHEMA },
-          },
-          required: ['text', 'verdict', 'findings'],
-        },
-      };
-    }
     return { name, description: def.description, inputSchema: def.inputSchema };
   });
 }

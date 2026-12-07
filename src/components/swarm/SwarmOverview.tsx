@@ -172,7 +172,7 @@ function WorkstreamTasksOverview({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
-  const selectableAgents = useMemo(() => agents.filter((a) => a.role !== 'orchestrator' && a.role !== 'blind-reviewer'), [agents]);
+  const selectableAgents = useMemo(() => agents.filter((a) => a.role !== 'orchestrator'), [agents]);
   const effectiveAgentFilter = useMemo(
     () => resolveEffectiveAgentFilter(prefs.agentFilter, selectableAgents),
     [prefs.agentFilter, selectableAgents],
@@ -210,7 +210,7 @@ function WorkstreamTasksOverview({
   };
 
   const orchestrator = agents.find((a) => a.role === 'orchestrator') ?? null;
-  const teamAgents = agents.filter((a) => a.role !== 'orchestrator' && a.role !== 'blind-reviewer');
+  const teamAgents = agents.filter((a) => a.role !== 'orchestrator');
   const liveTeam = teamAgents.filter((a) => !a.archived);
 
   return (

@@ -32,7 +32,7 @@ export type WorkstreamToolName = (typeof WORKSTREAM_TOOL_NAMES)[number];
 /** The retained Swarm primitives, proxied to `dispatchSwarmTool` of the mounted nested Swarm. */
 export const WORKSTREAM_SWARM_TOOLS: ReadonlySet<string> = new Set<string>(['swarm', 'post_message', 'read_board', 'board_wait']);
 
-export type WorkstreamCallerRole = 'orchestrator' | 'task-agent' | 'swarm-member' | 'blind-reviewer' | 'listener' | 'user';
+export type WorkstreamCallerRole = 'orchestrator' | 'task-agent' | 'swarm-member' | 'listener' | 'user';
 
 /** An authenticated caller, resolved by the host from its in-memory Bearer token on every request. */
 export interface WorkstreamCaller {
@@ -62,7 +62,6 @@ const TOOLS_BY_ROLE: Readonly<Record<WorkstreamCallerRole, readonly WorkstreamTo
   user: ALL.filter((tool) => tool !== 'AskUser'),
   'task-agent': ['ListTasks', 'ReadTask', 'UpdateTask', 'SendMessage', 'SpaceDoc'],
   'swarm-member': ['SpaceDoc', 'swarm', 'post_message', 'read_board', 'board_wait'],
-  'blind-reviewer': ['post_message', 'read_board'],
   listener: ['CreateTask', 'ListTasks', 'ReadTask', 'UpdateTask', 'ListAgents', 'SendMessage', 'SpaceDoc', 'Automation'],
 };
 

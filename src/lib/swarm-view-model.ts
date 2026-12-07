@@ -1,8 +1,6 @@
-// Pure derivations behind the Swarm panel (overview, board, members, graph, Landing Gate).
+// Pure derivations behind the Swarm panel (overview, board, members, graph).
 // Everything here reads the Swarm snapshot only; nothing depends on the v1 orchestration state.
 import type {
-  OrchestrationReviewFinding,
-  OrchestrationVerificationRecord,
   SwarmMemberView,
   SwarmPost,
   SwarmSessionView,
@@ -20,14 +18,14 @@ export function memberHue(name: string): number {
   return Math.abs(hash) % 360;
 }
 
-/** Team members the person tracks: blind reviewers are a host gate, not part of the team. */
+/** Team members the person tracks. */
 export const teamMembers = (members: readonly SwarmMemberView[]) => members.filter((m) => m.roleKind === 'member');
 
 export type MemberActivity = 'working' | 'waiting' | 'stopped' | 'attention' | 'retired';
 
 export function memberActivity(member: SwarmMemberView): MemberActivity {
   if (member.state === 'killed') return 'retired';
-  if (member.lastOutcomeUnknown || member.pendingConflicts.length > 0) return 'attention';
+  if (member.lastOutcomeUnknown) return 'attention';
   if (member.state === 'working') return 'working';
   if (member.lastError && member.state === 'stopped') return 'attention';
   return member.state === 'stopped' ? 'stopped' : 'waiting';
@@ -115,21 +113,14 @@ export function deriveThreads(session: SwarmSessionView, tasks: readonly SwarmTa
 
 const HOST_EVENT = /^\s*(?:@#?[a-z][a-z0-9-]*[\s,:，：]*)*\[([a-z][a-z -]*?)(?:\s+(PASS|REJECT|unknown|failed))?\]/i;
 
-export type HostEventKind = 'landed' | 'sync' | 'verify' | 'blind' | 'gate' | 'published' | 'blueprint' | 'alert' | 'notice';
+export type HostEventKind = 'blueprint' | 'alert' | 'notice';
 
-/** Classifies host notices (`[landed]`, `[sync conflict]`, `[verify]`, `[blind review …]`, …). */
+/** Classifies host notices (`[blueprint …]`, `[silent]`, `[exited]`, …). */
 export function hostEvent(post: SwarmPost): { kind: HostEventKind; label: string; tone: 'ok' | 'warn' | 'bad' | 'info' } | null {
   const match = HOST_EVENT.exec(post.text);
-  if (!match || (post.from !== 'host' && !post.blindScopeMemberId)) return null;
+  if (!match || post.from !== 'host') return null;
   const tag = match[1]!.toLowerCase();
-  const verdict = match[2]?.toUpperCase();
   const label = `[${match[1]}${match[2] ? ` ${match[2]}` : ''}]`;
-  if (tag === 'landed') return { kind: 'landed', label, tone: 'ok' };
-  if (tag === 'sync conflict') return { kind: 'sync', label, tone: 'warn' };
-  if (tag === 'verify') return { kind: 'verify', label, tone: /未通过|无法执行|被中断/.test(post.text) ? 'bad' : 'ok' };
-  if (tag === 'blind review') return { kind: 'blind', label, tone: verdict === 'PASS' ? 'ok' : 'bad' };
-  if (tag === 'published') return { kind: 'published', label, tone: 'ok' };
-  if (tag === 'gate') return { kind: 'gate', label, tone: 'info' };
   if (tag.startsWith('blueprint')) return { kind: 'blueprint', label, tone: 'info' };
   if (/silent|exited|delivery|launch failed|ping-pong|publish failed/.test(tag)) return { kind: 'alert', label, tone: 'warn' };
   return { kind: 'notice', label, tone: 'info' };
@@ -139,8 +130,6 @@ export interface BoardFilter {
   query: string;
   channel: string | null;
   member: string | null;
-  /** Only blind-review posts (`blindScopeMemberId`), or `exclude` to hide them. */
-  blind: 'all' | 'only' | 'exclude';
 }
 
 export function filterPosts(posts: readonly SwarmPost[], filter: BoardFilter): SwarmPost[] {
@@ -148,7 +137,6 @@ export function filterPosts(posts: readonly SwarmPost[], filter: BoardFilter): S
   return posts.filter((p) =>
     (!filter.channel || p.channel === filter.channel) &&
     (!filter.member || p.from === filter.member || p.mentions.includes(filter.member)) &&
-    (filter.blind === 'all' || (filter.blind === 'only') === Boolean(p.blindScopeMemberId)) &&
     (!q || p.text.toLowerCase().includes(q) || p.from.includes(q) || `#${p.seq}` === q));
 }
 
@@ -353,44 +341,3 @@ export function formatDuration(ms: number): string {
   return h > 0 ? `${h}h ${m}m` : `${m}m ${s % 60}s`;
 }
 
-// Landing Gate ------------------------------------------------------------------------------------
-
-export interface GateView {
-  integration: { branch: string | null; head: string | null; landed: number };
-  verification: { status: 'none' | OrchestrationVerificationRecord['status']; record: OrchestrationVerificationRecord | null };
-  blind: { status: SwarmSessionView['landingGate']['blindReviewStatus']; cli: string | null; blocking: OrchestrationReviewFinding[]; advisory: OrchestrationReviewFinding[] };
-  canConfirm: boolean;
-  stage: string;
-}
-
-const GATE_STAGES: Record<SwarmSessionView['landingGate']['status'], string> = {
-  idle: '待发布请求',
-  verifying: '宿主验证中',
-  blind_reviewing: '出口盲审中',
-  ready: '就绪',
-  awaiting_confirmation: '等待确认合入',
-  published: '已合入主线',
-};
-
-export function deriveGate(session: SwarmSessionView, verifications: readonly OrchestrationVerificationRecord[], posts: readonly SwarmPost[]): GateView {
-  const gate = session.landingGate;
-  const head = gate.headCommit;
-  const record = (gate.verificationId ? verifications.find((v) => v.id === gate.verificationId) : undefined)
-    ?? [...verifications].reverse().find((v) => v.scope === 'run' && (!head || v.snapshotOid === head)) ?? null;
-  const findings = gate.blindReviewFindings ?? [];
-  return {
-    integration: {
-      branch: session.integrationBranch,
-      head,
-      landed: posts.filter((p) => p.from === 'host' && /^\s*\[landed\]/.test(p.text)).length,
-    },
-    verification: { status: record?.status ?? 'none', record },
-    blind: {
-      status: gate.blindReviewStatus, cli: gate.blindReviewCliId,
-      blocking: findings.filter((f) => f.severity === 'P0' || f.severity === 'P1'),
-      advisory: findings.filter((f) => f.severity !== 'P0' && f.severity !== 'P1'),
-    },
-    canConfirm: gate.status === 'awaiting_confirmation' && Boolean(head),
-    stage: GATE_STAGES[gate.status],
-  };
-}

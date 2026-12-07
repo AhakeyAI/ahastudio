@@ -228,14 +228,12 @@ test('StartTaskSwarm hot-binds the same Orchestrator token; posts project once, 
   assert.match(swarmTool.description, /action: status \| add \| kill \| plan/);
   assert.equal(git(repo, 'show', 'main:calc.js'), 'exports.add = (a, b) => a - b;');
   assert.equal(readFileSync(join(backend.worktreePath, 'calc.js'), 'utf8'), 'exports.add = (a, b) => a + b;\n', 'the member change stays in its own worktree');
-  const integrationBranch = swarm.requireSession(swarmId).integrationBranch;
-  if (integrationBranch) assert.equal(git(repo, 'rev-parse', integrationBranch), git(repo, 'rev-parse', 'main'), 'the integration branch never moved');
+  assert.equal(git(repo, 'rev-parse', 'main'), git(repo, 'rev-parse', 'HEAD'), 'the host never rewrites the main checkout');
   await assert.rejects(orch.call('publish_to_main', { summary: 'ship' }), (error) => error.code === 'not_found');
   await assert.rejects(orch.call('verify', { scope: 'integration' }), (error) => error.code === 'not_found');
+  await assert.rejects(orch.call('swarm', { action: 'sync', name: 'backend' }), (error) => error.code === 'not_found' || /permission_denied|Unknown|action/.test(error.message));
   task = service.tasks.readTask(ws.id, 'TASK-1');
   assert.equal(task.status, 'in_progress', 'nothing moves the task to done or in_review on its own');
-  assert.equal(task.landingGate ?? null, null, 'the Swarm landing gate is never projected onto the task');
-  assert.deepEqual(store.listBoardEvents(ws.id).filter((e) => e.kind === 'landing'), []);
 });
 
 test('with autoTeamForComplexTasks off the Orchestrator may not start a Swarm on its own; /swarm, /teamwork and the person still can', async (t) => {

@@ -22,7 +22,6 @@ import type {
 import { WorkstreamDocsTab } from '../workstream/WorkstreamDocsTab';
 import { SwarmBoard } from './SwarmBoard';
 import { SwarmGraph } from './SwarmGraph';
-import { SwarmLandingGate } from './SwarmLandingGate';
 import type { GitViewTarget } from '../workstream/WorkstreamWorktreeLinks';
 import { SwarmMembers } from './SwarmMembers';
 import { SwarmOverview } from './SwarmOverview';
@@ -623,7 +622,6 @@ function S2SwarmPanel({
         {tab === 'members' && <SwarmMembers detail={detail} onOpenMember={openMember} onNotify={onNotify} />}
         {tab === 'graph' && <SwarmGraph detail={detail} onOpenMember={openMember} />}
       </div>
-      <SwarmLandingGate detail={detail} onNotify={onNotify} />
     </div>
   );
 }

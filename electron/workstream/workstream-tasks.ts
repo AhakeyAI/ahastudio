@@ -167,7 +167,6 @@ export interface UpdateTaskPatch {
   assigneeAgentId?: string | null;
   swarmSessionId?: string | null;
   deliveryTarget?: WorkstreamTaskDeliveryTarget;
-  landingGate?: WorkstreamTask['landingGate'];
   addLinks?: WorkstreamTaskLink[];
   /** Links to drop, matched by kind + target (label ignored). */
   removeLinks?: Array<Partial<WorkstreamTaskLink> & Pick<WorkstreamTaskLink, 'kind'>>;
@@ -407,7 +406,6 @@ export class WorkstreamTaskStore {
       assigneeAgentId: input.assigneeAgentId ?? null,
       swarmSessionId: input.swarmSessionId ?? null,
       deliveryTarget: input.deliveryTarget ?? 'none',
-      landingGate: null,
       links,
       createdBySessionId: input.createdBySessionId ?? null,
       createdAt: at,
@@ -482,7 +480,6 @@ export class WorkstreamTaskStore {
     if (patch.assigneeAgentId !== undefined) next.assigneeAgentId = patch.assigneeAgentId;
     if (patch.swarmSessionId !== undefined) next.swarmSessionId = patch.swarmSessionId;
     if (patch.deliveryTarget !== undefined) next.deliveryTarget = patch.deliveryTarget;
-    if (patch.landingGate !== undefined) next.landingGate = patch.landingGate ? clone(patch.landingGate) : null;
     if (patch.addLinks !== undefined || patch.removeLinks !== undefined) {
       const add = (patch.addLinks ?? []).map(validateLink);
       const remove = (patch.removeLinks ?? []).map((l) => taskLinkKey(l));

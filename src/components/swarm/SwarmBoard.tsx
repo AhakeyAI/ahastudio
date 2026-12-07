@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
-import { EyeOff, FileText, ListFilter, ListTodo, Search, Send, ServerCog, User, X } from 'lucide-react';
+import { FileText, ListFilter, ListTodo, Search, Send, ServerCog, User, X } from 'lucide-react';
 import type { SwarmDetail } from '../../lib/swarm-client';
 import { getSwarmTransport } from '../../lib/swarm-transport';
 import { filterPosts, hostEvent, teamMembers, type BoardFilter } from '../../lib/swarm-view-model';
@@ -20,7 +20,7 @@ import { SwarmAvatar } from './SwarmAvatar';
 import { SwarmPostText } from './SwarmPostText';
 
 const LONG_POST_CHARS = 520;
-const EMPTY_FILTER: BoardFilter = { query: '', channel: null, member: null, blind: 'all' };
+const EMPTY_FILTER: BoardFilter = { query: '', channel: null, member: null };
 
 const EVENT_KIND_META: Record<WorkstreamBoardEvent['kind'], { label: string; tone: 'ok' | 'warn' | 'bad' | 'info' }> = {
   'task-transition': { label: '任务流转', tone: 'info' },
@@ -29,9 +29,6 @@ const EVENT_KIND_META: Record<WorkstreamBoardEvent['kind'], { label: string; ton
   'swarm-post': { label: 'Swarm', tone: 'info' },
   'ask-user': { label: '待你拍板', tone: 'warn' },
   'doc-published': { label: '文档发布', tone: 'ok' },
-  verification: { label: '宿主验证', tone: 'info' },
-  'blind-review': { label: '出口盲审', tone: 'info' },
-  landing: { label: '合入闸门', tone: 'ok' },
   'automation-run': { label: '自动化', tone: 'info' },
 };
 
@@ -59,14 +56,14 @@ function PostAuthor({ from }: { from: string }) {
 }
 
 function BoardPost({
-  post, blindName, highlighted, onRef, knownSeqs,
-}: { post: SwarmPost; blindName: string | null; highlighted: boolean; onRef: (seq: number) => void; knownSeqs: ReadonlySet<number> }) {
+  post, highlighted, onRef, knownSeqs,
+}: { post: SwarmPost; highlighted: boolean; onRef: (seq: number) => void; knownSeqs: ReadonlySet<number> }) {
   const [expanded, setExpanded] = useState(false);
   const event = hostEvent(post);
   const long = post.text.length > LONG_POST_CHARS || post.text.split('\n').length > 9;
   const targets = post.mentions.length > 0 ? post.mentions.map((m) => `@${m}`).join(' ') : `#${post.channel}`;
   return (
-    <article id={`swarm-post-${post.seq}`} className={`swarm-post${highlighted ? ' is-highlighted' : ''}${post.from === 'host' ? ' is-host' : ''}${post.blindScopeMemberId ? ' is-blind' : ''}`}>
+    <article id={`swarm-post-${post.seq}`} className={`swarm-post${highlighted ? ' is-highlighted' : ''}${post.from === 'host' ? ' is-host' : ''}`}>
       <PostAuthor from={post.from} />
       <div className="swarm-post-main">
         <header>
@@ -75,11 +72,6 @@ function BoardPost({
           {post.channel !== 'main' && post.mentions.length > 0 && <span className="swarm-chip">#{post.channel}</span>}
           {event && <span className={`swarm-event is-${event.tone}`}>{event.label}</span>}
           {post.isDone && !event && <span className="swarm-event is-ok">[done]</span>}
-          {post.blindScopeMemberId && (
-            <span className="swarm-chip is-blind" title="出口盲审隔离帖：只有你和协调者可见，队内成员看不到">
-              <EyeOff size={10} /> 盲审隔离{blindName ? ` · ${blindName}` : ''}
-            </span>
-          )}
           <span className="swarm-spacer" />
           <span className="swarm-post-meta swarm-tnum">#{post.seq} · {formatPostTime(post.createdAt)}</span>
         </header>
@@ -96,7 +88,6 @@ function BoardPost({
 
 function UnifiedBoardItem({
   entry,
-  blindName,
   highlighted,
   onRef,
   knownSeqs,
@@ -104,7 +95,6 @@ function UnifiedBoardItem({
   onOpenDoc,
 }: {
   entry: UnifiedBoardEntry;
-  blindName: string | null;
   highlighted: boolean;
   onRef: (seq: number, preferSource?: 'swarm' | 'workstream') => void;
   knownSeqs: ReadonlySet<number>;
@@ -122,7 +112,7 @@ function UnifiedBoardItem({
   return (
     <article
       id={`ws-board-item-${entry.id}`}
-      className={`swarm-post${highlighted ? ' is-highlighted' : ''}${entry.from === 'host' ? ' is-host' : ''}${entry.blindScopeMemberId ? ' is-blind' : ''}`}
+      className={`swarm-post${highlighted ? ' is-highlighted' : ''}${entry.from === 'host' ? ' is-host' : ''}`}
     >
       <PostAuthor from={entry.from} />
       <div className="swarm-post-main">
@@ -136,11 +126,6 @@ function UnifiedBoardItem({
           )}
           {kindBadge && <span className={`swarm-event is-${kindBadge.tone}`}>{kindBadge.label}</span>}
           {entry.isDone && !swarmHostEvent && <span className="swarm-event is-ok">[done]</span>}
-          {entry.blindScopeMemberId && (
-            <span className="swarm-chip is-blind" title="出口盲审隔离帖：只有你和协调者可见，队内成员看不到">
-              <EyeOff size={10} /> 盲审隔离{blindName ? ` · ${blindName}` : ''}
-            </span>
-          )}
           <span className="swarm-spacer" />
           <span className="swarm-post-meta swarm-tnum">#{displaySeq} · {formatPostTime(entry.createdAt)}</span>
         </header>
@@ -200,12 +185,6 @@ function WorkstreamUnifiedBoard({
   );
   const shown = useMemo(() => filterUnifiedBoard(entries, filter), [entries, filter]);
   const knownSeqs = useMemo(() => new Set(entries.map((e) => e.swarmSeq ?? e.seq)), [entries]);
-  const blindNames = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const m of detail?.members ?? []) if (m.roleKind === 'blind-reviewer') map.set(m.id, m.cliId);
-    for (const a of ws.agents) if (a.role === 'blind-reviewer') map.set(a.id, a.cliId);
-    return map;
-  }, [detail?.members, ws.agents]);
 
   const channels = useMemo(() => {
     const set = new Set<string>(['workstream']);
@@ -239,7 +218,7 @@ function WorkstreamUnifiedBoard({
   const swarmTeam = detail ? teamMembers(detail.members) : [];
   const activeSwarm = Boolean(detail && detail.session.phase !== 'completed');
   const readOnly = ws.readOnly || Boolean(detail?.readOnly);
-  const filtered = Boolean(filter.query || filter.channel || filter.member || filter.taskId || filter.blind !== 'all');
+  const filtered = Boolean(filter.query || filter.channel || filter.member || filter.taskId);
 
   useLayoutEffect(() => {
     const el = listRef.current;
@@ -373,11 +352,6 @@ function WorkstreamUnifiedBoard({
               <option key={name} value={name}>{name === 'host' ? '宿主' : name === 'user' ? '你' : `@${name}`}</option>
             ))}
           </select>
-          <select value={filter.blind} onChange={(e) => setFilter((f) => ({ ...f, blind: e.target.value as UnifiedBoardFilter['blind'] }))} aria-label="盲审隔离帖">
-            <option value="all">含盲审隔离帖</option>
-            <option value="only">仅盲审隔离帖</option>
-            <option value="exclude">隐藏盲审隔离帖</option>
-          </select>
           {filtered && <button type="button" className="swarm-link" onClick={() => setFilter(EMPTY_UNIFIED_BOARD_FILTER)}>清除</button>}
         </div>
       )}
@@ -394,7 +368,6 @@ function WorkstreamUnifiedBoard({
           <UnifiedBoardItem
             key={entry.id}
             entry={entry}
-            blindName={entry.blindScopeMemberId ? blindNames.get(entry.blindScopeMemberId) ?? null : null}
             highlighted={highlightId === entry.id}
             onRef={jumpTo}
             knownSeqs={knownSeqs}
@@ -481,14 +454,13 @@ function S2SwarmBoard({
   const atEnd = useRef(true);
   const shown = useMemo(() => filterPosts(posts, filter), [posts, filter]);
   const knownSeqs = useMemo(() => new Set(posts.map((p) => p.seq)), [posts]);
-  const blindNames = useMemo(() => new Map(members.filter((m) => m.roleKind === 'blind-reviewer').map((m) => [m.id, m.cliId])), [members]);
   const team = teamMembers(members);
   const channels = useMemo(() => session.channels.filter((c) => !c.archived).map((c) => c.name), [session.channels]);
   const effectiveChannel = resolveComposerChannel(channel, channels);
   useEffect(() => {
     setChannel((prev) => resolveComposerChannel(prev, channels));
   }, [session.id, channels]);
-  const filtered = filter !== EMPTY_FILTER && (filter.query || filter.channel || filter.member || filter.blind !== 'all');
+  const filtered = filter !== EMPTY_FILTER && (filter.query || filter.channel || filter.member);
 
   useLayoutEffect(() => {
     const el = listRef.current;
@@ -570,11 +542,6 @@ function S2SwarmBoard({
             <option value="user">你</option>
             {team.map((m) => <option key={m.id} value={m.name}>@{m.name}</option>)}
           </select>
-          <select value={filter.blind} onChange={(e) => setFilter((f) => ({ ...f, blind: e.target.value as BoardFilter['blind'] }))} aria-label="盲审隔离帖">
-            <option value="all">含盲审隔离帖</option>
-            <option value="only">仅盲审隔离帖</option>
-            <option value="exclude">隐藏盲审隔离帖</option>
-          </select>
           {filtered && <button type="button" className="swarm-link" onClick={() => setFilter(EMPTY_FILTER)}>清除</button>}
         </div>
       )}
@@ -591,7 +558,6 @@ function S2SwarmBoard({
           <BoardPost
             key={post.seq}
             post={post}
-            blindName={post.blindScopeMemberId ? blindNames.get(post.blindScopeMemberId) ?? null : null}
             highlighted={highlight === post.seq}
             onRef={jumpTo}
             knownSeqs={knownSeqs}

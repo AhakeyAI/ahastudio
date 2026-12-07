@@ -1,22 +1,21 @@
 import type { AgentSessionPolicy } from '../orchestration/agent-session-driver.js';
-import type {
-  OrchestrationReviewFinding,
-  OrchestrationVerificationRecord,
-} from '../orchestration/orchestration-types.js';
-import type { PendingBaseSyncConflict } from '../orchestration/worker-base-sync.js';
 
 /**
  * Swarm 2.0 domain model (docs/swarm-v2-architecture.md §4). One Swarm is a shared board plus
  * long-lived named members; there are no tasks, dispatches or follow-up chains.
+ *
+ * D7: the host never merges, verifies or publishes. Members edit inside their own isolated Git
+ * worktrees and leave the changes uncommitted; the person reviews the diff in the right panel's
+ * Changes / Worktrees tabs and commits or merges by hand.
  */
 export type SwarmMode = 'swarm' | 'teamwork';
-export type SwarmPhase = 'scoping' | 'executing' | 'landing' | 'completed';
+export type SwarmPhase = 'scoping' | 'executing' | 'completed';
 export type SwarmMemberState = 'working' | 'waiting' | 'stopped' | 'killed';
-export type SwarmMemberRoleKind = 'member' | 'blind-reviewer';
+export type SwarmMemberRoleKind = 'member';
 export type SwarmWorkspaceMode = 'worktree' | 'inherit';
 /** Who is calling a Swarm tool: the coordinator, the person, or a member by name. */
 /** `lobby`: a main conversation that may start a Swarm (`start_swarm`) but coordinates none yet. */
-export type SwarmCallerRole = 'coordinator' | 'user' | 'member' | 'blind-reviewer' | 'lobby';
+export type SwarmCallerRole = 'coordinator' | 'user' | 'member' | 'lobby';
 
 export const SWARM_MAIN_CHANNEL = 'main';
 export const SWARM_RESERVED_NAMES: ReadonlySet<string> = new Set(['coordinator', 'user', 'all', 'host', 'system']);
@@ -27,31 +26,6 @@ export interface SwarmChannel {
   createdBy: string;
   archived: boolean;
   createdAt: string;
-}
-
-export type SwarmBlindReviewStatus = 'none' | 'running' | 'passed' | 'rejected' | 'skipped';
-
-export interface SwarmLandingGate {
-  status: 'idle' | 'verifying' | 'blind_reviewing' | 'ready' | 'awaiting_confirmation' | 'published';
-  /** Integration-branch head the gate results below are bound to; any land resets them. */
-  headCommit: string | null;
-  verificationId: string | null;
-  blindReviewRequired: boolean;
-  blindReviewMemberId: string | null;
-  blindReviewStatus: SwarmBlindReviewStatus;
-  blindReviewCliId: string | null;
-  /** True when every installed CLI already wrote code, so the reviewer could not be heterogeneous. */
-  blindReviewSingleCli: boolean;
-  blindReviewFindings: OrchestrationReviewFinding[];
-  blindReviewSummary: string | null;
-  /** Feedback nudges the reviewer already got for ending a turn without a verdict (bounded, then fail closed). */
-  blindReviewNudges?: number;
-  skipBlindReviewReason: string | null;
-  /** When the gate started waiting for the person; a chat confirmation must come after it. */
-  awaitingSince?: string | null;
-  publishSummary: string | null;
-  publishedCommit: string | null;
-  publishedAt: string | null;
 }
 
 /** One work group of the plan; Threads on the board overview are grouped by these. */
@@ -83,14 +57,7 @@ export interface SwarmSession {
   objective: string;
   repoRootPath: string;
   targetBranch: string;
-  /** `aha/run/<id>`; null until the first `land` creates it. */
-  integrationBranch: string | null;
-  integrationWorktreePath: string | null;
-  integrationBaseCommit: string | null;
   channels: SwarmChannel[];
-  /** Every CLI that wrote code landed here; the exit blind reviewer avoids all of them (I5). */
-  authorCliHistory: string[];
-  landingGate: SwarmLandingGate;
   /** Consecutive member-to-member wakes per unordered pair since the coordinator or person spoke. */
   peerWakeCounts: Record<string, number>;
   budget: { maxTurnsWarning: number; totalTurns: number; startedAt: string; warnedAt: string | null };
@@ -119,6 +86,7 @@ export interface SwarmMember {
   cliId: string;
   model: string | null;
   effort: string | null;
+  /** Every CLI that ever wrote code in this member's workspace (cross-CLI handoff history). */
   authorCliHistory: string[];
   readOnly: boolean;
   /** A lower tier the coordinator chose for this member; the Swarm ceiling still applies. */
@@ -128,13 +96,12 @@ export interface SwarmMember {
   /** One-shot grants the person approved in the main conversation, by request key. */
   grants?: string[];
   workspaceMode: SwarmWorkspaceMode;
-  /** Where the agent runs: its own worktree, an inherited read-only path, or a blind-review snapshot. */
+  /** Where the agent runs: its own worktree or an inherited read-only path. */
   cwd: string;
   worktreePath: string | null;
   branch: string | null;
   ownsBranch: boolean;
   baseCommit: string | null;
-  pendingConflicts: PendingBaseSyncConflict[];
   channels: string[];
   brief: string;
   providerSessionId: string | null;
@@ -148,8 +115,6 @@ export interface SwarmMember {
   turnCount: number;
   /** Posts this member wrote during its current turn; a silent turn end tells the coordinator. */
   postsThisTurn: number;
-  /** Blind reviewer only: the integration head it reviews and its read-only snapshot worktree. */
-  reviewHeadCommit: string | null;
   createdAt: string;
   updatedAt: string;
   killedAt: string | null;
@@ -175,8 +140,6 @@ export interface SwarmPost {
   refs: number[];
   isDone: boolean;
   replyToSeq?: number;
-  /** Set on a blind reviewer's brief and report; nobody else in the team can see these posts. */
-  blindScopeMemberId?: string;
   createdAt: string;
 }
 
@@ -185,7 +148,6 @@ export interface SwarmPersistedState {
   sessions: SwarmSession[];
   members: SwarmMember[];
   posts: SwarmPost[];
-  verifications: OrchestrationVerificationRecord[];
 }
 
 export interface SwarmCaller {

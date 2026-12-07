@@ -62,7 +62,6 @@ function makeTask(id, extra = {}) {
     executionMode: 'standalone',
     deliveryTarget: 'none',
     swarmSessionId: null,
-    landingGate: null,
     links: [],
     createdAt: at,
     updatedAt: at,
@@ -105,26 +104,6 @@ function makeAgent(id, handle, extra = {}) {
   };
 }
 
-function makeGate(extra = {}) {
-  return {
-    status: 'idle',
-    headCommit: null,
-    verificationId: null,
-    blindReviewRequired: true,
-    blindReviewMemberId: null,
-    blindReviewStatus: 'none',
-    blindReviewCliId: null,
-    blindReviewSingleCli: false,
-    blindReviewFindings: [],
-    blindReviewSummary: null,
-    skipBlindReviewReason: null,
-    publishSummary: null,
-    publishedCommit: null,
-    publishedAt: null,
-    ...extra,
-  };
-}
-
 function makeSwarmSession(extra = {}) {
   return {
     id: 'sw_1',
@@ -134,12 +113,7 @@ function makeSwarmSession(extra = {}) {
     objective: 'Ship feature',
     repoRootPath: '/repo/app',
     targetBranch: 'main',
-    integrationBranch: 'aha/run/sw_1',
-    integrationWorktreePath: '/wt/sw_1',
-    integrationBaseCommit: '1111111111111111111111111111111111111111',
     channels: [{ name: 'main' }],
-    authorCliHistory: [],
-    landingGate: makeGate(),
     budget: { maxTurnsWarning: 200, totalTurns: 0, startedAt: at, warnedAt: null },
     nextSeq: 1,
     lastSeq: 0,
@@ -467,22 +441,20 @@ test('SwarmGraph projection: star task-agents + nested Swarm sub-hive + taskFilt
     makeAgent('a_doc', 'writer', { taskId: 'TASK-1', archived: 'computer-kept' }),
     makeAgent('a_api', 'api', { role: 'swarm-member', swarmSessionId: 'sw_1', taskId: 'TASK-2', status: 'running' }),
     makeAgent('a_ui', 'ui', { role: 'swarm-member', swarmSessionId: 'sw_1', taskId: 'TASK-2', status: 'idle' }),
-    makeAgent('a_blind', 'blind-1', { role: 'blind-reviewer', swarmSessionId: 'sw_1' }),
   ];
   const entries = [
     {
       id: 'ws-1', source: 'workstream', seq: 1, kind: 'agent-message', taskId: 'TASK-1', swarmSessionId: null,
-      channel: 'workstream', from: 'writer', to: ['coordinator'], text: 'done', refs: [], blindScopeMemberId: null, isDone: true, createdAt: at,
+      channel: 'workstream', from: 'writer', to: ['coordinator'], text: 'done', refs: [], isDone: true, createdAt: at,
     },
     {
       id: 'sw-1', source: 'swarm', seq: 2, swarmSeq: 1, kind: 'swarm-post', taskId: 'TASK-2', swarmSessionId: 'sw_1',
-      channel: 'main', from: 'api', to: ['ui'], text: '@ui ready', refs: [], blindScopeMemberId: null, isDone: false, createdAt: at,
+      channel: 'main', from: 'api', to: ['ui'], text: '@ui ready', refs: [], isDone: false, createdAt: at,
     },
   ];
 
   const full = m.buildWorkstreamGraphProjection({ tasks, agents, entries });
   assert.equal(full.centerName, 'orchestrator');
-  assert.ok(!full.allNames.includes('blind-1'), 'blind reviewers excluded from topology graph');
   assert.deepEqual(
     full.groups.map((g) => [g.key, g.isSubHive, g.names]),
     [

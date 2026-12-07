@@ -168,7 +168,7 @@ test('E2E star flow over the real MCP server: CreateTask → SpawnAgent → non-
   for (const kind of ['task-transition', 'agent-message', 'ask-user', 'doc-published']) assert.ok(kinds.has(kind), kind);
 });
 
-test('the six roles see only their tools, and every out-of-role call is refused with HTTP 403', async (t) => {
+test('the five roles see only their tools, and every out-of-role call is refused with HTTP 403', async (t) => {
   const root = tmpDir(t);
   const repo = makeRepo(root);
   const { service, store, ws } = await makeRuntime(t, { root, repo });
@@ -180,14 +180,12 @@ test('the six roles see only their tools, and every out-of-role call is refused 
   const taskAgent = insert('task-agent', 'dev', { taskId: 'TASK-1' });
   const listener = insert('listener', 'watcher', { readOnly: true });
   const member = insert('swarm-member', 'backend', { swarmSessionId: 'sw_x', swarmMemberId: 'swm_x' });
-  const reviewer = insert('blind-reviewer', 'gate-review', { readOnly: true, swarmSessionId: 'sw_x', swarmMemberId: 'swm_y' });
   const creds = {
     orchestrator: orchCreds,
     user,
     'task-agent': service.issueAgentCredentials(ws.id, taskAgent.id),
     listener: service.issueAgentCredentials(ws.id, listener.id),
     'swarm-member': service.issueAgentCredentials(ws.id, member.id),
-    'blind-reviewer': service.issueAgentCredentials(ws.id, reviewer.id),
   };
 
   const expected = {
@@ -196,7 +194,6 @@ test('the six roles see only their tools, and every out-of-role call is refused 
     'task-agent': ['ListTasks', 'ReadTask', 'UpdateTask', 'SendMessage', 'SpaceDoc'],
     listener: ['CreateTask', 'ListTasks', 'ReadTask', 'UpdateTask', 'ListAgents', 'SendMessage', 'SpaceDoc', 'Automation'],
     'swarm-member': ['SpaceDoc', 'swarm', 'post_message', 'read_board', 'board_wait'],
-    'blind-reviewer': ['post_message', 'read_board'],
   };
   for (const [role, names] of Object.entries(expected)) {
     assert.deepEqual([...workstreamToolsForRole(role)].sort(), [...names].sort(), role);
@@ -236,13 +233,10 @@ test('the six roles see only their tools, and every out-of-role call is refused 
   assert.match((await expectStatus('listener', 'UpdateTask', { taskId: 'TASK-2', appendNotes: 'seen again', fields: { repeats: 2 } }, 200)).result.task.notes, /seen again/);
   await expectStatus('listener', 'Automation', { action: 'read', automationId: 'auto_missing' }, 404);
   await expectStatus('listener', 'SpaceDoc', { action: 'list' }, 200);
-  // swarm-member / blind-reviewer: read-only space, no SpaceDoc at all for the reviewer (I5).
+  // swarm-member: read-only space, no member-management actions.
   await expectStatus('swarm-member', 'SpaceDoc', { action: 'edit', path: 'a.md', oldText: 'a', newText: 'b' }, 403);
   await expectStatus('swarm-member', 'swarm', { action: 'add', name: 'x' }, 403);
-  await expectStatus('swarm-member', 'post_message', { text: 'x', verdict: 'pass' }, 403);
   await expectStatus('swarm-member', 'SpaceDoc', { action: 'list' }, 200);
-  await expectStatus('blind-reviewer', 'SpaceDoc', { action: 'read', path: 'a.md' }, 403);
-  await expectStatus('blind-reviewer', 'ListTasks', {}, 403);
   // The person never asks itself; Automation writes stay closed until W4 for everyone.
   await expectStatus('user', 'AskUser', { questions: [question()] }, 403);
   const w4 = await expectStatus('orchestrator', 'Automation', { action: 'create' }, 409);
@@ -344,8 +338,8 @@ test('a writable task-agent is confined by swarm-autonomy.ts: hard boundaries ar
   // D7 wording: a refused Git step points at the person's review, never at a host that syncs or lands.
   for (const command of ['git commit -am wip', 'git merge main', 'git push']) {
     const refusal = verdict({ toolName: 'bash', command, cwd: agent.cwd });
-    assert.match(refusal.reason, /^"git (commit|merge|push)" is not available to task agents/);
-    assert.match(refusal.reason, /the person reviews and commits them/);
+    assert.match(refusal.reason, /^"git (commit|merge|push)" is never run by agents/);
+    assert.match(refusal.reason, /the person reviews and merges them/);
     assert.doesNotMatch(refusal.reason, /syncs and lands|done by the host/);
   }
   const preamble = buildTaskAgentPreamble(ws, agent, null, 'full-auto');

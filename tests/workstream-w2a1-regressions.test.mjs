@@ -421,18 +421,11 @@ test('N-5(1): legacy agent-sessions:* and swarm:* IPC enforce read-only write ga
       getMember: () => undefined,
       listMembers: () => [],
       listPosts: () => [],
-      listVerifications: () => [],
       isReadOnly: () => false,
     },
     approvePlan: () => { swarmWrites += 1; },
     postMessage: () => { swarmWrites += 1; return { seq: 1, woke: [] }; },
     killMember: async () => { swarmWrites += 1; },
-    landing: {
-      sync: async () => { swarmWrites += 1; return {}; },
-      land: async () => { swarmWrites += 1; return {}; },
-      verify: async () => { swarmWrites += 1; return { id: 'v' }; },
-      confirmPublish: async () => { swarmWrites += 1; return {}; },
-    },
   };
   const swarmGate = registerSwarmIpc(ctx, {
     service: fakeSwarmService,
@@ -451,9 +444,7 @@ test('N-5(1): legacy agent-sessions:* and swarm:* IPC enforce read-only write ga
     ['swarm:unbind', { sessionId: existing.id }],
     ['swarm:approve-plan', { swarmId: 'sw_ro1', proposedAt: '2026-12-06T00:00:00.000Z' }],
     ['swarm:post', { swarmId: 'sw_ro1', text: 'hi' }],
-    ['swarm:member-action', { swarmId: 'sw_ro1', name: 'dev', action: 'sync' }],
-    ['swarm:verify', { swarmId: 'sw_ro1', scope: 'integration' }],
-    ['swarm:confirm-publish', { swarmId: 'sw_ro1', headCommit: '1234567' }],
+    ['swarm:member-action', { swarmId: 'sw_ro1', name: 'dev', action: 'kill' }],
   ]) {
     const res = await invoke(ch, payload);
     assert.equal(res.ok, false, `${ch} should be refused`);

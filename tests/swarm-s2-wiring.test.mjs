@@ -300,8 +300,8 @@ test('autonomy rule: anything inside the own worktree runs; host Git steps and o
     assert.equal(shell(ok), null, ok);
   }
   for (const [bad, pattern] of [
-    ['git commit -am wip', /host/], ['git reset --hard', /host/], ['npm test && git push', /host/], ['git -C ../other status', /own worktree/],
-    ['git stash', /host/], [`cp a.txt ${join(repo, 'a.txt')}`, /outside your own worktree/],
+    ['git commit -am wip', /never run by agents/], ['git reset --hard', /never run by agents/], ['npm test && git push', /never run by agents/], ['git -C ../other status', /own worktree/],
+    ['git stash', /never run by agents/], [`cp a.txt ${join(repo, 'a.txt')}`, /outside your own worktree/],
     [`echo x > "${join(tmpdir(), 'aha-auto', 'repo.aha-worktrees', 'swarm-ui', 'f')}"`, /outside your own worktree/], ['cat ../swarm-ui/secret', /outside/],
   ]) {
     assert.match(shell(bad) ?? '', pattern, bad);

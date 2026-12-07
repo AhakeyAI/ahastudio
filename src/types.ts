@@ -2415,7 +2415,7 @@ export interface PersistedWorkspaceState {
 // Swarm 2.0 — mirrors electron/swarm/swarm-types.ts and electron/swarm/swarm-view.ts.
 
 export type SwarmMode = 'swarm' | 'teamwork';
-export type SwarmPhase = 'scoping' | 'executing' | 'landing' | 'completed';
+export type SwarmPhase = 'scoping' | 'executing' | 'completed';
 export type SwarmMemberState = 'working' | 'waiting' | 'stopped' | 'killed';
 
 export interface SwarmPlanThread {
@@ -2434,24 +2434,6 @@ export interface SwarmPlan {
   approvedBy: 'person' | null;
 }
 
-export interface SwarmLandingGate {
-  status: 'idle' | 'verifying' | 'blind_reviewing' | 'ready' | 'awaiting_confirmation' | 'published';
-  headCommit: string | null;
-  verificationId: string | null;
-  blindReviewRequired: boolean;
-  blindReviewMemberId: string | null;
-  blindReviewStatus: 'none' | 'running' | 'passed' | 'rejected' | 'skipped';
-  blindReviewCliId: string | null;
-  blindReviewSingleCli: boolean;
-  blindReviewFindings: OrchestrationReviewFinding[];
-  blindReviewSummary: string | null;
-  blindReviewNudges?: number;
-  skipBlindReviewReason: string | null;
-  publishSummary: string | null;
-  publishedCommit: string | null;
-  publishedAt: string | null;
-}
-
 export interface SwarmChannel {
   name: string;
   topic: string;
@@ -2468,12 +2450,7 @@ export interface SwarmSessionView {
   objective: string;
   repoRootPath: string;
   targetBranch: string;
-  integrationBranch: string | null;
-  integrationWorktreePath: string | null;
-  integrationBaseCommit: string | null;
   channels: SwarmChannel[];
-  authorCliHistory: string[];
-  landingGate: SwarmLandingGate;
   budget: { maxTurnsWarning: number; totalTurns: number; startedAt: string; warnedAt: string | null };
   nextSeq: number;
   lastSeq: number;
@@ -2488,7 +2465,7 @@ export interface SwarmSessionView {
 export interface SwarmMemberView {
   id: string;
   name: string;
-  roleKind: 'member' | 'blind-reviewer';
+  roleKind: 'member';
   state: SwarmMemberState;
   cliId: string;
   model: string | null;
@@ -2502,7 +2479,6 @@ export interface SwarmMemberView {
   branch: string | null;
   channels: string[];
   brief: string;
-  pendingConflicts: string[];
   pendingWakes: number;
   lastOutcomeUnknown: boolean;
   lastError: string | null;
@@ -2525,7 +2501,6 @@ export interface SwarmPost {
   refs: number[];
   isDone: boolean;
   replyToSeq?: number;
-  blindScopeMemberId?: string;
   createdAt: string;
 }
 
@@ -2537,7 +2512,6 @@ export interface SwarmSummaryView {
   objective: string;
   repoRootPath: string;
   coordinatorSessionId: string | null;
-  gateStatus: SwarmLandingGate['status'];
   memberCount: number;
   activeCount: number;
   lastSeq: number;
@@ -2550,7 +2524,6 @@ export interface SwarmSnapshotView {
   members: SwarmMemberView[];
   posts: SwarmPost[];
   since: number;
-  verifications: OrchestrationVerificationRecord[];
   readOnly: boolean;
 }
 
@@ -2563,9 +2536,7 @@ export interface SwarmApi {
   unbind: (opts: { sessionId: string }) => SwarmResult;
   approvePlan: (opts: { swarmId: string; proposedAt: string }) => SwarmResult;
   post: (opts: { swarmId: string; text: string; channel?: string; replyTo?: number }) => SwarmResult<{ seq: number; woke: string[] }>;
-  memberAction: (opts: { swarmId: string; name: string; action: 'sync' | 'land' | 'kill'; force?: boolean }) => SwarmResult<{ result: Record<string, unknown> }>;
-  verify: (opts: { swarmId: string; scope: 'member' | 'integration'; name?: string }) => SwarmResult<{ verificationId: string }>;
-  confirmPublish: (opts: { swarmId: string; headCommit: string }) => SwarmResult<{ landingGate: SwarmLandingGate }>;
+  memberAction: (opts: { swarmId: string; name: string; action: 'kill'; force?: boolean }) => SwarmResult<{ result: Record<string, unknown> }>;
   memberTimeline: (opts: { swarmId: string; memberId: string }) => SwarmResult<{ timeline: WorkerTimelineSnapshot | null }>;
   onChanged: (cb: (event: { swarmId: string; reason: string }) => void) => () => void;
   onMemberTimelinePatch: (cb: (patch: WorkerTimelinePatch) => void) => () => void;
@@ -2573,7 +2544,7 @@ export interface SwarmApi {
 
 // Workstreams (W2a) — mirrors electron/workstream/workstream-types.ts and workstream-view.ts.
 export type WorkstreamTaskStatus = 'todo' | 'in_progress' | 'in_review' | 'done' | 'canceled';
-export type WorkstreamAgentRole = 'orchestrator' | 'task-agent' | 'swarm-member' | 'blind-reviewer' | 'listener';
+export type WorkstreamAgentRole = 'orchestrator' | 'task-agent' | 'swarm-member' | 'listener';
 export type WorkstreamTaskFieldValue = string | number | boolean | null;
 
 export interface WorkstreamRepoBinding {
@@ -2587,7 +2558,6 @@ export interface WorkstreamRepoBinding {
 
 export interface WorkstreamAutonomyConfig {
   isolateWritableTasks: boolean;
-  defaultBlindReview: boolean;
   memberCeiling: { policy: AgentSessionPolicy; network: boolean };
   autoTeamForComplexTasks: boolean;
   autoCleanupAfterPublish: boolean;
@@ -2637,7 +2607,6 @@ export interface WorkstreamTask {
   assigneeAgentId: string | null;
   swarmSessionId?: string | null;
   deliveryTarget: 'local-main' | 'pr-only' | 'none';
-  landingGate?: SwarmLandingGate | null;
   links: WorkstreamTaskLink[];
   createdBySessionId: string | null;
   createdAt: string;
@@ -2680,7 +2649,6 @@ export interface WorkstreamAgentView {
   lastTurnText: string | null;
   turnCount: number;
   pendingMessageCount: number;
-  pendingConflicts?: Array<{ path: string; kind?: string } | string>;
   pendingPermissions: Array<{ id: string; summary: string; reason: string; at: string }>;
   createdAt: string;
   updatedAt: string;

@@ -134,7 +134,7 @@ class FakeDriver {
   }
 }
 
-async function makeSwarm(t, { repo, behaviors, verification = null, availableClis = ['codex', 'claude', 'grok'], storeFile, peerWakeLimit, autoPublish }) {
+async function makeSwarm(t, { repo, behaviors, availableClis = ['codex', 'claude', 'grok'], storeFile, peerWakeLimit }) {
   const drivers = [];
   const store = new SwarmStore(storeFile ? () => storeFile : undefined);
   store.load();
@@ -143,10 +143,8 @@ async function makeSwarm(t, { repo, behaviors, verification = null, availableCli
     store,
     launchDriver: (spec) => new FakeDriver(spec, behaviors[spec.memberName] ?? behaviors[spec.roleKind] ?? (async () => ''), drivers),
     endpointUrl: () => http.url,
-    getVerificationConfig: (root) => (verification && root === repo ? verification : null),
     availableClis: () => availableClis,
     ...(peerWakeLimit ? { peerWakeLimit } : {}),
-    ...(autoPublish ? { autoPublish: () => true } : {}),
   });
   http = new SwarmHttpServer(service);
   await http.listen();
@@ -174,7 +172,7 @@ test('board parsing, doorbell routing and the ring breaker follow §5.2', () => 
 
   const member = (name, extra = {}) => ({ name, state: 'waiting', roleKind: 'member', channels: [], ...extra });
   const members = [member('backend'), member('audit-1'), member('audit-2'), member('ui-dev', { channels: ['ui'] }),
-    member('gate-review-x', { roleKind: 'blind-reviewer' }), member('gone', { state: 'killed' })];
+    member('gone', { state: 'killed' })];
   const asMember = { swarmId: 's', role: 'member', name: 'backend', memberId: 'm1' };
   const routed = resolveWakeTargets({ author: asMember, parsed: parsePostText('@audit @#ui @all @gate-review-x @gone @coordinator @backend'), members });
   assert.deepEqual(routed.members.sort(), ['audit-1', 'audit-2', 'ui-dev']);
@@ -237,9 +235,9 @@ test('the role matrix is enforced by the host over the real MCP server', async (
       scout: async ({ call }) => {
         seen.tools = (await call('swarm', { action: 'status' })).members.map((m) => m.name);
         await assert.rejects(call('swarm', { action: 'add', name: 'x', cli: 'codex', brief: 'b' }), /swarm\(action="status"\)/);
-        await assert.rejects(call('publish_to_main', { summary: 's' }), /不能调用 publish_to_main/);
-        await assert.rejects(call('verify', { scope: 'integration' }), /只能验证自己的快照/);
-        await assert.rejects(call('post_message', { text: 'hi', verdict: 'pass' }), /只有出口盲审者/);
+        // D7: the host offers no publish/verify/sync/land tools at all — they are unknown tools now.
+        await assert.rejects(call('publish_to_main', { summary: 's' }), /Unknown Swarm tool/);
+        await assert.rejects(call('verify', { scope: 'integration' }), /Unknown Swarm tool/);
         seen.all = await call('post_message', { text: '@all wake up' });
         return 'checked';
       },
@@ -248,7 +246,7 @@ test('the role matrix is enforced by the host over the real MCP server', async (
   const swarm = await service.createSwarm({ title: 'perm', objective: 'check permissions', repoPath: repo });
   const coord = startMcp({ AHA_SWARM_URL: service.coordinatorCredentials(swarm.id).url, AHA_SWARM_TOKEN: service.coordinatorCredentials(swarm.id).token });
   t.after(() => coord.close());
-  assert.deepEqual((await coord.tools()).map((tool) => tool.name).sort(), ['board_wait', 'post_message', 'publish_to_main', 'read_board', 'swarm', 'verify']);
+  assert.deepEqual((await coord.tools()).map((tool) => tool.name).sort(), ['board_wait', 'post_message', 'read_board', 'swarm']);
   await coord.call('swarm', { action: 'add', name: 'scout', cli: 'claude', readOnly: true, brief: 'look around' });
   await waitFor(() => seen.all, { label: 'scout turn' });
   assert.deepEqual(seen.all.woke, []);
@@ -286,232 +284,6 @@ test('members ping each other directly until the ring breaker hands the loop to 
   assert.ok(service.store.listMembers(swarm.id).every((m) => m.state === 'waiting' && m.pendingWakeSeqs.length === 0));
 });
 
-test('sync never touches a conflicted worktree; the member resolves it and lands cleanly', async (t) => {
-  const { repo } = makeRepo(t, { 'shared.txt': 'line=base\n' });
-  const { service } = await makeSwarm(t, {
-    repo,
-    behaviors: {
-      alpha: async ({ cwd, call }) => {
-        writeFileSync(join(cwd, 'shared.txt'), 'line=alpha\n');
-        await call('post_message', { text: '[done] @coordinator alpha edit' });
-      },
-      beta: async ({ cwd, call, prompt }) => {
-        if (prompt.includes('[sync conflict]')) {
-          writeFileSync(join(cwd, 'shared.txt'), 'line=alpha+beta\n');
-          await call('post_message', { text: '[done] @coordinator resolved shared.txt' });
-          return;
-        }
-        writeFileSync(join(cwd, 'shared.txt'), 'line=beta\n');
-        await call('post_message', { text: '[done] @coordinator beta edit' });
-      },
-    },
-  });
-  const swarm = await service.createSwarm({ title: 'sync', objective: 'sync', repoPath: repo });
-  const coordinator = { swarmId: swarm.id, role: 'coordinator', name: 'coordinator', memberId: null };
-  await service.addMember(coordinator, { name: 'alpha', cli: 'codex', brief: 'edit' });
-  await service.addMember(coordinator, { name: 'beta', cli: 'claude', brief: 'edit' });
-  const idle = (name) => () => {
-    const m = service.store.findMember(swarm.id, name);
-    return m.state === 'waiting' && m.turnCount > 0 && !service.isMemberBusy(m) && m.pendingWakeSeqs.length === 0;
-  };
-  await waitFor(idle('alpha'), { label: 'alpha idle' });
-  await waitFor(idle('beta'), { label: 'beta idle' });
-
-  const landedAlpha = await service.landing.land(swarm.id, 'alpha', 'alpha edit');
-  assert.equal(landedAlpha.landed, true);
-  const beta = service.store.findMember(swarm.id, 'beta');
-  const synced = await service.landing.sync(swarm.id, 'beta');
-  assert.equal(synced.status, 'conflict');
-  assert.deepEqual(synced.conflictFiles, ['shared.txt']);
-  assert.equal(readFileSync(join(beta.worktreePath, 'shared.txt'), 'utf8'), 'line=beta\n', 'a conflict leaves the worktree byte-for-byte untouched');
-  await assert.rejects(service.landing.land(swarm.id, 'beta'), /未解决的同步冲突/);
-
-  await waitFor(() => posts(service, swarm.id).some((p) => p.from === 'beta' && p.text.includes('resolved')), { label: 'beta resolution' });
-  await waitFor(idle('beta'), { label: 'beta idle after resolution' });
-  assert.equal((await service.landing.sync(swarm.id, 'beta')).status, 'synced');
-  const landedBeta = await service.landing.land(swarm.id, 'beta', 'merge both');
-  assert.equal(landedBeta.landed, true);
-  const session = service.requireSession(swarm.id);
-  assert.equal(git(repo, 'show', `${session.integrationBranch}:shared.txt`), 'line=alpha+beta');
-  assert.deepEqual(session.authorCliHistory.sort(), ['claude', 'codex']);
-  assert.equal(git(repo, 'show', 'main:shared.txt'), 'line=base', 'nothing reaches main before publish');
-});
-
-test('E2E: Codex backend and Claude verifier iterate on the board, land, pass verification and a third-CLI blind review, then publish', async (t) => {
-  const { repo } = makeRepo(t, {
-    'calc.js': 'exports.add = (a, b) => a - b;\n',
-    'check.js': "const { add } = require('./calc');\nif (add(2, 3) !== 5) { console.error('add(2, 3) = ' + add(2, 3)); process.exit(1); }\nconsole.log('ok');\n",
-  });
-  const runCheck = (cwd) => {
-    try {
-      execFileSync(process.execPath, ['check.js'], { cwd, encoding: 'utf8', stdio: 'pipe', windowsHide: true });
-      return null;
-    } catch (error) {
-      return String(error.stderr || error.message).trim();
-    }
-  };
-  const blindPrompts = [];
-  const { service, drivers } = await makeSwarm(t, {
-    repo,
-    verification: {
-      policy: 'required',
-      commands: [{ name: 'check', command: `"${process.execPath}" check.js`, timeoutMs: 30_000, required: true }],
-      copyIgnored: [],
-    },
-    behaviors: {
-      backend: async ({ cwd, call, prompt }) => {
-        if (prompt.includes('@verifier') && prompt.includes('wrong')) {
-          writeFileSync(join(cwd, 'calc.js'), 'exports.add = (a, b) => a + b;\n');
-          await call('post_message', { text: '@verifier fixed add, please re-check' });
-          return 'fixed';
-        }
-        writeFileSync(join(cwd, 'calc.js'), 'exports.add = (a, b) => a * b;\n');
-        await call('post_message', { text: '@verifier ready for review' });
-        return 'first attempt';
-      },
-      verifier: async ({ cwd, call, prompt }) => {
-        if (!/@backend: .*(ready|fixed)/.test(prompt)) {
-          await call('post_message', { text: 'standing by for @backend' });
-          return 'idle';
-        }
-        const failure = runCheck(cwd);
-        if (failure) await call('post_message', { text: `@backend add is wrong: ${failure}` });
-        else await call('post_message', { text: '[done] @coordinator verified add(2, 3) === 5 in the backend worktree' });
-        return 'reviewed';
-      },
-      'blind-reviewer': async ({ cwd, call, prompt, spec }) => {
-        blindPrompts.push({ prompt, cli: spec.cliId, policy: spec.policy, tools: null });
-        const failure = runCheck(cwd);
-        await call('post_message', {
-          text: failure ? `check fails: ${failure}` : 'Combined diff is correct; one naming nit.',
-          verdict: failure ? 'reject' : 'reject',
-          findings: failure
-            ? [{ severity: 'P0', location: 'calc.js:1', title: 'add broken', evidence: failure }]
-            : [{ severity: 'P2', location: 'calc.js:1', title: 'name the parameters', evidence: 'a, b are terse' }],
-        });
-        return 'reviewed';
-      },
-    },
-  });
-
-  const swarm = await service.createSwarm({ title: 'fix add', objective: 'Make add(a, b) return a + b.', repoPath: repo });
-  const creds = service.coordinatorCredentials(swarm.id);
-  const coord = startMcp({ AHA_SWARM_URL: creds.url, AHA_SWARM_TOKEN: creds.token });
-  t.after(() => coord.close());
-  await coord.tools();
-
-  await coord.call('swarm', { action: 'add', name: 'backend', cli: 'codex', brief: 'Fix add in calc.js, then ask @verifier.' });
-  await coord.call('swarm', { action: 'add', name: 'verifier', cli: 'claude', readOnly: true, inheritFrom: 'backend', brief: 'When @backend says ready, run node check.js and report to them.' });
-
-  // The coordinator only waits; the two members iterate between themselves.
-  let since = 0;
-  const done = await waitFor(async () => {
-    const { posts: news } = await coord.call('board_wait', { since, timeoutMs: 5_000 });
-    if (news.length) since = news.at(-1).seq;
-    return news.find((p) => p.from === 'verifier' && p.isDone);
-  }, { timeoutMs: 60_000, label: 'verifier [done]' });
-  assert.match(done.text, /verified/);
-  const board = posts(service, swarm.id);
-  assert.ok(board.some((p) => p.from === 'verifier' && p.text.startsWith('@backend add is wrong')), 'verifier rejected the first attempt directly');
-  assert.ok(board.some((p) => p.from === 'backend' && p.text.startsWith('@verifier fixed')), 'backend fixed it on the verifier\'s report');
-  assert.equal(board.filter((p) => p.from === 'coordinator').length, 2, 'the coordinator only sent the two briefs');
-
-  await waitFor(() => !service.isMemberBusy(service.store.findMember(swarm.id, 'backend')), { label: 'backend idle' });
-  const landed = await coord.call('swarm', { action: 'land', name: 'backend', message: 'fix add' });
-  assert.equal(landed.landed, true);
-  assert.equal(landed.memberSync, 'synced');
-  const session = service.requireSession(swarm.id);
-  assert.equal(git(repo, 'show', `${session.integrationBranch}:calc.js`), 'exports.add = (a, b) => a + b;');
-  assert.equal(git(repo, 'show', 'main:calc.js'), 'exports.add = (a, b) => a - b;');
-
-  const requested = await coord.call('publish_to_main', { summary: 'Changed: add. Verified: check.js. Risks: none. Follow-ups: none.' });
-  assert.ok(['verifying', 'blind_reviewing', 'awaiting_confirmation'].includes(requested.landingGate.status));
-  await waitFor(() => session.landingGate.status === 'awaiting_confirmation', { timeoutMs: 60_000, label: 'gate ready' });
-
-  const gate = session.landingGate;
-  assert.equal(gate.blindReviewStatus, 'passed', 'a P2-only reject is downgraded to pass (I5)');
-  assert.equal(gate.blindReviewCliId, 'grok', 'the blind reviewer is a third CLI nobody on the team used');
-  assert.equal(gate.blindReviewSingleCli, false);
-  assert.equal(gate.blindReviewFindings[0].severity, 'P2');
-  assert.ok(gate.verificationId);
-  assert.equal(service.store.getVerification(gate.verificationId).status, 'passed');
-  assert.equal(blindPrompts.length, 1);
-  const brief = blindPrompts[0].prompt;
-  assert.match(brief, /Host Verification Report/);
-  assert.match(brief, /PASS check/);
-  assert.match(brief, /Make add\(a, b\) return a \+ b\./);
-  assert.doesNotMatch(brief, /ready for review|verifier|Fix add in calc\.js/, 'the blind reviewer never sees team chatter or member briefs');
-  assert.equal(blindPrompts[0].policy, 'workspace-write', 'grok has no read-only tier; it reviews a disposable snapshot instead');
-  const reviewer = service.store.listMembers(swarm.id).find((m) => m.roleKind === 'blind-reviewer');
-  await waitFor(() => service.store.getMember(reviewer.id).state === 'killed', { label: 'reviewer retired' });
-  await waitFor(() => !existsSync(reviewer.cwd), { label: 'review worktree removed' });
-  const blindDriver = drivers.find((d) => d.spec.roleKind === 'blind-reviewer');
-  assert.deepEqual(blindDriver.tools.sort(), ['post_message', 'read_board']);
-  const teamView = service.readBoard({ swarmId: swarm.id, role: 'member', name: 'backend', memberId: service.store.findMember(swarm.id, 'backend').id }, {});
-  assert.ok(teamView.every((p) => !p.blindScopeMemberId), 'members never see the blind review');
-
-  await assert.rejects(service.landing.confirmPublish(swarm.id, '0'.repeat(40)), /过期/);
-  await service.landing.confirmPublish(swarm.id, gate.headCommit);
-  assert.equal(gate.status, 'published');
-  assert.equal(session.phase, 'completed');
-  assert.equal(git(repo, 'show', 'main:calc.js'), 'exports.add = (a, b) => a + b;');
-  assert.equal(readFileSync(join(repo, 'calc.js'), 'utf8'), 'exports.add = (a, b) => a + b;\n');
-  assert.equal(git(repo, 'status', '--porcelain'), '');
-  assert.throws(() => git(repo, 'rev-parse', '--verify', '--quiet', 'refs/remotes/origin/main'));
-});
-
-test('a failing integration verification blocks publish, and a member that exits mid-turn is never re-sent', async (t) => {
-  const { repo } = makeRepo(t, { 'calc.js': 'exports.add = (a, b) => a - b;\n', 'check.js': "if (require('./calc').add(2, 3) !== 5) process.exit(1);\n" });
-  let crash = true;
-  const { service, drivers } = await makeSwarm(t, {
-    repo,
-    verification: { policy: 'required', commands: [{ name: 'check', command: `"${process.execPath}" check.js`, timeoutMs: 30_000, required: true }], copyIgnored: [] },
-    behaviors: {
-      builder: async ({ cwd, call }) => {
-        writeFileSync(join(cwd, 'calc.js'), 'exports.add = (a, b) => a * b;\n');
-        await call('post_message', { text: '[done] @coordinator changed add' });
-      },
-      flaky: async () => {
-        if (crash) {
-          crash = false;
-          const me = drivers.find((d) => d.spec.memberName === 'flaky');
-          me.alive = false;
-          me.spec.events.onExit('provider crashed', 1);
-          return new Promise(() => {});
-        }
-        return '';
-      },
-    },
-  });
-  const swarm = await service.createSwarm({ title: 'gate', objective: 'gate', repoPath: repo });
-  const coordinator = { swarmId: swarm.id, role: 'coordinator', name: 'coordinator', memberId: null };
-  await service.addMember(coordinator, { name: 'builder', cli: 'codex', brief: 'change add' });
-  await service.addMember(coordinator, { name: 'flaky', cli: 'claude', readOnly: true, brief: 'look' });
-  await waitFor(() => posts(service, swarm.id).some((p) => p.from === 'host' && p.text.includes('[exited] @flaky')), { label: 'exit notice' });
-  const flaky = service.store.findMember(swarm.id, 'flaky');
-  assert.equal(flaky.state, 'stopped');
-  assert.equal(flaky.lastOutcomeUnknown, true);
-  assert.equal(drivers.filter((d) => d.spec.memberName === 'flaky').length, 1, 'no automatic re-send after an unknown outcome');
-
-  await waitFor(() => service.store.findMember(swarm.id, 'builder').turnCount > 0 && !service.isMemberBusy(service.store.findMember(swarm.id, 'builder')), { label: 'builder idle' });
-  await service.landing.land(swarm.id, 'builder');
-  await service.landing.publishToMain(coordinator, { summary: 'try' });
-  const session = service.requireSession(swarm.id);
-  await waitFor(() => posts(service, swarm.id).some((p) => p.text.includes('不能发布到 main')), { timeoutMs: 60_000, label: 'gate block' });
-  assert.equal(session.landingGate.status, 'idle');
-  assert.equal(session.landingGate.blindReviewStatus, 'none', 'no blind review is spent on a snapshot that fails verification');
-  await assert.rejects(service.landing.confirmPublish(swarm.id, session.landingGate.headCommit), /过期/);
-  assert.equal(git(repo, 'show', 'main:calc.js'), 'exports.add = (a, b) => a - b;');
-
-  // A later @flaky resumes the same provider conversation in a new process.
-  service.postMessage(coordinator, { text: '@flaky continue' });
-  await waitFor(() => drivers.filter((d) => d.spec.memberName === 'flaky').length === 2, { label: 'flaky relaunch' });
-  const relaunched = drivers.filter((d) => d.spec.memberName === 'flaky')[1];
-  await waitFor(() => relaunched.openInput, { label: 'flaky open' });
-  assert.equal(relaunched.openInput.resumeSessionId, flaky.providerSessionId);
-  await waitFor(() => !service.store.findMember(swarm.id, 'flaky').lastOutcomeUnknown, { label: 'unknown outcome cleared' });
-});
-
 test('the unattended permission policy confines writes, whitelists read-only inspection and denies the rest', async (t) => {
   const { repo } = makeRepo(t, { 'calc.js': 'exports.add = (a, b) => a + b;\n' });
   const probes = [];
@@ -522,7 +294,6 @@ test('the unattended permission policy confines writes, whitelists read-only ins
   };
   const { service } = await makeSwarm(t, {
     repo,
-    verification: { policy: 'required', commands: [{ name: 'check', command: `"${process.execPath}" check.js`, timeoutMs: 30_000, required: true }], copyIgnored: [] },
     behaviors: {
       writer: async ({ spec }) => {
         const inside = join(spec.cwd, 'calc.js');
@@ -530,7 +301,7 @@ test('the unattended permission policy confines writes, whitelists read-only ins
         await probe(spec, { method: 'session/request_permission/edit', paths: [join(dirname(spec.cwd), 'outside.js')] }); // outside → decline
         await probe(spec, { method: 'session/request_permission/edit' }); // no paths → decline
         await probe(spec, { method: 'session/request_permission/execute', command: 'git status' }); // read-only command → accept
-        await probe(spec, { method: 'session/request_permission/execute', command: `"${process.execPath}" check.js` }); // exact verification command → accept
+        await probe(spec, { method: 'session/request_permission/execute', command: `"${process.execPath}" check.js` }); // D7: no verification whitelist, a test run is declined at workspace-write
         await probe(spec, { method: 'session/request_permission/execute', command: 'git status && echo hi' }); // chaining → decline
         await probe(spec, { method: 'session/request_permission/execute', command: 'node -e "1"' }); // not whitelisted → decline
         await probe(spec, { method: 'session/request_permission/move', paths: [inside] }); // move is not a plain edit → decline
@@ -554,187 +325,9 @@ test('the unattended permission policy confines writes, whitelists read-only ins
   await waitFor(() => probes.length >= 13, { label: 'all probes answered' });
 
   const byMember = (name) => probes.filter((p) => p.member === name).map((p) => p.decision);
-  assert.deepEqual(byMember('writer'), ['accept', 'decline', 'decline', 'accept', 'accept', 'decline', 'decline', 'decline', 'decline', 'accept', 'decline']);
+  assert.deepEqual(byMember('writer'), ['accept', 'decline', 'decline', 'accept', 'decline', 'decline', 'decline', 'decline', 'decline', 'accept', 'decline']);
   assert.deepEqual(byMember('reader'), ['decline', 'accept']);
   const denial = probes.find((p) => p.member === 'writer' && p.command === 'node -e "1"');
   assert.match(denial.reason ?? '', /@coordinator/, 'denials carry unattended guidance pointing at the board');
 });
 
-test('a verdictless reviewer is nudged with feedback and can still pass; persistent silence fails closed', async (t) => {
-  const { repo } = makeRepo(t, { 'calc.js': 'exports.add = (a, b) => a - b;\n', 'check.js': "if (require('./calc').add(2, 3) !== 5) process.exit(1);\nconsole.log('ok');\n" });
-  const reviewerPrompts = [];
-  const { service } = await makeSwarm(t, {
-    repo,
-    verification: { policy: 'required', commands: [{ name: 'check', command: `"${process.execPath}" check.js`, timeoutMs: 30_000, required: true }], copyIgnored: [] },
-    behaviors: {
-      builder: async ({ cwd, call }) => {
-        writeFileSync(join(cwd, 'calc.js'), 'exports.add = (a, b) => a + b;\n');
-        await call('post_message', { text: '[done] @coordinator fixed add' });
-      },
-      'blind-reviewer': async ({ call, prompt, turn }) => {
-        reviewerPrompts.push(prompt);
-        if (turn === 1) return 'I will look at the diff first.'; // silent: no verdict, like a permission-killed turn
-        await call('post_message', {
-          text: 'Read the diff; correct. Could not run the check, host verification already passed.',
-          verdict: 'pass', findings: [],
-        });
-        return 'reviewed';
-      },
-    },
-  });
-  const swarm = await service.createSwarm({ title: 'nudge', objective: 'nudge', repoPath: repo });
-  const coordinator = { swarmId: swarm.id, role: 'coordinator', name: 'coordinator', memberId: null };
-  await service.addMember(coordinator, { name: 'builder', cli: 'codex', brief: 'fix add' });
-  await waitFor(() => posts(service, swarm.id).some((p) => p.from === 'builder' && p.isDone), { label: 'builder done' });
-  await waitFor(() => !service.isMemberBusy(service.store.findMember(swarm.id, 'builder')), { label: 'builder idle' });
-  await service.landing.land(swarm.id, 'builder');
-  await service.landing.publishToMain(coordinator, { summary: 'try' });
-  const session = service.requireSession(swarm.id);
-  await waitFor(() => session.landingGate.status === 'awaiting_confirmation', { timeoutMs: 60_000, label: 'gate green after nudge' });
-  assert.equal(session.landingGate.blindReviewStatus, 'passed');
-  assert.equal(session.landingGate.blindReviewNudges, 1, 'the first verdictless turn cost exactly one nudge');
-  assert.equal(reviewerPrompts.length, 2);
-  assert.match(reviewerPrompts[1], /ended before you called `post_message`/, 'the nudge explains what happened');
-  assert.match(reviewerPrompts[1], /auto-denied/, 'the nudge teaches the permission rules');
-});
-
-const CHECK_JS = "if (require('./calc').add(2, 3) !== 5) process.exit(1);\nconsole.log('ok');\n";
-const checkConfig = () => ({ policy: 'required', commands: [{ name: 'check', command: `"${process.execPath}" check.js`, timeoutMs: 30_000, required: true }], copyIgnored: [] });
-const builderIdle = (service, swarmId, turns) => waitFor(() => {
-  const m = service.store.findMember(swarmId, 'builder');
-  return m.turnCount >= turns && !service.isMemberBusy(m);
-}, { label: `builder idle after turn ${turns}` });
-
-test('S1.5: blind review judges raw severities, and a new head drops the old publish request and nudges', async (t) => {
-  const { repo } = makeRepo(t, { 'calc.js': 'exports.add = (a, b) => a - b;\n', 'check.js': CHECK_JS });
-  let reviews = 0;
-  const { service } = await makeSwarm(t, {
-    repo,
-    verification: checkConfig(),
-    behaviors: {
-      builder: async ({ cwd, call, turn }) => {
-        writeFileSync(join(cwd, 'calc.js'), `exports.add = (a, b) => a + b;\n${'// pass\n'.repeat(turn - 1)}`);
-        await call('post_message', { text: `[done] @coordinator round ${turn}` });
-      },
-      'blind-reviewer': async ({ call }) => {
-        reviews += 1;
-        const findings = reviews === 1
-          ? [{ severity: 'CRITICAL', location: 'calc.js:1', title: 'unknown level', evidence: 'coerced before' }]
-          : reviews === 2
-            ? [{ severity: 'P0', location: 'calc.js:1', title: '', evidence: '' }, { severity: 'P2', location: 'calc.js:1', title: 'nit', evidence: 'style' }]
-            : [{ severity: 'P2', location: 'calc.js:1', title: 'nit', evidence: 'style' }];
-        await call('post_message', { text: `review ${reviews}`, verdict: 'reject', findings });
-        return '';
-      },
-    },
-  });
-  const swarm = await service.createSwarm({ title: 'raw', objective: 'raw', repoPath: repo });
-  const coordinator = { swarmId: swarm.id, role: 'coordinator', name: 'coordinator', memberId: null };
-  const session = service.requireSession(swarm.id);
-  await service.addMember(coordinator, { name: 'builder', cli: 'codex', brief: 'fix add' });
-
-  for (let round = 1; round <= 3; round += 1) {
-    if (round > 1) service.postMessage(coordinator, { text: `@builder round ${round}` });
-    await builderIdle(service, swarm.id, round);
-    if (round > 1) session.landingGate.blindReviewNudges = 2; // as if the last reviewer used every nudge
-    await service.landing.land(swarm.id, 'builder', `round ${round}`);
-    assert.equal(session.landingGate.blindReviewNudges, 0, 'a new head gives the next reviewer fresh nudges');
-    if (round > 1) {
-      assert.equal(session.landingGate.publishSummary, null, 'the request made for the old head is dropped');
-      assert.ok(posts(service, swarm.id).some((p) => p.text.includes('[landed]') && p.text.includes('已作废')));
-    }
-    await service.landing.publishToMain(coordinator, { summary: `round ${round}` });
-    await waitFor(() => reviews === round && ['rejected', 'passed'].includes(session.landingGate.blindReviewStatus), { timeoutMs: 60_000, label: `review ${round}` });
-    if (round < 3) {
-      assert.equal(session.landingGate.blindReviewStatus, 'rejected', `review ${round}: a reject with a non-P2 raw severity is never downgraded`);
-      assert.equal(session.landingGate.status, 'idle');
-    }
-  }
-  await waitFor(() => session.landingGate.status === 'awaiting_confirmation', { timeoutMs: 60_000, label: 'P2-only reject downgraded' });
-  assert.equal(session.landingGate.blindReviewStatus, 'passed');
-  assert.equal(git(repo, 'show', 'main:calc.js'), 'exports.add = (a, b) => a - b;');
-});
-
-test('S1.5: a skip reason never carries over to a new head, and auto-publish needs a passed verification', async (t) => {
-  const { repo } = makeRepo(t, { 'calc.js': 'exports.add = (a, b) => a - b;\n', 'check.js': CHECK_JS });
-  const behaviors = {
-    builder: async ({ cwd, call, turn }) => {
-      writeFileSync(join(cwd, 'calc.js'), turn === 1 ? 'exports.add = (a, b) => a * b;\n' : 'exports.add = (a, b) => a + b;\n');
-      await call('post_message', { text: `[done] @coordinator attempt ${turn}` });
-    },
-  };
-  const { service } = await makeSwarm(t, { repo, verification: checkConfig(), autoPublish: true, behaviors });
-  const swarm = await service.createSwarm({ title: 'skip', objective: 'skip', repoPath: repo });
-  const coordinator = { swarmId: swarm.id, role: 'coordinator', name: 'coordinator', memberId: null };
-  const session = service.requireSession(swarm.id);
-  await service.addMember(coordinator, { name: 'builder', cli: 'codex', brief: 'fix add' });
-  await builderIdle(service, swarm.id, 1);
-  await service.landing.land(swarm.id, 'builder');
-  await service.landing.publishToMain(coordinator, { summary: 'small', skipBlindReviewReason: 'tiny change' });
-  await waitFor(() => posts(service, swarm.id).some((p) => p.text.includes('不能发布到 main')), { timeoutMs: 60_000, label: 'verification block' });
-
-  service.postMessage(coordinator, { text: '@builder fix it properly' });
-  await builderIdle(service, swarm.id, 2);
-  await service.landing.land(swarm.id, 'builder', 'a much bigger change');
-  assert.equal(session.landingGate.skipBlindReviewReason, null);
-  assert.equal(session.landingGate.publishSummary, null);
-  const before = posts(service, swarm.id).length;
-  await service.landing.verify(coordinator, { scope: 'integration' });
-  await waitFor(() => posts(service, swarm.id).slice(before).some((p) => p.text.includes('宿主验证通过')), { timeoutMs: 60_000, label: 'verification passed' });
-  await new Promise((resolve) => setTimeout(resolve, 200));
-  assert.equal(session.landingGate.status, 'idle', 'a passing verification alone never revives the old skip-review request');
-  assert.equal(git(repo, 'show', 'main:calc.js'), 'exports.add = (a, b) => a - b;');
-
-  // Auto-publish on a repository without host verification falls back to the person's confirmation.
-  const bare = makeRepo(t, { 'calc.js': 'exports.add = (a, b) => a - b;\n' }).repo;
-  const second = await makeSwarm(t, { repo: bare, autoPublish: true, behaviors });
-  const swarm2 = await second.service.createSwarm({ title: 'auto', objective: 'auto', repoPath: bare });
-  const coordinator2 = { swarmId: swarm2.id, role: 'coordinator', name: 'coordinator', memberId: null };
-  await second.service.addMember(coordinator2, { name: 'builder', cli: 'codex', brief: 'fix add' });
-  await builderIdle(second.service, swarm2.id, 1);
-  await second.service.landing.land(swarm2.id, 'builder');
-  await second.service.landing.publishToMain(coordinator2, { summary: 'auto', skipBlindReviewReason: 'tiny' });
-  const gate2 = second.service.requireSession(swarm2.id).landingGate;
-  await waitFor(() => gate2.status === 'awaiting_confirmation', { timeoutMs: 30_000, label: 'manual confirmation' });
-  assert.ok(posts(second.service, swarm2.id).some((p) => p.text.includes('自动发布需要')));
-  assert.equal(git(bare, 'show', 'main:calc.js'), 'exports.add = (a, b) => a - b;');
-});
-
-test('S1.5: no turn starts while land rewrites a worktree, and a late member starts from its own brief', async (t) => {
-  const { repo } = makeRepo(t, { 'calc.js': 'exports.add = (a, b) => a - b;\n' });
-  const order = [];
-  let latePrompt = null;
-  const { service } = await makeSwarm(t, {
-    repo,
-    behaviors: {
-      builder: async ({ cwd, call, turn }) => {
-        if (turn === 1) {
-          writeFileSync(join(cwd, 'calc.js'), 'exports.add = (a, b) => a + b;\n');
-          await call('post_message', { text: '[done] @coordinator early history' });
-        } else {
-          order.push('turn 2');
-        }
-        return '';
-      },
-      late: async ({ prompt }) => { latePrompt = prompt; return ''; },
-    },
-  });
-  const swarm = await service.createSwarm({ title: 'hold', objective: 'hold', repoPath: repo });
-  const coordinator = { swarmId: swarm.id, role: 'coordinator', name: 'coordinator', memberId: null };
-  await service.addMember(coordinator, { name: 'builder', cli: 'codex', brief: 'fix add' });
-  await builderIdle(service, swarm.id, 1);
-
-  const landing = service.landing.land(swarm.id, 'builder');
-  service.postMessage(coordinator, { text: '@builder keep going' });
-  const landed = await landing;
-  order.push('land done');
-  assert.equal(landed.landed, true);
-  await waitFor(() => order.includes('turn 2'), { label: 'queued wake delivered after land' });
-  assert.deepEqual(order, ['land done', 'turn 2'], 'the wake waited for the host Git step');
-
-  await service.addMember(coordinator, { name: 'late', cli: 'claude', readOnly: true, channels: ['ui'], brief: 'review the ui' });
-  await waitFor(() => latePrompt, { label: 'late prompt' });
-  assert.match(latePrompt, /review the ui/);
-  assert.doesNotMatch(latePrompt, /early history/, 'history before the brief is not replayed');
-  assert.equal(posts(service, swarm.id).find((p) => p.text.includes('review the ui')).channel, 'ui');
-});

@@ -67,7 +67,6 @@ export function isWorkstreamId(id: unknown): id is string {
 export function defaultWorkstreamAutonomy(): WorkstreamAutonomyConfig {
   return {
     isolateWritableTasks: true,
-    defaultBlindReview: true,
     memberCeiling: { policy: 'workspace-write', network: false },
     autoTeamForComplexTasks: true,
     autoCleanupAfterPublish: true,
@@ -213,7 +212,6 @@ export type WorkstreamAgentPatch = Partial<Pick<WorkstreamAgent,
   | 'branch'
   | 'ownsBranch'
   | 'baseCommit'
-  | 'pendingConflicts'
   | 'taskId'
   | 'swarmSessionId'
   | 'swarmMemberId'
@@ -884,7 +882,6 @@ export class WorkstreamStore {
       branch: input.branch ?? null,
       ownsBranch: input.ownsBranch ?? false,
       baseCommit: input.baseCommit ?? null,
-      pendingConflicts: [],
       taskId: input.taskId ?? null,
       swarmSessionId: input.swarmSessionId ?? null,
       swarmMemberId: input.swarmMemberId ?? null,

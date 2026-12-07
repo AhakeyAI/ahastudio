@@ -1,6 +1,4 @@
 import type { AgentSessionPolicy } from '../orchestration/agent-session-driver.js';
-import type { PendingBaseSyncConflict } from '../orchestration/worker-base-sync.js';
-import type { SwarmLandingGate } from '../swarm/swarm-types.js';
 
 /**
  * Workstreams platform domain model (docs/workstreams-plan-a-architecture.md §4.1). Every persisted
@@ -24,8 +22,6 @@ export interface WorkstreamRepoBinding {
 export interface WorkstreamAutonomyConfig {
   /** Writable code tasks always get their own worktree (I1). */
   isolateWritableTasks: boolean;
-  /** Cross-CLI exit blind review before landing on the local target branch (I5). */
-  defaultBlindReview: boolean;
   /** Permission ceiling inherited by sub-agents; fed to swarm-autonomy.ts. */
   memberCeiling: {
     policy: AgentSessionPolicy;
@@ -33,7 +29,7 @@ export interface WorkstreamAutonomyConfig {
   };
   /** Mirrors S2.5 `settings.swarmAutoTeam` (default true). */
   autoTeamForComplexTasks: boolean;
-  /** Mirrors S2.5 `settings.swarmAutoCleanup` (default true). */
+  /** Mirrors S2.5 `settings.swarmAutoCleanup` (default true): clean up ended members' worktrees. */
   autoCleanupAfterPublish: boolean;
   /** Read-only external connectors enabled for this Workstream, e.g. ['github']. */
   enabledReadConnectors: string[];
@@ -77,7 +73,6 @@ export type WorkstreamAgentRole =
   | 'orchestrator'
   | 'task-agent'
   | 'swarm-member'
-  | 'blind-reviewer'
   | 'listener';
 
 /** External run state: running / pending (queued for delivery) / idle (zero-cost standby). */
@@ -131,10 +126,9 @@ export interface WorkstreamAgent {
   branch: string | null;
   ownsBranch: boolean;
   baseCommit: string | null;
-  pendingConflicts: PendingBaseSyncConflict[];
   /** e.g. "TASK-3". */
   taskId: string | null;
-  /** Non-null when role is 'swarm-member' | 'blind-reviewer'. */
+  /** Non-null when role is 'swarm-member'. */
   swarmSessionId: string | null;
   swarmMemberId: string | null;
   providerSessionId: string | null;
@@ -185,7 +179,6 @@ export interface WorkstreamTask {
   assigneeAgentId: string | null;
   swarmSessionId?: string | null;
   deliveryTarget: WorkstreamTaskDeliveryTarget;
-  landingGate?: SwarmLandingGate | null;
   links: WorkstreamTaskLink[];
   createdBySessionId: string | null;
   createdAt: string;
@@ -303,9 +296,6 @@ export type WorkstreamBoardEventKind =
   | 'swarm-post'
   | 'ask-user'
   | 'doc-published'
-  | 'verification'
-  | 'blind-review'
-  | 'landing'
   | 'automation-run';
 
 export interface WorkstreamBoardEvent {
@@ -324,8 +314,6 @@ export interface WorkstreamBoardEvent {
   to?: string[];
   summary: string;
   refs: Array<{ type: 'task' | 'doc' | 'seq' | 'pr'; value: string }>;
-  /** Enforces I5 visibility isolation. */
-  blindScopeAgentId?: string;
   createdAt: string;
 }
 

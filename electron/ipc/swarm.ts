@@ -10,7 +10,7 @@ const swarmId = z.string().regex(/^sw_[A-Za-z0-9_-]{1,64}$/);
 const sessionId = z.string().min(1).max(128);
 const memberName = z.string().regex(/^[a-z][a-z0-9-]{0,31}$/);
 const CHANGE_THROTTLE_MS = 120;
-const SWARM_WRITE_CHANNELS: ReadonlySet<string> = new Set(['start', 'unbind', 'approve-plan', 'post', 'member-action', 'verify', 'confirm-publish']);
+const SWARM_WRITE_CHANNELS: ReadonlySet<string> = new Set(['start', 'unbind', 'approve-plan', 'post', 'member-action']);
 
 export interface SwarmIpcHost {
   service: SwarmService;
@@ -71,20 +71,11 @@ export function registerSwarmIpc(ctx: IpcContext, host: SwarmIpcHost): { dispose
     text: input.text, ...(input.channel ? { channel: input.channel } : {}), ...(input.replyTo ? { replyTo: input.replyTo } : {}),
   }));
   secure('member-action', z.object({
-    swarmId, name: memberName, action: z.enum(['sync', 'land', 'kill']), force: z.boolean().optional(),
+    swarmId, name: memberName, action: z.enum(['kill']), force: z.boolean().optional(),
   }).strict(), async (input) => {
-    if (input.action === 'sync') return { result: await service.landing.sync(input.swarmId, input.name) };
-    if (input.action === 'land') return { result: await service.landing.land(input.swarmId, input.name, '由人从 Swarm 面板落盘') };
     await service.killMember(input.swarmId, input.name, { force: input.force === true });
     return { result: { killed: input.name } };
   });
-  secure('verify', z.object({ swarmId, scope: z.enum(['member', 'integration']), name: memberName.optional() }).strict(), async (input) => {
-    const record = await service.landing.verify(person(input.swarmId), { scope: input.scope, ...(input.name ? { name: input.name } : {}) });
-    return { verificationId: record.id };
-  });
-  secure('confirm-publish', z.object({ swarmId, headCommit: z.string().regex(/^[0-9a-f]{7,64}$/) }).strict(), async (input) => ({
-    landingGate: await service.landing.confirmPublish(input.swarmId, input.headCommit),
-  }));
   secure('member-timeline', z.object({ swarmId, memberId: z.string().min(1).max(64) }).strict(), (input) => {
     const member = service.store.getMember(input.memberId);
     if (!member || member.swarmId !== input.swarmId) throw new Error('成员不存在');
