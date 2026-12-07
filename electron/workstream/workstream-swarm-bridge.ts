@@ -461,6 +461,24 @@ export class WorkstreamSwarmBridge {
   }
 
   /**
+   * Enforces parent task `deliveryTarget === 'local-main'` on every nested Swarm publish entry point
+   * (chat `publish_to_main`, `workstream:confirm-landing`, and `swarm:confirm-publish`, P1-05).
+   * Plain S2 Swarms not owned by any Workstream are unaffected.
+   */
+  assertSwarmAllowsLocalMainPublish(swarmId: string): void {
+    const workstreamId = this.workstreamForSwarm(swarmId);
+    if (!workstreamId) return;
+    const task = this.taskForSwarm(workstreamId, swarmId);
+    if (task && task.deliveryTarget !== 'local-main') {
+      throw new WorkstreamError(
+        'operation_rejected',
+        `${task.id} 的交付目标为 ${task.deliveryTarget}（非 local-main），禁止合入本地主线分支。`,
+        { reason: 'delivery_target_not_local_main', taskId: task.id, deliveryTarget: task.deliveryTarget },
+      );
+    }
+  }
+
+  /**
    * Proxies one Swarm primitive to `dispatchSwarmTool`. Chat confirmations (`approve_plan`, `grant`,
    * `publish_to_main(confirmHead)`) first pass the platform person-turn guard; the Swarm then checks again.
    */
@@ -470,7 +488,10 @@ export class WorkstreamSwarmBridge {
     assertWorkstreamCallWritable(readOnly, tool, args);
     const service = this.requireService();
     const swarmCaller = this.swarmCallerFor(caller, args);
-    const { swarmId: _ignored, ...swarmArgs } = args;
+    if (tool === 'publish_to_main') {
+      this.assertSwarmAllowsLocalMainPublish(swarmCaller.swarmId);
+    }
+    const { swarmId: _ignored, taskId: _ignoredTaskId, ...swarmArgs } = args;
     if (caller.role === 'orchestrator') {
       const session = service.requireSession(swarmCaller.swarmId);
       const action = str(args.action);

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { durableWriteTempPath, writeFileDurableSync } from '../persistence/durable-file-write.js';
 import { isVerificationWorktreePath } from '../orchestration/cleanup-git-executor.js';
 import type { OrchestrationVerificationRecord } from '../orchestration/orchestration-types.js';
@@ -16,21 +16,106 @@ import { captureWorkerSnapshotOid, removeDetachedReviewWorktree } from '../orche
 import { WorkstreamError, type Workstream, type WorkstreamAgent } from './workstream-types.js';
 
 const MAX_RECORDS_PER_AGENT = 10;
+const VERIFICATION_STORE_VERSION = 1;
 /** Explicit total timeout when draining verifications on app quit (never hang on queued jobs). */
 export const DEFAULT_VERIFY_DRAIN_TIMEOUT_MS = 10_000;
 
+interface PersistedVerificationEntry extends OrchestrationVerificationRecord {
+  /** Standalone task id bound when this verification was queued (I6). */
+  taskId?: string | null;
+  /** Additional task ids explicitly verified on this exact `(workstream, agent, repo, snapshotOid, configHash)`. */
+  taskIds?: string[];
+}
+
+function sameRepoPath(a: string, b: string): boolean {
+  const ra = resolve(a);
+  const rb = resolve(b);
+  return process.platform === 'win32' ? ra.toLowerCase() === rb.toLowerCase() : ra === rb;
+}
+
 function cloneRecord(record: OrchestrationVerificationRecord): OrchestrationVerificationRecord {
-  return { ...record, results: record.results.map((r) => ({ ...r })) };
+  const { taskId: _ignored, taskIds: _ignoredIds, ...clean } = record as PersistedVerificationEntry;
+  return { ...clean, results: record.results.map((r) => ({ ...r })) };
+}
+
+function cloneEntry(record: PersistedVerificationEntry): PersistedVerificationEntry {
+  return {
+    ...record,
+    ...(Array.isArray(record.taskIds) ? { taskIds: [...record.taskIds] } : {}),
+    results: record.results.map((r) => ({ ...r })),
+  };
 }
 
 /**
- * In-memory records for standalone task-agent verifications. They are evidence for the agent and
- * the board; the snapshot each one is bound to stays in Git, so nothing needs to survive a restart.
+ * Durable store for standalone task-agent verifications (I6). Records persist
+ * `{ id, runId(workstreamId), taskId, dispatchId(agentId), repoRootPath, snapshotOid, configHash, status, results }`
+ * across restarts so a bare `verificationId` is never accepted without re-checking the persisted record
+ * against the active verification configHash.
  */
-class MemoryVerificationStore implements VerificationStore {
-  private readonly records = new Map<string, OrchestrationVerificationRecord>();
+class PersistentVerificationStore implements VerificationStore {
+  private readonly records = new Map<string, PersistedVerificationEntry>();
 
-  constructor(private readonly now: () => number, private readonly readOnly: () => boolean) {}
+  constructor(
+    private readonly now: () => number,
+    private readonly readOnly: () => boolean,
+    private readonly recordsFile?: () => string,
+    private readonly onWorktreeAssigned?: (repoRootPath: string, worktreeName: string) => void,
+  ) {
+    this.loadFromDisk();
+  }
+
+  private loadFromDisk(): void {
+    const file = this.recordsFile?.();
+    if (!file || !existsSync(file)) return;
+    try {
+      const parsed = JSON.parse(readFileSync(file, 'utf8')) as { version?: number; records?: unknown };
+      if (!Array.isArray(parsed.records)) return;
+      const nowIso = new Date(this.now()).toISOString();
+      let dirty = false;
+      for (const raw of parsed.records) {
+        if (!raw || typeof raw !== 'object') continue;
+        const entry = raw as Partial<PersistedVerificationEntry>;
+        if (
+          typeof entry.id !== 'string' ||
+          typeof entry.runId !== 'string' ||
+          typeof entry.repoRootPath !== 'string' ||
+          typeof entry.snapshotOid !== 'string' ||
+          typeof entry.configHash !== 'string' ||
+          typeof entry.status !== 'string'
+        ) {
+          continue;
+        }
+        const normalized: PersistedVerificationEntry = {
+          ...(entry as PersistedVerificationEntry),
+          results: Array.isArray(entry.results) ? entry.results.map((r) => ({ ...r })) : [],
+          taskId: typeof entry.taskId === 'string' ? entry.taskId : null,
+          ...(Array.isArray(entry.taskIds)
+            ? { taskIds: entry.taskIds.filter((t): t is string => typeof t === 'string') }
+            : {}),
+        };
+        if (normalized.status === 'queued' || normalized.status === 'running') {
+          normalized.status = 'interrupted';
+          normalized.error = '应用重启导致验证中断，请重跑。';
+          normalized.endedAt = nowIso;
+          dirty = true;
+        }
+        this.records.set(normalized.id, normalized);
+      }
+      if (dirty) this.saveToDisk();
+    } catch (error) {
+      console.warn('[workstream] failed to load persisted verifications:', error);
+    }
+  }
+
+  private saveToDisk(): void {
+    const file = this.recordsFile?.();
+    if (!file || this.readOnly()) return;
+    const payload = {
+      version: VERIFICATION_STORE_VERSION,
+      records: [...this.records.values()].map(cloneEntry),
+    };
+    writeFileDurableSync(durableWriteTempPath(file), file, JSON.stringify(payload, null, 2));
+  }
 
   isReadOnly(): boolean {
     return this.readOnly();
@@ -43,34 +128,65 @@ class MemoryVerificationStore implements VerificationStore {
       .map(cloneRecord);
   }
 
+  listEntries(filter: { runId?: string; dispatchId?: string; scope?: OrchestrationVerificationRecord['scope'] } = {}): PersistedVerificationEntry[] {
+    return [...this.records.values()]
+      .filter((v) => (!filter.runId || v.runId === filter.runId) && (!filter.dispatchId || v.dispatchId === filter.dispatchId) &&
+        (!filter.scope || v.scope === filter.scope))
+      .map(cloneEntry);
+  }
+
   getVerification(id: string): OrchestrationVerificationRecord | undefined {
     const record = this.records.get(id);
     return record ? cloneRecord(record) : undefined;
   }
 
+  getEntry(id: string): PersistedVerificationEntry | undefined {
+    const record = this.records.get(id);
+    return record ? cloneEntry(record) : undefined;
+  }
+
+  bindTaskId(id: string, taskId: string | null, expectedAgentId: string, expectedRepoRootPath: string): void {
+    const current = this.records.get(id);
+    if (!current || current.dispatchId !== expectedAgentId || !sameRepoPath(current.repoRootPath, expectedRepoRootPath)) return;
+    if (!taskId) return;
+    const existingIds = Array.isArray(current.taskIds) ? current.taskIds : [];
+    const nextTaskId = current.taskId ?? taskId;
+    const nextTaskIds = existingIds.includes(taskId) ? existingIds : [...existingIds, taskId];
+    if (nextTaskId === current.taskId && nextTaskIds === existingIds) return;
+    this.records.set(id, { ...current, taskId: nextTaskId, taskIds: nextTaskIds });
+    this.saveToDisk();
+  }
+
   createVerification(input: VerificationCreateInput): OrchestrationVerificationRecord {
-    const record: OrchestrationVerificationRecord = {
+    const record: PersistedVerificationEntry = {
       ...input, id: `wsver_${randomUUID().replace(/-/g, '').slice(0, 12)}`, status: 'queued', results: [],
       createdAt: new Date(this.now()).toISOString(), startedAt: null, endedAt: null, announcedAt: null, hostId: 'local',
+      taskId: null,
     };
     this.records.set(record.id, record);
     const settled = [...this.records.values()]
       .filter((v) => v.dispatchId === record.dispatchId && v.status !== 'queued' && v.status !== 'running')
       .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
     for (const old of settled.slice(0, Math.max(0, settled.length - MAX_RECORDS_PER_AGENT))) this.records.delete(old.id);
+    this.saveToDisk();
     return cloneRecord(record);
   }
 
   updateVerification(id: string, patch: VerificationUpdatePatch): OrchestrationVerificationRecord | undefined {
     const current = this.records.get(id);
     if (!current) return undefined;
-    const next = { ...current } as OrchestrationVerificationRecord & Record<string, unknown>;
+    const next = { ...current } as PersistedVerificationEntry & Record<string, unknown>;
     for (const [key, value] of Object.entries(patch)) {
       if (value === undefined) continue;
       if (key === 'error' && value === null) delete next.error;
       else next[key] = key === 'results' ? (value as OrchestrationVerificationRecord['results']).map((r) => ({ ...r })) : value;
     }
     this.records.set(id, next);
+    if (typeof patch.worktreeName === 'string' && patch.worktreeName) {
+      // Persist `_verify-*` ownership BEFORE `addGitWorktree` creates the directory on disk (N-2 / P2-01).
+      this.onWorktreeAssigned?.(next.repoRootPath, patch.worktreeName);
+    }
+    this.saveToDisk();
     return cloneRecord(next);
   }
 
@@ -78,7 +194,9 @@ class MemoryVerificationStore implements VerificationStore {
     return fn();
   }
 
-  async flushDurable(): Promise<void> {}
+  async flushDurable(): Promise<void> {
+    this.saveToDisk();
+  }
 }
 
 export interface WorkstreamAgentVerifierDeps {
@@ -91,8 +209,10 @@ export interface WorkstreamAgentVerifierDeps {
   onSettled?: (input: { workstreamId: string; agentId: string; taskId: string | null; snapshotOid: string; record: OrchestrationVerificationRecord; summary: string }) => void;
   /** Fires on queued / running / progress / settled transitions so the UI snapshot refreshes live. */
   onChanged?: (workstreamId: string, reason: string) => void;
-  /** Durable outbox of `_verify-*` worktree cleanups (ownership recorded before removal, retried on start). */
+  /** Durable outbox of `_verify-*` worktree cleanups (ownership recorded before creation, retried on start). */
   outboxFile?: () => string;
+  /** Durable store of standalone verification records across restarts (I6). */
+  recordsFile?: () => string;
   now?: () => number;
 }
 
@@ -109,14 +229,24 @@ interface CleanupIntentRecord {
 
 export class WorkstreamAgentVerifier {
   readonly verification: OrchestrationVerificationService;
-  private readonly store: MemoryVerificationStore;
+  private readonly store: PersistentVerificationStore;
   private readonly started = new Map<string, { taskId: string | null; snapshotOid: string }>();
   private draining = false;
   private disposed = false;
 
   constructor(private readonly deps: WorkstreamAgentVerifierDeps) {
     const now = deps.now ?? (() => Date.now());
-    this.store = new MemoryVerificationStore(now, () => false);
+    this.store = new PersistentVerificationStore(
+      now,
+      () => false,
+      deps.recordsFile,
+      (repoRootPath, worktreeName) => {
+        const worktreePath = join(dirname(repoRootPath), `${basename(repoRootPath)}.aha-worktrees`, worktreeName);
+        if (isVerificationWorktreePath(repoRootPath, worktreePath)) {
+          this.recordOutboxIntent(repoRootPath, worktreePath);
+        }
+      },
+    );
     this.verification = new OrchestrationVerificationService({
       store: this.store,
       cleanup: {
@@ -155,10 +285,15 @@ export class WorkstreamAgentVerifier {
     writeFileDurableSync(durableWriteTempPath(file), file, JSON.stringify({ version: 1, intents }, null, 2));
   }
 
+  private recordOutboxIntent(repoRootPath: string, worktreePath: string): void {
+    const intents = this.readOutbox().filter((i) => i.worktreePath !== worktreePath);
+    const nowIso = new Date((this.deps.now ?? (() => Date.now()))()).toISOString();
+    this.writeOutbox([...intents, { repoRootPath, worktreePath, recordedAt: nowIso }]);
+  }
+
   /** Records ownership first, removes the detached worktree, and drops the intent only once it is gone. */
   private async cleanup(repoRootPath: string, worktreePath: string): Promise<{ removed: boolean; removedBranch: boolean }> {
-    const intents = this.readOutbox().filter((i) => i.worktreePath !== worktreePath);
-    this.writeOutbox([...intents, { repoRootPath, worktreePath, recordedAt: new Date().toISOString() }]);
+    this.recordOutboxIntent(repoRootPath, worktreePath);
     const removed = await removeDetachedReviewWorktree(repoRootPath, worktreePath).catch(() => ({ removed: false }));
     if (removed.removed || !existsSync(worktreePath)) this.writeOutbox(this.readOutbox().filter((i) => i.worktreePath !== worktreePath));
     return { removed: removed.removed, removedBranch: false };
@@ -182,7 +317,7 @@ export class WorkstreamAgentVerifier {
 
   private announce(record: OrchestrationVerificationRecord): void {
     if (!record.dispatchId) return;
-    const origin = this.started.get(record.id) ?? { taskId: null, snapshotOid: record.snapshotOid };
+    const origin = this.started.get(record.id) ?? { taskId: this.store.getEntry(record.id)?.taskId ?? null, snapshotOid: record.snapshotOid };
     this.started.delete(record.id);
     const label = record.status === 'passed' ? '通过' : record.status === 'failed' ? '未通过' : record.status === 'error' ? '无法执行' : '被中断';
     const detail = record.status === 'passed'
@@ -203,7 +338,7 @@ export class WorkstreamAgentVerifier {
     workstream: Workstream,
     agent: WorkstreamAgent,
     actor: 'person' | 'orchestrator' = 'orchestrator',
-    opts: { taskId?: string | null } = {},
+    opts: { taskId?: string | null; expectedSnapshotOid?: string | null; rerun?: boolean } = {},
   ): Promise<Record<string, unknown>> {
     if (this.draining || this.disposed) {
       throw new WorkstreamError('operation_rejected', '宿主验证服务正在关闭，无法排队新的验证任务。');
@@ -219,17 +354,26 @@ export class WorkstreamAgentVerifier {
     if (!this.verification.configFor(repo.rootPath)) {
       throw new WorkstreamError('operation_rejected', '该仓库尚未配置宿主验证命令；请让人在设置 → 编排 → 宿主验证中配置并确认。', { reason: 'verification_unconfigured' });
     }
-    const snap = await captureWorkerSnapshotOid(agent.worktreePath, { rejectStagedDivergence: true });
-    if (snap.stagedDivergentFiles.length > 0) {
-      throw new WorkstreamError('operation_rejected', `暂存区与工作区不一致：${snap.stagedDivergentFiles.join(', ')}。请统一后再 verify。`);
+    let snapshotOid = opts.expectedSnapshotOid ?? null;
+    if (!snapshotOid) {
+      const snap = await captureWorkerSnapshotOid(agent.worktreePath, { rejectStagedDivergence: true });
+      if (snap.stagedDivergentFiles.length > 0) {
+        throw new WorkstreamError('operation_rejected', `暂存区与工作区不一致：${snap.stagedDivergentFiles.join(', ')}。请统一后再 verify。`);
+      }
+      snapshotOid = snap.snapshotOid;
     }
-    if (!snap.snapshotOid) throw new WorkstreamError('operation_rejected', `无法读取 ${agent.worktreePath} 的 Git 快照。`);
+    // Re-check shutdown right after the async snapshot so a drain started mid-capture cannot enqueue new work (P2-01).
+    if (this.draining || this.disposed) {
+      throw new WorkstreamError('operation_rejected', '宿主验证服务正在关闭，无法排队新的验证任务。');
+    }
+    if (!snapshotOid) throw new WorkstreamError('operation_rejected', `无法读取 ${agent.worktreePath} 的 Git 快照。`);
     const record = this.verification.enqueue({
-      scope: 'worker', runId: workstream.id, dispatchId: agent.id, snapshotOid: snap.snapshotOid,
-      repoRootPath: repo.rootPath, trigger: 'manual', actor, rerun: true,
+      scope: 'worker', runId: workstream.id, dispatchId: agent.id, snapshotOid,
+      repoRootPath: repo.rootPath, trigger: 'manual', actor, rerun: opts.rerun ?? true,
     });
     const boundTaskId = opts.taskId !== undefined ? opts.taskId : agent.taskId;
-    if (!this.started.has(record.id)) this.started.set(record.id, { taskId: boundTaskId, snapshotOid: snap.snapshotOid });
+    this.store.bindTaskId(record.id, boundTaskId ?? null, agent.id, repo.rootPath);
+    if (!this.started.has(record.id)) this.started.set(record.id, { taskId: boundTaskId ?? null, snapshotOid });
     return {
       verificationId: record.id, status: record.status, snapshotOid: record.snapshotOid,
       note: '已排队，在独立的只读快照工作树中运行设置页确认的命令；结果出来后会作为消息发给你，并记入看板。',
@@ -240,7 +384,53 @@ export class WorkstreamAgentVerifier {
     return this.store.listVerifications({ dispatchId: agentId }).sort((a, b) => a.createdAt.localeCompare(b.createdAt)).at(-1) ?? null;
   }
 
-  /** All in-memory standalone verification records for a Workstream, sorted oldest to newest. */
+  getRecord(id: string): OrchestrationVerificationRecord | null {
+    return this.store.getVerification(id) ?? null;
+  }
+
+  getTaskId(id: string): string | null {
+    return this.store.getEntry(id)?.taskId ?? null;
+  }
+
+  /**
+   * Lists persisted verification records strictly matching `{ workstreamId, taskId, agentId, repoRootPath, snapshotOid }`,
+   * sorted oldest to newest (I6).
+   */
+  listMatching(filter: {
+    workstreamId: string;
+    taskId: string;
+    agentId: string;
+    repoRootPath: string;
+    snapshotOid: string;
+  }): OrchestrationVerificationRecord[] {
+    return this.store.listEntries({ runId: filter.workstreamId, dispatchId: filter.agentId, scope: 'worker' })
+      .filter((v) =>
+        v.snapshotOid === filter.snapshotOid &&
+        sameRepoPath(v.repoRootPath, filter.repoRootPath) &&
+        (v.taskId === filter.taskId || (Array.isArray(v.taskIds) && v.taskIds.includes(filter.taskId))),
+      )
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+      .map(cloneRecord);
+  }
+
+  /**
+   * Finds the latest persisted passed verification strictly matching
+   * `{ workstreamId, taskId, agentId, repoRootPath, snapshotOid, configHash, status: 'passed' }` (I6).
+   */
+  findMatchingPassed(filter: {
+    workstreamId: string;
+    taskId: string;
+    agentId: string;
+    repoRootPath: string;
+    snapshotOid: string;
+    configHash: string;
+  }): OrchestrationVerificationRecord | null {
+    return this.listMatching(filter)
+      .filter((v) => v.status === 'passed' && v.configHash === filter.configHash)
+      .at(-1) ?? null;
+  }
+
+  /** All persisted standalone verification records for a Workstream, sorted oldest to newest. */
   listForWorkstream(workstreamId: string): OrchestrationVerificationRecord[] {
     return this.store.listVerifications({ runId: workstreamId }).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
   }

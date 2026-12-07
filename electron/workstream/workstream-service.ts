@@ -1,11 +1,15 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { join } from 'node:path';
 import type { OrchestrationVerificationRecord } from '../orchestration/orchestration-types.js';
+import type { ReviewPolicySetting } from '../orchestration/review-policy.js';
 import type { VerificationRepoConfig } from '../orchestration/verification-config.js';
-import { integrateWorkerChanges } from '../orchestration/worker-git-integration.js';
 import type { WorkerTimelineChange, WorkerTimelineSnapshot } from '../orchestration/worker-timeline.js';
 import type { SwarmService } from '../swarm/swarm-service.js';
 import type { SwarmLandingGate } from '../swarm/swarm-types.js';
+import {
+  STANDALONE_BLIND_REVIEWER_PREAMBLE,
+  WorkstreamStandaloneLanding,
+} from './workstream-standalone-landing.js';
 import { AskUserQueue } from './ask-user-queue.js';
 import {
   DEFAULT_SPACE_DOC_READ_MAX_BYTES,
@@ -71,6 +75,8 @@ export interface WorkstreamServiceDeps {
   verifyAgentSnapshot?: (input: { workstream: Workstream; agent: WorkstreamAgent }) => Promise<Record<string, unknown>>;
   /** Person-confirmed verification settings per repository root (app settings only, I3); enables the built-in verifier. */
   getVerificationConfig?: (repoRootPath: string) => VerificationRepoConfig | null;
+  /** Person-selected app-side review policy (`auto` | `strict` | `coordinator`, D2/I5). */
+  getReviewPolicy?: () => ReviewPolicySetting;
   /** Live timeline patches of standalone sub-agents (pushed to the renderer, coalesced). */
   onAgentTimelinePatch?: (change: WorkerTimelineChange) => void;
   /** Overrides the git-based outcome measurement (tests, remote hosts). */
@@ -184,6 +190,7 @@ export class WorkstreamService {
   readonly runner: WorkstreamAgentRunner;
   readonly bridge: WorkstreamSwarmBridge;
   readonly verifier: WorkstreamAgentVerifier | null;
+  readonly standaloneLanding: WorkstreamStandaloneLanding;
   private readonly ownsSpace: boolean;
   private readonly credentials = new Map<string, CredentialRecord>();
   private readonly orchestratorKeys = new Map<string, string>();
@@ -221,8 +228,16 @@ export class WorkstreamService {
       now,
       issueCredentials: (agent) => ({ url: deps.endpointUrl(), token: this.issueAgentCredentials(agent.workstreamId, agent.id).token }),
       revokeCredentials: (agentId) => this.revokeAgentCredentials(agentId),
-      buildPreamble: (ws, agent, policy) => buildTaskAgentPreamble(ws, agent, agent.taskId ? this.tasks.readTask(ws.id, agent.taskId) : null, policy),
+      buildPreamble: (ws, agent, policy) => agent.role === 'blind-reviewer'
+        ? STANDALONE_BLIND_REVIEWER_PREAMBLE
+        : buildTaskAgentPreamble(ws, agent, agent.taskId ? this.tasks.readTask(ws.id, agent.taskId) : null, policy),
       onPermissionRequest: (request) => this.onPermissionRequest(request),
+      onTurnEnded: (agent) => {
+        if (agent.role === 'blind-reviewer') void this.standaloneLanding.onBlindReviewerTurnEnded(agent);
+      },
+      onUnexpectedExit: (agent, reason) => {
+        if (agent.role === 'blind-reviewer') void this.standaloneLanding.onBlindReviewerUnexpectedExit(agent, reason);
+      },
       onTimelinePatch: (change) => deps.onAgentTimelinePatch?.(change),
       onDeliveryFailed: (agent, delivery) => this.notifyOrchestrator(agent.workstreamId, {
         priority: 'P1', kind: 'notice',
@@ -245,6 +260,7 @@ export class WorkstreamService {
         getVerificationConfig: deps.getVerificationConfig,
         now,
         outboxFile: () => join(this.store.rootDir(), 'verify-cleanup-outbox.json'),
+        recordsFile: () => join(this.store.rootDir(), 'verifications.json'),
         onChanged: (workstreamId, reason) => {
           if (!this.closed) this.store.notifyChanged(workstreamId, reason);
         },
@@ -252,11 +268,26 @@ export class WorkstreamService {
           this.onAgentVerificationSettled(workstreamId, agentId, taskId, snapshotOid, record, summary),
       })
       : null;
+    this.standaloneLanding = new WorkstreamStandaloneLanding({
+      store: this.store,
+      tasks: this.tasks,
+      runner: this.runner,
+      verifier: this.verifier,
+      availableClis: () => (deps.availableClis ? deps.availableClis() : ['codex', 'claude']),
+      getReviewPolicy: () => deps.getReviewPolicy?.() ?? 'auto',
+      requirePersonTurnConfirmation: (sessionId, sinceIso, label) => this.requirePersonTurnConfirmation(sessionId, sinceIso, label),
+      notifyOrchestrator: (workstreamId, event) => this.notifyOrchestrator(workstreamId, event),
+      revokeAgentCredentials: (agentId) => this.revokeAgentCredentials(agentId),
+      outcomeRefusal: (agent, message, reason) => this.outcomeRefusal(agent, message, reason),
+      now,
+      isClosed: () => this.closed,
+    });
   }
 
-  /** Start-up reconciliation of host-owned leftovers (verification worktree cleanups). */
+  /** Start-up reconciliation of host-owned leftovers (verification cleanups, publish intents, interrupted blind reviews). */
   async recover(): Promise<void> {
     await this.verifier?.recover().catch((error) => console.warn('[workstream] verify cleanup recovery failed:', error));
+    await this.standaloneLanding.recover().catch((error) => console.warn('[workstream] standalone landing recovery failed:', error));
   }
 
   /** The person acting through the desktop UI: always `user`, never taken from renderer input. */
@@ -290,30 +321,7 @@ export class WorkstreamService {
     const agent = this.store.getAgent(workstreamId, agentId);
     if (!agent) return;
     if (taskId) {
-      const task = this.tasks.readTask(workstreamId, taskId);
-      if (
-        task &&
-        !task.swarmSessionId &&
-        task.landingGate &&
-        task.landingGate.status !== 'published' &&
-        (!task.landingGate.headCommit || task.landingGate.headCommit === snapshotOid)
-      ) {
-        if (record.status === 'passed') {
-          this.tasks.updateTask(workstreamId, task.id, {
-            landingGate: { ...task.landingGate, verificationId: record.id },
-          });
-        } else {
-          // I6: a non-passing rerun must never keep `awaiting_confirmation` greenlit or masquerade as passed after restart.
-          const configured = this.verifier?.verification.configFor(record.repoRootPath);
-          const demoteToIdle = configured?.config.policy === 'required' || task.landingGate.status === 'verifying';
-          this.tasks.updateTask(workstreamId, task.id, {
-            landingGate: {
-              ...task.landingGate,
-              ...(demoteToIdle ? { status: 'idle' as const, verificationId: record.id } : { verificationId: null }),
-            },
-          });
-        }
-      }
+      this.standaloneLanding.onVerificationSettled(workstreamId, agentId, taskId, snapshotOid, record);
     }
     // Bound to the task the verification was started for, not the agent's task now.
     this.store.appendBoardEvent(workstreamId, {
@@ -693,6 +701,13 @@ export class WorkstreamService {
           '',
         ].join('\n');
         overflowPath = await this.saveOverflowDocument(ws.id, caller.agentId ?? from, `${overflowHeader}${message}\n`);
+        if (!overflowPath) {
+          throw new WorkstreamError(
+            'operation_rejected',
+            '消息超过单条上限且无法无损转存到共享文档空间（已拒绝发送以避免内容丢失）；请确认 Workstream 可写后重试。',
+            { reason: 'overflow_persist_failed' },
+          );
+        }
         const bodyBudget = Math.max(64, maxMsgBytes - prefixBytes);
         wakeBody = formatBudgetedExcerpt(message, bodyBudget, {
           overflowPath,
@@ -1108,21 +1123,26 @@ export class WorkstreamService {
     const safeAgent = (agentId || 'host').replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 48) || 'host';
     const bytes = Buffer.from(content, 'utf8');
     for (let attempt = 0; attempt < 8; attempt += 1) {
-      const suffix = attempt === 0 ? '' : `-${attempt}`;
+      const suffix = attempt === 0 ? '' : `-${randomBytes(4).toString('hex')}`;
       const path = `${SYSTEM_OVERFLOW_PREFIX}${stamp}-${safeAgent}${suffix}.md`;
-      const res = await this.space.writeDoc({
-        workstreamId,
-        path,
-        content: bytes,
-        mime: 'text/markdown',
-        actor: 'host',
-        expectedVersion: 0,
-      });
-      if (res.ok) {
-        this.store.notifyChanged(workstreamId, 'doc:overflow', res.doc.path);
-        return res.doc.path;
+      try {
+        const res = await this.space.writeDoc({
+          workstreamId,
+          path,
+          content: bytes,
+          mime: 'text/markdown',
+          actor: 'host',
+          expectedVersion: 0,
+        });
+        if (res.ok) {
+          this.store.notifyChanged(workstreamId, 'doc:overflow', res.doc.path);
+          return res.doc.path;
+        }
+        if (res.code !== 'version_conflict') return null;
+      } catch (error) {
+        console.warn('[workstream] overflow document persistence failed:', error);
+        return null;
       }
-      if (res.code !== 'version_conflict') return null;
     }
     return null;
   }
@@ -1171,9 +1191,11 @@ export class WorkstreamService {
         if (!found) throw new WorkstreamError('not_found', `文档不存在：${path}`);
         if (isTextMime(found.doc.mime)) {
           const offsetLine = args.offsetLine === undefined ? undefined : Number(args.offsetLine);
+          const offsetByte = args.offsetByte === undefined ? undefined : Number(args.offsetByte);
           const limitLines = args.limitLines === undefined ? undefined : Number(args.limitLines);
           const formatted = formatSpaceDocTextRead(found.content.toString('utf8'), {
             offsetLine,
+            offsetByte,
             limitLines,
             maxBytes: this.deps.spaceDocReadMaxBytes ?? DEFAULT_SPACE_DOC_READ_MAX_BYTES,
             path: found.doc.path,
@@ -1310,11 +1332,43 @@ export class WorkstreamService {
    */
   async swarmTool(caller: WorkstreamCaller, tool: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> {
     assertWorkstreamCallWritable(this.store.isWorkstreamReadOnly(caller.workstreamId), tool, args);
+    // Standalone exit blind reviewer (not part of a nested Swarm): isolated brief + single structured verdict (I5).
+    if (caller.role === 'blind-reviewer' && !caller.swarmId) {
+      if (tool === 'post_message') return this.standaloneLanding.submitBlindReview(caller, args);
+      if (tool === 'read_board') return this.standaloneLanding.readBlindReviewBrief(caller);
+      throw new WorkstreamError('permission_denied', `@${caller.handle}（blind-reviewer）不能调用 ${tool}。`, { reason: 'permission_denied' });
+    }
     if (caller.role === 'task-agent' && tool === 'verify') {
       const ws = this.requireWorkstream(caller.workstreamId);
       const agent = this.store.getAgent(ws.id, caller.agentId!);
       if (!agent) throw new WorkstreamError('not_found', 'Agent 不存在。');
       return this.verifyAgent(ws, agent, 'orchestrator');
+    }
+    if ((caller.role === 'orchestrator' || caller.role === 'user') && tool === 'publish_to_main') {
+      const explicitTaskId = str(args.taskId);
+      if (explicitTaskId) {
+        const task = this.tasks.readTask(caller.workstreamId, explicitTaskId);
+        if (!task) throw new WorkstreamError('not_found', `任务不存在：${explicitTaskId}`);
+        if (!task.swarmSessionId) {
+          return this.standaloneLanding.publishToMain(caller, task.id, args);
+        }
+        return this.bridge.dispatch({ ...caller, swarmId: task.swarmSessionId }, tool, args, signal);
+      }
+      if (!caller.swarmId) {
+        const confirmHead = str(args.confirmHead);
+        const candidates = this.tasks.listTasks(caller.workstreamId).filter(
+          (t) => !t.swarmSessionId && t.deliveryTarget === 'local-main' && t.status !== 'done' && t.status !== 'canceled',
+        );
+        const byHead = confirmHead
+          ? candidates.filter((t) => t.landingGate?.headCommit === confirmHead)
+          : candidates;
+        if (byHead.length === 1) {
+          return this.standaloneLanding.publishToMain(caller, byHead[0]!.id, args);
+        }
+        if (candidates.length > 1) {
+          throw new WorkstreamError('invalid_argument', `当前有多个 local-main 独立任务（${candidates.map((t) => t.id).join(', ')}），请指定 taskId。`);
+        }
+      }
     }
     if ((caller.role === 'orchestrator' || caller.role === 'user') && tool === 'swarm' && args.action === 'grant') {
       const name = str(args.name);
@@ -1353,155 +1407,11 @@ export class WorkstreamService {
   }
 
   /**
-   * Real Git exit gate for a standalone writable task-agent (`deliveryTarget === 'local-main'`, I2/I6).
-   * Verifies single-writer stop, `expectedSnapshotOid === headCommit`, in-memory merge-tree safety,
-   * and integrates into the local target branch via `integrateWorkerChanges` without ever pushing.
+   * Real Git exit gate for a standalone writable task-agent (`deliveryTarget === 'local-main'`, I2/I4/I5/I6).
+   * Delegates to `WorkstreamStandaloneLanding.confirmLanding`.
    */
-  async confirmStandaloneTaskLanding(workstreamId: string, taskId: string, headCommit: string): Promise<SwarmLandingGate> {
-    this.store.assertWritable(workstreamId);
-    const ws = this.requireWorkstream(workstreamId);
-    const initialTask = this.tasks.readTask(ws.id, taskId);
-    if (!initialTask) throw new WorkstreamError('not_found', `任务不存在：${taskId}`);
-    if (initialTask.deliveryTarget !== 'local-main') {
-      throw new WorkstreamError('operation_rejected', `${initialTask.id} 的交付目标不是 local-main，无需本地合入闸门。`);
-    }
-    if (initialTask.swarmSessionId) {
-      throw new WorkstreamError('operation_rejected', `${initialTask.id} 绑定了嵌套 Swarm，请走 Swarm 出口闸门。`);
-    }
-    const initialGate = initialTask.landingGate;
-    if (!initialGate || initialGate.status !== 'awaiting_confirmation' || !initialGate.headCommit) {
-      throw new WorkstreamError('operation_rejected', `${initialTask.id} 当前不在等待确认合入状态。`);
-    }
-    if (initialGate.headCommit !== headCommit) {
-      throw new WorkstreamError('operation_rejected', `提交已变化（期望 ${headCommit.slice(0, 10)}，当前 ${initialGate.headCommit.slice(0, 10)}），请重新核对后再确认。`);
-    }
-    const initialAgent = (initialTask.assigneeAgentId ? this.store.getAgent(ws.id, initialTask.assigneeAgentId) : undefined)
-      ?? this.store.listAgents(ws.id).find((a) => a.taskId === initialTask.id && !a.readOnly && Boolean(a.worktreePath));
-    if (!initialAgent || initialAgent.readOnly || !initialAgent.worktreePath) {
-      throw new WorkstreamError('operation_rejected', `${initialTask.id} 没有可合入的独立 worktree，无法执行本地合入。`);
-    }
-
-    // Hold the agent lifecycle lock across the Git integration and optional post-publish cleanup (I1).
-    return this.runner.withLifecycleHold(initialAgent.id, '合入', async () => {
-      this.store.assertWritable(workstreamId);
-      const currentWs = this.requireWorkstream(ws.id);
-      const task = this.tasks.readTask(ws.id, taskId);
-      if (!task) throw new WorkstreamError('not_found', `任务不存在：${taskId}`);
-      if (task.deliveryTarget !== 'local-main') {
-        throw new WorkstreamError('operation_rejected', `${task.id} 的交付目标不是 local-main，无需本地合入闸门。`);
-      }
-      if (task.swarmSessionId) {
-        throw new WorkstreamError('operation_rejected', `${task.id} 绑定了嵌套 Swarm，请走 Swarm 出口闸门。`);
-      }
-      const gate = task.landingGate;
-      if (!gate || gate.status !== 'awaiting_confirmation' || !gate.headCommit) {
-        throw new WorkstreamError('operation_rejected', `${task.id} 当前不在等待确认合入状态。`);
-      }
-      if (gate.headCommit !== headCommit) {
-        throw new WorkstreamError('operation_rejected', `提交已变化（期望 ${headCommit.slice(0, 10)}，当前 ${gate.headCommit.slice(0, 10)}），请重新核对后再确认。`);
-      }
-      const agent = this.store.getAgent(ws.id, initialAgent.id);
-      if (!agent || agent.readOnly || !agent.worktreePath) {
-        throw new WorkstreamError('operation_rejected', `${task.id} 没有可合入的独立 worktree，无法执行本地合入。`);
-      }
-      if (agent.lastOutcomeUnknown) {
-        throw await this.outcomeRefusal(agent, `@${agent.handle} 上一轮结果未知（I4 门禁），请先核对并确认结果后再合入。`, 'outcome_unknown_requires_ack');
-      }
-      if (this.runner.hasLiveWriter(agent.id)) {
-        throw new WorkstreamError('operation_rejected', `@${agent.handle} 仍在写入 worktree，请等其回合结束后再合入。`);
-      }
-      const repo = currentWs.repos.find((r) => r.repoId === (agent.repoId ?? task.repoId));
-      if (!repo) {
-        throw new WorkstreamError('operation_rejected', `找不到 ${task.id} 绑定的目标仓库，无法合入。`);
-      }
-      // I5: exit blind review gate must not be rejected or unfulfilled.
-      if (gate.blindReviewStatus === 'rejected') {
-        throw new WorkstreamError('operation_rejected', `${task.id} 的出口盲审已驳回（I5），修复并重新验证后再合入。`);
-      }
-      if (gate.blindReviewRequired && !gate.skipBlindReviewReason && gate.blindReviewStatus !== 'passed') {
-        throw new WorkstreamError('operation_rejected', `${task.id} 尚未通过出口盲审（I5），不能合入本地 ${repo.defaultBranch}。`);
-      }
-      // I6: host verification must not be running/failed, and required repos must have passed verification on this head.
-      if (this.verifier) {
-        const configured = this.verifier.verification.configFor(repo.rootPath);
-        const matchingRecords = this.verifier.listForWorkstream(ws.id).filter(
-          (v) => v.snapshotOid === headCommit && (v.dispatchId === agent.id || (Boolean(gate.verificationId) && v.id === gate.verificationId)),
-        );
-        if (matchingRecords.some((v) => v.status === 'queued' || v.status === 'running')) {
-          throw new WorkstreamError('operation_rejected', `${task.id} 当前提交的宿主验证正在运行中，请等待完成后再确认合入。`);
-        }
-        const latest = matchingRecords.at(-1) ?? null;
-        if (latest && (latest.status === 'failed' || latest.status === 'error' || (latest.status === 'interrupted' && configured?.config.policy === 'required'))) {
-          throw new WorkstreamError('operation_rejected', `${task.id} 当前提交的宿主验证未通过（${latest.status}），不能合入本地 ${repo.defaultBranch}（I6）。`);
-        }
-        if (configured && configured.config.policy === 'required') {
-          const passedInMemory = matchingRecords.some((v) => v.status === 'passed' && v.configHash === configured.configHash);
-          const passedPersisted = matchingRecords.length === 0 && Boolean(gate.verificationId);
-          if (!passedInMemory && !passedPersisted) {
-            throw new WorkstreamError('operation_rejected', `${task.id} 所属仓库已启用必需宿主验证，当前提交尚无通过的验证记录，不能合入本地 ${repo.defaultBranch}（I6）。`);
-          }
-        }
-      }
-      const result = await integrateWorkerChanges({
-        targetRepoPath: repo.rootPath,
-        worktreePath: agent.worktreePath,
-        recordedBaseCommit: agent.baseCommit,
-        expectedSnapshotOid: headCommit,
-        expectedTargetRef: `refs/heads/${repo.defaultBranch}`,
-        mode: 'squash',
-        commitMessage: `${task.id}: ${task.title}\n\n${gate.publishSummary ?? ''}`.trim(),
-      });
-      if (!result.integrated && !result.noChanges) {
-        throw new WorkstreamError('operation_rejected', result.message, { conflictFiles: result.conflictFiles });
-      }
-      const nowIso = new Date((this.deps.now ?? Date.now)()).toISOString();
-      const publishedGate: SwarmLandingGate = {
-        ...gate,
-        status: 'published',
-        publishedCommit: result.integratedCommit ?? headCommit,
-        publishedAt: nowIso,
-      };
-      this.tasks.updateTask(ws.id, task.id, { landingGate: publishedGate, status: 'done' });
-      await this.store.flushDurable();
-      this.store.appendBoardEvent(ws.id, {
-        kind: 'landing',
-        from: 'user',
-        taskId: task.id,
-        summary: `人确认合入 ${task.id} 至本地 ${repo.defaultBranch}（${(publishedGate.publishedCommit ?? headCommit).slice(0, 10)}，未推送远端）`,
-        refs: [{ type: 'task', value: task.id }],
-      });
-
-      // §7.5: honor autoCleanupAfterPublish (swarmAutoCleanup) by removing clean worktrees after publish; dirty ones stay kept.
-      if (currentWs.autonomy.autoCleanupAfterPublish && !agent.archived) {
-        try {
-          this.revokeAgentCredentials(agent.id);
-          await this.runner.stopAgent(agent.id);
-          let removedWorkspace = false;
-          let keepReason: string | null = null;
-          try {
-            await this.runner.removeWorkspace(currentWs, agent);
-            removedWorkspace = true;
-          } catch (error) {
-            keepReason = error instanceof Error ? error.message : String(error);
-          }
-          this.store.archiveAgent(ws.id, agent.id, { keepWorkspace: !removedWorkspace, force: true });
-          this.store.appendBoardEvent(ws.id, {
-            kind: 'landing',
-            from: 'host',
-            to: [agent.handle],
-            taskId: task.id,
-            summary: removedWorkspace
-              ? `[cleanup] 合入后已自动归档 @${agent.handle} 并清理干净 worktree。`
-              : `[cleanup] 合入后已归档 @${agent.handle}，但保留了 worktree（${keepReason ?? '存在未提交改动'}）。`,
-            refs: [{ type: 'task', value: task.id }],
-          });
-        } catch (error) {
-          console.warn('[workstream] standalone post-publish cleanup skipped:', error);
-        }
-      }
-
-      return publishedGate;
-    });
+  confirmStandaloneTaskLanding(workstreamId: string, taskId: string, headCommit: string): Promise<SwarmLandingGate> {
+    return this.standaloneLanding.confirmLanding(workstreamId, taskId, headCommit);
   }
 
   /** `POST /workstream/_context`: who the caller is and which tools it sees. */
@@ -1520,8 +1430,9 @@ export class WorkstreamService {
     this.userKeys.clear();
     this.wakeQueue.close();
     this.bridge.close();
-    // Running verifications finish (with explicit total timeout) and clean their worktrees before the runtime goes away.
+    // Running verifications and standalone blind reviewers finish and clean their worktrees before the runtime goes away.
     await this.verifier?.drainAndDispose(this.deps.verifyDrainTimeoutMs).catch(() => this.verifier?.dispose());
+    await this.standaloneLanding.close().catch(() => undefined);
     try {
       await this.runner.close();
     } finally {

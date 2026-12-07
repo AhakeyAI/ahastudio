@@ -296,13 +296,31 @@ export class WorkstreamWakeQueue {
     const rawPrompt = buildRawWorkstreamWake(title, batch, state.events.length, true, maxEventBytes);
     let overflowPath: string | null = null;
     let formattedEvents: readonly WorkstreamWakeEvent[] = batch;
-    if (Buffer.byteLength(rawPrompt, 'utf8') > maxBatchBytes && this.deps.persistOverflow) {
+    const batchOverBudget = Buffer.byteLength(rawPrompt, 'utf8') > maxBatchBytes;
+    const hasOversizedEvent = batch.some((e) => Buffer.byteLength(e.text.trim(), 'utf8') > maxEventBytes);
+    if (batchOverBudget) {
+      if (!this.deps.persistOverflow) {
+        state.inFlight = null;
+        state.events = [...batch, ...state.events];
+        return { status: 'not_accepted', events: batch.length, reason: 'overflow_persist_unavailable' };
+      }
       overflowPath = await this.deps.persistOverflow({
         workstreamId,
         agentId: ws?.orchestratorAgentId ?? 'orchestrator',
         content: rawPrompt,
       }).catch(() => null);
-    } else if (this.deps.persistOverflow && batch.some((e) => Buffer.byteLength(e.text.trim(), 'utf8') > maxEventBytes)) {
+      if (!overflowPath) {
+        // P1-08: lossless guarantee — never deliver truncated wake or consume cursors when overflow persistence fails.
+        state.inFlight = null;
+        state.events = [...batch, ...state.events];
+        return { status: 'not_accepted', events: batch.length, reason: 'overflow_persist_failed' };
+      }
+    } else if (hasOversizedEvent) {
+      if (!this.deps.persistOverflow) {
+        state.inFlight = null;
+        state.events = [...batch, ...state.events];
+        return { status: 'not_accepted', events: batch.length, reason: 'overflow_persist_unavailable' };
+      }
       // Persist oversized individual wake events (e.g. long doc-comment / swarm-post / notice) so nothing is silently truncated.
       const nextEvents: WorkstreamWakeEvent[] = [];
       for (const ev of batch) {
@@ -316,6 +334,11 @@ export class WorkstreamWakeQueue {
           agentId: ws?.orchestratorAgentId ?? 'orchestrator',
           content: `# Overflow Wake Event (${ev.kind})\n\n${flat}\n`,
         }).catch(() => null);
+        if (!evPath) {
+          state.inFlight = null;
+          state.events = [...batch, ...state.events];
+          return { status: 'not_accepted', events: batch.length, reason: 'overflow_persist_failed' };
+        }
         nextEvents.push({
           ...ev,
           text: formatBudgetedExcerpt(flat, maxEventBytes, { overflowPath: evPath, label: '单条唤醒内容' }),

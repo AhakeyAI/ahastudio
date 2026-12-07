@@ -670,7 +670,7 @@ app.whenReady().then(async () => {
   const {
     buildWorkstreamOrchestratorInstructions, canServeAsOrchestrator, createWorkstreamDriverLauncher,
   } = await import('./workstream/workstream-agent-runner.js');
-  const { registerWorkstreamIpc } = await import('./ipc/workstream.js');
+  const { registerDisabledWorkstreamIpc, registerWorkstreamIpc } = await import('./ipc/workstream.js');
   const {
     resolveAgentSessionStorageFiles,
     shutdownWorkstreamRuntime,
@@ -720,6 +720,7 @@ app.whenReady().then(async () => {
     availableClis: swarmAvailableClis,
     getVerificationConfig: (repoRootPath) =>
       normalizeOrchestrationSettings(getSettings().orchestration).verification?.[verificationRepoKey(repoRootPath)] ?? null,
+    getReviewPolicy: () => normalizeOrchestrationSettings(getSettings().orchestration).reviewPolicy,
     onAgentTimelinePatch: (change) => {
       for (const listener of workstreamTimelineListeners) listener(change);
     },
@@ -1019,6 +1020,7 @@ app.whenReady().then(async () => {
   const swarmIpc = registerSwarmIpc(ipcCtx, {
     service: swarmService,
     assertSwarmWritable: (swarmId) => readOnlyRefusal(workstreamService?.bridge.workstreamForSwarm(swarmId)),
+    assertSwarmPublishAllowed: (swarmId) => { workstreamService?.bridge.assertSwarmAllowsLocalMainPublish(swarmId); },
     assertSessionWritable: (sessionId) => assertSessionWritable(sessionId),
     start: async ({ sessionId, mode, objective }) => {
       const swarm = await createBoundSwarm(sessionId, { mode, objective }, { midTurn: false });
@@ -1076,7 +1078,7 @@ app.whenReady().then(async () => {
       });
       if (!res.ok) console.warn('[workstream] could not tell the Orchestrator about the new Swarm:', res.error);
     },
-  }) : null;
+  }) : registerDisabledWorkstreamIpc(ipcCtx);
   const workstreamSessionSync = workstreamService ? new WorkstreamSessionSync(workstreamService, (id) => agentSessions.activeTurnOrigin(id)) : null;
   // Members follow the coordinator conversation's tier: switching it to 自动 frees them too.
   const offSwarmCeiling = agentSessions.onSessionsChanged((sessions) => {

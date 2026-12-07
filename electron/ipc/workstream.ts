@@ -1,3 +1,4 @@
+import { ipcMain } from 'electron';
 import { z } from 'zod';
 import type { AgentTurnAttachment } from '../orchestration/agent-session-driver.js';
 import { WorkerTimelinePatchCoalescer, type WorkerTimelineChange, type WorkerTimelineSnapshot } from '../orchestration/worker-timeline.js';
@@ -315,6 +316,7 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
       }
       if (task.swarmSessionId) {
         const id = swarmOfWorkstream(input.workstreamId, task.swarmSessionId);
+        service.bridge.assertSwarmAllowsLocalMainPublish(id);
         const gate = await requireSwarm().landing.confirmPublish(id, input.headCommit);
         service.bridge.sync(id);
         return { gate };
@@ -324,6 +326,7 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
       return { gate };
     }
     const id = swarmTarget(input.workstreamId, input.targetType, input.targetId);
+    service.bridge.assertSwarmAllowsLocalMainPublish(id);
     const gate = await requireSwarm().landing.confirmPublish(id, input.headCommit);
     service.bridge.sync(id);
     return { gate };
@@ -397,6 +400,28 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
       patches.dispose();
       for (const entry of pending.values()) clearTimeout(entry.timer);
       pending.clear();
+    },
+  };
+}
+
+/**
+ * Minimal rollback handler registered when `orchestration.workstreamsEnabled === false` (P2-07).
+ * Answers the renderer's initial `workstream:snapshot` probe cleanly with `{ ok: false, disabled: true }`
+ * instead of letting Electron log an unhandled "No handler registered for 'workstream:snapshot'" error.
+ */
+export function registerDisabledWorkstreamIpc(
+  ctx: IpcContext,
+  opts?: { authorize?: SenderPolicy },
+): { dispose: () => void } {
+  const authorize = opts?.authorize ?? mainWindowSenderPolicy(() => ctx.liveWindow()?.webContents.id ?? null);
+  handleSecure('workstream:snapshot', {
+    authorize,
+    schema: z.object({ workstreamId: workstreamId.optional() }).strict(),
+    handler: () => ({ ok: false, disabled: true, error: 'Workstreams 已关闭' }),
+  });
+  return {
+    dispose: () => {
+      ipcMain.removeHandler('workstream:snapshot');
     },
   };
 }

@@ -8,6 +8,7 @@ import type { WorkstreamService } from './workstream-service.js';
 export interface WorkstreamSessionLike {
   id: string;
   status: string;
+  lastTurnStatus?: 'completed' | 'interrupted' | 'failed' | null;
   error?: string | null;
   policy: AgentSessionPolicy;
   network: boolean;
@@ -120,11 +121,11 @@ export class WorkstreamSessionSync {
         this.service.store.updateAgent(workstreamId, orchestratorId, { status: 'running' });
       }
     } else if (!running && agent.status === 'running') {
-      if (info.status === 'idle') {
+      if (info.status === 'idle' && info.lastTurnStatus !== 'failed') {
         this.service.store.updateAgent(workstreamId, orchestratorId, { status: 'idle' });
       } else {
         const detail = info.error?.trim() ? `：${info.error.trim()}` : '';
-        const reason = info.status === 'failed'
+        const reason = info.status === 'failed' || info.lastTurnStatus === 'failed'
           ? `Orchestrator 回合异常结束（failed${detail}），本轮结果未知`
           : info.status === 'suspended'
             ? 'Orchestrator 回合在执行中挂起（suspended），本轮结果未知'

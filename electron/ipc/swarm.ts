@@ -22,6 +22,8 @@ export interface SwarmIpcHost {
   onChanged: (listener: (swarmId: string, reason: string) => void) => () => void;
   /** Throws when the Swarm's owner (e.g. a newer-version, read-only Workstream) refuses writes (I10). */
   assertSwarmWritable?: (swarmId: string) => void;
+  /** Throws when a nested Swarm's owning Workstream task does not target `local-main` (P1-05). */
+  assertSwarmPublishAllowed?: (swarmId: string) => void;
   /** Same for the conversation behind `start` / `unbind`. */
   assertSessionWritable?: (sessionId: string) => void;
 }
@@ -82,9 +84,10 @@ export function registerSwarmIpc(ctx: IpcContext, host: SwarmIpcHost): { dispose
     const record = await service.landing.verify(person(input.swarmId), { scope: input.scope, ...(input.name ? { name: input.name } : {}) });
     return { verificationId: record.id };
   });
-  secure('confirm-publish', z.object({ swarmId, headCommit: z.string().regex(/^[0-9a-f]{7,64}$/) }).strict(), async (input) => ({
-    landingGate: await service.landing.confirmPublish(input.swarmId, input.headCommit),
-  }));
+  secure('confirm-publish', z.object({ swarmId, headCommit: z.string().regex(/^[0-9a-f]{7,64}$/) }).strict(), async (input) => {
+    host.assertSwarmPublishAllowed?.(input.swarmId);
+    return { landingGate: await service.landing.confirmPublish(input.swarmId, input.headCommit) };
+  });
   secure('member-timeline', z.object({ swarmId, memberId: z.string().min(1).max(64) }).strict(), (input) => {
     const member = service.store.getMember(input.memberId);
     if (!member || member.swarmId !== input.swarmId) throw new Error('成员不存在');

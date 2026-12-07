@@ -48,6 +48,8 @@ export interface AgentSessionInfo {
   sessionRole?: 'orchestrator' | 'member' | 'standalone' | null;
   providerSessionId: string | null;
   status: AgentSessionStatus;
+  /** Terminal outcome of the most recent completed provider turn (transient, never persisted). */
+  lastTurnStatus?: 'completed' | 'interrupted' | 'failed' | null;
   error: string | null;
   /** Questions the agent is blocked on until the person answers or skips them. */
   pendingQuestions: { requestId: string; questions: AgentQuestion[] }[];
@@ -92,7 +94,7 @@ type MessageInput = {
 
 // The queue lives only as long as the process: after a restart nothing is sent on its own.
 // Capabilities are recomputed from the driver on load; older files have no provider or handoff.
-type SavedSession = Omit<AgentSessionInfo, 'status' | 'error' | 'pendingQuestions' | 'queued' | 'queuePaused' | 'goal' | 'capabilities' | 'provider' | 'handoff'>
+type SavedSession = Omit<AgentSessionInfo, 'status' | 'lastTurnStatus' | 'error' | 'pendingQuestions' | 'queued' | 'queuePaused' | 'goal' | 'capabilities' | 'provider' | 'handoff'>
   & { provider?: unknown; handoff?: { ptyId?: unknown; at?: unknown } | null; timeline: WorkerTimelineSnapshot };
 
 interface PendingRequest {
@@ -359,8 +361,11 @@ export class AgentSessionManager {
         return { status: 'not_accepted', reason: session.info.error ?? 'Session did not resume' };
       }
     }
-    if (!session.driver?.alive || session.info.status !== 'idle') {
+    if (!session.driver?.alive || (session.info.status !== 'idle' && session.info.status !== 'failed')) {
       return { status: 'not_accepted', reason: `Session is ${session.info.status}` };
+    }
+    if (session.info.status === 'failed') {
+      session.info.error = null;
     }
     // An orchestrating session whose approval tier changed must be relaunched: the Aha MCP tool
     // approval policy crosses the interactive/never boundary. Argument-sensitive Aha tools
@@ -505,6 +510,8 @@ export class AgentSessionManager {
     const attachments = input.attachments ?? [];
     const previousPolicy = info.policy;
     if (input.policy) info.policy = input.policy;
+    info.error = null;
+    info.lastTurnStatus = null;
     info.status = 'running';
     timeline.beginTurn({
       dispatchId: turnKey, prompt: display?.prompt ?? text, ...(origin ? { origin } : {}),
@@ -545,6 +552,7 @@ export class AgentSessionManager {
       // Unknown acceptance leaves the provider thread in an unknown state; do not send into it again.
       if (delivery.status === 'unknown_acceptance') {
         info.error = delivery.reason;
+        info.lastTurnStatus = 'failed';
         await driver.close();
       } else if (info.status === 'running') {
         info.status = 'idle';
@@ -559,6 +567,8 @@ export class AgentSessionManager {
     const { info, timeline } = session;
     const driver = session.driver!;
     const turnKey = `${info.id}:${++session.turns}`;
+    info.error = null;
+    info.lastTurnStatus = null;
     info.status = 'running';
     timeline.beginTurn({ dispatchId: turnKey, prompt: '/compact', commandKind: 'compact' });
     this.sessionsChanged();
@@ -567,6 +577,7 @@ export class AgentSessionManager {
       timeline.endActiveTurn('failed', delivery.reason);
       if (delivery.status === 'unknown_acceptance') {
         info.error = delivery.reason;
+        info.lastTurnStatus = 'failed';
         await driver.close();
       } else if (info.status === 'running') {
         info.status = 'idle';
@@ -1282,13 +1293,24 @@ export class AgentSessionManager {
           info.model = session.driver.effectiveModel;
           timeline.setMeta({ model: info.model });
         }
+        const turnStatus: 'completed' | 'interrupted' | 'failed' = result.stopReason === 'interrupted'
+          ? 'interrupted'
+          : (result.stopReason === 'completed' && !result.error) ? 'completed' : 'failed';
         timeline.completeTurn({
           turnId: result.turnId, stopReason: result.stopReason, usage: result.usage, error: result.error,
-          status: result.stopReason === 'completed' ? 'completed'
-            : result.stopReason === 'interrupted' ? 'interrupted' : 'failed',
+          status: turnStatus,
         });
-        if (info.status === 'running') info.status = 'idle';
-        if (result.stopReason !== 'completed' && info.queued.length) info.queuePaused = true;
+        info.lastTurnStatus = turnStatus;
+        if (info.status === 'running') {
+          if (turnStatus === 'failed') {
+            // Preserve abnormal provider turn failure instead of folding back to `idle` (P1-07 / N-1).
+            info.status = 'failed';
+            info.error = result.error ?? `回合未正常完成（${result.stopReason}）`;
+          } else {
+            info.status = 'idle';
+          }
+        }
+        if (turnStatus !== 'completed' && info.queued.length) info.queuePaused = true;
         this.sessionsChanged();
         if (!this.drainQueue(session)) this.coordinatorSettled(session);
       },
@@ -1425,7 +1447,7 @@ export class AgentSessionManager {
       .filter((session) => session.info.sessionRole === 'orchestrator' || plain.includes(session))
       .map(({ info, timeline }) => {
         const {
-          status: _status, error: _error, pendingQuestions: _questions, queued: _queued, queuePaused: _paused, goal: _goal,
+          status: _status, lastTurnStatus: _lastTurnStatus, error: _error, pendingQuestions: _questions, queued: _queued, queuePaused: _paused, goal: _goal,
           capabilities: _capabilities, ...rest
         } = info;
         return { ...rest, timeline: timeline.archive() };

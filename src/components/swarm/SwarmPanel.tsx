@@ -167,7 +167,10 @@ function WorkstreamFusedPanel({
   };
   const [chosenSwarmId, setChosenSwarmId] = useState<string | null>(null);
   const [requestedDoc, setRequestedDoc] = useState<RequestedDocTarget | null>(null);
-  const [boardEvents, setBoardEvents] = useState<WorkstreamBoardEvent[]>([]);
+  const [boardState, setBoardState] = useState<{ workstreamId: string | null; events: WorkstreamBoardEvent[] }>({
+    workstreamId: null,
+    events: [],
+  });
   const boardReqSeqRef = useRef(0);
   const boardEventsRef = useRef<WorkstreamBoardEvent[]>([]);
   const boardLastSeqRef = useRef(0);
@@ -182,6 +185,8 @@ function WorkstreamFusedPanel({
   }, []);
 
   const activeWorkstreamId = snapshot?.activeWorkstreamId ?? null;
+  // Scope rendered board/graph events strictly to the active Workstream (P1-06: zero cross-space leak).
+  const boardEvents = activeWorkstreamId && boardState.workstreamId === activeWorkstreamId ? boardState.events : [];
   const activeSpace = snapshot ?? (activeWorkstreamId ? spaces[activeWorkstreamId] : null);
   const activeWorkstream: Workstream | null = useMemo(
     () => (activeWorkstreamId && activeSpace ? activeSpace.workstreams.find((w) => w.id === activeWorkstreamId) ?? null : null),
@@ -216,8 +221,8 @@ function WorkstreamFusedPanel({
   useEffect(() => {
     boardEventsRef.current = [];
     boardLastSeqRef.current = 0;
+    setBoardState({ workstreamId: activeWorkstreamId, events: [] });
     if (!activeWorkstreamId) {
-      setBoardEvents([]);
       return;
     }
     let cancelled = false;
@@ -242,7 +247,7 @@ function WorkstreamFusedPanel({
         if (res.ok) {
           boardEventsRef.current = res.events;
           boardLastSeqRef.current = res.lastSeq;
-          setBoardEvents(res.events);
+          setBoardState({ workstreamId: activeWorkstreamId, events: res.events });
         }
       } finally {
         inFlight = false;

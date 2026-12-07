@@ -36,6 +36,7 @@ import {
   type WorkerTimelineSnapshot,
 } from '../orchestration/worker-timeline.js';
 import { prepareWorkerWorktreePlacement, removeOwnedWorkerWorktree } from '../orchestration/worker-worktree-placement.js';
+import { resolveBranchRefOid } from '../orchestration/worker-git-integration.js';
 import { autonomyProblem, effectiveMemberPolicy, hardBoundaryProblem, memberNetwork } from '../swarm/swarm-autonomy.js';
 import type { SwarmMember, SwarmSession } from '../swarm/swarm-types.js';
 import { workstreamToolsForRole } from './workstream-permissions.js';
@@ -103,7 +104,7 @@ export interface WorkstreamDriverLaunchSpec {
   workstreamId: string;
   agentId: string;
   handle: string;
-  role: 'task-agent' | 'listener';
+  role: 'task-agent' | 'listener' | 'blind-reviewer';
   cliId: string;
   cwd: string;
   policy: AgentSessionPolicy;
@@ -221,6 +222,7 @@ export interface WorkstreamAgentRunnerDeps {
   onPermissionRequest?: (request: PendingPermissionRequest) => void;
   onPermissionSettled?: (request: PendingPermissionRequest, decision: 'accept' | 'decline', via: string) => void;
   onTurnEnded?: (agent: WorkstreamAgent, result: AgentTurnResult) => void;
+  onUnexpectedExit?: (agent: WorkstreamAgent, reason: string) => void;
   onDeliveryFailed?: (agent: WorkstreamAgent, delivery: Exclude<TurnDelivery, { status: 'accepted' }>) => void;
   /** Live timeline patches of a sub-agent (the desktop coalesces them for the renderer). */
   onTimelinePatch?: (change: WorkerTimelineChange) => void;
@@ -402,14 +404,27 @@ export class WorkstreamAgentRunner {
   }
 
   /** Removes an archived agent's own worktree (refuses uncommitted work unless the caller forces elsewhere). */
-  async removeWorkspace(workstream: Workstream, agent: WorkstreamAgent): Promise<void> {
+  async removeWorkspace(
+    workstream: Workstream,
+    agent: WorkstreamAgent,
+    opts?: { allowSquashCasDelete?: boolean; expectedBranchOid?: string | null },
+  ): Promise<void> {
     if (agent.workspaceMode !== 'worktree' || !agent.worktreePath) return;
     const repoRoot = this.repoRoot(workstream, agent.repoId);
     if (this.deps.removeWorktree) return this.deps.removeWorktree(agent, repoRoot);
     const deleteBranch = agent.ownsBranch ? agent.branch : null;
+    // Resolve the actual current branch HEAD instead of stale `agent.baseCommit` so clean owned branches
+    // with integrated/merged commits are deleted safely via CAS or `git branch -d` (P2-05).
+    const expectedBranchOid = deleteBranch
+      ? (opts?.expectedBranchOid ?? await resolveBranchRefOid(repoRoot, deleteBranch) ?? agent.baseCommit)
+      : null;
     const removed = await removeOwnedWorkerWorktree({
-      worktreePath: agent.worktreePath, repoRootPath: repoRoot, force: false,
-      deleteBranch, expectedBranchOid: agent.baseCommit,
+      worktreePath: agent.worktreePath,
+      repoRootPath: repoRoot,
+      force: false,
+      deleteBranch,
+      expectedBranchOid,
+      allowSquashCasDelete: opts?.allowSquashCasDelete,
     });
     if (!removed.removed && existsSync(agent.worktreePath)) {
       throw new WorkstreamError('operation_rejected', `无法删除 @${agent.handle} 的 worktree：${agent.worktreePath}`);
@@ -590,7 +605,11 @@ export class WorkstreamAgentRunner {
   ): AgentRuntime {
     if (!this.deps.launchDriver) throw new Error('子 Agent 驱动尚未接线（W2a）。');
     const credentials = this.deps.issueCredentials(agent);
-    const role = agent.role === 'listener' ? 'listener' : 'task-agent';
+    const role = agent.role === 'listener'
+      ? 'listener'
+      : agent.role === 'blind-reviewer'
+        ? 'blind-reviewer'
+        : 'task-agent';
     let rt: AgentRuntime | null = null;
     const live = () => rt !== null && !rt.stopping && this.runtimes.get(agent.id) === rt;
     const events: AgentSessionEvents = {
@@ -614,7 +633,8 @@ export class WorkstreamAgentRunner {
     try {
       driver = this.deps.launchDriver({
         workstreamId: workstream.id, agentId: agent.id, handle: agent.handle, role, cliId: agent.cliId, cwd: agent.cwd,
-        policy: driverPolicy, network, credentials, approvedTools: [...workstreamToolsForRole(role)], requiredTool: 'SendMessage',
+        policy: driverPolicy, network, credentials, approvedTools: [...workstreamToolsForRole(role)],
+        requiredTool: role === 'blind-reviewer' ? 'post_message' : 'SendMessage',
         developerInstructions: this.preamble(workstream, agent, policy), resumeSessionId, events,
       });
     } catch (error) {
@@ -743,6 +763,12 @@ export class WorkstreamAgentRunner {
     if (!agent || agent.archived === 'computer-deleted' || this.deps.store.isWorkstreamReadOnly(rt.workstreamId)) return;
     if (midTurn) this.deps.store.markAgentOutcomeUnknown(rt.workstreamId, agentId, `${agent.cliId} 进程在本轮中退出：${reason}`);
     else if (agent.status !== 'idle' || agent.waitingOn) this.deps.store.updateAgent(rt.workstreamId, agentId, { status: 'idle', waitingOn: null, lastError: reason });
+    const latest = this.deps.store.getAgent(rt.workstreamId, agentId) ?? agent;
+    try {
+      this.deps.onUnexpectedExit?.(latest, reason);
+    } catch (error) {
+      console.warn('[workstream] unexpected-exit listener failed:', error);
+    }
   }
 
   private release(waiters: Map<string, Array<() => void>>, agentId: string): void {
@@ -900,7 +926,9 @@ export class WorkstreamAgentRunner {
     if (agent.readOnly) {
       if (isFileWritePermissionTool(facts.toolName)) return { kind: 'decline', reason: 'this agent is read-only', hard: true };
       const verdict = evaluatePermissionRequest(facts, { settings: READ_ONLY_POLICY, worktreePath: agent.cwd, verificationCommands: [] });
-      return verdict.decision === 'allow' ? { kind: 'accept' } : { kind: 'hold', reason: verdict.reason, key };
+      if (verdict.decision === 'allow') return { kind: 'accept' };
+      if (agent.role === 'blind-reviewer') return { kind: 'decline', reason: verdict.reason, hard: true };
+      return { kind: 'hold', reason: verdict.reason, key };
     }
     const grants = this.grants.get(agent.id);
     if (key && grants?.has(key)) {
@@ -1049,7 +1077,7 @@ export class WorkstreamAgentRunner {
       // `close()` resolving (or `alive` turning false) is not proof: wait for the OS exit itself.
       if (!await waitForProcessExit(rt.driver, EXIT_CONFIRM_MS)) {
         const detail = closeError instanceof Error ? `：${closeError.message}` : '';
-        throw new WorkstreamError('operation_rejected', `无法确认 Agent 进程已退出${detail}；写入栅栏保持关闭，请人工确认进程已结束或重启应用后再继续。`, { reason: 'stop_unconfirmed' });
+        throw new WorkstreamError('operation_rejected', `无法确认 Agent 进程已退出${detail}；写入栅栏保持关闭，请先在系统进程管理器中人工确认并结束残留进程后再继续。`, { reason: 'stop_unconfirmed' });
       }
       if (this.runtimes.get(agentId) === rt) this.runtimes.delete(agentId);
       rt.turnKey = null;
@@ -1176,7 +1204,7 @@ export class WorkstreamAgentRunner {
     }));
     // Never clear the table on a failed shutdown: what is left may still be writing.
     if (unconfirmed.length) {
-      throw new WorkstreamError('operation_rejected', `关闭时无法确认 ${unconfirmed.length} 个子 Agent 进程已退出：${unconfirmed.join(', ')}；请人工确认残留进程已结束或重启应用后再继续。`, { reason: 'stop_unconfirmed', agentIds: unconfirmed });
+      throw new WorkstreamError('operation_rejected', `关闭时无法确认 ${unconfirmed.length} 个子 Agent 进程已退出：${unconfirmed.join(', ')}；写入栅栏保持关闭，请先在系统进程管理器中人工确认并结束残留进程后再继续。`, { reason: 'stop_unconfirmed', agentIds: unconfirmed });
     }
   }
 }

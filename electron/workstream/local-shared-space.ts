@@ -32,6 +32,8 @@ export const DEFAULT_SPACE_DOC_READ_MAX_BYTES = 24 * 1024;
 export interface SpaceDocTextReadOptions {
   /** 1-based start line for segmented reading. */
   offsetLine?: number;
+  /** 0-based UTF-8 byte offset within `offsetLine`, used to continue reading lines longer than `maxBytes`. */
+  offsetByte?: number;
   /** Maximum number of lines to return when reading a segment. */
   limitLines?: number;
   /** Hard UTF-8 byte cap for the returned content (default 24 KiB). */
@@ -49,6 +51,8 @@ export interface SpaceDocTextReadResult {
   endLine: number;
   hasMore: boolean;
   nextOffsetLine: number | null;
+  /** Non-null when `nextOffsetLine` continues mid-line because a single line exceeded `maxBytes`. */
+  nextOffsetByte?: number | null;
   guidance?: string;
 }
 
@@ -89,22 +93,69 @@ function requirePositiveInt(value: number | undefined, field: string): number | 
   return value;
 }
 
+function requireNonNegativeInt(value: number | undefined, field: string): number | undefined {
+  if (value === undefined) return undefined;
+  if (!Number.isFinite(value) || !Number.isInteger(value) || value < 0) {
+    throw new WorkstreamError('invalid_argument', `${field} 必须是 >= 0 的整数（收到 ${String(value)}）。`);
+  }
+  return value;
+}
+
+/** Slices one line starting at UTF-8 byte offset `offsetByte` without splitting a multi-byte code point (P2-04). */
+function sliceUtf8LineFromOffset(
+  line: string,
+  offsetByte: number,
+  maxBytes: number,
+): { chunk: string; chunkBytes: number; nextOffsetByte: number | null } {
+  const totalLineBytes = Buffer.byteLength(line, 'utf8');
+  if (offsetByte >= totalLineBytes) {
+    return { chunk: '', chunkBytes: 0, nextOffsetByte: null };
+  }
+  if (offsetByte === 0 && totalLineBytes <= maxBytes) {
+    return { chunk: line, chunkBytes: totalLineBytes, nextOffsetByte: null };
+  }
+  let pos = 0;
+  let chunk = '';
+  let chunkBytes = 0;
+  for (const ch of line) {
+    const len = Buffer.byteLength(ch, 'utf8');
+    if (pos + len <= offsetByte) {
+      pos += len;
+      continue;
+    }
+    if (pos < offsetByte) {
+      // Unaligned caller offset landed mid-codepoint: advance to the next codepoint boundary.
+      pos += len;
+      continue;
+    }
+    if (chunkBytes + len > maxBytes) {
+      return { chunk, chunkBytes, nextOffsetByte: pos };
+    }
+    chunk += ch;
+    chunkBytes += len;
+    pos += len;
+  }
+  return { chunk, chunkBytes, nextOffsetByte: pos < totalLineBytes ? pos : null };
+}
+
 /**
  * Formats a Shared File Space text document read under the §5.2.2 context budget:
  * - small documents (≤ 24 KiB) without line range return full `content`;
  * - documents > 24 KiB without line range return a head/tail preview, `totalLines`, and
  *   `offsetLine` / `limitLines` segmented-reading guidance instead of flooding the context;
- * - segmented reads (`offsetLine` / `limitLines`) return the requested line slice, still bounded by `maxBytes`.
+ * - segmented reads (`offsetLine` / `limitLines` / `offsetByte`) return the requested slice,
+ *   still bounded by `maxBytes`, and expose `nextOffsetByte` when a single line exceeds `maxBytes`.
  */
 export function formatSpaceDocTextRead(text: string, opts: SpaceDocTextReadOptions = {}): SpaceDocTextReadResult {
   const offsetLine = requirePositiveInt(opts.offsetLine, 'offsetLine');
+  const offsetByte = requireNonNegativeInt(opts.offsetByte, 'offsetByte');
   const limitLines = requirePositiveInt(opts.limitLines, 'limitLines');
   const maxBytes = Math.max(512, opts.maxBytes ?? DEFAULT_SPACE_DOC_READ_MAX_BYTES);
   const pathLabel = opts.path ?? '<path>';
   const lines = text === '' ? [] : text.split(/\r?\n/);
   const totalLines = lines.length;
   const totalBytes = Buffer.byteLength(text, 'utf8');
-  const segmented = offsetLine !== undefined || limitLines !== undefined;
+  const segmented = offsetLine !== undefined || limitLines !== undefined || offsetByte !== undefined;
 
   if (!segmented && totalBytes <= maxBytes) {
     return {
@@ -116,6 +167,7 @@ export function formatSpaceDocTextRead(text: string, opts: SpaceDocTextReadOptio
       endLine: totalLines,
       hasMore: false,
       nextOffsetLine: null,
+      nextOffsetByte: null,
     };
   }
 
@@ -161,22 +213,40 @@ export function formatSpaceDocTextRead(text: string, opts: SpaceDocTextReadOptio
       endLine: headLines.length,
       hasMore: true,
       nextOffsetLine,
+      nextOffsetByte: null,
       guidance,
     };
   }
 
-  // Segmented read (`offsetLine` and/or `limitLines`).
+  // Segmented read (`offsetLine`, `limitLines`, and optional intra-line `offsetByte`).
   const startIdx = Math.min(totalLines, (offsetLine ?? 1) - 1);
   const requestedEndIdx = limitLines !== undefined ? Math.min(totalLines, startIdx + limitLines) : totalLines;
   const taken: string[] = [];
   let bytes = 0;
   let truncatedByBudget = false;
+  let lineContinuation: { line: number; nextOffsetByte: number } | null = null;
   for (let i = startIdx; i < requestedEndIdx; i += 1) {
     const line = lines[i]!;
+    if (i === startIdx && ((offsetByte ?? 0) > 0 || Buffer.byteLength(line, 'utf8') > maxBytes)) {
+      const sliced = sliceUtf8LineFromOffset(line, offsetByte ?? 0, maxBytes);
+      taken.push(sliced.chunk);
+      bytes += sliced.chunkBytes;
+      if (sliced.nextOffsetByte !== null) {
+        truncatedByBudget = true;
+        lineContinuation = { line: startIdx + 1, nextOffsetByte: sliced.nextOffsetByte };
+        break;
+      }
+      continue;
+    }
     const add = Buffer.byteLength(line, 'utf8') + (taken.length > 0 ? 1 : 0);
     if (bytes + add > maxBytes) {
       if (taken.length === 0) {
-        taken.push(sliceUtf8Prefix(line, maxBytes));
+        const sliced = sliceUtf8LineFromOffset(line, 0, maxBytes);
+        taken.push(sliced.chunk);
+        bytes += sliced.chunkBytes;
+        if (sliced.nextOffsetByte !== null) {
+          lineContinuation = { line: i + 1, nextOffsetByte: sliced.nextOffsetByte };
+        }
       }
       truncatedByBudget = true;
       break;
@@ -185,13 +255,20 @@ export function formatSpaceDocTextRead(text: string, opts: SpaceDocTextReadOptio
     bytes += add;
   }
   const actualEndIdx = startIdx + taken.length;
-  const hasMore = actualEndIdx < totalLines;
-  const nextOffsetLine = hasMore ? actualEndIdx + 1 : null;
-  const guidance = truncatedByBudget
-    ? `本次分段读取达到 ${maxBytes} 字节上限，已返回第 ${startIdx + 1}-${actualEndIdx} 行（共 ${totalLines} 行）。${nextOffsetLine ? `继续读取请传 offsetLine=${nextOffsetLine}。` : ''}`
-    : hasMore
-      ? `已返回第 ${startIdx + 1}-${actualEndIdx} 行（共 ${totalLines} 行）。继续读取请传 offsetLine=${nextOffsetLine}。`
-      : undefined;
+  const hasMore = lineContinuation !== null || actualEndIdx < totalLines;
+  const nextOffsetLine = lineContinuation !== null
+    ? lineContinuation.line
+    : actualEndIdx < totalLines
+      ? actualEndIdx + 1
+      : null;
+  const nextOffsetByte = lineContinuation?.nextOffsetByte ?? null;
+  const guidance = lineContinuation
+    ? `本次分段读取达到 ${maxBytes} 字节上限（第 ${lineContinuation.line} 行超出单次预算），已返回该行部分内容（共 ${totalLines} 行）。继续读取该行剩余内容请传 offsetLine=${nextOffsetLine}, offsetByte=${nextOffsetByte}。`
+    : truncatedByBudget
+      ? `本次分段读取达到 ${maxBytes} 字节上限，已返回第 ${startIdx + 1}-${actualEndIdx} 行（共 ${totalLines} 行）。${nextOffsetLine ? `继续读取请传 offsetLine=${nextOffsetLine}。` : ''}`
+      : hasMore
+        ? `已返回第 ${startIdx + 1}-${actualEndIdx} 行（共 ${totalLines} 行）。继续读取请传 offsetLine=${nextOffsetLine}。`
+        : undefined;
 
   return {
     content: taken.join('\n'),
@@ -202,6 +279,7 @@ export function formatSpaceDocTextRead(text: string, opts: SpaceDocTextReadOptio
     endLine: taken.length > 0 ? actualEndIdx : 0,
     hasMore,
     nextOffsetLine,
+    nextOffsetByte,
     ...(guidance ? { guidance } : {}),
   };
 }

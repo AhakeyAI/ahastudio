@@ -92,7 +92,10 @@ export function SwarmLandingGate({
   const [armed, setArmed] = useState(false);
 
   const gateHead = resolved?.gate.headCommit ?? null;
-  const gateTargetKey = resolved ? `${resolved.targetType}:${resolved.targetId}` : null;
+  // Include workstreamId so switching between identical TASK-N ids in different Workstreams always disarms (P2-06).
+  const gateTargetKey = resolved
+    ? `${workstreamContext?.workstreamId ?? 's2'}:${resolved.targetType}:${resolved.targetId}`
+    : null;
 
   // Disarm confirmation whenever the target or headCommit drifts (I6).
   useEffect(() => {

@@ -200,7 +200,7 @@ const TOOL_DEFS = {
     },
   },
   SpaceDoc: {
-    description: 'Shared File Space. action: list (prefix?) | read (path, offsetLine?, limitLines?; reads over 24 KiB return head/tail preview, totalLines and pagination guidance) | write (path, content or contentBase64, mime?, expectedVersion required when the doc exists) | edit (path, oldText, newText, baseVersion?) | comment (path, body, anchorText?).',
+    description: 'Shared File Space. action: list (prefix?) | read (path, offsetLine?, offsetByte?, limitLines?; reads over 24 KiB return head/tail preview, totalLines and pagination guidance) | write (path, content or contentBase64, mime?, expectedVersion required when the doc exists) | edit (path, oldText, newText, baseVersion?) | comment (path, body, anchorText?).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -208,6 +208,7 @@ const TOOL_DEFS = {
         path: { type: 'string' },
         prefix: { type: 'string' },
         offsetLine: { type: 'integer', description: '1-based start line for segmented text reads.' },
+        offsetByte: { type: 'integer', description: '0-based UTF-8 byte offset within offsetLine when continuing an oversized line.' },
         limitLines: { type: 'integer', description: 'Max lines to return for segmented text reads.' },
         content: { type: 'string' },
         contentBase64: { type: 'string' },
@@ -311,10 +312,10 @@ const TOOL_DEFS = {
     },
   },
   publish_to_main: {
-    description: 'Ask the host to publish the nested Swarm integration branch to the local target branch after verification and the exit blind review; the person confirms. confirmHead relays the person\'s confirmation given in this turn. Never pushes.',
+    description: 'Ask the host to publish a nested Swarm integration branch or standalone local-main task (pass taskId) to the local target branch after verification and the exit blind review; the person confirms. confirmHead relays the person\'s confirmation given in this turn. Never pushes.',
     inputSchema: {
       type: 'object',
-      properties: { summary: { type: 'string' }, skipBlindReviewReason: { type: 'string' }, confirmHead: { type: 'string' } },
+      properties: { taskId: { type: 'string' }, summary: { type: 'string' }, skipBlindReviewReason: { type: 'string' }, confirmHead: { type: 'string' } },
     },
   },
 };

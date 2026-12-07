@@ -1239,15 +1239,9 @@ export function summarizeLandingGate(target: ResolvedLandingGateTarget): Normali
   const record = target.targetType === 'task'
     ? (latestMatching && (!byId || latestMatching.createdAt >= byId.createdAt) ? latestMatching : byId)
     : (byId ?? latestMatching);
-  const inferredPassed =
-    !record &&
-    Boolean(gate.verificationId) &&
-    (gate.status === 'blind_reviewing' ||
-      gate.status === 'ready' ||
-      gate.status === 'awaiting_confirmation' ||
-      gate.status === 'published');
+  // I6: never infer `passed` from a bare `gate.verificationId` when no persisted verification record backs it.
   const verificationStatus: NormalizedGateSummary['verification']['status'] =
-    record?.status ?? (gate.status === 'verifying' ? 'running' : inferredPassed ? 'passed' : 'none');
+    record?.status ?? (gate.status === 'verifying' ? 'running' : 'none');
   const findings = gate.blindReviewFindings ?? [];
   const landed = target.posts.length > 0
     ? target.posts.filter((p) => p.from === 'host' && /^\s*\[landed\]/.test(p.text)).length

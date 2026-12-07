@@ -18,7 +18,7 @@ import type {
   WorkstreamTaskStatus,
 } from '../types';
 
-export type TransportResult<T> = ({ ok: true } & T) | { ok: false; error: string };
+export type TransportResult<T> = ({ ok: true } & T) | { ok: false; error: string; disabled?: boolean };
 
 /**
  * Everything the Workstream UI reads and does, independent of how it travels
