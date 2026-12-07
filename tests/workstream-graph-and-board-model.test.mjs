@@ -505,80 +505,26 @@ test('SwarmGraph projection: star task-agents + nested Swarm sub-hive + taskFilt
   assert.deepEqual(hideArch.groups.map((g) => g.key), ['TASK-2']);
 });
 
-test('SwarmLandingGate conditional visibility (§7.5): local-main only, hides none/pr-only/no-changes, supports standalone task & nested Swarm', () => {
-  const ws = makeWorkstream();
-  const readyGate = makeGate({ status: 'awaiting_confirmation', headCommit: 'abcdef1234567890', blindReviewStatus: 'passed' });
-  const swarmDetailReady = {
-    session: makeSwarmSession({ landingGate: readyGate }),
-    verifications: [],
-    posts: [],
-    readOnly: false,
-  };
-  const swarmDetailEmpty = {
-    session: makeSwarmSession({ integrationBranch: null, landingGate: makeGate() }),
-    verifications: [],
-    posts: [],
-    readOnly: false,
-  };
+test('D7: task worktree shortcuts list isolated worktrees and the host landing-gate view models are gone', () => {
+  assert.equal(m.resolveVisibleLandingGate, undefined);
+  assert.equal(m.summarizeLandingGate, undefined);
 
-  // 1. S2 rollback mode (`workstreamMode: false`): always visible when a Swarm is loaded, even with idle gate.
-  const s2 = m.resolveVisibleLandingGate({ workstreamMode: false, readOnly: false, workstream: null, tasks: [], swarmDetail: swarmDetailEmpty });
-  assert.equal(s2?.targetType, 'swarm');
-  assert.equal(m.summarizeLandingGate(s2).canConfirm, false);
-
-  // 2. Workstream mode: `none` and `pr-only` tasks are strictly HIDDEN.
-  const noneTask = makeTask('TASK-1', { deliveryTarget: 'none', landingGate: readyGate });
-  const prTask = makeTask('TASK-2', { deliveryTarget: 'pr-only', landingGate: readyGate });
-  assert.equal(
-    m.resolveVisibleLandingGate({ workstreamMode: true, readOnly: false, workstream: ws, tasks: [noneTask, prTask] }),
-    null,
+  const task = makeTask('TASK-4', { assigneeAgentId: 'a_dev', deliveryTarget: 'local-main' });
+  const agents = [
+    makeAgent('a_dev', 'dev', { taskId: 'TASK-4' }),
+    makeAgent('a_det', 'detached', { taskId: 'TASK-4', worktreePath: '/wt/detached', branch: null }),
+    makeAgent('a_gone', 'gone', { taskId: 'TASK-4', archived: 'computer-deleted', worktreePath: '/wt/gone' }),
+    makeAgent('a_kept', 'kept', { taskId: 'TASK-4', archived: 'computer-kept', worktreePath: '/wt/kept', branch: 'aha/kept' }),
+    makeAgent('a_inherit', 'inherit', { taskId: 'TASK-4', workspaceMode: 'inherit', worktreePath: null, branch: null }),
+    makeAgent('a_other', 'other', { taskId: 'TASK-5' }),
+  ];
+  const refs = m.taskWorktreeRefs(task, agents);
+  assert.deepEqual(
+    refs.map((r) => [r.handle, r.branch, r.worktreePath, r.archived]),
+    [['dev', 'aha/dev', '/wt/dev', false], ['detached', null, '/wt/detached', false], ['kept', 'aha/kept', '/wt/kept', true]],
+    'deleted worktrees, non-worktree agents and other tasks never get a shortcut',
   );
-  // Explicitly selecting a `pr-only` task hides the gate even if another Swarm exists.
-  assert.equal(
-    m.resolveVisibleLandingGate({
-      workstreamMode: true, readOnly: false, workstream: ws, tasks: [prTask], selectedTaskId: 'TASK-2', swarmDetail: swarmDetailReady,
-    }),
-    null,
-  );
-
-  // 3. Workstream mode: `local-main` task WITHOUT integration changes is HIDDEN.
-  const noChangesTask = makeTask('TASK-3', { deliveryTarget: 'local-main', landingGate: makeGate() });
-  assert.equal(
-    m.resolveVisibleLandingGate({ workstreamMode: true, readOnly: false, workstream: ws, tasks: [noChangesTask], selectedTaskId: 'TASK-3' }),
-    null,
-  );
-
-  // 4. Workstream mode: standalone `local-main` task WITH changes shows `targetType: 'task'` and real agent branch.
-  const standaloneReady = makeTask('TASK-4', { deliveryTarget: 'local-main', assigneeAgentId: 'a_dev', repoId: 'repo_docs', landingGate: readyGate });
-  const devAgent = makeAgent('a_dev', 'dev', { taskId: 'TASK-4', branch: 'aha/task-4-docs' });
-  const resolvedTask = m.resolveVisibleLandingGate({
-    workstreamMode: true, readOnly: false, workstream: ws, tasks: [standaloneReady], agents: [devAgent], selectedTaskId: 'TASK-4',
-  });
-  assert.equal(resolvedTask?.targetType, 'task');
-  assert.equal(resolvedTask?.targetId, 'TASK-4');
-  assert.equal(resolvedTask?.targetBranch, 'trunk');
-  assert.equal(resolvedTask?.integrationBranch, 'aha/task-4-docs');
-  const taskSummary = m.summarizeLandingGate(resolvedTask);
-  assert.equal(taskSummary.canConfirm, true);
-  assert.equal(taskSummary.stage, '等待确认合入');
-
-  // 5. Workstream mode: nested Swarm task with `local-main` and changes shows `targetType: 'swarm'`.
-  const swarmTask = makeTask('TASK-5', { deliveryTarget: 'local-main', executionMode: 'swarm', swarmSessionId: 'sw_1' });
-  const resolvedSwarm = m.resolveVisibleLandingGate({
-    workstreamMode: true, readOnly: false, workstream: ws, tasks: [swarmTask], swarmDetail: swarmDetailReady,
-  });
-  assert.equal(resolvedSwarm?.targetType, 'swarm');
-  assert.equal(resolvedSwarm?.targetId, 'sw_1');
-  assert.equal(m.summarizeLandingGate(resolvedSwarm).canConfirm, true);
-
-  // Nested Swarm whose owning task has `deliveryTarget: 'pr-only'` is hidden!
-  const prSwarmTask = makeTask('TASK-6', { deliveryTarget: 'pr-only', executionMode: 'swarm', swarmSessionId: 'sw_1' });
-  assert.equal(
-    m.resolveVisibleLandingGate({
-      workstreamMode: true, readOnly: false, workstream: ws, tasks: [prSwarmTask], swarmDetail: swarmDetailReady,
-    }),
-    null,
-  );
+  assert.deepEqual(m.taskWorktreeRefs(makeTask('TASK-6'), agents), []);
 });
 
 test('Persistence banners: surfaces Workstream + Orchestration higher-version read-only downgrade and backup recovery', () => {
@@ -676,7 +622,7 @@ test('W2b review regressions: incremental board pagination >200 & >500 tail, cro
   assert.equal(m.formatSpaceActorLabel('wsa_unknown', wsBAgents), 'wsa_unknown');
 });
 
-test('W2b review regressions (round 2): requestedDoc consume-once, Swarm channel reset, detached-HEAD canVerify & standalone verification status', () => {
+test('W2b review regressions (round 2): requestedDoc consume-once and Swarm channel reset', () => {
   // 1. requestedDoc consumes once and never replays on Docs tab remount or Workstream switch.
   const req1 = { workstreamId: 'ws_1', path: 'setup-notes/env.md', heading: 'ports', nonce: 1 };
   assert.equal(m.matchRequestedDocForWorkstream(req1, 'ws_2'), null, 'foreign Workstream must not consume ws_1 doc request');
@@ -703,156 +649,9 @@ test('W2b review regressions (round 2): requestedDoc consume-once, Swarm channel
   assert.equal(m.resolveComposerChannel('frontend', ['main', 'frontend']), 'frontend');
   assert.equal(m.resolveComposerChannel('frontend', []), 'main');
 
-  // 3. Standalone task on detached HEAD (worktreePath without branch) keeps Verify button enabled (`canVerify: true`).
-  const ws = makeWorkstream();
-  const head = 'abcdef1234567890abcdef1234567890abcdef12';
-  const detachedAgent = makeAgent('a_det', 'det', {
-    taskId: 'TASK-8',
-    workspaceMode: 'worktree',
-    worktreePath: '/wt/detached',
-    branch: null,
-  });
-  const detachedTask = makeTask('TASK-8', {
-    deliveryTarget: 'local-main',
-    assigneeAgentId: null, // resolved via taskId fallback too!
-    landingGate: makeGate({ status: 'awaiting_confirmation', headCommit: head, verificationId: 'wsver_1' }),
-  });
-
-  // 3a. Live `scope: 'worker'` verification record from WorkstreamSnapshot is matched and displayed.
-  const workerPassed = {
-    id: 'wsver_1',
-    scope: 'worker',
-    runId: 'ws_1',
-    dispatchId: 'a_det',
-    snapshotOid: head,
-    repoRootPath: '/repo/app',
-    status: 'passed',
-    results: [{ name: 'test', command: 'npm test', required: true, exitCode: 0, timedOut: false, durationMs: 1200, outputTail: '' }],
-    createdAt: '2026-12-06T10:00:00.000Z',
-    startedAt: '2026-12-06T10:00:01.000Z',
-    endedAt: '2026-12-06T10:00:02.000Z',
-    announcedAt: '2026-12-06T10:00:02.000Z',
-    hostId: 'local',
-  };
-  const resolvedDetached = m.resolveVisibleLandingGate({
-    workstreamMode: true,
-    readOnly: false,
-    workstream: ws,
-    tasks: [detachedTask],
-    agents: [detachedAgent],
-    verifications: [workerPassed],
-    selectedTaskId: 'TASK-8',
-  });
-  assert.equal(resolvedDetached?.targetType, 'task');
-  assert.equal(resolvedDetached?.integrationBranch, null);
-  assert.equal(resolvedDetached?.canVerify, true, 'detached HEAD worktree stays verifiable');
-  const summaryWithRecord = m.summarizeLandingGate(resolvedDetached);
-  assert.equal(summaryWithRecord.verification.status, 'passed');
-  assert.equal(summaryWithRecord.verification.record?.id, 'wsver_1');
-
-  // 3b. A newer rerun record for the same agent & head supersedes an older gate.verificationId.
-  const workerRerunRunning = {
-    ...workerPassed,
-    id: 'wsver_2',
-    status: 'running',
-    results: [],
-    createdAt: '2026-12-06T10:05:00.000Z',
-  };
-  const resolvedRerun = m.resolveVisibleLandingGate({
-    workstreamMode: true,
-    readOnly: false,
-    workstream: ws,
-    tasks: [detachedTask],
-    agents: [detachedAgent],
-    verifications: [workerPassed, workerRerunRunning],
-    selectedTaskId: 'TASK-8',
-  });
-  const summaryRerun = m.summarizeLandingGate(resolvedRerun);
-  assert.equal(summaryRerun.verification.status, 'running');
-  assert.equal(summaryRerun.verification.record?.id, 'wsver_2');
-
-  // 3c. P1-03 / I6: with empty verifications[], a bare gate.verificationId MUST NEVER infer 'passed' — it reports 'none'.
-  const resolvedRestarted = m.resolveVisibleLandingGate({
-    workstreamMode: true,
-    readOnly: false,
-    workstream: ws,
-    tasks: [detachedTask],
-    agents: [detachedAgent],
-    verifications: [],
-    selectedTaskId: 'TASK-8',
-  });
-  const summaryRestarted = m.summarizeLandingGate(resolvedRestarted);
-  assert.equal(summaryRestarted.verification.status, 'none');
-  assert.equal(summaryRestarted.verification.record, null);
-
-  // 3d. Deleted or read-only agent cannot be verified.
-  const deletedAgent = makeAgent('a_gone', 'gone', { taskId: 'TASK-8', archived: 'computer-deleted', branch: null });
-  const resolvedDeleted = m.resolveVisibleLandingGate({
-    workstreamMode: true,
-    readOnly: false,
-    workstream: ws,
-    tasks: [detachedTask],
-    agents: [deletedAgent],
-    selectedTaskId: 'TASK-8',
-  });
-  assert.equal(resolvedDeleted?.canVerify, false);
 });
 
-test('W2b review regressions (round 3): summarizeLandingGate blocks confirm on failed/running verify or rejected blind review, and archived agent filter matches', () => {
-  const ws = makeWorkstream();
-  const head = 'abcdef1234567890abcdef1234567890abcdef12';
-  const agent = makeAgent('a_1', 'dev', { taskId: 'TASK-9', branch: 'aha/dev', worktreePath: '/wt/dev' });
-  const task = makeTask('TASK-9', {
-    deliveryTarget: 'local-main',
-    assigneeAgentId: 'a_1',
-    landingGate: makeGate({ status: 'awaiting_confirmation', headCommit: head, verificationId: 'wsver_pass' }),
-  });
-
-  const makeVer = (id, status, createdAt) => ({
-    id, scope: 'worker', runId: 'ws_1', dispatchId: 'a_1', snapshotOid: head, repoRootPath: '/repo/app',
-    status, results: [], createdAt, startedAt: createdAt, endedAt: createdAt, announcedAt: createdAt, hostId: 'local',
-  });
-
-  // Running or failed verification blocks canConfirm even while gate.status === 'awaiting_confirmation'.
-  for (const badStatus of ['queued', 'running', 'failed', 'error', 'interrupted']) {
-    const resolved = m.resolveVisibleLandingGate({
-      workstreamMode: true, readOnly: false, workstream: ws, tasks: [task], agents: [agent],
-      verifications: [makeVer('wsver_pass', 'passed', '2026-12-06T10:00:00.000Z'), makeVer('wsver_bad', badStatus, '2026-12-06T10:05:00.000Z')],
-      selectedTaskId: 'TASK-9',
-    });
-    const summary = m.summarizeLandingGate(resolved);
-    assert.equal(summary.verification.status, badStatus);
-    assert.equal(summary.canConfirm, false, `canConfirm must be false when verification is ${badStatus}`);
-  }
-
-  // Demoted idle gate after restart (verifications empty) must NEVER infer passed.
-  const demotedTask = makeTask('TASK-9', {
-    deliveryTarget: 'local-main',
-    assigneeAgentId: 'a_1',
-    landingGate: makeGate({ status: 'idle', headCommit: head, verificationId: 'wsver_bad' }),
-  });
-  const afterRestartDemoted = m.summarizeLandingGate(m.resolveVisibleLandingGate({
-    workstreamMode: true, readOnly: false, workstream: ws, tasks: [demotedTask], agents: [agent],
-    verifications: [], selectedTaskId: 'TASK-9',
-  }));
-  assert.equal(afterRestartDemoted.verification.status, 'none');
-  assert.equal(afterRestartDemoted.canConfirm, false);
-
-  // Rejected or running blind review blocks canConfirm.
-  for (const blindStatus of ['rejected', 'running']) {
-    const blindTask = makeTask('TASK-9', {
-      deliveryTarget: 'local-main',
-      assigneeAgentId: 'a_1',
-      landingGate: makeGate({ status: 'awaiting_confirmation', headCommit: head, verificationId: 'wsver_pass', blindReviewStatus: blindStatus }),
-    });
-    const summary = m.summarizeLandingGate(m.resolveVisibleLandingGate({
-      workstreamMode: true, readOnly: false, workstream: ws, tasks: [blindTask], agents: [agent],
-      verifications: [makeVer('wsver_pass', 'passed', '2026-12-06T10:00:00.000Z')],
-      selectedTaskId: 'TASK-9',
-    }));
-    assert.equal(summary.canConfirm, false, `canConfirm must be false when blind review is ${blindStatus}`);
-  }
-
+test('W2b review regressions (round 3): archived agent filter matches tasks linked by taskId or session link', () => {
   // Explicitly filtering Overview tasks by an archived agent returns tasks linked via taskId/session link.
   const archivedAgent = makeAgent('a_old', 'old-dev', { archived: 'computer-kept', taskId: 'TASK-10' });
   const tLinked = makeTask('TASK-10', { assigneeAgentId: null, links: [{ kind: 'session', sessionId: 'a_old' }] });
@@ -864,11 +663,11 @@ test('W2b review regressions (round 3): summarizeLandingGate blocks confirm on f
   assert.deepEqual(filteredArchived.map((t) => t.id), ['TASK-10']);
 });
 
-test('P1-06 & P2-06: SwarmPanel scopes board events strictly by activeWorkstreamId and SwarmLandingGate includes workstreamId in armed reset key', () => {
+test('P1-06 & D7: SwarmPanel scopes board events strictly by activeWorkstreamId and the fused Workstream view mounts no SwarmLandingGate', () => {
   const swarmPanelSrc = readFileSync(new URL('../src/components/swarm/SwarmPanel.tsx', import.meta.url), 'utf8');
   assert.match(swarmPanelSrc, /boardState\.workstreamId === activeWorkstreamId \? boardState\.events : \[\]/, 'P1-06: rendered board events are strictly gated by activeWorkstreamId');
   assert.match(swarmPanelSrc, /setBoardState\(\{\s*workstreamId:\s*activeWorkstreamId,\s*events:\s*\[\]\s*\}\)/, 'P1-06: switching Workstreams clears boardState synchronously before async load');
 
-  const landingGateSrc = readFileSync(new URL('../src/components/swarm/SwarmLandingGate.tsx', import.meta.url), 'utf8');
-  assert.match(landingGateSrc, /workstreamContext\?\.workstreamId.*\$\{resolved\.targetType\}:\$\{resolved\.targetId\}/, 'P2-06: gateTargetKey includes workstreamId so cross-space TASK-N switch disarms');
+  const fusedSrc = swarmPanelSrc.slice(0, swarmPanelSrc.indexOf('function S2SwarmPanel'));
+  assert.doesNotMatch(fusedSrc, /<SwarmLandingGate/, 'D7: the Workstream fused view has no bottom landing gate');
 });

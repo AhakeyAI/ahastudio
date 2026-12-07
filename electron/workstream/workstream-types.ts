@@ -168,20 +168,6 @@ export type WorkstreamTaskFieldValue = string | number | boolean | null;
 
 export type WorkstreamTaskDeliveryTarget = 'local-main' | 'pr-only' | 'none';
 
-/**
- * Durable intent persisted right before `git merge --ff-only` advances the local target branch (I4),
- * so startup reconciliation can prove whether a crash happened before or after the ref moved.
- */
-export interface WorkstreamPublishIntent {
-  targetBranch: string;
-  targetRepoPath: string;
-  preparedCommit: string;
-  beforeCommit: string;
-  sourceHead: string;
-  headCommit: string;
-  recordedAt: string;
-}
-
 export interface WorkstreamTask {
   /** e.g. "TASK-3". */
   id: string;
@@ -200,8 +186,6 @@ export interface WorkstreamTask {
   swarmSessionId?: string | null;
   deliveryTarget: WorkstreamTaskDeliveryTarget;
   landingGate?: SwarmLandingGate | null;
-  /** Non-null only during the narrow Git publish window; reconciled on startup if a crash intervenes (I4). */
-  publishIntent?: WorkstreamPublishIntent | null;
   links: WorkstreamTaskLink[];
   createdBySessionId: string | null;
   createdAt: string;

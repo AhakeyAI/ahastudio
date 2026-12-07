@@ -23,6 +23,7 @@ import { WorkstreamDocsTab } from '../workstream/WorkstreamDocsTab';
 import { SwarmBoard } from './SwarmBoard';
 import { SwarmGraph } from './SwarmGraph';
 import { SwarmLandingGate } from './SwarmLandingGate';
+import type { GitShortcutTab } from '../workstream/WorkstreamWorktreeLinks';
 import { SwarmMembers } from './SwarmMembers';
 import { SwarmOverview } from './SwarmOverview';
 import './swarm-panel.css';
@@ -74,6 +75,7 @@ export function SwarmPanel({
   onOpenMember,
   onOpenTask,
   onOpenWorkstreamAgent,
+  onOpenGitTab,
   onNotify,
 }: {
   cwd?: string;
@@ -88,6 +90,7 @@ export function SwarmPanel({
   onOpenMember: (swarmId: string, memberId: string) => void;
   onOpenTask?: (workstreamId: string, taskId: string) => void;
   onOpenWorkstreamAgent?: (workstreamId: string, agent: WorkstreamAgentView) => void;
+  onOpenGitTab?: (tab: GitShortcutTab) => void;
   onNotify?: (message: string) => void;
 }) {
   const wsState = useSyncExternalStore(workstreamClient.subscribe, workstreamClient.getSnapshot);
@@ -122,6 +125,7 @@ export function SwarmPanel({
       onOpenMember={onOpenMember}
       onOpenTask={onOpenTask}
       onOpenWorkstreamAgent={onOpenWorkstreamAgent}
+      onOpenGitTab={onOpenGitTab}
       onNotify={onNotify}
     />
   );
@@ -141,6 +145,7 @@ function WorkstreamFusedPanel({
   onOpenMember,
   onOpenTask,
   onOpenWorkstreamAgent,
+  onOpenGitTab,
   onNotify,
 }: {
   snapshot: WorkstreamSnapshot | null;
@@ -156,6 +161,7 @@ function WorkstreamFusedPanel({
   onOpenMember: (swarmId: string, memberId: string) => void;
   onOpenTask?: (workstreamId: string, taskId: string) => void;
   onOpenWorkstreamAgent?: (workstreamId: string, agent: WorkstreamAgentView) => void;
+  onOpenGitTab?: (tab: GitShortcutTab) => void;
   onNotify?: (message: string) => void;
 }) {
   const swarmState = useSyncExternalStore(swarmClient.subscribe, swarmClient.getSnapshot);
@@ -308,7 +314,6 @@ function WorkstreamFusedPanel({
   const agents = activeSpace?.agents ?? [];
   const docs = activeSpace?.docs ?? [];
   const docComments = activeSpace?.docComments ?? [];
-  const verifications = activeSpace?.verifications ?? [];
   const readOnly = Boolean(activeSpace?.readOnly);
 
   const swarmTaskId = useMemo(
@@ -461,6 +466,7 @@ function WorkstreamFusedPanel({
               onOpenTask: handleOpenTask,
               onOpenWorkstreamAgent: handleOpenAgent,
               onOpenDoc: (path) => openDoc(path, null),
+              onOpenGitTab,
             }}
           />
         )}
@@ -529,20 +535,6 @@ function WorkstreamFusedPanel({
           />
         )}
       </div>
-
-      <SwarmLandingGate
-        detail={swarmDetail}
-        workstreamContext={{
-          workstreamId: activeWorkstream.id,
-          workstream: activeWorkstream,
-          tasks,
-          agents,
-          verifications,
-          selectedTaskId,
-          readOnly,
-        }}
-        onNotify={onNotify}
-      />
     </div>
   );
 }

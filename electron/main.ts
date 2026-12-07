@@ -718,9 +718,6 @@ app.whenReady().then(async () => {
       : { status: 'not_accepted', reason: 'Orchestrator 会话尚未就绪' }),
     launchDriver: createWorkstreamDriverLauncher({ mcpServerPath: workstreamMcpServerPath, nodePath: resolveBinaryFromPath('node') ?? 'node' }),
     availableClis: swarmAvailableClis,
-    getVerificationConfig: (repoRootPath) =>
-      normalizeOrchestrationSettings(getSettings().orchestration).verification?.[verificationRepoKey(repoRootPath)] ?? null,
-    getReviewPolicy: () => normalizeOrchestrationSettings(getSettings().orchestration).reviewPolicy,
     onAgentTimelinePatch: (change) => {
       for (const listener of workstreamTimelineListeners) listener(change);
     },
@@ -786,7 +783,6 @@ app.whenReady().then(async () => {
   }
   if (workstreamService && workstreamStore) {
     workstreamService.attachSwarm(swarmService);
-    void workstreamService.recover();
     workstreamHttp = new WorkstreamHttpServer(workstreamService);
     try {
       await workstreamHttp.listen();
@@ -1020,7 +1016,6 @@ app.whenReady().then(async () => {
   const swarmIpc = registerSwarmIpc(ipcCtx, {
     service: swarmService,
     assertSwarmWritable: (swarmId) => readOnlyRefusal(workstreamService?.bridge.workstreamForSwarm(swarmId)),
-    assertSwarmPublishAllowed: (swarmId) => { workstreamService?.bridge.assertSwarmAllowsLocalMainPublish(swarmId); },
     assertSessionWritable: (sessionId) => assertSessionWritable(sessionId),
     start: async ({ sessionId, mode, objective }) => {
       const swarm = await createBoundSwarm(sessionId, { mode, objective }, { midTurn: false });

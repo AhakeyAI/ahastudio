@@ -1,18 +1,13 @@
 // Pure view models for the fused 5-Tab Workstream right panel (W2b):
 // Overview task grouping & filters, unified Board feed, 4-tier Members, Shared File Space
-// document tree / heading anchors / text diff, Star + Sub-Hive Graph, conditional Landing Gate,
+// document tree / heading anchors / text diff, Star + Sub-Hive Graph,
 // and Workstream + Orchestration persistence health banners.
 import type {
   OrchestrationPersistenceHealth,
-  OrchestrationReviewFinding,
-  OrchestrationVerificationRecord,
   SharedDocComment,
   SharedSpaceDocument,
-  SwarmLandingGate,
   SwarmMemberView,
   SwarmPost,
-  SwarmSessionView,
-  Workstream,
   WorkstreamAgentView,
   WorkstreamBoardEvent,
   WorkstreamTask,
@@ -74,6 +69,30 @@ export function taskAssociatedAgents(
     if (task.swarmSessionId && agent.swarmSessionId === task.swarmSessionId) return true;
     return false;
   });
+}
+
+export interface TaskWorktreeRef {
+  agentId: string;
+  handle: string;
+  branch: string | null;
+  worktreePath: string;
+  archived: boolean;
+}
+
+/**
+ * Isolated worktrees (and their branches) of the agents working on a task, for the Changes / Worktrees
+ * shortcuts. Worktrees deleted from disk are skipped; the host never merges or pushes them.
+ */
+export function taskWorktreeRefs(task: WorkstreamTask, agents: readonly WorkstreamAgentView[]): TaskWorktreeRef[] {
+  const seen = new Set<string>();
+  const refs: TaskWorktreeRef[] = [];
+  for (const agent of taskAssociatedAgents(task, agents)) {
+    if (agent.archived === 'computer-deleted' || agent.workspaceMode !== 'worktree' || !agent.worktreePath) continue;
+    if (seen.has(agent.worktreePath)) continue;
+    seen.add(agent.worktreePath);
+    refs.push({ agentId: agent.id, handle: agent.handle, branch: agent.branch, worktreePath: agent.worktreePath, archived: Boolean(agent.archived) });
+  }
+  return refs;
 }
 
 /** True when any associated non-archived agent is waiting on the person (permission / ask-user / unknown outcome). */
@@ -985,291 +1004,7 @@ export function buildWorkstreamGraphProjection(opts: {
   return { centerName, allNames: uniqueNames, groups, events, archived, done, working };
 }
 
-// 6. Conditional Landing Gate (§7.5) -------------------------------------------------------------
-
-export interface ResolvedLandingGateTarget {
-  targetType: 'task' | 'swarm';
-  targetId: string;
-  label: string;
-  targetBranch: string;
-  integrationBranch: string | null;
-  /** True when host verification can be triggered (Swarm integration branch or standalone writable worktree, even on detached HEAD). */
-  canVerify: boolean;
-  /** Standalone writable agent owning the worktree when `targetType === 'task'`. */
-  agentId?: string | null;
-  gate: SwarmLandingGate;
-  verifications: readonly OrchestrationVerificationRecord[];
-  posts: readonly SwarmPost[];
-  readOnly: boolean;
-  /** Non-null when backed by a live nested SwarmDetail. */
-  swarmSession?: SwarmSessionView;
-}
-
-export interface ConditionalLandingGateInput {
-  workstreamMode: boolean;
-  readOnly: boolean;
-  workstream: Workstream | null;
-  tasks: readonly WorkstreamTask[];
-  /** Agents in the Workstream, used to resolve standalone branch / worktree availability. */
-  agents?: readonly WorkstreamAgentView[];
-  /** Standalone task-agent host verification records from the Workstream snapshot. */
-  verifications?: readonly OrchestrationVerificationRecord[];
-  /** Currently focused task (e.g. open TaskDetailTab or selected task). */
-  selectedTaskId?: string | null;
-  /** Active nested Swarm detail, if loaded. */
-  swarmDetail?: {
-    session: SwarmSessionView;
-    verifications: readonly OrchestrationVerificationRecord[];
-    posts: readonly SwarmPost[];
-    readOnly: boolean;
-  } | null;
-}
-
-function swarmHasIntegrationChanges(
-  session: SwarmSessionView,
-  posts: readonly SwarmPost[],
-): boolean {
-  if (!session.integrationBranch) return false;
-  if (session.landingGate.headCommit) return true;
-  if (session.landingGate.status !== 'idle') return true;
-  return posts.some((p) => p.from === 'host' && /^\s*\[landed\]/.test(p.text));
-}
-
-function standaloneTaskHasChanges(task: WorkstreamTask): boolean {
-  const gate = task.landingGate;
-  if (!gate) return false;
-  return Boolean(gate.headCommit) || gate.status !== 'idle';
-}
-
-function standaloneTaskAgent(
-  task: WorkstreamTask,
-  agents: readonly WorkstreamAgentView[] | undefined,
-): WorkstreamAgentView | null {
-  if (!agents) return null;
-  const direct = task.assigneeAgentId ? agents.find((a) => a.id === task.assigneeAgentId) : undefined;
-  if (direct && !direct.readOnly && Boolean(direct.worktreePath || direct.branch)) return direct;
-  return agents.find((a) => a.taskId === task.id && !a.readOnly && Boolean(a.worktreePath || a.branch))
-    ?? direct
-    ?? null;
-}
-
-function canVerifyStandaloneAgent(agent: WorkstreamAgentView | null): boolean {
-  return Boolean(
-    agent &&
-    !agent.readOnly &&
-    agent.archived !== 'computer-deleted' &&
-    agent.workspaceMode === 'worktree' &&
-    agent.worktreePath,
-  );
-}
-
-function standaloneTaskVerifications(
-  task: WorkstreamTask,
-  agent: WorkstreamAgentView | null,
-  verifications: readonly OrchestrationVerificationRecord[] | undefined,
-): OrchestrationVerificationRecord[] {
-  if (!verifications || verifications.length === 0) return [];
-  const gateVerId = task.landingGate?.verificationId ?? null;
-  return verifications.filter(
-    (v) =>
-      (gateVerId !== null && v.id === gateVerId) ||
-      (agent !== null && v.dispatchId === agent.id),
-  );
-}
-
-function repoDefaultBranch(workstream: Workstream | null, repoId: string | null): string {
-  if (!workstream) return 'main';
-  return workstream.repos.find((r) => r.repoId === repoId)?.defaultBranch ?? workstream.repos[0]?.defaultBranch ?? 'main';
-}
-
-/**
- * Implements §7.5 conditional Landing Gate visibility:
- * - In S2 rollback (`workstreamMode === false`): always shows the Swarm gate when a Swarm is loaded.
- * - In Workstream mode (`workstreamMode === true`):
- *   - Visible ONLY when the selected active task (or active nested Swarm) has `deliveryTarget === 'local-main'`
- *     AND integration branch changes exist;
- *   - Completely hidden for `deliveryTarget === 'none'` or `'pr-only'`, or when no integration changes exist yet.
- *   - Supports both standalone writable tasks (`targetType: 'task'`) and nested Swarms (`targetType: 'swarm'`).
- */
-export function resolveVisibleLandingGate(input: ConditionalLandingGateInput): ResolvedLandingGateTarget | null {
-  if (!input.workstreamMode) {
-    if (!input.swarmDetail) return null;
-    const { session, verifications, posts, readOnly } = input.swarmDetail;
-    return {
-      targetType: 'swarm',
-      targetId: session.id,
-      label: session.title,
-      targetBranch: session.targetBranch,
-      integrationBranch: session.integrationBranch,
-      canVerify: Boolean(session.integrationBranch),
-      gate: session.landingGate,
-      verifications,
-      posts,
-      readOnly,
-      swarmSession: session,
-    };
-  }
-
-  const swarmDetail = input.swarmDetail ?? null;
-  const selected = input.selectedTaskId
-    ? input.tasks.find((t) => t.id === input.selectedTaskId) ?? null
-    : null;
-
-  // If the user explicitly selected a task, strictly honor that task's deliveryTarget!
-  if (selected) {
-    if (selected.deliveryTarget !== 'local-main') return null;
-    if (selected.swarmSessionId && swarmDetail && swarmDetail.session.id === selected.swarmSessionId) {
-      if (!swarmHasIntegrationChanges(swarmDetail.session, swarmDetail.posts)) return null;
-      return {
-        targetType: 'swarm',
-        targetId: swarmDetail.session.id,
-        label: `${selected.id} · ${selected.title}`,
-        targetBranch: swarmDetail.session.targetBranch,
-        integrationBranch: swarmDetail.session.integrationBranch,
-        canVerify: Boolean(swarmDetail.session.integrationBranch),
-        gate: swarmDetail.session.landingGate,
-        verifications: swarmDetail.verifications,
-        posts: swarmDetail.posts,
-        readOnly: input.readOnly || swarmDetail.readOnly,
-        swarmSession: swarmDetail.session,
-      };
-    }
-    if (!standaloneTaskHasChanges(selected)) return null;
-    const agent = standaloneTaskAgent(selected, input.agents);
-    return {
-      targetType: 'task',
-      targetId: selected.id,
-      label: `${selected.id} · ${selected.title}`,
-      targetBranch: repoDefaultBranch(input.workstream, selected.repoId),
-      integrationBranch: agent?.branch ?? null,
-      canVerify: canVerifyStandaloneAgent(agent),
-      agentId: agent?.id ?? null,
-      gate: selected.landingGate!,
-      verifications: standaloneTaskVerifications(selected, agent, input.verifications),
-      posts: [],
-      readOnly: input.readOnly,
-    };
-  }
-
-  // No explicit task selected: check active nested Swarm (if its owning task allows local-main) first,
-  // then any active standalone task with deliveryTarget === 'local-main' and integration changes.
-  if (swarmDetail) {
-    const ownerTask = input.tasks.find((t) => t.swarmSessionId === swarmDetail.session.id) ?? null;
-    const allowsLocalMain = ownerTask ? ownerTask.deliveryTarget === 'local-main' : true;
-    if (allowsLocalMain && swarmHasIntegrationChanges(swarmDetail.session, swarmDetail.posts)) {
-      return {
-        targetType: 'swarm',
-        targetId: swarmDetail.session.id,
-        label: ownerTask ? `${ownerTask.id} · ${ownerTask.title}` : swarmDetail.session.title,
-        targetBranch: swarmDetail.session.targetBranch,
-        integrationBranch: swarmDetail.session.integrationBranch,
-        canVerify: Boolean(swarmDetail.session.integrationBranch),
-        gate: swarmDetail.session.landingGate,
-        verifications: swarmDetail.verifications,
-        posts: swarmDetail.posts,
-        readOnly: input.readOnly || swarmDetail.readOnly,
-        swarmSession: swarmDetail.session,
-      };
-    }
-  }
-
-  const standaloneCandidate = input.tasks.find(
-    (t) =>
-      t.deliveryTarget === 'local-main' &&
-      t.status !== 'canceled' &&
-      !t.swarmSessionId &&
-      standaloneTaskHasChanges(t),
-  );
-  if (!standaloneCandidate) return null;
-  const agent = standaloneTaskAgent(standaloneCandidate, input.agents);
-  return {
-    targetType: 'task',
-    targetId: standaloneCandidate.id,
-    label: `${standaloneCandidate.id} · ${standaloneCandidate.title}`,
-    targetBranch: repoDefaultBranch(input.workstream, standaloneCandidate.repoId),
-    integrationBranch: agent?.branch ?? null,
-    canVerify: canVerifyStandaloneAgent(agent),
-    agentId: agent?.id ?? null,
-    gate: standaloneCandidate.landingGate!,
-    verifications: standaloneTaskVerifications(standaloneCandidate, agent, input.verifications),
-    posts: [],
-    readOnly: input.readOnly,
-  };
-}
-
-export interface NormalizedGateSummary {
-  integration: { branch: string | null; head: string | null; landed: number };
-  verification: { status: 'none' | OrchestrationVerificationRecord['status']; record: OrchestrationVerificationRecord | null };
-  blind: {
-    status: SwarmLandingGate['blindReviewStatus'];
-    cli: string | null;
-    blocking: OrchestrationReviewFinding[];
-    advisory: OrchestrationReviewFinding[];
-  };
-  canConfirm: boolean;
-  stage: string;
-}
-
-const GATE_STAGE_LABELS: Record<SwarmLandingGate['status'], string> = {
-  idle: '待发布请求',
-  verifying: '宿主验证中',
-  blind_reviewing: '出口盲审中',
-  ready: '就绪',
-  awaiting_confirmation: '等待确认合入',
-  published: '已合入主线',
-};
-
-export function summarizeLandingGate(target: ResolvedLandingGateTarget): NormalizedGateSummary {
-  const gate = target.gate;
-  const head = gate.headCommit;
-  const byId = gate.verificationId
-    ? target.verifications.find((v) => v.id === gate.verificationId) ?? null
-    : null;
-  const latestMatching = [...target.verifications]
-    .reverse()
-    .find((v) => {
-      if (target.targetType === 'task') {
-        const matchesScope = v.scope === 'worker' || v.scope === 'run';
-        const matchesAgent = !target.agentId || v.dispatchId === target.agentId;
-        return matchesScope && matchesAgent && (!head || v.snapshotOid === head);
-      }
-      return v.scope === 'run' && (!head || v.snapshotOid === head);
-    }) ?? null;
-  // For standalone tasks, a newer in-progress or rerun verification on the same head supersedes an older `gate.verificationId`.
-  const record = target.targetType === 'task'
-    ? (latestMatching && (!byId || latestMatching.createdAt >= byId.createdAt) ? latestMatching : byId)
-    : (byId ?? latestMatching);
-  // I6: never infer `passed` from a bare `gate.verificationId` when no persisted verification record backs it.
-  const verificationStatus: NormalizedGateSummary['verification']['status'] =
-    record?.status ?? (gate.status === 'verifying' ? 'running' : 'none');
-  const findings = gate.blindReviewFindings ?? [];
-  const landed = target.posts.length > 0
-    ? target.posts.filter((p) => p.from === 'host' && /^\s*\[landed\]/.test(p.text)).length
-    : head ? 1 : 0;
-  const verificationBlocking =
-    verificationStatus === 'failed' ||
-    verificationStatus === 'error' ||
-    verificationStatus === 'interrupted' ||
-    verificationStatus === 'running' ||
-    verificationStatus === 'queued';
-  const blindBlocking =
-    gate.blindReviewStatus === 'rejected' ||
-    gate.blindReviewStatus === 'running';
-  return {
-    integration: { branch: target.integrationBranch, head, landed },
-    verification: { status: verificationStatus, record },
-    blind: {
-      status: gate.blindReviewStatus,
-      cli: gate.blindReviewCliId,
-      blocking: findings.filter((f) => f.severity === 'P0' || f.severity === 'P1'),
-      advisory: findings.filter((f) => f.severity !== 'P0' && f.severity !== 'P1'),
-    },
-    canConfirm: gate.status === 'awaiting_confirmation' && Boolean(head) && !verificationBlocking && !blindBlocking,
-    stage: GATE_STAGE_LABELS[gate.status],
-  };
-}
-
-// 7. Persistence Health Banner (Orchestration + Workstream) --------------------------------------
+// 6. Persistence Health Banner (Orchestration + Workstream) --------------------------------------
 
 export interface PersistenceBannerEntry {
   source: 'orchestration' | 'workstream';

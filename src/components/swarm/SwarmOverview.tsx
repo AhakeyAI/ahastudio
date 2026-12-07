@@ -38,6 +38,7 @@ import {
   resolveEffectiveAgentFilter,
   saveOverviewTaskPrefs,
   taskAssociatedAgents,
+  taskWorktreeRefs,
   type OverviewTaskPrefs,
 } from '../../lib/workstream-panel-model';
 import { TASK_STATUS_LABELS, TASK_STATUS_TONES } from '../../lib/workstream-ui-model';
@@ -48,6 +49,7 @@ import type {
   WorkstreamTask,
   WorkstreamTaskStatus,
 } from '../../types';
+import { WorkstreamWorktreeLinks, type GitShortcutTab } from '../workstream/WorkstreamWorktreeLinks';
 import { SwarmAllAvatar, SwarmAvatar } from './SwarmAvatar';
 
 export interface WorkstreamOverviewContext {
@@ -60,6 +62,8 @@ export interface WorkstreamOverviewContext {
   onOpenTask: (taskId: string) => void;
   onOpenWorkstreamAgent: (agent: WorkstreamAgentView) => void;
   onOpenDoc: (path: string) => void;
+  /** Switches the right panel to its Changes / Worktrees tab. */
+  onOpenGitTab?: (tab: GitShortcutTab) => void;
 }
 
 const ALL_TASK_STATUSES: readonly WorkstreamTaskStatus[] = ['todo', 'in_progress', 'in_review', 'done', 'canceled'];
@@ -143,7 +147,7 @@ function WorkstreamTasksOverview({
   detail?: SwarmDetail | null;
   onOpenMember?: (memberId: string) => void;
 }) {
-  const { workstream, tasks, unreadableTasks, agents, selectedTaskId, onSelectTask, onOpenTask, onOpenWorkstreamAgent, onOpenDoc } = ws;
+  const { workstream, tasks, unreadableTasks, agents, selectedTaskId, onSelectTask, onOpenTask, onOpenWorkstreamAgent, onOpenDoc, onOpenGitTab } = ws;
   const [prefs, setPrefs] = useState<OverviewTaskPrefs>(() => loadOverviewTaskPrefs(typeof localStorage !== 'undefined' ? localStorage : null));
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({ done: true, canceled: true });
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
@@ -454,7 +458,8 @@ function WorkstreamTasksOverview({
                         const prs = task.links.filter((l) => l.kind === 'pr');
                         const docLinks = task.links.filter((l) => l.kind === 'document' || l.kind === 'experiment');
                         const urlLinks = task.links.filter((l) => l.kind === 'url');
-                        const hasDetails = assoc.length > 0 || prs.length > 0 || docLinks.length > 0 || urlLinks.length > 0;
+                        const worktreeRefs = taskWorktreeRefs(task, agents);
+                        const hasDetails = assoc.length > 0 || worktreeRefs.length > 0 || prs.length > 0 || docLinks.length > 0 || urlLinks.length > 0;
                         const primaryAgent = assoc.find((a) => a.id === task.assigneeAgentId) ?? assoc[0] ?? null;
                         return (
                           <li key={task.id} className={`ws-ov-task-item${selectedTaskId === task.id ? ' is-selected' : ''}`}>
@@ -517,6 +522,12 @@ function WorkstreamTasksOverview({
                                         );
                                       })}
                                     </div>
+                                  </div>
+                                )}
+                                {worktreeRefs.length > 0 && (
+                                  <div className="ws-ov-inline-row">
+                                    <span className="ws-ov-inline-label">分支</span>
+                                    <WorkstreamWorktreeLinks refs={worktreeRefs} onOpenGitTab={onOpenGitTab} />
                                   </div>
                                 )}
                                 {prs.length > 0 && (

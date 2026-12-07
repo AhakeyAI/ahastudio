@@ -3,7 +3,6 @@ import type {
   AskUserQueueItem,
   SharedDocComment,
   SharedSpaceDocument,
-  SwarmLandingGate,
   SwarmMode,
   WorkerTimelinePatch,
   WorkerTimelineSnapshot,
@@ -65,11 +64,9 @@ export interface WorkstreamTransport {
   dispatchDocComment(input: { workstreamId: string; path: string; commentId?: string }): Promise<TransportResult<{ dispatched: number }>>;
   resolveDocComment(input: { workstreamId: string; commentId: string }): Promise<TransportResult<{ comment: SharedDocComment }>>;
 
-  // Nested Swarm and the single exit gate (I6)
+  // Nested Swarm
   startSwarm(input: { workstreamId: string; taskId?: string; mode: SwarmMode; repoId?: string; objective: string }): Promise<TransportResult<{ swarmId: string; taskId: string }>>;
   postBoardMessage(input: { workstreamId: string; swarmId?: string; channel?: string; text: string }): Promise<TransportResult<{ seq: number | null }>>;
-  confirmLandingPublish(input: { workstreamId: string; targetType: 'task' | 'swarm'; targetId: string; headCommit: string }): Promise<TransportResult<{ gate: SwarmLandingGate }>>;
-  triggerVerification(input: { workstreamId: string; targetType: 'task' | 'swarm' | 'agent'; targetId: string }): Promise<TransportResult<{ verificationId: string | null }>>;
 
   // Automations (W4)
   upsertAutomation(input: { workstreamId: string; automation: Record<string, unknown> }): Promise<TransportResult<{ automation: Record<string, unknown> }>>;
@@ -125,8 +122,6 @@ export const desktopWorkstreamTransport: WorkstreamTransport = {
   resolveDocComment: via('resolveDocComment'),
   startSwarm: via('startSwarm'),
   postBoardMessage: via('postBoardMessage'),
-  confirmLandingPublish: via('confirmLandingPublish'),
-  triggerVerification: via('triggerVerification'),
   upsertAutomation: via('upsertAutomation'),
   runAutomationNow: via('runAutomationNow'),
 };

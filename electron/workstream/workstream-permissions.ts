@@ -1,9 +1,8 @@
-import { SWARM_TOOL_NAMES } from '../swarm/swarm-permissions.js';
 import { WorkstreamError, type WorkstreamTaskStatus } from './workstream-types.js';
 
 /**
  * The unified Workstream MCP surface (docs/workstreams-plan-a-architecture.md §6.1): 16 platform
- * primitives plus the 6 retained Swarm primitives. `scripts/check-architecture.mjs` reads this
+ * primitives plus the 4 retained Swarm primitives (D7: no host `verify` / `publish_to_main`). `scripts/check-architecture.mjs` reads this
  * literal array and requires it to equal the keys of `TOOL_DEFS` in `workstream-mcp-server.cjs`.
  */
 export const WORKSTREAM_TOOL_NAMES = [
@@ -27,13 +26,11 @@ export const WORKSTREAM_TOOL_NAMES = [
   'post_message',
   'read_board',
   'board_wait',
-  'verify',
-  'publish_to_main',
 ] as const;
 export type WorkstreamToolName = (typeof WORKSTREAM_TOOL_NAMES)[number];
 
 /** The retained Swarm primitives, proxied to `dispatchSwarmTool` of the mounted nested Swarm. */
-export const WORKSTREAM_SWARM_TOOLS: ReadonlySet<string> = new Set<string>(SWARM_TOOL_NAMES);
+export const WORKSTREAM_SWARM_TOOLS: ReadonlySet<string> = new Set<string>(['swarm', 'post_message', 'read_board', 'board_wait']);
 
 export type WorkstreamCallerRole = 'orchestrator' | 'task-agent' | 'swarm-member' | 'blind-reviewer' | 'listener' | 'user';
 
@@ -63,8 +60,8 @@ const TOOLS_BY_ROLE: Readonly<Record<WorkstreamCallerRole, readonly WorkstreamTo
   // the host refuses them until a Swarm is mounted.
   orchestrator: ALL,
   user: ALL.filter((tool) => tool !== 'AskUser'),
-  'task-agent': ['ListTasks', 'ReadTask', 'UpdateTask', 'SendMessage', 'SpaceDoc', 'verify'],
-  'swarm-member': ['SpaceDoc', 'swarm', 'post_message', 'read_board', 'board_wait', 'verify'],
+  'task-agent': ['ListTasks', 'ReadTask', 'UpdateTask', 'SendMessage', 'SpaceDoc'],
+  'swarm-member': ['SpaceDoc', 'swarm', 'post_message', 'read_board', 'board_wait'],
   'blind-reviewer': ['post_message', 'read_board'],
   listener: ['CreateTask', 'ListTasks', 'ReadTask', 'UpdateTask', 'ListAgents', 'SendMessage', 'SpaceDoc', 'Automation'],
 };
@@ -156,10 +153,6 @@ export function assertWorkstreamToolAllowed(
         deny(`${label} 只能给 Orchestrator 发消息。`);
       }
       if (tool === 'SendMessage' && args.taskId !== undefined) deny(`${label} 不能用 SendMessage 重新分配任务。`);
-      if (tool === 'verify') {
-        if (args.scope !== undefined && args.scope !== 'member') deny(`${label} 只能验证自己的快照（scope="member"）。`);
-        if (args.name !== undefined && args.name !== caller.handle) deny(`${label} 只能验证自己的快照。`);
-      }
       return;
     case 'listener':
       if (tool === 'CreateTask') {
@@ -179,10 +172,9 @@ export function assertWorkstreamToolAllowed(
       return;
     case 'swarm-member':
       if (tool === 'SpaceDoc' && !READ_ONLY_SPACE_ACTIONS.has(action)) deny(`${label} 只能 list / read 共享文档。`);
-      // Aligned with swarm-permissions.ts: members run status only, verify themselves, never give verdicts.
+      // Aligned with swarm-permissions.ts: members run status only and never give verdicts.
       if (tool === 'swarm' && !MEMBER_SWARM_ACTIONS.has(action)) deny(`成员只能执行 swarm(action="status")；${action || '该动作'} 由协调者执行。`);
       // The member-name check happens in swarm-permissions.ts, against the Swarm member name.
-      if (tool === 'verify' && args.scope !== undefined && args.scope !== 'member') deny('成员只能验证自己的快照（scope="member"）。');
       if (tool === 'post_message' && (args.verdict !== undefined || args.findings !== undefined)) {
         deny('只有出口盲审者可以提交 verdict / findings。');
       }

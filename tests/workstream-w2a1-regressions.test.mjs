@@ -1,6 +1,6 @@
 // W2a.1 review fixes: Orchestrator turns persisted for crash recovery (P1-3), read-only gates (P1-5),
 // D1 ownership + read-only legacy session import (P1-7), the workstreamsEnabled rollback (P1-8),
-// shared attachment checks (P1-9), queuedAt-based person confirmation (P1-10), verifier outbox (P2-1),
+// shared attachment checks (P1-9), queuedAt-based person confirmation (P1-10),
 // and busy / cross-repo re-assignment (P2-2).
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -22,7 +22,6 @@ import {
   WorkstreamSessionSync,
 } from '../dist-electron/workstream/workstream-session-sync.js';
 import { WorkstreamStore } from '../dist-electron/workstream/workstream-store.js';
-import { WorkstreamAgentVerifier } from '../dist-electron/workstream/workstream-verification.js';
 import { FakeTaskDriver, makeRepo, makeRuntime, tmpDir, waitFor } from './helpers/workstream-harness.mjs';
 
 const cwd = process.cwd();
@@ -233,22 +232,6 @@ test('P1-5 / P1-9: read-only Workstreams start nothing; Orchestrator attachments
   assert.equal(readFileSync(join(root, 'workstreams', rt.ws.id, 'workstream.json'), 'utf8'), before, 'the snapshot file is untouched');
 });
 
-test('P2-1: the verifier keeps a durable cleanup outbox, reconciles it on start, and drains before stopping', async (t) => {
-  const dir = mkdtempSync(join(cwd, '.ws-verify-outbox-'));
-  t.after(() => rmSync(dir, { force: true, recursive: true }));
-  const outbox = join(dir, 'verify-cleanup-outbox.json');
-  writeFileSync(outbox, JSON.stringify({ version: 1, intents: [
-    { repoRootPath: join(dir, 'repo'), worktreePath: join(dir, 'repo.aha-worktrees', '_verify-gone-1234'), recordedAt: '' },
-    { repoRootPath: join(dir, 'repo'), worktreePath: join(dir, 'elsewhere'), recordedAt: '' },
-  ] }));
-  const verifier = new WorkstreamAgentVerifier({ getVerificationConfig: () => null, outboxFile: () => outbox });
-  assert.deepEqual(await verifier.recover(), [], 'gone or foreign paths leave the outbox');
-  assert.deepEqual(JSON.parse(readFileSync(outbox, 'utf8')).intents, []);
-  const started = Date.now();
-  await verifier.drainAndDispose(1_000);
-  assert.ok(Date.now() - started < 1_000, 'nothing pending: the drain returns at once');
-});
-
 test('P2-2: SendMessage(taskId) refuses a busy agent and a task of another repository', async (t) => {
   const root = tmpDir(t);
   const repo = makeRepo(root);
@@ -326,7 +309,7 @@ test('N-1: Orchestrator turns ending in failed or suspended mark lastOutcomeUnkn
   assert.equal(afterIdle.lastOutcomeUnknown, false);
 });
 
-test('N-2: shutdownWorkstreamRuntime always flushes and closes store in finally; verifier drain cancels queued items and enforces total timeout', async (t) => {
+test('N-2: shutdownWorkstreamRuntime always flushes and closes store in finally', async (t) => {
   const order = [];
   const warnings = [];
   await shutdownWorkstreamRuntime({
@@ -338,34 +321,6 @@ test('N-2: shutdownWorkstreamRuntime always flushes and closes store in finally;
   assert.deepEqual(order, ['service.close', 'http.close', 'store.flushDurable', 'store.close']);
   assert.equal(warnings.length, 1);
 
-  // Verifier drain: queued items are cancelled and a slow running verification respects the explicit total timeout.
-  const root = tmpDir(t);
-  const repo = makeRepo(root, { 'slow.js': 'setTimeout(() => {}, 60_000);\n' });
-  const outbox = join(root, 'verify-outbox.json');
-  const verifier = new WorkstreamAgentVerifier({
-    getVerificationConfig: () => ({
-      policy: 'required',
-      commands: [{ name: 'slow', command: `"${process.execPath}" slow.js`, timeoutMs: 30_000, required: true }],
-      copyIgnored: [],
-    }),
-    outboxFile: () => outbox,
-  });
-  t.after(() => verifier.dispose());
-  const ws = { id: 'ws_drain01', repos: [{ repoId: 'repo_app', label: 'app', rootPath: repo, defaultBranch: 'main', hostId: 'local', addedAt: '' }] };
-  const agent = (id, handle) => ({ id, handle, workspaceMode: 'worktree', worktreePath: repo, repoId: 'repo_app', taskId: null });
-  const first = await verifier.verifyAgent(ws, agent('wsa_1', 'a1'));
-  // Distinct snapshot so the second verification queues behind the running one instead of deduping.
-  writeFileSync(join(repo, 'queued-change.txt'), 'second snapshot\n');
-  const second = await verifier.verifyAgent(ws, agent('wsa_2', 'a2'));
-  assert.notEqual(first.verificationId, second.verificationId);
-  await waitFor(() => verifier.latestFor('wsa_1')?.status === 'running', { timeoutMs: 10_000, label: 'first verification started' });
-  const started = Date.now();
-  const result = await verifier.drainAndDispose(180);
-  const elapsed = Date.now() - started;
-  assert.equal(result.timedOut, true);
-  assert.equal(result.cancelledQueued, 1, 'second queued verification is cancelled instead of stalling exit');
-  assert.ok(elapsed < 3_000, `drain exceeded total timeout guard (${elapsed} ms)`);
-  assert.equal(verifier.latestFor('wsa_2')?.status, 'interrupted');
 });
 
 test('N-3: stop_unconfirmed explains manual check or restart and never promises automatic retry', async (t) => {
@@ -668,42 +623,4 @@ test('P1-07: real provider onTurnCompleted failure keeps status failed (not idle
   await waitFor(() => manager.list().find((s) => s.id === session.id)?.status === 'idle', { label: 'recovered session idle' });
   assert.equal(rt.store.getAgent(rt.ws.id, rt.ws.orchestratorAgentId).lastOutcomeUnknown, false);
   assert.equal(rt.store.isWakeSuspended(rt.ws.id), false);
-});
-
-test('P2-01: verifier records _verify-* outbox ownership while running (before cleanupWorktree) and rejects verifyAgent after drain starts', async (t) => {
-  const root = tmpDir(t);
-  const repo = makeRepo(root, { 'slow.js': 'setTimeout(() => {}, 60_000);\n' });
-  const outbox = join(root, 'verify-outbox.json');
-  const verifier = new WorkstreamAgentVerifier({
-    getVerificationConfig: () => ({
-      policy: 'required',
-      commands: [{ name: 'slow', command: `"${process.execPath}" slow.js`, timeoutMs: 30_000, required: true }],
-      copyIgnored: [],
-    }),
-    outboxFile: () => outbox,
-  });
-  t.after(() => verifier.dispose());
-  const ws = { id: 'ws_p201', repos: [{ repoId: 'repo_app', label: 'app', rootPath: repo, defaultBranch: 'main', hostId: 'local', addedAt: '' }] };
-  const agent = { id: 'wsa_1', handle: 'a1', workspaceMode: 'worktree', worktreePath: repo, repoId: 'repo_app', taskId: null };
-
-  await verifier.verifyAgent(ws, agent);
-  await waitFor(() => verifier.latestFor('wsa_1')?.status === 'running', { timeoutMs: 10_000, label: 'running' });
-
-  // Ownership MUST already be persisted in the outbox BEFORE cleanupWorktree runs (P2-01)!
-  assert.equal(existsSync(outbox), true, 'outbox file created when worktreeName was assigned');
-  const persisted = JSON.parse(readFileSync(outbox, 'utf8'));
-  assert.equal(persisted.intents.length, 1);
-  assert.match(persisted.intents[0].worktreePath, /_verify-/);
-
-  // Dispose abruptly (simulating shutdown hitting between terminal status and cleanupWorktree) -> recover() still cleans it!
-  await verifier.drainAndDispose(50);
-  const stillLeft = persisted.intents[0].worktreePath;
-  const verifier2 = new WorkstreamAgentVerifier({
-    getVerificationConfig: () => null,
-    outboxFile: () => outbox,
-  });
-  t.after(() => verifier2.dispose());
-  const pending = await verifier2.recover();
-  assert.deepEqual(pending, []);
-  assert.equal(existsSync(stillLeft), false, 'recover() removed pre-registered _verify-* worktree');
 });

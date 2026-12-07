@@ -3,7 +3,6 @@ import { z } from 'zod';
 import type { AgentTurnAttachment } from '../orchestration/agent-session-driver.js';
 import { WorkerTimelinePatchCoalescer, type WorkerTimelineChange, type WorkerTimelineSnapshot } from '../orchestration/worker-timeline.js';
 import type { SwarmService } from '../swarm/swarm-service.js';
-import type { SwarmCaller } from '../swarm/swarm-types.js';
 import type { WorkstreamService } from '../workstream/workstream-service.js';
 import { WorkstreamError, type WorkstreamAutonomyConfig } from '../workstream/workstream-types.js';
 import { buildWorkstreamSnapshot } from '../workstream/workstream-view.js';
@@ -80,10 +79,6 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
     const agent = service.store.getAgent(wsId, id);
     if (!agent) throw new WorkstreamError('not_found', `Agent 不存在：${id}`);
     return agent;
-  };
-  const requireSwarm = (): SwarmService => {
-    if (!host.swarm) throw new WorkstreamError('operation_rejected', 'Swarm 子引擎不可用。');
-    return host.swarm;
   };
   const swarmOfWorkstream = (wsId: string, id: string) => {
     if (!service.store.getWorkstream(wsId)?.swarmSessionIds.includes(id)) throw new WorkstreamError('permission_denied', `Swarm ${id} 不属于这个 Workstream。`);
@@ -298,68 +293,6 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
     }) as { seq?: number };
     return { seq: res.seq ?? null };
   });
-  const swarmTarget = (wsId: string, targetType: 'task' | 'swarm', targetId: string) => {
-    if (targetType === 'swarm') return swarmOfWorkstream(wsId, targetId);
-    const task = service.tasks.readTask(wsId, targetId);
-    if (!task?.swarmSessionId) throw new WorkstreamError('operation_rejected', `${targetId} 没有绑定嵌套 Swarm 或可验证的独立 Agent。`);
-    return swarmOfWorkstream(wsId, task.swarmSessionId);
-  };
-  secure('confirm-landing', z.object({
-    workstreamId, targetType: z.enum(['task', 'swarm']), targetId: z.string().min(1).max(80), headCommit: z.string().regex(/^[0-9a-f]{7,64}$/),
-  }).strict(), async (input) => {
-    writable(input.workstreamId);
-    if (input.targetType === 'task') {
-      const task = service.tasks.readTask(input.workstreamId, input.targetId);
-      if (!task) throw new WorkstreamError('not_found', `任务不存在：${input.targetId}`);
-      if (task.deliveryTarget !== 'local-main') {
-        throw new WorkstreamError('operation_rejected', `${task.id} 的交付目标不是 local-main，无需本地合入闸门。`);
-      }
-      if (task.swarmSessionId) {
-        const id = swarmOfWorkstream(input.workstreamId, task.swarmSessionId);
-        service.bridge.assertSwarmAllowsLocalMainPublish(id);
-        const gate = await requireSwarm().landing.confirmPublish(id, input.headCommit);
-        service.bridge.sync(id);
-        return { gate };
-      }
-      // Standalone writable task-agent exit gate: runs real Git integration via integrateWorkerChanges (I2/I6).
-      const gate = await service.confirmStandaloneTaskLanding(input.workstreamId, task.id, input.headCommit);
-      return { gate };
-    }
-    const id = swarmTarget(input.workstreamId, input.targetType, input.targetId);
-    service.bridge.assertSwarmAllowsLocalMainPublish(id);
-    const gate = await requireSwarm().landing.confirmPublish(id, input.headCommit);
-    service.bridge.sync(id);
-    return { gate };
-  });
-  secure('trigger-verification', z.object({
-    workstreamId, targetType: z.enum(['task', 'swarm', 'agent']), targetId: z.string().min(1).max(80),
-  }).strict(), async (input) => {
-    const ws = service.store.getWorkstream(input.workstreamId);
-    if (!ws) throw new WorkstreamError('not_found', `Workstream 不存在：${input.workstreamId}`);
-    writable(ws.id);
-    if (input.targetType === 'agent') {
-      const res = await service.verifyAgent(ws, agentOf(ws.id, input.targetId), 'person');
-      return { verificationId: res.verificationId ?? null };
-    }
-    const task = input.targetType === 'task' ? service.tasks.readTask(ws.id, input.targetId) : null;
-    if (task && !task.swarmSessionId) {
-      const assigned = task.assigneeAgentId ? service.store.getAgent(ws.id, task.assigneeAgentId) : undefined;
-      const standaloneAgent = (assigned && assigned.archived !== 'computer-deleted' ? assigned : undefined)
-        ?? service.store.listAgents(ws.id, { includeArchived: true }).find(
-          (a) => a.taskId === task.id && !a.readOnly && a.archived !== 'computer-deleted' && Boolean(a.worktreePath),
-        )
-        ?? assigned;
-      if (standaloneAgent) {
-        const res = await service.verifyAgent(ws, standaloneAgent, 'person', { taskId: task.id });
-        return { verificationId: res.verificationId ?? null };
-      }
-    }
-    const id = swarmTarget(ws.id, input.targetType, input.targetId);
-    const caller: SwarmCaller = { swarmId: id, role: 'user', name: 'user', memberId: null };
-    const record = await requireSwarm().landing.verify(caller, { scope: 'integration' });
-    return { verificationId: record.id };
-  });
-
   // Automations (W4) ---------------------------------------------------------------------------------
   const w4 = (): never => { throw new WorkstreamError('operation_rejected', '自动化将在 W4 开放。', { reason: 'not_available' }); };
   secure('upsert-automation', z.object({ workstreamId, automation: z.record(z.string(), z.unknown()) }).strict(), w4);

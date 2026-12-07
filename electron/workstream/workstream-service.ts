@@ -1,15 +1,6 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import { join } from 'node:path';
-import type { OrchestrationVerificationRecord } from '../orchestration/orchestration-types.js';
-import type { ReviewPolicySetting } from '../orchestration/review-policy.js';
-import type { VerificationRepoConfig } from '../orchestration/verification-config.js';
 import type { WorkerTimelineChange, WorkerTimelineSnapshot } from '../orchestration/worker-timeline.js';
 import type { SwarmService } from '../swarm/swarm-service.js';
-import type { SwarmLandingGate } from '../swarm/swarm-types.js';
-import {
-  STANDALONE_BLIND_REVIEWER_PREAMBLE,
-  WorkstreamStandaloneLanding,
-} from './workstream-standalone-landing.js';
 import { AskUserQueue } from './ask-user-queue.js';
 import {
   DEFAULT_SPACE_DOC_READ_MAX_BYTES,
@@ -34,7 +25,6 @@ import {
   type ListTasksPageResult,
   type UpdateTaskPatch,
 } from './workstream-tasks.js';
-import { WorkstreamAgentVerifier } from './workstream-verification.js';
 import {
   WorkstreamError,
   type AskUserAnswers,
@@ -50,6 +40,7 @@ import {
   formatBudgetedExcerpt,
   WorkstreamWakeQueue,
   type WakeDeliveryResult,
+  type WakeFlushResult,
   type WorkstreamWakeEvent,
 } from './workstream-wake-queue.js';
 
@@ -71,12 +62,6 @@ export interface WorkstreamServiceDeps {
   createWorktree?: WorktreeFactory;
   removeWorktree?: (agent: WorkstreamAgent, repoRootPath: string) => Promise<void>;
   availableClis?: () => readonly string[];
-  /** Host verification of a standalone task-agent's own snapshot (`verify(scope="member")`); overrides the built-in verifier. */
-  verifyAgentSnapshot?: (input: { workstream: Workstream; agent: WorkstreamAgent }) => Promise<Record<string, unknown>>;
-  /** Person-confirmed verification settings per repository root (app settings only, I3); enables the built-in verifier. */
-  getVerificationConfig?: (repoRootPath: string) => VerificationRepoConfig | null;
-  /** Person-selected app-side review policy (`auto` | `strict` | `coordinator`, D2/I5). */
-  getReviewPolicy?: () => ReviewPolicySetting;
   /** Live timeline patches of standalone sub-agents (pushed to the renderer, coalesced). */
   onAgentTimelinePatch?: (change: WorkerTimelineChange) => void;
   /** Overrides the git-based outcome measurement (tests, remote hosts). */
@@ -87,9 +72,9 @@ export interface WorkstreamServiceDeps {
   wakeBatchMaxBytes?: number;
   /** Hard UTF-8 byte budget for one MCP `SpaceDoc(read)` response (default 24 KiB, §5.2.2). */
   spaceDocReadMaxBytes?: number;
-  /** Explicit total timeout for draining verifications on `close()` (default 10 s, N-2). */
-  verifyDrainTimeoutMs?: number;
   wakeWindowMs?: number;
+  /** Delays between automatic retries when a wake batch overflow cannot be saved (default 2s, 4s, 8s). */
+  wakeOverflowBackoffMs?: readonly number[];
   dormancySweepMs?: number;
   now?: () => number;
 }
@@ -189,8 +174,6 @@ export class WorkstreamService {
   readonly wakeQueue: WorkstreamWakeQueue;
   readonly runner: WorkstreamAgentRunner;
   readonly bridge: WorkstreamSwarmBridge;
-  readonly verifier: WorkstreamAgentVerifier | null;
-  readonly standaloneLanding: WorkstreamStandaloneLanding;
   private readonly ownsSpace: boolean;
   private readonly credentials = new Map<string, CredentialRecord>();
   private readonly orchestratorKeys = new Map<string, string>();
@@ -209,6 +192,7 @@ export class WorkstreamService {
     this.wakeQueue = new WorkstreamWakeQueue({
       store: this.store,
       windowMs: deps.wakeWindowMs,
+      overflowBackoffMs: deps.wakeOverflowBackoffMs,
       maxBatchBytes: deps.wakeBatchMaxBytes ?? DEFAULT_WAKE_BATCH_MAX_BYTES,
       maxEventBytes: deps.orchestratorMessageMaxBytes ?? DEFAULT_ORCHESTRATOR_MESSAGE_MAX_BYTES,
       isBusy: (workstreamId) => deps.isOrchestratorBusy?.(workstreamId, this.orchestratorSessionId(workstreamId)) ?? false,
@@ -217,6 +201,7 @@ export class WorkstreamService {
         return deps.deliverOrchestratorWake({ workstreamId, sessionId: this.orchestratorSessionId(workstreamId), prompt });
       },
       persistOverflow: ({ workstreamId, agentId, content }) => this.saveOverflowDocument(workstreamId, agentId, content),
+      onFlushed: (workstreamId, result) => this.onWakeFlushed(workstreamId, result),
     });
     this.runner = new WorkstreamAgentRunner({
       store: this.store,
@@ -228,16 +213,9 @@ export class WorkstreamService {
       now,
       issueCredentials: (agent) => ({ url: deps.endpointUrl(), token: this.issueAgentCredentials(agent.workstreamId, agent.id).token }),
       revokeCredentials: (agentId) => this.revokeAgentCredentials(agentId),
-      buildPreamble: (ws, agent, policy) => agent.role === 'blind-reviewer'
-        ? STANDALONE_BLIND_REVIEWER_PREAMBLE
-        : buildTaskAgentPreamble(ws, agent, agent.taskId ? this.tasks.readTask(ws.id, agent.taskId) : null, policy),
+      buildPreamble: (ws, agent, policy) =>
+        buildTaskAgentPreamble(ws, agent, agent.taskId ? this.tasks.readTask(ws.id, agent.taskId) : null, policy),
       onPermissionRequest: (request) => this.onPermissionRequest(request),
-      onTurnEnded: (agent) => {
-        if (agent.role === 'blind-reviewer') void this.standaloneLanding.onBlindReviewerTurnEnded(agent);
-      },
-      onUnexpectedExit: (agent, reason) => {
-        if (agent.role === 'blind-reviewer') void this.standaloneLanding.onBlindReviewerUnexpectedExit(agent, reason);
-      },
       onTimelinePatch: (change) => deps.onAgentTimelinePatch?.(change),
       onDeliveryFailed: (agent, delivery) => this.notifyOrchestrator(agent.workstreamId, {
         priority: 'P1', kind: 'notice',
@@ -255,39 +233,6 @@ export class WorkstreamService {
       orchestratorSessionId: (workstreamId) => this.orchestratorSessionId(workstreamId),
       bindOrchestratorSwarm: (workstreamId, swarmId) => this.bindOrchestratorSwarm(workstreamId, swarmId),
     });
-    this.verifier = deps.getVerificationConfig && !deps.verifyAgentSnapshot
-      ? new WorkstreamAgentVerifier({
-        getVerificationConfig: deps.getVerificationConfig,
-        now,
-        outboxFile: () => join(this.store.rootDir(), 'verify-cleanup-outbox.json'),
-        recordsFile: () => join(this.store.rootDir(), 'verifications.json'),
-        onChanged: (workstreamId, reason) => {
-          if (!this.closed) this.store.notifyChanged(workstreamId, reason);
-        },
-        onSettled: ({ workstreamId, agentId, taskId, snapshotOid, record, summary }) =>
-          this.onAgentVerificationSettled(workstreamId, agentId, taskId, snapshotOid, record, summary),
-      })
-      : null;
-    this.standaloneLanding = new WorkstreamStandaloneLanding({
-      store: this.store,
-      tasks: this.tasks,
-      runner: this.runner,
-      verifier: this.verifier,
-      availableClis: () => (deps.availableClis ? deps.availableClis() : ['codex', 'claude']),
-      getReviewPolicy: () => deps.getReviewPolicy?.() ?? 'auto',
-      requirePersonTurnConfirmation: (sessionId, sinceIso, label) => this.requirePersonTurnConfirmation(sessionId, sinceIso, label),
-      notifyOrchestrator: (workstreamId, event) => this.notifyOrchestrator(workstreamId, event),
-      revokeAgentCredentials: (agentId) => this.revokeAgentCredentials(agentId),
-      outcomeRefusal: (agent, message, reason) => this.outcomeRefusal(agent, message, reason),
-      now,
-      isClosed: () => this.closed,
-    });
-  }
-
-  /** Start-up reconciliation of host-owned leftovers (verification cleanups, publish intents, interrupted blind reviews). */
-  async recover(): Promise<void> {
-    await this.verifier?.recover().catch((error) => console.warn('[workstream] verify cleanup recovery failed:', error));
-    await this.standaloneLanding.recover().catch((error) => console.warn('[workstream] standalone landing recovery failed:', error));
   }
 
   /** The person acting through the desktop UI: always `user`, never taken from renderer input. */
@@ -307,34 +252,6 @@ export class WorkstreamService {
   /** A standalone sub-agent's live timeline (in-process only). */
   agentTimeline(agentId: string): WorkerTimelineSnapshot | null {
     return this.runner.agentTimeline(agentId);
-  }
-
-  private onAgentVerificationSettled(
-    workstreamId: string,
-    agentId: string,
-    taskId: string | null,
-    snapshotOid: string,
-    record: OrchestrationVerificationRecord,
-    summary: string,
-  ): void {
-    if (this.closed || this.store.isWorkstreamReadOnly(workstreamId)) return;
-    const agent = this.store.getAgent(workstreamId, agentId);
-    if (!agent) return;
-    if (taskId) {
-      this.standaloneLanding.onVerificationSettled(workstreamId, agentId, taskId, snapshotOid, record);
-    }
-    // Bound to the task the verification was started for, not the agent's task now.
-    this.store.appendBoardEvent(workstreamId, {
-      kind: 'verification', from: 'host', to: [agent.handle], taskId,
-      summary: `@${agent.handle} 的${summary}${taskId ? `（${taskId}）` : ''}（${record.id}）`,
-      refs: taskId ? [{ type: 'task', value: taskId }] : [],
-    });
-    if (agent.archived || agent.lastOutcomeUnknown || this.runner.lifecycleHold(agentId)) return;
-    try {
-      this.runner.enqueueMessage(workstreamId, agentId, `[verify]${taskId && taskId !== agent.taskId ? `（针对 ${taskId}）` : ''} ${summary}`);
-    } catch (error) {
-      console.warn('[workstream] could not deliver a verification result:', error);
-    }
   }
 
   /** Hooks for `new SwarmService({ ...deps, ...service.swarmHooks(downstream) })`; then call `attachSwarm`. */
@@ -482,6 +399,23 @@ export class WorkstreamService {
 
   private notifyOrchestrator(workstreamId: string, event: WorkstreamWakeEvent): void {
     if (!this.closed) this.wakeQueue.enqueue(workstreamId, event);
+  }
+
+  /** Makes a stuck wake overflow visible on the board: on the first failure and again when retries are exhausted. */
+  private onWakeFlushed(workstreamId: string, result: WakeFlushResult): void {
+    if (this.closed || result.status !== 'not_accepted' || !('overflowRetry' in result) || !result.overflowRetry) return;
+    const { attempt, retryInMs } = result.overflowRetry;
+    if (attempt > 1 && retryInMs !== null) return;
+    try {
+      this.store.appendBoardEvent(workstreamId, {
+        kind: 'agent-outcome', from: 'host', to: [ORCHESTRATOR_HANDLE],
+        summary: retryInMs !== null
+          ? `有 ${result.events} 条唤醒更新超过单批上限，且无法转存到共享文档空间；内容仍在队列中，${Math.round(retryInMs / 1000)} 秒后自动重试。`
+          : `有 ${result.events} 条唤醒更新仍无法转存到共享文档空间，已停止自动重试；内容保留在队列中，请确认 Workstream 可写，下次有新事件或 Orchestrator 空闲时会再次尝试。`,
+      });
+    } catch (error) {
+      console.warn('[workstream] could not record the wake overflow failure:', error);
+    }
   }
 
   /** The Orchestrator conversation finished a turn: deliver queued system wakes. */
@@ -1326,50 +1260,11 @@ export class WorkstreamService {
   }
 
   /**
-   * Swarm primitives. A task-agent's `verify` checks its own snapshot; `swarm(action="grant")` naming
-   * a standalone sub-agent grants its paused request (person-turn checked); everything else is
-   * proxied to the hot-bound nested Swarm.
+   * Swarm primitives. `swarm(action="grant")` naming a standalone sub-agent grants its paused request
+   * (person-turn checked); everything else is proxied to the hot-bound nested Swarm.
    */
   async swarmTool(caller: WorkstreamCaller, tool: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> {
     assertWorkstreamCallWritable(this.store.isWorkstreamReadOnly(caller.workstreamId), tool, args);
-    // Standalone exit blind reviewer (not part of a nested Swarm): isolated brief + single structured verdict (I5).
-    if (caller.role === 'blind-reviewer' && !caller.swarmId) {
-      if (tool === 'post_message') return this.standaloneLanding.submitBlindReview(caller, args);
-      if (tool === 'read_board') return this.standaloneLanding.readBlindReviewBrief(caller);
-      throw new WorkstreamError('permission_denied', `@${caller.handle}（blind-reviewer）不能调用 ${tool}。`, { reason: 'permission_denied' });
-    }
-    if (caller.role === 'task-agent' && tool === 'verify') {
-      const ws = this.requireWorkstream(caller.workstreamId);
-      const agent = this.store.getAgent(ws.id, caller.agentId!);
-      if (!agent) throw new WorkstreamError('not_found', 'Agent 不存在。');
-      return this.verifyAgent(ws, agent, 'orchestrator');
-    }
-    if ((caller.role === 'orchestrator' || caller.role === 'user') && tool === 'publish_to_main') {
-      const explicitTaskId = str(args.taskId);
-      if (explicitTaskId) {
-        const task = this.tasks.readTask(caller.workstreamId, explicitTaskId);
-        if (!task) throw new WorkstreamError('not_found', `任务不存在：${explicitTaskId}`);
-        if (!task.swarmSessionId) {
-          return this.standaloneLanding.publishToMain(caller, task.id, args);
-        }
-        return this.bridge.dispatch({ ...caller, swarmId: task.swarmSessionId }, tool, args, signal);
-      }
-      if (!caller.swarmId) {
-        const confirmHead = str(args.confirmHead);
-        const candidates = this.tasks.listTasks(caller.workstreamId).filter(
-          (t) => !t.swarmSessionId && t.deliveryTarget === 'local-main' && t.status !== 'done' && t.status !== 'canceled',
-        );
-        const byHead = confirmHead
-          ? candidates.filter((t) => t.landingGate?.headCommit === confirmHead)
-          : candidates;
-        if (byHead.length === 1) {
-          return this.standaloneLanding.publishToMain(caller, byHead[0]!.id, args);
-        }
-        if (candidates.length > 1) {
-          throw new WorkstreamError('invalid_argument', `当前有多个 local-main 独立任务（${candidates.map((t) => t.id).join(', ')}），请指定 taskId。`);
-        }
-      }
-    }
     if ((caller.role === 'orchestrator' || caller.role === 'user') && tool === 'swarm' && args.action === 'grant') {
       const name = str(args.name);
       const standalone = name
@@ -1383,35 +1278,6 @@ export class WorkstreamService {
       }
     }
     return this.bridge.dispatch(caller, tool, args, signal);
-  }
-
-  /** Host verification of a standalone agent's own worktree snapshot (commands come only from app settings, I3). */
-  async verifyAgent(
-    workstream: Workstream,
-    agent: WorkstreamAgent,
-    actor: 'person' | 'orchestrator',
-    opts: { taskId?: string | null } = {},
-  ): Promise<Record<string, unknown>> {
-    this.store.assertWritable(workstream.id);
-    if (agent.archived === 'computer-deleted') {
-      throw new WorkstreamError('agent_deleted', `@${agent.handle} 已归档且工作区已删除，无法运行宿主验证。`);
-    }
-    const hold = this.runner.lifecycleHold(agent.id);
-    if (hold) {
-      throw new WorkstreamError('operation_rejected', `@${agent.handle} 正在${hold}，请等它完成后再运行宿主验证。`, { reason: 'lifecycle_busy' });
-    }
-    if (agent.workspaceMode !== 'worktree' || !agent.worktreePath) throw new WorkstreamError('operation_rejected', `@${agent.handle} 没有独立 worktree，无需宿主验证。`);
-    if (this.deps.verifyAgentSnapshot) return this.deps.verifyAgentSnapshot({ workstream, agent });
-    if (!this.verifier) throw new WorkstreamError('operation_rejected', '宿主验证不可用；请把需要验证的内容告诉 Orchestrator。', { reason: 'not_available' });
-    return this.verifier.verifyAgent(workstream, agent, actor, opts);
-  }
-
-  /**
-   * Real Git exit gate for a standalone writable task-agent (`deliveryTarget === 'local-main'`, I2/I4/I5/I6).
-   * Delegates to `WorkstreamStandaloneLanding.confirmLanding`.
-   */
-  confirmStandaloneTaskLanding(workstreamId: string, taskId: string, headCommit: string): Promise<SwarmLandingGate> {
-    return this.standaloneLanding.confirmLanding(workstreamId, taskId, headCommit);
   }
 
   /** `POST /workstream/_context`: who the caller is and which tools it sees. */
@@ -1430,9 +1296,6 @@ export class WorkstreamService {
     this.userKeys.clear();
     this.wakeQueue.close();
     this.bridge.close();
-    // Running verifications and standalone blind reviewers finish and clean their worktrees before the runtime goes away.
-    await this.verifier?.drainAndDispose(this.deps.verifyDrainTimeoutMs).catch(() => this.verifier?.dispose());
-    await this.standaloneLanding.close().catch(() => undefined);
     try {
       await this.runner.close();
     } finally {

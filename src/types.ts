@@ -2786,7 +2786,6 @@ export interface WorkstreamSnapshot {
   docComments: SharedDocComment[];
   automations: Array<Record<string, unknown>>;
   swarms: Record<string, SwarmSummaryView>;
-  verifications?: OrchestrationVerificationRecord[];
   permissionRequests: WorkstreamPermissionRequestView[];
   orchestratorSessionId: string | null;
   readOnly: boolean;
@@ -2834,8 +2833,6 @@ export interface WorkstreamApi {
   resolveDocComment: (opts: { workstreamId: string; commentId: string }) => WorkstreamResult<{ comment: SharedDocComment }>;
   startSwarm: (opts: { workstreamId: string; taskId?: string; mode: SwarmMode; repoId?: string; objective: string }) => WorkstreamResult<{ swarmId: string; taskId: string }>;
   postBoardMessage: (opts: { workstreamId: string; swarmId?: string; channel?: string; text: string }) => WorkstreamResult<{ seq: number | null }>;
-  confirmLandingPublish: (opts: { workstreamId: string; targetType: 'task' | 'swarm'; targetId: string; headCommit: string }) => WorkstreamResult<{ gate: SwarmLandingGate }>;
-  triggerVerification: (opts: { workstreamId: string; targetType: 'task' | 'swarm' | 'agent'; targetId: string }) => WorkstreamResult<{ verificationId: string | null }>;
   upsertAutomation: (opts: { workstreamId: string; automation: Record<string, unknown> }) => WorkstreamResult<{ automation: Record<string, unknown> }>;
   runAutomationNow: (opts: { workstreamId: string; automationId: string }) => WorkstreamResult<{ runStatus: string }>;
   onEvent: (cb: (event: WorkstreamEvent) => void) => () => void;

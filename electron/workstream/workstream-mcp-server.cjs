@@ -304,20 +304,6 @@ const TOOL_DEFS = {
       required: ['since'],
     },
   },
-  verify: {
-    description: 'Run the app-configured host verification on your own snapshot (scope "member") or, for the coordinator, the integration head (scope "integration").',
-    inputSchema: {
-      type: 'object',
-      properties: { scope: { type: 'string', enum: ['member', 'integration'] }, name: { type: 'string' } },
-    },
-  },
-  publish_to_main: {
-    description: 'Ask the host to publish a nested Swarm integration branch or standalone local-main task (pass taskId) to the local target branch after verification and the exit blind review; the person confirms. confirmHead relays the person\'s confirmation given in this turn. Never pushes.',
-    inputSchema: {
-      type: 'object',
-      properties: { taskId: { type: 'string' }, summary: { type: 'string' }, skipBlindReviewReason: { type: 'string' }, confirmHead: { type: 'string' } },
-    },
-  },
 };
 
 function toolsFor(context) {

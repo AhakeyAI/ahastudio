@@ -312,6 +312,11 @@ export function WorkspaceRightPanel({
     onTabChange('swarm');
   }, [onTabChange]);
 
+  const openGitTab = useCallback((target: 'changes' | 'worktrees') => {
+    setActiveDetailKey(null);
+    onTabChange(target);
+  }, [onTabChange]);
+
   const handleConsumePanelRequest = useCallback((nonce: number) => {
     setPanelRequest((current) => (current?.nonce === nonce ? null : current));
   }, []);
@@ -573,6 +578,7 @@ export function WorkspaceRightPanel({
             setActiveDetailKey(null);
             onTabChange('swarm');
           }}
+          onOpenGitTab={openGitTab}
           onBackToWorkstream={() => setActiveDetailKey(null)}
           onClose={() => closeDetailTab(taskTab.key)}
           onNotify={onNotify}
@@ -597,6 +603,7 @@ export function WorkspaceRightPanel({
           onOpenMember={openSwarmMember}
           onOpenTask={openTaskTab}
           onOpenWorkstreamAgent={openWorkstreamAgentTab}
+          onOpenGitTab={openGitTab}
           onNotify={onNotify}
         />
       );

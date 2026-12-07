@@ -16,18 +16,20 @@ import { getWorkstreamTransport } from '../../lib/workstream-transport';
 import {
   isAgentWaitingOnYou,
   taskAssociatedAgents,
+  taskWorktreeRefs,
 } from '../../lib/workstream-panel-model';
 import { TASK_STATUS_LABELS, TASK_STATUS_TONES } from '../../lib/workstream-ui-model';
 import type { WorkstreamAgentView, WorkstreamTask, WorkstreamTaskStatus } from '../../types';
 import { SessionMarkdown } from '../agent-session/SessionMarkdown';
 import { SwarmAvatar } from '../swarm/SwarmAvatar';
+import { WorkstreamWorktreeLinks, type GitShortcutTab } from './WorkstreamWorktreeLinks';
 import '../swarm/swarm-panel.css';
 import './workstream.css';
 
 const ALL_STATUSES: readonly WorkstreamTaskStatus[] = ['todo', 'in_progress', 'in_review', 'done', 'canceled'];
 
 const DELIVERY_LABELS: Record<WorkstreamTask['deliveryTarget'], string> = {
-  'local-main': '合入本地主线 (local-main)',
+  'local-main': '本地主线 (local-main)',
   'pr-only': '仅 PR 交付 (pr-only)',
   none: '无代码合入 (none)',
 };
@@ -55,6 +57,7 @@ export function WorkstreamTaskDetailTab({
   onOpenAgent,
   onOpenDoc,
   onOpenSwarm,
+  onOpenGitTab,
   onBackToWorkstream,
   onClose,
   onNotify,
@@ -64,6 +67,8 @@ export function WorkstreamTaskDetailTab({
   onOpenAgent: (workstreamId: string, agent: WorkstreamAgentView) => void;
   onOpenDoc?: (workstreamId: string, path: string, heading: string | null) => void;
   onOpenSwarm?: (swarmId: string) => void;
+  /** Switches the right panel to its Changes / Worktrees tab. */
+  onOpenGitTab?: (tab: GitShortcutTab) => void;
   onBackToWorkstream: () => void;
   onClose: () => void;
   onNotify?: (message: string) => void;
@@ -89,6 +94,7 @@ export function WorkstreamTaskDetailTab({
     () => associatedAgents.filter(isAgentWaitingOnYou),
     [associatedAgents],
   );
+  const worktreeRefs = useMemo(() => (task ? taskWorktreeRefs(task, agents) : []), [task, agents]);
 
   if (!space) {
     return (
@@ -334,6 +340,13 @@ export function WorkstreamTaskDetailTab({
               </ul>
             )}
           </section>
+
+          {worktreeRefs.length > 0 && (
+            <section className="ws-td-section">
+              <h4 className="swarm-section-title">分支与工作树 ({worktreeRefs.length})</h4>
+              <WorkstreamWorktreeLinks refs={worktreeRefs} onOpenGitTab={onOpenGitTab} />
+            </section>
+          )}
 
           {/* Linked PRs / Docs / Experiments / URLs / Swarms */}
           {task.links.length > 0 && (

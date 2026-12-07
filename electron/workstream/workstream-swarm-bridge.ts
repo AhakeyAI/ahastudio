@@ -461,26 +461,7 @@ export class WorkstreamSwarmBridge {
   }
 
   /**
-   * Enforces parent task `deliveryTarget === 'local-main'` on every nested Swarm publish entry point
-   * (chat `publish_to_main`, `workstream:confirm-landing`, and `swarm:confirm-publish`, P1-05).
-   * Plain S2 Swarms not owned by any Workstream are unaffected.
-   */
-  assertSwarmAllowsLocalMainPublish(swarmId: string): void {
-    const workstreamId = this.workstreamForSwarm(swarmId);
-    if (!workstreamId) return;
-    const task = this.taskForSwarm(workstreamId, swarmId);
-    if (task && task.deliveryTarget !== 'local-main') {
-      throw new WorkstreamError(
-        'operation_rejected',
-        `${task.id} 的交付目标为 ${task.deliveryTarget}（非 local-main），禁止合入本地主线分支。`,
-        { reason: 'delivery_target_not_local_main', taskId: task.id, deliveryTarget: task.deliveryTarget },
-      );
-    }
-  }
-
-  /**
-   * Proxies one Swarm primitive to `dispatchSwarmTool`. Chat confirmations (`approve_plan`, `grant`,
-   * `publish_to_main(confirmHead)`) first pass the platform person-turn guard; the Swarm then checks again.
+   * Proxies one Swarm primitive to `dispatchSwarmTool`. Chat confirmations (`approve_plan`, `grant`) first pass the platform person-turn guard; the Swarm then checks again.
    */
   async dispatch(caller: WorkstreamCaller, tool: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> {
     // Read-only snapshots (I10) keep status / read_board / board_wait; every Swarm change is refused here.
@@ -488,10 +469,7 @@ export class WorkstreamSwarmBridge {
     assertWorkstreamCallWritable(readOnly, tool, args);
     const service = this.requireService();
     const swarmCaller = this.swarmCallerFor(caller, args);
-    if (tool === 'publish_to_main') {
-      this.assertSwarmAllowsLocalMainPublish(swarmCaller.swarmId);
-    }
-    const { swarmId: _ignored, taskId: _ignoredTaskId, ...swarmArgs } = args;
+    const { swarmId: _ignored, ...swarmArgs } = args;
     if (caller.role === 'orchestrator') {
       const session = service.requireSession(swarmCaller.swarmId);
       const action = str(args.action);
@@ -503,12 +481,6 @@ export class WorkstreamSwarmBridge {
         const request = member.grantRequests?.find((r) => r.id === str(args.request));
         if (!request) throw new WorkstreamError('not_found', `@${member.name} 没有编号为 ${String(args.request)} 的权限请求。`);
         this.host.requirePersonTurnConfirmation(caller.sessionId, request.at, '放行权限');
-      } else if (tool === 'publish_to_main' && str(args.confirmHead)) {
-        const gate = session.landingGate;
-        if (gate.status !== 'awaiting_confirmation' || !gate.awaitingSince) {
-          throw new WorkstreamError('operation_rejected', '出口闸门还没有等待人确认，不能转达合入确认。');
-        }
-        this.host.requirePersonTurnConfirmation(caller.sessionId, gate.awaitingSince, '合入主线');
       }
     }
     try {

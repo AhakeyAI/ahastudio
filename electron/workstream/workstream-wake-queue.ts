@@ -35,7 +35,18 @@ export type WakeDeliveryResult =
 
 export type WakeFlushResult =
   | { status: 'empty' | 'closed' | 'in_flight' | 'suspended' | 'busy' }
-  | { status: WakeDeliveryResult['status']; events: number; reason?: string };
+  | { status: WakeDeliveryResult['status']; events: number; reason?: string; overflowRetry?: WakeOverflowRetry };
+
+/** Present when the overflow document could not be saved: the batch stays queued and a retry is (or is no longer) scheduled. */
+export interface WakeOverflowRetry {
+  /** Consecutive overflow persistence failures since the last success (1-based). */
+  attempt: number;
+  /** Delay until the automatic retry, or null once the bounded backoff is exhausted. */
+  retryInMs: number | null;
+}
+
+/** Bounded backoff for failed overflow persistence; after the last delay the queue waits for the next trigger. */
+export const DEFAULT_WAKE_OVERFLOW_BACKOFF_MS: readonly number[] = [2_000, 4_000, 8_000];
 
 export interface WorkstreamWakeQueueDeps {
   store: Pick<WorkstreamStore, 'isWakeSuspended' | 'markAgentOutcomeUnknown' | 'getWorkstream'>;
@@ -49,12 +60,16 @@ export interface WorkstreamWakeQueueDeps {
   windowMs?: number;
   maxBatchBytes?: number;
   maxEventBytes?: number;
+  /** Delays between automatic retries after the overflow document could not be saved (default 2s, 4s, 8s). */
+  overflowBackoffMs?: readonly number[];
 }
 
 interface QueueState {
   events: WorkstreamWakeEvent[];
   timer: ReturnType<typeof setTimeout> | null;
   inFlight: WorkstreamWakeEvent[] | null;
+  retryTimer: ReturnType<typeof setTimeout> | null;
+  overflowFailures: number;
 }
 
 /** Slices the leading UTF-8 prefix that fits within `maxBytes` without splitting code points. */
@@ -164,7 +179,9 @@ export function formatWorkstreamWake(
   const header = `[Workstream ${safeTitle} · system wake]`;
   const remainingLine = remaining > 0 ? `- …另有 ${remaining} 条更新在排队，会在下一次唤醒送达。` : '';
   const footer = 'Act on what concerns you with the Workstream tools, then give the person a one-line status here.';
-  const body = events.map((e) => `- [${e.priority}][${e.kind}] ${e.text.trim()}`).join('\n');
+  // Per-event 4 KiB cap first, then the batch budget: head/tail excerpting of the joined body must never
+  // surface one event's full text just because the whole batch spilled.
+  const body = events.map((e) => `- [${e.priority}][${e.kind}] ${clipEvent(e.text, maxEventBytes)}`).join('\n');
   const frameLines = [header, '', ...(remainingLine ? [remainingLine] : []), '', footer];
   const frameOverhead = Buffer.byteLength(frameLines.join('\n'), 'utf8');
   const bodyBudget = Math.max(0, maxBytes - frameOverhead);
@@ -173,10 +190,15 @@ export function formatWorkstreamWake(
     const compact = `${header}\n${linkOnly}`;
     return Buffer.byteLength(compact, 'utf8') <= maxBytes ? compact : linkOnly;
   }
-  const compactBody = formatBudgetedExcerpt(body, bodyBudget, {
+  let compactBody = formatBudgetedExcerpt(body, bodyBudget, {
     overflowPath: opts.overflowPath ?? null,
     label: `本批 ${events.length} 条唤醒更新`,
   });
+  // Clipping events can bring a spilled batch back under budget; the saved full copy must stay linked.
+  if (linkOnly && !compactBody.includes(linkOnly)) {
+    const allowed = bodyBudget - Buffer.byteLength(`\n\n${linkOnly}`, 'utf8');
+    compactBody = `${formatBudgetedExcerpt(body, allowed, { label: `本批 ${events.length} 条唤醒更新` })}\n\n${linkOnly}`;
+  }
   const assembled = [
     header,
     compactBody,
@@ -207,7 +229,7 @@ export class WorkstreamWakeQueue {
   private state(workstreamId: string): QueueState {
     let state = this.queues.get(workstreamId);
     if (!state) {
-      state = { events: [], timer: null, inFlight: null };
+      state = { events: [], timer: null, inFlight: null, retryTimer: null, overflowFailures: 0 };
       this.queues.set(workstreamId, state);
     }
     return state;
@@ -281,6 +303,8 @@ export class WorkstreamWakeQueue {
     if (this.deps.isBusy(workstreamId)) return { status: 'busy' };
     if (state.timer) clearTimeout(state.timer);
     state.timer = null;
+    if (state.retryTimer) clearTimeout(state.retryTimer);
+    state.retryTimer = null;
     const ordered = state.events
       .map((event, index) => ({ event, index }))
       .sort((a, b) => PRIORITY_ORDER[a.event.priority] - PRIORITY_ORDER[b.event.priority] || a.index - b.index)
@@ -309,12 +333,7 @@ export class WorkstreamWakeQueue {
         agentId: ws?.orchestratorAgentId ?? 'orchestrator',
         content: rawPrompt,
       }).catch(() => null);
-      if (!overflowPath) {
-        // P1-08: lossless guarantee — never deliver truncated wake or consume cursors when overflow persistence fails.
-        state.inFlight = null;
-        state.events = [...batch, ...state.events];
-        return { status: 'not_accepted', events: batch.length, reason: 'overflow_persist_failed' };
-      }
+      if (!overflowPath) return this.overflowPersistFailed(workstreamId, state, batch);
     } else if (hasOversizedEvent) {
       if (!this.deps.persistOverflow) {
         state.inFlight = null;
@@ -334,11 +353,7 @@ export class WorkstreamWakeQueue {
           agentId: ws?.orchestratorAgentId ?? 'orchestrator',
           content: `# Overflow Wake Event (${ev.kind})\n\n${flat}\n`,
         }).catch(() => null);
-        if (!evPath) {
-          state.inFlight = null;
-          state.events = [...batch, ...state.events];
-          return { status: 'not_accepted', events: batch.length, reason: 'overflow_persist_failed' };
-        }
+        if (!evPath) return this.overflowPersistFailed(workstreamId, state, batch);
         nextEvents.push({
           ...ev,
           text: formatBudgetedExcerpt(flat, maxEventBytes, { overflowPath: evPath, label: '单条唤醒内容' }),
@@ -346,6 +361,7 @@ export class WorkstreamWakeQueue {
       }
       formattedEvents = nextEvents;
     }
+    state.overflowFailures = 0;
     if (this.closed) {
       state.inFlight = null;
       return { status: 'closed' };
@@ -402,11 +418,38 @@ export class WorkstreamWakeQueue {
       : { status: delivery.status, events: batch.length, reason: delivery.reason };
   }
 
+  /**
+   * Lossless guarantee (P1-08 / N-02): never deliver a truncated wake or consume a cursor when the
+   * overflow document cannot be saved. The batch goes back to the front untouched and a bounded
+   * backoff retries it; once the backoff is exhausted it waits for the next trigger.
+   */
+  private overflowPersistFailed(workstreamId: string, state: QueueState, batch: readonly WorkstreamWakeEvent[]): WakeFlushResult {
+    state.inFlight = null;
+    state.events = [...batch, ...state.events];
+    state.overflowFailures += 1;
+    const backoff = this.deps.overflowBackoffMs ?? DEFAULT_WAKE_OVERFLOW_BACKOFF_MS;
+    const delay = backoff[state.overflowFailures - 1];
+    const retryInMs = this.closed || delay === undefined ? null : Math.max(0, delay);
+    if (retryInMs !== null) {
+      if (state.retryTimer) clearTimeout(state.retryTimer);
+      state.retryTimer = setTimeout(() => {
+        state.retryTimer = null;
+        void this.flush(workstreamId);
+      }, retryInMs);
+    }
+    return {
+      status: 'not_accepted', events: batch.length, reason: 'overflow_persist_failed',
+      overflowRetry: { attempt: state.overflowFailures, retryInMs },
+    };
+  }
+
   close(): void {
     this.closed = true;
     for (const state of this.queues.values()) {
       if (state.timer) clearTimeout(state.timer);
       state.timer = null;
+      if (state.retryTimer) clearTimeout(state.retryTimer);
+      state.retryTimer = null;
     }
     this.queues.clear();
   }
