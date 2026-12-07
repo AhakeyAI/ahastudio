@@ -1,9 +1,9 @@
 import type { WorkerTimelineChange } from '../orchestration/worker-timeline.js';
-import { buildSwarmCoordinatorInstructions } from '../swarm/swarm-coordinator.js';
 import { dispatchSwarmTool } from '../swarm/swarm-http.js';
 import type { SwarmService, SwarmServiceDeps } from '../swarm/swarm-service.js';
-import type { SwarmCaller, SwarmLandingGate, SwarmMember, SwarmPost, SwarmSession } from '../swarm/swarm-types.js';
+import type { SwarmCaller, SwarmMember, SwarmPost, SwarmSession } from '../swarm/swarm-types.js';
 import { assertWorkstreamCallWritable, type WorkstreamCaller } from './workstream-permissions.js';
+import { buildWorkstreamSwarmInstructions } from './workstream-swarm-instructions.js';
 import type { WorkstreamStore } from './workstream-store.js';
 import type { WorkstreamTaskStore } from './workstream-tasks.js';
 import { WorkstreamError, type WorkstreamAgent, type WorkstreamAgentStatus, type WorkstreamTask } from './workstream-types.js';
@@ -38,7 +38,8 @@ export interface WorkstreamSwarmBridgeHost {
 
 type SwarmHooks = Pick<SwarmServiceDeps, 'onChanged' | 'onMemberTimeline' | 'coordinatorTurn'>;
 
-const SWARM_GATE_REVIEW: ReadonlySet<SwarmLandingGate['status']> = new Set(['awaiting_confirmation']);
+/** Swarm kernel steps that move member work onto an integration branch; D7 leaves them to the person. */
+const HOST_OWNED_SWARM_ACTIONS: ReadonlySet<string> = new Set(['sync', 'land']);
 const CLOSED_TASK: ReadonlySet<WorkstreamTask['status']> = new Set(['done', 'canceled']);
 const MAX_SUMMARY = 8_000;
 
@@ -153,7 +154,6 @@ export class WorkstreamSwarmBridge {
         const task = this.taskForSwarm(workstreamId, swarmId);
         this.step(() => this.projectPosts(workstreamId, session, task));
         this.step(() => this.mirrorMembers(workstreamId, session, task));
-        this.step(() => this.writeBackGate(workstreamId, session, task));
         this.step(() => this.routeCoordinatorPosts(workstreamId, session));
       } while (this.dirty.has(swarmId) && !this.closed);
     } finally {
@@ -271,32 +271,6 @@ export class WorkstreamSwarmBridge {
       // the Swarm itself remains the authority over the member's I4 state.
       if (agent.lastOutcomeUnknown && (status === 'running' || status === 'pending')) delete (patch as { status?: unknown }).status;
       if (Object.keys(patch).length) this.host.store.updateAgent(workstreamId, agent.id, patch);
-    }
-  }
-
-  private writeBackGate(workstreamId: string, session: SwarmSession, task: WorkstreamTask | null): void {
-    if (!task || task.deletedAt) return;
-    const gate = session.landingGate;
-    const previous = task.landingGate ?? null;
-    if (JSON.stringify(previous) === JSON.stringify(gate)) return;
-    const entering = previous?.status !== gate.status;
-    const status = SWARM_GATE_REVIEW.has(gate.status) && task.status !== 'in_review' && !CLOSED_TASK.has(task.status)
-      ? 'in_review' as const
-      : gate.status === 'published' && !CLOSED_TASK.has(task.status) ? 'done' as const : undefined;
-    this.host.tasks.updateTask(workstreamId, task.id, { landingGate: structuredClone(gate), ...(status ? { status } : {}) });
-    if (entering && gate.status === 'awaiting_confirmation') {
-      this.host.store.appendBoardEvent(workstreamId, {
-        kind: 'landing', from: 'host', taskId: task.id, swarmSessionId: session.id,
-        summary: `${task.id} 的嵌套 Swarm 出口闸门已全部绿灯（集成头 ${gate.headCommit?.slice(0, 10) ?? '?'}），等待人确认合入 ${session.targetBranch}。`,
-        refs: [{ type: 'task', value: task.id }],
-      });
-    }
-    if (entering && gate.status === 'published') {
-      this.host.store.appendBoardEvent(workstreamId, {
-        kind: 'landing', from: 'host', taskId: task.id, swarmSessionId: session.id,
-        summary: `${task.id} 已发布到本地 ${session.targetBranch} @ ${gate.publishedCommit?.slice(0, 10) ?? '(no changes)'}（未推送远端）。`,
-        refs: [{ type: 'task', value: task.id }],
-      });
     }
   }
 
@@ -431,11 +405,7 @@ export class WorkstreamSwarmBridge {
     const service = this.requireService();
     return {
       swarmId: session.id, taskId: task.id, mode: session.mode, phase: session.phase, reused,
-      instructions: [
-        buildSwarmCoordinatorInstructions(session, service.availableClis()),
-        '',
-        `Workstream link: this Swarm delivers ${task.id}. Its landing gate is mirrored onto the task (in_review when it waits for the person, done once published). Keep using the Workstream tools for everything outside this Swarm.`,
-      ].join('\n'),
+      instructions: buildWorkstreamSwarmInstructions(session, task, service.availableClis()),
     };
   }
 
@@ -467,6 +437,10 @@ export class WorkstreamSwarmBridge {
     // Read-only snapshots (I10) keep status / read_board / board_wait; every Swarm change is refused here.
     const readOnly = this.host.store.isWorkstreamReadOnly(caller.workstreamId);
     assertWorkstreamCallWritable(readOnly, tool, args);
+    const blocked = str(args.action);
+    if (tool === 'swarm' && blocked && HOST_OWNED_SWARM_ACTIONS.has(blocked)) {
+      throw new WorkstreamError('operation_rejected', `Workstream 不提供 swarm(action="${blocked}")：成员的改动留在各自的隔离工作树里，由人在右侧面板的「变更 / 工作树」里审阅、提交和合并，主机不会替你合入或发布。`, { reason: 'host_owned_step' });
+    }
     const service = this.requireService();
     const swarmCaller = this.swarmCallerFor(caller, args);
     const { swarmId: _ignored, ...swarmArgs } = args;

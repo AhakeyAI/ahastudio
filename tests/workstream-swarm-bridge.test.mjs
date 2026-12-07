@@ -4,7 +4,7 @@
 // and chat confirmations stay behind the person-turn guard. The host never merges or publishes (D7).
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import test from 'node:test';
@@ -136,7 +136,7 @@ function mirror(store, wsId, swarmMemberId) {
 
 // ---------------------------------------------------------------------------------------------
 
-test('StartTaskSwarm hot-binds the same Orchestrator token; posts project once, members mirror, @coordinator wakes queue, and landing never merges into main (D7)', async (t) => {
+test('StartTaskSwarm hot-binds the same Orchestrator token; posts project once, members mirror, @coordinator wakes queue, and nothing lands, verifies or publishes on the person behalf (D7)', async (t) => {
   let release;
   const gate = new Promise((resolve) => { release = resolve; });
   const rt = await makeBridged(t, {
@@ -158,8 +158,10 @@ test('StartTaskSwarm hot-binds the same Orchestrator token; posts project once, 
   await orch.call('CreateTask', { title: 'Fix add', deliveryTarget: 'local-main' });
   rt.personTurn('/swarm 修复 add');
   const started = await orch.call('StartTaskSwarm', { taskId: 'TASK-1', mode: 'swarm', objective: 'Make add(a, b) return a + b.', reason: 'writer plus verifier' });
-  assert.match(started.instructions, /You are @coordinator of the AhaStudio Swarm/);
-  assert.match(started.instructions, /Workstream link: this Swarm delivers TASK-1/);
+  assert.match(started.instructions, /You are the Orchestrator of the Workstream task TASK-1/);
+  assert.match(started.instructions, /变更 \/ 工作树/);
+  assert.doesNotMatch(started.instructions, /publish_to_main\(|verify\(|swarm\(action="(?:land|sync)"|landing bar|Landing Gate/i, 'D7: no host verify / publish / land step is taught');
+  assert.match(started.instructions, /no \`sync\`, \`land\`, \`verify\` or \`publish_to_main\`/);
   const swarmId = started.swarmId;
   assert.equal(service.orchestratorCredentials(ws.id).token, credsBefore.token, 'the token never changes');
   assert.equal(orch.child.pid, pid, 'the MCP process was not restarted');
@@ -205,17 +207,35 @@ test('StartTaskSwarm hot-binds the same Orchestrator token; posts project once, 
   assert.equal(projectedDone.taskId, 'TASK-1');
   assert.deepEqual(projectedDone.to, ['coordinator']);
 
-  // The same token drives read_board / post_message / land.
+  // The same token drives read_board / post_message; the member's work stays in its own worktree.
   const board = await orch.call('read_board', {});
   assert.ok(board.posts.some((p) => p.seq === donePost.seq));
   assert.ok((await orch.call('post_message', { text: 'landing now' })).seq > donePost.seq);
   await waitFor(() => !swarm.isMemberBusy(swarm.store.findMember(swarmId, 'backend')), { label: 'backend idle' });
-  assert.equal((await orch.call('swarm', { action: 'land', name: 'backend', message: 'fix add' })).landed, true);
-  // D7: the host never merges. Landing stops at the Swarm's integration branch; main stays untouched.
+  // D7: sync / land are not Workstream actions at any entry; main, the integration branch and the task stay untouched.
+  const workstreamCaller = service.authenticate(service.userCredentials(ws.id).token);
+  for (const action of ['sync', 'land']) {
+    await assert.rejects(
+      service.bridge.dispatch({ ...workstreamCaller, swarmId }, 'swarm', { action, name: 'backend', message: 'fix add' }),
+      (error) => error.code === 'operation_rejected' && error.data?.reason === 'host_owned_step' && /变更 \/ 工作树/.test(error.message),
+      action,
+    );
+    await assert.rejects(orch.call('swarm', { action, name: 'backend', message: 'fix add' }), McpToolError, `MCP ${action}`);
+  }
+  const swarmTool = (await orch.rpc('tools/list')).result.tools.find((tool) => tool.name === 'swarm');
+  assert.ok(swarmTool.inputSchema.properties.action.enum.length > 0);
+  assert.ok(!swarmTool.inputSchema.properties.action.enum.includes('sync') && !swarmTool.inputSchema.properties.action.enum.includes('land'));
+  assert.match(swarmTool.description, /action: status \| add \| kill \| plan/);
   assert.equal(git(repo, 'show', 'main:calc.js'), 'exports.add = (a, b) => a - b;');
+  assert.equal(readFileSync(join(backend.worktreePath, 'calc.js'), 'utf8'), 'exports.add = (a, b) => a + b;\n', 'the member change stays in its own worktree');
+  const integrationBranch = swarm.requireSession(swarmId).integrationBranch;
+  if (integrationBranch) assert.equal(git(repo, 'rev-parse', integrationBranch), git(repo, 'rev-parse', 'main'), 'the integration branch never moved');
   await assert.rejects(orch.call('publish_to_main', { summary: 'ship' }), (error) => error.code === 'not_found');
   await assert.rejects(orch.call('verify', { scope: 'integration' }), (error) => error.code === 'not_found');
-  assert.equal(service.tasks.readTask(ws.id, 'TASK-1').status, 'in_progress', 'nothing moves the task to done on its own');
+  task = service.tasks.readTask(ws.id, 'TASK-1');
+  assert.equal(task.status, 'in_progress', 'nothing moves the task to done or in_review on its own');
+  assert.equal(task.landingGate ?? null, null, 'the Swarm landing gate is never projected onto the task');
+  assert.deepEqual(store.listBoardEvents(ws.id).filter((e) => e.kind === 'landing'), []);
 });
 
 test('with autoTeamForComplexTasks off the Orchestrator may not start a Swarm on its own; /swarm, /teamwork and the person still can', async (t) => {

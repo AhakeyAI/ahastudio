@@ -1352,7 +1352,8 @@
 .ws-wt-list { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 4px; }
 .ws-wt-list li { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 12px; min-width: 0; }
 .ws-wt-list code { font-family: var(--sw-mono); font-size: 11px; overflow-wrap: anywhere; }
-.ws-wt-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.ws-wt-actions { display: inline-flex; flex-wrap: wrap; gap: 6px; }
+.ws-wt-list li .ws-wt-actions { flex-basis: 100%; }
 .ws-wt-hint { margin: 0; font-size: 11px; line-height: 1.45; }
 .ws-td-notes {
   padding: 10px 12px;

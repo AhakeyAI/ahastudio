@@ -22,7 +22,7 @@ import { TASK_STATUS_LABELS, TASK_STATUS_TONES } from '../../lib/workstream-ui-m
 import type { WorkstreamAgentView, WorkstreamTask, WorkstreamTaskStatus } from '../../types';
 import { SessionMarkdown } from '../agent-session/SessionMarkdown';
 import { SwarmAvatar } from '../swarm/SwarmAvatar';
-import { WorkstreamWorktreeLinks, type GitShortcutTab } from './WorkstreamWorktreeLinks';
+import { WorkstreamWorktreeLinks, type GitViewTarget } from './WorkstreamWorktreeLinks';
 import '../swarm/swarm-panel.css';
 import './workstream.css';
 
@@ -57,7 +57,7 @@ export function WorkstreamTaskDetailTab({
   onOpenAgent,
   onOpenDoc,
   onOpenSwarm,
-  onOpenGitTab,
+  onOpenGitTarget,
   onBackToWorkstream,
   onClose,
   onNotify,
@@ -67,8 +67,8 @@ export function WorkstreamTaskDetailTab({
   onOpenAgent: (workstreamId: string, agent: WorkstreamAgentView) => void;
   onOpenDoc?: (workstreamId: string, path: string, heading: string | null) => void;
   onOpenSwarm?: (swarmId: string) => void;
-  /** Switches the right panel to its Changes / Worktrees tab. */
-  onOpenGitTab?: (tab: GitShortcutTab) => void;
+  /** Shows one worktree of this task in the right panel's Changes / Worktrees tab. */
+  onOpenGitTarget?: (target: GitViewTarget) => void;
   onBackToWorkstream: () => void;
   onClose: () => void;
   onNotify?: (message: string) => void;
@@ -94,7 +94,7 @@ export function WorkstreamTaskDetailTab({
     () => associatedAgents.filter(isAgentWaitingOnYou),
     [associatedAgents],
   );
-  const worktreeRefs = useMemo(() => (task ? taskWorktreeRefs(task, agents) : []), [task, agents]);
+  const worktreeRefs = useMemo(() => (task ? taskWorktreeRefs(task, agents, workstream?.repos) : []), [task, agents, workstream]);
 
   if (!space) {
     return (
@@ -344,7 +344,7 @@ export function WorkstreamTaskDetailTab({
           {worktreeRefs.length > 0 && (
             <section className="ws-td-section">
               <h4 className="swarm-section-title">分支与工作树 ({worktreeRefs.length})</h4>
-              <WorkstreamWorktreeLinks refs={worktreeRefs} onOpenGitTab={onOpenGitTab} />
+              <WorkstreamWorktreeLinks refs={worktreeRefs} taskId={task.id} onOpenGitTarget={onOpenGitTarget} />
             </section>
           )}
 

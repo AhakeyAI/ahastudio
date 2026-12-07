@@ -23,7 +23,7 @@ import { WorkstreamDocsTab } from '../workstream/WorkstreamDocsTab';
 import { SwarmBoard } from './SwarmBoard';
 import { SwarmGraph } from './SwarmGraph';
 import { SwarmLandingGate } from './SwarmLandingGate';
-import type { GitShortcutTab } from '../workstream/WorkstreamWorktreeLinks';
+import type { GitViewTarget } from '../workstream/WorkstreamWorktreeLinks';
 import { SwarmMembers } from './SwarmMembers';
 import { SwarmOverview } from './SwarmOverview';
 import './swarm-panel.css';
@@ -75,7 +75,7 @@ export function SwarmPanel({
   onOpenMember,
   onOpenTask,
   onOpenWorkstreamAgent,
-  onOpenGitTab,
+  onOpenGitTarget,
   onNotify,
 }: {
   cwd?: string;
@@ -90,7 +90,7 @@ export function SwarmPanel({
   onOpenMember: (swarmId: string, memberId: string) => void;
   onOpenTask?: (workstreamId: string, taskId: string) => void;
   onOpenWorkstreamAgent?: (workstreamId: string, agent: WorkstreamAgentView) => void;
-  onOpenGitTab?: (tab: GitShortcutTab) => void;
+  onOpenGitTarget?: (target: GitViewTarget) => void;
   onNotify?: (message: string) => void;
 }) {
   const wsState = useSyncExternalStore(workstreamClient.subscribe, workstreamClient.getSnapshot);
@@ -125,7 +125,7 @@ export function SwarmPanel({
       onOpenMember={onOpenMember}
       onOpenTask={onOpenTask}
       onOpenWorkstreamAgent={onOpenWorkstreamAgent}
-      onOpenGitTab={onOpenGitTab}
+      onOpenGitTarget={onOpenGitTarget}
       onNotify={onNotify}
     />
   );
@@ -145,7 +145,7 @@ function WorkstreamFusedPanel({
   onOpenMember,
   onOpenTask,
   onOpenWorkstreamAgent,
-  onOpenGitTab,
+  onOpenGitTarget,
   onNotify,
 }: {
   snapshot: WorkstreamSnapshot | null;
@@ -161,7 +161,7 @@ function WorkstreamFusedPanel({
   onOpenMember: (swarmId: string, memberId: string) => void;
   onOpenTask?: (workstreamId: string, taskId: string) => void;
   onOpenWorkstreamAgent?: (workstreamId: string, agent: WorkstreamAgentView) => void;
-  onOpenGitTab?: (tab: GitShortcutTab) => void;
+  onOpenGitTarget?: (target: GitViewTarget) => void;
   onNotify?: (message: string) => void;
 }) {
   const swarmState = useSyncExternalStore(swarmClient.subscribe, swarmClient.getSnapshot);
@@ -466,7 +466,7 @@ function WorkstreamFusedPanel({
               onOpenTask: handleOpenTask,
               onOpenWorkstreamAgent: handleOpenAgent,
               onOpenDoc: (path) => openDoc(path, null),
-              onOpenGitTab,
+              onOpenGitTarget,
             }}
           />
         )}

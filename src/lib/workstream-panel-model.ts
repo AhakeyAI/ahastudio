@@ -72,10 +72,13 @@ export function taskAssociatedAgents(
 }
 
 export interface TaskWorktreeRef {
+  workstreamId: string;
   agentId: string;
   handle: string;
   branch: string | null;
   worktreePath: string;
+  /** Root of the repository bound to the agent's repo id, when the Workstream still binds it. */
+  repoRootPath: string | null;
   archived: boolean;
 }
 
@@ -83,14 +86,22 @@ export interface TaskWorktreeRef {
  * Isolated worktrees (and their branches) of the agents working on a task, for the Changes / Worktrees
  * shortcuts. Worktrees deleted from disk are skipped; the host never merges or pushes them.
  */
-export function taskWorktreeRefs(task: WorkstreamTask, agents: readonly WorkstreamAgentView[]): TaskWorktreeRef[] {
+export function taskWorktreeRefs(
+  task: WorkstreamTask,
+  agents: readonly WorkstreamAgentView[],
+  repos: readonly { repoId: string; rootPath: string }[] = [],
+): TaskWorktreeRef[] {
   const seen = new Set<string>();
   const refs: TaskWorktreeRef[] = [];
   for (const agent of taskAssociatedAgents(task, agents)) {
     if (agent.archived === 'computer-deleted' || agent.workspaceMode !== 'worktree' || !agent.worktreePath) continue;
     if (seen.has(agent.worktreePath)) continue;
     seen.add(agent.worktreePath);
-    refs.push({ agentId: agent.id, handle: agent.handle, branch: agent.branch, worktreePath: agent.worktreePath, archived: Boolean(agent.archived) });
+    const repoRootPath = repos.find((repo) => repo.repoId === (agent.repoId ?? task.repoId))?.rootPath ?? null;
+    refs.push({
+      workstreamId: agent.workstreamId, agentId: agent.id, handle: agent.handle, branch: agent.branch,
+      worktreePath: agent.worktreePath, repoRootPath, archived: Boolean(agent.archived),
+    });
   }
   return refs;
 }

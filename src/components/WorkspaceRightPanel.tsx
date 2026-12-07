@@ -10,6 +10,7 @@ import {
 } from 'react';
 import { Bot, Columns2, FolderTree, GitBranch, GitFork, ListTodo, Maximize2, Minimize2, Network, PanelRightClose, RefreshCw, X } from 'lucide-react';
 import { buildTreeDecorations } from '../lib/git-panel-model';
+import { gitViewTargetLabel, resolveGitView, type GitViewTarget } from '../lib/git-view-target';
 import { swarmClient, type SwarmDetail } from '../lib/swarm-client';
 import { workstreamClient } from '../lib/workstream-client';
 import { overviewAttentionBadgeCount } from '../lib/workstream-panel-model';
@@ -81,7 +82,10 @@ export function clampRightPanelWidth(width: number): number {
 }
 
 function useGitStatus(cwd: string | undefined) {
-  const [status, setStatus] = useState<GitStatusResult | null>(null);
+  const [state, setState] = useState<{ cwd: string | undefined; status: GitStatusResult | null }>({ cwd, status: null });
+  // A status read for another directory is never shown under the current one (not even for one render).
+  const status = state.cwd === cwd ? state.status : null;
+  const setStatus = useCallback((next: GitStatusResult | null) => setState({ cwd, status: next }), [cwd]);
   const [loading, setLoading] = useState(false);
   const [token, setToken] = useState(0);
   const seq = useRef(0);
@@ -108,12 +112,12 @@ function useGitStatus(cwd: string | undefined) {
     setStatus(next);
     setLoading(false);
     setToken((value) => value + 1);
-  }, [cwd]);
+  }, [cwd, setStatus]);
 
   useEffect(() => {
     setStatus(null);
     void refresh();
-  }, [refresh]);
+  }, [refresh, setStatus]);
 
   return { status, loading, token, refresh };
 }
@@ -159,6 +163,11 @@ export function WorkspaceRightPanel({
   onAgentPromptSent: (target: AgentPromptTarget) => void;
 }) {
   const { status, loading, token, refresh } = useGitStatus(cwd);
+  // An explicit worktree picked by a Workstream shortcut; it replaces the terminal cwd in the Git tabs only.
+  const [gitTarget, setGitTarget] = useState<GitViewTarget | null>(null);
+  const {
+    status: targetStatus, loading: targetLoading, token: targetToken, refresh: refreshTarget,
+  } = useGitStatus(gitTarget?.worktreePath || undefined);
   const swarmState = useSyncExternalStore(swarmClient.subscribe, swarmClient.getSnapshot);
   const wsState = useSyncExternalStore(workstreamClient.subscribe, workstreamClient.getSnapshot);
   const [detailTabs, setDetailTabs] = useState<RightDetailTab[]>([]);
@@ -183,6 +192,18 @@ export function WorkspaceRightPanel({
   const gitRoot = status?.ok && status.isGitRepo ? status.rootPath : null;
   const isRepo = Boolean(gitRoot);
   const filesRoot = gitRoot ?? cwd ?? null;
+  const targetMode = gitTarget !== null && (tab === 'changes' || tab === 'worktrees');
+  const targetGitRoot = targetStatus?.ok && targetStatus.isGitRepo ? targetStatus.rootPath : null;
+  const gitView = resolveGitView({
+    tab: tab === 'worktrees' ? 'worktrees' : 'changes',
+    target: targetMode ? gitTarget : null,
+    terminalCwd: cwd,
+    targetStatus,
+  });
+  // Preview roots follow the Git view: a target worktree never previews files of the terminal's repository.
+  const previewFilesRoot = targetMode ? targetGitRoot : filesRoot;
+  const previewGitRoot = targetMode ? targetGitRoot : (gitRoot ?? filesRoot);
+  const previewToken = targetMode ? targetToken : token;
   const workstreamsEnabled = wsState.available;
 
   const scheduleRefresh = useCallback(
@@ -191,10 +212,11 @@ export function WorkspaceRightPanel({
       debounce.current = setTimeout(() => {
         debounce.current = null;
         void refresh();
+        void refreshTarget();
         if (includeFs) setFsSignal((value) => value + 1);
       }, 250);
     },
-    [refresh],
+    [refresh, refreshTarget],
   );
 
   useEffect(
@@ -227,23 +249,37 @@ export function WorkspaceRightPanel({
     window.addEventListener('focus', onFocus);
     document.addEventListener('visibilitychange', onVisible);
     const timer = setInterval(() => {
-      if (document.visibilityState === 'visible' && document.hasFocus() && tab !== 'swarm') void refresh();
+      if (document.visibilityState === 'visible' && document.hasFocus() && tab !== 'swarm') {
+        void refresh();
+        void refreshTarget();
+      }
     }, STATUS_POLL_MS);
     return () => {
       window.removeEventListener('focus', onFocus);
       document.removeEventListener('visibilitychange', onVisible);
       clearInterval(timer);
     };
-  }, [refresh, scheduleRefresh, tab, workstreamsEnabled]);
+  }, [refresh, refreshTarget, scheduleRefresh, tab, workstreamsEnabled]);
 
   useEffect(() => {
     setPreview(null);
     setPreviewMax(false);
-  }, [filesRoot]);
+  }, [filesRoot, gitTarget?.worktreePath]);
+
+  // A temporary target ends when the person switches the terminal directory or leaves the Git tabs.
+  useEffect(() => {
+    setGitTarget(null);
+  }, [cwd]);
+  const previousTab = useRef(tab);
+  useEffect(() => {
+    const before = previousTab.current;
+    previousTab.current = tab;
+    if (before !== tab && tab !== 'changes' && tab !== 'worktrees') setGitTarget(null);
+  }, [tab]);
 
   useEffect(() => {
-    if (!isRepo && (tab === 'changes' || tab === 'worktrees') && status?.ok) onTabChange('files');
-  }, [isRepo, status?.ok]);
+    if (!isRepo && !gitTarget && (tab === 'changes' || tab === 'worktrees') && status?.ok) onTabChange('files');
+  }, [isRepo, status?.ok, gitTarget]);
 
   const decorations = useMemo(
     () => (status?.ok && status.isGitRepo ? buildTreeDecorations(status.entries) : null),
@@ -312,9 +348,10 @@ export function WorkspaceRightPanel({
     onTabChange('swarm');
   }, [onTabChange]);
 
-  const openGitTab = useCallback((target: 'changes' | 'worktrees') => {
+  const openGitTarget = useCallback((target: GitViewTarget) => {
+    setGitTarget(target);
     setActiveDetailKey(null);
-    onTabChange(target);
+    onTabChange(target.tab);
   }, [onTabChange]);
 
   const handleConsumePanelRequest = useCallback((nonce: number) => {
@@ -505,7 +542,7 @@ export function WorkspaceRightPanel({
   };
 
   const openFilePreview = (relativePath: string) => {
-    if (filesRoot) setPreview({ kind: 'file', rootPath: filesRoot, relativePath });
+    if (previewFilesRoot) setPreview({ kind: 'file', rootPath: previewFilesRoot, relativePath });
   };
 
   const selectedKey = previewKey(preview);
@@ -518,9 +555,9 @@ export function WorkspaceRightPanel({
     badgeWarn?: boolean;
     disabled?: boolean;
   }> = [
-    { id: 'changes', label: '变更', icon: <GitBranch size={13} />, badge: changeCount || undefined, disabled: !isRepo },
+    { id: 'changes', label: '变更', icon: <GitBranch size={13} />, badge: changeCount || undefined, disabled: !isRepo && !gitTarget },
     { id: 'files', label: '文件', icon: <FolderTree size={13} /> },
-    { id: 'worktrees', label: '工作树', icon: <GitFork size={13} />, disabled: !isRepo },
+    { id: 'worktrees', label: '工作树', icon: <GitFork size={13} />, disabled: !isRepo && !gitTarget },
     {
       id: 'swarm',
       label: workstreamsEnabled ? '工作流' : 'Swarm',
@@ -578,7 +615,7 @@ export function WorkspaceRightPanel({
             setActiveDetailKey(null);
             onTabChange('swarm');
           }}
-          onOpenGitTab={openGitTab}
+          onOpenGitTarget={openGitTarget}
           onBackToWorkstream={() => setActiveDetailKey(null)}
           onClose={() => closeDetailTab(taskTab.key)}
           onNotify={onNotify}
@@ -603,11 +640,64 @@ export function WorkspaceRightPanel({
           onOpenMember={openSwarmMember}
           onOpenTask={openTaskTab}
           onOpenWorkstreamAgent={openWorkstreamAgentTab}
-          onOpenGitTab={openGitTab}
+          onOpenGitTarget={openGitTarget}
           onNotify={onNotify}
         />
       );
     }
+  } else if (targetMode && gitTarget && gitView.source === 'target') {
+    let inner: ReactElement;
+    if (gitView.state === 'unavailable') {
+      inner = (
+        <div className="wrp-empty" role="alert">
+          <GitFork size={22} />
+          <p>无法显示该工作树</p>
+          <small>{gitView.reason}</small>
+          <small className="wrp-git-target-path">{gitTarget.worktreePath || '（无路径）'}</small>
+        </div>
+      );
+    } else if (gitView.state === 'loading') {
+      inner = <div className="wrp-hint">正在读取 {gitTarget.worktreePath} 的 Git 状态…</div>;
+    } else if (tab === 'changes') {
+      inner = (
+        <GitChangesPanel
+          cwd={gitView.cwd}
+          status={targetStatus}
+          refresh={async () => {
+            await refreshTarget();
+            setFsSignal((value) => value + 1);
+          }}
+          onNotify={onNotify}
+          selectedKey={selectedKey}
+          onPreview={setPreview}
+          onOpenFile={openFilePreview}
+        />
+      );
+    } else {
+      inner = (
+        <GitWorktreesPanel
+          cwd={gitView.cwd}
+          rootPath={gitView.cwd}
+          currentPath={gitTarget.worktreePath}
+          refreshSignal={fsSignal}
+          onNotify={onNotify}
+          onChanged={() => scheduleRefresh(true)}
+          actions={worktreeActions}
+        />
+      );
+    }
+    body = (
+      <div className="wrp-git-target-view">
+        <div className="wrp-git-target" role="status">
+          <span className="wrp-git-target-label" title={gitTarget.worktreePath}>
+            正在查看 {gitViewTargetLabel(gitTarget)}
+            {gitTarget.taskId ? ` · ${gitTarget.taskId}` : ''}
+          </span>
+          <button type="button" className="wrp-git-target-back" onClick={() => setGitTarget(null)}>返回当前目录</button>
+        </div>
+        {inner}
+      </div>
+    );
   } else if (!cwd || !filesRoot) {
     body = (
       <div className="wrp-empty">
@@ -750,7 +840,7 @@ export function WorkspaceRightPanel({
             }
           }}
         >
-          <RefreshCw size={13} className={loading ? 'wrp-spin' : ''} />
+          <RefreshCw size={13} className={(targetMode ? targetLoading : loading) ? 'wrp-spin' : ''} />
         </button>
         <button type="button" className="wrp-header-btn" title="关闭面板 (Ctrl+Shift+G)" aria-label="关闭面板" onClick={onClose}>
           <X size={14} />
@@ -758,13 +848,13 @@ export function WorkspaceRightPanel({
       </header>
       <div className={`wrp-body ${tab !== 'swarm' && preview ? 'has-preview' : ''} ${tab !== 'swarm' && preview && previewMax ? 'is-preview-max' : ''}`}>
         <div className="wrp-main">{body}</div>
-        {tab !== 'swarm' && preview && filesRoot && (
+        {tab !== 'swarm' && preview && previewFilesRoot && (
           <div className="wrp-preview-host">
             <PanelPreview
               key={previewKey(preview)}
               target={preview}
-              rootPath={preview.kind === 'file' ? preview.rootPath : (gitRoot ?? filesRoot)}
-              refreshToken={token}
+              rootPath={preview.kind === 'file' ? preview.rootPath : (previewGitRoot ?? previewFilesRoot)}
+              refreshToken={previewToken}
               agentTargets={agentTargets}
               onAgentPromptSent={onAgentPromptSent}
               headerExtra={

@@ -905,7 +905,7 @@ export class WorkstreamAgentRunner {
     | { kind: 'hold'; reason: string; key: string | null } {
     const repoRootPath = this.repoRoot(workstream, agent.repoId);
     const boundary = hardBoundaryProblem(facts, { worktreePath: agent.cwd, repoRootPath });
-    if (boundary) return { kind: 'decline', reason: boundary, hard: true };
+    if (boundary) return { kind: 'decline', reason: workstreamBoundaryReason(boundary), hard: true };
     const key = grantKey(facts, toolInput);
     if (agent.readOnly) {
       if (isFileWritePermissionTool(facts.toolName)) return { kind: 'decline', reason: 'this agent is read-only', hard: true };
@@ -1235,6 +1235,17 @@ export function buildWorkstreamOrchestratorInstructions(
   ].join('\n');
 }
 
+/**
+ * The Swarm kernel words its Git refusal for a coordinator that later syncs and lands the work; a
+ * Workstream has no such step, so the person is named as the one who reviews and commits.
+ */
+export function workstreamBoundaryReason(reason: string): string {
+  return reason.replace(
+    /^("git [^"]+") is done by the host \(leave changes uncommitted; the coordinator syncs and lands them\)$/,
+    '$1 is not available to task agents (leave changes uncommitted in your own worktree; the person reviews and commits them in the Changes / Worktrees tabs)',
+  );
+}
+
 /** The brief a standalone task-agent or listener gets on its first turn (rules only; the host enforces them). */
 export function buildTaskAgentPreamble(workstream: Workstream, agent: WorkstreamAgent, task: WorkstreamTask | null, policy: AgentSessionPolicy): string {
   const listener = agent.role === 'listener';
@@ -1251,11 +1262,11 @@ export function buildTaskAgentPreamble(workstream: Workstream, agent: Workstream
       '- When your work is ready for review, publish deliverables with SpaceDoc, set your task to in_review with UpdateTask and tell @orchestrator. Only the orchestrator marks tasks done.',
     ]),
     ...(agent.readOnly ? [] : [
-      '- Leave your changes uncommitted. Never run git commit, reset, rebase, checkout, merge, push or stash, and never touch the main checkout or other worktrees: the host owns those steps.',
+      '- Only edit files inside your own isolated worktree and leave the changes uncommitted. Never run git commit, reset, rebase, checkout, merge, push or stash, and never touch the main checkout or other worktrees. Nothing is committed, merged or pushed for you: the person reviews your diff in the right panel\'s Changes / Worktrees tabs and commits or merges it themselves.',
     ]),
     '- Do not ask the person questions; send them to @orchestrator with SendMessage and continue with what does not depend on the answer.',
     policy === 'full-auto'
-      ? '- You run autonomously inside your own worktree. Writes outside it, the main checkout, sibling worktrees and host-owned Git steps are refused and cannot be granted.'
+      ? '- You run autonomously inside your own worktree. Writes outside it, the main checkout, sibling worktrees and mutating Git commands (commit, merge, push and similar) are refused and cannot be granted.'
       : '- Some tool calls pause for the person\'s approval; plain edits inside your workspace and read-only inspection run without asking. Never retry a refused call unchanged.',
   ].join('\n');
 }

@@ -49,7 +49,7 @@ import type {
   WorkstreamTask,
   WorkstreamTaskStatus,
 } from '../../types';
-import { WorkstreamWorktreeLinks, type GitShortcutTab } from '../workstream/WorkstreamWorktreeLinks';
+import { WorkstreamWorktreeLinks, type GitViewTarget } from '../workstream/WorkstreamWorktreeLinks';
 import { SwarmAllAvatar, SwarmAvatar } from './SwarmAvatar';
 
 export interface WorkstreamOverviewContext {
@@ -62,8 +62,8 @@ export interface WorkstreamOverviewContext {
   onOpenTask: (taskId: string) => void;
   onOpenWorkstreamAgent: (agent: WorkstreamAgentView) => void;
   onOpenDoc: (path: string) => void;
-  /** Switches the right panel to its Changes / Worktrees tab. */
-  onOpenGitTab?: (tab: GitShortcutTab) => void;
+  /** Shows one worktree of a task in the right panel's Changes / Worktrees tab. */
+  onOpenGitTarget?: (target: GitViewTarget) => void;
 }
 
 const ALL_TASK_STATUSES: readonly WorkstreamTaskStatus[] = ['todo', 'in_progress', 'in_review', 'done', 'canceled'];
@@ -147,7 +147,7 @@ function WorkstreamTasksOverview({
   detail?: SwarmDetail | null;
   onOpenMember?: (memberId: string) => void;
 }) {
-  const { workstream, tasks, unreadableTasks, agents, selectedTaskId, onSelectTask, onOpenTask, onOpenWorkstreamAgent, onOpenDoc, onOpenGitTab } = ws;
+  const { workstream, tasks, unreadableTasks, agents, selectedTaskId, onSelectTask, onOpenTask, onOpenWorkstreamAgent, onOpenDoc, onOpenGitTarget } = ws;
   const [prefs, setPrefs] = useState<OverviewTaskPrefs>(() => loadOverviewTaskPrefs(typeof localStorage !== 'undefined' ? localStorage : null));
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({ done: true, canceled: true });
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
@@ -458,7 +458,7 @@ function WorkstreamTasksOverview({
                         const prs = task.links.filter((l) => l.kind === 'pr');
                         const docLinks = task.links.filter((l) => l.kind === 'document' || l.kind === 'experiment');
                         const urlLinks = task.links.filter((l) => l.kind === 'url');
-                        const worktreeRefs = taskWorktreeRefs(task, agents);
+                        const worktreeRefs = taskWorktreeRefs(task, agents, workstream.repos);
                         const hasDetails = assoc.length > 0 || worktreeRefs.length > 0 || prs.length > 0 || docLinks.length > 0 || urlLinks.length > 0;
                         const primaryAgent = assoc.find((a) => a.id === task.assigneeAgentId) ?? assoc[0] ?? null;
                         return (
@@ -527,7 +527,7 @@ function WorkstreamTasksOverview({
                                 {worktreeRefs.length > 0 && (
                                   <div className="ws-ov-inline-row">
                                     <span className="ws-ov-inline-label">分支</span>
-                                    <WorkstreamWorktreeLinks refs={worktreeRefs} onOpenGitTab={onOpenGitTab} />
+                                    <WorkstreamWorktreeLinks refs={worktreeRefs} taskId={task.id} onOpenGitTarget={onOpenGitTarget} />
                                   </div>
                                 )}
                                 {prs.length > 0 && (

@@ -6,7 +6,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, utimesSync, w
 import { join } from 'node:path';
 import test from 'node:test';
 
-import { canServeAsOrchestrator, buildWorkstreamOrchestratorInstructions } from '../dist-electron/workstream/workstream-agent-runner.js';
+import { canServeAsOrchestrator, buildTaskAgentPreamble, buildWorkstreamOrchestratorInstructions } from '../dist-electron/workstream/workstream-agent-runner.js';
 import { WORKSTREAM_TOOL_NAMES, workstreamToolsForRole } from '../dist-electron/workstream/workstream-permissions.js';
 import { WorkstreamStore } from '../dist-electron/workstream/workstream-store.js';
 import {
@@ -341,6 +341,18 @@ test('a writable task-agent is confined by swarm-autonomy.ts: hard boundaries ar
     assert.equal(v.kind, 'decline', JSON.stringify(facts));
     assert.equal(v.hard, true);
   }
+  // D7 wording: a refused Git step points at the person's review, never at a host that syncs or lands.
+  for (const command of ['git commit -am wip', 'git merge main', 'git push']) {
+    const refusal = verdict({ toolName: 'bash', command, cwd: agent.cwd });
+    assert.match(refusal.reason, /^"git (commit|merge|push)" is not available to task agents/);
+    assert.match(refusal.reason, /the person reviews and commits them/);
+    assert.doesNotMatch(refusal.reason, /syncs and lands|done by the host/);
+  }
+  const preamble = buildTaskAgentPreamble(ws, agent, null, 'full-auto');
+  assert.match(preamble, /leave the changes uncommitted/);
+  assert.match(preamble, /Never run git commit, reset, rebase, checkout, merge, push or stash/);
+  assert.match(preamble, /the person reviews your diff in the right panel's Changes \/ Worktrees tabs and commits or merges it themselves/);
+  assert.doesNotMatch(preamble, /host owns|host-owned|syncs and lands/i);
   assert.equal(verdict({ toolName: 'edit', paths: [join(agent.cwd, 'a.txt')], cwd: agent.cwd }).kind, 'accept');
   assert.equal(verdict({ toolName: 'bash', command: 'npm test', cwd: agent.cwd }).kind, 'hold');
   // Under a full-auto ceiling worktree commands run unasked, the network stays off unless granted.

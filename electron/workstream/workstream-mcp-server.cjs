@@ -251,11 +251,11 @@ const TOOL_DEFS = {
     },
   },
   swarm: {
-    description: 'Nested Swarm management. action: status | add | kill | sync | land | plan | approve_plan | grant. approve_plan / grant: only in the turn where the person just confirmed in chat (grant also releases a paused task agent\'s request: name=<handle>, request=<id>).',
+    description: 'Nested Swarm management. action: status | add | kill | plan | approve_plan | grant | title | models | model | channel. There is no sync / land: the work of members stays in their own worktrees and the person reviews, commits and merges it in the 变更 / 工作树 tabs. approve_plan / grant: only in the turn where the person just confirmed in chat (grant also releases a paused task agent\'s request: name=<handle>, request=<id>).',
     inputSchema: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['status', 'add', 'kill', 'sync', 'land', 'plan', 'approve_plan', 'grant', 'title', 'models', 'model', 'channel'] },
+        action: { type: 'string', enum: ['status', 'add', 'kill', 'plan', 'approve_plan', 'grant', 'title', 'models', 'model', 'channel'] },
         request: { type: 'string' },
         name: { type: 'string' },
         cli: { type: 'string' },

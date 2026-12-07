@@ -375,7 +375,7 @@ export class WorkstreamService {
   // Person-turn guard ------------------------------------------------------------------------------
 
   /**
-   * Platform guard for chat confirmations (`approve_plan`, `grant`, `publish_to_main(confirmHead)`,
+   * Platform guard for chat confirmations (`approve_plan`, `grant`,
    * W4 connector writes): only a running turn the person's own message started strictly after the
    * request (`sinceIso`, required) counts. System wake turns never do. Returns an excerpt for audit posts.
    */
