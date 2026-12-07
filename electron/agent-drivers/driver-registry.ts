@@ -14,7 +14,6 @@ import { PiSessionDriver, piRpcArgs } from './pi/pi-session-driver.js';
 import { ahaMcpSecrets } from './secret-redaction.js';
 
 export interface DriverLaunchOptions {
-  orchestration: boolean;
   policy: AgentSessionPolicy;
   /** The conversation the process is started to rejoin (Pi takes its session file at launch). */
   resumeSessionId?: string;
@@ -216,9 +215,9 @@ export class DriverRegistry {
 /** Claude Code, ACP, and Pi drivers, launched as the person's own installed CLIs. */
 export function nativeDriverEntries(native: NativeDriverOptions = {}): AgentDriverEntry[] {
   const coordinatorMcp = (
-    sessionId: string, orchestration: boolean, swarmId?: string, swarmLobby?: boolean, workstreamId?: string,
+    sessionId: string, swarmId?: string, swarmLobby?: boolean, workstreamId?: string,
   ): AhaMcpServerSpec | undefined => {
-    if (!orchestration) return undefined;
+    if (!swarmId && !swarmLobby && !workstreamId) return undefined;
     if (!native.coordinatorMcp) throw new Error('Aha MCP Server is unavailable');
     return native.coordinatorMcp(sessionId, {
       ...(swarmId ? { swarmId } : {}), ...(swarmLobby ? { swarmLobby } : {}), ...(workstreamId ? { workstreamId } : {}),
@@ -226,8 +225,8 @@ export function nativeDriverEntries(native: NativeDriverOptions = {}): AgentDriv
   };
   const claude: AgentDriverEntry = {
     id: 'claude', label: 'Claude Code', command: 'claude', capabilities: driverCapabilities('claude'),
-    launch: (sessionId, cwd, events, { orchestration, policy, resumeSessionId, developerInstructions, swarmId, swarmLobby, workstreamId }) => {
-      const mcp = coordinatorMcp(sessionId, orchestration, swarmId, swarmLobby, workstreamId);
+    launch: (sessionId, cwd, events, { policy, resumeSessionId, developerInstructions, swarmId, swarmLobby, workstreamId }) => {
+      const mcp = coordinatorMcp(sessionId, swarmId, swarmLobby, workstreamId);
       return launchClaude(cwd, events, {
         policy, ...(resumeSessionId ? { resumeSessionId } : {}),
         ...(mcp ? { mcp, role: 'coordinator' as const, ...(developerInstructions ? { instructions: developerInstructions } : {}) } : {}),
@@ -236,8 +235,8 @@ export function nativeDriverEntries(native: NativeDriverOptions = {}): AgentDriv
   };
   const acp = Object.values(ACP_LAUNCH_SPECS).map((spec): AgentDriverEntry => ({
     id: spec.driver, label: spec.label, command: spec.command, capabilities: driverCapabilities(spec.driver),
-    launch: (sessionId, cwd, events, { orchestration, swarmId, swarmLobby, workstreamId }) => {
-      const mcp = coordinatorMcp(sessionId, orchestration && driverCapabilities(spec.driver).orchestration, swarmId, swarmLobby, workstreamId);
+    launch: (sessionId, cwd, events, { swarmId, swarmLobby, workstreamId }) => {
+      const mcp = coordinatorMcp(sessionId, swarmId, swarmLobby, workstreamId);
       return launchAcp(spec, cwd, events, mcp ? { mcp, role: 'coordinator' } : {});
     },
   }));

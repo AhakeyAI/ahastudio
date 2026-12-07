@@ -8,31 +8,13 @@ import { dirname, join } from 'node:path';
 import { durableWriteTempPath, writeFileDurableSync } from './persistence/durable-file-write.js';
 import { migrateSettings, type LegacySettings } from './settings-migration.js';
 import {
-  DEFAULT_ORCHESTRATION_SETTINGS,
   normalizeOrchestrationSettings,
-  ORCHESTRATION_CONFIRM_MODES,
-  ORCHESTRATION_PEER_MESSAGING_MODES,
-  ORCHESTRATION_TASK_KINDS,
-  reviewPolicyFields,
-  type OrchestrationAgentProfile,
-  type OrchestrationConfirmMode,
-  type OrchestrationPeerMessagingMode,
   type OrchestrationSettings,
-  type OrchestrationTaskKind,
 } from './orchestration/orchestration-settings.js';
 
 export {
-  DEFAULT_ORCHESTRATION_SETTINGS,
   normalizeOrchestrationSettings,
-  ORCHESTRATION_CONFIRM_MODES,
-  ORCHESTRATION_PEER_MESSAGING_MODES,
-  ORCHESTRATION_TASK_KINDS,
-  reviewPolicyFields,
-  type OrchestrationAgentProfile,
-  type OrchestrationConfirmMode,
-  type OrchestrationPeerMessagingMode,
   type OrchestrationSettings,
-  type OrchestrationTaskKind,
 };
 
 export interface VoicePrint {

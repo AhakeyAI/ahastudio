@@ -8,7 +8,7 @@ import {
   type AgentDriverId,
 } from '../agent-drivers/driver-capabilities.js';
 import { launchHeadlessWorkerDriver } from '../agent-drivers/driver-registry.js';
-import { runGitCommand } from '../git/git-exec.js';
+import { resolveBranchRefOid, runGitCommand } from '../git/git-exec.js';
 import type {
   AgentRuntimeRequest,
   AgentRuntimeResponse,
@@ -36,7 +36,6 @@ import {
   type WorkerTimelineSnapshot,
 } from '../orchestration/worker-timeline.js';
 import { prepareWorkerWorktreePlacement, removeOwnedWorkerWorktree } from '../orchestration/worker-worktree-placement.js';
-import { resolveBranchRefOid } from '../orchestration/worker-git-integration.js';
 import { autonomyProblem, effectiveMemberPolicy, hardBoundaryProblem, memberNetwork } from '../swarm/swarm-autonomy.js';
 import type { SwarmMember, SwarmSession } from '../swarm/swarm-types.js';
 import { workstreamToolsForRole } from './workstream-permissions.js';

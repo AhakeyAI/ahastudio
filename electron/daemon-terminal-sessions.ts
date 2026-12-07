@@ -103,7 +103,6 @@ export class DaemonTerminalSessions {
     },
     private readonly currentCwd: () => string | undefined,
     private readonly extraEnv?: (ptyId: string, cliId?: OrchestrationCliId) => Record<string, string>,
-    private readonly mcpLaunchArgsForCli?: (cliId: OrchestrationCliId) => string[],
   ) {}
 
   private async getClient(): Promise<TerminalClient> {
@@ -259,9 +258,7 @@ export class DaemonTerminalSessions {
         if (!message.includes('Unknown terminal')) throw err;
       }
 
-      const mergedArgs = payload.cliId
-        ? mergeCliLaunchArgs(this.mcpLaunchArgsForCli?.(payload.cliId) ?? [], payload.extraArgs)
-        : payload.extraArgs;
+      const mergedArgs = payload.extraArgs;
       const target =
         payload.terminalId || payload.cliId || payload.shellId
           ? resolveLocalTerminal(payload.cliId, payload.shellId, mergedArgs, { appearance: payload.appearance })

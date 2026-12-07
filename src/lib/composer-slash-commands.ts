@@ -13,7 +13,7 @@
 import type { CodexSkillOption } from '../types';
 import { insertRankedSearchResult, normalizeSearchQuery, scoreQueryMatch } from './search-ranking';
 
-export type BuiltInSlashCommandId = 'model' | 'clear' | 'history' | 'rename' | 'orchestration' | 'swarm' | 'teamwork';
+export type BuiltInSlashCommandId = 'model' | 'clear' | 'history' | 'rename' | 'swarm' | 'teamwork';
 export type ProviderSlashCommandId = 'compact' | 'usage-limits' | 'goal' | 'feedback';
 export type SkillSourceKind = 'app' | 'repo' | 'project' | 'personal' | 'system' | 'other';
 
@@ -174,8 +174,6 @@ export interface SlashMenuContext {
   readonly hasUsageLimits: boolean;
   readonly canHistory: boolean;
   readonly canRename: boolean;
-  readonly canOrchestration: boolean;
-  readonly orchestrationOn: boolean;
   readonly skills: readonly CodexSkillOption[];
   /** The driver runs `/goal` (Codex thread goals); defaults to true. */
   readonly canGoal?: boolean;
@@ -189,7 +187,7 @@ export interface SlashMenuContext {
 
 /**
  * Whole-message commands (`/clear`, `/compact`, `/usage-limits`, `/goal`, `/feedback`, `/history`,
- * `/rename`, `/orchestration`) appear only at the start of the prompt; `/model` and `/skill:<name>`
+ * `/rename`) appear only at the start of the prompt; `/model` and `/skill:<name>`
  * work anywhere.
  */
 export function slashCommandItemsForPromptPosition(
@@ -244,20 +242,6 @@ export function buildSlashCommandItems(ctx: SlashMenuContext): SlashCommandItem[
           description: '修改当前会话标题',
           hint: '新标题',
           keywords: ['rename', 'title', 'name', '改名', '重命名', '标题'],
-          promptStartOnly: true,
-        }]
-      : []),
-    ...(ctx.canOrchestration
-      ? [{
-          type: 'builtin' as const,
-          id: 'slash:orchestration',
-          command: 'orchestration' as const,
-          label: '/orchestration',
-          description: ctx.orchestrationOn
-            ? '关闭编排模式（当前已开启）'
-            : '开启编排模式（派发与管理 Worker）',
-          hint: 'on / off',
-          keywords: ['orchestration', 'coordinator', 'worker', 'orch', '编排', '协调'],
           promptStartOnly: true,
         }]
       : []),
@@ -461,16 +445,6 @@ export function parseRenameCommand(text: string): { title: string } | null {
   return match ? { title: match[1]?.trim() ?? '' } : null;
 }
 
-export function parseOrchestrationCommand(text: string): { mode: 'toggle' | 'on' | 'off' } | null {
-  const match = /^\/orchestration(?:\s+([^\s]+))?\s*$/iu.exec(text.trim());
-  if (!match) return null;
-  const arg = match[1]?.toLowerCase();
-  if (!arg) return { mode: 'toggle' };
-  if (arg === 'on' || arg === 'true' || arg === '1' || arg === '开' || arg === '开启') return { mode: 'on' };
-  if (arg === 'off' || arg === 'false' || arg === '0' || arg === '关' || arg === '关闭') return { mode: 'off' };
-  return null;
-}
-
 /** `/swarm <goal>` or `/teamwork <goal>`; the goal may be empty (the composer then asks for one). */
 export function parseSwarmCommand(text: string): { mode: 'swarm' | 'teamwork'; objective: string } | null {
   const match = /^\/(swarm|teamwork)(?:\s+([\s\S]*))?$/iu.exec(text.trim());
@@ -516,7 +490,6 @@ export function runsSlashCommandLocally(input: {
   readonly hasUsageLimits: boolean;
   readonly canHistory: boolean;
   readonly canRename: boolean;
-  readonly canOrchestration: boolean;
   readonly canGoal?: boolean;
   readonly canFeedback?: boolean;
   /** `/model` opens the picker only when the driver lists models; defaults to true. */
@@ -532,7 +505,6 @@ export function runsSlashCommandLocally(input: {
   if (input.canGoal !== false && parseGoalCommand(text) !== null) return true;
   if (input.canHistory && isHistoryCommand(text)) return true;
   if (input.canRename && parseRenameCommand(text) !== null) return true;
-  if (input.canOrchestration && parseOrchestrationCommand(text) !== null) return true;
   if (input.canSwarm && parseSwarmCommand(text) !== null) return true;
   return false;
 }

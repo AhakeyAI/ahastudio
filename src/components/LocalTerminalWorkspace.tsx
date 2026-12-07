@@ -33,27 +33,12 @@ import {
   ptyIdForLeaf,
 } from '../lib/agent-status-view';
 import { isPathInside, isSamePath } from '../lib/git-panel-model';
-import { orchestrationClient } from '../lib/orchestration-client';
 import {
   buildSidebarWindowLineage,
   filterLineageForFolder,
   isAutoManagedWorktreeFolder,
-} from '../lib/orchestration-crew-model';
-import {
   leafIdForSpawnedPty,
-  newAttention,
-  newPendingProposals,
-  newUrgentMessages,
-  taskTitle,
-  headlessDispatchForTarget,
-  isHeadlessDispatch,
-  workerTabTitle,
-  workerWindowTarget,
-} from '../lib/orchestration-view';
-import {
-  ORCHESTRATION_FOCUS_EVENT,
-  type ResolvedOrchestrationLinkTarget,
-} from '../lib/terminal-links/orchestration-terminal-links';
+} from '../lib/terminal-lineage';
 import { stageWindowStore } from '../lib/stage-window-store';
 import {
   getTerminalSearchShortcutLabel,
@@ -101,8 +86,6 @@ function readDirectories(): string[] {
     return [];
   }
 }
-
-export const OPEN_ORCHESTRATION_BOARD_EVENT = 'aha:open-orchestration-board';
 
 function readRightPanelTab(): RightPanelTab {
   const value = localStorage.getItem('aha.rightPanel.tab');
@@ -167,10 +150,6 @@ export function LocalTerminalWorkspace({
   );
 
   useSyncExternalStore(terminalSessionStore.subscribe, terminalSessionStore.getSnapshot);
-  const orchestration = useSyncExternalStore(
-    orchestrationClient.subscribe,
-    orchestrationClient.getSnapshot,
-  );
   const agents = useAgentStatuses();
   const agentSessions = useSyncExternalStore(agentSessionClient.subscribe, agentSessionClient.getSnapshot);
   const workstreamState = useSyncExternalStore(workstreamClient.subscribe, workstreamClient.getSnapshot);
@@ -178,12 +157,7 @@ export function LocalTerminalWorkspace({
   const activeWorkstream = workstreamSnapshot?.workstreams.find((ws) => ws.id === workstreamSnapshot.activeWorkstreamId) ?? null;
   const appearance = terminalSessionStore.getAppearance();
   const windows = stage.windows.filter((win) => win.localCliId);
-  const windowLineage = buildSidebarWindowLineage(
-    windows,
-    orchestration,
-    stage.getWindowLeafIds,
-    defaultCwd,
-  );
+  const windowLineage = buildSidebarWindowLineage(windows, defaultCwd);
   const effectiveFolderByWinId = new Map(
     windowLineage.map((item) => [item.win.id, item.effectiveFolder]),
   );
@@ -370,282 +344,7 @@ export function LocalTerminalWorkspace({
     };
   }, []);
 
-  const seenWorkerPanes = useRef<Set<string> | null>(null);
-  if (seenWorkerPanes.current === null) {
-    seenWorkerPanes.current = new Set(
-      stageWindowStore
-        .getSnapshot()
-        .windows.flatMap((win) => stageWindowStore.getWindowLeafIds(win.id).map((leafId) => ptyIdForLeaf(leafId))),
-    );
-  }
-
-  const openWorkerPane = (
-    target: { ptyId: string; cliId?: string; cwd?: string; title: string },
-    activate: boolean,
-  ): boolean => {
-    const leafId = leafIdForSpawnedPty(target.ptyId);
-    if (!leafId) return false;
-    seenWorkerPanes.current!.add(target.ptyId);
-    void stageWindowStore.createWindow('terminal', {
-      windowId: leafId,
-      ...workerWindowTarget(target.cliId),
-      cwd: target.cwd,
-      title: target.title,
-      activate,
-    });
-    return true;
-  };
-
-  const seenHeadlessWorkers = useRef(new Set<string>());
-  const openAgentSession = (
-    target: { workerId: string; dispatchId?: string; cliId?: string; cwd?: string; title: string },
-    activate: boolean,
-  ) => {
-    seenHeadlessWorkers.current.add(target.workerId);
-    void stageWindowStore.createWindow('agent-session', {
-      workerId: target.workerId,
-      dispatchId: target.dispatchId,
-      localCliId: target.cliId ?? 'codex',
-      cwd: target.cwd,
-      title: target.title,
-      activate,
-    });
-  };
-
-  const closeWorkerPane = (ptyId: string) => {
-    seenWorkerPanes.current?.delete(ptyId);
-    const hit = findLeafByPtyId(ptyId);
-    if (hit) {
-      void stageWindowStore.closePane(hit.win.id, hit.leafId);
-    }
-  };
-
-  const orchestrationEventsRef = useRef<{
-    spawned: (event: {
-      ptyId: string;
-      taskId: string;
-      displayName?: string | null;
-      taskTitle?: string;
-      cwd?: string;
-      cliId?: string;
-      dispatchId?: string;
-      worktreePath?: string | null;
-      headless?: boolean;
-    }) => void;
-    closed: (event: { ptyId: string }) => void;
-    changed: Parameters<typeof orchestrationClient.onChange>[0];
-  }>();
-  orchestrationEventsRef.current = {
-    spawned: (event) => {
-      const task = orchestrationClient.getSnapshot().tasks.find((item) => item.id === event.taskId);
-      const fallbackTask =
-        event.displayName || event.taskTitle
-          ? {
-              id: event.taskId,
-              displayName: event.displayName ?? '',
-              taskTitle: event.taskTitle ?? '',
-              spec: event.taskTitle ?? '',
-            }
-          : null;
-      const effectiveTask = task ?? fallbackTask;
-      const title = workerTabTitle(effectiveTask, event.taskId);
-      const role = effectiveTask?.displayName?.trim().replace(/^@+/, '');
-      const name = role ? `@${role}` : effectiveTask ? taskTitle(effectiveTask) : event.taskId;
-      if (event.headless) {
-        openAgentSession(
-          { workerId: event.ptyId, dispatchId: event.dispatchId, cliId: event.cliId, cwd: event.worktreePath ?? event.cwd, title },
-          false,
-        );
-        setToast(`编排：已为「${name}」启动无头 Worker 会话`);
-        return;
-      }
-      if (openWorkerPane({ ...event, title }, false)) {
-        setToast(`编排：已为「${name}」启动 Worker`);
-      }
-    },
-    closed: (event) => {
-      closeWorkerPane(event.ptyId);
-    },
-    changed: (prev, next) => {
-      // Workers spawned while this window was not listening (e.g. after a reload) still get a tab, once.
-      for (const dispatch of next.dispatches) {
-        if (!isHeadlessDispatch(dispatch)) continue;
-        if (dispatch.status !== 'pending' && dispatch.status !== 'dispatched') continue;
-        if (seenHeadlessWorkers.current.has(dispatch.assigneeHandle)) continue;
-        if (stageWindowStore.findAgentSession(dispatch.assigneeHandle)) {
-          seenHeadlessWorkers.current.add(dispatch.assigneeHandle);
-          continue;
-        }
-        const task = next.tasks.find((item) => item.id === dispatch.taskId);
-        openAgentSession(
-          {
-            workerId: dispatch.assigneeHandle,
-            dispatchId: dispatch.id,
-            cliId: dispatch.cliId ?? undefined,
-            cwd: dispatch.worktreePath ?? task?.worktreePath ?? undefined,
-            title: workerTabTitle(task, dispatch.taskId),
-          },
-          false,
-        );
-      }
-      for (const dispatch of next.dispatches) {
-        const ptyId = dispatch.assigneePaneId;
-        if (!ptyId) continue;
-        if (!leafIdForSpawnedPty(ptyId)?.startsWith('orch-')) continue;
-        const task = next.tasks.find((item) => item.id === dispatch.taskId);
-        const hit = findLeafByPtyId(ptyId);
-        if (hit && task) {
-          const nextTitle = workerTabTitle(task, dispatch.taskId);
-          if (hit.win.title !== nextTitle) {
-            stageWindowStore.renameWindow(hit.win.id, nextTitle);
-            stageWindowStore.updatePaneMeta(hit.win.id, hit.leafId, { title: nextTitle });
-          }
-        }
-        if (dispatch.status !== 'pending' && dispatch.status !== 'dispatched') continue;
-        if (seenWorkerPanes.current!.has(ptyId)) continue;
-        if (!agentStatusClient.get(ptyId)) continue;
-        openWorkerPane(
-          {
-            ptyId,
-            cliId: dispatch.cliId ?? undefined,
-            cwd: dispatch.worktreePath ?? task?.worktreePath ?? undefined,
-            title: workerTabTitle(task, dispatch.taskId),
-          },
-          false,
-        );
-      }
-      if (prev) {
-        for (const dispatch of next.dispatches) {
-          if (!dispatch.releasedAt) continue;
-          const prevDispatch = prev.dispatches.find((d) => d.id === dispatch.id);
-          if (prevDispatch?.releasedAt) continue;
-          const ptyId = dispatch.assigneePaneId ?? dispatch.assigneeHandle;
-          if (!leafIdForSpawnedPty(ptyId)?.startsWith('orch-')) continue;
-          if (!agentStatusClient.get(ptyId)) {
-            closeWorkerPane(ptyId);
-          }
-        }
-      }
-      const freshProposals = newPendingProposals(prev, next);
-      const fresh = newAttention(prev, next);
-      const urgent = newUrgentMessages(prev, next);
-      const prevApprovalIds = new Set((prev?.openApprovals ?? []).map((a) => a.approvalId));
-      const newApprovals = (next.openApprovals ?? []).filter(
-        (a) => a.status === 'pending' && !prevApprovalIds.has(a.approvalId),
-      );
-      const prevNativeQuestionIds = new Set(
-        (prev?.openNativeQuestions ?? []).map((q) => q.requestId),
-      );
-      const newNativeQuestions = (next.openNativeQuestions ?? []).filter(
-        (q) => q.status === 'pending' && !prevNativeQuestionIds.has(q.requestId),
-      );
-      if (freshProposals.length) {
-        const proposal = freshProposals[0]!;
-        const role = proposal.role?.trim().replace(/^@+/, '') || 'worker';
-        const agent = proposal.resolvedAgent || proposal.requestedAgent || 'auto';
-        setToast(`编排：待确认拉起 @${role} (${agent})`);
-      } else if (newApprovals.length) {
-        setToast(`编排：Worker 请求权限「${newApprovals[0]!.toolName}」`);
-      } else if (newNativeQuestions.length) {
-        const firstQ = newNativeQuestions[0]!.questions[0];
-        const label = (firstQ?.header || firstQ?.prompt || '请答复 Worker 提问').slice(0, 60);
-        setToast(`编排：Worker 提问「${label}」`);
-      } else if (fresh.gates.length) {
-        setToast(`编排：需要你决策「${fresh.gates[0]!.question.slice(0, 60)}」`);
-      } else if (fresh.questions.length) {
-        setToast(`编排：Worker 提问「${fresh.questions[0]!.question.slice(0, 60)}」`);
-      } else if (urgent.length) {
-        setToast(`编排：${urgent[0]!.subject.slice(0, 60)}`);
-      }
-    },
-  };
-
   useEffect(() => {
-    const offSpawned = orchestrationClient.onPaneSpawned((event) => orchestrationEventsRef.current?.spawned(event));
-    const offClosed = orchestrationClient.onPaneClosed((event) => orchestrationEventsRef.current?.closed(event));
-    const offChange = orchestrationClient.onChange((prev, next) => orchestrationEventsRef.current?.changed(prev, next));
-    return () => {
-      offSpawned();
-      offClosed();
-      offChange();
-    };
-  }, []);
-
-  const focusOrchestrationTargetRef = useRef<(target: ResolvedOrchestrationLinkTarget) => void>();
-  focusOrchestrationTargetRef.current = (target) => {
-    if (target.ptyId && isStandaloneSession(target.ptyId)) {
-      const win = stageWindowStore.findAgentSession(target.ptyId);
-      if (win) {
-        const folder = windowFolder(win);
-        if (folder) selectFolder(folder);
-        stage.setActiveWindow(win.id);
-        return;
-      }
-    }
-    const headless = headlessDispatchForTarget(orchestrationClient.getSnapshot(), target);
-    if (headless) {
-      const task = orchestrationClient.getSnapshot().tasks.find((item) => item.id === headless.taskId);
-      const folder = headless.worktreePath ?? undefined;
-      openAgentSession(
-        {
-          workerId: headless.assigneeHandle,
-          dispatchId: headless.id,
-          cliId: headless.cliId ?? undefined,
-          cwd: folder,
-          title: workerTabTitle(task, headless.taskId),
-        },
-        true,
-      );
-      const win = stageWindowStore.findAgentSession(headless.assigneeHandle);
-      const winFolder = win ? windowFolder(win) : undefined;
-      if (winFolder) selectFolder(winFolder);
-      return;
-    }
-    if (!target.ptyId) {
-      setToast(`${target.label} 没有活跃终端`);
-      return;
-    }
-    const existing = findLeafByPtyId(target.ptyId);
-    if (existing) {
-      agentEventsRef.current?.focus(target.ptyId);
-      return;
-    }
-    if (!agentStatusClient.get(target.ptyId)) {
-      setToast(`${target.label} 终端已关闭`);
-      return;
-    }
-    openWorkerPane(
-      {
-        ptyId: target.ptyId,
-        cliId: target.cliId ?? undefined,
-        cwd: target.cwd ?? undefined,
-        title: `Worker · ${target.label}`,
-      },
-      true,
-    );
-  };
-
-  useEffect(() => {
-    const onOpenBoard = (event: Event) => {
-      const detail = (event as CustomEvent<{ runId?: string; coordinator?: boolean }>).detail;
-      if (detail?.runId) {
-        const run = orchestrationClient.getSnapshot().runs.find(item => item.id === detail.runId);
-        const id = run?.coordinatorPaneId ?? run?.coordinatorHandle;
-        if (detail.coordinator && id) {
-          const win = stageWindowStore.findAgentSession(id);
-          if (win && agentSessionClient.getSnapshot().some(session => session.id === id && session.status !== 'closed')) {
-            const folder = windowFolder(win);
-            if (folder) selectFolder(folder);
-            stage.setActiveWindow(win.id);
-            return;
-          }
-          if (findLeafByPtyId(id)) { agentEventsRef.current?.focus(id); return; }
-        }
-      }
-      // The v1 collaboration board has no UI entry any more; its links open the Swarm tab.
-      changeRightTab('swarm');
-      toggleRightPanel(true);
-    };
     const onOpenSwarm = (event: Event) => {
       const detail = (event as CustomEvent<{ swarmId?: string; memberId?: string }>).detail ?? {};
       navNonceRef.current += 1;
@@ -671,13 +370,11 @@ export function LocalTerminalWorkspace({
       changeRightTab('swarm');
       toggleRightPanel(true);
     };
-    window.addEventListener(OPEN_ORCHESTRATION_BOARD_EVENT, onOpenBoard);
     window.addEventListener(OPEN_SWARM_EVENT, onOpenSwarm);
     window.addEventListener(OPEN_WORKSTREAM_TASK_EVENT, onOpenWorkstream);
     window.addEventListener(OPEN_WORKSTREAM_DOC_EVENT, onOpenWorkstream);
     window.addEventListener(OPEN_WORKSTREAM_AGENT_EVENT, onOpenWorkstream);
     return () => {
-      window.removeEventListener(OPEN_ORCHESTRATION_BOARD_EVENT, onOpenBoard);
       window.removeEventListener(OPEN_SWARM_EVENT, onOpenSwarm);
       window.removeEventListener(OPEN_WORKSTREAM_TASK_EVENT, onOpenWorkstream);
       window.removeEventListener(OPEN_WORKSTREAM_DOC_EVENT, onOpenWorkstream);
@@ -685,15 +382,21 @@ export function LocalTerminalWorkspace({
     };
   }, [changeRightTab, toggleRightPanel]);
 
+  // Companion CLI terminal control can spawn worktree terminals host-side; surface them as windows.
   useEffect(() => {
-    const onFocusTarget = (ev: Event) => {
-      const custom = ev as CustomEvent<ResolvedOrchestrationLinkTarget>;
-      if (custom.detail) {
-        focusOrchestrationTargetRef.current?.(custom.detail);
-      }
-    };
-    window.addEventListener(ORCHESTRATION_FOCUS_EVENT, onFocusTarget);
-    return () => window.removeEventListener(ORCHESTRATION_FOCUS_EVENT, onFocusTarget);
+    const api = window.vibeMeet.shellPty?.onCompanionPaneSpawned;
+    if (!api) return;
+    return api((event) => {
+      const leafId = leafIdForSpawnedPty(event.ptyId);
+      if (!leafId) return;
+      void stageWindowStore.createWindow('terminal', {
+        windowId: leafId,
+        cwd: event.cwd,
+        title: event.branch ? `工作树 · ${event.branch}` : '工作树终端',
+        ...(event.cliId ? { localCliId: event.cliId } : {}),
+        activate: false,
+      });
+    });
   }, []);
 
   useEffect(() => {
@@ -914,30 +617,6 @@ export function LocalTerminalWorkspace({
       Boolean(event.target.closest('input, select, textarea, [role="dialog"]'));
 
     const isMac = isMacSearchPlatform();
-    const isOrchestrationModeShortcut =
-      !event.altKey &&
-      event.shiftKey &&
-      event.key.toLowerCase() === 'o' &&
-      (isMac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey);
-
-    if (isOrchestrationModeShortcut && !isNonTerminalInput && activePtyId) {
-      const paneCliId = active.panes?.[activeLeafId]?.localCliId ?? active.localCliId;
-      if (paneCliId && paneCliId !== 'shell') {
-        event.preventDefault();
-        event.stopPropagation();
-        event.nativeEvent.stopPropagation();
-        const api = window.vibeMeet.orchestration?.setPaneMode;
-        if (api) {
-          const enabled = !Boolean(orchestration.orchestrationModePanes?.includes(activePtyId));
-          void api({ ptyId: activePtyId, enabled }).then((res) => {
-            if (!res.ok) setToast(res.error);
-            else setToast(res.enabled ? '已开启编排模式' : '已关闭编排模式');
-          });
-        }
-        return;
-      }
-    }
-
     if (pendingClosePane) {
       const inConfirmControl =
         event.target instanceof Element &&
@@ -1145,14 +824,11 @@ export function LocalTerminalWorkspace({
                   {(query && !path.toLowerCase().includes(query.toLowerCase())
                     ? matchingLineage
                     : lineageItems
-                  ).map(({ win, depth, dispatch }) => {
+                  ).map(({ win, depth }) => {
                     const isSession = win.type === 'agent-session';
                     const winLeafId = stage.getActiveLeafId(win);
                     const winLeafCount = stage.getWindowLeafIds(win.id).length;
                     const state = terminalSessionStore.getState(winLeafId);
-                    const sessionDispatch = isSession
-                      ? (dispatch ?? orchestration.dispatches.find((d) => d.id === win.dispatchId))
-                      : undefined;
                     return (
                       <button
                         type="button"
@@ -1165,12 +841,7 @@ export function LocalTerminalWorkspace({
                             : undefined
                         }
                         onClick={() => selectTab(win.id)}
-                        title={
-                          (isSession ? undefined : state.error) ??
-                          (dispatch?.branch
-                            ? `${win.title} (${dispatch.branch})`
-                            : win.title)
-                        }
+                        title={(isSession ? undefined : state.error) ?? win.title}
                       >
                         {depth > 0 && (
                           <span className="terminal-lineage-connector" aria-hidden="true">
@@ -1189,7 +860,7 @@ export function LocalTerminalWorkspace({
                               : undefined;
                             const live = directSession
                               ? directSession.status === 'running' || directSession.status === 'starting'
-                              : sessionDispatch?.status === 'pending' || sessionDispatch?.status === 'dispatched';
+                              : false;
                             if (live) return <small className="is-agent">运行中</small>;
                             if (directSession?.status === 'failed') return <small>错误</small>;
                             return null;

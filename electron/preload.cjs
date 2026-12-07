@@ -97,6 +97,11 @@ const api = {
   },
 
   shellPty: {
+    onCompanionPaneSpawned: (cb) => {
+      const listener = (_, payload) => cb(payload);
+      ipcRenderer.on('terminal:companion-pane-spawned', listener);
+      return () => ipcRenderer.removeListener('terminal:companion-pane-spawned', listener);
+    },
     listClis: () => ipcRenderer.invoke('shell-pty:list-clis'),
     listShells: () => ipcRenderer.invoke('shell-pty:list-shells'),
     create: (opts) => ipcRenderer.invoke('shell-pty:create', opts),
@@ -153,12 +158,6 @@ const api = {
     uninstall: (opts) => ipcRenderer.invoke('agent-hooks:uninstall', opts),
   },
 
-  agentMcp: {
-    status: () => ipcRenderer.invoke('agent-mcp:status'),
-    install: (opts) => ipcRenderer.invoke('agent-mcp:install', opts),
-    uninstall: (opts) => ipcRenderer.invoke('agent-mcp:uninstall', opts),
-  },
-
   agent: {
     listStatuses: () => ipcRenderer.invoke('agent:list-statuses'),
     getStatus: (opts) => ipcRenderer.invoke('agent:get-status', opts),
@@ -177,86 +176,8 @@ const api = {
     },
   },
   orchestration: {
-    getSnapshot: (opts) => ipcRenderer.invoke('orchestration:get-snapshot', opts),
-    runCreate: (opts) => ipcRenderer.invoke('orchestration:run-create', opts),
-    runUse: (opts) => ipcRenderer.invoke('orchestration:run-use', opts),
-    runCurrent: (opts) => ipcRenderer.invoke('orchestration:run-current', opts),
-    runList: (opts) => ipcRenderer.invoke('orchestration:run-list', opts),
-    runShow: (opts) => ipcRenderer.invoke('orchestration:run-show', opts),
-    taskCreate: (opts) => ipcRenderer.invoke('orchestration:task-create', opts),
-    taskList: (opts) => ipcRenderer.invoke('orchestration:task-list', opts),
-    taskShow: (opts) => ipcRenderer.invoke('orchestration:task-show', opts),
-    taskUpdate: (opts) => ipcRenderer.invoke('orchestration:task-update', opts),
-    dispatch: (opts) => ipcRenderer.invoke('orchestration:dispatch', opts),
-    dispatchShow: (opts) => ipcRenderer.invoke('orchestration:dispatch-show', opts),
-    coordinatorStart: (opts) => ipcRenderer.invoke('orchestration:coordinator-start', opts),
-    coordinatorStop: () => ipcRenderer.invoke('orchestration:coordinator-stop'),
-    coordinatorTick: (opts) => ipcRenderer.invoke('orchestration:coordinator-tick', opts),
-    coordinatorStatus: (opts) => ipcRenderer.invoke('orchestration:coordinator-status', opts),
-    send: (opts) => ipcRenderer.invoke('orchestration:send', opts),
-    workerDone: (opts) => ipcRenderer.invoke('orchestration:worker-done', opts),
-    workerStart: (opts) => ipcRenderer.invoke('orchestration:worker-start', opts),
-    workerAnswerQuestion: (opts) => ipcRenderer.invoke('orchestration:worker-answer-question', opts),
-    workerUpdateControls: (opts) => ipcRenderer.invoke('orchestration:worker-update-controls', opts),
-    workerList: (opts) => ipcRenderer.invoke('orchestration:worker-list', opts),
-    workerShow: (opts) => ipcRenderer.invoke('orchestration:worker-show', opts),
-    workerRead: (opts) => ipcRenderer.invoke('orchestration:worker-read', opts),
-    workerTimelineGet: (opts) => ipcRenderer.invoke('orchestration:worker-timeline-get', opts),
-    workerInterrupt: (opts) => ipcRenderer.invoke('orchestration:worker-interrupt', opts),
-    workerSteer: (opts) => ipcRenderer.invoke('orchestration:worker-steer', opts),
-    workerKeepOpen: (opts) => ipcRenderer.invoke('orchestration:worker-keep-open', opts),
-    cleanupResolve: (opts) => ipcRenderer.invoke('orchestration:cleanup-resolve', opts),
-    workerRetire: (opts) => ipcRenderer.invoke('orchestration:worker-retire', opts),
-    runOverview: (opts) => ipcRenderer.invoke('orchestration:run-overview', opts),
-    boardAsset: (opts) => ipcRenderer.invoke('orchestration:board-asset', opts),
-    workerRelease: (opts) => ipcRenderer.invoke('orchestration:worker-release', opts),
-    workerStop: (opts) => ipcRenderer.invoke('orchestration:worker-stop', opts),
-    workerAbandon: (opts) => ipcRenderer.invoke('orchestration:worker-abandon', opts),
-    workerDiff: (opts) => ipcRenderer.invoke('orchestration:worker-diff', opts),
-    workerIntegrate: (opts) => ipcRenderer.invoke('orchestration:worker-integrate', opts),
-    verificationStart: (opts) => ipcRenderer.invoke('orchestration:verification-start', opts),
-    runDiff: (opts) => ipcRenderer.invoke('orchestration:run-diff', opts),
-    reconcilePublication: (opts) => ipcRenderer.invoke('orchestration:reconcile-publication', opts),
-    runFinalize: (opts) => ipcRenderer.invoke('orchestration:run-finalize', opts),
-    runSetAutoReview: (opts) => ipcRenderer.invoke('orchestration:run-set-auto-review', opts),
-    reset: (opts) => ipcRenderer.invoke('orchestration:reset', opts),
-    approve: (opts) => ipcRenderer.invoke('orchestration:approve', opts),
-    deny: (opts) => ipcRenderer.invoke('orchestration:deny', opts),
-    check: (opts) => ipcRenderer.invoke('orchestration:check', opts),
-    inbox: (opts) => ipcRenderer.invoke('orchestration:inbox', opts),
-    ask: (opts) => ipcRenderer.invoke('orchestration:ask', opts),
-    cancelWait: (opts) => ipcRenderer.invoke('orchestration:cancel-wait', opts),
-    reply: (opts) => ipcRenderer.invoke('orchestration:reply', opts),
-    gateCreate: (opts) => ipcRenderer.invoke('orchestration:gate-create', opts),
-    gateResolve: (opts) => ipcRenderer.invoke('orchestration:gate-resolve', opts),
-    gateList: (opts) => ipcRenderer.invoke('orchestration:gate-list', opts),
-    setPaneMode: (opts) => ipcRenderer.invoke('orchestration:set-pane-mode', opts),
-    listAgents: (opts) => ipcRenderer.invoke('orchestration:list-agents', opts),
-    delegateTask: (opts) => ipcRenderer.invoke('orchestration:delegate-task', opts),
-    proposalApprove: (opts) => ipcRenderer.invoke('orchestration:proposal-approve', opts),
-    proposalReject: (opts) => ipcRenderer.invoke('orchestration:proposal-reject', opts),
-    boardPost: (opts) => ipcRenderer.invoke('orchestration:board-post', opts),
-    boardRead: (opts) => ipcRenderer.invoke('orchestration:board-read', opts),
-    onEvent: (cb) => {
-      const listener = (_, event) => cb(event);
-      ipcRenderer.on('orchestration:event', listener);
-      return () => ipcRenderer.removeListener('orchestration:event', listener);
-    },
-    onPaneSpawned: (cb) => {
-      const listener = (_, event) => cb(event);
-      ipcRenderer.on('orchestration:pane-spawned', listener);
-      return () => ipcRenderer.removeListener('orchestration:pane-spawned', listener);
-    },
-    onPaneClosed: (cb) => {
-      const listener = (_, event) => cb(event);
-      ipcRenderer.on('orchestration:pane-closed', listener);
-      return () => ipcRenderer.removeListener('orchestration:pane-closed', listener);
-    },
-    onWorkerTimelinePatch: (cb) => {
-      const listener = (_, patch) => cb(patch);
-      ipcRenderer.on('orchestration:worker-timeline-patch', listener);
-      return () => ipcRenderer.removeListener('orchestration:worker-timeline-patch', listener);
-    },
+    // The v1 runtime is retired (W4b / ADR D7): only the read-only legacy archive remains.
+    legacyArchive: () => ipcRenderer.invoke('orchestration:legacy-archive', {}),
   },
   swarm: {
     list: () => ipcRenderer.invoke('swarm:list', {}),
@@ -333,7 +254,6 @@ const api = {
     answer: (opts) => ipcRenderer.invoke('agent-sessions:answer', opts),
     close: (opts) => ipcRenderer.invoke('agent-sessions:close', opts),
     timeline: (opts) => ipcRenderer.invoke('agent-sessions:timeline', opts),
-    setOrchestration: (opts) => ipcRenderer.invoke('agent-sessions:set-orchestration', opts),
     rename: (opts) => ipcRenderer.invoke('agent-sessions:rename', opts),
     goal: (opts) => ipcRenderer.invoke('agent-sessions:goal', opts),
     uploadFeedback: (opts) => ipcRenderer.invoke('agent-sessions:upload-feedback', opts),
@@ -355,6 +275,11 @@ const api = {
       const listener = (_, sessions) => cb(sessions);
       ipcRenderer.on('agent-sessions:changed', listener);
       return () => ipcRenderer.removeListener('agent-sessions:changed', listener);
+    },
+    onTimelinePatch: (cb) => {
+      const listener = (_, patch) => cb(patch);
+      ipcRenderer.on('agent-sessions:timeline-patch', listener);
+      return () => ipcRenderer.removeListener('agent-sessions:timeline-patch', listener);
     },
   },
 };
