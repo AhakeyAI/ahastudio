@@ -3,7 +3,7 @@ import { ArrowDown, Cpu, Folder, History, Square, SquareTerminal } from 'lucide-
 import { useTimelineScroll } from '../hooks/useTimelineScroll';
 import { useWorkerTimeline } from '../hooks/useWorkerTimeline';
 import { agentSessionClient, codexCatalogClient, isStandaloneSession, usageLimitsClient } from '../lib/agent-session-client';
-import { DRIVER_LABELS, headlessWorkerControls, sessionCapabilities } from '../lib/session-capabilities';
+import { DRIVER_LABELS, sessionCapabilities } from '../lib/session-capabilities';
 import { summarizeUsage, type UsageSummary } from '../lib/usage-limits';
 import type { GoalCommandAction } from '../lib/composer-slash-commands';
 import { effortLabel } from '../lib/composer-tokens';
@@ -11,7 +11,6 @@ import { composerDrafts } from '../lib/composer-drafts';
 import { createSessionFileLinkChecker } from '../lib/session-file-link-checker';
 import { folderName } from '../lib/session-title';
 import { selectTurnAnswerItemIds } from '../lib/session-turn-model';
-import { orchestrationClient } from '../lib/orchestration-client';
 import { openSwarmPanel } from '../lib/swarm-client';
 import { getSwarmTransport } from '../lib/swarm-transport';
 import { getWorkstreamTransport } from '../lib/workstream-transport';
@@ -32,10 +31,7 @@ import type {
   AgentSessionPolicy,
   AgentTurnAttachment,
   CodexModelOption,
-  OrchestrationDispatchRecord,
 } from '../types';
-import { useAgentStatuses } from './AgentStatusBadge';
-import { OrchestrationCrewPanel } from './OrchestrationCrewPanel';
 import type { FeedbackBannerState } from './agent-session/ComposerBanners';
 import { SessionComposer, type ComposerHandle, type ComposerSlashControl } from './agent-session/SessionComposer';
 import { SessionTitle } from './agent-session/SessionTitle';
@@ -57,15 +53,9 @@ import './agent-session-view.css';
 /** Space kept between the last timeline row and the floating composer. */
 const DOCK_GAP = 16;
 
-function latestDispatchFor(dispatches: OrchestrationDispatchRecord[], workerId?: string, dispatchId?: string) {
-  const mine = dispatches.filter((d) => (workerId && d.assigneeHandle === workerId) || d.id === dispatchId);
-  return mine.sort((a, b) => a.createdAt.localeCompare(b.createdAt)).at(-1) ?? null;
-}
-
 export function AgentSessionView({ win, onNotify }: { win: StageWindow; onNotify?: (message: string) => void }) {
   const [reloadKey, setReloadKey] = useState(0);
-  const { timeline, loading, error } = useWorkerTimeline(win.workerId, win.dispatchId, reloadKey);
-  const snapshot = useSyncExternalStore(orchestrationClient.subscribe, orchestrationClient.getSnapshot);
+  const { timeline, loading, error } = useWorkerTimeline(win.workerId, reloadKey);
   // A direct session belongs to the person at the keyboard; it has no dispatch, task, or report_done.
   const direct = isStandaloneSession(win.workerId);
   const directSessions = useSyncExternalStore(agentSessionClient.subscribe, agentSessionClient.getSnapshot);
@@ -79,37 +69,13 @@ export function AgentSessionView({ win, onNotify }: { win: StageWindow; onNotify
   const caps = sessionCapabilities(info);
   const handoff = info?.handoff ?? null;
   const resumable = !handoff && Boolean(info?.providerSessionId) && (info?.status === 'suspended' || info?.status === 'failed');
-  const dispatch = direct ? null : latestDispatchFor(snapshot.dispatches, win.workerId ?? timeline?.workerHandle, win.dispatchId);
-  const task = dispatch ? snapshot.tasks.find((t) => t.id === dispatch.taskId) : undefined;
-  const isReviewWorker = Boolean(dispatch?.reviewOfDispatchId || dispatch?.reviewOfRunId);
-  const workerCaps = direct ? null : headlessWorkerControls(timeline?.cliId ?? dispatch?.cliId);
-  // Records from before per-Worker controls only say whether the Worker was read-only, with network off.
-  const workerPolicy: AgentSessionPolicy | undefined = direct || !timeline
-    ? undefined
-    : isReviewWorker
-      ? 'read-only'
-      : dispatch?.workerPolicy ?? timeline.policy ?? (timeline.readOnly ? 'read-only' : 'workspace-write');
-  const workerNetwork = direct || !timeline ? undefined : !isReviewWorker && (dispatch?.workerNetwork ?? timeline.network ?? false);
-  const role = task?.displayName?.trim().replace(/^@+/, '');
-  const title = direct ? info?.title || win.title : role ? `@${role}` : task?.taskTitle || win.title;
+  const title = info?.title || win.title;
   const usage = totalTokenUsage(timeline);
   const activeTurn = activeTimelineTurn(timeline);
   const running = Boolean(activeTurn);
-  const alive = direct ? info?.status === 'idle' || info?.status === 'running' || resumable : Boolean(timeline?.alive);
-  const cwd = info?.cwd ?? dispatch?.worktreePath ?? win.cwd ?? null;
-  const targetDispatchId = dispatch?.id ?? win.dispatchId;
+  const alive = info?.status === 'idle' || info?.status === 'running' || resumable;
+  const cwd = info?.cwd ?? win.cwd ?? null;
   const approvals = useMemo(() => pendingApprovals(timeline), [timeline]);
-  const questions = useMemo(
-    () => snapshot.questions.filter((q) => q.status === 'pending' && q.dispatchId === targetDispatchId),
-    [snapshot.questions, targetDispatchId],
-  );
-  const nativeQuestions = useMemo(
-    () => direct ? [] : (snapshot.openNativeQuestions ?? []).filter((q) =>
-      q.status === 'pending' &&
-      ((targetDispatchId && q.dispatchId === targetDispatchId) || (win.workerId && q.workerHandle === win.workerId))),
-    [direct, snapshot.openNativeQuestions, targetDispatchId, win.workerId],
-  );
-  const agents = useAgentStatuses();
   const appearance = useSyncExternalStore(terminalSessionStore.subscribe, terminalSessionStore.getAppearance);
   const sessionId = direct ? win.workerId : undefined;
   const composerRef = useRef<ComposerHandle>(null);
@@ -181,21 +147,12 @@ export function AgentSessionView({ win, onNotify }: { win: StageWindow; onNotify
 
   const [busy, setBusy] = useState<string | null>(null);
   const [steering, setSteering] = useState(false);
-  const steerTargetKey = sessionId ?? targetDispatchId ?? null;
+  const steerTargetKey = sessionId ?? null;
   const steerTargetRef = useRef(steerTargetKey);
   steerTargetRef.current = steerTargetKey;
   useEffect(() => {
     setSteering(false);
   }, [steerTargetKey]);
-  const api = window.vibeMeet?.orchestration;
-
-  // A follow-up on another dispatch of the same Worker should keep the tab pointed at the newest one.
-  useEffect(() => {
-    if (dispatch && win.dispatchId !== dispatch.id && win.workerId) {
-      void stageWindowStore.createWindow('agent-session', { workerId: win.workerId, dispatchId: dispatch.id, activate: false });
-    }
-  }, [dispatch?.id, win.dispatchId, win.workerId]);
-
   const run = async (key: string, fn: () => Promise<{ ok: boolean; error?: string } | undefined>) => {
     setBusy(key);
     try {
@@ -231,34 +188,19 @@ export function AgentSessionView({ win, onNotify }: { win: StageWindow; onNotify
       }
       return ok;
     }
-    if (!text) return false;
-    if (!targetDispatchId || !api) return false;
-    const [first = '', ...rest] = text.split('\n');
-    const long = first.length > 200;
-    const body = long ? text : rest.join('\n').trim();
-    const ok = await run('send', () => api.send({
-      to: `dispatch:${targetDispatchId}`,
-      subject: long ? `${first.slice(0, 197)}...` : first,
-      ...(body ? { body } : {}),
-    }));
-    if (ok) scroll.scrollToEnd();
-    return ok;
+    return false;
   };
 
   const sessionsApi = window.vibeMeet?.agentSessions;
   const expectedTurnId = activeTurn?.turnId;
-  const steer = expectedTurnId && activeTurn.commandKind !== 'compact' && (direct
-    ? sessionId && info?.status === 'running' && !handoff && caps.supportsSteer && sessionsApi?.steer
-    : alive && !isReviewWorker && Boolean(workerCaps?.supportsSteer) && dispatch?.executionMode === 'codex-app-server'
-      && activeTurn.dispatchId === targetDispatchId && dispatch.stage !== 'needs_reconciliation' && api?.workerSteer)
+  const steer = expectedTurnId && activeTurn.commandKind !== 'compact' &&
+    sessionId && info?.status === 'running' && !handoff && caps.supportsSteer && sessionsApi?.steer
     ? async (text: string) => {
       if (steering) return false;
       const target = steerTargetKey;
       setSteering(true);
       try {
-        const res = await (sessionId
-          ? sessionsApi!.steer!({ id: sessionId, expectedTurnId, text })
-          : api!.workerSteer!({ dispatchId: targetDispatchId!, expectedTurnId, text }));
+        const res = await sessionsApi!.steer!({ id: sessionId, expectedTurnId, text });
         if (steerTargetRef.current === target) {
           if (res && !res.ok) onNotify?.(res.error ?? '操作失败');
           if (res?.ok) onNotify?.('引导已送达当前轮次');
@@ -272,74 +214,24 @@ export function AgentSessionView({ win, onNotify }: { win: StageWindow; onNotify
   const stop = () => {
     if (sessionId) {
       void run('stop', async () => window.vibeMeet?.agentSessions?.close({ id: sessionId }));
-      return;
     }
-    if (!targetDispatchId || !api?.workerStop) return;
-    void run('stop', () => api.workerStop!({ dispatchId: targetDispatchId, reason: 'Stopped from Agent session' }));
   };
 
   const answer = async (requestId: string, answers: Record<string, string[]> | null) => {
-    if (sessionId) {
-      return run('answer', async () => window.vibeMeet?.agentSessions?.answer({ id: sessionId, requestId, answers }));
-    }
-    if (!api?.workerAnswerQuestion) return false;
-    return run('answer', () => api.workerAnswerQuestion!({
-      id: requestId, ...(targetDispatchId ? { dispatchId: targetDispatchId } : {}), answers,
-    }));
+    if (!sessionId) return false;
+    return run('answer', async () => window.vibeMeet?.agentSessions?.answer({ id: sessionId, requestId, answers }));
   };
-
-  const updateWorkerControls = (patch: { policy?: AgentSessionPolicy; network?: boolean }) => {
-    if (direct || !targetDispatchId || !api?.workerUpdateControls) return;
-    void run('controls', () => api.workerUpdateControls!({ dispatchId: targetDispatchId, ...patch }));
-  };
-  const canChangeWorkerControls = Boolean(
-    !direct && alive && !running && !isReviewWorker && workerCaps && targetDispatchId && api?.workerUpdateControls,
-  );
 
   const interrupt = () => {
     if (sessionId) {
       void run('interrupt', async () => window.vibeMeet?.agentSessions?.interrupt({ id: sessionId }));
-      return;
     }
-    if (!targetDispatchId || !api?.workerInterrupt) return;
-    void run('interrupt', () => api.workerInterrupt!({ dispatchId: targetDispatchId }));
   };
-
-  // Switching replaces the Codex process, so it waits until nothing is running or waiting on the person.
-  const canToggleOrchestration = Boolean(
-    info?.providerSessionId && !running && approvals.length === 0 && !info.pendingQuestions.length &&
-      (info.status === 'idle' || resumable),
-  );
-  const toggleOrchestration = () => {
-    if (!sessionId || !info) return;
-    const enabled = !info.orchestration;
-    void run('orchestration', async () => window.vibeMeet?.agentSessions?.setOrchestration({ id: sessionId, enabled }))
-      .then((ok) => {
-        if (ok) onNotify?.(enabled ? '已开启编排模式：这个会话可以派发和管理 Worker' : '已关闭编排模式');
-      });
-  };
-
-  const setOrchestrationMode = useCallback((mode: 'toggle' | 'on' | 'off') => {
-    if (!sessionId || !info) return;
-    const enabled = mode === 'toggle' ? !info.orchestration : mode === 'on';
-    if (enabled === info.orchestration) {
-      onNotify?.(enabled ? '编排模式已经是开启状态' : '编排模式已经是关闭状态');
-      return;
-    }
-    if (!canToggleOrchestration || busy === 'orchestration') {
-      onNotify?.('本轮结束后才能切换编排模式');
-      return;
-    }
-    void run('orchestration', async () => window.vibeMeet?.agentSessions?.setOrchestration({ id: sessionId, enabled }))
-      .then((ok) => {
-        if (ok) onNotify?.(enabled ? '已开启编排模式：这个会话可以派发和管理 Worker' : '已关闭编排模式');
-      });
-  }, [sessionId, info, canToggleOrchestration, busy, onNotify]);
 
   // The terminal pane writes the conversation from here on; this view sends nothing until it is taken back.
   const hasThreadTurns = currentThreadHasTurns(timeline?.turns ?? []);
   const canHandoff = Boolean(
-    direct && info && caps.terminalResume && !handoff && info.providerSessionId && hasThreadTurns && !info.orchestration &&
+    direct && info && caps.terminalResume && !handoff && info.providerSessionId && hasThreadTurns &&
       !running && approvals.length === 0 && !info.pendingQuestions.length && (info.status === 'idle' || resumable),
   );
   const continueInTerminal = () => {
@@ -428,7 +320,7 @@ export function AgentSessionView({ win, onNotify }: { win: StageWindow; onNotify
   const closeHistory = useCallback(() => setHistoryOpen(false), []);
 
   // The header names the model the way the composer's picker does, once the catalog is loaded.
-  const headerModelId = direct ? info?.model ?? null : timeline?.model ?? dispatch?.model ?? null;
+  const headerModelId = info?.model ?? null;
   const [modelName, setModelName] = useState<string | null>(null);
   useEffect(() => {
     setModelName(null);
@@ -579,8 +471,6 @@ export function AgentSessionView({ win, onNotify }: { win: StageWindow; onNotify
       canHistory,
       // A title is kept here for every driver; only some also store it with the provider.
       canRename: Boolean(window.vibeMeet?.agentSessions?.rename),
-      canOrchestration: caps.orchestration && Boolean(window.vibeMeet?.agentSessions?.setOrchestration),
-      orchestrationOn: info.orchestration,
       canCompact: caps.compact,
       canGoal: caps.goal,
       canFeedback: caps.feedback,
@@ -598,7 +488,6 @@ export function AgentSessionView({ win, onNotify }: { win: StageWindow; onNotify
       onCloseUsageLimits: closeUsageLimits,
       onOpenHistory: openHistory,
       onRename: rename,
-      onSetOrchestration: setOrchestrationMode,
       ...(canSwarm ? { onSwarmCommand: runSwarmCommand } : {}),
       onGoalCommand: runGoalCommand,
       onFeedbackCommand: runFeedbackCommand,
@@ -607,26 +496,20 @@ export function AgentSessionView({ win, onNotify }: { win: StageWindow; onNotify
   }, [
     direct, sessionId, info, caps, canHistory, title, timeline?.turns, freshSessionArmed, goalBusy,
     usageLimitsOpen, usageLimitsRefreshing, feedbackState, armFreshSession, disarmFreshSession,
-    openUsageLimits, refreshUsageLimits, closeUsageLimits, openHistory, rename, setOrchestrationMode,
+    openUsageLimits, refreshUsageLimits, closeUsageLimits, openHistory, rename,
     canSwarm, runSwarmCommand, runGoalCommand, runFeedbackCommand, dismissFeedback,
   ]);
 
-  const stage = approvals.length > 0
-    ? 'waiting_permission'
-    : questions.length > 0 || nativeQuestions.length > 0 ? 'waiting_input' : dispatch?.stage;
   const { stageTone, stageLabel } = deriveSessionStageBadge({
     direct,
     infoStatus: info?.status,
-    dispatch,
     hasOpenApproval: approvals.length > 0,
-    hasOpenQuestion: questions.length > 0 || nativeQuestions.length > 0,
     hasTimeline: Boolean(timeline),
     alive,
   });
-  const emptyText = !direct ? '这个 Worker 还没有可回放的过程记录。'
-    : !info ? '这个会话已经结束。'
-      : info.status === 'failed' && !resumable ? `会话无法启动：${info.error ?? '未知错误'}`
-        : info.status === 'starting' ? '正在启动会话…' : '发一条消息开始。';
+  const emptyText = !info ? '这个会话已经结束。'
+    : info.status === 'failed' && !resumable ? `会话无法启动：${info.error ?? '未知错误'}`
+      : info.status === 'starting' ? '正在启动会话…' : '发一条消息开始。';
 
   return (
     <WorkstreamScopeContext.Provider value={scopeWorkstreamId}>
@@ -637,7 +520,6 @@ export function AgentSessionView({ win, onNotify }: { win: StageWindow; onNotify
         <header className="asv-header">
           <TerminalProfileIcon id={timeline?.cliId ?? win.localCliId ?? 'codex'} size={16} />
           <SessionTitle title={title} {...(direct && info && info.status !== 'closed' ? { onRename: rename } : {})} />
-          {task?.taskTitle && role && <span className="asv-subtitle">{task.taskTitle}</span>}
           {(cwd || modelText) && (
             <span className="asv-head-meta">
               {cwd && <span className="asv-head-chip" title={cwd}><Folder size={12} /><span>{folderName(cwd)}</span></span>}
@@ -651,15 +533,6 @@ export function AgentSessionView({ win, onNotify }: { win: StageWindow; onNotify
               {stageLabel}
             </span>
           )}
-          {!direct && dispatch && (stage === 'needs_reconciliation' || stage === 'awaiting_review') && (
-            <button type="button" className="asv-btn" onClick={() =>
-              window.dispatchEvent(new CustomEvent('aha:open-orchestration-board', {
-                detail: { runId: dispatch.runId, coordinator: true },
-              }))}>回到主对话处理</button>
-          )}
-          {dispatch?.stage === 'needs_reconciliation' && dispatch.reconciliationDiff && (
-            <details><summary>查看保留的工作区差异</summary><pre>{dispatch.reconciliationDiff}</pre></details>
-          )}
           {direct && info && caps.terminalResume && !handoff && info.status !== 'closed' && window.vibeMeet?.agentSessions?.handoff && (
             <button
               type="button"
@@ -667,8 +540,7 @@ export function AgentSessionView({ win, onNotify }: { win: StageWindow; onNotify
               disabled={!canHandoff || busy === 'handoff'}
               title={canHandoff
                 ? `暂停这里，在终端里用 ${DRIVER_LABELS[info.provider]} 自己的界面继续同一个会话`
-                : info.orchestration ? '先关闭编排模式，再在终端中继续'
-                  : !info.providerSessionId || !hasThreadTurns ? '发送第一条消息后才能在终端中继续' : '本轮结束后才能在终端中继续'}
+                : !info.providerSessionId || !hasThreadTurns ? '发送第一条消息后才能在终端中继续' : '本轮结束后才能在终端中继续'}
               onClick={continueInTerminal}
             >
               <SquareTerminal size={13} /> {busy === 'handoff' ? '打开终端…' : '在终端中继续'}
@@ -693,24 +565,6 @@ export function AgentSessionView({ win, onNotify }: { win: StageWindow; onNotify
           )}
         </header>
 
-        {direct && sessionId && info && caps.orchestration && !info.swarmId && (!canSwarm || info.orchestration) && info.status !== 'closed' && !historyOpen && (
-          <OrchestrationCrewPanel
-            consumerId={sessionId}
-            cwd={cwd ?? undefined}
-            agentStatuses={agents}
-            isAgentPane
-            orchestrationMode={info.orchestration}
-            orchestrationToggleDisabled={!canToggleOrchestration}
-            orchestrationToggleBusy={busy === 'orchestration'}
-            orchestrationToggleTitle={canToggleOrchestration
-              ? (info.orchestration ? '关闭后这个会话不再派发和管理 Worker' : '开启后这个会话作为协调者派发和管理 Worker')
-              : '本轮结束后才能切换编排模式'}
-            onToggleOrchestrationMode={toggleOrchestration}
-            onInsertText={appendMessage}
-            onNotify={onNotify}
-          />
-        )}
-
         <div className="asv-scroll" ref={scroll.scrollerRef} onScroll={scroll.onScroll} onClickCapture={scroll.onClickCapture}>
           <div className="asv-content" ref={scroll.contentRef} style={{ paddingBottom: composerInset }}>
             {loading && !timeline && <div className="asv-empty">正在加载会话…</div>}
@@ -721,9 +575,9 @@ export function AgentSessionView({ win, onNotify }: { win: StageWindow; onNotify
               </div>
             )}
             {!loading && !error && !timeline?.turns.length && (
-              direct && info && canEdit && info.status !== 'starting'
+              info && canEdit && info.status !== 'starting'
                 ? <SessionEmptyState folder={cwd ? folderName(cwd) : null} policy={policy} onPick={editMessage} />
-                : (!timeline || direct) && (
+                : (
                   <div className="asv-empty">
                     {info?.status === 'starting' ? <span className="asv-shimmer">{emptyText}</span> : emptyText}
                   </div>
@@ -777,8 +631,6 @@ export function AgentSessionView({ win, onNotify }: { win: StageWindow; onNotify
             steering={steering}
             interrupting={busy === 'interrupt'}
             approvals={approvals}
-            questions={questions}
-            branch={dispatch?.branch ?? null}
             readOnly={timeline?.readOnly}
             direct={direct}
             {...(queue ? { queue } : {})}
@@ -788,25 +640,7 @@ export function AgentSessionView({ win, onNotify }: { win: StageWindow; onNotify
               ...(handoff ? { endedText: '会话正在终端中继续，这里暂停发送' } : {}),
               resumable,
               directQuestions: info?.pendingQuestions ?? [], onAnswer: answer,
-            } : {
-              ...(workerPolicy ? {
-                policy: workerPolicy,
-                ...(canChangeWorkerControls && workerCaps!.policies.includes(workerPolicy) ? {
-                  onPolicyChange: (next: AgentSessionPolicy) => updateWorkerControls({ policy: next }),
-                  policyChoices: workerCaps!.policies,
-                } : isReviewWorker ? { policyLockedReason: '审查任务锁定只读' } : {}),
-              } : {}),
-              ...(workerNetwork !== undefined ? {
-                network: workerNetwork,
-                ...(canChangeWorkerControls && workerCaps!.network
-                  ? { onNetworkChange: (next: boolean) => updateWorkerControls({ network: next }) } : {}),
-              } : {}),
-              controlsBusy: busy === 'controls',
-              ...(nativeQuestions.length > 0 ? {
-                directQuestions: nativeQuestions, onAnswer: answer,
-                questionProviderLabel: `${DRIVER_LABELS[(nativeQuestions[0]!.provider) as AgentDriverId] ?? nativeQuestions[0]!.provider} Worker`,
-              } : {}),
-            })}
+            } : {})}
             {...(direct && sessionId && info && info.status !== 'closed' ? {
               toolbar: {
                 sessionId,

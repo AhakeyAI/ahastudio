@@ -1,6 +1,4 @@
-import { verificationRepoKey } from './orchestration/verification-config.js';
-import { normalizePermissionPolicy } from './orchestration/permission-policy.js';
-import { app, BrowserWindow, dialog, nativeTheme, protocol, screen, session, shell } from 'electron';
+import { app, BrowserWindow, nativeTheme, protocol, screen, session, shell } from 'electron';
 import { homedir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
@@ -14,16 +12,9 @@ import {
   supportsPostToolContextInjection,
 } from './agent/agent-hook-server.js';
 import { AgentHookInstaller } from './agent/agent-hook-installer.js';
-import {
-  AGENT_MCP_CLI_IDS,
-  AgentMcpInstaller,
-  type AgentMcpCliId,
-} from './agent/agent-mcp-installer.js';
 import { AgentStatusStore } from './agent/agent-status-store.js';
-import { coordinatorInstructions } from './orchestration/coordinator-prompt.js';
 import { registerAgentIpc } from './ipc/agent.js';
 import { registerAgentHooksIpc } from './ipc/agent-hooks.js';
-import { registerAgentMcpIpc } from './ipc/agent-mcp.js';
 import { registerAsrIpc } from './ipc/asr.js';
 import type { IpcContext } from './ipc/context.js';
 import { registerDesktopIpc } from './ipc/desktop.js';
@@ -32,7 +23,6 @@ import { registerGitIpc } from './ipc/git.js';
 import { onOrchestrationSettingsChanged, registerSettingsIpc } from './ipc/settings.js';
 import { registerSettingsWindowIpc } from './ipc/settings-window.js';
 import { registerShellPtyIpc } from './ipc/shell-pty.js';
-import { isOrchestrationCliId, resolveMcpLaunchArgs } from './local-cli.js';
 import { registerWorkspaceFsIpc } from './ipc/workspace-fs.js';
 import { getPtyHost } from './pty-host.js';
 import {
@@ -112,7 +102,6 @@ let currentCwd: string | undefined;
 let agentHookServer: AgentHookServer | null = null;
 let disposeAgentIpc: (() => void) | null = null;
 let disposeAgentHooks: (() => void) | null = null;
-let disposeAgentMcp: (() => void) | null = null;
 let disposeOrchestration: (() => void) | null = null;
 let stopCodexWorkersOnQuit: (() => Promise<void> | null) | null = null;
 let waitingForCodexShutdown = false;
@@ -275,38 +264,6 @@ app.whenReady().then(async () => {
     console.warn('[orchestration] could not retain pane identities across restarts:', error);
   }
   agentHookServer.setEndpointFile(join(app.getPath('userData'), 'agent-hook-endpoint.json'));
-  let defaultMcpServerSourcePath: string | undefined;
-  try {
-    const {
-      createOrchestrationBinShim,
-      resolveDefaultOrchestrationMcpServerPath,
-    } = await import('./orchestration/orchestration-bin-shim.js');
-    defaultMcpServerSourcePath = resolveDefaultOrchestrationMcpServerPath();
-    const binShim = createOrchestrationBinShim({
-      binDir: join(app.getPath('userData'), 'orchestration-bin'),
-    });
-    agentHookServer.setOrchestrationBinShim(binShim);
-  } catch (error) {
-    console.warn('[orchestration] failed to initialize CLI bin shim:', error);
-  }
-
-  const mcpInstaller = new AgentMcpInstaller(
-    defaultMcpServerSourcePath ? { serverSourcePath: defaultMcpServerSourcePath } : undefined,
-  );
-  let claudeMcpConfigPath: string | undefined;
-  try {
-    mcpInstaller.refreshServerIfInstalled();
-    claudeMcpConfigPath = mcpInstaller.ensureClaudeMcpConfigFile();
-  } catch (error) {
-    console.warn('[agent-mcp] failed to prepare MCP launch config:', error);
-  }
-  const resolveActiveMcpServerPath = (): string | undefined => {
-    if (existsSync(mcpInstaller.serverPath)) return mcpInstaller.serverPath;
-    if (defaultMcpServerSourcePath && existsSync(defaultMcpServerSourcePath)) {
-      return defaultMcpServerSourcePath;
-    }
-    return existsSync(mcpInstaller.sourcePath) ? mcpInstaller.sourcePath : undefined;
-  };
 
   try {
     await agentHookServer.start();
@@ -324,24 +281,6 @@ app.whenReady().then(async () => {
     userDataDir: () => app.getPath('userData'),
     agentStatusStore,
     agentHookEnv: (ptyId) => agentHookServer?.envForPane(ptyId) ?? { AHA_TERMINAL_ID: ptyId },
-    mcpLaunchArgsForCli: (cliId) => {
-      const serverPath = resolveActiveMcpServerPath();
-      if (!serverPath) return [];
-      if (cliId === 'claude') {
-        try {
-          claudeMcpConfigPath = mcpInstaller.ensureClaudeMcpConfigFile();
-        } catch {
-          /* fall back to previously written config if present */
-        }
-        return claudeMcpConfigPath && existsSync(claudeMcpConfigPath)
-          ? resolveMcpLaunchArgs(cliId, { claudeMcpConfigPath })
-          : [];
-      }
-      if (cliId === 'codex') {
-        return resolveMcpLaunchArgs(cliId, { mcpServerPath: serverPath });
-      }
-      return [];
-    },
   };
 
   const shellPtyCtrl = registerShellPtyIpc(ipcCtx);
@@ -351,239 +290,18 @@ app.whenReady().then(async () => {
     sendInput: shellPtyCtrl.sendInput,
   }).dispose;
 
-  const { OrchestrationStore } = await import('./orchestration/orchestration-store.js');
-  const { OrchestrationService } = await import('./orchestration/orchestration-service.js');
-  const { ACTIVE_DISPATCH_STATUSES } = await import(
-    './orchestration/orchestration-lifecycle-graph.js'
-  );
-  const { buildAgentRoster, selectAgentForTask } = await import(
-    './orchestration/agent-roster.js'
-  );
-  const { dispatchOrchestrationHttpAction } = await import(
-    './orchestration/orchestration-http-router.js'
-  );
+  const { launchCodexPilot } = await import('./orchestration/codex-app-server-pilot.js');
+  const { DriverRegistry, nativeDriverEntries, headlessWorkerCommand } =
+    await import('./agent-drivers/driver-registry.js');
+  const { resolveAgentCommand } = await import('./agent-drivers/agent-process.js');
+  const { resolveBinaryFromPath } = await import('./bin-resolve.js');
   const { dispatchCompanionHttpAction } = await import(
     './orchestration/companion-cli-router.js'
   );
-  const { syncBundledOrchestrationSkills } = await import(
-    './orchestration/orchestration-skill-sync.js'
-  );
-  const { registerOrchestrationIpc } = await import('./ipc/orchestration.js');
-
-  let installedSkillDirs: { provider: string; skillDir: string }[] = [];
-  try {
-    const skillSync = syncBundledOrchestrationSkills();
-    installedSkillDirs = skillSync.installedSkillDirs;
-    if (skillSync.failedTargets.length) console.warn('[orchestration] skill sync failed for:', skillSync.failedTargets);
-    if (skillSync.updatesAvailable.length > 0) {
-      console.info('[orchestration] kept edited skill files that have a newer bundled version:', skillSync.updatesAvailable);
-    }
-  } catch (error) {
-    console.warn('[orchestration] failed to sync bundled orchestration skills:', error);
-  }
-  // Points each Coordinator at the playbooks its own CLI loads, falling back to the shared skill root.
-  const playbookDirFor = (provider?: string): string | undefined => {
-    const dir = installedSkillDirs.find((entry) => entry.provider === provider)?.skillDir
-      ?? installedSkillDirs.find((entry) => entry.provider === 'shared')?.skillDir;
-    return dir ? join(dir, 'playbooks') : undefined;
-  };
 
   const resolveFallbackCwd = (): string | undefined =>
     currentCwd ?? shellPtyCtrl.tracker.listTerminals()[0]?.cwd;
 
-  const hookInstaller = new AgentHookInstaller();
-  const mcpCliIdSet = new Set<string>(AGENT_MCP_CLI_IDS);
-  const { coordinatorApprovedMcpTools, enabledCodexPilot, launchCodexPilot, workerApprovedMcpTools } =
-    await import('./orchestration/codex-app-server-pilot.js');
-  const { DriverRegistry, nativeDriverEntries, launchHeadlessWorkerDriver, headlessWorkerCommand } =
-    await import('./agent-drivers/driver-registry.js');
-  const { resolveAgentCommand } = await import('./agent-drivers/agent-process.js');
-  const { resolveBinaryFromPath } = await import('./bin-resolve.js');
-  // The Aha MCP server over stdio for one caller's credentials, the way the Codex pilot starts it.
-  const ahaMcpServer = (env: Record<string, string>) => {
-    const serverPath = resolveActiveMcpServerPath();
-    const node = resolveBinaryFromPath('node');
-    if (!serverPath || !node) throw new Error('Aha MCP Server is unavailable');
-    return { command: node, args: [serverPath], env };
-  };
-  const orchestrationStore = OrchestrationStore.forUserDataDir(() => app.getPath('userData'));
-  let cachedCodexModels = (): string[] => [];
-  const orchestrationService = new OrchestrationService({
-    store: orchestrationStore,
-    agentStatusStore,
-    writePty: shellPtyCtrl.sendInput,
-    spawnWorkerPty: async ({ cliId, cwd, extraArgs }) => {
-      if (!cliId || !isOrchestrationCliId(cliId)) {
-        throw new Error(`Worker CLI must be an agent CLI: ${cliId ?? '(none)'}`);
-      }
-      // The dispatch prompt is typed as soon as this resolves; let the agent UI start first.
-      return shellPtyCtrl.createPty({
-        cliId,
-        cwd,
-        extraArgs,
-        appearance: nativeTheme.shouldUseDarkColors ? 'dark' : 'light',
-        waitForReady: { quietMs: 1_500, maxMs: 20_000 },
-      });
-    },
-    codexPilot: {
-      enabled: () => enabledCodexPilot(
-        process.platform,
-        normalizeOrchestrationSettings(getSettings().orchestration).codexAppServerPilot ?? false,
-        process.env.AHA_CODEX_APP_SERVER_PILOT,
-      ),
-      launch: (workerId, cwd, events, options) => {
-        const mcpServerPath = resolveActiveMcpServerPath();
-        if (!agentHookServer || !mcpServerPath) throw new Error('Aha MCP Server is unavailable');
-        return launchCodexPilot({
-          cwd, events,
-          mcp: {
-            serverPath: mcpServerPath, env: agentHookServer.envForWorker(workerId),
-            approvedTools: workerApprovedMcpTools(options),
-          },
-        });
-      },
-    },
-    headlessWorkers: {
-      available: (cliId) => resolveAgentCommand(headlessWorkerCommand(cliId)) !== null,
-      launch: (cliId, workerId, cwd, events, { policy, allowSubWorkers, resumeSessionId }) => {
-        if (!agentHookServer) throw new Error('Aha MCP Server is unavailable');
-        return launchHeadlessWorkerDriver(cliId, cwd, events, {
-          policy, allowSubWorkers, mcp: ahaMcpServer(agentHookServer.envForWorker(workerId)),
-          ...(resumeSessionId ? { resumeSessionId } : {}),
-        });
-      },
-    },
-    closeWorkerPty: (ptyId) => shellPtyCtrl.closePty(ptyId),
-    isPtyAlive: shellPtyCtrl.isPtyAlive,
-    isAgentCliId: isOrchestrationCliId,
-    terminalTracker: shellPtyCtrl.tracker,
-    getDefaultCwd: resolveFallbackCwd,
-    getReviewPolicy: () => normalizeOrchestrationSettings(getSettings().orchestration).reviewPolicy,
-    getAutoPublish: () => normalizeOrchestrationSettings(getSettings().orchestration).autoPublish === true,
-    getVerificationConfig: (repoRootPath) =>
-      normalizeOrchestrationSettings(getSettings().orchestration).verification?.[verificationRepoKey(repoRootPath)] ?? null,
-    confirmPublication: async (details, signal) => {
-      const parent = ipcCtx.liveWindow();
-      if (!parent || parent.isDestroyed() || signal?.aborted) return false;
-      const result = await dialog.showMessageBox(parent, {
-        type: 'question', title: '确认合入主工作区', message: '允许此次 Git 合入？',
-        detail: [
-          'Run：' + details.runId, details.dispatchId && '派发：' + details.dispatchId,
-          '模式：' + details.mode, '源快照：' + details.sourceOid,
-          '目标分支：' + details.targetRef, '当前 HEAD：' + details.targetHead,
-        ].filter(Boolean).join('\n'),
-        buttons: ['取消', '确认合入'], defaultId: 0, cancelId: 0, signal,
-      });
-      return !signal?.aborted && result.response === 1;
-    },
-    getPermissionPolicy: () =>
-      normalizePermissionPolicy(normalizeOrchestrationSettings(getSettings().orchestration).permissionPolicy),
-    getConfirmMode: () =>
-      normalizeOrchestrationSettings(getSettings().orchestration).confirmBeforeDispatch,
-    getDefaultWorktree: () =>
-      normalizeOrchestrationSettings(getSettings().orchestration).defaultWorktree,
-    getPeerMessagingMode: () =>
-      normalizeOrchestrationSettings(getSettings().orchestration).peerMessagingMode,
-    stallWatchdogIntervalMs: 10_000,
-    headlessWorkerDormancyMs: 5 * 60_000,
-    headlessWorkerDormancySweepMs: 30_000,
-    stallThresholdMs: 25_000,
-    isMcpEnabledForCli: (cliId) => {
-      if (!mcpCliIdSet.has(cliId)) return false;
-      try {
-        const state = mcpInstaller.status(cliId as AgentMcpCliId).state;
-        return state === 'launch-managed' || state === 'installed';
-      } catch {
-        return false;
-      }
-    },
-    listCodingAgents: (opts) => {
-      const settings = normalizeOrchestrationSettings(getSettings().orchestration);
-      let hookStatuses: ReturnType<AgentHookInstaller['listStatus']> = [];
-      try {
-        hookStatuses = hookInstaller.listStatus();
-      } catch {
-        /* ignore unreadable hook config */
-      }
-      let mcpStatuses: ReturnType<AgentMcpInstaller['listStatus']> = [];
-      try {
-        mcpStatuses = mcpInstaller.listStatus();
-      } catch {
-        /* ignore unreadable MCP config */
-      }
-
-      const idlePanes: Array<{ ptyId: string; cliId: string; cwd: string | null }> = [];
-      if (opts?.includeIdlePanes !== false) {
-        const busyPanes = new Set<string>();
-        for (const dispatch of orchestrationStore.listDispatches()) {
-          if (!ACTIVE_DISPATCH_STATUSES.has(dispatch.status)) continue;
-          if (dispatch.assigneePaneId) busyPanes.add(dispatch.assigneePaneId);
-          if (dispatch.assigneeHandle) busyPanes.add(dispatch.assigneeHandle);
-        }
-        for (const pane of agentStatusStore.list()) {
-          if (opts?.callerPaneId && pane.ptyId === opts.callerPaneId) continue;
-          if (!shellPtyCtrl.isPtyAlive(pane.ptyId)) continue;
-          if (!pane.agentId || !isOrchestrationCliId(pane.agentId)) continue;
-          if (pane.state !== 'idle' && pane.state !== 'done') continue;
-          if (busyPanes.has(pane.ptyId)) continue;
-          const boundRun = orchestrationStore.getCurrentRunForConsumer(pane.ptyId);
-          if (boundRun && boundRun.coordinatorPaneId === pane.ptyId) continue;
-          idlePanes.push({
-            ptyId: pane.ptyId,
-            cliId: pane.agentId,
-            cwd: shellPtyCtrl.tracker.getTerminal(pane.ptyId)?.cwd ?? null,
-          });
-        }
-      }
-
-      return buildAgentRoster({
-        cliDefaults: localWorkerDefaults(),
-        codexModels: cachedCodexModels(),
-        settings,
-        hookStatuses,
-        mcpStatuses,
-        idlePanes,
-      });
-    },
-    selectAgentForTask: (opts) => selectAgentForTask(opts),
-    turnStartObserveTimeoutMs: 2_000,
-    startConfirmationTimeoutMs: 60_000,
-    heartbeatTimeoutMs: 300_000,
-    staleWarningTimeoutMs: 900_000,
-    staleSweepIntervalMs: 15_000,
-  });
-  ipcCtx.orchestrationService = orchestrationService;
-  agentHookServer.setOrchestrationHandler((action, payload, context) =>
-    dispatchOrchestrationHttpAction(orchestrationService, action, payload, context)
-  );
-  agentHookServer.setPermissionHookInterceptor((req) =>
-    orchestrationService.handlePermissionHookRequest(req)
-  );
-  agentHookServer.setPostToolInterceptor((req) => {
-    if (!supportsPostToolContextInjection(req.provider, req.eventName)) {
-      return null;
-    }
-    const text = orchestrationService.consumeMidTurnBoardInjections(req.ptyId);
-    if (!text) return null;
-    const hookStdout = formatPostToolContextHookStdout(req.provider, req.eventName, text);
-    return hookStdout ? { hookStdout } : null;
-  });
-  agentHookServer.setUserPromptInterceptor((req) => {
-    orchestrationService.recordUserPromptTurn(req.ptyId, 'hook');
-    if (!orchestrationService.isPaneOrchestrationMode(req.ptyId)) {
-      return null;
-    }
-    const mcpCtx = orchestrationService.getMcpContextForPane(req.ptyId);
-    if (mcpCtx.role === 'worker' && !mcpCtx.canDelegate) {
-      return null;
-    }
-    const hookStdout = formatAdditionalContextHookStdout(
-      req.provider,
-      req.eventName,
-      coordinatorInstructions({ ...mcpCtx, playbookDir: playbookDirFor(req.provider) }),
-    );
-    return hookStdout ? { hookStdout } : null;
-  });
   agentHookServer.setCompanionHandler((namespace, action, payload, context) =>
     dispatchCompanionHttpAction(
       {
@@ -596,14 +314,10 @@ app.whenReady().then(async () => {
         }),
         closePty: shellPtyCtrl.closePty,
         getDefaultCwd: resolveFallbackCwd,
-        orchestrationService: () => orchestrationService,
         onWorktreeTerminalSpawned: (ev) => {
-          ipcCtx.liveWindow()?.webContents.send('orchestration:pane-spawned', {
+          ipcCtx.liveWindow()?.webContents.send('terminal:companion-pane-spawned', {
             ptyId: ev.ptyId,
-            runId: '',
-            taskId: ev.branch ?? 'worktree',
             cwd: ev.cwd,
-            worktreePath: ev.cwd,
             branch: ev.branch,
             cliId: ev.cliId,
           });
@@ -615,10 +329,7 @@ app.whenReady().then(async () => {
       context
     )
   );
-  const orchestrationIpc = registerOrchestrationIpc(ipcCtx);
-
-  // Swarm 2.0 (docs/swarm-v2-architecture.md): its own state file, HTTP endpoint and MCP server,
-  // parallel to the v1 OrchestrationService above and never routed through it.
+  // Swarm 2.0 (docs/swarm-v2-architecture.md): its own state file, HTTP endpoint and MCP server.
   const { SwarmStore } = await import('./swarm/swarm-store.js');
   const { SwarmService } = await import('./swarm/swarm-service.js');
   const { SwarmHttpServer } = await import('./swarm/swarm-http.js');
@@ -761,10 +472,7 @@ app.whenReady().then(async () => {
     store: swarmStore,
     launchDriver: createSwarmDriverLauncher({ mcpServerPath: swarmMcpServerPath, nodePath: resolveBinaryFromPath('node') ?? 'node' }),
     endpointUrl: () => swarmHttp.url,
-    getVerificationConfig: (repoRootPath) =>
-      normalizeOrchestrationSettings(getSettings().orchestration).verification?.[verificationRepoKey(repoRootPath)] ?? null,
     availableClis: swarmAvailableClis,
-    autoPublish: () => normalizeOrchestrationSettings(getSettings().orchestration).autoPublish === true,
     ...(workstreamService ? workstreamService.swarmHooks(swarmDownstream) : swarmDownstream),
     startFromLobby: (sessionId, input) => {
       if (!swarmSessionHost) throw new Error('Swarm 当前不可用');
@@ -823,6 +531,7 @@ app.whenReady().then(async () => {
     void swarmService.stopIdleMembers(15 * 60_000).catch((error) => console.warn('[swarm] idle sweep failed:', error));
   }, 60_000);
   swarmIdleSweep.unref?.();
+  let cachedCodexModels = (): string[] => [];
   const { AgentSessionManager } = await import('./orchestration/agent-session-manager.js');
   const { registerAgentSessionsIpc } = await import('./ipc/agent-sessions.js');
   const { driverCapabilities } = await import('./agent-drivers/driver-capabilities.js');
@@ -830,7 +539,7 @@ app.whenReady().then(async () => {
   const driverRegistry = new DriverRegistry([
     {
       id: 'codex', label: 'Codex', command: 'codex', capabilities: driverCapabilities('codex'),
-      launch: (sessionId, cwd, events, { orchestration, policy, swarmId, swarmLobby, workstreamId }) => {
+      launch: (sessionId, cwd, events, { swarmId, swarmLobby, workstreamId }) => {
         if (workstreamId) {
           const { serverPath, env, requiredTool, approvedTools, secrets } = workstreamMcp(sessionId, workstreamId);
           return launchCodexPilot({ cwd, events, mcp: { serverPath, env, requiredTool, approvedTools, secrets } });
@@ -839,16 +548,7 @@ app.whenReady().then(async () => {
           const { serverPath, env, requiredTool, approvedTools, secrets } = swarmCoordinatorMcp(sessionId);
           return launchCodexPilot({ cwd, events, mcp: { serverPath, env, requiredTool, approvedTools, secrets } });
         }
-        if (!orchestration) return launchCodexPilot({ cwd, events });
-        const mcpServerPath = resolveActiveMcpServerPath();
-        if (!agentHookServer || !mcpServerPath) throw new Error('Aha MCP Server is unavailable');
-        return launchCodexPilot({
-          cwd, events,
-          mcp: {
-            serverPath: mcpServerPath, env: agentHookServer.envForSession(sessionId),
-            requiredTool: 'delegate_task', approvedTools: coordinatorApprovedMcpTools(policy),
-          },
-        });
+        return launchCodexPilot({ cwd, events });
       },
     },
     ...nativeDriverEntries({
@@ -861,8 +561,7 @@ app.whenReady().then(async () => {
           const { command, args, env, requiredTool, approvedTools, secrets } = swarmCoordinatorMcp(sessionId);
           return { command, args, env, requiredTool, approvedTools, secrets };
         }
-        if (!agentHookServer) throw new Error('Aha MCP Server is unavailable');
-        return ahaMcpServer(agentHookServer.envForSession(sessionId));
+        throw new Error('协调 MCP 只能挂载到 Swarm 或 Workstream 会话');
       },
     }),
   ]);
@@ -876,15 +575,6 @@ app.whenReady().then(async () => {
   if (sessionStorage.ensureWorkstreamsDir) mkdirSync(join(app.getPath('userData'), 'workstreams'), { recursive: true });
   const agentSessions = new AgentSessionManager({
     launch: (sessionId, cwd, events, options) => driverRegistry.launch(sessionId, cwd, events, options),
-    coordinatorInstructions: (sessionId, { policy, provider }) =>
-      coordinatorInstructions({
-        ...orchestrationService.getMcpContextForPane(sessionId),
-        playbookDir: playbookDirFor(provider),
-        session: { policy },
-      }),
-    onCoordinatorEnded: (sessionId) => orchestrationService.endSessionCoordinator(sessionId),
-    onUserTurn: (sessionId) => orchestrationService.recordUserPromptTurn(sessionId, 'session'),
-    onCoordinatorIdle: (sessionId) => orchestrationService.sessionCoordinatorIdle(sessionId),
     swarmInstructions: (_sessionId, swarmId) =>
       buildSwarmCoordinatorInstructions(swarmService.requireSession(swarmId), swarmAvailableClis()),
     // One idle signal for Swarm coordinators and Workstream Orchestrators, routed by who owns the session.
@@ -919,11 +609,6 @@ app.whenReady().then(async () => {
     ...(sessionStorage.legacyStorageFile ? { legacyStorageFile: () => sessionStorage.legacyStorageFile! } : {}),
     workstreamsEnabled: () => workstreamsEnabled,
     defaultWorkstreamId: () => workstreamStore?.getActiveWorkstreamId() ?? workstreamStore?.getDefaultWorkstreamId() ?? null,
-  });
-  orchestrationService.setSessionCoordinators({
-    get: (id) => agentSessions.coordinatorState(id),
-    wake: (id, prompt) => agentSessions.wake(id, prompt),
-    requestApproval: (id, request, signal) => agentSessions.requestCoordinatorApproval(id, request, signal),
   });
   workstreamSessions = {
     turn: (sessionId) => agentSessions.activeTurnOrigin(sessionId),
@@ -1117,15 +802,9 @@ app.whenReady().then(async () => {
     },
   });
   agentSessionsIpcRef = agentSessionsIpc;
-  const offPtyExit = shellPtyCtrl.onPtyExit((ptyId) => {
-    orchestrationService.markPtyExited(ptyId);
-  });
   stopCodexWorkersOnQuit = () => {
     // Always disposed so the final state is saved; sessions resume on the next launch.
     const sessions = agentSessions.dispose();
-    const workers = orchestrationService.hasCodexWorkers()
-      ? orchestrationService.stopCodexWorkers().then(() => orchestrationService.waitForPendingWrites())
-      : null;
     clearInterval(swarmIdleSweep);
     swarmBridge?.dispose();
     // Workstream runtime first (it stops sub-agent processes and revokes tokens); endpoint and store always close in finally.
@@ -1135,20 +814,16 @@ app.whenReady().then(async () => {
     const swarm = swarmService.dispose().then(() => swarmHttp.close()).then(() => swarmStore.flushDurable()).catch((error) => {
       console.warn('[swarm] shutdown did not complete:', error);
     });
-    return Promise.all([sessions, workers, swarm, workstream, codexCatalog.dispose()]).then(() => undefined);
+    return Promise.all([sessions, swarm, workstream, codexCatalog.dispose()]).then(() => undefined);
   };
   disposeOrchestration = () => {
-    offPtyExit();
     agentSessionsIpc.dispose();
     offSwarmCeiling();
     offWorkstreamSettings();
     workstreamIpc?.dispose();
     swarmIpc.dispose();
-    orchestrationIpc.dispose();
-    orchestrationService.dispose();
   };
   disposeAgentHooks = registerAgentHooksIpc().dispose;
-  disposeAgentMcp = registerAgentMcpIpc(mcpInstaller).dispose;
   registerGitIpc(ipcCtx);
   registerWorkspaceFsIpc(ipcCtx);
   registerDialogIpc(ipcCtx);
@@ -1202,10 +877,6 @@ app.on('before-quit', (event) => {
   try {
     disposeAgentHooks?.();
     disposeAgentHooks = null;
-  } catch { /* ignore */ }
-  try {
-    disposeAgentMcp?.();
-    disposeAgentMcp = null;
   } catch { /* ignore */ }
   try {
     disposeAgentIpc?.();

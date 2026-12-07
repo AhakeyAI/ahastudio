@@ -31,10 +31,9 @@ export function parsePostText(text: string): ParsedPostText {
   return { mentions, channelMentions, refs, isDone };
 }
 
-/** Whether `viewer` may read `post` (main + subscribed channels; blind posts only for their reviewer). */
+/** Whether `viewer` may read `post` (main + subscribed channels; legacy blind posts stay hidden from members). */
 export function canSeePost(post: SwarmPost, viewer: SwarmCaller, member: SwarmMember | null): boolean {
   if (viewer.role === 'coordinator' || viewer.role === 'user') return true;
-  if (viewer.role === 'blind-reviewer') return post.blindScopeMemberId === viewer.memberId;
   if (post.blindScopeMemberId) return false;
   return post.channel === SWARM_MAIN_CHANNEL || Boolean(member?.channels.includes(post.channel));
 }
@@ -49,7 +48,7 @@ export interface WakeResolution {
 
 /**
  * Who a post wakes (§5.2): `@name`, `@group` (`audit` -> `audit-1..k`), `@#channel` subscribers,
- * and `@all` only from the coordinator or person. Members never wake a blind reviewer.
+ * and `@all` only from the coordinator or person.
  */
 export function resolveWakeTargets(input: {
   author: SwarmCaller;
@@ -64,10 +63,6 @@ export function resolveWakeTargets(input: {
   let coordinator = false;
   const add = (member: SwarmMember, target: string) => {
     if (member.name === author.name) return;
-    if (member.roleKind === 'blind-reviewer' && author.role !== 'coordinator') {
-      skipped.push({ target, reason: 'blind reviewers can only be reached by the host and coordinator' });
-      return;
-    }
     if (member.lastOutcomeUnknown && !privileged) {
       // I4: after a lost turn the coordinator checks the evidence before anyone resumes it.
       skipped.push({ target, reason: `@${member.name}'s last turn has an unknown outcome; only the coordinator or the person can resume it` });

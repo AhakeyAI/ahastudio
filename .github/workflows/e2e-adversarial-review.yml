@@ -1,4 +1,4 @@
-name: E2E (Adversarial Review)
+name: Real-Git E2E
 
 on:
   push:

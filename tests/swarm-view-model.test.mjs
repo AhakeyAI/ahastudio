@@ -28,7 +28,7 @@ const at = '2026-12-05T10:00:00.000Z';
 const member = (name, extra = {}) => ({
   id: `m-${name}`, name, roleKind: 'member', state: 'waiting', cliId: 'codex', model: null, effort: null, readOnly: false,
   workspaceMode: 'worktree', cwd: `/w/${name}`, worktreePath: `/w/${name}`, branch: `aha/${name}`, channels: [], brief: `Build ${name}`,
-  pendingConflicts: [], pendingWakes: 0, lastOutcomeUnknown: false, lastError: null, lastTurnText: null, turnCount: 0,
+  pendingWakes: 0, lastOutcomeUnknown: false, lastError: null, lastTurnText: null, turnCount: 0,
   timelineHandle: `swarm:m-${name}`, createdAt: at, updatedAt: at, killedAt: null, ...extra,
 });
 const post = (seq, from, text, extra = {}) => ({
@@ -37,18 +37,13 @@ const post = (seq, from, text, extra = {}) => ({
 });
 const session = (extra = {}) => ({
   id: 'sw_1', mode: 'swarm', phase: 'executing', title: 'Demo', objective: 'Ship it', repoRootPath: '/repo', targetBranch: 'main',
-  integrationBranch: null, integrationWorktreePath: null, integrationBaseCommit: null, channels: [{ name: 'main' }], authorCliHistory: [],
-  landingGate: {
-    status: 'idle', headCommit: null, verificationId: null, blindReviewRequired: true, blindReviewMemberId: null, blindReviewStatus: 'none',
-    blindReviewCliId: null, blindReviewSingleCli: false, blindReviewFindings: [], blindReviewSummary: null, skipBlindReviewReason: null,
-    publishSummary: null, publishedCommit: null, publishedAt: null,
-  },
+  channels: [{ name: 'main' }],
   budget: { maxTurnsWarning: 200, totalTurns: 0, startedAt: at, warnedAt: null }, nextSeq: 1, lastSeq: 0, plan: null,
   createdAt: at, updatedAt: at, ...extra,
 });
 
-test('tasks and Threads come from the plan, then channels, then one group; blind reviewers stay out', () => {
-  const members = [member('api'), member('ui', { channels: ['web'] }), member('gate-review-1', { roleKind: 'blind-reviewer' }), member('old', { state: 'killed' })];
+test('tasks and Threads come from the plan, then channels, then one group', () => {
+  const members = [member('api'), member('ui', { channels: ['web'] }), member('old', { state: 'killed' })];
   const posts = [post(1, 'api', '@verifier working on it'), post(2, 'api', '@coordinator [done] API landed\nmore'), post(3, 'ui', 'wip')];
   const tasks = vm.deriveTasks(members, posts);
   assert.deepEqual(tasks.map((t) => [t.member.name, t.done, t.summary]), [['api', true, 'API landed'], ['ui', false, 'wip'], ['old', false, '已退场']]);
@@ -66,17 +61,15 @@ test('activity, host events, filters and post parsing', () => {
   assert.equal(vm.memberActivity(member('a', { state: 'killed' })), 'retired');
   assert.equal(vm.memberActivity(member('a', { state: 'stopped' })), 'stopped');
 
-  assert.deepEqual(vm.hostEvent(post(1, 'host', '[landed] @api → aha/run/x')), { kind: 'landed', label: '[landed]', tone: 'ok' });
-  assert.equal(vm.hostEvent(post(2, 'host', '@api @coordinator [sync conflict] files')).kind, 'sync');
-  assert.equal(vm.hostEvent(post(3, 'host', '@coordinator [verify] 集成分支 abc 宿主验证未通过')).tone, 'bad');
-  assert.deepEqual(vm.hostEvent(post(4, 'gate-review-1', '@coordinator [blind review PASS] ok', { blindScopeMemberId: 'm-g' })), { kind: 'blind', label: '[blind review PASS]', tone: 'ok' });
-  assert.equal(vm.hostEvent(post(5, 'api', '[landed] fake from a member')), null, 'members cannot forge host events');
+  assert.deepEqual(vm.hostEvent(post(1, 'host', '[blueprint] 蓝图待批准')), { kind: 'blueprint', label: '[blueprint]', tone: 'info' });
+  assert.equal(vm.hostEvent(post(2, 'host', '@coordinator [silent] @api 本轮一言不发')).kind, 'alert');
+  assert.equal(vm.hostEvent(post(3, 'host', '[some notice] heads up')).kind, 'notice');
+  assert.equal(vm.hostEvent(post(5, 'api', '[blueprint] fake from a member')), null, 'members cannot forge host events');
 
-  const posts = [post(1, 'api', 'hello @ui'), post(2, 'ui', 'secret', { blindScopeMemberId: 'm-g' }), post(3, 'ui', 'other', { channel: 'web' })];
-  const f = { query: '', channel: null, member: null, blind: 'all' };
+  const posts = [post(1, 'api', 'hello @ui'), post(2, 'ui', 'secret'), post(3, 'ui', 'other', { channel: 'web' })];
+  const f = { query: '', channel: null, member: null };
   assert.deepEqual(vm.filterPosts(posts, { ...f, member: 'ui' }).map((p) => p.seq), [1, 2, 3]);
-  assert.deepEqual(vm.filterPosts(posts, { ...f, blind: 'only' }).map((p) => p.seq), [2]);
-  assert.deepEqual(vm.filterPosts(posts, { ...f, blind: 'exclude', channel: 'web' }).map((p) => p.seq), [3]);
+  assert.deepEqual(vm.filterPosts(posts, { ...f, channel: 'web' }).map((p) => p.seq), [3]);
   assert.deepEqual(vm.filterPosts(posts, { ...f, query: '#2' }).map((p) => p.seq), [2]);
 
   const blocks = vm.parsePostBlocks('Fixed `a.ts` per #12 for @api, mail x@y.com and &#39;\n\n```ts\nconst a = 1;\n```\ntail');
@@ -105,27 +98,9 @@ test('mention graph counts directed @ up to the replay cursor; @all draws only w
   assert.equal(vm.hexRing(2).length, 12);
 });
 
-test('Landing Gate view separates P0/P1 blockers from P2 advice and confirms only a bound head', () => {
-  const verification = { id: 'v1', scope: 'run', snapshotOid: 'abc1234', status: 'passed', results: [] };
-  const s = session({
-    integrationBranch: 'aha/run/sw_1',
-    landingGate: {
-      ...session().landingGate, status: 'awaiting_confirmation', headCommit: 'abc1234', verificationId: 'v1', blindReviewStatus: 'passed',
-      blindReviewFindings: [{ severity: 'P2', location: 'a.ts:1', title: 'nit', evidence: 'e' }, { severity: 'P1', location: 'b.ts:2', title: 'bug', evidence: 'e' }],
-    },
-  });
-  const gate = vm.deriveGate(s, [verification], [post(1, 'host', '[landed] @api → x'), post(2, 'api', '[landed] not host')]);
-  assert.equal(gate.canConfirm, true);
-  assert.equal(gate.verification.status, 'passed');
-  assert.equal(gate.integration.landed, 1);
-  assert.deepEqual(gate.blind.blocking.map((f) => f.severity), ['P1']);
-  assert.deepEqual(gate.blind.advisory.map((f) => f.severity), ['P2']);
-  assert.equal(vm.deriveGate(session(), [], []).canConfirm, false);
-});
-
 test('snapshot pages merge by #seq and a lower host head starts over', () => {
   const page = (since, seqs, lastSeq = seqs.at(-1) ?? 0) => ({
-    session: session({ lastSeq }), members: [], verifications: [], readOnly: false, since,
+    session: session({ lastSeq }), members: [], readOnly: false, since,
     posts: seqs.map((seq) => post(seq, 'api', `p${seq}`)),
   });
   let detail = client.mergeSwarmDetail(undefined, page(0, [1, 2]));

@@ -672,7 +672,7 @@ export class WorkstreamService {
     if (caller.role !== 'orchestrator' && caller.role !== 'user') {
       throw new WorkstreamError('permission_denied', `@${caller.handle} 只能给 Orchestrator 发消息。`, { reason: 'permission_denied' });
     }
-    if (target.role === 'swarm-member' || target.role === 'blind-reviewer') {
+    if (target.role === 'swarm-member') {
       throw new WorkstreamError('operation_rejected', `@${target.handle} 是嵌套 Swarm 成员：请用 post_message @成员名 在 Swarm 看板上沟通。`);
     }
 
@@ -779,7 +779,7 @@ export class WorkstreamService {
     this.store.assertWritable(ws.id);
     const agent = this.resolveAgent(ws.id, args.sessionId ?? args.agentId);
     if (agent.role === 'orchestrator') throw new WorkstreamError('invalid_argument', 'Orchestrator 不能被归档。');
-    if (agent.role === 'swarm-member' || agent.role === 'blind-reviewer') {
+    if (agent.role === 'swarm-member') {
       throw new WorkstreamError('operation_rejected', `@${agent.handle} 属于嵌套 Swarm：请用 swarm(action="kill") 结束它。`);
     }
     if (agent.archived === 'computer-deleted') throw new WorkstreamError('agent_deleted', `@${agent.handle} 已归档且工作区已删除。`);
@@ -901,7 +901,7 @@ export class WorkstreamService {
       if (agent.renamedByUser) {
         throw new WorkstreamError('operation_rejected', `@${agent.handle} 的名字是人起的，不能覆盖。`, { reason: 'renamed_by_user' });
       }
-    } else if (agent.role === 'swarm-member' || agent.role === 'blind-reviewer') {
+    } else if (agent.role === 'swarm-member') {
       throw new WorkstreamError('operation_rejected', `@${agent.handle} 是嵌套 Swarm 成员，名字由 Swarm 维护。`);
     }
     const updated = this.store.updateAgent(caller.workstreamId, agent.id, { title, ...(byPerson ? { renamedByUser: true } : {}) });

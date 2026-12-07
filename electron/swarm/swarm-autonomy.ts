@@ -15,7 +15,7 @@ import type { SwarmMember, SwarmSession } from './swarm-types.js';
  * below `workspace-write`, which is already the strict unattended default.
  */
 export function effectiveMemberPolicy(session: SwarmSession, member: SwarmMember): AgentSessionPolicy {
-  if (member.readOnly || member.roleKind === 'blind-reviewer') return 'read-only';
+  if (member.readOnly) return 'read-only';
   const ceiling = session.memberCeiling?.policy ?? 'workspace-write';
   return ceiling === 'full-auto' && (member.policyCap ?? 'full-auto') === 'full-auto' ? 'full-auto' : 'workspace-write';
 }
@@ -25,7 +25,7 @@ export function memberNetwork(session: SwarmSession, member: SwarmMember): boole
   return effectiveMemberPolicy(session, member) === 'full-auto' && session.memberCeiling?.network === true;
 }
 
-/** Git work the host owns (I2) or that reaches other worktrees through the shared repository. */
+/** Mutating Git work members never run (the person reviews and merges) or that reaches other worktrees through the shared repository. */
 const HOST_OWNED_GIT = /\bgit(?:\.exe)?\s+(?:(?:-c\s+\S+|--no-pager|--no-optional-locks)\s+)*(commit|reset|rebase|checkout|switch|merge|push|pull|cherry-pick|revert|am|tag|worktree|clean|restore|update-ref|filter-branch|filter-repo|replace|gc|prune|remote|submodule|notes|branch\s+-[a-zA-Z]*[dDmMcC]|stash\s+(?:drop|clear|pop|apply|push|save)|stash\s*$|stash\s*[;&|])/;
 /** Options that point git at another repository or work tree. */
 const GIT_RETARGET = /\bgit(?:\.exe)?\s+(?:[^|;&]*\s)?(?:-C|--git-dir|--work-tree)(?:[\s=])/;
@@ -51,9 +51,9 @@ export interface AutonomyScope {
 }
 
 /**
- * Hard I1/I2 invariants that no Swarm member may cross at any tier and that can never be granted:
+ * Hard I1 invariants that no Swarm member may cross at any tier and that can never be granted:
  * staying inside the member's own worktree, not touching the main checkout or sibling worktrees,
- * leaving mutating Git commands to the host, and never escalating the sandbox.
+ * never running mutating Git commands (the person reviews and merges), and never escalating the sandbox.
  */
 export function hardBoundaryProblem(facts: PermissionRequestFacts, scope: Pick<AutonomyScope, 'worktreePath' | 'repoRootPath'>): string | null {
   const api = apiFor(scope.worktreePath);
@@ -81,7 +81,7 @@ export function hardBoundaryProblem(facts: PermissionRequestFacts, scope: Pick<A
     const command = facts.command?.trim();
     if (!command) return 'the command text is unavailable';
     const git = HOST_OWNED_GIT.exec(command);
-    if (git) return `"git ${git[1]!.trim()}" is done by the host (leave changes uncommitted; the coordinator syncs and lands them)`;
+    if (git) return `"git ${git[1]!.trim()}" is never run by agents (leave changes uncommitted; the person reviews and merges them)`;
     if (GIT_RETARGET.test(command)) return 'git must run on your own worktree (no -C, --git-dir or --work-tree)';
     for (const match of command.matchAll(PATH_TOKEN)) {
       const token = (match[1] ?? match[2] ?? match[3] ?? '').replace(/^[^\w.\\/~-]*(?=[A-Za-z]:|[\\/.])/, '').split('=').at(-1)!;

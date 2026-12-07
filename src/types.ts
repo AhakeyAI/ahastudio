@@ -332,6 +332,8 @@ export interface AgentSessionsApi {
   openHistory?: (opts: { threadId: string; policy: AgentSessionPolicy }) => AgentSessionResult<{ session: AgentSessionInfo }>;
   archiveHistory?: (opts: { threadId: string; archived: boolean }) => AgentSessionResult;
   onChanged: (cb: (sessions: AgentSessionInfo[]) => void) => () => void;
+  /** Live timeline patches for direct sessions (swarm/workstream members use their own channels). */
+  onTimelinePatch?: (cb: (patch: WorkerTimelinePatch) => void) => () => void;
 }
 
 export interface VibeMeetApi {
@@ -399,6 +401,8 @@ export interface VibeMeetApi {
   onDisplayChanged?: (cb: () => void) => () => void;
 
   shellPty: {
+    /** A companion CLI spawned a worktree terminal through terminal control; open a window for it. */
+    onCompanionPaneSpawned?: (cb: (event: { ptyId: string; cwd?: string; branch?: string | null; cliId?: string }) => void) => () => void;
     listClis: () => Promise<{ ok: true; clis: LocalCliInfo[] } | { ok: false; error: string }>;
     listShells: () => Promise<{ ok: true; shells: LocalCliInfo[]; defaultCwd: string } | { ok: false; error: string }>;
     create: (opts?: {
@@ -452,15 +456,6 @@ export interface VibeMeetApi {
   workspaceFs?: WorkspaceFsApi;
   agent?: AgentApi;
   agentHooks?: AgentHooksApi;
-  agentMcp?: {
-    status: () => Promise<{ ok: true; statuses: AgentMcpCliStatus[] } | { ok: false; error: string }>;
-    install: (opts: {
-      cliId: AgentMcpCliId;
-    }) => Promise<{ ok: true; status?: AgentMcpCliStatus } | { ok: false; error: string; status?: AgentMcpCliStatus }>;
-    uninstall: (opts: {
-      cliId: AgentMcpCliId;
-    }) => Promise<{ ok: true; status?: AgentMcpCliStatus } | { ok: false; error: string; status?: AgentMcpCliStatus }>;
-  };
   orchestrationSettings?: {
     get: () => Promise<OrchestrationSettings>;
     set: (
@@ -468,7 +463,6 @@ export interface VibeMeetApi {
     ) => Promise<{ ok: true; settings: OrchestrationSettings } | { ok: false; error: string }>;
     onChanged: (cb: () => void) => () => void;
   };
-  orchestration?: OrchestrationApi;
   agentSessions?: AgentSessionsApi;
   swarm?: SwarmApi;
   /** Workstreams platform (W2a); absent when disabled or in older preloads. */
@@ -738,27 +732,6 @@ export interface AgentApi {
   onFocusPane?: (cb: (payload: { ptyId: string }) => void) => () => void;
 }
 
-export type OrchestrationMessageType =
-  | 'status'
-  | 'dispatch'
-  | 'worker_done'
-  | 'merge_ready'
-  | 'escalation'
-  | 'handoff'
-  | 'decision_gate'
-  | 'question'
-  | 'heartbeat';
-
-export type OrchestrationMessagePriority = 'low' | 'normal' | 'high' | 'urgent';
-
-export type OrchestrationTaskStatus =
-  | 'pending'
-  | 'ready'
-  | 'dispatched'
-  | 'completed'
-  | 'failed'
-  | 'blocked';
-
 export type OrchestrationDispatchStatus =
   | 'pending'
   | 'dispatched'
@@ -828,81 +801,15 @@ export interface WorkerApprovalPayload {
   reason?: string | null;
 }
 
-export type OrchestrationWorkerReportOutcome =
-  | 'completed'
-  | 'failed'
-  | 'blocked'
-  | 'escalated'
-  | 'abandoned';
-
-export type OrchestrationGateStatus = 'pending' | 'resolved' | 'timeout';
-export type OrchestrationRunStatus = 'active' | 'completed' | 'failed' | 'stopped';
-export type OrchestrationCoordinatorStatus =
-  | 'idle'
-  | 'running'
-  | 'paused'
-  | 'completed'
-  | 'failed'
-  | 'stopped';
-export type OrchestrationQuestionStatus = 'pending' | 'answered' | 'closed';
-
-export interface OrchestrationRunRecord {
-  integrationIntent?: { target: string; commit: string } | null;
-  finalizedBatches?: Array<{ sourceHead: string; targetCommit: string; branch: string; members: Record<string, string> }>;
-  id: string;
-  objective: string;
-  status: OrchestrationRunStatus;
-  coordinatorHandle: string;
-  coordinatorPaneId: string | null;
-  consumerGeneration: number;
-  createdAt: string;
-  updatedAt: string;
-  endedAt: string | null;
-  integrationBranch?: string | null;
-  integrationWorktreePath?: string | null;
-  integrationBaseCommit?: string | null;
-  integrationBaseBranch?: string | null;
-  integrationRepoRootPath?: string | null;
-  integrationStatus?: OrchestrationRunIntegrationStatus;
-  integrationHeadCommit?: string | null;
-  finalizedCommit?: string | null;
-  runReviewBatchId?: string | null;
-  runReviewSnapshotOid?: string | null;
-  runReviewBaseCommit?: string | null;
-  runReviewStatus?: OrchestrationReviewStatus;
-  runReviewRound?: number;
-  runReviewFindings?: OrchestrationReviewFinding[];
-  reviewAutoAuthorized?: boolean;
-}
-
 export type OrchestrationReviewSeverity = 'P0' | 'P1' | 'P2';
-export type OrchestrationReviewVerdict = 'pass' | 'reject';
 export type OrchestrationReviewStatus = 'none' | 'pending' | 'passed' | 'rejected' | 'escalated';
 export type OrchestrationIntegrationStatus = 'none' | 'checked' | 'merged' | 'conflict' | 'skipped';
-export type OrchestrationRunIntegrationStatus = 'none' | 'active' | 'finalized' | 'conflict';
-
 export interface OrchestrationReviewFinding {
   severity: OrchestrationReviewSeverity;
   location: string;
   title: string;
   evidence: string;
   fix?: string;
-}
-
-export interface OrchestrationTaskContext {
-  background?: string;
-  constraints?: string[];
-  files?: string[];
-  acceptance?: string;
-}
-
-interface OrchestrationTaskContextInput {
-  taskContext?: OrchestrationTaskContext | null;
-  context?: string;
-  background?: string;
-  constraints?: string[];
-  files?: string[];
-  acceptance?: string;
 }
 
 export interface OrchestrationDispatchRecord {
@@ -1008,196 +915,6 @@ export interface OrchestrationDispatchRecord {
   staleWarningAt?: string | null;
 }
 
-export interface QueuedWorkerLaunch {
-  state: 'waiting' | 'claimed' | 'needs_reconciliation';
-  from: string;
-  coordinatorGeneration: number;
-  authorizedNetwork?: boolean;
-  requiresPaneMode?: boolean;
-  callerPaneId?: string;
-  callerCwd?: string;
-  baseBranch?: string;
-  agent: string;
-  role: string;
-  terminal?: string;
-  model?: string;
-  effort?: string;
-  taskKind?: OrchestrationTaskKind;
-  policy?: AgentSessionPolicy;
-  network?: boolean;
-  allowSubWorkers?: boolean;
-  userInitiated?: boolean;
-  worktree: boolean;
-  authorizeReviews: boolean;
-  reason?: string;
-}
-
-export interface OrchestrationTaskRecord {
-  codeDeps?: string[];
-  queuedLaunch?: QueuedWorkerLaunch;
-  workerLaunchIntent?: {
-    id: string;
-    state: 'starting' | 'needs_reconciliation';
-    cwd: string;
-    worktreePath: string | null;
-    branch: string | null;
-    repoRootPath: string | null;
-  };
-  id: string;
-  runId: string;
-  spec: string;
-  taskContext?: OrchestrationTaskContext | null;
-  taskTitle: string;
-  displayName: string;
-  deps: string[];
-  priority: OrchestrationMessagePriority;
-  status: OrchestrationTaskStatus;
-  blockedReason?: string | null;
-  singleShot?: boolean;
-  worktreePath: string | null;
-  createdAt: string;
-  updatedAt: string;
-}
-
-export interface OrchestrationTaskWithDispatch extends OrchestrationTaskRecord {
-  latestDispatch: OrchestrationDispatchRecord | null;
-}
-
-export interface OrchestrationGateRecord {
-  id: string;
-  taskId: string;
-  runId: string;
-  requesterDispatchId: string | null;
-  requesterHandle: string | null;
-  question: string;
-  options: string[];
-  status: OrchestrationGateStatus;
-  resolution: string | null;
-  createdAt: string;
-  resolvedAt: string | null;
-}
-
-export interface OrchestrationMessageRecord {
-  receipts?: Record<string, 'notified' | 'delivered' | 'replied'>;
-  id: string;
-  runId: string;
-  seq: number;
-  boardSeq?: number;
-  type: OrchestrationMessageType;
-  priority: OrchestrationMessagePriority;
-  fromHandle: string;
-  fromRole?: string;
-  toHandle: string;
-  mentions?: string[];
-  refs?: number[];
-  kind?: OrchestrationBoardPostKind;
-  subject: string;
-  body: string;
-  payload: string | null;
-  artifacts?: OrchestrationReportArtifacts | null;
-  threadId: string | null;
-  deliveredAt: string | null;
-  read: boolean;
-  createdAt: string;
-  lifecycleRejectedReason: string | null;
-}
-
-export interface OrchestrationReportFollowUp {
-  kind: 'send' | 'worker_start';
-  dispatchId?: string;
-  active?: boolean;
-}
-
-export interface OrchestrationExposedMessage {
-  id: string;
-  runId: string;
-  boardSeq?: number;
-  type: OrchestrationMessageType;
-  priority: OrchestrationMessagePriority;
-  fromHandle: string;
-  fromRole?: string;
-  toHandle: string;
-  mentions?: string[];
-  refs?: number[];
-  kind?: OrchestrationBoardPostKind;
-  subject: string;
-  body: string;
-  payload: string | null;
-  artifacts?: OrchestrationReportArtifacts | null;
-  threadId: string | null;
-  deliveredAt: string | null;
-  createdAt: string;
-  lifecycleRejectedReason: string | null;
-  followUp?: OrchestrationReportFollowUp;
-}
-
-export interface OrchestrationQuestionRecord {
-  messageId: string;
-  runId: string;
-  dispatchId: string;
-  fromHandle: string;
-  toHandle: string;
-  question: string;
-  options: string[];
-  status: OrchestrationQuestionStatus;
-  answerBody: string | null;
-  answerMessageId: string | null;
-  answeredBy: string | null;
-  createdAt: string;
-  answeredAt: string | null;
-}
-
-export interface OrchestrationCoordinatorRunRecord {
-  id: string;
-  runId: string;
-  spec: string;
-  status: OrchestrationCoordinatorStatus;
-  coordinatorHandle: string;
-  pollIntervalMs: number;
-  maxConcurrent: number;
-  startedAt: string;
-  endedAt: string | null;
-  error: string | null;
-}
-
-export type OrchestrationConfirmMode = 'chat-and-guard' | 'always-ui' | 'auto';
-export type OrchestrationPeerMessagingMode = 'controlled-p2p' | 'hub-only';
-export type OrchestrationBoardPostKind =
-  | 'brief'
-  | 'post'
-  | 'update'
-  | 'handoff'
-  | 'question'
-  | 'answer'
-  | 'report'
-  | 'approval'
-  | 'stall'
-  | 'system';
-
-export interface OrchestrationMemberCursor {
-  lastMentionReadSeq?: number;
-  lastReadSeq: number;
-  lastPostSeq: number;
-  lastDeliveredSeq: number;
-}
-
-export interface OrchestrationReportArtifacts {
-  branch?: string | null;
-  worktreePath?: string | null;
-  baseCommit?: string | null;
-  headCommit?: string | null;
-  snapshotOid?: string | null;
-  commitsAhead?: number;
-  uncommittedCount?: number;
-  changedFiles?: string[];
-  changedFileCount?: number;
-  reviewTier?: 'L0' | 'L1' | 'L2';
-  reviewTierReason?: string;
-  recommendedNextStep?: string;
-  reviewVerdict?: OrchestrationReviewVerdict;
-  reviewFindings?: OrchestrationReviewFinding[];
-}
-
 export type OrchestrationTaskKind =
   | 'architecture'
   | 'implementation'
@@ -1207,36 +924,13 @@ export type OrchestrationTaskKind =
   | 'research'
   | 'docs';
 
-export interface OrchestrationAgentProfile {
-  enabled?: boolean;
-  specialty?: string;
-  defaultModel?: string;
-  defaultEffort?: string;
-}
-
-export type OrchestrationReviewPolicySetting = 'auto' | 'strict' | 'coordinator';
-
 export interface OrchestrationSettings {
-  /** `auto` follows each repository's host verification settings. */
-  reviewPolicy: OrchestrationReviewPolicySetting;
-  reviewPolicyPinned?: true;
-  /** Opt-in local auto-publish (never pushes); only the settings UI changes it. */
-  autoPublish?: boolean;
   /** Swarm: main conversations start teams on their own (default on; `false` when off). */
   swarmAutoTeam?: false;
-  /** Swarm: end members and clean worktrees after publishing (default on; `false` when off). */
+  /** Swarm/Workstream: end members and remove clean worktrees when done (default on; `false` when off). */
   swarmAutoCleanup?: false;
   /** Workstreams platform (default on; `false` falls back to plain S2 conversations after a restart). */
   workstreamsEnabled?: false;
-  confirmBeforeDispatch: OrchestrationConfirmMode;
-  defaultWorktree: boolean;
-  peerMessagingMode?: OrchestrationPeerMessagingMode;
-  codexAppServerPilot?: boolean;
-  agentProfiles: Record<string, OrchestrationAgentProfile>;
-  /** Host verification per repository root key. */
-  verification?: Record<string, VerificationRepoConfig>;
-  /** Worker permission whitelist and unattended mode; absent means all defaults (off). */
-  permissionPolicy?: PermissionPolicySettings;
 }
 
 export interface PermissionPolicySettings {
@@ -1246,111 +940,10 @@ export interface PermissionPolicySettings {
   autoDenyAlertThreshold: number;
 }
 
-export interface VerificationCommandConfig {
-  name: string;
-  command: string;
-  timeoutMs: number;
-  required: boolean;
-}
-
-export interface VerificationRepoConfig {
-  policy: OrchestrationVerificationPolicy;
-  commands: VerificationCommandConfig[];
-  copyIgnored: string[];
-}
-
 export interface OrchestrationSettingsPatch {
-  reviewPolicy?: OrchestrationReviewPolicySetting;
-  autoPublish?: boolean;
   swarmAutoTeam?: boolean;
   swarmAutoCleanup?: boolean;
   workstreamsEnabled?: boolean;
-  confirmBeforeDispatch?: OrchestrationConfirmMode;
-  defaultWorktree?: boolean;
-  peerMessagingMode?: OrchestrationPeerMessagingMode;
-  codexAppServerPilot?: boolean;
-  agentProfiles?: Record<string, OrchestrationAgentProfile | null>;
-  verification?: { repoRootPath: string; config: VerificationRepoConfig | null };
-  permissionPolicy?: Partial<PermissionPolicySettings>;
-}
-
-export type AgentMcpCliId = 'claude' | 'codex' | 'antigravity' | 'grok' | 'gemini' | 'qwen' | 'opencode';
-export type AgentMcpInstallMode = 'launch-arg' | 'config';
-export type AgentMcpInstallState =
-  | 'launch-managed'
-  | 'not-installed'
-  | 'installed'
-  | 'outdated'
-  | 'conflict'
-  | 'error';
-
-export interface AgentMcpCliStatus {
-  cliId: AgentMcpCliId;
-  label: string;
-  mode: AgentMcpInstallMode;
-  configPath: string;
-  state: AgentMcpInstallState;
-  detail?: string;
-}
-
-export interface OrchestrationIdlePaneInfo {
-  ptyId: string;
-  cliId: string;
-  cwd: string | null;
-}
-
-export interface OrchestrationAgentRosterEntry {
-  headless?: boolean;
-  readOnlySandbox?: boolean;
-  activeWorkers?: number;
-  limitSignal?: 'usageLimited' | 'budgetLimited' | null;
-  availableModels?: readonly string[];
-  presetModels?: readonly string[];
-  effortLevels?: readonly string[];
-  cliDefaultModel?: string | null;
-  cliDefaultEffort?: string | null;
-  capabilitySummary?: string;
-  cliId: string;
-  label: string;
-  command: string;
-  installed: boolean;
-  enabled: boolean;
-  available: boolean;
-  specialty: string;
-  defaultModel: string | null;
-  defaultEffort: string | null;
-  hooksInstalled: boolean;
-  mcpMode: 'launch-arg' | 'config' | 'cli-fallback';
-  mcpReady: boolean;
-  idlePanes: OrchestrationIdlePaneInfo[];
-}
-
-export interface OrchestrationDispatchProposal {
-  deps?: string[];
-  codeDeps?: string[];
-  baseBranch?: string;
-  id: string;
-  coordinatorPaneId: string;
-  runId: string | null;
-  role: string;
-  task: string;
-  taskContext?: OrchestrationTaskContext | null;
-  planSummary: string;
-  requestedAgent: string;
-  resolvedAgent: string;
-  taskKind: OrchestrationTaskKind | null;
-  worktree: boolean;
-  model: string | null;
-  effort: string | null;
-  terminal: string | null;
-  policy?: AgentSessionPolicy | null;
-  network?: boolean | null;
-  allowSubWorkers?: boolean;
-  authorizeReviews?: boolean;
-  status: 'pending' | 'approved' | 'rejected' | 'expired';
-  createdAt: string;
-  resolvedAt: string | null;
-  reason?: string | null;
 }
 
 export type OrchestrationPersistenceStatus = 'ok' | 'write_failed' | 'recovered_from_backup' | 'state_unreadable' | 'read_only';
@@ -1365,215 +958,6 @@ export interface OrchestrationPersistenceHealth {
   since: string | null;
 }
 
-export interface OrchestrationSnapshot {
-  runs: OrchestrationRunRecord[];
-  tasks: OrchestrationTaskWithDispatch[];
-  dispatches: OrchestrationDispatchRecord[];
-  gates: OrchestrationGateRecord[];
-  messages: OrchestrationMessageRecord[];
-  questions: OrchestrationQuestionRecord[];
-  openApprovals?: WorkerApprovalPayload[];
-  openNativeQuestions?: WorkerNativeQuestionPayload[];
-  pendingProposals?: OrchestrationDispatchProposal[];
-  orchestrationModePanes?: string[];
-  memberCursorsByRun?: Record<string, Record<string, OrchestrationMemberCursor>>;
-  coordinatorRuns: OrchestrationCoordinatorRunRecord[];
-  activeCoordinatorRun: OrchestrationCoordinatorRunRecord | null;
-  currentRunByConsumer: Record<string, string>;
-  cleanupAttention?: OrchestrationCleanupAttention[];
-  persistenceHealth?: OrchestrationPersistenceHealth;
-  verifications?: OrchestrationVerificationRecord[];
-}
-
-export type OrchestrationVerificationPolicy = 'required' | 'advisory' | 'off';
-export type OrchestrationVerificationStatus = 'queued' | 'running' | 'passed' | 'failed' | 'error' | 'interrupted';
-
-export interface OrchestrationVerificationCommandResult {
-  name: string;
-  required: boolean;
-  exitCode: number | null;
-  durationMs: number;
-  timedOut: boolean;
-  outputTail: string;
-}
-
-/** A host-run verification of one snapshot; valid only for its `snapshotOid` and `configHash`. */
-export interface OrchestrationVerificationRecord {
-  id: string;
-  runId: string;
-  dispatchId: string | null;
-  scope: 'worker' | 'run';
-  snapshotOid: string;
-  configHash: string;
-  policy: OrchestrationVerificationPolicy;
-  status: OrchestrationVerificationStatus;
-  results: OrchestrationVerificationCommandResult[];
-  error?: string;
-  trigger: 'auto' | 'manual';
-  repoRootPath: string;
-  worktreeName: string | null;
-  createdAt: string;
-  startedAt: string | null;
-  endedAt: string | null;
-  announcedAt: string | null;
-  hostId: 'local';
-  actor: 'orchestrator' | 'coordinator' | 'person';
-}
-
-export type OrchestrationCleanupKind =
-  | 'worker.release'
-  | 'worker.stop_worktree'
-  | 'review_worktree.cleanup'
-  | 'run_branch.cleanup'
-  | 'verify_worktree.cleanup';
-
-/** A Git cleanup that stopped for a person, or keeps failing (`pending` after six attempts). */
-export interface OrchestrationCleanupAttention {
-  id: string;
-  kind: OrchestrationCleanupKind;
-  runId: string;
-  dispatchId?: string;
-  status: 'needs_attention' | 'pending';
-  worktreePath: string;
-  branch: string | null;
-  attempts: number;
-  lastError?: string;
-  updatedAt: number;
-  nextAttemptAt?: number;
-}
-
-export type RunOverviewLifecycle = 'working' | 'standby' | 'retired';
-export type RunOverviewStandby = 'dormant' | 'process' | 'terminal' | 'offline';
-
-export interface RunOverviewMember {
-  dispatchId: string;
-  taskId: string;
-  role: string;
-  cliId: string | null;
-  model: string | null;
-  branch: string | null;
-  stage: OrchestrationDispatchStage | null;
-  lifecycle: RunOverviewLifecycle;
-  standby: RunOverviewStandby | null;
-  resident: boolean;
-  failed: boolean;
-  reviewer: boolean;
-  canRetire: boolean;
-  canRelease: boolean;
-  lastPostSeq: number | null;
-}
-
-export interface RunOverviewThread {
-  skipReviewReason?: string;
-  reviewDecisionActor?: 'coordinator' | 'person';
-  taskId: string;
-  title: string;
-  role: string | null;
-  dispatchId: string | null;
-  taskStatus: string;
-  stage: OrchestrationDispatchStage | null;
-  reviewStatus: string;
-  reviewRound: number | null;
-  reviewerRoles: string[];
-  integrationStatus: string;
-  integratedTargetBranch?: string | null;
-  verification: RunOverviewVerification;
-  blockers: { approvals: number; questions: number; gates: number };
-  lastPostSeq: number | null;
-  screenshots: number;
-  updatedAt: string;
-}
-
-/** Latest host verification of a thread or the Run branch; `stale` = configuration or head changed. */
-export interface RunOverviewVerification {
-  status: OrchestrationVerificationStatus | 'none' | 'stale';
-  verificationId: string | null;
-  snapshotOid: string | null;
-  failed: string[];
-}
-
-export interface RunOverviewScreenshot {
-  assetId: string;
-  path: string;
-  caption: string;
-}
-
-export interface RunOverviewVisualPost {
-  boardSeq: number;
-  role: string;
-  subject: string;
-  createdAt: string;
-  shots: RunOverviewScreenshot[];
-}
-
-export interface RunOverviewFact {
-  seq: number;
-  kind: string;
-  at: string;
-  dispatchId: string | null;
-  role: string | null;
-  data: Record<string, string | number | boolean | null>;
-}
-
-/** Server-derived delivery overview of one run (`orchestration:run-overview`). */
-export interface OrchestrationRunOverview {
-  runId: string;
-  objective: string;
-  status: string;
-  integrationStatus: string | null;
-  headSeq: number;
-  generatedAt: string;
-  counts: Record<RunOverviewLifecycle, number>;
-  members: RunOverviewMember[];
-  threads: RunOverviewThread[];
-  visuals: RunOverviewVisualPost[];
-  cleanupAttention: OrchestrationCleanupAttention[];
-  handoffAttention: Array<{ id: string; sourceDispatchId: string; fromCli: string; toCli: string; cwd: string; reason: string | null; updatedAt: string }>;
-  facts: RunOverviewFact[];
-  runVerification: RunOverviewVerification;
-}
-
-export interface OrchestrationBoardAsset {
-  assetId: string;
-  mime: string;
-  bytes: number;
-  dataUrl: string;
-  caption: string;
-}
-
-export interface OrchestrationEvent {
-  reason: string;
-  runId?: string;
-  updatedAt: string;
-  snapshot: OrchestrationSnapshot;
-}
-
-export interface OrchestrationPaneSpawnedEvent {
-  ptyId: string;
-  runId: string;
-  taskId: string;
-  displayName?: string | null;
-  taskTitle?: string;
-  dispatchId?: string;
-  parentPaneId?: string | null;
-  cwd?: string;
-  worktreePath?: string | null;
-  branch?: string | null;
-  cliId?: string;
-  ownsWorktree?: boolean;
-  ownsPane?: boolean;
-  /** Set for app-server Workers: ptyId is the headless worker handle, not a terminal. */
-  headless?: boolean;
-}
-
-export interface OrchestrationPaneClosedEvent {
-  ptyId: string;
-  runId?: string;
-  taskId?: string;
-  dispatchId?: string;
-}
-
-// Mirrors electron/orchestration/worker-timeline.ts.
 export type WorkerTimelineTurnStatus = 'running' | 'completed' | 'interrupted' | 'failed';
 export type WorkerTimelineItemStatus = 'running' | 'completed' | 'failed' | 'declined';
 export type WorkerTimelineApprovalStatus = 'pending' | 'approved' | 'denied' | 'expired';
@@ -1695,660 +1079,6 @@ export interface WorkerTimelinePatch {
   turns: WorkerTimelineTurn[];
 }
 
-export type OrchestrationTaskShowResult = {
-  task: OrchestrationTaskRecord;
-  latestDispatch: OrchestrationDispatchRecord | null;
-  dispatches: OrchestrationDispatchRecord[];
-  gates: OrchestrationGateRecord[];
-};
-
-export type OrchestrationCoordinatorStatusResult = {
-  running: boolean;
-  runId: string | null;
-  coordinatorRun: OrchestrationCoordinatorRunRecord | null;
-  activeCoordinatorRun: OrchestrationCoordinatorRunRecord | null;
-  run: OrchestrationRunRecord | null;
-  taskCounts: {
-    total: number;
-    pending: number;
-    ready: number;
-    dispatched: number;
-    blocked: number;
-    completed: number;
-    failed: number;
-  };
-  activeDispatches: number;
-  pendingGates: number;
-};
-
-export type OrchestrationResult<T extends Record<string, unknown>> =
-  | ({ ok: true } & T)
-  | { ok: false; code: string; error: string; data?: Record<string, unknown> };
-
-export interface OrchestrationApi {
-  getSnapshot: (
-    opts?: { runId?: string }
-  ) => Promise<OrchestrationResult<{ snapshot: OrchestrationSnapshot }>>;
-  runCreate: (opts: {
-    id?: string;
-    objective: string;
-    from?: string;
-    paneId?: string;
-  }) => Promise<OrchestrationResult<{ run: OrchestrationRunRecord }>>;
-  runUse: (opts: {
-    takeOverQueue?: boolean;
-    id: string;
-    from?: string;
-    paneId?: string;
-  }) => Promise<OrchestrationResult<{ run: OrchestrationRunRecord }>>;
-  runCurrent: (
-    opts?: { from?: string }
-  ) => Promise<OrchestrationResult<{ run: OrchestrationRunRecord | null }>>;
-  runList: (
-    opts?: { status?: string }
-  ) => Promise<OrchestrationResult<{ runs: OrchestrationRunRecord[]; count: number }>>;
-  runShow: (opts: {
-    id: string;
-  }) => Promise<
-    OrchestrationResult<{
-      run: OrchestrationRunRecord;
-      tasks: OrchestrationTaskWithDispatch[];
-      gates: OrchestrationGateRecord[];
-    }>
-  >;
-  taskCreate: (opts: OrchestrationTaskContextInput & {
-    id?: string;
-    runId?: string;
-    from?: string;
-    spec: string;
-    taskTitle?: string;
-    displayName?: string;
-    deps?: string[];
-    codeDeps?: string[];
-    priority?: OrchestrationMessagePriority;
-    worktreePath?: string;
-  }) => Promise<OrchestrationResult<{ task: OrchestrationTaskRecord }>>;
-  taskList: (opts?: {
-    runId?: string;
-    from?: string;
-    status?: OrchestrationTaskStatus;
-    priority?: OrchestrationMessagePriority;
-  }) => Promise<OrchestrationResult<{ tasks: OrchestrationTaskWithDispatch[]; count: number }>>;
-  taskShow: (opts: {
-    id: string;
-  }) => Promise<OrchestrationResult<OrchestrationTaskShowResult>>;
-  taskUpdate: (opts: {
-    queueDecision?: 'cancel' | 'resume';
-    id: string;
-    status: OrchestrationTaskStatus;
-  }) => Promise<OrchestrationResult<{ task: OrchestrationTaskRecord }>>;
-  dispatch: (opts: {
-    taskId: string;
-    to?: string;
-    from?: string;
-    inject?: boolean;
-    dryRun?: boolean;
-  }) => Promise<
-    OrchestrationResult<{
-      dispatch: OrchestrationDispatchRecord | null;
-      injected: boolean;
-      dryRun?: boolean;
-      preamble?: string;
-    }>
-  >;
-  dispatchShow: (opts: {
-    taskId: string;
-    preamble?: boolean;
-  }) => Promise<OrchestrationResult<{ dispatch: OrchestrationDispatchRecord | null; preamble?: string }>>;
-  coordinatorStart: (opts?: {
-    runId?: string;
-    spec?: string;
-    from?: string;
-    pollIntervalMs?: number;
-    maxConcurrent?: number;
-    autoSpawnWorkers?: boolean;
-    workerCliId?: string;
-    cwd?: string;
-    /** Existing panes the coordinator may use; omit to allow any idle agent pane. */
-    workerPaneIds?: string[];
-  }) => Promise<
-    OrchestrationResult<{
-      coordinatorRun: OrchestrationCoordinatorRunRecord;
-      runId: string;
-      status: 'running';
-    }>
-  >;
-  coordinatorStop: () => Promise<
-    OrchestrationResult<{ runId: string; coordinatorRunId: string; stopped: boolean }>
-  >;
-  coordinatorTick: (
-    opts?: { runId?: string; workerPaneIds?: string[] }
-  ) => Promise<OrchestrationResult<{ converged: boolean; runId: string }>>;
-  coordinatorStatus: (
-    opts?: { runId?: string }
-  ) => Promise<OrchestrationResult<OrchestrationCoordinatorStatusResult>>;
-  send: (opts: {
-    from?: string;
-    to: string;
-    type?: OrchestrationMessageType;
-    priority?: OrchestrationMessagePriority;
-    subject: string;
-    body?: string;
-    payload?: string | Record<string, unknown> | null;
-    runId?: string;
-    threadId?: string;
-  }) => Promise<
-    OrchestrationResult<{
-      message: OrchestrationExposedMessage;
-      messages?: OrchestrationExposedMessage[];
-      recipients?: string[];
-    }>
-  >;
-  workerDone: (opts: {
-    from?: string;
-    taskId?: string;
-    dispatchId?: string;
-    outcome?: OrchestrationWorkerReportOutcome;
-    summary?: string;
-  }) => Promise<
-    OrchestrationResult<{
-      message: OrchestrationExposedMessage;
-      task: OrchestrationTaskRecord;
-      dispatch: OrchestrationDispatchRecord;
-    }>
-  >;
-  workerStart?: (opts: OrchestrationTaskContextInput & {
-    from?: string;
-    runId?: string;
-    taskId?: string;
-    spec?: string;
-    taskTitle?: string;
-    codeDeps?: string[];
-    deps?: string[];
-    priority?: OrchestrationMessagePriority;
-    cliId?: string;
-    agent?: string;
-    model?: string;
-    effort?: string;
-    terminal?: string;
-    retryOfDispatchId?: string;
-    readOnly?: boolean;
-    policy?: AgentSessionPolicy;
-    network?: boolean;
-    allowSubWorkers?: boolean;
-    worktree?: string | boolean;
-    noWorktree?: boolean;
-    branch?: string;
-    baseBranch?: string;
-    name?: string;
-    cwd?: string;
-    callerCwd?: string;
-    keepOpen?: boolean;
-  }) => Promise<
-    OrchestrationResult<{
-      dispatch: OrchestrationDispatchRecord;
-      task: OrchestrationTaskRecord;
-      run: OrchestrationRunRecord;
-      ptyId: string | null;
-      worktreePath: string | null;
-      branch: string | null;
-      ownsWorktree: boolean;
-      ownsPane: boolean;
-    }>
-  >;
-  workerList?: (opts?: {
-    runId?: string;
-    from?: string;
-    parent?: string;
-    status?: OrchestrationDispatchStatus;
-    stage?: OrchestrationDispatchStage;
-    includeReleased?: boolean;
-  }) => Promise<OrchestrationResult<{ dispatches: OrchestrationDispatchRecord[]; count: number }>>;
-  workerShow?: (opts: {
-    dispatchId?: string;
-    worker?: string;
-    taskId?: string;
-  }) => Promise<
-    OrchestrationResult<{
-      dispatch: OrchestrationDispatchRecord;
-      task: OrchestrationTaskRecord | null;
-      openApprovals: WorkerApprovalPayload[];
-    }>
-  >;
-  workerRead?: (opts: {
-    dispatchId?: string;
-    worker?: string;
-    taskId?: string;
-    cursor?: number;
-    limit?: number;
-    screen?: boolean;
-  }) => Promise<
-    OrchestrationResult<{
-      ptyId: string;
-      dispatchId: string;
-      screen: boolean;
-      text: string;
-      cursor: number;
-      nextCursor: number;
-      hasMore: boolean;
-      alive: boolean;
-      archived: boolean;
-    }>
-  >;
-  workerTimelineGet?: (opts: {
-    dispatchId?: string;
-    workerHandle?: string;
-  }) => Promise<OrchestrationResult<{ timeline: WorkerTimelineSnapshot | null }>>;
-  workerSteer?: (opts: { dispatchId: string; expectedTurnId: string; text: string }) => Promise<OrchestrationResult<{ turnId: string }>>;
-  workerInterrupt?: (opts: {
-    dispatchId?: string;
-    worker?: string;
-    taskId?: string;
-  }) => Promise<OrchestrationResult<{ dispatch: OrchestrationDispatchRecord; interrupted: boolean }>>;
-  /** Changes a live headless Worker's permission tier or network access; its next turn runs with them. */
-  workerUpdateControls?: (opts: {
-    dispatchId?: string;
-    worker?: string;
-    taskId?: string;
-    policy?: AgentSessionPolicy;
-    network?: boolean;
-  }) => Promise<
-    OrchestrationResult<{ dispatch: OrchestrationDispatchRecord; policy: AgentSessionPolicy; network: boolean }>
-  >;
-  workerKeepOpen?: (opts: {
-    dispatchId?: string;
-    worker?: string;
-    taskId?: string;
-    keepOpen?: boolean;
-  }) => Promise<OrchestrationResult<{ dispatch: OrchestrationDispatchRecord; retained: boolean }>>;
-  /** Desktop user only: re-check a stopped cleanup, or stop tracking it without touching Git. */
-  cleanupResolve?: (opts: { entryId: string; action: 'recheck' | 'dismiss' }) => Promise<
-    OrchestrationResult<{ status: 'done' | 'pending' | 'needs_attention' | 'dismissed'; lastError?: string }>
-  >;
-  /** Desktop user only: releases a resident Worker kept after integration. */
-  workerRetire?: (opts: { dispatchId: string }) => Promise<
-    OrchestrationResult<{ dispatch: OrchestrationDispatchRecord; closedPane: boolean; removedWorktree: boolean; removedBranch?: boolean }>
-  >;
-  runOverview?: (opts: { runId: string }) => Promise<OrchestrationResult<{ overview: OrchestrationRunOverview | null }>>;
-  boardAsset?: (opts: { runId: string; assetId: string }) => Promise<OrchestrationResult<{ asset: OrchestrationBoardAsset }>>;
-  workerRelease?: (opts: {
-    dispatchId?: string;
-    worker?: string;
-    taskId?: string;
-    keepPane?: boolean;
-    keepWorktree?: boolean;
-    force?: boolean;
-  }) => Promise<
-    OrchestrationResult<{
-      dispatch: OrchestrationDispatchRecord;
-      closedPane: boolean;
-      removedWorktree: boolean;
-    }>
-  >;
-  workerStop?: (opts: {
-    dispatchId?: string;
-    worker?: string;
-    taskId?: string;
-    reason?: string;
-    removeWorktree?: boolean;
-    force?: boolean;
-  }) => Promise<
-    OrchestrationResult<{
-      dispatch: OrchestrationDispatchRecord;
-      closedPane: boolean;
-      removedWorktree: boolean;
-    }>
-  >;
-  workerAbandon?: (opts: {
-    dispatchId?: string;
-    worker?: string;
-    taskId?: string;
-    reason?: string;
-  }) => Promise<
-    OrchestrationResult<{
-      dispatch: OrchestrationDispatchRecord;
-      task: OrchestrationTaskRecord;
-      warning: string;
-    }>
-  >;
-  reset?: (opts: {
-    historyOnly?: boolean;
-    discardRunId?: string;
-    all?: boolean;
-    tasks?: boolean;
-    messages?: boolean;
-  }) => Promise<
-    OrchestrationResult<{
-      reset: 'all' | 'tasks' | 'messages';
-      retained?: Array<{ id: string; reason: string }>;
-      removed: {
-        runs: number;
-        tasks: number;
-        dispatches: number;
-        gates: number;
-        messages: number;
-      };
-    }>
-  >;
-  approve?: (opts: {
-    id: string;
-    dispatchId?: string;
-    from?: string;
-    reason?: string;
-    updatedInput?: Record<string, unknown>;
-  }) => Promise<OrchestrationResult<{ approval: WorkerApprovalPayload }>>;
-  deny?: (opts: {
-    id: string;
-    dispatchId?: string;
-    from?: string;
-    reason?: string;
-  }) => Promise<OrchestrationResult<{ approval: WorkerApprovalPayload }>>;
-  /** Answers (or, with `answers: null`, skips) a headless Worker's native question. */
-  workerAnswerQuestion?: (opts: {
-    id: string;
-    dispatchId?: string;
-    answers: Record<string, string[]> | null;
-  }) => Promise<OrchestrationResult<{ question: WorkerNativeQuestionPayload }>>;
-  check: (opts?: {
-    from?: string;
-    runId?: string;
-    unread?: boolean;
-    peek?: boolean;
-    all?: boolean;
-    wait?: boolean;
-    timeoutMs?: number;
-    types?: OrchestrationMessageType[];
-    ack?: string;
-    holdAck?: boolean;
-    format?: boolean;
-    requestId?: string;
-  }) => Promise<
-    OrchestrationResult<{
-      mailbox: string;
-      runId?: string;
-      dispatchId?: string;
-      deliveryId: string | null;
-      acknowledged: string | null;
-      replayed: boolean;
-      messages: OrchestrationExposedMessage[];
-      count: number;
-      timedOut: boolean;
-      cancelled: boolean;
-      connectionLost: boolean;
-      formatted?: string;
-    }>
-  >;
-  inbox: (opts?: {
-    from?: string;
-    runId?: string;
-    limit?: number;
-    types?: OrchestrationMessageType[];
-    unreadOnly?: boolean;
-  }) => Promise<
-    OrchestrationResult<{
-      mailbox: string;
-      messages: OrchestrationExposedMessage[];
-      count: number;
-    }>
-  >;
-  ask: (opts: {
-    from?: string;
-    to?: string;
-    question?: string;
-    options?: string[];
-    wait?: boolean;
-    timeoutMs?: number;
-    resume?: string;
-    dispatchId?: string;
-    runId?: string;
-    requestId?: string;
-  }) => Promise<
-    OrchestrationResult<{
-      messageId: string;
-      threadId: string;
-      answer: string | null;
-      answerMessageId?: string | null;
-      pending: boolean;
-      timedOut: boolean;
-      cancelled: boolean;
-      connectionLost: boolean;
-    }>
-  >;
-  cancelWait: (opts: { requestId: string }) => Promise<OrchestrationResult<{ cancelled: boolean }>>;
-  reply: (opts: {
-    id: string;
-    body: string;
-    from?: string;
-  }) => Promise<
-    OrchestrationResult<{
-      message: OrchestrationExposedMessage;
-      question?: OrchestrationQuestionRecord;
-      duplicate?: boolean;
-    }>
-  >;
-  gateCreate: (opts: {
-    taskId: string;
-    question: string;
-    options?: string[];
-    from?: string;
-  }) => Promise<OrchestrationResult<{ gate: OrchestrationGateRecord }>>;
-  gateResolve: (opts: {
-    id: string;
-    resolution: string;
-  }) => Promise<OrchestrationResult<{ gate: OrchestrationGateRecord }>>;
-  gateList: (opts?: {
-    runId?: string;
-    taskId?: string;
-    status?: OrchestrationGateStatus;
-  }) => Promise<OrchestrationResult<{ gates: OrchestrationGateRecord[]; count: number }>>;
-  setPaneMode?: (opts: {
-    ptyId: string;
-    enabled: boolean;
-  }) => Promise<OrchestrationResult<{ ptyId: string; enabled: boolean }>>;
-  listAgents?: (opts?: {
-    callerPaneId?: string;
-  }) => Promise<OrchestrationResult<{ agents: OrchestrationAgentRosterEntry[] }>>;
-  delegateTask?: (opts: OrchestrationTaskContextInput & {
-    proposalId?: string;
-    from?: string;
-    runId?: string;
-    role?: string;
-    task?: string;
-    reviewOf?: string;
-    reviewRun?: boolean | string;
-    reviewFocus?: string;
-    authorizeReviews?: boolean;
-    agent?: string;
-    deps?: string[];
-    codeDeps?: string[];
-    baseBranch?: string;
-    taskKind?: OrchestrationTaskKind;
-    worktree?: boolean;
-    model?: string;
-    effort?: string;
-    terminal?: string;
-    policy?: AgentSessionPolicy;
-    network?: boolean;
-    allowSubWorkers?: boolean;
-    callerCwd?: string;
-    userInitiated?: boolean;
-    confirmed?: boolean;
-    planSummary?: string;
-    requestId?: string;
-  }) => Promise<
-    OrchestrationResult<{
-      status: 'started' | 'confirmation_required' | 'rejected' | 'queued';
-      role?: string;
-      agent?: string;
-      selectionReason?: string;
-      fallbackFrom?: string | null;
-      message?: string;
-      dispatch?: OrchestrationDispatchRecord;
-      task?: OrchestrationTaskRecord;
-      run?: OrchestrationRunRecord;
-      ptyId?: string | null;
-      worktreePath?: string | null;
-      branch?: string | null;
-      proposal?: OrchestrationDispatchProposal;
-    }>
-  >;
-  proposalApprove?: (opts: {
-    id: string;
-    agent?: string;
-    worktree?: boolean;
-    model?: string | null;
-    effort?: string | null;
-    policy?: AgentSessionPolicy | null;
-    network?: boolean | null;
-    allowSubWorkers?: boolean;
-    authorizeReviews?: boolean;
-  }) => Promise<
-    OrchestrationResult<{
-      proposal: OrchestrationDispatchProposal;
-      dispatch?: OrchestrationDispatchRecord;
-      task?: OrchestrationTaskRecord;
-      run?: OrchestrationRunRecord;
-      ptyId?: string;
-      worktreePath?: string | null;
-      branch?: string | null;
-    }>
-  >;
-  proposalReject?: (opts: {
-    id: string;
-    reason?: string;
-  }) => Promise<OrchestrationResult<{ proposal: OrchestrationDispatchProposal }>>;
-  workerDiff?: (opts: {
-    dispatchId?: string;
-    worker?: string;
-    taskId?: string;
-    files?: string[];
-    maxDiffBytes?: number;
-  }) => Promise<
-    OrchestrationResult<{
-      isGitRepo: boolean;
-      branch: string | null;
-      snapshotOid: string | null;
-      changedFiles: string[];
-      diffStat: string;
-      diff: string;
-      recommendedReviewTier: 'L0' | 'L1' | 'L2';
-      tierReason: string;
-      dispatchId: string;
-      role: string;
-      reviewStatus: string;
-      integrationStatus: string;
-    }>
-  >;
-  workerIntegrate?: (opts: {
-    dispatchId?: string;
-    worker?: string;
-    taskId?: string;
-    mode?: 'check' | 'squash' | 'merge';
-    targetBranch?: 'main' | 'integration' | 'auto';
-    skipReviewReason?: string;
-    expectedSnapshotOid?: string;
-    commitMessage?: string;
-    releaseAfter?: boolean;
-    deleteBranch?: boolean;
-    keepResident?: boolean;
-    force?: boolean;
-  }) => Promise<
-    OrchestrationResult<{
-      integrated: boolean;
-      noChanges: boolean;
-      clean: boolean;
-      targetBranch: string | null;
-      usedRunIntegrationBranch: boolean;
-      released?: boolean;
-      resident?: boolean;
-      changedFiles: string[];
-      conflictFiles: string[];
-      message: string;
-      recommendedNextStep?: string;
-    }>
-  >;
-  /** Queues host verification of a Worker snapshot or (`run`) the Run integration branch head. */
-  verificationStart?: (opts: { dispatchId?: string; run?: boolean; runId?: string }) => Promise<
-    OrchestrationResult<{ verification: OrchestrationVerificationRecord }>
-  >;
-  runDiff?: (opts?: {
-    runId?: string;
-    files?: string[];
-    maxDiffBytes?: number;
-  }) => Promise<
-    OrchestrationResult<{
-      runId: string;
-      hasIntegratedChanges: boolean;
-      integrationStatus: string;
-      integrationBranch: string | null;
-      runReviewStatus: string;
-      changedFiles: string[];
-      diffStat: string;
-    }>
-  >;
-  reconcilePublication?: (opts: { runId: string; expectedCommit: string; acceptUnpublished?: boolean }) => Promise<OrchestrationResult<{ message: string }>>;
-  runFinalize?: (opts?: {
-    runId?: string;
-    mode?: 'check' | 'squash' | 'merge';
-    skipReviewReason?: string;
-    expectedSnapshotOid?: string;
-    commitMessage?: string;
-    deleteBranch?: boolean;
-    keepWorktree?: boolean;
-    force?: boolean;
-  }) => Promise<
-    OrchestrationResult<{
-      runId: string;
-      integrated: boolean;
-      noChanges: boolean;
-      clean: boolean;
-      targetBranch: string | null;
-      integrationBranch: string;
-      removedWorktree: boolean;
-      removedBranch: boolean;
-      conflictFiles: string[];
-      message: string;
-    }>
-  >;
-  runSetAutoReview?: (opts: {
-    runId: string;
-    enabled: boolean;
-  }) => Promise<OrchestrationResult<{ run: OrchestrationRunRecord }>>;
-  boardPost?: (opts: {
-    runId?: string;
-    text: string;
-    kind?: OrchestrationBoardPostKind;
-    subject?: string;
-  }) => Promise<
-    OrchestrationResult<{
-      post: OrchestrationExposedMessage;
-      boardSeq: number;
-      headSeq: number;
-      woke: string[];
-      escalatedToCoordinator?: boolean;
-    }>
-  >;
-  boardRead?: (opts?: {
-    runId?: string;
-    since?: number;
-    seqs?: number[];
-    limit?: number;
-  }) => Promise<
-    OrchestrationResult<{
-      runId: string;
-      headSeq: number;
-      lastReadSeq: number;
-      posts: OrchestrationExposedMessage[];
-      formatted: string;
-      teamSummary: string;
-    }>
-  >;
-  onEvent: (cb: (event: OrchestrationEvent) => void) => () => void;
-  onPaneSpawned: (cb: (event: OrchestrationPaneSpawnedEvent) => void) => () => void;
-  onPaneClosed: (cb: (event: OrchestrationPaneClosedEvent) => void) => () => void;
-  onWorkerTimelinePatch?: (cb: (patch: WorkerTimelinePatch) => void) => () => void;
-}
-
 export interface TerminalRestoreEvent {
   ptyId: string;
   sequence?: number;
@@ -2415,7 +1145,7 @@ export interface PersistedWorkspaceState {
 // Swarm 2.0 — mirrors electron/swarm/swarm-types.ts and electron/swarm/swarm-view.ts.
 
 export type SwarmMode = 'swarm' | 'teamwork';
-export type SwarmPhase = 'scoping' | 'executing' | 'landing' | 'completed';
+export type SwarmPhase = 'scoping' | 'executing' | 'completed';
 export type SwarmMemberState = 'working' | 'waiting' | 'stopped' | 'killed';
 
 export interface SwarmPlanThread {
@@ -2434,24 +1164,6 @@ export interface SwarmPlan {
   approvedBy: 'person' | null;
 }
 
-export interface SwarmLandingGate {
-  status: 'idle' | 'verifying' | 'blind_reviewing' | 'ready' | 'awaiting_confirmation' | 'published';
-  headCommit: string | null;
-  verificationId: string | null;
-  blindReviewRequired: boolean;
-  blindReviewMemberId: string | null;
-  blindReviewStatus: 'none' | 'running' | 'passed' | 'rejected' | 'skipped';
-  blindReviewCliId: string | null;
-  blindReviewSingleCli: boolean;
-  blindReviewFindings: OrchestrationReviewFinding[];
-  blindReviewSummary: string | null;
-  blindReviewNudges?: number;
-  skipBlindReviewReason: string | null;
-  publishSummary: string | null;
-  publishedCommit: string | null;
-  publishedAt: string | null;
-}
-
 export interface SwarmChannel {
   name: string;
   topic: string;
@@ -2468,12 +1180,7 @@ export interface SwarmSessionView {
   objective: string;
   repoRootPath: string;
   targetBranch: string;
-  integrationBranch: string | null;
-  integrationWorktreePath: string | null;
-  integrationBaseCommit: string | null;
   channels: SwarmChannel[];
-  authorCliHistory: string[];
-  landingGate: SwarmLandingGate;
   budget: { maxTurnsWarning: number; totalTurns: number; startedAt: string; warnedAt: string | null };
   nextSeq: number;
   lastSeq: number;
@@ -2488,7 +1195,7 @@ export interface SwarmSessionView {
 export interface SwarmMemberView {
   id: string;
   name: string;
-  roleKind: 'member' | 'blind-reviewer';
+  roleKind: 'member';
   state: SwarmMemberState;
   cliId: string;
   model: string | null;
@@ -2502,7 +1209,6 @@ export interface SwarmMemberView {
   branch: string | null;
   channels: string[];
   brief: string;
-  pendingConflicts: string[];
   pendingWakes: number;
   lastOutcomeUnknown: boolean;
   lastError: string | null;
@@ -2525,7 +1231,6 @@ export interface SwarmPost {
   refs: number[];
   isDone: boolean;
   replyToSeq?: number;
-  blindScopeMemberId?: string;
   createdAt: string;
 }
 
@@ -2537,7 +1242,6 @@ export interface SwarmSummaryView {
   objective: string;
   repoRootPath: string;
   coordinatorSessionId: string | null;
-  gateStatus: SwarmLandingGate['status'];
   memberCount: number;
   activeCount: number;
   lastSeq: number;
@@ -2550,7 +1254,6 @@ export interface SwarmSnapshotView {
   members: SwarmMemberView[];
   posts: SwarmPost[];
   since: number;
-  verifications: OrchestrationVerificationRecord[];
   readOnly: boolean;
 }
 
@@ -2563,9 +1266,7 @@ export interface SwarmApi {
   unbind: (opts: { sessionId: string }) => SwarmResult;
   approvePlan: (opts: { swarmId: string; proposedAt: string }) => SwarmResult;
   post: (opts: { swarmId: string; text: string; channel?: string; replyTo?: number }) => SwarmResult<{ seq: number; woke: string[] }>;
-  memberAction: (opts: { swarmId: string; name: string; action: 'sync' | 'land' | 'kill'; force?: boolean }) => SwarmResult<{ result: Record<string, unknown> }>;
-  verify: (opts: { swarmId: string; scope: 'member' | 'integration'; name?: string }) => SwarmResult<{ verificationId: string }>;
-  confirmPublish: (opts: { swarmId: string; headCommit: string }) => SwarmResult<{ landingGate: SwarmLandingGate }>;
+  memberAction: (opts: { swarmId: string; name: string; action: 'kill'; force?: boolean }) => SwarmResult<{ result: Record<string, unknown> }>;
   memberTimeline: (opts: { swarmId: string; memberId: string }) => SwarmResult<{ timeline: WorkerTimelineSnapshot | null }>;
   onChanged: (cb: (event: { swarmId: string; reason: string }) => void) => () => void;
   onMemberTimelinePatch: (cb: (patch: WorkerTimelinePatch) => void) => () => void;
@@ -2573,7 +1274,7 @@ export interface SwarmApi {
 
 // Workstreams (W2a) — mirrors electron/workstream/workstream-types.ts and workstream-view.ts.
 export type WorkstreamTaskStatus = 'todo' | 'in_progress' | 'in_review' | 'done' | 'canceled';
-export type WorkstreamAgentRole = 'orchestrator' | 'task-agent' | 'swarm-member' | 'blind-reviewer' | 'listener';
+export type WorkstreamAgentRole = 'orchestrator' | 'task-agent' | 'swarm-member' | 'listener';
 export type WorkstreamTaskFieldValue = string | number | boolean | null;
 
 export interface WorkstreamRepoBinding {
@@ -2587,7 +1288,6 @@ export interface WorkstreamRepoBinding {
 
 export interface WorkstreamAutonomyConfig {
   isolateWritableTasks: boolean;
-  defaultBlindReview: boolean;
   memberCeiling: { policy: AgentSessionPolicy; network: boolean };
   autoTeamForComplexTasks: boolean;
   autoCleanupAfterPublish: boolean;
@@ -2637,7 +1337,6 @@ export interface WorkstreamTask {
   assigneeAgentId: string | null;
   swarmSessionId?: string | null;
   deliveryTarget: 'local-main' | 'pr-only' | 'none';
-  landingGate?: SwarmLandingGate | null;
   links: WorkstreamTaskLink[];
   createdBySessionId: string | null;
   createdAt: string;
@@ -2680,7 +1379,6 @@ export interface WorkstreamAgentView {
   lastTurnText: string | null;
   turnCount: number;
   pendingMessageCount: number;
-  pendingConflicts?: Array<{ path: string; kind?: string } | string>;
   pendingPermissions: Array<{ id: string; summary: string; reason: string; at: string }>;
   createdAt: string;
   updatedAt: string;

@@ -213,9 +213,6 @@ export function SwarmMemberSessionView({
   const retired = isStandalone ? wsAgent!.archived === 'computer-deleted' : member!.state === 'killed';
   const lastOutcomeUnknown = isStandalone ? wsAgent!.lastOutcomeUnknown : member!.lastOutcomeUnknown;
   const lastError = isStandalone ? wsAgent!.lastError : member!.lastError;
-  const pendingConflicts: string[] = isStandalone
-    ? (wsAgent?.pendingConflicts ?? []).map((c) => (typeof c === 'string' ? c : c.path))
-    : member!.pendingConflicts;
   const activity = isStandalone
     ? (wsAgent!.archived
       ? 'retired'
@@ -460,12 +457,10 @@ export function SwarmMemberSessionView({
               </div>
             )}
 
-            {(lastOutcomeUnknown || pendingConflicts.length > 0) && (
+            {lastOutcomeUnknown && (
               <div className="swarm-ms-alert ws-ms-alert-row">
                 <span>
-                  {lastOutcomeUnknown
-                    ? `上一轮结果未知：${lastError ?? '进程中途退出'}。宿主不会自动重发。`
-                    : `同步冲突：${pendingConflicts.join(', ')}`}
+                  {`上一轮结果未知：${lastError ?? '进程中途退出'}。宿主不会自动重发。`}
                 </span>
                 {isStandalone && lastOutcomeUnknown && (
                   <button type="button" className="swarm-mini-btn" disabled={readOnly || busyAction} onClick={() => void handleAckUnknown()}>

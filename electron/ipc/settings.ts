@@ -5,18 +5,11 @@ import {
   updateSettings,
   clearVoicePrint,
   normalizeOrchestrationSettings,
-  reviewPolicyFields,
-  type OrchestrationAgentProfile,
-  type OrchestrationConfirmMode,
-  type OrchestrationPeerMessagingMode,
   type OrchestrationSettings,
   type Settings,
   type VoicePrint,
   type XfyunAsrCredentials,
 } from '../store.js';
-import { isAbsolute } from 'node:path';
-import { parseVerificationRepoConfig, verificationRepoKey } from '../orchestration/verification-config.js';
-import { applyPermissionPolicyPatch, type PermissionPolicySettings } from '../orchestration/permission-policy.js';
 
 function broadcastVoiceConfigChanged(excludeWebContentsId?: number): void {
   for (const wc of webContents.getAllWebContents()) {
@@ -53,46 +46,16 @@ function broadcastOrchestrationSettingsChanged(): void {
 }
 
 export interface OrchestrationSettingsPatch {
-  reviewPolicy?: 'auto' | 'strict' | 'coordinator';
-  /** Opt-in local auto-publish after every machine gate passed; settings UI only (never MCP/HTTP/CLI). */
-  autoPublish?: boolean;
   swarmAutoTeam?: boolean;
   swarmAutoCleanup?: boolean;
   workstreamsEnabled?: boolean;
-  confirmBeforeDispatch?: OrchestrationConfirmMode;
-  defaultWorktree?: boolean;
-  peerMessagingMode?: OrchestrationPeerMessagingMode;
-  codexAppServerPilot?: boolean;
-  agentProfiles?: Record<string, OrchestrationAgentProfile | null>;
-  /** Sets (or with `config: null` removes) one repository's host verification settings. */
-  verification?: { repoRootPath: string; config: unknown };
-  /** Partial update of the Worker permission whitelist / unattended mode. */
-  permissionPolicy?: Partial<PermissionPolicySettings>;
 }
 
 const ORCHESTRATION_SETTING_KEYS = new Set([
-  'reviewPolicy',
-  'autoPublish',
   'swarmAutoTeam',
   'swarmAutoCleanup',
   'workstreamsEnabled',
-  'confirmBeforeDispatch',
-  'defaultWorktree',
-  'peerMessagingMode',
-  'codexAppServerPilot',
-  'agentProfiles',
-  'verification',
-  'permissionPolicy',
 ]);
-
-const ORCHESTRATION_PROFILE_KEYS = new Set([
-  'enabled',
-  'specialty',
-  'defaultModel',
-  'defaultEffort',
-]);
-
-const FORBIDDEN_PROFILE_IDS = new Set(['__proto__', 'constructor', 'prototype']);
 
 export function buildOrchestrationSettingsUpdate(
   patch: unknown,
@@ -110,159 +73,11 @@ export function buildOrchestrationSettingsUpdate(
 
   const next = normalizeOrchestrationSettings(current);
 
-  if (Object.prototype.hasOwnProperty.call(patchObj, 'reviewPolicy')) {
-    const policy = patchObj.reviewPolicy;
-    if (policy !== 'auto' && policy !== 'strict' && policy !== 'coordinator') return { ok: false, error: 'invalid reviewPolicy' };
-    delete next.reviewPolicyPinned;
-    Object.assign(next, reviewPolicyFields(policy));
-  }
-  if (Object.prototype.hasOwnProperty.call(patchObj, 'autoPublish')) {
-    if (typeof patchObj.autoPublish !== 'boolean') return { ok: false, error: 'autoPublish must be a boolean' };
-    if (patchObj.autoPublish) next.autoPublish = true;
-    else delete next.autoPublish;
-  }
   for (const key of ['swarmAutoTeam', 'swarmAutoCleanup', 'workstreamsEnabled'] as const) {
     if (!Object.prototype.hasOwnProperty.call(patchObj, key)) continue;
     if (typeof patchObj[key] !== 'boolean') return { ok: false, error: `${key} must be a boolean` };
     if (patchObj[key]) delete next[key];
     else next[key] = false;
-  }
-  if (Object.prototype.hasOwnProperty.call(patchObj, 'confirmBeforeDispatch')) {
-    const mode = patchObj.confirmBeforeDispatch;
-    if (mode !== 'chat-and-guard' && mode !== 'always-ui' && mode !== 'auto') {
-      return { ok: false, error: 'invalid confirmBeforeDispatch' };
-    }
-    next.confirmBeforeDispatch = mode;
-  }
-
-  if (Object.prototype.hasOwnProperty.call(patchObj, 'defaultWorktree')) {
-    if (typeof patchObj.defaultWorktree !== 'boolean') {
-      return { ok: false, error: 'defaultWorktree must be a boolean' };
-    }
-    next.defaultWorktree = patchObj.defaultWorktree;
-  }
-
-  if (Object.prototype.hasOwnProperty.call(patchObj, 'codexAppServerPilot')) {
-    if (typeof patchObj.codexAppServerPilot !== 'boolean') {
-      return { ok: false, error: 'codexAppServerPilot must be a boolean' };
-    }
-    next.codexAppServerPilot = patchObj.codexAppServerPilot;
-  }
-
-  if (Object.prototype.hasOwnProperty.call(patchObj, 'peerMessagingMode')) {
-    const mode = patchObj.peerMessagingMode;
-    if (mode !== 'controlled-p2p' && mode !== 'hub-only') {
-      return { ok: false, error: 'invalid peerMessagingMode' };
-    }
-    next.peerMessagingMode = mode;
-  }
-
-  if (Object.prototype.hasOwnProperty.call(patchObj, 'agentProfiles')) {
-    const rawProfiles = patchObj.agentProfiles;
-    if (typeof rawProfiles !== 'object' || rawProfiles === null || Array.isArray(rawProfiles)) {
-      return { ok: false, error: 'agentProfiles must be an object' };
-    }
-    const nextProfiles: Record<string, OrchestrationAgentProfile> = { ...next.agentProfiles };
-    for (const [rawCliId, rawProfile] of Object.entries(rawProfiles as Record<string, unknown>)) {
-      const cliId = rawCliId.trim();
-      if (
-        !cliId ||
-        cliId.length > 64 ||
-        FORBIDDEN_PROFILE_IDS.has(cliId) ||
-        !/^[a-zA-Z0-9._-]+$/.test(cliId)
-      ) {
-        return { ok: false, error: `invalid agent profile id: ${rawCliId}` };
-      }
-      if (rawProfile === null) {
-        delete nextProfiles[cliId];
-        continue;
-      }
-      if (typeof rawProfile !== 'object' || Array.isArray(rawProfile)) {
-        return { ok: false, error: `agentProfiles.${cliId} must be an object` };
-      }
-      const profileObj = rawProfile as Record<string, unknown>;
-      for (const field of Object.keys(profileObj)) {
-        if (!ORCHESTRATION_PROFILE_KEYS.has(field)) {
-          return { ok: false, error: `unknown agent profile field for ${cliId}: ${field}` };
-        }
-      }
-      const mergedProfile: OrchestrationAgentProfile = { ...(nextProfiles[cliId] ?? {}) };
-      if (Object.prototype.hasOwnProperty.call(profileObj, 'enabled')) {
-        if (profileObj.enabled === undefined) {
-          delete mergedProfile.enabled;
-        } else if (typeof profileObj.enabled !== 'boolean') {
-          return { ok: false, error: `agentProfiles.${cliId}.enabled must be a boolean` };
-        } else {
-          mergedProfile.enabled = profileObj.enabled;
-        }
-      }
-      for (const field of ['specialty', 'defaultModel', 'defaultEffort'] as const) {
-        if (!Object.prototype.hasOwnProperty.call(profileObj, field)) continue;
-        const value = profileObj[field];
-        if (value === undefined || value === null) {
-          delete mergedProfile[field];
-        } else if (typeof value !== 'string') {
-          return { ok: false, error: `agentProfiles.${cliId}.${field} must be a string` };
-        } else if (field === 'specialty') {
-          const collapsed = value.replace(/[\r\n]+/g, ' ').trim();
-          if (collapsed.length > 300) {
-            return { ok: false, error: `agentProfiles.${cliId}.specialty must be at most 300 characters` };
-          }
-          if (collapsed) mergedProfile.specialty = collapsed;
-          else delete mergedProfile.specialty;
-        } else if (field === 'defaultModel') {
-          const trimmed = value.trim();
-          if (trimmed) {
-            if (trimmed.length > 128 || trimmed.startsWith('-') || /[\s\r\n\0]/.test(trimmed)) {
-              return { ok: false, error: `invalid agentProfiles.${cliId}.defaultModel` };
-            }
-            mergedProfile.defaultModel = trimmed;
-          } else {
-            delete mergedProfile.defaultModel;
-          }
-        } else if (field === 'defaultEffort') {
-          const trimmed = value.trim();
-          if (trimmed) {
-            if (trimmed.length > 32 || /[\s\r\n\0]/.test(trimmed)) {
-              return { ok: false, error: `invalid agentProfiles.${cliId}.defaultEffort` };
-            }
-            mergedProfile.defaultEffort = trimmed;
-          } else {
-            delete mergedProfile.defaultEffort;
-          }
-        }
-      }
-      if (Object.keys(mergedProfile).length > 0) {
-        nextProfiles[cliId] = mergedProfile;
-      } else {
-        delete nextProfiles[cliId];
-      }
-    }
-    next.agentProfiles = nextProfiles;
-  }
-
-  if (Object.prototype.hasOwnProperty.call(patchObj, 'verification')) {
-    const raw = patchObj.verification as Record<string, unknown> | null;
-    const repoRootPath = raw && typeof raw === 'object' && typeof raw.repoRootPath === 'string' ? raw.repoRootPath.trim() : '';
-    if (!repoRootPath || repoRootPath.length > 1024 || repoRootPath.includes('\0') || !isAbsolute(repoRootPath)) {
-      return { ok: false, error: 'verification.repoRootPath must be an absolute path' };
-    }
-    const verification = { ...(next.verification ?? {}) };
-    const key = verificationRepoKey(repoRootPath);
-    if (raw!.config === null) {
-      delete verification[key];
-    } else {
-      const parsed = parseVerificationRepoConfig(raw!.config);
-      if (!parsed.ok) return { ok: false, error: parsed.error };
-      verification[key] = parsed.config;
-    }
-    next.verification = verification;
-  }
-
-  if (Object.prototype.hasOwnProperty.call(patchObj, 'permissionPolicy')) {
-    const result = applyPermissionPolicyPatch(next.permissionPolicy, patchObj.permissionPolicy);
-    if (!result.ok) return { ok: false, error: result.error };
-    next.permissionPolicy = result.policy;
   }
 
   return { ok: true, settings: normalizeOrchestrationSettings(next) };

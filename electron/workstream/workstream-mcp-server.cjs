@@ -31,18 +31,6 @@ const LINK_SCHEMA = {
 const FIELDS_SCHEMA = { type: 'object', description: 'Structured fields (string | number | boolean | null), e.g. priority, severity, dedupeKey.' };
 const STATUS_SCHEMA = { type: 'string', enum: ['todo', 'in_progress', 'in_review', 'done', 'canceled'] };
 
-const FINDING_SCHEMA = {
-  type: 'object',
-  properties: {
-    severity: { type: 'string', enum: ['P0', 'P1', 'P2'] },
-    location: { type: 'string', description: 'file:line' },
-    title: { type: 'string' },
-    evidence: { type: 'string' },
-    fix: { type: 'string' },
-  },
-  required: ['severity', 'location', 'title', 'evidence'],
-};
-
 const TOOL_DEFS = {
   CreateTask: {
     description: 'Create a Workstream task (TASK-N). Listeners may only file new proposals or alerts.',
@@ -309,21 +297,6 @@ const TOOL_DEFS = {
 function toolsFor(context) {
   const names = Array.isArray(context && context.tools) ? context.tools : [];
   return names.filter((name) => Object.prototype.hasOwnProperty.call(TOOL_DEFS, name)).map((name) => {
-    if (name === 'post_message' && context.role === 'blind-reviewer') {
-      return {
-        name,
-        description: 'Submit your single structured review verdict.',
-        inputSchema: {
-          type: 'object',
-          properties: {
-            text: { type: 'string' },
-            verdict: { type: 'string', enum: ['pass', 'reject'] },
-            findings: { type: 'array', items: FINDING_SCHEMA },
-          },
-          required: ['text', 'verdict', 'findings'],
-        },
-      };
-    }
     return { name, description: TOOL_DEFS[name].description, inputSchema: TOOL_DEFS[name].inputSchema };
   });
 }

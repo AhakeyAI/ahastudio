@@ -8,9 +8,7 @@ import { readdirSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-export const LONG_E2E_TESTS = new Set([
-  'orchestration-adversarial-review.test.mjs',
-]);
+export const LONG_E2E_TESTS = new Set(['workstream-swarm-git-e2e.test.mjs']);
 
 export function discoverTestFiles(testsDir) {
   return readdirSync(testsDir)

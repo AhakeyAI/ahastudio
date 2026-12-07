@@ -81,7 +81,6 @@ const answerSchema = z.object({
 const targetSchema = z.object({ id }).strict();
 // Matches MAX_SESSION_TITLE in src/lib/session-title.ts; the renderer checks it in characters first.
 const renameSchema = z.object({ id, title: z.string().max(400).refine((value) => [...value.trim()].length <= 80, '标题最多 80 个字') }).strict();
-const orchestrationSchema = z.object({ id, enabled: z.boolean() }).strict();
 const threadId = z.string().min(1).max(200).regex(/^[\w-]+$/u);
 const historySchema = z.object({
   cwd: absolutePath, search: z.string().max(200).optional(), archived: z.boolean().optional(),
@@ -103,7 +102,7 @@ const isInside = (root: string, path: string) => {
 /** Channels that change a session, start a provider process, or have an outside side effect. */
 const WRITE_CHANNELS: ReadonlySet<string> = new Set([
   'create', 'send', 'enqueue', 'unqueue', 'resume-queue', 'steer', 'interrupt', 'respond', 'answer', 'close',
-  'set-orchestration', 'rename', 'handoff', 'reclaim', 'goal', 'reload-tools', 'upload-feedback', 'open-history',
+  'rename', 'handoff', 'reclaim', 'goal', 'reload-tools', 'upload-feedback', 'open-history',
 ]);
 
 export function registerAgentSessionsIpc(
@@ -319,11 +318,6 @@ export function registerAgentSessionsIpc(
     if (options.attachmentsDir) rmSync(imagesDir(input.id), { recursive: true, force: true });
     return {};
   });
-  secure('set-orchestration', orchestrationSchema, async (input) => {
-    const result = await manager.setOrchestration(input.id, input.enabled);
-    if (!result.ok) throw new Error(result.error);
-    return {};
-  });
   secure('rename', renameSchema, async (input) => {
     const result = await manager.rename(input.id, input.title);
     if (!result.ok) throw new Error(result.error);
@@ -393,8 +387,8 @@ export function registerAgentSessionsIpc(
     const win = ctx.liveWindow();
     if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) win.webContents.send(channel, payload);
   };
-  // Same channel and shape as Worker timelines, so one renderer subscription serves both.
-  const patches = new WorkerTimelinePatchCoalescer((patch) => send('orchestration:worker-timeline-patch', patch), 40);
+  // Session timeline patches share the Worker timeline shape so one renderer model serves both.
+  const patches = new WorkerTimelinePatchCoalescer((patch) => send('agent-sessions:timeline-patch', patch), 40);
   const offTimeline = manager.onTimelineChange((change) => {
     if (ctx.liveWindow()) patches.push(change);
   });

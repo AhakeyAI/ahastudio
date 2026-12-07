@@ -19,7 +19,6 @@ import {
   isUsageLimitsCommand,
   parseFeedbackCommand,
   parseGoalCommand,
-  parseOrchestrationCommand,
   parseSwarmCommand,
   parseRenameCommand,
   resolveMenuActiveItemId,
@@ -35,7 +34,7 @@ import {
 } from '../../lib/composer-tokens';
 import type {
   AgentDriverCapabilities, AgentDriverId, AgentQueuedMessage, AgentSessionGoal, AgentSessionInfo, AgentSessionPolicy, AgentTurnAttachment, CodexFileMatch,
-  CodexModelOption, CodexSkillOption, OrchestrationQuestionRecord, WorkerTimelineItem,
+  CodexModelOption, CodexSkillOption, WorkerTimelineItem,
 } from '../../types';
 import {
   FeedbackBanner, FreshSessionBanner, GoalBanner, UsageLimitsBanner, type FeedbackBannerState,
@@ -56,16 +55,12 @@ function ApprovalBanner({ item }: { item: ApprovalItem }) {
   const { onNotify, resolveApproval } = useAgentSession();
   const [reason, setReason] = useState('');
   const [busy, setBusy] = useState(false);
-  const api = window.vibeMeet?.orchestration;
   const decide = async (allow: boolean) => {
-    const call = allow ? api?.approve : api?.deny;
-    if (!resolveApproval && !call) return;
+    if (!resolveApproval) return;
     setBusy(true);
     try {
       const denial = reason.trim() || 'Denied from Agent session';
-      const res = resolveApproval
-        ? await resolveApproval(item.approvalId, allow, allow ? undefined : denial)
-        : await call!({ id: item.approvalId, ...(allow ? {} : { reason: denial }) });
+      const res = await resolveApproval(item.approvalId, allow, allow ? undefined : denial);
       if (!res.ok) onNotify?.(res.error ?? '操作失败');
     } finally {
       setBusy(false);
@@ -90,53 +85,6 @@ function ApprovalBanner({ item }: { item: ApprovalItem }) {
         />
         <button type="button" className="asv-btn" disabled={busy} onClick={() => void decide(false)}>拒绝</button>
         <button type="button" className="asv-btn is-primary" disabled={busy} onClick={() => void decide(true)}>允许</button>
-      </div>
-    </div>
-  );
-}
-
-function QuestionBanner({ question }: { question: OrchestrationQuestionRecord }) {
-  const { onNotify } = useAgentSession();
-  const [answer, setAnswer] = useState('');
-  const [busy, setBusy] = useState(false);
-  const reply = async (body: string) => {
-    const api = window.vibeMeet?.orchestration?.reply;
-    const text = body.trim();
-    if (!api || !text) return;
-    setBusy(true);
-    try {
-      const res = await api({ id: question.messageId, body: text });
-      if (!res.ok) onNotify?.(res.error);
-    } finally {
-      setBusy(false);
-    }
-  };
-  return (
-    <div className="asv-banner is-question" role="group" aria-label="Worker 提问">
-      <div className="asv-banner-head">
-        <MessageCircleQuestion size={14} />
-        <span className="asv-banner-title">Worker 在等你的答复</span>
-      </div>
-      <div className="asv-banner-question">{question.question}</div>
-      {question.options.length > 0 && (
-        <div className="asv-banner-options">
-          {question.options.map((option) => (
-            <button key={option} type="button" className="asv-btn" disabled={busy} onClick={() => void reply(option)}>{option}</button>
-          ))}
-        </div>
-      )}
-      <div className="asv-banner-actions">
-        <input
-          className="asv-banner-input"
-          placeholder="输入答复"
-          value={answer}
-          onChange={(event) => setAnswer(event.target.value)}
-          onKeyDown={(event) => {
-            if (event.key === 'Enter' && !event.nativeEvent.isComposing) void reply(answer);
-          }}
-          aria-label="答复"
-        />
-        <button type="button" className="asv-btn is-primary" disabled={busy || !answer.trim()} onClick={() => void reply(answer)}>答复</button>
       </div>
     </div>
   );
@@ -252,8 +200,6 @@ export interface SessionComposerProps {
   steering?: boolean;
   interrupting: boolean;
   approvals: readonly ApprovalItem[];
-  questions: readonly OrchestrationQuestionRecord[];
-  branch: string | null;
   readOnly?: boolean;
   /** The permission level, switchable between turns for direct sessions and live headless Workers. */
   policy?: AgentSessionPolicy;
@@ -300,8 +246,6 @@ export interface ComposerSlashControl {
   hasUsageLimits: boolean;
   canHistory: boolean;
   canRename: boolean;
-  canOrchestration: boolean;
-  orchestrationOn: boolean;
   /** Driver capability flags; each defaults to on (Codex). */
   canCompact?: boolean;
   canGoal?: boolean;
@@ -320,7 +264,6 @@ export interface ComposerSlashControl {
   onCloseUsageLimits: () => void;
   onOpenHistory: () => void;
   onRename: (title: string) => Promise<boolean>;
-  onSetOrchestration: (mode: 'toggle' | 'on' | 'off') => void;
   /** Starts a Swarm 2.0 team from this conversation; omitted hides `/swarm` and `/teamwork`. */
   onSwarmCommand?: (mode: 'swarm' | 'teamwork', objective: string) => Promise<boolean>;
   onGoalCommand: (action: GoalCommandAction) => Promise<boolean>;
@@ -563,8 +506,6 @@ export function SessionComposer(props: SessionComposerProps) {
         hasUsageLimits: slash.hasUsageLimits,
         canHistory: slash.canHistory,
         canRename: slash.canRename,
-        canOrchestration: slash.canOrchestration,
-        orchestrationOn: slash.orchestrationOn,
         canSwarm: Boolean(slash.onSwarmCommand),
         skills: catalog.skills ?? [],
         ...(slash.canGoal === false ? { canGoal: false } : {}),
@@ -615,7 +556,6 @@ export function SessionComposer(props: SessionComposerProps) {
     hasUsageLimits: Boolean(slash?.hasUsageLimits),
     canHistory: Boolean(slash?.canHistory),
     canRename: Boolean(slash?.canRename),
-    canOrchestration: Boolean(slash?.canOrchestration),
     canSwarm: Boolean(slash?.onSwarmCommand),
     canGoal: slash?.canGoal !== false,
     canFeedback: slash?.canFeedback !== false,
@@ -728,11 +668,6 @@ export function SessionComposer(props: SessionComposerProps) {
       }
       if (cmd.command === 'rename') {
         replaceTrigger('/rename');
-        return;
-      }
-      if (cmd.command === 'orchestration') {
-        stripTrigger(true);
-        slash?.onSetOrchestration('toggle');
         return;
       }
       if (cmd.command === 'swarm' || cmd.command === 'teamwork') {
@@ -921,12 +856,6 @@ export function SessionComposer(props: SessionComposerProps) {
         }
         return;
       }
-      const orchCmd = parseOrchestrationCommand(text);
-      if (orchCmd && slash.canOrchestration) {
-        clearDraft();
-        slash.onSetOrchestration(orchCmd.mode);
-        return;
-      }
       const swarmCmd = slash.onSwarmCommand ? parseSwarmCommand(text) : null;
       if (swarmCmd) {
         if (!swarmCmd.objective) {
@@ -1006,9 +935,9 @@ export function SessionComposer(props: SessionComposerProps) {
     slash && (slash.freshSessionArmed || slash.usageLimitsOpen || slash.goal || slash.feedback),
   );
   const hasBannerLane =
-    props.approvals.length > 0 || props.questions.length > 0 || Boolean(props.directQuestions?.length) || hasSlashBanners;
+    props.approvals.length > 0 || Boolean(props.directQuestions?.length) || hasSlashBanners;
   const hasEndedStrip = !props.alive && Boolean(
-    props.branch || props.policy || (!props.direct && props.readOnly !== undefined) || props.readOnly ||
+    props.policy || (!props.direct && props.readOnly !== undefined) || props.readOnly ||
       props.usageLimits || props.usage,
   );
 
@@ -1017,7 +946,6 @@ export function SessionComposer(props: SessionComposerProps) {
       {hasBannerLane && (
         <div className="asv-banner-lane">
           {props.approvals.map((item) => <ApprovalBanner key={item.id} item={item} />)}
-          {props.questions.map((question) => <QuestionBanner key={question.messageId} question={question} />)}
           {props.onAnswer && props.directQuestions?.map((entry) => (
             <DirectQuestionBanner
               key={entry.requestId}
@@ -1228,7 +1156,6 @@ export function SessionComposer(props: SessionComposerProps) {
               <span className="asv-composer-hint">Enter 发送 · Shift+Enter 换行</span>
             )}
             <div className="asv-composer-actions">
-              {props.branch && <Chip icon={<GitBranch size={12} />} title={props.branch}>{props.branch}</Chip>}
               {props.policy && props.onPolicyChange ? (
                 <ComposerPolicyPicker
                   policy={props.policy}
@@ -1301,7 +1228,6 @@ export function SessionComposer(props: SessionComposerProps) {
       )}
       {hasEndedStrip && (
         <div className="asv-context-strip">
-          {props.branch && <Chip icon={<GitBranch size={12} />} title={props.branch}>{props.branch}</Chip>}
           {props.policy ? (
             <Chip icon={<Lock size={12} />}>{POLICY_LABELS[props.policy]}</Chip>
           ) : !props.direct && props.readOnly !== undefined ? (

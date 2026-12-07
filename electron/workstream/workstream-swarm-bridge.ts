@@ -56,7 +56,7 @@ function clip(text: string, max = MAX_SUMMARY): string {
  * learns about Workstream tasks. The bridge subscribes to the existing `onChanged` / `onMemberTimeline`
  * hooks (handed to `SwarmService` at construction through `swarmHooks`) and:
  * - projects every Swarm post once into the Workstream board (`swarm-post`, keyed by `swarmSeq`);
- * - mirrors members as `swarm-member` / `blind-reviewer` WorkstreamAgents;
+ * - mirrors members as `swarm-member` WorkstreamAgents;
  * - writes the landing gate back to the linked task (`awaiting_confirmation` → `in_review`, `published` → `done`);
  * - routes `@coordinator` posts into the unified WorkstreamWakeQueue (P1), so no separate
  *   `SwarmCoordinatorBridge` competes for the same Orchestrator conversation.
@@ -194,7 +194,6 @@ export class WorkstreamSwarmBridge {
         swarmSessionId: session.id,
         swarmSeq: post.seq,
         refs: post.refs.map((seq) => ({ type: 'seq' as const, value: String(seq) })),
-        ...(post.blindScopeMemberId ? { blindScopeAgentId: this.mirrorAgentId(workstreamId, post.blindScopeMemberId) ?? `swarm:${post.blindScopeMemberId}` } : {}),
       });
       last = post.seq;
       this.projectedSeq.set(session.id, last);
@@ -230,7 +229,7 @@ export class WorkstreamSwarmBridge {
       if (!agent) {
         if (member.state === 'killed') continue;
         agent = this.host.store.insertAgent(workstreamId, {
-          role: member.roleKind === 'blind-reviewer' ? 'blind-reviewer' : 'swarm-member',
+          role: 'swarm-member',
           title: `@${member.name}（${session.title}）`,
           handle: this.uniqueHandle(workstreamId, member.name),
           cliId: member.cliId,
@@ -421,7 +420,7 @@ export class WorkstreamSwarmBridge {
         ? { swarmId, role: 'coordinator', name: 'coordinator', memberId: null, ...(caller.sessionId ? { sessionId: caller.sessionId } : {}) }
         : { swarmId, role: 'user', name: 'user', memberId: null };
     }
-    if (caller.role === 'swarm-member' || caller.role === 'blind-reviewer') {
+    if (caller.role === 'swarm-member') {
       const agent = caller.agentId ? this.host.store.getAgent(caller.workstreamId, caller.agentId) : undefined;
       const member = agent?.swarmMemberId ? service.store.getMember(agent.swarmMemberId) : undefined;
       if (!member || member.state === 'killed') throw new WorkstreamError('operation_rejected', '对应的 Swarm 成员已结束。');

@@ -1,5 +1,5 @@
-// Phase S2.5: confirmations in the main conversation, the lobby (start_swarm without a restart),
-// one-time permission grants, and cleanup after publishing.
+// Phase S2.5 + D7: confirmations in the main conversation, the lobby (start_swarm without a restart),
+// one-time permission grants, and member worktree cleanup on kill.
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -95,7 +95,6 @@ async function makeService(t, extra = {}) {
     store,
     launchDriver: (spec) => new IdleDriver(spec),
     endpointUrl: () => http.url,
-    getVerificationConfig: () => null,
     availableClis: () => ['codex', 'claude'],
     coordinatorTurn: () => turn.value,
     ...extra,
@@ -108,7 +107,7 @@ async function makeService(t, extra = {}) {
   return { service, store, turn, personTurn, systemTurn };
 }
 
-test('the blueprint and the merge can be confirmed in chat, only inside a later turn the person started', async (t) => {
+test('the blueprint can be confirmed in chat, only inside a later turn the person started', async (t) => {
   const repo = makeRepo(t);
   const { service, personTurn, systemTurn, turn } = await makeService(t);
   const swarm = await service.createSwarm({ title: 'tw', objective: 'o', repoPath: repo, mode: 'teamwork', coordinatorSessionId: 'agent-session-1' });
@@ -127,19 +126,6 @@ test('the blueprint and the merge can be confirmed in chat, only inside a later 
   assert.match(approved.text, /好的，开工吧/);
   assert.deepEqual(approved.mentions, [], 'approved in chat, the coordinator is not woken again');
 
-  // Merge confirmation relays the exact head the gate waits on.
-  const session = service.requireSession(swarm.id);
-  service.store.runMutation(() => Object.assign(session.landingGate, {
-    status: 'awaiting_confirmation', headCommit: 'abcdef1234567', awaitingSince: new Date().toISOString(),
-  }));
-  await assert.rejects(coord.call('publish_to_main', { confirmHead: 'fffffff' }), /不符/);
-  turn.value = { origin: 'person', startedAt: Date.parse(session.landingGate.awaitingSince) - 1000, prompt: '好的' };
-  await assert.rejects(coord.call('publish_to_main', { confirmHead: 'abcdef1234567' }), /需要人的确认/, 'the person spoke before the gate waited');
-  await delay(10);
-  personTurn('合吧');
-  // Past the person gate the host still checks the real branch (none here), so it refuses there.
-  await assert.rejects(coord.call('publish_to_main', { confirmHead: 'abcdef1234567' }), /分支|集成|移动|不存在/);
-  assert.ok(service.store.listPosts(swarm.id).some((p) => p.text.startsWith('[confirmed in chat]') && p.text.includes('合吧')));
 });
 
 test('a lobby conversation starts its own Swarm with start_swarm and its token becomes the coordinator', async (t) => {
@@ -156,7 +142,8 @@ test('a lobby conversation starts its own Swarm with start_swarm and its token b
   service = made.service;
   const lobby = startMcp(t, service.sessionCredentials('agent-session-lobby'));
   const tools = await lobby.tools();
-  assert.ok(tools.includes('start_swarm') && tools.includes('swarm') && tools.includes('publish_to_main'), 'all tools are listed up front, so no restart is needed');
+  assert.ok(tools.includes('start_swarm') && tools.includes('swarm') && tools.includes('post_message'), 'all tools are listed up front, so no restart is needed');
+  assert.ok(!tools.includes('publish_to_main') && !tools.includes('verify'), 'D7: no host publish or verify tools exist');
   await assert.rejects(lobby.call('swarm', { action: 'status' }), /start_swarm/);
 
   made.systemTurn();
@@ -229,24 +216,32 @@ test('a refused request can be granted once from chat; Git and worktree boundari
   assert.equal(service.store.listPosts(swarm.id).filter((p) => p.text.includes('[permission]')).length, before);
 });
 
-test('after publishing, members end and clean worktrees go; one holding unlanded work is kept', async (t) => {
+test('kill removes a clean member worktree; a dirty one survives unless forced (D7: the person merges by hand)', async (t) => {
   const repo = makeRepo(t);
   const { service } = await makeService(t);
   const swarm = await service.createSwarm({ title: 'c', objective: 'o', repoPath: repo });
   const coordinator = { swarmId: swarm.id, role: 'coordinator', name: 'coordinator', memberId: null };
-  await service.addMember(coordinator, { name: 'scout', cli: 'claude', readOnly: true, brief: 'look' });
   const clean = await service.addMember(coordinator, { name: 'clean', cli: 'codex', brief: 'nothing to do' });
   const dirty = await service.addMember(coordinator, { name: 'dirty', cli: 'codex', brief: 'edits' });
+  const { existsSync } = await import('node:fs');
   writeFileSync(join(dirty.worktreePath, 'a.txt'), 'changed\n');
   await waitFor(() => service.store.listMembers(swarm.id).every((m) => !service.isMemberBusy(m)), 'members idle');
 
-  const result = await service.landing.cleanupAfterPublish(swarm.id);
-  assert.deepEqual(result.ended.sort(), ['clean', 'scout']);
-  assert.deepEqual(result.kept.map((k) => k.name), ['dirty']);
+  // A clean member: kill removes its worktree and branch.
+  assert.ok(existsSync(clean.worktreePath));
+  await service.killMember(swarm.id, 'clean');
   assert.equal(service.store.getMember(clean.id).state, 'killed');
+  assert.ok(!existsSync(clean.worktreePath), 'clean worktree is removed on kill');
+
+  // A dirty member: kill without force refuses, the unmerged work stays for the person to review.
+  await assert.rejects(service.killMember(swarm.id, 'dirty'), /[\s\S]*/);
   assert.notEqual(service.store.getMember(dirty.id).state, 'killed');
-  assert.ok(service.store.listPosts(swarm.id).some((p) => p.text.startsWith('[cleanup]') && p.text.includes('@dirty')));
-  assert.equal(service.autoCleanupEnabled, true, 'on by default');
+  assert.ok(existsSync(dirty.worktreePath), 'uncommitted work is never dropped implicitly');
+
+  // With force the person has explicitly chosen to discard it.
+  await service.killMember(swarm.id, 'dirty', { force: true });
+  assert.equal(service.store.getMember(dirty.id).state, 'killed');
+  assert.ok(!existsSync(dirty.worktreePath), 'forced kill discards the worktree');
 });
 
 test('lobby conversations mount the Swarm MCP and bind a Swarm mid-turn without a restart', async (t) => {
@@ -268,7 +263,7 @@ test('lobby conversations mount the Swarm MCP and bind a Swarm mid-turn without 
   });
   t.after(async () => { await manager.dispose(); rmSync(dir, { force: true, recursive: true }); });
   const session = await manager.create({ cwd, policy: 'workspace-write' });
-  assert.deepEqual([launches[0].orchestration, launches[0].swarmLobby, launches[0].developerInstructions], [true, true, '[lobby]']);
+  assert.deepEqual([launches[0].swarmLobby, launches[0].swarmId, launches[0].workstreamId, launches[0].developerInstructions], [true, undefined, undefined, '[lobby]']);
 
   assert.equal((await manager.send(session.id, { text: 'WAIT_FOR_INTERRUPT' })).status, 'accepted');
   await waitFor(() => manager.list()[0].status === 'running', 'running');

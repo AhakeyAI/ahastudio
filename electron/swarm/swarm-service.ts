@@ -8,7 +8,6 @@ import type {
   AgentSessionPolicy,
   AgentTurnResult,
 } from '../orchestration/agent-session-driver.js';
-import { isVerificationWorktreePath } from '../orchestration/cleanup-git-executor.js';
 import { approvalToolName, headlessWorkerSupportError } from '../orchestration/headless-workers.js';
 import { OrchestrationError } from '../orchestration/orchestration-types.js';
 import {
@@ -19,9 +18,6 @@ import {
   type PermissionPolicySettings,
   type PermissionRequestFacts,
 } from '../orchestration/permission-policy.js';
-import type { VerificationRepoConfig } from '../orchestration/verification-config.js';
-import { OrchestrationVerificationService } from '../orchestration/verification-service.js';
-import { removeDetachedReviewWorktree } from '../orchestration/worker-git-integration.js';
 import { WorkerTimeline, type WorkerTimelineChange, type WorkerTimelineSnapshot } from '../orchestration/worker-timeline.js';
 import { prepareWorkerWorktreePlacement, removeOwnedWorkerWorktree } from '../orchestration/worker-worktree-placement.js';
 import {
@@ -33,7 +29,6 @@ import {
   SWARM_NAME_PATTERN,
 } from './swarm-board.js';
 import { autonomyProblem, effectiveMemberPolicy, hardBoundaryProblem, memberNetwork } from './swarm-autonomy.js';
-import { SwarmLanding } from './swarm-landing.js';
 import { swarmApprovedTools, SWARM_REQUIRED_TOOL } from './swarm-permissions.js';
 import { buildMemberPreamble, formatPostsForPrompt } from './swarm-prompts.js';
 import { swarmId, type SwarmStore } from './swarm-store.js';
@@ -42,7 +37,6 @@ import {
   SWARM_RESERVED_NAMES,
   type SwarmCaller,
   type SwarmChannel,
-  type SwarmLandingGate,
   type SwarmMember,
   type SwarmMemberRoleKind,
   type SwarmPlan,
@@ -73,12 +67,8 @@ export interface SwarmServiceDeps {
   launchDriver: SwarmDriverLauncher;
   /** Base URL of the Swarm HTTP endpoint the MCP server calls, e.g. `http://127.0.0.1:1234/swarm`. */
   endpointUrl: () => string;
-  /** Person-confirmed verification settings for a repository root (settings UI only, I3). */
-  getVerificationConfig: (repoRootPath: string) => VerificationRepoConfig | null;
-  /** Installed headless CLIs, in preference order; the exit blind reviewer picks from these. */
+  /** Installed headless CLIs, in preference order. */
   availableClis: () => readonly string[];
-  /** Opt-in local auto-publish (never pushes); off unless the person enabled it. */
-  autoPublish?: () => boolean;
   /** Approval prompts and questions from members the unattended permission policy does not
    * auto-answer first; the default declines approvals and blanks questions (members run unattended). */
   onMemberRequest?: (member: SwarmMember, request: AgentRuntimeRequest) => Promise<AgentRuntimeResponse>;
@@ -87,12 +77,12 @@ export interface SwarmServiceDeps {
   onMemberTimeline?: (change: WorkerTimelineChange) => void;
   /**
    * The running turn of a main conversation: who started it and when. Confirmations made in chat
-   * (blueprint, merge, one-time grants) count only inside a turn the person's own message started.
+   * (blueprint, one-time grants) count only inside a turn the person's own message started.
    */
   coordinatorTurn?: (sessionId: string) => { origin: 'person' | 'system'; startedAt: number; prompt: string } | null;
   /** `start_swarm` from a lobby conversation: creates the Swarm and binds that conversation as coordinator. */
   startFromLobby?: (sessionId: string, input: { mode: 'swarm' | 'teamwork'; objective: string; title?: string }) => Promise<{ swarmId: string }>;
-  /** End every member and clean up its worktree once the Swarm is published (default on). */
+  /** `settings.swarmAutoCleanup` (default on): killing a member removes its clean worktree; off keeps it for later inspection. */
   autoCleanup?: () => boolean;
   peerWakeLimit?: number;
   maxTurnsWarning?: number;
@@ -156,22 +146,14 @@ const UNATTENDED_DECLINE = 'Swarm members run unattended; this action needs the 
 
 /**
  * Swarm members run unattended, so the host answers every prompt itself: strictly confined
- * read-only inspection and the repository's verification commands are allowed, everything else
- * is denied with guidance (there is no person to hold for). Writable members additionally get
- * plain write tool calls confined to their own workspace, which a real CLI sandbox would enforce
- * itself if it had one — CLIs without one (ACP) ask the host instead.
+ * read-only inspection is allowed, everything else is denied with guidance (there is no person
+ * to hold for). Writable members additionally get plain write tool calls confined to their own
+ * workspace, which a real CLI sandbox would enforce itself if it had one — CLIs without one
+ * (ACP) ask the host instead.
  */
 const SWARM_PERMISSION_SETTINGS: PermissionPolicySettings = {
   whitelistReadOnly: true, whitelistVerification: true, unattended: true, autoDenyAlertThreshold: 0,
 };
-
-function emptyGate(): SwarmLandingGate {
-  return {
-    status: 'idle', headCommit: null, verificationId: null, blindReviewRequired: true, blindReviewMemberId: null,
-    blindReviewStatus: 'none', blindReviewCliId: null, blindReviewSingleCli: false, blindReviewFindings: [],
-    blindReviewSummary: null, skipBlindReviewReason: null, publishSummary: null, publishedCommit: null, publishedAt: null,
-  };
-}
 
 function tail(text: string, max: number): string {
   return text.length > max ? `…${text.slice(-max)}` : text;
@@ -180,12 +162,11 @@ function tail(text: string, max: number): string {
 /**
  * Swarm 2.0 runtime (docs/swarm-v2-architecture.md §5): sessions, persistent named members in four
  * states, the shared board with `@` doorbells and the ring breaker. A finished turn simply returns a
- * member to `waiting`; Git exits (sync / land / verify / blind review / publish) live in `SwarmLanding`.
+ * member to `waiting`. D7: the host never syncs, lands, verifies or publishes — members leave their
+ * work uncommitted in their own worktrees and the person reviews and merges it by hand.
  */
 export class SwarmService {
   readonly store: SwarmStore;
-  readonly verification: OrchestrationVerificationService;
-  readonly landing: SwarmLanding;
   private readonly runtime = new Map<string, MemberRuntime>();
   private readonly tokens = new Map<string, SwarmCaller>();
   private readonly coordinatorTokens = new Map<string, string>();
@@ -193,7 +174,7 @@ export class SwarmService {
   private readonly sessionTokens = new Map<string, string>();
   private readonly sessionTokenOwners = new Map<string, string>();
   private readonly delivering = new Set<string>();
-  /** Members whose worktree a host Git step (sync / land / kill) is rewriting; no turn starts meanwhile (I1). */
+  /** Members whose worktree a host Git step (kill) is rewriting; no turn starts meanwhile (I1). */
   private readonly gitHeld = new Set<string>();
   private readonly waiters = new Set<BoardWaiter>();
   private readonly timelines = new Map<string, WorkerTimeline>();
@@ -201,23 +182,6 @@ export class SwarmService {
 
   constructor(private readonly deps: SwarmServiceDeps) {
     this.store = deps.store;
-    this.verification = new OrchestrationVerificationService({
-      store: this.store,
-      cleanup: {
-        submit: async (intent) => {
-          if (!isVerificationWorktreePath(intent.repoRootPath, intent.worktreePath)) return { removed: false, removedBranch: false };
-          const removed = await removeDetachedReviewWorktree(intent.repoRootPath, intent.worktreePath);
-          return { removed: removed.removed, removedBranch: false };
-        },
-      },
-      getConfig: (repo) => this.deps.getVerificationConfig(repo),
-      emitChanged: (reason, runId) => { if (runId) this.changed(runId, reason); },
-      announceVerification: (record) => this.landing.announceVerification(record),
-      retryHint: '修复后用 verify 重跑。',
-      disposed: () => this.disposed,
-      now: () => this.now(),
-    });
-    this.landing = new SwarmLanding(this);
   }
 
   now(): number {
@@ -236,26 +200,15 @@ export class SwarmService {
     }
   }
 
-  get autoPublishEnabled(): boolean {
-    return this.deps.autoPublish?.() === true;
-  }
-
   availableClis(): readonly string[] {
     return this.deps.availableClis();
   }
 
-  verificationConfig(repoRootPath: string): VerificationRepoConfig | null {
-    return this.deps.getVerificationConfig(repoRootPath);
-  }
-
-  /** Starts host-side work after a restart: settles verifications left queued or running. */
-  async start(): Promise<void> {
-    await this.verification.recover();
-  }
+  /** Host-side startup after a restart; members reload as stopped inside `SwarmStore.load`. */
+  async start(): Promise<void> {}
 
   async dispose(): Promise<void> {
     this.disposed = true;
-    this.verification.dispose();
     for (const waiter of this.waiters) waiter.resolve([]);
     this.waiters.clear();
     await Promise.all([...this.runtime.values()].map((rt) => rt.driver.close(true).catch(() => undefined)));
@@ -386,10 +339,6 @@ export class SwarmService {
     return { granted: request.summary };
   }
 
-  get autoCleanupEnabled(): boolean {
-    return this.deps.autoCleanup?.() !== false;
-  }
-
   // Lookups --------------------------------------------------------------------------------------
 
   requireSession(id: string): SwarmSession {
@@ -449,12 +398,7 @@ export class SwarmService {
       objective: input.objective.trim().slice(0, 4_000),
       repoRootPath: inspected.rootPath,
       targetBranch,
-      integrationBranch: null,
-      integrationWorktreePath: null,
-      integrationBaseCommit: null,
       channels: [{ name: SWARM_MAIN_CHANNEL, topic: 'Team board', createdBy: 'host', archived: false, createdAt: at }],
-      authorCliHistory: [],
-      landingGate: emptyGate(),
       peerWakeCounts: {},
       budget: { maxTurnsWarning: this.deps.maxTurnsWarning ?? DEFAULT_MAX_TURNS_WARNING, totalTurns: 0, startedAt: at, warnedAt: null },
       nextSeq: 1,
@@ -482,11 +426,8 @@ export class SwarmService {
       objective: session.objective,
       plan: session.plan ?? null,
       targetBranch: session.targetBranch,
-      integrationBranch: session.integrationBranch,
       memberCeiling: session.memberCeiling ?? { policy: 'workspace-write', network: false },
-      authorCliHistory: session.authorCliHistory,
       budget: session.budget,
-      landingGate: session.landingGate,
       lastSeq: session.nextSeq - 1,
       members: this.store.listMembers(session.id).filter((m) => m.state !== 'killed').map((m) => ({
         name: m.name,
@@ -500,7 +441,6 @@ export class SwarmService {
         worktreePath: m.worktreePath,
         channels: m.channels,
         pendingWakes: m.pendingWakeSeqs.length,
-        pendingConflicts: m.pendingConflicts.map((c) => c.file),
         turnCount: m.turnCount,
         lastOutcomeUnknown: m.lastOutcomeUnknown,
         lastError: m.lastError,
@@ -661,7 +601,7 @@ export class SwarmService {
         taskId: memberId,
         name: `swarm-${name}`,
         worktree: true,
-        baseBranch: session.integrationBranch ?? session.targetBranch,
+        baseBranch: session.targetBranch,
       });
       if (!placed.worktreePath) throw new OrchestrationError('worktree_failed', '无法为成员创建 worktree。');
       cwd = placed.worktreePath;
@@ -670,18 +610,16 @@ export class SwarmService {
       const source = this.requireMember(session.id, input.inheritFrom);
       if (!source.worktreePath) throw new OrchestrationError('invalid_argument', `@${source.name} 没有独立 worktree 可继承。`);
       cwd = source.worktreePath;
-    } else if (session.integrationWorktreePath) {
-      cwd = session.integrationWorktreePath;
     }
 
     const at = this.iso();
     const member: SwarmMember = {
       id: memberId, swarmId: session.id, name, roleKind: 'member', state: 'waiting', cliId,
       model: input.model?.trim() || null, effort: input.effort?.trim() || null, authorCliHistory: readOnly ? [] : [cliId],
-      readOnly, ...(!readOnly && input.policy ? { policyCap: input.policy } : {}), workspaceMode, cwd, ...worktree, pendingConflicts: [], channels: [], brief,
+      readOnly, ...(!readOnly && input.policy ? { policyCap: input.policy } : {}), workspaceMode, cwd, ...worktree, channels: [], brief,
       // A member joining mid-Swarm starts from its brief, not the history before it.
       providerSessionId: null, lastSeenSeq: session.nextSeq - 1, pendingWakeSeqs: [], lastOutcomeUnknown: false, lastError: null,
-      lastTurnText: null, turnCount: 0, postsThisTurn: 0, reviewHeadCommit: null, createdAt: at, updatedAt: at, killedAt: null,
+      lastTurnText: null, turnCount: 0, postsThisTurn: 0, createdAt: at, updatedAt: at, killedAt: null,
     };
     this.store.runMutation(() => {
       member.channels = this.ensureChannels(session, input.channels ?? [], caller.name);
@@ -692,35 +630,11 @@ export class SwarmService {
     return member;
   }
 
-  /** Creates the one-shot exit reviewer (§5.3); only `SwarmLanding` calls this. */
-  addBlindReviewer(session: SwarmSession, input: { cliId: string; cwd: string; headCommit: string; brief: string }): SwarmMember {
-    const at = this.iso();
-    const member: SwarmMember = {
-      id: swarmId('swm'), swarmId: session.id, name: `gate-review-${randomUUID().slice(0, 6)}`, roleKind: 'blind-reviewer',
-      state: 'waiting', cliId: input.cliId, model: null, effort: null, authorCliHistory: [], readOnly: true,
-      workspaceMode: 'inherit', cwd: input.cwd, worktreePath: null, branch: null, ownsBranch: false, baseCommit: null,
-      pendingConflicts: [], channels: [], brief: input.brief, providerSessionId: null, lastSeenSeq: 0, pendingWakeSeqs: [],
-      lastOutcomeUnknown: false, lastError: null, lastTurnText: null, turnCount: 0, postsThisTurn: 0,
-      reviewHeadCommit: input.headCommit, createdAt: at, updatedAt: at, killedAt: null,
-    };
-    this.store.runMutation(() => {
-      this.store.insertMember(member);
-      const post = this.store.appendPost(session, {
-        channel: SWARM_MAIN_CHANNEL, from: 'host', text: input.brief, mentions: [member.name], channelMentions: [], refs: [],
-        isDone: false, blindScopeMemberId: member.id,
-      });
-      member.pendingWakeSeqs.push(post.seq);
-      this.notifyWaiters(post);
-    });
-    this.pump(member.id);
-    return member;
-  }
-
-  /** `swarm(action="kill")`: ends the member for good; its worktree goes unless it holds unlanded work. */
+  /** `swarm(action="kill")`: ends the member for good; its worktree goes unless it still holds unmerged work. */
   async killMember(swarmIdValue: string, name: string, opts: { force?: boolean } = {}): Promise<void> {
     const member = this.requireMember(swarmIdValue, name);
     if (this.gitHeld.has(member.id)) {
-      throw new OrchestrationError('operation_rejected', `@${member.name} 的 worktree 正在同步或落盘，结束后再 kill。`, { reason: 'member_busy' });
+      throw new OrchestrationError('operation_rejected', `@${member.name} 的 worktree 正在清理，结束后再 kill。`, { reason: 'member_busy' });
     }
     // Kill may stop a working member, but nothing may restart it while its worktree is removed.
     this.gitHeld.add(member.id);
@@ -733,7 +647,7 @@ export class SwarmService {
 
   private async killMemberHeld(swarmIdValue: string, member: SwarmMember, opts: { force?: boolean }): Promise<void> {
     await this.stopRuntime(member.id);
-    if (member.worktreePath) {
+    if (member.worktreePath && (opts.force === true || this.deps.autoCleanup?.() !== false)) {
       await removeOwnedWorkerWorktree({
         worktreePath: member.worktreePath,
         repoRootPath: this.requireSession(swarmIdValue).repoRootPath,
@@ -746,7 +660,7 @@ export class SwarmService {
     await this.retireMember(member, 'killed');
   }
 
-  /** Marks a member killed without touching Git (blind reviewers clean up their own snapshot). */
+  /** Marks a member killed without touching Git. */
   async retireMember(member: SwarmMember, reason: string): Promise<void> {
     await this.stopRuntime(member.id);
     this.store.runMutation(() => {
@@ -803,23 +717,19 @@ export class SwarmService {
     if (caller.role === 'member' && channel !== SWARM_MAIN_CHANNEL && !member?.channels.includes(channel)) {
       throw new OrchestrationError('operation_rejected', `@${caller.name} 未订阅 #${channel}。`);
     }
-    const blind = caller.role === 'blind-reviewer';
     const parsed = parsePostText(text);
-    const resolution = blind
-      ? { members: [], coordinator: true, skipped: [] }
-      : resolveWakeTargets({ author: caller, parsed, members: this.store.listMembers(session.id) });
+    const resolution = resolveWakeTargets({ author: caller, parsed, members: this.store.listMembers(session.id) });
     return this.store.runMutation(() => {
       const { allowed, tripped } = applyPeerWakeLimit(session, caller, resolution.members, this.deps.peerWakeLimit ?? DEFAULT_PEER_WAKE_LIMIT);
       const post = this.store.appendPost(session, {
-        channel: blind ? SWARM_MAIN_CHANNEL : channel,
+        channel,
         from: caller.name,
         text,
-        mentions: blind ? [...new Set(['coordinator', ...parsed.mentions])] : parsed.mentions,
-        channelMentions: blind ? [] : parsed.channelMentions,
+        mentions: parsed.mentions,
+        channelMentions: parsed.channelMentions,
         refs: parsed.refs,
         isDone: parsed.isDone,
         ...(Number.isSafeInteger(input.replyTo) && (input.replyTo as number) > 0 ? { replyToSeq: input.replyTo } : {}),
-        ...(blind && member ? { blindScopeMemberId: member.id } : {}),
       });
       if (member) {
         member.postsThisTurn += 1;
@@ -837,17 +747,16 @@ export class SwarmService {
   }
 
   /** A host notice. It wakes the coordinator through its mentions and only the members named in `wake`. */
-  hostPost(session: SwarmSession, text: string, opts: { wake?: readonly string[]; blindScopeMemberId?: string } = {}): SwarmPost {
+  hostPost(session: SwarmSession, text: string, opts: { wake?: readonly string[] } = {}): SwarmPost {
     return this.store.runMutation(() => {
       const parsed = parsePostText(text);
       const post = this.store.appendPost(session, {
         channel: SWARM_MAIN_CHANNEL, from: 'host', text, mentions: parsed.mentions, channelMentions: [], refs: parsed.refs,
-        isDone: false, ...(opts.blindScopeMemberId ? { blindScopeMemberId: opts.blindScopeMemberId } : {}),
+        isDone: false,
       });
       for (const name of opts.wake ?? []) {
-        // Host notices never resume a member whose last turn has an unknown outcome (I4); the blind
-        // reviewer's own nudges are exempt, since it only reads a disposable snapshot.
-        if (!opts.blindScopeMemberId && this.store.findMember(session.id, name)?.lastOutcomeUnknown) continue;
+        // Host notices never resume a member whose last turn has an unknown outcome (I4).
+        if (this.store.findMember(session.id, name)?.lastOutcomeUnknown) continue;
         this.enqueueWake(session.id, name, post.seq);
       }
       this.notifyWaiters(post);
@@ -1028,7 +937,6 @@ export class SwarmService {
       .filter((p) => (wanted.has(p.seq) || p.seq > member.lastSeenSeq) && p.from !== member.name && canSeePost(p, caller, member))
       .slice(-MAX_PROMPT_POSTS);
     const board = formatPostsForPrompt(posts);
-    if (member.roleKind === 'blind-reviewer') return board;
     const roster = this.store.listMembers(session.id).filter((m) => m.state !== 'killed' && m.roleKind === 'member');
     return withPreamble ? `${buildMemberPreamble(session, member, roster, effectiveMemberPolicy(session, member) === 'full-auto')}\n\n${board}` : board;
   }
@@ -1047,8 +955,6 @@ export class SwarmService {
       onRequest: (_turnKey, request) => this.onRequest(member.id, request),
       onExit: (reason) => { if (rt) this.onDriverExit(member.id, rt, reason); },
     };
-    // A blind reviewer works in a disposable snapshot whose integrity is checked afterwards, so a CLI
-    // without an enforced read-only tier may still review there; read-only teammates may not.
     const policy = this.driverPolicy(session, member);
     const network = memberNetwork(session, member);
     const driver = this.deps.launchDriver({
@@ -1110,9 +1016,7 @@ export class SwarmService {
    * `workspace-write` and the host answers their prompts with the autonomy rule instead.
    */
   private driverPolicy(session: SwarmSession, member: SwarmMember): AgentSessionPolicy {
-    if (member.readOnly) {
-      return member.roleKind === 'blind-reviewer' && headlessWorkerSupportError(member.cliId, 'read-only') ? 'workspace-write' : 'read-only';
-    }
+    if (member.readOnly) return 'read-only';
     return effectiveMemberPolicy(session, member) === 'full-auto' && member.cliId === 'codex' ? 'full-auto' : 'workspace-write';
   }
 
@@ -1137,15 +1041,13 @@ export class SwarmService {
       member.updatedAt = this.iso();
       session.budget.totalTurns += 1;
     });
-    if (member.roleKind === 'blind-reviewer') {
-      void this.landing.onBlindReviewerTurnEnded(member);
-    } else if (silent && member.state !== 'killed') {
+    if (silent && member.state !== 'killed') {
       const text = result.finalText ? tail(result.finalText.trim(), 600) : '(无输出)';
       this.hostPost(session, `@coordinator [silent] @${member.name} 本轮结束但没有在看板发帖${result.error ? `（错误：${result.error}）` : ''}。末尾输出：${text}`);
     }
     if (session.budget.totalTurns >= session.budget.maxTurnsWarning && !session.budget.warnedAt) {
       this.store.runMutation(() => { session.budget.warnedAt = this.iso(); });
-      this.hostPost(session, `@coordinator [budget] 本 Swarm 已累计 ${session.budget.totalTurns} 轮（软预算 ${session.budget.maxTurnsWarning}）。请主动收敛：落盘、验证并准备发布。`);
+      this.hostPost(session, `@coordinator [budget] 本 Swarm 已累计 ${session.budget.totalTurns} 轮（软预算 ${session.budget.maxTurnsWarning}）。请主动收敛：收尾剩余工作并向人汇报，由人在「变更 / 工作树」里审阅合并。`);
     }
     this.changed(session.id, 'member:turn-completed');
     this.pump(memberId);
@@ -1172,7 +1074,6 @@ export class SwarmService {
     if (session && midTurn) {
       this.hostPost(session, `@coordinator [exited] @${member.name} 的 ${member.cliId} 进程在本轮中退出：${reason}。结果未知，宿主不会重发；请查看改动后再 @ 它续做或 kill。`);
     }
-    if (member.roleKind === 'blind-reviewer') void this.landing.onBlindReviewerTurnEnded(member);
   }
 
   private async onRequest(memberId: string, request: AgentRuntimeRequest): Promise<AgentRuntimeResponse> {
@@ -1228,18 +1129,13 @@ export class SwarmService {
       if (grantable) this.recordGrantRequest(session, member, facts, request.toolInput, key, problem);
       return { decision: 'decline', reason: `Not allowed for Swarm members: ${problem}.${grantable ? ' The coordinator can ask the person to grant it once; carry on with the rest meanwhile.' : ' Do it another way inside your own worktree, or ask @coordinator on the board.'}` };
     }
-    const verificationCommands = session
-      ? (this.verificationConfig(session.repoRootPath)?.commands ?? []).map((c) => c.command)
-      : [];
     const decision = evaluatePermissionRequest(facts, {
       settings: SWARM_PERMISSION_SETTINGS,
-      // Every member workspace is confined to its own root: a member's worktree, the teammate's
-      // worktree it inherits, or the blind reviewer's disposable copy.
+      // Every member workspace is confined to its own root: a member's worktree or the teammate's
+      // worktree it inherits.
       worktreePath: member.cwd,
-      verificationCommands,
-      blockedInstruction: verificationCommands.length
-        ? `Repository checks run only exactly as configured: ${verificationCommands.map((c) => `\`${c}\``).join(', ')} — nothing chained or appended. Otherwise post @coordinator on the board naming the exact command or access you need.`
-        : 'If the work cannot continue without it, post @coordinator on the board naming the exact command or access you need.',
+      verificationCommands: [],
+      blockedInstruction: 'If the work cannot continue without it, post @coordinator on the board naming the exact command or access you need.',
     });
     if (decision.decision === 'allow') return { decision: 'accept' };
     if (decision.decision === 'deny') {

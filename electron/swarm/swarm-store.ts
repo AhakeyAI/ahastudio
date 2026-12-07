@@ -1,11 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
-import { OrchestrationError, type OrchestrationVerificationRecord } from '../orchestration/orchestration-types.js';
-import type {
-  VerificationCreateInput,
-  VerificationStore,
-  VerificationUpdatePatch,
-} from '../orchestration/verification-service.js';
+import { OrchestrationError } from '../orchestration/orchestration-types.js';
 import {
   VersionedSnapshotRepository,
   type SnapshotPersistenceHealth,
@@ -16,14 +11,9 @@ export const SWARM_STATE_FILENAME = 'swarm-state.json';
 export const SWARM_STATE_VERSION = 1;
 /** Newest posts kept per Swarm; older ones fall off the board snapshot. */
 export const MAX_POSTS_PER_SWARM = 2_000;
-const MAX_VERIFICATIONS_PER_SWARM = 50;
 
 export function swarmId(prefix: string): string {
   return `${prefix}_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
-}
-
-function cloneVerification(record: OrchestrationVerificationRecord): OrchestrationVerificationRecord {
-  return { ...record, results: record.results.map((r) => ({ ...r })) };
 }
 
 /**
@@ -31,11 +21,10 @@ function cloneVerification(record: OrchestrationVerificationRecord): Orchestrati
  * crash-safe snapshot kernel. Callers mutate the returned live records inside `runMutation` and
  * `await flushDurable()` before crash-sensitive side effects (I4).
  */
-export class SwarmStore implements VerificationStore {
+export class SwarmStore {
   private readonly sessions = new Map<string, SwarmSession>();
   private readonly members = new Map<string, SwarmMember>();
   private readonly posts = new Map<string, SwarmPost[]>();
-  private readonly verifications = new Map<string, OrchestrationVerificationRecord>();
   private readonly repo: VersionedSnapshotRepository<SwarmPersistedState>;
 
   constructor(resolveFile?: () => string, private readonly now: () => number = () => Date.now()) {
@@ -57,18 +46,30 @@ export class SwarmStore implements VerificationStore {
   /**
    * Loads the snapshot. No agent process survives a restart, so live members become `stopped`;
    * one that was mid-turn is flagged `lastOutcomeUnknown` and is never re-sent automatically.
+   * Pre-D7 snapshots are normalized in memory: a `landing` phase falls back to `executing` and
+   * one-shot blind reviewers are retired; landing / verification fields simply never load.
    */
   load(): string | null {
     const notice = this.repo.load((parsed) => {
       this.reset();
-      for (const s of parsed.sessions ?? []) this.sessions.set(s.id, s);
-      for (const m of parsed.members ?? []) this.members.set(m.id, m);
+      for (const s of parsed.sessions ?? []) {
+        const session = s as SwarmSession & { phase?: string };
+        if ((session.phase as string) === 'landing') session.phase = 'executing';
+        this.sessions.set(s.id, session);
+      }
+      for (const m of parsed.members ?? []) {
+        const member = m as SwarmMember & { roleKind?: string; state?: string };
+        if ((member.roleKind as string) === 'blind-reviewer' && member.state !== 'killed') {
+          member.state = 'killed';
+          member.killedAt = member.killedAt ?? member.updatedAt;
+        }
+        this.members.set(m.id, member);
+      }
       for (const p of parsed.posts ?? []) {
         const list = this.posts.get(p.swarmId) ?? [];
         list.push(p);
         this.posts.set(p.swarmId, list);
       }
-      for (const v of parsed.verifications ?? []) this.verifications.set(v.id, v);
     });
     if (this.repo.isReadOnly()) return notice;
     const at = new Date(this.now()).toISOString();
@@ -92,7 +93,6 @@ export class SwarmStore implements VerificationStore {
     this.sessions.clear();
     this.members.clear();
     this.posts.clear();
-    this.verifications.clear();
   }
 
   private exportState(): SwarmPersistedState {
@@ -101,7 +101,6 @@ export class SwarmStore implements VerificationStore {
       sessions: [...this.sessions.values()],
       members: [...this.members.values()],
       posts: [...this.posts.values()].flat(),
-      verifications: [...this.verifications.values()],
     };
   }
 
@@ -185,57 +184,5 @@ export class SwarmStore implements VerificationStore {
     this.posts.set(session.id, list);
     this.repo.persist();
     return record;
-  }
-
-  // VerificationStore (host verification kernel) ------------------------------------------------
-
-  listVerifications(filter: { runId?: string; dispatchId?: string; scope?: OrchestrationVerificationRecord['scope'] } = {}): OrchestrationVerificationRecord[] {
-    return [...this.verifications.values()]
-      .filter((v) => (!filter.runId || v.runId === filter.runId) &&
-        (!filter.dispatchId || v.dispatchId === filter.dispatchId) &&
-        (!filter.scope || v.scope === filter.scope))
-      .map(cloneVerification);
-  }
-
-  getVerification(id: string): OrchestrationVerificationRecord | undefined {
-    const record = this.verifications.get(id);
-    return record ? cloneVerification(record) : undefined;
-  }
-
-  createVerification(input: VerificationCreateInput): OrchestrationVerificationRecord {
-    const record: OrchestrationVerificationRecord = {
-      ...input,
-      id: swarmId('sver'),
-      status: 'queued',
-      results: [],
-      createdAt: new Date(this.now()).toISOString(),
-      startedAt: null,
-      endedAt: null,
-      announcedAt: null,
-      hostId: 'local',
-    };
-    this.runMutation(() => {
-      this.verifications.set(record.id, record);
-      const settled = [...this.verifications.values()]
-        .filter((v) => v.runId === record.runId && v.status !== 'queued' && v.status !== 'running')
-        .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-      for (const old of settled.slice(0, Math.max(0, settled.length - MAX_VERIFICATIONS_PER_SWARM))) {
-        this.verifications.delete(old.id);
-      }
-    });
-    return cloneVerification(record);
-  }
-
-  updateVerification(id: string, patch: VerificationUpdatePatch): OrchestrationVerificationRecord | undefined {
-    const current = this.verifications.get(id);
-    if (!current) return undefined;
-    const next = { ...current } as OrchestrationVerificationRecord & Record<string, unknown>;
-    for (const [key, value] of Object.entries(patch)) {
-      if (value === undefined) continue;
-      if (key === 'error' && value === null) delete next.error;
-      else next[key] = key === 'results' ? (value as OrchestrationVerificationRecord['results']).map((r) => ({ ...r })) : value;
-    }
-    this.runMutation(() => this.verifications.set(id, next));
-    return cloneVerification(next);
   }
 }

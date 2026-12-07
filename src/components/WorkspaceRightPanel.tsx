@@ -288,8 +288,8 @@ export function WorkspaceRightPanel({
 
   const changeCount = status?.ok ? status.entries.length : 0;
 
-  // Badge on the Workstream / Swarm top tab.
-  const swarmAttention = swarmState.swarms.filter((s) => s.gateStatus === 'awaiting_confirmation').length;
+  // Badge on the Workstream / Swarm top tab: a scoping Swarm waits for the person's blueprint approval.
+  const swarmAttention = swarmState.swarms.filter((s) => s.phase === 'scoping').length;
   const swarmRunning = swarmState.swarms.filter((s) => s.phase !== 'completed' && s.activeCount > 0).length;
   const wsAttention = useMemo(() => {
     if (!workstreamsEnabled || !wsState.snapshot) return 0;

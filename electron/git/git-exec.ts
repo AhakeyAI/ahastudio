@@ -234,3 +234,21 @@ export function validateGitRefName(rawRef: string): string | null {
   }
   return rawRef;
 }
+
+/** Resolves a local branch head commit OID, or null when the branch is missing or invalid. */
+export async function resolveBranchRefOid(
+  repoRootPath: string,
+  branchName?: string | null,
+): Promise<string | null> {
+  const trimmed = branchName?.trim();
+  if (!trimmed) return null;
+  const valid = validateGitRefName(trimmed);
+  if (!valid) return null;
+  const res = await runGitCommand(['rev-parse', '--verify', `refs/heads/${valid}^{commit}`], {
+    cwd: repoRootPath,
+    readOnly: true,
+    timeoutMs: 10_000,
+  }).catch(() => null);
+  const sha = res && res.exitCode === 0 ? res.stdout.trim() : '';
+  return FULL_GIT_OID.test(sha) ? sha : null;
+}

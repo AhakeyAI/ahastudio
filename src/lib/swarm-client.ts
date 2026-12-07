@@ -1,12 +1,11 @@
 import { getSwarmTransport } from './swarm-transport';
-import type { OrchestrationVerificationRecord, SwarmMemberView, SwarmPost, SwarmSessionView, SwarmSummaryView } from '../types';
+import type { SwarmMemberView, SwarmPost, SwarmSessionView, SwarmSummaryView } from '../types';
 
 /** One Swarm as the panel holds it: the newest session/members plus every post loaded so far. */
 export interface SwarmDetail {
   session: SwarmSessionView;
   members: SwarmMemberView[];
   posts: SwarmPost[];
-  verifications: OrchestrationVerificationRecord[];
   readOnly: boolean;
 }
 
@@ -22,14 +21,14 @@ const MAX_POSTS = 2_000;
 /** Merges a snapshot page into what is held: posts by `#seq`, a host reset (lower head) starts over. */
 export function mergeSwarmDetail(previous: SwarmDetail | undefined, page: {
   session: SwarmSessionView; members: SwarmMemberView[]; posts: SwarmPost[]; since: number;
-  verifications: OrchestrationVerificationRecord[]; readOnly: boolean;
+  readOnly: boolean;
 }): SwarmDetail {
   const reset = !previous || page.since === 0 || page.session.lastSeq < (previous.posts.at(-1)?.seq ?? 0);
   const base = reset ? [] : previous!.posts;
   const known = new Set(base.map((p) => p.seq));
   const merged = [...base, ...page.posts.filter((p) => !known.has(p.seq))].sort((a, b) => a.seq - b.seq);
   return {
-    session: page.session, members: page.members, verifications: page.verifications, readOnly: page.readOnly,
+    session: page.session, members: page.members, readOnly: page.readOnly,
     posts: merged.length > MAX_POSTS ? merged.slice(-MAX_POSTS) : merged,
   };
 }

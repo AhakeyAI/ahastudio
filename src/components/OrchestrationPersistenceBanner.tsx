@@ -1,13 +1,12 @@
 import { useState, useSyncExternalStore } from 'react';
-import { orchestrationClient } from '../lib/orchestration-client';
 import { workstreamClient } from '../lib/workstream-client';
 import { resolvePersistenceBanners } from '../lib/workstream-panel-model';
 
+/**
+ * Persistence health banner. The v1 orchestration snapshot is read-only history now (W4b);
+ * only Workstream session persistence still reports health.
+ */
 export function OrchestrationPersistenceBanner() {
-  const orchestrationSnapshot = useSyncExternalStore(
-    (listener) => orchestrationClient.subscribe(listener),
-    () => orchestrationClient.getSnapshot(),
-  );
   const workstreamState = useSyncExternalStore(
     (listener) => workstreamClient.subscribe(listener),
     () => workstreamClient.getSnapshot(),
@@ -19,7 +18,6 @@ export function OrchestrationPersistenceBanner() {
     entry.source === 'workstream' ? `${entry.source}:${activeWsScope}:${entry.status}` : `${entry.source}:${entry.status}`;
 
   const banners = resolvePersistenceBanners({
-    orchestration: orchestrationSnapshot.persistenceHealth,
     workstream: workstreamState.snapshot?.persistenceHealth ?? null,
   }).filter((entry) => !(entry.dismissible && dismissed.has(bannerKey(entry))));
 

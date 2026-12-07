@@ -9,17 +9,26 @@ import {
   removeGitWorktree,
 } from '../git/git-service.js';
 import type { TerminalRuntimeTracker } from '../terminal-runtime-tracker.js';
-import { ACTIVE_DISPATCH_STATUSES } from './orchestration-lifecycle-graph.js';
-import { formatAgentFieldsText } from './orchestration-messaging.js';
-import type { OrchestrationService } from './orchestration-service.js';
-import {
-  getBundledSkillContent,
-  listBundledSkills,
-  syncBundledOrchestrationSkills,
-} from './orchestration-skill-sync.js';
-import { redactDispatchCapability } from './worker-dispatch-preamble.js';
 import { resolveWorkerLaunchConfig } from './worker-launch-catalog.js';
 import { inferSiblingMainRepoPath } from './worker-worktree-placement.js';
+
+/** Field lines for CLI receipts (was v1 orchestration-messaging; kept local so the router stands alone). */
+function formatAgentFieldsText(
+  fields: readonly (readonly [string, string | null | undefined])[],
+  next?: string | readonly string[]
+): string {
+  const lines: string[] = [];
+  for (const [label, value] of fields) {
+    if (value === undefined || value === null || value === '') continue;
+    lines.push(`${label}: ${value}`);
+  }
+  if (next) {
+    for (const item of Array.isArray(next) ? next : [next]) {
+      if (item) lines.push(`Next: ${item}`);
+    }
+  }
+  return lines.join('\n');
+}
 
 export interface CompanionCliDependencies {
   terminalTracker: TerminalRuntimeTracker;
@@ -33,7 +42,6 @@ export interface CompanionCliDependencies {
   }) => Promise<{ ptyId: string; cwd?: string }>;
   closePty?: (ptyId: string) => Promise<{ ok: boolean }>;
   getDefaultCwd?: () => string | undefined;
-  orchestrationService?: () => OrchestrationService | undefined;
   onWorktreeTerminalSpawned?: (event: {
     ptyId: string;
     cwd: string;
@@ -94,15 +102,7 @@ const worktreeRemoveSchema = z.object({
   force: z.boolean().optional(),
 });
 
-const skillsGetSchema = z.object({
-  name: z.string().trim().min(1).optional(),
-  reference: z.string().trim().min(1).optional(),
-  full: z.boolean().optional(),
-});
 
-const skillsSyncSchema = z.object({
-  homeDir: z.string().trim().min(1).optional(),
-});
 
 function slugifyWorktreeName(raw: string): string {
   return (
@@ -161,10 +161,7 @@ export async function dispatchCompanionHttpAction(
               body: { ok: false, code: 'not_found', error: `Terminal not found: ${parsed.id}` },
             };
           }
-          const activeDispatch =
-            deps.orchestrationService?.()?.store.getActiveDispatchForIdentity(parsed.id, parsed.id) ??
-            null;
-          result = { terminal, agentStatus, activeDispatch };
+          result = { terminal, agentStatus };
           if (formatReceipt) {
             receiptText = formatAgentFieldsText([
               ['Terminal', parsed.id],
@@ -172,7 +169,6 @@ export async function dispatchCompanionHttpAction(
               ['Agent', agentStatus?.agentId ?? terminal?.cliId ?? 'shell'],
               ['State', agentStatus?.state ?? 'idle'],
               ['CWD', terminal?.cwd ?? null],
-              ['ActiveDispatch', activeDispatch?.id ?? null],
             ]);
           }
           break;
@@ -190,19 +186,7 @@ export async function dispatchCompanionHttpAction(
               body: { ok: false, code: 'not_found', error: `Terminal not found: ${parsed.id}` },
             };
           }
-          const orch = deps.orchestrationService?.();
-          let safeText = read.text;
-          if (orch) {
-            for (const d of orch.store.listDispatches()) {
-              if (d.assigneePaneId === parsed.id || d.assigneeHandle === parsed.id) {
-                safeText = redactDispatchCapability(
-                  safeText,
-                  orch.store.getDispatchCapability(d.id)
-                );
-              }
-            }
-          }
-          result = { ...read, text: safeText };
+          result = { ...read, text: read.text };
           if (formatReceipt) {
             const header = formatAgentFieldsText([
               ['Terminal', read.ptyId],
@@ -211,7 +195,7 @@ export async function dispatchCompanionHttpAction(
               ['NextCursor', String(read.nextCursor)],
               ['HasMore', read.hasMore ? 'true' : 'false'],
             ]);
-            receiptText = safeText ? `${header}\n\n${safeText}` : `${header}\n\n(empty)`;
+            receiptText = read.text ? `${header}\n\n${read.text}` : `${header}\n\n(empty)`;
           }
           break;
         }
@@ -225,12 +209,6 @@ export async function dispatchCompanionHttpAction(
                 code: 'invalid_argument',
                 error: `Cannot send terminal input to caller's own terminal (${parsed.id}).`,
               },
-            };
-          }
-          if (deps.orchestrationService?.()?.isCoordinatorTerminal(parsed.id)) {
-            return {
-              status: 403,
-              body: { ok: false, code: 'operation_rejected', error: 'Coordinator terminals accept orchestration mail instead of direct terminal input.' },
             };
           }
           const term = deps.terminalTracker.getTerminal(parsed.id);
@@ -329,24 +307,7 @@ export async function dispatchCompanionHttpAction(
           if (!listed.ok) {
             return { status: 400, body: { ok: false, code: 'worktree_failed', error: listed.error } };
           }
-          const dispatches = deps.orchestrationService?.()?.store.listDispatches() ?? [];
-          const enriched = listed.worktrees.map((wt) => {
-            const owners = dispatches.filter(
-              (d) =>
-                d.worktreePath &&
-                resolve(d.worktreePath).toLowerCase() === resolve(wt.path).toLowerCase() &&
-                !d.releasedAt
-            );
-            return {
-              ...wt,
-              workerDispatches: owners.map((d) => ({
-                dispatchId: d.id,
-                taskId: d.taskId,
-                status: d.status,
-                ownsWorktree: Boolean(d.ownsWorktree),
-              })),
-            };
-          });
+          const enriched = listed.worktrees;
           result = { isGitRepo: listed.isGitRepo, worktrees: enriched, count: enriched.length };
           if (formatReceipt) {
             receiptText =
@@ -512,28 +473,6 @@ export async function dispatchCompanionHttpAction(
         case 'remove': {
           const parsed = worktreeRemoveSchema.parse(payload);
           const targetWorktreePath = resolve(parsed.path);
-          const orch = deps.orchestrationService?.();
-          if (orch && !parsed.force) {
-            const activeOwner = orch.store
-              .listDispatches()
-              .find(
-                (d) =>
-                  ACTIVE_DISPATCH_STATUSES.has(d.status) &&
-                  d.worktreePath &&
-                  resolve(d.worktreePath).toLowerCase() === targetWorktreePath.toLowerCase()
-              );
-            if (activeOwner) {
-              return {
-                status: 409,
-                body: {
-                  ok: false,
-                  code: 'operation_rejected',
-                  error: `Worktree ${parsed.path} has active worker dispatch ${activeOwner.id}; stop the worker first or pass --force.`,
-                },
-              };
-            }
-          }
-
           let listed = await listGitWorktrees(targetWorktreePath);
           if (!listed.ok || !listed.isGitRepo) {
             const fallbackRepo =
@@ -583,62 +522,10 @@ export async function dispatchCompanionHttpAction(
       };
     }
 
-    // namespace === 'skills'
-    switch (action) {
-      case 'list': {
-        const result = listBundledSkills();
-        const receiptText = formatReceipt
-          ? result.skills
-              .map((s) => `${s.name}: ${s.description} (refs: ${s.references.join(', ')}; playbooks: ${s.playbooks.join(', ')})`)
-              .join('\n')
-          : undefined;
-        return {
-          status: 200,
-          body: { ok: true, result, ...(receiptText ? { receiptText } : {}) },
-        };
-      }
-      case 'get': {
-        const parsed = skillsGetSchema.parse(payload);
-        const result = getBundledSkillContent(parsed);
-        return {
-          status: 200,
-          body: {
-            ok: true,
-            result,
-            ...(formatReceipt ? { receiptText: result.content } : {}),
-          },
-        };
-      }
-      case 'sync': {
-        const parsed = skillsSyncSchema.parse(payload);
-        const result = syncBundledOrchestrationSkills({
-          ...(parsed.homeDir ? { homeDir: parsed.homeDir } : {}),
-        });
-        const receiptText = formatReceipt
-          ? formatAgentFieldsText(
-              [
-                ['Skill', result.skillName],
-                ['Targets', String(result.targets.length)],
-                ['UpdatedFiles', String(result.updatedFiles.length)],
-                ['SkippedFiles', String(result.skippedFiles.length)],
-                ['UpdatesAvailable', result.updatesAvailable.join(', ') || '0'],
-              ],
-              result.updatesAvailable.length > 0
-                ? 'Kept your edited skill files. Delete one and sync again to take the new bundled version.'
-                : 'Bundled orchestration skills synced.'
-            )
-          : undefined;
-        return {
-          status: 200,
-          body: { ok: true, result, ...(receiptText ? { receiptText } : {}) },
-        };
-      }
-      default:
-        return {
-          status: 404,
-          body: { ok: false, code: 'not_found', error: `Unknown skills action: ${action}` },
-        };
-    }
+    return {
+      status: 404,
+      body: { ok: false, code: 'not_found', error: `Unknown namespace: ${namespace}` },
+    };
   } catch (err) {
     if (err instanceof z.ZodError) {
       return {

@@ -253,7 +253,6 @@ test('a conversation bound to a Swarm relaunches with the Swarm MCP and instruct
         events, 850, [], null,
       );
     },
-    coordinatorInstructions: () => '[v1]',
     swarmInstructions: (_id, swarmId) => `[swarm ${swarmId}]`,
     onSwarmCoordinatorIdle: (id) => idleCalls.push(id),
   });
@@ -264,11 +263,9 @@ test('a conversation bound to a Swarm relaunches with the Swarm MCP and instruct
   const session = await manager.create({ cwd, policy: 'workspace-write' });
   assert.equal(manager.swarmCoordinatorIdle(session.id), false, 'an unbound session is no Swarm coordinator');
   assert.equal((await manager.setSwarm(session.id, 'sw_abc')).ok, true);
-  assert.deepEqual([launches.at(-1).orchestration, launches.at(-1).swarmId, launches.at(-1).developerInstructions], [true, 'sw_abc', '[swarm sw_abc]']);
+  assert.deepEqual([launches.at(-1).swarmId, launches.at(-1).developerInstructions], ['sw_abc', '[swarm sw_abc]']);
   const info = manager.list().find((s) => s.id === session.id);
   assert.equal(info.swarmId, 'sw_abc');
-  assert.equal(info.orchestration, false);
-  assert.equal((await manager.setOrchestration(session.id, true)).ok, false, 'v1 orchestration cannot stack on a Swarm coordinator');
   assert.ok(idleCalls.includes(session.id));
 
   assert.equal(manager.swarmCoordinatorIdle(session.id), true);
@@ -281,7 +278,7 @@ test('a conversation bound to a Swarm relaunches with the Swarm MCP and instruct
 
   assert.equal((await manager.setSwarm(session.id, null)).ok, true);
   assert.equal(launches.at(-1).swarmId, undefined);
-  assert.equal(launches.at(-1).orchestration, false);
+  assert.equal(launches.at(-1).developerInstructions, undefined);
   const sent = readFileSync(trace, 'utf8');
   assert.ok(sent.includes('thread/resume'), 'binding resumes the same provider thread');
 });
@@ -300,8 +297,8 @@ test('autonomy rule: anything inside the own worktree runs; host Git steps and o
     assert.equal(shell(ok), null, ok);
   }
   for (const [bad, pattern] of [
-    ['git commit -am wip', /host/], ['git reset --hard', /host/], ['npm test && git push', /host/], ['git -C ../other status', /own worktree/],
-    ['git stash', /host/], [`cp a.txt ${join(repo, 'a.txt')}`, /outside your own worktree/],
+    ['git commit -am wip', /never run by agents/], ['git reset --hard', /never run by agents/], ['npm test && git push', /never run by agents/], ['git -C ../other status', /own worktree/],
+    ['git stash', /never run by agents/], [`cp a.txt ${join(repo, 'a.txt')}`, /outside your own worktree/],
     [`echo x > "${join(tmpdir(), 'aha-auto', 'repo.aha-worktrees', 'swarm-ui', 'f')}"`, /outside your own worktree/], ['cat ../swarm-ui/secret', /outside/],
   ]) {
     assert.match(shell(bad) ?? '', pattern, bad);

@@ -8,7 +8,7 @@ import {
   type AgentDriverId,
 } from '../agent-drivers/driver-capabilities.js';
 import { launchHeadlessWorkerDriver } from '../agent-drivers/driver-registry.js';
-import { runGitCommand } from '../git/git-exec.js';
+import { resolveBranchRefOid, runGitCommand } from '../git/git-exec.js';
 import type {
   AgentRuntimeRequest,
   AgentRuntimeResponse,
@@ -36,7 +36,6 @@ import {
   type WorkerTimelineSnapshot,
 } from '../orchestration/worker-timeline.js';
 import { prepareWorkerWorktreePlacement, removeOwnedWorkerWorktree } from '../orchestration/worker-worktree-placement.js';
-import { resolveBranchRefOid } from '../orchestration/worker-git-integration.js';
 import { autonomyProblem, effectiveMemberPolicy, hardBoundaryProblem, memberNetwork } from '../swarm/swarm-autonomy.js';
 import type { SwarmMember, SwarmSession } from '../swarm/swarm-types.js';
 import { workstreamToolsForRole } from './workstream-permissions.js';
@@ -905,7 +904,7 @@ export class WorkstreamAgentRunner {
     | { kind: 'hold'; reason: string; key: string | null } {
     const repoRootPath = this.repoRoot(workstream, agent.repoId);
     const boundary = hardBoundaryProblem(facts, { worktreePath: agent.cwd, repoRootPath });
-    if (boundary) return { kind: 'decline', reason: workstreamBoundaryReason(boundary), hard: true };
+    if (boundary) return { kind: 'decline', reason: boundary, hard: true };
     const key = grantKey(facts, toolInput);
     if (agent.readOnly) {
       if (isFileWritePermissionTool(facts.toolName)) return { kind: 'decline', reason: 'this agent is read-only', hard: true };
@@ -1233,17 +1232,6 @@ export function buildWorkstreamOrchestratorInstructions(
     '- Permission requests that pause a sub-agent can be granted once only in the turn the person just agreed in chat; worktree and Git boundaries are never grantable.',
     '- The host never merges into the main checkout and never pushes to a remote. Agents leave their changes in their own worktree and branch; the person reviews them in the Changes / Worktrees tabs and merges them. Ask a reviewer agent for a review only when the person wants one.',
   ].join('\n');
-}
-
-/**
- * The Swarm kernel words its Git refusal for a coordinator that later syncs and lands the work; a
- * Workstream has no such step, so the person is named as the one who reviews and commits.
- */
-export function workstreamBoundaryReason(reason: string): string {
-  return reason.replace(
-    /^("git [^"]+") is done by the host \(leave changes uncommitted; the coordinator syncs and lands them\)$/,
-    '$1 is not available to task agents (leave changes uncommitted in your own worktree; the person reviews and commits them in the Changes / Worktrees tabs)',
-  );
 }
 
 /** The brief a standalone task-agent or listener gets on its first turn (rules only; the host enforces them). */

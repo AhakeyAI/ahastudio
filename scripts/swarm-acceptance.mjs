@@ -1,18 +1,18 @@
 #!/usr/bin/env node
-// Phase S1 manual acceptance with REAL coding-agent CLIs (consumes your CLI quota).
+// Manual acceptance with REAL coding-agent CLIs (consumes your CLI quota).
 //
 //   npm run build:electron
-//   node scripts/swarm-acceptance.mjs --backend codex --verifier claude --clis codex,claude,grok [--yes] [--keep]
+//   node scripts/swarm-acceptance.mjs --backend codex --verifier claude --clis codex,claude,grok [--keep]
 //
 // Creates a throwaway repo with a broken `add`, lets a writable backend and a read-only verifier fix
-// and review it on the board without coordinator relays, lands it on `aha/run/<id>`, runs host
-// verification and a one-shot blind review on a CLI nobody on the team used, then publishes to the
-// throwaway repo's local `main` after your confirmation. Nothing is pushed anywhere.
+// and review it on the board without coordinator relays, then verifies per ADR D7 that:
+//   - `node check.js` passes inside the backend's isolated worktree (with uncommitted edits intact),
+//   - the throwaway repo's main checkout HEAD and `calc.js` stay completely untouched so the person
+//     can inspect the diff and commit/merge by hand.
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { createInterface } from 'node:readline/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -45,6 +45,7 @@ writeFileSync(join(repo, 'calc.js'), 'exports.add = (a, b) => a - b;\n');
 writeFileSync(join(repo, 'check.js'), "const { add } = require('./calc');\nif (add(2, 3) !== 5) { console.error('add(2, 3) = ' + add(2, 3)); process.exit(1); }\nconsole.log('ok');\n");
 git(repo, 'add', '-A');
 git(repo, 'commit', '-q', '-m', 'init: broken add');
+const headBefore = git(repo, 'rev-parse', 'HEAD');
 console.log(`[acceptance] throwaway repo: ${repo}`);
 
 const node = resolveBinaryFromPath('node');
@@ -56,9 +57,6 @@ const service = new SwarmService({
   store,
   launchDriver: createSwarmDriverLauncher({ mcpServerPath: join(root, 'dist-electron', 'swarm', 'swarm-mcp-server.cjs'), nodePath: node }),
   endpointUrl: () => http.url,
-  getVerificationConfig: (r) => (r === repo ? {
-    policy: 'required', commands: [{ name: 'check', command: 'node check.js', timeoutMs: 60_000, required: true }], copyIgnored: [],
-  } : null),
   availableClis: () => clis,
 });
 http = new SwarmHttpServer(service);
@@ -69,7 +67,7 @@ const coordinator = { swarmId: swarm.id, role: 'coordinator', name: 'coordinator
 let printed = 0;
 const printBoard = () => {
   for (const p of store.listPosts(swarm.id).filter((post) => post.seq > printed)) {
-    console.log(`#${p.seq} [${p.channel}] @${p.from}${p.blindScopeMemberId ? ' (blind)' : ''}: ${p.text.split('\n')[0].slice(0, 300)}`);
+    console.log(`#${p.seq} [${p.channel}] @${p.from}: ${p.text.split('\n')[0].slice(0, 300)}`);
     printed = p.seq;
   }
 };
@@ -107,35 +105,32 @@ try {
       name: 'backend', cli: backendCli,
       brief: 'Fix `add` in calc.js so that `node check.js` prints ok. Then post `@verifier ready for review`. Fix whatever @verifier reports and post `@verifier fixed`. Do not commit.',
     });
-  await service.addMember(coordinator, {
-    name: 'verifier', cli: verifierCli, readOnly: true, inheritFrom: 'backend',
-    brief: 'You review @backend\'s worktree (your workspace). Until @backend says "ready" or "fixed", reply once with "standing by". When it does, run `node check.js` and read calc.js. If anything is wrong, post `@backend <what is wrong>`. If it is right, post `[done] @coordinator verified`.',
-  });
-  await waitFor(() => store.listPosts(swarm.id).some((p) => p.from === 'verifier' && p.isDone), 'verifier [done]');
-  const relays = store.listPosts(swarm.id).filter((p) => p.from === 'coordinator').length;
-  console.log(`[acceptance] verifier signed off; coordinator posts so far: ${relays} (briefs only)`);
+    await service.addMember(coordinator, {
+      name: 'verifier', cli: verifierCli, readOnly: true, inheritFrom: 'backend',
+      brief: 'You review @backend\'s worktree (your workspace). Until @backend says "ready" or "fixed", reply once with "standing by". When it does, run `node check.js` and read calc.js. If anything is wrong, post `@backend <what is wrong>`. If it is right, post `[done] @coordinator verified`.',
+    });
+    await waitFor(() => store.listPosts(swarm.id).some((p) => p.from === 'verifier' && p.isDone), 'verifier [done]');
+    const relays = store.listPosts(swarm.id).filter((p) => p.from === 'coordinator').length;
+    console.log(`[acceptance] verifier signed off; coordinator posts so far: ${relays} (briefs only)`);
 
-  await waitFor(() => !service.isMemberBusy(store.findMember(swarm.id, 'backend')), 'backend idle');
-  console.log('[acceptance] land:', JSON.stringify(await service.landing.land(swarm.id, 'backend', 'fix add')));
-  await service.landing.publishToMain(coordinator, { summary: 'Changed: add returns a + b. Verified: node check.js. Risks: none. Follow-ups: none.' });
-  const session = service.requireSession(swarm.id);
-  await waitFor(() => session.landingGate.status === 'awaiting_confirmation' || (session.landingGate.status === 'idle' && session.landingGate.blindReviewStatus === 'rejected'), 'gate');
-  const gate = session.landingGate;
-  console.log(`[acceptance] gate: ${gate.status}; verification ${gate.verificationId}; blind review ${gate.blindReviewStatus} on ${gate.blindReviewCliId}${gate.blindReviewSingleCli ? ' (single-cli)' : ''}`);
-  for (const f of gate.blindReviewFindings) console.log(`  ${f.severity} ${f.location}: ${f.title}`);
-  if (gate.status !== 'awaiting_confirmation') throw new Error('the gate did not turn green');
+    const backend = store.findMember(swarm.id, 'backend');
+    await waitFor(() => !service.isMemberBusy(backend), 'backend idle');
+    if (!backend?.worktreePath) throw new Error('backend member has no isolated worktree');
 
-  let confirm = flag('yes');
-  if (!confirm) {
-    const rl = createInterface({ input: process.stdin, output: process.stdout });
-    confirm = /^y/i.test(await rl.question(`Publish ${gate.headCommit.slice(0, 10)} to the throwaway repo's local main? [y/N] `));
-    rl.close();
-  }
-  if (!confirm) throw new Error('publication declined');
-  await service.landing.confirmPublish(swarm.id, gate.headCommit);
-  printBoard();
-  console.log(`[acceptance] main:calc.js = ${git(repo, 'show', 'main:calc.js')}`);
-  console.log(`[acceptance] node check.js on main: ${execFileSync(process.execPath, ['check.js'], { cwd: repo, encoding: 'utf8' }).trim()}`);
+    // D7 verification: worktree passes check.js with uncommitted diff; main checkout stays untouched.
+    const checkOutput = execFileSync(process.execPath, ['check.js'], { cwd: backend.worktreePath, encoding: 'utf8', windowsHide: true }).trim();
+    const diff = git(backend.worktreePath, 'diff', '--', 'calc.js');
+    const mainHead = git(repo, 'rev-parse', 'HEAD');
+    const mainStatus = git(repo, 'status', '--porcelain');
+    if (checkOutput !== 'ok') throw new Error(`expected worktree check.js to print ok, got: ${checkOutput}`);
+    if (!diff.includes('a + b')) throw new Error(`expected uncommitted fix in backend worktree diff:\n${diff}`);
+    if (mainHead !== headBefore || mainStatus !== '') throw new Error(`D7 violation: main checkout was modified (head=${mainHead}, status=${mainStatus})`);
+
+    printBoard();
+    console.log(`[acceptance] backend worktree: ${backend.worktreePath}`);
+    console.log(`[acceptance] node check.js in worktree: ${checkOutput}`);
+    console.log(`[acceptance] worktree diff:\n${diff}`);
+    console.log('[acceptance] main checkout untouched (D7 manual Git review/merge ready)');
     console.log('[acceptance] PASSED');
     exitCode = 0;
   } finally {

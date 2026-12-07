@@ -1,4 +1,3 @@
-import type { OrchestrationVerificationRecord } from '../orchestration/orchestration-types.js';
 import { effectiveMemberPolicy } from './swarm-autonomy.js';
 import type { SwarmService } from './swarm-service.js';
 import type { SwarmMember, SwarmPost, SwarmSession } from './swarm-types.js';
@@ -23,7 +22,6 @@ export interface SwarmMemberView {
   branch: string | null;
   channels: string[];
   brief: string;
-  pendingConflicts: string[];
   pendingWakes: number;
   lastOutcomeUnknown: boolean;
   lastError: string | null;
@@ -43,7 +41,6 @@ export interface SwarmSummaryView {
   objective: string;
   repoRootPath: string;
   coordinatorSessionId: string | null;
-  gateStatus: SwarmSession['landingGate']['status'];
   memberCount: number;
   activeCount: number;
   lastSeq: number;
@@ -54,14 +51,11 @@ export interface SwarmSummaryView {
 export interface SwarmSnapshotView {
   session: SwarmSessionView;
   members: SwarmMemberView[];
-  /** Posts after the requested `since`; the person sees every post, blind-review ones flagged. */
+  /** Posts after the requested `since`; the person sees every post. */
   posts: SwarmPost[];
   since: number;
-  verifications: OrchestrationVerificationRecord[];
   readOnly: boolean;
 }
-
-const MAX_VIEW_VERIFICATIONS = 12;
 
 function tail(text: string | null, max: number): string | null {
   return text && text.length > max ? `…${text.slice(-max)}` : text;
@@ -74,7 +68,7 @@ export function memberView(service: SwarmService, member: SwarmMember, timelineH
     id: member.id, name: member.name, roleKind: member.roleKind, state: service.liveState(member), cliId: member.cliId,
     model: member.model, effort: member.effort, readOnly: member.readOnly, workspaceMode: member.workspaceMode, cwd: member.cwd,
     worktreePath: member.worktreePath, branch: member.branch, channels: [...member.channels], brief: member.brief,
-    pendingConflicts: member.pendingConflicts.map((c) => c.file), pendingWakes: member.pendingWakeSeqs.length,
+    pendingWakes: member.pendingWakeSeqs.length,
     lastOutcomeUnknown: member.lastOutcomeUnknown, lastError: member.lastError, lastTurnText: tail(member.lastTurnText, 600),
     turnCount: member.turnCount, timelineHandle, createdAt: member.createdAt, updatedAt: member.updatedAt, killedAt: member.killedAt,
   };
@@ -87,7 +81,7 @@ export function listSwarmSummaries(service: SwarmService): SwarmSummaryView[] {
       return {
         id: session.id, mode: session.mode, phase: session.phase, title: session.title, objective: session.objective,
         repoRootPath: session.repoRootPath, coordinatorSessionId: session.coordinatorSessionId ?? null,
-        gateStatus: session.landingGate.status, memberCount: members.length,
+        memberCount: members.length,
         activeCount: members.filter((m) => m.state !== 'killed').length, lastSeq: session.nextSeq - 1,
         createdAt: session.createdAt, updatedAt: session.updatedAt,
       };
@@ -105,8 +99,6 @@ export function buildSwarmSnapshot(
     members: service.store.listMembers(swarmId).map((m) => memberView(service, m, timelineHandle(m.id))),
     posts: service.store.listPosts(swarmId).filter((p) => p.seq > since).map((p) => structuredClone(p)),
     since,
-    verifications: service.store.listVerifications({ runId: swarmId })
-      .sort((a, b) => a.createdAt.localeCompare(b.createdAt)).slice(-MAX_VIEW_VERIFICATIONS),
     readOnly: service.store.isReadOnly(),
   };
 }

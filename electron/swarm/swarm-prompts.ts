@@ -14,7 +14,7 @@ export function formatPostsForPrompt(posts: readonly SwarmPost[]): string {
 
 /**
  * The only rules a member gets in prose (§5); everything enforceable is enforced by the host
- * (permissions, single-writer worktrees, sync/land, gates), so this stays short.
+ * (permissions, single-writer worktrees), so this stays short.
  */
 export function buildMemberPreamble(session: SwarmSession, member: SwarmMember, roster: readonly SwarmMember[], autonomous = false): string {
   const team = roster.map((m) => `- @${m.name} (${m.cliId}${m.readOnly ? ', read-only' : ''}${m.channels.length ? `, #${m.channels.join(' #')}` : ''})`);
@@ -23,7 +23,7 @@ export function buildMemberPreamble(session: SwarmSession, member: SwarmMember, 
     `Team objective: ${session.objective}`,
     '',
     'Team:',
-    '- @coordinator (plans the work, lands it and publishes it)',
+    '- @coordinator (plans the work and reports back to the person)',
     ...team,
     '',
     `Workspace: ${member.cwd}${member.readOnly ? ' — read-only: inspect and run checks, never edit files.' : ' — your own Git worktree; nobody else writes here.'}`,
@@ -33,15 +33,11 @@ export function buildMemberPreamble(session: SwarmSession, member: SwarmMember, 
     '- Work directly with teammates (e.g. ask @verifier to check your change, fix what it reports). Escalate to @coordinator only for scope or priority decisions.',
     '- When a piece of work is finished, post a message that starts with `[done]` and says what changed and how you checked it. Ending a turn without posting tells the coordinator you went silent.',
     ...(member.readOnly ? [] : [
-      '- Leave your changes uncommitted. Never run git commit, reset, rebase, checkout, merge or push, and never touch other worktrees: the host syncs your worktree and lands it on the integration branch without losing anything.',
-      '- `verify` runs the app-configured checks on your current snapshot.',
+      '- Leave your changes uncommitted in your worktree. Never run git commit, reset, rebase, checkout, merge or push, and never touch other worktrees: the person reviews your diff in the right panel\'s Changes / Worktrees tabs and commits or merges it by hand.',
     ]),
     '- Do not ask the person questions mid-turn; you run unattended. Ask @coordinator on the board instead.',
     autonomous
-      ? '- You run autonomously: any command inside your own worktree is allowed without approval (installing dependencies, scripts, builds, tests, edits). Only these are refused: writing outside your worktree, touching the main checkout or other members\' worktrees, and the Git steps the host owns (commit, reset, rebase, checkout, merge, push, stash). Adapt instead of retrying a refused call.'
-      : `- Some tool calls need host permission. Auto-approved inside your workspace: read-only inspection commands (git status/diff/log/show, ls, cat, rg; no pipes, chaining or redirection), the configured verification commands${member.readOnly ? '' : ', and plain file edits'}. Anything else is auto-denied — adapt with a permitted approach instead of retrying.`,
+      ? '- You run autonomously: any command inside your own worktree is allowed without approval (installing dependencies, scripts, builds, tests, edits). Only these are refused: writing outside your worktree, touching the main checkout or other members\' worktrees, and mutating Git steps (commit, reset, rebase, checkout, merge, push, stash) — the person reviews and merges. Adapt instead of retrying a refused call.'
+      : `- Some tool calls need host permission. Auto-approved inside your workspace: read-only inspection commands (git status/diff/log/show, ls, cat, rg; no pipes, chaining or redirection)${member.readOnly ? '' : ' and plain file edits'}. Anything else is auto-denied — adapt with a permitted approach instead of retrying.`,
   ].join('\n');
 }
-
-export const BLIND_REVIEW_REPORT_INSTRUCTION =
-  '- When finished, call `post_message` exactly once with `verdict` ("pass" | "reject"), `findings` ([{ severity: "P0"|"P1"|"P2", location, title, evidence, fix }]) and a concise `text` summary. Any P0/P1 blocks publication; P2 is advisory only and never blocks.';

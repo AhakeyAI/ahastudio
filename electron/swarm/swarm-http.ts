@@ -66,8 +66,6 @@ export async function dispatchSwarmTool(
         await service.killMember(caller.swarmId, str(args.name) ?? '', { force: args.force === true });
         return { killed: str(args.name) };
       }
-      if (action === 'sync') return service.landing.sync(caller.swarmId, str(args.name) ?? '');
-      if (action === 'land') return service.landing.land(caller.swarmId, str(args.name) ?? '', str(args.message));
       if (action === 'plan') return { plan: service.setPlan(caller, args) };
       if (action === 'approve_plan') return { phase: service.approvePlanFromChat(caller.swarmId).phase };
       if (action === 'grant') return service.grantFromChat(caller.swarmId, str(args.name) ?? '', str(args.request) ?? '');
@@ -75,9 +73,6 @@ export async function dispatchSwarmTool(
       throw new OrchestrationError('invalid_argument', `未知的 swarm action：${action}`);
     }
     case 'post_message': {
-      if (caller.role === 'blind-reviewer' && (args.verdict !== undefined || args.findings !== undefined)) {
-        return service.landing.submitBlindReview(caller, { text: str(args.text), verdict: args.verdict, findings: args.findings });
-      }
       const result = service.postMessage(caller, {
         text: str(args.text) ?? '',
         ...(str(args.channel) ? { channel: str(args.channel) } : {}),
@@ -104,24 +99,6 @@ export async function dispatchSwarmTool(
       }, signal);
       if (opts.persistCursor !== false) markCoordinatorRead(service, caller, posts, args.channel);
       return { posts: posts.map(postView), timedOut: posts.length === 0, lastSeq: service.requireSession(caller.swarmId).nextSeq - 1 };
-    }
-    case 'verify': {
-      const record = await service.landing.verify(caller, {
-        ...(args.scope === 'member' || args.scope === 'integration' ? { scope: args.scope } : {}),
-        ...(str(args.name) ? { name: str(args.name) } : {}),
-      });
-      return { verificationId: record.id, status: record.status, snapshotOid: record.snapshotOid };
-    }
-    case 'publish_to_main': {
-      if (str(args.confirmHead)) {
-        if (caller.role !== 'coordinator') throw new OrchestrationError('operation_rejected', '只有协调者可以转达人的合入确认。', { reason: 'permission_denied' });
-        return { landingGate: await service.landing.confirmPublishFromChat(caller, str(args.confirmHead)!) };
-      }
-      const gate = await service.landing.publishToMain(caller, {
-        summary: str(args.summary) ?? '',
-        ...(str(args.skipBlindReviewReason) ? { skipBlindReviewReason: str(args.skipBlindReviewReason) } : {}),
-      });
-      return { landingGate: gate };
     }
     default:
       throw new OrchestrationError('not_found', `Unknown Swarm tool: ${tool}`);

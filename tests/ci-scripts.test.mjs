@@ -22,13 +22,13 @@ import ghTestReporter from '../scripts/gh-test-reporter.mjs';
 test('run-tests splits fast suite from long real-Git E2E and applies Windows concurrency default', () => {
   const files = [
     'a.test.mjs',
-    'orchestration-adversarial-review.test.mjs',
+    'workstream-swarm-git-e2e.test.mjs',
     'z.test.mjs',
   ];
 
-  assert.equal(LONG_E2E_TESTS.has('orchestration-adversarial-review.test.mjs'), true);
+  assert.equal(LONG_E2E_TESTS.has('workstream-swarm-git-e2e.test.mjs'), true);
   assert.deepEqual(selectTestFiles(files, 'fast'), ['a.test.mjs', 'z.test.mjs']);
-  assert.deepEqual(selectTestFiles(files, 'e2e'), ['orchestration-adversarial-review.test.mjs']);
+  assert.deepEqual(selectTestFiles(files, 'e2e'), ['workstream-swarm-git-e2e.test.mjs']);
   assert.deepEqual(selectTestFiles(files, 'all'), files);
 
   assert.deepEqual(parseRunnerArgs(['--fast', '--concurrency=4', '--test-name-pattern=foo']), {
