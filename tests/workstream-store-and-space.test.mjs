@@ -1322,8 +1322,37 @@ test('W2b §5.2.2 helpers: summarizeTaskNotes, listTasksPage pagination and form
   assert.ok(Buffer.byteLength(giantPreview.content, 'utf8') <= DEFAULT_SPACE_DOC_READ_MAX_BYTES);
   const giantSeg = formatSpaceDocTextRead(giantLine, { offsetLine: 1, limitLines: 1, path: 'one-line.json' });
   assert.equal(giantSeg.truncated, true);
+  assert.equal(giantSeg.hasMore, true, 'P2-04: oversized single line must report hasMore=true');
+  assert.equal(giantSeg.nextOffsetLine, 1);
+  assert.ok(typeof giantSeg.nextOffsetByte === 'number' && giantSeg.nextOffsetByte > 0);
   assert.ok(Buffer.byteLength(giantSeg.content, 'utf8') <= DEFAULT_SPACE_DOC_READ_MAX_BYTES);
+
+  // P2-04: paginate through both 30,010B ASCII and 36,000B multi-byte UTF-8 single lines losslessly.
+  for (const oversized of ['A'.repeat(30_010), giantLine]) {
+    let rebuilt = '';
+    let nextLine = 1;
+    let nextByte = 0;
+    let pages = 0;
+    while (nextLine !== null) {
+      pages += 1;
+      assert.ok(pages <= 5, 'bounded pagination pages');
+      const page = formatSpaceDocTextRead(oversized, {
+        offsetLine: nextLine,
+        offsetByte: nextByte,
+        limitLines: 1,
+        path: 'one-line.json',
+      });
+      assert.ok(Buffer.byteLength(page.content, 'utf8') <= DEFAULT_SPACE_DOC_READ_MAX_BYTES);
+      rebuilt += page.content;
+      if (!page.hasMore) break;
+      nextLine = page.nextOffsetLine;
+      nextByte = page.nextOffsetByte ?? 0;
+    }
+    assert.equal(rebuilt, oversized, 'P2-04: byte-offset continuation reconstructs exact giant single line');
+    assert.equal(pages, 2);
+  }
   assert.throws(() => formatSpaceDocTextRead('a\nb', { offsetLine: 0 }), { code: 'invalid_argument' });
+  assert.throws(() => formatSpaceDocTextRead('a\nb', { offsetByte: -1 }), { code: 'invalid_argument' });
   assert.throws(() => formatSpaceDocTextRead('a\nb', { limitLines: -2 }), { code: 'invalid_argument' });
 
   store.close();

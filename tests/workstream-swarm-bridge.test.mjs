@@ -412,3 +412,40 @@ test('W2a.1 P1-5: board reads on a read-only Workstream never move the persisted
   await orch.call('board_wait', { since: 0, mentions_only: false, timeoutMs: 50 });
   assert.equal(swarm.store.getSession(started.swarmId).coordinatorSeenSeq ?? 0, seenBefore, 'the cursor did not move');
 });
+
+test('P1-05: nested Swarm chat publish_to_main enforces parent task deliveryTarget === local-main (blocks pr-only and none)', async (t) => {
+  const rt = await makeBridged(t);
+  const { orch, service, ws, swarm } = rt;
+
+  for (const target of ['pr-only', 'none']) {
+    const task = service.tasks.createTask(ws.id, {
+      title: `Task ${target}`, repoId: ws.repos[0].repoId, deliveryTarget: target, executionMode: 'swarm',
+    });
+    const started = await orch.call('StartTaskSwarm', {
+      taskId: task.id, objective: `Objective ${target}`, mode: 'swarm',
+    });
+    // StartTaskSwarm promotes untargeted 'none' tasks to 'local-main'; explicitly enforce target='none' post-start too.
+    if (target === 'none') {
+      service.tasks.updateTask(ws.id, task.id, { deliveryTarget: 'none' });
+    }
+    const fakeHead = 'b'.repeat(40);
+    swarm.store.runMutation(() => {
+      const s = swarm.store.getSession(started.swarmId);
+      s.landingGate.status = 'awaiting_confirmation';
+      s.landingGate.headCommit = fakeHead;
+      s.landingGate.awaitingSince = new Date(Date.now() - 5_000).toISOString();
+    });
+    rt.personTurn('confirm');
+
+    await assert.rejects(
+      () => orch.call('publish_to_main', { summary: 'Attempt initial publish on non-local-main' }),
+      /local-main/,
+      `initial publish_to_main must be blocked for deliveryTarget=${target}`,
+    );
+    await assert.rejects(
+      () => orch.call('publish_to_main', { confirmHead: fakeHead }),
+      /local-main/,
+      `confirmHead publish_to_main must be blocked for deliveryTarget=${target}`,
+    );
+  }
+});

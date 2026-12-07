@@ -771,7 +771,7 @@ test('W2b review regressions (round 2): requestedDoc consume-once, Swarm channel
   assert.equal(summaryRerun.verification.status, 'running');
   assert.equal(summaryRerun.verification.record?.id, 'wsver_2');
 
-  // 3c. After restart (in-memory verifications empty), a standalone task with gate.verificationId in awaiting_confirmation still reports 'passed' instead of 'none'.
+  // 3c. P1-03 / I6: with empty verifications[], a bare gate.verificationId MUST NEVER infer 'passed' — it reports 'none'.
   const resolvedRestarted = m.resolveVisibleLandingGate({
     workstreamMode: true,
     readOnly: false,
@@ -782,7 +782,7 @@ test('W2b review regressions (round 2): requestedDoc consume-once, Swarm channel
     selectedTaskId: 'TASK-8',
   });
   const summaryRestarted = m.summarizeLandingGate(resolvedRestarted);
-  assert.equal(summaryRestarted.verification.status, 'passed');
+  assert.equal(summaryRestarted.verification.status, 'none');
   assert.equal(summaryRestarted.verification.record, null);
 
   // 3d. Deleted or read-only agent cannot be verified.
@@ -862,4 +862,13 @@ test('W2b review regressions (round 3): summarizeLandingGate blocks confirm on f
     agentFilter: 'a_old',
   });
   assert.deepEqual(filteredArchived.map((t) => t.id), ['TASK-10']);
+});
+
+test('P1-06 & P2-06: SwarmPanel scopes board events strictly by activeWorkstreamId and SwarmLandingGate includes workstreamId in armed reset key', () => {
+  const swarmPanelSrc = readFileSync(new URL('../src/components/swarm/SwarmPanel.tsx', import.meta.url), 'utf8');
+  assert.match(swarmPanelSrc, /boardState\.workstreamId === activeWorkstreamId \? boardState\.events : \[\]/, 'P1-06: rendered board events are strictly gated by activeWorkstreamId');
+  assert.match(swarmPanelSrc, /setBoardState\(\{\s*workstreamId:\s*activeWorkstreamId,\s*events:\s*\[\]\s*\}\)/, 'P1-06: switching Workstreams clears boardState synchronously before async load');
+
+  const landingGateSrc = readFileSync(new URL('../src/components/swarm/SwarmLandingGate.tsx', import.meta.url), 'utf8');
+  assert.match(landingGateSrc, /workstreamContext\?\.workstreamId.*\$\{resolved\.targetType\}:\$\{resolved\.targetId\}/, 'P2-06: gateTargetKey includes workstreamId so cross-space TASK-N switch disarms');
 });

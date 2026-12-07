@@ -1516,4 +1516,67 @@ test('W2b review regressions: prefix-aware 4 KiB SendMessage, single-event >4 Ki
   assert.equal(busyDelivered, 0, 'must not call deliverWake when Orchestrator became busy during persistOverflow');
   assert.equal(qBusy.pending(ws.id).length, 1, 'batch is re-queued for next idle signal');
   qBusy.close();
+
+  // 7. P1-08: lossless overflow — when persistOverflow fails/returns null, SendMessage rejects AND WakeQueue never consumes or sends truncated text!
+  const originalWriteDoc = service.space.writeDoc.bind(service.space);
+  service.space.writeDoc = async (input) => {
+    if (String(input.path).startsWith('system/overflow/')) {
+      return { ok: false, code: 'io_error', message: 'simulated disk full' };
+    }
+    return originalWriteDoc(input);
+  };
+  const boardBeforeFail = store.listBoardEvents(ws.id, { since: 0, limit: 500 }).length;
+  const wakesBeforeFail = wakes.length;
+  await assert.rejects(
+    () => service.sendMessage(
+      { workstreamId: ws.id, role: 'task-agent', agentId: ws.orchestratorAgentId, handle: 'dev1', sessionId: null, swarmId: null, taskId: null, orchestratorAgentId: ws.orchestratorAgentId },
+      { to: '@orchestrator', message: 'L'.repeat(5_000) },
+    ),
+    (error) => error.data?.reason === 'overflow_persist_failed',
+    'P1-08: SendMessage refuses to truncate & drop payload when overflow doc cannot persist',
+  );
+  assert.equal(store.listBoardEvents(ws.id, { since: 0, limit: 500 }).length, boardBeforeFail, 'no truncated board event appended');
+  assert.equal(wakes.length, wakesBeforeFail, 'no truncated wake enqueued');
+  service.space.writeDoc = originalWriteDoc;
+
+  // WakeQueue batch overflow & single-event overflow failure must preserve events and never invoke consume().
+  let shouldFailPersist = true;
+  let consumedCount = 0;
+  let deliveredCount = 0;
+  const qLossless = new WorkstreamWakeQueue({
+    store,
+    isBusy: () => false,
+    persistOverflow: async () => {
+      if (shouldFailPersist) throw new Error('disk full');
+      return 'system/overflow/recovered.md';
+    },
+    deliverWake: async (_ws, prompt) => {
+      deliveredCount += 1;
+      assert.match(prompt, /document:\/\/system\/overflow\/recovered\.md/);
+      return { status: 'accepted' };
+    },
+    maxBatchBytes: 300,
+    maxEventBytes: 200,
+  });
+  qLossless.enqueue(ws.id, {
+    priority: 'P1',
+    kind: 'notice',
+    text: 'Z'.repeat(600),
+    consume: () => { consumedCount += 1; },
+  });
+  const failedFlush = await qLossless.flush(ws.id);
+  assert.equal(failedFlush.status, 'not_accepted');
+  assert.equal(failedFlush.reason, 'overflow_persist_failed');
+  assert.equal(deliveredCount, 0, 'P1-08: must not deliver truncated wake without persisted overflow link');
+  assert.equal(consumedCount, 0, 'P1-08: must not call consume() when overflow persist failed');
+  assert.equal(qLossless.pending(ws.id).length, 1, 'original event remains queued losslessly');
+
+  // Once persistence recovers, retry delivers with link and consumes cleanly.
+  shouldFailPersist = false;
+  const recoveredFlush = await qLossless.flush(ws.id);
+  assert.equal(recoveredFlush.status, 'accepted');
+  assert.equal(deliveredCount, 1);
+  assert.equal(consumedCount, 1);
+  assert.equal(qLossless.pending(ws.id).length, 0);
+  qLossless.close();
 });

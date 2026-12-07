@@ -405,17 +405,19 @@ test('N-3: stop_unconfirmed explains manual check or restart and never promises 
     (error) => {
       assert.equal(error.data?.reason, 'stop_unconfirmed');
       assert.doesNotMatch(error.message, /自动重试/);
-      assert.match(error.message, /人工确认|重启/);
+      assert.doesNotMatch(error.message, /重启应用/);
+      assert.match(error.message, /人工确认/);
       return true;
     },
   );
-  // Also verify close() error copy does not claim automatic retry.
+  // Also verify close() error copy does not claim automatic retry or equate app restart with OS exit proof (P2-02).
   await assert.rejects(
     service.runner.close(),
     (error) => {
       assert.equal(error.data?.reason, 'stop_unconfirmed');
       assert.doesNotMatch(error.message, /自动重试/);
-      assert.match(error.message, /人工确认|重启/);
+      assert.doesNotMatch(error.message, /重启应用/);
+      assert.match(error.message, /人工确认/);
       return true;
     },
   );
@@ -596,4 +598,112 @@ test('N-5(4): measureOutcome rejects with outcome_unmeasurable when an untracked
       return true;
     },
   );
+});
+
+test('P1-07: real provider onTurnCompleted failure keeps status failed (not idle), marks Orchestrator lastOutcomeUnknown, suppresses idle wakes, and allows person recovery', async (t) => {
+  const root = tmpDir(t);
+  const rt = await makeRuntime(t, { root, repo: makeRepo(root) });
+  let nextStopReason = 'failed';
+  let nextError = 'provider 503 overloaded';
+  let idleSignals = 0;
+  let driverEvents = null;
+  let turnSeq = 0;
+  const fakeDriver = {
+    provider: 'codex',
+    capabilities: { resume: true, steer: false, orchestration: true, network: false, policies: ['read-only', 'workspace-write', 'full-auto'] },
+    alive: true,
+    busy: false,
+    closing: false,
+    sessionId: 'thread-p107',
+    async open() { return 'thread-p107'; },
+    async startTurn({ turnKey }) {
+      this.busy = true;
+      turnSeq += 1;
+      const sr = nextStopReason;
+      const err = nextError;
+      setImmediate(() => {
+        this.busy = false;
+        driverEvents.onTurnCompleted(turnKey, {
+          turnId: `t-${turnSeq}`, stopReason: sr, finalText: '', diff: null, usage: null, error: err,
+        });
+      });
+      return { status: 'accepted' };
+    },
+    async interrupt() { return true; },
+    async close() { this.alive = false; this.closing = true; },
+    redactText: (text) => text,
+  };
+  const manager = new AgentSessionManager({
+    launch: (_sid, _cwd, events) => { driverEvents = events; return fakeDriver; },
+    workstreamsEnabled: () => true,
+    workstreamInstructions: () => 'orchestrator rules',
+    onSessionIdle: () => { idleSignals += 1; },
+  });
+  t.after(() => manager.dispose());
+  const session = await manager.create({ cwd, policy: 'workspace-write', workstreamId: rt.ws.id, sessionRole: 'orchestrator' });
+  rt.service.restoreOrchestratorSession(rt.ws.id, session.id);
+  const sync = new WorkstreamSessionSync(rt.service, (id) => manager.activeTurnOrigin(id));
+  const off = manager.onSessionsChanged((sessions) => sync.onSessionsChanged(sessions));
+  t.after(off);
+
+  const idleBefore = idleSignals;
+  assert.equal((await manager.send(session.id, { text: 'trigger provider failure' })).status, 'accepted');
+  await waitFor(() => manager.list().find((s) => s.id === session.id)?.status === 'failed', { label: 'session failed on provider error' });
+
+  const failedSession = manager.list().find((s) => s.id === session.id);
+  assert.equal(failedSession.status, 'failed', 'P1-07: non-completed turn failure must not fold back to idle');
+  assert.equal(failedSession.lastTurnStatus, 'failed');
+  assert.equal(idleSignals, idleBefore, 'P1-07: failed turn must never emit onSessionIdle');
+
+  const orch = rt.store.getAgent(rt.ws.id, rt.ws.orchestratorAgentId);
+  assert.equal(orch.lastOutcomeUnknown, true, 'WorkstreamSessionSync marks Orchestrator outcome unknown');
+  assert.ok(orch.lastOutcomeUnknownAt);
+  assert.equal(rt.store.isWakeSuspended(rt.ws.id), true);
+
+  // Person sends a recovery message on the STILL-ALIVE driver -> accepted, clears lastOutcomeUnknown, completes cleanly.
+  nextStopReason = 'completed';
+  nextError = null;
+  const recovery = await manager.send(session.id, { text: 'retry now', submittedAt: Date.now() + 1_000 });
+  assert.equal(recovery.status, 'accepted', 'person can recover on a live session after turn failure');
+  await waitFor(() => manager.list().find((s) => s.id === session.id)?.status === 'idle', { label: 'recovered session idle' });
+  assert.equal(rt.store.getAgent(rt.ws.id, rt.ws.orchestratorAgentId).lastOutcomeUnknown, false);
+  assert.equal(rt.store.isWakeSuspended(rt.ws.id), false);
+});
+
+test('P2-01: verifier records _verify-* outbox ownership while running (before cleanupWorktree) and rejects verifyAgent after drain starts', async (t) => {
+  const root = tmpDir(t);
+  const repo = makeRepo(root, { 'slow.js': 'setTimeout(() => {}, 60_000);\n' });
+  const outbox = join(root, 'verify-outbox.json');
+  const verifier = new WorkstreamAgentVerifier({
+    getVerificationConfig: () => ({
+      policy: 'required',
+      commands: [{ name: 'slow', command: `"${process.execPath}" slow.js`, timeoutMs: 30_000, required: true }],
+      copyIgnored: [],
+    }),
+    outboxFile: () => outbox,
+  });
+  t.after(() => verifier.dispose());
+  const ws = { id: 'ws_p201', repos: [{ repoId: 'repo_app', label: 'app', rootPath: repo, defaultBranch: 'main', hostId: 'local', addedAt: '' }] };
+  const agent = { id: 'wsa_1', handle: 'a1', workspaceMode: 'worktree', worktreePath: repo, repoId: 'repo_app', taskId: null };
+
+  await verifier.verifyAgent(ws, agent);
+  await waitFor(() => verifier.latestFor('wsa_1')?.status === 'running', { timeoutMs: 10_000, label: 'running' });
+
+  // Ownership MUST already be persisted in the outbox BEFORE cleanupWorktree runs (P2-01)!
+  assert.equal(existsSync(outbox), true, 'outbox file created when worktreeName was assigned');
+  const persisted = JSON.parse(readFileSync(outbox, 'utf8'));
+  assert.equal(persisted.intents.length, 1);
+  assert.match(persisted.intents[0].worktreePath, /_verify-/);
+
+  // Dispose abruptly (simulating shutdown hitting between terminal status and cleanupWorktree) -> recover() still cleans it!
+  await verifier.drainAndDispose(50);
+  const stillLeft = persisted.intents[0].worktreePath;
+  const verifier2 = new WorkstreamAgentVerifier({
+    getVerificationConfig: () => null,
+    outboxFile: () => outbox,
+  });
+  t.after(() => verifier2.dispose());
+  const pending = await verifier2.recover();
+  assert.deepEqual(pending, []);
+  assert.equal(existsSync(stillLeft), false, 'recover() removed pre-registered _verify-* worktree');
 });

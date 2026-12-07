@@ -289,4 +289,58 @@ test('W2b N-4 & N-6: legacy import auto-attempt guard and WorkstreamClient refre
   await Promise.all([slowRefreshA, switchingToB]);
   assert.equal(raceClient.getSnapshot().snapshot.activeWorkstreamId, 'ws_b', 'setActive(ws_b) awaits actual ws_b snapshot and never flashes stale ws_a');
   stopWatchA();
+
+  // P2-03: ABA probe — slow watchSpace #1 -> unsubscribe -> re-subscribe #2 -> resolve #2 (new) before #1 (old).
+  // Global monotonic nextSpaceSeq ensures #1 cannot alias #2's seq and overwrite newer state.
+  let abaCall = 0;
+  let resolveAbaOld = null;
+  let resolveAbaNew = null;
+  const abaTransport = {
+    onEvent: () => () => {},
+    setActive: async () => ({ ok: true }),
+    snapshot: ({ workstreamId } = {}) => {
+      abaCall += 1;
+      const n = abaCall;
+      return new Promise((resolve) => {
+        if (n === 1) resolveAbaOld = () => resolve({ ok: true, snapshot: mkSnap(workstreamId ?? 'ws_aba', ['ws_aba'], 'OLD-v1') });
+        else resolveAbaNew = () => resolve({ ok: true, snapshot: mkSnap(workstreamId ?? 'ws_aba', ['ws_aba'], 'NEW-v2') });
+      });
+    },
+  };
+  const abaClient = new WorkstreamClient({ transport: () => abaTransport, isAvailable: () => true });
+  const abaUnwatch1 = abaClient.watchSpace('ws_aba');
+  assert.equal(typeof resolveAbaOld, 'function');
+  abaUnwatch1(); // deletes spaceSeq['ws_aba']
+  const abaUnwatch2 = abaClient.watchSpace('ws_aba');
+  assert.equal(typeof resolveAbaNew, 'function');
+  resolveAbaNew();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(abaClient.getSnapshot().spaces.ws_aba.workstreams[0].title, 'NEW-v2');
+  resolveAbaOld();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(abaClient.getSnapshot().spaces.ws_aba.workstreams[0].title, 'NEW-v2', 'P2-03: stale pre-unwatch response must never overwrite newer re-subscribed snapshot');
+  abaUnwatch2();
+
+  // P2-07: when host answers `{ ok: false, disabled: true }` (workstreamsEnabled === false), client cleanly disables with zero retries/errors.
+  let disabledCalls = 0;
+  const disabledTransport = {
+    onEvent: () => () => {},
+    setActive: async () => ({ ok: false, disabled: true, error: 'Workstreams 已关闭' }),
+    snapshot: async () => {
+      disabledCalls += 1;
+      return { ok: false, disabled: true, error: 'Workstreams 已关闭' };
+    },
+  };
+  const disabledClient = new WorkstreamClient({ transport: () => disabledTransport, isAvailable: () => true });
+  await disabledClient.refresh();
+  assert.equal(disabledClient.getSnapshot().loaded, true);
+  assert.equal(disabledClient.getSnapshot().available, false);
+  assert.equal(disabledClient.getSnapshot().error, null);
+  assert.equal(disabledCalls, 1);
+  // Subsequent refresh() / watchSpace() must not invoke snapshot again.
+  await disabledClient.refresh();
+  const unwatchDisabled = disabledClient.watchSpace('ws_any');
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(disabledCalls, 1, 'P2-07: no extra snapshot IPC calls after host reports disabled');
+  unwatchDisabled();
 });

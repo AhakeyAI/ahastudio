@@ -10,7 +10,10 @@ import { join } from 'node:path';
 import test from 'node:test';
 import electron from 'electron';
 
-import { registerWorkstreamIpc, WORKSTREAM_CHANGE_THROTTLE_MS } from '../dist-electron/ipc/workstream.js';
+import { registerSwarmIpc } from '../dist-electron/ipc/swarm.js';
+import { registerDisabledWorkstreamIpc, registerWorkstreamIpc, WORKSTREAM_CHANGE_THROTTLE_MS } from '../dist-electron/ipc/workstream.js';
+import { SwarmService } from '../dist-electron/swarm/swarm-service.js';
+import { SwarmStore } from '../dist-electron/swarm/swarm-store.js';
 import { AgentSessionManager } from '../dist-electron/orchestration/agent-session-manager.js';
 import { CodexAppServerPilot } from '../dist-electron/orchestration/codex-app-server-pilot.js';
 import { captureWorkerSnapshotOid } from '../dist-electron/orchestration/worker-git-integration.js';
@@ -26,8 +29,13 @@ const MAIN_WINDOW_ID = 7;
 function captureIpc(t) {
   const handlers = new Map();
   const original = electron.ipcMain.handle;
+  const originalRemove = electron.ipcMain.removeHandler;
   electron.ipcMain.handle = (channel, fn) => handlers.set(channel, fn);
-  t.after(() => { electron.ipcMain.handle = original; });
+  electron.ipcMain.removeHandler = (channel) => handlers.delete(channel);
+  t.after(() => {
+    electron.ipcMain.handle = original;
+    electron.ipcMain.removeHandler = originalRemove;
+  });
   const sent = [];
   const win = {
     isDestroyed: () => false,
@@ -344,14 +352,14 @@ test('W2b IPC & service: doc version history, dispatch-doc-comment, index persis
       status: 'awaiting_confirmation',
       headCommit: snapshotOid,
       verificationId: null,
-      blindReviewRequired: false,
+      blindReviewRequired: true,
       blindReviewMemberId: null,
-      blindReviewStatus: 'skipped',
-      blindReviewCliId: null,
+      blindReviewStatus: 'passed',
+      blindReviewCliId: 'claude',
       blindReviewSingleCli: false,
       blindReviewFindings: [],
-      blindReviewSummary: null,
-      skipBlindReviewReason: 'test',
+      blindReviewSummary: 'LGTM',
+      skipBlindReviewReason: null,
       publishSummary: 'Add feature.txt',
       publishedCommit: null,
       publishedAt: null,
@@ -381,10 +389,10 @@ test('W2b IPC & service: doc version history, dispatch-doc-comment, index persis
   const afterAgent = store.getAgent(ws.id, agent.id);
   assert.equal(afterAgent.archived, 'computer-kept', 'uncommitted standalone worktree stays kept after auto-cleanup');
 
-  // Clean committed worktree IS removed and archived as computer-deleted when autoCleanupAfterPublish is enabled.
+  // Clean committed worktree AND owned aha/worker/* branch are both removed when autoCleanupAfterPublish is enabled (P2-05).
   const cleanWtPath = join(rt.root, 'git-wt-clean');
   const headNow = git(gitRepo, ['rev-parse', 'refs/heads/main']);
-  git(gitRepo, ['worktree', 'add', '-b', 'aha/task-clean', cleanWtPath, headNow]);
+  git(gitRepo, ['worktree', 'add', '-b', 'aha/worker/task-clean', cleanWtPath, headNow]);
   writeFileSync(join(cleanWtPath, 'clean.txt'), 'committed clean worktree\n', 'utf8');
   git(cleanWtPath, ['add', 'clean.txt']);
   git(cleanWtPath, ['commit', '-m', 'clean feature']);
@@ -392,16 +400,16 @@ test('W2b IPC & service: doc version history, dispatch-doc-comment, index persis
   const cleanAgent = store.insertAgent(ws.id, {
     role: 'task-agent', title: 'Clean Dev', handle: 'cleaner', cliId: 'codex',
     repoId: bound.repoId, readOnly: false, workspaceMode: 'worktree',
-    cwd: cleanWtPath, worktreePath: cleanWtPath, branch: 'aha/task-clean', baseCommit: headNow, ownsBranch: false,
+    cwd: cleanWtPath, worktreePath: cleanWtPath, branch: 'aha/worker/task-clean', baseCommit: headNow, ownsBranch: true,
   });
   const cleanTask = service.tasks.createTask(ws.id, {
     title: 'Clean standalone feature', repoId: bound.repoId, deliveryTarget: 'local-main', assigneeAgentId: cleanAgent.id,
   });
   service.tasks.updateTask(ws.id, cleanTask.id, {
     landingGate: {
-      status: 'awaiting_confirmation', headCommit: cleanSnap, verificationId: null, blindReviewRequired: false,
-      blindReviewMemberId: null, blindReviewStatus: 'skipped', blindReviewCliId: null, blindReviewSingleCli: false,
-      blindReviewFindings: [], blindReviewSummary: null, skipBlindReviewReason: 'test', publishSummary: 'Add clean.txt',
+      status: 'awaiting_confirmation', headCommit: cleanSnap, verificationId: null, blindReviewRequired: true,
+      blindReviewMemberId: null, blindReviewStatus: 'passed', blindReviewCliId: 'claude', blindReviewSingleCli: false,
+      blindReviewFindings: [], blindReviewSummary: 'LGTM', skipBlindReviewReason: null, publishSummary: 'Add clean.txt',
       publishedCommit: null, publishedAt: null,
     },
   });
@@ -409,6 +417,7 @@ test('W2b IPC & service: doc version history, dispatch-doc-comment, index persis
   assert.equal(cleanLanded.ok, true, cleanLanded.error);
   assert.equal(readFileSync(join(gitRepo, 'clean.txt'), 'utf8'), 'committed clean worktree\n');
   assert.equal(store.getAgent(ws.id, cleanAgent.id).archived, 'computer-deleted', 'clean standalone worktree removed by autoCleanupAfterPublish');
+  assert.throws(() => git(gitRepo, ['rev-parse', '--verify', 'refs/heads/aha/worker/task-clean']), 'P2-05: clean owned branch with commits deleted');
 
   // 3. Index-level persistenceHealth is surfaced by buildWorkstreamSnapshot even when active workstream is ok.
   const roRoot = mkdtempSync(join(tmpdir(), 'aha-ws-index-health-'));
@@ -680,4 +689,79 @@ test('W2b review regressions (round 3): standalone I5/I6 landing gate refuses fa
   const delTrig = await ipc.invoke('trigger-verification', { workstreamId: ws.id, targetType: 'task', targetId: delTask.id });
   assert.equal(delTrig.ok, false);
   assert.match(delTrig.error, /已归档|已删除/);
+});
+
+test('P1-05 & P2-07: nested Swarm confirm-landing / swarm:confirm-publish enforce parent task deliveryTarget, and disabled Workstreams answers workstream:snapshot cleanly', async (t) => {
+  // 1. P2-07: when workstreamsEnabled === false, registerDisabledWorkstreamIpc handles workstream:snapshot cleanly.
+  const disabledIpc = captureIpc(t);
+  const disabledReg = registerDisabledWorkstreamIpc(disabledIpc.ctx);
+  const disabledRes = await disabledIpc.invoke('snapshot', {});
+  assert.equal(disabledRes.ok, false);
+  assert.equal(disabledRes.disabled, true);
+  assert.equal(disabledIpc.handlers.has('workstream:snapshot'), true);
+  disabledReg.dispose();
+  assert.equal(disabledIpc.handlers.has('workstream:snapshot'), false, 'dispose removes rollback snapshot handler');
+
+  // 2. P1-05: nested Swarm bound to pr-only parent task is rejected on BOTH workstream:confirm-landing (targetType=swarm & task) AND swarm:confirm-publish!
+  const root = tmpDir(t, 'aha-ws-p105-ipc-');
+  const repo = makeRepo(root, { 'README.md': '# p105\n' });
+  const rt = await makeRuntime(t, { root, repo });
+  const swarmStore = new SwarmStore(() => join(root, 'swarm-state.json'));
+  const swarm = new SwarmService({
+    store: swarmStore,
+    endpointUrl: () => 'http://127.0.0.1:0',
+    availableClis: () => ['codex'],
+    ...rt.service.swarmHooks(),
+  });
+  rt.service.attachSwarm(swarm);
+  t.after(async () => { await swarm.dispose(); });
+
+  const prTask = rt.service.tasks.createTask(rt.ws.id, {
+    title: 'PR-only swarm task', repoId: rt.ws.repos[0].repoId, deliveryTarget: 'pr-only', executionMode: 'swarm',
+  });
+  const started = await rt.service.startTaskSwarm(rt.service.personCaller(rt.ws.id), {
+    taskId: prTask.id, objective: 'PR-only feature', mode: 'swarm',
+  });
+  const head = 'a'.repeat(40);
+  swarm.store.runMutation(() => {
+    const s = swarm.store.getSession(started.swarmId);
+    s.landingGate.status = 'awaiting_confirmation';
+    s.landingGate.headCommit = head;
+  });
+
+  const ipc = captureIpc(t);
+  const wsReg = registerWorkstreamIpc(ipc.ctx, {
+    service: rt.service,
+    swarm,
+    orchestratorSessionId: () => null,
+    ensureOrchestratorSession: async () => 'orch-1',
+    sendToOrchestrator: async () => ({ accepted: true }),
+  });
+  const swReg = registerSwarmIpc(ipc.ctx, {
+    service: swarm,
+    assertSwarmPublishAllowed: (id) => { rt.service.bridge.assertSwarmAllowsLocalMainPublish(id); },
+    start: async () => ({ swarmId: started.swarmId }),
+    unbind: async () => {},
+    onMemberTimeline: () => () => {},
+    onChanged: () => () => {},
+  });
+  t.after(() => { wsReg.dispose(); swReg.dispose(); });
+
+  const viaTask = await ipc.invoke('confirm-landing', {
+    workstreamId: rt.ws.id, targetType: 'task', targetId: prTask.id, headCommit: head,
+  });
+  assert.equal(viaTask.ok, false);
+  assert.match(viaTask.error, /local-main/);
+
+  const viaSwarmTarget = await ipc.invoke('confirm-landing', {
+    workstreamId: rt.ws.id, targetType: 'swarm', targetId: started.swarmId, headCommit: head,
+  });
+  assert.equal(viaSwarmTarget.ok, false);
+  assert.match(viaSwarmTarget.error, /pr-only|local-main/);
+
+  const viaSwarmIpc = await ipc.handlers.get('swarm:confirm-publish')({ sender: { id: MAIN_WINDOW_ID } }, {
+    swarmId: started.swarmId, headCommit: head,
+  });
+  assert.equal(viaSwarmIpc.ok, false);
+  assert.match(viaSwarmIpc.error, /pr-only|local-main/);
 });
