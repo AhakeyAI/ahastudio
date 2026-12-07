@@ -34,6 +34,14 @@ class ToastStore {
   push(kind: ToastKind, text: string, ttlMs = kind === 'error' ? 6000 : 4200): number {
     const trimmed = text.trim();
     if (!trimmed) return -1;
+    // Repeating a message that is still on screen refreshes it instead of stacking a copy.
+    const existing = this.items.find((t) => t.kind === kind && t.text === trimmed);
+    if (existing) {
+      const timer = this.timers.get(existing.id);
+      if (timer) clearTimeout(timer);
+      this.timers.set(existing.id, setTimeout(() => this.dismiss(existing.id), ttlMs));
+      return existing.id;
+    }
     const id = this.nextId++;
     // Drop the oldest when full so a fresh error is never invisible.
     if (this.items.length >= MAX_TOASTS) this.dismiss(this.items[0].id);

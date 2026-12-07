@@ -46,11 +46,13 @@ test('tokenizeCodeLinesSync waits for language load then highlights while preser
     sample
   );
 
-  // Light+ comment green (#008000), keyword/const blue (#0000FF), string red (#A31515), numeric (#098658)
-  assert.equal(tokens[0].find((t) => t.text.includes('greeting'))?.color, '#008000');
-  assert.equal(tokens[1].find((t) => t.text === 'const')?.color, '#0000FF');
-  assert.equal(tokens[1].find((t) => t.text === "'hello'")?.color, '#A31515');
-  assert.equal(tokens[3].find((t) => t.text === '42')?.color, '#098658');
+  // Catppuccin Latte: comment overlay2 (#7C7F93), keyword mauve (#8839EF), string green (#40A02B), number peach (#FE640B)
+  assert.equal(tokens[0].find((t) => t.text.includes('greeting'))?.color, '#7C7F93');
+  assert.equal(tokens[1].find((t) => t.text === 'const')?.color, '#8839EF');
+  assert.equal(tokens[1].find((t) => t.text === "'hello'")?.color, '#40A02B');
+  assert.equal(tokens[3].find((t) => t.text === '42')?.color, '#FE640B');
+  // Latte's default foreground (#4C4F69) is omitted so identifiers inherit the surrounding ink.
+  assert.equal(tokens[1].find((t) => t.text.includes('msg'))?.color, undefined);
   assert.deepEqual(tokens[2], []);
 });
 
@@ -62,7 +64,7 @@ test('tokenizeCodeLinesSync guards oversized lines and char budget without dropp
   assert.ok(tokens);
   assert.equal(tokens.length, 2);
   assert.equal(tokens[0].map((t) => t.text).join(''), hugeLine);
-  assert.equal(tokens[1].find((t) => t.text === 'const')?.color, '#0000FF');
+  assert.equal(tokens[1].find((t) => t.text === 'const')?.color, '#8839EF');
 
   const padLine = 'x'.repeat(1000);
   const count = Math.ceil(CODE_HIGHLIGHT_MAX_CHARS / 1000) + 10;
@@ -92,13 +94,13 @@ test('tokenizeDiffRowsSync skips headers and isolates del/add grammar state insi
   assert.equal(tokenRows[2], null);
   assert.equal(tokenRows[6], null);
 
-  assert.equal(tokenRows[3]?.[0]?.color, '#008000');
-  assert.equal(tokenRows[4]?.find((t) => t.text === 'const')?.color, '#0000FF');
-  assert.equal(tokenRows[5]?.find((t) => t.text === 'const')?.color, '#0000FF');
+  assert.equal(tokenRows[3]?.[0]?.color, '#7C7F93');
+  assert.equal(tokenRows[4]?.find((t) => t.text === 'const')?.color, '#8839EF');
+  assert.equal(tokenRows[5]?.find((t) => t.text === 'const')?.color, '#8839EF');
   assert.equal(tokenRows[4]?.map((t) => t.text).join(''), 'const afterAdd = 42;');
 });
 
-test('tokenizeCodeLinesSync and tokenizeDiffRowsSync switch to dark-plus palette in dark mode', async () => {
+test('tokenizeCodeLinesSync and tokenizeDiffRowsSync switch to the Catppuccin Mocha palette in dark mode', async () => {
   await ensureCodeLanguageLoaded('typescript');
   const sample = ['// note', "const msg = 'hi';", 'const num = 7;'];
 
@@ -106,16 +108,17 @@ test('tokenizeCodeLinesSync and tokenizeDiffRowsSync switch to dark-plus palette
   const dark = tokenizeCodeLinesSync(sample, 'typescript', 'dark');
   assert.ok(light && dark);
 
-  assert.equal(dark[0].find((t) => t.text.includes('note'))?.color, '#6A9955');
-  assert.equal(dark[1].find((t) => t.text === 'const')?.color, '#569CD6');
-  assert.equal(dark[1].find((t) => t.text === "'hi'")?.color, '#CE9178');
-  assert.equal(dark[2].find((t) => t.text === '7')?.color, '#B5CEA8');
+  // Catppuccin Mocha: comment overlay2 (#9399B2), keyword mauve (#CBA6F7), string green (#A6E3A1), number peach (#FAB387)
+  assert.equal(dark[0].find((t) => t.text.includes('note'))?.color, '#9399B2');
+  assert.equal(dark[1].find((t) => t.text === 'const')?.color, '#CBA6F7');
+  assert.equal(dark[1].find((t) => t.text === "'hi'")?.color, '#A6E3A1');
+  assert.equal(dark[2].find((t) => t.text === '7')?.color, '#FAB387');
   assert.notEqual(
     dark[1].find((t) => t.text === 'const')?.color,
     light[1].find((t) => t.text === 'const')?.color
   );
-  // Default dark-plus foreground (#D4D4D4) should be omitted so tokens inherit --wrp-ink.
-  assert.equal(dark[2].find((t) => t.text.includes('='))?.color, undefined);
+  // Mocha's default foreground (#CDD6F4) is omitted so identifiers inherit the surrounding ink.
+  assert.equal(dark[2].find((t) => t.text.includes('num'))?.color, undefined);
 
   const diffTokens = tokenizeDiffRowsSync(
     [{ kind: 'add', text: "const greeting = 'ok';" }],
@@ -123,6 +126,6 @@ test('tokenizeCodeLinesSync and tokenizeDiffRowsSync switch to dark-plus palette
     'dark'
   );
   assert.ok(diffTokens);
-  assert.equal(diffTokens[0]?.find((t) => t.text === 'const')?.color, '#569CD6');
-  assert.equal(diffTokens[0]?.find((t) => t.text === "'ok'")?.color, '#CE9178');
+  assert.equal(diffTokens[0]?.find((t) => t.text === 'const')?.color, '#CBA6F7');
+  assert.equal(diffTokens[0]?.find((t) => t.text === "'ok'")?.color, '#A6E3A1');
 });

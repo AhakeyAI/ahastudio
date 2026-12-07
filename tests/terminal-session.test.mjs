@@ -86,13 +86,14 @@ const oscTrackerUrl = await loadPureTs('../src/lib/terminal-osc-tracker.ts', {
 });
 const paneTreeUrl = await loadPureTs('../src/lib/terminal-pane-tree.ts');
 
+const appearanceUrl = moduleUrl(await readFile(new URL('../src/lib/terminal-appearance.ts', import.meta.url), 'utf8'));
 const sessionSource = await readFile(new URL('../src/lib/terminal-session.ts', import.meta.url), 'utf8');
 const sessionUrl = moduleUrl('const {Terminal, FitAddon, Unicode11Addon} = globalThis.__terminalTest;\n'
   + `import { createTerminalOscTracker } from ${JSON.stringify(oscTrackerUrl)};\n`
+  + `import { TERMINAL_FONT_FAMILY } from ${JSON.stringify(appearanceUrl)};\n`
   + sessionSource.replace(/^import .*;\r?\n/gm, ''));
 const { TerminalSession } = await import(sessionUrl);
 const storeSource = await readFile(new URL('../src/lib/terminal-session-store.ts', import.meta.url), 'utf8');
-const appearanceUrl = moduleUrl(await readFile(new URL('../src/lib/terminal-appearance.ts', import.meta.url), 'utf8'));
 const storeUrl = moduleUrl(storeSource.replace("'./terminal-session'", JSON.stringify(sessionUrl))
   .replace("'./terminal-appearance'", JSON.stringify(appearanceUrl)));
 const { terminalSessionStore } = await import(storeUrl);
@@ -382,14 +383,14 @@ test('terminal appearance defaults to system, tracks OS color-scheme changes, an
 
     assert.equal(store.getAppearancePreference(), 'system');
     assert.equal(store.getAppearance(), 'dark');
-    assert.equal(session.terminal.options.theme.background, '#1e1e1e');
+    assert.equal(session.terminal.options.theme.background, '#1E1E2E');
     assert.equal(session.terminal.options.minimumContrastRatio, 3);
 
     // OS switches to light while in system mode -> updates session automatically.
     osDark = false;
     for (const fn of mediaListeners) fn({ matches: false });
     assert.equal(store.getAppearance(), 'light');
-    assert.equal(session.terminal.options.theme.background, '#ffffff');
+    assert.equal(session.terminal.options.theme.background, '#F2F5EF');
     assert.equal(session.terminal.options.minimumContrastRatio, 4.5);
 
     // Explicit override ignores OS changes.

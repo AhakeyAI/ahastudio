@@ -53,8 +53,9 @@ export function buildRendererSecurityHeaders(
   };
 }
 
+// Must equal --bg-canvas in src/styles/tokens.css so the cold-start frame matches the workbench.
 export function themeBackgroundColor(dark: boolean): string {
-  return dark ? '#1c1c1e' : '#f2f2f7';
+  return dark ? '#1E1E2E' : '#F2F5EF';
 }
 
 export function resolveAppAssetPath(bundleRoot: string, requestUrl: string): string | null {

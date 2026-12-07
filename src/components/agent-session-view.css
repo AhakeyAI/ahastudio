@@ -9,23 +9,23 @@
   --asv-ink-2: var(--workspace-muted);
   --asv-line: var(--workspace-line);
   --asv-surface: var(--workspace-surface);
-  --asv-bubble: color-mix(in srgb, var(--workspace-ink) 7%, var(--workspace-bg));
+  --asv-bubble: var(--chat-user-bubble);
   --asv-tint: color-mix(in srgb, var(--workspace-ink) 4%, var(--workspace-bg));
   --asv-hover: color-mix(in srgb, var(--workspace-ink) 6%, transparent);
   --asv-ok: var(--workspace-status-ok);
   --asv-bad: var(--workspace-status-err);
-  --asv-warn: #b45309;
-  --asv-add: #15803d;
-  --asv-del: #b91c1c;
-  --asv-link: var(--workspace-accent);
+  --asv-warn: var(--status-warning-ink);
+  --asv-add: var(--status-success-ink);
+  --asv-del: var(--status-danger-ink);
+  --asv-link: var(--accent-text);
   --asv-file-link-border: color-mix(in srgb, var(--asv-link) 34%, transparent);
   --asv-file-link-bg: color-mix(in srgb, var(--asv-link) 9%, transparent);
   --asv-file-link-border-hover: color-mix(in srgb, var(--asv-link) 56%, transparent);
   --asv-file-link-bg-hover: color-mix(in srgb, var(--asv-link) 14%, transparent);
   --asv-file-pill-border: color-mix(in srgb, var(--asv-ink) 10%, transparent);
   --asv-file-pill-bg: var(--asv-tint);
-  --asv-shadow: 0 1px 2px rgb(0 0 0 / 5%), 0 8px 24px -12px rgb(0 0 0 / 18%);
-  --asv-mono: var(--font-mono, ui-monospace, "SF Mono", "Cascadia Code", "JetBrains Mono", Consolas, monospace);
+  --asv-shadow: var(--shadow-floating);
+  --asv-mono: var(--font-mono);
 
   position: relative;
   display: flex;
@@ -37,19 +37,13 @@
   font-size: 14px;
   line-height: 1.6;
 }
-.local-terminal-workspace[data-appearance="dark"] .agent-session-view {
-  --asv-warn: #f0b35a;
-  --asv-add: #86efac;
-  --asv-del: #fca5a5;
-  /* Matches Orca's dark --chat-link luminance (~7.5:1 on #1e1e1e) so links stand out clearly from plain inline code. */
-  --asv-link: color-mix(in srgb, var(--workspace-accent) 62%, #9ed0ff);
+:root[data-appearance="dark"] .agent-session-view {
   --asv-file-link-border: color-mix(in srgb, var(--asv-link) 48%, transparent);
   --asv-file-link-bg: color-mix(in srgb, var(--asv-link) 14%, transparent);
   --asv-file-link-border-hover: color-mix(in srgb, var(--asv-link) 72%, transparent);
   --asv-file-link-bg-hover: color-mix(in srgb, var(--asv-link) 20%, transparent);
   --asv-file-pill-border: color-mix(in srgb, var(--asv-ink) 15%, transparent);
   --asv-file-pill-bg: color-mix(in srgb, var(--asv-ink) 6%, var(--workspace-bg));
-  --asv-shadow: 0 14px 32px -18px rgb(0 0 0 / 75%);
 }
 
 /* ---- Header ---- */
@@ -1039,7 +1033,7 @@ html.handheld .agent-session-view > .aha-crew-overlay { top: 52px; }
   position: absolute; bottom: calc(100% + 8px); z-index: 30; display: flex; flex-direction: column; gap: 4px;
   width: 300px; max-width: calc(100vw - 32px); max-height: min(460px, 62vh); padding: 6px; overflow: hidden;
   border: 1px solid color-mix(in srgb, var(--asv-ink) 12%, transparent); border-radius: 14px;
-  background: var(--asv-surface); box-shadow: 0 2px 6px rgb(0 0 0 / 6%), 0 18px 40px -16px rgb(0 0 0 / 28%);
+  background: var(--asv-surface); box-shadow: var(--shadow-floating);
   box-sizing: border-box;
   animation: asv-pop-in 120ms ease-out;
 }
@@ -1183,7 +1177,7 @@ html.handheld .agent-session-view > .aha-crew-overlay { top: 52px; }
   position: absolute; right: 8px; bottom: calc(100% + 8px); left: 8px; z-index: 30; display: flex; flex-direction: column;
   max-height: 312px; padding: 6px; overflow: hidden;
   border: 1px solid color-mix(in srgb, var(--asv-ink) 12%, transparent); border-radius: 14px;
-  background: var(--asv-surface); box-shadow: 0 2px 6px rgb(0 0 0 / 6%), 0 18px 40px -16px rgb(0 0 0 / 28%);
+  background: var(--asv-surface); box-shadow: var(--shadow-floating);
   animation: asv-pop-in 120ms ease-out;
 }
 .asv-suggest-head {
@@ -1456,13 +1450,12 @@ html.handheld .agent-session-view .asv-suggest-row { min-height: 36px; }
   --asv-surface: var(--workspace-surface);
   --asv-hover: color-mix(in srgb, var(--workspace-ink) 6%, transparent);
   --asv-tint: color-mix(in srgb, var(--workspace-ink) 4%, var(--workspace-bg));
-  --asv-shadow: 0 1px 2px rgb(0 0 0 / 5%), 0 8px 24px -12px rgb(0 0 0 / 18%);
+  --asv-shadow: var(--shadow-floating);
   top: 0;
   color: var(--asv-ink);
   font-size: 14px;
   line-height: 1.6;
 }
-.local-terminal-workspace[data-appearance="dark"] .asv-history.is-floating { --asv-shadow: 0 14px 32px -18px rgb(0 0 0 / 75%); }
 
 .asv-history {
   position: absolute;

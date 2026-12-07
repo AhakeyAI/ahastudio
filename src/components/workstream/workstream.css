@@ -1,28 +1,28 @@
 /* Workstreams W2a: sidebar switcher, AskUser dock card, task receipt card and inline chips. Plain CSS. */
 
 .ws-ui {
-  --ws-surface: var(--aha-bg-surface, #f6f7f9);
-  --ws-raised: var(--aha-bg-raised, #fff);
-  --ws-line: var(--aha-border-subtle, rgba(17, 20, 24, 0.08));
-  --ws-line-strong: var(--aha-border-strong, rgba(17, 20, 24, 0.16));
-  --ws-ink: var(--aha-text-primary, #14171a);
-  --ws-muted: var(--aha-text-secondary, #5b6168);
-  --ws-faint: var(--aha-text-tertiary, #8a9097);
-  --ws-accent: var(--aha-accent, #e8730c);
-  --ws-accent-soft: var(--aha-accent-soft, #fdf0e2);
-  --ws-r: var(--aha-r-md, 8px);
+  --ws-surface: var(--bg-sidebar);
+  --ws-raised: var(--bg-surface);
+  --ws-line: var(--border-subtle);
+  --ws-line-strong: var(--border-strong);
+  --ws-ink: var(--ink-primary);
+  --ws-muted: var(--ink-muted);
+  --ws-faint: var(--ink-faint);
+  --ws-accent: var(--accent);
+  --ws-accent-soft: var(--accent-soft);
+  --ws-r: var(--radius-md);
 }
 
 /* Status pills / dots shared by cards and chips. */
-.ws-status { display: inline-flex; align-items: center; gap: 5px; padding: 1px 8px; border-radius: var(--aha-r-pill, 999px); font-size: 11.5px; line-height: 18px; white-space: nowrap; background: var(--ws-surface); color: var(--ws-muted); }
+.ws-status { display: inline-flex; align-items: center; gap: 5px; padding: 1px 8px; border-radius: var(--radius-pill); font-size: 11.5px; line-height: 18px; white-space: nowrap; background: var(--ws-surface); color: var(--ws-muted); }
 .ws-dot { width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--ws-faint); }
-.ws-tone-active .ws-dot, .ws-dot.ws-tone-active { background: var(--aha-run, #2f7de1); }
+.ws-tone-active .ws-dot, .ws-dot.ws-tone-active { background: var(--status-info); }
 .ws-tone-review .ws-dot, .ws-dot.ws-tone-review { background: var(--ws-accent); }
-.ws-tone-done .ws-dot, .ws-dot.ws-tone-done { background: var(--aha-quota-ok, #2e9d5b); }
+.ws-tone-done .ws-dot, .ws-dot.ws-tone-done { background: var(--status-success-ink); }
 .ws-tone-canceled .ws-dot, .ws-dot.ws-tone-canceled { background: var(--ws-faint); }
-.ws-status.ws-tone-review { background: var(--ws-accent-soft); color: var(--ws-accent); font-weight: 600; }
-.ws-status.ws-tone-active { background: var(--aha-run-soft, #e8f1fd); color: var(--aha-run, #2f7de1); }
-.ws-status.ws-tone-done { color: var(--aha-quota-ok, #2e9d5b); }
+.ws-status.ws-tone-review { background: var(--ws-accent-soft); color: var(--accent-text); font-weight: 600; }
+.ws-status.ws-tone-active { background: var(--status-info-soft); color: var(--status-info-ink); }
+.ws-status.ws-tone-done { color: var(--status-success-ink); }
 .ws-status.ws-tone-canceled { text-decoration: line-through; }
 
 /* Sidebar switcher */
@@ -31,8 +31,8 @@
 .ws-switcher-trigger:hover { border-color: var(--ws-line-strong); }
 .ws-switcher-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
 .ws-badge { display: inline-flex; align-items: center; justify-content: center; min-width: 18px; height: 18px; padding: 0 5px; border-radius: 9px; font-size: 11px; font-weight: 600; background: var(--ws-surface); color: var(--ws-muted); }
-.ws-badge.is-attention { background: var(--ws-accent); color: #fff; }
-.ws-switcher-menu { position: absolute; z-index: 30; top: calc(100% + 4px); left: 0; right: 0; padding: 4px; border: 1px solid var(--ws-line-strong); border-radius: var(--ws-r); background: var(--ws-raised); box-shadow: var(--aha-shadow-card, 0 8px 24px rgba(0, 0, 0, 0.12)); max-height: 60vh; overflow: auto; }
+.ws-badge.is-attention { background: var(--ws-accent); color: var(--accent-ink); }
+.ws-switcher-menu { position: absolute; z-index: 30; top: calc(100% + 4px); left: 0; right: 0; padding: 4px; border: 1px solid var(--ws-line-strong); border-radius: var(--ws-r); background: var(--ws-raised); box-shadow: var(--shadow-floating); max-height: 60vh; overflow: auto; }
 .ws-switcher-item { display: flex; align-items: center; gap: 8px; width: 100%; padding: 6px 8px; border: 0; border-radius: 6px; background: transparent; color: var(--ws-ink); font: inherit; font-size: 13px; text-align: left; cursor: pointer; }
 .ws-switcher-item:hover, .ws-switcher-item.is-active { background: var(--ws-surface); }
 .ws-switcher-item small { color: var(--ws-faint); font-size: 11.5px; }
@@ -41,7 +41,7 @@
 .ws-btn { display: inline-flex; align-items: center; gap: 5px; padding: 4px 10px; border: 1px solid var(--ws-line-strong); border-radius: 6px; background: var(--ws-raised); color: var(--ws-ink); font: inherit; font-size: 12px; cursor: pointer; }
 .ws-btn:hover:not(:disabled) { border-color: var(--ws-ink); }
 .ws-btn:disabled { opacity: 0.5; cursor: default; }
-.ws-btn.is-primary { border-color: var(--ws-accent); background: var(--ws-accent); color: #fff; }
+.ws-btn.is-primary { border-color: var(--ws-accent); background: var(--ws-accent); color: var(--accent-ink); }
 .ws-btn.is-ghost { border-color: transparent; background: transparent; color: var(--ws-muted); }
 .ws-create { display: flex; flex-direction: column; gap: 6px; padding: 8px; }
 .ws-create input, .ws-create textarea { width: 100%; box-sizing: border-box; padding: 5px 8px; border: 1px solid var(--ws-line-strong); border-radius: 6px; background: var(--ws-raised); color: var(--ws-ink); font: inherit; font-size: 12.5px; }
@@ -52,7 +52,7 @@
 .ws-create-hint { margin: 0; font-size: 11.5px; color: var(--ws-faint); }
 
 /* AskUser dock card (non-blocking; the composer below stays usable). */
-.ws-ask { margin-bottom: 6px; padding: 10px 12px; border: 1px solid color-mix(in srgb, var(--ws-accent) 35%, var(--ws-line)); border-radius: 12px; background: var(--ws-raised); box-shadow: var(--aha-shadow-card, 0 4px 14px rgba(0, 0, 0, 0.06)); max-height: 42vh; overflow: auto; font-size: 13px; }
+.ws-ask { margin-bottom: 6px; padding: 10px 12px; border: 1px solid color-mix(in srgb, var(--ws-accent) 35%, var(--ws-line)); border-radius: 12px; background: var(--ws-raised); box-shadow: var(--shadow-floating); max-height: 42vh; overflow: auto; font-size: 13px; }
 .ws-ask-head { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; color: var(--ws-muted); font-size: 12px; }
 .ws-ask-head strong { color: var(--ws-accent); }
 .ws-ask-head .ws-ask-nav { margin-left: auto; display: flex; gap: 4px; }
@@ -64,7 +64,7 @@
 .ws-ask-options { display: flex; flex-wrap: wrap; gap: 6px; }
 .ws-option { padding: 3px 10px; border: 1px solid var(--ws-line-strong); border-radius: 999px; background: var(--ws-raised); color: var(--ws-ink); font: inherit; font-size: 12.5px; cursor: pointer; }
 .ws-option.is-recommended { border-color: color-mix(in srgb, var(--ws-accent) 60%, transparent); }
-.ws-option.is-selected { border-color: var(--ws-accent); background: var(--ws-accent); color: #fff; }
+.ws-option.is-selected { border-color: var(--ws-accent); background: var(--ws-accent); color: var(--accent-ink); }
 .ws-option small { margin-left: 4px; opacity: 0.8; font-size: 11px; }
 .ws-ask-custom { width: 100%; box-sizing: border-box; margin-top: 6px; padding: 5px 8px; border: 1px solid var(--ws-line-strong); border-radius: 6px; background: var(--ws-raised); color: var(--ws-ink); font: inherit; font-size: 12.5px; }
 .ws-ask-actions { display: flex; justify-content: flex-end; gap: 6px; }
@@ -79,19 +79,19 @@
 .ws-taskcard-row { display: flex; flex-wrap: wrap; gap: 4px 12px; margin-top: 6px; font-size: 12px; color: var(--ws-muted); }
 .ws-taskcard-row b { color: var(--ws-ink); font-weight: 500; }
 .ws-taskcard-links { display: flex; flex-direction: column; gap: 3px; margin-top: 6px; }
-.ws-linkbtn { display: inline-flex; align-items: center; gap: 5px; padding: 0; border: 0; background: none; color: var(--aha-info, #2f7de1); font: inherit; font-size: 12.5px; text-align: left; cursor: pointer; }
+.ws-linkbtn { display: inline-flex; align-items: center; gap: 5px; padding: 0; border: 0; background: none; color: var(--accent-text); font: inherit; font-size: 12.5px; text-align: left; cursor: pointer; }
 .ws-linkbtn:hover { text-decoration: underline; }
-.ws-taskcard-error { margin-top: 6px; color: var(--aha-danger, #d23); font-size: 12px; }
+.ws-taskcard-error { margin-top: 6px; color: var(--status-danger-ink); font-size: 12px; }
 .ws-taskcard-meta { margin-top: 6px; color: var(--ws-faint); font-size: 11px; }
 
 /* Inline chips in Markdown */
 .ws-inline-chip { display: inline-flex; align-items: center; gap: 4px; padding: 0 6px; border: 1px solid var(--ws-line); border-radius: 999px; background: var(--ws-surface); color: var(--ws-ink); font-size: 0.92em; line-height: 1.5; vertical-align: baseline; cursor: pointer; }
 .ws-inline-chip:hover { border-color: var(--ws-line-strong); }
-.ws-inline-chip.is-doc { color: var(--aha-info, #2f7de1); }
+.ws-inline-chip.is-doc { color: var(--accent-text); }
 
 /* Read-only peek drawer (task / doc / agent) until the W2b tabs. */
-.ws-peek { position: fixed; z-index: 40; right: 16px; bottom: 16px; width: min(420px, calc(100vw - 32px)); max-height: 60vh; overflow: auto; padding: 12px 14px; border: 1px solid var(--ws-line-strong); border-radius: 12px; background: var(--ws-raised); box-shadow: var(--aha-shadow-card, 0 12px 32px rgba(0, 0, 0, 0.16)); font-size: 13px; }
+.ws-peek { position: fixed; z-index: 40; right: 16px; bottom: 16px; width: min(420px, calc(100vw - 32px)); max-height: 60vh; overflow: auto; padding: 12px 14px; border: 1px solid var(--ws-line-strong); border-radius: 12px; background: var(--ws-raised); box-shadow: var(--shadow-floating); font-size: 13px; }
 .ws-peek-close { position: absolute; top: 6px; right: 6px; }
-.ws-legacy-retry { margin: 0 0 8px; padding: 7px 9px; border: 1px solid color-mix(in srgb, var(--aha-attend, #d97706) 40%, var(--ws-line)); border-radius: var(--ws-r); background: var(--aha-attend-soft, rgba(217, 119, 6, 0.1)); color: var(--ws-ink); font-size: 11.5px; display: flex; flex-direction: column; gap: 6px; }
+.ws-legacy-retry { margin: 0 0 8px; padding: 7px 9px; border: 1px solid color-mix(in srgb, var(--status-warning) 40%, var(--ws-line)); border-radius: var(--ws-r); background: var(--status-warning-soft); color: var(--ws-ink); font-size: 11.5px; display: flex; flex-direction: column; gap: 6px; }
 .ws-legacy-retry > span { overflow: hidden; text-overflow: ellipsis; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; line-height: 1.45; }
 .ws-legacy-retry-actions { display: flex; gap: 6px; }
