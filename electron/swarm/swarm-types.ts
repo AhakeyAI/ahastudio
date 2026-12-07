@@ -140,6 +140,8 @@ export interface SwarmPost {
   refs: number[];
   isDone: boolean;
   replyToSeq?: number;
+  /** Legacy read-only blind-review scope from pre-D7 snapshots; never set on newly created posts. */
+  blindScopeMemberId?: string;
   createdAt: string;
 }
 

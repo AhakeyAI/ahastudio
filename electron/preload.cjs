@@ -175,10 +175,6 @@ const api = {
       return () => ipcRenderer.removeListener('agent:focus-pane', listener);
     },
   },
-  orchestration: {
-    // The v1 runtime is retired (W4b / ADR D7): only the read-only legacy archive remains.
-    legacyArchive: () => ipcRenderer.invoke('orchestration:legacy-archive', {}),
-  },
   swarm: {
     list: () => ipcRenderer.invoke('swarm:list', {}),
     snapshot: (opts) => ipcRenderer.invoke('swarm:snapshot', opts),

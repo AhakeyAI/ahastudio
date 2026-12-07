@@ -23,9 +23,9 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
 ```
 
 - Use `--test-concurrency=2` for batches: more parallel files fight over ConPTY handles on Windows.
-- `tests/workstream-swarm-git-e2e.test.mjs` is the real-Git E2E for Workstream/Swarm isolation,
-  D7 tool absence, outcome recovery, and the read-only v1 archive. Run it after touching worktree,
-  permission, or runner code.
+- `tests/workstream-swarm-git-e2e.test.mjs` is the real-Git E2E for Workstream + nested Swarm
+  isolation, D7 tool/action absence, I4 outcome recovery, and clean/dirty worktree lifecycle. Run it
+  after touching worktree, permission, or runner code.
 - Tests that cover `src/` (renderer) code transpile the TypeScript source directly; tests for
   `electron/` code import `dist-electron/`, so rebuild before running them.
 
@@ -80,14 +80,15 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   never a system or host-composed turn. Worktree boundaries and host-owned Git commands
   (`commit`/`reset`/`rebase`/`checkout`/`merge`/`push`/`stash`) are never grantable. Sub-agents
   inherit the coordinator / Orchestrator conversation's policy as a ceiling.
-- **I10 read-only legacy archive & schema forward-safety:** The retired v1 `orchestration-state.json`
-  is read strictly read-only through `orchestration-legacy-reader.ts` (never mutated, recovered, or
-  deleted). Versioned snapshots (`VersionedSnapshotRepository` for Swarm and Workstreams) from newer
-  schema versions open read-only with mutations and startup recovery side effects disabled.
+- **Schema forward-safety & zero-touch legacy files:** AhaStudio completely ignores any leftover
+  `<userData>/orchestration-state.json` from the retired v1 runtime (never reads, writes, migrates,
+  or deletes it). Versioned snapshots (`VersionedSnapshotRepository` for Swarm and Workstreams) from
+  newer schema versions open read-only with mutations and startup recovery side effects disabled.
 
 ## Code map
 
-- `electron/orchestration/` — 19 kept shared kernel files (the v1 orchestration runtime is retired):
+- `electron/orchestration/` — 17 kept shared kernel files (the v1 orchestration runtime and legacy
+  viewer are retired):
   - Sessions & drivers: `agent-session-manager.ts`, `agent-session-driver.ts`,
     `codex-app-server-pilot.ts`, `codex-catalog.ts`, `codex-runtime-diagnostics.ts`,
     `codex-runtime-types.ts`, `codex-thread-history.ts`, `windows-codex-job.ts`,
@@ -98,9 +99,6 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
     audit summaries), `mcp-tool-permissions.ts`, `worker-worktree-placement.ts`,
     `orchestration-settings.ts` (`swarmAutoTeam`, `swarmAutoCleanup`, `workstreamsEnabled`),
     `orchestration-types.ts`.
-  - Read-only v1 archive (I10): `orchestration-legacy-reader.ts` and `orchestration-legacy-types.ts`,
-    surfaced read-only through `electron/ipc/orchestration.ts` and
-    `src/components/LegacyOrchestrationArchivePanel.tsx`.
   - Companion headless kernels also live in `electron/agent-drivers/` (Claude, ACP, Pi drivers,
     capabilities, secret redaction), `electron/persistence/` (`AtomicSnapshotWriter`,
     `VersionedSnapshotRepository`), and `electron/git/`.

@@ -463,7 +463,6 @@ export interface VibeMeetApi {
     ) => Promise<{ ok: true; settings: OrchestrationSettings } | { ok: false; error: string }>;
     onChanged: (cb: () => void) => () => void;
   };
-  orchestration: OrchestrationApi;
   agentSessions?: AgentSessionsApi;
   swarm?: SwarmApi;
   /** Workstreams platform (W2a); absent when disabled or in older preloads. */
@@ -1078,20 +1077,6 @@ export interface WorkerTimelinePatch {
   seq: number;
   header: Omit<WorkerTimelineSnapshot, 'turns'>;
   turns: WorkerTimelineTurn[];
-}
-
-export type OrchestrationResult<T extends Record<string, unknown>> =
-  | ({ ok: true } & T)
-  | { ok: false; code: string; error: string; data?: Record<string, unknown> };
-
-/**
- * The v1 orchestration runtime is retired (W4b / ADR D7). What remains is the read-only legacy
- * archive: historical `<userData>/orchestration-state.json` content for the settings/history UI.
- */
-export interface OrchestrationApi {
-  legacyArchive: () => Promise<OrchestrationResult<{
-    archive: import('../electron/orchestration/orchestration-legacy-types').LegacyOrchestrationArchive;
-  }>>;
 }
 
 export interface TerminalRestoreEvent {

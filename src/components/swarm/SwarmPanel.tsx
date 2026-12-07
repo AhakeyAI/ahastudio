@@ -570,7 +570,7 @@ function S2SwarmPanel({
             <li><code>/swarm 目标</code> 直接拉起一支团队并行开工；</li>
             <li><code>/teamwork 目标</code> 先和协调者讨论并确认蓝图，再启动团队。</li>
           </ul>
-          <small>主对话会成为协调者；成员在各自的 worktree 里工作，进展都汇总在这里，最后经 Landing Gate 合入主线。</small>
+          <small>主对话会成为协调者；成员在各自的 worktree 里工作，进展都汇总在这里，由你在右侧 Changes / Worktrees 手动审阅并合并。</small>
         </div>
       </div>
     );

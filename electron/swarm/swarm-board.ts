@@ -31,9 +31,10 @@ export function parsePostText(text: string): ParsedPostText {
   return { mentions, channelMentions, refs, isDone };
 }
 
-/** Whether `viewer` may read `post` (main + subscribed channels). */
+/** Whether `viewer` may read `post` (main + subscribed channels; legacy blind posts stay hidden from members). */
 export function canSeePost(post: SwarmPost, viewer: SwarmCaller, member: SwarmMember | null): boolean {
   if (viewer.role === 'coordinator' || viewer.role === 'user') return true;
+  if (post.blindScopeMemberId) return false;
   return post.channel === SWARM_MAIN_CHANNEL || Boolean(member?.channels.includes(post.channel));
 }
 

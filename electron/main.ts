@@ -298,7 +298,6 @@ app.whenReady().then(async () => {
   const { dispatchCompanionHttpAction } = await import(
     './orchestration/companion-cli-router.js'
   );
-  const { registerOrchestrationIpc } = await import('./ipc/orchestration.js');
 
   const resolveFallbackCwd = (): string | undefined =>
     currentCwd ?? shellPtyCtrl.tracker.listTerminals()[0]?.cwd;
@@ -330,11 +329,7 @@ app.whenReady().then(async () => {
       context
     )
   );
-  // The v1 orchestration runtime is retired: only the read-only legacy archive IPC remains.
-  const orchestrationIpc = registerOrchestrationIpc(ipcCtx);
-
-  // Swarm 2.0 (docs/swarm-v2-architecture.md): its own state file, HTTP endpoint and MCP server,
-  // parallel to the v1 OrchestrationService above and never routed through it.
+  // Swarm 2.0 (docs/swarm-v2-architecture.md): its own state file, HTTP endpoint and MCP server.
   const { SwarmStore } = await import('./swarm/swarm-store.js');
   const { SwarmService } = await import('./swarm/swarm-service.js');
   const { SwarmHttpServer } = await import('./swarm/swarm-http.js');
@@ -827,7 +822,6 @@ app.whenReady().then(async () => {
     offWorkstreamSettings();
     workstreamIpc?.dispose();
     swarmIpc.dispose();
-    orchestrationIpc.dispose();
   };
   disposeAgentHooks = registerAgentHooksIpc().dispose;
   registerGitIpc(ipcCtx);

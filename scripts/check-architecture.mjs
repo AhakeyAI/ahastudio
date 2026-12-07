@@ -54,32 +54,16 @@ export const SWARM_ALLOWED_ORCHESTRATION_KERNELS = new Set([
   'agent-session-driver',
   'codex-app-server-pilot',
   'headless-workers',
-  'agent-roster',
   'worker-launch-catalog',
   'codex-catalog',
   'worker-timeline',
-  'handoff-timeline-digest',
   'windows-codex-job',
-  'orchestration-bin-shim',
-  // Kernel 2: Git worktree / base-sync / cleanup safety
-  'worker-git-integration',
-  'worker-base-sync',
+  // Kernel 2: Git worktree placement
   'worker-worktree-placement',
-  'cleanup-outbox',
-  'cleanup-git-executor',
-  // Kernel 3: Host verification, permission/review policy & blind-review brief
-  'verification-config',
-  'verification-runner',
-  'verification-service',
+  // Kernel 3: Permission policy & collaboration settings
   'permission-policy',
-  'permission-approvals',
-  'worker-native-questions',
-  'adversarial-review',
-  'review-policy',
   'orchestration-settings',
-  // Kernel 4: Idempotency, schema migrations & shared value types/errors
-  'request-idempotency',
-  'orchestration-state-migrations',
+  // Kernel 4: Shared value types & errors
   'orchestration-types',
 ]);
 
@@ -88,12 +72,11 @@ export const GOLDEN_KERNEL_ORCHESTRATION_MODULES = SWARM_ALLOWED_ORCHESTRATION_K
 
 /**
  * Small pure helper modules in `electron/orchestration/` that Golden Kernels may internally depend
- * on, without exposing legacy v1 orchestration runtime/store/service logic.
+ * on, without exposing non-kernel orchestration modules.
  */
 export const GOLDEN_KERNEL_INTERNAL_HELPERS = new Set([
   'mcp-tool-permissions',
   'codex-thread-history',
-  'worker-brief-context',
 ]);
 
 function isWorkstreamTarget(target) {

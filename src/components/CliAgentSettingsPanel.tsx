@@ -7,7 +7,6 @@ import type {
 } from '../types';
 import { AgentHooksPanel } from './AgentHooksPanel';
 import { SwarmSettingsPanel } from './SwarmSettingsPanel';
-import { LegacyOrchestrationArchivePanel } from './LegacyOrchestrationArchivePanel';
 import { CodexRuntimePanel } from './CodexRuntimePanel';
 
 /**
@@ -154,10 +153,6 @@ export function CliAgentSettingsPanel() {
 
       <section className="settings-card">
         <CodexRuntimePanel refreshToken={refreshToken} />
-      </section>
-
-      <section className="settings-card">
-        <LegacyOrchestrationArchivePanel />
       </section>
     </div>
   );

@@ -1,8 +1,7 @@
 /**
  * Shared error type of the golden kernel. The v1 orchestration runtime and its record types
  * are retired (W4b / ADR D7); Swarm and Workstream modules use this error for HTTP-compatible
- * rejections. Historical v1 snapshots are read only by `orchestration-legacy-reader.ts`, which
- * narrows them structurally instead of importing v1 types.
+ * rejections.
  */
 export type OrchestrationErrorCode =
   | 'invalid_argument'

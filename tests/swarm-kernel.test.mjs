@@ -330,3 +330,184 @@ test('the unattended permission policy confines writes, whitelists read-only ins
   const denial = probes.find((p) => p.member === 'writer' && p.command === 'node -e "1"');
   assert.match(denial.reason ?? '', /@coordinator/, 'denials carry unattended guidance pointing at the board');
 });
+
+test('pre-D7 snapshots with legacy blindScopeMemberId posts stay isolated from ordinary members', async (t) => {
+  const { parent, repo } = makeRepo(t, { 'a.txt': 'a\n' });
+  const statePath = join(parent, SWARM_STATE_FILENAME);
+  const now = new Date().toISOString();
+  writeFileSync(statePath, JSON.stringify({
+    version: 1,
+    sessions: [{
+      id: 'sw_legacyblind',
+      mode: 'swarm',
+      phase: 'landing',
+      title: 'legacy blind',
+      objective: 'test blind isolation',
+      repoRootPath: repo,
+      targetBranch: 'main',
+      channels: [{ name: 'main', topic: 'general', createdBy: 'host', archived: false, createdAt: now }],
+      peerWakeCounts: {},
+      budget: { maxTurnsWarning: 200, totalTurns: 0, startedAt: now, warnedAt: null },
+      nextSeq: 4,
+      createdAt: now,
+      updatedAt: now,
+      hostId: 'local',
+    }],
+    members: [
+      {
+        id: 'mem_worker',
+        swarmId: 'sw_legacyblind',
+        name: 'backend',
+        roleKind: 'member',
+        state: 'waiting',
+        cliId: 'codex',
+        model: null,
+        effort: null,
+        authorCliHistory: ['codex'],
+        readOnly: true,
+        workspaceMode: 'inherit',
+        cwd: repo,
+        worktreePath: null,
+        branch: null,
+        ownsBranch: false,
+        baseCommit: null,
+        channels: [],
+        brief: 'work on feature',
+        providerSessionId: null,
+        lastSeenSeq: 0,
+        pendingWakeSeqs: [],
+        lastOutcomeUnknown: false,
+        lastError: null,
+        lastTurnText: null,
+        turnCount: 0,
+        postsThisTurn: 0,
+        createdAt: now,
+        updatedAt: now,
+        killedAt: null,
+      },
+      {
+        id: 'mem_blind',
+        swarmId: 'sw_legacyblind',
+        name: 'blind-1',
+        roleKind: 'blind-reviewer',
+        state: 'waiting',
+        cliId: 'claude',
+        model: null,
+        effort: null,
+        authorCliHistory: [],
+        readOnly: true,
+        workspaceMode: 'inherit',
+        cwd: repo,
+        worktreePath: null,
+        branch: null,
+        ownsBranch: false,
+        baseCommit: null,
+        channels: [],
+        brief: 'blind review',
+        providerSessionId: null,
+        lastSeenSeq: 0,
+        pendingWakeSeqs: [],
+        lastOutcomeUnknown: false,
+        lastError: null,
+        lastTurnText: null,
+        turnCount: 0,
+        postsThisTurn: 0,
+        createdAt: now,
+        updatedAt: now,
+        killedAt: null,
+      },
+    ],
+    posts: [
+      {
+        seq: 1,
+        swarmId: 'sw_legacyblind',
+        channel: 'main',
+        from: 'coordinator',
+        text: '@backend public brief',
+        mentions: ['backend'],
+        channelMentions: [],
+        refs: [],
+        isDone: false,
+        createdAt: now,
+      },
+      {
+        seq: 2,
+        swarmId: 'sw_legacyblind',
+        channel: 'main',
+        from: 'blind-1',
+        text: '@backend SECRET_BLIND_REVIEW_FINDING_DO_NOT_LEAK',
+        mentions: ['backend'],
+        channelMentions: [],
+        refs: [],
+        isDone: true,
+        blindScopeMemberId: 'mem_blind',
+        createdAt: now,
+      },
+      {
+        seq: 3,
+        swarmId: 'sw_legacyblind',
+        channel: 'main',
+        from: 'coordinator',
+        text: '@backend follow-up public note',
+        mentions: ['backend'],
+        channelMentions: [],
+        refs: [],
+        isDone: false,
+        createdAt: now,
+      },
+    ],
+  }), 'utf8');
+
+  const store = new SwarmStore(() => statePath);
+  store.load();
+  t.after(() => store.close());
+
+  const capturedPrompts = [];
+  let http;
+  const service = new SwarmService({
+    store,
+    launchDriver: (spec) => new FakeDriver(spec, async ({ prompt }) => {
+      capturedPrompts.push(prompt);
+      return 'ack';
+    }, []),
+    endpointUrl: () => http.url,
+    availableClis: () => ['codex', 'claude'],
+  });
+  http = new SwarmHttpServer(service);
+  await http.listen();
+  t.after(async () => {
+    await service.dispose();
+    await http.close();
+  });
+
+  // Pre-D7 normalization: phase landing -> executing, blind-reviewer -> killed.
+  assert.equal(store.getSession('sw_legacyblind').phase, 'executing');
+  assert.equal(store.getMember('mem_blind').state, 'killed');
+
+  const memberCaller = { swarmId: 'sw_legacyblind', role: 'member', name: 'backend', memberId: 'mem_worker' };
+  const coordCaller = { swarmId: 'sw_legacyblind', role: 'coordinator', name: 'coordinator', memberId: null };
+  const userCaller = { swarmId: 'sw_legacyblind', role: 'user', name: 'user', memberId: null };
+
+  // 1. Ordinary member readBoard excludes the legacy blind-scoped post.
+  const memberRead = service.readBoard(memberCaller, { since: 0 });
+  assert.deepEqual(memberRead.map((p) => p.seq), [1, 3]);
+  assert.equal(memberRead.some((p) => p.text.includes('SECRET_BLIND_REVIEW_FINDING')), false);
+
+  // 2. Ordinary member boardWait (both mentionsOnly true and false) excludes the legacy blind-scoped post.
+  const waitedMentions = await service.boardWait(memberCaller, { since: 1, mentionsOnly: true, timeoutMs: 50 });
+  assert.deepEqual(waitedMentions.map((p) => p.seq), [3]);
+  const waitedAll = await service.boardWait(memberCaller, { since: 1, mentionsOnly: false, timeoutMs: 50 });
+  assert.deepEqual(waitedAll.map((p) => p.seq), [3]);
+
+  // 3. Turn prompt delivery to the ordinary member excludes the legacy blind-scoped post.
+  service.postMessage(coordCaller, { text: '@backend please check public updates' });
+  await waitFor(() => capturedPrompts.length > 0, { label: 'backend turn prompt delivered' });
+  assert.equal(capturedPrompts[0].includes('SECRET_BLIND_REVIEW_FINDING'), false);
+  assert.ok(capturedPrompts[0].includes('follow-up public note'));
+
+  // 4. Coordinator and user history views can still inspect the historical blind-scoped post.
+  const coordSeqs = service.readBoard(coordCaller, { since: 0 }).map((p) => p.seq);
+  const userSeqs = service.readBoard(userCaller, { since: 0 }).map((p) => p.seq);
+  assert.deepEqual(coordSeqs.slice(0, 4), [1, 2, 3, 4]);
+  assert.deepEqual(userSeqs.slice(0, 4), [1, 2, 3, 4]);
+});
