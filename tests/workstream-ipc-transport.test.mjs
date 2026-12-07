@@ -4,14 +4,19 @@
 // onSessionIdle / wakeSession, person-turn signal).
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import electron from 'electron';
 
-import { registerWorkstreamIpc, WORKSTREAM_CHANGE_THROTTLE_MS } from '../dist-electron/ipc/workstream.js';
+import { registerDisabledWorkstreamIpc, registerWorkstreamIpc, WORKSTREAM_CHANGE_THROTTLE_MS } from '../dist-electron/ipc/workstream.js';
 import { AgentSessionManager } from '../dist-electron/orchestration/agent-session-manager.js';
 import { CodexAppServerPilot } from '../dist-electron/orchestration/codex-app-server-pilot.js';
+import { LocalSharedSpaceProvider } from '../dist-electron/workstream/local-shared-space.js';
+import { WorkstreamService } from '../dist-electron/workstream/workstream-service.js';
+import { WorkstreamStore } from '../dist-electron/workstream/workstream-store.js';
+import { buildWorkstreamSnapshot } from '../dist-electron/workstream/workstream-view.js';
 import { delay, makeRepo, makeRuntime, startMcp, tmpDir, waitFor } from './helpers/workstream-harness.mjs';
 
 const MAIN_WINDOW_ID = 7;
@@ -20,8 +25,13 @@ const MAIN_WINDOW_ID = 7;
 function captureIpc(t) {
   const handlers = new Map();
   const original = electron.ipcMain.handle;
+  const originalRemove = electron.ipcMain.removeHandler;
   electron.ipcMain.handle = (channel, fn) => handlers.set(channel, fn);
-  t.after(() => { electron.ipcMain.handle = original; });
+  electron.ipcMain.removeHandler = (channel) => handlers.delete(channel);
+  t.after(() => {
+    electron.ipcMain.handle = original;
+    electron.ipcMain.removeHandler = originalRemove;
+  });
   const sent = [];
   const win = {
     isDestroyed: () => false,
@@ -273,4 +283,70 @@ test('AgentSessionManager: a Workstream Orchestrator mounts the Workstream MCP (
   const plain = await manager.create({ cwd, policy: 'workspace-write' });
   assert.equal(launches.at(-1).swarmLobby, true, 'plain conversations keep the S2.5 lobby');
   assert.equal(manager.sessionIdle(plain.id), false);
+});
+
+// ---------------------------------------------------------------------------------------------
+// W2b: doc versions, deferred comment dispatch, index persistenceHealth, and real Git task landing.
+
+test('W2b IPC & service: doc version history, dispatch-doc-comment and index persistenceHealth', async (t) => {
+  const rt = await setup(t);
+  const { store, service, invoke, ws, wakes } = rt;
+
+  // 1. Doc version history + add-doc-comment(dispatch: false) + explicit dispatch-doc-comment P0 wake.
+  const w1 = await invoke('write-doc', { workstreamId: ws.id, path: 'design.md', text: 'first version\n' });
+  assert.equal(w1.ok, true);
+  const w2 = await invoke('write-doc', { workstreamId: ws.id, path: 'design.md', text: 'second version\n', expectedVersion: 1 });
+  assert.equal(w2.ok, true);
+  const read = await invoke('read-doc', { workstreamId: ws.id, path: 'design.md' });
+  assert.equal(read.ok, true);
+  assert.equal(read.text, 'second version\n');
+  assert.ok(read.localPath && read.localPath.endsWith('design.md'));
+  assert.deepEqual(read.versions, [{ version: 1, text: 'first version\n' }]);
+
+  const wakesBefore = wakes.length;
+  const savedComment = await invoke('add-doc-comment', { workstreamId: ws.id, path: 'design.md', body: 'Need diagrams', dispatch: false });
+  assert.equal(savedComment.ok, true);
+  await delay(50);
+  assert.equal(wakes.length, wakesBefore, 'dispatch: false saves comment without waking Orchestrator');
+
+  const dispatched = await invoke('dispatch-doc-comment', { workstreamId: ws.id, path: 'design.md', commentId: savedComment.comment.id });
+  assert.equal(dispatched.ok, true);
+  assert.equal(dispatched.dispatched, 1);
+  await waitFor(() => wakes.length > wakesBefore, { timeoutMs: 2_000, label: 'P0 doc comment wake' });
+
+  // 2. Index-level persistenceHealth is surfaced by buildWorkstreamSnapshot even when active workstream is ok.
+  const roRoot = mkdtempSync(join(tmpdir(), 'aha-ws-index-health-'));
+  t.after(() => rmSync(roRoot, { recursive: true, force: true }));
+  mkdirSync(join(roRoot, 'workstreams'), { recursive: true });
+  writeFileSync(join(roRoot, 'workstreams', 'index.json'), JSON.stringify({
+    version: 99,
+    activeWorkstreamId: null,
+    defaultWorkstreamId: null,
+    workstreamIds: [],
+  }), 'utf8');
+  const roStore = new WorkstreamStore({ rootDir: () => join(roRoot, 'workstreams') });
+  roStore.load();
+  const roSpace = new LocalSharedSpaceProvider({ workstreamsRoot: () => join(roRoot, 'workstreams'), assertWritable: (id) => roStore.assertWritable(id) });
+  const roService = new WorkstreamService({
+    store: roStore,
+    space: roSpace,
+    launchDriver: async () => { throw new Error('unused'); },
+  });
+  t.after(async () => { await roService.close(); roSpace.close(); roStore.close(); });
+  const snap = await buildWorkstreamSnapshot(roService);
+  assert.equal(snap.readOnly, true);
+  assert.equal(snap.persistenceHealth?.status, 'read_only');
+  assert.equal(snap.persistenceHealth?.readOnlyReason, 'newer_snapshot');
+});
+
+test('P2-07: disabled Workstreams answers workstream:snapshot cleanly', async (t) => {
+  // When workstreamsEnabled === false, registerDisabledWorkstreamIpc handles workstream:snapshot cleanly.
+  const disabledIpc = captureIpc(t);
+  const disabledReg = registerDisabledWorkstreamIpc(disabledIpc.ctx);
+  const disabledRes = await disabledIpc.invoke('snapshot', {});
+  assert.equal(disabledRes.ok, false);
+  assert.equal(disabledRes.disabled, true);
+  assert.equal(disabledIpc.handlers.has('workstream:snapshot'), true);
+  disabledReg.dispose();
+  assert.equal(disabledIpc.handlers.has('workstream:snapshot'), false, 'dispose removes rollback snapshot handler');
 });

@@ -8,25 +8,67 @@ import {
   type PointerEvent as ReactPointerEvent,
   type ReactElement,
 } from 'react';
-import { Bot, Columns2, FolderTree, GitBranch, GitFork, Maximize2, Minimize2, Network, PanelRightClose, RefreshCw, X } from 'lucide-react';
+import { Bot, Columns2, FolderTree, GitBranch, GitFork, ListTodo, Maximize2, Minimize2, Network, PanelRightClose, RefreshCw, X } from 'lucide-react';
 import { buildTreeDecorations } from '../lib/git-panel-model';
-import { swarmClient } from '../lib/swarm-client';
-import type { GitStatusResult } from '../types';
+import { gitViewTargetLabel, resolveGitView, type GitViewTarget } from '../lib/git-view-target';
+import { swarmClient, type SwarmDetail } from '../lib/swarm-client';
+import { workstreamClient } from '../lib/workstream-client';
+import { overviewAttentionBadgeCount } from '../lib/workstream-panel-model';
+import type { GitStatusResult, SwarmMemberView, WorkstreamAgentView, WorkstreamTask } from '../types';
 import { GitChangesPanel } from './GitChangesPanel';
 import { GitWorktreesPanel, type WorktreeHostActions } from './GitWorktreesPanel';
 import { PanelPreview, previewKey, type AgentPromptTarget, type PanelPreviewTarget } from './PanelPreview';
 import { SwarmMemberSessionView } from './swarm/SwarmMemberSessionView';
-import { SwarmPanel } from './swarm/SwarmPanel';
+import { SwarmPanel, type SwarmPanelTab, type WorkstreamPanelRequest } from './swarm/SwarmPanel';
+import { WorkstreamTaskDetailTab } from './workstream/WorkstreamTaskDetailTab';
 import { WorkspaceFilesPanel } from './WorkspaceFilesPanel';
 import './workspace-right-panel.css';
 
 export type RightPanelTab = 'changes' | 'files' | 'worktrees' | 'swarm';
 
-/** A Swarm member's session opened as a closable tab next to Swarm. */
-interface MemberTab {
-  swarmId: string;
-  memberId: string;
+export interface WorkstreamRightNavRequest {
+  kind: 'task' | 'doc' | 'agent';
+  workstreamId: string | null;
+  taskId?: string;
+  path?: string;
+  heading?: string | null;
+  agentId?: string;
+  nonce: number;
 }
+
+/** Closable right-panel detail tabs opened next to the Workstream / Swarm main tab. */
+type RightDetailTab =
+  | { kind: 'swarm-member'; key: string; swarmId: string; memberId: string }
+  | { kind: 'workstream-agent'; key: string; workstreamId: string; agentId: string; fallbackHandle?: string }
+  | { kind: 'task'; key: string; workstreamId: string; taskId: string };
+
+type ResolvedDetailTab =
+  | {
+      kind: 'swarm-member';
+      tab: Extract<RightDetailTab, { kind: 'swarm-member' }>;
+      label: string;
+      title: string;
+      icon: 'agent';
+      detail: SwarmDetail;
+      member: SwarmMemberView;
+    }
+  | {
+      kind: 'workstream-agent';
+      tab: Extract<RightDetailTab, { kind: 'workstream-agent' }>;
+      label: string;
+      title: string;
+      icon: 'agent';
+      agent: WorkstreamAgentView | null;
+      readOnly: boolean;
+    }
+  | {
+      kind: 'task';
+      tab: Extract<RightDetailTab, { kind: 'task' }>;
+      label: string;
+      title: string;
+      icon: 'task';
+      task: WorkstreamTask | null;
+    };
 
 export const RIGHT_PANEL_MIN_WIDTH = 260;
 export const RIGHT_PANEL_MAX_WIDTH = 1100;
@@ -40,7 +82,10 @@ export function clampRightPanelWidth(width: number): number {
 }
 
 function useGitStatus(cwd: string | undefined) {
-  const [status, setStatus] = useState<GitStatusResult | null>(null);
+  const [state, setState] = useState<{ cwd: string | undefined; status: GitStatusResult | null }>({ cwd, status: null });
+  // A status read for another directory is never shown under the current one (not even for one render).
+  const status = state.cwd === cwd ? state.status : null;
+  const setStatus = useCallback((next: GitStatusResult | null) => setState({ cwd, status: next }), [cwd]);
   const [loading, setLoading] = useState(false);
   const [token, setToken] = useState(0);
   const seq = useRef(0);
@@ -67,18 +112,21 @@ function useGitStatus(cwd: string | undefined) {
     setStatus(next);
     setLoading(false);
     setToken((value) => value + 1);
-  }, [cwd]);
+  }, [cwd, setStatus]);
 
   useEffect(() => {
     setStatus(null);
     void refresh();
-  }, [refresh]);
+  }, [refresh, setStatus]);
 
   return { status, loading, token, refresh };
 }
 
 export function WorkspaceRightPanel({
   swarmRequest,
+  onConsumeSwarmRequest,
+  workstreamNavRequest,
+  onConsumeWorkstreamNavRequest,
   activeSessionId,
   cwd,
   tab,
@@ -94,6 +142,10 @@ export function WorkspaceRightPanel({
 }: {
   /** Opens the Swarm tab on a Swarm (and optionally one member's session); `nonce` repeats a request. */
   swarmRequest?: { swarmId?: string; memberId?: string; nonce: number };
+  onConsumeSwarmRequest?: (nonce: number) => void;
+  /** Opens a Workstream task detail tab, document anchor, or agent session tab directly in the right panel. */
+  workstreamNavRequest?: WorkstreamRightNavRequest | null;
+  onConsumeWorkstreamNavRequest?: (nonce: number) => void;
   /** The conversation in the middle column, so Swarm shows the Swarm it coordinates. */
   activeSessionId?: string;
   cwd: string | undefined;
@@ -111,10 +163,26 @@ export function WorkspaceRightPanel({
   onAgentPromptSent: (target: AgentPromptTarget) => void;
 }) {
   const { status, loading, token, refresh } = useGitStatus(cwd);
+  // An explicit worktree picked by a Workstream shortcut; it replaces the terminal cwd in the Git tabs only.
+  const [gitTarget, setGitTarget] = useState<GitViewTarget | null>(null);
+  const {
+    status: targetStatus, loading: targetLoading, token: targetToken, refresh: refreshTarget,
+  } = useGitStatus(gitTarget?.worktreePath || undefined);
   const swarmState = useSyncExternalStore(swarmClient.subscribe, swarmClient.getSnapshot);
-  const [memberTabs, setMemberTabs] = useState<MemberTab[]>([]);
-  const [activeMember, setActiveMember] = useState<string | null>(null);
+  const wsState = useSyncExternalStore(workstreamClient.subscribe, workstreamClient.getSnapshot);
+  const [detailTabs, setDetailTabs] = useState<RightDetailTab[]>([]);
+  const [activeDetailKey, setActiveDetailKey] = useState<string | null>(null);
   const [requestedSwarm, setRequestedSwarm] = useState<string | null>(null);
+  const [panelRequest, setPanelRequest] = useState<WorkstreamPanelRequest | null>(null);
+  const [swarmSubTab, setSwarmSubTab] = useState<SwarmPanelTab>('overview');
+  const [selectedTask, setSelectedTask] = useState<{ workstreamId: string; taskId: string } | null>(null);
+  const panelNonceRef = useRef(0);
+  const lastConsumedSwarmNonceRef = useRef<number | null>(null);
+  const lastConsumedNavNonceRef = useRef<number | null>(null);
+  const onConsumeSwarmRequestRef = useRef(onConsumeSwarmRequest);
+  onConsumeSwarmRequestRef.current = onConsumeSwarmRequest;
+  const onConsumeNavRequestRef = useRef(onConsumeWorkstreamNavRequest);
+  onConsumeNavRequestRef.current = onConsumeWorkstreamNavRequest;
   const wideRestore = useRef<number | null>(null);
   const [fsSignal, setFsSignal] = useState(0);
   const [preview, setPreview] = useState<PanelPreviewTarget | null>(null);
@@ -124,6 +192,19 @@ export function WorkspaceRightPanel({
   const gitRoot = status?.ok && status.isGitRepo ? status.rootPath : null;
   const isRepo = Boolean(gitRoot);
   const filesRoot = gitRoot ?? cwd ?? null;
+  const targetMode = gitTarget !== null && (tab === 'changes' || tab === 'worktrees');
+  const targetGitRoot = targetStatus?.ok && targetStatus.isGitRepo ? targetStatus.rootPath : null;
+  const gitView = resolveGitView({
+    tab: tab === 'worktrees' ? 'worktrees' : 'changes',
+    target: targetMode ? gitTarget : null,
+    terminalCwd: cwd,
+    targetStatus,
+  });
+  // Preview roots follow the Git view: a target worktree never previews files of the terminal's repository.
+  const previewFilesRoot = targetMode ? targetGitRoot : filesRoot;
+  const previewGitRoot = targetMode ? targetGitRoot : (gitRoot ?? filesRoot);
+  const previewToken = targetMode ? targetToken : token;
+  const workstreamsEnabled = wsState.available;
 
   const scheduleRefresh = useCallback(
     (includeFs: boolean) => {
@@ -131,10 +212,11 @@ export function WorkspaceRightPanel({
       debounce.current = setTimeout(() => {
         debounce.current = null;
         void refresh();
+        void refreshTarget();
         if (includeFs) setFsSignal((value) => value + 1);
       }, 250);
     },
-    [refresh],
+    [refresh, refreshTarget],
   );
 
   useEffect(
@@ -156,7 +238,10 @@ export function WorkspaceRightPanel({
   useEffect(() => {
     const onFocus = () => {
       scheduleRefresh(true);
-      if (tab === 'swarm') void swarmClient.refreshList();
+      if (tab === 'swarm') {
+        void swarmClient.refreshList();
+        if (workstreamsEnabled) void workstreamClient.refresh();
+      }
     };
     const onVisible = () => {
       if (document.visibilityState === 'visible') onFocus();
@@ -164,23 +249,37 @@ export function WorkspaceRightPanel({
     window.addEventListener('focus', onFocus);
     document.addEventListener('visibilitychange', onVisible);
     const timer = setInterval(() => {
-      if (document.visibilityState === 'visible' && document.hasFocus() && tab !== 'swarm') void refresh();
+      if (document.visibilityState === 'visible' && document.hasFocus() && tab !== 'swarm') {
+        void refresh();
+        void refreshTarget();
+      }
     }, STATUS_POLL_MS);
     return () => {
       window.removeEventListener('focus', onFocus);
       document.removeEventListener('visibilitychange', onVisible);
       clearInterval(timer);
     };
-  }, [refresh, scheduleRefresh, tab]);
+  }, [refresh, refreshTarget, scheduleRefresh, tab, workstreamsEnabled]);
 
   useEffect(() => {
     setPreview(null);
     setPreviewMax(false);
-  }, [filesRoot]);
+  }, [filesRoot, gitTarget?.worktreePath]);
+
+  // A temporary target ends when the person switches the terminal directory or leaves the Git tabs.
+  useEffect(() => {
+    setGitTarget(null);
+  }, [cwd]);
+  const previousTab = useRef(tab);
+  useEffect(() => {
+    const before = previousTab.current;
+    previousTab.current = tab;
+    if (before !== tab && tab !== 'changes' && tab !== 'worktrees') setGitTarget(null);
+  }, [tab]);
 
   useEffect(() => {
-    if (!isRepo && (tab === 'changes' || tab === 'worktrees') && status?.ok) onTabChange('files');
-  }, [isRepo, status?.ok]);
+    if (!isRepo && !gitTarget && (tab === 'changes' || tab === 'worktrees') && status?.ok) onTabChange('files');
+  }, [isRepo, status?.ok, gitTarget]);
 
   const decorations = useMemo(
     () => (status?.ok && status.isGitRepo ? buildTreeDecorations(status.entries) : null),
@@ -188,40 +287,227 @@ export function WorkspaceRightPanel({
   );
 
   const changeCount = status?.ok ? status.entries.length : 0;
-  // Badge: Swarms waiting for the person's merge confirmation, else Swarms still running.
+
+  // Badge on the Workstream / Swarm top tab.
   const swarmAttention = swarmState.swarms.filter((s) => s.gateStatus === 'awaiting_confirmation').length;
   const swarmRunning = swarmState.swarms.filter((s) => s.phase !== 'completed' && s.activeCount > 0).length;
-  const swarmBadge = swarmAttention > 0 ? swarmAttention : swarmRunning;
+  const wsAttention = useMemo(() => {
+    if (!workstreamsEnabled || !wsState.snapshot) return 0;
+    const taskAttention = overviewAttentionBadgeCount(wsState.snapshot.tasks, wsState.snapshot.agents);
+    const openAsks = wsState.snapshot.askUserQueue.filter((q) => q.status === 'pending').length;
+    return taskAttention + openAsks;
+  }, [workstreamsEnabled, wsState.snapshot]);
+  const wsRunning = useMemo(() => {
+    if (!workstreamsEnabled || !wsState.snapshot) return 0;
+    return wsState.snapshot.agents.filter((a) => !a.archived && a.role !== 'orchestrator' && a.status === 'running').length;
+  }, [workstreamsEnabled, wsState.snapshot]);
+  const workflowBadgeWarn = workstreamsEnabled ? wsAttention > 0 : swarmAttention > 0;
+  const workflowBadge = workstreamsEnabled
+    ? (wsAttention > 0 ? wsAttention : wsRunning)
+    : (swarmAttention > 0 ? swarmAttention : swarmRunning);
 
-  const openMember = useCallback((swarmId: string, memberId: string) => {
-    setMemberTabs((tabs) => (tabs.some((t) => t.memberId === memberId) ? tabs : [...tabs, { swarmId, memberId }]));
-    setActiveMember(memberId);
+  const openSwarmMember = useCallback((swarmId: string, memberId: string) => {
+    const key = `swm:${memberId}`;
+    setDetailTabs((tabs) => (tabs.some((t) => t.key === key) ? tabs : [...tabs, { kind: 'swarm-member', key, swarmId, memberId }]));
+    setActiveDetailKey(key);
   }, []);
-  const closeMember = (memberId: string) => {
-    setMemberTabs((tabs) => tabs.filter((t) => t.memberId !== memberId));
-    setActiveMember((current) => (current === memberId ? null : current));
+
+  const openWorkstreamAgentTab = useCallback((workstreamId: string, agent: WorkstreamAgentView) => {
+    if (agent.role === 'swarm-member' && agent.swarmSessionId && agent.swarmMemberId) {
+      openSwarmMember(agent.swarmSessionId, agent.swarmMemberId);
+      return;
+    }
+    const key = `wsa:${workstreamId}:${agent.id}`;
+    setDetailTabs((tabs) =>
+      tabs.some((t) => t.key === key)
+        ? tabs
+        : [...tabs, { kind: 'workstream-agent', key, workstreamId, agentId: agent.id, fallbackHandle: agent.handle }],
+    );
+    setActiveDetailKey(key);
+  }, [openSwarmMember]);
+
+  const openTaskTab = useCallback((workstreamId: string, taskId: string) => {
+    const key = `task:${workstreamId}:${taskId}`;
+    setSelectedTask({ workstreamId, taskId });
+    setDetailTabs((tabs) =>
+      tabs.some((t) => t.key === key)
+        ? tabs
+        : [...tabs, { kind: 'task', key, workstreamId, taskId }],
+    );
+    setActiveDetailKey(key);
+  }, []);
+
+  const openDocInPanel = useCallback((workstreamId: string | null, path: string, heading: string | null) => {
+    if (workstreamId && workstreamClient.getSnapshot().snapshot?.activeWorkstreamId !== workstreamId) {
+      void workstreamClient.setActive(workstreamId);
+    }
+    setActiveDetailKey(null);
+    setSwarmSubTab('docs');
+    panelNonceRef.current += 1;
+    setPanelRequest({ workstreamId, tab: 'docs', docPath: path, docHeading: heading, nonce: panelNonceRef.current });
+    onTabChange('swarm');
+  }, [onTabChange]);
+
+  const openGitTarget = useCallback((target: GitViewTarget) => {
+    setGitTarget(target);
+    setActiveDetailKey(null);
+    onTabChange(target.tab);
+  }, [onTabChange]);
+
+  const handleConsumePanelRequest = useCallback((nonce: number) => {
+    setPanelRequest((current) => (current?.nonce === nonce ? null : current));
+  }, []);
+
+  const closeDetailTab = (key: string) => {
+    setDetailTabs((tabs) => tabs.filter((t) => t.key !== key));
+    setActiveDetailKey((current) => (current === key ? null : current));
   };
 
-  const memberSwarmKey = [...new Set(memberTabs.map((t) => t.swarmId))].sort().join(',');
+  // Keep open Swarm member tabs live even when the Swarm panel itself is hidden.
+  const watchedSwarmKey = [
+    ...new Set(detailTabs.filter((t): t is Extract<RightDetailTab, { kind: 'swarm-member' }> => t.kind === 'swarm-member').map((t) => t.swarmId)),
+  ].sort().join(',');
   useEffect(() => {
-    // Open member tabs keep their Swarm live even while the Swarm panel itself is not mounted.
-    const offs = memberSwarmKey ? memberSwarmKey.split(',').map((id) => swarmClient.watch(id)) : [];
+    const offs = watchedSwarmKey ? watchedSwarmKey.split(',').map((id) => swarmClient.watch(id)) : [];
     return () => offs.forEach((off) => off());
-  }, [memberSwarmKey]);
+  }, [watchedSwarmKey]);
+
+  // Keep open Workstream task / agent tabs live on their exact source Workstream.
+  const watchedWsKey = [
+    ...new Set(
+      detailTabs
+        .filter((t): t is Extract<RightDetailTab, { kind: 'workstream-agent' | 'task' }> => t.kind !== 'swarm-member')
+        .map((t) => t.workstreamId),
+    ),
+  ].sort().join(',');
+  useEffect(() => {
+    const offs = watchedWsKey ? watchedWsKey.split(',').map((id) => workstreamClient.watchSpace(id)) : [];
+    return () => offs.forEach((off) => off());
+  }, [watchedWsKey]);
 
   useEffect(() => {
     if (!swarmRequest) return;
+    if (lastConsumedSwarmNonceRef.current === swarmRequest.nonce) return;
+    lastConsumedSwarmNonceRef.current = swarmRequest.nonce;
     if (swarmRequest.swarmId) setRequestedSwarm(swarmRequest.swarmId);
-    if (swarmRequest.swarmId && swarmRequest.memberId) openMember(swarmRequest.swarmId, swarmRequest.memberId);
-    else setActiveMember(null);
-  }, [swarmRequest?.nonce]);
+    if (swarmRequest.swarmId && swarmRequest.memberId) openSwarmMember(swarmRequest.swarmId, swarmRequest.memberId);
+    else setActiveDetailKey(null);
+    onConsumeSwarmRequestRef.current?.(swarmRequest.nonce);
+  }, [swarmRequest?.nonce, openSwarmMember]);
 
-  const memberTabViews = memberTabs.flatMap((t) => {
-    const detail = swarmState.details[t.swarmId];
-    const member = detail?.members.find((m) => m.id === t.memberId);
-    return detail && member ? [{ ...t, detail, member }] : [];
+  useEffect(() => {
+    if (!workstreamNavRequest) return;
+    if (lastConsumedNavNonceRef.current === workstreamNavRequest.nonce) return;
+    lastConsumedNavNonceRef.current = workstreamNavRequest.nonce;
+    onConsumeNavRequestRef.current?.(workstreamNavRequest.nonce);
+    const snap = workstreamClient.getSnapshot().snapshot;
+    const targetWorkstreamId = workstreamNavRequest.workstreamId ?? snap?.activeWorkstreamId ?? null;
+    if (workstreamNavRequest.workstreamId && snap?.activeWorkstreamId !== workstreamNavRequest.workstreamId) {
+      void workstreamClient.setActive(workstreamNavRequest.workstreamId);
+    }
+    if (workstreamNavRequest.kind === 'task' && workstreamNavRequest.taskId && targetWorkstreamId) {
+      openTaskTab(targetWorkstreamId, workstreamNavRequest.taskId);
+      return;
+    }
+    if (workstreamNavRequest.kind === 'doc' && workstreamNavRequest.path) {
+      setActiveDetailKey(null);
+      setSwarmSubTab('docs');
+      panelNonceRef.current += 1;
+      setPanelRequest({
+        workstreamId: targetWorkstreamId,
+        tab: 'docs',
+        docPath: workstreamNavRequest.path,
+        docHeading: workstreamNavRequest.heading ?? null,
+        nonce: panelNonceRef.current,
+      });
+      return;
+    }
+    if (workstreamNavRequest.kind === 'agent' && workstreamNavRequest.agentId && targetWorkstreamId) {
+      const space = workstreamClient.spaceSnapshot(targetWorkstreamId);
+      const found = space?.agents.find((a) => a.id === workstreamNavRequest.agentId);
+      if (found) {
+        openWorkstreamAgentTab(targetWorkstreamId, found);
+      } else {
+        const key = `wsa:${targetWorkstreamId}:${workstreamNavRequest.agentId}`;
+        setDetailTabs((tabs) =>
+          tabs.some((t) => t.key === key)
+            ? tabs
+            : [...tabs, { kind: 'workstream-agent', key, workstreamId: targetWorkstreamId, agentId: workstreamNavRequest.agentId! }],
+        );
+        setActiveDetailKey(key);
+      }
+    }
+  }, [workstreamNavRequest?.nonce, openTaskTab, openWorkstreamAgentTab]);
+
+  // If an agent tab opened before its Workstream snapshot loaded turns out to be a nested Swarm member,
+  // upgrade it to a Swarm member tab so live timeline patches and board replies route through Swarm.
+  useEffect(() => {
+    const replacements = new Map<string, Extract<RightDetailTab, { kind: 'swarm-member' }>>();
+    for (const t of detailTabs) {
+      if (t.kind !== 'workstream-agent') continue;
+      const agent = workstreamClient.spaceSnapshot(t.workstreamId)?.agents.find((a) => a.id === t.agentId);
+      if (agent?.role === 'swarm-member' && agent.swarmSessionId && agent.swarmMemberId) {
+        replacements.set(t.key, {
+          kind: 'swarm-member',
+          key: `swm:${agent.swarmMemberId}`,
+          swarmId: agent.swarmSessionId,
+          memberId: agent.swarmMemberId,
+        });
+      }
+    }
+    if (replacements.size === 0) return;
+    setDetailTabs((tabs) => {
+      const seen = new Set<string>();
+      const next: RightDetailTab[] = [];
+      for (const t of tabs) {
+        const mapped = replacements.get(t.key) ?? t;
+        if (seen.has(mapped.key)) continue;
+        seen.add(mapped.key);
+        next.push(mapped);
+      }
+      return next;
+    });
+    setActiveDetailKey((current) => (current && replacements.has(current) ? replacements.get(current)!.key : current));
+  }, [detailTabs, wsState]);
+
+  // Resolve renderable metadata for every open detail tab.
+  const resolvedDetailTabs: ResolvedDetailTab[] = detailTabs.flatMap((t): ResolvedDetailTab[] => {
+    if (t.kind === 'swarm-member') {
+      const detail = swarmState.details[t.swarmId];
+      const member = detail?.members.find((m) => m.id === t.memberId);
+      if (!detail || !member) return [];
+      return [{ kind: 'swarm-member', tab: t, label: `@${member.name}`, title: `Swarm Worker (@${member.name})`, icon: 'agent', detail, member }];
+    }
+    if (t.kind === 'workstream-agent') {
+      const space = workstreamClient.spaceSnapshot(t.workstreamId);
+      const agent = space?.agents.find((a) => a.id === t.agentId) ?? null;
+      const handle = agent?.handle ?? t.fallbackHandle ?? t.agentId.slice(0, 8);
+      return [{
+        kind: 'workstream-agent',
+        tab: t,
+        label: `@${handle}`,
+        title: agent ? `${agent.title} (@${agent.handle})` : `Agent (@${handle})`,
+        icon: 'agent',
+        agent,
+        readOnly: Boolean(space?.readOnly),
+      }];
+    }
+    const space = workstreamClient.spaceSnapshot(t.workstreamId);
+    const task = space?.tasks.find((item) => item.id === t.taskId) ?? null;
+    return [{
+      kind: 'task',
+      tab: t,
+      label: t.taskId,
+      title: task ? `${t.taskId} · ${task.title}` : t.taskId,
+      icon: 'task',
+      task,
+    }];
   });
-  const shownMember = tab === 'swarm' && activeMember ? memberTabViews.find((t) => t.memberId === activeMember) ?? null : null;
+
+  const shownDetail = tab === 'swarm' && activeDetailKey
+    ? resolvedDetailTabs.find((entry) => entry.tab.key === activeDetailKey) ?? null
+    : null;
+
   const wide = width >= Math.min(RIGHT_PANEL_MAX_WIDTH, clampRightPanelWidth(RIGHT_PANEL_MAX_WIDTH)) - 4;
   const toggleWide = () => {
     if (wide) {
@@ -256,7 +542,7 @@ export function WorkspaceRightPanel({
   };
 
   const openFilePreview = (relativePath: string) => {
-    if (filesRoot) setPreview({ kind: 'file', rootPath: filesRoot, relativePath });
+    if (previewFilesRoot) setPreview({ kind: 'file', rootPath: previewFilesRoot, relativePath });
   };
 
   const selectedKey = previewKey(preview);
@@ -269,36 +555,148 @@ export function WorkspaceRightPanel({
     badgeWarn?: boolean;
     disabled?: boolean;
   }> = [
-    { id: 'changes', label: '变更', icon: <GitBranch size={13} />, badge: changeCount || undefined, disabled: !isRepo },
+    { id: 'changes', label: '变更', icon: <GitBranch size={13} />, badge: changeCount || undefined, disabled: !isRepo && !gitTarget },
     { id: 'files', label: '文件', icon: <FolderTree size={13} /> },
-    { id: 'worktrees', label: '工作树', icon: <GitFork size={13} />, disabled: !isRepo },
+    { id: 'worktrees', label: '工作树', icon: <GitFork size={13} />, disabled: !isRepo && !gitTarget },
     {
       id: 'swarm',
-      label: 'Swarm',
+      label: workstreamsEnabled ? '工作流' : 'Swarm',
       icon: <Network size={13} />,
-      badge: swarmBadge || undefined,
-      badgeWarn: swarmAttention > 0,
+      badge: workflowBadge || undefined,
+      badgeWarn: workflowBadgeWarn,
     },
   ];
 
   let body: ReactElement;
   if (tab === 'swarm') {
-    body = shownMember ? (
-      <SwarmMemberSessionView
-        key={shownMember.memberId}
-        detail={shownMember.detail}
-        member={shownMember.member}
-        onNotify={onNotify}
-        onBackToSwarm={() => setActiveMember(null)}
-      />
-    ) : (
-      <SwarmPanel
-        cwd={cwd}
-        activeSessionId={activeSessionId}
-        requestedSwarmId={requestedSwarm}
-        onOpenMember={openMember}
-        onNotify={onNotify}
-      />
+    if (shownDetail?.kind === 'swarm-member') {
+      body = (
+        <SwarmMemberSessionView
+          key={shownDetail.tab.key}
+          detail={shownDetail.detail}
+          member={shownDetail.member}
+          onNotify={onNotify}
+          onBackToSwarm={() => setActiveDetailKey(null)}
+        />
+      );
+    } else if (shownDetail?.kind === 'workstream-agent') {
+      const wsTab = shownDetail.tab;
+      body = shownDetail.agent ? (
+        <SwarmMemberSessionView
+          key={wsTab.key}
+          workstreamAgent={{
+            workstreamId: wsTab.workstreamId,
+            agent: shownDetail.agent,
+            readOnly: shownDetail.readOnly,
+          }}
+          onNotify={onNotify}
+          onBackToSwarm={() => setActiveDetailKey(null)}
+          onOpenTask={(taskId) => openTaskTab(wsTab.workstreamId, taskId)}
+        />
+      ) : (
+        <div className="swarm-panel">
+          <div className="swarm-empty">正在加载 Agent 会话…</div>
+        </div>
+      );
+    } else if (shownDetail?.kind === 'task') {
+      const taskTab = shownDetail.tab;
+      body = (
+        <WorkstreamTaskDetailTab
+          key={taskTab.key}
+          workstreamId={taskTab.workstreamId}
+          taskId={taskTab.taskId}
+          onOpenAgent={openWorkstreamAgentTab}
+          onOpenDoc={(wsId, path, heading) => openDocInPanel(wsId, path, heading)}
+          onOpenSwarm={(swarmId) => {
+            if (workstreamClient.getSnapshot().snapshot?.activeWorkstreamId !== taskTab.workstreamId) {
+              void workstreamClient.setActive(taskTab.workstreamId);
+            }
+            setRequestedSwarm(swarmId);
+            setActiveDetailKey(null);
+            onTabChange('swarm');
+          }}
+          onOpenGitTarget={openGitTarget}
+          onBackToWorkstream={() => setActiveDetailKey(null)}
+          onClose={() => closeDetailTab(taskTab.key)}
+          onNotify={onNotify}
+        />
+      );
+    } else {
+      const activeWsId = wsState.snapshot?.activeWorkstreamId ?? null;
+      const scopedSelectedTaskId = selectedTask && activeWsId && selectedTask.workstreamId === activeWsId ? selectedTask.taskId : null;
+      body = (
+        <SwarmPanel
+          cwd={cwd}
+          activeSessionId={activeSessionId}
+          requestedSwarmId={requestedSwarm}
+          activeTab={swarmSubTab}
+          onActiveTabChange={setSwarmSubTab}
+          workstreamRequest={panelRequest}
+          onConsumeWorkstreamRequest={handleConsumePanelRequest}
+          selectedTaskId={scopedSelectedTaskId}
+          onSelectTask={(taskId) => {
+            if (activeWsId) setSelectedTask({ workstreamId: activeWsId, taskId });
+          }}
+          onOpenMember={openSwarmMember}
+          onOpenTask={openTaskTab}
+          onOpenWorkstreamAgent={openWorkstreamAgentTab}
+          onOpenGitTarget={openGitTarget}
+          onNotify={onNotify}
+        />
+      );
+    }
+  } else if (targetMode && gitTarget && gitView.source === 'target') {
+    let inner: ReactElement;
+    if (gitView.state === 'unavailable') {
+      inner = (
+        <div className="wrp-empty" role="alert">
+          <GitFork size={22} />
+          <p>无法显示该工作树</p>
+          <small>{gitView.reason}</small>
+          <small className="wrp-git-target-path">{gitTarget.worktreePath || '（无路径）'}</small>
+        </div>
+      );
+    } else if (gitView.state === 'loading') {
+      inner = <div className="wrp-hint">正在读取 {gitTarget.worktreePath} 的 Git 状态…</div>;
+    } else if (tab === 'changes') {
+      inner = (
+        <GitChangesPanel
+          cwd={gitView.cwd}
+          status={targetStatus}
+          refresh={async () => {
+            await refreshTarget();
+            setFsSignal((value) => value + 1);
+          }}
+          onNotify={onNotify}
+          selectedKey={selectedKey}
+          onPreview={setPreview}
+          onOpenFile={openFilePreview}
+        />
+      );
+    } else {
+      inner = (
+        <GitWorktreesPanel
+          cwd={gitView.cwd}
+          rootPath={gitView.cwd}
+          currentPath={gitTarget.worktreePath}
+          refreshSignal={fsSignal}
+          onNotify={onNotify}
+          onChanged={() => scheduleRefresh(true)}
+          actions={worktreeActions}
+        />
+      );
+    }
+    body = (
+      <div className="wrp-git-target-view">
+        <div className="wrp-git-target" role="status">
+          <span className="wrp-git-target-label" title={gitTarget.worktreePath}>
+            正在查看 {gitViewTargetLabel(gitTarget)}
+            {gitTarget.taskId ? ` · ${gitTarget.taskId}` : ''}
+          </span>
+          <button type="button" className="wrp-git-target-back" onClick={() => setGitTarget(null)}>返回当前目录</button>
+        </div>
+        {inner}
+      </div>
     );
   } else if (!cwd || !filesRoot) {
     body = (
@@ -355,7 +753,7 @@ export function WorkspaceRightPanel({
   }
 
   return (
-    <aside className="workspace-right-panel" aria-label="Git 与文件面板">
+    <aside className="workspace-right-panel" aria-label="Git、文件与工作流面板">
       <div
         className="wrp-resize-handle"
         role="separator"
@@ -371,8 +769,8 @@ export function WorkspaceRightPanel({
               key={item.id}
               type="button"
               role="tab"
-              aria-selected={tab === item.id && !(item.id === 'swarm' && shownMember)}
-              className={tab === item.id && !(item.id === 'swarm' && shownMember) ? 'is-active' : ''}
+              aria-selected={tab === item.id && !(item.id === 'swarm' && shownDetail)}
+              className={tab === item.id && !(item.id === 'swarm' && shownDetail) ? 'is-active' : ''}
               disabled={item.disabled}
               title={
                 item.disabled
@@ -380,7 +778,7 @@ export function WorkspaceRightPanel({
                   : item.label
               }
               onClick={() => {
-                if (item.id === 'swarm') setActiveMember(null);
+                if (item.id === 'swarm') setActiveDetailKey(null);
                 onTabChange(item.id);
               }}
             >
@@ -393,24 +791,25 @@ export function WorkspaceRightPanel({
               )}
             </button>
           ))}
-          {memberTabViews.map((t) => {
-            const selected = shownMember?.memberId === t.memberId;
+          {resolvedDetailTabs.map((entry) => {
+            const selected = shownDetail?.tab.key === entry.tab.key;
             return (
-              <span key={t.memberId} className={`wrp-member-tab${selected ? ' is-active' : ''}`}>
+              <span key={entry.tab.key} className={`wrp-member-tab${selected ? ' is-active' : ''}`}>
                 <button
                   type="button"
                   role="tab"
                   aria-selected={selected}
-                  title={`Swarm Worker (@${t.member.name})`}
+                  title={entry.title}
                   onClick={() => {
-                    setActiveMember(t.memberId);
+                    if (entry.tab.kind === 'task') setSelectedTask({ workstreamId: entry.tab.workstreamId, taskId: entry.tab.taskId });
+                    setActiveDetailKey(entry.tab.key);
                     onTabChange('swarm');
                   }}
                 >
-                  <Bot size={13} />
-                  <span>@{t.member.name}</span>
+                  {entry.icon === 'task' ? <ListTodo size={13} /> : <Bot size={13} />}
+                  <span>{entry.label}</span>
                 </button>
-                <button type="button" className="wrp-member-tab-close" aria-label={`关闭 @${t.member.name}`} onClick={() => closeMember(t.memberId)}>
+                <button type="button" className="wrp-member-tab-close" aria-label={`关闭 ${entry.label}`} onClick={() => closeDetailTab(entry.tab.key)}>
                   <X size={11} />
                 </button>
               </span>
@@ -433,11 +832,15 @@ export function WorkspaceRightPanel({
           title="刷新"
           aria-label="刷新"
           onClick={() => {
-            if (tab === 'swarm') void swarmClient.refreshList();
-            else scheduleRefresh(true);
+            if (tab === 'swarm') {
+              void swarmClient.refreshList();
+              if (workstreamsEnabled) void workstreamClient.refresh();
+            } else {
+              scheduleRefresh(true);
+            }
           }}
         >
-          <RefreshCw size={13} className={loading ? 'wrp-spin' : ''} />
+          <RefreshCw size={13} className={(targetMode ? targetLoading : loading) ? 'wrp-spin' : ''} />
         </button>
         <button type="button" className="wrp-header-btn" title="关闭面板 (Ctrl+Shift+G)" aria-label="关闭面板" onClick={onClose}>
           <X size={14} />
@@ -445,13 +848,13 @@ export function WorkspaceRightPanel({
       </header>
       <div className={`wrp-body ${tab !== 'swarm' && preview ? 'has-preview' : ''} ${tab !== 'swarm' && preview && previewMax ? 'is-preview-max' : ''}`}>
         <div className="wrp-main">{body}</div>
-        {tab !== 'swarm' && preview && filesRoot && (
+        {tab !== 'swarm' && preview && previewFilesRoot && (
           <div className="wrp-preview-host">
             <PanelPreview
               key={previewKey(preview)}
               target={preview}
-              rootPath={preview.kind === 'file' ? preview.rootPath : (gitRoot ?? filesRoot)}
-              refreshToken={token}
+              rootPath={preview.kind === 'file' ? preview.rootPath : (previewGitRoot ?? previewFilesRoot)}
+              refreshToken={previewToken}
               agentTargets={agentTargets}
               onAgentPromptSent={onAgentPromptSent}
               headerExtra={

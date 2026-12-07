@@ -1,6 +1,6 @@
 // W2a.1 review fixes: Orchestrator turns persisted for crash recovery (P1-3), read-only gates (P1-5),
 // D1 ownership + read-only legacy session import (P1-7), the workstreamsEnabled rollback (P1-8),
-// shared attachment checks (P1-9), queuedAt-based person confirmation (P1-10), verifier outbox (P2-1),
+// shared attachment checks (P1-9), queuedAt-based person confirmation (P1-10),
 // and busy / cross-repo re-assignment (P2-2).
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -10,13 +10,19 @@ import { join } from 'node:path';
 import test from 'node:test';
 import electron from 'electron';
 
+import { registerAgentSessionsIpc } from '../dist-electron/ipc/agent-sessions.js';
+import { registerSwarmIpc } from '../dist-electron/ipc/swarm.js';
 import { registerWorkstreamIpc } from '../dist-electron/ipc/workstream.js';
 import { AgentSessionManager } from '../dist-electron/orchestration/agent-session-manager.js';
 import { CodexAppServerPilot } from '../dist-electron/orchestration/codex-app-server-pilot.js';
-import { WorkstreamSessionSync } from '../dist-electron/workstream/workstream-session-sync.js';
+import { WorkstreamAgentRunner } from '../dist-electron/workstream/workstream-agent-runner.js';
+import {
+  resolveAgentSessionStorageFiles,
+  shutdownWorkstreamRuntime,
+  WorkstreamSessionSync,
+} from '../dist-electron/workstream/workstream-session-sync.js';
 import { WorkstreamStore } from '../dist-electron/workstream/workstream-store.js';
-import { WorkstreamAgentVerifier } from '../dist-electron/workstream/workstream-verification.js';
-import { makeRepo, makeRuntime, tmpDir, waitFor } from './helpers/workstream-harness.mjs';
+import { FakeTaskDriver, makeRepo, makeRuntime, tmpDir, waitFor } from './helpers/workstream-harness.mjs';
 
 const cwd = process.cwd();
 
@@ -51,7 +57,7 @@ test('P1-10: a person message queued before a request and released after it neve
   const session = await manager.create({ cwd, policy: 'workspace-write' });
   assert.equal((await manager.send(session.id, { text: 'WAIT_FOR_INTERRUPT' })).status, 'accepted');
   await waitFor(() => manager.list()[0].status === 'running', { label: 'first turn' });
-  const queued = await manager.enqueue(session.id, { text: '好的，确认' });
+  const queued = await manager.enqueue(session.id, { text: 'WAIT_FOR_INTERRUPT 好的，确认' });
   assert.deepEqual(queued, { ok: true, queued: true });
   const queuedAt = manager.list()[0].queued[0].queuedAt;
   await new Promise((resolve) => setTimeout(resolve, 15));
@@ -60,14 +66,15 @@ test('P1-10: a person message queued before a request and released after it neve
   await manager.interrupt(session.id);
   await waitFor(() => manager.list()[0].status === 'idle', { label: 'first turn ended' });
   manager.resumeQueue(session.id);
-  await waitFor(() => personTurns.length === 2, { label: 'queued message released' });
+  await waitFor(() => personTurns.length === 2 && manager.list()[0].status === 'running', { label: 'queued message released' });
   const turn = manager.activeTurnOrigin(session.id);
-  if (turn) {
-    assert.equal(turn.origin, 'person');
-    assert.ok(turn.startedAt <= queuedAt, 'the turn counts from when the person submitted it');
-    assert.ok(!(turn.startedAt > requestAt), 'so it can never be "after" a request raised while it waited');
-  }
+  assert.ok(turn, 'released queued turn must be active and inspectable without conditional skip');
+  assert.equal(turn.origin, 'person');
+  assert.ok(turn.startedAt <= queuedAt, 'the turn counts from when the person submitted it');
+  assert.ok(!(turn.startedAt > requestAt), 'so it can never be "after" a request raised while it waited');
   assert.equal(personTurns[1].submittedAt, queuedAt);
+  await manager.interrupt(session.id);
+  await waitFor(() => manager.list()[0].status === 'idle', { label: 'second turn ended' });
 
   // The same rule keeps a stale queued message from clearing the Orchestrator's unknown outcome.
   const root = tmpDir(t);
@@ -225,22 +232,6 @@ test('P1-5 / P1-9: read-only Workstreams start nothing; Orchestrator attachments
   assert.equal(readFileSync(join(root, 'workstreams', rt.ws.id, 'workstream.json'), 'utf8'), before, 'the snapshot file is untouched');
 });
 
-test('P2-1: the verifier keeps a durable cleanup outbox, reconciles it on start, and drains before stopping', async (t) => {
-  const dir = mkdtempSync(join(cwd, '.ws-verify-outbox-'));
-  t.after(() => rmSync(dir, { force: true, recursive: true }));
-  const outbox = join(dir, 'verify-cleanup-outbox.json');
-  writeFileSync(outbox, JSON.stringify({ version: 1, intents: [
-    { repoRootPath: join(dir, 'repo'), worktreePath: join(dir, 'repo.aha-worktrees', '_verify-gone-1234'), recordedAt: '' },
-    { repoRootPath: join(dir, 'repo'), worktreePath: join(dir, 'elsewhere'), recordedAt: '' },
-  ] }));
-  const verifier = new WorkstreamAgentVerifier({ getVerificationConfig: () => null, outboxFile: () => outbox });
-  assert.deepEqual(await verifier.recover(), [], 'gone or foreign paths leave the outbox');
-  assert.deepEqual(JSON.parse(readFileSync(outbox, 'utf8')).intents, []);
-  const started = Date.now();
-  await verifier.drainAndDispose(1_000);
-  assert.ok(Date.now() - started < 1_000, 'nothing pending: the drain returns at once');
-});
-
 test('P2-2: SendMessage(taskId) refuses a busy agent and a task of another repository', async (t) => {
   const root = tmpDir(t);
   const repo = makeRepo(root);
@@ -266,4 +257,370 @@ test('P2-2: SendMessage(taskId) refuses a busy agent and a task of another repos
   await assert.rejects(service.sendMessage(user, { sessionId: 'dev', message: 'switch', taskId: 'TASK-3' }), (error) => error.data?.reason === 'repo_mismatch');
   const sent = await service.sendMessage(user, { sessionId: 'dev', message: 'now TASK-2', taskId: 'TASK-2' });
   assert.equal(sent.taskId, 'TASK-2');
+});
+
+test('N-1: Orchestrator turns ending in failed or suspended mark lastOutcomeUnknown and keep wakes suspended', async (t) => {
+  const root = tmpDir(t);
+  const rt = await makeRuntime(t, { root, repo: makeRepo(root) });
+  const { manager } = mockManager(t);
+  const session = await manager.create({ cwd, policy: 'workspace-write', workstreamId: rt.ws.id, sessionRole: 'orchestrator' });
+  rt.service.restoreOrchestratorSession(rt.ws.id, session.id);
+  const sync = new WorkstreamSessionSync(rt.service, (id) => manager.activeTurnOrigin(id));
+  const off = manager.onSessionsChanged((sessions) => sync.onSessionsChanged(sessions));
+  t.after(off);
+
+  // Real crash mid-turn: status transitions running → failed.
+  assert.equal((await manager.send(session.id, { text: 'CRASH_LATER' })).status, 'accepted');
+  await waitFor(() => rt.store.getAgent(rt.ws.id, rt.ws.orchestratorAgentId).lastOutcomeUnknown === true, { label: 'failed turn marked unknown' });
+  const afterFail = rt.store.getAgent(rt.ws.id, rt.ws.orchestratorAgentId);
+  assert.equal(afterFail.lastOutcomeUnknown, true);
+  assert.ok(afterFail.lastOutcomeUnknownAt, 'lastOutcomeUnknownAt must be recorded');
+  assert.equal(rt.store.isWakeSuspended(rt.ws.id), true, 'wakes stay suspended after failed turn');
+
+  // Clear via person ack, then simulate running → suspended.
+  rt.service.acknowledgeUnknownOutcomeByPerson(rt.ws.id, rt.ws.orchestratorAgentId);
+  assert.equal(rt.store.isWakeSuspended(rt.ws.id), false);
+  const fakeInfo = {
+    id: session.id, status: 'running', policy: 'workspace-write', network: false,
+    workstreamId: rt.ws.id, sessionRole: 'orchestrator',
+  };
+  sync.onSessionsChanged([fakeInfo]);
+  assert.equal(rt.store.getAgent(rt.ws.id, rt.ws.orchestratorAgentId).status, 'running');
+  sync.onSessionsChanged([{ ...fakeInfo, status: 'suspended' }]);
+  const afterSuspend = rt.store.getAgent(rt.ws.id, rt.ws.orchestratorAgentId);
+  assert.equal(afterSuspend.lastOutcomeUnknown, true);
+  assert.ok(afterSuspend.lastOutcomeUnknownAt, 'suspended mid-turn records lastOutcomeUnknownAt');
+  assert.equal(rt.store.isWakeSuspended(rt.ws.id), true, 'wakes stay suspended after suspended turn');
+
+  // Only confirmed idle clears back to idle without setting lastOutcomeUnknown; running → starting also marks unknown.
+  rt.service.acknowledgeUnknownOutcomeByPerson(rt.ws.id, rt.ws.orchestratorAgentId);
+  sync.onSessionsChanged([fakeInfo]);
+  assert.equal(rt.store.getAgent(rt.ws.id, rt.ws.orchestratorAgentId).status, 'running');
+  sync.onSessionsChanged([{ ...fakeInfo, status: 'starting' }]);
+  assert.equal(rt.store.getAgent(rt.ws.id, rt.ws.orchestratorAgentId).lastOutcomeUnknown, true, 'running → starting marks unknown');
+  assert.equal(rt.store.isWakeSuspended(rt.ws.id), true);
+
+  rt.service.acknowledgeUnknownOutcomeByPerson(rt.ws.id, rt.ws.orchestratorAgentId);
+  sync.onSessionsChanged([fakeInfo]);
+  assert.equal(rt.store.getAgent(rt.ws.id, rt.ws.orchestratorAgentId).status, 'running');
+  sync.onSessionsChanged([{ ...fakeInfo, status: 'idle' }]);
+  const afterIdle = rt.store.getAgent(rt.ws.id, rt.ws.orchestratorAgentId);
+  assert.equal(afterIdle.status, 'idle');
+  assert.equal(afterIdle.lastOutcomeUnknown, false);
+});
+
+test('N-2: shutdownWorkstreamRuntime always flushes and closes store in finally', async (t) => {
+  const order = [];
+  const warnings = [];
+  await shutdownWorkstreamRuntime({
+    service: { close: async () => { order.push('service.close'); throw new Error('stop_unconfirmed boom'); } },
+    http: { close: async () => { order.push('http.close'); } },
+    store: { flushDurable: async () => { order.push('store.flushDurable'); }, close: () => { order.push('store.close'); } },
+    warn: (msg, err) => warnings.push({ msg, err }),
+  });
+  assert.deepEqual(order, ['service.close', 'http.close', 'store.flushDurable', 'store.close']);
+  assert.equal(warnings.length, 1);
+
+});
+
+test('N-3: stop_unconfirmed explains manual check or restart and never promises automatic retry', async (t) => {
+  const root = tmpDir(t);
+  const repo = makeRepo(root);
+  let releaseExit;
+  let stuckDriver;
+  class UnclosableDriver extends FakeTaskDriver {
+    constructor(spec, behavior, registry) {
+      super(spec, behavior, registry);
+      this.processExited = false;
+      this.exitConfirmed = new Promise((resolve) => { releaseExit = resolve; });
+      stuckDriver = this;
+    }
+    async close() {
+      // Resolves without OS exit confirmation while testing stop_unconfirmed.
+    }
+    async cleanupNow() {
+      this.processExited = true;
+      releaseExit?.();
+      await super.close();
+    }
+  }
+  const rt = await makeRuntime(t, {
+    root, repo,
+    extra: { launchDriver: (spec) => new UnclosableDriver(spec, async () => 'done', []) },
+  });
+  t.after(async () => {
+    await stuckDriver?.cleanupNow();
+  });
+  const { service, store, ws } = rt;
+  const user = service.personCaller(ws.id);
+  await service.spawnAgent(user, { handle: 'stuck', cli: 'codex', readOnly: true, brief: 'hi' });
+  await waitFor(() => store.listAgents(ws.id).find((a) => a.handle === 'stuck')?.turnCount === 1, { label: 'turn ended' });
+  await assert.rejects(
+    service.archiveAgent(user, { sessionId: 'stuck', keepWorkspace: true }),
+    (error) => {
+      assert.equal(error.data?.reason, 'stop_unconfirmed');
+      assert.doesNotMatch(error.message, /自动重试/);
+      assert.doesNotMatch(error.message, /重启应用/);
+      assert.match(error.message, /人工确认/);
+      return true;
+    },
+  );
+  // Also verify close() error copy does not claim automatic retry or equate app restart with OS exit proof (P2-02).
+  await assert.rejects(
+    service.runner.close(),
+    (error) => {
+      assert.equal(error.data?.reason, 'stop_unconfirmed');
+      assert.doesNotMatch(error.message, /自动重试/);
+      assert.doesNotMatch(error.message, /重启应用/);
+      assert.match(error.message, /人工确认/);
+      return true;
+    },
+  );
+  await stuckDriver.cleanupNow();
+});
+
+test('N-5(1): legacy agent-sessions:* and swarm:* IPC enforce read-only write gates while keeping reads open', async (t) => {
+  const handlers = new Map();
+  const original = electron.ipcMain.handle;
+  electron.ipcMain.handle = (channel, fn) => handlers.set(channel, fn);
+  t.after(() => { electron.ipcMain.handle = original; });
+  const win = { isDestroyed: () => false, webContents: { id: 7, isDestroyed: () => false, send: () => {} } };
+  const ctx = { liveWindow: () => win, getCurrentCwd: () => cwd };
+  const invoke = (ch, payload) => handlers.get(ch)({ sender: { id: 7 } }, payload);
+
+  const { manager } = mockManager(t);
+  const existing = await manager.create({ cwd, policy: 'workspace-write', workstreamId: 'ws_ro01', sessionRole: 'orchestrator' });
+  const sessionGate = registerAgentSessionsIpc(ctx, manager, {
+    assertWritable: (sid) => {
+      if (sid === null || sid === existing.id) throw new Error('只读 Workstream 禁止写入');
+    },
+  });
+  t.after(() => sessionGate.dispose());
+
+  const listRes = await invoke('agent-sessions:list', {});
+  assert.equal(listRes.ok, true);
+  assert.equal(listRes.sessions.length, 1);
+  for (const [ch, payload] of [
+    ['agent-sessions:create', { cwd, policy: 'workspace-write' }],
+    ['agent-sessions:send', { id: existing.id, text: 'hello' }],
+    ['agent-sessions:enqueue', { id: existing.id, text: 'queued' }],
+    ['agent-sessions:rename', { id: existing.id, title: 'nope' }],
+    ['agent-sessions:interrupt', { id: existing.id }],
+    ['agent-sessions:close', { id: existing.id }],
+  ]) {
+    const res = await invoke(ch, payload);
+    assert.equal(res.ok, false, `${ch} should be refused`);
+    assert.match(res.error, /只读 Workstream/);
+  }
+
+  let swarmWrites = 0;
+  const fakeSwarmService = {
+    store: {
+      listSessions: () => [],
+      getSession: () => undefined,
+      getMember: () => undefined,
+      listMembers: () => [],
+      listPosts: () => [],
+      listVerifications: () => [],
+      isReadOnly: () => false,
+    },
+    approvePlan: () => { swarmWrites += 1; },
+    postMessage: () => { swarmWrites += 1; return { seq: 1, woke: [] }; },
+    killMember: async () => { swarmWrites += 1; },
+    landing: {
+      sync: async () => { swarmWrites += 1; return {}; },
+      land: async () => { swarmWrites += 1; return {}; },
+      verify: async () => { swarmWrites += 1; return { id: 'v' }; },
+      confirmPublish: async () => { swarmWrites += 1; return {}; },
+    },
+  };
+  const swarmGate = registerSwarmIpc(ctx, {
+    service: fakeSwarmService,
+    start: async () => { swarmWrites += 1; return { swarmId: 'sw_ro1' }; },
+    unbind: async () => { swarmWrites += 1; },
+    onMemberTimeline: () => () => {},
+    onChanged: () => () => {},
+    assertSwarmWritable: (id) => { if (id === 'sw_ro1') throw new Error('只读 Swarm 禁止写入'); },
+    assertSessionWritable: (id) => { if (id === existing.id) throw new Error('只读会话禁止写入'); },
+  });
+  t.after(() => swarmGate.dispose());
+
+  assert.equal((await invoke('swarm:list', {})).ok, true);
+  for (const [ch, payload] of [
+    ['swarm:start', { sessionId: existing.id, mode: 'swarm', objective: 'x' }],
+    ['swarm:unbind', { sessionId: existing.id }],
+    ['swarm:approve-plan', { swarmId: 'sw_ro1', proposedAt: '2026-12-06T00:00:00.000Z' }],
+    ['swarm:post', { swarmId: 'sw_ro1', text: 'hi' }],
+    ['swarm:member-action', { swarmId: 'sw_ro1', name: 'dev', action: 'sync' }],
+    ['swarm:verify', { swarmId: 'sw_ro1', scope: 'integration' }],
+    ['swarm:confirm-publish', { swarmId: 'sw_ro1', headCommit: '1234567' }],
+  ]) {
+    const res = await invoke(ch, payload);
+    assert.equal(res.ok, false, `${ch} should be refused`);
+    assert.match(res.error, /只读/);
+  }
+  assert.equal(swarmWrites, 0, 'no Swarm mutation reached the service');
+});
+
+test('N-5(2): main session file selection preserves sessions across on → off → on roundtrips without touching legacy file', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'aha-session-roundtrip-'));
+  t.after(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    rmSync(dir, { force: true, recursive: true, maxRetries: 10, retryDelay: 100 });
+  });
+  const legacy = join(dir, 'agent-sessions.json');
+  const own = join(dir, 'workstreams', 'agent-sessions.json');
+  const legacyBody = JSON.stringify({
+    version: 1,
+    sessions: [{
+      id: 'agent-session-00000000-0000-4000-8000-000000000009', provider: 'codex', title: 'legacy chat', cwd, model: null, effort: null,
+      policy: 'workspace-write', network: false, orchestration: false, providerSessionId: 'thread-legacy', createdAt: 1,
+      timeline: { header: { workerHandle: 'x', providerSessionId: 'thread-legacy', cliId: 'codex', model: null, readOnly: false, alive: false, seq: 0 }, turns: [] },
+    }],
+  });
+  writeFileSync(legacy, legacyBody);
+
+  // Off before migration: reads legacy directly.
+  assert.deepEqual(
+    resolveAgentSessionStorageFiles({ userDataDir: dir, workstreamsEnabled: false }),
+    { storageFile: legacy, ensureWorkstreamsDir: false },
+  );
+
+  // Step 1: ON — imports legacy read-only, writes new session into workstreams/agent-sessions.json.
+  const on1 = resolveAgentSessionStorageFiles({ userDataDir: dir, workstreamsEnabled: true });
+  assert.deepEqual(on1, { storageFile: own, legacyStorageFile: legacy, ensureWorkstreamsDir: true });
+  mkdirSync(join(dir, 'workstreams'), { recursive: true });
+  const { manager: m1 } = mockManager(t, {
+    storageFile: () => on1.storageFile, legacyStorageFile: () => on1.legacyStorageFile,
+    workstreamsEnabled: () => true, defaultWorkstreamId: () => 'ws_rt01',
+  });
+  const sOn = await m1.create({ cwd, policy: 'workspace-write' });
+  assert.equal((await m1.send(sOn.id, { text: 'created while on' })).status, 'accepted');
+  await waitFor(() => existsSync(own) && readFileSync(own, 'utf8').includes(sOn.id), { label: 'workstream sessions saved' });
+  await m1.dispose();
+
+  // Step 2: OFF — workstreams/agent-sessions.json exists, so storage stays there and keeps sOn + adds sOff.
+  const off2 = resolveAgentSessionStorageFiles({ userDataDir: dir, workstreamsEnabled: false });
+  assert.deepEqual(off2, { storageFile: own, ensureWorkstreamsDir: true });
+  const { manager: m2 } = mockManager(t, { storageFile: () => off2.storageFile, workstreamsEnabled: () => false });
+  assert.ok(m2.list().some((s) => s.id === sOn.id), 'sessions created while ON remain visible when OFF');
+  const sOff = await m2.create({ cwd, policy: 'workspace-write' });
+  assert.equal((await m2.send(sOff.id, { text: 'created while off' })).status, 'accepted');
+  await waitFor(() => readFileSync(own, 'utf8').includes(sOff.id), { label: 'off session saved' });
+  await m2.dispose();
+
+  // Step 3: ON again — both sOn, sOff and imported legacy chat survive, legacy file untouched.
+  const on3 = resolveAgentSessionStorageFiles({ userDataDir: dir, workstreamsEnabled: true });
+  assert.deepEqual(on3, { storageFile: own, legacyStorageFile: legacy, ensureWorkstreamsDir: true });
+  const { manager: m3 } = mockManager(t, {
+    storageFile: () => on3.storageFile, legacyStorageFile: () => on3.legacyStorageFile,
+    workstreamsEnabled: () => true, defaultWorkstreamId: () => 'ws_rt01',
+  });
+  assert.ok(m3.list().some((s) => s.providerSessionId === 'thread-legacy'));
+  assert.ok(m3.list().some((s) => s.id === sOn.id));
+  assert.ok(m3.list().some((s) => s.id === sOff.id));
+  assert.equal(readFileSync(legacy, 'utf8'), legacyBody, 'legacy agent-sessions.json stays byte-for-byte intact');
+});
+
+test('N-5(4): measureOutcome rejects with outcome_unmeasurable when an untracked path vanishes (ENOENT)', async (t) => {
+  const root = tmpDir(t);
+  const repo = makeRepo(root, { 'base.txt': 'ok\n' });
+  writeFileSync(join(repo, 'ephemeral.tmp'), 'gone mid-check');
+  const store = new WorkstreamStore({ rootDir: () => join(root, 'workstreams') });
+  store.load();
+  t.after(() => store.close());
+  const runner = new WorkstreamAgentRunner({
+    store,
+    issueCredentials: () => ({ url: '', token: '' }),
+    revokeCredentials: () => {},
+    lstat: (target) => {
+      if (String(target).endsWith('ephemeral.tmp')) {
+        throw Object.assign(new Error('ENOENT: vanished'), { code: 'ENOENT' });
+      }
+      throw new Error(`unexpected lstat target ${String(target)}`);
+    },
+  });
+  t.after(() => runner.close());
+  await assert.rejects(
+    runner.measureOutcome({
+      id: 'wsa_vanish', handle: 'vanish', worktreePath: repo, cwd: repo, workspaceMode: 'worktree',
+      repoId: 'repo_app', lastTurnText: null, lastError: null,
+    }),
+    (error) => {
+      assert.equal(error.code, 'operation_rejected');
+      assert.equal(error.data?.reason, 'outcome_unmeasurable');
+      assert.match(error.message, /ephemeral\.tmp.*在测量中消失/);
+      return true;
+    },
+  );
+});
+
+test('P1-07: real provider onTurnCompleted failure keeps status failed (not idle), marks Orchestrator lastOutcomeUnknown, suppresses idle wakes, and allows person recovery', async (t) => {
+  const root = tmpDir(t);
+  const rt = await makeRuntime(t, { root, repo: makeRepo(root) });
+  let nextStopReason = 'failed';
+  let nextError = 'provider 503 overloaded';
+  let idleSignals = 0;
+  let driverEvents = null;
+  let turnSeq = 0;
+  const fakeDriver = {
+    provider: 'codex',
+    capabilities: { resume: true, steer: false, orchestration: true, network: false, policies: ['read-only', 'workspace-write', 'full-auto'] },
+    alive: true,
+    busy: false,
+    closing: false,
+    sessionId: 'thread-p107',
+    async open() { return 'thread-p107'; },
+    async startTurn({ turnKey }) {
+      this.busy = true;
+      turnSeq += 1;
+      const sr = nextStopReason;
+      const err = nextError;
+      setImmediate(() => {
+        this.busy = false;
+        driverEvents.onTurnCompleted(turnKey, {
+          turnId: `t-${turnSeq}`, stopReason: sr, finalText: '', diff: null, usage: null, error: err,
+        });
+      });
+      return { status: 'accepted' };
+    },
+    async interrupt() { return true; },
+    async close() { this.alive = false; this.closing = true; },
+    redactText: (text) => text,
+  };
+  const manager = new AgentSessionManager({
+    launch: (_sid, _cwd, events) => { driverEvents = events; return fakeDriver; },
+    workstreamsEnabled: () => true,
+    workstreamInstructions: () => 'orchestrator rules',
+    onSessionIdle: () => { idleSignals += 1; },
+  });
+  t.after(() => manager.dispose());
+  const session = await manager.create({ cwd, policy: 'workspace-write', workstreamId: rt.ws.id, sessionRole: 'orchestrator' });
+  rt.service.restoreOrchestratorSession(rt.ws.id, session.id);
+  const sync = new WorkstreamSessionSync(rt.service, (id) => manager.activeTurnOrigin(id));
+  const off = manager.onSessionsChanged((sessions) => sync.onSessionsChanged(sessions));
+  t.after(off);
+
+  const idleBefore = idleSignals;
+  assert.equal((await manager.send(session.id, { text: 'trigger provider failure' })).status, 'accepted');
+  await waitFor(() => manager.list().find((s) => s.id === session.id)?.status === 'failed', { label: 'session failed on provider error' });
+
+  const failedSession = manager.list().find((s) => s.id === session.id);
+  assert.equal(failedSession.status, 'failed', 'P1-07: non-completed turn failure must not fold back to idle');
+  assert.equal(failedSession.lastTurnStatus, 'failed');
+  assert.equal(idleSignals, idleBefore, 'P1-07: failed turn must never emit onSessionIdle');
+
+  const orch = rt.store.getAgent(rt.ws.id, rt.ws.orchestratorAgentId);
+  assert.equal(orch.lastOutcomeUnknown, true, 'WorkstreamSessionSync marks Orchestrator outcome unknown');
+  assert.ok(orch.lastOutcomeUnknownAt);
+  assert.equal(rt.store.isWakeSuspended(rt.ws.id), true);
+
+  // Person sends a recovery message on the STILL-ALIVE driver -> accepted, clears lastOutcomeUnknown, completes cleanly.
+  nextStopReason = 'completed';
+  nextError = null;
+  const recovery = await manager.send(session.id, { text: 'retry now', submittedAt: Date.now() + 1_000 });
+  assert.equal(recovery.status, 'accepted', 'person can recover on a live session after turn failure');
+  await waitFor(() => manager.list().find((s) => s.id === session.id)?.status === 'idle', { label: 'recovered session idle' });
+  assert.equal(rt.store.getAgent(rt.ws.id, rt.ws.orchestratorAgentId).lastOutcomeUnknown, false);
+  assert.equal(rt.store.isWakeSuspended(rt.ws.id), false);
 });

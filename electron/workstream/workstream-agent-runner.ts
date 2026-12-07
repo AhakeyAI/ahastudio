@@ -36,6 +36,7 @@ import {
   type WorkerTimelineSnapshot,
 } from '../orchestration/worker-timeline.js';
 import { prepareWorkerWorktreePlacement, removeOwnedWorkerWorktree } from '../orchestration/worker-worktree-placement.js';
+import { resolveBranchRefOid } from '../orchestration/worker-git-integration.js';
 import { autonomyProblem, effectiveMemberPolicy, hardBoundaryProblem, memberNetwork } from '../swarm/swarm-autonomy.js';
 import type { SwarmMember, SwarmSession } from '../swarm/swarm-types.js';
 import { workstreamToolsForRole } from './workstream-permissions.js';
@@ -226,6 +227,8 @@ export interface WorkstreamAgentRunnerDeps {
   onTimelinePatch?: (change: WorkerTimelineChange) => void;
   /** Interval for the idle-dormancy sweep (0/undefined: no timer; call `stopIdleAgents` yourself). */
   dormancySweepMs?: number;
+  /** Optional `lstatSync` seam for outcome-measurement fault injection (tests). */
+  lstat?: typeof lstatSync;
   now?: () => number;
 }
 
@@ -405,9 +408,17 @@ export class WorkstreamAgentRunner {
     const repoRoot = this.repoRoot(workstream, agent.repoId);
     if (this.deps.removeWorktree) return this.deps.removeWorktree(agent, repoRoot);
     const deleteBranch = agent.ownsBranch ? agent.branch : null;
+    // Resolve the actual current branch HEAD instead of stale `agent.baseCommit` so clean owned branches
+    // with integrated/merged commits are deleted safely via CAS or `git branch -d` (P2-05).
+    const expectedBranchOid = deleteBranch
+      ? (await resolveBranchRefOid(repoRoot, deleteBranch) ?? agent.baseCommit)
+      : null;
     const removed = await removeOwnedWorkerWorktree({
-      worktreePath: agent.worktreePath, repoRootPath: repoRoot, force: false,
-      deleteBranch, expectedBranchOid: agent.baseCommit,
+      worktreePath: agent.worktreePath,
+      repoRootPath: repoRoot,
+      force: false,
+      deleteBranch,
+      expectedBranchOid,
     });
     if (!removed.removed && existsSync(agent.worktreePath)) {
       throw new WorkstreamError('operation_rejected', `无法删除 @${agent.handle} 的 worktree：${agent.worktreePath}`);
@@ -612,7 +623,8 @@ export class WorkstreamAgentRunner {
     try {
       driver = this.deps.launchDriver({
         workstreamId: workstream.id, agentId: agent.id, handle: agent.handle, role, cliId: agent.cliId, cwd: agent.cwd,
-        policy: driverPolicy, network, credentials, approvedTools: [...workstreamToolsForRole(role)], requiredTool: 'SendMessage',
+        policy: driverPolicy, network, credentials, approvedTools: [...workstreamToolsForRole(role)],
+        requiredTool: 'SendMessage',
         developerInstructions: this.preamble(workstream, agent, policy), resumeSessionId, events,
       });
     } catch (error) {
@@ -864,7 +876,7 @@ export class WorkstreamAgentRunner {
       hash.update(`\0${rel}\0`);
       try {
         // Never follow a symlink (it may point outside the worktree): bind its literal target instead.
-        const info = lstatSync(file);
+        const info = (this.deps.lstat ?? lstatSync)(file);
         if (info.isSymbolicLink()) hash.update(`symlink:${readlinkSync(file)}`);
         else if (info.isFile()) await hashFileInto(hash, file, info.size);
         else hash.update(`${info.isDirectory() ? 'dir' : 'other'}:${info.size}`);
@@ -893,7 +905,7 @@ export class WorkstreamAgentRunner {
     | { kind: 'hold'; reason: string; key: string | null } {
     const repoRootPath = this.repoRoot(workstream, agent.repoId);
     const boundary = hardBoundaryProblem(facts, { worktreePath: agent.cwd, repoRootPath });
-    if (boundary) return { kind: 'decline', reason: boundary, hard: true };
+    if (boundary) return { kind: 'decline', reason: workstreamBoundaryReason(boundary), hard: true };
     const key = grantKey(facts, toolInput);
     if (agent.readOnly) {
       if (isFileWritePermissionTool(facts.toolName)) return { kind: 'decline', reason: 'this agent is read-only', hard: true };
@@ -1047,7 +1059,7 @@ export class WorkstreamAgentRunner {
       // `close()` resolving (or `alive` turning false) is not proof: wait for the OS exit itself.
       if (!await waitForProcessExit(rt.driver, EXIT_CONFIRM_MS)) {
         const detail = closeError instanceof Error ? `：${closeError.message}` : '';
-        throw new WorkstreamError('operation_rejected', `无法确认 Agent 进程已退出${detail}；写入栅栏保持关闭，稍后会自动重试。`, { reason: 'stop_unconfirmed' });
+        throw new WorkstreamError('operation_rejected', `无法确认 Agent 进程已退出${detail}；写入栅栏保持关闭，请先在系统进程管理器中人工确认并结束残留进程后再继续。`, { reason: 'stop_unconfirmed' });
       }
       if (this.runtimes.get(agentId) === rt) this.runtimes.delete(agentId);
       rt.turnKey = null;
@@ -1174,7 +1186,7 @@ export class WorkstreamAgentRunner {
     }));
     // Never clear the table on a failed shutdown: what is left may still be writing.
     if (unconfirmed.length) {
-      throw new WorkstreamError('operation_rejected', `关闭时无法确认 ${unconfirmed.length} 个子 Agent 进程已退出：${unconfirmed.join(', ')}`, { reason: 'stop_unconfirmed', agentIds: unconfirmed });
+      throw new WorkstreamError('operation_rejected', `关闭时无法确认 ${unconfirmed.length} 个子 Agent 进程已退出：${unconfirmed.join(', ')}；写入栅栏保持关闭，请先在系统进程管理器中人工确认并结束残留进程后再继续。`, { reason: 'stop_unconfirmed', agentIds: unconfirmed });
     }
   }
 }
@@ -1201,10 +1213,10 @@ export function buildWorkstreamOrchestratorInstructions(
     ...(repos.length ? repos : ['- (none bound)']),
     ...(open.length ? ['Open tasks:', ...open] : []),
     '',
-    'Tools (Workstream MCP): CreateTask, ListTasks, ReadTask, UpdateTask, DeleteTask, SpawnAgent, ListAgents, InspectAgentOutcome, SendMessage, InterruptAgent, RenameAgent, ArchiveAgent, AskUser, SpaceDoc, StartTaskSwarm, Automation; once a nested Swarm is mounted also swarm, post_message, read_board, board_wait, verify, publish_to_main.',
+    'Tools (Workstream MCP): CreateTask, ListTasks, ReadTask, UpdateTask, DeleteTask, SpawnAgent, ListAgents, InspectAgentOutcome, SendMessage, InterruptAgent, RenameAgent, ArchiveAgent, AskUser, SpaceDoc, StartTaskSwarm, Automation; once a nested Swarm is mounted also swarm, post_message, read_board, board_wait.',
     '',
     'Three execution tiers — pick one per request (Delegate First):',
-    '1. Do it yourself: quick answers, reading a few files or git status/diff, light review, maintaining task cards, polishing an existing shared doc, or when the person says "just do it here". Never use this tier for a formal code delivery that needs worktree isolation and exit review.',
+    '1. Do it yourself: quick answers, reading a few files or git status/diff, light review, maintaining task cards, polishing an existing shared doc, or when the person says "just do it here". Never use this tier for a code change that needs its own isolated worktree.',
     `2. Delegate to a standalone task-agent (the default): code changes and their verification, deep research, long debugging, drafting long documents from scratch, work in a non-primary repository, parallel independent branches, or a task that suits another CLI. CreateTask, then SpawnAgent(taskId, handle, cli, brief, repoId?, readOnly?). Writable code tasks ${autonomy.isolateWritableTasks ? 'always get their own Git worktree (host-enforced)' : 'run in the repository directly (isolation is off for this Workstream)'}; work in another repository must name its repoId.`,
     `3. Nested team: one tightly coupled, complex task that needs several roles cross-checking each other (e.g. architecture + backend + frontend + tests) or 4+ parallel slices. StartTaskSwarm(taskId, mode, objective) mounts a Swarm on this conversation without a restart and returns your coordinator instructions.${autonomy.autoTeamForComplexTasks ? '' : ' Auto-teaming is OFF for this Workstream: only start one when the person asked with /swarm or /teamwork.'}`,
     '',
@@ -1212,15 +1224,26 @@ export function buildWorkstreamOrchestratorInstructions(
     '1. Fire and return: SpawnAgent and SendMessage return immediately. Never wait or poll for a sub-agent; a sub-agent blocked on a permission or question only pauses itself. Keep talking with the person and moving other tasks.',
     '2. Silent execution, result reports: sub-agents report back only when done, blocked, or producing something others depend on. Their reports reach you as system wakes; do not ask them for progress chatter.',
     '3. Reuse sessions by responsibility: follow-ups, fixes and questions about the same task or PR go to the original agent with SendMessage (it keeps its context); do not spawn a fresh agent for them. An idle agent can take another open task with SendMessage(taskId). If an agent heads the wrong way, InterruptAgent its turn and redirect it with SendMessage instead of archiving it. DeleteTask is only for tasks created by mistake or duplicates (finished or abandoned work goes to done / canceled).',
-    '4. Verify before you report: before telling the person a task is done or moving it to in_review, check the actual deliverables in the Shared File Space (SpaceDoc read) and the verification output yourself; never relay "done" on a sub-agent\'s word alone.',
+    '4. Verify before you report: before telling the person a task is done or moving it to in_review, check the actual deliverables in the Shared File Space (SpaceDoc read) and the evidence the sub-agent reported yourself; never relay "done" on a sub-agent\'s word alone.',
     '',
     'Other rules:',
     '- AskUser is non-blocking: it queues a decision card and returns at once. Batch real decisions (with your recommendation and what you will do meanwhile) and keep working; the answer arrives as a high-priority wake.',
     '- Deliverables (plans, reports, screenshots) are only visible to others once published with SpaceDoc. Whole-document writes need the expectedVersion you read; prefer edit for small changes.',
     '- A sub-agent whose last turn has an unknown outcome (crash or lost delivery) refuses SendMessage. Call InspectAgentOutcome, review the returned diff and timeline, then SendMessage with acknowledgeUnknownOutcome=<ackToken> and a non-empty instruction. If your own last turn was unknown, only the person can clear it.',
     '- Permission requests that pause a sub-agent can be granted once only in the turn the person just agreed in chat; worktree and Git boundaries are never grantable.',
-    '- Nothing is ever pushed to a remote; publishing to the local target branch always needs host verification, the exit review policy and the person\'s confirmation.',
+    '- The host never merges into the main checkout and never pushes to a remote. Agents leave their changes in their own worktree and branch; the person reviews them in the Changes / Worktrees tabs and merges them. Ask a reviewer agent for a review only when the person wants one.',
   ].join('\n');
+}
+
+/**
+ * The Swarm kernel words its Git refusal for a coordinator that later syncs and lands the work; a
+ * Workstream has no such step, so the person is named as the one who reviews and commits.
+ */
+export function workstreamBoundaryReason(reason: string): string {
+  return reason.replace(
+    /^("git [^"]+") is done by the host \(leave changes uncommitted; the coordinator syncs and lands them\)$/,
+    '$1 is not available to task agents (leave changes uncommitted in your own worktree; the person reviews and commits them in the Changes / Worktrees tabs)',
+  );
 }
 
 /** The brief a standalone task-agent or listener gets on its first turn (rules only; the host enforces them). */
@@ -1239,12 +1262,11 @@ export function buildTaskAgentPreamble(workstream: Workstream, agent: Workstream
       '- When your work is ready for review, publish deliverables with SpaceDoc, set your task to in_review with UpdateTask and tell @orchestrator. Only the orchestrator marks tasks done.',
     ]),
     ...(agent.readOnly ? [] : [
-      '- Leave your changes uncommitted. Never run git commit, reset, rebase, checkout, merge, push or stash, and never touch the main checkout or other worktrees: the host owns those steps.',
-      '- `verify` runs the app-configured checks on your current snapshot.',
+      '- Only edit files inside your own isolated worktree and leave the changes uncommitted. Never run git commit, reset, rebase, checkout, merge, push or stash, and never touch the main checkout or other worktrees. Nothing is committed, merged or pushed for you: the person reviews your diff in the right panel\'s Changes / Worktrees tabs and commits or merges it themselves.',
     ]),
     '- Do not ask the person questions; send them to @orchestrator with SendMessage and continue with what does not depend on the answer.',
     policy === 'full-auto'
-      ? '- You run autonomously inside your own worktree. Writes outside it, the main checkout, sibling worktrees and host-owned Git steps are refused and cannot be granted.'
+      ? '- You run autonomously inside your own worktree. Writes outside it, the main checkout, sibling worktrees and mutating Git commands (commit, merge, push and similar) are refused and cannot be granted.'
       : '- Some tool calls pause for the person\'s approval; plain edits inside your workspace and read-only inspection run without asking. Never retry a refused call unchanged.',
   ].join('\n');
 }

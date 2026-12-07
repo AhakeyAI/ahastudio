@@ -1,10 +1,10 @@
 // Workstreams W1b: the zero-intrusion bridge to a real SwarmService (docs/workstreams-plan-a-architecture.md
 // §5.2.1, §5.3.2): StartTaskSwarm hot-binds the Orchestrator's existing token, Swarm posts are projected
 // into the Workstream board once, members are mirrored, `@coordinator` posts join the unified wake queue,
-// and the landing gate is written back onto the task, with chat confirmations behind the person-turn guard.
+// and chat confirmations stay behind the person-turn guard. The host never merges or publishes (D7).
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import test from 'node:test';
@@ -102,7 +102,7 @@ class SwarmMemberDriver {
 
 const CALC = { 'calc.js': 'exports.add = (a, b) => a - b;\n', 'check.js': "if (require('./calc').add(2, 3) !== 5) process.exit(1);\nconsole.log('ok');\n" };
 
-async function makeBridged(t, { autonomy, behaviors = {}, verification = false } = {}) {
+async function makeBridged(t, { autonomy, behaviors = {} } = {}) {
   const root = tmpDir(t, 'aha-ws-bridge-');
   const repo = makeRepo(root, CALC);
   const rt = await makeRuntime(t, { root, repo, autonomy });
@@ -113,9 +113,6 @@ async function makeBridged(t, { autonomy, behaviors = {}, verification = false }
     store: swarmStore,
     launchDriver: (spec) => new SwarmMemberDriver(spec, behaviors[spec.memberName] ?? (async ({ call }) => { await call('post_message', { text: 'standing by' }); return 'idle'; })),
     endpointUrl: () => swarmHttp.url,
-    getVerificationConfig: () => (verification
-      ? { policy: 'required', commands: [{ name: 'check', command: `"${process.execPath}" check.js`, timeoutMs: 30_000, required: true }], copyIgnored: [] }
-      : null),
     availableClis: () => ['codex', 'claude', 'grok'],
     ...rt.service.swarmHooks(),
   });
@@ -139,11 +136,10 @@ function mirror(store, wsId, swarmMemberId) {
 
 // ---------------------------------------------------------------------------------------------
 
-test('StartTaskSwarm hot-binds the same Orchestrator token; posts project once, members mirror, @coordinator wakes queue, and the gate drives the task to in_review and done', async (t) => {
+test('StartTaskSwarm hot-binds the same Orchestrator token; posts project once, members mirror, @coordinator wakes queue, and nothing lands, verifies or publishes on the person behalf (D7)', async (t) => {
   let release;
   const gate = new Promise((resolve) => { release = resolve; });
   const rt = await makeBridged(t, {
-    verification: true,
     behaviors: {
       backend: async ({ cwd, call, turn }) => {
         if (turn > 1) return 'nothing more';
@@ -162,8 +158,10 @@ test('StartTaskSwarm hot-binds the same Orchestrator token; posts project once, 
   await orch.call('CreateTask', { title: 'Fix add', deliveryTarget: 'local-main' });
   rt.personTurn('/swarm 修复 add');
   const started = await orch.call('StartTaskSwarm', { taskId: 'TASK-1', mode: 'swarm', objective: 'Make add(a, b) return a + b.', reason: 'writer plus verifier' });
-  assert.match(started.instructions, /You are @coordinator of the AhaStudio Swarm/);
-  assert.match(started.instructions, /Workstream link: this Swarm delivers TASK-1/);
+  assert.match(started.instructions, /You are the Orchestrator of the Workstream task TASK-1/);
+  assert.match(started.instructions, /变更 \/ 工作树/);
+  assert.doesNotMatch(started.instructions, /publish_to_main\(|verify\(|swarm\(action="(?:land|sync)"|landing bar|Landing Gate/i, 'D7: no host verify / publish / land step is taught');
+  assert.match(started.instructions, /no \`sync\`, \`land\`, \`verify\` or \`publish_to_main\`/);
   const swarmId = started.swarmId;
   assert.equal(service.orchestratorCredentials(ws.id).token, credsBefore.token, 'the token never changes');
   assert.equal(orch.child.pid, pid, 'the MCP process was not restarted');
@@ -209,37 +207,35 @@ test('StartTaskSwarm hot-binds the same Orchestrator token; posts project once, 
   assert.equal(projectedDone.taskId, 'TASK-1');
   assert.deepEqual(projectedDone.to, ['coordinator']);
 
-  // The same token drives read_board / post_message / land / verify / publish_to_main.
+  // The same token drives read_board / post_message; the member's work stays in its own worktree.
   const board = await orch.call('read_board', {});
   assert.ok(board.posts.some((p) => p.seq === donePost.seq));
   assert.ok((await orch.call('post_message', { text: 'landing now' })).seq > donePost.seq);
   await waitFor(() => !swarm.isMemberBusy(swarm.store.findMember(swarmId, 'backend')), { label: 'backend idle' });
-  assert.equal((await orch.call('swarm', { action: 'land', name: 'backend', message: 'fix add' })).landed, true);
-  const verified = await orch.call('verify', { scope: 'integration' });
-  assert.ok(verified.verificationId);
-  await orch.call('publish_to_main', { summary: 'Changed: add. Verified: check.js. Risks: none. Follow-ups: none.', skipBlindReviewReason: 'host check covers this one-line fix' });
-  await waitFor(() => service.tasks.readTask(ws.id, 'TASK-1').landingGate?.status === 'awaiting_confirmation', { timeoutMs: 60_000, label: 'gate awaiting' });
-  task = service.tasks.readTask(ws.id, 'TASK-1');
-  assert.equal(task.status, 'in_review', 'the gate waiting for the person pushes the task into review');
-  const head = task.landingGate.headCommit;
-  assert.equal(head, swarm.requireSession(swarmId).landingGate.headCommit);
-  assert.ok(store.listBoardEvents(ws.id).some((e) => e.kind === 'landing' && e.taskId === 'TASK-1' && /等待人确认/.test(e.summary)));
-
-  // publish_to_main(confirmHead) needs a person turn after the gate started waiting.
-  rt.systemTurn();
-  await assert.rejects(orch.call('publish_to_main', { confirmHead: head }), (error) => error.data?.reason === 'person_turn_required');
-  rt.turn.value = { origin: 'person', startedAt: Date.parse(task.landingGate.awaitingSince) - 1_000, prompt: '早先的消息' };
-  await assert.rejects(orch.call('publish_to_main', { confirmHead: head }), (error) => error.data?.reason === 'person_turn_required');
+  // D7: sync / land are not Workstream actions at any entry; main, the integration branch and the task stay untouched.
+  const workstreamCaller = service.authenticate(service.userCredentials(ws.id).token);
+  for (const action of ['sync', 'land']) {
+    await assert.rejects(
+      service.bridge.dispatch({ ...workstreamCaller, swarmId }, 'swarm', { action, name: 'backend', message: 'fix add' }),
+      (error) => error.code === 'operation_rejected' && error.data?.reason === 'host_owned_step' && /变更 \/ 工作树/.test(error.message),
+      action,
+    );
+    await assert.rejects(orch.call('swarm', { action, name: 'backend', message: 'fix add' }), McpToolError, `MCP ${action}`);
+  }
+  const swarmTool = (await orch.rpc('tools/list')).result.tools.find((tool) => tool.name === 'swarm');
+  assert.ok(swarmTool.inputSchema.properties.action.enum.length > 0);
+  assert.ok(!swarmTool.inputSchema.properties.action.enum.includes('sync') && !swarmTool.inputSchema.properties.action.enum.includes('land'));
+  assert.match(swarmTool.description, /action: status \| add \| kill \| plan/);
   assert.equal(git(repo, 'show', 'main:calc.js'), 'exports.add = (a, b) => a - b;');
-  await delay(10);
-  rt.personTurn('确认，合吧');
-  assert.equal((await orch.call('publish_to_main', { confirmHead: head })).landingGate.status, 'published');
-  await waitFor(() => service.tasks.readTask(ws.id, 'TASK-1').status === 'done', { label: 'task done' });
-  assert.equal(service.tasks.readTask(ws.id, 'TASK-1').landingGate.status, 'published');
-  assert.ok(store.listBoardEvents(ws.id).some((e) => e.kind === 'landing' && /已发布到本地 main/.test(e.summary)));
-  assert.equal(git(repo, 'show', 'main:calc.js'), 'exports.add = (a, b) => a + b;');
-  // Auto cleanup ends the member: killed → archived 'computer-deleted'.
-  await waitFor(() => mirror(store, ws.id, backend.id)?.archived === 'computer-deleted', { timeoutMs: 30_000, label: 'mirror archived' });
+  assert.equal(readFileSync(join(backend.worktreePath, 'calc.js'), 'utf8'), 'exports.add = (a, b) => a + b;\n', 'the member change stays in its own worktree');
+  const integrationBranch = swarm.requireSession(swarmId).integrationBranch;
+  if (integrationBranch) assert.equal(git(repo, 'rev-parse', integrationBranch), git(repo, 'rev-parse', 'main'), 'the integration branch never moved');
+  await assert.rejects(orch.call('publish_to_main', { summary: 'ship' }), (error) => error.code === 'not_found');
+  await assert.rejects(orch.call('verify', { scope: 'integration' }), (error) => error.code === 'not_found');
+  task = service.tasks.readTask(ws.id, 'TASK-1');
+  assert.equal(task.status, 'in_progress', 'nothing moves the task to done or in_review on its own');
+  assert.equal(task.landingGate ?? null, null, 'the Swarm landing gate is never projected onto the task');
+  assert.deepEqual(store.listBoardEvents(ws.id).filter((e) => e.kind === 'landing'), []);
 });
 
 test('with autoTeamForComplexTasks off the Orchestrator may not start a Swarm on its own; /swarm, /teamwork and the person still can', async (t) => {
@@ -332,7 +328,6 @@ test('review: chat confirmations without a pending request are refused before re
   rt.personTurn('好的');
   await assert.rejects(orch.call('swarm', { action: 'approve_plan' }), /没有待确认的蓝图/);
   await assert.rejects(orch.call('swarm', { action: 'grant', name: 'nobody', request: 'g1' }), (error) => error.code === 'not_found');
-  await assert.rejects(orch.call('publish_to_main', { confirmHead: 'abc' }), /还没有等待人确认/);
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -355,8 +350,6 @@ test('W2a I10: on a read-only Workstream the hot-bound Swarm primitives refuse e
   };
   for (const action of ['add', 'kill', 'sync', 'land', 'plan', 'approve_plan', 'grant']) await refused('swarm', { action, name: 'backend', cli: 'codex', brief: 'x', request: 'r1' });
   await refused('post_message', { text: '@backend hi' });
-  await refused('publish_to_main', { summary: 'ship', confirmHead: 'abcdef1' });
-  await refused('verify', { scope: 'integration' });
   // The same gate holds for callers that reach the bridge without HTTP (desktop IPC adapters).
   const user = service.authenticate(service.userCredentials(ws.id).token);
   await assert.rejects(service.bridge.dispatch({ ...user, swarmId: started.swarmId }, 'post_message', { text: 'x' }), (error) => error.code === 'state_read_only');

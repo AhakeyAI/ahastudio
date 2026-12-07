@@ -151,3 +151,196 @@ test('W2a.1: nested Swarm dock resolution, batched legacy import and platform-aw
   assert.equal(m.normPath('/home/Me/Repo'), '/home/Me/Repo', 'POSIX paths keep their case');
   assert.deepEqual(m.readLegacyDirectories(JSON.stringify(['/home/me/Repo', '/home/me/repo'])), ['/home/me/Repo', '/home/me/repo'], 'distinct POSIX folders stay distinct');
 });
+
+test('W2b N-4 & N-6: legacy import auto-attempt guard and WorkstreamClient refreshSpace ordering + cache cleanup', async () => {
+  assert.equal(m.shouldAutoAttemptLegacyImport({
+    hasDefaultWorkstream: true, readOnly: false, inFlight: false, attemptedThisLaunch: false, markerPresent: false,
+  }), true);
+  assert.equal(m.shouldAutoAttemptLegacyImport({
+    hasDefaultWorkstream: true, readOnly: false, inFlight: false, attemptedThisLaunch: true, markerPresent: false,
+  }), false, 'a failed first attempt never auto-loops in the same launch');
+  assert.equal(m.shouldAutoAttemptLegacyImport({
+    hasDefaultWorkstream: true, readOnly: true, inFlight: false, attemptedThisLaunch: false, markerPresent: false,
+  }), false);
+
+  // Transpile workstream-transport + workstream-client into the temp dir (rewriting relative import extension).
+  const transportOut = ts.transpileModule(readFileSync(new URL('../src/lib/workstream-transport.ts', import.meta.url), 'utf8'), {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  writeFileSync(join(dir, 'workstream-transport.mjs'), transportOut, 'utf8');
+  const clientOut = ts.transpileModule(readFileSync(new URL('../src/lib/workstream-client.ts', import.meta.url), 'utf8'), {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+  }).outputText
+    .replace(/import\s+\{\s*createContext\s*\}\s+from\s+'react';/, 'const createContext = (value) => ({ _default: value });')
+    .replace(/from '\.\/workstream-transport'/g, "from './workstream-transport.mjs'");
+  writeFileSync(join(dir, 'workstream-client.mjs'), clientOut, 'utf8');
+  const { WorkstreamClient } = await import(pathToFileURL(join(dir, 'workstream-client.mjs')).href);
+
+  const mkSnap = (activeWorkstreamId, ids, title = activeWorkstreamId) => ({
+    workstreams: ids.map((id) => ({ id, title: id === activeWorkstreamId ? title : id, isDefault: id === 'ws_1', repos: [] })),
+    activeWorkstreamId,
+    defaultWorkstreamId: 'ws_1',
+    summaries: {},
+    tasks: [],
+    unreadableTasks: [],
+    agents: [],
+    askUserQueue: [],
+    docs: [],
+    docComments: [],
+    automations: [],
+    swarms: {},
+    permissionRequests: [],
+    orchestratorSessionId: null,
+    readOnly: false,
+    persistenceHealth: null,
+  });
+
+  const resolvers = [];
+  let activeIds = ['ws_1', 'ws_2'];
+  let activeCurrent = 'ws_1';
+  const transport = {
+    onEvent: () => () => {},
+    setActive: async ({ workstreamId }) => { activeCurrent = workstreamId; return { ok: true }; },
+    snapshot: ({ workstreamId } = {}) => {
+      if (workstreamId === 'ws_race') {
+        return new Promise((resolve) => { resolvers.push(resolve); });
+      }
+      const id = workstreamId ?? activeCurrent;
+      return Promise.resolve({ ok: true, snapshot: mkSnap(id, activeIds) });
+    },
+  };
+  const client = new WorkstreamClient({ transport: () => transport, isAvailable: () => true });
+
+  // Concurrent refreshSpace: older slow response must NOT overwrite newer fast response.
+  const first = client.refreshSpace('ws_race');
+  const second = client.refreshSpace('ws_race');
+  assert.equal(resolvers.length, 2);
+  resolvers[1]({ ok: true, snapshot: mkSnap('ws_race', ['ws_1', 'ws_2', 'ws_race'], 'NEWER') });
+  await second;
+  assert.equal(client.getSnapshot().spaces.ws_race.workstreams.find((w) => w.id === 'ws_race').title, 'NEWER');
+  resolvers[0]({ ok: true, snapshot: mkSnap('ws_race', ['ws_1', 'ws_2', 'ws_race'], 'STALE') });
+  await first;
+  assert.equal(client.getSnapshot().spaces.ws_race.workstreams.find((w) => w.id === 'ws_race').title, 'NEWER', 'stale response dropped');
+
+  // Unwatching drops the cached space snapshot; switching prunes unwatched caches; removing a Workstream prunes even watched caches.
+  const unwatch = client.watchSpace('ws_2');
+  const unwatch2 = client.watchSpace('ws_2');
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(client.getSnapshot().spaces.ws_2);
+  unwatch();
+  // Calling the same disposer twice must be idempotent and never evict the second watcher.
+  unwatch();
+  assert.ok(client.getSnapshot().spaces.ws_2, 'idempotent unwatch preserves active second watcher');
+  unwatch2();
+  assert.equal(client.getSnapshot().spaces.ws_2, undefined, 'unwatched space evicted once all watchers release');
+
+  await client.refreshSpace('ws_1');
+  assert.ok(client.getSnapshot().spaces.ws_1);
+  await client.setActive('ws_2');
+  assert.equal(client.getSnapshot().spaces.ws_1, undefined, 'unwatched previous space pruned on switch');
+
+  const keepWatch = client.watchSpace('ws_1');
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(client.getSnapshot().spaces.ws_1);
+  activeIds = ['ws_2'];
+  await client.refresh();
+  assert.equal(client.getSnapshot().spaces.ws_1, undefined, 'removed Workstream evicted from spaces cache');
+  keepWatch();
+
+  // Round 3: refresh() keeps watched spaces[activeId] in lockstep (never shadowed by stale space),
+  // and setActive(ws_b) during an in-flight refresh(ws_a) drops stale ws_a and waits until ws_b lands.
+  let versionA = 1;
+  let holdWsARefresh = null;
+  const raceTransport = {
+    onEvent: () => () => {},
+    setActive: async () => ({ ok: true }),
+    snapshot: ({ workstreamId } = {}) => {
+      const id = workstreamId ?? 'ws_a';
+      if (id === 'ws_a' && holdWsARefresh === 'ARM') {
+        return new Promise((resolve) => {
+          holdWsARefresh = () => resolve({ ok: true, snapshot: mkSnap('ws_a', ['ws_a', 'ws_b'], `A-v${versionA}`) });
+        });
+      }
+      return Promise.resolve({
+        ok: true,
+        snapshot: mkSnap(id, ['ws_a', 'ws_b'], id === 'ws_a' ? `A-v${versionA}` : 'B-v1'),
+      });
+    },
+  };
+  const raceClient = new WorkstreamClient({ transport: () => raceTransport, isAvailable: () => true });
+  await raceClient.refresh();
+  const stopWatchA = raceClient.watchSpace('ws_a');
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(raceClient.spaceSnapshot('ws_a').workstreams[0].title, 'A-v1');
+  // Mutate ws_a on host and call refresh(): BOTH snapshot and watched spaces['ws_a'] must advance to A-v2.
+  versionA = 2;
+  await raceClient.refresh();
+  assert.equal(raceClient.getSnapshot().snapshot.workstreams[0].title, 'A-v2');
+  assert.equal(raceClient.getSnapshot().spaces.ws_a.workstreams[0].title, 'A-v2', 'refresh() syncs watched spaces[activeId]');
+  assert.equal(raceClient.spaceSnapshot('ws_a').workstreams[0].title, 'A-v2');
+
+  // Start a slow refresh() for ws_a, then call setActive('ws_b') concurrently.
+  holdWsARefresh = 'ARM';
+  const slowRefreshA = raceClient.refresh();
+  assert.equal(typeof holdWsARefresh, 'function');
+  const switchingToB = raceClient.setActive('ws_b');
+  // Release the stale ws_a response while setActive('ws_b') is waiting.
+  holdWsARefresh();
+  await Promise.all([slowRefreshA, switchingToB]);
+  assert.equal(raceClient.getSnapshot().snapshot.activeWorkstreamId, 'ws_b', 'setActive(ws_b) awaits actual ws_b snapshot and never flashes stale ws_a');
+  stopWatchA();
+
+  // P2-03: ABA probe — slow watchSpace #1 -> unsubscribe -> re-subscribe #2 -> resolve #2 (new) before #1 (old).
+  // Global monotonic nextSpaceSeq ensures #1 cannot alias #2's seq and overwrite newer state.
+  let abaCall = 0;
+  let resolveAbaOld = null;
+  let resolveAbaNew = null;
+  const abaTransport = {
+    onEvent: () => () => {},
+    setActive: async () => ({ ok: true }),
+    snapshot: ({ workstreamId } = {}) => {
+      abaCall += 1;
+      const n = abaCall;
+      return new Promise((resolve) => {
+        if (n === 1) resolveAbaOld = () => resolve({ ok: true, snapshot: mkSnap(workstreamId ?? 'ws_aba', ['ws_aba'], 'OLD-v1') });
+        else resolveAbaNew = () => resolve({ ok: true, snapshot: mkSnap(workstreamId ?? 'ws_aba', ['ws_aba'], 'NEW-v2') });
+      });
+    },
+  };
+  const abaClient = new WorkstreamClient({ transport: () => abaTransport, isAvailable: () => true });
+  const abaUnwatch1 = abaClient.watchSpace('ws_aba');
+  assert.equal(typeof resolveAbaOld, 'function');
+  abaUnwatch1(); // deletes spaceSeq['ws_aba']
+  const abaUnwatch2 = abaClient.watchSpace('ws_aba');
+  assert.equal(typeof resolveAbaNew, 'function');
+  resolveAbaNew();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(abaClient.getSnapshot().spaces.ws_aba.workstreams[0].title, 'NEW-v2');
+  resolveAbaOld();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(abaClient.getSnapshot().spaces.ws_aba.workstreams[0].title, 'NEW-v2', 'P2-03: stale pre-unwatch response must never overwrite newer re-subscribed snapshot');
+  abaUnwatch2();
+
+  // P2-07: when host answers `{ ok: false, disabled: true }` (workstreamsEnabled === false), client cleanly disables with zero retries/errors.
+  let disabledCalls = 0;
+  const disabledTransport = {
+    onEvent: () => () => {},
+    setActive: async () => ({ ok: false, disabled: true, error: 'Workstreams 已关闭' }),
+    snapshot: async () => {
+      disabledCalls += 1;
+      return { ok: false, disabled: true, error: 'Workstreams 已关闭' };
+    },
+  };
+  const disabledClient = new WorkstreamClient({ transport: () => disabledTransport, isAvailable: () => true });
+  await disabledClient.refresh();
+  assert.equal(disabledClient.getSnapshot().loaded, true);
+  assert.equal(disabledClient.getSnapshot().available, false);
+  assert.equal(disabledClient.getSnapshot().error, null);
+  assert.equal(disabledCalls, 1);
+  // Subsequent refresh() / watchSpace() must not invoke snapshot again.
+  await disabledClient.refresh();
+  const unwatchDisabled = disabledClient.watchSpace('ws_any');
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(disabledCalls, 1, 'P2-07: no extra snapshot IPC calls after host reports disabled');
+  unwatchDisabled();
+});

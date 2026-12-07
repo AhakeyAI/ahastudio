@@ -1,8 +1,8 @@
+import { ipcMain } from 'electron';
 import { z } from 'zod';
 import type { AgentTurnAttachment } from '../orchestration/agent-session-driver.js';
 import { WorkerTimelinePatchCoalescer, type WorkerTimelineChange, type WorkerTimelineSnapshot } from '../orchestration/worker-timeline.js';
 import type { SwarmService } from '../swarm/swarm-service.js';
-import type { SwarmCaller } from '../swarm/swarm-types.js';
 import type { WorkstreamService } from '../workstream/workstream-service.js';
 import { WorkstreamError, type WorkstreamAutonomyConfig } from '../workstream/workstream-types.js';
 import { buildWorkstreamSnapshot } from '../workstream/workstream-view.js';
@@ -79,10 +79,6 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
     const agent = service.store.getAgent(wsId, id);
     if (!agent) throw new WorkstreamError('not_found', `Agent 不存在：${id}`);
     return agent;
-  };
-  const requireSwarm = (): SwarmService => {
-    if (!host.swarm) throw new WorkstreamError('operation_rejected', 'Swarm 子引擎不可用。');
-    return host.swarm;
   };
   const swarmOfWorkstream = (wsId: string, id: string) => {
     if (!service.store.getWorkstream(wsId)?.swarmSessionIds.includes(id)) throw new WorkstreamError('permission_denied', `Swarm ${id} 不属于这个 Workstream。`);
@@ -239,25 +235,31 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
   });
 
   // Shared File Space -----------------------------------------------------------------------------
-  secure('read-doc', z.object({ workstreamId, path: docPath }).strict(), async (input) => {
-    const res = await service.spaceDoc(person(input.workstreamId), { action: 'read', path: input.path });
-    const doc = res.doc as { mime: string };
-    return {
-      doc: res.doc,
-      ...(typeof res.content === 'string' ? { text: res.content } : {}),
-      ...(typeof res.contentBase64 === 'string' ? { dataUrl: `data:${doc.mime};base64,${res.contentBase64}` } : {}),
-    };
-  });
+  secure('read-doc', z.object({ workstreamId, path: docPath }).strict(), async (input) => (
+    service.readDocForUi(input.workstreamId, input.path)
+  ));
   secure('write-doc', z.object({ workstreamId, path: docPath, text: z.string().max(5 * 1024 * 1024), expectedVersion: z.number().int().positive().optional() }).strict(), async (input) => (
     service.spaceDoc(person(input.workstreamId), {
       action: 'write', path: input.path, content: input.text, ...(input.expectedVersion !== undefined ? { expectedVersion: input.expectedVersion } : {}),
     })
   ));
-  secure('add-doc-comment', z.object({ workstreamId, path: docPath, body: z.string().trim().min(1).max(8_000), anchorText: z.string().max(500).optional() }).strict(), async (input) => {
+  secure('add-doc-comment', z.object({ workstreamId, path: docPath, body: z.string().trim().min(1).max(8_000), anchorText: z.string().max(500).optional(), dispatch: z.boolean().optional() }).strict(), async (input) => {
     writable(input.workstreamId);
-    const res = await service.dispatchDocComment(input.workstreamId, { docPath: input.path, body: input.body, ...(input.anchorText ? { anchorText: input.anchorText } : {}) });
+    const res = await service.dispatchDocComment(input.workstreamId, {
+      docPath: input.path,
+      body: input.body,
+      ...(input.anchorText ? { anchorText: input.anchorText } : {}),
+      ...(input.dispatch !== undefined ? { dispatch: input.dispatch } : {}),
+    });
     service.store.notifyChanged(input.workstreamId, 'doc:comment');
     return res;
+  });
+  secure('dispatch-doc-comment', z.object({ workstreamId, path: docPath, commentId: z.string().min(1).max(64).optional() }).strict(), async (input) => {
+    writable(input.workstreamId);
+    return service.dispatchExistingDocComments(input.workstreamId, {
+      docPath: input.path,
+      ...(input.commentId ? { commentId: input.commentId } : {}),
+    });
   });
   secure('resolve-doc-comment', z.object({ workstreamId, commentId: z.string().min(1).max(64) }).strict(), async (input) => {
     writable(input.workstreamId);
@@ -291,41 +293,6 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
     }) as { seq?: number };
     return { seq: res.seq ?? null };
   });
-  const swarmTarget = (wsId: string, targetType: 'task' | 'swarm', targetId: string) => {
-    if (targetType === 'swarm') return swarmOfWorkstream(wsId, targetId);
-    const task = service.tasks.readTask(wsId, targetId);
-    if (!task?.swarmSessionId) throw new WorkstreamError('operation_rejected', `${targetId} 没有嵌套 Swarm 出口闸门（独立任务的闸门在 W2b 开放）。`);
-    return swarmOfWorkstream(wsId, task.swarmSessionId);
-  };
-  secure('confirm-landing', z.object({
-    workstreamId, targetType: z.enum(['task', 'swarm']), targetId: z.string().min(1).max(80), headCommit: z.string().regex(/^[0-9a-f]{7,64}$/),
-  }).strict(), async (input) => {
-    const id = swarmTarget(input.workstreamId, input.targetType, input.targetId);
-    const gate = await requireSwarm().landing.confirmPublish(id, input.headCommit);
-    service.bridge.sync(id);
-    return { gate };
-  });
-  secure('trigger-verification', z.object({
-    workstreamId, targetType: z.enum(['task', 'swarm', 'agent']), targetId: z.string().min(1).max(80),
-  }).strict(), async (input) => {
-    const ws = service.store.getWorkstream(input.workstreamId);
-    if (!ws) throw new WorkstreamError('not_found', `Workstream 不存在：${input.workstreamId}`);
-    writable(ws.id);
-    if (input.targetType === 'agent') {
-      const res = await service.verifyAgent(ws, agentOf(ws.id, input.targetId), 'person');
-      return { verificationId: res.verificationId ?? null };
-    }
-    const task = input.targetType === 'task' ? service.tasks.readTask(ws.id, input.targetId) : null;
-    if (task && !task.swarmSessionId && task.assigneeAgentId) {
-      const res = await service.verifyAgent(ws, agentOf(ws.id, task.assigneeAgentId), 'person');
-      return { verificationId: res.verificationId ?? null };
-    }
-    const id = swarmTarget(ws.id, input.targetType, input.targetId);
-    const caller: SwarmCaller = { swarmId: id, role: 'user', name: 'user', memberId: null };
-    const record = await requireSwarm().landing.verify(caller, { scope: 'integration' });
-    return { verificationId: record.id };
-  });
-
   // Automations (W4) ---------------------------------------------------------------------------------
   const w4 = (): never => { throw new WorkstreamError('operation_rejected', '自动化将在 W4 开放。', { reason: 'not_available' }); };
   secure('upsert-automation', z.object({ workstreamId, automation: z.record(z.string(), z.unknown()) }).strict(), w4);
@@ -366,6 +333,28 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
       patches.dispose();
       for (const entry of pending.values()) clearTimeout(entry.timer);
       pending.clear();
+    },
+  };
+}
+
+/**
+ * Minimal rollback handler registered when `orchestration.workstreamsEnabled === false` (P2-07).
+ * Answers the renderer's initial `workstream:snapshot` probe cleanly with `{ ok: false, disabled: true }`
+ * instead of letting Electron log an unhandled "No handler registered for 'workstream:snapshot'" error.
+ */
+export function registerDisabledWorkstreamIpc(
+  ctx: IpcContext,
+  opts?: { authorize?: SenderPolicy },
+): { dispose: () => void } {
+  const authorize = opts?.authorize ?? mainWindowSenderPolicy(() => ctx.liveWindow()?.webContents.id ?? null);
+  handleSecure('workstream:snapshot', {
+    authorize,
+    schema: z.object({ workstreamId: workstreamId.optional() }).strict(),
+    handler: () => ({ ok: false, disabled: true, error: 'Workstreams 已关闭' }),
+  });
+  return {
+    dispose: () => {
+      ipcMain.removeHandler('workstream:snapshot');
     },
   };
 }

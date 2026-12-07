@@ -2680,6 +2680,7 @@ export interface WorkstreamAgentView {
   lastTurnText: string | null;
   turnCount: number;
   pendingMessageCount: number;
+  pendingConflicts?: Array<{ path: string; kind?: string } | string>;
   pendingPermissions: Array<{ id: string; summary: string; reason: string; at: string }>;
   createdAt: string;
   updatedAt: string;
@@ -2788,7 +2789,7 @@ export interface WorkstreamSnapshot {
   permissionRequests: WorkstreamPermissionRequestView[];
   orchestratorSessionId: string | null;
   readOnly: boolean;
-  persistenceHealth: { status: string; detail: string | null } | null;
+  persistenceHealth: OrchestrationPersistenceHealth | null;
 }
 
 export interface WorkstreamEvent {
@@ -2798,7 +2799,7 @@ export interface WorkstreamEvent {
   entityId?: string;
 }
 
-export type WorkstreamResult<T = Record<string, never>> = Promise<({ ok: true } & T) | { ok: false; error: string }>;
+export type WorkstreamResult<T = Record<string, never>> = Promise<({ ok: true } & T) | { ok: false; error: string; disabled?: boolean }>;
 
 export interface WorkstreamApi {
   snapshot: (opts?: { workstreamId?: string }) => WorkstreamResult<{ snapshot: WorkstreamSnapshot }>;
@@ -2819,14 +2820,19 @@ export interface WorkstreamApi {
   updateTaskStatus: (opts: { workstreamId: string; taskId: string; status: WorkstreamTaskStatus }) => WorkstreamResult<{ task: WorkstreamTask }>;
   deleteTask: (opts: { workstreamId: string; taskId: string }) => WorkstreamResult<{ deleted: boolean }>;
   archiveAgent: (opts: { workstreamId: string; agentId: string; keepWorkspace: boolean; force?: boolean }) => WorkstreamResult<{ agent: WorkstreamAgentView }>;
-  readDoc: (opts: { workstreamId: string; path: string }) => WorkstreamResult<{ doc: SharedSpaceDocument; text?: string; dataUrl?: string }>;
+  readDoc: (opts: { workstreamId: string; path: string }) => WorkstreamResult<{
+    doc: SharedSpaceDocument;
+    text?: string;
+    dataUrl?: string;
+    localPath?: string | null;
+    versions?: Array<{ version: number; text: string }>;
+  }>;
   writeDoc: (opts: { workstreamId: string; path: string; text: string; expectedVersion?: number }) => WorkstreamResult<{ doc: SharedSpaceDocument }>;
-  addDocComment: (opts: { workstreamId: string; path: string; body: string; anchorText?: string }) => WorkstreamResult<{ comment: SharedDocComment }>;
+  addDocComment: (opts: { workstreamId: string; path: string; body: string; anchorText?: string; dispatch?: boolean }) => WorkstreamResult<{ comment: SharedDocComment }>;
+  dispatchDocComment?: (opts: { workstreamId: string; path: string; commentId?: string }) => WorkstreamResult<{ dispatched: number }>;
   resolveDocComment: (opts: { workstreamId: string; commentId: string }) => WorkstreamResult<{ comment: SharedDocComment }>;
   startSwarm: (opts: { workstreamId: string; taskId?: string; mode: SwarmMode; repoId?: string; objective: string }) => WorkstreamResult<{ swarmId: string; taskId: string }>;
   postBoardMessage: (opts: { workstreamId: string; swarmId?: string; channel?: string; text: string }) => WorkstreamResult<{ seq: number | null }>;
-  confirmLandingPublish: (opts: { workstreamId: string; targetType: 'task' | 'swarm'; targetId: string; headCommit: string }) => WorkstreamResult<{ gate: SwarmLandingGate }>;
-  triggerVerification: (opts: { workstreamId: string; targetType: 'task' | 'swarm' | 'agent'; targetId: string }) => WorkstreamResult<{ verificationId: string | null }>;
   upsertAutomation: (opts: { workstreamId: string; automation: Record<string, unknown> }) => WorkstreamResult<{ automation: Record<string, unknown> }>;
   runAutomationNow: (opts: { workstreamId: string; automationId: string }) => WorkstreamResult<{ runStatus: string }>;
   onEvent: (cb: (event: WorkstreamEvent) => void) => () => void;

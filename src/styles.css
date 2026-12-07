@@ -3547,17 +3547,27 @@ html.popout-view #root {
 }
 
 
-/* ----- Orchestration persistence health banner ----- */
-.orchestration-persistence-banner {
+/* ----- Orchestration & Workstream persistence health banners ----- */
+.orchestration-persistence-banner-stack {
   position: fixed;
   top: 6px;
   left: 50%;
   transform: translateX(-50%);
   z-index: 10000;
   display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  max-width: min(860px, calc(100vw - 32px));
+  pointer-events: none;
+}
+
+.orchestration-persistence-banner {
+  display: flex;
   align-items: center;
   gap: 10px;
-  max-width: min(860px, calc(100vw - 32px));
+  width: fit-content;
+  max-width: 100%;
   padding: 7px 10px;
   border: 1px solid rgba(255, 159, 10, 0.45);
   border-radius: var(--radius-sm);

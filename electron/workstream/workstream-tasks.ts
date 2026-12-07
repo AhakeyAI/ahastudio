@@ -25,6 +25,12 @@ const TERMINAL_STATUSES: ReadonlySet<WorkstreamTaskStatus> = new Set(['done', 'c
 const MAX_LINKS = 200;
 const MAX_FIELDS = 64;
 const MAX_NOTES = 200_000;
+/** Default page size and compact summary limits for MCP `ListTasks` (§5.2.2). */
+export const DEFAULT_LIST_TASKS_LIMIT = 50;
+export const MAX_LIST_TASKS_LIMIT = 200;
+export const TASK_NOTES_PREVIEW_CHARS = 240;
+/** Max closed (`done`/`canceled`) tasks returned on page 1 when `statuses` is omitted (§5.2.2). */
+export const DEFAULT_CLOSED_TASKS_LIMIT = 10;
 
 interface TaskFile {
   version: number;
@@ -176,6 +182,52 @@ export interface ListTasksFilter {
   /** Every listed field must equal the task's value. */
   fields?: Record<string, WorkstreamTaskFieldValue>;
   includeDeleted?: boolean;
+}
+
+export type CompactWorkstreamTask = Omit<WorkstreamTask, 'notes'> & {
+  notesPreview: string;
+  notesTruncated: boolean;
+  notesLength: number;
+};
+
+export interface ListTasksPageOptions extends ListTasksFilter {
+  limit?: number;
+  cursor?: string | null;
+  includeNotes?: boolean;
+  closedFoldLimit?: number;
+}
+
+export interface ListTasksPageResult {
+  tasks: Array<CompactWorkstreamTask | WorkstreamTask>;
+  unreadable: UnreadableWorkstreamTask[];
+  total: number;
+  counts: { active: number; done: number; canceled: number };
+  hasMore: boolean;
+  nextCursor: string | null;
+  foldedClosedCount: number;
+  note?: string;
+}
+
+/** Compact notes preview capped at `maxChars` Unicode code points (§5.2.2). */
+export function summarizeTaskNotes(notes: string, maxChars = TASK_NOTES_PREVIEW_CHARS): { notesPreview: string; notesTruncated: boolean } {
+  const trimmed = notes.trim();
+  const chars = [...trimmed];
+  if (chars.length <= maxChars) return { notesPreview: trimmed, notesTruncated: false };
+  return {
+    notesPreview: `${chars.slice(0, Math.max(1, maxChars - 1)).join('').trimEnd()}…`,
+    notesTruncated: true,
+  };
+}
+
+function parseListTasksCursor(cursor: string | null | undefined): number {
+  if (cursor === undefined || cursor === null || cursor === '') return 0;
+  const match = /^(?:offset:)?(\d+)$/.exec(String(cursor).trim());
+  if (!match) throw new WorkstreamError('invalid_argument', `无效的 ListTasks cursor：${String(cursor)}`);
+  const offset = Number(match[1]);
+  if (!Number.isSafeInteger(offset) || offset < 0) {
+    throw new WorkstreamError('invalid_argument', `无效的 ListTasks cursor：${String(cursor)}`);
+  }
+  return offset;
 }
 
 /**
@@ -474,6 +526,78 @@ export class WorkstreamTaskStore {
       .filter((t) => !filter.fields || Object.entries(filter.fields).every(([k, v]) => (t.fields ?? {})[k] === v))
       .sort((a, b) => taskNumber(a.id) - taskNumber(b.id))
       .map(clone);
+  }
+
+  /**
+   * Context-budgeted task listing for MCP callers (§5.2.2): paginates with `limit` (default 50) +
+   * `cursor`, returns ≤ 240-char `notesPreview` unless `includeNotes: true`, and folds excess
+   * `done`/`canceled` tasks on page 1 when `statuses` is not explicitly specified.
+   */
+  listTasksPage(workstreamId: string, opts: ListTasksPageOptions = {}): ListTasksPageResult {
+    const rawLimit = opts.limit === undefined ? DEFAULT_LIST_TASKS_LIMIT : Number(opts.limit);
+    if (!Number.isFinite(rawLimit) || !Number.isInteger(rawLimit) || rawLimit < 1) {
+      throw new WorkstreamError('invalid_argument', `ListTasks limit 必须是正整数（收到 ${String(opts.limit)}）。`);
+    }
+    const limit = Math.min(rawLimit, MAX_LIST_TASKS_LIMIT);
+    const offset = parseListTasksCursor(opts.cursor);
+    const includeNotes = opts.includeNotes === true;
+    const closedFoldLimit = Math.max(0, opts.closedFoldLimit ?? DEFAULT_CLOSED_TASKS_LIMIT);
+
+    const matched = this.listTasks(workstreamId, opts);
+    const active = matched.filter((t) => !TERMINAL_STATUSES.has(t.status));
+    const closed = matched.filter((t) => TERMINAL_STATUSES.has(t.status));
+    const counts = {
+      active: active.length,
+      done: closed.filter((t) => t.status === 'done').length,
+      canceled: closed.filter((t) => t.status === 'canceled').length,
+    };
+
+    const explicitStatuses = Boolean(opts.statuses && opts.statuses.length > 0);
+    // Without explicit statuses, show active tasks first and fold excess closed tasks on page 1.
+    const ordered = explicitStatuses ? matched : [...active, ...closed];
+    let pageEnd = Math.min(ordered.length, offset + limit);
+    let foldedClosedCount = 0;
+    if (!explicitStatuses && offset === 0 && closed.length > closedFoldLimit) {
+      const cappedEnd = Math.min(pageEnd, active.length + closedFoldLimit);
+      // Only report folding when closedFoldLimit actually truncated the page earlier than `limit` allowed.
+      if (cappedEnd < pageEnd) {
+        const includedClosed = Math.max(0, cappedEnd - active.length);
+        pageEnd = cappedEnd;
+        foldedClosedCount = closed.length - includedClosed;
+      }
+    }
+
+    const slice = ordered.slice(offset, pageEnd);
+    const hasMore = pageEnd < ordered.length;
+    const nextCursor = hasMore ? `offset:${pageEnd}` : null;
+    const tasks: Array<CompactWorkstreamTask | WorkstreamTask> = includeNotes
+      ? slice
+      : slice.map((task) => {
+        const { notes, ...rest } = task;
+        const { notesPreview, notesTruncated } = summarizeTaskNotes(notes);
+        return { ...rest, notesPreview, notesTruncated, notesLength: notes.length };
+      });
+
+    const notes: string[] = [];
+    if (foldedClosedCount > 0) {
+      notes.push(`已默认折叠其余 ${foldedClosedCount} 条已完成/已取消任务（共 done=${counts.done}、canceled=${counts.canceled}）；传 cursor="${nextCursor}" 或显式指定 statuses=["done","canceled"] 查看全部。`);
+    } else if (hasMore) {
+      notes.push(`共 ${ordered.length} 条任务，当前返回 ${tasks.length} 条；传 cursor="${nextCursor}" 查看下一页。`);
+    }
+    if (!includeNotes && tasks.some((t) => 'notesTruncated' in t && t.notesTruncated)) {
+      notes.push('默认仅返回 ≤240 字 notesPreview；查看完整正文请调用 ReadTask(taskId) 或传 includeNotes=true。');
+    }
+
+    return {
+      tasks,
+      unreadable: this.listUnreadable(workstreamId),
+      total: ordered.length,
+      counts,
+      hasMore,
+      nextCursor,
+      foldedClosedCount,
+      ...(notes.length ? { note: notes.join(' ') } : {}),
+    };
   }
 
   /** Soft delete by default; `purge` removes `tasks/TASK-N/` (Shared File Space attachments stay). */

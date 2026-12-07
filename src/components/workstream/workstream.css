@@ -92,3 +92,6 @@
 /* Read-only peek drawer (task / doc / agent) until the W2b tabs. */
 .ws-peek { position: fixed; z-index: 40; right: 16px; bottom: 16px; width: min(420px, calc(100vw - 32px)); max-height: 60vh; overflow: auto; padding: 12px 14px; border: 1px solid var(--ws-line-strong); border-radius: 12px; background: var(--ws-raised); box-shadow: var(--aha-shadow-card, 0 12px 32px rgba(0, 0, 0, 0.16)); font-size: 13px; }
 .ws-peek-close { position: absolute; top: 6px; right: 6px; }
+.ws-legacy-retry { margin: 0 0 8px; padding: 7px 9px; border: 1px solid color-mix(in srgb, var(--aha-attend, #d97706) 40%, var(--ws-line)); border-radius: var(--ws-r); background: var(--aha-attend-soft, rgba(217, 119, 6, 0.1)); color: var(--ws-ink); font-size: 11.5px; display: flex; flex-direction: column; gap: 6px; }
+.ws-legacy-retry > span { overflow: hidden; text-overflow: ellipsis; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; line-height: 1.45; }
+.ws-legacy-retry-actions { display: flex; gap: 6px; }

@@ -70,7 +70,7 @@ import { AgentStatusBadge, useAgentStatuses } from './AgentStatusBadge';
 import { AgentSessionView } from './AgentSessionView';
 import type { WorktreeHostActions } from './GitWorktreesPanel';
 import type { AgentPromptTarget } from './PanelPreview';
-import { clampRightPanelWidth, WorkspaceRightPanel, type RightPanelTab } from './WorkspaceRightPanel';
+import { clampRightPanelWidth, WorkspaceRightPanel, type RightPanelTab, type WorkstreamRightNavRequest } from './WorkspaceRightPanel';
 import { OPEN_SWARM_EVENT } from '../lib/swarm-client';
 import {
   OPEN_WORKSTREAM_AGENT_EVENT,
@@ -85,10 +85,10 @@ import {
   legacyImportBatches,
   planLegacyImport,
   readLegacyDirectories,
+  shouldAutoAttemptLegacyImport,
   workstreamFolders,
 } from '../lib/workstream-ui-model';
 import { WorkstreamSidebarSwitcher } from './workstream/WorkstreamSidebarSwitcher';
-import { WorkstreamPeekDrawer, type WorkstreamPeekRequest } from './workstream/WorkstreamPeekDrawer';
 import './local-terminal-workspace.css';
 
 function readDirectories(): string[] {
@@ -159,7 +159,7 @@ export function LocalTerminalWorkspace({
   const [toast, setToast] = useState<string | null>(null);
   const [pendingClosePane, setPendingClosePane] = useState<{ windowId: string; leafId: string } | null>(null);
   const [rightPanel, setRightPanel] = useState(() => localStorage.getItem('aha.rightPanel.open') === '1');
-  const [peek, setPeek] = useState<WorkstreamPeekRequest | null>(null);
+  const [workstreamNavRequest, setWorkstreamNavRequest] = useState<WorkstreamRightNavRequest | null>(null);
   const [swarmRequest, setSwarmRequest] = useState<{ swarmId?: string; memberId?: string; nonce: number }>();
   const [rightTab, setRightTab] = useState<RightPanelTab>(readRightPanelTab);
   const [rightWidth, setRightWidth] = useState(() =>
@@ -196,6 +196,7 @@ export function LocalTerminalWorkspace({
   const folderLineage = filterLineageForFolder(windowLineage, selectedCwd);
   const folderWindows = folderLineage.map((item) => item.win);
   const lastActiveByFolder = useRef(new Map<string, string>());
+  const navNonceRef = useRef(0);
   const rememberedId = selectedCwd ? lastActiveByFolder.current.get(selectedCwd.toLowerCase()) : undefined;
   const active =
     folderWindows.find((win) => win.id === stage.activeWindowId) ??
@@ -647,17 +648,28 @@ export function LocalTerminalWorkspace({
     };
     const onOpenSwarm = (event: Event) => {
       const detail = (event as CustomEvent<{ swarmId?: string; memberId?: string }>).detail ?? {};
-      setSwarmRequest({ ...detail, nonce: Date.now() });
+      navNonceRef.current += 1;
+      setSwarmRequest({ ...detail, nonce: navNonceRef.current });
       changeRightTab('swarm');
       toggleRightPanel(true);
     };
-    // Task / document / agent chips: open the right panel (its Workstream tabs arrive in W2b).
+    // Task / document / agent chips and tool cards route directly to the right-panel Workstream tabs.
     const onOpenWorkstream = (event: Event) => {
       const detail = (event as CustomEvent<{ taskId?: string; path?: string; heading?: string | null; agentId?: string; workstreamId?: string | null }>).detail ?? {};
       const workstreamId = detail.workstreamId ?? null;
-      if (detail.taskId) setPeek({ kind: 'task', workstreamId, taskId: detail.taskId });
-      else if (detail.path) setPeek({ kind: 'doc', workstreamId, path: detail.path, heading: detail.heading ?? null });
-      else if (detail.agentId) setPeek({ kind: 'agent', workstreamId, agentId: detail.agentId });
+      navNonceRef.current += 1;
+      const nonce = navNonceRef.current;
+      if (detail.taskId) {
+        setWorkstreamNavRequest({ kind: 'task', workstreamId, taskId: detail.taskId, nonce });
+      } else if (detail.path) {
+        setWorkstreamNavRequest({ kind: 'doc', workstreamId, path: detail.path, heading: detail.heading ?? null, nonce });
+      } else if (detail.agentId) {
+        setWorkstreamNavRequest({ kind: 'agent', workstreamId, agentId: detail.agentId, nonce });
+      } else {
+        return;
+      }
+      changeRightTab('swarm');
+      toggleRightPanel(true);
     };
     window.addEventListener(OPEN_ORCHESTRATION_BOARD_EVENT, onOpenBoard);
     window.addEventListener(OPEN_SWARM_EVENT, onOpenSwarm);
@@ -770,28 +782,63 @@ export function LocalTerminalWorkspace({
   };
 
   // One-time, read-only import of the legacy sidebar folders into the built-in 「未分类 Workstream」
-  // (D1 / I10): the stored list is never rewritten; a marker keeps it from running again.
+  // (D1 / I10): automatic import tries at most once per launch to avoid high-frequency IPC retry loops;
+  // on failure a manual retry entry is shown in the sidebar.
   const defaultWorkstream = workstreamSnapshot?.workstreams.find((ws) => ws.id === workstreamSnapshot.defaultWorkstreamId) ?? null;
   const legacyImporting = useRef(false);
-  useEffect(() => {
-    if (!defaultWorkstream || workstreamSnapshot?.readOnly || legacyImporting.current || localStorage.getItem(LEGACY_IMPORT_MARKER_KEY)) return;
-    const pending = planLegacyImport(readLegacyDirectories(localStorage.getItem(LEGACY_DIRECTORIES_KEY)), defaultWorkstream);
+  const legacyImportAttempted = useRef(false);
+  const [legacyImportError, setLegacyImportError] = useState<string | null>(null);
+  const [legacyImportBusy, setLegacyImportBusy] = useState(false);
+
+  const runLegacyImport = useCallback(async (target: NonNullable<typeof defaultWorkstream>) => {
+    if (legacyImporting.current || workstreamSnapshot?.readOnly) return;
+    const pending = planLegacyImport(readLegacyDirectories(localStorage.getItem(LEGACY_DIRECTORIES_KEY)), target);
     if (!pending.length) {
       localStorage.setItem(LEGACY_IMPORT_MARKER_KEY, new Date().toISOString());
+      setLegacyImportError(null);
       return;
     }
     legacyImporting.current = true;
-    void (async () => {
-      let allOk = true;
+    setLegacyImportBusy(true);
+    setLegacyImportError(null);
+    let anySucceeded = false;
+    let firstError: string | null = null;
+    try {
       for (const batch of legacyImportBatches(pending)) {
         const res = await getWorkstreamTransport().importLegacy({ directories: batch });
-        if (!res.ok) allOk = false;
+        if (res.ok) {
+          anySucceeded = true;
+        } else {
+          firstError = res.error || '导入旧项目目录失败';
+          break;
+        }
       }
-      // Marked done only once every batch was accepted; a failed batch is retried next start.
-      if (allOk) localStorage.setItem(LEGACY_IMPORT_MARKER_KEY, new Date().toISOString());
-      void workstreamClient.refresh();
-    })().finally(() => { legacyImporting.current = false; });
-  }, [defaultWorkstream, workstreamSnapshot?.readOnly]);
+      if (!firstError) {
+        localStorage.setItem(LEGACY_IMPORT_MARKER_KEY, new Date().toISOString());
+        setLegacyImportError(null);
+      } else {
+        setLegacyImportError(firstError);
+      }
+      if (anySucceeded) void workstreamClient.refresh();
+    } catch (error) {
+      setLegacyImportError(error instanceof Error ? error.message : String(error));
+    } finally {
+      legacyImporting.current = false;
+      setLegacyImportBusy(false);
+    }
+  }, [workstreamSnapshot?.readOnly]);
+
+  useEffect(() => {
+    if (!shouldAutoAttemptLegacyImport({
+      hasDefaultWorkstream: Boolean(defaultWorkstream),
+      readOnly: Boolean(workstreamSnapshot?.readOnly),
+      inFlight: legacyImporting.current,
+      attemptedThisLaunch: legacyImportAttempted.current,
+      markerPresent: Boolean(localStorage.getItem(LEGACY_IMPORT_MARKER_KEY)),
+    })) return;
+    legacyImportAttempted.current = true;
+    void runLegacyImport(defaultWorkstream!);
+  }, [defaultWorkstream, workstreamSnapshot?.readOnly, runLegacyImport]);
 
   const openOrchestratorSession = (sessionId: string, orchestratorCwd: string) => {
     const existing = windows.find((win) => win.type === 'agent-session' && win.workerId === sessionId);
@@ -1009,6 +1056,17 @@ export function LocalTerminalWorkspace({
             onOpenOrchestrator={openOrchestratorSession}
             onNotify={handleNotify}
           />
+          {legacyImportError && defaultWorkstream && !workstreamSnapshot?.readOnly && (
+            <div className="ws-ui ws-legacy-retry" role="status">
+              <span title={legacyImportError}>旧目录导入失败：{legacyImportError}</span>
+              <div className="ws-legacy-retry-actions">
+                <button type="button" className="ws-btn" disabled={legacyImportBusy} onClick={() => void runLegacyImport(defaultWorkstream)}>
+                  {legacyImportBusy ? '重试中…' : '重试导入'}
+                </button>
+                <button type="button" className="ws-btn is-ghost" aria-label="忽略提示" onClick={() => setLegacyImportError(null)}>忽略</button>
+              </div>
+            </div>
+          )}
           <label className="terminal-directory-search">
             <Search size={15} />
             <input
@@ -1262,6 +1320,9 @@ export function LocalTerminalWorkspace({
       {rightPanel && (
         <WorkspaceRightPanel
           swarmRequest={swarmRequest}
+          onConsumeSwarmRequest={(nonce) => setSwarmRequest((curr) => (curr?.nonce === nonce ? undefined : curr))}
+          workstreamNavRequest={workstreamNavRequest}
+          onConsumeWorkstreamNavRequest={(nonce) => setWorkstreamNavRequest((curr) => (curr?.nonce === nonce ? null : curr))}
           activeSessionId={activeIsSession ? active?.workerId : undefined}
           cwd={panelCwd}
           tab={rightTab}
@@ -1350,7 +1411,6 @@ export function LocalTerminalWorkspace({
             </div>
           </div>
         )}
-        {peek && <WorkstreamPeekDrawer request={peek} onClose={() => setPeek(null)} />}
         {toast && (
           <div className="terminal-workspace-toast" role="status">
             {toast}

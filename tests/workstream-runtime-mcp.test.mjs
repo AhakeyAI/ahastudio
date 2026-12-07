@@ -6,10 +6,18 @@ import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, utimesSync, w
 import { join } from 'node:path';
 import test from 'node:test';
 
-import { canServeAsOrchestrator, buildWorkstreamOrchestratorInstructions } from '../dist-electron/workstream/workstream-agent-runner.js';
+import { canServeAsOrchestrator, buildTaskAgentPreamble, buildWorkstreamOrchestratorInstructions } from '../dist-electron/workstream/workstream-agent-runner.js';
 import { WORKSTREAM_TOOL_NAMES, workstreamToolsForRole } from '../dist-electron/workstream/workstream-permissions.js';
 import { WorkstreamStore } from '../dist-electron/workstream/workstream-store.js';
-import { MAX_WAKE_BATCH, WORKSTREAM_WAKE_WINDOW_MS, WorkstreamWakeQueue } from '../dist-electron/workstream/workstream-wake-queue.js';
+import {
+  DEFAULT_WAKE_BATCH_MAX_BYTES,
+  formatWorkstreamWake,
+  MAX_WAKE_BATCH,
+  WORKSTREAM_WAKE_WINDOW_MS,
+  WorkstreamWakeQueue,
+} from '../dist-electron/workstream/workstream-wake-queue.js';
+import { DEFAULT_ORCHESTRATOR_MESSAGE_MAX_BYTES } from '../dist-electron/workstream/workstream-service.js';
+import { DEFAULT_SPACE_DOC_READ_MAX_BYTES } from '../dist-electron/workstream/local-shared-space.js';
 import { prepareWorkerWorktreePlacement } from '../dist-electron/orchestration/worker-worktree-placement.js';
 import {
   delay, FakeTaskDriver, git, makeRepo, makeRuntime, McpToolError, rawCall, startMcp, tmpDir, waitFor,
@@ -38,7 +46,7 @@ async function rejects(promise, code) {
 // ---------------------------------------------------------------------------------------------
 
 test('capabilities, tool catalog and Orchestrator prompt follow D6 and §5.3.1', (t) => {
-  assert.equal(WORKSTREAM_TOOL_NAMES.length, 22);
+  assert.equal(WORKSTREAM_TOOL_NAMES.length, 20);
   assert.equal(canServeAsOrchestrator('codex'), true);
   assert.equal(canServeAsOrchestrator('claude'), true);
   for (const cli of ['opencode', 'pi', 'gemini', '', null]) assert.equal(canServeAsOrchestrator(cli), false, String(cli));
@@ -185,9 +193,9 @@ test('the six roles see only their tools, and every out-of-role call is refused 
   const expected = {
     orchestrator: [...WORKSTREAM_TOOL_NAMES],
     user: WORKSTREAM_TOOL_NAMES.filter((n) => n !== 'AskUser'),
-    'task-agent': ['ListTasks', 'ReadTask', 'UpdateTask', 'SendMessage', 'SpaceDoc', 'verify'],
+    'task-agent': ['ListTasks', 'ReadTask', 'UpdateTask', 'SendMessage', 'SpaceDoc'],
     listener: ['CreateTask', 'ListTasks', 'ReadTask', 'UpdateTask', 'ListAgents', 'SendMessage', 'SpaceDoc', 'Automation'],
-    'swarm-member': ['SpaceDoc', 'swarm', 'post_message', 'read_board', 'board_wait', 'verify'],
+    'swarm-member': ['SpaceDoc', 'swarm', 'post_message', 'read_board', 'board_wait'],
     'blind-reviewer': ['post_message', 'read_board'],
   };
   for (const [role, names] of Object.entries(expected)) {
@@ -205,16 +213,16 @@ test('the six roles see only their tools, and every out-of-role call is refused 
     if (status === 403) assert.equal(res.body.code, 'permission_denied');
     return res.body;
   };
-  // task-agent: own task only, never done, messages only to the Orchestrator, verify itself only.
+  // task-agent: own task only, never done, messages only to the Orchestrator.
   await expectStatus('task-agent', 'UpdateTask', { taskId: 'TASK-1', status: 'done' }, 403);
   await expectStatus('task-agent', 'UpdateTask', { taskId: 'TASK-2', notes: 'x' }, 403);
   await expectStatus('task-agent', 'UpdateTask', { taskId: 'TASK-1', assigneeAgentId: null }, 403);
   await expectStatus('task-agent', 'SendMessage', { sessionId: 'watcher', message: 'hi' }, 403);
-  for (const tool of ['SpawnAgent', 'ArchiveAgent', 'InspectAgentOutcome', 'AskUser', 'StartTaskSwarm', 'Automation', 'publish_to_main', 'CreateTask']) {
+  for (const tool of ['SpawnAgent', 'ArchiveAgent', 'InspectAgentOutcome', 'AskUser', 'StartTaskSwarm', 'Automation', 'CreateTask']) {
     await expectStatus('task-agent', tool, {}, 403);
   }
-  await expectStatus('task-agent', 'verify', { scope: 'integration' }, 403);
-  await expectStatus('task-agent', 'verify', { scope: 'member', name: 'someone-else' }, 403);
+  // D7: the host no longer offers verify / publish_to_main at all.
+  for (const tool of ['verify', 'publish_to_main']) await expectStatus('task-agent', tool, {}, 404);
   assert.equal((await expectStatus('task-agent', 'UpdateTask', { taskId: 'TASK-1', status: 'in_review' }, 200)).result.task.status, 'in_review');
   // listener: proposals and appends only, read-only space, its own automation cursor only.
   await expectStatus('listener', 'SpaceDoc', { action: 'write', path: 'a.md', content: 'x' }, 403);
@@ -333,6 +341,18 @@ test('a writable task-agent is confined by swarm-autonomy.ts: hard boundaries ar
     assert.equal(v.kind, 'decline', JSON.stringify(facts));
     assert.equal(v.hard, true);
   }
+  // D7 wording: a refused Git step points at the person's review, never at a host that syncs or lands.
+  for (const command of ['git commit -am wip', 'git merge main', 'git push']) {
+    const refusal = verdict({ toolName: 'bash', command, cwd: agent.cwd });
+    assert.match(refusal.reason, /^"git (commit|merge|push)" is not available to task agents/);
+    assert.match(refusal.reason, /the person reviews and commits them/);
+    assert.doesNotMatch(refusal.reason, /syncs and lands|done by the host/);
+  }
+  const preamble = buildTaskAgentPreamble(ws, agent, null, 'full-auto');
+  assert.match(preamble, /leave the changes uncommitted/);
+  assert.match(preamble, /Never run git commit, reset, rebase, checkout, merge, push or stash/);
+  assert.match(preamble, /the person reviews your diff in the right panel's Changes \/ Worktrees tabs and commits or merges it themselves/);
+  assert.doesNotMatch(preamble, /host owns|host-owned|syncs and lands/i);
   assert.equal(verdict({ toolName: 'edit', paths: [join(agent.cwd, 'a.txt')], cwd: agent.cwd }).kind, 'accept');
   assert.equal(verdict({ toolName: 'bash', command: 'npm test', cwd: agent.cwd }).kind, 'hold');
   // Under a full-auto ceiling worktree commands run unasked, the network stays off unless granted.
@@ -1179,36 +1199,6 @@ test('W2a: a person taking over a sub-agent (message or stop) sends the Orchestr
   await waitFor(() => wakes.some((w) => /人手动中断了 @dev/.test(w)), { timeoutMs: 10_000, label: 'interrupt sync' });
 });
 
-test('W2a: a standalone task-agent verify runs the app-configured checks on its own worktree snapshot and reports back', async (t) => {
-  const files = { 'calc.js': 'exports.add = (a, b) => a - b;\n', 'check.js': "if (require('./calc').add(2, 3) !== 5) process.exit(1);\nconsole.log('ok');\n" };
-  const results = [];
-  const rt = await makePausable(t, {
-    files,
-    behaviors: {
-      fixer: async ({ call, cwd, prompt }) => {
-        if (prompt.includes('[verify]')) {
-          results.push(prompt);
-          return 'noted';
-        }
-        writeFileSync(join(cwd, 'calc.js'), 'exports.add = (a, b) => a + b;\n');
-        const queued = await call('verify', { scope: 'member' });
-        assert.ok(queued.verificationId);
-        return 'queued a check';
-      },
-    },
-    extra: {
-      getVerificationConfig: () => ({ policy: 'required', commands: [{ name: 'check', command: `"${process.execPath}" check.js`, timeoutMs: 30_000, required: true }], copyIgnored: [] }),
-    },
-  });
-  const { service, store, ws, repo, user } = rt;
-  await service.spawnAgent(user, { handle: 'fixer', cli: 'codex', brief: 'fix calc' });
-  await waitFor(() => results.length === 1, { timeoutMs: 30_000, label: 'verification result message' });
-  assert.match(results[0], /宿主验证通过/);
-  assert.ok(store.listBoardEvents(ws.id).some((e) => e.kind === 'verification' && /@fixer 的宿主验证通过/.test(e.summary)));
-  assert.match(readFileSync(join(repo, 'calc.js'), 'utf8'), /a - b/, 'the main checkout was never touched');
-  await waitFor(() => !git(repo, 'worktree', 'list', '--porcelain').includes('_verify-'), { timeoutMs: 15_000, label: 'verification worktree cleaned up' });
-});
-
 test('W2a I10: a newer-version Workstream refuses every write at the HTTP entry but keeps reads', async (t) => {
   const root = tmpDir(t);
   const repo = makeRepo(root);
@@ -1229,7 +1219,7 @@ test('W2a I10: a newer-version Workstream refuses every write at the HTTP entry 
     [orch, 'CreateTask', { title: 'x' }], [orch, 'DeleteTask', { taskId: 'TASK-1' }], [orch, 'RenameAgent', { sessionId: 'dev', title: 'y' }],
     [orch, 'InterruptAgent', { sessionId: 'dev' }], [orch, 'AskUser', { questions: [question()] }], [orch, 'InspectAgentOutcome', { sessionId: 'dev' }],
     [orch, 'StartTaskSwarm', { objective: 'x' }], [orch, 'swarm', { action: 'add', name: 'a' }], [orch, 'post_message', { text: 'x' }],
-    [orch, 'SpaceDoc', { action: 'write', path: 'a.md', content: 'x' }], [devCreds, 'verify', { scope: 'member' }],
+    [orch, 'SpaceDoc', { action: 'write', path: 'a.md', content: 'x' }], [devCreds, 'UpdateTask', { taskId: 'TASK-1', notes: 'x' }],
   ]) {
     const res = await rawCall(creds, tool, args);
     assert.equal(res.body.code, 'state_read_only', `${tool}: ${JSON.stringify(res.body)}`);
@@ -1277,4 +1267,467 @@ test('W2a.1 P1-4: the snapshot never follows symlinks, a vanishing path is unmea
   rmSync(join(repo, 'link'));
   symlinkSync(join(outside, 'missing.txt'), join(repo, 'link'), 'file');
   assert.ok((await service.runner.measureOutcome(probe)).snapshot.dirtyHash, 'a dangling link is hashed by its text, not reported missing');
+});
+
+test('W2b §5.2.2: SendMessage > 4 KiB and wake batch > 16 KiB auto-overflow to system/overflow/ with bounded summaries', async (t) => {
+  const root = tmpDir(t);
+  const repo = makeRepo(root);
+  const bigReport = `HEAD_MARKER_BEGIN\n${'A'.repeat(2_600)}\nMIDDLE_SECRET_CHUNK\n${'中'.repeat(1_000)}\nTAIL_MARKER_END`;
+  assert.ok(Buffer.byteLength(bigReport, 'utf8') > DEFAULT_ORCHESTRATOR_MESSAGE_MAX_BYTES);
+
+  const rt = await makeRuntime(t, {
+    root, repo,
+    behaviors: {
+      reporter: async ({ call }) => {
+        const res = await call('SendMessage', { sessionId: 'orchestrator', message: bigReport });
+        assert.equal(res.truncated, true);
+        assert.match(res.overflowPath, /^system\/overflow\/.+\.md$/);
+        return 'reported';
+      },
+    },
+  });
+  const { service, store, ws, wakes } = rt;
+  const orch = startMcp(service.orchestratorCredentials(ws.id));
+  t.after(() => orch.close());
+  await orch.call('CreateTask', { title: 'Long report task' });
+  await orch.call('SpawnAgent', { handle: 'reporter', cli: 'codex', readOnly: true, taskId: 'TASK-1', brief: 'send big report' });
+  await waitFor(() => wakes.length >= 1, { label: 'overflow wake received' });
+
+  const wakeText = wakes[0];
+  assert.ok(Buffer.byteLength(wakeText, 'utf8') <= DEFAULT_WAKE_BATCH_MAX_BYTES);
+  assert.match(wakeText, /HEAD_MARKER_BEGIN/);
+  assert.match(wakeText, /TAIL_MARKER_END/);
+  assert.doesNotMatch(wakeText, /MIDDLE_SECRET_CHUNK/, 'full middle payload was offloaded instead of flooding Orchestrator');
+  const linkMatch = /\[查看完整内容\]\(document:\/\/(system\/overflow\/[^)]+\.md)\)/.exec(wakeText);
+  assert.ok(linkMatch, `expected document:// overflow link in wake: ${wakeText}`);
+  const overflowPath = linkMatch[1];
+
+  // Orchestrator can read the overflow file back via SpaceDoc(read), but direct writes into system/overflow/ are refused.
+  const fullDoc = await orch.call('SpaceDoc', { action: 'read', path: overflowPath });
+  assert.match(fullDoc.content, /MIDDLE_SECRET_CHUNK/);
+  assert.match(fullDoc.content, /TAIL_MARKER_END/);
+  await rejects(orch.call('SpaceDoc', { action: 'write', path: overflowPath, content: 'overwrite', expectedVersion: 1 }), 'operation_rejected');
+  await rejects(orch.call('SpaceDoc', { action: 'edit', path: overflowPath, oldText: 'HEAD', newText: 'X' }), 'operation_rejected');
+
+  // Batch overflow > 16 KiB across many events in one wake window.
+  const wakesBefore = wakes.length;
+  for (let i = 0; i < 8; i += 1) {
+    service.wakeQueue.enqueue(ws.id, {
+      priority: 'P1',
+      kind: 'notice',
+      text: `BATCH_ITEM_${i}_START ${'B'.repeat(2_600)} BATCH_ITEM_${i}_END`,
+    });
+  }
+  await waitFor(() => wakes.length > wakesBefore, { label: 'batch overflow wake delivered' });
+  const batchWake = wakes.at(-1);
+  assert.ok(Buffer.byteLength(batchWake, 'utf8') <= DEFAULT_WAKE_BATCH_MAX_BYTES, 'wake batch stays within 16 KiB hard budget');
+  assert.match(batchWake, /BATCH_ITEM_0_START/);
+  assert.match(batchWake, /BATCH_ITEM_7_END/);
+  const batchLink = /\[查看完整内容\]\(document:\/\/(system\/overflow\/[^)]+\.md)\)/.exec(batchWake);
+  assert.ok(batchLink, 'over-budget wake batch writes full content to system/overflow/ and links it');
+  const batchDoc = await service.space.getDoc(ws.id, batchLink[1]);
+  assert.ok(batchDoc);
+  const batchFullText = batchDoc.content.toString('utf8');
+  assert.match(batchFullText, /BATCH_ITEM_3_START/);
+  assert.match(batchFullText, /BATCH_ITEM_7_END/);
+
+  // Standalone formatWorkstreamWake also enforces the 16 KiB hard cap without an overflow writer.
+  const giantEvents = Array.from({ length: 10 }, (_, i) => ({ priority: 'P1', kind: 'notice', text: `E${i}:${'Z'.repeat(3_500)}` }));
+  const standalone = formatWorkstreamWake('BigWS', giantEvents);
+  assert.ok(Buffer.byteLength(standalone, 'utf8') <= DEFAULT_WAKE_BATCH_MAX_BYTES);
+  assert.ok(store.listBoardEvents(ws.id).some((e) => e.refs.some((r) => r.type === 'doc' && r.value === overflowPath)));
+});
+
+test('W2b §5.2.2: ListTasks compacts notesPreview, folds excess done/canceled, paginates with cursor; SpaceDoc(read) caps at 24 KiB and supports line ranges', async (t) => {
+  const root = tmpDir(t);
+  const repo = makeRepo(root);
+  const rt = await makeRuntime(t, { root, repo });
+  const { service, ws } = rt;
+  const orch = startMcp(service.orchestratorCredentials(ws.id));
+  t.after(() => orch.close());
+
+  const longNotes = '说明段落 '.repeat(120);
+  await orch.call('CreateTask', { title: 'Active task 1', notes: longNotes, status: 'in_progress' });
+  await orch.call('CreateTask', { title: 'Active task 2', notes: 'short note', status: 'todo' });
+  for (let i = 0; i < 15; i += 1) {
+    await orch.call('CreateTask', { title: `Closed task ${i + 1}`, status: i % 2 === 0 ? 'done' : 'canceled', notes: `done notes ${i}` });
+  }
+
+  // Default ListTasks: compact notesPreview (<= 240 chars, no full `notes`), active first, excess closed folded.
+  const page1 = await orch.call('ListTasks', {});
+  assert.equal(page1.total, 17);
+  assert.deepEqual(page1.counts, { active: 2, done: 8, canceled: 7 });
+  assert.equal(page1.foldedClosedCount, 5, '15 closed tasks fold down to 10 on page 1 when statuses is omitted');
+  assert.equal(page1.tasks.length, 12);
+  assert.equal(page1.hasMore, true);
+  assert.ok(page1.nextCursor);
+  assert.equal(page1.tasks[0].id, 'TASK-1');
+  assert.equal('notes' in page1.tasks[0], false, 'full notes omitted by default');
+  assert.equal(page1.tasks[0].notesTruncated, true);
+  assert.ok([...page1.tasks[0].notesPreview].length <= 240);
+
+  // Follow cursor to fetch the remaining 5 folded closed tasks.
+  const page2 = await orch.call('ListTasks', { cursor: page1.nextCursor });
+  assert.equal(page2.tasks.length, 5);
+  assert.equal(page2.hasMore, false);
+  assert.equal(page2.nextCursor, null);
+
+  // Explicit statuses + limit + includeNotes=true returns full notes without folding.
+  const explicitDone = await orch.call('ListTasks', { statuses: ['done'], limit: 4, includeNotes: true });
+  assert.equal(explicitDone.foldedClosedCount, 0);
+  assert.equal(explicitDone.tasks.length, 4);
+  assert.equal(explicitDone.hasMore, true);
+  assert.equal(typeof explicitDone.tasks[0].notes, 'string');
+
+  // SpaceDoc(read): > 24 KiB returns head/tail preview + totalLines + guidance; offsetLine/limitLines reads exact lines.
+  const lines = Array.from({ length: 400 }, (_, i) => `LINE-${String(i + 1).padStart(3, '0')}: ${'x'.repeat(80)}`);
+  const bigDocText = lines.join('\n');
+  assert.ok(Buffer.byteLength(bigDocText, 'utf8') > DEFAULT_SPACE_DOC_READ_MAX_BYTES);
+  await orch.call('SpaceDoc', { action: 'write', path: 'big-spec.md', content: bigDocText });
+
+  const preview = await orch.call('SpaceDoc', { action: 'read', path: 'big-spec.md' });
+  assert.equal(preview.truncated, true);
+  assert.equal(preview.totalLines, 400);
+  assert.ok(Buffer.byteLength(preview.content, 'utf8') <= DEFAULT_SPACE_DOC_READ_MAX_BYTES);
+  assert.equal('headPreview' in preview, false, 'do not duplicate headPreview and double the 24 KiB MCP payload');
+  assert.equal('tailPreview' in preview, false, 'do not duplicate tailPreview and double the 24 KiB MCP payload');
+  assert.ok(Buffer.byteLength(JSON.stringify(preview), 'utf8') < DEFAULT_SPACE_DOC_READ_MAX_BYTES + 2_048, 'serialized MCP read stays near the 24 KiB budget');
+  assert.match(preview.content, /LINE-001:/);
+  assert.match(preview.content, /LINE-400:/);
+  assert.match(preview.guidance, /offsetLine/);
+
+  const seg = await orch.call('SpaceDoc', { action: 'read', path: 'big-spec.md', offsetLine: 200, limitLines: 5 });
+  assert.equal(seg.truncated, false);
+  assert.equal(seg.startLine, 200);
+  assert.equal(seg.endLine, 204);
+  assert.equal(seg.hasMore, true);
+  assert.equal(seg.nextOffsetLine, 205);
+  assert.deepEqual(seg.content.split('\n'), lines.slice(199, 204));
+});
+
+test('W2b review regressions: prefix-aware 4 KiB SendMessage, single-event >4 KiB wake overflow, close() mid-overflow, and active>limit ListTasks folding', async (t) => {
+  const root = tmpDir(t);
+  const repo = makeRepo(root);
+  const rt = await makeRuntime(t, { root, repo });
+  const { service, store, ws, wakes } = rt;
+  const orch = startMcp(service.orchestratorCredentials(ws.id));
+  t.after(() => orch.close());
+
+  // 1. SendMessage where raw message <= 4 KiB but `senderPrefix + message` > 4 KiB must still overflow instead of being silently clipped!
+  await orch.call('CreateTask', { title: 'Prefix boundary' });
+  const reporter = store.insertAgent(ws.id, {
+    role: 'task-agent', title: 'Prefix Reporter', handle: 'prefixdev', cliId: 'codex',
+    readOnly: true, cwd: repo, workspaceMode: 'none', taskId: 'TASK-1',
+  });
+  const nearCap = `START_BOUNDARY_${'x'.repeat(DEFAULT_ORCHESTRATOR_MESSAGE_MAX_BYTES - 34)}_END_BOUNDARY`;
+  assert.ok(Buffer.byteLength(nearCap, 'utf8') <= DEFAULT_ORCHESTRATOR_MESSAGE_MAX_BYTES);
+  const sent = await service.sendMessage(
+    { workstreamId: ws.id, role: 'task-agent', agentId: reporter.id, handle: reporter.handle, sessionId: null, swarmId: null, taskId: 'TASK-1', orchestratorAgentId: ws.orchestratorAgentId },
+    { sessionId: 'orchestrator', message: nearCap },
+  );
+  assert.equal(sent.truncated, true, 'prefix + body exceeding 4 KiB must trigger overflow persistence');
+  assert.match(sent.overflowPath, /^system\/overflow\/.+\.md$/);
+  await waitFor(() => wakes.length >= 1, { label: 'prefix-boundary wake' });
+  assert.match(wakes.at(-1), new RegExp(sent.overflowPath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+
+  // 2. A single non-SendMessage wake event > 4 KiB (with batch <= 16 KiB) must overflow to system/overflow/ rather than silently losing bytes.
+  const beforeSingle = wakes.length;
+  const bigComment = `COMMENT_HEAD_${'C'.repeat(2_600)}_MIDDLE_UNIQUE_TOKEN_${'D'.repeat(2_600)}_COMMENT_TAIL`;
+  service.wakeQueue.enqueue(ws.id, { priority: 'P0', kind: 'doc-comment', text: bigComment });
+  await waitFor(() => wakes.length > beforeSingle, { label: 'single-event overflow wake' });
+  const singleWake = wakes.at(-1);
+  assert.match(singleWake, /COMMENT_HEAD_/);
+  assert.match(singleWake, /COMMENT_TAIL/);
+  assert.doesNotMatch(singleWake, /MIDDLE_UNIQUE_TOKEN/);
+  const singleLink = /\[查看完整内容\]\(document:\/\/(system\/overflow\/[^)]+\.md)\)/.exec(singleWake);
+  assert.ok(singleLink, `single >4 KiB wake event must link its saved overflow file: ${singleWake}`);
+  const savedSingle = await service.space.getDoc(ws.id, singleLink[1]);
+  assert.ok(savedSingle && savedSingle.content.toString('utf8').includes('MIDDLE_UNIQUE_TOKEN'));
+
+  // 3. formatWorkstreamWake with very long Workstream title preserves the overflow link within maxBytes.
+  const longTitle = '极长工作流名称'.repeat(40);
+  const tight = formatWorkstreamWake(longTitle, [{ priority: 'P1', kind: 'notice', text: 'A'.repeat(2_000) }], 0, {
+    maxBytes: 320,
+    overflowPath: 'system/overflow/test-link.md',
+  });
+  assert.ok(Buffer.byteLength(tight, 'utf8') <= 320);
+  assert.match(tight, /document:\/\/system\/overflow\/test-link\.md/);
+
+  // 4. Closing WakeQueue while persistOverflow is awaiting never calls deliverWake.
+  let releasePersist;
+  let deliveredAfterClose = 0;
+  const q = new WorkstreamWakeQueue({
+    store,
+    isBusy: () => false,
+    persistOverflow: () => new Promise((resolve) => { releasePersist = resolve; }),
+    deliverWake: async () => { deliveredAfterClose += 1; return { status: 'accepted' }; },
+    maxBatchBytes: 300,
+  });
+  q.enqueue(ws.id, { priority: 'P0', kind: 'notice', text: 'X'.repeat(600) });
+  await waitFor(() => typeof releasePersist === 'function', { label: 'persistOverflow entered' });
+  q.close();
+  releasePersist('system/overflow/closed.md');
+  await delay(30);
+  assert.equal(deliveredAfterClose, 0, 'closed queue must abort delivery after persistOverflow resolves');
+
+  // 5. ListTasks: when active tasks fill `limit`, do NOT falsely report closed tasks as folded.
+  for (let i = 0; i < 6; i += 1) await orch.call('CreateTask', { title: `Active ${i}`, status: 'in_progress' });
+  for (let i = 0; i < 12; i += 1) await orch.call('CreateTask', { title: `Done ${i}`, status: 'done' });
+  const limited = await orch.call('ListTasks', { limit: 5 });
+  assert.equal(limited.tasks.length, 5);
+  assert.equal(limited.foldedClosedCount, 0, 'page truncated by limit before reaching closed tasks must not claim closed tasks were folded');
+  assert.equal(limited.hasMore, true);
+  assert.equal(limited.nextCursor, 'offset:5');
+
+  // 6. If Orchestrator becomes busy while persistOverflow is awaiting, WakeQueue re-queues batch instead of colliding.
+  let releaseBusyPersist;
+  let orchBusy = false;
+  let busyDelivered = 0;
+  const qBusy = new WorkstreamWakeQueue({
+    store,
+    isBusy: () => orchBusy,
+    persistOverflow: () => new Promise((resolve) => { releaseBusyPersist = resolve; }),
+    deliverWake: async () => { busyDelivered += 1; return { status: 'accepted' }; },
+    maxBatchBytes: 300,
+  });
+  qBusy.enqueue(ws.id, { priority: 'P0', kind: 'notice', text: 'Y'.repeat(600) });
+  await waitFor(() => typeof releaseBusyPersist === 'function', { label: 'busy persistOverflow entered' });
+  orchBusy = true;
+  releaseBusyPersist('system/overflow/requeued.md');
+  await delay(30);
+  assert.equal(busyDelivered, 0, 'must not call deliverWake when Orchestrator became busy during persistOverflow');
+  assert.equal(qBusy.pending(ws.id).length, 1, 'batch is re-queued for next idle signal');
+  qBusy.close();
+
+  // 7. P1-08: lossless overflow — when persistOverflow fails/returns null, SendMessage rejects AND WakeQueue never consumes or sends truncated text!
+  const originalWriteDoc = service.space.writeDoc.bind(service.space);
+  service.space.writeDoc = async (input) => {
+    if (String(input.path).startsWith('system/overflow/')) {
+      return { ok: false, code: 'io_error', message: 'simulated disk full' };
+    }
+    return originalWriteDoc(input);
+  };
+  const boardBeforeFail = store.listBoardEvents(ws.id, { since: 0, limit: 500 }).length;
+  const wakesBeforeFail = wakes.length;
+  await assert.rejects(
+    () => service.sendMessage(
+      { workstreamId: ws.id, role: 'task-agent', agentId: ws.orchestratorAgentId, handle: 'dev1', sessionId: null, swarmId: null, taskId: null, orchestratorAgentId: ws.orchestratorAgentId },
+      { to: '@orchestrator', message: 'L'.repeat(5_000) },
+    ),
+    (error) => error.data?.reason === 'overflow_persist_failed',
+    'P1-08: SendMessage refuses to truncate & drop payload when overflow doc cannot persist',
+  );
+  assert.equal(store.listBoardEvents(ws.id, { since: 0, limit: 500 }).length, boardBeforeFail, 'no truncated board event appended');
+  assert.equal(wakes.length, wakesBeforeFail, 'no truncated wake enqueued');
+  service.space.writeDoc = originalWriteDoc;
+
+  // WakeQueue batch overflow & single-event overflow failure must preserve events and never invoke consume().
+  let shouldFailPersist = true;
+  let consumedCount = 0;
+  let deliveredCount = 0;
+  const qLossless = new WorkstreamWakeQueue({
+    store,
+    isBusy: () => false,
+    persistOverflow: async () => {
+      if (shouldFailPersist) throw new Error('disk full');
+      return 'system/overflow/recovered.md';
+    },
+    deliverWake: async (_ws, prompt) => {
+      deliveredCount += 1;
+      assert.match(prompt, /document:\/\/system\/overflow\/recovered\.md/);
+      return { status: 'accepted' };
+    },
+    maxBatchBytes: 300,
+    maxEventBytes: 200,
+  });
+  qLossless.enqueue(ws.id, {
+    priority: 'P1',
+    kind: 'notice',
+    text: 'Z'.repeat(600),
+    consume: () => { consumedCount += 1; },
+  });
+  const failedFlush = await qLossless.flush(ws.id);
+  assert.equal(failedFlush.status, 'not_accepted');
+  assert.equal(failedFlush.reason, 'overflow_persist_failed');
+  assert.equal(deliveredCount, 0, 'P1-08: must not deliver truncated wake without persisted overflow link');
+  assert.equal(consumedCount, 0, 'P1-08: must not call consume() when overflow persist failed');
+  assert.equal(qLossless.pending(ws.id).length, 1, 'original event remains queued losslessly');
+
+  // Once persistence recovers, retry delivers with link and consumes cleanly.
+  shouldFailPersist = false;
+  const recoveredFlush = await qLossless.flush(ws.id);
+  assert.equal(recoveredFlush.status, 'accepted');
+  assert.equal(deliveredCount, 1);
+  assert.equal(consumedCount, 1);
+  assert.equal(qLossless.pending(ws.id).length, 0);
+  qLossless.close();
+});
+
+// ---------------------------------------------------------------------------------------------
+// P1-08 / N-02: per-event budget inside a spilled batch, and bounded backoff after overflow persistence fails.
+
+const OVERFLOW_LINK = /\[查看完整内容\]\(document:\/\/(system\/overflow\/[^)]+\.md)\)/;
+
+/** UTF-8 byte length of each event body as it appears inside a wake prompt. */
+function promptEventBodies(prompt) {
+  return prompt
+    .split(/\n- \[P[012]\]\[/)
+    .slice(1)
+    .map((chunk) => chunk.split(/\n\n\[查看完整内容\]|\n\nAct on what|\n- …另有/)[0].replace(/^[\w-]+\] /, ''))
+    .map((body) => Buffer.byteLength(body, 'utf8'));
+}
+
+function stubWakeStore() {
+  return {
+    isWakeSuspended: () => false,
+    markAgentOutcomeUnknown: () => {},
+    getWorkstream: () => ({ title: 'T', orchestratorAgentId: 'orch' }),
+  };
+}
+
+test('P1-08: a batch spill still clips every in-prompt event to 4 KiB and keeps the overflow link', async (t) => {
+  for (const smallEvents of [3, 12]) {
+    const prompts = [];
+    const saved = [];
+    const queue = new WorkstreamWakeQueue({
+      store: stubWakeStore(),
+      isBusy: () => false,
+      persistOverflow: async ({ content }) => {
+        saved.push(content);
+        return `system/overflow/batch-${saved.length}.md`;
+      },
+      deliverWake: async (_ws, prompt) => { prompts.push(prompt); return { status: 'accepted' }; },
+    });
+    t.after(() => queue.close());
+    const big = `BIG_HEAD ${'H'.repeat(9_000)} BIG_MIDDLE_ONLY_IN_OVERFLOW ${'T'.repeat(9_000)} BIG_TAIL`;
+    assert.ok(Buffer.byteLength(big, 'utf8') > 4 * 1024);
+    queue.enqueue('ws', { priority: 'P1', kind: 'notice', text: big });
+    for (let i = 0; i < smallEvents; i += 1) queue.enqueue('ws', { priority: 'P1', kind: 'agent-message', text: `SMALL_${i} ${'s'.repeat(3_000)}` });
+    await queue.flush('ws');
+
+    assert.equal(prompts.length, 1, `${smallEvents} small events`);
+    const prompt = prompts[0];
+    assert.equal(saved.length, 1, 'the whole batch was saved once, not per event');
+    assert.ok(saved[0].includes('BIG_MIDDLE_ONLY_IN_OVERFLOW'), 'the overflow copy keeps the full event');
+    assert.ok(Buffer.byteLength(prompt, 'utf8') <= DEFAULT_WAKE_BATCH_MAX_BYTES, 'batch stays within 16 KiB');
+    assert.match(prompt, OVERFLOW_LINK);
+    assert.doesNotMatch(prompt, /BIG_MIDDLE_ONLY_IN_OVERFLOW/);
+    const bodies = promptEventBodies(prompt);
+    assert.ok(bodies.length >= 1);
+    for (const bytes of bodies) assert.ok(bytes <= 4 * 1024, `an in-prompt event body has ${bytes} bytes`);
+  }
+});
+
+test('N-02: a failed overflow save keeps the batch and cursor, retries on a bounded backoff, and reports the failure', async (t) => {
+  let failures = 2;
+  let persistCalls = 0;
+  const deliveries = [];
+  const flushed = [];
+  let consumed = 0;
+  const queue = new WorkstreamWakeQueue({
+    store: stubWakeStore(),
+    isBusy: () => false,
+    overflowBackoffMs: [20, 40, 80],
+    persistOverflow: async () => {
+      persistCalls += 1;
+      return failures-- > 0 ? null : `system/overflow/recovered-${persistCalls}.md`;
+    },
+    deliverWake: async (_ws, prompt, events) => { deliveries.push({ prompt, events: events.length }); return { status: 'accepted' }; },
+    onFlushed: (_ws, result) => flushed.push(result),
+  });
+  t.after(() => queue.close());
+  queue.enqueue('ws', {
+    priority: 'P1', kind: 'swarm-post', text: `STUCK_BATCH ${'x'.repeat(DEFAULT_WAKE_BATCH_MAX_BYTES)}`, consume: () => { consumed += 1; },
+  });
+
+  await waitFor(() => deliveries.length === 1, { timeoutMs: 3_000, label: 'backoff retry delivered the batch' });
+  assert.equal(persistCalls, 3, 'two failures, then the recovered save');
+  assert.equal(consumed, 1, 'the cursor is committed exactly once');
+  assert.equal(deliveries[0].events, 1);
+  assert.match(deliveries[0].prompt, OVERFLOW_LINK);
+  const failed = flushed.filter((r) => r.reason === 'overflow_persist_failed');
+  assert.deepEqual(failed.map((r) => [r.status, r.overflowRetry.attempt, r.overflowRetry.retryInMs]), [['not_accepted', 1, 20], ['not_accepted', 2, 40]]);
+  assert.equal(flushed.at(-1).status, 'accepted');
+  assert.equal(queue.pending('ws').length, 0);
+  await delay(100);
+  assert.equal(persistCalls, 3, 'no stray retry after the delivery');
+  assert.equal(consumed, 1);
+});
+
+test('N-02: when the backoff is exhausted the batch stays queued and untouched; close() cancels pending retries', async (t) => {
+  let persistCalls = 0;
+  let consumed = 0;
+  const flushed = [];
+  const deliveries = [];
+  const queue = new WorkstreamWakeQueue({
+    store: stubWakeStore(),
+    isBusy: () => false,
+    overflowBackoffMs: [10, 10],
+    persistOverflow: async () => { persistCalls += 1; return null; },
+    deliverWake: async (_ws, prompt) => { deliveries.push(prompt); return { status: 'accepted' }; },
+    onFlushed: (_ws, result) => flushed.push(result),
+  });
+  t.after(() => queue.close());
+  queue.enqueue('ws', { priority: 'P0', kind: 'notice', text: 'Y'.repeat(DEFAULT_WAKE_BATCH_MAX_BYTES + 100), consume: () => { consumed += 1; } });
+  await waitFor(() => persistCalls === 3, { timeoutMs: 3_000, label: 'initial attempt plus two retries' });
+  await delay(80);
+  assert.equal(persistCalls, 3, 'retries stop at the end of the backoff list');
+  assert.deepEqual(flushed.map((r) => r.overflowRetry?.retryInMs), [10, 10, null]);
+  assert.equal(queue.pending('ws').length, 1, 'the batch is kept for the next trigger');
+  assert.equal(consumed, 0);
+  assert.equal(deliveries.length, 0);
+
+  // A later trigger tries once more and, once the provider works, delivers without losing the event.
+  const slow = new WorkstreamWakeQueue({
+    store: stubWakeStore(),
+    isBusy: () => false,
+    overflowBackoffMs: [60_000],
+    persistOverflow: async () => { persistCalls += 1; return null; },
+    deliverWake: async () => ({ status: 'accepted' }),
+  });
+  slow.enqueue('ws', { priority: 'P0', kind: 'notice', text: 'Z'.repeat(DEFAULT_WAKE_BATCH_MAX_BYTES + 100) });
+  await waitFor(() => persistCalls === 4, { label: 'first attempt on the second queue' });
+  slow.close();
+  const callsAtClose = persistCalls;
+  queue.close();
+  await delay(30);
+  assert.equal(persistCalls, callsAtClose, 'a closed queue never retries');
+});
+
+test('N-02: the service surfaces a stuck wake overflow on the board and delivers once the space recovers', async (t) => {
+  const root = tmpDir(t);
+  const repo = makeRepo(root);
+  const rt = await makeRuntime(t, { root, repo, extra: { wakeOverflowBackoffMs: [30, 60, 120] } });
+  const { service, store, ws, wakes } = rt;
+  const realWrite = service.space.writeDoc.bind(service.space);
+  let broken = true;
+  let writeAttempts = 0;
+  service.space.writeDoc = async (input) => {
+    if (broken && input.path.startsWith('system/overflow/')) {
+      writeAttempts += 1;
+      return { ok: false, code: 'io_error', message: 'disk full' };
+    }
+    return realWrite(input);
+  };
+  t.after(() => { service.space.writeDoc = realWrite; });
+  let consumed = 0;
+  for (let i = 0; i < 8; i += 1) {
+    service.wakeQueue.enqueue(ws.id, {
+      priority: 'P1', kind: 'notice', text: `RETRY_ITEM_${i} ${'B'.repeat(2_600)}`, consume: () => { consumed += 1; },
+    });
+  }
+  await waitFor(() => writeAttempts >= 2, { timeoutMs: 5_000, label: 'automatic retry after the first failure' });
+  assert.equal(wakes.length, 0, 'nothing truncated was delivered');
+  assert.equal(consumed, 0);
+  const notices = () => store.listBoardEvents(ws.id).filter((e) => e.from === 'host' && /无法转存到共享文档空间/.test(e.summary));
+  assert.equal(notices().length, 1, 'the person sees one notice, not one per retry');
+
+  broken = false;
+  await waitFor(() => wakes.length === 1, { timeoutMs: 5_000, label: 'wake delivered after recovery' });
+  assert.match(wakes[0], OVERFLOW_LINK);
+  assert.match(wakes[0], /RETRY_ITEM_0/);
+  assert.equal(consumed, 8, 'each cursor was committed exactly once');
+  assert.equal(service.wakeQueue.pending(ws.id).length, 0);
+  await delay(250);
+  assert.equal(wakes.length, 1);
 });

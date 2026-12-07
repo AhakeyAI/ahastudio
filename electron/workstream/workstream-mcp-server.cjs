@@ -63,7 +63,7 @@ const TOOL_DEFS = {
     },
   },
   ListTasks: {
-    description: 'List Workstream tasks, optionally filtered by status, repo, stage or a text query. `unreadable` lists task files that could not be read (repair them; they never block the list).',
+    description: 'List Workstream tasks with compact notesPreview (<= 240 chars) and pagination (default limit 50; excess done/canceled tasks fold unless statuses is specified). Use ReadTask for full notes. `unreadable` lists unreadable task files.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -72,6 +72,9 @@ const TOOL_DEFS = {
         stage: { type: 'string' },
         query: { type: 'string' },
         includeDeleted: { type: 'boolean' },
+        limit: { type: 'integer', description: 'Max tasks per page (default 50, max 200).' },
+        cursor: { type: 'string', description: 'Pagination cursor from the previous response.' },
+        includeNotes: { type: 'boolean', description: 'Include full markdown notes instead of <=240-char notesPreview (default false).' },
       },
     },
   },
@@ -197,13 +200,16 @@ const TOOL_DEFS = {
     },
   },
   SpaceDoc: {
-    description: 'Shared File Space. action: list (prefix?) | read (path) | write (path, content or contentBase64, mime?, expectedVersion required when the doc exists) | edit (path, oldText, newText, baseVersion?) | comment (path, body, anchorText?).',
+    description: 'Shared File Space. action: list (prefix?) | read (path, offsetLine?, offsetByte?, limitLines?; reads over 24 KiB return head/tail preview, totalLines and pagination guidance) | write (path, content or contentBase64, mime?, expectedVersion required when the doc exists) | edit (path, oldText, newText, baseVersion?) | comment (path, body, anchorText?).',
     inputSchema: {
       type: 'object',
       properties: {
         action: { type: 'string', enum: ['list', 'read', 'write', 'edit', 'comment'] },
         path: { type: 'string' },
         prefix: { type: 'string' },
+        offsetLine: { type: 'integer', description: '1-based start line for segmented text reads.' },
+        offsetByte: { type: 'integer', description: '0-based UTF-8 byte offset within offsetLine when continuing an oversized line.' },
+        limitLines: { type: 'integer', description: 'Max lines to return for segmented text reads.' },
         content: { type: 'string' },
         contentBase64: { type: 'string' },
         mime: { type: 'string' },
@@ -245,11 +251,11 @@ const TOOL_DEFS = {
     },
   },
   swarm: {
-    description: 'Nested Swarm management. action: status | add | kill | sync | land | plan | approve_plan | grant. approve_plan / grant: only in the turn where the person just confirmed in chat (grant also releases a paused task agent\'s request: name=<handle>, request=<id>).',
+    description: 'Nested Swarm management. action: status | add | kill | plan | approve_plan | grant | title | models | model | channel. There is no sync / land: the work of members stays in their own worktrees and the person reviews, commits and merges it in the 变更 / 工作树 tabs. approve_plan / grant: only in the turn where the person just confirmed in chat (grant also releases a paused task agent\'s request: name=<handle>, request=<id>).',
     inputSchema: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['status', 'add', 'kill', 'sync', 'land', 'plan', 'approve_plan', 'grant', 'title', 'models', 'model', 'channel'] },
+        action: { type: 'string', enum: ['status', 'add', 'kill', 'plan', 'approve_plan', 'grant', 'title', 'models', 'model', 'channel'] },
         request: { type: 'string' },
         name: { type: 'string' },
         cli: { type: 'string' },
@@ -296,20 +302,6 @@ const TOOL_DEFS = {
       type: 'object',
       properties: { since: { type: 'integer' }, channel: { type: 'string' }, mentions_only: { type: 'boolean' }, timeoutMs: { type: 'integer' } },
       required: ['since'],
-    },
-  },
-  verify: {
-    description: 'Run the app-configured host verification on your own snapshot (scope "member") or, for the coordinator, the integration head (scope "integration").',
-    inputSchema: {
-      type: 'object',
-      properties: { scope: { type: 'string', enum: ['member', 'integration'] }, name: { type: 'string' } },
-    },
-  },
-  publish_to_main: {
-    description: 'Ask the host to publish the nested Swarm integration branch to the local target branch after verification and the exit blind review; the person confirms. confirmHead relays the person\'s confirmation given in this turn. Never pushes.',
-    inputSchema: {
-      type: 'object',
-      properties: { summary: { type: 'string' }, skipBlindReviewReason: { type: 'string' }, confirmHead: { type: 'string' } },
     },
   },
 };

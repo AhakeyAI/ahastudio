@@ -145,7 +145,9 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   session UI; pure logic lives in `src/lib/worker-timeline-model.ts` and
   `src/lib/timeline-scroll-anchoring.ts`.
 - Workstreams W2a wiring: `electron/workstream/` runs headless (store, tasks, space, runner, service, bridge,
-  `workstream-verification.ts` for standalone task-agent `verify`, `workstream-view.ts` for renderer snapshots).
+  `workstream-view.ts` for renderer snapshots). D7: the Workstream host never verifies, merges or publishes; its MCP
+  has no `verify` / `publish_to_main`, and the right panel only links task branches/worktrees to the `Changes` /
+  `Worktrees` tabs for the person to review and merge by hand.
   The runner owns a per-agent single-writer stop fence (`stopInstance`, lifecycle holds for archive/interrupt);
   a runtime is released only on the driver's OS-level exit confirmation (`processExited` / `exitConfirmed`;
   a lost transport or a timed-out `close()` never counts), and outcome checks are refused while

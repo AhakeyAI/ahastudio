@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative } from 'node:path';
 import { durableWriteTempPath, writeFileDurableSync } from '../persistence/durable-file-write.js';
 import { VersionedSnapshotRepository } from '../persistence/versioned-snapshot-repository.js';
@@ -8,6 +8,7 @@ import {
   SHARED_SPACE_CONFLICTS_DIRNAME,
   SHARED_SPACE_MANIFEST_FILENAME,
   SHARED_SPACE_MAX_DOC_BYTES,
+  SHARED_SPACE_VERSIONS_DIRNAME,
   type SharedDocWriteResult,
   type SharedSpaceProvider,
 } from './shared-space-provider.js';
@@ -23,6 +24,265 @@ import {
 
 export const SHARED_SPACE_DIRNAME = 'space';
 export const SHARED_SPACE_MANIFEST_VERSION = 1;
+const MAX_VERSION_SNAPSHOT_BYTES = 512 * 1024;
+const MAX_STORED_VERSIONS = 10;
+/** Default single-read text budget for MCP `SpaceDoc(read)` (§5.2.2: 24 KiB). */
+export const DEFAULT_SPACE_DOC_READ_MAX_BYTES = 24 * 1024;
+
+export interface SpaceDocTextReadOptions {
+  /** 1-based start line for segmented reading. */
+  offsetLine?: number;
+  /** 0-based UTF-8 byte offset within `offsetLine`, used to continue reading lines longer than `maxBytes`. */
+  offsetByte?: number;
+  /** Maximum number of lines to return when reading a segment. */
+  limitLines?: number;
+  /** Hard UTF-8 byte cap for the returned content (default 24 KiB). */
+  maxBytes?: number;
+  /** Logical path used in pagination guidance. */
+  path?: string;
+}
+
+export interface SpaceDocTextReadResult {
+  content: string;
+  truncated: boolean;
+  totalLines: number;
+  totalBytes: number;
+  startLine: number;
+  endLine: number;
+  hasMore: boolean;
+  nextOffsetLine: number | null;
+  /** Non-null when `nextOffsetLine` continues mid-line because a single line exceeded `maxBytes`. */
+  nextOffsetByte?: number | null;
+  guidance?: string;
+}
+
+function sliceUtf8Prefix(text: string, maxBytes: number): string {
+  if (maxBytes <= 0 || !text) return '';
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text;
+  let bytes = 0;
+  let out = '';
+  for (const ch of text) {
+    const len = Buffer.byteLength(ch, 'utf8');
+    if (bytes + len > maxBytes) break;
+    bytes += len;
+    out += ch;
+  }
+  return out;
+}
+
+function sliceUtf8Suffix(text: string, maxBytes: number): string {
+  if (maxBytes <= 0 || !text) return '';
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text;
+  const chars = [...text];
+  let bytes = 0;
+  let start = chars.length;
+  for (let i = chars.length - 1; i >= 0; i -= 1) {
+    const len = Buffer.byteLength(chars[i]!, 'utf8');
+    if (bytes + len > maxBytes) break;
+    bytes += len;
+    start = i;
+  }
+  return chars.slice(start).join('');
+}
+
+function requirePositiveInt(value: number | undefined, field: string): number | undefined {
+  if (value === undefined) return undefined;
+  if (!Number.isFinite(value) || !Number.isInteger(value) || value < 1) {
+    throw new WorkstreamError('invalid_argument', `${field} 必须是 >= 1 的整数（收到 ${String(value)}）。`);
+  }
+  return value;
+}
+
+function requireNonNegativeInt(value: number | undefined, field: string): number | undefined {
+  if (value === undefined) return undefined;
+  if (!Number.isFinite(value) || !Number.isInteger(value) || value < 0) {
+    throw new WorkstreamError('invalid_argument', `${field} 必须是 >= 0 的整数（收到 ${String(value)}）。`);
+  }
+  return value;
+}
+
+/** Slices one line starting at UTF-8 byte offset `offsetByte` without splitting a multi-byte code point (P2-04). */
+function sliceUtf8LineFromOffset(
+  line: string,
+  offsetByte: number,
+  maxBytes: number,
+): { chunk: string; chunkBytes: number; nextOffsetByte: number | null } {
+  const totalLineBytes = Buffer.byteLength(line, 'utf8');
+  if (offsetByte >= totalLineBytes) {
+    return { chunk: '', chunkBytes: 0, nextOffsetByte: null };
+  }
+  if (offsetByte === 0 && totalLineBytes <= maxBytes) {
+    return { chunk: line, chunkBytes: totalLineBytes, nextOffsetByte: null };
+  }
+  let pos = 0;
+  let chunk = '';
+  let chunkBytes = 0;
+  for (const ch of line) {
+    const len = Buffer.byteLength(ch, 'utf8');
+    if (pos + len <= offsetByte) {
+      pos += len;
+      continue;
+    }
+    if (pos < offsetByte) {
+      // Unaligned caller offset landed mid-codepoint: advance to the next codepoint boundary.
+      pos += len;
+      continue;
+    }
+    if (chunkBytes + len > maxBytes) {
+      return { chunk, chunkBytes, nextOffsetByte: pos };
+    }
+    chunk += ch;
+    chunkBytes += len;
+    pos += len;
+  }
+  return { chunk, chunkBytes, nextOffsetByte: pos < totalLineBytes ? pos : null };
+}
+
+/**
+ * Formats a Shared File Space text document read under the §5.2.2 context budget:
+ * - small documents (≤ 24 KiB) without line range return full `content`;
+ * - documents > 24 KiB without line range return a head/tail preview, `totalLines`, and
+ *   `offsetLine` / `limitLines` segmented-reading guidance instead of flooding the context;
+ * - segmented reads (`offsetLine` / `limitLines` / `offsetByte`) return the requested slice,
+ *   still bounded by `maxBytes`, and expose `nextOffsetByte` when a single line exceeds `maxBytes`.
+ */
+export function formatSpaceDocTextRead(text: string, opts: SpaceDocTextReadOptions = {}): SpaceDocTextReadResult {
+  const offsetLine = requirePositiveInt(opts.offsetLine, 'offsetLine');
+  const offsetByte = requireNonNegativeInt(opts.offsetByte, 'offsetByte');
+  const limitLines = requirePositiveInt(opts.limitLines, 'limitLines');
+  const maxBytes = Math.max(512, opts.maxBytes ?? DEFAULT_SPACE_DOC_READ_MAX_BYTES);
+  const pathLabel = opts.path ?? '<path>';
+  const lines = text === '' ? [] : text.split(/\r?\n/);
+  const totalLines = lines.length;
+  const totalBytes = Buffer.byteLength(text, 'utf8');
+  const segmented = offsetLine !== undefined || limitLines !== undefined || offsetByte !== undefined;
+
+  if (!segmented && totalBytes <= maxBytes) {
+    return {
+      content: text,
+      truncated: false,
+      totalLines,
+      totalBytes,
+      startLine: totalLines > 0 ? 1 : 0,
+      endLine: totalLines,
+      hasMore: false,
+      nextOffsetLine: null,
+      nextOffsetByte: null,
+    };
+  }
+
+  if (!segmented) {
+    // Whole-document read exceeds 24 KiB: return head + tail preview + segmented-reading guidance.
+    const guidance = `文档共 ${totalLines} 行（${totalBytes} 字节），超过单次读取上限 ${maxBytes} 字节，已返回首尾预览。请用 SpaceDoc(action="read", path="${pathLabel}", offsetLine=1, limitLines=200) 分段读取。`;
+    const separator = `\n\n…（中间内容已省略，共 ${totalLines} 行 / ${totalBytes} 字节；使用 offsetLine 与 limitLines 分段读取）…\n\n`;
+    const overhead = Buffer.byteLength(separator, 'utf8');
+    const available = Math.max(0, maxBytes - overhead);
+    const headBudget = Math.floor(available * 0.6);
+    const tailBudget = available - headBudget;
+
+    // Prefer clean line boundaries for head and tail previews, falling back to UTF-8 slicing for giant single lines.
+    const headLines: string[] = [];
+    let headBytes = 0;
+    for (const line of lines) {
+      const add = Buffer.byteLength(line, 'utf8') + (headLines.length > 0 ? 1 : 0);
+      if (headBytes + add > headBudget) break;
+      headLines.push(line);
+      headBytes += add;
+    }
+    const headPreview = headLines.length > 0 ? headLines.join('\n') : sliceUtf8Prefix(text, headBudget);
+
+    const tailLines: string[] = [];
+    let tailBytes = 0;
+    for (let i = lines.length - 1; i >= headLines.length; i -= 1) {
+      const line = lines[i]!;
+      const add = Buffer.byteLength(line, 'utf8') + (tailLines.length > 0 ? 1 : 0);
+      if (tailBytes + add > tailBudget) break;
+      tailLines.unshift(line);
+      tailBytes += add;
+    }
+    const tailPreview = tailLines.length > 0 ? tailLines.join('\n') : sliceUtf8Suffix(text, tailBudget);
+    const preview = available > 0 ? `${headPreview}${separator}${tailPreview}` : sliceUtf8Prefix(text, maxBytes);
+    const nextOffsetLine = headLines.length > 0 && headLines.length < totalLines ? headLines.length + 1 : 1;
+
+    return {
+      content: Buffer.byteLength(preview, 'utf8') <= maxBytes ? preview : sliceUtf8Prefix(preview, maxBytes),
+      truncated: true,
+      totalLines,
+      totalBytes,
+      startLine: totalLines > 0 ? 1 : 0,
+      endLine: headLines.length,
+      hasMore: true,
+      nextOffsetLine,
+      nextOffsetByte: null,
+      guidance,
+    };
+  }
+
+  // Segmented read (`offsetLine`, `limitLines`, and optional intra-line `offsetByte`).
+  const startIdx = Math.min(totalLines, (offsetLine ?? 1) - 1);
+  const requestedEndIdx = limitLines !== undefined ? Math.min(totalLines, startIdx + limitLines) : totalLines;
+  const taken: string[] = [];
+  let bytes = 0;
+  let truncatedByBudget = false;
+  let lineContinuation: { line: number; nextOffsetByte: number } | null = null;
+  for (let i = startIdx; i < requestedEndIdx; i += 1) {
+    const line = lines[i]!;
+    if (i === startIdx && ((offsetByte ?? 0) > 0 || Buffer.byteLength(line, 'utf8') > maxBytes)) {
+      const sliced = sliceUtf8LineFromOffset(line, offsetByte ?? 0, maxBytes);
+      taken.push(sliced.chunk);
+      bytes += sliced.chunkBytes;
+      if (sliced.nextOffsetByte !== null) {
+        truncatedByBudget = true;
+        lineContinuation = { line: startIdx + 1, nextOffsetByte: sliced.nextOffsetByte };
+        break;
+      }
+      continue;
+    }
+    const add = Buffer.byteLength(line, 'utf8') + (taken.length > 0 ? 1 : 0);
+    if (bytes + add > maxBytes) {
+      if (taken.length === 0) {
+        const sliced = sliceUtf8LineFromOffset(line, 0, maxBytes);
+        taken.push(sliced.chunk);
+        bytes += sliced.chunkBytes;
+        if (sliced.nextOffsetByte !== null) {
+          lineContinuation = { line: i + 1, nextOffsetByte: sliced.nextOffsetByte };
+        }
+      }
+      truncatedByBudget = true;
+      break;
+    }
+    taken.push(line);
+    bytes += add;
+  }
+  const actualEndIdx = startIdx + taken.length;
+  const hasMore = lineContinuation !== null || actualEndIdx < totalLines;
+  const nextOffsetLine = lineContinuation !== null
+    ? lineContinuation.line
+    : actualEndIdx < totalLines
+      ? actualEndIdx + 1
+      : null;
+  const nextOffsetByte = lineContinuation?.nextOffsetByte ?? null;
+  const guidance = lineContinuation
+    ? `本次分段读取达到 ${maxBytes} 字节上限（第 ${lineContinuation.line} 行超出单次预算），已返回该行部分内容（共 ${totalLines} 行）。继续读取该行剩余内容请传 offsetLine=${nextOffsetLine}, offsetByte=${nextOffsetByte}。`
+    : truncatedByBudget
+      ? `本次分段读取达到 ${maxBytes} 字节上限，已返回第 ${startIdx + 1}-${actualEndIdx} 行（共 ${totalLines} 行）。${nextOffsetLine ? `继续读取请传 offsetLine=${nextOffsetLine}。` : ''}`
+      : hasMore
+        ? `已返回第 ${startIdx + 1}-${actualEndIdx} 行（共 ${totalLines} 行）。继续读取请传 offsetLine=${nextOffsetLine}。`
+        : undefined;
+
+  return {
+    content: taken.join('\n'),
+    truncated: truncatedByBudget,
+    totalLines,
+    totalBytes,
+    startLine: taken.length > 0 ? startIdx + 1 : 0,
+    endLine: taken.length > 0 ? actualEndIdx : 0,
+    hasMore,
+    nextOffsetLine,
+    nextOffsetByte,
+    ...(guidance ? { guidance } : {}),
+  };
+}
 
 interface SpaceManifestState {
   version: number;
@@ -331,6 +591,56 @@ export class LocalSharedSpaceProvider implements SharedSpaceProvider {
         };
   }
 
+  /** Saves a lightweight snapshot of the prior text version under `.versions/<docId>/v<N>.txt` for UI diffing. */
+  private archivePreviousTextVersion(entry: SpaceEntry, previous: SharedSpaceDocument, file: string): void {
+    if (!SHARED_DOC_TEXT_MIMES.has(previous.mime) || previous.sizeBytes > MAX_VERSION_SNAPSHOT_BYTES) return;
+    try {
+      const priorBytes = this.readFile(file);
+      if (priorBytes.length > MAX_VERSION_SNAPSHOT_BYTES) return;
+      const target = this.safeSegments(entry, [SHARED_SPACE_VERSIONS_DIRNAME, previous.id, `v${previous.version}.txt`]);
+      if (!target) return;
+      mkdirSync(dirname(target), { recursive: true });
+      writeFileDurableSync(durableWriteTempPath(target), target, priorBytes);
+      // Trim older snapshots beyond MAX_STORED_VERSIONS.
+      const dir = dirname(target);
+      const versions = readdirSync(dir)
+        .map((name) => ({ name, num: /^v(\d+)\.txt$/.exec(name)?.[1] ? Number(/^v(\d+)\.txt$/.exec(name)![1]) : -1 }))
+        .filter((item) => item.num > 0)
+        .sort((a, b) => a.num - b.num);
+      for (const stale of versions.slice(0, Math.max(0, versions.length - MAX_STORED_VERSIONS))) {
+        rmSync(join(dir, stale.name), { force: true });
+      }
+    } catch {
+      // Best-effort history archive: never block a document update.
+    }
+  }
+
+  /** Lists stored prior text versions for a document (oldest to newest), for UI version Diff. */
+  listDocVersions(workstreamId: string, docPath: string): Array<{ version: number; text: string }> {
+    const entry = this.open(workstreamId);
+    const doc = entry.docs.get(docKey(String(docPath)));
+    if (!doc || !SHARED_DOC_TEXT_MIMES.has(doc.mime)) return [];
+    const dir = this.safeSegments(entry, [SHARED_SPACE_VERSIONS_DIRNAME, doc.id]);
+    if (!dir || !existsSync(dir)) return [];
+    try {
+      return readdirSync(dir)
+        .map((name) => ({ name, version: /^v(\d+)\.txt$/.exec(name)?.[1] ? Number(/^v(\d+)\.txt$/.exec(name)![1]) : -1 }))
+        .filter((item) => item.version > 0 && item.version < doc.version)
+        .sort((a, b) => a.version - b.version)
+        .flatMap((item) => {
+          const full = this.safeSegments(entry, [SHARED_SPACE_VERSIONS_DIRNAME, doc.id, item.name]);
+          if (!full) return [];
+          try {
+            return [{ version: item.version, text: this.readFile(full).toString('utf8') }];
+          } catch {
+            return [];
+          }
+        });
+    } catch {
+      return [];
+    }
+  }
+
   private publish(
     workstreamId: string, entry: SpaceEntry, file: string, path: string, content: Buffer,
     mime: SharedDocMime, actor: string, previous: SharedSpaceDocument | undefined,
@@ -350,6 +660,7 @@ export class LocalSharedSpaceProvider implements SharedSpaceProvider {
         throw error;
       }
     } else {
+      this.archivePreviousTextVersion(entry, previous, file);
       writeFileDurableSync(durableWriteTempPath(file), file, content);
       entry.docs.set(key, doc);
       this.commitManifest(entry);

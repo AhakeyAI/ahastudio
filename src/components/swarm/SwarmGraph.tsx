@@ -14,14 +14,26 @@ import {
   teamMembers,
   type GraphPoint,
 } from '../../lib/swarm-view-model';
+import {
+  buildWorkstreamGraphProjection,
+  type UnifiedBoardEntry,
+} from '../../lib/workstream-panel-model';
+import type { SwarmPost, WorkstreamAgentView, WorkstreamTask } from '../../types';
 
 const STEP_MS = 900;
 const W = 520;
 const H = 420;
 const HEX = 34;
 
+export interface WorkstreamGraphContext {
+  tasks: readonly WorkstreamTask[];
+  agents: readonly WorkstreamAgentView[];
+  entries: readonly UnifiedBoardEntry[];
+  onOpenWorkstreamAgent: (agent: WorkstreamAgentView) => void;
+}
+
 function nodeColor(name: string): { fill: string; ink: string } {
-  if (name === COORDINATOR) return { fill: '#f2b632', ink: '#3b2a10' };
+  if (name === COORDINATOR || name === 'orchestrator') return { fill: '#f2b632', ink: '#3b2a10' };
   if (name === 'user') return { fill: '#94a3b8', ink: '#1f2937' };
   const hue = memberHue(name);
   return { fill: `hsl(${hue} 70% 62%)`, ink: `hsl(${hue} 45% 22%)` };
@@ -42,7 +54,252 @@ function curve(a: GraphPoint, b: GraphPoint, bend: number): { d: string; mid: Gr
   return { d: `M${a.x.toFixed(1)},${a.y.toFixed(1)} Q${cx.toFixed(1)},${cy.toFixed(1)} ${tx.toFixed(1)},${ty.toFixed(1)}`, mid: { x: (mx + cx) / 2, y: (my + cy) / 2 } };
 }
 
-export function SwarmGraph({ detail, onOpenMember }: { detail: SwarmDetail; onOpenMember: (memberId: string) => void }) {
+export function SwarmGraph({
+  detail,
+  onOpenMember,
+  workstreamContext,
+}: {
+  detail?: SwarmDetail | null;
+  onOpenMember?: (memberId: string) => void;
+  workstreamContext?: WorkstreamGraphContext | null;
+}) {
+  if (workstreamContext) {
+    return <WorkstreamSwarmGraph ws={workstreamContext} detail={detail} onOpenMember={onOpenMember} />;
+  }
+  if (!detail) return <div className="swarm-empty">正在加载图谱…</div>;
+  return <S2SwarmGraph detail={detail} onOpenMember={onOpenMember} />;
+}
+
+function WorkstreamSwarmGraph({
+  ws,
+  detail,
+  onOpenMember,
+}: {
+  ws: WorkstreamGraphContext;
+  detail?: SwarmDetail | null;
+  onOpenMember?: (memberId: string) => void;
+}) {
+  const [layout, setLayout] = useState<'hive' | 'mentions'>('hive');
+  const [taskFilter, setTaskFilter] = useState<string>('');
+  const [hideArchived, setHideArchived] = useState(false);
+  const [hideInactive, setHideInactive] = useState(false);
+  const [expandAll, setExpandAll] = useState(false);
+  const [live, setLive] = useState(true);
+  const [cursorValue, setCursorValue] = useState(0);
+  const [playing, setPlaying] = useState(false);
+  const [speed, setSpeed] = useState(1);
+
+  const projection = useMemo(
+    () =>
+      buildWorkstreamGraphProjection({
+        tasks: ws.tasks,
+        agents: ws.agents,
+        entries: ws.entries,
+        taskFilter: taskFilter || null,
+        hideArchived,
+      }),
+    [ws.tasks, ws.agents, ws.entries, taskFilter, hideArchived],
+  );
+
+  const total = projection.events.length;
+  const cursor = live ? total : Math.min(cursorValue, total);
+
+  useEffect(() => {
+    if (!playing) return;
+    const timer = window.setInterval(() => {
+      setCursorValue((value) => {
+        if (value >= total) {
+          setPlaying(false);
+          return total;
+        }
+        return value + 1;
+      });
+    }, STEP_MS / speed);
+    return () => window.clearInterval(timer);
+  }, [playing, speed, total]);
+
+  const seek = (value: number) => {
+    setLive(false);
+    setCursorValue(Math.max(0, Math.min(total, value)));
+  };
+
+  const visibleEvents = projection.events.slice(0, cursor);
+  const current = cursor > 0 ? projection.events[cursor - 1] : undefined;
+  const span =
+    visibleEvents.length > 1
+      ? Date.parse(visibleEvents.at(-1)!.createdAt) - Date.parse(visibleEvents[0]!.createdAt)
+      : 0;
+
+  const agentByHandle = useMemo(() => {
+    const map = new Map<string, WorkstreamAgentView>();
+    for (const agent of ws.agents) {
+      if (!map.has(agent.handle) || !agent.archived) map.set(agent.handle, agent);
+    }
+    return map;
+  }, [ws.agents]);
+
+  const openByHandle = (handle: string) => {
+    const agent = agentByHandle.get(handle);
+    if (!agent) return;
+    if (agent.role === 'swarm-member' && agent.swarmMemberId && detail && detail.session.id === agent.swarmSessionId) {
+      onOpenMember?.(agent.swarmMemberId);
+      return;
+    }
+    ws.onOpenWorkstreamAgent(agent);
+  };
+
+  const spoke = useMemo(() => new Set(visibleEvents.map((e) => e.from)), [visibleEvents]);
+  const activeNames = useMemo(() => new Set([...spoke, ...projection.working]), [spoke, projection.working]);
+  const pseudoPosts = useMemo<SwarmPost[]>(
+    () =>
+      projection.events.map((e) => ({
+        swarmId: detail?.session.id ?? '',
+        seq: e.seq,
+        channel: 'main',
+        from: e.from,
+        mentions: e.to,
+        channelMentions: [],
+        text: '',
+        refs: [],
+        isDone: e.isDone,
+        createdAt: e.createdAt,
+      })),
+    [projection.events, detail?.session.id],
+  );
+  const subHiveThreads = useMemo(
+    () => new Set(projection.groups.filter((g) => g.isSubHive).map((g) => g.title)),
+    [projection.groups],
+  );
+
+  const hiveGroups = useMemo(
+    () =>
+      projection.groups.map((g) => ({
+        title: g.title,
+        names: g.names.filter((name) => !hideInactive || activeNames.has(name) || visibleEvents.some((e) => e.to.includes(name))),
+      })),
+    [projection.groups, hideInactive, activeNames, visibleEvents],
+  );
+
+  return (
+    <div className="swarm-graph">
+      <div className="swarm-replay">
+        <button type="button" className="swarm-icon-btn" title="回到起点" aria-label="回到起点" onClick={() => { setPlaying(false); seek(0); }}><SkipBack size={14} /></button>
+        <button type="button" className="swarm-icon-btn" title="上一步" aria-label="上一步" disabled={cursor <= 0} onClick={() => { setPlaying(false); seek(cursor - 1); }}><ChevronLeft size={14} /></button>
+        <button
+          type="button"
+          className="swarm-icon-btn is-play"
+          title={playing ? '暂停' : '播放'}
+          aria-label={playing ? '暂停' : '播放'}
+          disabled={total === 0}
+          onClick={() => {
+            if (playing) {
+              setPlaying(false);
+              return;
+            }
+            if (live || cursor >= total) seek(0);
+            else setLive(false);
+            setPlaying(true);
+          }}
+        >
+          {playing ? <Pause size={14} /> : <Play size={14} />}
+        </button>
+        <button type="button" className="swarm-icon-btn" title="下一步" aria-label="下一步" disabled={cursor >= total} onClick={() => { setPlaying(false); seek(cursor + 1); }}><ChevronRight size={14} /></button>
+        <input
+          type="range"
+          className="swarm-replay-slider"
+          min={0}
+          max={total}
+          value={cursor}
+          aria-label="回放进度"
+          onChange={(e) => { setPlaying(false); seek(Number(e.target.value)); }}
+        />
+        <button
+          type="button"
+          className={`swarm-live-btn${live ? ' is-live' : ''}`}
+          title="实时跟随最新进展"
+          onClick={() => { setPlaying(false); setLive(true); setCursorValue(total); }}
+        >
+          <i /> Live
+        </button>
+      </div>
+      <div className="swarm-graph-tools">
+        <span className="swarm-graph-stat">
+          <b className="swarm-tnum">{cursor}</b> 条事件
+          {span > 0 ? ` · 历时 ${formatDuration(span)}` : ''}
+          {current ? ` · 当前 #${current.seq} @${current.from}` : ''}
+        </span>
+        <span className="swarm-spacer" />
+        <div className="swarm-segmented" role="tablist" aria-label="图谱布局">
+          <button type="button" role="tab" aria-selected={layout === 'hive'} className={layout === 'hive' ? 'is-active' : ''} onClick={() => setLayout('hive')}>星型 / 蜂巢</button>
+          <button type="button" role="tab" aria-selected={layout === 'mentions'} className={layout === 'mentions' ? 'is-active' : ''} onClick={() => setLayout('mentions')}>互 @ 关系</button>
+        </div>
+      </div>
+      <div className="swarm-graph-tools">
+        {ws.tasks.length > 0 && (
+          <select
+            value={taskFilter}
+            aria-label="按任务筛选图谱"
+            onChange={(e) => {
+              setTaskFilter(e.target.value);
+              setPlaying(false);
+              setLive(true);
+            }}
+          >
+            <option value="">全部任务</option>
+            {ws.tasks.map((t) => (
+              <option key={t.id} value={t.id}>{t.id} · {t.title.slice(0, 18)}</option>
+            ))}
+          </select>
+        )}
+        <label className="swarm-toggle">
+          <input type="checkbox" checked={hideArchived} onChange={(e) => setHideArchived(e.target.checked)} />
+          <span />隐藏已归档
+        </label>
+        <label className="swarm-toggle">
+          <input type="checkbox" checked={hideInactive} onChange={(e) => setHideInactive(e.target.checked)} />
+          <span />隐藏不活跃
+        </label>
+        {layout === 'mentions' && (
+          <label className="swarm-toggle">
+            <input type="checkbox" checked={expandAll} onChange={(e) => setExpandAll(e.target.checked)} />
+            <span />展开 @all
+          </label>
+        )}
+        <span className="swarm-spacer" />
+        <select value={speed} onChange={(e) => setSpeed(Number(e.target.value))} aria-label="回放倍速">
+          {[1, 2, 4, 8].map((s) => <option key={s} value={s}>{s}×</option>)}
+        </select>
+      </div>
+
+      {layout === 'mentions' ? (
+        <MentionsView
+          names={projection.allNames}
+          centerName={projection.centerName}
+          retired={projection.archived}
+          posts={pseudoPosts}
+          cursor={cursor}
+          expandAll={expandAll}
+          hideInactive={hideInactive}
+          current={current?.from ?? null}
+          onOpen={openByHandle}
+        />
+      ) : (
+        <HiveView
+          groups={hiveGroups}
+          centerLabel="总控"
+          subHiveThreads={subHiveThreads}
+          done={projection.done}
+          spoke={activeNames}
+          retired={projection.archived}
+          current={current?.from ?? null}
+          onOpen={openByHandle}
+        />
+      )}
+    </div>
+  );
+}
+
+function S2SwarmGraph({ detail, onOpenMember }: { detail: SwarmDetail; onOpenMember?: (memberId: string) => void }) {
   const { session, members, posts } = detail;
   const total = posts.length;
   const [layout, setLayout] = useState<'hive' | 'mentions'>('hive');
@@ -142,13 +399,14 @@ export function SwarmGraph({ detail, onOpenMember }: { detail: SwarmDetail; onOp
       {layout === 'mentions' ? (
         <MentionsView
           names={[COORDINATOR, ...team.map((m) => m.name), ...(posts.some((p) => p.from === 'user') ? ['user'] : [])]}
+          centerName={COORDINATOR}
           retired={new Set(team.filter((m) => m.state === 'killed').map((m) => m.name))}
           posts={posts}
           cursor={cursor}
           expandAll={expandAll}
           hideInactive={hideInactive}
           current={current?.from ?? null}
-          onOpen={(name) => { const m = byName.get(name); if (m) onOpenMember(m.id); }}
+          onOpen={(name) => { const m = byName.get(name); if (m) onOpenMember?.(m.id); }}
         />
       ) : (
         <HiveView
@@ -160,7 +418,7 @@ export function SwarmGraph({ detail, onOpenMember }: { detail: SwarmDetail; onOp
           spoke={new Set(visiblePosts.map((p) => p.from))}
           retired={new Set(team.filter((m) => m.state === 'killed').map((m) => m.name))}
           current={current?.from ?? null}
-          onOpen={(name) => { const m = byName.get(name); if (m) onOpenMember(m.id); }}
+          onOpen={(name) => { const m = byName.get(name); if (m) onOpenMember?.(m.id); }}
         />
       )}
     </div>
@@ -168,14 +426,14 @@ export function SwarmGraph({ detail, onOpenMember }: { detail: SwarmDetail; onOp
 }
 
 function MentionsView({
-  names, retired, posts, cursor, expandAll, hideInactive, current, onOpen,
+  names, centerName, retired, posts, cursor, expandAll, hideInactive, current, onOpen,
 }: {
-  names: string[]; retired: ReadonlySet<string>; posts: SwarmDetail['posts']; cursor: number; expandAll: boolean;
+  names: string[]; centerName: string; retired: ReadonlySet<string>; posts: SwarmDetail['posts']; cursor: number; expandAll: boolean;
   hideInactive: boolean; current: string | null; onOpen: (name: string) => void;
 }) {
   const nameSet = new Set(names);
   const { edges, allPosts, silent, posted } = mentionEdges(posts, cursor, nameSet, expandAll);
-  const shown = hideInactive ? names.filter((n) => posted.has(n) || n === COORDINATOR) : names;
+  const shown = hideInactive ? names.filter((n) => posted.has(n) || n === centerName) : names;
   const points = ringLayout(shown, W, H);
   const pairs = new Set(edges.map((e) => `${e.from}->${e.to}`));
   return (
@@ -229,14 +487,29 @@ function MentionsView({
 }
 
 function HiveView({
-  groups, done, spoke, retired, current, onOpen,
+  groups, centerLabel = '协调者', subHiveThreads, done, spoke, retired, current, onOpen,
 }: {
-  groups: Array<{ title: string; names: string[] }>; done: ReadonlySet<string>; spoke: ReadonlySet<string>;
-  retired: ReadonlySet<string>; current: string | null; onOpen: (name: string) => void;
+  groups: Array<{ title: string; names: string[] }>;
+  centerLabel?: string;
+  subHiveThreads?: ReadonlySet<string>;
+  done: ReadonlySet<string>;
+  spoke: ReadonlySet<string>;
+  retired: ReadonlySet<string>;
+  current: string | null;
+  onOpen: (name: string) => void;
 }) {
   const cells = hiveLayout(groups, HEX, 0, 0);
   const labels = cells.labels ?? [];
-  const xs = [...cells.map((c) => c.x), ...labels.map((l) => l.x + (l.anchor === 'start' ? 90 : l.anchor === 'end' ? -90 : 0))];
+  const xs = [
+    ...cells.map((c) => c.x),
+    ...labels.flatMap((l) =>
+      l.anchor === 'start'
+        ? [l.x, l.x + 150]
+        : l.anchor === 'end'
+          ? [l.x - 150, l.x]
+          : [l.x - 95, l.x + 95],
+    ),
+  ];
   const ys = [...cells.map((c) => c.y), ...labels.map((l) => l.y)];
   const pad = HEX + 16;
   const minX = Math.min(...xs) - pad;
@@ -244,25 +517,68 @@ function HiveView({
   const width = Math.max(...xs) - minX + pad;
   const height = Math.max(...ys) - minY + pad;
   const status = (name: string) => current === name ? 'current' : done.has(name) ? 'done' : spoke.has(name) ? 'spoke' : 'waiting';
+
+  // Draw subtle intra-cluster links for nested Swarm sub-hives so mesh sub-teams read distinctly from star nodes.
+  const subHiveLinks: Array<{ key: string; x1: number; y1: number; x2: number; y2: number }> = [];
+  if (subHiveThreads && subHiveThreads.size > 0) {
+    const byThread = new Map<string, typeof cells>();
+    for (const cell of cells.slice(1)) {
+      if (!subHiveThreads.has(cell.thread)) continue;
+      const list = byThread.get(cell.thread) ?? [];
+      list.push(cell);
+      byThread.set(cell.thread, list);
+    }
+    for (const [thread, members] of byThread.entries()) {
+      for (let i = 0; i < members.length; i += 1) {
+        for (let j = i + 1; j < members.length; j += 1) {
+          subHiveLinks.push({
+            key: `sub-${thread}-${i}-${j}`,
+            x1: members[i]!.x,
+            y1: members[i]!.y,
+            x2: members[j]!.x,
+            y2: members[j]!.y,
+          });
+        }
+      }
+    }
+  }
+
   return (
     <>
       <svg className="swarm-graph-svg" viewBox={`${minX} ${minY} ${width} ${height}`} role="img" aria-label="蜂巢协作图">
         {cells.slice(1).map((cell) => (
           <line key={`l-${cell.name}`} x1={0} y1={0} x2={cell.x} y2={cell.y} className={`swarm-hive-link is-${status(cell.name)}`} />
         ))}
+        {subHiveLinks.map((link) => (
+          <line key={link.key} x1={link.x1} y1={link.y1} x2={link.x2} y2={link.y2} className="swarm-hive-sublink" />
+        ))}
         {cells.map((cell) => {
+          const isCenter = cell.name === COORDINATOR;
           const color = nodeColor(cell.name);
-          const s = cell.name === COORDINATOR ? 'coordinator' : status(cell.name);
+          const s = isCenter ? 'coordinator' : status(cell.name);
+          const isSubHive = !isCenter && Boolean(subHiveThreads?.has(cell.thread));
           return (
-            <g key={cell.name} className={`swarm-hive-cell is-${s}${retired.has(cell.name) ? ' is-retired' : ''}`} onClick={() => onOpen(cell.name)}>
+            <g
+              key={cell.name}
+              className={`swarm-hive-cell is-${s}${isSubHive ? ' is-subhive' : ''}${retired.has(cell.name) ? ' is-retired' : ''}`}
+              onClick={() => onOpen(isCenter ? 'orchestrator' : cell.name)}
+            >
               <polygon points={hexPoints(cell.x, cell.y, HEX - 2)} />
               <circle cx={cell.x} cy={cell.y - 7} r={8} fill={color.fill} stroke={color.ink} strokeWidth={1.4} />
-              <text x={cell.x} y={cell.y + 14}>{cell.name === COORDINATOR ? '协调者' : cell.name.length > 9 ? `${cell.name.slice(0, 8)}…` : cell.name}</text>
+              <text x={cell.x} y={cell.y + 14}>{isCenter ? centerLabel : cell.name.length > 9 ? `${cell.name.slice(0, 8)}…` : cell.name}</text>
             </g>
           );
         })}
         {labels.map((label) => (
-          <text key={label.title} x={label.x} y={label.y} textAnchor={label.anchor} className="swarm-hive-thread">{label.title.length > 16 ? `${label.title.slice(0, 15)}…` : label.title}</text>
+          <text
+            key={label.title}
+            x={label.x}
+            y={label.y}
+            textAnchor={label.anchor}
+            className={`swarm-hive-thread${subHiveThreads?.has(label.title) ? ' is-subhive' : ''}`}
+          >
+            {label.title.length > 20 ? `${label.title.slice(0, 19)}…` : label.title}
+          </text>
         ))}
       </svg>
       <div className="swarm-graph-legend">
@@ -270,6 +586,7 @@ function HiveView({
         <span><i className="swarm-legend-hex is-current" /> 刚发消息</span>
         <span><i className="swarm-legend-hex is-spoke" /> 进行中</span>
         <span><i className="swarm-legend-hex" /> 等待中</span>
+        {subHiveThreads && subHiveThreads.size > 0 && <span><i className="swarm-legend-line is-subhive" /> 嵌套 Swarm 子蜂巢</span>}
       </div>
     </>
   );
