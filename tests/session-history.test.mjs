@@ -7,7 +7,7 @@ import test from 'node:test';
 import ts from 'typescript';
 
 import { codexThreadSummary, codexThreadTimeline } from '../dist-electron/orchestration/codex-thread-history.js';
-import { SESSION_WAKE_HEADER } from '../dist-electron/orchestration/coordinator-prompt.js';
+import { SESSION_WAKE_HEADER } from '../dist-electron/orchestration/worker-timeline.js';
 
 const dir = mkdtempSync(join(tmpdir(), 'aha-session-history-'));
 test.after(() => rmSync(dir, { recursive: true, force: true }));

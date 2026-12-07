@@ -44,21 +44,26 @@ test('CLI inventory includes unsupported or uninstalled entries with detection s
 test('orchestration settings validation and v2 migration preserve valid preferences', () => {
   assert.equal(typeof settingsIpc.buildOrchestrationSettingsUpdate, 'function');
   const updated = settingsIpc.buildOrchestrationSettingsUpdate({
-    confirmBeforeDispatch: 'always-ui',
-    defaultWorktree: false,
-    peerMessagingMode: 'hub-only',
-    agentProfiles: { gemini: { enabled: true, specialty: '调研与文档' } },
+    swarmAutoTeam: false,
+    swarmAutoCleanup: false,
+    workstreamsEnabled: false,
   });
   assert.equal(updated.ok, true);
   assert.deepEqual(updated.settings, {
-    reviewPolicy: 'auto',
-    confirmBeforeDispatch: 'always-ui',
-    defaultWorktree: false,
-    peerMessagingMode: 'hub-only',
-    agentProfiles: { gemini: { enabled: true, specialty: '调研与文档' } },
+    swarmAutoTeam: false,
+    swarmAutoCleanup: false,
+    workstreamsEnabled: false,
   });
-  assert.equal(settingsIpc.buildOrchestrationSettingsUpdate({ confirmBeforeDispatch: 'invalid' }).ok, false);
-  assert.equal(settingsIpc.buildOrchestrationSettingsUpdate({ peerMessagingMode: 'invalid' }).ok, false);
+  const reenabled = settingsIpc.buildOrchestrationSettingsUpdate(
+    { swarmAutoTeam: true, swarmAutoCleanup: true },
+    updated.settings,
+  );
+  assert.equal(reenabled.ok, true);
+  assert.deepEqual(reenabled.settings, { workstreamsEnabled: false });
+
+  assert.equal(settingsIpc.buildOrchestrationSettingsUpdate({ swarmAutoTeam: 'no' }).ok, false);
+  assert.equal(settingsIpc.buildOrchestrationSettingsUpdate({ workstreamsEnabled: 1 }).ok, false);
+  assert.equal(settingsIpc.buildOrchestrationSettingsUpdate({ confirmBeforeDispatch: 'always-ui' }).ok, false);
   assert.equal(settingsIpc.buildOrchestrationSettingsUpdate({ unknownField: 1 }).ok, false);
 
   const migrated = settingsMigration.migrateSettings({

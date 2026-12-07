@@ -646,11 +646,12 @@ test('manager: legacy saved sessions load as Codex with its capabilities; other 
     policy: 'workspace-write', network: true, orchestration: true, providerSessionId: 'thread-1', createdAt: 1, timeline,
   }] }));
   const log = [];
-  const manager = new AgentSessionManager({ launch: fakeDriverLaunch(log), storageFile: () => file, coordinatorInstructions: () => 'rules' });
+  const manager = new AgentSessionManager({ launch: fakeDriverLaunch(log), storageFile: () => file, swarmInstructions: () => 'rules' });
   const [legacy] = manager.list();
   assert.equal(legacy.provider, 'codex');
   assert.equal(legacy.capabilities.goal, true);
-  assert.equal(legacy.orchestration, true, 'a Codex coordinator stays one');
+  assert.equal(legacy.capabilities.orchestration, true, 'Codex keeps orchestration capability for Swarm/Workstream');
+  assert.equal(legacy.swarmId, null);
   assert.equal(legacy.handoff, null);
 
   const grok = await manager.create({ cwd: dir, policy: 'read-only', provider: 'grok', network: true, effort: 'high' });
@@ -660,9 +661,9 @@ test('manager: legacy saved sessions load as Codex with its capabilities; other 
   assert.equal((await manager.send(grok.id, { text: 'x', network: true })).status, 'not_accepted');
   assert.equal(log.at(-1).provider, 'grok');
   const opencode = await manager.create({ cwd: dir, policy: 'workspace-write', provider: 'opencode' });
-  assert.deepEqual(await manager.setOrchestration(opencode.id, true), { ok: false, error: '当前会话驱动不支持编排模式' });
+  assert.deepEqual(await manager.setSwarm(opencode.id, 'sw_1'), { ok: false, error: '当前会话驱动不支持作为 Swarm 协调者' });
   const agy = await manager.create({ cwd: dir, policy: 'workspace-write', provider: 'antigravity' });
-  assert.deepEqual(await manager.setOrchestration(agy.id, true), { ok: true });
+  assert.deepEqual(await manager.setSwarm(agy.id, 'sw_1'), { ok: true });
   await manager.dispose();
 });
 
@@ -720,18 +721,20 @@ test('slash menu hides commands the driver lacks and never runs them locally', a
   const slash = await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString('base64')}`);
   const base = {
     isAtPromptStart: true, hasTurns: true, canCompact: true, hasUsageLimits: true, canHistory: true, canRename: true,
-    canOrchestration: true, orchestrationOn: false, skills: [],
+    canSwarm: true, skills: [],
   };
   const commands = (ctx) => slash.buildSlashCommandItems(ctx).map((item) => item.label);
-  assert.deepEqual(commands(base), ['/model', '/clear', '/history', '/rename', '/orchestration', '/compact', '/usage-limits', '/goal', '/feedback']);
-  // A Grok session: compact and rename stay, everything Codex-only goes.
+  assert.deepEqual(commands(base), ['/model', '/clear', '/history', '/rename', '/swarm', '/teamwork', '/compact', '/usage-limits', '/goal', '/feedback']);
+  // A session without Codex-only or Swarm commands: compact and rename stay, the rest hide.
   assert.deepEqual(commands({
-    ...base, hasUsageLimits: false, canHistory: false, canOrchestration: false, canGoal: false, canFeedback: false,
+    ...base, hasUsageLimits: false, canHistory: false, canSwarm: false, canGoal: false, canFeedback: false,
   }), ['/model', '/clear', '/rename', '/compact']);
-  const local = { text: '/goal ship it', holdsOnlyText: true, hasTurns: true, hasUsageLimits: false, canHistory: false, canRename: true, canOrchestration: false };
+  const local = { text: '/goal ship it', holdsOnlyText: true, hasTurns: true, hasUsageLimits: false, canHistory: false, canRename: true, canSwarm: false };
   assert.equal(slash.runsSlashCommandLocally(local), true);
   assert.equal(slash.runsSlashCommandLocally({ ...local, canGoal: false }), false, 'a driver without /goal gets it as a prompt');
   assert.equal(slash.runsSlashCommandLocally({ ...local, text: '/model', canModel: false }), false);
+  assert.equal(slash.runsSlashCommandLocally({ ...local, text: '/swarm ship it', canSwarm: true }), true);
+  assert.equal(slash.runsSlashCommandLocally({ ...local, text: '/swarm ship it', canSwarm: false }), false);
 });
 
 test('ACP: prefers session/resume over session/load when both are advertised, and settles streamed segments on phase switch', async () => {

@@ -111,20 +111,43 @@ function setup(t, scenario = 'normal', { dir = mkdtempSync(join(cwd, '.agent-ses
 function orchSetup(t, { dir = mkdtempSync(join(cwd, '.agent-session-test-')), failPolicy } = {}) {
   const trace = join(dir, 'rpc.jsonl');
   const launches = [];
+  let fakeTurns = 0;
   const manager = new AgentSessionManager({
     launch: (_id, workdir, events, options) => {
       launches.push({ ...options });
-      if (options.orchestration && options.policy === failPolicy) {
+      if (options.policy === failPolicy) {
         throw new Error(`launch unavailable for ${failPolicy}`);
+      }
+      if (options.provider === 'pi') {
+        const driver = {
+          provider: 'pi',
+          capabilities: { resume: true, steer: true, policies: ['read-only', 'full-auto'] },
+          alive: true, busy: false, closing: false, sessionId: null, latestTurnKey: null,
+          async open({ resumeSessionId }) {
+            driver.sessionId = resumeSessionId ?? `pi-thread-${launches.length}`;
+            return driver.sessionId;
+          },
+          async startTurn({ turnKey }) {
+            fakeTurns += 1;
+            setImmediate(() => events.onTurnCompleted(turnKey, { turnId: `t-${fakeTurns}`, stopReason: 'completed', finalText: '', diff: null, usage: null, error: null }));
+            return { status: 'accepted' };
+          },
+          async interrupt() { return false; },
+          async waitForIdle() { return true; },
+          read() { return null; },
+          redactText: (text) => text,
+          async close() { driver.alive = false; driver.closing = true; },
+        };
+        return driver;
       }
       return new CodexAppServerPilot(
         spawn(process.execPath, [join(cwd, 'tests/fixtures/mock-codex-app-server.mjs'), 'normal', trace], {
           cwd: workdir, stdio: 'pipe', windowsHide: true,
         }),
-        events, 850, [], options.orchestration ? 'delegate_task' : null,
+        events, 850, [], null,
       );
     },
-    coordinatorInstructions: (_id, options) => `[Coordinator] policy=${options.policy}`,
+    swarmInstructions: (_id, swarmId) => `[swarm ${swarmId}]`,
     storageFile: () => join(dir, 'agent-sessions.json'),
   });
   t.after(async () => {
@@ -141,62 +164,63 @@ function orchSetup(t, { dir = mkdtempSync(join(cwd, '.agent-session-test-')), fa
   };
   const status = (id) => manager.list().find((session) => session.id === id)?.status;
   const info = (id) => manager.list().find((session) => session.id === id);
-  return { manager, launches, sent, status, info };
+  const fakeTurnCount = () => fakeTurns;
+  return { manager, launches, sent, status, info, fakeTurnCount };
 }
 
-test('an orchestrating session relaunches when the turn policy crosses the full-auto tier', async (t) => {
-  const { manager, launches, sent, status, info } = orchSetup(t);
-  const session = await manager.create({ cwd, policy: 'workspace-write' });
-  assert.equal((await manager.setOrchestration(session.id, true)).ok, true);
-  assert.deepEqual(
-    launches.map((launch) => [launch.orchestration, launch.policy]),
-    [[false, 'workspace-write'], [true, 'workspace-write']],
-  );
+test('a policyNeedsRelaunch driver relaunches and resumes when the turn policy changes', async (t) => {
+  const { manager, launches, status, info } = orchSetup(t);
+  const session = await manager.create({ cwd, provider: 'pi', policy: 'read-only' });
+  assert.deepEqual(launches.map((launch) => [launch.provider, launch.policy, launch.resumeSessionId ?? null]), [['pi', 'read-only', null]]);
 
-  // A thread with no accepted turns cannot be rejoined, so the relaunch test needs one first.
   assert.equal((await manager.send(session.id, { text: 'seed the thread' })).status, 'accepted');
   await until(() => status(session.id) === 'idle');
 
   assert.equal((await manager.send(session.id, { text: 'run free', policy: 'full-auto' })).status, 'accepted');
   await until(() => status(session.id) === 'idle');
-  assert.equal(launches.length, 3, 'full-auto approvals are baked into the process arguments');
-  assert.deepEqual([launches[2].orchestration, launches[2].policy], [true, 'full-auto']);
-  assert.equal(sent('thread/resume').length, 1, 'the same thread resumes under the new process');
+  assert.equal(launches.length, 2, 'policyNeedsRelaunch drivers bake tool policy into process arguments');
+  assert.deepEqual([launches[1].policy, launches[1].resumeSessionId], ['full-auto', 'pi-thread-1']);
   assert.equal(info(session.id).policy, 'full-auto');
-  assert.equal(sent('turn/start').at(-1).approvalPolicy, 'never');
 
-  assert.equal((await manager.send(session.id, { text: 'back to asking', policy: 'read-only' })).status, 'accepted');
+  assert.equal((await manager.send(session.id, { text: 'back to read-only', policy: 'read-only' })).status, 'accepted');
   await until(() => status(session.id) === 'idle');
-  assert.equal(launches.length, 4, 'leaving full-auto relaunches too');
-  assert.deepEqual([launches[3].orchestration, launches[3].policy], [true, 'read-only']);
-  assert.equal(sent('thread/resume').length, 2, 'the same thread resumes again');
+  assert.equal(launches.length, 3, 'leaving full-auto relaunches too');
+  assert.deepEqual([launches[2].policy, launches[2].resumeSessionId], ['read-only', 'pi-thread-1']);
   assert.equal(info(session.id).policy, 'read-only');
 });
 
-test('an orchestrating session changes the sandbox tier per turn without relaunching', async (t) => {
+test('a Codex Swarm coordinator changes sandbox and approval tiers per turn without relaunching', async (t) => {
   const { manager, launches, sent, status, info } = orchSetup(t);
   const session = await manager.create({ cwd, policy: 'read-only' });
-  assert.equal((await manager.setOrchestration(session.id, true)).ok, true);
+  assert.equal((await manager.setSwarm(session.id, 'sw_policy')).ok, true);
   assert.equal(launches.length, 2);
 
   assert.equal((await manager.send(session.id, { text: 'write this time', policy: 'workspace-write' })).status, 'accepted');
   await until(() => status(session.id) === 'idle');
-  assert.equal(launches.length, 2, 'the same approval tier stays on the same process');
+  assert.equal(launches.length, 2, 'Codex switches sandbox tier in-process');
   assert.equal(info(session.id).policy, 'workspace-write');
   assert.equal(sent('turn/start').at(-1).sandboxPolicy.type, 'workspaceWrite');
+
+  assert.equal((await manager.send(session.id, { text: 'run free', policy: 'full-auto' })).status, 'accepted');
+  await until(() => status(session.id) === 'idle');
+  assert.equal(launches.length, 2, 'Codex switches approval tier in-process without relaunch');
+  assert.equal(info(session.id).policy, 'full-auto');
+  assert.equal(sent('turn/start').at(-1).approvalPolicy, 'never');
 });
 
 test('a failed policy relaunch keeps the session policy and sends nothing', async (t) => {
-  const { manager, launches, sent, info } = orchSetup(t, { failPolicy: 'full-auto' });
-  const session = await manager.create({ cwd, policy: 'workspace-write' });
-  assert.equal((await manager.setOrchestration(session.id, true)).ok, true);
-  const turnsSent = sent('turn/start').length;
+  const { manager, launches, status, info, fakeTurnCount } = orchSetup(t, { failPolicy: 'full-auto' });
+  const session = await manager.create({ cwd, provider: 'pi', policy: 'read-only' });
+  assert.equal((await manager.send(session.id, { text: 'seed' })).status, 'accepted');
+  await until(() => status(session.id) === 'idle');
+  const turnsBefore = fakeTurnCount();
+
   const delivery = await manager.send(session.id, { text: 'go auto', policy: 'full-auto' });
   assert.equal(delivery.status, 'not_accepted');
   assert.match(delivery.reason, /launch unavailable for full-auto/);
-  assert.equal(info(session.id).policy, 'workspace-write');
-  assert.equal(sent('turn/start').length, turnsSent, 'nothing was sent');
-  assert.equal(launches.length, 3, 'the relaunch was attempted once');
+  assert.equal(info(session.id).policy, 'read-only');
+  assert.equal(fakeTurnCount(), turnsBefore, 'nothing was sent');
+  assert.equal(launches.length, 2, 'the relaunch was attempted once');
 });
 
 test('a plain session changes policy per turn without relaunching', async (t) => {

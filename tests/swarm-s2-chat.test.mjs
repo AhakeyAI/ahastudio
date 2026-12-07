@@ -263,7 +263,7 @@ test('lobby conversations mount the Swarm MCP and bind a Swarm mid-turn without 
   });
   t.after(async () => { await manager.dispose(); rmSync(dir, { force: true, recursive: true }); });
   const session = await manager.create({ cwd, policy: 'workspace-write' });
-  assert.deepEqual([launches[0].orchestration, launches[0].swarmLobby, launches[0].developerInstructions], [true, true, '[lobby]']);
+  assert.deepEqual([launches[0].swarmLobby, launches[0].swarmId, launches[0].workstreamId, launches[0].developerInstructions], [true, undefined, undefined, '[lobby]']);
 
   assert.equal((await manager.send(session.id, { text: 'WAIT_FOR_INTERRUPT' })).status, 'accepted');
   await waitFor(() => manager.list()[0].status === 'running', 'running');
