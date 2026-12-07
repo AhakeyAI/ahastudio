@@ -330,4 +330,3 @@ test('the unattended permission policy confines writes, whitelists read-only ins
   const denial = probes.find((p) => p.member === 'writer' && p.command === 'node -e "1"');
   assert.match(denial.reason ?? '', /@coordinator/, 'denials carry unattended guidance pointing at the board');
 });
-

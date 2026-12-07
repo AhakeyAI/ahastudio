@@ -13,7 +13,7 @@ Tailwind. UI text is Chinese; code comments are English.
 | `npm run build:electron` | Compile main process to `dist-electron/` (tests import from here) |
 | `npx vite build` | Renderer production build only |
 | `npm run test:fast` | `build:electron` + all `tests/*.test.mjs` except the long adversarial-review E2E |
-| `npm run test:e2e` | `build:electron` + `tests/orchestration-adversarial-review.test.mjs` (12–15 min) |
+| `npm run test:e2e` | `build:electron` + `tests/workstream-swarm-git-e2e.test.mjs` (real-Git Workstream+Swarm E2E) |
 | `npm test` | `build:electron` + every `tests/*.test.mjs` (includes the long E2E below) |
 
 Run a subset after `npm run build:electron`:
@@ -23,8 +23,9 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
 ```
 
 - Use `--test-concurrency=2` for batches: more parallel files fight over ConPTY handles on Windows.
-- `tests/orchestration-adversarial-review.test.mjs` is a real-Git E2E taking 12–15 minutes. Run it
-  separately, and always after touching review, integration, or worktree code.
+- `tests/workstream-swarm-git-e2e.test.mjs` is the real-Git E2E for Workstream/Swarm isolation,
+  D7 tool absence, outcome recovery and the read-only v1 archive. Run it after touching worktree,
+  permission, or runner code.
 - Tests that cover `src/` (renderer) code transpile the TypeScript source directly; tests for
   `electron/` code import `dist-electron/`, so rebuild before running them.
 
