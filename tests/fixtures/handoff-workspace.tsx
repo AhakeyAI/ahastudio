@@ -1,8 +1,8 @@
 import React from 'react';
 import { createRoot } from 'react-dom/client';
+import '../../src/styles/tokens.css';
+import '../../src/components/ui/ui.css';
 import '../../src/styles.css';
-import '../../src/aha-tokens.css';
-import '../../src/aha-ui.css';
 import { LocalTerminalWorkspace } from '../../src/components/LocalTerminalWorkspace';
 import { stageWindowStore } from '../../src/lib/stage-window-store';
 

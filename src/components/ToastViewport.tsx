@@ -1,33 +1,28 @@
-// Renders the global toast queue (src/lib/toast.ts). Mounted once in App.
-// Errors get role="alert" (assertive) so screen readers announce them
-// immediately; info/success use a polite status region.
+// Renders the global toast queue (src/lib/toast.ts). Mounted once in main.tsx.
+// The legacy `toast*` classes stay on each part so existing styles.css rules
+// keep applying alongside the primitive's `aha-ui-toast*` styles.
 
 import { useSyncExternalStore } from 'react';
-import { X } from 'lucide-react';
 import { toastStore } from '../lib/toast';
+import { Toast } from './ui/Toast';
 
 export function ToastViewport() {
   const items = useSyncExternalStore(toastStore.subscribe, toastStore.getSnapshot);
   if (items.length === 0) return null;
 
   return (
-    <div className="toast-viewport">
+    <div className="toast-viewport aha-ui-toast-viewport aha-ui-no-drag">
       {items.map((t) => (
-        <div
+        <Toast
           key={t.id}
+          kind={t.kind}
           className={`toast toast-${t.kind}`}
-          role={t.kind === 'error' ? 'alert' : 'status'}
+          textClassName="toast-text"
+          closeClassName="toast-close"
+          onDismiss={() => toastStore.dismiss(t.id)}
         >
-          <span className="toast-text">{t.text}</span>
-          <button
-            type="button"
-            className="toast-close"
-            onClick={() => toastStore.dismiss(t.id)}
-            aria-label="关闭提示"
-          >
-            <X size={13} aria-hidden="true" />
-          </button>
-        </div>
+          {t.text}
+        </Toast>
       ))}
     </div>
   );

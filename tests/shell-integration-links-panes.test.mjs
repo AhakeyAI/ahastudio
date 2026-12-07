@@ -619,14 +619,15 @@ test('StageWindowStore splitPane inherits live OSC 7 CWD and closePane closes on
 
   const oscUrl = await loadRendererTsModule(join(rootDir, 'src/lib/terminal-osc-tracker.ts'));
   const paneTreeUrl = await loadRendererTsModule(join(rootDir, 'src/lib/terminal-pane-tree.ts'));
+  const appearanceUrl = await loadRendererTsModule(join(rootDir, 'src/lib/terminal-appearance.ts'));
   const tsModUrl = ts.transpileModule(
     `const { Terminal, FitAddon, Unicode11Addon } = globalThis.__phase2Test;\n` +
       `import { createTerminalOscTracker } from ${JSON.stringify(oscUrl)};\n` +
+      `import { TERMINAL_FONT_FAMILY } from ${JSON.stringify(appearanceUrl)};\n` +
       (await readFile(join(rootDir, 'src/lib/terminal-session.ts'), 'utf8')).replace(/^import .*;\r?\n/gm, ''),
     { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } }
   ).outputText;
   const sessionUrl = `data:text/javascript;base64,${Buffer.from(tsModUrl).toString('base64')}`;
-  const appearanceUrl = await loadRendererTsModule(join(rootDir, 'src/lib/terminal-appearance.ts'));
   const storeSource = (await readFile(join(rootDir, 'src/lib/terminal-session-store.ts'), 'utf8'))
     .replace("'./terminal-session'", JSON.stringify(sessionUrl))
     .replace("'./terminal-appearance'", JSON.stringify(appearanceUrl));

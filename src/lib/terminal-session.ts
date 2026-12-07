@@ -5,6 +5,7 @@ import { Unicode11Addon } from '@xterm/addon-unicode11';
 import '@xterm/xterm/css/xterm.css';
 import type { TerminalRestoreEvent, TerminalScreenSnapshot } from '../types';
 import { createTerminalOscTracker } from './terminal-osc-tracker';
+import { TERMINAL_FONT_FAMILY } from './terminal-appearance';
 
 export interface PtyTerminalHandle {
   attach: (size: { rows: number; cols: number }) => Promise<
@@ -134,10 +135,10 @@ export class TerminalSession {
     this.element.className = 'terminal-session-surface';
     this.terminal = new Terminal({
       allowProposedApi: true, cursorBlink: true, cursorInactiveStyle: 'outline', scrollback: 5000,
-      fontFamily: '"Cascadia Mono", "Consolas", "Menlo", "Sarasa Mono SC", "Noto Sans Mono CJK SC", "Microsoft YaHei UI", "Microsoft YaHei", monospace',
+      fontFamily: TERMINAL_FONT_FAMILY,
       fontSize, theme,
       ...(minimumContrastRatio !== undefined ? { minimumContrastRatio } : {}),
-      fontWeight: '300', fontWeightBold: '400',
+      fontWeight: '400', fontWeightBold: '600',
     });
     this.terminal.loadAddon(this.fit);
     this.terminal.loadAddon(new Unicode11Addon());

@@ -22,7 +22,8 @@ Certain ported, adapted, or bundled components retain their original upstream co
   - `electron/ipc/launchable-file-type.ts`, `electron/ipc/linked-file-inspection.ts`
   - `electron/agent/agent-prompt-delivery.ts`, `electron/agent/program-status-osc.ts` (adapted portions)
   - `electron/orchestration/orchestration-task-display.ts` (plus orchestration patterns adapted from Orca's orchestration subsystem)
-  - `src/lib/terminal-appearance.ts` (Builtin Tango Light palette)
+  - `src/lib/document-theme.ts` (root `data-appearance` application and system-theme binding adapted from `src/renderer/src/lib/document-theme.ts`)
+  - `src/styles/tokens.css` (token layering, scrollbar recipes, and theme-transition lock adapted into plain CSS from `src/renderer/src/assets/main.css` and `docs/styleguide/**`)
   - `src/components/TerminalBrandIcons.tsx` (adapted SVG brand icon components)
   - `src/assets/cli-icons/antigravity.png`, `src/assets/cli-icons/grok.png`, `src/assets/cli-icons/qoder.png`
   - `electron/agent-drivers/jsonl-rpc.ts` (JSON-lines framing and call correlation adapted from `src/main/jsonl-rpc/peer.ts`, `peer-reply.ts`, and `src/main/acp/transport/acp-json-rpc-peer.ts`)
@@ -30,6 +31,7 @@ Certain ported, adapted, or bundled components retain their original upstream co
   - `electron/agent-drivers/pi/pi-session-driver.ts` (`pi --mode rpc` protocol, message/tool mapping, extension dialogs, and launch arguments adapted from `src/main/pi/rpc/**`)
   - `electron/agent-drivers/claude/claude-protocol.ts`, `claude-session-driver.ts` (Claude Code stream-json control protocol, model/settings parsing, permission mode fallback ladder, `can_use_tool` / `AskUserQuestion` handling, streamed thinking/text block reconciliation, image block ordering, and parent-session env scrubbing adapted from `src/main/claude/**`, `src/shared/agent-session/options/model-catalog/claude-model-list-probe.ts`, and `src/shared/agent-launch/startup/parent-agent-session-env.ts`)
   - `electron/agent-drivers/driver-capabilities.ts` (`terminalResumeArgs`, adapted from `src/shared/agent-launch/startup/agent-resume-argv.ts`)
+  - `src/components/ui/**` (`Dialog`, `Popover`, `DropdownMenu`, `ContextMenu`, `Tooltip`, `Button`, `Input`, `Badge`, `Card`, `Switch`, `Tabs`, `ShortcutChip`, `Toast`, `overlay-guard.ts`, `ui.css`: primitive behavior, IME-safe overlay Escape, no-drag floating surfaces, and visuals adapted into plain CSS from `src/renderer/src/components/ui/**`, `src/renderer/src/lib/text-input/ime/ime-overlay-escape.ts`, and `docs/styleguide/components.md`)
   - `tests/fixtures/orca-acp/*.jsonl`, `tests/fixtures/orca-pi/*.jsonl`, `tests/fixtures/orca-claude/*.jsonl` (recorded protocol sessions copied unchanged from `src/main/acp/fixtures/`, `src/main/pi/rpc/__fixtures__/`, and `src/main/claude/__fixtures__/`)
 
 ## 2. Visual Studio Code (`https://github.com/microsoft/vscode`)
@@ -68,6 +70,22 @@ Certain ported, adapted, or bundled components retain their original upstream co
   - `electron/ipc/agent-sessions.ts` (attachment paths stated in the message text, adapted from `packages/provider-core/src/server/attachmentPrompt.ts`)
   - `src/lib/turn-changes.ts` (changed-file tree and compact diff counts, adapted from `apps/web/src/lib/turnDiffTree.ts` and `apps/web/src/components/chat/DiffStatLabel.tsx`)
   - `src/components/agent-session/TurnChangesCard.tsx` (per-turn changed-files card, adapted from `apps/web/src/components/chat/ChangedFilesTree.tsx`)
+
+## 6. Catppuccin (`https://github.com/catppuccin/catppuccin`)
+
+- **License:** MIT License
+- **Copyright:** Copyright (c) 2021 Catppuccin
+- **Used in:**
+  - `src/styles/tokens.css` (Latte / Mocha seed colors)
+  - `src/lib/terminal-appearance.ts` (Latte / Mocha terminal ANSI palettes)
+  - Shiki `catppuccin-latte` / `catppuccin-mocha` themes (bundled by the `shiki` package)
+
+## 7. Geist (`https://github.com/vercel/geist-font`)
+
+- **License:** SIL Open Font License 1.1
+- **Copyright:** Copyright (c) 2023-2024 The Geist Project Authors (Vercel, in collaboration with basement.studio)
+- **Full license text:** See [src/assets/fonts/OFL.txt](./src/assets/fonts/OFL.txt)
+- **Bundled file:** `src/assets/fonts/Geist-Variable.woff2` (copied unchanged via Orca `src/renderer/src/assets/fonts/`)
 
 ---
 

@@ -40,8 +40,8 @@ test('development renderer scopes HMR access to the configured Vite origin', () 
 });
 
 test('native window background follows the active system theme', () => {
-  assert.equal(themeBackgroundColor(true), '#1c1c1e');
-  assert.equal(themeBackgroundColor(false), '#f2f2f7');
+  assert.equal(themeBackgroundColor(true), '#1E1E2E');
+  assert.equal(themeBackgroundColor(false), '#F2F5EF');
 });
 
 test('HTML fallback CSP does not narrow away the VAD blob worker', async () => {

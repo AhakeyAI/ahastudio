@@ -63,14 +63,9 @@
   border-radius: 8px;
   background: var(--workspace-surface);
   color: var(--workspace-ink);
-  box-shadow: 0 4px 16px -4px rgba(0, 0, 0, 0.14), 0 1px 3px rgba(0, 0, 0, 0.06);
+  box-shadow: var(--shadow-floating);
   box-sizing: border-box;
   animation: compact-select-in 100ms ease-out;
-}
-
-.local-terminal-workspace[data-appearance="dark"] .compact-select-menu {
-  border-color: rgba(255, 255, 255, 0.1);
-  box-shadow: 0 8px 24px -6px rgba(0, 0, 0, 0.52), 0 1px 3px rgba(0, 0, 0, 0.35);
 }
 
 @keyframes compact-select-in {

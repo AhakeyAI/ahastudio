@@ -2,30 +2,30 @@
 .swarm-panel,
 .swarm-dock,
 .swarm-member-session {
-  --sw-bg: var(--wrp-surface, var(--aha-bg-canvas, #fff));
-  --sw-surface: var(--wrp-surface-subtle, var(--aha-bg-surface, #f6f7f9));
-  --sw-raised: var(--wrp-surface, var(--aha-bg-raised, #fff));
-  --sw-line: var(--wrp-line, var(--aha-border-subtle, rgba(17, 20, 24, 0.08)));
-  --sw-line-strong: var(--wrp-border, var(--aha-border-strong, rgba(17, 20, 24, 0.16)));
-  --sw-ink: var(--wrp-ink, var(--aha-text-primary, #14171a));
-  --sw-ink-strong: var(--wrp-ink-strong, var(--aha-text-primary, #14171a));
-  --sw-muted: var(--wrp-muted, var(--aha-text-secondary, #5b6470));
-  --sw-faint: var(--aha-text-tertiary, #8a929c);
-  --sw-hover: var(--wrp-hover-soft, rgba(17, 20, 24, 0.05));
-  --sw-chip: var(--wrp-chip-bg, #ececec);
-  --sw-accent: var(--wrp-accent, var(--aha-info, #2563eb));
-  --sw-ok: var(--aha-run, #1f9d55);
-  --sw-ok-soft: var(--aha-run-soft, rgba(31, 157, 85, 0.12));
-  --sw-warn: var(--aha-attend, #d97706);
-  --sw-warn-soft: var(--aha-attend-soft, rgba(217, 119, 6, 0.12));
-  --sw-bad: var(--aha-danger, #d92d20);
-  --sw-bad-soft: var(--aha-danger-soft, rgba(217, 45, 32, 0.12));
-  --sw-info: var(--aha-info, #2563eb);
-  --sw-info-soft: var(--aha-info-soft, rgba(37, 99, 235, 0.12));
-  --sw-blind: #7c3aed;
-  --sw-blind-soft: rgba(124, 58, 237, 0.12);
-  --sw-mono: var(--wrp-mono, 'Cascadia Mono', 'Consolas', 'Menlo', monospace);
-  --sw-r: var(--aha-r-md, 10px);
+  --sw-bg: var(--wrp-surface, var(--bg-canvas));
+  --sw-surface: var(--wrp-surface-subtle, var(--bg-sidebar));
+  --sw-raised: var(--wrp-surface, var(--bg-surface));
+  --sw-line: var(--wrp-line, var(--border-subtle));
+  --sw-line-strong: var(--wrp-border, var(--border-strong));
+  --sw-ink: var(--wrp-ink, var(--ink-primary));
+  --sw-ink-strong: var(--wrp-ink-strong, var(--ink-strong));
+  --sw-muted: var(--wrp-muted, var(--ink-muted));
+  --sw-faint: var(--ink-faint);
+  --sw-hover: var(--wrp-hover-soft, var(--bg-hover-subtle));
+  --sw-chip: var(--wrp-chip-bg, var(--bg-hover));
+  --sw-accent: var(--wrp-accent, var(--accent));
+  --sw-ok: var(--status-success-ink);
+  --sw-ok-soft: var(--status-success-soft);
+  --sw-warn: var(--status-warning-ink);
+  --sw-warn-soft: var(--status-warning-soft);
+  --sw-bad: var(--status-danger-ink);
+  --sw-bad-soft: var(--status-danger-soft);
+  --sw-info: var(--status-info-ink);
+  --sw-info-soft: var(--status-info-soft);
+  --sw-blind: var(--accent-text);
+  --sw-blind-soft: var(--accent-soft);
+  --sw-mono: var(--wrp-mono, var(--font-mono));
+  --sw-r: var(--radius-md);
   --ws-surface: var(--sw-surface);
   --ws-raised: var(--sw-raised);
   --ws-line: var(--sw-line);
@@ -38,25 +38,7 @@
   color: var(--sw-ink);
 }
 
-.local-terminal-workspace[data-appearance="dark"] .swarm-panel,
-.local-terminal-workspace[data-appearance="dark"] .swarm-dock,
-.local-terminal-workspace[data-appearance="dark"] .swarm-member-session {
-  --sw-faint: #7c8490;
-  --sw-ok: #34c97a;
-  --sw-ok-soft: rgba(52, 201, 122, 0.16);
-  --sw-warn: #f5a524;
-  --sw-warn-soft: rgba(245, 165, 36, 0.16);
-  --sw-bad: #f87171;
-  --sw-bad-soft: rgba(248, 113, 113, 0.16);
-  --sw-info: #6cb0f6;
-  --sw-info-soft: rgba(108, 176, 246, 0.18);
-  --sw-blind: #c4b5fd;
-  --sw-blind-soft: rgba(196, 181, 253, 0.18);
-}
 
-.local-terminal-workspace[data-appearance="dark"] .swarm-btn.is-armed {
-  color: #0a1f14;
-}
 
 .swarm-panel { position: relative; display: flex; flex-direction: column; height: 100%; min-height: 0; background: var(--sw-bg); }
 .swarm-spacer { flex: 1 1 auto; }
@@ -104,7 +86,7 @@
 .swarm-btn:disabled { opacity: 0.5; cursor: default; }
 .swarm-btn.is-primary { background: var(--sw-ink-strong); border-color: var(--sw-ink-strong); color: var(--sw-bg); }
 .swarm-btn.is-primary:not(:disabled):hover { opacity: 0.9; }
-.swarm-btn.is-armed { background: var(--sw-ok); border-color: var(--sw-ok); color: #fff; }
+.swarm-btn.is-armed { background: var(--sw-ok); border-color: var(--sw-ok); color: var(--bg-canvas); }
 .swarm-mini-btn { display: inline-flex; align-items: center; gap: 3px; height: 22px; padding: 0 7px; border-radius: 6px; border: 1px solid var(--sw-line); background: var(--sw-raised); color: var(--sw-muted); font-size: 11px; cursor: pointer; white-space: nowrap; }
 .swarm-mini-btn:not(:disabled):hover { color: var(--sw-ink); border-color: var(--sw-line-strong); }
 .swarm-mini-btn:disabled { opacity: 0.45; cursor: default; }
@@ -121,7 +103,7 @@
 .swarm-search button { border: 0; background: none; color: var(--sw-muted); cursor: pointer; display: grid; }
 .swarm-segmented { display: inline-flex; padding: 2px; border-radius: 8px; background: var(--wrp-segmented-bg, var(--sw-chip)); }
 .swarm-segmented button { border: 0; background: transparent; padding: 3px 10px; border-radius: 6px; font-size: 12px; color: var(--sw-muted); cursor: pointer; white-space: nowrap; }
-.swarm-segmented button.is-active { background: var(--sw-raised); color: var(--sw-ink-strong); box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08); }
+.swarm-segmented button.is-active { background: var(--sw-raised); color: var(--sw-ink-strong); box-shadow: var(--shadow-xs); }
 .swarm-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--sw-faint); flex: none; }
 .swarm-dot.is-done { background: var(--sw-ok); }
 .swarm-dot.is-working { background: var(--sw-info); }
@@ -136,7 +118,7 @@
 .swarm-toggle { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--sw-muted); cursor: pointer; }
 .swarm-toggle input { position: absolute; opacity: 0; pointer-events: none; }
 .swarm-toggle span { position: relative; width: 26px; height: 15px; border-radius: 999px; background: var(--sw-line-strong); transition: background var(--aha-dur-fast, 120ms); }
-.swarm-toggle span::after { content: ''; position: absolute; top: 2px; left: 2px; width: 11px; height: 11px; border-radius: 50%; background: #fff; transition: transform var(--aha-dur-fast, 120ms); }
+.swarm-toggle span::after { content: ''; position: absolute; top: 2px; left: 2px; width: 11px; height: 11px; border-radius: 50%; background: var(--bg-surface); transition: transform var(--aha-dur-fast, 120ms); }
 .swarm-toggle input:checked + span { background: var(--sw-ok); }
 .swarm-toggle input:checked + span::after { transform: translateX(11px); }
 .swarm-panel select, .swarm-dock select { height: 26px; border-radius: 6px; border: 1px solid var(--sw-line); background: var(--sw-raised); color: var(--sw-ink); font-size: 12px; padding: 0 6px; }
@@ -290,8 +272,8 @@
 .swarm-hive-cell { cursor: pointer; }
 .swarm-hive-cell polygon { fill: var(--sw-surface); stroke: var(--sw-line-strong); stroke-width: 1.2; transition: fill var(--aha-dur-base, 200ms); }
 .swarm-hive-cell text { font-size: 9.5px; fill: var(--sw-ink); text-anchor: middle; }
-.swarm-hive-cell.is-coordinator polygon { fill: #1d1f22; stroke: #f2b632; stroke-width: 2; }
-.swarm-hive-cell.is-coordinator text { fill: #f2b632; }
+.swarm-hive-cell.is-coordinator polygon { fill: var(--ink-strong); stroke: var(--accent); stroke-width: 2; }
+.swarm-hive-cell.is-coordinator text { fill: var(--bg-canvas); }
 .swarm-hive-cell.is-done polygon { fill: var(--sw-ok-soft); stroke: var(--sw-ok); }
 .swarm-hive-cell.is-current polygon { fill: var(--sw-info-soft); stroke: var(--sw-accent); stroke-width: 2.4; }
 .swarm-hive-cell.is-spoke polygon { stroke: var(--sw-info); }
@@ -355,15 +337,15 @@
 .swarm-diff-head { display: flex; align-items: center; gap: 6px; font-size: 12px; padding: 4px 0 8px; }
 .swarm-diff-files { margin: 0 0 8px; padding: 0; list-style: none; font-size: 12px; }
 .swarm-diff-files li { display: flex; gap: 7px; padding: 2px 0; overflow-wrap: anywhere; }
-.swarm-diff-files code { flex: none; width: 18px; font-family: var(--sw-mono); font-size: 11px; color: var(--wrp-git-modified, #9a6700); }
-.swarm-diff-files code.is-A, .swarm-diff-files code.is-\? { color: var(--wrp-git-added, #1a7f37); }
-.swarm-diff-files code.is-D { color: var(--wrp-git-deleted, #cf222e); }
+.swarm-diff-files code { flex: none; width: 18px; font-family: var(--sw-mono); font-size: 11px; color: var(--wrp-git-modified); }
+.swarm-diff-files code.is-A, .swarm-diff-files code.is-\? { color: var(--wrp-git-added); }
+.swarm-diff-files code.is-D { color: var(--wrp-git-deleted); }
 .swarm-diff-body { margin: 0; padding: 6px 0; border-radius: 6px; border: 1px solid var(--sw-line); background: var(--sw-raised); font-family: var(--sw-mono); font-size: 11.5px; line-height: 1.5; overflow: auto; }
 .swarm-diff-body span { display: block; padding: 0 8px; white-space: pre; }
-.swarm-diff-body .is-add { background: var(--wrp-diff-add-bg, #e6ffec); }
-.swarm-diff-body .is-del { background: var(--wrp-diff-del-bg, #ffebe9); }
-.swarm-diff-body .is-hunk { background: var(--wrp-diff-hunk-bg, #f0f4fa); color: var(--wrp-diff-hunk-ink, #57606a); }
-.swarm-diff-body .is-file { background: var(--wrp-diff-file-bg, #f6f8fa); font-weight: 600; }
+.swarm-diff-body .is-add { background: var(--wrp-diff-add-bg); }
+.swarm-diff-body .is-del { background: var(--wrp-diff-del-bg); }
+.swarm-diff-body .is-hunk { background: var(--wrp-diff-hunk-bg); color: var(--wrp-diff-hunk-ink); }
+.swarm-diff-body .is-file { background: var(--wrp-diff-file-bg); font-weight: 600; }
 
 /* Coordinator conversation dock (middle column) */
 .swarm-dock { display: flex; flex-direction: column; gap: 6px; margin-bottom: 6px; min-width: 0; }
@@ -384,15 +366,15 @@
 .swarm-blueprint footer { display: flex; align-items: center; gap: 8px; margin-top: 8px; font-size: 11.5px; }
 /* The dock lives in the conversation column, outside the right panel: follow the workspace theme there. */
 .swarm-dock {
-  --sw-bg: var(--workspace-surface, var(--aha-bg-canvas, #fff));
-  --sw-surface: color-mix(in srgb, var(--workspace-ink, #14171a) 4%, var(--workspace-bg, #fff));
-  --sw-raised: var(--workspace-surface, var(--aha-bg-raised, #fff));
-  --sw-line: var(--workspace-line, var(--aha-border-subtle, rgba(17, 20, 24, 0.08)));
-  --sw-line-strong: color-mix(in srgb, var(--workspace-ink, #14171a) 16%, transparent);
-  --sw-ink: var(--workspace-ink, var(--aha-text-primary, #14171a));
-  --sw-ink-strong: var(--workspace-ink-strong, var(--aha-text-primary, #14171a));
-  --sw-muted: var(--workspace-muted, var(--aha-text-secondary, #5b6470));
-  --sw-chip: color-mix(in srgb, var(--workspace-ink, #14171a) 8%, transparent);
+  --sw-bg: var(--workspace-surface);
+  --sw-surface: color-mix(in srgb, var(--ink-primary) 4%, var(--bg-canvas));
+  --sw-raised: var(--workspace-surface);
+  --sw-line: var(--workspace-line);
+  --sw-line-strong: color-mix(in srgb, var(--ink-primary) 16%, transparent);
+  --sw-ink: var(--workspace-ink);
+  --sw-ink-strong: var(--workspace-ink-strong);
+  --sw-muted: var(--workspace-muted);
+  --sw-chip: color-mix(in srgb, var(--ink-primary) 8%, transparent);
 }
 .swarm-gate-chat-hint { font-size: 11px; }
 

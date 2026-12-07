@@ -5,9 +5,9 @@ import { bundledThemes } from 'shiki/themes';
 
 export type CodeHighlightAppearance = 'light' | 'dark';
 
-export const CODE_HIGHLIGHT_THEMES: Record<CodeHighlightAppearance, 'light-plus' | 'dark-plus'> = {
-  light: 'light-plus',
-  dark: 'dark-plus',
+export const CODE_HIGHLIGHT_THEMES: Record<CodeHighlightAppearance, 'catppuccin-latte' | 'catppuccin-mocha'> = {
+  light: 'catppuccin-latte',
+  dark: 'catppuccin-mocha',
 };
 export const CODE_HIGHLIGHT_THEME = CODE_HIGHLIGHT_THEMES.light;
 export const CODE_HIGHLIGHT_MAX_LINE_LENGTH = 1500;

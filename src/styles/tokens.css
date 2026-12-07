@@ -1,0 +1,329 @@
+/* ==========================================================================
+   AhaStudio design tokens: the single authoritative theme layer.
+   Rules live in docs/UI-STYLEGUIDE.md. The theme is selected only by
+   <html data-appearance="light|dark"> (set by src/lib/document-theme.ts).
+   Four seed colors drive everything; surfaces, borders, hover and soft
+   tints are derived with color-mix() so presets/custom seeds stay coherent.
+   ========================================================================== */
+
+@font-face {
+  font-family: 'Geist';
+  src: url('../assets/fonts/Geist-Variable.woff2') format('woff2');
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
+
+:root,
+:root[data-appearance="light"] {
+  color-scheme: light;
+
+  /* ---- Seeds (Catppuccin custom light) ---- */
+  --seed-accent: #8839EF;
+  --seed-bg: #F2F5EF;
+  --seed-fg: #4C4F69;
+  --seed-user-bubble: #DCE0E8;
+
+  /* ---- Surfaces ---- */
+  --bg-canvas: var(--seed-bg);
+  --bg-sidebar: color-mix(in srgb, var(--seed-fg) 4.5%, var(--seed-bg));
+  --bg-chrome: var(--bg-sidebar);
+  --bg-surface: color-mix(in srgb, #FFFFFF 72%, var(--seed-bg));
+  --bg-popover: var(--bg-surface);
+  --bg-input: var(--bg-surface);
+  --bg-hover: color-mix(in srgb, var(--seed-fg) 7%, transparent);
+  --bg-hover-subtle: color-mix(in srgb, var(--seed-fg) 4%, transparent);
+  --bg-selected: color-mix(in srgb, var(--seed-fg) 10%, transparent);
+  --bg-code: color-mix(in srgb, var(--seed-fg) 4%, var(--bg-canvas));
+
+  /* ---- Ink ---- */
+  --ink-primary: var(--seed-fg);
+  --ink-strong: #36384E;
+  --ink-muted: #6C6F85;
+  --ink-faint: #8C8FA1;
+
+  /* ---- Accent ---- */
+  --accent: var(--seed-accent);
+  --accent-ink: #FFFFFF;
+  --accent-hover: color-mix(in srgb, var(--accent) 88%, #000000);
+  --accent-soft: color-mix(in srgb, var(--accent) 12%, var(--bg-canvas));
+  --accent-text: color-mix(in srgb, var(--accent) 86%, var(--ink-strong));
+  --focus-ring: color-mix(in srgb, var(--accent) 70%, transparent);
+  --chat-user-bubble: var(--seed-user-bubble);
+
+  /* ---- Borders ---- */
+  --border-subtle: color-mix(in srgb, var(--seed-fg) 11%, transparent);
+  --border-strong: color-mix(in srgb, var(--seed-fg) 20%, transparent);
+
+  /* ---- Semantic state (state only, never decoration) ---- */
+  --status-success: #40A02B;
+  --status-warning: #DF8E1D;
+  --status-danger: #D20F39;
+  --status-info: #1E66F5;
+  --status-soft-pct: 12%;
+
+  /* ---- Elevation: exactly three tiers ---- */
+  --shadow-xs: 0 1px 2px rgb(76 79 105 / 0.08);
+  --shadow-floating: 0 10px 28px rgb(76 79 105 / 0.16), 0 2px 6px rgb(76 79 105 / 0.06);
+
+  /* ---- Tooltip / inverted chip ---- */
+  --tooltip-bg: var(--ink-strong);
+  --tooltip-ink: var(--seed-bg);
+  --tooltip-border: transparent;
+
+  /* ---- Scrollbars ---- */
+  --scrollbar-thumb: color-mix(in srgb, var(--ink-muted) 28%, transparent);
+  --scrollbar-thumb-hover: color-mix(in srgb, var(--ink-muted) 48%, transparent);
+  --scrollbar-thumb-active: color-mix(in srgb, var(--ink-primary) 36%, transparent);
+
+  /* ---- Git decorations ---- */
+  --git-modified: #B07112;
+  --git-added: var(--status-success);
+  --git-deleted: var(--status-danger);
+  --git-renamed: var(--status-info);
+  --git-conflict: #CC5C0E;
+  --diff-add-bg: color-mix(in srgb, var(--status-success) 12%, var(--bg-canvas));
+  --diff-add-ln-bg: color-mix(in srgb, var(--status-success) 20%, var(--bg-canvas));
+  --diff-del-bg: color-mix(in srgb, var(--status-danger) 10%, var(--bg-canvas));
+  --diff-del-ln-bg: color-mix(in srgb, var(--status-danger) 17%, var(--bg-canvas));
+}
+
+:root[data-appearance="dark"] {
+  color-scheme: dark;
+
+  /* ---- Seeds (Catppuccin Mocha) ---- */
+  --seed-accent: #CBA6F7;
+  --seed-bg: #1E1E2E;
+  --seed-fg: #CDD6F4;
+  --seed-user-bubble: #313244;
+
+  --bg-sidebar: color-mix(in srgb, #000000 20%, var(--seed-bg));
+  --bg-surface: color-mix(in srgb, var(--seed-fg) 5%, var(--seed-bg));
+  --bg-hover: color-mix(in srgb, var(--seed-fg) 8%, transparent);
+  --bg-hover-subtle: color-mix(in srgb, var(--seed-fg) 5%, transparent);
+  --bg-selected: color-mix(in srgb, var(--seed-fg) 12%, transparent);
+  --bg-code: color-mix(in srgb, #000000 14%, var(--bg-canvas));
+
+  --ink-strong: #E6ECFF;
+  --ink-muted: #A6ADC8;
+  --ink-faint: #7F849C;
+
+  --accent-ink: #1E1E2E;
+  --accent-hover: color-mix(in srgb, var(--accent) 86%, #FFFFFF);
+  --accent-soft: color-mix(in srgb, var(--accent) 16%, var(--bg-canvas));
+  --accent-text: var(--accent);
+
+  --border-subtle: rgb(205 214 244 / 0.09);
+  --border-strong: rgb(205 214 244 / 0.18);
+
+  --status-success: #A6E3A1;
+  --status-warning: #F9E2AF;
+  --status-danger: #F38BA8;
+  --status-info: #89B4FA;
+  --status-soft-pct: 16%;
+
+  --shadow-xs: 0 1px 2px rgb(0 0 0 / 0.32);
+  --shadow-floating: 0 12px 32px rgb(0 0 0 / 0.48), 0 2px 8px rgb(0 0 0 / 0.28);
+
+  --tooltip-bg: #313244;
+  --tooltip-ink: var(--ink-strong);
+  --tooltip-border: var(--border-strong);
+
+  --git-modified: #F9E2AF;
+  --git-conflict: #FAB387;
+  --diff-add-bg: color-mix(in srgb, var(--status-success) 12%, var(--bg-canvas));
+  --diff-add-ln-bg: color-mix(in srgb, var(--status-success) 20%, var(--bg-canvas));
+  --diff-del-bg: color-mix(in srgb, var(--status-danger) 12%, var(--bg-canvas));
+  --diff-del-ln-bg: color-mix(in srgb, var(--status-danger) 20%, var(--bg-canvas));
+}
+
+:root {
+  /* State tints and text-safe inks. Light status hues are too bright for small
+     text on the pale canvas, so their ink variant is pulled toward --ink-strong. */
+  --status-success-soft: color-mix(in srgb, var(--status-success) var(--status-soft-pct), var(--bg-canvas));
+  --status-warning-soft: color-mix(in srgb, var(--status-warning) var(--status-soft-pct), var(--bg-canvas));
+  --status-danger-soft: color-mix(in srgb, var(--status-danger) var(--status-soft-pct), var(--bg-canvas));
+  --status-info-soft: color-mix(in srgb, var(--status-info) var(--status-soft-pct), var(--bg-canvas));
+  --status-success-ink: color-mix(in srgb, var(--status-success) 78%, var(--ink-strong));
+  --status-warning-ink: color-mix(in srgb, var(--status-warning) 62%, var(--ink-strong));
+  --status-danger-ink: color-mix(in srgb, var(--status-danger) 86%, var(--ink-strong));
+  --status-info-ink: color-mix(in srgb, var(--status-info) 86%, var(--ink-strong));
+
+  /* ---- Shape ---- */
+  --radius-xs: 4px;
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+  --radius-pill: 999px;
+
+  /* ---- Typography ---- */
+  --font-sans: 'Geist', -apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', 'PingFang SC', 'Microsoft YaHei UI', 'Microsoft YaHei', 'Noto Sans SC', sans-serif;
+  --font-mono: 'Cascadia Mono', 'SF Mono', SFMono-Regular, ui-monospace, Menlo, Consolas, 'Sarasa Mono SC', 'Noto Sans Mono CJK SC', 'Microsoft YaHei UI', monospace;
+  --fs-body: 14px;
+  --fs-dense: 13px;
+  --fs-meta: 12px;
+  --fs-label: 11px;
+
+  /* ---- Motion ---- */
+  --ease-standard: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --dur-fast: 120ms;
+  --dur-base: 200ms;
+  --loading-reveal-delay: 200ms;
+
+  /* ---- Legacy aliases (styles.css / aha-ui.css generation). Migrate callers, then delete. ---- */
+  --surface-0: var(--bg-canvas);
+  --surface-1: var(--bg-surface);
+  --surface-2: var(--bg-surface);
+  --surface-3: var(--bg-hover);
+  --surface-glass: color-mix(in srgb, var(--bg-surface) 86%, transparent);
+  --surface-input: var(--bg-input);
+  --text-1: var(--ink-primary);
+  --text-2: var(--ink-primary);
+  --text-3: var(--ink-muted);
+  --border-1: var(--border-subtle);
+  --border-2: var(--border-strong);
+  --accent-glow: color-mix(in srgb, var(--accent) 30%, transparent);
+  --danger: var(--status-danger);
+  --danger-soft: var(--status-danger-soft);
+  --danger-result-soft: var(--status-danger-soft);
+  --warn: var(--status-warning);
+  --success: var(--status-success);
+  --success-soft: var(--status-success-soft);
+  --shadow-card: var(--shadow-xs);
+  --shadow-soft: var(--shadow-xs);
+  --shadow-lg: var(--shadow-floating);
+  --transition: 180ms cubic-bezier(0.4, 0, 0.2, 1);
+  --bg-app: var(--bg-canvas);
+  --bg-stage: var(--bg-surface);
+  --bg-tile: var(--bg-surface);
+  --bg-elevated: var(--bg-surface);
+  --bg-glass: var(--surface-glass);
+  --bg-panel: var(--bg-sidebar);
+  --bg-primary: var(--bg-canvas);
+  --bg-secondary: var(--bg-surface);
+  --bg-tertiary: var(--bg-surface);
+  --border-soft: var(--border-subtle);
+  --text-primary: var(--ink-primary);
+  --text-secondary: var(--ink-primary);
+  --text-muted: var(--ink-muted);
+
+  /* Legacy --aha-* names (aha-tokens.css generation). */
+  --aha-accent: var(--accent);
+  --aha-accent-soft: var(--accent-soft);
+  --aha-run: var(--status-success);
+  --aha-run-soft: var(--status-success-soft);
+  --aha-attend: var(--status-warning);
+  --aha-attend-soft: var(--status-warning-soft);
+  --aha-danger: var(--status-danger);
+  --aha-danger-soft: var(--status-danger-soft);
+  --aha-info: var(--status-info);
+  --aha-info-soft: var(--status-info-soft);
+  --aha-quota-ok: var(--status-success);
+  --aha-quota-warn: var(--status-warning);
+  --aha-quota-crit: var(--status-danger);
+  --aha-bg-canvas: var(--bg-canvas);
+  --aha-bg-surface: var(--bg-sidebar);
+  --aha-bg-raised: var(--bg-surface);
+  --aha-bg-overlay: var(--surface-glass);
+  --aha-border-subtle: var(--border-subtle);
+  --aha-border-strong: var(--border-strong);
+  --aha-text-primary: var(--ink-primary);
+  --aha-text-secondary: var(--ink-muted);
+  --aha-text-tertiary: var(--ink-faint);
+  --aha-r-sm: var(--radius-sm);
+  --aha-r-md: var(--radius-md);
+  --aha-r-lg: var(--radius-lg);
+  --aha-r-xl: 18px;
+  --aha-r-pill: var(--radius-pill);
+  --aha-shadow-card: var(--shadow-xs);
+  --aha-shadow-overlay: var(--shadow-floating);
+  --aha-shadow-modal: var(--shadow-floating);
+  --aha-ease-standard: var(--ease-standard);
+  --aha-ease-emphasis: cubic-bezier(0.34, 1.3, 0.4, 1);
+  --aha-dur-fast: var(--dur-fast);
+  --aha-dur-base: var(--dur-base);
+  --aha-dur-slow: 300ms;
+  --aha-dur-hold: 800ms;
+  --aha-fs-display: 24px;
+  --aha-fs-h1: 18px;
+  --aha-fs-h2: 15px;
+  --aha-fs-body: var(--fs-dense);
+  --aha-fs-caption: var(--fs-meta);
+  --aha-fs-micro: var(--fs-label);
+  --aha-fs-mono: var(--fs-meta);
+}
+
+/* ---- Preflight ---- */
+*, *::before, *::after { box-sizing: border-box; }
+
+html, body, #root {
+  height: 100%;
+  margin: 0;
+  overflow: hidden;
+  background: var(--bg-canvas);
+  color: var(--ink-primary);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+}
+
+button {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+/* Zero specificity so any component :disabled rule wins. */
+:where(button:disabled) { cursor: default; opacity: 0.45; }
+
+input, select, textarea { font: inherit; color: inherit; }
+
+/* ---- Numbers that tick must not shift layout ---- */
+.tnum, .aha-tnum {
+  font-feature-settings: 'tnum';
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---- Theme swap lock: theme-variable transitions desynchronise the palette swap. ---- */
+.theme-transition-disabled *,
+.theme-transition-disabled *::before,
+.theme-transition-disabled *::after {
+  transition: none !important;
+}
+
+/* ---- Scrollbars: exactly three recipes (ported from Orca, MIT). ----
+   Only ::-webkit-scrollbar is used: setting the standard scrollbar-width /
+   scrollbar-color properties makes Chromium ignore these pseudo-elements. */
+/* 1. Default: every scroll container in the app. */
+::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar-track, ::-webkit-scrollbar-corner { background: transparent; }
+::-webkit-scrollbar-thumb {
+  min-height: 28px;
+  border: 3px solid transparent;
+  border-radius: var(--radius-pill);
+  background: var(--scrollbar-thumb);
+  background-clip: padding-box;
+}
+::-webkit-scrollbar-thumb:hover { background-color: var(--scrollbar-thumb-hover); }
+::-webkit-scrollbar-thumb:active { background-color: var(--scrollbar-thumb-active); }
+
+/* 2. Editor / terminal / diff panes: wider grab target. */
+.scrollbar-editor::-webkit-scrollbar, .xterm .xterm-viewport::-webkit-scrollbar { width: 14px; height: 14px; }
+
+/* 3. Sidebar: thumb only while hovered, no gutter while it fits. */
+.scrollbar-sidebar::-webkit-scrollbar { width: 8px; }
+.scrollbar-sidebar::-webkit-scrollbar-thumb { background-color: transparent; border-width: 3px 0; }
+.scrollbar-sidebar:hover::-webkit-scrollbar-thumb { background-color: var(--scrollbar-thumb); }
+.scrollbar-sidebar:hover::-webkit-scrollbar-thumb:hover { background-color: var(--scrollbar-thumb-hover); }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    scroll-behavior: auto !important;
+  }
+}

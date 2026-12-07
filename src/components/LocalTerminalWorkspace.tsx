@@ -25,6 +25,7 @@ import {
   Terminal,
 } from 'lucide-react';
 import { useStageWindows } from '../hooks/useStageWindows';
+import { toast } from '../lib/toast';
 import { agentStatusClient } from '../lib/agent-status-client';
 import {
   agentStatusLabel,
@@ -139,7 +140,6 @@ export function LocalTerminalWorkspace({
   const [defaultCwd, setDefaultCwd] = useState<string>();
   const [searchOpen, setSearchOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
-  const [toast, setToast] = useState<string | null>(null);
   const [pendingClosePane, setPendingClosePane] = useState<{ windowId: string; leafId: string } | null>(null);
   const [rightPanel, setRightPanel] = useState(() => localStorage.getItem('aha.rightPanel.open') === '1');
   const [workstreamNavRequest, setWorkstreamNavRequest] = useState<WorkstreamRightNavRequest | null>(null);
@@ -155,7 +155,6 @@ export function LocalTerminalWorkspace({
   const workstreamState = useSyncExternalStore(workstreamClient.subscribe, workstreamClient.getSnapshot);
   const workstreamSnapshot = workstreamState.snapshot;
   const activeWorkstream = workstreamSnapshot?.workstreams.find((ws) => ws.id === workstreamSnapshot.activeWorkstreamId) ?? null;
-  const appearance = terminalSessionStore.getAppearance();
   const windows = stage.windows.filter((win) => win.localCliId);
   const windowLineage = buildSidebarWindowLineage(windows, defaultCwd);
   const effectiveFolderByWinId = new Map(
@@ -294,12 +293,6 @@ export function LocalTerminalWorkspace({
     }
   }, [active, activeLeafIds, pendingClosePane, pendingLeafState]);
 
-  useEffect(() => {
-    if (!toast) return;
-    const timer = setTimeout(() => setToast(null), 3200);
-    return () => clearTimeout(timer);
-  }, [toast]);
-
   // Looking at a pane counts as reading it; acknowledge once the app window has focus.
   useEffect(() => {
     if (!activePtyId || !activeAgent?.unread) return;
@@ -329,7 +322,7 @@ export function LocalTerminalWorkspace({
       const hit = findLeafByPtyId(ptyId);
       if (!hit) return;
       const folder = windowFolder(hit.win);
-      setToast(`${folder ? `${folderName(folder)} · ` : ''}${hit.win.title}：${message}`);
+      toast.info(`${folder ? `${folderName(folder)} · ` : ''}${hit.win.title}：${message}`);
     },
   };
 
@@ -574,7 +567,7 @@ export function LocalTerminalWorkspace({
   );
 
   const handleNotify = useCallback((message: string) => {
-    setToast(message);
+    toast.info(message);
   }, []);
 
   const requestClosePane = useCallback(
@@ -702,7 +695,6 @@ export function LocalTerminalWorkspace({
   return (
     <div
       className="local-terminal-workspace"
-      data-appearance={appearance}
       data-sidebar={sidebar}
       data-right-panel={rightPanel}
       style={{ '--right-panel-width': rightPanel ? `${rightWidth}px` : '0px' } as CSSProperties}
@@ -1080,11 +1072,6 @@ export function LocalTerminalWorkspace({
                 关闭并终止 (Ctrl+Shift+W)
               </button>
             </div>
-          </div>
-        )}
-        {toast && (
-          <div className="terminal-workspace-toast" role="status">
-            {toast}
           </div>
         )}
       </main>

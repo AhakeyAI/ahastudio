@@ -6,6 +6,7 @@
 import { ipcMain, BrowserWindow, app, shell, nativeTheme } from 'electron';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { themeBackgroundColor } from '../renderer-security.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -27,7 +28,7 @@ export function normalizeSettingsSection(value: unknown): SettingsSection | null
 }
 
 function getThemeBackgroundColor(): string {
-  return nativeTheme.shouldUseDarkColors ? '#1c1c1e' : '#f2f2f7';
+  return themeBackgroundColor(nativeTheme.shouldUseDarkColors);
 }
 
 function createSettingsWindow(focus?: SettingsSection | null): BrowserWindow {
