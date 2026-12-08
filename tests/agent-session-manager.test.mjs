@@ -297,6 +297,7 @@ test('an approval waits in the timeline for the person and is delivered once', a
   await manager.send(session.id, { text: 'ASK_FOR_APPROVAL' });
   const approval = await until(() => turns(session.id)[0].items.find((item) => item.kind === 'approval'));
   assert.deepEqual([approval.status, approval.tool, approval.input], ['pending', 'commandExecution', 'Get-Location']);
+  assert.deepEqual(approval.presentation, { isCommand: true }, 'the card knows the input is the command itself');
   assert.equal(status(session.id), 'running');
 
   assert.equal(manager.respond(session.id, approval.approvalId, true), true);

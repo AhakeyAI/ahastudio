@@ -1087,6 +1087,11 @@ export type WorkerTimelineItem =
       reason: string | null;
       status: WorkerTimelineApprovalStatus;
       resolution: string | null;
+      /** Mirrors WorkerTimelineApprovalPresentation; absent for older items. */
+      presentation?: {
+        isCommand?: boolean; displayName?: string; decisionReason?: string; matchedAskRule?: string;
+        paths?: string[]; dangerouslyDisableSandbox?: boolean; personOnly?: boolean;
+      };
     })
   | (WorkerTimelineItemBase & { kind: 'message'; status: WorkerTimelineItemStatus; role: 'assistant' | 'user'; text: string })
   | (WorkerTimelineItemBase & { kind: 'notice'; level: 'info' | 'warning' | 'error'; text: string })
@@ -1271,6 +1276,8 @@ export interface SwarmMemberView {
   readOnly: boolean;
   /** Older main processes omit it. `full-auto`: runs on its own inside its worktree. */
   policy?: AgentSessionPolicy;
+  /** Mirrors WorkerAutonomyTier: what the member may do unasked; older main processes omit it. */
+  tier?: 'read-only' | 'ask' | 'accept-edits' | 'autonomous';
   workspaceMode: 'worktree' | 'inherit';
   cwd: string;
   worktreePath: string | null;

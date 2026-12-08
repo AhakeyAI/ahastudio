@@ -1,5 +1,5 @@
 import type {
-  AgentDriverId, AgentDriverSummary, AgentSessionInfo, AgentSessionPolicy, CodexModelOption, CodexRateLimits, CodexSkillOption,
+  AgentDriverId, AgentDriverSummary, AgentPermissionState, AgentSessionInfo, AgentSessionPolicy, CodexModelOption, CodexRateLimits, CodexSkillOption,
 } from '../types';
 
 const STANDALONE_ID = /^agent-session-[a-f0-9-]{36}$/;
@@ -42,7 +42,7 @@ export const agentSessionClient = {
     };
   },
   getSnapshot: () => sessions,
-  async create(opts: { cwd?: string; policy: AgentSessionPolicy; provider?: AgentDriverId }): Promise<
+  async create(opts: { cwd?: string; policy: AgentSessionPolicy; permission?: AgentPermissionState; provider?: AgentDriverId }): Promise<
     { ok: true; session: AgentSessionInfo } | { ok: false; error: string }
   > {
     const api = window.vibeMeet?.agentSessions;

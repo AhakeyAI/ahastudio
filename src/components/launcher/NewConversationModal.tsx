@@ -5,14 +5,17 @@
 
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent } from 'react';
 import { ChevronDown, ChevronRight, FolderOpen, FolderPlus, Search } from 'lucide-react';
-import { POLICY_LABELS } from '../../lib/agent-session-client';
+import {
+  AGENT_PERMISSION_CHOICES, PERMISSION_CHOICE_LABELS, READ_ONLY_DESCRIPTION, READ_ONLY_LABEL, isUnsandboxedChoice,
+  permissionChoiceDescription, sessionPermissionSupport,
+} from '../../lib/agent-permissions';
+import { agentPermissionsClient } from '../../lib/agent-permissions-client';
 import {
   launcherAgents,
   launcherCatalog,
   launcherPrefs,
   resolveDefaultAgent,
-  resolveLaunchPolicy,
-  staticDriverPolicies,
+  resolveLaunchPermission,
 } from '../../lib/launcher-catalog';
 import { composerFocusRequests, launchDesktopSession, launchShell, launchTerminalAgent } from '../../lib/launch-actions';
 import {
@@ -29,7 +32,7 @@ import { isSamePath } from '../../lib/git-panel-model';
 import { folderName } from '../../lib/session-title';
 import { workstreamClient } from '../../lib/workstream-client';
 import { getWorkstreamTransport } from '../../lib/workstream-transport';
-import type { AgentSessionPolicy, Workstream } from '../../types';
+import type { AgentPermissionState, Workstream } from '../../types';
 import {
   Badge,
   Button,
@@ -48,6 +51,7 @@ import {
   DropdownMenuTrigger,
   Input,
   ShortcutChip,
+  Switch,
   Tabs,
   TabsContent,
   TabsList,
@@ -156,10 +160,17 @@ function NewConversationBody({
   const sessionAgent = sessionAgents.find((agent) => agent.id === sessionCli) ?? null;
   const [wantedSurface, setWantedSurface] = useState<SessionSurfaceChoice>(prefs.defaultSessionSurface);
   const surface = resolveSessionSurface(sessionAgent, wantedSurface);
-  const [wantedPolicy, setWantedPolicy] = useState<AgentSessionPolicy>('workspace-write');
+  // Null until the person picks: the conversation then starts on the stored default for the agent.
+  const [wantedPermission, setWantedPermission] = useState<AgentPermissionState | null>(null);
+  const permissionSettings = useSyncExternalStore(agentPermissionsClient.subscribe, agentPermissionsClient.getSnapshot);
   const driverId = sessionAgent?.desktop ? sessionAgent.driverId : null;
-  const policies = driverId ? sessionAgent?.capabilities?.policies ?? staticDriverPolicies(driverId) : [];
-  const policy = driverId ? resolveLaunchPolicy(driverId, sessionAgent?.capabilities, wantedPolicy) : wantedPolicy;
+  const permissionSupport = driverId ? sessionPermissionSupport({ provider: driverId, capabilities: sessionAgent?.capabilities ?? null }) : null;
+  const launchPermission = driverId
+    ? resolveLaunchPermission(driverId, sessionAgent?.capabilities, permissionSettings, wantedPermission).permission
+    : null;
+  const permissionModes = permissionSupport
+    ? AGENT_PERMISSION_CHOICES.filter((choice) => permissionSupport.permissionModes.includes(choice))
+    : [];
   const canLaunch = surface === 'shell' || Boolean(sessionAgent?.installed && (surface === 'desktop' ? sessionAgent.desktop : sessionAgent.terminal));
 
   const toggleRepo = (path: string, on: boolean) =>
@@ -229,7 +240,7 @@ function NewConversationBody({
       } else if (surface === 'terminal' && sessionAgent) {
         await launchTerminalAgent(sessionAgent, cwd);
       } else if (driverId) {
-        const res = await launchDesktopSession({ provider: driverId, ...(cwd ? { cwd } : {}), policy });
+        const res = await launchDesktopSession({ provider: driverId, ...(cwd ? { cwd } : {}), ...(launchPermission ? { permission: launchPermission } : {}) });
         if (!res.ok) return setError(res.error);
       }
       if (surface !== 'shell' && surface !== prefs.defaultSessionSurface) launcherPrefs.update({ defaultSessionSurface: surface });
@@ -440,23 +451,44 @@ function NewConversationBody({
             </div>
           </section>
 
-          {surface === 'desktop' && policies.length > 0 && (
+          {surface === 'desktop' && launchPermission && permissionSupport && (
             <section className="ncm-field">
               <span className="ncm-label" id="ncm-policy-label">权限</span>
-              <div className="ncm-pills" role="radiogroup" aria-labelledby="ncm-policy-label">
-                {policies.map((value) => (
-                  <button
-                    key={value}
-                    type="button"
-                    role="radio"
-                    aria-checked={policy === value}
-                    className="ncm-pill"
-                    onClick={() => setWantedPolicy(value)}
-                  >
-                    {POLICY_LABELS[value]}
-                  </button>
-                ))}
+              <div className="ncm-permission">
+                {permissionSupport.asksNoApprovals ? (
+                  <Badge tone="warning" title="这个 Agent 执行工具前不会询问，可以打开只读保护限制它">无审批提示</Badge>
+                ) : (
+                  <div className="ncm-pills" role="radiogroup" aria-labelledby="ncm-policy-label">
+                    {permissionModes.map((value) => (
+                      <button
+                        key={value}
+                        type="button"
+                        role="radio"
+                        aria-checked={launchPermission.permissionMode === value}
+                        className={`ncm-pill${isUnsandboxedChoice(value, driverId) ? ' is-warning' : ''}`}
+                        title={permissionChoiceDescription(value, driverId)}
+                        onClick={() => setWantedPermission({ permissionMode: value, readOnly: launchPermission.readOnly })}
+                      >
+                        {PERMISSION_CHOICE_LABELS[value]}
+                      </button>
+                    ))}
+                  </div>
+                )}
+                {permissionSupport.supportsReadOnly && (
+                  <label className="ncm-readonly" title={READ_ONLY_DESCRIPTION}>
+                    <Switch
+                      size="sm"
+                      checked={launchPermission.readOnly}
+                      aria-label={READ_ONLY_LABEL}
+                      onCheckedChange={(readOnly) => setWantedPermission({ ...launchPermission, readOnly })}
+                    />
+                    <span>{READ_ONLY_LABEL}</span>
+                  </label>
+                )}
               </div>
+              <span className="ncm-permission-desc">
+                {launchPermission.readOnly ? READ_ONLY_DESCRIPTION : permissionChoiceDescription(launchPermission.permissionMode, driverId)}
+              </span>
             </section>
           )}
         </TabsContent>

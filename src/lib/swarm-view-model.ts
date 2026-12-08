@@ -340,3 +340,32 @@ export function formatDuration(ms: number): string {
   const m = Math.floor((s % 3600) / 60);
   return h > 0 ? `${h}h ${m}m` : `${m}m ${s % 60}s`;
 }
+
+export type MemberAutonomyTier = NonNullable<SwarmMemberView['tier']>;
+
+export const MEMBER_TIER_LABELS: Record<MemberAutonomyTier, string> = {
+  'read-only': '只读',
+  ask: '只读命令免审',
+  'accept-edits': '自动编辑',
+  autonomous: '自主执行',
+};
+
+const MEMBER_TIER_TITLES: Record<MemberAutonomyTier, string> = {
+  'read-only': '只读取和规划，不改动文件',
+  ask: '只有只读命令自动通过，其余操作交给你确认',
+  'accept-edits': '自己 worktree 内的文件编辑自动通过，命令仍交给你确认',
+  autonomous: '在自己的 worktree 内自动执行，无需审批；越界写、宿主负责的 Git 操作会被拒绝',
+};
+
+/**
+ * The member's permission chip: its effective tier from the host, or (older hosts) the legacy
+ * policy. Null when neither is reported, and for read-only members whose 只读 chip already shows.
+ */
+export function memberTierBadge(member: Pick<SwarmMemberView, 'tier' | 'policy' | 'readOnly'>): {
+  tier: MemberAutonomyTier; label: string; title: string; autonomous: boolean;
+} | null {
+  const tier: MemberAutonomyTier | null = member.tier
+    ?? (member.policy === 'full-auto' ? 'autonomous' : member.policy === 'read-only' ? 'read-only' : member.policy ? 'accept-edits' : null);
+  if (!tier) return null;
+  return { tier, label: MEMBER_TIER_LABELS[tier], title: `继承自主对话的权限上限：${MEMBER_TIER_TITLES[tier]}`, autonomous: tier === 'autonomous' };
+}

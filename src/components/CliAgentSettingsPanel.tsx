@@ -5,7 +5,9 @@ import type {
   OrchestrationSettings,
   OrchestrationSettingsPatch,
 } from '../types';
+import { isPermissionAgentId } from '../lib/agent-permissions';
 import { AgentHooksPanel } from './AgentHooksPanel';
+import { AgentPermissionRow, AgentPermissionsSettingsSection, useAgentPermissionsSettings } from './AgentPermissionsSettingsSection';
 import { SwarmSettingsPanel } from './SwarmSettingsPanel';
 import { CodexRuntimePanel } from './CodexRuntimePanel';
 import { SpinnerFrame } from './ui';
@@ -25,6 +27,7 @@ export function CliAgentSettingsPanel() {
   const [orchSettings, setOrchSettings] = useState<OrchestrationSettings>({});
   const [orchSaving, setOrchSaving] = useState(false);
   const [orchError, setOrchError] = useState<string | null>(null);
+  const permissions = useAgentPermissionsSettings();
 
   const loadOrchestrationSettings = useCallback(async () => {
     if (!orchApi) return;
@@ -112,6 +115,7 @@ export function CliAgentSettingsPanel() {
           {orchError}
         </div>
       )}
+      <AgentPermissionsSettingsSection model={permissions} />
       {orchApi && (
         <SwarmSettingsPanel settings={orchSettings} saving={orchSaving} onSave={persistOrchestrationPatch} />
       )}
@@ -119,7 +123,7 @@ export function CliAgentSettingsPanel() {
       <section className="settings-card">
         <div className="settings-card-title">
           <h3>本机 CLI</h3>
-          <p>各 CLI 继续使用自己的模型和认证配置；Swarm 与 Workstream 在启动成员时逐个指定模型。</p>
+          <p>各 CLI 继续使用自己的模型和认证配置；Swarm 与 Workstream 在启动成员时逐个指定模型。每个 CLI 可以单独设置权限和终端启动参数。</p>
         </div>
         {error && (
           <div className="settings-error" role="alert">
@@ -143,6 +147,7 @@ export function CliAgentSettingsPanel() {
                   </div>
                 </div>
               </div>
+              {isPermissionAgentId(cli.id) && <AgentPermissionRow agent={cli.id} model={permissions} />}
             </div>
           ))}
         </div>

@@ -5,7 +5,7 @@ import {
   driverCapabilities, normalizeDriverId, supportedPermission, supportedPolicy, terminalResumeArgs, type AgentDriverCapabilities,
 } from '../agent-drivers/driver-capabilities.js';
 import {
-  planTerminalPermissionLaunch, permissionStateFrom, samePermissionState, toLegacySessionPolicy,
+  planTerminalPermissionLaunch, permissionStateFrom, presentationPaths, samePermissionState, stripAnsiControl, toLegacySessionPolicy,
   type AgentPermissionState, type AgentPermissionsSettings, type CodexAutoReviewDenial, type EffectivePermissionState,
 } from './agent-permissions.js';
 import { AtomicSnapshotWriter } from '../persistence/atomic-snapshot-writer.js';
@@ -15,7 +15,9 @@ import type {
   AgentGoalAction, AgentProvider, AgentQuestion, AgentRuntimeRequest, AgentRuntimeResponse, AgentSessionDriver,
   AgentSessionEvents, AgentSessionGoal, AgentSessionPolicy, AgentTurnAttachment, TurnDelivery,
 } from './agent-session-driver.js';
-import { WorkerTimeline, type WorkerTimelineChange, type WorkerTimelineSnapshot } from './worker-timeline.js';
+import {
+  WorkerTimeline, type WorkerTimelineApprovalPresentation, type WorkerTimelineChange, type WorkerTimelineSnapshot,
+} from './worker-timeline.js';
 
 export const AGENT_SESSION_ID = /^agent-session-[a-f0-9-]{36}$/;
 
@@ -196,6 +198,24 @@ export interface AgentSessionManagerDependencies {
 }
 
 const DECLINE: AgentRuntimeResponse = { decision: 'decline' };
+
+/** The approval card's provider facts: cleaned of ANSI/control text, blocked path first, never the raw command. */
+function approvalPresentation(request: AgentRuntimeRequest): WorkerTimelineApprovalPresentation {
+  const paths = presentationPaths(request.paths, request.blockedPath);
+  const text = (value: unknown, max: number) => stripAnsiControl(value, max);
+  const displayName = text(request.displayName, 200);
+  const decisionReason = text(request.decisionReason, 2_000);
+  const matchedAskRule = text(request.matchedAskRule, 500);
+  return {
+    ...(request.command ? { isCommand: true } : {}),
+    ...(displayName ? { displayName } : {}),
+    ...(decisionReason ? { decisionReason } : {}),
+    ...(matchedAskRule ? { matchedAskRule } : {}),
+    ...(paths.length ? { paths } : {}),
+    ...(request.dangerouslyDisableSandbox ? { dangerouslyDisableSandbox: true } : {}),
+    ...(request.personOnly ? { personOnly: true } : {}),
+  };
+}
 const MAX_SAVED_SESSIONS = 20;
 export const MAX_QUEUED_MESSAGES = 10;
 const MAX_GOAL_OBJECTIVE_CHARS = 2_000;
@@ -1366,6 +1386,7 @@ export class AgentSessionManager {
             approvalId: requestId, dispatchId: turnKey, method: request.method,
             tool: approvalToolName(request.method),
             input: request.toolInput, reason: request.message ?? null, status: 'pending',
+            presentation: approvalPresentation(request),
           });
         });
       },
@@ -1399,6 +1420,7 @@ export class AgentSessionManager {
       approvalId: requestId, dispatchId: pending.turnKey, method: pending.request.method,
       tool: approvalToolName(pending.request.method),
       input: pending.request.toolInput, reason: pending.request.message ?? null, status, resolution: reason,
+      presentation: approvalPresentation(pending.request),
     });
   }
 

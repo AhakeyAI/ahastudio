@@ -17,7 +17,9 @@ import {
 } from 'lucide-react';
 import type { SwarmDetail } from '../../lib/swarm-client';
 import { getSwarmTransport } from '../../lib/swarm-transport';
-import { ACTIVITY_LABELS, COORDINATOR, latestPostBy, memberActivity, postHeadline, teamMembers } from '../../lib/swarm-view-model';
+import {
+  ACTIVITY_LABELS, COORDINATOR, latestPostBy, memberActivity, memberTierBadge, postHeadline, teamMembers,
+} from '../../lib/swarm-view-model';
 import { workstreamClient } from '../../lib/workstream-client';
 import { getWorkstreamTransport } from '../../lib/workstream-transport';
 import { groupUnifiedMembers, type UnifiedMemberEntry } from '../../lib/workstream-panel-model';
@@ -38,7 +40,6 @@ function folder(path: string | null): string {
   return parts.at(-1) ?? path;
 }
 
-const POLICY_LABELS = { 'read-only': '只读', 'workspace-write': '工作区可写', 'full-auto': '自动' } as const;
 const ROLE_LABELS: Record<WorkstreamAgentView['role'], string> = {
   orchestrator: '总控协调者',
   'task-agent': '独立任务 Agent',
@@ -320,9 +321,12 @@ function WorkstreamUnifiedMembers({
                 <ListTodo size={10} /> {agent.taskId}
               </button>
             )}
-            {swarmMember?.policy && (
-              <span className={`swarm-chip${swarmMember.policy === 'full-auto' ? ' is-auto' : ''}`}>{POLICY_LABELS[swarmMember.policy]}</span>
-            )}
+            {swarmMember && (() => {
+              const badge = memberTierBadge(swarmMember);
+              return badge && !(badge.tier === 'read-only' && agent.readOnly)
+                ? <span className={`swarm-chip${badge.autonomous ? ' is-auto' : ''}`} title={badge.title} data-tier={badge.tier}>{badge.label}</span>
+                : null;
+            })()}
             {agent.readOnly && <span className="swarm-chip">只读</span>}
             {agent.pendingMessageCount > 0 && <span className="swarm-chip">待投递 {agent.pendingMessageCount}</span>}
             <span className="swarm-spacer" />
@@ -486,6 +490,7 @@ function S2SwarmMembers({
     const activity = memberActivity(member);
     const latest = latestPostBy(posts, member.name);
     const retiredRow = member.state === 'killed';
+    const memberBadge = memberTierBadge(member);
     return (
       <li key={member.id} className={`swarm-member${retiredRow ? ' is-retired' : ''}`}>
         <button type="button" className="swarm-member-open" onClick={() => onOpenMember?.(member.id)} title={`打开 @${member.name} 的会话`}>
@@ -502,9 +507,9 @@ function S2SwarmMembers({
           {!retiredRow && (
             <div className="swarm-member-foot">
               <span className={`swarm-state is-${activity}`}><i />{ACTIVITY_LABELS[activity]}</span>
-              {member.policy && (
-                <span className={`swarm-chip${member.policy === 'full-auto' ? ' is-auto' : ''}`} title={member.policy === 'full-auto' ? '在自己的 worktree 内自动执行，无需审批；越界写、宿主负责的 Git 操作会被拒绝' : '继承自主对话的权限档位'}>
-                  {POLICY_LABELS[member.policy]}
+              {memberBadge && (
+                <span className={`swarm-chip${memberBadge.autonomous ? ' is-auto' : ''}`} title={memberBadge.title} data-tier={memberBadge.tier}>
+                  {memberBadge.label}
                 </span>
               )}
               {member.lastOutcomeUnknown && <span className="swarm-chip is-warn" title={member.lastError ?? ''}>结果未知</span>}

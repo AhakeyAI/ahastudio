@@ -90,6 +90,20 @@ export interface WorkerTimelineApprovalItem extends ItemBase {
   reason: string | null;
   status: WorkerTimelineApprovalStatus;
   resolution: string | null;
+  /** Provider facts for the approval card, already ANSI-stripped and redacted; absent for older items. */
+  presentation?: WorkerTimelineApprovalPresentation;
+}
+
+export interface WorkerTimelineApprovalPresentation {
+  /** `input` is the shell command itself. */
+  isCommand?: boolean;
+  displayName?: string;
+  decisionReason?: string;
+  matchedAskRule?: string;
+  /** Blocked path first, deduplicated. */
+  paths?: string[];
+  dangerouslyDisableSandbox?: boolean;
+  personOnly?: boolean;
 }
 
 export interface WorkerTimelineMessageItem extends ItemBase {
@@ -559,6 +573,7 @@ export class WorkerTimeline {
     reason?: string | null;
     status: WorkerTimelineApprovalStatus;
     resolution?: string | null;
+    presentation?: WorkerTimelineApprovalPresentation;
   }): void {
     const id = `approval:${input.approvalId}`;
     const existing = this.findItem(id);
@@ -568,6 +583,7 @@ export class WorkerTimeline {
       id, kind: 'approval', approvalId: input.approvalId, method: input.method, tool: input.tool,
       input: input.input ?? '', reason: input.reason ?? null, status: input.status,
       resolution: input.resolution ?? null,
+      ...(input.presentation && Object.keys(input.presentation).length ? { presentation: input.presentation } : {}),
       ...(input.status !== 'pending' ? { completedAt: this.now() } : {}),
     });
   }
