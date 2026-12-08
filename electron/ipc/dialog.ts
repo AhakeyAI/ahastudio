@@ -1,6 +1,7 @@
 import { ipcMain, dialog } from 'electron';
+import { stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { dirname, resolve } from 'node:path';
+import { dirname, isAbsolute, resolve } from 'node:path';
 import { listSubdirs } from '../dir-list.js';
 import type { IpcContext } from './context.js';
 
@@ -20,7 +21,7 @@ async function confirmCwdGrant(ctx: IpcContext, picked: string): Promise<string 
     title: '确认工作目录',
     message: 'Worker 将获得文件和命令行访问权限',
     detail:
-      `AhaStation 的 Worker 将可以在以下目录中读取、写入文件和执行命令：\n\n${picked}\n\n` +
+      `AhaStudio 的 Worker 将可以在以下目录中读取、写入文件和执行命令：\n\n${picked}\n\n` +
       '包括所有子目录。除非你在设置中启用自动批准，否则每次工具调用仍需你确认。',
     buttons: ['取消', '确认'],
     defaultId: 0,
@@ -76,6 +77,26 @@ export function registerDialogIpc(ctx: IpcContext): void {
       return null;
     }
     return confirmCwdGrant(ctx, picked);
+  });
+
+  // A folder dragged in from the OS file manager: it must be an existing absolute directory, and
+  // adding it goes through the same grant confirmation as the picker.
+  ipcMain.handle('dialog:add-dropped-folder', async (_event, payload) => {
+    const raw =
+      typeof payload === 'object' && payload !== null
+        ? (payload as { path?: unknown }).path
+        : null;
+    if (typeof raw !== 'string' || raw.length === 0 || raw.length > MAX_PATH_LENGTH || !isAbsolute(raw)) {
+      return { ok: false, reason: 'invalid' };
+    }
+    const target = resolve(raw);
+    try {
+      if (!(await stat(target)).isDirectory()) return { ok: false, reason: 'not-directory' };
+    } catch {
+      return { ok: false, reason: 'missing' };
+    }
+    const confirmed = await confirmCwdGrant(ctx, target);
+    return confirmed ? { ok: true, path: confirmed } : { ok: false, reason: 'cancelled' };
   });
 
   // Directory listing for the in-app picker: subdirectories only, sorted by

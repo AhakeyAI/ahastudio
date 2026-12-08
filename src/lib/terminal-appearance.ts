@@ -46,6 +46,16 @@ export function resolveInitialTerminalAppearance(): TerminalAppearance {
 export const TERMINAL_FONT_FAMILY =
   '"Cascadia Mono", "SF Mono", SFMono-Regular, ui-monospace, Menlo, Consolas, "Sarasa Mono SC", "Noto Sans Mono CJK SC", "Microsoft YaHei UI", monospace';
 
+/** The base palette with the visual-style seeds as canvas and text, so terminals match the UI. */
+export function terminalThemeWithSeeds(
+  appearance: TerminalAppearance,
+  seeds: { bg: string; fg: string } | null,
+): ITheme {
+  const base = TERMINAL_THEMES[appearance];
+  if (!seeds) return base;
+  return { ...base, background: seeds.bg, foreground: seeds.fg, cursorAccent: seeds.bg };
+}
+
 // Catppuccin Latte / Mocha ANSI palettes (MIT, catppuccin/catppuccin). The light
 // background is the workbench canvas #F2F5EF instead of Latte's base so the
 // terminal blends into the surrounding UI.

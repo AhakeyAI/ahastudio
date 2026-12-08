@@ -318,7 +318,7 @@ function SystemWakeRow({ text, generation }: { text: string; generation: number 
       <div className="asv-wake-head">
         <BellRing size={12} aria-hidden="true" />
         <span className="asv-wake-label">系统唤醒</span>
-        <span>第 {generation} 轮 · AhaStation 自动发送，不算你的回复</span>
+        <span>第 {generation} 轮 · AhaStudio 自动发送，不算你的回复</span>
       </div>
       <SessionMarkdown text={body} variant="bubble" />
     </div>

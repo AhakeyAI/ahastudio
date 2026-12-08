@@ -4,10 +4,12 @@ import {
   resolveTerminalAppearance,
   TERMINAL_APPEARANCE_STORAGE_KEY,
   TERMINAL_MIN_CONTRAST_RATIO,
-  TERMINAL_THEMES,
+  terminalThemeWithSeeds,
   type TerminalAppearance,
   type TerminalAppearancePreference,
 } from './terminal-appearance';
+import { resolveSeeds, visualStyleStore } from './visual-style';
+import type { ITheme } from '@xterm/xterm';
 
 const sessions = new Map<string, TerminalSession>();
 const listeners = new Set<() => void>();
@@ -22,8 +24,19 @@ function notify() {
   for (const listener of listeners) listener();
 }
 
+let themeCache: { appearance: TerminalAppearance; style: unknown; theme: ITheme } | null = null;
+
+/** Stable object per (appearance, visual style) so consumers can compare by identity. */
+function currentTerminalTheme(): ITheme {
+  const style = visualStyleStore.getState();
+  if (themeCache && themeCache.appearance === appearance && themeCache.style === style) return themeCache.theme;
+  const theme = terminalThemeWithSeeds(appearance, resolveSeeds(style, appearance));
+  themeCache = { appearance, style, theme };
+  return theme;
+}
+
 function syncSessionsTheme() {
-  const theme = TERMINAL_THEMES[appearance];
+  const theme = currentTerminalTheme();
   const minContrast = TERMINAL_MIN_CONTRAST_RATIO[appearance];
   for (const session of sessions.values()) session.setTheme(theme, minContrast);
 }
@@ -84,6 +97,11 @@ if (typeof window !== 'undefined' && typeof window.addEventListener === 'functio
 
 syncElectronThemeSource(appearancePreference);
 
+visualStyleStore.subscribe(() => {
+  syncSessionsTheme();
+  notify();
+});
+
 export const terminalSessionStore = {
   subscribe(listener: () => void) { listeners.add(listener); return () => { listeners.delete(listener); }; },
   getSnapshot: () => revision,
@@ -91,6 +109,7 @@ export const terminalSessionStore = {
   getFontSize: () => fontSize,
   getAppearance: () => appearance,
   getAppearancePreference: () => appearancePreference,
+  getTerminalTheme: currentTerminalTheme,
   setAppearance(value: TerminalAppearancePreference) {
     appearancePreference = value;
     try {
@@ -113,7 +132,7 @@ export const terminalSessionStore = {
         transport,
         fontSize,
         notify,
-        TERMINAL_THEMES[appearance],
+        currentTerminalTheme(),
         TERMINAL_MIN_CONTRAST_RATIO[appearance],
       );
       sessions.set(id, session);

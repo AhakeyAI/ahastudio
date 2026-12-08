@@ -1,12 +1,29 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ButtonHTMLAttributes } from 'react';
 import { Mic, MicOff, RotateCw, Settings, Volume2, VolumeX } from 'lucide-react';
 import { LocalTerminalWorkspace } from './components/LocalTerminalWorkspace';
 import { OrchestrationPersistenceBanner } from './components/OrchestrationPersistenceBanner';
+import { EmbeddedSettingsView } from './components/EmbeddedSettingsView';
+import type { VoiceLockController } from './components/VoiceInputSettingsPanel';
+import { formatShortcut, Tooltip, TooltipContent, TooltipTrigger } from './components/ui';
+import { composerTargets } from './lib/composer-targets';
+import { toast } from './lib/toast';
+import type { SettingsSection } from './types';
 import { useAsr } from './hooks/useAsr';
 import { useSpacebarMute } from './hooks/useSpacebarMute';
 import { useStageWindows } from './hooks/useStageWindows';
 import { useVoiceLock } from './hooks/useVoiceLock';
 import { useVoiceInputPreferences } from './hooks/useVoiceInputPreferences';
+
+function VoiceIconButton({ label, ...props }: ButtonHTMLAttributes<HTMLButtonElement> & { label: string }) {
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <button type="button" aria-label={label} {...props} />
+      </TooltipTrigger>
+      <TooltipContent side="bottom">{label}</TooltipContent>
+    </Tooltip>
+  );
+}
 
 export function App() {
   const { windows, activeWindowId } = useStageWindows();
@@ -16,7 +33,7 @@ export function App() {
 
   const [micEnabled, setMicEnabled] = useState(false);
   const [micMuted, setMicMuted] = useState(false);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [settingsSection, setSettingsSection] = useState<SettingsSection | null>(null);
 
   const speakingRef = useRef(false);
   const { preferences } = useVoiceInputPreferences();
@@ -28,12 +45,6 @@ export function App() {
   });
 
   useSpacebarMute({ enabled: micEnabled, muted: micMuted, setMuted: setMicMuted });
-
-  useEffect(() => {
-    if (!notice) return;
-    const timer = setTimeout(() => setNotice(null), 4000);
-    return () => clearTimeout(timer);
-  }, [notice]);
 
   // Bridge voice-lock enrollment commands from SettingsWindow <-> App mic pipeline.
   useEffect(() => {
@@ -56,7 +67,30 @@ export function App() {
     });
   }, [voiceLock.enrollment, voiceLock.enrollmentToast]);
 
+  // The embedded settings panel drives the same pipeline directly: an enrollment broadcast never
+  // echoes back to the window that sent it, so the remote bridge would never see progress here.
+  const embeddedVoiceLock = useMemo<VoiceLockController>(() => ({
+    voiceLockEnabled: voiceLock.voiceLockEnabled,
+    voicePrint: voiceLock.voicePrint,
+    enrollment: voiceLock.enrollment,
+    recentlyRejected: voiceLock.recentlyRejected,
+    enrollmentToast: voiceLock.enrollmentToast,
+    handleToggleVoiceLock: voiceLock.handleToggleVoiceLock,
+    handleStartEnrollment: () => {
+      setMicEnabled(true);
+      setMicMuted(false);
+      voiceLock.handleStartEnrollment();
+    },
+    handleCancelEnrollment: voiceLock.handleCancelEnrollment,
+    handleClearEnrollment: voiceLock.handleClearEnrollment,
+  }), [
+    voiceLock.voiceLockEnabled, voiceLock.voicePrint, voiceLock.enrollment, voiceLock.recentlyRejected,
+    voiceLock.enrollmentToast, voiceLock.handleToggleVoiceLock, voiceLock.handleStartEnrollment,
+    voiceLock.handleCancelEnrollment, voiceLock.handleClearEnrollment,
+  ]);
+
   const targetPaneId = active?.type === 'terminal' ? active.activeLeafId ?? active.id : null;
+  const targetConversationId = active?.type === 'agent-session' ? active.id : null;
   const handleTranscript = useCallback(
     async (rawText: string) => {
       const cleaned = rawText.trim();
@@ -71,16 +105,24 @@ export function App() {
         } catch { /* fall back to raw ASR transcript */ }
       }
       const target = activeRef.current;
+      // A conversation tab gets the text in its composer for review; it is never sent automatically.
+      if (targetConversationId && target?.id === targetConversationId) {
+        const composer = composerTargets.get(targetConversationId);
+        if (composer) {
+          composer.append(textToSend);
+          return;
+        }
+      }
       if (!targetPaneId || target?.type !== 'terminal' || (target.activeLeafId ?? target.id) !== targetPaneId) {
-        setNotice(`语音识别：${textToSend}`);
+        toast.info(`语音识别：${textToSend}`);
         return;
       }
       const res = await window.vibeMeet.shellPty.input(`local-${targetPaneId}`, textToSend);
       if (!res.ok) {
-        setNotice(res.error ?? '无法写入当前终端');
+        toast.error(res.error ?? '无法写入当前终端');
       }
     },
-    [preferences.voicePolishEnabled, targetPaneId],
+    [preferences.voicePolishEnabled, targetPaneId, targetConversationId],
   );
 
   const asr = useAsr({
@@ -91,7 +133,7 @@ export function App() {
     voicePrintEmbedding: voiceLock.voicePrintEmbedding,
     tapSegment: voiceLock.handleEnrollmentSegment,
     onVoiceLockReject: () => {
-      setNotice('声纹未匹配，已过滤此段语音');
+      toast.info('声纹未匹配，已过滤此段语音');
     },
     onTranscript: (text) => {
       void handleTranscript(text);
@@ -107,77 +149,94 @@ export function App() {
     }
   }, [micEnabled]);
 
-  const statusText = notice
-    ? notice
-    : !micEnabled
-      ? '语音输入关闭'
-      : asr.lastError
-        ? asr.lastError
-        : micMuted
-          ? '已静音 (按空格恢复)'
-          : asr.listening
-            ? `聆听中 · ${asr.mode === 'xfyun' ? '讯飞 ASR' : asr.mode}`
-            : asr.mode === 'unavailable'
-              ? 'ASR 不可用'
-              : '正在连接麦克风…';
+  const openSettings = useCallback(() => setSettingsSection((current) => current ?? 'appearance'), []);
+  const closeSettings = useCallback(() => setSettingsSection(null), []);
 
-  const statusToneClass = asr.lastError
-    ? 'is-error'
-    : asr.listening && !micMuted
-      ? 'is-ok'
-      : '';
+  // Surface ASR failures once as a toast instead of a permanent status line.
+  useEffect(() => {
+    if (micEnabled && asr.lastError) toast.error(asr.lastError);
+  }, [micEnabled, asr.lastError]);
+
+  // Off: only a quiet mic icon. On: a compact pill (listening / muted / connecting) plus controls.
+  const pill = !micEnabled
+    ? null
+    : asr.lastError
+      ? { tone: 'is-error', text: '语音出错' }
+      : micMuted
+        ? { tone: 'is-muted', text: '已静音' }
+        : asr.listening
+          ? { tone: 'is-ok', text: '聆听中' }
+          : asr.mode === 'unavailable'
+            ? { tone: 'is-error', text: 'ASR 不可用' }
+            : { tone: '', text: '连接中…' };
+  const pillDetail = !micEnabled ? ''
+    : asr.lastError ?? (micMuted ? '按空格恢复' : asr.listening ? `${asr.mode === 'xfyun' ? '讯飞 ASR' : asr.mode} · 写入当前终端或对话输入框` : '正在连接麦克风');
+  const settingsShortcut = formatShortcut(['Mod', ',']);
 
   const toolbarExtra = (
     <div className="terminal-toolbar-voice">
-      <span
-        className={`terminal-toolbar-status ${statusToneClass}`}
-        title={statusText}
-      >
-        {statusText}
-      </span>
+      {pill && (
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <span className={`terminal-toolbar-pill ${pill.tone}`} role="status" tabIndex={0}>
+              <i className="terminal-toolbar-pill-dot" aria-hidden="true" />
+              {pill.text}
+            </span>
+          </TooltipTrigger>
+          <TooltipContent side="bottom">{pillDetail}</TooltipContent>
+        </Tooltip>
+      )}
 
       {micEnabled && asr.retryable && (
-        <button type="button" onClick={asr.retry} title="重试连接麦克风与 ASR" aria-label="重试语音连接">
-          <RotateCw size={15} />
-        </button>
+        <VoiceIconButton label="重试连接麦克风与 ASR" onClick={asr.retry}>
+          <RotateCw size={14} />
+        </VoiceIconButton>
       )}
 
       {micEnabled && (
-        <button
-          type="button"
+        <VoiceIconButton
+          label={micMuted ? '取消静音 (空格)' : '静音 (空格)'}
           onClick={() => setMicMuted((prev) => !prev)}
-          title={micMuted ? '取消静音 (空格)' : '静音 (空格)'}
-          aria-label={micMuted ? '取消静音' : '静音'}
         >
-          {micMuted ? <VolumeX size={15} /> : <Volume2 size={15} />}
-        </button>
+          {micMuted ? <VolumeX size={14} /> : <Volume2 size={14} />}
+        </VoiceIconButton>
       )}
 
-      <button
-        type="button"
+      <VoiceIconButton
+        label={micEnabled ? '关闭语音输入' : '开启语音输入（写入当前终端或对话输入框）'}
         onClick={handleToggleMic}
-        title={micEnabled ? '关闭语音输入' : '开启语音输入 (写入当前终端)'}
-        aria-label={micEnabled ? '关闭语音输入' : '开启语音输入'}
-        className={micEnabled && !micMuted ? 'terminal-toolbar-mic-active' : undefined}
+        aria-pressed={micEnabled}
+        className={micEnabled && !micMuted ? 'terminal-toolbar-mic-active' : 'terminal-toolbar-mic-off'}
       >
-        {micEnabled ? <Mic size={16} /> : <MicOff size={16} />}
-      </button>
+        {micEnabled ? <Mic size={15} /> : <MicOff size={15} />}
+      </VoiceIconButton>
 
-      <button
-        type="button"
-        onClick={() => void window.vibeMeet.settingsWindow.open()}
-        title="应用设置"
-        aria-label="应用设置"
+      <VoiceIconButton
+        label={`设置 (${settingsShortcut})`}
+        aria-pressed={Boolean(settingsSection)}
+        className={settingsSection ? 'is-active' : undefined}
+        onClick={() => (settingsSection ? closeSettings() : openSettings())}
       >
-        <Settings size={16} />
-      </button>
+        <Settings size={15} />
+      </VoiceIconButton>
     </div>
   );
-
   return (
     <>
       <OrchestrationPersistenceBanner />
-      <LocalTerminalWorkspace toolbarExtra={toolbarExtra} />
+      <LocalTerminalWorkspace
+        toolbarExtra={toolbarExtra}
+        onOpenSettings={openSettings}
+        onCloseOverlay={closeSettings}
+        overlay={settingsSection ? (
+          <EmbeddedSettingsView
+            section={settingsSection}
+            onSectionChange={setSettingsSection}
+            onClose={closeSettings}
+            voiceLock={embeddedVoiceLock}
+          />
+        ) : null}
+      />
     </>
   );
 }

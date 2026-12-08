@@ -1,10 +1,33 @@
-const { contextBridge, ipcRenderer } = require('electron');
+const { contextBridge, ipcRenderer, webUtils } = require('electron');
 
 const api = {
   pickCwd: () => ipcRenderer.invoke('dialog:pick-cwd'),
   pickFolder: (defaultPath) => ipcRenderer.invoke('dialog:pick-folder', { defaultPath }),
   listDir: (path, showHidden) => ipcRenderer.invoke('dialog:list-dir', { path, showHidden }),
   confirmCwd: (path) => ipcRenderer.invoke('dialog:confirm-cwd', { path }),
+  addDroppedFolder: (path) => ipcRenderer.invoke('dialog:add-dropped-folder', { path }),
+  // File objects from an OS drag-and-drop carry no path in the renderer; only webUtils can read it.
+  getPathForFile: (file) => {
+    try {
+      return webUtils.getPathForFile(file) || null;
+    } catch {
+      return null;
+    }
+  },
+
+  windowControls: {
+    platform: process.platform,
+    minimize: () => ipcRenderer.invoke('window:minimize'),
+    toggleMaximize: () => ipcRenderer.invoke('window:toggle-maximize'),
+    close: () => ipcRenderer.invoke('window:close'),
+    isMaximized: () => ipcRenderer.invoke('window:is-maximized'),
+    setCanvasColors: (colors) => ipcRenderer.invoke('window:set-canvas-colors', colors),
+    onMaximizedChange: (cb) => {
+      const listener = (_, maximized) => cb(Boolean(maximized));
+      ipcRenderer.on('window:maximized-changed', listener);
+      return () => ipcRenderer.removeListener('window:maximized-changed', listener);
+    },
+  },
 
   getVoiceConfig: () => ipcRenderer.invoke('settings:get-voice-config'),
   setVoiceLockEnabled: (on) => ipcRenderer.invoke('settings:set-voice-lock-enabled', on),

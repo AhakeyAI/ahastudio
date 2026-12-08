@@ -7,7 +7,7 @@ import { TerminalSettingsPanel } from './TerminalSettingsPanel';
 import { VoiceInputSettingsPanel } from './VoiceInputSettingsPanel';
 import './settings-window.css';
 
-const SECTIONS: ReadonlyArray<{ id: SettingsSection; label: string }> = [
+export const SETTINGS_SECTIONS: ReadonlyArray<{ id: SettingsSection; label: string }> = [
   { id: 'appearance', label: '外观' },
   { id: 'terminal', label: '终端' },
   { id: 'voice-input', label: '语音输入' },
@@ -16,7 +16,7 @@ const SECTIONS: ReadonlyArray<{ id: SettingsSection; label: string }> = [
 
 function initialSection(): SettingsSection {
   const focus = new URLSearchParams(window.location.search).get('focus');
-  return SECTIONS.some((section) => section.id === focus) ? focus as SettingsSection : 'appearance';
+  return SETTINGS_SECTIONS.some((section) => section.id === focus) ? focus as SettingsSection : 'appearance';
 }
 
 export function SettingsWindow() {
@@ -34,7 +34,7 @@ export function SettingsWindow() {
       </header>
       <div className="settings-window-body">
         <nav className="settings-nav" aria-label="设置分区">
-          {SECTIONS.map((section) => (
+          {SETTINGS_SECTIONS.map((section) => (
             <button
               key={section.id}
               type="button"

@@ -336,11 +336,29 @@ export interface AgentSessionsApi {
   onTimelinePatch?: (cb: (patch: WorkerTimelinePatch) => void) => () => void;
 }
 
+export interface WindowControlsApi {
+  platform: string;
+  minimize: () => Promise<{ ok: boolean }>;
+  toggleMaximize: () => Promise<{ ok: boolean }>;
+  close: () => Promise<{ ok: boolean }>;
+  isMaximized: () => Promise<boolean>;
+  /** Persists the canvas colors used as the native window background before the renderer paints. */
+  setCanvasColors?: (colors: { light: string; dark: string }) => Promise<{ ok: boolean; error?: string }>;
+  onMaximizedChange: (cb: (maximized: boolean) => void) => () => void;
+}
+
 export interface VibeMeetApi {
   pickCwd: () => Promise<string | null>;
   pickFolder?: (defaultPath?: string) => Promise<string | null>;
   listDir: (path: string | null, showHidden?: boolean) => Promise<ListDirResult>;
   confirmCwd: (path: string) => Promise<string | null>;
+  /** Validates (absolute, existing directory) and grant-confirms a folder dropped from the OS. */
+  addDroppedFolder?: (path: string) => Promise<
+    { ok: true; path: string } | { ok: false; reason: 'invalid' | 'not-directory' | 'missing' | 'cancelled' }
+  >;
+  /** Absolute path of a dropped File (Electron webUtils); null outside Electron. */
+  getPathForFile?: (file: File) => string | null;
+  windowControls?: WindowControlsApi;
 
   getVoiceConfig: () => Promise<{ enabled: boolean; voicePrint: VoicePrint | null }>;
   setVoiceLockEnabled: (on: boolean) => Promise<{ ok: boolean; error?: string }>;

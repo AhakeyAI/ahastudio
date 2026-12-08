@@ -54,10 +54,12 @@
   gap: 8px;
   flex: none;
   min-width: 0;
-  height: 40px;
+  height: 34px;
   padding: 0 var(--asv-gutter);
+  border-bottom: 1px solid color-mix(in srgb, var(--asv-line) 60%, transparent);
   container-type: inline-size;
 }
+.asv-header .asv-btn { height: 24px; padding: 0 8px; }
 .asv-title {
   flex: 0 1 auto;
   min-width: 0;

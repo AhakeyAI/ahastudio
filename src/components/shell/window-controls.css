@@ -1,0 +1,24 @@
+/* Window controls for the frameless Windows / Linux titlebar (visuals adapted from Orca, MIT). */
+.window-controls {
+  display: flex;
+  align-items: stretch;
+  flex: none;
+  height: var(--titlebar-height);
+  -webkit-app-region: no-drag;
+}
+.window-controls-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 46px;
+  height: 100%;
+  border-radius: 0;
+  color: var(--ink-muted);
+  transition: background-color var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard);
+}
+.window-controls-btn:hover { background: var(--bg-hover); color: var(--ink-strong); }
+.window-controls-btn:active { background: var(--bg-selected); }
+.window-controls-btn:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
+/* Close turns red only while hovered or pressed. */
+.window-controls-btn.is-close:hover { background: var(--status-danger); color: var(--accent-ink); }
+.window-controls-btn.is-close:active { background: color-mix(in srgb, var(--status-danger) 82%, var(--ink-strong)); color: var(--accent-ink); }

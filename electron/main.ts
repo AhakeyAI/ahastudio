@@ -1,4 +1,4 @@
-import { app, BrowserWindow, nativeTheme, protocol, screen, session, shell } from 'electron';
+import { app, BrowserWindow, Menu, nativeTheme, protocol, screen, session, shell } from 'electron';
 import { homedir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
@@ -24,6 +24,8 @@ import { onOrchestrationSettingsChanged, registerSettingsIpc } from './ipc/setti
 import { registerSettingsWindowIpc } from './ipc/settings-window.js';
 import { registerShellPtyIpc } from './ipc/shell-pty.js';
 import { registerWorkspaceFsIpc } from './ipc/workspace-fs.js';
+import { registerWindowControlsIpc } from './ipc/window-controls.js';
+import { mainWindowChromeOptions } from './window-chrome.js';
 import { getPtyHost } from './pty-host.js';
 import {
   buildRendererSecurityHeaders,
@@ -98,6 +100,8 @@ function localWorkerDefaults(): Record<string, { model?: string; effort?: string
 }
 
 let mainWindow: BrowserWindow | null = null;
+let windowControls: ReturnType<typeof registerWindowControlsIpc> | null = null;
+const canvasColor = (dark: boolean) => windowControls?.canvasColor(dark) ?? themeBackgroundColor(dark);
 let currentCwd: string | undefined;
 let agentHookServer: AgentHookServer | null = null;
 let disposeAgentIpc: (() => void) | null = null;
@@ -188,8 +192,9 @@ function createWindow(): void {
     height: 800,
     minWidth: 720,
     minHeight: 520,
-    title: 'AhaStation Local CLI',
-    backgroundColor: themeBackgroundColor(nativeTheme.shouldUseDarkColors),
+    title: 'AhaStudio',
+    backgroundColor: canvasColor(nativeTheme.shouldUseDarkColors),
+    ...mainWindowChromeOptions(process.platform),
     webPreferences: {
       preload: PRELOAD_PATH,
       contextIsolation: true,
@@ -200,10 +205,11 @@ function createWindow(): void {
 
   installSecurityGuards(win);
   mainWindow = win;
+  windowControls?.attach(win);
 
   const onThemeUpdated = () => {
     if (!win.isDestroyed()) {
-      win.setBackgroundColor(themeBackgroundColor(nativeTheme.shouldUseDarkColors));
+      win.setBackgroundColor(canvasColor(nativeTheme.shouldUseDarkColors));
     }
   };
   nativeTheme.on('updated', onThemeUpdated);
@@ -831,6 +837,13 @@ app.whenReady().then(async () => {
   registerSettingsIpc();
   registerSettingsWindowIpc();
   registerDesktopIpc();
+  windowControls = registerWindowControlsIpc({
+    mainWindow: () => (mainWindow && !mainWindow.isDestroyed() ? mainWindow : null),
+    userDataDir: () => app.getPath('userData'),
+  });
+  // The renderer draws the Windows/Linux titlebar; the native File/Edit/View bar must not reappear
+  // (Alt) or steal terminal keys. macOS keeps its standard app menu for Cmd+C/V/X/A/Z/Q.
+  if (process.platform !== 'darwin') Menu.setApplicationMenu(null);
 
   const broadcastDisplayChanged = () => {
     for (const win of BrowserWindow.getAllWindows()) {

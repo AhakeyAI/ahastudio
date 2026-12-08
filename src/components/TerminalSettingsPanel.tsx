@@ -33,7 +33,7 @@ export function TerminalSettingsPanel() {
         <div className={`settings-terminal-preview is-${appearance}`} style={{ fontSize }}>
           <div><span className="is-green">➜</span> workspace <span className="is-blue">git:(master)</span></div>
           <div>$ qodercli</div>
-          <div className="is-muted">AhaStation Local CLI ready.</div>
+          <div className="is-muted">AhaStudio ready.</div>
         </div>
       </section>
     </div>
