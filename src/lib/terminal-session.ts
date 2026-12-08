@@ -45,6 +45,8 @@ export const INITIAL_TERMINAL_STATE: TerminalSessionState = { phase: 'starting',
 // Base64 strings are ASCII; bound both bytes and event overhead during create.
 const MAX_PENDING_SIZE = 1024 * 1024;
 const MAX_PENDING_EVENTS = 4096;
+/** Local fit runs every frame; the PTY resize (a ConPTY reflow) trails the last fit by this long. */
+export const PTY_RESIZE_DEBOUNCE_MS = 80;
 
 function decode(data: string) {
   return Uint8Array.from(atob(data), (char) => char.charCodeAt(0));
@@ -106,6 +108,7 @@ export class TerminalSession {
   private pendingRestore: TerminalRestoreEvent | null = null;
   private sequence = 0;
   private lastSize = '';
+  private resizeTimer: ReturnType<typeof setTimeout> | null = null;
   private cleanup: Array<() => void> = [];
   private streamCleanup: Array<() => void> = [];
   private connection?: Promise<void>;
@@ -256,6 +259,8 @@ export class TerminalSession {
     this.terminal.options.cursorBlink = shouldFocus;
     this.observer.observe(host);
     this.scheduleFit();
+    // A retained host revealed again gets its real size at once instead of after the debounce.
+    if (this.opened && this.connected) this.fitVisible(true);
     if (shouldFocus) {
       this.terminal.focus();
     }
@@ -265,6 +270,7 @@ export class TerminalSession {
     if (this.host !== host) return;
     this.observer.disconnect();
     cancelAnimationFrame(this.frame);
+    this.clearResizeTimer();
     this.terminal.blur();
     this.terminal.options.cursorBlink = false;
     this.element.remove();
@@ -294,7 +300,7 @@ export class TerminalSession {
       });
       for (const event of this.pending) this.write(event);
       this.clearPending();
-      this.fitVisible();
+      this.fitVisible(true);
     } catch (error) {
       this.releaseStream();
       if (!this.closeRequested) this.setState({ phase: 'error', error: String(error) });
@@ -436,15 +442,46 @@ export class TerminalSession {
     this.frame = requestAnimationFrame(() => this.fitVisible());
   }
 
-  private fitVisible() {
+  /** Fits xterm locally; the PTY follows after `PTY_RESIZE_DEBOUNCE_MS` unless `immediate`. */
+  private fitVisible(immediate = false) {
+    // A hidden (display:none) retained host measures 0×0: never shrink the PTY to that.
     if (!this.host?.isConnected || !this.host.clientWidth || !this.host.clientHeight) return;
     this.fit.fit();
-    const size = `${this.terminal.cols}:${this.terminal.rows}`;
-    if (this.ptyId && this.state.phase === 'running' && size !== this.lastSize) {
-      this.transport.resize(this.ptyId, this.terminal.rows, this.terminal.cols);
+    if (immediate) this.flushResize();
+    else this.scheduleResize();
+    this.terminal.refresh(0, this.terminal.rows - 1);
+  }
+
+  /** Re-fits and syncs the PTY size now, e.g. when a retained terminal is shown again. */
+  reveal() {
+    if (this.destroyed) return;
+    cancelAnimationFrame(this.frame);
+    this.fitVisible(true);
+  }
+
+  private scheduleResize() {
+    if (this.resizeTimer !== null) clearTimeout(this.resizeTimer);
+    this.resizeTimer = setTimeout(() => {
+      this.resizeTimer = null;
+      this.flushResize();
+    }, PTY_RESIZE_DEBOUNCE_MS);
+  }
+
+  private clearResizeTimer() {
+    if (this.resizeTimer === null) return;
+    clearTimeout(this.resizeTimer);
+    this.resizeTimer = null;
+  }
+
+  private flushResize() {
+    this.clearResizeTimer();
+    const { rows, cols } = this.terminal;
+    if (!(rows > 0) || !(cols > 0)) return;
+    const size = `${cols}:${rows}`;
+    if (this.ptyId && !this.destroyed && !this.closeRequested && this.state.phase === 'running' && size !== this.lastSize) {
+      this.transport.resize(this.ptyId, rows, cols);
       this.lastSize = size;
     }
-    this.terminal.refresh(0, this.terminal.rows - 1);
   }
 
   setFontSize(value: number) {
@@ -468,6 +505,7 @@ export class TerminalSession {
     if (this.closePromise) return this.closePromise;
     if (this.destroyed) return Promise.resolve();
     this.closeRequested = true;
+    this.clearResizeTimer();
     this.terminal.options.disableStdin = true;
     this.clearPending();
     this.setState({ phase: 'closing', error: null });
@@ -480,6 +518,7 @@ export class TerminalSession {
       this.releaseStream();
       this.observer.disconnect();
       cancelAnimationFrame(this.frame);
+      this.clearResizeTimer();
       for (const dispose of this.cleanup) dispose();
       this.terminal.dispose();
       this.element.remove();

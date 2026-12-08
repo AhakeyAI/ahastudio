@@ -1,7 +1,6 @@
-import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type Ref } from 'react';
+import { memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type Ref } from 'react';
 import {
-  ArrowUp, FileText, GitBranch, Globe, Loader2, Lock, MessageCircleQuestion, ShieldAlert, Square, X,
-} from 'lucide-react';
+  ArrowUp, FileText, GitBranch, Globe, Lock, MessageCircleQuestion, ShieldAlert, Square, X } from 'lucide-react';
 import { composerDrafts, type ComposerDraftAttachment } from '../../lib/composer-drafts';
 import { prepareImageForAttachment } from '../../lib/image-compression';
 import { formatTokenCount } from '../../lib/worker-timeline-model';
@@ -46,6 +45,7 @@ import { ComposerModelPicker } from './ComposerModelPicker';
 import { ComposerPolicyPicker } from './ComposerPolicyPicker';
 import { SessionQueue } from './SessionQueue';
 import { useAgentSession } from './session-context';
+import { LoadingSpinner } from '../ui';
 
 type ApprovalItem = Extract<WorkerTimelineItem, { kind: 'approval' }>;
 
@@ -380,7 +380,8 @@ function useComposerCatalog(
 }
 
 /** Floating input card with the approvals and questions that block the Worker stacked above it. */
-export function SessionComposer(props: SessionComposerProps) {
+// Memoized: during streaming the session view re-renders on every patch while these props stay the same.
+export const SessionComposer = memo(function SessionComposer(props: SessionComposerProps) {
   const { toolbar, slash, draftKey } = props;
   const [draft, setDraft] = useState(() => (draftKey ? composerDrafts.get(draftKey).text : ''));
   const [attached, setAttached] = useState<ComposerDraftAttachment[]>(() => (draftKey ? composerDrafts.get(draftKey).attachments : []));
@@ -1047,7 +1048,7 @@ export function SessionComposer(props: SessionComposerProps) {
               ))}
               {preparing > 0 && (
                 <div className="asv-attach-thumb is-preparing" aria-label="正在处理附件">
-                  <Loader2 size={16} className="asv-spin" aria-hidden="true" />
+                  <LoadingSpinner size={16} />
                 </div>
               )}
             </div>
@@ -1255,4 +1256,4 @@ export function SessionComposer(props: SessionComposerProps) {
       )}
     </div>
   );
-}
+});

@@ -1,8 +1,9 @@
 import { useSyncExternalStore } from 'react';
-import { AlertCircle, Check, CircleHelp, KeyRound, LoaderCircle, ShieldQuestion } from 'lucide-react';
+import { AlertCircle, Check, CircleHelp, KeyRound, ShieldQuestion } from 'lucide-react';
 import { agentStatusClient } from '../lib/agent-status-client';
 import { agentStatusLabel, agentStatusTooltip, isAgentStatusVisible } from '../lib/agent-status-view';
 import type { AgentPaneStatus } from '../types';
+import { LoadingSpinner } from './ui';
 
 export function useAgentStatuses() {
   useSyncExternalStore(agentStatusClient.subscribe, agentStatusClient.getSnapshot, agentStatusClient.getSnapshot);
@@ -12,7 +13,7 @@ export function useAgentStatuses() {
 function StatusIcon({ status, size }: { status: AgentPaneStatus; size: number }) {
   switch (status.state) {
     case 'working':
-      return <LoaderCircle size={size} className="agent-badge-spin" />;
+      return <LoadingSpinner size={size} className="agent-badge-spin" />;
     case 'waiting':
       return status.waitKind === 'question' ? (
         <CircleHelp size={size} />

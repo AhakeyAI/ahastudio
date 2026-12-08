@@ -16,7 +16,7 @@ import {
   type LauncherMode,
 } from '../../lib/launcher-catalog';
 import { TerminalProfileIcon } from '../TerminalProfileIcon';
-import { Badge, Tooltip, TooltipContent, TooltipTrigger, cx, isMacPlatform } from '../ui';
+import { Badge, Tooltip, TooltipContent, TooltipTrigger, cx, isMacPlatform, SpinnerFrame } from '../ui';
 
 export interface AgentLaunchPickerProps {
   mode: LauncherMode;
@@ -248,7 +248,7 @@ export function AgentLaunchPicker({
               disabled={catalog.refreshing}
               onClick={() => void launcherCatalog.refresh(true)}
             >
-              <RotateCw size={13} aria-hidden="true" className={catalog.refreshing ? 'alp-spin' : undefined} />
+              <SpinnerFrame spinning={catalog.refreshing}><RotateCw size={13} aria-hidden="true" /></SpinnerFrame>
             </button>
           </TooltipTrigger>
           <TooltipContent>重新扫描</TooltipContent>

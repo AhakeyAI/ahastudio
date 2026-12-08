@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { FileText, ListFilter, ListTodo, Search, Send, ServerCog, User, X } from 'lucide-react';
 import type { SwarmDetail } from '../../lib/swarm-client';
 import { getSwarmTransport } from '../../lib/swarm-transport';
@@ -18,8 +18,27 @@ import {
 import type { SwarmPost, WorkstreamAgentView, WorkstreamBoardEvent, WorkstreamTask } from '../../types';
 import { SwarmAvatar } from './SwarmAvatar';
 import { SwarmPostText } from './SwarmPostText';
+import { useBoardVirtualizer } from './useBoardVirtualizer';
+
+/**
+ * Jumps to an external focus target once it exists. `jumpTo` changes with every new post, so
+ * without the handled marker each arriving post would yank the reader back to the old target.
+ */
+function useFocusJump(focusSeq: number | null | undefined, jumpTo: (seq: number) => boolean) {
+  const handled = useRef<number | null>(null);
+  useEffect(() => {
+    if (!focusSeq) {
+      handled.current = null;
+      return;
+    }
+    if (handled.current === focusSeq) return;
+    if (jumpTo(focusSeq)) handled.current = focusSeq;
+  }, [focusSeq, jumpTo]);
+}
 
 const LONG_POST_CHARS = 520;
+const postKey = (post: SwarmPost) => post.seq;
+const unifiedEntryKey = (entry: UnifiedBoardEntry) => entry.id;
 const EMPTY_FILTER: BoardFilter = { query: '', channel: null, member: null };
 
 const EVENT_KIND_META: Record<WorkstreamBoardEvent['kind'], { label: string; tone: 'ok' | 'warn' | 'bad' | 'info' }> = {
@@ -55,7 +74,7 @@ function PostAuthor({ from }: { from: string }) {
   return <SwarmAvatar name={from} size={28} />;
 }
 
-function BoardPost({
+const BoardPost = memo(function BoardPost({
   post, highlighted, onRef, knownSeqs,
 }: { post: SwarmPost; highlighted: boolean; onRef: (seq: number) => void; knownSeqs: ReadonlySet<number> }) {
   const [expanded, setExpanded] = useState(false);
@@ -84,9 +103,9 @@ function BoardPost({
       </div>
     </article>
   );
-}
+});
 
-function UnifiedBoardItem({
+const UnifiedBoardItem = memo(function UnifiedBoardItem({
   entry,
   highlighted,
   onRef,
@@ -147,7 +166,7 @@ function UnifiedBoardItem({
       </div>
     </article>
   );
-}
+});
 
 function WorkstreamUnifiedBoard({
   ws,
@@ -167,7 +186,6 @@ function WorkstreamUnifiedBoard({
   const [channel, setChannel] = useState('main');
   const [sending, setSending] = useState(false);
   const listRef = useRef<HTMLDivElement>(null);
-  const atEnd = useRef(true);
 
   const swarmOwnerTask = useMemo(
     () => (detail ? ws.tasks.find((t) => t.swarmSessionId === detail.session.id) ?? null : null),
@@ -219,11 +237,8 @@ function WorkstreamUnifiedBoard({
   const activeSwarm = Boolean(detail && detail.session.phase !== 'completed');
   const readOnly = ws.readOnly || Boolean(detail?.readOnly);
   const filtered = Boolean(filter.query || filter.channel || filter.member || filter.taskId);
-
-  useLayoutEffect(() => {
-    const el = listRef.current;
-    if (el && atEnd.current) el.scrollTop = el.scrollHeight;
-  }, [shown.length]);
+  const board = useBoardVirtualizer({ listRef, items: shown, itemKey: unifiedEntryKey });
+  const { scrollToMatch } = board;
 
   const jumpTo = useCallback((seq: number, preferSource?: 'swarm' | 'workstream') => {
     const matchTarget = (list: readonly UnifiedBoardEntry[]) => {
@@ -243,18 +258,14 @@ function WorkstreamUnifiedBoard({
       target = matchTarget(entries);
       if (target) setFilter(EMPTY_UNIFIED_BOARD_FILTER);
     }
-    if (!target) return;
+    if (!target) return false;
     const targetId = target.id;
     setHighlightId(targetId);
-    requestAnimationFrame(() => {
-      document.getElementById(`ws-board-item-${targetId}`)?.scrollIntoView({ block: 'center', behavior: 'smooth' });
-    });
+    scrollToMatch((entry) => entry.id === targetId);
     window.setTimeout(() => setHighlightId((current) => (current === targetId ? null : current)), 2_200);
-  }, [shown, entries]);
-
-  useEffect(() => {
-    if (focusSeq) jumpTo(focusSeq);
-  }, [focusSeq, jumpTo]);
+    return true;
+  }, [shown, entries, scrollToMatch]);
+  useFocusJump(focusSeq, jumpTo);
 
   const send = async () => {
     const text = draft.trim();
@@ -269,7 +280,7 @@ function WorkstreamUnifiedBoard({
           return;
         }
         setDraft('');
-        atEnd.current = true;
+        board.followEnd();
         if (res.woke.length > 0) onNotify?.(`已唤醒 ${res.woke.map((n) => `@${n}`).join(' ')}`);
         return;
       }
@@ -289,7 +300,7 @@ function WorkstreamUnifiedBoard({
         return;
       }
       setDraft('');
-      atEnd.current = true;
+      board.followEnd();
       onNotify?.(`已向 @${resolved.agent.handle} 发送消息`);
       void workstreamClient.refreshSpace(ws.workstreamId);
     } finally {
@@ -358,23 +369,30 @@ function WorkstreamUnifiedBoard({
       <div
         className="swarm-board-list"
         ref={listRef}
-        onScroll={(e) => {
-          const el = e.currentTarget;
-          atEnd.current = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
-        }}
+        onScroll={(e) => board.onScroll(e.currentTarget)}
+        data-virtual-count={shown.length}
       >
         {shown.length === 0 && <div className="swarm-empty">{entries.length === 0 ? '看板还没有事件。任务流转、文档发布与 Agent 汇报都会汇聚在这里。' : '没有匹配的事件。'}</div>}
-        {shown.map((entry) => (
-          <UnifiedBoardItem
-            key={entry.id}
-            entry={entry}
-            highlighted={highlightId === entry.id}
-            onRef={jumpTo}
-            knownSeqs={knownSeqs}
-            onOpenTask={ws.onOpenTask}
-            onOpenDoc={ws.onOpenDoc}
-          />
-        ))}
+        {shown.length > 0 && (
+          <div className="swarm-board-window" style={board.pad.top || board.pad.bottom ? { paddingTop: board.pad.top, paddingBottom: board.pad.bottom } : undefined}>
+            {board.virtualItems.map((item) => {
+              const entry = shown[item.index];
+              if (!entry) return null;
+              return (
+                <div key={item.key} className="swarm-board-slot" data-index={item.index} ref={board.virtualizer.measureElement}>
+                  <UnifiedBoardItem
+                    entry={entry}
+                    highlighted={highlightId === entry.id}
+                    onRef={jumpTo}
+                    knownSeqs={knownSeqs}
+                    onOpenTask={ws.onOpenTask}
+                    onOpenDoc={ws.onOpenDoc}
+                  />
+                </div>
+              );
+            })}
+          </div>
+        )}
       </div>
       <div className="swarm-board-composer">
         <textarea
@@ -451,8 +469,9 @@ function S2SwarmBoard({
   const [channel, setChannel] = useState('main');
   const [sending, setSending] = useState(false);
   const listRef = useRef<HTMLDivElement>(null);
-  const atEnd = useRef(true);
   const shown = useMemo(() => filterPosts(posts, filter), [posts, filter]);
+  const board = useBoardVirtualizer({ listRef, items: shown, itemKey: postKey });
+  const { scrollToMatch } = board;
   const knownSeqs = useMemo(() => new Set(posts.map((p) => p.seq)), [posts]);
   const team = teamMembers(members);
   const channels = useMemo(() => session.channels.filter((c) => !c.archived).map((c) => c.name), [session.channels]);
@@ -462,23 +481,14 @@ function S2SwarmBoard({
   }, [session.id, channels]);
   const filtered = filter !== EMPTY_FILTER && (filter.query || filter.channel || filter.member);
 
-  useLayoutEffect(() => {
-    const el = listRef.current;
-    if (el && atEnd.current) el.scrollTop = el.scrollHeight;
-  }, [shown.length]);
-
   const jumpTo = useCallback((seq: number) => {
     if (!shown.some((p) => p.seq === seq)) setFilter(EMPTY_FILTER);
     setHighlight(seq);
-    requestAnimationFrame(() => {
-      document.getElementById(`swarm-post-${seq}`)?.scrollIntoView({ block: 'center', behavior: 'smooth' });
-    });
+    scrollToMatch((post) => post.seq === seq);
     window.setTimeout(() => setHighlight((current) => (current === seq ? null : current)), 2_200);
-  }, [shown]);
-
-  useEffect(() => {
-    if (focusSeq) jumpTo(focusSeq);
-  }, [focusSeq, jumpTo]);
+    return posts.some((p) => p.seq === seq);
+  }, [shown, posts, scrollToMatch]);
+  useFocusJump(focusSeq, jumpTo);
 
   const send = async () => {
     const text = draft.trim();
@@ -492,7 +502,7 @@ function S2SwarmBoard({
         return;
       }
       setDraft('');
-      atEnd.current = true;
+      board.followEnd();
       if (res.woke.length > 0) onNotify?.(`已唤醒 ${res.woke.map((n) => `@${n}`).join(' ')}`);
     } finally {
       setSending(false);
@@ -548,21 +558,23 @@ function S2SwarmBoard({
       <div
         className="swarm-board-list"
         ref={listRef}
-        onScroll={(e) => {
-          const el = e.currentTarget;
-          atEnd.current = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
-        }}
+        onScroll={(e) => board.onScroll(e.currentTarget)}
+        data-virtual-count={shown.length}
       >
         {shown.length === 0 && <div className="swarm-empty">{posts.length === 0 ? '看板还没有消息。' : '没有匹配的消息。'}</div>}
-        {shown.map((post) => (
-          <BoardPost
-            key={post.seq}
-            post={post}
-            highlighted={highlight === post.seq}
-            onRef={jumpTo}
-            knownSeqs={knownSeqs}
-          />
-        ))}
+        {shown.length > 0 && (
+          <div className="swarm-board-window" style={board.pad.top || board.pad.bottom ? { paddingTop: board.pad.top, paddingBottom: board.pad.bottom } : undefined}>
+            {board.virtualItems.map((item) => {
+              const post = shown[item.index];
+              if (!post) return null;
+              return (
+                <div key={item.key} className="swarm-board-slot" data-index={item.index} ref={board.virtualizer.measureElement}>
+                  <BoardPost post={post} highlighted={highlight === post.seq} onRef={jumpTo} knownSeqs={knownSeqs} />
+                </div>
+              );
+            })}
+          </div>
+        )}
       </div>
       <div className="swarm-board-composer">
         <textarea

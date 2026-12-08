@@ -1,0 +1,91 @@
+import type { ReactNode } from 'react';
+import { Columns2, Equal, PanelRight, Rows2, Search } from 'lucide-react';
+import type { StageWindow, StageWindowOptions, StageWindowType } from '../../lib/stage-window-store';
+import { StageTabBar } from '../StageTabBar';
+import { WindowControls } from '../shell/WindowControls';
+import { TipButton } from './TipButton';
+
+export interface WorkspaceTabHeaderProps {
+  windows: StageWindow[];
+  activeWindowId: string | null;
+  onSelect: (id: string) => void;
+  onClose: (id: string) => void;
+  onCreate: (type: StageWindowType, opts?: StageWindowOptions) => void;
+  renderTabBadge: (win: StageWindow) => ReactNode;
+  onOpenHistory?: () => void;
+  onNewConversation: () => void;
+  /** Terminal-only controls, shown while a terminal tab is active and no overlay covers it. */
+  terminal: null | {
+    searchOpen: boolean;
+    searchShortcut: string;
+    canEqualize: boolean;
+    onToggleSearch: () => void;
+    onSplit: (direction: 'horizontal' | 'vertical') => void;
+    onEqualize: () => void;
+  };
+  rightPanelOpen: boolean;
+  onToggleRightPanel: () => void;
+  toolbarExtra?: ReactNode;
+  onDoubleClick: (event: React.MouseEvent<HTMLElement>) => void;
+}
+
+/** Title-bar row: the folder's tabs, terminal split/search actions, the right-panel toggle and window controls. */
+export function WorkspaceTabHeader({
+  windows, activeWindowId, onSelect, onClose, onCreate, renderTabBadge, onOpenHistory, onNewConversation,
+  terminal, rightPanelOpen, onToggleRightPanel, toolbarExtra, onDoubleClick,
+}: WorkspaceTabHeaderProps) {
+  return (
+    <div className="terminal-workspace-tabs" onDoubleClick={onDoubleClick}>
+      <StageTabBar
+        windows={windows}
+        activeWindowId={activeWindowId}
+        onSelect={onSelect}
+        onClose={onClose}
+        localOnly
+        renderTabBadge={renderTabBadge}
+        {...(onOpenHistory ? { onOpenHistory } : {})}
+        onNewConversation={onNewConversation}
+        onCreate={onCreate}
+      />
+      <div className="terminal-tab-actions">
+        {terminal && (
+          <>
+            <TipButton
+              className={terminal.searchOpen ? 'is-active' : ''}
+              label={`搜索终端内容 (${terminal.searchShortcut})`}
+              onClick={terminal.onToggleSearch}
+            >
+              <Search size={14} />
+            </TipButton>
+            <TipButton label="左右分屏 (Ctrl+Shift+D)" onClick={() => terminal.onSplit('horizontal')}>
+              <Columns2 size={14} />
+            </TipButton>
+            <TipButton label="上下分屏 (Ctrl+Shift+E)" onClick={() => terminal.onSplit('vertical')}>
+              <Rows2 size={14} />
+            </TipButton>
+            {terminal.canEqualize && (
+              <TipButton label="均分所有窗格" onClick={terminal.onEqualize}>
+                <Equal size={14} />
+              </TipButton>
+            )}
+            <span className="terminal-tab-actions-sep" aria-hidden />
+          </>
+        )}
+        <TipButton
+          className={rightPanelOpen ? 'is-active' : ''}
+          label="Git、文件与工作树面板 (Ctrl+Shift+G)"
+          aria-expanded={rightPanelOpen}
+          onClick={onToggleRightPanel}
+        >
+          <PanelRight size={14} />
+        </TipButton>
+      </div>
+      {toolbarExtra && (
+        <div className="terminal-workspace-toolbar-extra">
+          {toolbarExtra}
+        </div>
+      )}
+      <WindowControls />
+    </div>
+  );
+}

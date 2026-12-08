@@ -746,3 +746,59 @@
     animation: none;
   }
 }
+
+/* ----------------------------------------------------------------- Spinner */
+/* Stepped rotation on a span (composited), one shared clock (startTime = 0 on animationstart),
+ * paused via `animation: none` while offscreen. Adapted from Orca main.css spinner rules. */
+
+@keyframes agent-spinner-rotate {
+  to { transform: rotate(360deg); }
+}
+
+.aha-spinner-frame {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  line-height: 0;
+}
+
+.aha-spinner-frame.is-rotating,
+.aha-working-spinner {
+  animation: agent-spinner-rotate 1s steps(12, end) infinite;
+}
+
+.aha-spinner-frame[data-animation-offscreen],
+.aha-working-spinner[data-animation-offscreen] {
+  animation: none;
+}
+
+.aha-loading-spinner {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  line-height: 0;
+  vertical-align: middle;
+}
+
+.aha-loading-spinner-still { display: none; }
+
+.aha-working-spinner {
+  display: inline-block;
+  flex-shrink: 0;
+  box-sizing: border-box;
+  width: var(--aha-spinner-size, 12px);
+  height: var(--aha-spinner-size, 12px);
+  border: 2px solid var(--aha-accent);
+  border-top-color: transparent;
+  border-radius: 50%;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .aha-spinner-frame.is-rotating,
+  .aha-working-spinner { animation: none; }
+  .aha-loading-spinner-motion { display: none; }
+  .aha-loading-spinner-still { display: inline-block; }
+  .aha-working-spinner { border-top-color: var(--aha-accent); }
+}

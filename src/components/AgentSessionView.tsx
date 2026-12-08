@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, use
 import { ArrowDown, Cpu, Folder, History, Square, SquareTerminal } from 'lucide-react';
 import { useTimelineScroll } from '../hooks/useTimelineScroll';
 import { useWorkerTimeline } from '../hooks/useWorkerTimeline';
+import { useShallowStableArray, useStableCallback } from '../hooks/useStableValue';
 import { agentSessionClient, codexCatalogClient, isStandaloneSession, usageLimitsClient } from '../lib/agent-session-client';
 import { DRIVER_LABELS, sessionCapabilities } from '../lib/session-capabilities';
 import { summarizeUsage, type UsageSummary } from '../lib/usage-limits';
@@ -19,6 +20,7 @@ import { workstreamClient, WorkstreamScopeContext } from '../lib/workstream-clie
 import { activeNestedSwarmId } from '../lib/workstream-ui-model';
 import { stageWindowStore, type StageWindow } from '../lib/stage-window-store';
 import { terminalSessionStore } from '../lib/terminal-session-store';
+import { timelineSnapshotStore } from '../lib/timeline-snapshot-store';
 import {
   activeTimelineTurn,
   currentThreadHasTurns,
@@ -41,7 +43,7 @@ import { EmptySessionAgentSwitcher } from './launcher/EmptySessionAgentSwitcher'
 import { composerFocusRequests } from '../lib/launch-actions';
 import { launcherCatalog, resolveLaunchPolicy, type LauncherAgent } from '../lib/launcher-catalog';
 import { SessionHistoryPanel } from './agent-session/SessionHistoryPanel';
-import { TurnView } from './agent-session/SessionTurnView';
+import { SessionTurnList } from './agent-session/SessionTurnList';
 import { AgentSessionContext } from './agent-session/session-context';
 import {
   SessionDisclosureContext,
@@ -56,8 +58,21 @@ import './agent-session-view.css';
 
 /** Space kept between the last timeline row and the floating composer. */
 const DOCK_GAP = 16;
+const NO_QUESTIONS: NonNullable<AgentSessionInfo['pendingQuestions']> = [];
 
-export function AgentSessionView({ win, onNotify }: { win: StageWindow; onNotify?: (message: string) => void }) {
+export function AgentSessionView({
+  win,
+  onNotify,
+  hidden = false,
+  interactive = !hidden,
+}: {
+  win: StageWindow;
+  onNotify?: (message: string) => void;
+  /** Retained by the workspace stage but not shown (another tab is active). */
+  hidden?: boolean;
+  /** Shown and not covered by an overlay: only then does it take voice input or a focus request. */
+  interactive?: boolean;
+}) {
   const [reloadKey, setReloadKey] = useState(0);
   const { timeline, loading, error } = useWorkerTimeline(win.workerId, reloadKey);
   // A direct session belongs to the person at the keyboard; it has no dispatch, task, or report_done.
@@ -70,29 +85,39 @@ export function AgentSessionView({ win, onNotify }: { win: StageWindow; onNotify
   const [nextEffort, setNextEffort] = useState<string | null | undefined>(undefined);
   const policy = nextPolicy ?? info?.policy;
   const network = nextNetwork ?? info?.network ?? false;
-  const caps = sessionCapabilities(info);
+  const caps = useMemo(() => sessionCapabilities(info), [info]);
   const handoff = info?.handoff ?? null;
   const resumable = !handoff && Boolean(info?.providerSessionId) && (info?.status === 'suspended' || info?.status === 'failed');
   const title = info?.title || win.title;
-  const usage = totalTokenUsage(timeline);
+  const usageTotals = totalTokenUsage(timeline);
+  // Value-stable: a streaming patch without new token counts must not re-render the composer.
+  const usage = useMemo(
+    () => usageTotals,
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [usageTotals?.input, usageTotals?.output, usageTotals?.total],
+  );
   const activeTurn = activeTimelineTurn(timeline);
   const running = Boolean(activeTurn);
   const alive = info?.status === 'idle' || info?.status === 'running' || resumable;
   const cwd = info?.cwd ?? win.cwd ?? null;
-  const approvals = useMemo(() => pendingApprovals(timeline), [timeline]);
+  const approvals = useShallowStableArray(useMemo(() => pendingApprovals(timeline), [timeline]));
   const appearance = useSyncExternalStore(terminalSessionStore.subscribe, terminalSessionStore.getAppearance);
   const sessionId = direct ? win.workerId : undefined;
   const composerRef = useRef<ComposerHandle>(null);
   const editMessage = useCallback((text: string) => composerRef.current?.fill(text), []);
   const appendMessage = useCallback((text: string) => composerRef.current?.append(text), []);
   const canEdit = Boolean(sessionId) && alive;
-  useEffect(() => (canEdit ? composerTargets.register(win.id, { append: appendMessage }) : undefined), [canEdit, win.id, appendMessage]);
+  // A hidden (retained) or overlay-covered conversation never receives dictated text.
+  useEffect(
+    () => (canEdit && interactive ? composerTargets.register(win.id, { append: appendMessage }) : undefined),
+    [canEdit, interactive, win.id, appendMessage],
+  );
   // A conversation just launched from a menu or dialog takes the keyboard once it can accept input.
   useEffect(() => {
-    if (!canEdit || !composerFocusRequests.consume(win.workerId)) return;
+    if (!canEdit || !interactive || !composerFocusRequests.consume(win.workerId)) return;
     const frame = requestAnimationFrame(() => composerRef.current?.focus());
     return () => cancelAnimationFrame(frame);
-  }, [canEdit, win.workerId]);
+  }, [canEdit, interactive, win.workerId]);
   const disclosures = useSessionDisclosures();
   const fileLinkExistence = useMemo(() => createSessionFileLinkChecker(cwd), [cwd]);
   const prevFileCheckRunning = useRef<{ existence: typeof fileLinkExistence; running: boolean }>({
@@ -135,7 +160,12 @@ export function AgentSessionView({ win, onNotify }: { win: StageWindow; onNotify
   useLayoutEffect(() => {
     const dock = dockRef.current;
     if (!dock) return;
-    const measure = () => setDockHeight(dock.offsetHeight);
+    // A retained tab hidden with display:none measures 0; keep the last real height so the
+    // timeline's bottom inset (and a restored scrollTop near the end) survive the round trip.
+    const measure = () => {
+      const height = dock.offsetHeight;
+      if (height > 0) setDockHeight(height);
+    };
     measure();
     if (typeof ResizeObserver === 'undefined') return;
     const observer = new ResizeObserver(measure);
@@ -144,6 +174,7 @@ export function AgentSessionView({ win, onNotify }: { win: StageWindow; onNotify
   }, []);
   const composerInset = dockHeight + DOCK_GAP;
   const scroll = useTimelineScroll({ lastTurnKey: timeline?.turns.at(-1)?.key ?? null, composerInset });
+  const { scrollToEnd } = scroll;
 
   const session = useMemo(() => ({
     cwd, appearance, onNotify, fileLinkExistence,
@@ -175,7 +206,7 @@ export function AgentSessionView({ win, onNotify }: { win: StageWindow; onNotify
     }
   };
 
-  const send = async (text: string, attachments: AgentTurnAttachment[] = [], options?: { freshContext?: boolean }) => {
+  const send = useStableCallback(async (text: string, attachments: AgentTurnAttachment[] = [], options?: { freshContext?: boolean }) => {
     if (sessionId) {
       const sessions = window.vibeMeet?.agentSessions;
       if (!sessions) return false;
@@ -200,27 +231,28 @@ export function AgentSessionView({ win, onNotify }: { win: StageWindow; onNotify
       return ok;
     }
     return false;
-  };
+  });
 
   const sessionsApi = window.vibeMeet?.agentSessions;
   const expectedTurnId = activeTurn?.turnId;
-  const steer = expectedTurnId && activeTurn.commandKind !== 'compact' &&
-    sessionId && info?.status === 'running' && !handoff && caps.supportsSteer && sessionsApi?.steer
-    ? async (text: string) => {
-      if (steering) return false;
-      const target = steerTargetKey;
-      setSteering(true);
-      try {
-        const res = await sessionsApi!.steer!({ id: sessionId, expectedTurnId, text });
-        if (steerTargetRef.current === target) {
-          if (res && !res.ok) onNotify?.(res.error ?? '操作失败');
-          if (res?.ok) onNotify?.('引导已送达当前轮次');
-        }
-        return res?.ok ?? false;
-      } finally {
-        if (steerTargetRef.current === target) setSteering(false);
+  const canSteer = Boolean(expectedTurnId && activeTurn?.commandKind !== 'compact' &&
+    sessionId && info?.status === 'running' && !handoff && caps.supportsSteer && sessionsApi?.steer);
+  const steerNow = useStableCallback(async (text: string) => {
+    if (steering || !canSteer || !sessionId || !expectedTurnId) return false;
+    const target = steerTargetKey;
+    setSteering(true);
+    try {
+      const res = await sessionsApi!.steer!({ id: sessionId, expectedTurnId, text });
+      if (steerTargetRef.current === target) {
+        if (res && !res.ok) onNotify?.(res.error ?? '操作失败');
+        if (res?.ok) onNotify?.('引导已送达当前轮次');
       }
-    } : undefined;
+      return res?.ok ?? false;
+    } finally {
+      if (steerTargetRef.current === target) setSteering(false);
+    }
+  });
+  const steer = canSteer ? steerNow : undefined;
 
   const stop = () => {
     if (sessionId) {
@@ -228,16 +260,16 @@ export function AgentSessionView({ win, onNotify }: { win: StageWindow; onNotify
     }
   };
 
-  const answer = async (requestId: string, answers: Record<string, string[]> | null) => {
+  const answer = useStableCallback(async (requestId: string, answers: Record<string, string[]> | null) => {
     if (!sessionId) return false;
     return run('answer', async () => window.vibeMeet?.agentSessions?.answer({ id: sessionId, requestId, answers }));
-  };
+  });
 
-  const interrupt = () => {
+  const interrupt = useStableCallback(() => {
     if (sessionId) {
       void run('interrupt', async () => window.vibeMeet?.agentSessions?.interrupt({ id: sessionId }));
     }
-  };
+  });
 
   // The terminal pane writes the conversation from here on; this view sends nothing until it is taken back.
   const hasThreadTurns = currentThreadHasTurns(timeline?.turns ?? []);
@@ -322,6 +354,7 @@ export function AgentSessionView({ win, onNotify }: { win: StageWindow; onNotify
       });
       composerFocusRequests.request(res.session.id);
       void window.vibeMeet?.agentSessions?.close({ id: oldId });
+      timelineSnapshotStore.forget(oldId);
     } finally {
       setSwitchingAgent(false);
     }
@@ -453,12 +486,12 @@ export function AgentSessionView({ win, onNotify }: { win: StageWindow; onNotify
         return false;
       }
       if (res.message) onNotify?.(res.message);
-      if (action.type === 'set' || action.type === 'resume') scroll.scrollToEnd();
+      if (action.type === 'set' || action.type === 'resume') scrollToEnd();
       return true;
     } finally {
       setGoalBusy(false);
     }
-  }, [sessionId, onNotify, scroll]);
+  }, [sessionId, onNotify, scrollToEnd]);
 
   const runFeedbackCommand = useCallback((reason?: string) => {
     if (!sessionId) return;
@@ -504,12 +537,12 @@ export function AgentSessionView({ win, onNotify }: { win: StageWindow; onNotify
       }
       openSwarmPanel(res.swarmId);
       onNotify?.(mode === 'teamwork' ? '已创建 /teamwork：先和协调者确认团队蓝图' : 'Swarm 已启动，右侧面板实时展示进展');
-      scroll.scrollToEnd();
+      scrollToEnd();
       return true;
     } finally {
       setBusy(null);
     }
-  }, [sessionId, orchestratorOf, onNotify, scroll]);
+  }, [sessionId, orchestratorOf, onNotify, scrollToEnd]);
   const canSwarm = caps.orchestration && Boolean(orchestratorOf ? window.vibeMeet?.workstream : window.vibeMeet?.swarm);
 
   const slashControl = useMemo<ComposerSlashControl | undefined>(() => {
@@ -545,11 +578,31 @@ export function AgentSessionView({ win, onNotify }: { win: StageWindow; onNotify
       onDismissFeedback: dismissFeedback,
     };
   }, [
-    direct, sessionId, info, caps, canHistory, title, timeline?.turns, freshSessionArmed, goalBusy,
+    direct, sessionId, info, caps, canHistory, title, hasThreadTurns, freshSessionArmed, goalBusy,
     usageLimitsOpen, usageLimitsRefreshing, feedbackState, armFreshSession, disarmFreshSession,
     openUsageLimits, refreshUsageLimits, closeUsageLimits, openHistory, rename,
     canSwarm, runSwarmCommand, runGoalCommand, runFeedbackCommand, dismissFeedback,
   ]);
+
+  const onModelChange = useStableCallback((model: CodexModelOption) => {
+    setNextModel(model.id);
+    const effort = nextEffort !== undefined ? nextEffort : info?.effort;
+    if (!model.efforts.some((option) => option.value === effort)) setNextEffort(model.defaultEffort);
+  });
+  const toolbarModelId = nextModel ?? info?.model ?? null;
+  const toolbarEffort = nextEffort !== undefined ? nextEffort : info?.effort ?? null;
+  const toolbar = useMemo(() => (direct && sessionId && info && info.status !== 'closed' ? {
+    sessionId,
+    ...(cwd ? { cwd } : {}),
+    provider: info.provider,
+    sessionStatus: info.status,
+    capabilities: caps,
+    modelId: toolbarModelId,
+    effort: toolbarEffort,
+    onModelChange,
+    onEffortChange: setNextEffort,
+    onNotify,
+  } : undefined), [direct, sessionId, info, cwd, caps, toolbarModelId, toolbarEffort, onModelChange, onNotify]);
 
   const { stageTone, stageLabel } = deriveSessionStageBadge({
     direct,
@@ -643,15 +696,17 @@ export function AgentSessionView({ win, onNotify }: { win: StageWindow; onNotify
                   </div>
                 )
             )}
-            {timeline?.turns.map((turn) => (
-              <TurnView
-                key={turn.key}
-                turn={turn}
-                minHeight={turn.key === scroll.anchoredTurnKey ? scroll.anchoredMinHeight : undefined}
-                stopping={busy === 'interrupt' && turn.status === 'running'}
+            {timeline?.turns.length ? (
+              <SessionTurnList
+                turns={timeline.turns}
+                scrollerRef={scroll.scrollerRef}
+                anchoredTurnKey={scroll.anchoredTurnKey}
+                anchoredMinHeight={scroll.anchoredMinHeight}
+                stopping={busy === 'interrupt'}
                 latestResponseKey={latestResponseKey}
+                following={scroll.following}
               />
-            ))}
+            ) : null}
           </div>
         </div>
 
@@ -701,26 +756,9 @@ export function AgentSessionView({ win, onNotify }: { win: StageWindow; onNotify
               ...(caps.network ? { network, onNetworkChange: setNextNetwork } : {}),
               ...(handoff ? { endedText: '会话正在终端中继续，这里暂停发送' } : {}),
               resumable,
-              directQuestions: info?.pendingQuestions ?? [], onAnswer: answer,
+              directQuestions: info?.pendingQuestions ?? NO_QUESTIONS, onAnswer: answer,
             } : {})}
-            {...(direct && sessionId && info && info.status !== 'closed' ? {
-              toolbar: {
-                sessionId,
-                ...(cwd ? { cwd } : {}),
-                provider: info.provider,
-                sessionStatus: info.status,
-                capabilities: caps,
-                modelId: nextModel ?? info.model,
-                effort: nextEffort !== undefined ? nextEffort : info.effort,
-                onModelChange: (model: CodexModelOption) => {
-                  setNextModel(model.id);
-                  const effort = nextEffort !== undefined ? nextEffort : info.effort;
-                  if (!model.efforts.some((option) => option.value === effort)) setNextEffort(model.defaultEffort);
-                },
-                onEffortChange: setNextEffort,
-                onNotify,
-              },
-            } : {})}
+            {...(toolbar ? { toolbar } : {})}
             {...(slashControl ? { slash: slashControl } : {})}
             usage={usage}
             usageLimits={showsUsageLimits ? usageLimits : null}

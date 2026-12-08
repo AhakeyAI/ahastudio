@@ -23,6 +23,8 @@ interface SplitPaneContainerProps {
   fallbackShellId?: string;
   fallbackTitle?: string;
   leafCount: number;
+  /** The tab is retained but hidden by the workspace keep-alive stage. */
+  stageHidden?: boolean;
   searchOpen: boolean;
   onOpenSearch: () => void;
   onCloseSearch: () => void;
@@ -55,6 +57,7 @@ export function SplitPaneContainer({
   fallbackShellId,
   fallbackTitle,
   leafCount,
+  stageHidden = false,
   searchOpen,
   onOpenSearch,
   onCloseSearch,
@@ -167,6 +170,7 @@ export function SplitPaneContainer({
             shellId={effectiveShellId}
             cliId={effectiveCliId === 'shell' ? undefined : effectiveCliId}
             isActivePane={isActive}
+            stageHidden={stageHidden}
             searchOpen={searchOpen && isActive}
             onOpenSearch={onOpenSearch}
             onCloseSearch={onCloseSearch}
@@ -239,6 +243,7 @@ export function SplitPaneContainer({
           fallbackShellId={fallbackShellId}
           fallbackTitle={fallbackTitle}
           leafCount={leafCount}
+          stageHidden={stageHidden}
           searchOpen={searchOpen}
           onOpenSearch={onOpenSearch}
           onCloseSearch={onCloseSearch}
@@ -269,6 +274,7 @@ export function SplitPaneContainer({
           fallbackShellId={fallbackShellId}
           fallbackTitle={fallbackTitle}
           leafCount={leafCount}
+          stageHidden={stageHidden}
           searchOpen={searchOpen}
           onOpenSearch={onOpenSearch}
           onCloseSearch={onCloseSearch}

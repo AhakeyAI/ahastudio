@@ -157,6 +157,9 @@
 .local-terminal-workspace[data-sidebar="false"] .terminal-workspace-toolbar > :not(.terminal-sidebar-toggle) { display: none; }
 .local-terminal-workspace[data-sidebar="false"] .terminal-workspace-tabs { padding-left: calc(var(--titlebar-leading-inset) + 36px); background: var(--workspace-chrome); border-bottom: 1px solid var(--workspace-line); }
 
+/* Retained stage tabs: every kept tab fills the body; hidden ones are display:none (set inline). */
+.workspace-stage-slot { display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; }
+
 /* Split panes */
 .split-pane-branch { display: flex; flex: 1; min-width: 0; min-height: 0; width: 100%; height: 100%; }
 .split-pane-branch.is-horizontal { flex-direction: row; }
@@ -230,8 +233,6 @@
 .agent-badge.is-unread::after { content: ''; position: absolute; top: -2px; right: -3px; width: 6px; height: 6px; border-radius: 50%; background: var(--status-info); box-shadow: 0 0 0 1.5px var(--workspace-chrome); }
 .agent-badge.is-label.is-unread::after { top: -1px; right: -1px; }
 .agent-badge-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
-.agent-badge-spin { animation: agent-badge-spin 1s linear infinite; }
-@keyframes agent-badge-spin { to { transform: rotate(360deg); } }
 @keyframes agent-badge-pulse { 50% { opacity: 0.45; } }
 @media (prefers-reduced-motion: reduce) { .agent-badge-spin, .agent-badge.is-waiting.is-icon { animation: none; } }
 .local-terminal-workspace .split-pane-header .agent-badge.is-unread::after { box-shadow: 0 0 0 1.5px var(--workspace-sidebar); }

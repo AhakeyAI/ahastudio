@@ -119,7 +119,8 @@ export function useTimelineScroll(opts: {
 
   const measureAnchor = useCallback(() => {
     const scroller = scrollerRef.current;
-    if (!scroller) return;
+    // 0 means the retained tab is hidden (display:none), not a real viewport.
+    if (!scroller || scroller.clientHeight === 0) return;
     setAnchoredMinHeight(anchoredTurnMinHeight({ viewportHeight: scroller.clientHeight, composerInset: insetRef.current }));
   }, []);
 
@@ -128,6 +129,9 @@ export function useTimelineScroll(opts: {
     const content = contentRef.current;
     if (!scroller || !content || typeof ResizeObserver === 'undefined') return;
     const handleResize = () => {
+      // Hiding a retained tab reports 0 sizes; pinning or measuring then would lose the mode,
+      // anchor height and last scrollTop that the reveal relies on.
+      if (scroller.clientHeight === 0) return;
       measureAnchor();
       const disclosure = disclosureRef.current;
       disclosureRef.current = null;

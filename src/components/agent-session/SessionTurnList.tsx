@@ -1,0 +1,92 @@
+import { memo, useLayoutEffect, useRef, useState, type RefObject } from 'react';
+import { useVirtualizer } from '@tanstack/react-virtual';
+import type { WorkerTimelineTurn } from '../../types';
+import { spacerPadding, windowedIndexes } from '../../lib/virtual-list';
+import { measureRetainedElement, useRetainedVirtualItems } from '../ui/virtual-measure';
+import { TurnView } from './SessionTurnView';
+
+/** Below this many turns every turn stays mounted; virtualization only pays off for long histories. */
+export const VIRTUALIZE_TURNS_MIN = 30;
+const TURN_ESTIMATE = 320;
+/** Matches the `.asv-content` / `.asv-turn-list` flex gap. */
+const TURN_GAP = 28;
+
+/**
+ * Windowed list of turns laid out in normal flow (spacer padding above and below), so
+ * `useTimelineScroll` keeps working unchanged: the content still resizes as rows are measured,
+ * following-end still pins to `scrollHeight`, and the anchored turn's min-height is measured.
+ */
+export const SessionTurnList = memo(function SessionTurnList({
+  turns,
+  scrollerRef,
+  anchoredTurnKey,
+  anchoredMinHeight,
+  stopping,
+  latestResponseKey,
+  following,
+}: {
+  turns: readonly WorkerTimelineTurn[];
+  scrollerRef: RefObject<HTMLDivElement>;
+  anchoredTurnKey: string | null;
+  anchoredMinHeight: number;
+  /** An interrupt is in flight for the running turn. */
+  stopping: boolean;
+  latestResponseKey: string | null;
+  /** The timeline is pinned to its end (`useTimelineScroll` re-pins after every resize). */
+  following: boolean;
+}) {
+  const listRef = useRef<HTMLDivElement>(null);
+  const [scrollMargin, setScrollMargin] = useState(0);
+  const hasTurns = turns.length > 0;
+  useLayoutEffect(() => {
+    const list = listRef.current;
+    const scroller = scrollerRef.current;
+    if (!list || !scroller) return;
+    const next = Math.round(list.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop);
+    if (next >= 0) setScrollMargin((prev) => (prev === next ? prev : next));
+  }, [hasTurns, scrollerRef]);
+
+  const virtualizer = useVirtualizer({
+    count: turns.length,
+    getScrollElement: () => scrollerRef.current,
+    estimateSize: () => TURN_ESTIMATE,
+    getItemKey: (index) => turns[index]?.key ?? index,
+    overscan: 4,
+    gap: TURN_GAP,
+    scrollMargin,
+    rangeExtractor: (range) => windowedIndexes(range, VIRTUALIZE_TURNS_MIN),
+    measureElement: measureRetainedElement,
+  });
+  // While pinned, a turn above the viewport re-measuring must not nudge scrollTop: that nudge reads
+  // as the reader scrolling up and releases the pin a few pixels short of the end.
+  const followingRef = useRef(following);
+  followingRef.current = following;
+  virtualizer.shouldAdjustScrollPositionOnItemSizeChange = (item, _delta, instance) =>
+    !followingRef.current && item.start < (instance.scrollOffset ?? 0);
+  const items = useRetainedVirtualItems(virtualizer.getVirtualItems(), turns.length);
+  const pad = spacerPadding(items, virtualizer.getTotalSize(), scrollMargin);
+
+  return (
+    <div
+      ref={listRef}
+      className="asv-turn-list"
+      data-virtual-count={turns.length}
+      style={pad.top || pad.bottom ? { paddingTop: pad.top, paddingBottom: pad.bottom } : undefined}
+    >
+      {items.map((item) => {
+        const turn = turns[item.index];
+        if (!turn) return null;
+        return (
+          <div key={item.key} className="asv-turn-slot" data-index={item.index} ref={virtualizer.measureElement}>
+            <TurnView
+              turn={turn}
+              minHeight={turn.key === anchoredTurnKey ? anchoredMinHeight : undefined}
+              stopping={stopping && turn.status === 'running'}
+              latestResponseKey={latestResponseKey}
+            />
+          </div>
+        );
+      })}
+    </div>
+  );
+});

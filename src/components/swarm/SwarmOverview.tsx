@@ -11,10 +11,8 @@ import {
   GitPullRequest,
   LayoutGrid,
   List,
-  Loader2,
   Search,
-  X,
-} from 'lucide-react';
+  X } from 'lucide-react';
 import type { SwarmDetail } from '../../lib/swarm-client';
 import {
   ACTIVITY_LABELS,
@@ -51,6 +49,7 @@ import type {
 } from '../../types';
 import { WorkstreamWorktreeLinks, type GitViewTarget } from '../workstream/WorkstreamWorktreeLinks';
 import { SwarmAllAvatar, SwarmAvatar } from './SwarmAvatar';
+import { LoadingSpinner } from '../ui';
 
 export interface WorkstreamOverviewContext {
   workstream: Workstream;
@@ -79,7 +78,7 @@ function MemberBadge({ name, onOpen }: { name: string; onOpen?: () => void }) {
 
 function TaskStatus({ row }: { row: SwarmTaskRow }) {
   if (row.done) return <span className="swarm-task-check is-done"><Check size={11} strokeWidth={3} /></span>;
-  if (row.member.state === 'working') return <span className="swarm-task-check is-working"><Loader2 size={11} className="swarm-spin" /></span>;
+  if (row.member.state === 'working') return <span className="swarm-task-check is-working"><LoadingSpinner size={11} /></span>;
   return <span className="swarm-task-check"><CircleDashed size={11} /></span>;
 }
 

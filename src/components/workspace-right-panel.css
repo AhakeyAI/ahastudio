@@ -251,6 +251,10 @@
 .wrp-diff-ln { width: 1%; min-width: 34px; padding: 0 6px; text-align: right; color: var(--wrp-gutter-ink); user-select: none; font-variant-numeric: tabular-nums; }
 .wrp-diff-sign { width: 1%; padding: 0 4px; color: var(--wrp-muted); user-select: none; }
 .wrp-diff-text { padding-right: 12px; }
+/* Windowed diff: the collapsed sizer row keeps column widths of the whole diff, spacers keep its height. */
+.wrp-diff-row.wrp-diff-sizer { visibility: collapse; }
+.wrp-diff-spacer { display: table-row; }
+.wrp-diff-spacer > span { display: table-cell; padding: 0; }
 .wrp-diff-row.is-add { background: var(--wrp-diff-add-bg); }
 .wrp-diff-row.is-add .wrp-diff-ln { background: var(--wrp-diff-add-ln-bg); }
 .wrp-diff-row.is-add .wrp-diff-sign { color: var(--wrp-diff-add-sign); }
@@ -265,6 +269,8 @@
 .wrp-code pre { margin: 0; font: inherit; }
 .wrp-code-gutter { position: sticky; left: 0; padding: 0 8px 0 6px; min-width: 30px; text-align: right; color: var(--wrp-gutter-ink); background: var(--wrp-surface-subtle); border-right: 1px solid var(--wrp-line-subtle); user-select: none; }
 .wrp-code-text { padding: 0 12px 0 10px; white-space: pre; tab-size: 4; }
+/* Zero-height copy of the widest line (or the largest line number) keeps the windowed block's width. */
+.wrp-code-sizer { display: block; height: 0; overflow: hidden; visibility: hidden; }
 .wrp-diff-text span, .wrp-code-text span { font-family: inherit; font-size: inherit; line-height: inherit; }
 
 /* Line picking + agent composer */

@@ -4,39 +4,21 @@ import { SessionHistoryPanel } from './agent-session/SessionHistoryPanel';
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   useSyncExternalStore,
-  type ButtonHTMLAttributes,
   type CSSProperties,
-  type DragEvent,
   type MouseEvent as ReactMouseEvent,
   type ReactNode,
 } from 'react';
-import {
-  ArrowLeft,
-  ChevronRight,
-  Columns2,
-  Equal,
-  FolderOpen,
-  FolderPlus,
-  MessageSquarePlus,
-  MoreHorizontal,
-  PanelLeft,
-  PanelRight,
-  Plus,
-  Rows2,
-  Search,
-} from 'lucide-react';
+import { ArrowLeft, PanelLeft } from 'lucide-react';
 import { useStageWindows } from '../hooks/useStageWindows';
+import { useShallowStableRecords, useStableCallback } from '../hooks/useStableValue';
 import { toast } from '../lib/toast';
 import { agentStatusClient } from '../lib/agent-status-client';
-import {
-  agentStatusLabel,
-  isAgentStatusVisible,
-  pickAttentionStatus,
-  ptyIdForLeaf,
-} from '../lib/agent-status-view';
+import { agentStatusLabel, pickAttentionStatus, ptyIdForLeaf } from '../lib/agent-status-view';
 import { isPathInside, isSamePath } from '../lib/git-panel-model';
 import {
   buildSidebarWindowLineage,
@@ -53,14 +35,10 @@ import {
 } from '../lib/terminal-search-options';
 import { terminalSessionStore } from '../lib/terminal-session-store';
 import { usePickCwd } from './DirPickerModal';
-import { SplitPaneContainer } from './SplitPaneContainer';
-import { StageTabBar } from './StageTabBar';
-import { TerminalProfileIcon } from './TerminalProfileIcon';
 import { AgentStatusBadge, useAgentStatuses } from './AgentStatusBadge';
-import { AgentSessionView } from './AgentSessionView';
 import type { WorktreeHostActions } from './GitWorktreesPanel';
 import type { AgentPromptTarget } from './PanelPreview';
-import { clampRightPanelWidth, WorkspaceRightPanel, type RightPanelTab, type WorkstreamRightNavRequest } from './WorkspaceRightPanel';
+import { clampRightPanelWidth, type RightPanelTab, type WorkstreamRightNavRequest } from './WorkspaceRightPanel';
 import { OPEN_SWARM_EVENT } from '../lib/swarm-client';
 import {
   OPEN_WORKSTREAM_AGENT_EVENT,
@@ -78,26 +56,13 @@ import {
   shouldAutoAttemptLegacyImport,
   workstreamFolders,
 } from '../lib/workstream-ui-model';
-import { WorkstreamSidebarSwitcher } from './workstream/WorkstreamSidebarSwitcher';
 import { NewConversationModal, lastNewConversationTab } from './launcher/NewConversationModal';
 import { QuickJumpPalette } from './launcher/QuickJumpPalette';
 import { WorkspaceLanding } from './launcher/WorkspaceLanding';
-import {
-  ContextMenu,
-  ContextMenuContent,
-  ContextMenuTrigger,
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuTrigger,
-  formatShortcut,
-  Tooltip,
-  TooltipContent,
-  TooltipTrigger,
-} from './ui';
+import { formatShortcut } from './ui';
 import { canLaunchAgent, launcherAgents, launcherCatalog, launcherPrefs, resolveDefaultAgent, type LauncherAgent } from '../lib/launcher-catalog';
 import { composerFocusRequests, launchDesktopSession, launchTerminalAgent } from '../lib/launch-actions';
 import {
-  isProjectCollapsed,
   projectBindAction,
   readCollapsedProjects,
   readSidebarCollapsed,
@@ -107,13 +72,18 @@ import {
   writeSidebarCollapsed,
   writeSidebarWidth,
 } from '../lib/sidebar-layout';
-import { SidebarResizeHandle } from './sidebar/SidebarResizeHandle';
-import { ProjectContextItems, ProjectDropdownItems, type ProjectMenuModel } from './sidebar/ProjectRowMenu';
-import { toggleWindowMaximize, windowChromeKind, WindowControls } from './shell/WindowControls';
+import type { ProjectMenuModel } from './sidebar/ProjectRowMenu';
+import { toggleWindowMaximize, windowChromeKind } from './shell/WindowControls';
 import { uniqueFolders, type NewConversationRequest, type NewConversationTab } from '../lib/new-conversation-model';
 import { internalOrchestratorCwds, isInternalFolder, rememberProjectDirectory } from '../lib/project-directories';
 import { overlayShortcutAction, resolveWorkspaceShortcut, shortcutFocusContext, type WorkspaceShortcut } from '../lib/workspace-shortcuts';
 import type { Workstream } from '../types';
+import { timelineSnapshotStore } from '../lib/timeline-snapshot-store';
+import { TipButton } from './workspace/TipButton';
+import { WorkspaceRightPanelHost } from './workspace/WorkspaceRightPanelHost';
+import { WorkspaceSidebar } from './workspace/WorkspaceSidebar';
+import { WorkspaceStage, type TerminalStageActions } from './workspace/WorkspaceStage';
+import { WorkspaceTabHeader } from './workspace/WorkspaceTabHeader';
 import './local-terminal-workspace.css';
 
 function readDirectories(): string[] {
@@ -154,34 +124,11 @@ function terminalPanesInside(path: string): Array<{ windowId: string; leafId: st
 
 const folderName = (path: string) => path.split(/[\\/]/).filter(Boolean).at(-1) ?? path;
 
-/** Icon-only button whose label shows as a Tooltip (and stays its accessible name). */
-function TipButton({ label, side = 'bottom', ...props }: ButtonHTMLAttributes<HTMLButtonElement> & { label: string; side?: 'top' | 'bottom' }) {
-  return (
-    <Tooltip>
-      <TooltipTrigger asChild>
-        <button type="button" aria-label={label} {...props} />
-      </TooltipTrigger>
-      <TooltipContent side={side}>{label}</TooltipContent>
-    </Tooltip>
-  );
-}
-
 /** Double-clicking empty titlebar space maximizes, like a native caption bar. */
 function onTitlebarDoubleClick(event: ReactMouseEvent<HTMLElement>) {
   if (event.target instanceof Element && event.target.closest('button, input, a, [role="tab"], [role="menu"], [role="separator"]')) return;
   toggleWindowMaximize();
 }
-
-function hasDraggedFiles(event: DragEvent<HTMLElement>) {
-  return Array.from(event.dataTransfer?.types ?? []).includes('Files');
-}
-const phaseLabels = {
-  starting: '启动中',
-  running: '运行中',
-  exited: '已退出',
-  error: '错误',
-  closing: '关闭中',
-};
 
 export function LocalTerminalWorkspace({
   onBack,
@@ -207,12 +154,10 @@ export function LocalTerminalWorkspace({
   const [sidebar, setSidebar] = useState(() => !readSidebarCollapsed(localStorage));
   const [sidebarWidth, setSidebarWidth] = useState(() => readSidebarWidth(localStorage));
   const [collapsedProjects, setCollapsedProjects] = useState(() => readCollapsedProjects(localStorage));
-  const [dropActive, setDropActive] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
   const chromeKind = windowChromeKind();
   const catalog = useSyncExternalStore(launcherCatalog.subscribe, launcherCatalog.getSnapshot);
   const prefs = useSyncExternalStore(launcherPrefs.subscribe, launcherPrefs.getSnapshot);
-  const [query, setQuery] = useState('');
   const [defaultCwd, setDefaultCwd] = useState<string>();
   const [searchOpen, setSearchOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
@@ -304,7 +249,7 @@ export function LocalTerminalWorkspace({
   const activePtyId = activeLeafId ? ptyIdForLeaf(activeLeafId) : undefined;
   const activeAgent = activePtyId ? agents.get(activePtyId) : null;
   // Headless sessions have no PTY, so they can never receive pasted prompts.
-  const agentTargets: AgentPromptTarget[] = folderWindows.filter((win) => win.type !== 'agent-session').flatMap((win) => {
+  const agentTargetsLatest: AgentPromptTarget[] = folderWindows.filter((win) => win.type !== 'agent-session').flatMap((win) => {
     const leafIds = stage.getWindowLeafIds(win.id);
     return leafIds.map((leafId, index) => {
       const pane = win.panes?.[leafId];
@@ -324,6 +269,8 @@ export function LocalTerminalWorkspace({
     });
   });
 
+  // Rebuilt every render; kept stable while nothing changed so the memoized right panel can skip.
+  const agentTargets = useShallowStableRecords(agentTargetsLatest) as AgentPromptTarget[];
   const panelCwd = activePaneCwd ?? selectedCwd;
   const commandSignal = [
     activeLeafId ?? '',
@@ -536,10 +483,10 @@ export function LocalTerminalWorkspace({
     return null;
   }
 
-  const focusAgentTarget = (target: AgentPromptTarget) => {
+  const focusAgentTarget = useStableCallback((target: AgentPromptTarget) => {
     stage.setActiveWindow(target.windowId);
     stage.focusPane(target.windowId, target.leafId);
-  };
+  });
 
   const forgetFolder = (path: string) => {
     setDirectories((previous) => {
@@ -637,54 +584,7 @@ export function LocalTerminalWorkspace({
     };
   };
 
-  // OS folder drag-and-drop onto the sidebar. Only directories count; main re-validates the path.
-  const onSidebarDragOver = (event: DragEvent<HTMLElement>) => {
-    if (!hasDraggedFiles(event)) return;
-    event.preventDefault();
-    event.dataTransfer.dropEffect = 'copy';
-    if (!dropActive) setDropActive(true);
-  };
-  const onSidebarDragLeave = (event: DragEvent<HTMLElement>) => {
-    if (event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget)) return;
-    setDropActive(false);
-  };
-  const onSidebarDrop = (event: DragEvent<HTMLElement>) => {
-    if (!hasDraggedFiles(event)) return;
-    event.preventDefault();
-    setDropActive(false);
-    const api = window.vibeMeet;
-    const entries = Array.from(event.dataTransfer.items ?? []).map((item, index) => ({
-      directory: item.webkitGetAsEntry?.()?.isDirectory ?? null,
-      file: item.getAsFile() ?? event.dataTransfer.files[index] ?? null,
-    }));
-    const folders = entries.filter((entry) => entry.directory !== false && entry.file);
-    if (!folders.length) {
-      toast.info('请拖入文件夹');
-      return;
-    }
-    if (!api?.getPathForFile || !api.addDroppedFolder) {
-      toast.error('当前环境不支持拖入文件夹');
-      return;
-    }
-    void (async () => {
-      let added = 0;
-      for (const entry of folders) {
-        const path = entry.file ? api.getPathForFile!(entry.file) : null;
-        if (!path) continue;
-        const res = await api.addDroppedFolder!(path);
-        if (res.ok) {
-          selectFolder(res.path, true);
-          added++;
-        } else if (res.reason === 'not-directory') {
-          toast.info('请拖入文件夹');
-        } else if (res.reason !== 'cancelled') {
-          toast.error(`无法添加 ${folderName(path)}`);
-        }
-      }
-      if (added > 1) toast.success(`已添加 ${added} 个项目文件夹`);
-    })();
-  };
-  const worktreeActions: WorktreeHostActions = {
+  const worktreeActionsLatest: WorktreeHostActions = {
     openTerminal: openTerminalAt,
     selectProject: selectFolder,
     countTerminalsIn: (path) => terminalPanesInside(path).length,
@@ -705,6 +605,22 @@ export function LocalTerminalWorkspace({
     forgetProject: forgetFolder,
     pickDirectory: pickCwd,
   };
+  const worktreeActionsRef = useRef(worktreeActionsLatest);
+  useLayoutEffect(() => {
+    worktreeActionsRef.current = worktreeActionsLatest;
+  });
+  // One object for the panel's lifetime; each call runs the latest closure.
+  const worktreeActions = useMemo<WorktreeHostActions>(() => ({
+    openTerminal: (path) => worktreeActionsRef.current.openTerminal(path),
+    selectProject: (path) => worktreeActionsRef.current.selectProject(path),
+    countTerminalsIn: (path) => worktreeActionsRef.current.countTerminalsIn(path),
+    releaseTerminalsIn: (path) => worktreeActionsRef.current.releaseTerminalsIn(path),
+    forgetProject: (path) => worktreeActionsRef.current.forgetProject(path),
+    pickDirectory: (initial) => worktreeActionsRef.current.pickDirectory(initial),
+  }), []);
+  const consumeSwarmRequest = useCallback((nonce: number) => setSwarmRequest((curr) => (curr?.nonce === nonce ? undefined : curr)), []);
+  const consumeWorkstreamNavRequest = useCallback((nonce: number) => setWorkstreamNavRequest((curr) => (curr?.nonce === nonce ? null : curr)), []);
+  const closeRightPanel = useCallback(() => toggleRightPanel(false), [toggleRightPanel]);
 
   // One-time, read-only import of the legacy sidebar folders into the built-in 「未分类 Workstream」
   // (D1 / I10): automatic import tries at most once per launch to avoid high-frequency IPC retry loops;
@@ -811,22 +727,6 @@ export function LocalTerminalWorkspace({
     stage.setActiveWindow(id);
   };
 
-  const handleOpenSearch = useCallback(() => {
-    if (active) setSearchOpen(true);
-  }, [active]);
-
-  const handleCloseSearch = useCallback(() => {
-    setSearchOpen(false);
-  }, []);
-
-  const handleCwdChange = useCallback(
-    (leafId: string, nextCwd: string) => {
-      if (!active) return;
-      stage.updatePaneMeta(active.id, leafId, { cwd: nextCwd });
-    },
-    [active, stage],
-  );
-
   const handleNotify = useCallback((message: string) => {
     toast.info(message);
   }, []);
@@ -850,6 +750,7 @@ export function LocalTerminalWorkspace({
     if (closing?.type === 'agent-session' && isStandaloneSession(closing.workerId)) {
       void window.vibeMeet?.agentSessions?.close({ id: closing.workerId });
     }
+    if (closing?.type === 'agent-session' && closing.workerId) timelineSnapshotStore.forget(closing.workerId);
     stage.closeWindow(id);
   };
 
@@ -977,6 +878,23 @@ export function LocalTerminalWorkspace({
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
   }, []);
+  // One object for the workspace's lifetime, so retained terminal tabs (memoized) never re-render
+  // just because the workspace did; each call reads the latest state through the ref.
+  const requestClosePaneRef = useRef(requestClosePane);
+  requestClosePaneRef.current = requestClosePane;
+  const terminalActions = useMemo<TerminalStageActions>(() => ({
+    focusPane: (windowId, leafId) => stageWindowStore.focusPane(windowId, leafId),
+    splitPane: (windowId, leafId, direction) => { void stageWindowStore.splitPane(windowId, leafId, direction); },
+    closePane: (windowId, leafId) => requestClosePaneRef.current(windowId, leafId),
+    resizeRatio: (windowId, path, ratio, persist) => stageWindowStore.updateSplitRatio(windowId, path, ratio, persist),
+    cwdChange: (windowId, leafId, nextCwd) => stageWindowStore.updatePaneMeta(windowId, leafId, { cwd: nextCwd }),
+    openSearch: () => setSearchOpen(true),
+    closeSearch: () => setSearchOpen(false),
+    notify: (message) => toast.info(message),
+  }), []);
+  const getLeafCount = useCallback((windowId: string) => stageWindowStore.getWindowLeafIds(windowId).length, []);
+  // Every conversation / terminal tab across folders; switching folders keeps the others retained.
+  const stageWindows = windows.filter((win) => win.type === 'agent-session' || win.type === 'terminal');
   const sidebarToggleLabel = `${sidebar ? '收起侧栏' : '展开侧栏'} (${formatShortcut(['Mod', 'B'])})`;
   const activeSessionId = activeIsSession ? active?.workerId : undefined;
 
@@ -1012,340 +930,116 @@ export function LocalTerminalWorkspace({
       </header>
 
       {sidebar && (
-        <aside
-          className="terminal-workspace-sidebar"
-          aria-label="项目目录"
-          data-drop-active={dropActive || undefined}
-          onDragEnter={onSidebarDragOver}
-          onDragOver={onSidebarDragOver}
-          onDragLeave={onSidebarDragLeave}
-          onDrop={onSidebarDrop}
-        >
-          <WorkstreamSidebarSwitcher
-            onOpenOrchestrator={openOrchestratorSession}
-            onCreateWorkstream={() => openNewConversation('workstream', { cwd: selectedCwd })}
-            onNotify={handleNotify}
-            activeSessionId={activeSessionId}
-          />
-          {legacyImportError && defaultWorkstream && !workstreamSnapshot?.readOnly && (
-            <div className="ws-ui ws-legacy-retry" role="status">
-              <span title={legacyImportError}>旧目录导入失败：{legacyImportError}</span>
-              <div className="ws-legacy-retry-actions">
-                <button type="button" className="ws-btn" disabled={legacyImportBusy} onClick={() => void runLegacyImport(defaultWorkstream)}>
-                  {legacyImportBusy ? '重试中…' : '重试导入'}
-                </button>
-                <button type="button" className="ws-btn is-ghost" aria-label="忽略提示" onClick={() => setLegacyImportError(null)}>忽略</button>
-              </div>
-            </div>
-          )}
-          <label className="terminal-directory-search">
-            <Search size={14} />
-            <input
-              aria-label="搜索目录和终端"
-              placeholder="搜索目录和终端"
-              value={query}
-              onChange={(event) => setQuery(event.target.value)}
-            />
-          </label>
-          <div className="terminal-directory-heading">
-            <span>项目</span>
-            <TipButton label="添加项目目录" onClick={() => void addFolder()}>
-              <FolderPlus size={15} />
-            </TipButton>
-          </div>
-          <div className="terminal-directory-list scrollbar-sidebar">
-            {visibleFolders.map((path) => {
-              const lineageItems = filterLineageForFolder(windowLineage, path);
-              const tabs = lineageItems.map((item) => item.win);
-              const matchingLineage = lineageItems.filter((item) =>
-                item.win.title.toLowerCase().includes(query.toLowerCase()),
-              );
-              if (
-                query &&
-                !path.toLowerCase().includes(query.toLowerCase()) &&
-                !matchingLineage.length
-              ) {
-                return null;
-              }
-              // A search match always shows its sessions, even inside a collapsed project.
-              const collapsed = !query && isProjectCollapsed(collapsedProjects, path);
-              const name = folderName(path);
-              const menu = projectMenuModel(path);
-              const unread = tabs.reduce(
-                (count, win) =>
-                  count +
-                  stage
-                    .getWindowLeafIds(win.id)
-                    .filter((leafId) => agents.get(ptyIdForLeaf(leafId))?.unread).length,
-                0,
-              );
-              return (
-                <div className="terminal-directory-group" key={path} data-collapsed={collapsed || undefined}>
-                  <ContextMenu>
-                    <ContextMenuTrigger asChild>
-                      <div
-                        className={`terminal-directory-row ${selectedCwd && isSamePath(selectedCwd, path) ? 'is-selected' : ''}`}
-                      >
-                        <button
-                          type="button"
-                          className="terminal-directory-chevron"
-                          aria-label={collapsed ? `展开 ${name}` : `折叠 ${name}`}
-                          aria-expanded={!collapsed}
-                          disabled={!tabs.length}
-                          onClick={() => toggleProject(path)}
-                        >
-                          <ChevronRight size={13} aria-hidden="true" />
-                        </button>
-                        <button type="button" className="terminal-directory-open" title={path} onClick={() => selectFolder(path, true)}>
-                          <FolderOpen size={14} />
-                          <span>{name}</span>
-                        </button>
-                        {unread > 0 && (
-                          <span className="terminal-directory-attention" role="status" aria-label={`${unread} 个 Agent 需要关注`}>
-                            {unread}
-                          </span>
-                        )}
-                        <span className="terminal-directory-row-actions">
-                          <TipButton
-                            className="terminal-directory-row-action"
-                            label={`在 ${name} 新建对话`}
-                            onClick={() => {
-                              selectFolder(path, true);
-                              openNewConversation(lastNewConversationTab(), { cwd: path });
-                            }}
-                          >
-                            <Plus size={14} />
-                          </TipButton>
-                          <DropdownMenu>
-                            <Tooltip>
-                              <TooltipTrigger asChild>
-                                <DropdownMenuTrigger asChild>
-                                  <button type="button" className="terminal-directory-row-action" aria-label={`${name} 的更多操作`}>
-                                    <MoreHorizontal size={14} />
-                                  </button>
-                                </DropdownMenuTrigger>
-                              </TooltipTrigger>
-                              <TooltipContent side="bottom">更多操作</TooltipContent>
-                            </Tooltip>
-                            <DropdownMenuContent align="start" className="terminal-project-menu">
-                              <ProjectDropdownItems model={menu} />
-                            </DropdownMenuContent>
-                          </DropdownMenu>
-                        </span>
-                      </div>
-                    </ContextMenuTrigger>
-                    <ContextMenuContent className="terminal-project-menu">
-                      <ProjectContextItems model={menu} />
-                    </ContextMenuContent>
-                  </ContextMenu>
-                  {!collapsed && (query && !path.toLowerCase().includes(query.toLowerCase())
-                    ? matchingLineage
-                    : lineageItems
-                  ).map(({ win, depth }) => {
-                    const isSession = win.type === 'agent-session';
-                    const winLeafId = stage.getActiveLeafId(win);
-                    const winLeafCount = stage.getWindowLeafIds(win.id).length;
-                    const state = terminalSessionStore.getState(winLeafId);
-                    return (
-                      <button
-                        type="button"
-                        key={win.id}
-                        data-lineage-depth={depth > 0 ? depth : undefined}
-                        className={`terminal-directory-session ${depth > 0 ? 'is-child-worker' : ''} ${active?.id === win.id ? 'is-active' : ''}`}
-                        style={
-                          depth > 0
-                            ? ({ paddingLeft: `${12 + depth * 14}px` } as CSSProperties)
-                            : undefined
-                        }
-                        onClick={() => selectTab(win.id)}
-                        title={(isSession ? undefined : state.error) ?? win.title}
-                      >
-                        {depth > 0 && (
-                          <span className="terminal-lineage-connector" aria-hidden="true">
-                            └
-                          </span>
-                        )}
-                        <TerminalProfileIcon
-                          id={win.localCliId === 'shell' ? win.shellId : win.localCliId}
-                          size={14}
-                        />
-                        <span>{win.title}</span>
-                        {(() => {
-                          if (isSession) {
-                            const directSession = win.workerId
-                              ? agentSessions.find((item) => item.id === win.workerId)
-                              : undefined;
-                            const live = directSession
-                              ? directSession.status === 'running' || directSession.status === 'starting'
-                              : false;
-                            if (live) return <small className="is-agent">运行中</small>;
-                            if (directSession?.status === 'failed') return <small>错误</small>;
-                            return null;
-                          }
-                          const agentStatus = windowAgentStatus(win);
-                          if (isAgentStatusVisible(agentStatus) && state.phase === 'running' && !state.error) {
-                            return (
-                              <small className="is-agent">
-                                {winLeafCount > 1 ? `${winLeafCount}分屏 · ` : ''}
-                                <AgentStatusBadge status={agentStatus} size={11} />
-                                {agentStatusLabel(agentStatus)}
-                              </small>
-                            );
-                          }
-                          return (
-                            <small>
-                              {winLeafCount > 1 ? `${winLeafCount}分屏 · ` : ''}
-                              {state.error ? '错误' : phaseLabels[state.phase]}
-                            </small>
-                          );
-                        })()}
-                      </button>
-                    );
-                  })}
-                </div>
-              );
-            })}
-            {!visibleFolders.length && (
-              <p className="terminal-directory-hint">添加项目目录，或把文件夹拖到这里。</p>
-            )}
-          </div>
-          <button
-            type="button"
-            className="terminal-add-folder"
-            onClick={() => void addFolder()}
-          >
-            <Plus size={14} />
-            添加目录
-          </button>
-          {dropActive && (
-            <div className="sidebar-drop-zone" aria-hidden="true">
-              <FolderPlus size={18} />
-              <span>松开以添加项目文件夹</span>
-            </div>
-          )}
-          <SidebarResizeHandle width={sidebarWidth} target={() => rootRef.current} onCommit={commitSidebarWidth} />
-        </aside>
-      )}
-
-      <div className="terminal-workspace-tabs" onDoubleClick={onTitlebarDoubleClick}>
-        <StageTabBar
-          windows={folderWindows}
+        <WorkspaceSidebar
+          windowLineage={windowLineage}
+          visibleFolders={visibleFolders}
+          selectedCwd={selectedCwd}
           activeWindowId={active?.id ?? null}
-          onSelect={selectTab}
-          onClose={closeTab}
-          localOnly
-          renderTabBadge={(win) => (win.type === 'agent-session' ? null : <AgentStatusBadge status={windowAgentStatus(win)} />)}
-          {...(selectedCwd && window.vibeMeet?.agentSessions?.history ? { onOpenHistory: () => { dismissOverlay(); setHistoryOpen(true); } } : {})}
-          onNewConversation={() => openNewConversation(lastNewConversationTab(), { cwd: selectedCwd })}
-          onCreate={(type, opts) => {
-            dismissOverlay();
-            const cwd = selectedCwd ?? opts?.cwd;
-            if (type !== 'agent-session') return stage.createWindow(type, { ...opts, cwd });
-            const provider = SESSION_DRIVER_IDS.find((id) => id === opts?.localCliId) ?? 'codex';
-            // The starting tier comes from the driver's capabilities (Pi has no workspace-write).
-            void launchDesktopSession({ provider, ...(cwd ? { cwd } : {}), ...(opts?.title ? { title: opts.title } : {}) }).then((res) => {
-              if (!res.ok) handleNotify(res.error);
-            });
+          collapsedProjects={collapsedProjects}
+          agentSessions={agentSessions}
+          getWindowLeafIds={stage.getWindowLeafIds}
+          getActiveLeafId={stage.getActiveLeafId}
+          windowAgentStatus={windowAgentStatus}
+          isLeafUnread={(leafId) => Boolean(agents.get(ptyIdForLeaf(leafId))?.unread)}
+          projectMenuModel={projectMenuModel}
+          onToggleProject={toggleProject}
+          onSelectFolder={(path) => selectFolder(path, true)}
+          onSelectTab={selectTab}
+          onNewConversationIn={(path) => {
+            selectFolder(path, true);
+            openNewConversation(lastNewConversationTab(), { cwd: path });
+          }}
+          onAddFolder={() => void addFolder()}
+          onFolderAdded={(path) => selectFolder(path, true)}
+          sidebarWidth={sidebarWidth}
+          resizeTarget={() => rootRef.current}
+          onCommitWidth={commitSidebarWidth}
+          switcher={{
+            onOpenOrchestrator: openOrchestratorSession,
+            onCreateWorkstream: () => openNewConversation('workstream', { cwd: selectedCwd }),
+            onNotify: handleNotify,
+            activeSessionId,
+          }}
+          legacyImport={{
+            error: legacyImportError,
+            busy: legacyImportBusy,
+            visible: Boolean(defaultWorkstream && !workstreamSnapshot?.readOnly),
+            onRetry: () => { if (defaultWorkstream) void runLegacyImport(defaultWorkstream); },
+            onDismiss: () => setLegacyImportError(null),
           }}
         />
-        <div className="terminal-tab-actions">
-          {active && activeLeafId && !overlayOpen && (
-            <>
-              <TipButton
-                className={searchOpen ? 'is-active' : ''}
-                label={`搜索终端内容 (${searchShortcut})`}
-                onClick={() => setSearchOpen((prev) => !prev)}
-              >
-                <Search size={14} />
-              </TipButton>
-              <TipButton label="左右分屏 (Ctrl+Shift+D)" onClick={() => stage.splitPane(active.id, activeLeafId, 'horizontal')}>
-                <Columns2 size={14} />
-              </TipButton>
-              <TipButton label="上下分屏 (Ctrl+Shift+E)" onClick={() => stage.splitPane(active.id, activeLeafId, 'vertical')}>
-                <Rows2 size={14} />
-              </TipButton>
-              {activeLeafIds.length > 1 && (
-                <TipButton label="均分所有窗格" onClick={() => stage.equalizePanes(active.id)}>
-                  <Equal size={14} />
-                </TipButton>
-              )}
-              <span className="terminal-tab-actions-sep" aria-hidden />
-            </>
-          )}
-          <TipButton
-            className={rightPanel ? 'is-active' : ''}
-            label="Git、文件与工作树面板 (Ctrl+Shift+G)"
-            aria-expanded={rightPanel}
-            onClick={() => {
-              if (overlayOpen) {
-                onCloseOverlay?.();
-                toggleRightPanel(true);
-              } else {
-                toggleRightPanel();
-              }
-            }}
-          >
-            <PanelRight size={14} />
-          </TipButton>
-        </div>
-        {toolbarExtra && (
-          <div className="terminal-workspace-toolbar-extra">
-            {toolbarExtra}
-          </div>
-        )}
-        <WindowControls />
-      </div>
-      {rightPanel && (
-        <WorkspaceRightPanel
-          swarmRequest={swarmRequest}
-          onConsumeSwarmRequest={(nonce) => setSwarmRequest((curr) => (curr?.nonce === nonce ? undefined : curr))}
-          workstreamNavRequest={workstreamNavRequest}
-          onConsumeWorkstreamNavRequest={(nonce) => setWorkstreamNavRequest((curr) => (curr?.nonce === nonce ? null : curr))}
-          activeSessionId={activeIsSession ? active?.workerId : undefined}
-          cwd={panelCwd}
-          tab={rightTab}
-          onTabChange={changeRightTab}
-          width={rightWidth}
-          onWidthChange={changeRightWidth}
-          commandSignal={commandSignal}
-          onNotify={handleNotify}
-          onClose={() => toggleRightPanel(false)}
-          worktreeActions={worktreeActions}
-          agentTargets={agentTargets}
-          onAgentPromptSent={focusAgentTarget}
-        />
       )}
+
+      <WorkspaceTabHeader
+        windows={folderWindows}
+        activeWindowId={active?.id ?? null}
+        onSelect={selectTab}
+        onClose={closeTab}
+        renderTabBadge={(win) => (win.type === 'agent-session' ? null : <AgentStatusBadge status={windowAgentStatus(win)} />)}
+        {...(selectedCwd && window.vibeMeet?.agentSessions?.history ? { onOpenHistory: () => { dismissOverlay(); setHistoryOpen(true); } } : {})}
+        onNewConversation={() => openNewConversation(lastNewConversationTab(), { cwd: selectedCwd })}
+        onCreate={(type, opts) => {
+          dismissOverlay();
+          const cwd = selectedCwd ?? opts?.cwd;
+          if (type !== 'agent-session') return stage.createWindow(type, { ...opts, cwd });
+          const provider = SESSION_DRIVER_IDS.find((id) => id === opts?.localCliId) ?? 'codex';
+          // The starting tier comes from the driver's capabilities (Pi has no workspace-write).
+          void launchDesktopSession({ provider, ...(cwd ? { cwd } : {}), ...(opts?.title ? { title: opts.title } : {}) }).then((res) => {
+            if (!res.ok) handleNotify(res.error);
+          });
+        }}
+        terminal={active && activeLeafId && !overlayOpen ? {
+          searchOpen,
+          searchShortcut,
+          canEqualize: activeLeafIds.length > 1,
+          onToggleSearch: () => setSearchOpen((prev) => !prev),
+          onSplit: (direction) => stage.splitPane(active.id, activeLeafId, direction),
+          onEqualize: () => stage.equalizePanes(active.id),
+        } : null}
+        rightPanelOpen={rightPanel}
+        onToggleRightPanel={() => {
+          if (overlayOpen) {
+            onCloseOverlay?.();
+            toggleRightPanel(true);
+          } else {
+            toggleRightPanel();
+          }
+        }}
+        toolbarExtra={toolbarExtra}
+        onDoubleClick={onTitlebarDoubleClick}
+      />
+      <WorkspaceRightPanelHost
+        open={rightPanel}
+        swarmRequest={swarmRequest}
+        onConsumeSwarmRequest={consumeSwarmRequest}
+        workstreamNavRequest={workstreamNavRequest}
+        onConsumeWorkstreamNavRequest={consumeWorkstreamNavRequest}
+        activeSessionId={activeIsSession ? active?.workerId : undefined}
+        cwd={panelCwd}
+        tab={rightTab}
+        onTabChange={changeRightTab}
+        width={rightWidth}
+        onWidthChange={changeRightWidth}
+        commandSignal={commandSignal}
+        onNotify={handleNotify}
+        onClose={closeRightPanel}
+        worktreeActions={worktreeActions}
+        agentTargets={agentTargets}
+        onAgentPromptSent={focusAgentTarget}
+      />
 
       {overlay && <div className="workspace-overlay">{overlay}</div>}
 
-      <main className="local-terminal-body">
-        {active && activeIsSession ? (
-          <AgentSessionView key={active.id} win={active} onNotify={handleNotify} />
-        ) : active && activeLeafId ? (
-          <SplitPaneContainer
-            node={active.splitTree ?? { type: 'leaf', id: active.id }}
-            activeLeafId={activeLeafId}
-            panes={active.panes ?? {}}
-            fallbackCwd={active.cwd}
-            fallbackCliId={active.localCliId}
-            fallbackShellId={active.shellId}
-            fallbackTitle={active.title}
-            leafCount={activeLeafIds.length}
-            searchOpen={searchOpen}
-            onOpenSearch={handleOpenSearch}
-            onCloseSearch={handleCloseSearch}
-            onFocusPane={(leafId) => stage.focusPane(active.id, leafId)}
-            onSplitPane={(leafId, direction) =>
-              stage.splitPane(active.id, leafId, direction)
-            }
-            onClosePane={(leafId) => requestClosePane(active.id, leafId)}
-            onResizeRatio={(path, ratio, persist) =>
-              stage.updateSplitRatio(active.id, path, ratio, persist)
-            }
-            onCwdChange={handleCwdChange}
-            onNotify={handleNotify}
-          />
-        ) : (
+      <WorkspaceStage
+        windows={stageWindows}
+        activeId={active && (activeIsSession || activeLeafId) ? active.id : null}
+        overlayOpen={overlayOpen}
+        searchOpen={searchOpen}
+        getActiveLeafId={stage.getActiveLeafId}
+        getLeafCount={getLeafCount}
+        terminalActions={terminalActions}
+        onNotify={handleNotify}
+        landing={(
           <WorkspaceLanding
             folder={selectedCwd && !isInternalFolder(selectedCwd, internalCwds, directories) ? folderName(selectedCwd) : null}
             workstream={activeWorkstream && !workstreamSnapshot?.readOnly ? { title: activeWorkstream.title } : null}
@@ -1356,6 +1050,7 @@ export function LocalTerminalWorkspace({
             onAddFolder={() => void addFolder()}
           />
         )}
+      >
         {historyOpen && selectedCwd && (
           <SessionHistoryPanel
             className="is-floating"
@@ -1391,7 +1086,7 @@ export function LocalTerminalWorkspace({
             </div>
           </div>
         )}
-      </main>
+      </WorkspaceStage>
       <NewConversationModal
         request={newConversation}
         onClose={() => setNewConversation(null)}

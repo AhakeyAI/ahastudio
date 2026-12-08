@@ -1,5 +1,6 @@
-import { Fragment, useEffect, useMemo, useState, useSyncExternalStore, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react';
-import { Bot, ClipboardPaste, FileDiff, FileText, LoaderCircle, RefreshCw, Send, X } from 'lucide-react';
+import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react';
+import { useVirtualizer } from '@tanstack/react-virtual';
+import { Bot, ClipboardPaste, FileDiff, FileText, RefreshCw, Send, X } from 'lucide-react';
 import type { BundledLanguage } from 'shiki/langs';
 import {
   agentStatusLabel,
@@ -21,6 +22,9 @@ import {
   type GitChangeGroupId,
 } from '../lib/git-panel-model';
 import type { AgentPaneStatus, GitDiffResult, WorkspaceFsReadFileResult } from '../types';
+import { LoadingSpinner } from './ui';
+import { useRetainedVirtualItems } from './ui/virtual-measure';
+import { lineIndexAt, selectionBounds, spacerPadding, widestLine, windowedIndexes } from '../lib/virtual-list';
 
 export type PanelPreviewTarget =
   | { kind: 'diff'; cwd: string; path: string; staged: boolean; group: GitChangeGroupId }
@@ -209,23 +213,26 @@ function DiffBody({
   const appearance = useSyncExternalStore(terminalSessionStore.subscribe, terminalSessionStore.getAppearance);
   const codeLang = useCodeLanguage(path);
   const tokenRows = useCodeHighlight('diff', shown, codeLang, appearance);
-  const highlightedRows = useMemo(
-    () => tokenRows?.map((rowTokens, index) =>
-      rowTokens?.length && shown[index].text
-        ? renderLineTokens(rowTokens)
-        : shown[index].text || ' '
-    ),
-    [tokenRows, shown],
-  );
-  const lo = selection ? Math.min(selection.anchor, selection.focus) : -1;
-  const hi = selection ? Math.max(selection.anchor, selection.focus) : -1;
+  // Hidden sizer row: the widest text and line numbers keep table columns stable while windowing.
+  const sizer = useMemo(() => {
+    const widest = widestLine(shown.map((row) => row.text));
+    let oldLine = 0;
+    let newLine = 0;
+    for (const row of shown) {
+      if (row.oldLine && row.oldLine > oldLine) oldLine = row.oldLine;
+      if (row.newLine && row.newLine > newLine) newLine = row.newLine;
+    }
+    return { text: widest.index >= 0 ? shown[widest.index]!.text : '', oldLine, newLine };
+  }, [shown]);
+  const { lo, hi } = selectionBounds(selection, rows.length);
+  const { scrollRef, contentRef, items, pad } = useFixedLineWindow(shown.length);
 
   useEffect(() => {
     if (!rows.length) {
       onContext(null);
       return;
     }
-    const picked = selection && lo < rows.length ? buildDiffSnippet(rows, lo, Math.min(hi, rows.length - 1)) : buildDiffSnippet(rows);
+    const picked = lo >= 0 ? buildDiffSnippet(rows, lo, hi) : buildDiffSnippet(rows);
     const range = lineRangeText(picked.startLine, picked.endLine);
     onContext({
       relativePath: path,
@@ -245,37 +252,48 @@ function DiffBody({
     event.preventDefault();
     onSelectLine(index, event.shiftKey);
   };
+  const renderRow = (index: number) => {
+    const row = shown[index]!;
+    const rowTokens = tokenRows?.[index];
+    return (
+      <div
+        key={index}
+        className={`wrp-diff-row is-${row.kind} ${index >= lo && index <= hi ? 'is-picked' : ''}`}
+        role="row"
+      >
+        <span className="wrp-diff-ln is-pickable" aria-hidden onMouseDown={pick(index)} title="点击选择行，Shift+点击扩展">
+          {row.oldLine ?? ''}
+        </span>
+        <span className="wrp-diff-ln is-pickable" aria-hidden onMouseDown={pick(index)} title="点击选择行，Shift+点击扩展">
+          {row.newLine ?? ''}
+        </span>
+        <span className="wrp-diff-sign" aria-hidden>
+          {row.kind === 'add' ? '+' : row.kind === 'del' ? '-' : ''}
+        </span>
+        <span className="wrp-diff-text">
+          {rowTokens?.length && row.text ? renderLineTokens(rowTokens) : row.text || ' '}
+        </span>
+      </div>
+    );
+  };
   return (
-    <div className="wrp-preview-scroll">
+    <div className="wrp-preview-scroll" ref={scrollRef}>
       <div className="wrp-diff-stats">
         <span className="is-add">+{stats.added}</span>
         <span className="is-del">−{stats.removed}</span>
-        {loading && <LoaderCircle size={12} className="wrp-spin" />}
+        {loading && <LoadingSpinner size={12} />}
         {result.truncated && <span className="wrp-warn">差异过大，已截断</span>}
       </div>
-      <div className="wrp-diff" role="table" aria-label="文件差异">
-        {shown.map((row, index) => {
-          return (
-            <div
-              key={index}
-              className={`wrp-diff-row is-${row.kind} ${index >= lo && index <= hi ? 'is-picked' : ''}`}
-              role="row"
-            >
-              <span className="wrp-diff-ln is-pickable" aria-hidden onMouseDown={pick(index)} title="点击选择行，Shift+点击扩展">
-                {row.oldLine ?? ''}
-              </span>
-              <span className="wrp-diff-ln is-pickable" aria-hidden onMouseDown={pick(index)} title="点击选择行，Shift+点击扩展">
-                {row.newLine ?? ''}
-              </span>
-              <span className="wrp-diff-sign" aria-hidden>
-                {row.kind === 'add' ? '+' : row.kind === 'del' ? '-' : ''}
-              </span>
-              <span className="wrp-diff-text">
-                {highlightedRows ? highlightedRows[index] : row.text || ' '}
-              </span>
-            </div>
-          );
-        })}
+      <div className="wrp-diff" role="table" aria-label="文件差异" ref={contentRef} data-virtual-count={shown.length}>
+        <div className="wrp-diff-row wrp-diff-sizer" aria-hidden>
+          <span className="wrp-diff-ln">{sizer.oldLine || ''}</span>
+          <span className="wrp-diff-ln">{sizer.newLine || ''}</span>
+          <span className="wrp-diff-sign">+</span>
+          <span className="wrp-diff-text">{sizer.text}</span>
+        </div>
+        {pad.top > 0 && <div className="wrp-diff-spacer" style={{ height: pad.top }} aria-hidden><span /></div>}
+        {items.map(renderRow)}
+        {pad.bottom > 0 && <div className="wrp-diff-spacer" style={{ height: pad.bottom }} aria-hidden><span /></div>}
       </div>
       {rows.length > MAX_DIFF_ROWS && (
         <p className="wrp-preview-empty">仅显示前 {MAX_DIFF_ROWS} 行差异，共 {rows.length} 行。</p>
@@ -283,7 +301,6 @@ function DiffBody({
     </div>
   );
 }
-
 function FileBody({
   target,
   token,
@@ -335,18 +352,12 @@ function FileBody({
   const appearance = useSyncExternalStore(terminalSessionStore.subscribe, terminalSessionStore.getAppearance);
   const codeLang = useCodeLanguage(relativePath);
   const tokenLines = useCodeHighlight('code', shown, codeLang, appearance);
-  const highlightedCode = useMemo(
-    () => tokenLines?.map((lineTokens, i) => (
-      <Fragment key={i}>
-        {lineTokens?.length && shown[i] ? renderLineTokens(lineTokens) : shown[i]}
-        {i < tokenLines.length - 1 ? '\n' : null}
-      </Fragment>
-    )),
-    [tokenLines, shown],
-  );
-  const shownCount = Math.min(lines.length, MAX_FILE_LINES);
-  const lo = selection ? Math.min(selection.anchor, selection.focus, shownCount - 1) : -1;
-  const hi = selection ? Math.min(Math.max(selection.anchor, selection.focus), shownCount - 1) : -1;
+  const widestText = useMemo(() => {
+    const widest = widestLine(shown);
+    return widest.index >= 0 ? shown[widest.index]! : '';
+  }, [shown]);
+  const { lo, hi } = selectionBounds(selection, shown.length);
+  const { scrollRef, contentRef, items, pad } = useFixedLineWindow(shown.length);
 
   useEffect(() => {
     if (!result?.ok) {
@@ -370,21 +381,23 @@ function FileBody({
   if (result.binary) {
     return <p className="wrp-preview-empty">二进制文件（{formatFileSize(result.size)}），不支持预览。</p>;
   }
-  const hasVisibleCode = shown.length > 1 || (shown[0] ?? '') !== '';
   const onGutter = (event: MouseEvent<HTMLPreElement>) => {
     event.preventDefault();
+    // The gutter spans every line (window padding included), so its top is line 0.
     const rect = event.currentTarget.getBoundingClientRect();
-    const index = Math.floor((event.clientY - rect.top) / CODE_LINE_HEIGHT);
-    if (index >= 0 && index < shown.length) onSelectLine(index, event.shiftKey);
+    const index = lineIndexAt(event.clientY - rect.top, CODE_LINE_HEIGHT, shown.length);
+    if (index >= 0) onSelectLine(index, event.shiftKey);
   };
+  const windowStyle = { paddingTop: pad.top, paddingBottom: pad.bottom };
+  const lastShown = items[items.length - 1];
   return (
-    <div className="wrp-preview-scroll">
+    <div className="wrp-preview-scroll" ref={scrollRef}>
       <div className="wrp-diff-stats">
         <span>{formatFileSize(result.size)}</span>
         <span>{lines.length} 行</span>
         {result.truncated && <span className="wrp-warn">文件过大，仅显示开头部分</span>}
       </div>
-      <div className="wrp-code">
+      <div className="wrp-code" ref={contentRef} data-virtual-count={shown.length}>
         {lo >= 0 && (
           <div
             className="wrp-code-pick"
@@ -392,13 +405,21 @@ function FileBody({
             aria-hidden
           />
         )}
-        <pre className="wrp-code-gutter is-pickable" aria-hidden onMouseDown={onGutter} title="点击选择行，Shift+点击扩展">
-          {shown.map((_, i) => i + 1).join('\n')}
+        <pre className="wrp-code-gutter is-pickable" aria-hidden onMouseDown={onGutter} title="点击选择行，Shift+点击扩展" style={windowStyle}>
+          <span className="wrp-code-sizer">{shown.length}</span>
+          {items.map((i) => (i === lastShown ? `${i + 1}` : `${i + 1}\n`)).join('')}
         </pre>
-        <pre className="wrp-code-text">
-          {highlightedCode && hasVisibleCode
-            ? highlightedCode
-            : shown.join('\n') || ' '}
+        <pre className="wrp-code-text" style={windowStyle}>
+          <span className="wrp-code-sizer">{widestText}</span>
+          {items.length ? items.map((i) => {
+            const lineTokens = tokenLines?.[i];
+            return (
+              <Fragment key={i}>
+                {lineTokens?.length && shown[i] ? renderLineTokens(lineTokens) : shown[i]}
+                {i !== lastShown ? '\n' : null}
+              </Fragment>
+            );
+          }) : ' '}
         </pre>
       </div>
       {lines.length > MAX_FILE_LINES && (
@@ -408,6 +429,47 @@ function FileBody({
   );
 }
 
+/** Below this many lines every line stays mounted. */
+const VIRTUALIZE_LINES_MIN = 400;
+
+/**
+ * Windows a fixed-line-height block inside the preview scroller. Rows are never measured: every
+ * diff row and code line is exactly CODE_LINE_HEIGHT tall (`white-space: pre`, no wrapping).
+ */
+function useFixedLineWindow(count: number) {
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
+  const [scrollMargin, setScrollMargin] = useState(0);
+  useLayoutEffect(() => {
+    const scroller = scrollRef.current;
+    const content = contentRef.current;
+    if (!scroller || !content) return;
+    // Content above the lines (diff stats, banners) only moves when the document changes or that
+    // header resizes, so measure then instead of on every scroll-driven render.
+    const measure = () => {
+      if (scroller.clientHeight === 0) return; // hidden retained stage
+      const next = Math.round(content.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop);
+      if (next >= 0) setScrollMargin((prev) => (prev === next ? prev : next));
+    };
+    measure();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(measure);
+    for (let el = content.previousElementSibling; el; el = el.previousElementSibling) observer.observe(el);
+    return () => observer.disconnect();
+  }, [count]);
+  const virtualizer = useVirtualizer({
+    count,
+    getScrollElement: () => scrollRef.current,
+    estimateSize: () => CODE_LINE_HEIGHT,
+    overscan: 40,
+    scrollMargin,
+    rangeExtractor: (range) => windowedIndexes(range, VIRTUALIZE_LINES_MIN),
+  });
+  const virtualItems = useRetainedVirtualItems(virtualizer.getVirtualItems(), count);
+  const pad = spacerPadding(virtualItems, virtualizer.getTotalSize(), scrollMargin);
+  const items = virtualItems.map((item) => item.index);
+  return { scrollRef, contentRef, items, pad };
+}
 function defaultTarget(targets: AgentPromptTarget[]): AgentPromptTarget | undefined {
   return (
     targets.find((t) => t.isActive && t.isAgent) ??
@@ -564,7 +626,7 @@ function AgentComposer({
           disabled={!target || !context || busy}
           onClick={() => void send(true)}
         >
-          {busy ? <LoaderCircle size={12} className="wrp-spin" /> : <Send size={12} />} 发送
+          {busy ? <LoadingSpinner size={12} /> : <Send size={12} />} 发送
         </button>
       </div>
     </div>
@@ -574,7 +636,7 @@ function AgentComposer({
 function PreviewLoading() {
   return (
     <p className="wrp-preview-empty">
-      <LoaderCircle size={13} className="wrp-spin" /> 加载中…
+      <LoadingSpinner size={13} /> 加载中…
     </p>
   );
 }
