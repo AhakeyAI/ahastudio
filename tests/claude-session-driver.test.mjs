@@ -244,17 +244,25 @@ const deltaText = (timeline, kind) => timeline.filter((event) => event.type === 
 // --- Pure protocol helpers ---
 
 test('Claude launch args, parent env scrubbing, control envelope, and model parsing', async () => {
-  assert.deepEqual(claudeLaunchArgs({ policy: 'workspace-write', sessionId: 'sid-1' }), [
+  assert.deepEqual(claudeLaunchArgs({ policy: 'workspace-write', executionScope: 'direct', sessionId: 'sid-1' }), [
     '-p', '--output-format', 'stream-json', '--input-format', 'stream-json', '--verbose',
     '--include-partial-messages', '--replay-user-messages', '--permission-prompt-tool', 'stdio',
     '--permission-mode', 'default', '--allow-dangerously-skip-permissions', '--session-id', 'sid-1',
   ]);
-  assert.deepEqual(claudeLaunchArgs({ policy: 'read-only', resumeSessionId: 'sid-prev' }), [
+  assert.deepEqual(claudeLaunchArgs({ policy: 'read-only', executionScope: 'direct', resumeSessionId: 'sid-prev' }), [
     '-p', '--output-format', 'stream-json', '--input-format', 'stream-json', '--verbose',
     '--include-partial-messages', '--replay-user-messages', '--permission-prompt-tool', 'stdio',
     '--permission-mode', 'plan', '--allow-dangerously-skip-permissions', '--resume', 'sid-prev',
   ]);
-  assert.ok(claudeLaunchArgs({ policy: 'full-auto', sessionId: 'sid-2' }).includes('bypassPermissions'));
+  assert.ok(claudeLaunchArgs({ policy: 'full-auto', executionScope: 'direct', sessionId: 'sid-2' }).includes('bypassPermissions'));
+  // A sandboxed worker (the default scope) never gets the bypass switch, even at full access.
+  const worker = claudeLaunchArgs({ policy: 'full-auto', sessionId: 'sid-3' });
+  assert.ok(!worker.includes('--allow-dangerously-skip-permissions'));
+  assert.ok(!worker.includes('bypassPermissions'));
+  assert.deepEqual(worker.slice(worker.indexOf('--permission-mode'), worker.indexOf('--permission-mode') + 2), ['--permission-mode', 'acceptEdits']);
+  // `own` leaves Claude on its own default mode in a direct conversation.
+  const own = claudeLaunchArgs({ policy: 'workspace-write', permission: { permissionMode: 'own', readOnly: false }, executionScope: 'direct', sessionId: 'sid-4' });
+  assert.ok(!own.includes('--permission-mode'));
 
   const savedClaudeCode = process.env.CLAUDECODE;
   const savedEntrypoint = process.env.CLAUDE_CODE_ENTRYPOINT;
@@ -634,8 +642,8 @@ test('permissions: workspace-write asks user & sanitizes ANSI; read-only denies;
     if (req.kind === 'approval') return { decision: 'accept' };
     return { answers: { q1: ['SQLite'], q2: ['Auth', 'Cache'] } };
   });
-  const d3 = new ClaudeSessionDriver(child3, rec3.events, { sessionId: 'sid-fa', policy: 'full-auto' });
-  await d3.open({ cwd: tmpdir(), model: null, policy: 'full-auto' });
+  const d3 = new ClaudeSessionDriver(child3, rec3.events, { sessionId: 'sid-fa', policy: 'full-auto', executionScope: 'direct' });
+  await d3.open({ cwd: tmpdir(), model: null, policy: 'full-auto', executionScope: 'direct' });
   assert.deepEqual(modesTried, ['bypassPermissions', 'auto', 'default']);
   await d3.startTurn({ turnKey: 'k1', prompt: 'go' });
   await rec3.finished;
@@ -863,9 +871,12 @@ test('AgentSessionManager: Claude session switches policy live, saves/restores a
   activeCancel();
   await until(() => manager.list()[0].pendingQuestions.length === 0 && manager.list()[0].status === 'idle');
 
-  // Terminal handoff produces `claude --resume <id>` and enforces single writer.
+  // Terminal handoff produces `claude --resume <id>` plus the conversation's own permission
+  // (full access, from the last turn) and enforces single writer.
   const handoff = await manager.handoffToTerminal(session.id);
-  assert.deepEqual(handoff, { ok: true, cliId: 'claude', args: ['--resume', 'claude-sid-1'], cwd: dir });
+  assert.deepEqual(handoff, {
+    ok: true, cliId: 'claude', args: ['--resume', 'claude-sid-1', '--dangerously-skip-permissions'], cwd: dir, notice: null,
+  });
   assert.equal(manager.bindHandoff(session.id, 'local-handoff-claude'), true);
   assert.equal(manager.reclaim(session.id, () => true).ok, false);
   assert.deepEqual(manager.reclaim(session.id, () => false), { ok: true });
@@ -1305,7 +1316,7 @@ test('resume preserves saved effort, model-switch adapts inherited effort, conve
   assert.equal(manager2.list()[0].providerSessionId, 'claude-reset-sid-2');
   const handoff = await manager2.handoffToTerminal(created.id);
   assert.equal(handoff.ok, true);
-  assert.deepEqual(handoff.args, ['--resume', 'claude-reset-sid-2']);
+  assert.deepEqual(handoff.args, ['--resume', 'claude-reset-sid-2', '--permission-mode', 'default']);
   await manager2.dispose();
 
   // 4. On Windows, spawnWindowsCodexJob silences #< CLIXML PowerShell progress output on stderr.

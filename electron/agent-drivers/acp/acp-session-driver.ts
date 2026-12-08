@@ -7,8 +7,13 @@ import { readFileSync } from 'node:fs';
 import { basename, extname } from 'node:path';
 import type {
   AgentOutputSlice, AgentRuntimeResponse, AgentSessionDriver, AgentSessionEvents, AgentSessionPolicy,
-  AgentTurnAttachment, TurnDelivery,
+  AgentTurnAttachment, DriverPermissionInput, PermissionApplyResult, TurnDelivery,
 } from '../../orchestration/agent-session-driver.js';
+import {
+  DRIVER_PERMISSION_SUPPORT, clampPermissionChoice, effectivePermissionState, permissionStateFrom, samePermissionState,
+  toLegacySessionPolicy, type AgentPermissionState, type ClampedPermission, type EffectivePermissionState,
+  type PermissionExecutionScope,
+} from '../../orchestration/agent-permissions.js';
 import type { CodexModelOption } from '../../orchestration/codex-catalog.js';
 import { ahaToolDecision, parseAhaMcpToolName } from '../../orchestration/headless-workers.js';
 import type { WorkerTimelineEvent, WorkerTimelineFileChange, WorkerTimelineItemStatus } from '../../orchestration/worker-timeline.js';
@@ -19,7 +24,7 @@ import {
   JSON_RPC_2_ENVELOPE, JsonlRpc, JsonlRpcClosedError, JsonlRpcError, JsonlRpcWriteError, type JsonlRecord,
 } from '../jsonl-rpc.js';
 import { AcpRequestError } from './acp-form-elicitation.js';
-import type { AcpClaimedRequest, AcpLaunchSpec, AcpToolUpdate } from './acp-dialects.js';
+import { acpLaunchGrantsFullAccess, type AcpClaimedRequest, type AcpLaunchSpec, type AcpToolUpdate } from './acp-dialects.js';
 
 export const ACP_PROTOCOL_VERSION = 1;
 const AUTH_REQUIRED = -32000;
@@ -79,6 +84,12 @@ export interface AcpDriverOptions {
   };
   /** Credentials the process was given, redacted from everything the driver reports. */
   secrets?: readonly string[];
+  /** The 5-choice state the session starts in; `open`'s `permission` / `policy` win when given. */
+  permission?: AgentPermissionState;
+  /** Absent means `sandboxed-worker`: only a direct conversation may get launch-granted full access. */
+  executionScope?: PermissionExecutionScope;
+  /** The process was spawned with the spec's `fullAccessArgs` (see `acpLaunchArgs`). */
+  launchedFullAccess?: boolean;
 }
 
 /** An ACP stdio MCP server entry (`McpServerStdio`). */
@@ -174,7 +185,20 @@ export class AcpSessionDriver implements AgentSessionDriver {
   private pendingInstructions: string | null = null;
   private initialized: Obj | null = null;
   private acpSessionId: string | null = null;
-  private policy: AgentSessionPolicy = 'workspace-write';
+  private scope: PermissionExecutionScope;
+  private readonly launchedFullAccess: boolean;
+  private requestedPermission: AgentPermissionState;
+  /** What the host enforces now (session mode written, requests answered by it). */
+  private effectivePermission: AgentPermissionState;
+  private fallbackReason: string | null = null;
+  private opening = false;
+  private pickedWhileStarting: AgentPermissionState | null = null;
+  /** Mode writes in pick order, so an earlier pick never lands after a later one. */
+  private modeQueue: Promise<void> = Promise.resolve();
+  /** The host wrote a session mode: going back to the agent's own mode needs a fresh process. */
+  private modeSetByHost = false;
+  /** A mode write got no answer: it may still land, so the mode is unknown until a relaunch. */
+  private modeUnanswered = false;
   private active: AcpTurn | null = null;
   private prompts = 0;
   private currentModel: string | null = null;
@@ -206,6 +230,10 @@ export class AcpSessionDriver implements AgentSessionDriver {
     this.mcpServers = options.mcpServers ?? [];
     this.ahaMcp = options.ahaMcp ?? null;
     this.secrets = options.secrets ?? [];
+    this.scope = options.executionScope ?? 'sandboxed-worker';
+    this.launchedFullAccess = options.launchedFullAccess === true;
+    this.requestedPermission = permissionStateFrom({ permission: options.permission });
+    this.effectivePermission = this.clamp(this.requestedPermission).state;
     this.outputBuffer = new RedactedOutputBuffer(this.secrets, OUTPUT_LIMIT);
     this.proc = new AgentProcessHandle(child, this.secrets);
     this.rpc = new JsonlRpc(child.stdout, child.stdin, JSON_RPC_2_ENVELOPE, {
@@ -231,6 +259,76 @@ export class AcpSessionDriver implements AgentSessionDriver {
   get effectiveModel(): string | null { return this.currentModel; }
   get effectiveEffort(): string | null { return this.currentEffort; }
 
+  /** The legacy tier of the enforced state, for the Aha tool contract. */
+  private get policy(): AgentSessionPolicy {
+    return toLegacySessionPolicy(this.effectivePermission.permissionMode, this.effectivePermission.readOnly);
+  }
+
+  private clamp(state: AgentPermissionState): ClampedPermission {
+    return clampPermissionChoice(DRIVER_PERMISSION_SUPPORT[this.spec.driver], state, this.scope);
+  }
+
+  /** Live where the agent allows it; launch-granted full access and a return to `own` relaunch. */
+  async applyPermissionMode(state: AgentPermissionState): Promise<PermissionApplyResult> {
+    if (this.opening) {
+      this.permissionPickedWhileStarting(state);
+      return { status: 'pending-next-turn', state: this.permissionSnapshot() };
+    }
+    if (this.requiresRelaunchForPermission(state)) {
+      this.requestedPermission = { ...state };
+      return { status: 'needs-relaunch', state: this.emitPermissionState() };
+    }
+    await this.applyPermission(state);
+    return { status: 'applied', state: this.permissionSnapshot() };
+  }
+
+  permissionPickedWhileStarting(state: AgentPermissionState): void {
+    this.pickedWhileStarting = { ...state };
+  }
+
+  runningPermissionMode(): EffectivePermissionState {
+    return this.permissionSnapshot();
+  }
+
+  requiresRelaunchForPermission(state: AgentPermissionState): boolean {
+    if (this.modeUnanswered) return true;
+    const clamped = this.clamp(state).state;
+    const config = this.spec.permissionModeConfig;
+    if (config?.fullAccessAtLaunch && acpLaunchGrantsFullAccess(this.spec, clamped, this.scope) !== this.launchedFullAccess) return true;
+    return Boolean(config) && clamped.permissionMode === 'own' && !clamped.readOnly && this.modeSetByHost;
+  }
+
+  async settlePermissionTransition(): Promise<boolean> {
+    await this.modeQueue;
+    return !this.modeUnanswered;
+  }
+
+  private permissionSnapshot(): EffectivePermissionState {
+    const clamped = this.clamp(this.requestedPermission);
+    return effectivePermissionState({
+      requested: this.requestedPermission,
+      effective: this.effectivePermission,
+      reported: this.currentMode,
+      pendingNextTurn: !samePermissionState(clamped.state, this.effectivePermission),
+      fallbackReason: clamped.fallbackReason ?? this.fallbackReason,
+      activeMode: this.modeUnanswered ? null : this.effectivePermission.permissionMode,
+    });
+  }
+
+  private emitPermissionState(): EffectivePermissionState {
+    const state = this.permissionSnapshot();
+    this.events.onPermissionStateChanged?.(state);
+    return state;
+  }
+
+  /** The host answers ordinary permission requests itself (with `allow_once` only). */
+  private get hostAnswersRequests(): boolean {
+    const state = this.effectivePermission;
+    if (state.readOnly || state.permissionMode !== 'full-access') return false;
+    // A launch-granted full access is the agent's own; what still asks (plan approvals) is the person's.
+    return !(this.spec.permissionModeConfig?.fullAccessAtLaunch && this.launchedFullAccess);
+  }
+
   /** Models the agent offered for this session (none before `open`). */
   models(): CodexModelOption[] {
     const images = object(object(this.initialized?.agentCapabilities).promptCapabilities).image === true;
@@ -240,10 +338,12 @@ export class AcpSessionDriver implements AgentSessionDriver {
     }));
   }
 
-  async open({ cwd, model, effort, restoreSavedEffort, policy, resumeSessionId, developerInstructions }: {
+  async open({ cwd, model, effort, restoreSavedEffort, policy, resumeSessionId, developerInstructions, permission, executionScope }: {
     cwd: string; model: string | null; effort?: string | null; restoreSavedEffort?: boolean; policy: AgentSessionPolicy; resumeSessionId?: string;
     network?: boolean; developerInstructions?: string;
-  }): Promise<string> {
+  } & DriverPermissionInput): Promise<string> {
+    if (executionScope === 'sandboxed-worker') this.scope = 'sandboxed-worker';
+    this.opening = true;
     try {
       const initialized = await this.initialize();
       const instructions = developerInstructions?.trim() || null;
@@ -273,32 +373,48 @@ export class AcpSessionDriver implements AgentSessionDriver {
       if (effort && effort !== this.currentEffort && (!restoreSavedEffort || supported)) {
         await this.setEffort(effort);
       }
-      await this.applyPolicy(policy);
+      await this.applyPermission(permissionStateFrom({ permission, policy }), permission ? undefined : policy);
+      const picked = this.pickedWhileStarting;
+      this.pickedWhileStarting = null;
+      if (picked && !samePermissionState(picked, this.requestedPermission) && !this.requiresRelaunchForPermission(picked)) {
+        await this.applyPermission(picked);
+      } else if (picked) {
+        this.requestedPermission = { ...picked };
+        this.emitPermissionState();
+      }
       this.pendingInstructions = instructions && !sessionMeta ? instructions : null;
       return id;
     } catch (error) {
       throw new Error(this.proc.withStderr(this.redact(this.describe(error)), (value) => this.redact(value)));
+    } finally {
+      this.opening = false;
     }
   }
 
   startTurn(input: {
     turnKey: string; prompt: string; effort?: string | null; model?: string | null; policy?: AgentSessionPolicy;
     network?: boolean; attachments?: readonly AgentTurnAttachment[];
-  }): Promise<TurnDelivery> {
+  } & DriverPermissionInput): Promise<TurnDelivery> {
     return this.runPrompt(input, true);
   }
 
-  private async runPrompt({ turnKey, prompt, effort, model, policy, attachments = [] }: {
+  private async runPrompt({ turnKey, prompt, effort, model, policy, attachments = [], permission, executionScope }: {
     turnKey: string; prompt: string; effort?: string | null; model?: string | null; policy?: AgentSessionPolicy;
     network?: boolean; attachments?: readonly AgentTurnAttachment[];
-  }, withInstructions: boolean): Promise<TurnDelivery> {
+  } & DriverPermissionInput, withInstructions: boolean): Promise<TurnDelivery> {
     if (!this.alive || !this.acpSessionId || this.active) {
       return { status: 'not_accepted', reason: `${this.spec.label} 会话已关闭或正忙` };
+    }
+    // A turn may narrow the scope to a sandboxed worker, never widen it.
+    if (executionScope === 'sandboxed-worker') this.scope = 'sandboxed-worker';
+    const requested = permission || policy ? permissionStateFrom({ permission, policy }) : null;
+    if (requested && this.requiresRelaunchForPermission(requested)) {
+      return { status: 'not_accepted', reason: `需要重启 ${this.spec.label} 才能切换到这个权限` };
     }
     try {
       if (model && model !== this.currentModel) await this.setModel(model);
       if (effort && effort !== this.currentEffort) await this.setEffort(effort);
-      if (policy) await this.applyPolicy(policy);
+      if (requested) await this.applyPermission(requested, permission ? undefined : policy);
     } catch (error) {
       return { status: this.alive ? 'not_accepted' : 'unknown_acceptance', reason: this.redact(this.describe(error)) };
     }
@@ -540,27 +656,65 @@ export class AcpSessionDriver implements AgentSessionDriver {
     this.currentEffort = effort;
   }
 
-  private async applyPolicy(policy: AgentSessionPolicy): Promise<void> {
-    if (!driverCapabilities(this.spec.driver).policies.includes(policy)) {
-      throw new Error(`${this.spec.label} 不支持「${policy}」权限档位`);
+  /** Serialized: each pick's mode write waits for the one before it. */
+  private applyPermission(state: AgentPermissionState, legacyPolicy?: AgentSessionPolicy): Promise<void> {
+    const run = this.modeQueue.then(() => this.writePermission(state, legacyPolicy));
+    this.modeQueue = run.catch(() => undefined);
+    return run;
+  }
+
+  /** The session mode a state needs, or null when the agent's current mode stays. */
+  private sessionModeFor(state: AgentPermissionState): string | null {
+    const readOnlyMode = this.spec.dialect.readOnlyMode;
+    if (state.readOnly) return readOnlyMode?.value ?? null;
+    const config = this.spec.permissionModeConfig;
+    if (config) return state.permissionMode === 'own' ? null : config.values[state.permissionMode] ?? config.values.ask;
+    if (readOnlyMode && (state.permissionMode !== 'own' || this.currentMode === readOnlyMode.value)) return readOnlyMode.normal;
+    return null;
+  }
+
+  private async writePermission(state: AgentPermissionState, legacyPolicy?: AgentSessionPolicy): Promise<void> {
+    if (legacyPolicy && !driverCapabilities(this.spec.driver).policies.includes(legacyPolicy)) {
+      throw new Error(`${this.spec.label} 不支持「${legacyPolicy}」权限档位`);
     }
-    const mode = this.spec.dialect.readOnlyMode;
-    const wanted = mode ? (policy === 'read-only' ? mode.value : mode.normal) : null;
-    if (wanted && this.currentMode !== wanted) {
-      if (!this.modeValues.includes(wanted)) {
-        if (policy === 'read-only') throw new Error(`${this.spec.label} 没有只读模式`);
-      } else if (this.modeConfigId) {
-        const response = object(await this.rpc.request('session/set_config_option', {
-          sessionId: this.acpSessionId, configId: this.modeConfigId, value: wanted,
-        }));
-        this.readConfigOptions(response.configOptions);
-        this.currentMode = wanted;
+    const clamped = this.clamp(state);
+    let effective = clamped.state;
+    let reason = clamped.fallbackReason;
+    let wanted = this.sessionModeFor(effective);
+    if (wanted && !this.modeValues.includes(wanted)) {
+      if (effective.readOnly) throw new Error(`${this.spec.label} 没有只读模式`);
+      const config = this.spec.permissionModeConfig;
+      if (config && effective.permissionMode !== 'ask' && this.modeValues.includes(config.values.ask)) {
+        // The agent does not offer this mode now: fall back to asking, never wider.
+        reason = [reason, `mode_unavailable:${effective.permissionMode}`].filter(Boolean).join(',');
+        effective = { permissionMode: 'ask', readOnly: false };
+        wanted = config.values.ask;
       } else {
-        await this.rpc.request('session/set_mode', { sessionId: this.acpSessionId, modeId: wanted });
-        this.currentMode = wanted;
+        wanted = null;
       }
     }
-    this.policy = policy;
+    if (wanted && this.currentMode !== wanted) {
+      try {
+        if (this.modeConfigId) {
+          const response = object(await this.rpc.request('session/set_config_option', {
+            sessionId: this.acpSessionId, configId: this.modeConfigId, value: wanted,
+          }));
+          this.readConfigOptions(response.configOptions);
+        } else {
+          await this.rpc.request('session/set_mode', { sessionId: this.acpSessionId, modeId: wanted });
+        }
+      } catch (error) {
+        // Only the agent's refusal proves the old mode held; otherwise it may still land.
+        if (!(error instanceof JsonlRpcError)) this.modeUnanswered = true;
+        throw error;
+      }
+      this.currentMode = wanted;
+      this.modeSetByHost = true;
+    }
+    this.requestedPermission = { ...state };
+    this.effectivePermission = effective;
+    this.fallbackReason = reason;
+    this.emitPermissionState();
   }
 
   private promptBlocks(prompt: string, attachments: readonly AgentTurnAttachment[]): Obj[] {
@@ -665,6 +819,7 @@ export class AcpSessionDriver implements AgentSessionDriver {
         return;
       case 'current_mode_update':
         this.currentMode = text(update.currentModeId) ?? this.currentMode;
+        this.emitPermissionState();
         return;
       default:
         return;
@@ -749,22 +904,27 @@ export class AcpSessionDriver implements AgentSessionDriver {
     if (claimed?.kind === 'question') return this.ask('session/request_permission', claimed);
     const options = array(request.options).map(object).filter((option) => typeof option.optionId === 'string');
     const pick = (kinds: string[]) => kinds.map((kind) => options.find((option) => option.kind === kind)).find(Boolean);
-    const allow = pick(['allow_once', 'allow_always']);
+    // The host never persists a grant: its own answers are `allow_once` only.
+    const allow = pick(['allow_once']);
+    // The person may keep an "always" grant in a direct conversation, never for a sandboxed worker.
+    const personAllow = allow ?? (this.scope === 'direct' ? pick(['allow_always']) : undefined);
     const reject = pick(['reject_once', 'reject_always']);
     const select = (option: Obj | undefined) => (option ? { outcome: { outcome: 'selected', optionId: option.optionId } } : cancelled);
     // The role's Aha tools never wait on a prompt, read-only included: report_done must always work.
     // Other Aha tools go to the person in every tier but full-auto, which refuses them.
     const aha = claimed ? null : this.ahaDecision(object(request.toolCall));
-    if (aha === 'allow' && allow) return select(allow);
+    // An agent that offers only "always" for its own Aha tool still gets the contract tool approved.
+    const ahaAllow = allow ?? pick(['allow_always']);
+    if (aha === 'allow' && ahaAllow) return select(ahaAllow);
     if (aha === 'deny') {
       this.timeline(turn, { type: 'notice', level: 'warning', text: '完全自动模式：已拒绝一次需要人工确认的 Aha 编排操作' });
       return select(reject);
     }
-    if (this.policy === 'read-only' && aha !== 'ask') {
+    if (this.effectivePermission.readOnly && aha !== 'ask') {
       this.timeline(turn, { type: 'notice', level: 'warning', text: '只读模式：已拒绝一次需要授权的操作' });
       return select(reject);
     }
-    if (this.policy === 'full-auto' && !claimed && aha === null && allow) return select(allow);
+    if (this.hostAnswersRequests && !claimed && aha === null && allow) return select(allow);
     const toolCall = object(request.toolCall);
     const command = text(object(toolCall.rawInput).command);
     const title = text(toolCall.title) ?? text(toolCall.kind) ?? 'tool';
@@ -784,7 +944,7 @@ export class AcpSessionDriver implements AgentSessionDriver {
       return cancelled;
     }
     if (this.disconnected || this.active !== turn || turn.cancelRequested || signal.aborted) return cancelled;
-    return 'decision' in response && response.decision === 'accept' ? select(allow) : select(reject);
+    return 'decision' in response && response.decision === 'accept' ? select(personAllow) : select(reject);
   }
 
   /** Questions always wait for the person, whatever the policy. */

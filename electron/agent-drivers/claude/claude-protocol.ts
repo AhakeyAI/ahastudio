@@ -14,6 +14,10 @@ import type {
   AgentSessionPolicy,
   AgentTurnAttachment,
 } from '../../orchestration/agent-session-driver.js';
+import {
+  claudePermissionPlan, normalizeLegacyPolicy, presentationPaths, stripAnsiControl,
+  type AgentPermissionState, type PermissionExecutionScope,
+} from '../../orchestration/agent-permissions.js';
 import type { CodexModelOption } from '../../orchestration/codex-catalog.js';
 import type {
   WorkerTimelineEvent,
@@ -105,12 +109,17 @@ export function claudePermissionModeForPolicy(policy: AgentSessionPolicy): Claud
 }
 
 /**
- * CLI arguments for Claude Code's bidirectional stream-json stdio transport.
- * Always passes `--allow-dangerously-skip-permissions` (which does not enable bypass by itself)
- * so switching to `full-auto` between turns via `set_permission_mode` needs no relaunch.
+ * CLI arguments for Claude Code's bidirectional stream-json stdio transport. A direct conversation
+ * passes `--allow-dangerously-skip-permissions` (which does not enable bypass by itself) so a
+ * live switch to full access needs no relaunch; a sandboxed worker never gets it. `own` omits
+ * `--permission-mode` so Claude keeps the person's own default mode.
  */
 export function claudeLaunchArgs(options: {
   policy: AgentSessionPolicy;
+  /** The 5-choice state; wins over `policy`. */
+  permission?: AgentPermissionState;
+  /** Absent means `sandboxed-worker`. */
+  executionScope?: PermissionExecutionScope;
   sessionId?: string;
   resumeSessionId?: string;
   model?: string | null;
@@ -120,7 +129,7 @@ export function claudeLaunchArgs(options: {
   /** Appended to Claude's system prompt for this process, e.g. the Coordinator rules. */
   appendSystemPrompt?: string;
 }): string[] {
-  const mode = claudePermissionModeForPolicy(options.policy);
+  const plan = claudePermissionPlan(options.permission ?? normalizeLegacyPolicy(options.policy), options.executionScope ?? 'sandboxed-worker');
   return [
     '-p',
     '--output-format', 'stream-json',
@@ -129,8 +138,8 @@ export function claudeLaunchArgs(options: {
     '--include-partial-messages',
     '--replay-user-messages',
     '--permission-prompt-tool', 'stdio',
-    '--permission-mode', mode,
-    '--allow-dangerously-skip-permissions',
+    ...(plan.mode ? ['--permission-mode', plan.mode] : []),
+    ...(plan.allowBypass ? ['--allow-dangerously-skip-permissions'] : []),
     ...(options.resumeSessionId
       ? ['--resume', options.resumeSessionId]
       : options.sessionId ? ['--session-id', options.sessionId] : []),
@@ -421,6 +430,30 @@ export function formatClaudeApprovalInput(toolName: string, input: Obj, request:
   } catch {
     return title ?? toolName;
   }
+}
+
+/** Structured, ANSI-stripped approval card fields; the producer's title never stands in for the action. */
+export function claudeApprovalPresentation(toolName: string, input: Obj, request: Obj): {
+  displayName?: string; description?: string; decisionReason?: string; blockedPath?: string; matchedAskRule?: string;
+  dangerouslyDisableSandbox?: boolean; personOnly?: boolean; paths?: string[];
+} {
+  const displayName = stripAnsiControl(request.display_name ?? request.title, 200);
+  const description = stripAnsiControl(request.description ?? input.description, 2_000);
+  const decisionReason = stripAnsiControl(request.decision_reason, 2_000);
+  const blockedPath = stripAnsiControl(request.blocked_path, 1_000);
+  const matchedAskRule = stripAnsiControl(request.matched_ask_rule ?? asObject(request.decision_reason_detail).rule, 500);
+  const pathCandidates = ['file_path', 'notebook_path', 'path'].map((key) => input[key]);
+  const paths = blockedPath ? presentationPaths(pathCandidates, blockedPath) : [];
+  return {
+    ...(displayName && displayName !== toolName ? { displayName } : {}),
+    ...(description ? { description } : {}),
+    ...(decisionReason ? { decisionReason } : {}),
+    ...(blockedPath ? { blockedPath } : {}),
+    ...(matchedAskRule ? { matchedAskRule } : {}),
+    ...(input.dangerouslyDisableSandbox === true ? { dangerouslyDisableSandbox: true } : {}),
+    ...(claudeRequestRequiresPerson(toolName, request) ? { personOnly: true } : {}),
+    ...(paths.length ? { paths } : {}),
+  };
 }
 
 export function formatClaudeApprovalMessage(request: Obj): string | undefined {

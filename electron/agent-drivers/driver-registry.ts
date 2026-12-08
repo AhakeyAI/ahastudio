@@ -1,7 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import type { AgentSessionDriver, AgentSessionEvents, AgentSessionPolicy } from '../orchestration/agent-session-driver.js';
+import {
+  permissionStateFrom, type AgentPermissionState, type PermissionExecutionScope,
+} from '../orchestration/agent-permissions.js';
 import { AcpSessionDriver } from './acp/acp-session-driver.js';
-import { ACP_LAUNCH_SPECS, type AcpLaunchSpec } from './acp/acp-dialects.js';
+import { ACP_LAUNCH_SPECS, acpLaunchArgs, acpLaunchGrantsFullAccess, type AcpLaunchSpec } from './acp/acp-dialects.js';
 import { resolveAgentCommand, spawnAgentProcess } from './agent-process.js';
 import {
   CLAUDE_PARENT_SESSION_ENV_KEYS, CLAUDE_SESSION_ENV, claudeAhaMcpConfig, claudeLaunchArgs,
@@ -15,6 +18,10 @@ import { ahaMcpSecrets } from './secret-redaction.js';
 
 export interface DriverLaunchOptions {
   policy: AgentSessionPolicy;
+  /** The 5-choice state; wins over `policy`. */
+  permission?: AgentPermissionState;
+  /** Absent means `sandboxed-worker`; a person's own conversation passes `direct`. */
+  executionScope?: PermissionExecutionScope;
   /** The conversation the process is started to rejoin (Pi takes its session file at launch). */
   resumeSessionId?: string;
   /** Coordinator rules for an orchestrating session; Claude Code takes them at launch. */
@@ -62,8 +69,9 @@ function acpMcpServers(mcp: AhaMcpServerSpec, name: string) {
 function launchClaude(cwd: string, events: AgentSessionEvents, options: {
   policy: AgentSessionPolicy; resumeSessionId?: string; mcp?: AhaMcpServerSpec; role?: 'coordinator' | 'worker'; instructions?: string;
   allowSubWorkers?: boolean; requiredTool?: string | null; approvedTools?: readonly string[];
+  permission?: AgentPermissionState; executionScope: PermissionExecutionScope;
 }): ClaudeSessionDriver {
-  const { policy, resumeSessionId, mcp, role, instructions, allowSubWorkers, requiredTool, approvedTools } = options;
+  const { policy, resumeSessionId, mcp, role, instructions, allowSubWorkers, requiredTool, approvedTools, permission, executionScope } = options;
   const sessionId = resumeSessionId ?? randomUUID();
   const effectiveRequiredTool = requiredTool !== undefined
     ? requiredTool
@@ -75,7 +83,7 @@ function launchClaude(cwd: string, events: AgentSessionEvents, options: {
     spawnAgentProcess({
       command: 'claude', cwd,
       args: claudeLaunchArgs({
-        policy,
+        policy, executionScope, ...(permission ? { permission } : {}),
         ...(resumeSessionId ? { resumeSessionId } : { sessionId }),
         ...(mcp ? { mcpConfig: claudeAhaMcpConfig(mcp) } : {}),
         ...(instructions ? { appendSystemPrompt: instructions } : {}),
@@ -84,7 +92,7 @@ function launchClaude(cwd: string, events: AgentSessionEvents, options: {
       envToDelete: CLAUDE_PARENT_SESSION_ENV_KEYS,
     }),
     events, {
-      sessionId, policy,
+      sessionId, policy, executionScope, ...(permission ? { permission } : {}),
       ...(mcp && role ? {
         ahaMcp: {
           role,
@@ -100,13 +108,15 @@ function launchClaude(cwd: string, events: AgentSessionEvents, options: {
 
 function launchAcp(spec: AcpLaunchSpec, cwd: string, events: AgentSessionEvents, options: {
   mcp?: AhaMcpServerSpec; role?: 'coordinator' | 'worker'; allowSubWorkers?: boolean; approvedTools?: readonly string[];
+  permission: AgentPermissionState; executionScope: PermissionExecutionScope;
 }): AcpSessionDriver {
-  const { mcp, role, allowSubWorkers, approvedTools } = options;
+  const { mcp, role, allowSubWorkers, approvedTools, permission, executionScope } = options;
   const effectiveApprovedTools = approvedTools ?? mcp?.approvedTools;
   const serverName = AHA_ACP_SERVER_NAME[spec.driver];
   return new AcpSessionDriver(
-    spawnAgentProcess({ command: spec.command, args: spec.args, cwd, env: spec.env }), spec, events,
+    spawnAgentProcess({ command: spec.command, args: acpLaunchArgs(spec, permission, executionScope), cwd, env: spec.env }), spec, events,
     {
+      permission, executionScope, launchedFullAccess: acpLaunchGrantsFullAccess(spec, permission, executionScope),
       ...(mcp ? { mcpServers: acpMcpServers(mcp, serverName), secrets: ahaMcpSecrets(mcp.env, mcp.secrets) } : {}),
       ...(mcp && role ? {
         ahaMcp: {
@@ -149,7 +159,7 @@ export function launchHeadlessWorkerDriver(
   const { allowSubWorkers, resumeSessionId, developerInstructions, requiredTool, approvedTools } = options;
   if (cliId === 'claude') {
     return launchClaude(cwd, events, {
-      policy: options.policy, mcp: options.mcp, role: 'worker', allowSubWorkers,
+      policy: options.policy, mcp: options.mcp, role: 'worker', allowSubWorkers, executionScope: 'sandboxed-worker',
       ...(resumeSessionId ? { resumeSessionId } : {}),
       ...(developerInstructions ? { instructions: developerInstructions } : {}),
       ...(requiredTool !== undefined ? { requiredTool } : {}),
@@ -158,6 +168,7 @@ export function launchHeadlessWorkerDriver(
   }
   return launchAcp(ACP_LAUNCH_SPECS[cliId], cwd, events, {
     mcp: options.mcp, role: 'worker', allowSubWorkers,
+    permission: permissionStateFrom({ policy: options.policy }), executionScope: 'sandboxed-worker',
     ...(approvedTools !== undefined ? { approvedTools } : {}),
   });
 }
@@ -225,29 +236,35 @@ export function nativeDriverEntries(native: NativeDriverOptions = {}): AgentDriv
   };
   const claude: AgentDriverEntry = {
     id: 'claude', label: 'Claude Code', command: 'claude', capabilities: driverCapabilities('claude'),
-    launch: (sessionId, cwd, events, { policy, resumeSessionId, developerInstructions, swarmId, swarmLobby, workstreamId }) => {
+    launch: (sessionId, cwd, events, {
+      policy, permission, executionScope, resumeSessionId, developerInstructions, swarmId, swarmLobby, workstreamId,
+    }) => {
       const mcp = coordinatorMcp(sessionId, swarmId, swarmLobby, workstreamId);
       return launchClaude(cwd, events, {
-        policy, ...(resumeSessionId ? { resumeSessionId } : {}),
+        policy, executionScope: executionScope ?? 'sandboxed-worker', ...(permission ? { permission } : {}),
+        ...(resumeSessionId ? { resumeSessionId } : {}),
         ...(mcp ? { mcp, role: 'coordinator' as const, ...(developerInstructions ? { instructions: developerInstructions } : {}) } : {}),
       });
     },
   };
   const acp = Object.values(ACP_LAUNCH_SPECS).map((spec): AgentDriverEntry => ({
     id: spec.driver, label: spec.label, command: spec.command, capabilities: driverCapabilities(spec.driver),
-    launch: (sessionId, cwd, events, { swarmId, swarmLobby, workstreamId }) => {
+    launch: (sessionId, cwd, events, { policy, permission, executionScope, swarmId, swarmLobby, workstreamId }) => {
       const mcp = coordinatorMcp(sessionId, swarmId, swarmLobby, workstreamId);
-      return launchAcp(spec, cwd, events, mcp ? { mcp, role: 'coordinator' } : {});
+      return launchAcp(spec, cwd, events, {
+        ...(mcp ? { mcp, role: 'coordinator' as const } : {}),
+        permission: permissionStateFrom({ permission, policy }), executionScope: executionScope ?? 'sandboxed-worker',
+      });
     },
   }));
   const pi: AgentDriverEntry = {
     id: 'pi', label: 'Pi', command: 'pi', capabilities: driverCapabilities('pi'),
-    launch: (_sessionId, cwd, events, { policy, resumeSessionId }) => new PiSessionDriver(
+    launch: (_sessionId, cwd, events, { policy, permission, resumeSessionId }) => new PiSessionDriver(
       spawnAgentProcess({
         command: 'pi', cwd,
-        args: piRpcArgs({ policy, ...(resumeSessionId ? { sessionFile: resumeSessionId } : {}) }),
+        args: piRpcArgs({ policy, ...(permission ? { permission } : {}), ...(resumeSessionId ? { sessionFile: resumeSessionId } : {}) }),
       }),
-      events, { policy },
+      events, { policy, ...(permission ? { permission } : {}) },
     ),
   };
   return [claude, ...acp, pi];

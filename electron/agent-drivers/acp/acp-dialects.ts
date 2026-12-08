@@ -3,6 +3,10 @@
 // - src/main/acp/acp-dialects/acp-dialect.ts, antigravity-dialect.ts, grok-dialect.ts, grok-requests.ts, opencode-dialect.ts
 // - src/main/acp/launch/acp-launch-registry.ts, acp-instructions.ts, src/main/antigravity/antigravity-acp-launch-spec.ts
 import type { AgentQuestion } from '../../orchestration/agent-session-driver.js';
+import {
+  DRIVER_PERMISSION_SUPPORT, clampPermissionChoice,
+  type AgentPermissionMode, type AgentPermissionState, type PermissionExecutionScope,
+} from '../../orchestration/agent-permissions.js';
 import { ACP_FORM_ELICITATION_METHOD, AcpRequestError, acpFormQuestions, type AcpQuestionPresentation } from './acp-form-elicitation.js';
 
 type Obj = Record<string, unknown>;
@@ -62,6 +66,17 @@ export interface AcpDialect {
   promptErrorDetail?(error: { message: string; data?: unknown }): string | undefined;
 }
 
+/**
+ * Agent-enforced permission modes (adapted from Orca `AcpLaunchSpec.permissionModeConfig`). Without
+ * one, the host answers the agent's permission requests itself, reading the choice at each request.
+ */
+export interface AcpPermissionModeConfig {
+  /** Session mode value per choice (`own` writes none). */
+  values: { ask: string } & Partial<Record<AgentPermissionMode, string>>;
+  /** Full access is granted by `fullAccessArgs` at launch (direct conversations only), never live. */
+  fullAccessAtLaunch?: true;
+}
+
 export interface AcpLaunchSpec {
   driver: 'antigravity' | 'grok' | 'opencode';
   label: string;
@@ -69,6 +84,27 @@ export interface AcpLaunchSpec {
   args: readonly string[];
   env: Readonly<Record<string, string>>;
   dialect: AcpDialect;
+  permissionModeConfig?: AcpPermissionModeConfig;
+  /** Arguments appended to `args` for a full-access launch when `fullAccessAtLaunch` is set. */
+  fullAccessArgs?: readonly string[];
+}
+
+/** Whether this launch's own arguments grant full access: a direct conversation's pick only. */
+export function acpLaunchGrantsFullAccess(
+  spec: Pick<AcpLaunchSpec, 'driver' | 'permissionModeConfig' | 'fullAccessArgs'>,
+  state: AgentPermissionState, scope: PermissionExecutionScope,
+): boolean {
+  if (scope !== 'direct' || !spec.permissionModeConfig?.fullAccessAtLaunch || !spec.fullAccessArgs?.length) return false;
+  const clamped = clampPermissionChoice(DRIVER_PERMISSION_SUPPORT[spec.driver], state, scope).state;
+  return clamped.permissionMode === 'full-access' && !clamped.readOnly;
+}
+
+/** Process arguments for an ACP launch, with the full-access flag when the launch grants it. */
+export function acpLaunchArgs(
+  spec: Pick<AcpLaunchSpec, 'driver' | 'args' | 'permissionModeConfig' | 'fullAccessArgs'>,
+  state: AgentPermissionState, scope: PermissionExecutionScope,
+): string[] {
+  return [...spec.args, ...(acpLaunchGrantsFullAccess(spec, state, scope) ? spec.fullAccessArgs ?? [] : [])];
 }
 
 function choiceQuestion(
@@ -290,6 +326,12 @@ export const ACP_LAUNCH_SPECS: Readonly<Record<AcpLaunchSpec['driver'], AcpLaunc
     // A background updater steals focus on Windows and can replace agy mid-session.
     env: { AGY_CLI_DISABLE_AUTO_UPDATE: 'true' },
     dialect: ANTIGRAVITY_DIALECT,
+    // agy has no full-access session mode, so its launch flag grants it; plan approvals still reach the person.
+    permissionModeConfig: {
+      values: { ask: 'default', 'accept-edits': 'accept-edits', 'full-access': 'default' },
+      fullAccessAtLaunch: true,
+    },
+    fullAccessArgs: ['--dangerously-skip-permissions'],
   },
   grok: { driver: 'grok', label: 'Grok', command: 'grok', args: ['agent', 'stdio'], env: {}, dialect: GROK_DIALECT },
   opencode: {
