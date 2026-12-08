@@ -1,0 +1,203 @@
+// Codex app-server permission upgrade: 5-choice thread/turn policies per execution scope, live picks
+// through AgentSessionManager.setPermission, relaunch back to `own`, and auto-review denial approval.
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+
+import { AgentSessionManager } from '../dist-electron/orchestration/agent-session-manager.js';
+import { CodexAppServerPilot } from '../dist-electron/orchestration/codex-app-server-pilot.js';
+
+const cwd = process.cwd();
+const S = (permissionMode, readOnly = false) => ({ permissionMode, readOnly });
+
+async function until(read, timeout = 4_000) {
+  const deadline = Date.now() + timeout;
+  while (Date.now() < deadline) {
+    const value = read();
+    if (value) return value;
+    await delay(20);
+  }
+  assert.fail('Expected state did not appear');
+}
+
+function traceReader(trace) {
+  return (method) => {
+    try {
+      return readFileSync(trace, 'utf8').trim().split('\n').map(JSON.parse).filter((m) => m.method === method).map((m) => m.params);
+    } catch {
+      return [];
+    }
+  };
+}
+
+function spawnMock(dir, scenario, workdir = cwd) {
+  return spawn(process.execPath, [join(cwd, 'tests/fixtures/mock-codex-app-server.mjs'), scenario, join(dir, 'rpc.jsonl')], {
+    cwd: workdir, stdio: 'pipe', windowsHide: true,
+  });
+}
+
+function setup(t, scenario = 'normal') {
+  const dir = mkdtempSync(join(cwd, '.codex-permission-test-'));
+  const launches = [];
+  const manager = new AgentSessionManager({
+    launch: (_id, workdir, events, options) => {
+      launches.push(options);
+      return new CodexAppServerPilot(spawnMock(dir, scenario, workdir), events, 850, [], null);
+    },
+  });
+  t.after(async () => {
+    await manager.dispose();
+    rmSync(dir, { force: true, recursive: true });
+  });
+  const info = (id) => manager.list().find((session) => session.id === id);
+  return { manager, launches, sent: traceReader(join(dir, 'rpc.jsonl')), info };
+}
+
+function noEvents() {
+  return { onTurnStarted() {}, onTurnCompleted() {}, onRequest: async () => ({ decision: 'decline' }), onExit() {} };
+}
+
+test('a direct full-access conversation runs danger-full-access; a sandboxed worker never does', async (t) => {
+  const { manager, launches, sent, info } = setup(t);
+  const session = await manager.create({ cwd, policy: 'workspace-write', permission: S('full-access') });
+  assert.equal(launches[0].executionScope, 'direct', 'a person\'s own conversation is direct');
+  const [start] = sent('thread/start');
+  assert.deepEqual([start.sandbox, start.approvalPolicy, start.approvalsReviewer], ['danger-full-access', 'never', undefined]);
+  assert.equal((await manager.send(session.id, { text: 'go' })).status, 'accepted');
+  await until(() => info(session.id).status === 'idle');
+  assert.deepEqual(sent('turn/start')[0].sandboxPolicy, { type: 'dangerFullAccess' });
+  assert.equal(info(session.id).policy, 'full-auto');
+  assert.deepEqual(info(session.id).effectivePermission.effective, S('full-access'));
+
+  // The same pick for a sandboxed worker only stops the prompts; the workspace sandbox stays.
+  const dir = mkdtempSync(join(cwd, '.codex-permission-worker-'));
+  t.after(() => rmSync(dir, { force: true, recursive: true }));
+  const worker = new CodexAppServerPilot(spawnMock(dir, 'normal'), noEvents(), 850, [], null);
+  t.after(() => worker.close());
+  await worker.open({ cwd, model: null, policy: 'full-auto', permission: S('full-access') });
+  const [workerStart] = traceReader(join(dir, 'rpc.jsonl'))('thread/start');
+  assert.deepEqual([workerStart.sandbox, workerStart.approvalPolicy], ['workspace-write', 'never']);
+  assert.equal(worker.runningPermissionMode().effective.permissionMode, 'full-access');
+  // A turn may narrow a direct thread to a worker, never widen a worker to direct.
+  assert.equal((await worker.startTurn({ turnKey: 'w1', prompt: 'x', executionScope: 'direct' })).status, 'accepted');
+  await worker.waitForIdle(2_000);
+  const workerTurn = traceReader(join(dir, 'rpc.jsonl'))('turn/start')[0];
+  assert.equal(workerTurn.sandboxPolicy.type, 'workspaceWrite');
+});
+
+test('own leaves Codex on its config, auto uses the auto reviewer, and read-only overrides the mode', async (t) => {
+  const { manager, sent, info } = setup(t);
+  const own = await manager.create({ cwd, policy: 'workspace-write', permission: S('own') });
+  const [ownStart] = sent('thread/start');
+  assert.equal(ownStart.sandbox, undefined);
+  assert.equal(ownStart.approvalPolicy, undefined);
+  assert.equal((await manager.send(own.id, { text: 'one' })).status, 'accepted');
+  await until(() => info(own.id).status === 'idle');
+  const ownTurn = sent('turn/start')[0];
+  assert.equal(ownTurn.sandboxPolicy, undefined, 'own sends no per-turn policy either');
+  assert.equal(ownTurn.approvalPolicy, undefined);
+
+  const auto = await manager.create({ cwd, policy: 'workspace-write', permission: S('auto') });
+  const autoStart = sent('thread/start')[1];
+  assert.deepEqual([autoStart.sandbox, autoStart.approvalPolicy, autoStart.approvalsReviewer], ['workspace-write', 'on-request', 'auto_review']);
+  assert.equal((await manager.send(auto.id, { text: 'read only now', permission: S('auto', true) })).status, 'accepted');
+  await until(() => info(auto.id).status === 'idle');
+  const roTurn = sent('turn/start').at(-1);
+  assert.deepEqual([roTurn.sandboxPolicy.type, roTurn.approvalPolicy, roTurn.approvalsReviewer], ['readOnly', 'on-request', 'auto_review']);
+  assert.deepEqual(info(auto.id).permission, S('auto', true));
+  assert.equal(info(auto.id).policy, 'read-only');
+});
+
+test('setPermission records a pick for the next turn and relaunches onto the same thread to return to own', async (t) => {
+  const { manager, launches, sent, info } = setup(t);
+  const session = await manager.create({ cwd, policy: 'workspace-write' });
+  assert.equal((await manager.send(session.id, { text: 'seed' })).status, 'accepted');
+  await until(() => info(session.id).status === 'idle');
+
+  const picked = await manager.setPermission(session.id, S('auto'));
+  assert.equal(picked.ok, true);
+  assert.equal(picked.pending, true, 'Codex takes policies with the next turn/start');
+  assert.equal(picked.effective.pendingNextTurn, true);
+  assert.deepEqual(info(session.id).permission, S('auto'));
+  assert.equal(launches.length, 1);
+  assert.equal((await manager.send(session.id, { text: 'next' })).status, 'accepted');
+  await until(() => info(session.id).status === 'idle');
+  assert.equal(sent('turn/start').at(-1).approvalsReviewer, 'auto_review');
+  assert.equal(info(session.id).effectivePermission.pendingNextTurn, false);
+
+  // An explicit thread cannot go back to Codex's own config in place: relaunch and resume.
+  const back = await manager.setPermission(session.id, S('own'));
+  assert.equal(back.ok, true);
+  assert.equal(launches.length, 2, 'the idle session was relaunched');
+  assert.deepEqual(launches[1].permission, S('own'));
+  assert.equal(launches[1].resumeSessionId, 'mock-thread-id', 'the relaunch rejoins the same conversation');
+  const [resume] = sent('thread/resume');
+  assert.equal(resume.threadId, 'mock-thread-id');
+  assert.equal(resume.sandbox, undefined);
+  assert.equal(info(session.id).status, 'idle');
+
+  assert.deepEqual(await manager.setPermission(session.id, S('accept-edits')), { ok: false, error: '当前会话驱动不支持这个权限档位' });
+  assert.deepEqual(info(session.id).permission, S('own'), 'a refused pick changes nothing');
+});
+
+test('an auto-review denial is shown sanitized and the person may approve one retry', async (t) => {
+  const { manager, sent, info } = setup(t);
+  const session = await manager.create({ cwd, policy: 'workspace-write', permission: S('auto') });
+  assert.equal((await manager.send(session.id, { text: 'AUTO_REVIEW_DENIAL' })).status, 'accepted');
+  const denial = await until(() => info(session.id).autoReviewDenial);
+  assert.equal(denial.summary, 'rm -rf build');
+  assert.equal(denial.rationale, 'Deletes files', 'ANSI escapes are stripped');
+  assert.equal(denial.approvable, true);
+  assert.equal('event' in denial, false, 'the approvable event stays host-side');
+  await until(() => info(session.id).status === 'idle');
+
+  assert.equal((await manager.approveAutoReviewDenial(session.id, 'ard_wrong')).ok, false);
+  assert.deepEqual(await manager.approveAutoReviewDenial(session.id, denial.id), { ok: true });
+  const [approval] = sent('thread/approveGuardianDeniedAction');
+  assert.equal(approval.threadId, 'mock-thread-id');
+  assert.deepEqual([approval.event.id, approval.event.status, approval.event.action.type, approval.event.action.source], ['review-1', 'denied', 'command', 'shell_tool']);
+  assert.equal(info(session.id).autoReviewDenial, null);
+  assert.equal((await manager.approveAutoReviewDenial(session.id, denial.id)).ok, false, 'one approval per denial');
+});
+
+test('an older Codex without approveGuardianDeniedAction refuses the approval honestly', async (t) => {
+  const { manager, info } = setup(t, 'old-codex');
+  const session = await manager.create({ cwd, policy: 'workspace-write', permission: S('auto') });
+  await manager.send(session.id, { text: 'AUTO_REVIEW_DENIAL' });
+  const denial = await until(() => info(session.id).autoReviewDenial);
+  await until(() => info(session.id).status === 'idle');
+  assert.deepEqual(await manager.approveAutoReviewDenial(session.id, denial.id), { ok: false, error: 'Codex 未接受这次批准' });
+  assert.ok(info(session.id).autoReviewDenial, 'the denial stays visible');
+});
+
+test('saved legacy sessions migrate to the 5-choice state on load', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'codex-permission-load-'));
+  const file = join(dir, 'agent-sessions.json');
+  const timeline = { workerHandle: 'x', providerSessionId: 't', cliId: 'codex', model: null, readOnly: false, alive: false, seq: 0, turns: [] };
+  const entry = (n, extra) => ({
+    id: `agent-session-00000000-0000-0000-0000-00000000000${n}`, title: 'x', cwd, model: null, effort: null, network: false,
+    providerSessionId: `t${n}`, createdAt: n, timeline, ...extra,
+  });
+  const { writeFileSync } = await import('node:fs');
+  writeFileSync(file, JSON.stringify({ version: 1, sessions: [
+    entry(1, { policy: 'read-only' }), entry(2, { policy: 'workspace-write' }), entry(3, { policy: 'full-auto' }),
+    entry(4, { policy: 'workspace-write', permission: S('auto') }), entry(5, { provider: 'pi', policy: 'workspace-write' }),
+  ] }));
+  const manager = new AgentSessionManager({ launch: () => { throw new Error('not launched'); }, storageFile: () => file });
+  t.after(() => {
+    manager.dispose();
+    rmSync(dir, { force: true, recursive: true });
+  });
+  const byId = Object.fromEntries(manager.list().map((session) => [session.id.at(-1), [session.permission, session.policy]]));
+  assert.deepEqual(byId, {
+    1: [S('ask', true), 'read-only'],
+    2: [S('ask'), 'workspace-write'],
+    3: [S('full-access'), 'full-auto'],
+    4: [S('auto'), 'workspace-write'],
+    5: [S('full-access', true), 'read-only'],
+  });
+});

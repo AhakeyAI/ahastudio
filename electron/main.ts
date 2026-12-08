@@ -21,7 +21,7 @@ import { registerDesktopIpc } from './ipc/desktop.js';
 import { registerDialogIpc } from './ipc/dialog.js';
 import { registerGitIpc } from './ipc/git.js';
 import { onOrchestrationSettingsChanged, registerSettingsIpc } from './ipc/settings.js';
-import { registerSettingsWindowIpc } from './ipc/settings-window.js';
+import { registerSettingsWindowIpc, settingsWindowSenderId } from './ipc/settings-window.js';
 import { registerShellPtyIpc } from './ipc/shell-pty.js';
 import { registerWorkspaceFsIpc } from './ipc/workspace-fs.js';
 import { registerWindowControlsIpc } from './ipc/window-controls.js';
@@ -33,6 +33,7 @@ import {
   themeBackgroundColor,
 } from './renderer-security.js';
 import {
+  getAgentPermissions,
   getSettings,
   normalizeOrchestrationSettings,
 } from './store.js';
@@ -581,6 +582,8 @@ app.whenReady().then(async () => {
   if (sessionStorage.ensureWorkstreamsDir) mkdirSync(join(app.getPath('userData'), 'workstreams'), { recursive: true });
   const agentSessions = new AgentSessionManager({
     launch: (sessionId, cwd, events, options) => driverRegistry.launch(sessionId, cwd, events, options),
+    agentPermissions: () => getAgentPermissions(),
+    isRoot: () => typeof process.getuid === 'function' && process.getuid() === 0,
     swarmInstructions: (_sessionId, swarmId) =>
       buildSwarmCoordinatorInstructions(swarmService.requireSession(swarmId), swarmAvailableClis()),
     // One idle signal for Swarm coordinators and Workstream Orchestrators, routed by who owns the session.
@@ -834,7 +837,9 @@ app.whenReady().then(async () => {
   registerWorkspaceFsIpc(ipcCtx);
   registerDialogIpc(ipcCtx);
   registerAsrIpc();
-  registerSettingsIpc();
+  registerSettingsIpc({
+    isPersonSender: (id) => id === settingsWindowSenderId() || (!!mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents.id === id),
+  });
   registerSettingsWindowIpc();
   registerDesktopIpc();
   windowControls = registerWindowControlsIpc({

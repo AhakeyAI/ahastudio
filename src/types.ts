@@ -94,6 +94,37 @@ export interface BrowserApi {
 
 export type AgentSessionPolicy = 'read-only' | 'workspace-write' | 'full-auto';
 
+// Mirrors electron/orchestration/agent-permissions.ts.
+export type AgentPermissionChoice = 'own' | 'ask' | 'accept-edits' | 'auto' | 'full-access';
+export type PermissionAgentId = 'codex' | 'claude' | 'opencode' | 'qoder' | 'kimi' | 'qwen' | 'pi' | 'antigravity' | 'grok' | 'gemini';
+
+export interface AgentPermissionState {
+  permissionMode: AgentPermissionChoice;
+  readOnly: boolean;
+}
+
+export interface EffectivePermissionState {
+  requested: AgentPermissionState;
+  effective: AgentPermissionState;
+  reported: string | null;
+  pendingNextTurn: boolean;
+  fallbackReason: string | null;
+  activeMode: AgentPermissionChoice | null;
+}
+
+export interface AgentPermissionsSettings {
+  defaultChoice: AgentPermissionChoice;
+  withoutAutoChoice: Exclude<AgentPermissionChoice, 'auto'>;
+  overrides: Partial<Record<PermissionAgentId, AgentPermissionChoice>>;
+  customArgs: Partial<Record<PermissionAgentId, string>>;
+}
+
+export interface AgentPermissionsApi {
+  get: () => Promise<{ ok: true; settings: AgentPermissionsSettings } | { ok: false; error: string }>;
+  set: (settings: AgentPermissionsSettings) => Promise<{ ok: true; settings: AgentPermissionsSettings } | { ok: false; error: string }>;
+  onChanged: (cb: (settings: AgentPermissionsSettings) => void) => () => void;
+}
+
 export type AgentGoalStatus = 'active' | 'paused' | 'blocked' | 'usageLimited' | 'budgetLimited' | 'complete';
 
 export interface AgentSessionGoal {
@@ -117,6 +148,11 @@ export type AgentDriverId = 'codex' | 'claude' | 'antigravity' | 'grok' | 'openc
 export interface AgentDriverCapabilities {
   supportsSteer: boolean;
   policies: AgentSessionPolicy[];
+  /** Older main processes omit the 5-choice fields. */
+  permissionModes?: AgentPermissionChoice[];
+  asksNoApprovals?: boolean;
+  supportsReadOnly?: boolean;
+  readOnlyNeedsRelaunch?: boolean;
   policyNeedsRelaunch: boolean;
   network: boolean;
   models: boolean;
@@ -157,6 +193,11 @@ export interface AgentSessionInfo {
   model: string | null;
   effort: string | null;
   policy: AgentSessionPolicy;
+  /** The 5-choice permission; older main processes omit it. */
+  permission?: AgentPermissionState;
+  effectivePermission?: EffectivePermissionState | null;
+  /** The latest Codex auto-review denial the person may approve once. */
+  autoReviewDenial?: { id: string; summary: string; rationale: string | null; threadId: string; approvable: boolean } | null;
   network: boolean;
   /** Acts as a Coordinator through Aha MCP. */
   orchestration: boolean;
@@ -187,6 +228,7 @@ export interface AgentQueuedMessage {
   model?: string | null;
   effort?: string | null;
   policy?: AgentSessionPolicy;
+  permission?: AgentPermissionState;
   network?: boolean;
   freshContext?: boolean;
   queuedAt: number;
@@ -282,8 +324,14 @@ export interface AgentSessionsApi {
   reloadTools?: (opts: { id: string }) => AgentSessionResult;
   list: () => AgentSessionResult<{ sessions: AgentSessionInfo[] }>;
   create: (opts: {
-    cwd?: string; provider?: AgentDriverId; policy: AgentSessionPolicy; model?: string | null; effort?: string | null; network?: boolean;
+    cwd?: string; provider?: AgentDriverId; policy: AgentSessionPolicy; permission?: AgentPermissionState;
+    model?: string | null; effort?: string | null; network?: boolean;
   }) => AgentSessionResult<{ session: AgentSessionInfo }>;
+  /** Applies a permission pick live, before the next turn, or by relaunching onto the same conversation. */
+  setPermission?: (opts: { id: string; permission: AgentPermissionState }) =>
+    AgentSessionResult<{ permission: AgentPermissionState; effective: EffectivePermissionState | null; pending: boolean }>;
+  /** Approves one retry of an action Codex's auto review denied. */
+  approveAutoReviewDenial?: (opts: { id: string; denialId: string }) => AgentSessionResult;
   /** Native drivers and whether their CLI is installed. */
   drivers?: () => AgentSessionResult<{ drivers: AgentDriverSummary[] }>;
   /** Suspends the session and continues it in a new terminal pane with the CLI's resume flags. */
@@ -291,12 +339,12 @@ export interface AgentSessionsApi {
   /** Takes a handed-off session back once its terminal has exited. */
   reclaim?: (opts: { id: string }) => AgentSessionResult;
   send: (opts: {
-    id: string; text: string; policy?: AgentSessionPolicy; model?: string | null; effort?: string | null; network?: boolean;
+    id: string; text: string; policy?: AgentSessionPolicy; permission?: AgentPermissionState; model?: string | null; effort?: string | null; network?: boolean;
     freshContext?: boolean; attachments?: AgentTurnAttachment[];
   }) => AgentSessionResult;
   /** Sends now if nothing is running, otherwise queues the message; `queued` says which happened. */
   enqueue?: (opts: {
-    id: string; text: string; policy?: AgentSessionPolicy; model?: string | null; effort?: string | null; network?: boolean;
+    id: string; text: string; policy?: AgentSessionPolicy; permission?: AgentPermissionState; model?: string | null; effort?: string | null; network?: boolean;
     freshContext?: boolean; attachments?: AgentTurnAttachment[];
   }) => AgentSessionResult<{ queued: boolean }>;
   unqueue?: (opts: { id: string; messageId: string }) => AgentSessionResult<{ message: AgentQueuedMessage }>;
@@ -482,6 +530,8 @@ export interface VibeMeetApi {
     onChanged: (cb: () => void) => () => void;
   };
   agentSessions?: AgentSessionsApi;
+  /** Settings > Agent permissions; absent in older preloads. */
+  agentPermissions?: AgentPermissionsApi;
   swarm?: SwarmApi;
   /** Workstreams platform (W2a); absent when disabled or in older preloads. */
   workstream?: WorkstreamApi;

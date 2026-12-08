@@ -62,6 +62,16 @@ for await (const line of history) {
     send(scenario === 'initialize-error'
       ? { id, error: { code: -32602, message: 'mock initialization rejected' } }
       : { id, result: { userAgent: 'mock-codex' } });
+  } else if (method === 'config/read') {
+    send({ id, result: { config: { sandbox_workspace_write: { writable_roots: ['/person/extra-root'], network_access: false } } } });
+  } else if (method === 'configRequirements/read') {
+    send(scenario === 'old-codex'
+      ? { id, error: { code: -32601, message: 'Method not found: configRequirements/read' } }
+      : { id, result: { requirements: scenario === 'managed-config' ? { allowedSandboxModes: ['read-only'] } : null } });
+  } else if (method === 'thread/approveGuardianDeniedAction') {
+    send(scenario === 'old-codex'
+      ? { id, error: { code: -32601, message: 'Method not found' } }
+      : { id, result: {} });
   } else if (method === 'config/mcpServer/reload') {
     await delay(80);
     send({ id, result: {} });
@@ -71,7 +81,7 @@ for await (const line of history) {
     const granted = scenario === 'sandbox-mismatch' ? 'workspace-write' : params.sandbox;
     send({ id, result: {
       thread: { id: threadId },
-      sandbox: { type: granted === 'read-only' ? 'readOnly' : 'workspaceWrite' },
+      sandbox: { type: granted === 'read-only' ? 'readOnly' : granted === 'danger-full-access' ? 'dangerFullAccess' : 'workspaceWrite' },
       approvalPolicy: params.approvalPolicy,
     } });
   } else if (method === 'mcpServerStatus/list') {
@@ -212,6 +222,13 @@ for await (const line of history) {
           options: [{ label: 'SQLite', description: 'Local file' }, { label: 'Postgres', description: 'Server' }],
         }] },
       });
+    } else if (prompt.includes('AUTO_REVIEW_DENIAL')) {
+      notify('item/autoApprovalReview/completed', {
+        turnId, reviewId: 'review-1', targetItemId: 'cmd-1', startedAtMs: 1, completedAtMs: 2,
+        review: { status: 'denied', riskLevel: 'high', rationale: '\u001b[31mDeletes files\u001b[0m' },
+        action: { type: 'command', command: 'rm -rf build', cwd: process.cwd(), source: 'shellTool' },
+      });
+      completed('completed', 'denied by auto review');
     } else if (prompt.includes('ASK_FOR_APPROVAL')) {
       approvalId = 'approval-' + turnNumber;
       send({
