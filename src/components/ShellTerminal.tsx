@@ -19,6 +19,8 @@ export interface ShellTerminalProps {
   /** A tab/pane owns its process until explicitly closed, including across mounts. */
   terminalId?: string;
   isActivePane?: boolean;
+  /** The owning tab is retained but hidden: no cursor blink, focus, or shortcut handling. */
+  stageHidden?: boolean;
   searchOpen?: boolean;
   onOpenSearch?: () => void;
   onCloseSearch?: () => void;
@@ -52,6 +54,7 @@ function PersistentShellTerminal({
   shellId,
   terminalId,
   isActivePane = true,
+  stageHidden = false,
   searchOpen = false,
   onOpenSearch,
   onCloseSearch,
@@ -65,8 +68,10 @@ function PersistentShellTerminal({
 
   const cwdRef = useRef(cwd);
   cwdRef.current = cwd;
-  const activePaneRef = useRef(isActivePane);
-  activePaneRef.current = isActivePane;
+  const activePaneRef = useRef(isActivePane && !stageHidden);
+  activePaneRef.current = isActivePane && !stageHidden;
+  const stageHiddenRef = useRef(stageHidden);
+  stageHiddenRef.current = stageHidden;
   const onOpenSearchRef = useRef(onOpenSearch);
   onOpenSearchRef.current = onOpenSearch;
   const onNotifyRef = useRef(onNotify);
@@ -128,6 +133,8 @@ function PersistentShellTerminal({
 
     session.terminal.attachCustomKeyEventHandler((event) => {
       const keyId = event.code || event.key;
+      // A hidden retained terminal never claims workspace shortcuts or clipboard chords.
+      if (stageHiddenRef.current) return false;
       if (event.type !== 'keydown') {
         if (consumedClipboardKeys.has(keyId)) {
           if (event.type === 'keyup') consumedClipboardKeys.delete(keyId);
@@ -191,16 +198,28 @@ function PersistentShellTerminal({
     };
   }, [terminalId, cliId, shellId]);
 
+  const wasHidden = useRef(stageHidden);
   useEffect(() => {
-    if (isActivePane && sessionRef.current) {
-      sessionRef.current.terminal.options.cursorBlink = true;
-      if (!searchOpen) {
-        sessionRef.current.focus();
-      }
-    } else if (!isActivePane && sessionRef.current) {
-      sessionRef.current.terminal.options.cursorBlink = false;
+    const session = sessionRef.current;
+    const revealed = wasHidden.current && !stageHidden;
+    wasHidden.current = stageHidden;
+    if (!session) return;
+    if (stageHidden) {
+      session.terminal.options.cursorBlink = false;
+      session.terminal.blur();
+      return;
     }
-  }, [isActivePane, searchOpen]);
+    // Shown again after being retained hidden: fit to the real size and sync the PTY at once.
+    if (revealed) session.reveal();
+    if (isActivePane) {
+      session.terminal.options.cursorBlink = true;
+      if (!searchOpen) {
+        session.focus();
+      }
+    } else {
+      session.terminal.options.cursorBlink = false;
+    }
+  }, [isActivePane, searchOpen, stageHidden]);
 
   useEffect(() => {
     if (state.cwd) {
@@ -221,7 +240,7 @@ function PersistentShellTerminal({
       style={{ height: '100%', display: 'flex', flexDirection: 'column', minHeight: 0, position: 'relative' }}
     >
       <TerminalSearch
-        isOpen={Boolean(searchOpen && isActivePane)}
+        isOpen={Boolean(searchOpen && isActivePane && !stageHidden)}
         searchAddon={searchAddon}
         getSelection={getSelection}
         isDark={isDark}

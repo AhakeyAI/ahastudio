@@ -8,6 +8,7 @@ export * from './ContextMenu';
 export * from './Dialog';
 export * from './DropdownMenu';
 export * from './Input';
+export * from './LoadingSpinner';
 export * from './Popover';
 export * from './ShortcutChip';
 export * from './Switch';

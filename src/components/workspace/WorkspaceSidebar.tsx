@@ -1,0 +1,334 @@
+import { useState, type CSSProperties, type DragEvent } from 'react';
+import { ChevronRight, FolderOpen, FolderPlus, MoreHorizontal, Plus, Search } from 'lucide-react';
+import { agentStatusLabel, isAgentStatusVisible } from '../../lib/agent-status-view';
+import { isSamePath } from '../../lib/git-panel-model';
+import { isProjectCollapsed } from '../../lib/sidebar-layout';
+import type { StageWindow } from '../../lib/stage-window-store';
+import { filterLineageForFolder, type SidebarWindowLineageItem } from '../../lib/terminal-lineage';
+import { terminalSessionStore } from '../../lib/terminal-session-store';
+import { toast } from '../../lib/toast';
+import type { AgentPaneStatus, AgentSessionInfo } from '../../types';
+import { AgentStatusBadge } from '../AgentStatusBadge';
+import { SidebarResizeHandle } from '../sidebar/SidebarResizeHandle';
+import { ProjectContextItems, ProjectDropdownItems, type ProjectMenuModel } from '../sidebar/ProjectRowMenu';
+import { TerminalProfileIcon } from '../TerminalProfileIcon';
+import {
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuTrigger,
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuTrigger,
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from '../ui';
+import { WorkstreamSidebarSwitcher } from '../workstream/WorkstreamSidebarSwitcher';
+import { TipButton } from './TipButton';
+
+type WindowLineage = SidebarWindowLineageItem<StageWindow>[];
+
+const folderName = (path: string) => path.split(/[\\/]/).filter(Boolean).at(-1) ?? path;
+
+const phaseLabels = {
+  starting: '启动中',
+  running: '运行中',
+  exited: '已退出',
+  error: '错误',
+  closing: '关闭中',
+};
+
+function hasDraggedFiles(event: DragEvent<HTMLElement>) {
+  return Array.from(event.dataTransfer?.types ?? []).includes('Files');
+}
+
+export interface WorkspaceSidebarProps {
+  windowLineage: WindowLineage;
+  visibleFolders: string[];
+  selectedCwd: string | undefined;
+  activeWindowId: string | null;
+  collapsedProjects: ReadonlySet<string>;
+  agentSessions: readonly AgentSessionInfo[];
+  getWindowLeafIds: (windowId: string) => string[];
+  getActiveLeafId: (win: StageWindow) => string;
+  windowAgentStatus: (win: StageWindow) => AgentPaneStatus | null | undefined;
+  isLeafUnread: (leafId: string) => boolean;
+  projectMenuModel: (path: string) => ProjectMenuModel;
+  onToggleProject: (path: string) => void;
+  onSelectFolder: (path: string) => void;
+  onSelectTab: (id: string) => void;
+  onNewConversationIn: (path: string) => void;
+  onAddFolder: () => void;
+  /** A dropped folder was accepted by the host. */
+  onFolderAdded: (path: string) => void;
+  sidebarWidth: number;
+  resizeTarget: () => HTMLElement | null;
+  onCommitWidth: (width: number) => void;
+  switcher: {
+    onOpenOrchestrator: (sessionId: string, orchestratorCwd: string, cliId?: string, workstreamId?: string) => void;
+    onCreateWorkstream: () => void;
+    onNotify: (message: string) => void;
+    activeSessionId: string | undefined;
+  };
+  legacyImport: {
+    error: string | null;
+    busy: boolean;
+    visible: boolean;
+    onRetry: () => void;
+    onDismiss: () => void;
+  };
+}
+
+/** Left column: Workstream switcher, project folders and the tabs opened under each. */
+export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
+  const {
+    windowLineage, visibleFolders, selectedCwd, activeWindowId, collapsedProjects, agentSessions,
+    getWindowLeafIds, getActiveLeafId, windowAgentStatus, isLeafUnread, projectMenuModel,
+    onToggleProject, onSelectFolder, onSelectTab, onNewConversationIn, onAddFolder, onFolderAdded,
+    sidebarWidth, resizeTarget, onCommitWidth, switcher, legacyImport,
+  } = props;
+  const [query, setQuery] = useState('');
+  const [dropActive, setDropActive] = useState(false);
+
+  // OS folder drag-and-drop onto the sidebar. Only directories count; main re-validates the path.
+  const onDragOver = (event: DragEvent<HTMLElement>) => {
+    if (!hasDraggedFiles(event)) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = 'copy';
+    if (!dropActive) setDropActive(true);
+  };
+  const onDragLeave = (event: DragEvent<HTMLElement>) => {
+    if (event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget)) return;
+    setDropActive(false);
+  };
+  const onDrop = (event: DragEvent<HTMLElement>) => {
+    if (!hasDraggedFiles(event)) return;
+    event.preventDefault();
+    setDropActive(false);
+    const api = window.vibeMeet;
+    const entries = Array.from(event.dataTransfer.items ?? []).map((item, index) => ({
+      directory: item.webkitGetAsEntry?.()?.isDirectory ?? null,
+      file: item.getAsFile() ?? event.dataTransfer.files[index] ?? null,
+    }));
+    const folders = entries.filter((entry) => entry.directory !== false && entry.file);
+    if (!folders.length) {
+      toast.info('请拖入文件夹');
+      return;
+    }
+    if (!api?.getPathForFile || !api.addDroppedFolder) {
+      toast.error('当前环境不支持拖入文件夹');
+      return;
+    }
+    void (async () => {
+      let added = 0;
+      for (const entry of folders) {
+        const path = entry.file ? api.getPathForFile!(entry.file) : null;
+        if (!path) continue;
+        const res = await api.addDroppedFolder!(path);
+        if (res.ok) {
+          onFolderAdded(res.path);
+          added++;
+        } else if (res.reason === 'not-directory') {
+          toast.info('请拖入文件夹');
+        } else if (res.reason !== 'cancelled') {
+          toast.error(`无法添加 ${folderName(path)}`);
+        }
+      }
+      if (added > 1) toast.success(`已添加 ${added} 个项目文件夹`);
+    })();
+  };
+
+  return (
+    <aside
+      className="terminal-workspace-sidebar"
+      aria-label="项目目录"
+      data-drop-active={dropActive || undefined}
+      onDragEnter={onDragOver}
+      onDragOver={onDragOver}
+      onDragLeave={onDragLeave}
+      onDrop={onDrop}
+    >
+      <WorkstreamSidebarSwitcher
+        onOpenOrchestrator={switcher.onOpenOrchestrator}
+        onCreateWorkstream={switcher.onCreateWorkstream}
+        onNotify={switcher.onNotify}
+        activeSessionId={switcher.activeSessionId}
+      />
+      {legacyImport.visible && legacyImport.error && (
+        <div className="ws-ui ws-legacy-retry" role="status">
+          <span title={legacyImport.error}>旧目录导入失败：{legacyImport.error}</span>
+          <div className="ws-legacy-retry-actions">
+            <button type="button" className="ws-btn" disabled={legacyImport.busy} onClick={legacyImport.onRetry}>
+              {legacyImport.busy ? '重试中…' : '重试导入'}
+            </button>
+            <button type="button" className="ws-btn is-ghost" aria-label="忽略提示" onClick={legacyImport.onDismiss}>忽略</button>
+          </div>
+        </div>
+      )}
+      <label className="terminal-directory-search">
+        <Search size={14} />
+        <input
+          aria-label="搜索目录和终端"
+          placeholder="搜索目录和终端"
+          value={query}
+          onChange={(event) => setQuery(event.target.value)}
+        />
+      </label>
+      <div className="terminal-directory-heading">
+        <span>项目</span>
+        <TipButton label="添加项目目录" onClick={onAddFolder}>
+          <FolderPlus size={15} />
+        </TipButton>
+      </div>
+      <div className="terminal-directory-list scrollbar-sidebar">
+        {visibleFolders.map((path) => {
+          const lineageItems = filterLineageForFolder(windowLineage, path);
+          const tabs = lineageItems.map((item) => item.win);
+          const matchingLineage = lineageItems.filter((item) =>
+            item.win.title.toLowerCase().includes(query.toLowerCase()),
+          );
+          if (query && !path.toLowerCase().includes(query.toLowerCase()) && !matchingLineage.length) {
+            return null;
+          }
+          // A search match always shows its sessions, even inside a collapsed project.
+          const collapsed = !query && isProjectCollapsed(collapsedProjects, path);
+          const name = folderName(path);
+          const menu = projectMenuModel(path);
+          const unread = tabs.reduce(
+            (count, win) => count + getWindowLeafIds(win.id).filter(isLeafUnread).length,
+            0,
+          );
+          return (
+            <div className="terminal-directory-group" key={path} data-collapsed={collapsed || undefined}>
+              <ContextMenu>
+                <ContextMenuTrigger asChild>
+                  <div
+                    className={`terminal-directory-row ${selectedCwd && isSamePath(selectedCwd, path) ? 'is-selected' : ''}`}
+                  >
+                    <button
+                      type="button"
+                      className="terminal-directory-chevron"
+                      aria-label={collapsed ? `展开 ${name}` : `折叠 ${name}`}
+                      aria-expanded={!collapsed}
+                      disabled={!tabs.length}
+                      onClick={() => onToggleProject(path)}
+                    >
+                      <ChevronRight size={13} aria-hidden="true" />
+                    </button>
+                    <button type="button" className="terminal-directory-open" title={path} onClick={() => onSelectFolder(path)}>
+                      <FolderOpen size={14} />
+                      <span>{name}</span>
+                    </button>
+                    {unread > 0 && (
+                      <span className="terminal-directory-attention" role="status" aria-label={`${unread} 个 Agent 需要关注`}>
+                        {unread}
+                      </span>
+                    )}
+                    <span className="terminal-directory-row-actions">
+                      <TipButton
+                        className="terminal-directory-row-action"
+                        label={`在 ${name} 新建对话`}
+                        onClick={() => onNewConversationIn(path)}
+                      >
+                        <Plus size={14} />
+                      </TipButton>
+                      <DropdownMenu>
+                        <Tooltip>
+                          <TooltipTrigger asChild>
+                            <DropdownMenuTrigger asChild>
+                              <button type="button" className="terminal-directory-row-action" aria-label={`${name} 的更多操作`}>
+                                <MoreHorizontal size={14} />
+                              </button>
+                            </DropdownMenuTrigger>
+                          </TooltipTrigger>
+                          <TooltipContent side="bottom">更多操作</TooltipContent>
+                        </Tooltip>
+                        <DropdownMenuContent align="start" className="terminal-project-menu">
+                          <ProjectDropdownItems model={menu} />
+                        </DropdownMenuContent>
+                      </DropdownMenu>
+                    </span>
+                  </div>
+                </ContextMenuTrigger>
+                <ContextMenuContent className="terminal-project-menu">
+                  <ProjectContextItems model={menu} />
+                </ContextMenuContent>
+              </ContextMenu>
+              {!collapsed && (query && !path.toLowerCase().includes(query.toLowerCase())
+                ? matchingLineage
+                : lineageItems
+              ).map(({ win, depth }) => {
+                const isSession = win.type === 'agent-session';
+                const winLeafId = getActiveLeafId(win);
+                const winLeafCount = getWindowLeafIds(win.id).length;
+                const state = terminalSessionStore.getState(winLeafId);
+                return (
+                  <button
+                    type="button"
+                    key={win.id}
+                    data-lineage-depth={depth > 0 ? depth : undefined}
+                    className={`terminal-directory-session ${depth > 0 ? 'is-child-worker' : ''} ${activeWindowId === win.id ? 'is-active' : ''}`}
+                    style={depth > 0 ? ({ paddingLeft: `${12 + depth * 14}px` } as CSSProperties) : undefined}
+                    onClick={() => onSelectTab(win.id)}
+                    title={(isSession ? undefined : state.error) ?? win.title}
+                  >
+                    {depth > 0 && (
+                      <span className="terminal-lineage-connector" aria-hidden="true">
+                        └
+                      </span>
+                    )}
+                    <TerminalProfileIcon id={win.localCliId === 'shell' ? win.shellId : win.localCliId} size={14} />
+                    <span>{win.title}</span>
+                    {(() => {
+                      if (isSession) {
+                        const directSession = win.workerId
+                          ? agentSessions.find((item) => item.id === win.workerId)
+                          : undefined;
+                        const live = directSession
+                          ? directSession.status === 'running' || directSession.status === 'starting'
+                          : false;
+                        if (live) return <small className="is-agent">运行中</small>;
+                        if (directSession?.status === 'failed') return <small>错误</small>;
+                        return null;
+                      }
+                      const agentStatus = windowAgentStatus(win);
+                      if (isAgentStatusVisible(agentStatus) && state.phase === 'running' && !state.error) {
+                        return (
+                          <small className="is-agent">
+                            {winLeafCount > 1 ? `${winLeafCount}分屏 · ` : ''}
+                            <AgentStatusBadge status={agentStatus} size={11} />
+                            {agentStatusLabel(agentStatus)}
+                          </small>
+                        );
+                      }
+                      return (
+                        <small>
+                          {winLeafCount > 1 ? `${winLeafCount}分屏 · ` : ''}
+                          {state.error ? '错误' : phaseLabels[state.phase]}
+                        </small>
+                      );
+                    })()}
+                  </button>
+                );
+              })}
+            </div>
+          );
+        })}
+        {!visibleFolders.length && (
+          <p className="terminal-directory-hint">添加项目目录，或把文件夹拖到这里。</p>
+        )}
+      </div>
+      <button type="button" className="terminal-add-folder" onClick={onAddFolder}>
+        <Plus size={14} />
+        添加目录
+      </button>
+      {dropActive && (
+        <div className="sidebar-drop-zone" aria-hidden="true">
+          <FolderPlus size={18} />
+          <span>松开以添加项目文件夹</span>
+        </div>
+      )}
+      <SidebarResizeHandle width={sidebarWidth} target={resizeTarget} onCommit={onCommitWidth} />
+    </aside>
+  );
+}

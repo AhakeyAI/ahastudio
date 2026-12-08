@@ -13,6 +13,7 @@ import {
 import type { WorkerTimelineTurn } from '../../types';
 import { SessionMarkdown } from './SessionMarkdown';
 import { useSessionDisclosure } from './session-disclosure-store';
+import { AgentWorkingSpinner } from '../ui';
 
 /** Turn working clock beneath the prompt; once settled with folded steps, toggles turn process details. */
 export const SessionTurnStatusBar = memo(function SessionTurnStatusBar({
@@ -134,7 +135,7 @@ export const SessionTurnActivityLine = memo(function SessionTurnActivityLine({
         aria-live="polite"
         aria-atomic="true"
       >
-        <span className="asv-spinner" aria-hidden="true" />
+        <AgentWorkingSpinner size={14} className="asv-spinner" />
         <span
           id={labelId}
           className={`asv-activity-label${activity.stopping ? ' is-stopping' : ' asv-shimmer'}`}

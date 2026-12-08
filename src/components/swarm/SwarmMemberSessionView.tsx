@@ -28,6 +28,7 @@ import {
 import { TerminalProfileIcon } from '../TerminalProfileIcon';
 import { SwarmAvatar } from './SwarmAvatar';
 import '../agent-session-view.css';
+import { SpinnerFrame } from '../ui';
 
 /** A member's live timeline straight from `electron/swarm/`, kept current by `swarm:member-timeline-patch`. */
 function useSwarmMemberTimeline(swarmId: string | null, member: SwarmMemberView | null, reloadKey: number) {
@@ -139,7 +140,7 @@ function WorktreeDiff({ cwd, branch, readOnly, updatedAt }: { cwd: string; branc
         <span>{branch ?? (readOnly ? '只读工作区' : 'worktree')}</span>
         <span className="swarm-muted">{entries.length} 个文件有改动</span>
         <span className="swarm-spacer" />
-        <button type="button" className="swarm-mini-btn" onClick={() => void load()} disabled={loading}><RefreshCw size={11} className={loading ? 'swarm-spin' : ''} /> 刷新</button>
+        <button type="button" className="swarm-mini-btn" onClick={() => void load()} disabled={loading}><SpinnerFrame spinning={loading}><RefreshCw size={11} /></SpinnerFrame> 刷新</button>
       </div>
       {entries.length > 0 && (
         <ul className="swarm-diff-files">

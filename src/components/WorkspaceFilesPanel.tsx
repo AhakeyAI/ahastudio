@@ -8,13 +8,12 @@ import {
   File,
   Folder,
   FolderOpen,
-  LoaderCircle,
-  RefreshCw,
-} from 'lucide-react';
+  RefreshCw } from 'lucide-react';
 import { gitStatusLetterLabel, gitStatusTone } from '../lib/git-panel-model';
 import type { WorkspaceFsTreeEntry } from '../types';
 import { IconButton } from './GitChangesPanel';
 import { previewKey, type PanelPreviewTarget } from './PanelPreview';
+import { LoadingSpinner } from './ui';
 
 interface DirState {
   loading: boolean;
@@ -120,7 +119,7 @@ export function WorkspaceFilesPanel({
     if (!state || (state.loading && !state.entries.length)) {
       return [
         <div key={`${rel}::loading`} className="wrp-tree-note" style={{ paddingLeft: 10 + depth * 14 }}>
-          <LoaderCircle size={12} className="wrp-spin" /> 加载中…
+          <LoadingSpinner size={12} /> 加载中…
         </div>,
       ];
     }
@@ -200,7 +199,7 @@ export function WorkspaceFilesPanel({
         <span className="wrp-subbar-title" title={rootPath}>
           {rootName}
         </span>
-        {root?.loading && <LoaderCircle size={12} className="wrp-spin" />}
+        {root?.loading && <LoadingSpinner size={12} />}
         <IconButton
           label={showHidden ? '隐藏隐藏文件' : '显示隐藏文件'}
           className={showHidden ? 'is-active' : ''}

@@ -10,6 +10,7 @@ import {
 } from 'react';
 import { Bot, Columns2, FolderTree, GitBranch, GitFork, ListTodo, Maximize2, Minimize2, Network, PanelRightClose, RefreshCw, X } from 'lucide-react';
 import { buildTreeDecorations } from '../lib/git-panel-model';
+import { isGitStatusEqual } from '../lib/git-status-equality';
 import { gitViewTargetLabel, resolveGitView, type GitViewTarget } from '../lib/git-view-target';
 import { swarmClient, type SwarmDetail } from '../lib/swarm-client';
 import { workstreamClient } from '../lib/workstream-client';
@@ -23,6 +24,7 @@ import { SwarmPanel, type SwarmPanelTab, type WorkstreamPanelRequest } from './s
 import { WorkstreamTaskDetailTab } from './workstream/WorkstreamTaskDetailTab';
 import { WorkspaceFilesPanel } from './WorkspaceFilesPanel';
 import './workspace-right-panel.css';
+import { SpinnerFrame } from './ui';
 
 export type RightPanelTab = 'changes' | 'files' | 'worktrees' | 'swarm';
 
@@ -81,16 +83,23 @@ export function clampRightPanelWidth(width: number): number {
   );
 }
 
-function useGitStatus(cwd: string | undefined) {
+export function useGitStatus(cwd: string | undefined) {
   const [state, setState] = useState<{ cwd: string | undefined; status: GitStatusResult | null }>({ cwd, status: null });
   // A status read for another directory is never shown under the current one (not even for one render).
   const status = state.cwd === cwd ? state.status : null;
+  const statusRef = useRef<{ cwd: string | undefined; status: GitStatusResult | null }>(state);
+  statusRef.current = state;
   const setStatus = useCallback((next: GitStatusResult | null) => setState({ cwd, status: next }), [cwd]);
   const [loading, setLoading] = useState(false);
   const [token, setToken] = useState(0);
   const seq = useRef(0);
 
-  const refresh = useCallback(async () => {
+  /**
+   * `silent` (background poll / window focus) shows no loading state, and an unchanged result keeps
+   * the previous status object and refresh token so open diffs and selections are not reloaded.
+   */
+  const refresh = useCallback(async (options?: { silent?: boolean }) => {
+    const silent = options?.silent === true;
     const api = window.vibeMeet.git;
     const id = ++seq.current;
     if (!cwd) {
@@ -101,7 +110,7 @@ function useGitStatus(cwd: string | undefined) {
       setStatus({ ok: false, error: 'Git 接口不可用' });
       return;
     }
-    setLoading(true);
+    if (!silent) setLoading(true);
     let next: GitStatusResult;
     try {
       next = await api.status({ cwd });
@@ -109,8 +118,10 @@ function useGitStatus(cwd: string | undefined) {
       next = { ok: false, error: error instanceof Error ? error.message : String(error) };
     }
     if (id !== seq.current) return;
-    setStatus(next);
+    const previous = statusRef.current.cwd === cwd ? statusRef.current.status : null;
     setLoading(false);
+    if (silent && isGitStatusEqual(previous, next)) return;
+    setStatus(next);
     setToken((value) => value + 1);
   }, [cwd, setStatus]);
 
@@ -121,7 +132,6 @@ function useGitStatus(cwd: string | undefined) {
 
   return { status, loading, token, refresh };
 }
-
 export function WorkspaceRightPanel({
   swarmRequest,
   onConsumeSwarmRequest,
@@ -207,12 +217,12 @@ export function WorkspaceRightPanel({
   const workstreamsEnabled = wsState.available;
 
   const scheduleRefresh = useCallback(
-    (includeFs: boolean) => {
+    (includeFs: boolean, silent = false) => {
       if (debounce.current) clearTimeout(debounce.current);
       debounce.current = setTimeout(() => {
         debounce.current = null;
-        void refresh();
-        void refreshTarget();
+        void refresh({ silent });
+        void refreshTarget({ silent });
         if (includeFs) setFsSignal((value) => value + 1);
       }, 250);
     },
@@ -237,7 +247,7 @@ export function WorkspaceRightPanel({
 
   useEffect(() => {
     const onFocus = () => {
-      scheduleRefresh(true);
+      scheduleRefresh(true, true);
       if (tab === 'swarm') {
         void swarmClient.refreshList();
         if (workstreamsEnabled) void workstreamClient.refresh();
@@ -250,8 +260,8 @@ export function WorkspaceRightPanel({
     document.addEventListener('visibilitychange', onVisible);
     const timer = setInterval(() => {
       if (document.visibilityState === 'visible' && document.hasFocus() && tab !== 'swarm') {
-        void refresh();
-        void refreshTarget();
+        void refresh({ silent: true });
+        void refreshTarget({ silent: true });
       }
     }, STATUS_POLL_MS);
     return () => {
@@ -840,7 +850,7 @@ export function WorkspaceRightPanel({
             }
           }}
         >
-          <RefreshCw size={13} className={(targetMode ? targetLoading : loading) ? 'wrp-spin' : ''} />
+          <SpinnerFrame spinning={targetMode ? targetLoading : loading}><RefreshCw size={13} /></SpinnerFrame>
         </button>
         <button type="button" className="wrp-header-btn" title="关闭面板 (Ctrl+Shift+G)" aria-label="关闭面板" onClick={onClose}>
           <X size={14} />

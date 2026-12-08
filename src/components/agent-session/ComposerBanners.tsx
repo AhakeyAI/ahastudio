@@ -11,16 +11,15 @@ import {
   CircleAlert,
   Eraser,
   Gauge,
-  Loader2,
   Pause,
   Play,
   RefreshCw,
   Target,
-  X,
-} from 'lucide-react';
+  X } from 'lucide-react';
 import type { UsageSummary } from '../../lib/usage-limits';
 import type { AgentGoalStatus, AgentSessionGoal } from '../../types';
 import { CopyButton } from './SessionCode';
+import { LoadingSpinner, SpinnerFrame } from '../ui';
 
 export type FeedbackBannerState =
   | { status: 'uploading' }
@@ -82,7 +81,7 @@ export const UsageLimitsBanner = memo(function UsageLimitsBanner({
           title="重新查询额度"
           onClick={onRefresh}
         >
-          <RefreshCw size={12} className={refreshing ? 'asv-spin' : undefined} />
+          <SpinnerFrame spinning={refreshing}><RefreshCw size={12} /></SpinnerFrame>
         </button>
         <button type="button" className="asv-icon-btn" aria-label="关闭额度面板" title="关闭" onClick={onClose}>
           <X size={13} />
@@ -173,7 +172,7 @@ export const FeedbackBanner = memo(function FeedbackBanner({
     <div className={`asv-slash-banner ${tone}`} role="status" aria-label="反馈状态">
       <div className="asv-slash-banner-row">
         {state.status === 'uploading' ? (
-          <Loader2 size={14} className="asv-slash-banner-icon asv-spin" aria-hidden="true" />
+          <LoadingSpinner size={14} className="asv-slash-banner-icon" />
         ) : state.status === 'sent' ? (
           <CheckCircle2 size={14} className="asv-slash-banner-icon" aria-hidden="true" />
         ) : (

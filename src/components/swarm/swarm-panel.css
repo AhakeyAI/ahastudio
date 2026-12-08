@@ -192,7 +192,10 @@
 .swarm-board-filters { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 8px; }
 .swarm-board-list { flex: 1; min-height: 0; overflow: auto; margin: 8px -14px 0; padding: 0 14px 10px; }
 .swarm-post { display: flex; gap: 10px; padding: 10px 6px; margin: 0 -6px; border-radius: 8px; transition: background var(--aha-dur-slow, 300ms); }
-.swarm-post + .swarm-post { border-top: 1px solid var(--sw-line); }
+.swarm-post + .swarm-post,
+.swarm-board-slot + .swarm-board-slot > .swarm-post { border-top: 1px solid var(--sw-line); }
+/* flow-root keeps a post's margins inside its measured slot. */
+.swarm-board-slot { display: flow-root; }
 .swarm-post.is-highlighted { background: var(--sw-info-soft); }
 .swarm-post.is-host .swarm-post-text { color: var(--sw-muted); }
 .swarm-post.is-blind { box-shadow: inset 2px 0 0 var(--sw-blind); }

@@ -202,6 +202,9 @@ html.handheld .agent-session-view > .aha-crew-overlay { top: 52px; }
 .asv-start-example:hover > svg, .asv-start-example:focus-visible > svg { opacity: 1; }
 .asv-start-example:focus-visible { outline: 2px solid var(--workspace-accent); outline-offset: 1px; }
 .asv-empty { display: flex; flex-direction: column; align-items: center; gap: 10px; padding: 64px 0; color: var(--asv-ink-2); font-size: 13px; text-align: center; }
+.asv-turn-list { display: flex; flex-direction: column; gap: 28px; min-width: 0; box-sizing: border-box; }
+/* flow-root keeps child margins inside the slot, so the measured height is the laid-out height. */
+.asv-turn-slot { display: flow-root; min-width: 0; }
 .asv-turn { display: flex; flex-direction: column; gap: 10px; min-width: 0; box-sizing: border-box; }
 .asv-turn-body { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
 .asv-turn-note { color: var(--asv-ink-2); font-size: 12px; }
@@ -268,7 +271,7 @@ html.handheld .agent-session-view > .aha-crew-overlay { top: 52px; }
   line-height: 1.5;
 }
 .asv-activity-line.is-disclosable:hover { background: var(--asv-hover); }
-.asv-spinner {
+.aha-working-spinner.asv-spinner {
   flex: none;
   width: 14px;
   height: 14px;
@@ -276,7 +279,6 @@ html.handheld .agent-session-view > .aha-crew-overlay { top: 52px; }
   border-top-color: var(--workspace-accent);
   border-radius: 50%;
   box-sizing: border-box;
-  animation: asv-spin 850ms linear infinite;
 }
 .asv-activity-label {
   min-width: 0;

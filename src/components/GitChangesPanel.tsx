@@ -7,12 +7,10 @@ import {
   ChevronRight,
   FileText,
   GitBranch,
-  LoaderCircle,
   Minus,
   Plus,
   Search,
-  Undo2,
-} from 'lucide-react';
+  Undo2 } from 'lucide-react';
 import {
   chunkPaths,
   GIT_CHANGE_GROUP_LABELS,
@@ -27,6 +25,7 @@ import {
 } from '../lib/git-panel-model';
 import type { GitBranchInfo, GitStatusResult } from '../types';
 import { previewKey, type PanelPreviewTarget } from './PanelPreview';
+import { LoadingSpinner } from './ui';
 
 type ConfirmRequest = {
   message: string;
@@ -149,7 +148,7 @@ export function GitChangesPanel({
   if (!status) {
     return (
       <div className="wrp-empty">
-        <LoaderCircle size={18} className="wrp-spin" />
+        <LoadingSpinner size={18} />
         <p>正在读取 Git 状态…</p>
       </div>
     );
@@ -296,7 +295,7 @@ export function GitChangesPanel({
             onClick={() => void commit()}
             title={stagedCount === 0 && !amend ? '没有暂存的更改' : '提交 (Ctrl+Enter)'}
           >
-            {busy === '提交' ? <LoaderCircle size={13} className="wrp-spin" /> : <Check size={13} />}
+            {busy === '提交' ? <LoadingSpinner size={13} /> : <Check size={13} />}
             提交{stagedCount > 0 ? ` (${stagedCount})` : ''}
           </button>
         </div>
@@ -387,7 +386,7 @@ export function GitChangesPanel({
       </div>
       {busy && busy !== '提交' && (
         <div className="wrp-busy">
-          <LoaderCircle size={12} className="wrp-spin" /> {busy}中…
+          <LoadingSpinner size={12} /> {busy}中…
         </div>
       )}
     </div>

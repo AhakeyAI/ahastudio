@@ -4,14 +4,12 @@ import {
   FolderPlus,
   GitBranch,
   GitFork,
-  LoaderCircle,
   Lock,
   Plus,
   RefreshCw,
   Terminal,
   Trash2,
-  X,
-} from 'lucide-react';
+  X } from 'lucide-react';
 import {
   isPathInside,
   joinHostPath,
@@ -21,6 +19,7 @@ import {
 } from '../lib/git-panel-model';
 import type { GitBranchInfo, GitWorktreeEntry } from '../types';
 import { IconButton } from './GitChangesPanel';
+import { LoadingSpinner } from './ui';
 
 export interface WorktreeHostActions {
   openTerminal: (path: string) => void;
@@ -111,7 +110,7 @@ export function GitWorktreesPanel({
     <div className="wrp-worktrees">
       <div className="wrp-subbar">
         <span className="wrp-subbar-title">工作树{worktrees ? ` (${worktrees.length})` : ''}</span>
-        {loading && <LoaderCircle size={12} className="wrp-spin" />}
+        {loading && <LoadingSpinner size={12} />}
         <IconButton label="新建工作树" className={adding ? 'is-active' : ''} onClick={() => setAdding((v) => !v)}>
           <Plus size={14} />
         </IconButton>
@@ -164,7 +163,7 @@ export function GitWorktreesPanel({
       <div className="wrp-wt-list">
         {!worktrees && !error && (
           <p className="wrp-hint">
-            <LoaderCircle size={12} className="wrp-spin" /> 加载中…
+            <LoadingSpinner size={12} /> 加载中…
           </p>
         )}
         {worktrees?.map((w) => {
@@ -388,7 +387,7 @@ function AddWorktreeForm({
           取消
         </button>
         <button type="submit" className="wrp-btn is-primary" disabled={!canSubmit}>
-          {busy ? <LoaderCircle size={12} className="wrp-spin" /> : <Plus size={12} />}
+          {busy ? <LoadingSpinner size={12} /> : <Plus size={12} />}
           创建
         </button>
       </div>
@@ -462,7 +461,7 @@ function RemoveWorktreeConfirm({
           取消
         </button>
         <button type="button" className="wrp-btn is-danger" onClick={() => void remove()} disabled={busy}>
-          {busy ? <LoaderCircle size={12} className="wrp-spin" /> : <Trash2 size={12} />}
+          {busy ? <LoadingSpinner size={12} /> : <Trash2 size={12} />}
           删除
         </button>
       </div>

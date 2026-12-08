@@ -39,7 +39,10 @@ export function EmbeddedSettingsView({
       const target = event.target instanceof Element ? event.target : null;
       // Menus, popovers and dialogs portal outside this view and close themselves first.
       if (target && !rootRef.current?.contains(target) && target !== document.body) return;
-      if (document.querySelector('[role="dialog"], [role="alertdialog"]')) return;
+      // A dialog left inside a hidden (retained) tab is not on screen and does not own Escape.
+      const openDialog = Array.from(document.querySelectorAll('[role="dialog"], [role="alertdialog"]'))
+        .some((el) => !el.closest('[data-stage-hidden]'));
+      if (openDialog) return;
       event.preventDefault();
       onCloseRef.current();
     };

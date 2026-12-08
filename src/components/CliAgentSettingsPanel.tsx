@@ -8,6 +8,7 @@ import type {
 import { AgentHooksPanel } from './AgentHooksPanel';
 import { SwarmSettingsPanel } from './SwarmSettingsPanel';
 import { CodexRuntimePanel } from './CodexRuntimePanel';
+import { SpinnerFrame } from './ui';
 
 /**
  * CLI detection plus the collaboration-platform switches. The v1 orchestration review /
@@ -101,7 +102,7 @@ export function CliAgentSettingsPanel() {
           disabled={loading}
           onClick={() => void refresh()}
         >
-          <RotateCw size={14} aria-hidden className={loading ? 'is-spinning' : undefined} />
+          <SpinnerFrame spinning={loading}><RotateCw size={14} aria-hidden /></SpinnerFrame>
           重新检测
         </button>
       </div>
