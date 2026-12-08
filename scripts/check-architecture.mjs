@@ -62,6 +62,7 @@ export const SWARM_ALLOWED_ORCHESTRATION_KERNELS = new Set([
   'worker-worktree-placement',
   // Kernel 3: Permission policy & collaboration settings
   'permission-policy',
+  'agent-permissions',
   'orchestration-settings',
   // Kernel 4: Shared value types & errors
   'orchestration-types',

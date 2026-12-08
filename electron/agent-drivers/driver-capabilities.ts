@@ -1,4 +1,8 @@
 import type { AgentSessionPolicy } from '../orchestration/agent-session-driver.js';
+import {
+  DRIVER_PERMISSION_SUPPORT, clampPermissionChoice,
+  type AgentPermissionChoice, type AgentPermissionState, type ClampedPermission, type PermissionExecutionScope,
+} from '../orchestration/agent-permissions.js';
 
 export const AGENT_DRIVER_IDS = ['codex', 'claude', 'antigravity', 'grok', 'opencode', 'pi'] as const;
 export type AgentDriverId = (typeof AGENT_DRIVER_IDS)[number];
@@ -8,8 +12,16 @@ export type AgentDriverId = (typeof AGENT_DRIVER_IDS)[number];
  * its flag is on, so no driver offers a button it would refuse.
  */
 export interface AgentDriverCapabilities {
-  /** Permission tiers the driver enforces; the first is the default. */
+  /** Legacy permission tiers the driver enforces; the first is the default. */
   policies: readonly AgentSessionPolicy[];
+  /** 5-choice permission modes the driver enforces (`own` = the agent's own configuration). */
+  permissionModes: readonly AgentPermissionChoice[];
+  /** The agent never stops to ask before a tool; no approval picker is shown. */
+  asksNoApprovals: boolean;
+  /** `readOnly` can be switched on independently of the mode. */
+  supportsReadOnly: boolean;
+  /** Toggling `readOnly` restarts the agent process (and resumes its conversation). */
+  readOnlyNeedsRelaunch: boolean;
   /** A policy change restarts the agent process (and resumes its conversation). */
   policyNeedsRelaunch: boolean;
   /** Sandboxed commands may be allowed onto the network per turn. */
@@ -58,7 +70,9 @@ export interface AgentDriverCapabilities {
  */
 export type HookApprovalDialect = 'hook-specific' | 'top-level' | 'combined';
 
-const NONE: Omit<AgentDriverCapabilities, 'policies'> = {
+type PermissionCapabilityKeys = 'policies' | 'permissionModes' | 'asksNoApprovals' | 'supportsReadOnly' | 'readOnlyNeedsRelaunch';
+
+const NONE: Omit<AgentDriverCapabilities, PermissionCapabilityKeys> = {
   policyNeedsRelaunch: false, network: false, models: false, efforts: false, images: false, compact: false,
   goal: false, feedback: false, usageLimits: false, skills: false, plugins: false, history: false,
   orchestration: false, rename: false, resume: false, terminalResume: false,
@@ -68,6 +82,7 @@ const NONE: Omit<AgentDriverCapabilities, 'policies'> = {
 
 export const AGENT_DRIVER_CAPABILITIES: Readonly<Record<AgentDriverId, AgentDriverCapabilities>> = {
   codex: {
+    ...DRIVER_PERMISSION_SUPPORT.codex,
     policies: ['workspace-write', 'read-only', 'full-auto'], policyNeedsRelaunch: false, network: true, models: true,
     efforts: true, images: true, compact: true, goal: true, feedback: true, usageLimits: true, skills: true,
     plugins: true, history: true, orchestration: true, rename: true, resume: true, terminalResume: true,
@@ -77,7 +92,7 @@ export const AGENT_DRIVER_CAPABILITIES: Readonly<Record<AgentDriverId, AgentDriv
   // Claude Code runs over bidirectional stream-json stdio with live permission modes and can_use_tool prompts.
   // Orchestration: Aha MCP per process via `--mcp-config`, Coordinator rules via `--append-system-prompt`.
   claude: {
-    ...NONE, policies: ['workspace-write', 'read-only', 'full-auto'], models: true, efforts: true, images: true,
+    ...NONE, ...DRIVER_PERMISSION_SUPPORT.claude, policies: ['workspace-write', 'read-only', 'full-auto'], models: true, efforts: true, images: true,
     compact: true, orchestration: true, rename: true, resume: true, terminalResume: true,
     acceptsDeveloperContext: true, supportsSteer: true, hookApprovalDialect: 'hook-specific',
   },
@@ -86,7 +101,7 @@ export const AGENT_DRIVER_CAPABILITIES: Readonly<Record<AgentDriverId, AgentDriv
   // `aha` entry shadows a same-named ACP server) and takes Coordinator rules via
   // `_meta.antigravity.systemPrompt.append` (falling back to the first prompt when absent).
   antigravity: {
-    ...NONE, policies: ['workspace-write', 'full-auto'], models: true, efforts: true, images: true,
+    ...NONE, ...DRIVER_PERMISSION_SUPPORT.antigravity, policies: ['workspace-write', 'full-auto'], models: true, efforts: true, images: true,
     orchestration: true, resume: true, terminalResume: true, acceptsDeveloperContext: true,
     hookApprovalDialect: 'top-level',
   },
@@ -94,19 +109,19 @@ export const AGENT_DRIVER_CAPABILITIES: Readonly<Record<AgentDriverId, AgentDriv
   // `mcpServers` it is given on session/new|load|resume; ACP has no system prompt, so the
   // Coordinator rules lead the first message of each process.
   grok: {
-    ...NONE, policies: ['workspace-write', 'full-auto'], models: true, efforts: true, images: true, compact: true,
+    ...NONE, ...DRIVER_PERMISSION_SUPPORT.grok, policies: ['workspace-write', 'full-auto'], models: true, efforts: true, images: true, compact: true,
     orchestration: true, resume: true, terminalResume: true,
   },
   // OpenCode's read-only tier is its own `plan` mode, with every permission request refused as well.
   // No orchestration until its ACP `mcpServers` support is verified.
   opencode: {
-    ...NONE, policies: ['workspace-write', 'read-only', 'full-auto'], models: true, compact: true, resume: true,
+    ...NONE, ...DRIVER_PERMISSION_SUPPORT.opencode, policies: ['workspace-write', 'read-only', 'full-auto'], models: true, compact: true, resume: true,
     terminalResume: true,
   },
   // Pi never asks before using a tool, so its only tiers are its read-only tool set or all tools.
   // No orchestration: its RPC mode has no per-process MCP configuration.
   pi: {
-    ...NONE, policies: ['read-only', 'full-auto'], policyNeedsRelaunch: true, models: true, efforts: true,
+    ...NONE, ...DRIVER_PERMISSION_SUPPORT.pi, policies: ['read-only', 'full-auto'], policyNeedsRelaunch: true, models: true, efforts: true,
     images: true, compact: true, rename: true, resume: true, terminalResume: true, nativeThreadIds: 'weak', supportsSteer: true,
   },
 };
@@ -129,6 +144,13 @@ export function supportedPolicy(id: AgentDriverId, wanted: AgentSessionPolicy): 
   // Never widen: a refused read-only falls back to asking, never to running unasked.
   if (wanted === 'read-only' && policies.includes('workspace-write')) return 'workspace-write';
   return policies[0]!;
+}
+
+/** The 5-choice state a driver runs for a requested one; never wider than asked. */
+export function supportedPermission(
+  id: AgentDriverId, wanted: AgentPermissionState, scope: PermissionExecutionScope = 'direct',
+): ClampedPermission {
+  return clampPermissionChoice(AGENT_DRIVER_CAPABILITIES[id], wanted, scope);
 }
 
 /** The command that continues `providerSessionId` in a terminal, or null when the CLI cannot. */

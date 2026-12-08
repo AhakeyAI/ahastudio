@@ -70,6 +70,8 @@ test('architecture check passes on the repository and catches boundary & hygiene
 });
 
 test('architecture check enforces electron/swarm boundaries and Golden Kernel purity', () => {
+  // The permission kernel is shared by drivers, Swarm, and IPC, so it must stay on the pure allowlist.
+  assert.ok([...SWARM_ALLOWED_ORCHESTRATION_KERNELS].includes('agent-permissions'));
   // Every audited Golden Kernel and internal helper must exist in the repo (no stale deleted names).
   for (const stem of SWARM_ALLOWED_ORCHESTRATION_KERNELS) {
     const filePath = join(repoRoot, 'electron', 'orchestration', `${stem}.ts`);
@@ -102,7 +104,8 @@ test('architecture check enforces electron/swarm boundaries and Golden Kernel pu
         `import { launchHeadlessWorkerDriver } from '../agent-drivers/driver-registry.js';`,
         `import type { AppSettings } from '../store.js';`,
         `export type Settings = OrchestrationSettings | AppSettings;`,
-        `export const ok = [prepareWorkerWorktreePlacement, evaluateUnattendedCommand, WorkerTimeline, OrchestrationError, VersionedSnapshotRepository, launchHeadlessWorkerDriver];`,
+        `import { normalizeLegacyPolicy } from '../orchestration/agent-permissions.js';`,
+        `export const ok = [prepareWorkerWorktreePlacement, evaluateUnattendedCommand, normalizeLegacyPolicy, WorkerTimeline, OrchestrationError, VersionedSnapshotRepository, launchHeadlessWorkerDriver];`,
       ].join('\n'),
     );
 
@@ -149,6 +152,17 @@ test('architecture check enforces electron/swarm boundaries and Golden Kernel pu
         `import { getSettings } from '../store.js';`,
         `export type S = AgentSessionManager;`,
         `export const a = [ok, getSettings];`,
+      ].join('\n'),
+    );
+
+    // The permission kernel must not reach Electron, the settings store, or IPC.
+    writeFileSync(
+      join(dir, 'electron', 'orchestration', 'agent-permissions.ts'),
+      [
+        `import { app } from 'electron';`,
+        `import { getSettings } from '../store.js';`,
+        `import { registerSettingsIpc } from '../ipc/settings.js';`,
+        `export const a = [app, getSettings, registerSettingsIpc];`,
       ].join('\n'),
     );
 
@@ -207,6 +221,12 @@ test('architecture check enforces electron/swarm boundaries and Golden Kernel pu
     assert.ok(result.violations.some((v) => v.includes('permission-policy.ts') && v.includes('./agent-session-manager.js')));
     assert.ok(result.violations.some((v) => v.includes('permission-policy.ts') && v.includes('../swarm/good-swarm.js')));
     assert.ok(result.violations.some((v) => v.includes('permission-policy.ts') && v.includes('../store.js')));
+    for (const needle of ['electron', '../store.js', '../ipc/settings.js']) {
+      assert.ok(
+        result.violations.some((v) => v.includes('agent-permissions.ts') && v.includes(needle)),
+        `expected agent-permissions.ts violation for ${needle}`,
+      );
+    }
 
     // Shared headless kernel directory violations.
     assert.ok(result.violations.some((v) => v.includes('bad-git.ts') && v.includes('../ipc/shell-pty.js')));
