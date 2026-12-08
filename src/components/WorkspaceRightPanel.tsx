@@ -5,7 +5,9 @@ import {
   useRef,
   useState,
   useSyncExternalStore,
+  type KeyboardEvent as ReactKeyboardEvent,
   type PointerEvent as ReactPointerEvent,
+  type CSSProperties,
   type ReactElement,
 } from 'react';
 import { Bot, Columns2, FolderTree, GitBranch, GitFork, ListTodo, Maximize2, Minimize2, Network, PanelRightClose, RefreshCw, X } from 'lucide-react';
@@ -18,7 +20,10 @@ import { overviewAttentionBadgeCount } from '../lib/workstream-panel-model';
 import type { GitStatusResult, SwarmMemberView, WorkstreamAgentView, WorkstreamTask } from '../types';
 import { GitChangesPanel } from './GitChangesPanel';
 import { GitWorktreesPanel, type WorktreeHostActions } from './GitWorktreesPanel';
-import { PanelPreview, previewKey, type AgentPromptTarget, type PanelPreviewTarget } from './PanelPreview';
+import { PanelPreview, previewKey, type AgentPromptDelivery, type AgentPromptTarget, type PanelPreviewTarget } from './PanelPreview';
+import type { StagePreview } from '../lib/stage-preview';
+import { previewRefreshSignal } from '../lib/preview-refresh-signal';
+import { PREVIEW_SPLIT_DEFAULT, clampPreviewSplit, readPreviewSplit, splitFromDrag, writePreviewSplit } from '../lib/preview-split';
 import { SwarmMemberSessionView } from './swarm/SwarmMemberSessionView';
 import { SwarmPanel, type SwarmPanelTab, type WorkstreamPanelRequest } from './swarm/SwarmPanel';
 import { WorkstreamTaskDetailTab } from './workstream/WorkstreamTaskDetailTab';
@@ -149,6 +154,7 @@ export function WorkspaceRightPanel({
   worktreeActions,
   agentTargets,
   onAgentPromptSent,
+  onOpenPreviewInStage,
 }: {
   /** Opens the Swarm tab on a Swarm (and optionally one member's session); `nonce` repeats a request. */
   swarmRequest?: { swarmId?: string; memberId?: string; nonce: number };
@@ -169,8 +175,10 @@ export function WorkspaceRightPanel({
   onClose: () => void;
   worktreeActions: WorktreeHostActions;
   /** Terminal panes in the current project that can receive file/diff context. */
-  agentTargets: AgentPromptTarget[];
-  onAgentPromptSent: (target: AgentPromptTarget) => void;
+  agentTargets: readonly AgentPromptTarget[];
+  onAgentPromptSent: (target: AgentPromptTarget, delivery: AgentPromptDelivery) => void;
+  /** Opens the current preview as a main-stage tab owned by the current project. */
+  onOpenPreviewInStage?: (preview: StagePreview) => void;
 }) {
   const { status, loading, token, refresh } = useGitStatus(cwd);
   // An explicit worktree picked by a Workstream shortcut; it replaces the terminal cwd in the Git tabs only.
@@ -197,6 +205,9 @@ export function WorkspaceRightPanel({
   const [fsSignal, setFsSignal] = useState(0);
   const [preview, setPreview] = useState<PanelPreviewTarget | null>(null);
   const [previewMax, setPreviewMax] = useState(false);
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const splitRef = useRef(readPreviewSplit(typeof localStorage === 'undefined' ? null : localStorage));
+  const [splitNow, setSplitNow] = useState(splitRef.current);
   const debounce = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const gitRoot = status?.ok && status.isGitRepo ? status.rootPath : null;
@@ -235,6 +246,19 @@ export function WorkspaceRightPanel({
     },
     [],
   );
+
+  // Stage preview tabs refresh with the panel through the status tokens: a deliberate refresh
+  // (button, finished command, worktree change) always moves them, while a silent focus / poll read
+  // only does when the status changed, so Alt-Tab never refetches an unchanged diff. `fsSignal` is
+  // left out on purpose: focus bumps it unconditionally.
+  const firstTokens = useRef(true);
+  useEffect(() => {
+    if (firstTokens.current) {
+      firstTokens.current = false;
+      return;
+    }
+    previewRefreshSignal.bump();
+  }, [token, targetToken]);
 
   const firstCommandSignal = useRef(true);
   useEffect(() => {
@@ -551,11 +575,74 @@ export function WorkspaceRightPanel({
     target.addEventListener('pointercancel', onUp);
   };
 
+  // List / preview split: dragging writes a CSS variable once per frame (no React re-render while
+  // dragging); the share is persisted on release and double-click restores the default.
+  const applySplit = (ratio: number) => {
+    splitRef.current = ratio;
+    bodyRef.current?.style.setProperty('--wrp-split', String(ratio));
+  };
+  const commitSplit = (ratio: number) => {
+    const next = writePreviewSplit(typeof localStorage === 'undefined' ? null : localStorage, ratio);
+    applySplit(next);
+    setSplitNow(next);
+  };
+  const splitHeight = () => {
+    const body = bodyRef.current;
+    const handle = body?.querySelector<HTMLElement>('.wrp-split-handle');
+    return body ? body.clientHeight - (handle?.offsetHeight ?? 0) : 0;
+  };
+  const startSplitDrag = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    const handle = event.currentTarget;
+    try {
+      handle.setPointerCapture(event.pointerId);
+    } catch {
+      // Synthetic or already-released pointers cannot be captured; the drag still follows moves on the handle.
+    }
+    const startY = event.clientY;
+    const startRatio = splitRef.current;
+    const total = splitHeight();
+    let frame = 0;
+    let latest = startRatio;
+    handle.dataset.dragging = 'true';
+    const onMove = (move: PointerEvent) => {
+      latest = splitFromDrag(startRatio, startY, move.clientY, total);
+      if (frame) return;
+      frame = requestAnimationFrame(() => {
+        frame = 0;
+        applySplit(latest);
+      });
+    };
+    const onUp = () => {
+      if (frame) cancelAnimationFrame(frame);
+      delete handle.dataset.dragging;
+      handle.removeEventListener('pointermove', onMove);
+      handle.removeEventListener('pointerup', onUp);
+      handle.removeEventListener('pointercancel', onUp);
+      commitSplit(latest);
+    };
+    handle.addEventListener('pointermove', onMove);
+    handle.addEventListener('pointerup', onUp);
+    handle.addEventListener('pointercancel', onUp);
+  };
+  const onSplitKey = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    const step = event.key === 'ArrowUp' ? -0.04 : event.key === 'ArrowDown' ? 0.04 : 0;
+    if (event.key === 'Home' || event.key === 'End' || step) {
+      event.preventDefault();
+      const total = splitHeight();
+      const next = event.key === 'Home' ? 0 : event.key === 'End' ? 1 : splitRef.current + step;
+      commitSplit(clampPreviewSplit(next, total));
+    }
+  };
+
   const openFilePreview = (relativePath: string) => {
     if (previewFilesRoot) setPreview({ kind: 'file', rootPath: previewFilesRoot, relativePath });
   };
 
   const selectedKey = previewKey(preview);
+  const showPreview = tab !== 'swarm' && Boolean(preview && previewFilesRoot);
+  const previewRoot = preview?.kind === 'file' ? preview.rootPath : (previewGitRoot ?? previewFilesRoot ?? '');
 
   const tabs: Array<{
     id: RightPanelTab;
@@ -856,17 +943,38 @@ export function WorkspaceRightPanel({
           <X size={14} />
         </button>
       </header>
-      <div className={`wrp-body ${tab !== 'swarm' && preview ? 'has-preview' : ''} ${tab !== 'swarm' && preview && previewMax ? 'is-preview-max' : ''}`}>
+      <div
+        ref={bodyRef}
+        className={`wrp-body ${showPreview ? 'has-preview' : ''} ${showPreview && previewMax ? 'is-preview-max' : ''}`}
+        style={{ '--wrp-split': String(splitRef.current) } as CSSProperties}
+      >
         <div className="wrp-main">{body}</div>
-        {tab !== 'swarm' && preview && previewFilesRoot && (
+        {showPreview && !previewMax && (
+          <div
+            className="wrp-split-handle"
+            role="separator"
+            aria-orientation="horizontal"
+            aria-label="调整列表与预览高度（双击恢复默认）"
+            aria-valuemin={10}
+            aria-valuemax={90}
+            aria-valuenow={Math.round(splitNow * 100)}
+            tabIndex={0}
+            title="拖拽调整高度，双击恢复默认"
+            onPointerDown={startSplitDrag}
+            onKeyDown={onSplitKey}
+            onDoubleClick={() => commitSplit(PREVIEW_SPLIT_DEFAULT)}
+          />
+        )}
+        {showPreview && preview && previewFilesRoot && (
           <div className="wrp-preview-host">
             <PanelPreview
               key={previewKey(preview)}
               target={preview}
-              rootPath={preview.kind === 'file' ? preview.rootPath : (previewGitRoot ?? previewFilesRoot)}
+              rootPath={previewRoot}
               refreshToken={previewToken}
               agentTargets={agentTargets}
               onAgentPromptSent={onAgentPromptSent}
+              {...(onOpenPreviewInStage ? { onOpenInStage: () => onOpenPreviewInStage({ target: preview, rootPath: previewRoot }) } : {})}
               headerExtra={
                 <button
                   type="button"

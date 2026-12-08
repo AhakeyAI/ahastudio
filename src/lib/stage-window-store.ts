@@ -6,6 +6,7 @@ import { toast } from './toast';
 import { browserStore } from './browser-store';
 import { terminalSessionStore } from './terminal-session-store';
 import type { PersistedWorkspaceState } from '../types';
+import { decodeStagePreview, encodeStagePreview, stagePreviewIdentity, stagePreviewTitle, type StagePreview } from './stage-preview';
 import { collectLayoutLeafIdsInOrder, equalizePaneTree, findLeafInLayout, findNeighborLeafId, removeLeafFromLayout, setSplitRatioAtPath, splitLeafInLayout, type PaneLayoutNode, type PaneNavigateDirection, type SplitDirection, type SplitNodePath } from './terminal-pane-tree';
 
 export type StageWindowType = 'activity' | 'browser' | 'terminal' | 'file' | 'agent-session';
@@ -654,6 +655,47 @@ class StageWindowStore {
           : w,
       ),
     });
+  }
+
+  /** The open stage tab already showing this file / diff preview, if any. */
+  findPreview(preview: StagePreview): StageWindow | undefined {
+    const identity = stagePreviewIdentity(preview);
+    return this.state.windows.find((w) => {
+      if (w.type !== 'file') return false;
+      const open = decodeStagePreview(w.filePath);
+      return open !== null && stagePreviewIdentity(open) === identity;
+    });
+  }
+
+  /**
+   * Opens a file / diff preview as a main-stage tab owned by `ownerCwd` (the project folder it
+   * shows under). The same target focuses its existing tab instead of opening another one.
+   * Returns the tab id, or null when the target cannot be saved in the workspace layout.
+   */
+  async openPreview(preview: StagePreview, ownerCwd: string | undefined): Promise<string | null> {
+    const existing = this.findPreview(preview);
+    if (existing) {
+      // The caller resolves the owner from the existing tab first, so this only repairs a tab filed
+      // under no folder (or an internal one) by an older build.
+      if (ownerCwd && existing.cwd !== ownerCwd) {
+        this.update({ windows: this.state.windows.map((w) => (w.id === existing.id ? { ...w, cwd: ownerCwd } : w)) });
+      }
+      await this.setActiveWindow(existing.id);
+      return existing.id;
+    }
+    const filePath = encodeStagePreview(preview);
+    if (!filePath) return null;
+    await browserStore.setVisible(false);
+    const id = genId();
+    const window: StageWindow = {
+      id,
+      type: 'file',
+      title: stagePreviewTitle(preview),
+      filePath,
+      ...(ownerCwd ? { cwd: ownerCwd } : {}),
+    };
+    this.update({ windows: [...this.state.windows, window], activeWindowId: id });
+    return id;
   }
 
   async openFile(filePath: string): Promise<void> {

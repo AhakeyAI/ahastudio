@@ -659,29 +659,8 @@ html.handheld .agent-session-view > .aha-crew-overlay { top: 52px; }
 }
 
 /* ---- Diff ---- */
-
-.asv-diff {
-  max-height: 440px;
-  overflow: auto;
-  border: 1px solid var(--asv-line);
-  border-radius: 8px;
-  background: var(--workspace-bg);
-  font-family: var(--asv-mono);
-  font-size: 12px;
-  line-height: 1.55;
-}
-.asv-diff-row { display: grid; grid-template-columns: 4ch 4ch 3ch minmax(0, 1fr); min-width: max-content; }
-.asv-diff-num { padding: 0 6px 0 0; color: var(--asv-ink-2); text-align: right; opacity: 0.6; user-select: none; }
-.asv-diff-sign { text-align: center; user-select: none; }
-.asv-diff-text { padding-right: 12px; white-space: pre; }
-.asv-diff-row.is-add { background: color-mix(in srgb, var(--asv-add) 13%, transparent); }
-.asv-diff-row.is-add .asv-diff-sign { color: var(--asv-add); }
-.asv-diff-row.is-del { background: color-mix(in srgb, var(--asv-del) 12%, transparent); }
-.asv-diff-row.is-del .asv-diff-sign { color: var(--asv-del); }
-.asv-diff-row.is-note { color: var(--asv-ink-2); }
-.asv-diff-row.is-hunk { display: block; padding: 2px 12px; background: var(--asv-tint); color: var(--asv-ink-2); }
-.asv-diff-row.is-hunk:not(:first-child) { border-top: 1px solid var(--asv-line); }
-.asv-diff > .asv-detail-note { padding: 6px 12px; }
+/* Rows, colours and windowing come from src/components/diff/unified-diff.css (UnifiedDiffView). */
+.asv-diff.udiff { border-color: var(--asv-line); }
 
 /* ---- Settlement ---- */
 
@@ -1021,6 +1000,16 @@ html.handheld .agent-session-view > .aha-crew-overlay { top: 52px; }
 
 .asv-composer { position: relative; }
 .asv-composer.is-dragging { border-color: var(--workspace-accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--workspace-accent) 18%, transparent), var(--asv-shadow); }
+.asv-composer.is-pulsing { border-color: color-mix(in srgb, var(--accent) 55%, transparent); animation: asv-composer-pulse 1400ms var(--ease-standard) both; }
+/* Context from the review panel landed here: a short, quiet accent glow (Orca-style composer hint). */
+@keyframes asv-composer-pulse {
+  0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent) 0%, transparent), var(--asv-shadow); }
+  18% { box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 24%, transparent), 0 0 18px color-mix(in srgb, var(--accent) 22%, transparent), var(--asv-shadow); }
+  100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent) 0%, transparent), var(--asv-shadow); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .asv-composer.is-pulsing { animation: none; box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 22%, transparent), var(--asv-shadow); transition: box-shadow var(--dur-base) var(--ease-standard), border-color var(--dur-base) var(--ease-standard); }
+}
 .asv-composer-tools { display: flex; flex: 1 1 auto; align-items: center; gap: 2px; min-width: 0; margin-left: -4px; }
 .agent-session-view .asv-tool-btn {
   display: inline-flex; align-items: center; gap: 5px; min-width: 0; max-width: 260px; height: 28px; min-height: 28px; padding: 0 9px;

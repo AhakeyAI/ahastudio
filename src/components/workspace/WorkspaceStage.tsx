@@ -4,7 +4,9 @@ import type { PaneLayoutNode, SplitDirection, SplitNodePath } from '../../lib/te
 import { terminalSessionStore } from '../../lib/terminal-session-store';
 import { AgentSessionView } from '../AgentSessionView';
 import { SplitPaneContainer } from '../SplitPaneContainer';
+import type { AgentPromptDelivery, AgentPromptTarget } from '../PanelPreview';
 import { RetainedStageHost } from './RetainedStageHost';
+import { StagePreviewTab } from './StagePreviewTab';
 
 /** Stable callbacks a terminal tab needs; the workspace keeps one object for its lifetime. */
 export interface TerminalStageActions {
@@ -74,7 +76,14 @@ const RetainedTerminalTab = memo(function RetainedTerminalTab({
   );
 });
 
-/** Main stage: the retained conversation / terminal tabs, or the landing when nothing is open here. */
+/** What a main-stage file / diff preview tab needs from the workspace. */
+export interface StagePreviewActions {
+  agentTargets: readonly AgentPromptTarget[];
+  onAgentPromptSent: (target: AgentPromptTarget, delivery: AgentPromptDelivery) => void;
+  onClose: (windowId: string) => void;
+}
+
+/** Main stage: the retained conversation / terminal / preview tabs, or the landing when nothing is open here. */
 export function WorkspaceStage({
   windows,
   activeId,
@@ -83,6 +92,7 @@ export function WorkspaceStage({
   getActiveLeafId,
   getLeafCount,
   terminalActions,
+  previewActions,
   onNotify,
   landing,
   children,
@@ -95,6 +105,7 @@ export function WorkspaceStage({
   getActiveLeafId: (win: StageWindow) => string;
   getLeafCount: (windowId: string) => number;
   terminalActions: TerminalStageActions;
+  previewActions: StagePreviewActions;
   onNotify: (message: string) => void;
   /** Shown when the current folder has no tab to show. */
   landing: ReactNode;
@@ -109,7 +120,15 @@ export function WorkspaceStage({
         overlayOpen={overlayOpen}
         renderItem={(win, { hidden, interactive }) => (win.type === 'agent-session'
           ? <RetainedSessionTab win={win} hidden={hidden} interactive={interactive} onNotify={onNotify} />
-          : (
+          : win.type === 'file' ? (
+            <StagePreviewTab
+              win={win}
+              hidden={hidden}
+              agentTargets={previewActions.agentTargets}
+              onAgentPromptSent={previewActions.onAgentPromptSent}
+              onClose={previewActions.onClose}
+            />
+          ) : (
             <RetainedTerminalTab
               win={win}
               activeLeafId={getActiveLeafId(win)}

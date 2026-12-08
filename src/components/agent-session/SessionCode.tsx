@@ -5,18 +5,18 @@
 import { Fragment, memo, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { Check, Copy, WrapText } from 'lucide-react';
 import type { BundledLanguage } from 'shiki/langs';
-import { useCodeHighlight } from '../../hooks/useCodeHighlight';
-import { detectCodeLanguage } from '../../lib/code-language';
-import type { CodeHighlightAppearance, DiffHighlightRow, SyntaxToken } from '../../lib/code-syntax-highlight';
+import type { CodeHighlightAppearance, SyntaxToken } from '../../lib/code-syntax-highlight';
 import { requestCodeHighlight } from '../../lib/code-syntax-highlight-client';
-import { parseUnifiedDiff, type DiffLine } from '../../lib/git-panel-model';
+import { diffDisplayRows, type DiffChangeKind } from '../../lib/unified-diff-model';
 import { codeFenceLanguageLabel } from '../../lib/session-work-log-model';
 import { fenceLanguage } from '../../lib/worker-timeline-model';
 import { renderLineTokens } from '../SyntaxTokens';
+import { UnifiedDiffView } from '../diff/UnifiedDiffView';
 import { useAgentSession } from './session-context';
 import { useSessionDisclosure } from './session-disclosure-store';
 
-const MAX_DIFF_ROWS = 2000;
+/** Inline cards stop here; the full diff lives in the review panel. Larger runs are windowed. */
+const MAX_DIFF_ROWS = 4000;
 const HIGHLIGHT_DEBOUNCE_MS = 120;
 
 const useAppearance = (): CodeHighlightAppearance => useAgentSession().appearance;
@@ -134,20 +134,6 @@ export const CodeBlock = memo(function CodeBlock({
   );
 });
 
-/** Providers send whole-file text for adds and deletes; present it as one hunk of that kind. */
-function rowsFromRawContent(content: string, change: 'add' | 'delete' | 'update'): DiffLine[] {
-  const lines = content.replace(/\r\n/g, '\n').split('\n');
-  if (lines.at(-1) === '') lines.pop();
-  return lines.map((text, i) =>
-    change === 'add'
-      ? { kind: 'add', text, oldLine: null, newLine: i + 1 }
-      : change === 'delete'
-        ? { kind: 'del', text, oldLine: i + 1, newLine: null }
-        : { kind: 'context', text, oldLine: i + 1, newLine: i + 1 });
-}
-
-const SIGN: Partial<Record<DiffLine['kind'], string>> = { add: '+', del: '-' };
-
 export const DiffBlock = memo(function DiffBlock({
   diff,
   path,
@@ -155,36 +141,20 @@ export const DiffBlock = memo(function DiffBlock({
 }: {
   diff: string;
   path?: string;
-  change?: 'add' | 'delete' | 'update';
+  change?: DiffChangeKind;
 }) {
   const appearance = useAppearance();
-  const { rows, total } = useMemo(() => {
-    const parsed = parseUnifiedDiff(diff);
-    const body = parsed.some((row) => row.kind === 'hunk')
-      ? parsed.filter((row) => row.kind !== 'file' && row.kind !== 'meta')
-      : rowsFromRawContent(diff, change);
-    return { rows: body.slice(0, MAX_DIFF_ROWS), total: body.length };
-  }, [diff, change]);
-  const lang = useMemo(() => (path ? detectCodeLanguage(path) : null), [path]);
-  const tokens = useCodeHighlight('diff', rows as readonly DiffHighlightRow[], lang, appearance);
+  const { rows, total } = useMemo(() => diffDisplayRows(diff, { change, headers: 'drop', maxRows: MAX_DIFF_ROWS }), [diff, change]);
   if (rows.length === 0) return <div className="asv-detail-note">没有可显示的差异</div>;
   return (
-    <div className="asv-diff" role="table" aria-label={path ? `${path} 的差异` : '差异'}>
-      {rows.map((row, i) =>
-        row.kind === 'hunk' ? (
-          <div key={i} className="asv-diff-row is-hunk" role="row">
-            <span className="asv-diff-hunk">{row.text}</span>
-          </div>
-        ) : (
-          <div key={i} className={`asv-diff-row is-${row.kind}`} role="row">
-            <span className="asv-diff-num">{row.oldLine ?? ''}</span>
-            <span className="asv-diff-num">{row.newLine ?? ''}</span>
-            <span className="asv-diff-sign">{SIGN[row.kind] ?? ' '}</span>
-            <span className="asv-diff-text">{tokens?.[i]?.length ? renderLineTokens(tokens[i]!) : row.text || ' '}</span>
-          </div>
-        ),
-      )}
-      {total > rows.length && <div className="asv-detail-note">差异较长，仅显示前 {rows.length} 行</div>}
-    </div>
+    <UnifiedDiffView
+      rows={rows}
+      path={path ?? null}
+      layout="inline"
+      appearance={appearance}
+      ariaLabel={path ? `${path} 的差异` : '差异'}
+      className="asv-diff"
+      footer={total > rows.length ? <p className="udiff-note">差异较长，仅显示前 {rows.length} 行</p> : null}
+    />
   );
 });

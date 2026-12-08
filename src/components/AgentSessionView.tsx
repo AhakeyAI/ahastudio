@@ -106,12 +106,18 @@ export function AgentSessionView({
   const composerRef = useRef<ComposerHandle>(null);
   const editMessage = useCallback((text: string) => composerRef.current?.fill(text), []);
   const appendMessage = useCallback((text: string) => composerRef.current?.append(text), []);
+  const appendBlock = useCallback((text: string) => composerRef.current?.appendBlock(text), []);
+  const pulseComposer = useCallback(() => composerRef.current?.pulse(), []);
   const canEdit = Boolean(sessionId) && alive;
-  // A hidden (retained) or overlay-covered conversation never receives dictated text.
+  // A hidden (retained) or overlay-covered conversation never receives dictated text; review
+  // context sent to it waits in the registry until it is shown again.
   useEffect(
-    () => (canEdit && interactive ? composerTargets.register(win.id, { append: appendMessage }) : undefined),
-    [canEdit, interactive, win.id, appendMessage],
+    () => (canEdit && interactive
+      ? composerTargets.register(win.id, { append: appendMessage, appendBlock, pulse: pulseComposer }, sessionId)
+      : undefined),
+    [canEdit, interactive, win.id, sessionId, appendMessage, appendBlock, pulseComposer],
   );
+  useEffect(() => (sessionId ? composerTargets.markMounted(sessionId) : undefined), [sessionId]);
   // A conversation just launched from a menu or dialog takes the keyboard once it can accept input.
   useEffect(() => {
     if (!canEdit || !interactive || !composerFocusRequests.consume(win.workerId)) return;

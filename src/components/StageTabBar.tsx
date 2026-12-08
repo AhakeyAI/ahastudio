@@ -6,6 +6,7 @@ import { filterLauncherAgents, launcherAgents, launcherCatalog, type LauncherAge
 import { sessionTabStatus } from '../lib/session-tab-status';
 import { terminalSessionStore } from '../lib/terminal-session-store';
 import { TerminalProfileIcon } from './TerminalProfileIcon';
+import { StageFileIcon } from './workspace/StageFileIcon';
 import { Badge, Popover, PopoverContent, PopoverTrigger, ShortcutChip, Tooltip, TooltipContent, TooltipTrigger } from './ui';
 
 interface StageTabBarProps {
@@ -132,7 +133,7 @@ export function StageTabBar({
               }}
             >
               <span className="stage-tab-icon">
-                {win.localCliId ? <TerminalProfileIcon id={win.localCliId === 'shell' ? win.shellId : win.localCliId} size={14} /> : <Icon size={14} />}
+                {win.type === 'file' ? <StageFileIcon win={win} /> : win.localCliId ? <TerminalProfileIcon id={win.localCliId === 'shell' ? win.shellId : win.localCliId} size={14} /> : <Icon size={14} />}
               </span>
               <span className="stage-tab-title">{win.title}</span>
               {renderTabBadge?.(win)}

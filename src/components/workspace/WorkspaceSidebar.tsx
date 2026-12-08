@@ -25,6 +25,7 @@ import {
 } from '../ui';
 import { WorkstreamSidebarSwitcher } from '../workstream/WorkstreamSidebarSwitcher';
 import { TipButton } from './TipButton';
+import { StageFileIcon } from './StageFileIcon';
 
 type WindowLineage = SidebarWindowLineageItem<StageWindow>[];
 
@@ -258,7 +259,8 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
                 ? matchingLineage
                 : lineageItems
               ).map(({ win, depth }) => {
-                const isSession = win.type === 'agent-session';
+                const isSession = win.type === 'agent-session' || win.type === 'file';
+                const isPreview = win.type === 'file';
                 const winLeafId = getActiveLeafId(win);
                 const winLeafCount = getWindowLeafIds(win.id).length;
                 const state = terminalSessionStore.getState(winLeafId);
@@ -277,7 +279,7 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
                         └
                       </span>
                     )}
-                    <TerminalProfileIcon id={win.localCliId === 'shell' ? win.shellId : win.localCliId} size={14} />
+                    {isPreview ? <StageFileIcon win={win} /> : <TerminalProfileIcon id={win.localCliId === 'shell' ? win.shellId : win.localCliId} size={14} />}
                     <span>{win.title}</span>
                     {(() => {
                       if (isSession) {

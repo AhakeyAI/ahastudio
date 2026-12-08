@@ -16,7 +16,8 @@ function emit(name, tag = '') {
   const source = readFileSync(new URL(`../src/lib/${name}.ts`, import.meta.url), 'utf8');
   const output = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
   const file = join(dir, `${name}${tag}.mjs`);
-  writeFileSync(file, output, 'utf8');
+  // Sibling src/lib imports resolve to the emitted sibling modules.
+  writeFileSync(file, output.replace(/from '(\.\/[\w-]+)'/g, "from '$1.mjs'"), 'utf8');
   return pathToFileURL(file).href;
 }
 
@@ -32,6 +33,7 @@ function memoryStorage(initial = {}) {
 
 const layout = await import(emit('sidebar-layout'));
 const keys = await import(emit('workspace-shortcuts'));
+emit('composer-drafts');
 const targets = await import(emit('composer-targets'));
 
 // Each load gets a fresh module instance: the store reads storage at import time.

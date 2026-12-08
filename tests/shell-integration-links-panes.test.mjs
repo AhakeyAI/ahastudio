@@ -642,7 +642,8 @@ test('StageWindowStore splitPane inherits live OSC 7 CWD and closePane closes on
     .replace("import { toast } from './toast';", 'const toast = { error() {} };')
     .replace("import { browserStore } from './browser-store';", 'const browserStore = { setVisible: async () => {} };')
     .replace("'./terminal-session-store'", JSON.stringify(storeUrl))
-    .replace("'./terminal-pane-tree'", JSON.stringify(paneTreeUrl));
+    .replace("'./terminal-pane-tree'", JSON.stringify(paneTreeUrl))
+    .replace("'./stage-preview'", JSON.stringify(`data:text/javascript;base64,${Buffer.from(ts.transpileModule(await readFile(join(rootDir, 'src/lib/stage-preview.ts'), 'utf8'), { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } }).outputText).toString('base64')}`));
   const stageUrl = `data:text/javascript;base64,${Buffer.from(
     ts.transpileModule(stageSource, {
       compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
