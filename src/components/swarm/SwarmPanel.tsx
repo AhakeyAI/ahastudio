@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
-import { Clock, Layers, Network } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
+import { Check, ChevronDown, Layers, Network } from 'lucide-react';
 import { swarmClient } from '../../lib/swarm-client';
 import { teamMembers } from '../../lib/swarm-view-model';
 import { workstreamClient } from '../../lib/workstream-client';
@@ -25,6 +25,15 @@ import { SwarmGraph } from './SwarmGraph';
 import type { GitViewTarget } from '../workstream/WorkstreamWorktreeLinks';
 import { SwarmMembers } from './SwarmMembers';
 import { SwarmOverview } from './SwarmOverview';
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from '../ui';
 import './swarm-panel.css';
 
 export type SwarmPanelTab = 'overview' | 'board' | 'members' | 'docs' | 'graph';
@@ -59,6 +68,97 @@ export function pickSwarm(swarms: readonly SwarmSummaryView[], opts: { requested
     if (local) return local;
   }
   return swarms[0] ?? null;
+}
+
+interface SubbarTab<T extends string> {
+  id: T;
+  label: string;
+  count?: number;
+  warn?: boolean;
+}
+
+/**
+ * The panel's only header row under the right panel's 36px tab bar: the sub-views on the left, a
+ * compact status / Swarm switcher on the right. The Workstream's name already shows in the left
+ * sidebar, so its title and goal live in the status pill's tooltip instead of a full-width heading.
+ */
+function PanelSubbar<T extends string>({ tabs, active, onSelect, label, children }: {
+  tabs: ReadonlyArray<SubbarTab<T>>;
+  active: T;
+  onSelect: (id: T) => void;
+  label: string;
+  children?: ReactNode;
+}) {
+  return (
+    <div className="swarm-subbar">
+      <nav className="swarm-tabs" role="tablist" aria-label={label}>
+        {tabs.map((item) => (
+          <button
+            key={item.id}
+            type="button"
+            role="tab"
+            aria-selected={active === item.id}
+            className={active === item.id ? 'is-active' : ''}
+            onClick={() => onSelect(item.id)}
+          >
+            {item.label}
+            {/* Zero counts add noise without information; badges never truncate. */}
+            {item.count !== undefined && (item.count > 0 || item.warn) && (
+              <span className={`swarm-tab-count${item.warn ? ' is-warn' : ''}`}>{item.count > 99 ? '99+' : item.count}</span>
+            )}
+          </button>
+        ))}
+      </nav>
+      {children && <div className="swarm-subbar-side">{children}</div>}
+    </div>
+  );
+}
+
+/** Live / archived dot; the tooltip carries the title and goal that used to take a whole row. */
+function StatusPill({ live, label, title, detail }: { live: boolean; label: string; title: string; detail?: string }) {
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <span className={`swarm-live${live ? ' is-live' : ''}`} tabIndex={0} aria-label={`${title}：${label}`}>
+          <i /><span className="swarm-live-label">{label}</span>
+        </span>
+      </TooltipTrigger>
+      <TooltipContent side="bottom" className="swarm-status-tip">
+        <strong>{title}</strong>
+        {detail && <span>{detail}</span>}
+      </TooltipContent>
+    </Tooltip>
+  );
+}
+
+/** Compact Swarm switcher (replaces the native select); a single Swarm shows as a chip. */
+function SwarmSwitcher({ items, currentId, onChoose, label }: {
+  items: ReadonlyArray<{ id: string; title: string; hint?: string }>;
+  currentId: string | null;
+  onChoose: (id: string) => void;
+  label: string;
+}) {
+  const current = items.find((item) => item.id === currentId) ?? items[0];
+  if (!current) return null;
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <button type="button" className="swarm-switcher" aria-label={label} title={current.title}>
+          <Network size={12} aria-hidden />
+          <span className="swarm-switcher-label">{current.title}</span>
+          <ChevronDown size={11} aria-hidden />
+        </button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end" className="swarm-switcher-menu">
+        {items.map((item) => (
+          <DropdownMenuItem key={item.id} onSelect={() => onChoose(item.id)}>
+            <span className="swarm-switcher-check" aria-hidden>{item.id === current.id ? <Check size={13} /> : null}</span>
+            <span className="swarm-switcher-item">{item.title}{item.hint ? <small>{item.hint}</small> : null}</span>
+          </DropdownMenuItem>
+        ))}
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
 }
 
 export function SwarmPanel({
@@ -390,60 +490,35 @@ function WorkstreamFusedPanel({
 
   return (
     <div className="swarm-panel ws-fused-panel">
-      <header className="swarm-head">
-        <div className="swarm-head-title">
-          <h2 title={activeWorkstream.goal || activeWorkstream.title}>{activeWorkstream.title}</h2>
-          {nestedSwarms.length > 1 && (
-            <select
-              className="ws-nested-swarm-picker"
-              value={currentNestedSwarm?.id ?? ''}
-              aria-label="切换嵌套 Swarm"
-              onChange={(e) => setChosenSwarmId(e.target.value)}
-            >
-              {nestedSwarms.map((s) => (
-                <option key={s.id} value={s.id}>Swarm · {s.title}</option>
-              ))}
-            </select>
-          )}
-          {nestedSwarms.length === 1 && (
-            <span className="swarm-mode-chip" title={nestedSwarms[0]!.objective}>Swarm</span>
-          )}
-        </div>
-        <span className={`swarm-live${isLive ? ' is-live' : ''}`}>
-          <i />{activeWorkstream.status === 'archived' ? '已归档' : 'Live'}
-        </span>
-        {/* Reserved W4 Automations entry (D4: top-right button, disabled placeholder in W2b). */}
-        <button
-          type="button"
-          className="swarm-mini-btn ws-auto-btn"
-          disabled
-          title="自动化调度器将在 W4 上线"
-          aria-label="自动化（W4 上线）"
-        >
-          <Clock size={11} /> 自动化
-        </button>
-      </header>
-
-      <nav className="swarm-tabs ws-five-tabs" role="tablist" aria-label="工作流视图">
-        {tabs.map((item) => (
-          <button
-            key={item.id}
-            type="button"
-            role="tab"
-            aria-selected={tab === item.id}
-            className={tab === item.id ? 'is-active' : ''}
-            onClick={() => {
-              if (item.id !== 'docs') setRequestedDoc(null);
-              setTab(item.id);
-            }}
-          >
-            {item.label}
-            {item.count !== undefined && (
-              <span className={`swarm-tab-count${item.warn ? ' is-warn' : ''}`}>{item.count}</span>
-            )}
-          </button>
-        ))}
-      </nav>
+      <PanelSubbar
+        tabs={tabs}
+        active={tab}
+        label="工作流视图"
+        onSelect={(id) => {
+          if (id !== 'docs') setRequestedDoc(null);
+          setTab(id);
+        }}
+      >
+        {nestedSwarms.length > 1 && (
+          <SwarmSwitcher
+            items={nestedSwarms.map((sw) => ({ id: sw.id, title: sw.title, ...(sw.phase === 'completed' ? { hint: '已完成' } : {}) }))}
+            currentId={currentNestedSwarm?.id ?? null}
+            onChoose={setChosenSwarmId}
+            label="切换嵌套 Swarm"
+          />
+        )}
+        {nestedSwarms.length === 1 && (
+          <span className="swarm-mode-chip is-nested" title={`Swarm · ${nestedSwarms[0]!.title}`} aria-label={`嵌套 Swarm：${nestedSwarms[0]!.title}`}>
+            <Network size={11} aria-hidden /><span className="swarm-mode-label">Swarm</span>
+          </span>
+        )}
+        <StatusPill
+          live={isLive}
+          label={activeWorkstream.status === 'archived' ? '已归档' : 'Live'}
+          title={activeWorkstream.title}
+          {...(activeWorkstream.goal ? { detail: activeWorkstream.goal } : {})}
+        />
+      </PanelSubbar>
 
       {readOnly && (
         <div className="swarm-banner">Workstream 状态来自更新版本或损坏只读降级，当前只读，写操作已禁用。</div>
@@ -591,30 +666,18 @@ function S2SwarmPanel({
 
   return (
     <div className="swarm-panel">
-      <header className="swarm-head">
-        <div className="swarm-head-title">
-          {state.swarms.length > 1 ? (
-            <select
-              className="swarm-picker"
-              value={current.id}
-              aria-label="切换 Swarm"
-              onChange={(e) => setChosen(e.target.value)}
-              title={detail.session.objective}
-            >
-              {state.swarms.map((s) => <option key={s.id} value={s.id}>{s.title}{s.phase === 'completed' ? '（已完成）' : ''}</option>)}
-            </select>
-          ) : <h2 title={detail.session.objective}>{detail.session.title}</h2>}
-          <span className="swarm-mode-chip">{detail.session.mode === 'teamwork' ? '/teamwork' : '/swarm'}{detail.session.phase === 'scoping' ? ' · 蓝图阶段' : ''}</span>
-        </div>
-        <span className={`swarm-live${live ? ' is-live' : ''}`}><i />{live ? 'Live' : '已完成'}</span>
-      </header>
-      <nav className="swarm-tabs" role="tablist">
-        {tabs.map((item) => (
-          <button key={item.id} type="button" role="tab" aria-selected={tab === item.id} className={tab === item.id ? 'is-active' : ''} onClick={() => setTab(item.id)}>
-            {item.label}{item.count !== undefined && <span className="swarm-tab-count">{item.count}</span>}
-          </button>
-        ))}
-      </nav>
+      <PanelSubbar tabs={tabs} active={tab} onSelect={setTab} label="Swarm 视图">
+        {state.swarms.length > 1 && (
+          <SwarmSwitcher
+            items={state.swarms.map((sw) => ({ id: sw.id, title: sw.title, ...(sw.phase === 'completed' ? { hint: '已完成' } : {}) }))}
+            currentId={current.id}
+            onChoose={setChosen}
+            label="切换 Swarm"
+          />
+        )}
+        <span className="swarm-mode-chip">{detail.session.mode === 'teamwork' ? '/teamwork' : '/swarm'}{detail.session.phase === 'scoping' ? ' · 蓝图' : ''}</span>
+        <StatusPill live={live} label={live ? 'Live' : '已完成'} title={detail.session.title} detail={detail.session.objective} />
+      </PanelSubbar>
       {detail.readOnly && <div className="swarm-banner">Swarm 状态来自更新版本或无法读取，当前只读。</div>}
       <div className={`swarm-body is-${tab}`}>
         {tab === 'overview' && <SwarmOverview detail={detail} onOpenMember={openMember} />}

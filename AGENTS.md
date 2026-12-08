@@ -127,6 +127,12 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   - Tests: `tests/swarm-kernel.test.mjs`, `tests/swarm-s2-{wiring,chat}.test.mjs`,
     `tests/swarm-view-model.test.mjs`; real-CLI acceptance: `node scripts/swarm-acceptance.mjs`
     (uses CLI quota).
+- `src/components/diff/UnifiedDiffView.tsx` is the only diff renderer (right-panel `PanelPreview`,
+  conversation `DiffBlock`, member `WorktreeDiff`); its model is `src/lib/unified-diff-model.ts`. Code
+  review context goes to conversations / the Orchestrator / PTYs via `src/lib/agent-prompt-targets.ts`
+  and `composerTargets.deliver`; main-stage file / diff tabs encode their target in `filePath`
+  (`src/lib/stage-preview.ts`, no persisted-schema change). Tests: `tests/ui-phase4-right-panel-diff.test.mjs`.
+  Visual harness: `screenshot/phase4-preview.html` (mocked bridge) + `screenshot/make-shots.py`.
 - `src/components/AgentSessionView.tsx` + `src/components/agent-session/` — direct and sub-agent
   session UI (`ComposerPolicyPicker`, `SessionComposer`, etc.); pure logic lives in
   `src/lib/worker-timeline-model.ts`, `src/lib/session-capabilities.ts`,

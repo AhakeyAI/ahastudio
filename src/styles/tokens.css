@@ -151,6 +151,17 @@
   --status-danger-ink: color-mix(in srgb, var(--status-danger) 86%, var(--ink-strong));
   --status-info-ink: color-mix(in srgb, var(--status-info) 86%, var(--ink-strong));
 
+  /* ---- Unified diff (UnifiedDiffView): derived, so both themes and seed presets stay legible ---- */
+  --diff-add-sign: var(--status-success-ink);
+  --diff-del-sign: var(--status-danger-ink);
+  --diff-hunk-bg: color-mix(in srgb, var(--status-info) 9%, var(--bg-canvas));
+  --diff-hunk-ink: var(--ink-muted);
+  --diff-file-bg: var(--bg-sidebar);
+  --diff-gutter-bg: color-mix(in srgb, var(--seed-fg) 3%, var(--bg-canvas));
+  --diff-gutter-ink: var(--ink-faint);
+  --diff-pick-bg: color-mix(in srgb, var(--accent) 16%, transparent);
+  --diff-pick-edge: var(--accent);
+
   /* ---- Window chrome ---- */
   --titlebar-height: 36px;
   /* macOS traffic lights sit inside the titlebar; this keeps controls clear of them. */

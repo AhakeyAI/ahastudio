@@ -100,12 +100,14 @@ const storeUrl = moduleUrl(storeSource.replace("'./terminal-session'", JSON.stri
   .replace("'./visual-style'", JSON.stringify(visualStyleUrl)));
 const { terminalSessionStore } = await import(storeUrl);
 globalThis.__browserTest = { setVisible: async () => {} };
+const stagePreviewUrl = moduleUrl(await readFile(new URL('../src/lib/stage-preview.ts', import.meta.url), 'utf8'));
 const stageSource = (await readFile(new URL('../src/lib/stage-window-store.ts', import.meta.url), 'utf8'))
   .replace("import { toast } from './toast';", 'const toast = { error() {} };');
 const { stageWindowStore } = await import(moduleUrl(stageSource
   .replace("import { browserStore } from './browser-store';", 'const browserStore = globalThis.__browserTest;')
   .replace("'./terminal-session-store'", JSON.stringify(storeUrl))
-  .replace("'./terminal-pane-tree'", JSON.stringify(paneTreeUrl))));
+  .replace("'./terminal-pane-tree'", JSON.stringify(paneTreeUrl))
+  .replace("'./stage-preview'", JSON.stringify(stagePreviewUrl))));
 
 const deferred = () => { let resolve; const promise = new Promise((r) => { resolve = r; }); return { resolve, promise }; };
 const encoded = (value) => Buffer.from(value).toString('base64');
@@ -296,7 +298,7 @@ test('an empty screen snapshot falls back to the raw replay', async () => {
 const loadFreshStageStore = async (tag) => (await import(moduleUrl(stageSource
   .replace("import { browserStore } from './browser-store';", 'const browserStore = globalThis.__browserTest;')
   .replace("'./terminal-session-store'", JSON.stringify(storeUrl))
-  .replace("'./terminal-pane-tree'", JSON.stringify(paneTreeUrl)) + `\n// ${tag}`))).stageWindowStore;
+  .replace("'./terminal-pane-tree'", JSON.stringify(paneTreeUrl)).replace("'./stage-preview'", JSON.stringify(stagePreviewUrl)) + `\n// ${tag}`))).stageWindowStore;
 const savedWorkspace = {
   version: 1,
   windows: [

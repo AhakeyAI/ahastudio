@@ -2,6 +2,7 @@ import { memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, use
 import {
   ArrowUp, FileText, GitBranch, Globe, Lock, MessageCircleQuestion, ShieldAlert, Square, X } from 'lucide-react';
 import { composerDrafts, type ComposerDraftAttachment } from '../../lib/composer-drafts';
+import { appendDraftBlock } from '../../lib/composer-targets';
 import { prepareImageForAttachment } from '../../lib/image-compression';
 import { formatTokenCount } from '../../lib/worker-timeline-model';
 import type { UsageSummary } from '../../lib/usage-limits';
@@ -50,6 +51,7 @@ import { LoadingSpinner } from '../ui';
 type ApprovalItem = Extract<WorkerTimelineItem, { kind: 'approval' }>;
 
 const COMPOSER_MAX_HEIGHT = 200;
+const COMPOSER_PULSE_MS = 1400;
 
 function ApprovalBanner({ item }: { item: ApprovalItem }) {
   const { onNotify, resolveApproval } = useAgentSession();
@@ -278,6 +280,10 @@ export interface ComposerHandle {
   append: (text: string) => void;
   /** Focuses the input with the caret at the end of the current draft. */
   focus: () => void;
+  /** Appends a context block on its own paragraph and focuses the input; nothing is sent. */
+  appendBlock: (text: string) => void;
+  /** Briefly rings the composer with a soft accent glow (static highlight under reduced motion). */
+  pulse: () => void;
 }
 
 export interface ComposerQueue {
@@ -396,6 +402,7 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
   const [highlight, setHighlight] = useState<{ itemId: string | null; searchKey: string | null }>({ itemId: null, searchKey: null });
   const [modelPickerOpen, setModelPickerOpen] = useState(false);
   const [dragging, setDragging] = useState(false);
+  const [pulsing, setPulsing] = useState(0);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -453,7 +460,31 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
         el.setSelectionRange(el.value.length, el.value.length);
       });
     },
+    appendBlock: (text: string) => {
+      let nextLength = text.length;
+      setDraft((prev) => {
+        const next = appendDraftBlock(prev, text);
+        nextLength = next.length;
+        return next;
+      });
+      resetTrigger(null);
+      requestAnimationFrame(() => {
+        const el = inputRef.current;
+        if (!el) return;
+        el.focus();
+        el.setSelectionRange(nextLength, nextLength);
+        el.scrollTop = el.scrollHeight;
+      });
+    },
+    pulse: () => setPulsing((value) => value + 1),
   }), [resetTrigger]);
+
+  // Each pulse restarts the glow; it clears itself so a later pulse animates again.
+  useEffect(() => {
+    if (!pulsing) return;
+    const timer = setTimeout(() => setPulsing(0), COMPOSER_PULSE_MS);
+    return () => clearTimeout(timer);
+  }, [pulsing]);
 
   useLayoutEffect(() => {
     const el = inputRef.current;
@@ -1003,7 +1034,7 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
       )}
       {props.alive ? (
         <div
-          className={`asv-composer${dragging ? ' is-dragging' : ''}`}
+          className={`asv-composer${dragging ? ' is-dragging' : ''}${pulsing ? ' is-pulsing' : ''}`}
           onDragOver={(event) => {
             if (!toolbar || !event.dataTransfer.types.includes('Files')) return;
             event.preventDefault();

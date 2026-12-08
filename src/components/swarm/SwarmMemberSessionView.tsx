@@ -28,7 +28,10 @@ import {
 import { TerminalProfileIcon } from '../TerminalProfileIcon';
 import { SwarmAvatar } from './SwarmAvatar';
 import '../agent-session-view.css';
-import { SpinnerFrame } from '../ui';
+import { LoadingSpinner, SpinnerFrame } from '../ui';
+import { UnifiedDiffView } from '../diff/UnifiedDiffView';
+import { countDiffStats } from '../../lib/git-panel-model';
+import { diffDisplayRows } from '../../lib/unified-diff-model';
 
 /** A member's live timeline straight from `electron/swarm/`, kept current by `swarm:member-timeline-patch`. */
 function useSwarmMemberTimeline(swarmId: string | null, member: SwarmMemberView | null, reloadKey: number) {
@@ -113,9 +116,12 @@ function useWorkstreamAgentTimeline(workstreamId: string | null, agentId: string
   return state;
 }
 
-function WorktreeDiff({ cwd, branch, readOnly, updatedAt }: { cwd: string; branch: string | null; readOnly: boolean; updatedAt: string }) {
+/** Inline worktree diffs keep at most this many rows; the full review lives in Changes. */
+const MAX_WORKTREE_DIFF_ROWS = 8000;
+
+export function WorktreeDiff({ cwd, branch, readOnly, updatedAt }: { cwd: string; branch: string | null; readOnly: boolean; updatedAt: string }) {
   const [status, setStatus] = useState<GitStatusResult | null>(null);
-  const [diff, setDiff] = useState<string>('');
+  const [diff, setDiff] = useState<{ text: string; error: string | null }>({ text: '', error: null });
   const [loading, setLoading] = useState(false);
   const load = useCallback(async () => {
     const git = window.vibeMeet?.git;
@@ -124,7 +130,9 @@ function WorktreeDiff({ cwd, branch, readOnly, updatedAt }: { cwd: string; branc
     try {
       const [s, d] = await Promise.all([git.status({ cwd }), git.diff({ cwd, contextLines: 3 })]);
       setStatus(s);
-      setDiff(d.ok ? d.diff : d.error);
+      setDiff(d.ok ? { text: d.diff, error: null } : { text: '', error: d.error });
+    } catch (error) {
+      setDiff({ text: '', error: error instanceof Error ? error.message : String(error) });
     } finally {
       setLoading(false);
     }
@@ -133,28 +141,44 @@ function WorktreeDiff({ cwd, branch, readOnly, updatedAt }: { cwd: string; branc
     void load();
   }, [load, updatedAt]);
   const entries = status?.ok ? status.entries : [];
+  const { rows, total } = useMemo(
+    () => diffDisplayRows(diff.text, { headers: 'compact', maxRows: MAX_WORKTREE_DIFF_ROWS }),
+    [diff.text],
+  );
+  const stats = useMemo(() => countDiffStats(rows), [rows]);
+  const appearance = useSyncExternalStore(terminalSessionStore.subscribe, terminalSessionStore.getAppearance);
   return (
     <div className="swarm-diff">
       <div className="swarm-diff-head">
         <GitBranch size={12} />
-        <span>{branch ?? (readOnly ? '只读工作区' : 'worktree')}</span>
+        <span className="swarm-diff-branch" title={branch ?? undefined}>{branch ?? (readOnly ? '只读工作区' : 'worktree')}</span>
         <span className="swarm-muted">{entries.length} 个文件有改动</span>
         <span className="swarm-spacer" />
         <button type="button" className="swarm-mini-btn" onClick={() => void load()} disabled={loading}><SpinnerFrame spinning={loading}><RefreshCw size={11} /></SpinnerFrame> 刷新</button>
       </div>
       {entries.length > 0 && (
-        <ul className="swarm-diff-files">
+        <ul className="swarm-diff-files scrollbar-sidebar">
           {entries.map((e) => (
             <li key={e.path}><code className={`is-${(e.worktreeStatus + e.indexStatus).trim()[0] ?? 'M'}`}>{(e.indexStatus + e.worktreeStatus).trim() || 'M'}</code>{e.path}</li>
           ))}
         </ul>
       )}
-      {diff.trim() ? (
-        <pre className="swarm-diff-body">
-          {diff.split('\n').map((line, i) => (
-            <span key={i} className={line.startsWith('+') && !line.startsWith('+++') ? 'is-add' : line.startsWith('-') && !line.startsWith('---') ? 'is-del' : line.startsWith('@@') ? 'is-hunk' : line.startsWith('diff ') ? 'is-file' : ''}>{line}{'\n'}</span>
-          ))}
-        </pre>
+      {diff.error ? <div className="swarm-empty is-error">{diff.error}</div> : rows.length > 0 ? (
+        <UnifiedDiffView
+          rows={rows}
+          layout="fill"
+          appearance={appearance}
+          className="swarm-diff-body"
+          ariaLabel="工作区差异"
+          header={(
+            <div className="udiff-stats">
+              <span className="is-add">+{stats.added}</span>
+              <span className="is-del">−{stats.removed}</span>
+              {loading && <LoadingSpinner size={12} />}
+            </div>
+          )}
+          footer={total > rows.length ? <p className="udiff-note">仅显示前 {rows.length} 行差异，共 {total} 行；完整内容请在「变更」中查看。</p> : null}
+        />
       ) : <div className="swarm-empty">{entries.length > 0 ? '只有新文件，尚无已跟踪文件的差异。' : '工作区没有改动。'}</div>}
     </div>
   );

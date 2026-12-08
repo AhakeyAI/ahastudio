@@ -4,12 +4,13 @@
 // (MIT, Copyright (c) 2026 Lovecast Inc.; see THIRD_PARTY_NOTICES.md).
 
 import { Command } from 'cmdk';
-import { Activity, FileText, FolderOpen, FolderPlus, Globe, Layers, MessageSquarePlus, PanelRight, Search } from 'lucide-react';
+import { Activity, FolderOpen, FolderPlus, Globe, Layers, MessageSquarePlus, PanelRight, Search } from 'lucide-react';
 import { quickJumpWorkstreams } from '../../lib/new-conversation-model';
 import { folderName } from '../../lib/session-title';
 import type { StageWindow } from '../../lib/stage-window-store';
 import type { Workstream } from '../../types';
 import { TerminalProfileIcon } from '../TerminalProfileIcon';
+import { StageFileIcon } from '../workspace/StageFileIcon';
 import { Badge, Dialog, DialogContent, DialogTitle, ShortcutChip } from '../ui';
 import './launcher.css';
 
@@ -34,7 +35,7 @@ export interface QuickJumpPaletteProps {
 function TabIcon({ win }: { win: StageWindow }) {
   if (win.type === 'activity') return <Activity size={14} aria-hidden="true" />;
   if (win.type === 'browser') return <Globe size={14} aria-hidden="true" />;
-  if (win.type === 'file') return <FileText size={14} aria-hidden="true" />;
+  if (win.type === 'file') return <StageFileIcon win={win} />;
   return <TerminalProfileIcon id={win.localCliId === 'shell' ? win.shellId : win.localCliId} size={14} />;
 }
 

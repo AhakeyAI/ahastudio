@@ -1,64 +1,51 @@
-import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react';
-import { useVirtualizer } from '@tanstack/react-virtual';
-import { Bot, ClipboardPaste, FileDiff, FileText, RefreshCw, Send, X } from 'lucide-react';
+import { Fragment, useEffect, useMemo, useState, useSyncExternalStore, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react';
+import { ArrowUpRight, Bot, Check, ChevronDown, ClipboardPaste, FileDiff, FileText, RefreshCw, Send, X } from 'lucide-react';
 import type { BundledLanguage } from 'shiki/langs';
+import { agentStatusLabel, buildDiffSnippet, isAgentStatusVisible } from '../lib/agent-status-view';
 import {
-  agentStatusLabel,
-  buildDiffSnippet,
-  fitPromptParts,
-  isAgentStatusVisible,
-  relativeFromDir,
-} from '../lib/agent-status-view';
+  pickDefaultTarget,
+  preparePrompt,
+  sortPromptTargets,
+  targetKindLabel,
+  type AgentPromptTarget,
+  type PromptContextParts,
+} from '../lib/agent-prompt-targets';
 import { useCodeHighlight } from '../hooks/useCodeHighlight';
 import { detectCodeLanguage } from '../lib/code-language';
+import { composerTargets } from '../lib/composer-targets';
 import { terminalSessionStore } from '../lib/terminal-session-store';
 import { renderLineTokens } from './SyntaxTokens';
+import { countDiffStats, formatFileSize, parseUnifiedDiff, splitRepoPath } from '../lib/git-panel-model';
+import type { PanelPreviewTarget } from '../lib/stage-preview';
+import { DIFF_LINE_HEIGHT, nextLineSelection, type DiffLineSelection } from '../lib/unified-diff-model';
+import type { GitDiffResult, WorkspaceFsReadFileResult } from '../types';
+import { UnifiedDiffView } from './diff/UnifiedDiffView';
+import { useFixedLineWindow } from './diff/useFixedLineWindow';
 import {
-  countDiffStats,
-  formatFileSize,
-  joinHostPath,
-  parseUnifiedDiff,
-  splitRepoPath,
-  type GitChangeGroupId,
-} from '../lib/git-panel-model';
-import type { AgentPaneStatus, GitDiffResult, WorkspaceFsReadFileResult } from '../types';
-import { LoadingSpinner } from './ui';
-import { useRetainedVirtualItems } from './ui/virtual-measure';
-import { lineIndexAt, selectionBounds, spacerPadding, widestLine, windowedIndexes } from '../lib/virtual-list';
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+  LoadingSpinner,
+} from './ui';
+import { lineIndexAt, selectionBounds, widestLine } from '../lib/virtual-list';
+import { TipButton } from './workspace/TipButton';
 
-export type PanelPreviewTarget =
-  | { kind: 'diff'; cwd: string; path: string; staged: boolean; group: GitChangeGroupId }
-  | { kind: 'file'; rootPath: string; relativePath: string };
+export type { PanelPreviewTarget } from '../lib/stage-preview';
+export type { AgentPromptTarget } from '../lib/agent-prompt-targets';
 
-export interface AgentPromptTarget {
-  ptyId: string;
-  windowId: string;
-  leafId: string;
-  label: string;
-  cwd?: string;
-  cliId?: string;
-  /** Launched as an agent CLI rather than a plain shell. */
-  isAgent: boolean;
-  isActive: boolean;
-  status: AgentPaneStatus | null;
-}
+type LineSelection = DiffLineSelection;
 
-interface LineSelection {
-  anchor: number;
-  focus: number;
-}
-
-interface PromptContext {
-  relativePath: string;
-  startLine?: number;
-  endLine?: number;
-  diffSnippet?: string;
+interface PromptContext extends PromptContextParts {
   summary: string;
 }
 
+export type AgentPromptDelivery = 'paste' | 'send';
+
 const MAX_DIFF_ROWS = 4000;
 const MAX_FILE_LINES = 6000;
-const CODE_LINE_HEIGHT = 18;
 
 function useCodeLanguage(filePath: string): BundledLanguage | null {
   return useMemo(() => detectCodeLanguage(filePath), [filePath]);
@@ -74,12 +61,6 @@ export function previewKey(target: PanelPreviewTarget | null): string {
 const lineRangeText = (start?: number, end?: number) =>
   start === undefined ? '' : end !== undefined && end !== start ? `第 ${start}–${end} 行` : `第 ${start} 行`;
 
-function nextSelection(prev: LineSelection | null, index: number, extend: boolean): LineSelection | null {
-  if (extend && prev) return { anchor: prev.anchor, focus: index };
-  if (prev && prev.anchor === index && prev.focus === index) return null;
-  return { anchor: index, focus: index };
-}
-
 export function PanelPreview({
   target,
   rootPath,
@@ -87,7 +68,9 @@ export function PanelPreview({
   headerExtra,
   agentTargets,
   onAgentPromptSent,
+  onOpenInStage,
   onClose,
+  variant = 'panel',
 }: {
   target: PanelPreviewTarget;
   /** Absolute root the target's relative path is resolved against. */
@@ -95,9 +78,13 @@ export function PanelPreview({
   /** Changes whenever the surrounding status refreshes, so content is refetched. */
   refreshToken: number;
   headerExtra?: ReactNode;
-  agentTargets: AgentPromptTarget[];
-  onAgentPromptSent: (target: AgentPromptTarget) => void;
+  agentTargets: readonly AgentPromptTarget[];
+  onAgentPromptSent: (target: AgentPromptTarget, delivery: AgentPromptDelivery) => void;
+  /** Opens this preview as a main-stage tab (omitted when already on the stage). */
+  onOpenInStage?: () => void;
   onClose: () => void;
+  /** `stage` fills a main-stage tab; `panel` sits under the right panel's list. */
+  variant?: 'panel' | 'stage';
 }) {
   const [manualToken, setManualToken] = useState(0);
   const [selection, setSelection] = useState<LineSelection | null>(null);
@@ -107,11 +94,11 @@ export function PanelPreview({
   const { name, dir } = splitRepoPath(title);
   const token = `${refreshToken}:${manualToken}`;
   const selectLine = (index: number, extend: boolean) => {
-    setSelection((prev) => nextSelection(prev, index, extend));
+    setSelection((prev) => nextLineSelection(prev, index, extend));
     setComposerOpen(true);
   };
   return (
-    <section className="wrp-preview" aria-label={`预览 ${title}`}>
+    <section className={`wrp-preview is-${variant}`} aria-label={`预览 ${title}`}>
       <header className="wrp-preview-header">
         {target.kind === 'diff' ? <FileDiff size={14} /> : <FileText size={14} />}
         <span className="wrp-preview-title" title={title}>
@@ -121,23 +108,26 @@ export function PanelPreview({
         {target.kind === 'diff' && (
           <span className="wrp-chip">{target.staged ? '已暂存' : target.group === 'untracked' ? '新文件' : '工作区'}</span>
         )}
-        <button
-          type="button"
+        <TipButton
           className={composerOpen ? 'is-active' : ''}
-          title="发送到 Agent（点击行号选择行，Shift+点击扩展选择）"
-          aria-label="发送到 Agent"
+          label="发送到 Agent / 桌面会话（点击行号选择行，Shift+点击扩展）"
           aria-expanded={composerOpen}
           onClick={() => setComposerOpen((v) => !v)}
         >
           <Bot size={13} />
-        </button>
+        </TipButton>
+        {onOpenInStage && (
+          <TipButton label="在主舞台标签页中打开" onClick={onOpenInStage}>
+            <ArrowUpRight size={13} />
+          </TipButton>
+        )}
         {headerExtra}
-        <button type="button" title="刷新预览" aria-label="刷新预览" onClick={() => setManualToken((v) => v + 1)}>
+        <TipButton label="刷新预览" onClick={() => setManualToken((v) => v + 1)}>
           <RefreshCw size={13} />
-        </button>
-        <button type="button" title="关闭预览" aria-label="关闭预览" onClick={onClose}>
+        </TipButton>
+        <TipButton label={variant === 'stage' ? '关闭标签页' : '关闭预览'} onClick={onClose}>
           <X size={14} />
-        </button>
+        </TipButton>
       </header>
       {target.kind === 'diff' ? (
         <DiffBody target={target} token={token} selection={selection} onSelectLine={selectLine} onContext={setContext} />
@@ -151,9 +141,9 @@ export function PanelPreview({
           hasSelection={Boolean(selection)}
           onClearSelection={() => setSelection(null)}
           targets={agentTargets}
-          onSent={(sentTo) => {
+          onSent={(sentTo, delivery) => {
             setSelection(null);
-            onAgentPromptSent(sentTo);
+            onAgentPromptSent(sentTo, delivery);
           }}
           onClose={() => setComposerOpen(false)}
         />
@@ -211,21 +201,7 @@ function DiffBody({
   const shown = useMemo(() => rows.slice(0, MAX_DIFF_ROWS), [rows]);
   const stats = useMemo(() => countDiffStats(rows), [rows]);
   const appearance = useSyncExternalStore(terminalSessionStore.subscribe, terminalSessionStore.getAppearance);
-  const codeLang = useCodeLanguage(path);
-  const tokenRows = useCodeHighlight('diff', shown, codeLang, appearance);
-  // Hidden sizer row: the widest text and line numbers keep table columns stable while windowing.
-  const sizer = useMemo(() => {
-    const widest = widestLine(shown.map((row) => row.text));
-    let oldLine = 0;
-    let newLine = 0;
-    for (const row of shown) {
-      if (row.oldLine && row.oldLine > oldLine) oldLine = row.oldLine;
-      if (row.newLine && row.newLine > newLine) newLine = row.newLine;
-    }
-    return { text: widest.index >= 0 ? shown[widest.index]!.text : '', oldLine, newLine };
-  }, [shown]);
-  const { lo, hi } = selectionBounds(selection, rows.length);
-  const { scrollRef, contentRef, items, pad } = useFixedLineWindow(shown.length);
+  const { lo, hi } = selectionBounds(selection, shown.length);
 
   useEffect(() => {
     if (!rows.length) {
@@ -248,59 +224,28 @@ function DiffBody({
   if (!result.diff.trim()) {
     return <p className="wrp-preview-empty">{loading ? '加载中…' : '没有可显示的差异（可能仅为模式变更或已被还原）'}</p>;
   }
-  const pick = (index: number) => (event: MouseEvent) => {
-    event.preventDefault();
-    onSelectLine(index, event.shiftKey);
-  };
-  const renderRow = (index: number) => {
-    const row = shown[index]!;
-    const rowTokens = tokenRows?.[index];
-    return (
-      <div
-        key={index}
-        className={`wrp-diff-row is-${row.kind} ${index >= lo && index <= hi ? 'is-picked' : ''}`}
-        role="row"
-      >
-        <span className="wrp-diff-ln is-pickable" aria-hidden onMouseDown={pick(index)} title="点击选择行，Shift+点击扩展">
-          {row.oldLine ?? ''}
-        </span>
-        <span className="wrp-diff-ln is-pickable" aria-hidden onMouseDown={pick(index)} title="点击选择行，Shift+点击扩展">
-          {row.newLine ?? ''}
-        </span>
-        <span className="wrp-diff-sign" aria-hidden>
-          {row.kind === 'add' ? '+' : row.kind === 'del' ? '-' : ''}
-        </span>
-        <span className="wrp-diff-text">
-          {rowTokens?.length && row.text ? renderLineTokens(rowTokens) : row.text || ' '}
-        </span>
-      </div>
-    );
-  };
   return (
-    <div className="wrp-preview-scroll" ref={scrollRef}>
-      <div className="wrp-diff-stats">
-        <span className="is-add">+{stats.added}</span>
-        <span className="is-del">−{stats.removed}</span>
-        {loading && <LoadingSpinner size={12} />}
-        {result.truncated && <span className="wrp-warn">差异过大，已截断</span>}
-      </div>
-      <div className="wrp-diff" role="table" aria-label="文件差异" ref={contentRef} data-virtual-count={shown.length}>
-        <div className="wrp-diff-row wrp-diff-sizer" aria-hidden>
-          <span className="wrp-diff-ln">{sizer.oldLine || ''}</span>
-          <span className="wrp-diff-ln">{sizer.newLine || ''}</span>
-          <span className="wrp-diff-sign">+</span>
-          <span className="wrp-diff-text">{sizer.text}</span>
+    <UnifiedDiffView
+      rows={shown}
+      path={path}
+      layout="fill"
+      appearance={appearance}
+      selection={selection}
+      onPickLine={onSelectLine}
+      ariaLabel="文件差异"
+      header={(
+        <div className="udiff-stats">
+          <span className="is-add">+{stats.added}</span>
+          <span className="is-del">−{stats.removed}</span>
+          {loading && <LoadingSpinner size={12} />}
+          {result.truncated && <span className="is-warn">差异过大，已截断</span>}
         </div>
-        {pad.top > 0 && <div className="wrp-diff-spacer" style={{ height: pad.top }} aria-hidden><span /></div>}
-        {items.map(renderRow)}
-        {pad.bottom > 0 && <div className="wrp-diff-spacer" style={{ height: pad.bottom }} aria-hidden><span /></div>}
-      </div>
-      {rows.length > MAX_DIFF_ROWS && (
-        <p className="wrp-preview-empty">仅显示前 {MAX_DIFF_ROWS} 行差异，共 {rows.length} 行。</p>
       )}
-    </div>
+      footer={rows.length > MAX_DIFF_ROWS ? <p className="udiff-note">仅显示前 {MAX_DIFF_ROWS} 行差异，共 {rows.length} 行。</p> : null}
+    />
   );
 }
+
 function FileBody({
   target,
   token,
@@ -385,23 +330,23 @@ function FileBody({
     event.preventDefault();
     // The gutter spans every line (window padding included), so its top is line 0.
     const rect = event.currentTarget.getBoundingClientRect();
-    const index = lineIndexAt(event.clientY - rect.top, CODE_LINE_HEIGHT, shown.length);
+    const index = lineIndexAt(event.clientY - rect.top, DIFF_LINE_HEIGHT, shown.length);
     if (index >= 0) onSelectLine(index, event.shiftKey);
   };
   const windowStyle = { paddingTop: pad.top, paddingBottom: pad.bottom };
   const lastShown = items[items.length - 1];
   return (
-    <div className="wrp-preview-scroll" ref={scrollRef}>
-      <div className="wrp-diff-stats">
+    <div className="wrp-preview-scroll scrollbar-editor" ref={scrollRef}>
+      <div className="udiff-stats">
         <span>{formatFileSize(result.size)}</span>
         <span>{lines.length} 行</span>
-        {result.truncated && <span className="wrp-warn">文件过大，仅显示开头部分</span>}
+        {result.truncated && <span className="is-warn">文件过大，仅显示开头部分</span>}
       </div>
       <div className="wrp-code" ref={contentRef} data-virtual-count={shown.length}>
         {lo >= 0 && (
           <div
             className="wrp-code-pick"
-            style={{ top: lo * CODE_LINE_HEIGHT, height: (hi - lo + 1) * CODE_LINE_HEIGHT }}
+            style={{ top: lo * DIFF_LINE_HEIGHT, height: (hi - lo + 1) * DIFF_LINE_HEIGHT }}
             aria-hidden
           />
         )}
@@ -423,60 +368,105 @@ function FileBody({
         </pre>
       </div>
       {lines.length > MAX_FILE_LINES && (
-        <p className="wrp-preview-empty">仅显示前 {MAX_FILE_LINES} 行。</p>
+        <p className="udiff-note">仅显示前 {MAX_FILE_LINES} 行。</p>
       )}
     </div>
   );
 }
 
-/** Below this many lines every line stays mounted. */
-const VIRTUALIZE_LINES_MIN = 400;
 
-/**
- * Windows a fixed-line-height block inside the preview scroller. Rows are never measured: every
- * diff row and code line is exactly CODE_LINE_HEIGHT tall (`white-space: pre`, no wrapping).
- */
-function useFixedLineWindow(count: number) {
-  const scrollRef = useRef<HTMLDivElement>(null);
-  const contentRef = useRef<HTMLDivElement>(null);
-  const [scrollMargin, setScrollMargin] = useState(0);
-  useLayoutEffect(() => {
-    const scroller = scrollRef.current;
-    const content = contentRef.current;
-    if (!scroller || !content) return;
-    // Content above the lines (diff stats, banners) only moves when the document changes or that
-    // header resizes, so measure then instead of on every scroll-driven render.
-    const measure = () => {
-      if (scroller.clientHeight === 0) return; // hidden retained stage
-      const next = Math.round(content.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop);
-      if (next >= 0) setScrollMargin((prev) => (prev === next ? prev : next));
-    };
-    measure();
-    if (typeof ResizeObserver === 'undefined') return;
-    const observer = new ResizeObserver(measure);
-    for (let el = content.previousElementSibling; el; el = el.previousElementSibling) observer.observe(el);
-    return () => observer.disconnect();
-  }, [count]);
-  const virtualizer = useVirtualizer({
-    count,
-    getScrollElement: () => scrollRef.current,
-    estimateSize: () => CODE_LINE_HEIGHT,
-    overscan: 40,
-    scrollMargin,
-    rangeExtractor: (range) => windowedIndexes(range, VIRTUALIZE_LINES_MIN),
-  });
-  const virtualItems = useRetainedVirtualItems(virtualizer.getVirtualItems(), count);
-  const pad = spacerPadding(virtualItems, virtualizer.getTotalSize(), scrollMargin);
-  const items = virtualItems.map((item) => item.index);
-  return { scrollRef, contentRef, items, pad };
+type Feedback = { kind: 'ok' | 'error'; text: string };
+
+async function deliverPrompt(
+  target: AgentPromptTarget,
+  rootPath: string,
+  context: PromptContext,
+  prompt: string,
+  submit: boolean,
+): Promise<{ ok: true; note: string } | { ok: false; error: string }> {
+  const prepared = preparePrompt({ target, rootPath, context, prompt });
+  if (!prepared.ok) return prepared;
+  const truncated = prepared.truncated ? '（差异过长，已截断）' : '';
+  if (target.kind === 'pty') {
+    const api = window.vibeMeet.agent;
+    if (!api) return { ok: false, error: 'Agent 终端接口不可用' };
+    const res = await api.sendPrompt({
+      ptyId: target.ptyId,
+      prompt,
+      filePath: prepared.filePath,
+      ...(context.startLine !== undefined ? { startLine: context.startLine } : {}),
+      ...(context.endLine !== undefined ? { endLine: context.endLine } : {}),
+      ...(prepared.diffSnippet ? { diffSnippet: prepared.diffSnippet } : {}),
+      submit,
+    });
+    return res.ok ? { ok: true, note: truncated } : { ok: false, error: res.error };
+  }
+  if (!submit) {
+    composerTargets.deliver(target.sessionId, prepared.text);
+    return { ok: true, note: truncated };
+  }
+  // The person pressed 发送 here, so this is their own message, exactly as if typed in the composer.
+  const sessions = window.vibeMeet.agentSessions;
+  if (sessions?.enqueue) {
+    const res = await sessions.enqueue({ id: target.sessionId, text: prepared.text });
+    if (!res.ok) return { ok: false, error: res.error };
+    composerTargets.pulse(target.sessionId);
+    return { ok: true, note: `${res.queued ? '（当前回合结束后发出）' : ''}${truncated}` };
+  }
+  if (!sessions?.send) return { ok: false, error: '桌面会话接口不可用' };
+  const res = await sessions.send({ id: target.sessionId, text: prepared.text });
+  if (!res.ok) return { ok: false, error: res.error };
+  composerTargets.pulse(target.sessionId);
+  return { ok: true, note: truncated };
 }
-function defaultTarget(targets: AgentPromptTarget[]): AgentPromptTarget | undefined {
+
+type TargetGroup = 'orchestrator' | 'session' | 'agent' | 'shell';
+const GROUP_LABEL: Record<TargetGroup, string> = { orchestrator: '编排对话', session: '桌面会话', agent: '终端 Agent', shell: 'Shell' };
+const groupOf = (t: AgentPromptTarget): TargetGroup => (t.kind === 'session' ? t.role : t.isAgent ? 'agent' : 'shell');
+
+function targetMeta(t: AgentPromptTarget): string {
+  const parts = [t.label];
+  if (t.kind === 'session' && t.running) parts.push('运行中');
+  if (t.kind === 'pty' && isAgentStatusVisible(t.status)) parts.push(agentStatusLabel(t.status));
+  if (t.isActive) parts.push('当前');
+  return parts.join(' · ');
+}
+
+function TargetPicker({ targets, value, onChange }: {
+  targets: readonly AgentPromptTarget[];
+  value: AgentPromptTarget | undefined;
+  onChange: (key: string) => void;
+}) {
+  const sorted = useMemo(() => sortPromptTargets(targets), [targets]);
   return (
-    targets.find((t) => t.isActive && t.isAgent) ??
-    targets.find((t) => t.isAgent && isAgentStatusVisible(t.status)) ??
-    targets.find((t) => t.isAgent) ??
-    targets.find((t) => t.isActive) ??
-    targets[0]
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <button type="button" className="wrp-target-trigger" aria-label="选择发送目标" data-kind={value ? groupOf(value) : undefined}>
+          <span className="wrp-target-kind">{value ? targetKindLabel(value) : '选择目标'}</span>
+          {value && <span className="wrp-target-meta">{value.label}</span>}
+          <ChevronDown size={12} aria-hidden />
+        </button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="start" className="wrp-target-menu">
+        {sorted.map((t, i) => {
+          const group = groupOf(t);
+          const first = i === 0 || groupOf(sorted[i - 1]!) !== group;
+          return (
+            <Fragment key={t.key}>
+              {first && i > 0 && <DropdownMenuSeparator />}
+              {first && <DropdownMenuLabel>{GROUP_LABEL[group]}</DropdownMenuLabel>}
+              <DropdownMenuItem className="wrp-target-item" onSelect={() => onChange(t.key)}>
+                <span className="wrp-target-check" aria-hidden>{value?.key === t.key ? <Check size={13} /> : null}</span>
+                <span className="wrp-target-text">
+                  <strong>{targetKindLabel(t)}</strong>
+                  <small>{targetMeta(t)}</small>
+                </span>
+              </DropdownMenuItem>
+            </Fragment>
+          );
+        })}
+      </DropdownMenuContent>
+    </DropdownMenu>
   );
 }
 
@@ -493,15 +483,15 @@ function AgentComposer({
   context: PromptContext | null;
   hasSelection: boolean;
   onClearSelection: () => void;
-  targets: AgentPromptTarget[];
-  onSent: (target: AgentPromptTarget) => void;
+  targets: readonly AgentPromptTarget[];
+  onSent: (target: AgentPromptTarget, delivery: AgentPromptDelivery) => void;
   onClose: () => void;
 }) {
   const [prompt, setPrompt] = useState('');
   const [chosen, setChosen] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [feedback, setFeedback] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null);
-  const target = targets.find((t) => t.ptyId === chosen) ?? defaultTarget(targets);
+  const [feedback, setFeedback] = useState<Feedback | null>(null);
+  const target = targets.find((t) => t.key === chosen) ?? pickDefaultTarget(targets);
 
   useEffect(() => {
     if (feedback?.kind !== 'ok') return;
@@ -510,37 +500,19 @@ function AgentComposer({
   }, [feedback]);
 
   const send = async (submit: boolean) => {
-    const api = window.vibeMeet.agent;
-    if (!api || !target || !context || busy) return;
-    const absolute = joinHostPath(rootPath, context.relativePath.replace(/\//g, rootPath.includes('\\') ? '\\' : '/'));
-    const filePath = (target.cwd && relativeFromDir(target.cwd, absolute)) || absolute;
-    const fitted = fitPromptParts({ prompt, filePath, diffSnippet: context.diffSnippet });
-    if (fitted.overLimit) {
-      setFeedback({ kind: 'error', text: '说明文字过长，请缩短后再发送' });
-      return;
-    }
+    if (!target || !context || busy) return;
     setBusy(true);
     setFeedback(null);
     try {
-      const res = await api.sendPrompt({
-        ptyId: target.ptyId,
-        prompt,
-        filePath,
-        ...(context.startLine !== undefined ? { startLine: context.startLine } : {}),
-        ...(context.endLine !== undefined ? { endLine: context.endLine } : {}),
-        ...(fitted.diffSnippet ? { diffSnippet: fitted.diffSnippet } : {}),
-        submit,
-      });
+      const res = await deliverPrompt(target, rootPath, context, prompt, submit);
       if (!res.ok) {
         setFeedback({ kind: 'error', text: res.error });
         return;
       }
       setPrompt('');
-      setFeedback({
-        kind: 'ok',
-        text: `${submit ? '已发送到' : '已粘贴到'} ${target.label}${fitted.truncated ? '（差异过长，已截断）' : ''}`,
-      });
-      onSent(target);
+      const where = target.kind === 'session' ? `${targetKindLabel(target)}「${target.label}」` : target.label;
+      setFeedback({ kind: 'ok', text: `${submit ? '已发送到' : '已粘贴到'} ${where}${res.note}` });
+      onSent(target, submit ? 'send' : 'paste');
     } catch (error) {
       setFeedback({ kind: 'error', text: error instanceof Error ? error.message : String(error) });
     } finally {
@@ -558,30 +530,15 @@ function AgentComposer({
     }
   };
 
-  if (!window.vibeMeet.agent) {
-    return <div className="wrp-composer"><p className="wrp-hint">Agent 接口不可用</p></div>;
-  }
-
+  const pasteTitle = target?.kind === 'session' ? '写入该会话的输入框草稿，不发送' : '粘贴到终端但不发送';
   return (
     <div className="wrp-composer" aria-label="发送到 Agent">
       <div className="wrp-composer-row">
         <Bot size={13} />
         {targets.length ? (
-          <select
-            aria-label="目标终端"
-            value={target?.ptyId ?? ''}
-            onChange={(event) => setChosen(event.target.value)}
-          >
-            {targets.map((t) => (
-              <option key={t.ptyId} value={t.ptyId}>
-                {t.label}
-                {isAgentStatusVisible(t.status) ? ` · ${agentStatusLabel(t.status)}` : ''}
-                {t.isActive ? '（当前）' : ''}
-              </option>
-            ))}
-          </select>
+          <TargetPicker targets={targets} value={target} onChange={setChosen} />
         ) : (
-          <span className="wrp-hint is-inline">当前项目没有打开的终端</span>
+          <span className="wrp-hint is-inline">当前项目没有可写的桌面会话或终端</span>
         )}
         <span className="wrp-composer-context" title={context?.relativePath}>
           {context?.summary ?? '—'}
@@ -604,9 +561,9 @@ function AgentComposer({
         onKeyDown={onKey}
       />
       <div className="wrp-composer-row">
-        {target && !target.isAgent && <small className="wrp-warn">目标是普通 Shell，内容会粘贴到命令行</small>}
+        {target?.kind === 'pty' && !target.isAgent && <small className="wrp-warn">目标是普通 Shell，内容会粘贴到命令行</small>}
         {feedback && (
-          <small className={feedback.kind === 'ok' ? 'wrp-ok' : 'wrp-error-text'} role="status">
+          <small className={feedback.kind === 'ok' ? 'wrp-ok' : 'wrp-error-text'} role="status" title={feedback.text}>
             {feedback.text}
           </small>
         )}
@@ -615,7 +572,7 @@ function AgentComposer({
           type="button"
           className="wrp-btn"
           disabled={!target || !context || busy}
-          title="粘贴到终端但不发送"
+          title={pasteTitle}
           onClick={() => void send(false)}
         >
           <ClipboardPaste size={12} /> 仅粘贴
