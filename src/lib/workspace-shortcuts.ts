@@ -1,0 +1,73 @@
+/**
+ * Keyboard routing for the workspace. Global and tab-level shortcuts work whatever the active tab
+ * is (terminal, desktop conversation, or the empty landing); split and pane shortcuts need a PTY tab.
+ * `Mod` is ⌘ on macOS and Ctrl elsewhere.
+ */
+
+export type WorkspaceShortcut =
+  | 'quick-jump'
+  | 'new-conversation'
+  | 'toggle-right-panel'
+  | 'prev-tab'
+  | 'next-tab'
+  | 'close-tab'
+  | 'split-horizontal'
+  | 'split-vertical'
+  | 'prev-pane'
+  | 'next-pane';
+
+export interface ShortcutKeyEvent {
+  key: string;
+  ctrlKey: boolean;
+  metaKey: boolean;
+  shiftKey: boolean;
+  altKey: boolean;
+  isComposing?: boolean;
+  keyCode?: number;
+}
+
+export interface ShortcutContext {
+  mac: boolean;
+  /** Focus is in an xterm (its helper textarea). */
+  inTerminal: boolean;
+  /** Focus is in a non-terminal text field (input, textarea, select, contenteditable). */
+  inTextField: boolean;
+  /** Focus is inside a dialog or another modal surface that owns its keys. */
+  inDialog: boolean;
+  activeKind: 'terminal' | 'session' | 'none';
+}
+
+export function resolveWorkspaceShortcut(event: ShortcutKeyEvent, ctx: ShortcutContext): WorkspaceShortcut | null {
+  if (event.isComposing || event.keyCode === 229) return null;
+  if (ctx.inDialog) return null;
+  const key = event.key.toLowerCase();
+  const mod = ctx.mac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
+
+  if (mod && !event.shiftKey && !event.altKey && (key === 'k' || key === 'n')) {
+    // Ctrl+K / Ctrl+N are readline and editor keys inside a shell; only ⌘ is free there.
+    if (ctx.inTerminal && !ctx.mac) return null;
+    return key === 'k' ? 'quick-jump' : 'new-conversation';
+  }
+
+  if (!event.ctrlKey || !event.shiftKey || event.altKey || event.metaKey) return null;
+  if (key === 'g') return 'toggle-right-panel';
+  if (event.key === 'PageUp') return ctx.activeKind === 'none' ? null : 'prev-tab';
+  if (event.key === 'PageDown') return ctx.activeKind === 'none' ? null : 'next-tab';
+  if (key === 'w') return ctx.activeKind === 'none' ? null : 'close-tab';
+
+  if (ctx.activeKind !== 'terminal' || ctx.inTextField) return null;
+  if (key === 'd') return 'split-horizontal';
+  if (key === 'e') return 'split-vertical';
+  if (event.key === '[' || event.key === '{') return 'prev-pane';
+  if (event.key === ']' || event.key === '}') return 'next-pane';
+  return null;
+}
+
+/** Reads the focus context from the event target. */
+export function shortcutFocusContext(target: EventTarget | null): Pick<ShortcutContext, 'inTerminal' | 'inTextField' | 'inDialog'> {
+  if (typeof Element === 'undefined' || !(target instanceof Element)) return { inTerminal: false, inTextField: false, inDialog: false };
+  const inTerminal = target.classList.contains('xterm-helper-textarea') || Boolean(target.closest('.xterm'));
+  const inTextField = !inTerminal && Boolean(target.closest('input, select, textarea, [contenteditable="true"], [contenteditable=""]'));
+  const inDialog = Boolean(target.closest('[role="dialog"], [role="alertdialog"]'));
+  return { inTerminal, inTextField, inDialog };
+}

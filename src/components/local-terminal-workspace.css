@@ -92,6 +92,10 @@
 .local-terminal-workspace .stage-tab-status.is-starting, .local-terminal-workspace .stage-tab-status.is-closing { background: var(--status-warning); }
 .local-terminal-workspace .stage-tab-status.is-error { background: var(--status-danger); }
 .local-terminal-workspace .stage-tab-status.is-exited { background: var(--workspace-muted); }
+.local-terminal-workspace .stage-tab-status.is-waiting { background: var(--status-warning); }
+.terminal-directory-row .terminal-directory-row-action { border: 0; background: transparent; color: var(--workspace-muted); display: flex; align-items: center; justify-content: center; width: 28px; height: 28px; border-radius: 4px; cursor: pointer; flex-shrink: 0; opacity: 0; }
+.terminal-directory-row .terminal-directory-row-action:hover { background: var(--workspace-hover); color: var(--workspace-ink-strong); }
+.terminal-directory-row:hover .terminal-directory-row-action, .terminal-directory-row .terminal-directory-row-action:focus-visible { opacity: 1; }
 .local-terminal-workspace .stage-tab-close { margin-left: 6px; }
 .local-terminal-workspace .stage-tab-add { margin: 0 4px; }
 .local-terminal-workspace .stage-tab-menu { width: 320px; min-width: 0; max-width: calc(100vw - 16px); padding: 6px; border: 1px solid var(--workspace-line); border-radius: 9px; box-shadow: var(--workspace-shadow); color: var(--workspace-ink); background: var(--workspace-surface); }
@@ -111,11 +115,6 @@
 .terminal-profile-icon.profile-pwsh, .terminal-profile-icon.profile-powershell { color: var(--status-info-ink); }
 .terminal-profile-icon.profile-git-bash { color: var(--git-conflict); }
 .local-terminal-workspace .local-terminal-body { position: relative; grid-column: 2; grid-row: 2; display: flex; flex-direction: column; min-width: 0; min-height: 0; margin: 0; padding: 8px 10px 0; background: var(--terminal-canvas); border: 0; border-radius: 0; box-shadow: none; overflow: hidden; }
-.local-terminal-workspace .local-terminal-empty { height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; color: var(--workspace-muted); background: var(--terminal-canvas); }
-.local-terminal-workspace .local-terminal-empty > svg { padding: 0; background: none; color: var(--workspace-muted); border-radius: 0; }
-.local-terminal-workspace .local-terminal-empty p { font-size: 16px; color: var(--workspace-muted); }
-.local-terminal-workspace .local-terminal-empty button { display: flex; gap: 7px; align-items: center; padding: 7px 11px; margin-top: 8px; border: 1px solid var(--workspace-line); border-radius: 5px; background: var(--workspace-surface); color: var(--workspace-ink-soft); cursor: pointer; }
-.local-terminal-workspace .local-terminal-empty button:hover { background: var(--workspace-hover); color: var(--workspace-ink-strong); }
 .local-terminal-workspace[data-sidebar="false"] .terminal-workspace-toolbar { grid-column: 2; width: 40px; padding: 0; justify-content: center; justify-self: start; z-index: 2; }
 .local-terminal-workspace[data-sidebar="false"] .terminal-workspace-toolbar > :not(.terminal-sidebar-toggle) { display: none; }
 .local-terminal-workspace[data-sidebar="false"] .terminal-workspace-tabs { padding-left: 40px; }

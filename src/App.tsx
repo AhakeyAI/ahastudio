@@ -27,7 +27,7 @@ export function App() {
     speakingRef,
   });
 
-  useSpacebarMute(micEnabled, () => setMicMuted((prev) => !prev));
+  useSpacebarMute({ enabled: micEnabled, muted: micMuted, setMuted: setMicMuted });
 
   useEffect(() => {
     if (!notice) return;

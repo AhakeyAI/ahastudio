@@ -1,12 +1,12 @@
 import { agentSessionClient } from '../lib/agent-session-client';
-import { DRIVER_LABELS, SESSION_DRIVER_IDS } from '../lib/session-capabilities';
-import { useState, useRef, useEffect, useSyncExternalStore, type ReactNode } from 'react';
-import { Activity, Globe, Terminal, FileText, X, Plus, SquareArrowOutUpRight, MessagesSquare, History } from 'lucide-react';
+import { useState, useSyncExternalStore, type KeyboardEvent, type ReactNode } from 'react';
+import { Activity, Globe, Terminal, FileText, X, Plus, SquareArrowOutUpRight, MessagesSquare, History, MessageSquarePlus, Search, SquareTerminal } from 'lucide-react';
 import type { StageWindow, StageWindowType, StageWindowOptions } from '../lib/stage-window-store';
-import { requestHideBrowser } from '../lib/browser-store';
-import type { LocalCliInfo } from '../types';
+import { filterLauncherAgents, launcherAgents, launcherCatalog, type LauncherAgent } from '../lib/launcher-catalog';
+import { sessionTabStatus } from '../lib/session-tab-status';
 import { terminalSessionStore } from '../lib/terminal-session-store';
 import { TerminalProfileIcon } from './TerminalProfileIcon';
+import { Badge, Popover, PopoverContent, PopoverTrigger, ShortcutChip, Tooltip, TooltipContent, TooltipTrigger } from './ui';
 
 interface StageTabBarProps {
   windows: StageWindow[];
@@ -20,6 +20,8 @@ interface StageTabBarProps {
   renderTabBadge?: (win: StageWindow) => ReactNode;
   /** Shows the folder's past Codex conversations; without it the menu does not offer them. */
   onOpenHistory?: () => void;
+  /** Top row of the + menu: the full new-conversation dialog. */
+  onNewConversation?: () => void;
 }
 
 const ACTIVITY_TAB_ID = 'activity-default';
@@ -33,6 +35,8 @@ const ICON_MAP: Record<StageWindowType, typeof Globe> = {
   'agent-session': MessagesSquare,
 };
 
+const matchesQuery = (text: string, query: string) => text.toLowerCase().includes(query.trim().toLowerCase());
+
 export function StageTabBar({
   windows,
   activeWindowId,
@@ -43,82 +47,63 @@ export function StageTabBar({
   localOnly = false,
   renderTabBadge,
   onOpenHistory,
+  onNewConversation,
 }: StageTabBarProps) {
   const [menuOpen, setMenuOpen] = useState(false);
-  const menuRef = useRef<HTMLDivElement>(null);
-  const [clis, setClis] = useState<LocalCliInfo[]>([]);
-  const [shells, setShells] = useState<LocalCliInfo[]>([]);
-  const [defaultCwd, setDefaultCwd] = useState<string>();
   const [query, setQuery] = useState('');
-  const [menuPosition, setMenuPosition] = useState({ left: 0, top: 0 });
   useSyncExternalStore(terminalSessionStore.subscribe, terminalSessionStore.getSnapshot);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const sessions = useSyncExternalStore(agentSessionClient.subscribe, agentSessionClient.getSnapshot);
+  // The catalog is cached app-wide, so the menu opens with the last lists while a rescan runs.
+  const catalog = useSyncExternalStore(launcherCatalog.subscribe, launcherCatalog.getSnapshot);
 
-  useEffect(() => {
-    if (!menuOpen) return;
-    const position = () => {
-      const rect = menuRef.current?.getBoundingClientRect();
-      if (rect) setMenuPosition({ left: Math.max(8, Math.min(rect.left, window.innerWidth - 328)), top: rect.bottom + 5 });
-    };
-    position();
-    window.addEventListener('resize', position);
-    return () => window.removeEventListener('resize', position);
-  }, [menuOpen]);
-
-  useEffect(() => {
-    if (!menuOpen) return;
-    let cancelled = false;
-    setLoading(true);
-    setError(null);
-    setClis([]);
-    setShells([]);
-    void Promise.all([window.vibeMeet.shellPty.listClis(), window.vibeMeet.shellPty.listShells()]).then(([cliResult, shellResult]) => {
-      if (cancelled) return;
-      if (cliResult.ok) setClis(cliResult.clis);
-      if (shellResult.ok) { setShells(shellResult.shells); setDefaultCwd(shellResult.defaultCwd); }
-      const errors = [!cliResult.ok && cliResult.error, !shellResult.ok && shellResult.error].filter(Boolean);
-      if (errors.length) setError(errors.join('；'));
-    }).catch((err) => { if (!cancelled) setError(String(err)); })
-      .finally(() => { if (!cancelled) setLoading(false); });
-    return () => { cancelled = true; };
-  }, [menuOpen]);
-
-  useEffect(() => {
-    if (!menuOpen) return;
-    const handleClickOutside = (e: MouseEvent) => {
-      if (menuRef.current && e.target instanceof Node && !menuRef.current.contains(e.target)) {
-        setMenuOpen(false);
-      }
-    };
-    const handleKey = (e: KeyboardEvent) => { if (e.key === 'Escape') { setMenuOpen(false); menuRef.current?.querySelector('button')?.focus(); } };
-    document.addEventListener('mousedown', handleClickOutside);
-    document.addEventListener('keydown', handleKey);
-    return () => {
-      document.removeEventListener('mousedown', handleClickOutside);
-      document.removeEventListener('keydown', handleKey);
-    };
-  }, [menuOpen]);
-
-  // Hide browser WebContentsView when the "+" dropdown opens, because the
-  // native OS view paints ON TOP of all renderer HTML (z-index is irrelevant).
-  useEffect(() => {
-    if (!menuOpen) return;
-    return requestHideBrowser();
-  }, [menuOpen]);
+  const setOpen = (open: boolean) => {
+    setMenuOpen(open);
+    if (open) {
+      setQuery('');
+      launcherCatalog.warm();
+      void launcherCatalog.refresh();
+    }
+  };
 
   const handleCreate = (type: StageWindowType, opts?: StageWindowOptions) => {
-    onCreate(type, { cwd: defaultCwd, ...opts });
     setMenuOpen(false);
+    onCreate(type, { ...(catalog.defaultCwd ? { cwd: catalog.defaultCwd } : {}), ...opts });
   };
-  const matches = (entry: LocalCliInfo) => `${entry.label} ${entry.command} ${entry.id}`.toLowerCase().includes(query.trim().toLowerCase());
-  const filteredShells = shells.filter(matches);
-  const filteredClis = clis.filter(matches);
-  // Desktop sessions run the same installed CLIs natively; the driver ids are the CLI ids.
-  const sessionQuery = query.trim().toLowerCase();
-  const sessionDrivers = SESSION_DRIVER_IDS.filter((driver) =>
-    clis.some((cli) => cli.id === driver) &&
-    `${DRIVER_LABELS[driver]} ${driver} 会话 session 历史 history`.toLowerCase().includes(sessionQuery));
+  const desktopAvailable = agentSessionClient.available();
+  const sessionAgents = launcherAgents(catalog, 'session')
+    .filter((agent) => agent.installed && (agent.terminal || (desktopAvailable && agent.desktop)));
+  const agents = filterLauncherAgents(sessionAgents, query);
+  const shells = catalog.shells.filter((shell) => matchesQuery(`${shell.label} ${shell.command} ${shell.id}`, query));
+  const showNew = Boolean(onNewConversation) && matchesQuery('新建对话 编排 workstream 单聊 new', query);
+  const showHistory = Boolean(onOpenHistory && desktopAvailable) && sessionAgents.some((agent) => agent.id === 'codex' && agent.desktop)
+    && matchesQuery('codex 历史 history 从历史打开', query);
+  const showBrowser = !localOnly && matchesQuery('新建浏览器 browser', query);
+
+  const openAgent = (agent: LauncherAgent, surface: 'desktop' | 'terminal') => {
+    if (surface === 'desktop' && agent.driverId) {
+      handleCreate('agent-session', { localCliId: agent.driverId, title: `${agent.label} 会话` });
+    } else {
+      handleCreate('terminal', { localCliId: agent.id, title: agent.label });
+    }
+  };
+
+  const onMenuKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (event.nativeEvent.isComposing) return;
+    const rows = [...event.currentTarget.querySelectorAll<HTMLButtonElement>('[data-menu-row]:not(:disabled)')];
+    if (!rows.length) return;
+    const index = rows.indexOf(document.activeElement as HTMLButtonElement);
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      const down = event.key === 'ArrowDown';
+      const next = index < 0 ? (down ? 0 : rows.length - 1) : (index + (down ? 1 : -1) + rows.length) % rows.length;
+      rows[next].focus();
+    } else if (event.key === 'Enter' && event.target instanceof HTMLInputElement) {
+      event.preventDefault();
+      rows[0].click();
+    }
+  };
+
+  const nothing = !showNew && !agents.length && !shells.length && !showHistory && !showBrowser;
 
   return (
     <div className="stage-tab-bar">
@@ -128,6 +113,9 @@ export function StageTabBar({
           const isActivity = win.id === ACTIVITY_TAB_ID;
           const isSession = win.type === 'agent-session';
           const state = win.localCliId && !isSession ? terminalSessionStore.getState(win.id) : null;
+          const sessionStatus = isSession && win.workerId
+            ? sessionTabStatus(sessions.find((item) => item.id === win.workerId))
+            : null;
           return (
             <div
               key={win.id}
@@ -148,7 +136,11 @@ export function StageTabBar({
               </span>
               <span className="stage-tab-title">{win.title}</span>
               {renderTabBadge?.(win)}
-              {isSession && <span className="stage-tab-status is-session" title="Agent 会话">会话</span>}
+              {sessionStatus && (
+                <span className={`stage-tab-status is-session is-${sessionStatus.tone}`} role="img" aria-label={sessionStatus.label} title={sessionStatus.label}>
+                  {sessionStatus.label}
+                </span>
+              )}
               {state && <span className={`stage-tab-status is-${state.error ? 'error' : state.phase}`}
                 aria-label={state.error ? '错误' : PHASE_LABELS[state.phase]}
                 title={state.error ?? (state.phase === 'exited' ? `退出码：${state.exitCode ?? '未知'}` : PHASE_LABELS[state.phase])}>
@@ -180,89 +172,87 @@ export function StageTabBar({
         })}
       </div>
 
-      <div className="stage-tab-add" ref={menuRef}>
-        <button
-          type="button"
-          className="stage-tab-add-btn"
-          onClick={() => { setQuery(''); setMenuOpen((v) => !v); }}
-          aria-label="新建窗口"
-          title="新建窗口"
-          aria-expanded={menuOpen}
-          aria-haspopup="menu"
-        >
-          <Plus size={16} />
-        </button>
-        {menuOpen && (
-          <div className="stage-tab-menu" role="menu" aria-label="新建终端或标签页"
-            style={localOnly ? { position: 'fixed', left: menuPosition.left, top: menuPosition.top, right: 'auto', maxHeight: `calc(100vh - ${menuPosition.top + 12}px)` } : undefined}
-            onKeyDown={event => {
-              const items = [...event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')];
-              const index = items.indexOf(document.activeElement as HTMLButtonElement);
-              if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
-                event.preventDefault();
-                items[(index + (event.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length]?.focus();
-              } else if (event.key === 'Enter' && event.target instanceof HTMLInputElement) {
-                event.preventDefault(); items[0]?.click();
-              }
-            }}>
-            <input autoFocus className="stage-tab-search" aria-label="搜索终端" placeholder="搜索 CLI 或 Shell…"
-              value={query} onChange={(event) => setQuery(event.target.value)} />
-            {!localOnly && '新建浏览器 browser'.includes(query.toLowerCase()) && (
-              <button
-                type="button"
-                role="menuitem"
-                className="stage-tab-menu-item"
-                onClick={() => handleCreate('browser')}
-              >
-                <Globe size={14} />
-                <span>新建浏览器</span>
-              </button>
-            )}
-            {agentSessionClient.available() && sessionDrivers.length > 0 && (
-              <>
-                <div className="stage-tab-menu-section">桌面会话</div>
-                {sessionDrivers.map((driver) => (
-                  <button type="button" role="menuitem" className="stage-tab-menu-item" key={`session:${driver}`}
-                    title={`不经终端，直接与 ${DRIVER_LABELS[driver]} 对话`}
-                    onClick={() => handleCreate('agent-session', { localCliId: driver, title: `${DRIVER_LABELS[driver]} 会话` })}>
-                    <TerminalProfileIcon id={driver} /><span>{DRIVER_LABELS[driver]} 会话</span>
-                  </button>
-                ))}
-                {onOpenHistory && sessionDrivers.includes('codex') && 'codex 历史 history'.includes(query.trim().toLowerCase()) && (
-                  <button type="button" role="menuitem" className="stage-tab-menu-item"
-                    title="打开这个文件夹里以前的 Codex 会话"
-                    onClick={() => { setMenuOpen(false); onOpenHistory(); }}>
-                    <History size={14} /><span>从历史打开…</span>
-                  </button>
-                )}
-              </>
-            )}
-            <div className="stage-tab-menu-section">本地 Shell</div>
-            {filteredShells.map((shell) => (
-              <button type="button" role="menuitem" className="stage-tab-menu-item" key={shell.id}
-                title={shell.binaryPath}
-                onClick={() => handleCreate('terminal', { localCliId: 'shell', shellId: shell.id, title: shell.label })}>
-                <TerminalProfileIcon id={shell.id} /><span>{shell.label}</span>
-              </button>
-            ))}
-            <div className="stage-tab-menu-section">本地 Agent CLI</div>
-            {loading && <div className="stage-tab-menu-hint" role="status">正在检测本机终端…</div>}
-            {error && <div className="stage-tab-menu-hint" role="alert">{error}</div>}
-            {!loading && !error && !filteredClis.length && <div className="stage-tab-menu-hint">
-              {query ? '没有匹配的 CLI' : '未检测到已安装的 CLI。安装后重新打开此菜单。'}
-            </div>}
-            {!loading && query && !filteredShells.length && <div className="stage-tab-menu-hint">没有匹配的 Shell</div>}
-            {filteredClis.map((cli) => (
-              <button type="button" role="menuitem" className="stage-tab-menu-item" key={cli.id}
-                title={`${cli.binaryPath}\n使用本机登录和配置`}
-                onClick={() => handleCreate('terminal', { localCliId: cli.id, title: cli.label })}>
-                <TerminalProfileIcon id={cli.id} />
-                <span>{cli.label}</span>
-                <small>{cli.command}</small>
-              </button>
-            ))}
-          </div>
-        )}
+      <div className="stage-tab-add">
+        <Popover open={menuOpen} onOpenChange={setOpen}>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <PopoverTrigger asChild>
+                <button type="button" className="stage-tab-add-btn" aria-label="新建对话或终端" aria-haspopup="menu">
+                  <Plus size={16} />
+                </button>
+              </PopoverTrigger>
+            </TooltipTrigger>
+            <TooltipContent>新建对话或终端</TooltipContent>
+          </Tooltip>
+          <PopoverContent flush align="start" sideOffset={5} className="stm" aria-label="新建对话或终端" onKeyDown={onMenuKeyDown}>
+            <label className="stm-search">
+              <Search size={14} aria-hidden="true" />
+              <input autoFocus aria-label="搜索 Agent 或 Shell" placeholder="搜索 Agent 或 Shell…"
+                value={query} onChange={(event) => setQuery(event.target.value)} />
+            </label>
+            <div className="stm-list" role="menu" aria-label="新建">
+              {showNew && (
+                <button type="button" role="menuitem" data-menu-row className="stm-row is-primary"
+                  onClick={() => { setMenuOpen(false); onNewConversation?.(); }}>
+                  <MessageSquarePlus size={15} aria-hidden="true" />
+                  <span className="stm-row-label">新建对话…</span>
+                  <span className="stm-row-meta">编排或单 Agent</span>
+                  <ShortcutChip keys={['Mod', 'N']} />
+                </button>
+              )}
+              {showBrowser && (
+                <button type="button" role="menuitem" data-menu-row className="stm-row" onClick={() => handleCreate('browser')}>
+                  <Globe size={14} aria-hidden="true" />
+                  <span className="stm-row-label">新建浏览器</span>
+                </button>
+              )}
+              {(agents.length > 0 || showHistory) && <div className="stm-section" role="presentation">Agent</div>}
+              {agents.map((agent) => {
+                const desktop = desktopAvailable && agent.desktop;
+                return (
+                  <div className="stm-agent" key={agent.id} role="none">
+                    <button type="button" role="menuitem" data-menu-row className="stm-row"
+                      onClick={() => openAgent(agent, desktop ? 'desktop' : 'terminal')}>
+                      <TerminalProfileIcon id={agent.id} />
+                      <span className="stm-row-label">{agent.label}</span>
+                      {desktop ? <span className="stm-row-meta">桌面对话</span> : <Badge>仅终端</Badge>}
+                    </button>
+                    {desktop && agent.terminal && (
+                      <Tooltip>
+                        <TooltipTrigger asChild>
+                          <button type="button" role="menuitem" data-menu-row className="stm-row-action"
+                            aria-label={`在终端中打开 ${agent.label} CLI`} onClick={() => openAgent(agent, 'terminal')}>
+                            <SquareTerminal size={14} aria-hidden="true" />
+                          </button>
+                        </TooltipTrigger>
+                        <TooltipContent side="right">以终端 CLI 打开</TooltipContent>
+                      </Tooltip>
+                    )}
+                  </div>
+                );
+              })}
+              {showHistory && (
+                <button type="button" role="menuitem" data-menu-row className="stm-row"
+                  onClick={() => { setMenuOpen(false); onOpenHistory?.(); }}>
+                  <History size={14} aria-hidden="true" />
+                  <span className="stm-row-label">从历史打开 Codex 会话…</span>
+                </button>
+              )}
+              {shells.length > 0 && <div className="stm-section" role="presentation">本地 Shell</div>}
+              {shells.map((shell) => (
+                <button type="button" role="menuitem" data-menu-row className="stm-row" key={shell.id}
+                  onClick={() => handleCreate('terminal', { localCliId: 'shell', shellId: shell.id, title: shell.label })}>
+                  <TerminalProfileIcon id={shell.id} />
+                  <span className="stm-row-label">{shell.label}</span>
+                  <span className="stm-row-meta is-mono">{shell.command}</span>
+                </button>
+              ))}
+              {!catalog.loaded && <div className="stm-hint" role="status">正在检测本机 Agent 和 Shell…</div>}
+              {catalog.loaded && nothing && <div className="stm-hint">{query ? '没有匹配的 Agent 或 Shell' : '未检测到可用的 Agent 或 Shell'}</div>}
+              {catalog.error && <div className="stm-hint is-error" role="alert">{catalog.error}</div>}
+            </div>
+          </PopoverContent>
+        </Popover>
       </div>
     </div>
   );
