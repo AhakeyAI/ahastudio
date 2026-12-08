@@ -1,4 +1,5 @@
 import type { AgentSessionPolicy } from '../orchestration/agent-session-driver.js';
+import type { PermissionCeiling } from '../orchestration/agent-permissions.js';
 
 /**
  * Swarm 2.0 domain model (docs/swarm-v2-architecture.md §4). One Swarm is a shared board plus
@@ -68,10 +69,11 @@ export interface SwarmSession {
   coordinatorSeenSeq?: number;
   plan?: SwarmPlan | null;
   /**
-   * The coordinator conversation's tier, the ceiling for every member: `full-auto` lets writers act
-   * on their own inside their worktree (installs, scripts, builds) without anyone approving.
+   * The coordinator conversation's running permission, the ceiling for every member: `auto` /
+   * `full-access` let writers act on their own inside their worktree (installs, scripts, builds),
+   * `accept-edits` auto-allows only confined file edits, `ask` keeps the read-only whitelist.
    */
-  memberCeiling?: { policy: AgentSessionPolicy; network: boolean };
+  memberCeiling?: PermissionCeiling;
   createdAt: string;
   updatedAt: string;
   hostId: 'local';

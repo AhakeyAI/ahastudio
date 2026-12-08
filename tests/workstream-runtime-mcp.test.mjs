@@ -278,6 +278,8 @@ test('a writable task-agent is confined by swarm-autonomy.ts: hard boundaries ar
     },
   });
   const { service, store, ws, personTurn, systemTurn } = rt;
+  // The Orchestrator runs at accept-edits: confined edits run unasked, commands wait for the person.
+  store.updateWorkstream(ws.id, { autonomy: { memberCeiling: { policy: 'workspace-write', network: false, permission: { permissionMode: 'accept-edits', readOnly: false } } } });
   const orch = startMcp(service.orchestratorCredentials(ws.id));
   t.after(() => orch.close());
   await orch.tools();
@@ -320,7 +322,7 @@ test('a writable task-agent is confined by swarm-autonomy.ts: hard boundaries ar
 
   // Hard boundaries are judged before any grant, at every tier.
   const agent = builder();
-  const verdict = (facts, a = agent, w = ws) => service.runner.permissionVerdict(w, a, facts);
+  const verdict = (facts, a = agent, w = store.getWorkstream(ws.id)) => service.runner.permissionVerdict(w, a, facts);
   const sibling = join(`${repo}.aha-worktrees`, 'someone-else', 'x.txt');
   for (const facts of [
     { toolName: 'edit', paths: [join(repo, 'README.md')], cwd: agent.cwd },
@@ -356,6 +358,19 @@ test('a writable task-agent is confined by swarm-autonomy.ts: hard boundaries ar
   assert.equal(verdict({ toolName: 'bash', command: 'git rebase main', cwd: agent.cwd }, agent, fullAuto).kind, 'decline');
   // policyCap lowers, never raises.
   assert.equal(verdict({ toolName: 'bash', command: 'npm install', cwd: agent.cwd }, { ...agent, policyCap: 'workspace-write' }, fullAuto).kind, 'hold');
+  // Person-only requests wait for the person at every tier, autonomous included.
+  const personOnly = service.runner.permissionVerdict(fullAuto, agent, { toolName: 'bash', command: 'npm install', cwd: agent.cwd }, 'npm install', true);
+  assert.equal(personOnly.kind, 'hold');
+  assert.match(personOnly.reason, /only the person/);
+  // An ask ceiling (the migrated legacy default) holds even confined edits; read-only holds them too.
+  const withCeiling = (permissionMode, readOnly = false) => ({ ...ws, autonomy: { ...ws.autonomy, memberCeiling: { policy: readOnly ? 'read-only' : 'workspace-write', network: false, permission: { permissionMode, readOnly } } } });
+  const insideEdit = { toolName: 'edit', paths: [join(agent.cwd, 'a.txt')], cwd: agent.cwd };
+  assert.equal(verdict(insideEdit, agent, withCeiling('ask')).kind, 'hold');
+  assert.equal(verdict(insideEdit, agent, withCeiling('own')).kind, 'hold');
+  assert.equal(verdict(insideEdit, agent, withCeiling('accept-edits')).kind, 'accept');
+  assert.equal(verdict(insideEdit, agent, withCeiling('full-access', true)).kind, 'hold');
+  assert.equal(verdict({ toolName: 'bash', command: 'npm install', cwd: agent.cwd }, agent, withCeiling('accept-edits')).kind, 'hold');
+  assert.equal(verdict({ toolName: 'bash', command: 'npm install', cwd: agent.cwd }, agent, withCeiling('auto')).kind, 'accept');
 });
 
 test('requirePersonTurnConfirmation accepts only a person turn started strictly after a known request time', async (t) => {

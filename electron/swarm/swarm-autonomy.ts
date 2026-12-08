@@ -1,5 +1,6 @@
 import path from 'node:path';
 import type { AgentSessionPolicy } from '../orchestration/agent-session-driver.js';
+import { legacyPolicyForWorkerTier, workerAutonomyTier, type WorkerAutonomyTier } from '../orchestration/agent-permissions.js';
 import {
   confinedWriteProblem,
   isFileWritePermissionTool,
@@ -10,19 +11,36 @@ import {
 import type { SwarmMember, SwarmSession } from './swarm-types.js';
 
 /**
- * The tier a member runs at: read-only members stay read-only, writers inherit the coordinator
- * conversation's tier as a ceiling (optionally capped lower per member). A writer never drops
- * below `workspace-write`, which is already the strict unattended default.
+ * The tier a member works at: the coordinator conversation's running permission is the ceiling,
+ * lowered (never raised) by the member's read-only flag and cap. A read-only ceiling keeps every
+ * member read-only.
  */
-export function effectiveMemberPolicy(session: SwarmSession, member: SwarmMember): AgentSessionPolicy {
-  if (member.readOnly) return 'read-only';
-  const ceiling = session.memberCeiling?.policy ?? 'workspace-write';
-  return ceiling === 'full-auto' && (member.policyCap ?? 'full-auto') === 'full-auto' ? 'full-auto' : 'workspace-write';
+export function memberTier(session: Pick<SwarmSession, 'memberCeiling'>, member: Pick<SwarmMember, 'readOnly' | 'policyCap'>): WorkerAutonomyTier {
+  return workerAutonomyTier(session.memberCeiling, member);
+}
+
+/** The legacy three-tier view of `memberTier`, for launch specs and older readers. */
+export function effectiveMemberPolicy(session: Pick<SwarmSession, 'memberCeiling'>, member: Pick<SwarmMember, 'readOnly' | 'policyCap'>): AgentSessionPolicy {
+  return legacyPolicyForWorkerTier(memberTier(session, member));
+}
+
+/** One line telling a coordinator what members may do at the current ceiling. */
+export function memberCeilingGuidance(session: Pick<SwarmSession, 'memberCeiling'>): string {
+  switch (memberTier(session, { readOnly: false })) {
+    case 'autonomous':
+      return 'Members inherit your autonomous tier: writers act on their own inside their worktree (installs, scripts, builds) with nobody approving. Pass policy="workspace-write" to `add` to keep a member stricter.';
+    case 'accept-edits':
+      return 'Members inherit your accept-edits tier: file edits inside their own worktree are allowed and read-only inspection runs; other commands are refused until the person grants them once.';
+    case 'read-only':
+      return 'This conversation is read-only, so only read-only members (readOnly=true) can be added.';
+    default:
+      return 'Members inherit your ask tier: only read-only inspection runs on its own; file edits and other commands are refused until the person grants them once (or switches this conversation to accept-edits / auto).';
+  }
 }
 
 /** Network for a member: only autonomous writers, and only when the coordinator conversation has it. */
-export function memberNetwork(session: SwarmSession, member: SwarmMember): boolean {
-  return effectiveMemberPolicy(session, member) === 'full-auto' && session.memberCeiling?.network === true;
+export function memberNetwork(session: Pick<SwarmSession, 'memberCeiling'>, member: Pick<SwarmMember, 'readOnly' | 'policyCap'>): boolean {
+  return memberTier(session, member) === 'autonomous' && session.memberCeiling?.network === true;
 }
 
 /** Mutating Git work members never run (the person reviews and merges) or that reaches other worktrees through the shared repository. */

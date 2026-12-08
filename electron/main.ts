@@ -38,6 +38,7 @@ import {
   normalizeOrchestrationSettings,
 } from './store.js';
 import { getDefaultWorkspaceStateStore } from './persistence/workspace-state-store.js';
+import { snapshotRunningPermission } from './orchestration/agent-permissions.js';
 
 const __dirname = fileURLToPath(new URL('.', import.meta.url));
 const APP_ROOT = resolve(__dirname, '..');
@@ -666,6 +667,7 @@ app.whenReady().then(async () => {
       const orchestrator = workstreamService.store.getAgent(ws.id, ws.orchestratorAgentId);
       const info = await agentSessions.create({
         cwd: ws.orchestratorCwd, policy: ws.autonomy.memberCeiling.policy, network: ws.autonomy.memberCeiling.network,
+        ...(ws.autonomy.memberCeiling.permission ? { permission: { ...ws.autonomy.memberCeiling.permission } } : {}),
         provider: (orchestrator?.cliId ?? 'codex') as import('./orchestration/agent-session-driver.js').AgentProvider,
         title: `${ws.title} · Orchestrator`, workstreamId: ws.id, sessionRole: 'orchestrator',
       });
@@ -689,7 +691,7 @@ app.whenReady().then(async () => {
     const firstLine = input.objective.split(/\r?\n/u).map((line) => line.trim()).find(Boolean) ?? input.objective;
     const swarm = await swarmService.createSwarm({
       title: (input.title ?? firstLine).slice(0, 60), objective: input.objective, repoPath: info.cwd, mode: input.mode, coordinatorSessionId: sessionId,
-      memberCeiling: { policy: info.policy, network: info.network },
+      memberCeiling: snapshotRunningPermission(info),
     });
     // A conversation coordinates one Swarm at a time; its earlier Swarm keeps running unbound.
     for (const other of swarmService.store.listSessions()) {
@@ -776,7 +778,8 @@ app.whenReady().then(async () => {
       // Orchestrator conversations: running state and the sub-agent ceiling (incl. nested Swarms) sync via WorkstreamSessionSync.
       if (workstreamSessionSync && info.sessionRole === 'orchestrator' && info.workstreamId) continue;
       if (!info.swarmId || !swarmService.store.getSession(info.swarmId)) continue;
-      swarmService.setMemberCeiling(info.swarmId, { policy: info.policy, network: info.network });
+      // Members follow what the coordinator really runs; a pick that has not landed counts as ask.
+      swarmService.setMemberCeiling(info.swarmId, snapshotRunningPermission(info));
     }
   });
   const { CodexCatalog } = await import('./orchestration/codex-catalog.js');

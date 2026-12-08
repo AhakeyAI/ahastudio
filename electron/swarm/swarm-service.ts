@@ -10,9 +10,11 @@ import type {
 } from '../orchestration/agent-session-driver.js';
 import { approvalToolName, headlessWorkerSupportError } from '../orchestration/headless-workers.js';
 import { OrchestrationError } from '../orchestration/orchestration-types.js';
+import { sameCeiling, type PermissionCeiling } from '../orchestration/agent-permissions.js';
 import {
   confinedWriteProblem,
   evaluatePermissionRequest,
+  isFileWritePermissionTool,
   permissionFactsFromRuntime,
   summarizePermissionArgs,
   type PermissionPolicySettings,
@@ -28,7 +30,7 @@ import {
   resolveWakeTargets,
   SWARM_NAME_PATTERN,
 } from './swarm-board.js';
-import { autonomyProblem, effectiveMemberPolicy, hardBoundaryProblem, memberNetwork } from './swarm-autonomy.js';
+import { autonomyProblem, effectiveMemberPolicy, hardBoundaryProblem, memberNetwork, memberTier } from './swarm-autonomy.js';
 import { swarmApprovedTools, SWARM_REQUIRED_TOOL } from './swarm-permissions.js';
 import { buildMemberPreamble, formatPostsForPrompt } from './swarm-prompts.js';
 import { swarmId, type SwarmStore } from './swarm-store.js';
@@ -53,6 +55,8 @@ export interface SwarmDriverLaunchSpec {
   cliId: string;
   cwd: string;
   policy: AgentSessionPolicy;
+  /** Members are always sandboxed workers: never unsandboxed access or a persisted "always" grant. */
+  executionScope: 'sandboxed-worker';
   /** The member's own Swarm MCP credentials; the token is redacted from everything the driver reports. */
   credentials: { url: string; token: string };
   approvedTools: string[];
@@ -380,7 +384,7 @@ export class SwarmService {
   async createSwarm(input: {
     title: string; objective: string; repoPath: string; targetBranch?: string; mode?: 'swarm' | 'teamwork';
     coordinatorSessionId?: string | null;
-    memberCeiling?: { policy: AgentSessionPolicy; network: boolean };
+    memberCeiling?: PermissionCeiling;
   }): Promise<SwarmSession> {
     const inspected = await inspectGitRepo(input.repoPath);
     if (!inspected.ok || !inspected.isGitRepo || !inspected.rootPath || !inspected.head) {
@@ -404,7 +408,7 @@ export class SwarmService {
       nextSeq: 1,
       coordinatorSessionId: input.coordinatorSessionId ?? null,
       coordinatorSeenSeq: 0,
-      ...(input.memberCeiling ? { memberCeiling: { ...input.memberCeiling } } : {}),
+      ...(input.memberCeiling ? { memberCeiling: structuredClone(input.memberCeiling) } : {}),
       plan: null,
       createdAt: at,
       updatedAt: at,
@@ -437,6 +441,7 @@ export class SwarmService {
         model: m.model,
         readOnly: m.readOnly,
         policy: effectiveMemberPolicy(session, m),
+        tier: memberTier(session, m),
         workspace: m.workspaceMode,
         worktreePath: m.worktreePath,
         channels: m.channels,
@@ -468,12 +473,12 @@ export class SwarmService {
    * Follows the coordinator conversation's tier and network. Members pick it up at their next turn
    * (a process started under the old tier is relaunched on the same conversation first).
    */
-  setMemberCeiling(swarmIdValue: string, ceiling: { policy: AgentSessionPolicy; network: boolean }): boolean {
+  setMemberCeiling(swarmIdValue: string, ceiling: PermissionCeiling): boolean {
     const session = this.store.getSession(swarmIdValue);
     const current = session?.memberCeiling;
-    if (!session || this.store.isReadOnly() || (current && current.policy === ceiling.policy && current.network === ceiling.network)) return false;
+    if (!session || this.store.isReadOnly() || (current && sameCeiling(current, ceiling) && (current.permission !== undefined || ceiling.permission === undefined))) return false;
     this.store.runMutation(() => {
-      session.memberCeiling = { ...ceiling };
+      session.memberCeiling = structuredClone(ceiling);
       session.updatedAt = this.iso();
     });
     this.changed(session.id, 'swarm:ceiling');
@@ -571,7 +576,7 @@ export class SwarmService {
     const brief = String(input.brief ?? '').trim();
     if (!brief) throw new OrchestrationError('invalid_argument', 'add 需要 brief。');
     const readOnly = input.readOnly === true;
-    if (!readOnly && session.memberCeiling?.policy === 'read-only') {
+    if (!readOnly && memberTier(session, { readOnly: false }) === 'read-only') {
       throw new OrchestrationError('operation_rejected', '主对话是只读权限，这个 Swarm 只能添加只读成员（readOnly=true）。');
     }
     if (input.policy !== undefined && !['read-only', 'workspace-write', 'full-auto'].includes(input.policy)) {
@@ -959,7 +964,7 @@ export class SwarmService {
     const network = memberNetwork(session, member);
     const driver = this.deps.launchDriver({
       swarmId: session.id, memberId: member.id, memberName: member.name, roleKind: member.roleKind, cliId: member.cliId,
-      cwd: member.cwd, policy, credentials: { url: this.deps.endpointUrl(), token },
+      cwd: member.cwd, policy, executionScope: 'sandboxed-worker', credentials: { url: this.deps.endpointUrl(), token },
       approvedTools: swarmApprovedTools(member.roleKind), requiredTool: SWARM_REQUIRED_TOOL, events,
     });
     rt = { driver, token, turnKey: null, needsPreamble: true, policy, network };
@@ -967,7 +972,7 @@ export class SwarmService {
     const roster = this.store.listMembers(session.id).filter((m) => m.state !== 'killed' && m.roleKind === 'member');
     const developerInstructions = member.roleKind === 'member' ? buildMemberPreamble(session, member, roster, effectiveMemberPolicy(session, member) === 'full-auto') : undefined;
     const open = (resumeSessionId?: string) => driver.open({
-      cwd: member.cwd, model: member.model, effort: member.effort, policy, network,
+      cwd: member.cwd, model: member.model, effort: member.effort, policy, network, executionScope: 'sandboxed-worker',
       ...(resumeSessionId ? { resumeSessionId } : {}),
       ...(developerInstructions ? { developerInstructions } : {}),
     });
@@ -1113,13 +1118,25 @@ export class SwarmService {
         return { decision: 'decline', reason: `Not allowed for Swarm members: ${boundary}. Do it another way inside your own worktree, or ask @coordinator on the board.` };
       }
     }
-    if (!member.readOnly && !confinedWriteProblem(facts, member.cwd)) return { decision: 'accept' };
+    const tier = session ? memberTier(session, member) : member.readOnly ? 'read-only' : 'ask';
     const key = grantKey(facts, request.toolInput);
-    if (key && member.grants?.includes(key)) {
+    if (key && !member.readOnly && member.grants?.includes(key)) {
+      // A one-time grant is the person's own answer, so it also covers person-only requests.
       this.store.runMutation(() => { member.grants = (member.grants ?? []).filter((g) => g !== key); });
       return { decision: 'accept' };
     }
-    if (session && effectiveMemberPolicy(session, member) === 'full-auto') {
+    if (request.personOnly) {
+      // Only the person answers these (e.g. a tool that needs their interaction); no tier auto-answers.
+      if (this.deps.onMemberRequest) return null;
+      const reason = 'only the person can answer this request';
+      if (session && key && member.roleKind === 'member' && !member.readOnly) this.recordGrantRequest(session, member, facts, request.toolInput, key, reason);
+      return { decision: 'decline', reason: `Not answered for Swarm members: ${reason}. The coordinator can ask the person to grant it once; carry on with the rest meanwhile.` };
+    }
+    // `accept-edits` and `autonomous` members get plain edits confined to their own worktree.
+    if ((tier === 'accept-edits' || tier === 'autonomous') && isFileWritePermissionTool(facts.toolName) && !confinedWriteProblem(facts, member.cwd)) {
+      return { decision: 'accept' };
+    }
+    if (session && tier === 'autonomous') {
       // Autonomous members: known worktree tools run; unknown external tools or disabled network are
       // refused and may be granted once by the person.
       const problem = autonomyProblem(facts, { worktreePath: member.cwd, repoRootPath: session.repoRootPath, network: memberNetwork(session, member) });

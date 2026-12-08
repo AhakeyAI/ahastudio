@@ -907,3 +907,100 @@ export function presentationPaths(paths: readonly unknown[] | undefined, blocked
   }
   return out;
 }
+
+// --- Sub-agent ceilings ---
+
+/**
+ * What a Swarm member or Workstream sub-agent may do without the person, least to most:
+ * `read-only` reads and plans; `ask` runs only the read-only whitelist; `accept-edits` also gets
+ * file edits confined to its own worktree; `autonomous` runs known worktree tools unasked. Every
+ * tier stays inside the worktree sandbox and the hard boundaries; none is unsandboxed.
+ */
+export const WORKER_AUTONOMY_TIERS = ['read-only', 'ask', 'accept-edits', 'autonomous'] as const;
+export type WorkerAutonomyTier = (typeof WORKER_AUTONOMY_TIERS)[number];
+
+/** The coordinator / Orchestrator permission members inherit as their ceiling. */
+export interface PermissionCeiling {
+  /** Legacy three-tier view kept for older snapshots and readers; derived from `permission`. */
+  policy: LegacySessionPolicy;
+  network: boolean;
+  /** Absent in snapshots written before the 5-choice model: `policy` is migrated on read. */
+  permission?: AgentPermissionState;
+}
+
+function tierForState(state: AgentPermissionState): WorkerAutonomyTier {
+  if (state.readOnly) return 'read-only';
+  switch (state.permissionMode) {
+    case 'full-access':
+    case 'auto': return 'autonomous';
+    case 'accept-edits': return 'accept-edits';
+    default: return 'ask';
+  }
+}
+
+function legacyPolicyForTier(tier: WorkerAutonomyTier): LegacySessionPolicy {
+  return tier === 'read-only' ? 'read-only' : tier === 'autonomous' ? 'full-auto' : 'workspace-write';
+}
+
+/** A per-agent cap: legacy tiers keep their meaning (`workspace-write` = confined edits, no autonomy). */
+function tierForCap(cap: unknown): WorkerAutonomyTier | null {
+  if (cap === 'read-only') return 'read-only';
+  if (cap === 'workspace-write') return 'accept-edits';
+  if (cap === 'full-auto') return 'autonomous';
+  if (isAgentPermissionChoice(cap)) return tierForState({ permissionMode: cap, readOnly: false });
+  return null;
+}
+
+function lowerTier(a: WorkerAutonomyTier, b: WorkerAutonomyTier): WorkerAutonomyTier {
+  return WORKER_AUTONOMY_TIERS.indexOf(a) <= WORKER_AUTONOMY_TIERS.indexOf(b) ? a : b;
+}
+
+/**
+ * The ceiling a running coordinator conversation grants its members: its effective (clamped,
+ * running) state, never its intent. A pick that has not landed yet (next turn or relaunch) counts
+ * as `ask` until the driver runs it, so a pending escalation never reaches members early. A
+ * conversation with no running driver yet uses its stored state, which is what it will launch with.
+ */
+export function snapshotRunningPermission(input: {
+  permission?: Partial<AgentPermissionState> | null;
+  policy?: unknown;
+  effectivePermission?: EffectivePermissionState | null;
+  network?: boolean;
+}): Required<PermissionCeiling> {
+  const intent = permissionStateFrom(input);
+  const running = input.effectivePermission;
+  let permission: AgentPermissionState = intent;
+  if (running) {
+    const landed = !running.pendingNextTurn && samePermissionState(running.requested, intent);
+    permission = landed
+      ? { permissionMode: running.effective.permissionMode, readOnly: running.effective.readOnly }
+      : { permissionMode: 'ask', readOnly: intent.readOnly || running.effective.readOnly };
+  }
+  const tier = tierForState(permission);
+  return { policy: legacyPolicyForTier(tier), network: input.network === true && !permission.readOnly, permission };
+}
+
+export function sameCeiling(a: PermissionCeiling | null | undefined, b: PermissionCeiling | null | undefined): boolean {
+  if (!a || !b) return a === b;
+  return a.policy === b.policy && a.network === b.network
+    && samePermissionState(permissionStateFrom(a), permissionStateFrom(b));
+}
+
+/**
+ * The tier one sub-agent works at: the ceiling (a legacy-only snapshot migrated losslessly),
+ * lowered by the agent's own read-only flag and cap, never raised by them.
+ */
+export function workerAutonomyTier(
+  ceiling: { policy?: unknown; permission?: Partial<AgentPermissionState> | null } | null | undefined,
+  agent: { readOnly?: boolean; policyCap?: unknown },
+): WorkerAutonomyTier {
+  if (agent.readOnly) return 'read-only';
+  const state = permissionStateFrom({ permission: ceiling?.permission ?? null, policy: ceiling?.policy ?? 'workspace-write' });
+  const tier = tierForState(state);
+  const cap = tierForCap(agent.policyCap);
+  return cap ? lowerTier(tier, cap) : tier;
+}
+
+export function legacyPolicyForWorkerTier(tier: WorkerAutonomyTier): LegacySessionPolicy {
+  return legacyPolicyForTier(tier);
+}

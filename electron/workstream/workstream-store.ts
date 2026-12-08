@@ -12,6 +12,7 @@ import {
 } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { driverCapabilities, normalizeDriverId } from '../agent-drivers/driver-capabilities.js';
+import { isAgentPermissionChoice } from '../orchestration/agent-permissions.js';
 import type { AgentSessionPolicy } from '../orchestration/agent-session-driver.js';
 import {
   VersionedSnapshotRepository,
@@ -752,6 +753,14 @@ export class WorkstreamStore {
     };
     if (!AGENT_POLICIES.has(merged.memberCeiling.policy)) {
       throw new WorkstreamError('invalid_argument', `无效的权限天花板：${String(merged.memberCeiling.policy)}`);
+    }
+    const permission = merged.memberCeiling.permission as unknown;
+    if (permission !== undefined) {
+      const state = permission && typeof permission === 'object' ? permission as Record<string, unknown> : null;
+      if (!state || !isAgentPermissionChoice(state.permissionMode) || typeof state.readOnly !== 'boolean') {
+        throw new WorkstreamError('invalid_argument', '无效的权限天花板（permission）。');
+      }
+      merged.memberCeiling = { ...merged.memberCeiling, permission: { permissionMode: state.permissionMode, readOnly: state.readOnly } };
     }
     if (!Number.isSafeInteger(merged.idleDormancyMs) || merged.idleDormancyMs < 0 ||
         !Number.isSafeInteger(merged.swarmMaxTurnsWarning) || merged.swarmMaxTurnsWarning < 1) {

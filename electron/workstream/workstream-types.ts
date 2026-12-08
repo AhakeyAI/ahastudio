@@ -1,4 +1,5 @@
 import type { AgentSessionPolicy } from '../orchestration/agent-session-driver.js';
+import type { PermissionCeiling } from '../orchestration/agent-permissions.js';
 
 /**
  * Workstreams platform domain model (docs/workstreams-plan-a-architecture.md §4.1). Every persisted
@@ -22,11 +23,11 @@ export interface WorkstreamRepoBinding {
 export interface WorkstreamAutonomyConfig {
   /** Writable code tasks always get their own worktree (I1). */
   isolateWritableTasks: boolean;
-  /** Permission ceiling inherited by sub-agents; fed to swarm-autonomy.ts. */
-  memberCeiling: {
-    policy: AgentSessionPolicy;
-    network: boolean;
-  };
+  /**
+   * Permission ceiling inherited by sub-agents, snapshotted from the Orchestrator's running
+   * permission; fed to swarm-autonomy.ts. Older snapshots carry only `policy`.
+   */
+  memberCeiling: PermissionCeiling;
   /** Mirrors S2.5 `settings.swarmAutoTeam` (default true). */
   autoTeamForComplexTasks: boolean;
   /** Mirrors S2.5 `settings.swarmAutoCleanup` (default true): clean up ended members' worktrees. */

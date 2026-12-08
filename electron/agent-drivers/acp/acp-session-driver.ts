@@ -908,13 +908,14 @@ export class AcpSessionDriver implements AgentSessionDriver {
     const allow = pick(['allow_once']);
     // The person may keep an "always" grant in a direct conversation, never for a sandboxed worker.
     const personAllow = allow ?? (this.scope === 'direct' ? pick(['allow_always']) : undefined);
-    const reject = pick(['reject_once', 'reject_always']);
+    // A sandboxed worker's answers never persist: no "always" option in either direction.
+    const reject = pick(this.scope === 'direct' ? ['reject_once', 'reject_always'] : ['reject_once']);
     const select = (option: Obj | undefined) => (option ? { outcome: { outcome: 'selected', optionId: option.optionId } } : cancelled);
     // The role's Aha tools never wait on a prompt, read-only included: report_done must always work.
     // Other Aha tools go to the person in every tier but full-auto, which refuses them.
     const aha = claimed ? null : this.ahaDecision(object(request.toolCall));
     // An agent that offers only "always" for its own Aha tool still gets the contract tool approved.
-    const ahaAllow = allow ?? pick(['allow_always']);
+    const ahaAllow = allow ?? (this.scope === 'direct' ? pick(['allow_always']) : undefined);
     if (aha === 'allow' && ahaAllow) return select(ahaAllow);
     if (aha === 'deny') {
       this.timeline(turn, { type: 'notice', level: 'warning', text: '完全自动模式：已拒绝一次需要人工确认的 Aha 编排操作' });

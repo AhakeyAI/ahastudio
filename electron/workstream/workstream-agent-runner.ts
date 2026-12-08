@@ -36,7 +36,8 @@ import {
   type WorkerTimelineSnapshot,
 } from '../orchestration/worker-timeline.js';
 import { prepareWorkerWorktreePlacement, removeOwnedWorkerWorktree } from '../orchestration/worker-worktree-placement.js';
-import { autonomyProblem, effectiveMemberPolicy, hardBoundaryProblem, memberNetwork } from '../swarm/swarm-autonomy.js';
+import type { WorkerAutonomyTier } from '../orchestration/agent-permissions.js';
+import { autonomyProblem, effectiveMemberPolicy, hardBoundaryProblem, memberNetwork, memberTier } from '../swarm/swarm-autonomy.js';
 import type { SwarmMember, SwarmSession } from '../swarm/swarm-types.js';
 import { workstreamToolsForRole } from './workstream-permissions.js';
 import { ORCHESTRATOR_FORBIDDEN_CLIS, type NewAgentInput, type WorkstreamStore } from './workstream-store.js';
@@ -71,8 +72,13 @@ function autonomyShapes(autonomy: WorkstreamAutonomyConfig, agent: PolicyInputs)
 }
 
 /** The tier a sub-agent works at: the Workstream ceiling, only ever lowered by the agent's `policyCap` (I3). */
+export function resolveAgentTier(autonomy: WorkstreamAutonomyConfig, agent: PolicyInputs): WorkerAutonomyTier {
+  const { session, member } = autonomyShapes(autonomy, agent);
+  return memberTier(session, member);
+}
+
+/** The legacy three-tier view of `resolveAgentTier`. */
 export function resolveAgentPolicy(autonomy: WorkstreamAutonomyConfig, agent: PolicyInputs): AgentSessionPolicy {
-  if (agent.readOnly || autonomy.memberCeiling.policy === 'read-only') return 'read-only';
   const { session, member } = autonomyShapes(autonomy, agent);
   return effectiveMemberPolicy(session, member);
 }
@@ -108,6 +114,8 @@ export interface WorkstreamDriverLaunchSpec {
   cwd: string;
   policy: AgentSessionPolicy;
   network: boolean;
+  /** Sub-agents are always sandboxed workers: never unsandboxed access or a persisted "always" grant. */
+  executionScope: 'sandboxed-worker';
   /** The agent's own Workstream MCP credentials; the token is redacted from everything the driver reports. */
   credentials: { url: string; token: string };
   approvedTools: string[];
@@ -250,6 +258,7 @@ interface HeldRequest {
 
 const MAX_RECENT_TIMELINE = 20;
 const MAX_RECENT_REQUESTS = 20;
+const PERSON_ONLY_REASON = 'only the person can answer this request';
 const READ_ONLY_POLICY: PermissionPolicySettings = { whitelistReadOnly: true, whitelistVerification: false, unattended: false, autoDenyAlertThreshold: 0 };
 const QUESTION_GUIDANCE = 'Workstream sub-agents do not ask the person directly. Send the question to the Orchestrator with SendMessage and carry on with what does not depend on it.';
 
@@ -622,7 +631,7 @@ export class WorkstreamAgentRunner {
     try {
       driver = this.deps.launchDriver({
         workstreamId: workstream.id, agentId: agent.id, handle: agent.handle, role, cliId: agent.cliId, cwd: agent.cwd,
-        policy: driverPolicy, network, credentials, approvedTools: [...workstreamToolsForRole(role)],
+        policy: driverPolicy, network, executionScope: 'sandboxed-worker', credentials, approvedTools: [...workstreamToolsForRole(role)],
         requiredTool: 'SendMessage',
         developerInstructions: this.preamble(workstream, agent, policy), resumeSessionId, events,
       });
@@ -640,7 +649,7 @@ export class WorkstreamAgentRunner {
 
   private openRuntime(rt: AgentRuntime, workstream: Workstream, agent: WorkstreamAgent, policy: AgentSessionPolicy, resumeSessionId: string | null): Promise<string> {
     return rt.driver.open({
-      cwd: agent.cwd, model: agent.model, effort: agent.effort, policy: rt.policy, network: rt.network,
+      cwd: agent.cwd, model: agent.model, effort: agent.effort, policy: rt.policy, network: rt.network, executionScope: 'sandboxed-worker',
       developerInstructions: this.preamble(workstream, agent, policy),
       ...(resumeSessionId ? { resumeSessionId } : {}),
     });
@@ -898,7 +907,7 @@ export class WorkstreamAgentRunner {
    * boundaries (outside the own worktree, main checkout / sibling worktrees, host-owned Git steps,
    * sandbox escalation) are declined at every tier and can never be granted.
    */
-  permissionVerdict(workstream: Workstream, agent: WorkstreamAgent, facts: PermissionRequestFacts, toolInput?: string):
+  permissionVerdict(workstream: Workstream, agent: WorkstreamAgent, facts: PermissionRequestFacts, toolInput?: string, personOnly = false):
     | { kind: 'accept' }
     | { kind: 'decline'; reason: string; hard: boolean }
     | { kind: 'hold'; reason: string; key: string | null } {
@@ -906,21 +915,30 @@ export class WorkstreamAgentRunner {
     const boundary = hardBoundaryProblem(facts, { worktreePath: agent.cwd, repoRootPath });
     if (boundary) return { kind: 'decline', reason: boundary, hard: true };
     const key = grantKey(facts, toolInput);
+    const tier = resolveAgentTier(workstream.autonomy, agent);
     if (agent.readOnly) {
       if (isFileWritePermissionTool(facts.toolName)) return { kind: 'decline', reason: 'this agent is read-only', hard: true };
+      if (personOnly) return { kind: 'hold', reason: PERSON_ONLY_REASON, key };
       const verdict = evaluatePermissionRequest(facts, { settings: READ_ONLY_POLICY, worktreePath: agent.cwd, verificationCommands: [] });
       return verdict.decision === 'allow' ? { kind: 'accept' } : { kind: 'hold', reason: verdict.reason, key };
     }
     const grants = this.grants.get(agent.id);
     if (key && grants?.has(key)) {
+      // A one-time grant is the person's own answer, so it also covers person-only requests.
       grants.delete(key);
       return { kind: 'accept' };
     }
-    if (resolveAgentPolicy(workstream.autonomy, agent) === 'full-auto') {
+    // Only the person answers these (e.g. a tool that needs their interaction); no tier auto-answers.
+    if (personOnly) return { kind: 'hold', reason: PERSON_ONLY_REASON, key };
+    if (tier === 'read-only' && isFileWritePermissionTool(facts.toolName)) {
+      return { kind: 'hold', reason: 'the Workstream ceiling is read-only', key };
+    }
+    if (tier === 'autonomous') {
       const problem = autonomyProblem(facts, { worktreePath: agent.cwd, repoRootPath, network: resolveAgentNetwork(workstream.autonomy, agent) });
       return problem ? { kind: 'hold', reason: problem, key } : { kind: 'accept' };
     }
-    if (!confinedWriteProblem(facts, agent.cwd)) return { kind: 'accept' };
+    // `accept-edits`: plain file edits confined to the agent's own worktree; nothing else.
+    if (tier === 'accept-edits' && isFileWritePermissionTool(facts.toolName) && !confinedWriteProblem(facts, agent.cwd)) return { kind: 'accept' };
     const verdict = evaluatePermissionRequest(facts, { settings: READ_ONLY_POLICY, worktreePath: agent.cwd, verificationCommands: [] });
     return verdict.decision === 'allow' ? { kind: 'accept' } : { kind: 'hold', reason: verdict.reason, key };
   }
@@ -934,7 +952,7 @@ export class WorkstreamAgentRunner {
     }
     if (!workstream || !agent || agent.archived) return { decision: 'decline', reason: 'agent is archived' };
     const facts = permissionFactsFromRuntime(approvalToolName(request.method), request);
-    const verdict = this.permissionVerdict(workstream, agent, facts, request.toolInput);
+    const verdict = this.permissionVerdict(workstream, agent, facts, request.toolInput, request.personOnly === true);
     if (verdict.kind === 'accept') return { decision: 'accept' };
     if (verdict.kind === 'decline') {
       this.bumpTimeline(agentId, `host declined ${facts.toolName}: ${verdict.reason}`);

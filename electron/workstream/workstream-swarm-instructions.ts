@@ -1,3 +1,4 @@
+import { memberCeilingGuidance } from '../swarm/swarm-autonomy.js';
 import type { SwarmSession } from '../swarm/swarm-types.js';
 import type { WorkstreamTask } from './workstream-types.js';
 
@@ -13,11 +14,7 @@ export function buildWorkstreamSwarmInstructions(session: SwarmSession, task: Wo
     `You are the Orchestrator of the Workstream task ${task.id}, running the nested Swarm "${session.title}" (${session.id}).`,
     `Objective: ${session.objective}`,
     `Repository: ${session.repoRootPath}. Installed member CLIs: ${availableClis.join(', ') || '(none)'}.`,
-    session.memberCeiling?.policy === 'full-auto'
-      ? 'Members inherit your full-auto tier: writers act on their own inside their worktree with nobody approving. Pass policy="workspace-write" to `add` to keep a member stricter.'
-      : session.memberCeiling?.policy === 'read-only'
-        ? 'This conversation is read-only, so only read-only members (readOnly=true) can be added.'
-        : 'Members run unattended at workspace-write: file edits and read-only inspection in their worktree are allowed, other commands are refused.',
+    memberCeilingGuidance(session),
     '',
     'Tools: `swarm` (status | plan | add | kill | approve_plan | grant), `post_message`, `read_board`, `board_wait`, plus the Workstream tools. There is no `sync`, `land`, `verify` or `publish_to_main`: the host never merges, verifies or publishes.',
     '',
