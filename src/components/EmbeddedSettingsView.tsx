@@ -1,0 +1,79 @@
+import { ArrowLeft } from 'lucide-react';
+import { useEffect, useRef } from 'react';
+import { requestHideBrowser } from '../lib/browser-store';
+import type { SettingsSection } from '../types';
+import { AppearanceSettingsPanel } from './AppearanceSettingsPanel';
+import { CliAgentSettingsPanel } from './CliAgentSettingsPanel';
+import { SETTINGS_SECTIONS } from './SettingsWindow';
+import { TerminalSettingsPanel } from './TerminalSettingsPanel';
+import { VoiceInputSettingsPanel, type VoiceLockController } from './VoiceInputSettingsPanel';
+import { ShortcutChip } from './ui';
+import './settings-window.css';
+
+/**
+ * Settings shown inside the main window, below the titlebar. Esc or the back button returns to the
+ * workspace; overlays (menus, dialogs) keep their own Esc.
+ */
+export function EmbeddedSettingsView({
+  section,
+  onSectionChange,
+  onClose,
+  voiceLock,
+}: {
+  section: SettingsSection;
+  onSectionChange: (section: SettingsSection) => void;
+  onClose: () => void;
+  voiceLock: VoiceLockController;
+}) {
+  const rootRef = useRef<HTMLDivElement>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  // The native browser view paints above all HTML, so it must hide while settings cover the stage.
+  useEffect(() => requestHideBrowser(), []);
+
+  useEffect(() => {
+    rootRef.current?.querySelector<HTMLElement>('.settings-nav button[aria-current="page"]')?.focus({ preventScroll: true });
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+      const target = event.target instanceof Element ? event.target : null;
+      // Menus, popovers and dialogs portal outside this view and close themselves first.
+      if (target && !rootRef.current?.contains(target) && target !== document.body) return;
+      if (document.querySelector('[role="dialog"], [role="alertdialog"]')) return;
+      event.preventDefault();
+      onCloseRef.current();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  return (
+    <div className="settings-window is-embedded" ref={rootRef} role="region" aria-label="设置">
+      <nav className="settings-nav" aria-label="设置分区">
+        <button type="button" className="settings-back" onClick={onClose}>
+          <ArrowLeft size={14} aria-hidden="true" />
+          <span>返回工作区</span>
+          <ShortcutChip keys={['Esc']} />
+        </button>
+        <h1 className="settings-nav-title">设置</h1>
+        {SETTINGS_SECTIONS.map((item) => (
+          <button
+            key={item.id}
+            type="button"
+            className={section === item.id ? 'is-active' : undefined}
+            aria-current={section === item.id ? 'page' : undefined}
+            onClick={() => onSectionChange(item.id)}
+          >
+            {item.label}
+          </button>
+        ))}
+      </nav>
+      <main className="settings-content scrollbar-editor">
+        {section === 'appearance' && <AppearanceSettingsPanel />}
+        {section === 'terminal' && <TerminalSettingsPanel />}
+        {section === 'voice-input' && <VoiceInputSettingsPanel voiceLock={voiceLock} />}
+        {section === 'cli-agents' && <CliAgentSettingsPanel />}
+      </main>
+    </div>
+  );
+}

@@ -1024,9 +1024,9 @@ export function formatPersistenceHealthMessage(
   const subject = source === 'workstream' ? 'Workstream 快照' : '编排状态';
   if (health.status === 'read_only' && health.readOnlyReason === 'newer_snapshot') {
     if (health.historyAvailable === false) {
-      return `${subject}来自更新版本的 AhaStation（v${health.snapshotVersion ?? '?'}，当前支持 v${health.supportedVersion}），已降级为只读模式；该文件与当前版本不兼容，无法显示历史。请升级到最新版本。`;
+      return `${subject}来自更新版本的 AhaStudio（v${health.snapshotVersion ?? '?'}，当前支持 v${health.supportedVersion}），已降级为只读模式；该文件与当前版本不兼容，无法显示历史。请升级到最新版本。`;
     }
-    return `${subject}来自更新版本的 AhaStation（v${health.snapshotVersion ?? '?'}，当前支持 v${health.supportedVersion}），已降级为只读模式：可以查看历史，不能派发或修改。请升级到最新版本。`;
+    return `${subject}来自更新版本的 AhaStudio（v${health.snapshotVersion ?? '?'}，当前支持 v${health.supportedVersion}），已降级为只读模式：可以查看历史，不能派发或修改。请升级到最新版本。`;
   }
   if (health.status === 'read_only' && health.readOnlyReason === 'migration_failed') {
     return `${subject}升级失败，已进入只读模式，原文件未改动。`;

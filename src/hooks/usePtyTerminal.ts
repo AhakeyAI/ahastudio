@@ -10,7 +10,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
-import { TERMINAL_MIN_CONTRAST_RATIO, TERMINAL_THEMES } from '../lib/terminal-appearance';
+import { TERMINAL_MIN_CONTRAST_RATIO } from '../lib/terminal-appearance';
 import { terminalSessionStore } from '../lib/terminal-session-store';
 
 export interface PtyTerminalHandle {
@@ -57,7 +57,7 @@ export function usePtyTerminal(opts: PtyTerminalHandle) {
       cursorInactiveStyle: 'outline',
       scrollback: 5000,
       fontSize: terminalSessionStore.getFontSize(),
-      theme: TERMINAL_THEMES[initialAppearance],
+      theme: terminalSessionStore.getTerminalTheme(),
       minimumContrastRatio: TERMINAL_MIN_CONTRAST_RATIO[initialAppearance],
     });
     const fitAddon = new FitAddon();
@@ -65,14 +65,14 @@ export function usePtyTerminal(opts: PtyTerminalHandle) {
     term.open(container);
     fitAddon.fit();
 
-    let lastAppearance = initialAppearance;
+    let lastTheme = terminalSessionStore.getTerminalTheme();
     let lastFontSize = terminalSessionStore.getFontSize();
     const unsubscribeAppearance = terminalSessionStore.subscribe(() => {
-      const nextAppearance = terminalSessionStore.getAppearance();
-      if (nextAppearance !== lastAppearance) {
-        lastAppearance = nextAppearance;
-        term.options.theme = TERMINAL_THEMES[nextAppearance];
-        term.options.minimumContrastRatio = TERMINAL_MIN_CONTRAST_RATIO[nextAppearance];
+      const nextTheme = terminalSessionStore.getTerminalTheme();
+      if (nextTheme !== lastTheme) {
+        lastTheme = nextTheme;
+        term.options.theme = nextTheme;
+        term.options.minimumContrastRatio = TERMINAL_MIN_CONTRAST_RATIO[terminalSessionStore.getAppearance()];
       }
       const nextFontSize = terminalSessionStore.getFontSize();
       if (nextFontSize !== lastFontSize) {

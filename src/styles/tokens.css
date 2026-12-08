@@ -18,7 +18,7 @@
 :root[data-appearance="light"] {
   color-scheme: light;
 
-  /* ---- Seeds (Catppuccin custom light) ---- */
+  /* ---- Seeds (Catppuccin custom light). src/lib/visual-style.ts may override them inline on <html>. ---- */
   --seed-accent: #8839EF;
   --seed-bg: #F2F5EF;
   --seed-fg: #4C4F69;
@@ -38,9 +38,11 @@
 
   /* ---- Ink ---- */
   --ink-primary: var(--seed-fg);
-  --ink-strong: #36384E;
-  --ink-muted: #6C6F85;
-  --ink-faint: #8C8FA1;
+  /* Derived from the seeds so presets and custom seeds keep a coherent ink ramp
+     (with the Catppuccin seeds these land within a few units of Latte's text / subtext / overlay). */
+  --ink-strong: color-mix(in srgb, var(--seed-fg) 72%, black);
+  --ink-muted: color-mix(in srgb, var(--seed-fg) 80%, var(--seed-bg));
+  --ink-faint: color-mix(in srgb, var(--seed-fg) 60%, var(--seed-bg));
 
   /* ---- Accent ---- */
   --accent: var(--seed-accent);
@@ -104,17 +106,17 @@
   --bg-selected: color-mix(in srgb, var(--seed-fg) 12%, transparent);
   --bg-code: color-mix(in srgb, #000000 14%, var(--bg-canvas));
 
-  --ink-strong: #E6ECFF;
-  --ink-muted: #A6ADC8;
-  --ink-faint: #7F849C;
+  --ink-strong: color-mix(in srgb, var(--seed-fg) 50%, white);
+  --ink-muted: color-mix(in srgb, var(--seed-fg) 78%, var(--seed-bg));
+  --ink-faint: color-mix(in srgb, var(--seed-fg) 55%, var(--seed-bg));
 
-  --accent-ink: #1E1E2E;
+  --accent-ink: var(--seed-bg);
   --accent-hover: color-mix(in srgb, var(--accent) 86%, #FFFFFF);
   --accent-soft: color-mix(in srgb, var(--accent) 16%, var(--bg-canvas));
   --accent-text: var(--accent);
 
-  --border-subtle: rgb(205 214 244 / 0.09);
-  --border-strong: rgb(205 214 244 / 0.18);
+  --border-subtle: color-mix(in srgb, var(--seed-fg) 9%, transparent);
+  --border-strong: color-mix(in srgb, var(--seed-fg) 18%, transparent);
 
   --status-success: #A6E3A1;
   --status-warning: #F9E2AF;
@@ -125,7 +127,7 @@
   --shadow-xs: 0 1px 2px rgb(0 0 0 / 0.32);
   --shadow-floating: 0 12px 32px rgb(0 0 0 / 0.48), 0 2px 8px rgb(0 0 0 / 0.28);
 
-  --tooltip-bg: #313244;
+  --tooltip-bg: color-mix(in srgb, var(--seed-fg) 14%, var(--seed-bg));
   --tooltip-ink: var(--ink-strong);
   --tooltip-border: var(--border-strong);
 
@@ -148,6 +150,11 @@
   --status-warning-ink: color-mix(in srgb, var(--status-warning) 62%, var(--ink-strong));
   --status-danger-ink: color-mix(in srgb, var(--status-danger) 86%, var(--ink-strong));
   --status-info-ink: color-mix(in srgb, var(--status-info) 86%, var(--ink-strong));
+
+  /* ---- Window chrome ---- */
+  --titlebar-height: 36px;
+  /* macOS traffic lights sit inside the titlebar; this keeps controls clear of them. */
+  --titlebar-leading-inset: 0px;
 
   /* ---- Shape ---- */
   --radius-xs: 4px;

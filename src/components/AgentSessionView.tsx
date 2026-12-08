@@ -8,6 +8,7 @@ import { summarizeUsage, type UsageSummary } from '../lib/usage-limits';
 import type { GoalCommandAction } from '../lib/composer-slash-commands';
 import { effortLabel } from '../lib/composer-tokens';
 import { composerDrafts } from '../lib/composer-drafts';
+import { composerTargets } from '../lib/composer-targets';
 import { createSessionFileLinkChecker } from '../lib/session-file-link-checker';
 import { folderName } from '../lib/session-title';
 import { selectTurnAnswerItemIds } from '../lib/session-turn-model';
@@ -85,6 +86,7 @@ export function AgentSessionView({ win, onNotify }: { win: StageWindow; onNotify
   const editMessage = useCallback((text: string) => composerRef.current?.fill(text), []);
   const appendMessage = useCallback((text: string) => composerRef.current?.append(text), []);
   const canEdit = Boolean(sessionId) && alive;
+  useEffect(() => (canEdit ? composerTargets.register(win.id, { append: appendMessage }) : undefined), [canEdit, win.id, appendMessage]);
   // A conversation just launched from a menu or dialog takes the keyboard once it can accept input.
   useEffect(() => {
     if (!canEdit || !composerFocusRequests.consume(win.workerId)) return;

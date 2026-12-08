@@ -6,6 +6,8 @@
 
 export type WorkspaceShortcut =
   | 'quick-jump'
+  | 'open-settings'
+  | 'toggle-sidebar'
   | 'new-conversation'
   | 'toggle-right-panel'
   | 'prev-tab'
@@ -43,6 +45,15 @@ export function resolveWorkspaceShortcut(event: ShortcutKeyEvent, ctx: ShortcutC
   const key = event.key.toLowerCase();
   const mod = ctx.mac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
 
+  // Ctrl+, has no meaning in shells or editors, so settings open from anywhere.
+  if (mod && !event.shiftKey && !event.altKey && event.key === ',') return 'open-settings';
+
+  if (mod && !event.shiftKey && !event.altKey && key === 'b') {
+    // Ctrl+B is readline's back-char and the tmux prefix; only ⌘B is free inside a terminal.
+    if (ctx.inTerminal && !ctx.mac) return null;
+    return 'toggle-sidebar';
+  }
+
   if (mod && !event.shiftKey && !event.altKey && (key === 'k' || key === 'n')) {
     // Ctrl+K / Ctrl+N are readline and editor keys inside a shell; only ⌘ is free there.
     if (ctx.inTerminal && !ctx.mac) return null;
@@ -61,6 +72,26 @@ export function resolveWorkspaceShortcut(event: ShortcutKeyEvent, ctx: ShortcutC
   if (event.key === '[' || event.key === '{') return 'prev-pane';
   if (event.key === ']' || event.key === '}') return 'next-pane';
   return null;
+}
+
+export type OverlayShortcutAction = 'close-overlay' | 'dismiss-and-run' | 'blocked';
+
+/**
+ * While an embedded view (settings) covers the stage: Mod+, toggles back to the workspace, keys that
+ * open something new dismiss the view first so the result is visible, and keys that act on the
+ * hidden tab, pane or sidebar do nothing.
+ */
+export function overlayShortcutAction(shortcut: WorkspaceShortcut): OverlayShortcutAction {
+  switch (shortcut) {
+    case 'open-settings':
+      return 'close-overlay';
+    case 'quick-jump':
+    case 'new-conversation':
+    case 'toggle-right-panel':
+      return 'dismiss-and-run';
+    default:
+      return 'blocked';
+  }
 }
 
 /** Reads the focus context from the event target. */

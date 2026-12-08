@@ -630,7 +630,8 @@ test('StageWindowStore splitPane inherits live OSC 7 CWD and closePane closes on
   const sessionUrl = `data:text/javascript;base64,${Buffer.from(tsModUrl).toString('base64')}`;
   const storeSource = (await readFile(join(rootDir, 'src/lib/terminal-session-store.ts'), 'utf8'))
     .replace("'./terminal-session'", JSON.stringify(sessionUrl))
-    .replace("'./terminal-appearance'", JSON.stringify(appearanceUrl));
+    .replace("'./terminal-appearance'", JSON.stringify(appearanceUrl))
+    .replace("'./visual-style'", JSON.stringify(await loadRendererTsModule(join(rootDir, 'src/lib/visual-style.ts'))));
   const storeUrl = `data:text/javascript;base64,${Buffer.from(
     ts.transpileModule(storeSource, {
       compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },

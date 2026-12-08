@@ -26,18 +26,28 @@
 .ws-status.ws-tone-canceled { text-decoration: line-through; }
 
 /* Sidebar switcher */
-.ws-switcher { position: relative; margin: 0 0 8px; }
-.ws-switcher-trigger { display: flex; align-items: center; gap: 8px; width: 100%; padding: 7px 10px; border: 1px solid var(--ws-line); border-radius: var(--ws-r); background: var(--ws-raised); color: var(--ws-ink); font: inherit; font-size: 13px; text-align: left; cursor: pointer; }
-.ws-switcher-trigger:hover { border-color: var(--ws-line-strong); }
+.ws-switcher { position: relative; display: flex; flex-direction: column; gap: 2px; margin: 0 0 6px; }
+.ws-switcher-trigger { display: flex; align-items: center; gap: 8px; width: 100%; height: 32px; padding: 0 8px; border: 1px solid var(--ws-line); border-radius: var(--radius-sm); background: var(--ws-raised); color: var(--ws-ink); font: inherit; font-size: var(--fs-dense); text-align: left; cursor: pointer; transition: border-color var(--dur-fast) var(--ease-standard); }
+.ws-switcher-trigger:hover, .ws-switcher-trigger[data-state="open"] { border-color: var(--ws-line-strong); }
+.ws-switcher-trigger:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
+.ws-switcher-chevron { flex: none; color: var(--ws-muted); }
 .ws-switcher-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
-.ws-badge { display: inline-flex; align-items: center; justify-content: center; min-width: 18px; height: 18px; padding: 0 5px; border-radius: 9px; font-size: 11px; font-weight: 600; background: var(--ws-surface); color: var(--ws-muted); }
-.ws-badge.is-attention { background: var(--ws-accent); color: var(--accent-ink); }
-.ws-switcher-menu { position: absolute; z-index: 30; top: calc(100% + 4px); left: 0; right: 0; padding: 4px; border: 1px solid var(--ws-line-strong); border-radius: var(--ws-r); background: var(--ws-raised); box-shadow: var(--shadow-floating); max-height: 60vh; overflow: auto; }
-.ws-switcher-item { display: flex; align-items: center; gap: 8px; width: 100%; padding: 6px 8px; border: 0; border-radius: 6px; background: transparent; color: var(--ws-ink); font: inherit; font-size: 13px; text-align: left; cursor: pointer; }
-.ws-switcher-item:hover, .ws-switcher-item.is-active { background: var(--ws-surface); }
-.ws-switcher-item small { color: var(--ws-faint); font-size: 11.5px; }
-.ws-switcher-sep { height: 1px; margin: 4px 2px; background: var(--ws-line); }
-.ws-switcher-actions { display: flex; gap: 6px; margin-top: 6px; }
+.ws-badge { display: inline-flex; align-items: center; justify-content: center; min-width: 18px; height: 18px; padding: 0 5px; border-radius: 9px; font-size: var(--fs-label); font-weight: 600; background: var(--bg-hover); color: var(--ink-muted); font-variant-numeric: tabular-nums; flex: none; }
+.ws-badge.is-attention { background: var(--accent); color: var(--accent-ink); }
+/* The menu is portaled out of .ws-ui, so it reads the base tokens. */
+.ws-switcher-menu { min-width: max(var(--radix-dropdown-menu-trigger-width), 220px); max-height: 60vh; overflow: auto; }
+.ws-switcher-item { gap: 8px; }
+.ws-switcher-item .ws-switcher-title { font-weight: 500; }
+.ws-switcher-item small { color: var(--ink-faint); font-size: var(--fs-label); white-space: nowrap; }
+
+/* Fixed Orchestrator row under the switcher. */
+.ws-orchestrator-row { display: flex; align-items: center; gap: 8px; width: 100%; height: 30px; padding: 0 8px; border-radius: var(--radius-sm); color: var(--ws-ink); font-size: var(--fs-dense); text-align: left; transition: background-color var(--dur-fast) var(--ease-standard); }
+.ws-orchestrator-row:hover:not(:disabled) { background: var(--bg-hover-subtle); }
+.ws-orchestrator-row.is-current { background: var(--bg-selected); color: var(--ink-strong); }
+.ws-orchestrator-row:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
+.ws-orchestrator-row[aria-busy] { cursor: progress; }
+.ws-orchestrator-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
+.ws-live-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--status-success); flex: none; }
 .ws-btn { display: inline-flex; align-items: center; gap: 5px; padding: 4px 10px; border: 1px solid var(--ws-line-strong); border-radius: 6px; background: var(--ws-raised); color: var(--ws-ink); font: inherit; font-size: 12px; cursor: pointer; }
 .ws-btn:hover:not(:disabled) { border-color: var(--ws-ink); }
 .ws-btn:disabled { opacity: 0.5; cursor: default; }

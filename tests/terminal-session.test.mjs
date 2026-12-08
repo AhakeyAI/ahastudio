@@ -94,8 +94,10 @@ const sessionUrl = moduleUrl('const {Terminal, FitAddon, Unicode11Addon} = globa
   + sessionSource.replace(/^import .*;\r?\n/gm, ''));
 const { TerminalSession } = await import(sessionUrl);
 const storeSource = await readFile(new URL('../src/lib/terminal-session-store.ts', import.meta.url), 'utf8');
+const visualStyleUrl = moduleUrl(await readFile(new URL('../src/lib/visual-style.ts', import.meta.url), 'utf8'));
 const storeUrl = moduleUrl(storeSource.replace("'./terminal-session'", JSON.stringify(sessionUrl))
-  .replace("'./terminal-appearance'", JSON.stringify(appearanceUrl)));
+  .replace("'./terminal-appearance'", JSON.stringify(appearanceUrl))
+  .replace("'./visual-style'", JSON.stringify(visualStyleUrl)));
 const { terminalSessionStore } = await import(storeUrl);
 globalThis.__browserTest = { setVisible: async () => {} };
 const stageSource = (await readFile(new URL('../src/lib/stage-window-store.ts', import.meta.url), 'utf8'))

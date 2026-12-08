@@ -3,6 +3,7 @@
 // Swap-lock pattern ported from Orca src/renderer/src/app-shell/appearance/document-theme.ts (MIT).
 
 import type { TerminalAppearance } from './terminal-appearance';
+import { applySeedsToDocument, canvasColors, resolveSeeds, visualStyleStore } from './visual-style';
 
 export const THEME_TRANSITION_DISABLED_CLASS = 'theme-transition-disabled';
 
@@ -24,6 +25,30 @@ export function applyDocumentAppearance(appearance: TerminalAppearance, root: HT
 }
 
 export function bindDocumentAppearance(source: AppearanceSource): () => void {
-  applyDocumentAppearance(source.getAppearance());
-  return source.subscribe(() => applyDocumentAppearance(source.getAppearance()));
+  let lastCanvas = '';
+  let lastSeeds: { appearance: TerminalAppearance; style: unknown } | null = null;
+  const apply = () => {
+    const appearance = source.getAppearance();
+    const style = visualStyleStore.getState();
+    // The source notifies on every terminal state change; only touch the root when it matters.
+    if (lastSeeds?.appearance === appearance && lastSeeds.style === style) return;
+    lastSeeds = { appearance, style };
+    // Seeds land before data-appearance flips so the swap repaints once with the final palette.
+    applySeedsToDocument(resolveSeeds(style, appearance), document.documentElement);
+    applyDocumentAppearance(appearance);
+    const canvas = canvasColors(style);
+    const key = `${canvas.light}|${canvas.dark}`;
+    if (key !== lastCanvas) {
+      lastCanvas = key;
+      // The main process paints this before the renderer on the next launch (no startup flash).
+      void window.vibeMeet?.windowControls?.setCanvasColors?.(canvas)?.catch(() => {});
+    }
+  };
+  apply();
+  const offAppearance = source.subscribe(apply);
+  const offStyle = visualStyleStore.subscribe(apply);
+  return () => {
+    offAppearance();
+    offStyle();
+  };
 }

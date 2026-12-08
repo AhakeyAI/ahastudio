@@ -7,16 +7,21 @@ import {
   useRef,
   useState,
   useSyncExternalStore,
+  type ButtonHTMLAttributes,
   type CSSProperties,
+  type DragEvent,
+  type MouseEvent as ReactMouseEvent,
   type ReactNode,
 } from 'react';
 import {
   ArrowLeft,
+  ChevronRight,
   Columns2,
   Equal,
   FolderOpen,
   FolderPlus,
   MessageSquarePlus,
+  MoreHorizontal,
   PanelLeft,
   PanelRight,
   Plus,
@@ -77,12 +82,37 @@ import { WorkstreamSidebarSwitcher } from './workstream/WorkstreamSidebarSwitche
 import { NewConversationModal, lastNewConversationTab } from './launcher/NewConversationModal';
 import { QuickJumpPalette } from './launcher/QuickJumpPalette';
 import { WorkspaceLanding } from './launcher/WorkspaceLanding';
-import { Tooltip, TooltipContent, TooltipTrigger } from './ui';
-import { launcherCatalog } from '../lib/launcher-catalog';
-import { composerFocusRequests, launchDesktopSession } from '../lib/launch-actions';
+import {
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuTrigger,
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuTrigger,
+  formatShortcut,
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from './ui';
+import { canLaunchAgent, launcherAgents, launcherCatalog, launcherPrefs, resolveDefaultAgent, type LauncherAgent } from '../lib/launcher-catalog';
+import { composerFocusRequests, launchDesktopSession, launchTerminalAgent } from '../lib/launch-actions';
+import {
+  isProjectCollapsed,
+  projectBindAction,
+  readCollapsedProjects,
+  readSidebarCollapsed,
+  readSidebarWidth,
+  toggleCollapsedProject,
+  writeCollapsedProjects,
+  writeSidebarCollapsed,
+  writeSidebarWidth,
+} from '../lib/sidebar-layout';
+import { SidebarResizeHandle } from './sidebar/SidebarResizeHandle';
+import { ProjectContextItems, ProjectDropdownItems, type ProjectMenuModel } from './sidebar/ProjectRowMenu';
+import { toggleWindowMaximize, windowChromeKind, WindowControls } from './shell/WindowControls';
 import { uniqueFolders, type NewConversationRequest, type NewConversationTab } from '../lib/new-conversation-model';
 import { internalOrchestratorCwds, isInternalFolder, rememberProjectDirectory } from '../lib/project-directories';
-import { resolveWorkspaceShortcut, shortcutFocusContext, type WorkspaceShortcut } from '../lib/workspace-shortcuts';
+import { overlayShortcutAction, resolveWorkspaceShortcut, shortcutFocusContext, type WorkspaceShortcut } from '../lib/workspace-shortcuts';
 import type { Workstream } from '../types';
 import './local-terminal-workspace.css';
 
@@ -123,6 +153,28 @@ function terminalPanesInside(path: string): Array<{ windowId: string; leafId: st
 }
 
 const folderName = (path: string) => path.split(/[\\/]/).filter(Boolean).at(-1) ?? path;
+
+/** Icon-only button whose label shows as a Tooltip (and stays its accessible name). */
+function TipButton({ label, side = 'bottom', ...props }: ButtonHTMLAttributes<HTMLButtonElement> & { label: string; side?: 'top' | 'bottom' }) {
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <button type="button" aria-label={label} {...props} />
+      </TooltipTrigger>
+      <TooltipContent side={side}>{label}</TooltipContent>
+    </Tooltip>
+  );
+}
+
+/** Double-clicking empty titlebar space maximizes, like a native caption bar. */
+function onTitlebarDoubleClick(event: ReactMouseEvent<HTMLElement>) {
+  if (event.target instanceof Element && event.target.closest('button, input, a, [role="tab"], [role="menu"], [role="separator"]')) return;
+  toggleWindowMaximize();
+}
+
+function hasDraggedFiles(event: DragEvent<HTMLElement>) {
+  return Array.from(event.dataTransfer?.types ?? []).includes('Files');
+}
 const phaseLabels = {
   starting: '启动中',
   running: '运行中',
@@ -134,9 +186,17 @@ const phaseLabels = {
 export function LocalTerminalWorkspace({
   onBack,
   toolbarExtra,
+  onOpenSettings,
+  overlay,
+  onCloseOverlay,
 }: {
   onBack?: () => void;
   toolbarExtra?: ReactNode;
+  /** Opens the embedded settings view (gear button, Ctrl/Cmd+,). */
+  onOpenSettings?: () => void;
+  /** Full-width view laid over the workspace body (embedded settings); the tabs stay mounted. */
+  overlay?: ReactNode;
+  onCloseOverlay?: () => void;
 }) {
   const stage = useStageWindows();
   const { pickCwd, pickerModal } = usePickCwd();
@@ -144,7 +204,14 @@ export function LocalTerminalWorkspace({
   const [cwd, setCwd] = useState<string | undefined>(
     () => localStorage.getItem('aha.terminal.cwd') ?? undefined,
   );
-  const [sidebar, setSidebar] = useState(true);
+  const [sidebar, setSidebar] = useState(() => !readSidebarCollapsed(localStorage));
+  const [sidebarWidth, setSidebarWidth] = useState(() => readSidebarWidth(localStorage));
+  const [collapsedProjects, setCollapsedProjects] = useState(() => readCollapsedProjects(localStorage));
+  const [dropActive, setDropActive] = useState(false);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const chromeKind = windowChromeKind();
+  const catalog = useSyncExternalStore(launcherCatalog.subscribe, launcherCatalog.getSnapshot);
+  const prefs = useSyncExternalStore(launcherPrefs.subscribe, launcherPrefs.getSnapshot);
   const [query, setQuery] = useState('');
   const [defaultCwd, setDefaultCwd] = useState<string>();
   const [searchOpen, setSearchOpen] = useState(false);
@@ -448,7 +515,13 @@ export function LocalTerminalWorkspace({
     if (selected) selectFolder(selected, true);
   };
 
+  const overlayOpen = Boolean(overlay);
+  const dismissOverlay = () => {
+    if (overlayOpen) onCloseOverlay?.();
+  };
+
   const openNewConversation = (tab: NewConversationTab, prefill: { cwd?: string | undefined } = {}) => {
+    dismissOverlay();
     navNonceRef.current += 1;
     const path = prefill.cwd && !isInternalFolder(prefill.cwd, internalCwds, directories) ? prefill.cwd : undefined;
     setQuickJumpOpen(false);
@@ -490,6 +563,127 @@ export function LocalTerminalWorkspace({
     });
   };
 
+  const toggleSidebar = useCallback(() => {
+    setSidebar((open) => {
+      writeSidebarCollapsed(localStorage, open);
+      return !open;
+    });
+  }, []);
+
+  const commitSidebarWidth = useCallback((width: number) => {
+    setSidebarWidth(writeSidebarWidth(localStorage, width));
+  }, []);
+
+  const toggleProject = (path: string) => {
+    setCollapsedProjects((previous) => {
+      const next = toggleCollapsedProject(previous, path);
+      writeCollapsedProjects(localStorage, next);
+      return next;
+    });
+  };
+
+  const sessionAgents = launcherAgents(catalog, 'session').filter((agent) => canLaunchAgent(agent, 'session'));
+  const defaultSessionAgentId = resolveDefaultAgent(prefs.defaultSessionCli, sessionAgents, 'session');
+  const defaultSessionAgent = sessionAgents.find((agent) => agent.id === defaultSessionAgentId) ?? null;
+
+  const quickChat = (agent: LauncherAgent, path: string) => {
+    selectFolder(path, true);
+    const desktop = agent.desktop && agent.driverId && !(prefs.defaultSessionSurface === 'terminal' && agent.terminal);
+    if (desktop && agent.driverId) {
+      void launchDesktopSession({ provider: agent.driverId, cwd: path }).then((res) => {
+        if (!res.ok) toast.error(res.error);
+      });
+    } else {
+      void launchTerminalAgent(agent, path);
+    }
+  };
+
+  const bindProject = async (path: string, workstreamId: string, title: string) => {
+    const res = await getWorkstreamTransport().bindRepo({ workstreamId, repoPath: path });
+    if (!res.ok) return toast.error(res.error || '绑定失败');
+    toast.success(`已将 ${folderName(path)} 绑定到「${title}」`);
+    void workstreamClient.refresh();
+  };
+
+  const unbindProject = async (path: string, workstreamId: string, repoId: string, title: string) => {
+    const res = await getWorkstreamTransport().unbindRepo({ workstreamId, repoId });
+    if (!res.ok) return toast.error(res.error || '解绑失败');
+    toast.success(`已将 ${folderName(path)} 从「${title}」解绑`);
+    void workstreamClient.refresh();
+  };
+
+  const copyPath = async (path: string) => {
+    try {
+      if (window.vibeMeet?.writeClipboardText) await window.vibeMeet.writeClipboardText(path);
+      else await navigator.clipboard.writeText(path);
+      toast.success('已复制路径');
+    } catch {
+      toast.error('复制路径失败');
+    }
+  };
+
+  const projectMenuModel = (path: string): ProjectMenuModel => {
+    const bind = projectBindAction(path, activeWorkstream, Boolean(workstreamSnapshot?.readOnly));
+    return {
+      defaultAgent: defaultSessionAgent,
+      agents: sessionAgents,
+      bind,
+      onQuickChat: (agent) => quickChat(agent, path),
+      onOpenTerminal: () => openTerminalAt(path),
+      onBind: () => { if (bind?.kind === 'bind') void bindProject(path, bind.workstreamId, bind.title); },
+      onUnbind: () => { if (bind?.kind === 'unbind') void unbindProject(path, bind.workstreamId, bind.repoId, bind.title); },
+      onCopyPath: () => void copyPath(path),
+      onForget: () => forgetFolder(path),
+    };
+  };
+
+  // OS folder drag-and-drop onto the sidebar. Only directories count; main re-validates the path.
+  const onSidebarDragOver = (event: DragEvent<HTMLElement>) => {
+    if (!hasDraggedFiles(event)) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = 'copy';
+    if (!dropActive) setDropActive(true);
+  };
+  const onSidebarDragLeave = (event: DragEvent<HTMLElement>) => {
+    if (event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget)) return;
+    setDropActive(false);
+  };
+  const onSidebarDrop = (event: DragEvent<HTMLElement>) => {
+    if (!hasDraggedFiles(event)) return;
+    event.preventDefault();
+    setDropActive(false);
+    const api = window.vibeMeet;
+    const entries = Array.from(event.dataTransfer.items ?? []).map((item, index) => ({
+      directory: item.webkitGetAsEntry?.()?.isDirectory ?? null,
+      file: item.getAsFile() ?? event.dataTransfer.files[index] ?? null,
+    }));
+    const folders = entries.filter((entry) => entry.directory !== false && entry.file);
+    if (!folders.length) {
+      toast.info('请拖入文件夹');
+      return;
+    }
+    if (!api?.getPathForFile || !api.addDroppedFolder) {
+      toast.error('当前环境不支持拖入文件夹');
+      return;
+    }
+    void (async () => {
+      let added = 0;
+      for (const entry of folders) {
+        const path = entry.file ? api.getPathForFile!(entry.file) : null;
+        if (!path) continue;
+        const res = await api.addDroppedFolder!(path);
+        if (res.ok) {
+          selectFolder(res.path, true);
+          added++;
+        } else if (res.reason === 'not-directory') {
+          toast.info('请拖入文件夹');
+        } else if (res.reason !== 'cancelled') {
+          toast.error(`无法添加 ${folderName(path)}`);
+        }
+      }
+      if (added > 1) toast.success(`已添加 ${added} 个项目文件夹`);
+    })();
+  };
   const worktreeActions: WorktreeHostActions = {
     openTerminal: openTerminalAt,
     selectProject: selectFolder,
@@ -581,6 +775,7 @@ export function LocalTerminalWorkspace({
       ?? agentSessionClient.getSnapshot().find((item) => item.id === sessionId)?.provider
       ?? latest?.agents.find((agent) => agent.role === 'orchestrator' && agent.workstreamId === ownerId)?.cliId
       ?? 'codex';
+    dismissOverlay();
     // Showing the folder must not add an internal Orchestrator folder to the project list.
     setCwd(orchestratorCwd);
     if (existing) {
@@ -609,6 +804,7 @@ export function LocalTerminalWorkspace({
   };
 
   const selectTab = (id: string) => {
+    onCloseOverlay?.();
     const win = windows.find((item) => item.id === id);
     const path = win ? windowFolder(win) : undefined;
     if (path) selectFolder(path);
@@ -658,6 +854,13 @@ export function LocalTerminalWorkspace({
   };
 
   const toggleChangesPanel = () => {
+    if (overlayOpen) {
+      // The panel may already be open under the overlay; revealing it must not close it.
+      onCloseOverlay?.();
+      changeRightTab('changes');
+      toggleRightPanel(true);
+      return;
+    }
     if (rightPanel && rightTab === 'changes') {
       toggleRightPanel(false);
     } else {
@@ -668,7 +871,15 @@ export function LocalTerminalWorkspace({
 
   const runShortcut = (shortcut: WorkspaceShortcut) => {
     switch (shortcut) {
+      case 'open-settings':
+        if (overlayOpen) onCloseOverlay?.();
+        else onOpenSettings?.();
+        return;
+      case 'toggle-sidebar':
+        toggleSidebar();
+        return;
       case 'quick-jump':
+        dismissOverlay();
         setQuickJumpOpen((open) => !open);
         return;
       case 'new-conversation':
@@ -736,7 +947,7 @@ export function LocalTerminalWorkspace({
     }
 
     const focus = shortcutFocusContext(event.target);
-    if (active && activeLeafId && isTerminalSearchShortcut(event)) {
+    if (!overlayOpen && active && activeLeafId && isTerminalSearchShortcut(event)) {
       const inSearch = event.target instanceof Element && Boolean(event.target.closest('[role="search"]'));
       if ((focus.inTextField || focus.inDialog) && !inSearch) return;
       event.preventDefault();
@@ -751,6 +962,7 @@ export function LocalTerminalWorkspace({
       activeKind: active ? (activeLeafId ? 'terminal' : 'session') : 'none',
     });
     if (!shortcut) return;
+    if (overlayOpen && overlayShortcutAction(shortcut) === 'blocked') return;
     event.preventDefault();
     event.stopPropagation();
     runShortcut(shortcut);
@@ -765,38 +977,55 @@ export function LocalTerminalWorkspace({
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
   }, []);
+  const sidebarToggleLabel = `${sidebar ? '收起侧栏' : '展开侧栏'} (${formatShortcut(['Mod', 'B'])})`;
+  const activeSessionId = activeIsSession ? active?.workerId : undefined;
+
   return (
     <div
+      ref={rootRef}
       className="local-terminal-workspace"
       data-sidebar={sidebar}
       data-right-panel={rightPanel}
-      style={{ '--right-panel-width': rightPanel ? `${rightWidth}px` : '0px' } as CSSProperties}
+      data-chrome={chromeKind}
+      data-overlay={overlay ? 'true' : undefined}
+      style={{
+        '--right-panel-width': rightPanel ? `${rightWidth}px` : '0px',
+        ...(sidebar ? { '--sidebar-width': `${sidebarWidth}px` } : {}),
+      } as CSSProperties}
     >
-      <header className="terminal-workspace-toolbar">
+      <header className="terminal-workspace-toolbar" onDoubleClick={onTitlebarDoubleClick}>
         {onBack && (
-          <button type="button" onClick={onBack} title="返回首页" aria-label="返回首页">
+          <TipButton label="返回首页" onClick={onBack}>
             <ArrowLeft size={16} />
-          </button>
+          </TipButton>
         )}
-        <span className="terminal-workspace-brand">AhaStation</span>
-        <button
-          type="button"
+        <span className="terminal-workspace-brand">AhaStudio</span>
+        <TipButton
           className="terminal-sidebar-toggle"
-          onClick={() => setSidebar((value) => !value)}
-          aria-label="切换目录侧栏"
+          label={sidebarToggleLabel}
           aria-expanded={sidebar}
-          title={sidebar ? '收起目录侧栏' : '展开目录侧栏'}
+          disabled={overlayOpen}
+          onClick={toggleSidebar}
         >
           <PanelLeft size={16} />
-        </button>
+        </TipButton>
       </header>
 
       {sidebar && (
-        <aside className="terminal-workspace-sidebar" aria-label="项目目录">
+        <aside
+          className="terminal-workspace-sidebar"
+          aria-label="项目目录"
+          data-drop-active={dropActive || undefined}
+          onDragEnter={onSidebarDragOver}
+          onDragOver={onSidebarDragOver}
+          onDragLeave={onSidebarDragLeave}
+          onDrop={onSidebarDrop}
+        >
           <WorkstreamSidebarSwitcher
             onOpenOrchestrator={openOrchestratorSession}
             onCreateWorkstream={() => openNewConversation('workstream', { cwd: selectedCwd })}
             onNotify={handleNotify}
+            activeSessionId={activeSessionId}
           />
           {legacyImportError && defaultWorkstream && !workstreamSnapshot?.readOnly && (
             <div className="ws-ui ws-legacy-retry" role="status">
@@ -810,7 +1039,7 @@ export function LocalTerminalWorkspace({
             </div>
           )}
           <label className="terminal-directory-search">
-            <Search size={15} />
+            <Search size={14} />
             <input
               aria-label="搜索目录和终端"
               placeholder="搜索目录和终端"
@@ -820,16 +1049,11 @@ export function LocalTerminalWorkspace({
           </label>
           <div className="terminal-directory-heading">
             <span>项目</span>
-            <button
-              type="button"
-              onClick={() => void addFolder()}
-              aria-label="添加项目目录"
-              title="添加项目目录"
-            >
-              <FolderPlus size={16} />
-            </button>
+            <TipButton label="添加项目目录" onClick={() => void addFolder()}>
+              <FolderPlus size={15} />
+            </TipButton>
           </div>
-          <div className="terminal-directory-list">
+          <div className="terminal-directory-list scrollbar-sidebar">
             {visibleFolders.map((path) => {
               const lineageItems = filterLineageForFolder(windowLineage, path);
               const tabs = lineageItems.map((item) => item.win);
@@ -843,60 +1067,78 @@ export function LocalTerminalWorkspace({
               ) {
                 return null;
               }
+              // A search match always shows its sessions, even inside a collapsed project.
+              const collapsed = !query && isProjectCollapsed(collapsedProjects, path);
+              const name = folderName(path);
+              const menu = projectMenuModel(path);
+              const unread = tabs.reduce(
+                (count, win) =>
+                  count +
+                  stage
+                    .getWindowLeafIds(win.id)
+                    .filter((leafId) => agents.get(ptyIdForLeaf(leafId))?.unread).length,
+                0,
+              );
               return (
-                <div className="terminal-directory-group" key={path}>
-                  <div
-                    className={`terminal-directory-row ${selectedCwd && isSamePath(selectedCwd, path) ? 'is-selected' : ''}`}
-                  >
-                    <button type="button" title={path} onClick={() => selectFolder(path, true)}>
-                      <FolderOpen size={15} />
-                      <span>{folderName(path)}</span>
-                    </button>
-                    {(() => {
-                      const unread = tabs.reduce(
-                        (count, win) =>
-                          count +
-                          stage
-                            .getWindowLeafIds(win.id)
-                            .filter((leafId) => agents.get(ptyIdForLeaf(leafId))?.unread).length,
-                        0,
-                      );
-                      return unread > 0 ? (
-                        <span className="terminal-directory-attention" title={`${unread} 个 Agent 需要关注`}>
-                          {unread}
+                <div className="terminal-directory-group" key={path} data-collapsed={collapsed || undefined}>
+                  <ContextMenu>
+                    <ContextMenuTrigger asChild>
+                      <div
+                        className={`terminal-directory-row ${selectedCwd && isSamePath(selectedCwd, path) ? 'is-selected' : ''}`}
+                      >
+                        <button
+                          type="button"
+                          className="terminal-directory-chevron"
+                          aria-label={collapsed ? `展开 ${name}` : `折叠 ${name}`}
+                          aria-expanded={!collapsed}
+                          disabled={!tabs.length}
+                          onClick={() => toggleProject(path)}
+                        >
+                          <ChevronRight size={13} aria-hidden="true" />
+                        </button>
+                        <button type="button" className="terminal-directory-open" title={path} onClick={() => selectFolder(path, true)}>
+                          <FolderOpen size={14} />
+                          <span>{name}</span>
+                        </button>
+                        {unread > 0 && (
+                          <span className="terminal-directory-attention" role="status" aria-label={`${unread} 个 Agent 需要关注`}>
+                            {unread}
+                          </span>
+                        )}
+                        <span className="terminal-directory-row-actions">
+                          <TipButton
+                            className="terminal-directory-row-action"
+                            label={`在 ${name} 新建对话`}
+                            onClick={() => {
+                              selectFolder(path, true);
+                              openNewConversation(lastNewConversationTab(), { cwd: path });
+                            }}
+                          >
+                            <Plus size={14} />
+                          </TipButton>
+                          <DropdownMenu>
+                            <Tooltip>
+                              <TooltipTrigger asChild>
+                                <DropdownMenuTrigger asChild>
+                                  <button type="button" className="terminal-directory-row-action" aria-label={`${name} 的更多操作`}>
+                                    <MoreHorizontal size={14} />
+                                  </button>
+                                </DropdownMenuTrigger>
+                              </TooltipTrigger>
+                              <TooltipContent side="bottom">更多操作</TooltipContent>
+                            </Tooltip>
+                            <DropdownMenuContent align="start" className="terminal-project-menu">
+                              <ProjectDropdownItems model={menu} />
+                            </DropdownMenuContent>
+                          </DropdownMenu>
                         </span>
-                      ) : null;
-                    })()}
-                    <Tooltip>
-                      <TooltipTrigger asChild>
-                        <button
-                          type="button"
-                          className="terminal-directory-row-action"
-                          aria-label={`在 ${folderName(path)} 新建对话`}
-                          onClick={() => {
-                            selectFolder(path, true);
-                            openNewConversation(lastNewConversationTab(), { cwd: path });
-                          }}
-                        >
-                          <MessageSquarePlus size={14} />
-                        </button>
-                      </TooltipTrigger>
-                      <TooltipContent>在此目录新建对话</TooltipContent>
-                    </Tooltip>
-                    <Tooltip>
-                      <TooltipTrigger asChild>
-                        <button
-                          type="button"
-                          aria-label={`在 ${folderName(path)} 打开终端`}
-                          onClick={() => openTerminalAt(path)}
-                        >
-                          <Plus size={14} />
-                        </button>
-                      </TooltipTrigger>
-                      <TooltipContent>在此目录打开终端</TooltipContent>
-                    </Tooltip>
-                  </div>
-                  {(query && !path.toLowerCase().includes(query.toLowerCase())
+                      </div>
+                    </ContextMenuTrigger>
+                    <ContextMenuContent className="terminal-project-menu">
+                      <ProjectContextItems model={menu} />
+                    </ContextMenuContent>
+                  </ContextMenu>
+                  {!collapsed && (query && !path.toLowerCase().includes(query.toLowerCase())
                     ? matchingLineage
                     : lineageItems
                   ).map(({ win, depth }) => {
@@ -964,7 +1206,7 @@ export function LocalTerminalWorkspace({
               );
             })}
             {!visibleFolders.length && (
-              <p className="terminal-directory-hint">添加项目目录，在项目中打开终端。</p>
+              <p className="terminal-directory-hint">添加项目目录，或把文件夹拖到这里。</p>
             )}
           </div>
           <button
@@ -975,10 +1217,17 @@ export function LocalTerminalWorkspace({
             <Plus size={14} />
             添加目录
           </button>
+          {dropActive && (
+            <div className="sidebar-drop-zone" aria-hidden="true">
+              <FolderPlus size={18} />
+              <span>松开以添加项目文件夹</span>
+            </div>
+          )}
+          <SidebarResizeHandle width={sidebarWidth} target={() => rootRef.current} onCommit={commitSidebarWidth} />
         </aside>
       )}
 
-      <div className="terminal-workspace-tabs">
+      <div className="terminal-workspace-tabs" onDoubleClick={onTitlebarDoubleClick}>
         <StageTabBar
           windows={folderWindows}
           activeWindowId={active?.id ?? null}
@@ -986,9 +1235,10 @@ export function LocalTerminalWorkspace({
           onClose={closeTab}
           localOnly
           renderTabBadge={(win) => (win.type === 'agent-session' ? null : <AgentStatusBadge status={windowAgentStatus(win)} />)}
-          {...(selectedCwd && window.vibeMeet?.agentSessions?.history ? { onOpenHistory: () => setHistoryOpen(true) } : {})}
+          {...(selectedCwd && window.vibeMeet?.agentSessions?.history ? { onOpenHistory: () => { dismissOverlay(); setHistoryOpen(true); } } : {})}
           onNewConversation={() => openNewConversation(lastNewConversationTab(), { cwd: selectedCwd })}
           onCreate={(type, opts) => {
+            dismissOverlay();
             const cwd = selectedCwd ?? opts?.cwd;
             if (type !== 'agent-session') return stage.createWindow(type, { ...opts, cwd });
             const provider = SESSION_DRIVER_IDS.find((id) => id === opts?.localCliId) ?? 'codex';
@@ -999,64 +1249,52 @@ export function LocalTerminalWorkspace({
           }}
         />
         <div className="terminal-tab-actions">
-          {active && activeLeafId && (
+          {active && activeLeafId && !overlayOpen && (
             <>
-            <button
-              type="button"
-              className={searchOpen ? 'is-active' : ''}
-              title={`搜索终端内容 (${searchShortcut})`}
-              aria-label="搜索终端内容"
-              onClick={() => setSearchOpen((prev) => !prev)}
-            >
-              <Search size={14} />
-            </button>
-            <button
-              type="button"
-              title="左右分屏 (Ctrl+Shift+D)"
-              aria-label="左右分屏"
-              onClick={() => stage.splitPane(active.id, activeLeafId, 'horizontal')}
-            >
-              <Columns2 size={14} />
-            </button>
-            <button
-              type="button"
-              title="上下分屏 (Ctrl+Shift+E)"
-              aria-label="上下分屏"
-              onClick={() => stage.splitPane(active.id, activeLeafId, 'vertical')}
-            >
-              <Rows2 size={14} />
-            </button>
-            {activeLeafIds.length > 1 && (
-              <button
-                type="button"
-                title="均分所有窗格"
-                aria-label="均分所有窗格"
-                onClick={() => stage.equalizePanes(active.id)}
+              <TipButton
+                className={searchOpen ? 'is-active' : ''}
+                label={`搜索终端内容 (${searchShortcut})`}
+                onClick={() => setSearchOpen((prev) => !prev)}
               >
-                <Equal size={14} />
-              </button>
-            )}
+                <Search size={14} />
+              </TipButton>
+              <TipButton label="左右分屏 (Ctrl+Shift+D)" onClick={() => stage.splitPane(active.id, activeLeafId, 'horizontal')}>
+                <Columns2 size={14} />
+              </TipButton>
+              <TipButton label="上下分屏 (Ctrl+Shift+E)" onClick={() => stage.splitPane(active.id, activeLeafId, 'vertical')}>
+                <Rows2 size={14} />
+              </TipButton>
+              {activeLeafIds.length > 1 && (
+                <TipButton label="均分所有窗格" onClick={() => stage.equalizePanes(active.id)}>
+                  <Equal size={14} />
+                </TipButton>
+              )}
               <span className="terminal-tab-actions-sep" aria-hidden />
             </>
           )}
-          <button
-            type="button"
+          <TipButton
             className={rightPanel ? 'is-active' : ''}
-            title="Git、文件与工作树面板 (Ctrl+Shift+G)"
-            aria-label="切换 Git、文件与工作树面板"
+            label="Git、文件与工作树面板 (Ctrl+Shift+G)"
             aria-expanded={rightPanel}
-            onClick={() => toggleRightPanel()}
+            onClick={() => {
+              if (overlayOpen) {
+                onCloseOverlay?.();
+                toggleRightPanel(true);
+              } else {
+                toggleRightPanel();
+              }
+            }}
           >
             <PanelRight size={14} />
-          </button>
+          </TipButton>
         </div>
         {toolbarExtra && (
           <div className="terminal-workspace-toolbar-extra">
             {toolbarExtra}
           </div>
         )}
+        <WindowControls />
       </div>
-
       {rightPanel && (
         <WorkspaceRightPanel
           swarmRequest={swarmRequest}
@@ -1077,6 +1315,8 @@ export function LocalTerminalWorkspace({
           onAgentPromptSent={focusAgentTarget}
         />
       )}
+
+      {overlay && <div className="workspace-overlay">{overlay}</div>}
 
       <main className="local-terminal-body">
         {active && activeIsSession ? (
@@ -1172,7 +1412,10 @@ export function LocalTerminalWorkspace({
         activeTabId={active?.id ?? null}
         tabFolder={windowFolder}
         onOpenWorkstream={(ws) => { if (!workstreamSnapshot?.readOnly) void enterOrchestrator(ws); else void workstreamClient.setActive(ws.id); }}
-        onSelectFolder={(path) => selectFolder(path, true)}
+        onSelectFolder={(path) => {
+          dismissOverlay();
+          selectFolder(path, true);
+        }}
         onSelectTab={selectTab}
         onNewWorkstream={() => openNewConversation('workstream', { cwd: selectedCwd })}
         onNewSession={() => openNewConversation('session', { cwd: selectedCwd })}

@@ -1,0 +1,84 @@
+// window-controls.ts: renderer-drawn window buttons for the frameless main window, plus the
+// persisted canvas colors used as the native backgroundColor (no white/black flash on start).
+
+import { BrowserWindow, ipcMain, nativeTheme, type IpcMainInvokeEvent } from 'electron';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { normalizeCanvasColors, resolveCanvasBackground, type CanvasColors } from '../window-chrome.js';
+
+const CANVAS_FILE = 'window-canvas.json';
+
+export function readSavedCanvasColors(userDataDir: string): CanvasColors | null {
+  try {
+    const file = join(userDataDir, CANVAS_FILE);
+    if (!existsSync(file)) return null;
+    return normalizeCanvasColors(JSON.parse(readFileSync(file, 'utf8')));
+  } catch {
+    return null;
+  }
+}
+
+export interface WindowControlsDeps {
+  mainWindow: () => BrowserWindow | null;
+  userDataDir: () => string;
+}
+
+export function registerWindowControlsIpc(deps: WindowControlsDeps): { canvasColor: (dark: boolean) => string; attach: (win: BrowserWindow) => void } {
+  let saved = readSavedCanvasColors(deps.userDataDir());
+
+  // Only the main window's own renderer may drive its frame.
+  const ownWindow = (event: IpcMainInvokeEvent): BrowserWindow | null => {
+    const win = deps.mainWindow();
+    if (!win || win.isDestroyed() || event.sender.id !== win.webContents.id) return null;
+    return win;
+  };
+
+  ipcMain.handle('window:minimize', (event) => {
+    ownWindow(event)?.minimize();
+    return { ok: true };
+  });
+  ipcMain.handle('window:toggle-maximize', (event) => {
+    const win = ownWindow(event);
+    if (!win) return { ok: false };
+    if (win.isFullScreen()) win.setFullScreen(false);
+    else if (win.isMaximized()) win.unmaximize();
+    else win.maximize();
+    return { ok: true };
+  });
+  ipcMain.handle('window:close', (event) => {
+    // close() (not destroy) so the normal before-quit / close handlers run.
+    ownWindow(event)?.close();
+    return { ok: true };
+  });
+  ipcMain.handle('window:is-maximized', (event) => {
+    const win = ownWindow(event);
+    return Boolean(win && (win.isMaximized() || win.isFullScreen()));
+  });
+  ipcMain.handle('window:set-canvas-colors', (event, value: unknown) => {
+    const win = ownWindow(event);
+    if (!win) return { ok: false, error: 'not the main window' };
+    const colors = normalizeCanvasColors(value);
+    if (!colors) return { ok: false, error: 'invalid canvas colors' };
+    saved = colors;
+    try {
+      writeFileSync(join(deps.userDataDir(), CANVAS_FILE), JSON.stringify(colors), 'utf8');
+    } catch (error) {
+      console.warn('[window-chrome] could not persist canvas colors:', error);
+    }
+    win.setBackgroundColor(resolveCanvasBackground(nativeTheme.shouldUseDarkColors, saved));
+    return { ok: true };
+  });
+
+  return {
+    canvasColor: (dark) => resolveCanvasBackground(dark, saved),
+    attach: (win) => {
+      const send = () => {
+        if (!win.isDestroyed()) win.webContents.send('window:maximized-changed', win.isMaximized() || win.isFullScreen());
+      };
+      win.on('maximize', send);
+      win.on('unmaximize', send);
+      win.on('enter-full-screen', send);
+      win.on('leave-full-screen', send);
+    },
+  };
+}

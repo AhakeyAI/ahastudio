@@ -3,9 +3,16 @@ import { useRemoteVoiceLock } from '../hooks/useRemoteVoiceLock';
 import { useVoiceInputPreferences } from '../hooks/useVoiceInputPreferences';
 import { VoiceLockPanel } from './VoiceLockPanel';
 
-export function VoiceInputSettingsPanel() {
+export type VoiceLockController = ReturnType<typeof useRemoteVoiceLock>;
+
+/**
+ * `voiceLock` is the main window's own pipeline when the panel is embedded there; the standalone
+ * settings window drives the main window's pipeline over IPC instead.
+ */
+export function VoiceInputSettingsPanel({ voiceLock: localVoiceLock }: { voiceLock?: VoiceLockController } = {}) {
   const { preferences, loaded, saving, error, update } = useVoiceInputPreferences();
-  const voiceLock = useRemoteVoiceLock();
+  const remoteVoiceLock = useRemoteVoiceLock();
+  const voiceLock = localVoiceLock ?? remoteVoiceLock;
   const [appId, setAppId] = useState('');
   const [xfyunApiKey, setXfyunApiKey] = useState('');
   const [xfyunApiSecret, setXfyunApiSecret] = useState('');
