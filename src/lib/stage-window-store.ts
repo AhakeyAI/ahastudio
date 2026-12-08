@@ -638,6 +638,24 @@ class StageWindowStore {
     });
   }
 
+  /** Points an agent-session tab at another conversation in place (same tab, same position). */
+  retargetAgentSession(id: string, patch: { workerId: string; localCliId?: string; title?: string; cwd?: string }): void {
+    this.update({
+      windows: this.state.windows.map((w) =>
+        w.id === id && w.type === 'agent-session'
+          ? {
+            ...w,
+            workerId: patch.workerId,
+            dispatchId: undefined,
+            ...(patch.localCliId !== undefined ? { localCliId: patch.localCliId } : {}),
+            ...(patch.title !== undefined ? { title: patch.title } : {}),
+            ...(patch.cwd !== undefined ? { cwd: patch.cwd } : {}),
+          }
+          : w,
+      ),
+    });
+  }
+
   async openFile(filePath: string): Promise<void> {
     const fileName = filePath.split('/').pop() || filePath;
     const ext = fileName.split('.').pop()?.toLowerCase();

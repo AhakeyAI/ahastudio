@@ -1,4 +1,4 @@
-import { memo } from 'react';
+import { memo, type ReactNode } from 'react';
 import { ArrowUpRight } from 'lucide-react';
 import type { AgentSessionPolicy } from '../../types';
 
@@ -15,13 +15,16 @@ const POLICY_NOTES: Record<AgentSessionPolicy, string> = {
 };
 
 /** First screen of a new direct session; an example only fills the composer, it never sends. */
-export const SessionEmptyState = memo(function SessionEmptyState({ folder, policy, onPick }: {
+export const SessionEmptyState = memo(function SessionEmptyState({ folder, policy, onPick, agentSwitch }: {
   folder: string | null;
   policy: AgentSessionPolicy | undefined;
   onPick: (text: string) => void;
+  /** Agent chip shown while the conversation has no turn yet and may still change agent. */
+  agentSwitch?: ReactNode;
 }) {
   return (
     <div className="asv-start">
+      {agentSwitch && <div className="asv-start-agent">{agentSwitch}</div>}
       <h2 className="asv-start-title">{folder ? <>要在 <span className="asv-start-folder">{folder}</span> 里做点什么？</> : '要做点什么？'}</h2>
       {policy && <p className="asv-start-note">{POLICY_NOTES[policy]}</p>}
       <div className="asv-start-examples" aria-label="示例">

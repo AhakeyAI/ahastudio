@@ -36,6 +36,9 @@ import type { FeedbackBannerState } from './agent-session/ComposerBanners';
 import { SessionComposer, type ComposerHandle, type ComposerSlashControl } from './agent-session/SessionComposer';
 import { SessionTitle } from './agent-session/SessionTitle';
 import { SessionEmptyState } from './agent-session/SessionEmptyState';
+import { EmptySessionAgentSwitcher } from './launcher/EmptySessionAgentSwitcher';
+import { composerFocusRequests } from '../lib/launch-actions';
+import { launcherCatalog, resolveLaunchPolicy, type LauncherAgent } from '../lib/launcher-catalog';
 import { SessionHistoryPanel } from './agent-session/SessionHistoryPanel';
 import { TurnView } from './agent-session/SessionTurnView';
 import { AgentSessionContext } from './agent-session/session-context';
@@ -82,6 +85,12 @@ export function AgentSessionView({ win, onNotify }: { win: StageWindow; onNotify
   const editMessage = useCallback((text: string) => composerRef.current?.fill(text), []);
   const appendMessage = useCallback((text: string) => composerRef.current?.append(text), []);
   const canEdit = Boolean(sessionId) && alive;
+  // A conversation just launched from a menu or dialog takes the keyboard once it can accept input.
+  useEffect(() => {
+    if (!canEdit || !composerFocusRequests.consume(win.workerId)) return;
+    const frame = requestAnimationFrame(() => composerRef.current?.focus());
+    return () => cancelAnimationFrame(frame);
+  }, [canEdit, win.workerId]);
   const disclosures = useSessionDisclosures();
   const fileLinkExistence = useMemo(() => createSessionFileLinkChecker(cwd), [cwd]);
   const prevFileCheckRunning = useRef<{ existence: typeof fileLinkExistence; running: boolean }>({
@@ -280,6 +289,41 @@ export function AgentSessionView({ win, onNotify }: { win: StageWindow; onNotify
     composerDrafts.set(draftKey, { freshContext: armed });
     setFreshSessionArmedState(armed);
   }, [draftKey]);
+  // Before the first turn the conversation can still become another agent: start the new one,
+  // retarget this tab to it (draft included), then end the old one.
+  const [switchingAgent, setSwitchingAgent] = useState(false);
+  const switchAgent = useCallback(async (agent: LauncherAgent) => {
+    const oldId = win.workerId;
+    if (!agent.driverId || !oldId || !info || switchingAgent) return;
+    setSwitchingAgent(true);
+    try {
+      const catalog = await launcherCatalog.ready();
+      const capabilities = agent.capabilities ?? catalog.drivers.find((driver) => driver.id === agent.driverId)?.capabilities;
+      const nextPolicy = resolveLaunchPolicy(agent.driverId, capabilities, policy ?? info.policy);
+      const res = await agentSessionClient.create({ cwd: info.cwd, provider: agent.driverId, policy: nextPolicy });
+      if (!res.ok) {
+        onNotify?.(res.error);
+        return;
+      }
+      // Saved attachments live in the old session's own folder, which the host refuses for the new
+      // one, so only the text moves over.
+      const draft = composerDrafts.get(oldId);
+      draft.attachments.forEach((item) => item.previewUrl && URL.revokeObjectURL(item.previewUrl));
+      composerDrafts.set(res.session.id, { text: draft.text, attachments: [], freshContext: false });
+      composerDrafts.set(oldId, { text: '', attachments: [], freshContext: false });
+      if (draft.attachments.length) onNotify?.(`已换成 ${agent.label}，草稿里的 ${draft.attachments.length} 个附件需要重新添加`);
+      const defaultTitle = win.title === `${DRIVER_LABELS[info.provider]} 会话`;
+      stageWindowStore.retargetAgentSession(win.id, {
+        workerId: res.session.id,
+        localCliId: agent.driverId,
+        ...(defaultTitle ? { title: `${agent.label} 会话` } : {}),
+      });
+      composerFocusRequests.request(res.session.id);
+      void window.vibeMeet?.agentSessions?.close({ id: oldId });
+    } finally {
+      setSwitchingAgent(false);
+    }
+  }, [win.workerId, win.id, win.title, info, policy, switchingAgent, onNotify]);
   const [usageLimitsOpen, setUsageLimitsOpen] = useState(false);
   const [usageLimitsRefreshing, setUsageLimitsRefreshing] = useState(false);
   const [feedbackState, setFeedbackState] = useState<FeedbackBannerState | null>(null);
@@ -287,6 +331,11 @@ export function AgentSessionView({ win, onNotify }: { win: StageWindow; onNotify
   useEffect(() => {
     // Another session's own waiting `/clear` (if any) comes back from the draft store.
     setFreshSessionArmedState(Boolean(composerDrafts.get(draftKey).freshContext));
+    // Pending overrides belong to the previous session's driver (a tab can be retargeted in place).
+    setNextPolicy(null);
+    setNextNetwork(null);
+    setNextModel(null);
+    setNextEffort(undefined);
     setUsageLimitsOpen(false);
     setFeedbackState(null);
   }, [sessionId, draftKey]);
@@ -518,7 +567,7 @@ export function AgentSessionView({ win, onNotify }: { win: StageWindow; onNotify
         <SessionReplyRevealsContext.Provider value={replyReveals}>
       <div className="agent-session-view" data-running={running || undefined}>
         <header className="asv-header">
-          <TerminalProfileIcon id={timeline?.cliId ?? win.localCliId ?? 'codex'} size={16} />
+          <TerminalProfileIcon id={info?.provider ?? timeline?.cliId ?? win.localCliId ?? 'codex'} size={16} />
           <SessionTitle title={title} {...(direct && info && info.status !== 'closed' ? { onRename: rename } : {})} />
           {(cwd || modelText) && (
             <span className="asv-head-meta">
@@ -576,7 +625,16 @@ export function AgentSessionView({ win, onNotify }: { win: StageWindow; onNotify
             )}
             {!loading && !error && !timeline?.turns.length && (
               info && canEdit && info.status !== 'starting'
-                ? <SessionEmptyState folder={cwd ? folderName(cwd) : null} policy={policy} onPick={editMessage} />
+                ? (
+                  <SessionEmptyState
+                    folder={cwd ? folderName(cwd) : null}
+                    policy={policy}
+                    onPick={editMessage}
+                    {...(direct && !orchestratorOf && !info.swarmId && !handoff ? {
+                      agentSwitch: <EmptySessionAgentSwitcher provider={info.provider} busy={switchingAgent} onSwitch={(agent) => void switchAgent(agent)} />,
+                    } : {})}
+                  />
+                )
                 : (
                   <div className="asv-empty">
                     {info?.status === 'starting' ? <span className="asv-shimmer">{emptyText}</span> : emptyText}
@@ -625,6 +683,8 @@ export function AgentSessionView({ win, onNotify }: { win: StageWindow; onNotify
             </div>
           )}
           <SessionComposer
+            // A retargeted tab gets a fresh composer that loads the new session's draft.
+            key={draftKey}
             alive={alive}
             running={running}
             sending={busy === 'send'}

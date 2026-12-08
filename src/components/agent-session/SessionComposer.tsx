@@ -276,6 +276,8 @@ export interface ComposerHandle {
   fill: (text: string) => void;
   /** Appends text (e.g. an @mention token) to the draft and focuses the input at the end. */
   append: (text: string) => void;
+  /** Focuses the input with the caret at the end of the current draft. */
+  focus: () => void;
 }
 
 export interface ComposerQueue {
@@ -440,6 +442,14 @@ export function SessionComposer(props: SessionComposerProps) {
         if (!el) return;
         el.focus();
         el.setSelectionRange(nextLength, nextLength);
+      });
+    },
+    focus: () => {
+      requestAnimationFrame(() => {
+        const el = inputRef.current;
+        if (!el) return;
+        el.focus();
+        el.setSelectionRange(el.value.length, el.value.length);
       });
     },
   }), [resetTrigger]);

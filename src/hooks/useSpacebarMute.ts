@@ -1,28 +1,30 @@
 import { useEffect, useRef } from 'react';
+import { shouldHandleSpacebar } from '../lib/spacebar-mute';
 
-export function useSpacebarMute(
-  muted: boolean,
-  setMuted: (muted: boolean | ((prev: boolean) => boolean)) => void,
-) {
+/**
+ * While voice input is on, a short space tap toggles mute and a long press talks while muted.
+ * With the microphone off the hook installs nothing, so the space key behaves normally everywhere.
+ */
+export function useSpacebarMute({
+  enabled,
+  muted,
+  setMuted,
+}: {
+  enabled: boolean;
+  muted: boolean;
+  setMuted: (muted: boolean | ((prev: boolean) => boolean)) => void;
+}) {
   const mutedRef = useRef(muted);
   useEffect(() => { mutedRef.current = muted; }, [muted]);
 
   useEffect(() => {
+    if (!enabled) return;
     let pressTime = 0;
     let wasMuted = false;
     let spaceDown = false;
 
-    const isTypingTarget = () => {
-      const el = document.activeElement;
-      if (!el) return false;
-      const tag = el.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA') return true;
-      if ((el as HTMLElement).isContentEditable) return true;
-      return false;
-    };
-
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== ' ' || e.repeat || isTypingTarget()) return;
+      if (e.repeat || !shouldHandleSpacebar(e, true, document.activeElement)) return;
       e.preventDefault();
       spaceDown = true;
       pressTime = Date.now();
@@ -31,22 +33,20 @@ export function useSpacebarMute(
     };
 
     const onKeyUp = (e: KeyboardEvent) => {
-      if (e.key !== ' ' || !spaceDown) return;
+      if ((e.key !== ' ' && e.code !== 'Space') || !spaceDown) return;
       e.preventDefault();
       spaceDown = false;
       const duration = Date.now() - pressTime;
       if (duration < 300) {
         if (!wasMuted) setMuted(true);
-      } else {
-        if (wasMuted) setMuted(true);
+      } else if (wasMuted) {
+        setMuted(true);
       }
     };
 
     const onBlur = () => {
-      if (spaceDown && wasMuted) {
-        setMuted(true);
-        spaceDown = false;
-      }
+      if (spaceDown && wasMuted) setMuted(true);
+      spaceDown = false;
     };
 
     document.addEventListener('keydown', onKeyDown);
@@ -57,5 +57,5 @@ export function useSpacebarMute(
       document.removeEventListener('keyup', onKeyUp);
       window.removeEventListener('blur', onBlur);
     };
-  }, [setMuted]);
+  }, [enabled, setMuted]);
 }

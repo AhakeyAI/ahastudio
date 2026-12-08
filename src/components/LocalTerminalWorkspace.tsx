@@ -8,7 +8,6 @@ import {
   useState,
   useSyncExternalStore,
   type CSSProperties,
-  type KeyboardEvent,
   type ReactNode,
 } from 'react';
 import {
@@ -17,12 +16,12 @@ import {
   Equal,
   FolderOpen,
   FolderPlus,
+  MessageSquarePlus,
   PanelLeft,
   PanelRight,
   Plus,
   Rows2,
   Search,
-  Terminal,
 } from 'lucide-react';
 import { useStageWindows } from '../hooks/useStageWindows';
 import { toast } from '../lib/toast';
@@ -75,6 +74,16 @@ import {
   workstreamFolders,
 } from '../lib/workstream-ui-model';
 import { WorkstreamSidebarSwitcher } from './workstream/WorkstreamSidebarSwitcher';
+import { NewConversationModal, lastNewConversationTab } from './launcher/NewConversationModal';
+import { QuickJumpPalette } from './launcher/QuickJumpPalette';
+import { WorkspaceLanding } from './launcher/WorkspaceLanding';
+import { Tooltip, TooltipContent, TooltipTrigger } from './ui';
+import { launcherCatalog } from '../lib/launcher-catalog';
+import { composerFocusRequests, launchDesktopSession } from '../lib/launch-actions';
+import { uniqueFolders, type NewConversationRequest, type NewConversationTab } from '../lib/new-conversation-model';
+import { internalOrchestratorCwds, isInternalFolder, rememberProjectDirectory } from '../lib/project-directories';
+import { resolveWorkspaceShortcut, shortcutFocusContext, type WorkspaceShortcut } from '../lib/workspace-shortcuts';
+import type { Workstream } from '../types';
 import './local-terminal-workspace.css';
 
 function readDirectories(): string[] {
@@ -145,6 +154,9 @@ export function LocalTerminalWorkspace({
   const [workstreamNavRequest, setWorkstreamNavRequest] = useState<WorkstreamRightNavRequest | null>(null);
   const [swarmRequest, setSwarmRequest] = useState<{ swarmId?: string; memberId?: string; nonce: number }>();
   const [rightTab, setRightTab] = useState<RightPanelTab>(readRightPanelTab);
+  const [newConversation, setNewConversation] = useState<NewConversationRequest | null>(null);
+  const [quickJumpOpen, setQuickJumpOpen] = useState(false);
+  const [landingBusy, setLandingBusy] = useState(false);
   const [rightWidth, setRightWidth] = useState(() =>
     clampRightPanelWidth(Number(localStorage.getItem('aha.rightPanel.width')) || 360),
   );
@@ -188,6 +200,14 @@ export function LocalTerminalWorkspace({
     activeLeafState?.cwd ??
     (activeLeafId ? active?.panes?.[activeLeafId]?.cwd : undefined) ??
     active?.cwd;
+  // Orchestrators of Workstreams without a repo there (the default one runs in the home folder) live
+  // in an internal folder; it is a project only if the person added it or opened something else there.
+  const internalCwds = internalOrchestratorCwds(workstreamSnapshot?.workstreams ?? []);
+  const isOrchestratorWindow = (win: { type: string; workerId?: string }) =>
+    win.type === 'agent-session' && agentSessions.some((item) => item.id === win.workerId && item.sessionRole === 'orchestrator');
+  const isInternalOnly = (path: string) =>
+    isInternalFolder(path, internalCwds, directories)
+    && windowLineage.every((item) => !item.effectiveFolder || !isSamePath(item.effectiveFolder, path) || isOrchestratorWindow(item.win));
   const folders = [
     ...directories,
     ...windowLineage.flatMap((item) => {
@@ -200,12 +220,17 @@ export function LocalTerminalWorkspace({
     }),
     ...(selectedCwd && !isAutoManagedWorktreeFolder(selectedCwd) ? [selectedCwd] : []),
   ].reduce<string[]>(
-    (list, path) => (list.some((item) => isSamePath(item, path)) ? list : [...list, path]),
+    (list, path) => (list.some((item) => isSamePath(item, path)) || isInternalOnly(path) ? list : [...list, path]),
     [],
   );
 
   // D1: the sidebar groups folders by the active Workstream's repos; the built-in default keeps the rest.
   const visibleFolders = workstreamFolders(folders, activeWorkstream, workstreamSnapshot?.workstreams ?? []);
+  // Launchers offer every known project, whichever Workstream the sidebar is showing.
+  const projectFolders = uniqueFolders(
+    folders,
+    (workstreamSnapshot?.workstreams ?? []).filter((ws) => ws.status !== 'archived').flatMap((ws) => ws.repos.map((repo) => repo.rootPath)),
+  );
 
   const windowAgentStatus = (win: { id: string }) =>
     pickAttentionStatus(stage.getWindowLeafIds(win.id).map((leafId) => agents.get(ptyIdForLeaf(leafId))));
@@ -392,32 +417,42 @@ export function LocalTerminalWorkspace({
     });
   }, []);
 
+  // One app-wide scan feeds the + menu, the launch dialog and the home folder used here.
   useEffect(() => {
     let cancelled = false;
-    void window.vibeMeet.shellPty
-      .listShells()
-      .then((result) => {
-        if (!cancelled && result.ok) setDefaultCwd(result.defaultCwd);
-      })
-      .catch(() => {});
+    void launcherCatalog.ready().then((state) => {
+      if (!cancelled && state.defaultCwd) setDefaultCwd(state.defaultCwd);
+    });
     return () => {
       cancelled = true;
     };
   }, []);
 
-  const selectFolder = (path: string) => {
+  /**
+   * Shows a folder. A folder already listed keeps its place; an internal Orchestrator folder is only
+   * remembered when the person picked it explicitly.
+   */
+  const selectFolder = (path: string, explicit = false) => {
     setCwd(path);
     localStorage.setItem('aha.terminal.cwd', path);
+    if (!explicit && isInternalFolder(path, internalCwds, directories)) return;
     setDirectories((previous) => {
-      const next = [path, ...previous.filter((item) => item !== path)].slice(0, 20);
-      localStorage.setItem('aha.terminal.directories', JSON.stringify(next));
+      const next = rememberProjectDirectory(previous, path);
+      if (next.length !== previous.length) localStorage.setItem('aha.terminal.directories', JSON.stringify(next));
       return next;
     });
   };
 
   const addFolder = async () => {
     const selected = await pickCwd(selectedCwd);
-    if (selected) selectFolder(selected);
+    if (selected) selectFolder(selected, true);
+  };
+
+  const openNewConversation = (tab: NewConversationTab, prefill: { cwd?: string | undefined } = {}) => {
+    navNonceRef.current += 1;
+    const path = prefill.cwd && !isInternalFolder(prefill.cwd, internalCwds, directories) ? prefill.cwd : undefined;
+    setQuickJumpOpen(false);
+    setNewConversation({ tab, nonce: navNonceRef.current, ...(path ? { cwd: path, repos: [path] } : {}) });
   };
 
   function findLeafByPtyId(ptyId: string) {
@@ -536,11 +571,41 @@ export function LocalTerminalWorkspace({
     void runLegacyImport(defaultWorkstream!);
   }, [defaultWorkstream, workstreamSnapshot?.readOnly, runLegacyImport]);
 
-  const openOrchestratorSession = (sessionId: string, orchestratorCwd: string) => {
+  const openOrchestratorSession = (sessionId: string, orchestratorCwd: string, cliId?: string, workstreamId?: string) => {
     const existing = windows.find((win) => win.type === 'agent-session' && win.workerId === sessionId);
+    // The tab icon is the Orchestrator's real driver, not a Codex default. Callers often just
+    // switched the active Workstream, so read the client's current snapshot, not this render's.
+    const latest = workstreamClient.getSnapshot().snapshot;
+    const ownerId = workstreamId ?? latest?.activeWorkstreamId;
+    const localCliId = cliId
+      ?? agentSessionClient.getSnapshot().find((item) => item.id === sessionId)?.provider
+      ?? latest?.agents.find((agent) => agent.role === 'orchestrator' && agent.workstreamId === ownerId)?.cliId
+      ?? 'codex';
+    // Showing the folder must not add an internal Orchestrator folder to the project list.
     setCwd(orchestratorCwd);
-    if (existing) stage.setActiveWindow(existing.id);
-    else void stageWindowStore.createWindow('agent-session', { cwd: orchestratorCwd, workerId: sessionId, title: 'Orchestrator' });
+    if (existing) {
+      if (existing.localCliId !== localCliId) stageWindowStore.retargetAgentSession(existing.id, { workerId: sessionId, localCliId });
+      stage.setActiveWindow(existing.id);
+    } else {
+      void stageWindowStore.createWindow('agent-session', { cwd: orchestratorCwd, workerId: sessionId, localCliId, title: 'Orchestrator' });
+    }
+  };
+
+  const enterOrchestrator = async (workstream: Workstream) => {
+    if (landingBusy) return;
+    setLandingBusy(true);
+    try {
+      if (workstream.id !== workstreamSnapshot?.activeWorkstreamId) {
+        const error = await workstreamClient.setActive(workstream.id);
+        if (error) return handleNotify(error);
+      }
+      const res = await getWorkstreamTransport().ensureOrchestrator({ workstreamId: workstream.id });
+      if (!res.ok) return handleNotify(res.error);
+      composerFocusRequests.request(res.sessionId);
+      openOrchestratorSession(res.sessionId, workstream.orchestratorCwd, undefined, workstream.id);
+    } finally {
+      setLandingBusy(false);
+    }
   };
 
   const selectTab = (id: string) => {
@@ -583,34 +648,61 @@ export function LocalTerminalWorkspace({
     [stage],
   );
 
-  const handleKey = (event: KeyboardEvent) => {
-    if (event.nativeEvent.isComposing) return;
-    if (
-      event.ctrlKey &&
-      event.shiftKey &&
-      !event.altKey &&
-      !event.metaKey &&
-      event.key.toLowerCase() === 'g'
-    ) {
-      event.preventDefault();
-      event.stopPropagation();
-      if (rightPanel && rightTab === 'changes') {
-        toggleRightPanel(false);
-      } else {
-        changeRightTab('changes');
-        toggleRightPanel(true);
-      }
-      return;
+  const closeTab = (id: string) => {
+    const closing = windows.find((win) => win.id === id);
+    // Closing the tab of a direct session ends it; Worker sessions keep running without a tab.
+    if (closing?.type === 'agent-session' && isStandaloneSession(closing.workerId)) {
+      void window.vibeMeet?.agentSessions?.close({ id: closing.workerId });
     }
-    if (!active || !activeLeafId) return;
+    stage.closeWindow(id);
+  };
 
-    const isNonTerminalInput =
-      event.target instanceof Element &&
-      !event.target.classList.contains('xterm-helper-textarea') &&
-      Boolean(event.target.closest('input, select, textarea, [role="dialog"]'));
+  const toggleChangesPanel = () => {
+    if (rightPanel && rightTab === 'changes') {
+      toggleRightPanel(false);
+    } else {
+      changeRightTab('changes');
+      toggleRightPanel(true);
+    }
+  };
 
-    const isMac = isMacSearchPlatform();
-    if (pendingClosePane) {
+  const runShortcut = (shortcut: WorkspaceShortcut) => {
+    switch (shortcut) {
+      case 'quick-jump':
+        setQuickJumpOpen((open) => !open);
+        return;
+      case 'new-conversation':
+        openNewConversation(lastNewConversationTab(), { cwd: selectedCwd });
+        return;
+      case 'toggle-right-panel':
+        toggleChangesPanel();
+        return;
+      case 'prev-tab':
+      case 'next-tab': {
+        if (!active || !folderWindows.length) return;
+        const index = folderWindows.indexOf(active);
+        const step = shortcut === 'prev-tab' ? -1 : 1;
+        selectTab(folderWindows[(index + step + folderWindows.length) % folderWindows.length].id);
+        return;
+      }
+      case 'close-tab':
+        if (active && activeLeafId) requestClosePane(active.id, activeLeafId);
+        else if (active) closeTab(active.id);
+        return;
+      case 'split-horizontal':
+      case 'split-vertical':
+        if (active && activeLeafId) stage.splitPane(active.id, activeLeafId, shortcut === 'split-horizontal' ? 'horizontal' : 'vertical');
+        return;
+      case 'prev-pane':
+      case 'next-pane':
+        if (active) stage.focusNeighborPane(active.id, shortcut === 'prev-pane' ? 'prev' : 'next');
+    }
+  };
+
+  const handleKey = (event: globalThis.KeyboardEvent) => {
+    if (event.isComposing || event.keyCode === 229 || event.defaultPrevented) return;
+
+    if (pendingClosePane && active && activeLeafId) {
       const inConfirmControl =
         event.target instanceof Element &&
         Boolean(event.target.closest('[data-pane-close-confirm]'));
@@ -643,62 +735,42 @@ export function LocalTerminalWorkspace({
       }
     }
 
-    const isInput =
-      event.target instanceof Element &&
-      Boolean(event.target.closest('input, select, textarea, [role="dialog"]'));
-
-    if (isTerminalSearchShortcut(event)) {
-      if (isInput && !(event.target instanceof Element && event.target.closest('[role="search"]'))) {
-        return;
-      }
+    const focus = shortcutFocusContext(event.target);
+    if (active && activeLeafId && isTerminalSearchShortcut(event)) {
+      const inSearch = event.target instanceof Element && Boolean(event.target.closest('[role="search"]'));
+      if ((focus.inTextField || focus.inDialog) && !inSearch) return;
       event.preventDefault();
       event.stopPropagation();
       setSearchOpen(true);
       return;
     }
 
-    if (!event.ctrlKey || !event.shiftKey || event.altKey || event.metaKey || isInput) return;
-    const keyLower = event.key.toLowerCase();
-
-    if (keyLower === 'd') {
-      event.preventDefault();
-      event.stopPropagation();
-      stage.splitPane(active.id, activeLeafId, 'horizontal');
-    } else if (keyLower === 'e') {
-      event.preventDefault();
-      event.stopPropagation();
-      stage.splitPane(active.id, activeLeafId, 'vertical');
-    } else if (event.key === '[' || event.key === '{') {
-      event.preventDefault();
-      event.stopPropagation();
-      stage.focusNeighborPane(active.id, 'prev');
-    } else if (event.key === ']' || event.key === '}') {
-      event.preventDefault();
-      event.stopPropagation();
-      stage.focusNeighborPane(active.id, 'next');
-    } else if (keyLower === 'w') {
-      event.preventDefault();
-      event.stopPropagation();
-      requestClosePane(active.id, activeLeafId);
-    } else if (event.key === 'PageUp' || event.key === 'PageDown') {
-      event.preventDefault();
-      event.stopPropagation();
-      const index = folderWindows.indexOf(active);
-      selectTab(
-        folderWindows[
-          (index + (event.key === 'PageUp' ? -1 : 1) + folderWindows.length) % folderWindows.length
-        ].id,
-      );
-    }
+    const shortcut = resolveWorkspaceShortcut(event, {
+      mac: isMacSearchPlatform(),
+      ...focus,
+      activeKind: active ? (activeLeafId ? 'terminal' : 'session') : 'none',
+    });
+    if (!shortcut) return;
+    event.preventDefault();
+    event.stopPropagation();
+    runShortcut(shortcut);
   };
 
+  // Window-level so the shortcuts also work while nothing inside the workspace has focus (landing,
+  // after a dialog closed); capture phase so they run before xterm consumes the key.
+  const handleKeyRef = useRef(handleKey);
+  handleKeyRef.current = handleKey;
+  useEffect(() => {
+    const onKeyDown = (event: globalThis.KeyboardEvent) => handleKeyRef.current(event);
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, []);
   return (
     <div
       className="local-terminal-workspace"
       data-sidebar={sidebar}
       data-right-panel={rightPanel}
       style={{ '--right-panel-width': rightPanel ? `${rightWidth}px` : '0px' } as CSSProperties}
-      onKeyDownCapture={handleKey}
     >
       <header className="terminal-workspace-toolbar">
         {onBack && (
@@ -722,9 +794,8 @@ export function LocalTerminalWorkspace({
       {sidebar && (
         <aside className="terminal-workspace-sidebar" aria-label="项目目录">
           <WorkstreamSidebarSwitcher
-            knownFolders={folders}
-            pickFolder={() => pickCwd(selectedCwd)}
             onOpenOrchestrator={openOrchestratorSession}
+            onCreateWorkstream={() => openNewConversation('workstream', { cwd: selectedCwd })}
             onNotify={handleNotify}
           />
           {legacyImportError && defaultWorkstream && !workstreamSnapshot?.readOnly && (
@@ -777,7 +848,7 @@ export function LocalTerminalWorkspace({
                   <div
                     className={`terminal-directory-row ${selectedCwd && isSamePath(selectedCwd, path) ? 'is-selected' : ''}`}
                   >
-                    <button type="button" title={path} onClick={() => selectFolder(path)}>
+                    <button type="button" title={path} onClick={() => selectFolder(path, true)}>
                       <FolderOpen size={15} />
                       <span>{folderName(path)}</span>
                     </button>
@@ -796,22 +867,34 @@ export function LocalTerminalWorkspace({
                         </span>
                       ) : null;
                     })()}
-                    <button
-                      type="button"
-                      title="在此目录打开终端"
-                      aria-label={`在 ${folderName(path)} 打开终端`}
-                      onClick={() => {
-                        selectFolder(path);
-                        stage.createWindow('terminal', {
-                          localCliId: 'shell',
-                          shellId: 'default',
-                          cwd: path,
-                          title: '终端',
-                        });
-                      }}
-                    >
-                      <Plus size={14} />
-                    </button>
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <button
+                          type="button"
+                          className="terminal-directory-row-action"
+                          aria-label={`在 ${folderName(path)} 新建对话`}
+                          onClick={() => {
+                            selectFolder(path, true);
+                            openNewConversation(lastNewConversationTab(), { cwd: path });
+                          }}
+                        >
+                          <MessageSquarePlus size={14} />
+                        </button>
+                      </TooltipTrigger>
+                      <TooltipContent>在此目录新建对话</TooltipContent>
+                    </Tooltip>
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <button
+                          type="button"
+                          aria-label={`在 ${folderName(path)} 打开终端`}
+                          onClick={() => openTerminalAt(path)}
+                        >
+                          <Plus size={14} />
+                        </button>
+                      </TooltipTrigger>
+                      <TooltipContent>在此目录打开终端</TooltipContent>
+                    </Tooltip>
                   </div>
                   {(query && !path.toLowerCase().includes(query.toLowerCase())
                     ? matchingLineage
@@ -900,24 +983,18 @@ export function LocalTerminalWorkspace({
           windows={folderWindows}
           activeWindowId={active?.id ?? null}
           onSelect={selectTab}
-          onClose={(id) => {
-            const closing = folderWindows.find((win) => win.id === id);
-            // Closing the tab of a direct session ends it; Worker sessions keep running without a tab.
-            if (closing?.type === 'agent-session' && isStandaloneSession(closing.workerId)) {
-              void window.vibeMeet?.agentSessions?.close({ id: closing.workerId });
-            }
-            stage.closeWindow(id);
-          }}
+          onClose={closeTab}
           localOnly
           renderTabBadge={(win) => (win.type === 'agent-session' ? null : <AgentStatusBadge status={windowAgentStatus(win)} />)}
           {...(selectedCwd && window.vibeMeet?.agentSessions?.history ? { onOpenHistory: () => setHistoryOpen(true) } : {})}
+          onNewConversation={() => openNewConversation(lastNewConversationTab(), { cwd: selectedCwd })}
           onCreate={(type, opts) => {
             const cwd = selectedCwd ?? opts?.cwd;
             if (type !== 'agent-session') return stage.createWindow(type, { ...opts, cwd });
             const provider = SESSION_DRIVER_IDS.find((id) => id === opts?.localCliId) ?? 'codex';
-            void agentSessionClient.create({ ...(cwd ? { cwd } : {}), provider, policy: 'workspace-write' }).then((res) => {
-              if (!res.ok) return handleNotify(res.error);
-              void stageWindowStore.createWindow('agent-session', { ...opts, cwd: res.session.cwd, workerId: res.session.id });
+            // The starting tier comes from the driver's capabilities (Pi has no workspace-write).
+            void launchDesktopSession({ provider, ...(cwd ? { cwd } : {}), ...(opts?.title ? { title: opts.title } : {}) }).then((res) => {
+              if (!res.ok) handleNotify(res.error);
             });
           }}
         />
@@ -1029,15 +1106,15 @@ export function LocalTerminalWorkspace({
             onNotify={handleNotify}
           />
         ) : (
-          <div className="local-terminal-empty">
-            <Terminal size={28} />
-            <p>{selectedCwd ? `在 ${folderName(selectedCwd)} 中开始工作` : '在这里开始工作'}</p>
-            <small>点击上方 +，打开本机 CLI 或终端</small>
-            <button type="button" onClick={() => void addFolder()}>
-              <FolderOpen size={14} />
-              选择项目目录
-            </button>
-          </div>
+          <WorkspaceLanding
+            folder={selectedCwd && !isInternalFolder(selectedCwd, internalCwds, directories) ? folderName(selectedCwd) : null}
+            workstream={activeWorkstream && !workstreamSnapshot?.readOnly ? { title: activeWorkstream.title } : null}
+            busy={landingBusy}
+            onEnterOrchestrator={() => { if (activeWorkstream) void enterOrchestrator(activeWorkstream); }}
+            onNewWorkstream={() => openNewConversation('workstream', { cwd: selectedCwd })}
+            onNewSession={() => openNewConversation('session', { cwd: selectedCwd })}
+            onAddFolder={() => void addFolder()}
+          />
         )}
         {historyOpen && selectedCwd && (
           <SessionHistoryPanel
@@ -1075,6 +1152,33 @@ export function LocalTerminalWorkspace({
           </div>
         )}
       </main>
+      <NewConversationModal
+        request={newConversation}
+        onClose={() => setNewConversation(null)}
+        knownFolders={projectFolders}
+        {...(selectedCwd && !isInternalFolder(selectedCwd, internalCwds, directories) ? { defaultCwd: selectedCwd } : {})}
+        pickFolder={pickCwd}
+        onOpenOrchestrator={openOrchestratorSession}
+        onLaunched={(path) => { if (path) selectFolder(path); }}
+        onNotify={handleNotify}
+      />
+      <QuickJumpPalette
+        open={quickJumpOpen}
+        onOpenChange={setQuickJumpOpen}
+        workstreams={workstreamSnapshot?.workstreams ?? []}
+        activeWorkstreamId={workstreamSnapshot?.activeWorkstreamId ?? null}
+        folders={projectFolders}
+        tabs={windows}
+        activeTabId={active?.id ?? null}
+        tabFolder={windowFolder}
+        onOpenWorkstream={(ws) => { if (!workstreamSnapshot?.readOnly) void enterOrchestrator(ws); else void workstreamClient.setActive(ws.id); }}
+        onSelectFolder={(path) => selectFolder(path, true)}
+        onSelectTab={selectTab}
+        onNewWorkstream={() => openNewConversation('workstream', { cwd: selectedCwd })}
+        onNewSession={() => openNewConversation('session', { cwd: selectedCwd })}
+        onAddFolder={() => void addFolder()}
+        onToggleRightPanel={() => toggleRightPanel()}
+      />
       {pickerModal}
     </div>
   );
