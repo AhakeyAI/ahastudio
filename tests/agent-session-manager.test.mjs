@@ -678,6 +678,28 @@ function scriptedPermissionDriver(provider, events, options = {}) {
   return driver;
 }
 
+test('a denied approval returns the person’s reason to the requesting driver', async t => {
+  let answer;
+  const manager = new AgentSessionManager({
+    launch: (_id, _cwd, events) => {
+      const driver = scriptedPermissionDriver('codex', events);
+      driver.startTurn = async ({ turnKey }) => {
+        answer = events.onRequest(turnKey, {
+          kind: 'approval', method: 'tool/test', toolInput: '', signal: new AbortController().signal,
+        });
+        return { status: 'accepted' };
+      };
+      return driver;
+    },
+  });
+  t.after(() => manager.dispose());
+  const session = await manager.create({ cwd });
+  await manager.send(session.id, { text: 'test' });
+  const approval = manager.getTimeline(session.id).turns[0].items.find(item => item.kind === 'approval');
+  assert.equal(manager.respond(session.id, approval.approvalId, false, 'Use the offline fixture'), true);
+  assert.deepEqual(await answer, { decision: 'decline', reason: 'Use the offline fixture' });
+});
+
 test('a provider-rejected downgrade rolls back intent before an ordinary send', async (t) => {
   const drivers = [];
   const manager = new AgentSessionManager({

@@ -127,6 +127,28 @@ function recorder(onRequest = async () => ({ decision: 'decline' })) {
   };
 }
 
+test('Windows child environment contains one PATH including a mixed-case override', { skip: process.platform !== 'win32' }, () => {
+  const env = agentEnvironment({ Path: 'worker-bin' });
+  assert.deepEqual(Object.keys(env).filter(key => key.toUpperCase() === 'PATH'), ['PATH']);
+  assert.equal(env.PATH, 'worker-bin');
+});
+
+test('Claude applies the last permission picked while the required MCP tool is connecting', async t => {
+  const child = fakeChild();
+  const driver = new ClaudeSessionDriver(child, recorder().events, {
+    policy: 'workspace-write', ahaMcp: { role: 'worker', requiredTool: 'board' },
+  });
+  t.after(() => driver.close());
+  standardClaudeAgent(child, { onControl(msg, io) {
+    if (msg.request.subtype !== 'mcp_status') return false;
+    driver.permissionPickedWhileStarting({ permissionMode: 'ask', readOnly: true });
+    io.send(controlSuccess(msg.request_id, { mcpServers: [{ name: 'aha', status: 'connected', tools: ['board'] }] }));
+    return true;
+  } });
+  await driver.open({ cwd: tmpdir(), model: null, policy: 'workspace-write' });
+  assert.equal(driver.runningPermissionMode().effective.readOnly, true);
+});
+
 const SAMPLE_MODELS = [
   {
     value: 'default',

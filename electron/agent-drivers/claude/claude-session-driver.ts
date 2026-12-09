@@ -339,11 +339,12 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
         await this.setEffort(effort);
       }
       await this.applyPermission(permissionStateFrom({ permission, policy }));
-      this.opening = false;
-      const picked = this.pickedWhileStarting;
-      this.pickedWhileStarting = null;
-      if (picked && !samePermissionState(picked, this.requestedPermission)) await this.applyPermission(picked);
       if (this.ahaMcp?.requiredTool) await this.waitForAhaTool(this.ahaMcp.requiredTool);
+      while (this.pickedWhileStarting) {
+        const picked = this.pickedWhileStarting;
+        this.pickedWhileStarting = null;
+        if (!samePermissionState(picked, this.requestedPermission)) await this.applyPermission(picked);
+      }
       return this.claudeSessionId;
     } catch (error) {
       throw new Error(this.proc.withStderr(this.redact(describe(error)), (text) => this.redact(text)));

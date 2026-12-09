@@ -777,9 +777,17 @@ export class AcpSessionDriver implements AgentSessionDriver {
     const params = object(record.params);
     const turn = this.active;
     // A reopened session replays its history; only the running prompt's updates are shown.
-    if (!turn || params.sessionId !== this.acpSessionId) return;
+    if (params.sessionId !== this.acpSessionId) return;
+    const update = object(params.update);
+    if (update.sessionUpdate === 'config_option_update') {
+      this.readConfigOptions(update.configOptions);
+      this.emitPermissionState();
+      if (turn) this.sawEvidence(turn);
+      return;
+    }
+    if (!turn) return;
     this.sawEvidence(turn);
-    this.applyUpdate(turn, object(params.update));
+    this.applyUpdate(turn, update);
   }
 
   private sawEvidence(turn: AcpTurn): void {
@@ -842,9 +850,6 @@ export class AcpSessionDriver implements AgentSessionDriver {
         });
         return;
       }
-      case 'config_option_update':
-        this.readConfigOptions(update.configOptions);
-        return;
       case 'current_mode_update':
         this.currentMode = text(update.currentModeId) ?? this.currentMode;
         this.emitPermissionState();

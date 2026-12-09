@@ -55,6 +55,8 @@ export interface SwarmDriverLaunchSpec {
   cliId: string;
   cwd: string;
   policy: AgentSessionPolicy;
+  resumeSessionId?: string;
+  developerInstructions?: string;
   /** Members are always sandboxed workers: never unsandboxed access or a persisted "always" grant. */
   executionScope: 'sandboxed-worker';
   /** The member's own Swarm MCP credentials; the token is redacted from everything the driver reports. */
@@ -109,6 +111,7 @@ export interface AddMemberInput {
 }
 
 interface MemberRuntime {
+  stopping?: Promise<void>;
   driver: AgentSessionDriver;
   token: string;
   turnKey: string | null;
@@ -215,8 +218,7 @@ export class SwarmService {
     this.disposed = true;
     for (const waiter of this.waiters) waiter.resolve([]);
     this.waiters.clear();
-    await Promise.all([...this.runtime.values()].map((rt) => rt.driver.close(true).catch(() => undefined)));
-    this.runtime.clear();
+    await Promise.all([...this.runtime.keys()].map((memberId) => this.stopRuntime(memberId)));
     this.tokens.clear();
   }
 
@@ -693,9 +695,13 @@ export class SwarmService {
     const timeline = this.timelines.get(memberId);
     timeline?.endActiveTurn('interrupted', 'stopped');
     timeline?.setMeta({ alive: false });
-    this.runtime.delete(memberId);
     this.tokens.delete(rt.token);
-    await rt.driver.close(true).catch(() => undefined);
+    rt.stopping ??= Promise.resolve().then(async () => {
+      await rt.driver.close(true).catch(() => undefined);
+      await rt.driver.exitConfirmed;
+      if (this.runtime.get(memberId) === rt) this.runtime.delete(memberId);
+    });
+    await rt.stopping;
   }
 
   /** Lets a member that has been idle for `idleMs` go dormant; a later `@name` resumes its conversation. */
@@ -886,6 +892,12 @@ export class SwarmService {
     let failed = false;
     let retry = false;
     try {
+      const stopping = this.runtime.get(memberId)?.stopping;
+      if (stopping) {
+        await stopping;
+        retry = true;
+        return;
+      }
       const policy = this.driverPolicy(session, member);
       const unsupported = policy === 'read-only' ? headlessWorkerSupportError(member.cliId, policy) : null;
       if (unsupported) {
@@ -980,7 +992,7 @@ export class SwarmService {
   /** The runtime was opened under a different tier or network than the member's latest ceiling allows. */
   private runtimeIsStale(member: SwarmMember, rt: MemberRuntime): boolean {
     const latest = this.store.getSession(member.swarmId);
-    if (!latest) return true;
+    if (!latest || rt.stopping || this.runtime.get(member.id) !== rt) return true;
     return rt.policy !== this.driverPolicy(latest, member) || rt.network !== memberNetwork(latest, member);
   }
 
@@ -995,7 +1007,7 @@ export class SwarmService {
     return withPreamble ? `${buildMemberPreamble(session, member, roster, effectiveMemberPolicy(session, member) === 'full-auto')}\n\n${board}` : board;
   }
 
-  private async startDriver(session: SwarmSession, member: SwarmMember): Promise<MemberRuntime> {
+  private async startDriver(session: SwarmSession, member: SwarmMember, resumeId = member.providerSessionId): Promise<MemberRuntime> {
     const caller: SwarmCaller = { swarmId: session.id, role: member.roleKind, name: member.name, memberId: member.id };
     const token = this.issueToken(caller);
     let rt: MemberRuntime | null = null;
@@ -1011,15 +1023,17 @@ export class SwarmService {
     };
     const policy = this.driverPolicy(session, member);
     const network = memberNetwork(session, member);
+    const roster = this.store.listMembers(session.id).filter((m) => m.state !== 'killed' && m.roleKind === 'member');
+    const developerInstructions = member.roleKind === 'member' ? buildMemberPreamble(session, member, roster, effectiveMemberPolicy(session, member) === 'full-auto') : undefined;
     const driver = this.deps.launchDriver({
+      ...(resumeId ? { resumeSessionId: resumeId } : {}),
+      ...(developerInstructions ? { developerInstructions } : {}),
       swarmId: session.id, memberId: member.id, memberName: member.name, roleKind: member.roleKind, cliId: member.cliId,
       cwd: member.cwd, policy, executionScope: 'sandboxed-worker', credentials: { url: this.deps.endpointUrl(), token },
       approvedTools: swarmApprovedTools(member.roleKind), requiredTool: SWARM_REQUIRED_TOOL, events,
     });
     rt = { driver, token, turnKey: null, needsPreamble: true, policy, network };
     this.runtime.set(member.id, rt);
-    const roster = this.store.listMembers(session.id).filter((m) => m.state !== 'killed' && m.roleKind === 'member');
-    const developerInstructions = member.roleKind === 'member' ? buildMemberPreamble(session, member, roster, effectiveMemberPolicy(session, member) === 'full-auto') : undefined;
     const open = (resumeSessionId?: string) => driver.open({
       cwd: member.cwd, model: member.model, effort: member.effort, policy, network, executionScope: 'sandboxed-worker',
       ...(resumeSessionId ? { resumeSessionId } : {}),
@@ -1027,12 +1041,17 @@ export class SwarmService {
     });
     try {
       let sessionIdValue: string;
-      if (member.providerSessionId) {
+      if (resumeId) {
         try {
-          sessionIdValue = await open(member.providerSessionId);
+          sessionIdValue = await open(resumeId);
           rt.needsPreamble = false;
         } catch (error) {
-          if (!driver.alive) throw error;
+          if (!driver.alive || rt.stopping) throw error;
+          if (member.cliId === 'claude') {
+            await this.stopRuntime(member.id);
+            if (this.disposed || this.gitHeld.has(member.id) || member.state === 'killed') throw error;
+            return this.startDriver(session, member, null);
+          }
           sessionIdValue = await open();
         }
       } else {
@@ -1045,9 +1064,7 @@ export class SwarmService {
       this.timelineFor(member).setMeta({ alive: true, providerSessionId: sessionIdValue, model: driver.effectiveModel ?? member.model });
       return rt;
     } catch (error) {
-      if (this.runtime.get(member.id) === rt) this.runtime.delete(member.id);
-      this.tokens.delete(token);
-      await driver.close(true).catch(() => undefined);
+      if (this.runtime.get(member.id) === rt) await this.stopRuntime(member.id);
       throw error;
     }
   }
@@ -1078,7 +1095,7 @@ export class SwarmService {
   private onTurnCompleted(memberId: string, turnKey: string, result: AgentTurnResult): void {
     const rt = this.runtime.get(memberId);
     const member = this.store.getMember(memberId);
-    if (!rt || !member || rt.turnKey !== turnKey) return;
+    if (!rt || rt.stopping || !member || rt.turnKey !== turnKey) return;
     rt.turnKey = null;
     this.timelines.get(memberId)?.completeTurn({
       turnId: result.turnId, stopReason: result.stopReason, usage: result.usage, error: result.error,
@@ -1109,13 +1126,10 @@ export class SwarmService {
   }
 
   private onDriverExit(memberId: string, rt: MemberRuntime, reason: string): void {
-    if (this.runtime.get(memberId) !== rt) return;
-    this.runtime.delete(memberId);
-    this.tokens.delete(rt.token);
-    void rt.driver.close(true).catch(() => undefined);
+    if (this.runtime.get(memberId) !== rt || rt.stopping) return;
     const exitedTimeline = this.timelines.get(memberId);
     exitedTimeline?.endActiveTurn('failed', reason);
-    exitedTimeline?.setMeta({ alive: false });
+    void this.stopRuntime(memberId);
     const member = this.store.getMember(memberId);
     if (!member || member.state === 'killed') return;
     const session = this.store.getSession(member.swarmId);

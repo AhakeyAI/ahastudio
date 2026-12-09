@@ -123,6 +123,24 @@ test('an existing writable member relaunches and resumes read-only after the coo
   assert.equal(drivers[1].turns, 1);
 });
 
+test('Claude relaunch waits for OS exit and receives resume context at process launch', async t => {
+  const { service, store, swarm, coordinator, member, drivers } = await setup(t, 'claude');
+  let confirmExit;
+  drivers[0].exitConfirmed = new Promise(resolve => { confirmExit = resolve; });
+  service.setMemberCeiling(swarm.id, { policy: 'read-only', network: false });
+  service.postMessage(coordinator, { text: '@writer review' });
+  try {
+    await waitFor(() => drivers[0].closeCalls > 0);
+    assert.equal(drivers.length, 1);
+  } finally {
+    confirmExit();
+  }
+  await waitFor(() => store.getMember(member.id).turnCount === 2);
+  assert.equal(drivers[1].spec.resumeSessionId, 'fake-writer');
+  assert.ok(drivers[1].spec.developerInstructions);
+  assert.equal(drivers[1].spec.developerInstructions, drivers[1].openInputs[0].developerInstructions);
+});
+
 test('a writable member whose driver lacks read-only support pauses instead of launching or reusing its writer', async (t) => {
   const { service, store, swarm, coordinator, member, drivers } = await setup(t, 'grok');
   service.setMemberCeiling(swarm.id, { policy: 'read-only', network: false });

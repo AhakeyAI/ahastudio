@@ -1113,7 +1113,7 @@ export class AgentSessionManager {
     const pending = session?.requests.get(requestId);
     if (!session || !pending || pending.request.kind !== 'approval') return false;
     this.settleRequest(session, requestId, allow ? 'approved' : 'denied', reason ?? null);
-    pending.resolve(allow ? { decision: 'accept' } : DECLINE);
+    pending.resolve(allow ? { decision: 'accept' } : { decision: 'decline', ...(reason !== undefined ? { reason } : {}) });
     return true;
   }
 
