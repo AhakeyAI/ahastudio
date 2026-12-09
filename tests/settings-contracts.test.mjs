@@ -1,10 +1,27 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { ipcMain } from 'electron';
 import * as desktopIpc from '../dist-electron/ipc/desktop.js';
 import * as settingsIpc from '../dist-electron/ipc/settings.js';
 import * as settingsWindow from '../dist-electron/ipc/settings-window.js';
 import * as settingsMigration from '../dist-electron/settings-migration.js';
 import * as localCli from '../dist-electron/local-cli.js';
+
+test('agent permission IPC denies every sender when no trust callback is configured', async () => {
+  const handlers = new Map();
+  const original = ipcMain.handle;
+  ipcMain.handle = (channel, handler) => handlers.set(channel, handler);
+  try {
+    settingsIpc.registerSettingsIpc();
+    for (const channel of ['settings:get-agent-permissions', 'settings:set-agent-permissions']) {
+      const result = await handlers.get(channel)({ sender: { id: 99 } }, {});
+      assert.equal(result.ok, false, channel);
+      assert.match(result.error, /not an authorized/);
+    }
+  } finally {
+    ipcMain.handle = original;
+  }
+});
 
 test('UI preference validation keeps handheld mode out of voice preferences', () => {
   assert.equal(typeof desktopIpc.buildUiPreferencesUpdate, 'function');

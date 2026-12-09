@@ -400,7 +400,8 @@ export interface TerminalPermissionLaunch {
 
 /**
  * Terminal launch arguments for a CLI. Hand-written permission flags in `customArgs` win over the
- * preset; Claude's bypass switch is dropped for a non-sandboxed POSIX root (Claude refuses it).
+ * preset, except Claude's bypass switch: that is dropped from the final argv for a non-sandboxed
+ * POSIX root (Claude refuses it). Pi's unavailable ask mode becomes an explicit read-only tool set.
  */
 export function planTerminalPermissionLaunch(input: {
   agent: PermissionAgentId;
@@ -420,16 +421,21 @@ export function planTerminalPermissionLaunch(input: {
   const customText = settings.customArgs[input.agent] ?? '';
   const custom = tokenizeCustomArgs(customText, input.platform ?? 'linux');
   const customArgsSetPermission = agentArgsSetPermission(input.agent, customText);
-  let preset = customArgsSetPermission ? [] : terminalPermissionArgs(input.agent, requested);
-  let notice: string | null = null;
+  const piCannotAsk = input.agent === 'pi' && !requested.readOnly && !customArgsSetPermission &&
+    requested.permissionMode !== 'own' && requested.permissionMode !== 'full-access';
+  const preset = customArgsSetPermission ? [] : piCannotAsk
+    ? [...TERMINAL_PERMISSION_ARGS.pi.readOnly!]
+    : terminalPermissionArgs(input.agent, requested);
+  let notice: string | null = piCannotAsk
+    ? '\r\n[AhaStudio] Pi 无法在每次工具调用前逐项确认，已限制为只读工具 read/grep/find/ls 并禁用 MCP；如需写入，请明确选择「完全访问」或「沿用 CLI 配置」。\r\n'
+    : null;
+  // Root bypass filtering applies after custom arguments too: hand-writing the flag cannot evade it.
+  const assembled = [...preset, ...custom];
   const root = planClaudeRootLaunch({
-    agent: input.agent, presetArgs: preset, isRoot: input.isRoot === true, platform: input.platform ?? 'linux', env: input.env ?? [],
+    agent: input.agent, presetArgs: assembled, isRoot: input.isRoot === true, platform: input.platform ?? 'linux', env: input.env ?? [],
   });
-  if (root) {
-    preset = root.presetArgs;
-    notice = root.notice;
-  }
-  return { args: [...preset, ...custom], customArgsSetPermission, notice, choice: requested.permissionMode };
+  if (root) notice = [notice, root.notice].filter(Boolean).join('');
+  return { args: root?.presetArgs ?? assembled, customArgsSetPermission, notice, choice: requested.permissionMode };
 }
 
 export const CLAUDE_ROOT_BYPASS_NOTICE =
@@ -438,7 +444,7 @@ export const CLAUDE_ROOT_BYPASS_NOTICE =
 // Claude allows bypass as root inside a declared sandbox; AhaStudio never sets these itself.
 const CLAUDE_ROOT_SANDBOX_ENV = ['IS_SANDBOX', 'CLAUDE_CODE_BUBBLEWRAP'] as const;
 
-/** Drops AhaStudio's own Claude bypass preset for a non-sandboxed POSIX root; null to launch as asked. */
+/** Drops Claude's bypass switch from the final argv for a non-sandboxed POSIX root. */
 export function planClaudeRootLaunch(input: {
   agent: PermissionAgentId; presetArgs: readonly string[]; isRoot: boolean; platform: string;
   env: readonly (Readonly<Record<string, string | undefined>> | undefined)[];
@@ -958,19 +964,24 @@ function lowerTier(a: WorkerAutonomyTier, b: WorkerAutonomyTier): WorkerAutonomy
 /**
  * The ceiling a running coordinator conversation grants its members: its effective (clamped,
  * running) state, never its intent. A pick that has not landed yet (next turn or relaunch) counts
- * as `ask` until the driver runs it, so a pending escalation never reaches members early. A
- * conversation with no running driver yet uses its stored state, which is what it will launch with.
+ * as `ask` until the driver runs it, so a pending escalation never reaches members early, and so
+ * does a conversation still starting before its handshake reports a state. An inactive
+ * conversation (stopped, failed, saved) uses its stored state, which is what it will launch with.
  */
 export function snapshotRunningPermission(input: {
   permission?: Partial<AgentPermissionState> | null;
   policy?: unknown;
   effectivePermission?: EffectivePermissionState | null;
   network?: boolean;
+  /** `starting` with no running state yet: the handshake has not confirmed anything. */
+  status?: string;
 }): Required<PermissionCeiling> {
   const intent = permissionStateFrom(input);
   const running = input.effectivePermission;
   let permission: AgentPermissionState = intent;
-  if (running) {
+  if (!running && input.status === 'starting') {
+    permission = { permissionMode: 'ask', readOnly: intent.readOnly };
+  } else if (running) {
     const landed = !running.pendingNextTurn && samePermissionState(running.requested, intent);
     permission = landed
       ? { permissionMode: running.effective.permissionMode, readOnly: running.effective.readOnly }

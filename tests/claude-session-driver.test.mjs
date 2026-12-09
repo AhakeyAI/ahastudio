@@ -589,7 +589,7 @@ test('permissions: workspace-write asks user & sanitizes ANSI; read-only denies;
   assert.ok(rec2.timeline.some((e) => e.type === 'notice' && /只读/.test(e.text)));
   await d2.close();
 
-  // 3. full-auto bypass refusal falls back to auto -> default, auto-approves Bash, still asks ExitPlanMode & AskUserQuestion
+  // 3. full-auto bypass and auto refused: the accepted default rung applies, so Bash asks like ExitPlanMode & AskUserQuestion
   const child3 = fakeChild();
   const modesTried = [];
   const replies3 = [];
@@ -645,13 +645,19 @@ test('permissions: workspace-write asks user & sanitizes ANSI; read-only denies;
   const d3 = new ClaudeSessionDriver(child3, rec3.events, { sessionId: 'sid-fa', policy: 'full-auto', executionScope: 'direct' });
   await d3.open({ cwd: tmpdir(), model: null, policy: 'full-auto', executionScope: 'direct' });
   assert.deepEqual(modesTried, ['bypassPermissions', 'auto', 'default']);
+  const landed = d3.runningPermissionMode();
+  assert.deepEqual(landed.requested, { permissionMode: 'full-access', readOnly: false }, 'the pick stays visible as intent');
+  assert.deepEqual(landed.effective, { permissionMode: 'ask', readOnly: false }, 'the accepted default rung is what runs');
+  assert.match(landed.fallbackReason ?? '', /bypass|auto/);
   await d3.startTurn({ turnKey: 'k1', prompt: 'go' });
   await rec3.finished;
-  assert.equal(rec3.requests.length, 2, 'Bash auto-approved; ExitPlanMode and AskUserQuestion asked user');
+  assert.equal(rec3.requests.length, 3, 'Bash, ExitPlanMode and AskUserQuestion all asked the person');
   assert.equal(rec3.requests[0].kind, 'approval');
-  assert.equal(rec3.requests[0].toolInput, '1. Refactor');
-  assert.equal(rec3.requests[1].kind, 'question');
-  assert.equal(rec3.requests[1].questions[1].multiSelect, true);
+  assert.equal(rec3.requests[0].toolInput, 'echo ok');
+  assert.equal(rec3.requests[1].kind, 'approval');
+  assert.equal(rec3.requests[1].toolInput, '1. Refactor');
+  assert.equal(rec3.requests[2].kind, 'question');
+  assert.equal(rec3.requests[2].questions[1].multiSelect, true);
   assert.equal(replies3[0].response.response.behavior, 'allow');
   assert.equal(replies3[1].response.response.behavior, 'allow');
   assert.deepEqual(replies3[2].response.response, {
@@ -675,6 +681,57 @@ test('permissions: workspace-write asks user & sanitizes ANSI; read-only denies;
     questions: [{ header: 'Env', question: 'Target?', options: [{ label: 'Prod', description: '' }] }],
   });
   assert.equal(parsed.reply(null, 'tu_dismiss').behavior, 'deny');
+});
+
+test('raw person-only and sandbox-bypass fields reach the host before worker autonomy', async () => {
+  // Both provider spellings bypass the coordinator's Aha allowlist and reach the person.
+  const child = fakeChild();
+  const rec = recorder(async () => ({ decision: 'decline' }));
+  const driver = new ClaudeSessionDriver(child, rec.events, {
+    sessionId: 'sid-person', policy: 'full-auto', executionScope: 'direct', ahaMcp: { role: 'coordinator' },
+  });
+  const io = standardClaudeAgent(child, {
+    onUser: async () => {
+      for (const [index, field] of ['requiresUserInteraction', 'requires_user_interaction'].entries()) {
+        const id = `person-${index}`;
+        io.send({ type: 'control_request', request_id: id, request: {
+          subtype: 'can_use_tool', tool_name: 'mcp__aha__swarm', tool_use_id: `tu_${index}`,
+          input: { action: 'status' }, [field]: true,
+        } });
+        await io.waitFor((sent) => sent.response?.request_id === id);
+      }
+      io.send({ type: 'result', subtype: 'success' });
+    },
+  });
+  await driver.open({ cwd: tmpdir(), model: null, policy: 'full-auto', executionScope: 'direct' });
+  await driver.startTurn({ turnKey: 'k1', prompt: 'go' });
+  await rec.finished;
+  assert.equal(rec.requests.length, 2, 'the Aha allowlist cannot answer a person-only request');
+  assert.deepEqual(rec.requests.map((request) => request.personOnly), [true, true]);
+  await driver.close();
+
+  // A worker's full-access hostAutoAllow cannot consume the bypass; the shared adapter receives it.
+  const workerChild = fakeChild();
+  const workerRec = recorder(async () => ({ decision: 'decline', reason: 'hard boundary' }));
+  const worker = new ClaudeSessionDriver(workerChild, workerRec.events, { sessionId: 'sid-worker', policy: 'full-auto' });
+  let bypassReply;
+  const workerIo = standardClaudeAgent(workerChild, {
+    onUser: async () => {
+      workerIo.send({ type: 'control_request', request_id: 'bypass', request: {
+        subtype: 'can_use_tool', tool_name: 'Bash', tool_use_id: 'tu_bypass',
+        input: { command: 'echo outside', dangerouslyDisableSandbox: true },
+      } });
+      bypassReply = await workerIo.waitFor((sent) => sent.response?.request_id === 'bypass');
+      workerIo.send({ type: 'result', subtype: 'success' });
+    },
+  });
+  await worker.open({ cwd: tmpdir(), model: null, policy: 'full-auto', executionScope: 'sandboxed-worker' });
+  await worker.startTurn({ turnKey: 'k1', prompt: 'go' });
+  await workerRec.finished;
+  assert.equal(workerRec.requests.length, 1);
+  assert.equal(workerRec.requests[0].dangerouslyDisableSandbox, true);
+  assert.equal(bypassReply.response.response.behavior, 'deny');
+  await worker.close();
 });
 
 test('control_cancel_request aborts in-flight prompt signal and sends no control_response', async () => {

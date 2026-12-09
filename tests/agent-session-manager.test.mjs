@@ -7,6 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 import { AGENT_SESSION_ID, AgentSessionManager, MAX_QUEUED_MESSAGES } from '../dist-electron/orchestration/agent-session-manager.js';
 import { CodexAppServerPilot, coordinatorApprovedMcpTools } from '../dist-electron/orchestration/codex-app-server-pilot.js';
+import { snapshotRunningPermission } from '../dist-electron/orchestration/agent-permissions.js';
 
 test('tool reload stays in one thread and rejects concurrent reload/send without stopping the driver', async t => {
   const { manager, sent } = setup(t);
@@ -632,4 +633,168 @@ test('/feedback requires a turn and uploads thread logs with an optional reason'
   assert.equal(req.includeLogs, true);
   assert.equal(req.reason, 'slash menu check');
   assert.equal(req.threadId, 'mock-thread-id');
+});
+
+function scriptedPermissionDriver(provider, events, options = {}) {
+  const driver = {
+    provider, alive: true, busy: false, closing: false, sessionId: null, latestTurnKey: null,
+    closes: 0, starts: [], current: options.permission ?? { permissionMode: 'full-access', readOnly: false },
+    async open({ resumeSessionId }) {
+      if (options.failOpen) {
+        driver.alive = false;
+        return resumeSessionId ?? 'failed-thread';
+      }
+      driver.sessionId = resumeSessionId ?? `${provider}-thread`;
+      return driver.sessionId;
+    },
+    runningPermissionMode() {
+      return {
+        requested: { ...driver.current }, effective: { ...driver.current }, reported: null,
+        pendingNextTurn: false, fallbackReason: null, activeMode: driver.current.permissionMode,
+      };
+    },
+    async applyPermissionMode(state) {
+      if (options.rejectPermission) throw new Error('provider refused the downgrade');
+      if (options.needsRelaunch) {
+        return { status: 'needs-relaunch', state: { ...driver.runningPermissionMode(), requested: { ...state }, pendingNextTurn: true } };
+      }
+      driver.current = { ...state };
+      return { status: 'applied', state: driver.runningPermissionMode() };
+    },
+    permissionPickedWhileStarting(state) { driver.current = { ...state }; },
+    async startTurn(input) {
+      driver.starts.push(input);
+      setImmediate(() => events.onTurnCompleted(input.turnKey, {
+        turnId: input.turnKey, stopReason: 'completed', finalText: '', diff: null, usage: null, error: null,
+      }));
+      return { status: 'accepted' };
+    },
+    async close() { driver.closes += 1; driver.alive = false; driver.closing = true; },
+    async waitForIdle() { return true; },
+    read() { return null; },
+    redactText: (text) => text,
+    models() { return []; },
+  };
+  return driver;
+}
+
+test('a provider-rejected downgrade rolls back intent before an ordinary send', async (t) => {
+  const drivers = [];
+  const manager = new AgentSessionManager({
+    launch: (_id, _cwd, events, options) => {
+      const driver = scriptedPermissionDriver('codex', events, { permission: options.permission, rejectPermission: true });
+      drivers.push(driver);
+      return driver;
+    },
+  });
+  t.after(() => manager.dispose());
+  const session = await manager.create({ cwd, permission: { permissionMode: 'full-access', readOnly: false }, policy: 'full-auto' });
+  const changed = await manager.setPermission(session.id, { permissionMode: 'ask', readOnly: false });
+  assert.equal(changed.ok, false);
+  assert.match(changed.error, /provider refused/);
+  const info = manager.list().find((item) => item.id === session.id);
+  assert.deepEqual(info.permission, { permissionMode: 'full-access', readOnly: false });
+  assert.equal(info.policy, 'full-auto');
+  assert.equal((await manager.send(session.id, { text: 'ordinary send' })).status, 'accepted');
+  assert.equal(drivers[0].starts.length, 1);
+  assert.equal(drivers[0].starts[0].permission, undefined, 'no phantom stricter pick is sent');
+  assert.deepEqual(drivers[0].current, { permissionMode: 'full-access', readOnly: false });
+});
+
+test('setPermission reports a failed relaunch and restores the previous intent', async (t) => {
+  const drivers = [];
+  const manager = new AgentSessionManager({
+    launch: (_id, _cwd, events, options) => {
+      const driver = scriptedPermissionDriver('pi', events, {
+        permission: options.permission, needsRelaunch: true, failOpen: drivers.length > 0,
+      });
+      drivers.push(driver);
+      return driver;
+    },
+  });
+  t.after(() => manager.dispose());
+  const session = await manager.create({ cwd, provider: 'pi', permission: { permissionMode: 'full-access', readOnly: false }, policy: 'full-auto' });
+  assert.equal((await manager.send(session.id, { text: 'seed' })).status, 'accepted');
+  await until(() => manager.list().find((item) => item.id === session.id).status === 'idle');
+  const changed = await manager.setPermission(session.id, { permissionMode: 'full-access', readOnly: true });
+  assert.equal(changed.ok, false);
+  assert.equal(drivers.length, 2);
+  assert.equal(drivers[0].closes, 1);
+  const info = manager.list().find((item) => item.id === session.id);
+  assert.deepEqual(info.permission, { permissionMode: 'full-access', readOnly: false });
+  assert.equal(info.policy, 'full-auto');
+  assert.equal(info.status, 'failed');
+  assert.equal(drivers[1].starts.length, 0, 'the failed replacement never took a turn');
+});
+
+test('OpenCode read-only handoff is refused before the live desktop writer stops', async (t) => {
+  const drivers = [];
+  const manager = new AgentSessionManager({
+    launch: (_id, _cwd, events, options) => {
+      const driver = scriptedPermissionDriver('opencode', events, { permission: options.permission });
+      drivers.push(driver);
+      return driver;
+    },
+  });
+  t.after(() => manager.dispose());
+  const session = await manager.create({ cwd, provider: 'opencode', permission: { permissionMode: 'full-access', readOnly: true }, policy: 'read-only' });
+  assert.equal((await manager.send(session.id, { text: 'seed' })).status, 'accepted');
+  await until(() => manager.list().find((item) => item.id === session.id).status === 'idle');
+  const handoff = await manager.handoffToTerminal(session.id);
+  assert.equal(handoff.ok, false);
+  assert.match(handoff.error, /没有可验证的终端只读启动参数/);
+  assert.equal(drivers[0].closes, 0);
+  assert.equal(drivers[0].alive, true);
+  const info = manager.list().find((item) => item.id === session.id);
+  assert.equal(info.handoff, null);
+  assert.equal(info.status, 'idle');
+});
+
+test('a mid-start permission pick cannot lift the running read-only ceiling before confirmation', async (t) => {
+  let releaseOpen;
+  const gate = new Promise((resolve) => { releaseOpen = resolve; });
+  let running = { permissionMode: 'full-access', readOnly: true };
+  let requested = { ...running };
+  const snapshot = () => ({
+    requested: { ...requested }, effective: { ...running }, reported: null,
+    pendingNextTurn: JSON.stringify(requested) !== JSON.stringify(running), fallbackReason: null, activeMode: running.permissionMode,
+  });
+  const driver = {
+    provider: 'codex', alive: true, busy: false, sessionId: null,
+    async open() { await gate; driver.sessionId = 'slow-thread'; return driver.sessionId; },
+    permissionPickedWhileStarting(state) { requested = { ...state }; },
+    runningPermissionMode: snapshot,
+    async startTurn(input) {
+      running = { ...requested };
+      events.onPermissionStateChanged?.(snapshot());
+      setImmediate(() => events.onTurnCompleted(input.turnKey, { turnId: input.turnKey, stopReason: 'completed', finalText: '', diff: null, usage: null, error: null }));
+      return { status: 'accepted' };
+    },
+    async close() { driver.alive = false; },
+    read() { return null; }, redactText: (text) => text,
+  };
+  let events;
+  const manager = new AgentSessionManager({ launch: (_id, _cwd, eventHandlers) => { events = eventHandlers; return driver; } });
+  t.after(() => manager.dispose());
+  const creating = manager.create({ cwd, permission: running, policy: 'read-only' });
+  await until(() => manager.list().length === 1);
+  const id = manager.list()[0].id;
+  const picked = await manager.setPermission(id, { permissionMode: 'full-access', readOnly: false });
+  assert.equal(picked.ok, true);
+  assert.equal(picked.pending, true);
+  const ceilingBeforeOpen = snapshotRunningPermission({
+    permission: manager.list()[0].permission, effectivePermission: manager.list()[0].effectivePermission, network: true,
+  });
+  assert.deepEqual(ceilingBeforeOpen, { policy: 'read-only', network: false, permission: { permissionMode: 'ask', readOnly: true } });
+  releaseOpen();
+  await creating;
+  const ceilingAfterOpen = snapshotRunningPermission({
+    permission: manager.list()[0].permission, effectivePermission: manager.list()[0].effectivePermission, network: true,
+  });
+  assert.deepEqual(ceilingAfterOpen, ceilingBeforeOpen);
+  assert.equal((await manager.send(id, { text: 'confirm next turn' })).status, 'accepted');
+  const landed = snapshotRunningPermission({
+    permission: manager.list()[0].permission, effectivePermission: manager.list()[0].effectivePermission, network: true,
+  });
+  assert.deepEqual(landed, { policy: 'full-auto', network: true, permission: { permissionMode: 'full-access', readOnly: false } });
 });

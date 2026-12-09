@@ -26,6 +26,10 @@ import {
 import { AcpRequestError } from './acp-form-elicitation.js';
 import { acpLaunchGrantsFullAccess, type AcpClaimedRequest, type AcpLaunchSpec, type AcpToolUpdate } from './acp-dialects.js';
 
+const PERMISSION_MODE_NAMES: Record<AgentPermissionState['permissionMode'], string> = {
+  own: '沿用 CLI 配置', ask: '逐项确认', 'accept-edits': '自动接受编辑', auto: '智能代审', 'full-access': '完全访问',
+};
+
 export const ACP_PROTOCOL_VERSION = 1;
 const AUTH_REQUIRED = -32000;
 const OUTPUT_LIMIT = 512 * 1024;
@@ -681,7 +685,7 @@ export class AcpSessionDriver implements AgentSessionDriver {
     let effective = clamped.state;
     let reason = clamped.fallbackReason;
     let wanted = this.sessionModeFor(effective);
-    if (wanted && !this.modeValues.includes(wanted)) {
+    if (wanted && !this.modeValues.includes(wanted) && this.currentMode !== wanted) {
       if (effective.readOnly) throw new Error(`${this.spec.label} 没有只读模式`);
       const config = this.spec.permissionModeConfig;
       if (config && effective.permissionMode !== 'ask' && this.modeValues.includes(config.values.ask)) {
@@ -689,8 +693,12 @@ export class AcpSessionDriver implements AgentSessionDriver {
         reason = [reason, `mode_unavailable:${effective.permissionMode}`].filter(Boolean).join(',');
         effective = { permissionMode: 'ask', readOnly: false };
         wanted = config.values.ask;
+      } else if (this.currentMode !== null || this.modeValues.length > 0) {
+        // The agent runs a native mode we cannot move it out of: the pick is not applied.
+        throw new Error(`${this.spec.label} 当前没有提供与「${PERMISSION_MODE_NAMES[effective.permissionMode]}」对应的模式，权限保持不变`);
       } else {
-        wanted = null;
+        // No catalog or current mode to compare against: keep the target and require the native RPC
+        // below to acknowledge it. An unsupported RPC rejects the pick instead of claiming success.
       }
     }
     if (wanted && this.currentMode !== wanted) {
@@ -904,19 +912,20 @@ export class AcpSessionDriver implements AgentSessionDriver {
     if (claimed?.kind === 'question') return this.ask('session/request_permission', claimed);
     const options = array(request.options).map(object).filter((option) => typeof option.optionId === 'string');
     const pick = (kinds: string[]) => kinds.map((kind) => options.find((option) => option.kind === kind)).find(Boolean);
-    // The host never persists a grant: its own answers are `allow_once` only.
+    // Every allow AhaStudio sends is `allow_once`, the person's included: an approval card has no
+    // control that means "keep this grant", so an accept must never turn into `allow_always`.
     const allow = pick(['allow_once']);
-    // The person may keep an "always" grant in a direct conversation, never for a sandboxed worker.
-    const personAllow = allow ?? (this.scope === 'direct' ? pick(['allow_always']) : undefined);
     // A sandboxed worker's answers never persist: no "always" option in either direction.
     const reject = pick(this.scope === 'direct' ? ['reject_once', 'reject_always'] : ['reject_once']);
     const select = (option: Obj | undefined) => (option ? { outcome: { outcome: 'selected', optionId: option.optionId } } : cancelled);
     // The role's Aha tools never wait on a prompt, read-only included: report_done must always work.
     // Other Aha tools go to the person in every tier but full-auto, which refuses them.
     const aha = claimed ? null : this.ahaDecision(object(request.toolCall));
-    // An agent that offers only "always" for its own Aha tool still gets the contract tool approved.
-    const ahaAllow = allow ?? (this.scope === 'direct' ? pick(['allow_always']) : undefined);
-    if (aha === 'allow' && ahaAllow) return select(ahaAllow);
+    const sandboxBypass = object(request.toolCall).dangerouslyDisableSandbox === true ||
+      object(object(request.toolCall).rawInput).dangerouslyDisableSandbox === true;
+    const workerSandboxBypass = this.scope === 'sandboxed-worker' && sandboxBypass;
+    // Machine answers are `allow_once` only; without it the call goes to the person below.
+    if (aha === 'allow' && allow && !workerSandboxBypass) return select(allow);
     if (aha === 'deny') {
       this.timeline(turn, { type: 'notice', level: 'warning', text: '完全自动模式：已拒绝一次需要人工确认的 Aha 编排操作' });
       return select(reject);
@@ -925,7 +934,11 @@ export class AcpSessionDriver implements AgentSessionDriver {
       this.timeline(turn, { type: 'notice', level: 'warning', text: '只读模式：已拒绝一次需要授权的操作' });
       return select(reject);
     }
-    if (this.hostAnswersRequests && !claimed && aha === null && allow) return select(allow);
+    if (!allow) {
+      this.timeline(turn, { type: 'notice', level: 'warning', text: '这个 Agent 只提供「始终允许」，AhaStudio 不会代为永久授权：已拒绝这次请求' });
+      return select(reject);
+    }
+    if (this.hostAnswersRequests && !claimed && aha === null && allow && !workerSandboxBypass) return select(allow);
     const toolCall = object(request.toolCall);
     const command = text(object(toolCall.rawInput).command);
     const title = text(toolCall.title) ?? text(toolCall.kind) ?? 'tool';
@@ -937,7 +950,8 @@ export class AcpSessionDriver implements AgentSessionDriver {
         method: `session/request_permission/${text(toolCall.kind) ?? 'tool'}`,
         toolInput: this.redact(command ?? title),
         ...acpPolicyFacts(toolCall, command),
-        ...(claimed?.kind === 'approval' ? { message: this.redact(claimed.warning) }
+        ...(sandboxBypass ? { dangerouslyDisableSandbox: true } : {}),
+        ...(claimed?.kind === 'approval' ? { message: this.redact(claimed.warning), personOnly: true }
           : command && title !== command ? { message: this.redact(title) } : {}),
         signal,
       });
@@ -945,7 +959,8 @@ export class AcpSessionDriver implements AgentSessionDriver {
       return cancelled;
     }
     if (this.disconnected || this.active !== turn || turn.cancelRequested || signal.aborted) return cancelled;
-    return 'decision' in response && response.decision === 'accept' ? select(personAllow) : select(reject);
+    if (workerSandboxBypass) return select(reject);
+    return 'decision' in response && response.decision === 'accept' ? select(allow) : select(reject);
   }
 
   /** Questions always wait for the person, whatever the policy. */

@@ -52,6 +52,10 @@ test('snapshotRunningPermission uses the landed running state and treats an unla
   // Legacy-only sessions migrate losslessly.
   assert.deepEqual(snapshotRunningPermission({ policy: 'full-auto', network: false }).permission, S('full-access'));
   assert.deepEqual(snapshotRunningPermission({ policy: 'read-only' }).permission, S('ask', true));
+  // Starting with nothing reported yet counts as ask; a stopped or failed conversation keeps its stored state.
+  assert.deepEqual(snapshotRunningPermission({ permission: S('full-access'), status: 'starting', network: true }), { policy: 'workspace-write', network: true, permission: S('ask') });
+  assert.deepEqual(snapshotRunningPermission({ permission: S('auto', true), status: 'starting' }).permission, S('ask', true));
+  assert.deepEqual(snapshotRunningPermission({ permission: S('full-access'), status: 'failed' }).permission, S('full-access'));
   assert.ok(sameCeiling({ policy: 'workspace-write', network: false }, { policy: 'workspace-write', network: false, permission: S('ask') }));
   assert.ok(!sameCeiling(ceiling('ask'), ceiling('accept-edits')));
 });
@@ -184,4 +188,41 @@ test('Swarm members: accept-edits allows only confined edits, ask holds edits, p
   assert.ok(specs.length > 0 && specs.every((spec) => spec.executionScope === 'sandboxed-worker'));
   assert.ok(opens.length > 0);
   for (const open of opens) assert.equal(open.executionScope, 'sandboxed-worker', `${open.member} opens as a sandboxed worker`);
+});
+
+test('Swarm hard sandbox and person-only decisions precede cached same-key grants', async (t) => {
+  const repo = makeRepo(t);
+  const { service } = await makeService(t);
+  const swarm = await service.createSwarm({ title: 'c', objective: 'o', repoPath: repo, memberCeiling: ceiling('ask') });
+  const member = await service.addMember(
+    { swarmId: swarm.id, role: 'coordinator', name: 'coordinator', memberId: null },
+    { name: 'api', cli: 'claude', brief: 'build' },
+  );
+  const signal = new AbortController().signal;
+  const command = 'npm run person-only-check';
+  const run = (extra = {}) => service.onRequest(member.id, {
+    kind: 'approval', method: 'item/commandExecution/requestApproval', toolInput: command, command, cwd: member.cwd, signal, ...extra,
+  });
+
+  assert.equal((await run()).decision, 'decline');
+  const pending = service.store.getMember(member.id).grantRequests.at(-1);
+  assert.ok(pending?.key);
+  service.store.runMutation(() => {
+    member.grants = [pending.key];
+    member.grantRequests = [];
+  });
+  service.setMemberCeiling(swarm.id, ceiling('full-access'));
+
+  const person = await run({ personOnly: true });
+  assert.equal(person.decision, 'decline');
+  assert.match(person.reason, /only the person/);
+  assert.deepEqual(service.store.getMember(member.id).grants, [pending.key], 'a cached grant is not this request\'s confirmation');
+
+  const bypass = await run({ dangerouslyDisableSandbox: true });
+  assert.equal(bypass.decision, 'decline');
+  assert.match(bypass.reason, /outside the sandbox/);
+  assert.deepEqual(service.store.getMember(member.id).grants, [pending.key], 'a hard boundary is never grantable');
+
+  assert.equal((await run()).decision, 'accept', 'the otherwise identical ordinary request can use the grant');
+  assert.deepEqual(service.store.getMember(member.id).grants, []);
 });

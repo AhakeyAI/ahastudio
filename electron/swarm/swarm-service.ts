@@ -334,6 +334,9 @@ export class SwarmService {
     const member = this.requireMember(swarmIdValue, name);
     const request = member.grantRequests?.find((r) => r.id === requestId);
     if (!request) throw new OrchestrationError('not_found', `@${member.name} 没有编号为 ${requestId} 的权限请求。`);
+    if (memberTier(session, member) === 'read-only') {
+      throw new OrchestrationError('operation_rejected', '主对话是只读权限，不能再放行写入操作。');
+    }
     const words = this.requirePersonConfirmation(session, request.at, '放行权限');
     this.store.runMutation(() => {
       member.grants = [...new Set([...(member.grants ?? []), request.key])].slice(-10);
@@ -480,6 +483,12 @@ export class SwarmService {
     this.store.runMutation(() => {
       session.memberCeiling = structuredClone(ceiling);
       session.updatedAt = this.iso();
+      if (memberTier(session, { readOnly: false }) === 'read-only') {
+        for (const member of this.store.listMembers(session.id)) {
+          member.grants = [];
+          member.grantRequests = [];
+        }
+      }
     });
     this.changed(session.id, 'swarm:ceiling');
     return true;
@@ -876,8 +885,22 @@ export class SwarmService {
     let seqs: number[] = [];
     let failed = false;
     try {
+      const policy = this.driverPolicy(session, member);
+      const unsupported = policy === 'read-only' ? headlessWorkerSupportError(member.cliId, policy) : null;
+      if (unsupported) {
+        // Keep the old runtime fenced and the wake pending; never fall back to a writable driver.
+        const reason = `Coordinator is read-only; ${unsupported.message}`;
+        const announce = member.state !== 'stopped' || member.lastError !== reason;
+        this.store.runMutation(() => {
+          member.state = 'stopped';
+          member.lastError = reason;
+          member.updatedAt = this.iso();
+        });
+        if (announce) this.hostPost(session, `@coordinator [permission paused] @${member.name} 已暂停：${reason}`);
+        return;
+      }
       let rt = this.runtime.get(memberId);
-      if (rt && (rt.policy !== this.driverPolicy(session, member) || rt.network !== memberNetwork(session, member))) {
+      if (rt && (rt.policy !== policy || rt.network !== memberNetwork(session, member))) {
         // The tier changed since this process started: rejoin the same conversation under the new one.
         await this.stopRuntime(memberId);
         rt = undefined;
@@ -1021,8 +1044,9 @@ export class SwarmService {
    * `workspace-write` and the host answers their prompts with the autonomy rule instead.
    */
   private driverPolicy(session: SwarmSession, member: SwarmMember): AgentSessionPolicy {
-    if (member.readOnly) return 'read-only';
-    return effectiveMemberPolicy(session, member) === 'full-auto' && member.cliId === 'codex' ? 'full-auto' : 'workspace-write';
+    const effective = effectiveMemberPolicy(session, member);
+    if (effective === 'read-only') return 'read-only';
+    return effective === 'full-auto' && member.cliId === 'codex' ? 'full-auto' : 'workspace-write';
   }
 
   private onTurnCompleted(memberId: string, turnKey: string, result: AgentTurnResult): void {
@@ -1119,18 +1143,16 @@ export class SwarmService {
       }
     }
     const tier = session ? memberTier(session, member) : member.readOnly ? 'read-only' : 'ask';
+    if (request.personOnly) {
+      // Only the person answers this exact request (e.g. a tool that needs their interaction): no
+      // tier, allowlist or earlier same-key grant stands in for that answer.
+      if (this.deps.onMemberRequest) return null;
+      return { decision: 'decline', reason: 'Not answered for Swarm members: only the person can answer this request, and nobody is attending this member. Do it another way, or ask @coordinator on the board.' };
+    }
     const key = grantKey(facts, request.toolInput);
-    if (key && !member.readOnly && member.grants?.includes(key)) {
-      // A one-time grant is the person's own answer, so it also covers person-only requests.
+    if (key && tier !== 'read-only' && member.grants?.includes(key)) {
       this.store.runMutation(() => { member.grants = (member.grants ?? []).filter((g) => g !== key); });
       return { decision: 'accept' };
-    }
-    if (request.personOnly) {
-      // Only the person answers these (e.g. a tool that needs their interaction); no tier auto-answers.
-      if (this.deps.onMemberRequest) return null;
-      const reason = 'only the person can answer this request';
-      if (session && key && member.roleKind === 'member' && !member.readOnly) this.recordGrantRequest(session, member, facts, request.toolInput, key, reason);
-      return { decision: 'decline', reason: `Not answered for Swarm members: ${reason}. The coordinator can ask the person to grant it once; carry on with the rest meanwhile.` };
     }
     // `accept-edits` and `autonomous` members get plain edits confined to their own worktree.
     if ((tier === 'accept-edits' || tier === 'autonomous') && isFileWritePermissionTool(facts.toolName) && !confinedWriteProblem(facts, member.cwd)) {
@@ -1142,7 +1164,7 @@ export class SwarmService {
       const problem = autonomyProblem(facts, { worktreePath: member.cwd, repoRootPath: session.repoRootPath, network: memberNetwork(session, member) });
       if (!problem) return { decision: 'accept' };
       console.warn(`[swarm] auto-denied ${facts.toolName} for @${member.name}: ${problem}`);
-      const grantable = key !== null && member.roleKind === 'member' && !member.readOnly;
+      const grantable = key !== null && member.roleKind === 'member';
       if (grantable) this.recordGrantRequest(session, member, facts, request.toolInput, key, problem);
       return { decision: 'decline', reason: `Not allowed for Swarm members: ${problem}.${grantable ? ' The coordinator can ask the person to grant it once; carry on with the rest meanwhile.' : ' Do it another way inside your own worktree, or ask @coordinator on the board.'}` };
     }
@@ -1158,7 +1180,8 @@ export class SwarmService {
     if (decision.decision === 'deny') {
       // Unattended debugging needs a trail: one line per auto-denial, args already redacted.
       console.warn(`[swarm] auto-denied ${facts.toolName} for @${member.name}: ${decision.reason}`);
-      if (session && member.roleKind === 'member' && !member.readOnly && key) {
+      // A read-only tier (the member's own flag or the coordinator's ceiling) never queues a write grant.
+      if (session && member.roleKind === 'member' && tier !== 'read-only' && key) {
         this.recordGrantRequest(session, member, facts, request.toolInput, key, decision.reason);
       }
       return { decision: 'decline', reason: decision.guidance ?? decision.reason };

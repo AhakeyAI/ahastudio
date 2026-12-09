@@ -918,18 +918,18 @@ export class WorkstreamAgentRunner {
     const tier = resolveAgentTier(workstream.autonomy, agent);
     if (agent.readOnly) {
       if (isFileWritePermissionTool(facts.toolName)) return { kind: 'decline', reason: 'this agent is read-only', hard: true };
-      if (personOnly) return { kind: 'hold', reason: PERSON_ONLY_REASON, key };
+      if (personOnly) return { kind: 'hold', reason: PERSON_ONLY_REASON, key: null };
       const verdict = evaluatePermissionRequest(facts, { settings: READ_ONLY_POLICY, worktreePath: agent.cwd, verificationCommands: [] });
       return verdict.decision === 'allow' ? { kind: 'accept' } : { kind: 'hold', reason: verdict.reason, key };
     }
+    // Only the person answers this exact request (held under its own id); no tier and no earlier
+    // same-key grant stands in for that answer.
+    if (personOnly) return { kind: 'hold', reason: PERSON_ONLY_REASON, key: null };
     const grants = this.grants.get(agent.id);
     if (key && grants?.has(key)) {
-      // A one-time grant is the person's own answer, so it also covers person-only requests.
       grants.delete(key);
       return { kind: 'accept' };
     }
-    // Only the person answers these (e.g. a tool that needs their interaction); no tier auto-answers.
-    if (personOnly) return { kind: 'hold', reason: PERSON_ONLY_REASON, key };
     if (tier === 'read-only' && isFileWritePermissionTool(facts.toolName)) {
       return { kind: 'hold', reason: 'the Workstream ceiling is read-only', key };
     }

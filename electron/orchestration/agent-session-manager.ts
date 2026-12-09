@@ -509,17 +509,35 @@ export class AgentSessionManager {
     if (info.status === 'closed') return { ok: false, error: '会话已结束' };
     if (!info.capabilities.permissionModes.includes(state.permissionMode)) return { ok: false, error: '当前会话驱动不支持这个权限档位' };
     if (state.readOnly && !info.capabilities.supportsReadOnly) return { ok: false, error: '当前会话驱动不支持只读' };
+    const previous = {
+      permission: info.permission,
+      policy: info.policy,
+      effectivePermission: info.effectivePermission ? structuredClone(info.effectivePermission) : null,
+    };
     const next = sessionPermission(info.provider, { permission: state });
     info.permission = next.permission;
     info.policy = next.policy;
     const driver = session.driver;
     let pending = false;
-    if (driver?.alive && !info.handoff) {
-      if (info.status === 'starting') {
-        driver.permissionPickedWhileStarting?.(next.permission);
-        pending = true;
-      } else if (driver.applyPermissionMode) {
-        try {
+    try {
+      if (driver?.alive && !info.handoff) {
+        if (info.status === 'starting') {
+          driver.permissionPickedWhileStarting?.(next.permission);
+          // No handshake confirmation yet: whatever the driver reports stays pending (counted as ask
+          // for sub-agent ceilings) until the open lands, or a conservative ask with no report.
+          const reported = driver.runningPermissionMode?.();
+          info.effectivePermission = reported ? { ...structuredClone(reported), pendingNextTurn: true } : {
+            requested: { ...next.permission },
+            effective: previous.effectivePermission?.effective ?? {
+              permissionMode: 'ask', readOnly: previous.permission.readOnly || next.permission.readOnly,
+            },
+            reported: previous.effectivePermission?.reported ?? null,
+            pendingNextTurn: true,
+            fallbackReason: previous.effectivePermission?.fallbackReason ?? null,
+            activeMode: previous.effectivePermission?.activeMode ?? null,
+          };
+          pending = true;
+        } else if (driver.applyPermissionMode) {
           const result = await driver.applyPermissionMode(next.permission);
           info.effectivePermission = result.state;
           const idle = info.status === 'idle' && !driver.busy && session.requests.size === 0 && session.driver === driver;
@@ -528,14 +546,19 @@ export class AgentSessionManager {
           } else {
             pending = result.status !== 'applied';
           }
-        } catch (error) {
-          info.effectivePermission = driver.runningPermissionMode?.() ?? null;
-          this.sessionsChanged();
-          return { ok: false, error: error instanceof Error ? error.message : String(error) };
+        } else {
+          pending = true;
         }
-      } else {
-        pending = true;
       }
+    } catch (error) {
+      // Never leave a stricter intent on display while the old, wider driver keeps accepting sends.
+      info.permission = previous.permission;
+      info.policy = previous.policy;
+      info.effectivePermission = session.driver?.alive
+        ? session.driver.runningPermissionMode?.() ?? previous.effectivePermission
+        : null;
+      this.sessionsChanged();
+      return { ok: false, error: error instanceof Error ? error.message : String(error) };
     }
     this.sessionsChanged();
     return {
@@ -568,6 +591,12 @@ export class AgentSessionManager {
     this.sessionsChanged();
     await driver?.close();
     await this.connect(session, true);
+    const replacement = session.driver as AgentSessionDriver | null;
+    const running = replacement?.runningPermissionMode?.() ?? session.info.effectivePermission;
+    if ((session.info.status as string) !== 'idle' || !replacement?.alive || replacement.busy || !running ||
+        running.pendingNextTurn || !samePermissionState(running.requested, session.info.permission)) {
+      throw new Error(session.info.error ?? '权限切换后，会话未能恢复到已确认的运行状态');
+    }
   }
 
   /** Takes a message out of the queue (to edit or drop it) and returns it. */
@@ -1172,6 +1201,9 @@ export class AgentSessionManager {
     if (info.status === 'closed') return { ok: false, error: '会话已结束' };
     const resumeArgs = terminalResumeArgs(info.provider, info.providerSessionId);
     if (!resumeArgs) return { ok: false, error: '无法生成终端恢复命令' };
+    if (info.provider === 'opencode' && info.permission.readOnly) {
+      return { ok: false, error: 'OpenCode 没有可验证的终端只读启动参数。为避免恢复后获得写权限，已取消终端交接；当前只读会话保持运行。请继续在此窗口使用，或先明确切换到其他权限。' };
+    }
     // The terminal keeps the conversation's own permission; hand-written custom flags still win.
     const permissionLaunch = planTerminalPermissionLaunch({
       agent: info.provider, settings: this.deps.agentPermissions?.() ?? null, state: info.permission,
@@ -1225,6 +1257,8 @@ export class AgentSessionManager {
     const rejoin = resume && Boolean(info.providerSessionId) && session.hasTurns;
     info.status = 'starting';
     info.error = null;
+    // A new process confirms its own state; the last one's must not stand in during the handshake.
+    info.effectivePermission = null;
     if (resume) this.sessionsChanged();
     const generation = ++session.generation;
     try {

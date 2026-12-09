@@ -9,6 +9,7 @@ import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 
 import { AgentSessionManager } from '../dist-electron/orchestration/agent-session-manager.js';
+import { snapshotRunningPermission } from '../dist-electron/orchestration/agent-permissions.js';
 import { CodexAppServerPilot } from '../dist-electron/orchestration/codex-app-server-pilot.js';
 
 const cwd = process.cwd();
@@ -200,4 +201,119 @@ test('saved legacy sessions migrate to the 5-choice state on load', async (t) =>
     4: [S('auto'), 'workspace-write'],
     5: [S('full-access', true), 'read-only'],
   });
+});
+
+test('direct auto hands sandbox compilation to Codex when its config is not projectable', async (t) => {
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+  t.after(() => Object.defineProperty(process, 'platform', platform));
+  for (const [scenario, simulated, projectable] of [
+    ['normal', 'win32', false],
+    ['managed-config', 'linux', false],
+    ['old-codex', 'linux', false],
+    ['normal', 'linux', true],
+  ]) {
+    const dir = mkdtempSync(join(cwd, '.codex-auto-sandbox-'));
+    const driver = new CodexAppServerPilot(spawnMock(dir, scenario), noEvents(), 850, [], null);
+    Object.defineProperty(process, 'platform', { value: simulated, configurable: true });
+    try {
+      await driver.open({ cwd, model: null, policy: 'workspace-write', permission: S('auto'), executionScope: 'direct' });
+      assert.equal((await driver.startTurn({ turnKey: `${scenario}-auto`, prompt: 'go' })).status, 'accepted');
+    } finally {
+      Object.defineProperty(process, 'platform', platform);
+    }
+    const [turn] = traceReader(join(dir, 'rpc.jsonl'))('turn/start');
+    assert.equal(turn.approvalPolicy, 'on-request', scenario);
+    assert.equal(turn.approvalsReviewer, 'auto_review', scenario);
+    if (projectable) {
+      assert.equal(turn.sandboxPolicy.type, 'workspaceWrite');
+      assert.deepEqual(turn.sandboxPolicy.writableRoots, ['/person/extra-root']);
+    } else {
+      assert.equal(turn.sandboxPolicy, undefined, `${scenario}: Codex compiles its native sandbox`);
+    }
+    await driver.close();
+    rmSync(dir, { force: true, recursive: true });
+  }
+
+  // A worker still gets the explicit workspace sandbox even when direct auto omits its override.
+  const dir = mkdtempSync(join(cwd, '.codex-auto-worker-'));
+  t.after(() => rmSync(dir, { force: true, recursive: true }));
+  const worker = new CodexAppServerPilot(spawnMock(dir, 'old-codex'), noEvents(), 850, [], null);
+  t.after(() => worker.close());
+  await worker.open({ cwd, model: null, policy: 'full-auto', permission: S('auto'), executionScope: 'sandboxed-worker' });
+  await worker.startTurn({ turnKey: 'worker-auto', prompt: 'go', executionScope: 'sandboxed-worker' });
+  const [turn] = traceReader(join(dir, 'rpc.jsonl'))('turn/start');
+  assert.equal(turn.sandboxPolicy.type, 'workspaceWrite');
+  assert.deepEqual(turn.sandboxPolicy.writableRoots, []);
+});
+
+test('a pending switch out of Codex read-only keeps the running ceiling read-only', async (t) => {
+  const { manager, info } = setup(t);
+  const session = await manager.create({ cwd, policy: 'read-only', permission: S('ask', true) });
+  const picked = await manager.setPermission(session.id, S('ask', false));
+  assert.equal(picked.ok, true);
+  assert.equal(picked.pending, true);
+  assert.deepEqual(picked.effective.requested, S('ask', false));
+  assert.deepEqual(picked.effective.effective, S('ask', true), 'the target has not replaced the running state');
+  assert.deepEqual(picked.effective.activeMode, 'ask');
+  const ceiling = snapshotRunningPermission({
+    permission: info(session.id).permission, effectivePermission: info(session.id).effectivePermission, network: true,
+  });
+  assert.deepEqual(ceiling, { policy: 'read-only', network: false, permission: S('ask', true) });
+
+  assert.equal((await manager.send(session.id, { text: 'next' })).status, 'accepted');
+  await until(() => info(session.id).status === 'idle');
+  const landed = snapshotRunningPermission({ permission: info(session.id).permission, effectivePermission: info(session.id).effectivePermission, network: true });
+  assert.deepEqual(landed, { policy: 'workspace-write', network: true, permission: S('ask', false) });
+});
+
+test('direct auto never inherits a wider thread sandbox when Codex config is not projectable', async (t) => {
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+  t.after(() => Object.defineProperty(process, 'platform', platform));
+  for (const [simulated, projectable] of [['win32', false], ['linux', true]]) {
+    Object.defineProperty(process, 'platform', { value: simulated, configurable: true });
+    try {
+      const { manager, launches, sent, info } = setup(t);
+      const session = await manager.create({ cwd, policy: 'workspace-write', permission: S('full-access') });
+      assert.equal((await manager.send(session.id, { text: 'wide' })).status, 'accepted');
+      await until(() => info(session.id).status === 'idle');
+      assert.deepEqual(sent('turn/start').at(-1).sandboxPolicy, { type: 'dangerFullAccess' });
+
+      const picked = await manager.setPermission(session.id, S('auto'));
+      assert.equal(picked.ok, true, simulated);
+      if (projectable) {
+        assert.equal(launches.length, 1, 'a projectable sandbox is sent with the next turn instead');
+      } else {
+        assert.equal(launches.length, 2, 'the thread is reopened so Codex compiles its own auto sandbox');
+        assert.equal(launches[1].resumeSessionId, 'mock-thread-id');
+        const [resume] = sent('thread/resume');
+        assert.deepEqual([resume.sandbox, resume.approvalPolicy, resume.approvalsReviewer], ['workspace-write', 'on-request', 'auto_review']);
+      }
+      assert.equal((await manager.send(session.id, { text: 'auto now' })).status, 'accepted');
+      await until(() => info(session.id).status === 'idle');
+      const turn = sent('turn/start').at(-1);
+      assert.equal(turn.approvalsReviewer, 'auto_review');
+      if (projectable) assert.equal(turn.sandboxPolicy.type, 'workspaceWrite');
+      else assert.equal(turn.sandboxPolicy, undefined, 'the reopened workspace-write thread keeps its native sandbox');
+      assert.notDeepEqual(turn.sandboxPolicy, { type: 'dangerFullAccess' });
+      assert.deepEqual(info(session.id).effectivePermission.effective, S('auto'));
+    } finally {
+      Object.defineProperty(process, 'platform', platform);
+    }
+  }
+
+  // The driver itself refuses an in-place turn that would inherit the wider sandbox.
+  const dir = mkdtempSync(join(cwd, '.codex-auto-inherit-'));
+  t.after(() => rmSync(dir, { force: true, recursive: true }));
+  Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+  const driver = new CodexAppServerPilot(spawnMock(dir, 'normal'), noEvents(), 850, [], null);
+  t.after(() => driver.close());
+  try {
+    await driver.open({ cwd, model: null, policy: 'full-auto', permission: S('full-access'), executionScope: 'direct' });
+    assert.equal(driver.requiresRelaunchForPermission(S('auto')), true);
+    const refused = await driver.startTurn({ turnKey: 'inherit', prompt: 'go', permission: S('auto') });
+    assert.equal(refused.status, 'not_accepted');
+  } finally {
+    Object.defineProperty(process, 'platform', platform);
+  }
+  assert.equal(traceReader(join(dir, 'rpc.jsonl'))('turn/start').length, 0);
 });

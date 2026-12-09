@@ -739,14 +739,23 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
     const run = this.permissionQueue.then(async () => {
       if (seq !== this.permissionPick) return;
       const clamped = clampPermissionChoice(DRIVER_PERMISSION_SUPPORT.claude, state, this.scope);
-      const plan = claudePermissionPlan(clamped.state, this.scope);
+      let plan = claudePermissionPlan(clamped.state, this.scope);
+      let effective = clamped.state;
       this.ladderFallback = null;
-      if (plan.mode) await this.climb(plan.mode, seq);
+      if (plan.mode) {
+        const accepted = await this.climb(plan.mode, seq);
+        if (seq !== this.permissionPick) return;
+        if (accepted && accepted !== plan.mode) {
+          // A narrower rung landed: its guards and host answers apply, never the refused target's.
+          effective = permissionChoiceForClaudeMode(accepted) ?? { permissionMode: 'ask', readOnly: false };
+          plan = { ...claudePermissionPlan(effective, this.scope), mode: accepted };
+        }
+      }
       if (seq !== this.permissionPick) return;
       this.requestedPermission = { ...state };
-      this.effectivePermission = clamped.state;
+      this.effectivePermission = effective;
       this.plan = plan;
-      this.policy = toLegacySessionPolicy(clamped.state.permissionMode, clamped.state.readOnly);
+      this.policy = toLegacySessionPolicy(effective.permissionMode, effective.readOnly);
       this.fallbackReason = [clamped.fallbackReason, this.ladderFallback].filter(Boolean).join(',') || null;
       this.emitPermissionState();
     });
@@ -754,11 +763,12 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
     return run;
   }
 
-  private async climb(target: ClaudePermissionMode, seq: number): Promise<void> {
+  /** The rung Claude accepted, or null when a newer pick superseded this one. */
+  private async climb(target: ClaudePermissionMode, seq: number): Promise<ClaudePermissionMode | null> {
     const ladder = CLAUDE_MODE_LADDER[target];
     const skipped: string[] = [];
     for (const [index, mode] of ladder.entries()) {
-      if (seq !== this.permissionPick) return;
+      if (seq !== this.permissionPick) return null;
       const last = index === ladder.length - 1;
       const refused = this.modeRefusals.get(mode);
       if (refused && !last && (refused.permanent || Date.now() < refused.until)) {
@@ -767,7 +777,7 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
       }
       if (this.currentPermissionMode === mode) {
         this.ladderFallback = skipped.length ? skipped.join(',') : null;
-        return;
+        return mode;
       }
       try {
         await this.rpc.request('set_permission_mode', { mode });
@@ -775,7 +785,7 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
         this.currentPermissionMode = mode;
         this.modeSetByHost = true;
         this.ladderFallback = skipped.length ? skipped.join(',') : null;
-        return;
+        return mode;
       } catch (error) {
         const refusal = this.modeRefusal(error);
         if (!refusal || last) throw error;
@@ -786,6 +796,7 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
         skipped.push(refusal.code);
       }
     }
+    return null;
   }
 
   private modeRefusal(error: unknown): { permanent: boolean; code: string; retryAfterMs: number | null } | null {
@@ -1435,8 +1446,10 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
     if (req.callback_id === CLAUDE_AHA_MCP_HOOK_ID) {
       const toolName = asNonEmptyText(asObject(req.input).tool_name) ?? '';
       const decision = this.ahaDecision(toolName);
-      // "ask" falls through to can_use_tool, which puts the call to the person.
+      // "ask" falls through to can_use_tool, which puts the call to the person; so does any call
+      // only the person may answer.
       if (decision !== 'allow' && decision !== 'deny') return {};
+      if (decision === 'allow' && claudeRequestRequiresPerson(toolName, asObject(req.input))) return {};
       return {
         hookSpecificOutput: {
           hookEventName: 'PreToolUse',
@@ -1485,8 +1498,13 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
 
     // The role's Aha tools never wait on a prompt, read-only included: report_done must always work.
     // Other Aha tools go to the person in every tier but full-auto, which refuses them.
-    const aha = this.ahaDecision(toolName);
-    if (aha === 'allow') {
+    // A request only the person may answer skips every allowlist below and goes to the person.
+    const personOnly = claudeRequestRequiresPerson(toolName, req);
+    const ahaRule = this.ahaDecision(toolName);
+    const aha = personOnly && ahaRule === 'allow' ? 'ask' : ahaRule;
+    // A worker's sandbox bypass is a hard boundary: no allow path below may answer it.
+    const workerSandboxBypass = this.scope === 'sandboxed-worker' && input.dangerouslyDisableSandbox === true;
+    if (aha === 'allow' && !workerSandboxBypass) {
       return { behavior: 'allow', updatedInput: input, ...(toolUseId ? { toolUseID: toolUseId } : {}) };
     }
     if (aha === 'deny') {
@@ -1528,8 +1546,9 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
       };
     }
 
-    // Full-auto approves ordinary tool permissions automatically, never questions or plan/person-only prompts.
-    if (this.plan.hostAutoAllow && aha === null && !claudeRequestRequiresPerson(toolName, req)) {
+    // Full-auto approves ordinary tool permissions automatically, never questions, plan/person-only
+    // prompts, or a worker's sandbox bypass (the shared worker policy hard-declines that below).
+    if (this.plan.hostAutoAllow && aha === null && !personOnly && !workerSandboxBypass) {
       return {
         behavior: 'allow',
         updatedInput: input,
@@ -1561,7 +1580,7 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
       return { behavior: 'deny', message: 'User denied this action.', ...(toolUseId ? { toolUseID: toolUseId } : {}) };
     }
     if (signal.aborted || this.disconnected) return null;
-    if ('decision' in response && response.decision === 'accept') {
+    if ('decision' in response && response.decision === 'accept' && !workerSandboxBypass) {
       if (toolName === 'ExitPlanMode') this.restoreBuildMode();
       return {
         behavior: 'allow',

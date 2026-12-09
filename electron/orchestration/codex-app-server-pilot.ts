@@ -405,6 +405,7 @@ export class CodexAppServerPilot implements AgentSessionDriver {
   private threadCwd: string | null = null;
   /** The person's own workspace sandbox (direct scope only), read once per process. */
   private autoSandbox: Promise<CodexWorkspaceSandbox | undefined> | null = null;
+  private projectedAutoSandbox: CodexWorkspaceSandbox | undefined;
   private network = false;
   private threadId: string | null = null;
   private active: ActiveTurn | null = null;
@@ -568,9 +569,10 @@ export class CodexAppServerPilot implements AgentSessionDriver {
           this.request('config/read', { cwd }, AUTO_SANDBOX_TIMEOUT_MS),
           this.request('configRequirements/read', {}, AUTO_SANDBOX_TIMEOUT_MS),
         ]);
-        return projectCodexAutoSandbox({ config, requirements, platform: process.platform });
+        this.projectedAutoSandbox = projectCodexAutoSandbox({ config, requirements, platform: process.platform });
+        return this.projectedAutoSandbox;
       } catch {
-        // Older Codex builds lack configRequirements/read: keep the explicit workspace sandbox.
+        // Older Codex builds lack configRequirements/read: Codex compiles its native auto sandbox.
         return undefined;
       }
     })();
@@ -598,10 +600,18 @@ export class CodexAppServerPilot implements AgentSessionDriver {
     return this.permissionSnapshot();
   }
 
-  /** A thread started with explicit policies cannot return to Codex's own config in place. */
+  /**
+   * A thread started with explicit policies cannot return to Codex's own config in place. Direct
+   * `auto` without a projectable sandbox omits the turn override, so the turn would inherit the
+   * thread's current sandbox: unless that is already `workspace-write`, the thread is reopened so
+   * Codex compiles its native auto sandbox instead of carrying a wider (or the person's own) one.
+   */
   requiresRelaunchForPermission(state: AgentPermissionState): boolean {
-    if (!this.appliedPolicy) return false;
-    return !codexPermissionPolicy(this.clamp(state).state, this.scope);
+    const wanted = codexPermissionPolicy(this.clamp(state).state, this.scope);
+    if (!wanted) return this.appliedPolicy !== null;
+    if (!this.threadId || this.scope !== 'direct' || wanted.approvalsReviewer !== 'auto_review') return false;
+    if (this.projectedAutoSandbox) return false;
+    return this.appliedPolicy?.sandbox !== 'workspace-write';
   }
 
   async settlePermissionTransition(): Promise<boolean> {
@@ -623,11 +633,14 @@ export class CodexAppServerPilot implements AgentSessionDriver {
   private permissionSnapshot(): EffectivePermissionState {
     const clamped = this.clamp(this.requestedPermission);
     const applied = this.appliedPermission;
+    const pending = applied === null || !samePermissionState(applied, clamped.state);
     return effectivePermissionState({
       requested: this.requestedPermission,
-      effective: clamped.state,
+      effective: pending
+        ? applied ?? { permissionMode: 'ask', readOnly: clamped.state.readOnly }
+        : clamped.state,
       reported: this.appliedPolicy ? `${this.appliedPolicy.sandbox}/${this.appliedPolicy.approvalPolicy}` : (applied ? 'own' : null),
-      pendingNextTurn: applied !== null && !samePermissionState(applied, clamped.state),
+      pendingNextTurn: pending,
       fallbackReason: clamped.fallbackReason,
       activeMode: applied?.permissionMode ?? null,
     });
@@ -642,12 +655,13 @@ export class CodexAppServerPilot implements AgentSessionDriver {
   private async turnSandboxPolicy(policy: CodexPermissionPolicy, networkAccess: boolean): Promise<Obj | undefined> {
     if (policy.sandbox === 'read-only') return { type: 'readOnly', networkAccess };
     if (policy.sandbox === 'danger-full-access') return { type: 'dangerFullAccess' };
-    // Sub-agents stay on the bare workspace: the person's extra writable roots are not theirs.
-    if (this.scope === 'direct' && this.threadCwd) {
+    if (this.scope === 'direct' && policy.approvalsReviewer === 'auto_review' && this.threadCwd) {
       const own = await this.readAutoSandbox(this.threadCwd);
-      if (own) return { ...own, networkAccess: networkAccess || own.networkAccess };
+      // Windows, managed requirements and older RPCs are not safely projectable. Omitting the
+      // override hands sandbox compilation back to Codex instead of inventing an empty workspace.
+      return own ? { ...own, networkAccess: networkAccess || own.networkAccess } : undefined;
     }
-    // Restated every turn so the per-turn network switch always reaches Codex.
+    // Workers stay pinned to their own bare workspace; direct ask keeps its explicit sandbox too.
     return { type: 'workspaceWrite', writableRoots: [], networkAccess, excludeTmpdirEnvVar: false, excludeSlashTmp: false };
   }
 
@@ -716,8 +730,11 @@ export class CodexAppServerPilot implements AgentSessionDriver {
     // A turn may narrow the scope to a sandboxed worker, never widen it.
     if (executionScope === 'sandboxed-worker') this.scope = 'sandboxed-worker';
     const requested = permission || policy ? permissionStateFrom({ permission, policy }) : this.requestedPermission;
-    if (this.requiresRelaunchForPermission(requested) && !codexPermissionPolicy(this.clamp(requested).state, this.scope)) {
-      return { status: 'not_accepted', reason: '切回 Codex 自身配置需要重新连接会话' };
+    if (this.scope === 'direct' && this.threadCwd && codexPermissionPolicy(this.clamp(requested).state, this.scope)?.approvalsReviewer === 'auto_review') {
+      await this.readAutoSandbox(this.threadCwd);
+    }
+    if (this.requiresRelaunchForPermission(requested)) {
+      return { status: 'not_accepted', reason: '切换到这个权限档位需要重新连接会话' };
     }
     const effectivePermission = this.clamp(requested).state;
     // `own` on a thread that already runs Codex's own config sends no policy at all.

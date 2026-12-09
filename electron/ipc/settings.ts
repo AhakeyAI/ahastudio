@@ -174,7 +174,8 @@ export function buildVoicePrefUpdate(
 }
 
 export function registerSettingsIpc(options: RegisterSettingsIpcOptions = {}): void {
-  const isPerson = (id: number) => options.isPersonSender?.(id) ?? true;
+  // No callback means no window has been authorized; permission reads and writes both deny.
+  const isPerson = (id: number) => options.isPersonSender?.(id) ?? false;
   ipcMain.handle('settings:get-agent-permissions', async (event) => {
     if (!isPerson(event.sender.id)) return { ok: false, error: 'Sender is not an authorized application window' };
     return { ok: true, settings: getAgentPermissions() };

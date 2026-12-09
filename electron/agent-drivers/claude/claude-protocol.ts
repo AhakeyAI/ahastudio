@@ -408,7 +408,8 @@ export function parseClaudeAskUserQuestion(input: Obj): ParsedClaudeAskUserQuest
 export const CLAUDE_USER_ANSWERED_TOOLS: ReadonlySet<string> = new Set(['AskUserQuestion', 'ExitPlanMode']);
 
 export function claudeRequestRequiresPerson(toolName: string, request: Obj): boolean {
-  return CLAUDE_USER_ANSWERED_TOOLS.has(toolName) || request.requires_user_interaction === true;
+  return CLAUDE_USER_ANSWERED_TOOLS.has(toolName) ||
+    request.requires_user_interaction === true || request.requiresUserInteraction === true;
 }
 
 export function formatClaudeApprovalInput(toolName: string, input: Obj, request: Obj): string {

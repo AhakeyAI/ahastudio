@@ -74,6 +74,7 @@ export interface AutonomyScope {
  * never running mutating Git commands (the person reviews and merges), and never escalating the sandbox.
  */
 export function hardBoundaryProblem(facts: PermissionRequestFacts, scope: Pick<AutonomyScope, 'worktreePath' | 'repoRootPath'>): string | null {
+  if (facts.dangerouslyDisableSandbox === true) return 'running outside the sandbox is never available to sub-agents';
   const api = apiFor(scope.worktreePath);
   const root = api.resolve(scope.worktreePath);
   const cwd = facts.cwd ? api.resolve(root, facts.cwd) : root;

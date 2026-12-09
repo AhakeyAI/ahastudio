@@ -125,6 +125,20 @@ test('terminal presets are explicit, custom permission flags win, and Claude roo
   assert.equal(root.notice, CLAUDE_ROOT_BYPASS_NOTICE);
   assert.equal(planClaudeRootLaunch({ agent: 'claude', presetArgs: ['--dangerously-skip-permissions'], isRoot: true, platform: 'linux', env: [{ IS_SANDBOX: '1' }] }), null);
   assert.equal(planClaudeRootLaunch({ agent: 'claude', presetArgs: ['--dangerously-skip-permissions'], isRoot: true, platform: 'win32', env: [] }), null);
+
+  const customRoot = planTerminalPermissionLaunch({
+    agent: 'claude', platform: 'linux', isRoot: true, env: [{}],
+    settings: normalizeAgentPermissionsSettings({ defaultChoice: 'own', customArgs: { claude: '--model opus --dangerously-skip-permissions --verbose' } }),
+  });
+  assert.deepEqual(customRoot.args, ['--model', 'opus', '--verbose'], 'the final argv is filtered, custom flags included');
+  assert.equal(customRoot.notice, CLAUDE_ROOT_BYPASS_NOTICE);
+
+  const pi = planTerminalPermissionLaunch({ agent: 'pi', settings: normalizeAgentPermissionsSettings({ defaultChoice: 'ask' }), platform: 'linux' });
+  assert.deepEqual(pi.args, ['--tools', 'read,grep,find,ls', '--no-mcp']);
+  assert.match(pi.notice ?? '', /无法.*逐项确认.*只读工具/u);
+  const piFree = planTerminalPermissionLaunch({ agent: 'pi', settings: normalizeAgentPermissionsSettings({ defaultChoice: 'full-access' }), platform: 'linux' });
+  assert.deepEqual(piFree.args, []);
+  assert.equal(piFree.notice, null, 'an explicit full-access choice stays unrestricted');
 });
 
 test('custom arguments tokenize per shell grammar and reveal hand-written permission flags', () => {
