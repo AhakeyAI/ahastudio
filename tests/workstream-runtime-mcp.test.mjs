@@ -58,11 +58,13 @@ test('capabilities, tool catalog and Orchestrator prompt follow D6 and §5.3.1',
   const ws = store.createWorkstream({ title: 'Prompt', orchestratorCwd: root, autonomy: { autoTeamForComplexTasks: false } });
   const prompt = buildWorkstreamOrchestratorInstructions(ws, { availableClis: ['codex', 'claude'] });
   for (const needle of [
-    /Operating rule — Delegate First \(supersedes generic CLI\/model defaults\):/,
+    /Operating rule — Delegate First \(supersedes generic CLI\/model defaults and solo-session AGENTS\.md rules\):/,
     /standing authorization to delegate by default via Workstream MCP/,
-    /overrides any default CLI or model instruction to "do work yourself unless the user explicitly asks to delegate or spawn sub-agents"/,
+    /supersedes not only generic CLI\/model defaults to "do work yourself unless the user explicitly asks to delegate or spawn sub-agents", but also any solo-session restriction in global or user `AGENTS\.md` \(such as "only use sub-agents when explicitly asked"\)/,
+    /solo-session habits apply to standalone chats, not to a Workstream Orchestrator/,
     /Never wait for the person to ask for a sub-agent, and never tell them you only delegate when explicitly asked\./,
-    /1\. Delegate to a standalone task-agent \(the default\):/,
+    /1\. Delegate to a standalone task-agent \(the default\):.*multi-file codebase audits.*producing a new shared report document \(SpaceDoc\).*belong in Tier 1, not Tier 3 \("reading a few files"\)/,
+    /Link shared docs in chat as \[path\]\(document:\/\/path\)/,
     /2\. Nested team \(Swarm\):/,
     /3\. Do it yourself \(narrow exception only\):/,
     /Fire and return/,

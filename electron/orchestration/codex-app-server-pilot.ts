@@ -326,9 +326,12 @@ export function codexMcpConfigArgs(
     '-c', `mcp_servers.aha.env={ ${mcpEnv} }`,
     '-c', 'mcp_servers.aha.enabled=true',
     '-c', 'mcp_servers.aha.required=true',
-    // Disable Codex's built-in multi-agent mode whenever Aha MCP is attached: Codex 0.172+
-    // appends a <multi_agent_mode> developer message after developerInstructions that cancels
-    // proactive delegation and competes with AhaStudio's Workstream/Swarm MCP orchestration.
+    // Disable Codex's built-in multi-agent and collaboration-mode instructions whenever Aha MCP is
+    // attached: Codex 0.172+ ignores deprecated features.multi_agent alone and still appends
+    // <multi_agent_role>/<multi_agent_mode> developer messages after developerInstructions unless
+    // agents.enabled and include_collaboration_mode_instructions are also disabled.
+    '-c', 'agents.enabled=false',
+    '-c', 'include_collaboration_mode_instructions=false',
     '-c', 'features.multi_agent=false',
     '-c', 'features.multi_agent_v2=false',
     ...(mcp.approvedTools ?? WORKER_APPROVED_MCP_TOOLS)

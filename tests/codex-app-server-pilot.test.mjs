@@ -349,6 +349,8 @@ test('Windows auto + read-only sends an explicit read-only sandbox without relau
 test('codexAppServerArgs disables built-in multi-agent mode only when Aha MCP is attached', () => {
   const plain = codexAppServerArgs(null);
   assert.deepEqual(plain, ['app-server', '--stdio']);
+  assert.equal(plain.some((arg) => arg.includes('agents.enabled')), false);
+  assert.equal(plain.some((arg) => arg.includes('include_collaboration_mode_instructions')), false);
   assert.equal(plain.some((arg) => arg.includes('features.multi_agent')), false);
 
   const mcp = {
@@ -362,6 +364,8 @@ test('codexAppServerArgs disables built-in multi-agent mode only when Aha MCP is
   assert.deepEqual(full.slice(2), mcpArgs);
 
   const hasConfigFlag = (args, flag) => args.some((arg, i) => arg === '-c' && args[i + 1] === flag);
+  assert.equal(hasConfigFlag(full, 'agents.enabled=false'), true);
+  assert.equal(hasConfigFlag(full, 'include_collaboration_mode_instructions=false'), true);
   assert.equal(hasConfigFlag(full, 'features.multi_agent=false'), true);
   assert.equal(hasConfigFlag(full, 'features.multi_agent_v2=false'), true);
   assert.equal(hasConfigFlag(full, 'mcp_servers.aha.enabled=true'), true);
