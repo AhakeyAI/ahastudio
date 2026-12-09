@@ -7,7 +7,7 @@ import { Check, Copy, WrapText } from 'lucide-react';
 import type { BundledLanguage } from 'shiki/langs';
 import type { CodeHighlightAppearance, SyntaxToken } from '../../lib/code-syntax-highlight';
 import { requestCodeHighlight } from '../../lib/code-syntax-highlight-client';
-import { diffDisplayRows, type DiffChangeKind } from '../../lib/unified-diff-model';
+import { diffDisplayRows, dropPureAddHunkRows, type DiffChangeKind } from '../../lib/unified-diff-model';
 import { codeFenceLanguageLabel } from '../../lib/session-work-log-model';
 import { fenceLanguage } from '../../lib/worker-timeline-model';
 import { renderLineTokens } from '../SyntaxTokens';
@@ -144,7 +144,12 @@ export const DiffBlock = memo(function DiffBlock({
   change?: DiffChangeKind;
 }) {
   const appearance = useAppearance();
-  const { rows, total } = useMemo(() => diffDisplayRows(diff, { change, headers: 'drop', maxRows: MAX_DIFF_ROWS }), [diff, change]);
+  const { rows, total } = useMemo(() => {
+    const display = diffDisplayRows(diff, { change, headers: 'drop', maxRows: MAX_DIFF_ROWS });
+    if (change !== 'add') return display;
+    const rows = dropPureAddHunkRows(display.rows);
+    return { rows, total: display.total - (display.rows.length - rows.length) };
+  }, [diff, change]);
   if (rows.length === 0) return <div className="asv-detail-note">没有可显示的差异</div>;
   return (
     <UnifiedDiffView

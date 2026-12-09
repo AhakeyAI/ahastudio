@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState, useSyncExternalStore, type KeyboardEvent } from 'react';
-import { ArrowDown, Check, Folder, GitBranch, ListTodo, Network, Pencil, RefreshCw, Send, ShieldAlert, Square, X } from 'lucide-react';
+import { Check, ChevronDown, Folder, GitBranch, ListTodo, Network, Pencil, RefreshCw, Send, ShieldAlert, Square, X } from 'lucide-react';
 import { useTimelineScroll } from '../../hooks/useTimelineScroll';
 import type { SwarmDetail } from '../../lib/swarm-client';
 import { getSwarmTransport } from '../../lib/swarm-transport';
@@ -511,7 +511,7 @@ export function SwarmMemberSessionView({
                   </div>
                 </div>
                 {!scroll.following && (
-                  <button type="button" className="asv-to-bottom" style={{ bottom: 96 }} onClick={scroll.scrollToEnd} aria-label="回到底部" title="回到底部"><ArrowDown size={14} /></button>
+                  <button type="button" className="asv-to-bottom" style={{ bottom: 96 }} onClick={scroll.scrollToEnd} aria-label="回到底部" title="回到底部"><ChevronDown size={16} strokeWidth={1.75} /></button>
                 )}
               </>
             )}

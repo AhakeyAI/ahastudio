@@ -1,5 +1,5 @@
 // Turn view, assistant message row, user bubble, and settlement cards for AgentSessionView.
-// Paced streaming reveal, collapsible settled turn summaries, live reasoning disclosure, and
+// Paced streaming reveal, live reasoning disclosure, and
 // restrained assistant controls adapted from Orca (https://github.com/stablyai/orca, MIT).
 // FreshSessionDivider adapted from T3 Code (MIT, Copyright (c) 2026 T3 Tools Inc.).
 // See THIRD_PARTY_NOTICES.md.
@@ -19,11 +19,12 @@ import {
   PencilLine,
   Sparkles,
 } from 'lucide-react';
+import { useSharedNow } from '../../hooks/useSharedNow';
 import { countDiffStats, parseUnifiedDiff } from '../../lib/git-panel-model';
-import { describeTurnActivity, planTurnFold } from '../../lib/session-turn-model';
-import { summarizeTurnChanges } from '../../lib/turn-changes';
+import { describeTurnActivity, selectTurnAnswerItemIds } from '../../lib/session-turn-model';
+import { groupTimelineItems } from '../../lib/session-work-log-model';
 import {
-  groupTimelineItems,
+  formatRelativeTime,
   splitDiffByFile,
   splitDispatchPrompt,
   splitSystemWake,
@@ -36,9 +37,8 @@ import type {
 import { CopyButton, DiffBlock } from './SessionCode';
 import { SessionMarkdown } from './SessionMarkdown';
 import { SessionPacedMarkdown } from './SessionPacedMarkdown';
-import { SessionTurnActivityLine, SessionTurnStatusBar } from './SessionTurnChrome';
+import { SessionTurnActivityLine } from './SessionTurnChrome';
 import { FileChangeRows, SessionNoticeRow, WorkGroup, WorkItemRow } from './SessionWorkLog';
-import { TurnChangesCard } from './TurnChangesCard';
 import {
   isWorkstreamCardToolItem,
   isWorkstreamMessageToolItem,
@@ -57,13 +57,6 @@ const LONG_PROMPT_CHARS = 1200;
 const LONG_PROMPT_LINES = 16;
 
 type Item<K extends WorkerTimelineItem['kind']> = Extract<WorkerTimelineItem, { kind: K }>;
-
-function formatClockTime(timestamp: number | null): string {
-  // Reject non-positive epoch sentinels (e.g. reopened history turns without per-item timestamps).
-  if (typeof timestamp !== 'number' || !Number.isFinite(timestamp) || timestamp <= 0) return '';
-  const date = new Date(timestamp);
-  return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`;
-}
 
 function formatFullTime(timestamp: number | null): string | undefined {
   if (typeof timestamp !== 'number' || !Number.isFinite(timestamp) || timestamp <= 0) return undefined;
@@ -233,7 +226,6 @@ const AssistantMessageRow = memo(function AssistantMessageRow({
   const rowRef = useRef<HTMLDivElement>(null);
   const streaming = item.status === 'running';
   const canShowControls = !streaming && !turnRunning && showActions && item.text.trim().length > 0;
-  const clock = formatClockTime(item.completedAt);
   const scrollToTop = useCallback(() => {
     const el = rowRef.current;
     if (!el) return;
@@ -270,15 +262,6 @@ const AssistantMessageRow = memo(function AssistantMessageRow({
             >
               <ArrowUp size={13} />
             </button>
-            {clock && (
-              <time
-                className="asv-msg-time"
-                dateTime={new Date(item.completedAt!).toISOString()}
-                title={formatFullTime(item.completedAt)}
-              >
-                {clock}
-              </time>
-            )}
           </span>
         </div>
       )}
@@ -288,14 +271,12 @@ const AssistantMessageRow = memo(function AssistantMessageRow({
 
 const TimelineItem = memo(function TimelineItem({
   item,
-  inlineDiff,
   turnKey,
   turnRunning,
   isAnswer,
   latestResponseKey,
 }: {
   item: WorkerTimelineItem;
-  inlineDiff: boolean;
   turnKey: string;
   turnRunning: boolean;
   isAnswer: boolean;
@@ -305,7 +286,7 @@ const TimelineItem = memo(function TimelineItem({
   if (isWorkstreamTaskToolItem(item)) return <WorkstreamTaskToolCard item={item} />;
   if (isWorkstreamMessageToolItem(item)) return <WorkstreamMessageToolCard item={item} />;
   if (item.kind !== 'message') {
-    return <WorkItemRow item={item} inlineDiff={inlineDiff} turnKey={turnKey} turnRunning={turnRunning} />;
+    return <WorkItemRow item={item} turnKey={turnKey} turnRunning={turnRunning} />;
   }
   if (item.role === 'user') return <UserBubble text={item.text} caption="追加指令" />;
   const rowKey = `${turnKey}:${item.id}`;
@@ -381,6 +362,18 @@ const FreshSessionDivider = memo(function FreshSessionDivider() {
   );
 });
 
+/** Muted bottom-right `34m ago` stamp under a settled turn; the full date sits in the tooltip. */
+function TurnTimestamp({ completedAt }: { completedAt: number }) {
+  const now = useSharedNow(30_000, true);
+  const label = formatRelativeTime(completedAt, now || Date.now());
+  if (!label) return null;
+  return (
+    <div className="asv-turn-time">
+      <time dateTime={new Date(completedAt).toISOString()} title={formatFullTime(completedAt)}>{label}</time>
+    </div>
+  );
+}
+
 export const TurnView = memo(function TurnView({
   turn,
   minHeight,
@@ -392,24 +385,13 @@ export const TurnView = memo(function TurnView({
   stopping?: boolean;
   latestResponseKey?: string | null;
 }) {
-  const { cwd } = useAgentSession();
   const running = turn.status === 'running';
-  const changes = useMemo(() => (running ? null : summarizeTurnChanges(turn.items, cwd)), [running, turn.items, cwd]);
-  const hasCard = Boolean(changes?.files.length);
-  const fold = useMemo(() => planTurnFold(turn, { hasChangesCard: hasCard }), [turn, hasCard]);
-  const { open: turnOpen, setOpen: setTurnOpen } = useSessionDisclosure(`turn:${turn.key}`, false);
-  const toggleTurnExpanded = useCallback(() => setTurnOpen(!turnOpen), [setTurnOpen, turnOpen]);
-  const expanded = running || !fold.foldable || turnOpen;
+  const answerItemIds = useMemo(() => selectTurnAnswerItemIds(turn.items), [turn.items]);
   const activity = useMemo(() => describeTurnActivity(turn, { stopping: running && stopping }), [turn, running, stopping]);
   const liveReasoningId = activity?.reasoning?.item.id ?? null;
   const visibleItems = useMemo(
-    () =>
-      turn.items.filter((item) => {
-        if (liveReasoningId && item.id === liveReasoningId) return false;
-        if (!expanded && fold.foldedItemIds.has(item.id)) return false;
-        return true;
-      }),
-    [turn.items, liveReasoningId, expanded, fold.foldedItemIds],
+    () => (liveReasoningId ? turn.items.filter((item) => item.id !== liveReasoningId) : turn.items),
+    [turn.items, liveReasoningId],
   );
   const blocks = useMemo(() => groupTimelineItems(visibleItems, isWorkstreamCardToolItem), [visibleItems]);
   const incoming = useMemo(
@@ -417,21 +399,7 @@ export const TurnView = memo(function TurnView({
     [turn.origin, turn.commandKind, turn.prompt],
   );
   const isCompactTurn = turn.commandKind === 'compact';
-  const renderBlock = (block: (typeof blocks)[number]) =>
-    block.type === 'group' ? (
-      <WorkGroup key={block.id} block={block} turnKey={turn.key} turnRunning={running} />
-    ) : (
-      <TimelineItem
-        key={block.item.id}
-        item={block.item}
-        inlineDiff={!hasCard}
-        turnKey={turn.key}
-        turnRunning={running}
-        isAnswer={fold.answerItemIds.has(block.item.id)}
-        latestResponseKey={latestResponseKey}
-      />
-    );
-  const isSettlement = (block: (typeof blocks)[number]) => block.type === 'item' && block.item.kind === 'settlement';
+  const completedAt = !running && typeof turn.completedAt === 'number' && turn.completedAt > 0 ? turn.completedAt : null;
 
   return (
     <section className={`asv-turn is-${turn.status}`} aria-label={`第 ${turn.generation} 轮`} style={minHeight ? { minHeight } : undefined}>
@@ -450,23 +418,26 @@ export const TurnView = memo(function TurnView({
         <UserBubble text={turn.prompt} attachments={turn.attachments} editable={turn.commandKind !== 'goal'} />
       )}
       <div className="asv-turn-body" data-asv-disclosure-scope="">
-        <SessionTurnStatusBar
-          status={turn.status}
-          startedAt={turn.startedAt}
-          completedAt={turn.completedAt}
-          commandKind={turn.commandKind}
-          foldable={fold.foldable}
-          expanded={turnOpen}
-          onToggleExpanded={fold.foldable ? toggleTurnExpanded : undefined}
-        />
         {turn.itemsTrimmed && <div className="asv-turn-note">部分较早的过程记录已截断</div>}
-        {blocks.filter((block) => !isSettlement(block)).map(renderBlock)}
-        {hasCard && <TurnChangesCard changes={changes!} />}
-        {blocks.filter(isSettlement).map(renderBlock)}
+        {blocks.map((block) =>
+          block.type === 'group' ? (
+            <WorkGroup key={block.id} block={block} turnKey={turn.key} turnRunning={running} />
+          ) : (
+            <TimelineItem
+              key={block.item.id}
+              item={block.item}
+              turnKey={turn.key}
+              turnRunning={running}
+              isAnswer={answerItemIds.has(block.item.id)}
+              latestResponseKey={latestResponseKey}
+            />
+          ),
+        )}
         {!running && turn.error && (
           <SessionNoticeRow level={turn.status === 'failed' ? 'error' : 'warning'} text={turn.error} />
         )}
         {activity && <SessionTurnActivityLine turnKey={turn.key} activity={activity} />}
+        {completedAt !== null && <TurnTimestamp completedAt={completedAt} />}
       </div>
     </section>
   );

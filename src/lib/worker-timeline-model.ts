@@ -48,8 +48,6 @@ export type TimelineBlock =
       durationMs: number | null;
     };
 
-const EXPLORATION_KINDS = new Set<WorkerTimelineItem['kind']>(['reasoning', 'command', 'tool_call']);
-
 function itemRunning(item: WorkerTimelineItem): boolean {
   if (item.kind === 'approval') return item.status === 'pending';
   return 'status' in item && item.status === 'running';
@@ -60,36 +58,19 @@ export function turnHasLiveItem(turn: Pick<WorkerTimelineTurn, 'items'>): boolea
   return turn.items.some(itemRunning);
 }
 
-/** Collapses consecutive exploration steps (reasoning, commands, tool calls) into one group. */
-/** `standalone` items (e.g. Workstream task receipts) never fold into an exploration group. */
-export function groupTimelineItems(items: readonly WorkerTimelineItem[], standalone?: (item: WorkerTimelineItem) => boolean): TimelineBlock[] {
-  const blocks: TimelineBlock[] = [];
-  let run: WorkerTimelineItem[] = [];
-  const flush = () => {
-    if (run.length === 1) blocks.push({ type: 'item', item: run[0]! });
-    else if (run.length > 1) {
-      const starts = run.map((item) => item.startedAt).filter((v): v is number => typeof v === 'number');
-      const ends = run.map((item) => item.completedAt).filter((v): v is number => typeof v === 'number');
-      const running = run.some(itemRunning);
-      blocks.push({
-        type: 'group',
-        id: `group:${run[0]!.id}`,
-        items: run,
-        running,
-        durationMs: starts.length && ends.length && !running ? Math.max(0, Math.max(...ends) - Math.min(...starts)) : null,
-      });
-    }
-    run = [];
-  };
-  for (const item of items) {
-    if (EXPLORATION_KINDS.has(item.kind) && !standalone?.(item)) run.push(item);
-    else {
-      flush();
-      blocks.push({ type: 'item', item });
-    }
-  }
-  flush();
-  return blocks;
+/** Factory turn footer time: `just now`, `5m ago`, `2h ago`, `3d ago`; empty for missing timestamps. */
+export function formatRelativeTime(timestamp: number | null | undefined, now: number): string {
+  if (typeof timestamp !== 'number' || !Number.isFinite(timestamp) || timestamp <= 0) return '';
+  const seconds = Math.max(0, Math.floor((now - timestamp) / 1000));
+  if (seconds < 60) return 'just now';
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes}m ago`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours}h ago`;
+  const days = Math.floor(hours / 24);
+  if (days < 30) return `${days}d ago`;
+  if (days < 365) return `${Math.min(11, Math.floor(days / 30))}mo ago`;
+  return `${Math.floor(days / 365)}y ago`;
 }
 
 export function formatSeconds(ms: number | null | undefined): string {

@@ -79,6 +79,16 @@ export function diffDisplayRows(diff: string, options: DiffDisplayOptions = {}):
   return { rows: body.length > max ? body.slice(0, max) : body, total: body.length, raw: !hasHunk };
 }
 
+/**
+ * A brand-new file reads as plain numbered lines: when every content row is an addition, the
+ * `@@ -0,0 +1,N @@` banner rows carry no information and are dropped.
+ */
+export function dropPureAddHunkRows(rows: readonly DiffLine[]): DiffLine[] {
+  const content = rows.filter((row) => row.kind !== 'hunk' && row.kind !== 'note');
+  if (content.length === 0 || !content.every((row) => row.kind === 'add')) return [...rows];
+  return rows.filter((row) => row.kind !== 'hunk');
+}
+
 export interface DiffFileSegment {
   /** First row of the segment (its file header row when there is one). */
   start: number;

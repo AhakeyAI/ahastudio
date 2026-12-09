@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
-import { ArrowDown, Cpu, Folder, History, Square, SquareTerminal } from 'lucide-react';
+import { ChevronDown, Cpu, Folder, History, Square, SquareTerminal } from 'lucide-react';
 import { useTimelineScroll } from '../hooks/useTimelineScroll';
 import { useWorkerTimeline } from '../hooks/useWorkerTimeline';
 import { useShallowStableArray, useStableCallback } from '../hooks/useStableValue';
@@ -762,7 +762,7 @@ export function AgentSessionView({
 
         {!scroll.following && (
           <button type="button" className="asv-to-bottom" style={{ bottom: composerInset - 4 }} onClick={scroll.scrollToEnd} aria-label="回到底部" title="回到底部">
-            <ArrowDown size={14} />
+            <ChevronDown size={16} strokeWidth={1.75} />
           </button>
         )}
 

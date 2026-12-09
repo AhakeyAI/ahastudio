@@ -1,89 +1,13 @@
 // Ported/adapted from Orca (https://github.com/stablyai/orca),
-// NativeChatWorkingStatus.tsx, NativeChatTurnActivityLine.tsx, and NativeChatReasoningDisclosure.tsx.
+// NativeChatTurnActivityLine.tsx and NativeChatReasoningDisclosure.tsx.
 // Copyright (c) 2026 Lovecast Inc. — MIT License. See THIRD_PARTY_NOTICES.md.
 
-import { memo, useId, useState } from 'react';
+import { memo, useId } from 'react';
 import { ChevronRight } from 'lucide-react';
-import { useSharedNow } from '../../hooks/useSharedNow';
-import {
-  describeTurnStatus,
-  reasoningDisclosureKey,
-  type LiveTurnActivity,
-} from '../../lib/session-turn-model';
-import type { WorkerTimelineTurn } from '../../types';
+import { reasoningDisclosureKey, type LiveTurnActivity } from '../../lib/session-turn-model';
 import { SessionMarkdown } from './SessionMarkdown';
 import { useSessionDisclosure } from './session-disclosure-store';
 import { AgentWorkingSpinner } from '../ui';
-
-/** Turn working clock beneath the prompt; once settled with folded steps, toggles turn process details. */
-export const SessionTurnStatusBar = memo(function SessionTurnStatusBar({
-  status: turnStatus,
-  startedAt,
-  completedAt,
-  commandKind,
-  foldable,
-  expanded,
-  onToggleExpanded,
-}: {
-  status: WorkerTimelineTurn['status'];
-  startedAt: number;
-  completedAt: number | null;
-  commandKind?: WorkerTimelineTurn['commandKind'];
-  foldable: boolean;
-  expanded: boolean;
-  onToggleExpanded?: () => void;
-}) {
-  const active = turnStatus === 'running';
-  const now = useSharedNow(1_000, active);
-  const [fallbackStartedAt] = useState(() => Date.now());
-  const elapsedSeconds = active
-    ? Math.max(0, Math.floor((now - (startedAt > 0 ? startedAt : fallbackStartedAt)) / 1000))
-    : 0;
-  const status = describeTurnStatus({ status: turnStatus, startedAt, completedAt, commandKind }, elapsedSeconds);
-  const interactive = !active && foldable && Boolean(onToggleExpanded);
-
-  const inner = (
-    <>
-      {active && <span className="asv-turn-bar-dot" aria-hidden="true" />}
-      <span className={`asv-turn-bar-label is-${status.tone}`}>{status.label}</span>
-      {interactive && (
-        <ChevronRight
-          size={13}
-          className="asv-turn-bar-chevron"
-          aria-hidden="true"
-        />
-      )}
-    </>
-  );
-
-  if (interactive) {
-    return (
-      <div className="asv-turn-bar-wrap" data-asv-row data-open={expanded || undefined}>
-        <button
-          type="button"
-          className={`asv-turn-bar is-interactive is-${status.tone}`}
-          data-asv-turn-status="settled"
-          aria-expanded={expanded}
-          data-asv-disclosure-scope-trigger="true"
-          aria-label={`${status.label}，展开或收起本轮过程详情`}
-          onClick={onToggleExpanded}
-        >
-          {inner}
-        </button>
-      </div>
-    );
-  }
-
-  return (
-    <div
-      className={`asv-turn-bar is-${status.tone}`}
-      data-asv-turn-status={active ? 'active' : 'settled'}
-      aria-label={active ? `正在响应：${status.label}` : undefined}
-    >
-      {inner}
-    </div>
-  );
-});
 
 /** Bounded scrollable body for streaming and finished reasoning disclosures. */
 export function SessionReasoningBody({
