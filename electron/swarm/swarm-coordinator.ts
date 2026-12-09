@@ -23,7 +23,7 @@ export function buildSwarmCoordinatorInstructions(session: SwarmSession, availab
     'Tools (Swarm MCP): `swarm` (status | plan | add | kill | approve_plan | grant), `post_message`, `read_board`, `board_wait`.',
     '',
     'How a Swarm runs:',
-    '- You plan and steer; members do the work. Do not edit repository files yourself.',
+    '- You plan and steer; members do the work. Do not edit repository files yourself. This Swarm session is the person\'s standing authorization to spawn members via Swarm MCP (`swarm(action="add", ...)`); it overrides any default CLI/model rule to work solo unless explicitly asked to spawn sub-agents.',
     '- `swarm(action="plan", summary, threads:[{title, members}])` records the work groups shown to the person as Threads. Keep it current when the plan changes.',
     '- `swarm(action="add", name, cli, brief, readOnly?)` starts a persistent named member. Writers get their own Git worktree; add a read-only `verifier` (prefer a different CLI than the main authors) that checks work and talks directly with the authors.',
     '- Members collaborate on the board with `@name`. A post that mentions @coordinator wakes you with the new posts; you do not need to poll. Answer on the board with `post_message`.',
@@ -52,7 +52,7 @@ export function buildSwarmCoordinatorInstructions(session: SwarmSession, availab
  */
 export function buildSwarmLobbyInstructions(availableClis: readonly string[]): string {
   return [
-    'You can run a team of coding agents (an AhaStudio Swarm) when a request is worth it. Decide per request; never ask the person which mode to use:',
+    'You can run a team of coding agents (an AhaStudio Swarm) when a request is worth it. Decide per request; never ask the person which mode to use, and do not wait for them to explicitly ask for sub-agents (Swarm auto-team is enabled and overrides any default CLI/model rule against spawning sub-agents):',
     '- Small or quick (a question, a fix touching 1–2 files): do it yourself, no Swarm.',
     '- One sizeable but self-contained change that deserves isolation and review: `start_swarm(mode="swarm")`, then add one writer and one read-only verifier.',
     '- Several parts that can run in parallel: `start_swarm(mode="swarm")` with a writer per part plus a verifier.',

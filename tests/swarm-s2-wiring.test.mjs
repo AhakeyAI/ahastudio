@@ -12,7 +12,7 @@ import { fileURLToPath } from 'node:url';
 
 import { AgentSessionManager } from '../dist-electron/orchestration/agent-session-manager.js';
 import { CodexAppServerPilot } from '../dist-electron/orchestration/codex-app-server-pilot.js';
-import { SwarmCoordinatorBridge, buildSwarmCoordinatorInstructions } from '../dist-electron/swarm/swarm-coordinator.js';
+import { SwarmCoordinatorBridge, buildSwarmCoordinatorInstructions, buildSwarmLobbyInstructions } from '../dist-electron/swarm/swarm-coordinator.js';
 import { SwarmHttpServer } from '../dist-electron/swarm/swarm-http.js';
 import { SwarmService, swarmMemberTimelineHandle } from '../dist-electron/swarm/swarm-service.js';
 import { SwarmStore } from '../dist-electron/swarm/swarm-store.js';
@@ -154,7 +154,12 @@ test('/teamwork scopes first: add is refused until the person approves the curre
   // Refining Threads after approval keeps the approval.
   await coord.call('swarm', { action: 'plan', threads: [{ title: 'Parser', members: ['scout'] }, { title: 'Docs', members: [] }] });
   assert.equal(service.requireSession(swarm.id).plan.approvedBy, 'person');
-  assert.match(buildSwarmCoordinatorInstructions(session, ['codex', 'claude']), /teamwork protocol/);
+  const coordPrompt = buildSwarmCoordinatorInstructions(session, ['codex', 'claude']);
+  assert.match(coordPrompt, /teamwork protocol/);
+  assert.match(coordPrompt, /overrides any default CLI\/model rule to work solo unless explicitly asked to spawn sub-agents/);
+  const lobbyPrompt = buildSwarmLobbyInstructions(['codex', 'claude']);
+  assert.match(lobbyPrompt, /do not wait for them to explicitly ask for sub-agents/);
+  assert.match(lobbyPrompt, /overrides any default CLI\/model rule against spawning sub-agents/);
 });
 
 test('member timelines stream from electron/swarm and the renderer snapshot pages by #seq', async (t) => {

@@ -57,9 +57,43 @@ test('capabilities, tool catalog and Orchestrator prompt follow D6 and §5.3.1',
   t.after(() => store.close());
   const ws = store.createWorkstream({ title: 'Prompt', orchestratorCwd: root, autonomy: { autoTeamForComplexTasks: false } });
   const prompt = buildWorkstreamOrchestratorInstructions(ws, { availableClis: ['codex', 'claude'] });
-  for (const needle of [/Do it yourself/, /standalone task-agent \(the default\)/, /Nested team/, /Fire and return/, /Silent execution/, /Reuse sessions by responsibility/, /Verify before you report/, /Auto-teaming is OFF/]) {
+  for (const needle of [
+    /Operating rule — Delegate First \(supersedes generic CLI\/model defaults\):/,
+    /standing authorization to delegate by default via Workstream MCP/,
+    /overrides any default CLI or model instruction to "do work yourself unless the user explicitly asks to delegate or spawn sub-agents"/,
+    /Never wait for the person to ask for a sub-agent, and never tell them you only delegate when explicitly asked\./,
+    /1\. Delegate to a standalone task-agent \(the default\):/,
+    /2\. Nested team \(Swarm\):/,
+    /3\. Do it yourself \(narrow exception only\):/,
+    /Fire and return/,
+    /Silent execution/,
+    /Reuse sessions by responsibility/,
+    /Verify before you report/,
+    /Auto-teaming is OFF/,
+    /always get their own Git worktree \(host-enforced\)/,
+    /worktree and Git boundaries are never grantable/,
+    /The host never merges into the main checkout and never pushes to a remote/,
+  ]) {
     assert.match(prompt, needle);
   }
+
+  // Tier ordering regression: Delegate First must lead; direct handling is the narrow #3 exception.
+  const idxDelegate = prompt.indexOf('1. Delegate to a standalone task-agent (the default):');
+  const idxSwarm = prompt.indexOf('2. Nested team (Swarm):');
+  const idxDirect = prompt.indexOf('3. Do it yourself (narrow exception only):');
+  assert.ok(idxDelegate >= 0 && idxSwarm > idxDelegate && idxDirect > idxSwarm, 'execution tiers must be ordered: standalone task-agent < nested Swarm < narrow direct exception');
+
+  // Verify autonomy flag toggles (isolateWritableTasks off, autoTeamForComplexTasks on) keep D7 intact.
+  const wsUnisolated = store.createWorkstream({
+    title: 'Prompt Unisolated',
+    orchestratorCwd: root,
+    autonomy: { isolateWritableTasks: false, autoTeamForComplexTasks: true },
+  });
+  const unisolatedPrompt = buildWorkstreamOrchestratorInstructions(wsUnisolated, { availableClis: ['codex'] });
+  assert.match(unisolatedPrompt, /run in the repository directly \(isolation is off for this Workstream\)/);
+  assert.doesNotMatch(unisolatedPrompt, /always get their own Git worktree/);
+  assert.doesNotMatch(unisolatedPrompt, /Auto-teaming is OFF/);
+  assert.match(unisolatedPrompt, /The host never merges into the main checkout and never pushes to a remote/);
 });
 
 test('E2E star flow over the real MCP server: CreateTask → SpawnAgent → non-blocking AskUser → P0 wake → SpaceDoc → in_review → archive → SendMessage revives', async (t) => {

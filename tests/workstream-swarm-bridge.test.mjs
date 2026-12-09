@@ -162,6 +162,7 @@ test('StartTaskSwarm hot-binds the same Orchestrator token; posts project once, 
   assert.match(started.instructions, /变更 \/ 工作树/);
   assert.doesNotMatch(started.instructions, /publish_to_main\(|verify\(|swarm\(action="(?:land|sync)"|landing bar|Landing Gate/i, 'D7: no host verify / publish / land step is taught');
   assert.match(started.instructions, /no \`sync\`, \`land\`, \`verify\` or \`publish_to_main\`/);
+  assert.match(started.instructions, /overrides any default CLI\/model rule to work solo unless explicitly asked to spawn sub-agents/);
   const swarmId = started.swarmId;
   assert.equal(service.orchestratorCredentials(ws.id).token, credsBefore.token, 'the token never changes');
   assert.equal(orch.child.pid, pid, 'the MCP process was not restarted');
