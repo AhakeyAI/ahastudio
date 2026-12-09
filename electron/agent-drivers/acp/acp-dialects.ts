@@ -133,9 +133,16 @@ function agyRequest(method: string, params: unknown): AcpClaimedRequest | undefi
   const toolCall = object(request.toolCall);
   const options = (Array.isArray(request.options) ? request.options : []).map(object)
     .filter((option) => typeof option.optionId === 'string')
-    .map((option) => ({ optionId: option.optionId as string, name: text(option.name) ?? (option.optionId as string), meta: option._meta }));
-  // Formless servers ask through interaction_ permissions; never approve them by policy.
-  if (text(toolCall.toolCallId)?.startsWith('interaction_')) {
+    .map((option) => ({
+      optionId: option.optionId as string, name: text(option.name) ?? (option.optionId as string), meta: option._meta, kind: text(option.kind),
+    }));
+  // Formless servers ask through interaction_ permissions; never approve them by policy. A reply
+  // answers once, so a persistent "always allow" choice is never offered; with only rejections left
+  // the request is not a question and the host's ordinary permission rules decline it.
+  const oneShot = options.filter((option) => option.kind !== 'allow_always');
+  const answerable = oneShot.some((option) => option.kind !== 'reject_once' && option.kind !== 'reject_always');
+  if (text(toolCall.toolCallId)?.startsWith('interaction_') && answerable) {
+    const options = oneShot;
     const question = choiceQuestion('q1', text(toolCall.title) ?? '问题', options.map((option) => ({ label: option.name })), false);
     return {
       kind: 'question',

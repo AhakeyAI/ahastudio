@@ -293,3 +293,73 @@ test('a refused mode write keeps the old mode and reports the failure', async ()
   assert.deepEqual(io.modeWrites(), ['accept-edits']);
   await acp.close();
 });
+
+test('ACP keeps a reported current mode with an empty catalog and refuses a switch it cannot confirm', async () => {
+  const sessionNew = { sessionId: 's1', modes: { currentModeId: 'accept-edits', availableModes: [] } };
+  const { acp, io } = await openDriver('antigravity', {
+    sessionNew, options: { executionScope: 'direct' }, open: { permission: S('own'), executionScope: 'direct' },
+  });
+  assert.equal(acp.runningPermissionMode().reported, 'accept-edits', 'the reported mode is kept without a catalog');
+  await assert.rejects(acp.applyPermissionMode(S('ask')), /当前没有提供与「逐项确认」对应的模式/);
+  const state = acp.runningPermissionMode();
+  assert.deepEqual(state.effective, S('own'), 'a refused tightening never claims to have landed');
+  assert.equal(state.reported, 'accept-edits');
+  assert.deepEqual(io.modeWrites(), []);
+  await acp.close();
+});
+
+test('ACP without native modes reports accept-edits as ask, since the host still asks for edits', async () => {
+  const { acp, rec } = await openDriver('antigravity', {
+    sessionNew: { sessionId: 's1' }, permissionOptions: OPTIONS, onRequest: async () => ({ decision: 'decline' }),
+    options: { executionScope: 'direct' }, open: { permission: S('accept-edits'), executionScope: 'direct' },
+  });
+  const state = acp.runningPermissionMode();
+  assert.deepEqual(state.effective, S('ask'));
+  assert.match(state.fallbackReason, /mode_unavailable:accept-edits/);
+  assert.equal(state.pendingNextTurn, false, 'a settled fallback is not pending');
+  assert.equal(state.reported, null);
+  await acp.startTurn({ turnKey: 'k1', prompt: 'edit' });
+  await rec.finished;
+  assert.equal(rec.requests.length, 1, 'ordinary edits still reach the person');
+  await acp.close();
+});
+
+test('an Antigravity permission asked as a question never offers or returns allow_always', async () => {
+  const interaction = { toolCallId: 'interaction_1', kind: 'other', title: 'Continue?' };
+  const asked = [];
+  const both = await openDriver('antigravity', {
+    sessionNew: { sessionId: 's1' }, toolCall: interaction, permissionOptions: OPTIONS,
+    onRequest: async (request) => { asked.push(request); return { answers: { q1: ['Once'] } }; },
+    options: { executionScope: 'direct' }, open: { permission: S('ask'), executionScope: 'direct' },
+  });
+  await both.acp.startTurn({ turnKey: 'k1', prompt: 'go' });
+  await both.rec.finished;
+  assert.equal(asked[0].kind, 'question');
+  assert.deepEqual(asked[0].questions[0].options.map((option) => option.label), ['Once', 'No'], 'the persistent choice is not offered');
+  assert.deepEqual(both.io.answers[0], { outcome: { outcome: 'selected', optionId: 'once' } });
+  await both.acp.close();
+
+  // A reply naming the persistent option is refused, never echoed back.
+  const echoed = await openDriver('antigravity', {
+    sessionNew: { sessionId: 's1' }, toolCall: interaction, permissionOptions: OPTIONS,
+    onRequest: async () => ({ answers: { q1: ['Always'] } }),
+    options: { executionScope: 'direct' }, open: { permission: S('ask'), executionScope: 'direct' },
+  });
+  await echoed.acp.startTurn({ turnKey: 'k1', prompt: 'go' });
+  await echoed.rec.finished;
+  assert.notDeepEqual(echoed.io.answers[0], { outcome: { outcome: 'selected', optionId: 'always' } });
+  await echoed.acp.close();
+
+  // With only a persistent choice there is no question to ask: the host declines it.
+  const alwaysOnly = await openDriver('antigravity', {
+    sessionNew: { sessionId: 's1' }, toolCall: interaction,
+    permissionOptions: [{ optionId: 'always', name: 'Always', kind: 'allow_always' }, { optionId: 'no', name: 'No', kind: 'reject_once' }],
+    onRequest: async () => ({ answers: { q1: ['Always'] } }),
+    options: { executionScope: 'direct' }, open: { permission: S('ask'), executionScope: 'direct' },
+  });
+  await alwaysOnly.acp.startTurn({ turnKey: 'k1', prompt: 'go' });
+  await alwaysOnly.rec.finished;
+  assert.equal(alwaysOnly.rec.requests.length, 0);
+  assert.deepEqual(alwaysOnly.io.answers[0], { outcome: { outcome: 'selected', optionId: 'no' } });
+  await alwaysOnly.acp.close();
+});

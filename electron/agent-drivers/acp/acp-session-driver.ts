@@ -194,6 +194,8 @@ export class AcpSessionDriver implements AgentSessionDriver {
   private requestedPermission: AgentPermissionState;
   /** What the host enforces now (session mode written, requests answered by it). */
   private effectivePermission: AgentPermissionState;
+  /** The last request `writePermission` settled, fallback included: it is not pending any more. */
+  private landedRequest: AgentPermissionState | null = null;
   private fallbackReason: string | null = null;
   private opening = false;
   private pickedWhileStarting: AgentPermissionState | null = null;
@@ -313,7 +315,9 @@ export class AcpSessionDriver implements AgentSessionDriver {
       requested: this.requestedPermission,
       effective: this.effectivePermission,
       reported: this.currentMode,
-      pendingNextTurn: !samePermissionState(clamped.state, this.effectivePermission),
+      pendingNextTurn: this.landedRequest
+        ? !samePermissionState(this.landedRequest, this.requestedPermission)
+        : !samePermissionState(clamped.state, this.effectivePermission),
       fallbackReason: clamped.fallbackReason ?? this.fallbackReason,
       activeMode: this.modeUnanswered ? null : this.effectivePermission.permissionMode,
     });
@@ -607,9 +611,15 @@ export class AcpSessionDriver implements AgentSessionDriver {
     this.readConfigOptions(response.configOptions);
     const modes = object(response.modes);
     const available = array(modes.availableModes).map(object).map((mode) => text(mode.id)).filter((id): id is string => Boolean(id));
-    if (available.length && !this.modeConfigId) {
-      this.modeValues = available;
-      this.currentMode = text(modes.currentModeId) ?? null;
+    if (!this.modeConfigId) {
+      // A reported current mode stands on its own: an empty catalog does not mean no native mode.
+      const current = text(modes.currentModeId);
+      if (available.length) {
+        this.modeValues = available;
+        this.currentMode = current ?? null;
+      } else if (current) {
+        this.currentMode = current;
+      }
     }
   }
 
@@ -698,8 +708,13 @@ export class AcpSessionDriver implements AgentSessionDriver {
         throw new Error(`${this.spec.label} 当前没有提供与「${PERMISSION_MODE_NAMES[effective.permissionMode]}」对应的模式，权限保持不变`);
       } else {
         // The agent advertises no native modes at all: the host's own answers to its permission
-        // requests carry the pick, so there is no native mode to claim or confirm.
+        // requests carry the pick, so there is no native mode to claim or confirm. The host itself
+        // enforces only ask and full access; any other pick runs (and is reported) as ask.
         wanted = null;
+        if (effective.permissionMode !== 'ask' && effective.permissionMode !== 'full-access' && effective.permissionMode !== 'own') {
+          reason = [reason, `mode_unavailable:${effective.permissionMode}`].filter(Boolean).join(',');
+          effective = { permissionMode: 'ask', readOnly: effective.readOnly };
+        }
       }
     }
     if (wanted && this.currentMode !== wanted) {
@@ -721,6 +736,7 @@ export class AcpSessionDriver implements AgentSessionDriver {
       this.modeSetByHost = true;
     }
     this.requestedPermission = { ...state };
+    this.landedRequest = { ...state };
     this.effectivePermission = effective;
     this.fallbackReason = reason;
     this.emitPermissionState();
@@ -910,8 +926,17 @@ export class AcpSessionDriver implements AgentSessionDriver {
     const turn = this.active;
     if (!turn || request.sessionId !== this.acpSessionId) return cancelled;
     this.sawEvidence(turn);
-    if (claimed?.kind === 'question') return this.ask('session/request_permission', claimed);
     const options = array(request.options).map(object).filter((option) => typeof option.optionId === 'string');
+    if (claimed?.kind === 'question') {
+      // A permission asked as a question still answers once: a reply naming a persistent option is refused.
+      const reply = object(await this.ask('session/request_permission', claimed));
+      const chosen = options.find((option) => option.optionId === object(reply.outcome).optionId);
+      if (chosen?.kind === 'allow_always') {
+        if (this.active) this.timeline(this.active, { type: 'notice', level: 'warning', text: 'AhaStudio 不会代为永久授权：已取消这次「始终允许」回复' });
+        return cancelled;
+      }
+      return reply;
+    }
     const pick = (kinds: string[]) => kinds.map((kind) => options.find((option) => option.kind === kind)).find(Boolean);
     // Every allow AhaStudio sends is `allow_once`, the person's included: an approval card has no
     // control that means "keep this grant", so an accept must never turn into `allow_always`.
