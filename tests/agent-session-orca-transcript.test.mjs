@@ -41,6 +41,7 @@ const helpers = await bundleEntry(
     export * from './src/lib/session-file-link-checker.ts';
     export { parseUnifiedDiff } from './src/lib/git-panel-model.ts';
     export { formatRelativeTime } from './src/lib/worker-timeline-model.ts';
+    export { diffDisplayRows, dropPureAddHunkRows } from './src/lib/unified-diff-model.ts';
     export { resolveSessionLinkTarget } from './src/components/agent-session/SessionMarkdown.tsx';
   `,
 );
@@ -813,7 +814,7 @@ test('Factory timeline: pure exploration grouping, Explored summaries, edit rows
   assert.match(shellHtml, />Git worktree<\/span><span class="asv-row-note">Command failed<\/span>/);
   assert.match(shellHtml, /class="asv-term is-clamped"/);
   assert.match(shellHtml, /<span class="asv-term-prompt" aria-hidden="true">\$ <\/span>git -C &quot;C:\/repo&quot; worktree list/);
-  assert.match(shellHtml, /class="asv-term-more" aria-label="展开全部输出"/);
+  assert.match(shellHtml, /class="asv-term-more" aria-expanded="false" aria-label="展开全部输出"/);
   assert.match(shellHtml, /aria-label="复制命令与输出"/);
 
   // Relative time.
@@ -823,4 +824,100 @@ test('Factory timeline: pure exploration grouping, Explored summaries, edit rows
   assert.equal(helpers.formatRelativeTime(now - 2 * 3_600_000, now), '2h ago');
   assert.equal(helpers.formatRelativeTime(now - 3 * 86_400_000, now), '3d ago');
   assert.equal(helpers.formatRelativeTime(0, now), '');
+});
+
+test('Factory timeline review fixes: failures stay visible, mutating find, editor view, empty file_change, diff gutters, titles, and time', async () => {
+  const cmd = (id, command, extra = {}) => ({ id, kind: 'command', status: 'completed', command, cwd: null, output: '', outputTruncated: false, exitCode: 0, durationMs: 10, startedAt: 1, completedAt: 2, ...extra });
+  const tool = (id, toolName, args, extra = {}) => ({ id, kind: 'tool_call', status: 'completed', toolType: 'tool', server: null, tool: toolName, args: typeof args === 'string' ? args : JSON.stringify(args), progress: null, output: '', error: null, durationMs: 10, startedAt: 1, completedAt: 2, ...extra });
+  const turn = (key, items) => ({ key, dispatchId: 'd8', turnId: 't', generation: 1, prompt: 'go', startedAt: 1, completedAt: 2, status: 'completed', stopReason: null, usage: null, error: null, items });
+
+  // Failed or declined exploration never hides inside a collapsed `Explored` group.
+  const failedRead = tool('fr', 'Read', { file_path: 'src/gone.ts' }, { status: 'failed', error: 'ENOENT' });
+  const erroredRead = tool('er', 'Read', { file_path: 'src/gone.ts' }, { error: 'ENOENT' });
+  const failedGrep = cmd('fg', 'rg -n foo src', { exitCode: 2, status: 'completed' });
+  const declinedLs = cmd('dl', 'ls src', { status: 'declined' });
+  for (const item of [failedRead, erroredRead, failedGrep, declinedLs]) {
+    assert.equal(helpers.isExplorationItem(item), false, `${item.id} stays standalone`);
+  }
+  const okRead = tool('ok', 'Read', { file_path: 'src/a.ts' });
+  assert.deepEqual(
+    helpers.groupTimelineItems([okRead, failedRead, cmd('g2', 'rg bar')]).map((b) => (b.type === 'group' ? `group:${b.items.map((i) => i.id).join('+')}` : b.item.id)),
+    ['group:ok', 'fr', 'group:g2'],
+  );
+  assert.match(ui.renderWorkItem({ item: failedRead, turnKey: 'd8#1' }), /<span class="asv-row-note">Failed<\/span>/);
+
+  // Mutating `find` is a real command, plain `find` is a listing.
+  assert.equal(helpers.classifyWorkItem(cmd('f1', 'find . -name "*.tmp" -delete')), 'command');
+  assert.equal(helpers.classifyWorkItem(cmd('f2', 'find . -name "*.log" -exec rm {} +')), 'command');
+  assert.equal(helpers.classifyWorkItem(cmd('f3', 'find src -execdir touch x {} +')), 'command');
+  assert.equal(helpers.classifyWorkItem(cmd('f4', 'find . -fprint out.txt')), 'command');
+  assert.equal(helpers.classifyWorkItem(cmd('f5', 'find src -name "*.ts"')), 'listFiles');
+  assert.equal(helpers.isExplorationItem(cmd('f1', 'find . -delete')), false);
+
+  // str_replace_editor `view` is a read; its edit commands are file changes.
+  const view = tool('v', 'str_replace_editor', { command: 'view', path: 'src/a.ts' });
+  assert.equal(helpers.classifyWorkItem(view), 'read');
+  assert.equal(helpers.isExplorationItem(view), true);
+  assert.deepEqual(helpers.extractFileEdits(view), []);
+  assert.equal(helpers.describeExploreLine(view).target, 'src/a.ts');
+  const strEdit = tool('se', 'str_replace_editor', { command: 'str_replace', path: 'src/a.ts', old_str: 'a', new_str: 'b' });
+  assert.equal(helpers.classifyWorkItem(strEdit), 'fileChange');
+  assert.equal(helpers.extractFileEdits(strEdit)[0].changedLines, 2);
+
+  // An empty `file_change` still renders one calm edit row.
+  const emptyChange = { id: 'ec', kind: 'file_change', status: 'running', files: [], startedAt: 1, completedAt: null };
+  const emptyHtml = ui.renderWorkItem({ item: emptyChange, turnKey: 'd8#1' });
+  assert.match(emptyHtml, /class="asv-row asv-edit-row"[^>]*data-change="update"/);
+  assert.match(emptyHtml, /<span class="asv-edit-action asv-shimmer">Edit file<\/span>/);
+
+  // Declined wins over failed; both labels never show together.
+  const declinedEdit = tool('de', 'Edit', { file_path: 'src/b.ts', old_string: 'a', new_string: 'b' }, { status: 'declined', error: 'User declined' });
+  const declinedHtml = ui.renderWorkItem({ item: declinedEdit, turnKey: 'd8#1' });
+  assert.match(declinedHtml, />Edit declined</);
+  assert.doesNotMatch(declinedHtml, /Error editing file/);
+
+  // No derivable diff: the expanded row falls back to the raw tool arguments.
+  const truncatedEdit = tool('te', 'Edit', '{"file_path": "src/x.ts", "old_str');
+  const truncatedHtml = ui.renderTurn({ turn: turn('d8#2', [truncatedEdit]) }, { openKeys: ['item:d8#2:te'] });
+  assert.match(truncatedHtml, /class="asv-output is-command"/);
+  assert.doesNotMatch(truncatedHtml, /没有可显示的差异/);
+
+  // Diff stats come from the hunk parser: `---`/`+++` headers between files are not changes.
+  const multiFile = '--- a/x.ts\n+++ b/x.ts\n@@ -1,1 +1,1 @@\n-a\n+b\n--- a/y.ts\n+++ b/y.ts\n@@ -1,1 +1,2 @@\n c\n+d\n';
+  const [statsEdit] = helpers.extractFileEdits(tool('ms', 'Edit', { file_path: 'x.ts' }, { output: multiFile }));
+  assert.deepEqual({ added: statsEdit.added, removed: statsEdit.removed }, { added: 2, removed: 1 });
+
+  // apply_patch `*** Add File` hunks start at -0,0, and pure-add previews drop the banner row.
+  const [added] = helpers.extractFileEdits(tool('ap', 'apply_patch', { patch: '*** Begin Patch\n*** Add File: new.ts\n+one\n+two\n*** End Patch' }));
+  assert.match(added.diff, /^--- a\/new\.ts\n\+\+\+ b\/new\.ts\n@@ -0,0 \+1,2 @@\n\+one\n\+two$/);
+  const addRows = helpers.dropPureAddHunkRows(helpers.diffDisplayRows('@@ -0,0 +1,2 @@\n+one\n+two', { change: 'add', headers: 'drop' }).rows);
+  assert.deepEqual(addRows.map((row) => [row.kind, row.newLine]), [['add', 1], ['add', 2]]);
+  const mixedRows = helpers.dropPureAddHunkRows(helpers.diffDisplayRows('@@ -1,1 +1,2 @@\n a\n+b', { change: 'add', headers: 'drop' }).rows);
+  assert.equal(mixedRows[0].kind, 'hunk', 'a diff with context keeps its hunk header');
+  const writeHtml = ui.renderTurn(
+    { turn: turn('d8#3', [tool('w', 'Write', { file_path: 'src/new.ts', content: 'one\ntwo\n' })]) },
+    { openKeys: ['item:d8#3:w'] },
+  );
+  assert.match(writeHtml, /data-change="add"/);
+  assert.doesNotMatch(writeHtml, /@@ -0,0/, 'Write preview starts at line 1 with no hunk banner');
+  assert.doesNotMatch(writeHtml, /udiff-row is-hunk/);
+
+  // Git global flags are skipped before the subcommand.
+  assert.deepEqual(helpers.summarizeCommandTitle('git --no-pager -C repo status'), { title: 'Git status', derived: true });
+  assert.deepEqual(helpers.summarizeCommandTitle('git -c core.pager=cat --no-pager --git-dir .git log -1'), { title: 'Git log', derived: true });
+  assert.deepEqual(helpers.summarizeCommandTitle('git -P diff --stat'), { title: 'Git diff', derived: true });
+
+  // Terminal card: CRLF output is trimmed and the expand control marks itself as a disclosure.
+  const crlfHtml = ui.renderTurn(
+    { turn: turn('d8#4', [cmd('cr', 'make build', { output: Array.from({ length: 20 }, (_, i) => `l${i}`).join('\r\n') + '\r\n' })]) },
+    { openKeys: ['item:d8#4:cr'] },
+  );
+  assert.match(crlfHtml, /l19<\/span>/);
+  assert.match(crlfHtml, /class="asv-term-more" aria-expanded="false"/);
+
+  // Relative time never reads `0y ago` just under a year.
+  const now = 400 * 86_400_000;
+  for (const days of [360, 362, 364]) assert.equal(helpers.formatRelativeTime(now - days * 86_400_000, now), '11mo ago');
+  assert.equal(helpers.formatRelativeTime(now - 365 * 86_400_000, now), '1y ago');
+  assert.equal(helpers.formatRelativeTime(now - 45 * 86_400_000, now), '1mo ago');
 });

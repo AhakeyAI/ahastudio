@@ -227,8 +227,6 @@ html.handheld .agent-session-view > .aha-crew-overlay { top: 52px; }
 .asv-turn { display: flex; flex-direction: column; gap: 10px; min-width: 0; box-sizing: border-box; }
 .asv-turn-body { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
 .asv-turn-note { color: var(--asv-ink-2); font-size: 12px; }
-.asv-turn-foot { color: var(--asv-ink-2); font-size: 12px; font-variant-numeric: tabular-nums; }
-.asv-turn-foot.is-failed { color: var(--asv-bad); }
 .asv-turn-body > [data-asv-row]:not(.asv-assistant, .asv-user, .asv-wake) + .asv-assistant { margin-top: 2px; }
 .asv-turn-body > .asv-assistant + [data-asv-row]:not(.asv-assistant) { margin-top: 2px; }
 .asv-turn-time { display: flex; justify-content: flex-end; margin-top: -2px; color: var(--asv-row-muted); font-size: 12px; font-variant-numeric: tabular-nums; user-select: none; }
@@ -385,18 +383,13 @@ html.handheld .agent-session-view > .aha-crew-overlay { top: 52px; }
 }
 .asv-act:hover { background: var(--asv-hover); color: var(--asv-ink-strong); }
 .asv-act[data-copied] { color: var(--asv-ok); }
-.asv-msg-time {
-  margin-left: 4px;
-  color: var(--asv-ink-2);
-  font-size: 11.5px;
-  font-variant-numeric: tabular-nums;
-  opacity: 0.75;
-  user-select: none;
-}
 @media (hover: none) {
   .asv-msg-actions { opacity: 1; pointer-events: auto; }
   .asv-row-chevron { opacity: 0.55; }
   .asv-attach-thumb > button { opacity: 0.9; }
+  /* Extra specificity: the hover-reveal defaults for these controls come later in the file. */
+  .agent-session-view .asv-row-line :is(.asv-row-act, .asv-row-open) { opacity: 1; }
+  .asv-edit-row .asv-row-label > .asv-edit-chevron { opacity: 1; }
 }
 
 /* ---- Work log ---- */
@@ -700,12 +693,6 @@ html.handheld .agent-session-view > .aha-crew-overlay { top: 52px; }
 
 .asv-detail-note { color: var(--asv-ink-2); font-size: 12px; overflow-wrap: anywhere; }
 .asv-detail-note.is-mono { font-family: var(--asv-mono); }
-.asv-detail-error { color: var(--asv-bad); font-size: 12.5px; white-space: pre-wrap; overflow-wrap: anywhere; }
-
-.asv-diffstat { display: inline-flex; gap: 6px; font-family: var(--asv-mono); font-size: 12px; font-variant-numeric: tabular-nums; }
-.asv-diffstat .is-add { color: var(--asv-add); }
-.asv-diffstat .is-del { color: var(--asv-del); }
-.asv-file-head { display: flex; align-items: center; gap: 10px; min-width: 0; }
 
 .asv-plan-body { display: flex; flex-direction: column; gap: 6px; margin: 2px 0 6px 26px; }
 .asv-plan-steps { display: flex; flex-direction: column; gap: 4px; margin: 0; padding: 0; list-style: none; }
@@ -739,8 +726,12 @@ html.handheld .agent-session-view > .aha-crew-overlay { top: 52px; }
 .asv-edit-detail .asv-diff.udiff[data-windowed] { height: 320px; }
 .asv-edit-row[data-change="add"] .asv-edit-detail .asv-diff.udiff { border-left: 2.5px solid var(--asv-write-edge); }
 .asv-edit-row[data-change="add"] .asv-edit-detail .udiff-row.is-add .udiff-sign { color: transparent; }
-.asv-edit-detail .udiff-table { font-size: 12px; line-height: 19px; }
-.asv-edit-detail .udiff-row { height: 19px; }
+/* Row height must stay DIFF_LINE_HEIGHT (18px) or windowed diffs drift. */
+.asv-edit-detail .udiff-table { font-size: 12px; line-height: 18px; }
+.asv-edit-detail .udiff-row { height: 18px; }
+/* New files have no old side: one crisp line-number gutter next to the green edge. */
+.asv-edit-row[data-change="add"] .asv-edit-detail .udiff-row > .udiff-ln:first-child { display: none; }
+.asv-edit-row[data-change="add"] .asv-edit-detail .udiff-row > .udiff-ln + .udiff-ln { border-right: 1px solid var(--asv-line); }
 
 /* ---- Settlement ---- */
 
@@ -1478,8 +1469,10 @@ html.handheld .agent-session-view .asv-title.is-editable { min-height: 0; }
 html.handheld .agent-session-view .asv-title-input { height: 32px; min-height: 32px; }
 html.handheld :is(.agent-session-view, .asv-history) .asv-btn { height: 32px; min-height: 32px; }
 html.handheld :is(.agent-session-view, .asv-history) .asv-text-btn { min-height: 28px; }
-html.handheld .agent-session-view .asv-turn-bar { min-height: 36px; }
-html.handheld .agent-session-view .asv-user-meta.is-hover-only { margin-bottom: -6px; }
+/* Touch has no hover: prompt actions sit in their own row below the bar instead of floating over it. */
+html.handheld .agent-session-view .asv-user-meta.is-hover-only { height: auto; margin-bottom: 0; transform: none; pointer-events: auto; }
+html.handheld .agent-session-view :is(.asv-row-act, .asv-row-open) { opacity: 1; }
+html.handheld .agent-session-view .asv-row-label > .asv-edit-chevron { opacity: 1; }
 html.handheld .agent-session-view .asv-msg-actions { opacity: 0.72; pointer-events: auto; }
 html.handheld .agent-session-view :is(.asv-user, .asv-assistant):hover .asv-msg-actions,
 html.handheld .agent-session-view .asv-msg-actions:focus-within { opacity: 1; }

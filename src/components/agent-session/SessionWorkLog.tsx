@@ -2,7 +2,7 @@
 // bounded reasoning disclosure, and notice cards adapted from Orca (https://github.com/stablyai/orca).
 // Copyright (c) 2026 Lovecast Inc. — MIT License. See THIRD_PARTY_NOTICES.md.
 
-import { memo, useId, useLayoutEffect, useRef, type ReactNode } from 'react';
+import { memo, useId, useLayoutEffect, useMemo, useRef, type ReactNode } from 'react';
 import {
   ArrowRight,
   BookOpen,
@@ -330,12 +330,17 @@ function TerminalCard({
 }) {
   const ref = useRef<HTMLPreElement>(null);
   const atEdge = useRef(true);
+  const wasLive = useRef(live);
   const { open: full, setOpen: setFull } = useSessionDisclosure(disclosureKey ? `${disclosureKey}:full` : undefined, false);
-  const lines = command.split('\n').length + (output ? output.replace(/\n$/, '').split('\n').length : 0) + (footer ? 1 : 0);
+  const body = output.replace(/\r?\n$/, '');
+  const lines = command.split('\n').length + (body ? body.split('\n').length : 0) + (footer ? 1 : 0);
   const clamped = !live && !full && lines > TERMINAL_CLAMP_LINES;
   useLayoutEffect(() => {
     const el = ref.current;
-    if (live && atEdge.current && el) el.scrollTop = el.scrollHeight;
+    if (el && live && atEdge.current) el.scrollTop = el.scrollHeight;
+    // Settling into the clamp: show the `$ command` at the top, not the tail the live view followed.
+    else if (el && wasLive.current && !live) el.scrollTop = 0;
+    wasLive.current = live;
   });
   return (
     <div className={`asv-term${clamped ? ' is-clamped' : ''}${live ? ' is-live' : ''}${full ? ' is-full' : ''}`}>
@@ -348,11 +353,11 @@ function TerminalCard({
         }}
       >
         <span className="asv-term-cmd"><span className="asv-term-prompt" aria-hidden="true">$ </span>{command}</span>
-        {output && <span className="asv-term-out">{output.replace(/\n$/, '')}</span>}
+        {body && <span className="asv-term-out">{body}</span>}
         {footer && <span className="asv-term-foot">{footer}</span>}
       </pre>
       {clamped && (
-        <button type="button" className="asv-term-more" aria-label="展开全部输出" title="展开全部输出" onClick={() => setFull(true)}>
+        <button type="button" className="asv-term-more" aria-expanded={false} aria-label="展开全部输出" title="展开全部输出" onClick={() => setFull(true)}>
           <ChevronDown size={14} aria-hidden="true" />
         </button>
       )}
@@ -481,6 +486,7 @@ function ToolRow({ item, turnKey }: { item: Item<'tool_call'>; turnKey?: string 
 }
 
 const EDIT_ICONS = { add: FilePlus, update: PencilLine, delete: FileMinus } as const;
+const EMPTY_FILE_EDIT: FileEditInfo = { change: 'update', path: '', movePath: null, basename: '', added: 0, removed: 0, changedLines: 0, diff: '', truncated: false };
 
 /**
  * Factory single-line file edit: `Edit 11 lines [name | +10 -1] >` with a far-right `→` open button;
@@ -491,18 +497,21 @@ function FileEditRow({
   status,
   error,
   disclosureKey,
+  toolItem,
 }: {
   edit: FileEditInfo;
   status: string;
   error?: string | null;
   disclosureKey?: string;
+  /** Source tool call, shown raw when no diff could be derived from it. */
+  toolItem?: Item<'tool_call'>;
 }) {
   const session = useAgentSession();
   const labelId = useId();
   const { open, setOpen } = useSessionDisclosure(disclosureKey, false);
   const live = status === 'running';
-  const failed = status === 'failed' || Boolean(error);
   const declined = status === 'declined';
+  const failed = !declined && (status === 'failed' || Boolean(error));
   const target = edit.movePath ?? edit.path;
   const Icon = EDIT_ICONS[edit.change];
   const showStats = !failed && !declined && (edit.added > 0 || edit.removed > 0);
@@ -557,6 +566,8 @@ function FileEditRow({
           {error && <div className="asv-detail-note">{error}</div>}
           {edit.diff.trim() ? (
             <DiffBlock diff={edit.diff} path={target || undefined} change={edit.change} />
+          ) : toolItem && (toolItem.args || toolItem.output) ? (
+            <ToolDetail item={{ ...toolItem, error: null }} live={live} filePath={target || undefined} />
           ) : (
             !error && <div className="asv-detail-note">没有可显示的差异</div>
           )}
@@ -584,9 +595,14 @@ export function FileChangeRows({ files, keyPrefix }: { files: readonly WorkerTim
 
 /** One Factory edit row per file for a Codex `file_change` or a file-editing tool call. */
 function FileEditRows({ item, turnKey }: { item: Item<'file_change' | 'tool_call'>; turnKey?: string }) {
-  const edits = extractFileEdits(item);
+  const edits = useMemo(() => {
+    const found = extractFileEdits(item);
+    // A streaming or early-failing `file_change` may carry no files yet; keep it visible.
+    return found.length === 0 && item.kind === 'file_change' ? [EMPTY_FILE_EDIT] : found;
+  }, [item]);
   const base = turnKey ? `item:${turnKey}:${item.id}` : undefined;
   const error = item.kind === 'tool_call' ? item.error : null;
+  const toolItem = item.kind === 'tool_call' ? item : undefined;
   return (
     <>
       {edits.map((edit, index) => (
@@ -595,6 +611,7 @@ function FileEditRows({ item, turnKey }: { item: Item<'file_change' | 'tool_call
           edit={edit}
           status={item.status}
           error={error}
+          toolItem={toolItem}
           disclosureKey={base ? (edits.length > 1 ? `${base}:file:${index}` : base) : undefined}
         />
       ))}

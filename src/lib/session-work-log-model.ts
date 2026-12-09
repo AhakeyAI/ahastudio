@@ -4,6 +4,7 @@
 // Copyright (c) 2026 Lovecast Inc. — MIT License. See THIRD_PARTY_NOTICES.md.
 
 import type { WorkerTimelineFileChange, WorkerTimelineItem } from '../types';
+import { countDiffStats, parseUnifiedDiff } from './git-panel-model';
 import { unwrapShellCommand, type TimelineBlock } from './worker-timeline-model';
 
 export type WorkCategory =
@@ -77,6 +78,8 @@ const EDIT_TOOLS = new Set([
   'notebookedit',
   'str_replace_based_edit_tool',
 ]);
+// Anthropic text-editor tools multiplex `view` (a read) with edit commands.
+const EDITOR_VIEW_TOOLS = new Set(['str_replace_editor', 'str_replace_based_edit_tool']);
 const WEB_TOOLS = new Set(['web_search', 'websearch', 'web search', 'webfetch', 'web_fetch', 'fetch_url']);
 const AGENT_TOOLS = new Set(['task', 'agent', 'subagent', 'spawn_agent', 'delegate_task']);
 const PLAN_TOOLS = new Set(['todowrite', 'todo_write', 'update_plan']);
@@ -86,6 +89,8 @@ const SHELL_CHAIN_RE = /[|;&><`\n]/;
 const SIMPLE_READ_CMD_RE = /^(?:cat|head|tail|nl|bat|get-content|gc|type|sed)\b/i;
 const SIMPLE_SEARCH_CMD_RE = /^(?:rg|grep|egrep|fgrep|ack|ag|findstr|select-string|sls|git\s+grep)\b/i;
 const SIMPLE_LIST_CMD_RE = /^(?:ls|dir|tree|get-childitem|gci|find)\b/i;
+// `find` actions that delete, run, or write files make it a real command, not a listing.
+const FIND_MUTATING_FLAG_RE = /(?:^|\s)-(?:delete|exec|execdir|ok|okdir|fprint0?|fprintf|fls)(?=\s|$)/;
 
 function firstLine(text: string): string {
   return text.split('\n').find((line) => line.trim())?.trim() ?? '';
@@ -114,7 +119,9 @@ function classifyShellCommand(command: string): WorkCategory {
   const unwrapped = unwrapShellCommand(command);
   if (!unwrapped || SHELL_CHAIN_RE.test(unwrapped)) return 'command';
   if (SIMPLE_SEARCH_CMD_RE.test(unwrapped)) return 'search';
-  if (SIMPLE_LIST_CMD_RE.test(unwrapped)) return 'listFiles';
+  if (SIMPLE_LIST_CMD_RE.test(unwrapped)) {
+    return /^find\b/i.test(unwrapped) && FIND_MUTATING_FLAG_RE.test(unwrapped) ? 'command' : 'listFiles';
+  }
   if (SIMPLE_READ_CMD_RE.test(unwrapped) && extractReadCommandFilePath(unwrapped) !== null) {
     return 'read';
   }
@@ -228,6 +235,7 @@ export function classifyWorkItem(item: WorkerTimelineItem): WorkCategory | null 
       if (READ_TOOLS.has(normalized)) return 'read';
       if (SEARCH_TOOLS.has(normalized)) return 'search';
       if (LIST_TOOLS.has(normalized)) return 'listFiles';
+      if (EDITOR_VIEW_TOOLS.has(normalized) && parseToolArgsObject(item.args)?.command === 'view') return 'read';
       if (EDIT_TOOLS.has(normalized)) return 'fileChange';
       if (AGENT_TOOLS.has(normalized)) return 'subAgentActivity';
       if (PLAN_TOOLS.has(normalized)) return 'todoList';
@@ -605,9 +613,13 @@ export function describeWorkItemLine(
 
 const EXPLORATION_CATEGORIES = new Set<WorkCategory>(['reasoning', 'read', 'search', 'listFiles', 'webSearch']);
 
-/** Pure exploration (reasoning, reads, searches, listings, web lookups) folds into `Explored ...` groups. */
+/**
+ * Pure exploration (reasoning, reads, searches, listings, web lookups) folds into `Explored ...` groups.
+ * Failed or declined steps stay standalone so a collapsed group never hides a failure.
+ */
 export function isExplorationItem(item: WorkerTimelineItem): boolean {
   if (item.kind !== 'reasoning' && item.kind !== 'command' && item.kind !== 'tool_call') return false;
+  if (isItemFailed(item) || isItemDeclined(item)) return false;
   const category = classifyWorkItem(item);
   return category !== null && EXPLORATION_CATEGORIES.has(category);
 }
@@ -798,20 +810,6 @@ export interface FileEditInfo {
   truncated: boolean;
 }
 
-function countDiffLines(diff: string): { added: number; removed: number } {
-  let added = 0;
-  let removed = 0;
-  let inHunk = false;
-  for (const line of diff.replace(/\r\n/g, '\n').split('\n')) {
-    if (line.startsWith('@@')) { inHunk = true; continue; }
-    if (line.startsWith('diff --git ')) { inHunk = false; continue; }
-    if (!inHunk) continue;
-    if (line.startsWith('+')) added += 1;
-    else if (line.startsWith('-')) removed += 1;
-  }
-  return { added, removed };
-}
-
 function toEditInfo(
   change: FileEditInfo['change'],
   path: string,
@@ -819,7 +817,7 @@ function toEditInfo(
   stats?: { added: number; removed: number },
   extra: { movePath?: string | null; truncated?: boolean } = {},
 ): FileEditInfo {
-  const { added, removed } = stats ?? countDiffLines(diff);
+  const { added, removed } = stats ?? countDiffStats(parseUnifiedDiff(diff));
   const target = extra.movePath ?? path;
   return {
     change,
@@ -921,6 +919,8 @@ export function formatFileEditAction(edit: Pick<FileEditInfo, 'change' | 'change
 }
 
 const COMMAND_SUMMARY_ARG_KEYS = ['summary', 'description', 'title'] as const;
+/** Git global options that take a separate value (`-C <dir>`, `-c key=val`, `--git-dir <dir>`). */
+const GIT_GLOBAL_VALUE_FLAGS = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--super-prefix', '--config-env']);
 
 function capitalize(text: string): string {
   return text ? text[0]!.toUpperCase() + text.slice(1) : text;
@@ -947,9 +947,8 @@ export function summarizeCommandTitle(command: string, args?: string): { title: 
     const exe = (tokens[0] ?? '').split(/[\\/]/).pop()!.toLowerCase().replace(/\.(?:exe|cmd)$/, '');
     let rest = tokens.slice(1);
     if (exe === 'git') {
-      while (rest[0] === '-C' || rest[0] === '-c') rest = rest.slice(2);
-      const sub = rest.find((token) => !token.startsWith('-'));
-      if (sub) return { title: `Git ${sub}`, derived: true };
+      while (rest[0]?.startsWith('-')) rest = rest.slice(GIT_GLOBAL_VALUE_FLAGS.has(rest[0]) ? 2 : 1);
+      if (rest[0]) return { title: `Git ${rest[0]}`, derived: true };
     }
     if (exe === 'npm' || exe === 'pnpm' || exe === 'yarn' || exe === 'bun') {
       rest = rest.filter((token) => !token.startsWith('-'));
@@ -1027,7 +1026,7 @@ function convertApplyPatchToUnifiedDiff(patch: string): string | null {
       }
     }
     if (oldCount > 0 || newCount > 0) {
-      out.push(`@@ -1,${oldCount} +1,${newCount} @@${hunkHeaderTail}`);
+      out.push(`@@ -${oldCount > 0 ? 1 : 0},${oldCount} +${newCount > 0 ? 1 : 0},${newCount} @@${hunkHeaderTail}`);
       out.push(...hunkLines);
       sawChange = true;
     }
