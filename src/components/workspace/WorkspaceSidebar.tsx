@@ -1,4 +1,4 @@
-import { useState, type CSSProperties, type DragEvent, type ReactNode } from 'react';
+import { useMemo, useState, useSyncExternalStore, type CSSProperties, type DragEvent, type ReactNode } from 'react';
 import { ChevronRight, FolderOpen, FolderPlus, MoreHorizontal, Plus, Search } from 'lucide-react';
 import { agentStatusLabel, isAgentStatusVisible } from '../../lib/agent-status-view';
 import { isSamePath } from '../../lib/git-panel-model';
@@ -7,6 +7,8 @@ import type { StageWindow } from '../../lib/stage-window-store';
 import { filterLineageForFolder, type SidebarWindowLineageItem } from '../../lib/terminal-lineage';
 import { terminalSessionStore } from '../../lib/terminal-session-store';
 import { toast } from '../../lib/toast';
+import { workstreamClient } from '../../lib/workstream-client';
+import { filterNonOrchestratorLineage, orchestratorSessionIds } from '../../lib/workstream-ui-model';
 import type { AgentPaneStatus, AgentSessionInfo } from '../../types';
 import { AgentStatusBadge } from '../AgentStatusBadge';
 import { SidebarResizeHandle } from '../sidebar/SidebarResizeHandle';
@@ -82,7 +84,7 @@ export interface WorkspaceSidebarProps {
   footer?: ReactNode;
 }
 
-/** Left column: Workstream switcher, project folders and the tabs opened under each. */
+/** Left column: search, the flat Workstreams list, then project folders and the tabs opened under each. */
 export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
   const {
     windowLineage, visibleFolders, selectedCwd, activeWindowId, collapsedProjects, agentSessions,
@@ -92,6 +94,13 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
   } = props;
   const [query, setQuery] = useState('');
   const [dropActive, setDropActive] = useState(false);
+  const workstreams = useSyncExternalStore(workstreamClient.subscribe, workstreamClient.getSnapshot);
+  const workstreamsShown = workstreams.available && Boolean(workstreams.snapshot);
+  // Orchestrator conversations are the rows of the Workstreams list; never list them again under a project.
+  const projectLineage = useMemo(
+    () => (workstreamsShown ? filterNonOrchestratorLineage(windowLineage, orchestratorSessionIds(agentSessions)) : windowLineage),
+    [workstreamsShown, windowLineage, agentSessions],
+  );
 
   // OS folder drag-and-drop onto the sidebar. Only directories count; main re-validates the path.
   const onDragOver = (event: DragEvent<HTMLElement>) => {
@@ -151,11 +160,21 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
       onDragLeave={onDragLeave}
       onDrop={onDrop}
     >
+      <label className="terminal-directory-search">
+        <Search size={14} />
+        <input
+          aria-label="搜索 Workstream、目录和终端"
+          placeholder="搜索 Workstream、目录和终端"
+          value={query}
+          onChange={(event) => setQuery(event.target.value)}
+        />
+      </label>
       <WorkstreamSidebarSwitcher
         onOpenOrchestrator={switcher.onOpenOrchestrator}
         onCreateWorkstream={switcher.onCreateWorkstream}
         onNotify={switcher.onNotify}
         activeSessionId={switcher.activeSessionId}
+        query={query}
       />
       {legacyImport.visible && legacyImport.error && (
         <div className="ws-ui ws-legacy-retry" role="status">
@@ -168,15 +187,6 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
           </div>
         </div>
       )}
-      <label className="terminal-directory-search">
-        <Search size={14} />
-        <input
-          aria-label="搜索目录和终端"
-          placeholder="搜索目录和终端"
-          value={query}
-          onChange={(event) => setQuery(event.target.value)}
-        />
-      </label>
       <div className="terminal-directory-heading">
         <span>项目</span>
         <TipButton label="添加项目目录" onClick={onAddFolder}>
@@ -185,7 +195,7 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
       </div>
       <div className="terminal-directory-list scrollbar-sidebar">
         {visibleFolders.map((path) => {
-          const lineageItems = filterLineageForFolder(windowLineage, path);
+          const lineageItems = filterLineageForFolder(projectLineage, path);
           const tabs = lineageItems.map((item) => item.win);
           const matchingLineage = lineageItems.filter((item) =>
             item.win.title.toLowerCase().includes(query.toLowerCase()),

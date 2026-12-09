@@ -47,6 +47,7 @@ import { OPEN_SWARM_EVENT } from '../lib/swarm-client';
 import {
   OPEN_WORKSTREAM_AGENT_EVENT,
   OPEN_WORKSTREAM_DOC_EVENT,
+  OPEN_WORKSTREAM_ORCHESTRATOR_EVENT,
   OPEN_WORKSTREAM_TASK_EVENT,
   workstreamClient,
 } from '../lib/workstream-client';
@@ -807,6 +808,20 @@ export function LocalTerminalWorkspace({
       setLandingBusy(false);
     }
   };
+
+  // Orchestrator pills on message cards open that Workstream's Orchestrator conversation.
+  const openOrchestratorOf = useStableCallback((workstreamId: string) => {
+    const workstream = workstreamClient.getSnapshot().snapshot?.workstreams.find((item) => item.id === workstreamId);
+    if (workstream) void enterOrchestrator(workstream);
+  });
+  useEffect(() => {
+    const onOpen = (event: Event) => {
+      const workstreamId = (event as CustomEvent<{ workstreamId?: string }>).detail?.workstreamId;
+      if (workstreamId) openOrchestratorOf(workstreamId);
+    };
+    window.addEventListener(OPEN_WORKSTREAM_ORCHESTRATOR_EVENT, onOpen);
+    return () => window.removeEventListener(OPEN_WORKSTREAM_ORCHESTRATOR_EVENT, onOpen);
+  }, [openOrchestratorOf]);
 
   const selectTab = (id: string) => {
     onCloseOverlay?.();

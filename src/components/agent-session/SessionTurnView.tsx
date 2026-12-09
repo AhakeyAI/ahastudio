@@ -39,7 +39,16 @@ import { SessionPacedMarkdown } from './SessionPacedMarkdown';
 import { SessionTurnActivityLine, SessionTurnStatusBar } from './SessionTurnChrome';
 import { FileChangeRows, SessionNoticeRow, WorkGroup, WorkItemRow } from './SessionWorkLog';
 import { TurnChangesCard } from './TurnChangesCard';
-import { isWorkstreamTaskToolItem } from '../../lib/workstream-ui-model';
+import {
+  isWorkstreamCardToolItem,
+  isWorkstreamMessageToolItem,
+  isWorkstreamTaskToolItem,
+  parseAgentMessageEvent,
+  parseIncomingAgentMessages,
+  parseWorkstreamWake,
+  type IncomingAgentMessage,
+} from '../../lib/workstream-ui-model';
+import { WorkstreamIncomingMessageCard, WorkstreamMessageToolCard } from '../workstream/WorkstreamMessageToolCard';
 import { WorkstreamTaskToolCard } from '../workstream/WorkstreamTaskToolCard';
 import { useAgentSession } from './session-context';
 import { useSessionDisclosure } from './session-disclosure-store';
@@ -294,6 +303,7 @@ const TimelineItem = memo(function TimelineItem({
 }) {
   if (item.kind === 'settlement') return <SettlementBlock item={item} />;
   if (isWorkstreamTaskToolItem(item)) return <WorkstreamTaskToolCard item={item} />;
+  if (isWorkstreamMessageToolItem(item)) return <WorkstreamMessageToolCard item={item} />;
   if (item.kind !== 'message') {
     return <WorkItemRow item={item} inlineDiff={inlineDiff} turnKey={turnKey} turnRunning={turnRunning} />;
   }
@@ -310,18 +320,50 @@ const TimelineItem = memo(function TimelineItem({
   );
 });
 
-/** A turn AhaStation started (Worker news, stall reminder): shown apart from what the person typed. */
+/**
+ * A turn AhaStation started (Worker news, stall reminder): shown apart from what the person typed.
+ * Agent messages inside a Workstream wake get the same card as the message the sender wrote.
+ */
 function SystemWakeRow({ text, generation }: { text: string; generation: number }) {
-  const body = useMemo(() => splitSystemWake(text).body, [text]);
+  const view = useMemo(() => {
+    const body = splitSystemWake(text).body;
+    const wake = parseWorkstreamWake(body);
+    if (!wake) return { body, messages: [] as IncomingAgentMessage[] };
+    const messages: IncomingAgentMessage[] = [];
+    const rest: string[] = [];
+    for (const event of wake.events) {
+      const message = event.kind === 'agent-message' ? parseAgentMessageEvent(event.text) : null;
+      if (message) messages.push(message);
+      else rest.push(`- **${event.kind}** ${event.text}`);
+    }
+    if (!messages.length) return { body, messages };
+    return { body: [...rest, ...wake.notes.map((note) => `- ${note}`)].join('\n'), messages };
+  }, [text]);
   return (
-    <div className="asv-wake" data-asv-row>
-      <div className="asv-wake-head">
-        <BellRing size={12} aria-hidden="true" />
-        <span className="asv-wake-label">系统唤醒</span>
-        <span>第 {generation} 轮 · AhaStudio 自动发送，不算你的回复</span>
+    <>
+      <div className="asv-wake" data-asv-row>
+        <div className="asv-wake-head">
+          <BellRing size={12} aria-hidden="true" />
+          <span className="asv-wake-label">系统唤醒</span>
+          <span>第 {generation} 轮 · AhaStudio 自动发送，不算你的回复</span>
+        </div>
+        {view.body && <SessionMarkdown text={view.body} variant="bubble" />}
       </div>
-      <SessionMarkdown text={body} variant="bubble" />
-    </div>
+      {view.messages.map((message, index) => (
+        <WorkstreamIncomingMessageCard key={index} message={message} />
+      ))}
+    </>
+  );
+}
+
+/** A Workstream sub-agent turn started by `SendMessage`: the message cards replace the user bubble. */
+function IncomingMessagesRow({ messages }: { messages: IncomingAgentMessage[] }) {
+  return (
+    <>
+      {messages.map((message, index) => (
+        <WorkstreamIncomingMessageCard key={index} message={message} />
+      ))}
+    </>
   );
 }
 
@@ -369,7 +411,11 @@ export const TurnView = memo(function TurnView({
       }),
     [turn.items, liveReasoningId, expanded, fold.foldedItemIds],
   );
-  const blocks = useMemo(() => groupTimelineItems(visibleItems, isWorkstreamTaskToolItem), [visibleItems]);
+  const blocks = useMemo(() => groupTimelineItems(visibleItems, isWorkstreamCardToolItem), [visibleItems]);
+  const incoming = useMemo(
+    () => (turn.origin === 'system' || turn.commandKind === 'compact' ? null : parseIncomingAgentMessages(turn.prompt)),
+    [turn.origin, turn.commandKind, turn.prompt],
+  );
   const isCompactTurn = turn.commandKind === 'compact';
   const renderBlock = (block: (typeof blocks)[number]) =>
     block.type === 'group' ? (
@@ -398,6 +444,8 @@ export const TurnView = memo(function TurnView({
           <span>压缩上下文</span>
           <span className="asv-turn-cmd-meta">第 {turn.generation} 轮 · /compact</span>
         </div>
+      ) : incoming && !turn.attachments?.length ? (
+        <IncomingMessagesRow messages={incoming} />
       ) : (
         <UserBubble text={turn.prompt} attachments={turn.attachments} editable={turn.commandKind !== 'goal'} />
       )}
