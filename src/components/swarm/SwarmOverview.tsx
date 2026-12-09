@@ -442,11 +442,8 @@ function WorkstreamTasksOverview({
                   return (
                     <div
                       key={task.id}
-                      role="button"
-                      tabIndex={0}
                       className={`ws-board-card${selectedTaskId === task.id ? ' is-selected' : ''}${waiting ? ' is-waiting' : ''}`}
                       onClick={() => openTask(task.id)}
-                      onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openTask(task.id); } }}
                     >
                       <div className="ws-board-card-top">
                         <TaskRowGlyph task={task} agents={agents} />
@@ -455,7 +452,9 @@ function WorkstreamTasksOverview({
                         <span className="swarm-spacer" />
                         <span className="ws-task-date">{formatShortMonthDay(task.updatedAt, now)}</span>
                       </div>
-                      <p className="ws-board-card-title">{task.title}</p>
+                      <button type="button" className="ws-board-card-title" title={`${task.id} · ${task.title}`} onClick={(e) => { e.stopPropagation(); openTask(task.id); }}>
+                        {task.title}
+                      </button>
                       <TaskLinkChips task={task} {...chipProps} />
                     </div>
                   );
@@ -546,12 +545,12 @@ function WorkstreamTasksOverview({
                 {open && group.rows.length > 0 && (
                   <ul className="ws-task-list">
                     {group.rows.map((row) => (
-                      <li key={row.member.id} className="ws-task-row" onClick={() => onOpenMember?.(row.member.id)}>
-                        <span className="ws-task-main">
+                      <li key={row.member.id} className="ws-task-row">
+                        <button type="button" className="ws-task-main" title={`@${row.member.name} · ${row.title}`} onClick={() => onOpenMember?.(row.member.id)}>
                           <TaskStatusGlyph kind={row.done ? 'done' : 'in_progress'} live={!row.done && row.member.state === 'working'} />
                           <span className="ws-task-id">@{row.member.name}</span>
                           <span className="ws-task-title">{row.title}</span>
-                        </span>
+                        </button>
                       </li>
                     ))}
                   </ul>

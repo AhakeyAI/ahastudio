@@ -109,6 +109,8 @@
   background: transparent; color: inherit; cursor: pointer; opacity: 0; flex-shrink: 0;
 }
 .wrp-tab:hover .wrp-tab-close, .wrp-tab.is-active .wrp-tab-close, .wrp-tab-close:focus-visible { opacity: 0.65; }
+@media (hover: none) { .wrp-tabs .wrp-tab-close { opacity: 1; } }
+.handheld .wrp-tabs .wrp-tab-close { opacity: 1; }
 .wrp-tabs .wrp-tab-close:hover { opacity: 1; background: var(--wrp-hover); }
 .wrp-tab.is-detail > button:first-child { max-width: 150px; }
 .wrp-add-tab {

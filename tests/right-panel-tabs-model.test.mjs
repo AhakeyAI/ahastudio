@@ -67,6 +67,8 @@ test('open / close: opening is idempotent, pinned tabs never close, closing the 
   assert.deepEqual(m.closeTool(open, 'docs', 'docs'), { open: ['agents', 'tasks', 'graph', 'changes'], active: 'graph' });
   assert.deepEqual(m.closeTool(open, 'docs', 'agents'), { open: ['agents', 'tasks', 'graph', 'changes'], active: null });
   assert.deepEqual(m.closeTool(open, 'board', 'docs'), { open, active: null });
+  // With a detail tab in front, the caller passes the underlying tool so the fallback still moves.
+  assert.deepEqual(m.closeTool(['agents', 'tasks', 'graph', 'board'], 'board', m.toolForView('swarm', 'board')), { open: ['agents', 'tasks', 'graph'], active: 'graph' });
 });
 
 test('[+] launcher lists every tool with OPEN state and disables Git tools outside a repo', () => {
@@ -99,6 +101,7 @@ test('WorkspaceRightPanel renders one tab row with the [+] launcher and keeps th
   assert.match(src, /PanelRightClose/);
   assert.match(src, /Maximize2/);
   for (const contract of ['openGitTarget', 'openDocInPanel', 'onTabChange(view)']) assert.ok(src.includes(contract), contract);
+  assert.match(src, /closeTool\(openTools, id, toolForView\(tab, swarmSubTab\)\)/);
   const panel = readFileSync(new URL('../src/components/swarm/SwarmPanel.tsx', import.meta.url), 'utf8');
   const fused = panel.slice(panel.indexOf('ws-fused-panel'), panel.indexOf('function S2SwarmPanel'));
   assert.ok(fused.length > 0);

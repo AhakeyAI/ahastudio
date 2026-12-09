@@ -671,6 +671,8 @@ test('Factory list atoms: English group labels, Done 5-cap, short dates, compact
   assert.equal(m.formatCompactRelativeTime(ago(3 * 24 * 60 * MIN), now), '3d');
   assert.equal(m.formatCompactRelativeTime(ago(65 * 24 * 60 * MIN), now), '2mo');
   assert.equal(m.formatCompactRelativeTime(ago(800 * 24 * 60 * MIN), now), '2y');
+  for (const d of [330, 360, 362, 364]) assert.equal(m.formatCompactRelativeTime(ago(d * 24 * 60 * MIN), now), '11mo', `${d}d`);
+  assert.equal(m.formatCompactRelativeTime(ago(365 * 24 * 60 * MIN), now), '1y');
   assert.equal(m.formatCompactRelativeTime('', now), '');
 
   assert.deepEqual(m.AGENT_TIME_RANGES, ['all', '24h', '7d', '30d']);

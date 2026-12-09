@@ -606,9 +606,17 @@ export function WorkspaceRightPanel({
     onTabChange(view);
   };
   const closeToolTab = (id: RightPanelToolId) => {
-    const next = closeTool(openTools, id, activeTool);
+    // While a detail tab is shown, the tool underneath it still decides where closing falls back to.
+    const next = closeTool(openTools, id, toolForView(tab, swarmSubTab));
     setOpenTools(next.open);
-    if (next.active) selectTool(next.active);
+    if (!next.active) return;
+    if (!shownDetail) {
+      selectTool(next.active);
+      return;
+    }
+    const { view, sub } = viewForTool(next.active);
+    if (sub) setSwarmSubTab(sub);
+    if (view !== tab) onTabChange(view);
   };
 
   const wsAgentCounts = useMemo(() => {
@@ -1096,7 +1104,8 @@ export function WorkspaceRightPanel({
         <button type="button" className="wrp-header-btn" title="Close panel (Ctrl+Shift+G)" aria-label="Close panel" onClick={onClose}>
           <PanelRightClose size={15} />
         </button>
-      </header>      <div
+      </header>
+      <div
         ref={bodyRef}
         className={`wrp-body ${showPreview ? 'has-preview' : ''} ${showPreview && previewMax ? 'is-preview-max' : ''}`}
         style={{ '--wrp-split': String(splitRef.current) } as CSSProperties}
