@@ -326,9 +326,20 @@ export function codexMcpConfigArgs(
     '-c', `mcp_servers.aha.env={ ${mcpEnv} }`,
     '-c', 'mcp_servers.aha.enabled=true',
     '-c', 'mcp_servers.aha.required=true',
+    // Disable Codex's built-in multi-agent mode whenever Aha MCP is attached: Codex 0.172+
+    // appends a <multi_agent_mode> developer message after developerInstructions that cancels
+    // proactive delegation and competes with AhaStudio's Workstream/Swarm MCP orchestration.
+    '-c', 'features.multi_agent=false',
+    '-c', 'features.multi_agent_v2=false',
     ...(mcp.approvedTools ?? WORKER_APPROVED_MCP_TOOLS)
       .flatMap((tool) => ['-c', `mcp_servers.aha.tools.${tool}.approval_mode="approve"`]),
   ];
+}
+
+export function codexAppServerArgs(
+  node: string | null, mcp?: { serverPath: string; env: Record<string, string>; approvedTools?: readonly string[] },
+): string[] {
+  return ['app-server', '--stdio', ...(mcp ? codexMcpConfigArgs(node!, mcp) : [])];
 }
 
 export function launchCodexPilot(options: {
@@ -357,7 +368,7 @@ export function launchCodexPilot(options: {
   const entry = join(dirname(codex), 'node_modules', '@openai', 'codex', 'bin', 'codex.js');
   if (wrapper && !existsSync(entry)) throw new Error('Codex npm entry point was not found');
 
-  const args = ['app-server', '--stdio', ...(options.mcp ? codexMcpConfigArgs(node!, options.mcp) : [])];
+  const args = codexAppServerArgs(node, options.mcp);
   const env: NodeJS.ProcessEnv = { ...process.env, PATH: augmentedPath() };
   for (const key of Object.keys(env)) {
     if (key.toUpperCase().startsWith('AHA_')) delete env[key];

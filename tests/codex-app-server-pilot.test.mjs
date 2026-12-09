@@ -10,7 +10,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 import { AgentSessionManager } from '../dist-electron/orchestration/agent-session-manager.js';
 import { snapshotRunningPermission } from '../dist-electron/orchestration/agent-permissions.js';
-import { CodexAppServerPilot } from '../dist-electron/orchestration/codex-app-server-pilot.js';
+import { CodexAppServerPilot, codexAppServerArgs, codexMcpConfigArgs } from '../dist-electron/orchestration/codex-app-server-pilot.js';
 
 const cwd = process.cwd();
 const S = (permissionMode, readOnly = false) => ({ permissionMode, readOnly });
@@ -344,4 +344,28 @@ test('Windows auto + read-only sends an explicit read-only sandbox without relau
   } finally {
     Object.defineProperty(process, 'platform', platform);
   }
+});
+
+test('codexAppServerArgs disables built-in multi-agent mode only when Aha MCP is attached', () => {
+  const plain = codexAppServerArgs(null);
+  assert.deepEqual(plain, ['app-server', '--stdio']);
+  assert.equal(plain.some((arg) => arg.includes('features.multi_agent')), false);
+
+  const mcp = {
+    serverPath: '/abs/workstream-mcp-server.cjs',
+    env: { AHA_WS_URL: 'http://127.0.0.1:4321/workstream', AHA_WS_TOKEN: 'secret-token' },
+    approvedTools: ['CreateTask', 'SpawnAgent'],
+  };
+  const mcpArgs = codexMcpConfigArgs('/usr/bin/node', mcp);
+  const full = codexAppServerArgs('/usr/bin/node', mcp);
+  assert.deepEqual(full.slice(0, 2), ['app-server', '--stdio']);
+  assert.deepEqual(full.slice(2), mcpArgs);
+
+  const hasConfigFlag = (args, flag) => args.some((arg, i) => arg === '-c' && args[i + 1] === flag);
+  assert.equal(hasConfigFlag(full, 'features.multi_agent=false'), true);
+  assert.equal(hasConfigFlag(full, 'features.multi_agent_v2=false'), true);
+  assert.equal(hasConfigFlag(full, 'mcp_servers.aha.enabled=true'), true);
+  assert.equal(hasConfigFlag(full, 'mcp_servers.aha.required=true'), true);
+  assert.equal(hasConfigFlag(full, 'mcp_servers.aha.tools.CreateTask.approval_mode="approve"'), true);
+  assert.equal(hasConfigFlag(full, 'mcp_servers.aha.tools.SpawnAgent.approval_mode="approve"'), true);
 });

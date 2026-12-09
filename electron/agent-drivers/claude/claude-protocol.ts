@@ -88,6 +88,14 @@ export const CLAUDE_READ_ONLY_HOOK_MATCHER = 'Edit|MultiEdit|Write|NotebookEdit|
 export const CLAUDE_AHA_MCP_HOOK_ID = 'aha_mcp_gate';
 export const CLAUDE_AHA_MCP_HOOK_MATCHER = '^mcp__aha__';
 
+/**
+ * Claude Code's built-in sub-agent and team tools that compete with AhaStudio's Workstream/Swarm
+ * MCP orchestration (and bypass worktree isolation / permission ceilings). Disabled via
+ * `--disallowedTools` on active Workstream/Swarm sessions and headless workers, while kept intact
+ * on plain standalone and Swarm lobby conversations.
+ */
+export const CLAUDE_BUILTIN_MULTI_AGENT_TOOLS = ['Agent', 'Task', 'TeamCreate', 'TeamDelete'] as const;
+
 /** A per-process `--mcp-config` with only the Aha server; the person's own config files are never touched. */
 export function claudeAhaMcpConfig(server: { command: string; args: readonly string[]; env: Readonly<Record<string, string>> }): string {
   return JSON.stringify({ mcpServers: { aha: { type: 'stdio', command: server.command, args: [...server.args], env: { ...server.env } } } });
@@ -126,6 +134,8 @@ export function claudeLaunchArgs(options: {
   effort?: string | null;
   /** Inline `--mcp-config` JSON (see `claudeAhaMcpConfig`). */
   mcpConfig?: string;
+  /** Built-in tools denied for this process via `--disallowedTools`. */
+  disallowedTools?: readonly string[];
   /** Appended to Claude's system prompt for this process, e.g. the Coordinator rules. */
   appendSystemPrompt?: string;
 }): string[] {
@@ -146,6 +156,7 @@ export function claudeLaunchArgs(options: {
     ...(options.model ? ['--model', options.model] : []),
     ...(options.effort ? ['--effort', options.effort] : []),
     ...(options.mcpConfig ? ['--mcp-config', options.mcpConfig] : []),
+    ...(options.disallowedTools?.length ? ['--disallowedTools', options.disallowedTools.join(',')] : []),
     ...(options.appendSystemPrompt ? ['--append-system-prompt', options.appendSystemPrompt] : []),
   ];
 }
