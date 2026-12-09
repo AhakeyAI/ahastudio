@@ -344,3 +344,138 @@ test('W2b N-4 & N-6: legacy import auto-attempt guard and WorkstreamClient refre
   assert.equal(disabledCalls, 1, 'P2-07: no extra snapshot IPC calls after host reports disabled');
   unwatchDisabled();
 });
+
+const agents = [
+  { id: 'wsa_orc', handle: 'orchestrator', title: 'Orchestrator', role: 'orchestrator', cliId: 'codex' },
+  { id: 'wsa_ui', handle: 'ui-dev', title: 'Sidebar redesign', role: 'task-agent', cliId: 'claude' },
+  { id: 'wsa_same', handle: 'reviewer', title: 'reviewer', role: 'task-agent', cliId: 'codex' },
+];
+const msgCtx = { workstreamTitle: 'Core Development Partner', agents };
+const toolItem = (tool, args, extra = {}) => ({ kind: 'tool_call', tool, args: JSON.stringify(args), output: '', error: null, status: 'completed', ...extra });
+
+test('message cards: recognizes SendMessage / SpawnAgent under every MCP name and nothing else', () => {
+  for (const name of ['SendMessage', 'mcp__aha__SendMessage', 'aha-workstream.SendMessage']) assert.equal(m.workstreamMessageToolName(name), 'SendMessage');
+  for (const name of ['SpawnAgent', 'mcp__aha__SpawnAgent']) assert.equal(m.workstreamMessageToolName(name), 'SpawnAgent');
+  assert.equal(m.isWorkstreamMessageToolItem({ kind: 'tool_call', tool: 'mcp__aha__SendMessage' }), true);
+  assert.equal(m.isWorkstreamMessageToolItem({ kind: 'command', tool: 'SendMessage' }), false);
+  assert.equal(m.isWorkstreamMessageToolItem({ kind: 'tool_call', tool: 'mcp__aha__CreateTask' }), false);
+  assert.equal(m.isWorkstreamCardToolItem({ kind: 'tool_call', tool: 'CreateTask' }), true);
+  assert.equal(m.isWorkstreamCardToolItem({ kind: 'tool_call', tool: 'read_board' }), false);
+  assert.equal(m.parseMessageToolCard({ kind: 'tool_call', tool: 'UpdateTask', args: '{}' }), null);
+});
+
+test('message cards: SendMessage back to the orchestrator uses the Workstream title and keeps Markdown', () => {
+  const message = '**Done** — see [notes](document://reviews/a.md)\n\n- item 1\n- item 2';
+  const card = m.parseMessageToolCard(toolItem('mcp__aha__SendMessage', { sessionId: 'orchestrator', message }), msgCtx);
+  assert.equal(card.verb, '回传消息给');
+  assert.deepEqual([card.target.kind, card.target.label, card.target.agentId], ['orchestrator', 'Core Development Partner', null]);
+  assert.equal(card.body, message);
+  assert.equal(card.running, false);
+  assert.equal(card.error, null);
+  const bare = m.parseMessageToolCard(toolItem('SendMessage', { sessionId: '@orchestrator', message: 'hi' }), {});
+  assert.equal(bare.target.label, 'Orchestrator');
+});
+
+test('message cards: SendMessage to a sub-agent resolves title, id and the task hand-over', () => {
+  const byHandle = m.parseMessageToolCard(toolItem('SendMessage', { sessionId: '@UI-Dev', message: 'Fix the pill', taskId: 'TASK-13' }), msgCtx);
+  assert.equal(byHandle.verb, '发送消息给');
+  assert.deepEqual([byHandle.target.kind, byHandle.target.label, byHandle.target.agentId, byHandle.taskId], ['agent', 'Sidebar redesign', 'wsa_ui', 'TASK-13']);
+  const byId = m.parseMessageToolCard(toolItem('SendMessage', { sessionId: 'wsa_same', message: 'x' }), msgCtx);
+  assert.equal(byId.target.label, '@reviewer');
+  const unknown = m.parseMessageToolCard(toolItem('SendMessage', { sessionId: 'ghost', message: 'x' }), msgCtx);
+  assert.deepEqual([unknown.target.label, unknown.target.agentId], ['@ghost', null]);
+});
+
+test('message cards: SpawnAgent shows the brief, CLI / read-only meta, task and running / error states', () => {
+  const output = JSON.stringify({ content: [{ type: 'text', text: JSON.stringify({ agentId: 'wsa_new', handle: 'auditor', cliId: 'claude', readOnly: true, taskId: 'TASK-4' }) }] });
+  const card = m.parseMessageToolCard(toolItem('mcp__aha__SpawnAgent', { handle: 'auditor', title: 'Security audit', brief: '## Goal\nAudit it', readOnly: true }, { output }), msgCtx);
+  assert.equal(card.verb, '启动并派发给');
+  assert.deepEqual([card.target.label, card.target.agentId, card.taskId], ['Security audit', 'wsa_new', 'TASK-4']);
+  assert.deepEqual(card.meta, ['claude', '只读']);
+  assert.equal(card.body, '## Goal\nAudit it');
+  const running = m.parseMessageToolCard(toolItem('SpawnAgent', { handle: 'x', brief: 'b' }, { status: 'running' }), msgCtx);
+  assert.equal(running.running, true);
+  assert.equal(running.target.label, '@x');
+  const failed = m.parseMessageToolCard(toolItem('SendMessage', { sessionId: 'ui-dev', message: 'm' }, { output: JSON.stringify({ ok: false, error: '@ui-dev 正在归档' }) }), msgCtx);
+  assert.equal(failed.error, '@ui-dev 正在归档');
+  const thrown = m.parseMessageToolCard(toolItem('SendMessage', { sessionId: 'ui-dev', message: 'm' }, { status: 'failed', error: 'permission_denied' }), msgCtx);
+  assert.equal(thrown.error, 'permission_denied');
+});
+
+test('received messages: sub-agent turn prompts and Orchestrator wakes become message cards', () => {
+  assert.deepEqual(m.parseIncomingAgentMessages('[from @orchestrator] [task TASK-3: Write docs] Please **start**'), [
+    { from: 'orchestrator', taskId: 'TASK-3', taskTitle: 'Write docs', body: 'Please **start**' },
+  ]);
+  const batch = m.parseIncomingAgentMessages('(1) [from @orchestrator] first\nline\n\n(2) [from @user] second');
+  assert.deepEqual(batch.map((x) => [x.from, x.body]), [['orchestrator', 'first\nline'], ['user', 'second']]);
+  assert.equal(m.parseIncomingAgentMessages('请修一下这个 bug'), null);
+  assert.equal(m.parseIncomingAgentMessages('[permission granted] 人已放行一次'), null);
+  assert.equal(m.resolveMessageParty('user', msgCtx).kind, 'person');
+
+  const wake = [
+    '[AhaStation system wake-up — not a message from the user.]',
+    '[Workstream Core Development Partner · system wake]',
+    '- [P1][agent-message] @ui-dev（TASK-13）：Done.',
+    '- bullet in body',
+    '- [P2][task-in-review] TASK-9 待审阅',
+    '- …另有 2 条更新在排队，会在下一次唤醒送达。',
+    '',
+    'Act on what concerns you with the Workstream tools, then give the person a one-line status here.',
+  ].join('\n');
+  const parsed = m.parseWorkstreamWake(wake);
+  assert.equal(parsed.title, 'Core Development Partner');
+  assert.deepEqual(parsed.events.map((e) => [e.priority, e.kind]), [['P1', 'agent-message'], ['P2', 'task-in-review']]);
+  assert.equal(parsed.events[0].text, '@ui-dev（TASK-13）：Done.\n- bullet in body');
+  assert.deepEqual(parsed.notes, ['…另有 2 条更新在排队，会在下一次唤醒送达。']);
+  assert.deepEqual(m.parseAgentMessageEvent(parsed.events[0].text), { from: 'ui-dev', taskId: 'TASK-13', taskTitle: null, body: 'Done.\n- bullet in body' });
+  assert.equal(m.parseAgentMessageEvent('TASK-9 待审阅'), null);
+  assert.equal(m.parseWorkstreamWake('Worker news: done'), null);
+});
+
+test('sidebar: relative age, Orchestrator de-duplication and flat Workstream rows', () => {
+  const now = Date.parse('2026-12-09T12:00:00.000Z');
+  const ago = (ms) => new Date(now - ms).toISOString();
+  assert.equal(m.formatRelativeTime(ago(20_000), now), '刚刚');
+  assert.equal(m.formatRelativeTime(ago(35 * 60_000), now), '35m');
+  assert.equal(m.formatRelativeTime(ago(2 * 3_600_000), now), '2h');
+  assert.equal(m.formatRelativeTime(ago(3 * 86_400_000), now), '3d');
+  assert.equal(m.formatRelativeTime(ago(15 * 86_400_000), now), '2w');
+  assert.equal(m.formatRelativeTime(ago(800 * 86_400_000), now), '2y');
+  assert.equal(m.formatRelativeTime(new Date(now + 60_000).toISOString(), now), '刚刚');
+  assert.equal(m.formatRelativeTime('nope', now), '');
+  assert.equal(m.formatRelativeTime(null, now), '');
+
+  const sessions = [
+    { id: 's-orc-1', sessionRole: 'orchestrator', workstreamId: 'ws_1', status: 'running', provider: 'codex' },
+    { id: 's-orc-2', sessionRole: 'orchestrator', workstreamId: 'ws_2', status: 'idle', provider: 'claude' },
+    { id: 's-plain', sessionRole: null, status: 'idle' },
+  ];
+  const ids = m.orchestratorSessionIds(sessions);
+  assert.deepEqual([...ids], ['s-orc-1', 's-orc-2']);
+  const lineage = [
+    { win: { id: 'w1', type: 'agent-session', workerId: 's-orc-1' }, depth: 0 },
+    { win: { id: 'w2', type: 'agent-session', workerId: 's-plain' }, depth: 0 },
+    { win: { id: 'w3', type: 'terminal' }, depth: 0 },
+    { win: { id: 'w4', type: 'file', workerId: 's-orc-2' }, depth: 0 },
+  ];
+  assert.deepEqual(m.filterNonOrchestratorLineage(lineage, ids).map((i) => i.win.id), ['w2', 'w3', 'w4']);
+  assert.equal(m.filterNonOrchestratorLineage(lineage, new Set()).length, 4);
+
+  const ws = (id, title, extra = {}) => ({ id, title, status: 'active', repos: [{}], orchestratorAgentId: `orc_${id}`, updatedAt: ago(35 * 60_000), ...extra });
+  const snapshot = {
+    workstreams: [ws('ws_1', 'Core Development Partner'), ws('ws_2', 'Docs', { repos: [] }), ws('ws_3', 'Old', { status: 'archived' })],
+    summaries: { ws_1: { pendingAsks: 1, waitingOnYou: 2 }, ws_2: { pendingAsks: 0, waitingOnYou: 0 } },
+    activeWorkstreamId: 'ws_1',
+    agents: [],
+    orchestratorSessionId: 's-orc-1',
+  };
+  const rows = m.sidebarWorkstreamRows(snapshot, sessions, { activeSessionId: 's-orc-2', now });
+  assert.deepEqual(rows.map((r) => [r.id, r.attention, r.live, r.current, r.active, r.sessionId, r.cliId, r.age]), [
+    ['ws_1', 3, true, false, true, 's-orc-1', 'codex', '35m'],
+    ['ws_2', 0, false, true, false, 's-orc-2', 'claude', '35m'],
+  ]);
+  assert.equal(rows[0].tooltip, 'Core Development Partner · 1 个仓库');
+  assert.equal(rows[1].tooltip, 'Docs · 未绑定仓库');
+  assert.deepEqual(m.sidebarWorkstreamRows(snapshot, sessions, { query: 'core', now }).map((r) => r.id), ['ws_1']);
+  assert.deepEqual(m.sidebarWorkstreamRows(snapshot, sessions, { query: 'zzz', now }), []);
+});

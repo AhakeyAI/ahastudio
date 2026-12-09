@@ -2,6 +2,8 @@ import type {
   AskUserAnswers,
   AskUserQueueItem,
   Workstream,
+  WorkstreamAgentView,
+  WorkstreamSnapshot,
   WorkstreamTask,
   WorkstreamTaskLink,
   WorkstreamTaskStatus,
@@ -413,4 +415,344 @@ export function shouldAutoAttemptLegacyImport(input: {
     !input.attemptedThisLaunch &&
     !input.markerPresent
   );
+}
+
+// SendMessage / SpawnAgent cards and received inter-agent messages ------------------------------
+
+export type WorkstreamMessageToolName = 'SendMessage' | 'SpawnAgent';
+
+/** Same name forms as the task tools: `SendMessage`, `aha.SendMessage`, `mcp__aha__SendMessage`. */
+export function workstreamMessageToolName(tool: unknown): WorkstreamMessageToolName | null {
+  if (typeof tool !== 'string') return null;
+  const last = tool.split(/__|[./:]/).filter(Boolean).pop() ?? '';
+  return last === 'SendMessage' || last === 'SpawnAgent' ? last : null;
+}
+
+export function isWorkstreamMessageToolItem(item: TaskToolItemLike): boolean {
+  return item.kind === 'tool_call' && workstreamMessageToolName(item.tool) !== null;
+}
+
+/** Tool calls the conversation shows as their own Workstream card instead of a work-log row. */
+export function isWorkstreamCardToolItem(item: TaskToolItemLike): boolean {
+  return isWorkstreamTaskToolItem(item) || isWorkstreamMessageToolItem(item);
+}
+
+export const ORCHESTRATOR_HANDLE = 'orchestrator';
+
+type AgentRef = Pick<WorkstreamAgentView, 'id' | 'handle' | 'title' | 'role'> & Partial<Pick<WorkstreamAgentView, 'cliId'>>;
+
+export interface MessageCardContext {
+  /** Title of the Workstream the conversation belongs to (label of the Orchestrator pill). */
+  workstreamTitle?: string | null;
+  agents?: readonly AgentRef[];
+}
+
+export type MessagePartyKind = 'orchestrator' | 'agent' | 'person';
+
+export interface MessageParty {
+  kind: MessagePartyKind;
+  /** Pill text: Workstream title, agent title or `@handle`. */
+  label: string;
+  /** Tooltip: `@handle` and what the pill opens. */
+  hint: string;
+  /** Agent id to open; null for the Orchestrator, the person, or an agent not in the snapshot. */
+  agentId: string | null;
+  handle: string | null;
+}
+
+function cleanHandle(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const handle = value.trim().replace(/^@/, '');
+  return handle ? handle : null;
+}
+
+/** Resolves `orchestrator`, an agent id or an `@handle` against the snapshot agents. */
+export function resolveMessageParty(ref: unknown, context: MessageCardContext = {}): MessageParty {
+  const raw = cleanHandle(ref);
+  const agents = context.agents ?? [];
+  const lower = raw?.toLowerCase() ?? null;
+  const agent = raw ? agents.find((a) => a.id === raw || a.handle.toLowerCase() === lower) : undefined;
+  const wsTitle = context.workstreamTitle?.trim() || 'Orchestrator';
+  if (lower === 'user') return { kind: 'person', label: '你', hint: '来自你', agentId: null, handle: 'user' };
+  if (lower === ORCHESTRATOR_HANDLE || agent?.role === 'orchestrator') {
+    return { kind: 'orchestrator', label: wsTitle, hint: '@orchestrator · 打开主控编排对话', agentId: null, handle: ORCHESTRATOR_HANDLE };
+  }
+  if (agent) {
+    const title = agent.title?.trim();
+    const label = title && title.toLowerCase() !== agent.handle.toLowerCase() ? title : `@${agent.handle}`;
+    return { kind: 'agent', label, hint: `@${agent.handle} · 打开这个 Agent`, agentId: agent.id, handle: agent.handle };
+  }
+  const handle = raw && !/^wsa_/.test(raw) ? raw : null;
+  return { kind: 'agent', label: handle ? `@${handle}` : raw ?? 'Agent', hint: handle ? `@${handle}` : raw ?? '', agentId: raw && /^wsa_/.test(raw) ? raw : null, handle };
+}
+
+export interface MessageToolCardModel {
+  action: WorkstreamMessageToolName;
+  /** `回传消息给` / `发送消息给` / `启动并派发给`. */
+  verb: string;
+  target: MessageParty;
+  taskId: string | null;
+  /** Markdown body: the message, or the brief of a spawned agent. */
+  body: string;
+  /** Subtle facts after the pill: CLI, read-only, listener. */
+  meta: string[];
+  running: boolean;
+  error: string | null;
+}
+
+function toolFailure(item: TaskToolItemLike, result: Record<string, unknown> | null): string | null {
+  if (item.error) return item.error;
+  if (!result) return null;
+  if (result.ok === false) return String(result.error ?? result.message ?? result.code ?? '调用失败');
+  if (result.isError === true) return String(result.message ?? result.error ?? '调用失败');
+  if (result.error && typeof result.error === 'object') {
+    const nested = result.error as Record<string, unknown>;
+    return String(nested.message ?? nested.code ?? '调用失败');
+  }
+  return null;
+}
+
+/** Builds the header + body of a `SendMessage` / `SpawnAgent` call from its arguments and result. */
+export function parseMessageToolCard(item: TaskToolItemLike, context: MessageCardContext = {}): MessageToolCardModel | null {
+  const action = item.kind === 'tool_call' ? workstreamMessageToolName(item.tool) : null;
+  if (!action) return null;
+  const args = (parseJson(item.args) ?? {}) as Record<string, unknown>;
+  const result = unwrapToolResult(item.output);
+  const error = toolFailure(item, result);
+  const str = (value: unknown) => (typeof value === 'string' && value.trim() ? value.trim() : null);
+  if (action === 'SendMessage') {
+    const ref = args.sessionId ?? args.to ?? args.recipient ?? result?.agentId ?? result?.to;
+    const target = resolveMessageParty(ref, context);
+    return {
+      action,
+      verb: target.kind === 'orchestrator' ? '回传消息给' : '发送消息给',
+      target,
+      taskId: str(args.taskId) ?? str(result?.taskId),
+      body: typeof args.message === 'string' ? args.message.trim() : '',
+      meta: [],
+      running: item.status === 'running',
+      error,
+    };
+  }
+  const handle = cleanHandle(args.handle) ?? cleanHandle(result?.handle);
+  const agentId = str(result?.agentId);
+  const inSnapshot = (context.agents ?? []).some((a) => a.id === agentId || (handle && a.handle.toLowerCase() === handle.toLowerCase()));
+  const known = resolveMessageParty(agentId ?? handle, context);
+  const title = str(args.title);
+  // Until the snapshot lists the new agent, label it from the call's own title / handle.
+  const target: MessageParty = inSnapshot
+    ? known
+    : {
+        kind: 'agent',
+        agentId: agentId ?? known.agentId,
+        handle: handle ?? known.handle,
+        label: title && title.toLowerCase() !== handle?.toLowerCase() ? title : handle ? `@${handle}` : known.label,
+        hint: handle ? `@${handle} · 打开这个 Agent` : known.hint,
+      };
+  const cli = str(result?.cliId) ?? str(args.cli);
+  const readOnly = result?.readOnly === true || args.readOnly === true;
+  const meta = [
+    ...(cli ? [cli] : []),
+    ...(args.role === 'listener' || result?.role === 'listener' ? ['监听'] : []),
+    ...(readOnly ? ['只读'] : []),
+  ];
+  return {
+    action,
+    verb: '启动并派发给',
+    target,
+    taskId: str(args.taskId) ?? str(result?.taskId),
+    body: typeof args.brief === 'string' ? args.brief.trim() : '',
+    meta,
+    running: item.status === 'running',
+    error,
+  };
+}
+
+export interface IncomingAgentMessage {
+  /** Sender handle without `@` (`orchestrator`, `user`, or an agent handle). */
+  from: string;
+  taskId: string | null;
+  taskTitle: string | null;
+  body: string;
+}
+
+// `[from @x] ` / `[from @x] [task TASK-3: Title] ` (workstream-service.ts sendMessage).
+const FROM_PREFIX_RE = /^\[from @([^\]\s]+)\]\s*(?:\[task (TASK-[1-9]\d{0,8}): ([^\]\n]*)\]\s*)?/;
+
+function parseFromPrefixed(text: string): IncomingAgentMessage | null {
+  const match = FROM_PREFIX_RE.exec(text);
+  if (!match) return null;
+  const body = text.slice(match[0].length).trim();
+  if (!body) return null;
+  return { from: match[1]!, taskId: match[2] ?? null, taskTitle: match[3]?.trim() || null, body };
+}
+
+/**
+ * Messages a Workstream sub-agent turn was started with: one `[from @x] …` prompt, or several queued
+ * ones joined as `(1) … \n\n(2) …` by the runner. Null when any part is not such a message.
+ */
+export function parseIncomingAgentMessages(prompt: string): IncomingAgentMessage[] | null {
+  const text = prompt.replace(/\r\n?/g, '\n').trim();
+  if (!text) return null;
+  const single = parseFromPrefixed(text);
+  if (single) return [single];
+  if (!/^\(1\) \[from @/.test(text)) return null;
+  const parts = text.split(/\n\n(?=\(\d+\) \[from @)/);
+  const messages: IncomingAgentMessage[] = [];
+  for (const [index, part] of parts.entries()) {
+    const prefix = `(${index + 1}) `;
+    if (!part.startsWith(prefix)) return null;
+    const message = parseFromPrefixed(part.slice(prefix.length));
+    if (!message) return null;
+    messages.push(message);
+  }
+  return messages;
+}
+
+export interface WorkstreamWakeEvent {
+  priority: string;
+  kind: string;
+  text: string;
+}
+
+export interface ParsedWorkstreamWake {
+  title: string;
+  events: WorkstreamWakeEvent[];
+  /** Lines that are neither the header, an event nor the fixed footer (e.g. "另有 n 条更新在排队"). */
+  notes: string[];
+}
+
+const WAKE_TITLE_RE = /^\[Workstream (.+) · system wake\]$/;
+const WAKE_EVENT_RE = /^- \[(P\d)\]\[([\w-]+)\] ?(.*)$/;
+const WAKE_FOOTER = 'Act on what concerns you with the Workstream tools, then give the person a one-line status here.';
+const WAKE_HOST_HEADER_RE = /^\[AhaStation system wake-up\b[^\]]*\]$/;
+
+/** Splits an Orchestrator wake (workstream-wake-queue.ts `formatWorkstreamWake`) into its events. */
+export function parseWorkstreamWake(prompt: string): ParsedWorkstreamWake | null {
+  const lines = prompt.replace(/\r\n?/g, '\n').trim().split('\n');
+  if (lines[0] && WAKE_HOST_HEADER_RE.test(lines[0].trim())) lines.shift();
+  const head = WAKE_TITLE_RE.exec(lines[0]?.trim() ?? '');
+  if (!head) return null;
+  const events: WorkstreamWakeEvent[] = [];
+  const notes: string[] = [];
+  for (const line of lines.slice(1)) {
+    const event = WAKE_EVENT_RE.exec(line);
+    if (event) {
+      events.push({ priority: event[1]!, kind: event[2]!, text: event[3] ?? '' });
+    } else if (line.trim() === WAKE_FOOTER) {
+      continue;
+    } else if (/^- …另有 \d+ 条更新/.test(line)) {
+      notes.push(line.slice(2));
+    } else if (events.length) {
+      const last = events[events.length - 1]!;
+      last.text = `${last.text}\n${line}`;
+    } else if (line.trim()) {
+      notes.push(line);
+    }
+  }
+  for (const event of events) event.text = event.text.trim();
+  return { title: head[1]!, events, notes };
+}
+
+// `@handle（TASK-3）：body` (sender prefix of an agent message to the Orchestrator).
+const AGENT_EVENT_RE = /^@([^\s（：:]+)(?:（(TASK-[1-9]\d{0,8})）)?[：:]\s*/;
+
+/** Reads the sender, task and body of an `agent-message` wake event; null for other text. */
+export function parseAgentMessageEvent(text: string): IncomingAgentMessage | null {
+  const match = AGENT_EVENT_RE.exec(text);
+  if (!match) return null;
+  const body = text.slice(match[0].length).trim();
+  if (!body) return null;
+  return { from: match[1]!, taskId: match[2] ?? null, taskTitle: null, body };
+}
+
+// Sidebar: flat Workstreams list -------------------------------------------------------------------
+
+/** Compact age for sidebar rows: `刚刚`, `35m`, `2h`, `3d`, `5w`, `1y`; '' for a missing or bad time. */
+export function formatRelativeTime(iso: string | number | null | undefined, now: number = Date.now()): string {
+  if (iso === null || iso === undefined || iso === '') return '';
+  const time = typeof iso === 'number' ? iso : Date.parse(iso);
+  if (!Number.isFinite(time)) return '';
+  const seconds = Math.max(0, Math.floor((now - time) / 1000));
+  if (seconds < 60) return '刚刚';
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes}m`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours}h`;
+  const days = Math.floor(hours / 24);
+  if (days < 7) return `${days}d`;
+  if (days < 365) return `${Math.floor(days / 7)}w`;
+  return `${Math.floor(days / 365)}y`;
+}
+
+interface SessionRoleLike {
+  id: string;
+  sessionRole?: string | null;
+  workstreamId?: string | null;
+  status?: string;
+  provider?: string;
+}
+
+/** Ids of every Workstream Orchestrator conversation (listed under `Workstreams`, not under `项目`). */
+export function orchestratorSessionIds(sessions: readonly SessionRoleLike[]): Set<string> {
+  return new Set(sessions.filter((s) => s.sessionRole === 'orchestrator').map((s) => s.id));
+}
+
+/** Drops Orchestrator conversation tabs from the project folder lists so they never show twice. */
+export function filterNonOrchestratorLineage<T extends { win: { type: string; workerId?: string | undefined } }>(
+  lineage: readonly T[],
+  orchestratorIds: ReadonlySet<string>,
+): T[] {
+  if (!orchestratorIds.size) return [...lineage];
+  return lineage.filter((item) => !(item.win.type === 'agent-session' && item.win.workerId && orchestratorIds.has(item.win.workerId)));
+}
+
+export interface SidebarWorkstreamRow {
+  id: string;
+  title: string;
+  tooltip: string;
+  attention: number;
+  live: boolean;
+  /** The Orchestrator conversation of this Workstream is the tab on screen. */
+  current: boolean;
+  /** This is the active Workstream (shown while another tab is on screen). */
+  active: boolean;
+  sessionId: string | null;
+  cliId: string | null;
+  age: string;
+}
+
+/** Rows of the flat `Workstreams` sidebar list, filtered by the sidebar search text. */
+export function sidebarWorkstreamRows(
+  snapshot: Pick<WorkstreamSnapshot, 'workstreams' | 'summaries' | 'activeWorkstreamId' | 'agents' | 'orchestratorSessionId'>,
+  sessions: readonly SessionRoleLike[],
+  opts: { query?: string; activeSessionId?: string | null | undefined; now?: number } = {},
+): SidebarWorkstreamRow[] {
+  const query = opts.query?.trim().toLowerCase() ?? '';
+  return snapshot.workstreams
+    .filter((ws) => ws.status !== 'archived')
+    .filter((ws) => !query || ws.title.toLowerCase().includes(query))
+    .map((ws) => {
+      const summary = snapshot.summaries[ws.id];
+      const session = sessions.find((s) => s.sessionRole === 'orchestrator' && s.workstreamId === ws.id)
+        ?? (ws.id === snapshot.activeWorkstreamId && snapshot.orchestratorSessionId
+          ? sessions.find((s) => s.id === snapshot.orchestratorSessionId)
+          : undefined);
+      const agent = snapshot.agents.find((a) => a.id === ws.orchestratorAgentId)
+        ?? snapshot.agents.find((a) => a.role === 'orchestrator' && a.workstreamId === ws.id);
+      const live = session?.status === 'running' || session?.status === 'starting' || agent?.status === 'running';
+      const repos = ws.repos.length;
+      return {
+        id: ws.id,
+        title: ws.title,
+        tooltip: `${ws.title} · ${repos ? `${repos} 个仓库` : '未绑定仓库'}`,
+        attention: (summary?.pendingAsks ?? 0) + (summary?.waitingOnYou ?? 0),
+        live,
+        current: Boolean(opts.activeSessionId && session && session.id === opts.activeSessionId),
+        active: ws.id === snapshot.activeWorkstreamId,
+        sessionId: session?.id ?? null,
+        cliId: agent?.cliId ?? session?.provider ?? null,
+        age: formatRelativeTime(ws.updatedAt, opts.now),
+      };
+    });
 }

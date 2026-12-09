@@ -275,5 +275,12 @@ export function openWorkstreamAgent(agentId: string, workstreamId: string | null
   window.dispatchEvent(new CustomEvent(OPEN_WORKSTREAM_AGENT_EVENT, { detail: { agentId, workstreamId } }));
 }
 
+/** Opens (and if needed starts) a Workstream's Orchestrator conversation as the active tab. */
+export const OPEN_WORKSTREAM_ORCHESTRATOR_EVENT = 'aha:open-workstream-orchestrator';
+
+export function openWorkstreamOrchestrator(workstreamId: string): void {
+  window.dispatchEvent(new CustomEvent(OPEN_WORKSTREAM_ORCHESTRATOR_EVENT, { detail: { workstreamId } }));
+}
+
 /** The Workstream a rendered conversation belongs to: chips and cards resolve tasks and docs there. */
 export const WorkstreamScopeContext = createContext<string | null>(null);

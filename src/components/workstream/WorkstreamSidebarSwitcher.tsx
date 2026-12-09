@@ -1,134 +1,126 @@
-import { useState, useSyncExternalStore } from 'react';
-import { ChevronsUpDown, Layers, Plus } from 'lucide-react';
+import { useEffect, useState, useSyncExternalStore } from 'react';
+import { Plus } from 'lucide-react';
 import { agentSessionClient } from '../../lib/agent-session-client';
 import { workstreamClient } from '../../lib/workstream-client';
 import { getWorkstreamTransport } from '../../lib/workstream-transport';
 import { composerFocusRequests } from '../../lib/launch-actions';
-import type { Workstream, WorkstreamSummaryCounts } from '../../types';
-import { TerminalProfileIcon } from '../TerminalProfileIcon';
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuLabel,
-  DropdownMenuRadioGroup,
-  DropdownMenuRadioItem,
-  DropdownMenuSeparator,
-  DropdownMenuTrigger,
-} from '../ui';
+import { sidebarWorkstreamRows, type SidebarWorkstreamRow } from '../../lib/workstream-ui-model';
 import './workstream.css';
 
-function counts(summary: WorkstreamSummaryCounts | undefined) {
-  const attention = (summary?.pendingAsks ?? 0) + (summary?.waitingOnYou ?? 0);
-  return { inProgress: summary?.inProgress ?? 0, attention };
+const AGE_TICK_MS = 60_000;
+
+/** Concentric target (◎): a Workstream is one standing conversation with its Orchestrator. */
+function WorkstreamGlyph({ live }: { live: boolean }) {
+  return (
+    <span className={`ws-row-glyph${live ? ' is-live' : ''}`} aria-hidden="true">
+      <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+        <circle cx="8" cy="8" r="6.25" stroke="currentColor" strokeWidth="1.5" />
+        <circle cx="8" cy="8" r="2.6" fill="currentColor" />
+      </svg>
+    </span>
+  );
 }
 
 /**
- * Top of the left column: switches the active Workstream (name, tasks in progress, decisions waiting
- * on the person), starts the new-Workstream dialog, and keeps a fixed row that opens its Orchestrator.
+ * Top of the left column: a flat `Workstreams` list. Each row is that Workstream's Orchestrator
+ * conversation; clicking it makes the Workstream active and opens (or starts) the conversation.
  */
 export function WorkstreamSidebarSwitcher({
   onOpenOrchestrator,
   onCreateWorkstream,
   onNotify,
   activeSessionId,
+  query = '',
 }: {
   onOpenOrchestrator: (sessionId: string, cwd: string, cliId?: string, workstreamId?: string) => void;
   /** Opens the new-conversation dialog on its Workstream tab. */
   onCreateWorkstream: () => void;
   onNotify?: (message: string) => void;
-  /** Session shown by the active tab, to mark the Orchestrator row as current. */
+  /** Session shown by the active tab, to mark its Workstream row as current. */
   activeSessionId?: string | undefined;
+  /** Sidebar search text; rows whose title does not match are hidden. */
+  query?: string;
 }) {
   const state = useSyncExternalStore(workstreamClient.subscribe, workstreamClient.getSnapshot);
   const sessions = useSyncExternalStore(agentSessionClient.subscribe, agentSessionClient.getSnapshot);
-  const [busy, setBusy] = useState(false);
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [now, setNow] = useState(() => Date.now());
+
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), AGE_TICK_MS);
+    return () => clearInterval(timer);
+  }, []);
 
   const snapshot = state.snapshot;
   if (!state.available || !snapshot) return null;
-  const active: Workstream | undefined = snapshot.workstreams.find((ws) => ws.id === snapshot.activeWorkstreamId);
-  const activeCounts = counts(active ? snapshot.summaries[active.id] : undefined);
-  const orchestrator = active
-    ? snapshot.agents.find((agent) => agent.id === active.orchestratorAgentId)
-      ?? snapshot.agents.find((agent) => agent.role === 'orchestrator' && agent.workstreamId === active.id)
-    : undefined;
-  const orchestratorSession = snapshot.orchestratorSessionId
-    ? sessions.find((item) => item.id === snapshot.orchestratorSessionId)
-    : undefined;
-  const live = orchestrator?.status === 'running'
-    || orchestratorSession?.status === 'running'
-    || orchestratorSession?.status === 'starting';
-  const orchestratorCurrent = Boolean(activeSessionId && activeSessionId === snapshot.orchestratorSessionId);
+  const rows = sidebarWorkstreamRows(snapshot, sessions, { query, activeSessionId, now });
+  const total = snapshot.workstreams.filter((ws) => ws.status !== 'archived').length;
 
-  const choose = async (workstreamId: string) => {
-    if (workstreamId === active?.id) return;
-    const error = await workstreamClient.setActive(workstreamId);
-    if (error) onNotify?.(error);
-  };
-
-  const openOrchestrator = async () => {
-    if (!active || busy) return;
-    setBusy(true);
+  const open = async (row: SidebarWorkstreamRow) => {
+    if (busyId) return;
+    const workstream = snapshot.workstreams.find((ws) => ws.id === row.id);
+    if (!workstream) return;
+    setBusyId(row.id);
     try {
-      const res = await getWorkstreamTransport().ensureOrchestrator({ workstreamId: active.id });
-      if (!res.ok) onNotify?.(res.error);
-      else {
-        composerFocusRequests.request(res.sessionId);
-        onOpenOrchestrator(res.sessionId, active.orchestratorCwd, orchestrator?.cliId, active.id);
+      if (row.id !== snapshot.activeWorkstreamId) {
+        const error = await workstreamClient.setActive(row.id);
+        if (error) {
+          onNotify?.(error);
+          return;
+        }
       }
+      const res = await getWorkstreamTransport().ensureOrchestrator({ workstreamId: row.id });
+      if (!res.ok) {
+        onNotify?.(res.error);
+        return;
+      }
+      composerFocusRequests.request(res.sessionId);
+      onOpenOrchestrator(res.sessionId, workstream.orchestratorCwd, row.cliId ?? undefined, row.id);
     } finally {
-      setBusy(false);
+      setBusyId(null);
     }
   };
 
   return (
-    <div className="ws-ui ws-switcher">
-      <DropdownMenu>
-        <DropdownMenuTrigger asChild>
-          <button type="button" className="ws-switcher-trigger" aria-label={`切换 Workstream，当前：${active?.title ?? '未选择'}`}>
-            <Layers size={14} aria-hidden="true" />
-            <span className="ws-switcher-title">{active?.title ?? '选择 Workstream'}</span>
-            {activeCounts.inProgress > 0 && <span className="ws-badge" aria-label={`${activeCounts.inProgress} 个任务进行中`}>{activeCounts.inProgress}</span>}
-            <ChevronsUpDown size={13} aria-hidden="true" className="ws-switcher-chevron" />
-          </button>
-        </DropdownMenuTrigger>
-        <DropdownMenuContent align="start" className="ws-switcher-menu">
-          <DropdownMenuLabel>Workstream</DropdownMenuLabel>
-          <DropdownMenuRadioGroup value={active?.id ?? ''} onValueChange={(id) => void choose(id)}>
-            {snapshot.workstreams.filter((ws) => ws.status !== 'archived').map((ws) => {
-              const c = counts(snapshot.summaries[ws.id]);
-              return (
-                <DropdownMenuRadioItem key={ws.id} value={ws.id} className="ws-switcher-item">
-                  <span className="ws-switcher-title">{ws.title}</span>
-                  <small>{ws.repos.length} 个仓库</small>
-                  {c.inProgress > 0 && <span className="ws-badge" aria-label={`${c.inProgress} 个任务进行中`}>{c.inProgress}</span>}
-                  {c.attention > 0 && <span className="ws-badge is-attention" aria-label={`${c.attention} 项待你处理`}>{c.attention}</span>}
-                </DropdownMenuRadioItem>
-              );
-            })}
-          </DropdownMenuRadioGroup>
-          <DropdownMenuSeparator />
-          <DropdownMenuItem disabled={snapshot.readOnly} onSelect={onCreateWorkstream}>
-            <Plus size={14} aria-hidden="true" /> 新建 Workstream…
-          </DropdownMenuItem>
-        </DropdownMenuContent>
-      </DropdownMenu>
-      {active && (
+    <section className="ws-ui ws-list" aria-label="Workstreams">
+      <div className="ws-list-heading">
+        <span>Workstreams</span>
         <button
           type="button"
-          className={`ws-orchestrator-row${orchestratorCurrent ? ' is-current' : ''}`}
-          disabled={busy || snapshot.readOnly}
-          aria-busy={busy || undefined}
-          onClick={() => void openOrchestrator()}
+          className="ws-list-add"
+          aria-label="新建 Workstream"
+          title="新建 Workstream"
+          disabled={snapshot.readOnly}
+          onClick={onCreateWorkstream}
         >
-          <TerminalProfileIcon id={orchestrator?.cliId ?? orchestratorSession?.provider ?? 'codex'} size={14} />
-          <span className="ws-orchestrator-name">主控编排对话</span>
-          {live && <i className="ws-live-dot" role="img" aria-label="运行中" />}
-          {activeCounts.attention > 0 && (
-            <span className="ws-badge is-attention" aria-label={`${activeCounts.attention} 项待你拍板或处理`}>{activeCounts.attention}</span>
+          <Plus size={15} aria-hidden="true" />
+        </button>
+      </div>
+      {rows.map((row) => (
+        <button
+          key={row.id}
+          type="button"
+          className={`ws-row${row.current ? ' is-active' : row.active ? ' is-current-ws' : ''}`}
+          title={row.tooltip}
+          aria-current={row.current ? 'page' : undefined}
+          aria-busy={busyId === row.id || undefined}
+          disabled={snapshot.readOnly && !row.sessionId}
+          onClick={() => void open(row)}
+        >
+          <WorkstreamGlyph live={row.live} />
+          <span className="ws-row-title">{row.title}</span>
+          {row.attention > 0 && (
+            <span className="ws-badge is-attention" aria-label={`${row.attention} 项待你拍板或处理`}>{row.attention}</span>
           )}
+          {row.age && <span className="ws-row-age">{row.age}</span>}
+        </button>
+      ))}
+      {total === 0 && (
+        <button type="button" className="ws-row is-empty" disabled={snapshot.readOnly} onClick={onCreateWorkstream}>
+          <Plus size={14} aria-hidden="true" />
+          <span className="ws-row-title">新建 Workstream</span>
         </button>
       )}
-    </div>
+    </section>
   );
 }
