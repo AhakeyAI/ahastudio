@@ -171,11 +171,10 @@ export function assertWorkstreamToolAllowed(
       return;
     case 'swarm-member':
       if (tool === 'SpaceDoc' && !READ_ONLY_SPACE_ACTIONS.has(action)) deny(`${label} 只能 list / read 共享文档。`);
-      // Aligned with swarm-permissions.ts: members run status only and never give verdicts.
+      // Aligned with swarm-permissions.ts: members run status only.
       if (tool === 'swarm' && !MEMBER_SWARM_ACTIONS.has(action)) deny(`成员只能执行 swarm(action="status")；${action || '该动作'} 由协调者执行。`);
-      // The member-name check happens in swarm-permissions.ts, against the Swarm member name.
       if (tool === 'post_message' && (args.verdict !== undefined || args.findings !== undefined)) {
-        deny('只有出口盲审者可以提交 verdict / findings。');
+        deny('post_message 不支持 verdict / findings 参数。');
       }
       return;
     default:
