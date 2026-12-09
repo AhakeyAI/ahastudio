@@ -14,13 +14,17 @@ import { useStageWindows } from './hooks/useStageWindows';
 import { useVoiceLock } from './hooks/useVoiceLock';
 import { useVoiceInputPreferences } from './hooks/useVoiceInputPreferences';
 
-function VoiceIconButton({ label, ...props }: ButtonHTMLAttributes<HTMLButtonElement> & { label: string }) {
+function VoiceIconButton({
+  label,
+  tooltipSide = 'bottom',
+  ...props
+}: ButtonHTMLAttributes<HTMLButtonElement> & { label: string; tooltipSide?: 'top' | 'bottom' }) {
   return (
     <Tooltip>
       <TooltipTrigger asChild>
         <button type="button" aria-label={label} {...props} />
       </TooltipTrigger>
-      <TooltipContent side="bottom">{label}</TooltipContent>
+      <TooltipContent side={tooltipSide}>{label}</TooltipContent>
     </Tooltip>
   );
 }
@@ -173,6 +177,72 @@ export function App() {
     : asr.lastError ?? (micMuted ? '按空格恢复' : asr.listening ? `${asr.mode === 'xfyun' ? '讯飞 ASR' : asr.mode} · 写入当前终端或对话输入框` : '正在连接麦克风');
   const settingsShortcut = formatShortcut(['Mod', ',']);
 
+  const sidebarFooter = (
+    <>
+      <VoiceIconButton
+        label={`设置 (${settingsShortcut})`}
+        tooltipSide="top"
+        aria-pressed={Boolean(settingsSection)}
+        className={`terminal-sidebar-util-btn${settingsSection ? ' is-active' : ''}`}
+        onClick={() => (settingsSection ? closeSettings() : openSettings())}
+      >
+        <Settings size={15} />
+        <span>设置</span>
+      </VoiceIconButton>
+
+      <div className="terminal-sidebar-voice">
+        {pill && (
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <span className={`terminal-toolbar-pill ${pill.tone}`} role="status" tabIndex={0}>
+                <i className="terminal-toolbar-pill-dot" aria-hidden="true" />
+                <span>{pill.text}</span>
+              </span>
+            </TooltipTrigger>
+            <TooltipContent side="top">{pillDetail}</TooltipContent>
+          </Tooltip>
+        )}
+
+        {micEnabled && asr.retryable && (
+          <VoiceIconButton
+            label="重试连接麦克风与 ASR"
+            tooltipSide="top"
+            className="terminal-sidebar-icon-btn"
+            onClick={asr.retry}
+          >
+            <RotateCw size={14} />
+          </VoiceIconButton>
+        )}
+
+        {micEnabled && (
+          <VoiceIconButton
+            label={micMuted ? '取消静音 (空格)' : '静音 (空格)'}
+            tooltipSide="top"
+            className="terminal-sidebar-icon-btn"
+            onClick={() => setMicMuted((prev) => !prev)}
+          >
+            {micMuted ? <VolumeX size={14} /> : <Volume2 size={14} />}
+          </VoiceIconButton>
+        )}
+
+        <VoiceIconButton
+          label={micEnabled ? '关闭语音输入' : '开启语音输入（写入当前终端或对话输入框）'}
+          tooltipSide="top"
+          onClick={handleToggleMic}
+          aria-pressed={micEnabled}
+          className={
+            micEnabled
+              ? `terminal-sidebar-icon-btn ${micMuted ? 'terminal-toolbar-mic-off' : 'terminal-toolbar-mic-active'}`
+              : 'terminal-sidebar-util-btn terminal-toolbar-mic-off'
+          }
+        >
+          {micEnabled ? <Mic size={15} /> : <MicOff size={15} />}
+          {!micEnabled && <span>语音</span>}
+        </VoiceIconButton>
+      </div>
+    </>
+  );
+
   const toolbarExtra = (
     <div className="terminal-toolbar-voice">
       {pill && (
@@ -225,6 +295,7 @@ export function App() {
     <>
       <OrchestrationPersistenceBanner />
       <LocalTerminalWorkspace
+        sidebarFooter={sidebarFooter}
         toolbarExtra={toolbarExtra}
         onOpenSettings={openSettings}
         onCloseOverlay={closeSettings}

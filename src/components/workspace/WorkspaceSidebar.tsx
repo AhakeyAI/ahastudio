@@ -1,4 +1,4 @@
-import { useState, type CSSProperties, type DragEvent } from 'react';
+import { useState, type CSSProperties, type DragEvent, type ReactNode } from 'react';
 import { ChevronRight, FolderOpen, FolderPlus, MoreHorizontal, Plus, Search } from 'lucide-react';
 import { agentStatusLabel, isAgentStatusVisible } from '../../lib/agent-status-view';
 import { isSamePath } from '../../lib/git-panel-model';
@@ -78,6 +78,8 @@ export interface WorkspaceSidebarProps {
     onRetry: () => void;
     onDismiss: () => void;
   };
+  /** Bottom-left utility bar (settings and voice controls). */
+  footer?: ReactNode;
 }
 
 /** Left column: Workstream switcher, project folders and the tabs opened under each. */
@@ -86,7 +88,7 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
     windowLineage, visibleFolders, selectedCwd, activeWindowId, collapsedProjects, agentSessions,
     getWindowLeafIds, getActiveLeafId, windowAgentStatus, isLeafUnread, projectMenuModel,
     onToggleProject, onSelectFolder, onSelectTab, onNewConversationIn, onAddFolder, onFolderAdded,
-    sidebarWidth, resizeTarget, onCommitWidth, switcher, legacyImport,
+    sidebarWidth, resizeTarget, onCommitWidth, switcher, legacyImport, footer,
   } = props;
   const [query, setQuery] = useState('');
   const [dropActive, setDropActive] = useState(false);
@@ -320,10 +322,11 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
           <p className="terminal-directory-hint">添加项目目录，或把文件夹拖到这里。</p>
         )}
       </div>
-      <button type="button" className="terminal-add-folder" onClick={onAddFolder}>
-        <Plus size={14} />
-        添加目录
-      </button>
+      {footer && (
+        <div className="terminal-sidebar-footer">
+          {footer}
+        </div>
+      )}
       {dropActive && (
         <div className="sidebar-drop-zone" aria-hidden="true">
           <FolderPlus size={18} />

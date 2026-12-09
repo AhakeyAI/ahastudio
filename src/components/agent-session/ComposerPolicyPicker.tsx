@@ -163,10 +163,11 @@ function PermissionIcon({ choice, size = 13 }: { choice: AgentPermissionChoice; 
  * The 5-choice permission picker for direct conversations: only the modes this driver enforces, a
  * separate 只读保护 toggle when it has one, and the running state when it differs from the pick.
  */
-export function ComposerPermissionPicker({ control, disabled, defaultOpen = false }: {
+export function ComposerPermissionPicker({ control, disabled, defaultOpen = false, hideReadOnlyChip = false }: {
   control: ComposerPermissionControl;
   disabled: boolean;
   defaultOpen?: boolean;
+  hideReadOnlyChip?: boolean;
 }) {
   const [open, setOpen] = useState(defaultOpen);
   const triggerRef = useRef<HTMLButtonElement>(null);
@@ -203,7 +204,7 @@ export function ComposerPermissionPicker({ control, disabled, defaultOpen = fals
     }
   };
 
-  const readOnlyChip = support.supportsReadOnly ? (
+  const readOnlyChip = support.supportsReadOnly && !hideReadOnlyChip ? (
     <button
       type="button"
       className={`asv-chip asv-chip-toggle asv-composer-ctrl asv-readonly-chip${state.readOnly ? ' is-on' : ''}`}
