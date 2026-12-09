@@ -28,12 +28,21 @@ export const TASK_GROUP_ORDER: readonly TaskGroupKey[] = [
 ];
 
 export const TASK_GROUP_LABELS: Record<TaskGroupKey, string> = {
-  waiting_on_you: '待你处理',
-  in_review: '待审阅',
-  in_progress: '进行中',
-  todo: '待办',
-  done: '已完成',
-  canceled: '已取消',
+  waiting_on_you: 'Waiting on you',
+  in_review: 'In review',
+  in_progress: 'In progress',
+  todo: 'To do',
+  done: 'Done',
+  canceled: 'Canceled',
+};
+
+/** English status labels for the Factory-style task list, board columns, and filter menu. */
+export const TASK_STATUS_EN_LABELS: Record<WorkstreamTaskStatus, string> = {
+  todo: 'To do',
+  in_progress: 'In progress',
+  in_review: 'In review',
+  done: 'Done',
+  canceled: 'Canceled',
 };
 
 export const TASK_GROUP_DEFAULT_VISIBLE = 5;
@@ -258,7 +267,7 @@ export interface OverviewTaskGroup {
 /**
  * Groups tasks in the priority order specified in §7.4:
  * `Waiting on you` (pinned cross-status) → `in_review` → `in_progress` → `todo` → `done` → `canceled`.
- * Empty groups are omitted; `done` and `canceled` default to collapsed; each group shows 5 initially.
+ * Empty groups are omitted; every group starts expanded and shows 5 rows before a `Show N more` row.
  */
 export function groupOverviewTasks(
   tasks: readonly WorkstreamTask[],
@@ -281,7 +290,7 @@ export function groupOverviewTasks(
       key,
       label: TASK_GROUP_LABELS[key],
       tasks: items,
-      defaultCollapsed: key === 'done' || key === 'canceled',
+      defaultCollapsed: false,
       defaultVisibleLimit: TASK_GROUP_DEFAULT_VISIBLE,
     });
   }
@@ -578,10 +587,10 @@ export const MEMBER_TIER_ORDER: readonly MemberTier[] = [
 ];
 
 export const MEMBER_TIER_LABELS: Record<MemberTier, string> = {
-  waiting_on_you: '待你处理',
-  working: '运行中',
-  idle: '空闲',
-  archived: '已归档',
+  waiting_on_you: 'Waiting',
+  working: 'Running',
+  idle: 'Idle',
+  archived: 'Archived',
 };
 
 export interface UnifiedMemberEntry {
@@ -611,7 +620,7 @@ export interface MemberTierGroup {
 /**
  * Fuses `@orchestrator`, standalone `task-agent`, nested `swarm-member`, and
  * `listener` into the exact 4-tier layout (§7.4):
- * `Waiting on you` → `Working` → `Idle` → (collapsible) `Archived`.
+ * `Waiting` → `Running` → `Idle` → `Archived` (all collapsible, newest activity first).
  */
 export function groupUnifiedMembers(
   agents: readonly WorkstreamAgentView[],
@@ -647,11 +656,14 @@ export function groupUnifiedMembers(
     });
   }
 
-  // Keep @orchestrator first within its tier, then sort by handle.
+  // Keep @orchestrator first within its tier, then newest activity first, then by handle.
   for (const list of buckets.values()) {
     list.sort((a, b) => {
       if (a.agent.role === 'orchestrator' && b.agent.role !== 'orchestrator') return -1;
       if (b.agent.role === 'orchestrator' && a.agent.role !== 'orchestrator') return 1;
+      const ta = Date.parse(a.agent.updatedAt) || 0;
+      const tb = Date.parse(b.agent.updatedAt) || 0;
+      if (tb !== ta) return tb - ta;
       return a.agent.handle.localeCompare(b.agent.handle);
     });
   }
@@ -661,7 +673,7 @@ export function groupUnifiedMembers(
       tier,
       label: MEMBER_TIER_LABELS[tier],
       entries: buckets.get(tier)!,
-      defaultCollapsed: tier === 'archived',
+      defaultCollapsed: false,
     }))
     .filter((group) => group.entries.length > 0);
 }
@@ -970,7 +982,7 @@ export function buildWorkstreamGraphProjection(opts: {
   if (unassigned.length > 0) {
     groups.push({
       key: 'unassigned',
-      title: '其他成员',
+      title: 'Other agents',
       taskId: null,
       isSubHive: false,
       names: unassigned,
@@ -1067,4 +1079,109 @@ export function resolvePersistenceBanners(input: {
     });
   }
   return out;
+}
+
+// 7. Factory-style list atoms: short dates, compact relative time, Idle range, task link chips ----
+
+const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'] as const;
+
+/** `Dec 9` in local time; adds the year only when it differs from `now`'s year. Empty for bad input. */
+export function formatShortMonthDay(iso: string | null | undefined, now: number = Date.now()): string {
+  const ms = iso ? Date.parse(iso) : Number.NaN;
+  if (!Number.isFinite(ms)) return '';
+  const date = new Date(ms);
+  const label = `${SHORT_MONTHS[date.getMonth()]} ${date.getDate()}`;
+  return date.getFullYear() === new Date(now).getFullYear() ? label : `${label}, ${date.getFullYear()}`;
+}
+
+/** Compact age such as `now`, `1m`, `27m`, `2h`, `3d`, `5mo`, `2y`; future timestamps read as `now`. */
+export function formatCompactRelativeTime(iso: string | null | undefined, now: number = Date.now()): string {
+  const ms = iso ? Date.parse(iso) : Number.NaN;
+  if (!Number.isFinite(ms)) return '';
+  const seconds = Math.max(0, Math.floor((now - ms) / 1000));
+  if (seconds < 60) return 'now';
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes}m`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours}h`;
+  const days = Math.floor(hours / 24);
+  if (days < 30) return `${days}d`;
+  const months = Math.floor(days / 30);
+  if (months < 12) return `${months}mo`;
+  return `${Math.floor(days / 365)}y`;
+}
+
+export type AgentTimeRange = 'all' | '24h' | '7d' | '30d';
+
+export const AGENT_TIME_RANGES: readonly AgentTimeRange[] = ['all', '24h', '7d', '30d'];
+
+export const AGENT_TIME_RANGE_LABELS: Record<AgentTimeRange, string> = {
+  all: 'All',
+  '24h': '24h',
+  '7d': '7d',
+  '30d': '30d',
+};
+
+const TIME_RANGE_MS: Record<Exclude<AgentTimeRange, 'all'>, number> = {
+  '24h': 24 * 60 * 60 * 1000,
+  '7d': 7 * 24 * 60 * 60 * 1000,
+  '30d': 30 * 24 * 60 * 60 * 1000,
+};
+
+/** Keeps entries whose agent was updated within `range` of `now` (`all` keeps everything). */
+export function filterEntriesByTimeRange<T extends { agent: Pick<WorkstreamAgentView, 'updatedAt'> }>(
+  entries: readonly T[],
+  range: AgentTimeRange,
+  now: number = Date.now(),
+): T[] {
+  if (range === 'all') return [...entries];
+  const cutoff = now - TIME_RANGE_MS[range];
+  return entries.filter((entry) => (Date.parse(entry.agent.updatedAt) || 0) >= cutoff);
+}
+
+export type TaskLinkChip =
+  | { kind: 'agent'; key: string; agent: WorkstreamAgentView }
+  | { kind: 'doc'; key: string; path: string; label: string }
+  | { kind: 'pr'; key: string; url: string; label: string }
+  | { kind: 'worktree'; key: string; ref: TaskWorktreeRef }
+  | { kind: 'url'; key: string; url: string; label: string };
+
+export const TASK_LINK_CHIP_LIMIT = 3;
+
+/**
+ * Square icon chips on a task row: associated agents, then docs, PRs, worktrees, and URLs. At most
+ * `limit` chips are shown; the rest are counted in `overflow` for a `+N` badge.
+ */
+export function projectTaskLinkChips(
+  task: WorkstreamTask,
+  agents: readonly WorkstreamAgentView[],
+  repos: readonly { repoId: string; rootPath: string }[] = [],
+  limit: number = TASK_LINK_CHIP_LIMIT,
+): { chips: TaskLinkChip[]; overflow: number; total: number } {
+  const all: TaskLinkChip[] = [];
+  for (const agent of taskAssociatedAgents(task, agents)) all.push({ kind: 'agent', key: `agent:${agent.id}`, agent });
+  const seen = new Set<string>();
+  for (const link of task.links) {
+    if (link.kind === 'document' || link.kind === 'experiment') {
+      const key = `doc:${link.path.toLowerCase()}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      all.push({ kind: 'doc', key, path: link.path, label: link.label || link.path });
+    }
+  }
+  for (const link of task.links) {
+    if (link.kind === 'pr' && !seen.has(`pr:${link.prUrl}`)) {
+      seen.add(`pr:${link.prUrl}`);
+      all.push({ kind: 'pr', key: `pr:${link.prUrl}`, url: link.prUrl, label: link.title || link.prUrl });
+    }
+  }
+  for (const ref of taskWorktreeRefs(task, agents, repos)) all.push({ kind: 'worktree', key: `wt:${ref.worktreePath}`, ref });
+  for (const link of task.links) {
+    if (link.kind === 'url' && !seen.has(`url:${link.url}`)) {
+      seen.add(`url:${link.url}`);
+      all.push({ kind: 'url', key: `url:${link.url}`, url: link.url, label: link.label || link.url });
+    }
+  }
+  const shown = all.slice(0, Math.max(0, limit));
+  return { chips: shown, overflow: all.length - shown.length, total: all.length };
 }

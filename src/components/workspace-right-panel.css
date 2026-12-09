@@ -2,7 +2,9 @@
 .wrp-stage-preview {
   --wrp-line: var(--border-subtle);
   --wrp-line-subtle: color-mix(in srgb, var(--ink-primary) 7%, transparent);
-  --wrp-bg: var(--bg-chrome);
+  --wrp-bg: var(--bg-canvas);
+  --wrp-tab-active-bg: color-mix(in srgb, var(--ink-primary) 9%, var(--bg-canvas));
+  --wrp-section-bg: color-mix(in srgb, var(--ink-primary) 7%, var(--bg-canvas));
   --wrp-surface: var(--bg-canvas);
   --wrp-surface-subtle: var(--bg-sidebar);
   --wrp-surface-tint: var(--accent-soft);
@@ -53,6 +55,18 @@
   --wrp-menu-shadow: var(--shadow-floating);
   --wrp-mono: var(--font-mono);
 }
+/* Factory desktop palette for the right panel. */
+:root[data-appearance="light"] :is(.workspace-right-panel, .wrp-stage-preview) {
+  --wrp-bg: #ffffff;
+  --wrp-surface: #ffffff;
+  --wrp-tab-active-bg: #e4e5e9;
+  --wrp-section-bg: #eceef1;
+  --wrp-surface-subtle: #f8f8f9;
+}
+:root[data-appearance="dark"] :is(.workspace-right-panel, .wrp-stage-preview) {
+  --wrp-tab-active-bg: #2a2d36;
+  --wrp-section-bg: #22252d;
+}
 .workspace-right-panel {
   position: relative; grid-column: 3; grid-row: 2; display: flex; flex-direction: column; min-width: 0; min-height: 0;
   background: var(--wrp-bg); border-left: 1px solid var(--wrp-line); color: var(--wrp-ink); font-size: var(--fs-meta); overflow: hidden;
@@ -65,32 +79,60 @@
 .wrp-resize-handle { position: absolute; left: -3px; top: 0; bottom: 0; width: 6px; cursor: col-resize; z-index: 5; }
 .wrp-resize-handle:hover, .wrp-resize-handle:active { background: linear-gradient(90deg, transparent 2px, var(--wrp-accent) 2px, var(--wrp-accent) 4px, transparent 4px); }
 
-/* Narrow drawer: inactive main tabs keep icon + badge only, so nothing in the 36px row is clipped. */
+/* Single-row Factory-style tab strip: soft rounded pill for the active tab, closable tool / detail tabs, [+] launcher. */
 .workspace-right-panel { container-type: inline-size; container-name: wrp; }
 @container wrp (max-width: 400px) {
-  .wrp-tabs button { padding: 0 7px; }
-  .wrp-tabs > button:not(.is-active) > span:not(.wrp-badge) { display: none; }
+  .wrp-tab:not(.is-active) .wrp-tab-label { display: none; }
+  .wrp-tabs .wrp-tab > button:first-child { padding: 0 8px; }
 }
-.wrp-header { display: flex; align-items: center; gap: 2px; height: var(--titlebar-height); padding: 0 6px 0 4px; border-bottom: 1px solid var(--wrp-line); flex-shrink: 0; }
-.wrp-tabs { display: flex; align-items: stretch; height: 100%; flex: 1; min-width: 0; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; }
+.wrp-header { display: flex; align-items: center; gap: 2px; height: 40px; padding: 0 6px 0 6px; border-bottom: 1px solid var(--wrp-line); flex-shrink: 0; background: var(--wrp-bg); }
+.wrp-tabs { display: flex; align-items: center; gap: 2px; height: 100%; flex: 1; min-width: 0; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; }
 .wrp-tabs::-webkit-scrollbar { display: none; }
-.wrp-tabs button { display: flex; align-items: center; gap: 5px; padding: 0 10px; border: 0; background: transparent; color: var(--wrp-muted); cursor: pointer; white-space: nowrap; box-shadow: none; flex-shrink: 0; }
-.wrp-tabs button:hover:not(:disabled) { color: var(--wrp-ink); background: var(--wrp-hover-soft); }
-.wrp-tabs button.is-active { color: var(--wrp-ink-strong); box-shadow: inset 0 -2px var(--wrp-tab-indicator); }
-.wrp-tabs button:disabled { opacity: 0.45; cursor: default; }
-.wrp-member-tab { display: flex; align-items: stretch; flex-shrink: 0; border-left: 1px solid var(--wrp-line-subtle); }
-.wrp-tabs .wrp-member-tab button { padding: 0 4px 0 8px; max-width: 150px; }
-.wrp-tabs .wrp-member-tab button span { overflow: hidden; text-overflow: ellipsis; }
-.wrp-tabs .wrp-member-tab .wrp-member-tab-close { padding: 0 6px 0 2px; opacity: 0.6; }
-.wrp-tabs .wrp-member-tab .wrp-member-tab-close:hover { opacity: 1; }
-.wrp-member-tab.is-active { box-shadow: inset 0 -2px var(--wrp-tab-indicator); }
-.wrp-member-tab.is-active button { color: var(--wrp-ink-strong); }
-.wrp-badge { min-width: 16px; padding: 0 5px; border-radius: var(--radius-pill); background: var(--wrp-accent-soft); color: var(--wrp-accent-ink); font-size: 10px; line-height: 16px; text-align: center; font-variant-numeric: tabular-nums; }
-.wrp-badge.is-warn { background: var(--wrp-warn-bg); color: var(--wrp-warn-ink); }
+.wrp-tab { display: flex; align-items: center; flex-shrink: 0; height: 28px; border-radius: 6px; color: var(--wrp-muted); transition: background-color var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard); }
+.wrp-tab:hover { background: var(--wrp-hover-soft); color: var(--wrp-ink); }
+.wrp-tab.is-active { background: var(--wrp-tab-active-bg); color: var(--wrp-ink-strong); }
+.wrp-tabs .wrp-tab > button:first-child {
+  display: flex; align-items: center; gap: 6px; height: 100%; padding: 0 12px 0 10px; border: 0; border-radius: inherit;
+  background: transparent; color: inherit; cursor: pointer; white-space: nowrap; font-size: 13px; max-width: 180px;
+}
+.wrp-tabs .wrp-tab.is-closable > button:first-child { padding-right: 4px; }
+.wrp-tabs .wrp-tab > button:first-child:disabled { opacity: 0.45; cursor: default; }
+.wrp-tab-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.wrp-tab > button:first-child > svg { flex-shrink: 0; opacity: 0.85; }
+.wrp-tab-count { display: inline-flex; align-items: center; gap: 4px; color: var(--wrp-muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.wrp-tab.is-active .wrp-tab-count { color: var(--wrp-muted); }
+.wrp-tab-count.is-warn { color: var(--wrp-warn-ink); font-weight: 600; }
+.wrp-tab-count.is-live i { width: 6px; height: 6px; border-radius: 50%; background: var(--status-success); animation: wrp-live 1.8s ease-in-out infinite; }
+@keyframes wrp-live { 50% { opacity: 0.35; } }
+.wrp-tabs .wrp-tab-close {
+  display: inline-grid; place-items: center; width: 18px; height: 18px; margin-right: 5px; padding: 0; border: 0; border-radius: var(--radius-xs);
+  background: transparent; color: inherit; cursor: pointer; opacity: 0; flex-shrink: 0;
+}
+.wrp-tab:hover .wrp-tab-close, .wrp-tab.is-active .wrp-tab-close, .wrp-tab-close:focus-visible { opacity: 0.65; }
+.wrp-tabs .wrp-tab-close:hover { opacity: 1; background: var(--wrp-hover); }
+.wrp-tab.is-detail > button:first-child { max-width: 150px; }
+.wrp-add-tab {
+  display: inline-grid; place-items: center; flex-shrink: 0; width: 28px; height: 28px; margin-left: 2px; padding: 0; border: 0;
+  border-radius: var(--radius-sm); background: transparent; color: var(--wrp-muted); cursor: pointer;
+}
+.wrp-add-tab:hover, .wrp-add-tab[data-state="open"] { background: var(--wrp-tab-active-bg); color: var(--wrp-ink-strong); }
 .wrp-header-btn, .wrp-icon-btn, .wrp-preview-header button {
   border: 0; background: transparent; color: var(--wrp-muted); display: inline-flex; align-items: center; justify-content: center;
-  width: 24px; height: 24px; border-radius: var(--radius-xs); cursor: pointer; flex-shrink: 0; padding: 0;
+  width: 26px; height: 26px; border-radius: var(--radius-sm); cursor: pointer; flex-shrink: 0; padding: 0;
 }
+.wrp-preview-header button { width: 24px; height: 24px; border-radius: var(--radius-xs); }
+
+/* [+] launcher popover (portaled, so it reads global tokens). */
+.aha-ui-menu.wrp-launcher { min-width: 330px; max-width: min(380px, 92vw); padding: 6px; }
+.aha-ui-menu-item.wrp-launcher-item { display: flex; align-items: center; gap: 12px; padding: 7px 10px; border-radius: var(--radius-sm); }
+.wrp-launcher-icon { display: inline-grid; place-items: center; width: 22px; flex-shrink: 0; color: var(--ink-muted); }
+.wrp-launcher-icon svg { color: inherit; }
+.wrp-launcher-text { display: flex; flex-direction: column; gap: 1px; min-width: 0; flex: 1; }
+.wrp-launcher-text strong { font-size: 13.5px; font-weight: 500; color: var(--ink-strong); }
+.wrp-launcher-text small { font-size: 12px; color: var(--ink-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wrp-launcher-open { margin-left: 8px; flex-shrink: 0; font-family: var(--font-mono); font-size: 10.5px; letter-spacing: 0.06em; color: var(--ink-faint); }
+.aha-ui-menu-item.wrp-launcher-item[data-highlighted] { background: var(--bg-hover); color: inherit; }
+.aha-ui-menu-item.wrp-launcher-item[data-highlighted] .wrp-launcher-icon { color: var(--ink-strong); }
 .wrp-header-btn:hover, .wrp-icon-btn:hover:not(:disabled), .wrp-preview-header button:hover { background: var(--wrp-hover); color: var(--wrp-ink-strong); }
 .wrp-icon-btn.is-active { background: var(--wrp-selected); color: var(--wrp-ink-strong); }
 .wrp-icon-btn.is-danger:hover { background: var(--wrp-err-bg); color: var(--wrp-err-ink); }
@@ -286,6 +328,7 @@
 .wrp-link { border: 0; background: transparent; color: var(--wrp-accent); cursor: pointer; padding: 0; font-size: var(--fs-label); white-space: nowrap; }
 .wrp-hint.is-inline { margin: 0; flex: 1; }
 html.handheld .workspace-right-panel .wrp-header { height: 52px; }
+html.handheld .workspace-right-panel .wrp-tab { height: 40px; }
 html.handheld .workspace-right-panel .wrp-subbar,
 html.handheld .workspace-right-panel .wrp-group-header,
 html.handheld .workspace-right-panel .wrp-file-row,

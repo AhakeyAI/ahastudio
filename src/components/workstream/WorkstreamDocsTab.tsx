@@ -235,7 +235,7 @@ export function WorkstreamDocsTab({
       }
       setCommentBody('');
       setCommentAnchor('');
-      onNotify?.(dispatch ? '批注已添加并派发给 Orchestrator（P0 唤醒）' : '已添加文档批注');
+      onNotify?.(dispatch ? 'Comment added and sent to the orchestrator (P0 wake)' : 'Comment added');
       void workstreamClient.refreshSpace(workstreamId);
       void workstreamClient.refresh();
     } finally {
@@ -248,7 +248,7 @@ export function WorkstreamDocsTab({
     const res = await getWorkstreamTransport().resolveDocComment({ workstreamId, commentId });
     if (!res.ok) onNotify?.(res.error);
     else {
-      onNotify?.('已标记评论为已解决');
+      onNotify?.('Comment resolved');
       void workstreamClient.refreshSpace(workstreamId);
       void workstreamClient.refresh();
     }
@@ -264,7 +264,7 @@ export function WorkstreamDocsTab({
         ...(commentId ? { commentId } : {}),
       });
       if (!res.ok) onNotify?.(res.error);
-      else onNotify?.(`已派发 ${res.dispatched} 条评论给 Orchestrator（P0 唤醒）`);
+      else onNotify?.(`Sent ${res.dispatched} comment${res.dispatched === 1 ? '' : 's'} to the orchestrator (P0 wake)`);
     } finally {
       setDispatchingId(null);
     }
@@ -273,14 +273,14 @@ export function WorkstreamDocsTab({
   const handleOpenLocal = async () => {
     if (!loaded?.localPath) return;
     const res = await window.vibeMeet?.shellPty?.openLink?.({ target: loaded.localPath });
-    if (res && !res.ok) onNotify?.(res.error || '无法打开本地文件');
+    if (res && !res.ok) onNotify?.(res.error || 'Could not open the local file');
   };
 
   const handleCopyPath = async () => {
     const target = loaded?.localPath ?? currentDocMeta?.path;
     if (!target) return;
     await window.vibeMeet?.writeClipboardText?.(target);
-    onNotify?.('已复制文档路径');
+    onNotify?.('Path copied');
   };
 
   const handleExport = () => {
@@ -312,8 +312,8 @@ export function WorkstreamDocsTab({
     return (
       <div className="ws-docs-empty">
         <FolderOpen size={24} />
-        <h3>共享文件空间为空</h3>
-        <p>Orchestrator 或子 Agent 通过 <code>SpaceDoc</code> 发布的方案、报告、截图与溢出附件都会统一沉淀在这里。</p>
+        <h3>The Shared File Space is empty</h3>
+        <p>Plans, reports, screenshots, and attachments that the orchestrator or agents publish with <code>SpaceDoc</code> collect here.</p>
       </div>
     );
   }
@@ -327,7 +327,7 @@ export function WorkstreamDocsTab({
     <WorkstreamScopeContext.Provider value={workstreamId}>
       <div className="ws-docs">
         {/* Light directory tree */}
-        <aside className="ws-docs-tree" aria-label="共享文档目录">
+        <aside className="ws-docs-tree" aria-label="Shared documents">
           {groups.map((group) => (
             <div key={group.key} className="ws-docs-group">
               <div className="ws-docs-group-head">
@@ -360,7 +360,7 @@ export function WorkstreamDocsTab({
                           setSelectedPath(item.doc.path);
                           setPreviewMode('render');
                         }}
-                        title={`${item.doc.path} · v${item.doc.version} · 更新者 ${updater}`}
+                        title={`${item.doc.path} · v${item.doc.version} · updated by ${updater}`}
                       >
                         <span className="ws-docs-item-icon">{docIcon(item.doc.mime)}</span>
                         <span className="ws-docs-item-body">
@@ -371,7 +371,7 @@ export function WorkstreamDocsTab({
                             <span className="swarm-chip swarm-tnum">v{item.doc.version}</span>
                             <span className="ws-docs-item-updater">{updater}</span>
                             {item.openComments > 0 && (
-                              <span className="swarm-chip is-warn swarm-tnum" title={`${item.openComments} 条未解决评论`}>
+                              <span className="swarm-chip is-warn swarm-tnum" title={`${item.openComments} open comment${item.openComments === 1 ? '' : 's'}`}>
                                 <MessageSquare size={9} /> {item.openComments}
                               </span>
                             )}
@@ -393,19 +393,19 @@ export function WorkstreamDocsTab({
               <div className="ws-docs-meta">
                 <b title={currentDocMeta.path}>{currentDocMeta.path}</b>
                 <span className="swarm-muted swarm-tnum">
-                  v{currentDocMeta.version} · {formatBytes(currentDocMeta.sizeBytes)} · 更新者 {formatSpaceActorLabel(currentDocMeta.updatedByAgentId, agents)}
+                  v{currentDocMeta.version} · {formatBytes(currentDocMeta.sizeBytes)} · updated by {formatSpaceActorLabel(currentDocMeta.updatedByAgentId, agents)}
                 </span>
               </div>
               <div className="ws-docs-actions">
                 {isText && (
-                  <div className="swarm-segmented" role="tablist" aria-label="文档预览模式">
+                  <div className="swarm-segmented" role="tablist" aria-label="Document view">
                     {isMarkdown && (
                       <button type="button" role="tab" aria-selected={previewMode === 'render'} className={previewMode === 'render' ? 'is-active' : ''} onClick={() => setPreviewMode('render')}>
-                        预览
+                        Preview
                       </button>
                     )}
                     <button type="button" role="tab" aria-selected={previewMode === 'raw'} className={previewMode === 'raw' ? 'is-active' : ''} onClick={() => setPreviewMode('raw')}>
-                      <Code2 size={11} /> 源码
+                      <Code2 size={11} /> Source
                     </button>
                     {hasVersions && (
                       <button type="button" role="tab" aria-selected={previewMode === 'diff'} className={previewMode === 'diff' ? 'is-active' : ''} onClick={() => setPreviewMode('diff')}>
@@ -416,9 +416,9 @@ export function WorkstreamDocsTab({
                 )}
                 {isImage && (
                   <div className="ws-docs-zoom">
-                    <button type="button" className="swarm-mini-btn" aria-label="缩小" onClick={() => setZoom((z) => Math.max(0.25, +(z - 0.25).toFixed(2)))}><ZoomOut size={11} /></button>
+                    <button type="button" className="swarm-mini-btn" aria-label="Zoom out" onClick={() => setZoom((z) => Math.max(0.25, +(z - 0.25).toFixed(2)))}><ZoomOut size={11} /></button>
                     <button type="button" className="swarm-mini-btn swarm-tnum" onClick={() => setZoom(1)}>{Math.round(zoom * 100)}%</button>
-                    <button type="button" className="swarm-mini-btn" aria-label="放大" onClick={() => setZoom((z) => Math.min(3, +(z + 0.25).toFixed(2)))}><ZoomIn size={11} /></button>
+                    <button type="button" className="swarm-mini-btn" aria-label="Zoom in" onClick={() => setZoom((z) => Math.min(3, +(z + 0.25).toFixed(2)))}><ZoomIn size={11} /></button>
                   </div>
                 )}
                 <button
@@ -427,14 +427,14 @@ export function WorkstreamDocsTab({
                   aria-expanded={commentsOpen}
                   onClick={() => setCommentsOpen((v) => !v)}
                 >
-                  <MessageSquare size={11} /> 评论 {openComments.length > 0 ? `(${openComments.length})` : docComments.length > 0 ? `(${docComments.length})` : ''}
+                  <MessageSquare size={11} /> Comments {openComments.length > 0 ? `(${openComments.length})` : docComments.length > 0 ? `(${docComments.length})` : ''}
                 </button>
                 {loaded?.localPath && (
-                  <button type="button" className="swarm-mini-btn" onClick={handleOpenLocal} title="用系统默认程序打开">
-                    <ExternalLink size={11} /> 打开
+                  <button type="button" className="swarm-mini-btn" onClick={handleOpenLocal} title="Open with the default app">
+                    <ExternalLink size={11} /> Open
                   </button>
                 )}
-                <button type="button" className="swarm-mini-btn" onClick={handleExport} title="导出文件">
+                <button type="button" className="swarm-mini-btn" onClick={handleExport} title="Export file">
                   <Download size={11} />
                 </button>
               </div>
@@ -442,21 +442,21 @@ export function WorkstreamDocsTab({
           )}
 
           <div className="ws-docs-viewport" ref={previewRef}>
-            {loading && <div className="swarm-empty">正在读取文档…</div>}
+            {loading && <div className="swarm-empty">Loading document…</div>}
             {!loading && loadError && <div className="swarm-banner">{loadError}</div>}
             {!loading && !loadError && loaded && (
               <>
                 {isText && previewMode === 'diff' && diffLines ? (
                   <div className="ws-docs-diff-wrap">
                     <div className="ws-docs-diff-bar">
-                      <span>对比历史版本：</span>
+                      <span>Compare with version:</span>
                       <select
-                        aria-label="选择历史版本"
+                        aria-label="Choose a previous version"
                         value={diffLines.baseVersion}
                         onChange={(e) => setDiffBaseVersion(Number(e.target.value))}
                       >
                         {loaded.versions!.map((v) => (
-                          <option key={v.version} value={v.version}>v{v.version} → 当前 v{loaded.doc.version}</option>
+                          <option key={v.version} value={v.version}>v{v.version} → current v{loaded.doc.version}</option>
                         ))}
                       </select>
                     </div>
@@ -487,24 +487,24 @@ export function WorkstreamDocsTab({
                     <FileArchive size={28} />
                     <h4>{loaded.doc.path}</h4>
                     <dl className="ws-td-props">
-                      <div><dt>类型</dt><dd><code>{loaded.doc.mime}</code></dd></div>
-                      <div><dt>大小</dt><dd className="swarm-tnum">{formatBytes(loaded.doc.sizeBytes)}</dd></div>
-                      <div><dt>版本</dt><dd className="swarm-tnum">v{loaded.doc.version}</dd></div>
+                      <div><dt>Type</dt><dd><code>{loaded.doc.mime}</code></dd></div>
+                      <div><dt>Size</dt><dd className="swarm-tnum">{formatBytes(loaded.doc.sizeBytes)}</dd></div>
+                      <div><dt>Version</dt><dd className="swarm-tnum">v{loaded.doc.version}</dd></div>
                       <div><dt>SHA-256</dt><dd><code>{loaded.doc.sha256.slice(0, 16)}…</code></dd></div>
-                      <div><dt>更新者</dt><dd>{formatSpaceActorLabel(loaded.doc.updatedByAgentId, agents)}</dd></div>
-                      <div><dt>更新时间</dt><dd className="swarm-tnum">{new Date(loaded.doc.updatedAt).toLocaleString()}</dd></div>
+                      <div><dt>Updated by</dt><dd>{formatSpaceActorLabel(loaded.doc.updatedByAgentId, agents)}</dd></div>
+                      <div><dt>Updated</dt><dd className="swarm-tnum">{new Date(loaded.doc.updatedAt).toLocaleString()}</dd></div>
                     </dl>
                     <div className="ws-docs-binary-actions">
                       {loaded.localPath && (
                         <button type="button" className="swarm-btn is-primary" onClick={handleOpenLocal}>
-                          <ExternalLink size={12} /> 在本地打开
+                          <ExternalLink size={12} /> Open locally
                         </button>
                       )}
                       <button type="button" className="swarm-btn" onClick={handleExport}>
-                        <Download size={12} /> 导出副本
+                        <Download size={12} /> Export a copy
                       </button>
                       <button type="button" className="swarm-btn" onClick={() => void handleCopyPath()}>
-                        <Copy size={12} /> 复制路径
+                        <Copy size={12} /> Copy path
                       </button>
                     </div>
                   </div>
@@ -515,9 +515,9 @@ export function WorkstreamDocsTab({
 
           {/* Comment drawer */}
           {commentsOpen && currentDocMeta && (
-            <section className="ws-docs-comments" aria-label="文档评论">
+            <section className="ws-docs-comments" aria-label="Document comments">
               <header className="ws-docs-comments-head">
-                <b>文档评论（未解决 {openComments.length} / 共 {docComments.length}）</b>
+                <b>Comments ({openComments.length} open / {docComments.length} total)</b>
                 <span className="swarm-spacer" />
                 {openComments.length > 0 && (
                   <button
@@ -525,19 +525,19 @@ export function WorkstreamDocsTab({
                     className="swarm-btn is-primary"
                     disabled={readOnly || dispatchingId !== null}
                     onClick={() => void handleDispatchComments()}
-                    title="触发 P0 高优先级唤醒，让 Orchestrator 处理当前文档全部未解决评论"
+                    title="Wake the orchestrator at P0 priority to handle every open comment on this document"
                   >
-                    <Send size={11} /> {dispatchingId === '__all__' ? '派发中…' : '派发给 Orchestrator 处理评论'}
+                    <Send size={11} /> {dispatchingId === '__all__' ? 'Sending…' : 'Send open comments to the orchestrator'}
                   </button>
                 )}
               </header>
 
               <div className="ws-docs-comment-list">
-                {docComments.length === 0 && <p className="swarm-muted ws-td-hint">还没有批注，可在下方添加。</p>}
+                {docComments.length === 0 && <p className="swarm-muted ws-td-hint">No comments yet. Add one below.</p>}
                 {openComments.map((c) => (
                   <article key={c.id} className="ws-docs-comment">
                     <header>
-                      <b>{c.author === 'user' ? '你' : `@${c.author}`}</b>
+                      <b>{c.author === 'user' ? 'You' : `@${c.author}`}</b>
                       {c.anchorText && <span className="swarm-chip">「{c.anchorText}」</span>}
                       <span className="swarm-spacer" />
                       <span className="swarm-muted swarm-tnum">{new Date(c.createdAt).toLocaleString()}</span>
@@ -550,7 +550,7 @@ export function WorkstreamDocsTab({
                         disabled={readOnly}
                         onClick={() => void handleResolveComment(c.id)}
                       >
-                        <Check size={11} /> 标记已解决
+                        <Check size={11} /> Resolve
                       </button>
                       <button
                         type="button"
@@ -558,21 +558,21 @@ export function WorkstreamDocsTab({
                         disabled={readOnly || dispatchingId !== null}
                         onClick={() => void handleDispatchComments(c.id)}
                       >
-                        <Send size={11} /> 派发给 Orchestrator
+                        <Send size={11} /> Send to orchestrator
                       </button>
                     </footer>
                   </article>
                 ))}
                 {resolvedComments.length > 0 && (
                   <details className="ws-docs-resolved">
-                    <summary className="swarm-muted">已解决评论 ({resolvedComments.length})</summary>
+                    <summary className="swarm-muted">Resolved comments ({resolvedComments.length})</summary>
                     {resolvedComments.map((c) => (
                       <article key={c.id} className="ws-docs-comment is-resolved">
                         <header>
-                          <b>{c.author === 'user' ? '你' : `@${c.author}`}</b>
+                          <b>{c.author === 'user' ? 'You' : `@${c.author}`}</b>
                           {c.anchorText && <span className="swarm-chip">「{c.anchorText}」</span>}
                           <span className="swarm-spacer" />
-                          <span className="swarm-chip is-auto">已解决</span>
+                          <span className="swarm-chip is-auto">Resolved</span>
                         </header>
                         <p>{c.body}</p>
                       </article>
@@ -585,14 +585,14 @@ export function WorkstreamDocsTab({
                 <input
                   value={commentAnchor}
                   disabled={readOnly}
-                  placeholder="可选：引用段落或标题锚点"
+                  placeholder="Optional: quote a passage or heading anchor"
                   onChange={(e) => setCommentAnchor(e.target.value)}
                 />
                 <textarea
                   rows={2}
                   value={commentBody}
                   disabled={readOnly}
-                  placeholder={readOnly ? '当前快照只读，不能添加批注' : '输入文档批注或修改建议…'}
+                  placeholder={readOnly ? 'This snapshot is read-only, so comments are disabled' : 'Add a comment or suggested change…'}
                   onChange={(e) => setCommentBody(e.target.value)}
                 />
                 <div className="ws-docs-comment-form-actions">
@@ -603,7 +603,7 @@ export function WorkstreamDocsTab({
                     disabled={readOnly || commentBusy || !commentBody.trim()}
                     onClick={() => void handleAddComment(false)}
                   >
-                    仅保存批注
+                    Save comment
                   </button>
                   <button
                     type="button"
@@ -611,7 +611,7 @@ export function WorkstreamDocsTab({
                     disabled={readOnly || commentBusy || !commentBody.trim()}
                     onClick={() => void handleAddComment(true)}
                   >
-                    <Send size={11} /> 添加并派发给 Orchestrator
+                    <Send size={11} /> Add and send to orchestrator
                   </button>
                 </div>
               </div>

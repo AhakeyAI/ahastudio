@@ -10,13 +10,28 @@ import {
   type CSSProperties,
   type ReactElement,
 } from 'react';
-import { Bot, Columns2, FolderTree, GitBranch, GitFork, ListTodo, Maximize2, Minimize2, Network, PanelRightClose, RefreshCw, X } from 'lucide-react';
+import {
+  Bot, ClipboardList, FileText, FolderTree, GitBranch, GitFork, ListTodo, Maximize2, MessagesSquare, Minimize2, Network,
+  PanelRightClose, Plus, RefreshCw, X,
+} from 'lucide-react';
 import { buildTreeDecorations } from '../lib/git-panel-model';
 import { isGitStatusEqual } from '../lib/git-status-equality';
 import { gitViewTargetLabel, resolveGitView, type GitViewTarget } from '../lib/git-view-target';
 import { swarmClient, type SwarmDetail } from '../lib/swarm-client';
 import { workstreamClient } from '../lib/workstream-client';
-import { overviewAttentionBadgeCount } from '../lib/workstream-panel-model';
+import { isAgentWaitingOnYou, overviewAttentionBadgeCount } from '../lib/workstream-panel-model';
+import {
+  RIGHT_PANEL_TOOL_META,
+  closeTool,
+  isPinnedTool,
+  launcherItems,
+  loadOpenTools,
+  openTool,
+  saveOpenTools,
+  toolForView,
+  viewForTool,
+  type RightPanelToolId,
+} from '../lib/right-panel-tabs-model';
 import type { GitStatusResult, SwarmMemberView, WorkstreamAgentView, WorkstreamTask } from '../types';
 import { GitChangesPanel } from './GitChangesPanel';
 import { GitWorktreesPanel, type WorktreeHostActions } from './GitWorktreesPanel';
@@ -29,7 +44,29 @@ import { SwarmPanel, type SwarmPanelTab, type WorkstreamPanelRequest } from './s
 import { WorkstreamTaskDetailTab } from './workstream/WorkstreamTaskDetailTab';
 import { WorkspaceFilesPanel } from './WorkspaceFilesPanel';
 import './workspace-right-panel.css';
-import { SpinnerFrame } from './ui';
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger, SpinnerFrame } from './ui';
+
+const TOOL_ICONS: Record<RightPanelToolId, ReactElement> = {
+  agents: <Bot size={14} />,
+  tasks: <ClipboardList size={14} />,
+  graph: <Network size={14} />,
+  board: <MessagesSquare size={14} />,
+  docs: <FileText size={14} />,
+  changes: <GitBranch size={14} />,
+  files: <FolderTree size={14} />,
+  worktrees: <GitFork size={14} />,
+};
+
+const LAUNCHER_ICONS: Record<RightPanelToolId, ReactElement> = {
+  agents: <Bot size={17} />,
+  tasks: <ClipboardList size={17} />,
+  graph: <Network size={17} />,
+  board: <MessagesSquare size={17} />,
+  docs: <FileText size={17} />,
+  changes: <GitBranch size={17} />,
+  files: <FolderTree size={17} />,
+  worktrees: <GitFork size={17} />,
+};
 
 export type RightPanelTab = 'changes' | 'files' | 'worktrees' | 'swarm';
 
@@ -193,6 +230,7 @@ export function WorkspaceRightPanel({
   const [requestedSwarm, setRequestedSwarm] = useState<string | null>(null);
   const [panelRequest, setPanelRequest] = useState<WorkstreamPanelRequest | null>(null);
   const [swarmSubTab, setSwarmSubTab] = useState<SwarmPanelTab>('overview');
+  const [openTools, setOpenTools] = useState<RightPanelToolId[]>(() => loadOpenTools(typeof localStorage === 'undefined' ? null : localStorage));
   const [selectedTask, setSelectedTask] = useState<{ workstreamId: string; taskId: string } | null>(null);
   const panelNonceRef = useRef(0);
   const lastConsumedSwarmNonceRef = useRef<number | null>(null);
@@ -542,6 +580,61 @@ export function WorkspaceRightPanel({
     ? resolvedDetailTabs.find((entry) => entry.tab.key === activeDetailKey) ?? null
     : null;
 
+  // Workstream mode: one strip of tool tabs (pinned Agents / Tasks / Graph plus tools opened from [+]).
+  const activeTool: RightPanelToolId | null = workstreamsEnabled && !shownDetail ? toolForView(tab, swarmSubTab) : null;
+  // Workstreams open on Agents (Factory default) unless something already navigated to another view.
+  const workstreamDefaultApplied = useRef(false);
+  useEffect(() => {
+    if (!workstreamsEnabled || workstreamDefaultApplied.current) return;
+    workstreamDefaultApplied.current = true;
+    setSwarmSubTab((sub) => (sub === 'overview' ? 'members' : sub));
+  }, [workstreamsEnabled]);
+  useEffect(() => {
+    if (!workstreamsEnabled) return;
+    const shown = toolForView(tab, swarmSubTab);
+    setOpenTools((prev) => (prev.includes(shown) ? prev : openTool(prev, shown)));
+  }, [workstreamsEnabled, tab, swarmSubTab]);
+  useEffect(() => {
+    saveOpenTools(typeof localStorage === 'undefined' ? null : localStorage, openTools);
+  }, [openTools]);
+
+  const selectTool = (id: RightPanelToolId) => {
+    setOpenTools((prev) => openTool(prev, id));
+    setActiveDetailKey(null);
+    const { view, sub } = viewForTool(id);
+    if (sub) setSwarmSubTab(sub);
+    onTabChange(view);
+  };
+  const closeToolTab = (id: RightPanelToolId) => {
+    const next = closeTool(openTools, id, activeTool);
+    setOpenTools(next.open);
+    if (next.active) selectTool(next.active);
+  };
+
+  const wsAgentCounts = useMemo(() => {
+    const agents = workstreamsEnabled ? wsState.snapshot?.agents ?? [] : [];
+    const live = agents.filter((a) => !a.archived && a.role !== 'orchestrator');
+    return { waiting: live.filter(isAgentWaitingOnYou).length, running: live.filter((a) => a.status === 'running').length };
+  }, [workstreamsEnabled, wsState.snapshot]);
+  const openTaskCount = workstreamsEnabled
+    ? (wsState.snapshot?.tasks ?? []).filter((t) => t.status !== 'done' && t.status !== 'canceled').length
+    : 0;
+  const toolBadges: Partial<Record<RightPanelToolId, { count: number; warn?: boolean; live?: boolean }>> = {
+    agents: wsAgentCounts.waiting > 0
+      ? { count: wsAgentCounts.waiting, warn: true }
+      : { count: wsAgentCounts.running, live: true },
+    tasks: { count: openTaskCount, warn: wsAttention > 0 },
+    changes: { count: changeCount },
+  };
+  const activeWorkstream = workstreamsEnabled
+    ? wsState.snapshot?.workstreams.find((w) => w.id === wsState.snapshot?.activeWorkstreamId) ?? null
+    : null;
+  const toolTitles: Partial<Record<RightPanelToolId, string>> = {
+    agents: wsAgentCounts.waiting > 0 ? `Agents · ${wsAgentCounts.waiting} waiting on you` : `Agents · ${wsAgentCounts.running} running`,
+    tasks: activeWorkstream
+      ? `Tasks · ${activeWorkstream.title}${activeWorkstream.goal ? `\n${activeWorkstream.goal}` : ''}${wsAttention > 0 ? `\n${wsAttention} need your attention` : ''}`
+      : 'Tasks',
+  };
   const wide = width >= Math.min(RIGHT_PANEL_MAX_WIDTH, clampRightPanelWidth(RIGHT_PANEL_MAX_WIDTH)) - 4;
   const toggleWide = () => {
     if (wide) {
@@ -644,7 +737,7 @@ export function WorkspaceRightPanel({
   const showPreview = tab !== 'swarm' && Boolean(preview && previewFilesRoot);
   const previewRoot = preview?.kind === 'file' ? preview.rootPath : (previewGitRoot ?? previewFilesRoot ?? '');
 
-  const tabs: Array<{
+  const legacyTabs: Array<{
     id: RightPanelTab;
     label: string;
     icon: ReactElement;
@@ -652,18 +745,18 @@ export function WorkspaceRightPanel({
     badgeWarn?: boolean;
     disabled?: boolean;
   }> = [
-    { id: 'changes', label: '变更', icon: <GitBranch size={13} />, badge: changeCount || undefined, disabled: !isRepo && !gitTarget },
-    { id: 'files', label: '文件', icon: <FolderTree size={13} /> },
-    { id: 'worktrees', label: '工作树', icon: <GitFork size={13} />, disabled: !isRepo && !gitTarget },
+    { id: 'changes', label: 'Changes', icon: <GitBranch size={14} />, badge: changeCount || undefined, disabled: !isRepo && !gitTarget },
+    { id: 'files', label: 'Files', icon: <FolderTree size={14} /> },
+    { id: 'worktrees', label: 'Worktrees', icon: <GitFork size={14} />, disabled: !isRepo && !gitTarget },
     {
       id: 'swarm',
-      label: workstreamsEnabled ? '工作流' : 'Swarm',
-      icon: <Network size={13} />,
+      label: 'Swarm',
+      icon: <Network size={14} />,
       badge: workflowBadge || undefined,
       badgeWarn: workflowBadgeWarn,
     },
   ];
-
+  const showRefresh = tab !== 'swarm' || !workstreamsEnabled;
   let body: ReactElement;
   if (tab === 'swarm') {
     if (shownDetail?.kind === 'swarm-member') {
@@ -860,38 +953,71 @@ export function WorkspaceRightPanel({
         onDoubleClick={() => onWidthChange(360, true)}
       />
       <header className="wrp-header">
-        <div className="wrp-tabs" role="tablist">
-          {tabs.map((item) => (
-            <button
-              key={item.id}
-              type="button"
-              role="tab"
-              aria-selected={tab === item.id && !(item.id === 'swarm' && shownDetail)}
-              className={tab === item.id && !(item.id === 'swarm' && shownDetail) ? 'is-active' : ''}
-              disabled={item.disabled}
-              title={
-                item.disabled
-                  ? '当前目录不是 Git 仓库'
-                  : item.label
-              }
-              onClick={() => {
-                if (item.id === 'swarm') setActiveDetailKey(null);
-                onTabChange(item.id);
-              }}
-            >
-              {item.icon}
-              <span>{item.label}</span>
-              {item.badge !== undefined && (
-                <span className={`wrp-badge ${item.badgeWarn ? 'is-warn' : ''}`}>
-                  {item.badge > 999 ? '999+' : item.badge}
-                </span>
-              )}
-            </button>
-          ))}
+        <div className="wrp-tabs" role="tablist" aria-label="Right panel tabs">
+          {workstreamsEnabled
+            ? openTools.map((id) => {
+                const meta = RIGHT_PANEL_TOOL_META[id];
+                const selected = activeTool === id;
+                const disabled = (id === 'changes' || id === 'worktrees') && !isRepo && !gitTarget;
+                const badge = toolBadges[id];
+                const closable = !isPinnedTool(id);
+                return (
+                  <span key={id} className={`wrp-tab${selected ? ' is-active' : ''}${closable ? ' is-closable' : ''}`}>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={selected}
+                      disabled={disabled}
+                      title={disabled ? 'Not a Git repository' : toolTitles[id] ?? meta.label}
+                      onClick={() => selectTool(id)}
+                    >
+                      {TOOL_ICONS[id]}
+                      <span className="wrp-tab-label">{meta.label}</span>
+                      {badge && badge.count > 0 && (
+                        <span className={`wrp-tab-count${badge.warn ? ' is-warn' : ''}${badge.live ? ' is-live' : ''}`}>
+                          {badge.live && <i aria-hidden="true" />}
+                          {badge.count > 999 ? '999+' : badge.count}
+                        </span>
+                      )}
+                    </button>
+                    {closable && (
+                      <button type="button" className="wrp-tab-close" aria-label={`Close ${meta.label}`} title={`Close ${meta.label}`} onClick={() => closeToolTab(id)}>
+                        <X size={11} />
+                      </button>
+                    )}
+                  </span>
+                );
+              })
+            : legacyTabs.map((item) => {
+                const selected = tab === item.id && !(item.id === 'swarm' && shownDetail);
+                return (
+                  <span key={item.id} className={`wrp-tab${selected ? ' is-active' : ''}`}>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={selected}
+                      disabled={item.disabled}
+                      title={item.disabled ? 'Not a Git repository' : item.label}
+                      onClick={() => {
+                        if (item.id === 'swarm') setActiveDetailKey(null);
+                        onTabChange(item.id);
+                      }}
+                    >
+                      {item.icon}
+                      <span className="wrp-tab-label">{item.label}</span>
+                      {item.badge !== undefined && (
+                        <span className={`wrp-tab-count${item.badgeWarn ? ' is-warn' : ''}`}>
+                          {item.badge > 999 ? '999+' : item.badge}
+                        </span>
+                      )}
+                    </button>
+                  </span>
+                );
+              })}
           {resolvedDetailTabs.map((entry) => {
             const selected = shownDetail?.tab.key === entry.tab.key;
             return (
-              <span key={entry.tab.key} className={`wrp-member-tab${selected ? ' is-active' : ''}`}>
+              <span key={entry.tab.key} className={`wrp-tab is-detail is-closable${selected ? ' is-active' : ''}`}>
                 <button
                   type="button"
                   role="tab"
@@ -903,47 +1029,74 @@ export function WorkspaceRightPanel({
                     onTabChange('swarm');
                   }}
                 >
-                  {entry.icon === 'task' ? <ListTodo size={13} /> : <Bot size={13} />}
-                  <span>{entry.label}</span>
+                  {entry.icon === 'task' ? <ListTodo size={14} /> : <Bot size={14} />}
+                  <span className="wrp-tab-label">{entry.label}</span>
                 </button>
-                <button type="button" className="wrp-member-tab-close" aria-label={`关闭 ${entry.label}`} onClick={() => closeDetailTab(entry.tab.key)}>
+                <button type="button" className="wrp-tab-close" aria-label={`Close ${entry.label}`} title={`Close ${entry.label}`} onClick={() => closeDetailTab(entry.tab.key)}>
                   <X size={11} />
                 </button>
               </span>
             );
           })}
+          {workstreamsEnabled && (
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <button type="button" className="wrp-add-tab" aria-label="Open a panel tab" title="Open a panel tab">
+                  <Plus size={15} />
+                </button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="start" sideOffset={6} className="wrp-launcher">
+                {launcherItems(openTools, { gitAvailable: isRepo || Boolean(gitTarget) }).map((item) => (
+                  <DropdownMenuItem
+                    key={item.id}
+                    className="wrp-launcher-item"
+                    disabled={item.disabled}
+                    onSelect={() => selectTool(item.id)}
+                  >
+                    <span className="wrp-launcher-icon" aria-hidden="true">{LAUNCHER_ICONS[item.id]}</span>
+                    <span className="wrp-launcher-text">
+                      <strong>{item.label}</strong>
+                      <small>{item.disabled ? 'Open a Git repository to use this' : item.description}</small>
+                    </span>
+                    {item.open && <span className="wrp-launcher-open">OPEN</span>}
+                  </DropdownMenuItem>
+                ))}
+              </DropdownMenuContent>
+            </DropdownMenu>
+          )}
         </div>
+        {showRefresh && (
+          <button
+            type="button"
+            className="wrp-header-btn"
+            title="Refresh"
+            aria-label="Refresh"
+            onClick={() => {
+              if (tab === 'swarm') {
+                void swarmClient.refreshList();
+                if (workstreamsEnabled) void workstreamClient.refresh();
+              } else {
+                scheduleRefresh(true);
+              }
+            }}
+          >
+            <SpinnerFrame spinning={targetMode ? targetLoading : loading}><RefreshCw size={13} /></SpinnerFrame>
+          </button>
+        )}
         <button
           type="button"
           className="wrp-header-btn"
-          title={wide ? '还原面板宽度' : '宽屏展开'}
-          aria-label={wide ? '还原面板宽度' : '宽屏展开'}
+          title={wide ? 'Restore panel width' : 'Maximize panel'}
+          aria-label={wide ? 'Restore panel width' : 'Maximize panel'}
           aria-pressed={wide}
           onClick={toggleWide}
         >
-          {wide ? <PanelRightClose size={13} /> : <Columns2 size={13} />}
+          {wide ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
         </button>
-        <button
-          type="button"
-          className="wrp-header-btn"
-          title="刷新"
-          aria-label="刷新"
-          onClick={() => {
-            if (tab === 'swarm') {
-              void swarmClient.refreshList();
-              if (workstreamsEnabled) void workstreamClient.refresh();
-            } else {
-              scheduleRefresh(true);
-            }
-          }}
-        >
-          <SpinnerFrame spinning={targetMode ? targetLoading : loading}><RefreshCw size={13} /></SpinnerFrame>
+        <button type="button" className="wrp-header-btn" title="Close panel (Ctrl+Shift+G)" aria-label="Close panel" onClick={onClose}>
+          <PanelRightClose size={15} />
         </button>
-        <button type="button" className="wrp-header-btn" title="关闭面板 (Ctrl+Shift+G)" aria-label="关闭面板" onClick={onClose}>
-          <X size={14} />
-        </button>
-      </header>
-      <div
+      </header>      <div
         ref={bodyRef}
         className={`wrp-body ${showPreview ? 'has-preview' : ''} ${showPreview && previewMax ? 'is-preview-max' : ''}`}
         style={{ '--wrp-split': String(splitRef.current) } as CSSProperties}
