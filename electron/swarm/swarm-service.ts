@@ -884,6 +884,7 @@ export class SwarmService {
     this.delivering.add(memberId);
     let seqs: number[] = [];
     let failed = false;
+    let retry = false;
     try {
       const policy = this.driverPolicy(session, member);
       const unsupported = policy === 'read-only' ? headlessWorkerSupportError(member.cliId, policy) : null;
@@ -908,6 +909,12 @@ export class SwarmService {
       rt ??= await this.startDriver(session, member);
       // A kill that began while the driver was starting owns the worktree now.
       if (this.gitHeld.has(memberId) || this.store.getMember(memberId)?.state === 'killed') return;
+      // The ceiling may have dropped while the driver opened: never hand a new turn to a wider runtime.
+      if (this.runtimeIsStale(member, rt)) {
+        await this.stopRuntime(memberId);
+        retry = true;
+        return;
+      }
       seqs = [...member.pendingWakeSeqs];
       const turnKey = `${member.id}:${member.turnCount + 1}:${randomUUID().slice(0, 8)}`;
       const prompt = this.composePrompt(session, member, seqs, rt.needsPreamble);
@@ -924,6 +931,18 @@ export class SwarmService {
       const timeline = this.timelineFor(member);
       timeline.beginTurn({ dispatchId: turnKey, prompt, origin: 'system' });
       await this.store.flushDurable();
+      if (this.runtimeIsStale(member, rt)) {
+        // Lowered while the turn was being persisted: put the wake back and reopen under the new tier.
+        timeline.endActiveTurn('interrupted', 'ceiling changed before the turn started');
+        this.store.runMutation(() => {
+          if (rt.turnKey === turnKey) rt.turnKey = null;
+          if (member.state === 'working') member.state = 'waiting';
+          member.pendingWakeSeqs = [...new Set([...seqs, ...member.pendingWakeSeqs])];
+        });
+        await this.stopRuntime(memberId);
+        retry = true;
+        return;
+      }
       const delivery = await rt.driver.startTurn({ turnKey, prompt });
       if (delivery.status === 'accepted') {
         // Only the coordinator or the person can wake an unknown-outcome member, so this turn is their decision.
@@ -954,8 +973,15 @@ export class SwarmService {
     } finally {
       this.delivering.delete(memberId);
       const fresh = this.store.getMember(memberId);
-      if (fresh && fresh.state === 'waiting' && fresh.pendingWakeSeqs.length > 0 && !failed) this.pump(memberId);
+      if (fresh && fresh.state !== 'killed' && fresh.pendingWakeSeqs.length > 0 && (retry || (fresh.state === 'waiting' && !failed))) this.pump(memberId);
     }
+  }
+
+  /** The runtime was opened under a different tier or network than the member's latest ceiling allows. */
+  private runtimeIsStale(member: SwarmMember, rt: MemberRuntime): boolean {
+    const latest = this.store.getSession(member.swarmId);
+    if (!latest) return true;
+    return rt.policy !== this.driverPolicy(latest, member) || rt.network !== memberNetwork(latest, member);
   }
 
   private composePrompt(session: SwarmSession, member: SwarmMember, seqs: readonly number[], withPreamble: boolean): string {
