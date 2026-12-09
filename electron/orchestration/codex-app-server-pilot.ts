@@ -609,9 +609,14 @@ export class CodexAppServerPilot implements AgentSessionDriver {
   requiresRelaunchForPermission(state: AgentPermissionState): boolean {
     const wanted = codexPermissionPolicy(this.clamp(state).state, this.scope);
     if (!wanted) return this.appliedPolicy !== null;
-    if (!this.threadId || this.scope !== 'direct' || wanted.approvalsReviewer !== 'auto_review') return false;
+    if (!this.omitsAutoSandbox(wanted)) return false;
     if (this.projectedAutoSandbox) return false;
     return this.appliedPolicy?.sandbox !== 'workspace-write';
+  }
+
+  /** Only writable direct auto may leave sandbox compilation to Codex; read-only and full stay explicit. */
+  private omitsAutoSandbox(policy: CodexPermissionPolicy | null | undefined): boolean {
+    return Boolean(this.threadId) && this.scope === 'direct' && policy?.approvalsReviewer === 'auto_review' && policy.sandbox === 'workspace-write';
   }
 
   async settlePermissionTransition(): Promise<boolean> {
@@ -730,7 +735,7 @@ export class CodexAppServerPilot implements AgentSessionDriver {
     // A turn may narrow the scope to a sandboxed worker, never widen it.
     if (executionScope === 'sandboxed-worker') this.scope = 'sandboxed-worker';
     const requested = permission || policy ? permissionStateFrom({ permission, policy }) : this.requestedPermission;
-    if (this.scope === 'direct' && this.threadCwd && codexPermissionPolicy(this.clamp(requested).state, this.scope)?.approvalsReviewer === 'auto_review') {
+    if (this.threadCwd && this.omitsAutoSandbox(codexPermissionPolicy(this.clamp(requested).state, this.scope))) {
       await this.readAutoSandbox(this.threadCwd);
     }
     if (this.requiresRelaunchForPermission(requested)) {

@@ -317,3 +317,31 @@ test('direct auto never inherits a wider thread sandbox when Codex config is not
   }
   assert.equal(traceReader(join(dir, 'rpc.jsonl'))('turn/start').length, 0);
 });
+
+test('Windows auto + read-only sends an explicit read-only sandbox without relaunching', async (t) => {
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+  t.after(() => Object.defineProperty(process, 'platform', platform));
+  Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+  try {
+    for (const start of ['fresh', 'switched']) {
+      const { manager, launches, sent, info } = setup(t);
+      const session = await manager.create({
+        cwd, policy: start === 'fresh' ? 'read-only' : 'workspace-write', permission: start === 'fresh' ? S('auto', true) : S('auto'),
+      });
+      assert.equal(info(session.id).status, 'idle', start);
+      if (start === 'switched') assert.equal((await manager.setPermission(session.id, S('auto', true))).ok, true);
+      assert.equal((await manager.send(session.id, { text: 'look only' })).status, 'accepted', start);
+      await until(() => info(session.id).status === 'idle');
+      assert.equal(launches.length, 1, `${start}: no relaunch`);
+      assert.equal(sent('thread/start').length, 1, start);
+      assert.equal(sent('thread/resume').length, 0, start);
+      const turns = sent('turn/start');
+      assert.equal(turns.length, 1, start);
+      assert.equal(turns[0].sandboxPolicy.type, 'readOnly', `${start}: explicit read-only sandbox`);
+      assert.equal(turns[0].approvalsReviewer, 'auto_review', start);
+      assert.deepEqual(info(session.id).effectivePermission.effective, S('auto', true), start);
+    }
+  } finally {
+    Object.defineProperty(process, 'platform', platform);
+  }
+});
