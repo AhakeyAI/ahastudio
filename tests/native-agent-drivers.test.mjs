@@ -690,7 +690,9 @@ test('manager: terminal handoff keeps a single writer until the terminal has exi
   await manager.send(grok.id, { text: 'hello' });
   await until(() => manager.list()[0].status === 'idle');
   const handoff = await manager.handoffToTerminal(grok.id);
-  assert.deepEqual(handoff, { ok: true, cliId: 'grok', args: ['--resume', 'prov-1'], cwd: tmpdir() });
+  assert.deepEqual(handoff, {
+    ok: true, cliId: 'grok', args: ['--resume', 'prov-1', '--permission-mode', 'default'], cwd: tmpdir(), notice: null,
+  }, 'the terminal keeps the conversation\'s own permission');
   assert.equal(manager.list()[0].status, 'suspended');
   assert.equal((await manager.send(grok.id, { text: 'from here' })).status, 'not_accepted', 'the native side sends nothing meanwhile');
   assert.equal((await manager.enqueue(grok.id, { text: 'queued from here' })).ok, false, 'enqueue is also blocked while handed off');
@@ -700,6 +702,24 @@ test('manager: terminal handoff keeps a single writer until the terminal has exi
   assert.deepEqual(manager.reclaim(grok.id, () => false), { ok: true });
   assert.equal((await manager.send(grok.id, { text: 'back' })).status, 'accepted');
   assert.equal(log.at(-1).resumeSessionId, 'prov-1', 'taking it back rejoins the same conversation');
+  await manager.dispose();
+});
+
+test('manager: handoff permission flags yield to hand-written custom arguments', async () => {
+  const log = [];
+  const manager = new AgentSessionManager({
+    launch: fakeDriverLaunch(log),
+    agentPermissions: () => ({ defaultChoice: 'ask', withoutAutoChoice: 'ask', overrides: {}, customArgs: { grok: '--permission-mode plan --verbose' } }),
+  });
+  const grok = await manager.create({ cwd: tmpdir(), permission: { permissionMode: 'full-access', readOnly: false }, policy: 'workspace-write', provider: 'grok' });
+  assert.deepEqual(manager.list()[0].permission, { permissionMode: 'full-access', readOnly: false });
+  assert.equal(manager.list()[0].policy, 'full-auto', 'the legacy mirror follows the 5-choice state');
+  assert.equal(log.at(-1).executionScope, 'direct');
+  assert.deepEqual(log.at(-1).permission, { permissionMode: 'full-access', readOnly: false });
+  await manager.send(grok.id, { text: 'hello' });
+  await until(() => manager.list()[0].status === 'idle');
+  const handoff = await manager.handoffToTerminal(grok.id);
+  assert.deepEqual(handoff.args, ['--resume', 'prov-1', '--permission-mode', 'plan', '--verbose']);
   await manager.dispose();
 });
 

@@ -7,6 +7,7 @@ import type { DriverRegistry } from '../agent-drivers/driver-registry.js';
 import { WorkspaceFileSearch } from '../agent-drivers/workspace-file-search.js';
 import type { AgentTurnAttachment } from '../orchestration/agent-session-driver.js';
 import { AGENT_SESSION_ID, type AgentSessionManager } from '../orchestration/agent-session-manager.js';
+import { AGENT_PERMISSION_CHOICES } from '../orchestration/agent-permissions.js';
 import type { CodexCatalog } from '../orchestration/codex-catalog.js';
 import type { CodexRuntimeReport } from '../orchestration/codex-runtime-diagnostics.js';
 import { codexThreadTimeline } from '../orchestration/codex-thread-history.js';
@@ -17,6 +18,9 @@ import { getSettingsWindow, settingsWindowSenderId } from './settings-window.js'
 
 const id = z.string().regex(AGENT_SESSION_ID);
 const policy = z.enum(['read-only', 'workspace-write', 'full-auto']);
+const permission = z.object({
+  permissionMode: z.enum(AGENT_PERMISSION_CHOICES), readOnly: z.boolean(),
+}).strict();
 const optionalName = z.string().trim().min(1).max(200).nullish();
 const absolutePath = z.string().min(1).max(2048).refine((value) => isAbsolute(value), 'Path must be absolute');
 
@@ -38,13 +42,14 @@ const safeFileName = (name: string) =>
 const createSchema = z.object({
   cwd: z.string().min(1).max(1024).optional(),
   provider: z.enum(AGENT_DRIVER_IDS).optional(),
-  policy,
+  policy: policy.optional(),
+  permission: permission.optional(),
   model: optionalName,
   effort: optionalName,
   network: z.boolean().optional(),
-}).strict();
+}).strict().refine((input) => input.policy || input.permission, 'policy or permission is required');
 const sendSchema = z.object({
-  id, text: z.string().max(512_000), policy: policy.optional(), model: optionalName, effort: optionalName,
+  id, text: z.string().max(512_000), policy: policy.optional(), permission: permission.optional(), model: optionalName, effort: optionalName,
   network: z.boolean().optional(), freshContext: z.boolean().optional(),
   attachments: z.array(attachmentSchema).max(MAX_ATTACHMENTS).optional(),
 }).strict().refine((input) => input.text.trim() || input.attachments?.length, 'Message is empty');
@@ -88,6 +93,8 @@ const historySchema = z.object({
 }).strict();
 const openHistorySchema = z.object({ threadId, policy }).strict();
 const archiveSchema = z.object({ threadId, archived: z.boolean() }).strict();
+const setPermissionSchema = z.object({ id, permission }).strict();
+const approveDenialSchema = z.object({ id, denialId: z.string().min(1).max(64) }).strict();
 const respondSchema = z.object({
   id, requestId: z.string().min(1).max(64), allow: z.boolean(), reason: z.string().max(2_000).optional(),
 }).strict();
@@ -103,6 +110,7 @@ const isInside = (root: string, path: string) => {
 const WRITE_CHANNELS: ReadonlySet<string> = new Set([
   'create', 'send', 'enqueue', 'unqueue', 'resume-queue', 'steer', 'interrupt', 'respond', 'answer', 'close',
   'rename', 'handoff', 'reclaim', 'goal', 'reload-tools', 'upload-feedback', 'open-history',
+  'set-permission', 'approve-auto-review-denial',
 ]);
 
 export function registerAgentSessionsIpc(
@@ -120,7 +128,7 @@ export function registerAgentSessionsIpc(
     drivers?: Pick<DriverRegistry, 'list'>;
     /** Opens the terminal pane that continues a handed-off conversation, and tells whether it still runs. */
     terminal?: {
-      open: (input: { cliId: string; args: string[]; cwd: string }) => Promise<{ ptyId: string; cwd?: string }>;
+      open: (input: { cliId: string; args: string[]; cwd: string; notice?: string | null }) => Promise<{ ptyId: string; cwd?: string }>;
       isAlive: (ptyId: string) => boolean;
     };
     /**
@@ -229,7 +237,8 @@ export function registerAgentSessionsIpc(
     }
     return {
       session: await manager.create({
-        cwd, policy: input.policy, model: input.model, effort: input.effort, network: input.network,
+        cwd, policy: input.policy ?? 'workspace-write', model: input.model, effort: input.effort, network: input.network,
+        ...(input.permission ? { permission: input.permission } : {}),
         ...(input.provider ? { provider: input.provider } : {}),
       }),
     };
@@ -304,6 +313,16 @@ export function registerAgentSessionsIpc(
   });
   secure('steer', z.object({ id, expectedTurnId: z.string().min(1).max(200), text: z.string().trim().min(1).max(512_000) }).strict(),
     (input) => manager.steer(input.id, input.expectedTurnId, input.text));
+  secure('set-permission', setPermissionSchema, async (input) => {
+    const result = await manager.setPermission(input.id, input.permission);
+    if (!result.ok) throw new Error(result.error);
+    return { permission: result.permission, effective: result.effective, pending: result.pending };
+  });
+  secure('approve-auto-review-denial', approveDenialSchema, async (input) => {
+    const result = await manager.approveAutoReviewDenial(input.id, input.denialId);
+    if (!result.ok) throw new Error(result.error);
+    return {};
+  });
   secure('interrupt', targetSchema, async (input) => ({ interrupted: await manager.interrupt(input.id) }));
   secure('respond', respondSchema, (input) => {
     if (!manager.respond(input.id, input.requestId, input.allow, input.reason)) throw new Error('这个授权请求已经结束');
@@ -330,7 +349,7 @@ export function registerAgentSessionsIpc(
     if (!handoff.ok) throw new Error(handoff.error);
     let pane: { ptyId: string; cwd?: string };
     try {
-      pane = await terminal.open({ cliId: handoff.cliId, args: handoff.args, cwd: handoff.cwd });
+      pane = await terminal.open({ cliId: handoff.cliId, args: handoff.args, cwd: handoff.cwd, notice: handoff.notice });
     } catch (error) {
       // Nothing took the conversation, so it stays here.
       manager.reclaim(input.id, () => false);

@@ -12,9 +12,16 @@ import {
   type OrchestrationSettings,
 } from './orchestration/orchestration-settings.js';
 
+import {
+  normalizeAgentPermissionsSettings,
+  type AgentPermissionsSettings,
+} from './orchestration/agent-permissions.js';
+
 export {
   normalizeOrchestrationSettings,
+  normalizeAgentPermissionsSettings,
   type OrchestrationSettings,
+  type AgentPermissionsSettings,
 };
 
 export interface VoicePrint {
@@ -43,6 +50,8 @@ export interface Settings {
   xfyunAsr?: XfyunAsrCredentials;
   xfyunAsrEncrypted?: string;
   orchestration?: OrchestrationSettings;
+  /** Agent permissions for terminals and new conversations (5-choice model); absent means Ask. */
+  agentPermissions?: AgentPermissionsSettings;
 }
 
 let cachedSettings: Settings | null = null;
@@ -145,6 +154,10 @@ export function getSettings(): Settings {
   if (migration.settings.orchestration !== undefined) {
     migration.settings.orchestration = normalizeOrchestrationSettings(migration.settings.orchestration);
   }
+  const loadedPermissions = (migration.settings as Settings).agentPermissions;
+  if (loadedPermissions !== undefined) {
+    (migration.settings as Settings).agentPermissions = normalizeAgentPermissionsSettings(loadedPermissions);
+  }
   protectLegacyBackup(file, migration.changed ? raw : undefined);
   if (migration.changed) {
     writeSettingsFile(file, encodeSettingsForDisk(migration.settings));
@@ -167,6 +180,11 @@ export function updateSettings(patch: Partial<Settings>): Settings {
   writeSettingsFile(settingsFilePath(), encodeSettingsForDisk(next));
   cachedSettings = next;
   return cachedSettings;
+}
+
+/** The stored agent permissions, normalized (defaults when never set). */
+export function getAgentPermissions(): AgentPermissionsSettings {
+  return normalizeAgentPermissionsSettings(getSettings().agentPermissions);
 }
 
 export function clearVoicePrint(): Settings {

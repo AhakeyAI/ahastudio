@@ -30,6 +30,7 @@ import {
 } from '../lib/worker-timeline-model';
 import type {
   AgentDriverId,
+  AgentPermissionState,
   AgentSessionInfo,
   AgentSessionPolicy,
   AgentTurnAttachment,
@@ -37,11 +38,16 @@ import type {
 } from '../types';
 import type { FeedbackBannerState } from './agent-session/ComposerBanners';
 import { SessionComposer, type ComposerHandle, type ComposerSlashControl } from './agent-session/SessionComposer';
+import type { ComposerPermissionControl } from './agent-session/ComposerPolicyPicker';
 import { SessionTitle } from './agent-session/SessionTitle';
 import { SessionEmptyState } from './agent-session/SessionEmptyState';
 import { EmptySessionAgentSwitcher } from './launcher/EmptySessionAgentSwitcher';
 import { composerFocusRequests } from '../lib/launch-actions';
-import { launcherCatalog, resolveLaunchPolicy, type LauncherAgent } from '../lib/launcher-catalog';
+import { launcherCatalog, resolveLaunchPermission, type LauncherAgent } from '../lib/launcher-catalog';
+import {
+  permissionStateFrom, samePermissionState, sessionPermissionState, sessionPermissionSupport, toLegacySessionPolicy,
+} from '../lib/agent-permissions';
+import { agentPermissionsClient } from '../lib/agent-permissions-client';
 import { SessionHistoryPanel } from './agent-session/SessionHistoryPanel';
 import { SessionTurnList } from './agent-session/SessionTurnList';
 import { AgentSessionContext } from './agent-session/session-context';
@@ -212,6 +218,35 @@ export function AgentSessionView({
     }
   };
 
+  const sessionsApiForPermission = window.vibeMeet?.agentSessions;
+  const changePermission = useStableCallback(async (next: AgentPermissionState) => {
+    if (!sessionId || !info) return;
+    const setPermission = sessionsApiForPermission?.setPermission;
+    // Older main processes: the legacy tier rides along with the next message instead.
+    if (!setPermission) {
+      setNextPolicy(toLegacySessionPolicy(next.permissionMode, next.readOnly));
+      return;
+    }
+    await run('permission', () => setPermission({ id: sessionId, permission: next }));
+  });
+  const approveAutoReviewDenial = useStableCallback(async (denialId: string) => {
+    const approve = sessionsApiForPermission?.approveAutoReviewDenial;
+    if (!sessionId || !approve) return false;
+    return run('auto-review', () => approve({ id: sessionId, denialId }));
+  });
+  const permissionControl = useMemo<ComposerPermissionControl | null>(() => {
+    if (!direct || !info || !info.capabilities?.permissionModes?.length || !sessionsApiForPermission?.setPermission) return null;
+    return {
+      provider: info.provider,
+      providerLabel: DRIVER_LABELS[info.provider],
+      state: sessionPermissionState(info),
+      support: sessionPermissionSupport(info),
+      effective: info.effectivePermission ?? null,
+      policyNeedsRelaunch: info.capabilities.policyNeedsRelaunch,
+      onChange: (next) => void changePermission(next),
+    };
+  }, [direct, info, sessionsApiForPermission, changePermission]);
+
   const send = useStableCallback(async (text: string, attachments: AgentTurnAttachment[] = [], options?: { freshContext?: boolean }) => {
     if (sessionId) {
       const sessions = window.vibeMeet?.agentSessions;
@@ -339,8 +374,17 @@ export function AgentSessionView({
     try {
       const catalog = await launcherCatalog.ready();
       const capabilities = agent.capabilities ?? catalog.drivers.find((driver) => driver.id === agent.driverId)?.capabilities;
-      const nextPolicy = resolveLaunchPolicy(agent.driverId, capabilities, policy ?? info.policy);
-      const res = await agentSessionClient.create({ cwd: info.cwd, provider: agent.driverId, policy: nextPolicy });
+      const settings = await agentPermissionsClient.ready();
+      // A pick the person made here carries over; otherwise the new agent starts on its own default.
+      const current = nextPolicy
+        ? permissionStateFrom({ policy: nextPolicy })
+        : sessionPermissionState(info);
+      const ownDefault = resolveLaunchPermission(info.provider, info.capabilities, settings).permission;
+      const carried = samePermissionState(current, ownDefault) ? null : current;
+      const launch = resolveLaunchPermission(agent.driverId, capabilities, settings, carried);
+      const res = await agentSessionClient.create({
+        cwd: info.cwd, provider: agent.driverId, policy: launch.policy, permission: launch.permission,
+      });
       if (!res.ok) {
         onNotify?.(res.error);
         return;
@@ -364,7 +408,7 @@ export function AgentSessionView({
     } finally {
       setSwitchingAgent(false);
     }
-  }, [win.workerId, win.id, win.title, info, policy, switchingAgent, onNotify]);
+  }, [win.workerId, win.id, win.title, info, nextPolicy, switchingAgent, onNotify]);
   const [usageLimitsOpen, setUsageLimitsOpen] = useState(false);
   const [usageLimitsRefreshing, setUsageLimitsRefreshing] = useState(false);
   const [feedbackState, setFeedbackState] = useState<FeedbackBannerState | null>(null);
@@ -757,7 +801,9 @@ export function AgentSessionView({
             readOnly={timeline?.readOnly}
             direct={direct}
             {...(queue ? { queue } : {})}
-            {...(direct && policy ? { policy, onPolicyChange: setNextPolicy } : {})}
+            {...(permissionControl ? { permission: permissionControl } : direct && policy ? { policy, onPolicyChange: setNextPolicy } : {})}
+            {...(direct && info?.autoReviewDenial ? { autoReviewDenial: info.autoReviewDenial, onApproveAutoReviewDenial: approveAutoReviewDenial } : {})}
+            {...(busy === 'permission' ? { controlsBusy: true } : {})}
             {...(direct ? {
               ...(caps.network ? { network, onNetworkChange: setNextNetwork } : {}),
               ...(handoff ? { endedText: '会话正在终端中继续，这里暂停发送' } : {}),

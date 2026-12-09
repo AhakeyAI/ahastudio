@@ -826,3 +826,121 @@
   font-size: 11px;
   text-align: right;
 }
+
+/* ----- Agent permissions (AgentPermissionsSettingsSection.tsx) ----- */
+.settings-perm-subrow {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-soft);
+}
+
+.settings-perm-trigger {
+  min-width: 168px;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.settings-perm-trigger-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.settings-perm-menu {
+  width: 300px;
+  max-width: var(--radix-dropdown-menu-content-available-width);
+}
+
+.settings-perm-item {
+  align-items: flex-start;
+  padding-top: 6px;
+  padding-bottom: 6px;
+}
+
+.settings-perm-item-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.settings-perm-item-title {
+  color: var(--text-primary);
+  font-weight: 500;
+}
+
+.settings-perm-item-title.is-warning {
+  color: var(--status-warning-ink);
+}
+
+.settings-perm-item-desc {
+  color: var(--text-secondary);
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: normal;
+}
+
+.settings-perm-notice {
+  margin-top: 14px;
+  max-width: none;
+}
+
+.settings-perm-notice-body {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.settings-perm-notice-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  color: var(--text-secondary);
+}
+
+.settings-perm-row {
+  margin-top: 10px;
+}
+
+.settings-perm-row-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.settings-perm-row-label {
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.settings-perm-args-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 12px;
+}
+
+.settings-perm-args {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.settings-perm-args input {
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+}
+
+.settings-perm-args-warning {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 9px;
+  border-radius: 6px;
+  background: var(--status-warning-soft);
+  color: var(--status-warning-ink);
+  font-size: 12px;
+}

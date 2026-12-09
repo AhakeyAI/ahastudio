@@ -836,6 +836,15 @@ html.handheld .agent-session-view > .aha-crew-overlay { top: 52px; }
 .asv-banner-actions { display: flex; align-items: center; gap: 6px; }
 .asv-banner-input { flex: 1; min-width: 0; height: 26px; padding: 0 9px; border: 1px solid var(--asv-line); border-radius: 7px; background: var(--workspace-bg); color: var(--asv-ink); font-size: 12.5px; box-sizing: border-box; }
 .asv-banner-input:focus { border-color: color-mix(in srgb, var(--workspace-accent) 60%, var(--asv-line)); outline: none; }
+.asv-banner-grow { flex: 1; min-width: 0; }
+.asv-approval-facts { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.asv-approval-flags { display: flex; flex-wrap: wrap; gap: 6px; }
+.asv-approval-flag { display: inline-flex; align-items: center; gap: 4px; height: 20px; padding: 0 7px; border-radius: 999px; font-size: 11.5px; font-weight: 500; }
+.asv-approval-flag.is-person { background: color-mix(in srgb, var(--workspace-accent) 12%, transparent); color: var(--workspace-accent); }
+.asv-approval-flag.is-danger { background: color-mix(in srgb, var(--asv-bad) 13%, transparent); color: var(--asv-bad); }
+.asv-approval-facts .is-sandbox-bypass { padding-left: 8px; border-left: 3px solid var(--asv-bad); }
+.asv-approval-paths { display: flex; flex-direction: column; gap: 2px; margin: 0; padding: 0; list-style: none; font-size: 12px; }
+.asv-approval-paths code { color: var(--asv-ink-2); font-family: var(--asv-mono); overflow-wrap: anywhere; }
 
 /* Queued messages sit just above the input, tucked under its rounded top edge. */
 .asv-queue { margin: 0 14px -12px; padding: 6px 8px 16px; border: 1px solid var(--asv-line); border-bottom: 0; border-radius: 12px 12px 0 0; background: var(--asv-tint); font-size: 12.5px; }
@@ -1347,6 +1356,24 @@ html.handheld .agent-session-view > .aha-crew-overlay { top: 52px; }
   color: var(--workspace-accent);
 }
 .asv-strip-spacer { flex: 1; }
+.agent-session-view .asv-policy.is-static { cursor: default; }
+.agent-session-view .asv-policy-option.is-unsandboxed .asv-pop-row-desc { color: var(--asv-warn); }
+.agent-session-view .asv-perm-badge {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 3px;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  white-space: nowrap;
+  cursor: help;
+}
+.agent-session-view .asv-perm-badge.is-pending { background: color-mix(in srgb, var(--workspace-accent) 12%, transparent); color: var(--workspace-accent); }
+.agent-session-view .asv-perm-badge.is-fallback { background: color-mix(in srgb, var(--asv-warn) 14%, transparent); color: var(--asv-warn); }
+.asv-permission-pop .asv-perm-note { margin-bottom: 4px; color: var(--asv-ink); }
+.asv-permission-pop .asv-perm-note.is-warning { color: var(--asv-warn); }
 
 /* Preserve pill/circle corners when keyboard focus rings appear. */
 .agent-session-view :is(.asv-round-btn, .asv-tool-btn, .asv-composer-ctrl, .asv-composer-actions .asv-usage):focus-visible {

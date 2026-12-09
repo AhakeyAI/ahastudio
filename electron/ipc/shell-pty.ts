@@ -23,6 +23,8 @@ import { parseFileUriPathParts } from '../terminal-daemon/emulation/osc7-file-ur
 import { TerminalRuntimeTracker } from '../terminal-runtime-tracker.js';
 import { inspectLinkedFile } from './linked-file-inspection.js';
 import { isUncOrDevicePath } from '../shared/path-safety.js';
+import { planTerminalPermissionLaunch } from '../orchestration/agent-permissions.js';
+import { getAgentPermissions } from '../store.js';
 
 export { isUncOrDevicePath };
 
@@ -195,6 +197,14 @@ async function safeStatLocalPath(resolvedPath: string): Promise<{ isDirectory: b
   return null;
 }
 
+/** Permission flags (then the person's custom arguments) for a CLI pane the person opens. */
+export function terminalPermissionLaunchArgs(cliId: OrchestrationCliId, settings = getAgentPermissions()) {
+  return planTerminalPermissionLaunch({
+    agent: cliId, settings, platform: process.platform,
+    isRoot: typeof process.getuid === 'function' && process.getuid() === 0, env: [process.env],
+  });
+}
+
 export function registerShellPtyIpc(ctx: IpcContext): {
   sendInput: (ptyId: string, data: string) => Promise<{ ok: boolean; error?: string }> | { ok: boolean; error?: string };
   createPty: (payload: {
@@ -328,7 +338,10 @@ export function registerShellPtyIpc(ctx: IpcContext): {
         });
         cleanupBound = true;
       }
-      const snapshot = await service.create(payload);
+      // A person's CLI pane starts with Settings > Agent permissions; re-attaching ignores the args.
+      const permission = payload.cliId ? terminalPermissionLaunchArgs(payload.cliId) : null;
+      const snapshot = await service.create(permission?.args.length ? { ...payload, extraArgs: permission.args } : payload);
+      if (permission?.notice) console.warn('[shell-pty]', permission.notice.trim());
       if (
         snapshot &&
         typeof snapshot === 'object' &&

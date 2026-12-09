@@ -1,4 +1,5 @@
-import { effectiveMemberPolicy } from './swarm-autonomy.js';
+import type { WorkerAutonomyTier } from '../orchestration/agent-permissions.js';
+import { effectiveMemberPolicy, memberTier } from './swarm-autonomy.js';
 import type { SwarmService } from './swarm-service.js';
 import type { SwarmMember, SwarmPost, SwarmSession } from './swarm-types.js';
 
@@ -16,6 +17,8 @@ export interface SwarmMemberView {
   readOnly: boolean;
   /** The tier the member effectively runs at (`full-auto` = autonomous inside its worktree). */
   policy: 'read-only' | 'workspace-write' | 'full-auto';
+  /** What the member may do without the person: read-only, ask, accept-edits, or autonomous. */
+  tier: WorkerAutonomyTier;
   workspaceMode: SwarmMember['workspaceMode'];
   cwd: string;
   worktreePath: string | null;
@@ -65,6 +68,7 @@ export function memberView(service: SwarmService, member: SwarmMember, timelineH
   const session = service.store.getSession(member.swarmId);
   return {
     policy: session ? effectiveMemberPolicy(session, member) : member.readOnly ? 'read-only' : 'workspace-write',
+    tier: session ? memberTier(session, member) : member.readOnly ? 'read-only' : 'ask',
     id: member.id, name: member.name, roleKind: member.roleKind, state: service.liveState(member), cliId: member.cliId,
     model: member.model, effort: member.effort, readOnly: member.readOnly, workspaceMode: member.workspaceMode, cwd: member.cwd,
     worktreePath: member.worktreePath, branch: member.branch, channels: [...member.channels], brief: member.brief,

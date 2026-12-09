@@ -86,6 +86,16 @@ const api = {
     },
   },
 
+  agentPermissions: {
+    get: () => ipcRenderer.invoke('settings:get-agent-permissions'),
+    set: (settings) => ipcRenderer.invoke('settings:set-agent-permissions', settings),
+    onChanged: (cb) => {
+      const listener = (_event, settings) => cb(settings);
+      ipcRenderer.on('settings:agent-permissions-changed', listener);
+      return () => ipcRenderer.removeListener('settings:agent-permissions-changed', listener);
+    },
+  },
+
   asrAvailable: () => ipcRenderer.invoke('asr:available'),
   startAsrStream: (lang, includePreRoll) =>
     ipcRenderer.invoke('asr:stream-start', { lang, includePreRoll }),
@@ -282,6 +292,8 @@ const api = {
     drivers: () => ipcRenderer.invoke('agent-sessions:drivers', {}),
     handoff: (opts) => ipcRenderer.invoke('agent-sessions:handoff', opts),
     reclaim: (opts) => ipcRenderer.invoke('agent-sessions:reclaim', opts),
+    setPermission: (opts) => ipcRenderer.invoke('agent-sessions:set-permission', opts),
+    approveAutoReviewDenial: (opts) => ipcRenderer.invoke('agent-sessions:approve-auto-review-denial', opts),
     models: (opts) => ipcRenderer.invoke('agent-sessions:models', opts && opts.id ? { id: opts.id } : {}),
     rateLimits: () => ipcRenderer.invoke('agent-sessions:rate-limits', {}),
     skills: (opts) => ipcRenderer.invoke('agent-sessions:skills', opts),

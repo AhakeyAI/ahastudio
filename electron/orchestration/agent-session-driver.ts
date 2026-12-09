@@ -1,5 +1,12 @@
 import type { AgentDriverId } from '../agent-drivers/driver-capabilities.js';
+import type {
+  AgentPermissionState, CodexAutoReviewDenial, EffectivePermissionState, PermissionExecutionScope,
+} from './agent-permissions.js';
 import type { CodexModelOption } from './codex-catalog.js';
+
+export type {
+  AgentPermissionChoice, AgentPermissionMode, AgentPermissionState, EffectivePermissionState, PermissionExecutionScope,
+} from './agent-permissions.js';
 import type { WorkerTimelineEvent } from './worker-timeline.js';
 
 /** The native driver behind a session; stored sessions without one are Codex. */
@@ -8,7 +15,8 @@ export type AgentProvider = AgentDriverId;
 /**
  * How much the agent may do on its own. `read-only` cannot change files; `workspace-write` may edit
  * inside the workspace and asks before leaving it; `full-auto` stays in the same sandbox but never
- * stops to ask. None of them lifts the sandbox.
+ * stops to ask. None of them lifts the sandbox. Kept for callers that predate the 5-choice model
+ * (`AgentPermissionState`); a driver given both uses `permission`.
  */
 export type AgentSessionPolicy = 'read-only' | 'workspace-write' | 'full-auto';
 
@@ -47,6 +55,22 @@ export interface AgentRuntimeRequest {
   /** Files or directories the request reads, when the provider names them. */
   paths?: string[];
   message?: string;
+  /** Producer-named tool title, ANSI-stripped (never trusted to describe the action on its own). */
+  displayName?: string;
+  /** Producer description of the action, ANSI-stripped. */
+  description?: string;
+  /** Why the provider is asking (e.g. Claude `decision_reason`), ANSI-stripped. */
+  decisionReason?: string;
+  /** The path the provider's sandbox blocked, shown first and deduplicated against `paths`. */
+  blockedPath?: string;
+  /** The person's own ask rule that matched, when the provider reports it. */
+  matchedAskRule?: string;
+  /** The command asks to run outside the provider's sandbox: highlighted on the card. */
+  dangerouslyDisableSandbox?: boolean;
+  /** Only the person may answer: host policy never auto-answers it. */
+  personOnly?: boolean;
+  /** A Codex auto-review denial the person may approve once (`thread/approveGuardianDeniedAction`). */
+  guardianDenialEvent?: Record<string, unknown>;
   questions?: AgentQuestion[];
   /** Aborts when the session ends, so a held request stops waiting. */
   signal: AbortSignal;
@@ -97,6 +121,10 @@ export interface AgentSessionEvents {
   onTimeline?: (turnKey: string, event: WorkerTimelineEvent) => void;
   /** Emitted when the provider updates or clears the thread's goal. */
   onGoalChanged?: (goal: AgentSessionGoal | null) => void;
+  /** The driver's requested / effective / running permission changed (picks, fallbacks, reports). */
+  onPermissionStateChanged?: (state: EffectivePermissionState) => void;
+  /** Codex's auto review denied an action; the person may approve one retry of it. */
+  onAutoReviewDenied?: (turnKey: string | null, denial: CodexAutoReviewDenial) => void;
   onExit: (reason: string, exitCode: number | null) => void;
 }
 
@@ -109,6 +137,22 @@ export interface AgentOutputSlice {
   hasMore: boolean;
   alive: boolean;
   exitCode: number | null;
+}
+
+/** How a driver took a permission pick. */
+export type PermissionApplyStatus = 'applied' | 'pending-next-turn' | 'needs-relaunch';
+
+export interface PermissionApplyResult {
+  status: PermissionApplyStatus;
+  state: EffectivePermissionState;
+}
+
+/** Permission fields every `open` / `startTurn` input may carry. */
+export interface DriverPermissionInput {
+  /** The 5-choice state; wins over the legacy `policy` when both are given. */
+  permission?: AgentPermissionState;
+  /** Absent means `sandboxed-worker`: a caller must opt in to unsandboxed full access. */
+  executionScope?: PermissionExecutionScope;
 }
 
 /** One provider conversation, driven over its native protocol instead of a terminal. */
@@ -136,18 +180,34 @@ export interface AgentSessionDriver {
   readonly effectiveEffort?: string | null;
   readonly latestTurnKey: string | null;
 
+  /**
+   * Takes a permission pick for an open conversation: applied live, recorded for the next turn,
+   * or reported as needing a relaunch (the caller then relaunches and resumes).
+   */
+  applyPermissionMode?(state: AgentPermissionState): Promise<PermissionApplyResult>;
+  /** A pick made while `open` is still running; the driver applies it once open settles. */
+  permissionPickedWhileStarting?(state: AgentPermissionState): void;
+  /** The requested / effective / running permission right now. */
+  runningPermissionMode?(): EffectivePermissionState | null;
+  /** True when this pick can only take effect in a new process (resumed on the same conversation). */
+  requiresRelaunchForPermission?(state: AgentPermissionState): boolean;
+  /** Resolves once a pick made mid-turn has settled (true) or could not be (false). */
+  settlePermissionTransition?(): Promise<boolean>;
+  /** Approves one retry of an action Codex's auto review denied; false when unsupported or stale. */
+  approveAutoReviewDenial?(event: Record<string, unknown>): Promise<boolean>;
+
   /** Starts a conversation, or continues `resumeSessionId` where the provider left it. */
   /** `network` lets sandboxed commands reach the network; off unless asked for. */
   /** `developerInstructions` are set on the conversation, e.g. the Coordinator rules in orchestration mode. */
   open(input: {
     cwd: string; model: string | null; effort?: string | null; restoreSavedEffort?: boolean; policy: AgentSessionPolicy; resumeSessionId?: string;
     network?: boolean; developerInstructions?: string;
-  }): Promise<string>;
+  } & DriverPermissionInput): Promise<string>;
   /** `model`, `effort`, `policy`, and `network` apply to this turn and stay in effect for later ones. */
   startTurn(input: {
     turnKey: string; prompt: string; effort?: string | null; model?: string | null; policy?: AgentSessionPolicy;
     network?: boolean; attachments?: readonly AgentTurnAttachment[];
-  }): Promise<TurnDelivery>;
+  } & DriverPermissionInput): Promise<TurnDelivery>;
   /** Asks the provider to stop the running turn; the turn then completes as interrupted. */
   interrupt(): Promise<boolean>;
   /** Adds text to exactly this provider turn, without starting another one on failure. */

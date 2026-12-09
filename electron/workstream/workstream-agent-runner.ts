@@ -36,7 +36,8 @@ import {
   type WorkerTimelineSnapshot,
 } from '../orchestration/worker-timeline.js';
 import { prepareWorkerWorktreePlacement, removeOwnedWorkerWorktree } from '../orchestration/worker-worktree-placement.js';
-import { autonomyProblem, effectiveMemberPolicy, hardBoundaryProblem, memberNetwork } from '../swarm/swarm-autonomy.js';
+import type { WorkerAutonomyTier } from '../orchestration/agent-permissions.js';
+import { autonomyProblem, effectiveMemberPolicy, hardBoundaryProblem, memberNetwork, memberTier } from '../swarm/swarm-autonomy.js';
 import type { SwarmMember, SwarmSession } from '../swarm/swarm-types.js';
 import { workstreamToolsForRole } from './workstream-permissions.js';
 import { ORCHESTRATOR_FORBIDDEN_CLIS, type NewAgentInput, type WorkstreamStore } from './workstream-store.js';
@@ -71,8 +72,13 @@ function autonomyShapes(autonomy: WorkstreamAutonomyConfig, agent: PolicyInputs)
 }
 
 /** The tier a sub-agent works at: the Workstream ceiling, only ever lowered by the agent's `policyCap` (I3). */
+export function resolveAgentTier(autonomy: WorkstreamAutonomyConfig, agent: PolicyInputs): WorkerAutonomyTier {
+  const { session, member } = autonomyShapes(autonomy, agent);
+  return memberTier(session, member);
+}
+
+/** The legacy three-tier view of `resolveAgentTier`. */
 export function resolveAgentPolicy(autonomy: WorkstreamAutonomyConfig, agent: PolicyInputs): AgentSessionPolicy {
-  if (agent.readOnly || autonomy.memberCeiling.policy === 'read-only') return 'read-only';
   const { session, member } = autonomyShapes(autonomy, agent);
   return effectiveMemberPolicy(session, member);
 }
@@ -108,6 +114,8 @@ export interface WorkstreamDriverLaunchSpec {
   cwd: string;
   policy: AgentSessionPolicy;
   network: boolean;
+  /** Sub-agents are always sandboxed workers: never unsandboxed access or a persisted "always" grant. */
+  executionScope: 'sandboxed-worker';
   /** The agent's own Workstream MCP credentials; the token is redacted from everything the driver reports. */
   credentials: { url: string; token: string };
   approvedTools: string[];
@@ -246,10 +254,15 @@ interface AgentRuntime {
 interface HeldRequest {
   record: PendingPermissionRequest;
   resolve: (response: AgentRuntimeResponse) => void;
+  /** What was asked, so a later approval is checked against the ceiling at that moment. */
+  facts: PermissionRequestFacts;
+  toolInput?: string;
+  personOnly: boolean;
 }
 
 const MAX_RECENT_TIMELINE = 20;
 const MAX_RECENT_REQUESTS = 20;
+const PERSON_ONLY_REASON = 'only the person can answer this request';
 const READ_ONLY_POLICY: PermissionPolicySettings = { whitelistReadOnly: true, whitelistVerification: false, unattended: false, autoDenyAlertThreshold: 0 };
 const QUESTION_GUIDANCE = 'Workstream sub-agents do not ask the person directly. Send the question to the Orchestrator with SendMessage and carry on with what does not depend on it.';
 
@@ -545,6 +558,19 @@ export class WorkstreamAgentRunner {
         }
         return;
       }
+      // The ceiling may have dropped while the driver opened: the messages stay queued, the wider
+      // process stops behind the exit fence, and the next delivery reopens under the latest tier.
+      const latestWorkstream = this.deps.store.getWorkstream(workstreamId);
+      const latestAgent = this.deps.store.getAgent(workstreamId, agentId);
+      if (!latestWorkstream || !latestAgent) return;
+      policy = resolveAgentPolicy(latestWorkstream.autonomy, latestAgent);
+      if (rt.policy !== driverPolicyFor(latestAgent.cliId, policy) || rt.network !== resolveAgentNetwork(latestWorkstream.autonomy, latestAgent)) {
+        await this.stopInstance(agentId, rt, 'ceiling changed before the turn started').catch((error) => {
+          this.bumpTimeline(agentId, `could not confirm the old process stopped: ${error instanceof Error ? error.message : String(error)}`);
+        });
+        if (!this.runtimes.has(agentId)) this.pump(agentId);
+        return;
+      }
       const messages = queue.messages.splice(0);
       const body = messages.length === 1 ? messages[0]! : messages.map((m, i) => `(${i + 1}) ${m}`).join('\n\n');
       const prompt = rt.needsPreamble ? `${this.preamble(workstream, agent, policy)}\n\n${body}` : body;
@@ -622,7 +648,7 @@ export class WorkstreamAgentRunner {
     try {
       driver = this.deps.launchDriver({
         workstreamId: workstream.id, agentId: agent.id, handle: agent.handle, role, cliId: agent.cliId, cwd: agent.cwd,
-        policy: driverPolicy, network, credentials, approvedTools: [...workstreamToolsForRole(role)],
+        policy: driverPolicy, network, executionScope: 'sandboxed-worker', credentials, approvedTools: [...workstreamToolsForRole(role)],
         requiredTool: 'SendMessage',
         developerInstructions: this.preamble(workstream, agent, policy), resumeSessionId, events,
       });
@@ -640,7 +666,7 @@ export class WorkstreamAgentRunner {
 
   private openRuntime(rt: AgentRuntime, workstream: Workstream, agent: WorkstreamAgent, policy: AgentSessionPolicy, resumeSessionId: string | null): Promise<string> {
     return rt.driver.open({
-      cwd: agent.cwd, model: agent.model, effort: agent.effort, policy: rt.policy, network: rt.network,
+      cwd: agent.cwd, model: agent.model, effort: agent.effort, policy: rt.policy, network: rt.network, executionScope: 'sandboxed-worker',
       developerInstructions: this.preamble(workstream, agent, policy),
       ...(resumeSessionId ? { resumeSessionId } : {}),
     });
@@ -898,7 +924,7 @@ export class WorkstreamAgentRunner {
    * boundaries (outside the own worktree, main checkout / sibling worktrees, host-owned Git steps,
    * sandbox escalation) are declined at every tier and can never be granted.
    */
-  permissionVerdict(workstream: Workstream, agent: WorkstreamAgent, facts: PermissionRequestFacts, toolInput?: string):
+  permissionVerdict(workstream: Workstream, agent: WorkstreamAgent, facts: PermissionRequestFacts, toolInput?: string, personOnly = false):
     | { kind: 'accept' }
     | { kind: 'decline'; reason: string; hard: boolean }
     | { kind: 'hold'; reason: string; key: string | null } {
@@ -906,21 +932,32 @@ export class WorkstreamAgentRunner {
     const boundary = hardBoundaryProblem(facts, { worktreePath: agent.cwd, repoRootPath });
     if (boundary) return { kind: 'decline', reason: boundary, hard: true };
     const key = grantKey(facts, toolInput);
-    if (agent.readOnly) {
-      if (isFileWritePermissionTool(facts.toolName)) return { kind: 'decline', reason: 'this agent is read-only', hard: true };
+    const tier = resolveAgentTier(workstream.autonomy, agent);
+    // Read-only by the agent's own flag or by the inherited Workstream ceiling: same rules, and no
+    // earlier one-time write grant is consumed.
+    if (agent.readOnly || tier === 'read-only') {
+      if (isFileWritePermissionTool(facts.toolName)) {
+        return { kind: 'decline', reason: agent.readOnly ? 'this agent is read-only' : 'the Workstream ceiling is read-only', hard: true };
+      }
+      if (personOnly) return { kind: 'hold', reason: PERSON_ONLY_REASON, key: null };
       const verdict = evaluatePermissionRequest(facts, { settings: READ_ONLY_POLICY, worktreePath: agent.cwd, verificationCommands: [] });
       return verdict.decision === 'allow' ? { kind: 'accept' } : { kind: 'hold', reason: verdict.reason, key };
     }
+    // Only the person answers this exact request (held under its own id); no tier and no earlier
+    // same-key grant stands in for that answer.
+    if (personOnly) return { kind: 'hold', reason: PERSON_ONLY_REASON, key: null };
     const grants = this.grants.get(agent.id);
     if (key && grants?.has(key)) {
       grants.delete(key);
       return { kind: 'accept' };
     }
-    if (resolveAgentPolicy(workstream.autonomy, agent) === 'full-auto') {
+
+    if (tier === 'autonomous') {
       const problem = autonomyProblem(facts, { worktreePath: agent.cwd, repoRootPath, network: resolveAgentNetwork(workstream.autonomy, agent) });
       return problem ? { kind: 'hold', reason: problem, key } : { kind: 'accept' };
     }
-    if (!confinedWriteProblem(facts, agent.cwd)) return { kind: 'accept' };
+    // `accept-edits`: plain file edits confined to the agent's own worktree; nothing else.
+    if (tier === 'accept-edits' && isFileWritePermissionTool(facts.toolName) && !confinedWriteProblem(facts, agent.cwd)) return { kind: 'accept' };
     const verdict = evaluatePermissionRequest(facts, { settings: READ_ONLY_POLICY, worktreePath: agent.cwd, verificationCommands: [] });
     return verdict.decision === 'allow' ? { kind: 'accept' } : { kind: 'hold', reason: verdict.reason, key };
   }
@@ -934,7 +971,7 @@ export class WorkstreamAgentRunner {
     }
     if (!workstream || !agent || agent.archived) return { decision: 'decline', reason: 'agent is archived' };
     const facts = permissionFactsFromRuntime(approvalToolName(request.method), request);
-    const verdict = this.permissionVerdict(workstream, agent, facts, request.toolInput);
+    const verdict = this.permissionVerdict(workstream, agent, facts, request.toolInput, request.personOnly === true);
     if (verdict.kind === 'accept') return { decision: 'accept' };
     if (verdict.kind === 'decline') {
       this.bumpTimeline(agentId, `host declined ${facts.toolName}: ${verdict.reason}`);
@@ -946,7 +983,7 @@ export class WorkstreamAgentRunner {
       key: verdict.key, summary: tail(summary ? `${facts.toolName}: ${summary}` : facts.toolName, 300), reason: tail(verdict.reason, 300), at: this.iso(),
     };
     return new Promise<AgentRuntimeResponse>((resolve) => {
-      this.held.set(record.id, { record, resolve });
+      this.held.set(record.id, { record, resolve, facts, toolInput: request.toolInput, personOnly: request.personOnly === true });
       this.recentRequests.set(record.id, record);
       while (this.recentRequests.size > MAX_RECENT_REQUESTS) this.recentRequests.delete(this.recentRequests.keys().next().value!);
       request.signal.addEventListener('abort', () => this.settle(record.id, 'decline', 'aborted', 'the turn ended before a decision'), { once: true });
@@ -979,6 +1016,12 @@ export class WorkstreamAgentRunner {
   settle(requestId: string, decision: 'accept' | 'decline', via: string, reason?: string): boolean {
     const held = this.held.get(requestId);
     if (!held) return false;
+    const problem = decision === 'accept' ? this.settlementProblem(held) : null;
+    if (problem) {
+      // The ceiling dropped after the request was raised: an approval now would exceed it.
+      this.settle(requestId, 'decline', 'host', `Not allowed for Workstream sub-agents: ${problem}.`);
+      return false;
+    }
     this.held.delete(requestId);
     held.resolve(decision === 'accept' ? { decision: 'accept' } : { decision: 'decline', ...(reason ? { reason } : {}) });
     const { workstreamId, agentId } = held.record;
@@ -1006,14 +1049,60 @@ export class WorkstreamAgentRunner {
     const found = this.findPermissionRequest(requestId);
     if (!found || found.request.agentId !== expectedAgentId) throw new WorkstreamError('not_found', `没有编号为 ${requestId} 的权限请求。`);
     if (found.pending) {
-      this.settle(requestId, 'accept', via);
+      const held = this.held.get(requestId)!;
+      const problem = this.settlementProblem(held);
+      // A refused accept declines the held request, so the agent is not left waiting on it.
+      if (!this.settle(requestId, 'accept', via)) {
+        throw new WorkstreamError('operation_rejected', `权限上限已降为只读，不能再放行这个请求（${problem ?? 'request already settled'}）。`, { reason: 'read_only_ceiling' });
+      }
       return { granted: found.request.summary, retryNeeded: false };
     }
     if (!found.request.key) throw new WorkstreamError('operation_rejected', '这个请求没有可匹配的参数，无法一次性放行重试。');
+    if (this.effectiveReadOnly(found.request.workstreamId, found.request.agentId)) {
+      throw new WorkstreamError('operation_rejected', '权限上限是只读，不能一次性放行写入重试。', { reason: 'read_only_ceiling' });
+    }
     const grants = this.grants.get(found.request.agentId) ?? new Set<string>();
     grants.add(found.request.key);
     this.grants.set(found.request.agentId, grants);
     return { granted: found.request.summary, retryNeeded: true };
+  }
+
+  /** Whether this agent's effective tier is read-only now: its own flag or the inherited ceiling. */
+  private effectiveReadOnly(workstreamId: string, agentId: string): boolean {
+    const workstream = this.deps.store.getWorkstream(workstreamId);
+    const agent = this.deps.store.getAgent(workstreamId, agentId);
+    return !workstream || !agent || agent.readOnly || resolveAgentTier(workstream.autonomy, agent) === 'read-only';
+  }
+
+  /** Why accepting a held request would exceed the agent's latest ceiling, or null when it may be accepted. */
+  private settlementProblem(held: HeldRequest): string | null {
+    const { workstreamId, agentId } = held.record;
+    const workstream = this.deps.store.getWorkstream(workstreamId);
+    const agent = this.deps.store.getAgent(workstreamId, agentId);
+    if (!workstream || !agent || agent.archived) return 'the agent is gone';
+    if (!this.effectiveReadOnly(workstreamId, agentId)) return null;
+    // A process opened under a wider tier would run the approved step with its old sandbox.
+    const rt = this.runtimes.get(agentId);
+    if (rt && rt.policy !== 'read-only') return 'the Workstream ceiling became read-only after this request was raised';
+    const verdict = this.permissionVerdict(workstream, agent, held.facts, held.toolInput, held.personOnly);
+    return verdict.kind === 'decline' ? verdict.reason : null;
+  }
+
+  /**
+   * After a Workstream ceiling change: agents now read-only lose their cached one-time grants, and
+   * their held requests are declined unless the read-only rules allow them and the process already
+   * runs read-only (a wider process would run the approved step under its old sandbox).
+   */
+  enforceCeiling(workstreamId: string): void {
+    for (const agent of this.deps.store.listAgents(workstreamId)) {
+      if (!this.effectiveReadOnly(workstreamId, agent.id)) continue;
+      this.grants.delete(agent.id);
+      for (const held of [...this.held.values()]) {
+        if (held.record.agentId !== agent.id) continue;
+        const problem = this.settlementProblem(held);
+        if (problem) this.settle(held.record.id, 'decline', 'host', `Not allowed for Workstream sub-agents: ${problem}.`);
+      }
+    }
   }
 
   private declineHeld(agentId: string, reason: string): void {

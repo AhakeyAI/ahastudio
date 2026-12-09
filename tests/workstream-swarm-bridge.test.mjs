@@ -385,8 +385,9 @@ test('W2a.1 P1-6: lowering the Orchestrator conversation tier reaches nested Swa
   const { WorkstreamSessionSync } = await import('../dist-electron/workstream/workstream-session-sync.js');
   const sync = new WorkstreamSessionSync(service, () => null);
   sync.onSessionsChanged([{ id: 'agent-session-orch', status: 'idle', policy: 'read-only', network: false, workstreamId: ws.id, sessionRole: 'orchestrator' }]);
-  assert.deepEqual(swarm.store.getSession(started.swarmId).memberCeiling, { policy: 'read-only', network: false });
-  assert.deepEqual(service.store.getWorkstream(ws.id).autonomy.memberCeiling, { policy: 'read-only', network: false });
+  const readOnlyCeiling = { policy: 'read-only', network: false, permission: { permissionMode: 'ask', readOnly: true } };
+  assert.deepEqual(swarm.store.getSession(started.swarmId).memberCeiling, readOnlyCeiling);
+  assert.deepEqual(service.store.getWorkstream(ws.id).autonomy.memberCeiling, readOnlyCeiling);
 });
 
 test('W2a.1 P1-5: board reads on a read-only Workstream never move the persisted coordinator cursor', async (t) => {

@@ -13,8 +13,15 @@ import type {
   AgentSessionEvents,
   AgentSessionPolicy,
   AgentTurnAttachment,
+  DriverPermissionInput,
+  PermissionApplyResult,
   TurnDelivery,
 } from '../../orchestration/agent-session-driver.js';
+import {
+  DRIVER_PERMISSION_SUPPORT, clampPermissionChoice, claudePermissionPlan, classifyClaudeModeRefusal, effectivePermissionState,
+  permissionChoiceForClaudeMode, permissionStateFrom, samePermissionState, toLegacySessionPolicy,
+  type AgentPermissionState, type ClaudePermissionPlan, type EffectivePermissionState, type PermissionExecutionScope,
+} from '../../orchestration/agent-permissions.js';
 import type { CodexModelOption } from '../../orchestration/codex-catalog.js';
 import { AHA_TOOL_DENIED, ahaToolDecision, parseAhaMcpToolName } from '../../orchestration/headless-workers.js';
 import type { WorkerTimelineEvent } from '../../orchestration/worker-timeline.js';
@@ -39,7 +46,7 @@ import {
   CLAUDE_CONTROL_ENVELOPE,
   CLAUDE_READ_ONLY_HOOK_ID,
   CLAUDE_READ_ONLY_HOOK_MATCHER,
-  claudePermissionModeForPolicy,
+  claudeApprovalPresentation,
   claudeRequestRequiresPerson,
   describeClaudeResultError,
   formatClaudeApprovalInput,
@@ -117,6 +124,10 @@ export interface ClaudeDriverOptions {
   sessionId?: string;
   /** Initial policy passed at CLI launch (`--permission-mode`). */
   policy?: AgentSessionPolicy;
+  /** Initial 5-choice state passed at launch; wins over `policy`. */
+  permission?: AgentPermissionState;
+  /** Absent means `sandboxed-worker`: never Claude's bypass mode, the host answers instead. */
+  executionScope?: PermissionExecutionScope;
   /** How long a written user message waits for Claude's first sign of work before counting as accepted. */
   acceptanceWindowMs?: number;
   /** How long `close()` waits for stdin EOF before forcing SIGKILL. */
@@ -141,6 +152,17 @@ export interface ClaudeDriverOptions {
 }
 
 const AHA_MCP_FINAL_STATES = new Set(['connected', 'failed', 'needs-auth', 'disabled']);
+
+/** Orca's ladder: each target falls back to a narrower mode when Claude refuses it. */
+const CLAUDE_MODE_LADDER: Readonly<Record<ClaudePermissionMode, readonly ClaudePermissionMode[]>> = {
+  bypassPermissions: ['bypassPermissions', 'auto', 'default'],
+  dontAsk: ['dontAsk', 'default'],
+  auto: ['auto', 'default'],
+  acceptEdits: ['acceptEdits', 'default'],
+  default: ['default'],
+  // Read-only must never widen silently: a refused plan mode fails the pick.
+  plan: ['plan'],
+};
 
 /** The raw command or paths of a tool request, for the host's person-configured permission policy. */
 function claudePolicyFacts(toolName: string, input: Record<string, unknown>): { command?: string; paths?: string[] } {
@@ -173,10 +195,23 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
   private readonly ahaMcp: ClaudeDriverOptions['ahaMcp'] | null;
   private readonly secrets: readonly string[];
   private claudeSessionId: string | null;
+  /** The legacy tier of the effective state, for the orchestration-role tool gate. */
   private policy: AgentSessionPolicy;
   private currentPermissionMode: ClaudePermissionMode | null = null;
-  private bypassRefused = false;
-  private autoRefused = false;
+  private requestedPermission: AgentPermissionState;
+  private effectivePermission: AgentPermissionState;
+  private plan: ClaudePermissionPlan;
+  private scope: PermissionExecutionScope;
+  private fallbackReason: string | null = null;
+  private ladderFallback: string | null = null;
+  /** Monotonic pick sequence: an older pick's late ack never clobbers a newer one. */
+  private permissionPick = 0;
+  private permissionQueue: Promise<void> = Promise.resolve();
+  private readonly modeRefusals = new Map<ClaudePermissionMode, { permanent: boolean; until: number; code: string }>();
+  /** The host chose Claude's mode (at launch or live), so `own` can only be restored by a relaunch. */
+  private modeSetByHost: boolean;
+  private opening = false;
+  private pickedWhileStarting: AgentPermissionState | null = null;
   private serverCapabilities = new Set<string>();
   private rawModels: unknown[] = [];
   private modelOptions: CodexModelOption[] = [];
@@ -195,7 +230,14 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
     options: ClaudeDriverOptions = {},
   ) {
     this.claudeSessionId = options.sessionId ?? null;
-    this.policy = options.policy ?? 'workspace-write';
+    this.scope = options.executionScope ?? 'sandboxed-worker';
+    this.requestedPermission = permissionStateFrom({ permission: options.permission, policy: options.policy ?? 'workspace-write' });
+    const clamped = clampPermissionChoice(DRIVER_PERMISSION_SUPPORT.claude, this.requestedPermission, this.scope);
+    this.effectivePermission = clamped.state;
+    this.fallbackReason = clamped.fallbackReason;
+    this.plan = claudePermissionPlan(clamped.state, this.scope);
+    this.policy = toLegacySessionPolicy(clamped.state.permissionMode, clamped.state.readOnly);
+    this.modeSetByHost = this.plan.mode !== null;
     this.acceptanceWindowMs = options.acceptanceWindowMs ?? 1_500;
     this.gracefulCloseMs = options.gracefulCloseMs ?? 1_500;
     this.setupTimeoutMs = options.setupTimeoutMs ?? 60_000;
@@ -231,10 +273,12 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
     return this.modelOptions;
   }
 
-  async open({ model, effort, restoreSavedEffort, policy, resumeSessionId }: {
+  async open({ model, effort, restoreSavedEffort, policy, resumeSessionId, permission, executionScope }: {
     cwd: string; model: string | null; effort?: string | null; restoreSavedEffort?: boolean; policy: AgentSessionPolicy; resumeSessionId?: string;
     network?: boolean; developerInstructions?: string;
-  }): Promise<string> {
+  } & DriverPermissionInput): Promise<string> {
+    if (executionScope === 'sandboxed-worker') this.scope = 'sandboxed-worker';
+    this.opening = true;
     try {
       const init = asObject(await this.rpc.request(
         'initialize',
@@ -268,6 +312,7 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
         const parsed = readClaudeSettings(settings);
         if (parsed.model) this.currentModel = parsed.model;
         if (parsed.effort !== undefined) this.currentEffort = parsed.effort;
+        this.readPermissionSettings(settings);
       }
 
       this.refreshModelOptions();
@@ -290,12 +335,82 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
       } else if (effort && effort !== this.currentEffort && ((!restoreSavedEffort && !activeOpt) || activeOpt?.efforts.some((entry) => entry.value === effort))) {
         await this.setEffort(effort);
       }
-      await this.applyPolicy(policy);
+      await this.applyPermission(permissionStateFrom({ permission, policy }));
+      this.opening = false;
+      const picked = this.pickedWhileStarting;
+      this.pickedWhileStarting = null;
+      if (picked && !samePermissionState(picked, this.requestedPermission)) await this.applyPermission(picked);
       if (this.ahaMcp?.requiredTool) await this.waitForAhaTool(this.ahaMcp.requiredTool);
       return this.claudeSessionId;
     } catch (error) {
       throw new Error(this.proc.withStderr(this.redact(describe(error)), (text) => this.redact(text)));
+    } finally {
+      this.opening = false;
     }
+  }
+
+  /** Settings that disable bypass or auto mode are permanent refusals for this process. */
+  private readPermissionSettings(settings: unknown): void {
+    const root = asObject(settings);
+    for (const layer of [asObject(root.effective), asObject(root.applied)]) {
+      const permissions = asObject(layer.permissions);
+      if (permissions.disableBypassPermissionsMode === 'disable') {
+        this.modeRefusals.set('bypassPermissions', { permanent: true, until: Infinity, code: 'bypass_disabled' });
+      }
+      if (permissions.disableAutoMode === 'disable' || layer.disableAutoMode === 'disable') {
+        this.modeRefusals.set('auto', { permanent: true, until: Infinity, code: 'auto_mode_settings' });
+      }
+    }
+  }
+
+  /** Live: Claude switches modes mid-conversation; `own` after a host-chosen mode needs a relaunch. */
+  async applyPermissionMode(state: AgentPermissionState): Promise<PermissionApplyResult> {
+    if (this.opening) {
+      this.permissionPickedWhileStarting(state);
+      return { status: 'pending-next-turn', state: this.permissionSnapshot() };
+    }
+    if (this.requiresRelaunchForPermission(state)) {
+      return { status: 'needs-relaunch', state: this.permissionSnapshot() };
+    }
+    await this.applyPermission(state);
+    return { status: 'applied', state: this.permissionSnapshot() };
+  }
+
+  permissionPickedWhileStarting(state: AgentPermissionState): void {
+    this.pickedWhileStarting = { ...state };
+  }
+
+  runningPermissionMode(): EffectivePermissionState {
+    return this.permissionSnapshot();
+  }
+
+  requiresRelaunchForPermission(state: AgentPermissionState): boolean {
+    const target = claudePermissionPlan(clampPermissionChoice(DRIVER_PERMISSION_SUPPORT.claude, state, this.scope).state, this.scope);
+    return target.mode === null && this.modeSetByHost;
+  }
+
+  async settlePermissionTransition(): Promise<boolean> {
+    try {
+      await this.permissionQueue;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private permissionSnapshot(): EffectivePermissionState {
+    return effectivePermissionState({
+      requested: this.requestedPermission,
+      effective: this.effectivePermission,
+      reported: this.currentPermissionMode,
+      pendingNextTurn: false,
+      fallbackReason: this.fallbackReason,
+      activeMode: permissionChoiceForClaudeMode(this.currentPermissionMode)?.permissionMode ?? null,
+    });
+  }
+
+  private emitPermissionState(): void {
+    this.events.onPermissionStateChanged?.(this.permissionSnapshot());
   }
 
   /** Claude connects MCP servers in the background; poll until Aha lists the tool or settles without it. */
@@ -323,11 +438,12 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
     }) : null;
   }
 
-  async startTurn({ turnKey, prompt, effort, model, policy, attachments = [] }: {
+  async startTurn({ turnKey, prompt, effort, model, policy, permission, executionScope, attachments = [] }: {
     turnKey: string; prompt: string; effort?: string | null; model?: string | null; policy?: AgentSessionPolicy;
     network?: boolean; attachments?: readonly AgentTurnAttachment[];
-  }): Promise<TurnDelivery> {
-    return this.dispatchTurn({ turnKey, prompt, effort, model, policy, attachments, command: null });
+  } & DriverPermissionInput): Promise<TurnDelivery> {
+    if (executionScope === 'sandboxed-worker') this.scope = 'sandboxed-worker';
+    return this.dispatchTurn({ turnKey, prompt, effort, model, policy, ...(permission ? { permission } : {}), attachments, command: null });
   }
 
   async compactThread(turnKey: string): Promise<TurnDelivery> {
@@ -458,6 +574,7 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
     effort?: string | null;
     model?: string | null;
     policy?: AgentSessionPolicy;
+    permission?: AgentPermissionState;
     attachments: readonly AgentTurnAttachment[];
     command: 'compact' | null;
   }): Promise<TurnDelivery> {
@@ -489,7 +606,13 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
       }
       if (desiredEffort === null && this.currentEffort !== null) await this.clearEffort();
       else if (desiredEffort && desiredEffort !== this.currentEffort) await this.setEffort(desiredEffort);
-      if (input.policy && input.policy !== this.policy) await this.applyPolicy(input.policy);
+      if (input.permission || input.policy) {
+        const wanted = permissionStateFrom({ permission: input.permission, policy: input.policy });
+        if (!samePermissionState(wanted, this.requestedPermission)) {
+          if (this.requiresRelaunchForPermission(wanted)) throw new Error('切回 Claude Code 自身权限设置需要重启会话');
+          await this.applyPermission(wanted);
+        }
+      }
     } catch (error) {
       // Pre-dispatch controls failed before the user message was ever written.
       return { status: 'not_accepted', reason: this.redact(describe(error)) };
@@ -607,51 +730,92 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
     this.refreshModelOptions();
   }
 
-  private async applyPolicy(policy: AgentSessionPolicy): Promise<void> {
-    if (!driverCapabilities('claude').policies.includes(policy)) {
-      throw new Error(`Claude Code 不支持「${policy}」权限档位`);
-    }
-    const target = claudePermissionModeForPolicy(policy);
-    if (target === 'bypassPermissions') {
-      await this.applyFullAutoPermissionMode();
-    } else if (this.currentPermissionMode !== target) {
-      await this.rpc.request('set_permission_mode', { mode: target });
-      this.currentPermissionMode = target;
-    }
-    this.policy = policy;
+  /**
+   * Serialized pick: one ladder runs at a time and a newer pick supersedes an older one before or
+   * between rungs. State (guards, host auto-answers) changes only once Claude accepted the mode.
+   */
+  private applyPermission(state: AgentPermissionState): Promise<void> {
+    const seq = ++this.permissionPick;
+    const run = this.permissionQueue.then(async () => {
+      if (seq !== this.permissionPick) return;
+      const clamped = clampPermissionChoice(DRIVER_PERMISSION_SUPPORT.claude, state, this.scope);
+      let plan = claudePermissionPlan(clamped.state, this.scope);
+      let effective = clamped.state;
+      this.ladderFallback = null;
+      if (plan.mode) {
+        const accepted = await this.climb(plan.mode, seq);
+        if (seq !== this.permissionPick) return;
+        if (accepted && accepted !== plan.mode) {
+          // A narrower rung landed: its guards and host answers apply, never the refused target's.
+          effective = permissionChoiceForClaudeMode(accepted) ?? { permissionMode: 'ask', readOnly: false };
+          plan = { ...claudePermissionPlan(effective, this.scope), mode: accepted };
+        }
+      }
+      if (seq !== this.permissionPick) return;
+      this.requestedPermission = { ...state };
+      this.effectivePermission = effective;
+      this.plan = plan;
+      this.policy = toLegacySessionPolicy(effective.permissionMode, effective.readOnly);
+      this.fallbackReason = [clamped.fallbackReason, this.ladderFallback].filter(Boolean).join(',') || null;
+      this.emitPermissionState();
+    });
+    this.permissionQueue = run.catch(() => {});
+    return run;
   }
 
-  /**
-   * Applies Claude's `bypassPermissions` mode with Orca's fallback ladder (`auto` -> `default`)
-   * when enterprise or local settings disable bypass mode; client-side `can_use_tool` still
-   * auto-approves non-user-interaction tools under `full-auto`.
-   */
-  private async applyFullAutoPermissionMode(): Promise<void> {
-    if (this.currentPermissionMode === 'bypassPermissions') return;
-    if (!this.bypassRefused) {
+  /** The rung Claude accepted, or null when a newer pick superseded this one. */
+  private async climb(target: ClaudePermissionMode, seq: number): Promise<ClaudePermissionMode | null> {
+    const ladder = CLAUDE_MODE_LADDER[target];
+    const skipped: string[] = [];
+    for (const [index, mode] of ladder.entries()) {
+      if (seq !== this.permissionPick) return null;
+      const last = index === ladder.length - 1;
+      const refused = this.modeRefusals.get(mode);
+      if (refused && !last && (refused.permanent || Date.now() < refused.until)) {
+        skipped.push(refused.code);
+        continue;
+      }
+      if (this.currentPermissionMode === mode) {
+        this.ladderFallback = skipped.length ? skipped.join(',') : null;
+        return mode;
+      }
       try {
-        await this.rpc.request('set_permission_mode', { mode: 'bypassPermissions' });
-        this.currentPermissionMode = 'bypassPermissions';
-        return;
+        await this.rpc.request('set_permission_mode', { mode });
+        // Claude now runs this mode whether or not a newer pick is waiting.
+        this.currentPermissionMode = mode;
+        this.modeSetByHost = true;
+        this.ladderFallback = skipped.length ? skipped.join(',') : null;
+        return mode;
       } catch (error) {
-        if (!isClaudeBypassRefusal(error)) throw error;
-        this.bypassRefused = true;
+        const refusal = this.modeRefusal(error);
+        if (!refusal || last) throw error;
+        this.modeRefusals.set(mode, {
+          permanent: refusal.permanent, code: refusal.code,
+          until: refusal.permanent ? Infinity : Date.now() + (refusal.retryAfterMs ?? 60_000),
+        });
+        skipped.push(refusal.code);
       }
     }
-    if (!this.autoRefused && this.currentPermissionMode !== 'auto') {
-      try {
-        await this.rpc.request('set_permission_mode', { mode: 'auto' });
-        this.currentPermissionMode = 'auto';
-        return;
-      } catch (error) {
-        if (!isClaudeAutoRefusal(error)) throw error;
-        this.autoRefused = true;
-      }
-    }
-    if (this.currentPermissionMode !== 'default') {
-      await this.rpc.request('set_permission_mode', { mode: 'default' });
-      this.currentPermissionMode = 'default';
-    }
+    return null;
+  }
+
+  private modeRefusal(error: unknown): { permanent: boolean; code: string; retryAfterMs: number | null } | null {
+    const classified = classifyClaudeModeRefusal(error);
+    if (classified) return { permanent: classified.kind === 'permanent', code: classified.code, retryAfterMs: classified.retryAfterMs };
+    if (isClaudeBypassRefusal(error)) return { permanent: true, code: 'bypass_disabled', retryAfterMs: null };
+    if (isClaudeAutoRefusal(error)) return { permanent: false, code: 'auto_mode_unavailable', retryAfterMs: 60_000 };
+    return null;
+  }
+
+  /** Approving ExitPlanMode leaves Claude in its own build mode; restore the picked one off the reply path. */
+  private restoreBuildMode(): void {
+    if (this.plan.readOnlyGuard || !this.plan.mode || this.plan.mode === 'plan') return;
+    const timer = setTimeout(() => {
+      if (!this.alive) return;
+      this.currentPermissionMode = null;
+      this.applyPermission(this.requestedPermission).catch(() => {});
+    }, 0);
+    timer.unref?.();
   }
 
   private readCapabilities(raw: unknown): void {
@@ -732,7 +896,10 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
       const model = asNonEmptyText(record.model);
       if (model) this.currentModel = model;
       const permMode = asNonEmptyText(record.permissionMode);
-      if (permMode) this.currentPermissionMode = permMode as ClaudePermissionMode;
+      if (permMode && permMode !== this.currentPermissionMode) {
+        this.currentPermissionMode = permMode as ClaudePermissionMode;
+        this.emitPermissionState();
+      }
       this.readCapabilities(record.capabilities);
       if (turn) this.sawEvidence(turn);
       return;
@@ -1279,8 +1446,10 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
     if (req.callback_id === CLAUDE_AHA_MCP_HOOK_ID) {
       const toolName = asNonEmptyText(asObject(req.input).tool_name) ?? '';
       const decision = this.ahaDecision(toolName);
-      // "ask" falls through to can_use_tool, which puts the call to the person.
+      // "ask" falls through to can_use_tool, which puts the call to the person; so does any call
+      // only the person may answer.
       if (decision !== 'allow' && decision !== 'deny') return {};
+      if (decision === 'allow' && claudeRequestRequiresPerson(toolName, asObject(req.input))) return {};
       return {
         hookSpecificOutput: {
           hookEventName: 'PreToolUse',
@@ -1291,7 +1460,7 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
         },
       };
     }
-    if (req.callback_id === CLAUDE_READ_ONLY_HOOK_ID && this.policy === 'read-only') {
+    if (req.callback_id === CLAUDE_READ_ONLY_HOOK_ID && this.plan.readOnlyGuard) {
       const turn = this.active;
       const toolUseId = asNonEmptyText(req.tool_use_id);
       if (turn) {
@@ -1329,8 +1498,13 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
 
     // The role's Aha tools never wait on a prompt, read-only included: report_done must always work.
     // Other Aha tools go to the person in every tier but full-auto, which refuses them.
-    const aha = this.ahaDecision(toolName);
-    if (aha === 'allow') {
+    // A request only the person may answer skips every allowlist below and goes to the person.
+    const personOnly = claudeRequestRequiresPerson(toolName, req);
+    const ahaRule = this.ahaDecision(toolName);
+    const aha = personOnly && ahaRule === 'allow' ? 'ask' : ahaRule;
+    // A worker's sandbox bypass is a hard boundary: no allow path below may answer it.
+    const workerSandboxBypass = this.scope === 'sandboxed-worker' && input.dangerouslyDisableSandbox === true;
+    if (aha === 'allow' && !workerSandboxBypass) {
       return { behavior: 'allow', updatedInput: input, ...(toolUseId ? { toolUseID: toolUseId } : {}) };
     }
     if (aha === 'deny') {
@@ -1362,7 +1536,7 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
     }
 
     // Read-only denies any action that asks for write/execution approval.
-    if (this.policy === 'read-only' && aha !== 'ask') {
+    if (this.plan.readOnlyGuard && aha !== 'ask') {
       if (toolUseId) turn.declinedTools.add(toolUseId);
       this.timeline(turn, { type: 'notice', level: 'warning', text: '只读模式：已拒绝一次需要授权的操作' });
       return {
@@ -1372,8 +1546,9 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
       };
     }
 
-    // Full-auto approves ordinary tool permissions automatically, never questions or plan/person-only prompts.
-    if (this.policy === 'full-auto' && aha === null && !claudeRequestRequiresPerson(toolName, req)) {
+    // Full-auto approves ordinary tool permissions automatically, never questions, plan/person-only
+    // prompts, or a worker's sandbox bypass (the shared worker policy hard-declines that below).
+    if (this.plan.hostAutoAllow && aha === null && !personOnly && !workerSandboxBypass) {
       return {
         behavior: 'allow',
         updatedInput: input,
@@ -1384,12 +1559,19 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
     let response: AgentRuntimeResponse;
     try {
       const message = formatClaudeApprovalMessage(req);
+      const presentation = claudeApprovalPresentation(toolName, input, req);
+      const redactField = (value: string | undefined) => (value === undefined ? {} : { value: this.redact(value) });
       response = await this.events.onRequest(turn.turnKey, {
         kind: 'approval',
         method: `claude/${toolName}`,
         toolInput: this.redact(formatClaudeApprovalInput(toolName, input, req)),
         ...claudePolicyFacts(toolName, input),
         ...(message ? { message: this.redact(message) } : {}),
+        ...Object.fromEntries((['displayName', 'description', 'decisionReason', 'blockedPath', 'matchedAskRule'] as const)
+          .flatMap((key) => { const field = redactField(presentation[key]); return 'value' in field ? [[key, field.value]] : []; })),
+        ...(presentation.paths ? { paths: presentation.paths.map((path) => this.redact(path)) } : {}),
+        ...(presentation.dangerouslyDisableSandbox ? { dangerouslyDisableSandbox: true } : {}),
+        ...(presentation.personOnly ? { personOnly: true } : {}),
         signal,
       });
     } catch {
@@ -1398,7 +1580,8 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
       return { behavior: 'deny', message: 'User denied this action.', ...(toolUseId ? { toolUseID: toolUseId } : {}) };
     }
     if (signal.aborted || this.disconnected) return null;
-    if ('decision' in response && response.decision === 'accept') {
+    if ('decision' in response && response.decision === 'accept' && !workerSandboxBypass) {
+      if (toolName === 'ExitPlanMode') this.restoreBuildMode();
       return {
         behavior: 'allow',
         updatedInput: input,

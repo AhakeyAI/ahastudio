@@ -1,6 +1,7 @@
-import type { AgentDriverId, AgentSessionPolicy, LocalCliInfo } from '../types';
+import type { AgentDriverId, AgentPermissionState, LocalCliInfo } from '../types';
+import { agentPermissionsClient } from './agent-permissions-client';
 import { agentSessionClient } from './agent-session-client';
-import { launcherCatalog, resolveLaunchPolicy } from './launcher-catalog';
+import { launcherCatalog, resolveLaunchPermission } from './launcher-catalog';
 import { DRIVER_LABELS } from './session-capabilities';
 import { stageWindowStore } from './stage-window-store';
 
@@ -21,20 +22,22 @@ export const composerFocusRequests = {
 export type LaunchResult = { ok: true; sessionId?: string; cwd?: string } | { ok: false; error: string };
 
 /**
- * Starts a desktop conversation with a driver and opens its tab. The starting tier is always one
- * the driver enforces (`initialPolicy`), so drivers without `workspace-write` still start.
+ * Starts a desktop conversation with a driver and opens its tab. Without an explicit pick it starts
+ * on the person's stored default for that agent; either way only on a mode the driver enforces.
  */
 export async function launchDesktopSession(input: {
   provider: AgentDriverId;
   cwd?: string;
-  policy?: AgentSessionPolicy;
+  permission?: AgentPermissionState;
   title?: string;
   focusComposer?: boolean;
 }): Promise<LaunchResult> {
-  const catalog = await launcherCatalog.ready();
+  const [catalog, settings] = await Promise.all([launcherCatalog.ready(), agentPermissionsClient.ready()]);
   const capabilities = catalog.drivers.find((driver) => driver.id === input.provider)?.capabilities;
-  const policy = resolveLaunchPolicy(input.provider, capabilities, input.policy ?? 'workspace-write');
-  const res = await agentSessionClient.create({ ...(input.cwd ? { cwd: input.cwd } : {}), provider: input.provider, policy });
+  const { permission, policy } = resolveLaunchPermission(input.provider, capabilities, settings, input.permission);
+  const res = await agentSessionClient.create({
+    ...(input.cwd ? { cwd: input.cwd } : {}), provider: input.provider, policy, permission,
+  });
   if (!res.ok) return res;
   if (input.focusComposer !== false) composerFocusRequests.request(res.session.id);
   await stageWindowStore.createWindow('agent-session', {

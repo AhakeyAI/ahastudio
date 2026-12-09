@@ -341,6 +341,21 @@
 
 .ncm-pill:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
 
+.ncm-pill.is-warning[aria-checked="true"] { color: var(--status-warning-ink); }
+
+.ncm-permission { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+
+.ncm-readonly {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--ink-muted);
+  font-size: var(--fs-meta);
+  cursor: pointer;
+}
+
+.ncm-permission-desc { color: var(--ink-faint); font-size: var(--fs-label); }
+
 .ncm-error {
   margin: 0;
   padding: 8px 10px;

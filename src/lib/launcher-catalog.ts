@@ -1,6 +1,8 @@
 import type {
-  AgentDriverCapabilities, AgentDriverId, AgentDriverSummary, AgentSessionPolicy, LocalCliInfo,
+  AgentDriverCapabilities, AgentDriverId, AgentDriverSummary, AgentPermissionState, AgentPermissionsSettings, AgentSessionPolicy,
+  LocalCliInfo,
 } from '../types';
+import { clampPermissionChoice, resolveAgentPermission, sessionPermissionSupport, toLegacySessionPolicy } from './agent-permissions';
 import { DRIVER_LABELS, SESSION_DRIVER_IDS, initialPolicy } from './session-capabilities';
 
 /**
@@ -204,6 +206,29 @@ export function filterLauncherAgents(agents: readonly LauncherAgent[], query: st
   const q = query.trim().toLowerCase();
   if (!q) return [...agents];
   return agents.filter((agent) => `${agent.label} ${agent.id} ${agent.command ?? ''}`.toLowerCase().includes(q));
+}
+
+/**
+ * The permission a new desktop conversation of this driver starts with: the person's pick when
+ * given, otherwise the stored default for the agent, either clamped to what the driver enforces.
+ */
+export function resolveLaunchPermission(
+  driverId: AgentDriverId,
+  capabilities: AgentDriverCapabilities | null | undefined,
+  settings: AgentPermissionsSettings | null | undefined,
+  wanted?: AgentPermissionState | null,
+): { permission: AgentPermissionState; policy: AgentSessionPolicy; fallbackReason: string | null } {
+  const support = sessionPermissionSupport({ provider: driverId, capabilities: capabilities ?? null });
+  const requested = wanted ?? {
+    permissionMode: resolveAgentPermission(driverId, settings, support.permissionModes.includes('auto')).choice,
+    readOnly: false,
+  };
+  const clamped = clampPermissionChoice(support, requested);
+  return {
+    permission: clamped.state,
+    policy: toLegacySessionPolicy(clamped.state.permissionMode, clamped.state.readOnly),
+    fallbackReason: clamped.fallbackReason,
+  };
 }
 
 /**

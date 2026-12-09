@@ -7,8 +7,12 @@ import { randomUUID } from 'node:crypto';
 import { basename, extname } from 'node:path';
 import type {
   AgentOutputSlice, AgentQuestion, AgentRuntimeResponse, AgentSessionDriver, AgentSessionEvents, AgentSessionPolicy,
-  AgentTurnAttachment, TurnDelivery,
+  AgentTurnAttachment, DriverPermissionInput, PermissionApplyResult, TurnDelivery,
 } from '../../orchestration/agent-session-driver.js';
+import {
+  DRIVER_PERMISSION_SUPPORT, clampPermissionChoice, effectivePermissionState, permissionStateFrom,
+  type AgentPermissionState, type ClampedPermission, type EffectivePermissionState,
+} from '../../orchestration/agent-permissions.js';
 import type { CodexModelOption } from '../../orchestration/codex-catalog.js';
 import type { WorkerTimelineEvent } from '../../orchestration/worker-timeline.js';
 import { AgentProcessHandle, type AgentChild } from '../agent-process.js';
@@ -36,11 +40,16 @@ const object = (value: unknown): Obj => (value && typeof value === 'object' && !
 const array = (value: unknown): unknown[] => (Array.isArray(value) ? value : []);
 const text = (value: unknown): string | undefined => (typeof value === 'string' ? value : undefined);
 
+/** Pi never asks before a tool, so every requested state clamps to full access, narrowed by read-only. */
+export function piPermission(input: { policy?: unknown; permission?: AgentPermissionState | null }): ClampedPermission {
+  return clampPermissionChoice(DRIVER_PERMISSION_SUPPORT.pi, permissionStateFrom(input));
+}
+
 /** `pi --mode rpc` arguments; a read-only session gets Pi's read tools only, with MCP off. */
-export function piRpcArgs(options: { policy: AgentSessionPolicy; sessionFile?: string }): string[] {
+export function piRpcArgs(options: { policy: AgentSessionPolicy; permission?: AgentPermissionState; sessionFile?: string }): string[] {
   return [
     '--mode', 'rpc',
-    ...(options.policy === 'read-only' ? ['--tools', PI_READ_TOOLS.join(','), '--no-mcp'] : []),
+    ...(piPermission(options).state.readOnly ? ['--tools', PI_READ_TOOLS.join(','), '--no-mcp'] : []),
     ...(options.sessionFile ? ['--session', options.sessionFile] : []),
   ];
 }
@@ -84,12 +93,17 @@ export class PiSessionDriver implements AgentSessionDriver {
   private stopping = false;
   private stopPromise: Promise<void> | null = null;
   private settleCheck = 0;
+  /** Read-only tools are fixed at launch; a different pick waits for a relaunch. */
+  private readonly launchedReadOnly: boolean;
+  private requestedPermission: AgentPermissionState;
 
   constructor(
     child: AgentChild,
     private readonly events: AgentSessionEvents,
-    private readonly options: { policy: AgentSessionPolicy; requestTimeoutMs?: number },
+    private readonly options: { policy: AgentSessionPolicy; permission?: AgentPermissionState; requestTimeoutMs?: number },
   ) {
+    this.requestedPermission = permissionStateFrom(options);
+    this.launchedReadOnly = piPermission(options).state.readOnly;
     this.proc = new AgentProcessHandle(child);
     this.rpc = new JsonlRpc(child.stdout, child.stdin, TYPED_COMMAND_ENVELOPE, {
       onRecord: (record) => this.receive(record),
@@ -117,11 +131,48 @@ export class PiSessionDriver implements AgentSessionDriver {
     return this.available;
   }
 
-  async open({ model, effort, policy }: {
+  async applyPermissionMode(state: AgentPermissionState): Promise<PermissionApplyResult> {
+    this.requestedPermission = { ...state };
+    const status = this.requiresRelaunchForPermission(state) ? 'needs-relaunch' : 'applied';
+    const snapshot = this.permissionSnapshot();
+    this.events.onPermissionStateChanged?.(snapshot);
+    return { status, state: snapshot };
+  }
+
+  permissionPickedWhileStarting(state: AgentPermissionState): void {
+    this.requestedPermission = { ...state };
+  }
+
+  runningPermissionMode(): EffectivePermissionState {
+    return this.permissionSnapshot();
+  }
+
+  requiresRelaunchForPermission(state: AgentPermissionState): boolean {
+    return piPermission({ permission: state }).state.readOnly !== this.launchedReadOnly;
+  }
+
+  async settlePermissionTransition(): Promise<boolean> {
+    return true;
+  }
+
+  private permissionSnapshot(): EffectivePermissionState {
+    const clamped = piPermission({ permission: this.requestedPermission });
+    return effectivePermissionState({
+      requested: this.requestedPermission,
+      effective: clamped.state,
+      reported: this.launchedReadOnly ? 'read-tools' : 'all-tools',
+      pendingNextTurn: clamped.state.readOnly !== this.launchedReadOnly,
+      fallbackReason: clamped.fallbackReason,
+      activeMode: 'full-access',
+    });
+  }
+
+  async open({ model, effort, policy, permission }: {
     cwd: string; model: string | null; effort?: string | null; policy: AgentSessionPolicy; resumeSessionId?: string;
     network?: boolean; developerInstructions?: string;
-  }): Promise<string> {
-    if (policy !== this.options.policy) throw new Error('Pi 的权限档位在启动时确定');
+  } & DriverPermissionInput): Promise<string> {
+    if (piPermission({ policy, permission }).state.readOnly !== this.launchedReadOnly) throw new Error('Pi 的权限档位在启动时确定');
+    if (permission) this.requestedPermission = { ...permission };
     try {
       this.readState(await this.rpc.request('get_state', {}, { timeoutMs: 60_000 }));
       if (!this.sessionFile) throw new Error('Pi 没有返回会话文件');
@@ -137,12 +188,14 @@ export class PiSessionDriver implements AgentSessionDriver {
     }
   }
 
-  async startTurn({ turnKey, prompt, effort, model, policy, attachments = [] }: {
+  async startTurn({ turnKey, prompt, effort, model, policy, permission, attachments = [] }: {
     turnKey: string; prompt: string; effort?: string | null; model?: string | null; policy?: AgentSessionPolicy;
     network?: boolean; attachments?: readonly AgentTurnAttachment[];
-  }): Promise<TurnDelivery> {
+  } & DriverPermissionInput): Promise<TurnDelivery> {
     if (!this.alive || !this.sessionFile || this.active) return { status: 'not_accepted', reason: 'Pi 会话已关闭或正忙' };
-    if (policy && policy !== this.options.policy) return { status: 'not_accepted', reason: 'Pi 需要重启才能切换权限档位' };
+    if ((policy || permission) && piPermission({ policy, permission }).state.readOnly !== this.launchedReadOnly) {
+      return { status: 'not_accepted', reason: 'Pi 需要重启才能切换权限档位' };
+    }
     let images: Obj[];
     try {
       if (model && model !== this.effectiveModel) await this.setModel(model);

@@ -7,8 +7,14 @@ import { StringDecoder } from 'node:string_decoder';
 import { augmentedPath, resolveBinaryFromPath } from '../bin-resolve.js';
 import type {
   AgentGoalStatus, AgentOutputSlice, AgentSessionDriver, AgentSessionEvents, AgentSessionGoal, AgentSessionPolicy,
-  AgentTurnAttachment, TurnDelivery,
+  AgentTurnAttachment, DriverPermissionInput, PermissionApplyResult, TurnDelivery,
 } from './agent-session-driver.js';
+import {
+  CODEX_SANDBOX_TYPE, DRIVER_PERMISSION_SUPPORT, clampPermissionChoice, codexPermissionPolicy, effectivePermissionState,
+  isMethodNotFoundError, permissionStateFrom, projectCodexAutoSandbox, readCodexAutoReviewDenial, samePermissionState,
+  type AgentPermissionState, type CodexPermissionPolicy, type CodexWorkspaceSandbox, type EffectivePermissionState,
+  type PermissionExecutionScope,
+} from './agent-permissions.js';
 import { MCP_TOOL_PERMISSIONS, mcpSubWorkerTools, mcpToolsForRole, type McpToolRole } from './mcp-tool-permissions.js';
 import { spawnWindowsCodexJob } from './windows-codex-job.js';
 import { SPAWN_AGENT_PROCESS_GROUP, killProcessTree, markProcessGroupLeader } from '../agent-drivers/process-tree.js';
@@ -20,12 +26,7 @@ import type {
 } from './worker-timeline.js';
 
 export const CODEX_WORKER_ID = /^codex-worker-[a-f0-9-]{36}$/;
-const POLICIES: Record<AgentSessionPolicy, { sandbox: string; sandboxType: string; approvalPolicy: string }> = {
-  'read-only': { sandbox: 'read-only', sandboxType: 'readOnly', approvalPolicy: 'on-request' },
-  'workspace-write': { sandbox: 'workspace-write', sandboxType: 'workspaceWrite', approvalPolicy: 'on-request' },
-  // Still sandboxed to the workspace; it only stops asking.
-  'full-auto': { sandbox: 'workspace-write', sandboxType: 'workspaceWrite', approvalPolicy: 'never' },
-};
+const AUTO_SANDBOX_TIMEOUT_MS = 2_000;
 /**
  * Requests a client may make outside a conversation: catalogs, file search, usage limits, the skill
  * switch, and the conversation history (listing, reading, archiving stored threads). Anything that
@@ -56,7 +57,11 @@ interface ActiveTurn {
   ended: AbortController;
 }
 
-class RpcRejection extends Error {}
+class RpcRejection extends Error {
+  constructor(message: string, readonly code?: number) {
+    super(message);
+  }
+}
 
 function object(value: unknown): Obj {
   return typeof value === 'object' && value !== null && !Array.isArray(value) ? value as Obj : {};
@@ -379,6 +384,7 @@ export class CodexAppServerPilot implements AgentSessionDriver {
   readonly capabilities = {
     resume: true, steer: true,
     policies: ['read-only', 'workspace-write', 'full-auto'] as readonly AgentSessionPolicy[],
+    permissionModes: DRIVER_PERMISSION_SUPPORT.codex.permissionModes,
   };
   private readonly pending = new Map<number, (error: Error | null, value?: unknown) => void>();
   private readonly disconnect = new AbortController();
@@ -388,7 +394,18 @@ export class CodexAppServerPilot implements AgentSessionDriver {
   }
   private seq = 0;
   private tokenTotal: Record<string, number> | null = {};
-  private policy: AgentSessionPolicy = 'read-only';
+  /** What was asked for (open, the last turn, or a pick); `effective` is its clamp. */
+  private requestedPermission: AgentPermissionState = { permissionMode: 'ask', readOnly: true };
+  private scope: PermissionExecutionScope = 'sandboxed-worker';
+  /** The policy the thread is running: set by thread/start|resume and every accepted turn/start. */
+  private appliedPermission: AgentPermissionState | null = null;
+  private appliedPolicy: CodexPermissionPolicy | null = null;
+  private pickedWhileStarting: AgentPermissionState | null = null;
+  private opening = false;
+  private threadCwd: string | null = null;
+  /** The person's own workspace sandbox (direct scope only), read once per process. */
+  private autoSandbox: Promise<CodexWorkspaceSandbox | undefined> | null = null;
+  private projectedAutoSandbox: CodexWorkspaceSandbox | undefined;
   private network = false;
   private threadId: string | null = null;
   private active: ActiveTurn | null = null;
@@ -474,16 +491,26 @@ export class CodexAppServerPilot implements AgentSessionDriver {
   get closing(): boolean { return this.stopping; }
   get latestTurnKey(): string | null { return this.outputTurnKey; }
 
-  async open({ cwd, model, policy, resumeSessionId, network = false, developerInstructions }: {
+  async open({ cwd, model, policy, resumeSessionId, network = false, developerInstructions, permission, executionScope }: {
     cwd: string; model: string | null; policy: AgentSessionPolicy; resumeSessionId?: string; network?: boolean;
     developerInstructions?: string;
-  }): Promise<string> {
-    const wanted = POLICIES[policy];
+  } & DriverPermissionInput): Promise<string> {
+    this.scope = executionScope ?? 'sandboxed-worker';
+    this.requestedPermission = permissionStateFrom({ permission, policy });
+    const effective = this.clamp(this.requestedPermission).state;
+    const wanted = codexPermissionPolicy(effective, this.scope);
+    const label = permission ? `${effective.permissionMode}${effective.readOnly ? '+read-only' : ''}` : policy;
+    this.opening = true;
     try {
       await this.initialize();
+      this.threadCwd = cwd;
+      if (this.scope === 'direct') void this.readAutoSandbox(cwd);
       const settings = {
-        cwd, ...(model ? { model } : {}), sandbox: wanted.sandbox,
-        approvalPolicy: wanted.approvalPolicy, approvalsReviewer: 'user',
+        cwd, ...(model ? { model } : {}),
+        ...(wanted ? {
+          sandbox: wanted.sandbox, approvalPolicy: wanted.approvalPolicy,
+          ...(wanted.approvalsReviewer ? { approvalsReviewer: wanted.approvalsReviewer } : {}),
+        } : {}),
         ...(developerInstructions ? { developerInstructions } : {}),
       };
       const result = object(resumeSessionId
@@ -492,10 +519,11 @@ export class CodexAppServerPilot implements AgentSessionDriver {
       const id = string(object(result.thread).id);
       if (!id) throw new Error('Codex did not return a thread ID');
       if (resumeSessionId && id !== resumeSessionId) throw new Error('Codex resumed a different thread');
-      if (object(result.sandbox).type !== wanted.sandboxType || result.approvalPolicy !== wanted.approvalPolicy) {
-        throw new Error(`Codex did not confirm the requested ${policy} sandbox and approvals`);
+      if (wanted && (object(result.sandbox).type !== CODEX_SANDBOX_TYPE[wanted.sandbox] || result.approvalPolicy !== wanted.approvalPolicy)) {
+        throw new Error(`Codex did not confirm the requested ${label} sandbox and approvals`);
       }
-      this.policy = policy;
+      this.appliedPermission = effective;
+      this.appliedPolicy = wanted;
       this.network = network;
       this.effectiveModel = string(result.model) ?? model;
       this.effectiveEffort = string(result.reasoningEffort) ?? null;
@@ -518,7 +546,128 @@ export class CodexAppServerPilot implements AgentSessionDriver {
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
       throw new Error(this.withStderr(reason));
+    } finally {
+      this.opening = false;
+      const picked = this.pickedWhileStarting;
+      this.pickedWhileStarting = null;
+      // A pick made during open is honored for the next turn (Codex applies picks at turn start).
+      if (picked) this.requestedPermission = picked;
+      this.emitPermissionState();
     }
+  }
+
+  private clamp(state: AgentPermissionState) {
+    return clampPermissionChoice(DRIVER_PERMISSION_SUPPORT.codex, state, this.scope);
+  }
+
+  /** The person's own `sandbox_workspace_write`, or undefined when Codex must compile it itself. */
+  private readAutoSandbox(cwd: string): Promise<CodexWorkspaceSandbox | undefined> {
+    this.autoSandbox ??= (async () => {
+      if (process.platform === 'win32') return undefined;
+      try {
+        const [config, requirements] = await Promise.all([
+          this.request('config/read', { cwd }, AUTO_SANDBOX_TIMEOUT_MS),
+          this.request('configRequirements/read', {}, AUTO_SANDBOX_TIMEOUT_MS),
+        ]);
+        this.projectedAutoSandbox = projectCodexAutoSandbox({ config, requirements, platform: process.platform });
+        return this.projectedAutoSandbox;
+      } catch {
+        // Older Codex builds lack configRequirements/read: Codex compiles its native auto sandbox.
+        return undefined;
+      }
+    })();
+    return this.autoSandbox;
+  }
+
+  /** Applied on the next turn: Codex takes the sandbox and approvals with each `turn/start`. */
+  async applyPermissionMode(state: AgentPermissionState): Promise<PermissionApplyResult> {
+    if (this.opening) {
+      this.permissionPickedWhileStarting(state);
+      return { status: 'pending-next-turn', state: this.permissionSnapshot() };
+    }
+    this.requestedPermission = { ...state };
+    const status = this.requiresRelaunchForPermission(state)
+      ? 'needs-relaunch'
+      : this.appliedPermission && samePermissionState(this.appliedPermission, this.clamp(state).state) ? 'applied' : 'pending-next-turn';
+    return { status, state: this.emitPermissionState() };
+  }
+
+  permissionPickedWhileStarting(state: AgentPermissionState): void {
+    this.pickedWhileStarting = { ...state };
+  }
+
+  runningPermissionMode(): EffectivePermissionState {
+    return this.permissionSnapshot();
+  }
+
+  /**
+   * A thread started with explicit policies cannot return to Codex's own config in place. Direct
+   * `auto` without a projectable sandbox omits the turn override, so the turn would inherit the
+   * thread's current sandbox: unless that is already `workspace-write`, the thread is reopened so
+   * Codex compiles its native auto sandbox instead of carrying a wider (or the person's own) one.
+   */
+  requiresRelaunchForPermission(state: AgentPermissionState): boolean {
+    const wanted = codexPermissionPolicy(this.clamp(state).state, this.scope);
+    if (!wanted) return this.appliedPolicy !== null;
+    if (!this.omitsAutoSandbox(wanted)) return false;
+    if (this.projectedAutoSandbox) return false;
+    return this.appliedPolicy?.sandbox !== 'workspace-write';
+  }
+
+  /** Only writable direct auto may leave sandbox compilation to Codex; read-only and full stay explicit. */
+  private omitsAutoSandbox(policy: CodexPermissionPolicy | null | undefined): boolean {
+    return Boolean(this.threadId) && this.scope === 'direct' && policy?.approvalsReviewer === 'auto_review' && policy.sandbox === 'workspace-write';
+  }
+
+  async settlePermissionTransition(): Promise<boolean> {
+    return this.waitForIdle(this.requestTimeoutMs);
+  }
+
+  /** Codex's own approval of a denied action; false when this Codex build or thread cannot take it. */
+  async approveAutoReviewDenial(event: Record<string, unknown>): Promise<boolean> {
+    if (!this.alive || !this.threadId) return false;
+    try {
+      await this.request('thread/approveGuardianDeniedAction', { threadId: this.threadId, event });
+      return true;
+    } catch (error) {
+      if (!isMethodNotFoundError(error)) console.warn('[codex] approveGuardianDeniedAction failed:', this.redact(String(error)));
+      return false;
+    }
+  }
+
+  private permissionSnapshot(): EffectivePermissionState {
+    const clamped = this.clamp(this.requestedPermission);
+    const applied = this.appliedPermission;
+    const pending = applied === null || !samePermissionState(applied, clamped.state);
+    return effectivePermissionState({
+      requested: this.requestedPermission,
+      effective: pending
+        ? applied ?? { permissionMode: 'ask', readOnly: clamped.state.readOnly }
+        : clamped.state,
+      reported: this.appliedPolicy ? `${this.appliedPolicy.sandbox}/${this.appliedPolicy.approvalPolicy}` : (applied ? 'own' : null),
+      pendingNextTurn: pending,
+      fallbackReason: clamped.fallbackReason,
+      activeMode: applied?.permissionMode ?? null,
+    });
+  }
+
+  private emitPermissionState(): EffectivePermissionState {
+    const state = this.permissionSnapshot();
+    this.events.onPermissionStateChanged?.(state);
+    return state;
+  }
+
+  private async turnSandboxPolicy(policy: CodexPermissionPolicy, networkAccess: boolean): Promise<Obj | undefined> {
+    if (policy.sandbox === 'read-only') return { type: 'readOnly', networkAccess };
+    if (policy.sandbox === 'danger-full-access') return { type: 'dangerFullAccess' };
+    if (this.scope === 'direct' && policy.approvalsReviewer === 'auto_review' && this.threadCwd) {
+      const own = await this.readAutoSandbox(this.threadCwd);
+      // Windows, managed requirements and older RPCs are not safely projectable. Omitting the
+      // override hands sandbox compilation back to Codex instead of inventing an empty workspace.
+      return own ? { ...own, networkAccess: networkAccess || own.networkAccess } : undefined;
+    }
+    // Workers stay pinned to their own bare workspace; direct ask keeps its explicit sandbox too.
+    return { type: 'workspaceWrite', writableRoots: [], networkAccess, excludeTmpdirEnvVar: false, excludeSlashTmp: false };
   }
 
   /** One handshake per process, shared by `open` and `query`; a failed one may be retried. */
@@ -576,15 +725,30 @@ export class CodexAppServerPilot implements AgentSessionDriver {
     });
   }
 
-  async startTurn({ turnKey, prompt, effort, model, policy, network, attachments = [] }: {
+  async startTurn({ turnKey, prompt, effort, model, policy, network, attachments = [], permission, executionScope }: {
     turnKey: string; prompt: string; effort?: string | null; model?: string | null; policy?: AgentSessionPolicy;
     network?: boolean; attachments?: readonly AgentTurnAttachment[];
-  }): Promise<TurnDelivery> {
+  } & DriverPermissionInput): Promise<TurnDelivery> {
     if (!this.alive || !this.threadId || this.active) {
       return { status: 'not_accepted', reason: 'Codex thread is closed or busy' };
     }
-    const wanted = POLICIES[policy ?? this.policy];
+    // A turn may narrow the scope to a sandboxed worker, never widen it.
+    if (executionScope === 'sandboxed-worker') this.scope = 'sandboxed-worker';
+    const requested = permission || policy ? permissionStateFrom({ permission, policy }) : this.requestedPermission;
+    if (this.threadCwd && this.omitsAutoSandbox(codexPermissionPolicy(this.clamp(requested).state, this.scope))) {
+      await this.readAutoSandbox(this.threadCwd);
+    }
+    if (this.requiresRelaunchForPermission(requested)) {
+      return { status: 'not_accepted', reason: '切换到这个权限档位需要重新连接会话' };
+    }
+    const effectivePermission = this.clamp(requested).state;
+    // `own` on a thread that already runs Codex's own config sends no policy at all.
+    const wanted = codexPermissionPolicy(effectivePermission, this.scope);
     const networkAccess = network ?? this.network;
+    const sandboxPolicy = wanted ? await this.turnSandboxPolicy(wanted, networkAccess) : undefined;
+    if (!this.alive || !this.threadId || this.active) {
+      return { status: 'not_accepted', reason: 'Codex thread is closed or busy' };
+    }
     let finish!: () => void;
     const idle = new Promise<void>((resolve) => { finish = resolve; });
     const turn: ActiveTurn = {
@@ -602,14 +766,18 @@ export class CodexAppServerPilot implements AgentSessionDriver {
         input: codexTurnInput(prompt, attachments),
         ...(effort ? { effort } : {}),
         ...(model ? { model } : {}),
-        sandboxPolicy: wanted.sandboxType === 'readOnly'
-          ? { type: 'readOnly', networkAccess }
-          : { type: 'workspaceWrite', writableRoots: [], networkAccess, excludeTmpdirEnvVar: false, excludeSlashTmp: false },
-        approvalPolicy: wanted.approvalPolicy, approvalsReviewer: 'user',
+        ...(sandboxPolicy ? { sandboxPolicy } : {}),
+        ...(wanted ? {
+          approvalPolicy: wanted.approvalPolicy,
+          ...(wanted.approvalsReviewer ? { approvalsReviewer: wanted.approvalsReviewer } : {}),
+        } : {}),
       }));
       const id = string(object(result.turn).id);
       if (!id) throw new Error('Codex did not acknowledge a turn ID');
-      if (policy) this.policy = policy;
+      this.requestedPermission = requested;
+      this.appliedPermission = effectivePermission;
+      if (wanted) this.appliedPolicy = wanted;
+      this.emitPermissionState();
       if (network !== undefined) this.network = network;
       this.observeStart(turn, id);
       return { status: 'accepted' };
@@ -820,7 +988,10 @@ export class CodexAppServerPilot implements AgentSessionDriver {
     const params = object(message.params);
     if (!method && typeof id === 'number') {
       this.pending.get(id)?.(message.error
-        ? new RpcRejection(this.redact(string(object(message.error).message) ?? 'Codex rejected the request'))
+        ? new RpcRejection(
+          this.redact(string(object(message.error).message) ?? 'Codex rejected the request'),
+          typeof object(message.error).code === 'number' ? object(message.error).code as number : undefined,
+        )
         : null, message.result);
       return;
     }
@@ -830,6 +1001,14 @@ export class CodexAppServerPilot implements AgentSessionDriver {
       return;
     }
     if (this.threadId && params.threadId === this.threadId) {
+      if (method === 'item/autoApprovalReview/completed') {
+        const denial = readCodexAutoReviewDenial(params);
+        if (denial) {
+          this.events.onAutoReviewDenied?.(this.active?.turnKey ?? null, {
+            ...denial, summary: this.redact(denial.summary), rationale: denial.rationale ? this.redact(denial.rationale) : null,
+          });
+        }
+      }
       if (method === 'thread/goal/updated') {
         this.events.onGoalChanged?.(this.redactGoal(parseCodexGoal(params.goal)));
         return;

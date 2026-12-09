@@ -1,6 +1,8 @@
 import { ipcMain, webContents } from 'electron';
 import { listLocalCliInventory } from '../local-cli.js';
+import { parseAgentPermissionsSettings, type AgentPermissionsSettings } from '../orchestration/agent-permissions.js';
 import {
+  getAgentPermissions,
   getSettings,
   updateSettings,
   clearVoicePrint,
@@ -43,6 +45,30 @@ function broadcastOrchestrationSettingsChanged(): void {
   for (const wc of webContents.getAllWebContents()) {
     wc.send('settings:orchestration-changed');
   }
+}
+
+const agentPermissionsListeners = new Set<(settings: AgentPermissionsSettings) => void>();
+
+/** Main-process observers of agent permission changes. */
+export function onAgentPermissionsChanged(listener: (settings: AgentPermissionsSettings) => void): () => void {
+  agentPermissionsListeners.add(listener);
+  return () => agentPermissionsListeners.delete(listener);
+}
+
+/**
+ * Validates and stores a person's agent-permission settings. Strict: unknown keys or values are
+ * refused rather than dropped, so a malformed write can never widen a stored choice.
+ */
+export function buildAgentPermissionsUpdate(
+  value: unknown,
+): { ok: true; settings: AgentPermissionsSettings } | { ok: false; error: string } {
+  const parsed = parseAgentPermissionsSettings(value);
+  return parsed.ok ? { ok: true, settings: parsed.value } : parsed;
+}
+
+export interface RegisterSettingsIpcOptions {
+  /** Only the person's own windows (main and settings) may change agent permissions. */
+  isPersonSender?: (webContentsId: number) => boolean;
 }
 
 export interface OrchestrationSettingsPatch {
@@ -147,7 +173,36 @@ export function buildVoicePrefUpdate(
   return { ok: true, next };
 }
 
-export function registerSettingsIpc(): void {
+export function registerSettingsIpc(options: RegisterSettingsIpcOptions = {}): void {
+  // No callback means no window has been authorized; permission reads and writes both deny.
+  const isPerson = (id: number) => options.isPersonSender?.(id) ?? false;
+  ipcMain.handle('settings:get-agent-permissions', async (event) => {
+    if (!isPerson(event.sender.id)) return { ok: false, error: 'Sender is not an authorized application window' };
+    return { ok: true, settings: getAgentPermissions() };
+  });
+
+  ipcMain.handle('settings:set-agent-permissions', async (event, value: unknown) => {
+    if (!isPerson(event.sender.id)) return { ok: false, error: 'Sender is not an authorized application window' };
+    const result = buildAgentPermissionsUpdate(value);
+    if (!result.ok) return result;
+    try {
+      updateSettings({ agentPermissions: result.settings });
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    }
+    for (const listener of [...agentPermissionsListeners]) {
+      try {
+        listener(result.settings);
+      } catch (error) {
+        console.warn('[settings] agent permissions listener failed:', error);
+      }
+    }
+    for (const wc of webContents.getAllWebContents()) {
+      if (isPerson(wc.id)) wc.send('settings:agent-permissions-changed', result.settings);
+    }
+    return { ok: true, settings: result.settings };
+  });
+
   ipcMain.handle('settings:get-voice-config', async () => {
     const settings = getSettings();
     return {

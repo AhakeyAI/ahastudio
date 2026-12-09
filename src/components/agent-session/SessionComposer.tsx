@@ -1,6 +1,6 @@
 import { memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type Ref } from 'react';
 import {
-  ArrowUp, FileText, GitBranch, Globe, Lock, MessageCircleQuestion, ShieldAlert, Square, X } from 'lucide-react';
+  ArrowUp, FileText, GitBranch, Globe, Lock, MessageCircleQuestion, ShieldAlert, ShieldX, Square, X } from 'lucide-react';
 import { composerDrafts, type ComposerDraftAttachment } from '../../lib/composer-drafts';
 import { appendDraftBlock } from '../../lib/composer-targets';
 import { prepareImageForAttachment } from '../../lib/image-compression';
@@ -43,7 +43,9 @@ import { ComposerCatalogPanel } from './ComposerCatalogPanel';
 import { ComposerCommandMenu, type ComposerSuggestion } from './ComposerCommandMenu';
 import { ComposerContextMenu } from './ComposerContextMenu';
 import { ComposerModelPicker } from './ComposerModelPicker';
-import { ComposerPolicyPicker } from './ComposerPolicyPicker';
+import { ComposerPermissionPicker, ComposerPolicyPicker, type ComposerPermissionControl } from './ComposerPolicyPicker';
+import { ApprovalFacts } from './ApprovalFacts';
+import { PERMISSION_CHOICE_LABELS, READ_ONLY_LABEL, approvalCardText } from '../../lib/agent-permissions';
 import { SessionQueue } from './SessionQueue';
 import { useAgentSession } from './session-context';
 import { LoadingSpinner } from '../ui';
@@ -75,8 +77,7 @@ function ApprovalBanner({ item }: { item: ApprovalItem }) {
         <span className="asv-banner-title">需要授权</span>
         <code className="asv-banner-tool">{item.tool || item.method}</code>
       </div>
-      {item.input && <pre className="asv-banner-detail">{item.input}</pre>}
-      {item.reason && <div className="asv-banner-note">{item.reason}</div>}
+      <ApprovalFacts item={item} variant="banner" />
       <div className="asv-banner-actions">
         <input
           className="asv-banner-input"
@@ -87,6 +88,43 @@ function ApprovalBanner({ item }: { item: ApprovalItem }) {
         />
         <button type="button" className="asv-btn" disabled={busy} onClick={() => void decide(false)}>拒绝</button>
         <button type="button" className="asv-btn is-primary" disabled={busy} onClick={() => void decide(true)}>允许</button>
+      </div>
+    </div>
+  );
+}
+
+type AutoReviewDenial = NonNullable<AgentSessionInfo['autoReviewDenial']>;
+
+/** Codex's auto review refused an action; the person may let that one action through once. */
+function AutoReviewDenialBanner({ denial, onApprove }: { denial: AutoReviewDenial; onApprove?: (id: string) => Promise<boolean> }) {
+  const [busy, setBusy] = useState(false);
+  const summary = approvalCardText(denial.summary, 2_000);
+  const rationale = approvalCardText(denial.rationale, 2_000);
+  return (
+    <div className="asv-banner is-approval is-auto-review" role="group" aria-label="智能代审拒绝">
+      <div className="asv-banner-head">
+        <ShieldX size={14} />
+        <span className="asv-banner-title">Codex 智能代审拒绝了一个操作</span>
+      </div>
+      {summary && <pre className="asv-banner-detail">{summary}</pre>}
+      {rationale && <div className="asv-banner-note">理由：{rationale}</div>}
+      <div className="asv-banner-actions">
+        <span className="asv-banner-note asv-banner-grow">
+          {denial.approvable ? '只放行这一次；之后的同类操作仍由智能代审判断。' : '这个操作无法单独放行，可以在对话里换一种做法。'}
+        </span>
+        {denial.approvable && onApprove && (
+          <button
+            type="button"
+            className="asv-btn is-primary"
+            disabled={busy}
+            onClick={() => {
+              setBusy(true);
+              void onApprove(denial.id).finally(() => setBusy(false));
+            }}
+          >
+            {busy ? '正在放行…' : '仍允许此操作'}
+          </button>
+        )}
       </div>
     </div>
   );
@@ -210,6 +248,11 @@ export interface SessionComposerProps {
   policyChoices?: readonly AgentSessionPolicy[];
   /** Why the permission level cannot change, shown on the locked chip. */
   policyLockedReason?: string;
+  /** Direct conversations on a 5-choice host: replaces the legacy `policy` picker. */
+  permission?: ComposerPermissionControl;
+  /** The latest Codex auto-review denial the person may approve once. */
+  autoReviewDenial?: AutoReviewDenial | null;
+  onApproveAutoReviewDenial?: (id: string) => Promise<boolean>;
   network?: boolean;
   onNetworkChange?: (network: boolean) => void;
   /** A control change is being saved. */
@@ -977,9 +1020,9 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
     slash && (slash.freshSessionArmed || slash.usageLimitsOpen || slash.goal || slash.feedback),
   );
   const hasBannerLane =
-    props.approvals.length > 0 || Boolean(props.directQuestions?.length) || hasSlashBanners;
+    props.approvals.length > 0 || Boolean(props.directQuestions?.length) || hasSlashBanners || Boolean(props.autoReviewDenial);
   const hasEndedStrip = !props.alive && Boolean(
-    props.policy || (!props.direct && props.readOnly !== undefined) || props.readOnly ||
+    props.permission || props.policy || (!props.direct && props.readOnly !== undefined) || props.readOnly ||
       props.usageLimits || props.usage,
   );
 
@@ -987,6 +1030,13 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
     <div className="asv-dock-inner">
       {hasBannerLane && (
         <div className="asv-banner-lane">
+          {props.autoReviewDenial && (
+            <AutoReviewDenialBanner
+              key={props.autoReviewDenial.id}
+              denial={props.autoReviewDenial}
+              {...(props.onApproveAutoReviewDenial ? { onApprove: props.onApproveAutoReviewDenial } : {})}
+            />
+          )}
           {props.approvals.map((item) => <ApprovalBanner key={item.id} item={item} />)}
           {props.onAnswer && props.directQuestions?.map((entry) => (
             <DirectQuestionBanner
@@ -1198,7 +1248,9 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
               <span className="asv-composer-hint">Enter 发送 · Shift+Enter 换行</span>
             )}
             <div className="asv-composer-actions">
-              {props.policy && props.onPolicyChange ? (
+              {props.permission ? (
+                <ComposerPermissionPicker control={props.permission} disabled={Boolean(props.controlsBusy)} />
+              ) : props.policy && props.onPolicyChange ? (
                 <ComposerPolicyPicker
                   policy={props.policy}
                   choices={toolbar ? capabilities.policies : props.policyChoices ?? Object.keys(POLICY_LABELS) as AgentSessionPolicy[]}
@@ -1270,7 +1322,12 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
       )}
       {hasEndedStrip && (
         <div className="asv-context-strip">
-          {props.policy ? (
+          {props.permission ? (
+            <Chip icon={<Lock size={12} />}>
+              {props.permission.support.asksNoApprovals ? '无审批提示' : PERMISSION_CHOICE_LABELS[props.permission.state.permissionMode]}
+              {props.permission.state.readOnly ? ` · ${READ_ONLY_LABEL}` : ''}
+            </Chip>
+          ) : props.policy ? (
             <Chip icon={<Lock size={12} />}>{POLICY_LABELS[props.policy]}</Chip>
           ) : !props.direct && props.readOnly !== undefined ? (
             <Chip icon={<Lock size={12} />}>{props.readOnly ? POLICY_LABELS['read-only'] : POLICY_LABELS['workspace-write']}</Chip>

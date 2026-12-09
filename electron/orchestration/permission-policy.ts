@@ -87,6 +87,8 @@ export interface PermissionRequestFacts {
   command?: string;
   paths?: readonly string[];
   cwd?: string;
+  /** The provider asks to run this outside its sandbox; never auto-allowed or grantable for workers. */
+  dangerouslyDisableSandbox?: boolean;
 }
 
 export type PermissionWhitelistRule = 'read-only-command' | 'read-only-tool' | 'verification-command';
@@ -186,13 +188,16 @@ export function permissionFactsFromHook(
 /** Facts from a headless driver's approval request (Codex app-server, Claude SDK, ACP). */
 export function permissionFactsFromRuntime(
   toolName: string,
-  request: { toolInput: string; command?: string; cwd?: string; paths?: readonly string[] },
+  request: { toolInput: string; command?: string; cwd?: string; paths?: readonly string[]; dangerouslyDisableSandbox?: boolean },
 ): PermissionRequestFacts {
   const command = nonEmpty(request.command) ??
     (isShellPermissionTool(toolName) ? nonEmpty(request.toolInput) : undefined);
   const paths = (request.paths ?? []).filter((p) => typeof p === 'string' && p.trim());
   const cwd = nonEmpty(request.cwd);
-  return { toolName, ...(command ? { command } : {}), ...(paths.length ? { paths } : {}), ...(cwd ? { cwd } : {}) };
+  return {
+    toolName, ...(command ? { command } : {}), ...(paths.length ? { paths } : {}), ...(cwd ? { cwd } : {}),
+    ...(request.dangerouslyDisableSandbox === true ? { dangerouslyDisableSandbox: true } : {}),
+  };
 }
 
 type PathApi = typeof path.win32;

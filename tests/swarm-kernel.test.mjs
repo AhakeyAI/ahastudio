@@ -284,7 +284,7 @@ test('members ping each other directly until the ring breaker hands the loop to 
   assert.ok(service.store.listMembers(swarm.id).every((m) => m.state === 'waiting' && m.pendingWakeSeqs.length === 0));
 });
 
-test('the unattended permission policy confines writes, whitelists read-only inspection and denies the rest', async (t) => {
+test('the unattended accept-edits policy confines writes, whitelists read-only inspection and denies the rest', async (t) => {
   const { repo } = makeRepo(t, { 'calc.js': 'exports.add = (a, b) => a + b;\n' });
   const probes = [];
   const probe = async (spec, request) => {
@@ -318,7 +318,10 @@ test('the unattended permission policy confines writes, whitelists read-only ins
       },
     },
   });
-  const swarm = await service.createSwarm({ title: 'perm', objective: 'perm', repoPath: repo });
+  const swarm = await service.createSwarm({
+    title: 'perm', objective: 'perm', repoPath: repo,
+    memberCeiling: { policy: 'workspace-write', network: false, permission: { permissionMode: 'accept-edits', readOnly: false } },
+  });
   const coordinator = { swarmId: swarm.id, role: 'coordinator', name: 'coordinator', memberId: null };
   await service.addMember(coordinator, { name: 'writer', cli: 'codex', brief: 'write' });
   await service.addMember(coordinator, { name: 'reader', cli: 'claude', readOnly: true, inheritFrom: 'writer', brief: 'read' });

@@ -374,7 +374,7 @@ export class WorkstreamSwarmBridge {
 
     const session = await service.createSwarm({
       title, objective, repoPath: repo.rootPath, targetBranch: str(args.targetBranch) ?? repo.defaultBranch, mode,
-      coordinatorSessionId: sessionId, memberCeiling: { ...workstream.autonomy.memberCeiling },
+      coordinatorSessionId: sessionId, memberCeiling: structuredClone(workstream.autonomy.memberCeiling),
     });
     this.host.store.linkSwarmSession(workstreamId, session.id);
     const link = { kind: 'swarm' as const, swarmSessionId: session.id, label: session.title };

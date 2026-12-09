@@ -2,8 +2,12 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { basename } from 'node:path';
 import {
-  driverCapabilities, normalizeDriverId, supportedPolicy, terminalResumeArgs, type AgentDriverCapabilities,
+  driverCapabilities, normalizeDriverId, supportedPermission, supportedPolicy, terminalResumeArgs, type AgentDriverCapabilities,
 } from '../agent-drivers/driver-capabilities.js';
+import {
+  planTerminalPermissionLaunch, permissionStateFrom, presentationPaths, samePermissionState, stripAnsiControl, toLegacySessionPolicy,
+  type AgentPermissionState, type AgentPermissionsSettings, type CodexAutoReviewDenial, type EffectivePermissionState,
+} from './agent-permissions.js';
 import { AtomicSnapshotWriter } from '../persistence/atomic-snapshot-writer.js';
 import type { CodexModelOption } from './codex-catalog.js';
 import { approvalToolName } from './headless-workers.js';
@@ -11,7 +15,9 @@ import type {
   AgentGoalAction, AgentProvider, AgentQuestion, AgentRuntimeRequest, AgentRuntimeResponse, AgentSessionDriver,
   AgentSessionEvents, AgentSessionGoal, AgentSessionPolicy, AgentTurnAttachment, TurnDelivery,
 } from './agent-session-driver.js';
-import { WorkerTimeline, type WorkerTimelineChange, type WorkerTimelineSnapshot } from './worker-timeline.js';
+import {
+  WorkerTimeline, type WorkerTimelineApprovalPresentation, type WorkerTimelineChange, type WorkerTimelineSnapshot,
+} from './worker-timeline.js';
 
 export const AGENT_SESSION_ID = /^agent-session-[a-f0-9-]{36}$/;
 
@@ -32,7 +38,14 @@ export interface AgentSessionInfo {
   cwd: string;
   model: string | null;
   effort: string | null;
+  /** Legacy three-tier mirror of `permission`, for callers that predate the 5-choice model. */
   policy: AgentSessionPolicy;
+  /** The person's 5-choice permission for this conversation, clamped to what the driver enforces. */
+  permission: AgentPermissionState;
+  /** What the live driver reports it runs (transient, never persisted). */
+  effectivePermission?: EffectivePermissionState | null;
+  /** The latest Codex auto-review denial the person may approve once (transient). */
+  autoReviewDenial?: (Omit<CodexAutoReviewDenial, 'event'> & { id: string; approvable: boolean }) | null;
   network: boolean;
   /** Coordinates this Swarm 2.0 session through the Swarm MCP server. */
   swarmId?: string | null;
@@ -72,6 +85,7 @@ export interface QueuedMessage {
   model?: string | null;
   effort?: string | null;
   policy?: AgentSessionPolicy;
+  permission?: AgentPermissionState;
   network?: boolean;
   freshContext?: boolean;
   /** When the person submitted it (kept through the queue: confirmations are judged by this time). */
@@ -82,6 +96,8 @@ export interface QueuedMessage {
 
 type MessageInput = {
   text: string; model?: string | null; effort?: string | null; policy?: AgentSessionPolicy; network?: boolean;
+  /** The 5-choice permission; wins over `policy`. */
+  permission?: AgentPermissionState;
   freshContext?: boolean; attachments?: readonly AgentTurnAttachment[];
   /** Original submission time (a dequeued message keeps the time it was queued). */
   submittedAt?: number;
@@ -91,8 +107,8 @@ type MessageInput = {
 
 // The queue lives only as long as the process: after a restart nothing is sent on its own.
 // Capabilities are recomputed from the driver on load; older files have no provider or handoff.
-type SavedSession = Omit<AgentSessionInfo, 'status' | 'lastTurnStatus' | 'error' | 'pendingQuestions' | 'queued' | 'queuePaused' | 'goal' | 'capabilities' | 'provider' | 'handoff'>
-  & { provider?: unknown; handoff?: { ptyId?: unknown; at?: unknown } | null; timeline: WorkerTimelineSnapshot };
+type SavedSession = Omit<AgentSessionInfo, 'status' | 'lastTurnStatus' | 'error' | 'pendingQuestions' | 'queued' | 'queuePaused' | 'goal' | 'capabilities' | 'provider' | 'handoff' | 'permission' | 'effectivePermission' | 'autoReviewDenial'>
+  & { provider?: unknown; handoff?: { ptyId?: unknown; at?: unknown } | null; permission?: unknown; timeline: WorkerTimelineSnapshot };
 
 interface PendingRequest {
   turnKey: string;
@@ -116,6 +132,8 @@ interface Session {
   goalTurnInterrupted?: boolean;
   /** Policy the live process was launched with; Aha MCP approvals are baked in at that point. */
   launchedPolicy: AgentSessionPolicy | null;
+  /** The Codex auto-review event behind `info.autoReviewDenial`, kept host-side only. */
+  autoReviewEvent?: Record<string, unknown> | null;
   /** The live process already has the Swarm MCP (lobby or coordinator): binding needs no restart. */
   launchedSwarmMcp?: boolean;
   /** A title the person chose that the provider has not stored yet; sent when a process is next up. */
@@ -133,6 +151,9 @@ export interface AgentSessionManagerDependencies {
     sessionId: string, cwd: string, events: AgentSessionEvents,
     options: {
       policy: AgentSessionPolicy; provider: AgentProvider; resumeSessionId?: string;
+      /** The session's 5-choice permission; a person's own conversation always runs in `direct` scope. */
+      permission?: AgentPermissionState;
+      executionScope?: 'direct';
       /** Coordinator rules, for drivers that take them at launch (Claude Code) rather than in `open`. */
       developerInstructions?: string;
       /** The Swarm this coordinator session drives; its MCP server is the Swarm one, not Aha v1. */
@@ -168,10 +189,33 @@ export interface AgentSessionManagerDependencies {
   onPersonTurn?: (sessionId: string, submittedAt: number) => void;
   /** Where sessions are kept across restarts; omitted keeps them in memory only. */
   storageFile?: () => string;
+  /** Settings > Agent permissions, for the terminal flags of a handoff (custom arguments win). */
+  agentPermissions?: () => AgentPermissionsSettings | null;
+  /** Whether the host runs as POSIX root (Claude refuses bypass as root outside a sandbox). */
+  isRoot?: () => boolean;
+  platform?: string;
   now?: () => number;
 }
 
 const DECLINE: AgentRuntimeResponse = { decision: 'decline' };
+
+/** The approval card's provider facts: cleaned of ANSI/control text, blocked path first, never the raw command. */
+function approvalPresentation(request: AgentRuntimeRequest): WorkerTimelineApprovalPresentation {
+  const paths = presentationPaths(request.paths, request.blockedPath);
+  const text = (value: unknown, max: number) => stripAnsiControl(value, max);
+  const displayName = text(request.displayName, 200);
+  const decisionReason = text(request.decisionReason, 2_000);
+  const matchedAskRule = text(request.matchedAskRule, 500);
+  return {
+    ...(request.command ? { isCommand: true } : {}),
+    ...(displayName ? { displayName } : {}),
+    ...(decisionReason ? { decisionReason } : {}),
+    ...(matchedAskRule ? { matchedAskRule } : {}),
+    ...(paths.length ? { paths } : {}),
+    ...(request.dangerouslyDisableSandbox ? { dangerouslyDisableSandbox: true } : {}),
+    ...(request.personOnly ? { personOnly: true } : {}),
+  };
+}
 const MAX_SAVED_SESSIONS = 20;
 export const MAX_QUEUED_MESSAGES = 10;
 const MAX_GOAL_OBJECTIVE_CHARS = 2_000;
@@ -186,6 +230,18 @@ const GOAL_STATUS_LABELS: Record<AgentSessionGoal['status'], string> = {
 };
 
 const describeGoal = (goal: AgentSessionGoal) => `当前目标（${GOAL_STATUS_LABELS[goal.status]}）：${goal.objective}`;
+
+/** A session's permission and its legacy mirror, clamped to what the driver enforces (never wider). */
+function sessionPermission(provider: AgentProvider, input: { permission?: unknown; policy?: unknown }): {
+  permission: AgentPermissionState; policy: AgentSessionPolicy;
+} {
+  const requested = permissionStateFrom({
+    permission: input.permission && typeof input.permission === 'object' ? input.permission as Partial<AgentPermissionState> : null,
+    policy: input.policy,
+  });
+  const permission = supportedPermission(provider, requested, 'direct').state;
+  return { permission, policy: toLegacySessionPolicy(permission.permissionMode, permission.readOnly) };
+}
 
 /**
  * Conversations a person drives directly. The
@@ -225,7 +281,7 @@ export class AgentSessionManager {
   }
 
   async create(input: {
-    cwd: string; policy: AgentSessionPolicy; model?: string | null; effort?: string | null; network?: boolean;
+    cwd: string; policy: AgentSessionPolicy; permission?: AgentPermissionState; model?: string | null; effort?: string | null; network?: boolean;
     title?: string; provider?: AgentProvider; workstreamId?: string; sessionRole?: 'orchestrator' | 'member' | 'standalone';
   }): Promise<AgentSessionInfo> {
     const provider = normalizeDriverId(input.provider);
@@ -237,7 +293,7 @@ export class AgentSessionManager {
     const info: AgentSessionInfo = {
       id: `agent-session-${randomUUID()}`, provider, capabilities, handoff: null, title: input.title?.trim() || '', cwd: input.cwd,
       model: input.model ?? null, effort: capabilities.efforts ? input.effort ?? null : null,
-      policy: supportedPolicy(provider, input.policy), network: capabilities.network && (input.network ?? false),
+      ...sessionPermission(provider, input), network: capabilities.network && (input.network ?? false),
       ...(owner ? { workstreamId: owner, sessionRole: input.sessionRole ?? 'standalone' } : {}),
       providerSessionId: null, status: 'starting', error: null, pendingQuestions: [],
       queued: [], queuePaused: false, goal: null, createdAt: this.now(),
@@ -263,7 +319,7 @@ export class AgentSessionManager {
     const id = `agent-session-${randomUUID()}`;
     const info: AgentSessionInfo = {
       id, provider: 'codex', capabilities: driverCapabilities('codex'), handoff: null, title: input.title.trim(), cwd: input.cwd,
-      model: input.model ?? null, effort: input.effort ?? null, policy: input.policy, network: false,
+      model: input.model ?? null, effort: input.effort ?? null, ...sessionPermission('codex', { policy: input.policy }), network: false,
       ...(this.ownerFor(undefined) ? { workstreamId: this.ownerFor(undefined), sessionRole: 'standalone' as const } : {}),
       providerSessionId: input.providerSessionId, status: 'suspended', error: null,
       pendingQuestions: [], queued: [], queuePaused: false, goal: null, createdAt: this.now(),
@@ -292,20 +348,30 @@ export class AgentSessionManager {
     if (compact && (input.freshContext || !session.hasTurns)) {
       return { status: 'not_accepted', reason: '还没有可压缩的对话记录' };
     }
-    if (input.policy && !info.capabilities.policies.includes(input.policy)) {
+    if (!input.permission && input.policy && !info.capabilities.policies.includes(input.policy)) {
       return { status: 'not_accepted', reason: '当前会话驱动不支持这个权限档位' };
     }
+    if (input.permission && !info.capabilities.permissionModes.includes(input.permission.permissionMode)) {
+      return { status: 'not_accepted', reason: '当前会话驱动不支持这个权限档位' };
+    }
+    if (input.permission?.readOnly && !info.capabilities.supportsReadOnly) {
+      return { status: 'not_accepted', reason: '当前会话驱动不支持只读' };
+    }
     if (input.network && !info.capabilities.network) return { status: 'not_accepted', reason: '当前会话驱动不支持联网开关' };
-    const wanted = input.policy ?? info.policy;
+    const wantedState = input.permission || input.policy ? sessionPermission(info.provider, input) : null;
+    const wanted = wantedState?.policy ?? info.policy;
+    const wantedPermission = wantedState?.permission ?? info.permission;
+    const applyWanted = () => { info.policy = wanted; info.permission = wantedPermission; };
     if (input.freshContext) {
       if (info.status === 'running' || info.status === 'starting' || session.driver?.busy) {
         return { status: 'not_accepted', reason: `Session is ${info.status}` };
       }
       if (info.status === 'closed') return { status: 'not_accepted', reason: 'Session is closed' };
       const previousPolicy = info.policy;
+      const previousPermission = info.permission;
       const previousModel = info.model;
       const previousEffort = info.effort;
-      if (info.capabilities.policyNeedsRelaunch) info.policy = wanted;
+      applyWanted();
       if (input.model) info.model = input.model;
       if (input.effort !== undefined) info.effort = input.effort;
       info.goal = null;
@@ -322,6 +388,7 @@ export class AgentSessionManager {
       await this.connect(session, false);
       if ((info.status as AgentSessionStatus) !== 'idle') {
         info.policy = previousPolicy;
+        info.permission = previousPermission;
         info.model = previousModel;
         info.effort = previousEffort;
         this.sessionsChanged();
@@ -329,14 +396,17 @@ export class AgentSessionManager {
       }
     } else if (this.resumable(session)) {
       const previousPolicy = info.policy;
+      const previousPermission = info.permission;
       const previousModel = info.model;
       const previousEffort = info.effort;
-      if (info.capabilities.policyNeedsRelaunch) info.policy = wanted;
+      // A resumed process is launched with the wanted permission, so nothing is left to switch.
+      applyWanted();
       if (input.model) info.model = input.model;
       if (input.effort !== undefined) info.effort = input.effort;
       await this.connect(session, true, input.effort !== undefined);
       if (session.info.status !== 'idle') {
         info.policy = previousPolicy;
+        info.permission = previousPermission;
         info.model = previousModel;
         info.effort = previousEffort;
         this.sessionsChanged();
@@ -351,10 +421,12 @@ export class AgentSessionManager {
     }
     // A driver that fixes its tool approvals at launch (Pi) is restarted onto the same
     // conversation when the tier changes.
-    const relaunch = info.capabilities.policyNeedsRelaunch && wanted !== session.launchedPolicy;
+    const relaunch = (info.capabilities.policyNeedsRelaunch && wanted !== session.launchedPolicy) ||
+      session.driver.requiresRelaunchForPermission?.(wantedPermission) === true;
     if (relaunch) {
       const previous = info.policy;
-      info.policy = wanted;
+      const previousPermission = info.permission;
+      applyWanted();
       const driver = session.driver;
       session.generation++;
       session.driver = null;
@@ -365,6 +437,7 @@ export class AgentSessionManager {
       // connect() moved the status on; widen the type narrowed by the assignment above.
       if ((info.status as AgentSessionStatus) !== 'idle') {
         info.policy = previous;
+        info.permission = previousPermission;
         this.sessionsChanged();
         return { status: 'not_accepted', reason: info.error ?? 'Session did not restart' };
       }
@@ -380,7 +453,8 @@ export class AgentSessionManager {
       session.info.title = (text.split('\n')[0] || (firstSkill?.type === 'skill' ? `$${firstSkill.name}` : '附件')).slice(0, 60);
     }
     session.turnSubmittedAt = input.hostComposed ? undefined : submittedAt;
-    const delivery = await this.startTurn(session, text, input, input.hostComposed ? 'system' : undefined);
+    const turnInput = wantedState ? { ...input, policy: wanted, permission: wantedPermission } : input;
+    const delivery = await this.startTurn(session, text, turnInput, input.hostComposed ? 'system' : undefined);
     if (delivery.status === 'accepted' && !input.hostComposed) this.deps.onPersonTurn?.(id, submittedAt);
     // Codex may refuse to name a thread before its first turn; try again once it has one.
     if (delivery.status === 'accepted' && session.unsyncedName) void this.syncName(session);
@@ -411,6 +485,7 @@ export class AgentSessionManager {
       ...(input.model !== undefined ? { model: input.model } : {}),
       ...(input.effort !== undefined ? { effort: input.effort } : {}),
       ...(input.policy ? { policy: input.policy } : {}),
+      ...(input.permission ? { permission: { ...input.permission } } : {}),
       ...(input.network !== undefined ? { network: input.network } : {}),
       ...(input.freshContext ? { freshContext: true } : {}),
       ...(input.hostComposed ? { hostComposed: true } : {}),
@@ -418,6 +493,110 @@ export class AgentSessionManager {
     });
     this.sessionsChanged();
     return { ok: true, queued: true };
+  }
+
+  /**
+   * The person picked a permission for this conversation. A live process takes it in place when its
+   * driver can; one that can only take it at launch is restarted onto the same conversation now if
+   * idle, or before its next turn otherwise. Never wider than the driver enforces.
+   */
+  async setPermission(id: string, state: AgentPermissionState): Promise<
+    { ok: true; permission: AgentPermissionState; effective: EffectivePermissionState | null; pending: boolean } | { ok: false; error: string }
+  > {
+    const session = this.sessions.get(id);
+    if (!session) return { ok: false, error: '会话不存在' };
+    const { info } = session;
+    if (info.status === 'closed') return { ok: false, error: '会话已结束' };
+    if (!info.capabilities.permissionModes.includes(state.permissionMode)) return { ok: false, error: '当前会话驱动不支持这个权限档位' };
+    if (state.readOnly && !info.capabilities.supportsReadOnly) return { ok: false, error: '当前会话驱动不支持只读' };
+    const previous = {
+      permission: info.permission,
+      policy: info.policy,
+      effectivePermission: info.effectivePermission ? structuredClone(info.effectivePermission) : null,
+    };
+    const next = sessionPermission(info.provider, { permission: state });
+    info.permission = next.permission;
+    info.policy = next.policy;
+    const driver = session.driver;
+    let pending = false;
+    try {
+      if (driver?.alive && !info.handoff) {
+        if (info.status === 'starting') {
+          driver.permissionPickedWhileStarting?.(next.permission);
+          // No handshake confirmation yet: whatever the driver reports stays pending (counted as ask
+          // for sub-agent ceilings) until the open lands, or a conservative ask with no report.
+          const reported = driver.runningPermissionMode?.();
+          info.effectivePermission = reported ? { ...structuredClone(reported), pendingNextTurn: true } : {
+            requested: { ...next.permission },
+            effective: previous.effectivePermission?.effective ?? {
+              permissionMode: 'ask', readOnly: previous.permission.readOnly || next.permission.readOnly,
+            },
+            reported: previous.effectivePermission?.reported ?? null,
+            pendingNextTurn: true,
+            fallbackReason: previous.effectivePermission?.fallbackReason ?? null,
+            activeMode: previous.effectivePermission?.activeMode ?? null,
+          };
+          pending = true;
+        } else if (driver.applyPermissionMode) {
+          const result = await driver.applyPermissionMode(next.permission);
+          info.effectivePermission = result.state;
+          const idle = info.status === 'idle' && !driver.busy && session.requests.size === 0 && session.driver === driver;
+          if (result.status === 'needs-relaunch' && idle) {
+            await this.relaunch(session);
+          } else {
+            pending = result.status !== 'applied';
+          }
+        } else {
+          pending = true;
+        }
+      }
+    } catch (error) {
+      // Never leave a stricter intent on display while the old, wider driver keeps accepting sends.
+      info.permission = previous.permission;
+      info.policy = previous.policy;
+      info.effectivePermission = session.driver?.alive
+        ? session.driver.runningPermissionMode?.() ?? previous.effectivePermission
+        : null;
+      this.sessionsChanged();
+      return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    }
+    this.sessionsChanged();
+    return {
+      ok: true, permission: { ...info.permission }, pending,
+      effective: info.effectivePermission ? structuredClone(info.effectivePermission) : null,
+    };
+  }
+
+  /** The person approves one retry of the action Codex's auto review denied. */
+  async approveAutoReviewDenial(id: string, denialId: string): Promise<{ ok: true } | { ok: false; error: string }> {
+    const session = this.sessions.get(id);
+    const denial = session?.info.autoReviewDenial;
+    if (!session || !denial || denial.id !== denialId) return { ok: false, error: '没有可批准的自动审查拒绝' };
+    const event = session.autoReviewEvent;
+    if (!event || !session.driver?.alive || !session.driver.approveAutoReviewDenial) return { ok: false, error: '当前会话不能批准这个操作' };
+    const approved = await session.driver.approveAutoReviewDenial(event);
+    if (!approved) return { ok: false, error: 'Codex 未接受这次批准' };
+    session.info.autoReviewDenial = null;
+    session.autoReviewEvent = null;
+    this.sessionsChanged();
+    return { ok: true };
+  }
+
+  /** Restarts the idle process onto the same conversation, e.g. for a permission only set at launch. */
+  private async relaunch(session: Session): Promise<void> {
+    const driver = session.driver;
+    session.generation++;
+    session.driver = null;
+    session.info.status = 'starting';
+    this.sessionsChanged();
+    await driver?.close();
+    await this.connect(session, true);
+    const replacement = session.driver as AgentSessionDriver | null;
+    const running = replacement?.runningPermissionMode?.() ?? session.info.effectivePermission;
+    if ((session.info.status as string) !== 'idle' || !replacement?.alive || replacement.busy || !running ||
+        running.pendingNextTurn || !samePermissionState(running.requested, session.info.permission)) {
+      throw new Error(session.info.error ?? '权限切换后，会话未能恢复到已确认的运行状态');
+    }
   }
 
   /** Takes a message out of the queue (to edit or drop it) and returns it. */
@@ -462,7 +641,7 @@ export class AgentSessionManager {
   private async startTurn(
     session: Session, text: string,
     input: {
-      model?: string | null; effort?: string | null; policy?: AgentSessionPolicy; network?: boolean;
+      model?: string | null; effort?: string | null; policy?: AgentSessionPolicy; permission?: AgentPermissionState; network?: boolean;
       freshContext?: boolean; attachments?: readonly AgentTurnAttachment[];
     },
     origin?: 'system',
@@ -473,7 +652,13 @@ export class AgentSessionManager {
     const turnKey = `${info.id}:${++session.turns}`;
     const attachments = input.attachments ?? [];
     const previousPolicy = info.policy;
-    if (input.policy) info.policy = input.policy;
+    const previousPermission = info.permission;
+    const nextPermission = input.permission ?? (input.policy ? sessionPermission(info.provider, { policy: input.policy }).permission : null);
+    if (nextPermission) {
+      info.permission = nextPermission;
+      info.policy = toLegacySessionPolicy(nextPermission.permissionMode, nextPermission.readOnly);
+    }
+    const permissionChanged = nextPermission !== null && !samePermissionState(nextPermission, previousPermission);
     info.error = null;
     info.lastTurnStatus = null;
     info.status = 'running';
@@ -490,7 +675,7 @@ export class AgentSessionManager {
       turnKey, prompt: text, ...(attachments.length ? { attachments } : {}),
       effort: input.effort !== undefined ? input.effort : info.effort,
       ...(input.model && input.model !== info.model ? { model: input.model } : {}),
-      ...(input.policy && input.policy !== previousPolicy ? { policy: input.policy } : {}),
+      ...(permissionChanged ? { policy: info.policy, permission: info.permission, executionScope: 'direct' as const } : {}),
       ...(input.network !== undefined && input.network !== info.network ? { network: input.network } : {}),
     });
     if (delivery.status === 'accepted') {
@@ -511,6 +696,7 @@ export class AgentSessionManager {
       });
     } else {
       info.policy = previousPolicy;
+      info.permission = previousPermission;
       timeline.endActiveTurn('failed', delivery.reason);
       // Unknown acceptance leaves the provider thread in an unknown state; do not send into it again.
       if (delivery.status === 'unknown_acceptance') {
@@ -999,7 +1185,7 @@ export class AgentSessionManager {
    * CLI's own resume flags. Only one writer at a time: nothing is sent from here until `reclaim`.
    */
   async handoffToTerminal(id: string): Promise<
-    { ok: true; cliId: AgentProvider; args: string[]; cwd: string } | { ok: false; error: string }
+    { ok: true; cliId: AgentProvider; args: string[]; cwd: string; notice: string | null } | { ok: false; error: string }
   > {
     const session = this.sessions.get(id);
     if (!session) return { ok: false, error: '会话不存在' };
@@ -1013,8 +1199,17 @@ export class AgentSessionManager {
       return { ok: false, error: '请等本轮结束后再在终端中继续' };
     }
     if (info.status === 'closed') return { ok: false, error: '会话已结束' };
-    const args = terminalResumeArgs(info.provider, info.providerSessionId);
-    if (!args) return { ok: false, error: '无法生成终端恢复命令' };
+    const resumeArgs = terminalResumeArgs(info.provider, info.providerSessionId);
+    if (!resumeArgs) return { ok: false, error: '无法生成终端恢复命令' };
+    if (info.provider === 'opencode' && info.permission.readOnly) {
+      return { ok: false, error: 'OpenCode 没有可验证的终端只读启动参数。为避免恢复后获得写权限，已取消终端交接；当前只读会话保持运行。请继续在此窗口使用，或先明确切换到其他权限。' };
+    }
+    // The terminal keeps the conversation's own permission; hand-written custom flags still win.
+    const permissionLaunch = planTerminalPermissionLaunch({
+      agent: info.provider, settings: this.deps.agentPermissions?.() ?? null, state: info.permission,
+      platform: this.deps.platform ?? process.platform, isRoot: this.deps.isRoot?.() === true, env: [process.env],
+    });
+    const args = [...resumeArgs, ...permissionLaunch.args];
     const driver = session.driver;
     session.generation++;
     session.driver = null;
@@ -1026,7 +1221,7 @@ export class AgentSessionManager {
     this.sessionsChanged();
     // Wait for the process to be gone before the terminal opens the same conversation.
     await driver?.close();
-    return { ok: true, cliId: info.provider, args, cwd: info.cwd };
+    return { ok: true, cliId: info.provider, args, cwd: info.cwd, notice: permissionLaunch.notice };
   }
 
   /** Records the terminal pane that took the conversation, so reclaiming can check it exited. */
@@ -1062,6 +1257,8 @@ export class AgentSessionManager {
     const rejoin = resume && Boolean(info.providerSessionId) && session.hasTurns;
     info.status = 'starting';
     info.error = null;
+    // A new process confirms its own state; the last one's must not stand in during the handshake.
+    info.effectivePermission = null;
     if (resume) this.sessionsChanged();
     const generation = ++session.generation;
     try {
@@ -1078,7 +1275,7 @@ export class AgentSessionManager {
       const events = this.eventsFor(session, generation);
       session.events = events;
       session.driver = this.deps.launch(info.id, info.cwd, events, {
-        policy: info.policy, provider: info.provider,
+        policy: info.policy, permission: { ...info.permission }, executionScope: 'direct', provider: info.provider,
         ...(developerInstructions ? { developerInstructions } : {}),
         ...(workstreamId ? { workstreamId } : {}),
         ...(swarmId ? { swarmId } : {}),
@@ -1090,7 +1287,8 @@ export class AgentSessionManager {
       session.launchedWorkstreamId = workstreamId;
       info.provider = session.driver.provider;
       info.providerSessionId = await session.driver.open({
-        cwd: info.cwd, model: info.model, policy: info.policy, network: info.network,
+        cwd: info.cwd, model: info.model, policy: info.policy, permission: { ...info.permission }, executionScope: 'direct',
+        network: info.network,
         ...(rejoin ? { effort: info.effort, restoreSavedEffort: !explicitEffort } : info.effort ? { effort: info.effort } : {}),
         ...(developerInstructions ? { developerInstructions } : {}),
         ...(rejoin && info.providerSessionId ? { resumeSessionId: info.providerSessionId } : {}),
@@ -1103,6 +1301,7 @@ export class AgentSessionManager {
       info.effort = session.driver.provider !== 'codex' && session.driver.effectiveEffort !== undefined
         ? session.driver.effectiveEffort
         : (session.driver.effectiveEffort ?? info.effort);
+      info.effectivePermission = session.driver.runningPermissionMode?.() ?? null;
       info.status = 'idle';
       timeline.setMeta({ alive: true, providerSessionId: info.providerSessionId });
       void this.syncName(session);
@@ -1157,6 +1356,18 @@ export class AgentSessionManager {
         info.goal = goal;
         this.sessionsChanged();
       },
+      onPermissionStateChanged: (state) => {
+        if (!current()) return;
+        info.effectivePermission = structuredClone(state);
+        this.sessionsChanged();
+      },
+      onAutoReviewDenied: (_turnKey, denial) => {
+        if (!current()) return;
+        const { event, ...shown } = denial;
+        info.autoReviewDenial = { ...shown, id: `ard_${randomUUID().replace(/-/g, '').slice(0, 12)}`, approvable: Boolean(event) };
+        session.autoReviewEvent = event;
+        this.sessionsChanged();
+      },
       onTurnCompleted: (_turnKey, result) => {
         if (!current()) return;
         this.cancelRequests(session, 'Turn ended');
@@ -1209,6 +1420,7 @@ export class AgentSessionManager {
             approvalId: requestId, dispatchId: turnKey, method: request.method,
             tool: approvalToolName(request.method),
             input: request.toolInput, reason: request.message ?? null, status: 'pending',
+            presentation: approvalPresentation(request),
           });
         });
       },
@@ -1242,6 +1454,7 @@ export class AgentSessionManager {
       approvalId: requestId, dispatchId: pending.turnKey, method: pending.request.method,
       tool: approvalToolName(pending.request.method),
       input: pending.request.toolInput, reason: pending.request.message ?? null, status, resolution: reason,
+      presentation: approvalPresentation(pending.request),
     });
   }
 
@@ -1300,7 +1513,7 @@ export class AgentSessionManager {
         ? { ptyId: typeof rest.handoff.ptyId === 'string' ? rest.handoff.ptyId : null, at: rest.handoff.at }
         : null;
       const session = this.track({
-        ...rest, provider, capabilities, handoff, policy: supportedPolicy(provider, rest.policy),
+        ...rest, provider, capabilities, handoff, ...sessionPermission(provider, rest),
         network: capabilities.network && rest.network === true,
         swarmId: capabilities.orchestration && typeof rest.swarmId === 'string' && role !== 'orchestrator' ? rest.swarmId : null,
         workstreamId: owner,
@@ -1322,7 +1535,7 @@ export class AgentSessionManager {
       .map(({ info, timeline }) => {
         const {
           status: _status, lastTurnStatus: _lastTurnStatus, error: _error, pendingQuestions: _questions, queued: _queued, queuePaused: _paused, goal: _goal,
-          capabilities: _capabilities, ...rest
+          capabilities: _capabilities, effectivePermission: _effective, autoReviewDenial: _denial, ...rest
         } = info;
         return { ...rest, timeline: timeline.archive() };
       });

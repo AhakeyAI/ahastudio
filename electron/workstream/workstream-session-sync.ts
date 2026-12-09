@@ -1,5 +1,6 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
+import { sameCeiling, snapshotRunningPermission, type AgentPermissionState, type EffectivePermissionState } from '../orchestration/agent-permissions.js';
 import type { AgentSessionPolicy } from '../orchestration/agent-session-driver.js';
 import type { ActiveTurnOrigin } from './workstream-swarm-bridge.js';
 import type { WorkstreamService } from './workstream-service.js';
@@ -12,6 +13,9 @@ export interface WorkstreamSessionLike {
   error?: string | null;
   policy: AgentSessionPolicy;
   network: boolean;
+  /** The 5-choice state the conversation asked for, and what its driver really runs. */
+  permission?: AgentPermissionState;
+  effectivePermission?: EffectivePermissionState | null;
   workstreamId?: string | null;
   sessionRole?: 'orchestrator' | 'member' | 'standalone' | null;
 }
@@ -139,16 +143,19 @@ export class WorkstreamSessionSync {
 
   private syncCeiling(workstreamId: string, info: WorkstreamSessionLike): void {
     const ws = this.service.store.getWorkstream(workstreamId)!;
-    const ceiling = { policy: info.policy, network: info.network };
-    if (ws.autonomy.memberCeiling.policy !== ceiling.policy || ws.autonomy.memberCeiling.network !== ceiling.network) {
+    // Sub-agents follow what the Orchestrator really runs; a pick that has not landed counts as ask.
+    const ceiling = snapshotRunningPermission(info);
+    const current = ws.autonomy.memberCeiling;
+    if (!sameCeiling(current, ceiling) || current.permission === undefined) {
       this.service.store.updateWorkstream(workstreamId, { autonomy: { memberCeiling: ceiling } });
+      this.service.runner.enforceCeiling(workstreamId);
     }
     const swarm = this.service.bridge.swarm;
     if (!swarm) return;
     for (const swarmId of ws.swarmSessionIds) {
       const session = swarm.store.getSession(swarmId);
       if (!session || session.phase === 'completed') continue;
-      if (session.memberCeiling?.policy === ceiling.policy && session.memberCeiling?.network === ceiling.network) continue;
+      if (sameCeiling(session.memberCeiling, ceiling) && session.memberCeiling?.permission !== undefined) continue;
       swarm.setMemberCeiling(swarmId, ceiling);
     }
   }

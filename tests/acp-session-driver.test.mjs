@@ -1,0 +1,365 @@
+// ACP permission upgrade: declarative session modes (Antigravity), launch-granted full access,
+// read-only via the dialect's mode (OpenCode), serialized mode writes, honest fallbacks, and
+// host answers that only ever pick `allow_once`.
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { tmpdir } from 'node:os';
+import { createInterface } from 'node:readline';
+import { PassThrough } from 'node:stream';
+import test from 'node:test';
+import { AcpSessionDriver } from '../dist-electron/agent-drivers/acp/acp-session-driver.js';
+import { ACP_LAUNCH_SPECS, acpLaunchArgs, acpLaunchGrantsFullAccess } from '../dist-electron/agent-drivers/acp/acp-dialects.js';
+
+const S = (permissionMode, readOnly = false) => ({ permissionMode, readOnly });
+const INIT = { protocolVersion: 1, agentCapabilities: { loadSession: true, promptCapabilities: { image: false } }, authMethods: [] };
+const AGY_MODES = (ids = ['default', 'accept-edits', 'plan'], current = 'default') => ({
+  sessionId: 's1', modes: { currentModeId: current, availableModes: ids.map((id) => ({ id, name: id })) },
+});
+const OPENCODE_SESSION = {
+  sessionId: 's1',
+  configOptions: [{ id: 'mode', category: 'mode', type: 'select', currentValue: 'build', options: [{ value: 'build', name: 'Build' }, { value: 'plan', name: 'Plan' }] }],
+};
+
+function fakeChild() {
+  const child = new EventEmitter();
+  child.stdin = new PassThrough();
+  child.stdout = new PassThrough();
+  child.stderr = new PassThrough();
+  child.exitCode = null;
+  child.signalCode = null;
+  child.pid = 4343;
+  child.kill = () => {
+    if (child.exitCode === null && child.signalCode === null) {
+      child.signalCode = 'SIGKILL';
+      child.stdout.end();
+      setImmediate(() => child.emit('close', null, 'SIGKILL'));
+    }
+    return true;
+  };
+  return child;
+}
+
+/** A scripted ACP agent; `permissionOptions` makes each prompt ask once before ending the turn. */
+function agent(child, { sessionNew, permissionOptions = null, refuseMode = null, toolCall = null } = {}) {
+  const seen = [];
+  const answers = [];
+  const send = (message) => child.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n');
+  const pending = new Map();
+  createInterface({ input: child.stdin }).on('line', (line) => {
+    const message = JSON.parse(line);
+    seen.push(message);
+    if (!message.method && pending.has(message.id)) {
+      pending.get(message.id)(message);
+      pending.delete(message.id);
+      return;
+    }
+    const { id, method, params } = message;
+    if (method === 'initialize') send({ id, result: INIT });
+    else if (method === 'session/new' || method === 'session/load' || method === 'session/resume') send({ id, result: sessionNew });
+    else if (method === 'session/set_mode') {
+      if (refuseMode && params.modeId === refuseMode) send({ id, error: { code: -32602, message: `mode ${refuseMode} refused` } });
+      else send({ id, result: {} });
+    } else if (method === 'session/set_config_option') {
+      send({ id, result: { configOptions: sessionNew.configOptions?.map((o) => (o.id === params.configId ? { ...o, currentValue: params.value } : o)) } });
+    } else if (method === 'session/prompt') {
+      if (!permissionOptions) {
+        send({ id, result: { stopReason: 'end_turn' } });
+        return;
+      }
+      const requestId = 900 + seen.length;
+      pending.set(requestId, (reply) => {
+        answers.push(reply.result);
+        send({ id, result: { stopReason: 'end_turn' } });
+      });
+      send({ id: requestId, method: 'session/request_permission', params: {
+        sessionId: 's1',
+        toolCall: toolCall ?? { toolCallId: 'tc1', kind: 'execute', title: 'Run tests', rawInput: { command: 'npm test' } },
+        options: permissionOptions,
+      } });
+    } else if (method && id !== undefined) send({ id, result: {} });
+  });
+  return { seen, answers, modeWrites: () => seen.filter((m) => m.method === 'session/set_mode').map((m) => m.params.modeId) };
+}
+
+function recorder(onRequest = async () => ({ decision: 'decline' })) {
+  const requests = [];
+  const states = [];
+  let resolve;
+  let finished = new Promise((done) => { resolve = done; });
+  return {
+    requests, states,
+    next: () => { finished = new Promise((done) => { resolve = done; }); },
+    get finished() { return finished; },
+    events: {
+      onTurnStarted() {}, onTimeline() {},
+      onRequest: (_key, request) => { requests.push(request); return onRequest(request); },
+      onTurnCompleted: (_key, result) => resolve(result),
+      onPermissionStateChanged: (state) => states.push(state),
+      onExit() {},
+    },
+  };
+}
+
+async function openDriver(driver, { sessionNew, options = {}, open = {}, ...agentOptions }) {
+  const child = fakeChild();
+  const io = agent(child, { sessionNew, ...agentOptions });
+  const rec = recorder(agentOptions.onRequest);
+  const acp = new AcpSessionDriver(child, ACP_LAUNCH_SPECS[driver], rec.events, { acceptanceWindowMs: 100, ...options });
+  await acp.open({ cwd: tmpdir(), model: null, policy: 'workspace-write', ...open });
+  return { acp, io, rec };
+}
+
+const OPTIONS = [
+  { optionId: 'always', name: 'Always', kind: 'allow_always' },
+  { optionId: 'once', name: 'Once', kind: 'allow_once' },
+  { optionId: 'no', name: 'No', kind: 'reject_once' },
+];
+
+test('Antigravity full access is a direct-only launch flag; sandboxed workers never get it', () => {
+  const spec = ACP_LAUNCH_SPECS.antigravity;
+  assert.equal(acpLaunchGrantsFullAccess(spec, S('full-access'), 'direct'), true);
+  assert.equal(acpLaunchGrantsFullAccess(spec, S('full-access'), 'sandboxed-worker'), false);
+  assert.equal(acpLaunchGrantsFullAccess(spec, S('full-access', true), 'direct'), false, 'unsupported read-only clamps to ask');
+  assert.deepEqual(acpLaunchArgs(spec, S('full-access'), 'direct'), [...spec.args, '--dangerously-skip-permissions']);
+  assert.deepEqual(acpLaunchArgs(spec, S('accept-edits'), 'direct'), [...spec.args]);
+  assert.deepEqual(acpLaunchArgs(spec, S('full-access'), 'sandboxed-worker'), [...spec.args]);
+  for (const driver of ['grok', 'opencode']) {
+    assert.deepEqual(acpLaunchArgs(ACP_LAUNCH_SPECS[driver], S('full-access'), 'direct'), [...ACP_LAUNCH_SPECS[driver].args]);
+  }
+});
+
+test('Antigravity session modes are written live, serialized, and fall back to ask when unavailable', async () => {
+  const { acp, io } = await openDriver('antigravity', {
+    sessionNew: AGY_MODES(), options: { executionScope: 'direct', permission: S('accept-edits') },
+    open: { permission: S('accept-edits'), executionScope: 'direct' },
+  });
+  assert.deepEqual(io.modeWrites(), ['accept-edits']);
+  assert.deepEqual(acp.runningPermissionMode().effective, S('accept-edits'));
+
+  // Two picks in a row are written in order, never interleaved.
+  const [a, b] = await Promise.all([acp.applyPermissionMode(S('ask')), acp.applyPermissionMode(S('accept-edits'))]);
+  assert.deepEqual([a.status, b.status], ['applied', 'applied']);
+  assert.deepEqual(io.modeWrites(), ['accept-edits', 'default', 'accept-edits']);
+
+  // Full access needs the launch flag, and `own` cannot undo a mode the host already set.
+  assert.equal(acp.requiresRelaunchForPermission(S('full-access')), true);
+  assert.equal((await acp.applyPermissionMode(S('full-access'))).status, 'needs-relaunch');
+  assert.equal((await acp.applyPermissionMode(S('own'))).status, 'needs-relaunch');
+  await acp.close();
+
+  const missing = await openDriver('antigravity', {
+    sessionNew: AGY_MODES(['default', 'plan']), options: { executionScope: 'direct' },
+    open: { permission: S('accept-edits'), executionScope: 'direct' },
+  });
+  const state = missing.acp.runningPermissionMode();
+  assert.deepEqual(state.effective, S('ask'), 'a mode the agent does not offer falls back to asking');
+  assert.match(state.fallbackReason, /mode_unavailable:accept-edits/);
+  assert.deepEqual(missing.io.modeWrites(), [], 'already in the ask mode, nothing to write');
+  await missing.acp.close();
+});
+
+test('a launch-granted Antigravity full access leaves the remaining prompts to the person', async () => {
+  const { acp, io, rec } = await openDriver('antigravity', {
+    sessionNew: AGY_MODES(), permissionOptions: OPTIONS,
+    options: { executionScope: 'direct', permission: S('full-access'), launchedFullAccess: true },
+    open: { permission: S('full-access'), executionScope: 'direct' },
+    onRequest: async () => ({ decision: 'accept' }),
+  });
+  assert.equal(acp.requiresRelaunchForPermission(S('full-access')), false);
+  assert.equal(acp.requiresRelaunchForPermission(S('ask')), true, 'dropping the launch flag needs a new process');
+  await acp.startTurn({ turnKey: 'k1', prompt: 'go' });
+  await rec.finished;
+  assert.equal(rec.requests.length, 1, 'what agy still asks is the person\'s');
+  assert.deepEqual(io.answers[0], { outcome: { outcome: 'selected', optionId: 'once' } });
+  await acp.close();
+});
+
+test('Grok full access: the host answers with allow_once only and never persists a grant', async () => {
+  const direct = await openDriver('grok', {
+    sessionNew: { sessionId: 's1' }, permissionOptions: OPTIONS,
+    options: { executionScope: 'direct', permission: S('full-access') }, open: { permission: S('full-access'), executionScope: 'direct' },
+  });
+  await direct.acp.startTurn({ turnKey: 'k1', prompt: 'go' });
+  await direct.rec.finished;
+  assert.equal(direct.rec.requests.length, 0, 'full access answers ordinary prompts itself');
+  assert.deepEqual(direct.io.answers[0], { outcome: { outcome: 'selected', optionId: 'once' } }, 'allow_always is offered first but never picked');
+  await direct.acp.close();
+
+  // Only an "always" option: nobody may grant it permanently, so it is declined without a card,
+  // in a direct conversation and in a sandboxed worker alike, whatever the person would answer.
+  const alwaysOnly = [{ optionId: 'always', name: 'Always', kind: 'allow_always' }, { optionId: 'no', name: 'No', kind: 'reject_once' }];
+  for (const scope of ['direct', 'worker']) {
+    const options = scope === 'direct' ? { executionScope: 'direct', permission: S('full-access') } : { permission: S('ask') };
+    const run = await openDriver('grok', {
+      sessionNew: { sessionId: 's1' }, permissionOptions: alwaysOnly, onRequest: async () => ({ decision: 'accept' }),
+      options, open: { ...options },
+    });
+    await run.acp.startTurn({ turnKey: 'k1', prompt: 'go' });
+    await run.rec.finished;
+    assert.equal(run.rec.requests.length, 0, `${scope}: no card can turn a generic accept into allow_always`);
+    assert.deepEqual(run.io.answers[0], { outcome: { outcome: 'selected', optionId: 'no' } }, scope);
+    await run.acp.close();
+  }
+});
+
+test('Grok ask sends every prompt to the person; unsupported auto falls back to ask', async () => {
+  const { acp, io, rec } = await openDriver('grok', {
+    sessionNew: { sessionId: 's1' }, permissionOptions: OPTIONS, onRequest: async () => ({ decision: 'decline' }),
+    options: { executionScope: 'direct' }, open: { permission: S('auto'), executionScope: 'direct' },
+  });
+  const state = acp.runningPermissionMode();
+  assert.deepEqual(state.effective, S('ask'));
+  assert.equal(state.fallbackReason, 'unsupported_mode:auto');
+  await acp.startTurn({ turnKey: 'k1', prompt: 'go' });
+  await rec.finished;
+  assert.equal(rec.requests.length, 1);
+  assert.deepEqual(io.answers[0], { outcome: { outcome: 'selected', optionId: 'no' } });
+  await acp.close();
+});
+
+test('direct coordinator Aha allowlist never answers with allow_always on its own', async () => {
+  const alwaysOnly = [{ optionId: 'always', name: 'Always', kind: 'allow_always' }, { optionId: 'no', name: 'No', kind: 'reject_once' }];
+  const { acp, io, rec } = await openDriver('grok', {
+    sessionNew: { sessionId: 's1' }, permissionOptions: alwaysOnly,
+    toolCall: { toolCallId: 'tc1', kind: 'tool', title: 'mcp__aha__swarm', rawInput: { action: 'status' } },
+    options: { executionScope: 'direct', permission: S('full-access'), ahaMcp: { role: 'coordinator' } },
+    open: { permission: S('full-access'), executionScope: 'direct' },
+    onRequest: async () => ({ decision: 'accept' }),
+  });
+  await acp.startTurn({ turnKey: 'k1', prompt: 'go' });
+  await rec.finished;
+  assert.equal(rec.requests.length, 0, 'without allow_once neither the machine nor the person can approve');
+  assert.deepEqual(io.answers[0], { outcome: { outcome: 'selected', optionId: 'no' } });
+  await acp.close();
+});
+
+test('an ACP human-only dialect warning reaches the host as personOnly', async () => {
+  const options = [
+    { optionId: 'always', name: 'Always', kind: 'allow_always', _meta: { 'agy.security.warning': { message: 'A person must decide' } } },
+    { optionId: 'once', name: 'Once', kind: 'allow_once' },
+    { optionId: 'no', name: 'No', kind: 'reject_once' },
+  ];
+  const { acp, rec } = await openDriver('antigravity', {
+    sessionNew: AGY_MODES(), permissionOptions: options, onRequest: async () => ({ decision: 'accept' }),
+    options: { executionScope: 'direct', permission: S('ask') }, open: { permission: S('ask'), executionScope: 'direct' },
+  });
+  await acp.startTurn({ turnKey: 'k1', prompt: 'go' });
+  await rec.finished;
+  assert.equal(rec.requests.length, 1);
+  assert.equal(rec.requests[0].personOnly, true);
+  assert.match(rec.requests[0].message, /person must decide/);
+  await acp.close();
+});
+
+test('ACP rejects ask when the native catalog has no equivalent mode', async () => {
+  const { acp, io } = await openDriver('antigravity', {
+    sessionNew: AGY_MODES(['accept-edits', 'plan'], 'accept-edits'),
+    options: { executionScope: 'direct', permission: S('accept-edits') },
+    open: { permission: S('accept-edits'), executionScope: 'direct' },
+  });
+  await assert.rejects(acp.applyPermissionMode(S('ask')), /没有提供与「逐项确认」对应的模式/);
+  assert.deepEqual(io.modeWrites(), [], 'no RPC claims a mode change that cannot happen');
+  const state = acp.runningPermissionMode();
+  assert.deepEqual(state.requested, S('accept-edits'));
+  assert.deepEqual(state.effective, S('accept-edits'));
+  assert.equal(state.pendingNextTurn, false);
+  await acp.close();
+});
+
+test('OpenCode read-only switches to its plan mode and refuses prompts without asking', async () => {
+  const { acp, io, rec } = await openDriver('opencode', {
+    sessionNew: OPENCODE_SESSION, permissionOptions: OPTIONS,
+    options: { executionScope: 'direct' }, open: { permission: S('full-access', true), executionScope: 'direct' },
+  });
+  const writes = io.seen.filter((m) => m.method === 'session/set_config_option').map((m) => m.params.value);
+  assert.deepEqual(writes, ['plan']);
+  await acp.startTurn({ turnKey: 'k1', prompt: 'go' });
+  await rec.finished;
+  assert.equal(rec.requests.length, 0);
+  assert.deepEqual(io.answers[0], { outcome: { outcome: 'selected', optionId: 'no' } });
+  // Leaving read-only returns to the agent's normal mode live.
+  assert.equal((await acp.applyPermissionMode(S('ask'))).status, 'applied');
+  assert.deepEqual(io.seen.filter((m) => m.method === 'session/set_config_option').map((m) => m.params.value), ['plan', 'build']);
+  await acp.close();
+});
+
+test('a refused mode write keeps the old mode and reports the failure', async () => {
+  const { acp, io } = await openDriver('antigravity', {
+    sessionNew: AGY_MODES(), refuseMode: 'accept-edits', options: { executionScope: 'direct' }, open: { executionScope: 'direct' },
+  });
+  await assert.rejects(acp.applyPermissionMode(S('accept-edits')), /refused/);
+  assert.deepEqual(acp.runningPermissionMode().effective, S('ask'), 'the agent refused, so the old mode held');
+  assert.equal(acp.requiresRelaunchForPermission(S('ask')), false, 'a refusal is an answer, not an unknown state');
+  assert.deepEqual(io.modeWrites(), ['accept-edits']);
+  await acp.close();
+});
+
+test('ACP keeps a reported current mode with an empty catalog and refuses a switch it cannot confirm', async () => {
+  const sessionNew = { sessionId: 's1', modes: { currentModeId: 'accept-edits', availableModes: [] } };
+  const { acp, io } = await openDriver('antigravity', {
+    sessionNew, options: { executionScope: 'direct' }, open: { permission: S('own'), executionScope: 'direct' },
+  });
+  assert.equal(acp.runningPermissionMode().reported, 'accept-edits', 'the reported mode is kept without a catalog');
+  await assert.rejects(acp.applyPermissionMode(S('ask')), /当前没有提供与「逐项确认」对应的模式/);
+  const state = acp.runningPermissionMode();
+  assert.deepEqual(state.effective, S('own'), 'a refused tightening never claims to have landed');
+  assert.equal(state.reported, 'accept-edits');
+  assert.deepEqual(io.modeWrites(), []);
+  await acp.close();
+});
+
+test('ACP without native modes reports accept-edits as ask, since the host still asks for edits', async () => {
+  const { acp, rec } = await openDriver('antigravity', {
+    sessionNew: { sessionId: 's1' }, permissionOptions: OPTIONS, onRequest: async () => ({ decision: 'decline' }),
+    options: { executionScope: 'direct' }, open: { permission: S('accept-edits'), executionScope: 'direct' },
+  });
+  const state = acp.runningPermissionMode();
+  assert.deepEqual(state.effective, S('ask'));
+  assert.match(state.fallbackReason, /mode_unavailable:accept-edits/);
+  assert.equal(state.pendingNextTurn, false, 'a settled fallback is not pending');
+  assert.equal(state.reported, null);
+  await acp.startTurn({ turnKey: 'k1', prompt: 'edit' });
+  await rec.finished;
+  assert.equal(rec.requests.length, 1, 'ordinary edits still reach the person');
+  await acp.close();
+});
+
+test('an Antigravity permission asked as a question never offers or returns allow_always', async () => {
+  const interaction = { toolCallId: 'interaction_1', kind: 'other', title: 'Continue?' };
+  const asked = [];
+  const both = await openDriver('antigravity', {
+    sessionNew: { sessionId: 's1' }, toolCall: interaction, permissionOptions: OPTIONS,
+    onRequest: async (request) => { asked.push(request); return { answers: { q1: ['Once'] } }; },
+    options: { executionScope: 'direct' }, open: { permission: S('ask'), executionScope: 'direct' },
+  });
+  await both.acp.startTurn({ turnKey: 'k1', prompt: 'go' });
+  await both.rec.finished;
+  assert.equal(asked[0].kind, 'question');
+  assert.deepEqual(asked[0].questions[0].options.map((option) => option.label), ['Once', 'No'], 'the persistent choice is not offered');
+  assert.deepEqual(both.io.answers[0], { outcome: { outcome: 'selected', optionId: 'once' } });
+  await both.acp.close();
+
+  // A reply naming the persistent option is refused, never echoed back.
+  const echoed = await openDriver('antigravity', {
+    sessionNew: { sessionId: 's1' }, toolCall: interaction, permissionOptions: OPTIONS,
+    onRequest: async () => ({ answers: { q1: ['Always'] } }),
+    options: { executionScope: 'direct' }, open: { permission: S('ask'), executionScope: 'direct' },
+  });
+  await echoed.acp.startTurn({ turnKey: 'k1', prompt: 'go' });
+  await echoed.rec.finished;
+  assert.notDeepEqual(echoed.io.answers[0], { outcome: { outcome: 'selected', optionId: 'always' } });
+  await echoed.acp.close();
+
+  // With only a persistent choice there is no question to ask: the host declines it.
+  const alwaysOnly = await openDriver('antigravity', {
+    sessionNew: { sessionId: 's1' }, toolCall: interaction,
+    permissionOptions: [{ optionId: 'always', name: 'Always', kind: 'allow_always' }, { optionId: 'no', name: 'No', kind: 'reject_once' }],
+    onRequest: async () => ({ answers: { q1: ['Always'] } }),
+    options: { executionScope: 'direct' }, open: { permission: S('ask'), executionScope: 'direct' },
+  });
+  await alwaysOnly.acp.startTurn({ turnKey: 'k1', prompt: 'go' });
+  await alwaysOnly.rec.finished;
+  assert.equal(alwaysOnly.rec.requests.length, 0);
+  assert.deepEqual(alwaysOnly.io.answers[0], { outcome: { outcome: 'selected', optionId: 'no' } });
+  await alwaysOnly.acp.close();
+});

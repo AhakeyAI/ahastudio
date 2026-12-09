@@ -49,6 +49,7 @@ import {
   type TimelineBlock,
 } from '../../lib/worker-timeline-model';
 import type { WorkerTimelineFileChange, WorkerTimelineItem } from '../../types';
+import { ApprovalFacts } from './ApprovalFacts';
 import { DiffBlock } from './SessionCode';
 import { SessionMarkdown } from './SessionMarkdown';
 import { SessionReasoningBody } from './SessionTurnChrome';
@@ -451,7 +452,7 @@ const APPROVAL_STATUS = { pending: '等待授权', approved: '已允许', denied
 
 function ApprovalRow({ item, turnKey }: { item: Item<'approval'>; turnKey?: string }) {
   const Icon = item.status === 'approved' ? ShieldCheck : item.status === 'pending' ? ShieldAlert : ShieldX;
-  const hasDetail = Boolean(item.input || item.reason || (item.resolution && item.status !== 'pending'));
+  const hasDetail = Boolean(item.input || item.reason || item.presentation || (item.resolution && item.status !== 'pending'));
   return (
     <WorkLogRow
       icon={<Icon {...ICON} />}
@@ -467,8 +468,7 @@ function ApprovalRow({ item, turnKey }: { item: Item<'approval'>; turnKey?: stri
       trailing={<span className={`asv-row-status is-${item.status}`}>{APPROVAL_STATUS[item.status]}</span>}
       renderDetail={() => (
         <>
-          {item.input && <pre className="asv-output is-command">{item.input}</pre>}
-          {item.reason && <div className="asv-detail-note">{item.reason}</div>}
+          <ApprovalFacts item={item} variant="log" />
           {item.resolution && item.status !== 'pending' && <div className="asv-detail-note">{item.resolution}</div>}
         </>
       )}

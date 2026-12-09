@@ -615,3 +615,36 @@ test('P1-07: real provider onTurnCompleted failure keeps status failed (not idle
   assert.equal(rt.store.getAgent(rt.ws.id, rt.ws.orchestratorAgentId).lastOutcomeUnknown, false);
   assert.equal(rt.store.isWakeSuspended(rt.ws.id), false);
 });
+
+test('an Orchestrator still starting hands sub-agents an ask ceiling until its handshake confirms full access', async (t) => {
+  const root = tmpDir(t);
+  const rt = await makeRuntime(t, { root, repo: makeRepo(root) });
+  let releaseOpen;
+  const gate = new Promise((resolve) => { releaseOpen = resolve; });
+  const full = { permissionMode: 'full-access', readOnly: false };
+  const driver = {
+    provider: 'codex', alive: true, busy: false, sessionId: null,
+    async open() { await gate; driver.sessionId = 'slow-orchestrator'; return driver.sessionId; },
+    runningPermissionMode: () => ({ requested: { ...full }, effective: { ...full }, reported: 'danger-full-access/never', pendingNextTurn: false, fallbackReason: null, activeMode: 'full-access' }),
+    async startTurn() { return { status: 'not_accepted', reason: 'unused' }; },
+    async close() { driver.alive = false; },
+    read() { return null; }, redactText: (text) => text,
+  };
+  const manager = new AgentSessionManager({ launch: () => driver, workstreamInstructions: (_id, wsId) => `[workstream ${wsId}]` });
+  t.after(() => manager.dispose());
+  const sync = new WorkstreamSessionSync(rt.service, (id) => manager.activeTurnOrigin(id));
+  t.after(manager.onSessionsChanged((sessions) => sync.onSessionsChanged(sessions)));
+  const ceiling = () => rt.store.getWorkstream(rt.ws.id).autonomy.memberCeiling;
+
+  const creating = manager.create({ cwd, permission: full, policy: 'full-auto', workstreamId: rt.ws.id, sessionRole: 'orchestrator' });
+  await waitFor(() => manager.list().length === 1 && manager.list()[0].status === 'starting', { label: 'orchestrator starting' });
+  rt.service.restoreOrchestratorSession(rt.ws.id, manager.list()[0].id);
+  sync.onSessionsChanged(manager.list());
+  assert.deepEqual(ceiling().permission, { permissionMode: 'ask', readOnly: false }, 'an unconfirmed handshake never lends full access');
+  assert.notEqual(ceiling().policy, 'full-auto');
+
+  releaseOpen();
+  await creating;
+  await waitFor(() => ceiling().permission?.permissionMode === 'full-access', { label: 'confirmed ceiling' });
+  assert.equal(ceiling().policy, 'full-auto');
+});
