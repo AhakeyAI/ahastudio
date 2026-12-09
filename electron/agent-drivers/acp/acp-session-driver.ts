@@ -697,8 +697,9 @@ export class AcpSessionDriver implements AgentSessionDriver {
         // The agent runs a native mode we cannot move it out of: the pick is not applied.
         throw new Error(`${this.spec.label} 当前没有提供与「${PERMISSION_MODE_NAMES[effective.permissionMode]}」对应的模式，权限保持不变`);
       } else {
-        // No catalog or current mode to compare against: keep the target and require the native RPC
-        // below to acknowledge it. An unsupported RPC rejects the pick instead of claiming success.
+        // The agent advertises no native modes at all: the host's own answers to its permission
+        // requests carry the pick, so there is no native mode to claim or confirm.
+        wanted = null;
       }
     }
     if (wanted && this.currentMode !== wanted) {
