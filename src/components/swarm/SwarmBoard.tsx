@@ -42,13 +42,13 @@ const unifiedEntryKey = (entry: UnifiedBoardEntry) => entry.id;
 const EMPTY_FILTER: BoardFilter = { query: '', channel: null, member: null };
 
 const EVENT_KIND_META: Record<WorkstreamBoardEvent['kind'], { label: string; tone: 'ok' | 'warn' | 'bad' | 'info' }> = {
-  'task-transition': { label: '任务流转', tone: 'info' },
-  'agent-message': { label: 'Agent 汇报', tone: 'info' },
-  'agent-outcome': { label: '结果核验', tone: 'warn' },
+  'task-transition': { label: 'Task update', tone: 'info' },
+  'agent-message': { label: 'Agent report', tone: 'info' },
+  'agent-outcome': { label: 'Outcome check', tone: 'warn' },
   'swarm-post': { label: 'Swarm', tone: 'info' },
-  'ask-user': { label: '待你拍板', tone: 'warn' },
-  'doc-published': { label: '文档发布', tone: 'ok' },
-  'automation-run': { label: '自动化', tone: 'info' },
+  'ask-user': { label: 'Needs you', tone: 'warn' },
+  'doc-published': { label: 'Doc published', tone: 'ok' },
+  'automation-run': { label: 'Automation', tone: 'info' },
 };
 
 export interface WorkstreamBoardContext {
@@ -66,6 +66,12 @@ export function formatPostTime(iso: string): string {
   if (Number.isNaN(d.getTime())) return '';
   const pad = (n: number) => String(n).padStart(2, '0');
   return `${d.getMonth() + 1}月${d.getDate()}日 ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function formatBoardTime(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleString('en-US', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
 }
 
 function PostAuthor({ from }: { from: string }) {
@@ -136,7 +142,7 @@ const UnifiedBoardItem = memo(function UnifiedBoardItem({
       <PostAuthor from={entry.from} />
       <div className="swarm-post-main">
         <header>
-          <b>{entry.from === 'user' ? '你' : entry.from === 'host' ? '宿主' : `@${entry.from}`}</b>
+          <b>{entry.from === 'user' ? 'You' : entry.from === 'host' ? 'Host' : `@${entry.from}`}</b>
           <span className="swarm-post-to">→ {targets}</span>
           {entry.taskId && (
             <button type="button" className="swarm-chip ws-board-ref-btn" onClick={() => onOpenTask?.(entry.taskId!)}>
@@ -146,7 +152,7 @@ const UnifiedBoardItem = memo(function UnifiedBoardItem({
           {kindBadge && <span className={`swarm-event is-${kindBadge.tone}`}>{kindBadge.label}</span>}
           {entry.isDone && !swarmHostEvent && <span className="swarm-event is-ok">[done]</span>}
           <span className="swarm-spacer" />
-          <span className="swarm-post-meta swarm-tnum">#{displaySeq} · {formatPostTime(entry.createdAt)}</span>
+          <span className="swarm-post-meta swarm-tnum">#{displaySeq} · {formatBoardTime(entry.createdAt)}</span>
         </header>
         <div className={`swarm-post-body${long && !expanded ? ' is-clamped' : ''}`}>
           <SwarmPostText text={entry.text} onRef={(seq) => onRef(seq, entry.source)} knownSeqs={knownSeqs} />
@@ -161,7 +167,7 @@ const UnifiedBoardItem = memo(function UnifiedBoardItem({
           </div>
         )}
         {long && (
-          <button type="button" className="swarm-link" onClick={() => setExpanded((v) => !v)}>{expanded ? '收起' : '展开全文'}</button>
+          <button type="button" className="swarm-link" onClick={() => setExpanded((v) => !v)}>{expanded ? 'Show less' : 'Show more'}</button>
         )}
       </div>
     </article>
@@ -281,7 +287,7 @@ function WorkstreamUnifiedBoard({
         }
         setDraft('');
         board.followEnd();
-        if (res.woke.length > 0) onNotify?.(`已唤醒 ${res.woke.map((n) => `@${n}`).join(' ')}`);
+        if (res.woke.length > 0) onNotify?.(`Woke ${res.woke.map((n) => `@${n}`).join(' ')}`);
         return;
       }
       // Star mode (no active Swarm): send directly to `@handle` with read-only & I4 gate checks.
@@ -301,7 +307,7 @@ function WorkstreamUnifiedBoard({
       }
       setDraft('');
       board.followEnd();
-      onNotify?.(`已向 @${resolved.agent.handle} 发送消息`);
+      onNotify?.(`Message sent to @${resolved.agent.handle}`);
       void workstreamClient.refreshSpace(ws.workstreamId);
     } finally {
       setSending(false);
@@ -329,18 +335,18 @@ function WorkstreamUnifiedBoard({
         <label className="swarm-search">
           <Search size={13} />
           <input
-            aria-label="搜索统一看板"
+            aria-label="Search board"
             value={filter.query}
-            placeholder="搜索看板事件 / #seq / TASK-N"
+            placeholder="Search board events, #seq or TASK-N"
             onChange={(e) => setFilter((f) => ({ ...f, query: e.target.value }))}
           />
-          {filter.query && <button type="button" aria-label="清除搜索" onClick={() => setFilter((f) => ({ ...f, query: '' }))}><X size={12} /></button>}
+          {filter.query && <button type="button" aria-label="Clear search" onClick={() => setFilter((f) => ({ ...f, query: '' }))}><X size={12} /></button>}
         </label>
         <button
           type="button"
           className={`swarm-icon-btn${filtersOpen || filtered ? ' is-active' : ''}`}
-          title="筛选"
-          aria-label="筛选"
+          title="Filter"
+          aria-label="Filter"
           aria-pressed={filtersOpen}
           onClick={() => setFiltersOpen((v) => !v)}
         >
@@ -349,21 +355,21 @@ function WorkstreamUnifiedBoard({
       </div>
       {filtersOpen && (
         <div className="swarm-board-filters">
-          <select value={filter.taskId ?? ''} onChange={(e) => setFilter((f) => ({ ...f, taskId: e.target.value || null }))} aria-label="按任务筛选">
-            <option value="">全部任务</option>
+          <select value={filter.taskId ?? ''} onChange={(e) => setFilter((f) => ({ ...f, taskId: e.target.value || null }))} aria-label="Filter by task">
+            <option value="">All tasks</option>
             {ws.tasks.map((t) => <option key={t.id} value={t.id}>{t.id} · {t.title.slice(0, 20)}</option>)}
           </select>
-          <select value={filter.channel ?? ''} onChange={(e) => setFilter((f) => ({ ...f, channel: e.target.value || null }))} aria-label="频道">
-            <option value="">全部频道</option>
+          <select value={filter.channel ?? ''} onChange={(e) => setFilter((f) => ({ ...f, channel: e.target.value || null }))} aria-label="Channel">
+            <option value="">All channels</option>
             {channels.map((c) => <option key={c} value={c}>#{c}</option>)}
           </select>
-          <select value={filter.member ?? ''} onChange={(e) => setFilter((f) => ({ ...f, member: e.target.value || null }))} aria-label="成员">
-            <option value="">全部成员</option>
+          <select value={filter.member ?? ''} onChange={(e) => setFilter((f) => ({ ...f, member: e.target.value || null }))} aria-label="Member">
+            <option value="">All members</option>
             {memberHandles.map((name) => (
-              <option key={name} value={name}>{name === 'host' ? '宿主' : name === 'user' ? '你' : `@${name}`}</option>
+              <option key={name} value={name}>{name === 'host' ? 'Host' : name === 'user' ? 'You' : `@${name}`}</option>
             ))}
           </select>
-          {filtered && <button type="button" className="swarm-link" onClick={() => setFilter(EMPTY_UNIFIED_BOARD_FILTER)}>清除</button>}
+          {filtered && <button type="button" className="swarm-link" onClick={() => setFilter(EMPTY_UNIFIED_BOARD_FILTER)}>Clear</button>}
         </div>
       )}
       <div
@@ -372,7 +378,7 @@ function WorkstreamUnifiedBoard({
         onScroll={(e) => board.onScroll(e.currentTarget)}
         data-virtual-count={shown.length}
       >
-        {shown.length === 0 && <div className="swarm-empty">{entries.length === 0 ? '看板还没有事件。任务流转、文档发布与 Agent 汇报都会汇聚在这里。' : '没有匹配的事件。'}</div>}
+        {shown.length === 0 && <div className="swarm-empty">{entries.length === 0 ? 'No board events yet. Task updates, published docs, and agent reports collect here.' : 'No matching events.'}</div>}
         {shown.length > 0 && (
           <div className="swarm-board-window" style={board.pad.top || board.pad.bottom ? { paddingTop: board.pad.top, paddingBottom: board.pad.bottom } : undefined}>
             {board.virtualItems.map((item) => {
@@ -401,17 +407,17 @@ function WorkstreamUnifiedBoard({
           disabled={readOnly}
           placeholder={
             readOnly
-              ? '当前快照只读，不能发送消息'
+              ? 'This snapshot is read-only, so messages are disabled'
               : activeSwarm
-                ? `向嵌套 Swarm #${effectiveChannel} 发帖；@成员 可唤醒插话纠偏（Enter 发送）`
-                : '星型模式：输入 @handle 消息内容 快速发给指定 Agent（受 I4 门禁保护，Enter 发送）'
+                ? `Post to nested Swarm #${effectiveChannel}; @member wakes them to steer (Enter to send)`
+                : 'Type @handle message to send it to that agent (I4-gated, Enter to send)'
           }
           onChange={(e) => setDraft(e.target.value)}
           onKeyDown={onKeyDown}
         />
         <div className="swarm-board-composer-row">
           {activeSwarm && swarmChannels.length > 0 && (
-            <select value={effectiveChannel} onChange={(e) => setChannel(e.target.value)} aria-label="发帖频道">
+            <select value={effectiveChannel} onChange={(e) => setChannel(e.target.value)} aria-label="Post channel">
               {swarmChannels.map((c) => <option key={c} value={c}>#{c}</option>)}
             </select>
           )}
@@ -426,7 +432,7 @@ function WorkstreamUnifiedBoard({
           </div>
           <span className="swarm-spacer" />
           <button type="button" className="swarm-btn is-primary" disabled={!draft.trim() || sending || readOnly} onClick={() => void send()}>
-            <Send size={12} /> 发送
+            <Send size={12} /> Send
           </button>
         </div>
       </div>

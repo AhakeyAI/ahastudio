@@ -2,12 +2,13 @@ import { useMemo, useState } from 'react';
 import {
   Check,
   ChevronDown,
+  ChevronRight,
   ChevronUp,
-  GitMerge,
+  Clock,
   ListTodo,
+  MoreHorizontal,
   PanelRightOpen,
   Pencil,
-  RefreshCw,
   RotateCcw,
   Search,
   ShieldAlert,
@@ -22,9 +23,18 @@ import {
 } from '../../lib/swarm-view-model';
 import { workstreamClient } from '../../lib/workstream-client';
 import { getWorkstreamTransport } from '../../lib/workstream-transport';
-import { groupUnifiedMembers, type UnifiedMemberEntry } from '../../lib/workstream-panel-model';
+import {
+  AGENT_TIME_RANGES,
+  AGENT_TIME_RANGE_LABELS,
+  filterEntriesByTimeRange,
+  formatCompactRelativeTime,
+  groupUnifiedMembers,
+  type AgentTimeRange,
+  type UnifiedMemberEntry,
+} from '../../lib/workstream-panel-model';
 import type { SwarmMemberView, WorkstreamAgentView } from '../../types';
 import { SwarmAvatar } from './SwarmAvatar';
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from '../ui';
 
 export interface WorkstreamMembersContext {
   workstreamId: string;
@@ -70,7 +80,8 @@ function WorkstreamUnifiedMembers({
   onNotify?: (message: string) => void;
 }) {
   const [query, setQuery] = useState('');
-  const [collapsed, setCollapsed] = useState<Record<string, boolean>>({ archived: true });
+  const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
+  const [idleRange, setIdleRange] = useState<AgentTimeRange>('all');
   const [busy, setBusy] = useState<string | null>(null);
   const [confirmKill, setConfirmKill] = useState<string | null>(null);
   const [renamingId, setRenamingId] = useState<string | null>(null);
@@ -200,237 +211,248 @@ function WorkstreamUnifiedMembers({
     ws.onOpenWorkstreamAgent(entry.agent);
   };
 
-  const renderCard = (entry: UnifiedMemberEntry) => {
+  const now = Date.now();
+  const busyOrReadOnly = readOnly || busy !== null;
+
+  const renderRow = (entry: UnifiedMemberEntry) => {
     const { agent, swarmMember, tier } = entry;
     const archived = Boolean(agent.archived);
-    const activity = archived ? 'retired' : tier === 'waiting_on_you' ? 'attention' : tier === 'working' ? 'working' : 'waiting';
     const isRenaming = renamingId === agent.id;
     const isReviving = revivingId === agent.id;
+    const [firstPerm, ...morePerms] = archived ? [] : agent.pendingPermissions;
+    const killArmed = Boolean(swarmMember && confirmKill === swarmMember.id);
+    const statusText = archived
+      ? (agent.archived === 'computer-kept' ? 'Archived · can be revived' : 'Archived · workspace deleted')
+      : tier === 'waiting_on_you'
+        ? (firstPerm ? 'Waiting on your approval' : agent.lastOutcomeUnknown ? 'Outcome unknown, needs your check' : 'Waiting on you')
+        : tier === 'working'
+          ? (agent.status === 'pending' ? 'Queued' : 'Running')
+          : 'Idle';
+    const time = formatCompactRelativeTime(agent.updatedAt, now);
 
     return (
-      <li key={agent.id} className={`swarm-member${archived ? ' is-retired' : ''}${agent.role === 'orchestrator' ? ' is-coordinator' : ''}`}>
-        <button type="button" className="swarm-member-open" onClick={() => openEntry(entry)} title={`打开 @${agent.handle} 的会话`}>
-          <SwarmAvatar name={agent.role === 'orchestrator' ? COORDINATOR : agent.handle} size={36} activity={activity} retired={archived} />
-        </button>
-        <div className="swarm-member-main">
-          <div className="swarm-member-head">
-            <button type="button" className="swarm-member-name" onClick={() => openEntry(entry)}>@{agent.handle}</button>
-            <span className="swarm-member-role" title={agent.title}>{agent.title} · {ROLE_LABELS[agent.role]}</span>
-            <span className="swarm-spacer" />
-            <span className="swarm-member-model swarm-tnum">{agent.cliId}{agent.model ? ` · ${agent.model}` : ''}</span>
-          </div>
-
-          <p className="swarm-member-last" title={agent.cwd}>
-            {agent.lastTurnText ? postHeadline(agent.lastTurnText) : agentWorkspaceSummary(agent)}
-          </p>
-
-          {/* In-card permission approvals (waitingOn: 'permission') */}
-          {!archived && agent.pendingPermissions.length > 0 && (
-            <div className="ws-mem-perm-box">
-              {agent.pendingPermissions.map((req) => (
-                <div key={req.id} className="ws-mem-perm-item">
-                  <div className="ws-mem-perm-text">
-                    <ShieldAlert size={12} />
-                    <span><b>{req.summary}</b> · {req.reason}</span>
-                  </div>
-                  <div className="ws-mem-perm-actions">
-                    <button
-                      type="button"
-                      className="swarm-mini-btn is-approve"
-                      disabled={readOnly || busy !== null}
-                      onClick={() => void handlePermission(agent, req.id, true)}
-                    >
-                      <Check size={11} /> 批准
-                    </button>
-                    <button
-                      type="button"
-                      className="swarm-mini-btn is-danger"
-                      disabled={readOnly || busy !== null}
-                      onClick={() => void handlePermission(agent, req.id, false)}
-                    >
-                      <X size={11} /> 拒绝
-                    </button>
-                  </div>
-                </div>
-              ))}
-            </div>
+      <li key={agent.id} className={`ws-agent-row is-${tier}${archived ? ' is-archived' : ''}`}>
+        <div className="ws-agent-line" onClick={() => openEntry(entry)}>
+          <span className={`ws-agent-dot is-${tier}${agent.status === 'pending' ? ' is-pending' : ''}`} aria-hidden="true" />
+          <button
+            type="button"
+            className="ws-agent-title"
+            title={`${agent.title} (@${agent.handle}) · ${statusText}\n${agent.cliId}${agent.model ? ` · ${agent.model}` : ''}`}
+            onClick={(event) => { event.stopPropagation(); openEntry(entry); }}
+          >
+            {agent.title || `@${agent.handle}`}
+          </button>
+          {(agent.role === 'swarm-member' || agent.role === 'orchestrator') && (
+            <span className="ws-agent-handle">@{agent.handle}</span>
           )}
-
-          {/* I4 unknown outcome alert & person ack */}
-          {agent.lastOutcomeUnknown && (
-            <div className="ws-mem-unknown">
-              <span>结果未知：{agent.lastError ?? '进程异常结束'}</span>
-              <button
-                type="button"
-                className="swarm-mini-btn"
-                disabled={readOnly || busy !== null}
-                onClick={() => void handleAckUnknown(agent)}
-              >
-                确认并继续
-              </button>
-            </div>
-          )}
-
-          {/* Inline rename form */}
-          {isRenaming && (
-            <div className="ws-mem-inline-form">
-              <input
-                value={renameText}
-                placeholder="输入新名称"
-                onChange={(e) => setRenameText(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') void handleRenameSubmit(agent);
-                  if (e.key === 'Escape') setRenamingId(null);
-                }}
-              />
-              <button type="button" className="swarm-mini-btn" disabled={readOnly || !renameText.trim() || busy !== null} onClick={() => void handleRenameSubmit(agent)}>保存</button>
-              <button type="button" className="swarm-mini-btn" onClick={() => setRenamingId(null)}>取消</button>
-            </div>
-          )}
-
-          {/* Archived computer-kept revive form */}
-          {isReviving && (
-            <div className="ws-mem-inline-form">
-              <input
-                value={reviveText}
-                placeholder={`发消息复活 @${agent.handle}…`}
-                onChange={(e) => setReviveText(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') void handleReviveSubmit(agent);
-                  if (e.key === 'Escape') setRevivingId(null);
-                }}
-              />
-              <button type="button" className="swarm-mini-btn" disabled={readOnly || !reviveText.trim() || busy !== null} onClick={() => void handleReviveSubmit(agent)}>复活发送</button>
-              <button type="button" className="swarm-mini-btn" onClick={() => setRevivingId(null)}>取消</button>
-            </div>
-          )}
-
-          <div className="swarm-member-foot">
-            <span className={`swarm-state is-${activity}`}>
-              <i />
-              {archived
-                ? (agent.archived === 'computer-kept' ? '已归档（可复活）' : '已归档（工作区已删）')
-                : tier === 'waiting_on_you'
-                  ? '待你处理'
-                  : tier === 'working'
-                    ? (agent.status === 'pending' ? '排队中' : '运行中')
-                    : '空闲'}
-            </span>
-            {agent.taskId && (
-              <button type="button" className="swarm-chip ws-board-ref-btn" onClick={() => ws.onOpenTask?.(agent.taskId!)}>
-                <ListTodo size={10} /> {agent.taskId}
-              </button>
-            )}
-            {swarmMember && (() => {
-              const badge = memberTierBadge(swarmMember);
-              return badge && !(badge.tier === 'read-only' && agent.readOnly)
-                ? <span className={`swarm-chip${badge.autonomous ? ' is-auto' : ''}`} title={badge.title} data-tier={badge.tier}>{badge.label}</span>
-                : null;
-            })()}
-            {agent.readOnly && <span className="swarm-chip">只读</span>}
-            {agent.pendingMessageCount > 0 && <span className="swarm-chip">待投递 {agent.pendingMessageCount}</span>}
-            <span className="swarm-spacer" />
-
-            <button type="button" className="swarm-mini-btn" onClick={() => openEntry(entry)} title="右侧打开会话">
-              <PanelRightOpen size={12} />
+          {tier === 'working' && agent.taskId && (
+            <button
+              type="button"
+              className="ws-agent-task"
+              title={`Open ${agent.taskId}`}
+              onClick={(event) => { event.stopPropagation(); ws.onOpenTask?.(agent.taskId!); }}
+            >
+              {agent.taskId}
             </button>
-
-            {entry.canRename && (
-              <button
-                type="button"
-                className="swarm-mini-btn"
-                disabled={readOnly || busy !== null}
-                title="重命名（设置 renamedByUser，Orchestrator 不可覆盖）"
-                onClick={() => {
-                  setRenamingId(isRenaming ? null : agent.id);
-                  setRenameText(agent.title);
-                }}
-              >
-                <Pencil size={11} />
+          )}
+          {agent.readOnly && <span className="ws-agent-flag">read-only</span>}
+          {agent.pendingMessageCount > 0 && <span className="ws-agent-flag" title="Messages waiting for delivery">{agent.pendingMessageCount} queued</span>}
+          <span className="swarm-spacer" />
+          {firstPerm && (
+            <span className="ws-agent-actions" onClick={(event) => event.stopPropagation()}>
+              <button type="button" className="ws-act-btn is-approve" disabled={busyOrReadOnly} title={`${firstPerm.summary} · ${firstPerm.reason}`} onClick={() => void handlePermission(agent, firstPerm.id, true)}>
+                <Check size={11} /> Approve
               </button>
-            )}
-
-            {entry.canInterrupt && (
-              <button
-                type="button"
-                className="swarm-mini-btn is-danger"
-                disabled={readOnly || busy !== null}
-                title="软中断当前回合（保留会话与 worktree）"
-                onClick={() => void handleInterrupt(agent)}
-              >
-                <Square size={10} /> 中断
+              <button type="button" className="ws-act-btn is-deny" disabled={busyOrReadOnly} title={`Deny: ${firstPerm.summary}`} onClick={() => void handlePermission(agent, firstPerm.id, false)}>
+                <X size={11} /> Deny
               </button>
-            )}
-
-            {entry.canRevive && (
-              <button
-                type="button"
-                className="swarm-mini-btn"
-                disabled={readOnly || busy !== null || agent.lastOutcomeUnknown}
-                title={agent.lastOutcomeUnknown ? '请先确认未知结果后再复活' : '发送消息原地复活该独立 Agent'}
-                onClick={() => {
-                  setRevivingId(isReviving ? null : agent.id);
-                  setReviveText('');
-                }}
-              >
-                <RotateCcw size={11} /> 发消息复活
+            </span>
+          )}
+          {!firstPerm && agent.lastOutcomeUnknown && (
+            <span className="ws-agent-actions" onClick={(event) => event.stopPropagation()}>
+              <button type="button" className="ws-act-btn" disabled={busyOrReadOnly} title={agent.lastError ?? 'The last turn ended without a confirmed outcome'} onClick={() => void handleAckUnknown(agent)}>
+                Acknowledge
               </button>
-            )}
-
-            {entry.canSyncLandKill && swarmMember && (
-              <>
-                <button
-                  type="button"
-                  className={`swarm-mini-btn is-danger${confirmKill === swarmMember.id ? ' is-armed' : ''}`}
-                  disabled={busy !== null || readOnly || Boolean(detail?.readOnly)}
-                  onClick={() => (confirmKill === swarmMember.id ? void actSwarm(swarmMember, 'kill') : setConfirmKill(swarmMember.id))}
-                  onBlur={() => setConfirmKill((c) => (c === swarmMember.id ? null : c))}
-                  title="结束 Swarm 成员"
-                >
-                  <Skull size={11} /> {confirmKill === swarmMember.id ? '确认 kill' : 'kill'}
+            </span>
+          )}
+          <span className="ws-agent-menu" onClick={(event) => event.stopPropagation()}>
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <button type="button" className="ws-row-more" aria-label={`Actions for @${agent.handle}`} title="Actions">
+                  <MoreHorizontal size={14} />
                 </button>
-              </>
-            )}
-          </div>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end" className="ws-row-menu">
+                <DropdownMenuItem onSelect={() => openEntry(entry)}>
+                  <PanelRightOpen size={13} /> Open session
+                </DropdownMenuItem>
+                {agent.taskId && ws.onOpenTask && (
+                  <DropdownMenuItem onSelect={() => ws.onOpenTask?.(agent.taskId!)}>
+                    <ListTodo size={13} /> Open {agent.taskId}
+                  </DropdownMenuItem>
+                )}
+                {entry.canRename && (
+                  <DropdownMenuItem disabled={busyOrReadOnly} onSelect={() => { setRenamingId(agent.id); setRenameText(agent.title); }}>
+                    <Pencil size={13} /> Rename
+                  </DropdownMenuItem>
+                )}
+                {entry.canInterrupt && (
+                  <DropdownMenuItem disabled={busyOrReadOnly} onSelect={() => void handleInterrupt(agent)}>
+                    <Square size={12} /> Interrupt turn
+                  </DropdownMenuItem>
+                )}
+                {entry.canRevive && (
+                  <DropdownMenuItem disabled={busyOrReadOnly || agent.lastOutcomeUnknown} onSelect={() => { setRevivingId(agent.id); setReviveText(''); }}>
+                    <RotateCcw size={13} /> Message to revive
+                  </DropdownMenuItem>
+                )}
+                {entry.canSyncLandKill && swarmMember && (
+                  <>
+                    <DropdownMenuSeparator />
+                    <DropdownMenuItem variant="destructive" disabled={busyOrReadOnly || Boolean(detail?.readOnly)} onSelect={() => setConfirmKill(swarmMember.id)}>
+                      <Skull size={13} /> Kill Swarm member
+                    </DropdownMenuItem>
+                  </>
+                )}
+              </DropdownMenuContent>
+            </DropdownMenu>
+          </span>
+          <span className="ws-agent-time" title={new Date(agent.updatedAt).toLocaleString()}>{time}</span>
         </div>
+
+        {firstPerm && (
+          <div className="ws-agent-sub">
+            <ShieldAlert size={12} />
+            <span><b>{firstPerm.summary}</b> · {firstPerm.reason}</span>
+          </div>
+        )}
+        {morePerms.map((req) => (
+          <div key={req.id} className="ws-agent-sub">
+            <ShieldAlert size={12} />
+            <span><b>{req.summary}</b> · {req.reason}</span>
+            <span className="swarm-spacer" />
+            <button type="button" className="ws-act-btn is-approve" disabled={busyOrReadOnly} onClick={() => void handlePermission(agent, req.id, true)}><Check size={11} /> Approve</button>
+            <button type="button" className="ws-act-btn is-deny" disabled={busyOrReadOnly} onClick={() => void handlePermission(agent, req.id, false)}><X size={11} /> Deny</button>
+          </div>
+        ))}
+        {!firstPerm && agent.lastOutcomeUnknown && (
+          <div className="ws-agent-sub is-warn">
+            <ShieldAlert size={12} />
+            <span>Outcome unknown: {agent.lastError ?? 'the process ended unexpectedly'}. Check its worktree, then acknowledge.</span>
+          </div>
+        )}
+
+        {isRenaming && (
+          <div className="ws-agent-form">
+            <input
+              autoFocus
+              value={renameText}
+              placeholder="New name"
+              aria-label={`Rename @${agent.handle}`}
+              onChange={(e) => setRenameText(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') void handleRenameSubmit(agent);
+                if (e.key === 'Escape') setRenamingId(null);
+              }}
+            />
+            <button type="button" className="ws-act-btn is-primary" disabled={readOnly || !renameText.trim() || busy !== null} onClick={() => void handleRenameSubmit(agent)}>Save</button>
+            <button type="button" className="ws-act-btn" onClick={() => setRenamingId(null)}>Cancel</button>
+          </div>
+        )}
+        {isReviving && (
+          <div className="ws-agent-form">
+            <input
+              autoFocus
+              value={reviveText}
+              placeholder={`Message @${agent.handle} to revive it…`}
+              aria-label={`Revive @${agent.handle}`}
+              onChange={(e) => setReviveText(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') void handleReviveSubmit(agent);
+                if (e.key === 'Escape') setRevivingId(null);
+              }}
+            />
+            <button type="button" className="ws-act-btn is-primary" disabled={readOnly || !reviveText.trim() || busy !== null} onClick={() => void handleReviveSubmit(agent)}>Send</button>
+            <button type="button" className="ws-act-btn" onClick={() => setRevivingId(null)}>Cancel</button>
+          </div>
+        )}
+        {killArmed && swarmMember && (
+          <div className="ws-agent-form is-danger">
+            <span>Kill @{swarmMember.name}? A worktree with uncommitted changes is kept.</span>
+            <span className="swarm-spacer" />
+            <button type="button" className="ws-act-btn is-deny" disabled={busy !== null || readOnly || Boolean(detail?.readOnly)} onClick={() => void actSwarm(swarmMember, 'kill')}>
+              <Skull size={11} /> Kill
+            </button>
+            <button type="button" className="ws-act-btn" onClick={() => setConfirmKill(null)}>Cancel</button>
+          </div>
+        )}
       </li>
     );
   };
 
   return (
-    <div className="swarm-members">
-      <label className="swarm-search">
-        <Search size={13} />
-        <input value={query} placeholder="搜索成员 / 标题 / CLI / TASK-N" onChange={(e) => setQuery(e.target.value)} />
-        {query && <button type="button" aria-label="清除搜索" onClick={() => setQuery('')}><X size={12} /></button>}
+    <div className="ws-agents">
+      <label className="ws-search is-wide">
+        <Search size={14} />
+        <input value={query} aria-label="Search agents" placeholder="Search agents..." onChange={(e) => setQuery(e.target.value)} />
+        {query && <button type="button" aria-label="Clear search" onClick={() => setQuery('')}><X size={12} /></button>}
       </label>
 
-      {groups.length === 0 && <div className="swarm-empty">没有匹配的成员。</div>}
+      {groups.length === 0 && (
+        <div className="ws-empty">
+          <p>{query ? 'No matching agents' : 'No agents yet'}</p>
+          {!query && <small>Agents appear here when the orchestrator delegates a task.</small>}
+        </div>
+      )}
 
       {groups.map((group) => {
         const isCollapsed = collapsed[group.tier] ?? group.defaultCollapsed;
+        const entries = group.tier === 'idle' ? filterEntriesByTimeRange(group.entries, idleRange, now) : group.entries;
         return (
-          <section key={group.tier} className={`ws-mem-tier is-${group.tier}`}>
-            <button
-              type="button"
-              className="swarm-retired-head"
-              aria-expanded={!isCollapsed}
-              onClick={() => setCollapsed((prev) => ({ ...prev, [group.tier]: !isCollapsed }))}
-            >
-              <span className={`ws-ov-group-dot is-tier-${group.tier}`} aria-hidden="true" />
-              <span>{group.label}</span>
-              <span className="swarm-muted swarm-tnum">{group.entries.length}</span>
-              <span className="swarm-spacer" />
-              {isCollapsed ? <ChevronDown size={14} /> : <ChevronUp size={14} />}
-            </button>
-            {!isCollapsed && <ul className="swarm-member-list">{group.entries.map(renderCard)}</ul>}
+          <section key={group.tier} className={`ws-agent-group is-${group.tier}`}>
+            <div className="ws-group-head is-agents">
+              <button
+                type="button"
+                className="ws-group-toggle"
+                aria-expanded={!isCollapsed}
+                onClick={() => setCollapsed((prev) => ({ ...prev, [group.tier]: !isCollapsed }))}
+              >
+                {isCollapsed ? <ChevronRight size={14} /> : <ChevronDown size={14} />}
+                {group.tier === 'working' && <span className="ws-agent-dot is-working" aria-hidden="true" />}
+                <span className="ws-group-label">{group.label}</span>
+                <span className="ws-group-count">{entries.length}</span>
+              </button>
+              {group.tier === 'idle' && (
+                <DropdownMenu>
+                  <DropdownMenuTrigger asChild>
+                    <button type="button" className="ws-range-btn" aria-label={`Idle agents updated within: ${AGENT_TIME_RANGE_LABELS[idleRange]}`}>
+                      <Clock size={13} />
+                      <span>{AGENT_TIME_RANGE_LABELS[idleRange]}</span>
+                      <ChevronDown size={12} />
+                    </button>
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent align="end" className="ws-row-menu">
+                    {AGENT_TIME_RANGES.map((range) => (
+                      <DropdownMenuItem key={range} onSelect={() => setIdleRange(range)}>
+                        <span className="ws-menu-check">{range === idleRange ? <Check size={13} /> : null}</span>
+                        {range === 'all' ? 'All time' : `Last ${AGENT_TIME_RANGE_LABELS[range]}`}
+                      </DropdownMenuItem>
+                    ))}
+                  </DropdownMenuContent>
+                </DropdownMenu>
+              )}
+            </div>
+            {!isCollapsed && (
+              entries.length > 0
+                ? <ul className="ws-agent-list">{entries.map(renderRow)}</ul>
+                : <div className="ws-group-empty">No idle agents in the last {AGENT_TIME_RANGE_LABELS[idleRange]}</div>
+            )}
           </section>
         );
       })}
     </div>
   );
 }
-
 export function SwarmMembers({
   detail,
   onOpenMember,

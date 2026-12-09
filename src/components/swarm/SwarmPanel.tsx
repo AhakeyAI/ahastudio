@@ -9,7 +9,6 @@ import {
   loadWorkstreamBoardEvents,
   matchRequestedDocForWorkstream,
   mergeUnifiedBoardEntries,
-  overviewAttentionBadgeCount,
   type RequestedDocTarget,
 } from '../../lib/workstream-panel-model';
 import type {
@@ -196,7 +195,7 @@ export function SwarmPanel({
 
   // Preserve pure S2 4-tab view when Workstreams are disabled (`workstreamsEnabled === false`).
   if (!wsState.loaded) {
-    return <div className="swarm-panel"><div className="swarm-empty">正在加载工作流…</div></div>;
+    return <div className="swarm-panel"><div className="swarm-empty">Loading workstream…</div></div>;
   }
   if (!wsState.available) {
     return (
@@ -431,13 +430,11 @@ function WorkstreamFusedPanel({
     [boardEvents, swarmDetail?.posts, swarmDetail?.session.id, swarmTaskId],
   );
 
-  const attentionCount = useMemo(() => overviewAttentionBadgeCount(tasks, agents), [tasks, agents]);
-  const activeAgentCount = useMemo(() => agents.filter((a) => !a.archived).length, [agents]);
 
   if (!activeSpace) {
     return (
       <div className="swarm-panel">
-        <div className="swarm-empty">{error ?? '正在加载 Workstream…'}</div>
+        <div className="swarm-empty">{error ?? 'Loading workstream…'}</div>
       </div>
     );
   }
@@ -447,19 +444,18 @@ function WorkstreamFusedPanel({
       <div className="swarm-panel">
         <div className="swarm-intro">
           <Layers size={24} />
-          <h3>还没有激活的工作流</h3>
-          <p>在左侧栏新建或选择一个 Workstream，即可在这里统一管理：</p>
+          <h3>No active workstream</h3>
+          <p>Create or pick a workstream in the sidebar to manage it here:</p>
           <ul>
-            <li>跨仓库任务（<code>TASK-N</code>）与实时 Agent 状态；</li>
-            <li>共享文件空间文档（<code>document://</code>）与评论批注；</li>
-            <li>星型独立 Agent 与嵌套 Swarm 协作看板、图谱与合入闸门。</li>
+            <li>Cross-repo tasks (<code>TASK-N</code>) and live agent status</li>
+            <li>Shared File Space documents (<code>document://</code>) and comments</li>
+            <li>Star-mode agents and nested Swarms on the board and graph</li>
           </ul>
         </div>
       </div>
     );
   }
 
-  const isLive = activeWorkstream.status === 'active' && !readOnly;
   const openSwarmMember = (memberId: string) => {
     if (swarmDetail) onOpenMember(swarmDetail.session.id, memberId);
   };
@@ -480,50 +476,27 @@ function WorkstreamFusedPanel({
     onOpenWorkstreamAgent?.(activeWorkstream.id, agent);
   };
 
-  const tabs: Array<{ id: SwarmPanelTab; label: string; count?: number; warn?: boolean }> = [
-    { id: 'overview', label: '总览', count: attentionCount > 0 ? attentionCount : undefined, warn: attentionCount > 0 },
-    { id: 'board', label: '看板', count: unifiedBoardEntries.length },
-    { id: 'members', label: '成员', count: activeAgentCount },
-    { id: 'docs', label: '文档', count: docs.length },
-    { id: 'graph', label: '图谱' },
-  ];
-
   return (
     <div className="swarm-panel ws-fused-panel">
-      <PanelSubbar
-        tabs={tabs}
-        active={tab}
-        label="工作流视图"
-        onSelect={(id) => {
-          if (id !== 'docs') setRequestedDoc(null);
-          setTab(id);
-        }}
-      >
-        {nestedSwarms.length > 1 && (
+      {/* The right panel's single tab strip picks the view; only a nested-Swarm switcher remains here. */}
+      {(tab === 'graph' || tab === 'board') && nestedSwarms.length > 1 && (
+        <div className="ws-context-bar">
+          <span className="ws-context-label">Swarm</span>
           <SwarmSwitcher
-            items={nestedSwarms.map((sw) => ({ id: sw.id, title: sw.title, ...(sw.phase === 'completed' ? { hint: '已完成' } : {}) }))}
+            items={nestedSwarms.map((sw) => ({ id: sw.id, title: sw.title, ...(sw.phase === 'completed' ? { hint: 'Completed' } : {}) }))}
             currentId={currentNestedSwarm?.id ?? null}
             onChoose={setChosenSwarmId}
-            label="切换嵌套 Swarm"
+            label="Switch nested Swarm"
           />
-        )}
-        {nestedSwarms.length === 1 && (
-          <span className="swarm-mode-chip is-nested" title={`Swarm · ${nestedSwarms[0]!.title}`} aria-label={`嵌套 Swarm：${nestedSwarms[0]!.title}`}>
-            <Network size={11} aria-hidden /><span className="swarm-mode-label">Swarm</span>
-          </span>
-        )}
-        <StatusPill
-          live={isLive}
-          label={activeWorkstream.status === 'archived' ? '已归档' : 'Live'}
-          title={activeWorkstream.title}
-          {...(activeWorkstream.goal ? { detail: activeWorkstream.goal } : {})}
-        />
-      </PanelSubbar>
-
-      {readOnly && (
-        <div className="swarm-banner">Workstream 状态来自更新版本或损坏只读降级，当前只读，写操作已禁用。</div>
+        </div>
       )}
 
+      {readOnly && (
+        <div className="swarm-banner">This workstream snapshot comes from a newer version or could not be read, so it is read-only and changes are disabled.</div>
+      )}
+      {!readOnly && activeWorkstream.status === 'archived' && (
+        <div className="swarm-banner is-quiet">This workstream is archived. History stays readable.</div>
+      )}
       <div className={`swarm-body is-${tab}`}>
         {tab === 'overview' && (
           <SwarmOverview
