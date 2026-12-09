@@ -4,20 +4,26 @@
 
 import { memo, useId, useLayoutEffect, useRef, type ReactNode } from 'react';
 import {
+  ArrowRight,
+  BookOpen,
   Bot,
   Brain,
   Check,
+  ChevronDown,
   ChevronRight,
   Circle,
   CircleDot,
   CircleX,
   Eye,
+  FileMinus,
   FilePenLine,
+  FilePlus,
   Folder,
   Globe,
   Info,
   ListChecks,
   ListTodo,
+  PencilLine,
   Plug,
   Search,
   ShieldAlert,
@@ -28,29 +34,26 @@ import {
   Wrench,
 } from 'lucide-react';
 import { useSharedNow } from '../../hooks/useSharedNow';
+import { reasoningDisclosureKey, reasoningMarkdown } from '../../lib/session-turn-model';
 import {
-  describeReasoningHeadline,
-  reasoningDisclosureKey,
-  reasoningMarkdown,
-} from '../../lib/session-turn-model';
-import {
+  classifyWorkItem,
+  describeExploreLine,
   describeWorkItemLine,
+  extractFileEdits,
   extractInlineDiffFromText,
+  fileEditFromChange,
+  formatFileEditAction,
   formatLazyToolArgs,
+  summarizeCommandTitle,
   summarizeDisplayPath,
-  summarizeWorkRun,
+  summarizeExploration,
+  type FileEditInfo,
   type WorkIconName,
 } from '../../lib/session-work-log-model';
-import {
-  fileChangeTotals,
-  formatDuration,
-  formatElapsed,
-  unwrapShellCommand,
-  type TimelineBlock,
-} from '../../lib/worker-timeline-model';
+import { formatDuration, formatElapsed, unwrapShellCommand, type TimelineBlock } from '../../lib/worker-timeline-model';
 import type { WorkerTimelineFileChange, WorkerTimelineItem } from '../../types';
 import { ApprovalFacts } from './ApprovalFacts';
-import { DiffBlock } from './SessionCode';
+import { CopyButton, DiffBlock } from './SessionCode';
 import { SessionMarkdown } from './SessionMarkdown';
 import { SessionReasoningBody } from './SessionTurnChrome';
 import { openSessionTarget, useAgentSession } from './session-context';
@@ -58,8 +61,10 @@ import { useSessionDisclosure } from './session-disclosure-store';
 
 type Item<K extends WorkerTimelineItem['kind']> = Extract<WorkerTimelineItem, { kind: K }>;
 
-const ICON = { size: 15, strokeWidth: 1.75 } as const;
+const ICON = { size: 14, strokeWidth: 1.75 } as const;
 const LIVE_EDGE_PX = 4;
+/** Terminal cards taller than this many lines clamp behind a fade with an expand chevron. */
+const TERMINAL_CLAMP_LINES = 12;
 
 const firstLine = (text: string) => text.split('\n').find((line) => line.trim())?.trim() ?? '';
 
@@ -132,7 +137,7 @@ function Trailing({
   const duration = item.durationMs ?? (item.startedAt && item.completedAt ? item.completedAt - item.startedAt : null);
   return (
     <>
-      {item.status === 'declined' ? <span className="asv-row-bad">已拒绝</span> : bad}
+      {item.status === 'declined' ? <span className="asv-row-note">已拒绝</span> : bad}
       {duration !== null && duration >= 100 && <span className="asv-row-time">{formatDuration(duration)}</span>}
     </>
   );
@@ -149,6 +154,8 @@ export function WorkLogRow({
   disclosureKey,
   hasDetail,
   tooltip,
+  chevron = true,
+  className,
   renderDetail,
   children,
 }: {
@@ -162,6 +169,9 @@ export function WorkLogRow({
   hasDetail?: boolean;
   /** Optional full hover tooltip placed on the overlay expand button. */
   tooltip?: string;
+  /** Trailing disclosure chevron; Factory command and exploration lines omit it. */
+  chevron?: boolean;
+  className?: string;
   /** Lazily evaluated only when the row is expanded, avoiding work on collapsed rows. */
   renderDetail?: () => ReactNode;
   children?: ReactNode;
@@ -170,7 +180,7 @@ export function WorkLogRow({
   const { open, setOpen } = useSessionDisclosure(disclosureKey, defaultOpen);
   const expandable = hasDetail ?? Boolean(renderDetail || children);
   return (
-    <div className="asv-row" data-asv-row data-open={open || undefined} data-tone={tone}>
+    <div className={`asv-row${className ? ` ${className}` : ''}`} data-asv-row data-open={open || undefined} data-tone={tone}>
       <div className={`asv-row-line${expandable ? ' is-expandable' : ''}`}>
         {expandable && (
           <button
@@ -185,7 +195,7 @@ export function WorkLogRow({
         <span className="asv-row-icon">{icon}</span>
         <span id={labelId} className={`asv-row-label${wrap ? ' is-wrap' : ''}`}>{label}</span>
         {trailing && <span className="asv-row-trailing">{trailing}</span>}
-        {expandable && <ChevronRight size={13} className="asv-row-chevron" aria-hidden="true" />}
+        {expandable && chevron && <ChevronRight size={13} className="asv-row-chevron" aria-hidden="true" />}
       </div>
       {expandable && open && <div className="asv-row-detail">{renderDetail ? renderDetail() : children}</div>}
     </div>
@@ -226,16 +236,17 @@ function ReasoningRow({
   const live = turnRunning && item.status === 'running';
   const body = reasoningMarkdown(item);
   const preview = firstLine(body).replace(/^[#*\s]+|\*+$/g, '');
-  const headline = describeReasoningHeadline(item, { turnRunning });
   const key = turnKey ? reasoningDisclosureKey(turnKey, item.id) : undefined;
   return (
     <WorkLogRow
-      icon={<Brain {...ICON} />}
+      icon={<Brain {...ICON} aria-hidden="true" />}
+      className="asv-explore-line"
+      chevron={false}
       disclosureKey={key}
       hasDetail={Boolean(body)}
       label={
         <>
-          <span className={live ? 'asv-shimmer' : undefined}>{headline}</span>
+          <span className={`asv-row-verb${live ? ' asv-shimmer' : ''}`}>{live ? 'Thinking' : 'Thought'}</span>
           {preview && <span className="asv-row-dim">{preview}</span>}
         </>
       }
@@ -247,58 +258,175 @@ function ReasoningRow({
   );
 }
 
-function CommandDetail({ item, display, live }: { item: Item<'command'>; display: string; live: boolean }) {
-  const inlineDiff = !live ? extractInlineDiffFromText(item.output) : null;
-  return (
-    <>
-      {item.cwd && <div className="asv-detail-note is-mono">{item.cwd}</div>}
-      {(display !== item.command.trim() || display.includes('\n')) && (
-        <pre className="asv-output is-command">{item.command}</pre>
-      )}
-      {inlineDiff ? (
-        <DiffBlock diff={inlineDiff} />
-      ) : (
-        item.output && <LiveOutput text={item.output} live={live} />
-      )}
-      {item.outputTruncated && <div className="asv-detail-note">输出较长，已截断</div>}
-    </>
-  );
-}
+const EXPLORE_ICONS = { read: BookOpen, search: Search, listFiles: Folder, webSearch: Globe } as const;
 
-function CommandRow({ item, turnKey }: { item: Item<'command'>; turnKey?: string }) {
+/** Factory child line inside an `Explored` group: `Read <path>`, `Grepped for "x" in <path>`. */
+function ExploreRow({ item, turnKey }: { item: Item<'command' | 'tool_call'>; turnKey?: string }) {
+  const session = useAgentSession();
+  const line = describeExploreLine(item)!;
   const live = item.status === 'running';
-  const display = unwrapShellCommand(item.command);
-  const failed = item.exitCode !== null && item.exitCode !== 0;
-  const line = describeWorkItemLine(item);
-  const hasDetail = Boolean(item.output || item.cwd || display !== item.command.trim() || display.includes('\n'));
-  const disclosureKey = turnKey ? `item:${turnKey}:${item.id}` : undefined;
+  const Icon = EXPLORE_ICONS[line.category];
+  const output = item.output;
+  const error = item.kind === 'tool_call' ? item.error : null;
+  const failed = item.kind === 'command'
+    ? item.status === 'failed' || (item.exitCode !== null && item.exitCode !== 0)
+    : item.status === 'failed' || Boolean(error);
   return (
     <WorkLogRow
-      icon={<WorkGlyph name={line.icon} />}
-      tone={failed || item.status === 'failed' ? 'bad' : undefined}
-      disclosureKey={disclosureKey}
-      hasDetail={hasDetail}
-      tooltip={line.targetTitle || undefined}
+      icon={<Icon {...ICON} aria-hidden="true" />}
+      className="asv-explore-line"
+      chevron={false}
+      disclosureKey={turnKey ? `item:${turnKey}:${item.id}` : undefined}
+      hasDetail={Boolean(output || error)}
+      tooltip={line.title || undefined}
       label={
         <>
-          {line.verb && <span className={live ? 'asv-shimmer' : undefined}>{line.verb}</span>}
-          {line.fileTarget ? (
-            <SessionToolFileTarget
-              path={line.fileTarget.path}
-              label={line.fileTarget.label}
-              openable={line.fileTarget.openable}
-            />
-          ) : line.codeStyle ? (
-            <code className={`asv-row-code${live && !line.verb ? ' asv-shimmer' : ''}`} title={line.targetTitle}>
-              {line.target}
-            </code>
+          <span className={`asv-row-verb${live ? ' asv-shimmer' : ''}`}>{line.verb}</span>
+          {line.openPath ? (
+            <button
+              type="button"
+              className="asv-explore-target is-link"
+              title={line.openPath}
+              aria-label={`打开文件 ${line.openPath}`}
+              onClick={(event) => {
+                event.stopPropagation();
+                void openSessionTarget(line.openPath!, session);
+              }}
+            >
+              {line.target}{line.suffix}
+            </button>
           ) : (
-            <span className="asv-row-dim" title={line.targetTitle}>{line.target}</span>
+            <span className="asv-explore-target" title={line.title}>{line.target}{line.suffix}</span>
           )}
         </>
       }
-      trailing={<Trailing item={item} bad={failed ? <span className="asv-row-bad">exit {item.exitCode}</span> : null} />}
-      renderDetail={() => <CommandDetail item={item} display={display} live={live} />}
+      trailing={
+        item.status === 'declined' ? <span className="asv-row-note">Declined</span>
+          : failed ? <span className="asv-row-note">Failed</span> : undefined
+      }
+      renderDetail={() => (
+        <>
+          {output && <LiveOutput text={output} live={live} />}
+          {error && <div className="asv-detail-note">{error}</div>}
+        </>
+      )}
+    />
+  );
+}
+
+/** `$ command` terminal card; long output clamps behind a bottom fade with a centered expand chevron. */
+function TerminalCard({
+  command,
+  output,
+  live,
+  footer,
+  disclosureKey,
+}: {
+  command: string;
+  output: string;
+  live: boolean;
+  footer?: string | null;
+  disclosureKey?: string;
+}) {
+  const ref = useRef<HTMLPreElement>(null);
+  const atEdge = useRef(true);
+  const { open: full, setOpen: setFull } = useSessionDisclosure(disclosureKey ? `${disclosureKey}:full` : undefined, false);
+  const lines = command.split('\n').length + (output ? output.replace(/\n$/, '').split('\n').length : 0) + (footer ? 1 : 0);
+  const clamped = !live && !full && lines > TERMINAL_CLAMP_LINES;
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (live && atEdge.current && el) el.scrollTop = el.scrollHeight;
+  });
+  return (
+    <div className={`asv-term${clamped ? ' is-clamped' : ''}${live ? ' is-live' : ''}${full ? ' is-full' : ''}`}>
+      <pre
+        ref={ref}
+        className="asv-term-body"
+        onScroll={(event) => {
+          const { scrollHeight, scrollTop, clientHeight } = event.currentTarget;
+          atEdge.current = scrollHeight - scrollTop - clientHeight <= LIVE_EDGE_PX;
+        }}
+      >
+        <span className="asv-term-cmd"><span className="asv-term-prompt" aria-hidden="true">$ </span>{command}</span>
+        {output && <span className="asv-term-out">{output.replace(/\n$/, '')}</span>}
+        {footer && <span className="asv-term-foot">{footer}</span>}
+      </pre>
+      {clamped && (
+        <button type="button" className="asv-term-more" aria-label="展开全部输出" title="展开全部输出" onClick={() => setFull(true)}>
+          <ChevronDown size={14} aria-hidden="true" />
+        </button>
+      )}
+    </div>
+  );
+}
+
+/** Standalone real shell command: `>_` icon, concise title, calm inline `Command failed`. */
+function ShellRow({
+  id,
+  command,
+  args,
+  output,
+  status,
+  exitCode,
+  error,
+  cwd,
+  outputTruncated,
+  startedAt,
+  turnKey,
+}: {
+  id: string;
+  command: string;
+  args?: string;
+  output: string;
+  status: string;
+  exitCode: number | null;
+  error?: string | null;
+  cwd?: string | null;
+  outputTruncated?: boolean;
+  startedAt: number | null;
+  turnKey?: string;
+}) {
+  const live = status === 'running';
+  const failed = status === 'failed' || (exitCode !== null && exitCode !== 0) || Boolean(error);
+  const display = unwrapShellCommand(command);
+  const { title, derived } = summarizeCommandTitle(command, args);
+  const inlineDiff = !live ? extractInlineDiffFromText(output) : null;
+  const disclosureKey = turnKey ? `item:${turnKey}:${id}` : undefined;
+  const footer = error ? error : failed && exitCode !== null && !output.trim() ? `exit ${exitCode}` : null;
+  return (
+    <WorkLogRow
+      icon={<SquareTerminal {...ICON} aria-hidden="true" />}
+      className="asv-shell-row"
+      chevron={false}
+      disclosureKey={disclosureKey}
+      hasDetail={Boolean(display)}
+      tooltip={cwd ? `${display}\n${cwd}` : display}
+      label={
+        <>
+          <span className={`${derived ? 'asv-row-verb' : 'asv-row-code'}${live ? ' asv-shimmer' : ''}`}>{title}</span>
+          {status === 'declined' ? <span className="asv-row-note">Command declined</span>
+            : failed && !live ? <span className="asv-row-note">Command failed</span> : null}
+        </>
+      }
+      trailing={
+        <>
+          {live && startedAt ? <LiveTimer startedAt={startedAt} /> : null}
+          <CopyButton text={output ? `${display}\n${output}` : display} label="复制命令与输出" className="asv-act asv-row-act" />
+        </>
+      }
+      renderDetail={() => (
+        <div className="asv-shell-detail">
+          <TerminalCard
+            command={display}
+            output={inlineDiff ? '' : output}
+            live={live}
+            footer={footer}
+            disclosureKey={disclosureKey}
+          />
+          {inlineDiff && <DiffBlock diff={inlineDiff} />}
+          {outputTruncated && <div className="asv-detail-note">输出较长，已截断</div>}
+        </div>
+      )}
     />
   );
 }
@@ -315,7 +443,7 @@ function ToolDetail({ item, live, filePath }: { item: Item<'tool_call'>; live: b
       {item.output && !outputDiff && (
         <LiveOutput text={item.output} live={live} />
       )}
-      {item.error && <div className="asv-detail-error">{item.error}</div>}
+      {item.error && <div className="asv-detail-note">{item.error}</div>}
     </>
   );
 }
@@ -329,13 +457,12 @@ function ToolRow({ item, turnKey }: { item: Item<'tool_call'>; turnKey?: string 
   return (
     <WorkLogRow
       icon={<WorkGlyph name={line.icon} />}
-      tone={failed ? 'bad' : undefined}
       disclosureKey={disclosureKey}
       hasDetail={hasDetail}
       tooltip={line.targetTitle || undefined}
       label={
         <>
-          <span className={live ? 'asv-shimmer' : undefined}>{line.verb}</span>
+          <span className={`asv-row-verb${live ? ' asv-shimmer' : ''}`}>{line.verb}</span>
           {line.fileTarget ? (
             <SessionToolFileTarget
               path={line.fileTarget.path}
@@ -347,104 +474,131 @@ function ToolRow({ item, turnKey }: { item: Item<'tool_call'>; turnKey?: string 
           )}
         </>
       }
-      trailing={<Trailing item={item} bad={failed ? <span className="asv-row-bad">失败</span> : null} />}
+      trailing={<Trailing item={item} bad={failed ? <span className="asv-row-note">失败</span> : null} />}
       renderDetail={() => <ToolDetail item={item} live={live} filePath={line.fileTarget?.path} />}
     />
   );
 }
 
-const CHANGE_VERB = { add: '新增', delete: '删除', update: '编辑' } as const;
+const EDIT_ICONS = { add: FilePlus, update: PencilLine, delete: FileMinus } as const;
 
-function DiffStat({ added, removed }: { added: number; removed: number }) {
-  return (
-    <span className="asv-diffstat">
-      {added > 0 && <span className="is-add">+{added}</span>}
-      {removed > 0 && <span className="is-del">-{removed}</span>}
-    </span>
-  );
-}
-
-function FileDiff({ file }: { file: WorkerTimelineFileChange }) {
+/**
+ * Factory single-line file edit: `Edit 11 lines [name | +10 -1] >` with a far-right `→` open button;
+ * the row always toggles an inline diff box.
+ */
+function FileEditRow({
+  edit,
+  status,
+  error,
+  disclosureKey,
+}: {
+  edit: FileEditInfo;
+  status: string;
+  error?: string | null;
+  disclosureKey?: string;
+}) {
   const session = useAgentSession();
+  const labelId = useId();
+  const { open, setOpen } = useSessionDisclosure(disclosureKey, false);
+  const live = status === 'running';
+  const failed = status === 'failed' || Boolean(error);
+  const declined = status === 'declined';
+  const target = edit.movePath ?? edit.path;
+  const Icon = EDIT_ICONS[edit.change];
+  const showStats = !failed && !declined && (edit.added > 0 || edit.removed > 0);
+  const Chevron = open ? ChevronDown : ChevronRight;
   return (
-    <>
-      <div className="asv-file-head">
-        {file.movePath && <span className="asv-detail-note is-mono">→ {file.movePath}</span>}
-        {file.change !== 'delete' && (
-          <button type="button" className="asv-text-btn" onClick={() => void openSessionTarget(file.movePath ?? file.path, session)}>
-            打开文件
+    <div className="asv-row asv-edit-row" data-asv-row data-open={open || undefined} data-change={edit.change}>
+      <div className="asv-row-line is-expandable">
+        <button
+          type="button"
+          className="asv-row-trigger"
+          aria-expanded={open}
+          aria-labelledby={labelId}
+          title={target || undefined}
+          onClick={() => setOpen(!open)}
+        />
+        <span className="asv-row-icon"><Icon {...ICON} aria-hidden="true" /></span>
+        <span id={labelId} className="asv-row-label">
+          <span className={`asv-edit-action${live ? ' asv-shimmer' : ''}`}>{formatFileEditAction(edit, failed || declined)}</span>
+          {edit.basename && (
+            <span className="asv-edit-pill" title={target}>
+              <span className="asv-edit-name">{edit.basename}</span>
+              {showStats && (
+                <>
+                  <span className="asv-edit-sep" aria-hidden="true" />
+                  {edit.added > 0 && <span className="asv-edit-add">+{edit.added}</span>}
+                  {edit.removed > 0 && <span className="asv-edit-del">-{edit.removed}</span>}
+                </>
+              )}
+            </span>
+          )}
+          <Chevron size={13} className="asv-edit-chevron" aria-hidden="true" />
+          {failed && <span className="asv-row-note">Error editing file</span>}
+          {declined && <span className="asv-row-note">Edit declined</span>}
+        </span>
+        {target && edit.change !== 'delete' && (
+          <button
+            type="button"
+            className="asv-row-open"
+            aria-label={`打开文件 ${target}`}
+            title={`打开文件 ${target}`}
+            onClick={(event) => {
+              event.stopPropagation();
+              void openSessionTarget(target, session);
+            }}
+          >
+            <ArrowRight size={14} aria-hidden="true" />
           </button>
         )}
       </div>
-      <DiffBlock diff={file.diff} path={file.movePath ?? file.path} change={file.change} />
-      {file.truncated && <div className="asv-detail-note">差异较长，已截断</div>}
-    </>
+      {open && (
+        <div className="asv-row-detail asv-edit-detail">
+          {error && <div className="asv-detail-note">{error}</div>}
+          {edit.diff.trim() ? (
+            <DiffBlock diff={edit.diff} path={target || undefined} change={edit.change} />
+          ) : (
+            !error && <div className="asv-detail-note">没有可显示的差异</div>
+          )}
+          {edit.truncated && <div className="asv-detail-note">差异较长，已截断</div>}
+        </div>
+      )}
+    </div>
   );
 }
 
 export function FileChangeRows({ files, keyPrefix }: { files: readonly WorkerTimelineFileChange[]; keyPrefix?: string }) {
   return (
     <div className="asv-row-list">
-      {files.map((file, index) => {
-        const target = file.movePath ?? file.path;
-        return (
-          <WorkLogRow
-            key={`${file.path}:${index}`}
-            disclosureKey={keyPrefix ? `${keyPrefix}:file:${file.path}:${index}` : undefined}
-            hasDetail={Boolean(file.diff)}
-            icon={<FilePenLine {...ICON} />}
-            label={
-              <>
-                <span>{CHANGE_VERB[file.change]}</span>
-                <SessionToolFileTarget path={target} label={file.path} openable={file.change !== 'delete'} />
-              </>
-            }
-            trailing={<DiffStat added={file.added} removed={file.removed} />}
-            renderDetail={() => <FileDiff file={file} />}
-          />
-        );
-      })}
+      {files.map((file, index) => (
+        <FileEditRow
+          key={`${file.path}:${index}`}
+          edit={fileEditFromChange(file)}
+          status="completed"
+          disclosureKey={keyPrefix ? `${keyPrefix}:file:${file.path}:${index}` : undefined}
+        />
+      ))}
     </div>
   );
 }
 
-/** `inlineDiff` is off once the turn's change card lists the same diffs, so the row stays a one-line note. */
-function FileChangeRow({ item, inlineDiff, turnKey }: { item: Item<'file_change'>; inlineDiff: boolean; turnKey?: string }) {
-  const live = item.status === 'running';
-  const totals = fileChangeTotals(item.files);
-  const single = item.files.length === 1 ? item.files[0]! : null;
-  const hasDetail = inlineDiff && item.files.length > 0;
-  const disclosureKey = turnKey ? `item:${turnKey}:${item.id}` : undefined;
+/** One Factory edit row per file for a Codex `file_change` or a file-editing tool call. */
+function FileEditRows({ item, turnKey }: { item: Item<'file_change' | 'tool_call'>; turnKey?: string }) {
+  const edits = extractFileEdits(item);
+  const base = turnKey ? `item:${turnKey}:${item.id}` : undefined;
+  const error = item.kind === 'tool_call' ? item.error : null;
   return (
-    <WorkLogRow
-      icon={<FilePenLine {...ICON} />}
-      tone={item.status === 'failed' ? 'bad' : undefined}
-      disclosureKey={disclosureKey}
-      hasDetail={hasDetail}
-      label={
-        <>
-          <span className={live ? 'asv-shimmer' : undefined}>
-            {single ? CHANGE_VERB[single.change] : `编辑了 ${item.files.length} 个文件`}
-          </span>
-          {single && (
-            <SessionToolFileTarget
-              path={single.movePath ?? single.path}
-              label={single.path}
-              openable={single.change !== 'delete'}
-            />
-          )}
-        </>
-      }
-      trailing={
-        <>
-          {item.status === 'declined' && <span className="asv-row-bad">已拒绝</span>}
-          <DiffStat added={totals.added} removed={totals.removed} />
-        </>
-      }
-      renderDetail={() =>
-        single ? <FileDiff file={single} /> : <FileChangeRows files={item.files} keyPrefix={disclosureKey} />
-      }
-    />
+    <>
+      {edits.map((edit, index) => (
+        <FileEditRow
+          key={`${edit.path}:${index}`}
+          edit={edit}
+          status={item.status}
+          error={error}
+          disclosureKey={base ? (edits.length > 1 ? `${base}:file:${index}` : base) : undefined}
+        />
+      ))}
+    </>
   );
 }
 
@@ -461,7 +615,7 @@ function ApprovalRow({ item, turnKey }: { item: Item<'approval'>; turnKey?: stri
       hasDetail={hasDetail}
       label={
         <>
-          <span>授权请求</span>
+          <span className="asv-row-verb">授权请求</span>
           <code className="asv-row-code">{item.tool || item.method}</code>
         </>
       }
@@ -483,7 +637,7 @@ function PlanBlock({ item }: { item: Item<'plan'> }) {
       <div className="asv-row-line">
         <span className="asv-row-icon"><ListTodo {...ICON} /></span>
         <span className="asv-row-label">
-          <span>计划</span>
+          <span className="asv-row-verb">计划</span>
           {item.steps.length > 0 && <span className="asv-row-dim">{done}/{item.steps.length}</span>}
         </span>
       </div>
@@ -534,23 +688,71 @@ export function SessionNoticeRow({
   );
 }
 
+function toolCommandText(item: Item<'tool_call'>): string {
+  const args = item.args.trim();
+  if (!args.startsWith('{')) return args;
+  try {
+    const parsed = JSON.parse(args) as Record<string, unknown>;
+    const value = parsed.command ?? parsed.cmd ?? parsed.script;
+    if (typeof value === 'string') return value;
+    if (Array.isArray(value)) return value.filter((part) => typeof part === 'string').join(' ');
+  } catch {
+    // Fall through to the raw arguments.
+  }
+  return args;
+}
+
 /** Rows for every item kind that reads as "work" rather than as a message. */
 export const WorkItemRow = memo(function WorkItemRow({
   item,
-  inlineDiff = true,
   turnKey,
   turnRunning = false,
 }: {
   item: WorkerTimelineItem;
+  /** Accepted for older callers; edit rows always carry their own inline diff now. */
   inlineDiff?: boolean;
   turnKey?: string;
   turnRunning?: boolean;
 }) {
   switch (item.kind) {
     case 'reasoning': return <ReasoningRow item={item} turnKey={turnKey} turnRunning={turnRunning} />;
-    case 'command': return <CommandRow item={item} turnKey={turnKey} />;
-    case 'tool_call': return <ToolRow item={item} turnKey={turnKey} />;
-    case 'file_change': return <FileChangeRow item={item} inlineDiff={inlineDiff} turnKey={turnKey} />;
+    case 'command':
+      if (describeExploreLine(item)) return <ExploreRow item={item} turnKey={turnKey} />;
+      return (
+        <ShellRow
+          id={item.id}
+          command={item.command}
+          output={item.output}
+          status={item.status}
+          exitCode={item.exitCode}
+          cwd={item.cwd}
+          outputTruncated={item.outputTruncated}
+          startedAt={item.startedAt}
+          turnKey={turnKey}
+        />
+      );
+    case 'tool_call': {
+      const category = classifyWorkItem(item);
+      if (category === 'fileChange') return <FileEditRows item={item} turnKey={turnKey} />;
+      if (describeExploreLine(item)) return <ExploreRow item={item} turnKey={turnKey} />;
+      if (category === 'command') {
+        return (
+          <ShellRow
+            id={item.id}
+            command={toolCommandText(item)}
+            args={item.args}
+            output={item.output}
+            status={item.status}
+            exitCode={null}
+            error={item.error}
+            startedAt={item.startedAt}
+            turnKey={turnKey}
+          />
+        );
+      }
+      return <ToolRow item={item} turnKey={turnKey} />;
+    }
+    case 'file_change': return <FileEditRows item={item} turnKey={turnKey} />;
     case 'approval': return <ApprovalRow item={item} turnKey={turnKey} />;
     case 'plan': return <PlanBlock item={item} />;
     case 'notice': return <SessionNoticeRow level={item.level} text={item.text} />;
@@ -558,7 +760,7 @@ export const WorkItemRow = memo(function WorkItemRow({
   }
 });
 
-/** Semantic Chinese work-run group with outcome counts, completion check, and lazy-mounted member list. */
+/** Factory iconless `Explored 3 files, 2 searches` line; the whole line toggles a guide-lined child list. */
 export function WorkGroup({
   block,
   turnKey,
@@ -570,8 +772,7 @@ export function WorkGroup({
 }) {
   const disclosureKey = turnKey ? `group:${turnKey}:${block.id}` : undefined;
   const { open, setOpen } = useSessionDisclosure(disclosureKey, false);
-  const summary = summarizeWorkRun(block.items, { live: block.running });
-  const first = block.items[0]?.startedAt;
+  const summary = summarizeExploration(block.items, { live: block.running });
 
   return (
     <div
@@ -582,44 +783,12 @@ export function WorkGroup({
     >
       <button
         type="button"
-        className="asv-row-line is-expandable asv-group-head"
+        className={`asv-group-head${block.running ? ' asv-shimmer' : ''}`}
         aria-expanded={open}
         onClick={() => setOpen(!open)}
       >
-        <span className="asv-row-icon">
-          <WorkGlyph name={summary.icon} size={14} />
-        </span>
-        <span className="asv-group-summary">
-          <span className={`asv-group-sentence${block.running ? ' asv-shimmer' : ''}`}>
-            {summary.sentence}
-          </span>
-          {summary.failedCount > 0 && (
-            <span className="asv-run-badge is-bad" aria-label={`${summary.failedCount} 项调用失败`}>
-              · {summary.failedCount} 项失败
-            </span>
-          )}
-          {summary.declinedCount > 0 && (
-            <span className="asv-run-badge is-warn" aria-label={`${summary.declinedCount} 项调用已拒绝`}>
-              · {summary.declinedCount} 项已拒绝
-            </span>
-          )}
-          {!block.running && summary.succeeded && (
-            <Check size={12} className="asv-run-ok" aria-hidden="true" />
-          )}
-          {block.running && summary.latestPreview && !open && (
-            <span className="asv-group-preview">{summary.latestPreview}</span>
-          )}
-        </span>
-        <span className="asv-row-trailing">
-          {block.running && first ? (
-            <LiveTimer startedAt={first} />
-          ) : (
-            !block.running && block.durationMs !== null && block.durationMs >= 100 && (
-              <span className="asv-row-time">{formatDuration(block.durationMs)}</span>
-            )
-          )}
-          <ChevronRight size={13} className="asv-group-chevron" aria-hidden="true" />
-        </span>
+        <span className="asv-group-prefix">{summary.prefix}</span>
+        {summary.rest && <span className="asv-group-rest"> {summary.rest}</span>}
       </button>
       {open && (
         <div className="asv-group-body">

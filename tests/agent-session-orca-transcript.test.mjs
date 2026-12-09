@@ -40,6 +40,7 @@ const helpers = await bundleEntry(
     export * from './src/lib/session-work-log-model.ts';
     export * from './src/lib/session-file-link-checker.ts';
     export { parseUnifiedDiff } from './src/lib/git-panel-model.ts';
+    export { formatRelativeTime } from './src/lib/worker-timeline-model.ts';
     export { resolveSessionLinkTarget } from './src/components/agent-session/SessionMarkdown.tsx';
   `,
 );
@@ -323,14 +324,13 @@ test('semantic Chinese work-log sentences, file target extraction, outcome badge
   assert.ok(helpers.extractInlineDiffFromText('@@ -1,2 +1,2 @@\n-old\n+new'));
   assert.match(helpers.formatLazyToolArgs('{"a":1,"b":2}'), /\n  "a": 1,/);
 
-  // Verify WorkGroup renders Chinese sentence and outcome badges, and collapsed WorkLogRow is strictly lazy.
+  // WorkGroup renders the iconless Factory `Explored` line, and collapsed WorkLogRow is strictly lazy.
   const groupHtml = ui.renderWorkGroup({
     block: { type: 'group', id: 'group:r1', items, running: false, durationMs: 1_500 },
     turnKey: 'd1#1',
   });
-  assert.match(groupHtml, /思考了 1 次、读取了 1 个文件、搜索了 1 次、运行了 1 条命令、调用了 1 次集成/);
-  assert.match(groupHtml, /· 1 项失败/);
-  assert.match(groupHtml, /· 1 项已拒绝/);
+  assert.match(groupHtml, /<span class="asv-group-prefix">Explored<\/span><span class="asv-group-rest"> 1 file, 1 search and thought 1 time<\/span>/);
+  assert.doesNotMatch(groupHtml, /asv-row-icon|asv-run-ok|asv-row-time|<svg/, 'Explored line has no icon, check, duration, or chevron');
   assert.doesNotMatch(groupHtml, /asv-group-body/, 'collapsed WorkGroup mounts no member DOM');
 
   let detailEvaluations = 0;
@@ -346,10 +346,10 @@ test('semantic Chinese work-log sentences, file target extraction, outcome badge
   assert.equal(detailEvaluations, 0, 'collapsed WorkLogRow must not evaluate lazy detail');
   assert.doesNotMatch(lazyHtml, /详细内容/);
 
-  // Clickable file pill for reads and non-openable static pill for deleted files.
+  // Read lines open their file; deleted files get no open arrow.
   const readCmdHtml = ui.renderWorkItem({ item: items[1], turnKey: 'd1#1' });
-  assert.match(readCmdHtml, /class="asv-file-pill"/);
-  assert.match(readCmdHtml, /src\/auth\/refresh\.ts/);
+  assert.match(readCmdHtml, />Read<\/span>/);
+  assert.match(readCmdHtml, /class="asv-explore-target is-link"[^>]*>src\/auth\/refresh\.ts</);
   const deletedHtml = ui.renderWorkItem({
     item: {
       id: 'fc-del', kind: 'file_change', status: 'completed',
@@ -357,7 +357,8 @@ test('semantic Chinese work-log sentences, file target extraction, outcome badge
       startedAt: 1, completedAt: 2,
     },
   });
-  assert.match(deletedHtml, /class="asv-file-pill is-static"/);
+  assert.match(deletedHtml, />Delete file<\/span>/);
+  assert.doesNotMatch(deletedHtml, /asv-row-open/);
 });
 
 test('Markdown supports double-tilde strikethrough, inline clickable workspace file paths, word fade, code wrap, and batched path checking', async () => {
@@ -447,9 +448,9 @@ test('SessionEmptyState has no hardcoded Codex copy and TurnView renders live re
       ],
     },
   });
-  assert.match(runningHtml, /data-asv-turn-status="active"/);
-  assert.match(runningHtml, /正在工作/);
+  assert.doesNotMatch(runningHtml, /data-asv-turn-status|asv-turn-bar/, 'no top turn status bar');
   assert.match(runningHtml, /data-asv-turn-activity="true"/);
+  assert.doesNotMatch(runningHtml, /asv-turn-time/, 'running turns have no relative timestamp');
   assert.match(runningHtml, /思考中/);
   assert.doesNotMatch(runningHtml, /排查登录流程/, 'closed reasoning body is lazily omitted');
   assert.doesNotMatch(runningHtml, /asv-assistant-foot/, 'assistant actions stay hidden while streaming/running');
@@ -470,14 +471,14 @@ test('SessionEmptyState has no hardcoded Codex copy and TurnView renders live re
   assert.match(runningOpenReasoningHtml, /class="asv-reasoning-body" data-asv-tone="faint"/);
   assert.match(runningOpenReasoningHtml, /排查登录流程/);
 
-  // Settled turn folds intermediate work behind a minimal status bar (no verbose summary hint or round caption below regular bubbles),
-  // while keeping final answer + restrained controls + settlement.
+  // Settled turns keep every step inline (no whole-turn fold, no top bar, no changes card) and end with a relative time.
   const settledTurn = {
     key: 'd1#2', dispatchId: 'd1', turnId: 't2', generation: 2, prompt: '修复并发刷新',
-    startedAt: 1_000, completedAt: 19_000, status: 'completed', stopReason: null, usage: null, error: null,
+    startedAt: Date.now() - 40 * 60_000, completedAt: Date.now() - 34 * 60_000, status: 'completed', stopReason: null, usage: null, error: null,
     items: [
-      { id: 'r2', kind: 'reasoning', status: 'completed', summary: '隐藏的内部推理', text: '', startedAt: 1_500, completedAt: 4_500 },
+      { id: 'r2', kind: 'reasoning', status: 'completed', summary: '中间推理预览', text: '', startedAt: 1_500, completedAt: 4_500 },
       { id: 'c2', kind: 'command', status: 'completed', command: 'npm test', cwd: null, output: 'pass', outputTruncated: false, exitCode: 0, durationMs: 3_000, startedAt: 5_000, completedAt: 8_000 },
+      { id: 'f2', kind: 'file_change', status: 'completed', files: [{ path: 'src/a.ts', change: 'update', movePath: null, diff: '@@ -1 +1 @@\n-a\n+b', added: 1, removed: 1, truncated: false }], startedAt: 8_000, completedAt: 8_500 },
       { id: 'm2', kind: 'message', status: 'completed', role: 'assistant', text: '修复已完成。', startedAt: 9_000, completedAt: 18_500 },
       { id: 's2', kind: 'settlement', settlement: 'report_done', stopReason: null, outcome: 'completed', verdict: 'approve', findings: [], summary: '已通过', diff: null, diffSource: null, startedAt: 19_000, completedAt: 19_000 },
     ],
@@ -486,26 +487,18 @@ test('SessionEmptyState has no hardcoded Codex copy and TurnView renders live re
     { turn: settledTurn, latestResponseKey: 'd1#2:m2' },
     { editMessage: () => {} },
   );
-  assert.match(settledHtml, /data-asv-turn-status="settled" aria-expanded="false"/);
-  assert.match(settledHtml, /已工作 18s/);
-  assert.doesNotMatch(settledHtml, /asv-turn-bar-hint|思考了 1 次、运行了 1 条命令/, 'collapsed settled turn bar stays minimal without verbose summary hint');
+  assert.doesNotMatch(settledHtml, /asv-turn-bar|data-asv-turn-status|asv-changes|本轮改动/, 'no status bar or changes card');
   assert.match(settledHtml, /aria-label="第 2 轮"/, 'section retains accessible turn landmark');
   assert.doesNotMatch(settledHtml, /<div class="asv-user-meta[^"]*">[\s\S]*?第 2 轮[\s\S]*?<\/div>/, 'regular user bubble omits always-visible round caption');
   assert.match(settledHtml, /<div class="asv-user-meta is-hover-only">[\s\S]*?aria-label="复制"[\s\S]*?aria-label="编辑后重发"[\s\S]*?<\/div>/, 'regular user bubble keeps hover copy and edit actions in compact hover-only row');
-  assert.doesNotMatch(settledHtml, /隐藏的内部推理/, 'folded intermediate reasoning is hidden while collapsed');
+  assert.match(settledHtml, />Thought<\/span><span class="asv-row-dim">中间推理预览</, 'intermediate reasoning stays inline');
+  assert.match(settledHtml, />Run tests</, 'intermediate command stays inline');
+  assert.match(settledHtml, />Edit 2 lines<\/span><span class="asv-edit-pill" title="src\/a\.ts"><span class="asv-edit-name">a\.ts<\/span>/, 'file edits stay inline');
   assert.match(settledHtml, /修复已完成。/);
   assert.match(settledHtml, /asv-msg-actions is-visible/);
   assert.match(settledHtml, /aria-label="滚动到此回复顶部"/);
   assert.match(settledHtml, /已提交结果/);
-
-  // Expanding the settled turn reveals the semantic WorkGroup summary inside the turn body.
-  const expandedSettledHtml = ui.renderTurn(
-    { turn: settledTurn, latestResponseKey: 'd1#2:m2' },
-    { openKeys: ['turn:d1#2'] },
-  );
-  assert.match(expandedSettledHtml, /data-asv-turn-status="settled" aria-expanded="true"/);
-  assert.match(expandedSettledHtml, /思考了 1 次、运行了 1 条命令/, 'semantic work-run summary appears inside expanded turn');
-
+  assert.match(settledHtml, /<div class="asv-turn-time"><time dateTime="[^"]+" title="[^"]+">34m ago<\/time><\/div>/);
   // Long user prompts, mid-turn steers, and orchestration dispatches keep their expand/preamble/origin controls.
   const longPrompt = Array.from({ length: 20 }, (_, i) => `第 ${i + 1} 行需求说明`).join('\n');
   const specialUserHtml = ui.renderTurn({
@@ -557,8 +550,9 @@ test('SessionEmptyState has no hardcoded Codex copy and TurnView renders live re
       ],
     },
   });
-  assert.match(failedHtml, /已失败 · 用时 4s/);
+  assert.match(failedHtml, />Run tests<\/span><span class="asv-row-note">Command failed<\/span>/);
   assert.match(failedHtml, /npm test/);
+  assert.doesNotMatch(failedHtml, /exit 1|asv-row-bad/, 'no loud exit-code trailer');
   assert.match(failedHtml, /role="alert"/);
   assert.match(failedHtml, /进程意外退出/);
 });
@@ -621,8 +615,8 @@ test('regression checks: file link IPC target stripping, history zero timestamps
     },
     latestResponseKey: 'h1#1:m1',
   });
-  assert.match(historyTurnHtml, /已完成/);
-  assert.doesNotMatch(historyTurnHtml, /已工作 0s/);
+  assert.match(historyTurnHtml, /历史回复/);
+  assert.doesNotMatch(historyTurnHtml, /asv-turn-time/, 'epoch-0 history turns omit the relative timestamp');
   assert.doesNotMatch(historyTurnHtml, /<time\b/, 'epoch-0 historical items omit bogus 1970 clock timestamps');
 
   // 3. Read command detection handles `cat -n`, PowerShell `-Encoding utf8 -Path`, and read-only `sed -n`, rejecting `sed -i`.
@@ -696,7 +690,7 @@ test('regression checks: file link IPC target stripping, history zero timestamps
     turnKey: 'd1#1',
   });
   assert.match(readRowHtml, /<div class="asv-row-line is-expandable"><button type="button" class="asv-row-trigger" aria-expanded="false"[^>]*><\/button>/, 'expand trigger is an empty sibling button with no nested interactive controls');
-  assert.match(readRowHtml, /<button type="button" class="asv-file-pill"/);
+  assert.match(readRowHtml, /<button type="button" class="asv-explore-target is-link"/);
 
   const groupHtml = ui.renderWorkGroup({
     block: {
@@ -710,7 +704,7 @@ test('regression checks: file link IPC target stripping, history zero timestamps
   });
   assert.doesNotMatch(groupHtml, /<button[^>]*aria-live=/, 'WorkGroup toggle omits aria-live so LiveTimer ticks do not spam announcements');
 
-  // 7. Settled foldable turn exposes disclosure scope attributes so useTimelineScroll reveals expanded rows.
+  // 7. Turn bodies keep the disclosure scope so useTimelineScroll reveals expanded rows.
   const scopeTurnHtml = ui.renderTurn({
     turn: {
       key: 'd1#9', dispatchId: 'd1', turnId: 't9', generation: 9, prompt: 'test',
@@ -722,5 +716,111 @@ test('regression checks: file link IPC target stripping, history zero timestamps
     },
   });
   assert.match(scopeTurnHtml, /class="asv-turn-body" data-asv-disclosure-scope=""/);
-  assert.match(scopeTurnHtml, /data-asv-disclosure-scope-trigger="true"/);
+});
+
+test('Factory timeline: pure exploration grouping, Explored summaries, edit rows, command rows, and relative time', async () => {
+  const cmd = (id, command, extra = {}) => ({ id, kind: 'command', status: 'completed', command, cwd: null, output: '', outputTruncated: false, exitCode: 0, durationMs: 10, startedAt: 1, completedAt: 2, ...extra });
+  const tool = (id, toolName, args, extra = {}) => ({ id, kind: 'tool_call', status: 'completed', toolType: 'tool', server: null, tool: toolName, args: JSON.stringify(args), progress: null, output: '', error: null, durationMs: 10, startedAt: 1, completedAt: 2, ...extra });
+  const reasoning = (id) => ({ id, kind: 'reasoning', status: 'completed', summary: '想一想', text: '', startedAt: 1, completedAt: 2 });
+
+  // Only reads, searches, listings, web lookups and reasoning fold; even a single read becomes a group.
+  const items = [
+    tool('read1', 'Read', { file_path: 'src/a.ts', limit: 120 }),
+    cmd('shell1', 'npm run typecheck'),
+    cmd('grep1', 'rg -n "groupTimelineItems" src'),
+    tool('edit1', 'Edit', { file_path: 'src/b.ts', old_string: 'a\nb\nc', new_string: 'a\nB\nc' }),
+    reasoning('think1'),
+    { id: 'msg1', kind: 'message', status: 'completed', role: 'assistant', text: 'ok', startedAt: 1, completedAt: 2 },
+    reasoning('think2'),
+    { id: 'fc1', kind: 'file_change', status: 'completed', files: [{ path: 'src/c.ts', change: 'add', movePath: null, diff: '@@ -0,0 +1,2 @@\n+x\n+y', added: 2, removed: 0, truncated: false }], startedAt: 1, completedAt: 2 },
+  ];
+  const blocks = helpers.groupTimelineItems(items);
+  assert.deepEqual(
+    blocks.map((block) => (block.type === 'group' ? `group:${block.items.map((item) => item.id).join('+')}` : block.item.id)),
+    ['group:read1', 'shell1', 'group:grep1', 'edit1', 'think1', 'msg1', 'think2', 'fc1'],
+    'single reads/searches group; commands, edits, messages and lone reasoning stay standalone',
+  );
+  assert.equal(helpers.isExplorationItem(cmd('cat', 'cat src/a.ts')), true);
+  assert.equal(helpers.isExplorationItem(cmd('pipe', 'cat src/a.ts | grep x')), false, 'chained shell is a real command');
+
+  assert.deepEqual(helpers.summarizeExploration([items[0]]), { prefix: 'Explored', rest: '1 file' });
+  assert.deepEqual(helpers.summarizeExploration([items[2]]), { prefix: 'Explored', rest: '1 search' });
+  assert.deepEqual(
+    helpers.summarizeExploration([...Array.from({ length: 7 }, (_, i) => cmd(`g${i}`, `rg foo${i}`)), reasoning('t')]),
+    { prefix: 'Explored', rest: '7 searches and thought 1 time' },
+  );
+  assert.deepEqual(
+    helpers.summarizeExploration([items[0], tool('r2', 'Read', { file_path: 'x.ts' }), cmd('s1', 'rg a'), reasoning('a'), reasoning('b')], { live: true }),
+    { prefix: 'Exploring', rest: '2 files, 1 search and thought 2 times' },
+  );
+
+  // Explore child lines.
+  assert.deepEqual(
+    (({ verb, target, suffix }) => ({ verb, target, suffix }))(helpers.describeExploreLine(items[0])),
+    { verb: 'Read', target: 'src/a.ts', suffix: ', limit: 120' },
+  );
+  assert.deepEqual(
+    (({ verb, target, suffix }) => ({ verb, target, suffix }))(helpers.describeExploreLine(items[2])),
+    { verb: 'Grepped for', target: '"groupTimelineItems"', suffix: ' in src' },
+  );
+  const longGrep = helpers.describeExploreLine(tool('g', 'Grep', { pattern: 'export function groupTimelineItems(items) and much more text', path: 'C:/repo' })).target;
+  assert.match(longGrep, /^"export function groupTimeline[^"]*…"$/, 'long grep patterns are clipped with an ellipsis');
+  assert.equal(helpers.describeExploreLine(cmd('ls', 'ls -la src/lib')).verb, 'Listed');
+
+  // Edit rows from Codex file_change and Claude/Pi tool calls.
+  const [codexAdd] = helpers.extractFileEdits(items[7]);
+  assert.equal(codexAdd.basename, 'c.ts');
+  assert.equal(helpers.formatFileEditAction(codexAdd), 'Write 2 lines');
+  const [claudeEdit] = helpers.extractFileEdits(items[3]);
+  assert.deepEqual({ change: claudeEdit.change, added: claudeEdit.added, removed: claudeEdit.removed, changedLines: claudeEdit.changedLines }, { change: 'update', added: 1, removed: 1, changedLines: 2 });
+  assert.match(claudeEdit.diff, /^@@ -1,3 \+1,3 @@\n a\n-b\n\+B\n c$/, 'shared lines stay as context');
+  assert.equal(helpers.formatFileEditAction(claudeEdit), 'Edit 2 lines');
+  assert.equal(helpers.formatFileEditAction(claudeEdit, true), 'Edit file');
+  const [write] = helpers.extractFileEdits(tool('w', 'Write', { file_path: 'C:/repo/src/WorkstreamMessageToolCard.tsx', content: 'line1\nline2\nline3\n' }));
+  assert.deepEqual({ change: write.change, basename: write.basename, added: write.added, removed: write.removed }, { change: 'add', basename: 'WorkstreamMessageToolCard.tsx', added: 3, removed: 0 });
+  assert.equal(helpers.formatFileEditAction({ change: 'update', changedLines: 1 }), 'Edit 1 line');
+  const multi = helpers.extractFileEdits(tool('m', 'MultiEdit', { file_path: 'src/d.ts', edits: [{ old_string: 'x', new_string: 'y' }, { old_string: 'p', new_string: 'q\nr' }] }));
+  assert.deepEqual({ added: multi[0].added, removed: multi[0].removed }, { added: 3, removed: 2 });
+  const patch = helpers.extractFileEdits(tool('p', 'apply_patch', { patch: '*** Begin Patch\n*** Add File: new.ts\n+one\n+two\n*** Update File: old.ts\n@@\n keep\n-gone\n+here\n*** End Patch' }));
+  assert.deepEqual(patch.map((edit) => [edit.change, edit.path, edit.added, edit.removed]), [['add', 'new.ts', 2, 0], ['update', 'old.ts', 1, 1]]);
+
+  const editHtml = ui.renderWorkItem({ item: items[3], turnKey: 'd9#1' });
+  assert.match(editHtml, /<span class="asv-edit-action">Edit 2 lines<\/span><span class="asv-edit-pill" title="src\/b\.ts"><span class="asv-edit-name">b\.ts<\/span><span class="asv-edit-sep" aria-hidden="true"><\/span><span class="asv-edit-add">\+1<\/span><span class="asv-edit-del">-1<\/span><\/span>/);
+  assert.match(editHtml, /class="asv-row-open" aria-label="打开文件 src\/b\.ts"/);
+  assert.doesNotMatch(editHtml, /asv-edit-detail/, 'collapsed edit row mounts no diff');
+  const failedEditHtml = ui.renderWorkItem({ item: { ...items[3], status: 'failed', error: 'old_string not found' }, turnKey: 'd9#1' });
+  assert.match(failedEditHtml, />Edit file<\/span><span class="asv-edit-pill" title="src\/b\.ts"><span class="asv-edit-name">b\.ts<\/span><\/span>/, 'failed edit pill shows only the name');
+  assert.match(failedEditHtml, /<span class="asv-row-note">Error editing file<\/span>/);
+  const openWriteHtml = ui.renderTurn(
+    { turn: { key: 'd9#1', dispatchId: 'd9', turnId: 't', generation: 1, prompt: '继续', startedAt: 1, completedAt: 2, status: 'completed', stopReason: null, usage: null, error: null, items: [items[7]] } },
+    { openKeys: ['item:d9#1:fc1'] },
+  );
+  assert.match(openWriteHtml, /asv-edit-row" data-asv-row="true" data-open="true" data-change="add"/);
+  assert.match(openWriteHtml, /class="asv-row-detail asv-edit-detail"/);
+  assert.doesNotMatch(openWriteHtml, /打开文件<\/button>/, 'no separate open-file bar above the diff');
+
+  // Command titles and the terminal card.
+  assert.deepEqual(helpers.summarizeCommandTitle('git -C "C:/repo" status --short'), { title: 'Git status', derived: true });
+  assert.deepEqual(helpers.summarizeCommandTitle('npm run typecheck'), { title: 'Run typecheck', derived: true });
+  assert.deepEqual(helpers.summarizeCommandTitle('npm run test:fast'), { title: 'Run test:fast', derived: true });
+  assert.deepEqual(helpers.summarizeCommandTitle('bash', JSON.stringify({ command: 'npm test', description: 'Build and run new unit tests' })), { title: 'Build and run new unit tests', derived: true });
+  assert.equal(helpers.summarizeCommandTitle('echo hi && make').derived, false);
+  const longOutput = Array.from({ length: 30 }, (_, i) => `line ${i}`).join('\n');
+  const shellHtml = ui.renderTurn(
+    { turn: { key: 'd9#2', dispatchId: 'd9', turnId: 't', generation: 2, prompt: 'go', startedAt: 1, completedAt: 2, status: 'completed', stopReason: null, usage: null, error: null, items: [cmd('sh', 'git -C "C:/repo" worktree list', { output: longOutput, exitCode: 1, status: 'failed' })] } },
+    { openKeys: ['item:d9#2:sh'] },
+  );
+  assert.match(shellHtml, />Git worktree<\/span><span class="asv-row-note">Command failed<\/span>/);
+  assert.match(shellHtml, /class="asv-term is-clamped"/);
+  assert.match(shellHtml, /<span class="asv-term-prompt" aria-hidden="true">\$ <\/span>git -C &quot;C:\/repo&quot; worktree list/);
+  assert.match(shellHtml, /class="asv-term-more" aria-label="展开全部输出"/);
+  assert.match(shellHtml, /aria-label="复制命令与输出"/);
+
+  // Relative time.
+  const now = 10 * 86_400_000;
+  assert.equal(helpers.formatRelativeTime(now - 5_000, now), 'just now');
+  assert.equal(helpers.formatRelativeTime(now - 34 * 60_000, now), '34m ago');
+  assert.equal(helpers.formatRelativeTime(now - 2 * 3_600_000, now), '2h ago');
+  assert.equal(helpers.formatRelativeTime(now - 3 * 86_400_000, now), '3d ago');
+  assert.equal(helpers.formatRelativeTime(0, now), '');
 });

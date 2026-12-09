@@ -3,8 +3,8 @@
 // native-chat-tool-run-outcome.ts, native-chat-tool-summary.ts, and code-fence-language-label.ts.
 // Copyright (c) 2026 Lovecast Inc. — MIT License. See THIRD_PARTY_NOTICES.md.
 
-import type { WorkerTimelineItem } from '../types';
-import { unwrapShellCommand } from './worker-timeline-model';
+import type { WorkerTimelineFileChange, WorkerTimelineItem } from '../types';
+import { unwrapShellCommand, type TimelineBlock } from './worker-timeline-model';
 
 export type WorkCategory =
   | 'reasoning'
@@ -70,7 +70,12 @@ const EDIT_TOOLS = new Set([
   'patch',
   'diff',
   'multi_edit',
+  'multiedit',
+  'create',
+  'delete',
   'notebook_edit',
+  'notebookedit',
+  'str_replace_based_edit_tool',
 ]);
 const WEB_TOOLS = new Set(['web_search', 'websearch', 'web search', 'webfetch', 'web_fetch', 'fetch_url']);
 const AGENT_TOOLS = new Set(['task', 'agent', 'subagent', 'spawn_agent', 'delegate_task']);
@@ -596,6 +601,381 @@ export function describeWorkItemLine(
   };
 }
 
+// ---- Factory-style exploration groups, file-edit rows, and command rows ----
+
+const EXPLORATION_CATEGORIES = new Set<WorkCategory>(['reasoning', 'read', 'search', 'listFiles', 'webSearch']);
+
+/** Pure exploration (reasoning, reads, searches, listings, web lookups) folds into `Explored ...` groups. */
+export function isExplorationItem(item: WorkerTimelineItem): boolean {
+  if (item.kind !== 'reasoning' && item.kind !== 'command' && item.kind !== 'tool_call') return false;
+  const category = classifyWorkItem(item);
+  return category !== null && EXPLORATION_CATEGORIES.has(category);
+}
+
+/**
+ * Collapses consecutive pure-exploration steps into one group, even a single read or search. A run
+ * holding only reasoning stays a plain row. `standalone` items (Workstream cards) never fold.
+ */
+export function groupTimelineItems(
+  items: readonly WorkerTimelineItem[],
+  standalone?: (item: WorkerTimelineItem) => boolean,
+): TimelineBlock[] {
+  const blocks: TimelineBlock[] = [];
+  let run: WorkerTimelineItem[] = [];
+  const flush = () => {
+    if (run.length === 0) return;
+    if (run.every((item) => item.kind === 'reasoning')) {
+      for (const item of run) blocks.push({ type: 'item', item });
+    } else {
+      const starts = run.map((item) => item.startedAt).filter((v): v is number => typeof v === 'number');
+      const ends = run.map((item) => item.completedAt).filter((v): v is number => typeof v === 'number');
+      const running = run.some(isItemRunning);
+      blocks.push({
+        type: 'group',
+        id: `group:${run[0]!.id}`,
+        items: run,
+        running,
+        durationMs: starts.length && ends.length && !running ? Math.max(0, Math.max(...ends) - Math.min(...starts)) : null,
+      });
+    }
+    run = [];
+  };
+  for (const item of items) {
+    if (isExplorationItem(item) && !standalone?.(item)) run.push(item);
+    else {
+      flush();
+      blocks.push({ type: 'item', item });
+    }
+  }
+  flush();
+  return blocks;
+}
+
+const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
+const EXPLORE_NOUNS: Partial<Record<WorkCategory, [string, string]>> = {
+  read: ['file', 'files'],
+  search: ['search', 'searches'],
+  listFiles: ['directory', 'directories'],
+  webSearch: ['web search', 'web searches'],
+};
+
+/** Factory exploration summary: bold `Explored` prefix plus counts, e.g. `7 searches and thought 1 time`. */
+export function summarizeExploration(
+  items: readonly WorkerTimelineItem[],
+  options: { live?: boolean } = {},
+): { prefix: string; rest: string } {
+  const counts = new Map<WorkCategory, number>();
+  let thoughts = 0;
+  for (const item of items) {
+    const category = classifyWorkItem(item);
+    if (category === 'reasoning') thoughts += 1;
+    else if (category && EXPLORE_NOUNS[category]) counts.set(category, (counts.get(category) ?? 0) + 1);
+  }
+  const parts = [...counts].map(([category, n]) => plural(n, ...EXPLORE_NOUNS[category]!));
+  const live = options.live === true;
+  if (parts.length === 0) {
+    return { prefix: live ? 'Thinking' : 'Thought', rest: thoughts > 1 ? plural(thoughts, 'time', 'times') : '' };
+  }
+  let rest = parts.join(', ');
+  if (thoughts > 0) rest += ` and thought ${plural(thoughts, 'time', 'times')}`;
+  return { prefix: live ? 'Exploring' : 'Explored', rest };
+}
+
+export interface ExploreLineDescriptor {
+  category: 'read' | 'search' | 'listFiles' | 'webSearch';
+  verb: string;
+  /** Quoted search pattern, file path, directory, or query. */
+  target: string;
+  /** Trailing muted text such as `in src` or `, limit: 120`. */
+  suffix: string;
+  /** Workspace file the target opens, when it names one. */
+  openPath: string | null;
+  title: string;
+}
+
+function stringArg(obj: Record<string, unknown> | null, ...keys: string[]): string | null {
+  if (!obj) return null;
+  for (const key of keys) {
+    const value = obj[key];
+    if (typeof value === 'string' && value.trim()) return value.trim();
+  }
+  return null;
+}
+
+function numberArg(obj: Record<string, unknown> | null, key: string): number | null {
+  const value = obj?.[key];
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+const SEARCH_FLAGS_WITH_VALUE = /^(?:-[gtTmABCef]|--(?:glob|type|type-not|max-count|after-context|before-context|context|regexp|file|max-depth|include|exclude))$/;
+
+function parseSearchCommand(unwrapped: string): { pattern: string; path: string | null } | null {
+  const tokens = tokenizeSimpleShell(unwrapped).map(stripQuotes);
+  let i = 1;
+  if (/^git$/i.test(tokens[0] ?? '') && /^grep$/i.test(tokens[1] ?? '')) i = 2;
+  const positional: string[] = [];
+  let pattern: string | null = null;
+  let path: string | null = null;
+  for (; i < tokens.length; i += 1) {
+    const token = tokens[i]!;
+    if (/^-(?:pattern)$/i.test(token)) { pattern = tokens[i + 1] ?? null; i += 1; continue; }
+    if (/^-(?:path|literalpath)$/i.test(token)) { path = tokens[i + 1] ?? null; i += 1; continue; }
+    if (token === '-e' || token === '--regexp') { pattern = tokens[i + 1] ?? null; i += 1; continue; }
+    if (SEARCH_FLAGS_WITH_VALUE.test(token)) { i += 1; continue; }
+    if (token.startsWith('-')) continue;
+    positional.push(token);
+  }
+  if (pattern === null) pattern = positional.shift() ?? null;
+  if (path === null) path = positional[0] ?? null;
+  return pattern ? { pattern, path } : null;
+}
+
+function quotePattern(pattern: string, max = 32): string {
+  const one = pattern.replace(/\s+/g, ' ').trim();
+  return `"${one.length <= max ? one : `${one.slice(0, max)}…`}"`;
+}
+
+/** Factory child line inside an `Explored` group: `Read <path>`, `Grepped for "x" in <path>`, `Listed <dir>`. */
+export function describeExploreLine(
+  item: Extract<WorkerTimelineItem, { kind: 'command' | 'tool_call' }>,
+): ExploreLineDescriptor | null {
+  const category = classifyWorkItem(item);
+  if (category !== 'read' && category !== 'search' && category !== 'listFiles' && category !== 'webSearch') return null;
+  const live = item.status === 'running';
+  const obj = item.kind === 'tool_call' ? parseToolArgsObject(item.args) : null;
+  const unwrapped = item.kind === 'command' ? unwrapShellCommand(item.command) : '';
+  const raw = item.kind === 'command' ? unwrapped : extractPrimaryArg(item.args);
+
+  if (category === 'read') {
+    const path = extractWorkItemFileTarget(item)?.path ?? stringArg(obj, 'file_path', 'filePath', 'path') ?? raw;
+    const extras: string[] = [];
+    const offset = numberArg(obj, 'offset');
+    const limit = numberArg(obj, 'limit');
+    if (offset !== null) extras.push(`offset: ${offset}`);
+    if (limit !== null) extras.push(`limit: ${limit}`);
+    return {
+      category, verb: live ? 'Reading' : 'Read', target: path, suffix: extras.length ? `, ${extras.join(', ')}` : '',
+      openPath: path || null, title: item.kind === 'command' ? unwrapped : path,
+    };
+  }
+  if (category === 'search') {
+    const parsed = item.kind === 'command'
+      ? parseSearchCommand(unwrapped)
+      : (() => {
+          const pattern = stringArg(obj, 'pattern', 'query', 'regex', 'glob', 'Query', 'Pattern');
+          return pattern ? { pattern, path: stringArg(obj, 'path', 'directory', 'dir', 'SearchPath', 'cwd') } : null;
+        })();
+    return {
+      category, verb: live ? 'Grepping for' : 'Grepped for',
+      target: parsed ? quotePattern(parsed.pattern) : collapsePreview(firstLine(raw), 80),
+      suffix: parsed?.path ? ` in ${parsed.path}` : '', openPath: null,
+      title: item.kind === 'command' ? unwrapped : formatLazyToolArgs(item.args),
+    };
+  }
+  if (category === 'listFiles') {
+    let dir = stringArg(obj, 'path', 'directory', 'dir', 'DirectoryPath', 'target_directory');
+    if (!dir && item.kind === 'command') {
+      dir = tokenizeSimpleShell(unwrapped).slice(1).map(stripQuotes).find((token) => !token.startsWith('-')) ?? '.';
+    }
+    return { category, verb: live ? 'Listing' : 'Listed', target: dir ?? raw, suffix: '', openPath: null, title: raw };
+  }
+  const fetch = item.kind === 'tool_call' && item.tool.toLowerCase().includes('fetch');
+  return {
+    category, verb: fetch ? (live ? 'Fetching' : 'Fetched') : live ? 'Searching web' : 'Searched web',
+    target: stringArg(obj, 'query', 'url', 'q') ?? raw, suffix: '', openPath: null, title: raw,
+  };
+}
+
+export interface FileEditInfo {
+  change: 'add' | 'update' | 'delete';
+  path: string;
+  movePath: string | null;
+  basename: string;
+  added: number;
+  removed: number;
+  changedLines: number;
+  diff: string;
+  truncated: boolean;
+}
+
+function countDiffLines(diff: string): { added: number; removed: number } {
+  let added = 0;
+  let removed = 0;
+  let inHunk = false;
+  for (const line of diff.replace(/\r\n/g, '\n').split('\n')) {
+    if (line.startsWith('@@')) { inHunk = true; continue; }
+    if (line.startsWith('diff --git ')) { inHunk = false; continue; }
+    if (!inHunk) continue;
+    if (line.startsWith('+')) added += 1;
+    else if (line.startsWith('-')) removed += 1;
+  }
+  return { added, removed };
+}
+
+function toEditInfo(
+  change: FileEditInfo['change'],
+  path: string,
+  diff: string,
+  stats?: { added: number; removed: number },
+  extra: { movePath?: string | null; truncated?: boolean } = {},
+): FileEditInfo {
+  const { added, removed } = stats ?? countDiffLines(diff);
+  const target = extra.movePath ?? path;
+  return {
+    change,
+    path,
+    movePath: extra.movePath ?? null,
+    basename: pathBasename(target),
+    added,
+    removed,
+    changedLines: change === 'add' ? added : change === 'delete' ? removed : added + removed,
+    diff,
+    truncated: extra.truncated ?? false,
+  };
+}
+
+/** Normalizes one Codex `file_change` entry into the shared Factory edit-row model. */
+export function fileEditFromChange(file: WorkerTimelineFileChange): FileEditInfo {
+  return toEditInfo(file.change, file.path, file.diff, { added: file.added, removed: file.removed }, {
+    movePath: file.movePath,
+    truncated: file.truncated,
+  });
+}
+
+function splitApplyPatch(patch: string): FileEditInfo[] {
+  const files: Array<{ change: FileEditInfo['change']; path: string; movePath: string | null; lines: string[] }> = [];
+  for (const line of patch.replace(/\r\n/g, '\n').split('\n')) {
+    const header = /^\*\*\* (Update|Add|Delete) File:\s*(.+)$/.exec(line);
+    if (header) {
+      files.push({ change: header[1] === 'Add' ? 'add' : header[1] === 'Delete' ? 'delete' : 'update', path: header[2]!.trim(), movePath: null, lines: [line] });
+      continue;
+    }
+    const current = files.at(-1);
+    if (!current) continue;
+    const move = /^\*\*\* Move to:\s*(.+)$/.exec(line);
+    if (move) current.movePath = move[1]!.trim();
+    else if (!line.startsWith('*** End Patch')) current.lines.push(line);
+  }
+  return files.map((file) => {
+    const diff = convertApplyPatchToUnifiedDiff(['*** Begin Patch', ...file.lines, '*** End Patch'].join('\n')) ?? '';
+    return toEditInfo(file.change, file.path, diff, undefined, { movePath: file.movePath });
+  });
+}
+
+const WRITE_TOOL_NAMES = new Set(['write', 'write_file', 'create_file', 'create']);
+const DELETE_TOOL_NAMES = new Set(['delete_file', 'delete']);
+
+/**
+ * Normalized edit rows for a Codex `file_change` or a file-editing `tool_call` (Claude Code / Pi / ACP
+ * `Edit`, `Write`, `MultiEdit`, `apply_patch`, `str_replace_editor`, ...). Diffs are synthesized
+ * from `old_string`/`new_string` or `content` when the tool reports none.
+ */
+export function extractFileEdits(item: WorkerTimelineItem): FileEditInfo[] {
+  if (item.kind === 'file_change') return item.files.map(fileEditFromChange);
+  if (item.kind !== 'tool_call' || classifyWorkItem(item) !== 'fileChange') return [];
+  const tool = item.tool.trim().toLowerCase();
+  const obj = parseToolArgsObject(item.args);
+  const patchText = stringArg(obj, 'patch', 'input') ?? (/^\s*\*\*\* Begin Patch/.test(item.args) ? item.args : null);
+  if (patchText && /\*\*\* (?:Update|Add|Delete) File:/.test(patchText)) {
+    const files = splitApplyPatch(patchText);
+    if (files.length) return files;
+  }
+  const path = stringArg(obj, 'file_path', 'filePath', 'path', 'target_file', 'TargetFile', 'notebook_path', 'AbsolutePath') ?? '';
+  const command = stringArg(obj, 'command');
+  let change: FileEditInfo['change'] = WRITE_TOOL_NAMES.has(tool) || command === 'create'
+    ? 'add'
+    : DELETE_TOOL_NAMES.has(tool) ? 'delete' : 'update';
+  let diff: string | null = null;
+  if (change === 'add') {
+    const content = ['content', 'file_text', 'contents', 'text', 'CodeContent']
+      .map((key) => obj?.[key])
+      .find((value): value is string => typeof value === 'string') ?? null;
+    diff = content !== null ? synthesizeAddedFileDiff(content) : null;
+  } else if (change === 'update') {
+    const edits = Array.isArray(obj?.edits) ? (obj!.edits as unknown[]) : null;
+    if (edits) {
+      const hunks = edits
+        .map((edit) => (edit && typeof edit === 'object' ? (edit as Record<string, unknown>) : null))
+        .map((edit) => {
+          const oldVal = edit?.old_string ?? edit?.oldText ?? edit?.old_str;
+          const newVal = edit?.new_string ?? edit?.newText ?? edit?.new_str;
+          return typeof oldVal === 'string' && typeof newVal === 'string' ? synthesizeReplacementDiff(oldVal, newVal) : null;
+        })
+        .filter((hunk): hunk is string => Boolean(hunk));
+      diff = hunks.length ? hunks.join('\n') : null;
+    }
+    diff ??= extractInlineDiffFromText(item.args);
+  }
+  diff ??= extractInlineDiffFromText(item.output) ?? '';
+  if (change === 'update' && !obj?.old_string && diff && /^@@ -0,0 /m.test(diff)) change = 'add';
+  return [toEditInfo(change, path, diff)];
+}
+
+/** Factory action phrase for an edit row: `Write 157 lines`, `Edit 1 line`, `Edit file`, `Delete file`. */
+export function formatFileEditAction(edit: Pick<FileEditInfo, 'change' | 'changedLines'>, failed = false): string {
+  const lines = edit.changedLines;
+  const count = `${lines} ${lines === 1 ? 'line' : 'lines'}`;
+  if (edit.change === 'delete') return 'Delete file';
+  if (edit.change === 'add') return !failed && lines > 0 ? `Write ${count}` : 'Write file';
+  return !failed && lines > 0 ? `Edit ${count}` : 'Edit file';
+}
+
+const COMMAND_SUMMARY_ARG_KEYS = ['summary', 'description', 'title'] as const;
+
+function capitalize(text: string): string {
+  return text ? text[0]!.toUpperCase() + text.slice(1) : text;
+}
+
+function stripCdPrefix(command: string): string {
+  return command.replace(/^(?:cd|Set-Location|pushd)\s+(?:"[^"]*"|'[^']*'|\S+)\s*(?:&&|;)\s*/i, '');
+}
+
+/**
+ * Concise human title for a real shell command row. Tool-provided `summary`/`description` wins;
+ * otherwise common git / package-manager invocations read as `Git status` or `Run typecheck`.
+ * `derived` is false when the title is the raw command itself.
+ */
+export function summarizeCommandTitle(command: string, args?: string): { title: string; derived: boolean } {
+  const obj = args ? parseToolArgsObject(args) : null;
+  for (const key of COMMAND_SUMMARY_ARG_KEYS) {
+    const value = obj?.[key];
+    if (typeof value === 'string' && value.trim()) return { title: collapsePreview(value, 96), derived: true };
+  }
+  const unwrapped = stripCdPrefix(firstLine(unwrapShellCommand(command)));
+  if (!/[|;><`]/.test(unwrapped) && !/&&/.test(unwrapped)) {
+    const tokens = tokenizeSimpleShell(unwrapped).map(stripQuotes);
+    const exe = (tokens[0] ?? '').split(/[\\/]/).pop()!.toLowerCase().replace(/\.(?:exe|cmd)$/, '');
+    let rest = tokens.slice(1);
+    if (exe === 'git') {
+      while (rest[0] === '-C' || rest[0] === '-c') rest = rest.slice(2);
+      const sub = rest.find((token) => !token.startsWith('-'));
+      if (sub) return { title: `Git ${sub}`, derived: true };
+    }
+    if (exe === 'npm' || exe === 'pnpm' || exe === 'yarn' || exe === 'bun') {
+      rest = rest.filter((token) => !token.startsWith('-'));
+      const verb = rest[0];
+      if (verb === 'run' && rest[1]) return { title: `Run ${rest[1]}`, derived: true };
+      if (verb === 'test' || verb === 't') return { title: 'Run tests', derived: true };
+      if (verb === 'install' || verb === 'ci' || verb === 'i' || (exe === 'yarn' && !verb)) {
+        return { title: 'Install dependencies', derived: true };
+      }
+      if (verb && exe !== 'npm') return { title: `Run ${verb}`, derived: true };
+    }
+    if ((exe === 'npx' || exe === 'pnpx' || exe === 'bunx') && rest.find((t) => !t.startsWith('-'))) {
+      return { title: `Run ${rest.find((t) => !t.startsWith('-'))}`, derived: true };
+    }
+    if ((exe === 'node' && rest.includes('--test')) || exe === 'pytest' || exe === 'vitest' || exe === 'jest') {
+      return { title: 'Run tests', derived: true };
+    }
+    if (exe === 'tsc') return { title: 'Run tsc', derived: true };
+    if (exe === 'cargo' || exe === 'go' || exe === 'make') {
+      const sub = rest.find((token) => !token.startsWith('-'));
+      if (sub) return { title: `${capitalize(exe)} ${sub}`, derived: true };
+    }
+  }
+  return { title: collapsePreview(unwrapped || command, 96), derived: false };
+}
+
 const MAX_TOOL_DETAIL_CHARS = 4000;
 
 /** Lazily pretty-print JSON tool arguments for expanded details, bounded to keep huge payloads light. */
@@ -694,16 +1074,44 @@ function convertApplyPatchToUnifiedDiff(patch: string): string | null {
   return sawChange ? out.join('\n') : null;
 }
 
+const REPLACEMENT_CONTEXT_LINES = 3;
+
+/**
+ * Unified hunk for an exact-string replacement (Claude/Pi `Edit`): lines shared at the start and end
+ * stay as context, so the stats count only lines that actually changed.
+ */
 function synthesizeReplacementDiff(oldText: string, newText: string): string | null {
   if (oldText === newText) return null;
   const oldLines = splitDiffLines(oldText);
   const newLines = splitDiffLines(newText);
   if (oldLines.length === 0 && newLines.length === 0) return null;
+  let head = 0;
+  while (head < oldLines.length && head < newLines.length && oldLines[head] === newLines[head]) head += 1;
+  let tail = 0;
+  while (
+    tail < oldLines.length - head &&
+    tail < newLines.length - head &&
+    oldLines[oldLines.length - 1 - tail] === newLines[newLines.length - 1 - tail]
+  ) tail += 1;
+  const before = oldLines.slice(Math.max(0, head - REPLACEMENT_CONTEXT_LINES), head);
+  const after = oldLines.slice(oldLines.length - tail, oldLines.length - tail + Math.min(tail, REPLACEMENT_CONTEXT_LINES));
+  const removed = oldLines.slice(head, oldLines.length - tail);
+  const added = newLines.slice(head, newLines.length - tail);
+  if (removed.length === 0 && added.length === 0) return null;
+  const start = head - before.length + 1;
   return [
-    `@@ -1,${oldLines.length} +1,${newLines.length} @@`,
-    ...oldLines.map((line) => `-${line}`),
-    ...newLines.map((line) => `+${line}`),
+    `@@ -${start},${before.length + removed.length + after.length} +${start},${before.length + added.length + after.length} @@`,
+    ...before.map((line) => ` ${line}`),
+    ...removed.map((line) => `-${line}`),
+    ...added.map((line) => `+${line}`),
+    ...after.map((line) => ` ${line}`),
   ].join('\n');
+}
+
+function synthesizeAddedFileDiff(content: string): string | null {
+  const lines = splitDiffLines(content);
+  if (lines.length === 0) return null;
+  return [`@@ -0,0 +1,${lines.length} @@`, ...lines.map((line) => `+${line}`)].join('\n');
 }
 
 function normalizeStandaloneDiff(text: string): string | null {
