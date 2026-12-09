@@ -435,7 +435,7 @@ app.whenReady().then(async () => {
     deliverOrchestratorWake: async ({ sessionId, prompt }) => (workstreamSessions
       ? workstreamSessions.wake(sessionId, prompt)
       : { status: 'not_accepted', reason: 'Orchestrator 会话尚未就绪' }),
-    launchDriver: createWorkstreamDriverLauncher({ mcpServerPath: workstreamMcpServerPath, nodePath: resolveBinaryFromPath('node') ?? 'node' }),
+    launchDriver: createWorkstreamDriverLauncher({ userDataDir: app.getPath('userData'), mcpServerPath: workstreamMcpServerPath, nodePath: resolveBinaryFromPath('node') ?? 'node' }),
     availableClis: swarmAvailableClis,
     onAgentTimelinePatch: (change) => {
       for (const listener of workstreamTimelineListeners) listener(change);
@@ -478,7 +478,7 @@ app.whenReady().then(async () => {
   let swarmHttp: InstanceType<typeof SwarmHttpServer>;
   const swarmService = new SwarmService({
     store: swarmStore,
-    launchDriver: createSwarmDriverLauncher({ mcpServerPath: swarmMcpServerPath, nodePath: resolveBinaryFromPath('node') ?? 'node' }),
+    launchDriver: createSwarmDriverLauncher({ userDataDir: app.getPath('userData'), mcpServerPath: swarmMcpServerPath, nodePath: resolveBinaryFromPath('node') ?? 'node' }),
     endpointUrl: () => swarmHttp.url,
     availableClis: swarmAvailableClis,
     ...(workstreamService ? workstreamService.swarmHooks(swarmDownstream) : swarmDownstream),

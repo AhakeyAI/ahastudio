@@ -141,6 +141,43 @@ test('Claude relaunch waits for OS exit and receives resume context at process l
   assert.equal(drivers[1].spec.developerInstructions, drivers[1].openInputs[0].developerInstructions);
 });
 
+test('dispose returns after five seconds without releasing a live writer', async t => {
+  const { service, member, drivers } = await setup(t, 'claude');
+  let confirmExit;
+  drivers[0].exitConfirmed = new Promise(resolve => { confirmExit = resolve; });
+  const started = Date.now();
+  const safety = setTimeout(confirmExit, 8_000);
+  try {
+    await service.dispose();
+    assert.ok(Date.now() - started < 7_500);
+    assert.equal(service.runtime.has(member.id), true);
+  } finally {
+    clearTimeout(safety);
+    confirmExit();
+  }
+});
+
+test('Swarm records one board notice for HEAD, main and sibling status changes during a turn', async t => {
+  const { service, store, swarm, coordinator, member, drivers } = await setup(t, 'claude');
+  const repo = swarm.repoRootPath;
+  const sibling = join(repo, '..', 'sibling');
+  execFileSync('git', ['worktree', 'add', '-q', '-b', 'sibling', sibling], { cwd: repo });
+  const driver = drivers[0];
+  const start = driver.startTurn.bind(driver);
+  driver.startTurn = input => {
+    execFileSync('git', ['commit', '--allow-empty', '-qm', 'probe'], { cwd: member.cwd });
+    writeFileSync(join(repo, 'audit.txt'), 'main');
+    writeFileSync(join(sibling, 'audit.txt'), 'sibling');
+    return start(input);
+  };
+  service.postMessage(coordinator, { text: '@writer inspect' });
+  const audit = await waitFor(() => store.getMember(member.id).lastBoundaryAudit);
+  assert.match(audit, /HEAD/);
+  assert.ok(audit.includes(repo.replaceAll('\\', '/')));
+  assert.ok(audit.includes(sibling.replaceAll('\\', '/')));
+  assert.equal(store.listPosts(swarm.id).filter(p => p.text.includes('[回合审计]')).length, 1);
+});
+
 test('a writable member whose driver lacks read-only support pauses instead of launching or reusing its writer', async (t) => {
   const { service, store, swarm, coordinator, member, drivers } = await setup(t, 'grok');
   service.setMemberCeiling(swarm.id, { policy: 'read-only', network: false });

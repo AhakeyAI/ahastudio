@@ -30,6 +30,7 @@ import {
   resolveWakeTargets,
   SWARM_NAME_PATTERN,
 } from './swarm-board.js';
+import { readTurnGitSnapshot, turnGitChanges } from '../git/worker-git.js';
 import { autonomyProblem, effectiveMemberPolicy, hardBoundaryProblem, memberNetwork, memberTier } from './swarm-autonomy.js';
 import { swarmApprovedTools, SWARM_REQUIRED_TOOL } from './swarm-permissions.js';
 import { buildMemberPreamble, formatPostsForPrompt } from './swarm-prompts.js';
@@ -111,6 +112,7 @@ export interface AddMemberInput {
 }
 
 interface MemberRuntime {
+  auditStart?: Awaited<ReturnType<typeof readTurnGitSnapshot>>;
   stopping?: Promise<void>;
   driver: AgentSessionDriver;
   token: string;
@@ -174,6 +176,7 @@ function tail(text: string, max: number): string {
  */
 export class SwarmService {
   readonly store: SwarmStore;
+  private readonly audits = new Map<string, Promise<void>>();
   private readonly runtime = new Map<string, MemberRuntime>();
   private readonly tokens = new Map<string, SwarmCaller>();
   private readonly coordinatorTokens = new Map<string, string>();
@@ -218,7 +221,15 @@ export class SwarmService {
     this.disposed = true;
     for (const waiter of this.waiters) waiter.resolve([]);
     this.waiters.clear();
-    await Promise.all([...this.runtime.keys()].map((memberId) => this.stopRuntime(memberId)));
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        Promise.all([...this.audits.values(), ...[...this.runtime.keys()].map(memberId => this.stopRuntime(memberId))]),
+        new Promise<void>(resolve => { timer = setTimeout(resolve, 5_000); }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
     this.tokens.clear();
   }
 
@@ -882,6 +893,7 @@ export class SwarmService {
   }
 
   private async deliver(memberId: string): Promise<void> {
+    if (this.audits.has(memberId)) await this.audits.get(memberId);
     if (this.disposed || this.delivering.has(memberId) || this.gitHeld.has(memberId)) return;
     const member = this.store.getMember(memberId);
     if (!member || member.state === 'killed' || member.state === 'working' || member.pendingWakeSeqs.length === 0) return;
@@ -943,6 +955,7 @@ export class SwarmService {
       const timeline = this.timelineFor(member);
       timeline.beginTurn({ dispatchId: turnKey, prompt, origin: 'system' });
       await this.store.flushDurable();
+      rt.auditStart = await readTurnGitSnapshot(member.cwd);
       if (this.runtimeIsStale(member, rt)) {
         // Lowered while the turn was being persisted: put the wake back and reopen under the new tier.
         timeline.endActiveTurn('interrupted', 'ceiling changed before the turn started');
@@ -1012,6 +1025,7 @@ export class SwarmService {
     const token = this.issueToken(caller);
     let rt: MemberRuntime | null = null;
     const events: AgentSessionEvents = {
+      hardBoundaryChecker: facts => hardBoundaryProblem(facts, { worktreePath: member.cwd, repoRootPath: session.repoRootPath }),
       onTurnStarted: () => {},
       onTimeline: (turnKey, event) => {
         const timeline = this.timelines.get(member.id);
@@ -1113,6 +1127,14 @@ export class SwarmService {
       member.updatedAt = this.iso();
       session.budget.totalTurns += 1;
     });
+    if (rt.auditStart) {
+      const audit = turnGitChanges(member.cwd, rt.auditStart).then(changes => {
+        if (!changes.length || this.store.isReadOnly()) return;
+        this.store.runMutation(() => { member.lastBoundaryAudit = changes.join('；'); });
+        this.hostPost(session, `[回合审计] @${member.name} 本轮期间：${member.lastBoundaryAudit}`);
+      }).catch(error => console.warn('[swarm] turn audit failed:', error)).finally(() => this.audits.delete(memberId));
+      this.audits.set(memberId, audit);
+    }
     if (silent && member.state !== 'killed') {
       const text = result.finalText ? tail(result.finalText.trim(), 600) : '(无输出)';
       this.hostPost(session, `@coordinator [silent] @${member.name} 本轮结束但没有在看板发帖${result.error ? `（错误：${result.error}）` : ''}。末尾输出：${text}`);

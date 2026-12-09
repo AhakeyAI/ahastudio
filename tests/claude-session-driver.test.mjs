@@ -149,6 +149,34 @@ test('Claude applies the last permission picked while the required MCP tool is c
   assert.equal(driver.runningPermissionMode().effective.readOnly, true);
 });
 
+test('Claude worker boundary hook denies a Git write and passes a normal command through', async t => {
+  const { hardBoundaryProblem } = await import('../dist-electron/swarm/swarm-autonomy.js');
+  for (const scope of ['sandboxed-worker', 'direct']) {
+    const child = fakeChild();
+    const io = standardClaudeAgent(child);
+    const events = recorder().events;
+    events.hardBoundaryChecker = facts => hardBoundaryProblem(facts, { worktreePath: tmpdir(), repoRootPath: tmpdir() });
+    const driver = new ClaudeSessionDriver(child, events, { policy: 'workspace-write', executionScope: scope });
+    t.after(() => driver.close());
+    await driver.open({ cwd: tmpdir(), model: null, policy: 'workspace-write' });
+    const hooks = io.seen.find(m => m.request?.subtype === 'initialize').request.hooks.PreToolUse;
+    const registered = hooks.some(h => h.hookCallbackIds.includes('aha-worker-boundary'));
+    assert.equal(registered, scope === 'sandboxed-worker');
+    if (!registered) continue;
+    for (const command of ['git commit -m test', 'git status']) {
+      io.send({ type: 'control_request', request_id: command, request: {
+        subtype: 'hook_callback', callback_id: 'aha-worker-boundary', input: { tool_name: 'Bash', tool_input: { command } },
+      } });
+      const { response } = await io.waitFor(m => m.response?.request_id === command);
+      if (command === 'git status') assert.deepEqual(response.response, {});
+      else {
+        assert.equal(response.response.hookSpecificOutput.permissionDecision, 'deny');
+        assert.match(response.response.hookSpecificOutput.permissionDecisionReason, /git/i);
+      }
+    }
+  }
+});
+
 const SAMPLE_MODELS = [
   {
     value: 'default',

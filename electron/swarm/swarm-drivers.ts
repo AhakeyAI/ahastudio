@@ -8,7 +8,7 @@ import type { SwarmDriverLaunchSpec, SwarmDriverLauncher } from './swarm-service
  * Real-CLI launcher for Swarm members: Codex through its app-server, Claude / Antigravity / Grok
  * through their native drivers. Each member's MCP server gets only its own Swarm credentials.
  */
-export function createSwarmDriverLauncher(opts: { mcpServerPath: string; nodePath: string }): SwarmDriverLauncher {
+export function createSwarmDriverLauncher(opts: { mcpServerPath: string; nodePath: string; userDataDir?: string }): SwarmDriverLauncher {
   return (spec: SwarmDriverLaunchSpec): AgentSessionDriver => {
     const env = { AHA_SWARM_URL: spec.credentials.url, AHA_SWARM_TOKEN: spec.credentials.token };
     const common = { env, requiredTool: spec.requiredTool, approvedTools: spec.approvedTools, secrets: [spec.credentials.token] };
@@ -17,7 +17,7 @@ export function createSwarmDriverLauncher(opts: { mcpServerPath: string; nodePat
     }
     if (spec.cliId === 'claude' || spec.cliId === 'antigravity' || spec.cliId === 'grok') {
       return launchHeadlessWorkerDriver(spec.cliId, spec.cwd, spec.events, {
-        policy: spec.policy,
+        policy: spec.policy, userDataDir: opts.userDataDir,
         resumeSessionId: spec.resumeSessionId,
         developerInstructions: spec.developerInstructions,
         mcp: { command: opts.nodePath, args: [opts.mcpServerPath], ...common },

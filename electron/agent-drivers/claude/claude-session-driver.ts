@@ -291,6 +291,8 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
             PostToolUse: [{ hookCallbackIds: [STEER_HOOK] }],
             Stop: [{ hookCallbackIds: [STEER_HOOK] }],
             PreToolUse: [
+              ...(this.scope === 'sandboxed-worker' && this.events.hardBoundaryChecker
+                ? [{ hookCallbackIds: ['aha-worker-boundary'] }] : []),
               { matcher: CLAUDE_READ_ONLY_HOOK_MATCHER, hookCallbackIds: [CLAUDE_READ_ONLY_HOOK_ID] },
               ...(this.ahaMcp ? [{ matcher: CLAUDE_AHA_MCP_HOOK_MATCHER, hookCallbackIds: [CLAUDE_AHA_MCP_HOOK_ID] }] : []),
             ],
@@ -1447,6 +1449,18 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
   }
 
   private handleHookCallback(req: Obj): Obj {
+    if (req.callback_id === 'aha-worker-boundary' && this.scope === 'sandboxed-worker') {
+      const hook = asObject(req.input);
+      const toolName = asText(hook.tool_name) ?? '';
+      const input = asObject(hook.tool_input);
+      const reason = this.events.hardBoundaryChecker?.({
+        toolName, cwd: asNonEmptyText(hook.cwd) ?? undefined, ...claudePolicyFacts(toolName, input),
+        dangerouslyDisableSandbox: input.dangerouslyDisableSandbox === true,
+      });
+      return reason ? { hookSpecificOutput: {
+        hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason,
+      } } : {};
+    }
     if (req.callback_id === CLAUDE_AHA_MCP_HOOK_ID) {
       const toolName = asNonEmptyText(asObject(req.input).tool_name) ?? '';
       const decision = this.ahaDecision(toolName);
