@@ -7,7 +7,7 @@ import { AcpSessionDriver } from './acp/acp-session-driver.js';
 import { ACP_LAUNCH_SPECS, acpLaunchArgs, acpLaunchGrantsFullAccess, type AcpLaunchSpec } from './acp/acp-dialects.js';
 import { resolveAgentCommand, spawnAgentProcess } from './agent-process.js';
 import {
-  CLAUDE_PARENT_SESSION_ENV_KEYS, CLAUDE_SESSION_ENV, claudeAhaMcpConfig, claudeLaunchArgs,
+  CLAUDE_BUILTIN_MULTI_AGENT_TOOLS, CLAUDE_PARENT_SESSION_ENV_KEYS, CLAUDE_SESSION_ENV, claudeAhaMcpConfig, claudeLaunchArgs,
 } from './claude/claude-protocol.js';
 import { ClaudeSessionDriver } from './claude/claude-session-driver.js';
 import {
@@ -66,12 +66,31 @@ function acpMcpServers(mcp: AhaMcpServerSpec, name: string) {
   return [{ name, command: mcp.command, args: [...mcp.args], env: Object.entries(mcp.env).map(([k, value]) => ({ name: k, value })) }];
 }
 
+/**
+ * Built-in Claude tools to disallow for a session: active Workstream Orchestrators, active Swarm
+ * Coordinators, and headless Workstream/Swarm workers must use Aha MCP rather than Claude's
+ * internal sub-agent/team tools; plain direct and Swarm lobby conversations keep Claude's defaults.
+ */
+export function claudeDisallowedToolsForSession(options: {
+  workstreamId?: string;
+  swarmId?: string;
+  role?: 'coordinator' | 'worker';
+}): readonly string[] | undefined {
+  return options.workstreamId || options.swarmId || options.role === 'worker'
+    ? CLAUDE_BUILTIN_MULTI_AGENT_TOOLS
+    : undefined;
+}
+
 function launchClaude(cwd: string, events: AgentSessionEvents, options: {
   policy: AgentSessionPolicy; resumeSessionId?: string; mcp?: AhaMcpServerSpec; role?: 'coordinator' | 'worker'; instructions?: string;
   allowSubWorkers?: boolean; requiredTool?: string | null; approvedTools?: readonly string[];
   permission?: AgentPermissionState; executionScope: PermissionExecutionScope;
+  disallowedTools?: readonly string[];
 }): ClaudeSessionDriver {
-  const { policy, resumeSessionId, mcp, role, instructions, allowSubWorkers, requiredTool, approvedTools, permission, executionScope } = options;
+  const {
+    policy, resumeSessionId, mcp, role, instructions, allowSubWorkers, requiredTool, approvedTools,
+    permission, executionScope, disallowedTools,
+  } = options;
   const sessionId = resumeSessionId ?? randomUUID();
   const effectiveRequiredTool = requiredTool !== undefined
     ? requiredTool
@@ -86,6 +105,7 @@ function launchClaude(cwd: string, events: AgentSessionEvents, options: {
         policy, executionScope, ...(permission ? { permission } : {}),
         ...(resumeSessionId ? { resumeSessionId } : { sessionId }),
         ...(mcp ? { mcpConfig: claudeAhaMcpConfig(mcp) } : {}),
+        ...(disallowedTools?.length ? { disallowedTools } : {}),
         ...(instructions ? { appendSystemPrompt: instructions } : {}),
       }),
       env: CLAUDE_SESSION_ENV,
@@ -158,8 +178,10 @@ export function launchHeadlessWorkerDriver(
 ): AgentSessionDriver {
   const { allowSubWorkers, resumeSessionId, developerInstructions, requiredTool, approvedTools } = options;
   if (cliId === 'claude') {
+    const disallowedTools = claudeDisallowedToolsForSession({ role: 'worker' });
     return launchClaude(cwd, events, {
       policy: options.policy, mcp: options.mcp, role: 'worker', allowSubWorkers, executionScope: 'sandboxed-worker',
+      ...(disallowedTools ? { disallowedTools } : {}),
       ...(resumeSessionId ? { resumeSessionId } : {}),
       ...(developerInstructions ? { instructions: developerInstructions } : {}),
       ...(requiredTool !== undefined ? { requiredTool } : {}),
@@ -240,10 +262,15 @@ export function nativeDriverEntries(native: NativeDriverOptions = {}): AgentDriv
       policy, permission, executionScope, resumeSessionId, developerInstructions, swarmId, swarmLobby, workstreamId,
     }) => {
       const mcp = coordinatorMcp(sessionId, swarmId, swarmLobby, workstreamId);
+      const disallowedTools = mcp ? claudeDisallowedToolsForSession({ workstreamId, swarmId, role: 'coordinator' }) : undefined;
       return launchClaude(cwd, events, {
         policy, executionScope: executionScope ?? 'sandboxed-worker', ...(permission ? { permission } : {}),
         ...(resumeSessionId ? { resumeSessionId } : {}),
-        ...(mcp ? { mcp, role: 'coordinator' as const, ...(developerInstructions ? { instructions: developerInstructions } : {}) } : {}),
+        ...(mcp ? {
+          mcp, role: 'coordinator' as const,
+          ...(disallowedTools ? { disallowedTools } : {}),
+          ...(developerInstructions ? { instructions: developerInstructions } : {}),
+        } : {}),
       });
     },
   };

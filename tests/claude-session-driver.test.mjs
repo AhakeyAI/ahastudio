@@ -11,9 +11,11 @@ import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
 import { AGENT_DRIVER_CAPABILITIES } from '../dist-electron/agent-drivers/driver-capabilities.js';
+import { claudeDisallowedToolsForSession } from '../dist-electron/agent-drivers/driver-registry.js';
 import { agentEnvironment } from '../dist-electron/agent-drivers/agent-process.js';
 import {
   buildClaudeUserContent,
+  CLAUDE_BUILTIN_MULTI_AGENT_TOOLS,
   CLAUDE_CONTROL_ENVELOPE,
   CLAUDE_PARENT_SESSION_ENV_KEYS,
   CLAUDE_READ_ONLY_HOOK_ID,
@@ -263,6 +265,23 @@ test('Claude launch args, parent env scrubbing, control envelope, and model pars
   // `own` leaves Claude on its own default mode in a direct conversation.
   const own = claudeLaunchArgs({ policy: 'workspace-write', permission: { permissionMode: 'own', readOnly: false }, executionScope: 'direct', sessionId: 'sid-4' });
   assert.ok(!own.includes('--permission-mode'));
+  assert.ok(!own.includes('--disallowedTools'));
+
+  // Competing built-in multi-agent tools are disallowed for active Workstream/Swarm sessions and
+  // headless workers, while plain standalone and Swarm lobby conversations keep Claude's defaults.
+  const orchestrated = claudeLaunchArgs({
+    policy: 'workspace-write', executionScope: 'direct', sessionId: 'sid-5',
+    disallowedTools: CLAUDE_BUILTIN_MULTI_AGENT_TOOLS,
+    appendSystemPrompt: 'Delegate first.',
+  });
+  const disallowIdx = orchestrated.indexOf('--disallowedTools');
+  assert.ok(disallowIdx >= 0);
+  assert.equal(orchestrated[disallowIdx + 1], 'Agent,Task,TeamCreate,TeamDelete');
+  assert.deepEqual(claudeDisallowedToolsForSession({ workstreamId: 'ws_1', role: 'coordinator' }), CLAUDE_BUILTIN_MULTI_AGENT_TOOLS);
+  assert.deepEqual(claudeDisallowedToolsForSession({ swarmId: 'sw_1', role: 'coordinator' }), CLAUDE_BUILTIN_MULTI_AGENT_TOOLS);
+  assert.deepEqual(claudeDisallowedToolsForSession({ role: 'worker' }), CLAUDE_BUILTIN_MULTI_AGENT_TOOLS);
+  assert.equal(claudeDisallowedToolsForSession({ role: 'coordinator' }), undefined, 'Swarm lobby keeps native Agent tool');
+  assert.equal(claudeDisallowedToolsForSession({}), undefined, 'plain direct sessions keep native Agent tool');
 
   const savedClaudeCode = process.env.CLAUDECODE;
   const savedEntrypoint = process.env.CLAUDE_CODE_ENTRYPOINT;
