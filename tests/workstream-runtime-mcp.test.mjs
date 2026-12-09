@@ -377,13 +377,15 @@ test('a writable task-agent is confined by swarm-autonomy.ts: hard boundaries ar
   assert.match(bypass.reason, /outside the sandbox/);
   assert.equal(service.runner.grants.get(agent.id).has(cached.key), true);
   assert.equal(service.runner.permissionVerdict(fullAuto, agent, { toolName: 'bash', command: 'npm run cached-person', cwd: agent.cwd }, 'npm run cached-person').kind, 'accept');
-  // An ask ceiling (the migrated legacy default) holds even confined edits; read-only holds them too.
+  // An ask ceiling (the migrated legacy default) holds even confined edits; read-only refuses them.
   const withCeiling = (permissionMode, readOnly = false) => ({ ...ws, autonomy: { ...ws.autonomy, memberCeiling: { policy: readOnly ? 'read-only' : 'workspace-write', network: false, permission: { permissionMode, readOnly } } } });
   const insideEdit = { toolName: 'edit', paths: [join(agent.cwd, 'a.txt')], cwd: agent.cwd };
   assert.equal(verdict(insideEdit, agent, withCeiling('ask')).kind, 'hold');
   assert.equal(verdict(insideEdit, agent, withCeiling('own')).kind, 'hold');
   assert.equal(verdict(insideEdit, agent, withCeiling('accept-edits')).kind, 'accept');
-  assert.equal(verdict(insideEdit, agent, withCeiling('full-access', true)).kind, 'hold');
+  const readOnlyEdit = verdict(insideEdit, agent, withCeiling('full-access', true));
+  assert.equal(readOnlyEdit.kind, 'decline');
+  assert.equal(readOnlyEdit.hard, true);
   assert.equal(verdict({ toolName: 'bash', command: 'npm install', cwd: agent.cwd }, agent, withCeiling('accept-edits')).kind, 'hold');
   assert.equal(verdict({ toolName: 'bash', command: 'npm install', cwd: agent.cwd }, agent, withCeiling('auto')).kind, 'accept');
 });
