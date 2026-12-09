@@ -136,12 +136,16 @@ function onTitlebarDoubleClick(event: ReactMouseEvent<HTMLElement>) {
 
 export function LocalTerminalWorkspace({
   onBack,
+  sidebarFooter,
   toolbarExtra,
   onOpenSettings,
   overlay,
   onCloseOverlay,
 }: {
   onBack?: () => void;
+  /** Bottom-left sidebar utility bar (settings and voice controls). */
+  sidebarFooter?: ReactNode;
+  /** Compact fallback shown in the top-right titlebar when the sidebar is collapsed. */
   toolbarExtra?: ReactNode;
   /** Opens the embedded settings view (gear button, Ctrl/Cmd+,). */
   onOpenSettings?: () => void;
@@ -1052,6 +1056,7 @@ export function LocalTerminalWorkspace({
             onRetry: () => { if (defaultWorkstream) void runLegacyImport(defaultWorkstream); },
             onDismiss: () => setLegacyImportError(null),
           }}
+          footer={sidebarFooter}
         />
       )}
 
@@ -1090,7 +1095,7 @@ export function LocalTerminalWorkspace({
             toggleRightPanel();
           }
         }}
-        toolbarExtra={toolbarExtra}
+        toolbarExtra={sidebar ? undefined : toolbarExtra}
         onDoubleClick={onTitlebarDoubleClick}
       />
       <WorkspaceRightPanelHost

@@ -1,6 +1,6 @@
 import { memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type Ref } from 'react';
 import {
-  ArrowUp, FileText, GitBranch, Globe, Lock, MessageCircleQuestion, ShieldAlert, ShieldX, Square, X } from 'lucide-react';
+  ArrowUp, Eye, FileText, GitBranch, Globe, Lock, MessageCircleQuestion, MoreHorizontal, ShieldAlert, ShieldX, Square, X } from 'lucide-react';
 import { composerDrafts, type ComposerDraftAttachment } from '../../lib/composer-drafts';
 import { appendDraftBlock } from '../../lib/composer-targets';
 import { prepareImageForAttachment } from '../../lib/image-compression';
@@ -43,9 +43,10 @@ import { ComposerCatalogPanel } from './ComposerCatalogPanel';
 import { ComposerCommandMenu, type ComposerSuggestion } from './ComposerCommandMenu';
 import { ComposerContextMenu } from './ComposerContextMenu';
 import { ComposerModelPicker } from './ComposerModelPicker';
+import { ComposerPopover } from './ComposerPopover';
 import { ComposerPermissionPicker, ComposerPolicyPicker, type ComposerPermissionControl } from './ComposerPolicyPicker';
 import { ApprovalFacts } from './ApprovalFacts';
-import { PERMISSION_CHOICE_LABELS, READ_ONLY_LABEL, approvalCardText } from '../../lib/agent-permissions';
+import { PERMISSION_CHOICE_LABELS, READ_ONLY_DESCRIPTION, READ_ONLY_LABEL, approvalCardText } from '../../lib/agent-permissions';
 import { SessionQueue } from './SessionQueue';
 import { useAgentSession } from './session-context';
 import { LoadingSpinner } from '../ui';
@@ -446,6 +447,9 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
   const [modelPickerOpen, setModelPickerOpen] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [pulsing, setPulsing] = useState(0);
+  const [overflowOpen, setOverflowOpen] = useState(false);
+  const [composerWidth, setComposerWidth] = useState(0);
+  const composerRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -528,6 +532,16 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
     const timer = setTimeout(() => setPulsing(0), COMPOSER_PULSE_MS);
     return () => clearTimeout(timer);
   }, [pulsing]);
+
+  useLayoutEffect(() => {
+    const el = composerRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const update = () => setComposerWidth(el.clientWidth);
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [props.alive]);
 
   useLayoutEffect(() => {
     const el = inputRef.current;
@@ -650,8 +664,11 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
   const { queue } = props;
   const queueing = Boolean(queue && props.running && !localSlashCommand);
   const blocked = Boolean(props.direct && props.running && !queue && !localSlashCommand);
-  const showSteer = Boolean(props.running && props.onSteer && !localSlashCommand && !slash?.freshSessionArmed);
-  const placeholder = showSteer
+  const canSteer = Boolean(props.running && props.onSteer && !localSlashCommand && !slash?.freshSessionArmed);
+  const hasDraftContent = Boolean(draft.trim() || attached.length > 0);
+  const showSteer = canSteer && (Boolean(draft.trim()) || Boolean(props.steering));
+  const showSendBtn = !props.running || hasDraftContent || Boolean(props.sending);
+  const placeholder = canSteer
     ? (blocked ? '要改变当前方向，点「立即引导」' : 'Enter 留到下一轮；要改变当前方向，点「立即引导」')
     : props.direct
     ? (queueing ? '正在工作，现在发送会排队，本轮结束后自动发出' : props.running ? '正在工作，可以先写好下一条' : props.resumable ? '发送消息会恢复这个会话' : toolbar ? `给助手发消息，/ 斜杠命令，${capabilities.skills ? '$ 选技能，' : ''}@ 引用文件` : '给助手发消息')
@@ -1025,6 +1042,24 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
     props.permission || props.policy || (!props.direct && props.readOnly !== undefined) || props.readOnly ||
       props.usageLimits || props.usage,
   );
+  const hasInlineReadOnly = Boolean(props.permission?.support.supportsReadOnly);
+  const foldReadOnly = hasInlineReadOnly && !props.permission!.state.readOnly;
+  const hasNetworkItem = Boolean(props.onNetworkChange || (!props.direct && !props.onNetworkChange && props.network === true));
+  const hasSecondaryItems = Boolean(foldReadOnly || hasNetworkItem || props.usageLimits || props.usage);
+  const inlineNeededWidth =
+    (toolbar ? 240 : 170) +
+    (props.permission || props.policy || props.readOnly !== undefined ? 102 : 0) +
+    (hasInlineReadOnly ? 86 : 0) +
+    (hasNetworkItem ? 68 : 0) +
+    (props.usageLimits ? 86 : 0) +
+    (props.usage ? 98 : 0) +
+    (showSteer ? 76 : 0) +
+    (props.running && showSendBtn ? 38 : 0) +
+    48;
+  const compactSecondary = hasSecondaryItems && composerWidth > 0 && composerWidth < inlineNeededWidth;
+  useEffect(() => {
+    if (!compactSecondary && overflowOpen) setOverflowOpen(false);
+  }, [compactSecondary, overflowOpen]);
 
   return (
     <div className="asv-dock-inner">
@@ -1084,6 +1119,7 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
       )}
       {props.alive ? (
         <div
+          ref={composerRef}
           className={`asv-composer${dragging ? ' is-dragging' : ''}${pulsing ? ' is-pulsing' : ''}`}
           onDragOver={(event) => {
             if (!toolbar || !event.dataTransfer.types.includes('Files')) return;
@@ -1249,7 +1285,11 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
             )}
             <div className="asv-composer-actions">
               {props.permission ? (
-                <ComposerPermissionPicker control={props.permission} disabled={Boolean(props.controlsBusy)} />
+                <ComposerPermissionPicker
+                  control={props.permission}
+                  disabled={Boolean(props.controlsBusy)}
+                  hideReadOnlyChip={compactSecondary && foldReadOnly}
+                />
               ) : props.policy && props.onPolicyChange ? (
                 <ComposerPolicyPicker
                   policy={props.policy}
@@ -1264,7 +1304,7 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
               ) : !props.direct && props.readOnly !== undefined ? (
                 <Chip icon={<Lock size={12} />}>{props.readOnly ? POLICY_LABELS['read-only'] : POLICY_LABELS['workspace-write']}</Chip>
               ) : props.readOnly && <Chip icon={<Lock size={12} />}>{POLICY_LABELS['read-only']}</Chip>}
-              {props.onNetworkChange && (
+              {!compactSecondary && props.onNetworkChange && (
                 <button
                   type="button"
                   className={`asv-chip asv-chip-toggle asv-composer-ctrl${props.network ? ' is-on' : ''}`}
@@ -1277,14 +1317,103 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
                   <span>{props.network ? '联网' : '不联网'}</span>
                 </button>
               )}
-              {!props.direct && !props.onNetworkChange && props.network === true && (
+              {!compactSecondary && !props.direct && !props.onNetworkChange && props.network === true && (
                 <Chip icon={<Globe size={12} />}>联网</Chip>
               )}
-              {props.usageLimits && <UsageLimitChip summary={props.usageLimits} />}
-              {props.usage && (
+              {!compactSecondary && props.usageLimits && <UsageLimitChip summary={props.usageLimits} />}
+              {!compactSecondary && props.usage && (
                 <span className="asv-chip asv-composer-usage" title={`输入 ${props.usage.input} · 输出 ${props.usage.output}`}>
                   {formatTokenCount(props.usage.total)} tokens
                 </span>
+              )}
+              {compactSecondary && (
+                <ComposerPopover
+                  open={overflowOpen}
+                  onClose={() => setOverflowOpen(false)}
+                  align="end"
+                  className="asv-overflow-pop"
+                  trigger={(
+                    <button
+                      type="button"
+                      className={`asv-tool-btn is-icon asv-overflow-btn${overflowOpen ? ' is-open' : ''}${props.usageLimits?.level === 'warn' ? ' is-warn' : props.usageLimits?.level === 'bad' ? ' is-bad' : ''}`}
+                      aria-label="更多会话控制与用量"
+                      aria-haspopup="dialog"
+                      aria-expanded={overflowOpen}
+                      title="更多会话控制与用量"
+                      onClick={() => setOverflowOpen((open) => !open)}
+                    >
+                      <MoreHorizontal size={15} aria-hidden="true" />
+                    </button>
+                  )}
+                >
+                  {(foldReadOnly || hasNetworkItem) && (
+                    <div className="asv-pop-section">
+                      <div className="asv-pop-heading">会话控制</div>
+                      {foldReadOnly && props.permission && (
+                        <button
+                          type="button"
+                          className={`asv-pop-row asv-overflow-toggle${props.permission.state.readOnly ? ' is-selected' : ''}`}
+                          disabled={Boolean(props.controlsBusy)}
+                          aria-pressed={props.permission.state.readOnly}
+                          title={`打开${READ_ONLY_LABEL}：${READ_ONLY_DESCRIPTION}`}
+                          onClick={() => props.permission!.onChange({ ...props.permission!.state, readOnly: !props.permission!.state.readOnly })}
+                        >
+                          <Eye size={14} aria-hidden="true" />
+                          <span className="asv-pop-row-main">
+                            <span className="asv-pop-row-title">{READ_ONLY_LABEL}</span>
+                          </span>
+                          <span className="asv-pop-badge">{props.permission.state.readOnly ? '已开启' : '关闭'}</span>
+                        </button>
+                      )}
+                      {props.onNetworkChange && (
+                        <button
+                          type="button"
+                          className={`asv-pop-row asv-overflow-toggle${props.network ? ' is-selected' : ''}`}
+                          disabled={props.running || props.controlsBusy}
+                          aria-pressed={Boolean(props.network)}
+                          onClick={() => props.onNetworkChange!(!props.network)}
+                        >
+                          <Globe size={14} aria-hidden="true" />
+                          <span className="asv-pop-row-main">
+                            <span className="asv-pop-row-title">命令联网</span>
+                          </span>
+                          <span className={`asv-pop-badge${props.network ? ' is-ok' : ''}`}>{props.network ? '联网' : '不联网'}</span>
+                        </button>
+                      )}
+                      {!props.direct && !props.onNetworkChange && props.network === true && (
+                        <div className="asv-overflow-stat">
+                          <span>网络</span>
+                          <span>联网</span>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                  {(props.usageLimits || props.usage) && (
+                    <div className="asv-pop-section">
+                      <div className="asv-pop-heading">用量与额度</div>
+                      {props.usageLimits && (
+                        <div className="asv-overflow-usage">
+                          {props.usageLimits.windows.map((window, index) => (
+                            <div key={index} className="asv-usage-row">
+                              <div className="asv-usage-line">
+                                <span className="asv-usage-label">{window.label}</span>
+                                <span className="asv-usage-used">{window.used}</span>
+                              </div>
+                              <div className={`asv-usage-bar is-${window.level}`}><i style={{ width: `${window.percent}%` }} /></div>
+                              {window.reset && <div className="asv-usage-reset">{window.reset}</div>}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                      {props.usage && (
+                        <div className="asv-overflow-stat" title={`输入 ${props.usage.input} · 输出 ${props.usage.output}`}>
+                          <span>上下文 tokens</span>
+                          <span className="asv-overflow-mono">{formatTokenCount(props.usage.total)}</span>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </ComposerPopover>
               )}
               <div className="asv-composer-submit">
                 {showSteer && (
@@ -1303,16 +1432,18 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
                     <Square size={12} fill="currentColor" />
                   </button>
                 )}
-                <button
-                  type="button"
-                  className="asv-round-btn is-primary"
-                  disabled={(!draft.trim() && attached.length === 0) || props.sending || props.steering || blocked || preparing > 0}
-                  onClick={() => void send()}
-                  aria-label={localSlashCommand ? '执行命令' : queueing ? '加入队列' : '发送'}
-                  title={localSlashCommand ? '执行斜杠命令（Enter）' : queueing ? '加入队列，本轮结束后发送（Enter）' : '发送（Enter）· Shift+Enter 换行'}
-                >
-                  <ArrowUp size={16} strokeWidth={2.25} />
-                </button>
+                {showSendBtn && (
+                  <button
+                    type="button"
+                    className="asv-round-btn is-primary"
+                    disabled={(!draft.trim() && attached.length === 0) || props.sending || props.steering || blocked || preparing > 0}
+                    onClick={() => void send()}
+                    aria-label={localSlashCommand ? '执行命令' : queueing ? '加入队列' : '发送'}
+                    title={localSlashCommand ? '执行斜杠命令（Enter）' : queueing ? '加入队列，本轮结束后发送（Enter）' : '发送（Enter）· Shift+Enter 换行'}
+                  >
+                    <ArrowUp size={16} strokeWidth={2.25} />
+                  </button>
+                )}
               </div>
             </div>
           </div>
