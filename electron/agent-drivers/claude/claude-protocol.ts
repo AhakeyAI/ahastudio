@@ -347,7 +347,7 @@ export function buildClaudeUserContent(
 
 export interface ParsedClaudeAskUserQuestion {
   questions: AgentQuestion[];
-  reply: (answers: Record<string, string[]> | null, toolUseId: string) => Obj;
+  reply: (answers: Record<string, string[]> | null, toolUseId: string, declineReason?: string) => Obj;
 }
 
 /**
@@ -385,11 +385,12 @@ export function parseClaudeAskUserQuestion(input: Obj): ParsedClaudeAskUserQuest
 
   return {
     questions: entries.map((entry) => entry.question),
-    reply: (answers, toolUseId) => {
+    reply: (answers, toolUseId, declineReason) => {
+      const defaultMessage = declineReason?.trim() || 'The user dismissed these questions without answering. End your turn and wait for them.';
       if (!answers) {
         return {
           behavior: 'deny',
-          message: 'The user dismissed these questions without answering. End your turn and wait for them.',
+          message: defaultMessage,
           ...(toolUseId ? { toolUseID: toolUseId } : {}),
         };
       }
@@ -402,7 +403,7 @@ export function parseClaudeAskUserQuestion(input: Obj): ParsedClaudeAskUserQuest
       if (Object.keys(mapped).length === 0) {
         return {
           behavior: 'deny',
-          message: 'The user dismissed these questions without answering. End your turn and wait for them.',
+          message: defaultMessage,
           ...(toolUseId ? { toolUseID: toolUseId } : {}),
         };
       }

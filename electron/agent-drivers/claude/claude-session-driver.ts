@@ -164,17 +164,20 @@ const CLAUDE_MODE_LADDER: Readonly<Record<ClaudePermissionMode, readonly ClaudeP
   plan: ['plan'],
 };
 
-/** The raw command or paths of a tool request, for the host's person-configured permission policy. */
-function claudePolicyFacts(toolName: string, input: Record<string, unknown>): { command?: string; paths?: string[] } {
+/** The raw command, working directory or paths of a tool request, for the host's person-configured permission policy. */
+function claudePolicyFacts(toolName: string, input: Record<string, unknown>): { command?: string; cwd?: string; paths?: string[] } {
   const lower = toolName.toLowerCase();
+  const cwd = typeof input.cwd === 'string' && input.cwd.trim()
+    ? input.cwd
+    : typeof input.Cwd === 'string' && input.Cwd.trim() ? input.Cwd : undefined;
   if ((lower === 'bash' || lower === 'powershell') && typeof input.command === 'string' && input.command.trim()) {
-    return { command: input.command };
+    return { command: input.command, ...(cwd ? { cwd } : {}) };
   }
-  const paths = ['file_path', 'notebook_path', 'path']
+  const paths = ['file_path', 'notebook_path', 'path', 'filePath', 'directory', 'dir_path']
     .map((key) => input[key])
     .filter((value): value is string => typeof value === 'string' && value.trim() !== '');
   if (lower === 'glob' && typeof input.pattern === 'string' && input.pattern.trim()) paths.push(input.pattern);
-  return paths.length ? { paths } : {};
+  return { ...(cwd ? { cwd } : {}), ...(paths.length ? { paths } : {}) };
 }
 
 /** One Claude Code conversation driven over bidirectional stream-json stdio. */
@@ -1513,10 +1516,11 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
     }
 
     // AskUserQuestion always asks the person regardless of permission tier.
-    if (toolName === 'AskUserQuestion') {
+        if (toolName === 'AskUserQuestion') {
       const parsed = parseClaudeAskUserQuestion(input);
       if (parsed) {
         let answers: Record<string, string[]> | null = null;
+        let declineReason: string | undefined;
         try {
           const response = await this.events.onRequest(turn.turnKey, {
             kind: 'question',
@@ -1526,12 +1530,13 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
             signal,
           });
           answers = 'answers' in response ? response.answers : null;
+          declineReason = 'decision' in response ? response.reason : undefined;
         } catch {
           answers = null;
         }
         if (signal.aborted || this.disconnected) return null;
         if (!answers && toolUseId) turn.declinedTools.add(toolUseId);
-        return parsed.reply(answers, toolUseId);
+        return parsed.reply(answers, toolUseId, declineReason);
       }
     }
 

@@ -258,6 +258,8 @@ interface HeldRequest {
   facts: PermissionRequestFacts;
   toolInput?: string;
   personOnly: boolean;
+  signal?: AbortSignal;
+  onAbort?: () => void;
 }
 
 const MAX_RECENT_TIMELINE = 20;
@@ -967,7 +969,7 @@ export class WorkstreamAgentRunner {
     const agent = this.deps.store.getAgent(workstreamId, agentId);
     if (request.kind === 'question') {
       this.bumpTimeline(agentId, `native question declined: ${QUESTION_GUIDANCE}`);
-      return { answers: {} };
+      return { decision: 'decline', reason: QUESTION_GUIDANCE };
     }
     if (!workstream || !agent || agent.archived) return { decision: 'decline', reason: 'agent is archived' };
     const facts = permissionFactsFromRuntime(approvalToolName(request.method), request);
@@ -983,10 +985,11 @@ export class WorkstreamAgentRunner {
       key: verdict.key, summary: tail(summary ? `${facts.toolName}: ${summary}` : facts.toolName, 300), reason: tail(verdict.reason, 300), at: this.iso(),
     };
     return new Promise<AgentRuntimeResponse>((resolve) => {
-      this.held.set(record.id, { record, resolve, facts, toolInput: request.toolInput, personOnly: request.personOnly === true });
+      const onAbort = () => this.settle(record.id, 'decline', 'aborted', 'the turn ended before a decision');
+      this.held.set(record.id, { record, resolve, facts, toolInput: request.toolInput, personOnly: request.personOnly === true, signal: request.signal, onAbort });
       this.recentRequests.set(record.id, record);
       while (this.recentRequests.size > MAX_RECENT_REQUESTS) this.recentRequests.delete(this.recentRequests.keys().next().value!);
-      request.signal.addEventListener('abort', () => this.settle(record.id, 'decline', 'aborted', 'the turn ended before a decision'), { once: true });
+      request.signal.addEventListener('abort', onAbort, { once: true });
       try {
         this.deps.store.updateAgent(workstreamId, agentId, { waitingOn: 'permission' });
       } catch (error) {
@@ -1023,6 +1026,7 @@ export class WorkstreamAgentRunner {
       return false;
     }
     this.held.delete(requestId);
+    if (held.onAbort) held.signal?.removeEventListener('abort', held.onAbort);
     held.resolve(decision === 'accept' ? { decision: 'accept' } : { decision: 'decline', ...(reason ? { reason } : {}) });
     const { workstreamId, agentId } = held.record;
     if (![...this.held.values()].some((h) => h.record.agentId === agentId)) {

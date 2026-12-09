@@ -1132,8 +1132,9 @@ export class SwarmService {
   }
 
   private async onRequest(memberId: string, request: AgentRuntimeRequest): Promise<AgentRuntimeResponse> {
+    const questionGuidance = 'Swarm members do not ask the person directly. Post the question to @coordinator on the board with post_message and carry on with what does not depend on it.';
     const member = this.store.getMember(memberId);
-    if (!member) return request.kind === 'question' ? { answers: {} } : { decision: 'decline', reason: UNATTENDED_DECLINE };
+    if (!member) return { decision: 'decline', reason: request.kind === 'question' ? questionGuidance : UNATTENDED_DECLINE };
     if (request.kind !== 'question') {
       const verdict = this.answerApprovalByPolicy(member, request);
       if (verdict) {
@@ -1147,7 +1148,7 @@ export class SwarmService {
       }
     }
     if (this.deps.onMemberRequest) return this.deps.onMemberRequest(member, request);
-    return request.kind === 'question' ? { answers: {} } : { decision: 'decline', reason: UNATTENDED_DECLINE };
+    return { decision: 'decline', reason: request.kind === 'question' ? questionGuidance : UNATTENDED_DECLINE };
   }
 
   /**

@@ -227,7 +227,8 @@ function canonical(target: string, fs: PermissionPolicyFs, api: PathApi): string
 }
 
 function isInside(root: string, target: string, api: PathApi): boolean {
-  const relative = api.relative(root, target);
+  const norm = (value: string) => (api === path.win32 ? value.toLowerCase() : value);
+  const relative = api.relative(norm(root), norm(target));
   return relative === '' || (relative !== '..' && !relative.startsWith(`..${api.sep}`) && !relative.startsWith('../') && !api.isAbsolute(relative));
 }
 
@@ -394,6 +395,12 @@ const SHADOW_EXTENSIONS = ['', '.exe', '.bat', '.cmd', '.com', '.ps1'];
 
 export const MAX_WHITELIST_COMMAND_CHARS = 2_000;
 
+// Control characters, bidi/format controls, non-ASCII whitespace/separators, PowerShell smart quotes
+// and Unicode parameter dashes, and fullwidth ASCII metacharacters are refused; ordinary CJK / Unicode
+// text in search patterns and file names is allowed.
+// eslint-disable-next-line no-control-regex
+const UNSAFE_COMMAND_UNICODE = /[\x00-\x08\x0a-\x1f\x7f-\x9f\u00a0\u1680\u2000-\u200f\u2010-\u201f\u2028-\u202f\u205f\u2060-\u206f\u2212\u3000\ufeff\uff01-\uff5e]|\p{Cf}/u;
+
 /**
  * Why `command` is not a single read-only inspection command confined to the worktree, or null
  * when it is. Anything the parser cannot prove safe is refused, so a person or the unattended
@@ -401,7 +408,7 @@ export const MAX_WHITELIST_COMMAND_CHARS = 2_000;
  */
 export function readOnlyCommandProblem(command: string, scope: Scope): string | null {
   if (command.length > MAX_WHITELIST_COMMAND_CHARS) return 'the command is too long to check';
-  if (!/^[\x20-\x7e\t]*$/.test(command)) return 'the command contains non-ASCII or control characters';
+  if (UNSAFE_COMMAND_UNICODE.test(command)) return 'the command contains control, format, or unsafe Unicode characters';
   if (FORBIDDEN_CHARS.test(command)) {
     return 'the command uses chaining, pipes, redirection, substitution or variable expansion';
   }
@@ -438,7 +445,13 @@ export function readOnlyCommandProblem(command: string, scope: Scope): string | 
     const values = [text];
     // GNU and git attach values with "=", PowerShell with ":".
     const sep = text.search(/[=:]/);
-    if (text.startsWith('-') && sep > 0) values.push(text.slice(sep + 1));
+    if (text.startsWith('-')) {
+      const flagName = sep > 0 ? text.slice(0, sep) : text;
+      if (!/^[\x20-\x7e]+$/.test(flagName)) {
+        return `option "${flagName}" contains non-ASCII characters`;
+      }
+      if (sep > 0) values.push(text.slice(sep + 1));
+    }
     if (text.startsWith('-') && sep < 0 && /[/~]|\.\./.test(text)) {
       return `option "${text}" has an attached path that cannot be confined to the worktree`;
     }

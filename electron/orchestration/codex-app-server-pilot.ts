@@ -47,6 +47,8 @@ interface ActiveTurn {
   turnKey: string;
   id: string | null;
   messages: Map<string, string>;
+  /** Announced `fileChange` target paths by `itemId`, used when `item/fileChange/requestApproval` omits `changes`. */
+  fileChangePaths: Map<string, string[]>;
   /** Thread token total before this turn; null when unknown (first turn after a resume). */
   usageBaseline: Record<string, number> | null;
   diff: string | null;
@@ -69,6 +71,42 @@ function object(value: unknown): Obj {
 
 function string(value: unknown): string | undefined {
   return typeof value === 'string' ? value : undefined;
+}
+
+function codexCommandText(value: unknown): string | undefined {
+  if (typeof value === 'string') return value.trim() ? value : undefined;
+  if (Array.isArray(value) && value.length > 0 && value.every((part): part is string => typeof part === 'string')) {
+    const joined = value.join(' ');
+    return joined.trim() ? joined : undefined;
+  }
+  return undefined;
+}
+
+function codexFileChangePaths(value: unknown): string[] {
+  const out: string[] = [];
+  const push = (candidate: unknown) => {
+    const trimmed = typeof candidate === 'string' ? candidate.trim() : '';
+    if (trimmed && !out.includes(trimmed)) out.push(trimmed);
+  };
+  if (Array.isArray(value)) {
+    for (const raw of value) {
+      const change = object(raw);
+      const kind = object(change.kind);
+      push(change.path ?? change.file_path ?? change.filePath);
+      push(kind.move_path ?? kind.movePath ?? change.move_path ?? change.movePath);
+    }
+    return out;
+  }
+  if (value && typeof value === 'object') {
+    for (const [key, raw] of Object.entries(value as Obj)) {
+      push(key);
+      const change = object(raw);
+      const kind = object(change.kind);
+      push(change.path ?? change.file_path ?? change.filePath);
+      push(kind.move_path ?? kind.movePath ?? change.move_path ?? change.movePath);
+    }
+  }
+  return out;
 }
 
 function numericFields(value: unknown): Record<string, number> {
@@ -151,7 +189,7 @@ export function codexItemUpdate(raw: unknown, completedAt?: number): WorkerTimel
         ...(completedAt !== undefined ? { status: 'completed' as const } : {}), ...done };
     case 'commandExecution':
       return {
-        id, kind: 'command', command: string(item.command) ?? '', cwd: string(item.cwd) ?? null,
+        id, kind: 'command', command: codexCommandText(item.command) ?? string(item.command) ?? '', cwd: string(item.cwd) ?? null,
         status: codexStatus(item.status),
         ...(typeof item.aggregatedOutput === 'string' ? { output: item.aggregatedOutput } : {}),
         ...(typeof item.exitCode === 'number' ? { exitCode: item.exitCode } : {}),
@@ -766,8 +804,8 @@ export class CodexAppServerPilot implements AgentSessionDriver {
     let finish!: () => void;
     const idle = new Promise<void>((resolve) => { finish = resolve; });
     const turn: ActiveTurn = {
-      turnKey, id: null, messages: new Map(), diff: null, usage: null, usageBaseline: this.tokenTotal, idle, finish,
-      ended: new AbortController(),
+      turnKey, id: null, messages: new Map(), fileChangePaths: new Map(), diff: null, usage: null,
+      usageBaseline: this.tokenTotal, idle, finish, ended: new AbortController(),
     };
     this.active = turn;
     if (this.outputTurnKey !== turnKey) {
@@ -864,8 +902,8 @@ export class CodexAppServerPilot implements AgentSessionDriver {
     let finish!: () => void;
     const idle = new Promise<void>((resolve) => { finish = resolve; });
     const turn: ActiveTurn = {
-      turnKey, id: null, messages: new Map(), diff: null, usage: null, usageBaseline: this.tokenTotal, idle, finish,
-      ended: new AbortController(),
+      turnKey, id: null, messages: new Map(), fileChangePaths: new Map(), diff: null, usage: null,
+      usageBaseline: this.tokenTotal, idle, finish, ended: new AbortController(),
     };
     this.active = turn;
     if (this.outputTurnKey !== turnKey) {
@@ -1038,6 +1076,20 @@ export class CodexAppServerPilot implements AgentSessionDriver {
     const turnId = string(reportedTurn.id ?? params.turnId);
     if (turn.id && turnId !== turn.id) return;
     if (method === 'turn/started' && turnId) this.observeStart(turn, turnId);
+    if (method === 'item/started') {
+      const started = object(params.item);
+      const startedId = string(started.id);
+      if (started.type === 'fileChange' && startedId) {
+        const paths = codexFileChangePaths(started.changes);
+        if (paths.length > 0) turn.fileChangePaths.set(startedId, paths);
+      }
+    } else if (method === 'item/fileChange/patchUpdated') {
+      const patchItemId = string(params.itemId);
+      if (patchItemId) {
+        const paths = codexFileChangePaths(params.changes);
+        if (paths.length > 0) turn.fileChangePaths.set(patchItemId, paths);
+      }
+    }
     this.emitTimeline(turn, method, params);
     if (method === 'item/agentMessage/delta' && typeof params.delta === 'string') {
       const itemId = string(params.itemId) ?? '';
@@ -1205,16 +1257,27 @@ export class CodexAppServerPilot implements AgentSessionDriver {
     let allowed = false;
     if (!this.stopping && matchesTurn && supportsConfirmation) {
       try {
+        const command = !mcpConfirmation && method.includes('commandExecution') ? codexCommandText(params.command) : undefined;
+        const isFileChange = method === 'item/fileChange/requestApproval';
+        const directFilePaths = isFileChange ? codexFileChangePaths(params.changes) : [];
+        const trackedFilePaths = isFileChange && string(params.itemId) ? (turn.fileChangePaths.get(string(params.itemId)!) ?? []) : [];
+        const grantRoot = string(params.grantRoot)?.trim();
+        const filePaths = isFileChange
+          ? [...new Set([...(grantRoot ? [grantRoot] : []), ...(directFilePaths.length ? directFilePaths : trackedFilePaths)])]
+          : [];
+        const cwd = string(params.cwd) ?? (isFileChange ? (this.threadCwd ?? undefined) : undefined);
+        const rawToolInput = mcpConfirmation
+          ? JSON.stringify({ server: params.serverName, metadata: params._meta, schema })
+          : command ?? (filePaths.length ? filePaths.join(', ') : JSON.stringify(params.permissions ?? params.grantRoot ?? {}));
         const response = await this.events.onRequest(turn.turnKey, {
           kind: 'approval',
           method,
-          toolInput: this.redact(mcpConfirmation
-            ? JSON.stringify({ server: params.serverName, metadata: params._meta, schema })
-            : string(params.command) ?? JSON.stringify(params.permissions ?? params.grantRoot ?? {})),
-          ...(!mcpConfirmation && method.includes('commandExecution') && string(params.command)
-            ? { command: string(params.command)!, ...(string(params.cwd) ? { cwd: string(params.cwd)! } : {}) } : {}),
+          toolInput: this.redact(rawToolInput),
+          ...(command ? { command } : {}),
+          ...(cwd ? { cwd } : {}),
+          ...(filePaths.length ? { paths: filePaths } : {}),
           message: this.redact(string(params.reason ?? params.message) ?? '') || undefined,
-          signal: this.disconnect.signal,
+          signal: AbortSignal.any([turn.ended.signal, this.disconnect.signal]),
         });
         allowed = 'decision' in response && response.decision === 'accept';
       } catch {

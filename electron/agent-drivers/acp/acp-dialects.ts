@@ -185,9 +185,11 @@ function normalizeAgyToolUpdate(update: AcpToolUpdate): AcpToolUpdate {
   const exitCode = pick(output, AGY_COMMAND_FIELDS.exitCode);
   return {
     ...update,
-    ...(typeof command === 'string' ? { rawInput: { command, ...(typeof cwd === 'string' ? { cwd } : {}) } } : {}),
+    ...(typeof command === 'string' || typeof cwd === 'string'
+      ? { rawInput: { ...input, ...(typeof command === 'string' ? { command } : {}), ...(typeof cwd === 'string' ? { cwd } : {}) } }
+      : {}),
     ...(typeof stdout === 'string' || typeof exitCode === 'number'
-      ? { rawOutput: { ...(typeof stdout === 'string' ? { stdout } : {}), ...(typeof exitCode === 'number' ? { exitCode } : {}) } }
+      ? { rawOutput: { ...output, ...(typeof stdout === 'string' ? { stdout } : {}), ...(typeof exitCode === 'number' ? { exitCode } : {}) } }
       : {}),
   };
 }

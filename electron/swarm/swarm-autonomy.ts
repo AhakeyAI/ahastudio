@@ -43,21 +43,210 @@ export function memberNetwork(session: Pick<SwarmSession, 'memberCeiling'>, memb
   return memberTier(session, member) === 'autonomous' && session.memberCeiling?.network === true;
 }
 
-/** Mutating Git work members never run (the person reviews and merges) or that reaches other worktrees through the shared repository. */
-const HOST_OWNED_GIT = /\bgit(?:\.exe)?\s+(?:(?:-c\s+\S+|--no-pager|--no-optional-locks)\s+)*(commit|reset|rebase|checkout|switch|merge|push|pull|cherry-pick|revert|am|tag|worktree|clean|restore|update-ref|filter-branch|filter-repo|replace|gc|prune|remote|submodule|notes|branch\s+-[a-zA-Z]*[dDmMcC]|stash\s+(?:drop|clear|pop|apply|push|save)|stash\s*$|stash\s*[;&|])/;
-/** Options that point git at another repository or work tree. */
-const GIT_RETARGET = /\bgit(?:\.exe)?\s+(?:[^|;&]*\s)?(?:-C|--git-dir|--work-tree)(?:[\s=])/;
-const PATH_TOKEN = /(?:"([^"]+)"|'([^']+)'|(\S+))/g;
+/** Mutating Git subcommands members never run (the person reviews and merges) or that reach other worktrees through the shared repository. */
+const HOST_OWNED_GIT_SUBCOMMANDS = new Set([
+  'commit', 'reset', 'rebase', 'checkout', 'switch', 'merge', 'push', 'pull', 'cherry-pick', 'revert', 'am', 'tag',
+  'worktree', 'clean', 'restore', 'update-ref', 'filter-branch', 'filter-repo', 'replace', 'gc', 'prune', 'remote',
+  'submodule', 'notes',
+]);
+const GIT_GLOBAL_VALUE_OPTIONS = new Set(['-c', '--exec-path', '--namespace', '--super-prefix', '--config-env']);
+const GIT_GLOBAL_BOOLEAN_OPTIONS = new Set([
+  '-p', '--paginate', '-P', '--no-pager', '--no-replace-objects', '--bare', '--no-optional-locks',
+  '--literal-pathspecs', '--glob-pathspecs', '--noglob-pathspecs', '--icase-pathspecs',
+]);
+const COMMAND_WRAPPERS = new Set(['env', 'command', 'nohup', 'nice', 'sudo', 'time']);
+const NESTED_SHELLS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'cmd', 'powershell', 'pwsh']);
 const ABSOLUTE = /^(?:[A-Za-z]:[\\/]|\\\\|\/)/;
 const PERMISSION_ESCALATION = /permission|sandbox|escalat/i;
+const MAX_NESTED_SHELL_DEPTH = 4;
 
 function apiFor(root: string): typeof path.win32 {
   return /^[A-Za-z]:[\\/]/.test(root) || root.startsWith('\\\\') ? path.win32 : path.posix;
 }
 
 function inside(root: string, target: string, api: typeof path.win32): boolean {
-  const rel = api.relative(api.resolve(root), api.resolve(target));
-  return rel === '' || (!rel.startsWith('..') && !api.isAbsolute(rel));
+  const norm = (value: string) => (api === path.win32 ? api.resolve(value).toLowerCase() : api.resolve(value));
+  const rel = api.relative(norm(root), norm(target));
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${api.sep}`) && !rel.startsWith('../') && !api.isAbsolute(rel));
+}
+
+/** Splits a shell command into pipeline/list segments of unquoted tokens, respecting quotes. */
+function tokenizeShellSegments(command: string): string[][] {
+  const segments: string[][] = [];
+  let currentSegment: string[] = [];
+  let token = '';
+  let inToken = false;
+  let quote: '"' | "'" | null = null;
+  const pushToken = () => {
+    if (inToken) currentSegment.push(token);
+    token = '';
+    inToken = false;
+  };
+  const pushSegment = () => {
+    pushToken();
+    if (currentSegment.length > 0) segments.push(currentSegment);
+    currentSegment = [];
+  };
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i]!;
+    if (quote) {
+      if (ch === '\\' && quote === '"' && i + 1 < command.length && '"\\$`'.includes(command[i + 1]!)) {
+        token += command[i + 1]!;
+        i += 1;
+      } else if (ch === quote) {
+        quote = null;
+      } else {
+        token += ch;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      inToken = true;
+      continue;
+    }
+    if (ch === ' ' || ch === '\t') {
+      pushToken();
+      continue;
+    }
+    if (ch === ';' || ch === '\n' || ch === '\r' || ch === '|' || ch === '&' || ch === '(' || ch === ')' || ch === '`') {
+      pushSegment();
+      if ((ch === '|' || ch === '&') && command[i + 1] === ch) i += 1;
+      continue;
+    }
+    if (ch === '$' && command[i + 1] === '(') {
+      pushSegment();
+      i += 1;
+      continue;
+    }
+    token += ch;
+    inToken = true;
+  }
+  pushSegment();
+  return segments;
+}
+
+function programBasename(raw: string): string {
+  const cleaned = raw.replace(/^&+/, '');
+  const parts = cleaned.split(/[\\/]/);
+  return (parts.at(-1) ?? cleaned).toLowerCase().replace(/\.(?:exe|cmd|bat)$/i, '');
+}
+
+function gitInvocationProblem(args: readonly string[]): string | null {
+  for (const arg of args) {
+    if (arg === '--git-dir' || arg.startsWith('--git-dir=') || arg === '--work-tree' || arg.startsWith('--work-tree=')) {
+      return 'git must run on your own worktree (no -C, --git-dir or --work-tree)';
+    }
+  }
+  let index = 0;
+  while (index < args.length) {
+    const arg = args[index]!;
+    if (arg === '--') return null;
+    if (!arg.startsWith('-') || arg === '-') break;
+    if (arg === '-C' || arg.startsWith('-C')) {
+      return 'git must run on your own worktree (no -C, --git-dir or --work-tree)';
+    }
+    const eq = arg.indexOf('=');
+    const optName = eq > 0 ? arg.slice(0, eq) : arg;
+    if (GIT_GLOBAL_VALUE_OPTIONS.has(optName)) {
+      index += eq > 0 ? 1 : 2;
+      continue;
+    }
+    if (arg.startsWith('-c') && arg.length > 2) {
+      index += 1;
+      continue;
+    }
+    if (GIT_GLOBAL_BOOLEAN_OPTIONS.has(optName)) {
+      index += 1;
+      continue;
+    }
+    index += 1;
+  }
+  const sub = args[index]?.toLowerCase();
+  if (!sub) return null;
+  const rest = args.slice(index + 1);
+  if (HOST_OWNED_GIT_SUBCOMMANDS.has(sub)) {
+    return `"git ${sub}" is never run by agents (leave changes uncommitted; the person reviews and merges them)`;
+  }
+  if (sub === 'branch') {
+    const mutating = rest.find((arg) =>
+      /^--(?:delete|move|copy)(?:=|$)/i.test(arg) || (/^-[A-Za-z]+$/.test(arg) && /[dDmMcC]/.test(arg)));
+    if (mutating) {
+      return `"git branch ${mutating}" is never run by agents (leave changes uncommitted; the person reviews and merges them)`;
+    }
+  }
+  if (sub === 'stash') {
+    const stashSub = rest.find((arg) => !arg.startsWith('-'))?.toLowerCase();
+    if (stashSub !== 'list' && stashSub !== 'show') {
+      return `"git ${stashSub ? `stash ${stashSub}` : 'stash'}" is never run by agents (leave changes uncommitted; the person reviews and merges them)`;
+    }
+  }
+  return null;
+}
+
+function shellCommandBoundaryProblem(
+  command: string,
+  initialCwd: string,
+  root: string,
+  isForeign: (target: string, baseCwd: string) => boolean,
+  api: typeof path.win32,
+  depth = 0,
+): string | null {
+  let currentCwd = initialCwd;
+  for (const segment of tokenizeShellSegments(command)) {
+    let start = 0;
+    while (start < segment.length) {
+      const head = segment[start]!;
+      if (head === '&' || (/^[A-Za-z_][A-Za-z0-9_]*=/.test(head) && !head.includes('/') && !head.includes('\\'))) {
+        start += 1;
+        continue;
+      }
+      const base = programBasename(head);
+      if (COMMAND_WRAPPERS.has(base)) {
+        start += 1;
+        while (start < segment.length && segment[start]!.startsWith('-')) start += 1;
+        continue;
+      }
+      break;
+    }
+    if (start >= segment.length) continue;
+    const prog = programBasename(segment[start]!);
+    const args = segment.slice(start + 1);
+    if (prog === 'git') {
+      const gitProblem = gitInvocationProblem(args);
+      if (gitProblem) return gitProblem;
+    }
+    if ((prog === 'cd' || prog === 'set-location' || prog === 'sl') && args.length > 0) {
+      const targetDir = args.find((arg) => !arg.startsWith('-'));
+      if (targetDir && targetDir !== '-') {
+        if (isForeign(targetDir, currentCwd) || !inside(root, api.resolve(currentCwd, targetDir), api)) {
+          return `"${targetDir}" is outside your own worktree (main checkout or another member's worktree)`;
+        }
+        currentCwd = api.resolve(currentCwd, targetDir);
+        continue;
+      }
+    }
+    if (NESTED_SHELLS.has(prog) && depth < MAX_NESTED_SHELL_DEPTH) {
+      for (let i = 0; i < args.length; i += 1) {
+        const flag = args[i]!.toLowerCase();
+        if ((flag === '-c' || flag === '/c' || flag === '-command' || flag === '-cmd') && args[i + 1]) {
+          const nested = shellCommandBoundaryProblem(args[i + 1]!, currentCwd, root, isForeign, api, depth + 1);
+          if (nested) return nested;
+        }
+      }
+    }
+    for (const rawToken of segment.slice(start)) {
+      const candidates = rawToken.includes('=') ? [rawToken, rawToken.slice(rawToken.indexOf('=') + 1)] : [rawToken];
+      for (const candidate of candidates) {
+        const token = candidate.replace(/^[^\w.\\/~-]*(?=[A-Za-z]:|[\\/.])/, '');
+        if (!token || !(ABSOLUTE.test(token) || token.includes('..'))) continue;
+        if (isForeign(token, currentCwd)) {
+          return `"${token}" is outside your own worktree (main checkout or another member's worktree)`;
+        }
+      }
+    }
+  }
+  return null;
 }
 
 export interface AutonomyScope {
@@ -81,8 +270,8 @@ export function hardBoundaryProblem(facts: PermissionRequestFacts, scope: Pick<A
   if (!inside(root, cwd, api)) return 'the working directory is outside your own worktree';
   const repo = api.resolve(scope.repoRootPath);
   const siblings = `${repo}.aha-worktrees`;
-  const foreign = (target: string) => {
-    const resolved = api.resolve(cwd, target);
+  const foreign = (target: string, baseCwd = cwd) => {
+    const resolved = api.resolve(baseCwd, target);
     if (inside(root, resolved, api)) return false;
     return inside(repo, resolved, api) || inside(siblings, resolved, api) || (root !== repo && inside(api.dirname(root), resolved, api));
   };
@@ -99,14 +288,8 @@ export function hardBoundaryProblem(facts: PermissionRequestFacts, scope: Pick<A
   if (isShellPermissionTool(facts.toolName) || facts.command) {
     const command = facts.command?.trim();
     if (!command) return 'the command text is unavailable';
-    const git = HOST_OWNED_GIT.exec(command);
-    if (git) return `"git ${git[1]!.trim()}" is never run by agents (leave changes uncommitted; the person reviews and merges them)`;
-    if (GIT_RETARGET.test(command)) return 'git must run on your own worktree (no -C, --git-dir or --work-tree)';
-    for (const match of command.matchAll(PATH_TOKEN)) {
-      const token = (match[1] ?? match[2] ?? match[3] ?? '').replace(/^[^\w.\\/~-]*(?=[A-Za-z]:|[\\/.])/, '').split('=').at(-1)!;
-      if (!token || !(ABSOLUTE.test(token) || token.includes('..'))) continue;
-      if (foreign(token)) return `"${token}" is outside your own worktree (main checkout or another member's worktree)`;
-    }
+    const problem = shellCommandBoundaryProblem(command, cwd, root, foreign, api);
+    if (problem) return problem;
   }
   return null;
 }
