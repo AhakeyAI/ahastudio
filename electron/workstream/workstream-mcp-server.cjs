@@ -126,12 +126,12 @@ const TOOL_DEFS = {
     inputSchema: { type: 'object', properties: { includeArchived: { type: 'boolean' } } },
   },
   ReadAgentTranscript: {
-    description: 'Read a sub-agent\'s recent turns (prompts, commands, tool calls, file changes, replies) to see what it did or where it is stuck, without messaging it. Pages by turn within a 24 KiB budget: omit turnOffset for the latest turns, then follow nextTurnOffset. Works after a restart from the saved transcript.',
+    description: 'Read a sub-agent\'s recent turns (prompts, commands, tool calls, file changes, replies) to see what it did or where it is stuck, without messaging it. Pages by turn within a 24 KiB budget. Omit turnOffset for the latest turns: the page always ends with the newest turn, and hasOlder / prevTurnOffset page backwards. With turnOffset it reads forward from that turn; follow hasMore / nextTurnOffset. Works after a restart from the saved transcript.',
     inputSchema: {
       type: 'object',
       properties: {
         sessionId: { type: 'string', description: 'Agent id or @handle (task agent, listener or nested Swarm member).' },
-        turnOffset: { type: 'integer', description: '0-based first turn to return (default: the latest limitTurns turns).' },
+        turnOffset: { type: 'integer', description: '0-based first turn to read forward from (default: the latest turns that fit, ending with the newest).' },
         limitTurns: { type: 'integer', description: 'Turns per page (default 5, max 20).' },
         includeThinking: { type: 'boolean', description: 'Include reasoning items (default false).' },
         maxBytes: { type: 'integer', description: 'UTF-8 byte budget for the returned turns (default and max 24576).' },

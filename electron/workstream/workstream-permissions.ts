@@ -1,3 +1,5 @@
+import { posix } from 'node:path';
+import { SETUP_NOTES_PREFIX } from './shared-space-provider.js';
 import { WorkstreamError, type WorkstreamTaskStatus } from './workstream-types.js';
 
 /**
@@ -138,6 +140,16 @@ function targetsOrchestrator(caller: WorkstreamCaller, target: unknown): boolean
   return target.trim() === caller.orchestratorAgentId || value === 'orchestrator';
 }
 
+/** True for a Shared File Space path under `setup-notes/` (case-insensitive, after normalizing backslashes, `./`, leading `/` and `..` segments). */
+export function isSetupNotesPath(path: unknown): boolean {
+  if (typeof path !== 'string') return false;
+  const normalized = posix.normalize(path.trim().replace(/\\/g, '/')).replace(/^(?:\.?\/)+/, '').toLowerCase();
+  const prefix = SETUP_NOTES_PREFIX.toLowerCase();
+  return normalized === prefix.replace(/\/$/, '') || normalized.startsWith(prefix);
+}
+
+const SPACE_MUTATING_ACTIONS: ReadonlySet<string> = new Set(['write', 'edit']);
+
 /**
  * Throws `permission_denied` (HTTP 403) unless `caller` may call `tool` with `args`. Role-level
  * rules come from the matrix; argument-level rules that need no state live here too. The service
@@ -150,6 +162,12 @@ export function assertWorkstreamToolAllowed(
   const label = caller.role === 'user' ? '人' : `@${caller.handle}（${caller.role}）`;
   if (!TOOLS_BY_ROLE[caller.role].includes(tool)) deny(`${label} 不能调用 ${tool}。`);
   const action = typeof args.action === 'string' ? args.action : '';
+  // setup-notes/ is injected into the Orchestrator's instructions and every agent preamble, so
+  // only the Orchestrator and the person may change it.
+  if (tool === 'SpaceDoc' && caller.role !== 'orchestrator' && caller.role !== 'user'
+    && SPACE_MUTATING_ACTIONS.has(action) && isSetupNotesPath(args.path)) {
+    deny(`${label} 不能修改 ${SETUP_NOTES_PREFIX}：它会注入所有 Agent 的指令，只有 @orchestrator 或人可以改。`);
+  }
 
   switch (caller.role) {
     case 'task-agent':

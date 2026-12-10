@@ -1,7 +1,7 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import { readFileSync, realpathSync, statSync } from 'node:fs';
+import { closeSync, fstatSync, openSync, readFileSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { extname, isAbsolute, relative } from 'node:path';
+import { extname, isAbsolute, relative, sep } from 'node:path';
 import { isWorkerPolicyCap } from '../orchestration/agent-permissions.js';
 import type { WorkerTimelineChange, WorkerTimelineSnapshot } from '../orchestration/worker-timeline.js';
 import type { SwarmService } from '../swarm/swarm-service.js';
@@ -136,11 +136,14 @@ function mimeFor(path: string, explicit: unknown, sourceFile?: string): SharedDo
 }
 
 /** Real-path containment; case-insensitive on Windows, where the filesystem is. */
-function isInsideRoot(root: string, target: string, strict: boolean): boolean {
+/** Whether `target` is `root` itself (unless `strict`) or below it; both must already be real paths. */
+export function isInsideRoot(root: string, target: string, strict: boolean): boolean {
   const norm = (p: string) => (process.platform === 'win32' ? p.toLowerCase() : p);
   const rel = relative(norm(root), norm(target));
   if (rel === '') return !strict;
-  return !rel.startsWith('..') && !isAbsolute(rel);
+  // `..notes.png` directly inside the root is a normal file name, not a parent step.
+  const parentStep = rel === '..' || rel.startsWith(`..${sep}`) || rel.startsWith('../');
+  return !parentStep && !isAbsolute(rel);
 }
 
 function isTextMime(mime: SharedDocMime): boolean {
@@ -1245,7 +1248,13 @@ export class WorkstreamService {
         }
         return found.content.length <= MAX_INLINE_BINARY
           ? { doc: found.doc, contentBase64: found.content.toString('base64'), ...localPathFor(found.doc.path) }
-          : { doc: found.doc, ...localPathFor(found.doc.path) };
+          : {
+            doc: found.doc,
+            ...localPathFor(found.doc.path),
+            ...(direct ? {} : {
+              note: `这个二进制文档有 ${found.content.length} 字节，超过 ${MAX_INLINE_BINARY} 字节的内联上限，无法通过 SpaceDoc 返回内容；需要查看时请让 @orchestrator 检查它。`,
+            }),
+          };
       }
       case 'write': {
         if (path.replace(/^\/+/, '').toLowerCase().startsWith(SYSTEM_OVERFLOW_PREFIX)) {
@@ -1344,12 +1353,24 @@ export class WorkstreamService {
     if (!inside) {
       throw new WorkstreamError('permission_denied', `filePath 不在允许的范围内（${label}）：${raw}`, { reason: 'permission_denied' });
     }
-    const stat = statSync(real);
-    if (!stat.isFile()) throw new WorkstreamError('invalid_argument', `filePath 不是普通文件：${raw}`);
-    if (stat.size > SHARED_SPACE_MAX_DOC_BYTES) {
-      throw new WorkstreamError('invalid_argument', `文件超过 50 MiB 上限（${stat.size} 字节）：${raw}`, { reason: 'too_large' });
+    // One descriptor for the checks and the read, so the file cannot be swapped in between.
+    let fd: number;
+    try {
+      fd = openSync(real, 'r');
+    } catch {
+      throw new WorkstreamError('invalid_argument', `filePath 无法打开：${raw}`, { reason: 'file_not_found' });
     }
-    const content = readFileSync(real);
+    let content: Buffer;
+    try {
+      const stat = fstatSync(fd);
+      if (!stat.isFile()) throw new WorkstreamError('invalid_argument', `filePath 不是普通文件：${raw}`);
+      if (stat.size > SHARED_SPACE_MAX_DOC_BYTES) {
+        throw new WorkstreamError('invalid_argument', `文件超过 50 MiB 上限（${stat.size} 字节）：${raw}`, { reason: 'too_large' });
+      }
+      content = readFileSync(fd);
+    } finally {
+      closeSync(fd);
+    }
     if (content.length > SHARED_SPACE_MAX_DOC_BYTES) {
       throw new WorkstreamError('invalid_argument', `文件超过 50 MiB 上限（${content.length} 字节）：${raw}`, { reason: 'too_large' });
     }

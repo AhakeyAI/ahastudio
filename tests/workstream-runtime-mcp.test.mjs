@@ -112,15 +112,15 @@ test('E2E star flow over the real MCP server: CreateTask → SpawnAgent → non-
         // A revived agent runs in a fresh process, so branch on the message, not the driver's turn count.
         if (!prompt.includes('Windows section')) {
           assert.match(prompt, /You are @writer/);
-          await call('SpaceDoc', { action: 'write', path: 'setup-notes/env.md', content: '# Env\n\nNode 22.\n' });
+          await call('SpaceDoc', { action: 'write', path: 'docs/env.md', content: '# Env\n\nNode 22.\n' });
           await gate;
-          await call('UpdateTask', { taskId: 'TASK-1', status: 'in_review', appendNotes: 'draft in setup-notes/env.md' });
-          await call('SendMessage', { sessionId: 'orchestrator', message: 'TASK-1 ready: setup-notes/env.md v1' });
+          await call('UpdateTask', { taskId: 'TASK-1', status: 'in_review', appendNotes: 'draft in docs/env.md' });
+          await call('SendMessage', { sessionId: 'orchestrator', message: 'TASK-1 ready: docs/env.md v1' });
           return 'drafted';
         }
         assert.doesNotMatch(prompt, /You are @writer/, 'a resumed conversation gets no second preamble');
-        const read = await call('SpaceDoc', { action: 'read', path: 'setup-notes/env.md' });
-        await call('SpaceDoc', { action: 'edit', path: 'setup-notes/env.md', oldText: 'Node 22.', newText: 'Node 22.\n\n## Windows\n\nUse Git Bash.', baseVersion: read.doc.version });
+        const read = await call('SpaceDoc', { action: 'read', path: 'docs/env.md' });
+        await call('SpaceDoc', { action: 'edit', path: 'docs/env.md', oldText: 'Node 22.', newText: 'Node 22.\n\n## Windows\n\nUse Git Bash.', baseVersion: read.doc.version });
         await call('SendMessage', { sessionId: 'orchestrator', message: 'added the Windows section' });
         return 'revised';
       },
@@ -136,7 +136,7 @@ test('E2E star flow over the real MCP server: CreateTask → SpawnAgent → non-
   assert.equal(task.id, 'TASK-1');
 
   const started = Date.now();
-  const spawned = await orch.call('SpawnAgent', { handle: 'writer', cli: 'codex', taskId: 'TASK-1', readOnly: true, brief: 'Draft setup-notes/env.md, then report.' });
+  const spawned = await orch.call('SpawnAgent', { handle: 'writer', cli: 'codex', taskId: 'TASK-1', readOnly: true, brief: 'Draft docs/env.md, then report.' });
   assert.ok(Date.now() - started < 5_000, 'SpawnAgent returns without waiting for the agent');
   assert.equal(spawned.status, 'pending');
   assert.equal(spawned.policy, 'read-only');
@@ -157,19 +157,19 @@ test('E2E star flow over the real MCP server: CreateTask → SpawnAgent → non-
   assert.match(wakes.at(-1), /\[P0\]\[ask-user-answer\].*文档语言：A/);
 
   // Shared File Space: optimistic edit, refused stale whole-doc write (kept as a conflict copy), comment.
-  const read = await orch.call('SpaceDoc', { action: 'read', path: 'setup-notes/env.md' });
+  const read = await orch.call('SpaceDoc', { action: 'read', path: 'docs/env.md' });
   assert.equal(read.doc.version, 1);
   assert.equal(read.content, '# Env\n\nNode 22.\n');
-  const edited = await orch.call('SpaceDoc', { action: 'edit', path: 'setup-notes/env.md', oldText: '# Env', newText: '# Environment', baseVersion: 1 });
+  const edited = await orch.call('SpaceDoc', { action: 'edit', path: 'docs/env.md', oldText: '# Env', newText: '# Environment', baseVersion: 1 });
   assert.equal(edited.doc.version, 2);
-  await assert.rejects(orch.call('SpaceDoc', { action: 'write', path: 'setup-notes/env.md', content: 'stale', expectedVersion: 1 }), (error) => {
+  await assert.rejects(orch.call('SpaceDoc', { action: 'write', path: 'docs/env.md', content: 'stale', expectedVersion: 1 }), (error) => {
     assert.equal(error.code, 'operation_rejected');
     assert.equal(error.data.reason, 'version_conflict');
     assert.equal(error.data.currentVersion, 2);
     assert.match(error.data.conflictCopyPath, /\.conflicts/);
     return true;
   });
-  const commented = await orch.call('SpaceDoc', { action: 'comment', path: 'setup-notes/env.md', body: 'Mention Git Bash.', anchorText: 'Environment' });
+  const commented = await orch.call('SpaceDoc', { action: 'comment', path: 'docs/env.md', body: 'Mention Git Bash.', anchorText: 'Environment' });
   assert.equal(commented.comment.author, 'orchestrator');
 
   // The writer finishes: in_review + its report coalesce into one P1 wake.
@@ -182,7 +182,7 @@ test('E2E star flow over the real MCP server: CreateTask → SpawnAgent → non-
   assert.match(wakes.at(-1), /\[P1\]\[agent-message\] @writer（TASK-1）：TASK-1 ready/);
   const reviewed = (await orch.call('ReadTask', { taskId: 'TASK-1' })).task;
   assert.equal(reviewed.status, 'in_review');
-  assert.match(reviewed.notes, /\[@writer .*\] draft in setup-notes\/env\.md/);
+  assert.match(reviewed.notes, /\[@writer .*\] draft in docs\/env\.md/);
 
   await waitFor(() => agentByHandle(store, ws.id, 'writer').status === 'idle', { label: 'writer idle' });
   const firstDriver = drivers[0];
@@ -201,7 +201,7 @@ test('E2E star flow over the real MCP server: CreateTask → SpawnAgent → non-
   assert.equal(drivers[1].spec.resumeSessionId, firstDriver.sessionId, 'launch-time resume (Claude --resume) gets the conversation too');
   assert.notEqual(drivers[1].spec.credentials.token, firstDriver.spec.credentials.token);
   assert.equal(agentByHandle(store, ws.id, 'writer').archived, undefined);
-  assert.match((await orch.call('SpaceDoc', { action: 'read', path: 'setup-notes/env.md' })).content, /## Windows/);
+  assert.match((await orch.call('SpaceDoc', { action: 'read', path: 'docs/env.md' })).content, /## Windows/);
 
   const kinds = new Set(store.listBoardEvents(ws.id).map((e) => e.kind));
   for (const kind of ['task-transition', 'agent-message', 'ask-user', 'doc-published']) assert.ok(kinds.has(kind), kind);

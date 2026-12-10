@@ -50,18 +50,26 @@ function bytes(value: unknown): number {
   return Buffer.byteLength(JSON.stringify(value), 'utf8');
 }
 
-function headCap(text: string | null | undefined, cap: number, flag: { cut: boolean }): string {
+const isHighSurrogate = (code: number) => code >= 0xd800 && code <= 0xdbff;
+const isLowSurrogate = (code: number) => code >= 0xdc00 && code <= 0xdfff;
+
+/** Keeps the first ~`cap` UTF-16 units, never ending on half of a surrogate pair. */
+export function headCap(text: string | null | undefined, cap: number, flag: { cut: boolean }): string {
   const value = text ?? '';
   if (value.length <= cap) return value;
   flag.cut = true;
-  return `${value.slice(0, cap)}…[+${value.length - cap} chars]`;
+  const end = cap > 0 && isHighSurrogate(value.charCodeAt(cap - 1)) ? cap - 1 : cap;
+  return `${value.slice(0, end)}…[+${value.length - end} chars]`;
 }
 
-function tailCap(text: string | null | undefined, cap: number, flag: { cut: boolean }): string {
+/** Keeps the last ~`cap` UTF-16 units, never starting on half of a surrogate pair. */
+export function tailCap(text: string | null | undefined, cap: number, flag: { cut: boolean }): string {
   const value = text ?? '';
   if (value.length <= cap) return value;
   flag.cut = true;
-  return `[…${value.length - cap} chars]${value.slice(-cap)}`;
+  let start = value.length - cap;
+  if (isLowSurrogate(value.charCodeAt(start))) start += 1;
+  return `[…${start} chars]${value.slice(start)}`;
 }
 
 function iso(ms: number | null | undefined): string | null {
@@ -123,10 +131,31 @@ function intArg(value: unknown, field: string): number | undefined {
   return n;
 }
 
+/** A turn view for a page that is still empty: shortened, then stripped of its oldest items, to fit alone. */
+function fitAlone(turn: WorkerTimelineTurn, index: number, used: number, maxBytes: number, includeThinking: boolean, flag: { cut: boolean }): TranscriptTurnView {
+  let view = compactTurn(turn, index, FIELD_CAPS[0], includeThinking, flag);
+  if (used + bytes(view) <= maxBytes) return view;
+  for (const cap of FIELD_CAPS.slice(1)) {
+    view = compactTurn(turn, index, cap, includeThinking, flag);
+    if (used + bytes(view) <= maxBytes) break;
+  }
+  let omitted = 0;
+  while (view.items.length && used + bytes(view) > maxBytes) {
+    view.items.shift();
+    omitted += 1;
+    view.itemsOmitted = omitted;
+  }
+  if (omitted) flag.cut = true;
+  return view;
+}
+
 /**
- * One page of a sub-agent's timeline: by default the latest `limitTurns` turns. The page's JSON
- * stays within `maxBytes` UTF-8 bytes: a turn that would not fit ends the page (it leads the next
- * one); only the first turn of a page is shortened, then stripped of its oldest items, to fit.
+ * One page of a sub-agent's timeline, within `maxBytes` UTF-8 bytes of JSON.
+ * - Without `turnOffset` (latest mode) the page always ends at the newest turn (shortened if it
+ *   alone is too big) and adds older turns, up to `limitTurns`, while they fit; page backwards
+ *   with `prevTurnOffset`.
+ * - With `turnOffset` the page walks forward from it; a turn that would not fit ends the page
+ *   (it leads the next one, `nextTurnOffset`), and only a page's first turn is shortened.
  */
 export function paginateTranscript(snapshot: WorkerTimelineSnapshot | null, opts: TranscriptPageOptions = {}): TranscriptPage {
   const all = snapshot?.turns ?? [];
@@ -136,33 +165,45 @@ export function paginateTranscript(snapshot: WorkerTimelineSnapshot | null, opts
   const maxBytes = Math.min(TRANSCRIPT_MAX_BYTES, Math.max(TRANSCRIPT_MIN_BYTES, requested ?? TRANSCRIPT_MAX_BYTES));
   const includeThinking = opts.includeThinking === true;
   const offset = intArg(opts.turnOffset, 'turnOffset');
-  const start = Math.min(total, offset ?? Math.max(0, total - limit));
-  const stop = Math.min(total, start + limit);
   const turns: TranscriptTurnView[] = [];
   let used = 2;
   let truncated = false;
-  for (let index = start; index < stop; index += 1) {
-    const turn = all[index]!;
-    const sep = turns.length ? 1 : 0;
-    const flag = { cut: false };
-    let view = compactTurn(turn, index, FIELD_CAPS[0], includeThinking, flag);
-    if (used + sep + bytes(view) > maxBytes) {
-      if (turns.length) break;
-      for (const cap of FIELD_CAPS.slice(1)) {
-        view = compactTurn(turn, index, cap, includeThinking, flag);
-        if (used + bytes(view) <= maxBytes) break;
+  let start: number;
+  if (offset === undefined) {
+    // Latest mode: newest first, so the turn the caller most needs is never the one dropped.
+    start = total;
+    for (let index = total - 1; index >= Math.max(0, total - limit); index -= 1) {
+      const turn = all[index]!;
+      const flag = { cut: false };
+      let view: TranscriptTurnView;
+      if (!turns.length) {
+        view = fitAlone(turn, index, used, maxBytes, includeThinking, flag);
+      } else {
+        view = compactTurn(turn, index, FIELD_CAPS[0], includeThinking, flag);
+        if (used + 1 + bytes(view) > maxBytes) break;
       }
-      let omitted = 0;
-      while (view.items.length && used + bytes(view) > maxBytes) {
-        view.items.shift();
-        omitted += 1;
-        view.itemsOmitted = omitted;
-      }
-      if (omitted) flag.cut = true;
+      truncated ||= flag.cut;
+      used += (turns.length ? 1 : 0) + bytes(view);
+      turns.unshift(view);
+      start = index;
     }
-    truncated ||= flag.cut;
-    turns.push(view);
-    used += sep + bytes(view);
+  } else {
+    start = Math.min(total, offset);
+    const stop = Math.min(total, start + limit);
+    for (let index = start; index < stop; index += 1) {
+      const turn = all[index]!;
+      const flag = { cut: false };
+      let view: TranscriptTurnView;
+      if (!turns.length) {
+        view = fitAlone(turn, index, used, maxBytes, includeThinking, flag);
+      } else {
+        view = compactTurn(turn, index, FIELD_CAPS[0], includeThinking, flag);
+        if (used + 1 + bytes(view) > maxBytes) break;
+      }
+      truncated ||= flag.cut;
+      used += (turns.length ? 1 : 0) + bytes(view);
+      turns.push(view);
+    }
   }
   const end = start + turns.length;
   return {
