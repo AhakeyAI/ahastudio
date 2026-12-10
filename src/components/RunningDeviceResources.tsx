@@ -13,6 +13,8 @@ export function RunningDeviceResources({ win, ended, ptyId, remoteTaskId }: { wi
   const key = remote?.deviceId ?? 'local';
   const dispatchId = remote?.dispatchId;
   const targetId = remote ? remoteTaskId : ptyId ?? win?.workerId;
+  const attemptId = remote?.attemptId;
+  const paused = ended || !!remote?.availability;
   const [expanded, setExpanded] = useState(false);
   const [unsupported, setUnsupported] = useState<string>();
   const [, render] = useState(0);
@@ -22,16 +24,16 @@ export function RunningDeviceResources({ win, ended, ptyId, remoteTaskId }: { wi
   const tabId = win?.id;
 
   useEffect(() => {
-    if (!dispatchId || !tabId) return;
+    if (paused || !dispatchId || !tabId) return;
     let disposed = false;
     void window.vibeMeet.collaboration.getRemoteDeviceName(dispatchId).then(name => {
       if (!disposed && typeof name === 'string' && name !== key) stageWindowStore.setRemoteName(tabId, name);
     }).catch(() => {});
     return () => { disposed = true; };
-  }, [dispatchId, key, tabId]);
+  }, [dispatchId, key, paused, tabId]);
 
   useEffect(() => {
-    if (ended) return;
+    if (paused) return;
     let disposed = false;
     let poll: ReturnType<typeof setInterval> | undefined;
     let started = Date.now();
@@ -59,12 +61,12 @@ export function RunningDeviceResources({ win, ended, ptyId, remoteTaskId }: { wi
       if (disposed) return;
       if (key === 'local') {
         if (!document.hidden) void local?.setDetailActive({ enabled: expanded, targetId }).catch(() => {});
-      } else if (dispatchId) {
-        void collaboration?.watchDeviceMetrics({ dispatchId, detailActive: expanded }).catch(() => {});
+      } else if (dispatchId && attemptId && !document.hidden) {
+        void collaboration?.watchDeviceMetrics({ dispatchId, attemptId, detailActive: expanded }).catch(() => {});
       }
     };
 
-    const visibility = () => {
+    const visibility = (event?: Event) => {
       clearInterval(poll);
       const visible = !disposed && !document.hidden;
       if (key === 'local') {
@@ -73,7 +75,11 @@ export function RunningDeviceResources({ win, ended, ptyId, remoteTaskId }: { wi
         }).catch(() => {});
         return;
       }
-      if (!visible) return;
+      if (!visible) {
+        void collaboration?.watchDeviceMetrics(null).catch(() => {});
+        return;
+      }
+      if (event) applyWatch.current();
       started = Date.now();
       poll = setInterval(() => {
         if (Date.now() - Math.max(started, samples.get(key)?.at ?? 0) > 7_000) setUnsupported(key);
@@ -88,20 +94,19 @@ export function RunningDeviceResources({ win, ended, ptyId, remoteTaskId }: { wi
       disposed = true;
       document.removeEventListener('visibilitychange', visibility);
       visibility();
-      if (key !== 'local') void collaboration?.watchDeviceMetrics(null).catch(() => {});
       applyWatch.current = () => {};
       unsubscribe?.();
     };
-  }, [ended, key]);
+  }, [attemptId, key, paused]);
 
   useEffect(() => {
     applyWatch.current();
-  }, [dispatchId, ended, expanded, key, targetId]);
+  }, [attemptId, dispatchId, expanded, key, paused, targetId]);
 
   const history = samples.get(key);
   const deviceName = remote ? remote.deviceName === key ? '远端设备' : remote.deviceName : machineName;
   return <DeviceResourceCard name={deviceName} targetId={targetId}
     badge={remote ? remotePathLabels[remote.path ?? 'hub-ws-relay'] : '本机'}
-    ended={ended} unsupported={unsupported === key} history={history}
+    ended={ended} unsupported={unsupported === key && !paused} history={remote?.availability === 'revoked' ? undefined : history}
     expanded={expanded} onExpanded={setExpanded} />;
 }

@@ -240,9 +240,18 @@ export class HubConnection {
       signal: AbortSignal.any([link.signal, AbortSignal.timeout(15_000), ...(signal ? [signal] : [])]),
     });
     if (!response.ok) {
-      if (response.status === 401 && link.current()) this.stop();
-      await response.body?.cancel();
-      throw new HubHttpError(response.status, 'GIT_BUNDLE_CHUNK_FAILED');
+      let code: string | undefined;
+      if (response.status === 409) {
+        const body = await readHubBody(response, 2048).catch(() => undefined);
+        try {
+          if (body && JSON.parse(body.toString('utf8'))?.detail?.code === 'CONNECTION_GENERATION_CHANGED') {
+            code = 'CONNECTION_GENERATION_CHANGED';
+          }
+        } catch { /* Ignore malformed error bodies. */ }
+      } else await response.body?.cancel();
+      const error = new HubHttpError(response.status, code ?? 'GIT_BUNDLE_CHUNK_FAILED');
+      this.recoverStationRequest(link, error);
+      throw error;
     }
     const result = await readHubBody(response, bytes ? 2048 : HUB_BUNDLE_CHUNK);
     if (!link.current()) throw new Error('Hub 连接代次已变化。');
@@ -269,15 +278,18 @@ export class HubConnection {
       if (!link.current()) throw new Error('Hub 连接代次已变化');
       return value;
     } catch (error) {
-      if (link.current() && error instanceof HubHttpError &&
-          (error.status === 401 || error.code === 'AUTH_INVALID')) this.stop();
-      if (this.link === link && link.current() && error instanceof HubHttpError &&
-          error.status === 409 && error.code === 'CONNECTION_GENERATION_CHANGED' &&
-          performance.now() - this.lastGenerationRecovery >= 2_000) {
-        this.lastGenerationRecovery = performance.now();
-        this.socket?.terminate();
-      }
+      if (error instanceof HubHttpError) this.recoverStationRequest(link, error);
       throw error;
+    }
+  }
+
+  private recoverStationRequest(link: HubLink, error: HubHttpError) {
+    if (this.link !== link || !link.current()) return;
+    if (error.status === 401 || error.code === 'AUTH_INVALID') this.stop();
+    if (error.status === 409 && error.code === 'CONNECTION_GENERATION_CHANGED' &&
+        performance.now() - this.lastGenerationRecovery >= 2_000) {
+      this.lastGenerationRecovery = performance.now();
+      this.socket?.terminate();
     }
   }
 

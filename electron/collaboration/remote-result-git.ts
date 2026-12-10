@@ -70,14 +70,16 @@ export async function publishResult(cwd: string, result: RemoteSnapshot): Promis
 }
 
 export async function fetchResult(
-  cwd: string, requestId: string, snapshot: RemoteSnapshot, redact: (text: string) => string,
+  cwd: string, requestId: string, snapshot: RemoteSnapshot, redact: (text: string) => string, validate?: () => Promise<void>,
 ): Promise<void> {
   if (snapshot.branch !== await resultBranch(cwd, requestId, snapshot.snapshotOid)) {
     throw new Error('上报的成果分支与派发和 snapshotOid 不符。');
   }
   const ref = `refs/aha/remote-snapshot/${randomUUID()}`;
+  if (validate) await validate();
   const fetched = await runNetworkGitCommand(['fetch', '--no-tags', '--no-write-fetch-head', 'origin',
-    `refs/heads/${snapshot.branch}:${ref}`], { cwd }).catch((error: unknown) => {
+    `refs/heads/${snapshot.branch}:${ref}`], { cwd, beforeRetry: validate }).catch(async (error: unknown) => {
+      if (validate) await validate();
       throw new RemoteResultFetchError(error instanceof Error ? error.message : '', redact);
     });
   if (fetched.exitCode !== 0) throw new RemoteResultFetchError(fetched.stderr, redact);

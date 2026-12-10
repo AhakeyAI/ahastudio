@@ -22,7 +22,8 @@ export interface LocalDevice {
   credential?: { cipher: string; metadata: DeviceCredentialMetadata };
   snapshot?: HubSnapshot;
   peerControl?: PeerControlState;
-  outbox?: { command: HubCommand; attempted: boolean }[];
+  outbox?: { command: HubCommand; attempted: boolean; supplementProjectId?: string }[];
+  dispatchSources?: Record<string, { projectId: string; mount: ProjectMount }>;
   dispatchCancellations?: Record<string, DispatchCancellation>;
   reportDeviceConfig?: boolean;
   projects?: Record<string, ProjectAuthorization>;

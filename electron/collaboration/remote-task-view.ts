@@ -1,5 +1,6 @@
 import type { CollaborationService } from './service.js';
 import type { HubEntity } from './protocol.js';
+import { safePublicationError } from './repository-creation.js';
 import type { RemoteSwarmDispatch } from './remote-swarm-dispatch.js';
 
 const ended = new Set(['stopped', 'released', 'failed', 'rejected', 'reconcile']);
@@ -8,6 +9,39 @@ export function outgoingTask(service: CollaborationService, taskId: string): Hub
   const deviceId = service.getStatus().deviceId;
   const task = service.getTask(taskId);
   return deviceId && task?.sourceDeviceId === deviceId && typeof task.targetDeviceId === 'string' ? task : undefined;
+}
+
+export function canStopOutgoingTask(task: HubEntity): boolean {
+  return typeof task.attemptId === 'string' && task.receivedAt != null && task.exitConfirmed !== true &&
+    !task.stopRequested && !task.releaseRequested && !['stopped', 'released', 'failed', 'rejected'].includes(String(task.status));
+}
+
+export function canReleaseOutgoingTask(task: HubEntity): boolean {
+  return typeof task.attemptId === 'string' && task.receivedAt != null && task.exitConfirmed === true &&
+    ['stopped', 'failed'].includes(String(task.status)) && !task.releaseRequested;
+}
+
+export function assertOutgoingSupplement(service: CollaborationService, task: HubEntity): void {
+  if (!service.configuration.getProjectGrant(String(task.projectId))?.authorized) {
+    throw new Error('共享项目授权已撤销，无法追问远端任务。');
+  }
+  if (!['running', 'snapshot-ready'].includes(String(task.status)) || task.stopRequested || task.releaseRequested || task.takenOver) {
+    throw new Error('远端任务当前不可接收追问。');
+  }
+}
+
+export async function controlOutgoingTask(service: CollaborationService, taskId: string,
+  operation: 'stop' | 'release' | 'supplement', requestId?: string, text?: string, expectedAttempt?: string,
+) {
+  const task = outgoingTask(service, taskId);
+  if (!task || typeof task.attemptId !== 'string' || (expectedAttempt !== undefined && task.attemptId !== expectedAttempt)) {
+    throw new Error('找不到此远端任务或任务尝试已变化。');
+  }
+  if (operation === 'supplement') assertOutgoingSupplement(service, task);
+  if (operation === 'stop' && !canStopOutgoingTask(task)) throw new Error('远端任务当前无法请求停止。');
+  if (operation === 'release' && !canReleaseOutgoingTask(task)) throw new Error('远端任务尚未确认进程退出或已请求释放。');
+  await service.send('task.control', { taskId: task.id, attemptId: task.attemptId, operation,
+    ...(operation === 'supplement' ? { text, controlEpoch: Number(task.controlEpoch ?? 0) } : {}) }, requestId);
 }
 
 export function outgoingLocation(service: CollaborationService, taskId: string) {
@@ -20,23 +54,30 @@ export function outgoingLocation(service: CollaborationService, taskId: string) 
   };
 }
 
+export function outgoingError(task: HubEntity | undefined, field: 'dispatchFailure' | 'deliveryError'): string | undefined {
+  const message = (task?.[field] as { message?: unknown } | undefined)?.message;
+  return typeof message === 'string' ? safePublicationError(message) || undefined : undefined;
+}
+
 export function listOutgoingTasks(service: CollaborationService, importStatus?: RemoteSwarmDispatch['importStatus']) {
+  if (service.getStatus().connected === false) return [];
   return (service.getSnapshot()?.entities.task ?? []).flatMap(row => {
     const task = outgoingTask(service, row.id);
     if (!task || typeof task.projectId !== 'string' ||
         (!task.remoteDispatchId && !['received', 'failed', 'rejected', 'released'].includes(String(task.status)))) return [];
     const grant = service.configuration.getProjectGrant(task.projectId);
-    if (!grant?.authorized) return [];
+    if (!grant) return [];
+    const revoked = !grant.authorized;
     const deviceId = String(task.targetDeviceId);
     return [{
       dispatchId: task.id, taskId: task.id, deviceId, name: service.getDeviceMetricsName(deviceId) ?? '远端设备',
-      title: String(task.taskTitle ?? task.agentId ?? '远端 Worker'), projectRoot: grant.mount.path,
+      title: String(task.taskTitle ?? task.agentId ?? '远端 Worker'), projectRoot: service.getDispatchSource?.(task.requestId)?.mount.path ?? grant.mount.path,
       status: String(task.status),
-      error: (task.dispatchFailure as { message?: string } | undefined)?.message ??
-        (task.deliveryError as { message?: string } | undefined)?.message,
+      revoked,
+      error: revoked ? '共享项目授权已撤销。' : outgoingError(task, 'dispatchFailure') ?? outgoingError(task, 'deliveryError'),
       result: importStatus?.(task.id),
       ended: ended.has(String(task.status)), released: task.status === 'released',
-      canRelease: task.status === 'snapshot-ready' || (ended.has(String(task.status)) && !!task.receivedAt),
+      attemptId: String(task.attemptId), canStop: canStopOutgoingTask(task), canRelease: canReleaseOutgoingTask(task),
       mode: (task.dispatchTerminalId ? 'pty' : 'headless') as 'pty' | 'headless',
     }];
   });

@@ -72,11 +72,13 @@ export interface SwarmServiceDeps {
       model: string | null; effort: string | null;
       permission: import('../orchestration/agent-permissions.js').AgentPermissionState }): Promise<string>;
     timeline(taskId: string): WorkerTimelineSnapshot | null;
-    status(taskId: string): { status?: string; text: string | null };
+    status(taskId: string): { status?: string; text: string | null; error?: string; receiptKey?: string; resultBranch?: string };
     listDevices?(): { devices: Array<{ deviceId: string; name: string; availableSlots: number;
       maxSlots: number; agents: string[]; transportPath: string }>; reason?: string };
+    assertCanSupplement?(taskId: string): void;
     operate(taskId: string, operation: 'stop' | 'supplement', requestId?: string, text?: string): Promise<void>;
   };
+  prepareRepository?: (cwd: string) => Promise<boolean>;
   store: SwarmStore;
   launchDriver: SwarmDriverLauncher;
   /** Base URL of the Swarm HTTP endpoint the MCP server calls, e.g. `http://127.0.0.1:1234/swarm`. */
@@ -400,7 +402,10 @@ export class SwarmService {
     coordinatorSessionId?: string | null;
     memberCeiling?: PermissionCeiling;
   }): Promise<SwarmSession> {
-    const inspected = await inspectGitRepo(input.repoPath);
+    let inspected = await inspectGitRepo(input.repoPath);
+    if (inspected.ok && (!inspected.isGitRepo || !inspected.head) && await this.deps.prepareRepository?.(input.repoPath)) {
+      inspected = await inspectGitRepo(input.repoPath);
+    }
     if (!inspected.ok || !inspected.isGitRepo || !inspected.rootPath || !inspected.head) {
       throw new OrchestrationError('invalid_argument', `${input.repoPath} 不是带提交的 Git 仓库。`);
     }
@@ -475,7 +480,7 @@ export class SwarmService {
   liveState(member: SwarmMember): SwarmMember['state'] {
     if (member.remoteTaskId && member.state !== 'killed') {
       const state = this.deps.remote?.status(member.remoteTaskId).status;
-      if (state === 'offered' || state === 'received' || state === 'running') return 'working';
+      if (state === 'offered' || state === 'received' || state === 'running' || state === 'stop-unconfirmed') return 'working';
       if (state === 'stopped' || state === 'released' || state === 'failed' || state === 'rejected') return 'stopped';
     }
     return this.delivering.has(member.id) && member.state !== 'working' && member.state !== 'killed' ? 'working' : member.state;
@@ -491,7 +496,24 @@ export class SwarmService {
       for (const member of this.store.listMembers(session.id)) {
         if (!member.remoteTaskId || member.state === 'killed') continue;
         present.add(member.id);
-        const state = JSON.stringify(this.deps.remote.status(member.remoteTaskId));
+        const remote = this.deps.remote.status(member.remoteTaskId);
+        const state = JSON.stringify(remote);
+        if (remote.status && !this.store.isReadOnly()) {
+          const error = remote.error ?? null;
+          if (member.lastError !== error) this.store.runMutation(() => { member.lastError = error; });
+          if (remote.receiptKey && (remote.status === 'snapshot-ready' || remote.text || remote.error) &&
+              !member.remoteReceiptKeys?.includes(remote.receiptKey)) {
+            const key = remote.receiptKey;
+            const result = remote.resultBranch ? '审查分支 ' + remote.resultBranch :
+              remote.error ?? (remote.status === 'snapshot-ready' ? '正在导入成果。' : '远端任务已结束。');
+            const text = ['@coordinator ' + member.name + ' 的远端回执', result, remote.text]
+              .filter(Boolean).join('\n');
+            this.store.runMutation(() => {
+              member.remoteReceiptKeys = [...member.remoteReceiptKeys ?? [], key];
+              this.hostPost(session, text, { coordinatorOnly: true });
+            });
+          }
+        }
         if (this.remoteMemberStates.get(member.id) === state) continue;
         this.remoteMemberStates.set(member.id, state);
         changed = true;
@@ -689,7 +711,10 @@ export class SwarmService {
     if (remoteDeviceId && this.deps.remote) {
       const tier = memberTier(session, member);
       member.remoteTaskId = await this.deps.remote.dispatch({ memberId, deviceId: remoteDeviceId,
-        cwd: session.repoRootPath, cli: cliId, name, brief, model: member.model, effort: member.effort,
+        cwd: session.repoRootPath, cli: cliId, name, model: member.model, effort: member.effort,
+        brief: brief + '\n\nYou are working in an isolated worktree on a remote device. ' +
+          'Reply directly with a plain-text summary of your changes and checks. ' +
+          'Do not run aha or aha.cmd or try to post to the origin device’s board. The origin host posts your receipt.',
         permission: {
           permissionMode: tier === 'autonomous' ? 'auto' : tier === 'accept-edits' ? 'accept-edits' : 'ask',
           readOnly: tier === 'read-only',
@@ -701,6 +726,7 @@ export class SwarmService {
       this.store.insertMember(member);
     });
     if (!member.remoteTaskId) this.postMessage(caller, { text: `@${name} ${brief}`, channel: member.channels[0] ?? SWARM_MAIN_CHANNEL });
+    if (member.remoteTaskId) this.refreshRemoteMembers();
     this.changed(session.id, 'member:added');
     return member;
   }
@@ -800,7 +826,18 @@ export class SwarmService {
     const parsed = parsePostText(text);
     const resolution = resolveWakeTargets({ author: caller, parsed, members: this.store.listMembers(session.id) });
     return this.store.runMutation(() => {
-      const { allowed, tripped } = applyPeerWakeLimit(session, caller, resolution.members, this.deps.peerWakeLimit ?? DEFAULT_PEER_WAKE_LIMIT);
+      const eligible = resolution.members.filter(name => {
+        const taskId = this.store.findMember(session.id, name)?.remoteTaskId;
+        if (!taskId) return true;
+        try {
+          this.deps.remote?.assertCanSupplement?.(taskId);
+          return true;
+        } catch (error) {
+          resolution.skipped.push({ target: '@' + name, reason: error instanceof Error ? error.message : String(error) });
+          return false;
+        }
+      });
+      const { allowed, tripped } = applyPeerWakeLimit(session, caller, eligible, this.deps.peerWakeLimit ?? DEFAULT_PEER_WAKE_LIMIT);
       const post = this.store.appendPost(session, {
         channel,
         from: caller.name,
@@ -827,9 +864,9 @@ export class SwarmService {
   }
 
   /** A host notice. It wakes the coordinator through its mentions and only the members named in `wake`. */
-  hostPost(session: SwarmSession, text: string, opts: { wake?: readonly string[] } = {}): SwarmPost {
+  hostPost(session: SwarmSession, text: string, opts: { wake?: readonly string[]; coordinatorOnly?: boolean } = {}): SwarmPost {
     return this.store.runMutation(() => {
-      const parsed = parsePostText(text);
+      const parsed = opts.coordinatorOnly ? { mentions: ['coordinator'], refs: [] } : parsePostText(text);
       const post = this.store.appendPost(session, {
         channel: SWARM_MAIN_CHANNEL, from: 'host', text, mentions: parsed.mentions, channelMentions: [], refs: parsed.refs,
         isDone: false,
@@ -851,7 +888,12 @@ export class SwarmService {
     if (member.remoteTaskId) {
       const post = this.store.listPosts(swarmIdValue).find(item => item.seq === seq);
       if (post) void this.deps.remote?.operate(member.remoteTaskId, 'supplement',
-        member.id + ':' + seq, post.text).catch(() => {});
+        member.id + ':' + seq, post.text).catch(error => {
+          const session = this.store.getSession(swarmIdValue);
+          if (!session || this.store.isReadOnly()) return;
+          this.hostPost(session, '@coordinator ' + member.name + ' 的远端追问未送达。' +
+            (error instanceof Error ? error.message : String(error)), { coordinatorOnly: true });
+        });
       return;
     }
     if (!member.pendingWakeSeqs.includes(seq)) member.pendingWakeSeqs.push(seq);

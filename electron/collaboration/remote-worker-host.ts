@@ -235,6 +235,10 @@ export class RemoteWorkerHost {
       const result = worker.result;
       worker.result = undefined;
       try {
+        // Deliver the final summary before publishing the settlement event used by the origin board.
+        clearTimeout(worker.timelineTimer);
+        worker.timelineTimer = undefined;
+        await this.publishTimeline(worker).catch(() => {});
         if (result.error) throw new Error(result.error);
         await this.publishResult(task, worker);
       } catch (error) {

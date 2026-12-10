@@ -109,6 +109,10 @@ export function assertProjectConfig(value: unknown): asserts value is { name: st
   if (!projectConfigValidator(value)) throw new Error('无效的仓库项目配置');
 }
 
+export function isSupplementCommand(command: HubCommand): boolean {
+  return command.action === 'task.control' && command.payload?.operation === 'supplement';
+}
+
 export function commandContent(command: HubCommand): string {
   // Hub sorts object keys and preserves array order when hashing a command.
   return JSON.stringify(command, (_key, value: unknown) => {

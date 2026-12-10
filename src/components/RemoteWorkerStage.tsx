@@ -7,9 +7,11 @@ export function RemoteWorkerStage({ win, ended, onNotify }: {
   win: StageWindow; ended: boolean; onNotify(message: string): void;
 }) {
   const dispatchId = win.remote!.dispatchId;
+  const availability = win.remote!.availability;
   const [view, setView] = useState<RemoteWorkerView>();
   const [error, setError] = useState<string>();
   useEffect(() => {
+    if (availability) return;
     let closed = false;
     let timer: ReturnType<typeof setTimeout>;
     let generation: number | undefined;
@@ -19,6 +21,7 @@ export function RemoteWorkerStage({ win, ended, onNotify }: {
       try {
         const next = await api.getRemoteWorkerView(dispatchId, synchronize);
         if (closed) return;
+        if ('error' in next) throw new Error(String(next.error));
         synchronize = !ended && !synchronize && next.generation !== undefined && next.generation !== generation;
         generation = next.generation;
         setView(next);
@@ -32,7 +35,7 @@ export function RemoteWorkerStage({ win, ended, onNotify }: {
     };
     void refresh();
     return () => { closed = true; clearTimeout(timer); };
-  }, [dispatchId, ended, win.id]);
+  }, [availability, dispatchId, ended, win.id]);
 
   const reply = async (response: RuntimeReply) => {
     try {
@@ -43,6 +46,9 @@ export function RemoteWorkerStage({ win, ended, onNotify }: {
   };
   return (
     <AgentSessionView win={win} onNotify={onNotify}
-      remote={{ view, error, reply, dispatchId, ended }} />
+      remote={{ view: availability === 'revoked' ? undefined :
+        availability === 'waiting' && view ? { ...view, active: false, approvals: [], questions: [] } : view,
+        error: availability === 'revoked' ? '共享项目授权已撤销。' : availability === 'waiting' ? '正在等待 Hub 重新连接…' : error,
+        reply, dispatchId, ended }} />
   );
 }

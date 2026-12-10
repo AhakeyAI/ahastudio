@@ -1,5 +1,7 @@
 import { BrowserWindow, dialog, ipcMain, type WebContents } from 'electron';
 import { z } from 'zod';
+import { realpath } from 'node:fs/promises';
+import { runNetworkGitCommand, validateLocalDirectoryPath } from '../git/git-exec.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import { getSettings, updateSettings } from '../store.js';
 import type { CollaborationService } from '../collaboration/service.js';
@@ -8,8 +10,10 @@ import { isRuntimeReply, type RemoteWorkerView, type RuntimeReply } from '../col
 import type { RemoteDispatchLocation } from '../collaboration/types.js';
 import { handleSecure, mainWindowSenderPolicy } from './validators.js';
 import { DEFAULT_MAX_ACTIVE_WORKERS } from '../collaboration/types.js';
-import { listOutgoingTasks, outgoingTask } from '../collaboration/remote-task-view.js';
-import { initializeLocalCollaborationRepository } from '../collaboration/repository-creation.js';
+import { controlOutgoingTask, listOutgoingTasks, outgoingTask } from '../collaboration/remote-task-view.js';
+import { createPrivateRepository, initializeLocalCollaborationRepository, readRepositoryPublication, repositorySetup, resumePrivateRepository } from '../collaboration/repository-creation.js';
+import { runGitHubCli } from '../collaboration/github-cli.js';
+import { sameProjectPath } from '../collaboration/local-project-access.js';
 import { discoverProject } from '../collaboration/project-identity.js';
 import { HubHttpError } from '../collaboration/connection.js';
 import type { RemoteSwarmDispatch } from '../collaboration/remote-swarm-dispatch.js';
@@ -166,6 +170,83 @@ export function registerCollaborationIpc(
   });
 }
 
+export function registerPrivateRepositoryIpc(
+  liveWindow: () => BrowserWindow | null,
+  github = runGitHubCli,
+  networkGit = runNetworkGitCommand,
+): void {
+  const mainSender = mainWindowSenderPolicy(() => liveWindow()?.webContents.id ?? null);
+  const authorize: typeof mainSender = event => mainSender(event) === true &&
+    !!event.senderFrame && event.senderFrame === event.sender.mainFrame;
+  const path = z.string().refine(value => validateLocalDirectoryPath(value) !== null);
+  let selection: { cwd: string | null; sender: number } | undefined;
+  let busy = false;
+  handleSecure('collaboration:repository-directory', {
+    authorize, schema: path.nullable(),
+    handler(cwd, event) {
+      if (selection?.cwd !== cwd || selection.sender !== event.sender.id) selection = { cwd, sender: event.sender.id };
+    },
+  });
+  handleSecure('collaboration:repository-setup', {
+    authorize, schema: path,
+    async handler(cwd, event) {
+      if (selection?.cwd !== cwd || selection.sender !== event.sender.id) return null;
+      const plan = await repositorySetup(cwd);
+      if (!plan || !sameProjectPath(await realpath(cwd), await realpath(plan.path))) return null;
+      const publication = await readRepositoryPublication(plan.path);
+      if (publication?.stage !== 'created' && (!plan.branch || plan.hasOrigin)) return null;
+      return { suggestedName: plan.suggestedName, publication };
+    },
+  });
+  handleSecure('collaboration:create-private-repository', {
+    authorize, schema: z.union([
+      z.object({ cwd: path, name: z.string().regex(/^[A-Za-z0-9_.-]{1,100}$/) }).strict(),
+      z.object({ cwd: path, resume: z.literal(true) }).strict(),
+    ]),
+    async handler(input, event) {
+      const owner = liveWindow();
+      const expected = selection;
+      const frame = event.senderFrame;
+      const assertCurrent = () => {
+        if (!owner || owner.isDestroyed() || owner !== liveWindow() || !frame ||
+            frame !== event.sender.mainFrame || expected !== selection ||
+            expected?.sender !== event.sender.id || expected.cwd !== input.cwd) {
+          throw new Error('当前窗口或项目目录已变化，请重新确认。');
+        }
+      };
+      assertCurrent();
+      if (busy) throw new Error('已有私有仓库发布操作正在进行。');
+      busy = true;
+      const invalidate = (navigation: { isMainFrame: boolean; isSameDocument: boolean }) => {
+        if (navigation.isMainFrame && !navigation.isSameDocument) selection = undefined;
+      };
+      event.sender.on('did-start-navigation', invalidate);
+      try {
+        const confirm = async (message: string, detail: string, action: string) => {
+          assertCurrent();
+          const { response } = await dialog.showMessageBox(owner!, {
+            type: 'question', message, detail, buttons: [action, '取消'], defaultId: 1, cancelId: 1, noLink: true,
+          });
+          return response === 0;
+        };
+        const publication = {
+          cwd: input.cwd, github, networkGit, assertCurrent,
+          confirmPush: (url: string, branch: string, commit: string) =>
+            confirm('首次推送指定提交？', input.cwd + '\n' + url + '\n' + branch + '\n' + commit, '推送此提交'),
+        };
+        const result = 'resume' in input ? await resumePrivateRepository(publication) : await createPrivateRepository({
+          ...publication, name: input.name,
+          confirmCreate: url => confirm('创建私有 GitHub 仓库？', input.cwd + '\n' + url, '创建私有仓库'),
+        });
+        return { ok: true, ...result };
+      } finally {
+        event.sender.off('did-start-navigation', invalidate);
+        busy = false;
+      }
+    },
+  });
+}
+
 export function registerRemoteTerminalIpc(
   service: CollaborationService,
   mainWindowId: () => number | null,
@@ -178,7 +259,18 @@ export function registerRemoteTerminalIpc(
   const viewers = new Map<string, { sender: number; viewer: RemoteTerminalViewer }>();
   const watchedSenders = new Set<number>();
   let metricsWatch: { sender: WebContents; stop(): void; refresh(): void } | undefined;
-  let metricsInput: { dispatchId: string; detailActive: boolean } | undefined;
+  let metricsInput: { dispatchId: string; attemptId: string; detailActive: boolean } | undefined;
+  const metricsTask = () => {
+    const input = metricsInput;
+    const status = service.getStatus();
+    const proxy = input && getProxy(input.dispatchId);
+    const task = proxy?.hubTaskId && outgoingTask(service, proxy.hubTaskId);
+    if (!status.connected || !input || !task || task.attemptId !== input.attemptId ||
+        task.attemptId !== proxy?.attemptId || task.targetDeviceId !== proxy?.targetDeviceId ||
+        typeof task.targetDeviceId !== 'string' || !service.configuration.getProjectGrant(String(task.projectId))?.authorized ||
+        !['received', 'running', 'snapshot-ready'].includes(String(task.status)) || task.stopRequested || task.releaseRequested) return;
+    return { peer: task.targetDeviceId, taskId: task.id, detailActive: input.detailActive };
+  };
 
   function watchMetrics(sender: WebContents) {
     if (metricsWatch?.sender === sender) return;
@@ -188,18 +280,13 @@ export function registerRemoteTerminalIpc(
 
     const refresh = () => {
       if (metricsWatch?.sender !== sender) return;
-      const input = metricsInput;
-      const proxy = input ? getProxy(input.dispatchId) : undefined;
-      const task = proxy?.hubTaskId ? service.getTask(proxy.hubTaskId) : undefined;
-      if (!input || owner.isDestroyed() || !owner.isVisible() || owner.isMinimized() ||
-          !task || task.sourceDeviceId !== service.getStatus().deviceId ||
-          task.targetDeviceId !== proxy?.targetDeviceId || task.attemptId !== proxy?.attemptId ||
-          typeof task.targetDeviceId !== 'string' ||
-          !['received', 'running', 'snapshot-ready'].includes(String(task.status)) || task.stopRequested || task.releaseRequested) {
-        service.deviceMetrics.watch();
+      const task = metricsTask();
+      if (!task || sender.id !== mainWindowId() || owner.isDestroyed()) {
+        stop();
         return;
       }
-      service.deviceMetrics.watch({ peer: task.targetDeviceId, taskId: task.id, detailActive: input.detailActive });
+      if (!owner.isVisible() || owner.isMinimized()) service.deviceMetrics.watch();
+      else service.deviceMetrics.watch(task);
     };
     const navigation = (event: { isMainFrame: boolean; isSameDocument: boolean }) => {
       if (event.isMainFrame && !event.isSameDocument) stop();
@@ -208,10 +295,12 @@ export function registerRemoteTerminalIpc(
       if (metricsWatch?.sender !== sender) return;
       metricsWatch = undefined;
       metricsInput = undefined;
+      unsubscribe();
       owner.off('hide', refresh).off('minimize', refresh).off('show', refresh).off('restore', refresh).off('closed', stop);
       sender.off('render-process-gone', stop).off('destroyed', stop).off('did-start-navigation', navigation);
       service.deviceMetrics.watch();
     };
+    const unsubscribe = service.subscribe(refresh);
     metricsWatch = { sender, stop, refresh };
     owner.on('hide', refresh).on('minimize', refresh).on('show', refresh).on('restore', refresh).once('closed', stop);
     sender.once('render-process-gone', stop).once('destroyed', stop).on('did-start-navigation', navigation);
@@ -225,27 +314,25 @@ export function registerRemoteTerminalIpc(
   handleSecure('collaboration:remote-worker-control', {
     authorize: authorizeMetrics,
     schema: z.discriminatedUnion('operation', [
-      z.object({ dispatchId, operation: z.literal('supplement'), text: z.string().trim().min(1).max(6000) }).strict(),
-      z.object({ dispatchId, operation: z.enum(['stop', 'release']) }).strict(),
+      z.object({ dispatchId, attemptId: dispatchId, operation: z.literal('supplement'), text: z.string().trim().min(1).max(6000) }).strict(),
+      z.object({ dispatchId, attemptId: dispatchId, operation: z.enum(['stop', 'release']) }).strict(),
     ]),
     async handler(input) {
+      const location = getProxy(input.dispatchId);
       const task = outgoingTask(service, input.dispatchId);
-      if (!task || typeof task.attemptId !== 'string') throw new Error('找不到此远端任务。');
-      if (input.operation === 'supplement' &&
-          (!['running', 'snapshot-ready'].includes(String(task.status)) || task.stopRequested || task.releaseRequested)) {
-        throw new Error('远端任务当前不可接收追问。');
-      }
-      await service.send('task.control', {
-        taskId: task.id, attemptId: task.attemptId, operation: input.operation,
-        ...(input.operation === 'supplement' ? { text: input.text, controlEpoch: Number(task.controlEpoch ?? 0) } : {}),
-      });
+      if (!location || location.hubTaskId !== task?.id || location.targetDeviceId !== task?.targetDeviceId ||
+          location.attemptId !== input.attemptId) throw new Error('远端任务位置或尝试已变化。');
+      await controlOutgoingTask(service, input.dispatchId, input.operation, undefined,
+        input.operation === 'supplement' ? input.text : undefined, input.attemptId);
       return { ok: true };
     },
   });
   const workerTask = (id: string) => {
     const proxy = getProxy(id);
     const task = proxy?.hubTaskId ? service.getTask(proxy.hubTaskId) : undefined;
-    if (!task || task.transport !== 'peer' || task.attemptId !== proxy?.attemptId ||
+    if (!service.getStatus().connected) throw new Error('正在等待 Hub 重新连接…');
+    if (!task || !service.configuration.getProjectGrant(String(task.projectId))?.authorized ||
+        task.transport !== 'peer' || task.attemptId !== proxy?.attemptId ||
         task.sourceDeviceId !== service.getStatus().deviceId || task.targetDeviceId !== proxy?.targetDeviceId ||
         typeof task.attemptId !== 'string' || typeof task.targetDeviceId !== 'string') throw new Error('找不到远端无头会话。');
     return { id: task.id, attemptId: task.attemptId, target: task.targetDeviceId,
@@ -254,7 +341,7 @@ export function registerRemoteTerminalIpc(
   };
 
   handleSecure('collaboration:device-metrics-watch', {
-    authorize: authorizeMetrics, schema: z.object({ dispatchId, detailActive: z.boolean() }).strict().nullable(),
+    authorize: authorizeMetrics, schema: z.object({ dispatchId, attemptId: dispatchId, detailActive: z.boolean() }).strict().nullable(),
     handler(input, { sender }) {
       if (!input) { metricsWatch?.stop(); return; }
       watchMetrics(sender);
@@ -271,7 +358,8 @@ export function registerRemoteTerminalIpc(
   });
   handleSecure('collaboration:device-metrics-latest', {
     authorize: authorizeMetrics, schema: z.object({ deviceId: z.string().min(1).max(80) }).strict(),
-    handler: ({ deviceId }) => service.deviceMetrics.latest(deviceId),
+    handler: ({ deviceId }, { sender }) => metricsWatch?.sender === sender && metricsTask()?.peer === deviceId
+      ? service.deviceMetrics.latest(deviceId) : undefined,
   });
 
   handleSecure('collaboration:worker-view', {
@@ -312,7 +400,10 @@ export function registerRemoteTerminalIpc(
     authorize: authorizeMetrics, schema: z.object({ dispatchId: z.string().min(1).max(160), viewerId: id }).strict(),
     handler({ dispatchId, viewerId }, event) {
       const proxy = getProxy(dispatchId);
-      if (!proxy) throw new Error('找不到远端任务。');
+      const task = proxy?.hubTaskId ? outgoingTask(service, proxy.hubTaskId) : undefined;
+      if (!proxy || !task || !service.configuration.getProjectGrant(String(task.projectId))?.authorized) {
+        throw new Error('找不到此远端任务或项目授权已撤销。');
+      }
       const sender = event.sender.id;
       if ([...viewers.values()].filter(entry => entry.sender === sender).length >= 4) {
         throw new Error('只读终端窗口已达上限。');

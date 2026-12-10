@@ -40,10 +40,12 @@ export interface StageWindow {
   title: string;
   remote?: {
     dispatchId: string;
+    attemptId: string;
     projectRoot: string;
     taskId?: string;
     ended?: boolean;
     released?: boolean;
+    availability?: 'waiting' | 'revoked';
     deviceId: string;
     deviceName: string;
     mode: 'headless' | 'pty';
@@ -268,8 +270,15 @@ class StageWindowStore {
 
   setRemoteStatus(dispatchId: string, ended: boolean, released: boolean) {
     const win = this.state.windows.find(item => item.remote?.dispatchId === dispatchId);
-    if (!win?.remote || (win.remote.ended === ended && win.remote.released === released)) return;
-    const remote = { ...win.remote, ended, released };
+    if (!win?.remote || (!win.remote.availability && win.remote.ended === ended && win.remote.released === released)) return;
+    const remote = { ...win.remote, ended, released, availability: undefined };
+    this.update({ windows: this.state.windows.map(item => item.id === win.id ? { ...item, remote } : item) }, false);
+  }
+
+  setRemoteAvailability(dispatchId: string, availability: 'waiting' | 'revoked') {
+    const win = this.state.windows.find(item => item.remote?.dispatchId === dispatchId);
+    if (!win?.remote || win.remote.availability === availability) return;
+    const remote = { ...win.remote, availability };
     this.update({ windows: this.state.windows.map(item => item.id === win.id ? { ...item, remote } : item) }, false);
   }
 

@@ -258,9 +258,9 @@ export function AgentSessionView({
 
   const send = useStableCallback(async (text: string, attachments: AgentTurnAttachment[] = [], options?: { freshContext?: boolean }) => {
     if (remote) {
-      if (!alive || !text.trim() || attachments.length) return false;
+      if (!win.remote || !alive || !text.trim() || attachments.length) return false;
       return run('send', () => window.vibeMeet.collaboration.controlRemoteWorker({
-        dispatchId: remote.dispatchId, operation: 'supplement', text,
+        dispatchId: remote.dispatchId, attemptId: win.remote!.attemptId, operation: 'supplement', text,
       }));
     }
     if (sessionId) {
@@ -312,7 +312,7 @@ export function AgentSessionView({
 
   const stop = () => {
     if (remote) {
-      void run('stop', () => window.vibeMeet.collaboration.controlRemoteWorker({ dispatchId: remote.dispatchId, operation: 'stop' }));
+      void run('stop', () => window.vibeMeet.collaboration.controlRemoteWorker({ dispatchId: remote.dispatchId, attemptId: win.remote!.attemptId, operation: 'stop' }));
       return;
     }
     if (sessionId) {

@@ -20,6 +20,7 @@ export function buildSwarmCoordinatorInstructions(session: SwarmSession, availab
     `Repository: ${session.repoRootPath} (target branch ${session.targetBranch}). Installed member CLIs: ${availableClis.join(', ') || '(none)'}.`,
     memberCeilingGuidance(session),
     '',
+    'When the person explicitly requests remote placement and cross-device execution is enabled, call swarm(action="status"), check remoteDevices for an online device with a free slot and the required agent, then pass its actual remoteDeviceId to swarm add.',
     'Tools (Swarm MCP): `swarm` (status | plan | add | kill | approve_plan | grant), `post_message`, `read_board`, `board_wait`.',
     '',
     'How a Swarm runs:',

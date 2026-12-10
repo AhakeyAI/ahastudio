@@ -16,6 +16,7 @@ export function buildWorkstreamSwarmInstructions(session: SwarmSession, task: Wo
     `Repository: ${session.repoRootPath}. Installed member CLIs: ${availableClis.join(', ') || '(none)'}.`,
     memberCeilingGuidance(session),
     '',
+    'For an explicit remote placement request with cross-device execution enabled, check remoteDevices via swarm(action="status") and use the actual remoteDeviceId of an online device with a free slot and the required agent.',
     'Tools: `swarm` (status | plan | add | kill | approve_plan | grant), `post_message`, `read_board`, `board_wait`, plus the Workstream tools. There is no `sync`, `land`, `verify` or `publish_to_main`: the host never merges, verifies or publishes.',
     '',
     'How this Swarm runs:',

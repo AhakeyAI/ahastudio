@@ -14,6 +14,7 @@ async function run() {
   const { WebRtcBridgeHost } = await import('../../dist-electron/collaboration/webrtc-bridge-host.js');
   const { RemoteWorkerHost } = await import('../../dist-electron/collaboration/remote-worker-host.js');
   const { RemoteSwarmDispatch } = await import('../../dist-electron/collaboration/remote-swarm-dispatch.js');
+  const { controlOutgoingTask, listOutgoingTasks } = await import('../../dist-electron/collaboration/remote-task-view.js');
   const { appendFile } = require('node:fs/promises');
   const bridge = new WebRtcBridgeHost();
   let broken = false;
@@ -27,6 +28,7 @@ async function run() {
   peers.onControl((id, bytes) => incoming.push({ id, data: Buffer.from(bytes).toString('base64') }));
   let metricsRequests = 0;
   let mailboxWrites = 0;
+  const mailboxControls = [];
   let burnedBundles = 0;
   let bundleWrites = 0;
   const service = new CollaborationService({
@@ -40,7 +42,11 @@ async function run() {
     async fetch(url, options) {
       if (String(url).endsWith('/commands') && typeof options?.body === 'string' &&
           JSON.parse(options.body).action === 'device.metrics') metricsRequests++;
-      if (String(url).endsWith('/mailbox/send') && options?.method === 'POST') mailboxWrites++;
+      if (String(url).endsWith('/mailbox/send') && options?.method === 'POST') {
+        mailboxWrites++;
+        const { envelope } = JSON.parse(options.body);
+        if (envelope.kind === 'dispatch.control') mailboxControls.push(envelope);
+      }
       if (String(url).endsWith('/git-bundles') && options?.method === 'POST') bundleWrites++;
       const response = await fetch(url, options);
       if (/\/git-bundles\/[^/]+\/ack$/.test(String(url)) && response.ok) burnedBundles++;
@@ -83,6 +89,7 @@ async function run() {
       async close() { stopped = true; events.onExit(); },
     };
   });
+  let importPause;
   const cases = {
     connect: (...args) => service.connect(...args),
     disconnect: () => service.disconnect(),
@@ -105,7 +112,43 @@ async function run() {
     reply: (taskId, attemptId, reply) => service.sendPeerWorkerRuntime(taskId, attemptId, 'worker.runtime.reply', { reply }),
     relayCounts: () => ({ mailboxWrites, burnedBundles }),
     bundleWrites: () => bundleWrites,
+    mailboxControls: () => mailboxControls,
+    pausePeerDelivery() {
+      const current = service.peerContext.bind(service);
+      service.peerContext = () => {
+        const context = current();
+        return context && { ...context, generation: undefined };
+      };
+    },
+    taskOutbox: taskId => service.peerControl.data.peerOutbox.filter(row => row.scope.startsWith('task:' + taskId + ':')),
     projects: () => service.getSnapshot()?.entities.project ?? [],
+    createProject: config => service.send('project.create', { config }),
+    outgoing: () => listOutgoingTasks(service, id => dispatch.importStatus(id)),
+    pauseAfterResultFetch() {
+      const original = dispatch.importResult.bind(dispatch);
+      const gate = importPause = { reached: false, resume: Promise.withResolvers(), done: Promise.withResolvers() };
+      dispatch.importResult = (...args) => {
+        dispatch.importResult = original;
+        const validate = args[4];
+        let checks = 0;
+        args[4] = async () => {
+          if (++checks === 3) {
+            gate.reached = true;
+            await gate.resume.promise;
+          }
+          await validate();
+        };
+        return original(...args).finally(() => gate.done.resolve());
+      };
+    },
+    resultFetchPaused: () => importPause?.reached,
+    async resumeResultFetch() {
+      importPause.resume.resolve();
+      await importPause.done.promise;
+    },
+    grant: id => service.configuration.getProjectGrant(id),
+    revoke: id => service.configuration.revokeProject(id),
+    releaseChecked: (id, attemptId) => controlOutgoingTask(service, id, 'release', undefined, undefined, attemptId),
     authorize: (id, cwd) => service.configuration.authorizeProject(id, cwd, true, true),
     supplement: (id, text) => dispatch.operate(id, 'supplement', undefined, text),
     release: (taskId, attemptId) => service.send('task.control', { taskId, attemptId, operation: 'release' }),
@@ -126,6 +169,7 @@ async function run() {
       }
     }
   } finally {
+    importPause?.resume.resolve();
     await Promise.all([workers.close(), dispatch.close()]);
     await service.close();
     app.quit();

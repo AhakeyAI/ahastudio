@@ -376,6 +376,16 @@ html.handheld .workspace-right-panel .wrp-target-trigger { height: auto; min-hei
   margin-top: 5px;
 }
 .device-resource-badge { font-size: 10px; color: var(--wrp-muted); white-space: nowrap; }
+.wrp-private-repository {
+  flex: none;
+  display: grid;
+  gap: 6px;
+  padding: 8px 12px;
+  border-top: 1px solid var(--wrp-line);
+}
+.wrp-private-repository label { display: grid; gap: 4px; }
+.wrp-private-repository input { min-width: 0; }
+.wrp-private-repository button { justify-self: start; }
 .remote-task-list { flex: none; overflow-y: auto; max-height: 24%; }
 .remote-task-row { display: flex; flex-shrink: 0; align-items: center; justify-content: space-between; gap: 6px; padding: 4px 8px; }
 .remote-task-summary { min-width: 0; display: flex; flex-direction: column; align-items: flex-start; }

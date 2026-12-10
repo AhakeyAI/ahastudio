@@ -49,7 +49,7 @@ export interface GitCommandOptions {
   timeoutMs?: number;
   maxBytes?: number;
   readOnly?: boolean;
-  env?: Record<string, string>;
+  env?: Record<string, string | undefined>;
   signal?: AbortSignal;
 }
 

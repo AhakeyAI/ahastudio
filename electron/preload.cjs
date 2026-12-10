@@ -117,6 +117,9 @@ const api = {
     },
   },
   collaboration: {
+    setRepositoryDirectory: (cwd) => ipcRenderer.invoke('collaboration:repository-directory', cwd),
+    getRepositorySetup: (cwd) => ipcRenderer.invoke('collaboration:repository-setup', cwd),
+    createPrivateRepository: (input) => ipcRenderer.invoke('collaboration:create-private-repository', input),
     prepareLocalProject: () => ipcRenderer.invoke('collaboration:prepare-local-project'),
     listRemoteTasks: () => ipcRenderer.invoke('collaboration:list-remote-tasks'),
     controlRemoteWorker: (input) => ipcRenderer.invoke('collaboration:remote-worker-control', input),

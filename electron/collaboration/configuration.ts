@@ -7,8 +7,9 @@ import { DEFAULT_MAX_ACTIVE_WORKERS } from './types.js';
 import { requireGitHubLogin, runGitHubCli, type GitHubCli } from './github-cli.js';
 import { HubHttpError, type HubConnection, type HubLink } from './connection.js';
 import { inspectProjectMount, sameProjectPath, sameRepositoryIdentity, type ProjectMount } from './local-project-access.js';
+import { discardProjectSupplements } from './peer-dispatch-state.js';
 import type { StableRepositoryIdentity } from './project-identity.js';
-import type { HubEntity, HubSnapshot } from './protocol.js';
+import { isSupplementCommand, type HubEntity, type HubSnapshot } from './protocol.js';
 import type { AutoPrepareSettings, CollaborationState, DeviceConfig, LocalDevice, PreparationState, ProjectAuthorization } from './state.js';
 import type { RepositoryIdentity } from './types.js';
 
@@ -247,6 +248,14 @@ export class CollaborationConfiguration {
         revision: this.nextBindingRevision(projectId, device!),
         pendingReport: randomUUID(),
       };
+      device!.outbox = device!.outbox?.filter(({ command, supplementProjectId }) => {
+        if (!isSupplementCommand(command)) return true;
+        // Older outboxes did not store the project. Retire entries whose source task can no longer be identified.
+        const owner = supplementProjectId ?? device!.snapshot?.entities.task.find(task =>
+          task.id === command.payload.taskId && task.sourceDeviceId === device!.deviceId)?.projectId;
+        return typeof owner === 'string' && owner !== projectId;
+      });
+      discardProjectSupplements(device!, projectId);
       if (prepared) {
         prepared.status = 'revoked';
         prepared.reason = '用户已撤销自动授权。';

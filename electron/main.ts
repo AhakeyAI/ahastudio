@@ -41,7 +41,8 @@ import { getDefaultWorkspaceStateStore } from './persistence/workspace-state-sto
 import { CollaborationService } from './collaboration/service.js';
 import { DevicePeerManager } from './collaboration/device-peer-manager.js';
 import { WebRtcBridgeHost } from './collaboration/webrtc-bridge-host.js';
-import { registerCollaborationIpc, registerRemoteTerminalIpc } from './ipc/collaboration.js';
+import { initializeLocalCollaborationRepository } from './collaboration/repository-creation.js';
+import { registerCollaborationIpc, registerPrivateRepositoryIpc, registerRemoteTerminalIpc } from './ipc/collaboration.js';
 import { outgoingLocation } from './collaboration/remote-task-view.js';
 import { RemoteWorkerHost, remoteWorkerClis } from './collaboration/remote-worker-host.js';
 import { RemoteSwarmDispatch } from './collaboration/remote-swarm-dispatch.js';
@@ -406,10 +407,13 @@ app.whenReady().then(async () => {
       }
       throw new Error('此智能体没有可用远端驱动。');
     });
+  let refreshRemoteAgents = () => {};
+  const crossDeviceEnabled = () => getSettings().orchestration?.defaultCrossDevice === true;
   const remoteSwarm = new RemoteSwarmDispatch(collaboration, join(app.getPath('userData'), 'remote-review'),
-    () => getSettings().orchestration?.defaultCrossDevice === true);
+    crossDeviceEnabled, () => refreshRemoteAgents());
   registerCollaborationIpc(collaboration, () => ipcCtx.liveWindow()?.webContents.id ?? null, settingsWindowSenderId,
     () => remoteSwarm.listDevices());
+  registerPrivateRepositoryIpc(ipcCtx.liveWindow);
   registerRemoteTerminalIpc(collaboration, () => ipcCtx.liveWindow()?.webContents.id ?? null,
     id => outgoingLocation(collaboration, id), undefined, id => remoteSwarm.importStatus(id));
   const savedCollaboration = getSettings().collaboration;
@@ -523,6 +527,11 @@ app.whenReady().then(async () => {
   const swarmService = new SwarmService({
     store: swarmStore,
     remote: remoteSwarm,
+    prepareRepository: async cwd => {
+      if (!crossDeviceEnabled()) return false;
+      await initializeLocalCollaborationRepository(cwd);
+      return true;
+    },
     launchDriver: createSwarmDriverLauncher({ mcpServerPath: swarmMcpServerPath, nodePath: resolveBinaryFromPath('node') ?? 'node' }),
     endpointUrl: () => swarmHttp.url,
     availableClis: swarmAvailableClis,
@@ -534,10 +543,11 @@ app.whenReady().then(async () => {
     autoCleanup: () => swarmSettings().swarmAutoCleanup !== false,
   });
   swarmHttp = new SwarmHttpServer(swarmService);
-  const stopRemoteAgentRefresh = collaboration.subscribe(() => {
+  refreshRemoteAgents = () => {
     workstreamService?.refreshRemoteAgents();
     swarmService.refreshRemoteMembers();
-  });
+  };
+  const stopRemoteAgentRefresh = collaboration.subscribe(refreshRemoteAgents);
   let swarmEndpointReady = false;
   try {
     await swarmHttp.listen();

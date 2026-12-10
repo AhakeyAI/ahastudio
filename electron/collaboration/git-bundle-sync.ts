@@ -132,7 +132,7 @@ export async function createGitBundle(cwd: string, id: string, want: string, hav
 
 export async function receiveGitBundle(
   bytes: Uint8Array, manifest: GitBundleManifest, identity: StableRepositoryIdentity,
-  destination: string, mounted: boolean, stillAuthorized: () => boolean,
+  destination: string, mounted: boolean, stillAuthorized: () => boolean, validateTarget?: () => Promise<void>,
 ) {
   const { id, want, purpose, base } = manifest;
   const oidLength = identity.objectFormat === 'sha256' ? 64 : 40;
@@ -165,6 +165,7 @@ export async function receiveGitBundle(
     const roots = await git(staged, ['rev-list', '--max-parents=0', want], isolated);
     if (roots !== identity.initialCommit) throw new Error('Git bundle 与授权项目血缘不符。');
     if (base) await verifyResultAncestry(staged, base, want, alternate);
+    if (validateTarget) await validateTarget();
     if (!stillAuthorized()) throw new Error('Git bundle 项目授权已变更。');
     const tracking = purpose === 'base' ? 'refs/aha/collaboration/baseline' : bundleResultRef(manifest.taskId!);
     if (mounted) {

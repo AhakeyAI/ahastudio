@@ -45,6 +45,7 @@ import { SwarmPanel, type SwarmPanelTab, type WorkstreamPanelRequest } from './s
 import { WorkstreamTaskDetailTab } from './workstream/WorkstreamTaskDetailTab';
 import { WorkspaceFilesPanel } from './WorkspaceFilesPanel';
 import { RemoteTaskList } from './RemoteTaskList';
+import { PrivateRepositoryAction } from './PrivateRepositoryAction';
 import './workspace-right-panel.css';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger, SpinnerFrame } from './ui';
 
@@ -183,6 +184,7 @@ export function WorkspaceRightPanel({
   workstreamNavRequest,
   onConsumeWorkstreamNavRequest,
   activeSessionId,
+  projectRoot,
   cwd,
   tab,
   onTabChange,
@@ -206,6 +208,7 @@ export function WorkspaceRightPanel({
   /** The conversation in the middle column, so Swarm shows the Swarm it coordinates. */
   activeSessionId?: string;
   cwd: string | undefined;
+  projectRoot?: string;
   tab: RightPanelTab;
   onTabChange: (tab: RightPanelTab) => void;
   width: number;
@@ -474,7 +477,16 @@ export function WorkspaceRightPanel({
     if (!swarmRequest) return;
     if (lastConsumedSwarmNonceRef.current === swarmRequest.nonce) return;
     lastConsumedSwarmNonceRef.current = swarmRequest.nonce;
-    if (swarmRequest.swarmId) setRequestedSwarm(swarmRequest.swarmId);
+    setRequestedSwarm(swarmRequest.swarmId ?? null);
+    const snapshot = workstreamClient.getSnapshot().snapshot;
+    const workstream = snapshot?.workstreams.find(ws =>
+      swarmRequest.swarmId && ws.swarmSessionIds.includes(swarmRequest.swarmId));
+    if (workstream && !swarmRequest.memberId) {
+      if (workstream.id !== snapshot?.activeWorkstreamId) {
+        void workstreamClient.setActive(workstream.id);
+      }
+      setSwarmSubTab('board');
+    }
     if (swarmRequest.swarmId && swarmRequest.memberId) openSwarmMember(swarmRequest.swarmId, swarmRequest.memberId);
     else setActiveDetailKey(null);
     onConsumeSwarmRequestRef.current?.(swarmRequest.nonce);
@@ -483,6 +495,7 @@ export function WorkspaceRightPanel({
   useEffect(() => {
     if (!workstreamNavRequest) return;
     if (lastConsumedNavNonceRef.current === workstreamNavRequest.nonce) return;
+    setRequestedSwarm(null);
     lastConsumedNavNonceRef.current = workstreamNavRequest.nonce;
     onConsumeNavRequestRef.current?.(workstreamNavRequest.nonce);
     const snap = workstreamClient.getSnapshot().snapshot;
@@ -612,6 +625,9 @@ export function WorkspaceRightPanel({
   }, [openTools]);
 
   const selectTool = (id: RightPanelToolId) => {
+    if (requestedSwarm && !wsState.snapshot?.workstreams.some(ws => ws.swarmSessionIds.includes(requestedSwarm))) {
+      setRequestedSwarm(null);
+    }
     setOpenTools((prev) => openTool(prev, id));
     setActiveDetailKey(null);
     const { view, sub } = viewForTool(id);
@@ -840,6 +856,7 @@ export function WorkspaceRightPanel({
           cwd={cwd}
           activeSessionId={activeSessionId}
           requestedSwarmId={requestedSwarm}
+          onBackToWorkstreams={() => setRequestedSwarm(null)}
           activeTab={swarmSubTab}
           onActiveTabChange={setSwarmSubTab}
           workstreamRequest={panelRequest}
@@ -1168,7 +1185,10 @@ export function WorkspaceRightPanel({
           </div>
         )}
       </div>
-      {tab === 'swarm' && <RemoteTaskList cwd={cwd} onNotify={onNotify} />}
+      {(tab === 'changes' || tab === 'files') && !targetMode && projectRoot && (
+        <PrivateRepositoryAction key={projectRoot} cwd={projectRoot} token={token} onNotify={onNotify} onPushed={refresh} />
+      )}
+      <RemoteTaskList cwd={projectRoot ?? cwd} onNotify={onNotify} />
       {resources}
     </aside>
   );

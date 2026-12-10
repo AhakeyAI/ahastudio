@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { HubHttpError } from './connection.js';
-import { peerTaskScope, type PeerCapabilities, type PeerControlState, type PeerControlTransport } from './peer-control-transport.js';
-import { assertHubCommand, commandContent, type HubCommand, type HubEntity, type PeerEnvelope } from './protocol.js';
+import type { LocalDevice } from './state.js';
+import { peerTaskScope, skipPeerControl, type PeerCapabilities, type PeerControlState, type PeerControlTransport } from './peer-control-transport.js';
+import { assertHubCommand, commandContent, isSupplementCommand, type HubCommand, type HubEntity, type PeerEnvelope } from './protocol.js';
 
 type DispatchCommand = { command: HubCommand; taskId: string; attemptId: string; at: number };
 const terminal = new Set(['stopped', 'released', 'failed', 'rejected']);
@@ -17,6 +18,25 @@ const kindFor = (command: HubCommand) => {
     default: return undefined;
   }
 };
+
+export function peerSupplement(envelope: PeerEnvelope): DispatchCommand | undefined {
+  if (envelope.kind !== 'dispatch.control') return;
+  const payload = envelope.payload as Partial<DispatchCommand> | undefined;
+  if (payload?.command && isSupplementCommand(payload.command)) {
+    return payload as DispatchCommand;
+  }
+}
+
+export function discardProjectSupplements(device: LocalDevice, projectId: string) {
+  const peer = device.peerControl;
+  if (!peer) return;
+  peer.peerOutbox = peer.peerOutbox.map(envelope => {
+    const supplement = peerSupplement(envelope);
+    const task = supplement && peer.tasks[supplement.taskId];
+    return envelope.fromDeviceId === device.deviceId && task?.projectId === projectId
+      ? skipPeerControl(envelope) : envelope;
+  });
+}
 
 function reject(code: string, status = 409): never { throw new HubHttpError(status, code); }
 function digest(command: HubCommand) {
@@ -41,7 +61,7 @@ export function getPeerDispatch(data: PeerControlState | undefined, command: Hub
   return data && kindFor(command) ? entityFor(data, command) : undefined;
 }
 
-export function queuePeerDispatch(transport: PeerControlTransport, command: HubCommand) {
+export function queuePeerDispatch(transport: PeerControlTransport, command: HubCommand, authorize?: (task: HubEntity) => void) {
   const kind = kindFor(command);
   if (!kind) throw new Error('无效的跨设备任务操作');
   return transport.transaction((draft, ctx, enqueue) => {
@@ -53,6 +73,7 @@ export function queuePeerDispatch(transport: PeerControlTransport, command: HubC
     }
     const task = entityFor(draft, command);
     if (command.action !== 'dispatch.create' && !task) reject('TASK_NOT_FOUND', 404);
+    if (task) authorize?.(task);
     const target = task ? String(task.sourceDeviceId === ctx.deviceId ? task.targetDeviceId : task.sourceDeviceId) :
       String(command.payload.targetDeviceId);
     const input: DispatchCommand = { command, taskId: task?.id ?? randomUUID(),
@@ -127,7 +148,8 @@ function apply(draft: PeerControlState, input: DispatchCommand, actor: string, p
     draft.tasks[taskId] = result;
   } else {
     const task = draft.tasks[taskId];
-    if (!task || task.attemptId !== attemptId || entityFor(draft, command)?.id !== taskId) reject('OBSOLETE_ATTEMPT');
+    if (!task || task.attemptId !== attemptId || entityFor(draft, command)?.id !== taskId ||
+        (action === 'task.control' && p.attemptId !== attemptId)) reject('OBSOLETE_ATTEMPT');
     const origin = task.sourceDeviceId === actor && task.targetDeviceId === peer;
     const executor = task.targetDeviceId === actor && task.sourceDeviceId === peer;
     const originOnly = ['task.control', 'approval.decide', 'dispatch.cancel'].includes(action);
@@ -142,7 +164,7 @@ function apply(draft: PeerControlState, input: DispatchCommand, actor: string, p
       else if (action === 'task.receipt') {
         if (task.status !== 'offered') reject('DISPATCH_NOT_OFFERED');
         Object.assign(result, { status: 'received', receivedAt: at, bindingRevision: p.bindingRevision });
-      } else event(result, p, at);
+      } else event(result, p, at, command.requestId);
       draft.tasks[taskId] = result;
       if (result.stopRequested || result.releaseRequested || terminal.has(String(result.status))) {
         for (const [id, item] of Object.entries(draft.terminalWatches ?? {})) {
@@ -182,7 +204,7 @@ function control(task: HubEntity, { action, requestId, payload: p }: HubCommand)
   }];
 }
 
-function event(task: HubEntity, p: Record<string, unknown>, at: number): void {
+function event(task: HubEntity, p: Record<string, unknown>, at: number, requestId: string): void {
   const status = String(p.status);
   const followups = task.pendingFollowups as Array<Record<string, unknown>>;
   const delivered = p.deliveredFollowupIds as string[] | undefined;
@@ -236,6 +258,7 @@ function event(task: HubEntity, p: Record<string, unknown>, at: number): void {
       task.snapshots = [...snapshots, { attemptId: task.attemptId, snapshotOid: p.snapshotOid,
         baseCommit: p.baseCommit, branch: p.branch }].slice(-32);
     }
+    task.snapshotReceiptId = requestId;
     delete task.deliveryError;
   }
   if (status === 'stopped' && !task.stopRequested) task.stopReason = 'authorization-revoked';

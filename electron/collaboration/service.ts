@@ -10,7 +10,7 @@ import type { DevicePeerManager } from './device-peer-manager.js';
 import type { DirectTransportProvider, TransportPathKind } from './peer-data-channel.js';
 import { HubConnection, HubHttpError, hubRequest, normalizeHubUrl, WEBRTC_FEATURE, type HubLink, type StreamNotice } from './connection.js';
 import { encryptDeviceCredential, decryptDeviceCredential, LocalCredentialError } from './device-credential.js';
-import { DEVICE_METRICS_MAX_BYTES, validDeviceMetrics, assertHubCommand, assertHubSnapshot, commandContent, PEER_CONTROL_FEATURE, type EncryptedSignal, type PeerSignal,
+import { DEVICE_METRICS_MAX_BYTES, validDeviceMetrics, assertHubCommand, assertHubSnapshot, commandContent, isSupplementCommand, PEER_CONTROL_FEATURE, type EncryptedSignal, type PeerSignal,
   type HubCommand, type HubEntity, type HubSnapshot } from './protocol.js';
 import { CollaborationState, type DeviceConfig, type DispatchCancellation } from './state.js';
 import { CollaborationConfiguration } from './configuration.js';
@@ -18,10 +18,11 @@ import { runGitHubCli, type GitHubCli } from './github-cli.js';
 import { RepositoryPreparer } from './repository-preparer.js';
 import { cloneRepository, type RepositoryClone } from './repository-preparation.js';
 import { PeerControlTransport, peerTaskScope, type PeerControlContext } from './peer-control-transport.js';
-import { applyPeerDispatch, getPeerDispatch, peerTaskSlots, queuePeerDispatch } from './peer-dispatch-state.js';
+import { applyPeerDispatch, getPeerDispatch, peerSupplement, peerTaskSlots, queuePeerDispatch } from './peer-dispatch-state.js';
 import { applyPeerWorkerRuntime, runtimeTarget, type RuntimeKind } from './peer-worker-runtime.js';
 import { GIT_BUNDLE_FEATURE, HUB_BUNDLE_CHUNK, type BundleSpec, type GitBundleManifest } from './git-bundle-sync.js';
 import { GitBundleTransport, hubBundlePartCount } from './git-bundle-transport.js';
+import { assertOutgoingSupplement, outgoingTask } from './remote-task-view.js';
 import { inspectProjectMount } from './local-project-access.js';
 import type { StableRepositoryIdentity } from './project-identity.js';
 
@@ -93,7 +94,7 @@ interface ServiceOptions {
   bundleRoot?: string;
 }
 
-type BundleResultTarget = (peer: string, spec: BundleSpec) => { path: string; current(): boolean } | undefined;
+type BundleResultTarget = (peer: string, spec: BundleSpec) => Promise<{ path: string; current(): boolean; validate(): Promise<void> } | undefined>;
 
 function registrationConfig(): DeviceConfig {
   return {
@@ -298,6 +299,22 @@ export class CollaborationService {
       this.projected.entities.device.some(row => row.id === deviceId && row.gitBundle === true && !row.revoked);
   }
 
+  getDispatchSource(requestId: unknown) {
+    const sources = this.key ? this.state.device(this.key)?.dispatchSources : undefined;
+    return typeof requestId === 'string' && sources && Object.hasOwn(sources, requestId) ? sources[requestId] : undefined;
+  }
+
+  async recordDispatchSource(requestId: string, source: NonNullable<ReturnType<CollaborationService['getDispatchSource']>>) {
+    const key = this.key;
+    if (!key || !this.connection?.connectedLink) throw new Error('跨设备协作连接已变化。');
+    await this.state.updateDevice(key, device => {
+      const sources = device!.dispatchSources;
+      const prior = sources && Object.hasOwn(sources, requestId) ? sources[requestId] : undefined;
+      if (prior && JSON.stringify(prior) !== JSON.stringify(source)) throw new Error('派发源目录已变化。');
+      return { ...device!, dispatchSources: { ...sources, [requestId]: source } };
+    });
+  }
+
   setBundleResultTarget(target: BundleResultTarget) {
     this.bundleResultTarget = target;
     return () => { if (this.bundleResultTarget === target) this.bundleResultTarget = undefined; };
@@ -330,10 +347,10 @@ export class CollaborationService {
     const connected = () => this.key === key && Boolean(this.supportsGitBundle(peer)) &&
       this.projected?.entities.project.some(row => row.id === project.id && row.revision === project.revision) === true;
     if (spec.purpose === 'result') {
-      const result = this.bundleResultTarget?.(peer, spec);
-      if (!result?.current()) return;
-      const mount = await inspectProjectMount(project, result.path);
-      return { identity, path: mount.path, mounted: true, current: () => connected() && result.current() };
+      const result = await this.bundleResultTarget?.(peer, spec);
+      if (!result?.current() || !connected()) return;
+      return { identity, path: result.path, mounted: true, validate: result.validate,
+        current: () => connected() && result.current() };
     }
     const grant = this.configuration.getProjectGrant(spec.projectId);
     const current = () => {
@@ -425,6 +442,16 @@ export class CollaborationService {
         row.id === id && row.peerControl === true && !row.revoked) === true,
       isRevoked: id => this.key === key && this.projected?.entities.device.some(row =>
         row.id === id && row.revoked === true) === true,
+      canSend: envelope => {
+        const supplement = peerSupplement(envelope);
+        if (!supplement) return true;
+        const task = outgoingTask(this, supplement.taskId);
+        if (!task || envelope.fromDeviceId !== status.deviceId || task.targetDeviceId !== envelope.toDeviceId ||
+            task.attemptId !== supplement.attemptId || task.attemptId !== supplement.command.payload.attemptId ||
+            task.id !== supplement.command.payload.taskId || envelope.scope !== peerTaskScope(task.id, supplement.attemptId)) return false;
+        try { assertOutgoingSupplement(this, task); return true; }
+        catch { return false; }
+      },
       sendMailbox: envelope => connection.sendMailbox(requireLink(), envelope),
       pollMailbox: after => connection.pollMailbox(requireLink(), after),
       acknowledgeMailbox: cursors => connection.acknowledgeMailbox(requireLink(), cursors),
@@ -573,6 +600,7 @@ export class CollaborationService {
       assertHubCommand(command);
       return this.coalesce(key, command, async () => {
         if (key !== this.key) throw new Error('协作身份已改变');
+        const supplement = isSupplementCommand(command);
         const transport = this.peerControl;
         const legacy = action === 'dispatch.create' && (this.getDispatchCancellation(requestId) ||
           this.projected?.entities.task.some(task => task.requestId === requestId && task.sourceDeviceId === this.status.deviceId));
@@ -584,7 +612,7 @@ export class CollaborationService {
             return { status: 'queued' };
           }
           if (this.key !== key) throw new Error('协作身份已改变');
-          const value = await queuePeerDispatch(transport, command);
+          const value = await queuePeerDispatch(transport, command, supplement ? task => assertOutgoingSupplement(this, task) : undefined);
           if (action === 'dispatch.cancel' && !value.receivedAt) return { status: 'cancelled', requestId: String(payload.requestId) };
           return { status: 'sent', value };
         }
@@ -931,15 +959,23 @@ export class CollaborationService {
     finally { this.scheduleOutbox(); }
   }
 
+  private assertLegacySupplement(command: HubCommand) {
+    const task = outgoingTask(this, String(command.payload.taskId));
+    if (!task || task.attemptId !== command.payload.attemptId) throw new HubHttpError(409, 'OBSOLETE_ATTEMPT');
+    assertOutgoingSupplement(this, task);
+    return String(task.projectId);
+  }
+
   private persistCommand(key: string, command: HubCommand): Promise<void> {
     return this.state.updateDevice(key, device => {
       if (command.action !== 'dispatch.cancel' && (key !== this.key || this.closed)) throw new Error('协作身份已改变');
+      const supplementProjectId = isSupplementCommand(command) ? this.assertLegacySupplement(command) : undefined;
       const outbox = device!.outbox ??= [];
       const existing = outbox.find(item => item.command.requestId === command.requestId);
       if (existing && commandContent(command) !== commandContent(existing.command)) {
         throw new HubHttpError(409, 'REQUEST_ID_CONTENT_CONFLICT');
       }
-      if (!existing) outbox.push({ command, attempted: false });
+      if (!existing) outbox.push({ command, attempted: false, supplementProjectId });
       return device!;
     });
   }
@@ -948,11 +984,24 @@ export class CollaborationService {
     const connection = this.connection;
     const link = connection?.connectedLink;
     if (key !== this.key || !connection || !link) return { status: 'queued' };
-    const pending = this.state.device(key)?.outbox?.find(item => item.command.requestId === command.requestId);
+    const content = commandContent(command);
+    const currentEntry = () => {
+      if (key !== this.key || connection !== this.connection || link !== connection.connectedLink) return;
+      return this.state.device(key)?.outbox?.find(item =>
+        item.command.requestId === command.requestId && commandContent(item.command) === content);
+    };
+    const pending = currentEntry();
     if (!pending) return { status: 'queued' };
+    const supplement = isSupplementCommand(command);
+    const assertSupplement = () => {
+      try { this.assertLegacySupplement(command); }
+      catch { throw new HubHttpError(403, 'DISPATCH_SUPPLEMENT_FORBIDDEN'); }
+    };
     try {
       const cancelTimeout = command.action === 'dispatch.cancel' ? AbortSignal.timeout(2_500) : undefined;
+      if (supplement && pending.attempted) assertSupplement();
       let value = pending.attempted ? await this.readReceipt(connection, link, command, cancelTimeout) : undefined;
+      if (supplement && !currentEntry()) return { status: 'queued' };
       if (!value) {
         if (command.action === 'task.receipt' && this.receiptGuard && !await this.receiptGuard(command)) {
           return { status: 'queued' };
@@ -964,7 +1013,12 @@ export class CollaborationService {
             return device!;
           });
         }
+        if (supplement) {
+          if (!currentEntry()) return { status: 'queued' };
+          assertSupplement();
+        }
         const result = await connection.command(command, link, cancelTimeout) as { value?: unknown };
+        if (supplement && !currentEntry()) return { status: 'queued' };
         value = this.commandResult(command, result?.value);
       }
       if (command.action === 'dispatch.cancel') {
@@ -980,7 +1034,9 @@ export class CollaborationService {
       await this.removeFromOutbox(key, command.requestId);
       return { status: 'sent', value: value as HubEntity };
     } catch (error) {
-      if (command.action === 'dispatch.cancel' || !isPermanent(error)) return { status: 'queued' };
+      if (command.action === 'dispatch.cancel' || !isPermanent(error) || (supplement && !currentEntry())) {
+        return { status: 'queued' };
+      }
       await this.removeFromOutbox(key, command.requestId);
       throw error;
     }

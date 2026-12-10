@@ -49,6 +49,7 @@ export interface PeerControlContext {
   generation?: number;
   acceptsPeer(deviceId: string): boolean;
   isRevoked?(deviceId: string): boolean;
+  canSend?(envelope: PeerEnvelope): boolean;
   sendMailbox(envelope: PeerEnvelope): Promise<void>;
   pollMailbox(after: number): Promise<{ messages: MailboxEntry[]; cursor: number; hasMore: boolean }>;
   acknowledgeMailbox(cursors: number[]): Promise<void>;
@@ -58,6 +59,11 @@ type Enqueue = (toDeviceId: string, scope: string, kind: BusinessKind, payload: 
 type Apply = (draft: PeerControlState, envelope: PeerEnvelope) => boolean;
 const sequenceKey = (peer: string, scope: string) => JSON.stringify([peer, scope]);
 export const peerTaskScope = (taskId: string, attemptId: string) => 'task:' + taskId + ':' + attemptId;
+// An empty dispatch.control is already consumed and acknowledged without applying a task command.
+export function skipPeerControl(envelope: PeerEnvelope): PeerEnvelope {
+  return { ...envelope, id: randomUUID(), payload: {}, encryptedPayload: undefined };
+}
+
 const empty = (): PeerControlState => ({
   peerOutbox: [], nextSeq: {}, appliedSeq: {}, tasks: {}, approvals: {}, capabilities: {}, commands: {},
 });
@@ -273,6 +279,8 @@ export class PeerControlTransport {
     const ctx = this.context();
     if (this.closed || ctx?.generation === undefined) return;
     const outbox = this.data?.peerOutbox ?? [];
+    const queued = new Set(outbox.map(item => item.id));
+    for (const id of this.retryAfter.keys()) if (!queued.has(id)) this.retryAfter.delete(id);
     if (!this.pruning && outbox.some(item => ctx.isRevoked?.(item.toDeviceId))) {
       const removed: string[] = [];
       this.pruning = this.update(ctx, draft => {
@@ -315,9 +323,28 @@ export class PeerControlTransport {
     if (outbox.some(item => ctx.acceptsPeer(item.toDeviceId))) this.kick(RETRY);
   }
 
+  private deliveryContext(ctx: PeerControlContext, envelope: PeerEnvelope) {
+    const current = this.context();
+    if (!this.closed && current?.generation === ctx.generation && current?.key === ctx.key &&
+        current.acceptsPeer(envelope.toDeviceId) && !current.isRevoked?.(envelope.toDeviceId) &&
+        this.data?.peerOutbox.some(item => item.id === envelope.id)) return current;
+  }
+
+  private async skipQueuedControl(ctx: PeerControlContext, envelope: PeerEnvelope) {
+    await this.update(ctx, draft => {
+      const index = draft.peerOutbox.findIndex(item => item.id === envelope.id);
+      if (index !== -1) draft.peerOutbox[index] = skipPeerControl(envelope);
+    });
+    this.retryAfter.delete(envelope.id);
+  }
+
   private async deliver(ctx: PeerControlContext, envelope: PeerEnvelope) {
     this.retryAfter.set(envelope.id, Date.now() + RETRY);
-    if (this.peer.getPeerPath(envelope.toDeviceId) !== 'hub-ws-relay') {
+    const direct = this.peer.getPeerPath(envelope.toDeviceId) !== 'hub-ws-relay';
+    let current = this.deliveryContext(ctx, envelope);
+    if (!current) return;
+    if (current.canSend?.(envelope) === false) return this.skipQueuedControl(ctx, envelope);
+    if (direct) {
       const delivered = await new Promise<boolean>(resolve => {
         const finish = (value: boolean) => {
           if (this.waiting.get(envelope.id) !== finish) return;
@@ -331,10 +358,10 @@ export class PeerControlTransport {
       });
       if (delivered) return;
     }
-    const current = this.context();
-    if (!this.closed && current?.generation === ctx.generation && current?.key === ctx.key &&
-        current.acceptsPeer(envelope.toDeviceId) && !current.isRevoked?.(envelope.toDeviceId) &&
-        this.data?.peerOutbox.some(item => item.id === envelope.id)) await ctx.sendMailbox(envelope);
+    current = this.deliveryContext(ctx, envelope);
+    if (!current) return;
+    if (current.canSend?.(envelope) === false) return this.skipQueuedControl(ctx, envelope);
+    await current.sendMailbox(envelope);
   }
 
   private async poll(ctx: PeerControlContext) {

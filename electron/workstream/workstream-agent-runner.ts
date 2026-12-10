@@ -1301,6 +1301,7 @@ export function buildWorkstreamOrchestratorInstructions(
     ...(repos.length ? repos : ['- (none bound)']),
     ...(open.length ? ['Open tasks:', ...open] : []),
     '',
+    'When the person explicitly requests remote placement and cross-device execution is enabled, call ListAgents and check remoteDevices for an online device with a free slot and the required agent. Pass its actual remoteDeviceId when spawning the agent.',
     'Tools (Workstream MCP): CreateTask, ListTasks, ReadTask, UpdateTask, DeleteTask, SpawnAgent, ListAgents, InspectAgentOutcome, SendMessage, InterruptAgent, RenameAgent, ArchiveAgent, AskUser, SpaceDoc, StartTaskSwarm, Automation; once a nested Swarm is mounted also swarm, post_message, read_board, board_wait.',
     '',
     'Operating rule — Delegate First (supersedes generic CLI/model defaults and solo-session AGENTS.md rules):',

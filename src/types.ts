@@ -477,12 +477,20 @@ export interface VibeMeetApi {
   };
 
   collaboration: {
+    setRepositoryDirectory(cwd: string | null): Promise<void>;
+    getRepositorySetup(cwd: string): Promise<{
+      suggestedName: string;
+      publication?: import('../electron/collaboration/repository-creation').RepositoryPublication;
+    } | null>;
+    createPrivateRepository(input: { cwd: string } & ({ name: string } | { resume: true })): Promise<
+      { ok: true; status: 'cancelled' | 'created' | 'pushed'; url?: string } | { ok: false; error: string }
+    >;
     prepareLocalProject(): Promise<CollaborationSettingsView>;
     listRemoteTasks(): Promise<ReturnType<typeof import('../electron/collaboration/remote-task-view').listOutgoingTasks>>;
-    controlRemoteWorker(input: { dispatchId: string } & ({ operation: 'stop' | 'release' } |
+    controlRemoteWorker(input: { dispatchId: string; attemptId: string } & ({ operation: 'stop' | 'release' } |
       { operation: 'supplement'; text: string })): Promise<{ ok: boolean; error?: string }>;
     getRemoteDeviceName(dispatchId: string): Promise<string | undefined>;
-    watchDeviceMetrics(input: { dispatchId: string; detailActive: boolean } | null): Promise<void>;
+    watchDeviceMetrics(input: { dispatchId: string; attemptId: string; detailActive: boolean } | null): Promise<void>;
     latestDeviceMetrics(deviceId: string): Promise<{ receivedAt: number; snapshot:
       import('../electron/collaboration/protocol.js').DeviceMetricsSnapshot } | undefined>;
     getRemoteWorkerView(dispatchId: string, synchronize?: boolean): Promise<import('../electron/collaboration/peer-worker-runtime.js').RemoteWorkerView>;
@@ -1396,7 +1404,7 @@ export interface SwarmApi {
   start: (opts: { sessionId: string; mode: SwarmMode; objective: string }) => SwarmResult<{ swarmId: string }>;
   unbind: (opts: { sessionId: string }) => SwarmResult;
   approvePlan: (opts: { swarmId: string; proposedAt: string }) => SwarmResult;
-  post: (opts: { swarmId: string; text: string; channel?: string; replyTo?: number }) => SwarmResult<{ seq: number; woke: string[] }>;
+  post: (opts: { swarmId: string; text: string; channel?: string; replyTo?: number }) => SwarmResult<{ seq: number; woke: string[]; skipped: Array<{ target: string; reason: string }> }>;
   memberAction: (opts: { swarmId: string; name: string; action: 'kill'; force?: boolean }) => SwarmResult<{ result: Record<string, unknown> }>;
   memberTimeline: (opts: { swarmId: string; memberId: string }) => SwarmResult<{ timeline: WorkerTimelineSnapshot | null }>;
   onChanged: (cb: (event: { swarmId: string; reason: string }) => void) => () => void;

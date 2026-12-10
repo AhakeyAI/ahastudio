@@ -269,9 +269,10 @@ export class WorkstreamService {
         const state = this.deps.remote.status(agent.remoteTaskId);
         if (!state.status) continue;
         const status = state.status === 'offered' ? 'pending' :
-          state.status === 'received' || state.status === 'running' ? 'running' : 'idle';
-        if (status !== agent.status || state.text !== agent.lastTurnText) {
-          this.store.updateAgent(ws.id, agent.id, { status, lastTurnText: state.text });
+          state.status === 'received' || state.status === 'running' || state.status === 'stop-unconfirmed' ? 'running' : 'idle';
+        const lastError = state.error ?? null;
+        if (status !== agent.status || state.text !== agent.lastTurnText || lastError !== agent.lastError) {
+          this.store.updateAgent(ws.id, agent.id, { status, lastTurnText: state.text, lastError });
         }
       }
     }
@@ -579,6 +580,7 @@ export class WorkstreamService {
         throw error;
       });
       agent = this.store.updateAgent(ws.id, agent.id, { remoteTaskId, status: 'running' });
+      this.refreshRemoteAgents();
       return { agentId: agent.id, handle: agent.handle, taskId: agent.taskId, remoteTaskId, status: agent.status, policy };
     }
     const queued = this.runner.enqueueMessage(ws.id, agent.id, brief);

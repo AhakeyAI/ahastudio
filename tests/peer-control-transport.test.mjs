@@ -4,6 +4,8 @@ import { join } from 'node:path';
 import { mkdtemp, rm, stat } from 'node:fs/promises';
 import test from 'node:test';
 import { CollaborationState } from '../dist-electron/collaboration/state.js';
+import { createHash } from 'node:crypto';
+import { applyPeerDispatch, discardProjectSupplements, peerSupplement, queuePeerDispatch } from '../dist-electron/collaboration/peer-dispatch-state.js';
 import { PeerControlTransport } from '../dist-electron/collaboration/peer-control-transport.js';
 import { validPeerEnvelope } from '../dist-electron/collaboration/protocol.js';
 import { until } from './fixtures/collaboration-harness.mjs';
@@ -149,3 +151,111 @@ test('only explicit revocation removes undelivered envelopes', async t => {
   assert.equal(transport.data.peerOutbox[0].toDeviceId, 'c');
 });
 
+
+for (const retireWithRevocation of [true, false]) {
+  test('revocation during direct ACK wait preserves the control sequence (' +
+    (retireWithRevocation ? 'atomic retirement' : 'send-time guard') + ')', async t => {
+    const root = await mkdtemp(join(tmpdir(), 'aha-peer-supplement-'));
+    const nodes = new Map();
+    const direct = [];
+    const mailbox = [];
+    const attempted = Promise.withResolvers();
+    let intercepted;
+    let markerDelivery;
+    const key = 'fixture';
+    const task = { id: 'task', attemptId: 'attempt', revision: 1, sourceDeviceId: 'a', targetDeviceId: 'b',
+      projectId: 'project', status: 'running', receivedAt: 1, pendingFollowups: [], dispatchMessages: [] };
+    const supplement = { protocol: 2, action: 'task.control', requestId: 'supplement-one', payload: {
+      taskId: task.id, attemptId: task.attemptId, operation: 'supplement', text: 'Must not reach B',
+    } };
+    t.after(async () => {
+      await Promise.all([...nodes.values()].map(node => node.transport.close()));
+      await rm(root, { recursive: true, force: true, maxRetries: 4 });
+    });
+
+    async function setup(id) {
+      const state = new CollaborationState(join(root, id + '.json'));
+      await state.updateDevice(key, () => ({ deviceId: id, projects: { project: { authorized: true } } }));
+      const node = { state };
+      const peer = {
+        getPeerPath: () => 'lan-direct',
+        onPeerPathChange: () => () => {},
+        onControl: listen => { node.listen = listen; return () => {}; },
+        async sendControl(to, bytes) {
+          const envelope = JSON.parse(Buffer.from(bytes).toString());
+          if (id === 'a') direct.push(envelope);
+          if (id === 'a' && peerSupplement(envelope)) {
+            intercepted = envelope;
+            attempted.resolve();
+            return;
+          }
+          if (id === 'a' && envelope.kind === 'dispatch.control' && !envelope.payload.command) {
+            markerDelivery = () => nodes.get(to).listen(id, bytes);
+            return;
+          }
+          nodes.get(to).listen(id, bytes);
+        },
+      };
+      const transport = node.transport = new PeerControlTransport(state, peer, () => ({
+        key, deviceId: id, accountScope: 'test-account', generation: 1,
+        acceptsPeer: to => to !== id && nodes.has(to),
+        canSend: envelope => !peerSupplement(envelope) || state.device(key).projects.project.authorized,
+        async sendMailbox(envelope) {
+          mailbox.push(envelope);
+          // Keep the marker pending until the late ACK has been injected.
+          if (envelope.kind === 'dispatch.control' && !envelope.payload.command) return;
+          nodes.get(envelope.toDeviceId).transport.receiveMailbox({ cursor: mailbox.length, envelope });
+        },
+        async acknowledgeMailbox() {},
+        async pollMailbox() { return { messages: [], hasMore: false }; },
+      }), () => {}, 800);
+      nodes.set(id, node);
+      transport.onEnvelope(applyPeerDispatch);
+      await transport.transaction(draft => { draft.tasks[task.id] = structuredClone(task); });
+      return node;
+    }
+
+    const a = await setup('a');
+    const b = await setup('b');
+    await queuePeerDispatch(a.transport, supplement);
+    await attempted.promise;
+    await a.state.updateDevice(key, device => {
+      device.projects.project.authorized = false;
+      if (retireWithRevocation) discardProjectSupplements(device, task.projectId);
+      return device;
+    });
+    a.transport.kick();
+    await until(() => markerDelivery);
+    const [marker] = a.transport.data.peerOutbox;
+    assert.equal(marker.seq, intercepted.seq);
+    assert.notEqual(marker.id, intercepted.id);
+    assert.deepEqual(marker.payload, {});
+    assert.equal(validPeerEnvelope(JSON.parse(JSON.stringify(marker))), true);
+
+    const oldAck = {
+      ...intercepted, fromDeviceId: 'b', toDeviceId: 'a', kind: 'envelope.ack',
+      id: 'ack:' + createHash('sha256').update(intercepted.id).digest('hex'),
+      payload: { ackId: intercepted.id, peerSeq: intercepted.seq },
+    };
+    a.listen('b', Buffer.from(JSON.stringify(oldAck)));
+    await a.state.flush();
+    assert.equal(a.transport.data.peerOutbox[0].id, marker.id);
+    // Reauthorizing after retirement still leaves only the replacement on disk.
+    await a.state.updateDevice(key, device => {
+      device.projects.project.authorized = true;
+      return device;
+    });
+    markerDelivery();
+    markerDelivery();
+    await until(() => a.transport.data.peerOutbox.length === 0);
+    b.listen('a', Buffer.from(JSON.stringify(intercepted)));
+    await queuePeerDispatch(a.transport, { ...supplement, requestId: 'stop-one',
+      payload: { taskId: task.id, attemptId: task.attemptId, operation: 'stop' } });
+    await until(() => b.transport.data.tasks.task.stopRequested && a.transport.data.peerOutbox.length === 0);
+    assert.equal(b.state.device(key).projects.project.authorized, true);
+    assert.deepEqual(b.transport.data.tasks.task.pendingFollowups, []);
+    assert.deepEqual(direct.filter(peerSupplement), [intercepted]);
+    assert.deepEqual(mailbox.filter(peerSupplement), []);
+    assert.deepEqual(Object.values(b.transport.data.appliedSeq), [intercepted.seq + 1]);
+  });
+}

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { RemoteSwarmDispatch } from '../dist-electron/collaboration/remote-swarm-dispatch.js';
 import { git, makeRepo, makeRuntime, tmpDir } from './helpers/workstream-harness.mjs';
 
 test('Workstream remote placement persists its identity and never starts a local driver or worktree', async t => {
@@ -7,11 +8,12 @@ test('Workstream remote placement persists its identity and never starts a local
   const repo = makeRepo(root);
   const actions = [];
   let devices = { devices: [], reason: 'disabled' };
+  let status = { status: 'snapshot-ready', text: 'Remote summary' };
   const remote = {
     async dispatch(input) { actions.push(input); return 'peer-task'; },
     timeline: () => null,
     listDevices: () => devices,
-    status: () => ({ status: 'snapshot-ready', text: 'Remote summary' }),
+    status: () => status,
     async operate(...args) { actions.push(args); },
   };
   const { store, ws, service, drivers } = await makeRuntime(t, {
@@ -38,4 +40,20 @@ test('Workstream remote placement persists its identity and never starts a local
   assert.deepEqual(actions.at(-1), ['peer-task', 'supplement', undefined, '@user：first\nsecond']);
   await service.interruptAgent(caller, { sessionId: dispatched.agentId });
   assert.deepEqual(actions.at(-1), ['peer-task', 'stop']);
+  const task = { id: 'peer-task', status: 'snapshot-ready', attemptId: 'attempt', projectId: 'project',
+    sourceDeviceId: 'A', targetDeviceId: 'B', receivedAt: 1 };
+  const dispatch = new RemoteSwarmDispatch({
+    setBundleResultTarget: () => () => {}, subscribe: () => () => {}, getSnapshot: () => undefined,
+    getStatus: () => ({ connected: true, deviceId: 'A' }), getTask: () => task,
+    configuration: { getProjectGrant: () => ({ authorized: false }) },
+    send: (...args) => actions.push(args),
+  }, '', () => true);
+  t.after(() => dispatch.close());
+  remote.operate = (...args) => dispatch.operate(...args);
+  const beforeRejection = actions.length;
+  await assert.rejects(service.sendMessage(caller, { sessionId: dispatched.agentId, message: 'after revoke' }), /授权已撤销/);
+  assert.equal(actions.length, beforeRejection);
+  status = { status: 'failed', text: null, error: 'Remote error' };
+  service.refreshRemoteAgents();
+  assert.equal(store.getAgent(ws.id, dispatched.agentId).lastError, 'Remote error');
 });
