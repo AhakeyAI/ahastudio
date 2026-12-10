@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState, useSyncExternalStore, type KeyboardEvent } from 'react';
 import { Check, ChevronDown, Folder, GitBranch, ListTodo, Network, Pencil, RefreshCw, Send, ShieldAlert, Square, X } from 'lucide-react';
 import { useTimelineScroll } from '../../hooks/useTimelineScroll';
-import type { SwarmDetail } from '../../lib/swarm-client';
+import { swarmClient, type SwarmDetail } from '../../lib/swarm-client';
 import { getSwarmTransport } from '../../lib/swarm-transport';
 import { ACTIVITY_LABELS, memberActivity, postHeadline } from '../../lib/swarm-view-model';
 import { selectTurnAnswerItemIds } from '../../lib/session-turn-model';
@@ -345,24 +345,44 @@ export function SwarmMemberSessionView({
   };
 
   const handlePermission = async (requestId: string, allow: boolean) => {
-    if (!workstreamAgent || readOnly || busyAction) return;
+    if (readOnly || busyAction) return;
     setBusyAction(true);
     try {
-      const res = await getWorkstreamTransport().respondAgentPermission({
-        workstreamId: workstreamAgent.workstreamId,
-        agentId: workstreamAgent.agent.id,
+      if (workstreamAgent) {
+        const res = await getWorkstreamTransport().respondAgentPermission({
+          workstreamId: workstreamAgent.workstreamId,
+          agentId: workstreamAgent.agent.id,
+          requestId,
+          allow,
+        });
+        if (!res.ok) onNotify?.(res.error);
+        else {
+          onNotify?.(allow ? '已批准权限请求' : '已拒绝权限请求');
+          refreshWs();
+          if (detail) void swarmClient.refresh(detail.session.id);
+        }
+        return;
+      }
+      if (!detail || !member) return;
+      const res = await getSwarmTransport().respondGrant({
+        swarmId: detail.session.id,
+        memberId: member.id,
         requestId,
         allow,
       });
       if (!res.ok) onNotify?.(res.error);
       else {
         onNotify?.(allow ? '已批准权限请求' : '已拒绝权限请求');
-        refreshWs();
+        void swarmClient.refresh(detail.session.id);
       }
     } finally {
       setBusyAction(false);
     }
   };
+
+  const pendingPermissions = retired
+    ? []
+    : (wsAgent?.pendingPermissions?.length ? wsAgent.pendingPermissions : (member?.grantRequests ?? []));
 
   const handleAckUnknown = async () => {
     if (!workstreamAgent || readOnly || busyAction) return;
@@ -465,9 +485,9 @@ export function SwarmMemberSessionView({
               )}
             </div>
 
-            {isStandalone && wsAgent && wsAgent.pendingPermissions.length > 0 && (
+            {pendingPermissions.length > 0 && (
               <div className="ws-mem-perm-box ws-ms-perm-box">
-                {wsAgent.pendingPermissions.map((req) => (
+                {pendingPermissions.map((req) => (
                   <div key={req.id} className="ws-mem-perm-item">
                     <div className="ws-mem-perm-text">
                       <ShieldAlert size={12} />

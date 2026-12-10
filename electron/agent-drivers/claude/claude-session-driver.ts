@@ -24,7 +24,7 @@ import {
 } from '../../orchestration/agent-permissions.js';
 import type { CodexModelOption } from '../../orchestration/codex-catalog.js';
 import { AHA_TOOL_DENIED, ahaToolDecision, parseAhaMcpToolName } from '../../orchestration/headless-workers.js';
-import { isShellPermissionTool } from '../../orchestration/permission-policy.js';
+import { DEFAULT_PERMISSION_POLICY, evaluatePermissionRequest, isShellPermissionTool } from '../../orchestration/permission-policy.js';
 import type { WorkerTimelineEvent } from '../../orchestration/worker-timeline.js';
 import { AgentProcessHandle, type AgentChild } from '../agent-process.js';
 import { RedactedOutputBuffer, redactAgentQuestions, redactSecrets, redactTimelineEvent } from '../secret-redaction.js';
@@ -214,6 +214,7 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
   private readonly modeRefusals = new Map<ClaudePermissionMode, { permanent: boolean; until: number; code: string }>();
   /** The host chose Claude's mode (at launch or live), so `own` can only be restored by a relaunch. */
   private modeSetByHost: boolean;
+  private openCwd: string | null = null;
   private opening = false;
   private pickedWhileStarting: AgentPermissionState | null = null;
   private serverCapabilities = new Set<string>();
@@ -277,11 +278,12 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
     return this.modelOptions;
   }
 
-  async open({ model, effort, restoreSavedEffort, policy, resumeSessionId, permission, executionScope }: {
+  async open({ cwd, model, effort, restoreSavedEffort, policy, resumeSessionId, permission, executionScope }: {
     cwd: string; model: string | null; effort?: string | null; restoreSavedEffort?: boolean; policy: AgentSessionPolicy; resumeSessionId?: string;
     network?: boolean; developerInstructions?: string;
   } & DriverPermissionInput): Promise<string> {
     if (executionScope === 'sandboxed-worker') this.scope = 'sandboxed-worker';
+    this.openCwd = cwd;
     this.opening = true;
     try {
       const init = asObject(await this.rpc.request(
@@ -1455,14 +1457,29 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
     if (req.callback_id === 'aha-worker-boundary' && this.scope === 'sandboxed-worker') {
       const hook = asObject(req.input);
       const toolName = asText(hook.tool_name) ?? '';
+      if (parseAhaMcpToolName(toolName)) return {};
       const input = asObject(hook.tool_input);
       const reason = this.events.hardBoundaryChecker?.({
         toolName, cwd: asNonEmptyText(hook.cwd) ?? undefined, ...claudePolicyFacts(toolName, input),
         dangerouslyDisableSandbox: input.dangerouslyDisableSandbox === true,
       });
-      return reason ? { hookSpecificOutput: {
-        hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason,
-      } } : {};
+      if (reason) {
+        return {
+          hookSpecificOutput: {
+            hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason,
+          },
+        };
+      }
+      if (/^mcp(?:__|\/)/i.test(toolName)) {
+        return {
+          hookSpecificOutput: {
+            hookEventName: 'PreToolUse',
+            permissionDecision: 'ask',
+            permissionDecisionReason: 'External MCP tools require host permission check.',
+          },
+        };
+      }
+      return {};
     }
     if (req.callback_id === CLAUDE_AHA_MCP_HOOK_ID) {
       const toolName = asNonEmptyText(asObject(req.input).tool_name) ?? '';
@@ -1482,12 +1499,28 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
       };
     }
     if (req.callback_id === CLAUDE_READ_ONLY_HOOK_ID && this.plan.readOnlyGuard) {
-      const toolName = asNonEmptyText(asObject(req.input).tool_name) ?? '';
+      const hookInput = asObject(req.input);
+      const toolName = asNonEmptyText(hookInput.tool_name) ?? '';
       if (isShellPermissionTool(toolName)) {
         // A worker's shell command is decided by the host's read-only rules in can_use_tool; the
         // ask keeps the person's own Claude allow rules from running it first. Direct sessions
-        // keep their own mode behavior.
-        if (this.scope !== 'sandboxed-worker') return {};
+        // pass whitelisted read-only commands through to Claude's own plan mode, while denying
+        // mutating commands even if `~/.claude/settings.json` has `permissions.allow` for Bash.
+        if (this.scope !== 'sandboxed-worker') {
+          const toolInput = asObject(hookInput.tool_input);
+          const verdict = evaluatePermissionRequest(
+            { toolName, cwd: asNonEmptyText(hookInput.cwd) ?? undefined, ...claudePolicyFacts(toolName, toolInput) },
+            { settings: { ...DEFAULT_PERMISSION_POLICY, whitelistReadOnly: true }, worktreePath: this.openCwd, verificationCommands: [] },
+          );
+          if (verdict.decision === 'allow') return {};
+          return {
+            hookSpecificOutput: {
+              hookEventName: 'PreToolUse',
+              permissionDecision: 'deny',
+              permissionDecisionReason: 'Read-only mode: mutating shell commands are not allowed.',
+            },
+          };
+        }
         return {
           hookSpecificOutput: {
             hookEventName: 'PreToolUse',

@@ -16,7 +16,7 @@ import {
   Square,
   X,
 } from 'lucide-react';
-import type { SwarmDetail } from '../../lib/swarm-client';
+import { swarmClient, type SwarmDetail } from '../../lib/swarm-client';
 import { getSwarmTransport } from '../../lib/swarm-transport';
 import {
   ACTIVITY_LABELS, COORDINATOR, latestPostBy, memberActivity, memberTierBadge, postHeadline, teamMembers,
@@ -508,11 +508,28 @@ function S2SwarmMembers({
     }
   };
 
+  const respondGrant = async (member: SwarmMemberView, requestId: string, allow: boolean) => {
+    if (detail.readOnly) return;
+    setBusy(`grant:${requestId}`);
+    try {
+      const res = await getSwarmTransport().respondGrant({ swarmId: session.id, memberId: member.id, requestId, allow });
+      if (!res.ok) {
+        onNotify?.(res.error);
+        return;
+      }
+      onNotify?.(allow ? `已批准 @${member.name} 的权限请求` : `已拒绝 @${member.name} 的权限请求`);
+      void swarmClient.refresh(session.id);
+    } finally {
+      setBusy(null);
+    }
+  };
+
   const row = (member: SwarmMemberView) => {
     const activity = memberActivity(member);
     const latest = latestPostBy(posts, member.name);
     const retiredRow = member.state === 'killed';
     const memberBadge = memberTierBadge(member);
+    const grants = retiredRow ? [] : (member.grantRequests ?? []);
     return (
       <li key={member.id} className={`swarm-member${retiredRow ? ' is-retired' : ''}`}>
         <button type="button" className="swarm-member-open" onClick={() => onOpenMember?.(member.id)} title={`打开 @${member.name} 的会话`}>
@@ -548,6 +565,26 @@ function S2SwarmMembers({
               >
                 <Skull size={12} /> {confirmKill === member.id ? '确认 kill' : 'kill'}
               </button>
+            </div>
+          )}
+          {grants.length > 0 && (
+            <div className="ws-mem-perm-box">
+              {grants.map((req) => (
+                <div key={req.id} className="ws-mem-perm-item">
+                  <div className="ws-mem-perm-text">
+                    <ShieldAlert size={12} />
+                    <span><b>{req.summary}</b> · {req.reason}</span>
+                  </div>
+                  <div className="ws-mem-perm-actions">
+                    <button type="button" className="swarm-mini-btn is-approve" disabled={busy !== null || detail.readOnly} onClick={() => void respondGrant(member, req.id, true)}>
+                      <Check size={11} /> 批准
+                    </button>
+                    <button type="button" className="swarm-mini-btn is-danger" disabled={busy !== null || detail.readOnly} onClick={() => void respondGrant(member, req.id, false)}>
+                      <X size={11} /> 拒绝
+                    </button>
+                  </div>
+                </div>
+              ))}
             </div>
           )}
         </div>

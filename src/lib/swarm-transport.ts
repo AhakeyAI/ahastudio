@@ -22,6 +22,7 @@ export interface SwarmTransport {
   approvePlan(opts: { swarmId: string; proposedAt: string }): Promise<SwarmTransportResult<object>>;
   post(opts: { swarmId: string; text: string; channel?: string; replyTo?: number }): Promise<SwarmTransportResult<{ seq: number; woke: string[] }>>;
   memberAction(opts: { swarmId: string; name: string; action: 'kill'; force?: boolean }): Promise<SwarmTransportResult<{ result: Record<string, unknown> }>>;
+  respondGrant(opts: { swarmId: string; memberId: string; requestId: string; allow: boolean; reason?: string }): Promise<SwarmTransportResult<{ result: { granted: string } | { declined: string } }>>;
   memberTimeline(opts: { swarmId: string; memberId: string }): Promise<SwarmTransportResult<{ timeline: WorkerTimelineSnapshot | null }>>;
   onChanged(cb: (event: { swarmId: string; reason: string }) => void): () => void;
   onMemberTimelinePatch(cb: (patch: WorkerTimelinePatch) => void): () => void;
@@ -50,6 +51,7 @@ export const desktopSwarmTransport: SwarmTransport = {
   approvePlan: (opts) => call(via('approvePlan') && (() => ipc()!.approvePlan(opts))),
   post: (opts) => call(via('post') && (() => ipc()!.post(opts))),
   memberAction: (opts) => call(via('memberAction') && (() => ipc()!.memberAction(opts))),
+  respondGrant: (opts) => call(via('respondGrant') && (() => ipc()!.respondGrant(opts))),
   memberTimeline: (opts) => call(via('memberTimeline') && (() => ipc()!.memberTimeline(opts))),
   onChanged: (cb) => ipc()?.onChanged?.(cb) ?? (() => {}),
   onMemberTimelinePatch: (cb) => ipc()?.onMemberTimelinePatch?.(cb) ?? (() => {}),

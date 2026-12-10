@@ -113,6 +113,8 @@ export interface PermissionPolicyContext {
   settings: PermissionPolicySettings;
   /** The Worker's own isolated worktree; without one nothing is confined, so nothing is whitelisted. */
   worktreePath: string | null;
+  /** Additional roots a read-only reviewer may inspect (e.g. sibling active member worktrees). */
+  readableRoots?: readonly string[];
   /** Commands the person configured for this repository's host verification. */
   verificationCommands: readonly string[];
   /** Optional guidance line telling an unattended worker how to escalate a blocker (defaults to legacy `report_done`). */
@@ -232,11 +234,11 @@ function isInside(root: string, target: string, api: PathApi): boolean {
   return relative === '' || (relative !== '..' && !relative.startsWith(`..${api.sep}`) && !relative.startsWith('../') && !api.isAbsolute(relative));
 }
 
-interface Scope { root: string; cwd: string; api: PathApi; fs: PermissionPolicyFs }
+interface Scope { root: string; extraRoots?: readonly string[]; cwd: string; api: PathApi; fs: PermissionPolicyFs }
 
 /** Why `token` names something outside the Worker's worktree, or null when it stays inside. */
 function pathTokenProblem(token: string, scope: Scope): string | null {
-  const { api, root, cwd, fs } = scope;
+  const { api, root, extraRoots, cwd, fs } = scope;
   if (!token) return null;
   if (token.startsWith('~')) return `home-relative path "${token}"`;
   if (token.startsWith('\\\\') || token.startsWith('//')) return `network path "${token}"`;
@@ -247,6 +249,10 @@ function pathTokenProblem(token: string, scope: Scope): string | null {
   } else if (token.startsWith('/') || token.startsWith('\\')) {
     // Git Bash maps "/c/..." onto drives, so a rooted path cannot be confined lexically on Windows.
     if (windows) return `rooted path "${token}"`;
+  }
+  if (extraRoots && extraRoots.length > 0) {
+    const resolved = canonical(api.resolve(cwd, token), fs, api);
+    if (isInside(root, resolved, api) || extraRoots.some((extra) => isInside(extra, resolved, api))) return null;
   }
   // Shells resolve "link/.." through the link, while path.resolve drops it lexically.
   if (token.split(/[\\/]+/).includes('..')) return `parent-directory path "${token}"`;
@@ -505,9 +511,12 @@ function whitelistVerdict(
   const fs = context.fs ?? NODE_FS;
   const api = pathApiFor(context.worktreePath);
   const root = canonical(context.worktreePath, fs, api);
+  const extraRoots = (context.readableRoots ?? []).map((extra) => canonical(extra, fs, api));
   const cwd = canonical(facts.cwd ? api.resolve(root, facts.cwd) : root, fs, api);
-  if (!isInside(root, cwd, api)) return { allowed: false, reason: 'the working directory is outside the Worker\'s worktree' };
-  const scope: Scope = { root, cwd, api, fs };
+  if (!isInside(root, cwd, api) && !extraRoots.some((extra) => isInside(extra, cwd, api))) {
+    return { allowed: false, reason: 'the working directory is outside the Worker\'s worktree' };
+  }
+  const scope: Scope = { root, ...(extraRoots.length ? { extraRoots } : {}), cwd, api, fs };
 
   if (isShellPermissionTool(facts.toolName) || (facts.command && !isReadPermissionTool(facts.toolName))) {
     const command = facts.command?.trim();

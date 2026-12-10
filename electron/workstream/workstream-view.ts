@@ -108,6 +108,7 @@ export async function buildWorkstreamSnapshot(
   const active = activeId ? workstreams.find((w) => w.id === activeId) : undefined;
   if (!active) return empty;
   const requests = service.listPermissionRequests(active.id);
+  const allRequests: PendingPermissionRequest[] = [...requests];
   const swarms: Record<string, SwarmSummaryView> = {};
   if (opts.swarm) {
     for (const summary of listSwarmSummaries(opts.swarm)) {
@@ -126,10 +127,16 @@ export async function buildWorkstreamSnapshot(
       .map((agent) => {
         const pending = requests.filter((r) => r.agentId === agent.id);
         // A mirrored nested-Swarm member's grant requests surface on its agent, answerable like any pending one.
-        if (agent.swarmMemberId && opts.swarm) {
+        if (agent.swarmMemberId && !agent.archived && opts.swarm) {
           const member = opts.swarm.store.getMember(agent.swarmMemberId);
-          for (const grant of member?.grantRequests ?? []) {
-            pending.push({ ...grant, workstreamId: active.id, agentId: agent.id, handle: agent.handle, toolName: '', key: null });
+          if (member && member.state !== 'killed') {
+            for (const grant of member.grantRequests ?? []) {
+              const mirrored: PendingPermissionRequest = {
+                ...grant, workstreamId: active.id, agentId: agent.id, handle: agent.handle, toolName: '', key: null,
+              };
+              pending.push(mirrored);
+              allRequests.push(mirrored);
+            }
           }
         }
         return workstreamAgentView(agent, pending);
@@ -139,7 +146,7 @@ export async function buildWorkstreamSnapshot(
     docComments,
     automations: service.store.listAutomations(active.id),
     swarms,
-    permissionRequests: requests,
+    permissionRequests: allRequests,
     orchestratorSessionId: opts.orchestratorSessionId?.(active.id) ?? null,
     readOnly: service.store.isWorkstreamReadOnly(active.id),
     persistenceHealth: pickPersistenceHealth(allHealth.index, allHealth.workstreams[active.id]),
