@@ -112,6 +112,7 @@ export interface SwarmMember {
   pendingWakeSeqs: number[];
   /** A turn whose outcome the host cannot know (crash, lost delivery); never re-sent automatically (I4). */
   lastOutcomeUnknown: boolean;
+  lastBoundaryAudit?: string;
   lastError: string | null;
   lastTurnText: string | null;
   turnCount: number;

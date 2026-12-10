@@ -135,6 +135,7 @@ export interface WorkstreamAgent {
   providerSessionId: string | null;
   /** Sticky crash flag (I4): only a person ack or a matching `ackToken` clears it; archiving never does. */
   lastOutcomeUnknown: boolean;
+  lastBoundaryAudit?: string;
   /** When `lastOutcomeUnknown` was set; a person message clears it only if submitted after this. */
   lastOutcomeUnknownAt?: string | null;
   /** One-time inspection token, issued only while `lastOutcomeUnknown` is true. */

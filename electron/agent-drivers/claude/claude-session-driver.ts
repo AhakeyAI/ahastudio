@@ -24,6 +24,7 @@ import {
 } from '../../orchestration/agent-permissions.js';
 import type { CodexModelOption } from '../../orchestration/codex-catalog.js';
 import { AHA_TOOL_DENIED, ahaToolDecision, parseAhaMcpToolName } from '../../orchestration/headless-workers.js';
+import { isShellPermissionTool } from '../../orchestration/permission-policy.js';
 import type { WorkerTimelineEvent } from '../../orchestration/worker-timeline.js';
 import { AgentProcessHandle, type AgentChild } from '../agent-process.js';
 import { RedactedOutputBuffer, redactAgentQuestions, redactSecrets, redactTimelineEvent } from '../secret-redaction.js';
@@ -164,17 +165,20 @@ const CLAUDE_MODE_LADDER: Readonly<Record<ClaudePermissionMode, readonly ClaudeP
   plan: ['plan'],
 };
 
-/** The raw command or paths of a tool request, for the host's person-configured permission policy. */
-function claudePolicyFacts(toolName: string, input: Record<string, unknown>): { command?: string; paths?: string[] } {
+/** The raw command, working directory or paths of a tool request, for the host's person-configured permission policy. */
+function claudePolicyFacts(toolName: string, input: Record<string, unknown>): { command?: string; cwd?: string; paths?: string[] } {
   const lower = toolName.toLowerCase();
+  const cwd = typeof input.cwd === 'string' && input.cwd.trim()
+    ? input.cwd
+    : typeof input.Cwd === 'string' && input.Cwd.trim() ? input.Cwd : undefined;
   if ((lower === 'bash' || lower === 'powershell') && typeof input.command === 'string' && input.command.trim()) {
-    return { command: input.command };
+    return { command: input.command, ...(cwd ? { cwd } : {}) };
   }
-  const paths = ['file_path', 'notebook_path', 'path']
+  const paths = ['file_path', 'notebook_path', 'path', 'filePath', 'directory', 'dir_path']
     .map((key) => input[key])
     .filter((value): value is string => typeof value === 'string' && value.trim() !== '');
   if (lower === 'glob' && typeof input.pattern === 'string' && input.pattern.trim()) paths.push(input.pattern);
-  return paths.length ? { paths } : {};
+  return { ...(cwd ? { cwd } : {}), ...(paths.length ? { paths } : {}) };
 }
 
 /** One Claude Code conversation driven over bidirectional stream-json stdio. */
@@ -288,6 +292,8 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
             PostToolUse: [{ hookCallbackIds: [STEER_HOOK] }],
             Stop: [{ hookCallbackIds: [STEER_HOOK] }],
             PreToolUse: [
+              ...(this.scope === 'sandboxed-worker' && this.events.hardBoundaryChecker
+                ? [{ hookCallbackIds: ['aha-worker-boundary'] }] : []),
               { matcher: CLAUDE_READ_ONLY_HOOK_MATCHER, hookCallbackIds: [CLAUDE_READ_ONLY_HOOK_ID] },
               ...(this.ahaMcp ? [{ matcher: CLAUDE_AHA_MCP_HOOK_MATCHER, hookCallbackIds: [CLAUDE_AHA_MCP_HOOK_ID] }] : []),
             ],
@@ -336,11 +342,12 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
         await this.setEffort(effort);
       }
       await this.applyPermission(permissionStateFrom({ permission, policy }));
-      this.opening = false;
-      const picked = this.pickedWhileStarting;
-      this.pickedWhileStarting = null;
-      if (picked && !samePermissionState(picked, this.requestedPermission)) await this.applyPermission(picked);
       if (this.ahaMcp?.requiredTool) await this.waitForAhaTool(this.ahaMcp.requiredTool);
+      while (this.pickedWhileStarting) {
+        const picked = this.pickedWhileStarting;
+        this.pickedWhileStarting = null;
+        if (!samePermissionState(picked, this.requestedPermission)) await this.applyPermission(picked);
+      }
       return this.claudeSessionId;
     } catch (error) {
       throw new Error(this.proc.withStderr(this.redact(describe(error)), (text) => this.redact(text)));
@@ -765,7 +772,9 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
 
   /** The rung Claude accepted, or null when a newer pick superseded this one. */
   private async climb(target: ClaudePermissionMode, seq: number): Promise<ClaudePermissionMode | null> {
-    const ladder = CLAUDE_MODE_LADDER[target];
+    const ladder = target === 'auto' && this.scope === 'sandboxed-worker'
+      ? ['auto', 'acceptEdits', 'default'] as const
+      : CLAUDE_MODE_LADDER[target];
     const skipped: string[] = [];
     for (const [index, mode] of ladder.entries()) {
       if (seq !== this.permissionPick) return null;
@@ -1443,6 +1452,18 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
   }
 
   private handleHookCallback(req: Obj): Obj {
+    if (req.callback_id === 'aha-worker-boundary' && this.scope === 'sandboxed-worker') {
+      const hook = asObject(req.input);
+      const toolName = asText(hook.tool_name) ?? '';
+      const input = asObject(hook.tool_input);
+      const reason = this.events.hardBoundaryChecker?.({
+        toolName, cwd: asNonEmptyText(hook.cwd) ?? undefined, ...claudePolicyFacts(toolName, input),
+        dangerouslyDisableSandbox: input.dangerouslyDisableSandbox === true,
+      });
+      return reason ? { hookSpecificOutput: {
+        hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason,
+      } } : {};
+    }
     if (req.callback_id === CLAUDE_AHA_MCP_HOOK_ID) {
       const toolName = asNonEmptyText(asObject(req.input).tool_name) ?? '';
       const decision = this.ahaDecision(toolName);
@@ -1461,6 +1482,20 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
       };
     }
     if (req.callback_id === CLAUDE_READ_ONLY_HOOK_ID && this.plan.readOnlyGuard) {
+      const toolName = asNonEmptyText(asObject(req.input).tool_name) ?? '';
+      if (isShellPermissionTool(toolName)) {
+        // A worker's shell command is decided by the host's read-only rules in can_use_tool; the
+        // ask keeps the person's own Claude allow rules from running it first. Direct sessions
+        // keep their own mode behavior.
+        if (this.scope !== 'sandboxed-worker') return {};
+        return {
+          hookSpecificOutput: {
+            hookEventName: 'PreToolUse',
+            permissionDecision: 'ask',
+            permissionDecisionReason: 'Read-only mode: AhaStation checks this command.',
+          },
+        };
+      }
       const turn = this.active;
       const toolUseId = asNonEmptyText(req.tool_use_id);
       if (turn) {
@@ -1513,10 +1548,11 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
     }
 
     // AskUserQuestion always asks the person regardless of permission tier.
-    if (toolName === 'AskUserQuestion') {
+        if (toolName === 'AskUserQuestion') {
       const parsed = parseClaudeAskUserQuestion(input);
       if (parsed) {
         let answers: Record<string, string[]> | null = null;
+        let declineReason: string | undefined;
         try {
           const response = await this.events.onRequest(turn.turnKey, {
             kind: 'question',
@@ -1526,17 +1562,19 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
             signal,
           });
           answers = 'answers' in response ? response.answers : null;
+          declineReason = 'decision' in response ? response.reason : undefined;
         } catch {
           answers = null;
         }
         if (signal.aborted || this.disconnected) return null;
         if (!answers && toolUseId) turn.declinedTools.add(toolUseId);
-        return parsed.reply(answers, toolUseId);
+        return parsed.reply(answers, toolUseId, declineReason);
       }
     }
 
-    // Read-only denies any action that asks for write/execution approval.
-    if (this.plan.readOnlyGuard && aha !== 'ask') {
+    // Read-only denies any action that asks for write/execution approval — except a worker's
+    // shell command, which continues to the host read-only rules (whitelisted reads may pass).
+    if (this.plan.readOnlyGuard && aha !== 'ask' && !(this.scope === 'sandboxed-worker' && isShellPermissionTool(toolName))) {
       if (toolUseId) turn.declinedTools.add(toolUseId);
       this.timeline(turn, { type: 'notice', level: 'warning', text: '只读模式：已拒绝一次需要授权的操作' });
       return {

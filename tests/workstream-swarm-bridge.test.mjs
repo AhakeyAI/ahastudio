@@ -294,7 +294,7 @@ test('/teamwork approve_plan and grant need a later person turn; a killed member
   await delay(10);
   rt.personTurn('可以装 zod');
   assert.match((await orch.call('swarm', { action: 'grant', name: 'helper', request: 'g1' })).granted, /npm install zod/);
-  assert.ok(swarm.store.findMember(swarmId, 'helper').grants.includes('bash\nnpm install zod'));
+  assert.ok(swarm.store.findMember(swarmId, 'helper').grants.some((key) => key.startsWith('sha256:') && !key.includes('npm install')), 'the approved legacy key is stored hashed');
 
   await waitFor(() => !swarm.isMemberBusy(swarm.store.findMember(swarmId, 'helper')), { label: 'helper idle again' });
   await orch.call('swarm', { action: 'kill', name: 'helper', force: true });
@@ -404,4 +404,50 @@ test('W2a.1 P1-5: board reads on a read-only Workstream never move the persisted
   assert.ok(read.posts.length > 0);
   await orch.call('board_wait', { since: 0, mentions_only: false, timeoutMs: 50 });
   assert.equal(swarm.store.getSession(started.swarmId).coordinatorSeenSeq ?? 0, seenBefore, 'the cursor did not move');
+});
+
+test('nested Swarm grant requests surface on the mirrored agent and are answerable from the Workstream', async (t) => {
+  const rt = await makeBridged(t);
+  const { service, store, ws, swarm, orch } = rt;
+  const { buildWorkstreamSnapshot, summarizeWorkstream } = await import('../dist-electron/workstream/workstream-view.js');
+
+  await orch.call('CreateTask', { title: 'Fix add', deliveryTarget: 'local-main' });
+  rt.personTurn('/swarm fix add');
+  const started = await orch.call('StartTaskSwarm', { taskId: 'TASK-1', mode: 'swarm', objective: 'Make add return a+b.', reason: 'team' });
+  const swarmId = started.swarmId;
+  await orch.call('swarm', { action: 'add', name: 'backend', cli: 'codex', brief: 'fix add' });
+  const member = swarm.store.findMember(swarmId, 'backend');
+  await waitFor(() => mirror(store, ws.id, member.id), { label: 'mirror appears' });
+  const agent = mirror(store, ws.id, member.id);
+
+  const refused = await swarm.onRequest(member.id, {
+    kind: 'approval', method: 'item/commandExecution/requestApproval', toolInput: 'npm install left-pad', command: 'npm install left-pad',
+    cwd: member.cwd, signal: new AbortController().signal,
+  });
+  assert.equal(refused.decision, 'decline');
+  const request = swarm.store.getMember(member.id).grantRequests[0];
+  assert.ok(request, 'the grant request exists');
+
+  const snapshot = await buildWorkstreamSnapshot(service, { swarm });
+  const view = snapshot.agents.find((a) => a.id === agent.id);
+  assert.ok(view, 'the mirrored agent is in the snapshot');
+  assert.ok((view.pendingPermissions ?? []).some((p) => p.id === request.id), 'the grant request shows as a pending permission');
+  assert.ok(!('key' in (view.pendingPermissions ?? []).find((p) => p.id === request.id) ?? {}), 'the key never reaches the view');
+  assert.ok(summarizeWorkstream(service, ws.id).waitingOnYou >= 1, 'waitingOnYou counts it');
+
+  const result = service.respondSwarmGrantRequest(ws.id, agent.id, request.id, true);
+  assert.ok('granted' in result);
+  assert.equal((swarm.store.getMember(member.id).grantRequests ?? []).length, 0);
+  assert.ok((swarm.store.getMember(member.id).grants ?? [])[0]?.startsWith('sha256:'));
+
+  // An agent of another Workstream pointing at the same member is refused.
+  const other = store.createWorkstream({ title: 'Other', orchestratorCwd: rt.root });
+  const foreign = store.insertAgent(other.id, {
+    role: 'swarm-member', title: 'foreign', handle: 'foreign', cliId: 'codex', cwd: member.cwd,
+    swarmMemberId: member.id, swarmSessionId: swarmId,
+  });
+  assert.throws(() => service.respondSwarmGrantRequest(other.id, foreign.id, request.id, true), (error) => {
+    assert.equal(error.code, 'permission_denied');
+    return true;
+  });
 });

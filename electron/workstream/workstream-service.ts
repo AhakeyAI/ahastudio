@@ -490,6 +490,9 @@ export class WorkstreamService {
     const task = taskId ? this.requireAssignableTask(ws.id, taskId, '派发') : null;
     const role = args.role === 'listener' ? 'listener' : 'task-agent';
     const cliId = str(args.cli) ?? this.deps.availableClis?.()[0] ?? 'codex';
+    if (args.policyCap !== undefined && args.policyCap !== 'workspace-write' && args.policyCap !== 'full-auto') {
+      throw new WorkstreamError('invalid_argument', `未知的权限档位：${String(args.policyCap)}`);
+    }
     const prepared = await this.runner.prepareAgent(ws, {
       role, title: str(args.title) ?? handle, handle, cliId, model: str(args.model) ?? null, effort: str(args.effort) ?? null,
       repoId: args.repoId === undefined ? task?.repoId ?? undefined : (str(args.repoId) ?? null), readOnly: args.readOnly === true,
@@ -537,6 +540,12 @@ export class WorkstreamService {
       summary: `派发 @${agent.handle}（${agent.cliId}，${policy}${agent.worktreePath ? '，独立 worktree' : ''}）：${excerpt(brief, 400)}`,
       refs: agent.taskId ? [{ type: 'task', value: agent.taskId }] : [],
     });
+    if (agent.cliId === 'antigravity' && !agent.readOnly) {
+      this.store.appendBoardEvent(ws.id, {
+        kind: 'agent-outcome', from: 'host', to: [ORCHESTRATOR_HANDLE],
+        summary: `[风险提示] @${agent.handle} 使用 Antigravity：它在任何权限模式下都可能不经询问写入自己工作树以外的文件。Git 提交和推送仍会被拦截，写入主检出会在回合结束后被审计标记，但写入其他工作树无法发现。需要严格隔离时请改用 Codex 或 Claude。`,
+      });
+    }
     const queued = this.runner.enqueueMessage(ws.id, agent.id, brief);
     return {
       agentId: agent.id, handle: agent.handle, role: agent.role, status: queued.status, cliId: agent.cliId, policy,
@@ -837,6 +846,23 @@ export class WorkstreamService {
       this.runner.enqueueMessage(workstreamId, found.request.agentId, `[permission granted] 人已放行一次：${result.granted}。可以重试这一步。`);
     }
     return { granted: result.granted, requestId, retryNeeded: result.retryNeeded };
+  }
+
+  /**
+   * The person answers a nested Swarm member's grant request from the Workstream panel: the mirrored
+   * agent must belong to a Swarm of this Workstream; the Swarm service owns the grant itself.
+   */
+  respondSwarmGrantRequest(workstreamId: string, agentId: string, requestId: string, allow: boolean, reason?: string): { granted: string } | { declined: string } {
+    const agent = this.store.getAgent(workstreamId, agentId);
+    const swarm = this.bridge.swarm;
+    const member = agent?.swarmMemberId && swarm ? swarm.store.getMember(agent.swarmMemberId) : undefined;
+    if (!agent || !member || !swarm) throw new WorkstreamError('not_found', `没有编号为 ${requestId} 的权限请求。`);
+    if (!this.store.getWorkstream(workstreamId)?.swarmSessionIds.includes(member.swarmId)) {
+      throw new WorkstreamError('permission_denied', '该请求不属于这个 Workstream 的团队。', { reason: 'permission_denied' });
+    }
+    const result = swarm.respondGrantRequest(member.swarmId, member.id, requestId, allow, reason);
+    this.bridge.sync(member.swarmId);
+    return result;
   }
 
   denyAgentPermission(workstreamId: string, agentId: string, requestId: string, reason = '人拒绝了这个请求。'): boolean {

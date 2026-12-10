@@ -37,10 +37,11 @@ import {
 } from '../orchestration/worker-timeline.js';
 import { prepareWorkerWorktreePlacement, removeOwnedWorkerWorktree } from '../orchestration/worker-worktree-placement.js';
 import type { WorkerAutonomyTier } from '../orchestration/agent-permissions.js';
+import { readTurnGitSnapshot, turnGitChanges, workerGitEnvironment } from '../git/worker-git.js';
 import { autonomyProblem, effectiveMemberPolicy, hardBoundaryProblem, memberNetwork, memberTier } from '../swarm/swarm-autonomy.js';
 import type { SwarmMember, SwarmSession } from '../swarm/swarm-types.js';
 import { workstreamToolsForRole } from './workstream-permissions.js';
-import { ORCHESTRATOR_FORBIDDEN_CLIS, type NewAgentInput, type WorkstreamStore } from './workstream-store.js';
+import { ORCHESTRATOR_HANDLE, ORCHESTRATOR_FORBIDDEN_CLIS, type NewAgentInput, type WorkstreamStore } from './workstream-store.js';
 import {
   WorkstreamError,
   type Workstream,
@@ -91,8 +92,9 @@ export function resolveAgentNetwork(autonomy: WorkstreamAutonomyConfig, agent: P
 
 /**
  * The tier the CLI process runs at. Read-only uses the driver's enforced tier (degrading only to
- * asking, never to running unasked). Codex keeps its OS sandbox under full-auto; other CLIs stay at
- * workspace-write and the host answers their prompts with the autonomy rule.
+ * asking, never to running unasked). Codex keeps its OS sandbox under full-auto and Claude its own
+ * auto reviewer behind the boundary hook; other CLIs stay at workspace-write and the host answers
+ * their prompts with the autonomy rule.
  */
 export function driverPolicyFor(cliId: string, policy: AgentSessionPolicy): AgentSessionPolicy {
   const driver = (AGENT_DRIVER_IDS as readonly string[]).includes(cliId) ? cliId as AgentDriverId : 'codex';
@@ -101,7 +103,7 @@ export function driverPolicyFor(cliId: string, policy: AgentSessionPolicy): Agen
     if (enforced !== 'read-only') throw new WorkstreamError('invalid_argument', `${cliId} 不能强制只读，不能运行只读 Agent。`);
     return enforced;
   }
-  return policy === 'full-auto' && cliId === 'codex' ? 'full-auto' : 'workspace-write';
+  return policy === 'full-auto' && (cliId === 'codex' || cliId === 'claude') ? 'full-auto' : 'workspace-write';
 }
 
 /** What the host gives a launcher to start one sub-agent's session. */
@@ -129,16 +131,16 @@ export interface WorkstreamDriverLaunchSpec {
 export type WorkstreamDriverLauncher = (spec: WorkstreamDriverLaunchSpec) => AgentSessionDriver;
 
 /** Real-CLI launcher (same split as `swarm-drivers.ts`): Codex via app-server, Claude / Antigravity / Grok natively. */
-export function createWorkstreamDriverLauncher(opts: { mcpServerPath: string; nodePath: string }): WorkstreamDriverLauncher {
+export function createWorkstreamDriverLauncher(opts: { mcpServerPath: string; nodePath: string; userDataDir?: string }): WorkstreamDriverLauncher {
   return (spec) => {
     const env = { AHA_WS_URL: spec.credentials.url, AHA_WS_TOKEN: spec.credentials.token };
     const common = { env, requiredTool: spec.requiredTool, approvedTools: spec.approvedTools, secrets: [spec.credentials.token] };
     if (spec.cliId === 'codex') {
-      return launchCodexPilot({ cwd: spec.cwd, mcp: { serverPath: opts.mcpServerPath, ...common }, events: spec.events });
+      return launchCodexPilot({ cwd: spec.cwd, env: workerGitEnvironment(spec.cwd, opts.userDataDir), mcp: { serverPath: opts.mcpServerPath, ...common }, events: spec.events });
     }
     if (spec.cliId === 'claude' || spec.cliId === 'antigravity' || spec.cliId === 'grok') {
       return launchHeadlessWorkerDriver(spec.cliId, spec.cwd, spec.events, {
-        policy: spec.policy,
+        policy: spec.policy, userDataDir: opts.userDataDir,
         developerInstructions: spec.developerInstructions,
         ...(spec.resumeSessionId ? { resumeSessionId: spec.resumeSessionId } : {}),
         mcp: { command: opts.nodePath, args: [opts.mcpServerPath], ...common },
@@ -240,6 +242,7 @@ export interface WorkstreamAgentRunnerDeps {
 }
 
 interface AgentRuntime {
+  auditStart?: Awaited<ReturnType<typeof readTurnGitSnapshot>>;
   workstreamId: string;
   driver: AgentSessionDriver;
   turnKey: string | null;
@@ -258,6 +261,8 @@ interface HeldRequest {
   facts: PermissionRequestFacts;
   toolInput?: string;
   personOnly: boolean;
+  signal?: AbortSignal;
+  onAbort?: () => void;
 }
 
 const MAX_RECENT_TIMELINE = 20;
@@ -330,6 +335,7 @@ function describeTimeline(event: WorkerTimelineEvent): string | null {
  * built on `swarm-autonomy.ts`, idle dormancy, and the I4 rules for deliveries whose outcome is unknown.
  */
 export class WorkstreamAgentRunner {
+  private readonly audits = new Map<string, Promise<void>>();
   private readonly runtimes = new Map<string, AgentRuntime>();
   private readonly queues = new Map<string, { workstreamId: string; messages: string[] }>();
   private readonly delivering = new Set<string>();
@@ -517,6 +523,7 @@ export class WorkstreamAgentRunner {
   }
 
   private async deliver(agentId: string): Promise<void> {
+    if (this.audits.has(agentId)) await this.audits.get(agentId);
     if (this.closed || this.delivering.has(agentId) || this.runtimes.get(agentId)?.turnKey) return;
     if (!this.queues.get(agentId)?.messages.length) return;
     this.delivering.add(agentId);
@@ -551,6 +558,7 @@ export class WorkstreamAgentRunner {
         this.deps.onDeliveryFailed?.(current ?? agent, { status: 'not_accepted', reason });
         return;
       }
+      rt.auditStart = await readTurnGitSnapshot(agent.cwd);
       // Re-check after the await: an archive, interrupt, stop or shutdown may have begun meanwhile.
       if (!this.mayStart(agentId) || this.runtimes.get(agentId) !== rt || rt.stopping) {
         if (this.runtimes.get(agentId) === rt && !rt.stopping && !this.holds.has(agentId) && !this.closed) {
@@ -628,6 +636,9 @@ export class WorkstreamAgentRunner {
     let rt: AgentRuntime | null = null;
     const live = () => rt !== null && !rt.stopping && this.runtimes.get(agent.id) === rt;
     const events: AgentSessionEvents = {
+      hardBoundaryChecker: facts => hardBoundaryProblem(facts, {
+        worktreePath: agent.cwd, repoRootPath: this.repoRoot(workstream, agent.repoId),
+      }),
       onTurnStarted: () => {},
       onTimeline: (turnKey, event) => {
         if (live() && rt!.turnKey === turnKey) {
@@ -730,6 +741,18 @@ export class WorkstreamAgentRunner {
       pendingMessageCount: queued,
       ...(!agent.readOnly && !agent.authorCliHistory.includes(agent.cliId) ? { authorCliHistory: [...agent.authorCliHistory, agent.cliId] } : {}),
     });
+    if (rt.auditStart) {
+      const audit = turnGitChanges(agent.cwd, rt.auditStart).then(changes => {
+        if (!changes.length || !this.deps.store.getAgent(rt.workstreamId, agentId) || this.deps.store.isWorkstreamReadOnly(rt.workstreamId)) return;
+        const lastBoundaryAudit = changes.join('；');
+        this.deps.store.updateAgent(rt.workstreamId, agentId, { lastBoundaryAudit });
+        this.deps.store.appendBoardEvent(rt.workstreamId, {
+          kind: 'agent-outcome', from: 'host', to: [ORCHESTRATOR_HANDLE],
+          summary: `[回合审计] @${agent.handle} 本轮期间：${lastBoundaryAudit}`,
+        });
+      }).catch(error => console.warn('[workstream] turn audit failed:', error)).finally(() => this.audits.delete(agentId));
+      this.audits.set(agentId, audit);
+    }
     try {
       this.deps.onTurnEnded?.(updated, result);
     } catch (error) {
@@ -967,7 +990,7 @@ export class WorkstreamAgentRunner {
     const agent = this.deps.store.getAgent(workstreamId, agentId);
     if (request.kind === 'question') {
       this.bumpTimeline(agentId, `native question declined: ${QUESTION_GUIDANCE}`);
-      return { answers: {} };
+      return { decision: 'decline', reason: QUESTION_GUIDANCE };
     }
     if (!workstream || !agent || agent.archived) return { decision: 'decline', reason: 'agent is archived' };
     const facts = permissionFactsFromRuntime(approvalToolName(request.method), request);
@@ -983,10 +1006,11 @@ export class WorkstreamAgentRunner {
       key: verdict.key, summary: tail(summary ? `${facts.toolName}: ${summary}` : facts.toolName, 300), reason: tail(verdict.reason, 300), at: this.iso(),
     };
     return new Promise<AgentRuntimeResponse>((resolve) => {
-      this.held.set(record.id, { record, resolve, facts, toolInput: request.toolInput, personOnly: request.personOnly === true });
+      const onAbort = () => this.settle(record.id, 'decline', 'aborted', 'the turn ended before a decision');
+      this.held.set(record.id, { record, resolve, facts, toolInput: request.toolInput, personOnly: request.personOnly === true, signal: request.signal, onAbort });
       this.recentRequests.set(record.id, record);
       while (this.recentRequests.size > MAX_RECENT_REQUESTS) this.recentRequests.delete(this.recentRequests.keys().next().value!);
-      request.signal.addEventListener('abort', () => this.settle(record.id, 'decline', 'aborted', 'the turn ended before a decision'), { once: true });
+      request.signal.addEventListener('abort', onAbort, { once: true });
       try {
         this.deps.store.updateAgent(workstreamId, agentId, { waitingOn: 'permission' });
       } catch (error) {
@@ -1023,6 +1047,7 @@ export class WorkstreamAgentRunner {
       return false;
     }
     this.held.delete(requestId);
+    if (held.onAbort) held.signal?.removeEventListener('abort', held.onAbort);
     held.resolve(decision === 'accept' ? { decision: 'accept' } : { decision: 'decline', ...(reason ? { reason } : {}) });
     const { workstreamId, agentId } = held.record;
     if (![...this.held.values()].some((h) => h.record.agentId === agentId)) {
@@ -1262,7 +1287,7 @@ export class WorkstreamAgentRunner {
       rt.stopping = true;
       this.deps.revokeCredentials(agentId);
     }
-    await Promise.all(runtimes.map(([, rt]) => rt.driver.close(true).catch(() => undefined)));
+    await Promise.all([...this.audits.values(), ...runtimes.map(([, rt]) => rt.driver.close(true).catch(() => undefined))]);
     const unconfirmed: string[] = [];
     await Promise.all(runtimes.map(async ([agentId, rt]) => {
       if (await waitForProcessExit(rt.driver, EXIT_CONFIRM_MS)) {

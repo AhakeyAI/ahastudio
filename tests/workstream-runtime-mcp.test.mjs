@@ -1793,3 +1793,27 @@ test('N-02: the service surfaces a stuck wake overflow on the board and delivers
   await delay(250);
   assert.equal(wakes.length, 1);
 });
+
+test('spawning a writable Antigravity agent appends exactly one host risk notice; other CLIs none', async (t) => {
+  const root = tmpDir(t);
+  const { service, store, ws } = await makeRuntime(t, { root, repo: makeRepo(root), availableClis: ['codex', 'claude', 'antigravity'] });
+  const caller = userCaller(service, ws.id);
+  await service.spawnAgent(caller, { handle: 'agy', cli: 'antigravity', brief: 'write code' });
+  await service.spawnAgent(caller, { handle: 'cdx', cli: 'codex', brief: 'write code' });
+  const notices = store.listBoardEvents(ws.id).filter((e) => e.kind === 'agent-outcome' && e.from === 'host' && e.summary.includes('风险提示'));
+  assert.equal(notices.length, 1);
+  assert.ok(notices[0].summary.includes('@agy'), notices[0]?.summary);
+  assert.deepEqual(notices[0].to, ['orchestrator']);
+});
+
+test('SpawnAgent rejects an unknown policyCap instead of silently widening the agent', async (t) => {
+  const root = tmpDir(t);
+  const { service, store, ws } = await makeRuntime(t, { root, repo: makeRepo(root) });
+  const caller = userCaller(service, ws.id);
+  await assert.rejects(service.spawnAgent(caller, { handle: 'dev', cli: 'codex', brief: 'work', policyCap: 'yolo' }), (error) => {
+    assert.equal(error.code, 'invalid_argument');
+    assert.match(error.message, /yolo/);
+    return true;
+  });
+  assert.equal(store.listAgents(ws.id, { includeArchived: true }).filter((a) => a.handle === 'dev').length, 0, 'no agent was created');
+});

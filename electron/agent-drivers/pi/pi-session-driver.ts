@@ -159,7 +159,7 @@ export class PiSessionDriver implements AgentSessionDriver {
     const clamped = piPermission({ permission: this.requestedPermission });
     return effectivePermissionState({
       requested: this.requestedPermission,
-      effective: clamped.state,
+      effective: { ...clamped.state, readOnly: this.launchedReadOnly },
       reported: this.launchedReadOnly ? 'read-tools' : 'all-tools',
       pendingNextTurn: clamped.state.readOnly !== this.launchedReadOnly,
       fallbackReason: clamped.fallbackReason,

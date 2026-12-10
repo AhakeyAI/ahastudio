@@ -514,3 +514,110 @@ test('pre-D7 snapshots with legacy blindScopeMemberId posts stay isolated from o
   assert.deepEqual(coordSeqs.slice(0, 4), [1, 2, 3, 4]);
   assert.deepEqual(userSeqs.slice(0, 4), [1, 2, 3, 4]);
 });
+
+test('a writable Antigravity member draws exactly one host risk notice; other CLIs none', async (t) => {
+  const { repo } = makeRepo(t, { 'README.md': 'x' });
+  const { service } = await makeSwarm(t, { repo, behaviors: {}, availableClis: ['codex', 'claude', 'antigravity'] });
+  const swarm = await service.createSwarm({ title: 'warn', objective: 'o', repoPath: repo });
+  const coordinator = { swarmId: swarm.id, role: 'coordinator', name: 'coordinator', memberId: null };
+  await service.addMember(coordinator, { name: 'agy', cli: 'antigravity', brief: 'write code' });
+  await service.addMember(coordinator, { name: 'cdx', cli: 'codex', brief: 'write code' });
+  await service.addMember(coordinator, { name: 'cld', cli: 'claude', brief: 'write code' });
+  await service.addMember(coordinator, { name: 'agyro', cli: 'antigravity', readOnly: true, brief: 'look' }).catch(() => {});
+  const notices = posts(service, swarm.id).filter((p) => p.from === 'host' && p.text.includes('[风险提示]'));
+  assert.equal(notices.length, 1);
+  assert.ok(notices[0].text.includes('@agy'), notices[0]?.text);
+  assert.ok(notices[0].text.includes('写入主检出'), notices[0]?.text);
+});
+
+test('swarm(action=add) rejects an unknown policy instead of silently widening the member', async (t) => {
+  const { repo } = makeRepo(t, { 'README.md': 'x' });
+  const { service } = await makeSwarm(t, { repo, behaviors: {}, availableClis: ['codex', 'claude'] });
+  const swarm = await service.createSwarm({ title: 'pol', objective: 'o', repoPath: repo });
+  const coord = startMcp({ AHA_SWARM_URL: service.coordinatorCredentials(swarm.id).url, AHA_SWARM_TOKEN: service.coordinatorCredentials(swarm.id).token });
+  t.after(() => coord.close());
+  await assert.rejects(coord.call('swarm', { action: 'add', name: 'writer', cli: 'codex', brief: 'b', policy: 'yolo' }), /yolo/);
+  assert.equal(service.store.listMembers(swarm.id).filter((m) => m.name === 'writer').length, 0, 'no member was created');
+});
+
+test('respondGrantRequest allow grants once, hashes keys, wakes the member, and matches the next identical request', async (t) => {
+  const { repo } = makeRepo(t, { 'README.md': 'x' });
+  const { service, store } = await makeSwarm(t, { repo, behaviors: {}, availableClis: ['codex', 'claude'] });
+  const swarm = await service.createSwarm({ title: 'g', objective: 'o', repoPath: repo });
+  const coordinator = { swarmId: swarm.id, role: 'coordinator', name: 'coordinator', memberId: null };
+  const member = await service.addMember(coordinator, { name: 'writer', cli: 'codex', brief: 'write' });
+  const ask = (command) => service.onRequest(member.id, {
+    kind: 'approval', method: 'item/commandExecution/requestApproval', toolInput: command, command,
+    cwd: member.cwd, signal: new AbortController().signal,
+  });
+
+  assert.equal((await ask('npm install left-pad')).decision, 'decline');
+  const pending = store.getMember(member.id).grantRequests;
+  assert.equal(pending.length, 1);
+  assert.ok(pending[0].key.startsWith('sha256:'), 'the persisted key is hashed');
+  assert.ok(!pending[0].key.includes('npm install'), 'the key never holds the command text');
+
+  const result = service.respondGrantRequest(swarm.id, member.id, pending[0].id, true);
+  assert.ok('granted' in result);
+  assert.equal(store.getMember(member.id).grantRequests.length, 0, 'the request is consumed');
+  const grants = store.getMember(member.id).grants;
+  assert.equal(grants.length, 1);
+  assert.ok(grants[0].startsWith('sha256:'));
+  assert.ok(store.getMember(member.id).pendingWakeSeqs.length > 0, 'the member is woken');
+  assert.ok(posts(service, swarm.id).some((p) => p.from === 'host' && p.text.includes('[permission granted]') && p.text.includes('人在界面上')));
+
+  assert.equal((await ask('npm install left-pad')).decision, 'accept', 'the next identical request is accepted once');
+  assert.equal((await ask('npm install left-pad')).decision, 'decline', 'the grant is one-shot');
+});
+
+test('respondGrantRequest deny drops the request without a grant or a wake, and read-only tiers cannot be granted', async (t) => {
+  const { repo } = makeRepo(t, { 'README.md': 'x' });
+  const { service, store } = await makeSwarm(t, { repo, behaviors: {}, availableClis: ['codex', 'claude'] });
+  const swarm = await service.createSwarm({ title: 'g', objective: 'o', repoPath: repo });
+  const coordinator = { swarmId: swarm.id, role: 'coordinator', name: 'coordinator', memberId: null };
+  const member = await service.addMember(coordinator, { name: 'writer', cli: 'codex', brief: 'write' });
+  const ask = (command) => service.onRequest(member.id, {
+    kind: 'approval', method: 'item/commandExecution/requestApproval', toolInput: command, command,
+    cwd: member.cwd, signal: new AbortController().signal,
+  });
+
+  await ask('npm install left-pad');
+  const first = store.getMember(member.id).grantRequests[0];
+  const wakesBefore = store.getMember(member.id).pendingWakeSeqs.length;
+  const denied = service.respondGrantRequest(swarm.id, member.id, first.id, false, '太危险');
+  assert.ok('declined' in denied);
+  assert.equal(store.getMember(member.id).grantRequests.length, 0);
+  assert.deepEqual(store.getMember(member.id).grants ?? [], []);
+  assert.equal(store.getMember(member.id).pendingWakeSeqs.length, wakesBefore, 'a decline never wakes the member');
+  const declinePost = posts(service, swarm.id).find((p) => p.from === 'host' && p.text.includes('[permission declined]'));
+  assert.ok(declinePost, 'the coordinator is told');
+  assert.ok(declinePost.text.includes('@coordinator'));
+
+  await ask('npm install right-pad');
+  const second = store.getMember(member.id).grantRequests[0];
+  // The service-level downgrade path also clears pending requests, so pin the tier directly here:
+  // this test only cares that the grant guard refuses a read-only tier.
+  store.runMutation(() => { service.requireSession(swarm.id).memberCeiling = { policy: 'read-only', network: false }; });
+  assert.throws(() => service.respondGrantRequest(swarm.id, member.id, second.id, true), /只读/);
+});
+
+test('a legacy plaintext-key grant request still matches the next identical request once approved', async (t) => {
+  const { repo } = makeRepo(t, { 'README.md': 'x' });
+  const { service, store } = await makeSwarm(t, { repo, behaviors: {}, availableClis: ['codex', 'claude'] });
+  const swarm = await service.createSwarm({ title: 'g', objective: 'o', repoPath: repo });
+  const coordinator = { swarmId: swarm.id, role: 'coordinator', name: 'coordinator', memberId: null };
+  const member = await service.addMember(coordinator, { name: 'writer', cli: 'codex', brief: 'write' });
+  store.runMutation(() => {
+    member.grantRequests = [{ id: 'gabc12', key: 'commandexecution\nnpm install left-pad', summary: 'legacy', reason: 'test', at: new Date().toISOString() }];
+  });
+  service.respondGrantRequest(swarm.id, member.id, 'gabc12', true);
+  const grants = store.getMember(member.id).grants;
+  assert.equal(grants.length, 1);
+  assert.ok(grants[0].startsWith('sha256:'), 'the legacy key is hashed on approval');
+  assert.ok(!grants[0].includes('npm install'));
+  const again = await service.onRequest(member.id, {
+    kind: 'approval', method: 'item/commandExecution/requestApproval', toolInput: 'npm install left-pad', command: 'npm install left-pad',
+    cwd: member.cwd, signal: new AbortController().signal,
+  });
+  assert.equal(again.decision, 'accept', 'the next identical request matches the migrated grant');
+});

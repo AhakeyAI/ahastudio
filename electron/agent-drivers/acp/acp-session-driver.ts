@@ -150,12 +150,15 @@ function fileChanges(update: AcpToolUpdate): WorkerTimelineFileChange[] {
 }
 
 /** Keys ACP tools use for the file or directory they act on, same set the hook dialects read. */
-const ACP_PATH_INPUT_KEYS = ['file_path', 'path', 'notebook_path', 'absolute_path', 'dir_path', 'directory', 'filePath'];
+const ACP_PATH_INPUT_KEYS = [
+  'file_path', 'path', 'Path', 'notebook_path', 'absolute_path', 'AbsolutePath',
+  'target_file', 'TargetFile', 'dir_path', 'DirPath', 'directory', 'Directory', 'filePath', 'SearchPath',
+];
 
 /** The raw command, working directory and paths of a permission request, for the host permission policy. */
 function acpPolicyFacts(toolCall: Obj, command: string | undefined): { command?: string; cwd?: string; paths?: string[] } {
   const raw = object(toolCall.rawInput);
-  const cwd = text(raw.cwd) ?? text(raw.Cwd) ?? text(raw.working_dir) ?? text(raw.workingDir);
+  const cwd = text(raw.cwd) ?? text(raw.Cwd) ?? text(raw.WorkingDirectory) ?? text(raw.working_dir) ?? text(raw.workingDir);
   // `locations` can still be empty at permission time (agents fill it in a later tool_call_update),
   // while the file a write tool acts on already sits in its rawInput.
   const paths = [
@@ -542,7 +545,7 @@ export class AcpSessionDriver implements AgentSessionDriver {
     const rawServer = text(raw.ServerName) ?? text(raw.serverName) ?? text(raw.server);
     const rawTool = text(raw.ToolName) ?? text(raw.toolName) ?? text(raw.tool);
     const names = [
-      this.spec.dialect.toolName?.(toolCall as AcpToolUpdate), text(toolCall.title), text(meta.name),
+      this.spec.dialect.toolName?.(toolCall as AcpToolUpdate), text(toolCall.name), text(toolCall.title), text(meta.name),
       isAhaServer(metaServer) && text(meta.name) ? `${metaServer}__${text(meta.name)}` : undefined,
       isAhaServer(rawServer) && rawTool ? `${rawServer}__${rawTool}` : undefined,
     ];
@@ -774,9 +777,17 @@ export class AcpSessionDriver implements AgentSessionDriver {
     const params = object(record.params);
     const turn = this.active;
     // A reopened session replays its history; only the running prompt's updates are shown.
-    if (!turn || params.sessionId !== this.acpSessionId) return;
+    if (params.sessionId !== this.acpSessionId) return;
+    const update = object(params.update);
+    if (update.sessionUpdate === 'config_option_update') {
+      this.readConfigOptions(update.configOptions);
+      this.emitPermissionState();
+      if (turn) this.sawEvidence(turn);
+      return;
+    }
+    if (!turn) return;
     this.sawEvidence(turn);
-    this.applyUpdate(turn, object(params.update));
+    this.applyUpdate(turn, update);
   }
 
   private sawEvidence(turn: AcpTurn): void {
@@ -839,9 +850,6 @@ export class AcpSessionDriver implements AgentSessionDriver {
         });
         return;
       }
-      case 'config_option_update':
-        this.readConfigOptions(update.configOptions);
-        return;
       case 'current_mode_update':
         this.currentMode = text(update.currentModeId) ?? this.currentMode;
         this.emitPermissionState();
@@ -965,15 +973,20 @@ export class AcpSessionDriver implements AgentSessionDriver {
       return select(reject);
     }
     if (this.hostAnswersRequests && !claimed && aha === null && allow && !workerSandboxBypass) return select(allow);
-    const toolCall = object(request.toolCall);
-    const command = text(object(toolCall.rawInput).command);
-    const title = text(toolCall.title) ?? text(toolCall.kind) ?? 'tool';
+    const rawToolCall = object(request.toolCall);
+    const toolCall = (this.spec.dialect.normalizeToolUpdate?.(rawToolCall as AcpToolUpdate) ?? rawToolCall) as Obj;
+    const rawInput = object(toolCall.rawInput);
+    const command = text(rawInput.command) ?? text(rawInput.CommandLine) ?? text(rawInput.command_line) ?? text(rawInput.commandLine) ?? text(rawInput.cmd);
+    const rawKind = text(toolCall.kind);
+    const dialectTool = this.spec.dialect.toolName?.(toolCall as AcpToolUpdate) ?? text(toolCall.name);
+    const methodTool = (!rawKind || rawKind === 'other') && dialectTool ? dialectTool : (rawKind ?? dialectTool ?? 'tool');
+    const title = text(toolCall.title) ?? dialectTool ?? rawKind ?? 'tool';
     const signal = AbortSignal.any([this.disconnect.signal, turn.abort.signal]);
     let response: AgentRuntimeResponse;
     try {
       response = await this.events.onRequest(turn.turnKey, {
         kind: 'approval',
-        method: `session/request_permission/${text(toolCall.kind) ?? 'tool'}`,
+        method: `session/request_permission/${methodTool}`,
         toolInput: this.redact(command ?? title),
         ...acpPolicyFacts(toolCall, command),
         ...(sandboxBypass ? { dangerouslyDisableSandbox: true } : {}),

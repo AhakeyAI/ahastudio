@@ -1285,6 +1285,8 @@ export interface SwarmMemberView {
   channels: string[];
   brief: string;
   pendingWakes: number;
+  /** Permission requests waiting for the person; older main processes omit it. */
+  grantRequests?: Array<{ id: string; summary: string; reason: string; at: string }>;
   lastOutcomeUnknown: boolean;
   lastError: string | null;
   lastTurnText: string | null;
@@ -1342,6 +1344,7 @@ export interface SwarmApi {
   approvePlan: (opts: { swarmId: string; proposedAt: string }) => SwarmResult;
   post: (opts: { swarmId: string; text: string; channel?: string; replyTo?: number }) => SwarmResult<{ seq: number; woke: string[] }>;
   memberAction: (opts: { swarmId: string; name: string; action: 'kill'; force?: boolean }) => SwarmResult<{ result: Record<string, unknown> }>;
+  respondGrant: (opts: { swarmId: string; memberId: string; requestId: string; allow: boolean; reason?: string }) => SwarmResult<{ result: { granted: string } | { declined: string } }>;
   memberTimeline: (opts: { swarmId: string; memberId: string }) => SwarmResult<{ timeline: WorkerTimelineSnapshot | null }>;
   onChanged: (cb: (event: { swarmId: string; reason: string }) => void) => () => void;
   onMemberTimelinePatch: (cb: (patch: WorkerTimelinePatch) => void) => () => void;

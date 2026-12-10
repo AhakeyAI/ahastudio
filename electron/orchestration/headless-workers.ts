@@ -136,8 +136,9 @@ export function ahaToolDecision(
   options: { allowSubWorkers?: boolean; approvedTools?: readonly string[] } = {},
 ): 'allow' | 'ask' | 'deny' {
   if (role === 'coordinator') return 'allow';
+  const normalizedTool = tool.trim().toLowerCase();
   const approved = options.approvedTools ?? workerApprovedMcpTools({ policy, allowSubWorkers: options.allowSubWorkers });
-  if (approved.includes(tool)) return 'allow';
+  if (approved.some((entry) => entry.trim().toLowerCase() === normalizedTool)) return 'allow';
   return policy === 'full-auto' ? 'deny' : 'ask';
 }
 

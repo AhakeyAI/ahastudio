@@ -123,6 +123,83 @@ test('an existing writable member relaunches and resumes read-only after the coo
   assert.equal(drivers[1].turns, 1);
 });
 
+test('Claude relaunch waits for OS exit and receives resume context at process launch', async t => {
+  const { service, store, swarm, coordinator, member, drivers } = await setup(t, 'claude');
+  let confirmExit;
+  drivers[0].exitConfirmed = new Promise(resolve => { confirmExit = resolve; });
+  service.setMemberCeiling(swarm.id, { policy: 'read-only', network: false });
+  service.postMessage(coordinator, { text: '@writer review' });
+  try {
+    await waitFor(() => drivers[0].closeCalls > 0);
+    assert.equal(drivers.length, 1);
+  } finally {
+    confirmExit();
+  }
+  await waitFor(() => store.getMember(member.id).turnCount === 2);
+  assert.equal(drivers[1].spec.resumeSessionId, 'fake-writer');
+  assert.ok(drivers[1].spec.developerInstructions);
+  assert.equal(drivers[1].spec.developerInstructions, drivers[1].openInputs[0].developerInstructions);
+});
+
+test('dispose returns after five seconds without releasing a live writer', async t => {
+  const { service, member, drivers } = await setup(t, 'claude');
+  let confirmExit;
+  drivers[0].exitConfirmed = new Promise(resolve => { confirmExit = resolve; });
+  const started = Date.now();
+  const safety = setTimeout(confirmExit, 8_000);
+  try {
+    await service.dispose();
+    assert.ok(Date.now() - started < 7_500);
+    assert.equal(service.runtime.has(member.id), true);
+  } finally {
+    clearTimeout(safety);
+    confirmExit();
+  }
+});
+
+test('Swarm records one board notice for HEAD and main checkout status changes during a turn', async t => {
+  const { service, store, swarm, coordinator, member, drivers } = await setup(t, 'claude');
+  const repo = swarm.repoRootPath;
+  const sibling = join(repo, '..', 'sibling');
+  execFileSync('git', ['worktree', 'add', '-q', '-b', 'sibling', sibling], { cwd: repo });
+  const driver = drivers[0];
+  const start = driver.startTurn.bind(driver);
+  driver.startTurn = input => {
+    execFileSync('git', ['commit', '--allow-empty', '-qm', 'probe'], { cwd: member.cwd });
+    writeFileSync(join(repo, 'audit.txt'), 'main');
+    writeFileSync(join(sibling, 'audit.txt'), 'sibling');
+    return start(input);
+  };
+  service.postMessage(coordinator, { text: '@writer inspect' });
+  const audit = await waitFor(() => store.getMember(member.id).lastBoundaryAudit);
+  assert.match(audit, /HEAD/);
+  assert.ok(audit.includes(repo.replaceAll('\\', '/')));
+  assert.ok(!audit.includes(sibling.replaceAll('\\', '/')), 'sibling worktree edits are not audited');
+  assert.equal(store.listPosts(swarm.id).filter(p => p.text.includes('[回合审计]')).length, 1);
+});
+
+test('members editing only their own worktrees during a turn raise no boundary audit', async t => {
+  const { service, store, swarm, coordinator, member, drivers } = await setup(t, 'claude');
+  const second = await service.addMember(coordinator, { name: 'writer2', cli: 'claude', brief: 'inspect the repository' });
+  await waitFor(() => store.getMember(second.id).turnCount === 1, 'second member initial turn');
+  assert.equal(drivers.length, 2);
+  for (const [index, cwd] of [member.cwd, second.cwd].entries()) {
+    const driver = drivers[index];
+    const start = driver.startTurn.bind(driver);
+    driver.startTurn = input => {
+      writeFileSync(join(cwd, 'own-edit.txt'), `member ${index}`);
+      return start(input);
+    };
+  }
+  service.postMessage(coordinator, { text: '@writer inspect' });
+  service.postMessage(coordinator, { text: '@writer2 inspect' });
+  await waitFor(() => store.getMember(member.id).turnCount === 2 && store.getMember(second.id).turnCount === 2, 'both members finish their turns');
+  await waitFor(() => service.audits.size === 0, 'turn audits settle');
+  assert.equal(store.getMember(member.id).lastBoundaryAudit, undefined);
+  assert.equal(store.getMember(second.id).lastBoundaryAudit, undefined);
+  assert.equal(store.listPosts(swarm.id).filter(p => p.text.includes('[回合审计]')).length, 0);
+});
+
 test('a writable member whose driver lacks read-only support pauses instead of launching or reusing its writer', async (t) => {
   const { service, store, swarm, coordinator, member, drivers } = await setup(t, 'grok');
   service.setMemberCeiling(swarm.id, { policy: 'read-only', network: false });

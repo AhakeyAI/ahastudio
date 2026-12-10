@@ -26,6 +26,8 @@ export interface SwarmMemberView {
   channels: string[];
   brief: string;
   pendingWakes: number;
+  /** Permission requests waiting for the person (never the key). */
+  grantRequests: Array<{ id: string; summary: string; reason: string; at: string }>;
   lastOutcomeUnknown: boolean;
   lastError: string | null;
   lastTurnText: string | null;
@@ -73,6 +75,7 @@ export function memberView(service: SwarmService, member: SwarmMember, timelineH
     model: member.model, effort: member.effort, readOnly: member.readOnly, workspaceMode: member.workspaceMode, cwd: member.cwd,
     worktreePath: member.worktreePath, branch: member.branch, channels: [...member.channels], brief: member.brief,
     pendingWakes: member.pendingWakeSeqs.length,
+    grantRequests: (member.grantRequests ?? []).map((r) => ({ id: r.id, summary: r.summary, reason: r.reason, at: r.at })),
     lastOutcomeUnknown: member.lastOutcomeUnknown, lastError: member.lastError, lastTurnText: tail(member.lastTurnText, 600),
     turnCount: member.turnCount, timelineHandle, createdAt: member.createdAt, updatedAt: member.updatedAt, killedAt: member.killedAt,
   };

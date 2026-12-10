@@ -36,7 +36,7 @@ test('legacy tiers migrate losslessly and the legacy mirror is never wider', () 
 test('the driver matrix matches the plan and clamping never widens', () => {
   assert.deepEqual(DRIVER_PERMISSION_SUPPORT.codex.permissionModes, ['own', 'ask', 'auto', 'full-access']);
   assert.deepEqual(DRIVER_PERMISSION_SUPPORT.claude.permissionModes, ['own', 'ask', 'accept-edits', 'auto', 'full-access']);
-  assert.deepEqual(DRIVER_PERMISSION_SUPPORT.antigravity.permissionModes, ['own', 'ask', 'accept-edits', 'full-access']);
+  assert.deepEqual(DRIVER_PERMISSION_SUPPORT.antigravity.permissionModes, ['own', 'ask', 'accept-edits', 'auto', 'full-access']);
   assert.equal(DRIVER_PERMISSION_SUPPORT.antigravity.supportsReadOnly, false);
   assert.deepEqual(DRIVER_PERMISSION_SUPPORT.grok.permissionModes, ['own', 'ask', 'full-access']);
   assert.equal(DRIVER_PERMISSION_SUPPORT.opencode.supportsReadOnly, true);
@@ -49,6 +49,10 @@ test('the driver matrix matches the plan and clamping never widens', () => {
   assert.deepEqual(clampPermissionChoice(DRIVER_PERMISSION_SUPPORT.grok, S('auto')), { state: S('ask'), fallbackReason: 'unsupported_mode:auto' });
   assert.deepEqual(clampPermissionChoice(DRIVER_PERMISSION_SUPPORT.antigravity, S('full-access', true)).state, S('ask'),
     'read-only that cannot be enforced falls back to asking, never to full access');
+  for (const legacy of ['workspace-write', 'full-auto']) {
+    const worker = clampPermissionChoice(DRIVER_PERMISSION_SUPPORT.antigravity, permissionStateFrom({ policy: legacy }), 'sandboxed-worker').state;
+    assert.notEqual(worker.permissionMode, 'auto', `a worker legacy tier never lands on native auto (${legacy})`);
+  }
   assert.deepEqual(clampPermissionChoice(DRIVER_PERMISSION_SUPPORT.codex, S('own'), 'sandboxed-worker'),
     { state: S('ask'), fallbackReason: 'own_not_allowed_for_worker' });
   // Pi cannot ask: asking becomes read-only tools, the nearest state that is not wider.
@@ -183,7 +187,7 @@ test('Codex policy projection keeps sandboxed workers inside the workspace sandb
 
 test('Claude plans: bypass only for direct conversations, read-only guard, mode reports and refusals', () => {
   assert.deepEqual(claudePermissionPlan(S('full-access'), 'direct'), { mode: 'bypassPermissions', allowBypass: true, hostAutoAllow: true, readOnlyGuard: false });
-  assert.deepEqual(claudePermissionPlan(S('full-access'), 'sandboxed-worker'), { mode: 'acceptEdits', allowBypass: false, hostAutoAllow: true, readOnlyGuard: false });
+  assert.deepEqual(claudePermissionPlan(S('full-access'), 'sandboxed-worker'), { mode: 'auto', allowBypass: false, hostAutoAllow: false, readOnlyGuard: false });
   assert.equal(claudePermissionPlan(S('own'), 'direct').mode, null);
   assert.equal(claudePermissionPlan(S('own'), 'sandboxed-worker').mode, 'default');
   assert.deepEqual(claudePermissionPlan(S('auto', true), 'direct'), { mode: 'plan', allowBypass: true, hostAutoAllow: false, readOnlyGuard: true });

@@ -82,7 +82,7 @@ export const CLAUDE_SESSION_ENV: Readonly<Record<string, string>> = {
 
 /** SDK PreToolUse hook that enforces `read-only` even when user settings auto-allow write tools. */
 export const CLAUDE_READ_ONLY_HOOK_ID = 'aha_readonly_guard';
-export const CLAUDE_READ_ONLY_HOOK_MATCHER = 'Edit|MultiEdit|Write|NotebookEdit|ExitPlanMode';
+export const CLAUDE_READ_ONLY_HOOK_MATCHER = 'Edit|MultiEdit|Write|NotebookEdit|ExitPlanMode|Bash|PowerShell';
 
 /** SDK PreToolUse hook that answers Aha MCP tool calls by orchestration role, whatever the permission mode. */
 export const CLAUDE_AHA_MCP_HOOK_ID = 'aha_mcp_gate';
@@ -347,7 +347,7 @@ export function buildClaudeUserContent(
 
 export interface ParsedClaudeAskUserQuestion {
   questions: AgentQuestion[];
-  reply: (answers: Record<string, string[]> | null, toolUseId: string) => Obj;
+  reply: (answers: Record<string, string[]> | null, toolUseId: string, declineReason?: string) => Obj;
 }
 
 /**
@@ -385,11 +385,12 @@ export function parseClaudeAskUserQuestion(input: Obj): ParsedClaudeAskUserQuest
 
   return {
     questions: entries.map((entry) => entry.question),
-    reply: (answers, toolUseId) => {
+    reply: (answers, toolUseId, declineReason) => {
+      const defaultMessage = declineReason?.trim() || 'The user dismissed these questions without answering. End your turn and wait for them.';
       if (!answers) {
         return {
           behavior: 'deny',
-          message: 'The user dismissed these questions without answering. End your turn and wait for them.',
+          message: defaultMessage,
           ...(toolUseId ? { toolUseID: toolUseId } : {}),
         };
       }
@@ -402,7 +403,7 @@ export function parseClaudeAskUserQuestion(input: Obj): ParsedClaudeAskUserQuest
       if (Object.keys(mapped).length === 0) {
         return {
           behavior: 'deny',
-          message: 'The user dismissed these questions without answering. End your turn and wait for them.',
+          message: defaultMessage,
           ...(toolUseId ? { toolUseID: toolUseId } : {}),
         };
       }

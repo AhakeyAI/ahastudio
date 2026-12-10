@@ -185,9 +185,11 @@ function normalizeAgyToolUpdate(update: AcpToolUpdate): AcpToolUpdate {
   const exitCode = pick(output, AGY_COMMAND_FIELDS.exitCode);
   return {
     ...update,
-    ...(typeof command === 'string' ? { rawInput: { command, ...(typeof cwd === 'string' ? { cwd } : {}) } } : {}),
+    ...(typeof command === 'string' || typeof cwd === 'string'
+      ? { rawInput: { ...input, ...(typeof command === 'string' ? { command } : {}), ...(typeof cwd === 'string' ? { cwd } : {}) } }
+      : {}),
     ...(typeof stdout === 'string' || typeof exitCode === 'number'
-      ? { rawOutput: { ...(typeof stdout === 'string' ? { stdout } : {}), ...(typeof exitCode === 'number' ? { exitCode } : {}) } }
+      ? { rawOutput: { ...output, ...(typeof stdout === 'string' ? { stdout } : {}), ...(typeof exitCode === 'number' ? { exitCode } : {}) } }
       : {}),
   };
 }
@@ -335,7 +337,7 @@ export const ACP_LAUNCH_SPECS: Readonly<Record<AcpLaunchSpec['driver'], AcpLaunc
     dialect: ANTIGRAVITY_DIALECT,
     // agy has no full-access session mode, so its launch flag grants it; plan approvals still reach the person.
     permissionModeConfig: {
-      values: { ask: 'default', 'accept-edits': 'accept-edits', 'full-access': 'default' },
+      values: { ask: 'default', 'accept-edits': 'accept-edits', auto: 'auto', 'full-access': 'default' },
       fullAccessAtLaunch: true,
     },
     fullAccessArgs: ['--dangerously-skip-permissions'],

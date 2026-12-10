@@ -216,9 +216,12 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
       : service.dismissAskUser(input.workstreamId, input.askId)
   ));
   secure('respond-permission', z.object({
-    workstreamId, agentId, requestId: z.string().regex(/^perm_[a-f0-9]{4,32}$/), allow: z.boolean(), reason: z.string().max(1_000).optional(),
+    workstreamId, agentId, requestId: z.string().regex(/^(perm_[a-f0-9]{4,32}|g[a-f0-9]{6})$/), allow: z.boolean(), reason: z.string().max(1_000).optional(),
   }).strict(), (input) => {
     writable(input.workstreamId);
+    if (input.requestId.startsWith('g')) {
+      return { resolved: true, result: service.respondSwarmGrantRequest(input.workstreamId, input.agentId, input.requestId, input.allow, input.reason) };
+    }
     if (input.allow) return { resolved: true, result: service.grantAgentPermission(input.workstreamId, input.agentId, input.requestId, { via: 'ui' }) };
     return { resolved: service.denyAgentPermission(input.workstreamId, input.agentId, input.requestId, input.reason) };
   });

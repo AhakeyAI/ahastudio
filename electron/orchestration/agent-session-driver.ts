@@ -114,6 +114,7 @@ export type AgentGoalAction =
  * the provider stopped; whether the work is accepted is the caller's decision.
  */
 export interface AgentSessionEvents {
+  hardBoundaryChecker?: (facts: import('./permission-policy.js').PermissionRequestFacts) => string | null;
   onTurnStarted: (turnKey: string) => void;
   onTurnCompleted: (turnKey: string, result: AgentTurnResult) => void;
   onRequest: (turnKey: string, request: AgentRuntimeRequest) => Promise<AgentRuntimeResponse>;

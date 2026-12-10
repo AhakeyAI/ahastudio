@@ -130,7 +130,7 @@ export interface DriverPermissionSupport {
 export const DRIVER_PERMISSION_SUPPORT: Readonly<Record<PermissionDriverId, DriverPermissionSupport>> = {
   codex: { permissionModes: ['own', 'ask', 'auto', 'full-access'], asksNoApprovals: false, supportsReadOnly: true, readOnlyNeedsRelaunch: false },
   claude: { permissionModes: ['own', 'ask', 'accept-edits', 'auto', 'full-access'], asksNoApprovals: false, supportsReadOnly: true, readOnlyNeedsRelaunch: false },
-  antigravity: { permissionModes: ['own', 'ask', 'accept-edits', 'full-access'], asksNoApprovals: false, supportsReadOnly: false, readOnlyNeedsRelaunch: false },
+  antigravity: { permissionModes: ['own', 'ask', 'accept-edits', 'auto', 'full-access'], asksNoApprovals: false, supportsReadOnly: false, readOnlyNeedsRelaunch: false },
   grok: { permissionModes: ['own', 'ask', 'full-access'], asksNoApprovals: false, supportsReadOnly: false, readOnlyNeedsRelaunch: false },
   opencode: { permissionModes: ['own', 'ask', 'full-access'], asksNoApprovals: false, supportsReadOnly: true, readOnlyNeedsRelaunch: false },
   // Pi never asks before a tool: its only honest mode is full access, narrowed by read-only tools.
@@ -342,6 +342,7 @@ export const TERMINAL_PERMISSION_ARGS: Readonly<Record<PermissionAgentId, Termin
   antigravity: {
     ask: ['--mode', 'default'],
     'accept-edits': ['--mode', 'accept-edits'],
+    auto: ['--mode', 'auto'],
     'full-access': ['--dangerously-skip-permissions'],
   },
   grok: {

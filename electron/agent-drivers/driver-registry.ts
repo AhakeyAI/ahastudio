@@ -5,6 +5,7 @@ import {
 } from '../orchestration/agent-permissions.js';
 import { AcpSessionDriver } from './acp/acp-session-driver.js';
 import { ACP_LAUNCH_SPECS, acpLaunchArgs, acpLaunchGrantsFullAccess, type AcpLaunchSpec } from './acp/acp-dialects.js';
+import { workerGitEnvironment } from '../git/worker-git.js';
 import { resolveAgentCommand, spawnAgentProcess } from './agent-process.js';
 import {
   CLAUDE_BUILTIN_MULTI_AGENT_TOOLS, CLAUDE_PARENT_SESSION_ENV_KEYS, CLAUDE_SESSION_ENV, claudeAhaMcpConfig, claudeLaunchArgs,
@@ -84,7 +85,7 @@ export function claudeDisallowedToolsForSession(options: {
 function launchClaude(cwd: string, events: AgentSessionEvents, options: {
   policy: AgentSessionPolicy; resumeSessionId?: string; mcp?: AhaMcpServerSpec; role?: 'coordinator' | 'worker'; instructions?: string;
   allowSubWorkers?: boolean; requiredTool?: string | null; approvedTools?: readonly string[];
-  permission?: AgentPermissionState; executionScope: PermissionExecutionScope;
+  permission?: AgentPermissionState; executionScope: PermissionExecutionScope; workerEnv?: Record<string, string>;
   disallowedTools?: readonly string[];
 }): ClaudeSessionDriver {
   const {
@@ -108,7 +109,7 @@ function launchClaude(cwd: string, events: AgentSessionEvents, options: {
         ...(disallowedTools?.length ? { disallowedTools } : {}),
         ...(instructions ? { appendSystemPrompt: instructions } : {}),
       }),
-      env: CLAUDE_SESSION_ENV,
+      env: { ...CLAUDE_SESSION_ENV, ...options.workerEnv },
       envToDelete: CLAUDE_PARENT_SESSION_ENV_KEYS,
     }),
     events, {
@@ -128,13 +129,13 @@ function launchClaude(cwd: string, events: AgentSessionEvents, options: {
 
 function launchAcp(spec: AcpLaunchSpec, cwd: string, events: AgentSessionEvents, options: {
   mcp?: AhaMcpServerSpec; role?: 'coordinator' | 'worker'; allowSubWorkers?: boolean; approvedTools?: readonly string[];
-  permission: AgentPermissionState; executionScope: PermissionExecutionScope;
+  permission: AgentPermissionState; executionScope: PermissionExecutionScope; workerEnv?: Record<string, string>;
 }): AcpSessionDriver {
   const { mcp, role, allowSubWorkers, approvedTools, permission, executionScope } = options;
   const effectiveApprovedTools = approvedTools ?? mcp?.approvedTools;
   const serverName = AHA_ACP_SERVER_NAME[spec.driver];
   return new AcpSessionDriver(
-    spawnAgentProcess({ command: spec.command, args: acpLaunchArgs(spec, permission, executionScope), cwd, env: spec.env }), spec, events,
+    spawnAgentProcess({ command: spec.command, args: acpLaunchArgs(spec, permission, executionScope), cwd, env: { ...spec.env, ...options.workerEnv } }), spec, events,
     {
       permission, executionScope, launchedFullAccess: acpLaunchGrantsFullAccess(spec, permission, executionScope),
       ...(mcp ? { mcpServers: acpMcpServers(mcp, serverName), secrets: ahaMcpSecrets(mcp.env, mcp.secrets) } : {}),
@@ -156,6 +157,7 @@ export function headlessWorkerCommand(cliId: 'claude' | 'antigravity' | 'grok'):
 }
 
 export interface HeadlessWorkerDriverLaunchOptions {
+  userDataDir?: string;
   policy: AgentSessionPolicy;
   mcp: AhaMcpServerSpec;
   allowSubWorkers?: boolean;
@@ -176,11 +178,12 @@ export function launchHeadlessWorkerDriver(
   cliId: 'claude' | 'antigravity' | 'grok', cwd: string, events: AgentSessionEvents,
   options: HeadlessWorkerDriverLaunchOptions,
 ): AgentSessionDriver {
+  const workerEnv = workerGitEnvironment(cwd, options.userDataDir);
   const { allowSubWorkers, resumeSessionId, developerInstructions, requiredTool, approvedTools } = options;
   if (cliId === 'claude') {
     const disallowedTools = claudeDisallowedToolsForSession({ role: 'worker' });
     return launchClaude(cwd, events, {
-      policy: options.policy, mcp: options.mcp, role: 'worker', allowSubWorkers, executionScope: 'sandboxed-worker',
+      policy: options.policy, workerEnv, mcp: options.mcp, role: 'worker', allowSubWorkers, executionScope: 'sandboxed-worker',
       ...(disallowedTools ? { disallowedTools } : {}),
       ...(resumeSessionId ? { resumeSessionId } : {}),
       ...(developerInstructions ? { instructions: developerInstructions } : {}),
@@ -189,7 +192,7 @@ export function launchHeadlessWorkerDriver(
     });
   }
   return launchAcp(ACP_LAUNCH_SPECS[cliId], cwd, events, {
-    mcp: options.mcp, role: 'worker', allowSubWorkers,
+    workerEnv, mcp: options.mcp, role: 'worker', allowSubWorkers,
     permission: permissionStateFrom({ policy: options.policy }), executionScope: 'sandboxed-worker',
     ...(approvedTools !== undefined ? { approvedTools } : {}),
   });

@@ -10,7 +10,7 @@ const swarmId = z.string().regex(/^sw_[A-Za-z0-9_-]{1,64}$/);
 const sessionId = z.string().min(1).max(128);
 const memberName = z.string().regex(/^[a-z][a-z0-9-]{0,31}$/);
 const CHANGE_THROTTLE_MS = 120;
-const SWARM_WRITE_CHANNELS: ReadonlySet<string> = new Set(['start', 'unbind', 'approve-plan', 'post', 'member-action']);
+const SWARM_WRITE_CHANNELS: ReadonlySet<string> = new Set(['start', 'unbind', 'approve-plan', 'post', 'member-action', 'respond-grant']);
 
 export interface SwarmIpcHost {
   service: SwarmService;
@@ -76,6 +76,12 @@ export function registerSwarmIpc(ctx: IpcContext, host: SwarmIpcHost): { dispose
     await service.killMember(input.swarmId, input.name, { force: input.force === true });
     return { result: { killed: input.name } };
   });
+  secure('respond-grant', z.object({
+    swarmId, memberId: z.string().min(1).max(64), requestId: z.string().regex(/^g[a-f0-9]{6}$/),
+    allow: z.boolean(), reason: z.string().max(1_000).optional(),
+  }).strict(), async (input) => ({
+    result: await service.respondGrantRequest(input.swarmId, input.memberId, input.requestId, input.allow, input.reason),
+  }));
   secure('member-timeline', z.object({ swarmId, memberId: z.string().min(1).max(64) }).strict(), (input) => {
     const member = service.store.getMember(input.memberId);
     if (!member || member.swarmId !== input.swarmId) throw new Error('成员不存在');

@@ -196,6 +196,7 @@ export interface NewAgentInput {
 
 /** Fields a runtime may patch directly. Crash-gate fields and archive state have dedicated methods. */
 export type WorkstreamAgentPatch = Partial<Pick<WorkstreamAgent,
+  | 'lastBoundaryAudit'
   | 'title'
   | 'renamedByUser'
   | 'status'

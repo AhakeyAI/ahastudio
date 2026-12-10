@@ -38,7 +38,8 @@ import {
   normalizeOrchestrationSettings,
 } from './store.js';
 import { getDefaultWorkspaceStateStore } from './persistence/workspace-state-store.js';
-import { snapshotRunningPermission } from './orchestration/agent-permissions.js';
+import { resolveDriverPermission, snapshotRunningPermission } from './orchestration/agent-permissions.js';
+import { normalizeDriverId } from './agent-drivers/driver-capabilities.js';
 
 const __dirname = fileURLToPath(new URL('.', import.meta.url));
 const APP_ROOT = resolve(__dirname, '..');
@@ -435,7 +436,7 @@ app.whenReady().then(async () => {
     deliverOrchestratorWake: async ({ sessionId, prompt }) => (workstreamSessions
       ? workstreamSessions.wake(sessionId, prompt)
       : { status: 'not_accepted', reason: 'Orchestrator 会话尚未就绪' }),
-    launchDriver: createWorkstreamDriverLauncher({ mcpServerPath: workstreamMcpServerPath, nodePath: resolveBinaryFromPath('node') ?? 'node' }),
+    launchDriver: createWorkstreamDriverLauncher({ userDataDir: app.getPath('userData'), mcpServerPath: workstreamMcpServerPath, nodePath: resolveBinaryFromPath('node') ?? 'node' }),
     availableClis: swarmAvailableClis,
     onAgentTimelinePatch: (change) => {
       for (const listener of workstreamTimelineListeners) listener(change);
@@ -478,7 +479,7 @@ app.whenReady().then(async () => {
   let swarmHttp: InstanceType<typeof SwarmHttpServer>;
   const swarmService = new SwarmService({
     store: swarmStore,
-    launchDriver: createSwarmDriverLauncher({ mcpServerPath: swarmMcpServerPath, nodePath: resolveBinaryFromPath('node') ?? 'node' }),
+    launchDriver: createSwarmDriverLauncher({ userDataDir: app.getPath('userData'), mcpServerPath: swarmMcpServerPath, nodePath: resolveBinaryFromPath('node') ?? 'node' }),
     endpointUrl: () => swarmHttp.url,
     availableClis: swarmAvailableClis,
     ...(workstreamService ? workstreamService.swarmHooks(swarmDownstream) : swarmDownstream),
@@ -667,7 +668,7 @@ app.whenReady().then(async () => {
       const orchestrator = workstreamService.store.getAgent(ws.id, ws.orchestratorAgentId);
       const info = await agentSessions.create({
         cwd: ws.orchestratorCwd, policy: ws.autonomy.memberCeiling.policy, network: ws.autonomy.memberCeiling.network,
-        ...(ws.autonomy.memberCeiling.permission ? { permission: { ...ws.autonomy.memberCeiling.permission } } : {}),
+        permission: { ...(ws.autonomy.memberCeiling.permission ?? resolveDriverPermission(normalizeDriverId(orchestrator?.cliId), getAgentPermissions()).state) },
         provider: (orchestrator?.cliId ?? 'codex') as import('./orchestration/agent-session-driver.js').AgentProvider,
         title: `${ws.title} · Orchestrator`, workstreamId: ws.id, sessionRole: 'orchestrator',
       });

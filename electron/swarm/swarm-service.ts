@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { inspectGitRepo } from '../git/git-service.js';
 import type {
   AgentRuntimeRequest,
@@ -30,6 +30,7 @@ import {
   resolveWakeTargets,
   SWARM_NAME_PATTERN,
 } from './swarm-board.js';
+import { readTurnGitSnapshot, turnGitChanges } from '../git/worker-git.js';
 import { autonomyProblem, effectiveMemberPolicy, hardBoundaryProblem, memberNetwork, memberTier } from './swarm-autonomy.js';
 import { swarmApprovedTools, SWARM_REQUIRED_TOOL } from './swarm-permissions.js';
 import { buildMemberPreamble, formatPostsForPrompt } from './swarm-prompts.js';
@@ -38,6 +39,7 @@ import {
   SWARM_MAIN_CHANNEL,
   SWARM_RESERVED_NAMES,
   type SwarmCaller,
+  type SwarmGrantRequest,
   type SwarmChannel,
   type SwarmMember,
   type SwarmMemberRoleKind,
@@ -55,6 +57,8 @@ export interface SwarmDriverLaunchSpec {
   cliId: string;
   cwd: string;
   policy: AgentSessionPolicy;
+  resumeSessionId?: string;
+  developerInstructions?: string;
   /** Members are always sandboxed workers: never unsandboxed access or a persisted "always" grant. */
   executionScope: 'sandboxed-worker';
   /** The member's own Swarm MCP credentials; the token is redacted from everything the driver reports. */
@@ -109,6 +113,8 @@ export interface AddMemberInput {
 }
 
 interface MemberRuntime {
+  auditStart?: Awaited<ReturnType<typeof readTurnGitSnapshot>>;
+  stopping?: Promise<void>;
   driver: AgentSessionDriver;
   token: string;
   turnKey: string | null;
@@ -138,7 +144,7 @@ export const swarmMemberTimelineHandle = (memberId: string) => `swarm:${memberId
 function grantKey(facts: { toolName: string; command?: string; paths?: readonly string[] }, toolInput?: string): string | null {
   const detail = (facts.command ?? (facts.paths?.length ? facts.paths.join('\n') : toolInput ?? '')).trim().replace(/\s+/g, ' ');
   if (!detail) return null;
-  return `${facts.toolName.toLowerCase()}\n${detail}`;
+  return 'sha256:' + createHash('sha256').update(`${facts.toolName.toLowerCase()}\n${detail}`).digest('hex');
 }
 
 function planList(value: unknown, max = MAX_PLAN_ITEMS): string[] {
@@ -171,6 +177,7 @@ function tail(text: string, max: number): string {
  */
 export class SwarmService {
   readonly store: SwarmStore;
+  private readonly audits = new Map<string, Promise<void>>();
   private readonly runtime = new Map<string, MemberRuntime>();
   private readonly tokens = new Map<string, SwarmCaller>();
   private readonly coordinatorTokens = new Map<string, string>();
@@ -215,8 +222,15 @@ export class SwarmService {
     this.disposed = true;
     for (const waiter of this.waiters) waiter.resolve([]);
     this.waiters.clear();
-    await Promise.all([...this.runtime.values()].map((rt) => rt.driver.close(true).catch(() => undefined)));
-    this.runtime.clear();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        Promise.all([...this.audits.values(), ...[...this.runtime.keys()].map(memberId => this.stopRuntime(memberId))]),
+        new Promise<void>(resolve => { timer = setTimeout(resolve, 5_000); }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
     this.tokens.clear();
   }
 
@@ -334,16 +348,41 @@ export class SwarmService {
     const member = this.requireMember(swarmIdValue, name);
     const request = member.grantRequests?.find((r) => r.id === requestId);
     if (!request) throw new OrchestrationError('not_found', `@${member.name} 没有编号为 ${requestId} 的权限请求。`);
+    const words = this.requirePersonConfirmation(session, request.at, '放行权限');
+    return this.grantRequest(session, member, request, `人在主对话中同意（「${words}」）`);
+  }
+
+  /**
+   * The shared half of approving a grant request: refuses a read-only tier, stores the hashed key
+   * (legacy plaintext keys from older snapshots are hashed here so the next identical request still
+   * matches), drops the request and wakes the member with how the person approved.
+   */
+  private grantRequest(session: SwarmSession, member: SwarmMember, request: SwarmGrantRequest & { key: string }, how: string): { granted: string } {
     if (memberTier(session, member) === 'read-only') {
       throw new OrchestrationError('operation_rejected', '主对话是只读权限，不能再放行写入操作。');
     }
-    const words = this.requirePersonConfirmation(session, request.at, '放行权限');
+    const key = request.key.startsWith('sha256:') ? request.key : 'sha256:' + createHash('sha256').update(request.key).digest('hex');
     this.store.runMutation(() => {
-      member.grants = [...new Set([...(member.grants ?? []), request.key])].slice(-10);
+      member.grants = [...new Set([...(member.grants ?? []), key])].slice(-10);
+      member.grantRequests = (member.grantRequests ?? []).filter((r) => r.id !== request.id);
+    });
+    this.hostPost(session, `@${member.name} [permission granted] ${how}放行一次：${request.summary}。可以重试这一步。`, { wake: [member.name] });
+    return { granted: request.summary };
+  }
+
+  /** The person answers a member's grant request from the panel; no chat confirmation is needed. */
+  respondGrantRequest(swarmIdValue: string, memberId: string, requestId: string, allow: boolean, reason?: string): { granted: string } | { declined: string } {
+    const session = this.requireSession(swarmIdValue);
+    const member = this.store.listMembers(session.id).find((m) => m.id === memberId);
+    if (!member) throw new OrchestrationError('not_found', `成员 ${memberId} 不存在或已结束。`);
+    const request = member.grantRequests?.find((r) => r.id === requestId);
+    if (!request) throw new OrchestrationError('not_found', `@${member.name} 没有编号为 ${requestId} 的权限请求。`);
+    if (allow) return this.grantRequest(session, member, request, '人在界面上');
+    this.store.runMutation(() => {
       member.grantRequests = (member.grantRequests ?? []).filter((r) => r.id !== requestId);
     });
-    this.hostPost(session, `@${member.name} [permission granted] 人在主对话中同意（「${words}」）放行一次：${request.summary}。可以重试这一步。`, { wake: [member.name] });
-    return { granted: request.summary };
+    this.hostPost(session, `@coordinator [permission declined] 人拒绝放行 @${member.name}：${request.summary}${reason ? `（${reason}）` : ''}`);
+    return { declined: request.summary };
   }
 
   // Lookups --------------------------------------------------------------------------------------
@@ -640,6 +679,9 @@ export class SwarmService {
       this.store.insertMember(member);
     });
     this.postMessage(caller, { text: `@${name} ${brief}`, channel: member.channels[0] ?? SWARM_MAIN_CHANNEL });
+    if (cliId === 'antigravity' && !readOnly) {
+      this.hostPost(session, `[风险提示] @${name} 使用 Antigravity：它在任何权限模式下都可能不经询问写入自己工作树以外的文件。Git 提交和推送仍会被拦截，写入主检出会在回合结束后被审计标记，但写入其他工作树无法发现。需要严格隔离时请改用 Codex 或 Claude。`);
+    }
     this.changed(session.id, 'member:added');
     return member;
   }
@@ -693,9 +735,13 @@ export class SwarmService {
     const timeline = this.timelines.get(memberId);
     timeline?.endActiveTurn('interrupted', 'stopped');
     timeline?.setMeta({ alive: false });
-    this.runtime.delete(memberId);
     this.tokens.delete(rt.token);
-    await rt.driver.close(true).catch(() => undefined);
+    rt.stopping ??= Promise.resolve().then(async () => {
+      await rt.driver.close(true).catch(() => undefined);
+      await rt.driver.exitConfirmed;
+      if (this.runtime.get(memberId) === rt) this.runtime.delete(memberId);
+    });
+    await rt.stopping;
   }
 
   /** Lets a member that has been idle for `idleMs` go dormant; a later `@name` resumes its conversation. */
@@ -876,6 +922,7 @@ export class SwarmService {
   }
 
   private async deliver(memberId: string): Promise<void> {
+    if (this.audits.has(memberId)) await this.audits.get(memberId);
     if (this.disposed || this.delivering.has(memberId) || this.gitHeld.has(memberId)) return;
     const member = this.store.getMember(memberId);
     if (!member || member.state === 'killed' || member.state === 'working' || member.pendingWakeSeqs.length === 0) return;
@@ -886,6 +933,12 @@ export class SwarmService {
     let failed = false;
     let retry = false;
     try {
+      const stopping = this.runtime.get(memberId)?.stopping;
+      if (stopping) {
+        await stopping;
+        retry = true;
+        return;
+      }
       const policy = this.driverPolicy(session, member);
       const unsupported = policy === 'read-only' ? headlessWorkerSupportError(member.cliId, policy) : null;
       if (unsupported) {
@@ -931,6 +984,7 @@ export class SwarmService {
       const timeline = this.timelineFor(member);
       timeline.beginTurn({ dispatchId: turnKey, prompt, origin: 'system' });
       await this.store.flushDurable();
+      rt.auditStart = await readTurnGitSnapshot(member.cwd);
       if (this.runtimeIsStale(member, rt)) {
         // Lowered while the turn was being persisted: put the wake back and reopen under the new tier.
         timeline.endActiveTurn('interrupted', 'ceiling changed before the turn started');
@@ -980,7 +1034,7 @@ export class SwarmService {
   /** The runtime was opened under a different tier or network than the member's latest ceiling allows. */
   private runtimeIsStale(member: SwarmMember, rt: MemberRuntime): boolean {
     const latest = this.store.getSession(member.swarmId);
-    if (!latest) return true;
+    if (!latest || rt.stopping || this.runtime.get(member.id) !== rt) return true;
     return rt.policy !== this.driverPolicy(latest, member) || rt.network !== memberNetwork(latest, member);
   }
 
@@ -995,11 +1049,12 @@ export class SwarmService {
     return withPreamble ? `${buildMemberPreamble(session, member, roster, effectiveMemberPolicy(session, member) === 'full-auto')}\n\n${board}` : board;
   }
 
-  private async startDriver(session: SwarmSession, member: SwarmMember): Promise<MemberRuntime> {
+  private async startDriver(session: SwarmSession, member: SwarmMember, resumeId = member.providerSessionId): Promise<MemberRuntime> {
     const caller: SwarmCaller = { swarmId: session.id, role: member.roleKind, name: member.name, memberId: member.id };
     const token = this.issueToken(caller);
     let rt: MemberRuntime | null = null;
     const events: AgentSessionEvents = {
+      hardBoundaryChecker: facts => hardBoundaryProblem(facts, { worktreePath: member.cwd, repoRootPath: session.repoRootPath }),
       onTurnStarted: () => {},
       onTimeline: (turnKey, event) => {
         const timeline = this.timelines.get(member.id);
@@ -1011,15 +1066,17 @@ export class SwarmService {
     };
     const policy = this.driverPolicy(session, member);
     const network = memberNetwork(session, member);
+    const roster = this.store.listMembers(session.id).filter((m) => m.state !== 'killed' && m.roleKind === 'member');
+    const developerInstructions = member.roleKind === 'member' ? buildMemberPreamble(session, member, roster, effectiveMemberPolicy(session, member) === 'full-auto') : undefined;
     const driver = this.deps.launchDriver({
+      ...(resumeId ? { resumeSessionId: resumeId } : {}),
+      ...(developerInstructions ? { developerInstructions } : {}),
       swarmId: session.id, memberId: member.id, memberName: member.name, roleKind: member.roleKind, cliId: member.cliId,
       cwd: member.cwd, policy, executionScope: 'sandboxed-worker', credentials: { url: this.deps.endpointUrl(), token },
       approvedTools: swarmApprovedTools(member.roleKind), requiredTool: SWARM_REQUIRED_TOOL, events,
     });
     rt = { driver, token, turnKey: null, needsPreamble: true, policy, network };
     this.runtime.set(member.id, rt);
-    const roster = this.store.listMembers(session.id).filter((m) => m.state !== 'killed' && m.roleKind === 'member');
-    const developerInstructions = member.roleKind === 'member' ? buildMemberPreamble(session, member, roster, effectiveMemberPolicy(session, member) === 'full-auto') : undefined;
     const open = (resumeSessionId?: string) => driver.open({
       cwd: member.cwd, model: member.model, effort: member.effort, policy, network, executionScope: 'sandboxed-worker',
       ...(resumeSessionId ? { resumeSessionId } : {}),
@@ -1027,12 +1084,17 @@ export class SwarmService {
     });
     try {
       let sessionIdValue: string;
-      if (member.providerSessionId) {
+      if (resumeId) {
         try {
-          sessionIdValue = await open(member.providerSessionId);
+          sessionIdValue = await open(resumeId);
           rt.needsPreamble = false;
         } catch (error) {
-          if (!driver.alive) throw error;
+          if (!driver.alive || rt.stopping) throw error;
+          if (member.cliId === 'claude') {
+            await this.stopRuntime(member.id);
+            if (this.disposed || this.gitHeld.has(member.id) || member.state === 'killed') throw error;
+            return this.startDriver(session, member, null);
+          }
           sessionIdValue = await open();
         }
       } else {
@@ -1045,9 +1107,7 @@ export class SwarmService {
       this.timelineFor(member).setMeta({ alive: true, providerSessionId: sessionIdValue, model: driver.effectiveModel ?? member.model });
       return rt;
     } catch (error) {
-      if (this.runtime.get(member.id) === rt) this.runtime.delete(member.id);
-      this.tokens.delete(token);
-      await driver.close(true).catch(() => undefined);
+      if (this.runtime.get(member.id) === rt) await this.stopRuntime(member.id);
       throw error;
     }
   }
@@ -1060,25 +1120,26 @@ export class SwarmService {
     const argsSummary = summarizePermissionArgs(facts, toolInput, 260);
     const summary = argsSummary ? `${facts.toolName}: ${argsSummary}` : facts.toolName;
     const request = { id: `g${randomUUID().slice(0, 6)}`, key, summary: tail(summary, 300), reason: tail(reason, 300), at: this.iso() };
-    this.store.runMutation(() => { member.grantRequests = [...(member.grantRequests ?? []), request].slice(-5); });
+    this.store.runMutation(() => { member.grantRequests = [...(member.grantRequests ?? []), request].slice(-20); });
     this.hostPost(session, `@coordinator [permission] @${member.name} 的请求被自动拒绝：${request.summary}（${request.reason}）。如确有必要：先在主对话里征得人的同意，再在人回复的那一轮调用 swarm(action="grant", name="${member.name}", request="${request.id}") 放行一次。`);
   }
 
   /**
    * The tier the member's CLI runs at. Codex keeps its OS sandbox under `full-auto` (approvals
-   * off, writes still confined), so it runs there directly; CLIs without such a sandbox stay at
-   * `workspace-write` and the host answers their prompts with the autonomy rule instead.
+   * off, writes still confined) and Claude its own `auto` reviewer behind the boundary hook, so
+   * they run there directly; other CLIs stay at `workspace-write` and the host answers their
+   * prompts with the autonomy rule instead.
    */
   private driverPolicy(session: SwarmSession, member: SwarmMember): AgentSessionPolicy {
     const effective = effectiveMemberPolicy(session, member);
     if (effective === 'read-only') return 'read-only';
-    return effective === 'full-auto' && member.cliId === 'codex' ? 'full-auto' : 'workspace-write';
+    return effective === 'full-auto' && (member.cliId === 'codex' || member.cliId === 'claude') ? 'full-auto' : 'workspace-write';
   }
 
   private onTurnCompleted(memberId: string, turnKey: string, result: AgentTurnResult): void {
     const rt = this.runtime.get(memberId);
     const member = this.store.getMember(memberId);
-    if (!rt || !member || rt.turnKey !== turnKey) return;
+    if (!rt || rt.stopping || !member || rt.turnKey !== turnKey) return;
     rt.turnKey = null;
     this.timelines.get(memberId)?.completeTurn({
       turnId: result.turnId, stopReason: result.stopReason, usage: result.usage, error: result.error,
@@ -1096,6 +1157,14 @@ export class SwarmService {
       member.updatedAt = this.iso();
       session.budget.totalTurns += 1;
     });
+    if (rt.auditStart) {
+      const audit = turnGitChanges(member.cwd, rt.auditStart).then(changes => {
+        if (!changes.length || this.store.isReadOnly()) return;
+        this.store.runMutation(() => { member.lastBoundaryAudit = changes.join('；'); });
+        this.hostPost(session, `[回合审计] @${member.name} 本轮期间：${member.lastBoundaryAudit}`);
+      }).catch(error => console.warn('[swarm] turn audit failed:', error)).finally(() => this.audits.delete(memberId));
+      this.audits.set(memberId, audit);
+    }
     if (silent && member.state !== 'killed') {
       const text = result.finalText ? tail(result.finalText.trim(), 600) : '(无输出)';
       this.hostPost(session, `@coordinator [silent] @${member.name} 本轮结束但没有在看板发帖${result.error ? `（错误：${result.error}）` : ''}。末尾输出：${text}`);
@@ -1109,13 +1178,10 @@ export class SwarmService {
   }
 
   private onDriverExit(memberId: string, rt: MemberRuntime, reason: string): void {
-    if (this.runtime.get(memberId) !== rt) return;
-    this.runtime.delete(memberId);
-    this.tokens.delete(rt.token);
-    void rt.driver.close(true).catch(() => undefined);
+    if (this.runtime.get(memberId) !== rt || rt.stopping) return;
     const exitedTimeline = this.timelines.get(memberId);
     exitedTimeline?.endActiveTurn('failed', reason);
-    exitedTimeline?.setMeta({ alive: false });
+    void this.stopRuntime(memberId);
     const member = this.store.getMember(memberId);
     if (!member || member.state === 'killed') return;
     const session = this.store.getSession(member.swarmId);
@@ -1132,8 +1198,9 @@ export class SwarmService {
   }
 
   private async onRequest(memberId: string, request: AgentRuntimeRequest): Promise<AgentRuntimeResponse> {
+    const questionGuidance = 'Swarm members do not ask the person directly. Post the question to @coordinator on the board with post_message and carry on with what does not depend on it.';
     const member = this.store.getMember(memberId);
-    if (!member) return request.kind === 'question' ? { answers: {} } : { decision: 'decline', reason: UNATTENDED_DECLINE };
+    if (!member) return { decision: 'decline', reason: request.kind === 'question' ? questionGuidance : UNATTENDED_DECLINE };
     if (request.kind !== 'question') {
       const verdict = this.answerApprovalByPolicy(member, request);
       if (verdict) {
@@ -1147,7 +1214,7 @@ export class SwarmService {
       }
     }
     if (this.deps.onMemberRequest) return this.deps.onMemberRequest(member, request);
-    return request.kind === 'question' ? { answers: {} } : { decision: 'decline', reason: UNATTENDED_DECLINE };
+    return { decision: 'decline', reason: request.kind === 'question' ? questionGuidance : UNATTENDED_DECLINE };
   }
 
   /**

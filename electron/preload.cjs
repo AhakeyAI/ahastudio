@@ -216,6 +216,7 @@ const api = {
     approvePlan: (opts) => ipcRenderer.invoke('swarm:approve-plan', opts),
     post: (opts) => ipcRenderer.invoke('swarm:post', opts),
     memberAction: (opts) => ipcRenderer.invoke('swarm:member-action', opts),
+    respondGrant: (opts) => ipcRenderer.invoke('swarm:respond-grant', opts),
     memberTimeline: (opts) => ipcRenderer.invoke('swarm:member-timeline', opts),
     onChanged: (cb) => {
       const listener = (_, event) => cb(event);

@@ -659,6 +659,10 @@ export class AgentSessionManager {
       info.policy = toLegacySessionPolicy(nextPermission.permissionMode, nextPermission.readOnly);
     }
     const permissionChanged = nextPermission !== null && !samePermissionState(nextPermission, previousPermission);
+    const runningPermission = driver.runningPermissionMode?.() ?? info.effectivePermission ?? null;
+    const needsPermissionSync = permissionChanged || (runningPermission !== null && (
+      runningPermission.pendingNextTurn || !samePermissionState(runningPermission.requested, info.permission)
+    ));
     info.error = null;
     info.lastTurnStatus = null;
     info.status = 'running';
@@ -675,12 +679,13 @@ export class AgentSessionManager {
       turnKey, prompt: text, ...(attachments.length ? { attachments } : {}),
       effort: input.effort !== undefined ? input.effort : info.effort,
       ...(input.model && input.model !== info.model ? { model: input.model } : {}),
-      ...(permissionChanged ? { policy: info.policy, permission: info.permission, executionScope: 'direct' as const } : {}),
+      ...(needsPermissionSync ? { policy: info.policy, permission: info.permission, executionScope: 'direct' as const } : {}),
       ...(input.network !== undefined && input.network !== info.network ? { network: input.network } : {}),
     });
     if (delivery.status === 'accepted') {
       session.hasTurns = true;
       if (driver.sessionId) info.providerSessionId = driver.sessionId;
+      if (driver.runningPermissionMode) info.effectivePermission = driver.runningPermissionMode();
       if (driver.provider !== 'codex') {
         if (input.model) info.model = driver.effectiveModel ?? input.model;
         if (driver.effectiveEffort !== undefined) info.effort = driver.effectiveEffort;
@@ -924,6 +929,21 @@ export class AgentSessionManager {
       await this.connect(session, true);
     }
     if (!this.sessionIdle(id)) return { status: 'not_accepted', reason: 'Session is not idle for a system turn' };
+    const { info } = session;
+    const relaunch = (info.capabilities.policyNeedsRelaunch && info.policy !== session.launchedPolicy) ||
+      session.driver?.requiresRelaunchForPermission?.(info.permission) === true;
+    if (relaunch) {
+      const driver = session.driver;
+      session.generation++;
+      session.driver = null;
+      info.status = 'starting';
+      this.sessionsChanged();
+      await driver?.close();
+      await this.connect(session, true);
+      if (!this.sessionIdle(id)) {
+        return { status: 'not_accepted', reason: info.error ?? 'Session did not restart for pending permission change' };
+      }
+    }
     return this.startTurn(session, text, {}, 'system');
   }
 
@@ -1093,7 +1113,7 @@ export class AgentSessionManager {
     const pending = session?.requests.get(requestId);
     if (!session || !pending || pending.request.kind !== 'approval') return false;
     this.settleRequest(session, requestId, allow ? 'approved' : 'denied', reason ?? null);
-    pending.resolve(allow ? { decision: 'accept' } : DECLINE);
+    pending.resolve(allow ? { decision: 'accept' } : { decision: 'decline', ...(reason !== undefined ? { reason } : {}) });
     return true;
   }
 

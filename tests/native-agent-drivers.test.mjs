@@ -521,6 +521,27 @@ test('Pi confirms consumption rather than an RPC queue receipt and fences undeli
   await closing;
 });
 
+test('Pi reports the running tool set while a read-only relaunch is pending', async t => {
+  const { pi } = await runPi('dialogs.jsonl');
+  t.after(() => pi.close());
+  const { status, state } = await pi.applyPermissionMode({ permissionMode: 'full-access', readOnly: true });
+  assert.equal(status, 'needs-relaunch');
+  assert.equal(state.requested.readOnly, true);
+  assert.equal(state.effective.readOnly, false);
+});
+
+test('ACP publishes the reported mode from idle session config updates', async t => {
+  const { acp, agent, rec, sessionId } = await runAcp({});
+  t.after(() => acp.close());
+  const updates = [];
+  rec.events.onPermissionStateChanged = state => updates.push(state.reported);
+  agent.send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId, update: {
+    sessionUpdate: 'config_option_update', configOptions: opencodeSession('plan').configOptions,
+  } } });
+  await tick();
+  assert.deepEqual(updates, ['plan']);
+});
+
 test('Pi launch arguments: read-only gets its read tools without MCP; resume names the session file', () => {
   assert.deepEqual(piRpcArgs({ policy: 'full-auto' }), ['--mode', 'rpc']);
   assert.deepEqual(piRpcArgs({ policy: 'read-only', sessionFile: 'C:\\s\\a.jsonl' }), [
