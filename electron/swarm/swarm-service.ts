@@ -1097,13 +1097,14 @@ export class SwarmService {
 
   /**
    * The tier the member's CLI runs at. Codex keeps its OS sandbox under `full-auto` (approvals
-   * off, writes still confined), so it runs there directly; CLIs without such a sandbox stay at
-   * `workspace-write` and the host answers their prompts with the autonomy rule instead.
+   * off, writes still confined) and Claude its own `auto` reviewer behind the boundary hook, so
+   * they run there directly; other CLIs stay at `workspace-write` and the host answers their
+   * prompts with the autonomy rule instead.
    */
   private driverPolicy(session: SwarmSession, member: SwarmMember): AgentSessionPolicy {
     const effective = effectiveMemberPolicy(session, member);
     if (effective === 'read-only') return 'read-only';
-    return effective === 'full-auto' && member.cliId === 'codex' ? 'full-auto' : 'workspace-write';
+    return effective === 'full-auto' && (member.cliId === 'codex' || member.cliId === 'claude') ? 'full-auto' : 'workspace-write';
   }
 
   private onTurnCompleted(memberId: string, turnKey: string, result: AgentTurnResult): void {

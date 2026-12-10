@@ -177,6 +177,63 @@ test('Claude worker boundary hook denies a Git write and passes a normal command
   }
 });
 
+test('a full-auto Claude worker runs native auto behind the boundary hook; an auto refusal lands on acceptEdits and still asks the host', async t => {
+  const { hardBoundaryProblem } = await import('../dist-electron/swarm/swarm-autonomy.js');
+
+  const child1 = fakeChild();
+  const events1 = recorder().events;
+  events1.hardBoundaryChecker = facts => hardBoundaryProblem(facts, { worktreePath: tmpdir(), repoRootPath: tmpdir() });
+  const io1 = standardClaudeAgent(child1);
+  const d1 = new ClaudeSessionDriver(child1, events1, { sessionId: 'sid-wauto', policy: 'full-auto', executionScope: 'sandboxed-worker' });
+  t.after(() => d1.close());
+  await d1.open({ cwd: tmpdir(), model: null, policy: 'full-auto', executionScope: 'sandboxed-worker' });
+  const modes1 = io1.seen.filter(m => m.request?.subtype === 'set_permission_mode').map(m => m.request.mode);
+  assert.deepEqual(modes1, ['auto'], 'the worker pick climbs straight to native auto');
+  assert.deepEqual(d1.runningPermissionMode().effective, { permissionMode: 'full-access', readOnly: false });
+  const hooks1 = io1.seen.find(m => m.request?.subtype === 'initialize').request.hooks.PreToolUse;
+  assert.ok(hooks1.some(h => h.hookCallbackIds.includes('aha-worker-boundary')), 'the boundary hook is registered on the auto path');
+  io1.send({ type: 'control_request', request_id: 'boundary-auto', request: {
+    subtype: 'hook_callback', callback_id: 'aha-worker-boundary', input: { tool_name: 'Bash', tool_input: { command: 'git push origin main' } },
+  } });
+  const boundaryReply = await io1.waitFor(m => m.response?.request_id === 'boundary-auto');
+  assert.equal(boundaryReply.response.response.hookSpecificOutput.permissionDecision, 'deny');
+
+  const child2 = fakeChild();
+  const modesTried = [];
+  const io2 = standardClaudeAgent(child2, {
+    onControl: (msg, io) => {
+      if (msg.request?.subtype === 'set_permission_mode') {
+        modesTried.push(msg.request.mode);
+        if (msg.request.mode === 'auto') {
+          io.send(controlError(msg.request_id, 'Cannot set permission mode to auto: auto mode disabled by settings'));
+          return true;
+        }
+      }
+      return false;
+    },
+    onUser: async () => {
+      io2.send({
+        type: 'control_request', request_id: 'ae-bash',
+        request: { subtype: 'can_use_tool', tool_name: 'Bash', tool_use_id: 'tu_ae', input: { command: 'echo ok' } },
+      });
+      await io2.waitFor(sent => sent.type === 'control_response' && sent.response?.request_id === 'ae-bash');
+      io2.send({ type: 'result', subtype: 'success', is_error: false, result: 'done' });
+    },
+  });
+  const rec2 = recorder(async () => ({ decision: 'accept' }));
+  const d2 = new ClaudeSessionDriver(child2, rec2.events, { sessionId: 'sid-waeref', policy: 'full-auto', executionScope: 'sandboxed-worker' });
+  t.after(() => d2.close());
+  await d2.open({ cwd: tmpdir(), model: null, policy: 'full-auto', executionScope: 'sandboxed-worker' });
+  assert.deepEqual(modesTried, ['auto', 'acceptEdits'], 'a refused auto falls to acceptEdits, never bypassPermissions');
+  const landed2 = d2.runningPermissionMode();
+  assert.deepEqual(landed2.effective, { permissionMode: 'accept-edits', readOnly: false });
+  assert.match(landed2.fallbackReason ?? '', /auto/);
+  await d2.startTurn({ turnKey: 'k1', prompt: 'go' });
+  await rec2.finished;
+  assert.equal(rec2.requests.length, 1, 'a Bash prompt reaches the host instead of any silent auto-allow');
+  assert.equal(rec2.requests[0].toolInput, 'echo ok');
+});
+
 const SAMPLE_MODELS = [
   {
     value: 'default',
@@ -311,7 +368,7 @@ test('Claude launch args, parent env scrubbing, control envelope, and model pars
   const worker = claudeLaunchArgs({ policy: 'full-auto', sessionId: 'sid-3' });
   assert.ok(!worker.includes('--allow-dangerously-skip-permissions'));
   assert.ok(!worker.includes('bypassPermissions'));
-  assert.deepEqual(worker.slice(worker.indexOf('--permission-mode'), worker.indexOf('--permission-mode') + 2), ['--permission-mode', 'acceptEdits']);
+  assert.deepEqual(worker.slice(worker.indexOf('--permission-mode'), worker.indexOf('--permission-mode') + 2), ['--permission-mode', 'auto']);
   // `own` leaves Claude on its own default mode in a direct conversation.
   const own = claudeLaunchArgs({ policy: 'workspace-write', permission: { permissionMode: 'own', readOnly: false }, executionScope: 'direct', sessionId: 'sid-4' });
   assert.ok(!own.includes('--permission-mode'));

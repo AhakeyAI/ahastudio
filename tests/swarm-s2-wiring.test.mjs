@@ -357,7 +357,7 @@ test('members follow the coordinator tier as a ceiling, per-member caps, and rel
   assert.deepEqual([codex, claude, strict, verifier].map((m) => effectiveMemberPolicy(session, m)), ['full-auto', 'full-auto', 'workspace-write', 'read-only']);
   const byName = Object.fromEntries(launches.map((l) => [l.name, l]));
   assert.deepEqual([byName.api.policy, byName.api.network], ['full-auto', true], 'Codex keeps its sandbox under full-auto');
-  assert.deepEqual([byName.ui.policy, byName.ui.network], ['workspace-write', true], 'CLIs without a sandbox stay at workspace-write; the host answers');
+  assert.deepEqual([byName.ui.policy, byName.ui.network], ['full-auto', true], 'Claude runs native auto under full-auto behind the boundary hook');
   assert.equal(byName.docs.network, false);
   assert.equal(byName.verifier.policy, 'read-only');
 

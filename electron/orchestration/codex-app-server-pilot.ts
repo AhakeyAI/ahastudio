@@ -386,6 +386,8 @@ export function codexAppServerArgs(
 export function launchCodexPilot(options: {
   cwd: string;
   diagnostics?: boolean;
+  /** Extra process environment for the worker (the Git guard); direct sessions pass nothing. */
+  env?: Record<string, string>;
   /**
    * Aha MCP wiring for an orchestration Worker or an orchestrating session; a plain session runs
    * without it. `requiredTool` must be listed before the thread is usable (default report_done) and
@@ -416,6 +418,7 @@ export function launchCodexPilot(options: {
   }
   delete env.ELECTRON_RUN_AS_NODE;
   delete env.ELECTRON_NO_ASAR;
+  Object.assign(env, options.env);
   const executable = wrapper ? node! : codex;
   const argv = wrapper ? [entry, ...args] : args;
   const child = process.platform === 'win32'

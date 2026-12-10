@@ -771,7 +771,9 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
 
   /** The rung Claude accepted, or null when a newer pick superseded this one. */
   private async climb(target: ClaudePermissionMode, seq: number): Promise<ClaudePermissionMode | null> {
-    const ladder = CLAUDE_MODE_LADDER[target];
+    const ladder = target === 'auto' && this.scope === 'sandboxed-worker'
+      ? ['auto', 'acceptEdits', 'default'] as const
+      : CLAUDE_MODE_LADDER[target];
     const skipped: string[] = [];
     for (const [index, mode] of ladder.entries()) {
       if (seq !== this.permissionPick) return null;

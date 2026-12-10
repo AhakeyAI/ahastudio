@@ -337,7 +337,7 @@ export const ACP_LAUNCH_SPECS: Readonly<Record<AcpLaunchSpec['driver'], AcpLaunc
     dialect: ANTIGRAVITY_DIALECT,
     // agy has no full-access session mode, so its launch flag grants it; plan approvals still reach the person.
     permissionModeConfig: {
-      values: { ask: 'default', 'accept-edits': 'accept-edits', 'full-access': 'default' },
+      values: { ask: 'default', 'accept-edits': 'accept-edits', auto: 'auto', 'full-access': 'default' },
       fullAccessAtLaunch: true,
     },
     fullAccessArgs: ['--dangerously-skip-permissions'],

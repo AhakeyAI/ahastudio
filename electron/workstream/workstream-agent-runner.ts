@@ -37,7 +37,7 @@ import {
 } from '../orchestration/worker-timeline.js';
 import { prepareWorkerWorktreePlacement, removeOwnedWorkerWorktree } from '../orchestration/worker-worktree-placement.js';
 import type { WorkerAutonomyTier } from '../orchestration/agent-permissions.js';
-import { readTurnGitSnapshot, turnGitChanges } from '../git/worker-git.js';
+import { readTurnGitSnapshot, turnGitChanges, workerGitEnvironment } from '../git/worker-git.js';
 import { autonomyProblem, effectiveMemberPolicy, hardBoundaryProblem, memberNetwork, memberTier } from '../swarm/swarm-autonomy.js';
 import type { SwarmMember, SwarmSession } from '../swarm/swarm-types.js';
 import { workstreamToolsForRole } from './workstream-permissions.js';
@@ -92,8 +92,9 @@ export function resolveAgentNetwork(autonomy: WorkstreamAutonomyConfig, agent: P
 
 /**
  * The tier the CLI process runs at. Read-only uses the driver's enforced tier (degrading only to
- * asking, never to running unasked). Codex keeps its OS sandbox under full-auto; other CLIs stay at
- * workspace-write and the host answers their prompts with the autonomy rule.
+ * asking, never to running unasked). Codex keeps its OS sandbox under full-auto and Claude its own
+ * auto reviewer behind the boundary hook; other CLIs stay at workspace-write and the host answers
+ * their prompts with the autonomy rule.
  */
 export function driverPolicyFor(cliId: string, policy: AgentSessionPolicy): AgentSessionPolicy {
   const driver = (AGENT_DRIVER_IDS as readonly string[]).includes(cliId) ? cliId as AgentDriverId : 'codex';
@@ -102,7 +103,7 @@ export function driverPolicyFor(cliId: string, policy: AgentSessionPolicy): Agen
     if (enforced !== 'read-only') throw new WorkstreamError('invalid_argument', `${cliId} 不能强制只读，不能运行只读 Agent。`);
     return enforced;
   }
-  return policy === 'full-auto' && cliId === 'codex' ? 'full-auto' : 'workspace-write';
+  return policy === 'full-auto' && (cliId === 'codex' || cliId === 'claude') ? 'full-auto' : 'workspace-write';
 }
 
 /** What the host gives a launcher to start one sub-agent's session. */
@@ -135,7 +136,7 @@ export function createWorkstreamDriverLauncher(opts: { mcpServerPath: string; no
     const env = { AHA_WS_URL: spec.credentials.url, AHA_WS_TOKEN: spec.credentials.token };
     const common = { env, requiredTool: spec.requiredTool, approvedTools: spec.approvedTools, secrets: [spec.credentials.token] };
     if (spec.cliId === 'codex') {
-      return launchCodexPilot({ cwd: spec.cwd, mcp: { serverPath: opts.mcpServerPath, ...common }, events: spec.events });
+      return launchCodexPilot({ cwd: spec.cwd, env: workerGitEnvironment(spec.cwd, opts.userDataDir), mcp: { serverPath: opts.mcpServerPath, ...common }, events: spec.events });
     }
     if (spec.cliId === 'claude' || spec.cliId === 'antigravity' || spec.cliId === 'grok') {
       return launchHeadlessWorkerDriver(spec.cliId, spec.cwd, spec.events, {
