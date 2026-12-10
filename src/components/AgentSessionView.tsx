@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { ChevronDown, Cpu, Folder, History, Square, SquareTerminal } from 'lucide-react';
+import { useOffscreenAnimationRef } from '../hooks/useOffscreenAnimationRef';
 import { useTimelineScroll } from '../hooks/useTimelineScroll';
 import { useWorkerTimeline } from '../hooks/useWorkerTimeline';
 import { useShallowStableArray, useStableCallback } from '../hooks/useStableValue';
@@ -83,8 +84,11 @@ export function AgentSessionView({
   const { timeline, loading, error } = useWorkerTimeline(win.workerId, reloadKey);
   // A direct session belongs to the person at the keyboard; it has no dispatch, task, or report_done.
   const direct = isStandaloneSession(win.workerId);
-  const directSessions = useSyncExternalStore(agentSessionClient.subscribe, agentSessionClient.getSnapshot);
-  const info = direct ? directSessions.find((entry) => entry.id === win.workerId) : undefined;
+  const info = useSyncExternalStore(
+    agentSessionClient.subscribe,
+    () => (direct ? agentSessionClient.getSnapshot().find((entry) => entry.id === win.workerId) : undefined),
+    () => undefined,
+  );
   const [nextPolicy, setNextPolicy] = useState<AgentSessionPolicy | null>(null);
   const [nextNetwork, setNextNetwork] = useState<boolean | null>(null);
   const [nextModel, setNextModel] = useState<string | null>(null);
@@ -661,6 +665,9 @@ export function AgentSessionView({
     hasTimeline: Boolean(timeline),
     alive,
   });
+  const stagePulsing = !stageTone && info?.status === 'running';
+  const stageDotRef = useOffscreenAnimationRef<HTMLElement>(stagePulsing);
+  const startingShimmerRef = useOffscreenAnimationRef<HTMLSpanElement>(info?.status === 'starting');
   const emptyText = !info ? '这个会话已经结束。'
     : info.status === 'failed' && !resumable ? `会话无法启动：${info.error ?? '未知错误'}`
       : info.status === 'starting' ? '正在启动会话…' : '发一条消息开始。';
@@ -683,7 +690,7 @@ export function AgentSessionView({
           <span className="asv-spacer" />
           {stageLabel && (
             <span className={`asv-stage${stageTone ? ` is-${stageTone}` : info?.status === 'running' ? ' is-working' : info?.status === 'failed' ? ' is-failed' : ''}`}>
-              <i className="asv-stage-dot" aria-hidden="true" />
+              <i ref={stageDotRef} className="asv-stage-dot" aria-hidden="true" />
               {stageLabel}
             </span>
           )}
@@ -742,7 +749,7 @@ export function AgentSessionView({
                 )
                 : (
                   <div className="asv-empty">
-                    {info?.status === 'starting' ? <span className="asv-shimmer">{emptyText}</span> : emptyText}
+                    {info?.status === 'starting' ? <span ref={startingShimmerRef} className="asv-shimmer">{emptyText}</span> : emptyText}
                   </div>
                 )
             )}

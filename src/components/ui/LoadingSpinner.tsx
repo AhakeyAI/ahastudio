@@ -2,20 +2,11 @@
 // Copyright (c) 2026 Lovecast Inc. — src/renderer/src/components/ui/LoadingSpinner.tsx and
 // src/renderer/src/components/agent/status/AgentWorkingSpinner.tsx (Tailwind classes replaced by ui.css).
 
-import { useCallback, useRef, type CSSProperties, type ReactNode } from 'react';
+import type { CSSProperties, ReactNode } from 'react';
 import { Hourglass, LoaderCircle } from 'lucide-react';
-import { observeOffscreenAnimation } from '../../lib/offscreen-animation-pause';
+import { useOffscreenAnimationRef } from '../../hooks/useOffscreenAnimationRef';
 import { cx } from './class-names';
 import { handleSpinnerAnimationStart } from './shared-animation-clock';
-
-/** Ref that registers the node with the shared offscreen observer while mounted (React 18 ref callbacks have no cleanup). */
-function useOffscreenAnimationRef(enabled: boolean) {
-  const stop = useRef<(() => void) | null>(null);
-  return useCallback((el: HTMLSpanElement | null) => {
-    stop.current?.();
-    stop.current = el && enabled ? observeOffscreenAnimation(el) : null;
-  }, [enabled]);
-}
 
 // Rotate this span, not the svg inside: Chromium can't composite an SVG transform animation, so a
 // spinning svg forces a renderer frame every refresh.

@@ -54,8 +54,11 @@ export function useTimelineScroll(opts: {
   const pinToEnd = useCallback(() => {
     const scroller = scrollerRef.current;
     if (!scroller) return;
-    scroller.scrollTop = scroller.scrollHeight;
-    lastScrollTopRef.current = scroller.scrollTop;
+    const maxTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+    if (scroller.scrollTop !== maxTop) {
+      scroller.scrollTop = maxTop;
+    }
+    lastScrollTopRef.current = maxTop;
   }, []);
 
   const scrollToEnd = useCallback(() => {
@@ -128,11 +131,20 @@ export function useTimelineScroll(opts: {
     const scroller = scrollerRef.current;
     const content = contentRef.current;
     if (!scroller || !content || typeof ResizeObserver === 'undefined') return;
-    const handleResize = () => {
+    const handleResize = (entries: ResizeObserverEntry[]) => {
       // Hiding a retained tab reports 0 sizes; pinning or measuring then would lose the mode,
       // anchor height and last scrollTop that the reveal relies on.
       if (scroller.clientHeight === 0) return;
-      measureAnchor();
+      let scrollerResized = false;
+      for (const entry of entries) {
+        if (entry.target === scroller) {
+          scrollerResized = true;
+          break;
+        }
+      }
+      if (scrollerResized) {
+        measureAnchor();
+      }
       const disclosure = disclosureRef.current;
       disclosureRef.current = null;
       if (disclosure && performance.now() - disclosure.at <= DISCLOSURE_WINDOW_MS && disclosure.row.isConnected) {

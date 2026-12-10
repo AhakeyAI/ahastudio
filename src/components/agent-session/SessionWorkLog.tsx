@@ -34,6 +34,7 @@ import {
   Wrench,
 } from 'lucide-react';
 import { useSharedNow } from '../../hooks/useSharedNow';
+import { useOffscreenAnimationRef } from '../../hooks/useOffscreenAnimationRef';
 import { reasoningDisclosureKey, reasoningMarkdown } from '../../lib/session-turn-model';
 import {
   classifyWorkItem,
@@ -67,6 +68,17 @@ const LIVE_EDGE_PX = 4;
 const TERMINAL_CLAMP_LINES = 12;
 
 const firstLine = (text: string) => text.split('\n').find((line) => line.trim())?.trim() ?? '';
+
+/** Count newlines without allocating a split array; stops as soon as `limit` is exceeded. */
+function countLinesUpTo(text: string, limit: number): number {
+  if (!text) return 0;
+  let lines = 1;
+  let pos = -1;
+  while (lines <= limit && (pos = text.indexOf('\n', pos + 1)) !== -1) {
+    lines += 1;
+  }
+  return lines;
+}
 
 function WorkGlyph({ name, size = ICON.size }: { name: WorkIconName; size?: number }) {
   const props = { size, strokeWidth: ICON.strokeWidth, 'aria-hidden': true as const };
@@ -209,7 +221,7 @@ function LiveOutput({ text, live }: { text: string; live: boolean }) {
   useLayoutEffect(() => {
     const el = ref.current;
     if (live && atEdge.current && el) el.scrollTop = el.scrollHeight;
-  });
+  }, [text, live]);
   return (
     <pre
       ref={ref}
@@ -234,6 +246,7 @@ function ReasoningRow({
   turnRunning: boolean;
 }) {
   const live = turnRunning && item.status === 'running';
+  const shimmerRef = useOffscreenAnimationRef<HTMLSpanElement>(live);
   const body = reasoningMarkdown(item);
   const preview = firstLine(body).replace(/^[#*\s]+|\*+$/g, '');
   const key = turnKey ? reasoningDisclosureKey(turnKey, item.id) : undefined;
@@ -246,7 +259,7 @@ function ReasoningRow({
       hasDetail={Boolean(body)}
       label={
         <>
-          <span className={`asv-row-verb${live ? ' asv-shimmer' : ''}`}>{live ? 'Thinking' : 'Thought'}</span>
+          <span ref={shimmerRef} className={`asv-row-verb${live ? ' asv-shimmer' : ''}`}>{live ? 'Thinking' : 'Thought'}</span>
           {preview && <span className="asv-row-dim">{preview}</span>}
         </>
       }
@@ -265,6 +278,7 @@ function ExploreRow({ item, turnKey }: { item: Item<'command' | 'tool_call'>; tu
   const session = useAgentSession();
   const line = describeExploreLine(item)!;
   const live = item.status === 'running';
+  const shimmerRef = useOffscreenAnimationRef<HTMLSpanElement>(live);
   const Icon = EXPLORE_ICONS[line.category];
   const output = item.output;
   const error = item.kind === 'tool_call' ? item.error : null;
@@ -281,7 +295,7 @@ function ExploreRow({ item, turnKey }: { item: Item<'command' | 'tool_call'>; tu
       tooltip={line.title || undefined}
       label={
         <>
-          <span className={`asv-row-verb${live ? ' asv-shimmer' : ''}`}>{line.verb}</span>
+          <span ref={shimmerRef} className={`asv-row-verb${live ? ' asv-shimmer' : ''}`}>{line.verb}</span>
           {line.openPath ? (
             <button
               type="button"
@@ -333,15 +347,21 @@ function TerminalCard({
   const wasLive = useRef(live);
   const { open: full, setOpen: setFull } = useSessionDisclosure(disclosureKey ? `${disclosureKey}:full` : undefined, false);
   const body = output.replace(/\r?\n$/, '');
-  const lines = command.split('\n').length + (body ? body.split('\n').length : 0) + (footer ? 1 : 0);
-  const clamped = !live && !full && lines > TERMINAL_CLAMP_LINES;
+  const clamped = useMemo(() => {
+    if (live || full) return false;
+    const footerLines = footer ? 1 : 0;
+    const cmdLines = countLinesUpTo(command, TERMINAL_CLAMP_LINES - footerLines);
+    if (cmdLines + footerLines > TERMINAL_CLAMP_LINES) return true;
+    const bodyLines = countLinesUpTo(body, TERMINAL_CLAMP_LINES - cmdLines - footerLines);
+    return cmdLines + bodyLines + footerLines > TERMINAL_CLAMP_LINES;
+  }, [live, full, command, body, footer]);
   useLayoutEffect(() => {
     const el = ref.current;
     if (el && live && atEdge.current) el.scrollTop = el.scrollHeight;
     // Settling into the clamp: show the `$ command` at the top, not the tail the live view followed.
     else if (el && wasLive.current && !live) el.scrollTop = 0;
     wasLive.current = live;
-  });
+  }, [command, body, footer, live]);
   return (
     <div className={`asv-term${clamped ? ' is-clamped' : ''}${live ? ' is-live' : ''}${full ? ' is-full' : ''}`}>
       <pre
@@ -361,6 +381,38 @@ function TerminalCard({
           <ChevronDown size={14} aria-hidden="true" />
         </button>
       )}
+    </div>
+  );
+}
+
+/** Expanded shell detail: extracts inline diff lazily only while open. */
+function ShellRowDetail({
+  display,
+  output,
+  live,
+  footer,
+  disclosureKey,
+  outputTruncated,
+}: {
+  display: string;
+  output: string;
+  live: boolean;
+  footer: string | null;
+  disclosureKey?: string;
+  outputTruncated?: boolean;
+}) {
+  const inlineDiff = useMemo(() => (!live ? extractInlineDiffFromText(output) : null), [live, output]);
+  return (
+    <div className="asv-shell-detail">
+      <TerminalCard
+        command={display}
+        output={inlineDiff ? '' : output}
+        live={live}
+        footer={footer}
+        disclosureKey={disclosureKey}
+      />
+      {inlineDiff && <DiffBlock diff={inlineDiff} />}
+      {outputTruncated && <div className="asv-detail-note">输出较长，已截断</div>}
     </div>
   );
 }
@@ -392,10 +444,10 @@ function ShellRow({
   turnKey?: string;
 }) {
   const live = status === 'running';
+  const shimmerRef = useOffscreenAnimationRef<HTMLSpanElement>(live);
   const failed = status === 'failed' || (exitCode !== null && exitCode !== 0) || Boolean(error);
   const display = unwrapShellCommand(command);
   const { title, derived } = summarizeCommandTitle(command, args);
-  const inlineDiff = !live ? extractInlineDiffFromText(output) : null;
   const disclosureKey = turnKey ? `item:${turnKey}:${id}` : undefined;
   const footer = error ? error : failed && exitCode !== null && !output.trim() ? `exit ${exitCode}` : null;
   return (
@@ -408,7 +460,7 @@ function ShellRow({
       tooltip={cwd ? `${display}\n${cwd}` : display}
       label={
         <>
-          <span className={`${derived ? 'asv-row-verb' : 'asv-row-code'}${live ? ' asv-shimmer' : ''}`}>{title}</span>
+          <span ref={shimmerRef} className={`${derived ? 'asv-row-verb' : 'asv-row-code'}${live ? ' asv-shimmer' : ''}`}>{title}</span>
           {status === 'declined' ? <span className="asv-row-note">Command declined</span>
             : failed && !live ? <span className="asv-row-note">Command failed</span> : null}
         </>
@@ -420,17 +472,14 @@ function ShellRow({
         </>
       }
       renderDetail={() => (
-        <div className="asv-shell-detail">
-          <TerminalCard
-            command={display}
-            output={inlineDiff ? '' : output}
-            live={live}
-            footer={footer}
-            disclosureKey={disclosureKey}
-          />
-          {inlineDiff && <DiffBlock diff={inlineDiff} />}
-          {outputTruncated && <div className="asv-detail-note">输出较长，已截断</div>}
-        </div>
+        <ShellRowDetail
+          display={display}
+          output={output}
+          live={live}
+          footer={footer}
+          disclosureKey={disclosureKey}
+          outputTruncated={outputTruncated}
+        />
       )}
     />
   );
@@ -455,6 +504,7 @@ function ToolDetail({ item, live, filePath }: { item: Item<'tool_call'>; live: b
 
 function ToolRow({ item, turnKey }: { item: Item<'tool_call'>; turnKey?: string }) {
   const live = item.status === 'running';
+  const shimmerRef = useOffscreenAnimationRef<HTMLSpanElement>(live);
   const failed = Boolean(item.error) || item.status === 'failed';
   const line = describeWorkItemLine(item);
   const hasDetail = Boolean(item.args || item.output || item.error);
@@ -467,7 +517,7 @@ function ToolRow({ item, turnKey }: { item: Item<'tool_call'>; turnKey?: string 
       tooltip={line.targetTitle || undefined}
       label={
         <>
-          <span className={`asv-row-verb${live ? ' asv-shimmer' : ''}`}>{line.verb}</span>
+          <span ref={shimmerRef} className={`asv-row-verb${live ? ' asv-shimmer' : ''}`}>{line.verb}</span>
           {line.fileTarget ? (
             <SessionToolFileTarget
               path={line.fileTarget.path}
@@ -510,6 +560,7 @@ function FileEditRow({
   const labelId = useId();
   const { open, setOpen } = useSessionDisclosure(disclosureKey, false);
   const live = status === 'running';
+  const shimmerRef = useOffscreenAnimationRef<HTMLSpanElement>(live);
   const declined = status === 'declined';
   const failed = !declined && (status === 'failed' || Boolean(error));
   const target = edit.movePath ?? edit.path;
@@ -529,7 +580,7 @@ function FileEditRow({
         />
         <span className="asv-row-icon"><Icon {...ICON} aria-hidden="true" /></span>
         <span id={labelId} className="asv-row-label">
-          <span className={`asv-edit-action${live ? ' asv-shimmer' : ''}`}>{formatFileEditAction(edit, failed || declined)}</span>
+          <span ref={shimmerRef} className={`asv-edit-action${live ? ' asv-shimmer' : ''}`}>{formatFileEditAction(edit, failed || declined)}</span>
           {edit.basename && (
             <span className="asv-edit-pill" title={target}>
               <span className="asv-edit-name">{edit.basename}</span>
@@ -778,7 +829,7 @@ export const WorkItemRow = memo(function WorkItemRow({
 });
 
 /** Factory iconless `Explored 3 files, 2 searches` line; the whole line toggles a guide-lined child list. */
-export function WorkGroup({
+export const WorkGroup = memo(function WorkGroup({
   block,
   turnKey,
   turnRunning = false,
@@ -789,7 +840,8 @@ export function WorkGroup({
 }) {
   const disclosureKey = turnKey ? `group:${turnKey}:${block.id}` : undefined;
   const { open, setOpen } = useSessionDisclosure(disclosureKey, false);
-  const summary = summarizeExploration(block.items, { live: block.running });
+  const shimmerRef = useOffscreenAnimationRef<HTMLButtonElement>(block.running);
+  const summary = useMemo(() => summarizeExploration(block.items, { live: block.running }), [block.items, block.running]);
 
   return (
     <div
@@ -799,6 +851,7 @@ export function WorkGroup({
       data-asv-work-run-state={block.running ? 'live' : 'settled'}
     >
       <button
+        ref={shimmerRef}
         type="button"
         className={`asv-group-head${block.running ? ' asv-shimmer' : ''}`}
         aria-expanded={open}
@@ -816,4 +869,4 @@ export function WorkGroup({
       )}
     </div>
   );
-}
+});

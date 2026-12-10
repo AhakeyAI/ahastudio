@@ -1,12 +1,12 @@
-import { memo, useLayoutEffect, useRef, useState, type RefObject } from 'react';
+import { memo, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import type { WorkerTimelineTurn } from '../../types';
-import { spacerPadding, windowedIndexes } from '../../lib/virtual-list';
+import { shouldVirtualizeTurns, spacerPadding, windowedIndexes } from '../../lib/virtual-list';
 import { measureRetainedElement, useRetainedVirtualItems } from '../ui/virtual-measure';
 import { TurnView } from './SessionTurnView';
 
-/** Below this many turns every turn stays mounted; virtualization only pays off for long histories. */
-export const VIRTUALIZE_TURNS_MIN = 30;
+/** Below this many turns small sessions stay mounted unless total item/prose volume crosses the threshold. */
+export const VIRTUALIZE_TURNS_MIN = 16;
 const TURN_ESTIMATE = 320;
 /** Matches the `.asv-content` / `.asv-turn-list` flex gap. */
 const TURN_GAP = 28;
@@ -46,6 +46,10 @@ export const SessionTurnList = memo(function SessionTurnList({
     if (next >= 0) setScrollMargin((prev) => (prev === next ? prev : next));
   }, [hasTurns, scrollerRef]);
 
+  const virtualize = useMemo(
+    () => shouldVirtualizeTurns(turns, { minTurns: VIRTUALIZE_TURNS_MIN }),
+    [turns],
+  );
   const virtualizer = useVirtualizer({
     count: turns.length,
     getScrollElement: () => scrollerRef.current,
@@ -54,7 +58,7 @@ export const SessionTurnList = memo(function SessionTurnList({
     overscan: 4,
     gap: TURN_GAP,
     scrollMargin,
-    rangeExtractor: (range) => windowedIndexes(range, VIRTUALIZE_TURNS_MIN),
+    rangeExtractor: (range) => windowedIndexes(range, virtualize ? 0 : turns.length),
     measureElement: measureRetainedElement,
   });
   // While pinned, a turn above the viewport re-measuring must not nudge scrollTop: that nudge reads

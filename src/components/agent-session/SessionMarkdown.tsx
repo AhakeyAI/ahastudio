@@ -21,6 +21,7 @@ import {
 import Markdown, { type Components, type ExtraProps, type Options } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { parseFileLinkLocation } from '../../lib/shared/file-links/file-link-location';
+import { mayContainWorkspaceFileLink, splitMarkdownBlocks } from '../../lib/markdown-blocks';
 import {
   linkNativeChatFilePaths,
   rewriteFileDestinationLinks,
@@ -266,20 +267,30 @@ const activate = (open: () => void) => (event: KeyboardEvent) => {
 /** A `TASK-N` chip with the task's status dot; clicking asks the right panel to show the task. */
 function TaskChip({ taskId }: { taskId: string }) {
   // Resolved in the conversation's own Workstream, never in whichever one the sidebar shows.
+  // Value-compared string snapshot avoids re-rendering when unrelated tasks or workstreams update.
   const scope = useContext(WorkstreamScopeContext);
-  useSyncExternalStore(workstreamClient.subscribe, workstreamClient.getSnapshot);
-  const task = workstreamClient.findTask(taskId, scope);
+  const taskMeta = useSyncExternalStore(
+    workstreamClient.subscribe,
+    () => {
+      const found = workstreamClient.findTask(taskId, scope);
+      return found ? `${found.status}\0${found.title}` : '';
+    },
+    () => '',
+  );
+  const sep = taskMeta.indexOf('\0');
+  const status = sep > 0 ? (taskMeta.slice(0, sep) as keyof typeof TASK_STATUS_LABELS) : null;
+  const title = sep > 0 ? taskMeta.slice(sep + 1) : '';
   const open = () => openWorkstreamTask(taskId, scope);
   return (
     <a
       className="ws-ui ws-inline-chip"
       role="link"
       tabIndex={0}
-      title={task ? `${task.id} · ${task.title}（${TASK_STATUS_LABELS[task.status]}）` : taskId}
+      title={status ? `${taskId} · ${title}（${TASK_STATUS_LABELS[status]}）` : taskId}
       onClick={open}
       onKeyDown={activate(open)}
     >
-      <span className={`ws-dot${task ? ` ws-tone-${TASK_STATUS_TONES[task.status]}` : ''}`} aria-hidden="true" />
+      <span className={`ws-dot${status ? ` ws-tone-${TASK_STATUS_TONES[status]}` : ''}`} aria-hidden="true" />
       {taskId}
     </a>
   );
@@ -309,6 +320,9 @@ function FileOrWebLink({ href, children }: { href?: string; children?: ReactNode
   const session = useAgentSession();
   const resolved = resolveSessionLinkTarget(href);
   if (!resolved) return <span className="asv-md-deadlink">{children}</span>;
+  const hasCodeChild =
+    resolved.isFile &&
+    Children.toArray(children).some((child) => isValidElement(child) && child.type === 'code');
   const open = () => void openSessionTarget(resolved.openTarget, session);
   const onKeyDown = (event: KeyboardEvent) => {
     if (event.key === 'Enter' || event.key === ' ') {
@@ -320,6 +334,7 @@ function FileOrWebLink({ href, children }: { href?: string; children?: ReactNode
     <a
       className="asv-md-link"
       data-file-link={resolved.isFile ? 'true' : undefined}
+      data-code-link={hasCodeChild ? 'true' : undefined}
       role="link"
       tabIndex={0}
       title={resolved.title}
@@ -334,9 +349,10 @@ function FileOrWebLink({ href, children }: { href?: string; children?: ReactNode
 interface SessionMarkdownMeta {
   rowKey?: string;
   plainCode: boolean;
+  lineOffset: number;
 }
 
-const SessionMarkdownMetaContext = createContext<SessionMarkdownMeta>({ plainCode: false });
+const SessionMarkdownMetaContext = createContext<SessionMarkdownMeta>({ plainCode: false, lineOffset: 0 });
 
 function extractCodeText(children: ReactNode): string {
   if (typeof children === 'string') return children;
@@ -360,14 +376,15 @@ const SessionMarkdownTable: NonNullable<Components['table']> = ({ children }) =>
 );
 
 const SessionMarkdownPre: NonNullable<Components['pre']> = ({ node, children }) => {
-  const { rowKey, plainCode } = useContext(SessionMarkdownMetaContext);
+  const { rowKey, plainCode, lineOffset } = useContext(SessionMarkdownMetaContext);
   const child = Children.toArray(children)[0];
   if (!isValidElement<{ className?: string; children?: ReactNode }>(child)) {
     return <pre>{children}</pre>;
   }
   const info = /language-(\S+)/.exec(child.props.className ?? '')?.[1] ?? '';
   const line = node?.position?.start?.line;
-  const disclosureKey = rowKey && line !== undefined ? `code-wrap:${rowKey}:${line}` : undefined;
+  const absoluteLine = line !== undefined ? lineOffset + line : undefined;
+  const disclosureKey = rowKey && absoluteLine !== undefined ? `code-wrap:${rowKey}:${absoluteLine}` : undefined;
   return (
     <CodeBlock
       info={info}
@@ -390,6 +407,39 @@ const FADE_MARKDOWN_COMPONENTS: Components = {
   ...STATIC_MARKDOWN_COMPONENTS,
   span: SessionMarkdownWords,
 };
+
+const SessionMarkdownBlock = memo(function SessionMarkdownBlock({
+  text,
+  lineOffset,
+  rowKey,
+  plainCode,
+  fadeWords,
+  remarkPlugins,
+}: {
+  text: string;
+  lineOffset: number;
+  rowKey?: string;
+  plainCode: boolean;
+  fadeWords: boolean;
+  remarkPlugins: NonNullable<Options['remarkPlugins']>;
+}) {
+  const meta = useMemo<SessionMarkdownMeta>(
+    () => ({ rowKey, plainCode, lineOffset }),
+    [rowKey, plainCode, lineOffset],
+  );
+  return (
+    <SessionMarkdownMetaContext.Provider value={meta}>
+      <Markdown
+        remarkPlugins={remarkPlugins}
+        rehypePlugins={fadeWords ? WORD_FADE_REHYPE_PLUGINS : undefined}
+        components={fadeWords ? FADE_MARKDOWN_COMPONENTS : STATIC_MARKDOWN_COMPONENTS}
+        urlTransform={keepRoutableHref}
+      >
+        {text}
+      </Markdown>
+    </SessionMarkdownMetaContext.Provider>
+  );
+});
 
 /**
  * Agent and task text as GitHub-flavoured Markdown. Raw HTML in the source is never parsed: it
@@ -416,40 +466,57 @@ export const SessionMarkdown = memo(function SessionMarkdown({
   rowKey?: string;
 }) {
   const wordFadeArmed = useWordFadeArmed(fadeWords);
+  // Once a message has streamed, restrict word-fade to the active tail block (including its 300ms
+  // lingering fade after streaming ends) so earlier settled blocks never remount or re-parse.
+  const sawStreamingRef = useRef(streaming);
+  if (streaming) sawStreamingRef.current = true;
+  const tailOnlyFade = sawStreamingRef.current;
+
   const resolvedExists = useWorkspaceFileLinkExists(
     linkifyFilePaths,
     streaming,
     explicitFileLinkExists,
   );
-  const remarkPlugins = useMemo<NonNullable<Options['remarkPlugins']>>(
+  const fileLinkRemarkPlugins = useMemo<NonNullable<Options['remarkPlugins']>>(
     () =>
       resolvedExists
         ? [...BASE_REMARK_PLUGINS, createRemarkWorkspaceFileLinks(resolvedExists)]
         : BASE_REMARK_PLUGINS,
     [resolvedExists],
   );
-  const meta = useMemo<SessionMarkdownMeta>(
-    () => ({ rowKey, plainCode: variant === 'muted' }),
-    [rowKey, variant],
-  );
+  const blocks = useMemo(() => splitMarkdownBlocks(text), [text]);
+  const plainCode = variant === 'muted';
+  const lastIndex = blocks.length - 1;
 
   return (
-    <SessionMarkdownMetaContext.Provider value={meta}>
-      <div
-        className={`asv-md is-${variant}`}
-        data-streaming={streaming || undefined}
-        data-word-fade={wordFadeArmed ? '' : undefined}
-        data-block-fade={wordFadeArmed && streaming ? '' : undefined}
-      >
-        <Markdown
-          remarkPlugins={remarkPlugins}
-          rehypePlugins={fadeWords ? WORD_FADE_REHYPE_PLUGINS : undefined}
-          components={fadeWords ? FADE_MARKDOWN_COMPONENTS : STATIC_MARKDOWN_COMPONENTS}
-          urlTransform={keepRoutableHref}
-        >
-          {text}
-        </Markdown>
-      </div>
-    </SessionMarkdownMetaContext.Provider>
+    <div
+      className={`asv-md is-${variant}`}
+      data-streaming={streaming || undefined}
+      data-word-fade={wordFadeArmed ? '' : undefined}
+      data-block-fade={wordFadeArmed && streaming ? '' : undefined}
+    >
+      {blocks.map((block, index) => {
+        const isTail = index === lastIndex;
+        // Skip workspace file-path regex scanning on the live streaming tail (and on blocks that
+        // contain no path separators, inline code, or explicit links) to keep streaming O(tail).
+        const blockPlugins =
+          !resolvedExists ||
+          (streaming && isTail && !explicitFileLinkExists) ||
+          !mayContainWorkspaceFileLink(block.text)
+            ? BASE_REMARK_PLUGINS
+            : fileLinkRemarkPlugins;
+        return (
+          <SessionMarkdownBlock
+            key={index}
+            text={block.text}
+            lineOffset={block.lineOffset}
+            rowKey={rowKey}
+            plainCode={plainCode}
+            fadeWords={fadeWords && (!tailOnlyFade || isTail)}
+            remarkPlugins={blockPlugins}
+          />
+        );
+      })}
+    </div>
   );
 });

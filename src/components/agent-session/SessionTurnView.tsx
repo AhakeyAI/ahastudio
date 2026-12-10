@@ -56,6 +56,16 @@ import { useSessionDisclosure } from './session-disclosure-store';
 const LONG_PROMPT_CHARS = 1200;
 const LONG_PROMPT_LINES = 16;
 
+function exceedsLineLimit(text: string, limit: number): boolean {
+  let lines = 1;
+  let pos = -1;
+  while ((pos = text.indexOf('\n', pos + 1)) !== -1) {
+    lines += 1;
+    if (lines > limit) return true;
+  }
+  return false;
+}
+
 type Item<K extends WorkerTimelineItem['kind']> = Extract<WorkerTimelineItem, { kind: K }>;
 
 function formatFullTime(timestamp: number | null): string | undefined {
@@ -84,7 +94,7 @@ function MessageActions({ text, onEdit }: { text: string; onEdit?: () => void })
   );
 }
 
-function UserBubble({
+const UserBubble = memo(function UserBubble({
   text,
   caption,
   attachments,
@@ -97,7 +107,10 @@ function UserBubble({
 }) {
   const { editMessage } = useAgentSession();
   const parts = useMemo(() => splitDispatchPrompt(text), [text]);
-  const long = parts.body.length > LONG_PROMPT_CHARS || parts.body.split('\n').length > LONG_PROMPT_LINES;
+  const long = useMemo(
+    () => parts.body.length > LONG_PROMPT_CHARS || exceedsLineLimit(parts.body, LONG_PROMPT_LINES),
+    [parts.body],
+  );
   const [expanded, setExpanded] = useState(false);
   const [showSystem, setShowSystem] = useState(false);
   const origin = parts.system ? (parts.followUp ? '追加派发' : '编排派发') : null;
@@ -147,7 +160,7 @@ function UserBubble({
       {showSystem && parts.system && <pre className="asv-system">{parts.system}</pre>}
     </div>
   );
-}
+});
 
 function SettlementBlock({ item }: { item: Item<'settlement'> }) {
   const [showDiff, setShowDiff] = useState(false);
@@ -239,7 +252,7 @@ const AssistantMessageRow = memo(function AssistantMessageRow({
   return (
     <div
       ref={rowRef}
-      className="asv-assistant"
+      className={`asv-assistant${canShowControls ? ' has-foot' : ''}`}
       data-asv-row
       data-asv-assistant-id={canShowControls ? rowKey : undefined}
     >

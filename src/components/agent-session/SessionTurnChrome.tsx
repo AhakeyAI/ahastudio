@@ -4,6 +4,7 @@
 
 import { memo, useId } from 'react';
 import { ChevronRight } from 'lucide-react';
+import { useOffscreenAnimationRef } from '../../hooks/useOffscreenAnimationRef';
 import { reasoningDisclosureKey, type LiveTurnActivity } from '../../lib/session-turn-model';
 import { SessionMarkdown } from './SessionMarkdown';
 import { useSessionDisclosure } from './session-disclosure-store';
@@ -46,6 +47,7 @@ export const SessionTurnActivityLine = memo(function SessionTurnActivityLine({
   const disclosureKey = reasoning ? reasoningDisclosureKey(turnKey, reasoning.item.id) : undefined;
   const disclosure = useSessionDisclosure(disclosureKey, false);
   const open = hasReasoningBody && disclosure.open;
+  const shimmerRef = useOffscreenAnimationRef<HTMLSpanElement>(!activity.stopping);
 
   return (
     <div
@@ -61,6 +63,7 @@ export const SessionTurnActivityLine = memo(function SessionTurnActivityLine({
       >
         <AgentWorkingSpinner size={14} className="asv-spinner" />
         <span
+          ref={shimmerRef}
           id={labelId}
           className={`asv-activity-label${activity.stopping ? ' is-stopping' : ' asv-shimmer'}`}
         >

@@ -42,6 +42,9 @@ const helpers = await bundleEntry(
     export { parseUnifiedDiff } from './src/lib/git-panel-model.ts';
     export { formatRelativeTime } from './src/lib/worker-timeline-model.ts';
     export { diffDisplayRows, dropPureAddHunkRows } from './src/lib/unified-diff-model.ts';
+    export { mayContainWorkspaceFileLink, splitMarkdownBlocks } from './src/lib/markdown-blocks.ts';
+    export { createCodeHighlightCache } from './src/lib/code-syntax-highlight-client.ts';
+    export { shouldVirtualizeTurns } from './src/lib/virtual-list.ts';
     export { resolveSessionLinkTarget } from './src/components/agent-session/SessionMarkdown.tsx';
   `,
 );
@@ -56,9 +59,22 @@ const ui = await bundleEntry(
     import { WorkGroup, WorkItemRow, WorkLogRow, SessionNoticeRow } from './src/components/agent-session/SessionWorkLog.tsx';
     import { TurnView } from './src/components/agent-session/SessionTurnView.tsx';
     import { AgentSessionContext } from './src/components/agent-session/session-context.ts';
-    import { SessionDisclosureContext } from './src/components/agent-session/session-disclosure-store.tsx';
+    import { SessionDisclosureContext, createSessionDisclosureStore } from './src/components/agent-session/session-disclosure-store.tsx';
+
+    export { createSessionDisclosureStore };
 
     export const renderMarkdown = (props) => renderToStaticMarkup(createElement(SessionMarkdown, props));
+    export const renderMarkdownWithDisclosures = (props, openKeys = []) => {
+      const openSet = new Set(openKeys);
+      const store = { read: (k) => (openSet.has(k) ? true : undefined), write: () => {} };
+      return renderToStaticMarkup(
+        createElement(
+          SessionDisclosureContext.Provider,
+          { value: store },
+          createElement(SessionMarkdown, props),
+        ),
+      );
+    };
     export const renderEmptyState = (props) => renderToStaticMarkup(createElement(SessionEmptyState, props));
     export const renderWorkGroup = (props) => renderToStaticMarkup(createElement(WorkGroup, props));
     export const renderWorkItem = (props) => renderToStaticMarkup(createElement(WorkItemRow, props));
@@ -920,4 +936,238 @@ test('Factory timeline review fixes: failures stay visible, mutating find, edito
   for (const days of [360, 362, 364]) assert.equal(helpers.formatRelativeTime(now - days * 86_400_000, now), '11mo ago');
   assert.equal(helpers.formatRelativeTime(now - 365 * 86_400_000, now), '1y ago');
   assert.equal(helpers.formatRelativeTime(now - 45 * 86_400_000, now), '1mo ago');
+});
+
+test('SessionDisclosureStore isolates per-key notifications and static class markers replace :has() hooks', () => {
+  const store = ui.createSessionDisclosureStore(2);
+  let hitsA = 0;
+  let hitsB = 0;
+  let hitsC = 0;
+  const unsubA = store.subscribe('g:a', () => { hitsA += 1; });
+  const unsubB = store.subscribe('g:b', () => { hitsB += 1; });
+  const unsubC = store.subscribe('other:c', () => { hitsC += 1; });
+
+  // Toggling g:a notifies only g:a.
+  store.write('g:a', true, 'g:');
+  assert.equal(store.read('g:a'), true);
+  assert.deepEqual([hitsA, hitsB, hitsC], [1, 0, 0]);
+
+  // Idempotent write notifies nobody.
+  store.write('g:a', true, 'g:');
+  assert.deepEqual([hitsA, hitsB, hitsC], [1, 0, 0]);
+
+  // Group-exclusive write notifies both g:a (closed) and g:b (opened), leaving other:c untouched.
+  store.write('g:b', true, 'g:');
+  assert.equal(store.read('g:a'), false);
+  assert.equal(store.read('g:b'), true);
+  assert.deepEqual([hitsA, hitsB, hitsC], [2, 1, 0]);
+
+  // Writing a third key evicts the oldest entry (g:a) and notifies both the evicted and new keys.
+  store.write('other:c', true);
+  assert.equal(store.read('g:a'), undefined);
+  assert.equal(store.read('other:c'), true);
+  assert.deepEqual([hitsA, hitsB, hitsC], [3, 1, 1]);
+
+  unsubA();
+  unsubB();
+  unsubC();
+
+  // Inline-code file link marks data-code-link="true"; plain-text file link does not.
+  const existing = new Set(['package.json', 'src/app.ts']);
+  const mdHtml = ui.renderMarkdown({
+    text: '查看 `package.json` 和 src/app.ts',
+    linkifyFilePaths: true,
+    fileLinkExists: (link) => existing.has(link.pathText),
+  });
+  assert.match(mdHtml, /<a class="asv-md-link" data-file-link="true" data-code-link="true"[^>]*><code>package\.json<\/code><\/a>/);
+  assert.doesNotMatch(mdHtml, /data-code-link="true"[^>]*>src\/app\.ts<\/a>/);
+
+  // Settled assistant reply marks .asv-assistant.has-foot; running reply does not.
+  const settledHtml = ui.renderTurn({
+    turn: {
+      key: 'd9#1', dispatchId: 'd9', turnId: 't1', generation: 1, prompt: 'hi',
+      startedAt: 1, completedAt: 2, status: 'completed', stopReason: null, usage: null, error: null,
+      items: [{ id: 'm1', kind: 'message', status: 'completed', role: 'assistant', text: 'done', startedAt: 1, completedAt: 2 }],
+    },
+  });
+  assert.match(settledHtml, /class="asv-assistant has-foot"/);
+});
+
+test('splitMarkdownBlocks freezes settled blocks with accurate line offsets while protecting fences, loose lists, and reference definitions', async () => {
+  // Streaming stability: trailing blank lines do not split prematurely, and settled block 0 stays identical as tail grows.
+  assert.deepEqual(helpers.splitMarkdownBlocks('第一段\n\n'), [{ text: '第一段\n\n', lineOffset: 0 }]);
+  const step1 = helpers.splitMarkdownBlocks('第一段\n\n第二');
+  const step2 = helpers.splitMarkdownBlocks('第一段\n\n第二段继续输出');
+  assert.deepEqual(step1[0], { text: '第一段', lineOffset: 0 });
+  assert.deepEqual(step2[0], step1[0]);
+  assert.deepEqual(step2[1], { text: '第二段继续输出', lineOffset: 2 });
+
+  // Fenced code blocks (including internal blank lines, unclosed streaming fences, and [ref]: inside fences) never split mid-fence.
+  const fenced = [
+    '说明文字',
+    '',
+    '```ts',
+    'const a = 1;',
+    '',
+    '[not-a-ref]: https://example.com',
+    'const b = 2;',
+    '```',
+    '紧接正文',
+  ].join('\n');
+  assert.deepEqual(helpers.splitMarkdownBlocks(fenced), [
+    { text: '说明文字', lineOffset: 0 },
+    { text: '```ts\nconst a = 1;\n\n[not-a-ref]: https://example.com\nconst b = 2;\n```', lineOffset: 2 },
+    { text: '紧接正文', lineOffset: 8 },
+  ]);
+
+  const unclosed = '前缀\n\n```python\ndef f():\n\n    return 1\n';
+  assert.deepEqual(helpers.splitMarkdownBlocks(unclosed), [
+    { text: '前缀', lineOffset: 0 },
+    { text: '```python\ndef f():\n\n    return 1\n', lineOffset: 2 },
+  ]);
+
+  // Inline triple backticks do not open a fenced block.
+  assert.deepEqual(helpers.splitMarkdownBlocks('包含 ```inline``` 代码\n\n下一段'), [
+    { text: '包含 ```inline``` 代码', lineOffset: 0 },
+    { text: '下一段', lineOffset: 2 },
+  ]);
+
+  // Loose lists and indented continuations stay together until a non-list top-level block begins.
+  const looseList = '引导语：\n- item 1\n\n  continuation\n\n- item 2\n\n结束段落';
+  assert.deepEqual(helpers.splitMarkdownBlocks(looseList), [
+    { text: '引导语：\n- item 1\n\n  continuation\n\n- item 2', lineOffset: 0 },
+    { text: '结束段落', lineOffset: 7 },
+  ]);
+
+  // Reference link / footnote definitions outside fences fall back to a single AST block.
+  const withRef = '请看 [文档][doc]\n\n[doc]: https://example.com';
+  assert.deepEqual(helpers.splitMarkdownBlocks(withRef), [{ text: withRef, lineOffset: 0 }]);
+  const refHtml = ui.renderMarkdown({ text: withRef });
+  assert.match(refHtml, /title="https:\/\/example\.com"[^>]*>文档<\/a>/);
+
+  // Pure prose blocks skip workspace file-link scanning; paths / inline code / markdown links opt in.
+  assert.equal(helpers.mayContainWorkspaceFileLink('纯中文说明文字，没有任何路径。'), false);
+  assert.equal(helpers.mayContainWorkspaceFileLink('查看 src/app.ts'), true);
+  assert.equal(helpers.mayContainWorkspaceFileLink('查看 `package.json`'), true);
+  assert.equal(helpers.mayContainWorkspaceFileLink('查看 [说明](guide.md)'), true);
+
+  // While streaming with fadeWords, only the tail block gets word-fade wrappers; settled earlier blocks stay static.
+  const streamHtml = ui.renderMarkdown({
+    text: '已稳定第一段\n\n正在输出第二段',
+    streaming: true,
+    fadeWords: true,
+  });
+  assert.match(streamHtml, /<p>已稳定第一段<\/p>/, 'settled prefix block stays static without word-fade spans');
+  assert.match(streamHtml, /<p><span data-word-group="">[\s\S]*正[\s\S]*段[\s\S]*<\/span><\/p>/, 'tail block keeps word-fade');
+
+  // Code block disclosureKey preserves exact 1-based line numbers across split blocks (line 5 = 1-based line of ```ts).
+  const multiDoc = '段落一\n\n段落二\n\n```ts\nconst x = 1;\n```';
+  const wrappedHtml = ui.renderMarkdownWithDisclosures(
+    { text: multiDoc, rowKey: 'd9#2:m1' },
+    ['code-wrap:d9#2:m1:5'],
+  );
+  assert.match(wrappedHtml, /class="asv-code" data-lang="ts" data-wrapped="true"/);
+
+  // Multi-file checkPaths batch coalesces into a single watcher notification even when multiple files exist.
+  const multiExisting = new Set(['src/a.ts', 'src/b.ts', 'src/c.ts']);
+  const checker = helpers.createSessionFileLinkChecker('C:/repo', async ({ cwd, paths }) => ({
+    ok: true,
+    existing: Object.fromEntries(
+      paths.filter((p) => multiExisting.has(p)).map((p) => [p, { path: `${cwd}/${p}`, isDirectory: false }]),
+    ),
+  }));
+  const watcher = checker.watch();
+  let multiNotifications = 0;
+  const unsub = watcher.subscribe(() => { multiNotifications += 1; });
+  for (const p of multiExisting) {
+    assert.equal(watcher.getSnapshot().check({ pathText: p, line: null, column: null, startIndex: 0, endIndex: p.length, displayText: p }), false);
+  }
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(multiNotifications, 1, 'multiple verified paths from one IPC batch trigger a single refresh');
+  for (const p of multiExisting) {
+    assert.equal(watcher.getSnapshot().check({ pathText: p, line: null, column: null, startIndex: 0, endIndex: p.length, displayText: p }), true);
+  }
+  unsub();
+});
+
+test('code highlight LRU cache, large CodeBlock windowing, and volume-based turn virtualization', () => {
+  // 1. Code highlight LRU cache: hits, language/theme separation, LRU bump, entry & char caps.
+  const cache = helpers.createCodeHighlightCache(2, 20);
+  const srcA = { kind: 'code', lines: ['const a = 1;'] };
+  const srcB = { kind: 'code', lines: ['const b = 2;'] };
+  const srcC = { kind: 'code', lines: ['const c = 3;'] };
+  const tokA = [[{ text: 'const a = 1;', color: '#111' }]];
+  const tokB = [[{ text: 'const b = 2;', color: '#222' }]];
+  const tokC = [[{ text: 'const c = 3;', color: '#333' }]];
+
+  cache.set(srcA, 'ts', 'light', tokA);
+  assert.equal(cache.get(srcA, 'ts', 'light'), tokA);
+  assert.equal(cache.get(srcA, 'ts', 'dark'), undefined, 'appearance separates cache keys');
+  assert.equal(cache.get(srcA, 'js', 'light'), undefined, 'language separates cache keys');
+
+  // Char budget (20 chars): srcA (12) + srcB (12) > 20 -> evicts srcA.
+  cache.set(srcB, 'ts', 'light', tokB);
+  assert.equal(cache.get(srcA, 'ts', 'light'), undefined);
+  assert.equal(cache.get(srcB, 'ts', 'light'), tokB);
+
+  // Entry cap (2) with generous char budget: bumping A makes B the eviction victim.
+  const cache2 = helpers.createCodeHighlightCache(2, 1000);
+  cache2.set(srcA, 'ts', 'light', tokA);
+  cache2.set(srcB, 'ts', 'light', tokB);
+  assert.equal(cache2.get(srcA, 'ts', 'light'), tokA, 'get refreshes LRU recency');
+  cache2.set(srcC, 'ts', 'light', tokC);
+  assert.equal(cache2.get(srcB, 'ts', 'light'), undefined);
+  assert.equal(cache2.get(srcA, 'ts', 'light'), tokA);
+  assert.equal(cache2.get(srcC, 'ts', 'light'), tokC);
+
+  // Diff sources are keyed separately by row kind and text.
+  const diffAdd = { kind: 'diff', rows: [{ kind: 'add', text: 'x' }] };
+  const diffDel = { kind: 'diff', rows: [{ kind: 'del', text: 'x' }] };
+  cache2.set(diffAdd, 'ts', 'light', tokA);
+  assert.equal(cache2.get(diffAdd, 'ts', 'light'), tokA);
+  assert.equal(cache2.get(diffDel, 'ts', 'light'), undefined);
+
+  // 2. Large CodeBlock windowing: >200 unwrapped lines window with sizer; wrapped mode stays unwindowed.
+  const longCode = Array.from({ length: 240 }, (_, i) => (i === 150 ? `const widestLine_${'x'.repeat(80)} = ${i};` : `const v${i} = ${i};`)).join('\n');
+  const mdLong = `\`\`\`ts\n${longCode}\n\`\`\``;
+  const windowedHtml = ui.renderMarkdownWithDisclosures({ text: mdLong, rowKey: 'd10#1:m1' });
+  assert.match(windowedHtml, /class="asv-code" data-lang="ts" data-windowed="true"/);
+  assert.match(windowedHtml, /data-virtual-count="240"/);
+  assert.match(windowedHtml, /class="asv-code-sizer" aria-hidden="true">const widestLine_x+/);
+  assert.doesNotMatch(windowedHtml, /const v239 = 239;/, 'off-window lines are omitted from initial window');
+
+  const wrappedLongHtml = ui.renderMarkdownWithDisclosures(
+    { text: mdLong, rowKey: 'd10#1:m1' },
+    ['code-wrap:d10#1:m1:1'],
+  );
+  assert.doesNotMatch(wrappedLongHtml, /data-windowed="true"/, 'wrapped code blocks do not use fixed-height windowing');
+  assert.match(wrappedLongHtml, /const v239 = 239;/);
+
+  // 3. Volume-based turn virtualization: small sessions stay unvirtualized; heavy medium sessions virtualize.
+  const smallTurns = Array.from({ length: 3 }, () => ({
+    prompt: 'x'.repeat(20_000),
+    items: Array.from({ length: 60 }, () => ({ kind: 'message', text: 'a'.repeat(1_000) })),
+  }));
+  assert.equal(helpers.shouldVirtualizeTurns(smallTurns), false, 'below floorTurns (4) stays unvirtualized');
+
+  const itemHeavyTurns = Array.from({ length: 5 }, () => ({
+    prompt: 'hi',
+    items: Array.from({ length: 25 }, () => ({ kind: 'tool_call' })),
+  }));
+  assert.equal(helpers.shouldVirtualizeTurns(itemHeavyTurns), true, '125 items across 5 turns triggers virtualization');
+
+  const charHeavyTurns = Array.from({ length: 4 }, () => ({
+    prompt: 'hi',
+    items: [{ kind: 'message', text: 'a'.repeat(12_500) }],
+  }));
+  assert.equal(helpers.shouldVirtualizeTurns(charHeavyTurns), true, '50k eager prose chars across 4 turns triggers virtualization');
+
+  const collapsedOutputOnly = Array.from({ length: 4 }, () => ({
+    prompt: 'hi',
+    items: [{ kind: 'command', text: 'a'.repeat(50_000) }],
+  }));
+  assert.equal(helpers.shouldVirtualizeTurns(collapsedOutputOnly), false, 'collapsed command text does not trigger char-volume virtualization');
+
+  const sixteenLightTurns = Array.from({ length: 16 }, () => ({ prompt: 'hi', items: [] }));
+  assert.equal(helpers.shouldVirtualizeTurns(sixteenLightTurns), true, '16 turns triggers virtualization');
 });
