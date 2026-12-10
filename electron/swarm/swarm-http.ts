@@ -77,12 +77,12 @@ export async function dispatchSwarmTool(
       throw new OrchestrationError('invalid_argument', `未知的 swarm action：${action}`);
     }
     case 'post_message': {
-      const result = service.postMessage(caller, {
+      const input = {
         text: str(args.text) ?? '',
         ...(str(args.channel) ? { channel: str(args.channel) } : {}),
         ...(Number.isSafeInteger(args.replyTo) ? { replyTo: args.replyTo as number } : {}),
-      });
-      return args.steer === true ? { ...result, note: 'steer 实时纠偏将在 Phase S3 开放；消息已排队到对方本轮结束后。' } : result;
+      };
+      return args.steer === true ? service.postMessageWithSteer(caller, input) : service.postMessage(caller, input);
     }
     case 'read_board': {
       const posts = service.readBoard(caller, {

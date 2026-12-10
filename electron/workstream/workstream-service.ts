@@ -686,6 +686,10 @@ export class WorkstreamService {
     if (message.length > 100_000) throw new WorkstreamError('invalid_argument', 'message 过长（上限 100000 字符）。');
     const target = this.resolveAgent(ws.id, args.sessionId ?? args.to);
     const from = caller.role === 'user' ? 'user' : caller.handle;
+    const steer = args.steer === true;
+    if (steer && caller.role !== 'orchestrator' && caller.role !== 'user') {
+      throw new WorkstreamError('permission_denied', `@${caller.handle} 不能实时引导（steer）其他 Agent。`, { reason: 'permission_denied' });
+    }
 
     if (target.role === 'orchestrator') {
       if (caller.role === 'orchestrator') throw new WorkstreamError('invalid_argument', 'Orchestrator 不能给自己发消息。');
@@ -801,7 +805,25 @@ export class WorkstreamService {
       refs: agent.taskId ? [{ type: 'task', value: agent.taskId }] : [],
     });
     const prefix = newTask ? `[from @${from}] [task ${newTask.id}: ${newTask.title}] ` : `[from @${from}] `;
-    const queued = this.runner.enqueueMessage(ws.id, agent.id, `${prefix}${message}`);
+    const body = `${prefix}${message}`;
+    if (steer) {
+      const steered = await this.runner.steerAgent(ws.id, agent.id, body);
+      if (steered.outcome === 'steered') {
+        const current = this.store.getAgent(ws.id, agent.id) ?? agent;
+        return {
+          delivered: 'steered', turnId: steered.turnId, to: agent.handle, agentId: agent.id, status: current.status, revived, acknowledged,
+          ...(newTask ? { taskId: newTask.id } : {}),
+        };
+      }
+      // Nothing reached the running turn: queue it like a plain message (never lost, never doubled).
+      const queued = this.runner.enqueueMessage(ws.id, agent.id, body);
+      return {
+        delivered: steered.outcome === 'not_running' ? 'started' : 'queued', to: agent.handle, agentId: agent.id, status: queued.status, revived, acknowledged,
+        ...(steered.outcome === 'fallback_queued' ? { steerFallbackReason: steered.reason } : {}),
+        ...(newTask ? { taskId: newTask.id } : {}),
+      };
+    }
+    const queued = this.runner.enqueueMessage(ws.id, agent.id, body);
     return {
       delivered: 'queued', to: agent.handle, agentId: agent.id, status: queued.status, revived, acknowledged,
       ...(newTask ? { taskId: newTask.id } : {}),

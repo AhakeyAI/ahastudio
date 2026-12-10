@@ -125,6 +125,20 @@ interface MemberRuntime {
   policy: AgentSessionPolicy;
   permission: AgentPermissionState;
   network: boolean;
+  /** Provider turn id of the running turn (from its `turn_started` event); the fence for a live steer. */
+  activeTurnId: string | null;
+  /** Approval requests waiting on `onMemberRequest` (the person): the turn is paused and never steered. */
+  pendingRequests: number;
+}
+
+export type SwarmSteerFallbackReason = 'not_running' | 'driver_no_steer' | 'permission_paused' | 'turn_not_ready' | 'steer_rejected' | 'stopping';
+
+/** Live-steer feedback of one `post_message(steer=true)`: who got it mid-turn, who gets a normal wake. */
+export interface SwarmSteerReport {
+  steered: string[];
+  queued: string[];
+  steerFallback: Array<{ name: string; reason: SwarmSteerFallbackReason }>;
+  note?: string;
 }
 
 interface BoardWaiter {
@@ -187,6 +201,8 @@ export class SwarmService {
   private readonly sessionTokens = new Map<string, string>();
   private readonly sessionTokenOwners = new Map<string, string>();
   private readonly delivering = new Set<string>();
+  /** Members with a live steer in flight: no new turn starts until it settles (no post is shown twice). */
+  private readonly steering = new Map<string, Promise<void>>();
   /** Members whose worktree a host Git step (kill) is rewriting; no turn starts meanwhile (I1). */
   private readonly gitHeld = new Set<string>();
   private readonly waiters = new Set<BoardWaiter>();
@@ -816,6 +832,77 @@ export class SwarmService {
     });
   }
 
+  /**
+   * `post_message(steer=true)`: posts as usual, then injects the post into the running turn of each
+   * directly @mentioned (or @all) member through `driver.steer`. The steer payload carries every
+   * unread post up to this one, and those seqs leave the member's wake queue only once the provider
+   * accepted them: nothing is skipped, and nothing is shown again in its next turn. Every member it
+   * could not steer keeps the normal wake. Only the coordinator and the person may steer.
+   */
+  async postMessageWithSteer(caller: SwarmCaller, input: { text: string; channel?: string; replyTo?: number }):
+    Promise<ReturnType<SwarmService['postMessage']> & SwarmSteerReport> {
+    const result = this.postMessage(caller, input);
+    if (caller.role !== 'coordinator' && caller.role !== 'user') {
+      return { ...result, steered: [], queued: result.woke, steerFallback: [], note: '只有协调者或人可以实时引导（steer）成员；消息已按普通唤醒排队。' };
+    }
+    const session = this.requireSession(caller.swarmId);
+    const post = this.store.listPosts(session.id).find((p) => p.seq === result.seq);
+    const direct = new Set(post?.mentions ?? []);
+    const targets = result.woke.filter((name) => direct.has(name) || direct.has('all'));
+    // Each target is fenced synchronously (before any await) so no board drain can race the steer.
+    const outcomes = await Promise.all(targets.map((name) => this.steerMember(session, name, result.seq, caller.name)));
+    const steered = targets.filter((_, i) => outcomes[i] === 'steered');
+    const steerFallback = targets.flatMap((name, i) => outcomes[i] === 'steered' ? [] : [{ name, reason: outcomes[i] as SwarmSteerFallbackReason }]);
+    return { ...result, steered, queued: result.woke.filter((name) => !steered.includes(name)), steerFallback };
+  }
+
+  private steerMember(session: SwarmSession, name: string, seq: number, from: string): Promise<'steered' | SwarmSteerFallbackReason> {
+    const member = this.store.findMember(session.id, name);
+    const rt = member ? this.runtime.get(member.id) : undefined;
+    if (!member || !rt || rt.turnKey === null || member.state !== 'working') return Promise.resolve('not_running');
+    if (rt.stopping || this.gitHeld.has(member.id) || this.disposed) return Promise.resolve('stopping');
+    if (rt.pendingRequests > 0) return Promise.resolve('permission_paused');
+    if (typeof rt.driver.steer !== 'function' || rt.driver.capabilities?.steer === false) return Promise.resolve('driver_no_steer');
+    const active = this.timelines.get(member.id)?.activeTurn;
+    if (active?.dispatchId === rt.turnKey && active.commandKind === 'compact') return Promise.resolve('turn_not_ready');
+    const turnId = rt.activeTurnId ?? (active?.dispatchId === rt.turnKey ? active.turnId : null);
+    if (!turnId || this.steering.has(member.id)) return Promise.resolve('turn_not_ready');
+    const caller: SwarmCaller = { swarmId: session.id, role: member.roleKind, name: member.name, memberId: member.id };
+    const posts = this.store.listPosts(session.id)
+      .filter((p) => p.seq <= seq && (p.seq > member.lastSeenSeq || member.pendingWakeSeqs.includes(p.seq)) && p.from !== member.name && canSeePost(p, caller, member))
+      .slice(-MAX_PROMPT_POSTS);
+    if (!posts.some((p) => p.seq === seq)) return Promise.resolve('turn_not_ready');
+    const included = new Set(posts.map((p) => p.seq));
+    const payload = `[Live steer from @${from} into your current turn; adjust course now and keep going]\n${formatPostsForPrompt(posts)}`;
+    // Reserve the seqs: a turn that ends mid-steer must not deliver them again as a new turn.
+    const reserved = member.pendingWakeSeqs.filter((s) => included.has(s));
+    this.store.runMutation(() => { member.pendingWakeSeqs = member.pendingWakeSeqs.filter((s) => !included.has(s)); });
+    const run = (async (): Promise<'steered' | SwarmSteerFallbackReason> => {
+      try {
+        await rt.driver.steer!(turnId, payload);
+      } catch (error) {
+        this.store.runMutation(() => {
+          member.pendingWakeSeqs = [...new Set([...reserved, ...member.pendingWakeSeqs])].sort((a, b) => a - b);
+        });
+        console.warn(`[swarm] live steer to @${member.name} not accepted:`, error instanceof Error ? error.message : error);
+        return 'steer_rejected';
+      }
+      this.store.runMutation(() => {
+        member.lastSeenSeq = Math.max(member.lastSeenSeq, seq);
+        member.updatedAt = this.iso();
+      });
+      this.timelines.get(member.id)?.apply({ type: 'notice', level: 'info', text: `@${from} 实时引导已注入本轮（#${[...included].join(', #')}）` });
+      this.changed(session.id, 'member:steered');
+      return 'steered';
+    })();
+    const settled = run.then(() => undefined, () => undefined).finally(() => {
+      if (this.steering.get(member.id) === settled) this.steering.delete(member.id);
+      this.pump(member.id);
+    });
+    this.steering.set(member.id, settled);
+    return run;
+  }
+
   /** A host notice. It wakes the coordinator through its mentions and only the members named in `wake`. */
   hostPost(session: SwarmSession, text: string, opts: { wake?: readonly string[] } = {}): SwarmPost {
     return this.store.runMutation(() => {
@@ -933,7 +1020,7 @@ export class SwarmService {
 
   private async deliver(memberId: string): Promise<void> {
     if (this.audits.has(memberId)) await this.audits.get(memberId);
-    if (this.disposed || this.delivering.has(memberId) || this.gitHeld.has(memberId)) return;
+    if (this.disposed || this.delivering.has(memberId) || this.gitHeld.has(memberId) || this.steering.has(memberId)) return;
     const member = this.store.getMember(memberId);
     if (!member || member.state === 'killed' || member.state === 'working' || member.pendingWakeSeqs.length === 0) return;
     const session = this.store.getSession(member.swarmId);
@@ -991,6 +1078,7 @@ export class SwarmService {
         member.updatedAt = this.iso();
       });
       rt.turnKey = turnKey;
+      rt.activeTurnId = null;
       rt.needsPreamble = false;
       const timeline = this.timelineFor(member);
       timeline.beginTurn({ dispatchId: turnKey, prompt, origin: 'system' });
@@ -1090,6 +1178,7 @@ export class SwarmService {
       onTurnStarted: () => {},
       onTimeline: (turnKey, event) => {
         const timeline = this.timelines.get(member.id);
+        if (rt && this.runtime.get(member.id) === rt && rt.turnKey === turnKey && event.type === 'turn_started' && event.turnId) rt.activeTurnId = event.turnId;
         if (rt && this.runtime.get(member.id) === rt && timeline?.activeTurn?.dispatchId === turnKey) timeline.apply(event);
       },
       onTurnCompleted: (turnKey, result) => this.onTurnCompleted(member.id, turnKey, result),
@@ -1108,7 +1197,7 @@ export class SwarmService {
       cwd: member.cwd, policy, permission, executionScope: 'sandboxed-worker', credentials: { url: this.deps.endpointUrl(), token },
       approvedTools: swarmApprovedTools(member.roleKind), requiredTool: SWARM_REQUIRED_TOOL, events,
     });
-    rt = { driver, token, turnKey: null, needsPreamble: true, policy, permission, network };
+    rt = { driver, token, turnKey: null, needsPreamble: true, policy, permission, network, activeTurnId: null, pendingRequests: 0 };
     this.runtime.set(member.id, rt);
     const open = (resumeSessionId?: string) => driver.open({
       cwd: member.cwd, model: member.model, effort: member.effort, policy, permission, network, executionScope: 'sandboxed-worker',
@@ -1181,6 +1270,7 @@ export class SwarmService {
     const member = this.store.getMember(memberId);
     if (!rt || rt.stopping || !member || rt.turnKey !== turnKey) return;
     rt.turnKey = null;
+    rt.activeTurnId = null;
     this.timelines.get(memberId)?.completeTurn({
       turnId: result.turnId, stopReason: result.stopReason, usage: result.usage, error: result.error,
       status: result.stopReason === 'completed' ? 'completed' : result.stopReason === 'interrupted' ? 'interrupted' : 'failed',
@@ -1253,7 +1343,15 @@ export class SwarmService {
         return verdict;
       }
     }
-    if (this.deps.onMemberRequest) return this.deps.onMemberRequest(member, request);
+    if (this.deps.onMemberRequest) {
+      const rt = this.runtime.get(memberId);
+      if (rt) rt.pendingRequests += 1;
+      try {
+        return await this.deps.onMemberRequest(member, request);
+      } finally {
+        if (rt) rt.pendingRequests = Math.max(0, rt.pendingRequests - 1);
+      }
+    }
     return { decision: 'decline', reason: request.kind === 'question' ? questionGuidance : UNATTENDED_DECLINE };
   }
 

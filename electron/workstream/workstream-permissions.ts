@@ -179,6 +179,7 @@ export function assertWorkstreamToolAllowed(
           deny(`${label} 不能把任务置为 ${String(args.status)}：完成要经 Orchestrator 审阅，请推到 in_review。`);
         }
       }
+      if (tool === 'SendMessage' && args.steer === true) deny(`${label} 不能实时引导（steer）其他 Agent；请用普通 SendMessage 汇报。`);
       if (tool === 'SendMessage' && !targetsOrchestrator(caller, args.sessionId ?? args.to)) {
         deny(`${label} 只能给 Orchestrator 发消息。`);
       }
@@ -193,6 +194,7 @@ export function assertWorkstreamToolAllowed(
         const extra = definedKeys(args).filter((key) => !LISTENER_UPDATE_KEYS.has(key));
         if (extra.length) deny(`${label} 只能追加字段、备注或链接，不能修改 ${extra.join(', ')}。`);
       }
+      if (tool === 'SendMessage' && args.steer === true) deny(`${label} 不能实时引导（steer）其他 Agent；请用普通 SendMessage 汇报。`);
       if (tool === 'SendMessage' && !targetsOrchestrator(caller, args.sessionId ?? args.to)) {
         deny(`${label} 只能给 Orchestrator 发消息。`);
       }

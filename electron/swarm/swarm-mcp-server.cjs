@@ -63,7 +63,7 @@ const TOOL_DEFS = {
         text: { type: 'string' },
         channel: { type: 'string', description: 'Default "main".' },
         replyTo: { type: 'integer' },
-        steer: { type: 'boolean' },
+        steer: { type: 'boolean', description: 'Coordinator only: also inject this post into the running turn of each @mentioned member without interrupting it (result.steered); idle or non-steerable members get it as a normal wake (result.queued).' },
       },
       required: ['text'],
     },
