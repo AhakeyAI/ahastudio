@@ -99,6 +99,7 @@ flowchart LR
 ### 环境要求
 - **Node.js**：建议 `20+`（项目类型定义基于 Node 24）
 - **Git**：用于工作区变更检测与 Worker Worktree 隔离
+- **macOS**：Electron 45 要求 macOS 13+；当前发布脚本构建 Apple Silicon（arm64）包
 - **本机 Coding Agent CLI**：至少安装一款支持的 CLI（如 `claude`、`codex`、`gemini`、`agy` 等）
 
 ### 安装与启动
@@ -126,6 +127,8 @@ npm run dev:electron
 | `npm run build` | 构建生产版前端静态资源与 Electron 主进程代码 |
 | `npm run dist` | 打包当前平台的桌面安装包（输出到 `release/`） |
 | `npm run dist:dmg` | 构建 macOS arm64 `.dmg` 并校验签名 |
+
+没有 Developer ID 证书的 macOS 构建会自动改用 ad-hoc 签名，产物可在本机或测试机上运行但不适合作为正式分发版；正式发布仍需配置签名与公证凭据。
 
 ---
 
