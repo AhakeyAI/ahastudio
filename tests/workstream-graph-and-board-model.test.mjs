@@ -163,7 +163,7 @@ test('Overview: cross-status Waiting on you grouping, deduplicated badge count, 
       ['waiting_on_you', ['TASK-1', 'TASK-2'], false, 5],
       ['in_review', ['TASK-5'], false, 5],
       ['in_progress', ['TASK-3', 'TASK-4'], false, 5],
-      ['done', ['TASK-6'], true, 5],
+      ['done', ['TASK-6'], false, 5],
     ],
   );
 
@@ -346,7 +346,7 @@ test('Unified Board: merges WorkstreamBoardEvent + live SwarmPost without duplic
   assert.equal(m.resolveStarModeBoardMessage('@swarm-api hi', agents).ok, false);
 });
 
-test('SwarmMembers: 4-tier grouping (Waiting on you -> Working -> Idle -> Archived collapsed) and capability flags', () => {
+test('SwarmMembers: 4-tier grouping (Waiting -> Running -> Idle -> Archived, all expanded) and capability flags', () => {
   const agents = [
     makeAgent('a_orch', 'orchestrator', { role: 'orchestrator', status: 'idle' }),
     makeAgent('a_idle', 'alpha', { status: 'idle' }),
@@ -367,7 +367,7 @@ test('SwarmMembers: 4-tier grouping (Waiting on you -> Working -> Idle -> Archiv
       ['waiting_on_you', false, ['beta']],
       ['working', false, ['delta', 'gamma']],
       ['idle', false, ['orchestrator', 'alpha']],
-      ['archived', true, ['eps', 'zeta']],
+      ['archived', false, ['eps', 'zeta']],
     ],
   );
 
@@ -642,4 +642,80 @@ test('P1-06 & D7: SwarmPanel scopes board events strictly by activeWorkstreamId 
 
   const fusedSrc = swarmPanelSrc.slice(0, swarmPanelSrc.indexOf('function S2SwarmPanel'));
   assert.doesNotMatch(fusedSrc, /<SwarmLandingGate/, 'D7: the Workstream fused view has no bottom landing gate');
+});
+
+test('Factory list atoms: English group labels, Done 5-cap, short dates, compact ages, Idle range, task link chips', () => {
+  assert.deepEqual(Object.values(m.TASK_GROUP_LABELS), ['Waiting on you', 'In review', 'In progress', 'To do', 'Done', 'Canceled']);
+  assert.deepEqual(Object.values(m.MEMBER_TIER_LABELS), ['Waiting', 'Running', 'Idle', 'Archived']);
+
+  // Done is expanded by default but caps at 5 rows; the rest sit behind "Show N more".
+  const doneTasks = Array.from({ length: 8 }, (_, i) => makeTask(`TASK-${i + 1}`, { status: 'done' }));
+  const [done] = m.groupOverviewTasks(doneTasks, []);
+  assert.equal(done.key, 'done');
+  assert.equal(done.defaultCollapsed, false);
+  assert.equal(done.tasks.length - done.tasks.slice(0, done.defaultVisibleLimit).length, 3);
+
+  const now = new Date(2026, 11, 20, 12, 0, 0).getTime();
+  assert.equal(m.formatShortMonthDay(new Date(2026, 11, 9, 8).toISOString(), now), 'Dec 9');
+  assert.equal(m.formatShortMonthDay(new Date(2025, 0, 3, 8).toISOString(), now), 'Jan 3, 2025');
+  assert.equal(m.formatShortMonthDay('not a date', now), '');
+  assert.equal(m.formatShortMonthDay(null, now), '');
+
+  const ago = (ms) => new Date(now - ms).toISOString();
+  const MIN = 60_000;
+  assert.equal(m.formatCompactRelativeTime(ago(10_000), now), 'now');
+  assert.equal(m.formatCompactRelativeTime(new Date(now + 5 * MIN).toISOString(), now), 'now');
+  assert.equal(m.formatCompactRelativeTime(ago(MIN), now), '1m');
+  assert.equal(m.formatCompactRelativeTime(ago(27 * MIN), now), '27m');
+  assert.equal(m.formatCompactRelativeTime(ago(3 * 60 * MIN), now), '3h');
+  assert.equal(m.formatCompactRelativeTime(ago(3 * 24 * 60 * MIN), now), '3d');
+  assert.equal(m.formatCompactRelativeTime(ago(65 * 24 * 60 * MIN), now), '2mo');
+  assert.equal(m.formatCompactRelativeTime(ago(800 * 24 * 60 * MIN), now), '2y');
+  for (const d of [330, 360, 362, 364]) assert.equal(m.formatCompactRelativeTime(ago(d * 24 * 60 * MIN), now), '11mo', `${d}d`);
+  assert.equal(m.formatCompactRelativeTime(ago(365 * 24 * 60 * MIN), now), '1y');
+  assert.equal(m.formatCompactRelativeTime('', now), '');
+
+  assert.deepEqual(m.AGENT_TIME_RANGES, ['all', '24h', '7d', '30d']);
+  const entries = [
+    { agent: { updatedAt: ago(2 * 60 * MIN) } },
+    { agent: { updatedAt: ago(3 * 24 * 60 * MIN) } },
+    { agent: { updatedAt: ago(20 * 24 * 60 * MIN) } },
+    { agent: { updatedAt: ago(90 * 24 * 60 * MIN) } },
+  ];
+  assert.equal(m.filterEntriesByTimeRange(entries, 'all', now).length, 4);
+  assert.equal(m.filterEntriesByTimeRange(entries, '24h', now).length, 1);
+  assert.equal(m.filterEntriesByTimeRange(entries, '7d', now).length, 2);
+  assert.equal(m.filterEntriesByTimeRange(entries, '30d', now).length, 3);
+
+  // Chips: agents first, then docs (deduped case-insensitively), PRs, worktrees, URLs; max 3 + overflow.
+  const agents = [
+    makeAgent('a1', 'api', { taskId: 'TASK-1' }),
+    makeAgent('a2', 'ui', { taskId: 'TASK-1', workspaceMode: 'direct', worktreePath: null }),
+  ];
+  const task = makeTask('TASK-1', {
+    links: [
+      { kind: 'url', url: 'https://example.com/spec' },
+      { kind: 'document', path: 'plans/a.md' },
+      { kind: 'document', path: 'PLANS/A.md' },
+      { kind: 'pr', prUrl: 'https://github.com/o/r/pull/7', title: 'PR 7' },
+    ],
+  });
+  const all = m.projectTaskLinkChips(task, agents, [], 99);
+  assert.deepEqual(all.chips.map((c) => c.kind), ['agent', 'agent', 'doc', 'pr', 'worktree', 'url']);
+  assert.equal(all.overflow, 0);
+  const capped = m.projectTaskLinkChips(task, agents);
+  assert.equal(m.TASK_LINK_CHIP_LIMIT, 3);
+  assert.deepEqual(capped.chips.map((c) => c.key), ['agent:a1', 'agent:a2', 'doc:plans/a.md']);
+  assert.equal(capped.overflow, 3);
+  assert.equal(capped.total, 6);
+  assert.deepEqual(m.projectTaskLinkChips(makeTask('TASK-9'), agents), { chips: [], overflow: 0, total: 0 });
+});
+
+test('Agents list: orchestrator leads Idle, then most recently updated first', () => {
+  const groups = m.groupUnifiedMembers([
+    makeAgent('a_old', 'old', { updatedAt: '2026-12-01T00:00:00.000Z' }),
+    makeAgent('a_new', 'new', { updatedAt: '2026-12-05T00:00:00.000Z' }),
+    makeAgent('a_orch', 'orchestrator', { role: 'orchestrator', updatedAt: '2026-11-01T00:00:00.000Z' }),
+  ], []);
+  assert.deepEqual(groups.map((g) => [g.tier, g.entries.map((e) => e.agent.handle)]), [['idle', ['orchestrator', 'new', 'old']]]);
 });

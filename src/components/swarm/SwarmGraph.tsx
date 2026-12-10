@@ -183,13 +183,13 @@ function WorkstreamSwarmGraph({
   return (
     <div className="swarm-graph">
       <div className="swarm-replay">
-        <button type="button" className="swarm-icon-btn" title="回到起点" aria-label="回到起点" onClick={() => { setPlaying(false); seek(0); }}><SkipBack size={14} /></button>
-        <button type="button" className="swarm-icon-btn" title="上一步" aria-label="上一步" disabled={cursor <= 0} onClick={() => { setPlaying(false); seek(cursor - 1); }}><ChevronLeft size={14} /></button>
+        <button type="button" className="swarm-icon-btn" title="Back to start" aria-label="Back to start" onClick={() => { setPlaying(false); seek(0); }}><SkipBack size={14} /></button>
+        <button type="button" className="swarm-icon-btn" title="Previous event" aria-label="Previous event" disabled={cursor <= 0} onClick={() => { setPlaying(false); seek(cursor - 1); }}><ChevronLeft size={14} /></button>
         <button
           type="button"
           className="swarm-icon-btn is-play"
-          title={playing ? '暂停' : '播放'}
-          aria-label={playing ? '暂停' : '播放'}
+          title={playing ? 'Pause' : 'Play'}
+          aria-label={playing ? 'Pause' : 'Play'}
           disabled={total === 0}
           onClick={() => {
             if (playing) {
@@ -203,20 +203,20 @@ function WorkstreamSwarmGraph({
         >
           {playing ? <Pause size={14} /> : <Play size={14} />}
         </button>
-        <button type="button" className="swarm-icon-btn" title="下一步" aria-label="下一步" disabled={cursor >= total} onClick={() => { setPlaying(false); seek(cursor + 1); }}><ChevronRight size={14} /></button>
+        <button type="button" className="swarm-icon-btn" title="Next event" aria-label="Next event" disabled={cursor >= total} onClick={() => { setPlaying(false); seek(cursor + 1); }}><ChevronRight size={14} /></button>
         <input
           type="range"
           className="swarm-replay-slider"
           min={0}
           max={total}
           value={cursor}
-          aria-label="回放进度"
+          aria-label="Replay position"
           onChange={(e) => { setPlaying(false); seek(Number(e.target.value)); }}
         />
         <button
           type="button"
           className={`swarm-live-btn${live ? ' is-live' : ''}`}
-          title="实时跟随最新进展"
+          title="Follow live progress"
           onClick={() => { setPlaying(false); setLive(true); setCursorValue(total); }}
         >
           <i /> Live
@@ -224,28 +224,28 @@ function WorkstreamSwarmGraph({
       </div>
       <div className="swarm-graph-tools">
         <span className="swarm-graph-stat">
-          <b className="swarm-tnum">{cursor}</b> 条事件
-          {span > 0 ? ` · 历时 ${formatDuration(span)}` : ''}
-          {current ? ` · 当前 #${current.seq} @${current.from}` : ''}
+          <b className="swarm-tnum">{cursor}</b> events
+          {span > 0 ? ` · ${formatDuration(span)}` : ''}
+          {current ? ` · now #${current.seq} @${current.from}` : ''}
         </span>
         <span className="swarm-spacer" />
-        <div className="swarm-segmented" role="tablist" aria-label="图谱布局">
-          <button type="button" role="tab" aria-selected={layout === 'hive'} className={layout === 'hive' ? 'is-active' : ''} onClick={() => setLayout('hive')}>星型 / 蜂巢</button>
-          <button type="button" role="tab" aria-selected={layout === 'mentions'} className={layout === 'mentions' ? 'is-active' : ''} onClick={() => setLayout('mentions')}>互 @ 关系</button>
+        <div className="swarm-segmented" role="tablist" aria-label="Graph layout">
+          <button type="button" role="tab" aria-selected={layout === 'hive'} className={layout === 'hive' ? 'is-active' : ''} onClick={() => setLayout('hive')}>Star / Hive</button>
+          <button type="button" role="tab" aria-selected={layout === 'mentions'} className={layout === 'mentions' ? 'is-active' : ''} onClick={() => setLayout('mentions')}>@ Mentions</button>
         </div>
       </div>
       <div className="swarm-graph-tools">
         {ws.tasks.length > 0 && (
           <select
             value={taskFilter}
-            aria-label="按任务筛选图谱"
+            aria-label="Filter graph by task"
             onChange={(e) => {
               setTaskFilter(e.target.value);
               setPlaying(false);
               setLive(true);
             }}
           >
-            <option value="">全部任务</option>
+            <option value="">All tasks</option>
             {ws.tasks.map((t) => (
               <option key={t.id} value={t.id}>{t.id} · {t.title.slice(0, 18)}</option>
             ))}
@@ -253,20 +253,20 @@ function WorkstreamSwarmGraph({
         )}
         <label className="swarm-toggle">
           <input type="checkbox" checked={hideArchived} onChange={(e) => setHideArchived(e.target.checked)} />
-          <span />隐藏已归档
+          <span />Hide archived
         </label>
         <label className="swarm-toggle">
           <input type="checkbox" checked={hideInactive} onChange={(e) => setHideInactive(e.target.checked)} />
-          <span />隐藏不活跃
+          <span />Hide inactive
         </label>
         {layout === 'mentions' && (
           <label className="swarm-toggle">
             <input type="checkbox" checked={expandAll} onChange={(e) => setExpandAll(e.target.checked)} />
-            <span />展开 @all
+            <span />Expand @all
           </label>
         )}
         <span className="swarm-spacer" />
-        <select value={speed} onChange={(e) => setSpeed(Number(e.target.value))} aria-label="回放倍速">
+        <select value={speed} onChange={(e) => setSpeed(Number(e.target.value))} aria-label="Replay speed">
           {[1, 2, 4, 8].map((s) => <option key={s} value={s}>{s}×</option>)}
         </select>
       </div>
@@ -286,7 +286,7 @@ function WorkstreamSwarmGraph({
       ) : (
         <HiveView
           groups={hiveGroups}
-          centerLabel="总控"
+          centerLabel="Orchestrator"
           subHiveThreads={subHiveThreads}
           done={projection.done}
           spoke={activeNames}
@@ -582,11 +582,11 @@ function HiveView({
         ))}
       </svg>
       <div className="swarm-graph-legend">
-        <span><i className="swarm-legend-hex is-done" /> 已完成</span>
-        <span><i className="swarm-legend-hex is-current" /> 刚发消息</span>
-        <span><i className="swarm-legend-hex is-spoke" /> 进行中</span>
-        <span><i className="swarm-legend-hex" /> 等待中</span>
-        {subHiveThreads && subHiveThreads.size > 0 && <span><i className="swarm-legend-line is-subhive" /> 嵌套 Swarm 子蜂巢</span>}
+        <span><i className="swarm-legend-hex is-done" /> Done</span>
+        <span><i className="swarm-legend-hex is-current" /> Just posted</span>
+        <span><i className="swarm-legend-hex is-spoke" /> Active</span>
+        <span><i className="swarm-legend-hex" /> Waiting</span>
+        {subHiveThreads && subHiveThreads.size > 0 && <span><i className="swarm-legend-line is-subhive" /> Nested Swarm sub-hive</span>}
       </div>
     </>
   );
