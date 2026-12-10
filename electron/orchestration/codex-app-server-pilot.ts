@@ -9,6 +9,7 @@ import type {
   AgentGoalStatus, AgentOutputSlice, AgentSessionDriver, AgentSessionEvents, AgentSessionGoal, AgentSessionPolicy,
   AgentTurnAttachment, DriverPermissionInput, PermissionApplyResult, TurnDelivery,
 } from './agent-session-driver.js';
+import { DriverSteerError } from './agent-session-driver.js';
 import {
   CODEX_SANDBOX_TYPE, DRIVER_PERMISSION_SUPPORT, clampPermissionChoice, codexPermissionPolicy, effectivePermissionState,
   isMethodNotFoundError, permissionStateFrom, projectCodexAutoSandbox, readCodexAutoReviewDenial, samePermissionState,
@@ -854,7 +855,7 @@ export class CodexAppServerPilot implements AgentSessionDriver {
   async steer(expectedTurnId: string, text: string): Promise<{ turnId: string }> {
     const turn = this.active;
     if (!text.trim() || !this.alive || this.stopping || !this.threadId || !turn?.id || turn.id !== expectedTurnId) {
-      throw new Error('当前轮次已变化或无法接收引导，指令未发送');
+      throw new DriverSteerError('当前轮次已变化或无法接收引导，指令未发送', 'not_sent');
     }
     let response;
     try {
@@ -862,10 +863,10 @@ export class CodexAppServerPilot implements AgentSessionDriver {
         threadId: this.threadId, expectedTurnId, input: codexTurnInput(text, []),
       }));
     } catch (error) {
-      if (error instanceof RpcRejection) throw new Error(`Codex 未接受引导：${this.redact(error.message)}`);
-      throw new Error('无法确认引导是否送达，未自动重发，请先核对会话');
+      if (error instanceof RpcRejection) throw new DriverSteerError(`Codex 未接受引导：${this.redact(error.message)}`, 'not_sent');
+      throw new DriverSteerError('无法确认引导是否送达，未自动重发，请先核对会话', 'unknown');
     }
-    if (response.turnId !== expectedTurnId) throw new Error('无法确认引导送达的轮次，未自动重发');
+    if (response.turnId !== expectedTurnId) throw new DriverSteerError('无法确认引导送达的轮次，未自动重发', 'unknown');
     if (this.active === turn) this.timeline(turn, {
       type: 'item', item: { id: `steer-${randomUUID()}`, kind: 'message', role: 'user', text, status: 'completed' },
     });

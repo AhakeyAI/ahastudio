@@ -152,6 +152,7 @@ const TOOL_DEFS = {
         message: { type: 'string' },
         taskId: { type: 'string', description: 'Orchestrator only: hand this idle agent another open task (binds it and moves todo to in_progress).' },
         acknowledgeUnknownOutcome: { type: 'string' },
+        steer: { type: 'boolean', description: 'Orchestrator only: inject the message into the target sub-agent\'s running turn without interrupting it (returns delivered="steered"). If the agent is idle it starts normally; if its CLI cannot take a live steer right now the message is queued for its next turn (steerFallbackReason). delivered="steer_unknown" means it may already have arrived and was not re-sent; check with ReadAgentTranscript.' },
       },
       required: ['sessionId', 'message'],
     },
@@ -288,7 +289,10 @@ const TOOL_DEFS = {
     description: 'Post to the nested Swarm board. @name wakes that member, #12 cites post 12.',
     inputSchema: {
       type: 'object',
-      properties: { text: { type: 'string' }, channel: { type: 'string' }, replyTo: { type: 'integer' }, steer: { type: 'boolean' } },
+      properties: {
+        text: { type: 'string' }, channel: { type: 'string' }, replyTo: { type: 'integer' },
+        steer: { type: 'boolean', description: 'Coordinator only: also inject this post into the running turn of each @mentioned member (result.steered); idle or non-steerable members get it as a normal wake (result.queued); result.steerUnknown lists members that may already have it and are not woken again.' },
+      },
       required: ['text'],
     },
   },

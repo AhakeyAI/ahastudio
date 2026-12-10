@@ -18,6 +18,7 @@ import type {
   AgentTurnResult,
   TurnDelivery,
 } from '../orchestration/agent-session-driver.js';
+import { isSteerDeliveryUnknown } from '../orchestration/agent-session-driver.js';
 import { launchCodexPilot } from '../orchestration/codex-app-server-pilot.js';
 import { approvalToolName, headlessWorkerSupportError } from '../orchestration/headless-workers.js';
 import {
@@ -263,7 +264,23 @@ interface AgentRuntime {
   lastActivity: number;
   /** A host stop began: this process's events no longer change the agent, and nobody delivers to it. */
   stopping: boolean;
+  /** Provider turn id of the running turn (from its `turn_started` event); the fence for a live steer. */
+  activeTurnId: string | null;
 }
+
+export type SteerFallbackReason =
+  | 'driver_no_steer' | 'permission_paused' | 'waiting_on_user' | 'queue_non_empty' | 'turn_not_ready' | 'steer_rejected' | 'stopping';
+
+/**
+ * Outcome of a live steer. `steered`: the text joined the running turn and must not be queued
+ * again. `steer_unknown`: it may have joined the turn, so it must not be sent again either.
+ * `not_running` / `fallback_queued`: nothing reached the provider; the caller queues it.
+ */
+export type SteerAgentResult =
+  | { outcome: 'steered'; turnId: string }
+  | { outcome: 'steer_unknown'; error: string }
+  | { outcome: 'not_running' }
+  | { outcome: 'fallback_queued'; reason: SteerFallbackReason };
 
 interface HeldRequest {
   record: PendingPermissionRequest;
@@ -527,6 +544,50 @@ export class WorkstreamAgentRunner {
     return updated;
   }
 
+  /**
+   * Injects `text` into the agent's running provider turn (`driver.steer`). Never queues: on
+   * `not_running` / `fallback_queued` the caller queues the message itself, so it is neither lost
+   * nor doubled. A turn paused on a permission request or question, a compact turn, a stopping
+   * process, a turn whose provider id is not known yet, or an agent with messages already queued
+   * (a steer would overtake them) is never steered.
+   */
+  async steerAgent(workstreamId: string, agentId: string, text: string): Promise<SteerAgentResult> {
+    const rt = this.runtimes.get(agentId);
+    const fallback = (reason: SteerFallbackReason): SteerAgentResult => ({ outcome: 'fallback_queued', reason });
+    if (this.queuedMessages(agentId) > 0) return fallback('queue_non_empty');
+    if (!rt || rt.workstreamId !== workstreamId || rt.turnKey === null) {
+      // A delivery that is opening the process takes the queued message into its turn.
+      if (this.delivering.has(agentId)) return fallback('turn_not_ready');
+      return rt?.stopping || this.stopping.has(agentId) ? fallback('stopping') : { outcome: 'not_running' };
+    }
+    if (rt.stopping || this.stopping.has(agentId) || this.holds.has(agentId) || this.closed) return fallback('stopping');
+    const agent = this.deps.store.getAgent(workstreamId, agentId);
+    if (!agent || agent.lastOutcomeUnknown) return fallback('turn_not_ready');
+    if (agent.waitingOn === 'permission' || [...this.held.values()].some((h) => h.record.agentId === agentId)) return fallback('permission_paused');
+    if (agent.waitingOn === 'ask-user') return fallback('waiting_on_user');
+    if (typeof rt.driver.steer !== 'function' || rt.driver.capabilities?.steer === false) return fallback('driver_no_steer');
+    const active = this.workerTimelines.get(agentId)?.activeTurn;
+    if (active?.dispatchId === rt.turnKey && active.commandKind === 'compact') return fallback('turn_not_ready');
+    const turnId = rt.activeTurnId ?? (active?.dispatchId === rt.turnKey ? active.turnId : null);
+    if (!turnId) return fallback('turn_not_ready');
+    const turnKey = rt.turnKey;
+    try {
+      await rt.driver.steer(turnId, text);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (isSteerDeliveryUnknown(error)) {
+        // It may already be in the turn: never queue it again (the drivers' no-auto-resend rule).
+        this.bumpTimeline(agentId, `live steer outcome unknown (${tail(message, 160)}); not re-sent`);
+        return { outcome: 'steer_unknown', error: message };
+      }
+      this.bumpTimeline(agentId, `live steer not accepted (${tail(message, 160)}); queued for the next turn`);
+      return fallback('steer_rejected');
+    }
+    if (this.runtimes.get(agentId) === rt && rt.turnKey === turnKey) rt.lastActivity = this.now();
+    this.bumpTimeline(agentId, `live steer injected into turn ${turnId}`);
+    return { outcome: 'steered', turnId };
+  }
+
   /** Drops the queued (not yet delivered) messages; returns how many were dropped. */
   dropQueue(workstreamId: string, agentId: string): number {
     const dropped = this.queues.get(agentId)?.messages.length ?? 0;
@@ -624,6 +685,7 @@ export class WorkstreamAgentRunner {
       const turnKey = `${agentId}:${agent.turnCount + 1}:${randomUUID().slice(0, 8)}`;
       this.deps.store.updateAgent(workstreamId, agentId, { status: 'running', pendingMessageCount: 0, lastError: null });
       rt.turnKey = turnKey;
+      rt.activeTurnId = null;
       rt.lastActivity = this.now();
       this.bumpTimeline(agentId, 'turn delivered');
       this.timelineFor(agent).beginTurn({ dispatchId: turnKey, prompt: body });
@@ -639,9 +701,14 @@ export class WorkstreamAgentRunner {
       }
       if (delivery.status === 'accepted') {
         rt.needsPreamble = false;
+        const deliveredTurnId = (delivery as { turnId?: unknown }).turnId;
+        if (rt.turnKey === turnKey && typeof deliveredTurnId === 'string' && deliveredTurnId) rt.activeTurnId ??= deliveredTurnId;
         return;
       }
-      if (rt.turnKey === turnKey) rt.turnKey = null;
+      if (rt.turnKey === turnKey) {
+        rt.turnKey = null;
+        rt.activeTurnId = null;
+      }
       this.workerTimelines.get(agentId)?.endActiveTurn('failed', delivery.reason);
       this.persistTimeline(workstreamId, agentId);
       if (delivery.status === 'unknown_acceptance') {
@@ -694,6 +761,7 @@ export class WorkstreamAgentRunner {
       onTimeline: (turnKey, event) => {
         if (live() && rt!.turnKey === turnKey) {
           rt!.lastActivity = this.now();
+          if (event.type === 'turn_started' && event.turnId) rt!.activeTurnId = event.turnId;
           this.bumpTimeline(agent.id, describeTimeline(event));
           const timeline = this.workerTimelines.get(agent.id);
           if (timeline?.activeTurn?.dispatchId === turnKey) timeline.apply(event);
@@ -718,7 +786,7 @@ export class WorkstreamAgentRunner {
       this.deps.revokeCredentials(agent.id);
       throw error;
     }
-    rt = { workstreamId: workstream.id, driver, turnKey: null, needsPreamble: true, policy: driverPolicy, permission, network, lastActivity: this.now(), stopping: false };
+    rt = { workstreamId: workstream.id, driver, turnKey: null, needsPreamble: true, policy: driverPolicy, permission, network, lastActivity: this.now(), stopping: false, activeTurnId: null };
     this.runtimes.set(agent.id, rt);
     const registered = rt;
     // Only the OS exit releases the writer slot (a lost transport or a timed-out close does not).
@@ -773,6 +841,7 @@ export class WorkstreamAgentRunner {
   private onTurnCompleted(agentId: string, rt: AgentRuntime, turnKey: string, result: AgentTurnResult): void {
     if (this.runtimes.get(agentId) !== rt || rt.stopping || rt.turnKey !== turnKey) return;
     rt.turnKey = null;
+    rt.activeTurnId = null;
     rt.lastActivity = this.now();
     this.bumpTimeline(agentId, `turn ${result.stopReason}${result.error ? `: ${tail(result.error, 160)}` : ''}`);
     this.workerTimelines.get(agentId)?.completeTurn({
@@ -845,6 +914,7 @@ export class WorkstreamAgentRunner {
     this.declineHeld(agentId, 'agent process exited');
     const midTurn = rt.turnKey !== null;
     rt.turnKey = null;
+    rt.activeTurnId = null;
     const timeline = this.workerTimelines.get(agentId);
     if (midTurn) timeline?.endActiveTurn('failed', reason);
     timeline?.setMeta({ alive: false });
@@ -1258,6 +1328,7 @@ export class WorkstreamAgentRunner {
       }
       if (this.runtimes.get(agentId) === rt) this.runtimes.delete(agentId);
       rt.turnKey = null;
+      rt.activeTurnId = null;
       const timeline = this.workerTimelines.get(agentId);
       if (midTurn) timeline?.endActiveTurn('interrupted', reason);
       timeline?.setMeta({ alive: false });
@@ -1422,7 +1493,7 @@ export function buildWorkstreamOrchestratorInstructions(
     'Delegation rules:',
     '1. Fire and return: SpawnAgent and SendMessage return immediately. Never wait or poll for a sub-agent; a sub-agent blocked on a permission or question only pauses itself. Keep talking with the person and moving other tasks.',
     '2. Silent execution, result reports: sub-agents report back only when done, blocked, or producing something others depend on. Their reports reach you as system wakes; do not ask them for progress chatter.',
-    '3. Reuse sessions by responsibility: follow-ups, fixes and questions about the same task or PR go to the original agent with SendMessage (it keeps its context); do not spawn a fresh agent for them. An idle agent can take another open task with SendMessage(taskId). If an agent heads the wrong way, InterruptAgent its turn and redirect it with SendMessage instead of archiving it. DeleteTask is only for tasks created by mistake or duplicates (finished or abandoned work goes to done / canceled).',
+    '3. Reuse sessions by responsibility: follow-ups, fixes and questions about the same task or PR go to the original agent with SendMessage (it keeps its context); do not spawn a fresh agent for them. An idle agent can take another open task with SendMessage(taskId). If a running agent heads the wrong way, SendMessage(sessionId, message, steer=true) injects the correction into its current turn without interrupting it (delivered: "steered"); when its CLI cannot take a live steer the message is queued for its next turn instead (steerFallbackReason says why). Use InterruptAgent only when the current turn must stop, and redirect rather than archive. DeleteTask is only for tasks created by mistake or duplicates (finished or abandoned work goes to done / canceled).',
     '4. Verify before you report: before telling the person a task is done or moving it to in_review, check the actual deliverables in the Shared File Space (SpaceDoc read) and the evidence the sub-agent reported yourself; never relay "done" on a sub-agent\'s word alone.',
     '',
     'Other rules:',
