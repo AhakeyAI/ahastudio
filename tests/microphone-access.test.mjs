@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 
 import { ensureMicrophoneAccess } from '../dist-electron/microphone-access.js';
+import { validateMacSignature } from '../scripts/verify-macos-signing.mjs';
 
 function deps(status, askResult = true) {
   const calls = { ask: 0, help: 0, settings: 0 };
@@ -51,5 +52,20 @@ test('macOS package declares microphone privacy and audio-input entitlement', as
   assert.equal(typeof config.mac.extendInfo.NSMicrophoneUsageDescription, 'string');
   assert.ok(config.mac.extendInfo.NSMicrophoneUsageDescription.length > 0);
   assert.equal(config.mac.identity, undefined, 'release config must allow certificate discovery');
-  assert.match(JSON.parse(packageJson).scripts['dist:dmg'], /verify-macos-signing\.mjs/);
+  const scripts = JSON.parse(packageJson).scripts;
+  assert.match(scripts.dist, /dist-current-platform\.mjs/);
+  assert.match(scripts['dist:dmg'], /build-mac-dmg\.mjs/);
+});
+
+test('macOS signing validation accepts ad-hoc local builds only when explicitly allowed', () => {
+  const entitlements = '<key>com.apple.security.device.audio-input</key><true/>';
+  const adhocDetails = 'Signature=adhoc\nTeamIdentifier=not set\n';
+  assert.throws(
+    () => validateMacSignature(adhocDetails, entitlements),
+    /Developer ID TeamIdentifier/,
+  );
+  assert.doesNotThrow(() => validateMacSignature(adhocDetails, entitlements, { allowAdhoc: true }));
+
+  const developerIdDetails = 'Authority=Developer ID Application: Example\nTeamIdentifier=TEAMID\n';
+  assert.doesNotThrow(() => validateMacSignature(developerIdDetails, entitlements));
 });

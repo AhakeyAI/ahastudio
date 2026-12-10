@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -8,6 +8,7 @@ import test from 'node:test';
 import { pathToFileURL } from 'node:url';
 import ts from 'typescript';
 import { ipcMain, shell } from 'electron';
+import { spawn as spawnPty } from '@lydell/node-pty';
 
 import { applyShellIntegration } from '../dist-electron/shell-integration/index.js';
 import { classifyLinkedFile } from '../dist-electron/ipc/launchable-file-type.js';
@@ -159,6 +160,41 @@ test('shell integration wraps pwsh/bash/zsh interactively without altering AI CL
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+const zshPath = ['/bin/zsh', '/usr/bin/zsh'].find((candidate) => existsSync(candidate));
+test('zsh integration initializes without a stale sched command error', { skip: process.platform === 'win32' || !zshPath }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'aha-zsh-live-'));
+  const homeDir = join(dir, 'home');
+  mkdirSync(homeDir, { recursive: true });
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const integrated = applyShellIntegration({
+    file: zshPath,
+    args: [],
+    env: {
+      PATH: process.env.PATH ?? '/usr/bin:/bin',
+      HOME: homeDir,
+      TERM: 'xterm-256color',
+    },
+    wrapperBaseDir: dir,
+  });
+  assert.equal(integrated.integrated, true);
+
+  const pty = spawnPty(integrated.file, integrated.args, {
+    name: 'xterm-256color',
+    cols: 80,
+    rows: 24,
+    cwd: homeDir,
+    env: integrated.env,
+  });
+  t.after(() => pty.kill());
+  let output = '';
+  pty.onData((data) => { output += data; });
+  await new Promise((resolvePromise) => setTimeout(resolvePromise, 1500));
+
+  assert.match(output, /\x1b]133;A\x07/);
+  assert.doesNotMatch(output, /command not found: __aha_deferred_sched_init/);
 });
 
 test('shell integration without a private wrapper dir never falls back to the temp dir on Windows', () => {

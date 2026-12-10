@@ -191,8 +191,9 @@ jobs:
           else
             unset APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID APPLE_API_KEY APPLE_API_KEY_ID APPLE_API_ISSUER CSC_LINK CSC_KEY_PASSWORD
             export CSC_IDENTITY_AUTO_DISCOVERY=false
-            echo "::warning::macOS arm64 DMG built unsigned (configure MAC_CSC_LINK and MAC_CSC_KEY_PASSWORD secrets to enable signing & verify-macos-signing.mjs)."
-            npx electron-builder --mac dmg --arm64 --publish never
+            echo "::warning::macOS arm64 DMG built with an ad-hoc local/test signature (configure MAC_CSC_LINK and MAC_CSC_KEY_PASSWORD secrets to enable Developer ID signing)."
+            npx electron-builder --mac dmg --arm64 --publish never -c.mac.identity=-
+            node scripts/verify-macos-signing.mjs --allow-adhoc
           fi
 
       - name: Package Linux x64 AppImage
