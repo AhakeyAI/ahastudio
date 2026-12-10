@@ -1,5 +1,5 @@
 import type { AgentSessionPolicy } from '../orchestration/agent-session-driver.js';
-import type { PermissionCeiling } from '../orchestration/agent-permissions.js';
+import type { PermissionCeiling, WorkerPolicyCap } from '../orchestration/agent-permissions.js';
 
 /**
  * Workstreams platform domain model (docs/workstreams-plan-a-architecture.md §4.1). Every persisted
@@ -116,7 +116,7 @@ export interface WorkstreamAgent {
   model: string | null;
   effort: string | null;
   /** Optional tighter cap; may only be below `autonomy.memberCeiling.policy`. */
-  policyCap?: 'workspace-write' | 'full-auto';
+  policyCap?: WorkerPolicyCap;
   /** Every CLI that ever wrote code in this agent's workspace, for I5 reviewer avoidance. */
   authorCliHistory: string[];
   readOnly: boolean;

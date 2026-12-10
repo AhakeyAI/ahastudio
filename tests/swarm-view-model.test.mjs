@@ -19,7 +19,7 @@ function emit(name, rewrite = (s) => s) {
 }
 
 const vm = await import(emit('swarm-view-model'));
-emit('swarm-transport');
+const transportMod = await import(emit('swarm-transport'));
 const client = await import(emit('swarm-client', (s) => s.replace("'./swarm-transport'", "'./swarm-transport.mjs'")));
 emit('search-ranking');
 const slash = await import(emit('composer-slash-commands', (s) => s.replace("'./search-ranking'", "'./search-ranking.mjs'")));
@@ -58,6 +58,9 @@ test('tasks and Threads come from the plan, then channels, then one group', () =
 test('activity, host events, filters and post parsing', () => {
   assert.equal(vm.memberActivity(member('a', { state: 'working' })), 'working');
   assert.equal(vm.memberActivity(member('a', { lastOutcomeUnknown: true })), 'attention');
+  assert.equal(vm.memberActivity(member('a', { grantRequests: [{ id: 'g123456', summary: 'Bash: npm test', reason: 'not whitelisted', at }] })), 'attention');
+  assert.equal(vm.memberActivity(member('a', { state: 'killed', grantRequests: [{ id: 'g123456', summary: 's', reason: 'r', at }] })), 'retired');
+  assert.equal(typeof transportMod.desktopSwarmTransport.respondGrant, 'function');
   assert.equal(vm.memberActivity(member('a', { state: 'killed' })), 'retired');
   assert.equal(vm.memberActivity(member('a', { state: 'stopped' })), 'stopped');
 

@@ -445,14 +445,22 @@ app.whenReady().then(async () => {
   }) : null;
   const defaultOrchestratorCli = () => ['codex', 'claude', ...swarmAvailableClis()]
     .find((cli) => swarmAvailableClis().includes(cli) && canServeAsOrchestrator(cli)) ?? 'codex';
-  const workstreamAutonomyDefaults = () => {
+  const orchestrationToggleDefaults = () => {
     const settings = swarmSettings();
     return { autoTeamForComplexTasks: settings.swarmAutoTeam !== false, autoCleanupAfterPublish: settings.swarmAutoCleanup !== false };
+  };
+  const workstreamAutonomyDefaults = (cliId?: string) => {
+    const driver = normalizeDriverId(cliId ?? defaultOrchestratorCli());
+    const resolved = resolveDriverPermission(driver, getAgentPermissions()).state;
+    return {
+      ...orchestrationToggleDefaults(),
+      memberCeiling: snapshotRunningPermission({ permission: resolved, network: false }),
+    };
   };
   // swarmAutoTeam / swarmAutoCleanup map onto every Workstream's autonomy (I3: settings UI only).
   const syncWorkstreamAutonomy = () => {
     if (!workstreamStore) return;
-    const wanted = workstreamAutonomyDefaults();
+    const wanted = orchestrationToggleDefaults();
     for (const ws of workstreamStore.listWorkstreams()) {
       if (workstreamStore.isWorkstreamReadOnly(ws.id)) continue;
       if (ws.autonomy.autoTeamForComplexTasks === wanted.autoTeamForComplexTasks && ws.autonomy.autoCleanupAfterPublish === wanted.autoCleanupAfterPublish) continue;
@@ -783,6 +791,7 @@ app.whenReady().then(async () => {
       swarmService.setMemberCeiling(info.swarmId, snapshotRunningPermission(info));
     }
   });
+  workstreamSessionSync?.onSessionsChanged(agentSessions.list());
   const { CodexCatalog } = await import('./orchestration/codex-catalog.js');
   const noSessionEvents = {
     onTurnStarted: () => {}, onTurnCompleted: () => {}, onExit: () => {},

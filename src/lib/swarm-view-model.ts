@@ -25,7 +25,7 @@ export type MemberActivity = 'working' | 'waiting' | 'stopped' | 'attention' | '
 
 export function memberActivity(member: SwarmMemberView): MemberActivity {
   if (member.state === 'killed') return 'retired';
-  if (member.lastOutcomeUnknown) return 'attention';
+  if (member.lastOutcomeUnknown || (member.grantRequests?.length ?? 0) > 0) return 'attention';
   if (member.state === 'working') return 'working';
   if (member.lastError && member.state === 'stopped') return 'attention';
   return member.state === 'stopped' ? 'stopped' : 'waiting';

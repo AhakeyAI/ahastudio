@@ -1,6 +1,7 @@
+import os from 'node:os';
 import path from 'node:path';
 import type { AgentSessionPolicy } from '../orchestration/agent-session-driver.js';
-import { legacyPolicyForWorkerTier, workerAutonomyTier, type WorkerAutonomyTier } from '../orchestration/agent-permissions.js';
+import { legacyPolicyForWorkerTier, workerAutonomyTier, workerPermissionState, type AgentPermissionState, type WorkerAutonomyTier } from '../orchestration/agent-permissions.js';
 import {
   confinedWriteProblem,
   isFileWritePermissionTool,
@@ -22,6 +23,11 @@ export function memberTier(session: Pick<SwarmSession, 'memberCeiling'>, member:
 /** The legacy three-tier view of `memberTier`, for launch specs and older readers. */
 export function effectiveMemberPolicy(session: Pick<SwarmSession, 'memberCeiling'>, member: Pick<SwarmMember, 'readOnly' | 'policyCap'>): AgentSessionPolicy {
   return legacyPolicyForWorkerTier(memberTier(session, member));
+}
+
+/** The 5-choice permission state a member runs at (distinguishing `auto` from `full-access`). */
+export function memberPermission(session: Pick<SwarmSession, 'memberCeiling'>, member: Pick<SwarmMember, 'readOnly' | 'policyCap'>): AgentPermissionState {
+  return workerPermissionState(session.memberCeiling, member);
 }
 
 /** One line telling a coordinator what members may do at the current ceiling. */
@@ -56,12 +62,24 @@ const GIT_GLOBAL_BOOLEAN_OPTIONS = new Set([
 ]);
 const COMMAND_WRAPPERS = new Set(['env', 'command', 'nohup', 'nice', 'sudo', 'time']);
 const NESTED_SHELLS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'cmd', 'powershell', 'pwsh']);
+const SHELL_NETWORK_PROGRAMS = new Set([
+  'curl', 'wget', 'invoke-webrequest', 'iwr', 'invoke-restmethod', 'irm', 'ssh', 'scp', 'sftp', 'nc', 'ncat', 'netcat', 'telnet', 'ftp',
+]);
+const SENSITIVE_HOME_SUBPATHS = [
+  '.ssh', '.aws', '.gnupg', '.kube', '.docker', '.netrc', '.npmrc', '.pypirc', '.git-credentials', '.config/gcloud', '.config/gh',
+];
 const ABSOLUTE = /^(?:[A-Za-z]:[\\/]|\\\\|\/)/;
+const HOME_RELATIVE = /^~(?:$|[\\/])/;
 const PERMISSION_ESCALATION = /permission|sandbox|escalat/i;
 const MAX_NESTED_SHELL_DEPTH = 4;
 
 function apiFor(root: string): typeof path.win32 {
   return /^[A-Za-z]:[\\/]/.test(root) || root.startsWith('\\\\') ? path.win32 : path.posix;
+}
+
+function expandHome(target: string, homeDir: string | null, api: typeof path.win32): string {
+  if (!homeDir || !HOME_RELATIVE.test(target)) return target;
+  return target === '~' ? homeDir : api.join(homeDir, target.slice(2));
 }
 
 function inside(root: string, target: string, api: typeof path.win32): boolean {
@@ -219,10 +237,17 @@ function shellCommandBoundaryProblem(
     if ((prog === 'cd' || prog === 'set-location' || prog === 'sl') && args.length > 0) {
       const targetDir = args.find((arg) => !arg.startsWith('-'));
       if (targetDir && targetDir !== '-') {
-        if (isForeign(targetDir, currentCwd) || !inside(root, api.resolve(currentCwd, targetDir), api)) {
+        if (isForeign(targetDir, currentCwd)) {
           return `"${targetDir}" is outside your own worktree (main checkout or another member's worktree)`;
         }
-        currentCwd = api.resolve(currentCwd, targetDir);
+        const nextCwd = api.resolve(currentCwd, targetDir);
+        if (!inside(root, nextCwd, api) && isForeign(nextCwd, currentCwd)) {
+          return `"${targetDir}" is outside your own worktree (main checkout or another member's worktree)`;
+        }
+        if (!inside(root, nextCwd, api)) {
+          return `"${targetDir}" is outside your own worktree (main checkout or another member's worktree)`;
+        }
+        currentCwd = nextCwd;
         continue;
       }
     }
@@ -238,8 +263,8 @@ function shellCommandBoundaryProblem(
     for (const rawToken of segment.slice(start)) {
       const candidates = rawToken.includes('=') ? [rawToken, rawToken.slice(rawToken.indexOf('=') + 1)] : [rawToken];
       for (const candidate of candidates) {
-        const token = candidate.replace(/^[^\w.\\/~-]*(?=[A-Za-z]:|[\\/.])/, '');
-        if (!token || !(ABSOLUTE.test(token) || token.includes('..'))) continue;
+        const token = candidate.replace(/^[^\w.\\/~-]*(?=[A-Za-z]:|[\\/.~])/, '');
+        if (!token || !(ABSOLUTE.test(token) || HOME_RELATIVE.test(token) || token.includes('..'))) continue;
         if (isForeign(token, currentCwd)) {
           return `"${token}" is outside your own worktree (main checkout or another member's worktree)`;
         }
@@ -249,12 +274,68 @@ function shellCommandBoundaryProblem(
   return null;
 }
 
-export interface AutonomyScope {
+function shellNetworkCommandProblem(command: string, depth = 0): string | null {
+  for (const segment of tokenizeShellSegments(command)) {
+    let start = 0;
+    while (start < segment.length) {
+      const head = segment[start]!;
+      if (head === '&' || (/^[A-Za-z_][A-Za-z0-9_]*=/.test(head) && !head.includes('/') && !head.includes('\\'))) {
+        start += 1;
+        continue;
+      }
+      const base = programBasename(head);
+      if (COMMAND_WRAPPERS.has(base)) {
+        start += 1;
+        while (start < segment.length && segment[start]!.startsWith('-')) start += 1;
+        continue;
+      }
+      break;
+    }
+    if (start >= segment.length) continue;
+    const prog = programBasename(segment[start]!);
+    const args = segment.slice(start + 1);
+    if (SHELL_NETWORK_PROGRAMS.has(prog)) {
+      return `network access is off ("${prog}" is not allowed while network is disabled)`;
+    }
+    if (NESTED_SHELLS.has(prog) && depth < MAX_NESTED_SHELL_DEPTH) {
+      for (let i = 0; i < args.length; i += 1) {
+        const flag = args[i]!.toLowerCase();
+        if ((flag === '-c' || flag === '/c' || flag === '-command' || flag === '-cmd') && args[i + 1]) {
+          const nested = shellNetworkCommandProblem(args[i + 1]!, depth + 1);
+          if (nested) return nested;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+export interface HardBoundaryScope {
   /** The member's own worktree: everything inside it is the member's to change. */
   worktreePath: string;
   /** Main checkout; it and every sibling worktree belong to the person or other members. */
   repoRootPath: string;
+  /** Additional protected roots (other bound repos in a multi-repo Workstream, Workstream state dir). */
+  forbiddenRoots?: readonly string[];
+  /** Sibling active worktrees a read-only reviewer may inspect (never write). */
+  readableRoots?: readonly string[];
+  /** Optional home directory override for deterministic cross-platform tests. */
+  homeDir?: string;
+}
+
+export interface AutonomyScope extends HardBoundaryScope {
   network: boolean;
+}
+
+/** Network enforcement shared by `autonomyProblem` and native-auto `PreToolUse` boundary checks. */
+export function networkBoundaryProblem(facts: PermissionRequestFacts, network: boolean): string | null {
+  if (network) return null;
+  if (/fetch|web|http|browse/i.test(facts.toolName)) return 'network access is off for this Swarm';
+  if (isShellPermissionTool(facts.toolName) || facts.command) {
+    const command = facts.command?.trim();
+    if (command) return shellNetworkCommandProblem(command);
+  }
+  return null;
 }
 
 /**
@@ -262,33 +343,57 @@ export interface AutonomyScope {
  * staying inside the member's own worktree, not touching the main checkout or sibling worktrees,
  * never running mutating Git commands (the person reviews and merges), and never escalating the sandbox.
  */
-export function hardBoundaryProblem(facts: PermissionRequestFacts, scope: Pick<AutonomyScope, 'worktreePath' | 'repoRootPath'>): string | null {
+export function hardBoundaryProblem(facts: PermissionRequestFacts, scope: HardBoundaryScope): string | null {
   if (facts.dangerouslyDisableSandbox === true) return 'running outside the sandbox is never available to sub-agents';
   const api = apiFor(scope.worktreePath);
+  const rawHome = scope.homeDir ?? os.homedir();
+  const home = rawHome && apiFor(rawHome) === api ? api.resolve(rawHome) : null;
   const root = api.resolve(scope.worktreePath);
-  const cwd = facts.cwd ? api.resolve(root, facts.cwd) : root;
-  if (!inside(root, cwd, api)) return 'the working directory is outside your own worktree';
+  const readable = (scope.readableRoots ?? []).map((entry) => api.resolve(entry));
+  const isReadable = (resolved: string) => readable.some((entry) => inside(entry, resolved, api));
+  const rawCwd = facts.cwd ? expandHome(facts.cwd, home, api) : undefined;
+  const cwd = rawCwd ? api.resolve(root, rawCwd) : root;
+  if (!inside(root, cwd, api) && !(isReadPermissionTool(facts.toolName) && isReadable(cwd))) {
+    return 'the working directory is outside your own worktree';
+  }
   const repo = api.resolve(scope.repoRootPath);
-  const siblings = `${repo}.aha-worktrees`;
-  const foreign = (target: string, baseCwd = cwd) => {
-    const resolved = api.resolve(baseCwd, target);
+  const protectedRoots = [
+    repo,
+    `${repo}.aha-worktrees`,
+    ...(root !== repo ? [api.dirname(root)] : []),
+    ...(scope.forbiddenRoots ?? []).flatMap((entry) => {
+      const resolved = api.resolve(entry);
+      return [resolved, `${resolved}.aha-worktrees`];
+    }),
+    ...(home ? SENSITIVE_HOME_SUBPATHS.map((sub) => api.resolve(home, sub)) : []),
+  ];
+  const foreign = (target: string, baseCwd = cwd, allowReadable = false) => {
+    const expanded = expandHome(target, home, api);
+    const resolved = api.resolve(baseCwd, expanded);
     if (inside(root, resolved, api)) return false;
-    return inside(repo, resolved, api) || inside(siblings, resolved, api) || (root !== repo && inside(api.dirname(root), resolved, api));
+    if (allowReadable && isReadable(resolved)) return false;
+    return protectedRoots.some((protectedRoot) => inside(protectedRoot, resolved, api));
   };
 
   if (PERMISSION_ESCALATION.test(facts.toolName)) return 'sandbox escalation is not available to Swarm members';
   if (isFileWritePermissionTool(facts.toolName)) {
-    const problem = confinedWriteProblem(facts, scope.worktreePath);
+    const writeFacts = home && facts.paths?.length
+      ? { ...facts, ...(rawCwd ? { cwd: rawCwd } : {}), paths: facts.paths.map((p) => expandHome(p, home, api)) }
+      : facts;
+    const problem = confinedWriteProblem(writeFacts, scope.worktreePath);
     return problem ? `file edits must stay inside your own worktree (${problem})` : null;
   }
   if (isReadPermissionTool(facts.toolName)) {
-    const hit = (facts.paths ?? []).find((target) => !inside(root, api.resolve(cwd, target), api) && foreign(target));
-    return hit ? `"${hit}" belongs to the main checkout or another member's worktree` : null;
+    const hit = (facts.paths ?? []).find((target) => {
+      const resolved = api.resolve(cwd, expandHome(target, home, api));
+      return !inside(root, resolved, api) && !isReadable(resolved) && foreign(target, cwd, true);
+    });
+    return hit ? `"${hit}" belongs to the main checkout, another repository, or a protected directory` : null;
   }
   if (isShellPermissionTool(facts.toolName) || facts.command) {
     const command = facts.command?.trim();
     if (!command) return 'the command text is unavailable';
-    const problem = shellCommandBoundaryProblem(command, cwd, root, foreign, api);
+    const problem = shellCommandBoundaryProblem(command, cwd, root, (target, baseCwd) => foreign(target, baseCwd, readable.length > 0), api);
     if (problem) return problem;
   }
   return null;
@@ -302,11 +407,13 @@ export function hardBoundaryProblem(facts: PermissionRequestFacts, scope: Pick<A
 export function autonomyProblem(facts: PermissionRequestFacts, scope: AutonomyScope): string | null {
   const boundary = hardBoundaryProblem(facts, scope);
   if (boundary) return boundary;
+  const net = networkBoundaryProblem(facts, scope.network);
+  if (net) return net;
   if (isFileWritePermissionTool(facts.toolName) || isReadPermissionTool(facts.toolName) || isShellPermissionTool(facts.toolName) || facts.command) {
     return null;
   }
   if (/fetch|web|http|browse/i.test(facts.toolName)) {
-    return scope.network ? null : 'network access is off for this Swarm';
+    return null;
   }
   return `tool "${facts.toolName}" is not in the autonomous worktree allowlist`;
 }

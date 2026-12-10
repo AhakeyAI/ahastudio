@@ -10,7 +10,7 @@ import type {
 } from '../orchestration/agent-session-driver.js';
 import { approvalToolName, headlessWorkerSupportError } from '../orchestration/headless-workers.js';
 import { OrchestrationError } from '../orchestration/orchestration-types.js';
-import { sameCeiling, type PermissionCeiling } from '../orchestration/agent-permissions.js';
+import { sameCeiling, samePermissionState, type AgentPermissionState, type PermissionCeiling, type WorkerPolicyCap } from '../orchestration/agent-permissions.js';
 import {
   confinedWriteProblem,
   evaluatePermissionRequest,
@@ -31,7 +31,7 @@ import {
   SWARM_NAME_PATTERN,
 } from './swarm-board.js';
 import { readTurnGitSnapshot, turnGitChanges } from '../git/worker-git.js';
-import { autonomyProblem, effectiveMemberPolicy, hardBoundaryProblem, memberNetwork, memberTier } from './swarm-autonomy.js';
+import { autonomyProblem, effectiveMemberPolicy, hardBoundaryProblem, memberNetwork, memberPermission, memberTier, networkBoundaryProblem, type HardBoundaryScope } from './swarm-autonomy.js';
 import { swarmApprovedTools, SWARM_REQUIRED_TOOL } from './swarm-permissions.js';
 import { buildMemberPreamble, formatPostsForPrompt } from './swarm-prompts.js';
 import { swarmId, type SwarmStore } from './swarm-store.js';
@@ -57,6 +57,7 @@ export interface SwarmDriverLaunchSpec {
   cliId: string;
   cwd: string;
   policy: AgentSessionPolicy;
+  permission?: AgentPermissionState;
   resumeSessionId?: string;
   developerInstructions?: string;
   /** Members are always sandboxed workers: never unsandboxed access or a persisted "always" grant. */
@@ -108,8 +109,8 @@ export interface AddMemberInput {
   /** For `inherit`: a teammate whose worktree this read-only member works in (default: the repository root). */
   inheritFrom?: string;
   channels?: string[];
-  /** A tier below the Swarm ceiling for this member (e.g. `workspace-write` under a `full-auto` coordinator). */
-  policy?: AgentSessionPolicy;
+  /** A tier below the Swarm ceiling for this member (e.g. `workspace-write` or `auto` under a `full-access` coordinator). */
+  policy?: WorkerPolicyCap;
 }
 
 interface MemberRuntime {
@@ -120,8 +121,9 @@ interface MemberRuntime {
   turnKey: string | null;
   /** A fresh (not resumed) conversation still needs the team preamble in its first prompt. */
   needsPreamble: boolean;
-  /** Tier and network the process was started with; a ceiling change relaunches before the next turn. */
+  /** Tier, 5-choice permission, and network the process was started with; a ceiling change relaunches before the next turn. */
   policy: AgentSessionPolicy;
+  permission: AgentPermissionState;
   network: boolean;
 }
 
@@ -373,7 +375,7 @@ export class SwarmService {
   /** The person answers a member's grant request from the panel; no chat confirmation is needed. */
   respondGrantRequest(swarmIdValue: string, memberId: string, requestId: string, allow: boolean, reason?: string): { granted: string } | { declined: string } {
     const session = this.requireSession(swarmIdValue);
-    const member = this.store.listMembers(session.id).find((m) => m.id === memberId);
+    const member = this.store.listMembers(session.id).find((m) => m.id === memberId && m.state !== 'killed');
     if (!member) throw new OrchestrationError('not_found', `成员 ${memberId} 不存在或已结束。`);
     const request = member.grantRequests?.find((r) => r.id === requestId);
     if (!request) throw new OrchestrationError('not_found', `@${member.name} 没有编号为 ${requestId} 的权限请求。`);
@@ -530,6 +532,13 @@ export class SwarmService {
       }
     });
     this.changed(session.id, 'swarm:ceiling');
+    if (memberTier(session, { readOnly: false }) !== 'read-only') {
+      for (const member of this.store.listMembers(session.id)) {
+        if (member.state !== 'killed' && member.state !== 'working' && member.pendingWakeSeqs.length > 0) {
+          this.pump(member.id);
+        }
+      }
+    }
     return true;
   }
 
@@ -724,6 +733,7 @@ export class SwarmService {
       member.killedAt = this.iso();
       member.updatedAt = member.killedAt;
       member.pendingWakeSeqs = [];
+      member.grantRequests = [];
     });
     await this.store.flushDurable();
     this.changed(member.swarmId, `member:${reason}`);
@@ -940,6 +950,7 @@ export class SwarmService {
         return;
       }
       const policy = this.driverPolicy(session, member);
+      const permission = this.driverPermission(session, member);
       const unsupported = policy === 'read-only' ? headlessWorkerSupportError(member.cliId, policy) : null;
       if (unsupported) {
         // Keep the old runtime fenced and the wake pending; never fall back to a writable driver.
@@ -954,7 +965,7 @@ export class SwarmService {
         return;
       }
       let rt = this.runtime.get(memberId);
-      if (rt && (rt.policy !== policy || rt.network !== memberNetwork(session, member))) {
+      if (rt && (rt.policy !== policy || !samePermissionState(rt.permission, permission) || rt.network !== memberNetwork(session, member))) {
         // The tier changed since this process started: rejoin the same conversation under the new one.
         await this.stopRuntime(memberId);
         rt = undefined;
@@ -997,7 +1008,7 @@ export class SwarmService {
         retry = true;
         return;
       }
-      const delivery = await rt.driver.startTurn({ turnKey, prompt });
+      const delivery = await rt.driver.startTurn({ turnKey, prompt, permission: rt.permission });
       if (delivery.status === 'accepted') {
         // Only the coordinator or the person can wake an unknown-outcome member, so this turn is their decision.
         if (member.lastOutcomeUnknown) this.store.runMutation(() => { member.lastOutcomeUnknown = false; });
@@ -1035,7 +1046,9 @@ export class SwarmService {
   private runtimeIsStale(member: SwarmMember, rt: MemberRuntime): boolean {
     const latest = this.store.getSession(member.swarmId);
     if (!latest || rt.stopping || this.runtime.get(member.id) !== rt) return true;
-    return rt.policy !== this.driverPolicy(latest, member) || rt.network !== memberNetwork(latest, member);
+    return rt.policy !== this.driverPolicy(latest, member)
+      || !samePermissionState(rt.permission, this.driverPermission(latest, member))
+      || rt.network !== memberNetwork(latest, member);
   }
 
   private composePrompt(session: SwarmSession, member: SwarmMember, seqs: readonly number[], withPreamble: boolean): string {
@@ -1049,12 +1062,31 @@ export class SwarmService {
     return withPreamble ? `${buildMemberPreamble(session, member, roster, effectiveMemberPolicy(session, member) === 'full-auto')}\n\n${board}` : board;
   }
 
+  private readableMemberRoots(swarmIdValue: string): string[] {
+    return this.store.listMembers(swarmIdValue)
+      .filter((m) => m.state !== 'killed' && m.worktreePath)
+      .map((m) => m.worktreePath!);
+  }
+
+  private boundaryScope(session: SwarmSession, member: SwarmMember): HardBoundaryScope {
+    return {
+      worktreePath: member.cwd,
+      repoRootPath: session.repoRootPath,
+      ...(member.readOnly ? { readableRoots: this.readableMemberRoots(session.id) } : {}),
+    };
+  }
+
   private async startDriver(session: SwarmSession, member: SwarmMember, resumeId = member.providerSessionId): Promise<MemberRuntime> {
     const caller: SwarmCaller = { swarmId: session.id, role: member.roleKind, name: member.name, memberId: member.id };
     const token = this.issueToken(caller);
     let rt: MemberRuntime | null = null;
     const events: AgentSessionEvents = {
-      hardBoundaryChecker: facts => hardBoundaryProblem(facts, { worktreePath: member.cwd, repoRootPath: session.repoRootPath }),
+      hardBoundaryChecker: (facts) => {
+        const latestSession = this.store.getSession(session.id) ?? session;
+        const latestMember = this.store.getMember(member.id) ?? member;
+        return hardBoundaryProblem(facts, this.boundaryScope(latestSession, latestMember))
+          ?? networkBoundaryProblem(facts, memberNetwork(latestSession, latestMember));
+      },
       onTurnStarted: () => {},
       onTimeline: (turnKey, event) => {
         const timeline = this.timelines.get(member.id);
@@ -1065,6 +1097,7 @@ export class SwarmService {
       onExit: (reason) => { if (rt) this.onDriverExit(member.id, rt, reason); },
     };
     const policy = this.driverPolicy(session, member);
+    const permission = this.driverPermission(session, member);
     const network = memberNetwork(session, member);
     const roster = this.store.listMembers(session.id).filter((m) => m.state !== 'killed' && m.roleKind === 'member');
     const developerInstructions = member.roleKind === 'member' ? buildMemberPreamble(session, member, roster, effectiveMemberPolicy(session, member) === 'full-auto') : undefined;
@@ -1072,13 +1105,13 @@ export class SwarmService {
       ...(resumeId ? { resumeSessionId: resumeId } : {}),
       ...(developerInstructions ? { developerInstructions } : {}),
       swarmId: session.id, memberId: member.id, memberName: member.name, roleKind: member.roleKind, cliId: member.cliId,
-      cwd: member.cwd, policy, executionScope: 'sandboxed-worker', credentials: { url: this.deps.endpointUrl(), token },
+      cwd: member.cwd, policy, permission, executionScope: 'sandboxed-worker', credentials: { url: this.deps.endpointUrl(), token },
       approvedTools: swarmApprovedTools(member.roleKind), requiredTool: SWARM_REQUIRED_TOOL, events,
     });
-    rt = { driver, token, turnKey: null, needsPreamble: true, policy, network };
+    rt = { driver, token, turnKey: null, needsPreamble: true, policy, permission, network };
     this.runtime.set(member.id, rt);
     const open = (resumeSessionId?: string) => driver.open({
-      cwd: member.cwd, model: member.model, effort: member.effort, policy, network, executionScope: 'sandboxed-worker',
+      cwd: member.cwd, model: member.model, effort: member.effort, policy, permission, network, executionScope: 'sandboxed-worker',
       ...(resumeSessionId ? { resumeSessionId } : {}),
       ...(developerInstructions ? { developerInstructions } : {}),
     });
@@ -1134,6 +1167,13 @@ export class SwarmService {
     const effective = effectiveMemberPolicy(session, member);
     if (effective === 'read-only') return 'read-only';
     return effective === 'full-auto' && (member.cliId === 'codex' || member.cliId === 'claude') ? 'full-auto' : 'workspace-write';
+  }
+
+  private driverPermission(session: SwarmSession, member: SwarmMember): AgentPermissionState {
+    const policy = this.driverPolicy(session, member);
+    if (policy === 'read-only') return { permissionMode: 'ask', readOnly: true };
+    if (policy === 'full-auto') return memberPermission(session, member);
+    return { permissionMode: 'ask', readOnly: false };
   }
 
   private onTurnCompleted(memberId: string, turnKey: string, result: AgentTurnResult): void {
@@ -1229,7 +1269,7 @@ export class SwarmService {
     // Hard I1/I2 invariants (worktree confinement, host-owned Git steps, no escalation) apply at
     // every tier and can never be granted or bypassed by a one-time grant.
     if (session) {
-      const boundary = hardBoundaryProblem(facts, { worktreePath: member.cwd, repoRootPath: session.repoRootPath });
+      const boundary = hardBoundaryProblem(facts, this.boundaryScope(session, member));
       if (boundary) {
         console.warn(`[swarm] auto-denied ${facts.toolName} for @${member.name}: ${boundary}`);
         return { decision: 'decline', reason: `Not allowed for Swarm members: ${boundary}. Do it another way inside your own worktree, or ask @coordinator on the board.` };
@@ -1254,7 +1294,7 @@ export class SwarmService {
     if (session && tier === 'autonomous') {
       // Autonomous members: known worktree tools run; unknown external tools or disabled network are
       // refused and may be granted once by the person.
-      const problem = autonomyProblem(facts, { worktreePath: member.cwd, repoRootPath: session.repoRootPath, network: memberNetwork(session, member) });
+      const problem = autonomyProblem(facts, { ...this.boundaryScope(session, member), network: memberNetwork(session, member) });
       if (!problem) return { decision: 'accept' };
       console.warn(`[swarm] auto-denied ${facts.toolName} for @${member.name}: ${problem}`);
       const grantable = key !== null && member.roleKind === 'member';
@@ -1264,8 +1304,9 @@ export class SwarmService {
     const decision = evaluatePermissionRequest(facts, {
       settings: SWARM_PERMISSION_SETTINGS,
       // Every member workspace is confined to its own root: a member's worktree or the teammate's
-      // worktree it inherits.
+      // worktree it inherits; read-only reviewers may also inspect active sibling member worktrees.
       worktreePath: member.cwd,
+      ...(session && member.readOnly ? { readableRoots: this.readableMemberRoots(session.id) } : {}),
       verificationCommands: [],
       blockedInstruction: 'If the work cannot continue without it, post @coordinator on the board naming the exact command or access you need.',
     });

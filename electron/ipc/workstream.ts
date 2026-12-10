@@ -44,7 +44,7 @@ export interface WorkstreamIpcHost {
   resolveRepo?: (path: string) => Promise<{ rootPath: string; defaultBranch: string } | null>;
   /** Default Orchestrator CLI and autonomy for a new Workstream (app settings, I3). */
   defaultOrchestratorCli?: () => string | undefined;
-  defaultAutonomy?: () => Partial<WorkstreamAutonomyConfig>;
+  defaultAutonomy?: (cliId?: string) => Partial<WorkstreamAutonomyConfig>;
   /** After `/swarm` or `/teamwork` mounted a nested Swarm: tell the Orchestrator in its conversation. */
   announceSwarmStart?: (input: { workstreamId: string; sessionId: string; swarmId: string; taskId: string; mode: 'swarm' | 'teamwork'; objective: string }) => Promise<void>;
   /**
@@ -131,7 +131,7 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
     }
     const cliId = input.cliId ?? host.defaultOrchestratorCli?.();
     const workstream = service.store.createWorkstream({
-      title: input.title, goal: input.goal, repos, ...(cliId ? { cliId } : {}), autonomy: host.defaultAutonomy?.() ?? {},
+      title: input.title, goal: input.goal, repos, ...(cliId ? { cliId } : {}), autonomy: host.defaultAutonomy?.(cliId) ?? {},
     });
     service.store.setActiveWorkstream(workstream.id);
     return { workstream: service.store.getWorkstream(workstream.id) };

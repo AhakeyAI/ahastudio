@@ -12,7 +12,7 @@ import {
 } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { driverCapabilities, normalizeDriverId } from '../agent-drivers/driver-capabilities.js';
-import { isAgentPermissionChoice } from '../orchestration/agent-permissions.js';
+import { isAgentPermissionChoice, type WorkerPolicyCap } from '../orchestration/agent-permissions.js';
 import type { AgentSessionPolicy } from '../orchestration/agent-session-driver.js';
 import {
   VersionedSnapshotRepository,
@@ -180,7 +180,7 @@ export interface NewAgentInput {
   cwd: string;
   model?: string | null;
   effort?: string | null;
-  policyCap?: 'workspace-write' | 'full-auto';
+  policyCap?: WorkerPolicyCap;
   readOnly?: boolean;
   repoId?: string | null;
   workspaceMode?: WorkstreamAgent['workspaceMode'];

@@ -1,4 +1,5 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { isWorkerPolicyCap } from '../orchestration/agent-permissions.js';
 import type { WorkerTimelineChange, WorkerTimelineSnapshot } from '../orchestration/worker-timeline.js';
 import type { SwarmService } from '../swarm/swarm-service.js';
 import { AskUserQueue } from './ask-user-queue.js';
@@ -490,13 +491,14 @@ export class WorkstreamService {
     const task = taskId ? this.requireAssignableTask(ws.id, taskId, '派发') : null;
     const role = args.role === 'listener' ? 'listener' : 'task-agent';
     const cliId = str(args.cli) ?? this.deps.availableClis?.()[0] ?? 'codex';
-    if (args.policyCap !== undefined && args.policyCap !== 'workspace-write' && args.policyCap !== 'full-auto') {
+    if (args.policyCap !== undefined && !isWorkerPolicyCap(args.policyCap)) {
       throw new WorkstreamError('invalid_argument', `未知的权限档位：${String(args.policyCap)}`);
     }
     const prepared = await this.runner.prepareAgent(ws, {
       role, title: str(args.title) ?? handle, handle, cliId, model: str(args.model) ?? null, effort: str(args.effort) ?? null,
-      repoId: args.repoId === undefined ? task?.repoId ?? undefined : (str(args.repoId) ?? null), readOnly: args.readOnly === true,
-      ...(args.policyCap !== undefined ? { policyCap: args.policyCap as 'workspace-write' | 'full-auto' } : {}),
+      repoId: args.repoId === undefined ? task?.repoId ?? undefined : (str(args.repoId) ?? null),
+      readOnly: args.readOnly === true || args.policyCap === 'read-only',
+      ...(isWorkerPolicyCap(args.policyCap) ? { policyCap: args.policyCap } : {}),
       taskId,
     });
     let agent: WorkstreamAgent | null = null;

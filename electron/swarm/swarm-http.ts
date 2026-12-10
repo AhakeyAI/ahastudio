@@ -1,5 +1,6 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { isWorkerPolicyCap } from '../orchestration/agent-permissions.js';
 import { OrchestrationError } from '../orchestration/orchestration-types.js';
 import { effectiveMemberPolicy } from './swarm-autonomy.js';
 import { buildSwarmCoordinatorInstructions } from './swarm-coordinator.js';
@@ -52,16 +53,16 @@ export async function dispatchSwarmTool(
       const action = str(args.action) ?? '';
       if (action === 'status') return service.status(caller.swarmId);
       if (action === 'add') {
-        if (args.policy !== undefined && args.policy !== 'workspace-write' && args.policy !== 'full-auto' && args.policy !== 'read-only') {
+        if (args.policy !== undefined && !isWorkerPolicyCap(args.policy)) {
           throw new OrchestrationError('invalid_argument', `未知的权限档位：${String(args.policy)}`);
         }
         const member = await service.addMember(caller, {
           name: str(args.name) ?? '', cli: str(args.cli) ?? '', brief: str(args.brief) ?? '',
-          model: str(args.model) ?? null, effort: str(args.effort) ?? null, readOnly: args.readOnly === true,
+          model: str(args.model) ?? null, effort: str(args.effort) ?? null, readOnly: args.readOnly === true || args.policy === 'read-only',
           ...(args.workspace === 'inherit' || args.workspace === 'worktree' ? { workspace: args.workspace } : {}),
           ...(str(args.inheritFrom) ? { inheritFrom: str(args.inheritFrom) } : {}),
           ...(Array.isArray(args.channels) ? { channels: args.channels.map(String) } : {}),
-          ...(args.policy === 'workspace-write' || args.policy === 'full-auto' || args.policy === 'read-only' ? { policy: args.policy } : {}),
+          ...(isWorkerPolicyCap(args.policy) ? { policy: args.policy } : {}),
         });
         return { name: member.name, cli: member.cliId, state: member.state, worktreePath: member.worktreePath, cwd: member.cwd, policy: effectiveMemberPolicy(service.requireSession(caller.swarmId), member) };
       }

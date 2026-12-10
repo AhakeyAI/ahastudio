@@ -36,9 +36,9 @@ import {
   type WorkerTimelineSnapshot,
 } from '../orchestration/worker-timeline.js';
 import { prepareWorkerWorktreePlacement, removeOwnedWorkerWorktree } from '../orchestration/worker-worktree-placement.js';
-import type { WorkerAutonomyTier } from '../orchestration/agent-permissions.js';
+import { isWorkerPolicyCap, samePermissionState, workerPermissionState, type AgentPermissionState, type WorkerAutonomyTier, type WorkerPolicyCap } from '../orchestration/agent-permissions.js';
 import { readTurnGitSnapshot, turnGitChanges, workerGitEnvironment } from '../git/worker-git.js';
-import { autonomyProblem, effectiveMemberPolicy, hardBoundaryProblem, memberNetwork, memberTier } from '../swarm/swarm-autonomy.js';
+import { autonomyProblem, effectiveMemberPolicy, hardBoundaryProblem, memberNetwork, memberTier, networkBoundaryProblem, type HardBoundaryScope } from '../swarm/swarm-autonomy.js';
 import type { SwarmMember, SwarmSession } from '../swarm/swarm-types.js';
 import { workstreamToolsForRole } from './workstream-permissions.js';
 import { ORCHESTRATOR_HANDLE, ORCHESTRATOR_FORBIDDEN_CLIS, type NewAgentInput, type WorkstreamStore } from './workstream-store.js';
@@ -106,6 +106,13 @@ export function driverPolicyFor(cliId: string, policy: AgentSessionPolicy): Agen
   return policy === 'full-auto' && (cliId === 'codex' || cliId === 'claude') ? 'full-auto' : 'workspace-write';
 }
 
+export function driverPermissionFor(autonomy: WorkstreamAutonomyConfig, agent: PolicyInputs & { cliId: string }): AgentPermissionState {
+  const policy = driverPolicyFor(agent.cliId, resolveAgentPolicy(autonomy, agent));
+  if (policy === 'read-only') return { permissionMode: 'ask', readOnly: true };
+  if (policy === 'full-auto') return workerPermissionState(autonomy.memberCeiling, agent);
+  return { permissionMode: 'ask', readOnly: false };
+}
+
 /** What the host gives a launcher to start one sub-agent's session. */
 export interface WorkstreamDriverLaunchSpec {
   workstreamId: string;
@@ -115,6 +122,7 @@ export interface WorkstreamDriverLaunchSpec {
   cliId: string;
   cwd: string;
   policy: AgentSessionPolicy;
+  permission?: AgentPermissionState;
   network: boolean;
   /** Sub-agents are always sandboxed workers: never unsandboxed access or a persisted "always" grant. */
   executionScope: 'sandboxed-worker';
@@ -141,6 +149,7 @@ export function createWorkstreamDriverLauncher(opts: { mcpServerPath: string; no
     if (spec.cliId === 'claude' || spec.cliId === 'antigravity' || spec.cliId === 'grok') {
       return launchHeadlessWorkerDriver(spec.cliId, spec.cwd, spec.events, {
         policy: spec.policy, userDataDir: opts.userDataDir,
+        ...(spec.permission ? { permission: spec.permission } : {}),
         developerInstructions: spec.developerInstructions,
         ...(spec.resumeSessionId ? { resumeSessionId: spec.resumeSessionId } : {}),
         mcp: { command: opts.nodePath, args: [opts.mcpServerPath], ...common },
@@ -198,7 +207,7 @@ export interface SpawnPlanInput {
   effort?: string | null;
   repoId?: string | null;
   readOnly?: boolean;
-  policyCap?: 'workspace-write' | 'full-auto';
+  policyCap?: WorkerPolicyCap;
   taskId?: string | null;
 }
 
@@ -248,6 +257,7 @@ interface AgentRuntime {
   turnKey: string | null;
   needsPreamble: boolean;
   policy: AgentSessionPolicy;
+  permission: AgentPermissionState;
   network: boolean;
   lastActivity: number;
   /** A host stop began: this process's events no longer change the agent, and nobody delivers to it. */
@@ -380,12 +390,12 @@ export class WorkstreamAgentRunner {
    * `isolateWritableTasks` is on (I1). Returns the store input; nothing is persisted here.
    */
   async prepareAgent(workstream: Workstream, input: SpawnPlanInput): Promise<NewAgentInput> {
-    const readOnly = input.role === 'listener' || input.readOnly === true;
-    const cliId = String(input.cliId ?? '').trim();
     const policyCap = input.policyCap;
-    if (policyCap !== undefined && policyCap !== 'workspace-write' && policyCap !== 'full-auto') {
+    if (policyCap !== undefined && !isWorkerPolicyCap(policyCap)) {
       throw new WorkstreamError('invalid_argument', `无效的 policyCap：${String(policyCap)}`);
     }
+    const readOnly = input.role === 'listener' || input.readOnly === true || policyCap === 'read-only';
+    const cliId = String(input.cliId ?? '').trim();
     const policy = resolveAgentPolicy(workstream.autonomy, { readOnly, policyCap });
     if (!readOnly && policy === 'read-only') {
       throw new WorkstreamError('operation_rejected', '这个 Workstream 的权限天花板是只读，只能派发只读 Agent（readOnly=true）。');
@@ -539,15 +549,16 @@ export class WorkstreamAgentRunner {
       let policy: AgentSessionPolicy;
       try {
         policy = resolveAgentPolicy(workstream.autonomy, agent);
+        const permission = driverPermissionFor(workstream.autonomy, agent);
         const network = resolveAgentNetwork(workstream.autonomy, agent);
         let current = this.runtimes.get(agentId);
-        if (current && (current.stopping || current.policy !== driverPolicyFor(agent.cliId, policy) || current.network !== network)) {
+        if (current && (current.stopping || current.policy !== driverPolicyFor(agent.cliId, policy) || !samePermissionState(current.permission, permission) || current.network !== network)) {
           // A stop that was never confirmed, or the ceiling changed: rejoin the conversation in a fresh process.
           await this.stopInstance(agentId, current, 'restarting under a new tier');
           current = undefined;
         }
         if (!current && this.runtimes.has(agentId)) throw new Error('上一个进程尚未确认退出。');
-        rt = current ?? await this.startDriver(workstream, agent, policy, network);
+        rt = current ?? await this.startDriver(workstream, agent, policy, permission, network);
       } catch (error) {
         // Nothing was handed to the provider yet, so the messages stay queued.
         const reason = error instanceof Error ? error.message : String(error);
@@ -572,7 +583,8 @@ export class WorkstreamAgentRunner {
       const latestAgent = this.deps.store.getAgent(workstreamId, agentId);
       if (!latestWorkstream || !latestAgent) return;
       policy = resolveAgentPolicy(latestWorkstream.autonomy, latestAgent);
-      if (rt.policy !== driverPolicyFor(latestAgent.cliId, policy) || rt.network !== resolveAgentNetwork(latestWorkstream.autonomy, latestAgent)) {
+      const latestPermission = driverPermissionFor(latestWorkstream.autonomy, latestAgent);
+      if (rt.policy !== driverPolicyFor(latestAgent.cliId, policy) || !samePermissionState(rt.permission, latestPermission) || rt.network !== resolveAgentNetwork(latestWorkstream.autonomy, latestAgent)) {
         await this.stopInstance(agentId, rt, 'ceiling changed before the turn started').catch((error) => {
           this.bumpTimeline(agentId, `could not confirm the old process stopped: ${error instanceof Error ? error.message : String(error)}`);
         });
@@ -590,7 +602,7 @@ export class WorkstreamAgentRunner {
       this.timelineFor(agent).beginTurn({ dispatchId: turnKey, prompt: body });
       let delivery: TurnDelivery;
       try {
-        delivery = await rt.driver.startTurn({ turnKey, prompt });
+        delivery = await rt.driver.startTurn({ turnKey, prompt, permission: rt.permission });
       } catch (error) {
         // The prompt may already be with the provider: only an explicit not_accepted may be retried (I4).
         const reason = error instanceof Error ? error.message : String(error);
@@ -626,9 +638,17 @@ export class WorkstreamAgentRunner {
     return (this.deps.buildPreamble ?? ((ws, a, p) => buildTaskAgentPreamble(ws, a, null, p)))(workstream, agent, policy);
   }
 
+  private boundaryScope(workstream: Workstream, agent: WorkstreamAgent): HardBoundaryScope {
+    return {
+      worktreePath: agent.cwd,
+      repoRootPath: this.repoRoot(workstream, agent.repoId),
+      forbiddenRoots: [...workstream.repos.map((r) => r.rootPath), this.deps.store.rootDir()],
+    };
+  }
+
   /** Launches one process for the agent and registers it as the agent's runtime (not opened yet). */
   private launchRuntime(
-    workstream: Workstream, agent: WorkstreamAgent, policy: AgentSessionPolicy, network: boolean, resumeSessionId: string | null,
+    workstream: Workstream, agent: WorkstreamAgent, policy: AgentSessionPolicy, permission: AgentPermissionState, network: boolean, resumeSessionId: string | null,
   ): AgentRuntime {
     if (!this.deps.launchDriver) throw new Error('子 Agent 驱动尚未接线（W2a）。');
     const credentials = this.deps.issueCredentials(agent);
@@ -636,9 +656,12 @@ export class WorkstreamAgentRunner {
     let rt: AgentRuntime | null = null;
     const live = () => rt !== null && !rt.stopping && this.runtimes.get(agent.id) === rt;
     const events: AgentSessionEvents = {
-      hardBoundaryChecker: facts => hardBoundaryProblem(facts, {
-        worktreePath: agent.cwd, repoRootPath: this.repoRoot(workstream, agent.repoId),
-      }),
+      hardBoundaryChecker: (facts) => {
+        const ws = this.deps.store.getWorkstream(workstream.id) ?? workstream;
+        const currentAgent = this.deps.store.getAgent(ws.id, agent.id) ?? agent;
+        return hardBoundaryProblem(facts, this.boundaryScope(ws, currentAgent))
+          ?? networkBoundaryProblem(facts, resolveAgentNetwork(ws.autonomy, currentAgent));
+      },
       onTurnStarted: () => {},
       onTimeline: (turnKey, event) => {
         if (live() && rt!.turnKey === turnKey) {
@@ -659,7 +682,7 @@ export class WorkstreamAgentRunner {
     try {
       driver = this.deps.launchDriver({
         workstreamId: workstream.id, agentId: agent.id, handle: agent.handle, role, cliId: agent.cliId, cwd: agent.cwd,
-        policy: driverPolicy, network, executionScope: 'sandboxed-worker', credentials, approvedTools: [...workstreamToolsForRole(role)],
+        policy: driverPolicy, permission, network, executionScope: 'sandboxed-worker', credentials, approvedTools: [...workstreamToolsForRole(role)],
         requiredTool: 'SendMessage',
         developerInstructions: this.preamble(workstream, agent, policy), resumeSessionId, events,
       });
@@ -667,7 +690,7 @@ export class WorkstreamAgentRunner {
       this.deps.revokeCredentials(agent.id);
       throw error;
     }
-    rt = { workstreamId: workstream.id, driver, turnKey: null, needsPreamble: true, policy: driverPolicy, network, lastActivity: this.now(), stopping: false };
+    rt = { workstreamId: workstream.id, driver, turnKey: null, needsPreamble: true, policy: driverPolicy, permission, network, lastActivity: this.now(), stopping: false };
     this.runtimes.set(agent.id, rt);
     const registered = rt;
     // Only the OS exit releases the writer slot (a lost transport or a timed-out close does not).
@@ -677,7 +700,7 @@ export class WorkstreamAgentRunner {
 
   private openRuntime(rt: AgentRuntime, workstream: Workstream, agent: WorkstreamAgent, policy: AgentSessionPolicy, resumeSessionId: string | null): Promise<string> {
     return rt.driver.open({
-      cwd: agent.cwd, model: agent.model, effort: agent.effort, policy: rt.policy, network: rt.network, executionScope: 'sandboxed-worker',
+      cwd: agent.cwd, model: agent.model, effort: agent.effort, policy: rt.policy, permission: rt.permission, network: rt.network, executionScope: 'sandboxed-worker',
       developerInstructions: this.preamble(workstream, agent, policy),
       ...(resumeSessionId ? { resumeSessionId } : {}),
     });
@@ -688,10 +711,10 @@ export class WorkstreamAgentRunner {
    * was launched to resume (Claude takes `--resume` at launch and cannot drop it) is stopped and a
    * fresh process opens a new conversation, which gets the preamble again and is reported as such.
    */
-  private async startDriver(workstream: Workstream, agent: WorkstreamAgent, policy: AgentSessionPolicy, network: boolean): Promise<AgentRuntime> {
+  private async startDriver(workstream: Workstream, agent: WorkstreamAgent, policy: AgentSessionPolicy, permission: AgentPermissionState, network: boolean): Promise<AgentRuntime> {
     const resumeId = agent.providerSessionId;
     if (resumeId) {
-      const resuming = this.launchRuntime(workstream, agent, policy, network, resumeId);
+      const resuming = this.launchRuntime(workstream, agent, policy, permission, network, resumeId);
       try {
         const sessionId = await this.openRuntime(resuming, workstream, agent, policy, resumeId);
         resuming.needsPreamble = false;
@@ -707,7 +730,7 @@ export class WorkstreamAgentRunner {
         this.deps.store.updateAgent(workstream.id, agent.id, { lastError: `无法恢复原会话（${tail(reason, 200)}），已在新进程中开启新会话。` });
       }
     }
-    const rt = this.launchRuntime(workstream, agent, policy, network, null);
+    const rt = this.launchRuntime(workstream, agent, policy, permission, network, null);
     try {
       const sessionId = await this.openRuntime(rt, workstream, agent, policy, null);
       this.deps.store.updateAgent(workstream.id, agent.id, { providerSessionId: sessionId });
@@ -951,8 +974,8 @@ export class WorkstreamAgentRunner {
     | { kind: 'accept' }
     | { kind: 'decline'; reason: string; hard: boolean }
     | { kind: 'hold'; reason: string; key: string | null } {
-    const repoRootPath = this.repoRoot(workstream, agent.repoId);
-    const boundary = hardBoundaryProblem(facts, { worktreePath: agent.cwd, repoRootPath });
+    const scope = this.boundaryScope(workstream, agent);
+    const boundary = hardBoundaryProblem(facts, scope);
     if (boundary) return { kind: 'decline', reason: boundary, hard: true };
     const key = grantKey(facts, toolInput);
     const tier = resolveAgentTier(workstream.autonomy, agent);
@@ -976,7 +999,7 @@ export class WorkstreamAgentRunner {
     }
 
     if (tier === 'autonomous') {
-      const problem = autonomyProblem(facts, { worktreePath: agent.cwd, repoRootPath, network: resolveAgentNetwork(workstream.autonomy, agent) });
+      const problem = autonomyProblem(facts, { ...scope, network: resolveAgentNetwork(workstream.autonomy, agent) });
       return problem ? { kind: 'hold', reason: problem, key } : { kind: 'accept' };
     }
     // `accept-edits`: plain file edits confined to the agent's own worktree; nothing else.

@@ -19,6 +19,7 @@ export function createSwarmDriverLauncher(opts: { mcpServerPath: string; nodePat
     if (spec.cliId === 'claude' || spec.cliId === 'antigravity' || spec.cliId === 'grok') {
       return launchHeadlessWorkerDriver(spec.cliId, spec.cwd, spec.events, {
         policy: spec.policy, userDataDir: opts.userDataDir,
+        ...(spec.permission ? { permission: spec.permission } : {}),
         resumeSessionId: spec.resumeSessionId,
         developerInstructions: spec.developerInstructions,
         mcp: { command: opts.nodePath, args: [opts.mcpServerPath], ...common },

@@ -159,6 +159,7 @@ export function headlessWorkerCommand(cliId: 'claude' | 'antigravity' | 'grok'):
 export interface HeadlessWorkerDriverLaunchOptions {
   userDataDir?: string;
   policy: AgentSessionPolicy;
+  permission?: AgentPermissionState;
   mcp: AhaMcpServerSpec;
   allowSubWorkers?: boolean;
   resumeSessionId?: string;
@@ -184,6 +185,7 @@ export function launchHeadlessWorkerDriver(
     const disallowedTools = claudeDisallowedToolsForSession({ role: 'worker' });
     return launchClaude(cwd, events, {
       policy: options.policy, workerEnv, mcp: options.mcp, role: 'worker', allowSubWorkers, executionScope: 'sandboxed-worker',
+      ...(options.permission ? { permission: options.permission } : {}),
       ...(disallowedTools ? { disallowedTools } : {}),
       ...(resumeSessionId ? { resumeSessionId } : {}),
       ...(developerInstructions ? { instructions: developerInstructions } : {}),
@@ -193,7 +195,7 @@ export function launchHeadlessWorkerDriver(
   }
   return launchAcp(ACP_LAUNCH_SPECS[cliId], cwd, events, {
     workerEnv, mcp: options.mcp, role: 'worker', allowSubWorkers,
-    permission: permissionStateFrom({ policy: options.policy }), executionScope: 'sandboxed-worker',
+    permission: permissionStateFrom({ permission: options.permission, policy: options.policy }), executionScope: 'sandboxed-worker',
     ...(approvedTools !== undefined ? { approvedTools } : {}),
   });
 }

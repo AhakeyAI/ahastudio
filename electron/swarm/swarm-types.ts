@@ -1,5 +1,5 @@
 import type { AgentSessionPolicy } from '../orchestration/agent-session-driver.js';
-import type { PermissionCeiling } from '../orchestration/agent-permissions.js';
+import type { PermissionCeiling, WorkerPolicyCap } from '../orchestration/agent-permissions.js';
 
 /**
  * Swarm 2.0 domain model (docs/swarm-v2-architecture.md §4). One Swarm is a shared board plus
@@ -92,7 +92,7 @@ export interface SwarmMember {
   authorCliHistory: string[];
   readOnly: boolean;
   /** A lower tier the coordinator chose for this member; the Swarm ceiling still applies. */
-  policyCap?: AgentSessionPolicy;
+  policyCap?: WorkerPolicyCap;
   /** Refused requests the coordinator may get the person to grant once (newest last, bounded). */
   grantRequests?: SwarmGrantRequest[];
   /** One-shot grants the person approved in the main conversation, by request key. */

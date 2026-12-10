@@ -925,6 +925,12 @@ export function presentationPaths(paths: readonly unknown[] | undefined, blocked
  */
 export const WORKER_AUTONOMY_TIERS = ['read-only', 'ask', 'accept-edits', 'autonomous'] as const;
 export type WorkerAutonomyTier = (typeof WORKER_AUTONOMY_TIERS)[number];
+/** Per-agent policy cap values accepted by `swarm(add)` and `SpawnAgent` (never `own`). */
+export type WorkerPolicyCap = LegacySessionPolicy | AgentPermissionMode;
+
+export function isWorkerPolicyCap(value: unknown): value is WorkerPolicyCap {
+  return isLegacySessionPolicy(value) || isAgentPermissionMode(value);
+}
 
 /** The coordinator / Orchestrator permission members inherit as their ceiling. */
 export interface PermissionCeiling {
@@ -984,9 +990,12 @@ export function snapshotRunningPermission(input: {
     permission = { permissionMode: 'ask', readOnly: intent.readOnly };
   } else if (running) {
     const landed = !running.pendingNextTurn && samePermissionState(running.requested, intent);
+    const idleAccepted = input.status === 'idle' && running.pendingNextTurn && samePermissionState(running.requested, intent) && !running.fallbackReason;
     permission = landed
       ? { permissionMode: running.effective.permissionMode, readOnly: running.effective.readOnly }
-      : { permissionMode: 'ask', readOnly: intent.readOnly || running.effective.readOnly };
+      : idleAccepted
+        ? { permissionMode: running.requested.permissionMode, readOnly: running.requested.readOnly }
+        : { permissionMode: 'ask', readOnly: intent.readOnly || running.effective.readOnly };
   }
   const tier = tierForState(permission);
   return { policy: legacyPolicyForTier(tier), network: input.network === true && !permission.readOnly, permission };
@@ -1015,4 +1024,23 @@ export function workerAutonomyTier(
 
 export function legacyPolicyForWorkerTier(tier: WorkerAutonomyTier): LegacySessionPolicy {
   return legacyPolicyForTier(tier);
+}
+
+/**
+ * The 5-choice permission state a sub-agent works at: preserves `auto` vs `full-access` inside the
+ * `autonomous` tier so Codex workers run Guardian `auto_review` under `auto` and `never` only under
+ * `full-access`.
+ */
+export function workerPermissionState(
+  ceiling: { policy?: unknown; permission?: Partial<AgentPermissionState> | null } | null | undefined,
+  agent: { readOnly?: boolean; policyCap?: unknown },
+): AgentPermissionState {
+  const tier = workerAutonomyTier(ceiling, agent);
+  if (tier === 'read-only') return { permissionMode: 'ask', readOnly: true };
+  if (tier === 'ask') return { permissionMode: 'ask', readOnly: false };
+  if (tier === 'accept-edits') return { permissionMode: 'accept-edits', readOnly: false };
+  const state = permissionStateFrom({ permission: ceiling?.permission ?? null, policy: ceiling?.policy ?? 'workspace-write' });
+  const full = state.permissionMode === 'full-access'
+    && (agent.policyCap === undefined || agent.policyCap === null || agent.policyCap === 'full-access' || agent.policyCap === 'full-auto');
+  return { permissionMode: full ? 'full-access' : 'auto', readOnly: false };
 }
