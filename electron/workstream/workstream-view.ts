@@ -47,11 +47,21 @@ export interface WorkstreamSnapshotView {
 export function summarizeWorkstream(service: WorkstreamService, workstreamId: string): WorkstreamSummaryCounts {
   const tasks = service.tasks.listTasks(workstreamId);
   const agents = service.store.listAgents(workstreamId);
+  let swarmGrants = 0;
+  const swarm = service.bridge.swarm;
+  const ws = service.store.getWorkstream(workstreamId);
+  if (swarm && ws) {
+    for (const swarmId of ws.swarmSessionIds) {
+      for (const member of swarm.store.listMembers(swarmId)) {
+        if (member.state !== 'killed') swarmGrants += (member.grantRequests ?? []).length;
+      }
+    }
+  }
   return {
     inProgress: tasks.filter((t) => t.status === 'in_progress').length,
     inReview: tasks.filter((t) => t.status === 'in_review').length,
     pendingAsks: service.store.listAskUserItems(workstreamId).filter((item) => item.status === 'pending').length,
-    waitingOnYou: service.listPermissionRequests(workstreamId).length + agents.filter((a) => a.lastOutcomeUnknown).length,
+    waitingOnYou: service.listPermissionRequests(workstreamId).length + agents.filter((a) => a.lastOutcomeUnknown).length + swarmGrants,
     readOnly: service.store.isWorkstreamReadOnly(workstreamId),
   };
 }
@@ -113,7 +123,17 @@ export async function buildWorkstreamSnapshot(
     tasks: service.tasks.listTasks(active.id),
     unreadableTasks: service.tasks.listUnreadable(active.id),
     agents: service.store.listAgents(active.id, { includeArchived: true })
-      .map((agent) => workstreamAgentView(agent, requests.filter((r) => r.agentId === agent.id))),
+      .map((agent) => {
+        const pending = requests.filter((r) => r.agentId === agent.id);
+        // A mirrored nested-Swarm member's grant requests surface on its agent, answerable like any pending one.
+        if (agent.swarmMemberId && opts.swarm) {
+          const member = opts.swarm.store.getMember(agent.swarmMemberId);
+          for (const grant of member?.grantRequests ?? []) {
+            pending.push({ ...grant, workstreamId: active.id, agentId: agent.id, handle: agent.handle, toolName: '', key: null });
+          }
+        }
+        return workstreamAgentView(agent, pending);
+      }),
     askUserQueue: service.store.listAskUserItems(active.id),
     docs,
     docComments,

@@ -848,6 +848,23 @@ export class WorkstreamService {
     return { granted: result.granted, requestId, retryNeeded: result.retryNeeded };
   }
 
+  /**
+   * The person answers a nested Swarm member's grant request from the Workstream panel: the mirrored
+   * agent must belong to a Swarm of this Workstream; the Swarm service owns the grant itself.
+   */
+  respondSwarmGrantRequest(workstreamId: string, agentId: string, requestId: string, allow: boolean, reason?: string): { granted: string } | { declined: string } {
+    const agent = this.store.getAgent(workstreamId, agentId);
+    const swarm = this.bridge.swarm;
+    const member = agent?.swarmMemberId && swarm ? swarm.store.getMember(agent.swarmMemberId) : undefined;
+    if (!agent || !member || !swarm) throw new WorkstreamError('not_found', `没有编号为 ${requestId} 的权限请求。`);
+    if (!this.store.getWorkstream(workstreamId)?.swarmSessionIds.includes(member.swarmId)) {
+      throw new WorkstreamError('permission_denied', '该请求不属于这个 Workstream 的团队。', { reason: 'permission_denied' });
+    }
+    const result = swarm.respondGrantRequest(member.swarmId, member.id, requestId, allow, reason);
+    this.bridge.sync(member.swarmId);
+    return result;
+  }
+
   denyAgentPermission(workstreamId: string, agentId: string, requestId: string, reason = '人拒绝了这个请求。'): boolean {
     const found = this.runner.findPermissionRequest(requestId);
     if (!found || found.request.workstreamId !== workstreamId || found.request.agentId !== agentId) return false;

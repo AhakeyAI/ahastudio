@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { inspectGitRepo } from '../git/git-service.js';
 import type {
   AgentRuntimeRequest,
@@ -39,6 +39,7 @@ import {
   SWARM_MAIN_CHANNEL,
   SWARM_RESERVED_NAMES,
   type SwarmCaller,
+  type SwarmGrantRequest,
   type SwarmChannel,
   type SwarmMember,
   type SwarmMemberRoleKind,
@@ -143,7 +144,7 @@ export const swarmMemberTimelineHandle = (memberId: string) => `swarm:${memberId
 function grantKey(facts: { toolName: string; command?: string; paths?: readonly string[] }, toolInput?: string): string | null {
   const detail = (facts.command ?? (facts.paths?.length ? facts.paths.join('\n') : toolInput ?? '')).trim().replace(/\s+/g, ' ');
   if (!detail) return null;
-  return `${facts.toolName.toLowerCase()}\n${detail}`;
+  return 'sha256:' + createHash('sha256').update(`${facts.toolName.toLowerCase()}\n${detail}`).digest('hex');
 }
 
 function planList(value: unknown, max = MAX_PLAN_ITEMS): string[] {
@@ -347,16 +348,41 @@ export class SwarmService {
     const member = this.requireMember(swarmIdValue, name);
     const request = member.grantRequests?.find((r) => r.id === requestId);
     if (!request) throw new OrchestrationError('not_found', `@${member.name} 没有编号为 ${requestId} 的权限请求。`);
+    const words = this.requirePersonConfirmation(session, request.at, '放行权限');
+    return this.grantRequest(session, member, request, `人在主对话中同意（「${words}」）`);
+  }
+
+  /**
+   * The shared half of approving a grant request: refuses a read-only tier, stores the hashed key
+   * (legacy plaintext keys from older snapshots are hashed here so the next identical request still
+   * matches), drops the request and wakes the member with how the person approved.
+   */
+  private grantRequest(session: SwarmSession, member: SwarmMember, request: SwarmGrantRequest & { key: string }, how: string): { granted: string } {
     if (memberTier(session, member) === 'read-only') {
       throw new OrchestrationError('operation_rejected', '主对话是只读权限，不能再放行写入操作。');
     }
-    const words = this.requirePersonConfirmation(session, request.at, '放行权限');
+    const key = request.key.startsWith('sha256:') ? request.key : 'sha256:' + createHash('sha256').update(request.key).digest('hex');
     this.store.runMutation(() => {
-      member.grants = [...new Set([...(member.grants ?? []), request.key])].slice(-10);
+      member.grants = [...new Set([...(member.grants ?? []), key])].slice(-10);
+      member.grantRequests = (member.grantRequests ?? []).filter((r) => r.id !== request.id);
+    });
+    this.hostPost(session, `@${member.name} [permission granted] ${how}放行一次：${request.summary}。可以重试这一步。`, { wake: [member.name] });
+    return { granted: request.summary };
+  }
+
+  /** The person answers a member's grant request from the panel; no chat confirmation is needed. */
+  respondGrantRequest(swarmIdValue: string, memberId: string, requestId: string, allow: boolean, reason?: string): { granted: string } | { declined: string } {
+    const session = this.requireSession(swarmIdValue);
+    const member = this.store.listMembers(session.id).find((m) => m.id === memberId);
+    if (!member) throw new OrchestrationError('not_found', `成员 ${memberId} 不存在或已结束。`);
+    const request = member.grantRequests?.find((r) => r.id === requestId);
+    if (!request) throw new OrchestrationError('not_found', `@${member.name} 没有编号为 ${requestId} 的权限请求。`);
+    if (allow) return this.grantRequest(session, member, request, '人在界面上');
+    this.store.runMutation(() => {
       member.grantRequests = (member.grantRequests ?? []).filter((r) => r.id !== requestId);
     });
-    this.hostPost(session, `@${member.name} [permission granted] 人在主对话中同意（「${words}」）放行一次：${request.summary}。可以重试这一步。`, { wake: [member.name] });
-    return { granted: request.summary };
+    this.hostPost(session, `@coordinator [permission declined] 人拒绝放行 @${member.name}：${request.summary}${reason ? `（${reason}）` : ''}`);
+    return { declined: request.summary };
   }
 
   // Lookups --------------------------------------------------------------------------------------
@@ -1094,7 +1120,7 @@ export class SwarmService {
     const argsSummary = summarizePermissionArgs(facts, toolInput, 260);
     const summary = argsSummary ? `${facts.toolName}: ${argsSummary}` : facts.toolName;
     const request = { id: `g${randomUUID().slice(0, 6)}`, key, summary: tail(summary, 300), reason: tail(reason, 300), at: this.iso() };
-    this.store.runMutation(() => { member.grantRequests = [...(member.grantRequests ?? []), request].slice(-5); });
+    this.store.runMutation(() => { member.grantRequests = [...(member.grantRequests ?? []), request].slice(-20); });
     this.hostPost(session, `@coordinator [permission] @${member.name} 的请求被自动拒绝：${request.summary}（${request.reason}）。如确有必要：先在主对话里征得人的同意，再在人回复的那一轮调用 swarm(action="grant", name="${member.name}", request="${request.id}") 放行一次。`);
   }
 
