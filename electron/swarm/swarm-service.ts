@@ -8,6 +8,7 @@ import type {
   AgentSessionPolicy,
   AgentTurnResult,
 } from '../orchestration/agent-session-driver.js';
+import { isSteerDeliveryUnknown } from '../orchestration/agent-session-driver.js';
 import { approvalToolName, headlessWorkerSupportError } from '../orchestration/headless-workers.js';
 import { OrchestrationError } from '../orchestration/orchestration-types.js';
 import { sameCeiling, samePermissionState, type AgentPermissionState, type PermissionCeiling, type WorkerPolicyCap } from '../orchestration/agent-permissions.js';
@@ -138,8 +139,12 @@ export interface SwarmSteerReport {
   steered: string[];
   queued: string[];
   steerFallback: Array<{ name: string; reason: SwarmSteerFallbackReason }>;
+  /** The steer may have reached these members' turns: the post is not re-delivered to them. */
+  steerUnknown: Array<{ name: string; error: string }>;
   note?: string;
 }
+
+type SteerMemberOutcome = 'steered' | SwarmSteerFallbackReason | { unknown: true; error: string };
 
 interface BoardWaiter {
   swarmId: string;
@@ -843,7 +848,7 @@ export class SwarmService {
     Promise<ReturnType<SwarmService['postMessage']> & SwarmSteerReport> {
     const result = this.postMessage(caller, input);
     if (caller.role !== 'coordinator' && caller.role !== 'user') {
-      return { ...result, steered: [], queued: result.woke, steerFallback: [], note: '只有协调者或人可以实时引导（steer）成员；消息已按普通唤醒排队。' };
+      return { ...result, steered: [], queued: result.woke, steerFallback: [], steerUnknown: [], note: '只有协调者或人可以实时引导（steer）成员；消息已按普通唤醒排队。' };
     }
     const session = this.requireSession(caller.swarmId);
     const post = this.store.listPosts(session.id).find((p) => p.seq === result.seq);
@@ -852,11 +857,19 @@ export class SwarmService {
     // Each target is fenced synchronously (before any await) so no board drain can race the steer.
     const outcomes = await Promise.all(targets.map((name) => this.steerMember(session, name, result.seq, caller.name)));
     const steered = targets.filter((_, i) => outcomes[i] === 'steered');
-    const steerFallback = targets.flatMap((name, i) => outcomes[i] === 'steered' ? [] : [{ name, reason: outcomes[i] as SwarmSteerFallbackReason }]);
-    return { ...result, steered, queued: result.woke.filter((name) => !steered.includes(name)), steerFallback };
+    const steerUnknown = targets.flatMap((name, i) => {
+      const outcome = outcomes[i]!;
+      return typeof outcome === 'object' ? [{ name, error: outcome.error }] : [];
+    });
+    const steerFallback = targets.flatMap((name, i) => {
+      const outcome = outcomes[i]!;
+      return outcome === 'steered' || typeof outcome === 'object' ? [] : [{ name, reason: outcome }];
+    });
+    const taken = new Set([...steered, ...steerUnknown.map((u) => u.name)]);
+    return { ...result, steered, queued: result.woke.filter((name) => !taken.has(name)), steerFallback, steerUnknown };
   }
 
-  private steerMember(session: SwarmSession, name: string, seq: number, from: string): Promise<'steered' | SwarmSteerFallbackReason> {
+  private steerMember(session: SwarmSession, name: string, seq: number, from: string): Promise<SteerMemberOutcome> {
     const member = this.store.findMember(session.id, name);
     const rt = member ? this.runtime.get(member.id) : undefined;
     if (!member || !rt || rt.turnKey === null || member.state !== 'working') return Promise.resolve('not_running');
@@ -876,21 +889,44 @@ export class SwarmService {
     const payload = `[Live steer from @${from} into your current turn; adjust course now and keep going]\n${formatPostsForPrompt(posts)}`;
     // Reserve the seqs: a turn that ends mid-steer must not deliver them again as a new turn.
     const reserved = member.pendingWakeSeqs.filter((s) => included.has(s));
-    this.store.runMutation(() => { member.pendingWakeSeqs = member.pendingWakeSeqs.filter((s) => !included.has(s)); });
-    const run = (async (): Promise<'steered' | SwarmSteerFallbackReason> => {
-      try {
-        await rt.driver.steer!(turnId, payload);
-      } catch (error) {
-        this.store.runMutation(() => {
-          member.pendingWakeSeqs = [...new Set([...reserved, ...member.pendingWakeSeqs])].sort((a, b) => a - b);
-        });
-        console.warn(`[swarm] live steer to @${member.name} not accepted:`, error instanceof Error ? error.message : error);
-        return 'steer_rejected';
-      }
+    try {
+      this.store.runMutation(() => { member.pendingWakeSeqs = member.pendingWakeSeqs.filter((s) => !included.has(s)); });
+    } catch {
+      // The store went away or turned read-only after the post was written: keep the normal wake.
+      return Promise.resolve('stopping');
+    }
+    const markSeen = (): void => {
       this.store.runMutation(() => {
         member.lastSeenSeq = Math.max(member.lastSeenSeq, seq);
         member.updatedAt = this.iso();
       });
+    };
+    const run = (async (): Promise<SteerMemberOutcome> => {
+      try {
+        await rt.driver.steer!(turnId, payload);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (isSteerDeliveryUnknown(error)) {
+          // It may already be in the turn: never re-deliver it (the drivers' no-auto-resend rule).
+          try { markSeen(); } catch (mutationError) { console.warn('[swarm] could not record an unknown steer:', mutationError); }
+          console.warn(`[swarm] live steer to @${member.name} outcome unknown; not re-sent:`, message);
+          return { unknown: true, error: message };
+        }
+        try {
+          this.store.runMutation(() => {
+            member.pendingWakeSeqs = [...new Set([...reserved, ...member.pendingWakeSeqs])].sort((a, b) => a - b);
+          });
+        } catch (mutationError) {
+          console.warn('[swarm] could not restore the wake after a refused steer:', mutationError);
+        }
+        console.warn(`[swarm] live steer to @${member.name} not accepted:`, message);
+        return 'steer_rejected';
+      }
+      try {
+        markSeen();
+      } catch (mutationError) {
+        console.warn('[swarm] could not record a steer:', mutationError);
+      }
       this.timelines.get(member.id)?.apply({ type: 'notice', level: 'info', text: `@${from} 实时引导已注入本轮（#${[...included].join(', #')}）` });
       this.changed(session.id, 'member:steered');
       return 'steered';

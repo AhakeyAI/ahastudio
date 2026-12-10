@@ -18,6 +18,7 @@ import type {
   AgentTurnResult,
   TurnDelivery,
 } from '../orchestration/agent-session-driver.js';
+import { isSteerDeliveryUnknown } from '../orchestration/agent-session-driver.js';
 import { launchCodexPilot } from '../orchestration/codex-app-server-pilot.js';
 import { approvalToolName, headlessWorkerSupportError } from '../orchestration/headless-workers.js';
 import {
@@ -267,14 +268,17 @@ interface AgentRuntime {
   activeTurnId: string | null;
 }
 
-export type SteerFallbackReason = 'driver_no_steer' | 'permission_paused' | 'turn_not_ready' | 'steer_rejected' | 'stopping';
+export type SteerFallbackReason =
+  | 'driver_no_steer' | 'permission_paused' | 'waiting_on_user' | 'queue_non_empty' | 'turn_not_ready' | 'steer_rejected' | 'stopping';
 
 /**
  * Outcome of a live steer. `steered`: the text joined the running turn and must not be queued
- * again. `not_running` / `fallback_queued`: nothing reached the provider; the caller queues it.
+ * again. `steer_unknown`: it may have joined the turn, so it must not be sent again either.
+ * `not_running` / `fallback_queued`: nothing reached the provider; the caller queues it.
  */
 export type SteerAgentResult =
   | { outcome: 'steered'; turnId: string }
+  | { outcome: 'steer_unknown'; error: string }
   | { outcome: 'not_running' }
   | { outcome: 'fallback_queued'; reason: SteerFallbackReason };
 
@@ -541,14 +545,16 @@ export class WorkstreamAgentRunner {
   }
 
   /**
-   * Injects `text` into the agent's running provider turn (`driver.steer`). Never queues: on any
-   * result but `steered` the caller queues the message itself, so it is neither lost nor doubled.
-   * A turn paused on a permission request, a compact turn, a stopping process or a turn whose
-   * provider id is not known yet is never steered.
+   * Injects `text` into the agent's running provider turn (`driver.steer`). Never queues: on
+   * `not_running` / `fallback_queued` the caller queues the message itself, so it is neither lost
+   * nor doubled. A turn paused on a permission request or question, a compact turn, a stopping
+   * process, a turn whose provider id is not known yet, or an agent with messages already queued
+   * (a steer would overtake them) is never steered.
    */
   async steerAgent(workstreamId: string, agentId: string, text: string): Promise<SteerAgentResult> {
     const rt = this.runtimes.get(agentId);
     const fallback = (reason: SteerFallbackReason): SteerAgentResult => ({ outcome: 'fallback_queued', reason });
+    if (this.queuedMessages(agentId) > 0) return fallback('queue_non_empty');
     if (!rt || rt.workstreamId !== workstreamId || rt.turnKey === null) {
       // A delivery that is opening the process takes the queued message into its turn.
       if (this.delivering.has(agentId)) return fallback('turn_not_ready');
@@ -558,6 +564,7 @@ export class WorkstreamAgentRunner {
     const agent = this.deps.store.getAgent(workstreamId, agentId);
     if (!agent || agent.lastOutcomeUnknown) return fallback('turn_not_ready');
     if (agent.waitingOn === 'permission' || [...this.held.values()].some((h) => h.record.agentId === agentId)) return fallback('permission_paused');
+    if (agent.waitingOn === 'ask-user') return fallback('waiting_on_user');
     if (typeof rt.driver.steer !== 'function' || rt.driver.capabilities?.steer === false) return fallback('driver_no_steer');
     const active = this.workerTimelines.get(agentId)?.activeTurn;
     if (active?.dispatchId === rt.turnKey && active.commandKind === 'compact') return fallback('turn_not_ready');
@@ -567,7 +574,13 @@ export class WorkstreamAgentRunner {
     try {
       await rt.driver.steer(turnId, text);
     } catch (error) {
-      this.bumpTimeline(agentId, `live steer not accepted (${tail(error instanceof Error ? error.message : String(error), 160)}); queued for the next turn`);
+      const message = error instanceof Error ? error.message : String(error);
+      if (isSteerDeliveryUnknown(error)) {
+        // It may already be in the turn: never queue it again (the drivers' no-auto-resend rule).
+        this.bumpTimeline(agentId, `live steer outcome unknown (${tail(message, 160)}); not re-sent`);
+        return { outcome: 'steer_unknown', error: message };
+      }
+      this.bumpTimeline(agentId, `live steer not accepted (${tail(message, 160)}); queued for the next turn`);
       return fallback('steer_rejected');
     }
     if (this.runtimes.get(agentId) === rt && rt.turnKey === turnKey) rt.lastActivity = this.now();

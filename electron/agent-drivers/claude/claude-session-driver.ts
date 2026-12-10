@@ -17,6 +17,7 @@ import type {
   PermissionApplyResult,
   TurnDelivery,
 } from '../../orchestration/agent-session-driver.js';
+import { DriverSteerError } from '../../orchestration/agent-session-driver.js';
 import {
   DRIVER_PERMISSION_SUPPORT, clampPermissionChoice, claudePermissionPlan, classifyClaudeModeRefusal, effectivePermissionState,
   permissionChoiceForClaudeMode, permissionStateFrom, samePermissionState, toLegacySessionPolicy,
@@ -115,7 +116,7 @@ interface ClaudeTurn {
   evidence: boolean;
   onEvidence: (() => void) | null;
   cancelRequested: boolean;
-  steer?: { text: string; settle: (error?: string) => void };
+  steer?: { text: string; settle: (error?: string, certainty?: 'not_sent' | 'unknown') => void };
   idle: Promise<void>;
   finish: () => void;
 }
@@ -462,14 +463,14 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
   async steer(expectedTurnId: string, text: string): Promise<{ turnId: string }> {
     const turn = this.active;
     if (!text.trim() || !this.alive || !turn?.started || turn.turnId !== expectedTurnId ||
-        turn.command || turn.cancelRequested || turn.steer) throw new Error('Claude 当前无法接收新的引导，指令未发送');
+        turn.command || turn.cancelRequested || turn.steer) throw new DriverSteerError('Claude 当前无法接收新的引导，指令未发送', 'not_sent');
     // Writing another stream-json user frame can start a separate turn. Deliver at the next
     // root tool boundary (or Stop), and acknowledge only once the hook response is written.
     return new Promise((resolve, reject) => {
-      const settle = (error?: string) => {
+      const settle = (error?: string, certainty: 'not_sent' | 'unknown' = 'not_sent') => {
         clearTimeout(timer);
         if (turn.steer?.settle === settle) delete turn.steer;
-        if (error) reject(new Error(error));
+        if (error) reject(new DriverSteerError(error, certainty));
         else resolve({ turnId: expectedTurnId });
       };
       const timer = setTimeout(() => settle('Claude 尚未到达可引导的位置，指令未发送'), 60_000);
@@ -1441,11 +1442,11 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
     try {
       await this.rpc.write({ type: 'control_response', response: { subtype: 'success', request_id: requestId, response } });
     } catch {
-      if (deliver) pending.settle('无法确认 Claude 是否收到引导，未自动重发');
+      if (deliver) pending.settle('无法确认 Claude 是否收到引导，未自动重发', 'unknown');
       return;
     }
     if (deliver) {
-      if (signal.aborted) { pending.settle('无法确认 Claude 是否收到引导，未自动重发'); return; }
+      if (signal.aborted) { pending.settle('无法确认 Claude 是否收到引导，未自动重发', 'unknown'); return; }
       if (this.active === turn) this.timeline(turn, { type: 'item', item: {
         id: `steer-${randomUUID()}`, kind: 'message', role: 'user', text: pending.text, status: 'completed',
       } });

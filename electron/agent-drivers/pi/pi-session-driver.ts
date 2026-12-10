@@ -9,6 +9,7 @@ import type {
   AgentOutputSlice, AgentQuestion, AgentRuntimeResponse, AgentSessionDriver, AgentSessionEvents, AgentSessionPolicy,
   AgentTurnAttachment, DriverPermissionInput, PermissionApplyResult, TurnDelivery,
 } from '../../orchestration/agent-session-driver.js';
+import { DriverSteerError } from '../../orchestration/agent-session-driver.js';
 import {
   DRIVER_PERMISSION_SUPPORT, clampPermissionChoice, effectivePermissionState, permissionStateFrom,
   type AgentPermissionState, type ClampedPermission, type EffectivePermissionState,
@@ -245,13 +246,13 @@ export class PiSessionDriver implements AgentSessionDriver {
   async steer(expectedTurnId: string, message: string): Promise<{ turnId: string }> {
     const turn = this.active;
     if (!message.trim() || !turn || turn.turnId !== expectedTurnId || turn.command || turn.stopped || !this.alive) {
-      throw new Error('Pi 当前轮次无法接收引导，指令未发送');
+      throw new DriverSteerError('Pi 当前轮次无法接收引导，指令未发送', 'not_sent');
     }
     // Pi's steer RPC queues even when idle. Check again after the state round trip; never send
     // prompt(streamingBehavior=steer), which can start a new run instead.
     const state = object(await this.rpc.request('get_state', {}));
     if (this.active !== turn || !this.alive || turn.stopped || turn.steer || state.isStreaming !== true) {
-      throw new Error('Pi 当前不接受新的引导，指令未发送');
+      throw new DriverSteerError('Pi 当前不接受新的引导，指令未发送', 'not_sent');
     }
     let observed!: (accepted: boolean) => void;
     const receipt = new Promise<boolean>(resolve => { observed = resolve; });
@@ -263,20 +264,20 @@ export class PiSessionDriver implements AgentSessionDriver {
     } catch (error) {
       if (error instanceof JsonlRpcError || error instanceof JsonlRpcWriteError) {
         if (turn.steer === pending) delete turn.steer;
-        throw new Error(`Pi 未接受引导：${describe(error)}`);
+        throw new DriverSteerError(`Pi 未接受引导：${describe(error)}`, 'not_sent');
       }
-      throw new Error('无法确认 Pi 是否收到引导，未自动重发');
+      throw new DriverSteerError('无法确认 Pi 是否收到引导，未自动重发', 'unknown');
     }
     if (reply.disposition === 'handled') {
       if (turn.steer === pending) delete turn.steer;
-      throw new Error('Pi 扩展已处理指令，未作为模型引导送达');
+      throw new DriverSteerError('Pi 扩展已处理指令，未作为模型引导送达', 'not_sent');
     }
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       if (await Promise.race([receipt, new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false), 60_000); })])) {
         return { turnId: expectedTurnId };
       }
-      throw new Error('无法确认 Pi 已在本轮读取引导，未自动重发');
+      throw new DriverSteerError('无法确认 Pi 已在本轮读取引导，未自动重发', 'unknown');
     } finally {
       clearTimeout(timer);
     }

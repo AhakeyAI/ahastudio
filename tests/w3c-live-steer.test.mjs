@@ -4,6 +4,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
+import { DriverSteerError, isSteerDeliveryUnknown } from '../dist-electron/orchestration/agent-session-driver.js';
 import { dispatchSwarmTool, SwarmHttpServer } from '../dist-electron/swarm/swarm-http.js';
 import { SwarmService } from '../dist-electron/swarm/swarm-service.js';
 import { SwarmStore } from '../dist-electron/swarm/swarm-store.js';
@@ -12,7 +13,8 @@ import { delay, makeRepo, makeRuntime, McpToolError, rawCall, startMcp, tmpDir, 
 /**
  * A provider process whose turns stay open until the test calls `finish()`. Each turn reports a
  * provider turn id through `turn_started`. `steerMode`: 'ok' accepts steers for the running turn,
- * 'reject' throws, 'none' has no `steer` method at all.
+ * 'reject' throws an untyped error, 'not_sent' / 'unknown' throw a typed DriverSteerError, 'none'
+ * has no `steer` method at all. `steerGate` / `interruptGate` hold those calls until released.
  */
 class SteerableDriver {
   constructor(spec, steerMode, registry) {
@@ -31,8 +33,12 @@ class SteerableDriver {
     this.exitConfirmed = new Promise((resolve) => { this.confirmExit = () => { this.processExited = true; resolve(); }; });
     if (steerMode !== 'none') {
       this.steer = async (expectedTurnId, text) => {
+        this.steerCalls = (this.steerCalls ?? 0) + 1;
         await delay(5);
+        if (this.steerGate) await this.steerGate;
         if (steerMode === 'reject') throw new Error('turn cannot be steered');
+        if (steerMode === 'not_sent') throw new DriverSteerError('当前轮次已变化或无法接收引导，指令未发送', 'not_sent');
+        if (steerMode === 'unknown') throw new DriverSteerError('无法确认引导是否送达，未自动重发，请先核对会话', 'unknown');
         if (!this.current || this.current.turnId !== expectedTurnId) throw new Error('stale turn');
         this.steers.push({ expectedTurnId, text });
         return { turnId: expectedTurnId };
@@ -72,7 +78,10 @@ class SteerableDriver {
     this.spec.events.onTurnCompleted(turn.turnKey, { turnId: turn.turnId, stopReason: 'completed', finalText, diff: null, usage: null, error: null });
   }
 
-  async interrupt() { return false; }
+  async interrupt() {
+    if (this.interruptGate) await this.interruptGate;
+    return false;
+  }
   async waitForIdle() { return true; }
   read() { return null; }
   redactText(text) { return text; }
@@ -224,6 +233,85 @@ test('the Orchestrator instructions and SendMessage schema teach steer', async (
   assert.match(buildWorkstreamOrchestratorInstructions(rt.store.getWorkstream(rt.ws.id), {}), /SendMessage\(sessionId, message, steer=true\)/);
 });
 
+test('isSteerDeliveryUnknown: typed certainty first, wording fallback for untyped errors', () => {
+  assert.equal(isSteerDeliveryUnknown(new DriverSteerError('x', 'unknown')), true);
+  assert.equal(isSteerDeliveryUnknown(new DriverSteerError('无法确认引导是否送达，未自动重发', 'not_sent')), false);
+  assert.equal(isSteerDeliveryUnknown(new Error('无法确认 Claude 是否收到引导，未自动重发')), true);
+  assert.equal(isSteerDeliveryUnknown(new Error('无法确认 Pi 已在本轮读取引导，未自动重发')), true);
+  assert.equal(isSteerDeliveryUnknown(new Error('Claude 当前无法接收新的引导，指令未发送')), false);
+  assert.equal(isSteerDeliveryUnknown(new Error('turn cannot be steered')), false);
+  assert.equal(isSteerDeliveryUnknown(null), false);
+});
+
+test('SendMessage(steer=true) with an unknown steer outcome never re-queues the message', async (t) => {
+  const rt = await makeSteerWorkstream(t, { maybe: 'unknown' });
+  const driver = await rt.spawnRunning('maybe');
+  const res = await rt.orch.call('SendMessage', { sessionId: 'maybe', message: 'only once please', steer: true });
+  assert.equal(res.delivered, 'steer_unknown');
+  assert.equal(res.to, 'maybe');
+  assert.match(res.note, /未自动重发/);
+  assert.match(res.error, /无法确认/);
+  const agent = agentByHandle(rt.store, rt.ws.id, 'maybe');
+  assert.equal(rt.service.runner.queuedMessages(agent.id), 0);
+  assert.ok(rt.store.listBoardEvents(rt.ws.id).some((e) => e.kind === 'agent-message' && e.summary.includes('only once please')));
+  driver.finish();
+  await rt.waitIdle('maybe');
+  await delay(150);
+  assert.equal(driver.prompts.length, 1, 'no second turn re-sends a possibly delivered steer');
+});
+
+test('SendMessage(steer=true) with a typed not_sent refusal still falls back to the queue', async (t) => {
+  const rt = await makeSteerWorkstream(t, { refused: 'not_sent' });
+  const driver = await rt.spawnRunning('refused');
+  const res = await rt.orch.call('SendMessage', { sessionId: 'refused', message: 'deliver me later', steer: true });
+  assert.equal(res.delivered, 'queued');
+  assert.equal(res.steerFallbackReason, 'steer_rejected');
+  driver.finish();
+  await waitFor(() => driver.prompts.length === 2, { label: 'not_sent message delivered' });
+  assert.match(driver.prompts[1], /deliver me later/);
+});
+
+test('SendMessage(steer=true) never overtakes queued messages and skips agents waiting on the person', async (t) => {
+  const rt = await makeSteerWorkstream(t);
+  const driver = await rt.spawnRunning('fifo');
+  assert.equal((await rt.orch.call('SendMessage', { sessionId: 'fifo', message: 'first' })).delivered, 'queued');
+  const res = await rt.orch.call('SendMessage', { sessionId: 'fifo', message: 'second', steer: true });
+  assert.equal(res.delivered, 'queued');
+  assert.equal(res.steerFallbackReason, 'queue_non_empty');
+  assert.equal(driver.steerCalls ?? 0, 0);
+  driver.finish();
+  await waitFor(() => driver.prompts.length === 2, { label: 'queued turn' });
+  assert.ok(driver.prompts[1].indexOf('first') < driver.prompts[1].indexOf('second'), 'FIFO order kept');
+
+  const agent = agentByHandle(rt.store, rt.ws.id, 'fifo');
+  rt.store.updateAgent(rt.ws.id, agent.id, { waitingOn: 'ask-user' });
+  const waiting = await rt.orch.call('SendMessage', { sessionId: 'fifo', message: 'third', steer: true });
+  assert.equal(waiting.delivered, 'queued');
+  assert.equal(waiting.steerFallbackReason, 'waiting_on_user');
+  assert.equal(driver.steerCalls ?? 0, 0);
+});
+
+test('SendMessage(steer=true) leaves no board event when the fallback queue refuses the message', async (t) => {
+  const rt = await makeSteerWorkstream(t, { busy: 'not_sent' });
+  const driver = await rt.spawnRunning('busy');
+  let releaseSteer;
+  let releaseInterrupt;
+  driver.steerGate = new Promise((resolve) => { releaseSteer = resolve; });
+  driver.interruptGate = new Promise((resolve) => { releaseInterrupt = resolve; });
+  const agent = agentByHandle(rt.store, rt.ws.id, 'busy');
+  const sending = rt.orch.call('SendMessage', { sessionId: 'busy', message: 'ghost message', steer: true }).then(() => null, (error) => error);
+  await waitFor(() => driver.steerCalls === 1, { label: 'steer in flight' });
+  const interrupting = rt.orch.call('InterruptAgent', { sessionId: 'busy' }).catch(() => undefined);
+  await waitFor(() => rt.service.runner.lifecycleHold(agent.id), { label: 'interrupt holds the agent' });
+  releaseSteer();
+  const error = await sending;
+  assert.ok(error instanceof McpToolError, 'the refused fallback is reported to the caller');
+  assert.equal(error.data?.reason, 'lifecycle_busy');
+  assert.ok(!rt.store.listBoardEvents(rt.ws.id).some((e) => e.summary?.includes('ghost message')), 'no phantom board event');
+  releaseInterrupt();
+  await interrupting;
+});
+
 // Swarm post_message(steer=true) ----------------------------------------------------------------
 
 async function makeSteerSwarm(t, { modes = {}, onMemberRequest } = {}) {
@@ -270,6 +358,7 @@ test('post_message(steer=true) steers a running member with the unread posts up 
   assert.deepEqual(res.steered, ['worker']);
   assert.deepEqual(res.queued, []);
   assert.deepEqual(res.steerFallback, []);
+  assert.deepEqual(res.steerUnknown, []);
   assert.ok(Number.isSafeInteger(res.seq) && Array.isArray(res.woke), 'existing post_message fields stay');
   assert.equal(driver.steers.length, 1);
   assert.equal(driver.steers[0].expectedTurnId, 'prov-1');
@@ -318,6 +407,32 @@ test('post_message(steer=true) falls back to the normal wake for idle, non-steer
     await waitFor(() => driver.prompts.length === 2, { label: `${driver.spec.memberName} gets the post after its turn` });
     assert.equal(driver.prompts[1].split('change course').length - 1, 1, 'delivered exactly once');
   }
+});
+
+test('post_message(steer=true) with an unknown steer outcome never re-delivers the post, while not_sent falls back', async (t) => {
+  const sw = await makeSteerSwarm(t, { modes: { maybe: 'unknown', refused: 'not_sent' } });
+  const maybe = await sw.addRunning('maybe');
+  const refused = await sw.addRunning('refused');
+  const res = await dispatchSwarmTool(sw.service, sw.coordinator, 'post_message', { text: '@maybe @refused pivot now', steer: true });
+  assert.deepEqual(res.steered, []);
+  assert.deepEqual(res.steerUnknown.map((u) => u.name), ['maybe']);
+  assert.match(res.steerUnknown[0].error, /无法确认/);
+  assert.deepEqual(res.queued, ['refused'], 'an unknown outcome is not reported as queued');
+  assert.deepEqual(res.steerFallback, [{ name: 'refused', reason: 'steer_rejected' }]);
+  assert.ok(!sw.member('maybe').pendingWakeSeqs.includes(res.seq), 'the possibly delivered seq is not restored');
+  assert.ok(sw.member('maybe').lastSeenSeq >= res.seq);
+  assert.ok(sw.member('refused').pendingWakeSeqs.includes(res.seq));
+
+  maybe.finish();
+  refused.finish();
+  await waitFor(() => refused.prompts.length === 2, { label: 'refused member gets the post normally' });
+  assert.match(refused.prompts[1], /pivot now/);
+  await sw.waitWaiting('maybe');
+  await delay(150);
+  assert.equal(maybe.prompts.length, 1, 'no new turn re-sends the post');
+  sw.service.postMessage(sw.coordinator, { text: '@maybe later work' });
+  await waitFor(() => maybe.prompts.length === 2, { label: 'later turn' });
+  assert.doesNotMatch(maybe.prompts[1], /pivot now/);
 });
 
 test('post_message(steer=true) from a member degrades to a normal wake', async (t) => {

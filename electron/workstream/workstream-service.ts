@@ -799,31 +799,47 @@ export class WorkstreamService {
     }
     if (newTask && newTask.id !== agent.taskId) agent = this.assignTask(ws.id, agent, newTask, from);
     else if (newTask && newTask.status === 'todo') this.tasks.updateTask(ws.id, newTask.id, { status: 'in_progress' });
-    this.store.appendBoardEvent(ws.id, {
-      kind: 'agent-message', from, to: [agent.handle], taskId: agent.taskId,
-      summary: `${revived ? '（复活）' : ''}${acknowledged ? '（核验后续做）' : ''}${excerpt(message, 7_900)}`,
-      refs: agent.taskId ? [{ type: 'task', value: agent.taskId }] : [],
-    });
+    // Recorded only once the message was taken (steered, possibly steered, or queued).
+    const recordBoardEvent = (): void => {
+      this.store.appendBoardEvent(ws.id, {
+        kind: 'agent-message', from, to: [agent.handle], taskId: agent.taskId,
+        summary: `${revived ? '（复活）' : ''}${acknowledged ? '（核验后续做）' : ''}${excerpt(message, 7_900)}`,
+        refs: agent.taskId ? [{ type: 'task', value: agent.taskId }] : [],
+      });
+    };
     const prefix = newTask ? `[from @${from}] [task ${newTask.id}: ${newTask.title}] ` : `[from @${from}] `;
     const body = `${prefix}${message}`;
     if (steer) {
       const steered = await this.runner.steerAgent(ws.id, agent.id, body);
       if (steered.outcome === 'steered') {
+        recordBoardEvent();
         const current = this.store.getAgent(ws.id, agent.id) ?? agent;
         return {
           delivered: 'steered', turnId: steered.turnId, to: agent.handle, agentId: agent.id, status: current.status, revived, acknowledged,
           ...(newTask ? { taskId: newTask.id } : {}),
         };
       }
+      if (steered.outcome === 'steer_unknown') {
+        // The text may already be in the running turn: re-sending it could deliver it twice.
+        recordBoardEvent();
+        return {
+          delivered: 'steer_unknown', to: agent.handle, agentId: agent.id, revived, acknowledged, error: steered.error,
+          note: '无法确认实时引导是否送达，未自动重发；请用 ReadAgentTranscript 确认对方是否收到。',
+          ...(newTask ? { taskId: newTask.id } : {}),
+        };
+      }
       // Nothing reached the running turn: queue it like a plain message (never lost, never doubled).
       const queued = this.runner.enqueueMessage(ws.id, agent.id, body);
+      recordBoardEvent();
+      const startsNow = steered.outcome === 'not_running' && this.runner.queuedMessages(agent.id) === 1;
       return {
-        delivered: steered.outcome === 'not_running' ? 'started' : 'queued', to: agent.handle, agentId: agent.id, status: queued.status, revived, acknowledged,
+        delivered: startsNow ? 'started' : 'queued', to: agent.handle, agentId: agent.id, status: queued.status, revived, acknowledged,
         ...(steered.outcome === 'fallback_queued' ? { steerFallbackReason: steered.reason } : {}),
         ...(newTask ? { taskId: newTask.id } : {}),
       };
     }
     const queued = this.runner.enqueueMessage(ws.id, agent.id, body);
+    recordBoardEvent();
     return {
       delivered: 'queued', to: agent.handle, agentId: agent.id, status: queued.status, revived, acknowledged,
       ...(newTask ? { taskId: newTask.id } : {}),

@@ -25,6 +25,24 @@ export type AgentSessionPolicy = 'read-only' | 'workspace-write' | 'full-auto';
  * the caller may deliver it another way; `unknown_acceptance` means it may be running and must not
  * be sent again.
  */
+/**
+ * A failed `steer`. `not_sent`: the provider never got the text, so the caller may deliver it
+ * another way. `unknown`: it may already be in the turn, so it must never be sent again.
+ */
+export class DriverSteerError extends Error {
+  constructor(message: string, public readonly certainty: 'not_sent' | 'unknown') {
+    super(message);
+    this.name = 'DriverSteerError';
+  }
+}
+
+/** Whether a failed `steer` may have reached the provider (untyped errors judged by their wording). */
+export function isSteerDeliveryUnknown(error: unknown): boolean {
+  if (error instanceof DriverSteerError) return error.certainty === 'unknown';
+  const message = error instanceof Error ? error.message : typeof error === 'string' ? error : '';
+  return /无法确认.*(?:引导|送达|收到)|未自动重发/u.test(message);
+}
+
 export type TurnDelivery =
   | { status: 'accepted' }
   | { status: 'not_accepted' | 'unknown_acceptance'; reason: string };
