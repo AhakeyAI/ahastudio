@@ -157,7 +157,7 @@ test('dispose returns after five seconds without releasing a live writer', async
   }
 });
 
-test('Swarm records one board notice for HEAD, main and sibling status changes during a turn', async t => {
+test('Swarm records one board notice for HEAD and main checkout status changes during a turn', async t => {
   const { service, store, swarm, coordinator, member, drivers } = await setup(t, 'claude');
   const repo = swarm.repoRootPath;
   const sibling = join(repo, '..', 'sibling');
@@ -174,8 +174,30 @@ test('Swarm records one board notice for HEAD, main and sibling status changes d
   const audit = await waitFor(() => store.getMember(member.id).lastBoundaryAudit);
   assert.match(audit, /HEAD/);
   assert.ok(audit.includes(repo.replaceAll('\\', '/')));
-  assert.ok(audit.includes(sibling.replaceAll('\\', '/')));
+  assert.ok(!audit.includes(sibling.replaceAll('\\', '/')), 'sibling worktree edits are not audited');
   assert.equal(store.listPosts(swarm.id).filter(p => p.text.includes('[回合审计]')).length, 1);
+});
+
+test('members editing only their own worktrees during a turn raise no boundary audit', async t => {
+  const { service, store, swarm, coordinator, member, drivers } = await setup(t, 'claude');
+  const second = await service.addMember(coordinator, { name: 'writer2', cli: 'claude', brief: 'inspect the repository' });
+  await waitFor(() => store.getMember(second.id).turnCount === 1, 'second member initial turn');
+  assert.equal(drivers.length, 2);
+  for (const [index, cwd] of [member.cwd, second.cwd].entries()) {
+    const driver = drivers[index];
+    const start = driver.startTurn.bind(driver);
+    driver.startTurn = input => {
+      writeFileSync(join(cwd, 'own-edit.txt'), `member ${index}`);
+      return start(input);
+    };
+  }
+  service.postMessage(coordinator, { text: '@writer inspect' });
+  service.postMessage(coordinator, { text: '@writer2 inspect' });
+  await waitFor(() => store.getMember(member.id).turnCount === 2 && store.getMember(second.id).turnCount === 2, 'both members finish their turns');
+  await waitFor(() => service.audits.size === 0, 'turn audits settle');
+  assert.equal(store.getMember(member.id).lastBoundaryAudit, undefined);
+  assert.equal(store.getMember(second.id).lastBoundaryAudit, undefined);
+  assert.equal(store.listPosts(swarm.id).filter(p => p.text.includes('[回合审计]')).length, 0);
 });
 
 test('a writable member whose driver lacks read-only support pauses instead of launching or reusing its writer', async (t) => {

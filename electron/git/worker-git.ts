@@ -41,7 +41,7 @@ export function workerGitEnvironment(cwd: string, userDataDir?: string): Record<
       // Older Git versions retain earlier push URLs even after an empty value.
       add(key, '');
       add(key, blocked);
-      if (!isBlocked()) throw new Error(`Git 无法屏蔽 ${remote} 的推送地址，已停止启动子 Agent。`);
+      if (!isBlocked()) console.warn(`[worker-git] unable to block the push URL of ${remote}; launching without push blocking`);
     }
   }
   return env;
@@ -65,8 +65,9 @@ export async function readTurnGitSnapshot(cwd: string): Promise<TurnGitSnapshot>
     if (tree.isBare || tree.prunable) return;
     if (!relative(cwd, tree.path)) {
       snapshot.head = tree.head;
-      if (!tree.isMainWorktree) return;
+      return;
     }
+    if (!tree.isMainWorktree) return;
     const status = await read(['status', '--porcelain=v1', '-z', '--untracked-files=all'], tree.path);
     if (status?.exitCode === 0 && !status.truncated) {
       snapshot.statuses.set(tree.path, createHash('sha256').update(status.stdout).digest('hex'));

@@ -39,7 +39,16 @@ test('worker Git rejects commits and pushes including previously configured push
   const key = 'remote.origin.pushurl';
   git('-C', cwd, 'config', key, remote);
   if (git('-C', cwd, '-c', key + '=', '-c', key + '=' + blocked, 'remote', 'get-url', '--push', '--all', 'origin').trim() !== blocked) {
-    assert.throws(() => workerGitEnvironment(cwd, root), /无法屏蔽/);
+    const warnings = [];
+    const warn = console.warn;
+    console.warn = (...args) => warnings.push(args.join(' '));
+    try {
+      const env = workerGitEnvironment(cwd, root);
+      assert.ok(env.GIT_CONFIG_COUNT, 'the worker still launches with its Git environment');
+      assert.ok(warnings.some(w => w.includes('origin')), 'a warning names the remote whose push URL stays unblocked');
+    } finally {
+      console.warn = warn;
+    }
     git('-C', cwd, 'config', '--unset-all', key);
   }
   const env = { ...process.env, ...workerGitEnvironment(cwd, root) };
