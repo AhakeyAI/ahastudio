@@ -50,6 +50,7 @@ export interface Settings {
   xfyunAsr?: XfyunAsrCredentials;
   xfyunAsrEncrypted?: string;
   orchestration?: OrchestrationSettings;
+  collaboration?: { hubUrl: string; ownerId?: string; enabled?: boolean };
   /** Agent permissions for terminals and new conversations (5-choice model); absent means Ask. */
   agentPermissions?: AgentPermissionsSettings;
 }

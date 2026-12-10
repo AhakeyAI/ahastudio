@@ -157,7 +157,7 @@ export function headlessWorkerCommand(cliId: 'claude' | 'antigravity' | 'grok'):
 
 export interface HeadlessWorkerDriverLaunchOptions {
   policy: AgentSessionPolicy;
-  mcp: AhaMcpServerSpec;
+  mcp?: AhaMcpServerSpec;
   allowSubWorkers?: boolean;
   resumeSessionId?: string;
   /** Developer/system instructions passed at process launch where supported (Claude `--append-system-prompt`). */

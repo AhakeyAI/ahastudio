@@ -132,6 +132,7 @@ export interface WorkstreamAgent {
   /** Non-null when role is 'swarm-member'. */
   swarmSessionId: string | null;
   swarmMemberId: string | null;
+  remoteTaskId?: string;
   providerSessionId: string | null;
   /** Sticky crash flag (I4): only a person ack or a matching `ackToken` clears it; archiving never does. */
   lastOutcomeUnknown: boolean;

@@ -276,6 +276,11 @@ export class AgentSessionManager {
     return [...this.sessions.values()].map((session) => structuredClone(session.info));
   }
 
+  getLivePid(id: string): number | undefined {
+    const driver = this.sessions.get(id)?.driver;
+    return driver?.alive ? driver.pid ?? undefined : undefined;
+  }
+
   getTimeline(id: string): WorkerTimelineSnapshot | null {
     return this.sessions.get(id)?.timeline.snapshot() ?? null;
   }

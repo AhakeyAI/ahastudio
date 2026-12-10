@@ -373,7 +373,7 @@ export class WorkstreamAgentRunner {
    * root without a worktree; writable agents need a bound repo and get their own Git worktree while
    * `isolateWritableTasks` is on (I1). Returns the store input; nothing is persisted here.
    */
-  async prepareAgent(workstream: Workstream, input: SpawnPlanInput): Promise<NewAgentInput> {
+  async prepareAgent(workstream: Workstream, input: SpawnPlanInput, remote = false): Promise<NewAgentInput> {
     const readOnly = input.role === 'listener' || input.readOnly === true;
     const cliId = String(input.cliId ?? '').trim();
     const policyCap = input.policyCap;
@@ -393,7 +393,7 @@ export class WorkstreamAgentRunner {
         : refusal.message);
     }
     const installed = this.deps.availableClis?.();
-    if (installed && !installed.includes(cliId)) throw new WorkstreamError('invalid_argument', `本机未安装或未启用 ${cliId}。`);
+    if (!remote && installed && !installed.includes(cliId)) throw new WorkstreamError('invalid_argument', `本机未安装或未启用 ${cliId}。`);
     const repoId = input.repoId === undefined ? workstream.primaryRepoId : input.repoId;
     const repo = repoId ? workstream.repos.find((r) => r.repoId === repoId) : undefined;
     if (repoId && !repo) throw new WorkstreamError('invalid_argument', `仓库未绑定：${repoId}`);
@@ -406,7 +406,7 @@ export class WorkstreamAgentRunner {
     if (!repo) {
       throw new WorkstreamError('invalid_argument', '可写 task-agent 需要绑定仓库（repoId）；只产出共享文档的任务请用 readOnly=true。');
     }
-    if (!workstream.autonomy.isolateWritableTasks) return base;
+    if (remote || !workstream.autonomy.isolateWritableTasks) return base;
     const placed = await (this.deps.createWorktree ?? defaultWorktreeFactory)({ repoRootPath: repo.rootPath, handle: input.handle, taskId: input.taskId ?? null });
     return {
       ...base, workspaceMode: 'worktree', cwd: placed.cwd, worktreePath: placed.worktreePath, branch: placed.branch,

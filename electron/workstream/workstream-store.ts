@@ -200,6 +200,7 @@ export type WorkstreamAgentPatch = Partial<Pick<WorkstreamAgent,
   | 'renamedByUser'
   | 'status'
   | 'waitingOn'
+  | 'remoteTaskId'
   | 'cliId'
   | 'model'
   | 'effort'
@@ -468,6 +469,7 @@ export class WorkstreamStore {
         anyChanged = true;
       }
       for (const agent of state.agents.values()) {
+        if (agent.remoteTaskId) continue;
         let changed = false;
         if (agent.status === 'running') {
           agent.lastOutcomeUnknown = true;

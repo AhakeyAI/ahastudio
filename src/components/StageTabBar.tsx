@@ -34,6 +34,7 @@ const ICON_MAP: Record<StageWindowType, typeof Globe> = {
   terminal: Terminal,
   file: FileText,
   'agent-session': MessagesSquare,
+  'remote-worker': MessagesSquare,
 };
 
 const matchesQuery = (text: string, query: string) => text.toLowerCase().includes(query.trim().toLowerCase());

@@ -1,0 +1,134 @@
+const { app, BrowserWindow } = require('electron');
+const { join } = require('node:path');
+const { createConnection } = require('node:net');
+const { createInterface } = require('node:readline');
+const { once } = require('node:events');
+
+async function run() {
+  const profile = process.argv[2];
+  app.setPath('userData', profile);
+  app.on('window-all-closed', () => {});
+  await app.whenReady();
+  const { CollaborationService } = await import('../../dist-electron/collaboration/service.js');
+  const { DevicePeerManager } = await import('../../dist-electron/collaboration/device-peer-manager.js');
+  const { WebRtcBridgeHost } = await import('../../dist-electron/collaboration/webrtc-bridge-host.js');
+  const { RemoteWorkerHost } = await import('../../dist-electron/collaboration/remote-worker-host.js');
+  const { RemoteSwarmDispatch } = await import('../../dist-electron/collaboration/remote-swarm-dispatch.js');
+  const { appendFile } = require('node:fs/promises');
+  const bridge = new WebRtcBridgeHost();
+  let broken = false;
+  const open = bridge.open.bind(bridge);
+  bridge.open = (...args) => {
+    if (broken) throw new Error('Test bridge is disabled');
+    return open(...args);
+  };
+  const peers = new DevicePeerManager(bridge, join(profile, 'collaboration', 'webrtc-debug.log'));
+  const incoming = [];
+  peers.onControl((id, bytes) => incoming.push({ id, data: Buffer.from(bytes).toString('base64') }));
+  let metricsRequests = 0;
+  let mailboxWrites = 0;
+  let burnedBundles = 0;
+  let bundleWrites = 0;
+  const service = new CollaborationService({
+    userData: profile,
+    allowLoopback: true,
+    bundleRoot: join(profile, 'repositories'),
+    devicePeers: peers,
+    workstreamWorker: true,
+    github: async () => { throw new Error('GitHub CLI is disabled in the local fixture'); },
+    listAgents: () => [{ agentId: 'codex', backendId: 'codex', available: true, executionModes: ['worker'] }],
+    async fetch(url, options) {
+      if (String(url).endsWith('/commands') && typeof options?.body === 'string' &&
+          JSON.parse(options.body).action === 'device.metrics') metricsRequests++;
+      if (String(url).endsWith('/mailbox/send') && options?.method === 'POST') mailboxWrites++;
+      if (String(url).endsWith('/git-bundles') && options?.method === 'POST') bundleWrites++;
+      const response = await fetch(url, options);
+      if (/\/git-bundles\/[^/]+\/ack$/.test(String(url)) && response.ok) burnedBundles++;
+      return response;
+    },
+  });
+  const dispatch = new RemoteSwarmDispatch(service, join(profile, 'reviews'), () => true);
+  const workers = new RemoteWorkerHost(service, join(profile, 'workers'), cli => cli === 'codex', (_cli, cwd, _permission, events) => {
+    let stopped = false;
+    return {
+      provider: 'codex',
+      get alive() { return !stopped; },
+      get processExited() { return stopped; },
+      open: async () => 'fixture-session',
+      redactText: value => value,
+      async startTurn({ turnKey, prompt }) {
+        setImmediate(() => void (async () => {
+          try {
+            if (prompt.startsWith('Second turn')) {
+              const blocked = await events.onRequest(turnKey, { kind: 'approval', method: 'item/commandExecution/requestApproval',
+                toolInput: 'git merge HEAD', command: 'git merge HEAD', cwd, signal: new AbortController().signal });
+              if (blocked.decision !== 'decline') throw new Error('Fixture attempted a host-owned Git action');
+              const approval = await events.onRequest(turnKey, { kind: 'approval', method: 'item/commandExecution/requestApproval',
+                toolInput: 'git status --short', command: 'git status --short', cwd, signal: new AbortController().signal });
+              if (approval.decision !== 'accept') throw new Error('Fixture approval was not accepted');
+              const question = await events.onRequest(turnKey, { kind: 'question', method: 'fixture.question', toolInput: '',
+                questions: [{ id: 'confirm', header: 'Confirm', prompt: 'Continue?', allowOther: true, options: [] }],
+                signal: new AbortController().signal });
+              if (question.answers?.confirm?.[0] !== 'yes') throw new Error('Fixture question had no answer');
+            }
+            await appendFile(join(cwd, 'remote.txt'), prompt + '\n');
+            events.onTimeline(turnKey, { type: 'item', item: { id: turnKey, kind: 'message', role: 'assistant', status: 'completed', text: prompt } });
+            events.onTurnCompleted(turnKey, { turnId: turnKey, stopReason: 'completed', finalText: prompt });
+          } catch (error) {
+            events.onTurnCompleted(turnKey, { turnId: turnKey, stopReason: 'error', error: error.message });
+          }
+        })());
+        return { status: 'accepted' };
+      },
+      async close() { stopped = true; events.onExit(); },
+    };
+  });
+  const cases = {
+    connect: (...args) => service.connect(...args),
+    disconnect: () => service.disconnect(),
+    getStatus: () => service.getStatus(),
+    webrtcPath: id => service.getPeerPath(id),
+    bridgeWindows: () => BrowserWindow.getAllWindows().length,
+    sendPeerControl: (id, data) => peers.sendControl(id, Buffer.from(data, 'base64')),
+    receivePeerControl: () => incoming.shift(),
+    dataSocketOpen: () => service.connection?.relay?.ready === true,
+    watch: target => service.deviceMetrics.watch(target),
+    latest: id => service.deviceMetrics.latest(id),
+    metricsRequests: () => metricsRequests,
+    breakBridge() { broken = true; bridge.close(); },
+    configureDevice: active => service.configuration.configureDevice(active),
+    supportsWorker: peer => service.supportsWorkstreamWorker(peer),
+    dispatch: input => dispatch.dispatch(input),
+    task: id => service.getTask(id),
+    timeline: id => dispatch.timeline(id),
+    runtime: id => service.getPeerWorkerRuntime(id),
+    reply: (taskId, attemptId, reply) => service.sendPeerWorkerRuntime(taskId, attemptId, 'worker.runtime.reply', { reply }),
+    relayCounts: () => ({ mailboxWrites, burnedBundles }),
+    bundleWrites: () => bundleWrites,
+    projects: () => service.getSnapshot()?.entities.project ?? [],
+    authorize: (id, cwd) => service.configuration.authorizeProject(id, cwd, true, true),
+    supplement: (id, text) => dispatch.operate(id, 'supplement', undefined, text),
+    release: (taskId, attemptId) => service.send('task.control', { taskId, attemptId, operation: 'release' }),
+    stop: id => dispatch.operate(id, 'stop'),
+  };
+  const socket = createConnection(Number(process.argv[3]), '127.0.0.1');
+  await once(socket, 'connect');
+  const send = value => socket.write(JSON.stringify(value) + '\n');
+  send({ ready: true });
+  try {
+    for await (const line of createInterface({ input: socket })) {
+      const { id, method, args } = JSON.parse(line);
+      try {
+        if (!Object.hasOwn(cases, method)) throw new Error('Unknown fixture operation');
+        send({ id, value: await cases[method](...args) });
+      } catch (error) {
+        send({ id, error: String(error.message), status: error.status, code: error.code });
+      }
+    }
+  } finally {
+    await Promise.all([workers.close(), dispatch.close()]);
+    await service.close();
+    app.quit();
+  }
+}
+void run().catch(error => { console.error(error); app.exit(1); });

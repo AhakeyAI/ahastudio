@@ -37,6 +37,7 @@ const TOOL_DEFS = {
         model: { type: 'string' },
         effort: { type: 'string' },
         readOnly: { type: 'boolean' },
+        remoteDeviceId: { type: 'string', description: 'Optional deviceId from swarm(action="status").remoteDevices.devices. Check its agents and availableSlots before dispatch.' },
         workspace: { type: 'string', enum: ['worktree', 'inherit'] },
         inheritFrom: { type: 'string' },
         policy: { type: 'string', enum: ['workspace-write', 'full-auto'], description: 'add: lower this writer below the Swarm ceiling (the coordinator conversation\'s tier); never above it.' },

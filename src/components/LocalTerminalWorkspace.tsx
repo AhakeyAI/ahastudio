@@ -85,6 +85,8 @@ import { overlayShortcutAction, resolveWorkspaceShortcut, shortcutFocusContext, 
 import type { Workstream } from '../types';
 import { timelineSnapshotStore } from '../lib/timeline-snapshot-store';
 import { TipButton } from './workspace/TipButton';
+import { RunningDeviceResources } from './RunningDeviceResources';
+import { remotePathLabels } from './RemoteTerminalStage';
 import { WorkspaceRightPanelHost } from './workspace/WorkspaceRightPanelHost';
 import { WorkspaceSidebar } from './workspace/WorkspaceSidebar';
 import { WorkspaceStage, type TerminalStageActions } from './workspace/WorkspaceStage';
@@ -189,7 +191,26 @@ export function LocalTerminalWorkspace({
   const workstreamSnapshot = workstreamState.snapshot;
   const activeWorkstream = workstreamSnapshot?.workstreams.find((ws) => ws.id === workstreamSnapshot.activeWorkstreamId) ?? null;
   // CLI tabs (terminals, conversations) and main-stage file / diff previews; legacy file tabs stay hidden.
-  const windows = stage.windows.filter((win) => win.localCliId || isStagePreviewWindow(win));
+  const windows = stage.windows.filter((win) => win.localCliId || win.remote || isStagePreviewWindow(win));
+  const watchesRemoteTabs = windows.some(win => win.type === 'remote-worker' && win.remote && !win.remote.released);
+  useEffect(() => {
+    const collaboration = window.vibeMeet?.collaboration;
+    if (!watchesRemoteTabs || !collaboration) return;
+    let active = true;
+    let timer: ReturnType<typeof setTimeout>;
+    const refresh = async () => {
+      try {
+        const rows = await collaboration.listRemoteTasks();
+        if (active && Array.isArray(rows)) {
+          for (const row of rows) stageWindowStore.setRemoteStatus(row.dispatchId, row.ended, row.released);
+        }
+      } finally {
+        if (active) timer = setTimeout(() => void refresh().catch(() => {}), 800);
+      }
+    };
+    void refresh().catch(() => {});
+    return () => { active = false; clearTimeout(timer); };
+  }, [watchesRemoteTabs]);
   const windowLineage = buildSidebarWindowLineage(windows, defaultCwd);
   const effectiveFolderByWinId = new Map(
     windowLineage.map((item) => [item.win.id, item.effectiveFolder]),
@@ -201,7 +222,8 @@ export function LocalTerminalWorkspace({
     cwd ?? (activeGlobalWin ? windowFolder(activeGlobalWin) : undefined) ?? defaultCwd;
   // Each project folder owns the CLIs opened in it plus child workers spawned beneath them.
   const folderLineage = filterLineageForFolder(windowLineage, selectedCwd);
-  const folderWindows = folderLineage.map((item) => item.win);
+  const folderWindows = folderLineage.map((item) => item.win).filter(win =>
+    !win.remote || Boolean(selectedCwd && isSamePath(win.remote.projectRoot, selectedCwd)));
   const lastActiveByFolder = useRef(new Map<string, string>());
   const navNonceRef = useRef(0);
   const rememberedId = selectedCwd ? lastActiveByFolder.current.get(selectedCwd.toLowerCase()) : undefined;
@@ -998,7 +1020,7 @@ export function LocalTerminalWorkspace({
   }), []);
   const getLeafCount = useCallback((windowId: string) => stageWindowStore.getWindowLeafIds(windowId).length, []);
   // Every conversation / terminal tab across folders; switching folders keeps the others retained.
-  const stageWindows = windows.filter((win) => win.type === 'agent-session' || win.type === 'terminal' || win.type === 'file');
+  const stageWindows = windows.filter((win) => win.type === 'agent-session' || win.type === 'terminal' || win.type === 'file' || win.type === 'remote-worker');
   const sidebarToggleLabel = `${sidebar ? '收起侧栏' : '展开侧栏'} (${formatShortcut(['Mod', 'B'])})`;
   const activeSessionId = activeIsSession ? active?.workerId : undefined;
 
@@ -1080,7 +1102,10 @@ export function LocalTerminalWorkspace({
         activeWindowId={active?.id ?? null}
         onSelect={selectTab}
         onClose={closeTab}
-        renderTabBadge={(win) => (isPtyStageWindow(win) ? <AgentStatusBadge status={windowAgentStatus(win)} /> : null)}
+        renderTabBadge={(win) => win.remote
+          ? <span className="device-resource-badge" title={win.remote.detail}>{win.remote.ended
+            ? win.remote.released ? '已释放' : '已结束' : win.remote.path ? remotePathLabels[win.remote.path] : '连接中'}</span>
+          : isPtyStageWindow(win) ? <AgentStatusBadge status={windowAgentStatus(win)} /> : null}
         {...(selectedCwd && window.vibeMeet?.agentSessions?.history ? { onOpenHistory: () => { dismissOverlay(); setHistoryOpen(true); } } : {})}
         onNewConversation={() => openNewConversation(lastNewConversationTab(), { cwd: selectedCwd })}
         onCreate={(type, opts) => {
@@ -1115,6 +1140,8 @@ export function LocalTerminalWorkspace({
       />
       <WorkspaceRightPanelHost
         open={rightPanel}
+        resources={<RunningDeviceResources win={active} ptyId={activePtyId}
+          remoteTaskId={active?.remote?.taskId} ended={active?.remote?.ended === true} />}
         swarmRequest={swarmRequest}
         onConsumeSwarmRequest={consumeSwarmRequest}
         workstreamNavRequest={workstreamNavRequest}
@@ -1138,7 +1165,7 @@ export function LocalTerminalWorkspace({
 
       <WorkspaceStage
         windows={stageWindows}
-        activeId={active && (activeIsSession || activeIsPreview || activeLeafId) ? active.id : null}
+        activeId={active && (activeIsSession || activeIsPreview || active.remote || activeLeafId) ? active.id : null}
         overlayOpen={overlayOpen}
         searchOpen={searchOpen}
         getActiveLeafId={stage.getActiveLeafId}

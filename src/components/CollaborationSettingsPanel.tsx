@@ -1,0 +1,202 @@
+import { useEffect, useState } from 'react';
+import type { FormEvent } from 'react';
+import type { CollaborationSettingsView } from '../types';
+
+const devicePaths = { 'lan-direct': '局域网直连', 'p2p-direct': 'P2P 直连', 'hub-ws-relay': 'Hub 中继' };
+
+export function CollaborationSettingsPanel() {
+  const api = window.vibeMeet.collaboration;
+  const orchestrationSettings = window.vibeMeet.orchestrationSettings;
+  const [view, setView] = useState<CollaborationSettingsView>();
+  const [defaultCrossDevice, setDefaultCrossDevice] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [recoveryCode, setRecoveryCode] = useState('');
+  const [registering, setRegistering] = useState(false);
+  const [copyStatus, setCopyStatus] = useState('');
+  const [allowOriginApproval, setAllowOriginApproval] = useState(false);
+  useEffect(() => {
+    let current = true;
+    const refresh = () => void api.getState().then(value => {
+      if (current) setView(value);
+    }, () => {});
+    refresh();
+    const timer = setInterval(refresh, 1000);
+    return () => { current = false; clearInterval(timer); };
+  }, [api]);
+
+  useEffect(() => {
+    if (!orchestrationSettings) return;
+    const refresh = () => void orchestrationSettings.get().then(
+      settings => setDefaultCrossDevice(settings.defaultCrossDevice === true),
+      failure => setError(failure instanceof Error ? failure.message : String(failure)),
+    );
+    refresh();
+    return orchestrationSettings.onChanged(refresh);
+  }, [orchestrationSettings]);
+
+  async function run(operation: () => Promise<CollaborationSettingsView | undefined>) {
+    setBusy(true);
+    setError('');
+    try {
+      const updatedView = await operation();
+      if (updatedView) setView(updatedView);
+    }
+    catch (failure) { setError(failure instanceof Error ? failure.message : String(failure)); }
+    finally { setBusy(false); }
+  }
+
+  function authenticate(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const data = new FormData(form);
+    const password = String(data.get('password') ?? '');
+    if (registering && password !== data.get('confirmPassword')) {
+      setError('两次输入的密码不一致。');
+      return;
+    }
+    const passwordInput = form.elements.namedItem('password') as HTMLInputElement;
+    passwordInput.value = '';
+    const input = { hubUrl: String(data.get('hubUrl') ?? ''), login: String(data.get('login') ?? ''), password };
+    if (!registering) {
+      void run(() => api.signIn(input));
+      return;
+    }
+    (form.elements.namedItem('confirmPassword') as HTMLInputElement).value = '';
+    void run(async () => {
+      const result = await api.registerAccount(input);
+      setRegistering(false);
+      setCopyStatus('');
+      setRecoveryCode(result.recoveryCode);
+      setError(result.connectionError ?? '');
+      return result.view;
+    });
+  }
+
+  async function copyRecoveryCode() {
+    try {
+      await navigator.clipboard.writeText(recoveryCode);
+      setCopyStatus('恢复码已复制。');
+    } catch {
+      setCopyStatus('复制失败，请选中恢复码后手动复制。');
+    }
+  }
+
+  if (!view) return <p role="status">正在读取协作状态…</p>;
+  const localProjects = view.projects.filter(project => project.provider === 'none');
+  return (
+    <div className="settings-panel">
+      <div className="settings-panel-heading"><h2>跨设备协作</h2></div>
+      {orchestrationSettings && <section className="settings-card">
+        <label>
+          <input type="checkbox" checked={defaultCrossDevice} disabled={busy} onChange={event => {
+            const enabled = event.target.checked;
+            void run(async () => {
+              const result = await orchestrationSettings.set({ defaultCrossDevice: enabled });
+              if (!result.ok) throw new Error(result.error);
+              setDefaultCrossDevice(result.settings.defaultCrossDevice === true);
+              return undefined;
+            });
+          }} /> 允许派发到远端设备
+        </label>
+      </section>}
+      <section className="settings-card">
+        <div className="settings-row">
+          <div>
+            <h3>{view.status.loginRequired === 'register' ? '本机设备需要重新登录以登记设备' :
+              view.status.loginRequired === 'sign-in' ? '需要重新登录' :
+                view.status.connected ? 'Hub 已连接' :
+                  view.status.hubUnreachable ? 'Hub 未连接，正在重试' : 'Hub 未连接'}</h3>
+            {view.status.account && <p>{view.status.account.hubUrl}</p>}
+          </div>
+          {view.status.deviceId && <button className="settings-button" type="button" disabled={busy} onClick={() => void run(() => api.disconnect())}>断开连接</button>}
+        </div>
+        {(!view.status.account || view.status.loginRequired) && !recoveryCode && <form onSubmit={authenticate}>
+          <fieldset disabled={busy} className="collaboration-form">
+            <label>Hub 地址<input name="hubUrl" type="url" required defaultValue={view.configuredHubUrl} /></label>
+            <label>账号<input name="login" autoComplete="username" required /></label>
+            <label>密码<input name="password" type="password"
+              autoComplete={registering ? 'new-password' : 'current-password'} required /></label>
+            {registering && <label>确认密码<input name="confirmPassword" type="password" autoComplete="new-password" required /></label>}
+            <button className="settings-button is-primary" type="submit">{registering ? '注册并连接' : '登录并连接'}</button>
+            <button className="settings-button" type="button" onClick={(event) => {
+              const password = event.currentTarget.form?.elements.namedItem('password') as HTMLInputElement;
+              password.value = '';
+              setError('');
+              setRegistering(!registering);
+            }}>{registering ? '返回登录' : '注册账号'}</button>
+          </fieldset>
+        </form>}
+        {recoveryCode && <div className="collaboration-form">
+          <h3>请保存账号恢复码</h3>
+          <p>恢复码仅在本次注册后显示。请复制到密码管理器或受保护的备份中。</p>
+          <input aria-label="账号恢复码" value={recoveryCode} readOnly />
+          <button className="settings-button" type="button" onClick={() => void copyRecoveryCode()}>复制恢复码</button>
+          <button className="settings-button" type="button" onClick={() => setRecoveryCode('')}>已保存，关闭</button>
+          {copyStatus && <p role="status">{copyStatus}</p>}
+        </div>}
+      </section>
+      {view.status.deviceId && !view.status.loginRequired && <>
+        <section className="settings-card">
+          <div className="settings-row"><h3>在线接单设备</h3></div>
+          {view.remoteDevices.devices.length === 0 && <p>{view.remoteDevices.reason ?? '暂无在线接单设备。'}</p>}
+          {view.remoteDevices.devices.map(device => (
+            <div className="settings-row" key={device.deviceId}>
+              <div>
+                <h4>{device.name}</h4>
+                <p title={device.deviceId}>{device.deviceId.slice(0, 8)} · 在线 · {devicePaths[device.transportPath]}</p>
+                <p>可用槽位 {device.availableSlots}/{device.maxSlots} · {device.agents.join('、') || '暂无可用智能体'}</p>
+              </div>
+              <button className="settings-button" type="button" onClick={() => {
+                void navigator.clipboard.writeText(device.deviceId).catch(() => setError('无法复制设备 ID。'));
+              }}>复制 ID</button>
+            </div>
+          ))}
+        </section>
+        <section className="settings-card">
+          <div className="settings-row">
+            <h3>纯本地共享项目</h3>
+            <button type="button" className="settings-button" disabled={busy || !view.status.connected}
+              onClick={() => void run(() => api.prepareLocalProject())}>选择并准备目录</button>
+          </div>
+        </section>
+        <section className="settings-card">
+          <label>
+            <input type="checkbox" checked={view.acceptingTasks} disabled={busy} onChange={event => {
+              const acceptingTasks = event.target.checked;
+              void run(() => api.configureDevice({ acceptingTasks }));
+            }} /> 接受远端任务
+          </label>
+        </section>
+        {localProjects.length > 0 && <section className="settings-card">
+          <div className="settings-row"><h3>本地 Git 仓库授权</h3></div>
+          {localProjects.some(project => !project.binding?.authorized) && <label>
+            <input type="checkbox" checked={allowOriginApproval} disabled={busy}
+              onChange={event => setAllowOriginApproval(event.target.checked)} /> 允许发起设备回复原生审批和提问
+          </label>}
+          {localProjects.map(({ projectId, name, binding }) => {
+            const authorize = (useExisting: boolean) => void run(() =>
+              api.authorizeProject({ projectId, allowRemotePush: false, allowOriginApproval, useExisting }));
+            const disabled = busy || !view.status.connected;
+            return <div className="settings-row" key={projectId}>
+              <div>
+                <h4>{name}</h4>
+                {binding?.authorized && <p title={binding.path}>{binding.pending ? '授权待同步' : binding.path}</p>}
+              </div>
+              {binding?.authorized
+                ? <button className="settings-button" type="button" disabled={busy}
+                    onClick={() => void run(() => api.revokeProject(projectId))}>撤销授权</button>
+                : <div>
+                    <button className="settings-button" type="button" disabled={disabled}
+                      onClick={() => authorize(false)}>授权并同步</button>
+                    <button className="settings-button" type="button" disabled={disabled}
+                      onClick={() => authorize(true)}>选择已有仓库</button>
+                  </div>}
+            </div>;
+          })}
+        </section>}
+      </>}
+      {error && <p role="alert">{error}</p>}
+    </div>
+  );
+}

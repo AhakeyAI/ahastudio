@@ -9,7 +9,7 @@ import type { PersistedWorkspaceState } from '../types';
 import { decodeStagePreview, encodeStagePreview, stagePreviewIdentity, stagePreviewTitle, type StagePreview } from './stage-preview';
 import { collectLayoutLeafIdsInOrder, equalizePaneTree, findLeafInLayout, findNeighborLeafId, removeLeafFromLayout, setSplitRatioAtPath, splitLeafInLayout, type PaneLayoutNode, type PaneNavigateDirection, type SplitDirection, type SplitNodePath } from './terminal-pane-tree';
 
-export type StageWindowType = 'activity' | 'browser' | 'terminal' | 'file' | 'agent-session';
+export type StageWindowType = 'activity' | 'browser' | 'terminal' | 'file' | 'agent-session' | 'remote-worker';
 
 export interface StageWindowOptions {
   workerId?: string;
@@ -38,6 +38,18 @@ export interface StageWindow {
   id: string;
   type: StageWindowType;
   title: string;
+  remote?: {
+    dispatchId: string;
+    projectRoot: string;
+    taskId?: string;
+    ended?: boolean;
+    released?: boolean;
+    deviceId: string;
+    deviceName: string;
+    mode: 'headless' | 'pty';
+    path?: import('../../electron/collaboration/peer-data-channel').TransportPathKind;
+    detail?: string;
+  };
   browserTabId?: string;
   filePath?: string;
   /** Terminal: worker whose activity is displayed. Agent session: headless worker handle. */
@@ -159,6 +171,7 @@ class StageWindowStore {
     const api = typeof window !== 'undefined' ? window.vibeMeet?.workspaceState : undefined;
     if (!api || !this.hydrated) return;
     const windows = this.state.windows
+      .filter((w): w is StageWindow & { type: Exclude<StageWindowType, 'remote-worker'> } => w.type !== 'remote-worker')
       .filter((w) =>
         w.type === 'activity' ||
         (w.type === 'terminal' && Boolean(w.localCliId || w.shellId)) ||
@@ -227,7 +240,48 @@ class StageWindowStore {
     return collectLayoutLeafIdsInOrder(tree)[0] ?? win.id;
   }
 
+  async openRemoteWorker(title: string, target: NonNullable<StageWindow['remote']>) {
+    const id = 'remote-worker:' + target.dispatchId;
+    const existing = this.state.windows.find(win => win.id === id);
+    if (existing) {
+      this.update({ windows: this.state.windows.map(win => win.id === id
+        ? { ...win, title, remote: { ...win.remote, ...target,
+          deviceName: win.remote?.deviceName ?? target.deviceName } } : win) }, false);
+      await this.setActiveWindow(id);
+      return;
+    }
+    if (this.state.windows.find(win => win.id === this.state.activeWindowId)?.type === 'browser') {
+      await browserStore.setVisible(false);
+    }
+    this.update({
+      windows: [...this.state.windows, { id, type: 'remote-worker', title, cwd: target.projectRoot, remote: target }],
+      activeWindowId: id,
+    }, false);
+  }
+
+  setRemotePath(id: string, path: NonNullable<StageWindow['remote']>['path'], detail?: string) {
+    const win = this.state.windows.find(item => item.id === id);
+    if (!win?.remote || (win.remote.path === path && win.remote.detail === detail)) return;
+    const remote = { ...win.remote, path, detail };
+    this.update({ windows: this.state.windows.map(item => item.id === id ? { ...item, remote } : item) }, false);
+  }
+
+  setRemoteStatus(dispatchId: string, ended: boolean, released: boolean) {
+    const win = this.state.windows.find(item => item.remote?.dispatchId === dispatchId);
+    if (!win?.remote || (win.remote.ended === ended && win.remote.released === released)) return;
+    const remote = { ...win.remote, ended, released };
+    this.update({ windows: this.state.windows.map(item => item.id === win.id ? { ...item, remote } : item) }, false);
+  }
+
+  setRemoteName(id: string, deviceName: string) {
+    const win = this.state.windows.find(item => item.id === id);
+    if (!win?.remote || win.remote.deviceName === deviceName) return;
+    const remote = { ...win.remote, deviceName };
+    this.update({ windows: this.state.windows.map(item => item.id === id ? { ...item, remote } : item) }, false);
+  }
+
   async createWindow(type: StageWindowType, opts?: StageWindowOptions): Promise<void> {
+    if (type === 'remote-worker') return;
     if (type === 'activity') {
       await this.setActiveWindow(ACTIVITY_TAB_ID);
       return;

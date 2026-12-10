@@ -1,7 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { StringDecoder } from 'node:string_decoder';
 import { augmentedPath, resolveBinaryFromPath } from '../bin-resolve.js';
@@ -348,6 +348,7 @@ export function codexAppServerArgs(
 export function launchCodexPilot(options: {
   cwd: string;
   diagnostics?: boolean;
+  unattendedWorktree?: { gitCommonDir?: string };
   /**
    * Aha MCP wiring for an orchestration Worker or an orchestrating session; a plain session runs
    * without it. `requiredTool` must be listed before the thread is usable (default report_done) and
@@ -371,7 +372,12 @@ export function launchCodexPilot(options: {
   const entry = join(dirname(codex), 'node_modules', '@openai', 'codex', 'bin', 'codex.js');
   if (wrapper && !existsSync(entry)) throw new Error('Codex npm entry point was not found');
 
-  const args = codexAppServerArgs(node, options.mcp);
+  const unattended = options.unattendedWorktree;
+  const args = [
+    ...(unattended ? ['-c', 'projects={' + JSON.stringify(resolve(options.cwd)) + '={trust_level="trusted"}}',
+      ...(unattended.gitCommonDir ? ['--add-dir', unattended.gitCommonDir] : [])] : []),
+    ...codexAppServerArgs(node, options.mcp),
+  ];
   const env: NodeJS.ProcessEnv = { ...process.env, PATH: augmentedPath() };
   for (const key of Object.keys(env)) {
     if (key.toUpperCase().startsWith('AHA_')) delete env[key];

@@ -350,3 +350,36 @@ html.handheld .workspace-right-panel .wrp-target-trigger { height: auto; min-hei
 .wrp-stage-preview .wrp-composer { padding: 10px 14px; }
 .wrp-stage-preview .udiff-table, .wrp-stage-preview .wrp-code { font-size: var(--fs-meta); }
 .wrp-stage-missing { display: flex; flex: 1; flex-direction: column; align-items: center; justify-content: center; gap: 8px; color: var(--ink-muted); }
+
+.remote-terminal-stage { display: flex; flex-direction: column; height: 100%; min-height: 0; }
+
+.device-resource-card {
+  flex: none;
+  max-height: 45%;
+  overflow: auto;
+  padding: 8px 12px;
+  border-top: 1px solid var(--wrp-line, currentColor);
+  font-size: 12px;
+}
+.device-resource-card[data-ended="true"] { opacity: .65; }
+.device-resource-card button {
+  color: inherit;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+}
+.device-resource-load {
+  display: grid;
+  grid-template-columns: 28px 1fr 32px;
+  align-items: center;
+  gap: 8px;
+  margin-top: 5px;
+}
+.device-resource-badge { font-size: 10px; color: var(--wrp-muted); white-space: nowrap; }
+.remote-task-list { flex: none; overflow-y: auto; max-height: 24%; }
+.remote-task-row { display: flex; flex-shrink: 0; align-items: center; justify-content: space-between; gap: 6px; padding: 4px 8px; }
+.remote-task-summary { min-width: 0; display: flex; flex-direction: column; align-items: flex-start; }
+.remote-task-summary small { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.remote-terminal-stage .obp-terminal-canvas { flex: 1; min-height: 0; overflow: auto; }
+.remote-terminal-stage .obp-terminal-notice { padding: 6px 12px; }

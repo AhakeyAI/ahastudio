@@ -55,6 +55,7 @@ export async function dispatchSwarmTool(
         const member = await service.addMember(caller, {
           name: str(args.name) ?? '', cli: str(args.cli) ?? '', brief: str(args.brief) ?? '',
           model: str(args.model) ?? null, effort: str(args.effort) ?? null, readOnly: args.readOnly === true,
+          ...(str(args.remoteDeviceId) ? { remoteDeviceId: str(args.remoteDeviceId) } : {}),
           ...(args.workspace === 'inherit' || args.workspace === 'worktree' ? { workspace: args.workspace } : {}),
           ...(str(args.inheritFrom) ? { inheritFrom: str(args.inheritFrom) } : {}),
           ...(Array.isArray(args.channels) ? { channels: args.channels.map(String) } : {}),

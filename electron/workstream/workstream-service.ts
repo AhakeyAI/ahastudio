@@ -1,6 +1,7 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import type { WorkerTimelineChange, WorkerTimelineSnapshot } from '../orchestration/worker-timeline.js';
-import type { SwarmService } from '../swarm/swarm-service.js';
+import type { SwarmService, SwarmServiceDeps } from '../swarm/swarm-service.js';
+import { workerAutonomyTier } from '../orchestration/agent-permissions.js';
 import { AskUserQueue } from './ask-user-queue.js';
 import {
   DEFAULT_SPACE_DOC_READ_MAX_BYTES,
@@ -62,6 +63,7 @@ export interface WorkstreamServiceDeps {
   createWorktree?: WorktreeFactory;
   removeWorktree?: (agent: WorkstreamAgent, repoRootPath: string) => Promise<void>;
   availableClis?: () => readonly string[];
+  remote?: SwarmServiceDeps['remote'];
   /** Live timeline patches of standalone sub-agents (pushed to the renderer, coalesced). */
   onAgentTimelinePatch?: (change: WorkerTimelineChange) => void;
   /** Overrides the git-based outcome measurement (tests, remote hosts). */
@@ -251,7 +253,28 @@ export class WorkstreamService {
 
   /** A standalone sub-agent's live timeline (in-process only). */
   agentTimeline(agentId: string): WorkerTimelineSnapshot | null {
+    for (const ws of this.store.listWorkstreams()) {
+      const agent = this.store.getAgent(ws.id, agentId);
+      if (agent?.remoteTaskId) return this.deps.remote?.timeline(agent.remoteTaskId) ?? null;
+    }
     return this.runner.agentTimeline(agentId);
+  }
+
+  refreshRemoteAgents(): void {
+    if (!this.deps.remote) return;
+    for (const ws of this.store.listWorkstreams()) {
+      if (this.store.isWorkstreamReadOnly(ws.id)) continue;
+      for (const agent of this.store.listAgents(ws.id)) {
+        if (!agent.remoteTaskId) continue;
+        const state = this.deps.remote.status(agent.remoteTaskId);
+        if (!state.status) continue;
+        const status = state.status === 'offered' ? 'pending' :
+          state.status === 'received' || state.status === 'running' ? 'running' : 'idle';
+        if (status !== agent.status || state.text !== agent.lastTurnText) {
+          this.store.updateAgent(ws.id, agent.id, { status, lastTurnText: state.text });
+        }
+      }
+    }
   }
 
   /** Hooks for `new SwarmService({ ...deps, ...service.swarmHooks(downstream) })`; then call `attachSwarm`. */
@@ -489,13 +512,15 @@ export class WorkstreamService {
     // Pre-check the task before any worktree exists: present, open, writable.
     const task = taskId ? this.requireAssignableTask(ws.id, taskId, '派发') : null;
     const role = args.role === 'listener' ? 'listener' : 'task-agent';
+    const remoteDeviceId = str(args.remoteDeviceId);
+    if (remoteDeviceId && !this.deps.remote) throw new WorkstreamError('operation_rejected', '跨设备派发不可用。');
     const cliId = str(args.cli) ?? this.deps.availableClis?.()[0] ?? 'codex';
     const prepared = await this.runner.prepareAgent(ws, {
       role, title: str(args.title) ?? handle, handle, cliId, model: str(args.model) ?? null, effort: str(args.effort) ?? null,
       repoId: args.repoId === undefined ? task?.repoId ?? undefined : (str(args.repoId) ?? null), readOnly: args.readOnly === true,
       ...(args.policyCap !== undefined ? { policyCap: args.policyCap as 'workspace-write' | 'full-auto' } : {}),
       taskId,
-    });
+    }, remoteDeviceId !== undefined);
     let agent: WorkstreamAgent | null = null;
     try {
       // The worktree took time: the task may have been closed, deleted or become read-only meanwhile.
@@ -537,6 +562,25 @@ export class WorkstreamService {
       summary: `派发 @${agent.handle}（${agent.cliId}，${policy}${agent.worktreePath ? '，独立 worktree' : ''}）：${excerpt(brief, 400)}`,
       refs: agent.taskId ? [{ type: 'task', value: agent.taskId }] : [],
     });
+    if (remoteDeviceId && this.deps.remote) {
+      const tier = workerAutonomyTier(ws.autonomy.memberCeiling, agent);
+      const remoteTaskId = await this.deps.remote.dispatch({ memberId: agent.id, deviceId: remoteDeviceId,
+        cwd: agent.cwd, cli: agent.cliId, name: agent.handle, model: agent.model, effort: agent.effort,
+        brief: [
+          `Workstream: ${ws.title}. Agent: @${agent.handle}.`,
+          task ? `Task ${task.id}: ${task.title}.` : '',
+          brief,
+          'Work inside the assigned worktree. Leave changes uncommitted and summarize the result for review.',
+        ].filter(Boolean).join('\n\n'),
+        permission: { permissionMode: tier === 'autonomous' ? 'auto' : tier === 'accept-edits' ? 'accept-edits' : 'ask',
+          readOnly: tier === 'read-only' },
+      }).catch(error => {
+        this.store.updateAgent(ws.id, agent!.id, { status: 'idle', lastError: error instanceof Error ? error.message : String(error) });
+        throw error;
+      });
+      agent = this.store.updateAgent(ws.id, agent.id, { remoteTaskId, status: 'running' });
+      return { agentId: agent.id, handle: agent.handle, taskId: agent.taskId, remoteTaskId, status: agent.status, policy };
+    }
     const queued = this.runner.enqueueMessage(ws.id, agent.id, brief);
     return {
       agentId: agent.id, handle: agent.handle, role: agent.role, status: queued.status, cliId: agent.cliId, policy,
@@ -548,8 +592,13 @@ export class WorkstreamService {
   listAgents(caller: WorkstreamCaller, args: Record<string, unknown> = {}): Record<string, unknown> {
     const requests = this.runner.listPermissionRequests(caller.workstreamId);
     return {
+      remoteDevices: this.deps.remote?.listDevices?.() ?? { devices: [] },
       agents: this.store.listAgents(caller.workstreamId, { includeArchived: args.includeArchived === true })
-        .map((a) => workstreamAgentView(a, requests.filter((r) => r.agentId === a.id))),
+        .map((a) => {
+          const remote = a.remoteTaskId ? this.deps.remote?.status(a.remoteTaskId) : undefined;
+          return { ...workstreamAgentView(a, requests.filter((r) => r.agentId === a.id)),
+            ...(remote ? { remoteStatus: remote.status, lastTurnText: remote.text } : {}) };
+        }),
     };
   }
 
@@ -677,6 +726,13 @@ export class WorkstreamService {
     }
 
     this.store.assertWritable(ws.id);
+    if (target.remoteTaskId && this.deps.remote) {
+      if (target.archived || (args.taskId && args.taskId !== target.taskId)) {
+        throw new WorkstreamError('operation_rejected', '远端 Agent 已归档或不能转交给其他任务。');
+      }
+      await this.deps.remote.operate(target.remoteTaskId, 'supplement', undefined, `@${from}：${message}`);
+      return { delivered: 'queued', to: target.handle };
+    }
     const hold = this.runner.lifecycleHold(target.id);
     if (hold) throw new WorkstreamError('operation_rejected', `@${target.handle} 正在${hold}，请等它完成后再发消息。`, { reason: 'lifecycle_busy' });
     // Validate a task hand-over before anything changes (ack, revival, queue).
@@ -921,6 +977,10 @@ export class WorkstreamService {
         : `@${agent.handle} 属于嵌套 Swarm：请在 Swarm 看板上用 post_message 引导，或 swarm(action="kill")。`);
     }
     if (agent.archived) throw new WorkstreamError('operation_rejected', `@${agent.handle} 已归档，没有运行中的回合。`);
+    if (agent.remoteTaskId && this.deps.remote) {
+      await this.deps.remote.operate(agent.remoteTaskId, 'stop');
+      return { interrupted: true, via: 'remote', droppedMessages: 0, status: agent.status };
+    }
     const from = caller.role === 'user' ? 'user' : caller.handle;
     const result = await this.runner.interrupt(caller.workstreamId, agent.id, { reason: `interrupted by @${from}` });
     const after = this.store.getAgent(caller.workstreamId, agent.id) ?? agent;

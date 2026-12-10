@@ -66,13 +66,18 @@ import './agent-session-view.css';
 const DOCK_GAP = 16;
 const NO_QUESTIONS: NonNullable<AgentSessionInfo['pendingQuestions']> = [];
 
+import type { RemoteWorkerView, RuntimeReply } from '../../electron/collaboration/peer-worker-runtime';
+
 export function AgentSessionView({
   win,
+  remote,
   onNotify,
   hidden = false,
   interactive = !hidden,
 }: {
   win: StageWindow;
+  remote?: { view?: RemoteWorkerView; error?: string; ended: boolean; dispatchId: string;
+    reply(response: RuntimeReply): Promise<{ ok: boolean; error?: string }> };
   onNotify?: (message: string) => void;
   /** Retained by the workspace stage but not shown (another tab is active). */
   hidden?: boolean;
@@ -80,9 +85,11 @@ export function AgentSessionView({
   interactive?: boolean;
 }) {
   const [reloadKey, setReloadKey] = useState(0);
-  const { timeline, loading, error } = useWorkerTimeline(win.workerId, reloadKey);
+  const local = useWorkerTimeline(remote ? undefined : win.workerId, reloadKey);
+  const { timeline, loading, error } = remote ? { timeline: remote.view?.timeline ?? null,
+    loading: !remote.view && !remote.error, error: remote.error } : local;
   // A direct session belongs to the person at the keyboard; it has no dispatch, task, or report_done.
-  const direct = isStandaloneSession(win.workerId);
+  const direct = !remote && isStandaloneSession(win.workerId);
   const directSessions = useSyncExternalStore(agentSessionClient.subscribe, agentSessionClient.getSnapshot);
   const info = direct ? directSessions.find((entry) => entry.id === win.workerId) : undefined;
   const [nextPolicy, setNextPolicy] = useState<AgentSessionPolicy | null>(null);
@@ -104,7 +111,7 @@ export function AgentSessionView({
   );
   const activeTurn = activeTimelineTurn(timeline);
   const running = Boolean(activeTurn);
-  const alive = info?.status === 'idle' || info?.status === 'running' || resumable;
+  const alive = remote ? !remote.ended && remote.view?.active === true : info?.status === 'idle' || info?.status === 'running' || resumable;
   const cwd = info?.cwd ?? win.cwd ?? null;
   const approvals = useShallowStableArray(useMemo(() => pendingApprovals(timeline), [timeline]));
   const appearance = useSyncExternalStore(terminalSessionStore.subscribe, terminalSessionStore.getAppearance);
@@ -191,13 +198,15 @@ export function AgentSessionView({
   const session = useMemo(() => ({
     cwd, appearance, onNotify, fileLinkExistence,
     scrollElementToTop: scroll.scrollElementToTop,
-    ...(sessionId ? {
+    ...(remote && !remote.ended ? {
+      resolveApproval: (id: string, allow: boolean) => remote.reply({ kind: 'approval', id, allow }),
+    } : sessionId ? {
       resolveApproval: async (requestId: string, allow: boolean, reason?: string) =>
         (await window.vibeMeet?.agentSessions?.respond({ id: sessionId, requestId, allow, ...(reason ? { reason } : {}) }))
           ?? { ok: false, error: '会话接口不可用' },
     } : {}),
     ...(canEdit ? { editMessage } : {}),
-  }), [cwd, appearance, onNotify, fileLinkExistence, scroll.scrollElementToTop, sessionId, canEdit, editMessage]);
+  }), [cwd, appearance, onNotify, fileLinkExistence, scroll.scrollElementToTop, sessionId, canEdit, editMessage, remote]);
 
   const [busy, setBusy] = useState<string | null>(null);
   const [steering, setSteering] = useState(false);
@@ -248,6 +257,12 @@ export function AgentSessionView({
   }, [direct, info, sessionsApiForPermission, changePermission]);
 
   const send = useStableCallback(async (text: string, attachments: AgentTurnAttachment[] = [], options?: { freshContext?: boolean }) => {
+    if (remote) {
+      if (!alive || !text.trim() || attachments.length) return false;
+      return run('send', () => window.vibeMeet.collaboration.controlRemoteWorker({
+        dispatchId: remote.dispatchId, operation: 'supplement', text,
+      }));
+    }
     if (sessionId) {
       const sessions = window.vibeMeet?.agentSessions;
       if (!sessions) return false;
@@ -296,17 +311,23 @@ export function AgentSessionView({
   const steer = canSteer ? steerNow : undefined;
 
   const stop = () => {
+    if (remote) {
+      void run('stop', () => window.vibeMeet.collaboration.controlRemoteWorker({ dispatchId: remote.dispatchId, operation: 'stop' }));
+      return;
+    }
     if (sessionId) {
       void run('stop', async () => window.vibeMeet?.agentSessions?.close({ id: sessionId }));
     }
   };
 
   const answer = useStableCallback(async (requestId: string, answers: Record<string, string[]> | null) => {
+    if (remote) return run('answer', () => remote.reply({ kind: 'question', id: requestId, answers }));
     if (!sessionId) return false;
     return run('answer', async () => window.vibeMeet?.agentSessions?.answer({ id: sessionId, requestId, answers }));
   });
 
   const interrupt = useStableCallback(() => {
+    if (remote) { stop(); return; }
     if (sessionId) {
       void run('interrupt', async () => window.vibeMeet?.agentSessions?.interrupt({ id: sessionId }));
     }
@@ -809,6 +830,8 @@ export function AgentSessionView({
               ...(handoff ? { endedText: '会话正在终端中继续，这里暂停发送' } : {}),
               resumable,
               directQuestions: info?.pendingQuestions ?? NO_QUESTIONS, onAnswer: answer,
+            } : remote && !remote.ended ? {
+              directQuestions: remote.view?.questions ?? NO_QUESTIONS, onAnswer: answer,
             } : {})}
             {...(toolbar ? { toolbar } : {})}
             {...(slashControl ? { slash: slashControl } : {})}

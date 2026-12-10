@@ -364,3 +364,31 @@ html.handheld .local-terminal-workspace[data-sidebar="false"] .terminal-workspac
 html.handheld .local-terminal-workspace .stage-tab-close { width: 28px; height: 36px; min-height: 36px; }
 html.handheld .local-terminal-workspace .split-pane-header { height: auto; min-height: 44px; }
 html.handheld .local-terminal-workspace .split-pane-action { width: 32px; height: 44px; }
+
+/* Running device resources */
+.device-resource-card { font-variant-numeric: tabular-nums; }
+.device-resource-card [data-load-tone="normal"] { --resource-load: var(--status-success); }
+.device-resource-card [data-load-tone="warning"] { --resource-load: var(--status-warning); }
+.device-resource-card [data-load-tone="critical"] { --resource-load: var(--status-danger); }
+.system-resource-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
+.system-resource-row > :last-child { flex-shrink: 0; white-space: nowrap; }
+.system-resource-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.system-resource-card {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+  padding: 8px;
+  border: 1px solid var(--workspace-line);
+  border-radius: 8px;
+  background: var(--workspace-bg);
+}
+.system-resource-card small { font-size: 11px; }
+.system-resource-load, .system-resource-sparkline { color: var(--resource-load, var(--workspace-accent)); }
+.system-resource-sparkline { display: block; width: 100%; height: 30px; }
+.system-resource-track { overflow: hidden; height: 5px; border-radius: 999px; background: var(--workspace-input-bg); }
+.system-resource-track span { display: block; height: 100%; background: var(--resource-load, var(--workspace-accent)); }
+.system-resource-sensors { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 10px; }
+.system-resource-sensors > span, .system-resource-battery > span { display: inline-flex; align-items: center; gap: 4px; }
+.system-resource-sensors strong { color: var(--workspace-ink-strong); }
+.system-resource-battery .system-resource-track { margin-top: 3px; }
+.system-resource-truncate { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

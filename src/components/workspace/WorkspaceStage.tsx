@@ -2,6 +2,8 @@ import { memo, useMemo, useSyncExternalStore, type ReactNode } from 'react';
 import type { StageWindow } from '../../lib/stage-window-store';
 import type { PaneLayoutNode, SplitDirection, SplitNodePath } from '../../lib/terminal-pane-tree';
 import { terminalSessionStore } from '../../lib/terminal-session-store';
+import { RemoteWorkerStage } from '../RemoteWorkerStage';
+import { RemoteTerminalStage } from '../RemoteTerminalStage';
 import { AgentSessionView } from '../AgentSessionView';
 import { SplitPaneContainer } from '../SplitPaneContainer';
 import type { AgentPromptDelivery, AgentPromptTarget } from '../PanelPreview';
@@ -120,6 +122,9 @@ export function WorkspaceStage({
         overlayOpen={overlayOpen}
         renderItem={(win, { hidden, interactive }) => (win.type === 'agent-session'
           ? <RetainedSessionTab win={win} hidden={hidden} interactive={interactive} onNotify={onNotify} />
+          : win.remote ? (hidden ? null : win.remote.mode === 'headless'
+            ? <RemoteWorkerStage win={win} ended={win.remote.ended === true} onNotify={onNotify} />
+            : <RemoteTerminalStage win={win} />)
           : win.type === 'file' ? (
             <StagePreviewTab
               win={win}

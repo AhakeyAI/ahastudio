@@ -111,6 +111,7 @@ const TOOL_DEFS = {
         effort: { type: 'string' },
         repoId: { type: 'string' },
         readOnly: { type: 'boolean' },
+        remoteDeviceId: { type: 'string', description: 'Optional deviceId from ListAgents.remoteDevices.devices. Check its agents and availableSlots before dispatch.' },
         policyCap: { type: 'string', enum: ['workspace-write', 'full-auto'], description: 'Lower this agent below the Workstream ceiling; never above it.' },
         role: { type: 'string', enum: ['task-agent', 'listener'] },
       },
