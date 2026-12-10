@@ -1805,3 +1805,15 @@ test('spawning a writable Antigravity agent appends exactly one host risk notice
   assert.ok(notices[0].summary.includes('@agy'), notices[0]?.summary);
   assert.deepEqual(notices[0].to, ['orchestrator']);
 });
+
+test('SpawnAgent rejects an unknown policyCap instead of silently widening the agent', async (t) => {
+  const root = tmpDir(t);
+  const { service, store, ws } = await makeRuntime(t, { root, repo: makeRepo(root) });
+  const caller = userCaller(service, ws.id);
+  await assert.rejects(service.spawnAgent(caller, { handle: 'dev', cli: 'codex', brief: 'work', policyCap: 'yolo' }), (error) => {
+    assert.equal(error.code, 'invalid_argument');
+    assert.match(error.message, /yolo/);
+    return true;
+  });
+  assert.equal(store.listAgents(ws.id, { includeArchived: true }).filter((a) => a.handle === 'dev').length, 0, 'no agent was created');
+});

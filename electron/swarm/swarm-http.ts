@@ -52,6 +52,9 @@ export async function dispatchSwarmTool(
       const action = str(args.action) ?? '';
       if (action === 'status') return service.status(caller.swarmId);
       if (action === 'add') {
+        if (args.policy !== undefined && args.policy !== 'workspace-write' && args.policy !== 'full-auto' && args.policy !== 'read-only') {
+          throw new OrchestrationError('invalid_argument', `未知的权限档位：${String(args.policy)}`);
+        }
         const member = await service.addMember(caller, {
           name: str(args.name) ?? '', cli: str(args.cli) ?? '', brief: str(args.brief) ?? '',
           model: str(args.model) ?? null, effort: str(args.effort) ?? null, readOnly: args.readOnly === true,

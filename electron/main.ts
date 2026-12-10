@@ -38,7 +38,8 @@ import {
   normalizeOrchestrationSettings,
 } from './store.js';
 import { getDefaultWorkspaceStateStore } from './persistence/workspace-state-store.js';
-import { snapshotRunningPermission } from './orchestration/agent-permissions.js';
+import { resolveDriverPermission, snapshotRunningPermission } from './orchestration/agent-permissions.js';
+import { normalizeDriverId } from './agent-drivers/driver-capabilities.js';
 
 const __dirname = fileURLToPath(new URL('.', import.meta.url));
 const APP_ROOT = resolve(__dirname, '..');
@@ -667,7 +668,7 @@ app.whenReady().then(async () => {
       const orchestrator = workstreamService.store.getAgent(ws.id, ws.orchestratorAgentId);
       const info = await agentSessions.create({
         cwd: ws.orchestratorCwd, policy: ws.autonomy.memberCeiling.policy, network: ws.autonomy.memberCeiling.network,
-        ...(ws.autonomy.memberCeiling.permission ? { permission: { ...ws.autonomy.memberCeiling.permission } } : {}),
+        permission: { ...(ws.autonomy.memberCeiling.permission ?? resolveDriverPermission(normalizeDriverId(orchestrator?.cliId), getAgentPermissions()).state) },
         provider: (orchestrator?.cliId ?? 'codex') as import('./orchestration/agent-session-driver.js').AgentProvider,
         title: `${ws.title} · Orchestrator`, workstreamId: ws.id, sessionRole: 'orchestrator',
       });

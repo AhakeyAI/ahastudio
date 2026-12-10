@@ -529,3 +529,13 @@ test('a writable Antigravity member draws exactly one host risk notice; other CL
   assert.ok(notices[0].text.includes('@agy'), notices[0]?.text);
   assert.ok(notices[0].text.includes('写入主检出'), notices[0]?.text);
 });
+
+test('swarm(action=add) rejects an unknown policy instead of silently widening the member', async (t) => {
+  const { repo } = makeRepo(t, { 'README.md': 'x' });
+  const { service } = await makeSwarm(t, { repo, behaviors: {}, availableClis: ['codex', 'claude'] });
+  const swarm = await service.createSwarm({ title: 'pol', objective: 'o', repoPath: repo });
+  const coord = startMcp({ AHA_SWARM_URL: service.coordinatorCredentials(swarm.id).url, AHA_SWARM_TOKEN: service.coordinatorCredentials(swarm.id).token });
+  t.after(() => coord.close());
+  await assert.rejects(coord.call('swarm', { action: 'add', name: 'writer', cli: 'codex', brief: 'b', policy: 'yolo' }), /yolo/);
+  assert.equal(service.store.listMembers(swarm.id).filter((m) => m.name === 'writer').length, 0, 'no member was created');
+});
