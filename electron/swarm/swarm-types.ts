@@ -88,8 +88,6 @@ export interface SwarmMember {
   cliId: string;
   model: string | null;
   effort: string | null;
-  /** Every CLI that ever wrote code in this member's workspace (cross-CLI handoff history). */
-  authorCliHistory: string[];
   readOnly: boolean;
   /** A lower tier the coordinator chose for this member; the Swarm ceiling still applies. */
   policyCap?: WorkerPolicyCap;

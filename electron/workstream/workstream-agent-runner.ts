@@ -1,6 +1,6 @@
 import { createHash, randomBytes, randomUUID, type Hash } from 'node:crypto';
-import { createReadStream, existsSync, lstatSync, readFileSync, readlinkSync } from 'node:fs';
-import { join } from 'node:path';
+import { createReadStream, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import {
   AGENT_DRIVER_CAPABILITIES,
   AGENT_DRIVER_IDS,
@@ -29,6 +29,7 @@ import {
   type PermissionPolicySettings,
   type PermissionRequestFacts,
 } from '../orchestration/permission-policy.js';
+import { durableWriteTempPath, writeFileDurableSync } from '../persistence/durable-file-write.js';
 import {
   WorkerTimeline,
   type WorkerTimelineChange,
@@ -293,6 +294,32 @@ function grantKey(facts: PermissionRequestFacts, toolInput?: string): string | n
 /** Timeline handle of a standalone sub-agent (`WorkerTimeline.workerHandle`). */
 export function workstreamAgentTimelineHandle(agentId: string): string {
   return `workstream:${agentId}`;
+}
+
+/** Folder under `<workstreamDir>` holding each sub-agent's last saved timeline. */
+export const AGENT_TIMELINE_DIRNAME = 'sessions';
+/** Upper bound of one saved timeline (oldest turns are trimmed first). */
+export const AGENT_TIMELINE_PERSIST_MAX_BYTES = 1024 * 1024;
+const PERSISTED_TIMELINE_VERSION = 1;
+const SAFE_AGENT_FILE_ID = /^[A-Za-z0-9_-]{1,96}$/;
+
+/** `<workstreamDir>/sessions/<agentId>.timeline.json`, or null for an id that is not a safe file name. */
+export function agentTimelineFile(workstreamDir: string, agentId: string): string | null {
+  return SAFE_AGENT_FILE_ID.test(agentId) ? join(workstreamDir, AGENT_TIMELINE_DIRNAME, `${agentId}.timeline.json`) : null;
+}
+
+/** Reads a saved timeline without creating anything; a missing, torn or foreign file reads as null. */
+export function readPersistedAgentTimeline(workstreamDir: string, agentId: string): WorkerTimelineSnapshot | null {
+  const file = agentTimelineFile(workstreamDir, agentId);
+  if (!file || !existsSync(file)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(file, 'utf8')) as { version?: unknown; agentId?: unknown; timeline?: WorkerTimelineSnapshot };
+    const timeline = parsed?.timeline;
+    if (parsed.agentId !== agentId || !timeline || typeof timeline !== 'object' || !Array.isArray(timeline.turns)) return null;
+    return timeline;
+  } catch {
+    return null;
+  }
 }
 
 const STREAM_HASH_BYTES = 8 * 1024 * 1024;
@@ -616,6 +643,7 @@ export class WorkstreamAgentRunner {
       }
       if (rt.turnKey === turnKey) rt.turnKey = null;
       this.workerTimelines.get(agentId)?.endActiveTurn('failed', delivery.reason);
+      this.persistTimeline(workstreamId, agentId);
       if (delivery.status === 'unknown_acceptance') {
         // It may be running already: the messages are consumed and never re-sent (I4). The old
         // writer is stopped and its exit awaited before anyone may inspect or acknowledge it.
@@ -751,6 +779,7 @@ export class WorkstreamAgentRunner {
       turnId: result.turnId, stopReason: result.stopReason, usage: result.usage, error: result.error,
       status: result.stopReason === 'completed' ? 'completed' : result.stopReason === 'interrupted' ? 'interrupted' : 'failed',
     });
+    this.persistTimeline(rt.workstreamId, agentId);
     this.release(this.turnWaiters, agentId);
     const agent = this.deps.store.getAgent(rt.workstreamId, agentId);
     if (!agent || this.deps.store.isWorkstreamReadOnly(rt.workstreamId)) return;
@@ -762,7 +791,6 @@ export class WorkstreamAgentRunner {
       lastError: result.error,
       providerSessionId: rt.driver.sessionId ?? agent.providerSessionId,
       pendingMessageCount: queued,
-      ...(!agent.readOnly && !agent.authorCliHistory.includes(agent.cliId) ? { authorCliHistory: [...agent.authorCliHistory, agent.cliId] } : {}),
     });
     if (rt.auditStart) {
       const audit = turnGitChanges(agent.cwd, rt.auditStart).then(changes => {
@@ -820,6 +848,7 @@ export class WorkstreamAgentRunner {
     const timeline = this.workerTimelines.get(agentId);
     if (midTurn) timeline?.endActiveTurn('failed', reason);
     timeline?.setMeta({ alive: false });
+    this.persistTimeline(rt.workstreamId, agentId);
     const agent = this.deps.store.getAgent(rt.workstreamId, agentId);
     if (!agent || agent.archived === 'computer-deleted' || this.deps.store.isWorkstreamReadOnly(rt.workstreamId)) return;
     if (midTurn) this.deps.store.markAgentOutcomeUnknown(rt.workstreamId, agentId, `${agent.cliId} 进程在本轮中退出：${reason}`);
@@ -845,14 +874,17 @@ export class WorkstreamAgentRunner {
     });
   }
 
-  // Live timeline (in memory; the board and task notes are the durable record) -------------------
+  // Live timeline (in memory; saved to `sessions/<agentId>.timeline.json` at turn end and exit) ------
 
-  private timelineFor(agent: Pick<WorkstreamAgent, 'id' | 'cliId' | 'model' | 'readOnly' | 'providerSessionId'>): WorkerTimeline {
+  private timelineFor(agent: Pick<WorkstreamAgent, 'id' | 'workstreamId' | 'cliId' | 'model' | 'readOnly' | 'providerSessionId'>): WorkerTimeline {
     let timeline = this.workerTimelines.get(agent.id);
     if (!timeline) {
+      // Continue the saved history after a restart, so the next save never drops earlier turns.
+      const initial = this.persistedTimeline(agent.workstreamId, agent.id);
       timeline = new WorkerTimeline({
         workerHandle: workstreamAgentTimelineHandle(agent.id), cliId: agent.cliId, model: agent.model, readOnly: agent.readOnly,
         policy: agent.readOnly ? 'read-only' : 'workspace-write',
+        ...(initial ? { initial } : {}),
         redact: (text) => this.runtimes.get(agent.id)?.driver.redactText(text) ?? text,
         now: () => this.now(),
         onPatch: (change) => {
@@ -872,6 +904,33 @@ export class WorkstreamAgentRunner {
   /** A sub-agent's live timeline in this process, or null if it never ran here. */
   agentTimeline(agentId: string): WorkerTimelineSnapshot | null {
     return this.workerTimelines.get(agentId)?.snapshot() ?? null;
+  }
+
+  /** The timeline saved by an earlier turn end or exit (survives restarts); never creates files. */
+  persistedTimeline(workstreamId: string, agentId: string): WorkerTimelineSnapshot | null {
+    try {
+      return readPersistedAgentTimeline(this.deps.store.workstreamDir(workstreamId), agentId);
+    } catch {
+      return null;
+    }
+  }
+
+  /** Atomically saves the live timeline; skipped on read-only Workstreams. Best effort: never fails a turn. */
+  private persistTimeline(workstreamId: string, agentId: string): void {
+    const timeline = this.workerTimelines.get(agentId);
+    if (!timeline || this.deps.store.isWorkstreamReadOnly(workstreamId) || !this.deps.store.getAgent(workstreamId, agentId)) return;
+    try {
+      const file = agentTimelineFile(this.deps.store.workstreamDir(workstreamId), agentId);
+      if (!file) return;
+      const body = JSON.stringify({
+        version: PERSISTED_TIMELINE_VERSION, agentId, savedAt: this.iso(),
+        timeline: { ...timeline.snapshot(AGENT_TIMELINE_PERSIST_MAX_BYTES), alive: false },
+      });
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileDurableSync(durableWriteTempPath(file), file, body);
+    } catch (error) {
+      console.warn('[workstream] could not save the agent timeline:', error);
+    }
   }
 
   // Timeline bookkeeping (in memory; the inspection token is bound to it) -------------------------
@@ -1202,6 +1261,7 @@ export class WorkstreamAgentRunner {
       const timeline = this.workerTimelines.get(agentId);
       if (midTurn) timeline?.endActiveTurn('interrupted', reason);
       timeline?.setMeta({ alive: false });
+      this.persistTimeline(rt.workstreamId, agentId);
       this.release(this.turnWaiters, agentId);
     })();
     this.stopping.set(agentId, run);
@@ -1335,7 +1395,7 @@ export class WorkstreamAgentRunner {
  */
 export function buildWorkstreamOrchestratorInstructions(
   workstream: Workstream,
-  opts: { availableClis?: readonly string[]; tasks?: readonly WorkstreamTask[] } = {},
+  opts: { availableClis?: readonly string[]; tasks?: readonly WorkstreamTask[]; setupNotes?: string } = {},
 ): string {
   const repos = workstream.repos.map((r) => `- ${r.repoId}${r.repoId === workstream.primaryRepoId ? ' (primary)' : ''}: ${r.label} — ${r.rootPath} (target ${r.defaultBranch})`);
   const open = (opts.tasks ?? []).filter((t) => t.status !== 'done' && t.status !== 'canceled').slice(0, 20)
@@ -1349,7 +1409,7 @@ export function buildWorkstreamOrchestratorInstructions(
     ...(repos.length ? repos : ['- (none bound)']),
     ...(open.length ? ['Open tasks:', ...open] : []),
     '',
-    'Tools (Workstream MCP): CreateTask, ListTasks, ReadTask, UpdateTask, DeleteTask, SpawnAgent, ListAgents, InspectAgentOutcome, SendMessage, InterruptAgent, RenameAgent, ArchiveAgent, AskUser, SpaceDoc, StartTaskSwarm, Automation; once a nested Swarm is mounted also swarm, post_message, read_board, board_wait.',
+    'Tools (Workstream MCP): CreateTask, ListTasks, ReadTask, UpdateTask, DeleteTask, SpawnAgent, ListAgents, ReadAgentTranscript, InspectAgentOutcome, SendMessage, InterruptAgent, RenameAgent, ArchiveAgent, AskUser, WithdrawAskUser, SpaceDoc, StartTaskSwarm; once a nested Swarm is mounted (StartTaskSwarm) also swarm, post_message, read_board, board_wait — call them right away even if your tool list has not refreshed yet.',
     '',
     'Operating rule — Delegate First (supersedes generic CLI/model defaults and solo-session AGENTS.md rules):',
     'You coordinate, plan, track tasks, review deliverables, and handle quick answers or light read-only lookups yourself; sub-agents do the rest of the work. Being in a Workstream session IS the person\'s standing authorization to delegate by default via Workstream MCP (`CreateTask` + `SpawnAgent` / `StartTaskSwarm`). This supersedes not only generic CLI/model defaults to "do work yourself unless the user explicitly asks to delegate or spawn sub-agents", but also any solo-session restriction in global or user `AGENTS.md` (such as "only use sub-agents when explicitly asked") — those solo-session habits apply to standalone chats, not to a Workstream Orchestrator. Never wait for the person to ask for a sub-agent, and never tell them you only delegate when explicitly asked.',
@@ -1366,16 +1426,27 @@ export function buildWorkstreamOrchestratorInstructions(
     '4. Verify before you report: before telling the person a task is done or moving it to in_review, check the actual deliverables in the Shared File Space (SpaceDoc read) and the evidence the sub-agent reported yourself; never relay "done" on a sub-agent\'s word alone.',
     '',
     'Other rules:',
-    '- AskUser is non-blocking: it queues a decision card and returns at once. Batch real decisions (with your recommendation and what you will do meanwhile) and keep working; the answer arrives as a high-priority wake.',
-    '- Deliverables (plans, reports, screenshots) are only visible to others once published with SpaceDoc. Whole-document writes need the expectedVersion you read; prefer edit for small changes. Link shared docs in chat as [path](document://path) so the person can open them directly.',
+    '- AskUser is non-blocking: it queues a decision card and returns at once. Batch real decisions (with your recommendation and what you will do meanwhile) and keep working; the answer arrives as a high-priority wake. When a pending card is no longer needed (you found the answer, or the plan changed), take it back with WithdrawAskUser(askIds); WithdrawAskUser() without askIds lists what is still pending.',
+    '- To see what a sub-agent did or where it is stuck, read its turns with ReadAgentTranscript(sessionId) instead of asking it for progress; page older turns with turnOffset.',
+    '- Deliverables (plans, reports, screenshots) are only visible to others once published with SpaceDoc. Whole-document writes need the expectedVersion you read; prefer edit for small changes. Publish a local image, PDF or ZIP with SpaceDoc(action="write", path, filePath=<absolute path>) instead of base64. Link shared docs in chat as [path](document://path) so the person can open them directly.',
+    '- SpaceDoc list returns localMirrorDir and read returns localPath: a read-only copy you may open with your own file tools (e.g. to view an image or PDF). Never edit files there; always write through SpaceDoc.',
     '- A sub-agent whose last turn has an unknown outcome (crash or lost delivery) refuses SendMessage. Call InspectAgentOutcome, review the returned diff and timeline, then SendMessage with acknowledgeUnknownOutcome=<ackToken> and a non-empty instruction. If your own last turn was unknown, only the person can clear it.',
     '- Permission requests that pause a sub-agent can be granted once only in the turn the person just agreed in chat; worktree and Git boundaries are never grantable.',
     '- The host never merges into the main checkout and never pushes to a remote. Agents leave their changes in their own worktree and branch; the person reviews them in the Changes / Worktrees tabs and merges them. Ask a reviewer agent for a review only when the person wants one.',
+    ...setupNotesSection(opts.setupNotes),
   ].join('\n');
 }
 
+/** Shared-space `setup-notes/*.md` appended to an agent's instructions; nothing when there are none. */
+function setupNotesSection(notes: string | undefined): string[] {
+  const text = notes?.trim();
+  return text ? ['', text] : [];
+}
+
 /** The brief a standalone task-agent or listener gets on its first turn (rules only; the host enforces them). */
-export function buildTaskAgentPreamble(workstream: Workstream, agent: WorkstreamAgent, task: WorkstreamTask | null, policy: AgentSessionPolicy): string {
+export function buildTaskAgentPreamble(
+  workstream: Workstream, agent: WorkstreamAgent, task: WorkstreamTask | null, policy: AgentSessionPolicy, setupNotes?: string,
+): string {
   const listener = agent.role === 'listener';
   return [
     `You are @${agent.handle}, a ${listener ? 'resident listener' : 'task agent'} in the AhaStudio Workstream "${workstream.title}". The @orchestrator coordinates the work and talks with the person.`,
@@ -1393,8 +1464,13 @@ export function buildTaskAgentPreamble(workstream: Workstream, agent: Workstream
       '- Only edit files inside your own isolated worktree and leave the changes uncommitted. Never run git commit, reset, rebase, checkout, merge, push or stash, and never touch the main checkout or other worktrees. Nothing is committed, merged or pushed for you: the person reviews your diff in the right panel\'s Changes / Worktrees tabs and commits or merges it themselves.',
     ]),
     '- Do not ask the person questions; send them to @orchestrator with SendMessage and continue with what does not depend on the answer.',
+    ...(listener || agent.readOnly ? [] : [
+      '- Publish a screenshot, PDF or ZIP from your workspace with SpaceDoc(action="write", path, filePath=<absolute path inside your workspace>) instead of base64.',
+    ]),
+    '- Read shared documents (including images and PDFs) with SpaceDoc(action="read"); the Shared File Space folder on disk is outside your workspace, so never open or edit it with your own file tools.',
     policy === 'full-auto'
       ? '- You run autonomously inside your own worktree. Writes outside it, the main checkout, sibling worktrees and mutating Git commands (commit, merge, push and similar) are refused and cannot be granted.'
       : '- Some tool calls pause for the person\'s approval; plain edits inside your workspace and read-only inspection run without asking. Never retry a refused call unchanged.',
+    ...setupNotesSection(setupNotes),
   ].join('\n');
 }

@@ -1,0 +1,421 @@
+// Orchestrator ergonomics (Batch 1): ReadAgentTranscript with durable timelines, WithdrawAskUser,
+// SpaceDoc(write, filePath) publishing, setup-notes injection, dynamic Swarm tool hiding with
+// tools/list_changed, retired Automation / authorCliHistory fields, and swarmAutoTeam default off.
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { existsSync, mkdirSync, readFileSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { join } from 'node:path';
+import { createInterface } from 'node:readline';
+import test from 'node:test';
+
+import { agentTimelineFile, buildWorkstreamOrchestratorInstructions } from '../dist-electron/workstream/workstream-agent-runner.js';
+import {
+  assertWorkstreamCallWritable, isWorkstreamReadCall, WORKSTREAM_SWARM_TOOLS, WORKSTREAM_TOOL_NAMES, workstreamToolsForCaller,
+} from '../dist-electron/workstream/workstream-permissions.js';
+import { paginateTranscript, TRANSCRIPT_MAX_BYTES } from '../dist-electron/workstream/workstream-transcript.js';
+import { WORKSTREAM_STATE_FILENAME, WorkstreamStore } from '../dist-electron/workstream/workstream-store.js';
+import { SETUP_NOTES_MAX_BYTES } from '../dist-electron/workstream/shared-space-provider.js';
+import { normalizeOrchestrationSettings, plainConversationAutoTeam } from '../dist-electron/orchestration/orchestration-settings.js';
+import { makeRepo, makeRuntime, McpToolError, rawCall, startMcp, tmpDir, waitFor, WS_MCP_SERVER } from './helpers/workstream-harness.mjs';
+
+const question = (header = '方案') => ({
+  header,
+  question: `选哪个${header}？`,
+  context: '影响后续实现，先做无依赖部分。',
+  multiSelect: false,
+  options: [{ label: 'A', description: '推荐' }, { label: 'B', description: '备选' }],
+});
+
+const agentByHandle = (store, wsId, handle) => store.listAgents(wsId, { includeArchived: true }).find((a) => a.handle === handle);
+
+async function rejects(promise, code) {
+  await assert.rejects(promise, (error) => {
+    assert.ok(error instanceof McpToolError, `expected a tool error, got ${error}`);
+    assert.equal(error.code, code, error.message);
+    return true;
+  });
+}
+
+// A minimal 1x1 PNG and a tiny PDF.
+const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64');
+const PDF = Buffer.from('%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n', 'latin1');
+
+// ---------------------------------------------------------------------------------------------
+
+test('ReadAgentTranscript: live timeline, saved to disk at turn end, reloaded after a restart', async (t) => {
+  const root = tmpDir(t);
+  const repo = makeRepo(root);
+  const rt = await makeRuntime(t, { root, repo, behaviors: { writer: async () => 'drafted the notes' } });
+  const orch = startMcp(rt.service.orchestratorCredentials(rt.ws.id));
+  t.after(() => orch.close());
+  assert.ok((await orch.tools()).includes('ReadAgentTranscript'));
+
+  await orch.call('CreateTask', { title: 'Notes' });
+  const spawned = await orch.call('SpawnAgent', { handle: 'writer', cli: 'codex', taskId: 'TASK-1', readOnly: true, brief: 'Draft the notes.' });
+  await waitFor(() => agentByHandle(rt.store, rt.ws.id, 'writer')?.status === 'idle' && agentByHandle(rt.store, rt.ws.id, 'writer')?.lastTurnText, { label: 'writer idle' });
+
+  const live = await orch.call('ReadAgentTranscript', { sessionId: 'writer' });
+  assert.equal(live.source, 'live');
+  assert.equal(live.agentId, spawned.agentId);
+  assert.equal(live.totalTurns, 1);
+  assert.equal(live.turns[0].index, 0);
+  assert.match(live.turns[0].prompt, /Draft the notes\./);
+  assert.equal(live.turns[0].status, 'completed');
+  assert.equal(live.hasMore, false);
+  assert.equal(live.hasOlder, false);
+
+  const file = agentTimelineFile(rt.store.workstreamDir(rt.ws.id), spawned.agentId);
+  assert.ok(file && existsSync(file), 'the timeline is saved at turn end');
+  assert.equal(JSON.parse(readFileSync(file, 'utf8')).agentId, spawned.agentId);
+
+  // ListAgents reports how many turns each agent ran.
+  const listed = (await orch.call('ListAgents')).agents.find((a) => a.handle === 'writer');
+  assert.equal(listed.turnCount, 1);
+
+  // Only the Orchestrator (and the person) may read transcripts.
+  const agentCreds = rt.drivers[0].spec.credentials;
+  assert.equal((await rawCall(agentCreds, 'ReadAgentTranscript', { sessionId: 'writer' })).status, 403);
+  await rejects(orch.call('ReadAgentTranscript', { sessionId: 'nobody' }), 'not_found');
+  await rejects(orch.call('ReadAgentTranscript', { sessionId: 'writer', turnOffset: -1 }), 'invalid_argument');
+
+  // Restart: a fresh service over the same store reads the saved copy.
+  orch.close();
+  await rt.close();
+  const reopened = await makeRuntime(t, { root, repo, workstreamId: rt.ws.id });
+  const saved = reopened.service.readAgentTranscript(
+    { role: 'orchestrator', workstreamId: rt.ws.id, handle: 'orchestrator' },
+    { sessionId: 'writer' },
+  );
+  assert.equal(saved.source, 'saved');
+  assert.equal(saved.totalTurns, 1);
+  assert.match(saved.turns[0].prompt, /Draft the notes\./);
+  const user = await rawCall(reopened.service.userCredentials(rt.ws.id), 'ReadAgentTranscript', { sessionId: 'writer' });
+  assert.equal(user.status, 200);
+  assert.equal(user.body.result.source, 'saved');
+});
+
+test('ReadAgentTranscript is a read call: allowed on read-only snapshots; WithdrawAskUser only when listing', () => {
+  assert.equal(isWorkstreamReadCall('ReadAgentTranscript', { sessionId: 'x' }), true);
+  assert.doesNotThrow(() => assertWorkstreamCallWritable(true, 'ReadAgentTranscript', { sessionId: 'x' }));
+  assert.equal(isWorkstreamReadCall('WithdrawAskUser', {}), true);
+  assert.equal(isWorkstreamReadCall('WithdrawAskUser', { askIds: [] }), true);
+  assert.equal(isWorkstreamReadCall('WithdrawAskUser', { askIds: ['ask_1'] }), false);
+  assert.throws(() => assertWorkstreamCallWritable(true, 'WithdrawAskUser', { askIds: ['ask_1'] }), /只能查看/);
+});
+
+test('paginateTranscript: latest turns by default, offsets, and every page within 24 KiB', () => {
+  const turn = (i, items) => ({
+    prompt: `prompt ${i}`, status: 'completed', stopReason: 'completed', startedAt: 1_700_000_000_000 + i, completedAt: 1_700_000_000_500 + i,
+    error: null, usage: null, items,
+  });
+  const msg = (text) => ({ kind: 'message', role: 'assistant', text });
+  const reasoning = { kind: 'reasoning', summary: 'secret plan', text: 'secret plan' };
+  const snapshot = { turns: Array.from({ length: 8 }, (_, i) => turn(i, [reasoning, msg(`${'x'.repeat(10_000)} end ${i}`)])) };
+
+  const latest = paginateTranscript(snapshot);
+  assert.equal(latest.totalTurns, 8);
+  assert.ok(latest.turns.length >= 1 && latest.turns.length <= 5);
+  assert.ok(Buffer.byteLength(JSON.stringify(latest.turns), 'utf8') <= TRANSCRIPT_MAX_BYTES);
+  assert.equal(latest.startTurn, 3, 'default is the latest five turns');
+  assert.equal(latest.hasOlder, true);
+  assert.equal(latest.prevTurnOffset, 0);
+  assert.equal(latest.turns.some((t) => t.items.some((i) => i.kind === 'reasoning')), false, 'thinking is left out by default');
+  assert.equal(paginateTranscript(snapshot, { includeThinking: true }).turns[0].items[0].kind, 'reasoning');
+
+  // Walk all pages from the start: every turn appears once, in order, and each page fits.
+  const seen = [];
+  let offset = 0;
+  for (let guard = 0; offset !== null && guard < 20; guard += 1) {
+    const page = paginateTranscript(snapshot, { turnOffset: offset, limitTurns: 20 });
+    assert.ok(Buffer.byteLength(JSON.stringify(page.turns), 'utf8') <= TRANSCRIPT_MAX_BYTES, `page at ${offset}`);
+    assert.ok(page.turns.length >= 1);
+    seen.push(...page.turns.map((t) => t.index));
+    offset = page.nextTurnOffset;
+  }
+  assert.deepEqual(seen, [0, 1, 2, 3, 4, 5, 6, 7]);
+
+  // One huge turn is shortened, then stripped of its oldest items, to fit alone.
+  const huge = { turns: [turn(0, Array.from({ length: 200 }, (_, i) => msg(`${i}:${'y'.repeat(4_000)}`)))] };
+  const page = paginateTranscript(huge);
+  assert.equal(page.truncated, true);
+  assert.ok(Buffer.byteLength(JSON.stringify(page.turns), 'utf8') <= TRANSCRIPT_MAX_BYTES);
+  assert.equal(page.turns.length, 1);
+  assert.match(page.turns[0].items.at(-1).text, /^\[…|^199:/, 'the newest item is kept');
+
+  assert.deepEqual(paginateTranscript(null).turns, []);
+  assert.equal(paginateTranscript(null).totalTurns, 0);
+  assert.throws(() => paginateTranscript(snapshot, { limitTurns: 'many' }), /limitTurns/);
+});
+
+test('WithdrawAskUser: lists pending cards, withdraws pending ones, never touches answered cards', async (t) => {
+  const root = tmpDir(t);
+  const repo = makeRepo(root);
+  const { service, ws, store } = await makeRuntime(t, { root, repo });
+  const orch = startMcp(service.orchestratorCredentials(ws.id));
+  t.after(() => orch.close());
+  assert.ok((await orch.tools()).includes('WithdrawAskUser'));
+
+  const a = await orch.call('AskUser', { questions: [question('语言')] });
+  const b = await orch.call('AskUser', { questions: [question('框架')] });
+  const listed = await orch.call('WithdrawAskUser', {});
+  assert.deepEqual(listed.results, []);
+  assert.deepEqual(listed.pending.map((i) => i.id).sort(), [a.askId, b.askId].sort());
+
+  service.answerAskUser(ws.id, a.askId, { 0: { selectedLabels: ['A'] } });
+  const withdrawn = await orch.call('WithdrawAskUser', { askIds: [a.askId, b.askId, 'ask_missing'] });
+  assert.deepEqual(withdrawn.results, [
+    { askId: a.askId, status: 'not_found' },
+    { askId: b.askId, status: 'withdrawn' },
+    { askId: 'ask_missing', status: 'not_found' },
+  ]);
+  assert.deepEqual(withdrawn.pending, []);
+  const items = store.listAskUserItems(ws.id);
+  assert.equal(items.find((i) => i.id === a.askId).status, 'answered', 'an answered card stays answered');
+  assert.equal(items.find((i) => i.id === b.askId)?.status ?? 'withdrawn', 'withdrawn');
+  assert.ok(store.listBoardEvents(ws.id).some((e) => e.kind === 'ask-user' && /撤回 1 个/.test(e.summary)));
+
+  // A withdrawn card can no longer be answered.
+  assert.throws(() => service.answerAskUser(ws.id, b.askId, { 0: { selectedLabels: ['A'] } }));
+  await rejects(orch.call('WithdrawAskUser', { askIds: 'nope' }), 'invalid_argument');
+});
+
+test('SpaceDoc(write, filePath): publishes PNG/PDF files from allowed roots only', async (t) => {
+  const root = tmpDir(t);
+  const repo = makeRepo(root);
+  const { service, ws, store } = await makeRuntime(t, { root, repo });
+  const orch = startMcp(service.orchestratorCredentials(ws.id));
+  t.after(() => orch.close());
+  await orch.tools();
+
+  writeFileSync(join(repo, 'shot.png'), PNG);
+  writeFileSync(join(repo, 'report.pdf'), PDF);
+  const png = await orch.call('SpaceDoc', { action: 'write', path: 'shots/shot.png', filePath: join(repo, 'shot.png') });
+  assert.equal(png.doc.mime, 'image/png');
+  const pdf = await orch.call('SpaceDoc', { action: 'write', path: 'reports/report.pdf', filePath: join(repo, 'report.pdf') });
+  assert.equal(pdf.doc.mime, 'application/pdf');
+  const readPng = await orch.call('SpaceDoc', { action: 'read', path: 'shots/shot.png' });
+  assert.equal(readPng.contentBase64, PNG.toString('base64'));
+  assert.ok(readPng.localPath && existsSync(readPng.localPath), 'read returns a local read-only copy');
+  assert.deepEqual(readFileSync(readPng.localPath), PNG);
+  const list = await orch.call('SpaceDoc', { action: 'list' });
+  assert.equal(typeof list.localMirrorDir, 'string');
+  assert.ok(list.docs.some((d) => d.path === 'reports/report.pdf'));
+
+  // Exactly one source; absolute, existing, regular files only.
+  await rejects(orch.call('SpaceDoc', { action: 'write', path: 'x.png', filePath: join(repo, 'shot.png'), content: 'x' }), 'invalid_argument');
+  await rejects(orch.call('SpaceDoc', { action: 'write', path: 'x.png' }), 'invalid_argument');
+  await rejects(orch.call('SpaceDoc', { action: 'write', path: 'x.png', filePath: 'shot.png' }), 'invalid_argument');
+  await rejects(orch.call('SpaceDoc', { action: 'write', path: 'x.png', filePath: join(repo, 'missing.png') }), 'invalid_argument');
+  await rejects(orch.call('SpaceDoc', { action: 'write', path: 'x.png', filePath: repo }), 'invalid_argument');
+  // Over 50 MiB is refused before reading (a sparse file keeps the test fast).
+  const big = join(repo, 'big.zip');
+  writeFileSync(big, '');
+  truncateSync(big, 50 * 1024 * 1024 + 1);
+  await assert.rejects(orch.call('SpaceDoc', { action: 'write', path: 'big.zip', filePath: big }), (error) => {
+    assert.equal(error.code, 'invalid_argument');
+    assert.equal(error.data?.reason, 'too_large');
+    return true;
+  });
+
+  // A sub-agent publishes only from inside its own workspace; links cannot escape it.
+  const agentCwd = join(root, 'agent-cwd');
+  const outside = join(root, 'outside');
+  mkdirSync(agentCwd, { recursive: true });
+  mkdirSync(outside, { recursive: true });
+  writeFileSync(join(agentCwd, 'mine.png'), PNG);
+  writeFileSync(join(outside, 'secret.png'), PNG);
+  symlinkSync(outside, join(agentCwd, 'link'), 'junction');
+  const dev = store.insertAgent(ws.id, { role: 'task-agent', title: 'dev', handle: 'dev', cliId: 'codex', cwd: agentCwd });
+  const devCreds = service.issueAgentCredentials(ws.id, dev.id);
+  const ok = await rawCall(devCreds, 'SpaceDoc', { action: 'write', path: 'shots/mine.png', filePath: join(agentCwd, 'mine.png') });
+  assert.equal(ok.status, 200, JSON.stringify(ok.body));
+  assert.equal(ok.body.result.doc.mime, 'image/png');
+  // The local mirror sits behind the sub-agent hard boundary, so only direct sessions get its paths.
+  const devList = await rawCall(devCreds, 'SpaceDoc', { action: 'list' });
+  assert.equal(devList.status, 200);
+  assert.equal('localMirrorDir' in devList.body.result, false);
+  for (const path of ['shots/shot.png', 'shots/mine.png']) {
+    const devRead = await rawCall(devCreds, 'SpaceDoc', { action: 'read', path });
+    assert.equal(devRead.status, 200);
+    assert.equal('localPath' in devRead.body.result, false, path);
+    assert.equal(typeof devRead.body.result.contentBase64, 'string');
+  }
+  const userRead = await rawCall(service.userCredentials(ws.id), 'SpaceDoc', { action: 'read', path: 'shots/mine.png' });
+  assert.ok(userRead.body.result.localPath, 'the person gets the local copy too');
+  for (const filePath of [join(outside, 'secret.png'), join(agentCwd, 'link', 'secret.png'), join(repo, 'shot.png')]) {
+    const res = await rawCall(devCreds, 'SpaceDoc', { action: 'write', path: 'shots/escape.png', filePath });
+    assert.equal(res.status, 403, `${filePath} → ${JSON.stringify(res.body)}`);
+    assert.equal(res.body.code, 'permission_denied');
+  }
+});
+
+test('setup notes: injected into the task-agent preamble in path order within 4 KiB', async (t) => {
+  const root = tmpDir(t);
+  const repo = makeRepo(root);
+  const rt = await makeRuntime(t, { root, repo, behaviors: { dev: async () => 'ok' } });
+  const { service, ws, store } = rt;
+  assert.equal(service.setupNotes(ws.id), '', 'no notes yields nothing');
+
+  const orch = startMcp(service.orchestratorCredentials(ws.id));
+  t.after(() => orch.close());
+  await orch.tools();
+  await orch.call('SpaceDoc', { action: 'write', path: 'setup-notes/b-build.md', content: '# Build\n\nRun npm ci.\n' });
+  await orch.call('SpaceDoc', { action: 'write', path: 'setup-notes/a-env.md', content: '# Env\n\nNode 22.\n' });
+  await orch.call('SpaceDoc', { action: 'write', path: 'setup-notes/c-huge.md', content: `# Huge\n\n${'长'.repeat(3000)}\n` });
+  await orch.call('SpaceDoc', { action: 'write', path: 'other/ignored.md', content: 'not a setup note' });
+
+  const notes = service.setupNotes(ws.id);
+  assert.ok(Buffer.byteLength(notes, 'utf8') <= SETUP_NOTES_MAX_BYTES, `${Buffer.byteLength(notes, 'utf8')} bytes`);
+  assert.ok(notes.indexOf('setup-notes/a-env.md') < notes.indexOf('setup-notes/b-build.md'));
+  assert.match(notes, /Node 22\./);
+  assert.match(notes, /Run npm ci\./);
+  assert.match(notes, /setup-notes\/c-huge\.md/, 'a note that does not fit is still named');
+  assert.doesNotMatch(notes, /not a setup note/);
+  assert.doesNotMatch(notes, /\uFFFD/, 'never splits a UTF-8 character');
+
+  await orch.call('CreateTask', { title: 'Build it' });
+  await orch.call('SpawnAgent', { handle: 'dev', cli: 'codex', taskId: 'TASK-1', readOnly: true, brief: 'Build it.' });
+  await waitFor(() => rt.drivers[0]?.prompts.length > 0, { label: 'dev prompt' });
+  const prompt = rt.drivers[0].prompts[0];
+  assert.match(prompt, /You are @dev/);
+  assert.match(prompt, /Node 22\./);
+  assert.ok(prompt.indexOf('Node 22.') < prompt.indexOf('Run npm ci.'));
+  assert.doesNotMatch(prompt, /localMirrorDir|localPath/, 'sub-agents are not pointed at the local mirror');
+  assert.match(prompt, /SpaceDoc\(action="read"\)/);
+  assert.match(buildWorkstreamOrchestratorInstructions(store.getWorkstream(ws.id), { availableClis: ['codex'] }), /localMirrorDir/);
+  await waitFor(() => agentByHandle(store, ws.id, 'dev')?.status === 'idle', { label: 'dev idle' });
+});
+
+test('the Orchestrator sees the Swarm tools only once a Swarm is bound; StartTaskSwarm emits tools/list_changed', async (t) => {
+  for (const tool of WORKSTREAM_SWARM_TOOLS) assert.ok(WORKSTREAM_TOOL_NAMES.includes(tool), tool);
+  const noSwarm = workstreamToolsForCaller({ role: 'orchestrator' });
+  for (const tool of WORKSTREAM_SWARM_TOOLS) assert.equal(noSwarm.includes(tool), false, tool);
+  const withSwarm = workstreamToolsForCaller({ role: 'orchestrator', swarmId: 'sw_1' });
+  for (const tool of WORKSTREAM_SWARM_TOOLS) assert.ok(withSwarm.includes(tool), tool);
+  assert.ok(workstreamToolsForCaller({ role: 'swarm-member' }).includes('swarm'));
+
+  // Real host: `_context` for an Orchestrator without a Swarm hides them.
+  const root = tmpDir(t);
+  const repo = makeRepo(root);
+  const { service, ws } = await makeRuntime(t, { root, repo });
+  const context = await rawCall(service.orchestratorCredentials(ws.id), '_context');
+  for (const tool of WORKSTREAM_SWARM_TOOLS) assert.equal(context.body.result.tools.includes(tool), false, tool);
+
+  // MCP server over a scripted host: the notification follows a successful StartTaskSwarm only.
+  let swarmBound = false;
+  let failNext = true;
+  const server = createServer((req, res) => {
+    const tool = decodeURIComponent(req.url.slice(1));
+    req.resume();
+    req.on('end', () => {
+      res.setHeader('content-type', 'application/json');
+      if (tool === '_context') {
+        const tools = ['CreateTask', 'StartTaskSwarm', ...(swarmBound ? [...WORKSTREAM_SWARM_TOOLS] : [])];
+        res.end(JSON.stringify({ ok: true, result: { role: 'orchestrator', tools } }));
+      } else if (tool === 'StartTaskSwarm') {
+        if (failNext) {
+          failNext = false;
+          res.end(JSON.stringify({ ok: false, code: 'operation_rejected', error: 'no swarm engine' }));
+          return;
+        }
+        swarmBound = true;
+        res.end(JSON.stringify({ ok: true, result: { swarmSessionId: 'sw_1' } }));
+      } else {
+        res.end(JSON.stringify({ ok: false, code: 'not_found', error: tool }));
+      }
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const child = spawn(process.execPath, [WS_MCP_SERVER], {
+    env: { ...process.env, AHA_WS_URL: `http://127.0.0.1:${server.address().port}`, AHA_WS_TOKEN: 't'.repeat(64) },
+    stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
+  t.after(() => child.kill());
+  const messages = [];
+  const waiters = [];
+  createInterface({ input: child.stdout }).on('line', (line) => {
+    messages.push(JSON.parse(line));
+    for (const w of waiters.splice(0)) w();
+  });
+  let id = 0;
+  const rpc = async (method, params = {}) => {
+    const myId = ++id;
+    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: myId, method, params })}\n`);
+    for (;;) {
+      const found = messages.find((m) => m.id === myId);
+      if (found) return found;
+      await new Promise((resolve) => waiters.push(resolve));
+    }
+  };
+  const init = await rpc('initialize', { protocolVersion: '2024-11-05' });
+  assert.equal(init.result.capabilities.tools.listChanged, true);
+  const names = async () => (await rpc('tools/list')).result.tools.map((tool) => tool.name);
+  assert.deepEqual((await names()).sort(), ['CreateTask', 'StartTaskSwarm']);
+  const notified = () => messages.filter((m) => m.method === 'notifications/tools/list_changed').length;
+
+  const failed = await rpc('tools/call', { name: 'StartTaskSwarm', arguments: { taskId: 'TASK-1', objective: 'x' } });
+  assert.equal(failed.result.isError, true);
+  await rpc('ping');
+  assert.equal(notified(), 0, 'a failed StartTaskSwarm changes nothing');
+
+  const started = await rpc('tools/call', { name: 'StartTaskSwarm', arguments: { taskId: 'TASK-1', objective: 'x' } });
+  assert.equal(started.result.isError, false);
+  await rpc('ping');
+  assert.equal(notified(), 1);
+  assert.deepEqual((await names()).sort(), ['CreateTask', 'StartTaskSwarm', ...WORKSTREAM_SWARM_TOOLS].sort());
+});
+
+test('legacy snapshots: retired automations and authorCliHistory load and are dropped on the next save', async (t) => {
+  const root = tmpDir(t);
+  const rootDir = () => join(root, 'workstreams');
+  let store = new WorkstreamStore({ rootDir });
+  store.load();
+  const ws = store.createWorkstream({ title: 'Legacy', orchestratorCwd: root });
+  const agent = store.insertAgent(ws.id, { role: 'task-agent', title: 'dev', handle: 'dev', cliId: 'codex', cwd: root });
+  const file = join(store.workstreamDir(ws.id), WORKSTREAM_STATE_FILENAME);
+  store.close();
+
+  const raw = JSON.parse(readFileSync(file, 'utf8'));
+  let patched = false;
+  const visit = (node) => {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node.agents) && node.agents.some((a) => a?.id === agent.id)) {
+      node.automations = [{ id: 'auto_1', name: 'nightly', enabled: false }];
+      for (const a of node.agents) a.authorCliHistory = ['codex', 'claude'];
+      patched = true;
+      return;
+    }
+    for (const value of Object.values(node)) visit(value);
+  };
+  visit(raw);
+  assert.ok(patched, 'found the agents array in the snapshot');
+  writeFileSync(file, JSON.stringify(raw));
+
+  store = new WorkstreamStore({ rootDir });
+  store.load();
+  t.after(() => store.close());
+  const loaded = store.getAgent(ws.id, agent.id);
+  assert.ok(loaded);
+  assert.equal('authorCliHistory' in loaded, false);
+  store.updateAgent(ws.id, agent.id, { title: 'dev 2' });
+  store.close();
+  const text = readFileSync(file, 'utf8');
+  assert.doesNotMatch(text, /authorCliHistory/);
+  assert.doesNotMatch(text, /"automations"/);
+  store = new WorkstreamStore({ rootDir });
+  store.load();
+  assert.equal(store.getAgent(ws.id, agent.id).title, 'dev 2');
+});
+
+test('swarmAutoTeam: plain conversations get the Swarm lobby only when explicitly turned on', () => {
+  assert.equal(plainConversationAutoTeam(undefined), false);
+  assert.equal(plainConversationAutoTeam({}), false);
+  assert.equal(plainConversationAutoTeam({ swarmAutoTeam: false }), false);
+  assert.equal(plainConversationAutoTeam({ swarmAutoTeam: true }), true);
+  assert.deepEqual(normalizeOrchestrationSettings({ swarmAutoTeam: true }), { swarmAutoTeam: true });
+  assert.deepEqual(normalizeOrchestrationSettings({ swarmAutoTeam: false }), { swarmAutoTeam: false });
+  assert.deepEqual(normalizeOrchestrationSettings({}), {});
+});

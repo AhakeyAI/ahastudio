@@ -28,7 +28,7 @@ export interface WorkstreamAutonomyConfig {
    * permission; fed to swarm-autonomy.ts. Older snapshots carry only `policy`.
    */
   memberCeiling: PermissionCeiling;
-  /** Mirrors S2.5 `settings.swarmAutoTeam` (default true). */
+  /** Mirrors S2.5 `settings.swarmAutoTeam` (on unless the person turned it off explicitly). */
   autoTeamForComplexTasks: boolean;
   /** Mirrors S2.5 `settings.swarmAutoCleanup` (default true): clean up ended members' worktrees. */
   autoCleanupAfterPublish: boolean;
@@ -117,8 +117,6 @@ export interface WorkstreamAgent {
   effort: string | null;
   /** Optional tighter cap; may only be below `autonomy.memberCeiling.policy`. */
   policyCap?: WorkerPolicyCap;
-  /** Every CLI that ever wrote code in this agent's workspace, for I5 reviewer avoidance. */
-  authorCliHistory: string[];
   readOnly: boolean;
   repoId: string | null;
   workspaceMode: AgentWorkspaceMode;
@@ -221,7 +219,8 @@ export interface AskUserQueueItem {
   workstreamId: string;
   askedByAgentId: string;
   taskId: string | null;
-  status: 'pending' | 'answered' | 'superseded' | 'dismissed';
+  /** `withdrawn`: the asker took the card back (WithdrawAskUser) before the person answered. */
+  status: 'pending' | 'answered' | 'superseded' | 'dismissed' | 'withdrawn';
   supersededById?: string | null;
   questions: AskUserQuestionItem[];
   answers?: AskUserAnswers;
@@ -319,53 +318,6 @@ export interface WorkstreamBoardEvent {
   createdAt: string;
 }
 
-/** Automations and resident listener cursors (W4). */
-export type AutomationTrigger =
-  | { type: 'cron'; expression: string; timezone?: string }
-  | { type: 'interval'; everyMs: number }
-  | { type: 'manual' };
-
-export type AutomationDeliveryMode =
-  | { mode: 'standalone' }
-  | { mode: 'deliver-to-session'; targetAgentId: string };
-
-export interface WorkstreamAutomation {
-  id: string;
-  workstreamId: string;
-  name: string;
-  description: string;
-  enabled: boolean;
-  trigger: AutomationTrigger;
-  delivery: AutomationDeliveryMode;
-  /** Optional local read-only probe; only a non-empty delta wakes the LLM. */
-  preflightScriptPath?: string | null;
-  promptTemplate: string;
-  cliId: string;
-  model: string | null;
-  readOnly: boolean;
-  maxConsecutiveFailures: number;
-  consecutiveFailures: number;
-  lastRunAt: string | null;
-  lastRunStatus: 'ok' | 'noop' | 'failed' | null;
-  nextRunAt: string | null;
-  createdAt: string;
-  updatedAt: string;
-}
-
-export interface ListenerCursorState {
-  automationId: string;
-  workstreamId: string;
-  /** Opaque cursor, e.g. last processed PR update time, alert id or log byte offset. */
-  cursor: string | null;
-  seenFingerprints: Record<string, {
-    firstSeenAt: string;
-    lastSeenAt: string;
-    linkedTaskId: string | null;
-    lastResolvedAt: string | null;
-  }>;
-  updatedAt: string;
-}
-
 /** Persisted shape of `workstreams/index.json`. */
 export interface WorkstreamIndexState {
   version: number;
@@ -380,7 +332,6 @@ export interface WorkstreamPersistedState {
   workstream: Workstream;
   agents: WorkstreamAgent[];
   askUserQueue: AskUserQueueItem[];
-  automations: WorkstreamAutomation[];
 }
 
 export type WorkstreamErrorCode =

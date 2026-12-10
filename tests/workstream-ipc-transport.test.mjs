@@ -213,8 +213,9 @@ test('IPC: the full transport surface acts as the person (AskUser, permissions, 
   // No Swarm engine attached / W4 surfaces: clear refusals, not crashes.
   const swarm = await invoke('start-swarm', { workstreamId: ws.id, mode: 'swarm', objective: 'team up' });
   assert.equal(swarm.ok, false);
-  assert.match((await invoke('upsert-automation', { workstreamId: ws.id, automation: {} })).error, /W4/);
-  assert.match((await invoke('run-automation', { workstreamId: ws.id, automationId: 'auto_1' })).error, /W4/);
+  // The W4 Automation stubs are gone from the IPC surface entirely.
+  assert.equal(rt.handlers.has('workstream:upsert-automation'), false);
+  assert.equal(rt.handlers.has('workstream:run-automation'), false);
 
   // Creating a Workstream binds its repos and makes it active.
   const created = await invoke('create', { title: 'Docs site', goal: 'Rewrite docs', repoPaths: [repo] });

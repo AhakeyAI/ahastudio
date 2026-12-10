@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 
 import { canServeAsOrchestrator, buildTaskAgentPreamble, buildWorkstreamOrchestratorInstructions } from '../dist-electron/workstream/workstream-agent-runner.js';
-import { WORKSTREAM_TOOL_NAMES, workstreamToolsForRole } from '../dist-electron/workstream/workstream-permissions.js';
+import { WORKSTREAM_SWARM_TOOLS, WORKSTREAM_TOOL_NAMES, workstreamToolsForRole } from '../dist-electron/workstream/workstream-permissions.js';
 import { WorkstreamStore } from '../dist-electron/workstream/workstream-store.js';
 import {
   DEFAULT_WAKE_BATCH_MAX_BYTES,
@@ -46,7 +46,9 @@ async function rejects(promise, code) {
 // ---------------------------------------------------------------------------------------------
 
 test('capabilities, tool catalog and Orchestrator prompt follow D6 and §5.3.1', (t) => {
-  assert.equal(WORKSTREAM_TOOL_NAMES.length, 20);
+  assert.equal(WORKSTREAM_TOOL_NAMES.length, 21);
+  assert.equal(WORKSTREAM_TOOL_NAMES.includes('Automation'), false);
+  for (const name of ['ReadAgentTranscript', 'WithdrawAskUser']) assert.ok(WORKSTREAM_TOOL_NAMES.includes(name), name);
   assert.equal(canServeAsOrchestrator('codex'), true);
   assert.equal(canServeAsOrchestrator('claude'), true);
   for (const cli of ['opencode', 'pi', 'gemini', '', null]) assert.equal(canServeAsOrchestrator(cli), false, String(cli));
@@ -127,7 +129,8 @@ test('E2E star flow over the real MCP server: CreateTask → SpawnAgent → non-
   const { service, store, ws, wakes, drivers } = rt;
   const orch = startMcp(service.orchestratorCredentials(ws.id));
   t.after(() => orch.close());
-  assert.deepEqual((await orch.tools()).sort(), [...WORKSTREAM_TOOL_NAMES].sort());
+  // Before any nested Swarm exists the Orchestrator's tools/list hides the four Swarm tools.
+  assert.deepEqual((await orch.tools()).sort(), WORKSTREAM_TOOL_NAMES.filter((n) => !WORKSTREAM_SWARM_TOOLS.has(n)).sort());
 
   const { task } = await orch.call('CreateTask', { title: 'Write setup notes', notes: 'Env setup for new devs.' });
   assert.equal(task.id, 'TASK-1');
@@ -226,16 +229,17 @@ test('the five roles see only their tools, and every out-of-role call is refused
 
   const expected = {
     orchestrator: [...WORKSTREAM_TOOL_NAMES],
-    user: WORKSTREAM_TOOL_NAMES.filter((n) => n !== 'AskUser'),
+    user: WORKSTREAM_TOOL_NAMES.filter((n) => n !== 'AskUser' && n !== 'WithdrawAskUser'),
     'task-agent': ['ListTasks', 'ReadTask', 'UpdateTask', 'SendMessage', 'SpaceDoc'],
-    listener: ['CreateTask', 'ListTasks', 'ReadTask', 'UpdateTask', 'ListAgents', 'SendMessage', 'SpaceDoc', 'Automation'],
+    listener: ['CreateTask', 'ListTasks', 'ReadTask', 'UpdateTask', 'ListAgents', 'SendMessage', 'SpaceDoc'],
     'swarm-member': ['SpaceDoc', 'swarm', 'post_message', 'read_board', 'board_wait'],
   };
   for (const [role, names] of Object.entries(expected)) {
     assert.deepEqual([...workstreamToolsForRole(role)].sort(), [...names].sort(), role);
     const mcp = startMcp(creds[role]);
     t.after(() => mcp.close());
-    assert.deepEqual((await mcp.tools()).sort(), [...names].sort(), `tools/list for ${role}`);
+    const listed = role === 'orchestrator' ? names.filter((n) => !WORKSTREAM_SWARM_TOOLS.has(n)) : names;
+    assert.deepEqual((await mcp.tools()).sort(), [...listed].sort(), `tools/list for ${role}`);
     const context = await rawCall(creds[role], '_context');
     assert.equal(context.body.result.role, role);
   }
@@ -251,34 +255,30 @@ test('the five roles see only their tools, and every out-of-role call is refused
   await expectStatus('task-agent', 'UpdateTask', { taskId: 'TASK-2', notes: 'x' }, 403);
   await expectStatus('task-agent', 'UpdateTask', { taskId: 'TASK-1', assigneeAgentId: null }, 403);
   await expectStatus('task-agent', 'SendMessage', { sessionId: 'watcher', message: 'hi' }, 403);
-  for (const tool of ['SpawnAgent', 'ArchiveAgent', 'InspectAgentOutcome', 'AskUser', 'StartTaskSwarm', 'Automation', 'CreateTask']) {
+  for (const tool of ['SpawnAgent', 'ArchiveAgent', 'InspectAgentOutcome', 'AskUser', 'WithdrawAskUser', 'ReadAgentTranscript', 'StartTaskSwarm', 'CreateTask']) {
     await expectStatus('task-agent', tool, {}, 403);
   }
   // D7: the host no longer offers verify / publish_to_main at all.
   for (const tool of ['verify', 'publish_to_main']) await expectStatus('task-agent', tool, {}, 404);
   assert.equal((await expectStatus('task-agent', 'UpdateTask', { taskId: 'TASK-1', status: 'in_review' }, 200)).result.task.status, 'in_review');
-  // listener: proposals and appends only, read-only space, its own automation cursor only.
+  // listener: proposals and appends only, read-only space.
   await expectStatus('listener', 'SpaceDoc', { action: 'write', path: 'a.md', content: 'x' }, 403);
   await expectStatus('listener', 'UpdateTask', { taskId: 'TASK-2', status: 'canceled' }, 403);
   await expectStatus('listener', 'UpdateTask', { taskId: 'TASK-2', assigneeAgentId: listener.id }, 403);
   await expectStatus('listener', 'CreateTask', { title: 'alert', assigneeAgentId: taskAgent.id }, 403);
   await expectStatus('listener', 'CreateTask', { title: 'alert', status: 'done' }, 403);
-  await expectStatus('listener', 'Automation', { action: 'create' }, 403);
   await expectStatus('listener', 'SendMessage', { sessionId: 'dev', message: 'x' }, 403);
   assert.equal((await expectStatus('listener', 'CreateTask', { title: 'Sentry alert #12', fields: { severity: 'high' } }, 200)).result.task.status, 'todo');
   assert.match((await expectStatus('listener', 'UpdateTask', { taskId: 'TASK-2', appendNotes: 'seen again', fields: { repeats: 2 } }, 200)).result.task.notes, /seen again/);
-  await expectStatus('listener', 'Automation', { action: 'read', automationId: 'auto_missing' }, 404);
   await expectStatus('listener', 'SpaceDoc', { action: 'list' }, 200);
   // swarm-member: read-only space, no member-management actions.
   await expectStatus('swarm-member', 'SpaceDoc', { action: 'edit', path: 'a.md', oldText: 'a', newText: 'b' }, 403);
   await expectStatus('swarm-member', 'swarm', { action: 'add', name: 'x' }, 403);
   await expectStatus('swarm-member', 'SpaceDoc', { action: 'list' }, 200);
-  // The person never asks itself; Automation writes stay closed until W4 for everyone.
+  // The person never asks (or withdraws) its own questions; the retired Automation tool is unknown.
   await expectStatus('user', 'AskUser', { questions: [question()] }, 403);
-  const w4 = await expectStatus('orchestrator', 'Automation', { action: 'create' }, 409);
-  assert.equal(w4.code, 'operation_rejected');
-  assert.match(w4.error, /W4/);
-  assert.deepEqual((await expectStatus('orchestrator', 'Automation', { action: 'list' }, 200)).result.automations, []);
+  await expectStatus('user', 'WithdrawAskUser', {}, 403);
+  for (const role of ['orchestrator', 'listener']) await expectStatus(role, 'Automation', { action: 'list' }, 404);
   const noSwarm = await expectStatus('orchestrator', 'swarm', { action: 'status' }, 409);
   assert.equal(noSwarm.code, 'operation_rejected');
 

@@ -9,7 +9,6 @@ import type {
   SharedSpaceDocument,
   UnreadableWorkstreamTask,
   Workstream,
-  WorkstreamAutomation,
   WorkstreamTask,
 } from './workstream-types.js';
 
@@ -35,7 +34,6 @@ export interface WorkstreamSnapshotView {
   askUserQueue: AskUserQueueItem[];
   docs: SharedSpaceDocument[];
   docComments: SharedDocComment[];
-  automations: WorkstreamAutomation[];
   swarms: Record<string, SwarmSummaryView>;
   permissionRequests: PendingPermissionRequest[];
   /** The resident Orchestrator conversation (AgentSessionManager id), when one exists. */
@@ -101,7 +99,7 @@ export async function buildWorkstreamSnapshot(
   const allHealth = service.store.getPersistenceHealth();
   const empty: WorkstreamSnapshotView = {
     workstreams, activeWorkstreamId: activeId, defaultWorkstreamId: service.store.getDefaultWorkstreamId(), summaries,
-    tasks: [], unreadableTasks: [], agents: [], askUserQueue: [], docs: [], docComments: [], automations: [], swarms: {},
+    tasks: [], unreadableTasks: [], agents: [], askUserQueue: [], docs: [], docComments: [], swarms: {},
     permissionRequests: [], orchestratorSessionId: null, readOnly: service.store.isReadOnly(),
     persistenceHealth: pickPersistenceHealth(allHealth.index, undefined),
   };
@@ -144,7 +142,6 @@ export async function buildWorkstreamSnapshot(
     askUserQueue: service.store.listAskUserItems(active.id),
     docs,
     docComments,
-    automations: service.store.listAutomations(active.id),
     swarms,
     permissionRequests: allRequests,
     orchestratorSessionId: opts.orchestratorSessionId?.(active.id) ?? null,

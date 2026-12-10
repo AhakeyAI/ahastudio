@@ -993,8 +993,11 @@ export type OrchestrationTaskKind =
   | 'docs';
 
 export interface OrchestrationSettings {
-  /** Swarm: main conversations start teams on their own (default on; `false` when off). */
-  swarmAutoTeam?: false;
+  /**
+   * Swarm: plain conversations start teams on their own only when `true` (default off). Workstream
+   * auto-teaming stays on unless this is explicitly `false`.
+   */
+  swarmAutoTeam?: boolean;
   /** Swarm/Workstream: end members and remove clean worktrees when done (default on; `false` when off). */
   swarmAutoCleanup?: false;
   /** Workstreams platform (default on; `false` falls back to plain S2 conversations after a restart). */
@@ -1482,7 +1485,7 @@ export interface AskUserQueueItem {
   workstreamId: string;
   askedByAgentId: string;
   taskId: string | null;
-  status: 'pending' | 'answered' | 'superseded' | 'dismissed';
+  status: 'pending' | 'answered' | 'superseded' | 'dismissed' | 'withdrawn';
   supersededById?: string | null;
   questions: AskUserQuestionItem[];
   answers?: AskUserAnswers;
@@ -1560,7 +1563,6 @@ export interface WorkstreamSnapshot {
   askUserQueue: AskUserQueueItem[];
   docs: SharedSpaceDocument[];
   docComments: SharedDocComment[];
-  automations: Array<Record<string, unknown>>;
   swarms: Record<string, SwarmSummaryView>;
   permissionRequests: WorkstreamPermissionRequestView[];
   orchestratorSessionId: string | null;
@@ -1609,8 +1611,6 @@ export interface WorkstreamApi {
   resolveDocComment: (opts: { workstreamId: string; commentId: string }) => WorkstreamResult<{ comment: SharedDocComment }>;
   startSwarm: (opts: { workstreamId: string; taskId?: string; mode: SwarmMode; repoId?: string; objective: string }) => WorkstreamResult<{ swarmId: string; taskId: string }>;
   postBoardMessage: (opts: { workstreamId: string; swarmId?: string; channel?: string; text: string }) => WorkstreamResult<{ seq: number | null }>;
-  upsertAutomation: (opts: { workstreamId: string; automation: Record<string, unknown> }) => WorkstreamResult<{ automation: Record<string, unknown> }>;
-  runAutomationNow: (opts: { workstreamId: string; automationId: string }) => WorkstreamResult<{ runStatus: string }>;
   onEvent: (cb: (event: WorkstreamEvent) => void) => () => void;
   onAgentTimelinePatch: (cb: (patch: WorkerTimelinePatch) => void) => () => void;
 }

@@ -1,4 +1,7 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { readFileSync, realpathSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { extname, isAbsolute, relative } from 'node:path';
 import { isWorkerPolicyCap } from '../orchestration/agent-permissions.js';
 import type { WorkerTimelineChange, WorkerTimelineSnapshot } from '../orchestration/worker-timeline.js';
 import type { SwarmService } from '../swarm/swarm-service.js';
@@ -8,7 +11,7 @@ import {
   formatSpaceDocTextRead,
   LocalSharedSpaceProvider,
 } from './local-shared-space.js';
-import type { SharedDocWriteResult, SharedSpaceProvider } from './shared-space-provider.js';
+import { SHARED_SPACE_MAX_DOC_BYTES, type SharedDocWriteResult, type SharedSpaceProvider } from './shared-space-provider.js';
 import {
   buildTaskAgentPreamble,
   resolveAgentPolicy,
@@ -18,9 +21,10 @@ import {
   type WorkstreamDriverLauncher,
   type WorktreeFactory,
 } from './workstream-agent-runner.js';
-import { assertWorkstreamCallWritable, workstreamToolsForRole, type WorkstreamCaller, type WorkstreamCallerRole } from './workstream-permissions.js';
+import { assertWorkstreamCallWritable, workstreamToolsForCaller, type WorkstreamCaller, type WorkstreamCallerRole } from './workstream-permissions.js';
 import { ORCHESTRATOR_HANDLE, type WorkstreamStore } from './workstream-store.js';
 import { turnStartedMs, WorkstreamSwarmBridge, type ActiveTurnOrigin } from './workstream-swarm-bridge.js';
+import { paginateTranscript } from './workstream-transcript.js';
 import {
   WorkstreamTaskStore,
   type ListTasksPageResult,
@@ -116,14 +120,27 @@ function excerpt(text: string, max = 120): string {
   return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
 }
 
-function mimeFor(path: string, explicit: unknown): SharedDocMime {
+const MIME_BY_EXT: Readonly<Record<string, SharedDocMime>> = {
+  md: 'text/markdown', markdown: 'text/markdown', txt: 'text/plain', csv: 'text/plain', json: 'application/json', png: 'image/png',
+  jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', pdf: 'application/pdf', zip: 'application/zip',
+};
+
+function knownMime(path: string): SharedDocMime | undefined {
+  return MIME_BY_EXT[extname(path).slice(1).toLowerCase()];
+}
+
+/** Explicit mime, else the target path's extension, else the source file's, else text/plain. */
+function mimeFor(path: string, explicit: unknown, sourceFile?: string): SharedDocMime {
   if (typeof explicit === 'string' && explicit) return explicit as SharedDocMime;
-  const ext = path.toLowerCase().split('.').pop() ?? '';
-  const byExt: Record<string, SharedDocMime> = {
-    md: 'text/markdown', markdown: 'text/markdown', json: 'application/json', png: 'image/png', jpg: 'image/jpeg',
-    jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', pdf: 'application/pdf', zip: 'application/zip',
-  };
-  return byExt[ext] ?? 'text/plain';
+  return knownMime(path) ?? (sourceFile ? knownMime(sourceFile) : undefined) ?? 'text/plain';
+}
+
+/** Real-path containment; case-insensitive on Windows, where the filesystem is. */
+function isInsideRoot(root: string, target: string, strict: boolean): boolean {
+  const norm = (p: string) => (process.platform === 'win32' ? p.toLowerCase() : p);
+  const rel = relative(norm(root), norm(target));
+  if (rel === '') return !strict;
+  return !rel.startsWith('..') && !isAbsolute(rel);
 }
 
 function isTextMime(mime: SharedDocMime): boolean {
@@ -215,7 +232,7 @@ export class WorkstreamService {
       issueCredentials: (agent) => ({ url: deps.endpointUrl(), token: this.issueAgentCredentials(agent.workstreamId, agent.id).token }),
       revokeCredentials: (agentId) => this.revokeAgentCredentials(agentId),
       buildPreamble: (ws, agent, policy) =>
-        buildTaskAgentPreamble(ws, agent, agent.taskId ? this.tasks.readTask(ws.id, agent.taskId) : null, policy),
+        buildTaskAgentPreamble(ws, agent, agent.taskId ? this.tasks.readTask(ws.id, agent.taskId) : null, policy, this.setupNotes(ws.id)),
       onPermissionRequest: (request) => this.onPermissionRequest(request),
       onTimelinePatch: (change) => deps.onAgentTimelinePatch?.(change),
       onDeliveryFailed: (agent, delivery) => this.notifyOrchestrator(agent.workstreamId, {
@@ -253,6 +270,16 @@ export class WorkstreamService {
   /** A standalone sub-agent's live timeline (in-process only). */
   agentTimeline(agentId: string): WorkerTimelineSnapshot | null {
     return this.runner.agentTimeline(agentId);
+  }
+
+  /** The Workstream's `setup-notes/*.md` for agent instructions ('' when none, or when they cannot be read). */
+  setupNotes(workstreamId: string): string {
+    try {
+      return this.space.collectSetupNotes?.(workstreamId) ?? '';
+    } catch (error) {
+      console.warn('[workstream] could not read setup notes:', error);
+      return '';
+    }
   }
 
   /** Hooks for `new SwarmService({ ...deps, ...service.swarmHooks(downstream) })`; then call `attachSwarm`. */
@@ -553,6 +580,39 @@ export class WorkstreamService {
       agentId: agent.id, handle: agent.handle, role: agent.role, status: queued.status, cliId: agent.cliId, policy,
       readOnly: agent.readOnly, workspaceMode: agent.workspaceMode, cwd: agent.cwd, worktreePath: agent.worktreePath, taskId: agent.taskId,
       note: '已派发并立即返回；它完成、被阻塞或产出依赖物时会回报你。',
+    };
+  }
+
+  /**
+   * ReadAgentTranscript: one page of a sub-agent's turns. Live timeline first (it includes the turn
+   * still streaming), else the copy saved at its last turn end or exit. Read-only: creates nothing.
+   */
+  readAgentTranscript(caller: WorkstreamCaller, args: Record<string, unknown>): Record<string, unknown> {
+    const agent = this.resolveAgent(caller.workstreamId, args.sessionId ?? args.agentId);
+    if (agent.role === 'orchestrator') {
+      throw new WorkstreamError('invalid_argument', 'Orchestrator 的对话就在主对话里，ReadAgentTranscript 只读子 Agent 的过程。');
+    }
+    let snapshot: WorkerTimelineSnapshot | null = null;
+    let source: 'live' | 'saved' | 'swarm' | 'none' = 'none';
+    if (agent.role === 'swarm-member') {
+      const swarm = this.bridge.swarm;
+      if (agent.swarmMemberId && swarm?.store.getMember(agent.swarmMemberId)) {
+        snapshot = swarm.memberTimeline(agent.swarmMemberId);
+        if (snapshot) source = 'swarm';
+      }
+    } else {
+      snapshot = this.runner.agentTimeline(agent.id);
+      if (snapshot) source = 'live';
+      else {
+        snapshot = this.runner.persistedTimeline(caller.workstreamId, agent.id);
+        if (snapshot) source = 'saved';
+      }
+    }
+    const page = paginateTranscript(snapshot, args);
+    return {
+      agentId: agent.id, handle: agent.handle, role: agent.role, status: agent.status, cliId: agent.cliId, source,
+      ...page,
+      ...(page.totalTurns === 0 ? { note: '还没有可查看的回合记录（它尚未运行，或在本次启动前没有保存过时间线）。' } : {}),
     };
   }
 
@@ -1053,6 +1113,13 @@ export class WorkstreamService {
     };
   }
 
+  /** WithdrawAskUser: lists pending cards (no askIds) or takes back pending ones; answered or skipped cards never change. */
+  withdrawAskUser(caller: WorkstreamCaller, args: Record<string, unknown>): Record<string, unknown> {
+    if (args.askIds !== undefined && !Array.isArray(args.askIds)) throw new WorkstreamError('invalid_argument', 'askIds 必须是字符串数组。');
+    const askIds = Array.isArray(args.askIds) ? args.askIds.map(String) : [];
+    return this.askUser.withdraw(caller.workstreamId, askIds);
+  }
+
   /** The person answered an AskUser card: recorded, then delivered to the Orchestrator as a P0 wake. */
   answerAskUser(workstreamId: string, askId: string, answers: AskUserAnswers): Record<string, unknown> {
     const item = this.askUser.answer(workstreamId, askId, answers);
@@ -1145,9 +1212,21 @@ export class WorkstreamService {
     const path = str(args.path) ?? '';
     const actor = caller.role === 'user' ? 'user' : caller.agentId!;
     const from = caller.role === 'user' ? 'user' : caller.handle;
+    // Sub-agents' native file tools are fenced off from <userData>/workstreams (hard boundary), so
+    // only direct sessions get the local mirror; sub-agents read through SpaceDoc(read).
+    const direct = caller.role === 'orchestrator' || caller.role === 'user';
+    const localPathFor = (docPath: string): { localPath?: string | null } => (
+      direct ? { localPath: this.space.resolveReadableLocalPath(workstreamId, docPath) } : {}
+    );
     switch (action) {
       case 'list':
-        return { docs: await this.space.listDocs(workstreamId, str(args.prefix)) };
+        return {
+          docs: await this.space.listDocs(workstreamId, str(args.prefix)),
+          ...(direct && this.space instanceof LocalSharedSpaceProvider ? {
+            localMirrorDir: this.space.spaceRoot(workstreamId),
+            localMirrorNote: '只读副本：可用自己的文件工具查看图片 / PDF；不要直接修改，写入一律用 SpaceDoc。',
+          } : {}),
+        };
       case 'read': {
         const found = await this.space.getDoc(workstreamId, path);
         if (!found) throw new WorkstreamError('not_found', `文档不存在：${path}`);
@@ -1162,23 +1241,38 @@ export class WorkstreamService {
             maxBytes: this.deps.spaceDocReadMaxBytes ?? DEFAULT_SPACE_DOC_READ_MAX_BYTES,
             path: found.doc.path,
           });
-          return { doc: found.doc, ...formatted };
+          return { doc: found.doc, ...formatted, ...localPathFor(found.doc.path) };
         }
         return found.content.length <= MAX_INLINE_BINARY
-          ? { doc: found.doc, contentBase64: found.content.toString('base64') }
-          : { doc: found.doc, localPath: this.space.resolveReadableLocalPath(workstreamId, found.doc.path) };
+          ? { doc: found.doc, contentBase64: found.content.toString('base64'), ...localPathFor(found.doc.path) }
+          : { doc: found.doc, ...localPathFor(found.doc.path) };
       }
       case 'write': {
         if (path.replace(/^\/+/, '').toLowerCase().startsWith(SYSTEM_OVERFLOW_PREFIX)) {
           throw new WorkstreamError('operation_rejected', `${SYSTEM_OVERFLOW_PREFIX} 是宿主自动转存的只读溢出目录，不能写入或覆盖。`, { reason: 'overflow_read_only' });
         }
-        const content = typeof args.contentBase64 === 'string'
-          ? Buffer.from(args.contentBase64, 'base64')
-          : typeof args.content === 'string' ? Buffer.from(args.content, 'utf8') : null;
-        if (!content) throw new WorkstreamError('invalid_argument', 'write 需要 content（文本）或 contentBase64。');
+        const sources = (['content', 'contentBase64', 'filePath'] as const).filter((key) => args[key] !== undefined && args[key] !== null);
+        if (sources.length !== 1) {
+          throw new WorkstreamError('invalid_argument', sources.length === 0
+            ? 'write 需要 content（文本）、contentBase64 或 filePath 三者之一。'
+            : `write 的 content / contentBase64 / filePath 只能三选一（收到 ${sources.join(', ')}）。`);
+        }
+        let content: Buffer;
+        let sourceFile: string | undefined;
+        if (sources[0] === 'filePath') {
+          const read = this.readPublishableFile(caller, args.filePath);
+          content = read.content;
+          sourceFile = read.file;
+        } else if (sources[0] === 'contentBase64') {
+          if (typeof args.contentBase64 !== 'string') throw new WorkstreamError('invalid_argument', 'contentBase64 必须是字符串。');
+          content = Buffer.from(args.contentBase64, 'base64');
+        } else {
+          if (typeof args.content !== 'string') throw new WorkstreamError('invalid_argument', 'content 必须是字符串。');
+          content = Buffer.from(args.content, 'utf8');
+        }
         const expectedVersion = args.expectedVersion === undefined ? undefined : Number(args.expectedVersion);
         const doc = spaceResult(await this.space.writeDoc({
-          workstreamId, path, content, mime: mimeFor(path, args.mime), actor,
+          workstreamId, path, content, mime: mimeFor(path, args.mime, sourceFile), actor,
           ...(expectedVersion !== undefined ? { expectedVersion } : {}),
         }));
         this.publishedEvent(workstreamId, from, doc);
@@ -1209,6 +1303,57 @@ export class WorkstreamService {
       default:
         throw new WorkstreamError('invalid_argument', `未知的 SpaceDoc action：${String(args.action)}（list | read | write | edit | comment）`);
     }
+  }
+
+  /**
+   * Where a caller may publish a local file from: a sub-agent only from inside its own workspace;
+   * the Orchestrator and the person from its cwd, a bound repository or the OS temp folder.
+   */
+  private publishRoots(caller: WorkstreamCaller): { roots: string[]; label: string } {
+    const ws = this.requireWorkstream(caller.workstreamId);
+    if (caller.role === 'orchestrator' || caller.role === 'user') {
+      return { roots: [ws.orchestratorCwd, ...ws.repos.map((r) => r.rootPath), tmpdir()], label: 'Orchestrator 工作目录、已绑定仓库或系统临时目录' };
+    }
+    const agent = caller.agentId ? this.store.getAgent(ws.id, caller.agentId) : undefined;
+    return { roots: agent?.cwd ? [agent.cwd] : [], label: `@${caller.handle} 自己的工作区` };
+  }
+
+  /**
+   * Reads a file for SpaceDoc(write, filePath): resolved with `realpathSync` (so links cannot escape),
+   * a regular file inside the caller's roots, and size-checked before its bytes are read.
+   */
+  private readPublishableFile(caller: WorkstreamCaller, filePath: unknown): { file: string; content: Buffer } {
+    if (typeof filePath !== 'string' || !filePath.trim()) throw new WorkstreamError('invalid_argument', 'filePath 必须是非空字符串。');
+    const raw = filePath.trim();
+    if (!isAbsolute(raw)) throw new WorkstreamError('invalid_argument', `filePath 必须是绝对路径：${raw}`);
+    let real: string;
+    try {
+      real = realpathSync.native(raw);
+    } catch {
+      throw new WorkstreamError('invalid_argument', `filePath 不存在或无法访问：${raw}`, { reason: 'file_not_found' });
+    }
+    const { roots, label } = this.publishRoots(caller);
+    const strict = caller.role !== 'orchestrator' && caller.role !== 'user';
+    const inside = roots.some((root) => {
+      try {
+        return isInsideRoot(realpathSync.native(root), real, strict);
+      } catch {
+        return false;
+      }
+    });
+    if (!inside) {
+      throw new WorkstreamError('permission_denied', `filePath 不在允许的范围内（${label}）：${raw}`, { reason: 'permission_denied' });
+    }
+    const stat = statSync(real);
+    if (!stat.isFile()) throw new WorkstreamError('invalid_argument', `filePath 不是普通文件：${raw}`);
+    if (stat.size > SHARED_SPACE_MAX_DOC_BYTES) {
+      throw new WorkstreamError('invalid_argument', `文件超过 50 MiB 上限（${stat.size} 字节）：${raw}`, { reason: 'too_large' });
+    }
+    const content = readFileSync(real);
+    if (content.length > SHARED_SPACE_MAX_DOC_BYTES) {
+      throw new WorkstreamError('invalid_argument', `文件超过 50 MiB 上限（${content.length} 字节）：${raw}`, { reason: 'too_large' });
+    }
+    return { file: real, content };
   }
 
   private publishedEvent(workstreamId: string, from: string, doc: SharedSpaceDocument): void {
@@ -1255,32 +1400,6 @@ export class WorkstreamService {
     return { dispatched: open.length };
   }
 
-  // Automations (W4: read-only in W1b) -------------------------------------------------------------
-
-  automation(caller: WorkstreamCaller, args: Record<string, unknown>): Record<string, unknown> {
-    const action = str(args.action);
-    const own = (a: { delivery: { mode: string; targetAgentId?: string } }) =>
-      caller.role !== 'listener' || (a.delivery.mode === 'deliver-to-session' && a.delivery.targetAgentId === caller.agentId);
-    const automations = this.store.listAutomations(caller.workstreamId);
-    switch (action) {
-      case 'list':
-        return { automations: automations.filter(own) };
-      case 'read': {
-        const found = automations.find((a) => a.id === str(args.automationId ?? args.id));
-        if (!found) throw new WorkstreamError('not_found', `自动化不存在：${String(args.automationId ?? args.id)}`);
-        if (!own(found)) throw new WorkstreamError('permission_denied', 'Listener 只能读取投递给自己的自动化游标。', { reason: 'permission_denied' });
-        return { automation: found };
-      }
-      case 'create':
-      case 'edit':
-      case 'delete':
-      case 'run':
-        throw new WorkstreamError('operation_rejected', `Automation(action="${action}") 将在 W4 开放；目前只能 list / read。`, { reason: 'not_available' });
-      default:
-        throw new WorkstreamError('invalid_argument', `未知的 Automation action：${String(args.action)}`);
-    }
-  }
-
   // Nested Swarm --------------------------------------------------------------------------------------
 
   startTaskSwarm(caller: WorkstreamCaller, args: Record<string, unknown>): Promise<Record<string, unknown>> {
@@ -1312,7 +1431,7 @@ export class WorkstreamService {
   context(caller: WorkstreamCaller): Record<string, unknown> {
     return {
       workstreamId: caller.workstreamId, agentId: caller.agentId, role: caller.role, handle: caller.handle,
-      swarmId: caller.swarmId, tools: [...workstreamToolsForRole(caller.role)],
+      swarmId: caller.swarmId, tools: [...workstreamToolsForCaller(caller)],
     };
   }
 

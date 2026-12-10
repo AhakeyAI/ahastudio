@@ -255,8 +255,6 @@ const api = {
     resolveDocComment: (opts) => ipcRenderer.invoke('workstream:resolve-doc-comment', opts),
     startSwarm: (opts) => ipcRenderer.invoke('workstream:start-swarm', opts),
     postBoardMessage: (opts) => ipcRenderer.invoke('workstream:post-board', opts),
-    upsertAutomation: (opts) => ipcRenderer.invoke('workstream:upsert-automation', opts),
-    runAutomationNow: (opts) => ipcRenderer.invoke('workstream:run-automation', opts),
     onEvent: (cb) => {
       const listener = (_, event) => cb(event);
       ipcRenderer.on('workstream:changed', listener);
