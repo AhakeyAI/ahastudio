@@ -543,6 +543,7 @@ function WorkstreamFusedPanel({
               workstreamId: activeWorkstream.id,
               agents,
               readOnly,
+              availableClis: activeSpace?.availableClis ?? [],
               onOpenWorkstreamAgent: handleOpenAgent,
               onOpenTask: handleOpenTask,
             }}

@@ -476,7 +476,7 @@ export class WorkerTimeline {
   }
 
   setMeta(
-    meta: Partial<Pick<WorkerTimelineHeader, 'alive' | 'providerSessionId' | 'model' | 'readOnly' | 'policy' | 'network'>>,
+    meta: Partial<Pick<WorkerTimelineHeader, 'alive' | 'providerSessionId' | 'cliId' | 'model' | 'readOnly' | 'policy' | 'network'>>,
   ): void {
     Object.assign(this.header, meta);
     if (meta.policy !== undefined) this.header.readOnly = meta.policy === 'read-only';

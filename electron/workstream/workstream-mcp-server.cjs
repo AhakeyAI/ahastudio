@@ -161,6 +161,22 @@ const TOOL_DEFS = {
     description: 'Soft-interrupt the running turn of a sub-agent (drops its queued messages). Its conversation, worktree and credentials stay; it falls back to idle so you can redirect it with SendMessage right away. A no-op when it is idle.',
     inputSchema: { type: 'object', properties: { sessionId: { type: 'string', description: 'Agent id or @handle.' } }, required: ['sessionId'] },
   },
+  HandoffAgent: {
+    description: 'Hand an idle sub-agent over to another installed CLI on the same worktree and branch (e.g. its CLI hit a usage limit, keeps stalling, or lacks a capability). Uncommitted changes, task, handle and timeline are kept; the host stops the old process, waits for its OS exit, and starts the new CLI in a fresh conversation with a handoff brief (task, git status / diff --stat, last 3 turns, reason, queued messages). Interrupt a running agent first.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sessionId: { type: 'string', description: 'Agent id or @handle (task-agent or listener).' },
+        targetCli: { type: 'string', description: 'Target installed CLI id (e.g. codex | claude | antigravity | grok | opencode | pi).' },
+        model: { type: 'string', description: 'Optional model override for the target CLI.' },
+        effort: { type: 'string', description: 'Optional effort override for the target CLI.' },
+        reason: { type: 'string', description: 'Optional handoff reason / instructions for the incoming CLI (max 4000 chars).' },
+        autoStart: { type: 'boolean', description: 'Default true: immediately wake the new CLI with the host-generated handoff packet. Set false to switch CLI without starting a turn yet.' },
+        acknowledgeUnknownOutcome: { type: 'string', description: 'Optional ackToken from InspectAgentOutcome if the agent\'s last outcome was unknown.' },
+      },
+      required: ['sessionId', 'targetCli'],
+    },
+  },
   RenameAgent: {
     description: 'Rename a sub-agent when its responsibility changes. Refused when the person renamed it.',
     inputSchema: {

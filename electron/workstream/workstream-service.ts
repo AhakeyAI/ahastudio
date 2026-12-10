@@ -24,6 +24,7 @@ import {
 import { assertWorkstreamCallWritable, workstreamToolsForCaller, type WorkstreamCaller, type WorkstreamCallerRole } from './workstream-permissions.js';
 import { ORCHESTRATOR_HANDLE, type WorkstreamStore } from './workstream-store.js';
 import { turnStartedMs, WorkstreamSwarmBridge, type ActiveTurnOrigin } from './workstream-swarm-bridge.js';
+import { buildHandoffBrief, HANDOFF_REASON_MAX_CHARS, readHandoffGitSnapshot } from './workstream-handoff.js';
 import { paginateTranscript } from './workstream-transcript.js';
 import {
   WorkstreamTaskStore,
@@ -268,6 +269,15 @@ export class WorkstreamService {
   private userSwarmId(workstreamId: string): string | null {
     const key = this.userKeys.get(workstreamId);
     return (key ? this.credentials.get(key)?.swarmId : null) ?? null;
+  }
+
+  /** Installed headless sub-agent CLIs (empty when the host does not report them). */
+  availableClis(): string[] {
+    try {
+      return [...(this.deps.availableClis?.() ?? [])];
+    } catch {
+      return [];
+    }
   }
 
   /** A standalone sub-agent's live timeline (in-process only). */
@@ -880,6 +890,87 @@ export class WorkstreamService {
       `@${agent.handle} 的旧进程还没有确认退出，现在核对的改动可能还在变化；请稍后再试。`,
       { reason: 'writer_still_running' },
     );
+  }
+
+  /**
+   * HandoffAgent (W3b): moves an idle standalone sub-agent to another installed CLI on the same
+   * worktree and branch. The runner holds the agent's lifecycle, checks the I4 gate, stops the old
+   * process behind the OS exit fence and only then switches; this builds the handoff brief.
+   */
+  async handoffAgent(caller: WorkstreamCaller, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const ws = this.requireWorkstream(caller.workstreamId);
+    this.store.assertWritable(ws.id);
+    const target = this.resolveAgent(ws.id, args.sessionId ?? args.agentId);
+    if (target.role === 'orchestrator') {
+      throw new WorkstreamError('operation_rejected', 'Orchestrator 的 CLI 不能热接力；它的对话就在主对话里。', { reason: 'not_handoffable' });
+    }
+    if (target.role === 'swarm-member') {
+      throw new WorkstreamError('operation_rejected', `@${target.handle} 属于嵌套 Swarm，CLI 由 Swarm 管理，不能用 HandoffAgent 切换。`, { reason: 'not_handoffable' });
+    }
+    if (target.archived) {
+      throw new WorkstreamError(target.archived === 'computer-deleted' ? 'agent_deleted' : 'operation_rejected', `@${target.handle} 已归档，不能切换 CLI；先用 SendMessage 复活它。`, { reason: 'agent_archived' });
+    }
+    const targetCli = str(args.targetCli) ?? '';
+    if (!targetCli) throw new WorkstreamError('invalid_argument', 'HandoffAgent 需要 targetCli。');
+    if (args.reason !== undefined && args.reason !== null && typeof args.reason !== 'string') {
+      throw new WorkstreamError('invalid_argument', 'reason 必须是字符串。');
+    }
+    const reason = typeof args.reason === 'string' && args.reason.trim() ? args.reason.trim() : null;
+    if (reason && reason.length > HANDOFF_REASON_MAX_CHARS) {
+      throw new WorkstreamError('invalid_argument', `reason 过长（上限 ${HANDOFF_REASON_MAX_CHARS} 字符）。`);
+    }
+    this.runner.assertSubAgentCli(ws, target, targetCli);
+    const sameCli = targetCli === target.cliId;
+    // A model or effort name of one CLI means nothing to another: cleared unless given again.
+    const model = args.model !== undefined ? (str(args.model) ?? null) : sameCli ? target.model : null;
+    const effort = args.effort !== undefined ? (str(args.effort) ?? null) : sameCli ? target.effort : null;
+    const autoStart = args.autoStart !== false;
+    const ackToken = str(args.acknowledgeUnknownOutcome);
+    const from = caller.role === 'user' ? 'user' : caller.handle;
+    const outcome = await this.runner.handoff(ws.id, target.id, {
+      targetCli, model, effort, autoStart, reason,
+      gate: async (agent) => {
+        if (!agent.lastOutcomeUnknown) return;
+        if (!ackToken) {
+          throw await this.outcomeRefusal(agent, `@${agent.handle} 上一轮结果未知，不能直接切换 CLI。先 InspectAgentOutcome 核对改动，再带 acknowledgeUnknownOutcome=<ackToken> 调用 HandoffAgent（或由人在界面确认）。`, 'outcome_unknown_requires_ack');
+        }
+        this.assertWriterStopped(agent);
+        const measured = await this.measure(agent);
+        const ack = this.store.acknowledgeUnknownOutcome(ws.id, agent.id, { via: 'ack-token', ackToken, current: measured.snapshot, actor: from });
+        if (!ack.ok) {
+          if (ack.code === 'person_ack_required') throw new WorkstreamError('person_ack_required', ack.message, { reason: ack.code });
+          if (ack.code === 'agent_deleted') throw new WorkstreamError('agent_deleted', ack.message);
+          throw await this.outcomeRefusal(this.store.getAgent(ws.id, agent.id) ?? agent, `${ack.message}（旧 ackToken 已作废）`, ack.code);
+        }
+      },
+      buildBrief: async (agent, context) => buildHandoffBrief({
+        agent, fromCli: context.fromCli, toCli: targetCli, reason,
+        task: agent.taskId ? this.tasks.readTask(ws.id, agent.taskId) ?? null : null,
+        git: await readHandoffGitSnapshot(agent.worktreePath ?? agent.cwd),
+        timeline: context.timeline,
+        carried: context.carried,
+      }),
+    });
+    const agent = outcome.agent;
+    this.store.appendBoardEvent(ws.id, {
+      kind: 'agent-message', from, to: [agent.handle, ORCHESTRATOR_HANDLE], taskId: agent.taskId,
+      summary: `@${agent.handle} 热接力：${outcome.fromCli} → ${outcome.toCli}（同一工作区${agent.branch ? ` ${agent.branch}` : ''}${outcome.carriedMessages ? `，携带 ${outcome.carriedMessages} 条排队消息` : ''}${autoStart ? '' : '，等待下一条消息再开始'}）${reason ? `：${excerpt(reason, 400)}` : ''}`,
+      refs: agent.taskId ? [{ type: 'task', value: agent.taskId }] : [],
+    });
+    if (caller.role === 'user') {
+      this.notifyOrchestrator(ws.id, {
+        priority: 'P1', kind: 'notice',
+        text: `[human-takeover] 人把 @${agent.handle} 从 ${outcome.fromCli} 切换到 ${outcome.toCli}${reason ? `（${excerpt(reason, 300)}）` : ''}；同一 worktree 与任务，${autoStart ? '新 CLI 已带交接包开始接力' : '新 CLI 等待下一条消息'}。`,
+      });
+    }
+    return {
+      agent: workstreamAgentView(agent, this.runner.listPermissionRequests(ws.id).filter((r) => r.agentId === agent.id)),
+      fromCli: outcome.fromCli, toCli: outcome.toCli, started: outcome.started,
+      worktreePath: agent.worktreePath, branch: agent.branch, carriedMessages: outcome.carriedMessages,
+      note: outcome.started
+        ? '已切换 CLI 并立即带交接包开始；它完成或被阻塞时会回报你。'
+        : '已切换 CLI；交接包会随下一条 SendMessage 一起送达。',
+    };
   }
 
   /**

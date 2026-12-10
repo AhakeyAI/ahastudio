@@ -38,6 +38,8 @@ export interface WorkstreamSnapshotView {
   permissionRequests: PendingPermissionRequest[];
   /** The resident Orchestrator conversation (AgentSessionManager id), when one exists. */
   orchestratorSessionId: string | null;
+  /** Installed headless sub-agent CLIs (targets of a cross-CLI handoff). */
+  availableClis: string[];
   readOnly: boolean;
   persistenceHealth: SnapshotPersistenceHealth | null;
 }
@@ -100,7 +102,7 @@ export async function buildWorkstreamSnapshot(
   const empty: WorkstreamSnapshotView = {
     workstreams, activeWorkstreamId: activeId, defaultWorkstreamId: service.store.getDefaultWorkstreamId(), summaries,
     tasks: [], unreadableTasks: [], agents: [], askUserQueue: [], docs: [], docComments: [], swarms: {},
-    permissionRequests: [], orchestratorSessionId: null, readOnly: service.store.isReadOnly(),
+    permissionRequests: [], orchestratorSessionId: null, availableClis: service.availableClis(), readOnly: service.store.isReadOnly(),
     persistenceHealth: pickPersistenceHealth(allHealth.index, undefined),
   };
   const active = activeId ? workstreams.find((w) => w.id === activeId) : undefined;

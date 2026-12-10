@@ -242,6 +242,7 @@ const api = {
     sendToAgent: (opts) => ipcRenderer.invoke('workstream:send-to-agent', opts),
     interruptAgent: (opts) => ipcRenderer.invoke('workstream:interrupt-agent', opts),
     renameAgent: (opts) => ipcRenderer.invoke('workstream:rename-agent', opts),
+    handoffAgent: (opts) => ipcRenderer.invoke('workstream:handoff-agent', opts),
     answerAskUser: (opts) => ipcRenderer.invoke('workstream:answer-ask-user', opts),
     respondAgentPermission: (opts) => ipcRenderer.invoke('workstream:respond-permission', opts),
     acknowledgeUnknownOutcome: (opts) => ipcRenderer.invoke('workstream:acknowledge-unknown-outcome', opts),

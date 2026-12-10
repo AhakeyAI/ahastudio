@@ -3,7 +3,7 @@ import { SETUP_NOTES_PREFIX } from './shared-space-provider.js';
 import { WorkstreamError, type WorkstreamTaskStatus } from './workstream-types.js';
 
 /**
- * The unified Workstream MCP surface (docs/workstreams-plan-a-architecture.md §6.1): 17 platform
+ * The unified Workstream MCP surface (docs/workstreams-plan-a-architecture.md §6.1): 18 platform
  * primitives plus the 4 retained Swarm primitives (D7: no host `verify` / `publish_to_main`). `scripts/check-architecture.mjs` reads this
  * literal array and requires it to equal the keys of `TOOL_DEFS` in `workstream-mcp-server.cjs`.
  */
@@ -19,6 +19,7 @@ export const WORKSTREAM_TOOL_NAMES = [
   'InspectAgentOutcome',
   'SendMessage',
   'InterruptAgent',
+  'HandoffAgent',
   'RenameAgent',
   'ArchiveAgent',
   'AskUser',

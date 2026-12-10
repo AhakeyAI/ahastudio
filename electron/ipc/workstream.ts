@@ -210,6 +210,22 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
   secure('rename-agent', z.object({ workstreamId, agentId, title: z.string().trim().min(1).max(200) }).strict(), (input) => ({
     agent: service.renameAgent(person(input.workstreamId), { sessionId: input.agentId, title: input.title }).agent,
   }));
+  secure('handoff-agent', z.object({
+    workstreamId, agentId, targetCli: z.string().regex(/^[a-z][a-z0-9-]{1,31}$/),
+    model: z.string().trim().min(1).max(200).optional(), effort: z.string().trim().min(1).max(64).optional(),
+    reason: z.string().max(4_000).optional(), autoStart: z.boolean().optional(),
+  }).strict(), async (input) => {
+    writable(input.workstreamId);
+    const agent = agentOf(input.workstreamId, input.agentId);
+    const result = await service.handoffAgent(person(input.workstreamId), {
+      sessionId: agent.id, targetCli: input.targetCli,
+      ...(input.model !== undefined ? { model: input.model } : {}),
+      ...(input.effort !== undefined ? { effort: input.effort } : {}),
+      ...(input.reason !== undefined ? { reason: input.reason } : {}),
+      ...(input.autoStart !== undefined ? { autoStart: input.autoStart } : {}),
+    });
+    return { agent: result.agent, fromCli: result.fromCli, toCli: result.toCli, started: result.started };
+  });
   secure('answer-ask-user', z.object({ workstreamId, askId: z.string().regex(/^ask_[A-Za-z0-9_-]{4,64}$/), answers: askAnswers.nullable() }).strict(), (input) => (
     input.answers
       ? service.answerAskUser(input.workstreamId, input.askId, Object.fromEntries(Object.entries(input.answers).map(([k, v]) => [Number(k), v])))

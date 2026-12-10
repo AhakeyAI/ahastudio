@@ -154,6 +154,6 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
     `electron/ipc/workstream.ts` (person identity only, strict zod); renderer:
     `src/lib/workstream-{transport,client,ui-model,panel-model}.ts` and `src/components/workstream/`.
     `orchestration.workstreamsEnabled: false` is the rollback switch.
-  - Tests: `tests/workstream-{store-and-space,runtime-mcp,swarm-bridge,ipc-transport,ui-models,graph-and-board-model,git-view-target,w2a1-regressions,orchestrator-ergonomics}.test.mjs`
-    and real-Git E2E `tests/workstream-swarm-git-e2e.test.mjs`.
+  - Tests: `tests/workstream-{store-and-space,runtime-mcp,swarm-bridge,ipc-transport,ui-models,graph-and-board-model,git-view-target,w2a1-regressions,orchestrator-ergonomics}.test.mjs`,
+    `tests/w3b-cross-cli-handoff.test.mjs` (HandoffAgent), and real-Git E2E `tests/workstream-swarm-git-e2e.test.mjs`.
 - On Windows, Python `open(..., 'w')` writes CRLF; pass `newline='\n'` when scripting edits.
