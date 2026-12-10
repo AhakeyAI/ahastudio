@@ -125,6 +125,7 @@
 .asv-stage-dot { width: 6px; height: 6px; border-radius: 50%; background: currentcolor; opacity: 0.6; }
 .asv-stage.is-working, .asv-stage.is-starting { color: var(--workspace-accent); }
 .asv-stage.is-working .asv-stage-dot, .asv-stage.is-starting .asv-stage-dot { opacity: 1; animation: asv-pulse 1.6s steps(8) infinite; }
+.asv-stage-dot[data-animation-offscreen] { animation: none; }
 .asv-stage.is-waiting_permission, .asv-stage.is-waiting_input, .asv-stage.is-awaiting_review { color: var(--asv-warn); }
 .asv-stage.is-waiting_permission .asv-stage-dot, .asv-stage.is-waiting_input .asv-stage-dot, .asv-stage.is-awaiting_review .asv-stage-dot { opacity: 1; }
 .asv-stage.is-done { color: var(--asv-ok); }
@@ -223,7 +224,7 @@ html.handheld .agent-session-view > .aha-crew-overlay { top: 52px; }
 .asv-empty { display: flex; flex-direction: column; align-items: center; gap: 10px; padding: 64px 0; color: var(--asv-ink-2); font-size: 13px; text-align: center; }
 .asv-turn-list { display: flex; flex-direction: column; gap: 28px; min-width: 0; box-sizing: border-box; }
 /* flow-root keeps child margins inside the slot, so the measured height is the laid-out height. */
-.asv-turn-slot { display: flow-root; min-width: 0; }
+.asv-turn-slot { display: flow-root; min-width: 0; contain: layout style; }
 .asv-turn { display: flex; flex-direction: column; gap: 10px; min-width: 0; box-sizing: border-box; }
 .asv-turn-body { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
 .asv-turn-note { color: var(--asv-ink-2); font-size: 12px; }
@@ -231,8 +232,8 @@ html.handheld .agent-session-view > .aha-crew-overlay { top: 52px; }
 .asv-turn-body > .asv-assistant + [data-asv-row]:not(.asv-assistant) { margin-top: 2px; }
 .asv-turn-time { display: flex; justify-content: flex-end; margin-top: -2px; color: var(--asv-row-muted); font-size: 12px; font-variant-numeric: tabular-nums; user-select: none; }
 /* Share the reply's action row instead of adding a line of its own (row gap 10px + action row 24px). */
-.asv-assistant:has(> .asv-assistant-foot) + .asv-turn-time { align-items: center; height: 24px; margin-top: -34px; margin-left: auto; pointer-events: none; }
-.asv-assistant:has(> .asv-assistant-foot) + .asv-turn-time time { pointer-events: auto; }
+.asv-assistant.has-foot + .asv-turn-time { align-items: center; height: 24px; margin-top: -34px; margin-left: auto; pointer-events: none; }
+.asv-assistant.has-foot + .asv-turn-time time { pointer-events: auto; }
 .asv-working { display: flex; align-items: center; gap: 8px; min-height: 24px; padding-left: 2px; font-size: 13px; }
 
 /* ---- Live activity line (adapted from Orca, MIT) ---- */
@@ -640,12 +641,13 @@ html.handheld .agent-session-view > .aha-crew-overlay { top: 52px; }
   line-height: 1.5;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+  contain: layout style;
 }
 .asv-output.is-command { max-height: 160px; color: var(--asv-ink-2); }
 /* ---- Factory command terminal card ---- */
-.asv-row-detail:has(> .asv-shell-detail) { margin-left: 0; }
+.asv-shell-row > .asv-row-detail { margin-left: 0; }
 .asv-shell-detail { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
-.asv-term { position: relative; min-width: 0; border: 1px solid var(--asv-line); border-radius: 8px; background: var(--asv-term-bg); }
+.asv-term { position: relative; min-width: 0; border: 1px solid var(--asv-line); border-radius: 8px; background: var(--asv-term-bg); contain: layout style; }
 .asv-term-body {
   max-height: 480px;
   margin: 0;
@@ -711,6 +713,7 @@ html.handheld .agent-session-view > .aha-crew-overlay { top: 52px; }
   color: transparent;
   animation: asv-shimmer 2.2s steps(30) infinite;
 }
+.asv-shimmer[data-animation-offscreen] { animation: none; }
 @keyframes asv-shimmer { from { background-position: 100% 0; } to { background-position: -66% 0; } }
 @media (prefers-reduced-motion: reduce) {
   .asv-shimmer { animation: none; background: none; color: var(--asv-ink); }
@@ -753,8 +756,8 @@ html.handheld .agent-session-view > .aha-crew-overlay { top: 52px; }
 
 .asv-md { min-width: 0; overflow-wrap: anywhere; }
 .asv-md :is(p, ul, ol, blockquote, .asv-code, .asv-md-table) { margin: 0.65em 0; }
-.asv-md > :is(p, ul, ol, blockquote, .asv-code, .asv-md-table, *):first-child { margin-top: 0; }
-.asv-md > :is(p, ul, ol, blockquote, .asv-code, .asv-md-table, *):last-child { margin-bottom: 0; }
+.asv-md > :first-child { margin-top: 0; }
+.asv-md > :last-child { margin-bottom: 0; }
 .asv-md :is(h1, h2, h3, h4, h5, h6) { margin: 1.2em 0 0.45em; color: var(--asv-ink-strong); font-weight: 600; line-height: 1.32; }
 .asv-md h1 { font-size: 1.286em; }
 .asv-md h2 { font-size: 1.143em; }
@@ -797,7 +800,7 @@ html.handheld .agent-session-view > .aha-crew-overlay { top: 52px; }
 .asv-md-link:hover { text-decoration-color: currentcolor; }
 .asv-md-link :is(code, strong) { color: inherit; }
 /* Bordered file-link code chips already read as interactive targets; skip double underline at rest. */
-.asv-md-link[data-file-link]:has(> code) { text-decoration-line: none; }
+.asv-md-link[data-code-link] { text-decoration-line: none; }
 .asv-md-link[data-file-link] > code {
   border-color: var(--asv-file-link-border);
   background: var(--asv-file-link-bg);
@@ -807,13 +810,14 @@ html.handheld .agent-session-view > .aha-crew-overlay { top: 52px; }
   border-color: var(--asv-file-link-border-hover);
   background: var(--asv-file-link-bg-hover);
 }
-.asv-md-table { max-width: 100%; overflow-x: auto; }
+.asv-md-table { max-width: 100%; overflow-x: auto; contain: layout style; }
 .asv-md table { width: auto; min-width: min(100%, 320px); border-collapse: collapse; font-size: 0.928em; overflow-wrap: normal; word-break: normal; }
 .asv-md th { color: var(--asv-ink-strong); font-weight: 600; text-align: left; }
 .asv-md :is(th, td) { min-width: 72px; padding: 6px 12px 6px 0; border-bottom: 1px solid var(--asv-line); vertical-align: top; overflow-wrap: break-word; }
 .asv-md tbody tr:last-child td { border-bottom: 0; }
 .asv-md.is-muted { color: var(--asv-ink-2); font-size: 13px; }
 .asv-md.is-bubble :is(h1, h2, h3, h4, h5, h6) { margin-top: 0.9em; font-size: 1em; }
+.asv-md.is-bubble > :first-child { margin-top: 0; }
 [data-asv-tone="faint"] .asv-md :is(h1, h2, h3, h4, h5, h6, strong, a, code, pre) { color: inherit; }
 [data-asv-tone="faint"] .asv-md .asv-md-link[data-file-link] > code {
   border-color: color-mix(in srgb, var(--asv-ink-2) 26%, transparent);
@@ -838,7 +842,7 @@ html.handheld .agent-session-view > .aha-crew-overlay { top: 52px; }
   }
 }
 
-.asv-code { overflow: hidden; border: 1px solid var(--asv-line); border-radius: 10px; background: var(--asv-tint); }
+.asv-code { overflow: hidden; border: 1px solid var(--asv-line); border-radius: 10px; background: var(--asv-tint); contain: layout style paint; }
 .asv-code-head {
   display: flex;
   align-items: center;
@@ -854,6 +858,10 @@ html.handheld .agent-session-view > .aha-crew-overlay { top: 52px; }
 .asv-code-actions { display: inline-flex; flex: none; align-items: center; gap: 2px; }
 .asv-code pre { margin: 0; padding: 10px 12px 12px; overflow-x: auto; font-family: var(--asv-mono); font-size: 12.5px; line-height: 1.55; overflow-wrap: normal; }
 .asv-code code { font-family: inherit; white-space: pre; }
+.asv-code[data-windowed] pre { height: 520px; overflow: auto; line-height: 20px; }
+.asv-code-window { position: relative; display: block; min-width: max-content; }
+.asv-code-sizer { display: block; height: 0; overflow: hidden; visibility: hidden; white-space: pre; }
+.asv-code-line { display: block; height: 20px; line-height: 20px; white-space: pre; }
 .asv-code[data-wrapped] pre { overflow-x: hidden; white-space: pre-wrap; overflow-wrap: anywhere; }
 .asv-code[data-wrapped] code { white-space: pre-wrap; }
 .asv-copy,

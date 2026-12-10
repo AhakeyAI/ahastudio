@@ -119,3 +119,46 @@ export function indexWhere<T>(items: readonly T[], predicate: (item: T) => boole
   for (let i = 0; i < items.length; i += 1) if (predicate(items[i]!)) return i;
   return -1;
 }
+
+export interface TurnVolumeLike {
+  readonly prompt?: string;
+  readonly items: ReadonlyArray<{
+    readonly kind?: string;
+    readonly text?: string;
+  }>;
+}
+
+export const TURN_VIRTUALIZE_FLOOR = 4;
+export const TURN_VIRTUALIZE_ITEMS_MIN = 120;
+export const TURN_VIRTUALIZE_CHARS_MIN = 48_000;
+
+/**
+ * Decide whether the turn list should virtualize: either enough turns have accumulated, or a
+ * medium session carries enough rendered items / prose characters to benefit from windowing.
+ */
+export function shouldVirtualizeTurns(
+  turns: readonly TurnVolumeLike[],
+  opts: { minTurns?: number; minItems?: number; minChars?: number; floorTurns?: number } = {},
+): boolean {
+  const minTurns = opts.minTurns ?? 16;
+  const minItems = opts.minItems ?? TURN_VIRTUALIZE_ITEMS_MIN;
+  const minChars = opts.minChars ?? TURN_VIRTUALIZE_CHARS_MIN;
+  const floorTurns = opts.floorTurns ?? TURN_VIRTUALIZE_FLOOR;
+  if (turns.length >= minTurns) return true;
+  if (turns.length < floorTurns) return false;
+  let items = 0;
+  let chars = 0;
+  for (const turn of turns) {
+    items += turn.items.length;
+    if (items >= minItems) return true;
+    chars += turn.prompt?.length ?? 0;
+    for (const item of turn.items) {
+      // Only count eagerly rendered text; collapsed command/tool outputs stay unmounted.
+      if (item.kind === 'message' || item.kind === 'notice' || item.kind === 'plan') {
+        chars += item.text?.length ?? 0;
+      }
+    }
+    if (chars >= minChars) return true;
+  }
+  return false;
+}

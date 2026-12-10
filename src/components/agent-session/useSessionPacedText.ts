@@ -62,23 +62,38 @@ export function useSessionPacedText(
   }, [text, streaming, reducedMotion, reveals, rowKey]);
 
   const behind = !reducedMotion && shown < text.length;
+  const cancelRevealRef = useRef<(() => void) | null>(null);
   useEffect(() => {
     if (!behind) {
+      cancelRevealRef.current?.();
+      cancelRevealRef.current = null;
       if (!streaming) {
         reveals?.drawn.delete(rowKey);
       }
       return;
     }
-    return playNativeChatTextReveal(
+    // Keep the active rAF/deadline loop alive across incoming chunks; it reads `pace.current` on each frame.
+    if (cancelRevealRef.current) return;
+    cancelRevealRef.current = playNativeChatTextReveal(
       () => pace.current,
       (next) => {
         pace.current = next;
         reveals?.drawn.set(rowKey, next);
         setShown(next.shown);
+        if (next.shown >= next.source.length) {
+          cancelRevealRef.current = null;
+        }
       },
       FRAMES,
     );
   }, [behind, text, reveals, rowKey, streaming]);
+  useEffect(
+    () => () => {
+      cancelRevealRef.current?.();
+      cancelRevealRef.current = null;
+    },
+    [reveals, rowKey],
+  );
 
   const revealing = !reducedMotion && ((streaming && grew) || behind);
   const [lingering, setLingering] = useState(false);

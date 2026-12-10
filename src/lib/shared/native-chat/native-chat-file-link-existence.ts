@@ -45,6 +45,7 @@ type WatcherState<Target> = {
   held: Map<string, { target: Target; shown: boolean }>;
   subscribed: boolean;
   refresh: () => void;
+  scheduleRefresh: () => void;
 };
 
 /** One per session: which detected paths name files in the workspace, shared by every rendered message. */
@@ -87,7 +88,7 @@ export function createNativeChatFileLinkChecker<Target>(
     }
     if ((previous?.exists ?? false) !== exists) {
       for (const watcher of holders.get(key)?.watchers ?? []) {
-        watcher.refresh();
+        watcher.scheduleRefresh();
       }
     }
   };
@@ -208,17 +209,28 @@ export function createNativeChatFileLinkChecker<Target>(
         held: new Map(),
         subscribed: false,
         refresh: () => {},
+        scheduleRefresh: () => {},
       };
       const createSnapshot = (): NativeChatFileLinkSnapshot => ({
         check: (link) => lookup(link, state, true),
         peek: (link) => lookup(link, state, false),
       });
       let snapshot = createSnapshot();
+      let refreshQueued = false;
       state.refresh = () => {
+        refreshQueued = false;
         snapshot = createSnapshot();
         for (const listener of listeners) {
           listener();
         }
+      };
+      state.scheduleRefresh = () => {
+        if (refreshQueued) return;
+        refreshQueued = true;
+        queueMicrotask(() => {
+          if (!refreshQueued) return;
+          state.refresh();
+        });
       };
       return {
         subscribe: (listener) => {
