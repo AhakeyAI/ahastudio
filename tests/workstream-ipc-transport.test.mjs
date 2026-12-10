@@ -351,3 +351,29 @@ test('P2-07: disabled Workstreams answers workstream:snapshot cleanly', async (t
   disabledReg.dispose();
   assert.equal(disabledIpc.handlers.has('workstream:snapshot'), false, 'dispose removes rollback snapshot handler');
 });
+
+test('IPC: handoff-agent switches the CLI as the person; payloads are strict and the snapshot lists installed CLIs', async (t) => {
+  const rt = await setup(t);
+  const { invoke, ws, store, wakes } = rt;
+  const snap = await invoke('snapshot', {});
+  assert.deepEqual(snap.snapshot.availableClis, ['codex', 'claude', 'grok']);
+  const dev = store.insertAgent(ws.id, { role: 'task-agent', title: 'dev', handle: 'dev', cliId: 'codex', model: 'gpt-5-codex', cwd: rt.repo, readOnly: true });
+  for (const bad of [
+    { workstreamId: ws.id, agentId: dev.id, targetCli: 'claude', acknowledgeUnknownOutcome: 'forged' },
+    { workstreamId: ws.id, agentId: dev.id, targetCli: 'Claude Code' },
+    { workstreamId: ws.id, agentId: dev.id, targetCli: 'claude', reason: 'x'.repeat(4_001) },
+    { workstreamId: ws.id, agentId: dev.id },
+  ]) assert.deepEqual(await invoke('handoff-agent', bad), { ok: false, error: 'Invalid IPC payload' });
+  const res = await invoke('handoff-agent', { workstreamId: ws.id, agentId: dev.id, targetCli: 'claude', reason: '人决定换 CLI', autoStart: false });
+  assert.equal(res.ok, true, JSON.stringify(res));
+  assert.equal(res.fromCli, 'codex');
+  assert.equal(res.toCli, 'claude');
+  assert.equal(res.started, false);
+  const after = store.getAgent(ws.id, dev.id);
+  assert.equal(after.cliId, 'claude');
+  assert.equal(after.model, null);
+  assert.ok(store.listBoardEvents(ws.id).some((e) => e.from === 'user' && e.summary.includes('热接力：codex → claude')));
+  await waitFor(() => wakes.some((w) => w.includes('[human-takeover]') && w.includes('@dev')), { label: 'orchestrator told' });
+  const refused = await invoke('handoff-agent', { workstreamId: ws.id, agentId: dev.id, targetCli: 'pi' });
+  assert.equal(refused.ok, false);
+});

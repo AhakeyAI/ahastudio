@@ -719,3 +719,14 @@ test('Agents list: orchestrator leads Idle, then most recently updated first', (
   ], []);
   assert.deepEqual(groups.map((g) => [g.tier, g.entries.map((e) => e.agent.handle)]), [['idle', ['orchestrator', 'new', 'old']]]);
 });
+
+test('W3b handoffChoices: other installed CLIs only, refused with a Chinese reason when not idle or not a standalone agent', () => {
+  const agent = { cliId: 'codex', status: 'idle', waitingOn: null, lastOutcomeUnknown: false, archived: null, role: 'task-agent' };
+  assert.deepEqual(m.handoffChoices(agent, ['codex', 'claude', 'grok'], false), { targets: ['claude', 'grok'], disabledReason: null });
+  assert.match(m.handoffChoices(agent, ['codex'], false).disabledReason, /没有其他可用/);
+  assert.match(m.handoffChoices(agent, ['codex', 'claude'], true).disabledReason, /只读/);
+  assert.match(m.handoffChoices({ ...agent, status: 'running' }, ['codex', 'claude'], false).disabledReason, /先中断/);
+  assert.match(m.handoffChoices({ ...agent, lastOutcomeUnknown: true }, ['codex', 'claude'], false).disabledReason, /结果未知/);
+  assert.match(m.handoffChoices({ ...agent, role: 'swarm-member' }, ['codex', 'claude'], false).disabledReason, /独立子 Agent/);
+  assert.match(m.handoffChoices({ ...agent, archived: 'computer-kept' }, ['codex', 'claude'], false).disabledReason, /归档/);
+});

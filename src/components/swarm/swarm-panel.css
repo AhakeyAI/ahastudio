@@ -1363,6 +1363,9 @@ button.ws-group-head:hover { filter: brightness(0.985); }
 .ws-agent-form { display: flex; align-items: center; gap: 6px; padding: 0 8px 8px 28px; font-size: 12px; }
 .ws-agent-form input { flex: 1; min-width: 0; height: 26px; padding: 0 8px; border: 1px solid var(--sw-line-strong); border-radius: 5px; background: var(--sw-bg); color: var(--sw-ink); font: inherit; font-size: 12.5px; outline: none; }
 .ws-agent-form.is-danger { color: var(--sw-bad); }
+.ws-agent-form select { flex: none; height: 26px; padding: 0 6px; border: 1px solid var(--sw-line-strong); border-radius: 5px; background: var(--sw-bg); color: var(--sw-ink); font: inherit; font-size: 12.5px; outline: none; }
+.ws-agent-form select:focus, .ws-agent-form input:focus { border-color: var(--sw-accent); }
+.ws-handoff-from { flex: none; color: var(--sw-muted); font-variant-numeric: tabular-nums; }
 .ws-group-empty { padding: 8px 12px; font-size: 12px; color: var(--sw-faint); }
 
 @container ws-panel (max-width: 340px) {

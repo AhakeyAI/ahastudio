@@ -9,6 +9,7 @@ import {
   MoreHorizontal,
   PanelRightOpen,
   Pencil,
+  Repeat2,
   RotateCcw,
   Search,
   ShieldAlert,
@@ -29,6 +30,7 @@ import {
   filterEntriesByTimeRange,
   formatCompactRelativeTime,
   groupUnifiedMembers,
+  handoffChoices,
   type AgentTimeRange,
   type UnifiedMemberEntry,
 } from '../../lib/workstream-panel-model';
@@ -40,6 +42,8 @@ export interface WorkstreamMembersContext {
   workstreamId: string;
   agents: readonly WorkstreamAgentView[];
   readOnly: boolean;
+  /** Installed sub-agent CLIs, the targets of 「切换 CLI 接力」. */
+  availableClis?: readonly string[];
   onOpenWorkstreamAgent: (agent: WorkstreamAgentView) => void;
   onOpenTask?: (taskId: string) => void;
 }
@@ -88,6 +92,9 @@ function WorkstreamUnifiedMembers({
   const [renameText, setRenameText] = useState('');
   const [revivingId, setRevivingId] = useState<string | null>(null);
   const [reviveText, setReviveText] = useState('');
+  const [handoffId, setHandoffId] = useState<string | null>(null);
+  const [handoffCli, setHandoffCli] = useState('');
+  const [handoffReason, setHandoffReason] = useState('');
 
   const groups = useMemo(
     () => groupUnifiedMembers(ws.agents, detail?.members ?? [], query),
@@ -186,6 +193,26 @@ function WorkstreamUnifiedMembers({
     }
   };
 
+  const handleHandoffSubmit = async (agent: WorkstreamAgentView) => {
+    if (readOnly || !handoffCli) return;
+    setBusy(`handoff:${agent.id}`);
+    try {
+      const reason = handoffReason.trim();
+      const res = await getWorkstreamTransport().handoffAgent({
+        workstreamId: ws.workstreamId, agentId: agent.id, targetCli: handoffCli, ...(reason ? { reason } : {}),
+      });
+      if (!res.ok) onNotify?.(res.error);
+      else {
+        onNotify?.(`@${agent.handle} 已从 ${res.fromCli} 切换到 ${res.toCli}，在同一 worktree 接力`);
+        setHandoffId(null);
+        setHandoffReason('');
+        refreshWs();
+      }
+    } finally {
+      setBusy(null);
+    }
+  };
+
   const actSwarm = async (member: SwarmMemberView, action: 'kill') => {
     if (!detail || readOnly || detail.readOnly) return;
     const key = `${member.id}:${action}`;
@@ -219,6 +246,8 @@ function WorkstreamUnifiedMembers({
     const archived = Boolean(agent.archived);
     const isRenaming = renamingId === agent.id;
     const isReviving = revivingId === agent.id;
+    const isHandingOff = handoffId === agent.id;
+    const handoff = entry.canHandoff ? handoffChoices(agent, ws.availableClis ?? [], readOnly) : null;
     const [firstPerm, ...morePerms] = archived ? [] : agent.pendingPermissions;
     const killArmed = Boolean(swarmMember && confirmKill === swarmMember.id);
     const statusText = archived
@@ -301,6 +330,15 @@ function WorkstreamUnifiedMembers({
                     <Square size={12} /> Interrupt turn
                   </DropdownMenuItem>
                 )}
+                {handoff && handoff.targets.length > 0 && (
+                  <DropdownMenuItem
+                    disabled={busy !== null || handoff.disabledReason !== null}
+                    title={handoff.disabledReason ?? `在同一 worktree 换用其他 CLI 继续（当前 ${agent.cliId}）`}
+                    onSelect={() => { setHandoffId(agent.id); setHandoffCli(handoff.targets[0]!); setHandoffReason(''); }}
+                  >
+                    <Repeat2 size={13} /> 切换 CLI 接力
+                  </DropdownMenuItem>
+                )}
                 {entry.canRevive && (
                   <DropdownMenuItem disabled={busyOrReadOnly || agent.lastOutcomeUnknown} onSelect={() => { setRevivingId(agent.id); setReviveText(''); }}>
                     <RotateCcw size={13} /> Message to revive
@@ -374,6 +412,40 @@ function WorkstreamUnifiedMembers({
             />
             <button type="button" className="ws-act-btn is-primary" disabled={readOnly || !reviveText.trim() || busy !== null} onClick={() => void handleReviveSubmit(agent)}>Send</button>
             <button type="button" className="ws-act-btn" onClick={() => setRevivingId(null)}>Cancel</button>
+          </div>
+        )}
+        {isHandingOff && handoff && (
+          <div className="ws-agent-form is-handoff">
+            <span className="ws-handoff-from" title="当前 CLI">{agent.cliId} →</span>
+            <select
+              autoFocus
+              value={handoffCli}
+              aria-label={`@${agent.handle} 的目标 CLI`}
+              onChange={(e) => setHandoffCli(e.target.value)}
+            >
+              {handoff.targets.map((cli) => <option key={cli} value={cli}>{cli}</option>)}
+            </select>
+            <input
+              value={handoffReason}
+              maxLength={4000}
+              placeholder="接力说明（可选）"
+              aria-label={`@${agent.handle} 的接力说明`}
+              onChange={(e) => setHandoffReason(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') void handleHandoffSubmit(agent);
+                if (e.key === 'Escape') setHandoffId(null);
+              }}
+            />
+            <button
+              type="button"
+              className="ws-act-btn is-primary"
+              disabled={readOnly || !handoffCli || busy !== null || handoff.disabledReason !== null}
+              title={handoff.disabledReason ?? '停止旧 CLI 并在同一 worktree 启动新 CLI'}
+              onClick={() => void handleHandoffSubmit(agent)}
+            >
+              {busy === `handoff:${agent.id}` ? '切换中…' : '确认切换'}
+            </button>
+            <button type="button" className="ws-act-btn" onClick={() => setHandoffId(null)}>取消</button>
           </div>
         )}
         {killArmed && swarmMember && (

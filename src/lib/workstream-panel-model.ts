@@ -600,7 +600,29 @@ export interface UnifiedMemberEntry {
   canInterrupt: boolean;
   canRename: boolean;
   canRevive: boolean;
+  /** 「切换 CLI 接力」: a live standalone sub-agent (HandoffAgent refuses the rest). */
+  canHandoff: boolean;
   canSyncLandKill: boolean;
+}
+
+/**
+ * CLIs a sub-agent can be handed over to: installed ones other than its current CLI, and why the
+ * action is disabled right now (null when it may run).
+ */
+export function handoffChoices(
+  agent: Pick<WorkstreamAgentView, 'cliId' | 'status' | 'waitingOn' | 'lastOutcomeUnknown' | 'archived' | 'role'>,
+  availableClis: readonly string[],
+  readOnly: boolean,
+): { targets: string[]; disabledReason: string | null } {
+  const targets = availableClis.filter((cli) => cli !== agent.cliId);
+  const disabledReason = readOnly ? '这个 Workstream 只读，不能切换 CLI'
+    : agent.archived ? '已归档的 Agent 不能切换 CLI'
+      : agent.role !== 'task-agent' && agent.role !== 'listener' ? '只有独立子 Agent 可以切换 CLI'
+        : agent.lastOutcomeUnknown ? '上一轮结果未知：先核对并确认，再切换 CLI'
+          : agent.status === 'running' || agent.waitingOn ? '正在执行回合：先中断，再切换 CLI'
+            : targets.length === 0 ? '本机没有其他可用的 CLI'
+              : null;
+  return { targets, disabledReason };
 }
 
 export function classifyMemberTier(agent: Pick<WorkstreamAgentView, 'archived' | 'waitingOn' | 'pendingPermissions' | 'lastOutcomeUnknown' | 'status'>): MemberTier {
@@ -652,6 +674,7 @@ export function groupUnifiedMembers(
       canInterrupt: isStandalone && !agent.archived && (agent.status === 'running' || agent.status === 'pending'),
       canRename: (isStandalone || agent.role === 'orchestrator') && agent.archived !== 'computer-deleted',
       canRevive: isStandalone && agent.archived === 'computer-kept',
+      canHandoff: isStandalone && !agent.archived,
       canSyncLandKill: Boolean(swarmMember && swarmMember.roleKind === 'member' && swarmMember.state !== 'killed'),
     });
   }

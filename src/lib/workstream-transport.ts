@@ -11,6 +11,8 @@ import type {
   WorkstreamApi,
   WorkstreamBoardEvent,
   WorkstreamEvent,
+  WorkstreamHandoffInput,
+  WorkstreamHandoffResult,
   WorkstreamRepoBinding,
   WorkstreamSnapshot,
   WorkstreamTask,
@@ -44,6 +46,7 @@ export interface WorkstreamTransport {
   sendToAgent(input: { workstreamId: string; agentId: string; text: string; taskId?: string; attachments?: AgentTurnAttachment[]; steer?: boolean }): Promise<TransportResult<{ accepted: boolean }>>;
   interruptAgent(input: { workstreamId: string; agentId: string }): Promise<TransportResult<{ interrupted: boolean }>>;
   renameAgent(input: { workstreamId: string; agentId: string; title: string }): Promise<TransportResult<{ agent: WorkstreamAgentView }>>;
+  handoffAgent(input: WorkstreamHandoffInput): Promise<TransportResult<WorkstreamHandoffResult>>;
   answerAskUser(input: { workstreamId: string; askId: string; answers: AskUserQueueItem['answers'] | null }): Promise<TransportResult<{ item: AskUserQueueItem }>>;
   respondAgentPermission(input: { workstreamId: string; agentId: string; requestId: string; allow: boolean; reason?: string }): Promise<TransportResult<{ resolved: boolean }>>;
   acknowledgeUnknownOutcome(input: { workstreamId: string; agentId: string }): Promise<TransportResult<{ agent: WorkstreamAgentView }>>;
@@ -105,6 +108,7 @@ export const desktopWorkstreamTransport: WorkstreamTransport = {
   sendToAgent: via('sendToAgent'),
   interruptAgent: via('interruptAgent'),
   renameAgent: via('renameAgent'),
+  handoffAgent: via('handoffAgent'),
   answerAskUser: via('answerAskUser'),
   respondAgentPermission: via('respondAgentPermission'),
   acknowledgeUnknownOutcome: via('acknowledgeUnknownOutcome'),

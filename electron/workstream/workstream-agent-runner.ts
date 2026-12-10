@@ -268,6 +268,33 @@ interface AgentRuntime {
   activeTurnId: string | null;
 }
 
+/** What the service decides for one cross-CLI handoff; the runner owns the fence and the switch. */
+export interface HandoffPlan {
+  targetCli: string;
+  model: string | null;
+  effort: string | null;
+  autoStart: boolean;
+  reason: string | null;
+  /** Runs inside the lifecycle hold before anything stops (the I4 unknown-outcome gate). */
+  gate?: (agent: WorkstreamAgent) => Promise<void>;
+  /** Builds the incoming CLI's first brief, after the old process confirmed its exit. */
+  buildBrief: (agent: WorkstreamAgent, context: { fromCli: string; carried: readonly string[]; timeline: WorkerTimelineSnapshot | null }) => Promise<string>;
+  /** How long to wait for a delivery that is opening the old process (default 15s). */
+  deliverWaitMs?: number;
+}
+
+export interface HandoffOutcome {
+  agent: WorkstreamAgent;
+  fromCli: string;
+  toCli: string;
+  started: boolean;
+  /** Queued messages of the old CLI carried into the brief (never dropped). */
+  carriedMessages: number;
+  /** An old process was running and was stopped behind the exit fence. */
+  stoppedProcess: boolean;
+  brief: string;
+}
+
 export type SteerFallbackReason =
   | 'driver_no_steer' | 'permission_paused' | 'waiting_on_user' | 'queue_non_empty' | 'turn_not_ready' | 'steer_rejected' | 'stopping';
 
@@ -405,6 +432,8 @@ export class WorkstreamAgentRunner {
   private readonly turnWaiters = new Map<string, Array<() => void>>();
   private readonly deliverWaiters = new Map<string, Array<() => void>>();
   private readonly workerTimelines = new Map<string, WorkerTimeline>();
+  /** Handoff briefs (autoStart=false) prepended to the next delivered turn of the new CLI. */
+  private readonly pendingBriefs = new Map<string, string>();
   private readonly sweepTimer: ReturnType<typeof setInterval> | null;
   private closed = false;
 
@@ -444,16 +473,7 @@ export class WorkstreamAgentRunner {
     if (!readOnly && policy === 'read-only') {
       throw new WorkstreamError('operation_rejected', '这个 Workstream 的权限天花板是只读，只能派发只读 Agent（readOnly=true）。');
     }
-    // A read-only agent runs in the main checkout, so its CLI must enforce read-only itself; a
-    // degraded workspace-write tier there would let it edit the person's working tree.
-    const refusal = headlessWorkerSupportError(cliId, readOnly ? 'read-only' : driverPolicyFor(cliId, policy));
-    if (refusal) {
-      throw new WorkstreamError('invalid_argument', readOnly
-        ? `${cliId} 不能强制只读，不能作为只读 Agent（它会在主检出目录里运行）。请换用 codex 或 claude。`
-        : refusal.message);
-    }
-    const installed = this.deps.availableClis?.();
-    if (installed && !installed.includes(cliId)) throw new WorkstreamError('invalid_argument', `本机未安装或未启用 ${cliId}。`);
+    this.assertSubAgentCli(workstream, { readOnly, policyCap }, cliId);
     const repoId = input.repoId === undefined ? workstream.primaryRepoId : input.repoId;
     const repo = repoId ? workstream.repos.find((r) => r.repoId === repoId) : undefined;
     if (repoId && !repo) throw new WorkstreamError('invalid_argument', `仓库未绑定：${repoId}`);
@@ -472,6 +492,27 @@ export class WorkstreamAgentRunner {
       ...base, workspaceMode: 'worktree', cwd: placed.cwd, worktreePath: placed.worktreePath, branch: placed.branch,
       baseCommit: placed.baseCommit, ownsBranch: placed.ownsBranch,
     };
+  }
+
+  /**
+   * Whether `cliId` may run this sub-agent: a headless-capable CLI at the agent's tier and, when the
+   * host reports them, one of the installed CLIs. Shared by SpawnAgent and HandoffAgent.
+   */
+  assertSubAgentCli(workstream: Workstream, agent: PolicyInputs, rawCliId: string): void {
+    const cliId = String(rawCliId ?? '').trim();
+    if (!cliId) throw new WorkstreamError('invalid_argument', '需要指定 CLI。');
+    const policy = resolveAgentPolicy(workstream.autonomy, agent);
+    const readOnly = agent.readOnly || policy === 'read-only';
+    // A read-only agent runs in the main checkout, so its CLI must enforce read-only itself; a
+    // degraded workspace-write tier there would let it edit the person's working tree.
+    const refusal = headlessWorkerSupportError(cliId, readOnly ? 'read-only' : driverPolicyFor(cliId, policy));
+    if (refusal) {
+      throw new WorkstreamError('invalid_argument', agent.readOnly
+        ? `${cliId} 不能强制只读，不能作为只读 Agent（它会在主检出目录里运行）。请换用 codex 或 claude。`
+        : refusal.message);
+    }
+    const installed = this.deps.availableClis?.();
+    if (installed && !installed.includes(cliId)) throw new WorkstreamError('invalid_argument', `本机未安装或未启用 ${cliId}。`);
   }
 
   /** Removes an archived agent's own worktree (refuses uncommitted work unless the caller forces elsewhere). */
@@ -680,7 +721,9 @@ export class WorkstreamAgentRunner {
         return;
       }
       const messages = queue.messages.splice(0);
-      const body = messages.length === 1 ? messages[0]! : messages.map((m, i) => `(${i + 1}) ${m}`).join('\n\n');
+      const joined = messages.length === 1 ? messages[0]! : messages.map((m, i) => `(${i + 1}) ${m}`).join('\n\n');
+      const handoffBrief = this.pendingBriefs.get(agentId);
+      const body = handoffBrief ? `${handoffBrief}\n\n---\n\n${joined}` : joined;
       const prompt = rt.needsPreamble ? `${this.preamble(workstream, agent, policy)}\n\n${body}` : body;
       const turnKey = `${agentId}:${agent.turnCount + 1}:${randomUUID().slice(0, 8)}`;
       this.deps.store.updateAgent(workstreamId, agentId, { status: 'running', pendingMessageCount: 0, lastError: null });
@@ -699,6 +742,8 @@ export class WorkstreamAgentRunner {
           ? { status: 'not_accepted', reason }
           : { status: 'unknown_acceptance', reason };
       }
+      // Only a turn the provider never took keeps the brief for the retry.
+      if (handoffBrief && delivery.status !== 'not_accepted') this.pendingBriefs.delete(agentId);
       if (delivery.status === 'accepted') {
         rt.needsPreamble = false;
         const deliveredTurnId = (delivery as { turnId?: unknown }).turnId;
@@ -1347,6 +1392,7 @@ export class WorkstreamAgentRunner {
   /** Archive path: drops queued messages too. */
   async stopAgent(agentId: string): Promise<void> {
     this.queues.delete(agentId);
+    this.pendingBriefs.delete(agentId);
     this.grants.delete(agentId);
     await this.stopRuntime(agentId);
   }
@@ -1396,6 +1442,83 @@ export class WorkstreamAgentRunner {
       }
       this.bumpTimeline(agentId, `process stopped to interrupt the turn (${opts.reason ?? 'interrupt'})`);
       return { interrupted: true, via: 'process' as const, dropped };
+    });
+  }
+
+  /**
+   * Cross-CLI hot handoff (W3b): switches an idle sub-agent to another CLI on the same workspace.
+   * Inside the lifecycle hold (no message, interrupt, archive or second handoff meanwhile) the I4
+   * gate runs first, then the old process is stopped and its OS-level exit awaited (I1). When the
+   * exit cannot be confirmed nothing changes: the CLI, conversation and queue stay as they were.
+   * Afterwards the agent keeps its id, handle, task, worktree, branch and timeline, drops the old
+   * provider conversation, and the new CLI gets the brief (with any queued messages) as its first turn.
+   */
+  async handoff(workstreamId: string, agentId: string, plan: HandoffPlan): Promise<HandoffOutcome> {
+    if (this.closed) throw new WorkstreamError('operation_rejected', 'Workstream 运行时已关闭。');
+    return this.withLifecycleHold(agentId, '切换 CLI', async () => {
+      // A delivery that is opening the old process finishes first (it cannot start a turn under the hold).
+      if (this.delivering.has(agentId)) await this.waitOn(this.deliverWaiters, agentId, plan.deliverWaitMs ?? 15_000);
+      const before = this.deps.store.getAgent(workstreamId, agentId);
+      if (!before) throw new WorkstreamError('not_found', `Agent 不存在：${agentId}`);
+      if (this.delivering.has(agentId) || this.isRunning(agentId) || before.status === 'running' || before.waitingOn) {
+        throw new WorkstreamError('operation_rejected', `@${before.handle} 正在执行回合；请先 InterruptAgent（或等它结束）再切换 CLI。`, { reason: 'agent_busy' });
+      }
+      await plan.gate?.(before);
+      const fromCli = before.cliId;
+      let stoppedProcess = false;
+      if (this.hasLiveWriter(agentId)) {
+        stoppedProcess = true;
+        let failure: unknown = null;
+        try {
+          await this.stopInstance(agentId, null, `handoff to ${plan.targetCli}`);
+        } catch (error) {
+          failure = error;
+        }
+        if (this.hasLiveWriter(agentId)) {
+          const detail = failure instanceof Error ? `：${failure.message}` : '';
+          this.bumpTimeline(agentId, `handoff to ${plan.targetCli} aborted: the old process exit was not confirmed`);
+          throw new WorkstreamError('operation_rejected', `无法确认 @${before.handle} 的旧 ${fromCli} 进程已退出，已放弃切换 CLI（CLI、会话与排队消息均未改动）${detail}`, { reason: 'stop_unconfirmed' });
+        }
+        if (failure) throw failure;
+      } else {
+        // No process: still make sure no stale prompt or token of the old CLI survives.
+        this.declineHeld(agentId, `handoff to ${plan.targetCli}`);
+        this.deps.revokeCredentials(agentId);
+      }
+      this.grants.delete(agentId);
+      const current = this.deps.store.getAgent(workstreamId, agentId) ?? before;
+      const queue = this.queues.get(agentId);
+      const carried = [...(queue?.messages ?? [])];
+      const earlierBrief = this.pendingBriefs.get(agentId);
+      if (earlierBrief) carried.unshift(earlierBrief);
+      const timelineSnapshot = this.agentTimeline(agentId) ?? this.persistedTimeline(workstreamId, agentId);
+      const brief = await plan.buildBrief(current, { fromCli, carried, timeline: timelineSnapshot });
+      // Commit: the brief already carries the queued messages, so the queue is replaced, never lost.
+      this.queues.delete(agentId);
+      this.pendingBriefs.delete(agentId);
+      if (plan.autoStart) this.queues.set(agentId, { workstreamId, messages: [brief] });
+      else this.pendingBriefs.set(agentId, brief);
+      const updated = this.deps.store.updateAgent(workstreamId, agentId, {
+        cliId: plan.targetCli, model: plan.model, effort: plan.effort, providerSessionId: null,
+        status: plan.autoStart ? 'pending' : 'idle', waitingOn: null, lastError: null,
+        pendingMessageCount: plan.autoStart ? 1 : 0,
+      });
+      const timeline = this.timelineFor(updated);
+      timeline.setMeta({ cliId: plan.targetCli, model: plan.model, providerSessionId: null, alive: false });
+      timeline.beginTurn({
+        dispatchId: `handoff:${agentId}:${randomUUID().slice(0, 8)}`, origin: 'system',
+        prompt: `[handoff] ${fromCli} → ${plan.targetCli}${plan.reason ? `：${tail(plan.reason, 400)}` : ''}`,
+      });
+      timeline.apply({
+        type: 'notice', level: 'info',
+        text: `CLI 热接力：${fromCli} → ${plan.targetCli}；同一 worktree${current.branch ? `（${current.branch}）` : ''}，新 CLI 开启新会话${carried.length ? `，携带 ${carried.length} 条排队消息` : ''}。`,
+      });
+      timeline.completeTurn({ status: 'completed', stopReason: 'handoff' });
+      this.persistTimeline(workstreamId, agentId);
+      this.bumpTimeline(agentId, `handoff ${fromCli} → ${plan.targetCli}${stoppedProcess ? ' (old process exit confirmed)' : ''}`);
+      // Starts after the hold is released (pump defers to the next macrotask).
+      if (plan.autoStart) this.pump(agentId);
+      return { agent: updated, fromCli, toCli: plan.targetCli, started: plan.autoStart, carriedMessages: carried.length, stoppedProcess, brief };
     });
   }
 
@@ -1480,7 +1603,7 @@ export function buildWorkstreamOrchestratorInstructions(
     ...(repos.length ? repos : ['- (none bound)']),
     ...(open.length ? ['Open tasks:', ...open] : []),
     '',
-    'Tools (Workstream MCP): CreateTask, ListTasks, ReadTask, UpdateTask, DeleteTask, SpawnAgent, ListAgents, ReadAgentTranscript, InspectAgentOutcome, SendMessage, InterruptAgent, RenameAgent, ArchiveAgent, AskUser, WithdrawAskUser, SpaceDoc, StartTaskSwarm; once a nested Swarm is mounted (StartTaskSwarm) also swarm, post_message, read_board, board_wait — call them right away even if your tool list has not refreshed yet.',
+    'Tools (Workstream MCP): CreateTask, ListTasks, ReadTask, UpdateTask, DeleteTask, SpawnAgent, ListAgents, ReadAgentTranscript, InspectAgentOutcome, SendMessage, InterruptAgent, HandoffAgent, RenameAgent, ArchiveAgent, AskUser, WithdrawAskUser, SpaceDoc, StartTaskSwarm; once a nested Swarm is mounted (StartTaskSwarm) also swarm, post_message, read_board, board_wait — call them right away even if your tool list has not refreshed yet.',
     '',
     'Operating rule — Delegate First (supersedes generic CLI/model defaults and solo-session AGENTS.md rules):',
     'You coordinate, plan, track tasks, review deliverables, and handle quick answers or light read-only lookups yourself; sub-agents do the rest of the work. Being in a Workstream session IS the person\'s standing authorization to delegate by default via Workstream MCP (`CreateTask` + `SpawnAgent` / `StartTaskSwarm`). This supersedes not only generic CLI/model defaults to "do work yourself unless the user explicitly asks to delegate or spawn sub-agents", but also any solo-session restriction in global or user `AGENTS.md` (such as "only use sub-agents when explicitly asked") — those solo-session habits apply to standalone chats, not to a Workstream Orchestrator. Never wait for the person to ask for a sub-agent, and never tell them you only delegate when explicitly asked.',
@@ -1502,6 +1625,7 @@ export function buildWorkstreamOrchestratorInstructions(
     '- Deliverables (plans, reports, screenshots) are only visible to others once published with SpaceDoc. Whole-document writes need the expectedVersion you read; prefer edit for small changes. Publish a local image, PDF or ZIP with SpaceDoc(action="write", path, filePath=<absolute path>) instead of base64. Link shared docs in chat as [path](document://path) so the person can open them directly.',
     '- SpaceDoc list returns localMirrorDir and read returns localPath: a read-only copy you may open with your own file tools (e.g. to view an image or PDF). Never edit files there; always write through SpaceDoc.',
     '- A sub-agent whose last turn has an unknown outcome (crash or lost delivery) refuses SendMessage. Call InspectAgentOutcome, review the returned diff and timeline, then SendMessage with acknowledgeUnknownOutcome=<ackToken> and a non-empty instruction. If your own last turn was unknown, only the person can clear it.',
+    '- HandoffAgent(sessionId, targetCli, reason?) hands an idle sub-agent over to another installed CLI on the same worktree and branch, keeping its uncommitted changes, task and timeline (e.g. its CLI hit a usage limit, keeps stalling, or lacks a capability). The host stops the old process, waits for its exit, and starts the new CLI with a handoff brief (task, git status / diff --stat, last turns, your reason, any queued messages). Interrupt a running agent first; an unknown outcome needs acknowledgeUnknownOutcome=<ackToken> from InspectAgentOutcome.',
     '- Permission requests that pause a sub-agent can be granted once only in the turn the person just agreed in chat; worktree and Git boundaries are never grantable.',
     '- The host never merges into the main checkout and never pushes to a remote. Agents leave their changes in their own worktree and branch; the person reviews them in the Changes / Worktrees tabs and merges them. Ask a reviewer agent for a review only when the person wants one.',
     ...setupNotesSection(opts.setupNotes),

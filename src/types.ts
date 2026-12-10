@@ -1566,8 +1566,27 @@ export interface WorkstreamSnapshot {
   swarms: Record<string, SwarmSummaryView>;
   permissionRequests: WorkstreamPermissionRequestView[];
   orchestratorSessionId: string | null;
+  /** Installed headless sub-agent CLIs (targets of 「切换 CLI 接力」); absent on older hosts. */
+  availableClis?: string[];
   readOnly: boolean;
   persistenceHealth: OrchestrationPersistenceHealth | null;
+}
+
+export interface WorkstreamHandoffInput {
+  workstreamId: string;
+  agentId: string;
+  targetCli: string;
+  model?: string;
+  effort?: string;
+  reason?: string;
+  autoStart?: boolean;
+}
+
+export interface WorkstreamHandoffResult {
+  agent: WorkstreamAgentView;
+  fromCli: string;
+  toCli: string;
+  started: boolean;
 }
 
 export interface WorkstreamEvent {
@@ -1592,6 +1611,7 @@ export interface WorkstreamApi {
   sendToAgent: (opts: { workstreamId: string; agentId: string; text: string; taskId?: string; attachments?: AgentTurnAttachment[]; steer?: boolean }) => WorkstreamResult<{ accepted: boolean }>;
   interruptAgent: (opts: { workstreamId: string; agentId: string }) => WorkstreamResult<{ interrupted: boolean }>;
   renameAgent: (opts: { workstreamId: string; agentId: string; title: string }) => WorkstreamResult<{ agent: WorkstreamAgentView }>;
+  handoffAgent: (opts: WorkstreamHandoffInput) => WorkstreamResult<WorkstreamHandoffResult>;
   answerAskUser: (opts: { workstreamId: string; askId: string; answers: Record<string, { selectedLabels: string[]; customText?: string }> | null }) => WorkstreamResult<{ item: AskUserQueueItem }>;
   respondAgentPermission: (opts: { workstreamId: string; agentId: string; requestId: string; allow: boolean; reason?: string }) => WorkstreamResult<{ resolved: boolean }>;
   acknowledgeUnknownOutcome: (opts: { workstreamId: string; agentId: string }) => WorkstreamResult<{ agent: WorkstreamAgentView }>;

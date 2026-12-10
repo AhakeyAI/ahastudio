@@ -33,6 +33,7 @@ export async function dispatchWorkstreamTool(
     case 'InspectAgentOutcome': return service.inspectAgentOutcome(caller, args);
     case 'SendMessage': return service.sendMessage(caller, args);
     case 'InterruptAgent': return service.interruptAgent(caller, args);
+    case 'HandoffAgent': return service.handoffAgent(caller, args);
     case 'RenameAgent': return service.renameAgent(caller, args);
     case 'ArchiveAgent': return service.archiveAgent(caller, args);
     case 'AskUser': return service.askUserQuestions(caller, args);

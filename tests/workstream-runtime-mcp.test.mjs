@@ -46,7 +46,7 @@ async function rejects(promise, code) {
 // ---------------------------------------------------------------------------------------------
 
 test('capabilities, tool catalog and Orchestrator prompt follow D6 and §5.3.1', (t) => {
-  assert.equal(WORKSTREAM_TOOL_NAMES.length, 21);
+  assert.equal(WORKSTREAM_TOOL_NAMES.length, 22);
   assert.equal(WORKSTREAM_TOOL_NAMES.includes('Automation'), false);
   for (const name of ['ReadAgentTranscript', 'WithdrawAskUser']) assert.ok(WORKSTREAM_TOOL_NAMES.includes(name), name);
   assert.equal(canServeAsOrchestrator('codex'), true);
