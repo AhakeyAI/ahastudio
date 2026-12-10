@@ -2,7 +2,9 @@
 
 # AhaStudio
 
-**面向本机多 Coding Agent 协作的桌面端终端工作台与 MCP 编排引擎**
+**面向本机多 Coding Agent 协作的桌面工作台：原生会话、Swarm 2.0、Workstreams 与持久化终端**
+
+简体中文 | [English](./README.en.md)
 
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](./LICENSE)
 [![Electron](https://img.shields.io/badge/Electron-45-47848F?logo=electron&logoColor=white)](https://www.electronjs.org/)
@@ -10,7 +12,7 @@
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.7-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
 [![Platform](https://img.shields.io/badge/Platform-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey)]()
 
-让本机已安装的 Claude Code、Codex、Gemini CLI、Antigravity、Grok 等 10 款 Coding Agent 在统一的多窗格终端中协同工作——内置本地 MCP 编排、Git Worktree 隔离、守护进程持久化、Agent 状态感知与声纹锁定语音输入。
+直接驱动你本机已安装、已登录的 Coding Agent CLI（Codex、Claude Code、Antigravity、Grok、OpenCode、Pi、Gemini CLI 等），在统一的桌面工作台中完成原生对话、Swarm 多 Agent 协同、Workstreams 任务编排、Git Worktree 隔离审查、持久化多窗格终端与声纹锁定语音输入。
 
 </div>
 
@@ -18,44 +20,61 @@
 
 ## 核心特性
 
-### 1. 多 Coding Agent 协作与本地 MCP 编排
-- **本地 stdio MCP 桥接（`aha`）**：内建 `aha-mcp-server.cjs`，让终端里正在对话的 Agent 直接拥有团队编排能力，无需外部云端中转：
-  - **Coordinator 工具**：`list_coding_agents`、`delegate_task`、`team_status`、`team_wait`、`message_worker`、`manage_worker`
-  - **Worker 工具**：`report_done`、`ask_coordinator`（授权时可递归派发子任务）
-- **Agent 名册与智能选型（Roster & Auto-Routing）**：聚合本机 CLI 安装状态、特长描述、默认模型、Hook/MCP 就绪状态与空闲窗格；`agent: "auto"` 会根据任务类型（`architecture` / `implementation` / `debug` / `tests` / `review` / `research` / `docs`）自动择优，并在代码评审场景优先选择**异构模型**。
-- **派发确认闸门（Dispatch Proposal Gate）**：支持 `chat-and-guard`（两步对话确认）与 `always-ui`（界面弹窗审批），拉起 Worker 前可随时确认、取消或临时改派 Agent / Worktree / 模型。
-- **Crew 面板与快捷直派**：支持单窗格一键开关**编排模式**、实时查看父子 Worker 谱系与权限审批请求，并在底部直接通过 `@cli 任务` + `WT`（Git Worktree 开关）快捷派活。
+### 1. 原生多 CLI Agent 会话工作台
+AhaStudio 不接管你的模型密钥，直接以原生协议驱动本机已登录的 Coding Agent CLI，在统一的会话界面（`AgentSessionView`）中提供一致的交互体验：
+- **6 款原生无头会话驱动**：支持 Codex（App Server）、Claude Code（Stream-JSON）、Antigravity（ACP）、Grok（ACP）、OpenCode（ACP）与 Pi（RPC）。
+- **统一操控与斜杠命令**：支持模型与思考强度（Effort）切换、会话恢复与历史列表、图片粘贴、以及 `/model`、`/clear`、`/history`、`/rename`、`/swarm`、`/teamwork` 与各 CLI 技能 / 扩展命令。
+- **5 档权限模型 + 独立只读开关**：支持 `own`（沿用 CLI 自身配置）、`ask`、`accept-edits`、`auto`、`full-access` 五档权限与独立 `readOnly` 模式，按各驱动真实能力自动收敛，避免提供无效选项。
+- **终端热接管（Terminal Handoff）**：支持在原生会话与交互式终端之间切换并恢复同一上下文，由单写者锁保证不会同时写入同一工作区。
 
-### 2. 原生集成 10 款本机 Coding Agent CLI
-AhaStudio 直接拉起你本机已安装、已登录的 CLI 工具，沿用各自原有配置与账单，不接管你的模型密钥：
+### 2. Swarm 2.0 多 Agent 协同
+通过独立的本地 stdio MCP 服务（`swarm-mcp-server.cjs`），在任意支持编排的对话中拉起协作小队：
+- **即时组队与蓝图模式**：支持 `/swarm` 直接协作，或 `/teamwork` 先制定工作范围与分工蓝图，经由你在对话中确认（`approve_plan`）后再创建成员；开启 `swarmAutoTeam` 后，普通对话也可在回合中途按需调用 `start_swarm` 组队。
+- **共享消息板与按需唤醒**：成员通过 `post_message`、`read_board`、`board_wait` 在共享频道协作，支持 `@成员`、`@coordinator`、`@#channel` 定向唤醒与 `#序号` 引用。
+- **运行中实时转向（Live Steer）**：协调者可在不打断子 Agent 当前回合的前提下，将补充指令直接注入正在运行的会话（不支持的 CLI 自动退回排队唤醒）。
+- **权限上限继承与一次性授权**：所有成员自动继承主对话权限上限且只降不升；遇到越界审批时在面板或对话中由人工一次性授权（`grant`）。结束且工作树干净的成员支持自动清理（`swarmAutoCleanup`）。
 
-| Agent CLI | 命令 | Agent Hooks 状态/权限感知 | MCP 编排接入方式 |
-| :--- | :--- | :---: | :--- |
-| **Claude Code** | `claude` | 支持 | 启动参数自动注入（不改全局配置） |
-| **Codex** | `codex` | 支持 | 启动参数自动注入（不改全局配置） |
-| **Gemini CLI** | `gemini` | 支持 | 设置页一键配置 |
-| **Antigravity** | `agy` | 支持 | 设置页一键配置 |
-| **Grok** | `grok` | 支持 | 设置页一键配置（TOML） |
-| **Qwen Code** | `qwen` | 支持 | 设置页一键配置 |
-| **OpenCode** | `opencode` | — | 设置页一键配置 |
-| **Qoder CLI** | `qodercli` | — | `aha` CLI 降级协作 |
-| **Kimi** | `kimi` | — | `aha` CLI 降级协作 |
-| **Pi** | `pi` | — | `aha` CLI 降级协作 |
+### 3. Workstreams 任务流与编排平台
+面向跨任务、长周期工程协作的顶层编排工作空间（基于独立的 `workstream-mcp-server.cjs`）：
+- **常驻 Orchestrator 与任务系统**：内置任务生命周期管理（`CreateTask` / `ListTasks` / `ReadTask` / `UpdateTask` / `DeleteTask`）与版本化共享文件空间（`SpaceDoc`，支持文本分段读取、编辑、评论及图片/PDF/ZIP 等二进制文件发布）。
+- **子 Agent 全生命周期调度**：支持派生独立任务 Agent 或只读监听器（`SpawnAgent`），并进行消息通信与实时转向（`SendMessage`）、软中断（`InterruptAgent`）、翻阅历史回合（`ReadAgentTranscript`）、崩溃后状态核查（`InspectAgentOutcome`）及归档复活（`ArchiveAgent`）。
+- **嵌套 Swarm**：复杂任务可在不重启 Orchestrator 的前提下原地挂载嵌套 Swarm（`StartTaskSwarm`）。
+- **跨 CLI 同 Worktree 热接力（`HandoffAgent`）**：当某个子 Agent 触发额度上限、卡死或缺少特定能力时，可在保留当前 Worktree、分支与未提交改动的前提下，等待旧进程 OS 级退出后无缝移交给另一款本机 CLI 继续执行。
+- **非阻塞人工决策队列（`AskUser`）**：Agent 可随时提出 1–4 个结构化决策问题并继续推进其他工作，人工答复后自动高优唤醒。
 
-### 3. 持久化多窗格终端工作台
-- **Terminal Daemon 断线续连**：独立终端守护进程托管 PTY 生命周期，应用重启或重载后可自动重连并恢复屏幕快照（含备用缓冲区与滚动历史），支持 Windows Named Pipe ACL 安全加固。
-- **分屏与增强链接**：支持水平/垂直分屏、终端内搜索、可点击的文件路径/行号链接、HTTP 链接以及编排 `#task` / `@handle` 快捷跳转。
-- **实时状态徽标**：结合 OSC 7501 协议与 Hook 回调，实时追踪每个终端窗格的 `working` / `waiting` / `done` / `error` 状态，并在后台需要人工介入时发出桌面提醒。
+### 4. 人在回路的 Git 工作区与统一 Diff 视图
+- **严格隔离、人工把关（D7 设计）**：无论是 Workstream 子 Agent 还是 Swarm 成员，均在各自的独立 Git Worktree 中工作，**主机不执行自动合并、重置或推送**；所有改动保留在各自 Worktree 中，供你在右侧面板统一审阅、提交与合并。
+- **统一 Diff 渲染器**：右侧 `Changes` 预览、会话内 Diff 块与成员 Worktree Diff 共用 `UnifiedDiffView`，支持将代码评审片段直接投递至指定会话、Orchestrator 或终端窗格。
+- **工作区导航**：右侧面板集成文件树、Git 变更、Worktree 管理，并提供 `Ctrl/Cmd+K` 全局快速跳转。
 
-### 4. Git 工作区与 Worktree 隔离
-- 内置右侧工作区面板，集成**文件树浏览**、**Git 变更与 Unified Diff 视图**以及 **Git Worktree 管理**。
-- 支持将选中的 Diff 片段按终端字节上限智能裁剪后直接投递给当前 Coding Agent。
-- 编排 Worker 可一键隔离到独立 Git Worktree，避免并行开发时的工作区冲突。
+### 5. 持久化多窗格终端工作台
+- **Terminal Daemon 断线续连**：独立终端守护进程（`node-pty` + `xterm-headless`）托管 PTY 生命周期，应用重载或重启后自动重连并恢复屏幕快照，Windows 下启用 Named Pipe ACL 加固。
+- **多窗格与增强交互**：支持水平 / 垂直分屏、终端搜索、可点击的文件路径/行号与 URL 链接。
+- **实时状态与权限感知**：结合 OSC 7501 协议与 Agent Hooks 回调，实时展示每个终端窗格的运行/等待/完成/错误状态并在后台需要审批时发出桌面提醒。
 
-### 5. 语音输入与声纹锁定
-- **流式语音识别**：集成讯飞语音听写（IAT）流式 WebSocket 通道与浏览器端 Silero VAD 语音活动检测。
-- **声纹锁定（Voice Lock）**：本地 ONNX 声纹模型提取与比对，过滤环境旁人语音干扰。
-- **独立语音润色**：可选配置专用润色模型，将口语转写为结构化提示词后直达当前终端；所有敏感凭据均通过系统级加密存储。
+### 6. 语音输入与声纹锁定
+- **流式语音转写**：内置讯飞语音听写（IAT）WebSocket 通道与浏览器端 Silero VAD 语音活动检测。
+- **本地声纹锁定（Voice Lock）**：通过本地 ONNX 声纹模型提取并比对声纹，过滤环境旁人语音干扰。
+- **可选语音润色**：支持配置独立润色模型将口语转为结构化提示词直达会话或终端，敏感凭据强制经由系统级加密存储。
+
+---
+
+## 支持的本机 Coding Agent CLI
+
+AhaStudio 直接复用你本机已安装、已登录的 CLI 与原有账单配置：
+
+| Agent CLI | 命令 | 原生会话驱动 | Swarm / Workstream MCP 编排 | 实时转向（Steer） | 终端 Agent Hooks |
+| :--- | :--- | :--- | :---: | :---: | :---: |
+| **Codex** | `codex` | App Server | 协调者 / 子 Agent | 支持 | 支持 |
+| **Claude Code** | `claude` | Stream-JSON | 协调者 / 子 Agent | 支持 | 支持 |
+| **Antigravity** | `agy` | ACP | 协调者 / 子 Agent | — | 支持 |
+| **Grok** | `grok` | ACP | 协调者 / 子 Agent | — | 支持 |
+| **OpenCode** | `opencode` | ACP | 仅直接会话 | — | — |
+| **Pi** | `pi` | RPC | 仅直接会话 | 支持 | — |
+| **Gemini CLI** | `gemini` | 终端（PTY） | — | — | 支持 |
+| **Qwen Code** | `qwen` | 终端（PTY） | — | — | 支持 |
+| **Qoder CLI** | `qodercli` | 终端（PTY） | — | — | — |
+| **Kimi** | `kimi` | 终端（PTY） | — | — | — |
 
 ---
 
@@ -63,33 +82,41 @@ AhaStudio 直接拉起你本机已安装、已登录的 CLI 工具，沿用各�
 
 ```mermaid
 flowchart LR
-    subgraph Renderer["Renderer UI (React + xterm.js)"]
-        WS["LocalTerminalWorkspace<br/>多窗格终端 / Git / 文件树"]
-        CREW["OrchestrationCrewPanel<br/>编排模式 / 提案审批 / 快捷直派"]
-        SET["SettingsWindow<br/>CLI 名册 / Hooks / MCP / 语音"]
+    subgraph Renderer["Renderer UI (React 18 + Vite 6 + xterm.js)"]
+        STAGE["LocalTerminalWorkspace<br/>多标签 / 分屏终端 / 快速跳转"]
+        SESSION["AgentSessionView<br/>原生多 CLI 会话 / 权限控制"]
+        SWARM_UI["Swarm & Workstream UI<br/>消息板 / 任务看板 / AskUser"]
+        PANEL["WorkspaceRightPanel<br/>UnifiedDiffView / 文件树 / Worktrees"]
     end
 
-    subgraph Main["Electron Main Process"]
-        IPC["Secure IPC & Store<br/>Zod 校验 / 系统加密存储"]
-        ORCH["OrchestrationService<br/>Roster / Dispatch Gate / Worktree"]
-        HTTP["Loopback HTTP Server<br/>Agent Hooks + Orchestration Router"]
-        DAEMON["Terminal Daemon / PTY Host<br/>node-pty + xterm-headless"]
+    subgraph Main["Electron 45 Main Process"]
+        IPC["Typed IPC & Persistence<br/>Zod 校验 / 版本化原子快照"]
+        ASM["AgentSessionManager & Drivers<br/>Codex / Claude / ACP / Pi"]
+        SWARM["SwarmService & HTTP<br/>Swarm 2.0 协调与权限门控"]
+        WS["WorkstreamService & HTTP<br/>任务 / 共享空间 / 热接力"]
+        DAEMON["Terminal Daemon & Hooks<br/>node-pty / xterm-headless / Hook Server"]
     end
 
     subgraph Agents["Local Coding Agent CLIs"]
-        MCP["aha-mcp-server.cjs (stdio MCP)<br/>& aha CLI shim"]
-        CLI["Claude / Codex / Gemini /<br/>Antigravity / Grok / Qwen ..."]
+        SMCP["swarm-mcp-server.cjs (stdio MCP)"]
+        WMCP["workstream-mcp-server.cjs (stdio MCP)"]
+        CLI["Codex / Claude / Antigravity / Grok /<br/>OpenCode / Pi / Gemini / Qwen ..."]
     end
 
-    WS <--> IPC
-    CREW <--> IPC
-    SET <--> IPC
-    IPC <--> ORCH
+    STAGE <--> IPC
+    SESSION <--> IPC
+    SWARM_UI <--> IPC
+    PANEL <--> IPC
+    IPC <--> ASM
+    IPC <--> SWARM
+    IPC <--> WS
     IPC <--> DAEMON
-    ORCH <--> HTTP
+    ASM <--> CLI
     DAEMON <--> CLI
-    CLI <--> MCP
-    MCP <--> HTTP
+    CLI <--> SMCP
+    CLI <--> WMCP
+    SMCP <--> SWARM
+    WMCP <--> WS
 ```
 
 ---
@@ -97,10 +124,10 @@ flowchart LR
 ## 快速开始
 
 ### 环境要求
-- **Node.js**：建议 `20+`（项目类型定义基于 Node 24）
-- **Git**：用于工作区变更检测与 Worker Worktree 隔离
-- **macOS**：Electron 45 要求 macOS 13+；当前发布脚本构建 Apple Silicon（arm64）包
-- **本机 Coding Agent CLI**：至少安装一款支持的 CLI（如 `claude`、`codex`、`gemini`、`agy` 等）
+- **Node.js**：推荐 `20+`（CI 与类型定义基于 Node 24）
+- **Git**：用于变更检测、Diff 视图与 Agent 独立 Worktree 隔离
+- **系统要求**：macOS 13+（Electron 45 最低要求）、Windows 10/11 或主流 Linux 发行版
+- **本机 Coding Agent CLI**：至少安装一款受支持的 CLI（如 `codex`、`claude`、`agy`、`grok`、`opencode`、`pi` 等）
 
 ### 安装与启动
 
@@ -112,35 +139,49 @@ cd ahastudio
 # 2. 安装依赖
 npm install
 
-# 3. 启动桌面端开发模式（自动拉取可选声纹模型、编译 Electron 并启动 Vite）
+# 3. 启动桌面端开发模式（自动拉取可选声纹模型、编译 Electron 主进程并启动 Vite）
 npm run dev:electron
 ```
+
+> **Windows 提示**：Electron 45 采用按需下载二进制文件机制。如果全新 `npm install` 后提示缺少 `electron.exe`，请先执行一次 `node node_modules/electron/install.js`。
 
 ### 常用脚本
 
 | 命令 | 说明 |
 | :--- | :--- |
 | `npm run dev:electron` | 启动 Electron + Vite 热更新开发环境 |
-| `npm run dev:vite` | 仅启动前端 Vite 开发服务器 |
-| `npm run typecheck` | 同时对渲染进程与 Electron 主进程执行 TypeScript 类型检查 |
-| `npm test` | 编译 Electron 主进程并运行全部 Node 测试套件（260+ 用例） |
+| `npm run dev:vite` | 仅启动渲染进程 Vite 开发服务器 |
+| `npm run typecheck` | 执行渲染进程、主进程 TypeScript 类型检查及架构边界校验（`check:arch`） |
+| `npm run build:electron` | 仅编译 Electron 主进程代码到 `dist-electron/` |
 | `npm run build` | 构建生产版前端静态资源与 Electron 主进程代码 |
+| `npm run test:fast` | 编译主进程并运行全部快速单元测试 / 集成测试（排除真 Git E2E） |
+| `npm run test:e2e` | 运行真实 Git 环境的 Workstream + 嵌套 Swarm 端到端测试 |
+| `npm test` | 编译主进程并运行完整测试套件（79 个测试文件，含真 Git E2E） |
 | `npm run dist` | 打包当前平台的桌面安装包（输出到 `release/`） |
 | `npm run dist:dmg` | 构建 macOS arm64 `.dmg` 并校验签名 |
 
-没有 Developer ID 证书的 macOS 构建会自动改用 ad-hoc 签名，产物可在本机或测试机上运行但不适合作为正式分发版；正式发布仍需配置签名与公证凭据。
+没有 Developer ID 证书的 macOS 构建会自动改用 ad-hoc 签名，产物可在本机或测试机上运行但不适合作为正式分发版；正式发布需配置签名与公证凭据。CI/CD 发布流水线位于 `.github/workflows/release.yml`，支持 Windows NSIS、macOS arm64 DMG 与 Linux AppImage。
 
 ---
 
 ## 常用快捷键
 
+> `Mod` 在 macOS 上为 `Cmd`，在 Windows / Linux 上为 `Ctrl`。
+
 | 快捷键 | 功能 |
 | :--- | :--- |
-| `Ctrl+Shift+O`（macOS: `Cmd+Shift+O`） | 切换当前 CLI 窗格的**编排模式** |
-| `Ctrl+Shift+D` / `Ctrl+Shift+E` | 水平 / 垂直分屏 |
-| `Ctrl+Shift+[` / `Ctrl+Shift+]` | 在分屏窗格之间切换焦点 |
-| `Ctrl+Shift+W` | 关闭当前窗格 |
-| `Ctrl+F`（macOS: `Cmd+F`） | 终端内容搜索 |
+| `Mod+K` | 打开全局快速跳转（Workstreams / 项目目录 / 已打开标签） |
+| `Mod+N` | 新建会话、Agent 或终端 |
+| `Mod+B` | 展开 / 收起左侧边栏 |
+| `Mod+,` | 打开 / 关闭设置界面 |
+| `Ctrl+Shift+G` | 展开 / 收起右侧面板（Git 变更 / 文件树 / Worktrees） |
+| `Ctrl+Shift+PageUp` / `PageDown` | 切换到上一个 / 下一个标签页 |
+| `Ctrl+Shift+W` | 关闭当前标签页或分屏窗格 |
+| `Ctrl+Shift+D` / `Ctrl+Shift+E` | 终端水平 / 垂直分屏 |
+| `Ctrl+Shift+[` / `Ctrl+Shift+]` | 在终端分屏窗格之间切换焦点 |
+| `Mod+F` | 终端内容搜索 |
+| `Ctrl+B`（Swarm 视图内） | 切换 Swarm 列表 / 看板视图 |
+| `Ctrl+Enter`（Git 变更面板） | 提交已暂存更改 |
 | `Space`（开启麦克风时） | 快速静音 / 取消静音 |
 
 ---
@@ -149,31 +190,47 @@ npm run dev:electron
 
 ```text
 .
-├── electron/                     # Electron 主进程与后台服务
-│   ├── agent/                    # Agent 状态存储、Hook/MCP 安装器与环回服务
+├── electron/                     # Electron 主进程与核心运行时
+│   ├── agent/                    # 终端 Agent 状态存储、Hook 中继与环回服务
+│   ├── agent-drivers/            # 多 CLI 无头驱动层（Claude / ACP / Pi / 能力矩阵 / 密钥脱敏）
 │   ├── asr/                      # 讯飞流式 ASR 客户端与 PCM16 音频处理
-│   ├── git/                      # Git 命令封装、Porcelain 解析与 Worktree 服务
-│   ├── ipc/                      # 按域拆分的 IPC 处理器（终端/编排/Git/设置/ASR）
-│   ├── orchestration/            # 编排核心服务、Roster、派发闸门、MCP Server 与 CLI shim
-│   ├── persistence/              # 原子文件发布与工作区状态持久化
-│   ├── shell-integration/        # POSIX/Bash Shell 集成脚本
-│   └── terminal-daemon/          # 持久化终端守护进程与 headless 仿真器
-├── src/                          # React + TypeScript 渲染进程
-│   ├── components/               # 终端工作台、Crew 编排面板、Git/文件树与设置面板
+│   ├── git/                      # Git 命令封装、Porcelain 解析、Worktree 管理与防越界环境
+│   ├── ipc/                      # 按域拆分的 IPC 处理器（会话 / Swarm / Workstream / 终端 / Git / ASR）
+│   ├── orchestration/            # 共享内核（会话管理、Codex App Server、权限策略、Worktree 放置）
+│   ├── persistence/              # 原子文件写入与版本化快照仓库（向后前向安全）
+│   ├── shared/                   # 主进程共享基础模块
+│   ├── shell-integration/        # Shell 集成脚本
+│   ├── swarm/                    # Swarm 2.0 内核（消息板、权限上限、协调桥接、stdio MCP 服务）
+│   ├── terminal-daemon/          # 持久化终端守护进程与 headless 仿真器
+│   └── workstream/               # Workstreams 平台（任务、共享空间、子 Agent 调度、热接力、stdio MCP）
+├── src/                          # React 18 + TypeScript 渲染进程
+│   ├── components/
+│   │   ├── agent-session/        # 原生会话输入器、权限选择器与时间线组件
+│   │   ├── diff/                 # UnifiedDiffView 统一 Diff 渲染器
+│   │   ├── launcher/             # 新建会话与工作区启动器
+│   │   ├── shell/                # 窗口控件与外壳组件
+│   │   ├── sidebar/              # 项目与会话侧边栏
+│   │   ├── swarm/                # Swarm 概览、消息板与成员视图
+│   │   ├── ui/                   # 通用基础 UI 原语
+│   │   ├── workspace/            # 工作台主舞台与标签栏
+│   │   └── workstream/           # Workstream 看板、关系图与 AskUser 交互卡片
 │   ├── hooks/                    # ASR、声纹锁定、窗格与偏好设置 Hooks
-│   └── lib/                      # 编排客户端、终端链接解析、跨平台路径工具
-├── scripts/                      # 开发启动、构建复制、声纹模型拉取与签名校验脚本
-├── tests/                        # 基于 node:test 的单元与端到端集成测试套件
-└── electron-builder.json         # 跨平台打包配置（macOS / Windows / Linux）
+│   └── lib/                      # 会话/Swarm/Workstream 客户端、时间线模型、快捷键与 Diff 模型
+├── scripts/                      # 开发启动、架构校验、测试运行、声纹模型拉取与打包脚本
+├── tests/                        # 基于 node:test 的单元测试与真 Git E2E 测试套件
+├── .github/workflows/            # CI（3 平台测试）、对抗审查 E2E 与 Release 自动打包工作流
+└── electron-builder.json         # 跨平台安装包配置（Windows / macOS / Linux）
 ```
 
 ---
 
 ## 安全与隔离设计
 
-- **仅环回通信与令牌隔离**：Agent Hook 与编排 HTTP 服务仅监听 `127.0.0.1`，所有请求均校验实例令牌与单窗格令牌（`AHA_ORCHESTRATION_PANE_TOKEN`），并按 Coordinator / Worker 角色隔离权限。
-- **不污染外部终端环境**：写入 CLI 配置的 Hook 中继脚本与 MCP 服务仅在检测到 AhaStudio 终端环境变量（`AHA_TERMINAL_ID` / `AHA_AGENT_HOOK_ENDPOINT_FILE`）时生效，外部终端静默跳过。
-- **凭据加密与跨平台加固**：语音识别与润色凭据强制加密存储；Windows 终端守护进程管道启用 ACL 权限校验，防止同机未授权进程接入。
+- **仅环回通信与分角色令牌**：Swarm、Workstream 与 Agent Hook 的本地 HTTP 服务均仅监听 `127.0.0.1`，每个会话与成员持有独立的 Bearer Token，所有工具权限由宿主端强制裁决，MCP 进程本身不保存状态。
+- **Worktree 边界与主机 Git 保护**：所有可写子 Agent 强制隔离在专属 Git Worktree 内；在 `full-auto` / `auto` 模式下，宿主仍会拒绝向 Worktree 外部、主检出目录或兄弟 Worktree 写入，且永远禁止子 Agent 执行 `commit`、`reset`、`rebase`、`checkout`、`merge`、`push`、`stash` 等主机归属 Git 操作。
+- **单写者与 OS 级退出栅栏**：无论是终端接管、子 Agent 停止/归档，还是跨 CLI 热接力，运行时仅在收到驱动的 OS 级进程退出确认后才释放写者所有权，杜绝并发写坏工作区。
+- **仅人工可确认的关键动作**：Swarm 蓝图审批（`approve_plan`）与一次性越界授权（`grant`）仅在用户本人发送消息触发的当前回合内生效，系统消息或宿主自动唤醒绝不可代为确认。
+- **不污染外部终端与凭据加固**：Hook 中继脚本仅在检测到 AhaStudio 环境变量时生效，外部终端静默跳过；ASR 凭据使用系统级安全存储加密；Windows 终端守护进程管道启用 ACL 校验；高版本持久快照以只读模式安全打开，防止跨版本降级写坏状态。
 
 ---
 
