@@ -537,6 +537,12 @@ export class WorkstreamService {
       summary: `派发 @${agent.handle}（${agent.cliId}，${policy}${agent.worktreePath ? '，独立 worktree' : ''}）：${excerpt(brief, 400)}`,
       refs: agent.taskId ? [{ type: 'task', value: agent.taskId }] : [],
     });
+    if (agent.cliId === 'antigravity' && !agent.readOnly) {
+      this.store.appendBoardEvent(ws.id, {
+        kind: 'agent-outcome', from: 'host', to: [ORCHESTRATOR_HANDLE],
+        summary: `[风险提示] @${agent.handle} 使用 Antigravity：它在任何权限模式下都可能不经询问写入自己工作树以外的文件。Git 提交和推送仍会被拦截，写入主检出会在回合结束后被审计标记，但写入其他工作树无法发现。需要严格隔离时请改用 Codex 或 Claude。`,
+      });
+    }
     const queued = this.runner.enqueueMessage(ws.id, agent.id, brief);
     return {
       agentId: agent.id, handle: agent.handle, role: agent.role, status: queued.status, cliId: agent.cliId, policy,

@@ -653,6 +653,9 @@ export class SwarmService {
       this.store.insertMember(member);
     });
     this.postMessage(caller, { text: `@${name} ${brief}`, channel: member.channels[0] ?? SWARM_MAIN_CHANNEL });
+    if (cliId === 'antigravity' && !readOnly) {
+      this.hostPost(session, `[风险提示] @${name} 使用 Antigravity：它在任何权限模式下都可能不经询问写入自己工作树以外的文件。Git 提交和推送仍会被拦截，写入主检出会在回合结束后被审计标记，但写入其他工作树无法发现。需要严格隔离时请改用 Codex 或 Claude。`);
+    }
     this.changed(session.id, 'member:added');
     return member;
   }

@@ -514,3 +514,18 @@ test('pre-D7 snapshots with legacy blindScopeMemberId posts stay isolated from o
   assert.deepEqual(coordSeqs.slice(0, 4), [1, 2, 3, 4]);
   assert.deepEqual(userSeqs.slice(0, 4), [1, 2, 3, 4]);
 });
+
+test('a writable Antigravity member draws exactly one host risk notice; other CLIs none', async (t) => {
+  const { repo } = makeRepo(t, { 'README.md': 'x' });
+  const { service } = await makeSwarm(t, { repo, behaviors: {}, availableClis: ['codex', 'claude', 'antigravity'] });
+  const swarm = await service.createSwarm({ title: 'warn', objective: 'o', repoPath: repo });
+  const coordinator = { swarmId: swarm.id, role: 'coordinator', name: 'coordinator', memberId: null };
+  await service.addMember(coordinator, { name: 'agy', cli: 'antigravity', brief: 'write code' });
+  await service.addMember(coordinator, { name: 'cdx', cli: 'codex', brief: 'write code' });
+  await service.addMember(coordinator, { name: 'cld', cli: 'claude', brief: 'write code' });
+  await service.addMember(coordinator, { name: 'agyro', cli: 'antigravity', readOnly: true, brief: 'look' }).catch(() => {});
+  const notices = posts(service, swarm.id).filter((p) => p.from === 'host' && p.text.includes('[风险提示]'));
+  assert.equal(notices.length, 1);
+  assert.ok(notices[0].text.includes('@agy'), notices[0]?.text);
+  assert.ok(notices[0].text.includes('写入主检出'), notices[0]?.text);
+});
