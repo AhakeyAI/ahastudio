@@ -263,7 +263,6 @@ export class WorkstreamSwarmBridge {
         ...(member.turnCount !== agent.turnCount ? { turnCount: member.turnCount } : {}),
         ...(member.lastTurnText !== agent.lastTurnText ? { lastTurnText: member.lastTurnText } : {}),
         ...(member.lastError !== agent.lastError ? { lastError: member.lastError } : {}),
-        ...(member.authorCliHistory.join() !== agent.authorCliHistory.join() ? { authorCliHistory: [...member.authorCliHistory] } : {}),
       };
       if (Object.keys(patch).length === 0) continue;
       // A mirror whose Workstream crash flag is still set stays idle until a person acknowledges it;

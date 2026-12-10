@@ -25,7 +25,6 @@ import {
   type WorkstreamAgent,
   type WorkstreamAgentRole,
   type WorkstreamArchiveState,
-  type WorkstreamAutomation,
   type WorkstreamAutonomyConfig,
   type WorkstreamBoardEvent,
   type WorkstreamIndexState,
@@ -133,7 +132,6 @@ export interface WorkstreamMutableState {
   workstream: Workstream;
   agents: Map<string, WorkstreamAgent>;
   askUserQueue: AskUserQueueItem[];
-  automations: WorkstreamAutomation[];
 }
 
 interface BoardLogState {
@@ -205,7 +203,6 @@ export type WorkstreamAgentPatch = Partial<Pick<WorkstreamAgent,
   | 'model'
   | 'effort'
   | 'policyCap'
-  | 'authorCliHistory'
   | 'readOnly'
   | 'repoId'
   | 'workspaceMode'
@@ -429,7 +426,10 @@ export class WorkstreamStore {
     }
     const agents = new Map<string, WorkstreamAgent>();
     for (const agent of Array.isArray(parsed.agents) ? parsed.agents : []) {
-      if (agent && typeof agent.id === 'string') agents.set(agent.id, agent);
+      if (!agent || typeof agent.id !== 'string') continue;
+      // Retired field of older snapshots (v1 blind-review author tracking): dropped on load.
+      delete (agent as WorkstreamAgent & { authorCliHistory?: unknown }).authorCliHistory;
+      agents.set(agent.id, agent);
     }
     return {
       workstream: {
@@ -440,8 +440,8 @@ export class WorkstreamStore {
         autonomy: { ...defaultWorkstreamAutonomy(), ...(workstream.autonomy ?? {}) },
       },
       agents,
+      // Older snapshots may carry an (always empty) W4 `automations` array; it is ignored.
       askUserQueue: Array.isArray(parsed.askUserQueue) ? parsed.askUserQueue : [],
-      automations: Array.isArray(parsed.automations) ? parsed.automations : [],
     };
   }
 
@@ -453,7 +453,6 @@ export class WorkstreamStore {
       workstream: state.workstream,
       agents: [...state.agents.values()],
       askUserQueue: state.askUserQueue,
-      automations: state.automations,
     };
   }
 
@@ -683,7 +682,7 @@ export class WorkstreamStore {
     }, at);
 
     const entry = this.openEntry(id);
-    entry.state = { workstream, agents: new Map([[orchestrator.id, orchestrator]]), askUserQueue: [], automations: [] };
+    entry.state = { workstream, agents: new Map([[orchestrator.id, orchestrator]]), askUserQueue: [] };
     // Publish the Workstream file before the index entry; a crash in between is adopted on load.
     mkdirSync(entry.dir, { recursive: true });
     entry.repo.flushSync();
@@ -883,7 +882,6 @@ export class WorkstreamStore {
       model: input.model ?? null,
       effort: input.effort ?? null,
       ...(input.policyCap ? { policyCap: input.policyCap } : {}),
-      authorCliHistory: [],
       readOnly: input.readOnly ?? false,
       repoId: input.repoId ?? null,
       workspaceMode: input.workspaceMode ?? 'none',
@@ -1197,7 +1195,7 @@ export class WorkstreamStore {
     });
   }
 
-  // Nested Swarms and automations ---------------------------------------------------------------
+  // Nested Swarms ---------------------------------------------------------------------------------
 
   /** Records a nested Swarm under the Workstream (idempotent). */
   linkSwarmSession(workstreamId: string, swarmSessionId: string): void {
@@ -1206,10 +1204,6 @@ export class WorkstreamStore {
     this.runMutation(workstreamId, (state) => {
       state.workstream.swarmSessionIds.push(id);
     });
-  }
-
-  listAutomations(workstreamId: string): WorkstreamAutomation[] {
-    return (this.entries.get(workstreamId)?.state?.automations ?? []).map(clone);
   }
 
   // AskUser queue storage (validated by ask-user-queue.ts) ---------------------------------------

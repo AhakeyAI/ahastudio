@@ -51,7 +51,14 @@ export interface SharedSpaceProvider {
   resolveComment(workstreamId: string, commentId: string): Promise<SharedDocComment | null>;
   /** Local read-only path for tools; writes always go through the provider API. */
   resolveReadableLocalPath(workstreamId: string, docPath: string): string | null;
+  /** `setup-notes/*.md` joined for agent instructions within a UTF-8 budget ('' when there are none). */
+  collectSetupNotes?(workstreamId: string, maxBytes?: number): string;
 }
+
+/** Shared-space folder whose Markdown notes are injected into every agent's instructions. */
+export const SETUP_NOTES_PREFIX = 'setup-notes/';
+/** Default UTF-8 budget of the injected setup notes. */
+export const SETUP_NOTES_MAX_BYTES = 4 * 1024;
 
 const WINDOWS_DEVICE_NAME_RE = /^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\..*)?$/i;
 // Control chars, backslash and characters Windows forbids (':' also blocks drive letters and ADS).

@@ -67,10 +67,6 @@ export interface WorkstreamTransport {
   // Nested Swarm
   startSwarm(input: { workstreamId: string; taskId?: string; mode: SwarmMode; repoId?: string; objective: string }): Promise<TransportResult<{ swarmId: string; taskId: string }>>;
   postBoardMessage(input: { workstreamId: string; swarmId?: string; channel?: string; text: string }): Promise<TransportResult<{ seq: number | null }>>;
-
-  // Automations (W4)
-  upsertAutomation(input: { workstreamId: string; automation: Record<string, unknown> }): Promise<TransportResult<{ automation: Record<string, unknown> }>>;
-  runAutomationNow(input: { workstreamId: string; automationId: string }): Promise<TransportResult<{ runStatus: string }>>;
 }
 
 const unavailable = { ok: false as const, error: 'Workstream 接口不可用' };
@@ -122,8 +118,6 @@ export const desktopWorkstreamTransport: WorkstreamTransport = {
   resolveDocComment: via('resolveDocComment'),
   startSwarm: via('startSwarm'),
   postBoardMessage: via('postBoardMessage'),
-  upsertAutomation: via('upsertAutomation'),
-  runAutomationNow: via('runAutomationNow'),
 };
 
 let current: WorkstreamTransport = desktopWorkstreamTransport;

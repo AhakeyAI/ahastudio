@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 
 import { canServeAsOrchestrator, buildTaskAgentPreamble, buildWorkstreamOrchestratorInstructions } from '../dist-electron/workstream/workstream-agent-runner.js';
-import { WORKSTREAM_TOOL_NAMES, workstreamToolsForRole } from '../dist-electron/workstream/workstream-permissions.js';
+import { WORKSTREAM_SWARM_TOOLS, WORKSTREAM_TOOL_NAMES, workstreamToolsForRole } from '../dist-electron/workstream/workstream-permissions.js';
 import { WorkstreamStore } from '../dist-electron/workstream/workstream-store.js';
 import {
   DEFAULT_WAKE_BATCH_MAX_BYTES,
@@ -46,7 +46,9 @@ async function rejects(promise, code) {
 // ---------------------------------------------------------------------------------------------
 
 test('capabilities, tool catalog and Orchestrator prompt follow D6 and §5.3.1', (t) => {
-  assert.equal(WORKSTREAM_TOOL_NAMES.length, 20);
+  assert.equal(WORKSTREAM_TOOL_NAMES.length, 21);
+  assert.equal(WORKSTREAM_TOOL_NAMES.includes('Automation'), false);
+  for (const name of ['ReadAgentTranscript', 'WithdrawAskUser']) assert.ok(WORKSTREAM_TOOL_NAMES.includes(name), name);
   assert.equal(canServeAsOrchestrator('codex'), true);
   assert.equal(canServeAsOrchestrator('claude'), true);
   for (const cli of ['opencode', 'pi', 'gemini', '', null]) assert.equal(canServeAsOrchestrator(cli), false, String(cli));
@@ -110,15 +112,15 @@ test('E2E star flow over the real MCP server: CreateTask → SpawnAgent → non-
         // A revived agent runs in a fresh process, so branch on the message, not the driver's turn count.
         if (!prompt.includes('Windows section')) {
           assert.match(prompt, /You are @writer/);
-          await call('SpaceDoc', { action: 'write', path: 'setup-notes/env.md', content: '# Env\n\nNode 22.\n' });
+          await call('SpaceDoc', { action: 'write', path: 'docs/env.md', content: '# Env\n\nNode 22.\n' });
           await gate;
-          await call('UpdateTask', { taskId: 'TASK-1', status: 'in_review', appendNotes: 'draft in setup-notes/env.md' });
-          await call('SendMessage', { sessionId: 'orchestrator', message: 'TASK-1 ready: setup-notes/env.md v1' });
+          await call('UpdateTask', { taskId: 'TASK-1', status: 'in_review', appendNotes: 'draft in docs/env.md' });
+          await call('SendMessage', { sessionId: 'orchestrator', message: 'TASK-1 ready: docs/env.md v1' });
           return 'drafted';
         }
         assert.doesNotMatch(prompt, /You are @writer/, 'a resumed conversation gets no second preamble');
-        const read = await call('SpaceDoc', { action: 'read', path: 'setup-notes/env.md' });
-        await call('SpaceDoc', { action: 'edit', path: 'setup-notes/env.md', oldText: 'Node 22.', newText: 'Node 22.\n\n## Windows\n\nUse Git Bash.', baseVersion: read.doc.version });
+        const read = await call('SpaceDoc', { action: 'read', path: 'docs/env.md' });
+        await call('SpaceDoc', { action: 'edit', path: 'docs/env.md', oldText: 'Node 22.', newText: 'Node 22.\n\n## Windows\n\nUse Git Bash.', baseVersion: read.doc.version });
         await call('SendMessage', { sessionId: 'orchestrator', message: 'added the Windows section' });
         return 'revised';
       },
@@ -127,13 +129,14 @@ test('E2E star flow over the real MCP server: CreateTask → SpawnAgent → non-
   const { service, store, ws, wakes, drivers } = rt;
   const orch = startMcp(service.orchestratorCredentials(ws.id));
   t.after(() => orch.close());
-  assert.deepEqual((await orch.tools()).sort(), [...WORKSTREAM_TOOL_NAMES].sort());
+  // Before any nested Swarm exists the Orchestrator's tools/list hides the four Swarm tools.
+  assert.deepEqual((await orch.tools()).sort(), WORKSTREAM_TOOL_NAMES.filter((n) => !WORKSTREAM_SWARM_TOOLS.has(n)).sort());
 
   const { task } = await orch.call('CreateTask', { title: 'Write setup notes', notes: 'Env setup for new devs.' });
   assert.equal(task.id, 'TASK-1');
 
   const started = Date.now();
-  const spawned = await orch.call('SpawnAgent', { handle: 'writer', cli: 'codex', taskId: 'TASK-1', readOnly: true, brief: 'Draft setup-notes/env.md, then report.' });
+  const spawned = await orch.call('SpawnAgent', { handle: 'writer', cli: 'codex', taskId: 'TASK-1', readOnly: true, brief: 'Draft docs/env.md, then report.' });
   assert.ok(Date.now() - started < 5_000, 'SpawnAgent returns without waiting for the agent');
   assert.equal(spawned.status, 'pending');
   assert.equal(spawned.policy, 'read-only');
@@ -154,19 +157,19 @@ test('E2E star flow over the real MCP server: CreateTask → SpawnAgent → non-
   assert.match(wakes.at(-1), /\[P0\]\[ask-user-answer\].*文档语言：A/);
 
   // Shared File Space: optimistic edit, refused stale whole-doc write (kept as a conflict copy), comment.
-  const read = await orch.call('SpaceDoc', { action: 'read', path: 'setup-notes/env.md' });
+  const read = await orch.call('SpaceDoc', { action: 'read', path: 'docs/env.md' });
   assert.equal(read.doc.version, 1);
   assert.equal(read.content, '# Env\n\nNode 22.\n');
-  const edited = await orch.call('SpaceDoc', { action: 'edit', path: 'setup-notes/env.md', oldText: '# Env', newText: '# Environment', baseVersion: 1 });
+  const edited = await orch.call('SpaceDoc', { action: 'edit', path: 'docs/env.md', oldText: '# Env', newText: '# Environment', baseVersion: 1 });
   assert.equal(edited.doc.version, 2);
-  await assert.rejects(orch.call('SpaceDoc', { action: 'write', path: 'setup-notes/env.md', content: 'stale', expectedVersion: 1 }), (error) => {
+  await assert.rejects(orch.call('SpaceDoc', { action: 'write', path: 'docs/env.md', content: 'stale', expectedVersion: 1 }), (error) => {
     assert.equal(error.code, 'operation_rejected');
     assert.equal(error.data.reason, 'version_conflict');
     assert.equal(error.data.currentVersion, 2);
     assert.match(error.data.conflictCopyPath, /\.conflicts/);
     return true;
   });
-  const commented = await orch.call('SpaceDoc', { action: 'comment', path: 'setup-notes/env.md', body: 'Mention Git Bash.', anchorText: 'Environment' });
+  const commented = await orch.call('SpaceDoc', { action: 'comment', path: 'docs/env.md', body: 'Mention Git Bash.', anchorText: 'Environment' });
   assert.equal(commented.comment.author, 'orchestrator');
 
   // The writer finishes: in_review + its report coalesce into one P1 wake.
@@ -179,7 +182,7 @@ test('E2E star flow over the real MCP server: CreateTask → SpawnAgent → non-
   assert.match(wakes.at(-1), /\[P1\]\[agent-message\] @writer（TASK-1）：TASK-1 ready/);
   const reviewed = (await orch.call('ReadTask', { taskId: 'TASK-1' })).task;
   assert.equal(reviewed.status, 'in_review');
-  assert.match(reviewed.notes, /\[@writer .*\] draft in setup-notes\/env\.md/);
+  assert.match(reviewed.notes, /\[@writer .*\] draft in docs\/env\.md/);
 
   await waitFor(() => agentByHandle(store, ws.id, 'writer').status === 'idle', { label: 'writer idle' });
   const firstDriver = drivers[0];
@@ -198,7 +201,7 @@ test('E2E star flow over the real MCP server: CreateTask → SpawnAgent → non-
   assert.equal(drivers[1].spec.resumeSessionId, firstDriver.sessionId, 'launch-time resume (Claude --resume) gets the conversation too');
   assert.notEqual(drivers[1].spec.credentials.token, firstDriver.spec.credentials.token);
   assert.equal(agentByHandle(store, ws.id, 'writer').archived, undefined);
-  assert.match((await orch.call('SpaceDoc', { action: 'read', path: 'setup-notes/env.md' })).content, /## Windows/);
+  assert.match((await orch.call('SpaceDoc', { action: 'read', path: 'docs/env.md' })).content, /## Windows/);
 
   const kinds = new Set(store.listBoardEvents(ws.id).map((e) => e.kind));
   for (const kind of ['task-transition', 'agent-message', 'ask-user', 'doc-published']) assert.ok(kinds.has(kind), kind);
@@ -226,16 +229,17 @@ test('the five roles see only their tools, and every out-of-role call is refused
 
   const expected = {
     orchestrator: [...WORKSTREAM_TOOL_NAMES],
-    user: WORKSTREAM_TOOL_NAMES.filter((n) => n !== 'AskUser'),
+    user: WORKSTREAM_TOOL_NAMES.filter((n) => n !== 'AskUser' && n !== 'WithdrawAskUser'),
     'task-agent': ['ListTasks', 'ReadTask', 'UpdateTask', 'SendMessage', 'SpaceDoc'],
-    listener: ['CreateTask', 'ListTasks', 'ReadTask', 'UpdateTask', 'ListAgents', 'SendMessage', 'SpaceDoc', 'Automation'],
+    listener: ['CreateTask', 'ListTasks', 'ReadTask', 'UpdateTask', 'ListAgents', 'SendMessage', 'SpaceDoc'],
     'swarm-member': ['SpaceDoc', 'swarm', 'post_message', 'read_board', 'board_wait'],
   };
   for (const [role, names] of Object.entries(expected)) {
     assert.deepEqual([...workstreamToolsForRole(role)].sort(), [...names].sort(), role);
     const mcp = startMcp(creds[role]);
     t.after(() => mcp.close());
-    assert.deepEqual((await mcp.tools()).sort(), [...names].sort(), `tools/list for ${role}`);
+    const listed = role === 'orchestrator' ? names.filter((n) => !WORKSTREAM_SWARM_TOOLS.has(n)) : names;
+    assert.deepEqual((await mcp.tools()).sort(), [...listed].sort(), `tools/list for ${role}`);
     const context = await rawCall(creds[role], '_context');
     assert.equal(context.body.result.role, role);
   }
@@ -251,34 +255,30 @@ test('the five roles see only their tools, and every out-of-role call is refused
   await expectStatus('task-agent', 'UpdateTask', { taskId: 'TASK-2', notes: 'x' }, 403);
   await expectStatus('task-agent', 'UpdateTask', { taskId: 'TASK-1', assigneeAgentId: null }, 403);
   await expectStatus('task-agent', 'SendMessage', { sessionId: 'watcher', message: 'hi' }, 403);
-  for (const tool of ['SpawnAgent', 'ArchiveAgent', 'InspectAgentOutcome', 'AskUser', 'StartTaskSwarm', 'Automation', 'CreateTask']) {
+  for (const tool of ['SpawnAgent', 'ArchiveAgent', 'InspectAgentOutcome', 'AskUser', 'WithdrawAskUser', 'ReadAgentTranscript', 'StartTaskSwarm', 'CreateTask']) {
     await expectStatus('task-agent', tool, {}, 403);
   }
   // D7: the host no longer offers verify / publish_to_main at all.
   for (const tool of ['verify', 'publish_to_main']) await expectStatus('task-agent', tool, {}, 404);
   assert.equal((await expectStatus('task-agent', 'UpdateTask', { taskId: 'TASK-1', status: 'in_review' }, 200)).result.task.status, 'in_review');
-  // listener: proposals and appends only, read-only space, its own automation cursor only.
+  // listener: proposals and appends only, read-only space.
   await expectStatus('listener', 'SpaceDoc', { action: 'write', path: 'a.md', content: 'x' }, 403);
   await expectStatus('listener', 'UpdateTask', { taskId: 'TASK-2', status: 'canceled' }, 403);
   await expectStatus('listener', 'UpdateTask', { taskId: 'TASK-2', assigneeAgentId: listener.id }, 403);
   await expectStatus('listener', 'CreateTask', { title: 'alert', assigneeAgentId: taskAgent.id }, 403);
   await expectStatus('listener', 'CreateTask', { title: 'alert', status: 'done' }, 403);
-  await expectStatus('listener', 'Automation', { action: 'create' }, 403);
   await expectStatus('listener', 'SendMessage', { sessionId: 'dev', message: 'x' }, 403);
   assert.equal((await expectStatus('listener', 'CreateTask', { title: 'Sentry alert #12', fields: { severity: 'high' } }, 200)).result.task.status, 'todo');
   assert.match((await expectStatus('listener', 'UpdateTask', { taskId: 'TASK-2', appendNotes: 'seen again', fields: { repeats: 2 } }, 200)).result.task.notes, /seen again/);
-  await expectStatus('listener', 'Automation', { action: 'read', automationId: 'auto_missing' }, 404);
   await expectStatus('listener', 'SpaceDoc', { action: 'list' }, 200);
   // swarm-member: read-only space, no member-management actions.
   await expectStatus('swarm-member', 'SpaceDoc', { action: 'edit', path: 'a.md', oldText: 'a', newText: 'b' }, 403);
   await expectStatus('swarm-member', 'swarm', { action: 'add', name: 'x' }, 403);
   await expectStatus('swarm-member', 'SpaceDoc', { action: 'list' }, 200);
-  // The person never asks itself; Automation writes stay closed until W4 for everyone.
+  // The person never asks (or withdraws) its own questions; the retired Automation tool is unknown.
   await expectStatus('user', 'AskUser', { questions: [question()] }, 403);
-  const w4 = await expectStatus('orchestrator', 'Automation', { action: 'create' }, 409);
-  assert.equal(w4.code, 'operation_rejected');
-  assert.match(w4.error, /W4/);
-  assert.deepEqual((await expectStatus('orchestrator', 'Automation', { action: 'list' }, 200)).result.automations, []);
+  await expectStatus('user', 'WithdrawAskUser', {}, 403);
+  for (const role of ['orchestrator', 'listener']) await expectStatus(role, 'Automation', { action: 'list' }, 404);
   const noSwarm = await expectStatus('orchestrator', 'swarm', { action: 'status' }, 409);
   assert.equal(noSwarm.code, 'operation_rejected');
 

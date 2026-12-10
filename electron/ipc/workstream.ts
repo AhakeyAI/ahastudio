@@ -296,11 +296,6 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
     }) as { seq?: number };
     return { seq: res.seq ?? null };
   });
-  // Automations (W4) ---------------------------------------------------------------------------------
-  const w4 = (): never => { throw new WorkstreamError('operation_rejected', '自动化将在 W4 开放。', { reason: 'not_available' }); };
-  secure('upsert-automation', z.object({ workstreamId, automation: z.record(z.string(), z.unknown()) }).strict(), w4);
-  secure('run-automation', z.object({ workstreamId, automationId: z.string().min(1).max(64) }).strict(), w4);
-
   // Push channels ------------------------------------------------------------------------------------
   const send = (channel: string, payload: unknown) => {
     const win = ctx.liveWindow();

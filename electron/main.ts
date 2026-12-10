@@ -39,6 +39,7 @@ import {
 } from './store.js';
 import { getDefaultWorkspaceStateStore } from './persistence/workspace-state-store.js';
 import { resolveDriverPermission, snapshotRunningPermission } from './orchestration/agent-permissions.js';
+import { plainConversationAutoTeam } from './orchestration/orchestration-settings.js';
 import { normalizeDriverId } from './agent-drivers/driver-capabilities.js';
 
 const __dirname = fileURLToPath(new URL('.', import.meta.url));
@@ -615,12 +616,14 @@ app.whenReady().then(async () => {
       workstreamInstructions: (_sessionId: string, workstreamId: string) => {
         const ws = workstreamService.store.getWorkstream(workstreamId);
         if (!ws) return 'This conversation was the Orchestrator of a Workstream that no longer exists. Talk with the person normally.';
-        return buildWorkstreamOrchestratorInstructions(ws, { availableClis: swarmAvailableClis(), tasks: workstreamService.tasks.listTasks(ws.id) });
+        return buildWorkstreamOrchestratorInstructions(ws, {
+          availableClis: swarmAvailableClis(), tasks: workstreamService.tasks.listTasks(ws.id), setupNotes: workstreamService.setupNotes(ws.id),
+        });
       },
     } : {}),
     // Only mount lobby MCP when the local Swarm endpoint and node are actually available, so a
     // failed Swarm startup never breaks plain conversations.
-    swarmLobby: () => swarmEndpointReady && Boolean(resolveBinaryFromPath('node')) && swarmSettings().swarmAutoTeam !== false,
+    swarmLobby: () => swarmEndpointReady && Boolean(resolveBinaryFromPath('node')) && plainConversationAutoTeam(swarmSettings()),
     swarmLobbyInstructions: () => buildSwarmLobbyInstructions(swarmAvailableClis()),
     // D1 / I10: with Workstreams the sessions live in their own file; the pre-Workstream
     // agent-sessions.json is imported read-only once and never written again.

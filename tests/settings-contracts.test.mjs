@@ -76,7 +76,8 @@ test('orchestration settings validation and v2 migration preserve valid preferen
     updated.settings,
   );
   assert.equal(reenabled.ok, true);
-  assert.deepEqual(reenabled.settings, { workstreamsEnabled: false });
+  // swarmAutoTeam now defaults off for plain conversations, so an explicit true is stored.
+  assert.deepEqual(reenabled.settings, { swarmAutoTeam: true, workstreamsEnabled: false });
 
   assert.equal(settingsIpc.buildOrchestrationSettingsUpdate({ swarmAutoTeam: 'no' }).ok, false);
   assert.equal(settingsIpc.buildOrchestrationSettingsUpdate({ workstreamsEnabled: 1 }).ok, false);

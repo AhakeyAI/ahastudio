@@ -4,12 +4,21 @@
  * are gone because the host never verifies, merges, or publishes.
  */
 export interface OrchestrationSettings {
-  /** Swarm: plain main conversations decide on their own when to start a team (default on; stored only when off). */
-  swarmAutoTeam?: false;
+  /**
+   * Swarm: plain main conversations decide on their own when to start a team. Default off: only an
+   * explicit `true` mounts the lobby (manual /swarm and /teamwork always work). Workstream
+   * auto-teaming (`autonomy.autoTeamForComplexTasks`) stays on unless this is explicitly `false`.
+   */
+  swarmAutoTeam?: boolean;
   /** Swarm/Workstream: end members and remove clean worktrees when they are done (default on; stored only when off). */
   swarmAutoCleanup?: false;
   /** Workstreams platform (W2a); `false` rolls the desktop back to plain S2 conversations. Default on; stored only when off. */
   workstreamsEnabled?: false;
+}
+
+/** Plain conversations get the Swarm lobby (auto-teaming) only when the person turned it on. */
+export function plainConversationAutoTeam(settings: Pick<OrchestrationSettings, 'swarmAutoTeam'> | null | undefined): boolean {
+  return settings?.swarmAutoTeam === true;
 }
 
 export function normalizeOrchestrationSettings(
@@ -19,7 +28,7 @@ export function normalizeOrchestrationSettings(
     return {};
   }
   return {
-    ...(raw.swarmAutoTeam === false ? { swarmAutoTeam: false as const } : {}),
+    ...(typeof raw.swarmAutoTeam === 'boolean' ? { swarmAutoTeam: raw.swarmAutoTeam } : {}),
     ...(raw.swarmAutoCleanup === false ? { swarmAutoCleanup: false as const } : {}),
     ...(raw.workstreamsEnabled === false ? { workstreamsEnabled: false as const } : {}),
   };

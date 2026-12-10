@@ -1,7 +1,9 @@
+import { posix } from 'node:path';
+import { SETUP_NOTES_PREFIX } from './shared-space-provider.js';
 import { WorkstreamError, type WorkstreamTaskStatus } from './workstream-types.js';
 
 /**
- * The unified Workstream MCP surface (docs/workstreams-plan-a-architecture.md §6.1): 16 platform
+ * The unified Workstream MCP surface (docs/workstreams-plan-a-architecture.md §6.1): 17 platform
  * primitives plus the 4 retained Swarm primitives (D7: no host `verify` / `publish_to_main`). `scripts/check-architecture.mjs` reads this
  * literal array and requires it to equal the keys of `TOOL_DEFS` in `workstream-mcp-server.cjs`.
  */
@@ -13,15 +15,16 @@ export const WORKSTREAM_TOOL_NAMES = [
   'DeleteTask',
   'SpawnAgent',
   'ListAgents',
+  'ReadAgentTranscript',
   'InspectAgentOutcome',
   'SendMessage',
   'InterruptAgent',
   'RenameAgent',
   'ArchiveAgent',
   'AskUser',
+  'WithdrawAskUser',
   'SpaceDoc',
   'StartTaskSwarm',
-  'Automation',
   'swarm',
   'post_message',
   'read_board',
@@ -56,13 +59,13 @@ const ALL: readonly WorkstreamToolName[] = WORKSTREAM_TOOL_NAMES;
 
 /** Declarative role matrix (§6.1): what each caller sees in `tools/list` and may call. */
 const TOOLS_BY_ROLE: Readonly<Record<WorkstreamCallerRole, readonly WorkstreamToolName[]>> = {
-  // Swarm primitives are listed up front so a hot-bound Swarm needs no restart (clients cache the list);
-  // the host refuses them until a Swarm is mounted.
+  // Swarm primitives stay callable for clients that cache tools/list; `workstreamToolsForCaller` only
+  // advertises them once a Swarm is mounted, and the host refuses them until then.
   orchestrator: ALL,
-  user: ALL.filter((tool) => tool !== 'AskUser'),
+  user: ALL.filter((tool) => tool !== 'AskUser' && tool !== 'WithdrawAskUser'),
   'task-agent': ['ListTasks', 'ReadTask', 'UpdateTask', 'SendMessage', 'SpaceDoc'],
   'swarm-member': ['SpaceDoc', 'swarm', 'post_message', 'read_board', 'board_wait'],
-  listener: ['CreateTask', 'ListTasks', 'ReadTask', 'UpdateTask', 'ListAgents', 'SendMessage', 'SpaceDoc', 'Automation'],
+  listener: ['CreateTask', 'ListTasks', 'ReadTask', 'UpdateTask', 'ListAgents', 'SendMessage', 'SpaceDoc'],
 };
 
 const READ_ONLY_SPACE_ACTIONS: ReadonlySet<string> = new Set(['list', 'read']);
@@ -82,11 +85,13 @@ export function isWorkstreamReadCall(tool: string, args: Record<string, unknown>
     case 'ListTasks':
     case 'ReadTask':
     case 'ListAgents':
+    case 'ReadAgentTranscript':
     case 'read_board':
     case 'board_wait':
       return true;
+    case 'WithdrawAskUser':
+      return !Array.isArray(args.askIds) || args.askIds.length === 0;
     case 'SpaceDoc':
-    case 'Automation':
       return READ_ONLY_SPACE_ACTIONS.has(action);
     case 'swarm':
       return action === 'status';
@@ -104,6 +109,16 @@ export function assertWorkstreamCallWritable(readOnly: boolean, tool: string, ar
 
 export function workstreamToolsForRole(role: WorkstreamCallerRole): readonly WorkstreamToolName[] {
   return TOOLS_BY_ROLE[role];
+}
+
+/**
+ * What `tools/list` advertises to one caller: an Orchestrator without a mounted Swarm does not see
+ * the Swarm primitives (the MCP server emits `notifications/tools/list_changed` once one is bound).
+ */
+export function workstreamToolsForCaller(caller: Pick<WorkstreamCaller, 'role' | 'swarmId'>): readonly WorkstreamToolName[] {
+  const tools = TOOLS_BY_ROLE[caller.role];
+  if (caller.role === 'orchestrator' && !caller.swarmId) return tools.filter((tool) => !WORKSTREAM_SWARM_TOOLS.has(tool));
+  return tools;
 }
 
 export function isWorkstreamToolName(tool: string): tool is WorkstreamToolName {
@@ -125,10 +140,20 @@ function targetsOrchestrator(caller: WorkstreamCaller, target: unknown): boolean
   return target.trim() === caller.orchestratorAgentId || value === 'orchestrator';
 }
 
+/** True for a Shared File Space path under `setup-notes/` (case-insensitive, after normalizing backslashes, `./`, leading `/` and `..` segments). */
+export function isSetupNotesPath(path: unknown): boolean {
+  if (typeof path !== 'string') return false;
+  const normalized = posix.normalize(path.trim().replace(/\\/g, '/')).replace(/^(?:\.?\/)+/, '').toLowerCase();
+  const prefix = SETUP_NOTES_PREFIX.toLowerCase();
+  return normalized === prefix.replace(/\/$/, '') || normalized.startsWith(prefix);
+}
+
+const SPACE_MUTATING_ACTIONS: ReadonlySet<string> = new Set(['write', 'edit']);
+
 /**
  * Throws `permission_denied` (HTTP 403) unless `caller` may call `tool` with `args`. Role-level
  * rules come from the matrix; argument-level rules that need no state live here too. The service
- * still enforces state-dependent rules (task ownership, automation ownership) before executing.
+ * still enforces state-dependent rules (task ownership) before executing.
  */
 export function assertWorkstreamToolAllowed(
   caller: WorkstreamCaller, tool: string, args: Record<string, unknown>,
@@ -137,6 +162,12 @@ export function assertWorkstreamToolAllowed(
   const label = caller.role === 'user' ? '人' : `@${caller.handle}（${caller.role}）`;
   if (!TOOLS_BY_ROLE[caller.role].includes(tool)) deny(`${label} 不能调用 ${tool}。`);
   const action = typeof args.action === 'string' ? args.action : '';
+  // setup-notes/ is injected into the Orchestrator's instructions and every agent preamble, so
+  // only the Orchestrator and the person may change it.
+  if (tool === 'SpaceDoc' && caller.role !== 'orchestrator' && caller.role !== 'user'
+    && SPACE_MUTATING_ACTIONS.has(action) && isSetupNotesPath(args.path)) {
+    deny(`${label} 不能修改 ${SETUP_NOTES_PREFIX}：它会注入所有 Agent 的指令，只有 @orchestrator 或人可以改。`);
+  }
 
   switch (caller.role) {
     case 'task-agent':
@@ -167,7 +198,6 @@ export function assertWorkstreamToolAllowed(
       }
       if (tool === 'SendMessage' && args.taskId !== undefined) deny(`${label} 不能用 SendMessage 重新分配任务。`);
       if (tool === 'SpaceDoc' && !READ_ONLY_SPACE_ACTIONS.has(action)) deny(`${label} 只能 list / read 共享文档。`);
-      if (tool === 'Automation' && action !== 'read') deny(`${label} 只能读取自己的自动化游标（action="read"）。`);
       return;
     case 'swarm-member':
       if (tool === 'SpaceDoc' && !READ_ONLY_SPACE_ACTIONS.has(action)) deny(`${label} 只能 list / read 共享文档。`);

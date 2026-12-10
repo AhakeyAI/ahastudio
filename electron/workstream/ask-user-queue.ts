@@ -158,6 +158,51 @@ export class AskUserQueue {
       .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
   }
 
+  /**
+   * The asker takes back still-pending cards (WithdrawAskUser). Checked inside one mutation, so a
+   * card the person answered or skipped a moment earlier is never overwritten: it reports `not_found`.
+   */
+  withdraw(workstreamId: string, askIds: readonly string[], opts: { askedByAgentId?: string } = {}): {
+    results: Array<{ askId: string; status: 'withdrawn' | 'not_found' }>;
+    pending: AskUserQueueItem[];
+  } {
+    const ids = [...new Set(askIds.map((id) => String(id).trim()).filter(Boolean))];
+    if (ids.length === 0) return { results: [], pending: this.listPending(workstreamId) };
+    this.store.assertWritable(workstreamId);
+    const at = this.nowIso();
+    const { results, withdrawn } = this.store.runMutation(workstreamId, (state) => {
+      const results: Array<{ askId: string; status: 'withdrawn' | 'not_found' }> = [];
+      const withdrawn: AskUserQueueItem[] = [];
+      for (const askId of ids) {
+        const item = state.askUserQueue.find((q) => q.id === askId);
+        const owned = !opts.askedByAgentId || item?.askedByAgentId === opts.askedByAgentId;
+        if (!item || item.status !== 'pending' || !owned) {
+          results.push({ askId, status: 'not_found' });
+          continue;
+        }
+        item.status = 'withdrawn';
+        item.answeredAt = at;
+        withdrawn.push(clone(item));
+        results.push({ askId, status: 'withdrawn' });
+      }
+      if (withdrawn.length) this.store.pruneAskUserQueue(state);
+      return { results, withdrawn };
+    });
+    if (withdrawn.length) {
+      this.store.flushWorkstreamSync(workstreamId);
+      const asker = this.store.getAgent(workstreamId, withdrawn[0]!.askedByAgentId);
+      this.store.appendBoardEvent(workstreamId, {
+        kind: 'ask-user',
+        from: asker?.handle ?? 'host',
+        to: ['user'],
+        taskId: withdrawn.length === 1 ? withdrawn[0]!.taskId : null,
+        summary: `撤回 ${withdrawn.length} 个待拍板问题：${withdrawn.map((i) => i.questions.map((q) => q.header).join(' / ')).join('；')}`,
+        refs: [...new Set(withdrawn.map((i) => i.taskId).filter((t): t is string => Boolean(t)))].map((value) => ({ type: 'task' as const, value })),
+      });
+    }
+    return { results, pending: this.listPending(workstreamId) };
+  }
+
   get(workstreamId: string, askId: string): AskUserQueueItem | null {
     return this.store.listAskUserItems(workstreamId).find((i) => i.id === askId) ?? null;
   }

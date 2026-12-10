@@ -102,7 +102,9 @@ export function buildOrchestrationSettingsUpdate(
   for (const key of ['swarmAutoTeam', 'swarmAutoCleanup', 'workstreamsEnabled'] as const) {
     if (!Object.prototype.hasOwnProperty.call(patchObj, key)) continue;
     if (typeof patchObj[key] !== 'boolean') return { ok: false, error: `${key} must be a boolean` };
-    if (patchObj[key]) delete next[key];
+    // swarmAutoTeam defaults off, so turning it on is what gets stored; the others default on.
+    if (key === 'swarmAutoTeam') next.swarmAutoTeam = patchObj[key] as boolean;
+    else if (patchObj[key]) delete next[key];
     else next[key] = false;
   }
 

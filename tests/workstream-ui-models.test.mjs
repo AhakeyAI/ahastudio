@@ -187,7 +187,6 @@ test('W2b N-4 & N-6: legacy import auto-attempt guard and WorkstreamClient refre
     askUserQueue: [],
     docs: [],
     docComments: [],
-    automations: [],
     swarms: {},
     permissionRequests: [],
     orchestratorSessionId: null,

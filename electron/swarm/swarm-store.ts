@@ -58,7 +58,9 @@ export class SwarmStore {
         this.sessions.set(s.id, session);
       }
       for (const m of parsed.members ?? []) {
-        const member = m as SwarmMember & { roleKind?: string; state?: string };
+        const member = m as SwarmMember & { roleKind?: string; state?: string; authorCliHistory?: unknown };
+        // Retired field of older snapshots (cross-CLI author history): dropped on load.
+        delete member.authorCliHistory;
         if ((member.roleKind as string) === 'blind-reviewer' && member.state !== 'killed') {
           member.state = 'killed';
           member.killedAt = member.killedAt ?? member.updatedAt;

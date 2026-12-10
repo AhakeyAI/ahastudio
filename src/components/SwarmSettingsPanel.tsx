@@ -17,10 +17,10 @@ export function SwarmSettingsPanel({ settings, saving, onSave }: {
           <input
             type="checkbox"
             disabled={saving}
-            checked={settings.swarmAutoTeam !== false}
+            checked={settings.swarmAutoTeam === true}
             onChange={(e) => void onSave({ swarmAutoTeam: e.target.checked })}
           />
-          <span>主对话自动判断是否组队（默认开启）：小任务自己做，大任务自动拉起 Swarm，无需输入 /swarm。同步为每个 Workstream 的「复杂任务自动组队」；关闭后 Orchestrator 只有在你输入 /swarm 或 /teamwork 时才拉起嵌套 Swarm</span>
+          <span>普通单聊自动判断是否组队（默认关闭）：开启后小任务自己做，大任务自动拉起 Swarm；关闭时随时可以输入 /swarm 或 /teamwork 手动组队。Workstream 的「复杂任务自动组队」默认保持开启，只有在这里开启后又关闭时才一起关闭（之后 Orchestrator 只在你输入 /swarm 或 /teamwork 时拉起嵌套 Swarm）</span>
         </label>
         <label className="settings-checkbox-row">
           <input

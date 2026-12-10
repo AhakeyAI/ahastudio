@@ -106,20 +106,38 @@ const TOOL_DEFS = {
         brief: { type: 'string' },
         taskId: { type: 'string' },
         title: { type: 'string' },
-        cli: { type: 'string', description: 'codex | claude | antigravity | grok' },
+        cli: { type: 'string', description: 'codex | claude | antigravity | grok | opencode | pi' },
         model: { type: 'string' },
         effort: { type: 'string' },
         repoId: { type: 'string' },
         readOnly: { type: 'boolean' },
-        policyCap: { type: 'string', enum: ['workspace-write', 'full-auto'], description: 'Lower this agent below the Workstream ceiling; never above it.' },
+        policyCap: {
+          type: 'string',
+          enum: ['read-only', 'workspace-write', 'full-auto', 'ask', 'accept-edits', 'auto', 'full-access'],
+          description: 'Lower this agent below the Workstream ceiling; never above it. Legacy tiers (read-only | workspace-write | full-auto) or permission modes (ask | accept-edits | auto | full-access); read-only also makes the agent read-only.',
+        },
         role: { type: 'string', enum: ['task-agent', 'listener'] },
       },
       required: ['handle', 'brief'],
     },
   },
   ListAgents: {
-    description: 'List the Workstream agents with their status, waitingOn, pending permission requests and unknown-outcome flags.',
+    description: 'List the Workstream agents with their status, waitingOn, turnCount, pending permission requests and unknown-outcome flags.',
     inputSchema: { type: 'object', properties: { includeArchived: { type: 'boolean' } } },
+  },
+  ReadAgentTranscript: {
+    description: 'Read a sub-agent\'s recent turns (prompts, commands, tool calls, file changes, replies) to see what it did or where it is stuck, without messaging it. Pages by turn within a 24 KiB budget. Omit turnOffset for the latest turns: the page always ends with the newest turn, and hasOlder / prevTurnOffset page backwards. With turnOffset it reads forward from that turn; follow hasMore / nextTurnOffset. Works after a restart from the saved transcript.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sessionId: { type: 'string', description: 'Agent id or @handle (task agent, listener or nested Swarm member).' },
+        turnOffset: { type: 'integer', description: '0-based first turn to read forward from (default: the latest turns that fit, ending with the newest).' },
+        limitTurns: { type: 'integer', description: 'Turns per page (default 5, max 20).' },
+        includeThinking: { type: 'boolean', description: 'Include reasoning items (default false).' },
+        maxBytes: { type: 'integer', description: 'UTF-8 byte budget for the returned turns (default and max 24576).' },
+      },
+      required: ['sessionId'],
+    },
   },
   InspectAgentOutcome: {
     description: 'After a crash or a lost delivery, measure an agent\'s worktree diff and timeline and get a one-time ackToken bound to that snapshot. Never for the orchestrator itself.',
@@ -187,8 +205,15 @@ const TOOL_DEFS = {
       required: ['questions'],
     },
   },
+  WithdrawAskUser: {
+    description: 'List or withdraw your pending AskUser cards. Omit askIds to list what is still pending (read-only); pass askIds to withdraw cards that are no longer needed (you found the answer, or the plan changed). Cards the person already answered or skipped are never changed and report not_found.',
+    inputSchema: {
+      type: 'object',
+      properties: { askIds: { type: 'array', items: { type: 'string' } } },
+    },
+  },
   SpaceDoc: {
-    description: 'Shared File Space. action: list (prefix?) | read (path, offsetLine?, offsetByte?, limitLines?; reads over 24 KiB return head/tail preview, totalLines and pagination guidance) | write (path, content or contentBase64, mime?, expectedVersion required when the doc exists) | edit (path, oldText, newText, baseVersion?) | comment (path, body, anchorText?).',
+    description: 'Shared File Space. action: list (prefix?; Orchestrator: also localMirrorDir) | read (path, offsetLine?, offsetByte?, limitLines?; reads over 24 KiB return head/tail preview, totalLines and pagination guidance; Orchestrator: also localPath) | write (path, exactly one of content / contentBase64 / filePath, mime?, expectedVersion required when the doc exists) | edit (path, oldText, newText, baseVersion?) | comment (path, body, anchorText?). filePath publishes a local file (image, PDF, ZIP, text; up to 50 MiB) from your own workspace. localMirrorDir / localPath (Orchestrator only) are a read-only copy for viewing images or PDFs with your own file tools: never edit them, always write through SpaceDoc. Sub-agents read shared docs with SpaceDoc(read).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -200,7 +225,8 @@ const TOOL_DEFS = {
         limitLines: { type: 'integer', description: 'Max lines to return for segmented text reads.' },
         content: { type: 'string' },
         contentBase64: { type: 'string' },
-        mime: { type: 'string' },
+        filePath: { type: 'string', description: 'Absolute path of a local file to publish (write only; inside your workspace).' },
+        mime: { type: 'string', description: 'Inferred from the extension when omitted.' },
         expectedVersion: { type: 'integer' },
         baseVersion: { type: 'integer' },
         oldText: { type: 'string' },
@@ -227,17 +253,6 @@ const TOOL_DEFS = {
       required: ['objective'],
     },
   },
-  Automation: {
-    description: 'Automations (W4). action: list | read (automationId); create / edit / delete / run open in W4.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        action: { type: 'string', enum: ['list', 'read', 'create', 'edit', 'delete', 'run'] },
-        automationId: { type: 'string' },
-      },
-      required: ['action'],
-    },
-  },
   swarm: {
     description: 'Nested Swarm management. action: status | add | kill | plan | approve_plan | grant | title | models | model | channel. There is no sync / land: the work of members stays in their own worktrees and the person reviews, commits and merges it in the 变更 / 工作树 tabs. approve_plan / grant: only in the turn where the person just confirmed in chat (grant also releases a paused task agent\'s request: name=<handle>, request=<id>).',
     inputSchema: {
@@ -253,7 +268,7 @@ const TOOL_DEFS = {
         readOnly: { type: 'boolean' },
         workspace: { type: 'string', enum: ['worktree', 'inherit'] },
         inheritFrom: { type: 'string' },
-        policy: { type: 'string', enum: ['workspace-write', 'full-auto'] },
+        policy: { type: 'string', enum: ['read-only', 'workspace-write', 'full-auto'], description: 'add: lower this member below the Swarm ceiling; read-only requires readOnly=true.' },
         channels: { type: 'array', items: { type: 'string' } },
         message: { type: 'string' },
         force: { type: 'boolean' },
@@ -415,7 +430,7 @@ function runWorkstreamMcpServer(options = {}) {
       if (method === 'initialize') {
         write({ jsonrpc: '2.0', id: msg.id, result: {
           protocolVersion: typeof params.protocolVersion === 'string' && params.protocolVersion ? params.protocolVersion : DEFAULT_PROTOCOL_VERSION,
-          capabilities: { tools: { listChanged: false } },
+          capabilities: { tools: { listChanged: true } },
           serverInfo: SERVER_INFO,
         } }, framing);
       } else if (method === 'ping') {
@@ -430,6 +445,9 @@ function runWorkstreamMcpServer(options = {}) {
           : { ok: false, code: 'not_found', error: `Unknown tool: ${name}` };
         const text = res && res.ok ? JSON.stringify(res.result, null, 2) : errorText(res);
         write({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text }], isError: !(res && res.ok) } }, framing);
+        // A mounted Swarm adds the Swarm tools to tools/list; clients that ignore this still reach
+        // them through tools/call, which the host accepts once the Swarm is bound.
+        if (name === 'StartTaskSwarm' && res && res.ok) write({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' }, framing);
       } else {
         write({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: `Method not found: ${method}` } }, framing);
       }

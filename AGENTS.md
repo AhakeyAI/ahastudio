@@ -113,7 +113,7 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
     posts via `AgentSessionManager.wakeSwarm`; `electron/ipc/swarm.ts` serves `swarm:*` IPC and
     `swarm:member-timeline-patch`; renderer lives in `src/lib/swarm-{transport,client,view-model}.ts`
     and `src/components/swarm/`. A conversation coordinates a Swarm via `AgentSessionManager.setSwarm`
-    (`/swarm`, `/teamwork`), or in lobby mode when `swarmAutoTeam` (default on) mounts the Swarm MCP
+    (`/swarm`, `/teamwork`), or in lobby mode when `swarmAutoTeam` (default off; only an explicit `true`) mounts the Swarm MCP
     for plain conversations (`SwarmService.sessionCredentials`) so they can call `start_swarm`
     mid-turn without restarting. `/teamwork` starts in `scoping` until the person approves the
     blueprint (`swarm(action="approve_plan")`).
@@ -154,6 +154,6 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
     `electron/ipc/workstream.ts` (person identity only, strict zod); renderer:
     `src/lib/workstream-{transport,client,ui-model,panel-model}.ts` and `src/components/workstream/`.
     `orchestration.workstreamsEnabled: false` is the rollback switch.
-  - Tests: `tests/workstream-{store-and-space,runtime-mcp,swarm-bridge,ipc-transport,ui-models,graph-and-board-model,git-view-target,w2a1-regressions}.test.mjs`
+  - Tests: `tests/workstream-{store-and-space,runtime-mcp,swarm-bridge,ipc-transport,ui-models,graph-and-board-model,git-view-target,w2a1-regressions,orchestrator-ergonomics}.test.mjs`
     and real-Git E2E `tests/workstream-swarm-git-e2e.test.mjs`.
 - On Windows, Python `open(..., 'w')` writes CRLF; pass `newline='\n'` when scripting edits.

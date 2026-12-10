@@ -29,15 +29,16 @@ export async function dispatchWorkstreamTool(
     case 'DeleteTask': return service.deleteTask(caller, args);
     case 'SpawnAgent': return service.spawnAgent(caller, args);
     case 'ListAgents': return service.listAgents(caller, args);
+    case 'ReadAgentTranscript': return service.readAgentTranscript(caller, args);
     case 'InspectAgentOutcome': return service.inspectAgentOutcome(caller, args);
     case 'SendMessage': return service.sendMessage(caller, args);
     case 'InterruptAgent': return service.interruptAgent(caller, args);
     case 'RenameAgent': return service.renameAgent(caller, args);
     case 'ArchiveAgent': return service.archiveAgent(caller, args);
     case 'AskUser': return service.askUserQuestions(caller, args);
+    case 'WithdrawAskUser': return service.withdrawAskUser(caller, args);
     case 'SpaceDoc': return service.spaceDoc(caller, args);
     case 'StartTaskSwarm': return service.startTaskSwarm(caller, args);
-    case 'Automation': return service.automation(caller, args);
     default: throw new WorkstreamError('not_found', `未知的 Workstream 工具：${tool}`);
   }
 }

@@ -677,7 +677,7 @@ export class SwarmService {
     const at = this.iso();
     const member: SwarmMember = {
       id: memberId, swarmId: session.id, name, roleKind: 'member', state: 'waiting', cliId,
-      model: input.model?.trim() || null, effort: input.effort?.trim() || null, authorCliHistory: readOnly ? [] : [cliId],
+      model: input.model?.trim() || null, effort: input.effort?.trim() || null,
       readOnly, ...(!readOnly && input.policy ? { policyCap: input.policy } : {}), workspaceMode, cwd, ...worktree, channels: [], brief,
       // A member joining mid-Swarm starts from its brief, not the history before it.
       providerSessionId: null, lastSeenSeq: session.nextSeq - 1, pendingWakeSeqs: [], lastOutcomeUnknown: false, lastError: null,

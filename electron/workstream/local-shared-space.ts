@@ -9,6 +9,8 @@ import {
   SHARED_SPACE_MANIFEST_FILENAME,
   SHARED_SPACE_MAX_DOC_BYTES,
   SHARED_SPACE_VERSIONS_DIRNAME,
+  SETUP_NOTES_MAX_BYTES,
+  SETUP_NOTES_PREFIX,
   type SharedDocWriteResult,
   type SharedSpaceProvider,
 } from './shared-space-provider.js';
@@ -83,6 +85,10 @@ function sliceUtf8Suffix(text: string, maxBytes: number): string {
     start = i;
   }
   return chars.slice(start).join('');
+}
+
+function setupNotesIndex(paths: readonly string[], maxBytes: number): string {
+  return `\n\n[Setup notes truncated at ${maxBytes} bytes. Read the rest with SpaceDoc(action="read", path=...):]\n${paths.map((p) => `- ${p}`).join('\n')}`;
 }
 
 function requirePositiveInt(value: number | undefined, field: string): number | undefined {
@@ -897,6 +903,54 @@ export class LocalSharedSpaceProvider implements SharedSpaceProvider {
     const entry = this.open(workstreamId);
     const doc = entry.docs.get(docKey(String(docPath)));
     return doc ? this.safeFile(entry, doc.path) : null;
+  }
+
+  /**
+   * `setup-notes/*.md` in path order, joined within `maxBytes` (UTF-8, never splitting a character).
+   * Notes that do not fit are listed by path so agents can SpaceDoc(read) them. Reading never creates
+   * the space; no notes yields ''.
+   */
+  collectSetupNotes(workstreamId: string, maxBytes = SETUP_NOTES_MAX_BYTES): string {
+    if (!isWorkstreamId(workstreamId) || !(maxBytes > 0)) return '';
+    const entry = this.open(workstreamId);
+    const notes = [...entry.docs.values()]
+      .filter((d) => d.path.toLowerCase().startsWith(SETUP_NOTES_PREFIX) && d.path.toLowerCase().endsWith('.md'))
+      .map((d) => d.path)
+      .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    if (notes.length === 0) return '';
+    const header = `Setup notes for this Workstream (Shared File Space ${SETUP_NOTES_PREFIX}; follow them):`;
+    const sections: string[] = [];
+    let used = Buffer.byteLength(header, 'utf8');
+    let firstLeft = notes.length;
+    for (let i = 0; i < notes.length; i += 1) {
+      const file = this.safeFile(entry, notes[i]!);
+      let body = '';
+      try {
+        body = file ? this.readFile(file).toString('utf8').trim() : '';
+      } catch {
+        body = '';
+      }
+      const section = `\n\n### ${notes[i]}\n${body || '(unreadable or empty)'}`;
+      const size = Buffer.byteLength(section, 'utf8');
+      if (used + size > maxBytes) {
+        firstLeft = i;
+        // Keep as much of the first note that does not fit as the budget allows after the index.
+        const rest = notes.slice(i);
+        const index = setupNotesIndex(rest, maxBytes);
+        const room = maxBytes - used - Buffer.byteLength(index, 'utf8') - Buffer.byteLength('…', 'utf8');
+        if (room > 160) sections.push(`${sliceUtf8Prefix(section, room)}…`);
+        break;
+      }
+      sections.push(section);
+      used += size;
+    }
+    let out = header + sections.join('');
+    if (firstLeft < notes.length) {
+      const index = setupNotesIndex(notes.slice(firstLeft), maxBytes);
+      const room = maxBytes - Buffer.byteLength(index, 'utf8');
+      out = (room > 0 ? sliceUtf8Prefix(out, room) : '') + index;
+    }
+    return Buffer.byteLength(out, 'utf8') <= maxBytes ? out : sliceUtf8Prefix(out, maxBytes);
   }
 
   close(): void {
