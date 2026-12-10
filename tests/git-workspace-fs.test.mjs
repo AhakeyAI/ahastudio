@@ -18,7 +18,7 @@ import {
 } from '../dist-electron/git/porcelain-parser.js';
 import { registerGitIpc } from '../dist-electron/ipc/git.js';
 import { registerWorkspaceFsIpc } from '../dist-electron/ipc/workspace-fs.js';
-import { discardGitPaths } from '../dist-electron/git/git-service.js';
+import { discardGitPaths, removeGitWorktree } from '../dist-electron/git/git-service.js';
 
 test('discard uses the selected path literally even when Git glob characters appear in its name', async (t) => {
   const cwd = mkdtempSync(join(tmpdir(), 'aha-literal-path-'));
@@ -54,6 +54,32 @@ test('discard preserves a literal backslash in a POSIX Git filename', { skip: pr
   assert.deepEqual((await discardGitPaths({ cwd, paths: [literal] })).restored, [literal]);
   assert.equal(readFileSync(join(cwd, nested), 'utf8'), 'edit');
   assert.equal(readFileSync(join(cwd, literal), 'utf8'), 'original');
+});
+
+test('worktree removal matches a symlinked POSIX path spelling', { skip: process.platform === 'win32' }, async t => {
+  const baseDir = mkdtempSync(join(tmpdir(), 'aha-worktree-symlink-'));
+  t.after(() => rmSync(baseDir, { recursive: true, force: true }));
+  const realRoot = join(baseDir, 'real');
+  const aliasRoot = join(baseDir, 'alias');
+  const repoDir = join(realRoot, 'repo');
+  const wtDir = join(realRoot, 'wt');
+  mkdirSync(repoDir, { recursive: true });
+  symlinkSync(realRoot, aliasRoot, 'dir');
+
+  runGitSync(['init'], repoDir);
+  runGitSync(['config', 'user.name', 'Fixture'], repoDir);
+  runGitSync(['config', 'user.email', 'fixture@example.test'], repoDir);
+  writeFileSync(join(repoDir, 'hello.txt'), 'hello\n');
+  runGitSync(['add', '--', 'hello.txt'], repoDir);
+  runGitSync(['-c', 'commit.gpgsign=false', 'commit', '-m', 'fixture'], repoDir);
+  runGitSync(['worktree', 'add', '-b', 'wt-branch', wtDir], repoDir);
+
+  const result = await removeGitWorktree({
+    cwd: join(aliasRoot, 'repo'),
+    worktreePath: join(aliasRoot, 'wt'),
+  });
+  assert.equal(result.ok, true);
+  assert.equal(existsSync(wtDir), false);
 });
 
 function createIpcHarness(t, registerFn) {

@@ -811,7 +811,21 @@ export async function removeGitWorktree(opts: {
   const listed = await listGitWorktrees(inspected.rootPath);
   if (!listed.ok) return listed;
 
-  const matched = listed.worktrees.find((wt) => isSamePath(wt.path, validWorktreePath));
+  let matched = listed.worktrees.find((wt) => isSamePath(wt.path, validWorktreePath));
+  if (!matched) {
+    // Git canonicalizes worktree paths (notably macOS /var -> /private/var),
+    // while the UI may carry the symlinked spelling selected by the user.
+    const requestedRealPath = await realpath(validWorktreePath).catch(() => null);
+    if (requestedRealPath) {
+      for (const wt of listed.worktrees) {
+        const listedRealPath = await realpath(wt.path).catch(() => null);
+        if (isSamePath(listedRealPath ?? wt.path, requestedRealPath)) {
+          matched = wt;
+          break;
+        }
+      }
+    }
+  }
   if (!matched) {
     return { ok: false, error: '目标路径不是当前仓库已注册的 Worktree' };
   }
