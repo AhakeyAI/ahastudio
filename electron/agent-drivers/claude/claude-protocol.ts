@@ -82,7 +82,7 @@ export const CLAUDE_SESSION_ENV: Readonly<Record<string, string>> = {
 
 /** SDK PreToolUse hook that enforces `read-only` even when user settings auto-allow write tools. */
 export const CLAUDE_READ_ONLY_HOOK_ID = 'aha_readonly_guard';
-export const CLAUDE_READ_ONLY_HOOK_MATCHER = 'Edit|MultiEdit|Write|NotebookEdit|ExitPlanMode';
+export const CLAUDE_READ_ONLY_HOOK_MATCHER = 'Edit|MultiEdit|Write|NotebookEdit|ExitPlanMode|Bash|PowerShell';
 
 /** SDK PreToolUse hook that answers Aha MCP tool calls by orchestration role, whatever the permission mode. */
 export const CLAUDE_AHA_MCP_HOOK_ID = 'aha_mcp_gate';

@@ -234,6 +234,76 @@ test('a full-auto Claude worker runs native auto behind the boundary hook; an au
   assert.equal(rec2.requests[0].toolInput, 'echo ok');
 });
 
+
+test('a read-only Claude worker sends shell commands to the host while a direct read-only session still denies them', async t => {
+  // sandboxed-worker: the hook forces ask, and can_use_tool reaches the host read-only rules
+  const child1 = fakeChild();
+  let workerReply;
+  const io1 = standardClaudeAgent(child1, {
+    initResponse: { models: SAMPLE_MODELS, current_permission_mode: 'plan' },
+    onUser: async () => {
+      io1.send({
+        type: 'control_request', request_id: 'perm-ro-worker',
+        request: { subtype: 'can_use_tool', tool_name: 'Bash', tool_use_id: 'tu_ro_w', input: { command: 'git diff' } },
+      });
+      workerReply = await io1.waitFor((sent) => sent.type === 'control_response' && sent.response?.request_id === 'perm-ro-worker');
+      io1.send({ type: 'result', subtype: 'success', is_error: false, result: 'diff shown' });
+    },
+  });
+  const rec1 = recorder(async () => ({ decision: 'accept' }));
+  const d1 = new ClaudeSessionDriver(child1, rec1.events, { sessionId: 'sid-ro-w', policy: 'read-only', executionScope: 'sandboxed-worker' });
+  t.after(() => d1.close());
+  await d1.open({ cwd: tmpdir(), model: null, policy: 'read-only' });
+
+  io1.send({ type: 'control_request', request_id: 'hook-ro-w', request: {
+    subtype: 'hook_callback', callback_id: CLAUDE_READ_ONLY_HOOK_ID, input: { tool_name: 'Bash', tool_input: { command: 'git diff' } },
+  } });
+  const hookReply = await io1.waitFor(m => m.response?.request_id === 'hook-ro-w');
+  assert.equal(hookReply.response.response.hookSpecificOutput.permissionDecision, 'ask');
+
+  // a write tool is still denied at the hook
+  io1.send({ type: 'control_request', request_id: 'hook-ro-write', request: {
+    subtype: 'hook_callback', callback_id: CLAUDE_READ_ONLY_HOOK_ID, input: { tool_name: 'Write', tool_input: { file_path: 'x' } },
+  } });
+  const writeReply = await io1.waitFor(m => m.response?.request_id === 'hook-ro-write');
+  assert.equal(writeReply.response.response.hookSpecificOutput.permissionDecision, 'deny');
+
+  await d1.startTurn({ turnKey: 'k1', prompt: 'inspect' });
+  await rec1.finished;
+  assert.equal(rec1.requests.length, 1, 'the host decides the shell command');
+  assert.equal(workerReply.response.response.behavior, 'allow', 'the host accept reaches Claude');
+
+  // direct: hook passes Bash through untouched and can_use_tool denies without asking the host
+  const child2 = fakeChild();
+  let directReply;
+  const io2 = standardClaudeAgent(child2, {
+    initResponse: { models: SAMPLE_MODELS, current_permission_mode: 'plan' },
+    onUser: async () => {
+      io2.send({
+        type: 'control_request', request_id: 'perm-ro-direct',
+        request: { subtype: 'can_use_tool', tool_name: 'Bash', tool_use_id: 'tu_ro_d', input: { command: 'git diff' } },
+      });
+      directReply = await io2.waitFor((sent) => sent.type === 'control_response' && sent.response?.request_id === 'perm-ro-direct');
+      io2.send({ type: 'result', subtype: 'success', is_error: false, result: 'denied' });
+    },
+  });
+  const rec2 = recorder(async () => ({ decision: 'accept' }));
+  const d2 = new ClaudeSessionDriver(child2, rec2.events, { sessionId: 'sid-ro-d', policy: 'read-only', executionScope: 'direct' });
+  t.after(() => d2.close());
+  await d2.open({ cwd: tmpdir(), model: null, policy: 'read-only' });
+
+  io2.send({ type: 'control_request', request_id: 'hook-ro-d', request: {
+    subtype: 'hook_callback', callback_id: CLAUDE_READ_ONLY_HOOK_ID, input: { tool_name: 'Bash', tool_input: { command: 'git diff' } },
+  } });
+  const directHook = await io2.waitFor(m => m.response?.request_id === 'hook-ro-d');
+  assert.deepEqual(directHook.response.response, {});
+
+  await d2.startTurn({ turnKey: 'k1', prompt: 'inspect' });
+  await rec2.finished;
+  assert.equal(rec2.requests.length, 0, 'a direct read-only session never asks the host');
+  assert.equal(directReply.response.response.behavior, 'deny');
+});
+
 const SAMPLE_MODELS = [
   {
     value: 'default',
@@ -706,7 +776,7 @@ test('permissions: workspace-write asks user & sanitizes ANSI; read-only denies;
     },
   });
   const rec2 = recorder();
-  const d2 = new ClaudeSessionDriver(child2, rec2.events, { sessionId: 'sid-ro', policy: 'read-only' });
+  const d2 = new ClaudeSessionDriver(child2, rec2.events, { sessionId: 'sid-ro', policy: 'read-only', executionScope: 'direct' });
   await d2.open({ cwd: tmpdir(), model: null, policy: 'read-only' });
   await d2.startTurn({ turnKey: 'k1', prompt: 'delete' });
   await rec2.finished;

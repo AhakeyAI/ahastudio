@@ -60,7 +60,32 @@ test('worker Git rejects commits and pushes including previously configured push
   for (const name of ['origin', 'backup']) {
     const push = guarded('push', name, 'HEAD:refs/heads/probe');
     assert.notEqual(push.status, 0);
-    assert.match(push.stderr, /aha-blocked/);
+    assert.match(push.stderr, /Pushing is disabled|aha-blocked/);
   }
   assert.equal(git('--git-dir', remote, 'for-each-ref'), '');
+});
+
+test('worker Git blocks pushes to unnamed destinations and survives a corrupt GIT_CONFIG_COUNT', t => {
+  const root = mkdtempSync(join(tmpdir(), 'aha-worker-git-push-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const cwd = join(root, 'repo');
+  const remote = join(root, 'remote.git');
+  const git = (...args) => execFileSync('git', args, { encoding: 'utf8', windowsHide: true });
+  git('init', '-q', cwd);
+  git('init', '-q', '--bare', remote);
+  git('-C', cwd, 'config', 'user.name', 'Test');
+  git('-C', cwd, 'config', 'user.email', 'worker@localhost');
+  git('-C', cwd, 'commit', '--allow-empty', '-qm', 'initial');
+  const env = { ...process.env, ...workerGitEnvironment(cwd, root) };
+  const push = spawnSync('git', ['push', remote, 'HEAD:refs/heads/x'], { cwd, env, windowsHide: true, encoding: 'utf8' });
+  assert.notEqual(push.status, 0);
+  assert.match(push.stderr, /Pushing is disabled/);
+  assert.equal(git('--git-dir', remote, 'for-each-ref'), '');
+
+  const before = process.env.GIT_CONFIG_COUNT;
+  process.env.GIT_CONFIG_COUNT = 'abc';
+  t.after(() => { if (before === undefined) delete process.env.GIT_CONFIG_COUNT; else process.env.GIT_CONFIG_COUNT = before; });
+  const env2 = workerGitEnvironment(cwd, root);
+  assert.equal(env2.GIT_CONFIG_KEY_0, 'core.hooksPath');
+  assert.match(env2.GIT_CONFIG_COUNT, /^\d+$/);
 });

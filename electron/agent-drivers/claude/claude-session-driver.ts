@@ -24,6 +24,7 @@ import {
 } from '../../orchestration/agent-permissions.js';
 import type { CodexModelOption } from '../../orchestration/codex-catalog.js';
 import { AHA_TOOL_DENIED, ahaToolDecision, parseAhaMcpToolName } from '../../orchestration/headless-workers.js';
+import { isShellPermissionTool } from '../../orchestration/permission-policy.js';
 import type { WorkerTimelineEvent } from '../../orchestration/worker-timeline.js';
 import { AgentProcessHandle, type AgentChild } from '../agent-process.js';
 import { RedactedOutputBuffer, redactAgentQuestions, redactSecrets, redactTimelineEvent } from '../secret-redaction.js';
@@ -1481,6 +1482,20 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
       };
     }
     if (req.callback_id === CLAUDE_READ_ONLY_HOOK_ID && this.plan.readOnlyGuard) {
+      const toolName = asNonEmptyText(asObject(req.input).tool_name) ?? '';
+      if (isShellPermissionTool(toolName)) {
+        // A worker's shell command is decided by the host's read-only rules in can_use_tool; the
+        // ask keeps the person's own Claude allow rules from running it first. Direct sessions
+        // keep their own mode behavior.
+        if (this.scope !== 'sandboxed-worker') return {};
+        return {
+          hookSpecificOutput: {
+            hookEventName: 'PreToolUse',
+            permissionDecision: 'ask',
+            permissionDecisionReason: 'Read-only mode: AhaStation checks this command.',
+          },
+        };
+      }
       const turn = this.active;
       const toolUseId = asNonEmptyText(req.tool_use_id);
       if (turn) {
@@ -1557,8 +1572,9 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
       }
     }
 
-    // Read-only denies any action that asks for write/execution approval.
-    if (this.plan.readOnlyGuard && aha !== 'ask') {
+    // Read-only denies any action that asks for write/execution approval — except a worker's
+    // shell command, which continues to the host read-only rules (whitelisted reads may pass).
+    if (this.plan.readOnlyGuard && aha !== 'ask' && !(this.scope === 'sandboxed-worker' && isShellPermissionTool(toolName))) {
       if (toolUseId) turn.declinedTools.add(toolUseId);
       this.timeline(turn, { type: 'notice', level: 'warning', text: '只读模式：已拒绝一次需要授权的操作' });
       return {

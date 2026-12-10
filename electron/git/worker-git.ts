@@ -10,19 +10,25 @@ let standaloneDataDir: string | undefined;
 
 export function workerGitEnvironment(cwd: string, userDataDir?: string): Record<string, string> {
   const dir = join(userDataDir ?? (standaloneDataDir ??= mkdtempSync(join(tmpdir(), 'aha-worker-'))), 'worker-git-hooks');
-  const hook = join(dir, 'pre-commit');
-  if (!existsSync(hook)) {
-    mkdirSync(dir, { recursive: true });
-    writeFileSync(hook, '#!/bin/sh\necho "Leave changes uncommitted for human review." >&2\nexit 1\n', { mode: 0o755 });
+  const hooks: Record<string, string> = {
+    'pre-commit': '#!/bin/sh\necho "Leave changes uncommitted for human review." >&2\nexit 1\n',
+    'pre-push': '#!/bin/sh\necho "Pushing is disabled for sub-agents; leave changes for human review." >&2\nexit 1\n',
+  };
+  for (const [name, content] of Object.entries(hooks)) {
+    const hook = join(dir, name);
+    if (!existsSync(hook)) {
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(hook, content, { mode: 0o755 });
+    }
   }
-  const env: Record<string, string> = {};
+  let count = Math.max(0, Number.parseInt(process.env.GIT_CONFIG_COUNT ?? '', 10) || 0);
+  const env: Record<string, string> = { GIT_CONFIG_COUNT: String(count) };
   const git = (args: string[]) => spawnSync('git', args, {
     cwd, encoding: 'utf8', windowsHide: true, env: { ...process.env, ...env, LC_ALL: 'C' },
   });
   const remotes = git(['remote']);
   if (remotes.error) throw remotes.error;
   if (remotes.status !== 0 && !remotes.stderr.includes('not a git repository')) throw new Error(remotes.stderr);
-  let count = Number(process.env.GIT_CONFIG_COUNT ?? 0);
   const add = (key: string, value: string) => {
     env[`GIT_CONFIG_KEY_${count}`] = key;
     env[`GIT_CONFIG_VALUE_${count++}`] = value;
