@@ -84,6 +84,11 @@ export class PiSessionDriver implements AgentSessionDriver {
   private readonly disconnect = new AbortController();
   private sessionFile: string | null = null;
   private model: { provider: string; id: string } | null = null;
+  /** Context windows Pi reported per `provider/model` (state and model list). */
+  private readonly modelWindows = new Map<string, number>();
+  private contextWindow(): number | null {
+    return this.effectiveModel ? this.modelWindows.get(this.effectiveModel) ?? null : null;
+  }
   private thinking: string | null = null;
   private available: CodexModelOption[] = [];
   private active: PiTurn | null = null;
@@ -354,6 +359,7 @@ export class PiSessionDriver implements AgentSessionDriver {
     const model = object(state.model);
     if (typeof model.id === 'string' && typeof model.provider === 'string' && model.id !== 'unknown') {
       this.model = { provider: model.provider, id: model.id };
+      if (typeof model.contextWindow === 'number' && model.contextWindow > 0) this.modelWindows.set(this.effectiveModel!, model.contextWindow);
     }
     this.thinking = text(state.thinkingLevel) ?? this.thinking;
     this.sessionFile = text(state.sessionFile) ?? this.sessionFile;
@@ -366,6 +372,7 @@ export class PiSessionDriver implements AgentSessionDriver {
       .filter((model) => typeof model.id === 'string' && typeof model.provider === 'string')
       .map((model) => {
         const id = `${model.provider as string}/${model.id as string}`;
+        if (typeof model.contextWindow === 'number' && model.contextWindow > 0) this.modelWindows.set(id, model.contextWindow);
         return {
           id, model: id, displayName: text(model.name) ?? (model.id as string), description: model.provider as string,
           isDefault: id === this.effectiveModel,
@@ -511,6 +518,18 @@ export class PiSessionDriver implements AgentSessionDriver {
       if (typeof usage[key] === 'number') turn.usage[key] = (turn.usage[key] ?? 0) + (usage[key] as number);
     }
     if (Object.keys(turn.usage).length) this.timeline(turn, { type: 'usage', usage: { ...turn.usage } });
+    // The turn total above sums every call; this message's own usage is the window's occupancy.
+    const call: Record<string, number> = {};
+    for (const key of ['input', 'output', 'cacheRead', 'cacheWrite', 'totalTokens'] as const) {
+      if (typeof usage[key] === 'number') call[key] = usage[key] as number;
+    }
+    if (Object.keys(call).length) {
+      try {
+        this.events.onContextUsage?.({ usage: call, contextWindow: this.contextWindow() });
+      } catch (error) {
+        console.warn('[agent-drivers] Pi context usage listener failed:', error);
+      }
+    }
     if (message.stopReason === 'error') turn.failure = text(message.errorMessage) ?? 'Pi 请求失败';
     const content = typeof message.content === 'string' ? [{ type: 'text', text: message.content }] : array(message.content).map(object);
     content.forEach((block, index) => {

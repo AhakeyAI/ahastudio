@@ -223,6 +223,9 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
   private modelOptions: CodexModelOption[] = [];
   private currentModel: string | null = null;
   private currentEffort: string | null = null;
+  /** Context window Claude Code reported in a result's `modelUsage`, once seen. */
+  private contextWindow: number | null = null;
+  private lastCallUsage: Record<string, number> | null = null;
   private active: ClaudeTurn | null = null;
   private readonly outputBuffer: RedactedOutputBuffer;
   private outputTurnKey: string | null = null;
@@ -978,6 +981,7 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
       if (usage) {
         turn.usage = usage;
         this.timeline(turn, { type: 'usage', usage });
+        this.emitContextUsage(usage);
       }
       return;
     }
@@ -1205,6 +1209,7 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
     if (usage) {
       turn.usage = usage;
       this.timeline(turn, { type: 'usage', usage });
+      this.emitContextUsage(usage);
     }
 
     for (const block of content) {
@@ -1327,6 +1332,12 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
     if (usage) {
       turn.usage = usage;
       this.timeline(turn, { type: 'usage', usage });
+    }
+    // `result.usage` sums every call of the turn; only its per-model `contextWindow` is used here.
+    const window = claudeResultContextWindow(record.modelUsage);
+    if (window && window !== this.contextWindow) {
+      this.contextWindow = window;
+      if (this.lastCallUsage) this.emitContextUsage(this.lastCallUsage);
     }
 
     const terminalReason = asNonEmptyText(record.terminal_reason);
@@ -1731,6 +1742,16 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
     }
   }
 
+  /** One root model call's usage is the window's occupancy (input incl. cache + output). */
+  private emitContextUsage(usage: Record<string, number>): void {
+    this.lastCallUsage = usage;
+    try {
+      this.events.onContextUsage?.({ usage, contextWindow: this.contextWindow });
+    } catch (error) {
+      console.warn('[agent-drivers] Claude Code context usage listener failed:', error);
+    }
+  }
+
   private timeline(turn: ClaudeTurn, event: WorkerTimelineEvent): void {
     try {
       this.events.onTimeline?.(turn.turnKey, redactTimelineEvent(event, this.secrets));
@@ -1742,6 +1763,16 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
   private append(chunk: string): void {
     this.outputBuffer.append(chunk);
   }
+}
+
+/** The largest `contextWindow` Claude Code reports across `result.modelUsage` entries, if any. */
+function claudeResultContextWindow(modelUsage: unknown): number | null {
+  let window: number | null = null;
+  for (const entry of Object.values(asObject(modelUsage))) {
+    const value = asObject(entry).contextWindow;
+    if (typeof value === 'number' && Number.isFinite(value) && value > 0) window = Math.max(window ?? 0, value);
+  }
+  return window;
 }
 
 function describe(error: unknown): string {

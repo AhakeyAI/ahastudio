@@ -8,6 +8,7 @@ import { formatTokenCount } from '../../lib/worker-timeline-model';
 import type { UsageSummary } from '../../lib/usage-limits';
 import { resolveTitleEdit } from '../../lib/session-title';
 import { UsageLimitChip } from './UsageLimitChip';
+import { ContextWatermarkChip, type ContextMaintenanceControl } from './ContextWatermarkChip';
 import { POLICY_LABELS, codexCatalogClient } from '../../lib/agent-session-client';
 import { CODEX_CAPABILITIES, DRIVER_LABELS } from '../../lib/session-capabilities';
 import {
@@ -34,7 +35,7 @@ import {
 } from '../../lib/composer-tokens';
 import type {
   AgentDriverCapabilities, AgentDriverId, AgentQueuedMessage, AgentSessionGoal, AgentSessionInfo, AgentSessionPolicy, AgentTurnAttachment, CodexFileMatch,
-  CodexModelOption, CodexSkillOption, WorkerTimelineItem,
+  CodexModelOption, CodexSkillOption, SessionContextUsage, WorkerTimelineItem,
 } from '../../types';
 import {
   FeedbackBanner, FreshSessionBanner, GoalBanner, UsageLimitsBanner, type FeedbackBannerState,
@@ -273,6 +274,10 @@ export interface SessionComposerProps {
   usage: { input: number; output: number; total: number } | null;
   /** The person's Codex usage limits; direct sessions only. */
   usageLimits?: UsageSummary | null;
+  /** Context-window occupancy of the last model call; null while unknown. */
+  contextUsage?: SessionContextUsage | null;
+  /** Workstream Orchestrators: compact / stateless rollover from the context chip. */
+  contextMaintenance?: ContextMaintenanceControl;
   /** Direct sessions: model and effort, `/` slash commands, `$` skills, `@` files, attachments, and the plugin panel. */
   toolbar?: ComposerToolbar;
   /** Direct sessions only: slash command actions and inline command banners. */
@@ -1053,6 +1058,7 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
     (hasNetworkItem ? 68 : 0) +
     (props.usageLimits ? 86 : 0) +
     (props.usage ? 98 : 0) +
+    (props.contextUsage ? 96 : 0) +
     (showSteer ? 76 : 0) +
     (props.running && showSendBtn ? 38 : 0) +
     48;
@@ -1320,6 +1326,7 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
               {!compactSecondary && !props.direct && !props.onNetworkChange && props.network === true && (
                 <Chip icon={<Globe size={12} />}>联网</Chip>
               )}
+              <ContextWatermarkChip usage={props.contextUsage} {...(props.contextMaintenance ? { maintenance: props.contextMaintenance } : {})} />
               {!compactSecondary && props.usageLimits && <UsageLimitChip summary={props.usageLimits} />}
               {!compactSecondary && props.usage && (
                 <span className="asv-chip asv-composer-usage" title={`输入 ${props.usage.input} · 输出 ${props.usage.output}`}>
@@ -1465,6 +1472,7 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
           ) : props.readOnly && <Chip icon={<Lock size={12} />}>{POLICY_LABELS['read-only']}</Chip>}
           {!props.direct && props.network === true && <Chip icon={<Globe size={12} />}>联网</Chip>}
           <span className="asv-strip-spacer" />
+          <ContextWatermarkChip usage={props.contextUsage} />
           {props.usageLimits && <UsageLimitChip summary={props.usageLimits} />}
           {props.usage && (
             <span className="asv-chip" title={`输入 ${props.usage.input} · 输出 ${props.usage.output}`}>

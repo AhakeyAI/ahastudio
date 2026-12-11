@@ -93,7 +93,7 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
     `codex-app-server-pilot.ts`, `codex-catalog.ts`, `codex-runtime-diagnostics.ts`,
     `codex-runtime-types.ts`, `codex-thread-history.ts`, `windows-codex-job.ts`,
     `headless-workers.ts`, `worker-launch-catalog.ts`, `worker-timeline.ts`,
-    `companion-cli-router.ts`.
+    `companion-cli-router.ts`, `context-watermark.ts` (runtime-only context-window occupancy).
   - Security, placement & settings: `permission-policy.ts` (worktree-confined read-only command
     whitelist, `confinedWriteProblem` for allowlisted file edits, unattended guidance, secret-redacted
     audit summaries), `mcp-tool-permissions.ts`, `worker-worktree-placement.ts`,
@@ -155,5 +155,6 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
     `src/lib/workstream-{transport,client,ui-model,panel-model}.ts` and `src/components/workstream/`.
     `orchestration.workstreamsEnabled: false` is the rollback switch.
   - Tests: `tests/workstream-{store-and-space,runtime-mcp,swarm-bridge,ipc-transport,ui-models,graph-and-board-model,git-view-target,w2a1-regressions,orchestrator-ergonomics}.test.mjs`,
-    `tests/w3b-cross-cli-handoff.test.mjs` (HandoffAgent), and real-Git E2E `tests/workstream-swarm-git-e2e.test.mjs`.
+    `tests/w3b-cross-cli-handoff.test.mjs` (HandoffAgent), `tests/w3a-orchestrator-rollover.test.mjs`
+    (context watermark, idle auto-compact / stateless rollover in `workstream-rollover.ts`), and real-Git E2E `tests/workstream-swarm-git-e2e.test.mjs`.
 - On Windows, Python `open(..., 'w')` writes CRLF; pass `newline='\n'` when scripting edits.

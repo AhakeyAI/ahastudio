@@ -785,6 +785,19 @@ export class AcpSessionDriver implements AgentSessionDriver {
       if (turn) this.sawEvidence(turn);
       return;
     }
+    if (update.sessionUpdate === 'usage_update') {
+      // `used` is the session's current context occupancy and `size` its window (ACP usage_update).
+      const used = typeof update.used === 'number' && update.used > 0 ? update.used : 0;
+      const size = typeof update.size === 'number' && update.size > 0 ? update.size : null;
+      if (used > 0) {
+        try {
+          this.events.onContextUsage?.({ usage: { totalTokens: used }, contextWindow: size });
+        } catch (error) {
+          console.warn('[agent-drivers] ACP context usage listener failed:', error);
+        }
+      }
+      return;
+    }
     if (!turn) return;
     this.sawEvidence(turn);
     this.applyUpdate(turn, update);

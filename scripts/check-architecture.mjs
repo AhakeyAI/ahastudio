@@ -78,6 +78,7 @@ export const GOLDEN_KERNEL_ORCHESTRATION_MODULES = SWARM_ALLOWED_ORCHESTRATION_K
 export const GOLDEN_KERNEL_INTERNAL_HELPERS = new Set([
   'mcp-tool-permissions',
   'codex-thread-history',
+  'context-watermark',
 ]);
 
 function isWorkstreamTarget(target) {

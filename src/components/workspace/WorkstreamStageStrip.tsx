@@ -1,7 +1,8 @@
-import { ArrowLeft, Bot, MoreHorizontal, X } from 'lucide-react';
+import { ArrowLeft, Bot, Brain, Layers, MoreHorizontal, X } from 'lucide-react';
+import type { OrchestratorMaintenanceMode } from '../../lib/context-watermark-model';
 import type { StageWindow } from '../../lib/stage-window-store';
 import type { WorkstreamLifecycleActions } from '../../lib/workstream-ui-model';
-import { DropdownMenu, DropdownMenuContent, DropdownMenuTrigger } from '../ui';
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from '../ui';
 import { WorkstreamGlyph, WorkstreamMenuItems } from '../workstream/WorkstreamSidebarSwitcher';
 import { StageFileIcon } from './StageFileIcon';
 
@@ -37,9 +38,12 @@ export function WorkstreamStageStrip({
   onSelectPinned,
   onSelect,
   onClose,
+  maintenance,
 }: {
   workstream: { id: string; title: string };
   actions: WorkstreamLifecycleActions;
+  /** Orchestrator context maintenance; omitted hides 压缩上下文 / 重置上下文. */
+  maintenance?: { disabledReason: string | null; compactDisabledReason?: string | null; onRun: (mode: OrchestratorMaintenanceMode) => void };
   pinnedActive: boolean;
   live: boolean;
   tabs: readonly StageStripTab[];
@@ -69,6 +73,19 @@ export function WorkstreamStageStrip({
             </button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="start" className="terminal-project-menu">
+            {maintenance && (
+              <>
+                <DropdownMenuItem disabled={Boolean(maintenance.disabledReason || maintenance.compactDisabledReason)} onSelect={() => maintenance.onRun('compact')}>
+                  <Layers size={14} aria-hidden="true" />
+                  压缩上下文
+                </DropdownMenuItem>
+                <DropdownMenuItem disabled={Boolean(maintenance.disabledReason)} onSelect={() => maintenance.onRun('rollover')}>
+                  <Brain size={14} aria-hidden="true" />
+                  重置上下文（注入简报）
+                </DropdownMenuItem>
+                <DropdownMenuSeparator />
+              </>
+            )}
             <WorkstreamMenuItems kit="dropdown" workstreamId={workstream.id} actions={actions} />
           </DropdownMenuContent>
         </DropdownMenu>

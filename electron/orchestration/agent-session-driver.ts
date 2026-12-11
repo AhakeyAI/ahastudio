@@ -53,6 +53,28 @@ export type AgentTurnAttachment =
   | { type: 'localImage'; path: string; name?: string }
   | { type: 'file'; path: string; name?: string };
 
+/** Normalized context-window occupancy of a conversation (runtime only, never persisted). */
+export interface SessionContextUsage {
+  usedTokens: number;
+  contextWindow: number;
+  /** Clamped/computed ratio usedTokens / contextWindow (finite, >= 0). */
+  ratio: number;
+  updatedAt: string;
+  source: 'provider' | 'model-table';
+}
+
+/**
+ * One context-occupancy sample from a driver: the tokens of the newest model call (Codex `last`,
+ * Claude per-message usage, Pi per-message usage, ACP `usage_update.used`), never a cumulative
+ * per-turn or per-thread billing total. `contextWindow` is the provider's own window, when it says.
+ */
+export interface ContextUsageSample {
+  usage: Record<string, number>;
+  contextWindow?: number | null;
+  /** The model the sample was measured on, when it differs from the session's. */
+  model?: string | null;
+}
+
 export interface AgentTurnResult {
   turnId: string;
   stopReason: string;
@@ -138,6 +160,8 @@ export interface AgentSessionEvents {
   onRequest: (turnKey: string, request: AgentRuntimeRequest) => Promise<AgentRuntimeResponse>;
   /** Normalized process events for the active turn; text is already redacted by the driver. */
   onTimeline?: (turnKey: string, event: WorkerTimelineEvent) => void;
+  /** The conversation's current context-window occupancy changed (see `ContextUsageSample`). */
+  onContextUsage?: (sample: ContextUsageSample) => void;
   /** Emitted when the provider updates or clears the thread's goal. */
   onGoalChanged?: (goal: AgentSessionGoal | null) => void;
   /** The driver's requested / effective / running permission changed (picks, fallbacks, reports). */

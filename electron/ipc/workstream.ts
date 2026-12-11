@@ -276,6 +276,11 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
     if (input.allow) return { resolved: true, result: service.grantAgentPermission(input.workstreamId, input.agentId, input.requestId, { via: 'ui' }) };
     return { resolved: service.denyAgentPermission(input.workstreamId, input.agentId, input.requestId, input.reason) };
   });
+  // W3a: compact the Orchestrator's context, or roll it over onto a fresh thread with the host briefing.
+  secure('rollover-orchestrator', z.object({ workstreamId, mode: z.enum(['compact', 'rollover']) }).strict(), async (input) => {
+    writable(input.workstreamId);
+    return service.rolloverOrchestrator(input.workstreamId, input.mode);
+  });
   secure('acknowledge-unknown-outcome', z.object({ workstreamId, agentId }).strict(), (input) => ({
     agent: service.acknowledgeUnknownOutcomeByPerson(input.workstreamId, input.agentId),
   }));
