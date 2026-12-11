@@ -1,6 +1,6 @@
 # Workstream × Swarm 运行时统一方案
 
-> **状态**：U0、U1、U3 已落地（`feat/runtime-unify-u0`），其余为已拍板的推进顺序。基线 `main @ 03d1b33`。
+> **状态**：U0、U1、U3、U2 已落地（`feat/runtime-unify-u0`），其余为已拍板的推进顺序。基线 `main @ 03d1b33`。
 
 ## 1. 目标与不做的事
 
@@ -64,7 +64,15 @@ U0 / U1 / U3 / U2 不改持久化格式，随时可止步；U4 是唯一不可�
 - **队列键从 `workstreamId` 泛化为目标协调会话（`workstreamId + sessionId`）**：默认 Workstream 下可能同时有多个普通对话各自运行 `/swarm`，按 `workstreamId` 建队会串台或误唤醒 Orchestrator。`isBusy` / `deliverWake` / `notifySessionIdle` 同步改为按会话。
 - lobby 改为普通会话携带 `start_swarm` 工具。
 
-### U2 统一控制面
+### U2 统一控制面（已完成）
+
+落地形态：
+- `agent-runtime/control-plane.ts`（`AgentControlPlaneServer`）：全应用一个回环 HTTP 端点，Swarm（`/swarm/<tool>`）与 Workstream（`/workstream/<tool>`）作为挂载点各自提供鉴权、分发与错误映射；请求体上限、Bearer 解析、客户端中止信号与 token 脱敏只有一份。`SwarmHttpServer` / `WorkstreamHttpServer` 保留为单挂载包装（独立服务与测试）。
+- `agent-runtime/token-table.ts`（`AgentTokenTable`）：全应用一张内存 token 表（256 位、SHA-256 查找、常量时间比较、从不落盘），按平面隔离：Swarm token 在 Workstream 平面 401，反之亦然；清空一个平面不影响另一个。
+- `agent-runtime/agent-mcp-server.cjs`：唯一的 stdio MCP server，`AHA_AGENT_URL` / `AHA_AGENT_TOKEN` / `AHA_AGENT_PLANE` 选择平面与工具定义（`WORKSTREAM_TOOL_DEFS` / `SWARM_TOOL_DEFS`，两者对 `post_message` 等同名工具的说明不同）；旧 `AHA_SWARM_*` / `AHA_WS_*` 变量仍可用。`swarm-mcp-server.cjs` / `workstream-mcp-server.cjs` 改为兼容入口（U5 删除）。`check-architecture` 改为核对 `WORKSTREAM_TOOL_DEFS` 与 `WORKSTREAM_TOOL_NAMES`。
+- `agent-runtime/driver-launcher.ts`（`launchAgentDriver` / `agentMcpEnv`）：两套几乎相同的 CLI 启动器合一；`main.ts` 只部署一份 MCP server 到 userData，协调者与子 Agent 都用 `AHA_AGENT_*` 环境。`AHA_WS_TOKEN` / `AHA_AGENT_TOKEN` 加入 `ahaMcpSecrets` 脱敏。
+
+原计划：
 
 单一 HTTP 端点、单一 MCP server、单一 token 表；角色 → 工具矩阵（orchestrator / coordinator / task-agent / member / listener / lobby），工具名保持兼容（`swarm(action=...)`、`CreateTask` 等），补齐越权 403 测试。`workstream-mcp-server.cjs` 已能按需暴露 Swarm 工具，U3 先撤掉特殊回调后 U2 复杂度更低。
 

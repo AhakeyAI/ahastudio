@@ -198,6 +198,8 @@ export function ahaMcpSecrets(
     env?.AHA_SESSION_TOKEN,
     env?.AHA_AGENT_HOOK_TOKEN,
     env?.AHA_SWARM_TOKEN,
+    env?.AHA_WS_TOKEN,
+    env?.AHA_AGENT_TOKEN,
     ...(extraSecrets ?? []),
   ];
   const seen = new Set<string>();

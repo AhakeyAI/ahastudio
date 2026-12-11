@@ -1,4 +1,4 @@
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { inspectGitRepo } from '../git/git-service.js';
 import type {
   AgentRuntimeRequest,
@@ -33,6 +33,7 @@ import {
 import { readTurnGitSnapshot, turnGitChanges } from '../git/worker-git.js';
 import { deliverSteer, resolveSteerTurn, startTurnClassified } from '../agent-runtime/turn-delivery.js';
 import { removeAgentWorktree } from '../agent-runtime/worktree.js';
+import { AgentTokenTable, type TokenScope } from '../agent-runtime/token-table.js';
 import { WriterFence } from '../agent-runtime/writer-fence.js';
 import { autonomyProblem, effectiveMemberPolicy, hardBoundaryProblem, memberNetwork, memberPermission, memberTier, networkBoundaryProblem, type HardBoundaryScope } from '../agent-runtime/autonomy.js';
 import { swarmApprovedTools, SWARM_REQUIRED_TOOL } from './swarm-permissions.js';
@@ -100,6 +101,8 @@ export interface SwarmServiceDeps {
   maxTurnsWarning?: number;
   /** Bounded wait for the OS exit confirmation after `close()` (default `EXIT_CONFIRM_MS`). */
   exitConfirmMs?: number;
+  /** The Swarm plane of the app-wide token table (U2); a private table without one. */
+  tokens?: TokenScope<SwarmTokenEntry>;
   now?: () => number;
 }
 
@@ -136,6 +139,9 @@ interface MemberRuntime {
   /** Approval requests waiting on `onMemberRequest` (the person): the turn is paused and never steered. */
   pendingRequests: number;
 }
+
+/** What a Swarm MCP token stands for: a fixed caller, or a main conversation (lobby until a Swarm binds it). */
+export type SwarmTokenEntry = { kind: 'caller'; caller: SwarmCaller } | { kind: 'session'; sessionId: string };
 
 export type SwarmSteerFallbackReason = 'not_running' | 'driver_no_steer' | 'permission_paused' | 'turn_not_ready' | 'steer_rejected' | 'stopping';
 
@@ -208,11 +214,10 @@ export class SwarmService {
   private readonly runtime: WriterFence<MemberRuntime>;
   /** Members whose wakes wait behind an unconfirmed stop; the OS exit delivers them. */
   private readonly awaitingExit = new Set<string>();
-  private readonly tokens = new Map<string, SwarmCaller>();
+  private readonly tokens: TokenScope<SwarmTokenEntry>;
   private readonly coordinatorTokens = new Map<string, string>();
   /** One Swarm MCP token per main conversation (lobby until a Swarm is bound to it). */
   private readonly sessionTokens = new Map<string, string>();
-  private readonly sessionTokenOwners = new Map<string, string>();
   private readonly delivering = new Set<string>();
   /** Members with a live steer in flight: no new turn starts until it settles (no post is shown twice). */
   private readonly steering = new Map<string, Promise<void>>();
@@ -224,6 +229,7 @@ export class SwarmService {
 
   constructor(private readonly deps: SwarmServiceDeps) {
     this.store = deps.store;
+    this.tokens = deps.tokens ?? new AgentTokenTable().scope<SwarmTokenEntry>('swarm');
     this.runtime = new WriterFence<MemberRuntime>({
       ...(deps.exitConfirmMs !== undefined ? { exitConfirmMs: deps.exitConfirmMs } : {}),
       unconfirmedError: (closeError) => {
@@ -271,28 +277,28 @@ export class SwarmService {
       clearTimeout(timer);
     }
     this.tokens.clear();
+    this.coordinatorTokens.clear();
+    this.sessionTokens.clear();
   }
 
   // Credentials ----------------------------------------------------------------------------------
 
   private issueToken(caller: SwarmCaller): string {
-    const token = randomBytes(32).toString('hex');
-    this.tokens.set(token, caller);
-    return token;
+    return this.tokens.issue({ kind: 'caller', caller });
   }
 
   /** The caller a Swarm MCP token belongs to, or null (tokens live in memory and die with the app). */
   authenticate(token: string | null | undefined): SwarmCaller | null {
-    if (!token) return null;
-    const sessionId = this.sessionTokenOwners.get(token);
-    if (sessionId) {
+    const entry = this.tokens.lookup(token);
+    if (!entry) return null;
+    if (entry.kind === 'session') {
+      const { sessionId } = entry;
       const bound = this.boundSwarmFor(sessionId);
       return bound
         ? { swarmId: bound.id, role: 'coordinator', name: 'coordinator', memberId: null, sessionId }
         : { swarmId: '', role: 'lobby', name: 'coordinator', memberId: null, sessionId };
     }
-    const caller = this.tokens.get(token);
-    if (!caller) return null;
+    const { caller } = entry;
     if (caller.memberId) {
       const member = this.store.getMember(caller.memberId);
       if (!member || member.state === 'killed' || this.runtime.get(member.id)?.token !== token) return null;
@@ -319,9 +325,8 @@ export class SwarmService {
   sessionCredentials(sessionId: string): { url: string; token: string } {
     let token = this.sessionTokens.get(sessionId);
     if (!token) {
-      token = randomBytes(32).toString('hex');
+      token = this.tokens.issue({ kind: 'session', sessionId });
       this.sessionTokens.set(sessionId, token);
-      this.sessionTokenOwners.set(token, sessionId);
     }
     return { url: this.deps.endpointUrl(), token };
   }
@@ -782,7 +787,7 @@ export class SwarmService {
     const timeline = this.timelines.get(memberId);
     timeline?.endActiveTurn('interrupted', 'stopped');
     timeline?.setMeta({ alive: false });
-    this.tokens.delete(rt.token);
+    this.tokens.revoke(rt.token);
     // Joins a stop in flight; throws `stop_unconfirmed` while the OS exit stays unconfirmed.
     await this.runtime.stop(memberId);
   }
@@ -845,12 +850,8 @@ export class SwarmService {
     const members = this.store.listMembers(session.id);
     if (members.some((m) => this.runtime.has(m.id) || (m.roleKind === 'member' && m.state !== 'killed'))) return false;
     for (const member of members) this.timelines.delete(member.id);
-    const token = this.coordinatorTokens.get(session.id);
-    if (token) this.tokens.delete(token);
     this.coordinatorTokens.delete(session.id);
-    for (const [key, caller] of this.tokens) {
-      if (caller.swarmId === session.id) this.tokens.delete(key);
-    }
+    this.tokens.revokeWhere((entry) => entry.kind === 'caller' && entry.caller.swarmId === session.id);
     this.store.removeSession(session.id);
     await this.store.flushDurable();
     this.changed(session.id, 'swarm:removed');
@@ -1429,7 +1430,7 @@ export class SwarmService {
     const exitedTimeline = this.timelines.get(memberId);
     exitedTimeline?.endActiveTurn('failed', reason);
     exitedTimeline?.setMeta({ alive: false });
-    this.tokens.delete(rt.token);
+    this.tokens.revoke(rt.token);
     const member = this.store.getMember(memberId);
     if (!member || member.state === 'killed') return;
     const session = this.store.getSession(member.swarmId);

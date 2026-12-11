@@ -342,7 +342,13 @@ app.whenReady().then(async () => {
   // Swarm 2.0 (docs/swarm-v2-architecture.md): its own state file, HTTP endpoint and MCP server.
   const { SwarmStore } = await import('./swarm/swarm-store.js');
   const { SwarmService } = await import('./swarm/swarm-service.js');
-  const { SwarmHttpServer } = await import('./swarm/swarm-http.js');
+  const { swarmControlMount } = await import('./swarm/swarm-http.js');
+  const { AgentControlPlaneServer } = await import('./agent-runtime/control-plane.js');
+  const { AgentTokenTable } = await import('./agent-runtime/token-table.js');
+  const { agentMcpEnv } = await import('./agent-runtime/driver-launcher.js');
+  // U2: one loopback control-plane endpoint, one token table and one MCP server for every agent.
+  const controlPlane = new AgentControlPlaneServer();
+  const agentTokens = new AgentTokenTable();
   const { createSwarmDriverLauncher } = await import('./swarm/swarm-drivers.js');
   const { SWARM_TOOL_NAMES } = await import('./swarm/swarm-permissions.js');
   const { SwarmCoordinatorWakes, buildSwarmCoordinatorInstructions, buildSwarmLobbyInstructions } = await import('./swarm/swarm-coordinator.js');
@@ -356,19 +362,19 @@ app.whenReady().then(async () => {
     start: (sessionId: string, input: { mode: 'swarm' | 'teamwork'; objective: string; title?: string }) => Promise<{ swarmId: string }>;
   } | null = null;
   const { registerSwarmIpc } = await import('./ipc/swarm.js');
-  // External node cannot read inside app.asar, so the stateless MCP server runs from userData.
-  const swarmMcpServerPath = (() => {
-    const source = join(__dirname, 'swarm', 'swarm-mcp-server.cjs');
+  // External node cannot read inside app.asar, so the stateless agent MCP server runs from userData.
+  const agentMcpServerPath = (() => {
+    const source = join(__dirname, 'agent-runtime', 'agent-mcp-server.cjs');
     try {
-      const target = join(app.getPath('userData'), 'swarm', 'swarm-mcp-server.cjs');
+      const target = join(app.getPath('userData'), 'agent-runtime', 'agent-mcp-server.cjs');
       const text = readFileSync(source, 'utf8');
       if (!existsSync(target) || readFileSync(target, 'utf8') !== text) {
-        mkdirSync(join(app.getPath('userData'), 'swarm'), { recursive: true });
+        mkdirSync(join(app.getPath('userData'), 'agent-runtime'), { recursive: true });
         writeFileSync(target, text, 'utf8');
       }
       return target;
     } catch (error) {
-      console.warn('[swarm] failed to stage the Swarm MCP server:', error);
+      console.warn('[agent-runtime] failed to stage the agent MCP server:', error);
       return source;
     }
   })();
@@ -389,7 +395,7 @@ app.whenReady().then(async () => {
   const workstreamsEnabled = swarmSettings().workstreamsEnabled !== false;
   const { WorkstreamStore } = await import('./workstream/workstream-store.js');
   const { WorkstreamService } = await import('./workstream/workstream-service.js');
-  const { WorkstreamHttpServer } = await import('./workstream/workstream-http.js');
+  const { workstreamControlMount } = await import('./workstream/workstream-http.js');
   const { WORKSTREAM_TOOL_NAMES } = await import('./workstream/workstream-permissions.js');
   const {
     buildWorkstreamOrchestratorInstructions, canServeAsOrchestrator, createWorkstreamDriverLauncher,
@@ -401,22 +407,6 @@ app.whenReady().then(async () => {
     WorkstreamSessionSync,
   } = await import('./workstream/workstream-session-sync.js');
   const { inspectGitRepo } = await import('./git/git-service.js');
-  const workstreamMcpServerPath = (() => {
-    const source = join(__dirname, 'workstream', 'workstream-mcp-server.cjs');
-    if (!workstreamsEnabled) return source;
-    try {
-      const target = join(app.getPath('userData'), 'workstream', 'workstream-mcp-server.cjs');
-      const text = readFileSync(source, 'utf8');
-      if (!existsSync(target) || readFileSync(target, 'utf8') !== text) {
-        mkdirSync(join(app.getPath('userData'), 'workstream'), { recursive: true });
-        writeFileSync(target, text, 'utf8');
-      }
-      return target;
-    } catch (error) {
-      console.warn('[workstream] failed to stage the Workstream MCP server:', error);
-      return source;
-    }
-  })();
   // Late-bound: the Orchestrator conversations live in AgentSessionManager, created further down.
   let workstreamSessions: {
     turn: (sessionId: string) => { origin: 'person' | 'system'; startedAt: number; prompt: string } | null;
@@ -431,18 +421,18 @@ app.whenReady().then(async () => {
   } catch (error) {
     console.warn('[workstream] failed to load Workstreams:', error);
   }
-  let workstreamHttp: InstanceType<typeof WorkstreamHttpServer> | null = null;
   const workstreamService = workstreamStore ? new WorkstreamService({
     store: workstreamStore,
     wakeQueue: systemWakes,
-    endpointUrl: () => workstreamHttp?.url ?? '',
+    endpointUrl: () => (controlPlane.listening ? controlPlane.url('workstream') : ''),
+    tokens: agentTokens.scope('workstream'),
     // Same real AgentSessionManager session id everywhere: turn origin, busy, wakes and idle.
     getActiveTurnOrigin: (sessionId) => workstreamSessions?.turn(sessionId) ?? null,
     isOrchestratorBusy: (_workstreamId, sessionId) => workstreamSessions?.busy(sessionId) ?? true,
     deliverOrchestratorWake: async ({ sessionId, prompt }) => (workstreamSessions
       ? workstreamSessions.wake(sessionId, prompt)
       : { status: 'not_accepted', reason: 'Orchestrator 会话尚未就绪' }),
-    launchDriver: createWorkstreamDriverLauncher({ userDataDir: app.getPath('userData'), mcpServerPath: workstreamMcpServerPath, nodePath: resolveBinaryFromPath('node') ?? 'node' }),
+    launchDriver: createWorkstreamDriverLauncher({ userDataDir: app.getPath('userData'), mcpServerPath: agentMcpServerPath, nodePath: resolveBinaryFromPath('node') ?? 'node' }),
     availableClis: swarmAvailableClis,
     onAgentTimelinePatch: (change) => {
       for (const listener of workstreamTimelineListeners) listener(change);
@@ -491,11 +481,11 @@ app.whenReady().then(async () => {
     coordinatorTurn: (sessionId: string) => swarmSessionHost?.turn(sessionId) ?? null,
   };
   const swarmStore = new SwarmStore(() => join(app.getPath('userData'), 'swarm-state.json'));
-  let swarmHttp: InstanceType<typeof SwarmHttpServer>;
   const swarmService = new SwarmService({
     store: swarmStore,
-    launchDriver: createSwarmDriverLauncher({ userDataDir: app.getPath('userData'), mcpServerPath: swarmMcpServerPath, nodePath: resolveBinaryFromPath('node') ?? 'node' }),
-    endpointUrl: () => swarmHttp.url,
+    launchDriver: createSwarmDriverLauncher({ userDataDir: app.getPath('userData'), mcpServerPath: agentMcpServerPath, nodePath: resolveBinaryFromPath('node') ?? 'node' }),
+    endpointUrl: () => controlPlane.url('swarm'),
+    tokens: agentTokens.scope('swarm'),
     availableClis: swarmAvailableClis,
     ...(workstreamService ? workstreamService.swarmHooks(swarmDownstream) : swarmDownstream),
     startFromLobby: (sessionId, input) => {
@@ -504,23 +494,18 @@ app.whenReady().then(async () => {
     },
     autoCleanup: () => swarmSettings().swarmAutoCleanup !== false,
   });
-  swarmHttp = new SwarmHttpServer(swarmService);
+  controlPlane.mount(swarmControlMount(swarmService));
+  if (workstreamService) controlPlane.mount(workstreamControlMount(workstreamService));
   let swarmEndpointReady = false;
   try {
-    await swarmHttp.listen();
+    await controlPlane.listen();
     await swarmService.start();
     swarmEndpointReady = true;
   } catch (error) {
-    console.warn('[swarm] failed to start the Swarm endpoint:', error);
+    console.warn('[agent-runtime] failed to start the agent control-plane endpoint:', error);
   }
   if (workstreamService && workstreamStore) {
     workstreamService.attachSwarm(swarmService);
-    workstreamHttp = new WorkstreamHttpServer(workstreamService);
-    try {
-      await workstreamHttp.listen();
-    } catch (error) {
-      console.warn('[workstream] failed to start the Workstream endpoint:', error);
-    }
     try {
       // D1: the built-in 「未分类 Workstream」 always exists and hosts quick and migrated conversations.
       if (!workstreamStore.isReadOnly()) workstreamStore.ensureUncategorizedWorkstream({ orchestratorCwd: app.getPath('home'), cliId: defaultOrchestratorCli() });
@@ -535,8 +520,8 @@ app.whenReady().then(async () => {
     if (!node || !workstreamService) throw new Error('Workstream MCP Server needs node on PATH');
     const credentials = workstreamService.orchestratorCredentials(workstreamId, sessionId);
     return {
-      serverPath: workstreamMcpServerPath, command: node, args: [workstreamMcpServerPath],
-      env: { AHA_WS_URL: credentials.url, AHA_WS_TOKEN: credentials.token },
+      serverPath: agentMcpServerPath, command: node, args: [agentMcpServerPath],
+      env: agentMcpEnv('workstream', credentials),
       requiredTool: 'CreateTask', approvedTools: [...WORKSTREAM_TOOL_NAMES], secrets: [credentials.token],
     };
   };
@@ -546,8 +531,8 @@ app.whenReady().then(async () => {
     if (!node) throw new Error('Swarm MCP Server needs node on PATH');
     const credentials = swarmService.sessionCredentials(sessionId);
     return {
-      serverPath: swarmMcpServerPath, command: node, args: [swarmMcpServerPath],
-      env: { AHA_SWARM_URL: credentials.url, AHA_SWARM_TOKEN: credentials.token },
+      serverPath: agentMcpServerPath, command: node, args: [agentMcpServerPath],
+      env: agentMcpEnv('swarm', credentials),
       requiredTool: 'start_swarm', approvedTools: ['start_swarm', ...SWARM_TOOL_NAMES], secrets: [credentials.token],
     };
   };
@@ -851,14 +836,17 @@ app.whenReady().then(async () => {
     clearInterval(swarmIdleSweep);
     swarmWakes?.dispose();
     systemWakes.close();
-    // Workstream runtime first (it stops sub-agent processes and revokes tokens); endpoint and store always close in finally.
-    const workstream = workstreamService || workstreamHttp || workstreamStore
-      ? shutdownWorkstreamRuntime({ service: workstreamService, http: workstreamHttp, store: workstreamStore })
+    // Both runtimes stop their sub-agent processes and revoke their tokens first; the shared endpoint closes after them.
+    const workstream = workstreamService || workstreamStore
+      ? shutdownWorkstreamRuntime({ service: workstreamService, store: workstreamStore })
       : null;
-    const swarm = swarmService.dispose().then(() => swarmHttp.close()).then(() => swarmStore.flushDurable()).catch((error) => {
+    const swarm = swarmService.dispose().then(() => swarmStore.flushDurable()).catch((error) => {
       console.warn('[swarm] shutdown did not complete:', error);
     });
-    return Promise.all([sessions, swarm, workstream, codexCatalog.dispose()]).then(() => undefined);
+    const endpoint = Promise.all([swarm, workstream]).then(() => controlPlane.close()).catch((error) => {
+      console.warn('[agent-runtime] control-plane shutdown did not complete:', error);
+    });
+    return Promise.all([sessions, endpoint, codexCatalog.dispose()]).then(() => undefined);
   };
   disposeOrchestration = () => {
     agentSessionsIpc.dispose();

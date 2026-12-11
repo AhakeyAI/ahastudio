@@ -219,7 +219,7 @@ function workstreamToolNames(file, declarationName) {
     let value = decl?.initializer;
     if (!value) continue;
     while (ts.isAsExpression(value) || ts.isSatisfiesExpression(value) || ts.isParenthesizedExpression(value)) value = value.expression;
-    if (declarationName === 'TOOL_DEFS') {
+    if (declarationName.endsWith('TOOL_DEFS')) {
       if (!ts.isObjectLiteralExpression(value)) return null;
       const names = [];
       for (const prop of value.properties) {
@@ -441,13 +441,14 @@ export function checkArchitecture({ repoRoot, trackedFiles } = {}) {
     }
   }
 
-  const workstreamMcp = join(workstreamDir, 'workstream-mcp-server.cjs');
+  // The Workstream plane of the unified agent MCP server must declare exactly WORKSTREAM_TOOL_NAMES.
+  const workstreamMcp = join(root, 'electron', 'agent-runtime', 'agent-mcp-server.cjs');
   const workstreamPermissions = join(workstreamDir, 'workstream-permissions.ts');
   if (existsSync(workstreamMcp) || existsSync(workstreamPermissions)) {
-    const tools = workstreamToolNames(workstreamMcp, 'TOOL_DEFS');
+    const tools = workstreamToolNames(workstreamMcp, 'WORKSTREAM_TOOL_DEFS');
     const permissions = workstreamToolNames(workstreamPermissions, 'WORKSTREAM_TOOL_NAMES');
     if (!tools || !permissions) {
-      violations.push('Workstream MCP requires literal TOOL_DEFS and WORKSTREAM_TOOL_NAMES declarations.');
+      violations.push('Workstream MCP requires literal WORKSTREAM_TOOL_DEFS and WORKSTREAM_TOOL_NAMES declarations.');
     } else {
       const missing = [...tools].filter((name) => !permissions.has(name));
       const extra = [...permissions].filter((name) => !tools.has(name));

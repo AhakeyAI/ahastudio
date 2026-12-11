@@ -107,7 +107,10 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   `writer-fence.ts`: single-writer slots freed only on the OS exit; `turn-delivery.ts`: I4 turn and
   steer delivery classification; `worktree.ts`: agent worktree removal; `wake-queue.ts`: the one
   `SystemWakeQueue` for every coordinating conversation, keyed by `workstreamId` for Orchestrators and
-  `swarm-coordinator:<sessionId>` for plain Swarm coordinators). Golden Kernel
+  `swarm-coordinator:<sessionId>` for plain Swarm coordinators; `control-plane.ts` + `token-table.ts`:
+  the one loopback endpoint and token table, with Swarm and Workstream mounted as planes;
+  `agent-mcp-server.cjs`: the one stdio MCP server, plane chosen by `AHA_AGENT_PLANE`;
+  `driver-launcher.ts`: real-CLI launch for every sub-agent). Golden Kernel
   allowlist only; never imports `electron/swarm/` or `electron/workstream/` and never reads a store.
   Unification plan: `docs/workstream-swarm-unification.md`.
 - `electron/swarm/` — Swarm 2.0 kernel (`swarm-service.ts`, `swarm-store.ts`, `swarm-board.ts`,
@@ -153,7 +156,7 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   `workstream-view.ts`, `workstream-http.ts`, `workstream-mcp-server.cjs`,
   `workstream-permissions.ts`).
   - `main.ts` wraps `SwarmService` hooks with `workstreamService.swarmHooks(...)`; nested Swarms
-    never reach `SwarmCoordinatorBridge`. Sessions carry `workstreamId` (owner, D1) and `sessionRole`;
+    never reach `SwarmCoordinatorWakes` (they wake the Orchestrator under the Workstream's key). Sessions carry `workstreamId` (owner, D1) and `sessionRole`;
     only `sessionRole: 'orchestrator'` gets the Workstream MCP (no Swarm lobby; `onSessionIdle` /
     `wakeSession` / `onPersonTurn(submittedAt)`; legacy `onSwarmCoordinatorIdle` / `wakeSwarm` stay as
     aliases). `WorkstreamSessionSync` persists the Orchestrator's `running` state and pushes its tier

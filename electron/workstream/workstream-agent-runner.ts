@@ -7,7 +7,6 @@ import {
   supportedPolicy,
   type AgentDriverId,
 } from '../agent-drivers/driver-capabilities.js';
-import { launchHeadlessWorkerDriver } from '../agent-drivers/driver-registry.js';
 import { runGitCommand } from '../git/git-exec.js';
 import type {
   AgentRuntimeRequest,
@@ -19,7 +18,6 @@ import type {
   TurnDelivery,
 } from '../orchestration/agent-session-driver.js';
 import { EXIT_CONFIRM_MS } from '../orchestration/agent-session-driver.js';
-import { launchCodexPilot } from '../orchestration/codex-app-server-pilot.js';
 import { approvalToolName, headlessWorkerSupportError } from '../orchestration/headless-workers.js';
 import {
   confinedWriteProblem,
@@ -39,8 +37,9 @@ import {
 } from '../orchestration/worker-timeline.js';
 import { prepareWorkerWorktreePlacement } from '../orchestration/worker-worktree-placement.js';
 import { isWorkerPolicyCap, samePermissionState, workerPermissionState, type AgentPermissionState, type WorkerAutonomyTier, type WorkerPolicyCap } from '../orchestration/agent-permissions.js';
-import { readTurnGitSnapshot, turnGitChanges, workerGitEnvironment } from '../git/worker-git.js';
+import { readTurnGitSnapshot, turnGitChanges } from '../git/worker-git.js';
 import { autonomyProblem, effectiveMemberPolicy, hardBoundaryProblem, memberNetwork, memberTier, networkBoundaryProblem, type HardBoundaryScope } from '../agent-runtime/autonomy.js';
+import { launchAgentDriver } from '../agent-runtime/driver-launcher.js';
 import { deliverSteer, resolveSteerTurn, startTurnClassified } from '../agent-runtime/turn-delivery.js';
 import { removeAgentWorktree } from '../agent-runtime/worktree.js';
 import { WriterFence } from '../agent-runtime/writer-fence.js';
@@ -131,24 +130,12 @@ export interface WorkstreamDriverLaunchSpec {
 
 export type WorkstreamDriverLauncher = (spec: WorkstreamDriverLaunchSpec) => AgentSessionDriver;
 
-/** Real-CLI launcher (same split as `swarm-drivers.ts`): Codex via app-server, Claude / Antigravity / Grok natively. */
+/** Real-CLI launcher for Workstream sub-agents on the shared agent launcher (Workstream plane). */
 export function createWorkstreamDriverLauncher(opts: { mcpServerPath: string; nodePath: string; userDataDir?: string }): WorkstreamDriverLauncher {
   return (spec) => {
-    const env = { AHA_WS_URL: spec.credentials.url, AHA_WS_TOKEN: spec.credentials.token };
-    const common = { env, requiredTool: spec.requiredTool, approvedTools: spec.approvedTools, secrets: [spec.credentials.token] };
-    if (spec.cliId === 'codex') {
-      return launchCodexPilot({ cwd: spec.cwd, env: workerGitEnvironment(spec.cwd, opts.userDataDir), mcp: { serverPath: opts.mcpServerPath, ...common }, events: spec.events });
-    }
-    if (spec.cliId === 'claude' || spec.cliId === 'antigravity' || spec.cliId === 'grok') {
-      return launchHeadlessWorkerDriver(spec.cliId, spec.cwd, spec.events, {
-        policy: spec.policy, userDataDir: opts.userDataDir,
-        ...(spec.permission ? { permission: spec.permission } : {}),
-        developerInstructions: spec.developerInstructions,
-        ...(spec.resumeSessionId ? { resumeSessionId: spec.resumeSessionId } : {}),
-        mcp: { command: opts.nodePath, args: [opts.mcpServerPath], ...common },
-      });
-    }
-    throw new WorkstreamError('invalid_argument', `${spec.cliId} 不能作为 Workstream 子 Agent 运行。`);
+    const driver = launchAgentDriver(opts, { ...spec, plane: 'workstream' });
+    if (!driver) throw new WorkstreamError('invalid_argument', `${spec.cliId} 不能作为 Workstream 子 Agent 运行。`);
+    return driver;
   };
 }
 
