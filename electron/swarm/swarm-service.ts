@@ -775,6 +775,30 @@ export class SwarmService {
     await rt.stopping;
   }
 
+  /**
+   * Stops every member runtime of a Swarm (each behind its OS exit confirmation) and drops pending
+   * wakes, without killing members or touching Git. Used when the owner of the Swarm is shelved.
+   */
+  async suspendSwarm(swarmIdValue: string): Promise<string[]> {
+    const session = this.store.getSession(swarmIdValue);
+    if (!session) return [];
+    const stopped: string[] = [];
+    for (const member of this.store.listMembers(session.id)) {
+      if (member.state === 'killed' || member.roleKind !== 'member') continue;
+      await this.stopRuntime(member.id);
+      this.store.runMutation(() => {
+        member.pendingWakeSeqs = [];
+        if (member.state !== 'stopped') {
+          member.state = 'stopped';
+          member.updatedAt = this.iso();
+        }
+      });
+      stopped.push(member.name);
+    }
+    this.changed(session.id, 'swarm:suspended');
+    return stopped;
+  }
+
   /** Lets a member that has been idle for `idleMs` go dormant; a later `@name` resumes its conversation. */
   async stopIdleMembers(idleMs: number): Promise<string[]> {
     const stopped: string[] = [];

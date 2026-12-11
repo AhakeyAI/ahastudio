@@ -27,16 +27,21 @@ export interface WorkspaceTabHeaderProps {
   onToggleRightPanel: () => void;
   toolbarExtra?: ReactNode;
   onDoubleClick: (event: React.MouseEvent<HTMLElement>) => void;
+  /**
+   * Replaces the folder tab bar: the Workstream strip in Workstream mode, or (standalone) nothing but
+   * the drag region, or a back bar while a secondary view is open. Unset keeps the legacy tab bar.
+   */
+  customStrip?: { node: React.ReactNode };
 }
 
 /** Title-bar row: the folder's tabs, terminal split/search actions, the right-panel toggle and window controls. */
 export function WorkspaceTabHeader({
   windows, activeWindowId, onSelect, onClose, onCreate, renderTabBadge, onOpenHistory, onNewConversation,
-  terminal, rightPanelOpen, onToggleRightPanel, toolbarExtra, onDoubleClick,
+  terminal, rightPanelOpen, onToggleRightPanel, toolbarExtra, onDoubleClick, customStrip,
 }: WorkspaceTabHeaderProps) {
   return (
-    <div className="terminal-workspace-tabs" onDoubleClick={onDoubleClick}>
-      <StageTabBar
+    <div className="terminal-workspace-tabs" onDoubleClick={onDoubleClick} data-strip={customStrip ? 'custom' : undefined}>
+      {customStrip ? <div className="stage-strip-host">{customStrip.node}</div> : <StageTabBar
         windows={windows}
         activeWindowId={activeWindowId}
         onSelect={onSelect}
@@ -46,7 +51,7 @@ export function WorkspaceTabHeader({
         {...(onOpenHistory ? { onOpenHistory } : {})}
         onNewConversation={onNewConversation}
         onCreate={onCreate}
-      />
+      />}
       <div className="terminal-tab-actions">
         {terminal && (
           <>

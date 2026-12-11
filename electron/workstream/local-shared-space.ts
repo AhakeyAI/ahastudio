@@ -953,6 +953,13 @@ export class LocalSharedSpaceProvider implements SharedSpaceProvider {
     return Buffer.byteLength(out, 'utf8') <= maxBytes ? out : sliceUtf8Prefix(out, maxBytes);
   }
 
+  /** Forgets a deleted Workstream's space without writing its manifest again. */
+  async forget(workstreamId: string): Promise<void> {
+    const entry = this.spaces.get(workstreamId);
+    this.spaces.delete(workstreamId);
+    await entry?.repo.discard();
+  }
+
   close(): void {
     for (const [workstreamId, entry] of this.spaces) {
       // A space that was only read has no folder yet; closing must not create one with an empty manifest.

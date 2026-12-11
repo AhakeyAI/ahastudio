@@ -195,6 +195,7 @@ export function SwarmMemberSessionView({
   workstreamAgent,
   onNotify,
   onBackToSwarm,
+  backLabel,
   onOpenTask,
 }: {
   detail?: SwarmDetail;
@@ -202,6 +203,8 @@ export function SwarmMemberSessionView({
   workstreamAgent?: { workstreamId: string; agent: WorkstreamAgentView; readOnly: boolean };
   onNotify?: (message: string) => void;
   onBackToSwarm: () => void;
+  /** Center-stage tabs go back to the Orchestrator / coordinator conversation instead of a panel. */
+  backLabel?: { label: string; title: string };
   onOpenTask?: (taskId: string) => void;
 }) {
   const isStandalone = Boolean(workstreamAgent && !member);
@@ -452,8 +455,8 @@ export function SwarmMemberSessionView({
                   )}
                 </>
               )}
-              <button type="button" className="swarm-mini-btn" onClick={onBackToSwarm} title={isStandalone ? '切回工作流面板' : '切回 Swarm 面板'}>
-                <Network size={12} /> {isStandalone ? '工作流' : 'Swarm'}
+              <button type="button" className="swarm-mini-btn" onClick={onBackToSwarm} title={backLabel?.title ?? (isStandalone ? '切回工作流面板' : '切回 Swarm 面板')}>
+                <Network size={12} /> {backLabel?.label ?? (isStandalone ? '工作流' : 'Swarm')}
               </button>
             </header>
 

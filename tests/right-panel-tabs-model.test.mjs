@@ -107,3 +107,11 @@ test('WorkspaceRightPanel renders one tab row with the [+] launcher and keeps th
   assert.ok(fused.length > 0);
   assert.equal(fused.includes('<PanelSubbar'), false, 'the fused Workstream view has no nested sub-tab bar');
 });
+
+test('right panel keeps task detail tabs only; sub-agents never open as right-panel tabs', () => {
+  const panel = readFileSync(new URL('../src/components/WorkspaceRightPanel.tsx', import.meta.url), 'utf8');
+  assert.match(panel, /type RightDetailTab = \{ kind: 'task';/);
+  assert.doesNotMatch(panel, /kind: 'swarm-member'; key:/);
+  assert.doesNotMatch(panel, /kind: 'workstream-agent'; key:/);
+  assert.match(panel, /onOpenAgentInStageRef\.current\?\.\(\{ kind: 'swarm-member'/);
+});

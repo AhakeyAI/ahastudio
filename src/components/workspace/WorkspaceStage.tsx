@@ -95,6 +95,7 @@ export function WorkspaceStage({
   previewActions,
   onNotify,
   landing,
+  agentView,
   children,
 }: {
   /** Every CLI tab across folders; switching folders keeps the other folders' tabs retained. */
@@ -109,6 +110,8 @@ export function WorkspaceStage({
   onNotify: (message: string) => void;
   /** Shown when the current folder has no tab to show. */
   landing: ReactNode;
+  /** A center-stage sub-agent tab; it covers the retained tabs, which stay mounted underneath. */
+  agentView?: ReactNode;
   /** Floating panels over the stage (history, close confirmation). */
   children?: ReactNode;
 }) {
@@ -116,7 +119,7 @@ export function WorkspaceStage({
     <main className="local-terminal-body">
       <RetainedStageHost
         items={windows}
-        activeId={activeId}
+        activeId={agentView ? null : activeId}
         overlayOpen={overlayOpen}
         renderItem={(win, { hidden, interactive }) => (win.type === 'agent-session'
           ? <RetainedSessionTab win={win} hidden={hidden} interactive={interactive} onNotify={onNotify} />
@@ -139,7 +142,7 @@ export function WorkspaceStage({
             />
           ))}
       />
-      {activeId === null && landing}
+      {agentView ?? (activeId === null && landing)}
       {children}
     </main>
   );

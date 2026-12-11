@@ -10,6 +10,7 @@ import type {
   WorkstreamAgentView,
   WorkstreamApi,
   WorkstreamBoardEvent,
+  WorkstreamDeleteResult,
   WorkstreamEvent,
   WorkstreamHandoffInput,
   WorkstreamHandoffResult,
@@ -37,6 +38,12 @@ export interface WorkstreamTransport {
   // Workstreams and repositories
   setActive(opts: { workstreamId: string }): Promise<TransportResult<object>>;
   createWorkstream(input: { title: string; goal: string; repoPaths: string[]; cliId?: string }): Promise<TransportResult<{ workstream: Workstream }>>;
+  renameWorkstream(input: { workstreamId: string; title: string }): Promise<TransportResult<{ workstream: Workstream }>>;
+  /** Stops sub-agents and nested Swarm members, keeps every file; the active slot moves on. */
+  archiveWorkstream(input: { workstreamId: string }): Promise<TransportResult<{ workstream: Workstream; activeWorkstreamId: string | null }>>;
+  restoreWorkstream(input: { workstreamId: string }): Promise<TransportResult<{ workstream: Workstream; activeWorkstreamId: string | null }>>;
+  /** Refused with `data.reason === 'dirty_worktrees'` unless `force`; dirty worktrees always stay on disk. */
+  deleteWorkstream(input: { workstreamId: string; force?: boolean }): Promise<WorkstreamDeleteResult>;
   bindRepo(input: { workstreamId: string; repoPath: string; label?: string }): Promise<TransportResult<{ repo: WorkstreamRepoBinding }>>;
   unbindRepo(input: { workstreamId: string; repoId: string }): Promise<TransportResult<{ removed: boolean }>>;
   importLegacy(input: { directories: string[] }): Promise<TransportResult<{ workstreamId: string; imported: string[]; skipped: string[] }>>;
@@ -101,6 +108,10 @@ export const desktopWorkstreamTransport: WorkstreamTransport = {
   onAgentTimelinePatch: (cb) => ipc()?.onAgentTimelinePatch?.(cb) ?? (() => {}),
   setActive: via('setActive'),
   createWorkstream: via('createWorkstream'),
+  renameWorkstream: via('renameWorkstream'),
+  archiveWorkstream: via('archiveWorkstream'),
+  restoreWorkstream: via('restoreWorkstream'),
+  deleteWorkstream: via('deleteWorkstream') as WorkstreamTransport['deleteWorkstream'],
   bindRepo: via('bindRepo'),
   unbindRepo: via('unbindRepo'),
   importLegacy: via('importLegacy'),

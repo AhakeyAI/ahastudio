@@ -97,6 +97,8 @@ const persistedStageWindowSchema = z.object({
   activeLeafId: z.string().regex(PTY_ID_RE).optional(),
   splitTree: paneLayoutNodeSchema.optional(),
   panes: z.record(z.string().regex(PTY_ID_RE), persistedPaneMetaSchema).optional(),
+  archived: z.boolean().optional(),
+  archivedAt: z.string().max(64).optional(),
 }).strict();
 export const workspaceStateSetSchema = z.object({
   version: z.literal(1),

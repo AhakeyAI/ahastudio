@@ -443,6 +443,15 @@ export class WorkstreamWakeQueue {
     };
   }
 
+  /** Drops every queued wake of a deleted Workstream and cancels its timers. */
+  forget(workstreamId: string): void {
+    const state = this.queues.get(workstreamId);
+    if (!state) return;
+    if (state.timer) clearTimeout(state.timer);
+    if (state.retryTimer) clearTimeout(state.retryTimer);
+    this.queues.delete(workstreamId);
+  }
+
   close(): void {
     this.closed = true;
     for (const state of this.queues.values()) {
