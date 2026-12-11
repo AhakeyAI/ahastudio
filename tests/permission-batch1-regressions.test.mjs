@@ -27,7 +27,7 @@ import {
   evaluatePermissionRequest,
   permissionFactsFromRuntime,
 } from '../dist-electron/orchestration/permission-policy.js';
-import { autonomyProblem, hardBoundaryProblem } from '../dist-electron/swarm/swarm-autonomy.js';
+import { autonomyProblem, hardBoundaryProblem } from '../dist-electron/agent-runtime/autonomy.js';
 import { SwarmHttpServer } from '../dist-electron/swarm/swarm-http.js';
 import { SwarmService } from '../dist-electron/swarm/swarm-service.js';
 import { SwarmStore } from '../dist-electron/swarm/swarm-store.js';

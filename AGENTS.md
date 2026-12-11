@@ -102,8 +102,12 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   - Companion headless kernels also live in `electron/agent-drivers/` (Claude, ACP, Pi drivers,
     capabilities, secret redaction), `electron/persistence/` (`AtomicSnapshotWriter`,
     `VersionedSnapshotRepository`), and `electron/git/`.
+- `electron/agent-runtime/` — stateless sub-agent execution primitives shared by Swarm and
+  Workstreams (`autonomy.ts`: tiers under a ceiling, network, hard worktree boundaries). Golden Kernel
+  allowlist only; never imports `electron/swarm/` or `electron/workstream/` and never reads a store.
+  Unification plan: `docs/workstream-swarm-unification.md`.
 - `electron/swarm/` — Swarm 2.0 kernel (`swarm-service.ts`, `swarm-store.ts`, `swarm-board.ts`,
-  `swarm-drivers.ts`, `swarm-autonomy.ts`, `swarm-coordinator.ts`, `swarm-http.ts`,
+  `swarm-drivers.ts`, `swarm-coordinator.ts`, `swarm-http.ts`,
   `swarm-mcp-server.cjs`, `swarm-permissions.ts`, `swarm-prompts.ts`, `swarm-types.ts`,
   `swarm-view.ts`), state in `swarm-state.json`. It may import only the Golden Kernel allowlist in
   `scripts/check-architecture.mjs` (and never `electron/workstream/`). Per D7 there is no host
@@ -117,7 +121,7 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
     for plain conversations (`SwarmService.sessionCredentials`) so they can call `start_swarm`
     mid-turn without restarting. `/teamwork` starts in `scoping` until the person approves the
     blueprint (`swarm(action="approve_plan")`).
-  - Member tiers (`swarm-autonomy.ts`): members inherit `SwarmSession.memberCeiling` from the
+  - Member tiers (`electron/agent-runtime/autonomy.ts`, shared with Workstream sub-agents): members inherit `SwarmSession.memberCeiling` from the
     coordinator conversation (kept in sync from `main.ts`); `swarm(add, policy)` may only lower it.
     Under `full-auto` the host auto-allows work inside the member's own worktree and refuses writes
     outside it, the main checkout / sibling worktrees, and host-owned Git steps. Codex members run at

@@ -363,8 +363,24 @@ export function checkArchitecture({ repoRoot, trackedFiles } = {}) {
     }
   }
 
+  // 1c'. Shared sub-agent runtime (`electron/agent-runtime/`): stateless execution primitives used by
+  // both Swarm and Workstreams. Golden Kernel allowlist only; never imports either platform.
+  const agentRuntimeDir = join(root, 'electron', 'agent-runtime');
+  if (existsSync(agentRuntimeDir)) {
+    for (const fullPath of walkSourceFiles(agentRuntimeDir)) {
+      const text = readFileSync(fullPath, 'utf8');
+      for (const imp of collectImports(fullPath, text)) {
+        checkHeadlessTargetBoundary(fullPath, imp, 'agent-runtime', {
+          allowInternalHelpers: false,
+          forbidSwarm: true,
+          forbidWorkstream: true,
+        });
+      }
+    }
+  }
+
   // 1d. Workstreams platform (`electron/workstream/`): headless purity + the same Golden Kernel
-  // allowlist; it may import `electron/swarm/*` one way (nested Swarm bridge, swarm-autonomy).
+  // allowlist; it may import `electron/swarm/*` one way (nested Swarm bridge).
   const workstreamDir = join(root, 'electron', 'workstream');
   if (existsSync(workstreamDir)) {
     for (const fullPath of walkSourceFiles(workstreamDir)) {

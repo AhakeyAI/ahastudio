@@ -40,8 +40,7 @@ import {
 import { prepareWorkerWorktreePlacement, removeOwnedWorkerWorktree } from '../orchestration/worker-worktree-placement.js';
 import { isWorkerPolicyCap, samePermissionState, workerPermissionState, type AgentPermissionState, type WorkerAutonomyTier, type WorkerPolicyCap } from '../orchestration/agent-permissions.js';
 import { readTurnGitSnapshot, turnGitChanges, workerGitEnvironment } from '../git/worker-git.js';
-import { autonomyProblem, effectiveMemberPolicy, hardBoundaryProblem, memberNetwork, memberTier, networkBoundaryProblem, type HardBoundaryScope } from '../swarm/swarm-autonomy.js';
-import type { SwarmMember, SwarmSession } from '../swarm/swarm-types.js';
+import { autonomyProblem, effectiveMemberPolicy, hardBoundaryProblem, memberNetwork, memberTier, networkBoundaryProblem, type HardBoundaryScope } from '../agent-runtime/autonomy.js';
 import { workstreamToolsForRole } from './workstream-permissions.js';
 import { ORCHESTRATOR_HANDLE, ORCHESTRATOR_FORBIDDEN_CLIS, type NewAgentInput, type WorkstreamStore } from './workstream-store.js';
 import {
@@ -66,30 +65,19 @@ export function canServeAsOrchestrator(cliId: unknown): boolean {
 
 type PolicyInputs = Pick<WorkstreamAgent, 'readOnly' | 'policyCap'>;
 
-/** Adapts a Workstream ceiling and an agent cap to the shapes `swarm-autonomy.ts` reads. */
-function autonomyShapes(autonomy: WorkstreamAutonomyConfig, agent: PolicyInputs): { session: SwarmSession; member: SwarmMember } {
-  return {
-    session: { memberCeiling: autonomy.memberCeiling } as unknown as SwarmSession,
-    member: { readOnly: agent.readOnly, roleKind: 'member', policyCap: agent.policyCap } as unknown as SwarmMember,
-  };
-}
-
 /** The tier a sub-agent works at: the Workstream ceiling, only ever lowered by the agent's `policyCap` (I3). */
 export function resolveAgentTier(autonomy: WorkstreamAutonomyConfig, agent: PolicyInputs): WorkerAutonomyTier {
-  const { session, member } = autonomyShapes(autonomy, agent);
-  return memberTier(session, member);
+  return memberTier(autonomy, agent);
 }
 
 /** The legacy three-tier view of `resolveAgentTier`. */
 export function resolveAgentPolicy(autonomy: WorkstreamAutonomyConfig, agent: PolicyInputs): AgentSessionPolicy {
-  const { session, member } = autonomyShapes(autonomy, agent);
-  return effectiveMemberPolicy(session, member);
+  return effectiveMemberPolicy(autonomy, agent);
 }
 
 export function resolveAgentNetwork(autonomy: WorkstreamAutonomyConfig, agent: PolicyInputs): boolean {
   if (resolveAgentPolicy(autonomy, agent) === 'read-only') return false;
-  const { session, member } = autonomyShapes(autonomy, agent);
-  return memberNetwork(session, member);
+  return memberNetwork(autonomy, agent);
 }
 
 /**
@@ -399,7 +387,7 @@ function describeTimeline(event: WorkerTimelineEvent): string | null {
 /**
  * Headless runner for standalone `task-agent`s (and resident `listener`s): workspace preparation,
  * driver launch with per-agent Workstream MCP credentials, message delivery, the permission guard
- * built on `swarm-autonomy.ts`, idle dormancy, and the I4 rules for deliveries whose outcome is unknown.
+ * built on `agent-runtime/autonomy.ts`, idle dormancy, and the I4 rules for deliveries whose outcome is unknown.
  */
 export class WorkstreamAgentRunner {
   private readonly audits = new Map<string, Promise<void>>();

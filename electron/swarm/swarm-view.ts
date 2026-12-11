@@ -1,5 +1,5 @@
 import type { WorkerAutonomyTier } from '../orchestration/agent-permissions.js';
-import { effectiveMemberPolicy, memberTier } from './swarm-autonomy.js';
+import { effectiveMemberPolicy, memberTier } from '../agent-runtime/autonomy.js';
 import type { SwarmService } from './swarm-service.js';
 import type { SwarmMember, SwarmPost, SwarmSession } from './swarm-types.js';
 

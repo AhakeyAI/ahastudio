@@ -2,7 +2,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from 'node:net';
 import { isWorkerPolicyCap } from '../orchestration/agent-permissions.js';
 import { OrchestrationError } from '../orchestration/orchestration-types.js';
-import { effectiveMemberPolicy } from './swarm-autonomy.js';
+import { effectiveMemberPolicy } from '../agent-runtime/autonomy.js';
 import { buildSwarmCoordinatorInstructions } from './swarm-coordinator.js';
 import { assertSwarmToolAllowed, swarmToolsForRole } from './swarm-permissions.js';
 import type { SwarmService } from './swarm-service.js';

@@ -292,7 +292,7 @@ test('the five roles see only their tools, and every out-of-role call is refused
   assert.equal((await rawCall({ ...user, token: '' }, '_context')).status, 401);
 });
 
-test('a writable task-agent is confined by swarm-autonomy.ts: hard boundaries are refused and never grantable, the rest pauses only that agent', async (t) => {
+test('a writable task-agent is confined by agent-runtime/autonomy.ts: hard boundaries are refused and never grantable, the rest pauses only that agent', async (t) => {
   const root = tmpDir(t);
   const repo = makeRepo(root);
   const results = {};

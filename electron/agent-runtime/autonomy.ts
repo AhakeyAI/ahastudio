@@ -1,7 +1,15 @@
 import os from 'node:os';
 import path from 'node:path';
 import type { AgentSessionPolicy } from '../orchestration/agent-session-driver.js';
-import { legacyPolicyForWorkerTier, workerAutonomyTier, workerPermissionState, type AgentPermissionState, type WorkerAutonomyTier } from '../orchestration/agent-permissions.js';
+import {
+  legacyPolicyForWorkerTier,
+  workerAutonomyTier,
+  workerPermissionState,
+  type AgentPermissionState,
+  type PermissionCeiling,
+  type WorkerAutonomyTier,
+  type WorkerPolicyCap,
+} from '../orchestration/agent-permissions.js';
 import {
   confinedWriteProblem,
   isFileWritePermissionTool,
@@ -9,29 +17,45 @@ import {
   isShellPermissionTool,
   type PermissionRequestFacts,
 } from '../orchestration/permission-policy.js';
-import type { SwarmMember, SwarmSession } from './swarm-types.js';
+
+/**
+ * Shared sub-agent autonomy rules (Swarm members and Workstream sub-agents alike): tiers under a
+ * coordinator / Orchestrator ceiling, network, and the hard worktree boundaries no grant can cross.
+ * Pure functions over plain inputs; never reads a store.
+ */
+
+/** Whatever carries the coordinator / Orchestrator ceiling (a Swarm session, a Workstream autonomy config). */
+export interface CeilingSource {
+  memberCeiling?: PermissionCeiling;
+}
+
+/** The per-agent inputs that may only lower the ceiling. */
+export interface AgentCaps {
+  readOnly: boolean;
+  policyCap?: WorkerPolicyCap;
+}
 
 /**
  * The tier a member works at: the coordinator conversation's running permission is the ceiling,
  * lowered (never raised) by the member's read-only flag and cap. A read-only ceiling keeps every
  * member read-only.
  */
-export function memberTier(session: Pick<SwarmSession, 'memberCeiling'>, member: Pick<SwarmMember, 'readOnly' | 'policyCap'>): WorkerAutonomyTier {
+export function memberTier(session: CeilingSource, member: AgentCaps): WorkerAutonomyTier {
   return workerAutonomyTier(session.memberCeiling, member);
 }
 
 /** The legacy three-tier view of `memberTier`, for launch specs and older readers. */
-export function effectiveMemberPolicy(session: Pick<SwarmSession, 'memberCeiling'>, member: Pick<SwarmMember, 'readOnly' | 'policyCap'>): AgentSessionPolicy {
+export function effectiveMemberPolicy(session: CeilingSource, member: AgentCaps): AgentSessionPolicy {
   return legacyPolicyForWorkerTier(memberTier(session, member));
 }
 
 /** The 5-choice permission state a member runs at (distinguishing `auto` from `full-access`). */
-export function memberPermission(session: Pick<SwarmSession, 'memberCeiling'>, member: Pick<SwarmMember, 'readOnly' | 'policyCap'>): AgentPermissionState {
+export function memberPermission(session: CeilingSource, member: AgentCaps): AgentPermissionState {
   return workerPermissionState(session.memberCeiling, member);
 }
 
 /** One line telling a coordinator what members may do at the current ceiling. */
-export function memberCeilingGuidance(session: Pick<SwarmSession, 'memberCeiling'>): string {
+export function memberCeilingGuidance(session: CeilingSource): string {
   switch (memberTier(session, { readOnly: false })) {
     case 'autonomous':
       return 'Members inherit your autonomous tier: writers act on their own inside their worktree (installs, scripts, builds) with nobody approving. Pass policy="workspace-write" to `add` to keep a member stricter.';
@@ -45,7 +69,7 @@ export function memberCeilingGuidance(session: Pick<SwarmSession, 'memberCeiling
 }
 
 /** Network for a member: only autonomous writers, and only when the coordinator conversation has it. */
-export function memberNetwork(session: Pick<SwarmSession, 'memberCeiling'>, member: Pick<SwarmMember, 'readOnly' | 'policyCap'>): boolean {
+export function memberNetwork(session: CeilingSource, member: AgentCaps): boolean {
   return memberTier(session, member) === 'autonomous' && session.memberCeiling?.network === true;
 }
 

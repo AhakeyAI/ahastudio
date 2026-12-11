@@ -1,4 +1,4 @@
-import { memberCeilingGuidance } from './swarm-autonomy.js';
+import { memberCeilingGuidance } from '../agent-runtime/autonomy.js';
 import { formatPostsForPrompt } from './swarm-prompts.js';
 import type { SwarmService } from './swarm-service.js';
 import type { SwarmPost, SwarmSession } from './swarm-types.js';

@@ -292,7 +292,7 @@ test('a conversation bound to a Swarm relaunches with the Swarm MCP and instruct
 // ---------------------------------------------------------------------------------------------
 // Members inherit the coordinator conversation's tier (自动 = autonomous inside their worktree).
 
-import { autonomyProblem, effectiveMemberPolicy } from '../dist-electron/swarm/swarm-autonomy.js';
+import { autonomyProblem, effectiveMemberPolicy } from '../dist-electron/agent-runtime/autonomy.js';
 
 test('autonomy rule: anything inside the own worktree runs; host Git steps and other worktrees are refused', () => {
   const repo = join(tmpdir(), 'aha-auto', 'repo');

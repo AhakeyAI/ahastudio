@@ -25,7 +25,7 @@ export interface WorkstreamAutonomyConfig {
   isolateWritableTasks: boolean;
   /**
    * Permission ceiling inherited by sub-agents, snapshotted from the Orchestrator's running
-   * permission; fed to swarm-autonomy.ts. Older snapshots carry only `policy`.
+   * permission; fed to agent-runtime/autonomy.ts. Older snapshots carry only `policy`.
    */
   memberCeiling: PermissionCeiling;
   /** Mirrors S2.5 `settings.swarmAutoTeam` (on unless the person turned it off explicitly). */

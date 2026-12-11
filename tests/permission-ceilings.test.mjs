@@ -13,7 +13,7 @@ import {
 } from '../dist-electron/orchestration/agent-permissions.js';
 import { claudeLaunchArgs } from '../dist-electron/agent-drivers/claude/claude-protocol.js';
 import { ACP_LAUNCH_SPECS, acpLaunchArgs } from '../dist-electron/agent-drivers/acp/acp-dialects.js';
-import { memberCeilingGuidance } from '../dist-electron/swarm/swarm-autonomy.js';
+import { memberCeilingGuidance } from '../dist-electron/agent-runtime/autonomy.js';
 import { SwarmHttpServer } from '../dist-electron/swarm/swarm-http.js';
 import { SwarmService } from '../dist-electron/swarm/swarm-service.js';
 import { SwarmStore } from '../dist-electron/swarm/swarm-store.js';

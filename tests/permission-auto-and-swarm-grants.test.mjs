@@ -97,7 +97,7 @@ test('review follow-ups: Claude PreToolUse enforces network=false, external MCP 
   const { mkdirSync } = await import('node:fs');
   const { ClaudeSessionDriver } = await import('../dist-electron/agent-drivers/claude/claude-session-driver.js');
   const { CLAUDE_AHA_MCP_HOOK_ID, CLAUDE_READ_ONLY_HOOK_ID } = await import('../dist-electron/agent-drivers/claude/claude-protocol.js');
-  const { hardBoundaryProblem, networkBoundaryProblem } = await import('../dist-electron/swarm/swarm-autonomy.js');
+  const { hardBoundaryProblem, networkBoundaryProblem } = await import('../dist-electron/agent-runtime/autonomy.js');
 
   const root = mkdtempSync(join(tmpdir(), 'aha-review-boundary-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));

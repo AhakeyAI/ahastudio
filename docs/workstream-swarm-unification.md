@@ -1,6 +1,6 @@
 # Workstream × Swarm 运行时统一方案
 
-> **状态**：U0 已落地（`feat/runtime-unify-u0`），其余为已拍板的推进顺序。基线 `main @ 03d1b33`。
+> **状态**：U0、U1a 已落地（`feat/runtime-unify-u0`），其余为已拍板的推进顺序。基线 `main @ 03d1b33`。
 
 ## 1. 目标与不做的事
 
@@ -20,7 +20,7 @@
 | 事件流 | `SwarmPost` | `WorkstreamBoardEvent`（`swarm-post` 为投影） |
 | 控制面 | `swarm-http.ts` + `swarm-mcp-server.cjs` | `workstream-http.ts` + `workstream-mcp-server.cjs` |
 | 协调者唤醒 | `SwarmCoordinatorBridge` | `WorkstreamWakeQueue` |
-| 权限 | `swarm-autonomy.ts` | 复用，但经 `as unknown as SwarmSession` 强转 |
+| 权限 | `swarm-autonomy.ts` | 复用，但经 `as unknown as SwarmSession` 强转（U1a 已移至 `agent-runtime/autonomy.ts` 并去掉强转） |
 
 `WorkstreamSwarmBridge` 是双引擎并存带来的胶水层（镜像成员、投影帖子、转发唤醒）。两份实现已出现分歧：U0 之前 Swarm 的 `stopRuntime` 无上限等待 `exitConfirmed`，且驱动未提供 `exitConfirmed` 时直接释放 runtime，违背 OS 级退出栅栏。
 
@@ -47,6 +47,12 @@ U0 / U1 / U3 / U2 不改持久化格式，随时可止步；U4 是唯一不可�
 - worktree 清理、I4 结果测量。
 
 `scripts/check-architecture.mjs` 增加 `electron/agent-runtime/` 边界：只能依赖 Golden Kernel 白名单，禁止反向引用 `electron/workstream/` 与 `electron/swarm/`。
+
+分片推进：
+
+- **U1a（已完成）**：`swarm-autonomy.ts` → `electron/agent-runtime/autonomy.ts`，入参改为结构化的 `CeilingSource` / `AgentCaps`，Runner 直接传 `WorkstreamAutonomyConfig` 与 agent，删除 `as unknown as SwarmSession` 强转；`check-architecture` 新增 1c' 规则与对应夹具测试。
+- **U1b**：退出栅栏 / `hasLiveWriter` / 停止状态机抽成 `agent-runtime` 原语，两侧共用。
+- **U1c**：driver 投递队列、`steer`、休眠、timeline 落盘、I4 测量与 worktree 清理。
 
 ### U3 统一唤醒
 
