@@ -1636,6 +1636,12 @@ export class WorkstreamService {
    * exit fence (I1). The Orchestrator conversation is left alone. A stop that cannot be confirmed
    * throws `stop_unconfirmed` and its writer fence stays closed.
    */
+  /** Every Swarm the Workstream owns (U4): nested ones it coordinates and plain ones of its conversations. */
+  private ownedSwarmIds(ws: Workstream): string[] {
+    const owned = this.bridge.swarm?.store.sessionsOwnedBy(ws.id).map((s) => s.id) ?? [];
+    return [...new Set([...ws.swarmSessionIds, ...owned])];
+  }
+
   private async stopWorkstreamWriters(ws: Workstream, label: string): Promise<void> {
     for (const agent of this.store.listAgents(ws.id, { includeArchived: true })) {
       if (agent.role === 'orchestrator' || agent.role === 'swarm-member') continue;
@@ -1644,7 +1650,7 @@ export class WorkstreamService {
     }
     const swarm = this.bridge.swarm;
     if (swarm) {
-      for (const swarmId of ws.swarmSessionIds) await swarm.suspendSwarm(swarmId);
+      for (const swarmId of this.ownedSwarmIds(ws)) await swarm.suspendSwarm(swarmId);
     }
   }
 
@@ -1759,7 +1765,7 @@ export class WorkstreamService {
     }
     const swarm = this.bridge.swarm;
     if (swarm) {
-      for (const swarmId of ws.swarmSessionIds) {
+      for (const swarmId of this.ownedSwarmIds(ws)) {
         if (!swarm.store.getSession(swarmId)) continue;
         for (const member of swarm.store.listMembers(swarmId)) {
           if (member.state === 'killed' || member.roleKind !== 'member') continue;
@@ -1771,9 +1777,11 @@ export class WorkstreamService {
           }
           if (member.worktreePath && existsSync(member.worktreePath)) kept.add(member.worktreePath);
         }
-        // Every member is retired now; drop the nested Swarm so swarm-state.json keeps no orphan.
+        // Every member is retired now; drop the Swarm so no orphan record outlives its Workstream.
         await swarm.removeSession(swarmId);
       }
+      // Its `swarms.json` lives in the Workstream folder that is removed below: stop writing it first.
+      await swarm.store.forgetWorkstream(ws.id);
     }
     await opts.beforeRemove?.();
     for (const agent of agents) this.revokeAgentCredentials(agent.id);

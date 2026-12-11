@@ -106,6 +106,6 @@ export function buildSwarmSnapshot(
     members: service.store.listMembers(swarmId).map((m) => memberView(service, m, timelineHandle(m.id))),
     posts: service.store.listPosts(swarmId).filter((p) => p.seq > since).map((p) => structuredClone(p)),
     since,
-    readOnly: service.store.isReadOnly(),
+    readOnly: service.store.isReadOnly() || service.store.isSessionReadOnly(swarmId),
   };
 }

@@ -480,7 +480,37 @@ app.whenReady().then(async () => {
     },
     coordinatorTurn: (sessionId: string) => swarmSessionHost?.turn(sessionId) ?? null,
   };
-  const swarmStore = new SwarmStore(() => join(app.getPath('userData'), 'swarm-state.json'));
+  // U4: with Workstreams on, every Swarm belongs to a Workstream and lives in its folder (`swarms.json`);
+  // the legacy `<userData>/swarm-state.json` is imported read-only once and never written again.
+  const legacySwarmFile = () => join(app.getPath('userData'), 'swarm-state.json');
+  try {
+    // D1: the built-in 「未分类 Workstream」 always exists and hosts quick and migrated conversations (and their Swarms).
+    if (workstreamStore && !workstreamStore.isReadOnly()) workstreamStore.ensureUncategorizedWorkstream({ orchestratorCwd: app.getPath('home'), cliId: defaultOrchestratorCli() });
+  } catch (error) {
+    console.warn('[workstream] could not prepare the default Workstream:', error);
+  }
+  let swarmOwnerSessions: ((sessionId: string) => string | null) | null = null;
+  const swarmStore = workstreamStore
+    ? SwarmStore.inWorkstreams({
+      rootDir: () => workstreamStore.rootDir(),
+      workstreamDir: (id) => workstreamStore.workstreamDir(id),
+      workstreamIds: () => workstreamStore.listWorkstreams().map((ws) => ws.id),
+      isWorkstreamReadOnly: (id) => workstreamStore.isWorkstreamReadOnly(id),
+      ownerFor: (session) => {
+        const nested = workstreamStore.listWorkstreams().find((ws) => ws.swarmSessionIds.includes(session.id));
+        if (nested) return nested.id;
+        const owner = session.coordinatorSessionId ? swarmOwnerSessions?.(session.coordinatorSessionId) : null;
+        return owner && workstreamStore.getWorkstream(owner) ? owner : workstreamStore.getDefaultWorkstreamId();
+      },
+      legacyFile: legacySwarmFile,
+    })
+    : new SwarmStore(legacySwarmFile);
+  try {
+    const notice = swarmStore.load();
+    if (notice) console.warn('[swarm]', notice);
+  } catch (error) {
+    console.warn('[swarm] failed to load Swarm state:', error);
+  }
   const swarmService = new SwarmService({
     store: swarmStore,
     launchDriver: createSwarmDriverLauncher({ userDataDir: app.getPath('userData'), mcpServerPath: agentMcpServerPath, nodePath: resolveBinaryFromPath('node') ?? 'node' }),
@@ -507,11 +537,9 @@ app.whenReady().then(async () => {
   if (workstreamService && workstreamStore) {
     workstreamService.attachSwarm(swarmService);
     try {
-      // D1: the built-in 「未分类 Workstream」 always exists and hosts quick and migrated conversations.
-      if (!workstreamStore.isReadOnly()) workstreamStore.ensureUncategorizedWorkstream({ orchestratorCwd: app.getPath('home'), cliId: defaultOrchestratorCli() });
       syncWorkstreamAutonomy();
     } catch (error) {
-      console.warn('[workstream] could not prepare the default Workstream:', error);
+      console.warn('[workstream] could not sync Workstream autonomy:', error);
     }
   }
   const offWorkstreamSettings = onOrchestrationSettingsChanged(syncWorkstreamAutonomy);
@@ -623,6 +651,8 @@ app.whenReady().then(async () => {
     workstreamsEnabled: () => workstreamsEnabled,
     defaultWorkstreamId: () => workstreamStore?.getActiveWorkstreamId() ?? workstreamStore?.getDefaultWorkstreamId() ?? null,
   });
+  // A new plain-conversation Swarm belongs to the Workstream of the conversation that coordinates it.
+  swarmOwnerSessions = (sessionId) => agentSessions.list().find((info) => info.id === sessionId)?.workstreamId ?? null;
   workstreamSessions = {
     turn: (sessionId) => agentSessions.activeTurnOrigin(sessionId),
     wake: (sessionId, prompt) => agentSessions.wakeSession(sessionId, prompt),
@@ -725,7 +755,7 @@ app.whenReady().then(async () => {
   };
   const swarmIpc = registerSwarmIpc(ipcCtx, {
     service: swarmService,
-    assertSwarmWritable: (swarmId) => readOnlyRefusal(workstreamService?.bridge.workstreamForSwarm(swarmId)),
+    assertSwarmWritable: (swarmId) => readOnlyRefusal(workstreamService?.bridge.workstreamForSwarm(swarmId) ?? swarmStore.ownerOf(swarmId)),
     assertSessionWritable: (sessionId) => assertSessionWritable(sessionId),
     start: async ({ sessionId, mode, objective }) => {
       const swarm = await createBoundSwarm(sessionId, { mode, objective }, { midTurn: false });

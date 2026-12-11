@@ -1,6 +1,6 @@
 # Workstream × Swarm 运行时统一方案
 
-> **状态**：U0、U1、U3、U2 已落地（`feat/runtime-unify-u0`），其余为已拍板的推进顺序。基线 `main @ 03d1b33`。
+> **状态**：U0、U1、U3、U2、U4（存储归属合并）已落地（`feat/runtime-unify-u0`），其余为已拍板的推进顺序。基线 `main @ 03d1b33`。
 
 ## 1. 目标与不做的事
 
@@ -80,7 +80,18 @@ U0 / U1 / U3 / U2 不改持久化格式，随时可止步；U4 是唯一不可�
 
 U0 + U1 + U3 已覆盖主要工程收益（栅栏一致、去强转、单内核、单唤醒）。跑稳后按实际痛点（Playbooks、多仓联动、看板 / 成员双源维护成本）决定是否进入 U4。
 
-### U4 合并数据模型（不可逆）
+### U4 合并数据模型（已完成存储归属合并；记录类型合并未做）
+
+落地形态（Workstreams 开启时）：
+- 每个 Swarm 都归属一个 Workstream：嵌套 Swarm 归列出它的 Workstream；普通对话的 Swarm 归协调它的那个对话所在的 Workstream（D1），找不到时归「未分类 Workstream」。
+- Swarm 的 session / 成员 / 帖子写入归属 Workstream 自己的目录 `workstreams/<id>/swarms.json`（同一套 `VersionedSnapshotRepository`，备份目录 `swarms-backups/`）。Swarm 随 Workstream 一起归档（挂起成员）、一起删除（先退役成员、移除记录、`forgetWorkstream` 停写，再删目录），并继承 Workstream 的只读规则：新版本 Workstream 的 Swarm 只读加载，记录被冻结，任何修改报 `state_read_only`，也不做重启恢复。
+- 旧 `<userData>/swarm-state.json` 只读导入一次（视图式加载：不迁移、不轮转备份、不写），导入结果记在 `workstreams/swarm-legacy-import.json`，之后永不再导入，也永不改写或删除原文件。
+- `workstreamsEnabled: false` 时仍用单文件 `swarm-state.json`（回滚路径不变）。
+- 顺带修复：`main.ts` 自 S2 起从未调用 `swarmStore.load()`，重启后 Swarm 状态不加载，且第一次修改会用空状态覆盖 `swarm-state.json`。现在两种布局都在启动时加载；导入发生在任何写入之前。
+
+未做（需单独决策）：把 `SwarmMember` 并入 `WorkstreamAgent`、`SwarmPost` 并入 `WorkstreamBoardEvent` 的记录类型合并。它需要在 Workstream 记录之上重写 `SwarmService` 的状态模型、迁移约 100 个 Swarm 测试，并改造渲染层的 Swarm 视图模型；在那之前 `WorkstreamSwarmBridge` 仍负责把嵌套 Swarm 投影成 Workstream 的成员行与看板事件（只读投影，权威数据在 `swarms.json`）。
+
+原计划：
 
 Workstream 快照升版本：`SwarmSession` → Workstream 下的协作组，`SwarmMember` 并入 `Agent`（可选 mesh 成员信息：name、channels、lastSeenSeq、pendingWakeSeqs），`SwarmPost` 并入 `BoardEvent`。旧 `swarm-state.json` 一次性只读导入、原文件不动；新版本快照只读打开。需要迁移、回滚与真实 Git E2E 全覆盖。
 
