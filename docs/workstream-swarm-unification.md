@@ -1,6 +1,6 @@
 # Workstream × Swarm 运行时统一方案
 
-> **状态**：U0、U1 已落地（`feat/runtime-unify-u0`），其余为已拍板的推进顺序。基线 `main @ 03d1b33`。
+> **状态**：U0、U1、U3 已落地（`feat/runtime-unify-u0`），其余为已拍板的推进顺序。基线 `main @ 03d1b33`。
 
 ## 1. 目标与不做的事
 
@@ -54,7 +54,11 @@ U0 / U1 / U3 / U2 不改持久化格式，随时可止步；U4 是唯一不可�
 - **U1b（已完成）**：`agent-runtime/writer-fence.ts`（`WriterFence`）：登记、有界停止、`stop_unconfirmed` 保持栅栏、传输断开等 OS 退出、`closeAll`、`hasLiveWriter`。Runner 与 SwarmService 共用；Swarm 成员也能感知无传输通知的静默退出，被栅栏挡住的唤醒只在 OS 退出后补投，不会形成崩溃重启循环。
 - **U1c（已完成）**：`agent-runtime/turn-delivery.ts`（`startTurnClassified` 的 I4 分类、`resolveSteerTurn`、`deliverSteer`）与 `agent-runtime/worktree.ts`（`removeAgentWorktree`：按分支当前 tip 做 `git branch -d`）。Swarm 的 `startTurn` 抛错从“启动失败”改为“结果未知、不重发”，与 Runner 一致；kill 后已合并的成员分支会被清理。休眠、timeline 落盘与 I4 ackToken 测量仍是 Workstream 专有，留待 U4 合表后由同一 Runner 承担。
 
-### U3 统一唤醒
+### U3 统一唤醒（已完成）
+
+落地形态：`electron/agent-runtime/wake-queue.ts` 的 `SystemWakeQueue` 是全应用唯一的系统回合唤醒队列，`main.ts` 只建一个实例。队列键即唤醒目标：Workstream Orchestrator 用 `workstreamId`（无前缀），普通对话的 Swarm 协调者用 `swarm-coordinator:<sessionId>`，因此默认 Workstream 下多个普通对话各自的 `/swarm` 互不串台，也不会误唤醒 Orchestrator。各平台通过 `addResolver` 注册目标（标题、忙闲、挂起、投递、溢出转存、I4 未知结果处理），单飞、2 秒聚合窗、16/4 KiB 预算与无损溢出、`unknown_acceptance` 不重发全部共用一份实现。`SwarmCoordinatorBridge` 已删除，由 `SwarmCoordinatorWakes`（队列适配器）取代；嵌套 Swarm 与普通 Swarm 共用 `coordinatorWakeEvents` 生成唤醒事件。唤醒正文统一为 `[Workstream|Swarm <title> · system wake]`，前端 `parseWorkstreamWake` 两种都能解析。`WorkstreamWakeQueue` 保留为只服务 Orchestrator 的兼容子类（独立使用与测试）。
+
+原计划：
 
 - 下线 `SwarmCoordinatorBridge`，所有协调者唤醒进入 `WorkstreamWakeQueue`。
 - **队列键从 `workstreamId` 泛化为目标协调会话（`workstreamId + sessionId`）**：默认 Workstream 下可能同时有多个普通对话各自运行 `/swarm`，按 `workstreamId` 建队会串台或误唤醒 Orchestrator。`isBusy` / `deliverWake` / `notifySessionIdle` 同步改为按会话。

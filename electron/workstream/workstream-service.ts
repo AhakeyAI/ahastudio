@@ -46,7 +46,8 @@ import {
 import {
   DEFAULT_WAKE_BATCH_MAX_BYTES,
   formatBudgetedExcerpt,
-  WorkstreamWakeQueue,
+  SystemWakeQueue,
+  workstreamWakeResolver,
   type WakeDeliveryResult,
   type WakeFlushResult,
   type WorkstreamWakeEvent,
@@ -81,6 +82,11 @@ export interface WorkstreamServiceDeps {
   /** Hard UTF-8 byte budget for one MCP `SpaceDoc(read)` response (default 24 KiB, §5.2.2). */
   spaceDocReadMaxBytes?: number;
   wakeWindowMs?: number;
+  /**
+   * The app-wide system wake queue shared with Swarm coordinator wakes (U3). Without one the service
+   * owns a private queue built from the wake options above.
+   */
+  wakeQueue?: SystemWakeQueue;
   /** Delays between automatic retries when a wake batch overflow cannot be saved (default 2s, 4s, 8s). */
   wakeOverflowBackoffMs?: readonly number[];
   dormancySweepMs?: number;
@@ -199,7 +205,9 @@ export class WorkstreamService {
   readonly tasks: WorkstreamTaskStore;
   readonly space: SharedSpaceProvider;
   readonly askUser: AskUserQueue;
-  readonly wakeQueue: WorkstreamWakeQueue;
+  readonly wakeQueue: SystemWakeQueue;
+  private readonly ownsWakeQueue: boolean;
+  private readonly releaseWakeTargets: () => void;
   readonly runner: WorkstreamAgentRunner;
   readonly bridge: WorkstreamSwarmBridge;
   readonly rollover: WorkstreamRolloverController;
@@ -218,12 +226,15 @@ export class WorkstreamService {
       workstreamsRoot: () => this.store.rootDir(), assertWritable: (id) => this.store.assertWritable(id), now,
     });
     this.askUser = new AskUserQueue(this.store, now);
-    this.wakeQueue = new WorkstreamWakeQueue({
-      store: this.store,
+    this.ownsWakeQueue = !deps.wakeQueue;
+    this.wakeQueue = deps.wakeQueue ?? new SystemWakeQueue({
       windowMs: deps.wakeWindowMs,
       overflowBackoffMs: deps.wakeOverflowBackoffMs,
       maxBatchBytes: deps.wakeBatchMaxBytes ?? DEFAULT_WAKE_BATCH_MAX_BYTES,
       maxEventBytes: deps.orchestratorMessageMaxBytes ?? DEFAULT_ORCHESTRATOR_MESSAGE_MAX_BYTES,
+    });
+    this.releaseWakeTargets = this.wakeQueue.addResolver(workstreamWakeResolver({
+      store: this.store,
       isBusy: (workstreamId) => deps.isOrchestratorBusy?.(workstreamId, this.orchestratorSessionId(workstreamId)) ?? false,
       deliverWake: async (workstreamId, prompt) => {
         if (!deps.deliverOrchestratorWake) return { status: 'not_accepted', reason: 'Orchestrator 会话尚未接线（W2a）。' };
@@ -231,7 +242,7 @@ export class WorkstreamService {
       },
       persistOverflow: ({ workstreamId, agentId, content }) => this.saveOverflowDocument(workstreamId, agentId, content),
       onFlushed: (workstreamId, result) => this.onWakeFlushed(workstreamId, result),
-    });
+    }));
     this.runner = new WorkstreamAgentRunner({
       store: this.store,
       launchDriver: deps.launchDriver,
@@ -1796,7 +1807,9 @@ export class WorkstreamService {
     this.credentials.clear();
     this.orchestratorKeys.clear();
     this.userKeys.clear();
-    this.wakeQueue.close();
+    this.releaseWakeTargets();
+    if (this.ownsWakeQueue) this.wakeQueue.close();
+    else for (const ws of this.store.listWorkstreams()) this.wakeQueue.forget(ws.id);
     this.bridge.close();
     try {
       await this.runner.close();

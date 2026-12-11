@@ -345,7 +345,10 @@ app.whenReady().then(async () => {
   const { SwarmHttpServer } = await import('./swarm/swarm-http.js');
   const { createSwarmDriverLauncher } = await import('./swarm/swarm-drivers.js');
   const { SWARM_TOOL_NAMES } = await import('./swarm/swarm-permissions.js');
-  const { SwarmCoordinatorBridge, buildSwarmCoordinatorInstructions, buildSwarmLobbyInstructions } = await import('./swarm/swarm-coordinator.js');
+  const { SwarmCoordinatorWakes, buildSwarmCoordinatorInstructions, buildSwarmLobbyInstructions } = await import('./swarm/swarm-coordinator.js');
+  const { SystemWakeQueue } = await import('./agent-runtime/wake-queue.js');
+  // U3: one system-turn wake queue for every coordinating conversation (Orchestrators and Swarm coordinators).
+  const systemWakes = new SystemWakeQueue();
   const swarmSettings = () => normalizeOrchestrationSettings(getSettings().orchestration);
   // Late-bound: the main conversations live in AgentSessionManager, created further down.
   let swarmSessionHost: {
@@ -379,7 +382,7 @@ app.whenReady().then(async () => {
   };
   const swarmChangeListeners = new Set<(swarmId: string, reason: string) => void>();
   const swarmTimelineListeners = new Set<(change: import('./orchestration/worker-timeline.js').WorkerTimelineChange) => void>();
-  let swarmBridge: InstanceType<typeof SwarmCoordinatorBridge> | null = null;
+  let swarmWakes: InstanceType<typeof SwarmCoordinatorWakes> | null = null;
 
   // Workstreams platform (docs/workstreams-plan-a-architecture.md, W2a): its own `<userData>/workstreams/`
   // store, loopback endpoint and stateless MCP server. `workstreamsEnabled: false` keeps plain S2.
@@ -431,6 +434,7 @@ app.whenReady().then(async () => {
   let workstreamHttp: InstanceType<typeof WorkstreamHttpServer> | null = null;
   const workstreamService = workstreamStore ? new WorkstreamService({
     store: workstreamStore,
+    wakeQueue: systemWakes,
     endpointUrl: () => workstreamHttp?.url ?? '',
     // Same real AgentSessionManager session id everywhere: turn origin, busy, wakes and idle.
     getActiveTurnOrigin: (sessionId) => workstreamSessions?.turn(sessionId) ?? null,
@@ -478,7 +482,7 @@ app.whenReady().then(async () => {
     onChanged: (swarmId: string, reason: string) => {
       // A Swarm nested in a Workstream wakes its Orchestrator only through the unified wake queue,
       // so the plain-chat coordinator bridge never gets it (no double wake).
-      if (!workstreamService?.bridge.workstreamForSwarm(swarmId)) swarmBridge?.notify(swarmId);
+      swarmWakes?.notify(swarmId);
       for (const listener of swarmChangeListeners) listener(swarmId, reason);
     },
     onMemberTimeline: (change: import('./orchestration/worker-timeline.js').WorkerTimelineChange) => {
@@ -603,7 +607,7 @@ app.whenReady().then(async () => {
     onSessionIdle: (sessionId) => {
       const workstreamId = workstreamOfSession(sessionId);
       if (workstreamId && workstreamService) workstreamService.notifySessionIdle(workstreamId);
-      else swarmBridge?.sessionIdle(sessionId);
+      else swarmWakes?.sessionIdle(sessionId);
     },
     onPersonTurn: (sessionId, submittedAt) => {
       const workstreamId = workstreamOfSession(sessionId);
@@ -699,10 +703,13 @@ app.whenReady().then(async () => {
     ensuringOrchestrator.set(workstreamId, run);
     return run;
   };
-  swarmBridge = new SwarmCoordinatorBridge({
+  swarmWakes = new SwarmCoordinatorWakes({
     service: swarmService,
+    queue: systemWakes,
     isIdle: (sessionId) => agentSessions.swarmCoordinatorIdle(sessionId),
     wake: (sessionId, prompt) => agentSessions.wakeSwarm(sessionId, prompt),
+    // A Swarm nested in a Workstream wakes its Orchestrator under the Workstream's key (no double wake).
+    isNested: (swarmId) => Boolean(workstreamService?.bridge.workstreamForSwarm(swarmId)),
   });
   /** Creates a Swarm for a main conversation and binds the conversation as its coordinator. */
   const createBoundSwarm = async (sessionId: string, input: { mode: 'swarm' | 'teamwork'; objective: string; title?: string }, opts: { midTurn: boolean }) => {
@@ -842,7 +849,8 @@ app.whenReady().then(async () => {
     // Always disposed so the final state is saved; sessions resume on the next launch.
     const sessions = agentSessions.dispose();
     clearInterval(swarmIdleSweep);
-    swarmBridge?.dispose();
+    swarmWakes?.dispose();
+    systemWakes.close();
     // Workstream runtime first (it stops sub-agent processes and revokes tokens); endpoint and store always close in finally.
     const workstream = workstreamService || workstreamHttp || workstreamStore
       ? shutdownWorkstreamRuntime({ service: workstreamService, http: workstreamHttp, store: workstreamStore })

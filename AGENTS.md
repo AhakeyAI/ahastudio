@@ -105,7 +105,9 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
 - `electron/agent-runtime/` — stateless sub-agent execution primitives shared by Swarm and
   Workstreams (`autonomy.ts`: tiers under a ceiling, network, hard worktree boundaries;
   `writer-fence.ts`: single-writer slots freed only on the OS exit; `turn-delivery.ts`: I4 turn and
-  steer delivery classification; `worktree.ts`: agent worktree removal). Golden Kernel
+  steer delivery classification; `worktree.ts`: agent worktree removal; `wake-queue.ts`: the one
+  `SystemWakeQueue` for every coordinating conversation, keyed by `workstreamId` for Orchestrators and
+  `swarm-coordinator:<sessionId>` for plain Swarm coordinators). Golden Kernel
   allowlist only; never imports `electron/swarm/` or `electron/workstream/` and never reads a store.
   Unification plan: `docs/workstream-swarm-unification.md`.
 - `electron/swarm/` — Swarm 2.0 kernel (`swarm-service.ts`, `swarm-store.ts`, `swarm-board.ts`,
@@ -115,8 +117,9 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   `scripts/check-architecture.mjs` (and never `electron/workstream/`). Per D7 there is no host
   landing, verification, blind review, or `publish_to_main`; clean worktrees are removed on
   member kill/cleanup while dirty worktrees survive unless forced.
-  - S2 / S2.5 wiring: `SwarmCoordinatorBridge` wakes the bound main conversation on `@coordinator`
-    posts via `AgentSessionManager.wakeSwarm`; `electron/ipc/swarm.ts` serves `swarm:*` IPC and
+  - S2 / S2.5 wiring: `SwarmCoordinatorWakes` (`swarm-coordinator.ts`) wakes the bound main
+    conversation on `@coordinator` posts through the shared `SystemWakeQueue` via
+    `AgentSessionManager.wakeSwarm`; `electron/ipc/swarm.ts` serves `swarm:*` IPC and
     `swarm:member-timeline-patch`; renderer lives in `src/lib/swarm-{transport,client,view-model}.ts`
     and `src/components/swarm/`. A conversation coordinates a Swarm via `AgentSessionManager.setSwarm`
     (`/swarm`, `/teamwork`), or in lobby mode when `swarmAutoTeam` (default off; only an explicit `true`) mounts the Swarm MCP

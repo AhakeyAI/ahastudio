@@ -12,7 +12,8 @@ import { fileURLToPath } from 'node:url';
 
 import { AgentSessionManager } from '../dist-electron/orchestration/agent-session-manager.js';
 import { CodexAppServerPilot } from '../dist-electron/orchestration/codex-app-server-pilot.js';
-import { SwarmCoordinatorBridge, buildSwarmCoordinatorInstructions, buildSwarmLobbyInstructions } from '../dist-electron/swarm/swarm-coordinator.js';
+import { SwarmCoordinatorWakes, buildSwarmCoordinatorInstructions, buildSwarmLobbyInstructions, swarmCoordinatorWakeKey } from '../dist-electron/swarm/swarm-coordinator.js';
+import { SystemWakeQueue } from '../dist-electron/agent-runtime/wake-queue.js';
 import { SwarmHttpServer } from '../dist-electron/swarm/swarm-http.js';
 import { SwarmService, swarmMemberTimelineHandle } from '../dist-electron/swarm/swarm-service.js';
 import { SwarmStore } from '../dist-electron/swarm/swarm-store.js';
@@ -191,14 +192,16 @@ test('member timelines stream from electron/swarm and the renderer snapshot page
   assert.equal(summary.activeCount, 1);
 });
 
-test('the coordinator bridge wakes the bound conversation once per window and never resends', async (t) => {
+test('coordinator wakes reach the bound conversation once per window through the shared queue and never resend', async (t) => {
   const repo = makeRepo(t);
   let bridge;
   const { service } = await makeService(t, { onChanged: (id) => bridge?.notify(id) });
   let idle = false;
   const wakes = [];
-  bridge = new SwarmCoordinatorBridge({
-    service, windowMs: 60,
+  const queue = new SystemWakeQueue({ windowMs: 60 });
+  t.after(() => queue.close());
+  bridge = new SwarmCoordinatorWakes({
+    service, queue,
     isIdle: () => idle,
     wake: async (sessionId, prompt) => {
       wakes.push({ sessionId, prompt });
@@ -218,6 +221,7 @@ test('the coordinator bridge wakes the bound conversation once per window and ne
   bridge.sessionIdle('agent-session-c');
   await waitFor(() => wakes.length === 1, 'aggregated wake');
   assert.equal(wakes[0].sessionId, 'agent-session-c');
+  assert.match(wakes[0].prompt, /^\[Swarm wake · system wake\]/);
   assert.match(wakes[0].prompt, /first/);
   assert.match(wakes[0].prompt, /second/);
   assert.doesNotMatch(wakes[0].prompt, /no mention/);
@@ -243,6 +247,39 @@ test('the coordinator bridge wakes the bound conversation once per window and ne
   bridge.sessionIdle('agent-session-c');
   await delay(150);
   assert.equal(wakes.length, 1);
+});
+
+test('U3: one queue keeps each coordinating conversation separate and never wakes a Workstream Orchestrator for a plain Swarm', async (t) => {
+  const repo = makeRepo(t);
+  let wakesRef;
+  const { service } = await makeService(t, { onChanged: (id) => wakesRef?.notify(id) });
+  const queue = new SystemWakeQueue({ windowMs: 40 });
+  t.after(() => queue.close());
+  const delivered = [];
+  const orchestratorWakes = [];
+  // A Workstream-style target on the same queue (unprefixed key), as WorkstreamService registers it.
+  queue.addResolver((key) => (key.includes(':') ? null : {
+    scope: 'Workstream', title: 'Default', isSuspended: () => false, isBusy: () => false,
+    deliver: async (prompt) => { orchestratorWakes.push(prompt); return { status: 'accepted' }; },
+  }));
+  wakesRef = new SwarmCoordinatorWakes({
+    service, queue,
+    isIdle: () => true,
+    wake: async (sessionId, prompt) => { delivered.push({ sessionId, prompt }); return { status: 'accepted' }; },
+  });
+  t.after(() => wakesRef.dispose());
+  const a = await service.createSwarm({ title: 'alpha', objective: 'a', repoPath: repo, coordinatorSessionId: 'conv-a' });
+  const b = await service.createSwarm({ title: 'beta', objective: 'b', repoPath: repo, coordinatorSessionId: 'conv-b' });
+  service.postMessage({ swarmId: a.id, role: 'user', name: 'user', memberId: null }, { text: '@coordinator for alpha' });
+  service.postMessage({ swarmId: b.id, role: 'user', name: 'user', memberId: null }, { text: '@coordinator for beta' });
+  await waitFor(() => delivered.length === 2, 'one wake per conversation');
+  const bySession = Object.fromEntries(delivered.map((d) => [d.sessionId, d.prompt]));
+  assert.match(bySession['conv-a'], /alpha/);
+  assert.doesNotMatch(bySession['conv-a'], /for beta/);
+  assert.match(bySession['conv-b'], /for beta/);
+  assert.doesNotMatch(bySession['conv-b'], /for alpha/);
+  assert.deepEqual(orchestratorWakes, [], 'the Workstream Orchestrator is never woken for a plain Swarm');
+  assert.equal(queue.pending(swarmCoordinatorWakeKey('conv-a')).length, 0);
 });
 
 test('a conversation bound to a Swarm relaunches with the Swarm MCP and instructions, and only idle wakes run', async (t) => {

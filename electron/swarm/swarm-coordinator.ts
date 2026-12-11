@@ -1,11 +1,10 @@
 import { memberCeilingGuidance } from '../agent-runtime/autonomy.js';
-import { formatPostsForPrompt } from './swarm-prompts.js';
+import type { SystemWakeQueue, WakeDeliveryResult, WakeEvent, WakeTarget } from '../agent-runtime/wake-queue.js';
 import type { SwarmService } from './swarm-service.js';
 import type { SwarmPost, SwarmSession } from './swarm-types.js';
 
 /** Posts gathered into one coordinator wake: the 2-second aggregation window (§5.2 guard 3). */
-export const COORDINATOR_WAKE_WINDOW_MS = 2_000;
-const MAX_WAKE_POSTS = 30;
+export { COORDINATOR_WAKE_WINDOW_MS } from '../agent-runtime/wake-queue.js';
 
 /**
  * Rules for the person's main conversation while it coordinates a Swarm through
@@ -62,52 +61,94 @@ export function buildSwarmLobbyInstructions(availableClis: readonly string[]): s
   ].join('\n');
 }
 
-/** The prompt of a system turn that hands the coordinator what the board said since it last looked. */
-export function formatCoordinatorWake(session: SwarmSession, posts: readonly SwarmPost[]): string {
-  return [
-    `[Swarm ${session.title} · board update]`,
-    formatPostsForPrompt(posts.slice(-MAX_WAKE_POSTS)),
-    'Act on what concerns you with the Swarm tools, then give the person a one-line status here.',
-  ].join('\n');
-}
+/** Longest post text carried into a wake; the rest is one `read_board` away. */
+const MAX_WAKE_POST_CHARS = 4_000;
 
-export interface SwarmCoordinatorBridgeDeps {
-  service: SwarmService;
-  /** Whether the bound conversation can take a system turn right now. */
-  isIdle: (sessionId: string) => boolean;
-  wake: (sessionId: string, prompt: string) => Promise<{ status: string }>;
-  windowMs?: number;
+/** `@coordinator` posts the bound conversation has not seen yet. */
+export function pendingCoordinatorPosts(service: SwarmService, swarmIdValue: string): SwarmPost[] {
+  const session = service.store.getSession(swarmIdValue);
+  if (!session) return [];
+  const seen = session.coordinatorSeenSeq ?? 0;
+  return service.store.listPosts(swarmIdValue)
+    .filter((p) => p.seq > seen && p.from !== 'coordinator' && p.mentions.includes('coordinator'));
 }
 
 /**
- * Wakes the person's coordinator conversation when the board mentions @coordinator: posts that
- * arrive within the aggregation window are delivered as one system turn, and a busy conversation
- * gets them as soon as it is idle again. Nothing is resent once the conversation accepted it.
+ * One wake event per unseen `@coordinator` post, for the shared system wake queue: handing it over
+ * commits the Swarm's coordinator cursor, and a post the coordinator already read itself is dropped.
+ * `prefixTitle` names the Swarm in each line (a Workstream Orchestrator may coordinate several).
  */
-export class SwarmCoordinatorBridge {
-  private readonly timers = new Map<string, ReturnType<typeof setTimeout>>();
-  private readonly delivering = new Set<string>();
-  private disposed = false;
+export function coordinatorWakeEvents(service: SwarmService, session: SwarmSession, opts: { prefixTitle?: boolean } = {}): WakeEvent[] {
+  return pendingCoordinatorPosts(service, session.id).map((post) => {
+    const text = post.text.length > MAX_WAKE_POST_CHARS
+      ? `${post.text.slice(0, MAX_WAKE_POST_CHARS)}…（截断，用 read_board seqs=[${post.seq}] 看全文）`
+      : post.text;
+    return {
+      priority: 'P1' as const,
+      kind: 'swarm-post' as const,
+      text: `${opts.prefixTitle ? `[Swarm ${session.title}] ` : ''}#${post.seq} [${post.channel}] @${post.from}${post.replyToSeq ? ` (re #${post.replyToSeq})` : ''}: ${text}`,
+      dedupeKey: `swarm:${session.id}:${post.seq}`,
+      consume: () => service.markCoordinatorSeen(session.id, post.seq),
+      stale: () => (service.store.getSession(session.id)?.coordinatorSeenSeq ?? 0) >= post.seq,
+    };
+  });
+}
 
-  constructor(private readonly deps: SwarmCoordinatorBridgeDeps) {}
+const COORDINATOR_KEY_PREFIX = 'swarm-coordinator:';
 
-  /** Posts the coordinator still has to see: mentions of @coordinator it has not read yet. */
-  pendingPosts(swarmId: string): SwarmPost[] {
-    const session = this.deps.service.store.getSession(swarmId);
-    if (!session) return [];
-    const seen = session.coordinatorSeenSeq ?? 0;
-    return this.deps.service.store.listPosts(swarmId)
-      .filter((p) => p.seq > seen && p.from !== 'coordinator' && p.mentions.includes('coordinator'));
+/** The wake-queue key of a plain conversation that coordinates a Swarm (one queue per conversation). */
+export function swarmCoordinatorWakeKey(sessionId: string): string {
+  return `${COORDINATOR_KEY_PREFIX}${sessionId}`;
+}
+
+export interface SwarmCoordinatorWakesDeps {
+  service: SwarmService;
+  /** The app-wide system wake queue (shared with Workstream Orchestrators). */
+  queue: SystemWakeQueue;
+  /** Whether the bound conversation can take a system turn right now. */
+  isIdle: (sessionId: string) => boolean;
+  wake: (sessionId: string, prompt: string) => Promise<WakeDeliveryResult>;
+  /** Swarms whose coordinator is woken elsewhere (nested in a Workstream): skipped here. */
+  isNested?: (swarmId: string) => boolean;
+}
+
+/**
+ * Wakes the person's coordinator conversation when the board mentions @coordinator, through the
+ * shared system wake queue (U3): posts gather for the 2-second window into one system turn, a busy
+ * conversation gets them once it is idle, and nothing is resent once it was handed over (I4).
+ */
+export class SwarmCoordinatorWakes {
+  private readonly release: () => void;
+  private readonly keys = new Set<string>();
+
+  constructor(private readonly deps: SwarmCoordinatorWakesDeps) {
+    this.release = deps.queue.addResolver((key) => this.target(key));
   }
 
-  /** A board change: schedule a wake after the aggregation window. */
-  notify(swarmId: string): void {
-    if (this.disposed || this.timers.has(swarmId)) return;
-    if (this.pendingPosts(swarmId).length === 0) return;
-    this.timers.set(swarmId, setTimeout(() => {
-      this.timers.delete(swarmId);
-      void this.flush(swarmId);
-    }, this.deps.windowMs ?? COORDINATOR_WAKE_WINDOW_MS));
+  private target(key: string): WakeTarget | null {
+    if (!key.startsWith(COORDINATOR_KEY_PREFIX)) return null;
+    const sessionId = key.slice(COORDINATOR_KEY_PREFIX.length);
+    const bound = this.deps.service.store.listSessions().find((s) => s.coordinatorSessionId === sessionId);
+    return {
+      scope: 'Swarm',
+      title: bound?.title ?? 'Swarm',
+      isSuspended: () => false,
+      isBusy: () => !this.deps.isIdle(sessionId),
+      deliver: (prompt) => this.deps.wake(sessionId, prompt),
+      // No overflow storage: posts are clipped above, and a batch keeps the pre-U3 (unbounded) size.
+      maxEventBytes: MAX_WAKE_POST_CHARS * 4,
+      maxBatchBytes: 1024 * 1024,
+    };
+  }
+
+  /** A board change: queue the new `@coordinator` posts for the bound conversation. */
+  notify(swarmIdValue: string): void {
+    const session = this.deps.service.store.getSession(swarmIdValue);
+    const sessionId = session?.coordinatorSessionId;
+    if (!session || !sessionId || this.deps.isNested?.(session.id)) return;
+    const key = swarmCoordinatorWakeKey(sessionId);
+    this.keys.add(key);
+    for (const event of coordinatorWakeEvents(this.deps.service, session)) this.deps.queue.enqueue(key, event);
   }
 
   /** The conversation `sessionId` became idle: deliver whatever is waiting for it. */
@@ -115,29 +156,12 @@ export class SwarmCoordinatorBridge {
     for (const session of this.deps.service.store.listSessions()) {
       if (session.coordinatorSessionId === sessionId) this.notify(session.id);
     }
-  }
-
-  async flush(swarmId: string): Promise<boolean> {
-    if (this.disposed || this.delivering.has(swarmId)) return false;
-    const session = this.deps.service.store.getSession(swarmId);
-    const sessionId = session?.coordinatorSessionId;
-    const posts = this.pendingPosts(swarmId);
-    if (!session || !sessionId || posts.length === 0 || !this.deps.isIdle(sessionId)) return false;
-    this.delivering.add(swarmId);
-    try {
-      const lastSeq = posts.at(-1)!.seq;
-      const delivery = await this.deps.wake(sessionId, formatCoordinatorWake(session, posts));
-      // `unknown_acceptance` may already be running: marking it seen keeps it from being resent (I4).
-      if (delivery.status !== 'not_accepted') this.deps.service.markCoordinatorSeen(swarmId, lastSeq);
-      return delivery.status === 'accepted';
-    } finally {
-      this.delivering.delete(swarmId);
-    }
+    this.deps.queue.notifySessionIdle(swarmCoordinatorWakeKey(sessionId));
   }
 
   dispose(): void {
-    this.disposed = true;
-    for (const timer of this.timers.values()) clearTimeout(timer);
-    this.timers.clear();
+    this.release();
+    for (const key of this.keys) this.deps.queue.forget(key);
+    this.keys.clear();
   }
 }

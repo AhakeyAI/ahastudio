@@ -429,6 +429,16 @@ test('received messages: sub-agent turn prompts and Orchestrator wakes become me
   assert.deepEqual(m.parseAgentMessageEvent(parsed.events[0].text), { from: 'ui-dev', taskId: 'TASK-13', taskTitle: null, body: 'Done.\n- bullet in body' });
   assert.equal(m.parseAgentMessageEvent('TASK-9 待审阅'), null);
   assert.equal(m.parseWorkstreamWake('Worker news: done'), null);
+  // U3: a plain conversation coordinating a Swarm gets the same wake format from the shared queue.
+  const swarmWake = m.parseWorkstreamWake([
+    '[Swarm login refactor · system wake]',
+    '- [P1][swarm-post] #4 [main] @writer: [done] tests pass',
+    '',
+    'Act on what concerns you with the Swarm tools, then give the person a one-line status here.',
+  ].join('\n'));
+  assert.equal(swarmWake.title, 'login refactor');
+  assert.deepEqual(swarmWake.events.map((e) => [e.kind, e.text]), [['swarm-post', '#4 [main] @writer: [done] tests pass']]);
+  assert.deepEqual(swarmWake.notes, []);
 });
 
 test('sidebar: relative age, Orchestrator de-duplication and flat Workstream rows', () => {

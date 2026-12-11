@@ -1,4 +1,5 @@
 import type { WorkerTimelineChange } from '../orchestration/worker-timeline.js';
+import { coordinatorWakeEvents } from '../swarm/swarm-coordinator.js';
 import { dispatchSwarmTool } from '../swarm/swarm-http.js';
 import type { SwarmService, SwarmServiceDeps } from '../swarm/swarm-service.js';
 import type { SwarmCaller, SwarmMember, SwarmPost, SwarmSession } from '../swarm/swarm-types.js';
@@ -7,7 +8,7 @@ import { buildWorkstreamSwarmInstructions } from './workstream-swarm-instruction
 import type { WorkstreamStore } from './workstream-store.js';
 import type { WorkstreamTaskStore } from './workstream-tasks.js';
 import { WorkstreamError, type WorkstreamAgent, type WorkstreamAgentStatus, type WorkstreamTask } from './workstream-types.js';
-import type { WorkstreamWakeQueue } from './workstream-wake-queue.js';
+import type { SystemWakeQueue } from '../agent-runtime/wake-queue.js';
 
 /**
  * Who started the running turn of a conversation and when (`AgentSessionManager.activeTurnOrigin`).
@@ -27,7 +28,7 @@ export function turnStartedMs(turn: Pick<ActiveTurnOrigin, 'startedAt'>): number
 export interface WorkstreamSwarmBridgeHost {
   store: WorkstreamStore;
   tasks: WorkstreamTaskStore;
-  wakeQueue: WorkstreamWakeQueue;
+  wakeQueue: SystemWakeQueue;
   getActiveTurnOrigin: (sessionId: string) => ActiveTurnOrigin | null;
   requirePersonTurnConfirmation: (sessionId: string | null, sinceIso: string | null | undefined, actionLabel: string) => string;
   /** The conversation behind the Workstream's Orchestrator credential. */
@@ -58,8 +59,8 @@ function clip(text: string, max = MAX_SUMMARY): string {
  * - projects every Swarm post once into the Workstream board (`swarm-post`, keyed by `swarmSeq`);
  * - mirrors members as `swarm-member` WorkstreamAgents;
  * - writes the landing gate back to the linked task (`awaiting_confirmation` → `in_review`, `published` → `done`);
- * - routes `@coordinator` posts into the unified WorkstreamWakeQueue (P1), so no separate
- *   `SwarmCoordinatorBridge` competes for the same Orchestrator conversation.
+ * - routes `@coordinator` posts into the shared system wake queue (P1) under the Workstream's key,
+ *   so no plain-conversation coordinator wake competes for the same Orchestrator conversation.
  */
 export class WorkstreamSwarmBridge {
   private service: SwarmService | null = null;
@@ -276,19 +277,7 @@ export class WorkstreamSwarmBridge {
   private routeCoordinatorPosts(workstreamId: string, session: SwarmSession): void {
     const service = this.requireService();
     if (!session.coordinatorSessionId) return;
-    const seen = session.coordinatorSeenSeq ?? 0;
-    const pending = service.store.listPosts(session.id)
-      .filter((p) => p.seq > seen && p.from !== 'coordinator' && p.mentions.includes('coordinator'));
-    for (const post of pending) {
-      this.host.wakeQueue.enqueue(workstreamId, {
-        priority: 'P1',
-        kind: 'swarm-post',
-        text: `[Swarm ${session.title}] #${post.seq} @${post.from}: ${post.text}`,
-        dedupeKey: `swarm:${session.id}:${post.seq}`,
-        consume: () => service.markCoordinatorSeen(session.id, post.seq),
-        stale: () => (service.store.getSession(session.id)?.coordinatorSeenSeq ?? 0) >= post.seq,
-      });
-    }
+    for (const event of coordinatorWakeEvents(service, session, { prefixTitle: true })) this.host.wakeQueue.enqueue(workstreamId, event);
   }
 
   /**
