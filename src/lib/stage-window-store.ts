@@ -52,6 +52,9 @@ export interface StageWindow {
   activeLeafId?: string;
   /** Per-pane metadata keyed by leaf id. */
   panes?: Record<string, StagePaneMeta>;
+  /** Standalone conversation / terminal moved to the sidebar's 「已归档」 section; it stays alive. */
+  archived?: boolean;
+  archivedAt?: string;
 }
 
 export interface StageWindowState {
@@ -178,6 +181,7 @@ class StageWindowStore {
         ...(w.activeLeafId !== undefined ? { activeLeafId: w.activeLeafId } : {}),
         ...(w.splitTree !== undefined ? { splitTree: w.splitTree } : {}),
         ...(w.panes !== undefined ? { panes: w.panes } : {}),
+        ...(w.archived ? { archived: true, ...(w.archivedAt ? { archivedAt: w.archivedAt } : {}) } : {}),
       }));
     const activeWindowId =
       this.state.activeWindowId && windows.some((w) => w.id === this.state.activeWindowId)
@@ -629,6 +633,24 @@ class StageWindowStore {
       await browserStore.setActiveTab(win.browserTabId);
       await browserStore.setVisible(true);
     }
+  }
+
+  /** Archives (or restores) a tab; an archived tab leaves the stage but keeps its session or PTY. */
+  setWindowArchived(id: string, archived: boolean): void {
+    if (id === ACTIVITY_TAB_ID) return;
+    const win = this.state.windows.find((w) => w.id === id);
+    if (!win || Boolean(win.archived) === archived) return;
+    const windows: StageWindow[] = this.state.windows.map((w) => {
+      if (w.id !== id) return w;
+      if (archived) return { ...w, archived: true, archivedAt: new Date().toISOString() };
+      const { archived: _a, archivedAt: _t, ...rest } = w;
+      return rest;
+    });
+    let activeWindowId = this.state.activeWindowId;
+    if (archived && activeWindowId === id) {
+      activeWindowId = [...windows].reverse().find((w) => w.id !== id && !w.archived && w.type !== 'activity')?.id ?? ACTIVITY_TAB_ID;
+    }
+    this.update({ windows, activeWindowId });
   }
 
   renameWindow(id: string, title: string): void {

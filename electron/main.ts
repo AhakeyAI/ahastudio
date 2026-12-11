@@ -753,6 +753,7 @@ app.whenReady().then(async () => {
     swarm: swarmService,
     orchestratorSessionId: orchestratorSessionFor,
     ensureOrchestratorSession,
+    closeOrchestratorSession: (sessionId) => agentSessions.close(sessionId),
     checkAttachments: (sessionId, attachments) => {
       if (!agentSessionsIpcRef) throw new Error('附件校验尚未就绪');
       return agentSessionsIpcRef.checkAttachments(sessionId, attachments);

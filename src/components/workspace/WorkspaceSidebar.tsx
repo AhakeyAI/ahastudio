@@ -1,5 +1,5 @@
 import { useMemo, useState, useSyncExternalStore, type CSSProperties, type DragEvent, type ReactNode } from 'react';
-import { ChevronRight, FolderOpen, FolderPlus, MoreHorizontal, Plus, Search } from 'lucide-react';
+import { Archive, ArchiveRestore, ChevronRight, FolderOpen, FolderPlus, MoreHorizontal, Pencil, Plus, Search, Trash2 } from 'lucide-react';
 import { agentStatusLabel, isAgentStatusVisible } from '../../lib/agent-status-view';
 import { isSamePath } from '../../lib/git-panel-model';
 import { isProjectCollapsed } from '../../lib/sidebar-layout';
@@ -15,12 +15,24 @@ import { SidebarResizeHandle } from '../sidebar/SidebarResizeHandle';
 import { ProjectContextItems, ProjectDropdownItems, type ProjectMenuModel } from '../sidebar/ProjectRowMenu';
 import { TerminalProfileIcon } from '../TerminalProfileIcon';
 import {
+  Button,
   ContextMenu,
   ContextMenuContent,
+  ContextMenuItem,
+  ContextMenuSeparator,
   ContextMenuTrigger,
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
   DropdownMenu,
   DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
   DropdownMenuTrigger,
+  Input,
   Tooltip,
   TooltipContent,
   TooltipTrigger,
@@ -40,6 +52,60 @@ const phaseLabels = {
   error: '错误',
   closing: '关闭中',
 };
+
+/** Sidebar actions on a standalone conversation, terminal or preview tab. */
+export interface SidebarWindowActions {
+  rename: (id: string, title: string) => void;
+  archive: (id: string) => void;
+  restore: (id: string) => void;
+  /** Ends a conversation's session / a terminal's PTY and removes the tab. */
+  remove: (id: string) => void;
+}
+
+function windowKindLabel(win: StageWindow): string {
+  if (win.type === 'agent-session') return '对话';
+  if (win.type === 'file') return '预览';
+  return '终端';
+}
+
+function WindowMenuItems({ kit, win, archived, onRename, onArchive, onRestore, onDelete }: {
+  kit: 'dropdown' | 'context';
+  win: StageWindow;
+  archived: boolean;
+  onRename: () => void;
+  onArchive: () => void;
+  onRestore: () => void;
+  onDelete: () => void;
+}) {
+  const Item = kit === 'dropdown' ? DropdownMenuItem : ContextMenuItem;
+  const Separator = kit === 'dropdown' ? DropdownMenuSeparator : ContextMenuSeparator;
+  return (
+    <>
+      {!archived && (
+        <Item onSelect={onRename}>
+          <Pencil size={14} aria-hidden="true" />
+          重命名
+        </Item>
+      )}
+      {archived ? (
+        <Item onSelect={onRestore}>
+          <ArchiveRestore size={14} aria-hidden="true" />
+          恢复
+        </Item>
+      ) : (
+        <Item disabled={win.type === 'file'} onSelect={onArchive}>
+          <Archive size={14} aria-hidden="true" />
+          归档
+        </Item>
+      )}
+      <Separator />
+      <Item variant="destructive" onSelect={onDelete}>
+        <Trash2 size={14} aria-hidden="true" />
+        {archived ? '永久删除' : '删除'}
+      </Item>
+    </>
+  );
+}
 
 function hasDraggedFiles(event: DragEvent<HTMLElement>) {
   return Array.from(event.dataTransfer?.types ?? []).includes('Files');
@@ -82,6 +148,9 @@ export interface WorkspaceSidebarProps {
   };
   /** Bottom-left utility bar (settings and voice controls). */
   footer?: ReactNode;
+  /** Archived standalone conversations / terminals, listed in the collapsible 「已归档」 section. */
+  archivedWindows?: readonly StageWindow[];
+  windowActions?: SidebarWindowActions;
 }
 
 /** Left column: search, the flat Workstreams list, then project folders and the tabs opened under each. */
@@ -91,8 +160,27 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
     getWindowLeafIds, getActiveLeafId, windowAgentStatus, isLeafUnread, projectMenuModel,
     onToggleProject, onSelectFolder, onSelectTab, onNewConversationIn, onAddFolder, onFolderAdded,
     sidebarWidth, resizeTarget, onCommitWidth, switcher, legacyImport, footer,
+    archivedWindows = [], windowActions,
   } = props;
   const [query, setQuery] = useState('');
+  const [archivedOpen, setArchivedOpen] = useState(false);
+  const [renaming, setRenaming] = useState<{ id: string; draft: string } | null>(null);
+  const [deleting, setDeleting] = useState<StageWindow | null>(null);
+  const menuFor = (win: StageWindow, archived: boolean) => ({
+    win,
+    archived,
+    onRename: () => setRenaming({ id: win.id, draft: win.title }),
+    onArchive: () => windowActions?.archive(win.id),
+    onRestore: () => windowActions?.restore(win.id),
+    onDelete: () => setDeleting(win),
+  });
+  const commitRename = () => {
+    if (!renaming) return;
+    const title = renaming.draft.trim();
+    if (title) windowActions?.rename(renaming.id, title.slice(0, 120));
+    setRenaming(null);
+  };
+  const shownArchived = archivedWindows.filter((win) => !query || win.title.toLowerCase().includes(query.toLowerCase()));
   const [dropActive, setDropActive] = useState(false);
   const workstreams = useSyncExternalStore(workstreamClient.subscribe, workstreamClient.getSnapshot);
   const workstreamsShown = workstreams.available && Boolean(workstreams.snapshot);
@@ -276,10 +364,9 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
                 const winLeafId = getActiveLeafId(win);
                 const winLeafCount = getWindowLeafIds(win.id).length;
                 const state = terminalSessionStore.getState(winLeafId);
-                return (
+                const row = (
                   <button
                     type="button"
-                    key={win.id}
                     data-lineage-depth={depth > 0 ? depth : undefined}
                     className={`terminal-directory-session ${depth > 0 ? 'is-child-worker' : ''} ${activeWindowId === win.id ? 'is-active' : ''}`}
                     style={depth > 0 ? ({ paddingLeft: `${12 + depth * 14}px` } as CSSProperties) : undefined}
@@ -324,12 +411,73 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
                     })()}
                   </button>
                 );
+                if (!windowActions) return <div key={win.id} className="terminal-session-wrap">{row}</div>;
+                const menu = menuFor(win, false);
+                return (
+                  <ContextMenu key={win.id}>
+                    <ContextMenuTrigger asChild>
+                      <div className="terminal-session-wrap">
+                        {row}
+                        <DropdownMenu>
+                          <DropdownMenuTrigger asChild>
+                            <button type="button" className="terminal-session-more" aria-label={`${win.title} 的更多操作`} title="更多操作">
+                              <MoreHorizontal size={14} aria-hidden="true" />
+                            </button>
+                          </DropdownMenuTrigger>
+                          <DropdownMenuContent align="start" className="terminal-project-menu">
+                            <WindowMenuItems kit="dropdown" {...menu} />
+                          </DropdownMenuContent>
+                        </DropdownMenu>
+                      </div>
+                    </ContextMenuTrigger>
+                    <ContextMenuContent className="terminal-project-menu">
+                      <WindowMenuItems kit="context" {...menu} />
+                    </ContextMenuContent>
+                  </ContextMenu>
+                );
               })}
             </div>
           );
         })}
         {!visibleFolders.length && (
           <p className="terminal-directory-hint">添加项目目录，或把文件夹拖到这里。</p>
+        )}
+        {windowActions && shownArchived.length > 0 && (
+          <div className="terminal-archived" data-open={archivedOpen || undefined}>
+            <button type="button" className="terminal-archived-toggle" aria-expanded={archivedOpen} onClick={() => setArchivedOpen((v) => !v)}>
+              <ChevronRight size={12} aria-hidden="true" />
+              <span>已归档 ({shownArchived.length})</span>
+            </button>
+            {archivedOpen && shownArchived.map((win) => {
+              const menu = menuFor(win, true);
+              return (
+                <ContextMenu key={win.id}>
+                  <ContextMenuTrigger asChild>
+                    <div className="terminal-session-wrap is-archived" title={`${win.title} · 已归档的${windowKindLabel(win)}`}>
+                      <span className="terminal-directory-session is-archived">
+                        <TerminalProfileIcon id={win.localCliId === 'shell' ? win.shellId : win.localCliId} size={14} />
+                        <span>{win.title}</span>
+                      </span>
+                      <button type="button" className="terminal-session-more is-text" onClick={() => windowActions.restore(win.id)}>恢复</button>
+                      <DropdownMenu>
+                        <DropdownMenuTrigger asChild>
+                          <button type="button" className="terminal-session-more" aria-label={`${win.title} 的更多操作`} title="更多操作">
+                            <MoreHorizontal size={14} aria-hidden="true" />
+                          </button>
+                        </DropdownMenuTrigger>
+                        <DropdownMenuContent align="start" className="terminal-project-menu">
+                          <WindowMenuItems kit="dropdown" {...menu} />
+                        </DropdownMenuContent>
+                      </DropdownMenu>
+                    </div>
+                  </ContextMenuTrigger>
+                  <ContextMenuContent className="terminal-project-menu">
+                    <WindowMenuItems kit="context" {...menu} />
+                  </ContextMenuContent>
+                </ContextMenu>
+              );
+            })}
+          </div>
         )}
       </div>
       {footer && (
@@ -344,6 +492,58 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
         </div>
       )}
       <SidebarResizeHandle width={sidebarWidth} target={resizeTarget} onCommit={onCommitWidth} />
+      <Dialog open={Boolean(renaming)} onOpenChange={(open) => { if (!open) setRenaming(null); }}>
+        {renaming && (
+          <DialogContent size="sm">
+            <DialogHeader>
+              <DialogTitle>重命名</DialogTitle>
+              <DialogDescription>只修改侧栏和标签上显示的名称。</DialogDescription>
+            </DialogHeader>
+            <Input
+              autoFocus
+              value={renaming.draft}
+              maxLength={120}
+              aria-label="新名称"
+              onChange={(event) => setRenaming({ id: renaming.id, draft: event.target.value })}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter' && !event.nativeEvent.isComposing) commitRename();
+              }}
+            />
+            <DialogFooter>
+              <Button variant="secondary" onClick={() => setRenaming(null)}>取消</Button>
+              <Button disabled={!renaming.draft.trim()} onClick={commitRename}>保存</Button>
+            </DialogFooter>
+          </DialogContent>
+        )}
+      </Dialog>
+      <Dialog open={Boolean(deleting)} onOpenChange={(open) => { if (!open) setDeleting(null); }}>
+        {deleting && (
+          <DialogContent size="sm">
+            <DialogHeader>
+              <DialogTitle>删除「{deleting.title}」？</DialogTitle>
+              <DialogDescription>
+                {deleting.type === 'agent-session'
+                  ? '会结束这个对话的会话并移除它的标签。'
+                  : deleting.type === 'file'
+                    ? '会关闭这个预览标签。'
+                    : '会关闭这个终端并终止其中正在运行的进程。'}
+              </DialogDescription>
+            </DialogHeader>
+            <DialogFooter>
+              <Button variant="secondary" onClick={() => setDeleting(null)}>取消</Button>
+              <Button
+                variant="destructive"
+                onClick={() => {
+                  windowActions?.remove(deleting.id);
+                  setDeleting(null);
+                }}
+              >
+                删除
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        )}
+      </Dialog>
     </aside>
   );
 }

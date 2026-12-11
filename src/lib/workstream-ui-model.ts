@@ -756,3 +756,66 @@ export function sidebarWorkstreamRows(
       };
     });
 }
+
+// Workstream lifecycle (rename / archive / restore / delete) --------------------------------------
+
+export interface WorkstreamLifecycleActions {
+  canRename: boolean;
+  canArchive: boolean;
+  canDelete: boolean;
+  /** Why archive / delete are unavailable, shown as the disabled items' tooltip. */
+  reason: string | null;
+}
+
+/** Which row-menu actions a Workstream offers: the built-in default and read-only snapshots refuse archive / delete. */
+export function workstreamLifecycleActions(
+  ws: Pick<Workstream, 'isDefault' | 'status'>,
+  opts: { readOnly: boolean },
+): WorkstreamLifecycleActions {
+  if (opts.readOnly) return { canRename: false, canArchive: false, canDelete: false, reason: '当前为只读模式' };
+  if (ws.isDefault) return { canRename: true, canArchive: false, canDelete: false, reason: '默认 Workstream 不能归档或删除' };
+  return { canRename: ws.status !== 'archived', canArchive: ws.status !== 'archived', canDelete: true, reason: null };
+}
+
+export interface ArchivedWorkstreamRow {
+  id: string;
+  title: string;
+  tooltip: string;
+  age: string;
+}
+
+/** The collapsible 「已归档」 section of the sidebar, newest archive first. */
+export function archivedWorkstreamRows(
+  workstreams: readonly Pick<Workstream, 'id' | 'title' | 'status' | 'archivedAt' | 'updatedAt' | 'repos'>[],
+  opts: { query?: string; now?: number } = {},
+): ArchivedWorkstreamRow[] {
+  const query = opts.query?.trim().toLowerCase() ?? '';
+  return workstreams
+    .filter((ws) => ws.status === 'archived')
+    .filter((ws) => !query || ws.title.toLowerCase().includes(query))
+    .sort((a, b) => Date.parse(b.archivedAt ?? b.updatedAt) - Date.parse(a.archivedAt ?? a.updatedAt))
+    .map((ws) => ({
+      id: ws.id,
+      title: ws.title,
+      tooltip: `${ws.title} · 已归档${ws.repos.length ? ` · ${ws.repos.length} 个仓库` : ''}`,
+      age: formatRelativeTime(ws.archivedAt ?? ws.updatedAt, opts.now),
+    }));
+}
+
+/** A delete refused because some owned worktrees still hold uncommitted changes (force may override). */
+export function dirtyWorktreeRefusal(
+  res: { ok: boolean; data?: { reason?: string; count?: number; paths?: string[] } | Record<string, unknown> },
+): { count: number; paths: string[] } | null {
+  if (res.ok || !res.data || (res.data as { reason?: unknown }).reason !== 'dirty_worktrees') return null;
+  const data = res.data as { count?: unknown; paths?: unknown };
+  const paths = Array.isArray(data.paths) ? data.paths.filter((p): p is string => typeof p === 'string') : [];
+  return { count: typeof data.count === 'number' ? data.count : paths.length, paths };
+}
+
+/** Standalone conversations and terminals the person archived out of the project lists. */
+export function partitionArchivedWindows<T extends { archived?: boolean | undefined }>(windows: readonly T[]): { live: T[]; archived: T[] } {
+  const live: T[] = [];
+  const archived: T[] = [];
+  for (const win of windows) (win.archived ? archived : live).push(win);
+  return { live, archived };
+}

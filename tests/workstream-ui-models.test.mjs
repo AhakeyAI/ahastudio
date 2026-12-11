@@ -478,3 +478,10 @@ test('sidebar: relative age, Orchestrator de-duplication and flat Workstream row
   assert.deepEqual(m.sidebarWorkstreamRows(snapshot, sessions, { query: 'core', now }).map((r) => r.id), ['ws_1']);
   assert.deepEqual(m.sidebarWorkstreamRows(snapshot, sessions, { query: 'zzz', now }), []);
 });
+
+test('Workstream lifecycle menu: built-in default and read-only Workstreams cannot be archived or deleted', () => {
+  assert.equal(m.workstreamLifecycleActions({ isDefault: false, status: 'active' }, { readOnly: false }).canDelete, true);
+  assert.equal(m.workstreamLifecycleActions({ isDefault: true, status: 'active' }, { readOnly: false }).reason, '默认 Workstream 不能归档或删除');
+  assert.equal(m.workstreamLifecycleActions({ isDefault: false, status: 'active' }, { readOnly: true }).canRename, false);
+  assert.deepEqual(m.dirtyWorktreeRefusal({ ok: false, data: { reason: 'dirty_worktrees', paths: ['/w'] } }), { count: 1, paths: ['/w'] });
+});

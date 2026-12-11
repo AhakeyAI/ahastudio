@@ -53,6 +53,8 @@ export interface SharedSpaceProvider {
   resolveReadableLocalPath(workstreamId: string, docPath: string): string | null;
   /** `setup-notes/*.md` joined for agent instructions within a UTF-8 budget ('' when there are none). */
   collectSetupNotes?(workstreamId: string, maxBytes?: number): string;
+  /** Drops cached state of a deleted Workstream so nothing is written for it again. */
+  forget?(workstreamId: string): Promise<void>;
 }
 
 /** Shared-space folder whose Markdown notes are injected into every agent's instructions. */

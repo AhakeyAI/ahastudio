@@ -34,6 +34,8 @@ export interface WorkstreamIpcHost {
   orchestratorSessionId: (workstreamId: string) => string | null;
   /** Returns that conversation, creating and binding it on first use. */
   ensureOrchestratorSession: (workstreamId: string) => Promise<string>;
+  /** Closes (and forgets) the Orchestrator conversation of a Workstream that is being deleted. */
+  closeOrchestratorSession?: (sessionId: string) => Promise<void>;
   /** The person's message in the Orchestrator conversation (it clears the Orchestrator's own unknown outcome). */
   sendToOrchestrator: (sessionId: string, input: { text: string; attachments?: AgentTurnAttachment[]; steer?: boolean }) => Promise<{ accepted: boolean; queued?: boolean }>;
   interruptOrchestrator?: (sessionId: string) => Promise<boolean>;
@@ -135,6 +137,39 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
     });
     service.store.setActiveWorkstream(workstream.id);
     return { workstream: service.store.getWorkstream(workstream.id) };
+  });
+  secure('rename', z.object({ workstreamId, title: z.string().trim().min(1).max(200) }).strict(), (input) => {
+    writable(input.workstreamId);
+    return { workstream: service.store.updateWorkstream(input.workstreamId, { title: input.title }) };
+  });
+  secure('archive', z.object({ workstreamId }).strict(), async (input) => {
+    writable(input.workstreamId);
+    return service.archiveWorkstream(input.workstreamId);
+  });
+  secure('restore', z.object({ workstreamId }).strict(), (input) => {
+    writable(input.workstreamId);
+    return service.restoreWorkstream(input.workstreamId);
+  });
+  // A refusal keeps its code and data (e.g. `dirty_worktrees` with the paths) so the UI can offer force.
+  handleSecure('workstream:delete', {
+    authorize,
+    schema: z.object({ workstreamId, force: z.boolean().optional() }).strict(),
+    handler: async (input: { workstreamId: string; force?: boolean }) => {
+      try {
+        writable(input.workstreamId);
+        const result = await service.deleteWorkstream(input.workstreamId, {
+          force: input.force === true,
+          beforeRemove: async () => {
+            const sessionId = host.orchestratorSessionId(input.workstreamId);
+            if (sessionId) await host.closeOrchestratorSession?.(sessionId);
+          },
+        });
+        return { ok: true, ...result };
+      } catch (error) {
+        if (error instanceof WorkstreamError) return { ok: false, error: error.message, code: error.code, ...(error.data ? { data: error.data } : {}) };
+        throw error;
+      }
+    },
   });
   secure('bind-repo', z.object({ workstreamId, repoPath: absolutePath, label: z.string().trim().min(1).max(120).optional() }).strict(), async (input) => {
     const repo = await resolveRepo(input.repoPath);

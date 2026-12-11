@@ -43,7 +43,28 @@ import { previewRefreshSignal } from '../lib/preview-refresh-signal';
 import { isPtyStageWindow, isStagePreviewWindow, type StagePreview } from '../lib/stage-preview';
 import { resolvePreviewOwner } from '../lib/stage-preview-owner';
 import { clampRightPanelWidth, type RightPanelTab, type WorkstreamRightNavRequest } from './WorkspaceRightPanel';
-import { OPEN_SWARM_EVENT } from '../lib/swarm-client';
+import { OPEN_SWARM_EVENT, swarmClient } from '../lib/swarm-client';
+import { memberActivity } from '../lib/swarm-view-model';
+import {
+  EMPTY_STAGE_TABS,
+  activateStageTab,
+  closeStageTab as closeStageTabInModel,
+  contextTabs,
+  forgetPreviewWindow,
+  forgetStageContext,
+  openAgentTab,
+  openPreviewTab,
+  parseStageContext,
+  pruneStageTabs,
+  resolveStageContext,
+  resolveStageFocus,
+  upgradeAgentTab,
+  watchedStageTargets,
+  windowContextKey,
+  workstreamContextKey,
+  type StageAgentTarget,
+  type StageTabsState,
+} from '../lib/workstream-stage-tabs-model';
 import {
   OPEN_WORKSTREAM_AGENT_EVENT,
   OPEN_WORKSTREAM_DOC_EVENT,
@@ -60,6 +81,7 @@ import {
   readLegacyDirectories,
   shouldAutoAttemptLegacyImport,
   workstreamFolders,
+  workstreamLifecycleActions,
 } from '../lib/workstream-ui-model';
 import { NewConversationModal, lastNewConversationTab } from './launcher/NewConversationModal';
 import { QuickJumpPalette } from './launcher/QuickJumpPalette';
@@ -89,6 +111,10 @@ import { WorkspaceRightPanelHost } from './workspace/WorkspaceRightPanelHost';
 import { WorkspaceSidebar } from './workspace/WorkspaceSidebar';
 import { WorkspaceStage, type TerminalStageActions } from './workspace/WorkspaceStage';
 import { WorkspaceTabHeader } from './workspace/WorkspaceTabHeader';
+import { StageAgentView } from './workspace/StageAgentView';
+import { StageBackBar, WorkstreamStageStrip, type StageStripStatus, type StageStripTab } from './workspace/WorkstreamStageStrip';
+import type { SidebarWindowActions } from './workspace/WorkspaceSidebar';
+import { WorkstreamLifecycleDialogs, type WorkstreamLeftEvent } from './workstream/WorkstreamLifecycleDialogs';
 import './local-terminal-workspace.css';
 
 function readDirectories(): string[] {
@@ -178,6 +204,14 @@ export function LocalTerminalWorkspace({
   const [newConversation, setNewConversation] = useState<NewConversationRequest | null>(null);
   const [quickJumpOpen, setQuickJumpOpen] = useState(false);
   const [landingBusy, setLandingBusy] = useState(false);
+  // Center-stage tabs per context (a Workstream, or a standalone conversation / terminal).
+  const [stageTabs, setStageTabsState] = useState<StageTabsState>(EMPTY_STAGE_TABS);
+  const stageTabsRef = useRef(stageTabs);
+  const setStageTabs = useCallback((update: StageTabsState | ((prev: StageTabsState) => StageTabsState)) => {
+    const next = typeof update === 'function' ? update(stageTabsRef.current) : update;
+    stageTabsRef.current = next;
+    setStageTabsState(next);
+  }, []);
   const [rightWidth, setRightWidth] = useState(() =>
     clampRightPanelWidth(Number(localStorage.getItem('aha.rightPanel.width')) || 360),
   );
@@ -187,9 +221,11 @@ export function LocalTerminalWorkspace({
   const agentSessions = useSyncExternalStore(agentSessionClient.subscribe, agentSessionClient.getSnapshot);
   const workstreamState = useSyncExternalStore(workstreamClient.subscribe, workstreamClient.getSnapshot);
   const workstreamSnapshot = workstreamState.snapshot;
+  const swarmState = useSyncExternalStore(swarmClient.subscribe, swarmClient.getSnapshot);
   const activeWorkstream = workstreamSnapshot?.workstreams.find((ws) => ws.id === workstreamSnapshot.activeWorkstreamId) ?? null;
   // CLI tabs (terminals, conversations) and main-stage file / diff previews; legacy file tabs stay hidden.
-  const windows = stage.windows.filter((win) => win.localCliId || isStagePreviewWindow(win));
+  const windows = stage.windows.filter((win) => !win.archived && (win.localCliId || isStagePreviewWindow(win)));
+  const archivedWindows = stage.windows.filter((win) => win.archived && (win.localCliId || isStagePreviewWindow(win)));
   const windowLineage = buildSidebarWindowLineage(windows, defaultCwd);
   const effectiveFolderByWinId = new Map(
     windowLineage.map((item) => [item.win.id, item.effectiveFolder]),
@@ -215,6 +251,28 @@ export function LocalTerminalWorkspace({
   // close confirmation) away from conversations and file / diff previews.
   const activeLeafId = active && isPtyStageWindow(active) ? stage.getActiveLeafId(active) : undefined;
   const activeLeafIds = active && isPtyStageWindow(active) ? stage.getWindowLeafIds(active.id) : [];
+  const workstreamsOn = workstreamState.available && Boolean(workstreamSnapshot);
+  const orchestratorWorkstreamOf = (windowId: string): string | null => {
+    const win = windows.find((item) => item.id === windowId);
+    if (!win || win.type !== 'agent-session' || !win.workerId) return null;
+    const session = agentSessions.find((item) => item.id === win.workerId);
+    if (session?.sessionRole === 'orchestrator' && session.workstreamId) return session.workstreamId;
+    if (workstreamSnapshot?.orchestratorSessionId === win.workerId) return workstreamSnapshot.activeWorkstreamId ?? null;
+    return null;
+  };
+  // Last known Orchestrator tab of each Workstream; a deleted Workstream's sessions vanish before its tab closes.
+  const orchestratorWindowsRef = useRef(new Map<string, string>());
+  for (const win of windows) {
+    const owner = orchestratorWorkstreamOf(win.id);
+    if (owner) orchestratorWindowsRef.current.set(win.id, owner);
+  }
+  const orchestratorWindowOf = (workstreamId: string) => windows.find((win) => orchestratorWorkstreamOf(win.id) === workstreamId);
+  const stageContext = resolveStageContext({ activeWindowId: active?.id ?? null, orchestratorWorkstreamOf, state: stageTabs });
+  const stageEntry = contextTabs(stageTabs, stageContext?.key);
+  const stageFocus = resolveStageFocus(stageEntry, active?.id ?? null);
+  // Event listeners and the right panel call this before the implementation below is (re)assigned.
+  const openAgentInStageImpl = useRef<(target: StageAgentTarget) => void>(() => {});
+  const openAgentInStage = useStableCallback((target: StageAgentTarget) => openAgentInStageImpl.current(target));
   // The conversation / terminal tab the person last worked in here; a preview tab never replaces it,
   // so code picked in a stage preview still defaults to the conversation it came from.
   const lastWorkTabByFolder = useRef(new Map<string, string>());
@@ -424,6 +482,12 @@ export function LocalTerminalWorkspace({
   useEffect(() => {
     const onOpenSwarm = (event: Event) => {
       const detail = (event as CustomEvent<{ swarmId?: string; memberId?: string }>).detail ?? {};
+      // A member's session opens as a center-stage tab next to its coordinator, not in the panel.
+      if (detail.swarmId && detail.memberId) {
+        const mirror = workstreamClient.getSnapshot().snapshot?.agents.find((a) => a.swarmSessionId === detail.swarmId && a.swarmMemberId === detail.memberId);
+        openAgentInStage({ kind: 'swarm-member', swarmId: detail.swarmId, memberId: detail.memberId, workstreamId: mirror?.workstreamId ?? null });
+        return;
+      }
       navNonceRef.current += 1;
       setSwarmRequest({ ...detail, nonce: navNonceRef.current });
       changeRightTab('swarm');
@@ -440,7 +504,9 @@ export function LocalTerminalWorkspace({
       } else if (detail.path) {
         setWorkstreamNavRequest({ kind: 'doc', workstreamId, path: detail.path, heading: detail.heading ?? null, nonce });
       } else if (detail.agentId) {
-        setWorkstreamNavRequest({ kind: 'agent', workstreamId, agentId: detail.agentId, nonce });
+        const ownerId = workstreamId ?? workstreamClient.getSnapshot().snapshot?.activeWorkstreamId ?? null;
+        if (ownerId) openAgentInStage({ kind: 'workstream-agent', workstreamId: ownerId, agentId: detail.agentId });
+        return;
       } else {
         return;
       }
@@ -457,7 +523,38 @@ export function LocalTerminalWorkspace({
       window.removeEventListener(OPEN_WORKSTREAM_DOC_EVENT, onOpenWorkstream);
       window.removeEventListener(OPEN_WORKSTREAM_AGENT_EVENT, onOpenWorkstream);
     };
-  }, [changeRightTab, toggleRightPanel]);
+  }, [changeRightTab, toggleRightPanel, openAgentInStage]);
+
+  // Keep the Swarms / Workstreams behind open sub-agent tabs live while their panels are hidden.
+  const watchedTargets = watchedStageTargets(stageTabs);
+  const watchedSwarmKey = watchedTargets.swarmIds.join(',');
+  const watchedWsKey = watchedTargets.workstreamIds.join(',');
+  useEffect(() => {
+    const offs = watchedSwarmKey ? watchedSwarmKey.split(',').map((id) => swarmClient.watch(id)) : [];
+    return () => offs.forEach((off) => off());
+  }, [watchedSwarmKey]);
+  useEffect(() => {
+    const offs = watchedWsKey ? watchedWsKey.split(',').map((id) => workstreamClient.watchSpace(id)) : [];
+    return () => offs.forEach((off) => off());
+  }, [watchedWsKey]);
+
+  // Tabs of closed preview windows, closed conversations and gone or archived Workstreams disappear.
+  const liveWindowKey = windows.map((win) => win.id).join('|');
+  const liveWorkstreamKey = (workstreamSnapshot?.workstreams ?? []).filter((ws) => ws.status !== 'archived').map((ws) => ws.id).join('|');
+  useEffect(() => {
+    const ids = new Set(liveWindowKey ? liveWindowKey.split('|') : []);
+    const liveWs = new Set(liveWorkstreamKey ? liveWorkstreamKey.split('|') : []);
+    const snapshotLoaded = Boolean(workstreamClient.getSnapshot().snapshot);
+    setStageTabs((prev) => {
+      let next = pruneStageTabs(prev, (tab) => tab.kind !== 'preview' || ids.has(tab.windowId));
+      for (const key of Object.keys(next)) {
+        const ctx = parseStageContext(key);
+        if (ctx?.kind === 'window' && !ids.has(ctx.windowId)) next = forgetStageContext(next, key);
+        if (ctx?.kind === 'workstream' && snapshotLoaded && !liveWs.has(ctx.workstreamId)) next = forgetStageContext(next, key);
+      }
+      return next;
+    });
+  }, [liveWindowKey, liveWorkstreamKey, setStageTabs]);
 
   // Companion CLI terminal control can spawn worktree terminals host-side; surface them as windows.
   useEffect(() => {
@@ -548,6 +645,10 @@ export function LocalTerminalWorkspace({
   // workspace shows that project, otherwise the folder-sync effect would bounce the activation back.
   const openPreviewInStage = useStableCallback((preview: StagePreview) => {
     dismissOverlay();
+    // The preview becomes a tab of the Workstream (or conversation) it was opened from.
+    const ownerCtx = stageContext && !(stageContext.kind === 'window' && active?.type === 'file' && active.id === stageContext.windowId)
+      ? stageContext.key
+      : null;
     const owner = resolvePreviewOwner({
       rootPath: preview.rootPath,
       selectedCwd,
@@ -565,6 +666,7 @@ export function LocalTerminalWorkspace({
         toast.error('路径过长，无法在主舞台打开这个预览');
         return;
       }
+      if (ownerCtx) setStageTabs((prev) => openPreviewTab(prev, ownerCtx, id));
       // Re-assert both once the tab exists, in case a render in between restored the old folder's tab.
       showFolder();
       stage.setActiveWindow(id);
@@ -858,6 +960,148 @@ export function LocalTerminalWorkspace({
     stage.closeWindow(id);
   };
 
+  /** Shows a context's primary view: its Orchestrator (switching Workstream if needed) or its conversation. */
+  const showContextPrimary = (ctxKey: string) => {
+    const ctx = parseStageContext(ctxKey);
+    if (!ctx) return;
+    if (ctx.kind === 'window') {
+      selectTab(ctx.windowId);
+      return;
+    }
+    const latest = workstreamClient.getSnapshot().snapshot;
+    const ws = latest?.workstreams.find((item) => item.id === ctx.workstreamId);
+    if (!ws) return;
+    const win = orchestratorWindowOf(ws.id);
+    if (win?.workerId) {
+      if (latest?.activeWorkstreamId !== ws.id) void workstreamClient.setActive(ws.id);
+      openOrchestratorSession(win.workerId, ws.orchestratorCwd, win.localCliId, ws.id);
+    } else {
+      void enterOrchestrator(ws);
+    }
+  };
+
+  /** Focuses a tab of the context's strip (`null` is the pinned Orchestrator / the conversation itself). */
+  const showStageTab = (ctxKey: string, key: string | null) => {
+    const tab = key ? contextTabs(stageTabsRef.current, ctxKey).tabs.find((item) => item.key === key) : undefined;
+    setStageTabs((prev) => activateStageTab(prev, ctxKey, key));
+    if (tab?.kind === 'preview') selectTab(tab.windowId);
+    else showContextPrimary(ctxKey);
+  };
+
+  /** Closes a sub-agent or preview tab; the agent keeps running, a preview window closes. */
+  const closeStageSecondary = (ctxKey: string, key: string) => {
+    const before = contextTabs(stageTabsRef.current, ctxKey);
+    const tab = before.tabs.find((item) => item.key === key);
+    if (!tab) return;
+    const focused = resolveStageFocus(before, stageWindowStore.getSnapshot().activeWindowId);
+    const wasFocused = focused.kind !== 'primary' && focused.tab.key === key;
+    const result = closeStageTabInModel(stageTabsRef.current, ctxKey, key);
+    setStageTabs(result.state);
+    if (tab.kind === 'preview') closeTab(tab.windowId);
+    if (!wasFocused) return;
+    const next = result.activeKey ? contextTabs(result.state, ctxKey).tabs.find((item) => item.key === result.activeKey) : undefined;
+    if (next?.kind === 'preview') selectTab(next.windowId);
+    else showContextPrimary(ctxKey);
+  };
+
+  openAgentInStageImpl.current = (target: StageAgentTarget) => {
+    dismissOverlay();
+    let ctxKey: string | null = null;
+    if (target.kind === 'workstream-agent') {
+      ctxKey = workstreamContextKey(target.workstreamId);
+    } else if (target.workstreamId) {
+      ctxKey = workstreamContextKey(target.workstreamId);
+    } else {
+      // A standalone conversation's Swarm: the member opens behind that coordinator conversation.
+      const swarms = swarmClient.getSnapshot();
+      const coordinator = swarms.details[target.swarmId]?.session.coordinatorSessionId
+        ?? swarms.swarms.find((item) => item.id === target.swarmId)?.coordinatorSessionId
+        ?? null;
+      const coordWin = coordinator ? windows.find((win) => win.type === 'agent-session' && win.workerId === coordinator) : undefined;
+      if (coordWin) {
+        const owner = orchestratorWorkstreamOf(coordWin.id);
+        ctxKey = owner ? workstreamContextKey(owner) : windowContextKey(coordWin.id);
+      } else {
+        ctxKey = stageContext?.key ?? null;
+      }
+    }
+    if (!ctxKey) {
+      handleNotify('请先打开这个 Swarm 的协调对话，再查看成员会话');
+      return;
+    }
+    setStageTabs((prev) => openAgentTab(prev, ctxKey!, target));
+    showContextPrimary(ctxKey);
+  };
+
+  /** A sidebar Workstream click switches the whole stage to it and restores its last tab. */
+  const openWorkstreamFromSidebar = (sessionId: string, orchestratorCwd: string, cliId?: string, workstreamId?: string) => {
+    const hadWindow = windows.some((win) => win.type === 'agent-session' && win.workerId === sessionId);
+    openOrchestratorSession(sessionId, orchestratorCwd, cliId, workstreamId);
+    if (!workstreamId || !hadWindow) return;
+    const entry = contextTabs(stageTabsRef.current, workstreamContextKey(workstreamId));
+    const remembered = entry.tabs.find((tab) => tab.key === entry.activeKey);
+    if (remembered?.kind === 'preview' && windows.some((win) => win.id === remembered.windowId)) selectTab(remembered.windowId);
+  };
+
+  const handleWorkstreamLeft = useStableCallback(({ workstreamId, activeWorkstreamId }: WorkstreamLeftEvent) => {
+    const ctxKey = workstreamContextKey(workstreamId);
+    const wasCurrent = stageContext?.key === ctxKey;
+    setStageTabs((prev) => forgetStageContext(prev, ctxKey));
+    for (const [windowId, owner] of orchestratorWindowsRef.current) {
+      if (owner !== workstreamId) continue;
+      orchestratorWindowsRef.current.delete(windowId);
+      const win = stage.windows.find((item) => item.id === windowId);
+      if (!win) continue;
+      if (win.workerId) timelineSnapshotStore.forget(win.workerId);
+      void stageWindowStore.closeWindow(windowId);
+    }
+    if (!wasCurrent) return;
+    const nextWs = activeWorkstreamId ? workstreamClient.getSnapshot().snapshot?.workstreams.find((ws) => ws.id === activeWorkstreamId) : undefined;
+    const nextWin = nextWs ? orchestratorWindowOf(nextWs.id) : undefined;
+    if (nextWs && nextWin?.workerId) openOrchestratorSession(nextWin.workerId, nextWs.orchestratorCwd, nextWin.localCliId, nextWs.id);
+    else stage.setActiveWindow('activity-default');
+  });
+
+  const windowActionsLatest: SidebarWindowActions = {
+    rename: (id, title) => stageWindowStore.renameWindow(id, title),
+    archive: (id) => {
+      setStageTabs((prev) => forgetStageContext(prev, windowContextKey(id)));
+      stageWindowStore.setWindowArchived(id, true);
+    },
+    restore: (id) => {
+      const win = stage.windows.find((item) => item.id === id);
+      stageWindowStore.setWindowArchived(id, false);
+      if (win?.cwd) selectFolder(win.cwd);
+      stage.setActiveWindow(id);
+    },
+    remove: (id) => {
+      const win = stage.windows.find((item) => item.id === id);
+      if (!win) return;
+      if (win.type === 'agent-session' && win.workerId) {
+        const title = win.title;
+        const reportCloseFailure = (detail: string) => handleNotify(`「${title}」的会话没有正常关闭：${detail}`);
+        Promise.resolve(window.vibeMeet?.agentSessions?.close({ id: win.workerId }))
+          .then((res) => {
+            if (res && !res.ok) reportCloseFailure(res.error ?? '未知错误');
+          })
+          .catch((error: unknown) => reportCloseFailure(error instanceof Error ? error.message : String(error)));
+        timelineSnapshotStore.forget(win.workerId);
+      }
+      setStageTabs((prev) => forgetPreviewWindow(forgetStageContext(prev, windowContextKey(id)), id));
+      stageWindowStore.closeWindow(id).catch((error: unknown) => {
+        handleNotify(`删除「${win.title}」失败：${error instanceof Error ? error.message : String(error)}`);
+      });
+    },
+  };
+  const windowActionsRef = useRef(windowActionsLatest);
+  windowActionsRef.current = windowActionsLatest;
+  const sidebarWindowActions = useMemo<SidebarWindowActions>(() => ({
+    rename: (id, title) => windowActionsRef.current.rename(id, title),
+    archive: (id) => windowActionsRef.current.archive(id),
+    restore: (id) => windowActionsRef.current.restore(id),
+    remove: (id) => windowActionsRef.current.remove(id),
+  }), []);
+
   const toggleChangesPanel = () => {
     if (overlayOpen) {
       // The panel may already be open under the overlay; revealing it must not close it.
@@ -902,6 +1146,12 @@ export function LocalTerminalWorkspace({
         return;
       }
       case 'close-tab':
+        if (stageContext && stageFocus.kind !== 'primary') {
+          closeStageSecondary(stageContext.key, stageFocus.tab.key);
+          return;
+        }
+        // The pinned Orchestrator tab is never closed from the keyboard.
+        if (stageContext?.kind === 'workstream' && workstreamsOn) return;
         if (active && activeLeafId) requestClosePane(active.id, activeLeafId);
         else if (active) closeTab(active.id);
         return;
@@ -1002,6 +1252,94 @@ export function LocalTerminalWorkspace({
   const sidebarToggleLabel = `${sidebar ? '收起侧栏' : '展开侧栏'} (${formatShortcut(['Mod', 'B'])})`;
   const activeSessionId = activeIsSession ? active?.workerId : undefined;
 
+  const agentTabStatus = (target: StageAgentTarget): { label: string; title: string; status: StageStripStatus } => {
+    if (target.kind === 'swarm-member') {
+      const member = swarmState.details[target.swarmId]?.members.find((m) => m.id === target.memberId);
+      if (!member) return { label: '@成员', title: 'Swarm 成员', status: 'idle' };
+      const activity = memberActivity(member);
+      const status: StageStripStatus = activity === 'working' ? 'running' : activity === 'attention' ? (member.lastError ? 'error' : 'waiting') : 'idle';
+      return { label: `@${member.name}`, title: `Swarm 成员 @${member.name}`, status };
+    }
+    const agent = workstreamClient.spaceSnapshot(target.workstreamId)?.agents.find((a) => a.id === target.agentId);
+    const handle = agent?.handle ?? target.handle ?? target.agentId.slice(0, 8);
+    if (!agent) return { label: `@${handle}`, title: `Agent @${handle}`, status: 'idle' };
+    const status: StageStripStatus = agent.waitingOn || agent.pendingPermissions.length > 0 || agent.lastOutcomeUnknown
+      ? 'waiting'
+      : agent.status === 'running' || agent.status === 'pending' ? 'running' : agent.lastError ? 'error' : 'idle';
+    return { label: agent.title || `@${handle}`, title: `${agent.title} (@${agent.handle})`, status };
+  };
+
+  const stageWorkstream = stageContext?.kind === 'workstream'
+    ? workstreamSnapshot?.workstreams.find((ws) => ws.id === stageContext.workstreamId) ?? null
+    : null;
+  const stagePrimaryWindow = stageContext?.kind === 'window'
+    ? windows.find((win) => win.id === stageContext.windowId)
+    : stageWorkstream ? orchestratorWindowOf(stageWorkstream.id) : undefined;
+  const stageFocusKey = stageFocus.kind === 'primary' ? null : stageFocus.tab.key;
+  let customStrip: { node: ReactNode } | undefined;
+  if (workstreamsOn) {
+    let node: ReactNode = null;
+    if (stageContext?.kind === 'workstream' && stageWorkstream) {
+      const ctxKey = stageContext.key;
+      const primarySession = stagePrimaryWindow?.workerId ? agentSessions.find((item) => item.id === stagePrimaryWindow.workerId) : undefined;
+      const tabs: StageStripTab[] = stageEntry.tabs.flatMap((tab): StageStripTab[] => {
+        if (tab.kind === 'agent') return [{ key: tab.key, kind: 'agent', ...agentTabStatus(tab.target) }];
+        const win = windows.find((item) => item.id === tab.windowId);
+        return win ? [{ key: tab.key, kind: 'preview', label: win.title, title: win.title, previewWin: win }] : [];
+      });
+      node = (
+        <WorkstreamStageStrip
+          workstream={{ id: stageWorkstream.id, title: stageWorkstream.title }}
+          actions={workstreamLifecycleActions(stageWorkstream, { readOnly: Boolean(workstreamSnapshot?.readOnly) })}
+          pinnedActive={stageFocus.kind === 'primary'}
+          live={primarySession?.status === 'running' || primarySession?.status === 'starting'}
+          tabs={tabs}
+          activeKey={stageFocusKey}
+          onSelectPinned={() => showStageTab(ctxKey, null)}
+          onSelect={(key) => showStageTab(ctxKey, key)}
+          onClose={(key) => closeStageSecondary(ctxKey, key)}
+        />
+      );
+    } else if (stageContext?.kind === 'window') {
+      const ctxKey = stageContext.key;
+      if (stageFocus.kind !== 'primary') {
+        const secondaryTitle = stageFocus.kind === 'agent'
+          ? agentTabStatus(stageFocus.tab.target).title
+          : windows.find((win) => win.id === stageFocus.tab.windowId)?.title ?? '预览';
+        const focusedKey = stageFocus.tab.key;
+        node = (
+          <StageBackBar
+            backLabel={stagePrimaryWindow?.title ?? null}
+            title={secondaryTitle}
+            onBack={stagePrimaryWindow ? () => showStageTab(ctxKey, null) : null}
+            onClose={() => closeStageSecondary(ctxKey, focusedKey)}
+          />
+        );
+      } else if (stagePrimaryWindow?.type === 'file') {
+        const previewId = stagePrimaryWindow.id;
+        node = <StageBackBar backLabel={null} title={stagePrimaryWindow.title} onBack={null} onClose={() => closeTab(previewId)} />;
+      }
+    }
+    customStrip = { node };
+  }
+
+  const agentView = stageContext && stageFocus.kind === 'agent' ? (
+    <StageAgentView
+      key={stageFocus.tab.key}
+      target={stageFocus.tab.target}
+      backLabel={stageContext.kind === 'workstream'
+        ? { label: 'Orchestrator', title: '切回 Orchestrator 对话' }
+        : { label: stagePrimaryWindow?.title ?? '协调对话', title: '切回协调对话' }}
+      onBack={() => showStageTab(stageContext.key, null)}
+      onNotify={handleNotify}
+      onUpgrade={(target) => {
+        const fromKey = stageFocus.tab.key;
+        setStageTabs((prev) => upgradeAgentTab(prev, fromKey, target));
+      }}
+    />
+  ) : undefined;
+  // The Workstream row stays marked while one of its sub-agent or preview tabs is on screen.
+  const switcherSessionId = stageContext?.kind === 'workstream' && stagePrimaryWindow?.workerId ? stagePrimaryWindow.workerId : activeSessionId;
   return (
     <div
       ref={rootRef}
@@ -1059,11 +1397,13 @@ export function LocalTerminalWorkspace({
           resizeTarget={() => rootRef.current}
           onCommitWidth={commitSidebarWidth}
           switcher={{
-            onOpenOrchestrator: openOrchestratorSession,
+            onOpenOrchestrator: openWorkstreamFromSidebar,
             onCreateWorkstream: () => openNewConversation('workstream', { cwd: selectedCwd }),
             onNotify: handleNotify,
-            activeSessionId,
+            activeSessionId: switcherSessionId,
           }}
+          archivedWindows={archivedWindows}
+          windowActions={sidebarWindowActions}
           legacyImport={{
             error: legacyImportError,
             busy: legacyImportBusy,
@@ -1112,6 +1452,7 @@ export function LocalTerminalWorkspace({
         }}
         toolbarExtra={sidebar ? undefined : toolbarExtra}
         onDoubleClick={onTitlebarDoubleClick}
+        {...(customStrip ? { customStrip } : {})}
       />
       <WorkspaceRightPanelHost
         open={rightPanel}
@@ -1132,6 +1473,7 @@ export function LocalTerminalWorkspace({
         agentTargets={agentTargets}
         onAgentPromptSent={focusAgentTarget}
         onOpenPreviewInStage={openPreviewInStage}
+        onOpenAgentInStage={openAgentInStage}
       />
 
       {overlay && <div className="workspace-overlay">{overlay}</div>}
@@ -1146,6 +1488,7 @@ export function LocalTerminalWorkspace({
         terminalActions={terminalActions}
         previewActions={previewActions}
         onNotify={handleNotify}
+        agentView={agentView}
         landing={(
           <WorkspaceLanding
             folder={selectedCwd && !isInternalFolder(selectedCwd, internalCwds, directories) ? folderName(selectedCwd) : null}
@@ -1204,6 +1547,7 @@ export function LocalTerminalWorkspace({
         onLaunched={(path) => { if (path) selectFolder(path); }}
         onNotify={handleNotify}
       />
+      <WorkstreamLifecycleDialogs onNotify={handleNotify} onLeft={handleWorkstreamLeft} />
       <QuickJumpPalette
         open={quickJumpOpen}
         onOpenChange={setQuickJumpOpen}

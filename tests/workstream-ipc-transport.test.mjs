@@ -377,3 +377,20 @@ test('IPC: handoff-agent switches the CLI as the person; payloads are strict and
   const refused = await invoke('handoff-agent', { workstreamId: ws.id, agentId: dev.id, targetCli: 'pi' });
   assert.equal(refused.ok, false);
 });
+
+test('IPC: Workstream lifecycle channels are strict and act as the person', async (t) => {
+  const rt = await setup(t, { host: { closeOrchestratorSession: async () => {} } });
+  const { invoke, ws, store, root } = rt;
+  for (const channel of ['rename', 'archive', 'restore', 'delete']) assert.ok(rt.handlers.has(`workstream:${channel}`), channel);
+  for (const [channel, payload] of [['archive', { workstreamId: ws.id, role: 'orchestrator' }], ['delete', { workstreamId: ws.id, force: 'yes' }], ['rename', { workstreamId: ws.id }]]) {
+    assert.deepEqual(await invoke(channel, payload), { ok: false, error: 'Invalid IPC payload' }, channel);
+  }
+  const other = store.createWorkstream({ title: 'Other', orchestratorCwd: root });
+  assert.equal((await invoke('archive', { workstreamId: other.id })).workstream.status, 'archived');
+  assert.equal(store.getActiveWorkstreamId(), ws.id, 'archiving an inactive Workstream keeps the active one');
+  assert.equal((await invoke('restore', { workstreamId: other.id })).activeWorkstreamId, other.id);
+  const deleted = await invoke('delete', { workstreamId: other.id });
+  assert.equal(deleted.ok, true);
+  assert.equal(store.getWorkstream(other.id), undefined);
+  assert.equal(deleted.activeWorkstreamId, ws.id);
+});

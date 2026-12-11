@@ -397,6 +397,17 @@ export class VersionedSnapshotRepository<TPersisted extends { version: number }>
     this.writer?.close();
   }
 
+  /**
+   * Stops every later write without flushing, for a snapshot whose folder is about to be deleted:
+   * a pending async write is awaited so it cannot recreate the folder after removal.
+   */
+  async discard(): Promise<void> {
+    this.readOnly = true;
+    const writer = this.writer;
+    writer?.close();
+    await writer?.waitForPendingWrite().catch(() => undefined);
+  }
+
   /** Loads the primary snapshot, falling back to the backup and retained generations newest-first. */
   load(hydrate: (parsed: Partial<TPersisted>, mode: SnapshotHydrationMode) => void, options: { readOnly?: boolean } = {}): string | null {
     const filePath = this.options.resolveFile?.();

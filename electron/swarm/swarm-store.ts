@@ -146,6 +146,19 @@ export class SwarmStore {
     this.runMutation(() => this.sessions.set(session.id, session));
   }
 
+  /** Drops a Swarm session with its members and posts (the caller retired every member first). */
+  removeSession(id: string): boolean {
+    if (!this.sessions.has(id)) return false;
+    this.runMutation(() => {
+      this.sessions.delete(id);
+      for (const [memberId, member] of this.members) {
+        if (member.swarmId === id) this.members.delete(memberId);
+      }
+      this.posts.delete(id);
+    });
+    return true;
+  }
+
   getMember(id: string): SwarmMember | undefined {
     return this.members.get(id);
   }

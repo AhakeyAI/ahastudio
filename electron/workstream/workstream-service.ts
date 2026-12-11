@@ -1,8 +1,9 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import { closeSync, fstatSync, openSync, readFileSync, realpathSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, openSync, readFileSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { extname, isAbsolute, relative, sep } from 'node:path';
+import { extname, isAbsolute, relative, resolve as resolvePath, sep } from 'node:path';
 import { isWorkerPolicyCap } from '../orchestration/agent-permissions.js';
+import { assertWorkerWorktreeClean } from '../orchestration/worker-worktree-placement.js';
 import type { WorkerTimelineChange, WorkerTimelineSnapshot } from '../orchestration/worker-timeline.js';
 import type { SwarmService } from '../swarm/swarm-service.js';
 import { AskUserQueue } from './ask-user-queue.js';
@@ -314,6 +315,12 @@ export class WorkstreamService {
     return ws;
   }
 
+  /** An archived Workstream starts no new agent work until the person restores it. */
+  private assertNotArchived(ws: Workstream): void {
+    if (ws.status !== 'archived') return;
+    throw new WorkstreamError('operation_rejected', `Workstream「${ws.title}」已归档；恢复后才能继续派发工作。`, { reason: 'workstream_archived' });
+  }
+
   // Credentials (256-bit, in memory only, never persisted) ----------------------------------------
 
   private issue(record: Omit<CredentialRecord, 'token'>): CredentialRecord {
@@ -484,6 +491,7 @@ export class WorkstreamService {
   acknowledgeUnknownOutcomeByPerson(workstreamId: string, agentId: string): WorkstreamAgent {
     const target = this.store.getAgent(workstreamId, agentId);
     if (target?.lastOutcomeUnknown && target.role !== 'orchestrator') this.assertWriterStopped(target);
+    if (target && target.role !== 'orchestrator') this.assertNotArchived(this.requireWorkstream(workstreamId));
     const result = this.store.acknowledgeUnknownOutcome(workstreamId, agentId, { via: 'person' });
     if (!result.ok) throw new WorkstreamError('operation_rejected', result.message, { reason: result.code });
     if (agentId === this.requireWorkstream(workstreamId).orchestratorAgentId) this.wakeQueue.notifySessionIdle(workstreamId);
@@ -519,6 +527,7 @@ export class WorkstreamService {
   async spawnAgent(caller: WorkstreamCaller, args: Record<string, unknown>): Promise<Record<string, unknown>> {
     const ws = this.requireWorkstream(caller.workstreamId);
     this.store.assertWritable(ws.id);
+    this.assertNotArchived(ws);
     const handle = str(args.handle)?.replace(/^@/, '').toLowerCase();
     const brief = str(args.brief);
     if (!handle) throw new WorkstreamError('invalid_argument', 'SpawnAgent 需要 handle。');
@@ -691,6 +700,7 @@ export class WorkstreamService {
    */
   async sendMessage(caller: WorkstreamCaller, args: Record<string, unknown>): Promise<Record<string, unknown>> {
     const ws = this.requireWorkstream(caller.workstreamId);
+    this.assertNotArchived(ws);
     const message = typeof args.message === 'string' ? args.message.trim() : '';
     if (!message) throw new WorkstreamError('invalid_argument', 'SendMessage 需要非空 message。');
     if (message.length > 100_000) throw new WorkstreamError('invalid_argument', 'message 过长（上限 100000 字符）。');
@@ -900,6 +910,7 @@ export class WorkstreamService {
   async handoffAgent(caller: WorkstreamCaller, args: Record<string, unknown>): Promise<Record<string, unknown>> {
     const ws = this.requireWorkstream(caller.workstreamId);
     this.store.assertWritable(ws.id);
+    this.assertNotArchived(ws);
     const target = this.resolveAgent(ws.id, args.sessionId ?? args.agentId);
     if (target.role === 'orchestrator') {
       throw new WorkstreamError('operation_rejected', 'Orchestrator 的 CLI 不能热接力；它的对话就在主对话里。', { reason: 'not_handoffable' });
@@ -1030,6 +1041,7 @@ export class WorkstreamService {
   ): Record<string, unknown> {
     const found = this.runner.findPermissionRequest(requestId);
     if (!found || found.request.workstreamId !== workstreamId || found.request.agentId !== agentId) throw new WorkstreamError('not_found', `没有编号为 ${requestId} 的权限请求。`);
+    this.assertNotArchived(this.requireWorkstream(workstreamId));
     const words = via.via === 'chat' ? this.requirePersonTurnConfirmation(via.sessionId, found.request.at, '放行权限') : null;
     const result = this.runner.grantOnce(requestId, via.via, agentId);
     this.store.appendBoardEvent(workstreamId, {
@@ -1552,7 +1564,8 @@ export class WorkstreamService {
 
   // Nested Swarm --------------------------------------------------------------------------------------
 
-  startTaskSwarm(caller: WorkstreamCaller, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+  async startTaskSwarm(caller: WorkstreamCaller, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+    this.assertNotArchived(this.requireWorkstream(caller.workstreamId));
     return this.bridge.startTaskSwarm(caller, args);
   }
 
@@ -1562,6 +1575,7 @@ export class WorkstreamService {
    */
   async swarmTool(caller: WorkstreamCaller, tool: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> {
     assertWorkstreamCallWritable(this.store.isWorkstreamReadOnly(caller.workstreamId), tool, args);
+    this.assertNotArchived(this.requireWorkstream(caller.workstreamId));
     if ((caller.role === 'orchestrator' || caller.role === 'user') && tool === 'swarm' && args.action === 'grant') {
       const name = str(args.name);
       const standalone = name
@@ -1585,6 +1599,171 @@ export class WorkstreamService {
     };
   }
 
+  // Workstream lifecycle (person only) ---------------------------------------------------------------
+
+  private refuseDefaultLifecycle(ws: Workstream, verb: string): void {
+    if (ws.isDefault || this.store.getDefaultWorkstreamId() === ws.id) {
+      throw new WorkstreamError('operation_rejected', `「${ws.title}」是默认 Workstream，不能${verb}。`, { reason: 'default_workstream' });
+    }
+  }
+
+  /**
+   * Stops every standalone sub-agent process and nested Swarm member of a Workstream behind the OS
+   * exit fence (I1). The Orchestrator conversation is left alone. A stop that cannot be confirmed
+   * throws `stop_unconfirmed` and its writer fence stays closed.
+   */
+  private async stopWorkstreamWriters(ws: Workstream, label: string): Promise<void> {
+    for (const agent of this.store.listAgents(ws.id, { includeArchived: true })) {
+      if (agent.role === 'orchestrator' || agent.role === 'swarm-member') continue;
+      this.revokeAgentCredentials(agent.id);
+      await this.runner.withLifecycleHold(agent.id, label, () => this.runner.stopAgent(agent.id));
+    }
+    const swarm = this.bridge.swarm;
+    if (swarm) {
+      for (const swarmId of ws.swarmSessionIds) await swarm.suspendSwarm(swarmId);
+    }
+  }
+
+  /**
+   * Archives a Workstream: stops its sub-agents and nested Swarm members, keeps the Orchestrator
+   * conversation and every file on disk, and hands the active slot to the next active Workstream.
+   */
+  async archiveWorkstream(workstreamId: string): Promise<{ workstream: Workstream; activeWorkstreamId: string | null }> {
+    const ws = this.requireWorkstream(workstreamId);
+    this.store.assertWritable(ws.id);
+    this.refuseDefaultLifecycle(ws, '归档');
+    const previous = ws.status;
+    // Archived first, so nothing spawns or queues new work while the writers stop.
+    if (previous !== 'archived') this.store.updateWorkstream(ws.id, { status: 'archived' });
+    try {
+      await this.stopWorkstreamWriters(ws, '归档 Workstream');
+    } catch (error) {
+      if (previous !== 'archived') this.store.updateWorkstream(ws.id, { status: previous });
+      throw error;
+    }
+    if (previous !== 'archived') {
+      this.store.appendBoardEvent(ws.id, { kind: 'agent-message', from: 'user', summary: 'Workstream 已归档：运行中的子 Agent 与排队的回合已停止，恢复后可继续。' });
+    }
+    if (this.store.getActiveWorkstreamId() === ws.id) this.store.setActiveWorkstream(this.store.nextActiveWorkstreamId(ws.id));
+    return { workstream: this.requireWorkstream(ws.id), activeWorkstreamId: this.store.getActiveWorkstreamId() };
+  }
+
+  /** Restores an archived Workstream and makes it the active one. */
+  restoreWorkstream(workstreamId: string): { workstream: Workstream; activeWorkstreamId: string | null } {
+    const ws = this.requireWorkstream(workstreamId);
+    this.store.assertWritable(ws.id);
+    if (ws.status === 'archived') this.store.updateWorkstream(ws.id, { status: 'active' });
+    this.store.setActiveWorkstream(ws.id);
+    this.wakeQueue.notifySessionIdle(ws.id);
+    for (const agent of this.store.listAgents(ws.id)) {
+      if (agent.role !== 'orchestrator' && agent.role !== 'swarm-member') this.runner.pump(agent.id);
+    }
+    return { workstream: this.requireWorkstream(ws.id), activeWorkstreamId: this.store.getActiveWorkstreamId() };
+  }
+
+  /** Worktrees owned by the Workstream's sub-agents that still exist, never a bound repository root. */
+  private ownedWorktrees(ws: Workstream): string[] {
+    const norm = (p: string) => (process.platform === 'win32' ? resolvePath(p).toLowerCase() : resolvePath(p));
+    const roots = new Set(ws.repos.map((r) => norm(r.rootPath)));
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const agent of this.store.listAgents(ws.id, { includeArchived: true })) {
+      if (agent.role === 'orchestrator' || agent.archived === 'computer-deleted' || !agent.worktreePath) continue;
+      if (agent.role !== 'swarm-member' && agent.workspaceMode !== 'worktree') continue;
+      const key = norm(agent.worktreePath);
+      if (roots.has(key) || seen.has(key) || !existsSync(agent.worktreePath)) continue;
+      seen.add(key);
+      out.push(agent.worktreePath);
+    }
+    return out;
+  }
+
+  /**
+   * Deletes a Workstream for good. Refused for the default and read-only Workstreams, while any
+   * writer is still live, and (without `force`) while a sub-agent worktree holds uncommitted work.
+   * Clean worktrees are removed; dirty ones always stay on disk. Bound repositories are never touched.
+   * `beforeRemove` runs after every writer stopped (the host closes the Orchestrator conversation there).
+   */
+  async deleteWorkstream(
+    workstreamId: string,
+    opts: { force?: boolean; beforeRemove?: () => Promise<void> } = {},
+  ): Promise<{ deleted: true; activeWorkstreamId: string | null; keptWorktrees: string[] }> {
+    const ws = this.requireWorkstream(workstreamId);
+    this.store.assertWritable(ws.id);
+    this.refuseDefaultLifecycle(ws, '删除');
+    const dirty: string[] = [];
+    for (const path of this.ownedWorktrees(ws)) {
+      try {
+        await assertWorkerWorktreeClean(path);
+      } catch {
+        dirty.push(path);
+      }
+    }
+    if (dirty.length > 0 && opts.force !== true) {
+      throw new WorkstreamError(
+        'operation_rejected',
+        `有 ${dirty.length} 个 worktree 还有未提交的改动。确认后可强制删除 Workstream（这些 worktree 会保留在磁盘上）。`,
+        { reason: 'dirty_worktrees', count: dirty.length, paths: dirty },
+      );
+    }
+    const previous = ws.status;
+    if (previous !== 'archived') this.store.updateWorkstream(ws.id, { status: 'archived' });
+    try {
+      await this.stopWorkstreamWriters(ws, '删除 Workstream');
+    } catch (error) {
+      if (previous !== 'archived') this.store.updateWorkstream(ws.id, { status: previous });
+      throw error;
+    }
+    const agents = this.store.listAgents(ws.id, { includeArchived: true }).filter((a) => a.role !== 'orchestrator');
+    const live = agents.filter((a) => this.runner.hasLiveWriter(a.id));
+    if (live.length > 0) {
+      if (previous !== 'archived') this.store.updateWorkstream(ws.id, { status: previous });
+      throw new WorkstreamError(
+        'operation_rejected',
+        `${live.map((a) => `@${a.handle}`).join('、')} 的进程还没有确认退出，不能删除 Workstream；请稍后再试。`,
+        { reason: 'writer_still_running' },
+      );
+    }
+    const kept = new Set(dirty);
+    for (const agent of agents) {
+      if (agent.role === 'swarm-member' || agent.archived === 'computer-deleted' || !agent.worktreePath || kept.has(agent.worktreePath)) continue;
+      try {
+        await this.runner.removeWorkspace(ws, agent);
+      } catch {
+        if (existsSync(agent.worktreePath)) kept.add(agent.worktreePath);
+      }
+    }
+    const swarm = this.bridge.swarm;
+    if (swarm) {
+      for (const swarmId of ws.swarmSessionIds) {
+        if (!swarm.store.getSession(swarmId)) continue;
+        for (const member of swarm.store.listMembers(swarmId)) {
+          if (member.state === 'killed' || member.roleKind !== 'member') continue;
+          try {
+            // Clean worktrees go as on a normal kill; a dirty one makes kill throw and is kept.
+            await swarm.killMember(swarmId, member.name, { force: false });
+          } catch {
+            await swarm.retireMember(member, 'killed');
+          }
+          if (member.worktreePath && existsSync(member.worktreePath)) kept.add(member.worktreePath);
+        }
+        // Every member is retired now; drop the nested Swarm so swarm-state.json keeps no orphan.
+        await swarm.removeSession(swarmId);
+      }
+    }
+    await opts.beforeRemove?.();
+    for (const agent of agents) this.revokeAgentCredentials(agent.id);
+    for (const [key, record] of this.credentials) {
+      if (record.workstreamId === ws.id) this.credentials.delete(key);
+    }
+    this.orchestratorKeys.delete(ws.id);
+    this.userKeys.delete(ws.id);
+    this.wakeQueue.forget(ws.id);
+    this.tasks.invalidate(ws.id);
+    await this.space.forget?.(ws.id);
+    const { activeWorkstreamId } = await this.store.removeWorkstream(ws.id);
+    return { deleted: true, activeWorkstreamId, keptWorktrees: [...kept] };
+  }
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;

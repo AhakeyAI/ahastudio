@@ -1213,6 +1213,8 @@ export interface PersistedWorkspaceState {
     activeLeafId?: string;
     splitTree?: PersistedPaneLayoutNode;
     panes?: Record<string, PersistedPaneMeta>;
+    archived?: boolean;
+    archivedAt?: string;
   }>;
   activeWindowId: string | null;
 }
@@ -1596,6 +1598,11 @@ export interface WorkstreamEvent {
   entityId?: string;
 }
 
+/** `workstream:delete`: a refusal keeps its code and data (`dirty_worktrees` lists the paths). */
+export type WorkstreamDeleteResult =
+  | { ok: true; deleted: true; activeWorkstreamId: string | null; keptWorktrees: string[] }
+  | { ok: false; error: string; disabled?: boolean; code?: string; data?: { reason?: string; count?: number; paths?: string[] } & Record<string, unknown> };
+
 export type WorkstreamResult<T = Record<string, never>> = Promise<({ ok: true } & T) | { ok: false; error: string; disabled?: boolean }>;
 
 export interface WorkstreamApi {
@@ -1604,6 +1611,10 @@ export interface WorkstreamApi {
   boardSince: (opts: { workstreamId: string; since: number; limit: number; channel?: string }) => WorkstreamResult<{ headSeq: number; events: WorkstreamBoardEvent[] }>;
   agentTimeline: (opts: { workstreamId: string; agentId: string }) => WorkstreamResult<{ timeline: WorkerTimelineSnapshot | null }>;
   createWorkstream: (opts: { title: string; goal: string; repoPaths: string[]; cliId?: string }) => WorkstreamResult<{ workstream: Workstream }>;
+  renameWorkstream?: (opts: { workstreamId: string; title: string }) => WorkstreamResult<{ workstream: Workstream }>;
+  archiveWorkstream?: (opts: { workstreamId: string }) => WorkstreamResult<{ workstream: Workstream; activeWorkstreamId: string | null }>;
+  restoreWorkstream?: (opts: { workstreamId: string }) => WorkstreamResult<{ workstream: Workstream; activeWorkstreamId: string | null }>;
+  deleteWorkstream?: (opts: { workstreamId: string; force?: boolean }) => Promise<WorkstreamDeleteResult>;
   bindRepo: (opts: { workstreamId: string; repoPath: string; label?: string }) => WorkstreamResult<{ repo: WorkstreamRepoBinding }>;
   unbindRepo: (opts: { workstreamId: string; repoId: string }) => WorkstreamResult<{ removed: boolean }>;
   importLegacy: (opts: { directories: string[] }) => WorkstreamResult<{ workstreamId: string; imported: string[]; skipped: string[] }>;

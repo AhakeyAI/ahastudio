@@ -8,6 +8,7 @@ import {
   readdirSync,
   readFileSync,
   renameSync,
+  rmSync,
   writeSync,
 } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
@@ -698,6 +699,51 @@ export class WorkstreamStore {
     return clone(workstream);
   }
 
+  /** The first non-archived Workstream in index order other than `excludeId`, or null. */
+  nextActiveWorkstreamId(excludeId?: string): string | null {
+    for (const id of this.index.workstreamIds) {
+      if (id === excludeId) continue;
+      const state = this.entries.get(id)?.state;
+      if (state && state.workstream.status !== 'archived') return id;
+    }
+    return null;
+  }
+
+  /**
+   * Removes a Workstream from the index and deletes `<root>/<id>` (its state, board, tasks and
+   * Shared File Space). The caller stops every writer first; repositories and worktrees are never
+   * touched here. The default Workstream cannot be removed.
+   */
+  async removeWorkstream(workstreamId: string): Promise<{ activeWorkstreamId: string | null }> {
+    const entry = this.writableEntry(workstreamId);
+    if (entry.state.workstream.isDefault || this.index.defaultWorkstreamId === workstreamId) {
+      throw new WorkstreamError('operation_rejected', `「${entry.state.workstream.title}」是默认 Workstream，不能删除。`, { reason: 'default_workstream' });
+    }
+    await entry.repo.discard();
+    this.entries.delete(workstreamId);
+    // Rename first: load() adopts any folder named like a Workstream id, so a crash before the index
+    // write must not leave one behind. A tombstone name is never adopted and is removed right after.
+    const tombstone = `${entry.dir}.deleted-${this.now()}`;
+    let doomed = entry.dir;
+    if (existsSync(entry.dir)) {
+      try {
+        renameSync(entry.dir, tombstone);
+        doomed = tombstone;
+      } catch (error) {
+        console.warn(`[workstream] could not rename ${entry.dir} before deletion:`, error);
+      }
+    }
+    this.indexRepo.runMutation(() => {
+      this.index.workstreamIds = this.index.workstreamIds.filter((id) => id !== workstreamId);
+      if (this.index.activeWorkstreamId === workstreamId) this.index.activeWorkstreamId = this.nextActiveWorkstreamId(workstreamId);
+      this.indexRepo.persist();
+    });
+    this.indexRepo.flushSync();
+    rmSync(doomed, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+    this.notifyChanged(workstreamId, 'workstream:deleted');
+    return { activeWorkstreamId: this.index.activeWorkstreamId };
+  }
+
   private findDefaultWorkstream(): WorkstreamMutableState | undefined {
     const indexed = this.index.defaultWorkstreamId ? this.entries.get(this.index.defaultWorkstreamId)?.state : undefined;
     return indexed ?? [...this.entries.values()].find((e) => e.state?.workstream.isDefault)?.state ?? undefined;
@@ -1085,7 +1131,9 @@ export class WorkstreamStore {
 
   /** True while the Orchestrator's own outcome is unknown: all system wakes for the Workstream pause. */
   isWakeSuspended(workstreamId: string): boolean {
-    const state = this.requireEntry(workstreamId).state;
+    const state = this.entries.get(workstreamId)?.state;
+    // A deleted or archived Workstream takes no system turns either.
+    if (!state || state.workstream.status === 'archived') return true;
     return state.agents.get(state.workstream.orchestratorAgentId)?.lastOutcomeUnknown === true;
   }
 
