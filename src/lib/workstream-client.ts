@@ -1,6 +1,6 @@
 import { createContext } from 'react';
 import { getWorkstreamTransport, workstreamAvailable, type WorkstreamTransport } from './workstream-transport';
-import type { WorkstreamSnapshot, WorkstreamTask } from '../types';
+import type { OrchestratorRolloverMode, WorkstreamSnapshot, WorkstreamTask } from '../types';
 
 export interface WorkstreamClientState {
   /** False until the first snapshot attempt finished. */
@@ -244,6 +244,15 @@ export class WorkstreamClient {
     if (this.wanted === workstreamId && this.state.snapshot?.activeWorkstreamId !== workstreamId) {
       await this.refresh();
     }
+    return res.ok ? null : res.error;
+  }
+
+  /**
+   * Compacts the Orchestrator's context or rolls it over onto a fresh thread (W3a). Returns null on
+   * success, else the host's reason.
+   */
+  async rolloverOrchestrator(workstreamId: string, mode: OrchestratorRolloverMode): Promise<string | null> {
+    const res = await this.transport().rolloverOrchestrator({ workstreamId, mode });
     return res.ok ? null : res.error;
   }
 

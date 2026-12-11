@@ -13,8 +13,9 @@ import type { CodexModelOption } from './codex-catalog.js';
 import { approvalToolName } from './headless-workers.js';
 import type {
   AgentGoalAction, AgentProvider, AgentQuestion, AgentRuntimeRequest, AgentRuntimeResponse, AgentSessionDriver,
-  AgentSessionEvents, AgentSessionGoal, AgentSessionPolicy, AgentTurnAttachment, TurnDelivery,
+  AgentSessionEvents, AgentSessionGoal, AgentSessionPolicy, AgentTurnAttachment, SessionContextUsage, TurnDelivery,
 } from './agent-session-driver.js';
+import { contextUsageFromSample } from './context-watermark.js';
 import {
   WorkerTimeline, type WorkerTimelineApprovalPresentation, type WorkerTimelineChange, type WorkerTimelineSnapshot,
 } from './worker-timeline.js';
@@ -69,7 +70,25 @@ export interface AgentSessionInfo {
   queuePaused: boolean;
   /** Active or paused goal set via `/goal` on the provider thread, if any. */
   goal: AgentSessionGoal | null;
+  /**
+   * Current context-window occupancy of the provider thread (transient, never persisted). Null
+   * when the driver or model gives no window, on a fresh thread, and while a compaction settles.
+   */
+  contextUsage: SessionContextUsage | null;
   createdAt: number;
+}
+
+/** What the Workstream rollover controller reads before it may start a maintenance turn. */
+export interface SessionMaintenanceState {
+  contextUsage: SessionContextUsage | null;
+  /** Completed turns other than `/compact` since this process started (cooldown clock). */
+  regularTurns: number;
+  /** The driver can compact this conversation now (it has a thread with turns to compact). */
+  supportsCompact: boolean;
+  /** Idle for a system turn: no turn, request, question, queued message or terminal handoff. */
+  idle: boolean;
+  /** A one-shot prefix is armed for the next accepted turn. */
+  prefixArmed: boolean;
 }
 
 export interface SessionHandoff {
@@ -107,7 +126,7 @@ type MessageInput = {
 
 // The queue lives only as long as the process: after a restart nothing is sent on its own.
 // Capabilities are recomputed from the driver on load; older files have no provider or handoff.
-type SavedSession = Omit<AgentSessionInfo, 'status' | 'lastTurnStatus' | 'error' | 'pendingQuestions' | 'queued' | 'queuePaused' | 'goal' | 'capabilities' | 'provider' | 'handoff' | 'permission' | 'effectivePermission' | 'autoReviewDenial'>
+type SavedSession = Omit<AgentSessionInfo, 'status' | 'lastTurnStatus' | 'error' | 'pendingQuestions' | 'queued' | 'queuePaused' | 'goal' | 'capabilities' | 'provider' | 'handoff' | 'permission' | 'effectivePermission' | 'autoReviewDenial' | 'contextUsage'>
   & { provider?: unknown; handoff?: { ptyId?: unknown; at?: unknown } | null; permission?: unknown; timeline: WorkerTimelineSnapshot };
 
 interface PendingRequest {
@@ -144,6 +163,12 @@ interface Session {
   turnSubmittedAt?: number;
   /** The Workstream the live process was launched to orchestrate (its MCP server), if any. */
   launchedWorkstreamId?: string | null;
+  /** Built and prepended to the provider prompt of the next accepted turn only (display stays clean). */
+  nextTurnPrefix?: (() => string) | null;
+  /** A maintenance step (compact / rollover) owns the session: no idle signal or system wake meanwhile. */
+  holdIdle?: boolean;
+  /** Completed non-`/compact` turns, the cooldown clock of automatic maintenance. */
+  regularTurns: number;
 }
 
 export interface AgentSessionManagerDependencies {
@@ -296,7 +321,7 @@ export class AgentSessionManager {
       ...sessionPermission(provider, input), network: capabilities.network && (input.network ?? false),
       ...(owner ? { workstreamId: owner, sessionRole: input.sessionRole ?? 'standalone' } : {}),
       providerSessionId: null, status: 'starting', error: null, pendingQuestions: [],
-      queued: [], queuePaused: false, goal: null, createdAt: this.now(),
+      queued: [], queuePaused: false, goal: null, contextUsage: null, createdAt: this.now(),
     };
     const session = this.track(info);
     this.sessionsChanged();
@@ -322,7 +347,7 @@ export class AgentSessionManager {
       model: input.model ?? null, effort: input.effort ?? null, ...sessionPermission('codex', { policy: input.policy }), network: false,
       ...(this.ownerFor(undefined) ? { workstreamId: this.ownerFor(undefined), sessionRole: 'standalone' as const } : {}),
       providerSessionId: input.providerSessionId, status: 'suspended', error: null,
-      pendingQuestions: [], queued: [], queuePaused: false, goal: null, createdAt: this.now(),
+      pendingQuestions: [], queued: [], queuePaused: false, goal: null, contextUsage: null, createdAt: this.now(),
     };
     const session = this.track(info, input.timeline(id));
     // The stored thread exists at the provider, so it is rejoined even if no turn replayed.
@@ -375,6 +400,7 @@ export class AgentSessionManager {
       if (input.model) info.model = input.model;
       if (input.effort !== undefined) info.effort = input.effort;
       info.goal = null;
+      info.contextUsage = null;
       session.hasTurns = false;
       if (info.title) session.unsyncedName = info.title;
       if (session.driver?.alive) {
@@ -646,10 +672,21 @@ export class AgentSessionManager {
     },
     origin?: 'system',
     display?: { prompt?: string; commandKind?: 'compact' | 'goal' },
+    options?: { skipPrefix?: boolean },
   ): Promise<TurnDelivery> {
     const { info, timeline } = session;
     const driver = session.driver!;
     const turnKey = `${info.id}:${++session.turns}`;
+    const armedPrefix = options?.skipPrefix ? null : session.nextTurnPrefix ?? null;
+    let prefix = '';
+    if (armedPrefix) {
+      try {
+        prefix = armedPrefix().trim();
+      } catch (error) {
+        console.warn('[agent-sessions] next-turn prefix failed:', error);
+      }
+    }
+    const providerPrompt = prefix ? `${prefix}\n\n${text}` : text;
     const attachments = input.attachments ?? [];
     const previousPolicy = info.policy;
     const previousPermission = info.permission;
@@ -676,7 +713,7 @@ export class AgentSessionManager {
     });
     this.sessionsChanged();
     const delivery = await driver.startTurn({
-      turnKey, prompt: text, ...(attachments.length ? { attachments } : {}),
+      turnKey, prompt: providerPrompt, ...(attachments.length ? { attachments } : {}),
       effort: input.effort !== undefined ? input.effort : info.effort,
       ...(input.model && input.model !== info.model ? { model: input.model } : {}),
       ...(needsPermissionSync ? { policy: info.policy, permission: info.permission, executionScope: 'direct' as const } : {}),
@@ -684,6 +721,8 @@ export class AgentSessionManager {
     });
     if (delivery.status === 'accepted') {
       session.hasTurns = true;
+      // One-shot: consumed only by a turn the provider took (a re-armed prefix stays for the next one).
+      if (armedPrefix && session.nextTurnPrefix === armedPrefix) session.nextTurnPrefix = null;
       if (driver.sessionId) info.providerSessionId = driver.sessionId;
       if (driver.runningPermissionMode) info.effectivePermission = driver.runningPermissionMode();
       if (driver.provider !== 'codex') {
@@ -717,17 +756,21 @@ export class AgentSessionManager {
     return delivery;
   }
 
-  private async startCompactTurn(session: Session): Promise<TurnDelivery> {
+  private async startCompactTurn(session: Session, origin?: 'system'): Promise<TurnDelivery> {
     const { info, timeline } = session;
     const driver = session.driver!;
     const turnKey = `${info.id}:${++session.turns}`;
     info.error = null;
     info.lastTurnStatus = null;
     info.status = 'running';
-    timeline.beginTurn({ dispatchId: turnKey, prompt: '/compact', commandKind: 'compact' });
+    // The pre-compact reading is stale from here on; the next regular turn measures again.
+    const previousUsage = info.contextUsage;
+    info.contextUsage = null;
+    timeline.beginTurn({ dispatchId: turnKey, prompt: '/compact', commandKind: 'compact', ...(origin ? { origin } : {}) });
     this.sessionsChanged();
     const delivery = await driver.compactThread!(turnKey);
     if (delivery.status !== 'accepted') {
+      if (delivery.status === 'not_accepted' && info.contextUsage === null) info.contextUsage = previousUsage;
       timeline.endActiveTurn('failed', delivery.reason);
       if (delivery.status === 'unknown_acceptance') {
         info.error = delivery.reason;
@@ -895,7 +938,7 @@ export class AgentSessionManager {
     const session = this.sessions.get(id);
     if (!session || !(session.info.swarmId || this.orchestratorOf(session.info)) || session.info.handoff) return false;
     const { info, driver } = session;
-    return info.status === 'idle' && Boolean(driver?.alive) && !driver?.busy && session.requests.size === 0 &&
+    return !session.holdIdle && info.status === 'idle' && Boolean(driver?.alive) && !driver?.busy && session.requests.size === 0 &&
       !(info.queued.length && !info.queuePaused);
   }
 
@@ -912,8 +955,132 @@ export class AgentSessionManager {
     const session = this.sessions.get(id);
     if (!session) return false;
     const { info, driver } = session;
-    return info.status === 'running' || info.status === 'starting' || Boolean(driver?.busy) || session.requests.size > 0 ||
+    return Boolean(session.holdIdle) || info.status === 'running' || info.status === 'starting' || Boolean(driver?.busy) || session.requests.size > 0 ||
       Boolean(info.queued.length && !info.queuePaused) || Boolean(info.handoff);
+  }
+
+  /** Maintenance facts of a session for the Workstream rollover controller (null: unknown session). */
+  maintenanceState(id: string): SessionMaintenanceState | null {
+    const session = this.sessions.get(id);
+    if (!session) return null;
+    const { info, driver } = session;
+    return {
+      contextUsage: info.contextUsage ? { ...info.contextUsage } : null,
+      regularTurns: session.regularTurns,
+      supportsCompact: info.capabilities.compact && session.hasTurns && (!driver?.alive || Boolean(driver.compactThread)),
+      idle: this.sessionIdle(id) && info.queued.length === 0 && info.pendingQuestions.length === 0,
+      prefixArmed: Boolean(session.nextTurnPrefix),
+    };
+  }
+
+  /**
+   * Arms (or with null clears) a one-shot prefix built when the next turn starts and prepended to
+   * that turn's provider prompt only. It is consumed only when the provider accepts the turn.
+   */
+  armNextTurnPrefix(id: string, build: (() => string) | null): boolean {
+    const session = this.sessions.get(id);
+    if (!session) return false;
+    session.nextTurnPrefix = build;
+    return true;
+  }
+
+  /** Why the session cannot take a maintenance step now, or null when it can. */
+  private maintenanceRefusal(session: Session): string | null {
+    const { info } = session;
+    if (info.handoff) return '这个会话正在终端中继续，回到这里后才能维护上下文';
+    if (info.status === 'closed') return '会话已结束';
+    if (session.holdIdle) return '正在维护上下文，请稍候';
+    if (info.status === 'running' || info.status === 'starting' || session.driver?.busy) return '当前有进行中的回合，请等本轮结束后再操作';
+    if (session.requests.size > 0 || info.pendingQuestions.length > 0) return '会话正在等待批准或回答，请先处理后再操作';
+    if (info.queued.length > 0) return '还有排队的消息，请等它们发出后再操作';
+    return null;
+  }
+
+  /**
+   * Starts a system `/compact` turn on an idle conversation (a suspended one is resumed onto its own
+   * thread first). Never counts as the person's message.
+   */
+  async compactSession(id: string): Promise<TurnDelivery> {
+    const session = this.sessions.get(id);
+    if (!session) return { status: 'not_accepted', reason: '会话不存在' };
+    const { info } = session;
+    const refusal = this.maintenanceRefusal(session);
+    if (refusal) return { status: 'not_accepted', reason: refusal };
+    if (!info.capabilities.compact) return { status: 'not_accepted', reason: '当前会话不支持压缩上下文' };
+    if (!session.hasTurns) return { status: 'not_accepted', reason: '还没有可压缩的对话记录' };
+    if (this.resumable(session)) {
+      session.holdIdle = true;
+      try {
+        await this.connect(session, true);
+      } finally {
+        session.holdIdle = false;
+      }
+    }
+    const driver = session.driver;
+    if (!driver?.alive || info.status !== 'idle' || driver.busy || session.requests.size > 0 || info.queued.length > 0) {
+      // Idle signals were held during the resume: release what waited on them.
+      if (!this.drainQueue(session)) this.coordinatorSettled(session);
+      return { status: 'not_accepted', reason: info.error ?? `Session is ${info.status}` };
+    }
+    if (!driver.compactThread) return { status: 'not_accepted', reason: '当前会话不支持压缩上下文' };
+    return this.startCompactTurn(session, 'system');
+  }
+
+  /**
+   * Stateless rollover: replaces the provider thread with a fresh one (same session id, same
+   * timeline) and starts a system turn with `prompt`, showing `displayPrompt` in the timeline.
+   * No idle signal or system wake can slip in between the fresh thread and that turn. If the fresh
+   * thread cannot start, the old thread stays resumable. Never counts as the person's message.
+   */
+  async rolloverSession(id: string, prompt: string, options: { displayPrompt?: string } = {}): Promise<TurnDelivery> {
+    const session = this.sessions.get(id);
+    const text = prompt.trim();
+    if (!session) return { status: 'not_accepted', reason: '会话不存在' };
+    if (!text) return { status: 'not_accepted', reason: 'Nothing to deliver' };
+    const refusal = this.maintenanceRefusal(session);
+    if (refusal) return { status: 'not_accepted', reason: refusal };
+    const { info } = session;
+    const previous = {
+      hasTurns: session.hasTurns, providerSessionId: info.providerSessionId, goal: info.goal, usage: info.contextUsage, prefix: session.nextTurnPrefix ?? null,
+    };
+    session.holdIdle = true;
+    try {
+      info.goal = null;
+      info.contextUsage = null;
+      session.nextTurnPrefix = null;
+      session.hasTurns = false;
+      if (info.title) session.unsyncedName = info.title;
+      if (session.driver?.alive) {
+        const driver = session.driver;
+        session.generation++;
+        session.driver = null;
+        info.status = 'starting';
+        this.sessionsChanged();
+        await driver.close();
+      }
+      await this.connect(session, false);
+    } finally {
+      session.holdIdle = false;
+    }
+    if ((info.status as AgentSessionStatus) !== 'idle' || !session.driver?.alive) {
+      // The old thread was never replaced at the provider: keep it resumable.
+      session.hasTurns = previous.hasTurns;
+      info.providerSessionId = previous.providerSessionId;
+      info.goal = previous.goal;
+      info.contextUsage = previous.usage;
+      session.nextTurnPrefix = previous.prefix;
+      this.sessionsChanged();
+      if (!this.drainQueue(session)) this.coordinatorSettled(session);
+      return { status: 'not_accepted', reason: info.error ?? '无法开启新上下文' };
+    }
+    session.turnSubmittedAt = undefined;
+    const delivery = await this.startTurn(
+      session, text, { freshContext: true }, 'system', { prompt: options.displayPrompt?.trim() || text }, { skipPrefix: true },
+    );
+    // The fresh thread is already in place: whatever turn comes next must carry the briefing.
+    if (delivery.status !== 'accepted') session.nextTurnPrefix = () => text;
+    else if (session.unsyncedName) void this.syncName(session);
+    return delivery;
   }
 
   /**
@@ -1157,7 +1324,7 @@ export class AgentSessionManager {
 
   private track(info: AgentSessionInfo, initial?: WorkerTimelineSnapshot): Session {
     const session: Session = {
-      info, driver: null, requests: new Map(), generation: 0, launchedPolicy: null, unsyncedName: null,
+      info, driver: null, requests: new Map(), generation: 0, launchedPolicy: null, unsyncedName: null, regularTurns: 0,
       turns: initial?.turns.length ?? 0,
       // A turn that never reached the provider ends failed with no turn id and no output.
       hasTurns: initial?.turns.some((turn) => turn.status !== 'failed' || turn.turnId !== null || turn.items.length > 0) ?? false,
@@ -1358,6 +1525,7 @@ export class AgentSessionManager {
   }
 
   private coordinatorSettled(session: Session): void {
+    if (session.holdIdle) return;
     const idle = session.info.status === 'idle';
     if (idle && (session.info.swarmId || this.orchestratorOf(session.info))) this.deps.onSessionIdle?.(session.info.id);
     if (session.info.swarmId && idle) this.deps.onSwarmCoordinatorIdle?.(session.info.id);
@@ -1370,6 +1538,14 @@ export class AgentSessionManager {
       onTurnStarted: () => {},
       onTimeline: (turnKey, event) => {
         if (current() && timeline.activeTurn?.dispatchId === turnKey) timeline.apply(event);
+      },
+      onContextUsage: (sample) => {
+        // A compaction's own samples describe the old window; the next regular turn measures again.
+        if (!current() || timeline.activeTurn?.commandKind === 'compact') return;
+        const usage = contextUsageFromSample(info.provider, info.model, sample, this.now);
+        if (!usage) return;
+        info.contextUsage = usage;
+        this.sessionsChanged();
       },
       onGoalChanged: (goal) => {
         if (!current()) return;
@@ -1399,6 +1575,8 @@ export class AgentSessionManager {
           info.model = session.driver.effectiveModel;
           timeline.setMeta({ model: info.model });
         }
+        if (timeline.activeTurn?.commandKind === 'compact') info.contextUsage = null;
+        else session.regularTurns++;
         const turnStatus: 'completed' | 'interrupted' | 'failed' = result.stopReason === 'interrupted'
           ? 'interrupted'
           : (result.stopReason === 'completed' && !result.error) ? 'completed' : 'failed';
@@ -1538,7 +1716,7 @@ export class AgentSessionManager {
         swarmId: capabilities.orchestration && typeof rest.swarmId === 'string' && role !== 'orchestrator' ? rest.swarmId : null,
         workstreamId: owner,
         sessionRole: owner ? (role === 'orchestrator' && !capabilities.orchestration ? 'standalone' : role ?? 'standalone') : null,
-        status: 'suspended', error: null, pendingQuestions: [], queued: [], queuePaused: false, goal: null,
+        status: 'suspended', error: null, pendingQuestions: [], queued: [], queuePaused: false, goal: null, contextUsage: null,
       }, timeline);
       session.timeline.setMeta({ alive: false });
     }
@@ -1555,7 +1733,7 @@ export class AgentSessionManager {
       .map(({ info, timeline }) => {
         const {
           status: _status, lastTurnStatus: _lastTurnStatus, error: _error, pendingQuestions: _questions, queued: _queued, queuePaused: _paused, goal: _goal,
-          capabilities: _capabilities, effectivePermission: _effective, autoReviewDenial: _denial, ...rest
+          capabilities: _capabilities, effectivePermission: _effective, autoReviewDenial: _denial, contextUsage: _contextUsage, ...rest
         } = info;
         return { ...rest, timeline: timeline.archive() };
       });

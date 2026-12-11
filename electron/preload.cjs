@@ -250,6 +250,7 @@ const api = {
     answerAskUser: (opts) => ipcRenderer.invoke('workstream:answer-ask-user', opts),
     respondAgentPermission: (opts) => ipcRenderer.invoke('workstream:respond-permission', opts),
     acknowledgeUnknownOutcome: (opts) => ipcRenderer.invoke('workstream:acknowledge-unknown-outcome', opts),
+    rolloverOrchestrator: (opts) => ipcRenderer.invoke('workstream:rollover-orchestrator', opts),
     updateTaskStatus: (opts) => ipcRenderer.invoke('workstream:update-task-status', opts),
     deleteTask: (opts) => ipcRenderer.invoke('workstream:delete-task', opts),
     archiveAgent: (opts) => ipcRenderer.invoke('workstream:archive-agent', opts),

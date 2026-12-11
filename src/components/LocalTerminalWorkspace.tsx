@@ -73,6 +73,7 @@ import {
   workstreamClient,
 } from '../lib/workstream-client';
 import { getWorkstreamTransport } from '../lib/workstream-transport';
+import { ORCHESTRATOR_MAINTENANCE_STARTED, orchestratorMaintenanceBlock } from '../lib/context-watermark-model';
 import {
   LEGACY_DIRECTORIES_KEY,
   LEGACY_IMPORT_MARKER_KEY,
@@ -1298,6 +1299,20 @@ export function LocalTerminalWorkspace({
           onSelectPinned={() => showStageTab(ctxKey, null)}
           onSelect={(key) => showStageTab(ctxKey, key)}
           onClose={(key) => closeStageSecondary(ctxKey, key)}
+          maintenance={{
+            disabledReason: orchestratorMaintenanceBlock({
+              running: primarySession?.status === 'running' || primarySession?.status === 'starting',
+              readOnly: Boolean(workstreamSnapshot?.readOnly),
+              archived: stageWorkstream.status === 'archived',
+              missing: !primarySession,
+              closed: primarySession?.status === 'closed',
+            }),
+            onRun: (mode) => {
+              const workstreamId = stageWorkstream.id;
+              void workstreamClient.rolloverOrchestrator(workstreamId, mode)
+                .then((error) => handleNotify(error ?? ORCHESTRATOR_MAINTENANCE_STARTED[mode]));
+            },
+          }}
         />
       );
     } else if (stageContext?.kind === 'window') {

@@ -419,6 +419,7 @@ app.whenReady().then(async () => {
     turn: (sessionId: string) => { origin: 'person' | 'system'; startedAt: number; prompt: string } | null;
     wake: (sessionId: string, prompt: string) => Promise<import('./orchestration/agent-session-driver.js').TurnDelivery>;
     busy: (sessionId: string) => boolean;
+    maintenance: import('./workstream/workstream-rollover.js').RolloverSessionPort;
   } | null = null;
   const workstreamTimelineListeners = new Set<(change: import('./orchestration/worker-timeline.js').WorkerTimelineChange) => void>();
   const workstreamStore = workstreamsEnabled ? WorkstreamStore.forUserDataDir(() => app.getPath('userData')) : null;
@@ -443,6 +444,7 @@ app.whenReady().then(async () => {
       for (const listener of workstreamTimelineListeners) listener(change);
     },
     dormancySweepMs: 60_000,
+    orchestratorMaintenance: () => workstreamSessions?.maintenance ?? null,
   }) : null;
   const defaultOrchestratorCli = () => ['codex', 'claude', ...swarmAvailableClis()]
     .find((cli) => swarmAvailableClis().includes(cli) && canServeAsOrchestrator(cli)) ?? 'codex';
@@ -636,9 +638,17 @@ app.whenReady().then(async () => {
     turn: (sessionId) => agentSessions.activeTurnOrigin(sessionId),
     wake: (sessionId, prompt) => agentSessions.wakeSession(sessionId, prompt),
     busy: (sessionId) => agentSessions.sessionBusy(sessionId),
+    maintenance: {
+      sessionFor: (workstreamId) => orchestratorSessionFor(workstreamId),
+      state: (sessionId) => agentSessions.maintenanceState(sessionId),
+      compact: (sessionId) => agentSessions.compactSession(sessionId),
+      rollover: (sessionId, prompt, options) => agentSessions.rolloverSession(sessionId, prompt, options),
+      armNextTurnPrefix: (sessionId, build) => agentSessions.armNextTurnPrefix(sessionId, build),
+    },
   };
-  const orchestratorSessionFor = (workstreamId: string): string | null =>
-    agentSessions.list().find((info) => info.sessionRole === 'orchestrator' && info.workstreamId === workstreamId && info.status !== 'closed')?.id ?? null;
+  function orchestratorSessionFor(workstreamId: string): string | null {
+    return agentSessions.list().find((info) => info.sessionRole === 'orchestrator' && info.workstreamId === workstreamId && info.status !== 'closed')?.id ?? null;
+  }
   // Restart: each Orchestrator credential speaks for its real conversation again, and its nested Swarm
   // is rebound only when exactly one is active (old requests never go to whichever came last).
   if (workstreamService) {

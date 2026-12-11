@@ -18,6 +18,7 @@ import { openSwarmPanel } from '../lib/swarm-client';
 import { getSwarmTransport } from '../lib/swarm-transport';
 import { getWorkstreamTransport } from '../lib/workstream-transport';
 import { workstreamClient, WorkstreamScopeContext } from '../lib/workstream-client';
+import { ORCHESTRATOR_MAINTENANCE_STARTED, orchestratorMaintenanceBlock, type OrchestratorMaintenanceMode } from '../lib/context-watermark-model';
 import { activeNestedSwarmId } from '../lib/workstream-ui-model';
 import { stageWindowStore, type StageWindow } from '../lib/stage-window-store';
 import { terminalSessionStore } from '../lib/terminal-session-store';
@@ -598,6 +599,23 @@ export function AgentSessionView({
     }
   }, [sessionId, orchestratorOf, onNotify, scrollToEnd]);
   const canSwarm = caps.orchestration && Boolean(orchestratorOf ? window.vibeMeet?.workstream : window.vibeMeet?.swarm);
+  const orchestratorSpace = orchestratorOf ? workstreamClient.spaceSnapshot(orchestratorOf) : null;
+  const maintenanceBlock = orchestratorOf ? orchestratorMaintenanceBlock({
+    running,
+    readOnly: Boolean(orchestratorSpace?.readOnly),
+    archived: orchestratorSpace?.workstreams.find((ws) => ws.id === orchestratorOf)?.status === 'archived',
+    closed: info?.status === 'closed',
+  }) : null;
+  const runMaintenance = useCallback(async (mode: OrchestratorMaintenanceMode) => {
+    if (!orchestratorOf) return;
+    const error = await workstreamClient.rolloverOrchestrator(orchestratorOf, mode);
+    onNotify?.(error ?? ORCHESTRATOR_MAINTENANCE_STARTED[mode]);
+  }, [orchestratorOf, onNotify]);
+  const contextMaintenance = useMemo(() => (orchestratorOf ? {
+    disabledReason: maintenanceBlock,
+    onCompact: () => void runMaintenance('compact'),
+    onRollover: () => void runMaintenance('rollover'),
+  } : undefined), [orchestratorOf, maintenanceBlock, runMaintenance]);
 
   const slashControl = useMemo<ComposerSlashControl | undefined>(() => {
     if (!direct || !sessionId || !info || info.status === 'closed') return undefined;
@@ -820,6 +838,8 @@ export function AgentSessionView({
             {...(toolbar ? { toolbar } : {})}
             {...(slashControl ? { slash: slashControl } : {})}
             usage={usage}
+            contextUsage={info?.contextUsage ?? null}
+            {...(contextMaintenance ? { contextMaintenance } : {})}
             usageLimits={showsUsageLimits ? usageLimits : null}
             draftKey={draftKey}
             onSend={send}

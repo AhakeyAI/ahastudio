@@ -1,6 +1,7 @@
 import type {
   AgentTurnAttachment,
   AskUserQueueItem,
+  OrchestratorRolloverMode,
   SharedDocComment,
   SharedSpaceDocument,
   SwarmMode,
@@ -57,6 +58,8 @@ export interface WorkstreamTransport {
   answerAskUser(input: { workstreamId: string; askId: string; answers: AskUserQueueItem['answers'] | null }): Promise<TransportResult<{ item: AskUserQueueItem }>>;
   respondAgentPermission(input: { workstreamId: string; agentId: string; requestId: string; allow: boolean; reason?: string }): Promise<TransportResult<{ resolved: boolean }>>;
   acknowledgeUnknownOutcome(input: { workstreamId: string; agentId: string }): Promise<TransportResult<{ agent: WorkstreamAgentView }>>;
+  /** Compacts the Orchestrator's context or rolls it over onto a fresh thread (W3a). */
+  rolloverOrchestrator(input: { workstreamId: string; mode: OrchestratorRolloverMode }): Promise<TransportResult<{ mode: OrchestratorRolloverMode; accepted: true }>>;
   updateTaskStatus(input: { workstreamId: string; taskId: string; status: WorkstreamTaskStatus }): Promise<TransportResult<{ task: WorkstreamTask }>>;
   deleteTask(input: { workstreamId: string; taskId: string }): Promise<TransportResult<{ deleted: boolean }>>;
   archiveAgent(input: { workstreamId: string; agentId: string; keepWorkspace: boolean }): Promise<TransportResult<{ agent: WorkstreamAgentView }>>;
@@ -123,6 +126,7 @@ export const desktopWorkstreamTransport: WorkstreamTransport = {
   answerAskUser: via('answerAskUser'),
   respondAgentPermission: via('respondAgentPermission'),
   acknowledgeUnknownOutcome: via('acknowledgeUnknownOutcome'),
+  rolloverOrchestrator: via('rolloverOrchestrator'),
   updateTaskStatus: via('updateTaskStatus'),
   deleteTask: via('deleteTask'),
   archiveAgent: via('archiveAgent'),

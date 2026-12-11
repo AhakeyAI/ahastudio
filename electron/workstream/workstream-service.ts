@@ -27,6 +27,7 @@ import { ORCHESTRATOR_HANDLE, type WorkstreamStore } from './workstream-store.js
 import { turnStartedMs, WorkstreamSwarmBridge, type ActiveTurnOrigin } from './workstream-swarm-bridge.js';
 import { buildHandoffBrief, HANDOFF_REASON_MAX_CHARS, readHandoffGitSnapshot } from './workstream-handoff.js';
 import { paginateTranscript } from './workstream-transcript.js';
+import { WorkstreamRolloverController, type RolloverSessionPort, type WorkstreamRolloverOptions } from './workstream-rollover.js';
 import {
   WorkstreamTaskStore,
   type ListTasksPageResult,
@@ -83,6 +84,10 @@ export interface WorkstreamServiceDeps {
   /** Delays between automatic retries when a wake batch overflow cannot be saved (default 2s, 4s, 8s). */
   wakeOverflowBackoffMs?: readonly number[];
   dormancySweepMs?: number;
+  /** The Orchestrator conversations, for idle context maintenance (W3a); late-bound, null until wired. */
+  orchestratorMaintenance?: () => RolloverSessionPort | null;
+  /** Thresholds and cooldown of the automatic compact / rollover (tests). */
+  rollover?: WorkstreamRolloverOptions;
   now?: () => number;
 }
 
@@ -197,6 +202,7 @@ export class WorkstreamService {
   readonly wakeQueue: WorkstreamWakeQueue;
   readonly runner: WorkstreamAgentRunner;
   readonly bridge: WorkstreamSwarmBridge;
+  readonly rollover: WorkstreamRolloverController;
   private readonly ownsSpace: boolean;
   private readonly credentials = new Map<string, CredentialRecord>();
   private readonly orchestratorKeys = new Map<string, string>();
@@ -246,6 +252,14 @@ export class WorkstreamService {
           ? `@${agent.handle} 的消息投递结果未知（${delivery.reason}）：宿主不会重发。先 InspectAgentOutcome 核对改动，再带 ackToken 续做。`
           : `@${agent.handle} 的消息没有送达（${delivery.reason}），消息仍在排队。`,
       }),
+    });
+    this.rollover = new WorkstreamRolloverController({
+      ...deps.rollover,
+      store: this.store, tasks: this.tasks, askUser: this.askUser, space: this.space,
+      sessions: () => deps.orchestratorMaintenance?.() ?? null,
+      onSettledIdle: (workstreamId) => {
+        if (!this.closed) this.wakeQueue.notifySessionIdle(workstreamId);
+      },
     });
     this.bridge = new WorkstreamSwarmBridge({
       store: this.store,
@@ -466,9 +480,20 @@ export class WorkstreamService {
     }
   }
 
-  /** The Orchestrator conversation finished a turn: deliver queued system wakes. */
+  /**
+   * The Orchestrator conversation finished a turn: first the idle context maintenance (W3a), then
+   * the queued system wakes. A maintenance turn defers the wakes to the idle signal that follows it,
+   * so they reach the compacted or fresh thread (with the armed briefing) instead of racing it.
+   */
   notifySessionIdle(workstreamId: string): void {
+    if (this.closed) return;
+    if (this.rollover.onOrchestratorIdle(workstreamId)) return;
     this.wakeQueue.notifySessionIdle(workstreamId);
+  }
+
+  /** The person compacts the Orchestrator's context or rolls it over onto a fresh thread (W3a). */
+  async rolloverOrchestrator(workstreamId: string, mode: 'compact' | 'rollover'): Promise<{ mode: 'compact' | 'rollover'; accepted: true }> {
+    return this.rollover.runManual(workstreamId, mode);
   }
 
   /**
@@ -1759,6 +1784,7 @@ export class WorkstreamService {
     this.orchestratorKeys.delete(ws.id);
     this.userKeys.delete(ws.id);
     this.wakeQueue.forget(ws.id);
+    this.rollover.forget(ws.id);
     this.tasks.invalidate(ws.id);
     await this.space.forget?.(ws.id);
     const { activeWorkstreamId } = await this.store.removeWorkstream(ws.id);

@@ -217,8 +217,23 @@ export interface AgentSessionInfo {
   queuePaused?: boolean;
   /** Active or paused goal set via `/goal` on the provider thread, if any. */
   goal?: AgentSessionGoal | null;
+  /** Current context-window occupancy (runtime only); null or absent when unknown. */
+  contextUsage?: SessionContextUsage | null;
   createdAt: number;
 }
+
+// Mirrors SessionContextUsage in electron/orchestration/agent-session-driver.ts.
+export interface SessionContextUsage {
+  usedTokens: number;
+  contextWindow: number;
+  /** Clamped/computed ratio usedTokens / contextWindow (finite, >= 0). */
+  ratio: number;
+  updatedAt: string;
+  source: 'provider' | 'model-table';
+}
+
+/** `compact`: the provider's own `/compact`; `rollover`: a fresh thread seeded with the host briefing. */
+export type OrchestratorRolloverMode = 'compact' | 'rollover';
 
 // Mirrors QueuedMessage in electron/orchestration/agent-session-manager.ts.
 export interface AgentQueuedMessage {
@@ -1626,6 +1641,8 @@ export interface WorkstreamApi {
   answerAskUser: (opts: { workstreamId: string; askId: string; answers: Record<string, { selectedLabels: string[]; customText?: string }> | null }) => WorkstreamResult<{ item: AskUserQueueItem }>;
   respondAgentPermission: (opts: { workstreamId: string; agentId: string; requestId: string; allow: boolean; reason?: string }) => WorkstreamResult<{ resolved: boolean }>;
   acknowledgeUnknownOutcome: (opts: { workstreamId: string; agentId: string }) => WorkstreamResult<{ agent: WorkstreamAgentView }>;
+  /** Compacts the Orchestrator's context or rolls it over onto a fresh thread (W3a). */
+  rolloverOrchestrator?: (opts: { workstreamId: string; mode: OrchestratorRolloverMode }) => WorkstreamResult<{ mode: OrchestratorRolloverMode; accepted: true }>;
   updateTaskStatus: (opts: { workstreamId: string; taskId: string; status: WorkstreamTaskStatus }) => WorkstreamResult<{ task: WorkstreamTask }>;
   deleteTask: (opts: { workstreamId: string; taskId: string }) => WorkstreamResult<{ deleted: boolean }>;
   archiveAgent: (opts: { workstreamId: string; agentId: string; keepWorkspace: boolean; force?: boolean }) => WorkstreamResult<{ agent: WorkstreamAgentView }>;

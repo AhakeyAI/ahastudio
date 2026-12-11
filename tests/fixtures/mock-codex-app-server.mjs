@@ -23,6 +23,7 @@ const completed = (status, text) => {
     turnId, tokenUsage: {
       total: { inputTokens: 23 * turnNumber, outputTokens: 7 * turnNumber },
       last: { inputTokens: 11, outputTokens: 3 },
+      ...(process.env.MOCK_CODEX_CONTEXT_WINDOW ? { modelContextWindow: Number(process.env.MOCK_CODEX_CONTEXT_WINDOW) } : {}),
     },
   });
   notify('turn/completed', { turn: { id: turnId, status, error: null, items: [] } });
