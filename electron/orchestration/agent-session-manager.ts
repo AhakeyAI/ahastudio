@@ -401,6 +401,8 @@ export class AgentSessionManager {
       if (input.effort !== undefined) info.effort = input.effort;
       info.goal = null;
       info.contextUsage = null;
+      // A briefing armed for the old thread (after a compact) does not describe the new one.
+      session.nextTurnPrefix = null;
       session.hasTurns = false;
       if (info.title) session.unsyncedName = info.title;
       if (session.driver?.alive) {
@@ -1059,11 +1061,14 @@ export class AgentSessionManager {
         await driver.close();
       }
       await this.connect(session, false);
+    } catch (error) {
+      info.error = error instanceof Error ? error.message : String(error);
     } finally {
       session.holdIdle = false;
     }
     if ((info.status as AgentSessionStatus) !== 'idle' || !session.driver?.alive) {
       // The old thread was never replaced at the provider: keep it resumable.
+      if (!session.driver?.alive && (info.status === 'starting' || info.status === 'idle')) info.status = 'failed';
       session.hasTurns = previous.hasTurns;
       info.providerSessionId = previous.providerSessionId;
       info.goal = previous.goal;

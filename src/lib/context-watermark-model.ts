@@ -51,7 +51,12 @@ export function orchestratorMaintenanceBlock(state: {
   return null;
 }
 
+/** Why the Orchestrator's driver cannot compact (capabilities say so); null when it can or is unknown. */
+export function orchestratorCompactBlock(capabilities: { compact?: boolean } | null | undefined): string | null {
+  return capabilities?.compact === false ? '当前 Orchestrator 驱动不支持压缩上下文，请改用「重置上下文（注入简报）」' : null;
+}
+
 export const ORCHESTRATOR_MAINTENANCE_STARTED: Record<OrchestratorMaintenanceMode, string> = {
   compact: '已开始压缩 Orchestrator 上下文',
-  rollover: '已为 Orchestrator 开启新上下文，并带上工作流现状',
+  rollover: '已为 Orchestrator 开启新上下文，并注入工作流简报',
 };

@@ -42,8 +42,8 @@ export function WorkstreamStageStrip({
 }: {
   workstream: { id: string; title: string };
   actions: WorkstreamLifecycleActions;
-  /** Orchestrator context maintenance; omitted hides 压缩上下文 / 无损换脑. */
-  maintenance?: { disabledReason: string | null; onRun: (mode: OrchestratorMaintenanceMode) => void };
+  /** Orchestrator context maintenance; omitted hides 压缩上下文 / 重置上下文. */
+  maintenance?: { disabledReason: string | null; compactDisabledReason?: string | null; onRun: (mode: OrchestratorMaintenanceMode) => void };
   pinnedActive: boolean;
   live: boolean;
   tabs: readonly StageStripTab[];
@@ -75,13 +75,13 @@ export function WorkstreamStageStrip({
           <DropdownMenuContent align="start" className="terminal-project-menu">
             {maintenance && (
               <>
-                <DropdownMenuItem disabled={Boolean(maintenance.disabledReason)} onSelect={() => maintenance.onRun('compact')}>
+                <DropdownMenuItem disabled={Boolean(maintenance.disabledReason || maintenance.compactDisabledReason)} onSelect={() => maintenance.onRun('compact')}>
                   <Layers size={14} aria-hidden="true" />
                   压缩上下文
                 </DropdownMenuItem>
                 <DropdownMenuItem disabled={Boolean(maintenance.disabledReason)} onSelect={() => maintenance.onRun('rollover')}>
                   <Brain size={14} aria-hidden="true" />
-                  无损换脑（新上下文）
+                  重置上下文（注入简报）
                 </DropdownMenuItem>
                 <DropdownMenuSeparator />
               </>

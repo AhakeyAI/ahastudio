@@ -1129,7 +1129,13 @@ export class CodexAppServerPilot implements AgentSessionDriver {
       // Window occupancy is the latest request (`last`); `total` sums every request of the thread.
       const window = typeof tokenUsage.modelContextWindow === 'number' && tokenUsage.modelContextWindow > 0
         ? tokenUsage.modelContextWindow : null;
-      if (Object.keys(last).length > 0) this.events.onContextUsage?.({ usage: last, contextWindow: window });
+      if (Object.keys(last).length > 0) {
+        try {
+          this.events.onContextUsage?.({ usage: last, contextWindow: window });
+        } catch (error) {
+          console.warn('[codex] context usage listener failed:', error);
+        }
+      }
     }
     if (method === 'turn/diff/updated') turn.diff = string(params.diff) ?? null;
     if (method === 'turn/completed' && turnId) {

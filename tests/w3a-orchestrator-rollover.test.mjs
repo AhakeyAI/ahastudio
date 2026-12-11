@@ -139,7 +139,7 @@ test('header: hard 6 KiB UTF-8 cap with a truncation notice, never splitting a c
   assert.equal(truncateUtf8('a🙂b', 5), 'a🙂');
   assert.equal(truncateUtf8('中文', 5), '中');
   assert.equal(truncateUtf8('abc', 0), '');
-  assert.match(rolloverDisplayPrompt(header), /无损换脑/);
+  assert.match(rolloverDisplayPrompt(header), /重置上下文/);
   assert.doesNotMatch(rolloverDisplayPrompt(header), /Open tasks/);
 });
 
@@ -265,7 +265,7 @@ test('manual: refusals carry Chinese reasons; compact on a no-compact driver poi
   await assert.rejects(controllerHarness({ readOnly: true }).controller.runManual('ws_abc', 'rollover'), (e) => e.code === 'state_read_only');
   await assert.rejects(controllerHarness({ orchestrator: { lastOutcomeUnknown: true } }).controller.runManual('ws_abc', 'rollover'), /结果未知/);
   await assert.rejects(controllerHarness().controller.runManual('ws_missing', 'rollover'), (e) => e.code === 'not_found');
-  await assert.rejects(controllerHarness({ supportsCompact: false }).controller.runManual('ws_abc', 'compact'), /无损换脑/);
+  await assert.rejects(controllerHarness({ supportsCompact: false }).controller.runManual('ws_abc', 'compact'), /重置上下文（注入简报）/);
   await assert.rejects(controllerHarness({ delivery: { status: 'not_accepted', reason: '当前有进行中的回合' } }).controller.runManual('ws_abc', 'compact'), /进行中的回合/);
 
   const ok = controllerHarness({ ratio: 0.1 });
@@ -413,6 +413,88 @@ test('manager: rolloverSession starts a fresh thread with the briefing as a syst
   assert.equal(h.manager.maintenanceState(session.id).prefixArmed, false);
 });
 
+test('controller: a refused or throwing step backs off for the cooldown instead of retrying every idle', async () => {
+  const refused = controllerHarness({ ratio: 0.9, delivery: { status: 'not_accepted', reason: 'driver refused' } });
+  assert.equal(refused.controller.onOrchestratorIdle('ws_abc'), true);
+  await refused.settle();
+  assert.equal(refused.controller.onOrchestratorIdle('ws_abc'), false, 'same turn count: backed off');
+  refused.facts.regularTurns = 1;
+  assert.equal(refused.controller.onOrchestratorIdle('ws_abc'), false, 'still inside the cooldown');
+  refused.facts.regularTurns = 2;
+  assert.equal(refused.controller.onOrchestratorIdle('ws_abc'), true, 'retried after the cooldown');
+  await refused.settle();
+  assert.deepEqual(refused.calls.map((c) => c[0]), ['compact', 'compact']);
+
+  const throwing = controllerHarness({ ratio: 0.9, supportsCompact: false, delivery: () => { throw new Error('boom'); } });
+  assert.equal(throwing.controller.onOrchestratorIdle('ws_abc'), true);
+  await throwing.settle();
+  assert.deepEqual(throwing.settled, ['ws_abc']);
+  assert.equal(throwing.controller.onOrchestratorIdle('ws_abc'), false, 'a throwing rollover backs off too');
+  assert.equal(throwing.calls.length, 1);
+});
+
+test('manager: a person /new (freshContext) drops a briefing armed for the old thread', async (t) => {
+  const h = managerHarness(t);
+  const session = await orchestrator(h.manager);
+  assert.equal((await h.manager.send(session.id, { text: 'seed' })).status, 'accepted');
+  await waitFor(() => h.info(session.id).status === 'idle', { label: 'seeded' });
+  h.manager.armNextTurnPrefix(session.id, () => '[STALE COMPACT BRIEFING]');
+  assert.equal((await h.manager.send(session.id, { text: 'start over', freshContext: true })).status, 'accepted');
+  await waitFor(() => h.info(session.id).status === 'idle' && h.sent('turn/start').length === 2, { label: 'fresh turn' });
+  assert.equal(h.promptOf(h.sent('turn/start').at(-1)), 'start over');
+  assert.equal(h.manager.maintenanceState(session.id).prefixArmed, false);
+});
+
+test('manager: rolloverSession restores the old thread when close() throws or the fresh connect fails', async (t) => {
+  let failLaunch = false;
+  const h = managerHarness(t, { window: 20 });
+  const realLaunch = h.manager.deps.launch;
+  h.manager.deps.launch = (...args) => {
+    if (failLaunch) throw new Error('launch unavailable');
+    return realLaunch(...args);
+  };
+  const session = await orchestrator(h.manager);
+  assert.equal((await h.manager.send(session.id, { text: 'seed' })).status, 'accepted');
+  await waitFor(() => h.info(session.id).status === 'idle' && h.info(session.id).contextUsage, { label: 'seeded' });
+  const thread = h.info(session.id).providerSessionId;
+  const usage = h.info(session.id).contextUsage;
+  const personBefore = h.personTurns.length;
+
+  // close() throws: the same restore path as a failed connect.
+  const internal = h.manager.sessions.get(session.id);
+  const oldDriver = internal.driver;
+  const realClose = oldDriver.close.bind(oldDriver);
+  t.after(() => realClose().catch(() => {}));
+  oldDriver.close = async () => { throw new Error('close exploded'); };
+  const idlesBefore = h.idles.length;
+  const closed = await h.manager.rolloverSession(session.id, 'brief', { displayPrompt: 'x' });
+  assert.equal(closed.status, 'not_accepted');
+  assert.match(closed.reason, /close exploded/);
+  assert.equal(h.info(session.id).status, 'failed', 'never left at starting');
+  assert.equal(h.info(session.id).providerSessionId, thread);
+  assert.deepEqual(h.info(session.id).contextUsage, usage);
+  assert.equal(internal.hasTurns, true);
+  assert.equal(h.idles.length, idlesBefore, 'a failed session is not idle (no wake races it)');
+  // The pilot closes itself again when its process exits, so put the real close back first.
+  oldDriver.close = realClose;
+  await realClose();
+
+  // The old thread is resumable: a person message rejoins it.
+  assert.equal((await h.manager.send(session.id, { text: 'after failed close' })).status, 'accepted');
+  await waitFor(() => h.info(session.id).status === 'idle' && h.sent('turn/start').length === 2, { label: 'resumed' });
+  assert.ok(h.sent('thread/resume').length >= 1, 'rejoined the old thread');
+
+  // A fresh connect that fails keeps the old thread too.
+  failLaunch = true;
+  const failed = await h.manager.rolloverSession(session.id, 'brief', { displayPrompt: 'x' });
+  assert.equal(failed.status, 'not_accepted');
+  assert.match(failed.reason, /launch unavailable/);
+  assert.notEqual(h.info(session.id).status, 'starting');
+  assert.equal(h.info(session.id).providerSessionId, thread);
+  assert.equal(internal.hasTurns, true);
+  assert.ok(h.info(session.id).contextUsage, 'reading kept');
+  assert.equal(h.personTurns.length, personBefore + 1, 'only the real person message counted');
+});
 // ---------------------------------------------------------------------------------------------
 // 5. WorkstreamService wiring: maintenance before wakes, manual IPC
 // ---------------------------------------------------------------------------------------------

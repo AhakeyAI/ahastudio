@@ -357,7 +357,12 @@ export class WorkstreamRolloverController {
       delivery = { status: 'not_accepted', reason: error instanceof Error ? error.message : String(error) };
       console.warn(`[workstream] automatic ${action} failed:`, error);
     } finally {
-      if (delivery.status !== 'accepted') this.deps.onSettledIdle?.(workstreamId);
+      if (delivery.status !== 'accepted') {
+        // Back off: a driver that keeps refusing is retried only after the cooldown, not every idle.
+        if (action === 'compact') state.lastCompactAt = turns;
+        else state.lastRolloverAt = turns;
+        this.deps.onSettledIdle?.(workstreamId);
+      }
     }
     return delivery;
   }
@@ -380,14 +385,14 @@ export class WorkstreamRolloverController {
     if (state.inFlight) throw new WorkstreamError('operation_rejected', '正在维护 Orchestrator 上下文，请稍候。');
     const facts = sessions.state(sessionId);
     if (mode === 'compact' && facts && !facts.supportsCompact) {
-      throw new WorkstreamError('operation_rejected', '当前 Orchestrator 驱动不支持压缩上下文（或还没有可压缩的对话），请改用「无损换脑（新上下文）」。');
+      throw new WorkstreamError('operation_rejected', '当前 Orchestrator 驱动不支持压缩上下文（或还没有可压缩的对话），请改用「重置上下文（注入简报）」。');
     }
     state.inFlight = true;
     try {
       await this.refreshDocs(workstreamId, state);
       const delivery = await this.run(workstreamId, sessionId, state, mode, facts?.regularTurns ?? 0, sessions);
       if (delivery.status !== 'accepted') {
-        throw new WorkstreamError('operation_rejected', `${mode === 'compact' ? '压缩上下文' : '无损换脑'}未能开始：${delivery.reason}`);
+        throw new WorkstreamError('operation_rejected', `${mode === 'compact' ? '压缩上下文' : '重置上下文'}未能开始：${delivery.reason}`);
       }
       return { mode, accepted: true };
     } finally {
@@ -440,5 +445,5 @@ export class WorkstreamRolloverController {
 
 /** What the timeline shows for a rollover turn instead of the raw briefing. */
 export function rolloverDisplayPrompt(header: string): string {
-  return `[Workstream · 无损换脑] 已开启新上下文，并注入宿主生成的 Workstream 状态简报（${utf8(header)} 字节）。`;
+  return `[Workstream · 重置上下文] 已开启新上下文，并注入宿主生成的 Workstream 状态简报（${utf8(header)} 字节）。`;
 }

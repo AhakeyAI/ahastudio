@@ -18,7 +18,7 @@ import { openSwarmPanel } from '../lib/swarm-client';
 import { getSwarmTransport } from '../lib/swarm-transport';
 import { getWorkstreamTransport } from '../lib/workstream-transport';
 import { workstreamClient, WorkstreamScopeContext } from '../lib/workstream-client';
-import { ORCHESTRATOR_MAINTENANCE_STARTED, orchestratorMaintenanceBlock, type OrchestratorMaintenanceMode } from '../lib/context-watermark-model';
+import { ORCHESTRATOR_MAINTENANCE_STARTED, orchestratorCompactBlock, orchestratorMaintenanceBlock, type OrchestratorMaintenanceMode } from '../lib/context-watermark-model';
 import { activeNestedSwarmId } from '../lib/workstream-ui-model';
 import { stageWindowStore, type StageWindow } from '../lib/stage-window-store';
 import { terminalSessionStore } from '../lib/terminal-session-store';
@@ -613,9 +613,10 @@ export function AgentSessionView({
   }, [orchestratorOf, onNotify]);
   const contextMaintenance = useMemo(() => (orchestratorOf ? {
     disabledReason: maintenanceBlock,
+    compactDisabledReason: orchestratorCompactBlock(caps),
     onCompact: () => void runMaintenance('compact'),
     onRollover: () => void runMaintenance('rollover'),
-  } : undefined), [orchestratorOf, maintenanceBlock, runMaintenance]);
+  } : undefined), [orchestratorOf, maintenanceBlock, caps, runMaintenance]);
 
   const slashControl = useMemo<ComposerSlashControl | undefined>(() => {
     if (!direct || !sessionId || !info || info.status === 'closed') return undefined;

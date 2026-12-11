@@ -73,7 +73,7 @@ import {
   workstreamClient,
 } from '../lib/workstream-client';
 import { getWorkstreamTransport } from '../lib/workstream-transport';
-import { ORCHESTRATOR_MAINTENANCE_STARTED, orchestratorMaintenanceBlock } from '../lib/context-watermark-model';
+import { ORCHESTRATOR_MAINTENANCE_STARTED, orchestratorCompactBlock, orchestratorMaintenanceBlock } from '../lib/context-watermark-model';
 import {
   LEGACY_DIRECTORIES_KEY,
   LEGACY_IMPORT_MARKER_KEY,
@@ -1307,6 +1307,7 @@ export function LocalTerminalWorkspace({
               missing: !primarySession,
               closed: primarySession?.status === 'closed',
             }),
+            compactDisabledReason: orchestratorCompactBlock(primarySession?.capabilities),
             onRun: (mode) => {
               const workstreamId = stageWorkstream.id;
               void workstreamClient.rolloverOrchestrator(workstreamId, mode)

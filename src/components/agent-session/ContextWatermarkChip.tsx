@@ -7,6 +7,8 @@ import { ComposerPopover } from './ComposerPopover';
 export interface ContextMaintenanceControl {
   /** Why compacting or rolling over is unavailable right now (busy, archived, read-only). */
   disabledReason?: string | null;
+  /** Why compacting alone is unavailable (the driver cannot compact). */
+  compactDisabledReason?: string | null;
   onCompact: () => void;
   onRollover: () => void;
 }
@@ -52,8 +54,8 @@ export const ContextWatermarkChip = memo(function ContextWatermarkChip({
         <button
           type="button"
           className="asv-pop-row"
-          disabled={disabled}
-          title={maintenance.disabledReason ?? '让 Orchestrator 压缩当前对话上下文'}
+          disabled={disabled || Boolean(maintenance.compactDisabledReason)}
+          title={maintenance.disabledReason ?? maintenance.compactDisabledReason ?? '让 Orchestrator 压缩当前对话上下文'}
           onClick={() => { setOpen(false); maintenance.onCompact(); }}
         >
           <Archive size={14} aria-hidden="true" />
@@ -71,8 +73,8 @@ export const ContextWatermarkChip = memo(function ContextWatermarkChip({
         >
           <Brain size={14} aria-hidden="true" />
           <span className="asv-pop-row-main">
-            <span className="asv-pop-row-title">无损换脑（新上下文）</span>
-            <span className="asv-pop-row-desc">开新上下文，自动带上目标、任务、Agent 与文档清单</span>
+            <span className="asv-pop-row-title">重置上下文（注入简报）</span>
+            <span className="asv-pop-row-desc">开新上下文，注入目标、任务、Agent 与文档清单的简报（旧对话细节不保留）</span>
           </span>
         </button>
         {maintenance.disabledReason && <div className="asv-pop-row-desc asv-context-hint">{maintenance.disabledReason}</div>}
