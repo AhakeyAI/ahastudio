@@ -8,7 +8,6 @@ import type {
   AgentSessionPolicy,
   AgentTurnResult,
 } from '../orchestration/agent-session-driver.js';
-import { isSteerDeliveryUnknown } from '../orchestration/agent-session-driver.js';
 import { approvalToolName, headlessWorkerSupportError } from '../orchestration/headless-workers.js';
 import { OrchestrationError } from '../orchestration/orchestration-types.js';
 import { sameCeiling, samePermissionState, type AgentPermissionState, type PermissionCeiling, type WorkerPolicyCap } from '../orchestration/agent-permissions.js';
@@ -22,7 +21,7 @@ import {
   type PermissionRequestFacts,
 } from '../orchestration/permission-policy.js';
 import { WorkerTimeline, type WorkerTimelineChange, type WorkerTimelineSnapshot } from '../orchestration/worker-timeline.js';
-import { prepareWorkerWorktreePlacement, removeOwnedWorkerWorktree } from '../orchestration/worker-worktree-placement.js';
+import { prepareWorkerWorktreePlacement } from '../orchestration/worker-worktree-placement.js';
 import {
   applyPeerWakeLimit,
   canSeePost,
@@ -32,6 +31,8 @@ import {
   SWARM_NAME_PATTERN,
 } from './swarm-board.js';
 import { readTurnGitSnapshot, turnGitChanges } from '../git/worker-git.js';
+import { deliverSteer, resolveSteerTurn, startTurnClassified } from '../agent-runtime/turn-delivery.js';
+import { removeAgentWorktree } from '../agent-runtime/worktree.js';
 import { WriterFence } from '../agent-runtime/writer-fence.js';
 import { autonomyProblem, effectiveMemberPolicy, hardBoundaryProblem, memberNetwork, memberPermission, memberTier, networkBoundaryProblem, type HardBoundaryScope } from '../agent-runtime/autonomy.js';
 import { swarmApprovedTools, SWARM_REQUIRED_TOOL } from './swarm-permissions.js';
@@ -749,13 +750,13 @@ export class SwarmService {
   private async killMemberHeld(swarmIdValue: string, member: SwarmMember, opts: { force?: boolean }): Promise<void> {
     await this.stopRuntime(member.id);
     if (member.worktreePath && (opts.force === true || this.deps.autoCleanup?.() !== false)) {
-      await removeOwnedWorkerWorktree({
+      // Without force, `git branch -d` keeps a branch that holds commits nobody merged.
+      await removeAgentWorktree({
         worktreePath: member.worktreePath,
         repoRootPath: this.requireSession(swarmIdValue).repoRootPath,
         force: opts.force === true,
         deleteBranch: member.ownsBranch ? member.branch : null,
-        // Without force, `git branch -d` keeps a branch that holds commits nobody merged.
-        expectedBranchOid: opts.force ? null : member.baseCommit,
+        fallbackOid: member.baseCommit,
       });
     }
     await this.retireMember(member, 'killed');
@@ -956,11 +957,10 @@ export class SwarmService {
     if (!member || !rt || rt.turnKey === null || member.state !== 'working') return Promise.resolve('not_running');
     if (rt.stopping || this.gitHeld.has(member.id) || this.disposed) return Promise.resolve('stopping');
     if (rt.pendingRequests > 0) return Promise.resolve('permission_paused');
-    if (typeof rt.driver.steer !== 'function' || rt.driver.capabilities?.steer === false) return Promise.resolve('driver_no_steer');
-    const active = this.timelines.get(member.id)?.activeTurn;
-    if (active?.dispatchId === rt.turnKey && active.commandKind === 'compact') return Promise.resolve('turn_not_ready');
-    const turnId = rt.activeTurnId ?? (active?.dispatchId === rt.turnKey ? active.turnId : null);
-    if (!turnId || this.steering.has(member.id)) return Promise.resolve('turn_not_ready');
+    const target = resolveSteerTurn(rt, this.timelines.get(member.id)?.activeTurn);
+    if ('reason' in target) return Promise.resolve(target.reason);
+    const { turnId } = target;
+    if (this.steering.has(member.id)) return Promise.resolve('turn_not_ready');
     const caller: SwarmCaller = { swarmId: session.id, role: member.roleKind, name: member.name, memberId: member.id };
     const posts = this.store.listPosts(session.id)
       .filter((p) => p.seq <= seq && (p.seq > member.lastSeenSeq || member.pendingWakeSeqs.includes(p.seq)) && p.from !== member.name && canSeePost(p, caller, member))
@@ -983,16 +983,14 @@ export class SwarmService {
       });
     };
     const run = (async (): Promise<SteerMemberOutcome> => {
-      try {
-        await rt.driver.steer!(turnId, payload);
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        if (isSteerDeliveryUnknown(error)) {
-          // It may already be in the turn: never re-deliver it (the drivers' no-auto-resend rule).
-          try { markSeen(); } catch (mutationError) { console.warn('[swarm] could not record an unknown steer:', mutationError); }
-          console.warn(`[swarm] live steer to @${member.name} outcome unknown; not re-sent:`, message);
-          return { unknown: true, error: message };
-        }
+      const sent = await deliverSteer(rt.driver, turnId, payload);
+      if (sent.outcome === 'unknown') {
+        // It may already be in the turn: never re-deliver it (the drivers' no-auto-resend rule).
+        try { markSeen(); } catch (mutationError) { console.warn('[swarm] could not record an unknown steer:', mutationError); }
+        console.warn(`[swarm] live steer to @${member.name} outcome unknown; not re-sent:`, sent.error);
+        return { unknown: true, error: sent.error };
+      }
+      if (sent.outcome === 'rejected') {
         try {
           this.store.runMutation(() => {
             member.pendingWakeSeqs = [...new Set([...reserved, ...member.pendingWakeSeqs])].sort((a, b) => a - b);
@@ -1000,7 +998,7 @@ export class SwarmService {
         } catch (mutationError) {
           console.warn('[swarm] could not restore the wake after a refused steer:', mutationError);
         }
-        console.warn(`[swarm] live steer to @${member.name} not accepted:`, message);
+        console.warn(`[swarm] live steer to @${member.name} not accepted:`, sent.error);
         return 'steer_rejected';
       }
       try {
@@ -1209,7 +1207,8 @@ export class SwarmService {
         retry = await this.stopForRelaunch(memberId);
         return;
       }
-      const delivery = await rt.driver.startTurn({ turnKey, prompt, permission: rt.permission });
+      // A thrown start may already be with the provider: it counts as unknown, never re-sent (I4).
+      const delivery = await startTurnClassified(rt.driver, { turnKey, prompt, permission: rt.permission });
       if (delivery.status === 'accepted') {
         // Only the coordinator or the person can wake an unknown-outcome member, so this turn is their decision.
         if (member.lastOutcomeUnknown) this.store.runMutation(() => { member.lastOutcomeUnknown = false; });

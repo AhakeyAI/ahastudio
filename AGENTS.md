@@ -103,7 +103,9 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
     capabilities, secret redaction), `electron/persistence/` (`AtomicSnapshotWriter`,
     `VersionedSnapshotRepository`), and `electron/git/`.
 - `electron/agent-runtime/` — stateless sub-agent execution primitives shared by Swarm and
-  Workstreams (`autonomy.ts`: tiers under a ceiling, network, hard worktree boundaries). Golden Kernel
+  Workstreams (`autonomy.ts`: tiers under a ceiling, network, hard worktree boundaries;
+  `writer-fence.ts`: single-writer slots freed only on the OS exit; `turn-delivery.ts`: I4 turn and
+  steer delivery classification; `worktree.ts`: agent worktree removal). Golden Kernel
   allowlist only; never imports `electron/swarm/` or `electron/workstream/` and never reads a store.
   Unification plan: `docs/workstream-swarm-unification.md`.
 - `electron/swarm/` — Swarm 2.0 kernel (`swarm-service.ts`, `swarm-store.ts`, `swarm-board.ts`,

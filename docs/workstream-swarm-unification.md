@@ -1,6 +1,6 @@
 # Workstream × Swarm 运行时统一方案
 
-> **状态**：U0、U1a 已落地（`feat/runtime-unify-u0`），其余为已拍板的推进顺序。基线 `main @ 03d1b33`。
+> **状态**：U0、U1 已落地（`feat/runtime-unify-u0`），其余为已拍板的推进顺序。基线 `main @ 03d1b33`。
 
 ## 1. 目标与不做的事
 
@@ -51,8 +51,8 @@ U0 / U1 / U3 / U2 不改持久化格式，随时可止步；U4 是唯一不可�
 分片推进：
 
 - **U1a（已完成）**：`swarm-autonomy.ts` → `electron/agent-runtime/autonomy.ts`，入参改为结构化的 `CeilingSource` / `AgentCaps`，Runner 直接传 `WorkstreamAutonomyConfig` 与 agent，删除 `as unknown as SwarmSession` 强转；`check-architecture` 新增 1c' 规则与对应夹具测试。
-- **U1b**：退出栅栏 / `hasLiveWriter` / 停止状态机抽成 `agent-runtime` 原语，两侧共用。
-- **U1c**：driver 投递队列、`steer`、休眠、timeline 落盘、I4 测量与 worktree 清理。
+- **U1b（已完成）**：`agent-runtime/writer-fence.ts`（`WriterFence`）：登记、有界停止、`stop_unconfirmed` 保持栅栏、传输断开等 OS 退出、`closeAll`、`hasLiveWriter`。Runner 与 SwarmService 共用；Swarm 成员也能感知无传输通知的静默退出，被栅栏挡住的唤醒只在 OS 退出后补投，不会形成崩溃重启循环。
+- **U1c（已完成）**：`agent-runtime/turn-delivery.ts`（`startTurnClassified` 的 I4 分类、`resolveSteerTurn`、`deliverSteer`）与 `agent-runtime/worktree.ts`（`removeAgentWorktree`：按分支当前 tip 做 `git branch -d`）。Swarm 的 `startTurn` 抛错从“启动失败”改为“结果未知、不重发”，与 Runner 一致；kill 后已合并的成员分支会被清理。休眠、timeline 落盘与 I4 ackToken 测量仍是 Workstream 专有，留待 U4 合表后由同一 Runner 承担。
 
 ### U3 统一唤醒
 

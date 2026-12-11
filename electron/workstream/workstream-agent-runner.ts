@@ -8,7 +8,7 @@ import {
   type AgentDriverId,
 } from '../agent-drivers/driver-capabilities.js';
 import { launchHeadlessWorkerDriver } from '../agent-drivers/driver-registry.js';
-import { resolveBranchRefOid, runGitCommand } from '../git/git-exec.js';
+import { runGitCommand } from '../git/git-exec.js';
 import type {
   AgentRuntimeRequest,
   AgentRuntimeResponse,
@@ -18,7 +18,7 @@ import type {
   AgentTurnResult,
   TurnDelivery,
 } from '../orchestration/agent-session-driver.js';
-import { EXIT_CONFIRM_MS, isSteerDeliveryUnknown } from '../orchestration/agent-session-driver.js';
+import { EXIT_CONFIRM_MS } from '../orchestration/agent-session-driver.js';
 import { launchCodexPilot } from '../orchestration/codex-app-server-pilot.js';
 import { approvalToolName, headlessWorkerSupportError } from '../orchestration/headless-workers.js';
 import {
@@ -37,10 +37,12 @@ import {
   type WorkerTimelineEvent,
   type WorkerTimelineSnapshot,
 } from '../orchestration/worker-timeline.js';
-import { prepareWorkerWorktreePlacement, removeOwnedWorkerWorktree } from '../orchestration/worker-worktree-placement.js';
+import { prepareWorkerWorktreePlacement } from '../orchestration/worker-worktree-placement.js';
 import { isWorkerPolicyCap, samePermissionState, workerPermissionState, type AgentPermissionState, type WorkerAutonomyTier, type WorkerPolicyCap } from '../orchestration/agent-permissions.js';
 import { readTurnGitSnapshot, turnGitChanges, workerGitEnvironment } from '../git/worker-git.js';
 import { autonomyProblem, effectiveMemberPolicy, hardBoundaryProblem, memberNetwork, memberTier, networkBoundaryProblem, type HardBoundaryScope } from '../agent-runtime/autonomy.js';
+import { deliverSteer, resolveSteerTurn, startTurnClassified } from '../agent-runtime/turn-delivery.js';
+import { removeAgentWorktree } from '../agent-runtime/worktree.js';
 import { WriterFence } from '../agent-runtime/writer-fence.js';
 import { workstreamToolsForRole } from './workstream-permissions.js';
 import { ORCHESTRATOR_HANDLE, ORCHESTRATOR_FORBIDDEN_CLIS, type NewAgentInput, type WorkstreamStore } from './workstream-store.js';
@@ -501,17 +503,10 @@ export class WorkstreamAgentRunner {
     const repoRoot = this.repoRoot(workstream, agent.repoId);
     if (this.deps.removeWorktree) return this.deps.removeWorktree(agent, repoRoot);
     const deleteBranch = agent.ownsBranch ? agent.branch : null;
-    // Resolve the actual current branch HEAD instead of stale `agent.baseCommit` so clean owned branches
-    // with integrated/merged commits are deleted safely via CAS or `git branch -d` (P2-05).
-    const expectedBranchOid = deleteBranch
-      ? (await resolveBranchRefOid(repoRoot, deleteBranch) ?? agent.baseCommit)
-      : null;
-    const removed = await removeOwnedWorkerWorktree({
-      worktreePath: agent.worktreePath,
-      repoRootPath: repoRoot,
-      force: false,
-      deleteBranch,
-      expectedBranchOid,
+    // Compared against the branch's current tip (not the stale `baseCommit`), so clean owned branches
+    // with integrated/merged commits are deleted with `git branch -d` (P2-05).
+    const removed = await removeAgentWorktree({
+      worktreePath: agent.worktreePath, repoRootPath: repoRoot, deleteBranch, fallbackOid: agent.baseCommit,
     });
     if (!removed.removed && existsSync(agent.worktreePath)) {
       throw new WorkstreamError('operation_rejected', `无法删除 @${agent.handle} 的 worktree：${agent.worktreePath}`);
@@ -586,22 +581,18 @@ export class WorkstreamAgentRunner {
     if (!agent || agent.lastOutcomeUnknown) return fallback('turn_not_ready');
     if (agent.waitingOn === 'permission' || [...this.held.values()].some((h) => h.record.agentId === agentId)) return fallback('permission_paused');
     if (agent.waitingOn === 'ask-user') return fallback('waiting_on_user');
-    if (typeof rt.driver.steer !== 'function' || rt.driver.capabilities?.steer === false) return fallback('driver_no_steer');
-    const active = this.workerTimelines.get(agentId)?.activeTurn;
-    if (active?.dispatchId === rt.turnKey && active.commandKind === 'compact') return fallback('turn_not_ready');
-    const turnId = rt.activeTurnId ?? (active?.dispatchId === rt.turnKey ? active.turnId : null);
-    if (!turnId) return fallback('turn_not_ready');
+    const target = resolveSteerTurn(rt, this.workerTimelines.get(agentId)?.activeTurn);
+    if ('reason' in target) return fallback(target.reason);
+    const { turnId } = target;
     const turnKey = rt.turnKey;
-    try {
-      await rt.driver.steer(turnId, text);
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      if (isSteerDeliveryUnknown(error)) {
-        // It may already be in the turn: never queue it again (the drivers' no-auto-resend rule).
-        this.bumpTimeline(agentId, `live steer outcome unknown (${tail(message, 160)}); not re-sent`);
-        return { outcome: 'steer_unknown', error: message };
-      }
-      this.bumpTimeline(agentId, `live steer not accepted (${tail(message, 160)}); queued for the next turn`);
+    const sent = await deliverSteer(rt.driver, turnId, text);
+    if (sent.outcome === 'unknown') {
+      // It may already be in the turn: never queue it again (the drivers' no-auto-resend rule).
+      this.bumpTimeline(agentId, `live steer outcome unknown (${tail(sent.error, 160)}); not re-sent`);
+      return { outcome: 'steer_unknown', error: sent.error };
+    }
+    if (sent.outcome === 'rejected') {
+      this.bumpTimeline(agentId, `live steer not accepted (${tail(sent.error, 160)}); queued for the next turn`);
       return fallback('steer_rejected');
     }
     if (this.runtimes.get(agentId) === rt && rt.turnKey === turnKey) rt.lastActivity = this.now();
@@ -713,16 +704,8 @@ export class WorkstreamAgentRunner {
       rt.lastActivity = this.now();
       this.bumpTimeline(agentId, 'turn delivered');
       this.timelineFor(agent).beginTurn({ dispatchId: turnKey, prompt: body });
-      let delivery: TurnDelivery;
-      try {
-        delivery = await rt.driver.startTurn({ turnKey, prompt, permission: rt.permission });
-      } catch (error) {
-        // The prompt may already be with the provider: only an explicit not_accepted may be retried (I4).
-        const reason = error instanceof Error ? error.message : String(error);
-        delivery = (error as { status?: unknown } | null)?.status === 'not_accepted'
-          ? { status: 'not_accepted', reason }
-          : { status: 'unknown_acceptance', reason };
-      }
+      // The prompt may already be with the provider: only an explicit not_accepted may be retried (I4).
+      const delivery = await startTurnClassified(rt.driver, { turnKey, prompt, permission: rt.permission });
       // Only a turn the provider never took keeps the brief for the retry.
       if (handoffBrief && delivery.status !== 'not_accepted') this.pendingBriefs.delete(agentId);
       if (delivery.status === 'accepted') {
