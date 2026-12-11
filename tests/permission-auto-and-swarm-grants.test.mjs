@@ -241,17 +241,20 @@ test('review follow-ups: Codex workers distinguish auto_review vs full-access ne
   const opened = [];
   const swarmService = new SwarmService({
     store: swarmStore,
-    launchDriver: (spec) => ({
-      provider: spec.cliId, alive: true, busy: false, sessionId: `s-${spec.memberName}`,
-      exitConfirmed: Promise.resolve(),
-      async open(input) { opened.push({ name: spec.memberName, specPermission: spec.permission, openPermission: input.permission }); return `s-${spec.memberName}`; },
-      async startTurn({ turnKey }) {
-        setImmediate(() => spec.events.onTurnCompleted(turnKey, { turnId: turnKey, stopReason: 'completed', finalText: 'ok', diff: null, usage: null, error: null }));
-        return { status: 'accepted' };
-      },
-      redactText: (x) => x,
-      async close() {},
-    }),
+    launchDriver: (spec) => {
+      let markExited;
+      return {
+        provider: spec.cliId, alive: true, busy: false, sessionId: `s-${spec.memberName}`,
+        exitConfirmed: new Promise((resolve) => { markExited = resolve; }),
+        async open(input) { opened.push({ name: spec.memberName, specPermission: spec.permission, openPermission: input.permission }); return `s-${spec.memberName}`; },
+        async startTurn({ turnKey }) {
+          setImmediate(() => spec.events.onTurnCompleted(turnKey, { turnId: turnKey, stopReason: 'completed', finalText: 'ok', diff: null, usage: null, error: null }));
+          return { status: 'accepted' };
+        },
+        redactText: (x) => x,
+        async close() { markExited(); },
+      };
+    },
     endpointUrl: () => 'http://127.0.0.1:1/swarm',
     availableClis: () => ['codex', 'claude'],
     autoCleanup: () => false,

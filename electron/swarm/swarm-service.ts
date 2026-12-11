@@ -8,7 +8,7 @@ import type {
   AgentSessionPolicy,
   AgentTurnResult,
 } from '../orchestration/agent-session-driver.js';
-import { EXIT_CONFIRM_MS, isSteerDeliveryUnknown, waitForProcessExit } from '../orchestration/agent-session-driver.js';
+import { isSteerDeliveryUnknown } from '../orchestration/agent-session-driver.js';
 import { approvalToolName, headlessWorkerSupportError } from '../orchestration/headless-workers.js';
 import { OrchestrationError } from '../orchestration/orchestration-types.js';
 import { sameCeiling, samePermissionState, type AgentPermissionState, type PermissionCeiling, type WorkerPolicyCap } from '../orchestration/agent-permissions.js';
@@ -32,6 +32,7 @@ import {
   SWARM_NAME_PATTERN,
 } from './swarm-board.js';
 import { readTurnGitSnapshot, turnGitChanges } from '../git/worker-git.js';
+import { WriterFence } from '../agent-runtime/writer-fence.js';
 import { autonomyProblem, effectiveMemberPolicy, hardBoundaryProblem, memberNetwork, memberPermission, memberTier, networkBoundaryProblem, type HardBoundaryScope } from '../agent-runtime/autonomy.js';
 import { swarmApprovedTools, SWARM_REQUIRED_TOOL } from './swarm-permissions.js';
 import { buildMemberPreamble, formatPostsForPrompt } from './swarm-prompts.js';
@@ -118,7 +119,8 @@ export interface AddMemberInput {
 
 interface MemberRuntime {
   auditStart?: Awaited<ReturnType<typeof readTurnGitSnapshot>>;
-  stopping?: Promise<void>;
+  /** A host stop or a transport loss began; the slot frees only on the OS exit (`WriterFence`). */
+  stopping: boolean;
   driver: AgentSessionDriver;
   token: string;
   turnKey: string | null;
@@ -201,7 +203,10 @@ function tail(text: string, max: number): string {
 export class SwarmService {
   readonly store: SwarmStore;
   private readonly audits = new Map<string, Promise<void>>();
-  private readonly runtime = new Map<string, MemberRuntime>();
+  /** Single-writer fence (I1): one registered process per member, freed only on its OS exit. */
+  private readonly runtime: WriterFence<MemberRuntime>;
+  /** Members whose wakes wait behind an unconfirmed stop; the OS exit delivers them. */
+  private readonly awaitingExit = new Set<string>();
   private readonly tokens = new Map<string, SwarmCaller>();
   private readonly coordinatorTokens = new Map<string, string>();
   /** One Swarm MCP token per main conversation (lobby until a Swarm is bound to it). */
@@ -218,6 +223,14 @@ export class SwarmService {
 
   constructor(private readonly deps: SwarmServiceDeps) {
     this.store = deps.store;
+    this.runtime = new WriterFence<MemberRuntime>({
+      ...(deps.exitConfirmMs !== undefined ? { exitConfirmMs: deps.exitConfirmMs } : {}),
+      unconfirmedError: (closeError) => {
+        const detail = closeError instanceof Error ? `：${closeError.message}` : '';
+        return new OrchestrationError('operation_rejected', `无法确认成员进程已退出${detail}；写入栅栏保持关闭，请先在系统进程管理器中人工确认并结束残留进程后再继续。`, { reason: 'stop_unconfirmed' });
+      },
+      onExited: (memberId, rt, hostStopped) => this.onProcessExited(memberId, rt, hostStopped),
+    });
   }
 
   now(): number {
@@ -250,7 +263,7 @@ export class SwarmService {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       await Promise.race([
-        Promise.allSettled([...this.audits.values(), ...[...this.runtime.keys()].map(memberId => this.stopRuntime(memberId))]),
+        Promise.allSettled([...this.audits.values(), ...this.runtime.ids().map(memberId => this.stopRuntime(memberId))]),
         new Promise<void>(resolve => { timer = setTimeout(resolve, 5_000); }),
       ]);
     } finally {
@@ -769,25 +782,8 @@ export class SwarmService {
     timeline?.endActiveTurn('interrupted', 'stopped');
     timeline?.setMeta({ alive: false });
     this.tokens.delete(rt.token);
-    if (rt.driver.processExited) {
-      // A stop that was refused earlier: the OS has confirmed the exit since.
-      if (this.runtime.get(memberId) === rt) this.runtime.delete(memberId);
-      return;
-    }
-    rt.stopping ??= Promise.resolve().then(async () => {
-      let closeError: unknown = null;
-      await rt.driver.close(true).catch((error) => { closeError = error; });
-      // `close()` resolving (or `alive` turning false) is not proof: wait for the OS exit itself.
-      if (!await waitForProcessExit(rt.driver, this.deps.exitConfirmMs ?? EXIT_CONFIRM_MS)) {
-        // The runtime stays registered as a possible writer: no new process, kill or worktree removal
-        // until the OS confirms the exit, which frees the slot by itself (single-writer I1/I4).
-        void rt.driver.exitConfirmed?.then(() => this.releaseExited(memberId, rt));
-        const detail = closeError instanceof Error ? `：${closeError.message}` : '';
-        throw new OrchestrationError('operation_rejected', `无法确认成员进程已退出${detail}；写入栅栏保持关闭，请先在系统进程管理器中人工确认并结束残留进程后再继续。`, { reason: 'stop_unconfirmed' });
-      }
-      if (this.runtime.get(memberId) === rt) this.runtime.delete(memberId);
-    });
-    await rt.stopping;
+    // Joins a stop in flight; throws `stop_unconfirmed` while the OS exit stays unconfirmed.
+    await this.runtime.stop(memberId);
   }
 
   /**
@@ -795,17 +791,23 @@ export class SwarmService {
    * the wake stays pending and the exit confirmation pumps it (`releaseExited`).
    */
   private stopForRelaunch(memberId: string): Promise<boolean> {
-    return this.stopRuntime(memberId).then(() => true, () => false);
+    return this.stopRuntime(memberId).then(() => true, () => {
+      this.awaitingExit.add(memberId);
+      return false;
+    });
   }
 
-  /** The OS confirmed the exit of a process whose stop was refused: its writer slot is free. */
-  private releaseExited(memberId: string, rt: MemberRuntime): void {
-    if (this.runtime.get(memberId) !== rt) return;
-    this.runtime.delete(memberId);
+  /**
+   * The OS confirmed the exit of a still-registered process (a stop that timed out, a lost
+   * transport, or a process that died on its own): its writer slot is free, held wakes may go out.
+   */
+  private onProcessExited(memberId: string, rt: MemberRuntime, hostStopped: boolean): void {
+    if (!hostStopped) this.onDriverExitBookkeeping(memberId, rt, 'process exited');
     const member = this.store.getMember(memberId);
     if (!member) return;
     this.changed(member.swarmId, 'member:exit-confirmed');
-    this.pump(memberId);
+    // Only wakes the fence held back go out now (never a relaunch loop after a crash).
+    if (this.awaitingExit.delete(memberId)) this.pump(memberId);
   }
 
   /**
@@ -1145,7 +1147,7 @@ export class SwarmService {
     let failed = false;
     let retry = false;
     try {
-      if (this.runtime.get(memberId)?.stopping) {
+      if (this.runtime.get(memberId)?.stopping || this.runtime.isStopInFlight(memberId)) {
         retry = await this.stopForRelaunch(memberId);
         return;
       }
@@ -1308,8 +1310,8 @@ export class SwarmService {
       cwd: member.cwd, policy, permission, executionScope: 'sandboxed-worker', credentials: { url: this.deps.endpointUrl(), token },
       approvedTools: swarmApprovedTools(member.roleKind), requiredTool: SWARM_REQUIRED_TOOL, events,
     });
-    rt = { driver, token, turnKey: null, needsPreamble: true, policy, permission, network, activeTurnId: null, pendingRequests: 0 };
-    this.runtime.set(member.id, rt);
+    rt = { driver, token, turnKey: null, needsPreamble: true, policy, permission, network, activeTurnId: null, pendingRequests: 0, stopping: false };
+    this.runtime.register(member.id, rt);
     const open = (resumeSessionId?: string) => driver.open({
       cwd: member.cwd, model: member.model, effort: member.effort, policy, permission, network, executionScope: 'sandboxed-worker',
       ...(resumeSessionId ? { resumeSessionId } : {}),
@@ -1419,10 +1421,16 @@ export class SwarmService {
   }
 
   private onDriverExit(memberId: string, rt: MemberRuntime, reason: string): void {
-    if (this.runtime.get(memberId) !== rt || rt.stopping) return;
+    // The transport ended: the process stays registered as a possible writer until the OS exit.
+    if (!this.runtime.lost(memberId, rt)) return;
+    this.onDriverExitBookkeeping(memberId, rt, reason);
+  }
+
+  private onDriverExitBookkeeping(memberId: string, rt: MemberRuntime, reason: string): void {
     const exitedTimeline = this.timelines.get(memberId);
     exitedTimeline?.endActiveTurn('failed', reason);
-    this.stopRuntime(memberId).catch(() => undefined);
+    exitedTimeline?.setMeta({ alive: false });
+    this.tokens.delete(rt.token);
     const member = this.store.getMember(memberId);
     if (!member || member.state === 'killed') return;
     const session = this.store.getSession(member.swarmId);

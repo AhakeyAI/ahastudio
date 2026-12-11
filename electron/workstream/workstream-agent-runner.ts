@@ -18,7 +18,7 @@ import type {
   AgentTurnResult,
   TurnDelivery,
 } from '../orchestration/agent-session-driver.js';
-import { EXIT_CONFIRM_MS, isSteerDeliveryUnknown, waitForProcessExit } from '../orchestration/agent-session-driver.js';
+import { EXIT_CONFIRM_MS, isSteerDeliveryUnknown } from '../orchestration/agent-session-driver.js';
 import { launchCodexPilot } from '../orchestration/codex-app-server-pilot.js';
 import { approvalToolName, headlessWorkerSupportError } from '../orchestration/headless-workers.js';
 import {
@@ -41,6 +41,7 @@ import { prepareWorkerWorktreePlacement, removeOwnedWorkerWorktree } from '../or
 import { isWorkerPolicyCap, samePermissionState, workerPermissionState, type AgentPermissionState, type WorkerAutonomyTier, type WorkerPolicyCap } from '../orchestration/agent-permissions.js';
 import { readTurnGitSnapshot, turnGitChanges, workerGitEnvironment } from '../git/worker-git.js';
 import { autonomyProblem, effectiveMemberPolicy, hardBoundaryProblem, memberNetwork, memberTier, networkBoundaryProblem, type HardBoundaryScope } from '../agent-runtime/autonomy.js';
+import { WriterFence } from '../agent-runtime/writer-fence.js';
 import { workstreamToolsForRole } from './workstream-permissions.js';
 import { ORCHESTRATOR_HANDLE, ORCHESTRATOR_FORBIDDEN_CLIS, type NewAgentInput, type WorkstreamStore } from './workstream-store.js';
 import {
@@ -391,7 +392,14 @@ function describeTimeline(event: WorkerTimelineEvent): string | null {
  */
 export class WorkstreamAgentRunner {
   private readonly audits = new Map<string, Promise<void>>();
-  private readonly runtimes = new Map<string, AgentRuntime>();
+  /** Single-writer fence (I1): one registered process per agent, freed only on its OS exit. */
+  private readonly runtimes = new WriterFence<AgentRuntime>({
+    unconfirmedError: (closeError) => {
+      const detail = closeError instanceof Error ? `：${closeError.message}` : '';
+      return new WorkstreamError('operation_rejected', `无法确认 Agent 进程已退出${detail}；写入栅栏保持关闭，请先在系统进程管理器中人工确认并结束残留进程后再继续。`, { reason: 'stop_unconfirmed' });
+    },
+    onExited: (agentId, rt, hostStopped) => this.onProcessExited(agentId, rt, hostStopped),
+  });
   private readonly queues = new Map<string, { workstreamId: string; messages: string[] }>();
   private readonly delivering = new Set<string>();
   private readonly held = new Map<string, HeldRequest>();
@@ -399,8 +407,6 @@ export class WorkstreamAgentRunner {
   private readonly grants = new Map<string, Set<string>>();
   private readonly timelineSeqs = new Map<string, number>();
   private readonly timelines = new Map<string, string[]>();
-  /** Single-writer fence: one host stop per agent at a time; delivery waits for it (I1). */
-  private readonly stopping = new Map<string, Promise<void>>();
   /** Lifecycle holds (archive, interrupt): no message is queued and no turn starts meanwhile. */
   private readonly holds = new Map<string, string>();
   private readonly turnWaiters = new Map<string, Array<() => void>>();
@@ -530,7 +536,7 @@ export class WorkstreamAgentRunner {
    * stop that could not be confirmed) or a host stop is in flight. Outcome checks wait for false (I4).
    */
   hasLiveWriter(agentId: string): boolean {
-    return this.runtimes.has(agentId) || this.stopping.has(agentId);
+    return this.runtimes.hasLiveWriter(agentId);
   }
 
   /** The lifecycle step holding this agent (archive, interrupt), if any. */
@@ -573,9 +579,9 @@ export class WorkstreamAgentRunner {
     if (!rt || rt.workstreamId !== workstreamId || rt.turnKey === null) {
       // A delivery that is opening the process takes the queued message into its turn.
       if (this.delivering.has(agentId)) return fallback('turn_not_ready');
-      return rt?.stopping || this.stopping.has(agentId) ? fallback('stopping') : { outcome: 'not_running' };
+      return rt?.stopping || this.runtimes.isStopInFlight(agentId) ? fallback('stopping') : { outcome: 'not_running' };
     }
-    if (rt.stopping || this.stopping.has(agentId) || this.holds.has(agentId) || this.closed) return fallback('stopping');
+    if (rt.stopping || this.runtimes.isStopInFlight(agentId) || this.holds.has(agentId) || this.closed) return fallback('stopping');
     const agent = this.deps.store.getAgent(workstreamId, agentId);
     if (!agent || agent.lastOutcomeUnknown) return fallback('turn_not_ready');
     if (agent.waitingOn === 'permission' || [...this.held.values()].some((h) => h.record.agentId === agentId)) return fallback('permission_paused');
@@ -633,8 +639,7 @@ export class WorkstreamAgentRunner {
   }
 
   private async settleStop(agentId: string): Promise<void> {
-    const inFlight = this.stopping.get(agentId);
-    if (inFlight) await inFlight.catch(() => undefined);
+    await this.runtimes.settle(agentId);
   }
 
   private async deliver(agentId: string): Promise<void> {
@@ -808,10 +813,8 @@ export class WorkstreamAgentRunner {
       throw error;
     }
     rt = { workstreamId: workstream.id, driver, turnKey: null, needsPreamble: true, policy: driverPolicy, permission, network, lastActivity: this.now(), stopping: false, activeTurnId: null };
-    this.runtimes.set(agent.id, rt);
-    const registered = rt;
     // Only the OS exit releases the writer slot (a lost transport or a timed-out close does not).
-    void driver.exitConfirmed?.then(() => this.onProcessExited(agent.id, registered));
+    this.runtimes.register(agent.id, rt);
     return rt;
   }
 
@@ -903,7 +906,7 @@ export class WorkstreamAgentRunner {
   }
 
   private onDriverExit(agentId: string, rt: AgentRuntime, reason: string): void {
-    if (this.runtimes.get(agentId) !== rt) return;
+    if (!this.runtimes.isCurrent(agentId, rt)) return;
     if (rt.stopping) {
       // The host is stopping this process: the stopper owns the state; the slot frees on the OS exit.
       this.release(this.turnWaiters, agentId);
@@ -911,23 +914,16 @@ export class WorkstreamAgentRunner {
     }
     // The transport ended (or the process died). It stays registered as a possible writer until the
     // OS confirms the exit, so no new process starts and no outcome check runs meanwhile (I1/I4).
-    rt.stopping = true;
-    if (rt.driver.processExited) this.runtimes.delete(agentId);
-    void rt.driver.close(true).catch(() => undefined);
+    this.runtimes.lost(agentId, rt);
     this.release(this.turnWaiters, agentId);
     this.onUnexpectedExitBookkeeping(agentId, rt, reason);
   }
 
   /** The OS confirmed the process gone: the writer slot of that runtime is free. */
-  private onProcessExited(agentId: string, rt: AgentRuntime): void {
-    if (this.runtimes.get(agentId) !== rt) return;
-    this.runtimes.delete(agentId);
+  private onProcessExited(agentId: string, rt: AgentRuntime, hostStopped: boolean): void {
     this.release(this.turnWaiters, agentId);
-    if (!rt.stopping) {
-      // Exited without a host stop or a transport notice: same as an unexpected exit.
-      rt.stopping = true;
-      this.onUnexpectedExitBookkeeping(agentId, rt, 'process exited');
-    }
+    // Exited without a host stop or a transport notice: same as an unexpected exit.
+    if (!hostStopped) this.onUnexpectedExitBookkeeping(agentId, rt, 'process exited');
   }
 
   private onUnexpectedExitBookkeeping(agentId: string, rt: AgentRuntime, reason: string): void {
@@ -1323,9 +1319,8 @@ export class WorkstreamAgentRunner {
    * cannot be confirmed the runtime stays registered (so nobody delivers or acknowledges) and this throws.
    */
   private async stopInstance(agentId: string, expected: AgentRuntime | null, reason: string): Promise<{ midTurn: boolean }> {
-    const inFlight = this.stopping.get(agentId);
-    if (inFlight) {
-      await inFlight;
+    if (this.runtimes.isStopInFlight(agentId)) {
+      await this.runtimes.stop(agentId);
       return { midTurn: false };
     }
     const rt = this.runtimes.get(agentId);
@@ -1333,35 +1328,15 @@ export class WorkstreamAgentRunner {
     this.declineHeld(agentId, reason);
     this.deps.revokeCredentials(agentId);
     if (!rt) return { midTurn: false };
-    rt.stopping = true;
     const midTurn = rt.turnKey !== null;
-    const run = (async () => {
-      let closeError: unknown = null;
-      try {
-        await rt.driver.close(true);
-      } catch (error) {
-        closeError = error;
-      }
-      // `close()` resolving (or `alive` turning false) is not proof: wait for the OS exit itself.
-      if (!await waitForProcessExit(rt.driver, EXIT_CONFIRM_MS)) {
-        const detail = closeError instanceof Error ? `：${closeError.message}` : '';
-        throw new WorkstreamError('operation_rejected', `无法确认 Agent 进程已退出${detail}；写入栅栏保持关闭，请先在系统进程管理器中人工确认并结束残留进程后再继续。`, { reason: 'stop_unconfirmed' });
-      }
-      if (this.runtimes.get(agentId) === rt) this.runtimes.delete(agentId);
-      rt.turnKey = null;
-      rt.activeTurnId = null;
-      const timeline = this.workerTimelines.get(agentId);
-      if (midTurn) timeline?.endActiveTurn('interrupted', reason);
-      timeline?.setMeta({ alive: false });
-      this.persistTimeline(rt.workstreamId, agentId);
-      this.release(this.turnWaiters, agentId);
-    })();
-    this.stopping.set(agentId, run);
-    try {
-      await run;
-    } finally {
-      if (this.stopping.get(agentId) === run) this.stopping.delete(agentId);
-    }
+    await this.runtimes.stop(agentId, rt);
+    rt.turnKey = null;
+    rt.activeTurnId = null;
+    const timeline = this.workerTimelines.get(agentId);
+    if (midTurn) timeline?.endActiveTurn('interrupted', reason);
+    timeline?.setMeta({ alive: false });
+    this.persistTimeline(rt.workstreamId, agentId);
+    this.release(this.turnWaiters, agentId);
     return { midTurn };
   }
 
@@ -1506,8 +1481,8 @@ export class WorkstreamAgentRunner {
    */
   async stopIdleAgents(overrideIdleMs?: number): Promise<string[]> {
     const stopped: string[] = [];
-    for (const [agentId, rt] of [...this.runtimes]) {
-      if (this.runtimes.get(agentId) !== rt || rt.stopping) continue;
+    for (const [agentId, rt] of this.runtimes.entries()) {
+      if (!this.runtimes.isCurrent(agentId, rt) || rt.stopping) continue;
       const idleMs = overrideIdleMs ?? this.deps.store.getWorkstream(rt.workstreamId)?.autonomy.idleDormancyMs ?? 0;
       if (!(idleMs > 0) || rt.turnKey || this.delivering.has(agentId) || this.queuedMessages(agentId) > 0 || this.holds.has(agentId)) continue;
       if ([...this.held.values()].some((h) => h.record.agentId === agentId)) continue;
@@ -1534,22 +1509,11 @@ export class WorkstreamAgentRunner {
     if (this.sweepTimer) clearInterval(this.sweepTimer);
     for (const held of [...this.held.values()]) this.settle(held.record.id, 'decline', 'host', 'host shutting down');
     this.queues.clear();
-    await Promise.all([...this.stopping.values()].map((stop) => stop.catch(() => undefined)));
-    const runtimes = [...this.runtimes.entries()];
-    for (const [agentId, rt] of runtimes) {
-      rt.stopping = true;
-      this.deps.revokeCredentials(agentId);
-    }
-    await Promise.all([...this.audits.values(), ...runtimes.map(([, rt]) => rt.driver.close(true).catch(() => undefined))]);
-    const unconfirmed: string[] = [];
-    await Promise.all(runtimes.map(async ([agentId, rt]) => {
-      if (await waitForProcessExit(rt.driver, EXIT_CONFIRM_MS)) {
-        if (this.runtimes.get(agentId) === rt) this.runtimes.delete(agentId);
-        this.release(this.turnWaiters, agentId);
-      } else {
-        unconfirmed.push(agentId);
-      }
-    }));
+    const [, { released, unconfirmed }] = await Promise.all([
+      Promise.all(this.audits.values()),
+      this.runtimes.closeAll((agentId) => this.deps.revokeCredentials(agentId)),
+    ]);
+    for (const [agentId] of released) this.release(this.turnWaiters, agentId);
     // Never clear the table on a failed shutdown: what is left may still be writing.
     if (unconfirmed.length) {
       throw new WorkstreamError('operation_rejected', `关闭时无法确认 ${unconfirmed.length} 个子 Agent 进程已退出：${unconfirmed.join(', ')}；写入栅栏保持关闭，请先在系统进程管理器中人工确认并结束残留进程后再继续。`, { reason: 'stop_unconfirmed', agentIds: unconfirmed });
