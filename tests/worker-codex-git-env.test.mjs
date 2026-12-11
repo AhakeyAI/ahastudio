@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -8,18 +8,31 @@ import test from 'node:test';
 import { createSwarmDriverLauncher } from '../dist-electron/swarm/swarm-drivers.js';
 import { createWorkstreamDriverLauncher } from '../dist-electron/workstream/workstream-agent-runner.js';
 
+const shellQuote = value => `'${String(value).replaceAll("'", "'\\''")}'`;
+
 function fakeCodex(t, dir) {
   const bin = join(dir, 'bin');
   const entry = join(bin, 'node_modules', '@openai', 'codex', 'bin');
-  mkdirSync(bin, { recursive: true });
   mkdirSync(entry, { recursive: true });
-  writeFileSync(join(bin, 'codex.cmd'), '@echo off');
   const trace = join(dir, 'trace.json').replaceAll('\\', '/');
-  writeFileSync(join(entry, 'codex.js'),
+  const entryJs = join(entry, 'codex.js');
+  writeFileSync(entryJs,
     `require('node:fs').writeFileSync(${JSON.stringify(trace)},JSON.stringify({k0:process.env.GIT_CONFIG_KEY_0,k1:process.env.GIT_CONFIG_KEY_1,v1:process.env.GIT_CONFIG_VALUE_1}));`);
+  if (process.platform === 'win32') {
+    // where.exe finds the .cmd wrapper and the pilot runs the npm entry point with Node.
+    writeFileSync(join(bin, 'codex.cmd'), '@echo off');
+  } else {
+    // which needs an executable, extensionless codex; the pilot spawns it directly.
+    const script = join(bin, 'codex');
+    writeFileSync(script, `#!/bin/sh\nexec ${shellQuote(process.execPath)} ${shellQuote(entryJs)} "$@"\n`);
+    chmodSync(script, 0o755);
+  }
   const before = process.env.PATH;
-  process.env.PATH = bin + delimiter + before;
-  t.after(() => { process.env.PATH = before; });
+  process.env.PATH = before ? bin + delimiter + before : bin;
+  t.after(() => {
+    if (before === undefined) delete process.env.PATH;
+    else process.env.PATH = before;
+  });
 }
 
 function gitRepo(dir) {
@@ -46,7 +59,7 @@ test('a Swarm Codex worker launches with the Git guard environment', async t => 
   gitRepo(dir);
   fakeCodex(t, dir);
   const trace = join(dir, 'trace.json');
-  const swarmLauncher = createSwarmDriverLauncher({ mcpServerPath: 'mcp.cjs', nodePath: 'node' });
+  const swarmLauncher = createSwarmDriverLauncher({ mcpServerPath: 'mcp.cjs', nodePath: process.execPath });
   const driver = swarmLauncher({
     cliId: 'codex', cwd: dir, policy: 'full-auto', credentials,
     requiredTool: 'report_done', approvedTools: [], events,
@@ -64,7 +77,7 @@ test('a Workstream Codex worker launches with the Git guard environment', async 
   gitRepo(dir);
   fakeCodex(t, dir);
   const trace = join(dir, 'trace.json');
-  const wsLauncher = createWorkstreamDriverLauncher({ mcpServerPath: 'mcp.cjs', nodePath: 'node' });
+  const wsLauncher = createWorkstreamDriverLauncher({ mcpServerPath: 'mcp.cjs', nodePath: process.execPath });
   const driver = wsLauncher({
     workstreamId: 'ws', agentId: 'a', handle: 'h', role: 'task-agent',
     cliId: 'codex', cwd: dir, policy: 'full-auto', network: false,
