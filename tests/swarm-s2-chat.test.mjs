@@ -75,14 +75,14 @@ function startMcp(t, credentials) {
 }
 
 class IdleDriver {
-  constructor(spec) { this.spec = spec; this.provider = spec.cliId; this.alive = true; this.busy = false; this.sessionId = null; }
+  constructor(spec) { this.spec = spec; this.provider = spec.cliId; this.alive = true; this.exitConfirmed = new Promise((resolve) => { this.markExited = resolve; }); this.busy = false; this.sessionId = null; }
   async open() { this.sessionId = `fake-${this.spec.memberName}`; return this.sessionId; }
   async startTurn({ turnKey }) {
     setImmediate(() => this.spec.events.onTurnCompleted(turnKey, { turnId: turnKey, stopReason: 'completed', finalText: '', diff: null, usage: null, error: null }));
     return { status: 'accepted' };
   }
   redactText(text) { return text; }
-  async close() { this.alive = false; }
+  async close() { this.alive = false; this.markExited(); }
 }
 
 /** A service whose "main conversation" turn the test controls. */

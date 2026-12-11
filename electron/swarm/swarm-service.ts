@@ -8,7 +8,7 @@ import type {
   AgentSessionPolicy,
   AgentTurnResult,
 } from '../orchestration/agent-session-driver.js';
-import { isSteerDeliveryUnknown } from '../orchestration/agent-session-driver.js';
+import { EXIT_CONFIRM_MS, isSteerDeliveryUnknown, waitForProcessExit } from '../orchestration/agent-session-driver.js';
 import { approvalToolName, headlessWorkerSupportError } from '../orchestration/headless-workers.js';
 import { OrchestrationError } from '../orchestration/orchestration-types.js';
 import { sameCeiling, samePermissionState, type AgentPermissionState, type PermissionCeiling, type WorkerPolicyCap } from '../orchestration/agent-permissions.js';
@@ -96,6 +96,8 @@ export interface SwarmServiceDeps {
   autoCleanup?: () => boolean;
   peerWakeLimit?: number;
   maxTurnsWarning?: number;
+  /** Bounded wait for the OS exit confirmation after `close()` (default `EXIT_CONFIRM_MS`). */
+  exitConfirmMs?: number;
   now?: () => number;
 }
 
@@ -248,7 +250,7 @@ export class SwarmService {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       await Promise.race([
-        Promise.all([...this.audits.values(), ...[...this.runtime.keys()].map(memberId => this.stopRuntime(memberId))]),
+        Promise.allSettled([...this.audits.values(), ...[...this.runtime.keys()].map(memberId => this.stopRuntime(memberId))]),
         new Promise<void>(resolve => { timer = setTimeout(resolve, 5_000); }),
       ]);
     } finally {
@@ -767,12 +769,43 @@ export class SwarmService {
     timeline?.endActiveTurn('interrupted', 'stopped');
     timeline?.setMeta({ alive: false });
     this.tokens.delete(rt.token);
+    if (rt.driver.processExited) {
+      // A stop that was refused earlier: the OS has confirmed the exit since.
+      if (this.runtime.get(memberId) === rt) this.runtime.delete(memberId);
+      return;
+    }
     rt.stopping ??= Promise.resolve().then(async () => {
-      await rt.driver.close(true).catch(() => undefined);
-      await rt.driver.exitConfirmed;
+      let closeError: unknown = null;
+      await rt.driver.close(true).catch((error) => { closeError = error; });
+      // `close()` resolving (or `alive` turning false) is not proof: wait for the OS exit itself.
+      if (!await waitForProcessExit(rt.driver, this.deps.exitConfirmMs ?? EXIT_CONFIRM_MS)) {
+        // The runtime stays registered as a possible writer: no new process, kill or worktree removal
+        // until the OS confirms the exit, which frees the slot by itself (single-writer I1/I4).
+        void rt.driver.exitConfirmed?.then(() => this.releaseExited(memberId, rt));
+        const detail = closeError instanceof Error ? `：${closeError.message}` : '';
+        throw new OrchestrationError('operation_rejected', `无法确认成员进程已退出${detail}；写入栅栏保持关闭，请先在系统进程管理器中人工确认并结束残留进程后再继续。`, { reason: 'stop_unconfirmed' });
+      }
       if (this.runtime.get(memberId) === rt) this.runtime.delete(memberId);
     });
     await rt.stopping;
+  }
+
+  /**
+   * Stops the runtime before a relaunch inside `deliver`. False when the OS exit stays unconfirmed:
+   * the wake stays pending and the exit confirmation pumps it (`releaseExited`).
+   */
+  private stopForRelaunch(memberId: string): Promise<boolean> {
+    return this.stopRuntime(memberId).then(() => true, () => false);
+  }
+
+  /** The OS confirmed the exit of a process whose stop was refused: its writer slot is free. */
+  private releaseExited(memberId: string, rt: MemberRuntime): void {
+    if (this.runtime.get(memberId) !== rt) return;
+    this.runtime.delete(memberId);
+    const member = this.store.getMember(memberId);
+    if (!member) return;
+    this.changed(member.swarmId, 'member:exit-confirmed');
+    this.pump(memberId);
   }
 
   /**
@@ -1112,10 +1145,8 @@ export class SwarmService {
     let failed = false;
     let retry = false;
     try {
-      const stopping = this.runtime.get(memberId)?.stopping;
-      if (stopping) {
-        await stopping;
-        retry = true;
+      if (this.runtime.get(memberId)?.stopping) {
+        retry = await this.stopForRelaunch(memberId);
         return;
       }
       const policy = this.driverPolicy(session, member);
@@ -1136,7 +1167,7 @@ export class SwarmService {
       let rt = this.runtime.get(memberId);
       if (rt && (rt.policy !== policy || !samePermissionState(rt.permission, permission) || rt.network !== memberNetwork(session, member))) {
         // The tier changed since this process started: rejoin the same conversation under the new one.
-        await this.stopRuntime(memberId);
+        if (!await this.stopForRelaunch(memberId)) return;
         rt = undefined;
       }
       rt ??= await this.startDriver(session, member);
@@ -1144,8 +1175,7 @@ export class SwarmService {
       if (this.gitHeld.has(memberId) || this.store.getMember(memberId)?.state === 'killed') return;
       // The ceiling may have dropped while the driver opened: never hand a new turn to a wider runtime.
       if (this.runtimeIsStale(member, rt)) {
-        await this.stopRuntime(memberId);
-        retry = true;
+        retry = await this.stopForRelaunch(memberId);
         return;
       }
       seqs = [...member.pendingWakeSeqs];
@@ -1174,8 +1204,7 @@ export class SwarmService {
           if (member.state === 'working') member.state = 'waiting';
           member.pendingWakeSeqs = [...new Set([...seqs, ...member.pendingWakeSeqs])];
         });
-        await this.stopRuntime(memberId);
-        retry = true;
+        retry = await this.stopForRelaunch(memberId);
         return;
       }
       const delivery = await rt.driver.startTurn({ turnKey, prompt, permission: rt.permission });
@@ -1311,7 +1340,7 @@ export class SwarmService {
       this.timelineFor(member).setMeta({ alive: true, providerSessionId: sessionIdValue, model: driver.effectiveModel ?? member.model });
       return rt;
     } catch (error) {
-      if (this.runtime.get(member.id) === rt) await this.stopRuntime(member.id);
+      if (this.runtime.get(member.id) === rt) await this.stopRuntime(member.id).catch(() => undefined);
       throw error;
     }
   }
@@ -1393,7 +1422,7 @@ export class SwarmService {
     if (this.runtime.get(memberId) !== rt || rt.stopping) return;
     const exitedTimeline = this.timelines.get(memberId);
     exitedTimeline?.endActiveTurn('failed', reason);
-    void this.stopRuntime(memberId);
+    this.stopRuntime(memberId).catch(() => undefined);
     const member = this.store.getMember(memberId);
     if (!member || member.state === 'killed') return;
     const session = this.store.getSession(member.swarmId);

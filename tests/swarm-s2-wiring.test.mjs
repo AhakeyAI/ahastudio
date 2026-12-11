@@ -77,6 +77,7 @@ class TimelineDriver {
     this.service = service;
     this.provider = spec.cliId;
     this.alive = true;
+    this.exitConfirmed = new Promise((resolve) => { this.markExited = resolve; });
     this.busy = false;
     this.sessionId = null;
   }
@@ -97,7 +98,7 @@ class TimelineDriver {
     return { status: 'accepted' };
   }
   redactText(text) { return text; }
-  async close() { this.alive = false; }
+  async close() { this.alive = false; this.markExited(); }
 }
 
 async function makeService(t, extra = {}) {

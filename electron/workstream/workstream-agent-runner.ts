@@ -18,7 +18,7 @@ import type {
   AgentTurnResult,
   TurnDelivery,
 } from '../orchestration/agent-session-driver.js';
-import { isSteerDeliveryUnknown } from '../orchestration/agent-session-driver.js';
+import { EXIT_CONFIRM_MS, isSteerDeliveryUnknown, waitForProcessExit } from '../orchestration/agent-session-driver.js';
 import { launchCodexPilot } from '../orchestration/codex-app-server-pilot.js';
 import { approvalToolName, headlessWorkerSupportError } from '../orchestration/headless-workers.js';
 import {
@@ -367,21 +367,7 @@ export function readPersistedAgentTimeline(workstreamDir: string, agentId: strin
 }
 
 const STREAM_HASH_BYTES = 8 * 1024 * 1024;
-/** How long a stop waits for the OS to confirm the process is gone after `close()` returned. */
-export const EXIT_CONFIRM_MS = 5_000;
-
-/** Waits (bounded) for the OS-level exit confirmation of a driver's process; never trusts `alive`. */
-async function waitForProcessExit(driver: AgentSessionDriver, timeoutMs: number): Promise<boolean> {
-  if (driver.processExited) return true;
-  if (!driver.exitConfirmed) return false;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const confirmed = await Promise.race([
-    driver.exitConfirmed.then(() => true),
-    new Promise<boolean>((resolve) => { timer = setTimeout(() => resolve(false), timeoutMs); }),
-  ]);
-  clearTimeout(timer);
-  return confirmed || Boolean((driver as { processExited?: boolean }).processExited);
-}
+export { EXIT_CONFIRM_MS };
 
 /** Hashes a file's bytes; large files are streamed in chunks instead of read at once. */
 async function hashFileInto(hash: Hash, file: string, size: number): Promise<void> {

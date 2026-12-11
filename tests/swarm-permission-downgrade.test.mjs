@@ -39,6 +39,7 @@ class FakeDriver {
     this.spec = spec;
     this.provider = spec.cliId;
     this.alive = true;
+    this.exitConfirmed = new Promise((resolve) => { this.markExited = resolve; });
     this.busy = false;
     this.closing = false;
     this.sessionId = null;
@@ -71,7 +72,7 @@ class FakeDriver {
   async waitForIdle() { return true; }
   read() { return null; }
   redactText(text) { return text; }
-  async close() { this.closeCalls += 1; this.alive = false; }
+  async close() { this.closeCalls += 1; this.alive = false; this.markExited(); }
 }
 
 async function setup(t, cli) {

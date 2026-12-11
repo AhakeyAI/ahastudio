@@ -74,6 +74,7 @@ class SwarmMemberDriver {
     this.provider = spec.cliId;
     this.capabilities = { resume: true, steer: false, policies: ['read-only', 'workspace-write', 'full-auto'] };
     this.alive = true;
+    this.exitConfirmed = new Promise((resolve) => { this.markExited = resolve; });
     this.busy = false;
     this.closing = false;
     this.sessionId = null;
@@ -112,6 +113,7 @@ class SwarmMemberDriver {
   read() { return null; }
   redactText(text) { return text; }
   async close() {
+    this.markExited();
     this.alive = false;
     this.mcp?.close();
   }

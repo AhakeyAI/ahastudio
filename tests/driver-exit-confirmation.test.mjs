@@ -1,12 +1,16 @@
 // W2a.1 P1-1: the real driver adapters separate "the OS process is gone" from "the transport broke"
-// or "close() stopped waiting", and the Workstream runner frees a writer slot only on the former.
+// or "close() stopped waiting", and both runtimes (the Workstream runner and Swarm members) free a
+// writer slot only on the former. The runner and Swarm cases below hold both engines to one contract.
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
+import { existsSync } from 'node:fs';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
 
 import { AgentProcessHandle } from '../dist-electron/agent-drivers/agent-process.js';
 import { CodexAppServerPilot } from '../dist-electron/orchestration/codex-app-server-pilot.js';
+import { SwarmService } from '../dist-electron/swarm/swarm-service.js';
+import { SwarmStore } from '../dist-electron/swarm/swarm-store.js';
 import { delay, FakeTaskDriver, makeRepo, makeRuntime, tmpDir, waitFor } from './helpers/workstream-harness.mjs';
 
 /** A child process that ignores kill and only "exits" when the test says so. */
@@ -124,4 +128,128 @@ test('runner: a transport loss mid-turn marks the outcome unknown and blocks ins
   drivers[0].confirmExit();
   await waitFor(() => !service.runner.hasLiveWriter(agent.id), { label: 'gone' });
   assert.ok((await service.inspectAgentOutcome(user, { sessionId: 'lost' })).ackToken);
+});
+
+/** A Swarm member driver whose OS exit only the test confirms (or never, without `exitConfirmed`). */
+class StickySwarmDriver {
+  constructor(spec, { withExitSignal = true, hangTurns = false } = {}) {
+    this.spec = spec;
+    this.provider = spec.cliId;
+    this.alive = true;
+    this.busy = false;
+    this.closing = false;
+    this.sessionId = null;
+    this.latestTurnKey = null;
+    this.turns = 0;
+    this.closeCalls = 0;
+    this.hangTurns = hangTurns;
+    if (withExitSignal) this.exitConfirmed = new Promise((resolve) => { this.confirmExit = resolve; });
+    else this.confirmExit = () => {};
+  }
+
+  async open(input) {
+    this.sessionId = input.resumeSessionId ?? `fake-${this.spec.memberName}`;
+    return this.sessionId;
+  }
+
+  async startTurn({ turnKey }) {
+    this.busy = true;
+    this.latestTurnKey = turnKey;
+    this.turns += 1;
+    if (!this.hangTurns) {
+      setImmediate(() => {
+        this.busy = false;
+        this.spec.events.onTurnCompleted(turnKey, { turnId: turnKey, stopReason: 'completed', finalText: 'ok', diff: null, usage: null, error: null });
+      });
+    }
+    return { status: 'accepted' };
+  }
+
+  async interrupt() { return false; }
+  async waitForIdle() { return true; }
+  read() { return null; }
+  redactText(text) { return text; }
+  async close() { this.closeCalls += 1; this.alive = false; }
+}
+
+async function makeSwarmRuntime(t, driverOptions = {}) {
+  const root = tmpDir(t, 'aha-swarm-exit-');
+  const repo = makeRepo(root);
+  const store = new SwarmStore();
+  store.load();
+  const drivers = [];
+  const service = new SwarmService({
+    store,
+    launchDriver: (spec) => {
+      const driver = new StickySwarmDriver(spec, driverOptions);
+      drivers.push(driver);
+      return driver;
+    },
+    endpointUrl: () => 'http://127.0.0.1:1/swarm',
+    availableClis: () => ['codex'],
+    exitConfirmMs: 200,
+  });
+  t.after(async () => {
+    for (const d of drivers) d.confirmExit();
+    await service.dispose();
+    store.close();
+  });
+  const swarm = await service.createSwarm({ title: 'exit fence', objective: 'test', repoPath: repo, memberCeiling: { policy: 'workspace-write', network: false } });
+  const coordinator = { swarmId: swarm.id, role: 'coordinator', name: 'coordinator', memberId: null };
+  return { service, store, swarm, coordinator, drivers };
+}
+
+test('swarm: kill with an unconfirmed exit reports stop_unconfirmed, keeps the writer slot and the worktree', async (t) => {
+  const { service, store, swarm, coordinator, drivers } = await makeSwarmRuntime(t);
+  const member = await service.addMember(coordinator, { name: 'writer', cli: 'codex', brief: 'x' });
+  await waitFor(() => store.getMember(member.id).turnCount === 1, { label: 'first turn' });
+  const worktree = store.getMember(member.id).worktreePath;
+  assert.ok(worktree && existsSync(worktree));
+
+  await assert.rejects(service.killMember(swarm.id, 'writer'), (error) => error.data?.reason === 'stop_unconfirmed');
+  assert.equal(drivers[0].alive, false, 'the driver says it is not alive…');
+  assert.equal(service.runtime.has(member.id), true, '…but the slot stays closed until the OS confirms');
+  assert.notEqual(store.getMember(member.id).state, 'killed');
+  assert.ok(existsSync(worktree), 'no worktree removal while a process may still write');
+
+  // A wake meanwhile never opens a second process next to the unconfirmed one.
+  service.postMessage(coordinator, { text: '@writer still there?' });
+  await delay(300);
+  assert.equal(drivers.length, 1);
+
+  // The OS exit frees the slot and the held wake goes to a fresh process.
+  drivers[0].confirmExit();
+  await waitFor(() => drivers.length === 2 && store.getMember(member.id).turnCount === 2, { label: 'held wake delivered after the exit' });
+  drivers[1].confirmExit();
+  await service.killMember(swarm.id, 'writer');
+  assert.equal(store.getMember(member.id).state, 'killed');
+  assert.equal(service.runtime.has(member.id), false);
+});
+
+test('swarm: a driver without an exit signal is never taken as exited', async (t) => {
+  const { service, store, swarm, coordinator } = await makeSwarmRuntime(t, { withExitSignal: false });
+  const member = await service.addMember(coordinator, { name: 'writer', cli: 'codex', brief: 'x' });
+  await waitFor(() => store.getMember(member.id).turnCount === 1, { label: 'first turn' });
+  await assert.rejects(service.killMember(swarm.id, 'writer'), (error) => error.data?.reason === 'stop_unconfirmed');
+  assert.equal(service.runtime.has(member.id), true);
+});
+
+test('swarm: a transport loss mid-turn marks the outcome unknown and holds the slot until the OS exit', async (t) => {
+  const unhandled = [];
+  const onUnhandled = (reason) => unhandled.push(reason);
+  process.on('unhandledRejection', onUnhandled);
+  t.after(() => process.off('unhandledRejection', onUnhandled));
+  const { service, store, coordinator, drivers } = await makeSwarmRuntime(t, { hangTurns: true });
+  const member = await service.addMember(coordinator, { name: 'writer', cli: 'codex', brief: 'x' });
+  await waitFor(() => drivers[0]?.turns === 1, { label: 'turn accepted' });
+  drivers[0].spec.events.onExit('stdout closed', null);
+  await waitFor(() => store.getMember(member.id).lastOutcomeUnknown, { label: 'unknown outcome' });
+  await delay(400);
+  assert.equal(service.runtime.has(member.id), true, 'a lost transport is not an exit');
+  assert.deepEqual(unhandled, []);
+  drivers[0].confirmExit();
+  await waitFor(() => !service.runtime.has(member.id), { label: 'slot freed on OS exit' });
+  await delay(100);
+  assert.equal(drivers.length, 1, 'an unknown-outcome turn is never re-sent (I4)');
+  assert.equal(store.getMember(member.id).lastOutcomeUnknown, true);
 });

@@ -1,0 +1,71 @@
+# Workstream × Swarm 运行时统一方案
+
+> **状态**：U0 已落地（`feat/runtime-unify-u0`），其余为已拍板的推进顺序。基线 `main @ 03d1b33`。
+
+## 1. 目标与不做的事
+
+**统一**：Agent 运行时内核、唤醒通道、控制面（HTTP / MCP / token），最后视门禁结果统一数据模型。
+
+**保留**：网状协作语义（看板 + `@mention` + ring breaker + `/teamwork` 蓝图）与星型协作语义（Task + `SendMessage` + `AskUser`）作为两种协作方式并存；对外继续使用 `/swarm`、`/teamwork` 入口，内部统一称“协作组 / mesh”。
+
+**不变量不动**：D7、单写者与 OS 级退出栅栏、仅人本人回合确认、Schema 前向安全 / 旧文件零触碰。统一的意义是让每条不变量只剩一份实现。
+
+## 2. 现状与动因
+
+| 能力 | Swarm (`electron/swarm/`) | Workstream (`electron/workstream/`) |
+|---|---|---|
+| 子 Agent 运行时 | `SwarmService` 内部 member runtime | `WorkstreamAgentRunner` |
+| 实体 | `SwarmMember` | `WorkstreamAgent`（`swarm-member` 为镜像） |
+| 存储 | `swarm-state.json` | `workstreams/<id>/workstream.json` |
+| 事件流 | `SwarmPost` | `WorkstreamBoardEvent`（`swarm-post` 为投影） |
+| 控制面 | `swarm-http.ts` + `swarm-mcp-server.cjs` | `workstream-http.ts` + `workstream-mcp-server.cjs` |
+| 协调者唤醒 | `SwarmCoordinatorBridge` | `WorkstreamWakeQueue` |
+| 权限 | `swarm-autonomy.ts` | 复用，但经 `as unknown as SwarmSession` 强转 |
+
+`WorkstreamSwarmBridge` 是双引擎并存带来的胶水层（镜像成员、投影帖子、转发唤醒）。两份实现已出现分歧：U0 之前 Swarm 的 `stopRuntime` 无上限等待 `exitConfirmed`，且驱动未提供 `exitConfirmed` 时直接释放 runtime，违背 OS 级退出栅栏。
+
+## 3. 推进顺序
+
+`U0 → U1 → U3 → U2 → [Go/No-Go 门禁] → U4 → U5`
+
+U0 / U1 / U3 / U2 不改持久化格式，随时可止步；U4 是唯一不可逆的一步。
+
+### U0 退出栅栏一致性（已完成）
+
+- `waitForProcessExit` 与 `EXIT_CONFIRM_MS` 移入 Golden Kernel `electron/orchestration/agent-session-driver.ts`，Runner 与 Swarm 共用。
+- `SwarmService.stopRuntime` 对齐 Runner 语义：有界等待；OS 未确认时保持 runtime 注册（写入栅栏关闭）并抛 `stop_unconfirmed`；OS 确认后由 `releaseExited` 释放并补投挂起的唤醒。
+- `deliver` 内的重启停止（tier 变化 / ceiling 下调）未确认时只保留唤醒，不刷屏 `[launch failed]`；`dispose` 用 `allSettled`；传输断开路径不再产生未处理的 rejection。
+- 测试：`tests/driver-exit-confirmation.test.mjs` 同时覆盖 Runner 与 Swarm 两侧（未确认不释放、无退出信号不算退出、本轮中断线标记结果未知且不重发）；Swarm 测试假驱动补齐 `exitConfirmed`，与真实驱动一致。
+
+### U1 抽取 `electron/agent-runtime/`
+
+只放**无状态执行原语**，不放 store 读写与业务规则：
+
+- 权限 / 天花板纯函数：按 `{ ceiling, readOnly, policyCap }` 输入，去掉 `SwarmSession` / `SwarmMember` 强转；
+- OS 退出栅栏与 `hasLiveWriter`；
+- driver 投递队列、`steer`、休眠、timeline 落盘；
+- worktree 清理、I4 结果测量。
+
+`scripts/check-architecture.mjs` 增加 `electron/agent-runtime/` 边界：只能依赖 Golden Kernel 白名单，禁止反向引用 `electron/workstream/` 与 `electron/swarm/`。
+
+### U3 统一唤醒
+
+- 下线 `SwarmCoordinatorBridge`，所有协调者唤醒进入 `WorkstreamWakeQueue`。
+- **队列键从 `workstreamId` 泛化为目标协调会话（`workstreamId + sessionId`）**：默认 Workstream 下可能同时有多个普通对话各自运行 `/swarm`，按 `workstreamId` 建队会串台或误唤醒 Orchestrator。`isBusy` / `deliverWake` / `notifySessionIdle` 同步改为按会话。
+- lobby 改为普通会话携带 `start_swarm` 工具。
+
+### U2 统一控制面
+
+单一 HTTP 端点、单一 MCP server、单一 token 表；角色 → 工具矩阵（orchestrator / coordinator / task-agent / member / listener / lobby），工具名保持兼容（`swarm(action=...)`、`CreateTask` 等），补齐越权 403 测试。`workstream-mcp-server.cjs` 已能按需暴露 Swarm 工具，U3 先撤掉特殊回调后 U2 复杂度更低。
+
+### Go/No-Go 门禁
+
+U0 + U1 + U3 已覆盖主要工程收益（栅栏一致、去强转、单内核、单唤醒）。跑稳后按实际痛点（Playbooks、多仓联动、看板 / 成员双源维护成本）决定是否进入 U4。
+
+### U4 合并数据模型（不可逆）
+
+Workstream 快照升版本：`SwarmSession` → Workstream 下的协作组，`SwarmMember` 并入 `Agent`（可选 mesh 成员信息：name、channels、lastSeenSeq、pendingWakeSeqs），`SwarmPost` 并入 `BoardEvent`。旧 `swarm-state.json` 一次性只读导入、原文件不动；新版本快照只读打开。需要迁移、回滚与真实 Git E2E 全覆盖。
+
+### U5 收尾
+
+删除 `WorkstreamSwarmBridge`、`swarm-store`、`swarm-http`、`swarm-mcp-server.cjs`；renderer 合并 swarm / workstream client 与 view-model；`workstreamsEnabled: false` 回滚开关在此一并移除（U0–U3 期间保留兜底）。
