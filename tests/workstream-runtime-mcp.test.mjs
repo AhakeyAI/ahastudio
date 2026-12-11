@@ -1,5 +1,5 @@
 // Workstreams W1b: the runtime service, unified wake queue and the Workstream MCP surface over the
-// real stdio `workstream-mcp-server.cjs` (docs/workstreams-plan-a-architecture.md §5.1–§5.3, §6.1–§6.2).
+// real stdio `agent-mcp-server.cjs` (Workstream plane) (docs/workstreams-plan-a-architecture.md §5.1–§5.3, §6.1–§6.2).
 // Sub-agents are scripted drivers that act only through the MCP server with their own tokens.
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';

@@ -16,7 +16,7 @@ import { SwarmHttpServer } from '../dist-electron/swarm/swarm-http.js';
 import { SwarmService } from '../dist-electron/swarm/swarm-service.js';
 import { SwarmStore } from '../dist-electron/swarm/swarm-store.js';
 
-const MCP_SERVER = join(dirname(fileURLToPath(import.meta.url)), '..', 'dist-electron', 'swarm', 'swarm-mcp-server.cjs');
+const MCP_SERVER = join(dirname(fileURLToPath(import.meta.url)), '..', 'dist-electron', 'agent-runtime', 'agent-mcp-server.cjs');
 
 function makeRepo(t) {
   const parent = mkdtempSync(join(tmpdir(), 'aha-swarm-chat-'));

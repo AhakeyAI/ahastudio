@@ -8,7 +8,7 @@ export { COORDINATOR_WAKE_WINDOW_MS } from '../agent-runtime/wake-queue.js';
 
 /**
  * Rules for the person's main conversation while it coordinates a Swarm through
- * `swarm-mcp-server.cjs`. Hard rules (permissions, single-writer worktrees, gates) are enforced
+ * the unified `agent-mcp-server.cjs` (Swarm plane). Hard rules (permissions, single-writer worktrees, gates) are enforced
  * by the host; this only explains the protocol.
  */
 export function buildSwarmCoordinatorInstructions(session: SwarmSession, availableClis: readonly string[]): string {

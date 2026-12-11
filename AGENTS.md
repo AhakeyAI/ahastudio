@@ -115,7 +115,7 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   Unification plan: `docs/workstream-swarm-unification.md`.
 - `electron/swarm/` — Swarm 2.0 kernel (`swarm-service.ts`, `swarm-store.ts`, `swarm-board.ts`,
   `swarm-drivers.ts`, `swarm-coordinator.ts`, `swarm-http.ts`,
-  `swarm-mcp-server.cjs`, `swarm-permissions.ts`, `swarm-prompts.ts`, `swarm-types.ts`,
+  `swarm-permissions.ts`, `swarm-prompts.ts`, `swarm-types.ts`,
   `swarm-view.ts`). With Workstreams on, every Swarm belongs to a Workstream and its state lives in
   `workstreams/<id>/swarms.json` (`SwarmStore.inWorkstreams`); the legacy `<userData>/swarm-state.json`
   is imported read-only once (marker `workstreams/swarm-legacy-import.json`) and never written; with
@@ -156,7 +156,7 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   `local-shared-space.ts`, `shared-space-provider.ts`, `workstream-agent-runner.ts`,
   `workstream-service.ts`, `workstream-wake-queue.ts`, `ask-user-queue.ts`,
   `workstream-swarm-bridge.ts`, `workstream-swarm-instructions.ts`, `workstream-session-sync.ts`,
-  `workstream-view.ts`, `workstream-http.ts`, `workstream-mcp-server.cjs`,
+  `workstream-view.ts`, `workstream-http.ts`,
   `workstream-permissions.ts`).
   - `main.ts` wraps `SwarmService` hooks with `workstreamService.swarmHooks(...)`; nested Swarms
     never reach `SwarmCoordinatorWakes` (they wake the Orchestrator under the Workstream's key). Sessions carry `workstreamId` (owner, D1) and `sessionRole`;

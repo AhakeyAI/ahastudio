@@ -1,6 +1,6 @@
 # Workstream × Swarm 运行时统一方案
 
-> **状态**：U0、U1、U3、U2、U4（存储归属合并）已落地（`feat/runtime-unify-u0`），其余为已拍板的推进顺序。基线 `main @ 03d1b33`。
+> **状态**：U0、U1、U3、U2、U4（存储归属合并）已落地；U5 部分完成（`feat/runtime-unify-u0`），其余为已拍板的推进顺序。基线 `main @ 03d1b33`。
 
 ## 1. 目标与不做的事
 
@@ -69,7 +69,7 @@ U0 / U1 / U3 / U2 不改持久化格式，随时可止步；U4 是唯一不可�
 落地形态：
 - `agent-runtime/control-plane.ts`（`AgentControlPlaneServer`）：全应用一个回环 HTTP 端点，Swarm（`/swarm/<tool>`）与 Workstream（`/workstream/<tool>`）作为挂载点各自提供鉴权、分发与错误映射；请求体上限、Bearer 解析、客户端中止信号与 token 脱敏只有一份。`SwarmHttpServer` / `WorkstreamHttpServer` 保留为单挂载包装（独立服务与测试）。
 - `agent-runtime/token-table.ts`（`AgentTokenTable`）：全应用一张内存 token 表（256 位、SHA-256 查找、常量时间比较、从不落盘），按平面隔离：Swarm token 在 Workstream 平面 401，反之亦然；清空一个平面不影响另一个。
-- `agent-runtime/agent-mcp-server.cjs`：唯一的 stdio MCP server，`AHA_AGENT_URL` / `AHA_AGENT_TOKEN` / `AHA_AGENT_PLANE` 选择平面与工具定义（`WORKSTREAM_TOOL_DEFS` / `SWARM_TOOL_DEFS`，两者对 `post_message` 等同名工具的说明不同）；旧 `AHA_SWARM_*` / `AHA_WS_*` 变量仍可用。`swarm-mcp-server.cjs` / `workstream-mcp-server.cjs` 改为兼容入口（U5 删除）。`check-architecture` 改为核对 `WORKSTREAM_TOOL_DEFS` 与 `WORKSTREAM_TOOL_NAMES`。
+- `agent-runtime/agent-mcp-server.cjs`：唯一的 stdio MCP server，`AHA_AGENT_URL` / `AHA_AGENT_TOKEN` / `AHA_AGENT_PLANE` 选择平面与工具定义（`WORKSTREAM_TOOL_DEFS` / `SWARM_TOOL_DEFS`，两者对 `post_message` 等同名工具的说明不同）；旧 `AHA_SWARM_*` / `AHA_WS_*` 变量仍可用。旧的 `swarm-mcp-server.cjs` / `workstream-mcp-server.cjs` 已在 U5 删除。`check-architecture` 改为核对 `WORKSTREAM_TOOL_DEFS` 与 `WORKSTREAM_TOOL_NAMES`。
 - `agent-runtime/driver-launcher.ts`（`launchAgentDriver` / `agentMcpEnv`）：两套几乎相同的 CLI 启动器合一；`main.ts` 只部署一份 MCP server 到 userData，协调者与子 Agent 都用 `AHA_AGENT_*` 环境。`AHA_WS_TOKEN` / `AHA_AGENT_TOKEN` 加入 `ahaMcpSecrets` 脱敏。
 
 原计划：
@@ -95,6 +95,15 @@ U0 + U1 + U3 已覆盖主要工程收益（栅栏一致、去强转、单内核�
 
 Workstream 快照升版本：`SwarmSession` → Workstream 下的协作组，`SwarmMember` 并入 `Agent`（可选 mesh 成员信息：name、channels、lastSeenSeq、pendingWakeSeqs），`SwarmPost` 并入 `BoardEvent`。旧 `swarm-state.json` 一次性只读导入、原文件不动；新版本快照只读打开。需要迁移、回滚与真实 Git E2E 全覆盖。
 
-### U5 收尾
+### U5 收尾（部分完成）
+
+已做：删除 `swarm-mcp-server.cjs` / `workstream-mcp-server.cjs` 兼容入口，测试、验收脚本与 README 统一指向 `agent-runtime/agent-mcp-server.cjs`；构建只再复制这一个 MCP server。
+
+暂缓（等 U4 在真实数据上验证后再决定）：
+- 移除 `workstreamsEnabled: false`：它是 U4 存储迁移唯一的回滚路径（关掉后回到单文件 `swarm-state.json`，且该文件从未被 U4 改写）。
+- 删除 `WorkstreamSwarmBridge` / `SwarmStore` 单文件布局 / 单挂载 HTTP 包装：依赖记录类型合并（见 U4“未做”）。
+- 渲染层 swarm / workstream client 与 view-model 合并：需要配合视觉回归，不在本轮。
+
+原计划：
 
 删除 `WorkstreamSwarmBridge`、`swarm-store`、`swarm-http`、`swarm-mcp-server.cjs`；renderer 合并 swarm / workstream client 与 view-model；`workstreamsEnabled: false` 回滚开关在此一并移除（U0–U3 期间保留兜底）。

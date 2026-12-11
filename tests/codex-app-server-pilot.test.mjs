@@ -354,7 +354,7 @@ test('codexAppServerArgs disables built-in multi-agent mode only when Aha MCP is
   assert.equal(plain.some((arg) => arg.includes('features.multi_agent')), false);
 
   const mcp = {
-    serverPath: '/abs/workstream-mcp-server.cjs',
+    serverPath: '/abs/agent-mcp-server.cjs',
     env: { AHA_WS_URL: 'http://127.0.0.1:4321/workstream', AHA_WS_TOKEN: 'secret-token' },
     approvedTools: ['CreateTask', 'SpawnAgent'],
   };

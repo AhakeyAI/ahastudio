@@ -15,9 +15,9 @@ import { SwarmService } from '../dist-electron/swarm/swarm-service.js';
 import { SwarmStore } from '../dist-electron/swarm/swarm-store.js';
 import { delay, git, makeRepo, makeRuntime, McpToolError, startMcp, tmpDir, waitFor } from './helpers/workstream-harness.mjs';
 
-const SWARM_MCP = join(dirname(fileURLToPath(import.meta.url)), '..', 'dist-electron', 'swarm', 'swarm-mcp-server.cjs');
+const SWARM_MCP = join(dirname(fileURLToPath(import.meta.url)), '..', 'dist-electron', 'agent-runtime', 'agent-mcp-server.cjs');
 
-/** A Swarm member's MCP client over the real `swarm-mcp-server.cjs`. */
+/** A Swarm member's MCP client over the real `agent-mcp-server.cjs` (Swarm plane). */
 function startSwarmMcp(credentials) {
   const child = spawn(process.execPath, [SWARM_MCP], {
     env: { ...process.env, AHA_SWARM_URL: credentials.url, AHA_SWARM_TOKEN: credentials.token }, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,

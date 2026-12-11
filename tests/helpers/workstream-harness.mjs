@@ -1,5 +1,5 @@
 // Shared harness for the Workstreams W1b tests: temp Git repos, a minimal stdio MCP client for
-// `workstream-mcp-server.cjs`, scripted sub-agent drivers that act only through that MCP server,
+// `agent-mcp-server.cjs` (Workstream plane), scripted sub-agent drivers that act only through that MCP server,
 // and a WorkstreamService whose Orchestrator conversation (turn origin, busy flag, wake delivery)
 // the test controls.
 import { execFileSync, spawn } from 'node:child_process';
@@ -13,7 +13,7 @@ import { WorkstreamHttpServer } from '../../dist-electron/workstream/workstream-
 import { WorkstreamService } from '../../dist-electron/workstream/workstream-service.js';
 import { WorkstreamStore } from '../../dist-electron/workstream/workstream-store.js';
 
-export const WS_MCP_SERVER = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'dist-electron', 'workstream', 'workstream-mcp-server.cjs');
+export const WS_MCP_SERVER = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'dist-electron', 'agent-runtime', 'agent-mcp-server.cjs');
 
 export function git(cwd, ...args) {
   return execFileSync('git', args, { cwd, encoding: 'utf8', windowsHide: true }).trim();
@@ -60,7 +60,7 @@ export class McpToolError extends Error {
   }
 }
 
-/** A minimal MCP stdio client for `workstream-mcp-server.cjs`. */
+/** A minimal MCP stdio client for `agent-mcp-server.cjs` (Workstream plane). */
 export function startMcp(credentials) {
   const child = spawn(process.execPath, [WS_MCP_SERVER], {
     env: { ...process.env, AHA_WS_URL: credentials.url, AHA_WS_TOKEN: credentials.token },

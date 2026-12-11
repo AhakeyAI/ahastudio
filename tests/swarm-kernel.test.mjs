@@ -1,7 +1,7 @@
 // Swarm 2.0 kernel MVP (Phase S1): board parsing, doorbells and the ring breaker, crash-safe state,
 // the role matrix over the real stdio MCP server, lossless sync/land, and the full exit path
 // (host verification -> cross-CLI blind review -> person-confirmed publish) on a real Git repo.
-// Agents are scripted fake drivers that act only through `swarm-mcp-server.cjs`.
+// Agents are scripted fake drivers that act only through `agent-mcp-server.cjs` (Swarm plane).
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -16,7 +16,7 @@ import { SwarmHttpServer } from '../dist-electron/swarm/swarm-http.js';
 import { SwarmService } from '../dist-electron/swarm/swarm-service.js';
 import { SWARM_STATE_FILENAME, SwarmStore } from '../dist-electron/swarm/swarm-store.js';
 
-const MCP_SERVER = join(dirname(fileURLToPath(import.meta.url)), '..', 'dist-electron', 'swarm', 'swarm-mcp-server.cjs');
+const MCP_SERVER = join(dirname(fileURLToPath(import.meta.url)), '..', 'dist-electron', 'agent-runtime', 'agent-mcp-server.cjs');
 
 function git(cwd, ...args) {
   return execFileSync('git', args, { cwd, encoding: 'utf8', windowsHide: true }).trim();
@@ -47,7 +47,7 @@ async function waitFor(predicate, { timeoutMs = 30_000, label = 'condition' } = 
   }
 }
 
-/** A minimal MCP stdio client for `swarm-mcp-server.cjs`. */
+/** A minimal MCP stdio client for `agent-mcp-server.cjs` (Swarm plane). */
 function startMcp(env) {
   const child = spawn(process.execPath, [MCP_SERVER], {
     env: { ...process.env, ...env }, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,

@@ -55,7 +55,7 @@ store.load();
 let http;
 const service = new SwarmService({
   store,
-  launchDriver: createSwarmDriverLauncher({ mcpServerPath: join(root, 'dist-electron', 'swarm', 'swarm-mcp-server.cjs'), nodePath: node }),
+  launchDriver: createSwarmDriverLauncher({ mcpServerPath: join(root, 'dist-electron', 'agent-runtime', 'agent-mcp-server.cjs'), nodePath: node }),
   endpointUrl: () => http.url,
   availableClis: () => clis,
 });

@@ -8,8 +8,6 @@ const files = [
   ['electron/preload.cjs', 'dist-electron/preload.cjs'],
   ['electron/agent/agent-hook-relay.cjs', 'dist-electron/agent/agent-hook-relay.cjs'],
   ['electron/agent-runtime/agent-mcp-server.cjs', 'dist-electron/agent-runtime/agent-mcp-server.cjs'],
-  ['electron/swarm/swarm-mcp-server.cjs', 'dist-electron/swarm/swarm-mcp-server.cjs'],
-  ['electron/workstream/workstream-mcp-server.cjs', 'dist-electron/workstream/workstream-mcp-server.cjs'],
   ['electron/terminal-daemon/windows-pipe-acl.ps1', 'dist-electron/terminal-daemon/windows-pipe-acl.ps1'],
 ];
 
