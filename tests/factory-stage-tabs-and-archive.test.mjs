@@ -13,7 +13,42 @@ import ts from 'typescript';
 import { registerWorkstreamIpc } from '../dist-electron/ipc/workstream.js';
 import { workspaceStateSetSchema } from '../dist-electron/ipc/shell-pty.js';
 import { git, makeRepo, makeRuntime, startMcp, tmpDir, waitFor } from './helpers/workstream-harness.mjs';
+import { SwarmHttpServer } from '../dist-electron/swarm/swarm-http.js';
+import { SwarmService } from '../dist-electron/swarm/swarm-service.js';
+import { SwarmStore } from '../dist-electron/swarm/swarm-store.js';
 
+/** A Swarm member that idles every turn and confirms its OS exit when closed. */
+class IdleMemberDriver {
+  constructor(spec) {
+    this.spec = spec;
+    this.provider = spec.cliId;
+    this.capabilities = { resume: true, steer: false, policies: ['read-only', 'workspace-write', 'full-auto'] };
+    this.alive = true;
+    this.busy = false;
+    this.closing = false;
+    this.sessionId = null;
+    this.latestTurnKey = null;
+    this.exitConfirmed = new Promise((resolve) => { this.confirmExit = resolve; });
+  }
+  async open(input) {
+    this.sessionId = input.resumeSessionId ?? `fake-${this.spec.memberName}`;
+    return this.sessionId;
+  }
+  async startTurn({ turnKey }) {
+    this.latestTurnKey = turnKey;
+    setImmediate(() => this.spec.events.onTurnCompleted(turnKey, { turnId: turnKey, stopReason: 'completed', finalText: 'idle', diff: null, usage: null, error: null }));
+    return { status: 'accepted' };
+  }
+  async interrupt() { return false; }
+  async waitForIdle() { return true; }
+  read() { return null; }
+  redactText(text) { return text; }
+  async close() {
+    this.alive = false;
+    this.processExited = true;
+    this.confirmExit();
+  }
+}
 const dir = mkdtempSync(join(tmpdir(), 'aha-stage-tabs-'));
 test.after(() => rmSync(dir, { recursive: true, force: true }));
 
@@ -313,4 +348,104 @@ test('lifecycle: delete refuses dirty worktrees, force keeps them on disk, remov
   assert.equal(git(repo, 'rev-parse', 'HEAD'), headBefore, 'the bound repository is untouched');
   assert.equal(readFileSync(join(repo, 'README.md'), 'utf8'), '# app\n');
   assert.ok(rt.drivers.every((d) => d.processExited), 'every sub-agent process exited before removal');
+});
+
+// Review follow-ups: an archived Workstream never starts or revives a writer ---------------------
+
+test('archived: HandoffAgent, grant, outcome ack and queued runner turns are refused; restore resumes delivery', async (t) => {
+  const rt = await setup(t, { dev: async () => 'done' });
+  const { invoke, ws, store, service, drivers } = rt;
+  const orch = startMcp(service.orchestratorCredentials(ws.id));
+  t.after(() => orch.close());
+  await orch.tools();
+  await orch.call('CreateTask', { title: 'Dev', repoId: ws.primaryRepoId });
+  await orch.call('SpawnAgent', { handle: 'dev', cli: 'codex', taskId: 'TASK-1', brief: 'work' });
+  await waitFor(() => store.listAgents(ws.id).find((a) => a.handle === 'dev')?.status === 'idle', { label: 'dev idle' });
+  const dev = store.listAgents(ws.id).find((a) => a.handle === 'dev');
+  const launched = drivers.length;
+
+  assert.equal((await invoke('archive', { workstreamId: ws.id })).ok, true);
+  assert.ok(drivers.every((d) => d.processExited), 'archive stops every writer behind the exit fence');
+  assert.ok(store.listBoardEvents(ws.id).some((e) => /Workstream 已归档/.test(e.summary)), 'the board records the archive');
+
+  await assert.rejects(orch.call('HandoffAgent', { sessionId: 'dev', targetCli: 'claude' }), (error) => error.data?.reason === 'workstream_archived');
+  await assert.rejects(orch.call('SendMessage', { sessionId: 'dev', message: 'wake up' }), (error) => error.data?.reason === 'workstream_archived');
+  assert.throws(() => service.grantAgentPermission(ws.id, dev.id, 'nope', { via: 'ui' }), /没有编号/);
+  store.markAgentOutcomeUnknown(ws.id, dev.id, 'crash');
+  assert.throws(() => service.acknowledgeUnknownOutcomeByPerson(ws.id, dev.id), (error) => error.data?.reason === 'workstream_archived');
+  store.acknowledgeUnknownOutcome(ws.id, dev.id, { via: 'person' });
+
+  // The runner is the last chokepoint: a turn queued behind the service's back never starts.
+  service.runner.enqueueMessage(ws.id, dev.id, 'sneaky turn');
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.equal(drivers.length, launched, 'no writer is spawned for an archived Workstream');
+
+  assert.equal((await invoke('restore', { workstreamId: ws.id })).ok, true);
+  await waitFor(() => drivers.length > launched, { label: 'queued turn delivered after restore' });
+});
+
+test('delete: a writer that has not confirmed exit refuses delete and leaves the status unchanged', async (t) => {
+  const rt = await setup(t);
+  const { invoke, store, service, root } = rt;
+  const other = store.createWorkstream({ title: 'Other', orchestratorCwd: root });
+  store.insertAgent(other.id, { role: 'task-agent', title: 'stuck', handle: 'stuck', cliId: 'codex', cwd: root, readOnly: true });
+  const realLive = service.runner.hasLiveWriter.bind(service.runner);
+  service.runner.hasLiveWriter = () => true;
+  t.after(() => { service.runner.hasLiveWriter = realLive; });
+  const res = await invoke('delete', { workstreamId: other.id });
+  assert.equal(res.ok, false);
+  assert.equal(res.data?.reason, 'writer_still_running');
+  const after = store.getWorkstream(other.id);
+  assert.equal(after.status, 'active', 'the refused delete rolls the status back');
+  assert.equal(after.archivedAt, null);
+});
+
+test('delete: nested Swarm sessions are removed from swarm-state once every member is retired', async (t) => {
+  const root = tmpDir(t, 'aha-ws-lifecycle-swarm-');
+  const repo = makeRepo(root);
+  const rt = await makeRuntime(t, { root, repo });
+  const swarmStore = new SwarmStore();
+  swarmStore.load();
+  let swarmHttp;
+  const swarm = new SwarmService({
+    store: swarmStore,
+    launchDriver: (spec) => new IdleMemberDriver(spec),
+    endpointUrl: () => swarmHttp.url,
+    availableClis: () => ['codex', 'claude'],
+    ...rt.service.swarmHooks(),
+  });
+  swarmHttp = new SwarmHttpServer(swarm);
+  await swarmHttp.listen();
+  rt.service.attachSwarm(swarm);
+  t.after(async () => {
+    await swarm.dispose();
+    await swarmHttp.close();
+    swarmStore.close();
+  });
+  const { service, store, ws } = rt;
+  store.createWorkstream({ title: 'Other', orchestratorCwd: root });
+  const orch = startMcp(service.orchestratorCredentials(ws.id));
+  t.after(() => orch.close());
+  await orch.tools();
+  await orch.call('CreateTask', { title: 'Swarm', repoId: ws.primaryRepoId });
+  const { swarmId } = await orch.call('StartTaskSwarm', { taskId: 'TASK-1', objective: 'Look around', mode: 'swarm' });
+  const added = await orch.call('swarm', { action: 'add', name: 'helper', cli: 'codex', brief: 'look' });
+  assert.ok(swarmStore.getSession(swarmId));
+  assert.equal(await swarm.removeSession(swarmId), false, 'a Swarm with a live member is never dropped');
+
+  const ipc = captureIpc(t);
+  const registration = registerWorkstreamIpc(ipc.ctx, {
+    service,
+    orchestratorSessionId: () => null,
+    ensureOrchestratorSession: async () => 'agent-session-orch',
+    sendToOrchestrator: async () => ({ accepted: true, queued: false }),
+    onAgentTimeline: () => () => {},
+    resolveRepo: async (path) => ({ rootPath: path, defaultBranch: 'main' }),
+  });
+  t.after(() => registration.dispose());
+  const res = await ipc.invoke('delete', { workstreamId: ws.id, force: true });
+  assert.equal(res.ok, true, JSON.stringify(res));
+  assert.equal(swarmStore.getSession(swarmId), undefined, 'no orphan nested Swarm session survives');
+  assert.deepEqual(swarmStore.listMembers(swarmId), []);
+  assert.equal(added.worktreePath && existsSync(added.worktreePath), false, 'the clean member worktree is removed');
 });

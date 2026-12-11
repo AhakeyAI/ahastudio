@@ -652,8 +652,10 @@ export class WorkstreamAgentRunner {
     const queue = this.queues.get(agentId);
     if (this.closed || this.holds.has(agentId) || !queue || queue.messages.length === 0) return false;
     const agent = this.deps.store.getAgent(queue.workstreamId, agentId);
-    // Archived or unknown-outcome agents never start a turn; the service gates before queueing.
-    return Boolean(this.deps.store.getWorkstream(queue.workstreamId) && agent && !agent.archived && !agent.lastOutcomeUnknown);
+    // Archived or unknown-outcome agents, and every agent of an archived Workstream, never start a
+    // turn; the service gates before queueing, this is the last chokepoint.
+    const workstream = this.deps.store.getWorkstream(queue.workstreamId);
+    return Boolean(workstream && workstream.status !== 'archived' && agent && !agent.archived && !agent.lastOutcomeUnknown);
   }
 
   private async settleStop(agentId: string): Promise<void> {

@@ -799,6 +799,28 @@ export class SwarmService {
     return stopped;
   }
 
+  /**
+   * Forgets a Swarm whose owner is gone. Refused (returns false) while any worker member is still
+   * live or holds a runtime, so a record is never dropped under a running process.
+   */
+  async removeSession(swarmIdValue: string): Promise<boolean> {
+    const session = this.store.getSession(swarmIdValue);
+    if (!session) return false;
+    const members = this.store.listMembers(session.id);
+    if (members.some((m) => this.runtime.has(m.id) || (m.roleKind === 'member' && m.state !== 'killed'))) return false;
+    for (const member of members) this.timelines.delete(member.id);
+    const token = this.coordinatorTokens.get(session.id);
+    if (token) this.tokens.delete(token);
+    this.coordinatorTokens.delete(session.id);
+    for (const [key, caller] of this.tokens) {
+      if (caller.swarmId === session.id) this.tokens.delete(key);
+    }
+    this.store.removeSession(session.id);
+    await this.store.flushDurable();
+    this.changed(session.id, 'swarm:removed');
+    return true;
+  }
+
   /** Lets a member that has been idle for `idleMs` go dormant; a later `@name` resumes its conversation. */
   async stopIdleMembers(idleMs: number): Promise<string[]> {
     const stopped: string[] = [];

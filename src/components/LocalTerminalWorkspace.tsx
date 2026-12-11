@@ -1078,11 +1078,19 @@ export function LocalTerminalWorkspace({
       const win = stage.windows.find((item) => item.id === id);
       if (!win) return;
       if (win.type === 'agent-session' && win.workerId) {
-        void window.vibeMeet?.agentSessions?.close({ id: win.workerId });
+        const title = win.title;
+        const reportCloseFailure = (detail: string) => handleNotify(`「${title}」的会话没有正常关闭：${detail}`);
+        Promise.resolve(window.vibeMeet?.agentSessions?.close({ id: win.workerId }))
+          .then((res) => {
+            if (res && !res.ok) reportCloseFailure(res.error ?? '未知错误');
+          })
+          .catch((error: unknown) => reportCloseFailure(error instanceof Error ? error.message : String(error)));
         timelineSnapshotStore.forget(win.workerId);
       }
       setStageTabs((prev) => forgetPreviewWindow(forgetStageContext(prev, windowContextKey(id)), id));
-      void stageWindowStore.closeWindow(id);
+      stageWindowStore.closeWindow(id).catch((error: unknown) => {
+        handleNotify(`删除「${win.title}」失败：${error instanceof Error ? error.message : String(error)}`);
+      });
     },
   };
   const windowActionsRef = useRef(windowActionsLatest);

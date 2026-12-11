@@ -491,6 +491,7 @@ export class WorkstreamService {
   acknowledgeUnknownOutcomeByPerson(workstreamId: string, agentId: string): WorkstreamAgent {
     const target = this.store.getAgent(workstreamId, agentId);
     if (target?.lastOutcomeUnknown && target.role !== 'orchestrator') this.assertWriterStopped(target);
+    if (target && target.role !== 'orchestrator') this.assertNotArchived(this.requireWorkstream(workstreamId));
     const result = this.store.acknowledgeUnknownOutcome(workstreamId, agentId, { via: 'person' });
     if (!result.ok) throw new WorkstreamError('operation_rejected', result.message, { reason: result.code });
     if (agentId === this.requireWorkstream(workstreamId).orchestratorAgentId) this.wakeQueue.notifySessionIdle(workstreamId);
@@ -909,6 +910,7 @@ export class WorkstreamService {
   async handoffAgent(caller: WorkstreamCaller, args: Record<string, unknown>): Promise<Record<string, unknown>> {
     const ws = this.requireWorkstream(caller.workstreamId);
     this.store.assertWritable(ws.id);
+    this.assertNotArchived(ws);
     const target = this.resolveAgent(ws.id, args.sessionId ?? args.agentId);
     if (target.role === 'orchestrator') {
       throw new WorkstreamError('operation_rejected', 'Orchestrator 的 CLI 不能热接力；它的对话就在主对话里。', { reason: 'not_handoffable' });
@@ -1039,6 +1041,7 @@ export class WorkstreamService {
   ): Record<string, unknown> {
     const found = this.runner.findPermissionRequest(requestId);
     if (!found || found.request.workstreamId !== workstreamId || found.request.agentId !== agentId) throw new WorkstreamError('not_found', `没有编号为 ${requestId} 的权限请求。`);
+    this.assertNotArchived(this.requireWorkstream(workstreamId));
     const words = via.via === 'chat' ? this.requirePersonTurnConfirmation(via.sessionId, found.request.at, '放行权限') : null;
     const result = this.runner.grantOnce(requestId, via.via, agentId);
     this.store.appendBoardEvent(workstreamId, {
@@ -1638,6 +1641,9 @@ export class WorkstreamService {
       if (previous !== 'archived') this.store.updateWorkstream(ws.id, { status: previous });
       throw error;
     }
+    if (previous !== 'archived') {
+      this.store.appendBoardEvent(ws.id, { kind: 'agent-message', from: 'user', summary: 'Workstream 已归档：运行中的子 Agent 与排队的回合已停止，恢复后可继续。' });
+    }
     if (this.store.getActiveWorkstreamId() === ws.id) this.store.setActiveWorkstream(this.store.nextActiveWorkstreamId(ws.id));
     return { workstream: this.requireWorkstream(ws.id), activeWorkstreamId: this.store.getActiveWorkstreamId() };
   }
@@ -1649,6 +1655,9 @@ export class WorkstreamService {
     if (ws.status === 'archived') this.store.updateWorkstream(ws.id, { status: 'active' });
     this.store.setActiveWorkstream(ws.id);
     this.wakeQueue.notifySessionIdle(ws.id);
+    for (const agent of this.store.listAgents(ws.id)) {
+      if (agent.role !== 'orchestrator' && agent.role !== 'swarm-member') this.runner.pump(agent.id);
+    }
     return { workstream: this.requireWorkstream(ws.id), activeWorkstreamId: this.store.getActiveWorkstreamId() };
   }
 
@@ -1708,6 +1717,7 @@ export class WorkstreamService {
     const agents = this.store.listAgents(ws.id, { includeArchived: true }).filter((a) => a.role !== 'orchestrator');
     const live = agents.filter((a) => this.runner.hasLiveWriter(a.id));
     if (live.length > 0) {
+      if (previous !== 'archived') this.store.updateWorkstream(ws.id, { status: previous });
       throw new WorkstreamError(
         'operation_rejected',
         `${live.map((a) => `@${a.handle}`).join('、')} 的进程还没有确认退出，不能删除 Workstream；请稍后再试。`,
@@ -1737,6 +1747,8 @@ export class WorkstreamService {
           }
           if (member.worktreePath && existsSync(member.worktreePath)) kept.add(member.worktreePath);
         }
+        // Every member is retired now; drop the nested Swarm so swarm-state.json keeps no orphan.
+        await swarm.removeSession(swarmId);
       }
     }
     await opts.beforeRemove?.();
