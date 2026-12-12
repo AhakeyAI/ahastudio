@@ -1552,7 +1552,7 @@ export class AgentSessionManager {
         const usage = contextUsageFromSample(info.provider, info.model, sample, this.now);
         if (!usage) return;
         info.contextUsage = usage;
-        this.sessionsChanged();
+        this.notifySessions();
       },
       onGoalChanged: (goal) => {
         if (!current()) return;
