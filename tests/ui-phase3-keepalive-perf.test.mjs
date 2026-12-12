@@ -29,6 +29,10 @@ const { createTimelineSnapshotStore } = await import(await loadTs('../src/lib/ti
 const { isGitStatusEqual } = await import(await loadTs('../src/lib/git-status-equality.ts'));
 const virtual = await import(await loadTs('../src/lib/virtual-list.ts'));
 
+const { applyWorkerTimelinePatch: mergePatch, pendingApprovals } = await import(timelineModelUrl);
+const { createReplyIndex } = await import(await loadTs('../src/lib/session-turn-model.ts'));
+const { createTimelinePatchRouter } = await import(await loadTs('../src/lib/timeline-patch-router.ts'));
+
 // ---- keep-alive pool ----
 
 test('keep-alive: active tab moves to the front, closed tabs drop out, inactive tabs beyond the limit are evicted', () => {
@@ -288,21 +292,25 @@ globalThis.requestAnimationFrame = (cb) => { cb(); return 1; };
 globalThis.cancelAnimationFrame = () => {};
 globalThis.localStorage ??= { getItem: () => null, setItem() {} };
 
-const ownedUtf16Url = await loadTs('../src/lib/shared/owned-utf16-suffix.ts');
-const ownRetainedUrl = await loadTs('../src/lib/shared/own-retained-string.ts', { './owned-utf16-suffix': ownedUtf16Url });
-const osc133Url = await loadTs('../src/lib/shared/terminal/output/terminal-osc133-command-finished.ts', { '../../own-retained-string': ownRetainedUrl });
-const oscTrackerUrl = await loadTs('../src/lib/terminal-osc-tracker.ts', {
-  './shared/own-retained-string': ownRetainedUrl,
-  './shared/terminal/output/terminal-osc133-command-finished': osc133Url,
-});
-const appearanceUrl = await loadTs('../src/lib/terminal-appearance.ts');
-const sessionSource = await readFile(new URL('../src/lib/terminal-session.ts', import.meta.url), 'utf8');
-const { TerminalSession, PTY_RESIZE_DEBOUNCE_MS } = await import(moduleUrl('const {Terminal, FitAddon, Unicode11Addon} = globalThis.__terminalTest;\n'
-  + `import { createTerminalOscTracker } from ${JSON.stringify(oscTrackerUrl)};\n`
-  + `import { TERMINAL_FONT_FAMILY } from ${JSON.stringify(appearanceUrl)};\n`
-  + sessionSource.replace(/^import .*;\r?\n/gm, '')));
+// Keep async fixture setup inside a test. With --test-force-exit an await between
+// registrations can let the runner exit before the remaining tests are registered.
+async function loadTerminalFixture() {
+  const ownedUtf16Url = await loadTs('../src/lib/shared/owned-utf16-suffix.ts');
+  const ownRetainedUrl = await loadTs('../src/lib/shared/own-retained-string.ts', { './owned-utf16-suffix': ownedUtf16Url });
+  const osc133Url = await loadTs('../src/lib/shared/terminal/output/terminal-osc133-command-finished.ts', { '../../own-retained-string': ownRetainedUrl });
+  const oscTrackerUrl = await loadTs('../src/lib/terminal-osc-tracker.ts', {
+    './shared/own-retained-string': ownRetainedUrl,
+    './shared/terminal/output/terminal-osc133-command-finished': osc133Url,
+  });
+  const appearanceUrl = await loadTs('../src/lib/terminal-appearance.ts');
+  const sessionSource = await readFile(new URL('../src/lib/terminal-session.ts', import.meta.url), 'utf8');
+  return import(moduleUrl('const {Terminal, FitAddon, Unicode11Addon} = globalThis.__terminalTest;\n'
+    + `import { createTerminalOscTracker } from ${JSON.stringify(oscTrackerUrl)};\n`
+    + `import { TERMINAL_FONT_FAMILY } from ${JSON.stringify(appearanceUrl)};\n`
+    + sessionSource.replace(/^import .*;\r?\n/gm, '')));
+}
 
-async function runningSession() {
+async function runningSession(TerminalSession) {
   const resizes = [];
   const transport = {
     expectedPtyId: 'local-a',
@@ -322,10 +330,11 @@ async function runningSession() {
 }
 
 test('PTY resize: a burst of layout changes sends one resize 80 ms after the last; unmount and close cancel it', async () => {
+  const { TerminalSession, PTY_RESIZE_DEBOUNCE_MS } = await loadTerminalFixture();
   assert.equal(PTY_RESIZE_DEBOUNCE_MS, 80);
   mock.timers.enable({ apis: ['setTimeout'] });
   try {
-    const { session, host, resizes, terminal } = await runningSession();
+    const { session, host, resizes, terminal } = await runningSession(TerminalSession);
     for (const cols of [90, 100, 110]) {
       terminal.cols = cols;
       observedResize();
@@ -471,4 +480,116 @@ test('spinner CSS: stepped rotation, offscreen pause and reduced-motion fallback
   assert.ok(/prefers-reduced-motion:\s*reduce\)\s*\{\s*\.aha-spinner-frame\.is-rotating,\s*\.aha-working-spinner \{ animation: none; \}/.test(css), 'reduced motion: no rotation');
   const clock = await readFile(new URL('../src/components/ui/shared-animation-clock.ts', import.meta.url), 'utf8');
   assert.match(clock, /startTime = 0/);
+});
+
+function batch(workerHandle, seq, turns) {
+  const { turns: _, ...header } = snapshot(workerHandle, seq);
+  return { workerHandle, seq, header, turns };
+}
+
+test('streaming: batch indexes preserve order, per-turn IDs, replacement and input immutability', () => {
+  const t1 = turn('t1', 'one');
+  const t3 = turn('t3', 'three');
+  const before = snapshot('A', 1, [t1, t3]);
+  const items = Array.from({ length: 500 }, (_, i) => ({ id: String(i), text: String(i) }));
+  const patch = batch('A', 2, [
+    { ...t3, items: [...items, { id: '1', text: 'last' }, { id: 'm', text: 'new' }] },
+    turn('t4', 'four'), turn('t2', 'two'),
+  ]);
+  const result = mergePatch(before, patch);
+  assert.deepEqual(result.turns.map(t => t.key), ['t1', 't2', 't3', 't4']);
+  assert.equal(result.turns[0], t1);
+  assert.equal(result.turns[2].items.length, 501);
+  assert.equal(result.turns[2].items[0].text, 'new');
+  assert.equal(result.turns[2].items[2].text, 'last');
+  assert.equal(before.turns[1].items[0].text, 'three');
+  const reordered = mergePatch(result, batch('A', 3, [{ ...t3, generation: 0, items: [] }]));
+  assert.equal(reordered.turns[0].items, result.turns[2].items);
+  assert.equal(reordered.turns[0].key, 't3');
+  assert.equal(mergePatch(result, { ...batch('A', 3, []), liveBytes: 2 ** 21 }).turns, result.turns);
+  const small = mergePatch(result, { ...batch('A', 3, []), liveBytes: 1024 });
+  assert.ok(Buffer.byteLength(JSON.stringify(small)) <= 1024);
+  const trimmed = mergePatch(result, { ...batch('A', 3, []), firstGeneration: 3 });
+  assert.deepEqual(trimmed.turns.map(t => t.key), ['t3', 't4']);
+});
+
+test('streaming: deltas reuse reveal keys and skip unchanged history, approvals follow replacements', () => {
+  const select = createReplyIndex();
+  const history = turn('t1', 'answer');
+  history.status = history.items[0].status = 'completed';
+  const approval = { id: 'ask', kind: 'approval', status: 'pending' };
+  history.items.push(approval);
+  let reads = 0;
+  const message = history.items[0];
+  Object.defineProperty(message, 'text', { get() { reads++; return 'answer'; } });
+  const live = turn('t2', 'partial');
+  const initial = select([history, live]);
+  assert.equal(initial.latestResponseKey, 't1:m');
+  const baseline = reads;
+  const next = select([history, turn('t2', 'more')]);
+  assert.equal(reads, baseline);
+  assert.equal(next.rowKeys, initial.rowKeys);
+  assert.equal(next.loadedIds, initial.loadedIds);
+  assert.deepEqual(pendingApprovals(snapshot('A', 1, [history, live])), [approval]);
+  const updated = { ...history, items: [message, { ...approval, status: 'approved' }] };
+  const final = { ...live, status: 'completed', items: [{ ...live.items[0], status: 'completed' }] };
+  assert.deepEqual(pendingApprovals(snapshot('A', 2, [updated, final])), []);
+  assert.equal(select([updated, final]).latestResponseKey, 't2:m');
+  assert.deepEqual(select([final]).rowKeys, ['t2:m']);
+  assert.equal(select([]).latestResponseKey, null);
+});
+
+test('streaming: alternate handles catch up and stay isolated through refetch and eviction', async () => {
+  const fake = fakeTimelineApi();
+  const store = createTimelineSnapshotStore(() => fake.api, 1);
+  const close = store.open('alias');
+  fake.emitPatch(batch('actual', 2, [turn('t2', 'early')]));
+  await fake.resolveAll(() => ({ ok: true, timeline: snapshot('actual', 1) }));
+  assert.equal(fake.pending.length, 1);
+  fake.emitPatch(batch('actual', 3, [turn('t3', 'later')]));
+  await fake.resolveAll(() => ({ ok: true, timeline: snapshot('actual', 2, [turn('t2', 'early')]) }));
+  assert.deepEqual(store.getState('alias').timeline.turns.map(t => t.key), ['t2', 't3']);
+  close();
+  store.open('other');
+  await fake.resolveAll(id => ({ ok: true, timeline: snapshot(id, 1) }));
+  fake.emitPatch(batch('actual', 4, [turn('t4', 'unrelated')]));
+  assert.deepEqual(store.cachedIds(), ['other']);
+  assert.equal(store.getState('other').timeline.seq, 1);
+  store.reset();
+});
+
+test('streaming: member views share one subscription per transport and release it on last close', () => {
+  const subscribe = createTimelinePatchRouter((source, cb) => {
+    assert.equal(source.listener, undefined);
+    source.listener = cb;
+    return () => { delete source.listener; };
+  });
+  const a = {}, b = {}, received = [];
+  const off1 = subscribe(a, 'x', () => received.push('x1'));
+  const off2 = subscribe(a, 'x', () => received.push('x2'));
+  const off3 = subscribe(a, 'y', () => received.push('y'));
+  const off4 = subscribe(b, 'x', () => received.push('other'));
+  a.listener(batch('x', 1, []));
+  off1();
+  off1();
+  a.listener(batch('x', 2, []));
+  off2();
+  a.listener(batch('x', 3, []));
+  a.listener(batch('y', 4, []));
+  off3();
+  assert.equal(a.listener, undefined);
+  b.listener(batch('x', 5, []));
+  off4();
+  assert.deepEqual(received, ['x1', 'x2', 'x2', 'y', 'other']);
+});
+
+test('streaming: a transport can replay a patch during subscription', () => {
+  const subscribe = createTimelinePatchRouter((_, emit) => {
+    emit(batch('w', 3, []));
+    return () => {};
+  });
+  const seen = [];
+  const off = subscribe({}, 'w', patch => seen.push(patch.seq));
+  off();
+  assert.deepEqual(seen, [3]);
 });

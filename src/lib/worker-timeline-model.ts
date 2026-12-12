@@ -23,27 +23,45 @@ export function applyWorkerTimelinePatch(
   if (snapshot && snapshot.workerHandle !== patch.workerHandle) return snapshot;
   if (snapshot && patch.seq <= snapshot.seq) return snapshot;
   const first = patch.firstGeneration;
-  const turns = snapshot?.turns.filter((turn) => first === undefined || turn.generation >= first) ?? [];
+  const previous = snapshot?.turns ?? [];
+  const evict = first !== undefined && previous.length > 0 && previous[0]!.generation < first;
+  if (!evict && !patch.turns.length && !patch.liveBytes) return { ...patch.header, turns: previous };
+  const turns = evict ? previous.filter(turn => turn.generation >= first) : [...previous];
+  const byKey = patch.turns.length > 1 ? new Map(turns.map((turn, i) => [turn.key, i])) : null;
+  let needsSort = false;
   for (const patchTurn of patch.turns) {
-    const index = turns.findIndex((turn) => turn.key === patchTurn.key);
+    const last = turns.at(-1);
+    const index = last?.key === patchTurn.key ? turns.length - 1
+      : byKey ? byKey.get(patchTurn.key) ?? -1 : turns.findIndex(turn => turn.key === patchTurn.key);
     if (index < 0) {
+      if (last && compareTurns(last, patchTurn) > 0) needsSort = true;
+      byKey?.set(patchTurn.key, turns.length);
       turns.push({ ...patchTurn, items: [...patchTurn.items] });
       continue;
     }
     const current = turns[index]!;
+    if (compareTurns(current, patchTurn) !== 0) needsSort = true;
     const removed = patch.removedItems?.find((entry) => entry.turnKey === current.key);
     const ids = removed && new Set(removed.ids);
+    if (!ids && !patchTurn.items.length) {
+      turns[index] = { ...current, ...patchTurn, items: current.items };
+      continue;
+    }
     const items = ids ? current.items.filter((item) => !ids.has(item.id)) : [...current.items];
+    // Streaming usually replaces the tail. Build a lookup only for larger batches.
+    const byId = patchTurn.items.length > 4 ? new Map(items.map((item, i) => [item.id, i])) : null;
     const previousOrder = originalOrder.get(current.items);
     let order = previousOrder && ids ? previousOrder.filter(id => !ids.has(id)) : previousOrder;
     let positions: Map<string, number> | undefined;
     let restoreOrder = false;
     for (const item of patchTurn.items) {
-      const at = items.findIndex((entry) => entry.id === item.id);
+      const at = items.at(-1)?.id === item.id ? items.length - 1
+        : byId ? byId.get(item.id) ?? -1 : items.findIndex(entry => entry.id === item.id);
       if (at >= 0) {
         items[at] = item;
         continue;
       }
+      byId?.set(item.id, items.length);
       items.push(item);
       if (!order) continue;
       positions ??= new Map(order.map((id, index) => [id, index]));
@@ -59,10 +77,18 @@ export function applyWorkerTimelinePatch(
     const { items: _patchItems, ...header } = patchTurn;
     turns[index] = { ...current, ...header, items };
   }
-  turns.sort((a, b) => a.generation - b.generation || a.startedAt - b.startedAt);
+  if (needsSort) turns.sort(compareTurns);
   const next = { ...patch.header, turns };
   if (patch.liveBytes) trimLiveHistory(next, patch.liveBytes);
+  // Metadata may also change the byte budget. Reuse the array only after checking retention.
+  if (!patch.turns.length && turns.length === previous.length && turns.every((turn, i) => turn === previous[i])) {
+    next.turns = previous;
+  }
   return next;
+}
+
+function compareTurns(a: WorkerTimelineTurn, b: WorkerTimelineTurn): number {
+  return a.generation - b.generation || a.startedAt - b.startedAt;
 }
 
 // Patch objects are immutable. Count only changed payloads, never re-encode the whole history.
@@ -335,12 +361,20 @@ export function activeTimelineTurn(snapshot: WorkerTimelineSnapshot | null): Wor
   return last && last.status === 'running' ? last : null;
 }
 
-export function pendingApprovals(snapshot: WorkerTimelineSnapshot | null): Array<Extract<WorkerTimelineItem, { kind: 'approval' }>> {
-  if (!snapshot) return [];
-  return snapshot.turns.flatMap((turn) =>
-    turn.items.filter((item): item is Extract<WorkerTimelineItem, { kind: 'approval' }> =>
-      item.kind === 'approval' && item.status === 'pending'),
-  );
+type ApprovalItem = Extract<WorkerTimelineItem, { kind: 'approval' }>;
+const approvalsByItems = new WeakMap<WorkerTimelineItem[], ApprovalItem[]>();
+
+export function pendingApprovals(snapshot: WorkerTimelineSnapshot | null): ApprovalItem[] {
+  const pending: ApprovalItem[] = [];
+  for (const { items } of snapshot?.turns ?? []) {
+    let approvals = approvalsByItems.get(items);
+    if (!approvals) {
+      approvals = items.filter((item): item is ApprovalItem => item.kind === 'approval' && item.status === 'pending');
+      approvalsByItems.set(items, approvals);
+    }
+    if (approvals.length) pending.push(...approvals);
+  }
+  return pending;
 }
 
 export type DiffLineKind = 'add' | 'del' | 'hunk' | 'meta' | 'ctx';
