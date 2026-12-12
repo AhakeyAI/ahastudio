@@ -10,6 +10,11 @@ import type {
   WorkerTimelineTurn,
 } from '../types';
 
+// Keep only IDs for locally evicted items. Explicit host removals end an ID's lifetime.
+const originalOrder = new WeakMap<WorkerTimelineItem[], readonly string[]>();
+// Remember only the bytes saved, so pressure subsides when old turns leave the window.
+const promptSavings = new WeakMap<WorkerTimelineTurn, number>();
+
 /** Merges a coalesced patch (full item states) into a snapshot; stale or foreign patches are ignored. */
 export function applyWorkerTimelinePatch(
   snapshot: WorkerTimelineSnapshot | null,
@@ -17,7 +22,8 @@ export function applyWorkerTimelinePatch(
 ): WorkerTimelineSnapshot {
   if (snapshot && snapshot.workerHandle !== patch.workerHandle) return snapshot;
   if (snapshot && patch.seq <= snapshot.seq) return snapshot;
-  const turns = snapshot ? [...snapshot.turns] : [];
+  const first = patch.firstGeneration;
+  const turns = snapshot?.turns.filter((turn) => first === undefined || turn.generation >= first) ?? [];
   for (const patchTurn of patch.turns) {
     const index = turns.findIndex((turn) => turn.key === patchTurn.key);
     if (index < 0) {
@@ -25,17 +31,110 @@ export function applyWorkerTimelinePatch(
       continue;
     }
     const current = turns[index]!;
-    const items = [...current.items];
+    const removed = patch.removedItems?.find((entry) => entry.turnKey === current.key);
+    const ids = removed && new Set(removed.ids);
+    const items = ids ? current.items.filter((item) => !ids.has(item.id)) : [...current.items];
+    const previousOrder = originalOrder.get(current.items);
+    let order = previousOrder && ids ? previousOrder.filter(id => !ids.has(id)) : previousOrder;
+    let positions: Map<string, number> | undefined;
+    let restoreOrder = false;
     for (const item of patchTurn.items) {
       const at = items.findIndex((entry) => entry.id === item.id);
-      if (at < 0) items.push(item);
-      else items[at] = item;
+      if (at >= 0) {
+        items[at] = item;
+        continue;
+      }
+      items.push(item);
+      if (!order) continue;
+      positions ??= new Map(order.map((id, index) => [id, index]));
+      if (positions.has(item.id)) restoreOrder = true;
+      else positions.set(item.id, positions.size);
     }
+    if (positions && restoreOrder) {
+      const ranks = positions;
+      items.sort((a, b) => ranks.get(a.id)! - ranks.get(b.id)!);
+    }
+    if (positions) order = [...positions.keys()];
+    if (order && order.length > items.length) originalOrder.set(items, order);
     const { items: _patchItems, ...header } = patchTurn;
     turns[index] = { ...current, ...header, items };
   }
   turns.sort((a, b) => a.generation - b.generation || a.startedAt - b.startedAt);
-  return { ...patch.header, turns };
+  const next = { ...patch.header, turns };
+  if (patch.liveBytes) trimLiveHistory(next, patch.liveBytes);
+  return next;
+}
+
+// Patch objects are immutable. Count only changed payloads, never re-encode the whole history.
+const sizes = new WeakMap<object, number>();
+const encoder = new TextEncoder();
+function bytes(value: object): number {
+  const cached = sizes.get(value);
+  if (cached !== undefined) return cached;
+  const size = encoder.encode(JSON.stringify(value)).length;
+  sizes.set(value, size);
+  return size;
+}
+
+function turnBytes(turn: WorkerTimelineTurn): number {
+  const cached = sizes.get(turn);
+  if (cached !== undefined) return cached;
+  const size = bytes({ ...turn, items: [] }) +
+    turn.items.reduce((sum, item, index) => sum + bytes(item) + (index ? 1 : 0), 0);
+  sizes.set(turn, size);
+  return size;
+}
+
+// Mirror the host's prompt cap once under pressure, including subsequent full turn headers.
+// Only the new snapshot is mutable. Live work and the latest result may exceed the soft budget.
+function trimLiveHistory(snapshot: WorkerTimelineSnapshot, budget: number): void {
+  const { turns } = snapshot;
+  let excess = bytes({ ...snapshot, turns: [] }) - budget;
+  let saved = 0;
+  for (const [i, turn] of turns.entries()) {
+    excess += turnBytes(turn) + (i ? 1 : 0);
+    saved += promptSavings.get(turn) ?? 0;
+  }
+  if (excess + saved <= 0) return;
+  const limit = 2 * 1024;
+  for (const [i, turn] of turns.entries()) {
+    if (turn.prompt.length <= limit || promptSavings.has(turn)) continue;
+    const prompt = turn.prompt.slice(0, limit) + '\n…[truncated]';
+    if (prompt === turn.prompt) continue;
+    const shortened = { ...turn, prompt };
+    const delta = turnBytes(turn) - turnBytes(shortened);
+    promptSavings.set(shortened, delta);
+    turns[i] = shortened;
+    excess -= delta;
+  }
+  for (let i = 0; i < turns.length && excess > 0; i++) {
+    const turn = turns[i]!;
+    const newest = i === turns.length - 1;
+    // Reserve the new flag and the last item's missing comma before choosing what to drop.
+    let remaining = excess + (turn.itemsTrimmed ? 0 : ',"itemsTrimmed":true'.length);
+    const items = turn.items.filter((item, index) => {
+      if (remaining <= 0 || itemRunning(item)) return true;
+      if (newest && (index === turn.items.length - 1 || item.kind === 'settlement')) return true;
+      remaining -= bytes(item) + (index < turn.items.length - 1 ? 1 : 0);
+      return false;
+    });
+    if (items.length === turn.items.length) continue;
+    originalOrder.set(items, originalOrder.get(turn.items) ?? turn.items.map(item => item.id));
+    const trimmed = { ...turn, items, itemsTrimmed: true };
+    if (promptSavings.has(turn)) promptSavings.set(trimmed, promptSavings.get(turn)!);
+    turns[i] = trimmed;
+    excess -= turnBytes(turn) - turnBytes(trimmed);
+  }
+  // Account for large headers even after all removable items are gone.
+  for (let i = 0; i < turns.length - 1 && excess > 0;) {
+    const turn = turns[i]!;
+    if (turn.items.length) {
+      i++;
+      continue;
+    }
+    excess -= turnBytes(turn) + 1;
+    turns.splice(i, 1);
+  }
 }
 
 export type TimelineBlock =

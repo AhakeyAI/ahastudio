@@ -388,22 +388,31 @@ test('manager: compactSession is a system /compact turn; refused while busy or w
 });
 
 test('manager: rolloverSession starts a fresh thread with the briefing as a system turn; timeline shows the display prompt', async (t) => {
-  const h = managerHarness(t, { window: 20 });
+  // The mock may complete the briefing before rolloverSession resolves. Observe the turn
+  // at notification time so a legitimate completion cannot mask an early idle signal.
+  const idleTurns = [];
+  const h = managerHarness(t, { window: 20, deps: {
+    onSessionIdle: id => {
+      const turn = h.manager.getTimeline(id).turns.at(-1);
+      idleTurns.push({ fresh: turn?.freshContext, status: turn?.status });
+    },
+  } });
   const session = await orchestrator(h.manager);
   assert.equal((await h.manager.send(session.id, { text: 'seed' })).status, 'accepted');
   await waitFor(() => h.info(session.id).status === 'idle' && h.info(session.id).contextUsage, { label: 'seeded' });
   h.manager.armNextTurnPrefix(session.id, () => '[STALE PREFIX]');
   const starts = h.sent('thread/start').length;
   const personBefore = h.personTurns.length;
-  const idleBefore = h.idles.length;
+  const idleBefore = idleTurns.length;
 
   const brief = '[Workstream briefing · test]\nOpen tasks (1):\n- TASK-1 [todo] x';
   const delivery = await h.manager.rolloverSession(session.id, brief, { displayPrompt: '[Workstream · 无损换脑] test' });
   assert.equal(delivery.status, 'accepted');
   assert.equal(h.sent('thread/start').length, starts + 1, 'a fresh provider thread');
   assert.equal(h.sent('thread/resume').length, 0);
-  assert.equal(h.idles.length, idleBefore, 'no idle signal between the fresh thread and the briefing turn');
   await waitFor(() => h.info(session.id).status === 'idle' && h.sent('turn/start').length === 2, { label: 'rollover turn' });
+  assert.deepEqual(idleTurns.slice(idleBefore), [{ fresh: true, status: 'completed' }],
+    'only the completed briefing may signal idle during rollover');
   const prompt = h.promptOf(h.sent('turn/start').at(-1));
   assert.equal(prompt, brief, 'the briefing goes out alone (the stale armed prefix is dropped)');
   assert.ok(h.userTexts(session.id).includes('[Workstream · 无损换脑] test'));
