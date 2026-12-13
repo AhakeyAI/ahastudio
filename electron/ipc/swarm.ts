@@ -4,7 +4,7 @@ import { swarmMemberTimelineHandle, type SwarmService } from '../swarm/swarm-ser
 import type { SwarmCaller } from '../swarm/swarm-types.js';
 import { buildSwarmSnapshot, listSwarmSummaries } from '../swarm/swarm-view.js';
 import type { IpcContext } from './context.js';
-import { handleSecure, mainWindowSenderPolicy } from './validators.js';
+import { assertForwardableMessage, handleSecure, mainWindowSenderPolicy } from './validators.js';
 
 const swarmId = z.string().regex(/^sw_[A-Za-z0-9_-]{1,64}$/);
 const sessionId = z.string().min(1).max(128);
@@ -67,9 +67,12 @@ export function registerSwarmIpc(ctx: IpcContext, host: SwarmIpcHost): { dispose
   secure('post', z.object({
     swarmId, text: z.string().trim().min(1).max(20_000), channel: z.string().max(40).optional(),
     replyTo: z.number().int().positive().optional(),
-  }).strict(), (input) => service.postMessage(person(input.swarmId), {
-    text: input.text, ...(input.channel ? { channel: input.channel } : {}), ...(input.replyTo ? { replyTo: input.replyTo } : {}),
-  }));
+  }).strict(), (input) => {
+    assertForwardableMessage(input.text);
+    return service.postMessage(person(input.swarmId), {
+      text: input.text, ...(input.channel ? { channel: input.channel } : {}), ...(input.replyTo ? { replyTo: input.replyTo } : {}),
+    });
+  });
   secure('member-action', z.object({
     swarmId, name: memberName, action: z.enum(['kill']), force: z.boolean().optional(),
   }).strict(), async (input) => {

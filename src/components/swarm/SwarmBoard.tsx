@@ -1,6 +1,7 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { FileText, ListFilter, ListTodo, Search, Send, ServerCog, User, X } from 'lucide-react';
 import type { SwarmDetail } from '../../lib/swarm-client';
+import { BRAIN_LOCAL_NOTICE, isBrainBoardMessage } from '../../lib/composer-slash-commands';
 import { getSwarmTransport } from '../../lib/swarm-transport';
 import { filterPosts, hostEvent, teamMembers, type BoardFilter } from '../../lib/swarm-view-model';
 import { getWorkstreamTransport } from '../../lib/workstream-transport';
@@ -276,6 +277,7 @@ function WorkstreamUnifiedBoard({
   const send = async () => {
     const text = draft.trim();
     if (!text || sending || readOnly) return;
+    if (isBrainBoardMessage(text)) return onNotify?.(BRAIN_LOCAL_NOTICE);
     setSending(true);
     try {
       if (activeSwarm && detail) {
@@ -499,6 +501,7 @@ function S2SwarmBoard({
   const send = async () => {
     const text = draft.trim();
     if (!text || sending) return;
+    if (isBrainBoardMessage(text)) return onNotify?.(BRAIN_LOCAL_NOTICE);
     setSending(true);
     try {
       const targetChannel = resolveComposerChannel(channel, channels);

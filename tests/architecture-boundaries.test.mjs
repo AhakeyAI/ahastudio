@@ -431,6 +431,17 @@ test('architecture check keeps electron/agent-runtime a Golden-Kernel-only leaf 
   }
 });
 
+test('Project Brain stays headless and cannot import either orchestration platform', t => {
+  const root = mkdtempSync(join(tmpdir(), 'aha-brain-boundary-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dir = join(root, 'electron', 'project-brain');
+  mkdirSync(dir, { recursive: true });
+  const targets = ['electron', '../ipc/swarm', '../swarm/swarm-store', '../workstream/workstream-store', '../../src/types'];
+  writeFileSync(join(dir, 'probe.ts'), targets.map(p => "import '" + p + "';").join('\n'));
+  const { violations } = checkArchitecture({ repoRoot: root, trackedFiles: [] });
+  assert.equal(violations.filter(v => v.includes('Project Brain module')).length, targets.length);
+});
+
 test('Workstream MCP tools and permissions must be declared together and have the same names', (t) => {
   const root = mkdtempSync(join(tmpdir(), 'aha-tool-parity-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));

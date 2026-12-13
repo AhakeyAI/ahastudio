@@ -234,6 +234,18 @@ function ipcSetup(t) {
   return { manager, call, trace, catalogTrace, attachments, orphan };
 }
 
+test('local Brain commands cannot enter direct sends, queues or steering', async t => {
+  const { call, trace } = ipcSetup(t);
+  const { session } = await call('create', { cwd, policy: 'read-only' });
+  for (const channel of ['send', 'enqueue', 'steer']) {
+    const response = await call(channel, { id: session.id, text: '  /BRAIN confirm private',
+      ...(channel === 'steer' ? { expectedTurnId: 'turn' } : {}) });
+    assert.equal(response.ok, false);
+    assert.match(response.error, /本地/);
+  }
+  assert.equal(readTrace(trace, 'turn/start').length, 0);
+});
+
 test('a message carries only listed skills and images saved for its session, and closing removes them', async (t) => {
   const { manager, call, trace, attachments, orphan } = ipcSetup(t);
   assert.equal(existsSync(orphan), false, 'images of sessions that no longer exist are removed at start');

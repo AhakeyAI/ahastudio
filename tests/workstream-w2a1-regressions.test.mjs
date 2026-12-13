@@ -207,6 +207,13 @@ test('P1-5 / P1-9: read-only Workstreams start nothing; Orchestrator attachments
   });
   t.after(() => reg.dispose());
   const orchestrator = rt.ws.orchestratorAgentId;
+  for (const text of ['/brain confirm private', ' @dev: /brain edit private', '@a @b，/BRAIN seed']) {
+    for (const [channel, args] of [['send-to-agent', { agentId: orchestrator }], ['post-board', {}]]) {
+      const result = await ipc.invoke(channel, { ...args, workstreamId: rt.ws.id, text });
+      assert.match(result.error, /本地执行/);
+    }
+  }
+  assert.equal(calls.ensure, 0);
   const foreign = await ipc.invoke('send-to-agent', { workstreamId: rt.ws.id, agentId: orchestrator, text: 'x', attachments: [{ type: 'localImage', path: join(root, 'other-session', 'a.png') }] });
   assert.match(foreign.error, /附件已失效/);
   const rogue = await ipc.invoke('send-to-agent', { workstreamId: rt.ws.id, agentId: orchestrator, text: 'x', attachments: [{ type: 'skill', name: 'rogue', path: join(root, 'SKILL.md') }] });
@@ -441,6 +448,9 @@ test('N-5(1): legacy agent-sessions:* and swarm:* IPC enforce read-only write ga
   t.after(() => swarmGate.dispose());
 
   assert.equal((await invoke('swarm:list', {})).ok, true);
+  for (const text of ['/brain seed', '@dev /brain confirm private']) {
+    assert.match((await invoke('swarm:post', { swarmId: 'sw_write', text })).error, /本地执行/);
+  }
   for (const [ch, payload] of [
     ['swarm:start', { sessionId: existing.id, mode: 'swarm', objective: 'x' }],
     ['swarm:unbind', { sessionId: existing.id }],

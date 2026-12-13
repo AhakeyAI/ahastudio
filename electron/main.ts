@@ -860,6 +860,11 @@ app.whenReady().then(async () => {
     },
   });
   agentSessionsIpcRef = agentSessionsIpc;
+  const { registerBrainIpc } = await import('./ipc/project-brain.js');
+  const disposeBrain = registerBrainIpc(ipcCtx, {
+    root: join(app.getPath('userData'), 'project-brain'), sessions: agentSessions,
+    swarm: swarmStore, secrets: () => agentTokens.redactionSecrets(),
+  });
   stopCodexWorkersOnQuit = () => {
     // Always disposed so the final state is saved; sessions resume on the next launch.
     const sessions = agentSessions.dispose();
@@ -877,6 +882,7 @@ app.whenReady().then(async () => {
   };
   disposeOrchestration = () => {
     agentSessionsIpc.dispose();
+    disposeBrain();
     offSwarmCeiling();
     offWorkstreamSettings();
     workstreamIpc?.dispose();

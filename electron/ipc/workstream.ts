@@ -7,7 +7,7 @@ import type { WorkstreamService } from '../workstream/workstream-service.js';
 import { WorkstreamError, type WorkstreamAutonomyConfig } from '../workstream/workstream-types.js';
 import { buildWorkstreamSnapshot } from '../workstream/workstream-view.js';
 import type { IpcContext } from './context.js';
-import { handleSecure, mainWindowSenderPolicy, type SenderPolicy } from './validators.js';
+import { assertForwardableMessage, handleSecure, mainWindowSenderPolicy, type SenderPolicy } from './validators.js';
 
 const workstreamId = z.string().regex(/^ws_[a-z0-9]{6,32}$/);
 const agentId = z.string().regex(/^wsa_[a-z0-9]{6,32}$/);
@@ -213,6 +213,7 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
     workstreamId, agentId, text: z.string().trim().min(1).max(100_000), taskId: taskId.optional(),
     attachments: attachments.optional(), steer: z.boolean().optional(),
   }).strict(), async (input) => {
+    assertForwardableMessage(input.text);
     writable(input.workstreamId);
     const agent = agentOf(input.workstreamId, input.agentId);
     if (input.attachments?.length && agent.role !== 'orchestrator') {
@@ -344,6 +345,7 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
     return { swarmId: swarm, taskId: task };
   });
   secure('post-board', z.object({ workstreamId, swarmId: swarmId.optional(), channel: z.string().max(40).optional(), text: z.string().trim().min(1).max(20_000) }).strict(), async (input) => {
+    assertForwardableMessage(input.text);
     const caller = person(input.workstreamId);
     const target = input.swarmId ?? caller.swarmId;
     if (!target) throw new WorkstreamError('operation_rejected', '还没有挂载嵌套 Swarm。');
