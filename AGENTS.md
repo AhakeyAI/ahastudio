@@ -110,7 +110,8 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   `swarm-coordinator:<sessionId>` for plain Swarm coordinators; `control-plane.ts` + `token-table.ts`:
   the one loopback endpoint and token table, with Swarm and Workstream mounted as planes;
   `agent-mcp-server.cjs`: the one stdio MCP server, plane chosen by `AHA_AGENT_PLANE`;
-  `driver-launcher.ts`: real-CLI launch for every sub-agent). Golden Kernel
+  `driver-launcher.ts`: real-CLI launch for every sub-agent; `agent-process.ts`: driver event wiring with
+  one liveness rule and the resume-or-fresh start shared by the runner and Swarm members). Golden Kernel
   allowlist only; never imports `electron/swarm/` or `electron/workstream/` and never reads a store.
   Unification plan: `docs/workstream-swarm-unification.md`.
 - `electron/swarm/` — Swarm 2.0 kernel (`swarm-service.ts`, `swarm-store.ts`, `swarm-board.ts`,

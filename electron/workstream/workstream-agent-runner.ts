@@ -39,6 +39,7 @@ import { prepareWorkerWorktreePlacement } from '../orchestration/worker-worktree
 import { isWorkerPolicyCap, samePermissionState, workerPermissionState, type AgentPermissionState, type WorkerAutonomyTier, type WorkerPolicyCap } from '../orchestration/agent-permissions.js';
 import { readTurnGitSnapshot, turnGitChanges } from '../git/worker-git.js';
 import { autonomyProblem, effectiveMemberPolicy, hardBoundaryProblem, memberNetwork, memberTier, networkBoundaryProblem, type HardBoundaryScope } from '../agent-runtime/autonomy.js';
+import { startAgentProcess, wireAgentEvents } from '../agent-runtime/agent-process.js';
 import { launchAgentDriver } from '../agent-runtime/driver-launcher.js';
 import { deliverSteer, resolveSteerTurn, startTurnClassified } from '../agent-runtime/turn-delivery.js';
 import { removeAgentWorktree } from '../agent-runtime/worktree.js';
@@ -745,30 +746,23 @@ export class WorkstreamAgentRunner {
     const credentials = this.deps.issueCredentials(agent);
     const role = agent.role === 'listener' ? 'listener' : 'task-agent';
     let rt: AgentRuntime | null = null;
-    const live = () => rt !== null && !rt.stopping && this.runtimes.get(agent.id) === rt;
-    const events: AgentSessionEvents = {
-      hardBoundaryChecker: (facts) => {
+    const events = wireAgentEvents(this.runtimes, agent.id, () => rt, {
+      boundary: (facts) => {
         const ws = this.deps.store.getWorkstream(workstream.id) ?? workstream;
         const currentAgent = this.deps.store.getAgent(ws.id, agent.id) ?? agent;
         return hardBoundaryProblem(facts, this.boundaryScope(ws, currentAgent))
           ?? networkBoundaryProblem(facts, resolveAgentNetwork(ws.autonomy, currentAgent));
       },
-      onTurnStarted: () => {},
-      onTimeline: (turnKey, event) => {
-        if (live() && rt!.turnKey === turnKey) {
-          rt!.lastActivity = this.now();
-          if (event.type === 'turn_started' && event.turnId) rt!.activeTurnId = event.turnId;
-          this.bumpTimeline(agent.id, describeTimeline(event));
-          const timeline = this.workerTimelines.get(agent.id);
-          if (timeline?.activeTurn?.dispatchId === turnKey) timeline.apply(event);
-        }
+      onTimeline: (live, turnKey, event) => {
+        live.lastActivity = this.now();
+        this.bumpTimeline(agent.id, describeTimeline(event));
+        const timeline = this.workerTimelines.get(agent.id);
+        if (timeline?.activeTurn?.dispatchId === turnKey) timeline.apply(event);
       },
-      onTurnCompleted: (turnKey, result) => { if (rt) this.onTurnCompleted(agent.id, rt, turnKey, result); },
-      onRequest: (_turnKey, request) => (live()
-        ? this.onRequest(workstream.id, agent.id, request)
-        : Promise.resolve({ decision: 'decline' as const, reason: 'agent stopped' })),
-      onExit: (reason) => { if (rt) this.onDriverExit(agent.id, rt, reason); },
-    };
+      onTurnCompleted: (current, turnKey, result) => this.onTurnCompleted(agent.id, current, turnKey, result),
+      onRequest: (_live, request) => this.onRequest(workstream.id, agent.id, request),
+      onLost: (current, reason) => this.onDriverLost(agent.id, current, reason),
+    });
     const driverPolicy = driverPolicyFor(agent.cliId, policy);
     let driver: AgentSessionDriver;
     try {
@@ -803,33 +797,26 @@ export class WorkstreamAgentRunner {
    */
   private async startDriver(workstream: Workstream, agent: WorkstreamAgent, policy: AgentSessionPolicy, permission: AgentPermissionState, network: boolean): Promise<AgentRuntime> {
     const resumeId = agent.providerSessionId;
-    if (resumeId) {
-      const resuming = this.launchRuntime(workstream, agent, policy, permission, network, resumeId);
-      try {
-        const sessionId = await this.openRuntime(resuming, workstream, agent, policy, resumeId);
-        resuming.needsPreamble = false;
-        this.deps.store.updateAgent(workstream.id, agent.id, { providerSessionId: sessionId });
-        this.timelineFor(agent).setMeta({ alive: true, providerSessionId: sessionId });
-        return resuming;
-      } catch (error) {
-        const reason = error instanceof Error ? error.message : String(error);
-        await this.stopInstance(agent.id, resuming, 'resume failed').catch(() => undefined);
-        if (this.closed || this.holds.has(agent.id) || this.runtimes.has(agent.id)) throw error;
-        this.bumpTimeline(agent.id, `could not resume conversation ${resumeId} (${tail(reason, 160)}); starting a new one in a fresh process`);
-        this.timelineFor(agent).setMeta({ alive: false });
-        this.deps.store.updateAgent(workstream.id, agent.id, { lastError: `无法恢复原会话（${tail(reason, 200)}），已在新进程中开启新会话。` });
-      }
+    const resuming = new WeakSet<AgentRuntime>();
+    const started = await startAgentProcess<AgentRuntime>({
+      resumeId,
+      launch: (resume) => {
+        const rt = this.launchRuntime(workstream, agent, policy, permission, network, resume);
+        if (resume) resuming.add(rt);
+        return rt;
+      },
+      open: (rt, resume) => this.openRuntime(rt, workstream, agent, policy, resume),
+      stop: (rt) => this.stopInstance(agent.id, rt, resuming.has(rt) ? 'resume failed' : 'open failed').then(() => undefined),
+      mayRetry: () => !this.closed && !this.holds.has(agent.id) && !this.runtimes.has(agent.id),
+    });
+    if (started.resumed) started.rt.needsPreamble = false;
+    if (started.resumeError) {
+      this.bumpTimeline(agent.id, `could not resume conversation ${resumeId} (${tail(started.resumeError, 160)}); starting a new one in a fresh process`);
+      this.deps.store.updateAgent(workstream.id, agent.id, { lastError: `无法恢复原会话（${tail(started.resumeError, 200)}），已在新进程中开启新会话。` });
     }
-    const rt = this.launchRuntime(workstream, agent, policy, permission, network, null);
-    try {
-      const sessionId = await this.openRuntime(rt, workstream, agent, policy, null);
-      this.deps.store.updateAgent(workstream.id, agent.id, { providerSessionId: sessionId });
-      this.timelineFor(agent).setMeta({ alive: true, providerSessionId: sessionId });
-      return rt;
-    } catch (error) {
-      await this.stopInstance(agent.id, rt, 'open failed').catch(() => undefined);
-      throw error;
-    }
+    this.deps.store.updateAgent(workstream.id, agent.id, { providerSessionId: started.sessionId });
+    this.timelineFor(agent).setMeta({ alive: true, providerSessionId: started.sessionId });
+    return started.rt;
   }
 
   private onTurnCompleted(agentId: string, rt: AgentRuntime, turnKey: string, result: AgentTurnResult): void {
@@ -875,16 +862,11 @@ export class WorkstreamAgentRunner {
     this.pump(agentId);
   }
 
-  private onDriverExit(agentId: string, rt: AgentRuntime, reason: string): void {
-    if (!this.runtimes.isCurrent(agentId, rt)) return;
-    if (rt.stopping) {
-      // The host is stopping this process: the stopper owns the state; the slot frees on the OS exit.
-      this.release(this.turnWaiters, agentId);
-      return;
-    }
-    // The transport ended (or the process died). It stays registered as a possible writer until the
-    // OS confirms the exit, so no new process starts and no outcome check runs meanwhile (I1/I4).
-    this.runtimes.lost(agentId, rt);
+  /**
+   * The transport ended (or the process died) without a host stop. It stays registered as a possible
+   * writer until the OS confirms the exit, so no new process starts and no outcome check runs meanwhile (I1/I4).
+   */
+  private onDriverLost(agentId: string, rt: AgentRuntime, reason: string): void {
     this.release(this.turnWaiters, agentId);
     this.onUnexpectedExitBookkeeping(agentId, rt, reason);
   }
