@@ -826,6 +826,7 @@ export function AgentSessionView({
             {...(slashControl ? { slash: slashControl } : {})}
             usage={usage}
             contextUsage={info?.contextUsage ?? null}
+            brainContext={info?.brainContext ?? null}
             {...(contextMaintenance ? { contextMaintenance } : {})}
             usageLimits={showsUsageLimits ? usageLimits : null}
             draftKey={draftKey}

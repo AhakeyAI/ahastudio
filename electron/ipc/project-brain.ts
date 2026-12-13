@@ -25,6 +25,7 @@ const errors: Record<string, string> = {
   brain_stale: '目标已变化，请重新查看最新修订。',
   brain_preview_invalid: '预览码已失效，请重新预览。',
   brain_missing: '条目不存在或当前不可见。',
+  brain_ambiguous_id: '短 ID 匹配到多条记忆，请多输入几位。',
   brain_usage: '命令格式有误。输入 /brain 查看用法。',
   brain_scope_platform: '无法识别的平台。可用 win32（windows）、darwin（mac）、linux 等 Node 平台名。',
   brain_scope_branch: '分支名不合法，请填写 Git 分支名，例如 branch=main。',

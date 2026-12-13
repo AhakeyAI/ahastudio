@@ -5,12 +5,12 @@ import { z } from 'zod'
 import { inspectGitRepo } from '../git/git-service.js'
 import { sessionScope, type BrainSession } from './commands.js'
 import type { BrainOptions } from './authority.js'
-import { verifyEvidence, type TaskFact } from './evidence.js'
+import { resolveHead, verifyEvidence, type TaskFact, type VerifyOptions } from './evidence.js'
 import { assertClean, decode, MAX_ENTRY_REFS, visibleIn, type Entry } from './model.js'
 import { decodeRegistry, projectLocation } from './projects.js'
 import { clipUtf8, formatIndex, indexWriter, MemoryIndex, QUERY_BYTES, type IndexBudget, type Ranked } from './retrieval.js'
 import { fingerprint } from './snapshot.js'
-import type { BrainDelivery, BrainQuote } from '../agent-runtime/brain-prompt.js'
+import { BRAIN_REPORT_ROWS, type BrainDelivery, type BrainQuote } from '../agent-runtime/brain-prompt.js'
 import { BrainCorrections } from './corrections.js'
 
 export const brainQueryArgs = z.union([
@@ -206,9 +206,11 @@ export class BrainReader {
     const rows: Ranked[] = []
     const observed = new Map<string, string>()
     let withheld: Reply | undefined
+    const held: { entry: Entry; state: 'review' | 'unknown' }[] = []
     let partial = false
     let refs = 0
     let facts: TaskFact[] | undefined
+    let head: Promise<string | null> | undefined
     const writer = 'prompt' in request && request.budget ? indexWriter(request.budget, request.hasQuery) : null
     const max = 'limit' in request ? request.limit : detail ? 1 : Infinity
     const initialSecrets = this.options.secrets()
@@ -225,9 +227,12 @@ export class BrainReader {
       }
       refs += e.evidenceRefs.length
       if (e.evidenceRefs.some(ref => ref.task)) facts ??= await this.tasks(session, repo.location.commonDir)
-      const verified = await checkEntry(repo.root, e, facts ?? [], signal, observed)
+      const verified = await checkEntry(repo.root, e, facts ?? [], {
+        signal, observed, head: e.evidenceRefs.length ? await (head ??= resolveHead(repo.root)) : null,
+      })
       if (verified.state !== 'verified') {
         if (detail) withheld = { status: verified.state, items: [], notice: verified.issue }
+        held.push({ entry: e, state: verified.state })
         partial = true
         continue
       }
@@ -251,6 +256,16 @@ export class BrainReader {
       if (quoted) included.add(quoted.id)
       const index = request.budget ? formatIndex(visible.filter(r => r.entry !== quoted), request.budget, request.hasQuery, included) : ''
       const refs = visible.filter(r => included.has(r.entry.id)).map(({ entry: { id, expiresAt } }) => ({ id, expiresAt }))
+      if (request.delivery) {
+        const skipped = held.filter(({ entry }) => {
+          try { assertClean(entry, secrets); return eligible(entry) } catch { return false }
+        })
+        request.delivery.report = {
+          included: visible.filter(r => included.has(r.entry.id)).map(({ entry }) => ({ id: entry.id, title: entry.title, ...(entry === quoted ? { quoted: true as const } : {}) })),
+          withheld: skipped.slice(0, BRAIN_REPORT_ROWS).map(({ entry, state }) => ({ id: entry.id, title: entry.title, state })),
+          withheldTotal: skipped.length,
+        }
+      }
       if (request.delivery && refs.length) {
         const { projectId } = source
         const { sessionId } = session
@@ -269,13 +284,13 @@ export class BrainReader {
 
 // Do not spend the whole deadline starting Git sequentially on a large single entry.
 // Every distinct ref must pass, including task, symbol and digest differences.
-async function checkEntry(root: string, entry: Entry, facts: TaskFact[], signal: AbortSignal, observed: Map<string, string>) {
-  if (entry.evidenceRefs.length <= 1) return verifyEvidence(root, entry, facts, signal, observed)
+async function checkEntry(root: string, entry: Entry, facts: TaskFact[], options: VerifyOptions & { signal: AbortSignal }) {
+  if (entry.evidenceRefs.length <= 1) return verifyEvidence(root, entry, facts, options)
   const refs = [...new Map(entry.evidenceRefs.map(ref => [JSON.stringify(ref), ref])).values()]
   for (let i = 0; i < refs.length; i += 3) {
-    signal.throwIfAborted()
+    options.signal.throwIfAborted()
     const checks = await Promise.all(refs.slice(i, i + 3).map(ref =>
-      verifyEvidence(root, { ...entry, evidenceRefs: [ref] }, facts, signal, observed)))
+      verifyEvidence(root, { ...entry, evidenceRefs: [ref] }, facts, options)))
     const failure = checks.find(r => r.state === 'review') ?? checks.find(r => r.state === 'unknown')
     if (failure) return failure
   }

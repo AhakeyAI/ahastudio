@@ -1062,6 +1062,10 @@ html.handheld .agent-session-view > .aha-crew-overlay { top: 52px; }
 .agent-session-view .asv-context-pop .asv-pop-row:disabled { cursor: default; opacity: 0.5; }
 .agent-session-view .asv-context-pop .asv-pop-row:disabled:hover { background: none; }
 .asv-context-hint { padding: 2px 10px 4px; }
+.asv-brain-chip.is-held { color: var(--asv-warn); }
+.agent-session-view .asv-pop.asv-brain-pop { width: 320px; max-height: 50vh; overflow: auto; }
+.agent-session-view .asv-brain-pop .asv-pop-row:disabled { cursor: default; }
+.agent-session-view .asv-brain-pop .asv-pop-row:disabled:hover { background: none; }
 .asv-usage-pop {
   position: absolute;
   right: 0;
