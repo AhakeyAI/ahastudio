@@ -26,3 +26,27 @@
 .brain-receipt button:disabled { cursor: default; opacity: 0.55; }
 .brain-receipt button.is-armed { color: var(--danger); border-color: var(--danger); background: var(--danger-soft); }
 .brain-receipt .brain-copy { margin-left: 8px; }
+
+/* Structured entry cards */
+.brain-receipt .brain-card { white-space: normal; display: grid; gap: 4px; min-width: 0; flex: 1; }
+.brain-receipt .brain-card + .brain-actions { margin-top: 4px; }
+.brain-receipt .brain-card-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px; }
+.brain-receipt .brain-card-title { color: var(--workspace-ink-strong); font-size: 13px; font-weight: 600; }
+.brain-receipt .brain-badge { font-size: 11px; line-height: 18px; padding: 0 6px; border-radius: 9px; border: 1px solid var(--workspace-line); color: var(--workspace-muted); }
+.brain-receipt .brain-badge.is-confirmed, .brain-receipt .brain-badge.is-ev-verified { color: var(--success); border-color: currentColor; }
+.brain-receipt .brain-badge.is-pending { color: var(--warn); border-color: currentColor; }
+.brain-receipt .brain-badge.is-ev-review { color: var(--danger); border-color: currentColor; background: var(--danger-soft); }
+.brain-receipt .brain-badge.is-rejected, .brain-receipt .brain-badge.is-revoked, .brain-receipt .brain-badge.is-ev-unknown { opacity: 0.8; }
+.brain-receipt .brain-card-body { white-space: pre-wrap; color: var(--workspace-ink); }
+.brain-receipt .brain-card-body.is-clamped { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+.brain-receipt .brain-card-meta { display: flex; flex-wrap: wrap; gap: 4px 10px; color: var(--workspace-muted); font-size: 11px; }
+.brain-receipt .brain-card-meta .brain-flag { color: var(--workspace-ink); font-weight: 600; }
+.brain-receipt .brain-card-id { font-family: var(--font-mono); }
+.brain-receipt .brain-card-refs, .brain-receipt .brain-card-notes { margin: 0; padding-left: 16px; color: var(--workspace-muted); font-size: 11px; }
+.brain-receipt .brain-card-refs li { font-family: var(--font-mono); }
+.brain-receipt .brain-card-note { margin: 0; color: var(--warn); font-size: 11px; }
+.brain-receipt .brain-link { justify-self: start; border: none; background: none; padding: 0; color: var(--accent-text); font-size: 11px; }
+.brain-receipt .brain-link:hover { text-decoration: underline; }
+.brain-receipt .brain-actions.is-secondary button { font-size: 11px; padding: 2px 7px; color: var(--workspace-muted); background: transparent; }
+.brain-receipt label.brain-batch-item { align-items: flex-start; }
+.brain-receipt label.brain-batch-item > input { margin-top: 3px; }

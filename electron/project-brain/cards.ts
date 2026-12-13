@@ -1,0 +1,150 @@
+import type { EvidenceResult } from './evidence.js'
+import { platformName, type Entry, type Scope } from './model.js'
+
+// A button only fills in the same /brain command the person could type; `confirm` asks for a
+// second click. `fill` puts the command into the composer for the person to finish and send.
+// Previews that issue a confirm code never get a button for `/brain confirm`.
+export interface BrainAction { label: string; command: string; confirm?: string; fill?: true }
+
+/** Display-only view of one entry revision. Every command still goes through BrainCommands. */
+export interface BrainCard {
+  id: string
+  short: string
+  revision: number
+  title: string
+  body?: string
+  kind: string
+  status: Entry['status']
+  statusLabel: string
+  scope: string
+  flags: string[]
+  tags: string[]
+  source: string
+  refs: string[]
+  evidence?: { state: EvidenceResult['state']; label: string; notes: string[] }
+  note?: string
+}
+
+/** One row of the composer entry picker. */
+export interface BrainPick {
+  id: string
+  short: string
+  revision: number
+  title: string
+  status: Entry['status']
+  statusLabel: string
+  active: boolean
+  scope: string
+  batch?: string
+  /** Current values, so a picked edit command starts from what is stored. */
+  body?: string
+  scopeArgs?: string
+  rankArgs?: string
+}
+
+export const statusName: Record<Entry['status'], string> = {
+  pending: '待审', confirmed: '已确认', rejected: '已驳回', revoked: '已撤销', superseded: '旧修订',
+}
+const kindName: Record<Entry['kind'], string> = {
+  decision: '决策', rejection: '否决方案', preference: '偏好', experience: '经验', pointer: '指引',
+}
+const platformLabel: Record<string, string> = { win32: 'Windows', darwin: 'macOS', linux: 'Linux' }
+export const evidenceLabel: Record<EvidenceResult['state'], string> = {
+  verified: '依据已核对', unknown: '依据未知', review: '待复核',
+}
+const taskName = (task: string) => task.split('/').at(-1) ?? task
+
+export function scopeText(scope: Scope) {
+  const parts: string[] = []
+  if (scope.branch) parts.push('仅 ' + scope.branch + ' 分支')
+  if (scope.platform) {
+    const name = platformName(scope.platform) ?? scope.platform
+    parts.push('仅 ' + (platformLabel[name] ?? name))
+  }
+  if (scope.task) parts.push('仅任务 ' + taskName(scope.task))
+  return parts.join(' · ') || '全项目'
+}
+
+/** The `/brain scope` arguments that reproduce `scope`. */
+export function scopeArgs(scope: Scope) {
+  const tokens = [scope.branch && 'branch=' + scope.branch, scope.platform && 'platform=' + scope.platform,
+    scope.task && 'task=' + taskName(scope.task)].filter(Boolean)
+  return tokens.join(' ') || 'project'
+}
+
+export const rankArgs = (e: Entry) => (e.hardConstraint ? '1' : '0') + ' ' + (e.alwaysOn ? '1' : '0') + ' ' + e.priority
+
+function sourceText(e: Entry) {
+  if (e.sourceType === 'person') return '本人提出'
+  if (e.sourceType === 'task') return '来自任务 ' + taskName(e.sourceId)
+  if (e.sourceType === 'document') return '来自文档 ' + e.sourceId
+  return e.sourceType + ' · ' + e.sourceId
+}
+
+export function card(e: Entry, short: (id: string) => string,
+  extra: { body?: boolean; evidence?: EvidenceResult; note?: string } = {}): BrainCard {
+  return {
+    id: e.id, short: short(e.id), revision: e.revision, title: e.title,
+    ...(extra.body === false ? {} : { body: e.body }),
+    kind: kindName[e.kind] ?? e.kind, status: e.status, statusLabel: statusName[e.status] ?? e.status,
+    scope: scopeText(e.scope),
+    flags: [e.hardConstraint && '硬约束', e.alwaysOn && '常驻', e.priority > 0 && '优先级 ' + e.priority]
+      .filter((flag): flag is string => Boolean(flag)),
+    tags: e.tags, source: sourceText(e),
+    refs: e.evidenceRefs.map(r => [r.path, r.symbol, r.task && '任务 ' + taskName(r.task), '提交 ' + r.commit.slice(0, 7)]
+      .filter(Boolean).join(' · ')),
+    ...(extra.evidence ? { evidence: { state: extra.evidence.state, label: evidenceLabel[extra.evidence.state], notes: extra.evidence.notes } } : {}),
+    ...(extra.note ? { note: extra.note } : {}),
+  }
+}
+
+/** Composer shortcuts for a confirmed entry: each fills a command prefilled with the stored value. */
+export function editActions(e: Entry, short: (id: string) => string): BrainAction[] {
+  if (e.status !== 'confirmed') return []
+  const ref = short(e.id) + '@r' + e.revision
+  return [
+    { label: '改正文', command: '/brain edit ' + ref + ' ' + e.body, fill: true },
+    { label: '改标题', command: '/brain retitle ' + ref + ' ' + e.title, fill: true },
+    { label: '改范围', command: '/brain scope ' + ref + ' ' + scopeArgs(e.scope), fill: true },
+    { label: '调优先级', command: '/brain rank ' + ref + ' ' + rankArgs(e), fill: true },
+  ]
+}
+
+const distance = (a: string, b: string) => {
+  const row = Array.from({ length: b.length + 1 }, (_, i) => i)
+  for (let i = 1; i <= a.length; i++) {
+    let prev = row[0]!
+    row[0] = i
+    for (let j = 1; j <= b.length; j++) {
+      const next = Math.min(row[j]! + 1, row[j - 1]! + 1, prev + (a[i - 1] === b[j - 1] ? 0 : 1))
+      prev = row[j]!
+      row[j] = next
+    }
+  }
+  return row[b.length]!
+}
+
+/** The known subcommand a mistyped word most likely meant, if any is close enough. */
+export function closestAction(word: string, actions: Iterable<string>) {
+  if (word.length < 3) return undefined
+  let best: { action: string; score: number } | undefined
+  for (const action of actions) {
+    const score = action.startsWith(word) ? 0 : distance(word, action)
+    if (score <= 2 && (!best || score < best.score)) best = { action, score }
+  }
+  return best?.action
+}
+
+/** `/brain 记住 …` without a `|`: the first sentence of the first line becomes the title. */
+export function rememberParts(text: string) {
+  const trimmed = text.trim()
+  if (!trimmed) return undefined
+  const split = trimmed.indexOf('|')
+  if (split > 0 && trimmed.slice(split + 1).trim()) {
+    return { title: trimmed.slice(0, split).trim(), body: trimmed.slice(split + 1).trim() }
+  }
+  const first = trimmed.split(/\r?\n/)[0]!.trim()
+  const sentence = /^(.{4,}?)[。！？!?；;](?:\s|$)/u.exec(first)?.[1] ?? /^(.{4,}?)[。！？；]/u.exec(first)?.[1] ?? first
+  const title = sentence.length > 80 ? sentence.slice(0, 79) + '…' : sentence
+  return { title, body: trimmed }
+}

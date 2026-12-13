@@ -230,6 +230,7 @@ const api = {
     },
   },
   brainCommand: (opts) => ipcRenderer.invoke('project-brain:command', opts),
+  brainEntries: (opts) => ipcRenderer.invoke('project-brain:entries', opts),
   onBrainInvalidate: (cb) => {
     const listener = (_event, change) => cb(change ?? {});
     ipcRenderer.on('project-brain:invalidate', listener);
