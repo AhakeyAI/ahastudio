@@ -42,6 +42,7 @@ import { autonomyProblem, effectiveMemberPolicy, hardBoundaryProblem, memberNetw
 import { startAgentProcess, wireAgentEvents } from '../agent-runtime/agent-process.js';
 import { launchAgentDriver } from '../agent-runtime/driver-launcher.js';
 import { deliverSteer, resolveSteerTurn, startTurnClassified } from '../agent-runtime/turn-delivery.js';
+import { loadBrainPrompt, type BrainPromptLoader } from '../agent-runtime/brain-prompt.js';
 import { removeAgentWorktree } from '../agent-runtime/worktree.js';
 import { WriterFence } from '../agent-runtime/writer-fence.js';
 import { workstreamToolsForRole } from './workstream-permissions.js';
@@ -207,6 +208,7 @@ export interface AgentOutcomeMeasurement {
 }
 
 export interface WorkstreamAgentRunnerDeps {
+  brainPrompt?: BrainPromptLoader;
   store: WorkstreamStore;
   /** Without one, delivery fails as `not_accepted` (W2a wires the real CLIs). */
   launchDriver?: WorkstreamDriverLauncher;
@@ -659,6 +661,10 @@ export class WorkstreamAgentRunner {
         return;
       }
       rt.auditStart = await readTurnGitSnapshot(agent.cwd);
+      const memory = rt.needsPreamble && this.deps.brainPrompt ? await loadBrainPrompt(this.deps.brainPrompt, {
+        target: { kind: 'agent', id: agentId, workstreamId },
+        text: queue.messages.join('\n').slice(0, 2048), budget: { kind: 'first' }, hasQuery: true,
+      }) : '';
       // Re-check after the await: an archive, interrupt, stop or shutdown may have begun meanwhile.
       if (!this.mayStart(agentId) || this.runtimes.get(agentId) !== rt || rt.stopping) {
         if (this.runtimes.get(agentId) === rt && !rt.stopping && !this.holds.has(agentId) && !this.closed) {
@@ -684,7 +690,7 @@ export class WorkstreamAgentRunner {
       const joined = messages.length === 1 ? messages[0]! : messages.map((m, i) => `(${i + 1}) ${m}`).join('\n\n');
       const handoffBrief = this.pendingBriefs.get(agentId);
       const body = handoffBrief ? `${handoffBrief}\n\n---\n\n${joined}` : joined;
-      const prompt = rt.needsPreamble ? `${this.preamble(workstream, agent, policy)}\n\n${body}` : body;
+      const prompt = rt.needsPreamble ? `${this.preamble(latestWorkstream, latestAgent, policy)}\n\n${memory ?? ''}${body}` : body;
       const turnKey = `${agentId}:${agent.turnCount + 1}:${randomUUID().slice(0, 8)}`;
       this.deps.store.updateAgent(workstreamId, agentId, { status: 'running', pendingMessageCount: 0, lastError: null });
       rt.turnKey = turnKey;

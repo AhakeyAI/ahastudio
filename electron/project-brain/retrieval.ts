@@ -87,7 +87,7 @@ function inline(s: string) {
   return s.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu, ' ').replace(/\s+/g, ' ').trim()
 }
 
-export type IndexBudget = { kind: 'first' } | { kind: 'rollover'; remainingBytes: number }
+export type IndexBudget = import('../agent-runtime/brain-prompt.js').BrainBudget
 
 /** The caller supplies remaining space AFTER the required briefing and truncation notice. */
 export function indexWriter(budget: IndexBudget, hasQuery: boolean) {
