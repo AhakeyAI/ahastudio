@@ -1164,6 +1164,10 @@ export interface WorkerTimelineSnapshot {
 }
 
 export interface WorkerTimelinePatch {
+  /** Retention applies even when the receiver only has a partial snapshot. */
+  firstGeneration?: number;
+  removedItems?: Array<{ turnKey: string; ids: string[] }>;
+  liveBytes?: number;
   workerHandle: string;
   seq: number;
   header: Omit<WorkerTimelineSnapshot, 'turns'>;

@@ -2,13 +2,14 @@ import { useCallback, useEffect, useMemo, useState, useSyncExternalStore, type K
 import { Check, ChevronDown, Folder, GitBranch, ListTodo, Network, Pencil, RefreshCw, Send, ShieldAlert, Square, X } from 'lucide-react';
 import { useTimelineScroll } from '../../hooks/useTimelineScroll';
 import { swarmClient, type SwarmDetail } from '../../lib/swarm-client';
-import { getSwarmTransport } from '../../lib/swarm-transport';
+import { getSwarmTransport, type SwarmTransport } from '../../lib/swarm-transport';
 import { ACTIVITY_LABELS, memberActivity, postHeadline } from '../../lib/swarm-view-model';
-import { selectTurnAnswerItemIds } from '../../lib/session-turn-model';
+import { createReplyIndex } from '../../lib/session-turn-model';
 import { terminalSessionStore } from '../../lib/terminal-session-store';
+import { createTimelinePatchRouter } from '../../lib/timeline-patch-router';
 import { applyWorkerTimelinePatch } from '../../lib/worker-timeline-model';
 import { workstreamClient, WorkstreamScopeContext } from '../../lib/workstream-client';
-import { getWorkstreamTransport } from '../../lib/workstream-transport';
+import { getWorkstreamTransport, type WorkstreamTransport } from '../../lib/workstream-transport';
 import { isAgentWaitingOnYou } from '../../lib/workstream-panel-model';
 import type {
   GitStatusResult,
@@ -33,6 +34,9 @@ import { UnifiedDiffView } from '../diff/UnifiedDiffView';
 import { countDiffStats } from '../../lib/git-panel-model';
 import { diffDisplayRows } from '../../lib/unified-diff-model';
 
+const onMemberPatch = createTimelinePatchRouter<SwarmTransport>((source, cb) => source.onMemberTimelinePatch(cb));
+const onAgentPatch = createTimelinePatchRouter<WorkstreamTransport>((source, cb) => source.onAgentTimelinePatch(cb));
+
 /** A member's live timeline straight from `electron/swarm/`, kept current by `swarm:member-timeline-patch`. */
 function useSwarmMemberTimeline(swarmId: string | null, member: SwarmMemberView | null, reloadKey: number) {
   const [state, setState] = useState<{ timeline: WorkerTimelineSnapshot | null; loading: boolean; error: string | null }>({
@@ -45,13 +49,14 @@ function useSwarmMemberTimeline(swarmId: string | null, member: SwarmMemberView 
     let current: WorkerTimelineSnapshot | null = null;
     const buffered: WorkerTimelinePatch[] = [];
     const transport = getSwarmTransport();
-    const off = transport.onMemberTimelinePatch((patch) => {
-      if (patch.workerHandle !== member.timelineHandle) return;
+    const off = onMemberPatch(transport, member.timelineHandle, (patch) => {
       if (!loaded) {
         buffered.push(patch);
         return;
       }
-      current = applyWorkerTimelinePatch(current, patch);
+      const next = applyWorkerTimelinePatch(current, patch);
+      if (next === current) return;
+      current = next;
       setState({ timeline: current, loading: false, error: null });
     });
     setState((prev) => ({ ...prev, loading: true }));
@@ -87,13 +92,14 @@ function useWorkstreamAgentTimeline(workstreamId: string | null, agentId: string
     const buffered: WorkerTimelinePatch[] = [];
     const transport = getWorkstreamTransport();
     const expectedHandle = `workstream:${agentId}`;
-    const off = transport.onAgentTimelinePatch((patch) => {
-      if (patch.workerHandle !== expectedHandle) return;
+    const off = onAgentPatch(transport, expectedHandle, (patch) => {
       if (!loaded) {
         buffered.push(patch);
         return;
       }
-      current = applyWorkerTimelinePatch(current, patch);
+      const next = applyWorkerTimelinePatch(current, patch);
+      if (next === current) return;
+      current = next;
       setState({ timeline: current, loading: false, error: null });
     });
     setState((prev) => ({ ...prev, loading: true }));
@@ -251,20 +257,10 @@ export function SwarmMemberSessionView({
           : 'waiting')
     : memberActivity(member!);
 
-  const { rowKeys, loadedIds, latestResponseKey } = useMemo(() => {
-    const keys: string[] = [];
-    let latest: string | null = null;
-    for (const turn of timeline?.turns ?? []) {
-      const answers = selectTurnAnswerItemIds(turn.items);
-      for (const item of turn.items) {
-        if (item.kind !== 'message' || item.role !== 'assistant') continue;
-        const key = `${turn.key}:${item.id}`;
-        keys.push(key);
-        if (turn.status !== 'running' && item.status !== 'running' && answers.has(item.id) && item.text.trim()) latest = key;
-      }
-    }
-    return { rowKeys: keys, loadedIds: new Set(keys), latestResponseKey: latest };
-  }, [timeline?.turns]);
+  const [replyIndex] = useState(createReplyIndex);
+  const { rowKeys, loadedIds, latestResponseKey } = useMemo(
+    () => replyIndex(timeline?.turns), [replyIndex, timeline?.turns],
+  );
   const reveals = useSessionReplyReveals(rowKeys, loadedIds, !loading && timeline !== null);
   const session = useMemo(() => ({ cwd, appearance, onNotify, scrollElementToTop: scroll.scrollElementToTop }), [cwd, appearance, onNotify, scroll.scrollElementToTop]);
 
@@ -529,7 +525,7 @@ export function SwarmMemberSessionView({
                       <div className="asv-empty">{retired ? '这个 Agent 已归档且工作区已删除；进程记录只保留在本次应用运行期间。' : '还没有本次运行中的回合记录。发送消息唤醒后，执行过程会实时出现在这里。'}</div>
                     )}
                     {timeline?.turns.map((turn) => (
-                      <TurnView key={turn.key} turn={turn} minHeight={turn.key === scroll.anchoredTurnKey ? scroll.anchoredMinHeight : undefined} latestResponseKey={latestResponseKey} />
+                      <TurnView key={turn.key} turn={turn} minHeight={turn.key === scroll.anchoredTurnKey ? scroll.anchoredMinHeight : undefined} latestResponseKey={latestResponseKey?.startsWith(`${turn.key}:`) ? latestResponseKey : null} />
                     ))}
                   </div>
                 </div>

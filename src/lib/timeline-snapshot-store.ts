@@ -34,9 +34,21 @@ function patchMatches(sessionId: string, current: WorkerTimelineSnapshot | null,
 export function createTimelineSnapshotStore(getApi: () => TimelineApi | undefined, limit = TIMELINE_CACHE_LIMIT) {
   const mounted = new Map<string, number>();
   const states = new Map<string, WorkerTimelineState>();
-  // An evicted session stops receiving patches, so its view state would go stale: drop it too, and
-  // a later open starts from LOADING instead of flashing the stale snapshot first.
-  const cache = createSnapshotCache<WorkerTimelineSnapshot>(limit, (key) => (mounted.get(key) ?? 0) > 0, (key) => states.delete(key));
+  // Direct sessions use their ID as workerHandle. Index alternate handles once a read resolves.
+  const aliases = new Map<string, Set<string>>();
+  const handles = new Map<string, string>();
+  const unindex = (id: string) => {
+    const handle = handles.get(id);
+    if (!handle) return;
+    handles.delete(id);
+    const ids = aliases.get(handle)!;
+    ids.delete(id);
+    if (!ids.size) aliases.delete(handle);
+  };
+  const cache = createSnapshotCache<WorkerTimelineSnapshot>(limit, (key) => (mounted.get(key) ?? 0) > 0, key => {
+    unindex(key);
+    states.delete(key);
+  });
   /** Patches seen while a fetch is in flight; replayed onto the fetched snapshot (seq makes replays idempotent). */
   const inflight = new Map<string, { token: number; buffered: WorkerTimelinePatch[] }>();
   const listeners = new Map<string, Set<() => void>>();
@@ -51,17 +63,22 @@ export function createTimelineSnapshotStore(getApi: () => TimelineApi | undefine
     emit(sessionId);
   };
 
+  const deliver = (sessionId: string, patch: WorkerTimelinePatch) => {
+    inflight.get(sessionId)?.buffered.push(patch);
+    const current = cache.peek(sessionId);
+    if (!current) return;
+    const next = applyWorkerTimelinePatch(current, patch);
+    if (next === current) return;
+    cache.update(sessionId, next);
+    if (states.has(sessionId)) setState(sessionId, { timeline: next, loading: false, error: null });
+  };
+
+  let received = 0;
   const onPatch = (patch: WorkerTimelinePatch) => {
-    for (const flight of inflight.values()) flight.buffered.push(patch);
-    for (const sessionId of cache.keys()) {
-      const current = cache.peek(sessionId)!;
-      if (!patchMatches(sessionId, current, patch)) continue;
-      const next = applyWorkerTimelinePatch(current, patch);
-      if (next === current) continue;
-      // A patch keeps LRU order: only a view opening a session counts as use.
-      cache.update(sessionId, next);
-      if (states.has(sessionId)) setState(sessionId, { timeline: next, loading: false, error: null });
-    }
+    received++;
+    deliver(patch.workerHandle, patch);
+    const ids = aliases.get(patch.workerHandle);
+    if (ids) for (const id of [...ids]) deliver(id, patch);
   };
 
   const ensureSubscribed = (api: TimelineApi) => {
@@ -69,7 +86,8 @@ export function createTimelineSnapshotStore(getApi: () => TimelineApi | undefine
     unsubscribePatches = api.onTimelinePatch(onPatch);
   };
 
-  const fetch = (sessionId: string, api: TimelineApi) => {
+  const fetch = (sessionId: string, api: TimelineApi, catchUp = false) => {
+    const start = received;
     const token = ++tokens;
     inflight.set(sessionId, { token, buffered: [] });
     void api.timeline!({ id: sessionId }).then(
@@ -97,7 +115,21 @@ export function createTimelineSnapshotStore(getApi: () => TimelineApi | undefine
       // A snapshot the cache already advanced past (live patches) is not replaced by an older read.
       const cached = cache.peek(sessionId);
       if (cached && cached.workerHandle === current.workerHandle && cached.seq > current.seq) current = cached;
+      const handle = current.workerHandle;
+      const newAlias = handle && handle !== sessionId && handles.get(sessionId) !== handle;
+      if (handles.get(sessionId) !== handle) {
+        unindex(sessionId);
+        if (newAlias) {
+          handles.set(sessionId, handle);
+          let ids = aliases.get(handle);
+          if (!ids) aliases.set(handle, ids = new Set());
+          ids.add(sessionId);
+        }
+      }
       cache.set(sessionId, current);
+      // A first read can reveal an unexpected handle. Close that race with one indexed
+      // reread instead of buffering every other session's payload during each request.
+      if (newAlias && !catchUp && received !== start) fetch(sessionId, api, true);
       setState(sessionId, { timeline: current, loading: false, error: null });
     });
   };
@@ -153,6 +185,7 @@ export function createTimelineSnapshotStore(getApi: () => TimelineApi | undefine
     },
     /** Drops everything kept for a closed or deleted session. */
     forget(sessionId: string) {
+      unindex(sessionId);
       cache.delete(sessionId);
       inflight.delete(sessionId);
       states.delete(sessionId);
@@ -165,6 +198,8 @@ export function createTimelineSnapshotStore(getApi: () => TimelineApi | undefine
     reset() {
       unsubscribePatches?.();
       unsubscribePatches = null;
+      aliases.clear();
+      handles.clear();
       cache.clear();
       states.clear();
       inflight.clear();

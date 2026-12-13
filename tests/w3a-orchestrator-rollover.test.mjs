@@ -284,7 +284,6 @@ function managerHarness(t, { window = 1000, deps = {} } = {}) {
   const launches = [];
   const personTurns = [];
   const idles = [];
-  const idleTurnStarts = [];
   const manager = new AgentSessionManager({
     launch: (_id, workdir, events, options) => {
       launches.push({ ...options });
@@ -298,9 +297,7 @@ function managerHarness(t, { window = 1000, deps = {} } = {}) {
     workstreamInstructions: (_id, wsId) => `[workstream ${wsId}]`,
     storageFile: () => join(dir, 'agent-sessions.json'),
     onPersonTurn: (id, at) => personTurns.push({ id, at }),
-    // Each idle also records how many turns the provider had been asked to start by then, so a test
-    // can tell an idle between two steps apart from the legitimate idle after a turn ends.
-    onSessionIdle: (id) => { idles.push(id); idleTurnStarts.push(sent('turn/start').length); },
+    onSessionIdle: (id) => idles.push(id),
     ...deps,
   });
   t.after(async () => {
@@ -317,7 +314,7 @@ function managerHarness(t, { window = 1000, deps = {} } = {}) {
   const info = (id) => manager.list().find((s) => s.id === id);
   const promptOf = (params) => params.input.find((item) => item.type === 'text')?.text ?? '';
   const userTexts = (id) => manager.getTimeline(id).turns.map((turn) => turn.prompt);
-  return { manager, dir, sent, info, promptOf, userTexts, launches, personTurns, idles, idleTurnStarts };
+  return { manager, dir, sent, info, promptOf, userTexts, launches, personTurns, idles };
 }
 
 const orchestrator = (manager) => manager.create({ cwd, policy: 'workspace-write', workstreamId: 'ws_w3a01', sessionRole: 'orchestrator' });
@@ -391,25 +388,31 @@ test('manager: compactSession is a system /compact turn; refused while busy or w
 });
 
 test('manager: rolloverSession starts a fresh thread with the briefing as a system turn; timeline shows the display prompt', async (t) => {
-  const h = managerHarness(t, { window: 20 });
+  // The mock may complete the briefing before rolloverSession resolves. Observe the turn
+  // at notification time so a legitimate completion cannot mask an early idle signal.
+  const idleTurns = [];
+  const h = managerHarness(t, { window: 20, deps: {
+    onSessionIdle: id => {
+      const turn = h.manager.getTimeline(id).turns.at(-1);
+      idleTurns.push({ fresh: turn?.freshContext, status: turn?.status });
+    },
+  } });
   const session = await orchestrator(h.manager);
   assert.equal((await h.manager.send(session.id, { text: 'seed' })).status, 'accepted');
   await waitFor(() => h.info(session.id).status === 'idle' && h.info(session.id).contextUsage, { label: 'seeded' });
   h.manager.armNextTurnPrefix(session.id, () => '[STALE PREFIX]');
   const starts = h.sent('thread/start').length;
   const personBefore = h.personTurns.length;
-  const idleBefore = h.idles.length;
+  const idleBefore = idleTurns.length;
 
   const brief = '[Workstream briefing · test]\nOpen tasks (1):\n- TASK-1 [todo] x';
   const delivery = await h.manager.rolloverSession(session.id, brief, { displayPrompt: '[Workstream · 无损换脑] test' });
   assert.equal(delivery.status, 'accepted');
   assert.equal(h.sent('thread/start').length, starts + 1, 'a fresh provider thread');
   assert.equal(h.sent('thread/resume').length, 0);
-  // Under load the mock's `turn/start` reply and `turn/completed` can arrive in one stdout chunk, so the
-  // briefing turn's own (legitimate) end-of-turn idle may already be in; none may predate that turn.
-  assert.deepEqual(h.idleTurnStarts.slice(idleBefore).filter((starts) => starts < 2), [], 'no idle signal between the fresh thread and the briefing turn');
   await waitFor(() => h.info(session.id).status === 'idle' && h.sent('turn/start').length === 2, { label: 'rollover turn' });
-  await waitFor(() => h.idleTurnStarts.slice(idleBefore).some((starts) => starts === 2), { label: 'idle after the briefing turn' });
+  assert.deepEqual(idleTurns.slice(idleBefore), [{ fresh: true, status: 'completed' }],
+    'only the completed briefing may signal idle during rollover');
   const prompt = h.promptOf(h.sent('turn/start').at(-1));
   assert.equal(prompt, brief, 'the briefing goes out alone (the stale armed prefix is dropped)');
   assert.ok(h.userTexts(session.id).includes('[Workstream · 无损换脑] test'));

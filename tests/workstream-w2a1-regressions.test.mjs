@@ -252,6 +252,8 @@ test('P2-2: SendMessage(taskId) refuses a busy agent and a task of another repos
   await waitFor(() => store.listAgents(ws.id).find((a) => a.handle === 'dev')?.status === 'running', { label: 'busy' });
   await assert.rejects(service.sendMessage(user, { sessionId: 'dev', message: 'switch', taskId: 'TASK-2' }), (error) => error.data?.reason === 'agent_busy');
   assert.equal(store.listAgents(ws.id).find((a) => a.handle === 'dev').taskId, 'TASK-1', 'the running turn keeps its task');
+  // The store can report running before the mock driver enters its prompt handler.
+  await waitFor(() => typeof hold === 'function', { label: 'HOLD handler ready' });
   hold('done');
   await waitFor(() => store.listAgents(ws.id).find((a) => a.handle === 'dev')?.status === 'idle', { label: 'idle' });
   await assert.rejects(service.sendMessage(user, { sessionId: 'dev', message: 'switch', taskId: 'TASK-3' }), (error) => error.data?.reason === 'repo_mismatch');

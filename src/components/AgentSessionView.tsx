@@ -13,7 +13,7 @@ import { composerDrafts } from '../lib/composer-drafts';
 import { composerTargets } from '../lib/composer-targets';
 import { createSessionFileLinkChecker } from '../lib/session-file-link-checker';
 import { folderName } from '../lib/session-title';
-import { selectTurnAnswerItemIds } from '../lib/session-turn-model';
+import { createReplyIndex } from '../lib/session-turn-model';
 import { openSwarmPanel } from '../lib/swarm-client';
 import { getSwarmTransport } from '../lib/swarm-transport';
 import { getWorkstreamTransport } from '../lib/workstream-transport';
@@ -149,28 +149,11 @@ export function AgentSessionView({
     }
   }, [fileLinkExistence, running]);
 
-  const { assistantRowKeys, loadedAssistantIds, latestResponseKey } = useMemo(() => {
-    const keys: string[] = [];
-    let latest: string | null = null;
-    for (const turn of timeline?.turns ?? []) {
-      const answerIds = selectTurnAnswerItemIds(turn.items);
-      for (const item of turn.items) {
-        if (item.kind === 'message' && item.role === 'assistant') {
-          const rowKey = `${turn.key}:${item.id}`;
-          keys.push(rowKey);
-          if (turn.status !== 'running' && item.status !== 'running' && answerIds.has(item.id) && item.text.trim()) {
-            latest = rowKey;
-          }
-        }
-      }
-    }
-    return {
-      assistantRowKeys: keys,
-      loadedAssistantIds: new Set(keys),
-      latestResponseKey: latest,
-    };
-  }, [timeline?.turns]);
-  const replyReveals = useSessionReplyReveals(assistantRowKeys, loadedAssistantIds, !loading && timeline !== null);
+  const [replyIndex] = useState(createReplyIndex);
+  const { rowKeys, loadedIds, latestResponseKey } = useMemo(
+    () => replyIndex(timeline?.turns), [replyIndex, timeline?.turns],
+  );
+  const replyReveals = useSessionReplyReveals(rowKeys, loadedIds, !loading && timeline !== null);
 
   const dockRef = useRef<HTMLDivElement>(null);
   const [dockHeight, setDockHeight] = useState(0);

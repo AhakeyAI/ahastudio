@@ -294,3 +294,52 @@ export function planTurnFold(
     answerItemIds,
   };
 }
+
+interface ReplyRows {
+  keys: string[];
+  latest: string | null;
+}
+
+// Immutable turns are replaced by the patch merger. A completed turn only needs one scan.
+const repliesByTurn = new WeakMap<WorkerTimelineTurn, ReplyRows>();
+function replyRows(turn: WorkerTimelineTurn): ReplyRows {
+  const cached = repliesByTurn.get(turn);
+  if (cached) return cached;
+  const answers = turn.status === 'running' ? null : selectTurnAnswerItemIds(turn.items);
+  const rows: ReplyRows = { keys: [], latest: null };
+  for (const item of turn.items) {
+    if (item.kind !== 'message' || item.role !== 'assistant') continue;
+    const key = `${turn.key}:${item.id}`;
+    rows.keys.push(key);
+    if (item.status !== 'running' && answers?.has(item.id)) rows.latest = key;
+  }
+  repliesByTurn.set(turn, rows);
+  return rows;
+}
+
+/** Per-view selector. Text deltas keep the row array and membership set stable for reply reveals. */
+export function createReplyIndex() {
+  let previous: ReplyRows[] = [];
+  let rowKeys: string[] = [];
+  let loadedIds = new Set<string>();
+  return (turns: readonly WorkerTimelineTurn[] = []) => {
+    const rows = turns.map(replyRows);
+    const changed = rows.length !== previous.length || rows.some((row, i) => {
+      const old = previous[i]!;
+      return old !== row && (old.keys.length !== row.keys.length || row.keys.some((key, j) => old.keys[j] !== key));
+    });
+    if (changed) {
+      rowKeys = rows.flatMap(row => row.keys);
+      loadedIds = new Set(rowKeys);
+    }
+    previous = rows;
+    let latestResponseKey: string | null = null;
+    for (let i = rows.length - 1; i >= 0; i--) {
+      if (rows[i]!.latest !== null) {
+        latestResponseKey = rows[i]!.latest;
+        break;
+      }
+    }
+    return { rowKeys, loadedIds, latestResponseKey };
+  };
+}
