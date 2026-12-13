@@ -370,8 +370,9 @@ export function registerRemoteTerminalIpc(
       const path = service.getPeerPath(task.target);
       const { generation } = service.getStatus();
       if (input.synchronize && generation !== undefined && task.canSync) {
+        const sequence = runtime?.timeline ? runtime.sequence : undefined;
         await service.sendPeerWorkerRuntime(task.id, task.attemptId, 'worker.timeline.sync',
-          { format: 'sync', afterSeq: runtime?.sequence ?? 0 });
+          { format: 'sync', afterSeq: sequence && Number.isSafeInteger(sequence) && sequence > 0 ? sequence : 0 });
       }
       const cutoff = Date.now() - 100_000;
       return { active: task.active, timeline: runtime?.timeline, generation, path, detail: service.getWebRtcTransportDetail(task.target, path),

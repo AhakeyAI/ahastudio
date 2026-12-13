@@ -14,7 +14,7 @@ async function run() {
   const { WebRtcBridgeHost } = await import('../../dist-electron/collaboration/webrtc-bridge-host.js');
   const { RemoteWorkerHost } = await import('../../dist-electron/collaboration/remote-worker-host.js');
   const { RemoteSwarmDispatch } = await import('../../dist-electron/collaboration/remote-swarm-dispatch.js');
-  const { controlOutgoingTask, listOutgoingTasks } = await import('../../dist-electron/collaboration/remote-task-view.js');
+  const { controlOutgoingTask, listOutgoingTasks, outgoingLocation } = await import('../../dist-electron/collaboration/remote-task-view.js');
   const { appendFile } = require('node:fs/promises');
   const bridge = new WebRtcBridgeHost();
   let broken = false;
@@ -54,6 +54,8 @@ async function run() {
     },
   });
   const dispatch = new RemoteSwarmDispatch(service, join(profile, 'reviews'), () => true);
+  let turnGate;
+  let ui;
   const workers = new RemoteWorkerHost(service, join(profile, 'workers'), cli => cli === 'codex', (_cli, cwd, _permission, events) => {
     let stopped = false;
     return {
@@ -65,6 +67,7 @@ async function run() {
       async startTurn({ turnKey, prompt }) {
         setImmediate(() => void (async () => {
           try {
+            if (turnGate) await turnGate.promise;
             if (prompt.startsWith('Second turn')) {
               const blocked = await events.onRequest(turnKey, { kind: 'approval', method: 'item/commandExecution/requestApproval',
                 toolInput: 'git merge HEAD', command: 'git merge HEAD', cwd, signal: new AbortController().signal });
@@ -91,6 +94,29 @@ async function run() {
   });
   let importPause;
   const cases = {
+    pauseTurn() { turnGate = Promise.withResolvers(); },
+    resumeTurn() { turnGate.resolve(); turnGate = undefined; },
+    async mountWorker(port) {
+      const { registerRemoteTerminalIpc } = await import('../../dist-electron/ipc/collaboration.js');
+      ui = new BrowserWindow({ show: false, width: 980, height: 680, webPreferences: {
+        preload: join(__dirname, '../../electron/preload.cjs'), backgroundThrottling: false,
+      } });
+      registerRemoteTerminalIpc(service, () => ui.webContents.id, id => outgoingLocation(service, id));
+      await ui.loadURL(`http://127.0.0.1:${port}/tests/fixtures/remote-worker.html`);
+    },
+    openWorker: id => ui.webContents.executeJavaScript(`window.openWorker(${JSON.stringify(id)})`),
+    async readWorker(preview) {
+      if (preview) await ui.webContents.executeJavaScript(`window.preview(...${JSON.stringify(preview)})`);
+      return ui.webContents.executeJavaScript('window.readWorker()');
+    },
+    async captureWorker(name) {
+      const dir = process.env.AHA_REMOTE_SCREENSHOTS;
+      if (!dir || !/^[a-z0-9-]+$/.test(name)) return;
+      await ui.webContents.executeJavaScript(
+        'new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))');
+      const image = await ui.webContents.capturePage();
+      await require('node:fs/promises').writeFile(join(dir, name + '.png'), image.toPNG());
+    },
     connect: (...args) => service.connect(...args),
     disconnect: () => service.disconnect(),
     getStatus: () => service.getStatus(),
@@ -169,6 +195,7 @@ async function run() {
       }
     }
   } finally {
+    ui?.destroy();
     importPause?.resume.resolve();
     await Promise.all([workers.close(), dispatch.close()]);
     await service.close();

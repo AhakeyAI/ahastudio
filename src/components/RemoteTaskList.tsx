@@ -12,6 +12,7 @@ function openTask(task: Tasks[number]) {
   return stageWindowStore.openRemoteWorker(task.title, {
     dispatchId: task.dispatchId, attemptId: task.attemptId, taskId: task.taskId, projectRoot: task.projectRoot,
     deviceId: task.deviceId, deviceName: task.name, mode: task.mode, ended: task.ended,
+    status: task.status, released: task.released,
   });
 }
 

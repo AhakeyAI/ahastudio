@@ -46,7 +46,7 @@ export function RemoteWorkerStage({ win, ended, onNotify }: {
   };
   return (
     <AgentSessionView win={win} onNotify={onNotify}
-      remote={{ view: availability === 'revoked' ? undefined :
+      remote={{ view: availability === 'revoked' || (availability === 'waiting' && win.remote?.released) ? undefined :
         availability === 'waiting' && view ? { ...view, active: false, approvals: [], questions: [] } : view,
         error: availability === 'revoked' ? '共享项目授权已撤销。' : availability === 'waiting' ? '正在等待 Hub 重新连接…' : error,
         reply, dispatchId, ended }} />

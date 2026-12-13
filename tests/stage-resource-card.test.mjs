@@ -45,6 +45,40 @@ test('details are opt-in and a finished device stays read-only', () => {
   assert.doesNotMatch(ended, /<button|sparkline|对端未上报资源/);
 });
 
+const model = await readFile(new URL('../src/lib/worker-timeline-model.ts', import.meta.url), 'utf8');
+const { deriveSessionStageBadge } = await import('data:text/javascript;base64,' +
+  Buffer.from(ts.transpileModule(model, { compilerOptions: { module: ts.ModuleKind.ESNext } }).outputText).toString('base64'));
+
+test('a live remote worker without local info works, idles, reconnects and works again', () => {
+  const label = (status, availability) => deriveSessionStageBadge({ remote: { status, availability } }).stageLabel;
+  assert.equal(label('running'), '工作中');
+  assert.equal(label('running', 'waiting'), '等待重连');
+  assert.equal(label('running'), '工作中');
+  assert.equal(label('snapshot-ready'), '待命');
+  assert.equal(label('running'), '工作中');
+  assert.equal(label('snapshot-ready'), '待命');
+});
+
+test('remote lifecycle takes precedence over cached requests, and local labels stay local', () => {
+  for (const [status, expected] of Object.entries({
+    received: '启动中', 'snapshot-ready': '待命', 'stop-unconfirmed': '退出待确认',
+    stopped: '已停止', released: '已释放', failed: '失败', rejected: '已拒绝', reconcile: '待核对',
+  })) {
+    assert.equal(deriveSessionStageBadge({ remote: { status }, hasOpenApproval: true }).stageLabel, expected);
+  }
+  const remote = { status: 'running' };
+  assert.equal(deriveSessionStageBadge({ remote: {} }).stageLabel, '连接中');
+  assert.equal(deriveSessionStageBadge({ remote, hasOpenApproval: true }).stageLabel, '等待确认');
+  assert.equal(deriveSessionStageBadge({ remote, hasOpenQuestion: true }).stageLabel, '等待答复');
+  assert.equal(deriveSessionStageBadge({ remote: { ...remote, availability: 'revoked' }, hasOpenQuestion: true }).stageLabel, '授权已撤销');
+  for (const [infoStatus, label] of Object.entries({
+    starting: '启动中', idle: '就绪', running: '工作中', suspended: '待恢复', closed: '已结束', failed: '失败',
+  })) assert.equal(deriveSessionStageBadge({ infoStatus }).stageLabel, label);
+  assert.equal(deriveSessionStageBadge({}).stageLabel, '已结束');
+  assert.equal(deriveSessionStageBadge({ infoStatus: 'running' }).stageTone, 'working');
+  assert.equal(deriveSessionStageBadge({ infoStatus: 'failed' }).stageTone, 'failed');
+});
+
 test('remote session keeps local permission and network change callbacks disabled', async () => {
   const source = await readFile(new URL('../src/components/AgentSessionView.tsx', import.meta.url), 'utf8');
   assert.match(source, /const direct = !remote && isStandaloneSession/);
@@ -52,13 +86,17 @@ test('remote session keeps local permission and network change callbacks disable
   assert.match(source, /\.\.\.\(direct \? \{\s*\.\.\.\(caps\.network/);
 });
 
-test('remote tab end and release sync belongs to the workspace and stops after release', async () => {
+test('workspace keeps released tabs on idle access checks until revocation', async () => {
   const workspace = await readFile(new URL('../src/components/LocalTerminalWorkspace.tsx', import.meta.url), 'utf8');
+  const sync = await readFile(new URL('../src/hooks/useStageWindows.ts', import.meta.url), 'utf8');
   const sidebar = await readFile(new URL('../src/components/RemoteTaskList.tsx', import.meta.url), 'utf8');
-  assert.match(workspace, /watchedRemoteTabs[\s\S]*?!win.remote.released && win.remote.availability !== 'revoked'/);
-  assert.match(workspace, /setRemoteAvailability\(id, row\?\.revoked \? 'revoked' : 'waiting'\)/);
-  assert.match(workspace, /available \? 800 : 3_000/);
-  assert.match(workspace, /listRemoteTasks\(\)[\s\S]*?setRemoteStatus\(row.dispatchId, row.ended, row.released\)/);
+  assert.match(workspace, /useRemoteTabSync\(windows\)/);
+  assert.match(sync, /win.remote && win.remote.availability !== 'revoked'/);
+  assert.match(sync, /setRemoteAvailability\(id, row\?\.revoked \? 'revoked' : 'waiting'\)/);
+  assert.match(sync, /if \(!row.released\) needsFastRefresh = true/);
+  assert.match(sync, /needsFastRefresh \? 800 : 3_000/);
+  assert.match(sync, /listRemoteTasks\(\)[\s\S]*?setRemoteStatus\(row\)/);
+  assert.match(sidebar, /status: task.status, released: task.released/);
   assert.doesNotMatch(sidebar, /setRemoteStatus/);
 });
 

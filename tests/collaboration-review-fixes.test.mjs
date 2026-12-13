@@ -96,6 +96,119 @@ function hostFixture(t, launch) {
   return { host, task, service, events, directory: host.intentDirectory(task) };
 }
 
+async function timelineFixture(t) {
+  let driver;
+  const { host, task, service } = hostFixture(t, (_cli, _cwd, _permission, events) => {
+    driver = events;
+    return {
+      provider: 'codex', processExited: false, redactText: value => value,
+      open: async () => 'fixture', startTurn: async () => ({ status: 'accepted' }),
+      async close() { this.processExited = true; },
+    };
+  });
+  const snapshots = [];
+  const runtime = {};
+  let seq = 0;
+  service.getPeerWorkerRuntime = () => runtime;
+  service.sendPeerWorkerRuntime = async (id, attempt, kind, payload) => {
+    snapshots.push(payload);
+    return 40 + snapshots.length;
+  };
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  await host.reconcile(task);
+  const tick = async ms => {
+    t.mock.timers.tick(ms);
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  const sync = async (afterSeq, delay = 1000) => {
+    runtime.syncRequest = { seq: ++seq, afterSeq };
+    await host.reconcile(task);
+    await tick(delay);
+  };
+  const output = text => driver.onTimeline('turn', { type: 'item',
+    item: { id: 'answer', kind: 'message', role: 'assistant', status: 'running', text } });
+  return { snapshots, sync, output, tick, host, service, task, driver };
+}
+
+test('timeline sync skips only a matching received envelope for the current content', async t => {
+  const { snapshots, sync, output, service } = await timelineFixture(t);
+  await sync(0);
+  assert.equal(snapshots.length, 1);
+  await sync(41);
+  await sync(0, 100);
+  await sync(41);
+  assert.equal(snapshots.length, 1);
+  await sync(0);
+  await sync(41);
+  await sync(999);
+  assert.equal(snapshots.length, 4);
+  output('changed');
+  const send = service.sendPeerWorkerRuntime;
+  service.sendPeerWorkerRuntime = async () => { throw new Error('queue full'); };
+  await sync(44);
+  service.sendPeerWorkerRuntime = send;
+  await sync(44);
+  assert.equal(snapshots.length, 5);
+  assert.equal(snapshots.at(-1).turns[0].items[0].text, 'changed');
+  service.sendPeerWorkerRuntime = async (...args) => { await send(...args); };
+  await sync(0);
+  await sync(45);
+  assert.equal(snapshots.length, 7, 'an unknown enqueue sequence cannot confirm receipt');
+});
+
+test('final timeline waits for in-flight output and retries a failed enqueue before settlement', async t => {
+  const { snapshots, output, tick, driver, host, service, task, sync } = await timelineFixture(t);
+  const gate = Promise.withResolvers();
+  const send = service.sendPeerWorkerRuntime;
+  let calls = 0;
+  service.sendPeerWorkerRuntime = async (...args) => {
+    calls++;
+    if (calls === 1) await gate.promise;
+    else if (calls === 2) throw new Error('enqueue failed');
+    return send(...args);
+  };
+  let settled;
+  host.publishResult = async () => { settled = snapshots.at(-1); };
+  output('early');
+  await tick(1000);
+  output('late');
+  await tick(1000);
+  driver.onTurnCompleted('turn', { stopReason: 'completed' });
+  const finishing = host.reconcile(task);
+  await tick(0);
+  const pendingCalls = calls;
+  gate.resolve();
+  await finishing;
+  assert.equal(pendingCalls, 1);
+  assert.equal(calls, 3);
+  assert.equal(snapshots[0].turns[0].items[0].text, 'early');
+  assert.equal(settled.turns[0].items[0].text, 'late');
+  assert.equal(settled.turns[0].status, 'completed');
+  await sync(42);
+  assert.equal(snapshots.length, 2);
+});
+
+test('timeline streaming coalesces continuous output and flushes the failed final turn', async t => {
+  const { snapshots, output, tick, driver, host, task } = await timelineFixture(t);
+  for (let i = 0; i < 40; i++) {
+    output('message ' + i);
+    await tick(100);
+    if (i % 10 === 9) assert.ok(snapshots.length >= (i + 1) / 10);
+  }
+  t.diagnostic('snapshots over 4000 ms: ' + snapshots.length);
+  assert.ok(snapshots.length <= 8);
+  output('last message');
+  driver.onTurnCompleted('turn', { error: 'fixture failure', stopReason: 'error' });
+  await host.reconcile(task);
+  const final = snapshots.at(-1);
+  assert.equal(final.header.alive, false);
+  assert.equal(final.turns[0].status, 'failed');
+  assert.equal(final.turns[0].error, 'fixture failure');
+  assert.equal(final.turns[0].items[0].text, 'last message');
+  await tick(1000);
+  assert.equal(snapshots.at(-1), final);
+});
+
 test('startup failure is visible and releasable even if the intent has no repo record', async t => {
   const { host, task, service, directory } = hostFixture(t, () => { throw new Error('启动失败'); });
   await host.reconcile(task);

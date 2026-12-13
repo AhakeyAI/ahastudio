@@ -10,13 +10,14 @@ test('worker-view serves the cached timeline for released and offered tasks with
   const task = { id: 'task', status: 'released', transport: 'peer', attemptId: 'attempt',
     sourceDeviceId: 'local', targetDeviceId: 'peer', projectId: 'fixture-project' };
   const timeline = { turns: [{ items: [{ kind: 'message', text: 'Cached result' }] }] };
+  const runtime = { timeline, sequence: 9 };
   const syncs = [];
   const controls = [];
   let connected = true;
   let authorized = true;
   registerRemoteTerminalIpc({
     getTask: id => id === task.id ? task : undefined,
-    getPeerWorkerRuntime: () => ({ timeline, sequence: 9 }),
+    getPeerWorkerRuntime: () => runtime,
     getPeerPath: () => 'hub-ws-relay',
     getStatus: () => ({ deviceId: 'local', generation: 1, connected }),
     configuration: { getProjectGrant: () => ({ authorized }) },
@@ -39,6 +40,13 @@ test('worker-view serves the cached timeline for released and offered tasks with
   task.status = 'running';
   assert.deepEqual((await view()).timeline, timeline);
   assert.deepEqual(syncs, [['task', 'attempt', 'worker.timeline.sync', { format: 'sync', afterSeq: 9 }]]);
+  runtime.timeline = undefined;
+  await view();
+  assert.equal(syncs.at(-1)[3].afterSeq, 0);
+  runtime.timeline = timeline;
+  runtime.sequence = -1;
+  await view();
+  assert.equal(syncs.at(-1)[3].afterSeq, 0);
   task.status = 'snapshot-ready';
   const supplement = handlers.get('collaboration:remote-worker-control');
   const input = { dispatchId: task.id, attemptId: task.attemptId, operation: 'supplement', text: 'first\nsecond' };

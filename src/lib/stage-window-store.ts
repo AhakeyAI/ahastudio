@@ -43,6 +43,7 @@ export interface StageWindow {
     attemptId: string;
     projectRoot: string;
     taskId?: string;
+    status?: string;
     ended?: boolean;
     released?: boolean;
     availability?: 'waiting' | 'revoked';
@@ -245,10 +246,8 @@ class StageWindowStore {
   async openRemoteWorker(title: string, target: NonNullable<StageWindow['remote']>) {
     const id = 'remote-worker:' + target.dispatchId;
     const existing = this.state.windows.find(win => win.id === id);
-    if (existing) {
-      this.update({ windows: this.state.windows.map(win => win.id === id
-        ? { ...win, title, remote: { ...win.remote, ...target,
-          deviceName: win.remote?.deviceName ?? target.deviceName } } : win) }, false);
+    if (existing?.remote?.attemptId === target.attemptId) {
+      // The sidebar may still have an older row than the open tab.
       await this.setActiveWindow(id);
       return;
     }
@@ -256,7 +255,8 @@ class StageWindowStore {
       await browserStore.setVisible(false);
     }
     this.update({
-      windows: [...this.state.windows, { id, type: 'remote-worker', title, cwd: target.projectRoot, remote: target }],
+      windows: [...this.state.windows.filter(win => win.id !== id),
+        { id, type: 'remote-worker', title, cwd: target.projectRoot, remote: target }],
       activeWindowId: id,
     }, false);
   }
@@ -268,10 +268,12 @@ class StageWindowStore {
     this.update({ windows: this.state.windows.map(item => item.id === id ? { ...item, remote } : item) }, false);
   }
 
-  setRemoteStatus(dispatchId: string, ended: boolean, released: boolean) {
+  setRemoteStatus({ dispatchId, status, ended, released }: Pick<NonNullable<StageWindow['remote']>,
+    'dispatchId' | 'status' | 'ended' | 'released'>) {
     const win = this.state.windows.find(item => item.remote?.dispatchId === dispatchId);
-    if (!win?.remote || (!win.remote.availability && win.remote.ended === ended && win.remote.released === released)) return;
-    const remote = { ...win.remote, ended, released, availability: undefined };
+    if (!win?.remote || (!win.remote.availability && win.remote.status === status &&
+        win.remote.ended === ended && win.remote.released === released)) return;
+    const remote = { ...win.remote, status, ended, released, availability: undefined };
     this.update({ windows: this.state.windows.map(item => item.id === win.id ? { ...item, remote } : item) }, false);
   }
 

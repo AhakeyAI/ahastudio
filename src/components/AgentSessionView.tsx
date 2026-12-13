@@ -676,13 +676,12 @@ export function AgentSessionView({
   } : undefined), [direct, sessionId, info, cwd, caps, toolbarModelId, toolbarEffort, onModelChange, onNotify]);
 
   const { stageTone, stageLabel } = deriveSessionStageBadge({
-    direct,
     infoStatus: info?.status,
-    hasOpenApproval: approvals.length > 0,
-    hasTimeline: Boolean(timeline),
-    alive,
+    remote: win.remote,
+    hasOpenApproval: Boolean(remote?.view?.approvals.length),
+    hasOpenQuestion: Boolean(remote?.view?.questions.length),
   });
-  const emptyText = !info ? '这个会话已经结束。'
+  const emptyText = remote ? `远端 Worker · ${stageLabel}` : !info ? '这个会话已经结束。'
     : info.status === 'failed' && !resumable ? `会话无法启动：${info.error ?? '未知错误'}`
       : info.status === 'starting' ? '正在启动会话…' : '发一条消息开始。';
 
@@ -703,7 +702,7 @@ export function AgentSessionView({
           )}
           <span className="asv-spacer" />
           {stageLabel && (
-            <span className={`asv-stage${stageTone ? ` is-${stageTone}` : info?.status === 'running' ? ' is-working' : info?.status === 'failed' ? ' is-failed' : ''}`}>
+            <span className={`asv-stage${stageTone ? ` is-${stageTone}` : ''}`}>
               <i className="asv-stage-dot" aria-hidden="true" />
               {stageLabel}
             </span>
@@ -742,7 +741,7 @@ export function AgentSessionView({
 
         <div className="asv-scroll" ref={scroll.scrollerRef} onScroll={scroll.onScroll} onClickCapture={scroll.onClickCapture}>
           <div className="asv-content" ref={scroll.contentRef} style={{ paddingBottom: composerInset }}>
-            {loading && !timeline && <div className="asv-empty">正在加载会话…</div>}
+            {loading && !timeline && <div className="asv-empty">{remote ? emptyText : '正在加载会话…'}</div>}
             {error && (
               <div className="asv-empty">
                 {error}
@@ -814,6 +813,7 @@ export function AgentSessionView({
             // A retargeted tab gets a fresh composer that loads the new session's draft.
             key={draftKey}
             alive={alive}
+            endedText={remote ? emptyText : undefined}
             running={running}
             sending={busy === 'send'}
             steering={steering}

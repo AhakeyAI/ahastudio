@@ -14,7 +14,7 @@ import {
   type ReactNode,
 } from 'react';
 import { ArrowLeft, PanelLeft } from 'lucide-react';
-import { useStageWindows } from '../hooks/useStageWindows';
+import { useRemoteTabSync, useStageWindows } from '../hooks/useStageWindows';
 import { useShallowStableRecords, useStableCallback } from '../hooks/useStableValue';
 import { toast } from '../lib/toast';
 import { agentStatusClient } from '../lib/agent-status-client';
@@ -192,32 +192,7 @@ export function LocalTerminalWorkspace({
   const activeWorkstream = workstreamSnapshot?.workstreams.find((ws) => ws.id === workstreamSnapshot.activeWorkstreamId) ?? null;
   // CLI tabs (terminals, conversations) and main-stage file / diff previews; legacy file tabs stay hidden.
   const windows = stage.windows.filter((win) => win.localCliId || win.remote || isStagePreviewWindow(win));
-  const watchedRemoteTabs = JSON.stringify(windows.flatMap(win =>
-    win.remote && !win.remote.released && win.remote.availability !== 'revoked' ? [win.remote.dispatchId] : []));
-  useEffect(() => {
-    const collaboration = window.vibeMeet?.collaboration;
-    const ids = JSON.parse(watchedRemoteTabs) as string[];
-    if (!ids.length || !collaboration) return;
-    let active = true;
-    let timer: ReturnType<typeof setTimeout>;
-    const refresh = async () => {
-      const rows = await collaboration.listRemoteTasks().catch(() => []);
-      if (!active) return;
-      let available = false;
-      for (const id of ids) {
-        const row = Array.isArray(rows) ? rows.find(row => row.dispatchId === id) : undefined;
-        if (!row || row.revoked) {
-          stageWindowStore.setRemoteAvailability(id, row?.revoked ? 'revoked' : 'waiting');
-        } else {
-          available = true;
-          stageWindowStore.setRemoteStatus(row.dispatchId, row.ended, row.released);
-        }
-      }
-      timer = setTimeout(() => void refresh(), available ? 800 : 3_000);
-    };
-    void refresh();
-    return () => { active = false; clearTimeout(timer); };
-  }, [watchedRemoteTabs]);
+  useRemoteTabSync(windows);
   const windowLineage = buildSidebarWindowLineage(windows, defaultCwd);
   const effectiveFolderByWinId = new Map(
     windowLineage.map((item) => [item.win.id, item.effectiveFolder]),

@@ -8,7 +8,7 @@ import {
 import type {
   AgentRuntimeRequest, AgentRuntimeResponse, AgentSessionDriver, AgentSessionEvents, AgentTurnResult,
 } from '../orchestration/agent-session-driver.js';
-import { WorkerTimeline, trimTimelineSnapshot } from '../orchestration/worker-timeline.js';
+import { WorkerTimeline } from '../orchestration/worker-timeline.js';
 import { permissionFactsFromRuntime } from '../orchestration/permission-policy.js';
 import { hardBoundaryProblem } from '../swarm/swarm-autonomy.js';
 import { approvalToolName, headlessWorkerSupports } from '../orchestration/headless-workers.js';
@@ -46,6 +46,8 @@ type Worker = {
   permission: AgentPermissionState; timeline: WorkerTimeline; driver: AgentSessionDriver;
   request?: Pending; result?: AgentTurnResult; timelineTimer?: NodeJS.Timeout;
   busy: boolean; requestDirty: boolean; handledSync?: number;
+  queuedTimeline?: { envelopeSeq: number; revision: number };
+  timelineSending?: Promise<void>;
   turnKey?: string;
   failure?: { code: string; message: string };
 };
@@ -168,9 +170,7 @@ export class RemoteWorkerHost {
         return;
       }
       worker.timeline.setMeta({ alive: false });
-      clearTimeout(worker.timelineTimer);
-      worker.timelineTimer = undefined;
-      await this.publishTimeline(worker).catch(() => {});
+      await this.flushTimeline(worker);
     }
     await writeFile(join(directory, 'exit-confirmed'), String(task.attemptId), { mode: 0o600 });
     const result = await this.event(task, 'failed', { exitConfirmed: true, remoteDispatchId: task.id, dispatchFailure: failure });
@@ -220,7 +220,15 @@ export class RemoteWorkerHost {
     const runtime = this.service.getPeerWorkerRuntime(task.id);
     if (runtime?.syncRequest && runtime.syncRequest.seq !== worker.handledSync) {
       worker.handledSync = runtime.syncRequest.seq;
-      this.scheduleTimeline(worker);
+      // Only the origin's cursor confirms receipt. The revision is local to this attempt.
+      const queued = worker.queuedTimeline;
+      if (queued && runtime.syncRequest.afterSeq === queued.envelopeSeq &&
+          queued.revision === worker.timeline.getHeader().seq) {
+        clearTimeout(worker.timelineTimer);
+        worker.timelineTimer = undefined;
+      } else {
+        this.scheduleTimeline(worker);
+      }
     }
     const request = worker.request;
     if (request) {
@@ -236,9 +244,7 @@ export class RemoteWorkerHost {
       worker.result = undefined;
       try {
         // Deliver the final summary before publishing the settlement event used by the origin board.
-        clearTimeout(worker.timelineTimer);
-        worker.timelineTimer = undefined;
-        await this.publishTimeline(worker).catch(() => {});
+        await this.flushTimeline(worker);
         if (result.error) throw new Error(result.error);
         await this.publishResult(task, worker);
       } catch (error) {
@@ -354,15 +360,35 @@ export class RemoteWorkerHost {
     if (worker.timelineTimer || this.closed) return;
     worker.timelineTimer = setTimeout(() => {
       worker.timelineTimer = undefined;
-      void this.publishTimeline(worker).catch(() => {});
-    }, 200);
+      if (worker.timelineSending) {
+        this.scheduleTimeline(worker);
+        return;
+      }
+      void this.publishTimeline(worker).catch(() => { worker.handledSync = undefined; });
+    }, 750);
     worker.timelineTimer.unref();
   }
 
+  private async flushTimeline(worker: Worker) {
+    clearTimeout(worker.timelineTimer);
+    worker.timelineTimer = undefined;
+    await worker.timelineSending?.catch(() => {});
+    // Retry one transient enqueue failure before settlement, without failing the task.
+    await this.publishTimeline(worker).catch(() => this.publishTimeline(worker)).catch(() => {
+      worker.handledSync = undefined;
+    });
+  }
+
   private async publishTimeline(worker: Worker) {
-    const { turns, ...header } = trimTimelineSnapshot(worker.timeline.snapshot(), PEER_TIMELINE_BYTES - 4096);
-    await this.service.sendPeerWorkerRuntime(worker.taskId, worker.attemptId, 'worker.timeline.sync',
-      { format: 'snapshot', header, turns });
+    if (!this.live(worker)) return;
+    const { turns, ...header } = worker.timeline.snapshot(PEER_TIMELINE_BYTES - 4096);
+    worker.timelineSending = this.service.sendPeerWorkerRuntime(worker.taskId, worker.attemptId, 'worker.timeline.sync',
+      { format: 'snapshot', header, turns }).then(envelopeSeq => {
+        worker.queuedTimeline = Number.isSafeInteger(envelopeSeq) && envelopeSeq > 0
+          ? { envelopeSeq, revision: header.seq } : undefined;
+      });
+    try { await worker.timelineSending; }
+    finally { worker.timelineSending = undefined; }
   }
 
   private handleRequest(worker: Worker, request: AgentRuntimeRequest): Promise<AgentRuntimeResponse> {

@@ -6,6 +6,14 @@ import test from 'node:test';
 import { fixtureAvailable, startDevice, startHub, until } from './fixtures/collaboration-harness.mjs';
 import { createDispatchRepositories, git } from './fixtures/collaboration-git.mjs';
 
+async function mountWorker(t, device) {
+  const { createServer } = await import('vite');
+  const server = await createServer({ server: { host: '127.0.0.1', port: 0 }, logLevel: 'error' });
+  t.after(() => server.close());
+  await server.listen();
+  await device.call('mountWorker', server.httpServer.address().port);
+}
+
 test('dual Electron delivers live folded device metrics directly and after a Hub failover', {
   skip: !fixtureAvailable, timeout: 90_000,
 }, async t => {
@@ -67,26 +75,73 @@ test('dual Electron starts a Workstream-compatible worker on a new local reposit
   const { deviceId } = await until(() => b.call('getStatus'), status => status.connected);
   await until(() => a.call('supportsWorker', deviceId));
   await until(() => a.call('webrtcPath', deviceId), path => /-direct$/.test(path));
+  await mountWorker(t, a);
+  for (const [status, label] of [[null, '连接中'], ['received', '启动中'], ['running', '工作中'],
+    ['snapshot-ready', '待命'], ['failed', '失败']]) {
+    const ui = await a.call('readWorker', [status]);
+    assert.equal(ui.label, label);
+    assert.ok(ui.empty.includes(label));
+    assert.doesNotMatch(ui.text, /已结束/);
+  }
+  assert.equal((await a.call('readWorker', ['running', 'completed'])).label, '工作中');
+  assert.equal((await a.call('readWorker', ['snapshot-ready', 'running'])).label, '待命');
+  const colors = new Set();
+  async function checkHeader(label, tone, file, content = '') {
+    const ui = await until(() => a.call('readWorker'), row => row?.label === label && row.text.includes(content));
+    assert.equal(ui.tone, 'asv-stage is-' + tone);
+    assert.equal(ui.color, ui.dot);
+    colors.add(ui.color);
+    assert.ok(ui.size > 0);
+    assert.doesNotMatch(ui.text, /已结束/);
+    if (file) await a.call('captureWorker', file);
+    t.diagnostic(`${label} ${ui.tone} ${ui.color}`);
+  }
+  async function reconnect(label, tone, file) {
+    await a.call('disconnect');
+    assert.equal((await a.call('getStatus')).connected, false);
+    await checkHeader('等待重连', 'waiting_input', file);
+    if (label === '已释放') assert.doesNotMatch((await a.call('readWorker')).text, /First turn|Second turn/);
+    await a.call('connect', hub.account, hub.token);
+    await until(() => a.call('getStatus'), status => status.connected);
+    await checkHeader(label, tone, null, 'Second turn');
+  }
+  await b.call('pauseTurn');
   const directBefore = await a.call('relayCounts');
   const taskId = await a.call('dispatch', {
     memberId: 'fixture-worker', deviceId, cwd: repo, cli: 'codex', name: 'fixture-worker',
     brief: 'First turn', model: null, effort: null,
     permission: { permissionMode: 'accept-edits', readOnly: false },
   });
+  const running = await until(() => a.call('task', taskId), task => task?.status === 'running');
+  await a.call('openWorker', taskId);
+  await checkHeader('工作中', 'working', '01-running', 'First turn');
+  await b.call('resumeTurn');
   const first = await until(() => a.call('task', taskId), task => task?.status === 'snapshot-ready');
+  assert.equal(first.attemptId, running.attemptId);
+  await checkHeader('待命', 'done', '02-idle');
   assert.deepEqual(await a.call('relayCounts'), directBefore);
   await Promise.all([a.call('breakBridge'), b.call('breakBridge')]);
   await until(() => a.call('webrtcPath', deviceId), path => path === 'hub-ws-relay');
+  await b.call('pauseTurn');
   await a.call('supplement', taskId, 'Second turn\nSecond line');
+  const followup = await until(() => a.call('task', taskId), task => task?.status === 'running');
+  assert.equal(followup.attemptId, first.attemptId);
+  await checkHeader('工作中', 'working', '03-followup', 'Second turn');
+  await reconnect('工作中', 'working');
+  await b.call('resumeTurn');
   const approval = await until(() => a.call('runtime', taskId), state => state?.approvals.length === 1);
   const approvalId = approval.approvals[0].approvalId;
   await until(() => a.call('timeline', taskId), timeline =>
     timeline?.turns.some(turn => turn.items.some(item => item.kind === 'approval' && item.approvalId === approvalId)));
+  await checkHeader('等待确认', 'waiting_permission');
   await a.call('reply', taskId, first.attemptId, { kind: 'approval', id: approvalId, allow: true });
   const question = await until(() => a.call('runtime', taskId), state => state?.questions.length === 1);
+  await checkHeader('等待答复', 'waiting_input');
   await a.call('reply', taskId, first.attemptId, { kind: 'question', id: question.questions[0].requestId, answers: { confirm: ['yes'] } });
   const next = await until(() => a.call('task', taskId), task => task?.snapshots?.length === 2);
   assert.equal(next.status, 'snapshot-ready');
+  assert.equal(next.attemptId, first.attemptId);
+  await checkHeader('待命', 'done');
   const reviews = join(profileA, 'reviews');
   await until(async () => Promise.all((await readdir(reviews).catch(() => []))
     .map(name => readFile(join(reviews, name, 'remote.txt'), 'utf8').catch(() => ''))),
@@ -94,14 +149,25 @@ test('dual Electron starts a Workstream-compatible worker on a new local reposit
   const relay = await a.call('relayCounts');
   assert.ok(relay.mailboxWrites > 0);
   assert.equal(relay.burnedBundles, 1);
+  await reconnect('待命', 'done', '04-reconnect');
   await a.call('stop', taskId);
   await until(() => a.call('task', taskId), task => task?.status === 'stopped' && task.exitConfirmed);
+  await checkHeader('已停止', 'dormant', '05-stopped');
   await b.close();
   b = await startDevice(t, profileB);
   await b.call('connect', hub.account, hub.token);
   await until(() => b.call('getStatus'), status => status.connected && status.deviceId === deviceId);
   await a.call('release', taskId, first.attemptId);
   await until(() => a.call('task', taskId), task => task?.status === 'released');
+  await checkHeader('已释放', 'dormant', '06-released');
+  assert.equal(colors.size, 4, 'working, idle, waiting and stopped have distinct colors');
+  const history = await a.call('readWorker');
+  assert.match(history.text, /First turn/);
+  assert.match(history.text, /Second turn/);
+  await reconnect('已释放', 'dormant');
+  await a.call('revoke', first.projectId);
+  const revoked = await until(() => a.call('readWorker'), ui => ui?.label === '授权已撤销', 6_000);
+  assert.doesNotMatch(revoked.text, /First turn|Second turn/);
 });
 
 test('a disconnected direct link uses the authorized GitHub origin route without uploading Hub chunks', {
@@ -210,12 +276,20 @@ test('a new plain directory can dispatch and return its first snapshot over the 
   assert.ok((await a.call('relayCounts')).burnedBundles > 0);
   assert.ok((await b.call('relayCounts')).burnedBundles > 0);
   const task = await a.call('task', taskId);
+  await mountWorker(t, a);
+  await a.call('openWorker', taskId);
+  await until(() => a.call('readWorker'), ui => ui?.label === '待命' && ui.text.includes('Cold relay'));
+  await until(() => a.call('taskOutbox', taskId), rows => !rows.length);
   await a.call('pausePeerDelivery');
   await a.call('supplement', taskId, 'Queued before revocation');
   const [original] = await a.call('taskOutbox', taskId);
   assert.equal(original.payload.command.payload.text, 'Queued before revocation');
   assert.equal((await a.call('mailboxControls')).some(row => row.id === original.id), false);
   await a.call('revoke', task.projectId);
+  const revoked = await until(() => a.call('readWorker'), ui => ui?.label === '授权已撤销');
+  assert.doesNotMatch(revoked.text, /Cold relay|已结束/);
+  assert.match(revoked.empty, /授权已撤销/);
+  await a.call('captureWorker', '07-revoked');
   const [marker] = await a.call('taskOutbox', taskId);
   assert.equal(marker.seq, original.seq);
   assert.notEqual(marker.id, original.id);
