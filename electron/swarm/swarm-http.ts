@@ -1,14 +1,14 @@
-import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import type { AddressInfo } from 'node:net';
+import { AgentControlPlaneServer, type ControlPlaneMount } from '../agent-runtime/control-plane.js';
+import { toolDefsFor } from '../agent-runtime/tool-defs.js';
+import { SWARM_TOOL_DEFS } from './swarm-tool-defs.js';
 import { isWorkerPolicyCap } from '../orchestration/agent-permissions.js';
 import { OrchestrationError } from '../orchestration/orchestration-types.js';
-import { effectiveMemberPolicy } from './swarm-autonomy.js';
+import { effectiveMemberPolicy } from '../agent-runtime/autonomy.js';
 import { buildSwarmCoordinatorInstructions } from './swarm-coordinator.js';
 import { assertSwarmToolAllowed, swarmToolsForRole } from './swarm-permissions.js';
 import type { SwarmService } from './swarm-service.js';
 import type { SwarmCaller, SwarmPost } from './swarm-types.js';
 
-const MAX_BODY_BYTES = 1024 * 1024;
 const S3_ACTIONS = new Set(['title', 'models', 'model', 'channel']);
 
 function str(value: unknown): string | undefined {
@@ -39,7 +39,7 @@ export async function dispatchSwarmTool(
     // A main conversation sees the coordinator tools from the start, so binding a Swarm needs no
     // restart (clients cache this list); the host still refuses them until a Swarm exists.
     const tools = caller.sessionId ? ['start_swarm', ...swarmToolsForRole('coordinator')] : swarmToolsForRole(caller.role);
-    return { swarmId: caller.swarmId, role: caller.role, name: caller.name, tools };
+    return { swarmId: caller.swarmId, role: caller.role, name: caller.name, tools, toolDefs: toolDefsFor(SWARM_TOOL_DEFS, tools), errorFormat: 'text' };
   }
   if (tool === 'start_swarm') {
     if (!caller.sessionId) throw new OrchestrationError('operation_rejected', '只有主对话可以启动 Swarm。', { reason: 'permission_denied' });
@@ -109,38 +109,6 @@ export async function dispatchSwarmTool(
   }
 }
 
-function send(res: ServerResponse, status: number, body: unknown): void {
-  const json = JSON.stringify(body);
-  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'content-length': Buffer.byteLength(json), 'cache-control': 'no-store' });
-  res.end(json);
-}
-
-function readBody(req: IncomingMessage): Promise<Record<string, unknown>> {
-  return new Promise((resolve, reject) => {
-    let size = 0;
-    const chunks: Buffer[] = [];
-    req.on('data', (chunk: Buffer) => {
-      size += chunk.length;
-      if (size > MAX_BODY_BYTES) {
-        reject(new Error('Request body too large'));
-        req.destroy();
-        return;
-      }
-      chunks.push(chunk);
-    });
-    req.on('end', () => {
-      try {
-        const raw = Buffer.concat(chunks).toString('utf8').trim();
-        const parsed: unknown = raw ? JSON.parse(raw) : {};
-        resolve(parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Record<string, unknown> : {});
-      } catch {
-        reject(new Error('Invalid JSON body'));
-      }
-    });
-    req.on('error', reject);
-  });
-}
-
 function statusFor(error: unknown): number {
   if (!(error instanceof OrchestrationError)) return 500;
   if (error.data?.reason === 'permission_denied') return 403;
@@ -149,81 +117,47 @@ function statusFor(error: unknown): number {
   return 409;
 }
 
+/** The Swarm plane on the shared agent control-plane endpoint (`POST /swarm/<tool>`). */
+export function swarmControlMount(service: SwarmService): ControlPlaneMount<SwarmCaller> {
+  return {
+    prefix: 'swarm',
+    toolPattern: /^[a-z_]+$/,
+    authenticate: (token) => service.authenticate(token),
+    dispatch: (caller, tool, args, signal) => dispatchSwarmTool(service, caller, tool, args, signal),
+    failure: (error, scrub) => ({
+      status: statusFor(error),
+      body: {
+        ok: false,
+        error: scrub(error instanceof Error ? error.message : String(error)),
+        ...(error instanceof OrchestrationError ? { code: error.code, ...(error.data ? { data: JSON.parse(scrub(JSON.stringify(error.data))) } : {}) } : {}),
+      },
+    }),
+  };
+}
+
 /**
- * Loopback-only HTTP endpoint for `swarm-mcp-server.cjs` (`POST /swarm/<tool>`, `Authorization:
- * Bearer <AHA_SWARM_TOKEN>`). It is separate from the v1 orchestration endpoint on purpose.
+ * A control-plane endpoint serving only the Swarm plane (`POST /swarm/<tool>`, `Authorization:
+ * Bearer <token>`): for a standalone SwarmService and tests. The desktop mounts the Swarm plane on
+ * the shared `AgentControlPlaneServer` instead.
  */
 export class SwarmHttpServer {
-  private server: Server | null = null;
-  private port = 0;
+  private readonly server = new AgentControlPlaneServer();
 
-  constructor(private readonly service: SwarmService) {}
+  constructor(service: SwarmService) {
+    this.server.mount(swarmControlMount(service));
+  }
 
   get url(): string {
-    if (!this.server) throw new Error('Swarm HTTP server is not listening');
-    return `http://127.0.0.1:${this.port}/swarm`;
+    if (!this.server.listening) throw new Error('Swarm HTTP server is not listening');
+    return this.server.url('swarm');
   }
 
   async listen(port = 0): Promise<string> {
-    if (this.server) return this.url;
-    const server = createServer((req, res) => { void this.handle(req, res); });
-    await new Promise<void>((resolve, reject) => {
-      server.once('error', reject);
-      server.listen(port, '127.0.0.1', () => resolve());
-    });
-    this.server = server;
-    this.port = (server.address() as AddressInfo).port;
+    await this.server.listen(port);
     return this.url;
   }
 
-  async close(): Promise<void> {
-    const server = this.server;
-    this.server = null;
-    if (!server) return;
-    server.closeAllConnections?.();
-    await new Promise<void>((resolve) => server.close(() => resolve()));
-  }
-
-  private async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    const match = /^\/swarm\/([a-z_]+)$/.exec(req.url ?? '');
-    if (req.method !== 'POST' || !match) {
-      send(res, 404, { ok: false, error: 'Not Found' });
-      req.resume();
-      return;
-    }
-    const auth = req.headers.authorization;
-    const token = typeof auth === 'string' && auth.startsWith('Bearer ') ? auth.slice(7).trim() : null;
-    const caller = this.service.authenticate(token);
-    if (!caller) {
-      send(res, 401, { ok: false, error: 'Unauthorized' });
-      req.resume();
-      return;
-    }
-    req.setTimeout(0);
-    res.setTimeout(0);
-    let args: Record<string, unknown>;
-    try {
-      args = await readBody(req);
-    } catch (error) {
-      send(res, 400, { ok: false, error: error instanceof Error ? error.message : 'Bad Request' });
-      return;
-    }
-    const abort = new AbortController();
-    const onClose = () => { if (!res.writableFinished) abort.abort(); };
-    res.once('close', onClose);
-    try {
-      const result = await dispatchSwarmTool(this.service, caller, match[1]!, args, abort.signal);
-      if (!res.writableEnded) send(res, 200, { ok: true, result });
-    } catch (error) {
-      if (!res.writableEnded) {
-        send(res, statusFor(error), {
-          ok: false,
-          error: error instanceof Error ? error.message : String(error),
-          ...(error instanceof OrchestrationError ? { code: error.code, ...(error.data ? { data: error.data } : {}) } : {}),
-        });
-      }
-    } finally {
-      res.removeListener('close', onClose);
-    }
+  close(): Promise<void> {
+    return this.server.close();
   }
 }

@@ -102,22 +102,42 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   - Companion headless kernels also live in `electron/agent-drivers/` (Claude, ACP, Pi drivers,
     capabilities, secret redaction), `electron/persistence/` (`AtomicSnapshotWriter`,
     `VersionedSnapshotRepository`), and `electron/git/`.
+- `electron/agent-runtime/` — stateless sub-agent execution primitives shared by Swarm and
+  Workstreams (`autonomy.ts`: tiers under a ceiling, network, hard worktree boundaries;
+  `writer-fence.ts`: single-writer slots freed only on the OS exit; `turn-delivery.ts`: I4 turn and
+  steer delivery classification; `worktree.ts`: agent worktree removal; `wake-queue.ts`: the one
+  `SystemWakeQueue` for every coordinating conversation, keyed by `workstreamId` for Orchestrators and
+  `swarm-coordinator:<sessionId>` for plain Swarm coordinators; `control-plane.ts` + `token-table.ts`:
+  the one loopback endpoint and token table, with Swarm and Workstream mounted as planes;
+  `agent-mcp-server.cjs`: the one stdio MCP server, a pure proxy that lists the tool definitions the
+  host serves in `_context` (`tool-defs.ts`; definitions live in `workstream/workstream-tool-defs.ts` and
+  `swarm/swarm-tool-defs.ts`, checked against `WORKSTREAM_TOOL_NAMES` by `check:arch`);
+  `driver-launcher.ts`: real-CLI launch for every sub-agent; `agent-process.ts`: driver event wiring with
+  one liveness rule and the resume-or-fresh start shared by the runner and Swarm members). Golden Kernel
+  allowlist only; never imports `electron/swarm/` or `electron/workstream/` and never reads a store.
+  Unification plan: `docs/workstream-swarm-unification.md`.
 - `electron/swarm/` — Swarm 2.0 kernel (`swarm-service.ts`, `swarm-store.ts`, `swarm-board.ts`,
-  `swarm-drivers.ts`, `swarm-autonomy.ts`, `swarm-coordinator.ts`, `swarm-http.ts`,
-  `swarm-mcp-server.cjs`, `swarm-permissions.ts`, `swarm-prompts.ts`, `swarm-types.ts`,
-  `swarm-view.ts`), state in `swarm-state.json`. It may import only the Golden Kernel allowlist in
+  `swarm-drivers.ts`, `swarm-coordinator.ts`, `swarm-http.ts`,
+  `swarm-permissions.ts`, `swarm-prompts.ts`, `swarm-types.ts`,
+  `swarm-view.ts`). With Workstreams on, every Swarm belongs to a Workstream and IS that Workstream's
+  records (`workstream.json` v2): the session in `swarms[]`, each member a `swarm-member` agent with
+  protocol fields in `agent.mesh`, each post a `swarm-post` board event (`WorkstreamMeshStore`, a
+  `SwarmRepository` whose member objects are live views of the agent records). The legacy
+  `<userData>/swarm-state.json` is imported read-only once (marker `workstreams/swarm-legacy-import.json`)
+  and never written; with Workstreams off `SwarmStore` keeps it as the single state file. It may import only the Golden Kernel allowlist in
   `scripts/check-architecture.mjs` (and never `electron/workstream/`). Per D7 there is no host
   landing, verification, blind review, or `publish_to_main`; clean worktrees are removed on
   member kill/cleanup while dirty worktrees survive unless forced.
-  - S2 / S2.5 wiring: `SwarmCoordinatorBridge` wakes the bound main conversation on `@coordinator`
-    posts via `AgentSessionManager.wakeSwarm`; `electron/ipc/swarm.ts` serves `swarm:*` IPC and
+  - S2 / S2.5 wiring: `SwarmCoordinatorWakes` (`swarm-coordinator.ts`) wakes the bound main
+    conversation on `@coordinator` posts through the shared `SystemWakeQueue` via
+    `AgentSessionManager.wakeSwarm`; `electron/ipc/swarm.ts` serves `swarm:*` IPC and
     `swarm:member-timeline-patch`; renderer lives in `src/lib/swarm-{transport,client,view-model}.ts`
     and `src/components/swarm/`. A conversation coordinates a Swarm via `AgentSessionManager.setSwarm`
     (`/swarm`, `/teamwork`), or in lobby mode when `swarmAutoTeam` (default off; only an explicit `true`) mounts the Swarm MCP
     for plain conversations (`SwarmService.sessionCredentials`) so they can call `start_swarm`
     mid-turn without restarting. `/teamwork` starts in `scoping` until the person approves the
     blueprint (`swarm(action="approve_plan")`).
-  - Member tiers (`swarm-autonomy.ts`): members inherit `SwarmSession.memberCeiling` from the
+  - Member tiers (`electron/agent-runtime/autonomy.ts`, shared with Workstream sub-agents): members inherit `SwarmSession.memberCeiling` from the
     coordinator conversation (kept in sync from `main.ts`); `swarm(add, policy)` may only lower it.
     Under `full-auto` the host auto-allows work inside the member's own worktree and refuses writes
     outside it, the main checkout / sibling worktrees, and host-owned Git steps. Codex members run at
@@ -139,12 +159,12 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   `src/lib/composer-slash-commands.ts`, and `src/lib/timeline-scroll-anchoring.ts`.
 - `electron/workstream/` — Workstreams platform, headless (`workstream-store.ts`, `workstream-tasks.ts`,
   `local-shared-space.ts`, `shared-space-provider.ts`, `workstream-agent-runner.ts`,
-  `workstream-service.ts`, `workstream-wake-queue.ts`, `ask-user-queue.ts`,
+  `workstream-service.ts`, `workstream-wake-queue.ts`, `workstream-mesh-store.ts`, `ask-user-queue.ts`,
   `workstream-swarm-bridge.ts`, `workstream-swarm-instructions.ts`, `workstream-session-sync.ts`,
-  `workstream-view.ts`, `workstream-http.ts`, `workstream-mcp-server.cjs`,
+  `workstream-view.ts`, `workstream-http.ts`,
   `workstream-permissions.ts`).
   - `main.ts` wraps `SwarmService` hooks with `workstreamService.swarmHooks(...)`; nested Swarms
-    never reach `SwarmCoordinatorBridge`. Sessions carry `workstreamId` (owner, D1) and `sessionRole`;
+    never reach `SwarmCoordinatorWakes` (they wake the Orchestrator under the Workstream's key). Sessions carry `workstreamId` (owner, D1) and `sessionRole`;
     only `sessionRole: 'orchestrator'` gets the Workstream MCP (no Swarm lobby; `onSessionIdle` /
     `wakeSession` / `onPersonTurn(submittedAt)`; legacy `onSwarmCoordinatorIdle` / `wakeSwarm` stay as
     aliases). `WorkstreamSessionSync` persists the Orchestrator's `running` state and pushes its tier

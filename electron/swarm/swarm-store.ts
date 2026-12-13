@@ -17,11 +17,46 @@ export function swarmId(prefix: string): string {
 }
 
 /**
- * Swarm 2.0 state in its own `swarm-state.json` (never `orchestration-state.json`), on the shared
- * crash-safe snapshot kernel. Callers mutate the returned live records inside `runMutation` and
+ * What the Swarm (mesh) protocol needs from storage. Callers mutate the returned live records inside
+ * `runMutation` and `await flushDurable()` before crash-sensitive side effects (I4). Two backends:
+ * `SwarmStore` (one `swarm-state.json`: standalone use, tests, `workstreamsEnabled: false`) and the
+ * Workstream mesh store (P2), where a Swarm lives in its owning Workstream's records.
+ */
+export interface SwarmRepository {
+  load(): string | null;
+  /** The whole store refuses writes (newer-version snapshot). */
+  isReadOnly(): boolean;
+  /** This Swarm refuses writes (its owner opened read-only). */
+  isSessionReadOnly(swarmId: string): boolean;
+  getPersistenceHealth(): SnapshotPersistenceHealth;
+  runMutation<T>(fn: () => T): T;
+  flushDurable(): Promise<void>;
+  close(): void;
+  getSession(id: string): SwarmSession | undefined;
+  listSessions(): SwarmSession[];
+  insertSession(session: SwarmSession): void;
+  removeSession(id: string): boolean;
+  getMember(id: string): SwarmMember | undefined;
+  listMembers(swarmId: string): SwarmMember[];
+  findMember(swarmId: string, name: string): SwarmMember | undefined;
+  insertMember(member: SwarmMember): void;
+  listPosts(swarmId: string): readonly SwarmPost[];
+  getPost(swarmId: string, seq: number): SwarmPost | undefined;
+  appendPost(session: SwarmSession, post: Omit<SwarmPost, 'seq' | 'swarmId' | 'createdAt'>): SwarmPost;
+  /** The Workstream that owns a Swarm (null without Workstreams). */
+  ownerOf(swarmId: string): string | null;
+  sessionsOwnedBy(workstreamId: string): SwarmSession[];
+  /** The Workstream is about to be removed: drop its Swarms from memory and stop writing them. */
+  forgetWorkstream(workstreamId: string): Promise<void>;
+}
+
+/**
+ * Swarm 2.0 state in one `swarm-state.json` (never `orchestration-state.json`), on the shared
+ * crash-safe snapshot kernel. With Workstreams on, Swarms live in their owning Workstream instead
+ * (`WorkstreamMeshStore`) and this file is only imported once, read-only. Callers mutate the returned live records inside `runMutation` and
  * `await flushDurable()` before crash-sensitive side effects (I4).
  */
-export class SwarmStore {
+export class SwarmStore implements SwarmRepository {
   private readonly sessions = new Map<string, SwarmSession>();
   private readonly members = new Map<string, SwarmMember>();
   private readonly posts = new Map<string, SwarmPost[]>();
@@ -109,6 +144,20 @@ export class SwarmStore {
   isReadOnly(): boolean {
     return this.repo.isReadOnly();
   }
+
+  isSessionReadOnly(_swarmId: string): boolean {
+    return this.repo.isReadOnly();
+  }
+
+  ownerOf(_swarmId: string): string | null {
+    return null;
+  }
+
+  sessionsOwnedBy(_workstreamId: string): SwarmSession[] {
+    return [];
+  }
+
+  async forgetWorkstream(_workstreamId: string): Promise<void> {}
 
   getPersistenceHealth(): SnapshotPersistenceHealth {
     return this.repo.getPersistenceHealth();

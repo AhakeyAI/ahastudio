@@ -28,14 +28,14 @@ AhaStudio never takes over your API keys or billing—it launches the CLIs alrea
 - **Terminal Handoff**: Hand a native conversation off to an interactive terminal pane and reclaim it back under a single-writer lock.
 
 ### 2. Swarm 2.0 Multi-Agent Collaboration
-Powered by a dedicated local stdio MCP server (`swarm-mcp-server.cjs`), any orchestration-capable conversation can coordinate a team of agents:
+Powered by the Swarm plane of the local stdio MCP server (`agent-mcp-server.cjs`), any orchestration-capable conversation can coordinate a team of agents:
 - **Direct Swarm & Blueprint Teamwork**: Start immediately with `/swarm`, or use `/teamwork` to scope a blueprint that requires explicit human confirmation in chat (`approve_plan`) before spawning members. When `swarmAutoTeam` is enabled, plain conversations can also spin up a team mid-turn via `start_swarm` without restarting.
 - **Shared Board & Targeted Wakeups**: Teammates collaborate via `post_message`, `read_board`, and `board_wait`, with `@member`, `@coordinator`, and `@#channel` wakeups plus `#seq` post citations.
 - **Live Steer**: Coordinators can inject guidance directly into a running teammate's active turn (`steer: true`) without interrupting it (falling back to a queued wake when the CLI is idle or non-steerable).
 - **Autonomy Ceiling & One-Time Grants**: Members inherit the coordinator conversation's permission ceiling and can only be lowered. Blocked requests can be approved once by the user (`grant`), and finished members with clean worktrees can be cleaned up automatically (`swarmAutoCleanup`).
 
 ### 3. Workstreams Orchestration Platform
-A higher-level workspace for multi-task, long-lived engineering flows backed by its own stdio MCP server (`workstream-mcp-server.cjs`):
+A higher-level workspace for multi-task, long-lived engineering flows backed by the Workstream plane of the same stdio MCP server (`agent-mcp-server.cjs`):
 - **Resident Orchestrator & Task Tracking**: Manage tasks (`CreateTask`, `ListTasks`, `ReadTask`, `UpdateTask`, `DeleteTask`) alongside a versioned Shared File Space (`SpaceDoc`) supporting paginated reads, edits, comments, and binary file publishing (images, PDFs, ZIPs).
 - **Sub-Agent Lifecycle Management**: Spawn standalone task agents or read-only listeners (`SpawnAgent`), send messages or live steers (`SendMessage`), soft-interrupt turns (`InterruptAgent`), inspect transcripts (`ReadAgentTranscript`), recover after crashes (`InspectAgentOutcome`), and archive/revive agents (`ArchiveAgent`).
 - **Nested Swarms**: Mount a nested Swarm directly on a complex task (`StartTaskSwarm`) without restarting the Orchestrator.
@@ -98,8 +98,8 @@ flowchart LR
     end
 
     subgraph Agents["Local Coding Agent CLIs"]
-        SMCP["swarm-mcp-server.cjs (stdio MCP)"]
-        WMCP["workstream-mcp-server.cjs (stdio MCP)"]
+        SMCP["agent-mcp-server.cjs · Swarm plane (stdio MCP)"]
+        WMCP["agent-mcp-server.cjs · Workstream plane (stdio MCP)"]
         CLI["Codex / Claude / Antigravity / Grok /<br/>OpenCode / Pi / Gemini / Qwen ..."]
     end
 

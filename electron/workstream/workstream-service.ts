@@ -1,7 +1,10 @@
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 import { closeSync, existsSync, fstatSync, openSync, readFileSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { extname, isAbsolute, relative, resolve as resolvePath, sep } from 'node:path';
+import { AgentTokenTable, type TokenScope } from '../agent-runtime/token-table.js';
+import { toolDefsFor } from '../agent-runtime/tool-defs.js';
+import { WORKSTREAM_TOOL_DEFS } from './workstream-tool-defs.js';
 import { isWorkerPolicyCap } from '../orchestration/agent-permissions.js';
 import { assertWorkerWorktreeClean } from '../orchestration/worker-worktree-placement.js';
 import type { WorkerTimelineChange, WorkerTimelineSnapshot } from '../orchestration/worker-timeline.js';
@@ -46,7 +49,8 @@ import {
 import {
   DEFAULT_WAKE_BATCH_MAX_BYTES,
   formatBudgetedExcerpt,
-  WorkstreamWakeQueue,
+  SystemWakeQueue,
+  workstreamWakeResolver,
   type WakeDeliveryResult,
   type WakeFlushResult,
   type WorkstreamWakeEvent,
@@ -81,6 +85,13 @@ export interface WorkstreamServiceDeps {
   /** Hard UTF-8 byte budget for one MCP `SpaceDoc(read)` response (default 24 KiB, §5.2.2). */
   spaceDocReadMaxBytes?: number;
   wakeWindowMs?: number;
+  /**
+   * The app-wide system wake queue shared with Swarm coordinator wakes (U3). Without one the service
+   * owns a private queue built from the wake options above.
+   */
+  wakeQueue?: SystemWakeQueue;
+  /** The Workstream plane of the app-wide token table (U2); a private table without one. */
+  tokens?: TokenScope<CredentialRecord>;
   /** Delays between automatic retries when a wake batch overflow cannot be saved (default 2s, 4s, 8s). */
   wakeOverflowBackoffMs?: readonly number[];
   dormancySweepMs?: number;
@@ -91,7 +102,7 @@ export interface WorkstreamServiceDeps {
   now?: () => number;
 }
 
-interface CredentialRecord {
+export interface CredentialRecord {
   token: string;
   workstreamId: string;
   agentId: string | null;
@@ -110,16 +121,6 @@ const TASK_STATUSES: ReadonlySet<string> = new Set(['todo', 'in_progress', 'in_r
 
 function str(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim() ? value.trim() : undefined;
-}
-
-function tokenKey(token: string): string {
-  return createHash('sha256').update(token).digest('hex');
-}
-
-function sameToken(a: string, b: string): boolean {
-  const ba = Buffer.from(a);
-  const bb = Buffer.from(b);
-  return ba.length === bb.length && timingSafeEqual(ba, bb);
 }
 
 function excerpt(text: string, max = 120): string {
@@ -199,18 +200,23 @@ export class WorkstreamService {
   readonly tasks: WorkstreamTaskStore;
   readonly space: SharedSpaceProvider;
   readonly askUser: AskUserQueue;
-  readonly wakeQueue: WorkstreamWakeQueue;
+  readonly wakeQueue: SystemWakeQueue;
+  private readonly ownsWakeQueue: boolean;
+  private readonly releaseWakeTargets: () => void;
   readonly runner: WorkstreamAgentRunner;
   readonly bridge: WorkstreamSwarmBridge;
   readonly rollover: WorkstreamRolloverController;
   private readonly ownsSpace: boolean;
-  private readonly credentials = new Map<string, CredentialRecord>();
+  /** Credentials in the Workstream plane of the app-wide token table (U2). */
+  private readonly credentials: TokenScope<CredentialRecord>;
+  /** Token of each Workstream's Orchestrator and person adapter (stable for the process life). */
   private readonly orchestratorKeys = new Map<string, string>();
   private readonly userKeys = new Map<string, string>();
   private closed = false;
 
   constructor(private readonly deps: WorkstreamServiceDeps) {
     this.store = deps.store;
+    this.credentials = deps.tokens ?? new AgentTokenTable().scope<CredentialRecord>('workstream');
     const now = deps.now ?? (() => Date.now());
     this.tasks = deps.tasks ?? new WorkstreamTaskStore(this.store, now);
     this.ownsSpace = !deps.space;
@@ -218,12 +224,15 @@ export class WorkstreamService {
       workstreamsRoot: () => this.store.rootDir(), assertWritable: (id) => this.store.assertWritable(id), now,
     });
     this.askUser = new AskUserQueue(this.store, now);
-    this.wakeQueue = new WorkstreamWakeQueue({
-      store: this.store,
+    this.ownsWakeQueue = !deps.wakeQueue;
+    this.wakeQueue = deps.wakeQueue ?? new SystemWakeQueue({
       windowMs: deps.wakeWindowMs,
       overflowBackoffMs: deps.wakeOverflowBackoffMs,
       maxBatchBytes: deps.wakeBatchMaxBytes ?? DEFAULT_WAKE_BATCH_MAX_BYTES,
       maxEventBytes: deps.orchestratorMessageMaxBytes ?? DEFAULT_ORCHESTRATOR_MESSAGE_MAX_BYTES,
+    });
+    this.releaseWakeTargets = this.wakeQueue.addResolver(workstreamWakeResolver({
+      store: this.store,
       isBusy: (workstreamId) => deps.isOrchestratorBusy?.(workstreamId, this.orchestratorSessionId(workstreamId)) ?? false,
       deliverWake: async (workstreamId, prompt) => {
         if (!deps.deliverOrchestratorWake) return { status: 'not_accepted', reason: 'Orchestrator 会话尚未接线（W2a）。' };
@@ -231,7 +240,7 @@ export class WorkstreamService {
       },
       persistOverflow: ({ workstreamId, agentId, content }) => this.saveOverflowDocument(workstreamId, agentId, content),
       onFlushed: (workstreamId, result) => this.onWakeFlushed(workstreamId, result),
-    });
+    }));
     this.runner = new WorkstreamAgentRunner({
       store: this.store,
       launchDriver: deps.launchDriver,
@@ -282,8 +291,7 @@ export class WorkstreamService {
   }
 
   private userSwarmId(workstreamId: string): string | null {
-    const key = this.userKeys.get(workstreamId);
-    return (key ? this.credentials.get(key)?.swarmId : null) ?? null;
+    return this.credentials.lookup(this.userKeys.get(workstreamId))?.swarmId ?? null;
   }
 
   /** Installed headless sub-agent CLIs (empty when the host does not report them). */
@@ -339,17 +347,16 @@ export class WorkstreamService {
 
   private issue(record: Omit<CredentialRecord, 'token'>): CredentialRecord {
     if (this.closed) throw new WorkstreamError('operation_rejected', 'Workstream 运行时已关闭。');
-    const token = randomBytes(32).toString('hex');
-    const full = { ...record, token };
-    this.credentials.set(tokenKey(token), full);
+    const full = { ...record, token: '' };
+    full.token = this.credentials.issue(full);
     return full;
   }
 
   /** The caller behind a Bearer token, re-resolved against live state on every request (or null → 401). */
   authenticate(token: string | null | undefined): WorkstreamCaller | null {
-    if (!token || this.closed) return null;
-    const record = this.credentials.get(tokenKey(token));
-    if (!record || !sameToken(record.token, token)) return null;
+    if (this.closed) return null;
+    const record = this.credentials.lookup(token);
+    if (!record) return null;
     const ws = this.store.getWorkstream(record.workstreamId);
     if (!ws) return null;
     const agent = record.agentId ? this.store.getAgent(ws.id, record.agentId) : undefined;
@@ -372,11 +379,10 @@ export class WorkstreamService {
    */
   orchestratorCredentials(workstreamId: string, sessionId?: string): { url: string; token: string } {
     const ws = this.requireWorkstream(workstreamId);
-    const key = this.orchestratorKeys.get(workstreamId);
-    let record = key ? this.credentials.get(key) : undefined;
+    let record = this.credentials.lookup(this.orchestratorKeys.get(workstreamId));
     if (!record) {
       record = this.issue({ workstreamId, agentId: ws.orchestratorAgentId, role: 'orchestrator', sessionId: sessionId ?? ws.orchestratorAgentId, swarmId: null });
-      this.orchestratorKeys.set(workstreamId, tokenKey(record.token));
+      this.orchestratorKeys.set(workstreamId, record.token);
     } else if (sessionId) {
       record.sessionId = sessionId;
     }
@@ -386,11 +392,10 @@ export class WorkstreamService {
   /** Credentials for the person's own tool calls (UI adapters, tests). */
   userCredentials(workstreamId: string): { url: string; token: string } {
     this.requireWorkstream(workstreamId);
-    const key = this.userKeys.get(workstreamId);
-    let record = key ? this.credentials.get(key) : undefined;
+    let record = this.credentials.lookup(this.userKeys.get(workstreamId));
     if (!record) {
       record = this.issue({ workstreamId, agentId: null, role: 'user', sessionId: null, swarmId: null });
-      this.userKeys.set(workstreamId, tokenKey(record.token));
+      this.userKeys.set(workstreamId, record.token);
     }
     return { url: this.deps.endpointUrl(), token: record.token };
   }
@@ -407,24 +412,20 @@ export class WorkstreamService {
   }
 
   revokeAgentCredentials(agentId: string): void {
-    for (const [key, record] of this.credentials) {
-      if (record.agentId === agentId && record.role !== 'orchestrator') this.credentials.delete(key);
-    }
+    this.credentials.revokeWhere((record) => record.agentId === agentId && record.role !== 'orchestrator');
   }
 
   orchestratorSessionId(workstreamId: string): string {
-    const key = this.orchestratorKeys.get(workstreamId);
-    const record = key ? this.credentials.get(key) : undefined;
+    const record = this.credentials.lookup(this.orchestratorKeys.get(workstreamId));
     return record?.sessionId ?? this.store.getWorkstream(workstreamId)?.orchestratorAgentId ?? workstreamId;
   }
 
   /** Zero-restart hot bind: the Orchestrator's existing token now also coordinates `swarmId`. */
   bindOrchestratorSwarm(workstreamId: string, swarmId: string): void {
     this.orchestratorCredentials(workstreamId);
-    const record = this.credentials.get(this.orchestratorKeys.get(workstreamId)!);
+    const record = this.credentials.lookup(this.orchestratorKeys.get(workstreamId));
     if (record) record.swarmId = swarmId;
-    const userKey = this.userKeys.get(workstreamId);
-    const user = userKey ? this.credentials.get(userKey) : undefined;
+    const user = this.credentials.lookup(this.userKeys.get(workstreamId));
     if (user) user.swarmId = swarmId;
   }
 
@@ -917,9 +918,18 @@ export class WorkstreamService {
     return updated;
   }
 
+  /**
+   * Whether a process of the agent may still be writing: the runner's fence for standalone agents,
+   * the Swarm's fence for a nested member (the member is this agent record, P2).
+   */
+  private hasLiveWriter(agent: Pick<WorkstreamAgent, 'id' | 'role' | 'swarmMemberId'>): boolean {
+    if (this.runner.hasLiveWriter(agent.id)) return true;
+    return agent.role === 'swarm-member' && Boolean(agent.swarmMemberId) && Boolean(this.bridge.swarm?.hasLiveWriter(agent.swarmMemberId!));
+  }
+
   /** I4: refuses outcome checks while a process of the agent may still be writing. */
   private assertWriterStopped(agent: WorkstreamAgent): void {
-    if (!this.runner.hasLiveWriter(agent.id)) return;
+    if (!this.hasLiveWriter(agent)) return;
     throw new WorkstreamError(
       'operation_rejected',
       `@${agent.handle} 的旧进程还没有确认退出，现在核对的改动可能还在变化；请稍后再试。`,
@@ -1616,11 +1626,12 @@ export class WorkstreamService {
     return this.bridge.dispatch(caller, tool, args, signal);
   }
 
-  /** `POST /workstream/_context`: who the caller is and which tools it sees. */
+  /** `POST /workstream/_context`: who the caller is and which tools it sees (with their definitions, P4). */
   context(caller: WorkstreamCaller): Record<string, unknown> {
+    const tools = [...workstreamToolsForCaller(caller)];
     return {
       workstreamId: caller.workstreamId, agentId: caller.agentId, role: caller.role, handle: caller.handle,
-      swarmId: caller.swarmId, tools: [...workstreamToolsForCaller(caller)],
+      swarmId: caller.swarmId, tools, toolDefs: toolDefsFor(WORKSTREAM_TOOL_DEFS, tools), errorFormat: 'json',
     };
   }
 
@@ -1637,6 +1648,12 @@ export class WorkstreamService {
    * exit fence (I1). The Orchestrator conversation is left alone. A stop that cannot be confirmed
    * throws `stop_unconfirmed` and its writer fence stays closed.
    */
+  /** Every Swarm the Workstream owns (U4): nested ones it coordinates and plain ones of its conversations. */
+  private ownedSwarmIds(ws: Workstream): string[] {
+    const owned = this.bridge.swarm?.store.sessionsOwnedBy(ws.id).map((s) => s.id) ?? [];
+    return [...new Set([...ws.swarmSessionIds, ...owned])];
+  }
+
   private async stopWorkstreamWriters(ws: Workstream, label: string): Promise<void> {
     for (const agent of this.store.listAgents(ws.id, { includeArchived: true })) {
       if (agent.role === 'orchestrator' || agent.role === 'swarm-member') continue;
@@ -1645,7 +1662,7 @@ export class WorkstreamService {
     }
     const swarm = this.bridge.swarm;
     if (swarm) {
-      for (const swarmId of ws.swarmSessionIds) await swarm.suspendSwarm(swarmId);
+      for (const swarmId of this.ownedSwarmIds(ws)) await swarm.suspendSwarm(swarmId);
     }
   }
 
@@ -1740,7 +1757,7 @@ export class WorkstreamService {
       throw error;
     }
     const agents = this.store.listAgents(ws.id, { includeArchived: true }).filter((a) => a.role !== 'orchestrator');
-    const live = agents.filter((a) => this.runner.hasLiveWriter(a.id));
+    const live = agents.filter((a) => this.hasLiveWriter(a));
     if (live.length > 0) {
       if (previous !== 'archived') this.store.updateWorkstream(ws.id, { status: previous });
       throw new WorkstreamError(
@@ -1760,7 +1777,7 @@ export class WorkstreamService {
     }
     const swarm = this.bridge.swarm;
     if (swarm) {
-      for (const swarmId of ws.swarmSessionIds) {
+      for (const swarmId of this.ownedSwarmIds(ws)) {
         if (!swarm.store.getSession(swarmId)) continue;
         for (const member of swarm.store.listMembers(swarmId)) {
           if (member.state === 'killed' || member.roleKind !== 'member') continue;
@@ -1772,15 +1789,15 @@ export class WorkstreamService {
           }
           if (member.worktreePath && existsSync(member.worktreePath)) kept.add(member.worktreePath);
         }
-        // Every member is retired now; drop the nested Swarm so swarm-state.json keeps no orphan.
+        // Every member is retired now; drop the Swarm so no orphan record outlives its Workstream.
         await swarm.removeSession(swarmId);
       }
+      // Its `swarms.json` lives in the Workstream folder that is removed below: stop writing it first.
+      await swarm.store.forgetWorkstream(ws.id);
     }
     await opts.beforeRemove?.();
     for (const agent of agents) this.revokeAgentCredentials(agent.id);
-    for (const [key, record] of this.credentials) {
-      if (record.workstreamId === ws.id) this.credentials.delete(key);
-    }
+    this.credentials.revokeWhere((record) => record.workstreamId === ws.id);
     this.orchestratorKeys.delete(ws.id);
     this.userKeys.delete(ws.id);
     this.wakeQueue.forget(ws.id);
@@ -1796,7 +1813,9 @@ export class WorkstreamService {
     this.credentials.clear();
     this.orchestratorKeys.clear();
     this.userKeys.clear();
-    this.wakeQueue.close();
+    this.releaseWakeTargets();
+    if (this.ownsWakeQueue) this.wakeQueue.close();
+    else for (const ws of this.store.listWorkstreams()) this.wakeQueue.forget(ws.id);
     this.bridge.close();
     try {
       await this.runner.close();

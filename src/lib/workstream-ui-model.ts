@@ -622,12 +622,13 @@ export interface ParsedWorkstreamWake {
   notes: string[];
 }
 
-const WAKE_TITLE_RE = /^\[Workstream (.+) · system wake\]$/;
+// One wake format for Workstream Orchestrators and conversations coordinating a Swarm (agent-runtime/wake-queue.ts).
+const WAKE_TITLE_RE = /^\[(?:Workstream|Swarm) (.+) · system wake\]$/;
 const WAKE_EVENT_RE = /^- \[(P\d)\]\[([\w-]+)\] ?(.*)$/;
-const WAKE_FOOTER = 'Act on what concerns you with the Workstream tools, then give the person a one-line status here.';
+const WAKE_FOOTER_RE = /^Act on what concerns you with the (?:Workstream|Swarm) tools, then give the person a one-line status here\.$/;
 const WAKE_HOST_HEADER_RE = /^\[AhaStation system wake-up\b[^\]]*\]$/;
 
-/** Splits an Orchestrator wake (workstream-wake-queue.ts `formatWorkstreamWake`) into its events. */
+/** Splits a system wake (agent-runtime/wake-queue.ts `formatSystemWake`) into its events. */
 export function parseWorkstreamWake(prompt: string): ParsedWorkstreamWake | null {
   const lines = prompt.replace(/\r\n?/g, '\n').trim().split('\n');
   if (lines[0] && WAKE_HOST_HEADER_RE.test(lines[0].trim())) lines.shift();
@@ -639,7 +640,7 @@ export function parseWorkstreamWake(prompt: string): ParsedWorkstreamWake | null
     const event = WAKE_EVENT_RE.exec(line);
     if (event) {
       events.push({ priority: event[1]!, kind: event[2]!, text: event[3] ?? '' });
-    } else if (line.trim() === WAKE_FOOTER) {
+    } else if (WAKE_FOOTER_RE.test(line.trim())) {
       continue;
     } else if (/^- …另有 \d+ 条更新/.test(line)) {
       notes.push(line.slice(2));

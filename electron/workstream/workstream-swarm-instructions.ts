@@ -1,4 +1,4 @@
-import { memberCeilingGuidance } from '../swarm/swarm-autonomy.js';
+import { memberCeilingGuidance } from '../agent-runtime/autonomy.js';
 import type { SwarmSession } from '../swarm/swarm-types.js';
 import type { WorkstreamTask } from './workstream-types.js';
 

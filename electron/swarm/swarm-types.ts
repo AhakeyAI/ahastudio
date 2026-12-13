@@ -63,7 +63,7 @@ export interface SwarmSession {
   peerWakeCounts: Record<string, number>;
   budget: { maxTurnsWarning: number; totalTurns: number; startedAt: string; warnedAt: string | null };
   nextSeq: number;
-  /** The person's main conversation that coordinates this Swarm through `swarm-mcp-server.cjs`. */
+  /** The person's main conversation that coordinates this Swarm through the Swarm plane of `agent-mcp-server.cjs`. */
   coordinatorSessionId?: string | null;
   /** Newest post already delivered to (or written by) the coordinator conversation. */
   coordinatorSeenSeq?: number;

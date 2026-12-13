@@ -15,6 +15,7 @@ import { isAbsolute, join, resolve } from 'node:path';
 import { driverCapabilities, normalizeDriverId } from '../agent-drivers/driver-capabilities.js';
 import { isAgentPermissionChoice, type WorkerPolicyCap } from '../orchestration/agent-permissions.js';
 import type { AgentSessionPolicy } from '../orchestration/agent-session-driver.js';
+import type { SwarmSession } from '../swarm/swarm-types.js';
 import {
   VersionedSnapshotRepository,
   type SnapshotPersistenceHealth,
@@ -41,7 +42,8 @@ export const WORKSTREAM_STATE_FILENAME = 'workstream.json';
 export const WORKSTREAM_BOARD_FILENAME = 'board-events.jsonl';
 export const WORKSTREAM_BOARD_ARCHIVE_DIRNAME = 'board-archive';
 export const WORKSTREAM_INDEX_VERSION = 1;
-export const WORKSTREAM_STATE_VERSION = 1;
+/** v2 (P2): Swarm sessions live in `swarms`, members are `swarm-member` agents with `mesh`, posts are board events. */
+export const WORKSTREAM_STATE_VERSION = 2;
 /** Events kept in the live `board-events.jsonl` before it rolls into `board-archive/`. */
 export const MAX_ACTIVE_BOARD_EVENTS = 2_000;
 /** Settled AskUser items kept per Workstream; pending ones are never pruned. */
@@ -133,6 +135,8 @@ export interface WorkstreamMutableState {
   workstream: Workstream;
   agents: Map<string, WorkstreamAgent>;
   askUserQueue: AskUserQueueItem[];
+  /** Live Swarm sessions owned by this Workstream (mutated in place by the mesh store). */
+  swarms: SwarmSession[];
 }
 
 interface BoardLogState {
@@ -407,6 +411,8 @@ export class WorkstreamStore {
     entry.repo = new VersionedSnapshotRepository<WorkstreamPersistedState>({
       resolveFile: () => join(dir, WORKSTREAM_STATE_FILENAME),
       version: WORKSTREAM_STATE_VERSION,
+      // v1 → v2 only adds the optional `swarms` list (Swarm members and posts join existing records).
+      migrations: { 1: (state) => ({ ...state, swarms: Array.isArray(state.swarms) ? state.swarms : [] }) },
       exportSnapshot: () => this.exportState(entry),
       resetState: () => {
         entry.state = null;
@@ -443,6 +449,7 @@ export class WorkstreamStore {
       agents,
       // Older snapshots may carry an (always empty) W4 `automations` array; it is ignored.
       askUserQueue: Array.isArray(parsed.askUserQueue) ? parsed.askUserQueue : [],
+      swarms: Array.isArray(parsed.swarms) ? parsed.swarms.filter((s) => s && typeof s.id === 'string') : [],
     };
   }
 
@@ -454,6 +461,7 @@ export class WorkstreamStore {
       workstream: state.workstream,
       agents: [...state.agents.values()],
       askUserQueue: state.askUserQueue,
+      swarms: state.swarms,
     };
   }
 
@@ -577,6 +585,35 @@ export class WorkstreamStore {
     });
   }
 
+  /**
+   * The live state of one Workstream for the mesh store, which mutates Swarm records in place (only
+   * inside `runMutation`). Null for an unknown Workstream; read-only ones must not be mutated.
+   */
+  liveState(workstreamId: string): WorkstreamMutableState | null {
+    return this.entries.get(workstreamId)?.state ?? null;
+  }
+
+  /** Inserts a fully formed agent record (a Swarm member keeps its own id); the handle must be free. */
+  insertAgentRecord(workstreamId: string, agent: WorkstreamAgent): void {
+    const entry = this.writableEntry(workstreamId);
+    if (entry.state.agents.has(agent.id)) throw new WorkstreamError('duplicate', `Agent 已存在：${agent.id}`);
+    if (!HANDLE_RE.test(agent.handle) || [...entry.state.agents.values()].some((a) => a.handle === agent.handle && a.archived !== 'computer-deleted')) {
+      throw new WorkstreamError('duplicate', `@${agent.handle} 已存在或无效。`);
+    }
+    this.runMutation(workstreamId, (state) => { state.agents.set(agent.id, agent); });
+  }
+
+  /** A free @handle in this Workstream for `name` (`name`, then `name-2`, `name-3`, …). */
+  uniqueHandle(workstreamId: string, name: string): string {
+    const taken = new Set([...(this.entries.get(workstreamId)?.state?.agents.values() ?? [])]
+      .filter((a) => a.archived !== 'computer-deleted').map((a) => a.handle));
+    if (!taken.has(name)) return name;
+    for (let n = 2; ; n += 1) {
+      const candidate = `${name.slice(0, 28)}-${n}`;
+      if (!taken.has(candidate)) return candidate;
+    }
+  }
+
   /** Synchronously commits one Workstream snapshot (used before crash-sensitive side effects). */
   flushWorkstreamSync(workstreamId: string): void {
     this.writableEntry(workstreamId).repo.flushSync();
@@ -683,7 +720,7 @@ export class WorkstreamStore {
     }, at);
 
     const entry = this.openEntry(id);
-    entry.state = { workstream, agents: new Map([[orchestrator.id, orchestrator]]), askUserQueue: [] };
+    entry.state = { workstream, agents: new Map([[orchestrator.id, orchestrator]]), askUserQueue: [], swarms: [] };
     // Publish the Workstream file before the index entry; a crash in between is adopted on load.
     mkdirSync(entry.dir, { recursive: true });
     entry.repo.flushSync();

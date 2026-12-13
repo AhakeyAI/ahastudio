@@ -97,7 +97,7 @@ test('review follow-ups: Claude PreToolUse enforces network=false, external MCP 
   const { mkdirSync } = await import('node:fs');
   const { ClaudeSessionDriver } = await import('../dist-electron/agent-drivers/claude/claude-session-driver.js');
   const { CLAUDE_AHA_MCP_HOOK_ID, CLAUDE_READ_ONLY_HOOK_ID } = await import('../dist-electron/agent-drivers/claude/claude-protocol.js');
-  const { hardBoundaryProblem, networkBoundaryProblem } = await import('../dist-electron/swarm/swarm-autonomy.js');
+  const { hardBoundaryProblem, networkBoundaryProblem } = await import('../dist-electron/agent-runtime/autonomy.js');
 
   const root = mkdtempSync(join(tmpdir(), 'aha-review-boundary-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -198,7 +198,7 @@ test('review follow-ups: Claude PreToolUse enforces network=false, external MCP 
 
 test('review follow-ups: Codex workers distinguish auto_review vs full-access never, idle Codex ceiling lands immediately, killed Swarm grants clear, and readOnly verifiers read sibling worktrees', async (t) => {
   const { snapshotRunningPermission, workerPermissionState, codexPermissionPolicy } = await import('../dist-electron/orchestration/agent-permissions.js');
-  const { SwarmStore } = await import('../dist-electron/swarm/swarm-store.js');
+  const { WorkstreamMeshStore } = await import('../dist-electron/workstream/workstream-mesh-store.js');
   const { SwarmService } = await import('../dist-electron/swarm/swarm-service.js');
   const { buildWorkstreamSnapshot } = await import('../dist-electron/workstream/workstream-view.js');
 
@@ -235,23 +235,27 @@ test('review follow-ups: Codex workers distinguish auto_review vs full-access ne
   // 3) Swarm: Codex member opens with `permission: { permissionMode: 'auto' }`, readOnly verifier reads sibling writer worktree, and killed member clears & refuses grantRequests.
   const root = tmpDir(t);
   const repo = makeRepo(root);
-  const swarmStore = new SwarmStore(() => join(root, 'swarm-state.json'));
+  const rt = await makeRuntime(t, { root, repo });
+  // P2: the Swarm lives in the Workstream's records, so its members are the Workstream's agents.
+  const swarmStore = new WorkstreamMeshStore({ store: rt.store, ownerFor: () => rt.ws.id });
   swarmStore.load();
-  t.after(() => swarmStore.close());
   const opened = [];
   const swarmService = new SwarmService({
     store: swarmStore,
-    launchDriver: (spec) => ({
-      provider: spec.cliId, alive: true, busy: false, sessionId: `s-${spec.memberName}`,
-      exitConfirmed: Promise.resolve(),
-      async open(input) { opened.push({ name: spec.memberName, specPermission: spec.permission, openPermission: input.permission }); return `s-${spec.memberName}`; },
-      async startTurn({ turnKey }) {
-        setImmediate(() => spec.events.onTurnCompleted(turnKey, { turnId: turnKey, stopReason: 'completed', finalText: 'ok', diff: null, usage: null, error: null }));
-        return { status: 'accepted' };
-      },
-      redactText: (x) => x,
-      async close() {},
-    }),
+    launchDriver: (spec) => {
+      let markExited;
+      return {
+        provider: spec.cliId, alive: true, busy: false, sessionId: `s-${spec.memberName}`,
+        exitConfirmed: new Promise((resolve) => { markExited = resolve; }),
+        async open(input) { opened.push({ name: spec.memberName, specPermission: spec.permission, openPermission: input.permission }); return `s-${spec.memberName}`; },
+        async startTurn({ turnKey }) {
+          setImmediate(() => spec.events.onTurnCompleted(turnKey, { turnId: turnKey, stopReason: 'completed', finalText: 'ok', diff: null, usage: null, error: null }));
+          return { status: 'accepted' };
+        },
+        redactText: (x) => x,
+        async close() { markExited(); },
+      };
+    },
     endpointUrl: () => 'http://127.0.0.1:1/swarm',
     availableClis: () => ['codex', 'claude'],
     autoCleanup: () => false,
@@ -285,7 +289,6 @@ test('review follow-ups: Codex workers distinguish auto_review vs full-access ne
   const reqId = swarmStore.getMember(writer.id).grantRequests[0]?.id;
   assert.ok(reqId);
 
-  const rt = await makeRuntime(t, { root, repo });
   rt.service.attachSwarm(swarmService);
   rt.store.linkSwarmSession(rt.ws.id, swarm.id);
   rt.service.bridge.sync(swarm.id);

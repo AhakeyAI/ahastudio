@@ -33,6 +33,7 @@ import {
   UNCATEGORIZED_WORKSTREAM_TITLE,
   WORKSTREAM_BOARD_FILENAME,
   WORKSTREAM_STATE_FILENAME,
+  WORKSTREAM_STATE_VERSION,
   WorkstreamStore,
 } from '../dist-electron/workstream/workstream-store.js';
 import { summarizeTaskNotes, WorkstreamTaskStore } from '../dist-electron/workstream/workstream-tasks.js';
@@ -1153,7 +1154,7 @@ test('parent read-only mode views the backup manifest without repair, reconcilia
   const file = join(dir, '.space-manifest.json');
   writeFileSync(file, '{');
   const wsFile = join(store.workstreamDir(ws.id), WORKSTREAM_STATE_FILENAME);
-  writeFileSync(wsFile, JSON.stringify({ ...JSON.parse(readFileSync(wsFile)), version: 2 }));
+  writeFileSync(wsFile, JSON.stringify({ ...JSON.parse(readFileSync(wsFile)), version: WORKSTREAM_STATE_VERSION + 1 }));
   const before = readdirSync(dir).sort();
   ({ store } = openStore(root));
   provider = openSpace(root, store);

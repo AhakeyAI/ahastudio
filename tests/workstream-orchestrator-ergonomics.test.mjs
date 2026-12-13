@@ -418,7 +418,8 @@ test('the Orchestrator sees the Swarm tools only once a Swarm is bound; StartTas
       res.setHeader('content-type', 'application/json');
       if (tool === '_context') {
         const tools = ['CreateTask', 'StartTaskSwarm', ...(swarmBound ? [...WORKSTREAM_SWARM_TOOLS] : [])];
-        res.end(JSON.stringify({ ok: true, result: { role: 'orchestrator', tools } }));
+        // P4: the host serves the definitions; the MCP server only lists them.
+        res.end(JSON.stringify({ ok: true, result: { role: 'orchestrator', tools, toolDefs: tools.map((name) => ({ name, description: name, inputSchema: { type: 'object' } })) } }));
       } else if (tool === 'StartTaskSwarm') {
         if (failNext) {
           failNext = false;

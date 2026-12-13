@@ -24,6 +24,7 @@ class GatedSwarmDriver {
     this.provider = spec.cliId;
     this.capabilities = { resume: true, steer: false, policies: ['read-only', 'workspace-write', 'full-auto'] };
     this.alive = true;
+    this.exitConfirmed = new Promise((resolve) => { this.markExited = resolve; });
     this.busy = false;
     this.closing = false;
     this.sessionId = null;
@@ -56,7 +57,7 @@ class GatedSwarmDriver {
   async waitForIdle() { return true; }
   read() { return null; }
   redactText(text) { return text; }
-  async close() { this.closeCalls += 1; this.alive = false; }
+  async close() { this.closeCalls += 1; this.alive = false; this.markExited(); }
 }
 
 async function swarmWithMember(t, gate) {

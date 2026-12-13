@@ -274,3 +274,22 @@ export interface AgentSessionDriver {
   redactText(text: string): string;
   close(interrupt?: boolean): Promise<void>;
 }
+
+/** How long a stop waits for the OS to confirm the process is gone after `close()` returned. */
+export const EXIT_CONFIRM_MS = 5_000;
+
+/**
+ * Waits (bounded) for the OS-level exit confirmation of a driver's process; never trusts `alive`.
+ * A driver without `exitConfirmed` that has not reported `processExited` is never taken as exited.
+ */
+export async function waitForProcessExit(driver: Pick<AgentSessionDriver, 'processExited' | 'exitConfirmed'>, timeoutMs: number = EXIT_CONFIRM_MS): Promise<boolean> {
+  if (driver.processExited) return true;
+  if (!driver.exitConfirmed) return false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const confirmed = await Promise.race([
+    driver.exitConfirmed.then(() => true),
+    new Promise<boolean>((resolve) => { timer = setTimeout(() => resolve(false), timeoutMs); }),
+  ]);
+  clearTimeout(timer);
+  return confirmed || Boolean(driver.processExited);
+}

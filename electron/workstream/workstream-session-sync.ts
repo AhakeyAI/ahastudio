@@ -81,6 +81,35 @@ export async function shutdownWorkstreamRuntime(parts: {
 }
 
 /**
+ * App-exit shutdown of the whole agent platform, strictly in order: Swarm members stop first (their
+ * exit bookkeeping — `stopped`, `lastError`, `lastOutcomeUnknown` — still writes into the shared
+ * Workstream records) and the Swarm state is flushed; only then does the Workstream runtime stop and
+ * its store close (a closed store drops later writes silently); the shared endpoint closes last.
+ * Each step runs even if an earlier one failed.
+ */
+export async function shutdownAgentPlatform(parts: {
+  swarm?: { dispose: () => Promise<void> } | null;
+  swarmStore?: { flushDurable: () => Promise<void> } | null;
+  workstream?: Parameters<typeof shutdownWorkstreamRuntime>[0] | null;
+  endpoint?: { close: () => Promise<void> } | null;
+  warn?: (message: string, error: unknown) => void;
+}): Promise<void> {
+  const warn = parts.warn ?? ((message, error) => console.warn(message, error));
+  try {
+    await parts.swarm?.dispose();
+    await parts.swarmStore?.flushDurable();
+  } catch (error) {
+    warn('[swarm] shutdown did not complete:', error);
+  }
+  if (parts.workstream) await shutdownWorkstreamRuntime({ warn, ...parts.workstream });
+  try {
+    await parts.endpoint?.close();
+  } catch (error) {
+    warn('[agent-runtime] control-plane shutdown did not complete:', error);
+  }
+}
+
+/**
  * Keeps the Workstream records in step with the real Orchestrator conversation:
  * - a running turn is persisted (and flushed) as `running` on the Orchestrator agent before the
  *   provider gets it, set back to `idle` only on confirmed normal completion (`idle`), and marked

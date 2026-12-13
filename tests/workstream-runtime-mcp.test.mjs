@@ -1,5 +1,5 @@
 // Workstreams W1b: the runtime service, unified wake queue and the Workstream MCP surface over the
-// real stdio `workstream-mcp-server.cjs` (docs/workstreams-plan-a-architecture.md §5.1–§5.3, §6.1–§6.2).
+// real stdio `agent-mcp-server.cjs` (Workstream plane) (docs/workstreams-plan-a-architecture.md §5.1–§5.3, §6.1–§6.2).
 // Sub-agents are scripted drivers that act only through the MCP server with their own tokens.
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
@@ -292,7 +292,7 @@ test('the five roles see only their tools, and every out-of-role call is refused
   assert.equal((await rawCall({ ...user, token: '' }, '_context')).status, 401);
 });
 
-test('a writable task-agent is confined by swarm-autonomy.ts: hard boundaries are refused and never grantable, the rest pauses only that agent', async (t) => {
+test('a writable task-agent is confined by agent-runtime/autonomy.ts: hard boundaries are refused and never grantable, the rest pauses only that agent', async (t) => {
   const root = tmpDir(t);
   const repo = makeRepo(root);
   const results = {};

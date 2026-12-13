@@ -1,5 +1,4 @@
-import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import type { AddressInfo } from 'node:net';
+import { AgentControlPlaneServer, type ControlPlaneMount } from '../agent-runtime/control-plane.js';
 import { OrchestrationError } from '../orchestration/orchestration-types.js';
 import {
   assertWorkstreamCallWritable,
@@ -9,8 +8,6 @@ import {
 } from './workstream-permissions.js';
 import type { WorkstreamService } from './workstream-service.js';
 import { WorkstreamError } from './workstream-types.js';
-
-const MAX_BODY_BYTES = 1024 * 1024;
 
 /** Executes one Workstream MCP tool for an authenticated caller; permissions are checked here, never in prompts. */
 export async function dispatchWorkstreamTool(
@@ -44,38 +41,6 @@ export async function dispatchWorkstreamTool(
   }
 }
 
-function send(res: ServerResponse, status: number, body: unknown): void {
-  const json = JSON.stringify(body);
-  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'content-length': Buffer.byteLength(json), 'cache-control': 'no-store' });
-  res.end(json);
-}
-
-function readBody(req: IncomingMessage): Promise<Record<string, unknown>> {
-  return new Promise((resolve, reject) => {
-    let size = 0;
-    const chunks: Buffer[] = [];
-    req.on('data', (chunk: Buffer) => {
-      size += chunk.length;
-      if (size > MAX_BODY_BYTES) {
-        reject(new Error('Request body too large'));
-        req.destroy();
-        return;
-      }
-      chunks.push(chunk);
-    });
-    req.on('end', () => {
-      try {
-        const raw = Buffer.concat(chunks).toString('utf8').trim();
-        const parsed: unknown = raw ? JSON.parse(raw) : {};
-        resolve(parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Record<string, unknown> : {});
-      } catch {
-        reject(new Error('Invalid JSON body'));
-      }
-    });
-    req.on('error', reject);
-  });
-}
-
 /** HTTP status for a refused call: 403 permission, 404 missing, 400 bad argument, 409 business refusal. */
 export function workstreamHttpStatus(error: unknown): number {
   if (error instanceof WorkstreamError) {
@@ -93,91 +58,55 @@ export function workstreamHttpStatus(error: unknown): number {
   return 500;
 }
 
-function scrub(text: string, token: string): string {
-  return token ? text.split(token).join('[redacted]') : text;
+/** The Workstream plane on the shared agent control-plane endpoint (`POST /workstream/<tool>`). */
+export function workstreamControlMount(service: WorkstreamService): ControlPlaneMount<WorkstreamCaller> {
+  return {
+    prefix: 'workstream',
+    toolPattern: /^[A-Za-z_]+$/,
+    authenticate: (token) => service.authenticate(token),
+    dispatch: (caller, tool, args, signal) => dispatchWorkstreamTool(service, caller, tool, args, signal),
+    refusal: (status, error) => ({ ok: false, code: status === 404 ? 'not_found' : status === 401 ? 'unauthorized' : 'invalid_argument', error }),
+    failure: (error, scrub) => {
+      const status = workstreamHttpStatus(error);
+      if (status === 500) console.warn('[workstream] tool failed:', scrub(error instanceof Error ? error.message : String(error)));
+      const coded = error instanceof WorkstreamError || error instanceof OrchestrationError;
+      const data = coded ? (error as WorkstreamError | OrchestrationError).data : undefined;
+      return {
+        status,
+        body: {
+          ok: false,
+          code: coded ? (error as WorkstreamError | OrchestrationError).code : 'internal_error',
+          error: scrub(error instanceof Error ? error.message : String(error)),
+          ...(data ? { data: JSON.parse(scrub(JSON.stringify(data))) } : {}),
+        },
+      };
+    },
+  };
 }
 
 /**
- * Loopback-only endpoint for `workstream-mcp-server.cjs`: `POST /workstream/_context` and
- * `POST /workstream/<tool>` with `Authorization: Bearer <AHA_WS_TOKEN>`. Separate from the Swarm
- * and v1 endpoints; nothing it returns or logs carries a token.
+ * A control-plane endpoint serving only the Workstream plane (`POST /workstream/<tool>` with
+ * `Authorization: Bearer <token>`): for a standalone WorkstreamService and tests. The desktop mounts
+ * the Workstream plane on the shared `AgentControlPlaneServer`; nothing it returns or logs carries a token.
  */
 export class WorkstreamHttpServer {
-  private server: Server | null = null;
-  private port = 0;
+  private readonly server = new AgentControlPlaneServer();
 
-  constructor(private readonly service: WorkstreamService) {}
+  constructor(service: WorkstreamService) {
+    this.server.mount(workstreamControlMount(service));
+  }
 
   get url(): string {
-    if (!this.server) throw new Error('Workstream HTTP server is not listening');
-    return `http://127.0.0.1:${this.port}/workstream`;
+    if (!this.server.listening) throw new Error('Workstream HTTP server is not listening');
+    return this.server.url('workstream');
   }
 
   async listen(port = 0): Promise<string> {
-    if (this.server) return this.url;
-    const server = createServer((req, res) => { void this.handle(req, res); });
-    await new Promise<void>((resolve, reject) => {
-      server.once('error', reject);
-      server.listen(port, '127.0.0.1', () => resolve());
-    });
-    this.server = server;
-    this.port = (server.address() as AddressInfo).port;
+    await this.server.listen(port);
     return this.url;
   }
 
-  async close(): Promise<void> {
-    const server = this.server;
-    this.server = null;
-    if (!server) return;
-    server.closeAllConnections?.();
-    await new Promise<void>((resolve) => server.close(() => resolve()));
-  }
-
-  private async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    const match = /^\/workstream\/([A-Za-z_]+)$/.exec(req.url ?? '');
-    if (req.method !== 'POST' || !match) {
-      send(res, 404, { ok: false, code: 'not_found', error: 'Not Found' });
-      req.resume();
-      return;
-    }
-    const auth = req.headers.authorization;
-    const token = typeof auth === 'string' && auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
-    const caller = this.service.authenticate(token);
-    if (!caller) {
-      send(res, 401, { ok: false, code: 'unauthorized', error: 'Unauthorized' });
-      req.resume();
-      return;
-    }
-    req.setTimeout(0);
-    res.setTimeout(0);
-    let args: Record<string, unknown>;
-    try {
-      args = await readBody(req);
-    } catch (error) {
-      send(res, 400, { ok: false, code: 'invalid_argument', error: error instanceof Error ? error.message : 'Bad Request' });
-      return;
-    }
-    const abort = new AbortController();
-    const onClose = () => { if (!res.writableFinished) abort.abort(); };
-    res.once('close', onClose);
-    try {
-      const result = await dispatchWorkstreamTool(this.service, caller, match[1]!, args, abort.signal);
-      if (!res.writableEnded) send(res, 200, { ok: true, result });
-    } catch (error) {
-      const status = workstreamHttpStatus(error);
-      if (status === 500) console.warn('[workstream] tool failed:', scrub(error instanceof Error ? error.message : String(error), token));
-      if (!res.writableEnded) {
-        const coded = error instanceof WorkstreamError || error instanceof OrchestrationError;
-        const data = coded ? (error as WorkstreamError | OrchestrationError).data : undefined;
-        send(res, status, {
-          ok: false,
-          code: coded ? (error as WorkstreamError | OrchestrationError).code : 'internal_error',
-          error: scrub(error instanceof Error ? error.message : String(error), token),
-          ...(data ? { data: JSON.parse(scrub(JSON.stringify(data), token)) } : {}),
-        });
-      }
-    } finally {
-      res.removeListener('close', onClose);
-    }
+  close(): Promise<void> {
+    return this.server.close();
   }
 }

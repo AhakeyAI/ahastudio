@@ -28,14 +28,14 @@ AhaStudio 不接管你的模型密钥，直接以原生协议驱动本机已登�
 - **终端热接管（Terminal Handoff）**：支持在原生会话与交互式终端之间切换并恢复同一上下文，由单写者锁保证不会同时写入同一工作区。
 
 ### 2. Swarm 2.0 多 Agent 协同
-通过独立的本地 stdio MCP 服务（`swarm-mcp-server.cjs`），在任意支持编排的对话中拉起协作小队：
+通过本地 stdio MCP 服务 `agent-mcp-server.cjs` 的 Swarm 平面，在任意支持编排的对话中拉起协作小队：
 - **即时组队与蓝图模式**：支持 `/swarm` 直接协作，或 `/teamwork` 先制定工作范围与分工蓝图，经由你在对话中确认（`approve_plan`）后再创建成员；开启 `swarmAutoTeam` 后，普通对话也可在回合中途按需调用 `start_swarm` 组队。
 - **共享消息板与按需唤醒**：成员通过 `post_message`、`read_board`、`board_wait` 在共享频道协作，支持 `@成员`、`@coordinator`、`@#channel` 定向唤醒与 `#序号` 引用。
 - **运行中实时转向（Live Steer）**：协调者可在不打断子 Agent 当前回合的前提下，将补充指令直接注入正在运行的会话（不支持的 CLI 自动退回排队唤醒）。
 - **权限上限继承与一次性授权**：所有成员自动继承主对话权限上限且只降不升；遇到越界审批时在面板或对话中由人工一次性授权（`grant`）。结束且工作树干净的成员支持自动清理（`swarmAutoCleanup`）。
 
 ### 3. Workstreams 任务流与编排平台
-面向跨任务、长周期工程协作的顶层编排工作空间（基于独立的 `workstream-mcp-server.cjs`）：
+面向跨任务、长周期工程协作的顶层编排工作空间（基于 `agent-mcp-server.cjs` 的 Workstream 平面）：
 - **常驻 Orchestrator 与任务系统**：内置任务生命周期管理（`CreateTask` / `ListTasks` / `ReadTask` / `UpdateTask` / `DeleteTask`）与版本化共享文件空间（`SpaceDoc`，支持文本分段读取、编辑、评论及图片/PDF/ZIP 等二进制文件发布）。
 - **子 Agent 全生命周期调度**：支持派生独立任务 Agent 或只读监听器（`SpawnAgent`），并进行消息通信与实时转向（`SendMessage`）、软中断（`InterruptAgent`）、翻阅历史回合（`ReadAgentTranscript`）、崩溃后状态核查（`InspectAgentOutcome`）及归档复活（`ArchiveAgent`）。
 - **嵌套 Swarm**：复杂任务可在不重启 Orchestrator 的前提下原地挂载嵌套 Swarm（`StartTaskSwarm`）。
@@ -98,8 +98,8 @@ flowchart LR
     end
 
     subgraph Agents["Local Coding Agent CLIs"]
-        SMCP["swarm-mcp-server.cjs (stdio MCP)"]
-        WMCP["workstream-mcp-server.cjs (stdio MCP)"]
+        SMCP["agent-mcp-server.cjs · Swarm plane (stdio MCP)"]
+        WMCP["agent-mcp-server.cjs · Workstream plane (stdio MCP)"]
         CLI["Codex / Claude / Antigravity / Grok /<br/>OpenCode / Pi / Gemini / Qwen ..."]
     end
 

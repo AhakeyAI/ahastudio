@@ -150,7 +150,7 @@ test('Claude applies the last permission picked while the required MCP tool is c
 });
 
 test('Claude worker boundary hook denies a Git write and passes a normal command through', async t => {
-  const { hardBoundaryProblem } = await import('../dist-electron/swarm/swarm-autonomy.js');
+  const { hardBoundaryProblem } = await import('../dist-electron/agent-runtime/autonomy.js');
   for (const scope of ['sandboxed-worker', 'direct']) {
     const child = fakeChild();
     const io = standardClaudeAgent(child);
@@ -178,7 +178,7 @@ test('Claude worker boundary hook denies a Git write and passes a normal command
 });
 
 test('a full-auto Claude worker runs native auto behind the boundary hook; an auto refusal lands on acceptEdits and still asks the host', async t => {
-  const { hardBoundaryProblem } = await import('../dist-electron/swarm/swarm-autonomy.js');
+  const { hardBoundaryProblem } = await import('../dist-electron/agent-runtime/autonomy.js');
 
   const child1 = fakeChild();
   const events1 = recorder().events;

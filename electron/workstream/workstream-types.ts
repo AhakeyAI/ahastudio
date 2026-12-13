@@ -1,5 +1,6 @@
 import type { AgentSessionPolicy } from '../orchestration/agent-session-driver.js';
 import type { PermissionCeiling, WorkerPolicyCap } from '../orchestration/agent-permissions.js';
+import type { SwarmGrantRequest, SwarmMemberRoleKind, SwarmMemberState, SwarmSession } from '../swarm/swarm-types.js';
 
 /**
  * Workstreams platform domain model (docs/workstreams-plan-a-architecture.md §4.1). Every persisted
@@ -25,7 +26,7 @@ export interface WorkstreamAutonomyConfig {
   isolateWritableTasks: boolean;
   /**
    * Permission ceiling inherited by sub-agents, snapshotted from the Orchestrator's running
-   * permission; fed to swarm-autonomy.ts. Older snapshots carry only `policy`.
+   * permission; fed to agent-runtime/autonomy.ts. Older snapshots carry only `policy`.
    */
   memberCeiling: PermissionCeiling;
   /** Mirrors S2.5 `settings.swarmAutoTeam` (on unless the person turned it off explicitly). */
@@ -138,6 +139,8 @@ export interface WorkstreamAgent {
   lastOutcomeUnknownAt?: string | null;
   /** One-time inspection token, issued only while `lastOutcomeUnknown` is true. */
   outcomeInspection?: WorkstreamOutcomeInspection | null;
+  /** Mesh (Swarm) protocol state of a `swarm-member`; the member IS this agent record (U4/P2). */
+  mesh?: WorkstreamMeshMemberState;
   lastError: string | null;
   lastTurnText: string | null;
   turnCount: number;
@@ -299,6 +302,34 @@ export type WorkstreamBoardEventKind =
   | 'doc-published'
   | 'automation-run';
 
+/** What only the mesh (Swarm board) protocol keeps for a member; every shared field lives on the agent. */
+export interface WorkstreamMeshMemberState {
+  /** The member's @name inside its Swarm (the agent `handle` is unique per Workstream and may differ). */
+  name: string;
+  roleKind: SwarmMemberRoleKind;
+  state: SwarmMemberState;
+  brief: string;
+  channels: string[];
+  lastSeenSeq: number;
+  /** Board posts that woke this member and have not been delivered in a turn yet. */
+  pendingWakeSeqs: number[];
+  postsThisTurn: number;
+  grantRequests?: SwarmGrantRequest[];
+  grants?: string[];
+  killedAt: string | null;
+}
+
+/** The full Swarm post carried by a `swarm-post` board event (the board is the post's only record). */
+export interface WorkstreamBoardPost {
+  text: string;
+  mentions: string[];
+  channelMentions: string[];
+  refs: number[];
+  isDone: boolean;
+  replyToSeq?: number;
+  blindScopeMemberId?: string;
+}
+
 export interface WorkstreamBoardEvent {
   /** Monotonic per Workstream. */
   seq: number;
@@ -315,6 +346,8 @@ export interface WorkstreamBoardEvent {
   to?: string[];
   summary: string;
   refs: Array<{ type: 'task' | 'doc' | 'seq' | 'pr'; value: string }>;
+  /** `swarm-post` events written since P2 carry the whole post; older projections only the summary. */
+  post?: WorkstreamBoardPost;
   createdAt: string;
 }
 
@@ -332,6 +365,8 @@ export interface WorkstreamPersistedState {
   workstream: Workstream;
   agents: WorkstreamAgent[];
   askUserQueue: AskUserQueueItem[];
+  /** Swarms this Workstream owns (schema v2): nested ones and those of its plain conversations. */
+  swarms?: SwarmSession[];
 }
 
 export type WorkstreamErrorCode =

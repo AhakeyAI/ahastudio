@@ -1,0 +1,222 @@
+#!/usr/bin/env node
+'use strict';
+
+// The one AhaStudio agent MCP server over stdio (U2/P4, docs/workstream-swarm-unification.md). It holds
+// no state and no tool knowledge: `tools/list` shows the definitions the host returns for this caller
+// from `_context`, and every call is forwarded to the host's loopback control-plane endpoint with the
+// caller's own token; the host decides what the caller may do. `AHA_AGENT_URL` / `AHA_AGENT_TOKEN`
+// (the older `AHA_WS_*` / `AHA_SWARM_*` pairs still work) name the endpoint and token.
+
+const http = require('node:http');
+
+const SERVER_INFO = { name: 'aha-agent', version: '1.0.0' };
+const DEFAULT_PROTOCOL_VERSION = '2024-11-05';
+
+/** `tools/list` entries from a `_context` reply (`toolDefs`: name, description, inputSchema). */
+function toolsFor(context) {
+  const defs = Array.isArray(context && context.toolDefs) ? context.toolDefs : [];
+  return defs
+    .filter((def) => def && typeof def.name === 'string' && def.inputSchema && typeof def.inputSchema === 'object')
+    .map((def) => ({ name: def.name, description: typeof def.description === 'string' ? def.description : '', inputSchema: def.inputSchema }));
+}
+
+/** The host endpoint and token this process speaks for (null when not configured). */
+function endpoint(env = process.env) {
+  const pick = (url, token) => {
+    const cleanUrl = (url || '').replace(/\/+$/, '');
+    return cleanUrl && token ? { url: cleanUrl, token } : null;
+  };
+  return pick(env.AHA_AGENT_URL, env.AHA_AGENT_TOKEN) || pick(env.AHA_WS_URL, env.AHA_WS_TOKEN) || pick(env.AHA_SWARM_URL, env.AHA_SWARM_TOKEN);
+}
+
+/** POSTs one call to the host; `signal` aborts it when the client cancels the request. */
+function callHost(target, tool, args, signal) {
+  if (!target) return Promise.resolve({ ok: false, code: 'not_configured', error: 'AHA_AGENT_URL / AHA_AGENT_TOKEN are not set.' });
+  const body = JSON.stringify(args && typeof args === 'object' ? args : {});
+  const url = new URL(`${target.url}/${encodeURIComponent(tool)}`);
+  return new Promise((resolve) => {
+    const req = http.request({
+      hostname: url.hostname,
+      port: url.port,
+      path: url.pathname,
+      method: 'POST',
+      signal,
+      headers: {
+        'content-type': 'application/json',
+        'content-length': Buffer.byteLength(body),
+        authorization: `Bearer ${target.token}`,
+      },
+    }, (res) => {
+      const chunks = [];
+      res.on('data', (chunk) => chunks.push(chunk));
+      res.on('end', () => {
+        try {
+          resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+        } catch {
+          resolve({ ok: false, code: 'bad_response', error: `AhaStudio host returned HTTP ${res.statusCode}` });
+        }
+      });
+      res.on('error', (error) => resolve({ ok: false, code: 'aborted', error: error.message }));
+    });
+    req.on('error', (error) => {
+      resolve(signal && signal.aborted
+        ? { ok: false, code: 'aborted', error: 'Request cancelled.' }
+        : { ok: false, code: 'unreachable', error: `AhaStudio host unreachable: ${error.message}` });
+    });
+    req.end(body);
+  });
+}
+
+function encodeFrame(message, framing) {
+  const json = JSON.stringify(message);
+  return framing === 'content-length' ? `Content-Length: ${Buffer.byteLength(json, 'utf8')}\r\n\r\n${json}` : `${json}\n`;
+}
+
+/** Splits stdin into newline-delimited or Content-Length framed JSON-RPC messages. */
+function extractFrames(buffer) {
+  const frames = [];
+  let offset = 0;
+  while (offset < buffer.length) {
+    while (offset < buffer.length && (buffer[offset] === 0x0d || buffer[offset] === 0x0a)) offset += 1;
+    if (offset >= buffer.length) break;
+    const peek = buffer.subarray(offset, offset + 32).toString('ascii');
+    if (/^content-/i.test(peek)) {
+      const headerEnd = buffer.indexOf('\r\n\r\n', offset);
+      if (headerEnd === -1) break;
+      const match = /content-length\s*:\s*(\d+)/i.exec(buffer.subarray(offset, headerEnd).toString('ascii'));
+      if (!match) { offset = headerEnd + 4; continue; }
+      const start = headerEnd + 4;
+      const length = Number(match[1]);
+      if (buffer.length < start + length) break;
+      frames.push({ framing: 'content-length', raw: buffer.subarray(start, start + length).toString('utf8') });
+      offset = start + length;
+      continue;
+    }
+    const newline = buffer.indexOf(0x0a, offset);
+    if (newline === -1) break;
+    const line = buffer.subarray(offset, newline).toString('utf8').trim();
+    offset = newline + 1;
+    if (line) frames.push({ framing: 'newline', raw: line });
+  }
+  return { frames, remainder: buffer.subarray(offset) };
+}
+
+/**
+ * A coded tool error keeps the host's code and data (e.g. the diff/timeline of
+ * `outcome_unknown_requires_ack`); hosts that answer `errorFormat: "text"` get the plain message.
+ */
+function errorText(res, format = 'json') {
+  if (format === 'text') return `Error: ${(res && res.error) || 'unknown error'}`;
+  const payload = { ok: false, code: (res && res.code) || 'error', error: (res && res.error) || 'unknown error' };
+  if (res && res.data) payload.data = res.data;
+  return JSON.stringify(payload, null, 2);
+}
+
+function runAgentMcpServer(options = {}) {
+  const target = options.endpoint || endpoint();
+  /** The caller's last `_context` (tool names and error format); fetched again when a call needs it. */
+  let context = null;
+  const loadContext = async (signal) => {
+    const res = await callHost(target, '_context', {}, signal);
+    if (res && res.ok) context = res.result;
+    return res;
+  };
+  const input = options.input || process.stdin;
+  const output = options.output || process.stdout;
+  const inFlight = new Map();
+  let buffer = Buffer.alloc(0);
+  let pending = 0;
+  let ended = false;
+  let finish;
+  const done = new Promise((resolve) => { finish = resolve; });
+  const maybeFinish = () => { if (ended && pending === 0) finish(); };
+  const write = (message, framing) => {
+    try { output.write(encodeFrame(message, framing)); } catch { /* host went away */ }
+  };
+
+  const handle = async (msg, framing) => {
+    if (!msg || typeof msg !== 'object') return;
+    const method = typeof msg.method === 'string' ? msg.method : '';
+    const params = msg.params && typeof msg.params === 'object' ? msg.params : {};
+    if (msg.id === undefined) {
+      if (method === 'notifications/cancelled') inFlight.get(params.requestId)?.abort();
+      return;
+    }
+    const controller = new AbortController();
+    inFlight.set(msg.id, controller);
+    try {
+      if (method === 'initialize') {
+        write({ jsonrpc: '2.0', id: msg.id, result: {
+          protocolVersion: typeof params.protocolVersion === 'string' && params.protocolVersion ? params.protocolVersion : DEFAULT_PROTOCOL_VERSION,
+          capabilities: { tools: { listChanged: true } },
+          serverInfo: SERVER_INFO,
+        } }, framing);
+      } else if (method === 'ping') {
+        write({ jsonrpc: '2.0', id: msg.id, result: {} }, framing);
+      } else if (method === 'tools/list') {
+        const res = await loadContext(controller.signal);
+        write({ jsonrpc: '2.0', id: msg.id, result: { tools: res && res.ok ? toolsFor(res.result) : [] } }, framing);
+      } else if (method === 'tools/call') {
+        const name = typeof params.name === 'string' ? params.name : '';
+        // Unknown names still go to the host, which refuses them with its own message (and accepts
+        // tools that appeared since the client cached its list, e.g. after StartTaskSwarm).
+        const res = name && name !== '_context'
+          ? await callHost(target, name, params.arguments, controller.signal)
+          : { ok: false, code: 'not_found', error: `Unknown tool: ${name}` };
+        if (!context) await loadContext(controller.signal).catch(() => undefined);
+        // Without a context (e.g. `_context` refused with 401) the endpoint path tells which format the caller expects.
+        const format = (context && context.errorFormat) || (target && /\/swarm$/.test(target.url) ? 'text' : 'json');
+        const text = res && res.ok ? JSON.stringify(res.result, null, 2) : errorText(res, format);
+        write({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text }], isError: !(res && res.ok) } }, framing);
+        // A mounted Swarm adds the Swarm tools to tools/list; clients that ignore this still reach
+        // them through tools/call, which the host accepts once the Swarm is bound.
+        if (name === 'StartTaskSwarm' && res && res.ok) write({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' }, framing);
+      } else {
+        write({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: `Method not found: ${method}` } }, framing);
+      }
+    } catch (error) {
+      write({ jsonrpc: '2.0', id: msg.id, error: { code: -32603, message: error instanceof Error ? error.message : String(error) } }, framing);
+    } finally {
+      inFlight.delete(msg.id);
+    }
+  };
+
+  const processFrame = (frame) => {
+    let parsed;
+    try {
+      parsed = JSON.parse(frame.raw);
+    } catch {
+      write({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }, frame.framing);
+      return;
+    }
+    pending += 1;
+    Promise.resolve(handle(parsed, frame.framing)).finally(() => { pending -= 1; maybeFinish(); });
+  };
+
+  input.on('data', (chunk) => {
+    buffer = Buffer.concat([buffer, Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, 'utf8')]);
+    const extracted = extractFrames(buffer);
+    buffer = extracted.remainder;
+    for (const frame of extracted.frames) processFrame(frame);
+  });
+  input.on('end', () => {
+    const trailing = buffer.toString('utf8').trim();
+    buffer = Buffer.alloc(0);
+    if (trailing.startsWith('{')) processFrame({ framing: 'newline', raw: trailing });
+    ended = true;
+    maybeFinish();
+  });
+  input.on('close', () => {
+    ended = true;
+    for (const controller of inFlight.values()) controller.abort();
+    maybeFinish();
+  });
+  if (typeof input.resume === 'function') input.resume();
+  return done;
+}
+
+if (require.main === module) {
+  runAgentMcpServer().catch(() => { process.exitCode = 1; });
+}
+
+module.exports = { runAgentMcpServer, endpoint, extractFrames, encodeFrame, toolsFor };

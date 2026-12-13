@@ -219,7 +219,7 @@ function workstreamToolNames(file, declarationName) {
     let value = decl?.initializer;
     if (!value) continue;
     while (ts.isAsExpression(value) || ts.isSatisfiesExpression(value) || ts.isParenthesizedExpression(value)) value = value.expression;
-    if (declarationName === 'TOOL_DEFS') {
+    if (declarationName.endsWith('TOOL_DEFS')) {
       if (!ts.isObjectLiteralExpression(value)) return null;
       const names = [];
       for (const prop of value.properties) {
@@ -363,8 +363,24 @@ export function checkArchitecture({ repoRoot, trackedFiles } = {}) {
     }
   }
 
+  // 1c'. Shared sub-agent runtime (`electron/agent-runtime/`): stateless execution primitives used by
+  // both Swarm and Workstreams. Golden Kernel allowlist only; never imports either platform.
+  const agentRuntimeDir = join(root, 'electron', 'agent-runtime');
+  if (existsSync(agentRuntimeDir)) {
+    for (const fullPath of walkSourceFiles(agentRuntimeDir)) {
+      const text = readFileSync(fullPath, 'utf8');
+      for (const imp of collectImports(fullPath, text)) {
+        checkHeadlessTargetBoundary(fullPath, imp, 'agent-runtime', {
+          allowInternalHelpers: false,
+          forbidSwarm: true,
+          forbidWorkstream: true,
+        });
+      }
+    }
+  }
+
   // 1d. Workstreams platform (`electron/workstream/`): headless purity + the same Golden Kernel
-  // allowlist; it may import `electron/swarm/*` one way (nested Swarm bridge, swarm-autonomy).
+  // allowlist; it may import `electron/swarm/*` one way (nested Swarm bridge).
   const workstreamDir = join(root, 'electron', 'workstream');
   if (existsSync(workstreamDir)) {
     for (const fullPath of walkSourceFiles(workstreamDir)) {
@@ -425,13 +441,14 @@ export function checkArchitecture({ repoRoot, trackedFiles } = {}) {
     }
   }
 
-  const workstreamMcp = join(workstreamDir, 'workstream-mcp-server.cjs');
+  // The Workstream tool definitions the host serves through `_context` must declare exactly WORKSTREAM_TOOL_NAMES.
+  const workstreamMcp = join(workstreamDir, 'workstream-tool-defs.ts');
   const workstreamPermissions = join(workstreamDir, 'workstream-permissions.ts');
   if (existsSync(workstreamMcp) || existsSync(workstreamPermissions)) {
-    const tools = workstreamToolNames(workstreamMcp, 'TOOL_DEFS');
+    const tools = workstreamToolNames(workstreamMcp, 'WORKSTREAM_TOOL_DEFS');
     const permissions = workstreamToolNames(workstreamPermissions, 'WORKSTREAM_TOOL_NAMES');
     if (!tools || !permissions) {
-      violations.push('Workstream MCP requires literal TOOL_DEFS and WORKSTREAM_TOOL_NAMES declarations.');
+      violations.push('Workstream MCP requires literal WORKSTREAM_TOOL_DEFS and WORKSTREAM_TOOL_NAMES declarations.');
     } else {
       const missing = [...tools].filter((name) => !permissions.has(name));
       const extra = [...permissions].filter((name) => !tools.has(name));

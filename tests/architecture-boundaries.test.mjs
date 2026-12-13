@@ -246,7 +246,8 @@ test('architecture check enforces electron/swarm boundaries and Golden Kernel pu
     `await import('./dist-electron/agent-drivers/driver-registry.js');`,
     `await import('./dist-electron/persistence/versioned-snapshot-repository.js');`,
     `await import('./dist-electron/git/git-service.js');`,
-    `for (const name of ['swarm-types', 'swarm-board', 'swarm-autonomy', 'swarm-permissions', 'swarm-prompts', 'swarm-store', 'swarm-drivers', 'swarm-service', 'swarm-http', 'swarm-coordinator', 'swarm-view']) {`,
+    `await import('./dist-electron/agent-runtime/autonomy.js');`,
+    `for (const name of ['swarm-types', 'swarm-board', 'swarm-permissions', 'swarm-prompts', 'swarm-store', 'swarm-drivers', 'swarm-service', 'swarm-http', 'swarm-coordinator', 'swarm-view']) {`,
     `  await import('./dist-electron/swarm/' + name + '.js');`,
     `}`,
   ].join('\n');
@@ -388,6 +389,48 @@ test('architecture check enforces electron/workstream boundaries (rule 1d) and t
   });
 });
 
+test('architecture check keeps electron/agent-runtime a Golden-Kernel-only leaf shared by Swarm and Workstreams', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'aha-agent-runtime-arch-check-'));
+  try {
+    for (const sub of ['agent-runtime', 'swarm', 'workstream', 'orchestration']) {
+      mkdirSync(join(dir, 'electron', sub), { recursive: true });
+    }
+    writeFileSync(
+      join(dir, 'electron', 'agent-runtime', 'good-runtime.ts'),
+      [
+        `import { workerAutonomyTier } from '../orchestration/agent-permissions.js';`,
+        `import type { PermissionRequestFacts } from '../orchestration/permission-policy.js';`,
+        `export type F = PermissionRequestFacts;`,
+        `export const ok = workerAutonomyTier;`,
+      ].join('\n'),
+    );
+    writeFileSync(
+      join(dir, 'electron', 'agent-runtime', 'bad-runtime.ts'),
+      [
+        `import type { SwarmSession } from '../swarm/swarm-types.js';`,
+        `import type { Workstream } from '../workstream/workstream-types.js';`,
+        `import { AgentSessionManager } from '../orchestration/agent-session-manager.js';`,
+        `import { app } from 'electron';`,
+        `export type X = SwarmSession | Workstream;`,
+        `export const bad = [AgentSessionManager, app];`,
+      ].join('\n'),
+    );
+    // Both platforms may use the shared runtime.
+    writeFileSync(join(dir, 'electron', 'swarm', 'uses-runtime.ts'), `import { ok } from '../agent-runtime/good-runtime.js';\nexport const s = ok;\n`);
+    writeFileSync(join(dir, 'electron', 'workstream', 'uses-runtime.ts'), `import { ok } from '../agent-runtime/good-runtime.js';\nexport const w = ok;\n`);
+
+    const result = checkArchitecture({ repoRoot: dir, trackedFiles: [] });
+    const has = (file, needle) => result.violations.some((v) => v.includes(file) && v.includes(needle));
+    assert.equal(result.violations.some((v) => v.includes('good-runtime.ts') || v.includes('uses-runtime.ts')), false, result.violations.join('\n'));
+    assert.ok(has('bad-runtime.ts', '../swarm/swarm-types.js'));
+    assert.ok(has('bad-runtime.ts', '../workstream/workstream-types.js'));
+    assert.ok(has('bad-runtime.ts', '../orchestration/agent-session-manager.js'));
+    assert.ok(has('bad-runtime.ts', 'must not import electron'));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('Workstream MCP tools and permissions must be declared together and have the same names', (t) => {
   const root = mkdtempSync(join(tmpdir(), 'aha-tool-parity-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -395,7 +438,7 @@ test('Workstream MCP tools and permissions must be declared together and have th
   mkdirSync(dir, { recursive: true });
   const check = () => checkArchitecture({ repoRoot: root, trackedFiles: [] });
   const permissions = join(dir, 'workstream-permissions.ts');
-  writeFileSync(join(dir, 'workstream-mcp-server.cjs'), "const TOOL_DEFS = { read: {}, 'list': {} };");
+  writeFileSync(join(dir, 'workstream-tool-defs.ts'), "export const WORKSTREAM_TOOL_DEFS: Record<string, unknown> = { read: {}, 'list': {} };");
   assert.equal(check().ok, false);
   writeFileSync(permissions, "export const WORKSTREAM_TOOL_NAMES = ['list', 'read'] as const;");
   assert.equal(check().ok, true);

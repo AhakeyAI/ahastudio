@@ -23,13 +23,13 @@ import { SwarmService } from '../dist-electron/swarm/swarm-service.js';
 import { SwarmStore } from '../dist-electron/swarm/swarm-store.js';
 import { git, makeRepo, makeRuntime, startMcp, tmpDir, waitFor } from './helpers/workstream-harness.mjs';
 
-const SWARM_MCP = join(dirname(fileURLToPath(import.meta.url)), '..', 'dist-electron', 'swarm', 'swarm-mcp-server.cjs');
+const SWARM_MCP = join(dirname(fileURLToPath(import.meta.url)), '..', 'dist-electron', 'agent-runtime', 'agent-mcp-server.cjs');
 
 function sha256(path) {
   return createHash('sha256').update(readFileSync(path)).digest('hex');
 }
 
-/** Minimal stdio MCP client for `swarm-mcp-server.cjs`. */
+/** Minimal stdio MCP client for `agent-mcp-server.cjs` (Swarm plane). */
 function startSwarmMcp(credentials) {
   const child = spawn(process.execPath, [SWARM_MCP], {
     env: { ...process.env, AHA_SWARM_URL: credentials.url, AHA_SWARM_TOKEN: credentials.token },
@@ -74,6 +74,7 @@ class SwarmMemberDriver {
     this.provider = spec.cliId;
     this.capabilities = { resume: true, steer: false, policies: ['read-only', 'workspace-write', 'full-auto'] };
     this.alive = true;
+    this.exitConfirmed = new Promise((resolve) => { this.markExited = resolve; });
     this.busy = false;
     this.closing = false;
     this.sessionId = null;
@@ -112,6 +113,7 @@ class SwarmMemberDriver {
   read() { return null; }
   redactText(text) { return text; }
   async close() {
+    this.markExited();
     this.alive = false;
     this.mcp?.close();
   }

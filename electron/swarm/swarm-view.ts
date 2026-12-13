@@ -1,5 +1,5 @@
 import type { WorkerAutonomyTier } from '../orchestration/agent-permissions.js';
-import { effectiveMemberPolicy, memberTier } from './swarm-autonomy.js';
+import { effectiveMemberPolicy, memberTier } from '../agent-runtime/autonomy.js';
 import type { SwarmService } from './swarm-service.js';
 import type { SwarmMember, SwarmPost, SwarmSession } from './swarm-types.js';
 
@@ -106,6 +106,6 @@ export function buildSwarmSnapshot(
     members: service.store.listMembers(swarmId).map((m) => memberView(service, m, timelineHandle(m.id))),
     posts: service.store.listPosts(swarmId).filter((p) => p.seq > since).map((p) => structuredClone(p)),
     since,
-    readOnly: service.store.isReadOnly(),
+    readOnly: service.store.isReadOnly() || service.store.isSessionReadOnly(swarmId),
   };
 }
