@@ -207,7 +207,7 @@ export function buildSlashCommandItems(ctx: SlashMenuContext): SlashCommandItem[
   const builtIns: SlashCommandItem[] = [
     ...(ctx.canBrain ? [{
       type: 'builtin' as const, id: 'slash:brain', command: 'brain' as const, label: '/brain',
-      description: '查看与管理本地项目记忆', keywords: ['brain', '记忆', '决策'], promptStartOnly: true,
+      description: '查看与管理本地项目记忆，选中后按提示操作', hint: '记住 · 搜索 · 审核', keywords: ['brain', '记忆', '决策', '记住'], promptStartOnly: true,
     }] : []),
     ...(ctx.canModel !== false
       ? [{

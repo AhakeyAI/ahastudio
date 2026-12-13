@@ -431,21 +431,63 @@ export interface BrainQuote {
   projectId: string;
   sessionId: string;
 }
-/** Runs the same /brain command the person could type; `confirm` is the second-click label. */
-export interface BrainAction { label: string; command: string; confirm?: string }
+/**
+ * Runs the same /brain command the person could type; `confirm` is the second-click label.
+ * `fill` puts the command into the composer instead, for the person to finish and send.
+ */
+export interface BrainAction { label: string; command: string; confirm?: string; fill?: true }
+/** Display-only view of one entry revision. */
+export interface BrainCard {
+  id: string;
+  short: string;
+  revision: number;
+  title: string;
+  body?: string;
+  kind: string;
+  status: 'pending' | 'confirmed' | 'rejected' | 'revoked' | 'superseded';
+  statusLabel: string;
+  scope: string;
+  flags: string[];
+  tags: string[];
+  source: string;
+  refs: string[];
+  evidence?: { state: 'verified' | 'unknown' | 'review'; label: string; notes: string[] };
+  note?: string;
+}
+/** One row of the composer entry picker. */
+export interface BrainPick {
+  id: string;
+  short: string;
+  revision: number;
+  title: string;
+  status: BrainCard['status'];
+  statusLabel: string;
+  active: boolean;
+  scope: string;
+  batch?: string;
+  body?: string;
+  scopeArgs?: string;
+  rankArgs?: string;
+}
 export interface BrainReceipt {
   quote?: BrainQuote;
   text: string;
+  /** Shown instead of `text` when the receipt carries cards. */
+  notice?: string;
+  card?: BrainCard;
   confirm?: string;
-  batch?: { id: string; items: { id: string; label: string }[] };
-  rows?: { text: string; actions: BrainAction[] }[];
+  batch?: { id: string; items: { id: string; label: string; card?: BrainCard }[] };
+  rows?: { text: string; actions: BrainAction[]; card?: BrainCard }[];
   actions?: BrainAction[];
+  edits?: BrainAction[];
   cleared?: boolean;
+  /** Local-only: a usage template the composer can insert after a failed command. */
+  fill?: string;
 }
 
 export interface VibeMeetApi {
-  brainCommand?: (opts: { target: BrainTarget; text: string }) => Promise<({ ok: true } & BrainReceipt) | { ok: false; error: string }>;
-  onBrainInvalidate?: (cb: (change: BrainInvalidation) => void) => () => void;
+  brainCommand?: (opts: { target: BrainTarget; text: string }) => Promise<({ ok: true } & BrainReceipt) | { ok: false; error: string; fill?: string }>;
+  brainEntries?: (opts: { target: BrainTarget }) => Promise<{ ok: true; entries: BrainPick[] } | { ok: false; error: string }>;  onBrainInvalidate?: (cb: (change: BrainInvalidation) => void) => () => void;
   pickCwd: () => Promise<string | null>;
   pickFolder?: (defaultPath?: string) => Promise<string | null>;
   listDir: (path: string | null, showHidden?: boolean) => Promise<ListDirResult>;

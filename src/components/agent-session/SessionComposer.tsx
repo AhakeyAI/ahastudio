@@ -4,6 +4,8 @@ import {
 import { composerDrafts, invalidateQuote, type ComposerDraftAttachment } from '../../lib/composer-drafts';
 import { appendDraftBlock } from '../../lib/composer-targets';
 import { useBrainReceipt } from './BrainReceipt';
+import { useBrainPicks } from './useBrainPicks';
+import { brainMenu as buildBrainMenu, type BrainSuggestion } from '../../lib/brain-composer-model';
 import { prepareImageForAttachment } from '../../lib/image-compression';
 import { formatTokenCount } from '../../lib/worker-timeline-model';
 import type { UsageSummary } from '../../lib/usage-limits';
@@ -446,13 +448,44 @@ function useComposerCatalog(
 export const SessionComposer = memo(function SessionComposer(props: SessionComposerProps) {
   const { toolbar, slash, draftKey } = props;
   const [brainQuote, setBrainQuote] = useState<BrainQuote | 'invalid' | null>(() => draftKey ? composerDrafts.get(draftKey).brainQuote ?? null : null);
-  const brain = useBrainReceipt(props.direct && draftKey ? { kind: 'session', id: draftKey } : null, setBrainQuote,
-    change => setBrainQuote(old => invalidateQuote(old, change) ?? null));
-  const brainTarget = Boolean(props.direct && draftKey);
-  const showBrainEntry = (id: string) => { void brain.run('/brain show ' + id); };
+  const inputRef = useRef<HTMLTextAreaElement>(null);
   const [draft, setDraft] = useState(() => (draftKey ? composerDrafts.get(draftKey).text : ''));
+  const fillBrainDraft = useCallback((text: string) => {
+    setDraft(text);
+    requestAnimationFrame(() => {
+      const el = inputRef.current;
+      if (!el) return;
+      el.focus();
+      el.setSelectionRange(text.length, text.length);
+      el.scrollTop = el.scrollHeight;
+    });
+  }, []);
+  const brainTargetValue = useMemo(() => props.direct && draftKey ? { kind: 'session' as const, id: draftKey } : null, [props.direct, draftKey]);
+  const brain = useBrainReceipt(brainTargetValue, setBrainQuote,
+    change => setBrainQuote(old => invalidateQuote(old, change) ?? null), fillBrainDraft);
+  const brainTarget = Boolean(brainTargetValue);
+  const showBrainEntry = (id: string) => { void brain.run('/brain show ' + id); };
   const brainDraft = isBrainBoardMessage(draft);
   const brainArguments = brainDraft && !/^\s*\/brain$/iu.test(draft);
+  // Esc hides the /brain picker until the draft changes again.
+  const [brainDismissed, setBrainDismissed] = useState<string | null>(null);
+  const [brainHighlight, setBrainHighlight] = useState<{ itemId: string | null; searchKey: string | null }>({ itemId: null, searchKey: null });
+  const brainWanted = brainTarget && /^\s*\/brain\s/iu.test(draft) && brainDismissed !== draft;
+  const brainPicks = useBrainPicks(brainTargetValue, brainWanted);
+  const brainPicker = useMemo(() => brainWanted && window.vibeMeet?.brainCommand ? buildBrainMenu(draft, brainPicks) : null,
+    [brainWanted, draft, brainPicks]);
+  const brainItems = useMemo<ComposerSuggestion[]>(
+    () => brainPicker?.items.map((item) => ({ kind: 'brain' as const, id: item.id, item })) ?? [], [brainPicker]);
+  const brainActiveId = resolveMenuActiveItemId({
+    items: brainItems,
+    highlightedItemId: brainHighlight.itemId,
+    currentSearchKey: brainPicker?.key ?? null,
+    highlightedSearchKey: brainHighlight.searchKey,
+  });
+  const brainNavigated = Boolean(brainPicker && brainHighlight.itemId && brainHighlight.searchKey === brainPicker.key);
+  const onHighlightBrain = useCallback((itemId: string) => {
+    setBrainHighlight({ itemId, searchKey: brainPicker?.key ?? null });
+  }, [brainPicker?.key]);
   const [attached, setAttached] = useState<ComposerDraftAttachment[]>(() => (draftKey ? composerDrafts.get(draftKey).attachments : []));
   const [preparing, setPreparing] = useState(0);
   // Trigger state adapted from T3 Code `useComposerTriggerState.ts` (MIT): edits open suggestions
@@ -469,7 +502,6 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
   const [overflowOpen, setOverflowOpen] = useState(false);
   const [composerWidth, setComposerWidth] = useState(0);
   const composerRef = useRef<HTMLDivElement>(null);
-  const inputRef = useRef<HTMLTextAreaElement>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const searchSeq = useRef(0);
@@ -769,6 +801,7 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
       replaceTrigger(skillMention(item.skill.name));
       return;
     }
+    if (item.kind === 'brain') return;
     const cmd = item.item;
     if (cmd.type === 'skill') {
       replaceTrigger(skillMention(cmd.skill.name));
@@ -811,6 +844,14 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
     }
     replaceTrigger(`/${cmd.command}`);
   }, [draft, trigger, slash, openModelPicker]);
+
+  const chooseBrain = (item: BrainSuggestion) => {
+    setBrainHighlight({ itemId: null, searchKey: null });
+    if (!item.run) return fillBrainDraft(item.text);
+    if (brain.isBusy()) return;
+    setDraft('');
+    void brain.run(item.text);
+  };
 
   const useSkill = (skill: CodexSkillOption) => {
     const el = inputRef.current;
@@ -1200,6 +1241,18 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
               onSelect={choose}
             />
           )}
+          {!menuOpen && brainPicker && (
+            <ComposerCommandMenu
+              triggerKind="brain"
+              items={brainItems}
+              activeItemId={brainActiveId}
+              loading={brainPicker.loading}
+              heading={brainPicker.heading}
+              empty={brainPicker.empty}
+              onHighlight={onHighlightBrain}
+              onSelect={(item) => { if (item.kind === 'brain') chooseBrain(item.item); }}
+            />
+          )}
           {(attached.length > 0 || preparing > 0) && (
             <div className="asv-attach-strip">
               {attached.map((item) => item.kind === 'image' && item.previewUrl ? (
@@ -1236,7 +1289,11 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
               handleEditTrigger(event.target.value, event.target.selectionStart ?? event.target.value.length);
             }}
             onSelect={(event) => handleSelectTrigger(event.currentTarget.value, event.currentTarget.selectionStart ?? 0)}
-            onBlur={() => activateTrigger(null)}
+            onBlur={() => {
+              activateTrigger(null);
+              setBrainDismissed(draft);
+            }}
+            onFocus={() => setBrainDismissed(null)}
             onPaste={(event) => {
               if (!toolbar) return;
               const pasted = [...event.clipboardData.files];
@@ -1255,6 +1312,29 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
               }
             }}
             onKeyDown={(event) => {
+              if (brainPicker && !menuOpen && !event.nativeEvent.isComposing) {
+                if (event.key === 'Escape') {
+                  event.preventDefault();
+                  setBrainDismissed(draft);
+                  return;
+                }
+                if (brainItems.length > 0 && !event.shiftKey) {
+                  if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+                    event.preventDefault();
+                    const step = event.key === 'ArrowDown' ? 1 : -1;
+                    const currentIndex = Math.max(0, brainItems.findIndex((item) => item.id === brainActiveId));
+                    const next = brainItems[(currentIndex + step + brainItems.length) % brainItems.length]!;
+                    setBrainHighlight({ itemId: next.id, searchKey: brainPicker.key });
+                    return;
+                  }
+                  const active = brainItems.find((item) => item.id === brainActiveId) ?? brainItems[0];
+                  if (active?.kind === 'brain' && (event.key === 'Tab' || (event.key === 'Enter' && (brainPicker.enterPicks || brainNavigated)))) {
+                    event.preventDefault();
+                    chooseBrain(active.item);
+                    return;
+                  }
+                }
+              }
               if (menuOpen && event.key === 'Escape' && !event.nativeEvent.isComposing) {
                 event.preventDefault();
                 dismissedTriggerRef.current = trigger;

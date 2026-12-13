@@ -1,20 +1,40 @@
 import { ipcMain } from 'electron'
 import { z } from 'zod'
 import { brainContext, type BrainHostDeps } from '../project-brain-host.js'
-import { BrainCommands, type BrainInvalidation } from '../project-brain/commands.js'
+import { BrainCommands, isBrainWrite, type BrainInvalidation } from '../project-brain/commands.js'
 import type { BrainProjects } from '../project-brain/projects.js'
 import type { IpcContext } from './context.js'
 import { handleSecure, mainWindowSenderPolicy } from './validators.js'
 
 const id = z.string().min(1).max(256)
-const input = z.strictObject({
-  target: z.discriminatedUnion('kind', [
-    z.strictObject({ kind: z.literal('session'), id }),
-    z.strictObject({ kind: z.literal('agent'), id, workstreamId: id }),
-    z.strictObject({ kind: z.literal('member'), id, swarmId: id }),
-  ]),
-  text: z.string().min(1).max(12000),
-})
+const target = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('session'), id }),
+  z.strictObject({ kind: z.literal('agent'), id, workstreamId: id }),
+  z.strictObject({ kind: z.literal('member'), id, swarmId: id }),
+])
+const input = z.strictObject({ target, text: z.string().min(1).max(12000) })
+const listInput = z.strictObject({ target })
+// Usage errors name the subcommand being typed; `fill` is a template the composer can insert.
+const usages: Record<string, { error: string; fill: string }> = {
+  propose: { error: '写法：/brain 记住：要记住的内容，或 /brain propose 标题 | 理由。', fill: '/brain 记住：' },
+  list: { error: '可用 /brain list active（默认）、/brain list pending 或 /brain list all。', fill: '/brain list ' },
+  search: { error: '请在 /brain 后写要搜索的关键词。', fill: '/brain ' },
+  show: { error: '请写条目短 ID（至少 6 位），例如 /brain show 1a2b3c4d。输入 /brain show 加空格后可从列表选择。', fill: '/brain show ' },
+  history: { error: '请写条目短 ID，例如 /brain history 1a2b3c4d。', fill: '/brain history ' },
+  quote: { error: '请写一条已生效记忆的短 ID，例如 /brain quote 1a2b3c4d。', fill: '/brain quote ' },
+  purge: { error: '请写条目短 ID，例如 /brain purge 1a2b3c4d。', fill: '/brain purge ' },
+  approve: { error: '请写待审条目的短 ID，例如 /brain approve 1a2b3c4d（@r 修订号可省略）。', fill: '/brain approve ' },
+  reject: { error: '请写待审条目的短 ID，例如 /brain reject 1a2b3c4d。', fill: '/brain reject ' },
+  revoke: { error: '请写已确认条目的短 ID，例如 /brain revoke 1a2b3c4d。', fill: '/brain revoke ' },
+  verify: { error: '请写已确认条目的短 ID，例如 /brain verify 1a2b3c4d。', fill: '/brain verify ' },
+  edit: { error: '写法：/brain edit <条目> <新正文>。从列表选择条目会自动带出当前正文。', fill: '/brain edit ' },
+  retitle: { error: '写法：/brain retitle <条目> <新标题>。', fill: '/brain retitle ' },
+  scope: { error: '写法：/brain scope <条目> project，或 branch=main platform=windows task=TASK-1。', fill: '/brain scope ' },
+  rank: { error: '写法：/brain rank <条目> <硬约束 0/1> <常驻 0/1> <优先级 0–100>，例如 1 0 80。', fill: '/brain rank ' },
+  batch: { error: '请写批次短 ID，例如 /brain batch 1a2b3c4d。可用 /brain list pending 查找。', fill: '/brain batch ' },
+  select: { error: '写法：/brain select <批次> <要批准的条目 ID…> 或 none。建议在批次卡片中勾选。', fill: '/brain batch ' },
+  confirm: { error: '写法：/brain confirm <预览码>。预览码在预览卡片中。', fill: '/brain confirm ' },
+}
 const errors: Record<string, string> = {
   brain_no_repo: '当前会话目录不属于 Git 仓库。',
   brain_unbound: '没有可用的项目绑定。搬迁后请在主会话用 /brain projects 查看。',
@@ -73,14 +93,29 @@ export function registerBrainIpc(ctx: IpcContext, deps: BrainHostDeps & { projec
         return { ok: true, ...await commands.run(() => resolve(target), text) }
       } catch (error) {
         const code = error instanceof Error && /^brain_[a-z_]+$/.test(error.message) ? error.message : 'brain_failed'
+        const hint = code.startsWith('brain_usage_') ? usages[code.slice('brain_usage_'.length)] : undefined
+        if (hint) return { ok: false, error: hint.error, fill: hint.fill }
         return { ok: false, error: errors[code] ?? '本地命令未完成，请重新查看后操作。' }
       } finally {
         // Reads and previews do not change content. A failed purge can still leave a journal.
-        if (/^\s*\/brain[ \t]+(?:seed|propose|approve|reject|revoke|edit|retitle|verify|scope|rank|confirm|retry)\b/i.test(text)) {
+        if (isBrainWrite(text)) {
           invalidate?.()
         }
       }
     },
   })
-  return () => ipcMain.removeHandler('project-brain:command')
+  handleSecure('project-brain:entries', {
+    authorize: mainWindowSenderPolicy(() => ctx.liveWindow()?.webContents.id ?? null), schema: listInput,
+    handler: async ({ target }) => {
+      try {
+        return { ok: true, entries: await commands.entries(() => resolve(target)) }
+      } catch {
+        return { ok: false, error: '无法读取项目记忆列表。' }
+      }
+    },
+  })
+  return () => {
+    ipcMain.removeHandler('project-brain:command')
+    ipcMain.removeHandler('project-brain:entries')
+  }
 }
