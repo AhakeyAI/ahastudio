@@ -444,6 +444,11 @@ export class SwarmService {
     return member;
   }
 
+  /** True while a process of this member may still write: registered, or a host stop in flight (I1/I4). */
+  hasLiveWriter(memberId: string): boolean {
+    return this.runtime.hasLiveWriter(memberId);
+  }
+
   isMemberBusy(member: SwarmMember): boolean {
     return member.state === 'working' || this.delivering.has(member.id) || this.gitHeld.has(member.id);
   }

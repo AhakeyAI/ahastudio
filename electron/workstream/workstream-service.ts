@@ -918,9 +918,18 @@ export class WorkstreamService {
     return updated;
   }
 
+  /**
+   * Whether a process of the agent may still be writing: the runner's fence for standalone agents,
+   * the Swarm's fence for a nested member (the member is this agent record, P2).
+   */
+  private hasLiveWriter(agent: Pick<WorkstreamAgent, 'id' | 'role' | 'swarmMemberId'>): boolean {
+    if (this.runner.hasLiveWriter(agent.id)) return true;
+    return agent.role === 'swarm-member' && Boolean(agent.swarmMemberId) && Boolean(this.bridge.swarm?.hasLiveWriter(agent.swarmMemberId!));
+  }
+
   /** I4: refuses outcome checks while a process of the agent may still be writing. */
   private assertWriterStopped(agent: WorkstreamAgent): void {
-    if (!this.runner.hasLiveWriter(agent.id)) return;
+    if (!this.hasLiveWriter(agent)) return;
     throw new WorkstreamError(
       'operation_rejected',
       `@${agent.handle} 的旧进程还没有确认退出，现在核对的改动可能还在变化；请稍后再试。`,
@@ -1748,7 +1757,7 @@ export class WorkstreamService {
       throw error;
     }
     const agents = this.store.listAgents(ws.id, { includeArchived: true }).filter((a) => a.role !== 'orchestrator');
-    const live = agents.filter((a) => this.runner.hasLiveWriter(a.id));
+    const live = agents.filter((a) => this.hasLiveWriter(a));
     if (live.length > 0) {
       if (previous !== 'archived') this.store.updateWorkstream(ws.id, { status: previous });
       throw new WorkstreamError(

@@ -404,7 +404,7 @@ app.whenReady().then(async () => {
   const { registerDisabledWorkstreamIpc, registerWorkstreamIpc } = await import('./ipc/workstream.js');
   const {
     resolveAgentSessionStorageFiles,
-    shutdownWorkstreamRuntime,
+    shutdownAgentPlatform,
     WorkstreamSessionSync,
   } = await import('./workstream/workstream-session-sync.js');
   const { inspectGitRepo } = await import('./git/git-service.js');
@@ -866,17 +866,14 @@ app.whenReady().then(async () => {
     clearInterval(swarmIdleSweep);
     swarmWakes?.dispose();
     systemWakes.close();
-    // Both runtimes stop their sub-agent processes and revoke their tokens first; the shared endpoint closes after them.
-    const workstream = workstreamService || workstreamStore
-      ? shutdownWorkstreamRuntime({ service: workstreamService, store: workstreamStore })
-      : null;
-    const swarm = swarmService.dispose().then(() => swarmStore.flushDurable()).catch((error) => {
-      console.warn('[swarm] shutdown did not complete:', error);
+    // Serial: Swarm members stop and flush into the shared Workstream records before that store closes.
+    const platform = shutdownAgentPlatform({
+      swarm: swarmService,
+      swarmStore,
+      workstream: workstreamService || workstreamStore ? { service: workstreamService, store: workstreamStore } : null,
+      endpoint: controlPlane,
     });
-    const endpoint = Promise.all([swarm, workstream]).then(() => controlPlane.close()).catch((error) => {
-      console.warn('[agent-runtime] control-plane shutdown did not complete:', error);
-    });
-    return Promise.all([sessions, endpoint, codexCatalog.dispose()]).then(() => undefined);
+    return Promise.all([sessions, platform, codexCatalog.dispose()]).then(() => undefined);
   };
   disposeOrchestration = () => {
     agentSessionsIpc.dispose();
