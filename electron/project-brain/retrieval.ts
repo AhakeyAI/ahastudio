@@ -108,18 +108,19 @@ export function indexWriter(budget: IndexBudget, hasQuery: boolean) {
     fits(row: Ranked) { return !!lineFor(row) },
     append(row: Ranked) {
       const line = lineFor(row)
-      if (!line) return
+      if (!line) return false
       remaining -= bytes(line)
       if (row.pinned) pinnedRoom -= bytes(line)
       seen.add(row.entry.id)
       result += line
+      return true
     },
     text() { return result ? header + result : '' },
   }
 }
 
-export function formatIndex(rows: readonly Ranked[], budget: IndexBudget, hasQuery: boolean) {
+export function formatIndex(rows: readonly Ranked[], budget: IndexBudget, hasQuery: boolean, included?: Set<string>) {
   const writer = indexWriter(budget, hasQuery)
-  for (const row of rows) writer.append(row)
+  for (const row of rows) if (writer.append(row)) included?.add(row.entry.id)
   return writer.text()
 }

@@ -1,7 +1,7 @@
 import { ipcMain } from 'electron'
 import { z } from 'zod'
 import { brainContext, type BrainHostDeps } from '../project-brain-host.js'
-import { BrainCommands } from '../project-brain/commands.js'
+import { BrainCommands, type BrainInvalidation } from '../project-brain/commands.js'
 import type { BrainProjects } from '../project-brain/projects.js'
 import type { IpcContext } from './context.js'
 import { handleSecure, mainWindowSenderPolicy } from './validators.js'
@@ -52,12 +52,14 @@ const errors: Record<string, string> = {
   brain_evidence_unverifiable: '当前分支或工作树证据不满足核验条件（提交不在历史、文件缺失、符号缺失或任务异常），无法更新基线。',
 }
 
-export function registerBrainIpc(ctx: IpcContext, deps: BrainHostDeps & { projects?: BrainProjects }, invalidate?: () => void) {
+export function registerBrainIpc(ctx: IpcContext, deps: BrainHostDeps & { projects?: BrainProjects }, invalidate?: () => void,
+  changed?: (change: BrainInvalidation) => void) {
   const { resolve, tasks } = brainContext(deps, ctx.workstreamService)
-  const notifyInvalidated = () => {
+  const notifyInvalidated = (change: BrainInvalidation) => {
+    changed?.(change)
     const win = ctx.liveWindow()
     if (win && !win.isDestroyed?.() && !win.webContents.isDestroyed?.()) {
-      win.webContents.send?.('project-brain:invalidate')
+      win.webContents.send?.('project-brain:invalidate', change)
     }
   }
   const commands = new BrainCommands(deps.projects ?? deps.root, { secrets: deps.secrets }, tasks, notifyInvalidated)
@@ -71,7 +73,7 @@ export function registerBrainIpc(ctx: IpcContext, deps: BrainHostDeps & { projec
         return { ok: false, error: errors[code] ?? '本地命令未完成，请重新查看后操作。' }
       } finally {
         // Reads and previews do not change content. A failed purge can still leave a journal.
-        if (/^\s*\/brain[ \t]+(?:seed|propose|approve|reject|revoke|edit|verify|scope|rank|confirm|retry)\b/i.test(text)) {
+        if (/^\s*\/brain[ \t]+(?:seed|propose|approve|reject|revoke|edit|retitle|verify|scope|rank|confirm|retry)\b/i.test(text)) {
           invalidate?.()
         }
       }

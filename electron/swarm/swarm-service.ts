@@ -32,7 +32,7 @@ import {
 } from './swarm-board.js';
 import { readTurnGitSnapshot, turnGitChanges } from '../git/worker-git.js';
 import { deliverSteer, resolveSteerTurn, startTurnClassified } from '../agent-runtime/turn-delivery.js';
-import { loadBrainPrompt, type BrainPromptLoader } from '../agent-runtime/brain-prompt.js';
+import { loadBrainPrompt, type BrainDelivery, type BrainPromptLoader } from '../agent-runtime/brain-prompt.js';
 import { removeAgentWorktree } from '../agent-runtime/worktree.js';
 import { AgentTokenTable, type TokenScope } from '../agent-runtime/token-table.js';
 import { startAgentProcess, wireAgentEvents } from '../agent-runtime/agent-process.js';
@@ -1206,8 +1206,9 @@ export class SwarmService {
       timeline.beginTurn({ dispatchId: turnKey, prompt, origin: 'system' });
       await this.store.flushDurable();
       rt.auditStart = await readTurnGitSnapshot(member.cwd);
+      const exposure: BrainDelivery = {};
       const memory = freshThread && this.deps.brainPrompt ? await loadBrainPrompt(this.deps.brainPrompt, {
-        target: { kind: 'member', id: member.id, swarmId: session.id },
+        target: { kind: 'member', id: member.id, swarmId: session.id }, delivery: exposure,
         text: member.brief + '\n' + session.objective, budget: { kind: 'first' }, hasQuery: true,
       }) : '';
       if (this.disposed || rt.turnKey !== turnKey ||
@@ -1224,8 +1225,12 @@ export class SwarmService {
         return;
       }
       // A thrown start may already be with the provider: it counts as unknown, never re-sent (I4).
-      const delivery = await startTurnClassified(rt.driver, { turnKey, prompt: (memory ?? '') + prompt, permission: rt.permission });
+      const correction = freshThread ? undefined : this.deps.brainPrompt?.correction?.(member.id);
+      const settle = exposure.begin?.();
+      const delivery = await startTurnClassified(rt.driver, { turnKey, prompt: (correction?.text ?? '') + (memory ?? '') + prompt, permission: rt.permission });
+      settle?.(delivery.status !== 'not_accepted');
       if (delivery.status === 'accepted') {
+        correction?.accepted();
         // Only the coordinator or the person can wake an unknown-outcome member, so this turn is their decision.
         if (member.lastOutcomeUnknown) this.store.runMutation(() => { member.lastOutcomeUnknown = false; });
         return;
@@ -1359,6 +1364,7 @@ export class SwarmService {
       mayRetry: () => !this.disposed && !this.gitHeld.has(member.id) && member.state !== 'killed' && !this.runtime.has(member.id),
     });
     if (started.resumed) started.rt.needsPreamble = false;
+    else this.deps.brainPrompt?.reset?.(member.id);
     this.store.runMutation(() => {
       member.providerSessionId = started.sessionId;
       if (member.state === 'stopped') member.state = 'waiting';

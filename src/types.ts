@@ -238,6 +238,7 @@ export type OrchestratorRolloverMode = 'compact' | 'rollover';
 // Mirrors QueuedMessage in electron/orchestration/agent-session-manager.ts.
 export interface AgentQueuedMessage {
   brainQuote?: BrainQuote;
+  brainQuoteInvalid?: true;
   id: string;
   text: string;
   attachments: AgentTurnAttachment[];
@@ -413,6 +414,7 @@ export interface WindowControlsApi {
 
 export type BrainTarget = { kind: 'session'; id: string } | { kind: 'agent'; id: string; workstreamId: string }
   | { kind: 'member'; id: string; swarmId: string };
+export interface BrainInvalidation { projectId?: string; id?: string }
 export interface BrainQuote {
   id: string;
   revision: number;
@@ -429,7 +431,7 @@ export interface BrainReceipt {
 
 export interface VibeMeetApi {
   brainCommand?: (opts: { target: BrainTarget; text: string }) => Promise<({ ok: true } & BrainReceipt) | { ok: false; error: string }>;
-  onBrainInvalidate?: (cb: () => void) => () => void;
+  onBrainInvalidate?: (cb: (change: BrainInvalidation) => void) => () => void;
   pickCwd: () => Promise<string | null>;
   pickFolder?: (defaultPath?: string) => Promise<string | null>;
   listDir: (path: string | null, showHidden?: boolean) => Promise<ListDirResult>;

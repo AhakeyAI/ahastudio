@@ -78,15 +78,17 @@ export function createBrainMcp(deps: BrainHostDeps, ws?: WorkstreamService) {
     }
     return mount
   }
-  const prompt: BrainPromptLoader = async ({ target, text, budget, hasQuery, signal, quote }) => {
+  const prompt: BrainPromptLoader = async ({ target, text, budget, hasQuery, signal, quote, delivery }) => {
     if (!existsSync(join(deps.root, 'projects.json')) || (!quote && budget?.kind === 'rollover' && budget.remainingBytes <= 0)) return ''
     const session = context.resolve(target)
     const owner = session.workstreamId && ws?.store.getWorkstream(session.workstreamId)
     const task = owner && session.task ? ws?.tasks.readTask(owner.id, session.task) : null
     const topic = target.kind === 'session' && budget?.kind === 'first' ? text :
       [task?.title, session.task, owner && owner.goal, text].filter(Boolean).join(' ')
-    return reader.index(() => context.resolve(target), topic, budget, hasQuery, signal, quote)
+    return reader.index(() => context.resolve(target), topic, budget, hasQuery, signal, quote, delivery)
   }
+  prompt.correction = id => reader.corrections.next(id)
+  prompt.reset = id => reader.corrections.reset(id)
   return { extend, reader, prompt }
 }
 

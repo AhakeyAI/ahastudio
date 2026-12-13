@@ -47,7 +47,9 @@ async function conversation(t, { orchestrator = false, load } = {}) {
     storageFile: () => join(h.dir, 'sessions.json'),
     workstreamInstructions: () => 'Workstream',
     onPersonTurn: (_, time) => people.push(time),
-    brainPrompt: request => (load ?? brain.prompt)(request),
+    brainPrompt: Object.assign(request => (load ?? brain.prompt)(request), {
+      correction: id => brain.prompt.correction(id), reset: id => brain.prompt.reset(id),
+    }),
     launch: (id, cwd, events) => {
       driver = {
         provider: 'codex', alive: true, busy: false,
@@ -74,12 +76,125 @@ async function conversation(t, { orchestrator = false, load } = {}) {
   brain = createBrainMcp({ root: h.root, secrets: h.options.secrets, sessions: manager, swarm: {} })
   const { id } = await manager.create({ cwd: h.cwd, policy: 'read-only',
     ...(orchestrator ? { sessionRole: 'orchestrator', workstreamId: 'ws_test01' } : {}) })
-  const commands = new BrainCommands(h.owner, h.options, async () => [])
-  const quote = async key => (await commands.run(() => ({ ...h.session(), sessionId: id }), '/brain quote ' + key)).quote
-  return { ...h, manager, id, messages, people, quote, info: () => manager.list().find(s => s.id === id),
+  const commands = new BrainCommands(h.owner, h.options, async () => [], change => {
+    brain.reader.corrections.invalidate(change)
+    manager.invalidateBrainQuotes(change)
+  })
+  const command = text => commands.run(() => ({ ...h.session(), sessionId: id }), '/brain ' + text)
+  const quote = async key => (await command('quote ' + key)).quote
+  return { ...h, manager, id, messages, people, quote, command, brain, info: () => manager.list().find(s => s.id === id),
     send: (text, extra) => manager.send(id, { text, ...extra }), finish: () => driver.finish(),
     refuse: () => { refusal = { status: 'not_accepted', reason: 'busy' } } }
 }
+
+test('E7: rejected prompts and discarded threads cannot trigger phantom corrections', async t => {
+  const h = await conversation(t)
+  const rejected = h.add('Alpine')
+  h.refuse()
+  assert.equal((await h.send('Alpine')).status, 'not_accepted')
+  await h.command('revoke ' + rejected + '@r2')
+  const old = h.add('Coast')
+  await h.send('Coast')
+  assert.doesNotMatch(h.messages.at(-1), /项目记忆已变更/)
+  h.finish()
+  await h.command('revoke ' + old + '@r2')
+  await h.send('untouched', { freshContext: true })
+  assert.equal(h.messages.at(-1), 'untouched')
+})
+
+test('E7: invalidations racing a delivery are retained only for possibly delivered rows', async t => {
+  const h = await setup(t)
+  const id = h.add('Auto')
+  const { corrections } = h.reader
+  for (const delivered of [false, true]) {
+    const delivery = {}
+    await h.reader.index(h.session, 'Auto', first, false, undefined, undefined, delivery)
+    const settle = delivery.begin()
+    corrections.invalidate({ projectId: h.store.id, id })
+    assert.equal(corrections.next('s'), undefined)
+    settle(delivered)
+    assert.equal(Boolean(corrections.next('s')), delivered)
+    corrections.reset('s')
+  }
+  const late = corrections.begin('s', h.store.id, [{ id }])
+  corrections.reset('s')
+  late(true)
+  corrections.invalidate({ projectId: h.store.id, id })
+  assert.equal(corrections.next('s'), undefined)
+})
+
+test('E7: after 256 reads expiry of an evicted item still invalidates a session', async t => {
+  let now = 1000
+  const h = await setup(t)
+  const { corrections } = new BrainReader(h.root, { ...h.options, clock: () => now }, async () => [])
+  corrections.observe('s', 'p', Array.from({ length: 257 }, (_, i) => ({ id: String(i), expiresAt: i ? undefined : 1001 })))
+  assert.equal(corrections.next('s'), undefined)
+  now++
+  corrections.next('s').accepted()
+  assert.equal(corrections.next('s'), undefined)
+})
+
+test('E7: corrections follow exact delivered rows, survive refused delivery, never repeat or expose old content', async t => {
+  const h = await conversation(t)
+  const key = h.add('Auto 旧方案')
+  const other = h.add('unrelated')
+  await h.send('Auto')
+  assert.match(h.messages[0], /旧方案/)
+  h.finish()
+  await h.command('edit ' + other + '@r2 unrelated revision')
+  await h.send('continue')
+  assert.equal(h.messages.at(-1), 'continue')
+  h.finish()
+  await assert.rejects(h.command('retitle ' + key + '@r2 ghp_' + 'X'.repeat(40)), /credential/)
+  assert.equal(h.brain.prompt.correction(h.id), undefined)
+  const changed = await h.command('retitle ' + key + '@r2 NewDirection')
+  assert.equal(changed.cleared, true)
+  await assert.rejects(h.command('retitle ' + key + '@r2 stale'), /stale/)
+  h.refuse()
+  await h.send('continue')
+  assert.match(h.messages.at(-1), /项目记忆已变更/)
+  await h.send('continue')
+  assert.match(h.messages.at(-1), /项目记忆已变更/)
+  assert.doesNotMatch(h.messages.at(-1), /旧方案|NewDirection/)
+  assert.equal(h.manager.activeTurnOrigin(h.id).prompt, 'continue')
+  h.finish()
+  await h.send('next')
+  assert.equal(h.messages.at(-1), 'next')
+  h.finish()
+  await h.send('NewDirection', { freshContext: true })
+  assert.match(h.messages.at(-1), /NewDirection/)
+  assert.doesNotMatch(h.messages.at(-1), /旧方案/)
+  assert.match((await h.command('history ' + key)).text, /旧方案/)
+  await h.command('revoke ' + key + '@r3')
+  h.finish()
+  await h.send('next')
+  assert.match(h.messages.at(-1), /项目记忆已变更/)
+  assert.doesNotMatch(JSON.stringify(h.manager.getTimeline(h.id)), /项目记忆已变更/)
+})
+
+test('E7: query, quote, expiry, project isolation and concurrent correction acknowledgements', async t => {
+  const h = await setup(t)
+  let now = 1000
+  const reader = new BrainReader(h.root, { ...h.options, clock: () => now }, async () => [])
+  const id = h.add('decision', { expiresAt: 1001 })
+  const other = h.add('second')
+  const { corrections } = reader
+  const quote = { id, sessionId: 's', projectId: h.store.id, revision: 2 }
+  assert.match(await reader.index(h.session, '', null, false, undefined, quote), /reason for decision/)
+  corrections.invalidate({ projectId: 'another', id })
+  assert.equal(corrections.next('s'), undefined)
+  now++
+  const notice = corrections.next('s')
+  assert.ok(notice)
+  assert.equal((await reader.query(h.session, { id })).items.length, 0)
+  assert.match((await reader.query(h.session, { id: other })).notice, /人类用户/)
+  corrections.invalidate({ projectId: h.store.id, id: other })
+  notice.accepted()
+  assert.ok(corrections.next('s'))
+  assert.equal(corrections.next('different'), undefined)
+  corrections.next('s').accepted()
+  assert.equal(corrections.next('s'), undefined)
+})
 
 test('first person message only, no phantom MCP or body, rejection retries, fresh context rechecks', async t => {
   const h = await conversation(t)
@@ -103,6 +218,24 @@ test('first person message only, no phantom MCP or body, rejection retries, fres
   assert.doesNotMatch(JSON.stringify(h.manager.getTimeline(h.id)), /既有取舍/)
 })
 
+test('E7: purge clears queued references, retains the draft and blocks resume without explicit editing', async t => {
+  const h = await conversation(t)
+  const key = h.add('sensitive')
+  await h.send('start')
+  await h.manager.enqueue(h.id, { text: 'explain', brainQuote: await h.quote(key) })
+  const preview = await h.command('purge ' + key)
+  assert.equal(h.info().queued[0].brainQuote.id, key)
+  await h.command('confirm ' + preview.confirm)
+  assert.equal(h.info().queued[0].brainQuote, undefined)
+  h.finish()
+  h.manager.resumeQueue(h.id)
+  assert.equal(h.info().queuePaused, true)
+  assert.deepEqual(h.messages, ['start'])
+  const draft = h.manager.unqueue(h.id, h.info().queued[0].id)
+  assert.equal(draft.brainQuoteInvalid, true)
+  assert.equal(draft.text, 'explain')
+})
+
 test('quote is checked at dispatch, sent once, absent from timeline, queue and persisted session', async t => {
   const h = await conversation(t)
   const id = h.add('Auto 决策', { body: 'private reference only' })
@@ -123,7 +256,8 @@ test('quote is checked at dispatch, sent once, absent from timeline, queue and p
   h.finish()
   await waitFor(() => h.info().queuePaused && h.info().queued.length, { label: 'invalid quote paused' })
   assert.equal(h.messages.length, 1)
-  assert.equal(h.info().queued[0].brainQuote.id, id)
+  assert.equal(h.info().queued[0].brainQuote, undefined)
+  assert.equal(h.info().queued[0].brainQuoteInvalid, true)
   assert.doesNotMatch(JSON.stringify([h.manager.getTimeline(h.id), h.info()]), /private reference only/)
   await h.manager.dispose()
   assert.doesNotMatch(readFileSync(join(h.dir, 'sessions.json'), 'utf8'), /private reference only/)
@@ -206,7 +340,8 @@ test('Orchestrator compact and rollover keep required header, query availability
 test('fresh task worker and cross-CLI handoff read current scoped knowledge from the actual worktree', async t => {
   const h = await setup(t)
   let brain
-  const rt = await makeRuntime(t, { root: h.dir, repo: h.cwd, extra: { brainPrompt: req => brain.prompt(req) } })
+  const brainPrompt = Object.assign(req => brain.prompt(req), { correction: id => brain.prompt.correction(id) })
+  const rt = await makeRuntime(t, { root: h.dir, repo: h.cwd, extra: { brainPrompt } })
   brain = createBrainMcp({ root: h.root, secrets: h.options.secrets, sessions: { list: () => [] }, swarm: {} }, rt.service)
   const user = rt.service.authenticate(rt.service.userCredentials(rt.ws.id).token)
   const rule = h.add('D7 本人负责合并')
@@ -224,10 +359,12 @@ test('fresh task worker and cross-CLI handoff read current scoped knowledge from
   assert.match(rt.drivers[0].prompts[0], /Parser 旧约束/)
   assert.match(rt.drivers[0].prompts[0], /D7 本人负责合并/)
   assert.doesNotMatch(rt.drivers[0].prompts[0], /其他任务/)
+  h.store.change(h.person(), { id: old, revision: 2, action: 'revoke' })
+  brain.reader.corrections.invalidate({ projectId: h.store.id, id: old })
   await rt.service.sendMessage(user, { sessionId: 'dev', message: 'continue' })
   await idle(0, 2)
   assert.doesNotMatch(rt.drivers[0].prompts[1], /旧约束/)
-  h.store.change(h.person(), { id: old, revision: 2, action: 'revoke' })
+  assert.match(rt.drivers[0].prompts[1], /项目记忆已变更/)
   h.add('Parser 新约束', task)
   await rt.service.handoffAgent(user, { sessionId: 'dev', targetCli: 'claude' })
   await idle(1, 1)

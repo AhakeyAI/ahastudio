@@ -42,7 +42,7 @@ import { autonomyProblem, effectiveMemberPolicy, hardBoundaryProblem, memberNetw
 import { startAgentProcess, wireAgentEvents } from '../agent-runtime/agent-process.js';
 import { launchAgentDriver } from '../agent-runtime/driver-launcher.js';
 import { deliverSteer, resolveSteerTurn, startTurnClassified } from '../agent-runtime/turn-delivery.js';
-import { loadBrainPrompt, type BrainPromptLoader } from '../agent-runtime/brain-prompt.js';
+import { loadBrainPrompt, type BrainDelivery, type BrainPromptLoader } from '../agent-runtime/brain-prompt.js';
 import { removeAgentWorktree } from '../agent-runtime/worktree.js';
 import { WriterFence } from '../agent-runtime/writer-fence.js';
 import { workstreamToolsForRole } from './workstream-permissions.js';
@@ -661,8 +661,9 @@ export class WorkstreamAgentRunner {
         return;
       }
       rt.auditStart = await readTurnGitSnapshot(agent.cwd);
+      const exposure: BrainDelivery = {};
       const memory = rt.needsPreamble && this.deps.brainPrompt ? await loadBrainPrompt(this.deps.brainPrompt, {
-        target: { kind: 'agent', id: agentId, workstreamId },
+        target: { kind: 'agent', id: agentId, workstreamId }, delivery: exposure,
         text: queue.messages.join('\n').slice(0, 2048), budget: { kind: 'first' }, hasQuery: true,
       }) : '';
       // Re-check after the await: an archive, interrupt, stop or shutdown may have begun meanwhile.
@@ -699,10 +700,14 @@ export class WorkstreamAgentRunner {
       this.bumpTimeline(agentId, 'turn delivered');
       this.timelineFor(agent).beginTurn({ dispatchId: turnKey, prompt: body });
       // The prompt may already be with the provider: only an explicit not_accepted may be retried (I4).
-      const delivery = await startTurnClassified(rt.driver, { turnKey, prompt, permission: rt.permission });
+      const correction = rt.needsPreamble ? undefined : this.deps.brainPrompt?.correction?.(agentId);
+      const settle = exposure.begin?.();
+      const delivery = await startTurnClassified(rt.driver, { turnKey, prompt: (correction?.text ?? '') + prompt, permission: rt.permission });
+      settle?.(delivery.status !== 'not_accepted');
       // Only a turn the provider never took keeps the brief for the retry.
       if (handoffBrief && delivery.status !== 'not_accepted') this.pendingBriefs.delete(agentId);
       if (delivery.status === 'accepted') {
+        correction?.accepted();
         rt.needsPreamble = false;
         const deliveredTurnId = (delivery as { turnId?: unknown }).turnId;
         if (rt.turnKey === turnKey && typeof deliveredTurnId === 'string' && deliveredTurnId) rt.activeTurnId ??= deliveredTurnId;
@@ -822,6 +827,7 @@ export class WorkstreamAgentRunner {
       },
     });
     if (started.resumed) started.rt.needsPreamble = false;
+    else this.deps.brainPrompt?.reset?.(agent.id);
     this.deps.store.updateAgent(workstream.id, agent.id, { providerSessionId: started.sessionId });
     this.timelineFor(agent).setMeta({ alive: true, providerSessionId: started.sessionId });
     return started.rt;
