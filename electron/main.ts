@@ -549,7 +549,7 @@ app.whenReady().then(async () => {
     const credentials = workstreamService.orchestratorCredentials(workstreamId, sessionId);
     return {
       serverPath: agentMcpServerPath, command: node, args: [agentMcpServerPath],
-      env: agentMcpEnv('workstream', credentials),
+      env: agentMcpEnv(credentials),
       requiredTool: 'CreateTask', approvedTools: [...WORKSTREAM_TOOL_NAMES], secrets: [credentials.token],
     };
   };
@@ -560,7 +560,7 @@ app.whenReady().then(async () => {
     const credentials = swarmService.sessionCredentials(sessionId);
     return {
       serverPath: agentMcpServerPath, command: node, args: [agentMcpServerPath],
-      env: agentMcpEnv('swarm', credentials),
+      env: agentMcpEnv(credentials),
       requiredTool: 'start_swarm', approvedTools: ['start_swarm', ...SWARM_TOOL_NAMES], secrets: [credentials.token],
     };
   };

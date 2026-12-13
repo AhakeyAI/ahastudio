@@ -4,16 +4,15 @@ import type { AgentSessionDriver, AgentSessionEvents, AgentSessionPolicy } from 
 import type { AgentPermissionState } from '../orchestration/agent-permissions.js';
 import { launchCodexPilot } from '../orchestration/codex-app-server-pilot.js';
 
-/** Which tool plane of the unified agent MCP server a process speaks (U2). */
-export type AgentMcpPlane = 'swarm' | 'workstream';
-
-/** The MCP environment of one agent process: the unified server's endpoint, token and plane. */
-export function agentMcpEnv(plane: AgentMcpPlane, credentials: { url: string; token: string }): Record<string, string> {
-  return { AHA_AGENT_URL: credentials.url, AHA_AGENT_TOKEN: credentials.token, AHA_AGENT_PLANE: plane };
+/**
+ * The MCP environment of one agent process: the unified server's endpoint and token. The endpoint
+ * (a Swarm or Workstream mount) and the token decide which tools the host offers (P4).
+ */
+export function agentMcpEnv(credentials: { url: string; token: string }): Record<string, string> {
+  return { AHA_AGENT_URL: credentials.url, AHA_AGENT_TOKEN: credentials.token };
 }
 
 export interface AgentDriverLaunch {
-  plane: AgentMcpPlane;
   cliId: string;
   cwd: string;
   policy: AgentSessionPolicy;
@@ -36,7 +35,7 @@ export function launchAgentDriver(
   spec: AgentDriverLaunch,
 ): AgentSessionDriver | null {
   const common = {
-    env: agentMcpEnv(spec.plane, spec.credentials), requiredTool: spec.requiredTool, approvedTools: [...spec.approvedTools], secrets: [spec.credentials.token],
+    env: agentMcpEnv(spec.credentials), requiredTool: spec.requiredTool, approvedTools: [...spec.approvedTools], secrets: [spec.credentials.token],
   };
   if (spec.cliId === 'codex') {
     return launchCodexPilot({ cwd: spec.cwd, env: workerGitEnvironment(spec.cwd, opts.userDataDir), mcp: { serverPath: opts.mcpServerPath, ...common }, events: spec.events });

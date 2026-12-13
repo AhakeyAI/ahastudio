@@ -3,6 +3,8 @@ import { closeSync, existsSync, fstatSync, openSync, readFileSync, realpathSync 
 import { tmpdir } from 'node:os';
 import { extname, isAbsolute, relative, resolve as resolvePath, sep } from 'node:path';
 import { AgentTokenTable, type TokenScope } from '../agent-runtime/token-table.js';
+import { toolDefsFor } from '../agent-runtime/tool-defs.js';
+import { WORKSTREAM_TOOL_DEFS } from './workstream-tool-defs.js';
 import { isWorkerPolicyCap } from '../orchestration/agent-permissions.js';
 import { assertWorkerWorktreeClean } from '../orchestration/worker-worktree-placement.js';
 import type { WorkerTimelineChange, WorkerTimelineSnapshot } from '../orchestration/worker-timeline.js';
@@ -1615,11 +1617,12 @@ export class WorkstreamService {
     return this.bridge.dispatch(caller, tool, args, signal);
   }
 
-  /** `POST /workstream/_context`: who the caller is and which tools it sees. */
+  /** `POST /workstream/_context`: who the caller is and which tools it sees (with their definitions, P4). */
   context(caller: WorkstreamCaller): Record<string, unknown> {
+    const tools = [...workstreamToolsForCaller(caller)];
     return {
       workstreamId: caller.workstreamId, agentId: caller.agentId, role: caller.role, handle: caller.handle,
-      swarmId: caller.swarmId, tools: [...workstreamToolsForCaller(caller)],
+      swarmId: caller.swarmId, tools, toolDefs: toolDefsFor(WORKSTREAM_TOOL_DEFS, tools), errorFormat: 'json',
     };
   }
 

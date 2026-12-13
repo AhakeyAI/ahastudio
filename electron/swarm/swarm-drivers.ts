@@ -9,7 +9,7 @@ import type { SwarmDriverLaunchSpec, SwarmDriverLauncher } from './swarm-service
  */
 export function createSwarmDriverLauncher(opts: { mcpServerPath: string; nodePath: string; userDataDir?: string }): SwarmDriverLauncher {
   return (spec: SwarmDriverLaunchSpec): AgentSessionDriver => {
-    const driver = launchAgentDriver(opts, { ...spec, plane: 'swarm' });
+    const driver = launchAgentDriver(opts, spec);
     if (!driver) throw new OrchestrationError('invalid_argument', `${spec.cliId} 不能作为 Swarm 成员运行。`);
     return driver;
   };

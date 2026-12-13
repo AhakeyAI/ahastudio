@@ -1,4 +1,6 @@
 import { AgentControlPlaneServer, type ControlPlaneMount } from '../agent-runtime/control-plane.js';
+import { toolDefsFor } from '../agent-runtime/tool-defs.js';
+import { SWARM_TOOL_DEFS } from './swarm-tool-defs.js';
 import { isWorkerPolicyCap } from '../orchestration/agent-permissions.js';
 import { OrchestrationError } from '../orchestration/orchestration-types.js';
 import { effectiveMemberPolicy } from '../agent-runtime/autonomy.js';
@@ -37,7 +39,7 @@ export async function dispatchSwarmTool(
     // A main conversation sees the coordinator tools from the start, so binding a Swarm needs no
     // restart (clients cache this list); the host still refuses them until a Swarm exists.
     const tools = caller.sessionId ? ['start_swarm', ...swarmToolsForRole('coordinator')] : swarmToolsForRole(caller.role);
-    return { swarmId: caller.swarmId, role: caller.role, name: caller.name, tools };
+    return { swarmId: caller.swarmId, role: caller.role, name: caller.name, tools, toolDefs: toolDefsFor(SWARM_TOOL_DEFS, tools), errorFormat: 'text' };
   }
   if (tool === 'start_swarm') {
     if (!caller.sessionId) throw new OrchestrationError('operation_rejected', '只有主对话可以启动 Swarm。', { reason: 'permission_denied' });

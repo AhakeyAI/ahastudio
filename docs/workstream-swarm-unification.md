@@ -95,6 +95,16 @@ U0 + U1 + U3 已覆盖主要工程收益（栅栏一致、去强转、单内核�
 
 Workstream 快照升版本：`SwarmSession` → Workstream 下的协作组，`SwarmMember` 并入 `Agent`（可选 mesh 成员信息：name、channels、lastSeenSeq、pendingWakeSeqs），`SwarmPost` 并入 `BoardEvent`。旧 `swarm-state.json` 一次性只读导入、原文件不动；新版本快照只读打开。需要迁移、回滚与真实 Git E2E 全覆盖。
 
+### P3 单一执行机制（已完成）
+
+`agent-runtime/agent-process.ts`：`wireAgentEvents`（一条存活规则：停止中或已被取代的进程不会再改动 Agent；传输断开保留写入栅栏）与 `startAgentProcess`（先恢复原会话，失败则停掉该进程、在新进程里开新会话）。Runner 与 Swarm 成员都经由它启动；加上 U1 的栅栏、投递分类、steer、权限与 worktree 原语，所有子 Agent 进程的执行机制只剩一份实现。
+
+刻意保留的差异（调度策略，而非机制）：Swarm 成员按看板唤醒序号投递、无人值守地自动拒绝越权请求并交协调者授权；task-agent 按消息队列投递、越权请求暂停等人审批。I4 的恢复规则也仍按各自的协议：成员由协调者再次唤醒即视为续做，task-agent 需 ackToken。把成员调度并入 Runner 需要先移除 `workstreamsEnabled` 单文件模式（见 P6）。
+
+### P4 单一控制面（已完成）
+
+工具定义全部归宿主所有（`workstream/workstream-tool-defs.ts`、`swarm/swarm-tool-defs.ts`），`_context` 返回调用方可见工具的完整定义与错误格式；`agent-mcp-server.cjs` 退化为纯代理，不再含任何工具知识，也不再需要 `AHA_AGENT_PLANE`。同名工具（如 `post_message`）按调用方给出不同说明。未知工具交由宿主拒绝（StartTaskSwarm 之后新增的工具无需客户端刷新即可调用）。
+
 ### U5 收尾（部分完成）
 
 已做：删除 `swarm-mcp-server.cjs` / `workstream-mcp-server.cjs` 兼容入口，测试、验收脚本与 README 统一指向 `agent-runtime/agent-mcp-server.cjs`；构建只再复制这一个 MCP server。

@@ -436,10 +436,9 @@ test('Workstream MCP tools and permissions must be declared together and have th
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const dir = join(root, 'electron', 'workstream');
   mkdirSync(dir, { recursive: true });
-  mkdirSync(join(root, 'electron', 'agent-runtime'), { recursive: true });
   const check = () => checkArchitecture({ repoRoot: root, trackedFiles: [] });
   const permissions = join(dir, 'workstream-permissions.ts');
-  writeFileSync(join(root, 'electron', 'agent-runtime', 'agent-mcp-server.cjs'), "const WORKSTREAM_TOOL_DEFS = { read: {}, 'list': {} };\nconst SWARM_TOOL_DEFS = { other: {} };");
+  writeFileSync(join(dir, 'workstream-tool-defs.ts'), "export const WORKSTREAM_TOOL_DEFS: Record<string, unknown> = { read: {}, 'list': {} };");
   assert.equal(check().ok, false);
   writeFileSync(permissions, "export const WORKSTREAM_TOOL_NAMES = ['list', 'read'] as const;");
   assert.equal(check().ok, true);

@@ -109,7 +109,9 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   `SystemWakeQueue` for every coordinating conversation, keyed by `workstreamId` for Orchestrators and
   `swarm-coordinator:<sessionId>` for plain Swarm coordinators; `control-plane.ts` + `token-table.ts`:
   the one loopback endpoint and token table, with Swarm and Workstream mounted as planes;
-  `agent-mcp-server.cjs`: the one stdio MCP server, plane chosen by `AHA_AGENT_PLANE`;
+  `agent-mcp-server.cjs`: the one stdio MCP server, a pure proxy that lists the tool definitions the
+  host serves in `_context` (`tool-defs.ts`; definitions live in `workstream/workstream-tool-defs.ts` and
+  `swarm/swarm-tool-defs.ts`, checked against `WORKSTREAM_TOOL_NAMES` by `check:arch`);
   `driver-launcher.ts`: real-CLI launch for every sub-agent; `agent-process.ts`: driver event wiring with
   one liveness rule and the resume-or-fresh start shared by the runner and Swarm members). Golden Kernel
   allowlist only; never imports `electron/swarm/` or `electron/workstream/` and never reads a store.

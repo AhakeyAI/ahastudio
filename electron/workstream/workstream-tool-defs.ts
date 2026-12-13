@@ -1,0 +1,320 @@
+import type { AgentToolDef } from '../agent-runtime/tool-defs.js';
+
+const LINK_SCHEMA = {
+  type: 'object',
+  description: 'kind: session | pr | document | url | experiment | swarm, plus its target (sessionId, prUrl, path, url, swarmSessionId) and an optional label.',
+  properties: {
+    kind: { type: 'string', enum: ['session', 'pr', 'document', 'url', 'experiment', 'swarm'] },
+    sessionId: { type: 'string' },
+    prUrl: { type: 'string' },
+    path: { type: 'string' },
+    url: { type: 'string' },
+    swarmSessionId: { type: 'string' },
+    label: { type: 'string' },
+    title: { type: 'string' },
+    state: { type: 'string', enum: ['open', 'merged', 'closed'] },
+  },
+  required: ['kind'],
+};
+
+const FIELDS_SCHEMA = { type: 'object', description: 'Structured fields (string | number | boolean | null), e.g. priority, severity, dedupeKey.' };
+const STATUS_SCHEMA = { type: 'string', enum: ['todo', 'in_progress', 'in_review', 'done', 'canceled'] };
+
+/** Workstream MCP tools (Orchestrators, sub-agents, the person): names must equal WORKSTREAM_TOOL_NAMES. */
+export const WORKSTREAM_TOOL_DEFS: Record<string, AgentToolDef> = {
+  CreateTask: {
+    description: 'Create a Workstream task (TASK-N). Listeners may only file new proposals or alerts.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        title: { type: 'string' },
+        notes: { type: 'string', description: 'Markdown spec and acceptance criteria.' },
+        status: STATUS_SCHEMA,
+        repoId: { type: 'string' },
+        executionMode: { type: 'string', enum: ['standalone', 'swarm'] },
+        deliveryTarget: { type: 'string', enum: ['local-main', 'pr-only', 'none'] },
+        stage: { type: 'string' },
+        fields: FIELDS_SCHEMA,
+        links: { type: 'array', items: LINK_SCHEMA },
+      },
+      required: ['title'],
+    },
+  },
+  ListTasks: {
+    description: 'List Workstream tasks with compact notesPreview (<= 240 chars) and pagination (default limit 50; excess done/canceled tasks fold unless statuses is specified). Use ReadTask for full notes. `unreadable` lists unreadable task files.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        statuses: { type: 'array', items: STATUS_SCHEMA },
+        repoId: { type: 'string' },
+        stage: { type: 'string' },
+        query: { type: 'string' },
+        includeDeleted: { type: 'boolean' },
+        limit: { type: 'integer', description: 'Max tasks per page (default 50, max 200).' },
+        cursor: { type: 'string', description: 'Pagination cursor from the previous response.' },
+        includeNotes: { type: 'boolean', description: 'Include full markdown notes instead of <=240-char notesPreview (default false).' },
+      },
+    },
+  },
+  ReadTask: {
+    description: 'Read one task with its notes, fields, links and landing gate.',
+    inputSchema: { type: 'object', properties: { taskId: { type: 'string' } }, required: ['taskId'] },
+  },
+  UpdateTask: {
+    description: 'Update a task. Task agents may only update their own task (never to done); listeners may only append notes, fields or links (appendNotes).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        taskId: { type: 'string' },
+        title: { type: 'string' },
+        status: STATUS_SCHEMA,
+        notes: { type: 'string', description: 'Replaces the notes.' },
+        appendNotes: { type: 'string', description: 'Appends a dated note.' },
+        stage: { type: 'string' },
+        fields: FIELDS_SCHEMA,
+        removeFields: { type: 'array', items: { type: 'string' } },
+        repoId: { type: 'string' },
+        assigneeAgentId: { type: 'string' },
+        executionMode: { type: 'string', enum: ['standalone', 'swarm'] },
+        deliveryTarget: { type: 'string', enum: ['local-main', 'pr-only', 'none'] },
+        addLinks: { type: 'array', items: LINK_SCHEMA },
+        removeLinks: { type: 'array', items: LINK_SCHEMA },
+      },
+      required: ['taskId'],
+    },
+  },
+  DeleteTask: {
+    description: 'Soft-delete a task created by mistake or a duplicate (hidden from lists; its number is never reused). Finished or abandoned work goes to done / canceled instead.',
+    inputSchema: { type: 'object', properties: { taskId: { type: 'string' } }, required: ['taskId'] },
+  },
+  SpawnAgent: {
+    description: 'Start a standalone task agent (or a read-only listener) with a brief. Returns immediately; the agent reports back with SendMessage when done or blocked. Writable code agents get their own Git worktree.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        handle: { type: 'string', description: 'Unique lowercase @handle.' },
+        brief: { type: 'string' },
+        taskId: { type: 'string' },
+        title: { type: 'string' },
+        cli: { type: 'string', description: 'codex | claude | antigravity | grok | opencode | pi' },
+        model: { type: 'string' },
+        effort: { type: 'string' },
+        repoId: { type: 'string' },
+        readOnly: { type: 'boolean' },
+        policyCap: {
+          type: 'string',
+          enum: ['read-only', 'workspace-write', 'full-auto', 'ask', 'accept-edits', 'auto', 'full-access'],
+          description: 'Lower this agent below the Workstream ceiling; never above it. Legacy tiers (read-only | workspace-write | full-auto) or permission modes (ask | accept-edits | auto | full-access); read-only also makes the agent read-only.',
+        },
+        role: { type: 'string', enum: ['task-agent', 'listener'] },
+      },
+      required: ['handle', 'brief'],
+    },
+  },
+  ListAgents: {
+    description: 'List the Workstream agents with their status, waitingOn, turnCount, pending permission requests and unknown-outcome flags.',
+    inputSchema: { type: 'object', properties: { includeArchived: { type: 'boolean' } } },
+  },
+  ReadAgentTranscript: {
+    description: 'Read a sub-agent\'s recent turns (prompts, commands, tool calls, file changes, replies) to see what it did or where it is stuck, without messaging it. Pages by turn within a 24 KiB budget. Omit turnOffset for the latest turns: the page always ends with the newest turn, and hasOlder / prevTurnOffset page backwards. With turnOffset it reads forward from that turn; follow hasMore / nextTurnOffset. Works after a restart from the saved transcript.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sessionId: { type: 'string', description: 'Agent id or @handle (task agent, listener or nested Swarm member).' },
+        turnOffset: { type: 'integer', description: '0-based first turn to read forward from (default: the latest turns that fit, ending with the newest).' },
+        limitTurns: { type: 'integer', description: 'Turns per page (default 5, max 20).' },
+        includeThinking: { type: 'boolean', description: 'Include reasoning items (default false).' },
+        maxBytes: { type: 'integer', description: 'UTF-8 byte budget for the returned turns (default and max 24576).' },
+      },
+      required: ['sessionId'],
+    },
+  },
+  InspectAgentOutcome: {
+    description: 'After a crash or a lost delivery, measure an agent\'s worktree diff and timeline and get a one-time ackToken bound to that snapshot. Never for the orchestrator itself.',
+    inputSchema: { type: 'object', properties: { sessionId: { type: 'string', description: 'Agent id or @handle.' } }, required: ['sessionId'] },
+  },
+  SendMessage: {
+    description: 'Message an agent (returns immediately). Task agents and listeners may only message the orchestrator. While an agent\'s last outcome is unknown, pass acknowledgeUnknownOutcome=<ackToken> from InspectAgentOutcome.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sessionId: { type: 'string', description: 'Agent id or @handle (use "orchestrator" to report back).' },
+        message: { type: 'string' },
+        taskId: { type: 'string', description: 'Orchestrator only: hand this idle agent another open task (binds it and moves todo to in_progress).' },
+        acknowledgeUnknownOutcome: { type: 'string' },
+        steer: { type: 'boolean', description: 'Orchestrator only: inject the message into the target sub-agent\'s running turn without interrupting it (returns delivered="steered"). If the agent is idle it starts normally; if its CLI cannot take a live steer right now the message is queued for its next turn (steerFallbackReason). delivered="steer_unknown" means it may already have arrived and was not re-sent; check with ReadAgentTranscript.' },
+      },
+      required: ['sessionId', 'message'],
+    },
+  },
+  InterruptAgent: {
+    description: 'Soft-interrupt the running turn of a sub-agent (drops its queued messages). Its conversation, worktree and credentials stay; it falls back to idle so you can redirect it with SendMessage right away. A no-op when it is idle.',
+    inputSchema: { type: 'object', properties: { sessionId: { type: 'string', description: 'Agent id or @handle.' } }, required: ['sessionId'] },
+  },
+  HandoffAgent: {
+    description: 'Hand an idle sub-agent over to another installed CLI on the same worktree and branch (e.g. its CLI hit a usage limit, keeps stalling, or lacks a capability). Uncommitted changes, task, handle and timeline are kept; the host stops the old process, waits for its OS exit, and starts the new CLI in a fresh conversation with a handoff brief (task, git status / diff --stat, last 3 turns, reason, queued messages). Interrupt a running agent first.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sessionId: { type: 'string', description: 'Agent id or @handle (task-agent or listener).' },
+        targetCli: { type: 'string', description: 'Target installed CLI id (e.g. codex | claude | antigravity | grok | opencode | pi).' },
+        model: { type: 'string', description: 'Optional model override for the target CLI.' },
+        effort: { type: 'string', description: 'Optional effort override for the target CLI.' },
+        reason: { type: 'string', description: 'Optional handoff reason / instructions for the incoming CLI (max 4000 chars).' },
+        autoStart: { type: 'boolean', description: 'Default true: immediately wake the new CLI with the host-generated handoff packet. Set false to switch CLI without starting a turn yet.' },
+        acknowledgeUnknownOutcome: { type: 'string', description: 'Optional ackToken from InspectAgentOutcome if the agent\'s last outcome was unknown.' },
+      },
+      required: ['sessionId', 'targetCli'],
+    },
+  },
+  RenameAgent: {
+    description: 'Rename a sub-agent when its responsibility changes. Refused when the person renamed it.',
+    inputSchema: {
+      type: 'object',
+      properties: { sessionId: { type: 'string' }, title: { type: 'string' } },
+      required: ['sessionId', 'title'],
+    },
+  },
+  ArchiveAgent: {
+    description: 'Archive an agent: its token is revoked and its process stopped. keepWorkspace (default true) keeps the worktree so SendMessage can revive it.',
+    inputSchema: {
+      type: 'object',
+      properties: { sessionId: { type: 'string' }, keepWorkspace: { type: 'boolean' }, force: { type: 'boolean' } },
+      required: ['sessionId'],
+    },
+  },
+  AskUser: {
+    description: 'Queue 1-4 decision questions for the person and return immediately (non-blocking). Keep working; the answer arrives as a high-priority wake.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        questions: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              header: { type: 'string', description: '<= 12 chars' },
+              question: { type: 'string' },
+              context: { type: 'string', description: 'Stakes and what you will do meanwhile.' },
+              multiSelect: { type: 'boolean' },
+              options: {
+                type: 'array',
+                items: { type: 'object', properties: { label: { type: 'string' }, description: { type: 'string' } }, required: ['label', 'description'] },
+              },
+            },
+            required: ['header', 'question', 'context', 'options'],
+          },
+        },
+        taskId: { type: 'string' },
+        replacePending: { type: 'boolean' },
+        supersedes: { type: 'array', items: { type: 'string' } },
+      },
+      required: ['questions'],
+    },
+  },
+  WithdrawAskUser: {
+    description: 'List or withdraw your pending AskUser cards. Omit askIds to list what is still pending (read-only); pass askIds to withdraw cards that are no longer needed (you found the answer, or the plan changed). Cards the person already answered or skipped are never changed and report not_found.',
+    inputSchema: {
+      type: 'object',
+      properties: { askIds: { type: 'array', items: { type: 'string' } } },
+    },
+  },
+  SpaceDoc: {
+    description: 'Shared File Space. action: list (prefix?; Orchestrator: also localMirrorDir) | read (path, offsetLine?, offsetByte?, limitLines?; reads over 24 KiB return head/tail preview, totalLines and pagination guidance; Orchestrator: also localPath) | write (path, exactly one of content / contentBase64 / filePath, mime?, expectedVersion required when the doc exists) | edit (path, oldText, newText, baseVersion?) | comment (path, body, anchorText?). filePath publishes a local file (image, PDF, ZIP, text; up to 50 MiB) from your own workspace. localMirrorDir / localPath (Orchestrator only) are a read-only copy for viewing images or PDFs with your own file tools: never edit them, always write through SpaceDoc. Sub-agents read shared docs with SpaceDoc(read).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['list', 'read', 'write', 'edit', 'comment'] },
+        path: { type: 'string' },
+        prefix: { type: 'string' },
+        offsetLine: { type: 'integer', description: '1-based start line for segmented text reads.' },
+        offsetByte: { type: 'integer', description: '0-based UTF-8 byte offset within offsetLine when continuing an oversized line.' },
+        limitLines: { type: 'integer', description: 'Max lines to return for segmented text reads.' },
+        content: { type: 'string' },
+        contentBase64: { type: 'string' },
+        filePath: { type: 'string', description: 'Absolute path of a local file to publish (write only; inside your workspace).' },
+        mime: { type: 'string', description: 'Inferred from the extension when omitted.' },
+        expectedVersion: { type: 'integer' },
+        baseVersion: { type: 'integer' },
+        oldText: { type: 'string' },
+        newText: { type: 'string' },
+        body: { type: 'string' },
+        anchorText: { type: 'string' },
+      },
+      required: ['action'],
+    },
+  },
+  StartTaskSwarm: {
+    description: 'Mount a nested Swarm team on this conversation for one complex task (no restart). Returns your coordinator instructions; the Swarm tools then work right away.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        taskId: { type: 'string' },
+        mode: { type: 'string', enum: ['swarm', 'teamwork'] },
+        objective: { type: 'string' },
+        title: { type: 'string' },
+        repoId: { type: 'string' },
+        targetBranch: { type: 'string' },
+        reason: { type: 'string', description: 'One line on why this needs a team.' },
+      },
+      required: ['objective'],
+    },
+  },
+  swarm: {
+    description: 'Nested Swarm management. action: status | add | kill | plan | approve_plan | grant | title | models | model | channel. There is no sync / land: the work of members stays in their own worktrees and the person reviews, commits and merges it in the 变更 / 工作树 tabs. approve_plan / grant: only in the turn where the person just confirmed in chat (grant also releases a paused task agent\'s request: name=<handle>, request=<id>).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['status', 'add', 'kill', 'plan', 'approve_plan', 'grant', 'title', 'models', 'model', 'channel'] },
+        request: { type: 'string' },
+        name: { type: 'string' },
+        cli: { type: 'string' },
+        brief: { type: 'string' },
+        model: { type: 'string' },
+        effort: { type: 'string' },
+        readOnly: { type: 'boolean' },
+        workspace: { type: 'string', enum: ['worktree', 'inherit'] },
+        inheritFrom: { type: 'string' },
+        policy: { type: 'string', enum: ['read-only', 'workspace-write', 'full-auto'], description: 'add: lower this member below the Swarm ceiling; read-only requires readOnly=true.' },
+        channels: { type: 'array', items: { type: 'string' } },
+        message: { type: 'string' },
+        force: { type: 'boolean' },
+        summary: { type: 'string' },
+        threads: {
+          type: 'array',
+          items: { type: 'object', properties: { title: { type: 'string' }, members: { type: 'array', items: { type: 'string' } } }, required: ['title'] },
+        },
+        inScope: { type: 'array', items: { type: 'string' } },
+        outOfScope: { type: 'array', items: { type: 'string' } },
+        acceptanceChecks: { type: 'array', items: { type: 'string' } },
+      },
+      required: ['action'],
+    },
+  },
+  post_message: {
+    description: 'Post to the nested Swarm board. @name wakes that member, #12 cites post 12.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        text: { type: 'string' }, channel: { type: 'string' }, replyTo: { type: 'integer' },
+        steer: { type: 'boolean', description: 'Coordinator only: also inject this post into the running turn of each @mentioned member (result.steered); idle or non-steerable members get it as a normal wake (result.queued); result.steerUnknown lists members that may already have it and are not woken again.' },
+      },
+      required: ['text'],
+    },
+  },
+  read_board: {
+    description: 'Read nested Swarm board history: channel ("*" for all), since, seqs, limit.',
+    inputSchema: {
+      type: 'object',
+      properties: { channel: { type: 'string' }, since: { type: 'integer' }, seqs: { type: 'array', items: { type: 'integer' } }, limit: { type: 'integer' } },
+    },
+  },
+  board_wait: {
+    description: 'Wait at no cost until a nested Swarm post after `since` concerns you.',
+    inputSchema: {
+      type: 'object',
+      properties: { since: { type: 'integer' }, channel: { type: 'string' }, mentions_only: { type: 'boolean' }, timeoutMs: { type: 'integer' } },
+      required: ['since'],
+    },
+  },
+};

@@ -441,8 +441,8 @@ export function checkArchitecture({ repoRoot, trackedFiles } = {}) {
     }
   }
 
-  // The Workstream plane of the unified agent MCP server must declare exactly WORKSTREAM_TOOL_NAMES.
-  const workstreamMcp = join(root, 'electron', 'agent-runtime', 'agent-mcp-server.cjs');
+  // The Workstream tool definitions the host serves through `_context` must declare exactly WORKSTREAM_TOOL_NAMES.
+  const workstreamMcp = join(workstreamDir, 'workstream-tool-defs.ts');
   const workstreamPermissions = join(workstreamDir, 'workstream-permissions.ts');
   if (existsSync(workstreamMcp) || existsSync(workstreamPermissions)) {
     const tools = workstreamToolNames(workstreamMcp, 'WORKSTREAM_TOOL_DEFS');

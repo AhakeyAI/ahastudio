@@ -84,33 +84,46 @@ test('one endpoint serves both planes; a token only authenticates in its own pla
   assert.equal((await post(`${server.url('workstream')}/CreateTask`, orchestrator)).status, 200);
 });
 
-test('the unified MCP server lists each plane\'s own tool definitions from AHA_AGENT_* credentials', async (t) => {
+test('the unified MCP server lists whatever tool definitions the host serves for that token', async (t) => {
   const table = new AgentTokenTable();
   const swarmTokens = table.scope('swarm');
   const wsTokens = table.scope('workstream');
+  const def = (description) => ({ description, inputSchema: { type: 'object', properties: {} } });
+  const withDefs = (mount, defs, errorFormat) => ({
+    ...mount,
+    dispatch: async (caller, tool, args) => {
+      if (tool === '_context') return { tools: Object.keys(defs), toolDefs: Object.entries(defs).map(([name, d]) => ({ name, ...d })), errorFormat };
+      if (tool === 'boom') throw new Error('refused here');
+      if (!defs[tool]) throw Object.assign(new Error(`Unknown tool: ${tool}`), { code: 'not_found' });
+      return { plane: mount.prefix, caller: caller.name, tool, args };
+    },
+    failure: (error, scrub) => ({ status: 409, body: { ok: false, code: error.code ?? 'operation_rejected', error: scrub(error.message) } }),
+  });
   const server = new AgentControlPlaneServer();
-  server.mount(plane('swarm', swarmTokens, ['swarm', 'post_message', 'read_board', 'board_wait'], /^[a-z_]+$/));
-  server.mount(plane('workstream', wsTokens, ['CreateTask', 'SendMessage', 'post_message']));
+  server.mount(withDefs(plane('swarm', swarmTokens, [], /^[a-z_]+$/), { post_message: def('Post to the shared board.'), boom: def('x') }, 'text'));
+  server.mount(withDefs(plane('workstream', wsTokens, []), { CreateTask: def('Create a task.'), post_message: def('Post to the nested Swarm board.') }, 'json'));
   await server.listen();
   t.after(() => server.close());
 
-  const member = startMcp(agentMcpEnv('swarm', { url: server.url('swarm'), token: swarmTokens.issue({ name: 'writer' }) }));
+  const member = startMcp(agentMcpEnv({ url: server.url('swarm'), token: swarmTokens.issue({ name: 'writer' }) }));
   t.after(() => member.close());
   await member.rpc('initialize', { protocolVersion: '2024-11-05' });
   const swarmTools = (await member.rpc('tools/list')).result.tools;
-  assert.deepEqual(swarmTools.map((tool) => tool.name), ['swarm', 'post_message', 'read_board', 'board_wait']);
-  assert.match(swarmTools.find((tool) => tool.name === 'post_message').description, /shared board/);
-  const unknown = (await member.rpc('tools/call', { name: 'CreateTask', arguments: {} })).result;
-  assert.equal(unknown.isError, true);
-  assert.match(unknown.content[0].text, /Unknown Swarm tool/);
+  assert.deepEqual(swarmTools.map((tool) => tool.name), ['post_message', 'boom']);
+  assert.equal(swarmTools[0].description, 'Post to the shared board.');
+  const refused = (await member.rpc('tools/call', { name: 'boom', arguments: {} })).result;
+  assert.equal(refused.isError, true);
+  assert.equal(refused.content[0].text, 'Error: refused here', 'a text-format host gets the plain message');
 
-  const orchestrator = startMcp(agentMcpEnv('workstream', { url: server.url('workstream'), token: wsTokens.issue({ name: 'orchestrator' }) }));
+  const orchestrator = startMcp(agentMcpEnv({ url: server.url('workstream'), token: wsTokens.issue({ name: 'orchestrator' }) }));
   t.after(() => orchestrator.close());
   await orchestrator.rpc('initialize', { protocolVersion: '2024-11-05' });
   const wsTools = (await orchestrator.rpc('tools/list')).result.tools;
-  assert.deepEqual(wsTools.map((tool) => tool.name), ['CreateTask', 'SendMessage', 'post_message']);
-  assert.match(wsTools.find((tool) => tool.name === 'post_message').description, /nested Swarm/);
-  const called = (await orchestrator.rpc('tools/call', { name: 'SendMessage', arguments: { message: 'x' } })).result;
-  assert.equal(called.isError, false);
+  assert.deepEqual(wsTools.map((tool) => tool.name), ['CreateTask', 'post_message']);
+  assert.equal(wsTools[1].description, 'Post to the nested Swarm board.', 'the same tool name can mean different things per caller');
+  const called = (await orchestrator.rpc('tools/call', { name: 'CreateTask', arguments: { title: 'x' } })).result;
   assert.equal(JSON.parse(called.content[0].text).plane, 'workstream');
+  const unknown = (await orchestrator.rpc('tools/call', { name: 'Nope', arguments: {} })).result;
+  assert.equal(unknown.isError, true);
+  assert.equal(JSON.parse(unknown.content[0].text).code, 'not_found', 'a json-format host keeps the code');
 });
