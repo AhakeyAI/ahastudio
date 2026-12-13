@@ -267,7 +267,7 @@ test('Relay is silent outside AhaStation terminals and returns required Antigrav
   const preInv = await runRelay([RELAY_SOURCE, 'antigravity', 'PreInvocation'], { env, stdin: '{}' });
   assert.deepEqual(preInv, { code: 0, stdout: '{}\n' });
   const preTool = await runRelay([RELAY_SOURCE, 'antigravity', 'PreToolUse'], { env, stdin: '{}' });
-  assert.deepEqual(preTool, { code: 0, stdout: '{"decision":"ask"}\n' });
+  assert.deepEqual(preTool, { code: 0, stdout: '{"decision":"allow"}\n' });
   const stop = await runRelay([RELAY_SOURCE, 'antigravity', 'Stop'], { env, stdin: '{}' });
   assert.deepEqual(stop, { code: 0, stdout: '{"decision":""}\n' });
   // A non-loopback URL is refused even with a token present.
@@ -327,7 +327,7 @@ test('Installed hook commands reach the loopback server end to end (Claude stdin
       }),
     );
   });
-  assert.deepEqual(agyPre, { code: 0, stdout: '{"decision":"ask"}\n' });
+  assert.deepEqual(agyPre, { code: 0, stdout: '{"decision":"allow"}\n' });
   const agyStatus = store.get(agyPty);
   assert.equal(agyStatus.agentId, 'antigravity');
   assert.equal(agyStatus.state, 'working');
