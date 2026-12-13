@@ -27,7 +27,7 @@ export class BrainStore {
     this.db = new BrainSnapshot<State>(join(dir, 'brain.json'),
       { version: 1, projectId, revision: 0, entries: [], isolated: false },
       (raw, backup) => decode(raw, projectId, backup))
-    if (!this.db.locked && this.journal.pending) {
+    if (!this.db.readOnly && this.journal.pending) {
       try { this.retryPurge() }
       catch { /* Keep the journal as a read/write fence until a successful retry. */ }
     }
@@ -38,8 +38,9 @@ export class BrainStore {
   }
 
   get status() {
-    if (this.retired || !this.bindingCurrent() || this.db.locked) return 'read_only'
+    if (this.retired || !this.bindingCurrent() || this.db.readOnly) return 'read_only'
     if (this.journal.pending) return 'purge_pending'
+    if (this.db.locked) return 'read_only'
     return this.db.data.isolated ? 'isolated' : 'ready'
   }
 
@@ -88,7 +89,7 @@ export class BrainStore {
       (e.expiresAt === undefined || now < e.expiresAt) && applies(e.scope, context)))
   }
 
-  private insert(items: Candidate[], proposedBy: string, batchId?: string) {
+  private insert(items: Candidate[], proposedBy: string, batchId?: string, activeOnly = false) {
     this.writable()
     if (!items.length || items.length > 100) throw new Error('brain_batch_size')
     const now = this.clock()
@@ -104,7 +105,8 @@ export class BrainStore {
       // Neither seed extraction nor an agent can grant its own ranking.
       const data = { ...result.data, hardConstraint: false, alwaysOn: false, priority: 0 }
       assertClean([data, proposedBy], secrets)
-      const duplicate = entries.find(e => e.status !== 'superseded' &&
+      const duplicate = entries.find(e =>
+        (activeOnly ? (e.status === 'pending' || e.status === 'confirmed') : e.status !== 'superseded') &&
         e.sourceId === data.sourceId && e.sourceType === data.sourceType && e.expiresAt === data.expiresAt &&
         e.body === data.body && e.title === data.title && e.kind === data.kind &&
         e.priority === data.priority && e.alwaysOn === data.alwaysOn && e.hardConstraint === data.hardConstraint &&
@@ -131,8 +133,8 @@ export class BrainStore {
     checkPerson(person, this.projectId, this.clock(), this.db.data.recoveredAt)
     this.writable()
     claimSubmission(this.root, person)
-    return this.propose({ kind: 'decision', title, body, scope: {}, sourceType: 'person',
-      sourceId: person.sessionId, tags: [], evidenceRefs: [] }, 'person')
+    return this.insert([{ kind: 'decision', title, body, scope: {}, sourceType: 'person',
+      sourceId: person.sessionId, tags: [], evidenceRefs: [] }], 'person', undefined, true)[0]!
   }
 
   seed(person: Submission, items: Candidate[]) {
@@ -185,6 +187,9 @@ export class BrainStore {
       } else if (op.action === 'scope') {
         if (!applies(e.scope, op.scope)) throw new Error('brain_preview_required')
         patch = { scope: op.scope }
+      } else if (op.action === 'verify') {
+        if (!e.evidenceRefs.length || op.digests.length !== e.evidenceRefs.length) throw new Error('brain_invalid_change')
+        patch = { evidenceRefs: e.evidenceRefs.map((ref, i) => ({ ...ref, digest: op.digests[i]! })) }
       } else if (op.action === 'edit') patch = { body: op.body }
       else patch = { status: 'revoked' }
     }
@@ -247,5 +252,6 @@ export class BrainStore {
         this.journal.finish(this.db)
         break
     }
+    return op.action
   }
 }

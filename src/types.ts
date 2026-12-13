@@ -416,10 +416,12 @@ export interface BrainReceipt {
   text: string;
   confirm?: string;
   batch?: { id: string; items: { id: string; label: string }[] };
+  cleared?: boolean;
 }
 
 export interface VibeMeetApi {
   brainCommand?: (opts: { target: BrainTarget; text: string }) => Promise<({ ok: true } & BrainReceipt) | { ok: false; error: string }>;
+  onBrainInvalidate?: (cb: () => void) => () => void;
   pickCwd: () => Promise<string | null>;
   pickFolder?: (defaultPath?: string) => Promise<string | null>;
   listDir: (path: string | null, showHidden?: boolean) => Promise<ListDirResult>;

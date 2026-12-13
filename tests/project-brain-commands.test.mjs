@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 import electron from 'electron'
 import { BrainCommands } from '../dist-electron/project-brain/commands.js'
+import { BrainProjects } from '../dist-electron/project-brain/projects.js'
 import { collectSeeds, verifyEvidence } from '../dist-electron/project-brain/evidence.js'
 import { registerBrainIpc } from '../dist-electron/ipc/project-brain.js'
 
@@ -201,4 +202,77 @@ test('E5/E9: IPC derives identity from the host, rejects forged authority and ne
   assert.equal((await member('/brain list')).ok, false)
   dispose()
   assert.equal(removed, 'project-brain:command')
+})
+
+test('review: seeds capture current HEAD baseline, skip deleted paths, and support /brain verify re-baselining', async t => {
+  const { root, cwd, run, git } = fixture(t)
+  writeFileSync(join(cwd, 'removed.ts'), 'export const old = 1\n')
+  git('add', 'removed.ts')
+  git('commit', '-qm', 'feat: add removed file')
+  rmSync(join(cwd, 'removed.ts'))
+  writeFileSync(join(cwd, 'a.ts'), 'const auto = true\nconst evolved = 2\n')
+  git('add', '-A')
+  git('commit', '-qm', 'refactor: evolve a.ts and remove old file')
+  const { batch } = await run('seed')
+  assert.ok(!batch.items.some(e => e.label.includes('removed.ts')))
+  const autoItem = batch.items.find(e => e.label.includes('Auto'))
+  assert.ok(autoItem)
+  const preview = await run('select ' + batch.id + ' ' + autoItem.id)
+  await run('confirm ' + preview.confirm)
+  const initialShow = await run('show ' + autoItem.id)
+  assert.match(initialShow.text, /依据已核对/)
+  assert.match((await run('list', 'member')).text, /Auto/)
+  writeFileSync(join(cwd, 'a.ts'), 'const auto = true\nconst evolved = 3\n')
+  git('add', 'a.ts')
+  git('commit', '-qm', 'feat: further evolve a.ts')
+  assert.match((await run('show ' + autoItem.id)).text, /待复核/)
+  await assert.rejects(run('show ' + autoItem.id, 'member'))
+  await run('verify ' + autoItem.id + '@r2')
+  assert.match((await run('show ' + autoItem.id)).text, /依据已核对/)
+  assert.match((await run('show ' + autoItem.id, 'member')).text, /依据已核对/)
+  for (const bad of ['show', 'show ' + autoItem.id + '@r3', 'history', 'history ' + autoItem.id + '@r3', 'purge', 'purge ' + autoItem.id + '@r3']) {
+    await assert.rejects(run(bad), /brain_usage/)
+  }
+  const shared = new BrainProjects(root, { secrets: () => [] })
+  const sharedCommands = new BrainCommands(shared, { secrets: () => [] }, async () => [])
+  const viaShared = await sharedCommands.run(() => ({ sessionId: 's2', role: 'direct', cwd }), '/brain show ' + autoItem.id)
+  assert.match(viaShared.text, /Auto/)
+})
+
+test('review: IPC broadcasts project-brain:invalidate on revoke and purge with shared BrainProjects', async t => {
+  const { root, cwd } = fixture(t)
+  const original = electron.ipcMain.handle
+  const remove = electron.ipcMain.removeHandler
+  let invoke
+  const sent = []
+  electron.ipcMain.handle = (_channel, fn) => { invoke = fn }
+  electron.ipcMain.removeHandler = () => {}
+  t.after(() => { electron.ipcMain.handle = original; electron.ipcMain.removeHandler = remove })
+  const projects = new BrainProjects(root, { secrets: () => [] })
+  const dispose = registerBrainIpc({
+    liveWindow: () => ({
+      isDestroyed: () => false,
+      webContents: { id: 7, isDestroyed: () => false, send: channel => sent.push(channel) },
+    }),
+  }, {
+    projects, sessions: { list: () => [{ id: 's', cwd, sessionRole: 'direct', status: 'idle' }] },
+    secrets: () => [], swarm: { ownerOf: () => null, getMember: () => undefined, isSessionReadOnly: () => false },
+  })
+  const call = text => invoke({ sender: { id: 7 } }, { target: { kind: 'session', id: 's' }, text })
+  const proposed = await call('/brain propose D9 | reason')
+  const id = proposed.text.match(/approve ([a-f0-9-]+)@r1/)[1]
+  await new Promise(resolve => setTimeout(resolve, 10))
+  assert.ok((await call('/brain approve ' + id + '@r1')).ok)
+  assert.equal(sent.length, 0)
+  await new Promise(resolve => setTimeout(resolve, 10))
+  const revoked = await call('/brain revoke ' + id + '@r2')
+  assert.equal(revoked.cleared, true)
+  assert.deepEqual(sent, ['project-brain:invalidate'])
+  await new Promise(resolve => setTimeout(resolve, 10))
+  const purge = await call('/brain purge ' + id)
+  await new Promise(resolve => setTimeout(resolve, 10))
+  const purged = await call('/brain confirm ' + purge.confirm)
+  assert.equal(purged.cleared, true)
+  assert.deepEqual(sent, ['project-brain:invalidate', 'project-brain:invalidate'])
+  dispose()
 })

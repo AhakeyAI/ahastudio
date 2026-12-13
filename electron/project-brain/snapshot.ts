@@ -13,7 +13,8 @@ function fingerprint(file: string) {
 export class BrainSnapshot<T extends { version: 1; revision: number }> {
   private readonly repo: VersionedSnapshotRepository<T>
   private state: T
-  private failed = false
+  private writeFailed = false
+  private externalLock = false
 
   private stamp: string
   constructor(private readonly file: string, empty: T, decode: (value: unknown, backup: boolean) => T) {
@@ -30,29 +31,33 @@ export class BrainSnapshot<T extends { version: 1; revision: number }> {
       catch { throw new Error('brain_snapshot_invalid') }
     })
     this.stamp = fingerprint(file)
-    this.failed = this.repo.getPersistenceHealth().status === 'write_failed'
+    this.writeFailed = this.repo.getPersistenceHealth().status === 'write_failed'
   }
 
   get data(): Readonly<T> { return this.state }
+  get readOnly() {
+    if (this.externalLock || this.repo.isReadOnly()) return true
+    try { this.externalLock = fingerprint(this.file) !== this.stamp }
+    catch { this.externalLock = true }
+    return this.externalLock
+  }
   get locked() {
-    if (this.failed || this.repo.isReadOnly()) return true
-    try { this.failed = fingerprint(this.file) !== this.stamp }
-    catch { this.failed = true }
-    return this.failed
+    return this.writeFailed || this.readOnly
   }
 
-  write(next: T) {
-    if (this.locked) throw new Error('brain_read_only')
+  write(next: T, options?: { allowRetry?: boolean }) {
+    if (this.readOnly || (this.writeFailed && !options?.allowRetry)) throw new Error('brain_read_only')
     if (next.revision !== this.state.revision + 1) throw new Error('brain_stale')
     const previous = this.state
     this.state = next
     try {
       this.repo.flushSync()
       this.stamp = fingerprint(this.file)
+      this.writeFailed = false
     }
     catch (error) {
       this.state = previous
-      this.failed = true
+      this.writeFailed = true
       throw error
     }
   }

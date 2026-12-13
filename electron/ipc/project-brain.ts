@@ -5,6 +5,7 @@ import { inspectGitRepo } from '../git/git-service.js'
 import type { AgentSessionManager } from '../orchestration/agent-session-manager.js'
 import type { SwarmRepository } from '../swarm/swarm-store.js'
 import { BrainCommands, type BrainSession } from '../project-brain/commands.js'
+import type { BrainProjects } from '../project-brain/projects.js'
 import type { IpcContext } from './context.js'
 import { handleSecure, mainWindowSenderPolicy } from './validators.js'
 
@@ -51,10 +52,11 @@ const errors: Record<string, string> = {
   brain_purge_pending: '清除尚未完成，请用 /brain retry 重试。',
   brain_relink_conflict: '目标项目有冲突，不能重绑。',
   brain_history_unavailable: '无法读取 Git 历史，请检查仓库是否有提交。',
+  brain_evidence_unverifiable: '当前分支或工作树证据不满足核验条件（提交不在历史、文件缺失、符号缺失或任务异常），无法更新基线。',
 }
 
 export function registerBrainIpc(ctx: IpcContext, deps: {
-  root: string; sessions: Pick<AgentSessionManager, 'list'>; swarm: SwarmRepository; secrets: () => readonly string[]
+  root?: string; projects?: BrainProjects; sessions: Pick<AgentSessionManager, 'list'>; swarm: SwarmRepository; secrets: () => readonly string[]
 }) {
   const ws = ctx.workstreamService
   function resolve(target: z.infer<typeof input>['target']): BrainSession {
@@ -84,7 +86,13 @@ export function registerBrainIpc(ctx: IpcContext, deps: {
     return { sessionId: member.id, role: 'member', cwd: member.worktreePath ?? member.cwd,
       workstreamId: workstreamId ?? undefined, task: agent?.taskId ?? undefined }
   }
-  const commands = new BrainCommands(deps.root, { secrets: deps.secrets }, async (session, commonDir) => {
+  const notifyInvalidated = () => {
+    const win = ctx.liveWindow()
+    if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) {
+      win.webContents.send('project-brain:invalidate')
+    }
+  }
+  const commands = new BrainCommands(deps.projects ?? deps.root!, { secrets: deps.secrets }, async (session, commonDir) => {
     if (!ws || !session.workstreamId) return []
     const owner = ws.store.getWorkstream(session.workstreamId)
     if (!owner) return []
@@ -99,7 +107,7 @@ export function registerBrainIpc(ctx: IpcContext, deps: {
       }))
     }
     return []
-  })
+  }, notifyInvalidated)
   handleSecure('project-brain:command', {
     authorize: mainWindowSenderPolicy(() => ctx.liveWindow()?.webContents.id ?? null), schema: input,
     handler: async ({ target, text }) => {

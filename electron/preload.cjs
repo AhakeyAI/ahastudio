@@ -230,6 +230,11 @@ const api = {
     },
   },
   brainCommand: (opts) => ipcRenderer.invoke('project-brain:command', opts),
+  onBrainInvalidate: (cb) => {
+    const listener = () => cb();
+    ipcRenderer.on('project-brain:invalidate', listener);
+    return () => ipcRenderer.removeListener('project-brain:invalidate', listener);
+  },
   workstream: {
     snapshot: (opts) => ipcRenderer.invoke('workstream:snapshot', opts || {}),
     setActive: (opts) => ipcRenderer.invoke('workstream:set-active', opts),

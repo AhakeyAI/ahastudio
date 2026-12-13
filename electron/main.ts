@@ -860,9 +860,15 @@ app.whenReady().then(async () => {
     },
   });
   agentSessionsIpcRef = agentSessionsIpc;
-  const { registerBrainIpc } = await import('./ipc/project-brain.js');
+  const [{ BrainProjects }, { registerBrainIpc }] = await Promise.all([
+    import('./project-brain/projects.js'),
+    import('./ipc/project-brain.js'),
+  ]);
+  const brainProjects = new BrainProjects(join(app.getPath('userData'), 'project-brain'), {
+    secrets: () => agentTokens.redactionSecrets(),
+  });
   const disposeBrain = registerBrainIpc(ipcCtx, {
-    root: join(app.getPath('userData'), 'project-brain'), sessions: agentSessions,
+    projects: brainProjects, sessions: agentSessions,
     swarm: swarmStore, secrets: () => agentTokens.redactionSecrets(),
   });
   stopCodexWorkersOnQuit = () => {

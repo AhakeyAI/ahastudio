@@ -23,7 +23,7 @@ export class PurgeJournal {
     const state = db.data
     const primary = join(this.dir, 'brain.json')
     if (!existsSync(primary) || state.entries.some(e => e.id === id)) {
-      db.write({ ...state, revision: state.revision + 1, entries: state.entries.filter(e => e.id !== id) })
+      db.write({ ...state, revision: state.revision + 1, entries: state.entries.filter(e => e.id !== id) }, { allowRetry: true })
     }
     const clean = readFileSync(primary, 'utf8')
     const persisted: State = JSON.parse(clean)

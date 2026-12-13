@@ -482,3 +482,46 @@ test('E7: credential detection rejects special-character values and keeps code-l
     assert.ok(b.propose(draft(body), 'worker'), body)
   }
 })
+
+test('review: person can re-propose after reject or revoke while keeping agent dedupe', t => {
+  const { open, person } = fixture(t)
+  const b = open()
+  const first = b.proposeDecision(person(), 'No Tailwind', 'Keep plain CSS')
+  assert.equal(b.proposeDecision(person(), 'No Tailwind', 'Keep plain CSS'), first)
+  b.change(person(), { action: 'reject', id: first, revision: 1 })
+  const second = b.proposeDecision(person(), 'No Tailwind', 'Keep plain CSS')
+  assert.notEqual(second, first)
+  b.change(person(), { action: 'approve', id: second, revision: 1 })
+  b.change(person(), { action: 'revoke', id: second, revision: 2 })
+  const third = b.proposeDecision(person(), 'No Tailwind', 'Keep plain CSS')
+  assert.notEqual(third, second)
+  assert.equal(b.history(third).at(-1).status, 'pending')
+  const agentId = b.propose(draft('agent idea'), 'worker')
+  b.change(person(), { action: 'reject', id: agentId, revision: 1 })
+  assert.equal(b.propose(draft('agent idea'), 'worker'), agentId)
+})
+
+test('review: transient primary write failure during purge stays purge_pending and recovers via retryPurge', t => {
+  const { open, person, file } = fixture(t)
+  const b = open()
+  const id = b.propose(draft('sensitive rationale'), 'worker')
+  const keep = b.propose(draft('keep me'), 'worker')
+  const { code } = b.preview(person(), { action: 'purge', id, revision: 1 })
+  const origFlush = b.db.repo.flushSync.bind(b.db.repo)
+  let failOnce = true
+  b.db.repo.flushSync = () => {
+    if (failOnce) {
+      failOnce = false
+      throw new Error('EBUSY')
+    }
+    return origFlush()
+  }
+  assert.throws(() => b.confirm(person(), code), /EBUSY/)
+  assert.equal(b.status, 'purge_pending')
+  assert.deepEqual(b.history(keep), [])
+  b.retryPurge()
+  assert.equal(b.status, 'ready')
+  assert.deepEqual(b.history(id), [])
+  assert.equal(b.history(keep).length, 1)
+  assert.ok(!readFileSync(file, 'utf8').includes('sensitive rationale'))
+})

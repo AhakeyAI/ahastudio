@@ -61,11 +61,20 @@ export async function verifyEvidence(root: string, entry: Entry, tasks: TaskFact
       } else {
         mark('verified', tag + ' 已在当前分支历史中')
         const original = await trackedText(root, ref.commit, ref.path)
-        const current = await currentText(root, ref.path)
-        if (original === null) mark('unknown', '无法读取提交中的文件')
-        else if (hash(current) !== hash(original) || (ref.digest && ref.digest !== hash(current)) ||
-                 (ref.symbol && !current.includes(ref.symbol))) mark('review', '当前文件或符号与证据不符，需复核')
-        else mark('verified', '当前文件与提交一致，未验证运行行为')
+        if (original === null) {
+          mark('unknown', '无法读取提交中的文件')
+        } else {
+          const current = await currentText(root, ref.path)
+          const currentDigest = hash(current)
+          const expectedDigest = ref.digest ?? hash(original)
+          if (currentDigest !== expectedDigest || (ref.symbol && !current.includes(ref.symbol))) {
+            mark('review', '当前文件或符号与核验基线不符，需复核')
+          } else {
+            mark('verified', currentDigest === hash(original)
+              ? '当前文件与提交一致，未验证运行行为'
+              : '当前文件与已核验基线一致，未验证运行行为')
+          }
+        }
       }
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === 'ENOENT') mark('review', tag + ' 当前文件已删除')
@@ -80,10 +89,32 @@ export async function verifyEvidence(root: string, entry: Entry, tasks: TaskFact
   return result
 }
 
+// Re-baseline an existing confirmed entry against the current checkout without altering its anchors.
+export async function captureBaseline(root: string, entry: Entry, tasks: TaskFact[]): Promise<string[]> {
+  if (!entry.evidenceRefs.length) throw new Error('brain_invalid_change')
+  const digests: string[] = []
+  for (const ref of entry.evidenceRefs) {
+    const history = await git(root, ['merge-base', '--is-ancestor', ref.commit, 'HEAD'])
+    if (history.exitCode !== 0) throw new Error('brain_evidence_unverifiable')
+    const original = await trackedText(root, ref.commit, ref.path)
+    if (original === null) throw new Error('brain_evidence_unverifiable')
+    let current: string
+    try { current = await currentText(root, ref.path) }
+    catch { throw new Error('brain_evidence_unverifiable') }
+    if (ref.symbol && !current.includes(ref.symbol)) throw new Error('brain_evidence_unverifiable')
+    if (ref.task) {
+      const fact = tasks.find(t => t.key === ref.task)
+      if (!fact || fact.status === 'canceled') throw new Error('brain_evidence_unverifiable')
+    }
+    digests.push(hash(current))
+  }
+  return digests
+}
+
 // Bound collection to committed metadata. Never ingest task notes, diff bodies or untracked files.
 export async function collectSeeds(root: string, tasks: TaskFact[], secrets: readonly string[]) {
-  const log = await git(root, ['log', '-48', '--no-show-signature', '--first-parent', '--diff-merges=first-parent', '--no-renames',
-    '--name-only', '-z', '--format=%x00%H%x00%s', 'HEAD'])
+  const log = await git(root, ['log', '-48', '--no-show-signature', '--first-parent', '--diff-merges=first-parent',
+    '--diff-filter=ACMRT', '--no-renames', '--name-only', '-z', '--format=%x00%H%x00%s', 'HEAD'])
   if (log.exitCode !== 0 || log.truncated) throw new Error('brain_history_unavailable')
   const items: Candidate[] = []
   let skipped = 0
@@ -96,22 +127,41 @@ export async function collectSeeds(root: string, tasks: TaskFact[], secrets: rea
     skipped++
   }
   const commits = log.stdout.split(/\0(?=[0-9a-f]{40}(?:[0-9a-f]{24})?\0)/)
+  const head = commits[1]?.split('\0')[0]
+  const headCache = new Map<string, string | null>()
+  async function readHead(path: string) {
+    if (!head) return null
+    if (!headCache.has(path)) headCache.set(path, await trackedText(root, head, path))
+    return headCache.get(path)!
+  }
   for (const record of commits) {
     const [commit, raw, ...files] = record.split('\0')
     if (!commit || !raw) continue
     const title = raw.trim().slice(0, 196)
     const paths = files.map(p => p.replace(/^\n/, '')).filter(p => safePath(p) && !/(^|\/)(?:setup-notes\/|AGENTS\.md$|README\b)/i.test(p))
-    const path = paths.find(p => code.test(p) && !/(^|\/)(tests?|fixtures)\//.test(p)) ??
-      paths.find(p => document.test(p)) ?? paths.find(p => code.test(p))
-    if (!path) { skipped++; continue }
+    const ranked = [
+      ...paths.filter(p => code.test(p) && !/(^|\/)(tests?|fixtures)\//.test(p)),
+      ...paths.filter(p => document.test(p)),
+      ...paths.filter(p => code.test(p) && /(^|\/)(tests?|fixtures)\//.test(p)),
+    ]
+    let path: string | undefined
+    let baseline: string | null = null
+    for (const candidate of ranked.slice(0, 6)) {
+      const text = await readHead(candidate)
+      if (text !== null) {
+        path = candidate
+        baseline = text
+        break
+      }
+    }
+    if (!path || baseline === null) { skipped++; continue }
     const matches: string[] = title.match(/\bTASK-\d+\b/g) ?? []
     const task = tasks.find(t => matches.includes(t.id))
     const tags = /permission|auto[_ -]?(?:review|mode|first)|权限/i.test(title) ? ['权限', 'Auto'] : []
     add({ title, kind: 'pointer', body: '历史变更线索 · ' + title, sourceType: task ? 'task' : 'git',
       sourceId: task?.key ?? commit, scope: {}, tags,
-      evidenceRefs: [{ commit, path, ...(task ? { task: task.key } : {}) }] })
+      evidenceRefs: [{ commit, path, digest: hash(baseline), ...(task ? { task: task.key } : {}) }] })
   }
-  const head = commits[1]?.split('\0')[0]
   if (head) {
     // Task numbers repeat across workstreams. Only use host-scoped tasks with a tracked repo link.
     const linked = tasks.filter(t => t.paths?.length && !items.some(i => i.sourceId === t.key)).slice(-12)
@@ -119,7 +169,7 @@ export async function collectSeeds(root: string, tasks: TaskFact[], secrets: rea
       const path = task.paths?.find(p => safePath(p) && (code.test(p) || document.test(p)) &&
         !/(^|\/)(?:setup-notes\/|AGENTS\.md$|README\b)/i.test(p))
       if (!path) { skipped++; continue }
-      const text = await trackedText(root, head, path)
+      const text = await readHead(path)
       if (!text) { skipped++; continue }
       add({ title: task.title.slice(0, 196), kind: 'pointer', body: task.id + ' · ' + task.title,
         sourceType: 'task', sourceId: task.key, scope: {}, tags: [task.id],
@@ -127,7 +177,7 @@ export async function collectSeeds(root: string, tasks: TaskFact[], secrets: rea
     }
     const docs = await git(root, ['ls-tree', '-r', '-z', '--name-only', head, '--', 'docs', 'adr'])
     for (const path of docs.stdout.split('\0').filter(p => safePath(p) && document.test(p)).slice(0, 8)) {
-      const text = await trackedText(root, head, path)
+      const text = await readHead(path)
       const excerpt = text?.split(/\r?\n/).find(line =>
         /^(?:[-*# ]*)(?:决策|取舍|否决|原因|理由|Decision|Rationale|Rejected)\s*[:： ]/i.test(line) && line.length > 12)
       if (!text || !excerpt || /AGENTS\.md/i.test(excerpt)) { skipped++; continue }

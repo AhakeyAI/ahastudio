@@ -1,12 +1,42 @@
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { BrainReceipt, BrainTarget } from '../../types'
 import './brain-receipt.css'
+
+type ReceiptEntry = { clear: () => void; isBusy: () => boolean }
+const mountedReceipts = new Set<ReceiptEntry>()
+let detachInvalidation: (() => void) | null = null
+
+function clearReceipts(except?: ReceiptEntry) {
+  for (const entry of mountedReceipts) {
+    if (entry !== except && !entry.isBusy()) entry.clear()
+  }
+}
+
+function attachReceipt(entry: ReceiptEntry) {
+  mountedReceipts.add(entry)
+  if (!detachInvalidation && typeof window !== 'undefined' && window.vibeMeet?.onBrainInvalidate) {
+    detachInvalidation = window.vibeMeet.onBrainInvalidate(() => clearReceipts())
+  }
+  return () => {
+    mountedReceipts.delete(entry)
+    if (!mountedReceipts.size && detachInvalidation) {
+      detachInvalidation()
+      detachInvalidation = null
+    }
+  }
+}
 
 // Deliberately separate from the persisted timeline, markdown, and provider messages.
 export function useBrainReceipt(target: BrainTarget | null) {
   const owner = JSON.stringify(target)
   const [result, setResult] = useState<{ owner: string; value: BrainReceipt } | null>(null)
   const busy = useRef(false)
+  const entryRef = useRef<ReceiptEntry | null>(null)
+  useEffect(() => {
+    const entry: ReceiptEntry = { clear: () => setResult(null), isBusy: () => busy.current }
+    entryRef.current = entry
+    return attachReceipt(entry)
+  }, [])
   const run = async (text: string) => {
     if (busy.current) return false
     busy.current = true
@@ -16,6 +46,7 @@ export function useBrainReceipt(target: BrainTarget | null) {
     try {
       const response = target && await window.vibeMeet?.brainCommand?.({ target, text })
       if (response?.ok) {
+        if (response.cleared) clearReceipts(entryRef.current ?? undefined)
         setResult({ owner, value: response })
         return true
       }

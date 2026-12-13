@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
 import { inspectGitRepo } from '../git/git-service.js'
 import { type BrainOptions, type Submission } from './authority.js'
-import { collectSeeds, verifyEvidence, type TaskFact } from './evidence.js'
+import { captureBaseline, collectSeeds, verifyEvidence, type TaskFact } from './evidence.js'
 import { assertClean, type Entry, type HighImpact, type Scope } from './model.js'
 import { BrainProjects } from './projects.js'
 
@@ -17,12 +17,13 @@ export interface BrainReceipt {
   text: string
   batch?: { id: string; items: { id: string; label: string }[] }
   confirm?: string
+  cleared?: boolean
 }
 const help = [
   '项目记忆 · /brain seed 从当前仓库提取候选（仅本人确认后生效）',
   '/brain propose 标题 | 取舍理由 · 仅创建待审决策，请勿重复 AGENTS.md 通用规则',
   '/brain list active|pending|all · /brain show <id> · /brain history <id>',
-  '/brain approve|reject|revoke <id>@r<修订号> · /brain edit <id>@r<修订号> <新正文>',
+  '/brain approve|reject|revoke|verify <id>@r<修订号> · /brain edit <id>@r<修订号> <新正文>',
   '/brain scope <id>@r<修订号> project 或 branch=main platform=win32 task=TASK-1',
   '/brain rank <id>@r<修订号> <硬约束 0/1> <常驻 0/1> <优先级 0–100>',
   '/brain batch <批次> · /brain select <批次> <勾选的 ID 或 none> · /brain confirm <预览码>',
@@ -30,6 +31,10 @@ const help = [
   '/brain recover · /brain recover registry',
 ].join('\n')
 const usage = () => { throw new Error('brain_usage') }
+const uuidArg = (text: string) => {
+  if (!z.uuid().safeParse(text).success) return usage()
+  return text
+}
 const target = (text: string) => {
   const m = /^([a-f0-9-]+)@r([1-9]\d*)$/i.exec(text)
   if (!m || !z.uuid().safeParse(m[1]).success) return usage()
@@ -62,8 +67,13 @@ function safeReceipt(receipt: BrainReceipt, options: BrainOptions) {
 // The IPC adapter supplies the identity resolver. No model tool can manufacture a submission.
 export class BrainCommands {
   private projects?: BrainProjects
-  constructor(private readonly root: string, private readonly options: BrainOptions,
-    private readonly tasks: (session: BrainSession, commonDir: string) => Promise<TaskFact[]>) {}
+  private readonly root?: string
+  constructor(projectsOrRoot: BrainProjects | string, private readonly options: BrainOptions,
+    private readonly tasks: (session: BrainSession, commonDir: string) => Promise<TaskFact[]>,
+    private readonly onInvalidate?: () => void) {
+    if (typeof projectsOrRoot === 'string') this.root = projectsOrRoot
+    else this.projects = projectsOrRoot
+  }
 
   async run(resolve: () => BrainSession, text: string): Promise<BrainReceipt> {
     const submittedAt = (this.options.clock ?? Date.now)()
@@ -80,7 +90,7 @@ export class BrainCommands {
     const member = role === 'member'
     if (member && !['list', 'show', 'help'].includes(action)) throw new Error('brain_member_read_only')
     if (action === 'help') return { text: member ? '/brain list · /brain show <id>' : help }
-    const projects = this.projects ??= new BrainProjects(this.root, this.options)
+    const projects = this.projects ??= new BrainProjects(this.root!, this.options)
     const person = (projectId: string): Submission => {
       current()
       if (role === 'member') throw new Error('brain_member_read_only')
@@ -90,11 +100,15 @@ export class BrainCommands {
       current()
       return safeReceipt({ text, ...extra }, this.options)
     }
+    const invalidate = () => {
+      this.onInvalidate?.()
+      return { cleared: true } as const
+    }
     const route = action === 'confirm' ? projects.confirmationRoute(sessionId, args) : undefined
     if (route && route.kind !== 'store') {
       if (route.kind === 'registry') projects.confirmRecovery(person(route.projectId), args)
       else await projects.confirmRelink(person(route.projectId), cwd, args)
-      return receipt('已更新本机项目绑定。')
+      return receipt('已更新本机项目绑定。', invalidate())
     }
     if (action === 'recover' && args === 'registry') {
       // Recovery must work before the current directory can resolve to a project.
@@ -117,13 +131,13 @@ export class BrainCommands {
     const store = await projects.open(cwd, !member)
     current()
     if (!store) throw new Error('brain_unbound')
+    if (store.status === 'read_only') throw new Error('brain_read_only')
     if (action === 'retry' && !args) {
       if (store.status !== 'purge_pending') return receipt('没有待续清的操作。')
-      store.retryPurge()
-      return receipt('已完成续清。')
+      try { store.retryPurge() } finally { this.onInvalidate?.() }
+      return receipt('已完成续清。', { cleared: true })
     }
     if (store.status === 'purge_pending') throw new Error('brain_purge_pending')
-    if (store.status === 'read_only') throw new Error('brain_read_only')
     const context = { branch: repo.branch ?? undefined, platform: process.platform, task: session.task }
     const tasks = () => this.tasks(session, repo.commonDir!)
     const ensureBound = async () => {
@@ -174,7 +188,8 @@ export class BrainCommands {
         (lines.join('\n\n') || '没有匹配的条目。') + (rows.length > lines.length ? '\n仅展示部分结果。' : ''))
     }
     if (action === 'history' || action === 'show') {
-      const entries = member ? store.eligible(context).filter(e => e.id === args) : store.history(args)
+      const id = uuidArg(args)
+      const entries = member ? store.eligible(context).filter(e => e.id === id) : store.history(id)
       const e = entries.at(-1)
       if (!e) throw new Error('brain_missing')
       if (action === 'history') return receipt(entries.slice(-20).map(detail).join('\n\n'))
@@ -203,17 +218,35 @@ export class BrainCommands {
     }
     if (action === 'recover' && !args) return preview({ action: 'recover' })
     if (action === 'confirm') {
-      store.confirm(user, args)
-      return receipt('已确认并保存。')
+      let confirmed: HighImpact['action']
+      try {
+        confirmed = store.confirm(user, args)
+      } catch (error) {
+        if ((store.status as string) === 'purge_pending') this.onInvalidate?.()
+        throw error
+      }
+      return receipt('已确认并保存。', confirmed === 'purge' || confirmed === 'recover' ? invalidate() : undefined)
     }
     if (action === 'select' && rest.length) return preview({ action: 'batch', batchId: key, selected: rest.join(' ') === 'none' ? [] : rest })
     if (action === 'purge') {
-      const e = store.history(args).at(-1)
+      const e = store.history(uuidArg(args)).at(-1)
       if (!e) throw new Error('brain_missing')
       return preview({ action: 'purge', id: e.id, revision: e.revision })
     }
     const ref = target(key)
-    if ((action === 'approve' || action === 'reject' || action === 'revoke') && !rest.length) store.change(user, { action, ...ref })
+    if (action === 'verify' && !rest.length) {
+      const e = store.history(ref.id).at(-1)
+      if (!e || e.revision !== ref.revision) throw new Error('brain_stale')
+      if (e.status !== 'confirmed') throw new Error('brain_confirmed_required')
+      const digests = await captureBaseline(repo.rootPath, e, await tasks())
+      await ensureBound()
+      store.change(user, { action: 'verify', ...ref, digests })
+      return receipt('已更新核验基线 · ' + ref.id + '@r' + (ref.revision + 1))
+    }
+    if ((action === 'approve' || action === 'reject' || action === 'revoke') && !rest.length) {
+      store.change(user, { action, ...ref })
+      return receipt('已保存 · ' + ref.id + '@r' + (ref.revision + 1), action === 'revoke' ? invalidate() : undefined)
+    }
     else if (action === 'edit' && rest.length) store.change(user, { action, ...ref, body: args.slice(key.length).trim() })
     else if (action === 'scope' || action === 'rank') {
       if (action === 'rank' && !/^[01] [01] (?:100|\d{1,2})$/.test(rest.join(' '))) return usage()
