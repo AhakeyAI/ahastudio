@@ -101,6 +101,13 @@ Workstream 快照升版本：`SwarmSession` → Workstream 下的协作组，`Sw
 
 刻意保留的差异（调度策略，而非机制）：Swarm 成员按看板唤醒序号投递、无人值守地自动拒绝越权请求并交协调者授权；task-agent 按消息队列投递、越权请求暂停等人审批。I4 的恢复规则也仍按各自的协议：成员由协调者再次唤醒即视为续做，task-agent 需 ackToken。把成员调度并入 Runner 需要先移除 `workstreamsEnabled` 单文件模式（见 P6）。
 
+### 行为说明（审查补注）
+
+- **归档 / 删除 Workstream 会连带其名下普通对话的 Swarm**：按 D1，普通对话属于某个 Workstream，它发起的 Swarm 也归该 Workstream。归档会挂起这些 Swarm 的成员（停进程、保留会话与 worktree）；删除会先结束成员（干净 worktree 删除、有改动的保留）、移除 Swarm 记录，再删除 Workstream 目录。
+- **非 Claude 的 Swarm 成员恢复失败时改为新开进程**：以前 Codex / Antigravity / Grok 成员恢复原会话失败后，会在同一个进程里开新线程；现在与 Workstream 子 Agent 一致，先停掉用于恢复的进程（经写入栅栏确认退出），再启动全新进程开新会话。
+- **退出顺序**：应用退出时先停 Swarm 成员并落盘，再关闭 Workstream 运行时与共享 store，最后关闭控制面端点（`shutdownAgentPlatform`），避免成员退出记账写进已关闭的 store。
+- **旧 `swarm-state.json` 导入**：每个 Swarm 原子导入；高版本旧文件不导入、不写标记；因归属 Workstream 只读或导入失败而跳过的 Swarm 记在标记的 `pending` 里，下次启动重试。
+
 ### P4 单一控制面（已完成）
 
 工具定义全部归宿主所有（`workstream/workstream-tool-defs.ts`、`swarm/swarm-tool-defs.ts`），`_context` 返回调用方可见工具的完整定义与错误格式；`agent-mcp-server.cjs` 退化为纯代理，不再含任何工具知识，也不再需要 `AHA_AGENT_PLANE`。同名工具（如 `post_message`）按调用方给出不同说明。未知工具交由宿主拒绝（StartTaskSwarm 之后新增的工具无需客户端刷新即可调用）。

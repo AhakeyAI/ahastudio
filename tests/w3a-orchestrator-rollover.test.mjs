@@ -284,6 +284,7 @@ function managerHarness(t, { window = 1000, deps = {} } = {}) {
   const launches = [];
   const personTurns = [];
   const idles = [];
+  const idleTurnStarts = [];
   const manager = new AgentSessionManager({
     launch: (_id, workdir, events, options) => {
       launches.push({ ...options });
@@ -297,7 +298,9 @@ function managerHarness(t, { window = 1000, deps = {} } = {}) {
     workstreamInstructions: (_id, wsId) => `[workstream ${wsId}]`,
     storageFile: () => join(dir, 'agent-sessions.json'),
     onPersonTurn: (id, at) => personTurns.push({ id, at }),
-    onSessionIdle: (id) => idles.push(id),
+    // Each idle also records how many turns the provider had been asked to start by then, so a test
+    // can tell an idle between two steps apart from the legitimate idle after a turn ends.
+    onSessionIdle: (id) => { idles.push(id); idleTurnStarts.push(sent('turn/start').length); },
     ...deps,
   });
   t.after(async () => {
@@ -314,7 +317,7 @@ function managerHarness(t, { window = 1000, deps = {} } = {}) {
   const info = (id) => manager.list().find((s) => s.id === id);
   const promptOf = (params) => params.input.find((item) => item.type === 'text')?.text ?? '';
   const userTexts = (id) => manager.getTimeline(id).turns.map((turn) => turn.prompt);
-  return { manager, dir, sent, info, promptOf, userTexts, launches, personTurns, idles };
+  return { manager, dir, sent, info, promptOf, userTexts, launches, personTurns, idles, idleTurnStarts };
 }
 
 const orchestrator = (manager) => manager.create({ cwd, policy: 'workspace-write', workstreamId: 'ws_w3a01', sessionRole: 'orchestrator' });
@@ -402,8 +405,11 @@ test('manager: rolloverSession starts a fresh thread with the briefing as a syst
   assert.equal(delivery.status, 'accepted');
   assert.equal(h.sent('thread/start').length, starts + 1, 'a fresh provider thread');
   assert.equal(h.sent('thread/resume').length, 0);
-  assert.equal(h.idles.length, idleBefore, 'no idle signal between the fresh thread and the briefing turn');
+  // Under load the mock's `turn/start` reply and `turn/completed` can arrive in one stdout chunk, so the
+  // briefing turn's own (legitimate) end-of-turn idle may already be in; none may predate that turn.
+  assert.deepEqual(h.idleTurnStarts.slice(idleBefore).filter((starts) => starts < 2), [], 'no idle signal between the fresh thread and the briefing turn');
   await waitFor(() => h.info(session.id).status === 'idle' && h.sent('turn/start').length === 2, { label: 'rollover turn' });
+  await waitFor(() => h.idleTurnStarts.slice(idleBefore).some((starts) => starts === 2), { label: 'idle after the briefing turn' });
   const prompt = h.promptOf(h.sent('turn/start').at(-1));
   assert.equal(prompt, brief, 'the briefing goes out alone (the stale armed prefix is dropped)');
   assert.ok(h.userTexts(session.id).includes('[Workstream · 无损换脑] test'));
