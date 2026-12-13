@@ -487,6 +487,14 @@ app.whenReady().then(async () => {
     coordinatorTurn: (sessionId: string) => swarmSessionHost?.turn(sessionId) ?? null,
   };
   const swarmStore = new SwarmStore(() => join(app.getPath('userData'), 'swarm-state.json'));
+  // Restore the Swarms of the last run before anything can write: an unloaded store would persist an
+  // empty snapshot over swarm-state.json on its first mutation.
+  try {
+    const notice = swarmStore.load();
+    if (notice) console.warn('[swarm]', notice);
+  } catch (error) {
+    console.warn('[swarm] failed to load Swarm state:', error);
+  }
   let swarmHttp: InstanceType<typeof SwarmHttpServer>;
   const swarmService = new SwarmService({
     store: swarmStore,
