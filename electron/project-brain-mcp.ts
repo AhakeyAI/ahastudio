@@ -1,3 +1,5 @@
+import { existsSync } from 'node:fs'
+import { join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import type { ControlPlaneMount } from './agent-runtime/control-plane.js'
 import type { SwarmCaller } from './swarm/swarm-types.js'
@@ -5,6 +7,7 @@ import type { WorkstreamCaller } from './workstream/workstream-permissions.js'
 import type { WorkstreamService } from './workstream/workstream-service.js'
 import { brainContext, type BrainHostDeps } from './project-brain-host.js'
 import { BrainReader } from './project-brain/query.js'
+import type { BrainPromptLoader } from './agent-runtime/brain-prompt.js'
 
 export const BRAIN_QUERY = 'BrainQuery'
 const definition = {
@@ -75,7 +78,16 @@ export function createBrainMcp(deps: BrainHostDeps, ws?: WorkstreamService) {
     }
     return mount
   }
-  return { extend, reader }
+  const prompt: BrainPromptLoader = async ({ target, text, budget, hasQuery, signal, quote }) => {
+    if (!existsSync(join(deps.root, 'projects.json')) || (!quote && budget?.kind === 'rollover' && budget.remainingBytes <= 0)) return ''
+    const session = context.resolve(target)
+    const owner = session.workstreamId && ws?.store.getWorkstream(session.workstreamId)
+    const task = owner && session.task ? ws?.tasks.readTask(owner.id, session.task) : null
+    const topic = target.kind === 'session' && budget?.kind === 'first' ? text :
+      [task?.title, session.task, owner && owner.goal, text].filter(Boolean).join(' ')
+    return reader.index(() => context.resolve(target), topic, budget, hasQuery, signal, quote)
+  }
+  return { extend, reader, prompt }
 }
 
 export function withBrainApproval<S extends { approvedTools: string[] }, T>(launch: (spec: S) => T) {

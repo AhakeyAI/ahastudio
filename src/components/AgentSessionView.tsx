@@ -10,6 +10,7 @@ import { summarizeUsage, type UsageSummary } from '../lib/usage-limits';
 import type { GoalCommandAction } from '../lib/composer-slash-commands';
 import { effortLabel } from '../lib/composer-tokens';
 import { composerDrafts } from '../lib/composer-drafts';
+import type { BrainQuote } from '../types';
 import { composerTargets } from '../lib/composer-targets';
 import { createSessionFileLinkChecker } from '../lib/session-file-link-checker';
 import { folderName } from '../lib/session-title';
@@ -235,7 +236,7 @@ export function AgentSessionView({
     };
   }, [direct, info, sessionsApiForPermission, changePermission]);
 
-  const send = useStableCallback(async (text: string, attachments: AgentTurnAttachment[] = [], options?: { freshContext?: boolean }) => {
+  const send = useStableCallback(async (text: string, attachments: AgentTurnAttachment[] = [], options?: { freshContext?: boolean; brainQuote?: BrainQuote }) => {
     if (sessionId) {
       const sessions = window.vibeMeet?.agentSessions;
       if (!sessions) return false;
@@ -243,6 +244,7 @@ export function AgentSessionView({
       const deliver = sessions.enqueue ?? sessions.send;
       const ok = await run('send', () => deliver({
         id: sessionId, text,
+        ...(options?.brainQuote ? { brainQuote: options.brainQuote } : {}),
         ...(attachments.length ? { attachments } : {}),
         ...(options?.freshContext ? { freshContext: true } : {}),
         ...(nextPolicy && nextPolicy !== info?.policy ? { policy: nextPolicy } : {}),
@@ -382,8 +384,9 @@ export function AgentSessionView({
       const draft = composerDrafts.get(oldId);
       draft.attachments.forEach((item) => item.previewUrl && URL.revokeObjectURL(item.previewUrl));
       composerDrafts.set(res.session.id, { text: draft.text, attachments: [], freshContext: false });
-      composerDrafts.set(oldId, { text: '', attachments: [], freshContext: false });
-      if (draft.attachments.length) onNotify?.(`已换成 ${agent.label}，草稿里的 ${draft.attachments.length} 个附件需要重新添加`);
+      composerDrafts.set(oldId, { text: '', attachments: [], freshContext: false, brainQuote: null });
+      const detached = [draft.attachments.length && `${draft.attachments.length} 个附件`, draft.brainQuote && '项目记忆引用'].filter(Boolean);
+      if (detached.length) onNotify?.(`已换成 ${agent.label}，草稿里的${detached.join('和')}需要重新添加`);
       const defaultTitle = win.title === `${DRIVER_LABELS[info.provider]} 会话`;
       stageWindowStore.retargetAgentSession(win.id, {
         workerId: res.session.id,

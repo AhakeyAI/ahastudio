@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import type { BrainReceipt, BrainTarget } from '../../types'
+import type { BrainQuote, BrainReceipt, BrainTarget } from '../../types'
 import './brain-receipt.css'
 
 type ReceiptEntry = { clear: () => void; isBusy: () => boolean }
@@ -27,7 +27,7 @@ function attachReceipt(entry: ReceiptEntry) {
 }
 
 // Deliberately separate from the persisted timeline, markdown, and provider messages.
-export function useBrainReceipt(target: BrainTarget | null) {
+export function useBrainReceipt(target: BrainTarget | null, onQuote?: (quote: BrainQuote) => void) {
   const owner = JSON.stringify(target)
   const [result, setResult] = useState<{ owner: string; value: BrainReceipt } | null>(null)
   const busy = useRef(false)
@@ -46,6 +46,7 @@ export function useBrainReceipt(target: BrainTarget | null) {
     try {
       const response = target && await window.vibeMeet?.brainCommand?.({ target, text })
       if (response?.ok) {
+        if (response.quote) onQuote?.(response.quote)
         if (response.cleared) clearReceipts(entryRef.current ?? undefined)
         setResult({ owner, value: response })
         return true
@@ -59,7 +60,8 @@ export function useBrainReceipt(target: BrainTarget | null) {
     return false
   }
   const card = result?.owner === owner && <Receipt key={result.value.batch?.id ?? owner} busy={busy.current} value={result.value} run={run} close={() => setResult(null)} />
-  return { card, run }
+  const dismissQuote = () => setResult(old => old?.value.quote ? null : old)
+  return { card, run, dismissQuote, isBusy: () => busy.current }
 }
 
 function Receipt({ value, busy, run, close }: { value: BrainReceipt; busy: boolean; run: (text: string) => Promise<boolean>; close: () => void }) {

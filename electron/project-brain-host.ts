@@ -6,8 +6,8 @@ import type { WorkstreamService } from './workstream/workstream-service.js'
 import type { BrainSession } from './project-brain/commands.js'
 import type { TaskFact } from './project-brain/evidence.js'
 
-export type BrainTarget = { kind: 'session'; id: string } | { kind: 'agent'; id: string; workstreamId: string }
-  | { kind: 'member'; id: string; swarmId: string }
+import type { BrainTarget } from './agent-runtime/brain-prompt.js'
+export type { BrainTarget }
 
 export interface BrainHostDeps {
   root: string

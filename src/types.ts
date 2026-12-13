@@ -237,6 +237,7 @@ export type OrchestratorRolloverMode = 'compact' | 'rollover';
 
 // Mirrors QueuedMessage in electron/orchestration/agent-session-manager.ts.
 export interface AgentQueuedMessage {
+  brainQuote?: BrainQuote;
   id: string;
   text: string;
   attachments: AgentTurnAttachment[];
@@ -355,12 +356,12 @@ export interface AgentSessionsApi {
   reclaim?: (opts: { id: string }) => AgentSessionResult;
   send: (opts: {
     id: string; text: string; policy?: AgentSessionPolicy; permission?: AgentPermissionState; model?: string | null; effort?: string | null; network?: boolean;
-    freshContext?: boolean; attachments?: AgentTurnAttachment[];
+    freshContext?: boolean; attachments?: AgentTurnAttachment[]; brainQuote?: BrainQuote;
   }) => AgentSessionResult;
   /** Sends now if nothing is running, otherwise queues the message; `queued` says which happened. */
   enqueue?: (opts: {
     id: string; text: string; policy?: AgentSessionPolicy; permission?: AgentPermissionState; model?: string | null; effort?: string | null; network?: boolean;
-    freshContext?: boolean; attachments?: AgentTurnAttachment[];
+    freshContext?: boolean; attachments?: AgentTurnAttachment[]; brainQuote?: BrainQuote;
   }) => AgentSessionResult<{ queued: boolean }>;
   unqueue?: (opts: { id: string; messageId: string }) => AgentSessionResult<{ message: AgentQueuedMessage }>;
   resumeQueue?: (opts: { id: string }) => AgentSessionResult;
@@ -412,7 +413,14 @@ export interface WindowControlsApi {
 
 export type BrainTarget = { kind: 'session'; id: string } | { kind: 'agent'; id: string; workstreamId: string }
   | { kind: 'member'; id: string; swarmId: string };
+export interface BrainQuote {
+  id: string;
+  revision: number;
+  projectId: string;
+  sessionId: string;
+}
 export interface BrainReceipt {
+  quote?: BrainQuote;
   text: string;
   confirm?: string;
   batch?: { id: string; items: { id: string; label: string }[] };

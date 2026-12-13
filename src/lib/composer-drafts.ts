@@ -1,4 +1,4 @@
-import type { AgentTurnAttachment } from '../types';
+import type { AgentTurnAttachment, BrainQuote } from '../types';
 
 /** A file already saved for the session, waiting to go out with the next message. */
 export interface ComposerDraftAttachment {
@@ -11,6 +11,8 @@ export interface ComposerDraftAttachment {
 }
 
 export interface ComposerDraft {
+  /** In-memory only. Never save the reference or contents to localStorage. */
+  brainQuote?: BrainQuote | null;
   text: string;
   attachments: ComposerDraftAttachment[];
   /** `/clear` is waiting: the next message opens a new Codex thread. */

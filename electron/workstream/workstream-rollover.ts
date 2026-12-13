@@ -1,4 +1,5 @@
 import type { AskUserQueue } from './ask-user-queue.js';
+import { BRIEFING_MAX_BYTES as WORKSTREAM_ROLLOVER_HEADER_MAX_BYTES } from '../agent-runtime/brain-prompt.js';
 import type { SharedSpaceProvider } from './shared-space-provider.js';
 import type { WorkstreamStore } from './workstream-store.js';
 import type { WorkstreamTaskStore } from './workstream-tasks.js';
@@ -13,7 +14,7 @@ import {
 } from './workstream-types.js';
 
 /** Hard UTF-8 budget of the rollover briefing header (6 KiB). */
-export const WORKSTREAM_ROLLOVER_HEADER_MAX_BYTES = 6144;
+export { WORKSTREAM_ROLLOVER_HEADER_MAX_BYTES };
 
 const SETUP_NOTES_BUDGET_BYTES = 1_536;
 const MAX_TASKS = 30;

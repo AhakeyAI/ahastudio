@@ -18,6 +18,7 @@ export function sessionScope(session: BrainSession, branch?: string): Scope {
   return { branch, task, platform: process.platform }
 }
 export interface BrainReceipt {
+  quote?: import('../agent-runtime/brain-prompt.js').BrainQuote
   text: string
   batch?: { id: string; items: { id: string; label: string }[] }
   confirm?: string
@@ -27,6 +28,7 @@ const help = [
   '项目记忆 · /brain seed 从当前仓库提取候选（仅本人确认后生效）',
   '/brain propose 标题 | 取舍理由 · 仅创建待审决策，请勿重复 AGENTS.md 通用规则',
   '/brain list active|pending|all · /brain show <id> · /brain history <id>',
+  '/brain quote <id> · 将一条已核验记忆附到下一条本人消息，发送前再次核验',
   '/brain approve|reject|revoke|verify <id>@r<修订号> · /brain edit <id>@r<修订号> <新正文>',
   '/brain scope <id>@r<修订号> project 或 branch=main platform=win32 task=TASK-1',
   '/brain rank <id>@r<修订号> <硬约束 0/1> <常驻 0/1> <优先级 0–100>',
@@ -195,7 +197,7 @@ export class BrainCommands {
         (!member && lines.length ? '列表仅显示存储状态。请用 /brain show <id> 核验当前依据。\n' : '') +
         (lines.join('\n\n') || '没有匹配的条目。') + (rows.length > lines.length ? '\n仅展示部分结果。' : ''))
     }
-    if (action === 'history' || action === 'show') {
+    if (action === 'history' || action === 'show' || action === 'quote') {
       const id = uuidArg(args)
       const entries = member ? store.eligible(context).filter(e => e.id === id) : store.history(id)
       const e = entries.at(-1)
@@ -207,6 +209,12 @@ export class BrainCommands {
       if (member && (result.state !== 'verified' || !store.eligible(context).some(row => row.id === e.id))) throw new Error('brain_missing')
       const label = { verified: '依据已核对', unknown: '依据未知', review: '待复核' }[result.state]
       const active = store.eligible(context).some(row => row.id === e.id)
+      if (action === 'quote') {
+        if (!active || result.state !== 'verified') throw new Error('brain_evidence_unverifiable')
+        return receipt('已附到下一条消息，发送时会再次核验。\n' + detail(e), {
+          quote: { projectId: store.id, sessionId, id, revision: e.revision },
+        })
+      }
       return receipt([detail(e), ...(!active ? ['当前未生效或不适用于本会话'] : []), label, ...result.notes].join('\n'))
     }
     const user = person(store.id)

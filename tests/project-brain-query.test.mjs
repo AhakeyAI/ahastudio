@@ -2,7 +2,9 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { existsSync, mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { git, makeRepo, makeRuntime, startMcp, tmpDir } from './helpers/workstream-harness.mjs'
+import { git, makeRepo, makeRuntime, startMcp, tmpDir, waitFor } from './helpers/workstream-harness.mjs'
+import { AgentSessionManager } from '../dist-electron/orchestration/agent-session-manager.js'
+import { BrainCommands } from '../dist-electron/project-brain/commands.js'
 import { BrainReader } from '../dist-electron/project-brain/query.js'
 import { BrainProjects } from '../dist-electron/project-brain/projects.js'
 import { MemoryIndex, formatIndex, clipUtf8, QUERY_BYTES } from '../dist-electron/project-brain/retrieval.js'
@@ -36,6 +38,204 @@ async function setup(t) {
   return { dir, cwd, commit, root, owner, store, reader, session, add, person, options, setSecrets: s => { secrets = s } }
 }
 const first = { kind: 'first' }
+
+async function conversation(t, { orchestrator = false, load } = {}) {
+  const h = await setup(t)
+  const messages = [], people = []
+  let brain, driver, refusal
+  const manager = new AgentSessionManager({
+    storageFile: () => join(h.dir, 'sessions.json'),
+    workstreamInstructions: () => 'Workstream',
+    onPersonTurn: (_, time) => people.push(time),
+    brainPrompt: request => (load ?? brain.prompt)(request),
+    launch: (id, cwd, events) => {
+      driver = {
+        provider: 'codex', alive: true, busy: false,
+        async open(input) { return this.sessionId = input.resumeSessionId ?? 'mock-' + messages.length },
+        async close() { this.alive = false },
+        redactText: value => value,
+        async startTurn({ prompt, turnKey }) {
+          messages.push(prompt)
+          if (refusal) { const result = refusal; refusal = null; return result }
+          this.key = turnKey
+          this.busy = true
+          return { status: 'accepted' }
+        },
+        async compactThread(key) { this.key = key; this.busy = true; return { status: 'accepted' } },
+        finish() {
+          this.busy = false
+          events.onTurnCompleted(this.key, { turnId: this.key, stopReason: 'completed', error: null, usage: null, diff: null })
+        },
+      }
+      return driver
+    },
+  })
+  t.after(() => manager.dispose())
+  brain = createBrainMcp({ root: h.root, secrets: h.options.secrets, sessions: manager, swarm: {} })
+  const { id } = await manager.create({ cwd: h.cwd, policy: 'read-only',
+    ...(orchestrator ? { sessionRole: 'orchestrator', workstreamId: 'ws_test01' } : {}) })
+  const commands = new BrainCommands(h.owner, h.options, async () => [])
+  const quote = async key => (await commands.run(() => ({ ...h.session(), sessionId: id }), '/brain quote ' + key)).quote
+  return { ...h, manager, id, messages, people, quote, info: () => manager.list().find(s => s.id === id),
+    send: (text, extra) => manager.send(id, { text, ...extra }), finish: () => driver.finish(),
+    refuse: () => { refusal = { status: 'not_accepted', reason: 'busy' } } }
+}
+
+test('first person message only, no phantom MCP or body, rejection retries, fresh context rechecks', async t => {
+  const h = await conversation(t)
+  h.add('Auto 既有取舍')
+  assert.equal((await h.send('Auto wake', { hostComposed: true })).status, 'accepted')
+  assert.deepEqual(h.messages, ['Auto wake'])
+  h.finish()
+  h.refuse()
+  assert.equal((await h.send('Auto')).status, 'not_accepted')
+  assert.equal((await h.send('Auto')).status, 'accepted')
+  assert.equal(h.messages[1], h.messages[2])
+  assert.match(h.messages[2], /Auto 既有取舍/)
+  assert.doesNotMatch(h.messages[2], /BrainQuery|reason for/)
+  assert.equal(h.manager.activeTurnOrigin(h.id).prompt, 'Auto')
+  h.finish()
+  await h.send('Auto again')
+  assert.equal(h.messages.at(-1), 'Auto again')
+  h.finish()
+  await h.send('Auto', { freshContext: true })
+  assert.match(h.messages.at(-1), /既有取舍/)
+  assert.doesNotMatch(JSON.stringify(h.manager.getTimeline(h.id)), /既有取舍/)
+})
+
+test('quote is checked at dispatch, sent once, absent from timeline, queue and persisted session', async t => {
+  const h = await conversation(t)
+  const id = h.add('Auto 决策', { body: 'private reference only' })
+  const brainQuote = await h.quote(id)
+  assert.equal(brainQuote.id, id)
+  assert.deepEqual(h.messages, [])
+  for (const invalid of [{ projectId: 'another' }, { sessionId: 'another' }, { revision: 1 }]) {
+    assert.equal((await h.send('Auto', { brainQuote: { ...brainQuote, ...invalid } })).status, 'not_accepted')
+  }
+  assert.equal((await h.send('Auto', { brainQuote, hostComposed: true })).status, 'not_accepted')
+  assert.deepEqual(h.messages, [])
+  assert.equal((await h.send('Auto', { brainQuote })).status, 'accepted')
+  assert.match(h.messages[0], /private reference only/)
+  assert.equal(h.messages[0].split(id).length, 2)
+  assert.equal(h.manager.activeTurnOrigin(h.id).prompt, 'Auto')
+  assert.equal((await h.manager.enqueue(h.id, { text: 'explain', brainQuote })).queued, true)
+  h.store.change(h.person(), { id, revision: brainQuote.revision, action: 'revoke' })
+  h.finish()
+  await waitFor(() => h.info().queuePaused && h.info().queued.length, { label: 'invalid quote paused' })
+  assert.equal(h.messages.length, 1)
+  assert.equal(h.info().queued[0].brainQuote.id, id)
+  assert.doesNotMatch(JSON.stringify([h.manager.getTimeline(h.id), h.info()]), /private reference only/)
+  await h.manager.dispose()
+  assert.doesNotMatch(readFileSync(join(h.dir, 'sessions.json'), 'utf8'), /private reference only/)
+})
+
+test('changed files block an explicit reference even without a revision change, optional hints fail open', async t => {
+  const h = await conversation(t)
+  const id = h.add('Auto approved', { evidenceRefs: [{ commit: h.commit, path: 'a.ts', symbol: 'auto' }] })
+  const brainQuote = await h.quote(id)
+  assert.equal(brainQuote.id, id)
+  writeFileSync(join(h.cwd, 'a.ts'), 'removed')
+  assert.equal((await h.send('Auto', { brainQuote })).status, 'not_accepted')
+  assert.equal((await h.send('Auto')).status, 'accepted')
+  assert.deepEqual(h.messages, ['Auto'])
+  h.finish()
+  writeFileSync(join(h.cwd, 'a.ts'), 'const auto = true\n')
+  assert.equal((await h.send('Auto')).status, 'accepted')
+  assert.deepEqual(h.messages, ['Auto', 'Auto'])
+  h.finish()
+  assert.equal((await h.send('quote', { brainQuote })).status, 'accepted')
+  assert.match(h.messages[2], /reason for Auto approved/)
+})
+
+test('a permission change while preparing the first prompt cancels the older request', async t => {
+  const h = await conversation(t, { load: async ({ signal }) =>
+    new Promise(resolve => signal.addEventListener('abort', () => resolve('late'))) })
+  const pending = h.send('one')
+  assert.equal(h.info().status, 'starting')
+  const next = { ...h.info().permission, readOnly: false }
+  assert.equal((await h.manager.setPermission(h.id, next)).ok, true)
+  assert.match((await pending).reason, /权限已变更/)
+  assert.deepEqual(h.messages, [])
+  assert.equal(h.info().permission.readOnly, false)
+})
+
+test('interrupt during verification cancels dispatch without opening a person turn or losing the first index', async t => {
+  let calls = 0
+  const h = await conversation(t, { load: async ({ signal }) => {
+    if (calls++) return 'index\n'
+    return new Promise(resolve => signal.addEventListener('abort', () => resolve('late')))
+  } })
+  const pending = h.send('one')
+  await waitFor(() => calls === 1, { label: 'preparing' })
+  assert.equal(h.manager.activeTurnOrigin(h.id), null)
+  assert.equal((await h.send('two')).status, 'not_accepted')
+  assert.equal(await h.manager.interrupt(h.id), true)
+  assert.equal((await pending).status, 'not_accepted')
+  assert.deepEqual(h.messages, [])
+  assert.deepEqual(h.people, [])
+  await h.send('retry')
+  assert.deepEqual(h.messages, ['index\nretry'])
+})
+
+test('Orchestrator compact and rollover keep required header, query availability and system origin', async t => {
+  const h = await conversation(t, { orchestrator: true })
+  h.add('Auto 约束')
+  await h.send('Auto')
+  assert.match(h.messages[0], /BrainQuery/)
+  h.finish()
+  assert.equal((await h.manager.compactSession(h.id)).status, 'accepted')
+  h.finish()
+  const prefix = '必需段'.repeat(632)
+  h.manager.armNextTurnPrefix(h.id, () => prefix)
+  await h.send('Auto')
+  assert.ok(h.messages[1].startsWith(prefix))
+  assert.match(h.messages[1], /Auto 约束/)
+  assert.ok(Buffer.byteLength(h.messages[1]) <= 6144 + Buffer.byteLength('\n\nAuto'))
+  h.finish()
+  const full = 'Auto' + '字'.repeat(2044) + '已截' + '!!'
+  assert.equal(Buffer.byteLength(full), 6144)
+  assert.equal((await h.manager.rolloverSession(h.id, full)).status, 'accepted')
+  assert.equal(h.messages[2], full)
+  h.finish()
+  assert.equal((await h.manager.rolloverSession(h.id, 'Auto brief')).status, 'accepted')
+  assert.match(h.messages[3], /^Auto brief[\s\S]+Auto 约束/)
+  assert.equal(h.manager.activeTurnOrigin(h.id).origin, 'system')
+  assert.equal(h.people.length, 2)
+})
+
+test('fresh task worker and cross-CLI handoff read current scoped knowledge from the actual worktree', async t => {
+  const h = await setup(t)
+  let brain
+  const rt = await makeRuntime(t, { root: h.dir, repo: h.cwd, extra: { brainPrompt: req => brain.prompt(req) } })
+  brain = createBrainMcp({ root: h.root, secrets: h.options.secrets, sessions: { list: () => [] }, swarm: {} }, rt.service)
+  const user = rt.service.authenticate(rt.service.userCredentials(rt.ws.id).token)
+  const rule = h.add('D7 本人负责合并')
+  const preview = h.store.preview(h.person(), { action: 'rank', id: rule, revision: 2,
+    alwaysOn: true, hardConstraint: true, priority: 100 })
+  h.store.confirm(h.person(), preview.code)
+  const task = { scope: { task: rt.ws.id + '/TASK-1' } }
+  const old = h.add('Parser 旧约束', task)
+  h.add('Parser 其他任务', { scope: { task: rt.ws.id + '/TASK-2' } })
+  rt.service.tasks.createTask(rt.ws.id, { title: 'Fix parser', notes: 'test' })
+  await rt.service.spawnAgent(user, { handle: 'dev', cli: 'codex', taskId: 'TASK-1', brief: 'Read code' })
+  const idle = async (i, n) => waitFor(() => rt.drivers[i]?.prompts.length === n &&
+    rt.store.listAgents(rt.ws.id).find(a => a.handle === 'dev')?.status === 'idle', { label: 'worker idle' })
+  await idle(0, 1)
+  assert.match(rt.drivers[0].prompts[0], /Parser 旧约束/)
+  assert.match(rt.drivers[0].prompts[0], /D7 本人负责合并/)
+  assert.doesNotMatch(rt.drivers[0].prompts[0], /其他任务/)
+  await rt.service.sendMessage(user, { sessionId: 'dev', message: 'continue' })
+  await idle(0, 2)
+  assert.doesNotMatch(rt.drivers[0].prompts[1], /旧约束/)
+  h.store.change(h.person(), { id: old, revision: 2, action: 'revoke' })
+  h.add('Parser 新约束', task)
+  await rt.service.handoffAgent(user, { sessionId: 'dev', targetCli: 'claude' })
+  await idle(1, 1)
+  assert.match(rt.drivers[1].prompts[0], /Parser 新约束/)
+  assert.match(rt.drivers[1].prompts[0], /D7 本人负责合并/)
+  assert.doesNotMatch(rt.drivers[1].prompts[0], /旧约束|其他任务/)
+  await rt.close() // Finish the last Git audit before tmpDir removes the worktree.
+})
 const fileTree = dir => readdirSync(dir, { recursive: true, withFileTypes: true }).filter(f => f.isFile())
   .map(f => [f.parentPath, f.name, readFileSync(join(f.parentPath, f.name), 'utf8')])
 

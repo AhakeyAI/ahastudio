@@ -423,7 +423,10 @@ app.whenReady().then(async () => {
   } catch (error) {
     console.warn('[workstream] failed to load Workstreams:', error);
   }
+  // Both services are constructed before their shared session resolver. Delivery starts after wiring.
+  const brainPrompt: import('./agent-runtime/brain-prompt.js').BrainPromptLoader = request => brain.prompt(request);
   const workstreamService = workstreamStore ? new WorkstreamService({
+    brainPrompt,
     store: workstreamStore,
     wakeQueue: systemWakes,
     endpointUrl: () => (controlPlane.listening ? controlPlane.url('workstream') : ''),
@@ -513,6 +516,7 @@ app.whenReady().then(async () => {
     console.warn('[swarm] failed to load Swarm state:', error);
   }
   const swarmService = new SwarmService({
+    brainPrompt,
     store: swarmStore,
     launchDriver: withBrainApproval(createSwarmDriverLauncher({ userDataDir: app.getPath('userData'), mcpServerPath: agentMcpServerPath, nodePath: resolveBinaryFromPath('node') ?? 'node' })),
     endpointUrl: () => controlPlane.url('swarm'),
@@ -617,6 +621,7 @@ app.whenReady().then(async () => {
   const sessionStorage = resolveAgentSessionStorageFiles({ userDataDir: app.getPath('userData'), workstreamsEnabled });
   if (sessionStorage.ensureWorkstreamsDir) mkdirSync(join(app.getPath('userData'), 'workstreams'), { recursive: true });
   const agentSessions = new AgentSessionManager({
+    brainPrompt,
     launch: (sessionId, cwd, events, options) => driverRegistry.launch(sessionId, cwd, events, options),
     agentPermissions: () => getAgentPermissions(),
     isRoot: () => typeof process.getuid === 'function' && process.getuid() === 0,

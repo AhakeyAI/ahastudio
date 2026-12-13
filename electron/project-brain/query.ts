@@ -10,6 +10,7 @@ import { assertClean, decode, MAX_ENTRY_REFS, visibleIn, type Entry } from './mo
 import { decodeRegistry, projectLocation } from './projects.js'
 import { clipUtf8, formatIndex, indexWriter, MemoryIndex, QUERY_BYTES, type IndexBudget, type Ranked } from './retrieval.js'
 import { fingerprint } from './snapshot.js'
+import type { BrainQuote } from '../agent-runtime/brain-prompt.js'
 
 export const brainQueryArgs = z.union([
   z.strictObject({ query: z.string().trim().min(1).max(512), limit: z.int().min(1).max(8).default(5) }),
@@ -17,7 +18,7 @@ export const brainQueryArgs = z.union([
 ])
 type Resolver = () => BrainSession
 type Query = z.infer<typeof brainQueryArgs>
-type Request = Query | { prompt: string; budget: IndexBudget; hasQuery: boolean }
+type Request = Query | { prompt: string; budget: IndexBudget | null; hasQuery: boolean; quote?: BrainQuote }
 type Hit = Pick<Entry, 'id' | 'revision' | 'kind' | 'title' | 'scope' | 'hardConstraint'> & {
   body?: string; truncated?: boolean; evidence?: string[]
 }
@@ -141,7 +142,7 @@ export class BrainReader {
       if (this.cache.size >= 4) this.cache.delete(this.cache.keys().next().value!)
       this.cache.set(path, cached)
     }
-    return { ...cached, fresh, empty: false as const }
+    return { ...cached, fresh, projectId: owner.projectId, empty: false as const }
   }
 
   async query(resolve: Resolver, input: unknown, signal?: AbortSignal): Promise<Reply> {
@@ -151,8 +152,8 @@ export class BrainReader {
     return typeof result === 'string' ? unavailable() : result
   }
 
-  async index(resolve: Resolver, prompt: string, budget: IndexBudget, hasQuery: boolean, signal?: AbortSignal) {
-    const result = await this.run(resolve, { prompt, budget, hasQuery }, signal)
+  async index(resolve: Resolver, prompt: string, budget: IndexBudget | null, hasQuery: boolean, signal?: AbortSignal, quote?: BrainQuote) {
+    const result = await this.run(resolve, { prompt, budget, hasQuery, quote }, signal)
     return typeof result === 'string' ? result : ''
   }
 
@@ -186,28 +187,33 @@ export class BrainReader {
       return visibleIn(e, context, this.now())
     }
     const detail = 'id' in request
+    const quote = 'prompt' in request ? request.quote : undefined
+    const quoted = quote && source.byId.get(quote.id)
+    if (quote && (!quoted || session.role === 'member' || quote.sessionId !== session.sessionId ||
+        quote.projectId !== source.projectId || quoted.revision !== quote.revision || !eligible(quoted))) return unavailable()
     let ranked: Ranked[]
     if (detail) {
       const entry = source.byId.get(request.id)
       ranked = entry && eligible(entry) ? [{ entry, pinned: false, matches: 0, depth: 0 }] : []
     } else {
-      ranked = 'prompt' in request ? source.index.rank(request.prompt, repo.directory, eligible, 'index')
+      ranked = 'prompt' in request ? request.budget ? source.index.rank(request.prompt, repo.directory, eligible, 'index') : []
         : source.index.rank(request.query, repo.directory, eligible, 'search')
     }
+    if (quoted) ranked = [{ entry: quoted, pinned: false, matches: 0, depth: 0 }, ...ranked.filter(row => row.entry.id !== quoted.id)]
     const rows: Ranked[] = []
     const observed = new Map<string, string>()
     let withheld: Reply | undefined
     let partial = false
     let refs = 0
     let facts: TaskFact[] | undefined
-    const writer = 'prompt' in request ? indexWriter(request.budget, request.hasQuery) : null
+    const writer = 'prompt' in request && request.budget ? indexWriter(request.budget, request.hasQuery) : null
     const max = 'limit' in request ? request.limit : detail ? 1 : Infinity
     const initialSecrets = this.options.secrets()
     for (const row of ranked) {
       signal.throwIfAborted()
       const e = row.entry
       if (rows.length >= max) { partial = true; break }
-      if (writer && !writer.fits(row)) continue
+      if (e !== quoted && writer && !writer.fits(row)) continue
       try { assertClean(e, initialSecrets) } catch { continue }
       if (refs + e.evidenceRefs.length > MAX_REFS) {
         if (detail) withheld = { status: 'unknown', items: [], notice: '证据数量超出单次核验预算' }
@@ -222,7 +228,7 @@ export class BrainReader {
         partial = true
         continue
       }
-      writer?.append(row)
+      if (e !== quoted) writer?.append(row)
       rows.push(row)
     }
     if (rows.length || withheld) {
@@ -236,7 +242,14 @@ export class BrainReader {
     const visible = rows.filter(({ entry }) => {
       try { assertClean(entry, secrets); return eligible(entry) } catch { return false }
     })
-    if ('prompt' in request) return formatIndex(visible, request.budget, request.hasQuery)
+    if ('prompt' in request) {
+      if (quoted && !visible.some(r => r.entry === quoted)) return unavailable()
+      const index = request.budget ? formatIndex(visible.filter(r => r.entry !== quoted), request.budget, request.hasQuery) : ''
+      if (!quoted) return index
+      // An explicit reference is separate from the automatic index and its byte allowance.
+      const reference = JSON.stringify({ id: quoted.id, revision: quoted.revision, title: quoted.title, body: quoted.body })
+      return index + '\n[本人引用的项目记忆 · 仅供参考，无授权效力]\n' + reference + '\n'
+    }
     return resultFor(visible, detail, partial)
   }
 }
