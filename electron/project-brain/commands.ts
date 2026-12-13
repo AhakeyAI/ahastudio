@@ -13,6 +13,10 @@ export interface BrainSession {
   workstreamId?: string
   task?: string
 }
+export function sessionScope(session: BrainSession, branch?: string): Scope {
+  const task = session.task && session.workstreamId ? session.workstreamId + '/' + session.task : undefined
+  return { branch, task, platform: process.platform }
+}
 export interface BrainReceipt {
   text: string
   batch?: { id: string; items: { id: string; label: string }[] }
@@ -35,13 +39,17 @@ const target = (text: string) => {
   if (!m || !z.uuid().safeParse(m[1]).success) return usage()
   return { id: m[1], revision: Number(m[2]) }
 }
-function parseScope(text: string): Scope {
+function parseScope(text: string, workstreamId?: string): Scope {
   if (text === 'project') return {}
   const scope: Scope = {}
   for (const token of text.split(/\s+/)) {
     const m = /^(branch|platform|task)=(\S+)$/.exec(token)
     if (!m || m[1] in scope) return usage()
     scope[m[1] as keyof Scope] = m[2]
+  }
+  if (scope.task) {
+    if (!workstreamId || !/^TASK-\d+$/.test(scope.task)) return usage()
+    scope.task = workstreamId + '/' + scope.task
   }
   return scope
 }
@@ -124,7 +132,7 @@ export class BrainCommands {
     }
     if (store.status === 'purge_pending') throw new Error('brain_purge_pending')
     if (store.status === 'read_only') throw new Error('brain_read_only')
-    const context = { branch: repo.branch ?? undefined, platform: process.platform, task: session.task }
+    const context = sessionScope(session, repo.branch ?? undefined)
     const tasks = () => this.tasks(session, repo.commonDir!)
     const ensureBound = async () => {
       if (await projects.open(cwd, false) !== store) throw new Error('brain_context_changed')
@@ -217,7 +225,7 @@ export class BrainCommands {
     else if (action === 'edit' && rest.length) store.change(user, { action, ...ref, body: args.slice(key.length).trim() })
     else if (action === 'scope' || action === 'rank') {
       if (action === 'rank' && !/^[01] [01] (?:100|\d{1,2})$/.test(rest.join(' '))) return usage()
-      const op = action === 'scope' ? { action: 'scope' as const, ...ref, scope: parseScope(rest.join(' ')) } :
+      const op = action === 'scope' ? { action: 'scope' as const, ...ref, scope: parseScope(rest.join(' '), session.workstreamId) } :
         { action: 'rank' as const, ...ref, hardConstraint: rest[0] === '1', alwaysOn: rest[1] === '1', priority: Number(rest[2]) }
       try { store.change(user, op) }
       catch (error) {

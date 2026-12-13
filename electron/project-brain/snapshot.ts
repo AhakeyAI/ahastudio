@@ -2,7 +2,7 @@ import { lstatSync } from 'node:fs'
 import { VersionedSnapshotRepository } from '../persistence/versioned-snapshot-repository.js'
 
 // Atomic replacement changes the file identity. Include timestamps for in-place changes.
-function fingerprint(file: string) {
+export function fingerprint(file: string) {
   const stat = lstatSync(file, { bigint: true, throwIfNoEntry: false })
   if (!stat) return 'absent'
   if (!stat.isFile()) throw new Error('brain_snapshot_not_regular')

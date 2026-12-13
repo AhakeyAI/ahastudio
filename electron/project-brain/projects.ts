@@ -20,12 +20,25 @@ type Location = Pick<Registry['projects'][number], 'commonDir' | 'identity'>
 async function locate(cwd: string): Promise<Location | null> {
   const git = await inspectGitRepo(cwd)
   if (!git.ok || !git.isGitRepo || !git.commonDir) return null
+  return projectLocation(git.commonDir)
+}
+
+export function projectLocation(directory: string): Location | null {
   try {
-    const commonDir = realpathSync.native(git.commonDir)
+    const commonDir = realpathSync.native(directory)
     const info = statSync(commonDir, { bigint: true })
     if (!info.isDirectory() || !info.ino) return null
     return { commonDir, identity: [info.dev, info.ino, info.birthtimeNs].join(':') }
   } catch { return null }
+}
+
+export function decodeRegistry(raw: unknown, backup: boolean): Registry {
+  const data = registry.parse(raw)
+  data.isolated ||= backup
+  for (const key of ['projectId', 'identity', 'commonDir'] as const) {
+    if (new Set(data.projects.map(p => p[key])).size !== data.projects.length) throw new Error('brain_duplicate_binding')
+  }
+  return data
 }
 
 export class BrainProjects {
@@ -39,14 +52,8 @@ export class BrainProjects {
 
   constructor(private readonly root: string, private readonly options: BrainOptions) {
     this.clock = options.clock ?? Date.now
-    this.db = new BrainSnapshot<Registry>(join(root, 'projects.json'), { version: 1, revision: 0, projects: [], isolated: false }, (raw, backup) => {
-      const data = registry.parse(raw)
-      data.isolated ||= backup
-      for (const key of ['projectId', 'identity', 'commonDir'] as const) {
-        if (new Set(data.projects.map(p => p[key])).size !== data.projects.length) throw new Error('brain_duplicate_binding')
-      }
-      return data
-    })
+    this.db = new BrainSnapshot<Registry>(join(root, 'projects.json'),
+      { version: 1, revision: 0, projects: [], isolated: false }, decodeRegistry)
   }
 
   get status() {

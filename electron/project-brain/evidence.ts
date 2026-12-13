@@ -3,9 +3,10 @@ import { lstat, readFile, realpath } from 'node:fs/promises'
 import { join, relative, isAbsolute, sep } from 'node:path'
 import { runGitCommand } from '../git/git-exec.js'
 import { assertClean, draft, type Candidate, type Entry } from './model.js'
+import { fingerprint } from './snapshot.js'
 
 export type TaskFact = { key: string; id: string; title: string; status: string; paths?: string[] }
-export type EvidenceResult = { state: 'verified' | 'review' | 'unknown'; notes: string[] }
+export type EvidenceResult = { state: 'verified' | 'review' | 'unknown'; notes: string[]; issue?: string }
 const limit = 512 * 1024
 const git = (root: string, args: string[]) => runGitCommand(args, {
   cwd: root, maxBytes: limit, readOnly: true, timeoutMs: 5000, env: { GIT_NO_LAZY_FETCH: '1' },
@@ -22,7 +23,7 @@ async function trackedText(root: string, commit: string, path: string) {
   return blob.stdout
 }
 
-async function currentText(root: string, path: string) {
+async function currentText(root: string, path: string, observed?: Map<string, string>) {
   if (!safePath(path)) throw new Error('invalid_path')
   const base = await realpath(root)
   let file = base
@@ -34,16 +35,25 @@ async function currentText(root: string, path: string) {
   const info = await lstat(file)
   if (!rel || rel === '..' || rel.startsWith('..' + sep) || isAbsolute(rel) ||
       !info.isFile() || info.size > limit) throw new Error('unavailable')
+  const before = fingerprint(file)
   const text = await readFile(file, 'utf8')
+  if (before !== fingerprint(file) || (observed?.has(file) && observed.get(file) !== before)) {
+    throw new Error('changed_during_read')
+  }
+  observed?.set(file, before)
   if (text.includes('\0')) throw new Error('binary')
   return text
 }
 
 // Never turn ancestry into a completion claim. The status belongs to this checkout, not the store.
-export async function verifyEvidence(root: string, entry: Entry, tasks: TaskFact[]): Promise<EvidenceResult> {
+export async function verifyEvidence(root: string, entry: Entry, tasks: TaskFact[], signal?: AbortSignal,
+  observed?: Map<string, string>): Promise<EvidenceResult> {
   const result: EvidenceResult = { state: 'verified', notes: [] }
-  const mark = (state: EvidenceResult['state'], note: string) => {
-    if (state === 'review' || result.state === 'verified') result.state = state
+  const mark = (state: EvidenceResult['state'], note: string, issue = note) => {
+    if (state === 'review' || result.state === 'verified') {
+      result.state = state
+      if (state !== 'verified') result.issue = issue
+    }
     result.notes.push(note)
   }
   if (!entry.evidenceRefs.length) {
@@ -51,30 +61,33 @@ export async function verifyEvidence(root: string, entry: Entry, tasks: TaskFact
     else mark('verified', '依据本人确认的决策，无代码断言')
   }
   for (const ref of entry.evidenceRefs) {
+    signal?.throwIfAborted()
     const tag = ref.commit.slice(0, 10) + ' · ' + ref.path
     try {
       const history = await git(root, ['merge-base', '--is-ancestor', ref.commit, 'HEAD'])
       if (history.exitCode !== 0) {
         const shallow = await git(root, ['rev-parse', '--is-shallow-repository'])
-        if (history.exitCode === 1 && shallow.stdout.trim() === 'false') mark('review', tag + ' 不属于当前分支历史')
-        else mark('unknown', tag + ' 历史不完整或提交不可读')
+        if (history.exitCode === 1 && shallow.stdout.trim() === 'false') mark('review', tag + ' 不属于当前分支历史', '提交不在当前分支历史中')
+        else mark('unknown', tag + ' 历史不完整或提交不可读', '历史不完整或提交不可读')
       } else {
         mark('verified', tag + ' 已在当前分支历史中')
+        signal?.throwIfAborted()
         const original = await trackedText(root, ref.commit, ref.path)
-        const current = await currentText(root, ref.path)
+        const current = await currentText(root, ref.path, observed)
         if (original === null) mark('unknown', '无法读取提交中的文件')
         else if (hash(current) !== hash(original) || (ref.digest && ref.digest !== hash(current)) ||
                  (ref.symbol && !current.includes(ref.symbol))) mark('review', '当前文件或符号与证据不符，需复核')
         else mark('verified', '当前文件与提交一致，未验证运行行为')
       }
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === 'ENOENT') mark('review', tag + ' 当前文件已删除')
-      else mark('unknown', tag + ' 当前工作树无法安全核验')
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') mark('review', tag + ' 当前文件已删除', '当前文件已删除')
+      else mark('unknown', tag + ' 当前工作树无法安全核验', '当前工作树无法安全核验')
     }
+    signal?.throwIfAborted()
     if (ref.task) {
       const fact = tasks.find(t => t.key === ref.task)
       if (!fact) mark('unknown', '当前工作流没有对应任务记录')
-      else mark(fact.status === 'canceled' ? 'review' : 'verified', fact.id + ' 当前状态 ' + fact.status)
+      else mark(fact.status === 'canceled' ? 'review' : 'verified', fact.id + ' 当前状态 ' + fact.status, '关联任务已取消')
     }
   }
   return result
