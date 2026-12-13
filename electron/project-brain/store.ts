@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from 'node:util'
 import { join } from 'node:path'
 import { z } from 'zod'
 import { checkPerson, claimSubmission, Previews, type BrainOptions, type PreviewSlots, type Submission } from './authority.js'
-import { applies, assertClean, change, decode, draft, highImpact,
+import { applies, assertClean, change, decode, draft, highImpact, visibleIn,
   type Candidate, type Change, type Entry, type HighImpact, type Scope, type State } from './model.js'
 import { PurgeJournal } from './purge.js'
 import { BrainSnapshot } from './snapshot.js'
@@ -85,8 +85,7 @@ export class BrainStore {
   eligible(context: Scope) {
     if (this.status !== 'ready') return []
     const now = this.clock()
-    return structuredClone(this.db.data.entries.filter(e => e.status === 'confirmed' &&
-      (e.expiresAt === undefined || now < e.expiresAt) && applies(e.scope, context)))
+    return structuredClone(this.db.data.entries.filter(e => visibleIn(e, context, now)))
   }
 
   private insert(items: Candidate[], proposedBy: string, batchId?: string, activeOnly = false) {

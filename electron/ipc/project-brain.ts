@@ -1,10 +1,7 @@
 import { ipcMain } from 'electron'
-import { realpath } from 'node:fs/promises'
 import { z } from 'zod'
-import { inspectGitRepo } from '../git/git-service.js'
-import type { AgentSessionManager } from '../orchestration/agent-session-manager.js'
-import type { SwarmRepository } from '../swarm/swarm-store.js'
-import { BrainCommands, type BrainSession } from '../project-brain/commands.js'
+import { brainContext, type BrainHostDeps } from '../project-brain-host.js'
+import { BrainCommands } from '../project-brain/commands.js'
 import type { BrainProjects } from '../project-brain/projects.js'
 import type { IpcContext } from './context.js'
 import { handleSecure, mainWindowSenderPolicy } from './validators.js'
@@ -55,59 +52,15 @@ const errors: Record<string, string> = {
   brain_evidence_unverifiable: '当前分支或工作树证据不满足核验条件（提交不在历史、文件缺失、符号缺失或任务异常），无法更新基线。',
 }
 
-export function registerBrainIpc(ctx: IpcContext, deps: {
-  root?: string; projects?: BrainProjects; sessions: Pick<AgentSessionManager, 'list'>; swarm: SwarmRepository; secrets: () => readonly string[]
-}) {
-  const ws = ctx.workstreamService
-  function resolve(target: z.infer<typeof input>['target']): BrainSession {
-    const unavailable = () => { throw new Error('brain_session_unavailable') }
-    if (target.kind === 'session') {
-      const info = deps.sessions.list().find(s => s.id === target.id)
-      if (!info || info.status === 'closed' || info.handoff || info.sessionRole === 'member' ||
-          (info.workstreamId && ws?.store.isWorkstreamReadOnly(info.workstreamId))) return unavailable()
-      return { sessionId: info.id, cwd: info.cwd, role: info.sessionRole === 'orchestrator' ? 'orchestrator' : 'direct',
-        workstreamId: info.workstreamId ?? undefined }
-    }
-    if (target.kind === 'agent') {
-      const agent = ws?.store.getAgent(target.workstreamId, target.id)
-      if (!agent || agent.archived || ws?.store.isWorkstreamReadOnly(target.workstreamId)) return unavailable()
-      return { sessionId: agent.id, role: 'member', cwd: agent.worktreePath ?? agent.cwd,
-        workstreamId: target.workstreamId, task: agent.taskId ?? undefined }
-    }
-    const member = deps.swarm.getMember(target.id)
-    if (!member || member.swarmId !== target.swarmId || member.state === 'killed' ||
-        deps.swarm.isSessionReadOnly(target.swarmId)) return unavailable()
-    const workstreamId = ws ? deps.swarm.ownerOf(member.swarmId) : null
-    const agent = workstreamId ? ws?.store.getAgent(workstreamId, member.id) : undefined
-    if (ws && (!workstreamId || ws.store.isWorkstreamReadOnly(workstreamId) || !agent || agent.archived ||
-        agent.role !== 'swarm-member' || agent.swarmSessionId !== member.swarmId || agent.swarmMemberId !== member.id)) {
-      return unavailable()
-    }
-    return { sessionId: member.id, role: 'member', cwd: member.worktreePath ?? member.cwd,
-      workstreamId: workstreamId ?? undefined, task: agent?.taskId ?? undefined }
-  }
+export function registerBrainIpc(ctx: IpcContext, deps: BrainHostDeps & { projects?: BrainProjects }, invalidate?: () => void) {
+  const { resolve, tasks } = brainContext(deps, ctx.workstreamService)
   const notifyInvalidated = () => {
     const win = ctx.liveWindow()
-    if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) {
-      win.webContents.send('project-brain:invalidate')
+    if (win && !win.isDestroyed?.() && !win.webContents.isDestroyed?.()) {
+      win.webContents.send?.('project-brain:invalidate')
     }
   }
-  const commands = new BrainCommands(deps.projects ?? deps.root!, { secrets: deps.secrets }, async (session, commonDir) => {
-    if (!ws || !session.workstreamId) return []
-    const owner = ws.store.getWorkstream(session.workstreamId)
-    if (!owner) return []
-    const actual = await realpath(commonDir)
-    for (const repo of owner.repos) {
-      const git = await inspectGitRepo(repo.rootPath)
-      if (!git.ok || !git.commonDir || await realpath(git.commonDir) !== actual) continue
-      return ws.tasks.listTasks(owner.id).filter(t => t.repoId === repo.repoId ||
-        (!t.repoId && owner.repos.length === 1)).map(t => ({
-        key: owner.id + '/' + t.id, id: t.id, title: t.title, status: t.status,
-        paths: t.links.flatMap(link => link.kind === 'document' || link.kind === 'experiment' ? [link.path] : []),
-      }))
-    }
-    return []
-  }, notifyInvalidated)
+  const commands = new BrainCommands(deps.projects ?? deps.root, { secrets: deps.secrets }, tasks, notifyInvalidated)
   handleSecure('project-brain:command', {
     authorize: mainWindowSenderPolicy(() => ctx.liveWindow()?.webContents.id ?? null), schema: input,
     handler: async ({ target, text }) => {
@@ -116,6 +69,11 @@ export function registerBrainIpc(ctx: IpcContext, deps: {
       } catch (error) {
         const code = error instanceof Error && /^brain_[a-z_]+$/.test(error.message) ? error.message : 'brain_failed'
         return { ok: false, error: errors[code] ?? '本地命令未完成，请重新查看后操作。' }
+      } finally {
+        // Reads and previews do not change content. A failed purge can still leave a journal.
+        if (/^\s*\/brain[ \t]+(?:seed|propose|approve|reject|revoke|edit|verify|scope|rank|confirm|retry)\b/i.test(text)) {
+          invalidate?.()
+        }
       }
     },
   })

@@ -15,6 +15,7 @@ export function applies(required: Scope, current: Scope) {
     required[key] === undefined || required[key] === current[key])
 }
 
+export const MAX_ENTRY_REFS = 20
 const evidence = z.strictObject({
   commit: z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/),
   path: z.string().min(1).max(1024).refine(p =>
@@ -24,7 +25,7 @@ const evidence = z.strictObject({
 const body = z.string().trim().min(1).max(8192)
 export const draft = z.strictObject({
   kind: z.enum(['decision', 'rejection', 'preference', 'experience', 'pointer']),
-  title: label, body, scope, tags: z.array(label).max(20), evidenceRefs: z.array(evidence).max(20),
+  title: label, body, scope, tags: z.array(label).max(20), evidenceRefs: z.array(evidence).max(MAX_ENTRY_REFS),
   sourceType: label, sourceId: label, expiresAt: timestamp.optional(),
   hardConstraint: z.boolean().default(false), alwaysOn: z.boolean().default(false),
   priority: z.int().min(0).max(100).default(0),
@@ -37,6 +38,18 @@ const entry = draft.extend({
 })
 export type Entry = z.infer<typeof entry>
 export type Candidate = z.input<typeof draft>
+
+// Task numbers restart in every Workstream. A legacy bare number needs an
+// independent owner reference before it can be shared with a scoped agent.
+export function visibleIn(e: Entry, context: Scope, now: number) {
+  if (e.status !== 'confirmed' || (e.expiresAt !== undefined && e.expiresAt <= now)) return false
+  const task = e.scope.task
+  if (task && !task.includes('/') && context.task?.includes('/')) {
+    if (!e.evidenceRefs.some(ref => ref.task === context.task)) return false
+    return applies(e.scope, { ...context, task: context.task.split('/')[1] })
+  }
+  return applies(e.scope, context)
+}
 
 export const snapshot = z.strictObject({
   version: z.literal(1), projectId: uuid, revision: z.int().nonnegative(),

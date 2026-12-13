@@ -163,6 +163,7 @@ test('E5/E9: IPC derives identity from the host, rejects forged authority and ne
   const target = { kind: 'session', id: 's' }
   const info = { id: 's', cwd, sessionRole: 'orchestrator', workstreamId: 'ws', status: 'idle' }
   const agent = { role: 'swarm-member', swarmSessionId: 'sw', swarmMemberId: 'm', taskId: 'TASK-7' }
+  let invalidations = 0
   const workstreamService = {
     store: {
       getWorkstream: id => ({ id, repos: [{ repoId: 'repo', rootPath: cwd }] }),
@@ -174,7 +175,7 @@ test('E5/E9: IPC derives identity from the host, rejects forged authority and ne
   const dispose = registerBrainIpc({ workstreamService, liveWindow: () => ({ webContents: { id: 7 } }) }, {
     root, sessions: { list: () => [info] },
     secrets: () => [], swarm: { ownerOf: () => 'ws', getMember: () => ({ id: 'm', cwd, swarmId: 'sw' }), isSessionReadOnly: () => false },
-  })
+  }, () => { invalidations++ })
   const call = (extra, id = 7) => invoke({ sender: { id } }, { text: '/brain seed', target, ...extra })
   assert.equal((await call({}, 8)).ok, false)
   for (const extra of [{ submittedAt: 1 }, { role: 'direct' }, { projectId: 'p' }, { target: { ...target, cwd } },
@@ -194,8 +195,12 @@ test('E5/E9: IPC derives identity from the host, rejects forged authority and ne
   assert.match((await call({ text: '/brain recover registry' })).error, /无需恢复/)
   assert.ok((await call({ text: '/brain scope ' + id + '@r2 task=TASK-7' })).ok)
   const member = text => call({ target: { kind: 'member', id: 'm', swarmId: 'sw' }, text })
+  const afterWrite = invalidations
+  assert.ok(afterWrite > 0)
+  await call({ text: '/brain help' })
   assert.match((await member('/brain list')).text, /Auto/)
   assert.match((await member('/brain show ' + id)).text, /TASK-7 当前状态 done/)
+  assert.equal(invalidations, afterWrite)
   agent.taskId = 'TASK-8'
   assert.equal((await member('/brain show ' + id)).ok, false)
   agent.swarmSessionId = 'another'

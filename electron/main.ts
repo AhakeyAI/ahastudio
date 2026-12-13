@@ -350,6 +350,7 @@ app.whenReady().then(async () => {
   // U2: one loopback control-plane endpoint, one token table and one MCP server for every agent.
   const controlPlane = new AgentControlPlaneServer();
   const agentTokens = new AgentTokenTable();
+  const { BRAIN_QUERY, createBrainMcp, withBrainApproval } = await import('./project-brain-mcp.js');
   const { createSwarmDriverLauncher } = await import('./swarm/swarm-drivers.js');
   const { SWARM_TOOL_NAMES } = await import('./swarm/swarm-permissions.js');
   const { SwarmCoordinatorWakes, buildSwarmCoordinatorInstructions, buildSwarmLobbyInstructions } = await import('./swarm/swarm-coordinator.js');
@@ -433,7 +434,7 @@ app.whenReady().then(async () => {
     deliverOrchestratorWake: async ({ sessionId, prompt }) => (workstreamSessions
       ? workstreamSessions.wake(sessionId, prompt)
       : { status: 'not_accepted', reason: 'Orchestrator 会话尚未就绪' }),
-    launchDriver: createWorkstreamDriverLauncher({ userDataDir: app.getPath('userData'), mcpServerPath: agentMcpServerPath, nodePath: resolveBinaryFromPath('node') ?? 'node' }),
+    launchDriver: withBrainApproval(createWorkstreamDriverLauncher({ userDataDir: app.getPath('userData'), mcpServerPath: agentMcpServerPath, nodePath: resolveBinaryFromPath('node') ?? 'node' })),
     availableClis: swarmAvailableClis,
     onAgentTimelinePatch: (change) => {
       for (const listener of workstreamTimelineListeners) listener(change);
@@ -513,7 +514,7 @@ app.whenReady().then(async () => {
   }
   const swarmService = new SwarmService({
     store: swarmStore,
-    launchDriver: createSwarmDriverLauncher({ userDataDir: app.getPath('userData'), mcpServerPath: agentMcpServerPath, nodePath: resolveBinaryFromPath('node') ?? 'node' }),
+    launchDriver: withBrainApproval(createSwarmDriverLauncher({ userDataDir: app.getPath('userData'), mcpServerPath: agentMcpServerPath, nodePath: resolveBinaryFromPath('node') ?? 'node' })),
     endpointUrl: () => controlPlane.url('swarm'),
     tokens: agentTokens.scope('swarm'),
     availableClis: swarmAvailableClis,
@@ -524,8 +525,13 @@ app.whenReady().then(async () => {
     },
     autoCleanup: () => swarmSettings().swarmAutoCleanup !== false,
   });
-  controlPlane.mount(swarmControlMount(swarmService));
-  if (workstreamService) controlPlane.mount(workstreamControlMount(workstreamService));
+  const brainDeps: import('./project-brain-host.js').BrainHostDeps = {
+    root: join(app.getPath('userData'), 'project-brain'), sessions: { list: () => agentSessions.list() },
+    swarm: swarmStore, secrets: () => agentTokens.redactionSecrets(),
+  };
+  const brain = createBrainMcp(brainDeps, workstreamService ?? undefined);
+  controlPlane.mount(brain.extend(swarmControlMount(swarmService)));
+  if (workstreamService) controlPlane.mount(brain.extend(workstreamControlMount(workstreamService)));
   let swarmEndpointReady = false;
   try {
     await controlPlane.listen();
@@ -550,7 +556,7 @@ app.whenReady().then(async () => {
     return {
       serverPath: agentMcpServerPath, command: node, args: [agentMcpServerPath],
       env: agentMcpEnv(credentials),
-      requiredTool: 'CreateTask', approvedTools: [...WORKSTREAM_TOOL_NAMES], secrets: [credentials.token],
+      requiredTool: 'CreateTask', approvedTools: [...WORKSTREAM_TOOL_NAMES, BRAIN_QUERY], secrets: [credentials.token],
     };
   };
   // One token per main conversation: lobby until a Swarm binds it, then that Swarm's coordinator.
@@ -561,7 +567,7 @@ app.whenReady().then(async () => {
     return {
       serverPath: agentMcpServerPath, command: node, args: [agentMcpServerPath],
       env: agentMcpEnv(credentials),
-      requiredTool: 'start_swarm', approvedTools: ['start_swarm', ...SWARM_TOOL_NAMES], secrets: [credentials.token],
+      requiredTool: 'start_swarm', approvedTools: ['start_swarm', ...SWARM_TOOL_NAMES, BRAIN_QUERY], secrets: [credentials.token],
     };
   };
   const swarmIdleSweep = setInterval(() => {
@@ -867,10 +873,7 @@ app.whenReady().then(async () => {
   const brainProjects = new BrainProjects(join(app.getPath('userData'), 'project-brain'), {
     secrets: () => agentTokens.redactionSecrets(),
   });
-  const disposeBrain = registerBrainIpc(ipcCtx, {
-    projects: brainProjects, sessions: agentSessions,
-    swarm: swarmStore, secrets: () => agentTokens.redactionSecrets(),
-  });
+  const disposeBrain = registerBrainIpc(ipcCtx, { ...brainDeps, projects: brainProjects }, () => brain.reader.invalidate());
   stopCodexWorkersOnQuit = () => {
     // Always disposed so the final state is saved; sessions resume on the next launch.
     const sessions = agentSessions.dispose();
