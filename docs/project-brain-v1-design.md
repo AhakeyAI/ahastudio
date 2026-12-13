@@ -87,9 +87,10 @@ Agent 只能通过单独授权通道提候选，同源去重，限制数量和�
 /brain approve B17@r1
 /brain reject B18@r1
 /brain edit B17@r2 该方案仅在 Windows 下否决
+/brain retitle B17@r3 Windows 下否决方案 A
 /brain history B17
 /brain quote B17
-/brain revoke B17@r3
+/brain revoke B17@r4
 /brain purge B17
 /brain confirm <清除预览码>
 /brain projects
@@ -131,6 +132,7 @@ Agent 只能通过单独授权通道提候选，同源去重，限制数量和�
 | TASK-25 | Git/任务指针核验、候选与 seed 批次、本地 IPC 和命令卡片，接通重绑与纠错，验证 E1、E2、E5–E9 |
 | TASK-26 | 内存检索、三层排序、预算与只读查询，验证 E1–E4、E9 |
 | TASK-27/28 | 接入首轮与引用、换脑、移交及成员，重跑 E1–E9 |
+| TASK-29 | 补齐索引标题纠正、草稿与队列失效、已读会话纠正提示，复核 E5、E7、E9 |
 | TASK-30 | 汇总离线与真实对照，列出不支持的 CLI 和未测场景 |
 
-原 TASK-29 失效机制已前移。P0-3 的决策采集并入 TASK-25，不单建活动系统。
+原 TASK-29 的基础失效机制已前移。P0-3 的决策采集并入 TASK-25，不单建活动系统。参见[查询与纠正契约](./project-brain-query.md)和[验收记录](./project-brain-acceptance.md)。

@@ -190,6 +190,7 @@ export class BrainStore {
         if (!e.evidenceRefs.length || op.digests.length !== e.evidenceRefs.length) throw new Error('brain_invalid_change')
         patch = { evidenceRefs: e.evidenceRefs.map((ref, i) => ({ ...ref, digest: op.digests[i]! })) }
       } else if (op.action === 'edit') patch = { body: op.body }
+      else if (op.action === 'retitle') patch = { title: op.title }
       else patch = { status: 'revoked' }
     }
     claimSubmission(this.root, person)
@@ -226,6 +227,10 @@ export class BrainStore {
   }
 
   confirm(person: Submission, code: string) {
+    return this.confirmOperation(person, code).action
+  }
+
+  confirmOperation(person: Submission, code: string) {
     const { op, targets } = this.previews.consume(person, this.clock(), code)
     const entries = this.review(person, op)
     if (!isDeepStrictEqual(targets, entries.map(e => e.id + '@' + e.revision).sort())) throw new Error('brain_stale')
@@ -251,6 +256,6 @@ export class BrainStore {
         this.journal.finish(this.db)
         break
     }
-    return op.action
+    return op
   }
 }

@@ -160,8 +160,9 @@ async function makeSwarm(t, { repo, behaviors, availableClis = ['codex', 'claude
 test('member receives project hints only on a fresh thread and never in its local timeline', async t => {
   const { repo } = makeRepo(t, { 'a.txt': 'a\n' });
   const calls = [], prompts = [];
+  const brainPrompt = async req => { calls.push(req); return 'member-private-index\n'; };
   const { service, store } = await makeSwarm(t, {
-    repo, brainPrompt: async req => { calls.push(req); return 'member-private-index\n'; },
+    repo, brainPrompt,
     behaviors: { scout: async ({ prompt }) => { prompts.push(prompt); return 'done'; } },
   });
   const swarm = await service.createSwarm({ title: 'scope', objective: 'compare options', repoPath: repo });
@@ -170,6 +171,8 @@ test('member receives project hints only on a fresh thread and never in its loca
   const member = store.listMembers(swarm.id)[0];
   const idle = n => waitFor(() => prompts.length === n && store.getMember(member.id).state === 'waiting', { label: 'member waiting' });
   await idle(1);
+  let acknowledged = false;
+  brainPrompt.correction = id => id === member.id ? { text: 'changed-reference\n', accepted() { acknowledged = true; } } : undefined;
   service.postMessage(coordinator, { text: '@scout continue' });
   await idle(2);
   assert.equal(calls.length, 1);
@@ -177,7 +180,9 @@ test('member receives project hints only on a fresh thread and never in its loca
   assert.match(calls[0].text, /inspect parser[\s\S]+compare options/);
   assert.match(prompts[0], /member-private-index/);
   assert.doesNotMatch(prompts[1], /member-private-index/);
-  assert.doesNotMatch(JSON.stringify(service.memberTimeline(member.id)), /member-private-index/);
+  assert.match(prompts[1], /changed-reference/);
+  assert.ok(acknowledged);
+  assert.doesNotMatch(JSON.stringify(service.memberTimeline(member.id)), /member-private-index|changed-reference/);
 });
 
 function posts(service, swarmId) {

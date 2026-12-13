@@ -1,7 +1,7 @@
 import { memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type Ref } from 'react';
 import {
   ArrowUp, Eye, FileText, GitBranch, Globe, Lock, MessageCircleQuestion, MoreHorizontal, ShieldAlert, ShieldX, Square, X } from 'lucide-react';
-import { composerDrafts, type ComposerDraftAttachment } from '../../lib/composer-drafts';
+import { composerDrafts, invalidateQuote, type ComposerDraftAttachment } from '../../lib/composer-drafts';
 import { appendDraftBlock } from '../../lib/composer-targets';
 import { useBrainReceipt } from './BrainReceipt';
 import { prepareImageForAttachment } from '../../lib/image-compression';
@@ -442,8 +442,9 @@ function useComposerCatalog(
 // Memoized: during streaming the session view re-renders on every patch while these props stay the same.
 export const SessionComposer = memo(function SessionComposer(props: SessionComposerProps) {
   const { toolbar, slash, draftKey } = props;
-  const [brainQuote, setBrainQuote] = useState<BrainQuote | null>(() => draftKey ? composerDrafts.get(draftKey).brainQuote ?? null : null);
-  const brain = useBrainReceipt(props.direct && draftKey ? { kind: 'session', id: draftKey } : null, setBrainQuote);
+  const [brainQuote, setBrainQuote] = useState<BrainQuote | 'invalid' | null>(() => draftKey ? composerDrafts.get(draftKey).brainQuote ?? null : null);
+  const brain = useBrainReceipt(props.direct && draftKey ? { kind: 'session', id: draftKey } : null, setBrainQuote,
+    change => setBrainQuote(old => invalidateQuote(old, change) ?? null));
   const [draft, setDraft] = useState(() => (draftKey ? composerDrafts.get(draftKey).text : ''));
   const brainDraft = isBrainBoardMessage(draft);
   const brainArguments = brainDraft && !/^\s*\/brain$/iu.test(draft);
@@ -935,7 +936,7 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
       if (await brain.run(text) && draftRef.current === draft) clearDraft();
       return;
     }
-    if ((!text && attached.length === 0) || blocked || preparing > 0) return;
+    if (brainQuote === 'invalid' || (!text && attached.length === 0) || blocked || preparing > 0) return;
     if (slash && attached.length === 0 && text) {
       if (isModelCommand(text)) {
         clearDraft();
@@ -1051,7 +1052,7 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
     const message = await queue.take(id).finally(() => setQueueBusy(false));
     if (!message || !edit) return;
     setDraft(message.text);
-    setBrainQuote(message.brainQuote ?? null);
+    setBrainQuote(message.brainQuoteInvalid ? 'invalid' : message.brainQuote ?? null);
     if (message.freshContext) slash?.onArmFreshSession();
     setAttached(message.attachments.flatMap((attachment): ComposerDraftAttachment[] => attachment.type === 'skill' ? [] : [{
       key: attachment.path, kind: attachment.type === 'localImage' ? 'image' : 'file',
@@ -1106,7 +1107,8 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
     <div className="asv-dock-inner">
       {brain.card}
       {brainQuote && <div className="brain-receipt">
-        <header>下一条消息将引用记忆 {brainQuote.id.slice(0, 8)} · 第 {brainQuote.revision} 版
+        <header>{brainQuote === 'invalid' ? '引用已失效，请重新引用或移除后发送' :
+          <>下一条消息将引用记忆 {brainQuote.id.slice(0, 8)} · 第 {brainQuote.revision} 版</>}
           <button type="button" disabled={props.sending || brain.isBusy()} onClick={() => { brain.dismissQuote(); setBrainQuote(null); }}>移除引用</button>
         </header>
       </div>}
@@ -1486,7 +1488,7 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
                   <button
                     type="button"
                     className="asv-round-btn is-primary"
-                    disabled={(!draft.trim() && attached.length === 0) || props.sending || props.steering || blocked || preparing > 0 || brain.isBusy() || queueBusy}
+                    disabled={(!draft.trim() && attached.length === 0) || props.sending || props.steering || blocked || preparing > 0 || brain.isBusy() || queueBusy || (brainQuote === 'invalid' && !brainDraft)}
                     onClick={() => void send()}
                     aria-label={localSlashCommand ? '执行命令' : queueing ? '加入队列' : '发送'}
                     title={localSlashCommand ? '执行斜杠命令（Enter）' : queueing ? '加入队列，本轮结束后发送（Enter）' : '发送（Enter）· Shift+Enter 换行'}

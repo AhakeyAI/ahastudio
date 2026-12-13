@@ -64,6 +64,7 @@ export const change = z.discriminatedUnion('action', [
   rank,
   target.extend({ action: z.enum(['approve', 'reject', 'revoke']) }),
   target.extend({ action: z.literal('edit'), body }),
+  target.extend({ action: z.literal('retitle'), title: label }),
   target.extend({ action: z.literal('scope'), scope }),
   target.extend({ action: z.literal('verify'), digests: z.array(z.string().regex(/^[0-9a-f]{64}$/)).min(1).max(20) }),
 ])

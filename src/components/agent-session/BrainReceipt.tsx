@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
-import type { BrainQuote, BrainReceipt, BrainTarget } from '../../types'
+import type { BrainInvalidation, BrainQuote, BrainReceipt, BrainTarget } from '../../types'
 import './brain-receipt.css'
 
-type ReceiptEntry = { clear: () => void; isBusy: () => boolean }
+type ReceiptEntry = { clear: () => void; isBusy: () => boolean; invalidate: (change: BrainInvalidation) => void }
 const mountedReceipts = new Set<ReceiptEntry>()
 let detachInvalidation: (() => void) | null = null
 
@@ -15,7 +15,9 @@ function clearReceipts(except?: ReceiptEntry) {
 function attachReceipt(entry: ReceiptEntry) {
   mountedReceipts.add(entry)
   if (!detachInvalidation && typeof window !== 'undefined' && window.vibeMeet?.onBrainInvalidate) {
-    detachInvalidation = window.vibeMeet.onBrainInvalidate(() => clearReceipts())
+    detachInvalidation = window.vibeMeet.onBrainInvalidate((change = {}) => {
+      for (const entry of mountedReceipts) entry.invalidate(change)
+    })
   }
   return () => {
     mountedReceipts.delete(entry)
@@ -27,24 +29,38 @@ function attachReceipt(entry: ReceiptEntry) {
 }
 
 // Deliberately separate from the persisted timeline, markdown, and provider messages.
-export function useBrainReceipt(target: BrainTarget | null, onQuote?: (quote: BrainQuote) => void) {
+export function useBrainReceipt(target: BrainTarget | null, onQuote?: (quote: BrainQuote) => void,
+  onChange?: (change: BrainInvalidation) => void) {
   const owner = JSON.stringify(target)
   const [result, setResult] = useState<{ owner: string; value: BrainReceipt } | null>(null)
   const busy = useRef(false)
+  const generation = useRef(0)
+  const onChangeRef = useRef(onChange)
+  onChangeRef.current = onChange
   const entryRef = useRef<ReceiptEntry | null>(null)
   useEffect(() => {
-    const entry: ReceiptEntry = { clear: () => setResult(null), isBusy: () => busy.current }
+    const entry: ReceiptEntry = { clear: () => setResult(null), isBusy: () => busy.current, invalidate: change => {
+      generation.current++
+      setResult(null)
+      onChangeRef.current?.(change)
+    } }
     entryRef.current = entry
     return attachReceipt(entry)
   }, [])
   const run = async (text: string) => {
     if (busy.current) return false
     busy.current = true
+    const start = generation.current
     const batch = result?.owner === owner && text.startsWith('/brain select ') ? result.value.batch : undefined
-    const report = (text: string) => setResult({ owner, value: { text, ...(batch ? { batch } : {}) } })
+    // Never reattach a purged batch from the closure, including on late errors.
+    const report = (text: string) => setResult({ owner, value: { text, ...(batch && start === generation.current ? { batch } : {}) } })
     report('正在核对本地项目…')
     try {
       const response = target && await window.vibeMeet?.brainCommand?.({ target, text })
+      if (start !== generation.current && !(response?.ok && response.cleared)) {
+        report('项目记忆已更新，请重新查看。')
+        return false
+      }
       if (response?.ok) {
         if (response.quote) onQuote?.(response.quote)
         if (response.cleared) clearReceipts(entryRef.current ?? undefined)

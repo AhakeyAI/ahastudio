@@ -11,14 +11,20 @@ export type BrainTarget = { kind: 'session'; id: string } | { kind: 'agent'; id:
 
 export const BRIEFING_MAX_BYTES = 6144
 export type BrainBudget = { kind: 'first' } | { kind: 'rollover'; remainingBytes: number }
-export type BrainPromptLoader = (request: {
+/** Begin only at driver dispatch. An abandoned preparation has no observable effects. */
+export type BrainDelivery = { begin?: () => (possiblyDelivered: boolean) => void }
+export type BrainPromptLoader = ((request: {
   target: BrainTarget
   text: string
   budget: BrainBudget | null
   hasQuery: boolean
   quote?: BrainQuote
+  delivery?: BrainDelivery
   signal?: AbortSignal
-}) => Promise<string>
+}) => Promise<string>) & {
+  reset?: (sessionId: string) => void
+  correction?: (sessionId: string) => { text: string; accepted(): void } | undefined
+}
 
 export const QUOTE_UNAVAILABLE = '引用的项目记忆已变化、不可用或无法核验。请重新引用或移除后再发送。'
 

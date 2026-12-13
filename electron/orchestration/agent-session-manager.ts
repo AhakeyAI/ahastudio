@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { basename } from 'node:path';
-import { BRIEFING_MAX_BYTES, loadBrainPrompt, QUOTE_UNAVAILABLE, type BrainPromptLoader, type BrainQuote } from '../agent-runtime/brain-prompt.js';
+import { BRIEFING_MAX_BYTES, loadBrainPrompt, QUOTE_UNAVAILABLE, type BrainDelivery, type BrainPromptLoader, type BrainQuote } from '../agent-runtime/brain-prompt.js';
+import { startTurnClassified } from '../agent-runtime/turn-delivery.js';
 import {
   driverCapabilities, normalizeDriverId, supportedPermission, supportedPolicy, terminalResumeArgs, type AgentDriverCapabilities,
 } from '../agent-drivers/driver-capabilities.js';
@@ -101,6 +102,7 @@ export interface SessionHandoff {
 
 export interface QueuedMessage {
   brainQuote?: BrainQuote;
+  brainQuoteInvalid?: true;
   id: string;
   text: string;
   attachments: AgentTurnAttachment[];
@@ -644,6 +646,21 @@ export class AgentSessionManager {
     }
   }
 
+  /** Keep the person's draft, but never auto-deliver it without the requested reference. */
+  invalidateBrainQuotes(change: { projectId?: string; id?: string }) {
+    let changed = false;
+    for (const { info } of this.sessions.values()) {
+      for (const message of info.queued) {
+        const quote = message.brainQuote;
+        if (!quote || (change.projectId && change.projectId !== quote.projectId) || (change.id && change.id !== quote.id)) continue;
+        delete message.brainQuote;
+        message.brainQuoteInvalid = true;
+        changed = true;
+      }
+    }
+    if (changed) this.sessionsChanged();
+  }
+
   /** Takes a message out of the queue (to edit or drop it) and returns it. */
   unqueue(id: string, messageId: string): QueuedMessage | null {
     const session = this.sessions.get(id);
@@ -671,6 +688,12 @@ export class AgentSessionManager {
     if (info.queuePaused || !info.queued.length || this.disposing) return false;
     const idle = info.status === 'idle' && Boolean(session.driver?.alive) && !session.driver?.busy && session.requests.size === 0;
     if (!idle && !this.resumable(session)) return false;
+    if (info.queued[0]?.brainQuoteInvalid) {
+      info.queuePaused = true;
+      info.error = QUOTE_UNAVAILABLE;
+      this.sessionsChanged();
+      return false;
+    }
     const next = info.queued.shift()!;
     this.sessionsChanged();
     const { id: _id, queuedAt, ...message } = next;
@@ -678,6 +701,10 @@ export class AgentSessionManager {
     void this.send(info.id, { ...message, submittedAt: queuedAt }).then((delivery) => {
       if (delivery.status === 'accepted' || !this.sessions.has(info.id)) return;
       if (delivery.status === 'not_accepted' && (next.brainQuote || delivery.reason === PERMISSION_CHANGED_BEFORE_SEND)) {
+        if (delivery.reason === QUOTE_UNAVAILABLE) {
+          delete next.brainQuote;
+          next.brainQuoteInvalid = true;
+        }
         info.queued.unshift(next);
         info.error = delivery.reason;
       }
@@ -717,6 +744,7 @@ export class AgentSessionManager {
     const budget = briefing
       ? { kind: 'rollover' as const, remainingBytes: BRIEFING_MAX_BYTES - Buffer.byteLength(rollover ? text : prefix) }
       : firstPerson ? { kind: 'first' as const } : null;
+    const exposure: BrainDelivery = {};
     let memory = '';
     if ((budget && this.deps.brainPrompt) || input.brainQuote) {
       // Reserve the turn before the first await. No person turn or approval window
@@ -727,7 +755,7 @@ export class AgentSessionManager {
       info.status = 'starting';
       this.sessionsChanged();
       const prepared = await loadBrainPrompt(this.deps.brainPrompt, {
-        target: { kind: 'session', id: info.id }, text: prefix ? text + '\n' + prefix : text, budget, quote: input.brainQuote,
+        target: { kind: 'session', id: info.id }, text: prefix ? text + '\n' + prefix : text, budget, quote: input.brainQuote, delivery: exposure,
         hasQuery: Boolean(session.launchedWorkstreamId || session.launchedSwarmMcp), signal: controller.signal,
       });
       if (session.preparingBrain === controller) session.preparingBrain = undefined;
@@ -746,6 +774,11 @@ export class AgentSessionManager {
       }
       memory = prepared;
     }
+    // Prefer the required header. A full briefing defers the notice to a later turn.
+    const limit = budget?.kind === 'rollover' ? Math.min(512, budget.remainingBytes) : budget ? 1024 : Infinity;
+    const notice = this.deps.brainPrompt?.correction?.(info.id);
+    const correction = notice && Buffer.byteLength(notice.text + memory) <= limit ? notice : undefined;
+    if (correction) memory = correction.text + memory;
     const providerPrompt = rollover ? text + memory
       : (prefix ? prefix + memory + '\n\n' : memory) + text;
     const attachments = input.attachments ?? [];
@@ -775,14 +808,17 @@ export class AgentSessionManager {
     // A synchronous completion may drain the queue before startTurn resolves.
     if (budget) session.brainPending = undefined;
     this.sessionsChanged();
-    const delivery = await driver.startTurn({
+    const settle = exposure.begin?.();
+    const delivery = await startTurnClassified(driver, {
       turnKey, prompt: providerPrompt, ...(attachments.length ? { attachments } : {}),
       effort: input.effort !== undefined ? input.effort : info.effort,
       ...(input.model && input.model !== info.model ? { model: input.model } : {}),
       ...(needsPermissionSync ? { policy: info.policy, permission: info.permission, executionScope: 'direct' as const } : {}),
       ...(input.network !== undefined && input.network !== info.network ? { network: input.network } : {}),
     });
+    settle?.(delivery.status !== 'not_accepted');
     if (delivery.status === 'accepted') {
+      correction?.accepted();
       session.hasTurns = true;
       // One-shot: consumed only by a turn the provider took (a re-armed prefix stays for the next one).
       if (armedPrefix && session.nextTurnPrefix === armedPrefix) session.nextTurnPrefix = null;
@@ -1554,6 +1590,7 @@ export class AgentSessionManager {
         ...(rejoin && info.providerSessionId ? { resumeSessionId: info.providerSessionId } : {}),
       });
       if (!session.driver.alive) throw new Error(info.error ?? 'The agent closed while starting');
+      if (!rejoin && session.generation === generation) this.deps.brainPrompt?.reset?.(info.id);
       const offeredModels = session.driver.models?.() ?? [];
       if (offeredModels.length > 0) this.providerModels.set(info.provider, structuredClone(offeredModels));
       // What the provider actually uses, e.g. a default from the person's own config.

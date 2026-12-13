@@ -534,6 +534,8 @@ app.whenReady().then(async () => {
     swarm: swarmStore, secrets: () => agentTokens.redactionSecrets(),
   };
   const brain = createBrainMcp(brainDeps, workstreamService ?? undefined);
+  brainPrompt.correction = brain.prompt.correction;
+  brainPrompt.reset = brain.prompt.reset;
   controlPlane.mount(brain.extend(swarmControlMount(swarmService)));
   if (workstreamService) controlPlane.mount(brain.extend(workstreamControlMount(workstreamService)));
   let swarmEndpointReady = false;
@@ -878,7 +880,11 @@ app.whenReady().then(async () => {
   const brainProjects = new BrainProjects(join(app.getPath('userData'), 'project-brain'), {
     secrets: () => agentTokens.redactionSecrets(),
   });
-  const disposeBrain = registerBrainIpc(ipcCtx, { ...brainDeps, projects: brainProjects }, () => brain.reader.invalidate());
+  const disposeBrain = registerBrainIpc(ipcCtx, { ...brainDeps, projects: brainProjects }, () => brain.reader.invalidate(),
+    change => {
+      brain.reader.corrections.invalidate(change);
+      agentSessions.invalidateBrainQuotes(change);
+    });
   stopCodexWorkersOnQuit = () => {
     // Always disposed so the final state is saved; sessions resume on the next launch.
     const sessions = agentSessions.dispose();

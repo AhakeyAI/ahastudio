@@ -17,6 +17,7 @@ export function sessionScope(session: BrainSession, branch?: string): Scope {
   const task = session.task && session.workstreamId ? session.workstreamId + '/' + session.task : undefined
   return { branch, task, platform: process.platform }
 }
+export interface BrainInvalidation { projectId?: string; id?: string }
 export interface BrainReceipt {
   quote?: import('../agent-runtime/brain-prompt.js').BrainQuote
   text: string
@@ -29,6 +30,7 @@ const help = [
   '/brain propose 标题 | 取舍理由 · 仅创建待审决策，请勿重复 AGENTS.md 通用规则',
   '/brain list active|pending|all · /brain show <id> · /brain history <id>',
   '/brain quote <id> · 将一条已核验记忆附到下一条本人消息，发送前再次核验',
+  '/brain retitle <id>@r<修订号> <新标题> · 更正索引标题，保留原证据',
   '/brain approve|reject|revoke|verify <id>@r<修订号> · /brain edit <id>@r<修订号> <新正文>',
   '/brain scope <id>@r<修订号> project 或 branch=main platform=win32 task=TASK-1',
   '/brain rank <id>@r<修订号> <硬约束 0/1> <常驻 0/1> <优先级 0–100>',
@@ -80,7 +82,7 @@ export class BrainCommands {
   private readonly root?: string
   constructor(projectsOrRoot: BrainProjects | string, private readonly options: BrainOptions,
     private readonly tasks: (session: BrainSession, commonDir: string) => Promise<TaskFact[]>,
-    private readonly onInvalidate?: () => void) {
+    private readonly onInvalidate?: (change: BrainInvalidation) => void) {
     if (typeof projectsOrRoot === 'string') this.root = projectsOrRoot
     else this.projects = projectsOrRoot
   }
@@ -110,15 +112,15 @@ export class BrainCommands {
       current()
       return safeReceipt({ text, ...extra }, this.options)
     }
-    const invalidate = () => {
-      this.onInvalidate?.()
+    const invalidate = (change: BrainInvalidation = {}) => {
+      this.onInvalidate?.(change)
       return { cleared: true } as const
     }
     const route = action === 'confirm' ? projects.confirmationRoute(sessionId, args) : undefined
     if (route && route.kind !== 'store') {
       if (route.kind === 'registry') projects.confirmRecovery(person(route.projectId), args)
       else await projects.confirmRelink(person(route.projectId), cwd, args)
-      return receipt('已更新本机项目绑定。', invalidate())
+      return receipt('已更新本机项目绑定。', invalidate(route.kind === 'registry' ? {} : { projectId: route.projectId }))
     }
     if (action === 'recover' && args === 'registry') {
       // Recovery must work before the current directory can resolve to a project.
@@ -144,7 +146,7 @@ export class BrainCommands {
     if (store.status === 'read_only') throw new Error('brain_read_only')
     if (action === 'retry' && !args) {
       if (store.status !== 'purge_pending') return receipt('没有待续清的操作。')
-      try { store.retryPurge() } finally { this.onInvalidate?.() }
+      try { store.retryPurge() } finally { invalidate({ projectId: store.id }) }
       return receipt('已完成续清。', { cleared: true })
     }
     if (store.status === 'purge_pending') throw new Error('brain_purge_pending')
@@ -234,14 +236,15 @@ export class BrainCommands {
     }
     if (action === 'recover' && !args) return preview({ action: 'recover' })
     if (action === 'confirm') {
-      let confirmed: HighImpact['action']
+      let confirmed: HighImpact
       try {
-        confirmed = store.confirm(user, args)
+        confirmed = store.confirmOperation(user, args)
       } catch (error) {
-        if ((store.status as string) === 'purge_pending') this.onInvalidate?.()
+        if ((store.status as string) === 'purge_pending') invalidate({ projectId: store.id })
         throw error
       }
-      return receipt('已确认并保存。', confirmed === 'purge' || confirmed === 'recover' ? invalidate() : undefined)
+      return receipt('已确认并保存。', confirmed.action === 'batch' ? undefined :
+        invalidate({ projectId: store.id, ...('id' in confirmed ? { id: confirmed.id } : {}) }))
     }
     if (action === 'select' && rest.length) return preview({ action: 'batch', batchId: key, selected: rest.join(' ') === 'none' ? [] : rest })
     if (action === 'purge') {
@@ -250,6 +253,7 @@ export class BrainCommands {
       return preview({ action: 'purge', id: e.id, revision: e.revision })
     }
     const ref = target(key)
+    const changed = () => invalidate({ projectId: store.id, id: ref.id })
     if (action === 'verify' && !rest.length) {
       const e = store.history(ref.id).at(-1)
       if (!e || e.revision !== ref.revision) throw new Error('brain_stale')
@@ -257,13 +261,14 @@ export class BrainCommands {
       const digests = await captureBaseline(repo.rootPath, e, await tasks())
       await ensureBound()
       store.change(user, { action: 'verify', ...ref, digests })
-      return receipt('已更新核验基线 · ' + ref.id + '@r' + (ref.revision + 1))
+      return receipt('已更新核验基线 · ' + ref.id + '@r' + (ref.revision + 1), changed())
     }
     if ((action === 'approve' || action === 'reject' || action === 'revoke') && !rest.length) {
       store.change(user, { action, ...ref })
-      return receipt('已保存 · ' + ref.id + '@r' + (ref.revision + 1), action === 'revoke' ? invalidate() : undefined)
+      return receipt('已保存 · ' + ref.id + '@r' + (ref.revision + 1), action === 'revoke' ? changed() : undefined)
     }
     else if (action === 'edit' && rest.length) store.change(user, { action, ...ref, body: args.slice(key.length).trim() })
+    else if (action === 'retitle' && rest.length) store.change(user, { action, ...ref, title: args.slice(key.length).trim() })
     else if (action === 'scope' || action === 'rank') {
       if (action === 'rank' && !/^[01] [01] (?:100|\d{1,2})$/.test(rest.join(' '))) return usage()
       const op = action === 'scope' ? { action: 'scope' as const, ...ref, scope: parseScope(rest.join(' '), session.workstreamId) } :
@@ -274,6 +279,6 @@ export class BrainCommands {
         return preview(op.action === 'scope' ? { ...op, action: 'expand' } : op)
       }
     } else return usage()
-    return receipt('已保存 · ' + ref.id + '@r' + (ref.revision + 1))
+    return receipt('已保存 · ' + ref.id + '@r' + (ref.revision + 1), changed())
   }
 }
