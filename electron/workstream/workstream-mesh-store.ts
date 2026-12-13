@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { OrchestrationError } from '../orchestration/orchestration-types.js';
 import {
@@ -170,11 +170,25 @@ export class WorkstreamMeshStore implements SwarmRepository {
     });
   }
 
-  /** The legacy single file is read through a view-only repository: it is never written, moved or deleted. */
+  /**
+   * The legacy single file is read through a view-only repository: it is never written, moved or
+   * deleted. A snapshot from a newer schema is never imported (and no marker is written, so a later
+   * build that understands it can). Swarms whose owner is read-only stay pending in the marker and
+   * are retried on a later start; everything else is imported exactly once.
+   */
   private importLegacy(): string | null {
     const legacy = this.deps.legacyFile?.();
     const marker = join(this.store.rootDir(), SWARM_LEGACY_IMPORT_MARKER);
-    if (!legacy || !existsSync(legacy) || existsSync(marker)) return null;
+    if (!legacy || !existsSync(legacy)) return null;
+    let previous: { sessions?: string[]; pending?: string[] } | null = null;
+    if (existsSync(marker)) {
+      try {
+        previous = JSON.parse(readFileSync(marker, 'utf8')) as { sessions?: string[]; pending?: string[] };
+      } catch {
+        return null;
+      }
+      if (!Array.isArray(previous?.pending) || previous!.pending!.length === 0) return null;
+    }
     let parsedState: Partial<SwarmPersistedState> | null = null;
     const repo = new VersionedSnapshotRepository<SwarmPersistedState>({
       resolveFile: () => legacy,
@@ -186,44 +200,69 @@ export class WorkstreamMeshStore implements SwarmRepository {
       unreadableMessage: `Legacy ${SWARM_STATE_FILENAME} and its backups are unreadable; original files preserved`,
     });
     const notice = repo.load((parsed) => { parsedState = parsed; }, { readOnly: true });
+    const health = repo.getPersistenceHealth();
     repo.close();
+    const parsedVersion = (parsedState as { version?: unknown } | null)?.version;
+    if (health.readOnlyReason === 'newer_snapshot' || (typeof parsedVersion === 'number' && parsedVersion > SWARM_STATE_VERSION)) {
+      const skip = `Legacy ${SWARM_STATE_FILENAME} comes from a newer schema; not imported.`;
+      return notice ? `${notice}\n${skip}` : skip;
+    }
     if (!parsedState) return notice;
     const state = parsedState as Partial<SwarmPersistedState>;
+    const retry = previous ? new Set(previous.pending) : null;
     const imported: string[] = [];
-    const skipped: string[] = [];
+    const pending: string[] = [];
     for (const raw of state.sessions ?? []) {
-      if (!raw || typeof raw.id !== 'string' || this.owners.has(raw.id)) continue;
+      if (!raw || typeof raw.id !== 'string' || this.owners.has(raw.id) || (retry && !retry.has(raw.id))) continue;
       const owner = this.deps.ownerFor(raw);
       if (!owner || !this.store.liveState(owner) || this.store.isWorkstreamReadOnly(owner)) {
-        skipped.push(raw.id);
+        pending.push(raw.id);
         continue;
       }
       const session = raw as SwarmSession & { phase?: string };
       if ((session.phase as string) === 'landing') session.phase = 'executing';
-      this.importSession(owner, session, state.members ?? [], state.posts ?? []);
-      imported.push(session.id);
+      try {
+        this.importSession(owner, session, state.members ?? [], state.posts ?? []);
+        imported.push(session.id);
+      } catch (error) {
+        console.warn(`[swarm] could not import legacy Swarm ${session.id}:`, error);
+        pending.push(session.id);
+      }
     }
     for (const owner of new Set(imported.map((id) => this.owners.get(id)!))) this.recoverAfterRestart(owner);
     try {
       mkdirSync(this.store.rootDir(), { recursive: true });
-      writeFileSync(marker, `${JSON.stringify({ importedAt: this.iso(), source: legacy, sessions: imported, skipped }, null, 2)}\n`, 'utf8');
+      const sessions = [...new Set([...(previous?.sessions ?? []), ...imported])];
+      writeFileSync(marker, `${JSON.stringify({ importedAt: this.iso(), source: legacy, sessions, pending }, null, 2)}\n`, 'utf8');
     } catch (error) {
       console.warn('[swarm] could not record the legacy import:', error);
     }
-    const summary = `Imported ${imported.length} Swarm(s) from the legacy ${SWARM_STATE_FILENAME} (left untouched)${skipped.length ? `; ${skipped.length} without a writable owner were skipped` : ''}.`;
+    const summary = `Imported ${imported.length} Swarm(s) from the legacy ${SWARM_STATE_FILENAME} (left untouched)${pending.length ? `; ${pending.length} pending until their Workstream accepts writes` : ''}.`;
     return notice ? `${notice}\n${summary}` : summary;
   }
 
+  /** A free @handle for `name` among `taken` (`name`, then `name-2`, `name-3`, …). */
+  private static pickHandle(name: string, taken: Set<string>): string {
+    let handle = name;
+    for (let n = 2; taken.has(handle); n += 1) handle = `${name.slice(0, 28)}-${n}`;
+    taken.add(handle);
+    return handle;
+  }
+
   /**
-   * One legacy Swarm into its owner: the session joins `swarms`, each member becomes the agent record
-   * (taking over the handle, title and task of the mirror an older bridge kept for it), and posts not
-   * already on the board are appended to it.
+   * One legacy Swarm into its owner, atomically: every record is built and checked first, posts not
+   * yet on the board are appended (the board is keyed by #seq, so a retry never doubles them), then
+   * the session, its members (each taking over the handle, title and task of the mirror an older
+   * bridge kept for it) and the mirror removals land in one snapshot write. A failure before that
+   * write leaves the Workstream untouched and the Swarm pending.
    */
   private importSession(owner: string, session: SwarmSession, members: readonly SwarmMember[], posts: readonly SwarmPost[]): void {
-    this.store.runMutation(owner, (state) => { state.swarms.push(session); });
-    this.owners.set(session.id, owner);
-    this.posts.set(session.id, []);
-    this.indexPosts(owner);
+    const live = this.store.liveState(owner)!;
+    const mirrors = new Map([...live.agents.values()].filter((a) => a.swarmMemberId && !a.mesh).map((a) => [a.swarmMemberId!, a]));
+    const taken = new Set([...live.agents.values()]
+      .filter((a) => a.archived !== 'computer-deleted' && !(a.swarmMemberId && mirrors.get(a.swarmMemberId) === a && members.some((m) => m.id === a.swarmMemberId)))
+      .map((a) => a.handle));
+    const records: Array<{ agent: WorkstreamAgent; mirror: WorkstreamAgent | null }> = [];
     for (const raw of members) {
       if (!raw || raw.swarmId !== session.id) continue;
       const member = raw as SwarmMember & { roleKind?: string; authorCliHistory?: unknown };
@@ -232,19 +271,36 @@ export class WorkstreamMeshStore implements SwarmRepository {
         member.state = 'killed';
         member.killedAt = member.killedAt ?? member.updatedAt;
       }
-      const live = this.store.liveState(owner)!;
-      const mirror = [...live.agents.values()].find((a) => a.swarmMemberId === member.id && !a.mesh);
-      if (mirror) this.store.runMutation(owner, (st) => { st.agents.delete(mirror.id); });
-      this.store.insertAgentRecord(owner, this.agentFor(owner, session, member, mirror ?? null));
-      this.memberOwners.set(member.id, owner);
+      if (live.agents.has(member.id)) throw new Error(`agent ${member.id} already exists`);
+      const mirror = mirrors.get(member.id) ?? null;
+      const agent = this.agentFor(owner, session, member, mirror);
+      agent.handle = mirror && !taken.has(mirror.handle) ? WorkstreamMeshStore.pickHandle(mirror.handle, taken) : WorkstreamMeshStore.pickHandle(member.name, taken);
+      records.push({ agent, mirror });
     }
-    const known = new Set((this.posts.get(session.id) ?? []).map((p) => p.seq));
-    for (const post of [...posts].filter((p) => p && p.swarmId === session.id && !known.has(p.seq)).sort((a, b) => a.seq - b.seq)) {
-      this.appendBoardPost(owner, session, post);
+    // Posts first: indexed by #seq, so a crash before the snapshot write never duplicates them on retry.
+    this.owners.set(session.id, owner);
+    this.posts.set(session.id, []);
+    try {
+      this.indexPosts(owner);
+      const known = new Set((this.posts.get(session.id) ?? []).map((p) => p.seq));
+      for (const post of [...posts].filter((p) => p && p.swarmId === session.id && !known.has(p.seq)).sort((x, y) => x.seq - y.seq)) {
+        this.appendBoardPost(owner, session, post);
+      }
+      const lastSeq = this.posts.get(session.id)?.at(-1)?.seq ?? 0;
+      this.store.runMutation(owner, (st) => {
+        if (lastSeq >= session.nextSeq) session.nextSeq = lastSeq + 1;
+        st.swarms.push(session);
+        for (const { agent, mirror } of records) {
+          if (mirror) st.agents.delete(mirror.id);
+          st.agents.set(agent.id, agent);
+        }
+      });
+    } catch (error) {
+      this.owners.delete(session.id);
+      this.posts.delete(session.id);
+      throw error;
     }
-    if ((this.posts.get(session.id)?.at(-1)?.seq ?? 0) >= session.nextSeq) {
-      this.store.runMutation(owner, () => { session.nextSeq = this.posts.get(session.id)!.at(-1)!.seq + 1; });
-    }
+    for (const { agent } of records) this.memberOwners.set(agent.id, owner);
   }
 
   // Member records -----------------------------------------------------------------------------------

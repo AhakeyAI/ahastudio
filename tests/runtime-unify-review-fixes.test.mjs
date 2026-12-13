@@ -122,3 +122,104 @@ test('P1-2: outcome checks, person acks and Workstream deletion wait for a neste
   assert.ok(inspected.ackToken, 'inspection is allowed once the OS confirmed the exit');
   assert.equal(rt.service.acknowledgeUnknownOutcomeByPerson(rt.ws.id, member.id).lastOutcomeUnknown, false);
 });
+
+// ---- P2-1 / P2-2: legacy import is atomic per Swarm, skips newer schemas, retries read-only owners.
+
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { SWARM_LEGACY_IMPORT_MARKER } from '../dist-electron/workstream/workstream-mesh-store.js';
+
+const AT = '2026-12-01T00:00:00.000Z';
+const legacySession = (id) => ({
+  id, mode: 'swarm', phase: 'executing', title: id, objective: 'o', repoRootPath: '/repo', targetBranch: 'main',
+  channels: [{ name: 'main', topic: '', createdBy: 'host', archived: false, createdAt: AT }], peerWakeCounts: {},
+  budget: { maxTurnsWarning: 40, totalTurns: 0, startedAt: AT, warnedAt: null }, nextSeq: 2, coordinatorSessionId: null,
+  coordinatorSeenSeq: 0, plan: null, createdAt: AT, updatedAt: AT, hostId: 'local',
+});
+const legacyMember = (id, swarmId) => ({
+  id, swarmId, name: id.replace(/^swm_/, ''), roleKind: 'member', state: 'waiting', cliId: 'codex', model: null, effort: null, readOnly: false,
+  workspaceMode: 'worktree', cwd: '/wt', worktreePath: '/wt', branch: null, ownsBranch: false, baseCommit: null, channels: [], brief: 'b',
+  providerSessionId: null, lastSeenSeq: 0, pendingWakeSeqs: [], lastOutcomeUnknown: false, lastError: null, lastTurnText: null,
+  turnCount: 0, postsThisTurn: 0, createdAt: AT, updatedAt: AT, killedAt: null,
+});
+const legacyPost = (swarmId, seq) => ({ seq, swarmId, channel: 'main', from: 'user', text: `post ${seq}`, mentions: [], channelMentions: [], refs: [], isDone: false, createdAt: AT });
+
+function legacyEnv(t, { owner = () => null } = {}) {
+  const root = tmpDir(t, 'aha-legacy-import-');
+  const wsRoot = join(root, 'workstreams');
+  const legacy = join(root, 'swarm-state.json');
+  const open = () => {
+    const store = new WorkstreamStore({ rootDir: () => wsRoot });
+    store.load();
+    const mesh = new WorkstreamMeshStore({ store, ownerFor: (s) => owner(store, s) ?? store.getDefaultWorkstreamId(), legacyFile: () => legacy });
+    return { store, mesh, notice: mesh.load() };
+  };
+  const first = open();
+  first.store.ensureUncategorizedWorkstream({ orchestratorCwd: root, cliId: 'codex' });
+  const other = first.store.createWorkstream({ title: 'Other', orchestratorCwd: root });
+  first.store.close();
+  return { root, wsRoot, legacy, open, otherId: other.id, marker: join(wsRoot, SWARM_LEGACY_IMPORT_MARKER) };
+}
+
+test('P2-1: a legacy Swarm that cannot be imported leaves no partial records and stays pending', async (t) => {
+  const env = legacyEnv(t);
+  // An agent already uses the member's id: the import must fail before anything is written.
+  const pre = env.open();
+  const defId = pre.store.getDefaultWorkstreamId();
+  pre.store.insertAgentRecord(defId, { ...pre.store.getAgent(defId, pre.store.getWorkstream(defId).orchestratorAgentId), id: 'swm_clash', role: 'task-agent', handle: 'clash' });
+  pre.store.close();
+  writeFileSync(env.legacy, JSON.stringify({
+    version: 1,
+    sessions: [legacySession('sw_bad'), legacySession('sw_good')],
+    members: [legacyMember('swm_fine', 'sw_bad'), legacyMember('swm_clash', 'sw_bad'), legacyMember('swm_ok', 'sw_good')],
+    posts: [legacyPost('sw_bad', 1), legacyPost('sw_good', 1)],
+  }));
+  const { store, mesh } = env.open();
+  assert.equal(mesh.getSession('sw_bad'), undefined, 'no half-imported session');
+  assert.equal(store.getAgent(defId, 'swm_fine'), undefined, 'no member of the failed Swarm was written');
+  assert.equal(store.listBoardEvents(defId).filter((e) => e.swarmSessionId === 'sw_bad').length, 0, 'nor its posts');
+  assert.ok(mesh.getSession('sw_good'), 'the other Swarm still imports');
+  await store.flushDurable();
+  store.close();
+  const marker = JSON.parse(readFileSync(env.marker, 'utf8'));
+  assert.deepEqual(marker.sessions, ['sw_good']);
+  assert.deepEqual(marker.pending, ['sw_bad'], 'the failed Swarm is retried on a later start');
+});
+
+test('P2-2: a newer-schema legacy file is never imported and writes no marker', async (t) => {
+  const env = legacyEnv(t);
+  const text = JSON.stringify({ version: 99, sessions: [legacySession('sw_future')], members: [], posts: [] });
+  writeFileSync(env.legacy, text);
+  const { store, mesh, notice } = env.open();
+  assert.match(notice, /newer schema/);
+  assert.equal(mesh.getSession('sw_future'), undefined);
+  store.close();
+  assert.equal(existsSync(env.marker), false, 'a later build that understands it can still import it');
+  assert.equal(readFileSync(env.legacy, 'utf8'), text);
+});
+
+test('P2-2: Swarms skipped for a read-only owner stay pending and import once it accepts writes', async (t) => {
+  const env = legacyEnv(t, { owner: (store, s) => (s.id === 'sw_later' ? store.listWorkstreams().find((w) => w.title === 'Other')?.id : null) });
+  writeFileSync(env.legacy, JSON.stringify({
+    version: 1, sessions: [legacySession('sw_now'), legacySession('sw_later')],
+    members: [legacyMember('swm_now', 'sw_now'), legacyMember('swm_later', 'sw_later')], posts: [],
+  }));
+  const file = join(env.wsRoot, env.otherId, 'workstream.json');
+  const original = readFileSync(file, 'utf8');
+  writeFileSync(file, JSON.stringify({ ...JSON.parse(original), version: 99 }));
+  const first = env.open();
+  assert.ok(first.mesh.getSession('sw_now'));
+  assert.equal(first.mesh.getSession('sw_later'), undefined, 'not imported into a read-only Workstream');
+  await first.store.flushDurable();
+  first.store.close();
+  assert.deepEqual(JSON.parse(readFileSync(env.marker, 'utf8')).pending, ['sw_later']);
+
+  writeFileSync(file, original);
+  const second = env.open();
+  assert.equal(second.mesh.ownerOf('sw_later'), env.otherId, 'retried once the owner is writable');
+  assert.equal(second.mesh.listSessions().filter((s) => s.id === 'sw_now').length, 1, 'already imported Swarms are not imported again');
+  await second.store.flushDurable();
+  second.store.close();
+  const marker = JSON.parse(readFileSync(env.marker, 'utf8'));
+  assert.deepEqual(marker.pending, []);
+  assert.deepEqual(marker.sessions.sort(), ['sw_later', 'sw_now']);
+});
