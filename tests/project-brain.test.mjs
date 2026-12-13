@@ -25,6 +25,16 @@ const draft = (body = 'private rationale') => ({
 })
 const approve = (id, revision = 1) => ({ action: 'approve', id, revision })
 
+test('E4: a legacy platform alias saved before validation still matches the running platform', t => {
+  const { open, person } = fixture(t)
+  const b = open()
+  const id = b.propose({ ...draft(), scope: {} }, 'agent')
+  b.change(person(), approve(id))
+  b.change(person(), { action: 'scope', id, revision: 2, scope: { platform: 'windows' } })
+  assert.equal(b.eligible({ platform: 'win32' }).length, 1)
+  assert.equal(b.eligible({ platform: 'linux' }).length, 0)
+})
+
 test('E4/E5: only fresh person submissions can confirm; editing invalidates stale revisions', t => {
   const { open, person, clock } = fixture(t)
   const b = open()

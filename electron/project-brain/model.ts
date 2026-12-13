@@ -10,9 +10,26 @@ export const scope = z.strictObject({
 })
 export type Scope = z.infer<typeof scope>
 
+const PLATFORM_ALIASES: Record<string, string> = {
+  windows: 'win32', win: 'win32', mac: 'darwin', macos: 'darwin', osx: 'darwin',
+}
+const PLATFORMS = new Set(['aix', 'android', 'cygwin', 'darwin', 'freebsd', 'haiku', 'linux', 'netbsd', 'openbsd', 'sunos', 'win32'])
+
+/** Maps a person-typed platform to a `process.platform` value, or undefined when it names none. */
+export function platformName(value: string) {
+  const key = value.trim().toLowerCase()
+  const name = PLATFORM_ALIASES[key] ?? key
+  return PLATFORMS.has(name) ? name : undefined
+}
+
 export function applies(required: Scope, current: Scope) {
-  return (Object.keys(required) as (keyof Scope)[]).every(key =>
-    required[key] === undefined || required[key] === current[key])
+  return (Object.keys(required) as (keyof Scope)[]).every(key => {
+    const want = required[key]
+    if (want === undefined) return true
+    // Entries saved before validation may hold an alias such as "windows".
+    if (key === 'platform') return (platformName(want) ?? want) === current.platform
+    return want === current[key]
+  })
 }
 
 export const MAX_ENTRY_REFS = 20
