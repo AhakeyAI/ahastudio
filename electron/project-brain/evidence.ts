@@ -9,7 +9,7 @@ export type TaskFact = { key: string; id: string; title: string; status: string;
 export type EvidenceResult = { state: 'verified' | 'review' | 'unknown'; notes: string[]; issue?: string }
 const limit = 512 * 1024
 const git = (root: string, args: string[]) => runGitCommand(args, {
-  cwd: root, maxBytes: limit, readOnly: true, timeoutMs: 5000, env: { GIT_NO_LAZY_FETCH: '1' },
+  cwd: root, maxBytes: limit, readOnly: true, timeoutMs: 5000, env: { GIT_NO_LAZY_FETCH: '1', GIT_LITERAL_PATHSPECS: '1' },
 })
 const hash = (s: string) => createHash('sha256').update(s.replace(/\r\n/g, '\n')).digest('hex')
 const safePath = (path: string) => path.length <= 512 && !/[:\\\x00-\x1f]/.test(path) &&
@@ -21,6 +21,33 @@ async function trackedText(root: string, commit: string, path: string) {
   const blob = await git(root, ['show', '--no-textconv', '--no-ext-diff', commit + ':' + path])
   if (blob.exitCode || blob.exitCode === null || blob.truncated || blob.stdout.includes('\0')) return null
   return blob.stdout
+}
+
+const meaningful = (line: string) => /[\p{L}\p{N}]/u.test(line)
+const lineSet = (text: string) => new Set(text.split(/\r?\n/).map(line => line.trim()).filter(meaningful))
+
+// The content a pointer vouches for: lines the commit added to this path, or the whole tracked
+// file when the commit did not touch it (seeds anchored at HEAD). null means only an exact
+// baseline match can verify the ref, e.g. a pure deletion or an unreadable diff.
+async function anchorLines(root: string, commit: string, path: string, original: string) {
+  const diff = await git(root, ['show', '--no-ext-diff', '--no-textconv', '--no-color', '--no-renames',
+    '--format=', '-U0', '--diff-merges=first-parent', commit, '--', path])
+  if (diff.exitCode || diff.exitCode === null || diff.truncated) return null
+  if (!diff.stdout.trim()) {
+    const lines = lineSet(original)
+    return lines.size ? lines : null
+  }
+  const added = new Set<string>()
+  let inHunk = false
+  for (const raw of diff.stdout.split('\n')) {
+    if (raw.startsWith('@@')) inHunk = true
+    else if (raw.startsWith('diff --git ')) inHunk = false
+    else if (inHunk && raw.startsWith('+')) {
+      const line = raw.slice(1).replace(/\r$/, '').trim()
+      if (meaningful(line)) added.add(line)
+    }
+  }
+  return added.size ? added : null
 }
 
 async function currentText(root: string, path: string, observed?: Map<string, string>) {
@@ -79,12 +106,23 @@ export async function verifyEvidence(root: string, entry: Entry, tasks: TaskFact
           const current = await currentText(root, ref.path, observed)
           const currentDigest = hash(current)
           const expectedDigest = ref.digest ?? hash(original)
-          if (currentDigest !== expectedDigest || (ref.symbol && !current.includes(ref.symbol))) {
+          if (ref.symbol && !current.includes(ref.symbol)) {
             mark('review', '当前文件或符号与核验基线不符，需复核')
-          } else {
+          } else if (currentDigest === expectedDigest) {
             mark('verified', currentDigest === hash(original)
               ? '当前文件与提交一致，未验证运行行为'
               : '当前文件与已核验基线一致，未验证运行行为')
+          } else {
+            // Unrelated edits elsewhere in the file must not retire the pointer; edits to the
+            // anchored lines, reverts and deletions still do.
+            signal?.throwIfAborted()
+            const anchors = await anchorLines(root, ref.commit, ref.path, original)
+            const present = lineSet(current)
+            if (anchors && [...anchors].every(line => present.has(line))) {
+              mark('verified', '文件在核验基线后另有改动，该提交引入的内容仍在，未验证运行行为')
+            } else {
+              mark('review', '当前文件或符号与核验基线不符，需复核')
+            }
           }
         }
       }

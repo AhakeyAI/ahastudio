@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -92,7 +93,7 @@ test('E4/E5/E7: commands check role, revision, explicit scope expansion, purge a
   await assert.rejects(run('edit ' + id + '@r2 token=abcdef0123456789'), /credential/)
   await run('edit ' + id + '@r2 更正后的理由')
   await assert.rejects(run('revoke ' + id + '@r2'))
-  await run('scope ' + id + '@r3 platform=other')
+  await run('scope ' + id + '@r3 platform=' + (process.platform === 'linux' ? 'win32' : 'linux'))
   const expansion = await run('scope ' + id + '@r4 project')
   assert.ok(expansion.confirm)
   await run('confirm ' + expansion.confirm)
@@ -135,6 +136,53 @@ test('E2: symlink escapes and missing commits produce unknown; secret subjects a
   symlinkSync(outside, join(cwd, 'escape'), 'junction')
   const ref = { ...entry.evidenceRefs[0], path: 'escape/a.ts' }
   assert.equal((await verifyEvidence(cwd, { evidenceRefs: [ref] }, [])).state, 'unknown')
+})
+
+test('E2: evidence follows the lines a commit introduced, not unrelated edits elsewhere in the file', async t => {
+  const { cwd, git } = fixture(t)
+  writeFileSync(join(cwd, 'a.ts'), 'header()\nconst auto = true\nfooter()\n')
+  git('add', 'a.ts')
+  git('commit', '-qm', 'chore: surround a.ts')
+  const commit = git('rev-parse', 'HEAD~1')
+  const head = git('rev-parse', 'HEAD')
+  const check = async ref => (await verifyEvidence(cwd, { kind: 'pointer', evidenceRefs: [ref] }, [])).state
+  const pointer = { commit, path: 'a.ts', digest: createHash('sha256').update('const auto = true\n').digest('hex') }
+  assert.equal(await check(pointer), 'verified')
+  writeFileSync(join(cwd, 'a.ts'), 'header()\nconst auto = true\nfooter()\n// unrelated\n')
+  assert.equal(await check(pointer), 'verified')
+  writeFileSync(join(cwd, 'a.ts'), 'header()\nconst auto = false\nfooter()\n')
+  assert.equal(await check(pointer), 'review')
+  assert.equal(await check({ ...pointer, symbol: 'missingSymbol' }), 'review')
+  // A ref whose commit did not touch the path vouches for the whole tracked file at that commit.
+  const doc = { commit: head, path: 'docs/adr-design.md' }
+  writeFileSync(join(cwd, 'docs', 'adr-design.md'), '决策：保持人工确认，避免错误提交。\n补充说明。\n')
+  assert.equal(await check(doc), 'verified')
+  writeFileSync(join(cwd, 'docs', 'adr-design.md'), '决策：改为自动提交。\n')
+  assert.equal(await check(doc), 'review')
+  git('checkout', '--', '.')
+  writeFileSync(join(cwd, 'a.ts'), 'header()\nfooter()\n')
+  git('commit', '-qam', 'revert: drop auto')
+  assert.equal(await check(pointer), 'review')
+})
+
+test('E4: scope commands normalize platform names, reject invalid values and warn when the session is excluded', async t => {
+  const { run } = fixture(t)
+  const { batch } = await run('seed')
+  const id = batch.items[0].id
+  await run('confirm ' + (await run('select ' + batch.id + ' ' + id)).confirm)
+  const alias = { win32: 'windows', darwin: 'mac' }[process.platform] ?? process.platform
+  const saved = await run('scope ' + id + '@r2 platform=' + alias)
+  assert.doesNotMatch(saved.text, /注意/)
+  assert.match((await run('history ' + id)).text, new RegExp('"platform":"' + process.platform + '"'))
+  assert.match((await run('list active')).text, new RegExp(id))
+  await assert.rejects(run('scope ' + id + '@r3 platform=windoze'), /brain_scope_platform/)
+  await assert.rejects(run('scope ' + id + '@r3 branch=bad..name'), /brain_scope_branch/)
+  const narrowed = await run('scope ' + id + '@r3 platform=' + process.platform + ' branch=no-such-branch')
+  assert.match(narrowed.text, /新范围不包含当前会话/)
+  const other = process.platform === 'linux' ? 'win32' : 'linux'
+  const expansion = await run('scope ' + id + '@r4 platform=' + other)
+  assert.ok(expansion.confirm)
+  assert.match(expansion.text, /新范围不包含当前会话/)
 })
 
 test('E5: a new project or store preview replaces the old one in either order', async t => {
@@ -227,9 +275,15 @@ test('review: seeds capture current HEAD baseline, skip deleted paths, and suppo
   const initialShow = await run('show ' + autoItem.id)
   assert.match(initialShow.text, /依据已核对/)
   assert.match((await run('list', 'member')).text, /Auto/)
+  // Edits outside the lines the commit introduced keep the pointer verified.
   writeFileSync(join(cwd, 'a.ts'), 'const auto = true\nconst evolved = 3\n')
   git('add', 'a.ts')
   git('commit', '-qm', 'feat: further evolve a.ts')
+  assert.match((await run('show ' + autoItem.id)).text, /依据已核对[\s\S]*另有改动/)
+  assert.match((await run('list', 'member')).text, /Auto/)
+  writeFileSync(join(cwd, 'a.ts'), 'const auto = false\nconst evolved = 3\n')
+  git('add', 'a.ts')
+  git('commit', '-qm', 'feat: change the anchored line')
   assert.match((await run('show ' + autoItem.id)).text, /待复核/)
   await assert.rejects(run('show ' + autoItem.id, 'member'))
   await run('verify ' + autoItem.id + '@r2')

@@ -3,7 +3,7 @@ import { z } from 'zod'
 import { inspectGitRepo } from '../git/git-service.js'
 import { type BrainOptions, type Submission } from './authority.js'
 import { captureBaseline, collectSeeds, verifyEvidence, type TaskFact } from './evidence.js'
-import { assertClean, type Entry, type HighImpact, type Scope } from './model.js'
+import { applies, assertClean, platformName, type Entry, type HighImpact, type Scope } from './model.js'
 import { BrainProjects } from './projects.js'
 
 export interface BrainSession {
@@ -32,7 +32,7 @@ const help = [
   '/brain quote <id> · 将一条已核验记忆附到下一条本人消息，发送前再次核验',
   '/brain retitle <id>@r<修订号> <新标题> · 更正索引标题，保留原证据',
   '/brain approve|reject|revoke|verify <id>@r<修订号> · /brain edit <id>@r<修订号> <新正文>',
-  '/brain scope <id>@r<修订号> project 或 branch=main platform=win32 task=TASK-1',
+  '/brain scope <id>@r<修订号> project 或 branch=main platform=win32 task=TASK-1（平台可写 win32/windows、darwin/mac、linux）',
   '/brain rank <id>@r<修订号> <硬约束 0/1> <常驻 0/1> <优先级 0–100>',
   '/brain batch <批次> · /brain select <批次> <勾选的 ID 或 none> · /brain confirm <预览码>',
   '/brain purge <id> · /brain retry · /brain projects · /brain relink <项目 ID>',
@@ -48,19 +48,34 @@ const target = (text: string) => {
   if (!m || !z.uuid().safeParse(m[1]).success) return usage()
   return { id: m[1], revision: Number(m[2]) }
 }
+// Rejects names Git would refuse for a branch; a typo that is still a valid name is caught by scopeWarning.
+const branchName = /^(?![-/])(?!.*(?:\.\.|\/\/|@\{|\.lock$|[/.]$))[^\s~^:?*[\\\x00-\x1f\x7f]+$/
 function parseScope(text: string, workstreamId?: string): Scope {
   if (text === 'project') return {}
   const scope: Scope = {}
   for (const token of text.split(/\s+/)) {
     const m = /^(branch|platform|task)=(\S+)$/.exec(token)
     if (!m || m[1] in scope) return usage()
-    scope[m[1] as keyof Scope] = m[2]
+    if (m[1] === 'platform') {
+      const name = platformName(m[2]!)
+      if (!name) throw new Error('brain_scope_platform')
+      scope.platform = name
+    } else if (m[1] === 'branch') {
+      if (!branchName.test(m[2]!)) throw new Error('brain_scope_branch')
+      scope.branch = m[2]
+    } else scope.task = m[2]
   }
   if (scope.task) {
     if (!workstreamId || !/^TASK-\d+$/.test(scope.task)) return usage()
     scope.task = workstreamId + '/' + scope.task
   }
   return scope
+}
+function scopeWarning(scope: Scope, context: Scope) {
+  if (applies(scope, context)) return undefined
+  const here = ['分支 ' + (context.branch ?? '无（分离 HEAD）'), '平台 ' + context.platform,
+    ...(scope.task ? ['任务 ' + (context.task?.split('/').at(-1) ?? '无')] : [])].join(' · ')
+  return '注意：新范围不包含当前会话（' + here + '），本会话之后不会再看到这条记忆。'
 }
 function summary(e: Entry) {
   const tags = [e.hardConstraint && '硬约束', e.alwaysOn && '常驻', '优先级 ' + e.priority].filter(Boolean)
@@ -220,7 +235,7 @@ export class BrainCommands {
       return receipt([detail(e), ...(!active ? ['当前未生效或不适用于本会话'] : []), label, ...result.notes].join('\n'))
     }
     const user = person(store.id)
-    const preview = (op: HighImpact) => {
+    const preview = (op: HighImpact, note?: string) => {
       const p = store.preview(user, op)
       const message = op.action === 'batch' ? '批准勾选项，其余全部驳回' :
         op.action === 'purge' ? '永久清除该条目、历史与相关备份' :
@@ -232,7 +247,7 @@ export class BrainCommands {
       const next = op.action === 'rank' ? '新设置 · 硬约束 ' + (op.hardConstraint ? '开' : '关') +
         ' · 常驻 ' + (op.alwaysOn ? '开' : '关') + ' · 优先级 ' + op.priority :
         op.action === 'expand' ? '新范围 · ' + (Object.keys(op.scope).length ? JSON.stringify(op.scope) : '全项目') : ''
-      return receipt([message, ...rows, next].filter(Boolean).join('\n\n'), { confirm: p.code })
+      return receipt([message, ...rows, next, note].filter(Boolean).join('\n\n'), { confirm: p.code })
     }
     if (action === 'recover' && !args) return preview({ action: 'recover' })
     if (action === 'confirm') {
@@ -254,6 +269,7 @@ export class BrainCommands {
     }
     const ref = target(key)
     const changed = () => invalidate({ projectId: store.id, id: ref.id })
+    let warning: string | undefined
     if (action === 'verify' && !rest.length) {
       const e = store.history(ref.id).at(-1)
       if (!e || e.revision !== ref.revision) throw new Error('brain_stale')
@@ -273,12 +289,13 @@ export class BrainCommands {
       if (action === 'rank' && !/^[01] [01] (?:100|\d{1,2})$/.test(rest.join(' '))) return usage()
       const op = action === 'scope' ? { action: 'scope' as const, ...ref, scope: parseScope(rest.join(' '), session.workstreamId) } :
         { action: 'rank' as const, ...ref, hardConstraint: rest[0] === '1', alwaysOn: rest[1] === '1', priority: Number(rest[2]) }
+      warning = op.action === 'scope' ? scopeWarning(op.scope, context) : undefined
       try { store.change(user, op) }
       catch (error) {
         if (!(error instanceof Error) || error.message !== 'brain_preview_required') throw error
-        return preview(op.action === 'scope' ? { ...op, action: 'expand' } : op)
+        return preview(op.action === 'scope' ? { ...op, action: 'expand' } : op, warning)
       }
     } else return usage()
-    return receipt('已保存 · ' + ref.id + '@r' + (ref.revision + 1), changed())
+    return receipt(['已保存 · ' + ref.id + '@r' + (ref.revision + 1), warning].filter(Boolean).join('\n'), changed())
   }
 }
