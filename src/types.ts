@@ -219,7 +219,17 @@ export interface AgentSessionInfo {
   goal?: AgentSessionGoal | null;
   /** Current context-window occupancy (runtime only); null or absent when unknown. */
   contextUsage?: SessionContextUsage | null;
+  /** Project memory the latest memory-loading turn carried (runtime only, never sent to the model). */
+  brainContext?: SessionBrainContext | null;
   createdAt: number;
+}
+export interface SessionBrainItem { id: string; title: string; state?: 'review' | 'unknown'; quoted?: true }
+export interface SessionBrainContext {
+  at: number;
+  included: SessionBrainItem[];
+  /** Relevant entries held back because their evidence needs review or is unknown (first rows only). */
+  withheld: SessionBrainItem[];
+  withheldTotal: number;
 }
 
 // Mirrors SessionContextUsage in electron/orchestration/agent-session-driver.ts.
@@ -421,11 +431,15 @@ export interface BrainQuote {
   projectId: string;
   sessionId: string;
 }
+/** Runs the same /brain command the person could type; `confirm` is the second-click label. */
+export interface BrainAction { label: string; command: string; confirm?: string }
 export interface BrainReceipt {
   quote?: BrainQuote;
   text: string;
   confirm?: string;
   batch?: { id: string; items: { id: string; label: string }[] };
+  rows?: { text: string; actions: BrainAction[] }[];
+  actions?: BrainAction[];
   cleared?: boolean;
 }
 

@@ -6,10 +6,13 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import electron from 'electron'
-import { BrainCommands } from '../dist-electron/project-brain/commands.js'
+import { BrainCommands, resolveBrainId } from '../dist-electron/project-brain/commands.js'
 import { BrainProjects } from '../dist-electron/project-brain/projects.js'
 import { collectSeeds, verifyEvidence } from '../dist-electron/project-brain/evidence.js'
 import { registerBrainIpc } from '../dist-electron/ipc/project-brain.js'
+
+// List rows are separate from the receipt text so each can carry its own buttons.
+const listed = receipt => [receipt.text, ...(receipt.rows ?? []).map(row => row.text)].join('\n')
 
 function fixture(t) {
   const dir = mkdtempSync(join(tmpdir(), 'aha-command-'))
@@ -73,7 +76,7 @@ test('E3/E5: a personal decision stays pending until explicit approval and can b
   await assert.rejects(run('propose D7 | reason', 'member'), /member_read_only/)
   const { text } = await run('propose D7 | 由本人决定最终是否集成')
   const id = text.match(/approve ([a-f0-9-]+)@r1/)[1]
-  assert.match((await run('list pending')).text, /D7/)
+  assert.match(listed(await run('list pending')), /D7/)
   await assert.rejects(run('show ' + id, 'member'))
   await run('approve ' + id + '@r1')
   const reopened = new BrainCommands(root, { secrets: () => [] }, async () => [])
@@ -174,7 +177,7 @@ test('E4: scope commands normalize platform names, reject invalid values and war
   const saved = await run('scope ' + id + '@r2 platform=' + alias)
   assert.doesNotMatch(saved.text, /注意/)
   assert.match((await run('history ' + id)).text, new RegExp('"platform":"' + process.platform + '"'))
-  assert.match((await run('list active')).text, new RegExp(id))
+  assert.match(listed(await run('list active')), new RegExp(id.slice(0, 8)))
   await assert.rejects(run('scope ' + id + '@r3 platform=windoze'), /brain_scope_platform/)
   await assert.rejects(run('scope ' + id + '@r3 branch=bad..name'), /brain_scope_branch/)
   const narrowed = await run('scope ' + id + '@r3 platform=' + process.platform + ' branch=no-such-branch')
@@ -246,7 +249,7 @@ test('E5/E9: IPC derives identity from the host, rejects forged authority and ne
   const afterWrite = invalidations
   assert.ok(afterWrite > 0)
   await call({ text: '/brain help' })
-  assert.match((await member('/brain list')).text, /Auto/)
+  assert.match(listed(await member('/brain list')), /Auto/)
   assert.match((await member('/brain show ' + id)).text, /TASK-7 当前状态 done/)
   assert.equal(invalidations, afterWrite)
   agent.taskId = 'TASK-8'
@@ -274,13 +277,13 @@ test('review: seeds capture current HEAD baseline, skip deleted paths, and suppo
   await run('confirm ' + preview.confirm)
   const initialShow = await run('show ' + autoItem.id)
   assert.match(initialShow.text, /依据已核对/)
-  assert.match((await run('list', 'member')).text, /Auto/)
+  assert.match(listed(await run('list', 'member')), /Auto/)
   // Edits outside the lines the commit introduced keep the pointer verified.
   writeFileSync(join(cwd, 'a.ts'), 'const auto = true\nconst evolved = 3\n')
   git('add', 'a.ts')
   git('commit', '-qm', 'feat: further evolve a.ts')
   assert.match((await run('show ' + autoItem.id)).text, /依据已核对[\s\S]*另有改动/)
-  assert.match((await run('list', 'member')).text, /Auto/)
+  assert.match(listed(await run('list', 'member')), /Auto/)
   writeFileSync(join(cwd, 'a.ts'), 'const auto = false\nconst evolved = 3\n')
   git('add', 'a.ts')
   git('commit', '-qm', 'feat: change the anchored line')
@@ -334,4 +337,64 @@ test('review: IPC broadcasts project-brain:invalidate on revoke and purge with s
   assert.equal(purged.cleared, true)
   assert.deepEqual(sent, ['project-brain:invalidate', 'project-brain:invalidate'])
   dispose()
+})
+
+test('UX: short ID prefixes resolve uniquely and receipts carry the same commands as buttons', async t => {
+  const { run } = fixture(t)
+  const proposed = await run('propose 短 ID | 按钮只是命令的快捷方式')
+  const short = proposed.text.match(/approve ([a-f0-9-]+)@r1/)[1]
+  assert.equal(short.length, 8)
+  assert.deepEqual(proposed.actions.map(a => a.label), ['批准', '驳回'])
+  const reject = proposed.actions.find(a => a.label === '驳回')
+  assert.equal(reject.confirm, '确认驳回')
+  const full = proposed.actions[0].command.match(/approve ([a-f0-9-]{36})@r1$/)[1]
+  assert.ok(full.startsWith(short))
+  await assert.rejects(run('show ' + short.slice(0, 5)), /brain_usage/)
+  await assert.rejects(run('show ffffff'.replace('ffffff', short[0] === 'f' ? '000000' : 'ffffff')), /brain_missing/)
+  assert.match((await run('show ' + short.toUpperCase())).text, /按钮只是命令的快捷方式/)
+  // Running the button's command is the same submission as typing it.
+  assert.match((await run(proposed.actions[0].command.slice('/brain '.length))).text, /已保存/)
+  const shown = await run('show ' + short)
+  const labels = shown.actions.map(a => a.label)
+  assert.deepEqual(labels, ['引用到下一条消息', '撤销', '历史'])
+  assert.equal(shown.actions[1].confirm, '确认撤销')
+  assert.equal(shown.actions[1].command, '/brain revoke ' + full + '@r2')
+  assert.equal((await run(shown.actions[0].command.slice('/brain '.length))).quote.id, full)
+  const list = await run('list active')
+  assert.equal(list.rows.length, 1)
+  assert.deepEqual(list.rows[0].actions, [{ label: '查看', command: '/brain show ' + full }])
+  assert.equal((await run('show ' + short, 'member')).actions, undefined)
+  const { batch } = await run('seed')
+  const item = batch.items[0]
+  const pending = await run('show ' + item.id.slice(0, 8))
+  assert.deepEqual(pending.actions[0], { label: '打开批次', command: '/brain batch ' + batch.id })
+  assert.equal((await run('batch ' + batch.id.slice(0, 8))).batch.id, batch.id)
+  const preview = await run('select ' + batch.id.slice(0, 8) + ' ' + item.id.slice(0, 8))
+  assert.ok(preview.confirm)
+  assert.equal(preview.actions, undefined)
+  await run('confirm ' + preview.confirm)
+  assert.match(listed(await run('list active')), new RegExp(item.id.slice(0, 8)))
+})
+
+test('UX: an ambiguous prefix asks for more digits, and members never learn about other matches', () => {
+  const ids = ['abcdef01-0000-4000-8000-000000000000', 'abcdef02-0000-4000-8000-000000000000']
+  assert.throws(() => resolveBrainId('abcdef', ids), /brain_ambiguous_id/)
+  assert.throws(() => resolveBrainId('abcdef', ids, true), /brain_missing/)
+  assert.equal(resolveBrainId('abcdef02', ids), ids[1])
+  assert.equal(resolveBrainId(ids[0], []), ids[0])
+  assert.throws(() => resolveBrainId('abc', ids), /brain_usage/)
+})
+
+test('UX: cached evidence facts still follow HEAD moves and working tree edits', async t => {
+  const { cwd, git } = fixture(t)
+  const commit = git('rev-parse', 'HEAD')
+  const check = async () => (await verifyEvidence(cwd, { kind: 'pointer', evidenceRefs: [{ commit, path: 'a.ts' }] }, [])).state
+  assert.equal(await check(), 'verified')
+  assert.equal(await check(), 'verified')
+  git('checkout', '-q', 'HEAD~1')
+  assert.equal(await check(), 'review')
+  git('checkout', '-q', '-')
+  assert.equal(await check(), 'verified')
+  writeFileSync(join(cwd, 'a.ts'), 'const auto = false\n')
+  assert.equal(await check(), 'review')
 })

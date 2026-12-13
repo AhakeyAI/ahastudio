@@ -26,30 +26,101 @@ async function trackedText(root: string, commit: string, path: string) {
 const meaningful = (line: string) => /[\p{L}\p{N}]/u.test(line)
 const lineSet = (text: string) => new Set(text.split(/\r?\n/).map(line => line.trim()).filter(meaningful))
 
+// Commit objects are immutable, so facts derived from a full commit id stay valid for the life of
+// the process. Only successful reads are kept: timeouts, missing objects and failed ancestry checks
+// can change after a fetch and are always asked again.
+class Lru<V> {
+  private readonly items = new Map<string, { value: V; weight: number }>()
+  private total = 0
+  constructor(private readonly maxItems: number, private readonly maxWeight = Infinity) {}
+  get(key: string) {
+    const hit = this.items.get(key)
+    if (!hit) return undefined
+    this.items.delete(key)
+    this.items.set(key, hit)
+    return hit
+  }
+  set(key: string, value: V, weight = 1) {
+    if (weight > this.maxWeight) return
+    const old = this.items.get(key)
+    if (old) { this.total -= old.weight; this.items.delete(key) }
+    this.items.set(key, { value, weight })
+    this.total += weight
+    for (const [first, item] of this.items) {
+      if (this.items.size <= this.maxItems && this.total <= this.maxWeight) break
+      this.items.delete(first)
+      this.total -= item.weight
+    }
+  }
+  clear() { this.items.clear(); this.total = 0 }
+}
+const digests = new Lru<string>(2048)
+const anchors = new Lru<Set<string> | null>(512, 8 * 1024 * 1024)
+const ancestors = new Lru<true>(4096)
+export function clearEvidenceCache() {
+  digests.clear()
+  anchors.clear()
+  ancestors.clear()
+}
+const factKey = (...parts: string[]) => parts.join('\0')
+
+async function trackedDigest(root: string, commit: string, path: string) {
+  const key = factKey(root, commit, path)
+  const hit = digests.get(key)
+  if (hit) return hit.value
+  const text = await trackedText(root, commit, path)
+  if (text === null) return null
+  const digest = hash(text)
+  digests.set(key, digest)
+  return digest
+}
+
+export async function resolveHead(root: string) {
+  const head = await git(root, ['rev-parse', '--verify', '--quiet', 'HEAD^{commit}'])
+  const id = head.stdout.trim()
+  return head.exitCode === 0 && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(id) ? id : null
+}
+
+// Exit code of `git merge-base --is-ancestor`: 0 yes, 1 no, anything else unreadable.
+async function ancestry(root: string, commit: string, head: string | null) {
+  const key = head && factKey(root, head, commit)
+  if (key && ancestors.get(key)) return 0
+  const result = await git(root, ['merge-base', '--is-ancestor', commit, head ?? 'HEAD'])
+  if (key && result.exitCode === 0) ancestors.set(key, true)
+  return result.exitCode
+}
+
 // The content a pointer vouches for: lines the commit added to this path, or the whole tracked
 // file when the commit did not touch it (seeds anchored at HEAD). null means only an exact
 // baseline match can verify the ref, e.g. a pure deletion or an unreadable diff.
-async function anchorLines(root: string, commit: string, path: string, original: string) {
+async function anchorLines(root: string, commit: string, path: string) {
+  const key = factKey(root, commit, path)
+  const hit = anchors.get(key)
+  if (hit) return hit.value
   const diff = await git(root, ['show', '--no-ext-diff', '--no-textconv', '--no-color', '--no-renames',
     '--format=', '-U0', '--diff-merges=first-parent', commit, '--', path])
   if (diff.exitCode || diff.exitCode === null || diff.truncated) return null
+  let lines: Set<string> | null
   if (!diff.stdout.trim()) {
-    const lines = lineSet(original)
-    return lines.size ? lines : null
-  }
-  const added = new Set<string>()
-  let inHunk = false
-  for (const raw of diff.stdout.split('\n')) {
-    if (raw.startsWith('@@')) inHunk = true
-    else if (raw.startsWith('diff --git ')) inHunk = false
-    else if (inHunk && raw.startsWith('+')) {
-      const line = raw.slice(1).replace(/\r$/, '').trim()
-      if (meaningful(line)) added.add(line)
+    const original = await trackedText(root, commit, path)
+    if (original === null) return null
+    lines = lineSet(original)
+  } else {
+    lines = new Set<string>()
+    let inHunk = false
+    for (const raw of diff.stdout.split('\n')) {
+      if (raw.startsWith('@@')) inHunk = true
+      else if (raw.startsWith('diff --git ')) inHunk = false
+      else if (inHunk && raw.startsWith('+')) {
+        const line = raw.slice(1).replace(/\r$/, '').trim()
+        if (meaningful(line)) lines.add(line)
+      }
     }
   }
-  return added.size ? added : null
+  if (!lines.size) lines = null
+  anchors.set(key, lines, 64 + [...lines ?? []].reduce((sum, line) => sum + line.length, 0))
+  return lines
 }
-
 async function currentText(root: string, path: string, observed?: Map<string, string>) {
   if (!safePath(path)) throw new Error('invalid_path')
   const base = await realpath(root)
@@ -72,9 +143,10 @@ async function currentText(root: string, path: string, observed?: Map<string, st
   return text
 }
 
+export type VerifyOptions = { signal?: AbortSignal; observed?: Map<string, string>; head?: string | null }
 // Never turn ancestry into a completion claim. The status belongs to this checkout, not the store.
-export async function verifyEvidence(root: string, entry: Entry, tasks: TaskFact[], signal?: AbortSignal,
-  observed?: Map<string, string>): Promise<EvidenceResult> {
+export async function verifyEvidence(root: string, entry: Entry, tasks: TaskFact[],
+  { signal, observed, head }: VerifyOptions = {}): Promise<EvidenceResult> {
   const result: EvidenceResult = { state: 'verified', notes: [] }
   const mark = (state: EvidenceResult['state'], note: string, issue = note) => {
     if (state === 'review' || result.state === 'verified') {
@@ -87,38 +159,39 @@ export async function verifyEvidence(root: string, entry: Entry, tasks: TaskFact
     if (entry.kind === 'pointer' || entry.kind === 'experience') mark('unknown', '缺少可核验的证据')
     else mark('verified', '依据本人确认的决策，无代码断言')
   }
+  if (entry.evidenceRefs.length && head === undefined) head = await resolveHead(root)
   for (const ref of entry.evidenceRefs) {
     signal?.throwIfAborted()
     const tag = ref.commit.slice(0, 10) + ' · ' + ref.path
     try {
-      const history = await git(root, ['merge-base', '--is-ancestor', ref.commit, 'HEAD'])
-      if (history.exitCode !== 0) {
+      const history = await ancestry(root, ref.commit, head ?? null)
+      if (history !== 0) {
         const shallow = await git(root, ['rev-parse', '--is-shallow-repository'])
-        if (history.exitCode === 1 && shallow.stdout.trim() === 'false') mark('review', tag + ' 不属于当前分支历史', '提交不在当前分支历史中')
+        if (history === 1 && shallow.stdout.trim() === 'false') mark('review', tag + ' 不属于当前分支历史', '提交不在当前分支历史中')
         else mark('unknown', tag + ' 历史不完整或提交不可读', '历史不完整或提交不可读')
       } else {
         mark('verified', tag + ' 已在当前分支历史中')
         signal?.throwIfAborted()
-        const original = await trackedText(root, ref.commit, ref.path)
-        if (original === null) {
+        const originalDigest = await trackedDigest(root, ref.commit, ref.path)
+        if (originalDigest === null) {
           mark('unknown', '无法读取提交中的文件')
         } else {
           const current = await currentText(root, ref.path, observed)
           const currentDigest = hash(current)
-          const expectedDigest = ref.digest ?? hash(original)
+          const expectedDigest = ref.digest ?? originalDigest
           if (ref.symbol && !current.includes(ref.symbol)) {
             mark('review', '当前文件或符号与核验基线不符，需复核')
           } else if (currentDigest === expectedDigest) {
-            mark('verified', currentDigest === hash(original)
+            mark('verified', currentDigest === originalDigest
               ? '当前文件与提交一致，未验证运行行为'
               : '当前文件与已核验基线一致，未验证运行行为')
           } else {
             // Unrelated edits elsewhere in the file must not retire the pointer; edits to the
             // anchored lines, reverts and deletions still do.
             signal?.throwIfAborted()
-            const anchors = await anchorLines(root, ref.commit, ref.path, original)
+            const lines = await anchorLines(root, ref.commit, ref.path)
             const present = lineSet(current)
-            if (anchors && [...anchors].every(line => present.has(line))) {
+            if (lines && [...lines].every(line => present.has(line))) {
               mark('verified', '文件在核验基线后另有改动，该提交引入的内容仍在，未验证运行行为')
             } else {
               mark('review', '当前文件或符号与核验基线不符，需复核')
@@ -143,12 +216,11 @@ export async function verifyEvidence(root: string, entry: Entry, tasks: TaskFact
 // Re-baseline an existing confirmed entry against the current checkout without altering its anchors.
 export async function captureBaseline(root: string, entry: Entry, tasks: TaskFact[]): Promise<string[]> {
   if (!entry.evidenceRefs.length) throw new Error('brain_invalid_change')
-  const digests: string[] = []
+  const head = await resolveHead(root)
+  const baseline: string[] = []
   for (const ref of entry.evidenceRefs) {
-    const history = await git(root, ['merge-base', '--is-ancestor', ref.commit, 'HEAD'])
-    if (history.exitCode !== 0) throw new Error('brain_evidence_unverifiable')
-    const original = await trackedText(root, ref.commit, ref.path)
-    if (original === null) throw new Error('brain_evidence_unverifiable')
+    if (await ancestry(root, ref.commit, head) !== 0) throw new Error('brain_evidence_unverifiable')
+    if (await trackedDigest(root, ref.commit, ref.path) === null) throw new Error('brain_evidence_unverifiable')
     let current: string
     try { current = await currentText(root, ref.path) }
     catch { throw new Error('brain_evidence_unverifiable') }
@@ -157,9 +229,9 @@ export async function captureBaseline(root: string, entry: Entry, tasks: TaskFac
       const fact = tasks.find(t => t.key === ref.task)
       if (!fact || fact.status === 'canceled') throw new Error('brain_evidence_unverifiable')
     }
-    digests.push(hash(current))
+    baseline.push(hash(current))
   }
-  return digests
+  return baseline
 }
 
 // Bound collection to committed metadata. Never ingest task notes, diff bodies or untracked files.

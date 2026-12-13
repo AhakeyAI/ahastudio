@@ -11,8 +11,12 @@ export type BrainTarget = { kind: 'session'; id: string } | { kind: 'agent'; id:
 
 export const BRIEFING_MAX_BYTES = 6144
 export type BrainBudget = { kind: 'first' } | { kind: 'rollover'; remainingBytes: number }
+export type BrainTurnItem = { id: string; title: string; state?: 'review' | 'unknown'; quoted?: true }
+/** What a turn carried, for the person's own view. Never part of a provider prompt or a saved file. */
+export type BrainTurnReport = { included: BrainTurnItem[]; withheld: BrainTurnItem[]; withheldTotal: number }
+export const BRAIN_REPORT_ROWS = 8
 /** Begin only at driver dispatch. An abandoned preparation has no observable effects. */
-export type BrainDelivery = { begin?: () => (possiblyDelivered: boolean) => void }
+export type BrainDelivery = { begin?: () => (possiblyDelivered: boolean) => void; report?: BrainTurnReport }
 export type BrainPromptLoader = ((request: {
   target: BrainTarget
   text: string

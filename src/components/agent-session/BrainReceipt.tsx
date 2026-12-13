@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import type { BrainInvalidation, BrainQuote, BrainReceipt, BrainTarget } from '../../types'
+import type { BrainAction, BrainInvalidation, BrainQuote, BrainReceipt, BrainTarget } from '../../types'
 import './brain-receipt.css'
 
 type ReceiptEntry = { clear: () => void; isBusy: () => boolean; invalidate: (change: BrainInvalidation) => void }
@@ -82,12 +82,37 @@ export function useBrainReceipt(target: BrainTarget | null, onQuote?: (quote: Br
 
 function Receipt({ value, busy, run, close }: { value: BrainReceipt; busy: boolean; run: (text: string) => Promise<boolean>; close: () => void }) {
   const [ids, setIds] = useState<string[]>([])
+  const [armed, setArmed] = useState<string | null>(null)
+  const [copied, setCopied] = useState(false)
+  useEffect(() => {
+    if (!armed) return
+    const timer = setTimeout(() => setArmed(null), 5000)
+    return () => clearTimeout(timer)
+  }, [armed])
+  useEffect(() => setCopied(false), [value.confirm])
   const batch = value.batch
+  const actions = (list: BrainAction[] | undefined, key: string) => list?.length ? <div className="brain-actions">
+    {list.map(action => {
+      const id = key + '\0' + action.command
+      const isArmed = armed === id
+      return <button key={action.command} type="button" disabled={busy} className={isArmed ? 'is-armed' : undefined}
+        onClick={() => {
+          if (action.confirm && !isArmed) return setArmed(id)
+          setArmed(null)
+          void run(action.command)
+        }}>{isArmed ? action.confirm : action.label}</button>
+    })}
+  </div> : null
   return <section className="brain-receipt" aria-label="项目记忆">
     <header><strong>项目记忆</strong>仅本地可见，未发送给模型
       <button type="button" onClick={close}>关闭</button>
     </header>
-    <div className="brain-result" role="status">{value.text}</div>
+    {value.text && <div className="brain-result" role="status">{value.text}</div>}
+    {value.rows?.map((row, index) => <div className="brain-row" key={index}>
+      <span>{row.text}</span>
+      {actions(row.actions, 'row' + index)}
+    </div>)}
+    {actions(value.actions, 'receipt')}
     {batch && batch.items.length > 0 && <>
       {batch.items.map(item => <label key={item.id}>
         <input type="checkbox" disabled={busy} checked={ids.includes(item.id)} onChange={event => {
@@ -100,6 +125,10 @@ function Receipt({ value, busy, run, close }: { value: BrainReceipt; busy: boole
         预览批准 {ids.length} 条，驳回其余 {batch.items.length - ids.length} 条
       </button>
     </>}
-    {value.confirm && <p>核对后请亲自输入或复制以下命令确认<br /><code>/brain confirm {value.confirm}</code></p>}
+    {value.confirm && <p>核对后请亲自输入或粘贴以下命令确认<br /><code>/brain confirm {value.confirm}</code>
+      {typeof navigator !== 'undefined' && navigator.clipboard && <button type="button" className="brain-copy" onClick={() => {
+        void navigator.clipboard.writeText('/brain confirm ' + value.confirm).then(() => setCopied(true), () => setCopied(false))
+      }}>{copied ? '已复制' : '复制命令'}</button>}
+    </p>}
   </section>
 }

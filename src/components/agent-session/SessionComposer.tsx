@@ -10,6 +10,7 @@ import type { UsageSummary } from '../../lib/usage-limits';
 import { resolveTitleEdit } from '../../lib/session-title';
 import { UsageLimitChip } from './UsageLimitChip';
 import { ContextWatermarkChip, type ContextMaintenanceControl } from './ContextWatermarkChip';
+import { BrainContextChip } from './BrainContextChip';
 import { POLICY_LABELS, codexCatalogClient } from '../../lib/agent-session-client';
 import { CODEX_CAPABILITIES, DRIVER_LABELS } from '../../lib/session-capabilities';
 import {
@@ -39,7 +40,7 @@ import {
 } from '../../lib/composer-tokens';
 import type {
   AgentDriverCapabilities, AgentDriverId, AgentQueuedMessage, AgentSessionGoal, AgentSessionInfo, AgentSessionPolicy, AgentTurnAttachment, CodexFileMatch,
-  BrainQuote, CodexModelOption, CodexSkillOption, SessionContextUsage, WorkerTimelineItem,
+  BrainQuote, CodexModelOption, CodexSkillOption, SessionBrainContext, SessionContextUsage, WorkerTimelineItem,
 } from '../../types';
 import {
   FeedbackBanner, FreshSessionBanner, GoalBanner, UsageLimitsBanner, type FeedbackBannerState,
@@ -280,6 +281,8 @@ export interface SessionComposerProps {
   usageLimits?: UsageSummary | null;
   /** Context-window occupancy of the last model call; null while unknown. */
   contextUsage?: SessionContextUsage | null;
+  /** Project memory the latest memory-loading turn carried (local view only). */
+  brainContext?: SessionBrainContext | null;
   /** Workstream Orchestrators: compact / stateless rollover from the context chip. */
   contextMaintenance?: ContextMaintenanceControl;
   /** Direct sessions: model and effort, `/` slash commands, `$` skills, `@` files, attachments, and the plugin panel. */
@@ -445,6 +448,8 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
   const [brainQuote, setBrainQuote] = useState<BrainQuote | 'invalid' | null>(() => draftKey ? composerDrafts.get(draftKey).brainQuote ?? null : null);
   const brain = useBrainReceipt(props.direct && draftKey ? { kind: 'session', id: draftKey } : null, setBrainQuote,
     change => setBrainQuote(old => invalidateQuote(old, change) ?? null));
+  const brainTarget = Boolean(props.direct && draftKey);
+  const showBrainEntry = (id: string) => { void brain.run('/brain show ' + id); };
   const [draft, setDraft] = useState(() => (draftKey ? composerDrafts.get(draftKey).text : ''));
   const brainDraft = isBrainBoardMessage(draft);
   const brainArguments = brainDraft && !/^\s*\/brain$/iu.test(draft);
@@ -1095,6 +1100,7 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
     (props.usageLimits ? 86 : 0) +
     (props.usage ? 98 : 0) +
     (props.contextUsage ? 96 : 0) +
+    (props.brainContext ? 92 : 0) +
     (showSteer ? 76 : 0) +
     (props.running && showSendBtn ? 38 : 0) +
     48;
@@ -1371,6 +1377,7 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
               {!compactSecondary && !props.direct && !props.onNetworkChange && props.network === true && (
                 <Chip icon={<Globe size={12} />}>联网</Chip>
               )}
+              <BrainContextChip context={props.brainContext} {...(brainTarget ? { onShow: showBrainEntry } : {})} />
               <ContextWatermarkChip usage={props.contextUsage} {...(props.contextMaintenance ? { maintenance: props.contextMaintenance } : {})} />
               {!compactSecondary && props.usageLimits && <UsageLimitChip summary={props.usageLimits} />}
               {!compactSecondary && props.usage && (
