@@ -229,6 +229,7 @@ const api = {
       return () => ipcRenderer.removeListener('swarm:member-timeline-patch', listener);
     },
   },
+  brainCommand: (opts) => ipcRenderer.invoke('project-brain:command', opts),
   workstream: {
     snapshot: (opts) => ipcRenderer.invoke('workstream:snapshot', opts || {}),
     setActive: (opts) => ipcRenderer.invoke('workstream:set-active', opts),

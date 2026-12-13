@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useState, useSyncExternalStore, type KeyboardEvent } from 'react';
 import { Check, ChevronDown, Folder, GitBranch, ListTodo, Network, Pencil, RefreshCw, Send, ShieldAlert, Square, X } from 'lucide-react';
 import { useTimelineScroll } from '../../hooks/useTimelineScroll';
+import { BRAIN_LOCAL_NOTICE, isBrainBoardMessage, isBrainCommand } from '../../lib/composer-slash-commands';
+import { useBrainReceipt } from '../agent-session/BrainReceipt';
 import { swarmClient, type SwarmDetail } from '../../lib/swarm-client';
 import { getSwarmTransport, type SwarmTransport } from '../../lib/swarm-transport';
 import { ACTIVITY_LABELS, memberActivity, postHeadline } from '../../lib/swarm-view-model';
@@ -214,6 +216,8 @@ export function SwarmMemberSessionView({
   onOpenTask?: (taskId: string) => void;
 }) {
   const isStandalone = Boolean(workstreamAgent && !member);
+  const brain = useBrainReceipt(member && detail ? { kind: 'member', id: member.id, swarmId: detail.session.id }
+    : workstreamAgent ? { kind: 'agent', id: workstreamAgent.agent.id, workstreamId: workstreamAgent.workstreamId } : null);
   const [view, setView] = useState<'timeline' | 'diff'>('timeline');
   const [reloadKey, setReloadKey] = useState(0);
   const [draft, setDraft] = useState('');
@@ -273,6 +277,11 @@ export function SwarmMemberSessionView({
   const send = async () => {
     const text = draft.trim();
     if (!text || sending || readOnly) return;
+    if (isBrainCommand(text)) {
+      if (await brain.run(text)) setDraft(previous => previous.trim() === text ? '' : previous);
+      return;
+    }
+    if (isBrainBoardMessage(text)) return onNotify?.(BRAIN_LOCAL_NOTICE);
     setSending(true);
     try {
       if (isStandalone && workstreamAgent) {
@@ -535,6 +544,7 @@ export function SwarmMemberSessionView({
               </>
             )}
 
+            {!retired && brain.card}
             {!retired && (
               <div className="swarm-ms-composer">
                 <textarea

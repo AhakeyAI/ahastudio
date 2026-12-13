@@ -13,7 +13,11 @@
 import type { CodexSkillOption } from '../types';
 import { insertRankedSearchResult, normalizeSearchQuery, scoreQueryMatch } from './search-ranking';
 
-export type BuiltInSlashCommandId = 'model' | 'clear' | 'history' | 'rename' | 'swarm' | 'teamwork';
+export type BuiltInSlashCommandId = 'model' | 'clear' | 'history' | 'rename' | 'swarm' | 'teamwork' | 'brain';
+export const isBrainCommand = (text: string): boolean => /^\/brain\b/iu.test(text.trimStart());
+export const isBrainBoardMessage = (text: string): boolean =>
+  /^\s*(?:@#?[\w.-]+[\s,，:：]+)*\/brain\b/iu.test(text);
+export const BRAIN_LOCAL_NOTICE = '项目记忆命令只能在会话输入框本地执行';
 export type ProviderSlashCommandId = 'compact' | 'usage-limits' | 'goal' | 'feedback';
 export type SkillSourceKind = 'app' | 'repo' | 'project' | 'personal' | 'system' | 'other';
 
@@ -183,6 +187,7 @@ export interface SlashMenuContext {
   readonly canModel?: boolean;
   /** The session can coordinate a Swarm 2.0 team (`/swarm`, `/teamwork`). */
   readonly canSwarm?: boolean;
+  readonly canBrain?: boolean;
 }
 
 /**
@@ -200,6 +205,10 @@ export function slashCommandItemsForPromptPosition(
 
 export function buildSlashCommandItems(ctx: SlashMenuContext): SlashCommandItem[] {
   const builtIns: SlashCommandItem[] = [
+    ...(ctx.canBrain ? [{
+      type: 'builtin' as const, id: 'slash:brain', command: 'brain' as const, label: '/brain',
+      description: '查看与管理本地项目记忆', keywords: ['brain', '记忆', '决策'], promptStartOnly: true,
+    }] : []),
     ...(ctx.canModel !== false
       ? [{
           type: 'builtin' as const,
@@ -496,6 +505,7 @@ export function runsSlashCommandLocally(input: {
   readonly canModel?: boolean;
   readonly canSwarm?: boolean;
 }): boolean {
+  if (isBrainCommand(input.text)) return true;
   if (!input.holdsOnlyText) return false;
   const { text } = input;
   if (input.canModel !== false && isModelCommand(text)) return true;

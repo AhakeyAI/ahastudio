@@ -1,0 +1,204 @@
+import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import test from 'node:test'
+import electron from 'electron'
+import { BrainCommands } from '../dist-electron/project-brain/commands.js'
+import { collectSeeds, verifyEvidence } from '../dist-electron/project-brain/evidence.js'
+import { registerBrainIpc } from '../dist-electron/ipc/project-brain.js'
+
+function fixture(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'aha-command-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const cwd = join(dir, 'repo')
+  mkdirSync(cwd)
+  const git = (...args) => execFileSync('git', ['-c', 'user.name=test', '-c', 'user.email=test@example.test', ...args], {
+    cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+  }).trim()
+  git('init', '-q')
+  mkdirSync(join(cwd, 'docs'))
+  writeFileSync(join(cwd, 'docs', 'adr-design.md'), '决策：保持人工确认，避免错误提交。')
+  writeFileSync(join(cwd, 'AGENTS.md'), 'do not duplicate this')
+  writeFileSync(join(cwd, 'a.ts'), 'const initial = true\n')
+  git('add', 'docs/adr-design.md', 'a.ts', 'AGENTS.md')
+  git('commit', '-qm', 'initial')
+  writeFileSync(join(cwd, 'a.ts'), 'const auto = true\n')
+  git('add', 'a.ts')
+  git('commit', '-qm', 'feat(permissions): Auto TASK-7')
+  const root = join(dir, 'data')
+  let now = 1000
+  const tasks = [{ key: 'ws/TASK-7', id: 'TASK-7', title: 'auto', status: 'done' }]
+  const service = new BrainCommands(root, { secrets: () => [], clock: () => ++now }, async () => tasks)
+  const run = (text, role = 'direct') => service.run(() => ({ sessionId: 's', role, cwd }), '/brain ' + text)
+  return { root, cwd, run, git, tasks }
+}
+
+test('E1/E2: explicit seeds, original path evidence, live task and worktree checks, no status copied', async t => {
+  const { root, cwd, run, git, tasks } = fixture(t)
+  await run('help')
+  assert.equal(existsSync(root), false)
+  const { batch } = await run('seed')
+  assert.ok(batch.items.some(e => e.label.includes('保持人工确认')))
+  assert.ok(!JSON.stringify(batch).includes('do not duplicate'))
+  const id = batch.items.find(e => e.label.includes('Auto')).id
+  assert.match((await run('list')).text, /没有匹配/)
+  await assert.rejects(run('approve ' + id + '@r1'))
+  const preview = await run('select ' + batch.id + ' ' + id)
+  await run('confirm ' + preview.confirm)
+  await assert.rejects(run('confirm ' + preview.confirm))
+  assert.match((await run('show ' + id)).text, /当前状态 done/)
+  tasks[0].status = 'canceled'
+  assert.match((await run('show ' + id)).text, /待复核.*|当前状态 canceled/)
+  tasks[0].status = 'done'
+  assert.match((await run('show ' + id, 'member')).text, /依据已核对/)
+  writeFileSync(join(cwd, 'a.ts'), 'edited\n')
+  assert.match((await run('show ' + id)).text, /待复核/)
+  await assert.rejects(run('show ' + id, 'member'))
+  git('add', 'a.ts')
+  git('commit', '-qm', 'remove feature')
+  assert.match((await run('show ' + id)).text, /待复核/)
+  rmSync(join(cwd, 'a.ts'))
+  assert.match((await run('show ' + id)).text, /已删除/)
+  const project = JSON.parse(readFileSync(join(root, 'projects.json'))).projects[0]
+  const saved = readFileSync(join(root, project.projectId, 'brain.json'), 'utf8')
+  assert.ok(!saved.includes('canceled') && !saved.includes('当前状态'))
+})
+
+test('E3/E5: a personal decision stays pending until explicit approval and can be shared across sessions', async t => {
+  const { root, cwd, run } = fixture(t)
+  await assert.rejects(run('propose D7 | reason', 'member'), /member_read_only/)
+  const { text } = await run('propose D7 | 由本人决定最终是否集成')
+  const id = text.match(/approve ([a-f0-9-]+)@r1/)[1]
+  assert.match((await run('list pending')).text, /D7/)
+  await assert.rejects(run('show ' + id, 'member'))
+  await run('approve ' + id + '@r1')
+  const reopened = new BrainCommands(root, { secrets: () => [] }, async () => [])
+  const receipt = await reopened.run(() => ({ sessionId: 'another', role: 'orchestrator', cwd }), '/brain show ' + id)
+  assert.match(receipt.text, /由本人决定最终是否集成/)
+})
+
+test('E4/E5/E7: commands check role, revision, explicit scope expansion, purge and credentials', async t => {
+  const { run } = fixture(t)
+  const { batch } = await run('seed', 'orchestrator')
+  const id = batch.items[0].id
+  for (const command of ['seed', 'projects', 'list pending', 'history ' + id, 'show ' + id, 'purge ' + id]) {
+    await assert.rejects(run(command, 'member'))
+  }
+  const p = await run('select ' + batch.id + ' ' + id)
+  await run('confirm ' + p.confirm)
+  await assert.rejects(run('edit ' + id + '@r2 token=abcdef0123456789'), /credential/)
+  await run('edit ' + id + '@r2 更正后的理由')
+  await assert.rejects(run('revoke ' + id + '@r2'))
+  await run('scope ' + id + '@r3 platform=other')
+  const expansion = await run('scope ' + id + '@r4 project')
+  assert.ok(expansion.confirm)
+  await run('confirm ' + expansion.confirm)
+  const rank = await run('rank ' + id + '@r5 1 1 100')
+  await run('confirm ' + rank.confirm)
+  assert.match((await run('history ' + id)).text, /硬约束/)
+  await run('revoke ' + id + '@r6')
+  assert.match((await run('list active')).text, /没有匹配/)
+  const purge = await run('purge ' + id)
+  assert.doesNotMatch(purge.text, /更正后的理由/)
+  await run('confirm ' + purge.confirm)
+  await assert.rejects(run('history ' + id))
+})
+
+test('E1: task seeds require a tracked repository link, never retain live state or unrelated files', async t => {
+  const { cwd } = fixture(t)
+  const task = { id: 'TASK-8', key: 'ws/TASK-8', title: 'task decision', status: 'in_progress' }
+  const { items } = await collectSeeds(cwd, [
+    { ...task, paths: ['a.ts'] }, { ...task, key: 'ws/TASK-9', paths: ['../other.ts'] },
+  ], [])
+  const result = items.filter(item => item.sourceType === 'task')
+  assert.equal(result.length, 1)
+  assert.equal(result[0].evidenceRefs[0].task, task.key)
+  assert.ok(!JSON.stringify(result).includes('in_progress'))
+})
+
+test('E2: symlink escapes and missing commits produce unknown; secret subjects are skipped', async t => {
+  const { cwd, git } = fixture(t)
+  writeFileSync(join(cwd, 'b.ts'), 'export {}')
+  git('add', 'b.ts')
+  git('commit', '-qm', 'test: runtime-credential')
+  const { items, skipped } = await collectSeeds(cwd, [], ['runtime-credential'])
+  assert.ok(skipped > 0)
+  assert.ok(!JSON.stringify(items).includes('runtime-credential'))
+  const entry = items.find(i => i.title.includes('Auto'))
+  assert.equal((await verifyEvidence(cwd, { evidenceRefs: [{ ...entry.evidenceRefs[0], commit: 'a'.repeat(40) }] }, [])).state, 'unknown')
+  const outside = join(cwd, '..', 'external')
+  mkdirSync(outside)
+  writeFileSync(join(outside, 'a.ts'), 'const auto = true\n')
+  symlinkSync(outside, join(cwd, 'escape'), 'junction')
+  const ref = { ...entry.evidenceRefs[0], path: 'escape/a.ts' }
+  assert.equal((await verifyEvidence(cwd, { evidenceRefs: [ref] }, [])).state, 'unknown')
+})
+
+test('E5: a new project or store preview replaces the old one in either order', async t => {
+  const { run, root } = fixture(t)
+  const proposed = await run('propose 持续测试 | 保留历史')
+  const id = proposed.text.match(/approve ([a-f0-9-]+)@r1/)[1]
+  const project = JSON.parse(readFileSync(join(root, 'projects.json'))).projects[0].projectId
+  const first = await run('purge ' + id)
+  const second = await run('relink ' + project)
+  await assert.rejects(run('confirm ' + first.confirm), /brain_preview_invalid/)
+  assert.match((await run('show ' + id)).text, /保留历史/)
+  const third = await run('purge ' + id)
+  await assert.rejects(run('confirm ' + second.confirm), /brain_preview_invalid/)
+  await run('confirm ' + third.confirm)
+  await assert.rejects(run('show ' + id), /brain_missing/)
+})
+
+test('E5/E9: IPC derives identity from the host, rejects forged authority and never posts to a driver', async t => {
+  const { root, cwd } = fixture(t)
+  const original = electron.ipcMain.handle
+  const remove = electron.ipcMain.removeHandler
+  let invoke, removed
+  electron.ipcMain.handle = (channel, fn) => { assert.equal(channel, 'project-brain:command'); invoke = fn }
+  electron.ipcMain.removeHandler = channel => { removed = channel }
+  t.after(() => { electron.ipcMain.handle = original; electron.ipcMain.removeHandler = remove })
+  const target = { kind: 'session', id: 's' }
+  const info = { id: 's', cwd, sessionRole: 'orchestrator', workstreamId: 'ws', status: 'idle' }
+  const agent = { role: 'swarm-member', swarmSessionId: 'sw', swarmMemberId: 'm', taskId: 'TASK-7' }
+  const workstreamService = {
+    store: {
+      getWorkstream: id => ({ id, repos: [{ repoId: 'repo', rootPath: cwd }] }),
+      getAgent: (ws, id) => ws === 'ws' && id === 'm' ? agent : undefined,
+      isWorkstreamReadOnly: () => false,
+    },
+    tasks: { listTasks: () => [{ id: 'TASK-7', title: 'Auto', repoId: 'repo', status: 'done', links: [] }] },
+  }
+  const dispose = registerBrainIpc({ workstreamService, liveWindow: () => ({ webContents: { id: 7 } }) }, {
+    root, sessions: { list: () => [info] },
+    secrets: () => [], swarm: { ownerOf: () => 'ws', getMember: () => ({ id: 'm', cwd, swarmId: 'sw' }), isSessionReadOnly: () => false },
+  })
+  const call = (extra, id = 7) => invoke({ sender: { id } }, { text: '/brain seed', target, ...extra })
+  assert.equal((await call({}, 8)).ok, false)
+  for (const extra of [{ submittedAt: 1 }, { role: 'direct' }, { projectId: 'p' }, { target: { ...target, cwd } },
+    { target: { kind: 'member', id: 'm', swarmId: 'sw' } }, { target: { ...target, id: 'unknown' } }]) {
+    assert.equal((await call(extra)).ok, false)
+  }
+  info.status = 'closed'
+  assert.equal((await call({})).ok, false)
+  assert.equal(existsSync(root), false)
+  info.status = 'idle'
+  const { batch } = await call({})
+  const id = batch.items.find(e => e.label.includes('Auto')).id
+  const preview = await call({ text: '/brain select ' + batch.id + ' ' + id })
+  await new Promise(resolve => setTimeout(resolve, 10))
+  assert.ok((await call({ text: '/brain confirm ' + preview.confirm })).ok)
+  assert.match((await call({ text: '/brain batch ' + batch.id })).error, /已经审完/)
+  assert.match((await call({ text: '/brain recover registry' })).error, /无需恢复/)
+  assert.ok((await call({ text: '/brain scope ' + id + '@r2 task=TASK-7' })).ok)
+  const member = text => call({ target: { kind: 'member', id: 'm', swarmId: 'sw' }, text })
+  assert.match((await member('/brain list')).text, /Auto/)
+  assert.match((await member('/brain show ' + id)).text, /TASK-7 当前状态 done/)
+  agent.taskId = 'TASK-8'
+  assert.equal((await member('/brain show ' + id)).ok, false)
+  agent.swarmSessionId = 'another'
+  assert.equal((await member('/brain list')).ok, false)
+  dispose()
+  assert.equal(removed, 'project-brain:command')
+})

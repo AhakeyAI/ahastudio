@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { join } from 'node:path'
 import { z } from 'zod'
-import { checkPerson, claimSubmission, Previews, type BrainOptions, type Submission } from './authority.js'
+import { checkPerson, claimSubmission, Previews, type BrainOptions, type PreviewSlots, type Submission } from './authority.js'
 import { applies, assertClean, change, decode, draft, highImpact,
   type Candidate, type Change, type Entry, type HighImpact, type Scope, type State } from './model.js'
 import { PurgeJournal } from './purge.js'
@@ -14,11 +14,12 @@ export class BrainStore {
   private readonly db: BrainSnapshot<State>
   private readonly journal: PurgeJournal
   private readonly clock: () => number
-  private readonly previews = new Previews<{ op: HighImpact; targets: string[] }>()
+  private readonly previews: Previews<{ op: HighImpact; targets: string[] }>
   private retired = false
 
   constructor(private readonly root: string, private readonly projectId: string, private readonly options: BrainOptions,
-    private readonly bindingCurrent: () => boolean = () => true) {
+    private readonly bindingCurrent: () => boolean = () => true, slots?: PreviewSlots) {
+    this.previews = new Previews(slots)
     z.uuid().parse(projectId)
     this.clock = options.clock ?? Date.now
     const dir = join(root, projectId)
@@ -43,6 +44,14 @@ export class BrainStore {
   }
 
   get revision() { return this.db.data.revision }
+  get id() { return this.projectId }
+
+  // Local review only. Never expose this list via a provider or an agent tool.
+  reviewList() {
+    const status = this.status
+    if (status !== 'ready' && status !== 'isolated') return []
+    return structuredClone(this.db.data.entries.filter(e => e.status !== 'superseded'))
+  }
 
   get count() {
     if (this.status !== 'ready') return null
@@ -116,6 +125,14 @@ export class BrainStore {
 
   propose(item: Candidate, proposedBy: string) {
     return this.insert([item], proposedBy)[0]!
+  }
+
+  proposeDecision(person: Submission, title: string, body: string) {
+    checkPerson(person, this.projectId, this.clock(), this.db.data.recoveredAt)
+    this.writable()
+    claimSubmission(this.root, person)
+    return this.propose({ kind: 'decision', title, body, scope: {}, sourceType: 'person',
+      sourceId: person.sessionId, tags: [], evidenceRefs: [] }, 'person')
   }
 
   seed(person: Submission, items: Candidate[]) {

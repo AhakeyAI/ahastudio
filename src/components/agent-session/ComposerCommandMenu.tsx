@@ -61,6 +61,7 @@ function SlashIcon({ item }: { item: SlashCommandItem }) {
     case 'goal': return <Target size={13} aria-hidden="true" />;
     case 'feedback': return <MessageSquareWarning size={13} aria-hidden="true" />;
     case 'history': return <History size={13} aria-hidden="true" />;
+    case 'brain': return <Blocks size={13} aria-hidden="true" />;
     case 'rename': return <PencilLine size={13} aria-hidden="true" />;
   }
 }

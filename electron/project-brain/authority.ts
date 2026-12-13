@@ -43,24 +43,36 @@ export function claimSubmission(root: string, person: Submission) {
   writeFileDurableSync(durableWriteTempPath(file), file, String(person.submittedAt), 0o600)
 }
 
-// A new selection replaces the previous preview in that session. No codes survive restart.
+export type PreviewSlots = Map<string, {
+  owner: symbol; kind: 'store' | 'registry' | 'relink'; code: string; projectId: string
+  role: string; time: number; value: unknown
+}>
+
+// A session has one slot across all operations and projects. Only the issuer may consume it.
 export class Previews<T> {
-  private pending = new Map<string, { code: string; projectId: string; role: string; time: number; value: T }>()
+  private readonly owner = Symbol()
+  constructor(private readonly pending: PreviewSlots = new Map(),
+    private readonly kind: 'store' | 'registry' | 'relink' = 'store') {}
 
   issue(person: Submission, now: number, value: T) {
     const code = randomUUID()
     for (const [session, p] of this.pending) if (now - p.time >= 120_000) this.pending.delete(session)
-    this.pending.set(person.sessionId, { projectId: person.projectId, role: person.role, time: now, code, value })
+    this.pending.set(person.sessionId, { owner: this.owner, kind: this.kind,
+      projectId: person.projectId, role: person.role, time: now, code, value })
     return code
   }
 
   consume(person: Submission, now: number, code: string): T {
     const p = this.pending.get(person.sessionId)
-    if (!p || p.code !== code || p.role !== person.role || now - p.time >= 120_000) throw new Error('brain_preview_invalid')
+    if (!p || p.owner !== this.owner || p.code !== code || p.role !== person.role || now - p.time >= 120_000) {
+      throw new Error('brain_preview_invalid')
+    }
     checkPerson(person, p.projectId, now, p.time)
     this.pending.delete(person.sessionId)
-    return p.value
+    return p.value as T
   }
 
-  clear() { this.pending.clear() }
+  clear() {
+    for (const [id, p] of this.pending) if (p.owner === this.owner) this.pending.delete(id)
+  }
 }

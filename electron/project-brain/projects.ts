@@ -4,7 +4,7 @@ import { isDeepStrictEqual } from 'node:util'
 import { join } from 'node:path'
 import { z } from 'zod'
 import { inspectGitRepo } from '../git/git-service.js'
-import { checkPerson, claimSubmission, Previews, type BrainOptions, type Submission } from './authority.js'
+import { checkPerson, claimSubmission, Previews, type BrainOptions, type PreviewSlots, type Submission } from './authority.js'
 import { BrainSnapshot } from './snapshot.js'
 import { BrainStore } from './store.js'
 
@@ -31,8 +31,9 @@ async function locate(cwd: string): Promise<Location | null> {
 export class BrainProjects {
   private readonly db: BrainSnapshot<Registry>
   private readonly clock: () => number
-  private readonly previews = new Previews<{ target: Location; from: Location; sourcePresent: boolean }>()
-  private readonly recovery = new Previews<number>()
+  private readonly slots: PreviewSlots = new Map()
+  private readonly previews = new Previews<{ target: Location; from: Location; sourcePresent: boolean }>(this.slots, 'relink')
+  private readonly recovery = new Previews<number>(this.slots, 'registry')
 
   private readonly stores = new Map<string, BrainStore>()
 
@@ -51,6 +52,12 @@ export class BrainProjects {
   get status() {
     if (this.db.locked) return 'read_only'
     return this.db.data.isolated ? 'isolated' : 'ready'
+  }
+
+  confirmationRoute(sessionId: string, code: string) {
+    const slot = this.slots.get(sessionId)
+    if (!slot || slot.code !== code || this.clock() - slot.time >= 120_000) throw new Error('brain_preview_invalid')
+    return { kind: slot.kind, projectId: slot.projectId }
   }
 
   previewRecovery(person: Submission) {
@@ -77,19 +84,19 @@ export class BrainProjects {
   private store(projectId: string) {
     let store = this.stores.get(projectId)
     if (!store) {
-      store = new BrainStore(this.root, projectId, this.options, () => !this.db.locked)
+      store = new BrainStore(this.root, projectId, this.options, () => !this.db.locked, this.slots)
       this.stores.set(projectId, store)
     }
     return store
   }
 
   // Resolve the host's current working directory again before each operation.
-  async open(cwd: string) {
-    const id = await this.bind(cwd)
+  async open(cwd: string, register = true) {
+    const id = await this.bind(cwd, register)
     return id && !this.db.locked ? this.store(id) : null
   }
 
-  async bind(cwd: string) {
+  async bind(cwd: string, register = true) {
     const target = await locate(cwd)
     if (!target || this.status !== 'ready') return null
     const { projects, revision } = this.db.data
@@ -97,12 +104,13 @@ export class BrainProjects {
     if (existing) {
       if (existing.commonDir !== target.commonDir || existing.identity !== target.identity) return null
       const now = this.clock()
-      if (now - existing.lastActive >= 60_000) {
+      if (register && now - existing.lastActive >= 60_000) {
         this.db.write({ ...this.db.data, revision: revision + 1, projects: projects.map(p =>
           p === existing ? { ...p, lastActive: now } : p) })
       }
       return existing.projectId
     }
+    if (!register) return null
     const projectId = randomUUID()
     this.db.write({ ...this.db.data, revision: revision + 1, projects: [...projects, { ...target, projectId, lastActive: this.clock() }] })
     return projectId

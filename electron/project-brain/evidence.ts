@@ -1,0 +1,139 @@
+import { createHash } from 'node:crypto'
+import { lstat, readFile, realpath } from 'node:fs/promises'
+import { join, relative, isAbsolute, sep } from 'node:path'
+import { runGitCommand } from '../git/git-exec.js'
+import { assertClean, draft, type Candidate, type Entry } from './model.js'
+
+export type TaskFact = { key: string; id: string; title: string; status: string; paths?: string[] }
+export type EvidenceResult = { state: 'verified' | 'review' | 'unknown'; notes: string[] }
+const limit = 512 * 1024
+const git = (root: string, args: string[]) => runGitCommand(args, {
+  cwd: root, maxBytes: limit, readOnly: true, timeoutMs: 5000, env: { GIT_NO_LAZY_FETCH: '1' },
+})
+const hash = (s: string) => createHash('sha256').update(s.replace(/\r\n/g, '\n')).digest('hex')
+const safePath = (path: string) => path.length <= 512 && !/[:\\\x00-\x1f]/.test(path) &&
+  path.split('/').every(p => p && p !== '.' && p !== '..' && !/^\.git$/i.test(p))
+const document = /^(?:docs\/.*(?:adr|design|architecture|decision|设计|决策).*|adr\/.+)\.md$/i
+const code = /\.(?:[cm]?[jt]sx?|py|rs|go|java|kt|swift|cpp|c|h|cs|rb|vue|svelte|css|html)$/i
+
+async function trackedText(root: string, commit: string, path: string) {
+  const blob = await git(root, ['show', '--no-textconv', '--no-ext-diff', commit + ':' + path])
+  if (blob.exitCode || blob.exitCode === null || blob.truncated || blob.stdout.includes('\0')) return null
+  return blob.stdout
+}
+
+async function currentText(root: string, path: string) {
+  if (!safePath(path)) throw new Error('invalid_path')
+  const base = await realpath(root)
+  let file = base
+  for (const segment of path.split('/')) {
+    file = join(file, segment)
+    if ((await lstat(file)).isSymbolicLink()) throw new Error('link')
+  }
+  const rel = relative(base, await realpath(file))
+  const info = await lstat(file)
+  if (!rel || rel === '..' || rel.startsWith('..' + sep) || isAbsolute(rel) ||
+      !info.isFile() || info.size > limit) throw new Error('unavailable')
+  const text = await readFile(file, 'utf8')
+  if (text.includes('\0')) throw new Error('binary')
+  return text
+}
+
+// Never turn ancestry into a completion claim. The status belongs to this checkout, not the store.
+export async function verifyEvidence(root: string, entry: Entry, tasks: TaskFact[]): Promise<EvidenceResult> {
+  const result: EvidenceResult = { state: 'verified', notes: [] }
+  const mark = (state: EvidenceResult['state'], note: string) => {
+    if (state === 'review' || result.state === 'verified') result.state = state
+    result.notes.push(note)
+  }
+  if (!entry.evidenceRefs.length) {
+    if (entry.kind === 'pointer' || entry.kind === 'experience') mark('unknown', '缺少可核验的证据')
+    else mark('verified', '依据本人确认的决策，无代码断言')
+  }
+  for (const ref of entry.evidenceRefs) {
+    const tag = ref.commit.slice(0, 10) + ' · ' + ref.path
+    try {
+      const history = await git(root, ['merge-base', '--is-ancestor', ref.commit, 'HEAD'])
+      if (history.exitCode !== 0) {
+        const shallow = await git(root, ['rev-parse', '--is-shallow-repository'])
+        if (history.exitCode === 1 && shallow.stdout.trim() === 'false') mark('review', tag + ' 不属于当前分支历史')
+        else mark('unknown', tag + ' 历史不完整或提交不可读')
+      } else {
+        mark('verified', tag + ' 已在当前分支历史中')
+        const original = await trackedText(root, ref.commit, ref.path)
+        const current = await currentText(root, ref.path)
+        if (original === null) mark('unknown', '无法读取提交中的文件')
+        else if (hash(current) !== hash(original) || (ref.digest && ref.digest !== hash(current)) ||
+                 (ref.symbol && !current.includes(ref.symbol))) mark('review', '当前文件或符号与证据不符，需复核')
+        else mark('verified', '当前文件与提交一致，未验证运行行为')
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') mark('review', tag + ' 当前文件已删除')
+      else mark('unknown', tag + ' 当前工作树无法安全核验')
+    }
+    if (ref.task) {
+      const fact = tasks.find(t => t.key === ref.task)
+      if (!fact) mark('unknown', '当前工作流没有对应任务记录')
+      else mark(fact.status === 'canceled' ? 'review' : 'verified', fact.id + ' 当前状态 ' + fact.status)
+    }
+  }
+  return result
+}
+
+// Bound collection to committed metadata. Never ingest task notes, diff bodies or untracked files.
+export async function collectSeeds(root: string, tasks: TaskFact[], secrets: readonly string[]) {
+  const log = await git(root, ['log', '-48', '--no-show-signature', '--first-parent', '--diff-merges=first-parent', '--no-renames',
+    '--name-only', '-z', '--format=%x00%H%x00%s', 'HEAD'])
+  if (log.exitCode !== 0 || log.truncated) throw new Error('brain_history_unavailable')
+  const items: Candidate[] = []
+  let skipped = 0
+  function add(item: Candidate) {
+    try {
+      assertClean(item, secrets)
+      const parsed = draft.safeParse(item)
+      if (parsed.success) { items.push(parsed.data); return }
+    } catch { /* Only the skipped count crosses IPC. */ }
+    skipped++
+  }
+  const commits = log.stdout.split(/\0(?=[0-9a-f]{40}(?:[0-9a-f]{24})?\0)/)
+  for (const record of commits) {
+    const [commit, raw, ...files] = record.split('\0')
+    if (!commit || !raw) continue
+    const title = raw.trim().slice(0, 196)
+    const paths = files.map(p => p.replace(/^\n/, '')).filter(p => safePath(p) && !/(^|\/)(?:setup-notes\/|AGENTS\.md$|README\b)/i.test(p))
+    const path = paths.find(p => code.test(p) && !/(^|\/)(tests?|fixtures)\//.test(p)) ??
+      paths.find(p => document.test(p)) ?? paths.find(p => code.test(p))
+    if (!path) { skipped++; continue }
+    const matches: string[] = title.match(/\bTASK-\d+\b/g) ?? []
+    const task = tasks.find(t => matches.includes(t.id))
+    const tags = /permission|auto[_ -]?(?:review|mode|first)|权限/i.test(title) ? ['权限', 'Auto'] : []
+    add({ title, kind: 'pointer', body: '历史变更线索 · ' + title, sourceType: task ? 'task' : 'git',
+      sourceId: task?.key ?? commit, scope: {}, tags,
+      evidenceRefs: [{ commit, path, ...(task ? { task: task.key } : {}) }] })
+  }
+  const head = commits[1]?.split('\0')[0]
+  if (head) {
+    // Task numbers repeat across workstreams. Only use host-scoped tasks with a tracked repo link.
+    const linked = tasks.filter(t => t.paths?.length && !items.some(i => i.sourceId === t.key)).slice(-12)
+    for (const task of linked) {
+      const path = task.paths?.find(p => safePath(p) && (code.test(p) || document.test(p)) &&
+        !/(^|\/)(?:setup-notes\/|AGENTS\.md$|README\b)/i.test(p))
+      if (!path) { skipped++; continue }
+      const text = await trackedText(root, head, path)
+      if (!text) { skipped++; continue }
+      add({ title: task.title.slice(0, 196), kind: 'pointer', body: task.id + ' · ' + task.title,
+        sourceType: 'task', sourceId: task.key, scope: {}, tags: [task.id],
+        evidenceRefs: [{ commit: head, path, task: task.key, digest: hash(text) }] })
+    }
+    const docs = await git(root, ['ls-tree', '-r', '-z', '--name-only', head, '--', 'docs', 'adr'])
+    for (const path of docs.stdout.split('\0').filter(p => safePath(p) && document.test(p)).slice(0, 8)) {
+      const text = await trackedText(root, head, path)
+      const excerpt = text?.split(/\r?\n/).find(line =>
+        /^(?:[-*# ]*)(?:决策|取舍|否决|原因|理由|Decision|Rationale|Rejected)\s*[:： ]/i.test(line) && line.length > 12)
+      if (!text || !excerpt || /AGENTS\.md/i.test(excerpt)) { skipped++; continue }
+      add({ title: path.slice(-180), body: excerpt.trim(), kind: 'decision', sourceType: 'document',
+        sourceId: path, scope: {}, tags: ['设计'], evidenceRefs: [{ commit: head, path, digest: hash(text) }] })
+    }
+  }
+  return { items, skipped }
+}

@@ -333,6 +333,7 @@ export function checkArchitecture({ repoRoot, trackedFiles } = {}) {
     ['agent-drivers', 'Agent driver module'],
     ['persistence', 'Persistence kernel module'],
     ['git', 'Git kernel module'],
+    ['project-brain', 'Project Brain module'],
   ]) {
     const dir = join(root, 'electron', subDir);
     if (!existsSync(dir)) continue;
