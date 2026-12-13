@@ -223,3 +223,98 @@ test('P2-2: Swarms skipped for a read-only owner stay pending and import once it
   assert.deepEqual(marker.pending, []);
   assert.deepEqual(marker.sessions.sort(), ['sw_later', 'sw_now']);
 });
+
+// ---- P2-3: an unbound or removed Swarm never wakes its old conversation.
+
+import { SystemWakeQueue } from '../dist-electron/agent-runtime/wake-queue.js';
+import { SwarmCoordinatorWakes, swarmCoordinatorWakeKey } from '../dist-electron/swarm/swarm-coordinator.js';
+import { SwarmStore } from '../dist-electron/swarm/swarm-store.js';
+
+test('P2-3: unbinding or removing a Swarm drops the old conversation\'s queued wakes', async (t) => {
+  const root = tmpDir(t, 'aha-unbind-wake-');
+  const repo = makeRepo(root);
+  const store = new SwarmStore();
+  store.load();
+  let wakesRef;
+  const service = new SwarmService({
+    store, launchDriver: () => { throw new Error('no members'); }, endpointUrl: () => 'http://127.0.0.1:1/swarm', availableClis: () => ['codex'],
+    onChanged: (id) => wakesRef?.notify(id),
+  });
+  const queue = new SystemWakeQueue({ windowMs: 80 });
+  const woken = [];
+  wakesRef = new SwarmCoordinatorWakes({ service, queue, isIdle: () => true, wake: async (sessionId, prompt) => { woken.push({ sessionId, prompt }); return { status: 'accepted' }; } });
+  t.after(async () => { wakesRef.dispose(); queue.close(); await service.dispose(); });
+  const user = (swarmId) => ({ swarmId, role: 'user', name: 'user', memberId: null });
+
+  const unbound = await service.createSwarm({ title: 'unbound', objective: 'o', repoPath: repo, coordinatorSessionId: 'conv-old' });
+  service.postMessage(user(unbound.id), { text: '@coordinator before unbind' });
+  assert.equal(queue.pending(swarmCoordinatorWakeKey('conv-old')).length, 1);
+  service.bindCoordinatorSession(unbound.id, null);
+  assert.equal(queue.pending(swarmCoordinatorWakeKey('conv-old')).length, 0, 'the old queue is dropped on unbind');
+
+  const removed = await service.createSwarm({ title: 'removed', objective: 'o', repoPath: repo, coordinatorSessionId: 'conv-gone' });
+  service.postMessage(user(removed.id), { text: '@coordinator before removal' });
+  assert.equal(await service.removeSession(removed.id), true);
+  assert.equal(queue.pending(swarmCoordinatorWakeKey('conv-gone')).length, 0, 'and on removal');
+
+  // Even an event that slipped into a queue goes stale once its Swarm is rebound elsewhere.
+  const rebound = await service.createSwarm({ title: 'rebound', objective: 'o', repoPath: repo, coordinatorSessionId: 'conv-a' });
+  const kept = await service.createSwarm({ title: 'kept', objective: 'o', repoPath: repo, coordinatorSessionId: 'conv-a' });
+  service.postMessage(user(rebound.id), { text: '@coordinator for a' });
+  service.bindCoordinatorSession(rebound.id, 'conv-b');
+  assert.ok(kept, 'conv-a still coordinates another Swarm, so its queue stays');
+  await delay(250);
+  assert.equal(woken.filter((w) => w.sessionId === 'conv-old' || w.sessionId === 'conv-gone').length, 0);
+  assert.equal(woken.filter((w) => w.sessionId === 'conv-a' && /for a/.test(w.prompt)).length, 0, 'the rebound Swarm never wakes conv-a');
+});
+
+// ---- P2-5: control-plane details.
+
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { dirname } from 'node:path';
+import { AgentControlPlaneServer } from '../dist-electron/agent-runtime/control-plane.js';
+import { AgentTokenTable } from '../dist-electron/agent-runtime/token-table.js';
+import { swarmControlMount } from '../dist-electron/swarm/swarm-http.js';
+import { OrchestrationError } from '../dist-electron/orchestration/orchestration-types.js';
+
+const AGENT_MCP = join(dirname(fileURLToPath(import.meta.url)), '..', 'dist-electron', 'agent-runtime', 'agent-mcp-server.cjs');
+
+function mcpCall(env, tool) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [AGENT_MCP], { env: { PATH: process.env.PATH, ...env }, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+    let buffer = '';
+    child.stdout.on('data', (chunk) => {
+      buffer += chunk.toString('utf8');
+      const line = buffer.split('\n').find((l) => l.includes('"id":2'));
+      if (line) { child.kill(); resolve(JSON.parse(line).result); }
+    });
+    child.on('error', reject);
+    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} })}\n`);
+    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: tool, arguments: {} } })}\n`);
+  });
+}
+
+test('P2-5: a refused Swarm caller gets the plain-text error even without a context; Swarm error data is token-scrubbed', async (t) => {
+  const table = new AgentTokenTable();
+  const tokens = table.scope('swarm');
+  const token = tokens.issue({ name: 'writer' });
+  const server = new AgentControlPlaneServer();
+  const base = swarmControlMount({ authenticate: (tok) => tokens.lookup(tok) });
+  server.mount({
+    ...base,
+    dispatch: async () => { throw new OrchestrationError('operation_rejected', 'refused', { echo: `token was ${token}` }); },
+  });
+  await server.listen();
+  t.after(() => server.close());
+
+  const unauthorized = await mcpCall({ AHA_AGENT_URL: server.url('swarm'), AHA_AGENT_TOKEN: 'f'.repeat(64) }, 'post_message');
+  assert.equal(unauthorized.isError, true);
+  assert.equal(unauthorized.content[0].text, 'Error: Unauthorized', 'Swarm callers expect `Error: <msg>`, not JSON');
+
+  const res = await fetch(`${server.url('swarm')}/post_message`, { method: 'POST', headers: { authorization: `Bearer ${token}` }, body: '{}' });
+  const body = await res.json();
+  assert.equal(res.status, 409);
+  assert.equal(JSON.stringify(body).includes(token), false, 'the caller token never comes back in error data');
+  assert.match(body.data.echo, /\[redacted\]/);
+});

@@ -62,3 +62,16 @@ test('wireAgentEvents only lets the live, current runtime change the agent', asy
   events.onTurnCompleted('k1', { turnId: 't1', stopReason: 'completed' });
   assert.deepEqual(seen, [['timeline', 'k1', 'turn_started'], ['lost', 'stdout closed'], ['completed', 'k1']]);
 });
+
+test('onResumeFailed records the resume failure before the fresh start, even when that start fails too', async () => {
+  const order = [];
+  await assert.rejects(startAgentProcess({
+    resumeId: 'thread-1',
+    launch: (resume) => { order.push(`launch:${resume ?? 'fresh'}`); return runtime(); },
+    open: async (_rt, resume) => { throw new Error(resume ? 'resume gone' : 'fresh failed'); },
+    stop: async () => { order.push('stop'); },
+    mayRetry: () => true,
+    onResumeFailed: (reason) => order.push(`resume-failed:${reason}`),
+  }), /fresh failed/);
+  assert.deepEqual(order, ['launch:thread-1', 'stop', 'resume-failed:resume gone', 'launch:fresh', 'stop']);
+});

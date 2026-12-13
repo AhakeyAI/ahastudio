@@ -808,12 +808,14 @@ export class WorkstreamAgentRunner {
       open: (rt, resume) => this.openRuntime(rt, workstream, agent, policy, resume),
       stop: (rt) => this.stopInstance(agent.id, rt, resuming.has(rt) ? 'resume failed' : 'open failed').then(() => undefined),
       mayRetry: () => !this.closed && !this.holds.has(agent.id) && !this.runtimes.has(agent.id),
+      // Recorded before the fresh start, so a fresh start that also fails never loses why the resume failed.
+      onResumeFailed: (reason) => {
+        this.bumpTimeline(agent.id, `could not resume conversation ${resumeId} (${tail(reason, 160)}); starting a new one in a fresh process`);
+        this.timelineFor(agent).setMeta({ alive: false });
+        this.deps.store.updateAgent(workstream.id, agent.id, { lastError: `无法恢复原会话（${tail(reason, 200)}），已在新进程中开启新会话。` });
+      },
     });
     if (started.resumed) started.rt.needsPreamble = false;
-    if (started.resumeError) {
-      this.bumpTimeline(agent.id, `could not resume conversation ${resumeId} (${tail(started.resumeError, 160)}); starting a new one in a fresh process`);
-      this.deps.store.updateAgent(workstream.id, agent.id, { lastError: `无法恢复原会话（${tail(started.resumeError, 200)}），已在新进程中开启新会话。` });
-    }
     this.deps.store.updateAgent(workstream.id, agent.id, { providerSessionId: started.sessionId });
     this.timelineFor(agent).setMeta({ alive: true, providerSessionId: started.sessionId });
     return started.rt;
@@ -1281,14 +1283,18 @@ export class WorkstreamAgentRunner {
     this.deps.revokeCredentials(agentId);
     if (!rt) return { midTurn: false };
     const midTurn = rt.turnKey !== null;
-    await this.runtimes.stop(agentId, rt);
-    rt.turnKey = null;
-    rt.activeTurnId = null;
-    const timeline = this.workerTimelines.get(agentId);
-    if (midTurn) timeline?.endActiveTurn('interrupted', reason);
-    timeline?.setMeta({ alive: false });
-    this.persistTimeline(rt.workstreamId, agentId);
-    this.release(this.turnWaiters, agentId);
+    try {
+      await this.runtimes.stop(agentId, rt);
+      rt.turnKey = null;
+      rt.activeTurnId = null;
+      const timeline = this.workerTimelines.get(agentId);
+      if (midTurn) timeline?.endActiveTurn('interrupted', reason);
+      timeline?.setMeta({ alive: false });
+      this.persistTimeline(rt.workstreamId, agentId);
+    } finally {
+      // Waiters learn the outcome now, also when the stop is refused as `stop_unconfirmed`.
+      this.release(this.turnWaiters, agentId);
+    }
     return { midTurn };
   }
 

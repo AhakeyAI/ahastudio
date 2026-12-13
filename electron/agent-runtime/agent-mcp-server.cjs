@@ -164,7 +164,9 @@ function runAgentMcpServer(options = {}) {
           ? await callHost(target, name, params.arguments, controller.signal)
           : { ok: false, code: 'not_found', error: `Unknown tool: ${name}` };
         if (!context) await loadContext(controller.signal).catch(() => undefined);
-        const text = res && res.ok ? JSON.stringify(res.result, null, 2) : errorText(res, context && context.errorFormat);
+        // Without a context (e.g. `_context` refused with 401) the endpoint path tells which format the caller expects.
+        const format = (context && context.errorFormat) || (target && /\/swarm$/.test(target.url) ? 'text' : 'json');
+        const text = res && res.ok ? JSON.stringify(res.result, null, 2) : errorText(res, format);
         write({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text }], isError: !(res && res.ok) } }, framing);
         // A mounted Swarm adds the Swarm tools to tools/list; clients that ignore this still reach
         // them through tools/call, which the host accepts once the Swarm is bound.

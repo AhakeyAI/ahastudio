@@ -129,7 +129,7 @@ export function swarmControlMount(service: SwarmService): ControlPlaneMount<Swar
       body: {
         ok: false,
         error: scrub(error instanceof Error ? error.message : String(error)),
-        ...(error instanceof OrchestrationError ? { code: error.code, ...(error.data ? { data: error.data } : {}) } : {}),
+        ...(error instanceof OrchestrationError ? { code: error.code, ...(error.data ? { data: JSON.parse(scrub(JSON.stringify(error.data))) } : {}) } : {}),
       },
     }),
   };

@@ -79,6 +79,9 @@ export function pendingCoordinatorPosts(service: SwarmService, swarmIdValue: str
  * `prefixTitle` names the Swarm in each line (a Workstream Orchestrator may coordinate several).
  */
 export function coordinatorWakeEvents(service: SwarmService, session: SwarmSession, opts: { prefixTitle?: boolean } = {}): WakeEvent[] {
+  // Bound to the conversation coordinating the Swarm right now: a removed Swarm or a rebound / unbound
+  // conversation turns every queued event stale, so the old conversation is never woken.
+  const coordinatorSessionId = session.coordinatorSessionId ?? null;
   return pendingCoordinatorPosts(service, session.id).map((post) => {
     const text = post.text.length > MAX_WAKE_POST_CHARS
       ? `${post.text.slice(0, MAX_WAKE_POST_CHARS)}…（截断，用 read_board seqs=[${post.seq}] 看全文）`
@@ -89,7 +92,10 @@ export function coordinatorWakeEvents(service: SwarmService, session: SwarmSessi
       text: `${opts.prefixTitle ? `[Swarm ${session.title}] ` : ''}#${post.seq} [${post.channel}] @${post.from}${post.replyToSeq ? ` (re #${post.replyToSeq})` : ''}: ${text}`,
       dedupeKey: `swarm:${session.id}:${post.seq}`,
       consume: () => service.markCoordinatorSeen(session.id, post.seq),
-      stale: () => (service.store.getSession(session.id)?.coordinatorSeenSeq ?? 0) >= post.seq,
+      stale: () => {
+        const current = service.store.getSession(session.id);
+        return !current || (current.coordinatorSessionId ?? null) !== coordinatorSessionId || (current.coordinatorSeenSeq ?? 0) >= post.seq;
+      },
     };
   });
 }
@@ -120,6 +126,8 @@ export interface SwarmCoordinatorWakesDeps {
 export class SwarmCoordinatorWakes {
   private readonly release: () => void;
   private readonly keys = new Set<string>();
+  /** The conversation each Swarm's queued wakes were addressed to. */
+  private readonly bound = new Map<string, string>();
 
   constructor(private readonly deps: SwarmCoordinatorWakesDeps) {
     this.release = deps.queue.addResolver((key) => this.target(key));
@@ -141,11 +149,26 @@ export class SwarmCoordinatorWakes {
     };
   }
 
-  /** A board change: queue the new `@coordinator` posts for the bound conversation. */
+  /**
+   * A Swarm change: queue the new `@coordinator` posts for the bound conversation. When the Swarm was
+   * removed, unbound or rebound, the old conversation's queue is dropped unless it still coordinates
+   * another Swarm.
+   */
   notify(swarmIdValue: string): void {
     const session = this.deps.service.store.getSession(swarmIdValue);
-    const sessionId = session?.coordinatorSessionId;
+    const sessionId = session?.coordinatorSessionId ?? null;
+    const previous = this.bound.get(swarmIdValue);
+    if (previous && previous !== sessionId) {
+      this.bound.delete(swarmIdValue);
+      const stillCoordinating = this.deps.service.store.listSessions().some((s) => s.coordinatorSessionId === previous);
+      if (!stillCoordinating) {
+        const oldKey = swarmCoordinatorWakeKey(previous);
+        this.deps.queue.forget(oldKey);
+        this.keys.delete(oldKey);
+      }
+    }
     if (!session || !sessionId || this.deps.isNested?.(session.id)) return;
+    this.bound.set(swarmIdValue, sessionId);
     const key = swarmCoordinatorWakeKey(sessionId);
     this.keys.add(key);
     for (const event of coordinatorWakeEvents(this.deps.service, session)) this.deps.queue.enqueue(key, event);

@@ -76,6 +76,8 @@ export interface AgentStartPlan<R extends ProcessRuntime> {
   stop: (rt: R) => Promise<void>;
   /** Whether a fresh conversation may still be opened after a failed resume (not shut down, not held). */
   mayRetry: () => boolean;
+  /** The stored conversation could not be rejoined; called before the fresh start (which may fail too). */
+  onResumeFailed?: (reason: string) => void;
 }
 
 export interface AgentStartResult<R> {
@@ -103,6 +105,7 @@ export async function startAgentProcess<R extends ProcessRuntime>(plan: AgentSta
       await plan.stop(resuming).catch(() => undefined);
       if (!plan.mayRetry()) throw error;
       resumeError = error instanceof Error ? error.message : String(error);
+      plan.onResumeFailed?.(resumeError);
     }
   }
   const rt = plan.launch(null);
