@@ -152,9 +152,6 @@ export class WorkstreamSwarmBridge {
         this.dirty.delete(swarmId);
         const session = this.service.store.getSession(swarmId);
         if (!session) return;
-        const task = this.taskForSwarm(workstreamId, swarmId);
-        this.step(() => this.projectPosts(workstreamId, session, task));
-        this.step(() => this.mirrorMembers(workstreamId, session, task));
         this.step(() => this.routeCoordinatorPosts(workstreamId, session));
       } while (this.dirty.has(swarmId) && !this.closed);
     } finally {
@@ -167,109 +164,6 @@ export class WorkstreamSwarmBridge {
       fn();
     } catch (error) {
       console.warn('[workstream] swarm bridge sync failed:', error);
-    }
-  }
-
-  private lastProjectedSeq(workstreamId: string, swarmId: string): number {
-    const cached = this.projectedSeq.get(swarmId);
-    if (cached !== undefined) return cached;
-    const last = this.host.store.listBoardEvents(workstreamId, { includeArchived: true })
-      .filter((e) => e.kind === 'swarm-post' && e.swarmSessionId === swarmId)
-      .reduce((max, e) => Math.max(max, e.swarmSeq ?? 0), 0);
-    this.projectedSeq.set(swarmId, last);
-    return last;
-  }
-
-  private projectPosts(workstreamId: string, session: SwarmSession, task: WorkstreamTask | null): void {
-    const service = this.requireService();
-    let last = this.lastProjectedSeq(workstreamId, session.id);
-    for (const post of service.store.listPosts(session.id)) {
-      if (post.seq <= last) continue;
-      this.host.store.appendBoardEvent(workstreamId, {
-        kind: 'swarm-post',
-        channel: post.channel,
-        from: post.from,
-        ...(post.mentions.length ? { to: [...post.mentions] } : {}),
-        summary: clip(post.text || '(empty)'),
-        taskId: task?.id ?? null,
-        swarmSessionId: session.id,
-        swarmSeq: post.seq,
-        refs: post.refs.map((seq) => ({ type: 'seq' as const, value: String(seq) })),
-      });
-      last = post.seq;
-      this.projectedSeq.set(session.id, last);
-    }
-  }
-
-  private mirrorAgentId(workstreamId: string, memberId: string): string | null {
-    return this.host.store.listAgents(workstreamId, { includeArchived: true }).find((a) => a.swarmMemberId === memberId)?.id ?? null;
-  }
-
-  private uniqueHandle(workstreamId: string, name: string): string {
-    const taken = new Set(this.host.store.listAgents(workstreamId, { includeArchived: true })
-      .filter((a) => a.archived !== 'computer-deleted').map((a) => a.handle));
-    if (!taken.has(name)) return name;
-    for (let n = 2; ; n += 1) {
-      const candidate = `${name.slice(0, 28)}-${n}`;
-      if (!taken.has(candidate)) return candidate;
-    }
-  }
-
-  /** SwarmMember state → Workstream run state (§5.1). */
-  private mirrorStatus(member: SwarmMember): WorkstreamAgentStatus {
-    const live = this.requireService().liveState(member);
-    if (live === 'working') return 'running';
-    return member.pendingWakeSeqs.length > 0 ? 'pending' : 'idle';
-  }
-
-  private mirrorMembers(workstreamId: string, session: SwarmSession, task: WorkstreamTask | null): void {
-    const service = this.requireService();
-    const agents = this.host.store.listAgents(workstreamId, { includeArchived: true });
-    for (const member of service.store.listMembers(session.id)) {
-      let agent: WorkstreamAgent | undefined = agents.find((a) => a.swarmMemberId === member.id);
-      if (!agent) {
-        if (member.state === 'killed') continue;
-        agent = this.host.store.insertAgent(workstreamId, {
-          role: 'swarm-member',
-          title: `@${member.name}（${session.title}）`,
-          handle: this.uniqueHandle(workstreamId, member.name),
-          cliId: member.cliId,
-          cwd: member.cwd,
-          model: member.model,
-          effort: member.effort,
-          readOnly: member.readOnly,
-          repoId: task?.repoId ?? null,
-          workspaceMode: member.workspaceMode,
-          worktreePath: member.worktreePath,
-          branch: member.branch,
-          ownsBranch: false,
-          baseCommit: member.baseCommit,
-          taskId: task?.id ?? null,
-          swarmSessionId: session.id,
-          swarmMemberId: member.id,
-          providerSessionId: member.providerSessionId,
-        });
-      }
-      if (member.state === 'killed') {
-        if (agent.archived === 'computer-deleted') continue;
-        if (agent.status !== 'idle' || agent.waitingOn) this.host.store.updateAgent(workstreamId, agent.id, { status: 'idle', waitingOn: null });
-        this.host.store.archiveAgent(workstreamId, agent.id, { keepWorkspace: false, force: true });
-        continue;
-      }
-      const status = this.mirrorStatus(member);
-      const patch = {
-        ...(status !== agent.status ? { status } : {}),
-        ...(member.providerSessionId !== agent.providerSessionId ? { providerSessionId: member.providerSessionId } : {}),
-        ...(member.worktreePath !== agent.worktreePath ? { worktreePath: member.worktreePath } : {}),
-        ...(member.turnCount !== agent.turnCount ? { turnCount: member.turnCount } : {}),
-        ...(member.lastTurnText !== agent.lastTurnText ? { lastTurnText: member.lastTurnText } : {}),
-        ...(member.lastError !== agent.lastError ? { lastError: member.lastError } : {}),
-      };
-      if (Object.keys(patch).length === 0) continue;
-      // A mirror whose Workstream crash flag is still set stays idle until a person acknowledges it;
-      // the Swarm itself remains the authority over the member's I4 state.
-      if (agent.lastOutcomeUnknown && (status === 'running' || status === 'pending')) delete (patch as { status?: unknown }).status;
-      if (Object.keys(patch).length) this.host.store.updateAgent(workstreamId, agent.id, patch);
     }
   }
 

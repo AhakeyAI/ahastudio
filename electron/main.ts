@@ -341,6 +341,7 @@ app.whenReady().then(async () => {
   );
   // Swarm 2.0 (docs/swarm-v2-architecture.md): its own state file, HTTP endpoint and MCP server.
   const { SwarmStore } = await import('./swarm/swarm-store.js');
+  const { WorkstreamMeshStore } = await import('./workstream/workstream-mesh-store.js');
   const { SwarmService } = await import('./swarm/swarm-service.js');
   const { swarmControlMount } = await import('./swarm/swarm-http.js');
   const { AgentControlPlaneServer } = await import('./agent-runtime/control-plane.js');
@@ -480,8 +481,9 @@ app.whenReady().then(async () => {
     },
     coordinatorTurn: (sessionId: string) => swarmSessionHost?.turn(sessionId) ?? null,
   };
-  // U4: with Workstreams on, every Swarm belongs to a Workstream and lives in its folder (`swarms.json`);
-  // the legacy `<userData>/swarm-state.json` is imported read-only once and never written again.
+  // With Workstreams on, every Swarm belongs to a Workstream: its session is a record in that Workstream,
+  // members are its agents and posts its board events (P2). The legacy `<userData>/swarm-state.json` is
+  // imported read-only once and never written again; with Workstreams off it stays the only state file.
   const legacySwarmFile = () => join(app.getPath('userData'), 'swarm-state.json');
   try {
     // D1: the built-in 「未分类 Workstream」 always exists and hosts quick and migrated conversations (and their Swarms).
@@ -490,18 +492,16 @@ app.whenReady().then(async () => {
     console.warn('[workstream] could not prepare the default Workstream:', error);
   }
   let swarmOwnerSessions: ((sessionId: string) => string | null) | null = null;
-  const swarmStore = workstreamStore
-    ? SwarmStore.inWorkstreams({
-      rootDir: () => workstreamStore.rootDir(),
-      workstreamDir: (id) => workstreamStore.workstreamDir(id),
-      workstreamIds: () => workstreamStore.listWorkstreams().map((ws) => ws.id),
-      isWorkstreamReadOnly: (id) => workstreamStore.isWorkstreamReadOnly(id),
+  const swarmStore: import('./swarm/swarm-store.js').SwarmRepository = workstreamStore
+    ? new WorkstreamMeshStore({
+      store: workstreamStore,
       ownerFor: (session) => {
         const nested = workstreamStore.listWorkstreams().find((ws) => ws.swarmSessionIds.includes(session.id));
         if (nested) return nested.id;
         const owner = session.coordinatorSessionId ? swarmOwnerSessions?.(session.coordinatorSessionId) : null;
         return owner && workstreamStore.getWorkstream(owner) ? owner : workstreamStore.getDefaultWorkstreamId();
       },
+      taskForSwarm: (workstreamId, swarmId) => workstreamService?.tasks.listTasks(workstreamId).find((t) => t.swarmSessionId === swarmId) ?? null,
       legacyFile: legacySwarmFile,
     })
     : new SwarmStore(legacySwarmFile);

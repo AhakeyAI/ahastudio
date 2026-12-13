@@ -12,7 +12,7 @@ import { fileURLToPath } from 'node:url';
 
 import { SwarmHttpServer } from '../dist-electron/swarm/swarm-http.js';
 import { SwarmService } from '../dist-electron/swarm/swarm-service.js';
-import { SwarmStore } from '../dist-electron/swarm/swarm-store.js';
+import { WorkstreamMeshStore } from '../dist-electron/workstream/workstream-mesh-store.js';
 import { delay, git, makeRepo, makeRuntime, McpToolError, startMcp, tmpDir, waitFor } from './helpers/workstream-harness.mjs';
 
 const SWARM_MCP = join(dirname(fileURLToPath(import.meta.url)), '..', 'dist-electron', 'agent-runtime', 'agent-mcp-server.cjs');
@@ -108,7 +108,12 @@ async function makeBridged(t, { autonomy, behaviors = {} } = {}) {
   const root = tmpDir(t, 'aha-ws-bridge-');
   const repo = makeRepo(root, CALC);
   const rt = await makeRuntime(t, { root, repo, autonomy });
-  const swarmStore = new SwarmStore();
+  // P2: the nested Swarm lives in the Workstream's own records (members are its agents).
+  const swarmStore = new WorkstreamMeshStore({
+    store: rt.store,
+    ownerFor: (session) => rt.store.listWorkstreams().find((ws) => ws.swarmSessionIds.includes(session.id))?.id ?? rt.ws.id,
+    taskForSwarm: (wsId, swarmId) => rt.service.tasks.listTasks(wsId).find((task) => task.swarmSessionId === swarmId) ?? null,
+  });
   swarmStore.load();
   let swarmHttp;
   const swarm = new SwarmService({

@@ -116,10 +116,12 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
 - `electron/swarm/` — Swarm 2.0 kernel (`swarm-service.ts`, `swarm-store.ts`, `swarm-board.ts`,
   `swarm-drivers.ts`, `swarm-coordinator.ts`, `swarm-http.ts`,
   `swarm-permissions.ts`, `swarm-prompts.ts`, `swarm-types.ts`,
-  `swarm-view.ts`). With Workstreams on, every Swarm belongs to a Workstream and its state lives in
-  `workstreams/<id>/swarms.json` (`SwarmStore.inWorkstreams`); the legacy `<userData>/swarm-state.json`
-  is imported read-only once (marker `workstreams/swarm-legacy-import.json`) and never written; with
-  Workstreams off it stays the single state file. It may import only the Golden Kernel allowlist in
+  `swarm-view.ts`). With Workstreams on, every Swarm belongs to a Workstream and IS that Workstream's
+  records (`workstream.json` v2): the session in `swarms[]`, each member a `swarm-member` agent with
+  protocol fields in `agent.mesh`, each post a `swarm-post` board event (`WorkstreamMeshStore`, a
+  `SwarmRepository` whose member objects are live views of the agent records). The legacy
+  `<userData>/swarm-state.json` is imported read-only once (marker `workstreams/swarm-legacy-import.json`)
+  and never written; with Workstreams off `SwarmStore` keeps it as the single state file. It may import only the Golden Kernel allowlist in
   `scripts/check-architecture.mjs` (and never `electron/workstream/`). Per D7 there is no host
   landing, verification, blind review, or `publish_to_main`; clean worktrees are removed on
   member kill/cleanup while dirty worktrees survive unless forced.
@@ -154,7 +156,7 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   `src/lib/composer-slash-commands.ts`, and `src/lib/timeline-scroll-anchoring.ts`.
 - `electron/workstream/` — Workstreams platform, headless (`workstream-store.ts`, `workstream-tasks.ts`,
   `local-shared-space.ts`, `shared-space-provider.ts`, `workstream-agent-runner.ts`,
-  `workstream-service.ts`, `workstream-wake-queue.ts`, `ask-user-queue.ts`,
+  `workstream-service.ts`, `workstream-wake-queue.ts`, `workstream-mesh-store.ts`, `ask-user-queue.ts`,
   `workstream-swarm-bridge.ts`, `workstream-swarm-instructions.ts`, `workstream-session-sync.ts`,
   `workstream-view.ts`, `workstream-http.ts`,
   `workstream-permissions.ts`).

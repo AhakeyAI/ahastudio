@@ -38,7 +38,7 @@ import { WriterFence } from '../agent-runtime/writer-fence.js';
 import { autonomyProblem, effectiveMemberPolicy, hardBoundaryProblem, memberNetwork, memberPermission, memberTier, networkBoundaryProblem, type HardBoundaryScope } from '../agent-runtime/autonomy.js';
 import { swarmApprovedTools, SWARM_REQUIRED_TOOL } from './swarm-permissions.js';
 import { buildMemberPreamble, formatPostsForPrompt } from './swarm-prompts.js';
-import { swarmId, type SwarmStore } from './swarm-store.js';
+import { swarmId, type SwarmRepository } from './swarm-store.js';
 import {
   SWARM_MAIN_CHANNEL,
   SWARM_RESERVED_NAMES,
@@ -76,7 +76,7 @@ export interface SwarmDriverLaunchSpec {
 export type SwarmDriverLauncher = (spec: SwarmDriverLaunchSpec) => AgentSessionDriver;
 
 export interface SwarmServiceDeps {
-  store: SwarmStore;
+  store: SwarmRepository;
   launchDriver: SwarmDriverLauncher;
   /** Base URL of the Swarm HTTP endpoint the MCP server calls, e.g. `http://127.0.0.1:1234/swarm`. */
   endpointUrl: () => string;
@@ -208,7 +208,7 @@ function tail(text: string, max: number): string {
  * work uncommitted in their own worktrees and the person reviews and merges it by hand.
  */
 export class SwarmService {
-  readonly store: SwarmStore;
+  readonly store: SwarmRepository;
   private readonly audits = new Map<string, Promise<void>>();
   /** Single-writer fence (I1): one registered process per member, freed only on its OS exit. */
   private readonly runtime: WriterFence<MemberRuntime>;

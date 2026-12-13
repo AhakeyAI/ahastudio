@@ -1,6 +1,6 @@
 # Workstream × Swarm 运行时统一方案
 
-> **状态**：U0、U1、U3、U2、U4（存储归属合并）已落地；U5 部分完成（`feat/runtime-unify-u0`），其余为已拍板的推进顺序。基线 `main @ 03d1b33`。
+> **状态**：U0、U1、U3、U2、U4/P2（存储与记录合并）已落地；P3 起进行中（`feat/runtime-unify-u0`），其余为已拍板的推进顺序。基线 `main @ 03d1b33`。
 
 ## 1. 目标与不做的事
 
@@ -80,16 +80,16 @@ U0 / U1 / U3 / U2 不改持久化格式，随时可止步；U4 是唯一不可�
 
 U0 + U1 + U3 已覆盖主要工程收益（栅栏一致、去强转、单内核、单唤醒）。跑稳后按实际痛点（Playbooks、多仓联动、看板 / 成员双源维护成本）决定是否进入 U4。
 
-### U4 合并数据模型（已完成存储归属合并；记录类型合并未做）
+### U4 / P2 合并数据模型（已完成：存储与记录合并）
 
-落地形态（Workstreams 开启时）：
-- 每个 Swarm 都归属一个 Workstream：嵌套 Swarm 归列出它的 Workstream；普通对话的 Swarm 归协调它的那个对话所在的 Workstream（D1），找不到时归「未分类 Workstream」。
-- Swarm 的 session / 成员 / 帖子写入归属 Workstream 自己的目录 `workstreams/<id>/swarms.json`（同一套 `VersionedSnapshotRepository`，备份目录 `swarms-backups/`）。Swarm 随 Workstream 一起归档（挂起成员）、一起删除（先退役成员、移除记录、`forgetWorkstream` 停写，再删目录），并继承 Workstream 的只读规则：新版本 Workstream 的 Swarm 只读加载，记录被冻结，任何修改报 `state_read_only`，也不做重启恢复。
-- 旧 `<userData>/swarm-state.json` 只读导入一次（视图式加载：不迁移、不轮转备份、不写），导入结果记在 `workstreams/swarm-legacy-import.json`，之后永不再导入，也永不改写或删除原文件。
-- `workstreamsEnabled: false` 时仍用单文件 `swarm-state.json`（回滚路径不变）。
-- 顺带修复：`main.ts` 自 S2 起从未调用 `swarmStore.load()`，重启后 Swarm 状态不加载，且第一次修改会用空状态覆盖 `swarm-state.json`。现在两种布局都在启动时加载；导入发生在任何写入之前。
-
-未做（需单独决策）：把 `SwarmMember` 并入 `WorkstreamAgent`、`SwarmPost` 并入 `WorkstreamBoardEvent` 的记录类型合并。它需要在 Workstream 记录之上重写 `SwarmService` 的状态模型、迁移约 100 个 Swarm 测试，并改造渲染层的 Swarm 视图模型；在那之前 `WorkstreamSwarmBridge` 仍负责把嵌套 Swarm 投影成 Workstream 的成员行与看板事件（只读投影，权威数据在 `swarms.json`）。
+落地形态（Workstreams 开启时，`workstream.json` schema v2）：
+- 每个 Swarm 都归属一个 Workstream：嵌套 Swarm 归列出它的 Workstream；普通对话的 Swarm 归协调它的对话所在的 Workstream（D1），否则归「未分类 Workstream」。
+- **Swarm 会话**是归属 Workstream 的 `swarms[]` 记录；**成员就是** `role: 'swarm-member'` 的 WorkstreamAgent（`id` 即成员 id，`swarmMemberId` 指向自己，协议专有字段在 `agent.mesh`：name / state / channels / lastSeenSeq / pendingWakeSeqs / postsThisTurn / grantRequests / grants / brief / killedAt）；**帖子就是** `swarm-post` 看板事件（`post` 字段带全文、mentions、refs、isDone、replyTo）。没有第二份记录，也就没有镜像。
+- `WorkstreamMeshStore`（`electron/workstream/workstream-mesh-store.ts`）实现 `SwarmRepository`：Swarm 协议仍按 `SwarmMember` 形状读写，但每个成员对象都是 agent 记录的实时视图（属性直接读写 agent / `agent.mesh`），提交时由协议状态推导 Workstream 运行态（working → running，有待投唤醒 → pending，killed → 归档 computer-deleted）。只读（新版本）Workstream 的 Swarm 写入一律 `state_read_only`，会话对象冻结，且不做重启恢复。
+- `WorkstreamSwarmBridge` 不再镜像成员、不再投影帖子，只剩 StartTaskSwarm 热绑定、Orchestrator 的 Swarm 工具分发与 `@coordinator` 唤醒路由。
+- 旧 `<userData>/swarm-state.json` 只读导入一次（视图式加载，不迁移、不轮转备份、不写；标记 `workstreams/swarm-legacy-import.json`）。旧版 bridge 留下的镜像成员行与真实成员合并成一条（沿用原 @handle、标题与任务），已投影过的帖子不重复追加。已用真实 userData 副本验证：1 个 Swarm、2 名成员、7 条帖子导入到「未分类」，原文件哈希不变。
+- `workstreamsEnabled: false` 时仍用单文件 `SwarmStore`（回滚路径）。U4 早期的 `swarms.json` 中间格式从未发布，已被本方案取代。
+- 顺带修复：`main.ts` 自 S2 起从未调用 `swarmStore.load()`（重启后 Swarm 不恢复、首次修改覆盖 `swarm-state.json`）；`main` 上的独立热修见分支 `fix/swarm-state-load`。
 
 原计划：
 
