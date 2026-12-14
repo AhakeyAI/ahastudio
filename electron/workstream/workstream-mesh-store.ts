@@ -29,13 +29,14 @@ export interface WorkstreamMeshStoreDeps {
 const AGENT_FIELDS = [
   'id', 'cliId', 'model', 'effort', 'readOnly', 'policyCap', 'workspaceMode', 'cwd', 'worktreePath', 'branch', 'ownsBranch',
   'baseCommit', 'providerSessionId', 'lastOutcomeUnknown', 'lastBoundaryAudit', 'lastError', 'lastTurnText', 'turnCount',
-  'createdAt', 'updatedAt',
+  'createdAt', 'updatedAt', 'remoteTaskId', 'remotePermissionRevoked',
 ] as const;
 /** Fields only the mesh protocol keeps (`agent.mesh`). */
 const MESH_FIELDS = [
-  'name', 'roleKind', 'state', 'brief', 'channels', 'lastSeenSeq', 'pendingWakeSeqs', 'postsThisTurn', 'grantRequests', 'grants', 'killedAt',
+  'remoteReceiptKeys', 'name', 'roleKind', 'state', 'brief', 'channels', 'lastSeenSeq', 'pendingWakeSeqs', 'postsThisTurn', 'grantRequests', 'grants', 'killedAt',
 ] as const;
-const OPTIONAL_FIELDS = new Set<string>(['policyCap', 'lastBoundaryAudit', 'grantRequests', 'grants']);
+const OPTIONAL_FIELDS = new Set<string>(['policyCap', 'lastBoundaryAudit', 'grantRequests', 'grants',
+  'remoteTaskId', 'remotePermissionRevoked', 'remoteReceiptKeys']);
 
 function clip(text: string, max = MAX_BOARD_SUMMARY): string {
   return text.length > max ? `${text.slice(0, max - 1)}…` : text;
@@ -151,7 +152,7 @@ export class WorkstreamMeshStore implements SwarmRepository {
     const members = [...state.agents.values()].filter((a) => a.mesh && a.swarmSessionId);
     const sessions = state.swarms;
     const lagging = sessions.filter((s) => (this.posts.get(s.id)?.at(-1)?.seq ?? 0) >= s.nextSeq);
-    const live = members.filter((a) => a.mesh!.state === 'working' || a.mesh!.state === 'waiting');
+    const live = members.filter((a) => !a.remoteTaskId && (a.mesh!.state === 'working' || a.mesh!.state === 'waiting'));
     if (!lagging.length && !live.length) return;
     const at = this.iso();
     this.store.runMutation(workstreamId, () => {
@@ -329,12 +330,15 @@ export class WorkstreamMeshStore implements SwarmRepository {
       lastSeenSeq: member.lastSeenSeq, pendingWakeSeqs: [...member.pendingWakeSeqs], postsThisTurn: member.postsThisTurn,
       ...(member.grantRequests ? { grantRequests: member.grantRequests } : {}),
       ...(member.grants ? { grants: member.grants } : {}),
+      ...(member.remoteReceiptKeys ? { remoteReceiptKeys: [...member.remoteReceiptKeys] } : {}),
       killedAt: member.killedAt,
     };
     const agent: WorkstreamAgent = {
       id: member.id,
       workstreamId: owner,
       role: 'swarm-member',
+      ...(member.remoteTaskId ? { remoteTaskId: member.remoteTaskId } : {}),
+      ...(member.remotePermissionRevoked ? { remotePermissionRevoked: true } : {}),
       title: mirror?.title ?? `@${member.name}（${session.title}）`,
       ...(mirror?.renamedByUser ? { renamedByUser: true } : {}),
       handle: mirror?.handle ?? this.store.uniqueHandle(owner, member.name),

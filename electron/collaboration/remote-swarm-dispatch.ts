@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto';
-import { basename, join } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import { mkdir } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
-import { FULL_GIT_OID, runGitCommand, runNetworkGitCommand } from '../git/git-exec.js';
+import { FULL_GIT_OID, resolveLinkedWorktreeGitCommonDir, runGitCommand, runNetworkGitCommand } from '../git/git-exec.js';
 import type { AgentPermissionState } from '../orchestration/agent-permissions.js';
 import { HubHttpError } from './connection.js';
 import { bundleResultRef, hasBundleCommit } from './git-bundle-sync.js';
@@ -18,8 +18,8 @@ import { assertOutgoingSupplement, controlOutgoingTask, outgoingError, outgoingT
 type ImportView = { status: 'importing' | 'imported' | 'failed'; branch?: string; error?: string };
 type ImportEntry = {
   key: string; attempts: number; view: ImportView; job?: Promise<void>; retry?: NodeJS.Timeout;
-  snapshot: RemoteSnapshot; paused?: boolean;
-  target: { path: string; current(): boolean; validate(): Promise<void> };
+  snapshot: RemoteSnapshot; paused?: boolean; receipt?: unknown;
+  target: { path: string; commonDirectory: string; current(): boolean; validate(): Promise<void> };
 };
 class ResultTargetError extends Error {}
 class ResultImportPaused extends Error {}
@@ -102,7 +102,7 @@ export class RemoteSwarmDispatch {
         throw new ResultTargetError('远端任务的发起目录、仓库身份或授权已变化。');
       }
     };
-    return { path: mount?.path ?? '', current, validate };
+    return { path: mount?.path ?? '', commonDirectory: mount?.commonDirectory ?? '', current, validate };
   }
 
   listDevices() {
@@ -138,6 +138,7 @@ export class RemoteSwarmDispatch {
     if (!this.enabled()) throw new Error('请先在跨设备设置启用远端执行。');
     const session = this.service.getStatus();
     const assertCurrent = () => {
+      this.service.assertRemotePermission?.(input.memberId);
       const next = this.service.getStatus();
       if (!next.connected || session.deviceId !== next.deviceId || session.account?.ownerId !== next.account?.ownerId ||
           session.account?.hubUrl !== next.account?.hubUrl) throw new Error('跨设备协作连接已变化。');
@@ -237,6 +238,7 @@ export class RemoteSwarmDispatch {
     const snapshot = (task?.snapshots as RemoteSnapshot[] | undefined)?.at(-1);
     const assistant = turn?.items.slice().reverse().find(item => item.kind === 'message' && item.role === 'assistant');
     return {
+      exitConfirmed: task?.exitConfirmed === true, stopRequested: task?.stopRequested === true,
       status: typeof task?.status === 'string' ? task.status : undefined,
       text: assistant?.kind === 'message' ? assistant.text.slice(-2000) : null,
       error: outgoingError(task, 'dispatchFailure') ?? result?.error ?? outgoingError(task, 'deliveryError'),
@@ -297,12 +299,19 @@ export class RemoteSwarmDispatch {
         clearTimeout(entry.retry);
         entry.retry = undefined;
       }
-      if (entry.retry || entry.view.status === 'imported' || entry.attempts > importRetryDelays.length) continue;
+      if (entry.retry || entry.attempts > importRetryDelays.length) continue;
+      const reuse = entry.view.status === 'imported' ? entry.view.branch : undefined;
+      if (reuse && entry.receipt === task.snapshotReceiptId) continue;
+      entry.receipt = task.snapshotReceiptId;
+      if (reuse) entry.attempts = 0;
       const operation = entry;
       operation.attempts++;
       operation.paused = false;
       operation.view = { status: 'importing' };
-      operation.job = this.importResult(target.path, id, String(task.requestId), result, target.validate)
+      const job = reuse
+        ? this.verifyReview(target.path, reuse, result, target.validate, target.commonDirectory)
+        : this.importResult(target.path, id, String(task.requestId), result, target.validate, target.commonDirectory);
+      operation.job = job
         .then(branch => { operation.view = { status: 'imported', branch }; }, error => {
           if (error instanceof ResultImportPaused || (!(error instanceof ResultTargetError) && this.service.getStatus().connected === false)) {
             operation.attempts--;
@@ -332,7 +341,10 @@ export class RemoteSwarmDispatch {
     }
   }
 
-  private async importResult(root: string, id: string, requestId: string, result: RemoteSnapshot, validate: () => Promise<void>) {
+  private async importResult(
+    root: string, id: string, requestId: string, result: RemoteSnapshot,
+    validate: () => Promise<void>, commonDirectory: string,
+  ) {
     await validate();
     if (!FULL_GIT_OID.test(result.snapshotOid) || !FULL_GIT_OID.test(result.baseCommit)) {
       throw new Error('远端成果的提交或共享授权无效。');
@@ -353,7 +365,28 @@ export class RemoteSwarmDispatch {
       const add = await runGitCommand(['worktree', 'add', '-b', branch, '--', cwd, result.snapshotOid], { cwd: root });
       if (add.exitCode !== 0) throw new Error('无法建立本机远端成果工作树。');
     } else if (before.stdout.trim() !== result.snapshotOid) throw new Error('本机成果工作树已变化。');
+    await this.verifyReview(root, branch, result, validate, commonDirectory);
     await runGitCommand(['update-ref', '-d', temporaryRef, result.snapshotOid], { cwd: root }).catch(() => {});
+    return branch;
+  }
+
+  private async verifyReview(
+    root: string, branch: string, result: RemoteSnapshot, validate: () => Promise<void>, commonDirectory: string,
+  ) {
+    await validate();
+    const cwd = join(this.reviewRoot, basename(branch));
+    const actual = await resolveLinkedWorktreeGitCommonDir(cwd);
+    if (!actual || !sameProjectPath(actual, commonDirectory)) throw new Error('审查工作树与仓库不匹配。');
+    const listing = await runGitCommand(['worktree', 'list', '--porcelain', '-z'], { cwd: root, readOnly: true });
+    const registered = listing.stdout.split('\0\0').some(record => {
+      const [path, head, ref] = record.split('\0');
+      return path?.startsWith('worktree ') && sameProjectPath(resolve(path.slice(9)), resolve(cwd)) &&
+        head === 'HEAD ' + result.snapshotOid && ref === 'branch refs/heads/' + branch;
+    });
+    if (listing.exitCode !== 0 || listing.truncated || !registered) throw new Error('审查工作树与成果分支不匹配。');
+    const status = await runGitCommand(['status', '--porcelain', '--untracked-files=normal'], { cwd, readOnly: true });
+    if (status.exitCode !== 0 || status.truncated || status.stdout) throw new Error('审查工作树不存在或已有本机改动。');
+    await validate();
     return branch;
   }
 

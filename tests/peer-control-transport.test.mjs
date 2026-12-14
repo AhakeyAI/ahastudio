@@ -114,6 +114,27 @@ test('timeout reuses the original envelope and the receiver does not reapply a d
   assert.equal(mail.at(-2).kind, 'worker.runtime.request');
   assert.equal(mail.at(-1).payload.turns[0].items[0].text, progress.turns[0].items[0].text);
   assert.equal(a.transport.traffic.summaries, 1);
+
+  // An offer retired before its first delivery gets an explicit negative receipt from B.
+  const taskId = 'skipped';
+  const attemptId = 'first';
+  const scope = 'task:skipped:first';
+  a.transport.onEnvelope(applyPeerDispatch);
+  restarted.transport.onEnvelope(applyPeerDispatch);
+  await a.transport.transaction((draft, ctx, enqueue) => {
+    draft.tasks[taskId] = { id: taskId, sourceDeviceId: 'a', targetDeviceId: 'b', attemptId,
+      revision: 1, status: 'offered', stopRequested: true, pendingFollowups: [] };
+    enqueue('b', scope, 'dispatch.offer', {});
+  });
+  await until(() => a.transport.data.tasks[taskId].status === 'rejected');
+  const count = applied;
+  const late = { ...mail.at(-1), id: 'late', fromDeviceId: 'a', toDeviceId: 'b', scope, seq: 1,
+    kind: 'dispatch.offer', payload: { taskId, attemptId, at: Date.now() } };
+  restarted.transport.receiveMailbox({ cursor: 99, envelope: late });
+  await a.transport.sendEnvelope('b', scope, 'dispatch.control', {});
+  await until(() => a.transport.data.peerOutbox.length === 0);
+  assert.equal(applied, count + 1, 'late first envelope was already consumed');
+  assert.equal(restarted.transport.data.tasks[taskId], undefined);
 });
 
 test('released history discards its task data and sequence cursors while keeping active and queued tasks', async t => {

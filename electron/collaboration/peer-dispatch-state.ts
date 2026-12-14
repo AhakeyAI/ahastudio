@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { HubHttpError } from './connection.js';
 import type { LocalDevice } from './state.js';
-import { peerTaskScope, skipPeerControl, type PeerCapabilities, type PeerControlState, type PeerControlTransport } from './peer-control-transport.js';
+import { peerTaskScope, skipPeerControl, type Enqueue, type PeerCapabilities, type PeerControlState, type PeerControlTransport } from './peer-control-transport.js';
 import { assertHubCommand, commandContent, isSupplementCommand, type HubCommand, type HubEntity, type PeerEnvelope } from './protocol.js';
 
 type DispatchCommand = { command: HubCommand; taskId: string; attemptId: string; at: number };
@@ -84,8 +84,19 @@ export function queuePeerDispatch(transport: PeerControlTransport, command: HubC
   });
 }
 
-export function applyPeerDispatch(draft: PeerControlState, envelope: PeerEnvelope): boolean {
+export function applyPeerDispatch(draft: PeerControlState, envelope: PeerEnvelope, enqueue: Enqueue): boolean {
   if (!envelope.payload) return false;
+  // Only a fresh first envelope reaches this handler. Persist rejection with the cursor so a
+  // delayed original offer cannot start a worker, even if the receiver restarts before sending.
+  if (envelope.kind === 'dispatch.offer' && envelope.seq === 1 && !Object.keys(envelope.payload).length) {
+    const [prefix, taskId, attemptId, extra] = envelope.scope.split(':');
+    if (prefix !== 'task' || !taskId || !attemptId || extra !== undefined || draft.tasks[taskId]) return false;
+    const command: HubCommand = { protocol: 2, action: 'task.event', requestId: randomUUID(),
+      payload: { taskId, attemptId, status: 'rejected' } };
+    try { assertHubCommand(command); } catch { return false; }
+    enqueue(envelope.fromDeviceId, envelope.scope, 'dispatch.state', { taskId, attemptId, command, at: Date.now() });
+    return true;
+  }
   if (envelope.kind === 'device.capabilities') {
     const p = envelope.payload as Partial<PeerCapabilities>;
     if (envelope.scope !== 'device' || typeof p.acceptingTasks !== 'boolean' ||
@@ -212,7 +223,7 @@ function event(task: HubEntity, p: Record<string, unknown>, at: number, requestI
     reject('DISPATCH_STATUS_UNSUPPORTED', 400);
   }
   if (terminal.has(String(task.status)) && status !== 'released') reject('DISPATCH_SETTLED');
-  if (status === 'rejected' ? task.status !== 'offered' || task.stopRequested :
+  if (status === 'rejected' ? task.status !== 'offered' :
       !task.receivedAt && !(status === 'stopped' && task.stopRequested)) reject('DISPATCH_NOT_OFFERED');
   if (['failed', 'stopped', 'released'].includes(status) && p.exitConfirmed !== true) reject('EXIT_UNCONFIRMED');
   if (status === 'released' && !task.releaseRequested) reject('RELEASE_NOT_REQUESTED');
@@ -254,10 +265,9 @@ function event(task: HubEntity, p: Record<string, unknown>, at: number, requestI
   if (status === 'snapshot-ready') {
     if (p.baseCommit !== task.baseCommit || !['running', 'snapshot-ready'].includes(String(task.status))) reject('SNAPSHOT_NOT_READY');
     const snapshots = task.snapshots as Record<string, unknown>[];
-    if (!snapshots.some(row => row.snapshotOid === p.snapshotOid)) {
-      task.snapshots = [...snapshots, { attemptId: task.attemptId, snapshotOid: p.snapshotOid,
-        baseCommit: p.baseCommit, branch: p.branch }].slice(-32);
-    }
+    // Keep the most recent settlement last even when a turn restores an older tree.
+    task.snapshots = [...snapshots.filter(row => row.snapshotOid !== p.snapshotOid),
+      { attemptId: task.attemptId, snapshotOid: p.snapshotOid, baseCommit: p.baseCommit, branch: p.branch }].slice(-32);
     task.snapshotReceiptId = requestId;
     delete task.deliveryError;
   }

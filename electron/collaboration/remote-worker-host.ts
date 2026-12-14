@@ -19,7 +19,7 @@ import type { CollaborationService } from './service.js';
 import type { ProjectAuthorization } from './state.js';
 import { hasBundleCommit } from './git-bundle-sync.js';
 import { safePublicationError } from './repository-creation.js';
-import { publishResult, resultBranch, verifyPushOrigin, verifyResultAncestry } from './remote-result-git.js';
+import { publishResult, resultBranch, verifyResultAncestry } from './remote-result-git.js';
 
 const marker = 'aha-workstream-v1:';
 export function remotePermissionConstraint(permission: AgentPermissionState): string {
@@ -124,7 +124,8 @@ export class RemoteWorkerHost {
   private closed = false;
 
   constructor(private readonly service: CollaborationService, private readonly directory: string,
-    private readonly available: (cli: string) => boolean, private readonly launch: Launch) {
+    private readonly available: (cli: string) => boolean, private readonly launch: Launch,
+    private readonly networkGit = runNetworkGitCommand) {
     this.unsubscribe = service.subscribe(() => this.schedule());
     this.schedule();
   }
@@ -171,17 +172,45 @@ export class RemoteWorkerHost {
     return this.service.send('task.event', { taskId: task.id, attemptId: task.attemptId, status, ...fields });
   }
 
+  private async saveResult(task: HubEntity, worker: Worker) {
+    const directory = worker.directory;
+    const oid = await snapshotWorktree(worker);
+    await verifyResultAncestry(worker.cwd, String(task.baseCommit), oid);
+    const pending = this.pendingRecord(task, worker.grant, oid);
+    await git(worker.cwd, ['update-ref', 'refs/worktree/aha-result', oid]);
+    await writeFile(join(directory, 'pending.tmp'), pending, { mode: 0o600 });
+    await rename(join(directory, 'pending.tmp'), join(directory, 'pending'));
+    await rm(join(directory, 'unsaved'), { force: true });
+    return pending;
+  }
+
   private async release(task: HubEntity, directory: string) {
     const cwd = join(directory, 'worktree');
     const repo = await readFile(join(directory, 'repo'), 'utf8').catch((error: NodeJS.ErrnoException) => {
       if (error.code !== 'ENOENT') throw error;
       return undefined;
     });
+    if (await this.unsaved(directory)) throw new Error('成果尚未保存，已保留远端工作树。');
+    const pending = await this.pendingResult(directory);
+    if (pending !== undefined && !await this.retained(task, directory, pending)) return;
     if (repo) await removeWorkerTree(repo, cwd);
     else await lstat(cwd).then(() => { throw new Error('远端工作树缺少仓库记录。'); },
       (error: NodeJS.ErrnoException) => { if (error.code !== 'ENOENT') throw error; });
     const event = await this.event(task, 'released', { exitConfirmed: true });
     if (event.status === 'sent') await rm(directory, { recursive: true, force: true });
+  }
+
+  private pendingResult(directory: string) {
+    return readFile(join(directory, 'pending'), 'utf8').catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== 'ENOENT') throw error;
+    });
+  }
+
+  private async unsaved(directory: string) {
+    return lstat(join(directory, 'unsaved')).then(() => true, (error: NodeJS.ErrnoException) => {
+      if (error.code !== 'ENOENT') throw error;
+      return false;
+    });
   }
 
   private async reportFailure(task: HubEntity, directory: string, failure: NonNullable<Worker['failure']>, worker?: Worker) {
@@ -196,7 +225,12 @@ export class RemoteWorkerHost {
       await this.flushTimeline(worker);
     }
     await writeFile(join(directory, 'exit-confirmed'), String(task.attemptId), { mode: 0o600 });
-    const result = await this.event(task, 'failed', { exitConfirmed: true, remoteDispatchId: task.id, dispatchFailure: failure });
+    const unsaved = await this.unsaved(directory);
+    const result = await this.event(task, 'failed', { exitConfirmed: true, remoteDispatchId: task.id, dispatchFailure: failure,
+      ...unsaved ? { deliveryError: {
+        code: 'SNAPSHOT_FAILED', message: '成果尚未保存，已保留远端工作树。', attempts: 1, lastAttemptAt: Date.now(),
+      } } : {},
+    });
     if (result.status === 'sent') this.workers.delete(task.id);
   }
 
@@ -204,18 +238,32 @@ export class RemoteWorkerHost {
     const worker = this.workers.get(task.id);
     const intent = this.intentDirectory(task);
     if (worker && worker.directory !== intent) return;
+    if (worker?.result && !worker.busy && !worker.failure) {
+      const result = worker.result;
+      worker.result = undefined;
+      let pending: string;
+      try {
+        await this.flushTimeline(worker);
+        if (result.error) throw new Error(result.error);
+        pending = await this.saveResult(task, worker);
+      } catch (error) {
+        await this.reportFailure(task, intent,
+          failureDetails(result.error ? 'TURN_FAILED' : 'SNAPSHOT_FAILED', error, worker.driver), worker);
+        return;
+      }
+      await this.deliver(task, intent, pending);
+      if (this.live(worker) && !worker.driver.processExited) return;
+    }
     if ((!worker || this.attempted.has(intent)) && task.status !== 'offered' && task.status !== 'released') {
-      const pending = await readFile(join(intent, 'pending'), 'utf8').catch((error: NodeJS.ErrnoException) => {
-        if (error.code !== 'ENOENT') throw error;
-      });
+      const pending = await this.pendingResult(intent);
       if (pending === undefined && (task.deliveryError as { code?: string })?.code === 'RESULT_RETAINED') return;
       if (pending !== undefined) {
         const snapshots = task.snapshots as { snapshotOid: string }[] | undefined;
-        if (task.status === 'snapshot-ready' && snapshots?.some(row => row.snapshotOid === pending.split(':')[0])) {
+        if (task.status === 'snapshot-ready' && snapshots?.at(-1)?.snapshotOid === pending.split(':')[0]) {
           await rm(join(intent, 'pending'));
           this.attempted.delete(intent);
         } else if (task.status === 'stopped') {
-          if (task.releaseRequested && task.exitConfirmed && await this.retained(task, intent, pending)) {
+          if (task.releaseRequested && task.exitConfirmed) {
             await this.release(task, intent);
           }
           return;
@@ -260,7 +308,9 @@ export class RemoteWorkerHost {
         await this.event(task, 'stopped', { exitConfirmed: true });
         return;
       }
-      if (task.status === 'offered' && !task.stopRequested && !task.releaseRequested) await this.accept(task, directory);
+      if (task.status === 'offered' && task.stopRequested) {
+        await this.event(task, 'stopped', { exitConfirmed: true });
+      } else if (task.status === 'offered' && !task.releaseRequested) await this.accept(task, directory);
       return;
     }
     if (worker.failure && !task.stopRequested && !task.releaseRequested) {
@@ -276,6 +326,16 @@ export class RemoteWorkerHost {
       await writeFile(join(worker.directory, 'exit-confirmed'), worker.attemptId, { mode: 0o600 });
       clearTimeout(worker.timelineTimer);
       worker.timeline.setMeta({ alive: false });
+      if (await this.unsaved(intent)) {
+        try {
+          await this.saveResult(task, worker);
+          this.workers.delete(task.id);
+          this.schedule();
+        } catch (error) {
+          await this.reportFailure(task, intent, failureDetails('SNAPSHOT_FAILED', error, worker.driver), worker);
+        }
+        return;
+      }
       if (task.releaseRequested) {
         await this.release(task, worker.directory);
       } else if (task.status !== 'stopped' && task.status !== 'failed') {
@@ -307,29 +367,6 @@ export class RemoteWorkerHost {
       worker.requestDirty = false;
       await this.publishRequests(worker);
       if (worker.request?.request.kind === 'approval') await this.flushTimeline(worker);
-    }
-    if (worker.result && !worker.busy) {
-      const result = worker.result;
-      worker.result = undefined;
-      let pending: string;
-      try {
-        // Deliver the final summary before publishing the settlement event used by the origin board.
-        await this.flushTimeline(worker);
-        if (result.error) throw new Error(result.error);
-        const oid = await snapshotWorktree(worker);
-        await verifyResultAncestry(worker.cwd, String(task.baseCommit), oid);
-        pending = this.pendingRecord(task, worker.grant, oid);
-        await git(worker.cwd, ['update-ref', 'refs/worktree/aha-result', oid]);
-        await writeFile(join(intent, 'pending.tmp'), pending, { mode: 0o600 });
-        await rename(join(intent, 'pending.tmp'), join(intent, 'pending'));
-      } catch (error) {
-        if (this.live(worker)) await this.reportFailure(task, worker.directory,
-          failureDetails(result.error ? 'TURN_FAILED' : 'SNAPSHOT_FAILED', error, worker.driver), worker);
-        else this.schedule();
-        return;
-      }
-      await this.deliver(task, intent, pending);
-      return;
     }
     if (!worker.busy && !worker.request && !worker.result) {
       const next = (task.pendingFollowups as { id: string; text: string; delivered: boolean }[] | undefined)
@@ -416,6 +453,8 @@ export class RemoteWorkerHost {
 
   private async turn(worker: Worker, prompt: string) {
     const turnKey = randomUUID();
+    // Clear only after the result ref and pending record are durable, or a rejected start.
+    await writeFile(join(worker.directory, 'unsaved'), turnKey, { mode: 0o600 });
     worker.turnKey = turnKey;
     worker.timeline.beginTurn({ dispatchId: turnKey, prompt });
     worker.busy = true;
@@ -426,6 +465,8 @@ export class RemoteWorkerHost {
       if (result.status === 'not_accepted') throw new Error(result.reason);
     } catch (error) {
       worker.busy = false;
+      const clean = await git(worker.cwd, ['status', '--porcelain']).then(output => !output, () => false);
+      if (clean) await rm(join(worker.directory, 'unsaved'), { force: true });
       const failure = failureDetails('TURN_FAILED', error, worker.driver);
       worker.timeline.completeTurn({ status: 'failed', stopReason: 'turn-failed', error: failure.message });
       worker.failure = failure;
@@ -603,9 +644,12 @@ export class RemoteWorkerHost {
       if (!bundle) {
         if (grant.mount.repositoryIdentity.provider !== 'github' || !grant.allowRemotePush ||
             !grant.mount.canonicalUrl) throw new Error('没有已授权的回退路径。');
-        await verifyPushOrigin(cwd, grant.mount.canonicalUrl);
-        if (!current()) return;
-        await publishResult(cwd, { baseCommit, snapshotOid, branch });
+        const assertPush = () => {
+          if (!current() || !this.service.configuration.getProjectGrant(project)?.allowRemotePush) {
+            throw new Error('远端成果推送授权已变化。');
+          }
+        };
+        await publishResult(cwd, { baseCommit, snapshotOid, branch }, grant.mount.canonicalUrl, assertPush, this.networkGit);
       }
       if (!current()) return;
       const receipt = await this.event(task, 'snapshot-ready', { baseCommit, snapshotOid, branch });
@@ -633,7 +677,14 @@ export class RemoteWorkerHost {
       if (task?.attemptId === worker.attemptId && worker.driver.processExited === true &&
           !['released', 'stopped', 'failed'].includes(String(task.status))) {
         await writeFile(join(worker.directory, 'exit-confirmed'), worker.attemptId, { mode: 0o600 });
-        if (!await lstat(join(worker.directory, 'pending')).catch(() => undefined)) {
+        if (await this.unsaved(worker.directory)) {
+          try { await this.saveResult(task, worker); }
+          catch (error) {
+            await this.reportFailure(task, worker.directory, failureDetails('SNAPSHOT_FAILED', error, worker.driver), worker);
+            return;
+          }
+        }
+        if (await this.pendingResult(worker.directory) === undefined) {
           await this.event(task, 'stopped', { exitConfirmed: true });
         }
       }

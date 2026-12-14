@@ -10,7 +10,7 @@ import type {
 } from '../orchestration/agent-session-driver.js';
 import { approvalToolName, headlessWorkerSupportError } from '../orchestration/headless-workers.js';
 import { OrchestrationError } from '../orchestration/orchestration-types.js';
-import { sameCeiling, WORKER_AUTONOMY_TIERS, samePermissionState, type AgentPermissionState, type PermissionCeiling, type WorkerPolicyCap } from '../orchestration/agent-permissions.js';
+import { sameCeiling, workerCeilingLowered, samePermissionState, type AgentPermissionState, type PermissionCeiling, type WorkerPolicyCap } from '../orchestration/agent-permissions.js';
 import {
   confinedWriteProblem,
   evaluatePermissionRequest,
@@ -35,7 +35,7 @@ import { deliverSteer, resolveSteerTurn, startTurnClassified } from '../agent-ru
 import { removeAgentWorktree } from '../agent-runtime/worktree.js';
 import { AgentTokenTable, type TokenScope } from '../agent-runtime/token-table.js';
 import { startAgentProcess, wireAgentEvents } from '../agent-runtime/agent-process.js';
-import { WriterFence } from '../agent-runtime/writer-fence.js';
+import { WriterFence, remoteExited, stopRemoteWriter } from '../agent-runtime/writer-fence.js';
 import { autonomyProblem, effectiveMemberPolicy, hardBoundaryProblem, memberNetwork, memberPermission, memberTier, networkBoundaryProblem, type HardBoundaryScope } from '../agent-runtime/autonomy.js';
 import { swarmApprovedTools, SWARM_REQUIRED_TOOL } from './swarm-permissions.js';
 import { buildMemberPreamble, formatPostsForPrompt } from './swarm-prompts.js';
@@ -83,7 +83,7 @@ export interface SwarmServiceDeps {
       model: string | null; effort: string | null;
       permission: import('../orchestration/agent-permissions.js').AgentPermissionState }): Promise<string>;
     timeline(taskId: string): WorkerTimelineSnapshot | null;
-    status(taskId: string): { status?: string; text: string | null; error?: string; receiptKey?: string; resultBranch?: string };
+    status(taskId: string): { status?: string; exitConfirmed?: boolean; stopRequested?: boolean; text: string | null; error?: string; receiptKey?: string; resultBranch?: string };
     listDevices?(): { devices: Array<{ deviceId: string; name: string; availableSlots: number;
       maxSlots: number; agents: string[]; transportPath: string }>; reason?: string };
     assertCanSupplement?(taskId: string): void;
@@ -459,7 +459,8 @@ export class SwarmService {
 
   /** True while a process of this member may still write: registered, or a host stop in flight (I1/I4). */
   hasLiveWriter(memberId: string): boolean {
-    return this.runtime.hasLiveWriter(memberId);
+    const task = this.store.getMember(memberId)?.remoteTaskId;
+    return task ? !remoteExited(this.deps.remote, task) : this.runtime.hasLiveWriter(memberId);
   }
 
   isMemberBusy(member: SwarmMember): boolean {
@@ -575,6 +576,12 @@ export class SwarmService {
     return this.delivering.has(member.id) && member.state !== 'working' && member.state !== 'killed' ? 'working' : member.state;
   }
 
+  private readonly placing = new Map<string, SwarmMember>();
+
+  remoteRevoked(id: string) {
+    return (this.placing.get(id) ?? this.store.getMember(id))?.remotePermissionRevoked === true;
+  }
+
   private readonly remoteMemberStates = new Map<string, string>();
 
   refreshRemoteMembers(): void {
@@ -586,6 +593,9 @@ export class SwarmService {
         if (!member.remoteTaskId || member.state === 'killed') continue;
         present.add(member.id);
         const remote = this.deps.remote.status(member.remoteTaskId);
+        if (member.remotePermissionRevoked && remote.status && !remote.stopRequested && !remoteExited(this.deps.remote, member.remoteTaskId)) {
+          void this.deps.remote.operate(member.remoteTaskId, 'stop').catch(error => console.warn('[swarm] Remote stop failed', error));
+        }
         const state = JSON.stringify(remote);
         if (remote.status && !this.store.isReadOnly()) {
           const error = remote.error ?? null;
@@ -632,15 +642,11 @@ export class SwarmService {
     const session = this.store.getSession(swarmIdValue);
     const current = session?.memberCeiling;
     if (!session || this.store.isReadOnly() || (current && sameCeiling(current, ceiling) && (current.permission !== undefined || ceiling.permission === undefined))) return false;
-    for (const member of this.store.listMembers(session.id)) {
-      if (member.remoteTaskId && WORKER_AUTONOMY_TIERS.indexOf(memberTier({ memberCeiling: ceiling }, member)) <
-          WORKER_AUTONOMY_TIERS.indexOf(memberTier(session, member))) {
-        void this.deps.remote?.operate(member.remoteTaskId, 'stop').catch(error => {
-          console.warn('[swarm] Remote worker stop after ceiling downgrade failed:', error instanceof Error ? error.message : String(error));
-        });
-      }
-    }
     this.store.runMutation(() => {
+      for (const member of [...this.store.listMembers(session.id), ...this.placing.values()]) {
+        if (member.swarmId === session.id && (member.remoteTaskId || this.placing.has(member.id)) &&
+            workerCeilingLowered(current, ceiling, member)) member.remotePermissionRevoked = true;
+      }
       session.memberCeiling = structuredClone(ceiling);
       session.updatedAt = this.iso();
       if (memberTier(session, { readOnly: false }) === 'read-only') {
@@ -651,6 +657,7 @@ export class SwarmService {
       }
     });
     this.changed(session.id, 'swarm:ceiling');
+    this.refreshRemoteMembers();
     if (memberTier(session, { readOnly: false }) !== 'read-only') {
       for (const member of this.store.listMembers(session.id)) {
         if (member.state !== 'killed' && member.state !== 'working' && member.pendingWakeSeqs.length > 0) {
@@ -807,16 +814,21 @@ export class SwarmService {
     };
     if (remoteDeviceId && this.deps.remote) {
       const tier = memberTier(session, member);
-      member.remoteTaskId = await this.deps.remote.dispatch({ memberId, deviceId: remoteDeviceId,
-        cwd: session.repoRootPath, cli: cliId, name, model: member.model, effort: member.effort,
-        brief: brief + '\n\nYou are working in an isolated worktree on a remote device. ' +
-          'Reply directly with a plain-text summary of your changes and checks. ' +
-          'Do not run aha or aha.cmd or try to post to the origin device’s board. The origin host posts your receipt.',
-        permission: {
-          permissionMode: tier === 'autonomous' ? 'auto' : tier === 'accept-edits' ? 'accept-edits' : 'ask',
-          readOnly: tier === 'read-only',
-        },
-      });
+      this.placing.set(memberId, member);
+      try {
+        member.remoteTaskId = await this.deps.remote.dispatch({ memberId, deviceId: remoteDeviceId,
+          cwd: session.repoRootPath, cli: cliId, name, model: member.model, effort: member.effort,
+          brief: brief + '\n\nYou are working in an isolated worktree on a remote device. ' +
+            'Reply directly with a plain-text summary of your changes and checks. ' +
+            'Do not run aha or aha.cmd or try to post to the origin device’s board. The origin host posts your receipt.',
+          permission: {
+            permissionMode: tier === 'autonomous' ? 'auto' : tier === 'accept-edits' ? 'accept-edits' : 'ask',
+            readOnly: tier === 'read-only',
+          },
+        });
+      } finally {
+        this.placing.delete(memberId);
+      }
     }
     this.store.runMutation(() => {
       member.channels = this.ensureChannels(session, input.channels ?? [], caller.name);
@@ -848,9 +860,7 @@ export class SwarmService {
 
   private async killMemberHeld(swarmIdValue: string, member: SwarmMember, opts: { force?: boolean }): Promise<void> {
     if (member.remoteTaskId) {
-      if (!this.deps.remote) throw new OrchestrationError('operation_rejected', '跨设备服务不可用，无法停止远端成员。');
-      await this.deps.remote.operate(member.remoteTaskId, 'stop');
-      await this.retireMember(member, 'stopping');
+      await this.retireMember(member, 'killed');
       return;
     }
     await this.stopRuntime(member.id);
@@ -869,6 +879,7 @@ export class SwarmService {
 
   /** Marks a member killed without touching Git. */
   async retireMember(member: SwarmMember, reason: string): Promise<void> {
+    if (member.remoteTaskId) await stopRemoteWriter(this.deps.remote, member.remoteTaskId);
     await this.stopRuntime(member.id);
     this.store.runMutation(() => {
       member.state = 'killed';
@@ -923,9 +934,11 @@ export class SwarmService {
   async suspendSwarm(swarmIdValue: string): Promise<string[]> {
     const session = this.store.getSession(swarmIdValue);
     if (!session) return [];
+    if ([...this.placing.values()].some(member => member.swarmId === session.id)) throw new Error('远端派发尚未确认。');
     const stopped: string[] = [];
     for (const member of this.store.listMembers(session.id)) {
       if (member.state === 'killed' || member.roleKind !== 'member') continue;
+      if (member.remoteTaskId) await stopRemoteWriter(this.deps.remote, member.remoteTaskId);
       await this.stopRuntime(member.id);
       this.store.runMutation(() => {
         member.pendingWakeSeqs = [];
@@ -947,6 +960,7 @@ export class SwarmService {
   async removeSession(swarmIdValue: string): Promise<boolean> {
     const session = this.store.getSession(swarmIdValue);
     if (!session) return false;
+    if ([...this.placing.values()].some(member => member.swarmId === session.id)) return false;
     const members = this.store.listMembers(session.id);
     if (members.some((m) => this.runtime.has(m.id) || (m.roleKind === 'member' && m.state !== 'killed'))) return false;
     for (const member of members) this.timelines.delete(member.id);
@@ -995,10 +1009,12 @@ export class SwarmService {
     const resolution = resolveWakeTargets({ author: caller, parsed, members: this.store.listMembers(session.id) });
     return this.store.runMutation(() => {
       const eligible = resolution.members.filter(name => {
-        const taskId = this.store.findMember(session.id, name)?.remoteTaskId;
+        const target = this.store.findMember(session.id, name);
+        const taskId = target?.remoteTaskId;
         if (!taskId) return true;
         try {
           if (!this.deps.remote) throw new OrchestrationError('operation_rejected', '跨设备服务不可用。');
+          if (target?.remotePermissionRevoked) throw new Error('远端权限已降低，请重新派发。');
           this.deps.remote.assertCanSupplement?.(taskId);
           return true;
         } catch (error) {

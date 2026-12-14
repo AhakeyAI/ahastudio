@@ -12,7 +12,7 @@ export function outgoingTask(service: CollaborationService, taskId: string): Hub
 }
 
 export function canStopOutgoingTask(task: HubEntity): boolean {
-  return typeof task.attemptId === 'string' && task.receivedAt != null && task.exitConfirmed !== true &&
+  return typeof task.attemptId === 'string' && (task.receivedAt != null || task.status === 'offered') && task.exitConfirmed !== true &&
     !task.stopRequested && !task.releaseRequested && !['stopped', 'released', 'failed', 'rejected'].includes(String(task.status));
 }
 
@@ -23,6 +23,7 @@ export function canReleaseOutgoingTask(task: HubEntity): boolean {
 }
 
 export function assertOutgoingSupplement(service: CollaborationService, task: HubEntity): void {
+  service.assertRemotePermission?.(task.requestId);
   if (task.deliveryError) throw new Error('请先完成上一轮成果回传。');
   if (!service.configuration.getProjectGrant(String(task.projectId))?.authorized) {
     throw new Error('共享项目授权已撤销，无法追问远端任务。');

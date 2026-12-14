@@ -13,7 +13,7 @@ import {
 } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { driverCapabilities, normalizeDriverId } from '../agent-drivers/driver-capabilities.js';
-import { isAgentPermissionChoice, type WorkerPolicyCap } from '../orchestration/agent-permissions.js';
+import { isAgentPermissionChoice, workerCeilingLowered, type WorkerPolicyCap } from '../orchestration/agent-permissions.js';
 import type { AgentSessionPolicy } from '../orchestration/agent-session-driver.js';
 import type { SwarmSession } from '../swarm/swarm-types.js';
 import {
@@ -820,7 +820,15 @@ export class WorkstreamStore {
       const ws = state.workstream;
       if (title !== undefined) ws.title = title;
       if (patch.goal !== undefined) ws.goal = String(patch.goal).trim();
-      if (autonomy) ws.autonomy = autonomy;
+      if (autonomy) {
+        for (const agent of state.agents.values()) {
+          if (agent.role !== 'swarm-member' && (agent.remoteDeviceId || agent.remoteTaskId) &&
+              workerCeilingLowered(ws.autonomy.memberCeiling, autonomy.memberCeiling, agent)) {
+            agent.remotePermissionRevoked = true;
+          }
+        }
+        ws.autonomy = autonomy;
+      }
       if (patch.status !== undefined && patch.status !== ws.status) {
         ws.status = patch.status;
         ws.archivedAt = patch.status === 'archived' ? this.nowIso() : null;

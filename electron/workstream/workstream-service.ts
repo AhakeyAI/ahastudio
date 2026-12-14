@@ -9,6 +9,7 @@ import { isWorkerPolicyCap } from '../orchestration/agent-permissions.js';
 import { assertWorkerWorktreeClean } from '../orchestration/worker-worktree-placement.js';
 import type { WorkerTimelineChange, WorkerTimelineSnapshot } from '../orchestration/worker-timeline.js';
 import type { SwarmService, SwarmServiceDeps } from '../swarm/swarm-service.js';
+import { remoteExited, stopRemoteWriter } from '../agent-runtime/writer-fence.js';
 import { workerAutonomyTier } from '../orchestration/agent-permissions.js';
 import { AskUserQueue } from './ask-user-queue.js';
 import {
@@ -329,8 +330,11 @@ export class WorkstreamService {
     for (const ws of this.store.listWorkstreams()) {
       if (this.store.isWorkstreamReadOnly(ws.id)) continue;
       for (const agent of this.store.listAgents(ws.id)) {
-        if (!agent.remoteTaskId) continue;
+        if (agent.role === 'swarm-member' || !agent.remoteTaskId) continue;
         const state = this.deps.remote.status(agent.remoteTaskId);
+        if (agent.remotePermissionRevoked && state.status && !state.stopRequested && !remoteExited(this.deps.remote, agent.remoteTaskId)) {
+          void this.deps.remote.operate(agent.remoteTaskId, 'stop').catch(error => console.warn('[workstream] Remote stop failed', error));
+        }
         if (!state.status) continue;
         const status = state.status === 'offered' ? 'pending' :
           state.status === 'received' || state.status === 'running' || state.status === 'stop-unconfirmed' ? 'running' : 'idle';
@@ -651,7 +655,7 @@ export class WorkstreamService {
       });
     }
     if (remoteDeviceId && this.deps.remote) {
-      const tier = workerAutonomyTier(ws.autonomy.memberCeiling, agent);
+      const tier = workerAutonomyTier(this.requireWorkstream(ws.id).autonomy.memberCeiling, agent);
       const remoteTaskId = await this.deps.remote.dispatch({ memberId: agent.id, deviceId: remoteDeviceId,
         cwd: agent.cwd, cli: agent.cliId, name: agent.handle, model: agent.model, effort: agent.effort,
         brief: [
@@ -858,6 +862,7 @@ export class WorkstreamService {
     this.store.assertWritable(ws.id);
     if (target.remoteDeviceId || target.remoteTaskId) {
       if (!target.remoteTaskId || !this.deps.remote) throw new WorkstreamError('operation_rejected', '远端任务尚未就绪或跨设备服务不可用。');
+      if (target.remotePermissionRevoked) throw new WorkstreamError('operation_rejected', '远端权限已降低，请重新派发。');
       if (target.archived || (args.taskId && args.taskId !== target.taskId)) {
         throw new WorkstreamError('operation_rejected', '远端 Agent 已归档或不能转交给其他任务。');
       }
@@ -985,7 +990,8 @@ export class WorkstreamService {
    * Whether a process of the agent may still be writing: the runner's fence for standalone agents,
    * the Swarm's fence for a nested member (the member is this agent record, P2).
    */
-  private hasLiveWriter(agent: Pick<WorkstreamAgent, 'id' | 'role' | 'swarmMemberId'>): boolean {
+  private hasLiveWriter(agent: Pick<WorkstreamAgent, 'id' | 'role' | 'swarmMemberId' | 'remoteTaskId'>): boolean {
+    if (agent.remoteTaskId) return !remoteExited(this.deps.remote, agent.remoteTaskId);
     if (this.runner.hasLiveWriter(agent.id)) return true;
     return agent.role === 'swarm-member' && Boolean(agent.swarmMemberId) && Boolean(this.bridge.swarm?.hasLiveWriter(agent.swarmMemberId!));
   }
@@ -1085,6 +1091,15 @@ export class WorkstreamService {
     };
   }
 
+  private async stopAgentWriter(agent: WorkstreamAgent) {
+    if (agent.remoteTaskId) return stopRemoteWriter(this.deps.remote, agent.remoteTaskId);
+    if (agent.remoteDeviceId) {
+      if (!agent.lastError) throw new WorkstreamError('operation_rejected', '远端派发尚未确认，请稍后重试。');
+      return;
+    }
+    await this.runner.stopAgent(agent.id);
+  }
+
   /**
    * Archives a sub-agent: revokes its token at once and stops its process. Never clears
    * `lastOutcomeUnknown`. Deleting a worktree with uncommitted work is refused (it is kept instead).
@@ -1107,7 +1122,7 @@ export class WorkstreamService {
     // The hold keeps SendMessage from queueing or reviving the agent while it stops and its worktree goes (I1).
     const { archived, state, warning } = await this.runner.withLifecycleHold(agent.id, '归档', async () => {
       this.revokeAgentCredentials(agent.id);
-      await this.runner.stopAgent(agent.id);
+      await this.stopAgentWriter(agent);
       let state: 'computer-kept' | 'computer-deleted' = keepWorkspace ? 'computer-kept' : 'computer-deleted';
       let warning: string | null = null;
       if (!keepWorkspace) {
@@ -1729,7 +1744,7 @@ export class WorkstreamService {
     for (const agent of this.store.listAgents(ws.id, { includeArchived: true })) {
       if (agent.role === 'orchestrator' || agent.role === 'swarm-member') continue;
       this.revokeAgentCredentials(agent.id);
-      await this.runner.withLifecycleHold(agent.id, label, () => this.runner.stopAgent(agent.id));
+      await this.runner.withLifecycleHold(agent.id, label, () => this.stopAgentWriter(agent));
     }
     const swarm = this.bridge.swarm;
     if (swarm) {

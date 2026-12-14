@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { FULL_GIT_OID, isGitAuthenticationError, runGitCommand, runNetworkGitCommand } from '../git/git-exec.js';
-import { normalizeGithubRepository } from './repository-identity.js';
+import { assertEffectivePublicationOrigin, withPublicationGit } from './repository-creation.js';
 
 export interface RemoteSnapshot {
   snapshotOid: string;
@@ -46,27 +46,28 @@ export async function verifyResultAncestry(cwd: string, base: string, head: stri
   }
 }
 
-export async function verifyPushOrigin(cwd: string, canonicalUrl: string): Promise<void> {
-  const paths = await runGitCommand(['config', '--get-all', 'remote.origin.pushurl'], { cwd, readOnly: true });
-  if (paths.exitCode === 1) return;
-  if (paths.exitCode !== 0 || paths.truncated || paths.stdout.trim().split(/\r?\n/).some(
-    value => normalizeGithubRepository(value).canonicalUrl !== canonicalUrl,
-  )) {
-    throw new Error('origin 的推送地址与授权的共享项目不符。');
-  }
-}
-
-export async function publishResult(cwd: string, result: RemoteSnapshot): Promise<void> {
-  const ref = `refs/heads/${result.branch}`;
-  const push = await runNetworkGitCommand(['push', '--porcelain', 'origin', `${result.snapshotOid}:${ref}`], { cwd, timeoutMs: 45_000 });
-  if (push.exitCode !== 0) {
-    const reason = push.stderr.trim() || push.stdout.trim() || '请检查 Git 权限、远端连通性和分支限制。';
-    throw new Error('无法推送成果分支：' + reason);
-  }
-  const check = await runNetworkGitCommand(['ls-remote', '--refs', 'origin', ref], { cwd, readOnly: true });
-  if (check.exitCode !== 0 || check.stdout.trim() !== `${result.snapshotOid}\t${ref}`) {
-    throw new Error('远端成果分支未能确认指向完整 snapshotOid。');
-  }
+export async function publishResult(
+  cwd: string, result: RemoteSnapshot, canonicalUrl: string, assertCurrent: () => void,
+  networkGit = runNetworkGitCommand,
+): Promise<void> {
+  const ref = 'refs/heads/' + result.branch;
+  const verify = async () => {
+    assertCurrent();
+    await assertEffectivePublicationOrigin(cwd, canonicalUrl);
+    assertCurrent();
+  };
+  await withPublicationGit(cwd, result.snapshotOid, async env => {
+    const options = { cwd, env, timeoutMs: 45_000, beforeRetry: verify };
+    await verify();
+    const push = await networkGit(['push', '--porcelain', canonicalUrl, result.snapshotOid + ':' + ref], options);
+    if (push.exitCode !== 0 || push.truncated) throw new Error('无法推送成果分支。');
+    await verify();
+    const check = await networkGit(['ls-remote', '--refs', canonicalUrl, ref], { ...options, readOnly: true });
+    if (check.exitCode !== 0 || check.truncated || check.stdout.trim() !== result.snapshotOid + '\t' + ref) {
+      throw new Error('远端成果分支未能确认指向完整 snapshotOid。');
+    }
+    assertCurrent();
+  });
 }
 
 export async function fetchResult(

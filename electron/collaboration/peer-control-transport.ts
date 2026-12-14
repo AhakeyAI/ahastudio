@@ -57,8 +57,8 @@ export interface PeerControlContext {
   acknowledgeMailbox(cursors: number[]): Promise<void>;
 }
 
-type Enqueue = (toDeviceId: string, scope: string, kind: BusinessKind, payload: Record<string, unknown>) => number;
-type Apply = (draft: PeerControlState, envelope: PeerEnvelope) => boolean;
+export type Enqueue = (toDeviceId: string, scope: string, kind: BusinessKind, payload: Record<string, unknown>) => number;
+type Apply = (draft: PeerControlState, envelope: PeerEnvelope, enqueue: Enqueue) => boolean;
 const sequenceKey = (peer: string, scope: string) => JSON.stringify([peer, scope]);
 export const peerTaskScope = (taskId: string, attemptId: string) => 'task:' + taskId + ':' + attemptId;
 // An empty dispatch.control is already consumed and acknowledged without applying a task command.
@@ -182,25 +182,29 @@ export class PeerControlTransport {
     return this.transaction((_state, _context, enqueue) => enqueue(toDeviceId, scope, kind, payload));
   }
 
+  private enqueueFor(ctx: PeerControlContext, draft: PeerControlState): Enqueue {
+    return (toDeviceId, scope, kind, payload) => {
+      if (!ctx.acceptsPeer(toDeviceId) || toDeviceId === ctx.deviceId) throw new Error('设备不支持当前协作协议');
+      if (draft.peerOutbox.length >= 512) throw new Error('跨设备待发队列已满');
+      const key = sequenceKey(toDeviceId, scope);
+      const envelope: PeerEnvelope = { v: 1, id: randomUUID(), fromDeviceId: ctx.deviceId, toDeviceId,
+        accountScope: ctx.accountScope, scope, seq: (draft.nextSeq[key] ?? 0) + 1,
+        sentAt: Date.now(), kind, payload };
+      if (!validPeerEnvelope(envelope) || Buffer.byteLength(JSON.stringify(envelope)) > MAILBOX_LIMIT) {
+        throw new Error('信封格式无效或超过信箱容量');
+      }
+      draft.nextSeq[key] = envelope.seq;
+      draft.peerOutbox.push(envelope);
+      return envelope.seq;
+    };
+  }
+
   async transaction<T>(mutate: (draft: PeerControlState, ctx: PeerControlContext, enqueue: Enqueue) => T): Promise<T> {
     const ctx = this.context();
     if (!ctx || this.closed) throw new Error('协作身份已改变');
     let result!: T;
     await this.update(ctx, draft => {
-      result = mutate(draft, ctx, (toDeviceId, scope, kind, payload) => {
-        if (!ctx.acceptsPeer(toDeviceId) || toDeviceId === ctx.deviceId) throw new Error('设备不支持当前协作协议');
-        if (draft.peerOutbox.length >= 512) throw new Error('跨设备待发队列已满');
-        const key = sequenceKey(toDeviceId, scope);
-        const envelope: PeerEnvelope = { v: 1, id: randomUUID(), fromDeviceId: ctx.deviceId, toDeviceId,
-          accountScope: ctx.accountScope, scope, seq: (draft.nextSeq[key] ?? 0) + 1,
-          sentAt: Date.now(), kind, payload };
-        if (!validPeerEnvelope(envelope) || Buffer.byteLength(JSON.stringify(envelope)) > MAILBOX_LIMIT) {
-          throw new Error('信封格式无效或超过信箱容量');
-        }
-        draft.nextSeq[key] = envelope.seq;
-        draft.peerOutbox.push(envelope);
-        return envelope.seq;
-      });
+      result = mutate(draft, ctx, this.enqueueFor(ctx, draft));
     });
     this.changed();
     this.kick();
@@ -259,6 +263,7 @@ export class PeerControlTransport {
     let accepted = false;
     let changed = false;
     let fresh = false;
+    let queued = false;
     await this.update(ctx, draft => {
       if (!this.context()?.acceptsPeer(envelope.fromDeviceId)) return;
       if (draft.archivedScopes?.includes(key)) {
@@ -273,12 +278,16 @@ export class PeerControlTransport {
       fresh = true;
       const taskId = String(envelope.payload?.taskId);
       const recovering = envelope.kind === 'worker.timeline.sync' && draft.workerRuntime?.[taskId]?.summary;
-      for (const handler of this.handlers) changed = handler(draft, envelope) || changed;
+      const count = draft.peerOutbox.length;
+      const enqueue = this.enqueueFor(ctx, draft);
+      for (const handler of this.handlers) changed = handler(draft, envelope, enqueue) || changed;
+      queued = draft.peerOutbox.length > count;
       if (recovering && !draft.workerRuntime?.[taskId]?.summary) this.traffic.timelineRecoveries++;
       draft.appliedSeq[key] = envelope.seq;
     });
     if (!accepted) return false;
     if (changed) this.changed();
+    if (queued) this.kick();
     if (this.context()?.key !== ctx.key) return false;
     if (fresh) for (const listener of this.committed) listener(envelope);
     const ack: PeerEnvelope = {

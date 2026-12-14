@@ -1,5 +1,24 @@
 import { EXIT_CONFIRM_MS, waitForProcessExit, type AgentSessionDriver } from '../orchestration/agent-session-driver.js';
 
+interface RemoteWriter {
+  status(id: string): { status?: string; exitConfirmed?: boolean; stopRequested?: boolean };
+  operate(id: string, operation: 'stop'): Promise<void>;
+}
+
+export function remoteExited(remote: RemoteWriter | undefined, id: string): boolean {
+  const state = remote?.status(id);
+  return state?.status === 'rejected' || (state?.exitConfirmed === true &&
+    ['stopped', 'released', 'failed'].includes(state.status ?? ''));
+}
+
+// A successful control call means queued. Only the target can confirm process exit.
+export async function stopRemoteWriter(remote: RemoteWriter | undefined, id: string) {
+  if (!remote) throw new Error('跨设备服务不可用，无法确认远端进程退出。');
+  if (remoteExited(remote, id)) return;
+  if (!remote.status(id).stopRequested) await remote.operate(id, 'stop');
+  if (!remoteExited(remote, id)) throw new Error('远端进程尚未确认退出，请在设备重连并确认停止后重试。');
+}
+
 /** The part of a sub-agent runtime the fence owns: its driver and whether a stop has begun. */
 export interface FencedRuntime {
   driver: Pick<AgentSessionDriver, 'close' | 'processExited' | 'exitConfirmed'>;

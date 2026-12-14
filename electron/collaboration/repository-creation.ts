@@ -266,7 +266,7 @@ async function assertPublicationOrigin(cwd: string, url: string, hasOrigin: bool
   }
 }
 
-async function assertEffectivePublicationOrigin(cwd: string, url: string) {
+export async function assertEffectivePublicationOrigin(cwd: string, url: string) {
   for (const options of [['--push', '--all'], ['--all']]) {
     const result = await runGitCommand(['remote', 'get-url', ...options, 'origin'], { cwd, readOnly: true });
     const addresses = result.stdout.replace(/\r?\n$/, '').split(/\r?\n/);
@@ -278,7 +278,7 @@ async function assertEffectivePublicationOrigin(cwd: string, url: string) {
   }
 }
 
-async function withPublicationGit<T>(
+export async function withPublicationGit<T>(
   cwd: string, commit: string, run: (env: NonNullable<GitCommandOptions['env']>) => Promise<T>,
 ): Promise<T> {
   const gitPath = async (name: string) => {

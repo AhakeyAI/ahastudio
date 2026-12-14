@@ -79,6 +79,7 @@ interface DirectTransportOptions {
 }
 
 interface ServiceOptions {
+  remotePermissionRevoked?(memberId: string): boolean;
   remoteMetricsPid?: (peer: string, taskId: string) => number | undefined;
   directTransport?: DirectTransportOptions;
   devicePeers?: DevicePeerManager;
@@ -280,6 +281,12 @@ export class CollaborationService {
     return this.supportsPeerControl(deviceId) && this.peerControl?.data?.capabilities[deviceId]?.workstreamWorker === true;
   }
 
+  assertRemotePermission(requestId: unknown) {
+    if (typeof requestId === 'string' && this.options.remotePermissionRevoked?.(requestId)) {
+      throw new Error('远端权限已降低，请重新派发。');
+    }
+  }
+
   getPeerWorkerRuntime(taskId: string) {
     const state = this.peerControl?.data?.workerRuntime;
     return state && Object.hasOwn(state, taskId) ? state[taskId] : undefined;
@@ -291,6 +298,7 @@ export class CollaborationService {
       const task = draft.tasks[taskId];
       const to = task?.attemptId === attemptId ? runtimeTarget(task, ctx.deviceId, kind, payload) : undefined;
       if (!to) throw new Error('远端无头会话身份已改变。');
+      if (kind === 'worker.runtime.reply') assertOutgoingSupplement(this, task);
       return enqueue(to, peerTaskScope(taskId, attemptId), kind, { ...payload, taskId, attemptId });
     });
   }
@@ -461,6 +469,20 @@ export class CollaborationService {
       isRevoked: id => this.key === key && this.projected?.entities.device.some(row =>
         row.id === id && row.revoked === true) === true,
       canSend: envelope => {
+        // Retired envelopes must still advance the peer's ordered cursor.
+        if (envelope.payload && !Object.keys(envelope.payload).length) return true;
+        if (envelope.kind === 'worker.runtime.reply' || envelope.kind === 'dispatch.offer') {
+          const task = outgoingTask(this, String(envelope.payload?.taskId));
+          if (!task || task.attemptId !== envelope.payload?.attemptId || task.targetDeviceId !== envelope.toDeviceId) return false;
+          try {
+            if (envelope.kind === 'worker.runtime.reply') assertOutgoingSupplement(this, task);
+            else {
+              if (task.stopRequested || task.releaseRequested) return false;
+              this.assertRemotePermission(task.requestId);
+            }
+            return true;
+          } catch { return false; }
+        }
         const supplement = peerSupplement(envelope);
         if (!supplement) return true;
         const task = outgoingTask(this, supplement.taskId);
@@ -618,6 +640,7 @@ export class CollaborationService {
       assertHubCommand(command);
       return this.coalesce(key, command, async () => {
         if (key !== this.key) throw new Error('协作身份已改变');
+        if (action === 'dispatch.create') this.assertRemotePermission(requestId);
         const supplement = isSupplementCommand(command);
         const transport = this.peerControl;
         const legacy = action === 'dispatch.create' && (this.getDispatchCancellation(requestId) ||

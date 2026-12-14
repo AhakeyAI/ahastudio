@@ -58,6 +58,12 @@ async function run() {
   let ui;
   let launches = 0;
   let failedOid;
+  const { runNetworkGitCommand } = await import('../../dist-electron/git/git-exec.js');
+  const resultGit = (args, options) => {
+    const approved = 'https://github.com/fixture/remote-origin';
+    if (!process.env.FIXTURE_RESULT_ORIGIN || !args.includes(approved)) throw new Error('Unexpected publication target');
+    return runNetworkGitCommand(args.map(arg => arg === approved ? process.env.FIXTURE_RESULT_ORIGIN : arg), options);
+  };
   const workers = new RemoteWorkerHost(service, join(profile, 'workers'), cli => cli === 'codex', (_cli, cwd, _permission, events) => {
     launches++;
     let stopped = false;
@@ -94,7 +100,7 @@ async function run() {
       },
       async close() { stopped = true; events.onExit(); },
     };
-  });
+  }, resultGit);
   let importPause;
   const cases = {
     pauseTurn() { turnGate = Promise.withResolvers(); },

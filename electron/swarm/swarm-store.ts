@@ -112,6 +112,7 @@ export class SwarmStore implements SwarmRepository {
     const at = new Date(this.now()).toISOString();
     this.repo.runMutation(() => {
       for (const member of this.members.values()) {
+        if (member.remoteTaskId) continue;
         if (member.state === 'working') {
           member.lastOutcomeUnknown = true;
           member.lastError = '应用在本轮进行中退出，结果未知；请先核对改动再决定续做。';

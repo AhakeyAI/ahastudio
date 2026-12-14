@@ -158,6 +158,39 @@ async function makeSwarm(t, { repo, behaviors, availableClis = ['codex', 'claude
   return { service, store, drivers, http };
 }
 
+test('a pending Swarm placement cannot escape downgrade or be retired before exit', async t => {
+  const { repo } = makeRepo(t, { 'README.md': 'remote' });
+  const gate = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const state = { status: 'running', text: null };
+  const remote = {
+    async dispatch(input) { started.resolve(input); return gate.promise; },
+    status: () => state,
+    async operate(id, op) { assert.equal(op, 'stop'); state.stopRequested = true; },
+  };
+  const { service, drivers } = await makeSwarm(t, { repo, availableClis: [], remote });
+  const swarm = await service.createSwarm({ title: 'remote', objective: 'test', repoPath: repo });
+  const caller = { role: 'coordinator', swarmId: swarm.id, name: 'coordinator', memberId: null };
+  const adding = service.addMember(caller, { name: 'scout', cli: 'codex', brief: 'test', remoteDeviceId: 'B' });
+  const { memberId } = await started.promise;
+  service.setMemberCeiling(swarm.id, { policy: 'read-only', network: false });
+  assert.equal(service.remoteRevoked(memberId), true);
+  await assert.rejects(service.suspendSwarm(swarm.id), /派发尚未确认/);
+  gate.resolve('task');
+  await adding;
+  assert.equal(state.stopRequested, true);
+  assert.equal(service.remoteRevoked(memberId), true);
+  assert.match(service.postMessage(caller, { text: '@scout continue' }).skipped[0].reason, /权限已降低/);
+  await assert.rejects(service.killMember(swarm.id, 'scout', { force: true }), /尚未确认退出/);
+  await assert.rejects(service.suspendSwarm(swarm.id), /尚未确认退出/);
+  assert.notEqual(service.store.getMember(memberId).state, 'killed');
+  state.status = 'stopped';
+  state.exitConfirmed = true;
+  await service.killMember(swarm.id, 'scout');
+  assert.equal(service.store.getMember(memberId).state, 'killed');
+  assert.equal(drivers.length, 0);
+});
+
 test('Swarm MCP discovers and dispatches a remote-only CLI under a read-only cap', async t => {
   const { repo } = makeRepo(t, { 'README.md': 'remote' });
   const sent = [];

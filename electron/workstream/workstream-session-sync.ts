@@ -178,6 +178,7 @@ export class WorkstreamSessionSync {
     if (!sameCeiling(current, ceiling) || current.permission === undefined) {
       this.service.store.updateWorkstream(workstreamId, { autonomy: { memberCeiling: ceiling } });
       this.service.runner.enforceCeiling(workstreamId);
+      this.service.refreshRemoteAgents();
     }
     const swarm = this.service.bridge.swarm;
     if (!swarm) return;

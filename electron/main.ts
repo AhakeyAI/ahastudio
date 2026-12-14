@@ -405,6 +405,8 @@ app.whenReady().then(async () => {
     devicePeers: new DevicePeerManager(new WebRtcBridgeHost(), join(app.getPath('userData'), 'collaboration', 'webrtc-debug.log')),
     workstreamWorker: true,
     listAgents: () => remoteClis().map(id => ({ agentId: id, backendId: id, available: true, executionModes: ['worker'] })),
+    remotePermissionRevoked: (id): boolean => swarmService.remoteRevoked(id) ||
+      !!workstreamStore?.listWorkstreams().some(ws => workstreamStore.getAgent(ws.id, id)?.remotePermissionRevoked),
     remoteMetricsPid: (peer, task) => remoteWorkerHost?.pid(peer, task),
   });
   remoteWorkerHost = new RemoteWorkerHost(collaboration, join(app.getPath('userData'), 'remote-worker-intents'),
@@ -427,12 +429,7 @@ app.whenReady().then(async () => {
   registerPrivateRepositoryIpc(ipcCtx.liveWindow);
   registerRemoteTerminalIpc(collaboration, () => ipcCtx.liveWindow()?.webContents.id ?? null,
     id => outgoingLocation(collaboration, id), undefined, id => remoteSwarm.importStatus(id));
-  const savedCollaboration = getSettings().collaboration;
-  if (savedCollaboration?.enabled && savedCollaboration.ownerId) {
-    void collaboration.connect({ hubUrl: savedCollaboration.hubUrl, ownerId: savedCollaboration.ownerId }).catch(error => {
-      console.warn('[collaboration] connection restore failed', error instanceof Error ? error.name : '');
-    });
-  }
+
   const swarmChangeListeners = new Set<(swarmId: string, reason: string) => void>();
   const swarmTimelineListeners = new Set<(change: import('./orchestration/worker-timeline.js').WorkerTimelineChange) => void>();
   let swarmWakes: InstanceType<typeof SwarmCoordinatorWakes> | null = null;
@@ -584,6 +581,12 @@ app.whenReady().then(async () => {
     swarmService.refreshRemoteMembers();
   };
   const stopRemoteAgentRefresh = collaboration.subscribe(refreshRemoteAgents);
+  const savedCollaboration = getSettings().collaboration;
+  if (savedCollaboration?.enabled && savedCollaboration.ownerId) {
+    void collaboration.connect({ hubUrl: savedCollaboration.hubUrl, ownerId: savedCollaboration.ownerId }).catch(error => {
+      console.warn('[collaboration] connection restore failed', error instanceof Error ? error.name : '');
+    });
+  }
   let swarmEndpointReady = false;
   try {
     await controlPlane.listen();

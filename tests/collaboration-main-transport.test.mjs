@@ -200,14 +200,14 @@ test('a disconnected direct link uses the authorized GitHub origin route without
     await Promise.allSettled([a?.close(), b?.close()]);
     await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
-  const { aRepo, bRepo, origin, environment } = await createDispatchRepositories(dir);
+  const { aRepo, bRepo, origin, environment, remote } = await createDispatchRepositories(dir);
   const oldMount = join(dir, 'old-authorized-clone');
   git(dir, 'clone', '-q', aRepo, oldMount);
   git(oldMount, 'remote', 'set-url', 'origin', origin);
   const hub = await startHub(t);
   await Promise.all([mkdir(profileA), mkdir(profileB)]);
   a = await startDevice(t, profileA, environment);
-  b = await startDevice(t, profileB, environment);
+  b = await startDevice(t, profileB, { FIXTURE_RESULT_ORIGIN: remote });
   await Promise.all([a.call('breakBridge'), b.call('breakBridge')]);
   await a.call('connect', hub.account, hub.token);
   await b.call('connect', hub.account, hub.token);

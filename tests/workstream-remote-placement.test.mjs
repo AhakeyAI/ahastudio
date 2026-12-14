@@ -37,6 +37,56 @@ test('pending and failed remote placements never resume locally, including after
   assert.equal(remote.operate.mock.callCount(), 0);
 });
 
+test('a downgrade fences an in-flight remote placement, surviving reconnect and forced lifecycle calls', async t => {
+  const root = tmpDir(t);
+  const repo = makeRepo(root);
+  const gate = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const ops = [];
+  let state = { status: 'running', text: null };
+  const remote = {
+    async dispatch(input) { started.resolve(input); return gate.promise; },
+    status: () => state,
+    async operate(id, op) {
+      ops.push(op);
+      if (!state.status) throw new Error('offline');
+      state.stopRequested = true;
+    },
+  };
+  const config = { root, repo, extra: { remote }, availableClis: [] };
+  const rt = await makeRuntime(t, config);
+  const id = rt.ws.id;
+  const caller = rt.service.personCaller(id);
+  const spawning = rt.service.spawnAgent(caller, { handle: 'away', cli: 'codex', remoteDeviceId: 'B', brief: 'test' });
+  const { memberId } = await started.promise;
+  const args = { sessionId: memberId, force: true };
+  await assert.rejects(rt.service.archiveAgent(caller, args), /派发尚未确认/);
+  rt.store.updateWorkstream(id, { autonomy: { memberCeiling: { policy: 'read-only', network: false } } });
+  gate.resolve('task');
+  await spawning;
+  assert.deepEqual(ops, ['stop']);
+  await assert.rejects(rt.service.sendMessage(caller, { ...args, message: 'no' }), /权限已降低/);
+  await assert.rejects(rt.service.archiveAgent(caller, args), /尚未确认退出/);
+  assert.equal(rt.drivers.length, 0);
+  await rt.close();
+  state = { text: null };
+  const next = await makeRuntime(t, { ...config, workstreamId: id });
+  assert.equal(next.store.getAgent(id, memberId).remotePermissionRevoked, true);
+  await assert.rejects(next.service.archiveWorkstream(id), /offline/);
+  await assert.rejects(next.service.deleteWorkstream(id, { force: true }), /offline/);
+  assert.equal(next.store.getWorkstream(id).status, 'active');
+  state = { status: 'running', text: null };
+  next.service.refreshRemoteAgents();
+  assert.equal(ops.includes('supplement'), false);
+  assert.equal(state.stopRequested, true);
+  await assert.rejects(next.service.deleteWorkstream(id, { force: true }), /尚未确认退出/);
+  state = { status: 'stopped', exitConfirmed: true, text: null };
+  await next.service.archiveAgent(caller, args);
+  await next.service.archiveWorkstream(id);
+  assert.equal((await next.service.deleteWorkstream(id, { force: true })).deleted, true);
+  assert.equal(next.drivers.length, 0);
+});
+
 test('Workstream remote placement persists its identity and never starts a local driver or worktree', async t => {
   const root = tmpDir(t);
   const repo = makeRepo(root);

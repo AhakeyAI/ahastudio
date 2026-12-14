@@ -134,6 +134,7 @@ export interface WorkstreamAgent {
   /** Persist placement before dispatch returns a task ID. */
   remoteDeviceId?: string;
   remoteTaskId?: string;
+  remotePermissionRevoked?: boolean;
   providerSessionId: string | null;
   /** Sticky crash flag (I4): only a person ack or a matching `ackToken` clears it; archiving never does. */
   lastOutcomeUnknown: boolean;
@@ -317,6 +318,7 @@ export interface WorkstreamMeshMemberState {
   /** Board posts that woke this member and have not been delivered in a turn yet. */
   pendingWakeSeqs: number[];
   postsThisTurn: number;
+  remoteReceiptKeys?: string[];
   grantRequests?: SwarmGrantRequest[];
   grants?: string[];
   killedAt: string | null;
