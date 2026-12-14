@@ -813,6 +813,22 @@ function changeFixture(t) {
   return { ...base, projects, service, run, store, confirmed, propose, invalidations }
 }
 
+test('A3: the panel and the project list do not migrate a store with the switch on', async t => {
+  const h = changeFixture(t)
+  const id = await h.confirmed()
+  const file = join(h.root, (await h.store()).id, 'brain.json')
+  const legacy = readFileSync(file, 'utf8')
+  // A later process opens the store fresh, as after an upgrade with the switch just turned on.
+  const projects = new BrainProjects(h.root, { secrets: () => [], changes: true })
+  const fresh = new BrainCommands(projects, { secrets: () => [] }, async () => h.tasks)
+  const panel = await fresh.overview(() => ({ sessionId: 's', role: 'direct', cwd: h.cwd }))
+  assert.ok(panel.items.some(item => item.card.id === id))
+  assert.equal(projects.list().length, 1)
+  await fresh.run(() => ({ sessionId: 's', role: 'direct', cwd: h.cwd }), '/brain show ' + id)
+  assert.equal(readFileSync(file, 'utf8'), legacy)
+  assert.equal(JSON.parse(legacy).version, 1)
+})
+
 test('A3: a change proposal is shown, approved once and invalidates quotes of its target', async t => {
   const h = changeFixture(t)
   const id = await h.confirmed()
@@ -822,7 +838,7 @@ test('A3: a change proposal is shown, approved once and invalidates quotes of it
   assert.deepEqual([shown.change.status, shown.change.revision, shown.change.target.id], ['pending', 2, id])
   assert.deepEqual(shown.change.before, { title: '导出目录', body: '按项目分目录' })
   assert.deepEqual(shown.change.after, { title: '导出目录', body: '按项目和任务分目录' })
-  assert.equal(shown.change.basis, '本人决定')
+  assert.equal(shown.change.basis, '模型判断为本人决定')
   assert.match(shown.text, /新正文：按项目和任务分目录/)
   assert.deepEqual(shown.actions.map(a => a.label), ['采纳', '驳回', '查看原条目'])
   assert.equal(shown.actions[0].command, '/brain approve ' + pid + '@r2')

@@ -26,7 +26,8 @@ export const changeFingerprint = (action: string, id: string, patch: { title?: s
 
 function close(p: ChangeProposal, status: 'applied' | 'rejected' | 'stale', now: number, decision?: ChangeProposal['decision']): ChangeProposal {
   const { patch: _patch, reason: _reason, ...rest } = p
-  return { ...rest, status, decidedAt: now, ...(decision ? { decision } : {}) }
+  // After the clock went back, `now` can precede the proposal; decode refuses a decision older than it.
+  return { ...rest, status, decidedAt: Math.max(now, p.createdAt), ...(decision ? { decision } : {}) }
 }
 
 // Persist what a read already shows: pending proposals whose target moved on become stale, and the
@@ -42,13 +43,12 @@ function settle(list: ChangeProposal[], entries: Entry[], now: number) {
 // Host-owned per-project store. History and previews are local to the person.
 // No method in this module is an IPC or MCP handler.
 export class BrainStore {
-  private readonly db: BrainSnapshot<State>
+  private db: BrainSnapshot<State>
   private readonly journal: PurgeJournal
   private readonly clock: () => number
   private readonly previews: Previews<{ op: HighImpact; targets: string[] }>
   private retired = false
-  /** Schema this store writes: 2 holds change proposals, 1 cannot. */
-  readonly version: 1 | 2
+  private schema: 1 | 2
 
   constructor(private readonly root: string, private readonly projectId: string, private readonly options: BrainOptions,
     private readonly bindingCurrent: () => boolean = () => true, slots?: PreviewSlots) {
@@ -57,18 +57,35 @@ export class BrainStore {
     this.clock = options.clock ?? Date.now
     const dir = join(root, projectId)
     this.journal = new PurgeJournal(dir)
-    const file = join(dir, 'brain.json')
     // A store that already holds version 2 keeps it even with the switch off: never write v2 data as v1.
-    this.version = projectId === USER_LAYER_ID ? 1
-      : options.changes || (storedVersion(file) ?? 1) >= SNAPSHOT_VERSION ? SNAPSHOT_VERSION : 1
-    this.db = new BrainSnapshot<State>(file,
-      { version: this.version, projectId, revision: 0, entries: [], proposals: [], isolated: false },
-      (raw, backup) => decode(raw, projectId, backup),
-      { version: this.version, ...(this.version === SNAPSHOT_VERSION ? { migrations } : {}), encode })
+    // A version 1 store stays at 1 until its first change proposal (see `upgrade`).
+    this.schema = projectId !== USER_LAYER_ID && (storedVersion(this.file) ?? 1) >= SNAPSHOT_VERSION ? SNAPSHOT_VERSION : 1
+    this.db = this.snapshot(this.schema)
     if (!this.db.readOnly && this.journal.pending) {
       try { this.retryPurge() }
       catch { /* Keep the journal as a read/write fence until a successful retry. */ }
     }
+  }
+
+  private get file() { return join(this.root, this.projectId, 'brain.json') }
+
+  private snapshot(version: 1 | 2) {
+    return new BrainSnapshot<State>(this.file,
+      { version, projectId: this.projectId, revision: 0, entries: [], proposals: [], isolated: false },
+      (raw, backup) => decode(raw, this.projectId, backup),
+      { version, ...(version === SNAPSHOT_VERSION ? { migrations } : {}), encode })
+  }
+
+  /** Schema this store writes: 2 holds change proposals, 1 cannot. */
+  get version() { return this.schema }
+
+  // Migrating on open would turn every store the panel or a query merely looks at into one that builds
+  // without change proposals can no longer write, so a store moves to version 2 with its first proposal.
+  private upgrade() {
+    const db = this.snapshot(SNAPSHOT_VERSION)
+    if (db.locked || db.data.revision !== this.db.data.revision) throw new Error('brain_unavailable')
+    this.db = db
+    this.schema = SNAPSHOT_VERSION
   }
 
   retryPurge() {
@@ -130,7 +147,8 @@ export class BrainStore {
   /** Files one model change proposal. Nothing about the target changes until the person decides. */
   proposeChange(input: ChangeInput, proposer: { key: string; label: string }, perProposer: number): { id: string; existing?: ChangeProposal['status'] } {
     this.writable()
-    if (this.version !== SNAPSHOT_VERSION) throw new Error('brain_changes_unsupported')
+    const upgrading = this.version !== SNAPSHOT_VERSION
+    if (upgrading && (!this.options.changes || this.projectId === USER_LAYER_ID)) throw new Error('brain_changes_unsupported')
     const now = this.clock()
     const { entries, proposals } = this.db.data
     const target = entries.find(e => e.id === input.target.id && e.status !== 'superseded')
@@ -160,7 +178,13 @@ export class BrainStore {
     })
     if (!result.success) throw new Error('brain_candidate_invalid')
     assertClean(result.data, this.options.secrets())
-    this.commit(entries, [...proposals, result.data], true)
+    if (upgrading) {
+      // Do not migrate a store this proposal could not be written to anyway.
+      const bytes = Buffer.byteLength(JSON.stringify({ ...this.db.data, version: SNAPSHOT_VERSION, proposals: [result.data] }))
+      if (bytes > PROPOSAL_PAUSE_BYTES) throw new Error('brain_changes_paused')
+      this.upgrade()
+    }
+    this.commit(this.db.data.entries, [...this.db.data.proposals, result.data], true)
     return { id: result.data.proposalId }
   }
 
@@ -183,6 +207,8 @@ export class BrainStore {
     if (!input.accept) {
       const reason = input.reason?.trim()
       if (reason && reason.length > 200) throw new Error('brain_invalid_change')
+      // Later proposals for this entry hand the reason back to the model.
+      if (reason) assertClean(reason, this.options.secrets())
       claimSubmission(this.root, person)
       this.commit(entries, proposals.map(row => row === p ? close(row, 'rejected', now, reason ? { reason } : undefined) : row))
       return { targetId: target.id, revision: target.revision }

@@ -56,6 +56,12 @@ function resultFor(rows: Ranked[], detail: boolean, partial: boolean): Reply {
   return reply
 }
 
+/** Whether a BrainQuery by ID returns this entry's whole body and every evidence reference. */
+export function readsWhole(entry: Entry) {
+  const hit = resultFor([{ entry, pinned: false, matches: 0, depth: 0 }], true, false).items[0]
+  return hit !== undefined && !hit.truncated
+}
+
 async function checkout(cwd: string) {
   const repo = await inspectGitRepo(cwd)
   if (!repo.ok || !repo.isGitRepo || !repo.commonDir || !repo.rootPath) return null

@@ -109,7 +109,7 @@ export const changeStatusName: Record<ChangeProposal['status'], string> = {
   pending: '待审', applied: '已采纳', rejected: '已驳回', stale: '已过期',
 }
 const basisName: Record<ChangeProposal['basis'], string> = {
-  user_decision: '本人决定', code_fact: '代码事实', inference: '经验推断',
+  user_decision: '模型判断为本人决定', code_fact: '代码事实', inference: '经验推断',
 }
 const wording = (e: Pick<Entry, 'title' | 'body'>) => ({ title: e.title, body: e.body })
 
