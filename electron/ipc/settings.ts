@@ -72,12 +72,14 @@ export interface RegisterSettingsIpcOptions {
 }
 
 export interface OrchestrationSettingsPatch {
+  defaultCrossDevice?: boolean;
   swarmAutoTeam?: boolean;
   swarmAutoCleanup?: boolean;
   workstreamsEnabled?: boolean;
 }
 
 const ORCHESTRATION_SETTING_KEYS = new Set([
+  'defaultCrossDevice',
   'swarmAutoTeam',
   'swarmAutoCleanup',
   'workstreamsEnabled',
@@ -98,6 +100,11 @@ export function buildOrchestrationSettingsUpdate(
   }
 
   const next = normalizeOrchestrationSettings(current);
+  if (Object.hasOwn(patchObj, 'defaultCrossDevice')) {
+    if (typeof patchObj.defaultCrossDevice !== 'boolean') return { ok: false, error: 'defaultCrossDevice must be a boolean' };
+    if (patchObj.defaultCrossDevice) next.defaultCrossDevice = true;
+    else delete next.defaultCrossDevice;
+  }
 
   for (const key of ['swarmAutoTeam', 'swarmAutoCleanup', 'workstreamsEnabled'] as const) {
     if (!Object.prototype.hasOwnProperty.call(patchObj, key)) continue;

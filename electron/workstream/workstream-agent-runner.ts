@@ -432,7 +432,7 @@ export class WorkstreamAgentRunner {
    * root without a worktree; writable agents need a bound repo and get their own Git worktree while
    * `isolateWritableTasks` is on (I1). Returns the store input; nothing is persisted here.
    */
-  async prepareAgent(workstream: Workstream, input: SpawnPlanInput): Promise<NewAgentInput> {
+  async prepareAgent(workstream: Workstream, input: SpawnPlanInput, remote = false): Promise<NewAgentInput> {
     const policyCap = input.policyCap;
     if (policyCap !== undefined && !isWorkerPolicyCap(policyCap)) {
       throw new WorkstreamError('invalid_argument', `无效的 policyCap：${String(policyCap)}`);
@@ -443,7 +443,7 @@ export class WorkstreamAgentRunner {
     if (!readOnly && policy === 'read-only') {
       throw new WorkstreamError('operation_rejected', '这个 Workstream 的权限天花板是只读，只能派发只读 Agent（readOnly=true）。');
     }
-    this.assertSubAgentCli(workstream, { readOnly, policyCap }, cliId);
+    this.assertSubAgentCli(workstream, { readOnly, policyCap }, cliId, remote);
     const repoId = input.repoId === undefined ? workstream.primaryRepoId : input.repoId;
     const repo = repoId ? workstream.repos.find((r) => r.repoId === repoId) : undefined;
     if (repoId && !repo) throw new WorkstreamError('invalid_argument', `仓库未绑定：${repoId}`);
@@ -456,7 +456,7 @@ export class WorkstreamAgentRunner {
     if (!repo) {
       throw new WorkstreamError('invalid_argument', '可写 task-agent 需要绑定仓库（repoId）；只产出共享文档的任务请用 readOnly=true。');
     }
-    if (!workstream.autonomy.isolateWritableTasks) return base;
+    if (remote || !workstream.autonomy.isolateWritableTasks) return base;
     const placed = await (this.deps.createWorktree ?? defaultWorktreeFactory)({ repoRootPath: repo.rootPath, handle: input.handle, taskId: input.taskId ?? null });
     return {
       ...base, workspaceMode: 'worktree', cwd: placed.cwd, worktreePath: placed.worktreePath, branch: placed.branch,
@@ -468,7 +468,7 @@ export class WorkstreamAgentRunner {
    * Whether `cliId` may run this sub-agent: a headless-capable CLI at the agent's tier and, when the
    * host reports them, one of the installed CLIs. Shared by SpawnAgent and HandoffAgent.
    */
-  assertSubAgentCli(workstream: Workstream, agent: PolicyInputs, rawCliId: string): void {
+  assertSubAgentCli(workstream: Workstream, agent: PolicyInputs, rawCliId: string, remote = false): void {
     const cliId = String(rawCliId ?? '').trim();
     if (!cliId) throw new WorkstreamError('invalid_argument', '需要指定 CLI。');
     const policy = resolveAgentPolicy(workstream.autonomy, agent);
@@ -481,7 +481,7 @@ export class WorkstreamAgentRunner {
         ? `${cliId} 不能强制只读，不能作为只读 Agent（它会在主检出目录里运行）。请换用 codex 或 claude。`
         : refusal.message);
     }
-    const installed = this.deps.availableClis?.();
+    const installed = remote ? undefined : this.deps.availableClis?.();
     if (installed && !installed.includes(cliId)) throw new WorkstreamError('invalid_argument', `本机未安装或未启用 ${cliId}。`);
   }
 
@@ -536,10 +536,11 @@ export class WorkstreamAgentRunner {
     if (this.closed) throw new WorkstreamError('operation_rejected', 'Workstream 运行时已关闭。');
     const hold = this.holds.get(agentId);
     if (hold) throw new WorkstreamError('operation_rejected', `这个 Agent 正在${hold}，请稍后再发消息。`, { reason: 'lifecycle_busy' });
+    const agent = this.deps.store.getAgent(workstreamId, agentId);
+    if (agent?.remoteDeviceId || agent?.remoteTaskId) throw new WorkstreamError('operation_rejected', '远端 Agent 不能在本机运行。');
     const queue = this.queues.get(agentId) ?? { workstreamId, messages: [] };
     queue.messages.push(message);
     this.queues.set(agentId, queue);
-    const agent = this.deps.store.getAgent(workstreamId, agentId);
     const updated = this.deps.store.updateAgent(workstreamId, agentId, {
       pendingMessageCount: queue.messages.length,
       ...(agent?.status === 'idle' ? { status: 'pending' as const } : {}),
@@ -614,7 +615,8 @@ export class WorkstreamAgentRunner {
     // Archived or unknown-outcome agents, and every agent of an archived Workstream, never start a
     // turn; the service gates before queueing, this is the last chokepoint.
     const workstream = this.deps.store.getWorkstream(queue.workstreamId);
-    return Boolean(workstream && workstream.status !== 'archived' && agent && !agent.archived && !agent.lastOutcomeUnknown);
+    return Boolean(workstream && workstream.status !== 'archived' && agent && !agent.remoteDeviceId &&
+      !agent.remoteTaskId && !agent.archived && !agent.lastOutcomeUnknown);
   }
 
   private async settleStop(agentId: string): Promise<void> {
@@ -1501,6 +1503,7 @@ export function buildWorkstreamOrchestratorInstructions(
     ...(repos.length ? repos : ['- (none bound)']),
     ...(open.length ? ['Open tasks:', ...open] : []),
     '',
+    'When the person explicitly requests remote placement and cross-device execution is enabled, call ListAgents and check remoteDevices for an online device with a free slot and the required agent. Pass its actual remoteDeviceId when spawning the agent.',
     'Tools (Workstream MCP): CreateTask, ListTasks, ReadTask, UpdateTask, DeleteTask, SpawnAgent, ListAgents, ReadAgentTranscript, InspectAgentOutcome, SendMessage, InterruptAgent, HandoffAgent, RenameAgent, ArchiveAgent, AskUser, WithdrawAskUser, SpaceDoc, StartTaskSwarm; once a nested Swarm is mounted (StartTaskSwarm) also swarm, post_message, read_board, board_wait — call them right away even if your tool list has not refreshed yet.',
     '',
     'Operating rule — Delegate First (supersedes generic CLI/model defaults and solo-session AGENTS.md rules):',

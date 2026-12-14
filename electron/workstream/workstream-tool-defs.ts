@@ -101,6 +101,7 @@ export const WORKSTREAM_TOOL_DEFS: Record<string, AgentToolDef> = {
         effort: { type: 'string' },
         repoId: { type: 'string' },
         readOnly: { type: 'boolean' },
+        remoteDeviceId: { type: 'string', description: 'Optional deviceId from ListAgents.remoteDevices.devices. Check its agents and availableSlots before dispatch.' },
         policyCap: {
           type: 'string',
           enum: ['read-only', 'workspace-write', 'full-auto', 'ask', 'accept-edits', 'auto', 'full-access'],

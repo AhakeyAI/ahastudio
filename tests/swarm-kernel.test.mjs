@@ -14,6 +14,7 @@ import { fileURLToPath } from 'node:url';
 import { applyPeerWakeLimit, parsePostText, resolveWakeTargets } from '../dist-electron/swarm/swarm-board.js';
 import { SwarmHttpServer } from '../dist-electron/swarm/swarm-http.js';
 import { SwarmService } from '../dist-electron/swarm/swarm-service.js';
+import { buildSwarmSnapshot } from '../dist-electron/swarm/swarm-view.js';
 import { SWARM_STATE_FILENAME, SwarmStore } from '../dist-electron/swarm/swarm-store.js';
 
 const MCP_SERVER = join(dirname(fileURLToPath(import.meta.url)), '..', 'dist-electron', 'agent-runtime', 'agent-mcp-server.cjs');
@@ -134,7 +135,7 @@ class FakeDriver {
   }
 }
 
-async function makeSwarm(t, { repo, behaviors, availableClis = ['codex', 'claude', 'grok'], storeFile, peerWakeLimit }) {
+async function makeSwarm(t, { repo, behaviors, availableClis = ['codex', 'claude', 'grok'], storeFile, peerWakeLimit, remote }) {
   const drivers = [];
   const store = new SwarmStore(storeFile ? () => storeFile : undefined);
   store.load();
@@ -144,6 +145,7 @@ async function makeSwarm(t, { repo, behaviors, availableClis = ['codex', 'claude
     launchDriver: (spec) => new FakeDriver(spec, behaviors[spec.memberName] ?? behaviors[spec.roleKind] ?? (async () => ''), drivers),
     endpointUrl: () => http.url,
     availableClis: () => availableClis,
+    remote,
     ...(peerWakeLimit ? { peerWakeLimit } : {}),
   });
   http = new SwarmHttpServer(service);
@@ -155,6 +157,38 @@ async function makeSwarm(t, { repo, behaviors, availableClis = ['codex', 'claude
   });
   return { service, store, drivers, http };
 }
+
+test('Swarm MCP discovers and dispatches a remote-only CLI under a read-only cap', async t => {
+  const { repo } = makeRepo(t, { 'README.md': 'remote' });
+  const sent = [];
+  const remote = {
+    listDevices: () => ({ devices: [{ deviceId: 'B', availableSlots: 1, agents: ['codex'] }] }),
+    dispatch: async input => { sent.push(input); return 'peer-task'; },
+    status: () => ({ status: 'running', text: null }),
+    operate: async (...args) => sent.push(args),
+  };
+  const { service, drivers } = await makeSwarm(t, { repo, availableClis: [], remote });
+  const swarm = await service.createSwarm({ title: 'remote', objective: 'test', repoPath: repo });
+  const { url, token } = service.coordinatorCredentials(swarm.id);
+  const coord = startMcp({ AHA_SWARM_URL: url, AHA_SWARM_TOKEN: token });
+  t.after(() => coord.close());
+  const tool = (await coord.tools()).find(tool => tool.name === 'swarm');
+  assert.equal(tool.inputSchema.properties.remoteDeviceId.type, 'string');
+  const { remoteDevices } = await coord.call('swarm', { action: 'status' });
+  const args = { action: 'add', cli: 'codex', name: 'scout', brief: 'read', policy: 'read-only' };
+  await assert.rejects(coord.call('swarm', { ...args, remoteDeviceId: ' ' }), /设备 ID/);
+  await coord.call('swarm', { ...args, remoteDeviceId: remoteDevices.devices[0].deviceId });
+  assert.equal(sent[0].deviceId, 'B');
+  assert.equal(sent[0].permission.readOnly, true);
+  const snapshot = buildSwarmSnapshot(service, swarm.id, 0, id => id);
+  assert.equal(snapshot.members.find(member => member.name === 'scout').remoteTaskId, 'peer-task');
+  await coord.call('post_message', { text: '@scout continue' });
+  assert.equal(sent[1][1], 'supplement');
+  service.deps.remote = undefined;
+  await assert.rejects(service.killMember(swarm.id, 'scout'), /跨设备服务不可用/);
+  assert.notEqual(service.store.findMember(swarm.id, 'scout').state, 'killed');
+  assert.equal(drivers.length, 0);
+});
 
 function posts(service, swarmId) {
   return service.store.listPosts(swarmId);

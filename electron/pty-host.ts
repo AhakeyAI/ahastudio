@@ -168,6 +168,11 @@ export class PtyHost {
     return this.sessions.has(id);
   }
 
+  livePid(id: string): number | undefined {
+    const live = this.sessions.get(id);
+    return live && !live.exited && live.pty.pid > 0 ? live.pty.pid : undefined;
+  }
+
   spawn(id: string, options: PtySpawnOptions): number {
     if (this.sessions.has(id)) {
       throw new Error(`pty '${id}' already has a live PTY`);

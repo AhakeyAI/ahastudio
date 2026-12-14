@@ -3,6 +3,7 @@ import { useEffect, useRef } from 'react';
 import { requestHideBrowser } from '../lib/browser-store';
 import type { SettingsSection } from '../types';
 import { AppearanceSettingsPanel } from './AppearanceSettingsPanel';
+import { CollaborationSettingsPanel } from './CollaborationSettingsPanel';
 import { CliAgentSettingsPanel } from './CliAgentSettingsPanel';
 import { SETTINGS_SECTIONS } from './SettingsWindow';
 import { TerminalSettingsPanel } from './TerminalSettingsPanel';
@@ -76,6 +77,7 @@ export function EmbeddedSettingsView({
         {section === 'terminal' && <TerminalSettingsPanel />}
         {section === 'voice-input' && <VoiceInputSettingsPanel voiceLock={voiceLock} />}
         {section === 'cli-agents' && <CliAgentSettingsPanel />}
+        {section === 'collaboration' && <CollaborationSettingsPanel />}
       </main>
     </div>
   );

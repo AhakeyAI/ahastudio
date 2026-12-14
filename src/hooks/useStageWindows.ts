@@ -1,4 +1,4 @@
-import { useSyncExternalStore, useCallback } from 'react';
+import { useSyncExternalStore, useCallback, useEffect } from 'react';
 import {
   stageWindowStore,
   type StagePaneMeta,
@@ -7,6 +7,38 @@ import {
   type StageWindowType,
 } from '../lib/stage-window-store';
 import type { PaneNavigateDirection, SplitDirection, SplitNodePath } from '../lib/terminal-pane-tree';
+
+export function useRemoteTabSync(windows: StageWindow[]) {
+  const watchedRemoteTabs = JSON.stringify(windows.flatMap(win =>
+    win.remote && win.remote.availability !== 'revoked'
+      ? [[win.remote.dispatchId, win.remote.attemptId]] : []));
+  useEffect(() => {
+    const collaboration = window.vibeMeet?.collaboration;
+    const ids = JSON.parse(watchedRemoteTabs) as [string, string][];
+    if (!ids.length || !collaboration) return;
+    let active = true;
+    let timer: ReturnType<typeof setTimeout>;
+    const refresh = async () => {
+      const rows = await collaboration.listRemoteTasks().catch(() => []);
+      if (!active) return;
+      let needsFastRefresh = false;
+      for (const [id, attemptId] of ids) {
+        const row = Array.isArray(rows)
+          ? rows.find(row => row.dispatchId === id && row.attemptId === attemptId) : undefined;
+        if (!row || row.revoked) {
+          stageWindowStore.setRemoteAvailability(id, row?.revoked ? 'revoked' : 'waiting');
+        } else {
+          // Released tabs still display history, so keep checking their access at idle cadence.
+          if (!row.released) needsFastRefresh = true;
+          stageWindowStore.setRemoteStatus(row);
+        }
+      }
+      timer = setTimeout(() => void refresh(), needsFastRefresh ? 800 : 3_000);
+    };
+    void refresh();
+    return () => { active = false; clearTimeout(timer); };
+  }, [watchedRemoteTabs]);
+}
 
 export function useStageWindows() {
   const state = useSyncExternalStore(

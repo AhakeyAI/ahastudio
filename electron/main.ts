@@ -38,9 +38,19 @@ import {
   normalizeOrchestrationSettings,
 } from './store.js';
 import { getDefaultWorkspaceStateStore } from './persistence/workspace-state-store.js';
-import { resolveDriverPermission, snapshotRunningPermission } from './orchestration/agent-permissions.js';
+import { resolveDriverPermission, toLegacySessionPolicy, snapshotRunningPermission } from './orchestration/agent-permissions.js';
 import { plainConversationAutoTeam } from './orchestration/orchestration-settings.js';
 import { normalizeDriverId } from './agent-drivers/driver-capabilities.js';
+import { CollaborationService } from './collaboration/service.js';
+import { DevicePeerManager } from './collaboration/device-peer-manager.js';
+import { WebRtcBridgeHost } from './collaboration/webrtc-bridge-host.js';
+import { initializeLocalCollaborationRepository } from './collaboration/repository-creation.js';
+import { registerCollaborationIpc, registerPrivateRepositoryIpc, registerRemoteTerminalIpc } from './ipc/collaboration.js';
+import { outgoingLocation } from './collaboration/remote-task-view.js';
+import { RemoteWorkerHost, remoteWorkerClis } from './collaboration/remote-worker-host.js';
+import { RemoteSwarmDispatch } from './collaboration/remote-swarm-dispatch.js';
+import { resolveLinkedWorktreeGitCommonDir } from './git/git-exec.js';
+import { registerSystemMetricsIpc } from './ipc/system-metrics.js';
 
 const __dirname = fileURLToPath(new URL('.', import.meta.url));
 const APP_ROOT = resolve(__dirname, '..');
@@ -303,6 +313,7 @@ app.whenReady().then(async () => {
   const { launchCodexPilot } = await import('./orchestration/codex-app-server-pilot.js');
   const { DriverRegistry, nativeDriverEntries, headlessWorkerCommand } =
     await import('./agent-drivers/driver-registry.js');
+  const { launchHeadlessWorkerDriver } = await import('./agent-drivers/driver-registry.js');
   const { resolveAgentCommand } = await import('./agent-drivers/agent-process.js');
   const { resolveBinaryFromPath } = await import('./bin-resolve.js');
   const { dispatchCompanionHttpAction } = await import(
@@ -387,6 +398,41 @@ app.whenReady().then(async () => {
     swarmCliCache = { at: Date.now(), clis };
     return clis;
   };
+  let remoteWorkerHost: RemoteWorkerHost | undefined;
+  const remoteClis = () => remoteWorkerClis(swarmAvailableClis());
+  const collaboration = new CollaborationService({
+    userData: app.getPath('userData'),
+    devicePeers: new DevicePeerManager(new WebRtcBridgeHost(), join(app.getPath('userData'), 'collaboration', 'webrtc-debug.log')),
+    workstreamWorker: true,
+    listAgents: () => remoteClis().map(id => ({ agentId: id, backendId: id, available: true, executionModes: ['worker'] })),
+    remoteMetricsPid: (peer, task) => remoteWorkerHost?.pid(peer, task),
+  });
+  remoteWorkerHost = new RemoteWorkerHost(collaboration, join(app.getPath('userData'), 'remote-worker-intents'),
+    cli => remoteClis().includes(cli), async (cli, cwd, permission, events) => {
+      if (cli === 'codex') return launchCodexPilot({ cwd, events,
+        unattendedWorktree: { gitCommonDir: await resolveLinkedWorktreeGitCommonDir(cwd) } });
+      if (cli === 'claude' || cli === 'antigravity' || cli === 'grok') {
+        return launchHeadlessWorkerDriver(cli, cwd, events, {
+          policy: toLegacySessionPolicy(permission.permissionMode, permission.readOnly),
+        });
+      }
+      throw new Error('此智能体没有可用远端驱动。');
+    });
+  let refreshRemoteAgents = () => {};
+  const crossDeviceEnabled = () => getSettings().orchestration?.defaultCrossDevice === true;
+  const remoteSwarm = new RemoteSwarmDispatch(collaboration, join(app.getPath('userData'), 'remote-review'),
+    crossDeviceEnabled, () => refreshRemoteAgents());
+  registerCollaborationIpc(collaboration, () => ipcCtx.liveWindow()?.webContents.id ?? null, settingsWindowSenderId,
+    () => remoteSwarm.listDevices(), remoteWorkerHost);
+  registerPrivateRepositoryIpc(ipcCtx.liveWindow);
+  registerRemoteTerminalIpc(collaboration, () => ipcCtx.liveWindow()?.webContents.id ?? null,
+    id => outgoingLocation(collaboration, id), undefined, id => remoteSwarm.importStatus(id));
+  const savedCollaboration = getSettings().collaboration;
+  if (savedCollaboration?.enabled && savedCollaboration.ownerId) {
+    void collaboration.connect({ hubUrl: savedCollaboration.hubUrl, ownerId: savedCollaboration.ownerId }).catch(error => {
+      console.warn('[collaboration] connection restore failed', error instanceof Error ? error.name : '');
+    });
+  }
   const swarmChangeListeners = new Set<(swarmId: string, reason: string) => void>();
   const swarmTimelineListeners = new Set<(change: import('./orchestration/worker-timeline.js').WorkerTimelineChange) => void>();
   let swarmWakes: InstanceType<typeof SwarmCoordinatorWakes> | null = null;
@@ -435,6 +481,7 @@ app.whenReady().then(async () => {
       : { status: 'not_accepted', reason: 'Orchestrator 会话尚未就绪' }),
     launchDriver: createWorkstreamDriverLauncher({ userDataDir: app.getPath('userData'), mcpServerPath: agentMcpServerPath, nodePath: resolveBinaryFromPath('node') ?? 'node' }),
     availableClis: swarmAvailableClis,
+    remote: remoteSwarm,
     onAgentTimelinePatch: (change) => {
       for (const listener of workstreamTimelineListeners) listener(change);
     },
@@ -516,6 +563,12 @@ app.whenReady().then(async () => {
     launchDriver: createSwarmDriverLauncher({ userDataDir: app.getPath('userData'), mcpServerPath: agentMcpServerPath, nodePath: resolveBinaryFromPath('node') ?? 'node' }),
     endpointUrl: () => controlPlane.url('swarm'),
     tokens: agentTokens.scope('swarm'),
+    remote: remoteSwarm,
+    prepareRepository: async cwd => {
+      if (!crossDeviceEnabled()) return false;
+      await initializeLocalCollaborationRepository(cwd);
+      return true;
+    },
     availableClis: swarmAvailableClis,
     ...(workstreamService ? workstreamService.swarmHooks(swarmDownstream) : swarmDownstream),
     startFromLobby: (sessionId, input) => {
@@ -526,6 +579,11 @@ app.whenReady().then(async () => {
   });
   controlPlane.mount(swarmControlMount(swarmService));
   if (workstreamService) controlPlane.mount(workstreamControlMount(workstreamService));
+  refreshRemoteAgents = () => {
+    workstreamService?.refreshRemoteAgents();
+    swarmService.refreshRemoteMembers();
+  };
+  const stopRemoteAgentRefresh = collaboration.subscribe(refreshRemoteAgents);
   let swarmEndpointReady = false;
   try {
     await controlPlane.listen();
@@ -873,7 +931,9 @@ app.whenReady().then(async () => {
       workstream: workstreamService || workstreamStore ? { service: workstreamService, store: workstreamStore } : null,
       endpoint: controlPlane,
     });
-    return Promise.all([sessions, platform, codexCatalog.dispose()]).then(() => undefined);
+    stopRemoteAgentRefresh();
+    const remote = Promise.allSettled([remoteWorkerHost?.close(), remoteSwarm.close()]).then(() => collaboration.close());
+    return Promise.all([sessions, platform, remote, codexCatalog.dispose()]).then(() => undefined);
   };
   disposeOrchestration = () => {
     agentSessionsIpc.dispose();
@@ -892,6 +952,9 @@ app.whenReady().then(async () => {
   });
   registerSettingsWindowIpc();
   registerDesktopIpc();
+  const systemMetrics = registerSystemMetricsIpc(ipcCtx.liveWindow, undefined,
+    id => agentSessions.getLivePid(id) ?? shellPtyCtrl.livePid(id));
+  app.once('will-quit', systemMetrics.dispose);
   windowControls = registerWindowControlsIpc({
     mainWindow: () => (mainWindow && !mainWindow.isDestroyed() ? mainWindow : null),
     userDataDir: () => app.getPath('userData'),

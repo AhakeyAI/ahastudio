@@ -2,6 +2,7 @@ import { X } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import type { SettingsSection } from '../types';
 import { AppearanceSettingsPanel } from './AppearanceSettingsPanel';
+import { CollaborationSettingsPanel } from './CollaborationSettingsPanel';
 import { CliAgentSettingsPanel } from './CliAgentSettingsPanel';
 import { TerminalSettingsPanel } from './TerminalSettingsPanel';
 import { VoiceInputSettingsPanel } from './VoiceInputSettingsPanel';
@@ -12,6 +13,7 @@ export const SETTINGS_SECTIONS: ReadonlyArray<{ id: SettingsSection; label: stri
   { id: 'terminal', label: '终端' },
   { id: 'voice-input', label: '语音输入' },
   { id: 'cli-agents', label: 'CLI 与 Agent' },
+  { id: 'collaboration', label: '跨设备协作' },
 ];
 
 function initialSection(): SettingsSection {
@@ -51,6 +53,7 @@ export function SettingsWindow() {
           {activeSection === 'terminal' && <TerminalSettingsPanel />}
           {activeSection === 'voice-input' && <VoiceInputSettingsPanel />}
           {activeSection === 'cli-agents' && <CliAgentSettingsPanel />}
+          {activeSection === 'collaboration' && <CollaborationSettingsPanel />}
         </main>
       </div>
     </div>

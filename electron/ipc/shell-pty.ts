@@ -224,6 +224,7 @@ export function registerShellPtyIpc(ctx: IpcContext): {
   onPtyExit: (cb: (ptyId: string) => void) => () => void;
   tracker: TerminalRuntimeTracker;
   isPtyAlive: (ptyId: string) => boolean;
+  livePid: (ptyId: string) => number | undefined;
 } {
   const authorize = mainWindowSenderPolicy(() => ctx.liveWindow()?.webContents.id ?? null);
   const authorizeError = 'Sender is not the main window';
@@ -578,6 +579,7 @@ export function registerShellPtyIpc(ctx: IpcContext): {
       return () => exitListeners.delete(cb);
     },
     tracker,
+    livePid: ptyId => daemonService?.livePid(ptyId) ?? getPtyHost().livePid(ptyId),
     isPtyAlive: (ptyId: string) => {
       const tracked = tracker.getTerminal(ptyId);
       if (tracked) return tracked.alive;

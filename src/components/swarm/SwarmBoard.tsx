@@ -287,7 +287,8 @@ function WorkstreamUnifiedBoard({
         }
         setDraft('');
         board.followEnd();
-        if (res.woke.length > 0) onNotify?.(`Woke ${res.woke.map((n) => `@${n}`).join(' ')}`);
+        if (res.skipped?.length) onNotify?.(res.skipped.map(({ target, reason }) => `${target} ${reason}`).join('\n'));
+        else if (res.woke.length > 0) onNotify?.(`Woke ${res.woke.map((n) => `@${n}`).join(' ')}`);
         return;
       }
       // Star mode (no active Swarm): send directly to `@handle` with read-only & I4 gate checks.
@@ -509,7 +510,8 @@ function S2SwarmBoard({
       }
       setDraft('');
       board.followEnd();
-      if (res.woke.length > 0) onNotify?.(`已唤醒 ${res.woke.map((n) => `@${n}`).join(' ')}`);
+      if (res.skipped?.length) onNotify?.(res.skipped.map(({ target, reason }) => `${target} ${reason}`).join('\n'));
+      else if (res.woke.length > 0) onNotify?.(`已唤醒 ${res.woke.map((n) => `@${n}`).join(' ')}`);
     } finally {
       setSending(false);
     }

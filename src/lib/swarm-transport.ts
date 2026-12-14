@@ -20,7 +20,7 @@ export interface SwarmTransport {
   start(opts: { sessionId: string; mode: SwarmMode; objective: string }): Promise<SwarmTransportResult<{ swarmId: string }>>;
   unbind(opts: { sessionId: string }): Promise<SwarmTransportResult<object>>;
   approvePlan(opts: { swarmId: string; proposedAt: string }): Promise<SwarmTransportResult<object>>;
-  post(opts: { swarmId: string; text: string; channel?: string; replyTo?: number }): Promise<SwarmTransportResult<{ seq: number; woke: string[] }>>;
+  post(opts: { swarmId: string; text: string; channel?: string; replyTo?: number }): Promise<SwarmTransportResult<{ seq: number; woke: string[]; skipped: Array<{ target: string; reason: string }> }>>;
   memberAction(opts: { swarmId: string; name: string; action: 'kill'; force?: boolean }): Promise<SwarmTransportResult<{ result: Record<string, unknown> }>>;
   respondGrant(opts: { swarmId: string; memberId: string; requestId: string; allow: boolean; reason?: string }): Promise<SwarmTransportResult<{ result: { granted: string } | { declined: string } }>>;
   memberTimeline(opts: { swarmId: string; memberId: string }): Promise<SwarmTransportResult<{ timeline: WorkerTimelineSnapshot | null }>>;

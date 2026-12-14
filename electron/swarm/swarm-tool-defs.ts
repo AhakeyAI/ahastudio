@@ -24,6 +24,7 @@ export const SWARM_TOOL_DEFS: Record<string, AgentToolDef> = {
         request: { type: 'string', description: 'grant: the request id from a [permission] board notice.' },
         name: { type: 'string' },
         cli: { type: 'string', description: 'codex | claude | antigravity | grok' },
+        remoteDeviceId: { type: 'string', description: 'For add, use a deviceId from status.remoteDevices.devices with the required CLI and a free slot.' },
         brief: { type: 'string' },
         model: { type: 'string' },
         effort: { type: 'string' },

@@ -93,6 +93,12 @@ export class DaemonTerminalSessions {
   private readonly daemonToPtyId = new Map<string, string>();
   // The daemon tracks attachments per connection, so a new connection must re-attach every live terminal.
   private readonly attachedDaemonIds = new Set<string>();
+  private readonly attachedPids = new Map<string, number>();
+
+  livePid(ptyId: string): number | undefined {
+    const id = this.ptyToDaemonId.get(ptyId);
+    return this.activeClient && id && this.attachedDaemonIds.has(id) ? this.attachedPids.get(id) : undefined;
+  }
 
   constructor(
     private readonly config: DaemonSessionConfig,
@@ -174,6 +180,7 @@ export class DaemonTerminalSessions {
     } else {
       this.inputQueue.release(event.terminalId);
       this.attachedDaemonIds.delete(event.terminalId);
+      this.attachedPids.delete(event.terminalId);
       this.daemonToPtyId.delete(event.terminalId);
       this.events.exit({ ptyId, exitCode: event.exitCode });
     }
@@ -185,6 +192,8 @@ export class DaemonTerminalSessions {
       buffers.set(daemonId, events);
       try {
         const snapshot = await client.attach(daemonId, true);
+    if (!snapshot.exited && snapshot.pid > 0) this.attachedPids.set(daemonId, snapshot.pid);
+    else this.attachedPids.delete(daemonId);
         const ptyId = this.daemonToPtyId.get(daemonId) ?? daemonId;
         this.events.restore?.({ ...snapshot, ptyId });
         if (snapshot.exited) {
@@ -343,6 +352,7 @@ export class DaemonTerminalSessions {
     }
     this.ptyToDaemonId.delete(ptyId);
     this.attachedDaemonIds.delete(daemonId);
+    this.attachedPids.delete(daemonId);
     this.inputQueue.release(daemonId);
     return { ok: true };
   }
@@ -353,6 +363,7 @@ export class DaemonTerminalSessions {
     this.inputQueue = new PtyInputQueue();
     this.connectionGeneration += 1;
     this.attachedDaemonIds.clear();
+    this.attachedPids.clear();
     this.resetClientConnection();
   }
 }

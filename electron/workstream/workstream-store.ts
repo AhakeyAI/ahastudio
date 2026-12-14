@@ -176,6 +176,7 @@ export interface CreateWorkstreamInput {
 }
 
 export interface NewAgentInput {
+  remoteDeviceId?: string;
   role: Exclude<WorkstreamAgentRole, 'orchestrator'>;
   title: string;
   handle: string;
@@ -204,6 +205,7 @@ export type WorkstreamAgentPatch = Partial<Pick<WorkstreamAgent,
   | 'renamedByUser'
   | 'status'
   | 'waitingOn'
+  | 'remoteTaskId'
   | 'cliId'
   | 'model'
   | 'effort'
@@ -477,6 +479,7 @@ export class WorkstreamStore {
         anyChanged = true;
       }
       for (const agent of state.agents.values()) {
+        if (agent.remoteDeviceId || agent.remoteTaskId) continue;
         let changed = false;
         if (agent.status === 'running') {
           agent.lastOutcomeUnknown = true;
@@ -958,6 +961,7 @@ export class WorkstreamStore {
       workstreamId,
       role: input.role,
       title: requireText(input.title, 'title', 200),
+      ...(input.remoteDeviceId ? { remoteDeviceId: input.remoteDeviceId } : {}),
       handle: input.handle,
       status: 'idle',
       waitingOn: null,

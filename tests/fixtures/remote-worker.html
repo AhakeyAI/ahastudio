@@ -1,0 +1,46 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<div class="local-terminal-workspace" data-sidebar="false"><div id="root" style="grid-area: 1 / 1 / -1 / -1"></div></div>
+<script type="module">
+import { createElement, useSyncExternalStore } from 'react';
+import { createRoot } from 'react-dom/client';
+import { flushSync } from 'react-dom';
+import { RemoteWorkerStage } from '../../src/components/RemoteWorkerStage';
+import { AgentSessionView } from '../../src/components/AgentSessionView';
+import { openRemoteMember } from '../../src/components/RemoteTaskList';
+import { useRemoteTabSync } from '../../src/hooks/useStageWindows';
+import { stageWindowStore as store } from '../../src/lib/stage-window-store';
+import '../../src/styles/tokens.css';
+import '../../src/components/ui/ui.css';
+import '../../src/styles.css';
+import '../../src/components/local-terminal-workspace.css';
+
+const root = createRoot(document.querySelector('#root'));
+function RemoteTab() {
+  const { windows } = useSyncExternalStore(store.subscribe, store.getSnapshot);
+  useRemoteTabSync(windows);
+  const win = windows.find(w => w.remote);
+  return win && createElement(RemoteWorkerStage, { win, ended: win.remote.ended, onNotify: console.error });
+}
+window.openWorker = async id => {
+  await openRemoteMember(id, message => { throw Error(message); });
+  root.render(createElement(RemoteTab));
+};
+window.preview = (status, turn) => {
+  const win = { id: 'mock', title: 'Worker', remote: { status } };
+  const timeline = turn && { cliId: 'codex', turns: [
+    { key: 'old', prompt: 'Earlier turn', startedAt: Date.now(), status: turn, items: [] },
+  ] };
+  const view = status && { active: true, timeline, approvals: [], questions: [] };
+  flushSync(() => root.render(createElement(AgentSessionView, { win, remote: { view } })));
+};
+window.readWorker = () => {
+  const badge = document.querySelector('.asv-header .asv-stage');
+  if (!badge) return null;
+  const dot = badge.querySelector('.asv-stage-dot');
+  return {
+    label: badge.innerText.trim(), tone: badge.className, color: getComputedStyle(badge).color,
+    dot: getComputedStyle(dot).backgroundColor, size: dot.offsetWidth,
+    empty: document.querySelector('.asv-empty')?.innerText, text: document.body.innerText,
+  };
+};
+</script></html>
