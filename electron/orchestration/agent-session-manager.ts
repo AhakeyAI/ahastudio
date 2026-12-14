@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { basename } from 'node:path';
-import { BRIEFING_MAX_BYTES, loadBrainPrompt, QUOTE_UNAVAILABLE, type BrainDelivery, type BrainPromptLoader, type BrainQuote, type BrainTurnReport } from '../agent-runtime/brain-prompt.js';
+import { BRIEFING_MAX_BYTES, loadBrainPrompt, QUOTE_UNAVAILABLE, type BrainDelivery, type BrainDistiller, type BrainPromptLoader, type BrainQuote, type BrainTurnReport } from '../agent-runtime/brain-prompt.js';
 import { startTurnClassified } from '../agent-runtime/turn-delivery.js';
 import {
   driverCapabilities, normalizeDriverId, supportedPermission, supportedPolicy, terminalResumeArgs, type AgentDriverCapabilities,
@@ -199,6 +199,8 @@ interface Session {
 
 export interface AgentSessionManagerDependencies {
   brainPrompt?: BrainPromptLoader;
+  /** Active distillation (Project Brain B): a one-time closing check and per-person-turn proposal rounds. */
+  brainDistill?: Pick<BrainDistiller, 'closingNote' | 'closingGiven' | 'resetClosing' | 'personTurn'>;
   launch: (
     sessionId: string, cwd: string, events: AgentSessionEvents,
     options: {
@@ -810,9 +812,12 @@ export class AgentSessionManager {
     // Before the context is compacted, ask once for the lessons that would otherwise be summarized away.
     const occupancy = info.contextUsage?.ratio ?? 0;
     if (occupancy < BRAIN_DISTILL_RESET_RATIO) session.brainDistillAsked = false;
-    const distill = !origin && !display?.commandKind && !briefing && !session.brainDistillAsked && occupancy >= BRAIN_DISTILL_RATIO &&
-      Boolean(this.deps.brainPrompt) && Boolean(session.launchedBrainMcp || session.launchedSwarmMcp || session.launchedWorkstreamId);
+    const proposes = Boolean(this.deps.brainPrompt) && Boolean(session.launchedBrainMcp || session.launchedSwarmMcp || session.launchedWorkstreamId);
+    const distill = !origin && !display?.commandKind && !briefing && !session.brainDistillAsked && occupancy >= BRAIN_DISTILL_RATIO && proposes;
     if (distill) memory += BRAIN_DISTILL_NOTE;
+    // The closing check rides a person turn once per provider context, never a briefing; the host never adds a turn to collect it.
+    const closing = !distill && !origin && !display?.commandKind && !briefing && proposes ? this.deps.brainDistill?.closingNote(info.id) ?? '' : '';
+    if (closing) memory += closing;
     const providerPrompt = rollover ? text + memory
       : (prefix ? prefix + memory + '\n\n' : memory) + text;
     const attachments = input.attachments ?? [];
@@ -841,6 +846,9 @@ export class AgentSessionManager {
     });
     // A synchronous completion may drain the queue before startTurn resolves.
     if (budget) session.brainPending = undefined;
+    // Open the proposal round before dispatch: the model may call BrainPropose before the driver
+    // reports acceptance, and a synchronous completion may already start the next queued turn.
+    const undoRound = !origin && display?.commandKind !== 'compact' ? this.deps.brainDistill?.personTurn(info.id) : undefined;
     this.sessionsChanged();
     const settle = exposure.begin?.();
     const delivery = await startTurnClassified(driver, {
@@ -851,9 +859,12 @@ export class AgentSessionManager {
       ...(input.network !== undefined && input.network !== info.network ? { network: input.network } : {}),
     });
     settle?.(delivery.status !== 'not_accepted');
+    if (delivery.status !== 'not_accepted') {
+      if (distill) session.brainDistillAsked = true;
+      if (distill || closing) this.deps.brainDistill?.closingGiven(info.id);
+    }
     if (delivery.status === 'accepted') {
       correction?.accepted();
-      if (distill) session.brainDistillAsked = true;
       if (loadedBrain) {
         const report = exposure.report;
         const carried = report && (report.included.length || report.withheldTotal) ? { ...report, at: this.now() } : null;
@@ -880,6 +891,7 @@ export class AgentSessionManager {
       });
     } else {
       if (budget && delivery.status === 'not_accepted') session.brainPending = pending;
+      if (delivery.status === 'not_accepted') undoRound?.();
       info.policy = previousPolicy;
       info.permission = previousPermission;
       timeline.endActiveTurn('failed', delivery.reason);
@@ -1636,6 +1648,7 @@ export class AgentSessionManager {
       if (!session.driver.alive) throw new Error(info.error ?? 'The agent closed while starting');
       if (!rejoin && session.generation === generation) {
         this.deps.brainPrompt?.reset?.(info.id);
+        this.deps.brainDistill?.resetClosing(info.id);
         info.brainContext = null;
       }
       const offeredModels = session.driver.models?.() ?? [];
@@ -1737,7 +1750,11 @@ export class AgentSessionManager {
         const turnStatus: 'completed' | 'interrupted' | 'failed' = result.stopReason === 'interrupted'
           ? 'interrupted'
           : (result.stopReason === 'completed' && !result.error) ? 'completed' : 'failed';
-        if (turnStatus === 'completed' && timeline.activeTurn?.commandKind === 'compact') session.brainPending = 'compact';
+        if (turnStatus === 'completed' && timeline.activeTurn?.commandKind === 'compact') {
+          session.brainPending = 'compact';
+          // The summary may drop the closing check; offer it again after the briefing turn.
+          this.deps.brainDistill?.resetClosing(info.id);
+        }
         timeline.completeTurn({
           turnId: result.turnId, stopReason: result.stopReason, usage: result.usage, error: result.error,
           status: turnStatus,

@@ -1160,6 +1160,8 @@ export interface OrchestrationSettings {
   workstreamsEnabled?: false;
   /** Project Brain: models may propose updates to confirmed entries (default off; read at startup). */
   brainChangeProposals?: true;
+  /** Project Brain: closing checks, task-completion hints and Swarm findings ask models to propose (default off; read at startup). */
+  brainDistillation?: true;
 }
 
 export interface PermissionPolicySettings {

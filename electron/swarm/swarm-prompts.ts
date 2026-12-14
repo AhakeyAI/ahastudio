@@ -16,7 +16,7 @@ export function formatPostsForPrompt(posts: readonly SwarmPost[]): string {
  * The only rules a member gets in prose (§5); everything enforceable is enforced by the host
  * (permissions, single-writer worktrees), so this stays short.
  */
-export function buildMemberPreamble(session: SwarmSession, member: SwarmMember, roster: readonly SwarmMember[], autonomous = false): string {
+export function buildMemberPreamble(session: SwarmSession, member: SwarmMember, roster: readonly SwarmMember[], autonomous = false, findings = ''): string {
   const team = roster.map((m) => `- @${m.name} (${m.cliId}${m.readOnly ? ', read-only' : ''}${m.channels.length ? `, #${m.channels.join(' #')}` : ''})`);
   return [
     `You are @${member.name}, a member of the AhaStudio Swarm "${session.title}".`,
@@ -32,6 +32,7 @@ export function buildMemberPreamble(session: SwarmSession, member: SwarmMember, 
     '- The shared board is the only channel. Talk with the `post_message` tool: `@name` wakes that teammate, `@coordinator` wakes the coordinator, `#12` cites post 12. `read_board` shows history.',
     '- Work directly with teammates (e.g. ask @verifier to check your change, fix what it reports). Escalate to @coordinator only for scope or priority decisions.',
     '- When a piece of work is finished, post a message that starts with `[done]` and says what changed and how you checked it. Ending a turn without posting tells the coordinator you went silent.',
+    ...(findings ? [findings] : []),
     ...(member.readOnly ? [] : [
       '- Leave your changes uncommitted in your worktree. Never run git commit, reset, rebase, checkout, merge or push, and never touch other worktrees: the person reviews your diff in the right panel\'s Changes / Worktrees tabs and commits or merges it by hand.',
     ]),

@@ -22,7 +22,7 @@ export async function dispatchWorkstreamTool(
     case 'CreateTask': return { task: service.createTask(caller, args) };
     case 'ListTasks': return service.listTasks(caller, args);
     case 'ReadTask': return { task: service.readTask(caller, args) };
-    case 'UpdateTask': return { task: service.updateTask(caller, args) };
+    case 'UpdateTask': return service.updateTaskReply(caller, args);
     case 'DeleteTask': return service.deleteTask(caller, args);
     case 'SpawnAgent': return service.spawnAgent(caller, args);
     case 'ListAgents': return service.listAgents(caller, args);

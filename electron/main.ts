@@ -425,8 +425,12 @@ app.whenReady().then(async () => {
   }
   // Both services are constructed before their shared session resolver. Delivery starts after wiring.
   const brainPrompt: import('./agent-runtime/brain-prompt.js').BrainPromptLoader = request => brain.prompt(request);
+  const { BrainDistillation } = await import('./project-brain/distillation.js');
+  // Read at startup like brainChangeProposals: hints already sent to a running model cannot be taken back.
+  const brainDistill = swarmSettings().brainDistillation === true ? new BrainDistillation() : undefined;
   const workstreamService = workstreamStore ? new WorkstreamService({
     brainPrompt,
+    ...(brainDistill ? { brainDistill } : {}),
     store: workstreamStore,
     wakeQueue: systemWakes,
     endpointUrl: () => (controlPlane.listening ? controlPlane.url('workstream') : ''),
@@ -517,6 +521,7 @@ app.whenReady().then(async () => {
   }
   const swarmService = new SwarmService({
     brainPrompt,
+    ...(brainDistill ? { brainDistill } : {}),
     store: swarmStore,
     launchDriver: withBrainApproval(createSwarmDriverLauncher({ userDataDir: app.getPath('userData'), mcpServerPath: agentMcpServerPath, nodePath: resolveBinaryFromPath('node') ?? 'node' })),
     endpointUrl: () => controlPlane.url('swarm'),
@@ -533,7 +538,7 @@ app.whenReady().then(async () => {
     root: join(app.getPath('userData'), 'project-brain'), sessions: { list: () => agentSessions.list() },
     swarm: swarmStore, secrets: () => agentTokens.redactionSecrets(),
   };
-  const brain = createBrainMcp(brainDeps, workstreamService ?? undefined);
+  const brain = createBrainMcp(brainDeps, workstreamService ?? undefined, brainDistill);
   brainPrompt.correction = brain.prompt.correction;
   brainPrompt.reset = brain.prompt.reset;
   controlPlane.mount(brain.extend(swarmControlMount(swarmService)));
@@ -646,11 +651,12 @@ app.whenReady().then(async () => {
   if (sessionStorage.ensureWorkstreamsDir) mkdirSync(join(app.getPath('userData'), 'workstreams'), { recursive: true });
   const agentSessions = new AgentSessionManager({
     brainPrompt,
+    ...(brainDistill ? { brainDistill } : {}),
     launch: (sessionId, cwd, events, options) => driverRegistry.launch(sessionId, cwd, events, options),
     agentPermissions: () => getAgentPermissions(),
     isRoot: () => typeof process.getuid === 'function' && process.getuid() === 0,
     swarmInstructions: (_sessionId, swarmId) =>
-      buildSwarmCoordinatorInstructions(swarmService.requireSession(swarmId), swarmAvailableClis()),
+      buildSwarmCoordinatorInstructions(swarmService.requireSession(swarmId), swarmAvailableClis(), swarmService.brainFindings),
     // One idle signal for Swarm coordinators and Workstream Orchestrators, routed by who owns the session.
     onSessionIdle: (sessionId) => {
       const workstreamId = workstreamOfSession(sessionId);
