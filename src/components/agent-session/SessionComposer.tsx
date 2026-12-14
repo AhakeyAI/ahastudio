@@ -337,6 +337,8 @@ export interface ComposerHandle {
   appendBlock: (text: string) => void;
   /** Briefly rings the composer with a soft accent glow (static highlight under reduced motion). */
   pulse: () => void;
+  /** Sends the draft as Enter would, after any text appended in the same tick has rendered. */
+  submit: () => void;
 }
 
 export interface ComposerQueue {
@@ -461,6 +463,7 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
   const [modelPickerOpen, setModelPickerOpen] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [pulsing, setPulsing] = useState(0);
+  const [submitRequest, setSubmitRequest] = useState(0);
   const [overflowOpen, setOverflowOpen] = useState(false);
   const [composerWidth, setComposerWidth] = useState(0);
   const composerRef = useRef<HTMLDivElement>(null);
@@ -487,6 +490,7 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
   }, [activateTrigger]);
 
   useImperativeHandle(props.handleRef, () => ({
+    submit: () => setSubmitRequest((count) => count + 1),
     fill: (text: string) => {
       setDraft(text);
       resetTrigger(null);
@@ -1038,6 +1042,16 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
       if (freshContext) slash?.onDisarmFreshSession();
     }
   };
+
+  // Runs after the render that carries any text appended together with the request; a request made
+  // while the previous message is still going out waits for it instead of being dropped.
+  const handledSubmitRef = useRef(0);
+  useEffect(() => {
+    if (submitRequest === handledSubmitRef.current || props.sending) return;
+    handledSubmitRef.current = submitRequest;
+    void send();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [submitRequest, props.sending]);
 
   const [queueBusy, setQueueBusy] = useState(false);
   const draftRef = useRef(draft);

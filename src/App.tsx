@@ -3,6 +3,7 @@ import { Mic, MicOff, RotateCw, Settings, Volume2, VolumeX } from 'lucide-react'
 import { LocalTerminalWorkspace } from './components/LocalTerminalWorkspace';
 import { OrchestrationPersistenceBanner } from './components/OrchestrationPersistenceBanner';
 import { EmbeddedSettingsView } from './components/EmbeddedSettingsView';
+import { VoiceButtonHud } from './components/VoiceButtonHud';
 import type { VoiceLockController } from './components/VoiceInputSettingsPanel';
 import { formatShortcut, Tooltip, TooltipContent, TooltipTrigger } from './components/ui';
 import { composerTargets } from './lib/composer-targets';
@@ -11,6 +12,8 @@ import type { SettingsSection } from './types';
 import { useAsr } from './hooks/useAsr';
 import { useSpacebarMute } from './hooks/useSpacebarMute';
 import { useStageWindows } from './hooks/useStageWindows';
+import { useVoiceButton } from './hooks/useVoiceButton';
+import type { VoiceButtonMode } from './lib/voice-button-modes';
 import { useVoiceLock } from './hooks/useVoiceLock';
 import { useVoiceInputPreferences } from './hooks/useVoiceInputPreferences';
 
@@ -41,6 +44,12 @@ export function App() {
 
   const speakingRef = useRef(false);
   const { preferences } = useVoiceInputPreferences();
+  const voiceButtonModeRef = useRef<VoiceButtonMode>('idle');
+  const callAutoSendRef = useRef(preferences.voiceButtonCallAutoSend);
+  callAutoSendRef.current = preferences.voiceButtonCallAutoSend;
+  // Transcripts still being polished / written; a push-to-talk send waits for them.
+  const pendingDeliveriesRef = useRef(new Set<Promise<void>>());
+  const pttTerminalWritesRef = useRef(0);
   const voiceLock = useVoiceLock({
     muted: micMuted,
     setMuted: setMicMuted,
@@ -109,11 +118,14 @@ export function App() {
         } catch { /* fall back to raw ASR transcript */ }
       }
       const target = activeRef.current;
-      // A conversation tab gets the text in its composer for review; it is never sent automatically.
+      // Dictation lands in the composer for review and is never sent automatically, except in the
+      // hardware voice button's call mode, which the person started to talk to the agent hands-free.
+      const autoSend = callAutoSendRef.current && voiceButtonModeRef.current === 'call';
       if (targetConversationId && target?.id === targetConversationId) {
         const composer = composerTargets.get(targetConversationId);
         if (composer) {
           composer.append(textToSend);
+          if (autoSend) composer.submit?.();
           return;
         }
       }
@@ -121,7 +133,8 @@ export function App() {
         toast.info(`语音识别：${textToSend}`);
         return;
       }
-      const res = await window.vibeMeet.shellPty.input(`local-${targetPaneId}`, textToSend);
+      if (voiceButtonModeRef.current === 'ptt') pttTerminalWritesRef.current += 1;
+      const res = await window.vibeMeet.shellPty.input(`local-${targetPaneId}`, autoSend ? `${textToSend}\r` : textToSend);
       if (!res.ok) {
         toast.error(res.error ?? '无法写入当前终端');
       }
@@ -140,7 +153,47 @@ export function App() {
       toast.info('声纹未匹配，已过滤此段语音');
     },
     onTranscript: (text) => {
-      void handleTranscript(text);
+      const delivery = handleTranscript(text);
+      pendingDeliveriesRef.current.add(delivery);
+      void delivery.finally(() => pendingDeliveriesRef.current.delete(delivery));
+    },
+  });
+
+  const flushSegmentRef = useRef(asr.flushSegment);
+  flushSegmentRef.current = asr.flushSegment;
+  // Push-to-talk release: close the sentence still being spoken, wait for its text to land, then
+  // send it the way Enter would.
+  const sendVoiceMessage = useCallback(async () => {
+    await flushSegmentRef.current();
+    await Promise.allSettled([...pendingDeliveriesRef.current]);
+    const target = activeRef.current;
+    if (target?.type === 'agent-session') {
+      composerTargets.get(target.id)?.submit?.();
+    } else if (target?.type === 'terminal' && pttTerminalWritesRef.current > 0) {
+      await window.vibeMeet.shellPty.input(`local-${target.activeLeafId ?? target.id}`, '\r');
+    }
+  }, []);
+
+  const interruptActive = useCallback(() => {
+    const target = activeRef.current;
+    if (target?.type === 'agent-session') {
+      composerTargets.get(target.id)?.interrupt?.();
+    } else if (target?.type === 'terminal') {
+      // Esc stops the reply in the Claude Code / Codex CLIs without exiting them.
+      void window.vibeMeet.shellPty.input(`local-${target.activeLeafId ?? target.id}`, '\u001b');
+    }
+  }, []);
+
+  const voiceButton = useVoiceButton({
+    micEnabled,
+    micMuted,
+    setMicEnabled,
+    setMicMuted,
+    send: sendVoiceMessage,
+    interrupt: interruptActive,
+    onModeChange: (mode) => {
+      voiceButtonModeRef.current = mode;
+      if (mode === 'ptt') pttTerminalWritesRef.current = 0;
     },
   });
 
@@ -294,6 +347,7 @@ export function App() {
   return (
     <>
       <OrchestrationPersistenceBanner />
+      <VoiceButtonHud status={voiceButton} callAutoSend={preferences.voiceButtonCallAutoSend} />
       <LocalTerminalWorkspace
         sidebarFooter={sidebarFooter}
         toolbarExtra={toolbarExtra}

@@ -46,6 +46,8 @@ export interface Settings {
   voicePolishApiKeyEncrypted?: string;
   voicePolishBaseUrl?: string;
   voicePolishModel?: string;
+  /** Absent means on: the voice button's call mode sends each recognized sentence. */
+  voiceButtonCallAutoSend?: boolean;
   handheldMode?: 'auto' | 'desktop' | 'handheld';
   xfyunAsr?: XfyunAsrCredentials;
   xfyunAsrEncrypted?: string;

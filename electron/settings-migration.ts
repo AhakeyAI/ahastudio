@@ -32,6 +32,7 @@ export function migrateSettings(raw: LegacySettings): { settings: Settings; chan
   if (raw.voiceLockEnabled !== undefined) settings.voiceLockEnabled = raw.voiceLockEnabled;
   if (raw.voicePrint !== undefined) settings.voicePrint = raw.voicePrint;
   if (raw.voicePolishEnabled !== undefined) settings.voicePolishEnabled = raw.voicePolishEnabled;
+  if (raw.voiceButtonCallAutoSend !== undefined) settings.voiceButtonCallAutoSend = raw.voiceButtonCallAutoSend;
   if (raw.handheldMode !== undefined) settings.handheldMode = raw.handheldMode;
   if (raw.xfyunAsr !== undefined) settings.xfyunAsr = raw.xfyunAsr;
   if (raw.xfyunAsrEncrypted !== undefined) settings.xfyunAsrEncrypted = raw.xfyunAsrEncrypted;
