@@ -528,9 +528,9 @@ export function LocalTerminalWorkspace({
     };
   }, [changeRightTab, toggleRightPanel, openAgentInStage]);
 
-  useEffect(() => onOpenBrain(({ entryId }) => {
+  useEffect(() => onOpenBrain(({ entryId, filter }) => {
     navNonceRef.current += 1;
-    setBrainRequest({ ...(entryId ? { entryId } : {}), nonce: navNonceRef.current });
+    setBrainRequest({ ...(entryId ? { entryId } : {}), ...(filter ? { filter } : {}), nonce: navNonceRef.current });
     changeRightTab('memory');
     toggleRightPanel(true);
   }), [changeRightTab, toggleRightPanel]);

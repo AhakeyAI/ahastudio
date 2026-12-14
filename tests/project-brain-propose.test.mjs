@@ -1,0 +1,175 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { git, makeRepo, startMcp, tmpDir } from './helpers/workstream-harness.mjs'
+import { BrainCommands } from '../dist-electron/project-brain/commands.js'
+import { BrainProjects } from '../dist-electron/project-brain/projects.js'
+import { createBrainMcp, withBrainApproval } from '../dist-electron/project-brain-mcp.js'
+import { AgentControlPlaneServer } from '../dist-electron/agent-runtime/control-plane.js'
+import { swarmControlMount } from '../dist-electron/swarm/swarm-http.js'
+import { workstreamControlMount } from '../dist-electron/workstream/workstream-http.js'
+
+async function setup(t, { attach = true } = {}) {
+  const dir = tmpDir(t, 'brain-propose-')
+  const cwd = makeRepo(dir, { 'a.ts': 'export const auto = true\n' })
+  const root = join(dir, 'knowledge')
+  const head = git(cwd, 'rev-parse', 'HEAD')
+  let now = 1000
+  const options = { secrets: () => ['hunter2-super-secret-value'], clock: () => ++now }
+  const projects = new BrainProjects(root, options)
+  const callers = {
+    task: { role: 'task-agent', agentId: 'a', workstreamId: 'ws', taskId: 'TASK-1', handle: 'dev' },
+    wsmember: { role: 'swarm-member', agentId: 'm', workstreamId: 'ws', taskId: 'TASK-1', handle: 'mem', swarmSessionId: 'sw', swarmMemberId: 'm' },
+  }
+  const ws = {
+    authenticate: token => callers[token] ?? null,
+    context: () => ({ tools: [], toolDefs: [], errorFormat: 'json' }),
+    store: {
+      isWorkstreamReadOnly: () => false, getWorkstream: () => null,
+      getAgent: (_, key) => key === 'm' ? { ...callers.wsmember, id: 'm', cwd } : key === 'a' ? { ...callers.task, id: 'a', cwd } : null,
+    },
+  }
+  const swarm = {
+    authenticate: token => token === 'member' ? { role: 'member', swarmId: 'sw', memberId: 'm' } :
+      token === 'lobby' ? { role: 'lobby', sessionId: 's' } :
+      token === 'lobby2' ? { role: 'lobby', sessionId: 's2' } : null,
+    getMember: () => ({ id: 'm', swarmId: 'sw', cwd }), ownerOf: () => 'ws', isSessionReadOnly: () => false,
+  }
+  const sessions = [{ id: 's', cwd }, { id: 's2', cwd }]
+  const brain = createBrainMcp({ root, secrets: options.secrets, sessions: { list: () => sessions }, swarm }, ws)
+  const changes = []
+  if (attach) brain.attachWriter(projects, id => changes.push(id))
+  const server = new AgentControlPlaneServer()
+  server.mount(brain.extend(swarmControlMount(swarm)))
+  server.mount(brain.extend(workstreamControlMount(ws)))
+  await server.listen()
+  t.after(() => server.close())
+  const client = (plane, token) => {
+    const c = startMcp({ url: server.url(plane), token })
+    t.after(() => c.close())
+    return c
+  }
+  const entries = async () => (await projects.open(cwd, false))?.reviewList() ?? []
+  const person = async () => ({ origin: 'person', role: 'direct', projectId: (await projects.open(cwd, false)).id, sessionId: 'host', submittedAt: ++now })
+  return { dir, cwd, root, head, projects, options, brain, client, entries, person, changes, sessions }
+}
+const idea = (title, extra = {}) => ({ kind: 'decision', title, body: '因为 ' + title, ...extra })
+
+test('propose: a person-driven conversation files a pending candidate that never takes effect by itself', async t => {
+  const h = await setup(t)
+  const lobby = h.client('swarm', 'lobby')
+  assert.ok((await lobby.tools()).includes('BrainPropose'))
+  const result = await lobby.call('BrainPropose', idea('Auto 模式需本人确认'))
+  assert.equal(result.status, 'pending')
+  assert.match(result.notice, /等待本人/)
+  const [entry] = await h.entries()
+  assert.equal(entry.id, result.id)
+  assert.equal(entry.status, 'pending')
+  assert.equal(entry.proposedBy, 'agent:session:s')
+  assert.equal(entry.sourceType, 'agent')
+  assert.deepEqual([entry.hardConstraint, entry.alwaysOn, entry.priority], [false, false, 0])
+  assert.equal(h.changes.length, 1)
+  // Pending rows are invisible to every reader until the person approves.
+  assert.deepEqual((await lobby.call('BrainQuery', { id: entry.id })).items, [])
+  const commands = new BrainCommands(h.projects, h.options, async () => [])
+  const overview = await commands.overview(() => ({ sessionId: 's', role: 'direct', cwd: h.cwd }))
+  assert.equal(overview.items[0].proposedBy, '对话模型')
+  assert.match(overview.items[0].card.source, /模型提议 · 对话模型/)
+  const store = await h.projects.open(h.cwd, false)
+  store.change(await h.person(), { action: 'approve', id: entry.id, revision: 1 })
+  assert.equal((await lobby.call('BrainQuery', { id: entry.id })).items.length, 1)
+})
+
+test('propose: Swarm members and Workstream swarm-member callers stay read-only', async t => {
+  const h = await setup(t)
+  for (const [plane, token] of [['swarm', 'member'], ['workstream', 'wsmember']]) {
+    const c = h.client(plane, token)
+    const tools = await c.tools()
+    assert.ok(tools.includes('BrainQuery'), token)
+    assert.ok(!tools.includes('BrainPropose'), token)
+    assert.equal((await c.call('BrainPropose', idea('成员想写入'))).status, 'unavailable', token)
+  }
+  assert.deepEqual(await h.entries(), [])
+  assert.equal(h.changes.length, 0)
+})
+
+test('propose: Workstream task agents propose under their own identity', async t => {
+  const h = await setup(t)
+  const task = h.client('workstream', 'task')
+  assert.ok((await task.tools()).includes('BrainPropose'))
+  const result = await task.call('BrainPropose', idea('Parser 用流式解析'))
+  assert.equal(result.status, 'pending')
+  const [entry] = await h.entries()
+  assert.equal(entry.proposedBy, 'agent:task:ws/a')
+  assert.equal(entry.sourceId, '子代理 @dev · TASK-1')
+})
+
+test('propose: unattached hosts do not list or accept proposals', async t => {
+  const h = await setup(t, { attach: false })
+  const lobby = h.client('swarm', 'lobby')
+  assert.ok(!(await lobby.tools()).includes('BrainPropose'))
+  assert.equal((await lobby.call('BrainPropose', idea('x'))).status, 'unavailable')
+})
+
+test('propose: duplicates, rejected titles and the per-proposer limit', async t => {
+  const h = await setup(t)
+  const lobby = h.client('swarm', 'lobby')
+  const first = await lobby.call('BrainPropose', idea('Use pnpm'))
+  const again = await lobby.call('BrainPropose', idea(' use  PNPM! ', { body: 'different' }))
+  assert.equal(again.status, 'duplicate')
+  assert.equal(again.id, first.id)
+  const store = await h.projects.open(h.cwd, false)
+  store.change(await h.person(), { action: 'reject', id: first.id, revision: 1 })
+  const rejected = await lobby.call('BrainPropose', idea('Use pnpm'))
+  assert.equal(rejected.status, 'duplicate')
+  assert.match(rejected.notice, /驳回/)
+  for (let i = 0; i < 5; i++) assert.equal((await lobby.call('BrainPropose', idea('规则 ' + i))).status, 'pending')
+  const limited = await lobby.call('BrainPropose', idea('规则 6'))
+  assert.equal(limited.status, 'limit')
+  // Another proposer has its own allowance.
+  assert.equal((await h.client('swarm', 'lobby2').call('BrainPropose', idea('规则 6'))).status, 'pending')
+  assert.equal((await h.entries()).filter(e => e.status === 'pending').length, 6)
+})
+
+test('propose: evidence must verify in the current checkout and arguments stay strict', async t => {
+  const h = await setup(t)
+  const lobby = h.client('swarm', 'lobby')
+  const ok = await lobby.call('BrainPropose', idea('auto 标志位置', { kind: 'pointer', evidence: [{ path: 'a.ts', symbol: 'auto' }] }))
+  assert.equal(ok.status, 'pending')
+  const entry = (await h.entries()).find(e => e.id === ok.id)
+  assert.deepEqual(entry.evidenceRefs, [{ commit: h.head, path: 'a.ts', symbol: 'auto' }])
+  const cases = [
+    [idea('缺文件', { evidence: [{ path: 'missing.ts' }] }), 'evidence'],
+    [idea('缺符号', { evidence: [{ path: 'a.ts', symbol: 'nothere' }] }), 'evidence'],
+    [idea('坏路径', { evidence: [{ path: '../a.ts' }] }), 'invalid'],
+    [idea('无依据指针', { kind: 'pointer' }), 'invalid'],
+    [idea('自评优先级', { priority: 100 }), 'invalid'],
+    [idea('自我批准', { status: 'confirmed' }), 'invalid'],
+    [idea('任务范围', { scope: 'task' }), 'invalid'],
+    [idea('含凭据', { body: 'token = hunter2-super-secret-value' }), 'rejected'],
+  ]
+  for (const [args, status] of cases) assert.equal((await lobby.call('BrainPropose', args)).status, status, args.title)
+  writeFileSync(join(h.cwd, 'a.ts'), 'export const other = 1\n')
+  assert.equal((await lobby.call('BrainPropose', idea('已改文件', { evidence: [{ path: 'a.ts' }] }))).status, 'evidence')
+  const branch = await lobby.call('BrainPropose', idea('分支规则', { scope: 'branch' }))
+  assert.equal(branch.status, 'pending')
+  assert.ok((await h.entries()).find(e => e.id === branch.id).scope.branch)
+  assert.equal((await h.entries()).length, 2)
+})
+
+test('propose: a closed conversation cannot propose', async t => {
+  const h = await setup(t)
+  const lobby = h.client('swarm', 'lobby')
+  h.sessions[0].status = 'closed'
+  assert.ok(!(await lobby.tools()).includes('BrainPropose'))
+  assert.equal((await lobby.call('BrainPropose', idea('关闭后'))).status, 'unavailable')
+  assert.deepEqual(await h.entries(), [])
+})
+
+test('propose: only proposing launchers pre-approve BrainPropose', () => {
+  const read = withBrainApproval(spec => spec.approvedTools)({ approvedTools: ['x'] })
+  const write = withBrainApproval(spec => spec.approvedTools, { propose: true })({ approvedTools: ['x'] })
+  assert.deepEqual(read, ['x', 'BrainQuery'])
+  assert.deepEqual(write, ['x', 'BrainQuery', 'BrainPropose'])
+})

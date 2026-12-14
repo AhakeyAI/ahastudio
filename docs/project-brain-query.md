@@ -3,7 +3,7 @@
 ## 使用范围
 
 - 本人继续在主会话使用 `/brain` 管理候选、确认、纠正和撤销。模型只能读取已确认且当前适用的条目。
-- 桌面端在已有的 Workstream、Swarm MCP 上提供 `BrainQuery`。不另启服务，不开启自动组队，不给 PTY 或未挂载 MCP 的会话增加工具。
+- 桌面端在已有的 Workstream、Swarm MCP 上提供 `BrainQuery`，并向可提议的调用者提供 `BrainPropose`（见文末）。不另启服务，不开启自动组队，不给 PTY 或未挂载 MCP 的会话增加工具。
 - 查询时重新解析当前会话、任务、工作目录与仓库身份。工作树共享项目知识，各自核验文件状态。同名任务以所属 Workstream 区分。旧的裸任务号需要匹配的任务证据，缺失时请本人重新设置作用域。
 - Orchestrator 主动按关键词或 ID 查询时可以查所属 Workstream 的任务记忆，仍须满足平台、分支和证据条件。自动索引和普通成员只匹配当前任务。
 
@@ -64,3 +64,12 @@
 - `{ kind: 'rollover', remainingBytes }` 的上限为 512 字节且不得超过剩余空间。先保留原简报必需段和截断提示。返回值包含分隔换行，不需要额外添加。
 - 项目级硬约束和常驻条目按优先级、修订时间和 ID 排序。普通条目依次按不同关键词命中数、相对路径共同前缀段数和 ID 排序。中文保留独立单字和相邻双字，英文忽略大小写。保留单字母与 `TASK-7` 等完整代号，任务作用域中的内部工作流 ID 不参与匹配。显式搜索必须命中关键词。
 - 每行是 ID、类型、短标题、作用域组成的 JSON 数组。跳过放不下的整行。无可用条目时返回空串。没有查询工具的会话不在标题中提示 `BrainQuery`。
+
+## 模型提议候选（BrainPropose）
+
+- 只在已挂载 Workstream 或 Swarm MCP 的会话中提供：Orchestrator、开启 `swarmAutoTeam` 后的 Direct 对话（lobby / coordinator）、Workstream 任务子 Agent。Swarm 成员、listener 和未挂载 MCP 的会话看不到这个工具，调用返回 `unavailable`。宿主挂载写入通道之前也不列出。
+- 提议人由宿主按令牌解析（`agent:orchestrator:<会话>`、`agent:session:<会话>`、`agent:task:<工作流>/<Agent>`），不接受参数中的身份。卡片来源显示“模型提议 · Orchestrator / 对话模型 / 子代理 @handle · TASK-n”。
+- 参数严格校验：`kind`、`title`（≤120 字）、`body`（≤2000 字），可选 `evidence`（≤5 条，仓库相对路径，`commit` 默认 HEAD，`symbol` 必须在当前文件中）、`scope`（`project`/`branch`/`task`/`platform`，取自提议人自己的上下文）、`tags`（≤5）。不能设置硬约束、常驻、优先级或状态。
+- 写入前在提议人的工作树中核验证据，未通过返回 `evidence`。疑似凭据返回 `rejected`。标题归一化后与任何未被取代的条目同名时返回 `duplicate`，包括本人驳回或撤销过的条目。每个提议人最多 5 条候选同时待审，超出返回 `limit`。
+- 新条目一律是 `pending`，只有本人能批准。批准沿用 `/brain approve` 和面板按钮的同一身份检查，要求本人提交晚于提议时间。
+- 写入后宿主发出 `project-brain:changed`。对话输入框上方显示“××提议了 N 条项目记忆候选”；已确认记忆的依据变化时显示“N 条已确认记忆的依据已变化”。点“去审核 / 去复核”打开右侧记忆面板的对应队列，点 × 暂时隐藏，有新条目或新修订时再出现。隐藏状态只在内存里保留，不写入磁盘。

@@ -50,3 +50,21 @@
 :is(.brain-receipt, .brain-panel) .brain-actions.is-secondary button { font-size: 11px; padding: 2px 7px; color: var(--workspace-muted); background: transparent; }
 .brain-receipt label.brain-batch-item { align-items: flex-start; }
 .brain-receipt label.brain-batch-item > input { margin-top: 3px; }
+
+.brain-notices { display: grid; gap: 6px; margin: 0 0 8px; }
+.brain-notice {
+  display: flex; align-items: center; gap: 10px; padding: 8px 10px;
+  border: 1px solid var(--workspace-line); border-left: 3px solid var(--warn);
+  border-radius: 8px; background: var(--workspace-bg); font-size: 12px;
+}
+.brain-notice.is-review { border-left-color: var(--danger); }
+.brain-notice > svg { flex-shrink: 0; color: var(--warn); }
+.brain-notice.is-review > svg { color: var(--danger); }
+.brain-notice-text { display: grid; gap: 2px; min-width: 0; flex: 1; }
+.brain-notice-text strong { color: var(--workspace-ink-strong); font-weight: 600; }
+.brain-notice-text span { color: var(--workspace-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.brain-notice button { cursor: pointer; color: inherit; background: var(--workspace-bg); border: 1px solid var(--workspace-line); border-radius: 6px; }
+.brain-notice-go { padding: 3px 10px; color: var(--workspace-ink-strong); white-space: nowrap; }
+.brain-notice-go:hover { border-color: currentColor; }
+.brain-notice-close { display: inline-flex; padding: 3px; border-color: transparent !important; background: transparent !important; color: var(--workspace-muted); }
+.brain-notice-close:hover { color: var(--workspace-ink-strong); }
