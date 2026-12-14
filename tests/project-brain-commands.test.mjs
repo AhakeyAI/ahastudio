@@ -683,3 +683,39 @@ test('UX: rewrite changes title and body in one revision, in a project and in th
   const rewritten = await run('me rewrite ' + mine.card.id + ' 回答一律用中文 | 代码注释用英文')
   assert.deepEqual([rewritten.card.title, rewritten.card.body, rewritten.card.scope], ['回答一律用中文', '代码注释用英文', '所有项目'])
 })
+
+test('seed quality: written decisions first, commit reasons instead of bare subjects, routine commits skipped', async t => {
+  const { cwd, git } = fixture(t)
+  const commit = (file, text, ...message) => {
+    writeFileSync(join(cwd, file), text)
+    git('add', file)
+    git('commit', '-q', ...message.flatMap(part => ['-m', part]))
+  }
+  commit('docs/adr-design.md', [
+    '# 设计', '', '决策：保持人工确认，避免错误提交。', '- **取舍**：先做本地存储，暂不引入 SQLite。',
+    '否决：自动合并分支，因为会绕过评审。', '理由：第四条不应被收录，因为每份文档最多三条。', '决策：见 AGENTS.md 的通用规则。',
+  ].join('\n'), 'docs: record decisions')
+  commit('b.ts', 'export const b = 1\n', 'fix(export): write to a per-run directory',
+    'Concurrent exports overwrote each other in the shared temp file.', 'Co-Authored-By: Someone <s@example.test>')
+  commit('c.ts', 'export const c = 1\n', 'chore: bump deps')
+  commit('d.ts', 'export const d = 1\n', 'feat(ui): compact toolbar')
+  // A merge with no body of its own speaks through the branch it merged.
+  git('checkout', '-q', '-b', 'side')
+  commit('e.ts', 'export const e = 1\n', 'feat(cache): bounded LRU', 'Unbounded growth exhausted memory on long sessions.')
+  git('checkout', '-q', '-')
+  git('merge', '-q', '--no-ff', 'side', '-m', 'merge(cache): bounded LRU')
+
+  const { items, skipped } = await collectSeeds(cwd, [], [])
+  const docs = items.filter(item => item.sourceType === 'document')
+  assert.deepEqual(docs.map(item => item.title), ['保持人工确认，避免错误提交。', '先做本地存储，暂不引入 SQLite。', '自动合并分支，因为会绕过评审。'])
+  assert.match(docs[1].body, /^- \*\*取舍\*\*：先做本地存储，暂不引入 SQLite。\n出自 docs\/adr-design\.md$/)
+  assert.deepEqual(items.slice(0, 3).map(item => item.sourceType), ['document', 'document', 'document'])
+  const lead = title => items.find(item => item.sourceType === 'git' && item.title === title)
+  assert.equal(lead('fix(export): write to a per-run directory').body, 'Concurrent exports overwrote each other in the shared temp file.')
+  assert.equal(lead('merge(cache): bounded LRU').body, 'Unbounded growth exhausted memory on long sessions.')
+  assert.equal(lead('feat(ui): compact toolbar').body, '历史变更线索 · feat(ui): compact toolbar')
+  assert.equal(lead('chore: bump deps'), undefined)
+  assert.ok(skipped >= 1)
+  assert.ok(!JSON.stringify(items).includes('Co-Authored-By'))
+  assert.ok(items.every(item => item.evidenceRefs.length === 1 && !item.hardConstraint && !item.alwaysOn))
+})
