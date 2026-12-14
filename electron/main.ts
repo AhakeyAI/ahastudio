@@ -350,7 +350,7 @@ app.whenReady().then(async () => {
   // U2: one loopback control-plane endpoint, one token table and one MCP server for every agent.
   const controlPlane = new AgentControlPlaneServer();
   const agentTokens = new AgentTokenTable();
-  const { BRAIN_QUERY, createBrainMcp, withBrainApproval } = await import('./project-brain-mcp.js');
+  const { BRAIN_PROPOSE, BRAIN_QUERY, createBrainMcp, withBrainApproval } = await import('./project-brain-mcp.js');
   const { createSwarmDriverLauncher } = await import('./swarm/swarm-drivers.js');
   const { SWARM_TOOL_NAMES } = await import('./swarm/swarm-permissions.js');
   const { SwarmCoordinatorWakes, buildSwarmCoordinatorInstructions, buildSwarmLobbyInstructions } = await import('./swarm/swarm-coordinator.js');
@@ -437,7 +437,7 @@ app.whenReady().then(async () => {
     deliverOrchestratorWake: async ({ sessionId, prompt }) => (workstreamSessions
       ? workstreamSessions.wake(sessionId, prompt)
       : { status: 'not_accepted', reason: 'Orchestrator 会话尚未就绪' }),
-    launchDriver: withBrainApproval(createWorkstreamDriverLauncher({ userDataDir: app.getPath('userData'), mcpServerPath: agentMcpServerPath, nodePath: resolveBinaryFromPath('node') ?? 'node' })),
+    launchDriver: withBrainApproval(createWorkstreamDriverLauncher({ userDataDir: app.getPath('userData'), mcpServerPath: agentMcpServerPath, nodePath: resolveBinaryFromPath('node') ?? 'node' }), { propose: true }),
     availableClis: swarmAvailableClis,
     onAgentTimelinePatch: (change) => {
       for (const listener of workstreamTimelineListeners) listener(change);
@@ -562,7 +562,7 @@ app.whenReady().then(async () => {
     return {
       serverPath: agentMcpServerPath, command: node, args: [agentMcpServerPath],
       env: agentMcpEnv(credentials),
-      requiredTool: 'CreateTask', approvedTools: [...WORKSTREAM_TOOL_NAMES, BRAIN_QUERY], secrets: [credentials.token],
+      requiredTool: 'CreateTask', approvedTools: [...WORKSTREAM_TOOL_NAMES, BRAIN_QUERY, BRAIN_PROPOSE], secrets: [credentials.token],
     };
   };
   // One token per main conversation: lobby until a Swarm binds it, then that Swarm's coordinator.
@@ -573,7 +573,7 @@ app.whenReady().then(async () => {
     return {
       serverPath: agentMcpServerPath, command: node, args: [agentMcpServerPath],
       env: agentMcpEnv(credentials),
-      requiredTool: 'start_swarm', approvedTools: ['start_swarm', ...SWARM_TOOL_NAMES, BRAIN_QUERY], secrets: [credentials.token],
+      requiredTool: 'start_swarm', approvedTools: ['start_swarm', ...SWARM_TOOL_NAMES, BRAIN_QUERY, BRAIN_PROPOSE], secrets: [credentials.token],
     };
   };
   const swarmIdleSweep = setInterval(() => {
@@ -885,6 +885,12 @@ app.whenReady().then(async () => {
       brain.reader.corrections.invalidate(change);
       agentSessions.invalidateBrainQuotes(change);
     });
+  // Model proposals only add pending rows: list views reload, receipts and quotes stay valid.
+  brain.attachWriter(brainProjects, () => {
+    brain.reader.invalidate();
+    const win = ipcCtx.liveWindow();
+    if (win && !win.webContents.isDestroyed()) win.webContents.send('project-brain:changed', { source: 'agent' });
+  });
   stopCodexWorkersOnQuit = () => {
     // Always disposed so the final state is saved; sessions resume on the next launch.
     const sessions = agentSessions.dispose();

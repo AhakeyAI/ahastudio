@@ -476,6 +476,8 @@ export interface BrainOverviewItem {
   review: boolean;
   actions: BrainAction[];
   batch?: string;
+  /** Set on pending candidates a model proposed: who proposed it. */
+  proposedBy?: string;
   edit?: {
     ref: string;
     scope: { branch?: string; platform?: string; task?: string };

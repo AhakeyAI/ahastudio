@@ -78,6 +78,7 @@ function sourceText(e: Entry) {
   if (e.sourceType === 'person') return '本人提出'
   if (e.sourceType === 'task') return '来自任务 ' + taskName(e.sourceId)
   if (e.sourceType === 'document') return '来自文档 ' + e.sourceId
+  if (e.sourceType === 'agent') return '模型提议 · ' + e.sourceId
   return e.sourceType + ' · ' + e.sourceId
 }
 

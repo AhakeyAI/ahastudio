@@ -13,6 +13,7 @@ import { resolveTitleEdit } from '../../lib/session-title';
 import { UsageLimitChip } from './UsageLimitChip';
 import { ContextWatermarkChip, type ContextMaintenanceControl } from './ContextWatermarkChip';
 import { BrainContextChip } from './BrainContextChip';
+import { BrainNoticeBar } from './BrainNotice';
 import { openBrainPanel } from '../../lib/brain-panel-events';
 import { POLICY_LABELS, codexCatalogClient } from '../../lib/agent-session-client';
 import { CODEX_CAPABILITIES, DRIVER_LABELS } from '../../lib/session-capabilities';
@@ -1154,6 +1155,7 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
 
   return (
     <div className="asv-dock-inner">
+      <BrainNoticeBar target={brainTargetValue} onFallback={(command) => { void brain.run(command); }} />
       {brain.card}
       {brainQuote && <div className="brain-receipt">
         <header>{brainQuote === 'invalid' ? '引用已失效，请重新引用或移除后发送' :

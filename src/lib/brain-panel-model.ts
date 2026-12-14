@@ -51,6 +51,48 @@ export function brainBadgeTitle(overview: BrainOverview | null): string {
     .filter(Boolean).join(' · ');
 }
 
+/** A nudge above the composer: new model candidates to review, or active memory whose code moved. */
+export interface BrainNotice {
+  kind: 'proposals' | 'review';
+  /** Entries this notice covers; dismissing hides it until an entry outside this set appears. */
+  keys: string[];
+  title: string;
+  detail: string;
+  action: string;
+  filter: BrainFilter;
+  entryId?: string;
+}
+
+const quoted = (titles: string[], total: number) =>
+  titles.map((title) => `「${title.length > 24 ? title.slice(0, 23) + '…' : title}」`).join('、') + (total > titles.length ? ` 等 ${total} 条` : '');
+
+export function brainNotices(overview: BrainOverview | null, dismissed: ReadonlySet<string>): BrainNotice[] {
+  if (!overview || overview.status === 'new') return [];
+  const notices: BrainNotice[] = [];
+  const proposals = overview.items.filter((item) => item.card.status === 'pending' && item.proposedBy);
+  if (proposals.some((item) => !dismissed.has(item.card.id))) {
+    const by = [...new Set(proposals.map((item) => item.proposedBy!))];
+    notices.push({
+      kind: 'proposals', keys: proposals.map((item) => item.card.id),
+      title: `${by.length === 1 ? by[0] + ' ' : '模型'}提议了 ${proposals.length} 条项目记忆候选`,
+      detail: `${quoted(proposals.slice(0, 2).map((item) => item.card.title), proposals.length)} · 你批准前不会提供给任何模型`,
+      action: '去审核', filter: 'pending',
+      ...(proposals.length === 1 ? { entryId: proposals[0]!.card.id } : {}),
+    });
+  }
+  const review = overview.items.filter((item) => item.review);
+  if (review.some((item) => !dismissed.has(`${item.card.id}@${item.card.revision}`))) {
+    notices.push({
+      kind: 'review', keys: review.map((item) => `${item.card.id}@${item.card.revision}`),
+      title: `${review.length} 条已确认记忆的依据已变化`,
+      detail: `${quoted(review.slice(0, 2).map((item) => item.card.title), review.length)} · 复核前暂不提供给模型`,
+      action: '去复核', filter: 'review',
+      ...(review.length === 1 ? { entryId: review[0]!.card.id } : {}),
+    });
+  }
+  return notices;
+}
+
 type Built = { ok: true; command: string } | { ok: false; error: string };
 const oneLine = (text: string) => text.replace(/\s+/g, ' ').trim();
 

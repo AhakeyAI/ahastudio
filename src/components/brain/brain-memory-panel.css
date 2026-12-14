@@ -68,3 +68,4 @@
 .brain-receipt .brain-confirm { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 6px 0 0; white-space: normal; }
 .brain-receipt .brain-confirm > span { flex-basis: 100%; }
 .brain-receipt .brain-confirm input { width: 120px; font-family: var(--font-mono); border: 1px solid var(--workspace-line); border-radius: 6px; background: var(--workspace-bg); color: var(--workspace-ink); padding: 3px 6px; }
+.bmp-proposer { color: var(--warn); }

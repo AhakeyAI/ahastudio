@@ -179,7 +179,7 @@ export function BrainMemoryPanel({
 }: {
   target: BrainTarget | null;
   state: BrainOverviewState;
-  focus?: { entryId?: string; nonce: number } | null;
+  focus?: { entryId?: string; filter?: BrainFilter; nonce: number } | null;
   onConsumeFocus?: (nonce: number) => void;
 }) {
   const { overview, error, loading, refresh } = state;
@@ -207,6 +207,10 @@ export function BrainMemoryPanel({
   useEffect(() => {
     if (!focus) return;
     setSelectedId(focus.entryId ?? null);
+    if (focus.filter) {
+      setFilter(focus.filter);
+      setQuery('');
+    }
     setComposing(false);
     onConsumeFocus?.(focus.nonce);
     // `focus` is keyed by its nonce.
@@ -282,6 +286,7 @@ export function BrainMemoryPanel({
                   {item.review && <span className="brain-badge is-ev-review">需复核</span>}
                   {item.card.flags.map((flag) => <span key={flag} className="bmp-flag">{flag}</span>)}
                   <span>{item.card.scope}</span>
+                  {item.proposedBy && <span className="bmp-proposer" title="模型提议，批准前不会生效">模型提议 · {item.proposedBy}</span>}
                   <span className="bmp-id">{item.card.short}</span>
                 </span>
               </button>

@@ -28,6 +28,8 @@ export interface BrainOverviewItem {
   review: boolean
   actions: BrainAction[]
   batch?: string
+  /** Who proposed a pending model candidate, for the composer's "new candidates" notice. */
+  proposedBy?: string
   edit?: {
     ref: string
     scope: { branch?: string; platform?: string; task?: string }
@@ -296,6 +298,7 @@ export class BrainCommands {
         // Quoting attaches to a composer draft, so it stays a conversation command.
         actions: entryActions(e, on, evidence?.state).filter(action => !action.command.startsWith('/brain quote ')),
         ...(e.status === 'pending' && e.batchId ? { batch: batchShort(e.batchId) } : {}),
+        ...(e.status === 'pending' && e.sourceType === 'agent' ? { proposedBy: e.sourceId } : {}),
         ...(e.status === 'confirmed' ? { edit: {
           ref: short(e.id) + '@r' + e.revision,
           scope: { ...(e.scope.branch ? { branch: e.scope.branch } : {}), ...(e.scope.platform ? { platform: e.scope.platform } : {}),
