@@ -61,6 +61,12 @@ export class BrainStore {
     // A version 1 store stays at 1 until its first change proposal (see `upgrade`).
     this.schema = projectId !== USER_LAYER_ID && (storedVersion(this.file) ?? 1) >= SNAPSHOT_VERSION ? SNAPSHOT_VERSION : 1
     this.db = this.snapshot(this.schema)
+    // A missing or damaged primary can hide a usable v2 backup. Reopen only the schema we know;
+    // a genuinely future version must keep the whole store read-only.
+    if (projectId !== USER_LAYER_ID && this.schema === 1 && this.db.newerVersion === SNAPSHOT_VERSION) {
+      this.schema = SNAPSHOT_VERSION
+      this.db = this.snapshot(this.schema)
+    }
     if (!this.db.readOnly && this.journal.pending) {
       try { this.retryPurge() }
       catch { /* Keep the journal as a read/write fence until a successful retry. */ }
@@ -157,9 +163,10 @@ export class BrainStore {
     if (!parsed.success) throw new Error('brain_candidate_invalid')
     const patch = parsed.data
     if (target.revision !== input.target.revision) {
-      // A newer revision that left the patched fields alone does not invalidate what the proposer read.
+      // A newer revision that left the patched fields and scope alone still matches what the proposer read.
       const base = entries.find(e => e.id === target.id && e.revision === input.target.revision)
-      if (!base || (['title', 'body'] as const).some(key => patch[key] !== undefined && base[key] !== target[key])) {
+      if (!base || !isDeepStrictEqual(base.scope, target.scope) ||
+          (['title', 'body'] as const).some(key => patch[key] !== undefined && base[key] !== target[key])) {
         throw new Error('brain_stale')
       }
     }

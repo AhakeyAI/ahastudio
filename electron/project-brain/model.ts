@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
 import { redactSecrets } from '../agent-drivers/secret-redaction.js'
 
@@ -221,8 +222,8 @@ export type ChangeState =
 export const ordinary = (e: Entry, now: number) => e.status === 'confirmed' &&
   !(e.expiresAt !== undefined && e.expiresAt <= now) && !e.hardConstraint && !e.alwaysOn && e.priority === 0
 
-// A newer revision only invalidates a proposal when it touched a field the proposal changes,
-// or when the target stopped being an ordinary entry. Otherwise the card is rebased on it.
+// A newer revision invalidates a proposal when it touched a field the proposal changes or changed
+// its scope, or when the target stopped being ordinary. Otherwise the card is rebased on it.
 export function changeState(p: ChangeProposal, entries: readonly Entry[], now: number): ChangeState {
   const { id, revision: baseRevision } = p.targets[0]!
   let base: Entry | undefined
@@ -234,6 +235,7 @@ export function changeState(p: ChangeProposal, entries: readonly Entry[], now: n
   }
   if (!target || !base || !p.patch) return { state: 'stale', why: '目标条目已不存在', target, base }
   if (!ordinary(target, now)) return { state: 'stale', why: '目标已不在生效，或已设为硬约束、常驻或高优先级', target, base }
+  if (!isDeepStrictEqual(target.scope, base.scope)) return { state: 'stale', why: '目标的适用范围已变更', target, base }
   const fields = (['title', 'body'] as const).filter(key => p.patch![key] !== undefined)
   if (fields.some(key => target![key] !== base![key])) return { state: 'stale', why: '目标的标题或正文已被修改', target, base }
   if (fields.every(key => target![key] === p.patch![key])) return { state: 'stale', why: '目标已包含这项修改', target, base }

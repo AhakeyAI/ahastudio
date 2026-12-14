@@ -793,13 +793,14 @@ test('imported preferences can be approved together after one preview; model pro
   await assert.rejects(go('confirm ' + again.confirm), /brain_invalid_selection|brain_stale/)
 })
 
-function changeFixture(t) {
+function changeFixture(t, readTasks) {
   const base = fixture(t)
   let now = 5000
   const options = { secrets: () => [], clock: () => ++now, changes: true }
   const invalidations = []
   const projects = new BrainProjects(base.root, options)
-  const service = new BrainCommands(projects, options, async () => base.tasks, change => invalidations.push(change))
+  const service = new BrainCommands(projects, options, async () => readTasks ? readTasks(base.tasks) : base.tasks,
+    change => invalidations.push(change))
   const run = (text, role = 'direct') => service.run(() => ({ sessionId: 's', role, cwd: base.cwd }), '/brain ' + text)
   const store = async () => projects.open(base.cwd, false)
   const confirmed = async (text = 'propose 导出目录 | 按项目分目录') => {
@@ -928,6 +929,30 @@ test('A3: a target whose evidence no longer holds cannot take a change', async t
   assert.equal((await h.store()).history(id).length, 2)
 })
 
+test('A3: approval re-checks task evidence after the binding check and before writing', async t => {
+  let reads = 0
+  let canceled = false
+  const h = changeFixture(t, async tasks => {
+    reads++
+    return canceled && reads > 1 ? tasks.map(task => ({ ...task, status: 'canceled' })) : tasks
+  })
+  const head = h.git('rev-parse', 'HEAD')
+  await h.confirmed('propose 占位 | 先登记项目')
+  const store = await h.store()
+  const id = store.propose({ kind: 'pointer', title: 'auto 标志', body: '在 a.ts', scope: {}, tags: [], sourceType: 'agent', sourceId: 'x',
+    evidenceRefs: [{ commit: head, path: 'a.ts', symbol: 'auto', task: 'ws/TASK-7' }] }, 'agent')
+  await h.run('approve ' + id)
+  const pid = await h.propose(id, { body: '仍在 a.ts' })
+  canceled = true
+  await assert.rejects(h.run('approve ' + pid), /brain_change_evidence/)
+  assert.equal(reads, 2)
+  assert.equal((await h.store()).history(id).length, 2)
+  assert.equal((await h.store()).changes()[0].proposal.status, 'pending')
+  canceled = false
+  await h.run('approve ' + pid)
+  assert.equal(reads, 4)
+  assert.equal((await h.store()).history(id).length, 3)
+})
 test('A4: the panel overview lists waiting changes with their before and after and counts them as pending', async t => {
   const h = changeFixture(t)
   const id = await h.confirmed()

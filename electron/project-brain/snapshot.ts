@@ -62,6 +62,11 @@ export class BrainSnapshot<T extends { version: number; revision: number }> {
   }
 
   get data(): Readonly<T> { return this.state }
+  /** A recovery candidate's version when it is newer than the schema used for this open. */
+  get newerVersion() {
+    const health = this.repo.getPersistenceHealth()
+    return health.readOnlyReason === 'newer_snapshot' ? health.snapshotVersion : undefined
+  }
   get readOnly() {
     if (this.externalLock || this.repo.isReadOnly()) return true
     try { this.externalLock = fingerprint(this.file) !== this.stamp }

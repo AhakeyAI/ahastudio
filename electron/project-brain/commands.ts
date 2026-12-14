@@ -801,9 +801,14 @@ export class BrainCommands {
         wording = { ...(title ? { title } : {}), ...(body ? { body } : {}) }
       }
       // The person approves what the target says now, so its evidence must still hold.
-      const evidence = await targetEvidence(c)
-      if (evidence && evidence.state !== 'verified') throw new Error('brain_change_evidence')
+      const checkEvidence = async () => {
+        const result = await targetEvidence(c)
+        if (result && result.state !== 'verified') throw new Error('brain_change_evidence')
+      }
+      await checkEvidence()
       await ensureBound()
+      // Nothing awaits between this final check and the synchronous decision below.
+      await checkEvidence()
       const result = store.decideChange(user, { ...decision, accept: true, ...wording })
       const latest = store.history(result.targetId).at(-1)
       const short = names()

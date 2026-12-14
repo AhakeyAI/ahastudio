@@ -40,11 +40,13 @@ function resultFor(rows: Ranked[], detail: boolean, partial: boolean): Reply {
     const hit: Hit = { id, revision, kind, title, scope, hardConstraint }
     reply.items.push(hit)
     if (detail) {
-      hit.evidence = entry.evidenceRefs.slice(0, 3).map(r => r.commit + ' ' + clipUtf8(r.path, 256))
+      const refs = entry.evidenceRefs.slice(0, 3)
+      hit.evidence = refs.map(r => r.commit + ' ' + clipUtf8(r.path, 256))
       let max = 4096
       do {
         hit.body = clipUtf8(entry.body, max)
-        hit.truncated = hit.body !== entry.body || entry.evidenceRefs.length > 3
+        hit.truncated = hit.body !== entry.body || entry.evidenceRefs.length > 3 ||
+          refs.some((ref, i) => hit.evidence![i] !== ref.commit + ' ' + ref.path)
         max /= 2
       } while (size(reply) > QUERY_BYTES && max >= 1)
     }
