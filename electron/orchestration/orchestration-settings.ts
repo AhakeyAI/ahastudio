@@ -19,6 +19,12 @@ export interface OrchestrationSettings {
    * when next opened for writing. Default off; stored only when on; read at startup.
    */
   brainChangeProposals?: true;
+  /**
+   * Project Brain active distillation: a once-per-conversation closing check, task-completion hints,
+   * Swarm `Findings:` reports and a per-round proposal cap. Never adds a model turn or wake. Default
+   * off; stored only when on; read at startup.
+   */
+  brainDistillation?: true;
 }
 
 /** Plain conversations get the Swarm lobby (auto-teaming) only when the person turned it on. */
@@ -37,5 +43,6 @@ export function normalizeOrchestrationSettings(
     ...(raw.swarmAutoCleanup === false ? { swarmAutoCleanup: false as const } : {}),
     ...(raw.workstreamsEnabled === false ? { workstreamsEnabled: false as const } : {}),
     ...(raw.brainChangeProposals === true ? { brainChangeProposals: true as const } : {}),
+    ...(raw.brainDistillation === true ? { brainDistillation: true as const } : {}),
   };
 }

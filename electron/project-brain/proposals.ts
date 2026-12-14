@@ -4,6 +4,7 @@ import { inspectGitRepo } from '../git/git-service.js'
 import type { BrainOptions } from './authority.js'
 import { sessionScope, type BrainSession } from './commands.js'
 import { resolveHead, verifyEvidence, type TaskFact } from './evidence.js'
+import { DISTILL_ROUND_LIMIT, type BrainDistillation } from './distillation.js'
 import { assertClean, CHANGE_BASES, type Candidate, type Entry } from './model.js'
 import type { BrainProjects } from './projects.js'
 import { checkEntry, readsWhole, visibleTo } from './query.js'
@@ -45,6 +46,8 @@ export interface BrainProposer {
   key: string
   /** Shown to the person on the card. */
   label: string
+  /** Where this proposer's rounds are counted while active distillation is on (`session:<id>` / `task:<ws>/<task>`). */
+  round?: string
 }
 
 export type ProposalReply = {
@@ -67,6 +70,7 @@ const normal = (s: string) => s.normalize('NFKC').toLowerCase().replace(/[\s\p{P
 const reply = (status: ProposalReply['status'], notice: string, id?: string): ProposalReply => ({ status, notice, ...(id ? { id } : {}) })
 
 const credentialNotice = '内容疑似包含凭据，已拦截。请去掉敏感信息后再提交。'
+const roundNotice = `这一轮你已提交 ${DISTILL_ROUND_LIMIT} 条候选或修改建议。只留最重要的，其余不要再提。`
 const unwritable = '项目记忆当前不可写。'
 const changeNotice: Record<string, ProposalReply['status']> = {
   brain_proposer_limit: 'limit', brain_pending_limit: 'limit', brain_changes_paused: 'limit',
@@ -79,7 +83,8 @@ const changeNotice: Record<string, ProposalReply['status']> = {
 export class BrainProposals {
   constructor(private readonly projects: BrainProjects, private readonly options: BrainOptions,
     private readonly tasks: (session: BrainSession, commonDir: string) => Promise<TaskFact[]>,
-    private readonly changed?: (projectId: string) => void) {}
+    private readonly changed?: (projectId: string) => void,
+    private readonly distill?: Pick<BrainDistillation, 'admits' | 'spend'>) {}
 
   /** Whether models may propose updates to confirmed entries. */
   get changes() { return this.projects.changes }
@@ -140,6 +145,7 @@ export class BrainProposals {
     if (waiting >= PROPOSALS_PER_PROPOSER) {
       return taught('limit', `你已有 ${PROPOSALS_PER_PROPOSER} 条候选或修改建议在等待本人审核。请等本人处理后再提交新的。`)
     }
+    if (!this.admits(proposer)) return taught('limit', roundNotice)
     let id: string
     try { id = store.propose(candidate, proposer.key) }
     catch (error) {
@@ -152,8 +158,18 @@ export class BrainProposals {
     // An exact copy of a rejected or revoked entry resolves to that entry instead of a new row.
     const existing = live.find(e => e.id === id)
     if (existing) return taught('duplicate', duplicateNotice[existing.status] ?? '已有相同条目。', id)
+    this.spend(proposer)
     this.changed?.(store.id)
     return taught('pending', (everywhere ? '已提交为全局偏好候选' : '已提交为候选') + '，等待本人在 AhaStudio 中审核。批准前不会提供给任何模型，也不代表本人同意。', id)
+  }
+
+  // Checked right before the synchronous write, so concurrent calls cannot both pass the last slot.
+  private admits(proposer: BrainProposer) {
+    return !this.distill || !proposer.round || this.distill.admits(proposer.round, proposer.key)
+  }
+
+  private spend(proposer: BrainProposer) {
+    if (this.distill && proposer.round) this.distill.spend(proposer.round, proposer.key)
   }
 
   // Replies carry the reasons the person wrote when turning down model proposals, newest first:
@@ -212,6 +228,7 @@ export class BrainProposals {
     }
     if (!isDeepStrictEqual(resolve(), session) || store.status !== 'ready') return reply('unavailable', '会话或项目已变化，请重新提交。')
     const taught = this.teacher(store, target)
+    if (!this.admits(proposer)) return taught('limit', roundNotice)
     let result: ReturnType<BrainStore['proposeChange']>
     try {
       result = store.proposeChange({ action: 'update', target: args.target, patch: args.patch, reason: args.reason, basis: args.basis },
@@ -235,6 +252,7 @@ export class BrainProposals {
     }
     if (result.existing === 'pending') return taught('duplicate', '已有相同的修改建议在等待本人审核，无需重复提交。', result.id)
     if (result.existing) return taught('duplicate', '本人此前驳回过相同的修改，请不要再次提交。', result.id)
+    this.spend(proposer)
     this.changed?.(store.id)
     return taught('pending', '已提交为修改建议，等待本人在 AhaStudio 中审核。批准前所有模型仍读取原内容，也不代表本人同意。', result.id)
   }

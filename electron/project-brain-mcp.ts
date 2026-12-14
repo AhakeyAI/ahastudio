@@ -13,6 +13,7 @@ import type { BrainProjects } from './project-brain/projects.js'
 import type { BrainSession } from './project-brain/commands.js'
 import type { BrainPromptLoader } from './agent-runtime/brain-prompt.js'
 import { BrainUsage } from './project-brain/usage.js'
+import { BRAIN_PROPOSE_DISTILL_RULES, sessionScope, taskScope, type BrainDistillation } from './project-brain/distillation.js'
 
 export const BRAIN_QUERY = 'BrainQuery'
 export const BRAIN_PROPOSE = 'BrainPropose'
@@ -91,11 +92,17 @@ const updateDefinition = {
     },
   },
 }
-/** The BrainPropose definition a caller lists: `update` only while the host switch is on. */
-export const brainProposeDefinition = (changes: boolean) => changes ? updateDefinition : createDefinition
+/**
+ * The BrainPropose definition a caller lists: `update` only while the host switch is on, and the
+ * rules for telling lasting decisions from one-off choices only while active distillation is on.
+ */
+export function brainProposeDefinition(changes: boolean, distill = false) {
+  const base = changes ? updateDefinition : createDefinition
+  return distill ? { ...base, description: base.description + ' ' + BRAIN_PROPOSE_DISTILL_RULES } : base
+}
 
 // Only the desktop mounts this extension. A standalone kernel has no Brain or extra privileges.
-export function createBrainMcp(deps: BrainHostDeps, ws?: WorkstreamService) {
+export function createBrainMcp(deps: BrainHostDeps, ws?: WorkstreamService, distill?: BrainDistillation) {
   const context = brainContext(deps, ws)
   const usage = new BrainUsage(deps.root)
   const reader = new BrainReader(deps.root, { secrets: deps.secrets }, context.tasks, usage)
@@ -135,21 +142,21 @@ export function createBrainMcp(deps: BrainHostDeps, ws?: WorkstreamService) {
     const session = resolve(caller)
     if ('workstreamId' in caller) {
       if (caller.role === 'orchestrator') {
-        return { session, proposer: { key: 'agent:orchestrator:' + session.sessionId, label: 'Orchestrator' } }
+        return { session, proposer: { key: 'agent:orchestrator:' + session.sessionId, label: 'Orchestrator', round: sessionScope(session.sessionId) } }
       }
       if (caller.role === 'task-agent' && caller.agentId) {
         const task = caller.taskId ? ' · ' + caller.taskId : ''
         return { session, proposer: { key: 'agent:task:' + caller.workstreamId + '/' + caller.agentId,
-          label: ('子代理 @' + caller.handle + task).slice(0, 200) } }
+          label: ('子代理 @' + caller.handle + task).slice(0, 200), round: taskScope(caller.workstreamId, caller.taskId ?? caller.agentId) } }
       }
     } else if (session.role === 'direct') {
-      return { session, proposer: { key: 'agent:session:' + session.sessionId, label: '对话模型' } }
+      return { session, proposer: { key: 'agent:session:' + session.sessionId, label: '对话模型', round: sessionScope(session.sessionId) } }
     }
     throw new Error('brain_session_unavailable')
   }
 
   function attachWriter(projects: BrainProjects, changed?: (projectId: string) => void) {
-    proposals = new BrainProposals(projects, { secrets: deps.secrets }, context.tasks, changed)
+    proposals = new BrainProposals(projects, { secrets: deps.secrets }, context.tasks, changed, distill)
   }
 
   function extend<C extends Caller>(base: ControlPlaneMount<C>) {
@@ -188,7 +195,7 @@ export function createBrainMcp(deps: BrainHostDeps, ws?: WorkstreamService) {
         let propose = false
         try { propose = Boolean(proposals && proposerOf(current())) } catch { /* Read-only caller. */ }
         return { ...catalog, tools: [...catalog.tools, BRAIN_QUERY, ...(propose ? [BRAIN_PROPOSE] : [])],
-          toolDefs: [...catalog.toolDefs, definition, ...(propose ? [brainProposeDefinition(proposals!.changes)] : [])] }
+          toolDefs: [...catalog.toolDefs, definition, ...(propose ? [brainProposeDefinition(proposals!.changes, Boolean(distill))] : [])] }
       },
     }
     return mount
