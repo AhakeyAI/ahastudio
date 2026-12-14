@@ -53,6 +53,7 @@ import {
 import { agentPermissionsClient } from '../lib/agent-permissions-client';
 import { SessionHistoryPanel } from './agent-session/SessionHistoryPanel';
 import { SessionTurnList } from './agent-session/SessionTurnList';
+import { remotePathLabels } from './RemoteTerminalStage';
 import { AgentSessionContext } from './agent-session/session-context';
 import {
   SessionDisclosureContext,
@@ -185,7 +186,7 @@ export function AgentSessionView({
   const { scrollToEnd } = scroll;
 
   const session = useMemo(() => ({
-    cwd, appearance, onNotify, fileLinkExistence,
+    cwd, appearance, onNotify, fileLinkExistence: win.remote ? null : fileLinkExistence, remote: win.remote,
     scrollElementToTop: scroll.scrollElementToTop,
     ...(remote && !remote.ended ? {
       resolveApproval: (id: string, allow: boolean) => remote.reply({ kind: 'approval', id, allow }),
@@ -195,7 +196,7 @@ export function AgentSessionView({
           ?? { ok: false, error: '会话接口不可用' },
     } : {}),
     ...(canEdit ? { editMessage } : {}),
-  }), [cwd, appearance, onNotify, fileLinkExistence, scroll.scrollElementToTop, sessionId, canEdit, editMessage, remote]);
+  }), [cwd, appearance, onNotify, fileLinkExistence, scroll.scrollElementToTop, sessionId, canEdit, editMessage, remote, win.remote]);
 
   const [busy, setBusy] = useState<string | null>(null);
   const [steering, setSteering] = useState(false);
@@ -687,8 +688,6 @@ export function AgentSessionView({
   const { stageTone, stageLabel } = deriveSessionStageBadge({
     infoStatus: info?.status,
     remote: win.remote,
-    hasOpenApproval: Boolean(remote?.view?.approvals.length),
-    hasOpenQuestion: Boolean(remote?.view?.questions.length),
   });
   const stagePulsing = stageTone === 'working' || stageTone === 'starting';
   const stageDotRef = useOffscreenAnimationRef<HTMLElement>(stagePulsing);
@@ -706,7 +705,13 @@ export function AgentSessionView({
         <header className="asv-header">
           <TerminalProfileIcon id={info?.provider ?? timeline?.cliId ?? win.localCliId ?? 'codex'} size={16} />
           <SessionTitle title={title} {...(direct && info && info.status !== 'closed' ? { onRename: rename } : {})} />
-          {(cwd || modelText) && (
+          {win.remote && <span className="asv-head-chip" title={win.remote.detail}>
+            {win.remote.deviceName}
+            {!win.remote.ended && win.remote.availability !== 'revoked' &&
+              (' · ' + (win.remote.offline || win.remote.availability ? '等待重连' :
+                win.remote.path ? remotePathLabels[win.remote.path] : '连接中'))}
+          </span>}
+          {!win.remote && (cwd || modelText) && (
             <span className="asv-head-meta">
               {cwd && <span className="asv-head-chip" title={cwd}><Folder size={12} /><span>{folderName(cwd)}</span></span>}
               {modelText && <span className="asv-head-chip is-model" title="模型 · 推理强度"><Cpu size={12} /><span>{modelText}</span></span>}

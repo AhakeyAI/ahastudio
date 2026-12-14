@@ -170,6 +170,15 @@ export function CollaborationSettingsPanel() {
           </label>
         </section>
         {savedBranch && <p role="status">已保留到本地分支 <code>{savedBranch}</code></p>}
+        {!!view.receivedTasks?.length && <details className="settings-card">
+          <summary>本机接单记录 · {view.receivedTasks.length}</summary>
+          {view.receivedTasks.map(task => <div className="settings-row" key={task.id}>
+            <div><b>{task.title}</b> · 来自 {task.source}
+              <div>{receivedStatus[task.status] ?? task.status} · 已交付 {task.delivered} 轮</div>
+              {task.error && <small>{task.error}</small>}
+            </div>
+          </div>)}
+        </details>}
         {view.pendingResults?.map(({ id, attempt, name, recovery, saved, waitingDirect }) => recovery ? (
           <div className="settings-row" key={id}>
             <span>已停止 · {saved ? '已保留到本地分支' : '待保留'} · {name} · <code>{recovery}</code></span>
@@ -219,3 +228,8 @@ export function CollaborationSettingsPanel() {
     </div>
   );
 }
+
+const receivedStatus: Record<string, string> = {
+  received: '已接单', pending: '执行完成 · 未交付', running: '运行中', 'snapshot-ready': '待命', stopped: '已停止',
+  'stop-unconfirmed': '退出待确认', released: '已释放', failed: '失败', rejected: '已拒绝', reconcile: '待核对',
+};

@@ -430,7 +430,7 @@ app.whenReady().then(async () => {
   registerPrivateRepositoryIpc(ipcCtx.liveWindow);
   registerRemoteTerminalIpc(collaboration, () => ipcCtx.liveWindow()?.webContents.id ?? null,
     id => outgoingLocation(collaboration, id), undefined, id => remoteSwarm.importStatus(id),
-    (id, attempt, token) => remoteSwarm.recover(id, attempt, token));
+    (id, attempt, token) => remoteSwarm.recover(id, attempt, token), remoteSwarm);
 
   const swarmChangeListeners = new Set<(swarmId: string, reason: string) => void>();
   const swarmTimelineListeners = new Set<(change: import('./orchestration/worker-timeline.js').WorkerTimelineChange) => void>();

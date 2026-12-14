@@ -73,10 +73,17 @@ export function listOutgoingTasks(service: CollaborationService, importStatus?: 
     if (!grant) return [];
     const revoked = !grant.authorized;
     const deviceId = String(task.targetDeviceId);
-    const result = task.deliveryError && task.status === 'running' ? undefined : importStatus?.(task.id);
+    const result = !revoked && ['snapshot-ready', 'stopped'].includes(String(task.status)) ? importStatus?.(task.id) : undefined;
     const code = (task.deliveryError as { code?: string })?.code;
     const pending = pendingDelivery(task);
-    const canRequest = pending && service.supportsResultRetry?.(deviceId) &&
+    const path = service.getPeerPath?.(deviceId);
+    const device = service.getSnapshot()?.entities.device?.find(row => row.id === deviceId);
+    const offline = !ended.has(String(task.status)) && path === 'hub-ws-relay' && device?.online === false;
+    const runtime = !revoked && task.status === 'running' ? service.getPeerWorkerRuntime?.(task.id) : undefined;
+    const cutoff = Date.now() - 100_000;
+    const attention = runtime?.approvals?.some(row => Date.parse(row.createdAt) > cutoff) ? 'approval' as const :
+      runtime?.questions?.some(row => Date.parse(row.createdAt) > cutoff) ? 'question' as const : undefined;
+    const canRequest = pending && !offline && service.supportsResultRetry?.(deviceId) &&
       (code !== 'RESULT_NEEDS_DIRECT' || service.getPeerPath(deviceId) !== 'hub-ws-relay');
     const latest = (task.snapshots as { snapshotOid: string }[] | undefined)?.at(-1);
     const recovery = revoked || task.releaseRequested ? undefined :
@@ -86,7 +93,8 @@ export function listOutgoingTasks(service: CollaborationService, importStatus?: 
     return [{
       dispatchId: task.id, taskId: task.id, deviceId, name: service.getDeviceMetricsName(deviceId) ?? '远端设备',
       title: String(task.taskTitle ?? task.agentId ?? '远端 Worker'), projectRoot: service.getDispatchSource?.(task.requestId)?.mount.path ?? grant.mount.path,
-      status: String(task.status),
+      status: String(task.status), path, offline, attention, stopping: Boolean(task.stopRequested && !task.exitConfirmed),
+      tooLarge: code === 'RESULT_TOO_LARGE', snapshotOid: latest?.snapshotOid,
       revoked,
       error: revoked ? '共享项目授权已撤销。' : outgoingError(task, 'dispatchFailure') ?? outgoingError(task, 'deliveryError'),
       result, recovery, pending: Boolean(pending), retained: task.status === 'stopped' && code === 'RESULT_RETAINED',

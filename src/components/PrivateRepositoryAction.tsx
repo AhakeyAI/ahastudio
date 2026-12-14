@@ -2,10 +2,11 @@ import { useEffect, useState, type FormEvent } from 'react';
 
 type Setup = Awaited<ReturnType<Window['vibeMeet']['collaboration']['getRepositorySetup']>>;
 
-export function PrivateRepositoryAction({ cwd, token, onNotify, onPushed }: {
-  cwd: string; token: number; onNotify(message: string): void; onPushed(): Promise<unknown>;
+export function PrivateRepositoryAction({ cwd, token, onNotify, onPushed, guide }: {
+  guide?: boolean; cwd: string; token: number; onNotify(message: string): void; onPushed(): Promise<unknown>;
 }) {
   const [setup, setSetup] = useState<Setup>(null);
+  const [dismissed, setDismissed] = useState(() => sessionStorage.getItem('aha.privateHint:' + cwd) === '1');
   const [editing, setEditing] = useState(false);
   const [busy, setBusy] = useState(false);
   const [revision, setRevision] = useState(0);
@@ -39,7 +40,7 @@ export function PrivateRepositoryAction({ cwd, token, onNotify, onPushed }: {
     }
   }
 
-  if (!setup) return null;
+  if (!setup || (guide && dismissed && !editing)) return null;
   if (setup.publication?.stage === 'created') {
     return <div className="wrp-private-repository">
       <span role="status">仓库已创建，首次推送尚未确认。</span>
@@ -50,6 +51,11 @@ export function PrivateRepositoryAction({ cwd, token, onNotify, onPushed }: {
     </div>;
   }
   if (!editing) return <div className="wrp-private-repository">
+    <small>本地仓可直接派发。Hub 限 4 MiB，直连限 32 MiB。绑定私仓后可授权 GitHub 回退。</small>
+    {guide && <button type="button" onClick={() => {
+      setDismissed(true);
+      sessionStorage.setItem('aha.privateHint:' + cwd, '1');
+    }}>忽略</button>}
     <button type="button" onClick={() => setEditing(true)}>新建私有 GitHub 仓库</button>
   </div>;
   const create = (event: FormEvent<HTMLFormElement>) => {

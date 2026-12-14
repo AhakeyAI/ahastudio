@@ -8,36 +8,60 @@ import {
 } from '../lib/stage-window-store';
 import type { PaneNavigateDirection, SplitDirection, SplitNodePath } from '../lib/terminal-pane-tree';
 
+type RemoteTasks = Awaited<ReturnType<Window['vibeMeet']['collaboration']['listRemoteTasks']>>;
+const subscribers = new Set<() => void>();
+let tasks: RemoteTasks = [];
+let timer: ReturnType<typeof setTimeout>;
+let generation = 0;
+
+function subscribeTasks(notify: () => void) {
+  subscribers.add(notify);
+  if (subscribers.size === 1) {
+    const current = ++generation;
+    const refresh = async () => {
+      const rows = await window.vibeMeet?.collaboration?.listRemoteTasks().catch(() => []);
+      if (current !== generation) return;
+      const next = Array.isArray(rows) ? rows : [];
+      if (JSON.stringify(tasks) !== JSON.stringify(next)) {
+        tasks = next;
+        subscribers.forEach(listener => listener());
+      }
+      const needsFastRefresh = tasks.some(row => !row.revoked && !row.released);
+      timer = setTimeout(refresh, needsFastRefresh ? 800 : 3_000);
+    };
+    void refresh();
+  }
+  return () => {
+    subscribers.delete(notify);
+    if (!subscribers.size) {
+      ++generation;
+      clearTimeout(timer);
+      tasks = [];
+    }
+  };
+}
+
+const noTasks: RemoteTasks = [];
+const skip = () => () => {};
+export function useRemoteTasks(enabled = true) {
+  return useSyncExternalStore(enabled ? subscribeTasks : skip, () => enabled ? tasks : noTasks);
+}
+
 export function useRemoteTabSync(windows: StageWindow[]) {
   const watchedRemoteTabs = JSON.stringify(windows.flatMap(win =>
     win.remote && win.remote.availability !== 'revoked'
       ? [[win.remote.dispatchId, win.remote.attemptId]] : []));
+  const rows = useRemoteTasks(watchedRemoteTabs !== '[]');
   useEffect(() => {
-    const collaboration = window.vibeMeet?.collaboration;
-    const ids = JSON.parse(watchedRemoteTabs) as [string, string][];
-    if (!ids.length || !collaboration) return;
-    let active = true;
-    let timer: ReturnType<typeof setTimeout>;
-    const refresh = async () => {
-      const rows = await collaboration.listRemoteTasks().catch(() => []);
-      if (!active) return;
-      let needsFastRefresh = false;
-      for (const [id, attemptId] of ids) {
-        const row = Array.isArray(rows)
-          ? rows.find(row => row.dispatchId === id && row.attemptId === attemptId) : undefined;
-        if (!row || row.revoked) {
-          stageWindowStore.setRemoteAvailability(id, row?.revoked ? 'revoked' : 'waiting');
-        } else {
-          // Released tabs still display history, so keep checking their access at idle cadence.
-          if (!row.released) needsFastRefresh = true;
-          stageWindowStore.setRemoteStatus(row);
-        }
+    for (const [id, attemptId] of JSON.parse(watchedRemoteTabs) as [string, string][]) {
+      const row = rows.find(row => row.dispatchId === id && row.attemptId === attemptId);
+      if (!row || row.revoked) {
+        stageWindowStore.setRemoteAvailability(id, row?.revoked ? 'revoked' : 'waiting');
+      } else {
+        stageWindowStore.setRemoteStatus(row);
       }
-      timer = setTimeout(() => void refresh(), needsFastRefresh ? 800 : 3_000);
-    };
-    void refresh();
-    return () => { active = false; clearTimeout(timer); };
-  }, [watchedRemoteTabs]);
+    }
+  }, [rows, watchedRemoteTabs]);
 }
 
 export function useStageWindows() {

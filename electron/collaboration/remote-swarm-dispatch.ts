@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { basename, join, resolve } from 'node:path';
-import { mkdir } from 'node:fs/promises';
+import { mkdir, realpath, stat } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { FULL_GIT_OID, resolveLinkedWorktreeGitCommonDir, runGitCommand, runNetworkGitCommand } from '../git/git-exec.js';
 import type { AgentPermissionState } from '../orchestration/agent-permissions.js';
@@ -12,7 +12,7 @@ import { discoverProject } from './project-identity.js';
 import { initializeLocalCollaborationRepository, safePublicationError } from './repository-creation.js';
 import { fetchResult, type RemoteSnapshot, verifyResultAncestry } from './remote-result-git.js';
 import { pendingDelivery } from './peer-dispatch-state.js';
-import { remotePermissionConstraint } from './remote-worker-host.js';
+import { remotePermissionConstraint, workerIntentKey } from './remote-worker-host.js';
 import type { CollaborationService } from './service.js';
 import { assertOutgoingSupplement, controlOutgoingTask, outgoingError, outgoingTask } from './remote-task-view.js';
 
@@ -39,7 +39,7 @@ export class RemoteSwarmDispatch {
   private readonly bundleTargetErrors = new Map<string, { attempt: unknown; error: string }>();
   private closed = false;
 
-  constructor(private readonly service: CollaborationService, private readonly reviewRoot: string,
+  constructor(private readonly service: CollaborationService, readonly reviewRoot: string,
     private readonly enabled: () => boolean, private readonly onResultChanged?: () => void) {
     this.stopTarget = service.setBundleResultTarget(async (peer, spec) => {
       const task = outgoingTask(service, spec.taskId ?? '');
@@ -133,6 +133,41 @@ export class RemoteSwarmDispatch {
     if (entry && entry.key === JSON.stringify([task.attemptId, snapshot?.snapshotOid])) return entry.view;
     const bundleError = this.bundleTargetErrors.get(taskId);
     if (bundleError && bundleError.attempt === task.attemptId) return { status: 'failed', error: bundleError.error };
+  }
+
+  async resolveReview(id: string, attempt: string, oid: string, file?: string) {
+    const task = outgoingTask(this.service, id);
+    const entry = this.imports.get(id);
+    const branch = this.importStatus(id)?.branch;
+    if (!task || !entry || !branch || task.attemptId !== attempt || entry.snapshot.snapshotOid !== oid ||
+        task.deliveryError || !['snapshot-ready', 'stopped'].includes(String(task.status))) {
+      throw new Error('当前成果尚未导入或任务已变化，请在远端任务中查看交付状态。');
+    }
+    const { target, snapshot } = entry;
+    await this.verifyReview(target.path, branch, snapshot, target.validate, target.commonDirectory);
+    const rootPath = join(this.reviewRoot, basename(branch));
+    if (!file) return { rootPath };
+    // Absolute paths belong to the sending worker, never to this machine.
+    let path = file.replaceAll('\\', '/').replace(/^\.\//, '');
+    if (/^(?:[a-z]:)?\//i.test(path)) {
+      const key = workerIntentKey(this.service.getStatus().account, task.targetDeviceId, task);
+      const marker = '/' + key + '/worktree/';
+      const index = path.indexOf(marker);
+      if (index < 0) throw new Error('文件不属于本次远端执行目录。');
+      path = path.slice(index + marker.length);
+    }
+    if (path.split('/').some(part => !part || /^\.\.?$|^\.git$|[:\x00-\x1f]/i.test(part))) {
+      throw new Error('无效的成果文件路径。');
+    }
+    const tracked = await runGitCommand(['ls-files', '--stage', '-z', '--', ':(literal)' + path],
+      { cwd: rootPath, readOnly: true });
+    const absolute = join(rootPath, path);
+    if (tracked.exitCode || tracked.truncated || !/^100(?:644|755) /.test(tracked.stdout) ||
+        tracked.stdout.split('\t')[1] !== path + '\0' || !sameProjectPath(await realpath(absolute), absolute) ||
+        !(await stat(absolute)).isFile()) throw new Error('审查成果中没有此文件或文件路径已变化。');
+    await target.validate();
+    if (this.imports.get(id) !== entry) throw new Error('成果已更新，请重新打开文件。');
+    return { rootPath, relativePath: path };
   }
 
   async dispatch(input: RemotePlacement): Promise<string> {

@@ -109,7 +109,7 @@ import type { Workstream } from '../types';
 import { timelineSnapshotStore } from '../lib/timeline-snapshot-store';
 import { TipButton } from './workspace/TipButton';
 import { RunningDeviceResources } from './RunningDeviceResources';
-import { remotePathLabels } from './RemoteTerminalStage';
+import { deriveSessionStageBadge } from '../lib/worker-timeline-model';
 import { WorkspaceRightPanelHost } from './workspace/WorkspaceRightPanelHost';
 import { WorkspaceSidebar } from './workspace/WorkspaceSidebar';
 import { WorkspaceStage, type TerminalStageActions } from './workspace/WorkspaceStage';
@@ -185,6 +185,12 @@ export function LocalTerminalWorkspace({
 }) {
   const stage = useStageWindows();
   const { pickCwd, pickerModal } = usePickCwd();
+  const [reviewRoot, setReviewRoot] = useState<string>();
+  useEffect(() => {
+    void window.vibeMeet?.collaboration?.reviewRoot?.().then(setReviewRoot).catch(() => {});
+  }, []);
+  const isReview = (path: string) => Boolean(reviewRoot && isSamePath(path.replace(/[\\/][a-f0-9]{20}$/i, ''), reviewRoot)
+    && !isSamePath(path, reviewRoot));
   const [directories, setDirectories] = useState(readDirectories);
   const [cwd, setCwd] = useState<string | undefined>(
     () => localStorage.getItem('aha.terminal.cwd') ?? undefined,
@@ -324,10 +330,13 @@ export function LocalTerminalWorkspace({
   );
 
   // D1: the sidebar groups folders by the active Workstream's repos; the built-in default keeps the rest.
-  const visibleFolders = workstreamFolders(folders, activeWorkstream, workstreamSnapshot?.workstreams ?? []);
+  const projects = folders.filter(path => !isReview(path));
+  const visibleFolders = workstreamFolders(projects, activeWorkstream, workstreamSnapshot?.workstreams ?? []);
+  const reviews = folders.filter(path => isReview(path) && (directories.includes(path) ||
+    path === selectedCwd || windowLineage.some(item => item.effectiveFolder === path)));
   // Launchers offer every known project, whichever Workstream the sidebar is showing.
   const projectFolders = uniqueFolders(
-    folders,
+    projects,
     (workstreamSnapshot?.workstreams ?? []).filter((ws) => ws.status !== 'archived').flatMap((ws) => ws.repos.map((repo) => repo.rootPath)),
   );
 
@@ -599,7 +608,7 @@ export function LocalTerminalWorkspace({
   const selectFolder = (path: string, explicit = false) => {
     setCwd(path);
     localStorage.setItem('aha.terminal.cwd', path);
-    if (!explicit && isInternalFolder(path, internalCwds, directories)) return;
+    if (!explicit && (isReview(path) || isInternalFolder(path, internalCwds, directories))) return;
     setDirectories((previous) => {
       const next = rememberProjectDirectory(previous, path);
       if (next.length !== previous.length) localStorage.setItem('aha.terminal.directories', JSON.stringify(next));
@@ -1398,6 +1407,7 @@ export function LocalTerminalWorkspace({
         <WorkspaceSidebar
           windowLineage={windowLineage}
           visibleFolders={visibleFolders}
+          reviews={reviews}
           selectedCwd={selectedCwd}
           activeWindowId={active?.id ?? null}
           collapsedProjects={collapsedProjects}
@@ -1444,8 +1454,7 @@ export function LocalTerminalWorkspace({
         onSelect={selectTab}
         onClose={closeTab}
         renderTabBadge={(win) => win.remote
-          ? <span className="device-resource-badge" title={win.remote.detail}>{win.remote.ended
-            ? win.remote.released ? '已释放' : '已结束' : win.remote.path ? remotePathLabels[win.remote.path] : '连接中'}</span>
+          ? <span className="device-resource-badge" title={win.remote.detail}>{deriveSessionStageBadge({ remote: win.remote }).stageLabel}</span>
           : isPtyStageWindow(win) ? <AgentStatusBadge status={windowAgentStatus(win)} /> : null}
         {...(selectedCwd && window.vibeMeet?.agentSessions?.history ? { onOpenHistory: () => { dismissOverlay(); setHistoryOpen(true); } } : {})}
         onNewConversation={() => openNewConversation(lastNewConversationTab(), { cwd: selectedCwd })}

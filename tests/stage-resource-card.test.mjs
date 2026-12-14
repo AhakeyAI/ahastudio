@@ -93,7 +93,7 @@ test('workspace keeps released tabs on idle access checks until revocation', asy
   assert.match(workspace, /useRemoteTabSync\(windows\)/);
   assert.match(sync, /win.remote && win.remote.availability !== 'revoked'/);
   assert.match(sync, /setRemoteAvailability\(id, row\?\.revoked \? 'revoked' : 'waiting'\)/);
-  assert.match(sync, /if \(!row.released\) needsFastRefresh = true/);
+  assert.match(sync, /tasks.some\(row => !row.revoked && !row.released\)/);
   assert.match(sync, /needsFastRefresh \? 800 : 3_000/);
   assert.match(sync, /listRemoteTasks\(\)[\s\S]*?setRemoteStatus\(row\)/);
   assert.match(sidebar, /status: task.status, released: task.released/);
@@ -178,7 +178,13 @@ test('an explicit standalone Swarm renders its members from the Workstream Agent
     activeTab: 'members', requestedSwarmId: 'selected', cwd: 'C:/selected', onBackToWorkstreams() {}, onOpenMember() {},
   }));
   assert.match(html, /Standalone members/);
-  assert.match(html, /看板/);
+  assert.doesNotMatch(html, /Swarm 视图|看板/);
+  workstream.available = false;
+  const legacy = renderToStaticMarkup(createElement(exports.SwarmPanel, {
+    requestedSwarmId: 'selected', cwd: 'C:/selected', onOpenMember() {},
+  }));
+  assert.match(legacy, /看板/);
+  assert.match(legacy, /Standalone members/);
   assert.match(html, />Workstream</);
 });
 

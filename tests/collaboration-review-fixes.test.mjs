@@ -15,7 +15,7 @@ import { applyPeerDispatch, pendingDelivery } from '../dist-electron/collaborati
 import { peerTaskScope } from '../dist-electron/collaboration/peer-control-transport.js';
 import { SwarmStore } from '../dist-electron/swarm/swarm-store.js';
 import { inspectProjectMount } from '../dist-electron/collaboration/local-project-access.js';
-import { bundleDigest, createGitBundle, receiveGitBundle } from '../dist-electron/collaboration/git-bundle-sync.js';
+import { BundleLimitError, bundleDigest, createGitBundle, receiveGitBundle } from '../dist-electron/collaboration/git-bundle-sync.js';
 import { initializeLocalCollaborationRepository } from '../dist-electron/collaboration/repository-creation.js';
 import { git, makeRepo, tmpDir, waitFor } from './helpers/workstream-harness.mjs';
 
@@ -411,7 +411,7 @@ test('a failed turn waits for OS exit confirmation before becoming a releasable 
   assert.equal(task.status, 'released');
 });
 
-for (const mode of ['turn throws', 'transfer throws', 'no fallback']) {
+for (const mode of ['turn throws', 'transfer throws', 'too large', 'no fallback']) {
   test('remote worker distinguishes ' + mode + ' and protects undelivered snapshots', async t => {
     let exited = false;
     const { host, task, service, events, directory } = hostFixture(t, (_cli, _cwd, _permission, callbacks) => ({
@@ -430,6 +430,7 @@ for (const mode of ['turn throws', 'transfer throws', 'no fallback']) {
     service.transferGitBundle = async (_peer, _cwd, spec) => {
       want = spec.want;
       transfers++;
+      if (mode === 'too large') throw new BundleLimitError(undefined, true);
       if (mode === 'transfer throws') throw new Error('transfer rejected');
       return false;
     };
@@ -440,6 +441,18 @@ for (const mode of ['turn throws', 'transfer throws', 'no fallback']) {
     await host.reconcile(task);
     if (mode !== 'turn throws') {
       assert.equal(task.status, 'running');
+      if (mode === 'too large') {
+        assert.equal(task.deliveryError.code, 'RESULT_TOO_LARGE');
+        assert.match(task.deliveryError.message, /32 MiB/);
+        await host.close();
+        const restarted = new RemoteWorkerHost(service, join(directory, '..'), () => true, () => assert.fail('relaunched'));
+        t.after(() => restarted.close());
+        await assert.rejects(restarted.retryDelivery(task.id, task.attemptId));
+        await restarted.reconcile(task);
+        assert.ok(await stat(join(directory, 'pending')));
+        assert.equal(transfers, 1);
+        return;
+      }
       assert.equal(task.deliveryError.code, 'RESULT_DELIVERY_FAILED');
       assert.equal(task.dispatchFailure, undefined);
       assert.equal(transfers, 1);
@@ -793,6 +806,16 @@ test('bundle and review import belong to the dispatch clone, with legacy and rev
   const result = await waitFor(() => dispatch.importStatus(task.id)?.branch);
   assert.match(result, /^aha\/remote-import\//);
   assert.equal(git(sourceDir, 'rev-parse', result), want);
+  const file = await dispatch.resolveReview(task.id, task.attemptId, want, 'remote.txt');
+  assert.equal(await readFile(join(file.rootPath, file.relativePath), 'utf8'), 'review me');
+  for (const bad of ['../remote.txt', '.git', join(mountDir, 'remote.txt'), 'missing.txt', 'file:///remote.txt']) {
+    await assert.rejects(dispatch.resolveReview(task.id, task.attemptId, want, bad));
+  }
+  await assert.rejects(dispatch.resolveReview(task.id, 'old', want, 'remote.txt'));
+  await assert.rejects(dispatch.resolveReview(task.id, task.attemptId, base, 'remote.txt'));
+  grant.authorized = false;
+  await assert.rejects(dispatch.resolveReview(task.id, task.attemptId, want, 'remote.txt'));
+  grant.authorized = true;
   assert.equal(git(mountDir, 'for-each-ref', 'refs/heads/aha/remote-import'), '');
 
   task.status = 'running';

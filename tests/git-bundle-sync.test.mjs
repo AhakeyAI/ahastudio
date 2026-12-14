@@ -6,7 +6,8 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { HubConnection, HubHttpError } from '../dist-electron/collaboration/connection.js';
 import { CollaborationService } from '../dist-electron/collaboration/service.js';
-import { GitBundleTransport } from '../dist-electron/collaboration/git-bundle-transport.js';
+import { flowPayload, FrameType } from '../dist-electron/collaboration/peer-data-channel.js';
+import { GitBundleTransport, HUB_SEND_LIMIT } from '../dist-electron/collaboration/git-bundle-transport.js';
 import { bundleDigest, bundleId, bundleResultRef, BundleLimitError, createGitBundle, hasBundleCommit, receiveGitBundle,
   HUB_BUNDLE_CHUNK, P2P_BUNDLE_LIMIT }
   from '../dist-electron/collaboration/git-bundle-sync.js';
@@ -130,6 +131,68 @@ test('a local bundle over the direct limit never negotiates or uploads a relay b
   assert.deepEqual(messages, ['git.sync.negotiate']);
   assert.equal(uploads, 0);
   assert.equal(git(aRepo, 'for-each-ref', 'refs/aha/collaboration/bundle'), '');
+});
+
+test('exact Git result bundle limits, transport counters and origin fallback', { timeout: 120_000 }, async t => {
+  const root = await mkdtemp(join(tmpdir(), 'aha-exact-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { aRepo } = await createDispatchRepositories(root);
+  git(aRepo, 'config', 'pack.compression', '0');
+  git(aRepo, 'config', 'core.compression', '0');
+  const base = git(aRepo, 'rev-parse', 'HEAD');
+  const make = async target => {
+    let length = target - 1024;
+    for (let i = 0; i < 6; i++) {
+      git(aRepo, 'checkout', '-q', '--detach', base);
+      const want = await advance(aRepo, 'data.bin', Buffer.alloc(length, 1));
+      const bytes = await createGitBundle(aRepo, bundleId(), want, [base], target + 8192);
+      if (bytes.length === target) return { projectId: 'project', taskId: 't', attemptId: 'a',
+        bindingRevision: 1, purpose: 'result', base, want };
+      length += target - bytes.length;
+    }
+    assert.fail('could not construct exact bundle');
+  };
+  let direct = false;
+  let uploads = 0;
+  let transmitted = 0;
+  const transport = new GitBundleTransport({
+    direct: () => direct,
+    async send(peer, project, kind, { id }) {
+      const ack = stage => transport.accept(bundleEnvelope(peer, 'git.sync.ack', { id, stage }));
+      if (kind === 'git.sync.negotiate') ack('have');
+      else { if (direct) ack('ready'); ack('applied'); }
+    },
+    async connect() {
+      let frame;
+      let count = 0;
+      return {
+        onFrame(fn) { frame = fn; return () => {}; }, onAvailability: () => () => {}, close() {},
+        async send({ payload }) {
+          count += payload.length;
+          transmitted += payload.length;
+          frame({ frameType: FrameType.ACK_FLOW, payload: flowPayload(BigInt(count)) });
+        },
+      };
+    },
+    async upload(peer, manifest, bytes, signal, sent) { uploads += bytes.length; sent(bytes.length); },
+  });
+  t.after(() => transport.close());
+  const send = (spec, provider = 'none') => transport.transfer('B', aRepo, spec, provider);
+  assert.equal(await send(await make(HUB_SEND_LIMIT)), true);
+  await assert.rejects(send(await make(HUB_SEND_LIMIT + 1)), /4 MiB/);
+  assert.equal(uploads, HUB_SEND_LIMIT);
+  direct = true;
+  assert.equal(await send(await make(P2P_BUNDLE_LIMIT)), true);
+  assert.equal(transmitted, P2P_BUNDLE_LIMIT);
+  const oversized = await make(P2P_BUNDLE_LIMIT + 1);
+  for (direct of [true, false]) {
+    await assert.rejects(send(oversized), e => e instanceof BundleLimitError && e.directExceeded);
+    assert.equal(await send(oversized, 'github'), false);
+  }
+  assert.equal(transport.traffic.originFallback, 2);
+  assert.equal(transport.traffic.directBytes, transmitted);
+  assert.equal(transport.traffic.relayBytes, uploads);
+  t.diagnostic(JSON.stringify(transport.traffic));
 });
 
 function hubFixture() {

@@ -113,6 +113,9 @@
 .handheld .wrp-tabs .wrp-tab-close { opacity: 1; }
 .wrp-tabs .wrp-tab-close:hover { opacity: 1; background: var(--wrp-hover); }
 .wrp-tab.is-detail > button:first-child { max-width: 150px; }
+@container (max-width: 380px) {
+  .wrp-tabs .wrp-tab:not(.is-active) > button:first-child { padding-inline: 5px; }
+}
 .wrp-add-tab {
   display: inline-grid; place-items: center; flex-shrink: 0; width: 28px; height: 28px; margin-left: 2px; padding: 0; border: 0;
   border-radius: var(--radius-sm); background: transparent; color: var(--wrp-muted); cursor: pointer;
@@ -386,7 +389,12 @@ html.handheld .workspace-right-panel .wrp-target-trigger { height: auto; min-hei
 .wrp-private-repository label { display: grid; gap: 4px; }
 .wrp-private-repository input { min-width: 0; }
 .wrp-private-repository button { justify-self: start; }
-.remote-task-list { flex: none; overflow-y: auto; max-height: 24%; }
+.wrp-devices { flex: none; overflow-y: auto; max-height: 42%; border-top: 1px solid var(--border); }
+.remote-location { display: block; font-size: 11px; line-height: 1.6; overflow-wrap: anywhere; opacity: .82; }
+.ws-agent-row > .remote-location, .wrp-devices > .remote-location { padding: 0 12px 4px; }
+.ws-fused-panel .swarm-member-open { display: none; }
+.ws-fused-panel .swarm-member { padding: 6px 10px; border: 0; border-radius: 0; background: transparent; }
+.ws-fused-panel .swarm-member-last { margin: 2px 0; font-size: 11px; }
 .remote-task-row { display: flex; flex-shrink: 0; align-items: center; justify-content: space-between; gap: 6px; padding: 4px 8px; }
 .remote-task-summary { min-width: 0; display: flex; flex-direction: column; align-items: flex-start; }
 .remote-task-summary small { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

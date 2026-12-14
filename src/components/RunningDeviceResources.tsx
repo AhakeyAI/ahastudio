@@ -14,7 +14,7 @@ export function RunningDeviceResources({ win, ended, ptyId, remoteTaskId }: { wi
   const dispatchId = remote?.dispatchId;
   const targetId = remote ? remoteTaskId : ptyId ?? win?.workerId;
   const attemptId = remote?.attemptId;
-  const paused = ended || !!remote?.availability;
+  const paused = ended || !!remote?.availability || !!remote?.offline;
   const [expanded, setExpanded] = useState(false);
   const [unsupported, setUnsupported] = useState<string>();
   const [, render] = useState(0);
@@ -106,7 +106,8 @@ export function RunningDeviceResources({ win, ended, ptyId, remoteTaskId }: { wi
   const history = samples.get(key);
   const deviceName = remote ? remote.deviceName === key ? '远端设备' : remote.deviceName : machineName;
   return <DeviceResourceCard name={deviceName} targetId={targetId}
-    badge={remote ? remotePathLabels[remote.path ?? 'hub-ws-relay'] : '本机'}
+    badge={!remote ? '本机' : remote.availability === 'revoked' ? '授权已撤销' :
+      remote.offline || remote.availability ? '等待重连' : remote.path ? remotePathLabels[remote.path] : '连接中'}
     ended={ended} unsupported={unsupported === key && !paused} history={remote?.availability === 'revoked' ? undefined : history}
     expanded={expanded} onExpanded={setExpanded} />;
 }

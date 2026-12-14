@@ -1,3 +1,4 @@
+import { RemoteLocation } from '../RemoteTaskList';
 import { useEffect, useMemo, useState } from 'react';
 import { ChevronLeft, ChevronRight, Pause, Play, SkipBack } from 'lucide-react';
 import type { SwarmDetail } from '../../lib/swarm-client';
@@ -281,6 +282,7 @@ function WorkstreamSwarmGraph({
           expandAll={expandAll}
           hideInactive={hideInactive}
           current={current?.from ?? null}
+          remoteId={name => agentByHandle.get(name)?.remoteTaskId}
           onOpen={openByHandle}
         />
       ) : (
@@ -292,6 +294,7 @@ function WorkstreamSwarmGraph({
           spoke={activeNames}
           retired={projection.archived}
           current={current?.from ?? null}
+          remoteId={name => agentByHandle.get(name)?.remoteTaskId}
           onOpen={openByHandle}
         />
       )}
@@ -406,6 +409,7 @@ function S2SwarmGraph({ detail, onOpenMember }: { detail: SwarmDetail; onOpenMem
           expandAll={expandAll}
           hideInactive={hideInactive}
           current={current?.from ?? null}
+          remoteId={name => byName.get(name)?.remoteTaskId}
           onOpen={(name) => { const m = byName.get(name); if (m) onOpenMember?.(m.id); }}
         />
       ) : (
@@ -418,6 +422,7 @@ function S2SwarmGraph({ detail, onOpenMember }: { detail: SwarmDetail; onOpenMem
           spoke={new Set(visiblePosts.map((p) => p.from))}
           retired={new Set(team.filter((m) => m.state === 'killed').map((m) => m.name))}
           current={current?.from ?? null}
+          remoteId={name => byName.get(name)?.remoteTaskId}
           onOpen={(name) => { const m = byName.get(name); if (m) onOpenMember?.(m.id); }}
         />
       )}
@@ -426,8 +431,9 @@ function S2SwarmGraph({ detail, onOpenMember }: { detail: SwarmDetail; onOpenMem
 }
 
 function MentionsView({
-  names, centerName, retired, posts, cursor, expandAll, hideInactive, current, onOpen,
+  names, centerName, retired, posts, cursor, expandAll, hideInactive, current, onOpen, remoteId,
 }: {
+  remoteId: (name: string) => string | undefined;
   names: string[]; centerName: string; retired: ReadonlySet<string>; posts: SwarmDetail['posts']; cursor: number; expandAll: boolean;
   hideInactive: boolean; current: string | null; onOpen: (name: string) => void;
 }) {
@@ -469,6 +475,7 @@ function MentionsView({
               transform={`translate(${p.x - width / 2}, ${p.y - 13})`}
               onClick={() => onOpen(name)}
             >
+              <RemoteLocation id={remoteId(name)} svg />
               <rect width={width} height={26} rx={13} />
               <circle cx={14} cy={13} r={7} fill={color.fill} stroke={color.ink} strokeWidth={1.4} />
               <text x={26} y={17}>{label}</text>
@@ -487,8 +494,9 @@ function MentionsView({
 }
 
 function HiveView({
-  groups, centerLabel = '协调者', subHiveThreads, done, spoke, retired, current, onOpen,
+  groups, centerLabel = '协调者', subHiveThreads, done, spoke, retired, current, onOpen, remoteId,
 }: {
+  remoteId: (name: string) => string | undefined;
   groups: Array<{ title: string; names: string[] }>;
   centerLabel?: string;
   subHiveThreads?: ReadonlySet<string>;
@@ -563,6 +571,7 @@ function HiveView({
               className={`swarm-hive-cell is-${s}${isSubHive ? ' is-subhive' : ''}${retired.has(cell.name) ? ' is-retired' : ''}`}
               onClick={() => onOpen(isCenter ? 'orchestrator' : cell.name)}
             >
+              <RemoteLocation id={remoteId(cell.name)} svg />
               <polygon points={hexPoints(cell.x, cell.y, HEX - 2)} />
               <circle cx={cell.x} cy={cell.y - 7} r={8} fill={color.fill} stroke={color.ink} strokeWidth={1.4} />
               <text x={cell.x} y={cell.y + 14}>{isCenter ? centerLabel : cell.name.length > 9 ? `${cell.name.slice(0, 8)}…` : cell.name}</text>

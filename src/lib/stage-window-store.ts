@@ -44,6 +44,12 @@ export interface StageWindow {
     projectRoot: string;
     taskId?: string;
     status?: string;
+    attention?: 'approval' | 'question';
+    pending?: boolean;
+    tooLarge?: boolean;
+    stopping?: boolean;
+    offline?: boolean;
+    snapshotOid?: string;
     ended?: boolean;
     released?: boolean;
     availability?: 'waiting' | 'revoked';
@@ -272,12 +278,16 @@ class StageWindowStore {
     this.update({ windows: this.state.windows.map(item => item.id === id ? { ...item, remote } : item) }, false);
   }
 
-  setRemoteStatus({ dispatchId, status, ended, released }: Pick<NonNullable<StageWindow['remote']>,
-    'dispatchId' | 'status' | 'ended' | 'released'>) {
-    const win = this.state.windows.find(item => item.remote?.dispatchId === dispatchId);
-    if (!win?.remote || (!win.remote.availability && win.remote.status === status &&
-        win.remote.ended === ended && win.remote.released === released)) return;
-    const remote = { ...win.remote, status, ended, released, availability: undefined };
+  setRemoteStatus(row: Awaited<ReturnType<Window['vibeMeet']['collaboration']['listRemoteTasks']>>[number]) {
+    const win = this.state.windows.find(item => item.remote?.dispatchId === row.dispatchId &&
+      item.remote.attemptId === row.attemptId);
+    if (!win?.remote) return;
+    const { status, ended, released, attention, pending, tooLarge, stopping, offline, path, snapshotOid } = row;
+    const patch = { status, ended, released, attention, pending, tooLarge, stopping, offline, path, snapshotOid,
+      deviceName: row.name, availability: undefined };
+    const previous = win.remote;
+    if (Object.entries(patch).every(([key, value]) => previous[key as keyof typeof previous] === value)) return;
+    const remote = { ...previous, ...patch };
     this.update({ windows: this.state.windows.map(item => item.id === win.id ? { ...item, remote } : item) }, false);
   }
 

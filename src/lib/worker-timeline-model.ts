@@ -442,11 +442,15 @@ export function deriveSessionStageBadge(opts: {
   if (remote) {
     if (remote.availability === 'revoked') return { stageLabel: '授权已撤销', stageTone: 'failed' };
     if (remote.availability === 'waiting') return { stageLabel: '等待重连', stageTone: 'waiting_input' };
+    if (remote.stopping && remote.status !== 'stop-unconfirmed') return { stageLabel: '停止中', stageTone: 'awaiting_review' };
+    if (remote.tooLarge) return { stageLabel: '成果超出 32 MiB', stageTone: 'failed' };
+    if (remote.pending) return { stageLabel: '成果待回传', stageTone: 'awaiting_review' };
+    if (remote.offline) return { stageLabel: '等待重连', stageTone: 'waiting_input' };
     switch (remote.status) {
       case 'received': return { stageLabel: '启动中', stageTone: 'starting' };
       case 'running':
-        if (opts.hasOpenApproval) return { stageLabel: '等待确认', stageTone: 'waiting_permission' };
-        if (opts.hasOpenQuestion) return { stageLabel: '等待答复', stageTone: 'waiting_input' };
+        if (remote.attention === 'approval' || opts.hasOpenApproval) return { stageLabel: '等待确认', stageTone: 'waiting_permission' };
+        if (remote.attention === 'question' || opts.hasOpenQuestion) return { stageLabel: '等待答复', stageTone: 'waiting_input' };
         return { stageLabel: '工作中', stageTone: 'working' };
       case 'snapshot-ready': return { stageLabel: '待命', stageTone: 'done' };
       case 'stop-unconfirmed': return { stageLabel: '退出待确认', stageTone: 'awaiting_review' };

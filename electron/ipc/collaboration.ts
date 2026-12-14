@@ -10,7 +10,7 @@ import { isRuntimeReply, visibleTimeline, type RemoteWorkerView, type RuntimeRep
 import type { RemoteDispatchLocation } from '../collaboration/types.js';
 import { handleSecure, mainWindowSenderPolicy } from './validators.js';
 import { DEFAULT_MAX_ACTIVE_WORKERS } from '../collaboration/types.js';
-import { controlOutgoingTask, listOutgoingTasks, outgoingTask } from '../collaboration/remote-task-view.js';
+import { controlOutgoingTask, listOutgoingTasks, outgoingError, outgoingTask } from '../collaboration/remote-task-view.js';
 import { createPrivateRepository, initializeLocalCollaborationRepository, readRepositoryPublication, repositorySetup, resumePrivateRepository } from '../collaboration/repository-creation.js';
 import { runGitHubCli } from '../collaboration/github-cli.js';
 import { sameProjectPath } from '../collaboration/local-project-access.js';
@@ -50,6 +50,14 @@ export function registerCollaborationIpc(
       projects: service.configuration.listProjects(),
       autoPrepare: service.configuration.getAutoPrepare(),
       remoteDevices: listDevices?.() ?? { devices: [] },
+      receivedTasks: (service.getSnapshot()?.entities.task ?? []).filter(task =>
+        task.targetDeviceId === service.getStatus().deviceId && task.receivedAt != null && typeof task.sourceDeviceId === 'string').map(task => ({
+          id: task.id, title: String(task.taskTitle ?? task.id),
+          status: task.deliveryError && task.status === 'running' ? 'pending' : String(task.status),
+          source: service.getDeviceMetricsName(String(task.sourceDeviceId)) ?? String(task.sourceDeviceId),
+          delivered: Array.isArray(task.snapshots) ? task.snapshots.length : 0,
+          error: outgoingError(task, 'dispatchFailure') ?? outgoingError(task, 'deliveryError'),
+        })),
       pendingResults: workerHost && (await Promise.all((service.getSnapshot()?.entities.task ?? []).map(async task => {
         const code = (task.deliveryError as { code?: string })?.code;
         if (task.targetDeviceId !== service.getStatus().deviceId) return [];
@@ -278,6 +286,7 @@ export function registerRemoteTerminalIpc(
   getSenderWindow = (sender: WebContents) => BrowserWindow.fromWebContents(sender),
   importStatus?: RemoteSwarmDispatch['importStatus'],
   recover?: RemoteSwarmDispatch['recover'],
+  reviews?: Pick<RemoteSwarmDispatch, 'resolveReview' | 'reviewRoot'>,
 ): void {
   const authorize = mainWindowSenderPolicy(mainWindowId);
   const id = z.string().uuid();
@@ -333,6 +342,18 @@ export function registerRemoteTerminalIpc(
   const authorizeMetrics: typeof authorize = event => authorize(event) === true &&
     !!event.senderFrame && event.senderFrame === event.sender.mainFrame;
   const dispatchId = z.string().min(1).max(160);
+  handleSecure('collaboration:review-root', {
+    authorize: authorizeMetrics, handler: () => reviews?.reviewRoot,
+  });
+  handleSecure('collaboration:resolve-review', {
+    authorize: authorizeMetrics,
+    schema: z.object({ dispatchId, attemptId: dispatchId, oid: z.string().regex(/^[a-f0-9]{40,64}$/),
+      file: z.string().min(1).max(4096).optional() }).strict(),
+    async handler({ dispatchId, attemptId, oid, file }) {
+      if (!reviews) throw new Error('当前无法打开审查成果。');
+      return reviews.resolveReview(dispatchId, attemptId, oid, file);
+    },
+  });
   handleSecure('collaboration:list-remote-tasks', {
     authorize: authorizeMetrics, handler: () => listOutgoingTasks(service, importStatus),
   });

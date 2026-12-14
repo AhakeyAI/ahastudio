@@ -1,3 +1,4 @@
+import { RemoteLocation } from '../RemoteTaskList';
 import { useMemo, useState } from 'react';
 import { BRAIN_LOCAL_NOTICE, isBrainBoardMessage } from '../../lib/composer-slash-commands';
 import {
@@ -360,6 +361,7 @@ function WorkstreamUnifiedMembers({
           <span className="ws-agent-time" title={new Date(agent.updatedAt).toLocaleString()}>{time}</span>
         </div>
 
+        <RemoteLocation id={agent.remoteTaskId ?? swarmMember?.remoteTaskId} />
         {firstPerm && (
           <div className="ws-agent-sub">
             <ShieldAlert size={12} />
@@ -616,6 +618,7 @@ function S2SwarmMembers({
             <span className="swarm-spacer" />
             <span className="swarm-member-model swarm-tnum">{member.cliId}{member.model ? ` · ${member.model}` : ''}{latest ? ` · #${latest.seq}` : ''}</span>
           </div>
+          <RemoteLocation id={member.remoteTaskId} />
           <p className="swarm-member-last">{latest ? postHeadline(latest.text) : postHeadline(member.brief)}</p>
           {!retiredRow && (
             <div className="swarm-member-foot">

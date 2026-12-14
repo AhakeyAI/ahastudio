@@ -1,24 +1,41 @@
-import { useEffect, useState } from 'react';
+import { useRemoteTasks } from '../hooks/useStageWindows';
+import { deriveSessionStageBadge } from '../lib/worker-timeline-model';
+import { remotePathLabels } from './RemoteTerminalStage';
 import { isSamePath } from '../lib/git-panel-model';
 import { stageWindowStore } from '../lib/stage-window-store';
 
 type Tasks = Awaited<ReturnType<Window['vibeMeet']['collaboration']['listRemoteTasks']>>;
-const taskStatus: Record<string, string> = {
-  received: '已接单', running: '运行中', 'snapshot-ready': '成果已回传', stopped: '已停止',
-  'stop-unconfirmed': '退出待确认', released: '已释放', failed: '失败', rejected: '已拒绝', reconcile: '待核对',
-};
-
-function openTask(task: Tasks[number]) {
-  return stageWindowStore.openRemoteWorker(task.title, {
+function remoteInfo(task: Tasks[number]) {
+  return {
+    path: task.path, offline: task.offline, pending: task.pending, attention: task.attention,
+    stopping: task.stopping, tooLarge: task.tooLarge, snapshotOid: task.snapshotOid,
+    availability: task.revoked ? 'revoked' as const : undefined,
     dispatchId: task.dispatchId, attemptId: task.attemptId, taskId: task.taskId, projectRoot: task.projectRoot,
     deviceId: task.deviceId, deviceName: task.name, mode: task.mode, ended: task.ended,
     status: task.status, released: task.released,
-  });
+  };
+}
+
+function openTask(task: Tasks[number]) {
+  return stageWindowStore.openRemoteWorker(task.title, remoteInfo(task));
+}
+
+export function RemoteLocation({ id, svg }: { id?: string; svg?: boolean }) {
+  const task = useRemoteTasks(Boolean(id)).find(row => row.taskId === id);
+  if (!id) return null;
+  if (!task) return svg ? <title>等待重连</title> : <small className="remote-location">等待重连</small>;
+  const label = deriveSessionStageBadge({ remote: remoteInfo(task) }).stageLabel;
+  const path = !task.ended && !task.revoked && !task.offline && task.path && remotePathLabels[task.path];
+  const detail = [task.name, path, label, task.retained && '仅执行端保全',
+    task.result?.status === 'imported' && '已导入', task.result?.status === 'failed' && '导入失败'].filter(Boolean).join(' · ');
+  if (svg) return <title>{detail}</title>;
+  return <small className="remote-location" title={task.error || detail}>{detail}</small>;
 }
 
 export async function openRemoteMember(taskId: string, onNotify?: (message: string) => void) {
   try {
     const rows = await window.vibeMeet.collaboration.listRemoteTasks();
+    if (!Array.isArray(rows)) throw new Error('远端任务列表不可用');
     const task = rows.find(row => row.taskId === taskId);
     if (task && !task.revoked) await openTask(task);
     else onNotify?.('远端工作区尚未就绪。');
@@ -27,23 +44,10 @@ export async function openRemoteMember(taskId: string, onNotify?: (message: stri
   }
 }
 
-export function RemoteTaskList({ cwd, onNotify }: { cwd?: string; onNotify(message: string): void }) {
-  const [tasks, setTasks] = useState<Tasks>([]);
-  useEffect(() => {
-    const api = window.vibeMeet?.collaboration;
-    if (!cwd || !api) return;
-    let active = true;
-    let timer: ReturnType<typeof setTimeout>;
-    const refresh = async () => {
-      const rows = await api.listRemoteTasks().catch(() => []);
-      if (!active) return;
-      const scoped = Array.isArray(rows) ? rows.filter(row => isSamePath(row.projectRoot, cwd)) : [];
-      setTasks(scoped);
-      timer = setTimeout(() => void refresh(), scoped.some(task => !task.revoked && !task.released) ? 800 : 3_000);
-    };
-    void refresh();
-    return () => { active = false; clearTimeout(timer); };
-  }, [cwd]);
+export function RemoteTaskList({ cwd, onNotify, onReview }: {
+  cwd?: string; onNotify(message: string): void; onReview(path: string): void;
+}) {
+  const tasks = useRemoteTasks(Boolean(cwd));
   const recover = async (task: Tasks[number]) => {
     if (!task.recovery) return;
     const { token, label } = task.recovery;
@@ -57,23 +61,32 @@ export function RemoteTaskList({ cwd, onNotify }: { cwd?: string; onNotify(messa
     }
   };
   const visible = tasks.filter(task => cwd && isSamePath(task.projectRoot, cwd));
-  if (!visible.length) return null;
+  if (!visible.length) return <small className="remote-location">当前项目暂无远端任务</small>;
   return <section aria-label="远端成员" className="remote-task-list">
     {visible.map(task => <div key={task.taskId} className="remote-task-row">
       <div className="remote-task-summary">
-        <button type="button" disabled={task.revoked} onClick={() => void openTask(task)}>{task.title} · {task.name}</button>
-        <small>{task.retained ? '已停止 · 仅执行端本地保全' :
-          task.pending ? '执行完成 · 待回传' : taskStatus[task.status] ?? '等待处理'}</small>
+        <button type="button" disabled={task.revoked} onClick={() => void openTask(task).catch(() => onNotify('无法打开远端页签。'))}>{task.title} · {task.name}</button>
+        <RemoteLocation id={task.taskId} />
         {task.recovery && <button type="button" onClick={() => void recover(task)}>{task.recovery.label}</button>}
         {task.result?.status === 'importing' && <small>正在导入成果</small>}
-        {task.result?.branch && <small title={task.result.branch}>{task.result.branch}</small>}
+        {task.result?.branch && task.snapshotOid && !task.revoked && !task.released &&
+          <button type="button" title={task.result.branch} onClick={async () => {
+            try {
+              const result = await window.vibeMeet.collaboration.resolveReview({
+                dispatchId: task.dispatchId, attemptId: task.attemptId, oid: task.snapshotOid!,
+              });
+              if ('error' in result) onNotify(result.error);
+              else onReview(result.rootPath);
+            } catch { onNotify('无法打开审查工作树。'); }
+          }}>打开审查工作树</button>}
         {task.error && <small title={task.error}>{task.error}</small>}
         {task.result?.error && task.result.error !== task.error && <small title={task.result.error}>{task.result.error}</small>}
       </div>
       {(task.canStop || task.canRelease) && <button type="button" onClick={() => {
         void window.vibeMeet.collaboration.controlRemoteWorker({
           dispatchId: task.dispatchId, attemptId: task.attemptId, operation: task.canRelease ? 'release' : 'stop',
-        }).then(result => { if (!result.ok) onNotify(result.error ?? '远端操作失败'); });
+        }).then(result => { if (!result.ok) onNotify(result.error ?? '远端操作失败'); })
+          .catch(() => onNotify('远端操作失败，请检查连接。'));
       }}>{task.canRelease ? '释放' : '停止'}</button>}
     </div>)}
   </section>;

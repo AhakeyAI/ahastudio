@@ -1,5 +1,6 @@
 import { useMemo, useState, useSyncExternalStore, type CSSProperties, type DragEvent, type ReactNode } from 'react';
 import { Archive, ArchiveRestore, ChevronRight, FolderOpen, FolderPlus, MoreHorizontal, Pencil, Plus, Search, Trash2 } from 'lucide-react';
+import { deriveSessionStageBadge } from '../../lib/worker-timeline-model';
 import { agentStatusLabel, isAgentStatusVisible } from '../../lib/agent-status-view';
 import { isSamePath } from '../../lib/git-panel-model';
 import { isProjectCollapsed } from '../../lib/sidebar-layout';
@@ -114,6 +115,7 @@ function hasDraggedFiles(event: DragEvent<HTMLElement>) {
 export interface WorkspaceSidebarProps {
   windowLineage: WindowLineage;
   visibleFolders: string[];
+  reviews?: string[];
   selectedCwd: string | undefined;
   activeWindowId: string | null;
   collapsedProjects: ReadonlySet<string>;
@@ -156,7 +158,7 @@ export interface WorkspaceSidebarProps {
 /** Left column: search, the flat Workstreams list, then project folders and the tabs opened under each. */
 export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
   const {
-    windowLineage, visibleFolders, selectedCwd, activeWindowId, collapsedProjects, agentSessions,
+    windowLineage, visibleFolders, reviews = [], selectedCwd, activeWindowId, collapsedProjects, agentSessions,
     getWindowLeafIds, getActiveLeafId, windowAgentStatus, isLeafUnread, projectMenuModel,
     onToggleProject, onSelectFolder, onSelectTab, onNewConversationIn, onAddFolder, onFolderAdded,
     sidebarWidth, resizeTarget, onCommitWidth, switcher, legacyImport, footer,
@@ -282,7 +284,7 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
         </TipButton>
       </div>
       <div className="terminal-directory-list scrollbar-sidebar">
-        {visibleFolders.map((path) => {
+        {[...visibleFolders, ...reviews].map((path) => {
           const lineageItems = filterLineageForFolder(projectLineage, path);
           const tabs = lineageItems.map((item) => item.win);
           const matchingLineage = lineageItems.filter((item) =>
@@ -293,7 +295,7 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
           }
           // A search match always shows its sessions, even inside a collapsed project.
           const collapsed = !query && isProjectCollapsed(collapsedProjects, path);
-          const name = folderName(path);
+          const name = reviews.includes(path) ? '成果审查 · ' + folderName(path).slice(0, 7) : folderName(path);
           const menu = projectMenuModel(path);
           const unread = tabs.reduce(
             (count, win) => count + getWindowLeafIds(win.id).filter(isLeafUnread).length,
@@ -371,7 +373,7 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
                     className={`terminal-directory-session ${depth > 0 ? 'is-child-worker' : ''} ${activeWindowId === win.id ? 'is-active' : ''}`}
                     style={depth > 0 ? ({ paddingLeft: `${12 + depth * 14}px` } as CSSProperties) : undefined}
                     onClick={() => onSelectTab(win.id)}
-                    title={(isSession ? undefined : state.error) ?? win.title}
+                    title={(isSession || win.remote ? undefined : state.error) ?? win.title}
                   >
                     {depth > 0 && (
                       <span className="terminal-lineage-connector" aria-hidden="true">
@@ -381,6 +383,7 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
                     {isPreview ? <StageFileIcon win={win} /> : <TerminalProfileIcon id={win.localCliId === 'shell' ? win.shellId : win.localCliId} size={14} />}
                     <span>{win.title}</span>
                     {(() => {
+                      if (win.remote) return <small>{deriveSessionStageBadge({ remote: win.remote }).stageLabel}</small>;
                       if (isSession) {
                         const directSession = win.workerId
                           ? agentSessions.find((item) => item.id === win.workerId)
@@ -439,7 +442,7 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
             </div>
           );
         })}
-        {!visibleFolders.length && (
+        {!visibleFolders.length && !reviews.length && (
           <p className="terminal-directory-hint">添加项目目录，或把文件夹拖到这里。</p>
         )}
         {windowActions && shownArchived.length > 0 && (

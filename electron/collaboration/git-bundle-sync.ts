@@ -59,7 +59,7 @@ export function bundleDigest(data: Uint8Array) {
 export function bundleId() { return randomBytes(16).toString('hex'); }
 
 export class BundleLimitError extends Error {
-  constructor(message = 'Git bundle 超过当前传输容量。') { super(message); }
+  constructor(message = 'Git bundle 超过当前传输容量。', readonly directExceeded = false) { super(message); }
 }
 
 const ref = (id: string) => 'refs/aha/collaboration/bundle/' + id;
@@ -105,7 +105,7 @@ export async function createGitBundle(cwd: string, id: string, want: string, hav
     const limiter = new Transform({
       transform(chunk: Buffer, _encoding, done) {
         size += chunk.length;
-        done(size > limit ? new BundleLimitError() : null, chunk);
+        done(size > limit ? new BundleLimitError(undefined, limit === P2P_BUNDLE_LIMIT) : null, chunk);
       },
     });
     const timeout = AbortSignal.timeout(45_000);

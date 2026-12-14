@@ -96,6 +96,10 @@ async function snapshotWorktree(worker: Worker): Promise<string> {
   }
 }
 
+export function workerIntentKey(account: import('./service.js').CollaborationStatus['account'], deviceId: unknown, task: HubEntity) {
+  return createHash('sha256').update(JSON.stringify([account, deviceId, task.id, task.attemptId])).digest('hex');
+}
+
 export class RemoteWorkerHost {
   private readonly retries = new Map<string, string>();
   private readonly attempted = new Map<string, number>();
@@ -191,9 +195,7 @@ export class RemoteWorkerHost {
 
   private intentDirectory(task: HubEntity) {
     const status = this.service.getStatus();
-    return join(this.directory, createHash('sha256').update(JSON.stringify([
-      status.account, status.deviceId, task.id, task.attemptId,
-    ])).digest('hex'));
+    return join(this.directory, workerIntentKey(status.account, status.deviceId, task));
   }
 
   private event(task: HubEntity, status: string, fields: Record<string, unknown> = {}) {
@@ -318,6 +320,7 @@ export class RemoteWorkerHost {
           }
           return;
         } else {
+          if ((task.deliveryError as { code?: string })?.code === 'RESULT_TOO_LARGE') return;
           const requested = (retry && retry === pendingDelivery(task)) || task.retryRequested === true;
           const needsDirect = (task.deliveryError as { code?: string })?.code === 'RESULT_NEEDS_DIRECT';
           const first = !this.attempted.has(intent);
@@ -696,10 +699,12 @@ export class RemoteWorkerHost {
       const receipt = await this.event(task, 'snapshot-ready', { baseCommit, snapshotOid, branch });
       if (receipt.status !== 'sent') throw new Error('交付未确认。');
     } catch (error) {
+      const tooLarge = error instanceof BundleLimitError && error.directExceeded;
       const needsDirect = directOnly || error instanceof BundleLimitError;
       if (current()) await this.event(task, 'running', { deliveryError: {
-        code: needsDirect ? 'RESULT_NEEDS_DIRECT' : 'RESULT_DELIVERY_FAILED',
-        message: needsDirect ? '成果超过 Hub 发送上限，等待直连恢复。' : '执行完成，成果待回传。',
+        code: tooLarge ? 'RESULT_TOO_LARGE' : needsDirect ? 'RESULT_NEEDS_DIRECT' : 'RESULT_DELIVERY_FAILED',
+        message: tooLarge ? '成果超过直连 32 MiB 上限，原件留在执行设备。停止后请在执行设备保全分支。' :
+          needsDirect ? '成果超过 Hub 发送上限，等待直连恢复。' : '执行完成，成果待回传。',
         attempts: Number((task.deliveryError as { attempts?: number })?.attempts ?? 0) + 1, lastAttemptAt: Date.now(),
       } });
       return;

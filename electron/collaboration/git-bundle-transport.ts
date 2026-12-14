@@ -153,7 +153,7 @@ export class GitBundleTransport {
       } catch (error) {
         signal.throwIfAborted();
         if (error instanceof BundleLimitError && provider === 'none') {
-          throw new Error('纯本地仓库的 Git bundle 超过直连 32 MiB 上限。请点击「新建私有 GitHub 仓库」绑定远端。');
+          throw new BundleLimitError('纯本地仓库的 Git bundle 超过直连 32 MiB 上限。可在源项目绑定私有 GitHub 仓库。', true);
         }
       }
     }
@@ -165,6 +165,7 @@ export class GitBundleTransport {
       return true;
     } catch (error) {
       if (error instanceof BundleLimitError) {
+        if (error.directExceeded) throw error;
         throw new BundleLimitError('纯本地仓库的 Git bundle 超过 Hub 的 4 MiB 发送上限。请连接同一局域网，或点击「新建私有 GitHub 仓库」。');
       }
       throw error;
@@ -190,9 +191,11 @@ export class GitBundleTransport {
         if (spec.base === spec.want) throw new Error('对端无法核对成果的已批准基线。');
       }
       const have = spec.purpose === 'result' ? [spec.base!] : before.have ?? [];
-      const limit = route === 'direct' ? P2P_BUNDLE_LIMIT : HUB_SEND_LIMIT;
+      // Classify a pending result once, even when the first route is relay.
+      const limit = route === 'direct' || spec.purpose === 'result' ? P2P_BUNDLE_LIMIT : HUB_SEND_LIMIT;
       const bytes = await createGitBundle(cwd, id, spec.want, have, limit, signal);
       signal.throwIfAborted();
+      if (route === 'relay' && bytes.length > HUB_SEND_LIMIT) throw new BundleLimitError();
       const manifest: GitBundleManifest = { ...spec, id, route, byteLength: bytes.byteLength, sha256: bundleDigest(bytes) };
       if (route === 'direct') {
         channel = await this.wire.connect(peer, id);
