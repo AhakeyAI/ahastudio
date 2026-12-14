@@ -8,10 +8,12 @@ export const IDLE_AFTER_MS = 60 * 24 * 60 * 60 * 1000
 const MAX_ROWS = 4096
 const row = z.strictObject({
   shown: z.int().nonnegative(), read: z.int().nonnegative(), quoted: z.int().nonnegative(), lastAt: z.int().nonnegative(),
+  /** Times the person said the entry had nothing to do with the turn that carried it. */
+  dismissed: z.int().nonnegative().default(0),
 })
 const file = z.strictObject({ version: z.literal(1), entries: z.record(z.uuid(), row) })
 export type UsageRow = z.infer<typeof row>
-export type UsageKind = 'shown' | 'read' | 'quoted'
+export type UsageKind = 'shown' | 'read' | 'quoted' | 'dismissed'
 
 /**
  * How often each entry reached a model: opaque IDs, counters and a timestamp, never stored text.
@@ -49,7 +51,8 @@ export class BrainUsage {
   /** Orders equally relevant entries: ones a model chose to read rank above ones only shown. */
   weight(projectId: string, id: string) {
     const used = this.get(projectId, id)
-    return used ? used.read * 4 + used.quoted * 4 + Math.min(used.shown, 3) : 0
+    // The person's "not relevant" outweighs having been shown, never what a model chose to read or the person quoted.
+    return used ? used.read * 4 + used.quoted * 4 + Math.min(used.shown, 3) - used.dismissed * 3 : 0
   }
 
   /** True for an entry confirmed long ago that no model has been given since. */
@@ -64,9 +67,10 @@ export class BrainUsage {
     const lastAt = this.now()
     for (const id of new Set(ids)) {
       if (!z.uuid().safeParse(id).success) continue
-      const used = rows.get(id) ?? { shown: 0, read: 0, quoted: 0, lastAt }
+      const used = rows.get(id) ?? { shown: 0, read: 0, quoted: 0, dismissed: 0, lastAt }
       rows.delete(id)
-      rows.set(id, { ...used, [kind]: used[kind] + 1, lastAt })
+      // Being waved away is not use: it leaves the idle clock alone.
+      rows.set(id, { ...used, [kind]: used[kind] + 1, lastAt: kind === 'dismissed' ? used.lastAt : lastAt })
       if (rows.size > MAX_ROWS) rows.delete(rows.keys().next().value!)
     }
     this.schedule(projectId)

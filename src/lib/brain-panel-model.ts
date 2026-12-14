@@ -48,6 +48,7 @@ export function brainUsageText(item: BrainOverviewItem, now: number): string | n
     used.shown ? `提供 ${used.shown} 次` : '',
     used.read ? `模型读取正文 ${used.read} 次` : '',
     used.quoted ? `本人引用 ${used.quoted} 次` : '',
+    used.dismissed ? `你标记不相关 ${used.dismissed} 次` : '',
     days === 0 ? '最近今天' : `最近 ${days} 天前`,
   ].filter(Boolean).join(' · ');
 }

@@ -1,3 +1,4 @@
+import { join } from 'node:path'
 import type { BrainUsage } from './usage.js'
 import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
@@ -8,6 +9,7 @@ import { card, closestAction, editActions, rankArgs, rememberParts, scopeArgs, s
 import { captureBaseline, collectSeeds, resolveHead, verifyEvidence, type EvidenceResult, type TaskFact } from './evidence.js'
 import { applies, assertClean, platformName, USER_LAYER_ID, type Entry, type HighImpact, type Scope } from './model.js'
 import { BrainProjects } from './projects.js'
+import { fingerprint } from './snapshot.js'
 
 export type { BrainAction, BrainCard, BrainPick } from './cards.js'
 export interface BrainSession {
@@ -32,7 +34,7 @@ export interface BrainOverviewItem {
   /** Who proposed a pending model candidate, for the composer's "new candidates" notice. */
   proposedBy?: string
   /** How often models were given this entry (`shown`), read its body (`read`) or got it quoted. */
-  usage?: { shown: number; read: number; quoted: number; lastAt: number }
+  usage?: { shown: number; read: number; quoted: number; dismissed: number; lastAt: number }
   /** In effect, confirmed long ago and not given to any model since: worth a look. */
   idle?: true
   /** From the person's own layer: applies in every project; its commands start with `/brain me`. */
@@ -86,15 +88,16 @@ const help = [
   '/brain batch <批次> · /brain select <批次> <勾选的 ID 或 none> · /brain confirm <预览码>',
   '/brain me · 全局偏好（对所有项目生效）：/brain me 记住：内容 · /brain me approve|reject|revoke|edit|retitle|show|history|purge <id>',
   '/brain global <id> · 把一条已确认、无代码依据、项目范围的记忆复制为待审的全局偏好',
+  '/brain irrelevant <id> · 告诉宿主这条记忆与刚才的话题无关，之后相关度相同时它会排得更靠后（不改动条目）',
   '/brain purge <id> · /brain retry · /brain projects · /brain relink <项目 ID>',
   '/brain recover · /brain recover registry',
 ].join('\n')
 const usage = (): never => { throw new Error('brain_usage') }
 export const BRAIN_ACTIONS = ['help', 'seed', 'propose', 'list', 'search', 'show', 'history', 'quote', 'retitle', 'approve',
   'reject', 'revoke', 'verify', 'edit', 'scope', 'rank', 'batch', 'select', 'confirm', 'purge', 'retry', 'projects', 'relink',
-  'recover', 'me', 'global', 'rewrite'] as const
+  'recover', 'me', 'global', 'rewrite', 'irrelevant'] as const
 const ACTIONS = new Set<string>(BRAIN_ACTIONS)
-const WRITES = new Set(['seed', 'propose', 'approve', 'reject', 'revoke', 'edit', 'retitle', 'rewrite', 'verify', 'scope', 'rank', 'confirm', 'retry', 'global'])
+const WRITES = new Set(['seed', 'propose', 'approve', 'reject', 'revoke', 'edit', 'retitle', 'rewrite', 'verify', 'scope', 'rank', 'confirm', 'retry', 'global', 'irrelevant'])
 // What the person's own layer supports. It has no code evidence, scopes, ranks, seeds or quotes.
 const USER_ACTIONS = new Set(['list', 'search', 'show', 'history', 'propose', 'approve', 'reject', 'revoke', 'edit', 'retitle', 'rewrite', 'purge', 'confirm', 'retry'])
 const userCommand = (command: string) => command.replace(/^\/brain (?!confirm\b|me\b)/, '/brain me ')
@@ -230,7 +233,7 @@ function safeReceipt(receipt: BrainReceipt, options: BrainOptions) {
   return receipt
 }
 
-const USAGE_ACTIONS = new Set(['propose', 'list', 'search', 'show', 'history', 'quote', 'retitle', 'rewrite', 'approve', 'reject',
+const USAGE_ACTIONS = new Set(['propose', 'irrelevant', 'list', 'search', 'show', 'history', 'quote', 'retitle', 'rewrite', 'approve', 'reject',
   'revoke', 'verify', 'edit', 'scope', 'rank', 'batch', 'select', 'confirm', 'purge'])
 const savedNotice: Record<string, string> = {
   approve: '已批准 · 从下一轮对话起按范围生效', reject: '已驳回', revoke: '已撤销 · 之后不再提供给模型',
@@ -329,9 +332,10 @@ export class BrainCommands {
     const facts = await this.tasks(session, repo.commonDir)
     const head = await resolveHead(repo.rootPath)
     const items: BrainOverviewItem[] = []
-    this.usage?.prune(store.id, new Set(all.map(e => e.id)))
+    // Entries of the person's own layer are counted under the project that carried them.
+    this.usage?.prune(store.id, new Set([...all.map(e => e.id), ...everywhere.map(item => item.card.id)]))
     for (const e of all.slice(-OVERVIEW_LIMIT).reverse()) {
-      const evidence = e.status === 'confirmed' ? await verifyEvidence(repo.rootPath, e, facts, { head }) : undefined
+      const evidence = e.status === 'confirmed' ? await this.panelEvidence(repo.rootPath, e, facts, head) : undefined
       const on = active.has(e.id)
       const used = e.status === 'confirmed' ? this.usage?.get(store.id, e.id) : undefined
       items.push({
@@ -367,6 +371,26 @@ export class BrainCommands {
     }
     assertClean(overview, this.options.secrets())
     return overview
+  }
+
+  // The panel reloads after every change. An entry whose revision, branch head, files and tasks are
+  // all as they were last time has the same evidence result; only this local view reuses it, never
+  // what a model is given.
+  private readonly checked = new Map<string, { stamp: string; result: EvidenceResult }>()
+  private async panelEvidence(root: string, e: Entry, facts: TaskFact[], head: string | null) {
+    let stamp: string | undefined
+    try {
+      stamp = [head, ...e.evidenceRefs.map(ref => fingerprint(join(root, ...ref.path.split('/'))) + '@' +
+        (ref.task ? facts.find(t => t.key === ref.task)?.status ?? 'none' : ''))].join('|')
+    } catch { /* A missing or irregular file is checked the slow way. */ }
+    const key = root + '\0' + e.id + '@' + e.revision
+    const cached = this.checked.get(key)
+    if (stamp && cached?.stamp === stamp) return cached.result
+    const result = await verifyEvidence(root, e, facts, { head })
+    if (this.checked.size >= 2000) this.checked.clear()
+    if (stamp && head) this.checked.set(key, { stamp, result })
+    else this.checked.delete(key)
+    return result
   }
 
   /** Panel rows of the person's own layer; their buttons run `/brain me …`. */
@@ -619,6 +643,16 @@ export class BrainCommands {
       const members = store.reviewList().filter(e => e.batchId === batchId && e.status === 'pending').map(e => e.id)
       const selected = rest.join(' ') === 'none' ? [] : rest.map(id => resolveBrainId(id, members, false, 'brain_invalid_selection'))
       return preview({ action: 'batch', batchId, selected })
+    }
+    if (action === 'irrelevant') {
+      if (userLayer || !this.usage) return usage()
+      const mine = projects.user()?.reviewList() ?? []
+      const id = resolveBrainId(args, [...allIds(), ...mine.map(e => e.id)])
+      const e = store.history(id).at(-1) ?? mine.find(row => row.id === id)
+      if (!e || e.status !== 'confirmed') throw new Error('brain_confirmed_required')
+      this.usage.record(store.id, [id], 'dismissed')
+      const notice = '已记下：「' + (e.title.length > 40 ? e.title.slice(0, 39) + '…' : e.title) + '」与刚才的话题无关。条目没有改动，之后相关度相同时它会排得更靠后。'
+      return receipt(notice, { notice, actions: [{ label: '撤销这条记忆', command: (mine.includes(e) ? '/brain me revoke ' : '/brain revoke ') + e.id, confirm: '确认撤销' }] })
     }
     if (action === 'purge') {
       const e = store.history(resolveBrainId(args, allIds())).at(-1)

@@ -237,7 +237,7 @@ test('renderer: memory panel shows how models used an entry, the idle queue and 
   const day = 86_400_000
   assert.equal(m.brainUsageText(item({}), 0), null)
   assert.equal(m.brainUsageText(item({ idle: true }), 0), '确认后还没有提供给过模型')
-  assert.equal(m.brainUsageText(item({ usage: { shown: 3, read: 1, quoted: 0, lastAt: day } }), 6 * day + 5), '提供 3 次 · 模型读取正文 1 次 · 最近 5 天前')
+  assert.equal(m.brainUsageText(item({ usage: { shown: 3, read: 1, quoted: 0, dismissed: 2, lastAt: day } }), 6 * day + 5), '提供 3 次 · 模型读取正文 1 次 · 你标记不相关 2 次 · 最近 5 天前')
   assert.equal(m.brainUsageText(item({ usage: { shown: 0, read: 0, quoted: 2, lastAt: day } }), day + 5), '本人引用 2 次 · 最近今天')
   const rows = [item({ idle: true }), item({})]
   assert.equal(m.filterBrainItems(rows, 'idle', '').length, 1)
@@ -300,4 +300,14 @@ test('renderer: panel groups the person\'s own layer, saves wording as one revis
   ]
   assert.deepEqual(brainMenu('/brain global ', picks).items.map(i => i.text), ['/brain global p1'])
   assert.deepEqual(brainMenu('/brain rewrite ', picks).items.map(i => i.text), ['/brain rewrite p1@r2 项目范围 | 正文', '/brain rewrite p2@r2 分支范围 | '])
+})
+
+test('renderer: the memory chip lets the person wave away an entry through the receipt runner', () => {
+  const read = path => readFileSync(new URL('../src/' + path, import.meta.url), 'utf8')
+  const chip = read('components/agent-session/BrainContextChip.tsx')
+  assert.match(chip, /onIrrelevant\(item\.id\)/)
+  assert.doesNotMatch(chip, /brainCommand|vibeMeet/)
+  assert.match(read('components/agent-session/SessionComposer.tsx'), /onIrrelevant: \(id: string\) => \{ void brain\.run\('\/brain irrelevant ' \+ id\); \}/)
+  const hook = read('components/brain/useBrainOverview.ts')
+  assert.match(hook, /loadShared\(owner, load\)/)
 })

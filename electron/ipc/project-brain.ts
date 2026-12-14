@@ -24,6 +24,7 @@ const usages: Record<string, { error: string; fill: string }> = {
   history: { error: '请写条目短 ID，例如 /brain history 1a2b3c4d。', fill: '/brain history ' },
   quote: { error: '请写一条已生效记忆的短 ID，例如 /brain quote 1a2b3c4d。', fill: '/brain quote ' },
   purge: { error: '请写条目短 ID，例如 /brain purge 1a2b3c4d。', fill: '/brain purge ' },
+  irrelevant: { error: '请写一条已生效记忆的短 ID，例如 /brain irrelevant 1a2b3c4d。', fill: '/brain irrelevant ' },
   approve: { error: '请写待审条目的短 ID，例如 /brain approve 1a2b3c4d（@r 修订号可省略）。改后批准写作 /brain approve <条目> 新标题 | 新正文。', fill: '/brain approve ' },
   reject: { error: '请写待审条目的短 ID，例如 /brain reject 1a2b3c4d。', fill: '/brain reject ' },
   revoke: { error: '请写已确认条目的短 ID，例如 /brain revoke 1a2b3c4d。', fill: '/brain revoke ' },

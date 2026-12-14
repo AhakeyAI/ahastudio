@@ -1663,3 +1663,8 @@ html.handheld .agent-session-view .asv-suggest-row { min-height: 36px; }
 .asv-history-hint { display: flex; align-items: center; justify-content: center; gap: 8px; padding: 24px 12px; color: var(--asv-ink-2); font-size: 12.5px; text-align: center; }
 .asv-history-more { display: flex; margin: 8px auto 0; }
 .asv-history-foot { margin: 0; padding: 9px 16px 11px; border-top: 1px solid var(--asv-line); color: var(--asv-ink-2); font-size: 11.5px; line-height: 1.5; }
+.agent-session-view .asv-brain-row { display: flex; align-items: center; gap: 4px; }
+.agent-session-view .asv-brain-row > .asv-pop-row { flex: 1; min-width: 0; }
+.agent-session-view .asv-brain-wave { flex: none; border: 0; background: transparent; color: var(--workspace-muted); font-size: 11px; padding: 3px 6px; border-radius: 5px; cursor: pointer; }
+.agent-session-view .asv-brain-wave:hover:not(:disabled) { color: var(--workspace-ink-strong); background: var(--asv-hover); }
+.agent-session-view .asv-brain-wave:disabled { cursor: default; opacity: 0.6; }

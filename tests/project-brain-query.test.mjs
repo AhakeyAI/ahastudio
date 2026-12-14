@@ -837,7 +837,7 @@ test('P3: usage counts what reached a model, orders ties, flags idle entries and
   // Reading one body outranks being shown, so the entry models actually open comes first.
   const later = byId[1]
   await reader.query(h.session, { id: later })
-  assert.deepEqual(usage.get(h.store.id, later), { shown: 1, read: 1, quoted: 0, lastAt: now })
+  assert.deepEqual(usage.get(h.store.id, later), { shown: 1, read: 1, quoted: 0, dismissed: 0, lastAt: now })
   assert.deepEqual(await order(), [later, byId[0]])
   const quote = { id: byId[0], sessionId: 's', projectId: h.store.id, revision: 2 }
   await reader.index(h.session, '', null, false, undefined, quote)
@@ -853,7 +853,7 @@ test('P3: usage counts what reached a model, orders ties, flags idle entries and
   const commands = new BrainCommands(h.owner, h.options, async () => [], undefined, usage)
   const overview = () => commands.overview(h.session)
   assert.equal((await overview()).counts.idle, 0)
-  assert.deepEqual((await overview()).items.find(i => i.card.id === later).usage, { shown: 1, read: 1, quoted: 0, lastAt: now })
+  assert.deepEqual((await overview()).items.find(i => i.card.id === later).usage, { shown: 1, read: 1, quoted: 0, dismissed: 0, lastAt: now })
   now += IDLE_AFTER_MS
   const idle = await overview()
   assert.equal(idle.counts.idle, 2)
@@ -869,4 +869,40 @@ test('P3: usage counts what reached a model, orders ties, flags idle entries and
   assert.equal(existsSync(join(h.root, ghost)), false)
   usage.record('../escape', [a], 'shown')
   assert.equal(usage.get('../escape', a), undefined)
+})
+
+test('P3: "not relevant" is the person\'s signal: it lowers a tie, changes no entry and is not use', async t => {
+  const h = await setup(t)
+  let now = 20_000
+  const usage = new BrainUsage(h.root, () => now, 0)
+  const reader = new BrainReader(h.root, h.options, async () => [], usage)
+  const a = h.add('导出 甲方案')
+  const b = h.add('导出 乙方案')
+  const [first, second] = [a, b].sort()
+  const commands = new BrainCommands(h.owner, h.options, async () => [], undefined, usage)
+  const run = (text, role = 'direct') => commands.run(() => ({ sessionId: 's', role, cwd: h.cwd }), '/brain ' + text)
+  const order = async () => (await reader.query(h.session, { query: '导出' })).items.map(e => e.id)
+  assert.deepEqual(await order(), [first, second])
+  const revision = h.store.revision
+  const receipt = await run('irrelevant ' + first.slice(0, 8))
+  assert.match(receipt.notice, /与刚才的话题无关。条目没有改动/)
+  assert.deepEqual(receipt.actions.map(action => action.command), ['/brain revoke ' + first])
+  assert.equal(h.store.revision, revision, 'no entry revision')
+  assert.deepEqual(usage.get(h.store.id, first), { shown: 0, read: 0, quoted: 0, dismissed: 1, lastAt: now })
+  assert.deepEqual(await order(), [second, first])
+  // A model reading the entry later outweighs one dismissal.
+  await reader.query(h.session, { id: first })
+  assert.deepEqual(await order(), [first, second])
+  // It does not reset the idle clock, and counters from older files load without the field.
+  const before = usage.get(h.store.id, second)?.lastAt
+  now += 5000
+  await run('irrelevant ' + second)
+  assert.equal(usage.get(h.store.id, second).lastAt, before ?? now)
+  const overview = await commands.overview(h.session)
+  assert.equal(overview.items.find(item => item.card.id === second).usage.dismissed, 1)
+  await assert.rejects(run('irrelevant ' + first, 'member'), /member_read_only/)
+  await assert.rejects(run('irrelevant 00000000'), /brain_missing/)
+  const pending = h.store.propose(draft('还没批准'), 'author')
+  await assert.rejects(run('irrelevant ' + pending), /brain_confirmed_required/)
+  await assert.rejects(new BrainCommands(h.owner, h.options, async () => []).run(h.session, '/brain irrelevant ' + first), /brain_usage_irrelevant/)
 })
