@@ -395,7 +395,7 @@
 		(exclude_from_sim no)
 		(in_bom yes)
 		(on_board yes)
-		(dnp no)
+		(dnp yes)
 		(uuid "01cbc63a-41d9-595f-91a8-2dbe24c81f43")
 		(property "Reference" "SW1"
 			(at 52.07 48.26 0)
@@ -431,7 +431,7 @@
 				(hide yes)
 			)
 		)
-		(property "Description" "Hand-placed after SMT; pads ENIG, no paste"
+		(property "Description" "Not SMT-assembled: apply the dome by hand after assembly; pads ENIG, no paste"
 			(at 50.8 50.8 0)
 			(effects
 				(font
@@ -474,15 +474,26 @@
 		)
 		(uuid "1c4e4ed3-5c2b-5966-bb49-5dd76049cc76")
 	)
-	(label "KEY_RAW"
+	(global_label "KEY_RAW"
+		(shape passive)
 		(at 43.18 50.8 180)
+		(fields_autoplaced yes)
 		(effects
 			(font
 				(size 1.27 1.27)
 			)
-			(justify right bottom)
+			(justify right)
 		)
 		(uuid "116bb0cd-4080-5ad9-b096-4e0f22727eef")
+		(property "Intersheetrefs" "${INTERSHEET_REFS}"
+			(at 43.18 50.8 0)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(hide yes)
+			)
+		)
 	)
 	(wire
 		(pts
@@ -494,15 +505,26 @@
 		)
 		(uuid "90808d0f-8937-5959-b1ba-c9c8e67b0967")
 	)
-	(label "GND"
+	(global_label "GND"
+		(shape passive)
 		(at 58.42 50.8 0)
+		(fields_autoplaced yes)
 		(effects
 			(font
 				(size 1.27 1.27)
 			)
-			(justify left bottom)
+			(justify left)
 		)
 		(uuid "8e9d2209-8403-52c0-940b-db91e12bd6f5")
+		(property "Intersheetrefs" "${INTERSHEET_REFS}"
+			(at 58.42 50.8 0)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(hide yes)
+			)
+		)
 	)
 	(symbol
 		(lib_id "Connector_Generic:Conn_01x02")
@@ -556,7 +578,16 @@
 				(hide yes)
 			)
 		)
-		(property "MPN" "JST SM02B-SRSS-TB"
+		(property "MPN" "JST SM02B-SRSS-TB(LF)(SN)"
+			(at 91.44 50.8 0)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(hide yes)
+			)
+		)
+		(property "LCSC" "C160402"
 			(at 91.44 50.8 0)
 			(effects
 				(font
@@ -590,15 +621,26 @@
 		)
 		(uuid "3815cd9b-3e67-5e69-959d-003ff728a5f6")
 	)
-	(label "KEY_RAW"
+	(global_label "KEY_RAW"
+		(shape passive)
 		(at 83.82 50.8 180)
+		(fields_autoplaced yes)
 		(effects
 			(font
 				(size 1.27 1.27)
 			)
-			(justify right bottom)
+			(justify right)
 		)
 		(uuid "1d225d8c-1289-527c-a686-4ae18cfc6ec0")
+		(property "Intersheetrefs" "${INTERSHEET_REFS}"
+			(at 83.82 50.8 0)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(hide yes)
+			)
+		)
 	)
 	(wire
 		(pts
@@ -610,15 +652,26 @@
 		)
 		(uuid "5d145369-11ce-5377-9c54-a24eeefda555")
 	)
-	(label "GND"
+	(global_label "GND"
+		(shape passive)
 		(at 83.82 53.34 180)
+		(fields_autoplaced yes)
 		(effects
 			(font
 				(size 1.27 1.27)
 			)
-			(justify right bottom)
+			(justify right)
 		)
 		(uuid "77059bc5-fa67-51eb-97d6-3bed362941cb")
+		(property "Intersheetrefs" "${INTERSHEET_REFS}"
+			(at 83.82 53.34 0)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(hide yes)
+			)
+		)
 	)
 	(symbol
 		(lib_id "Connector_Generic:Conn_01x02")
@@ -697,15 +750,26 @@
 		)
 		(uuid "2ea1d985-a456-535e-ac47-c0d38f01eeeb")
 	)
-	(label "KEY_RAW"
+	(global_label "KEY_RAW"
+		(shape passive)
 		(at 83.82 71.12 180)
+		(fields_autoplaced yes)
 		(effects
 			(font
 				(size 1.27 1.27)
 			)
-			(justify right bottom)
+			(justify right)
 		)
 		(uuid "9c1c9a28-312c-5dbd-b706-daa514c39202")
+		(property "Intersheetrefs" "${INTERSHEET_REFS}"
+			(at 83.82 71.12 0)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(hide yes)
+			)
+		)
 	)
 	(wire
 		(pts
@@ -717,15 +781,26 @@
 		)
 		(uuid "9ef00e2a-449c-537f-8952-5a55e65ae486")
 	)
-	(label "GND"
+	(global_label "GND"
+		(shape passive)
 		(at 83.82 73.66 180)
+		(fields_autoplaced yes)
 		(effects
 			(font
 				(size 1.27 1.27)
 			)
-			(justify right bottom)
+			(justify right)
 		)
 		(uuid "aec71eac-9544-5cf2-9969-317130d1b68a")
+		(property "Intersheetrefs" "${INTERSHEET_REFS}"
+			(at 83.82 73.66 0)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(hide yes)
+			)
+		)
 	)
 	(symbol
 		(lib_id "Mechanical:MountingHole")

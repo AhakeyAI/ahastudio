@@ -250,7 +250,7 @@
         "schematic_color": "rgba(0, 0, 0, 0.000)",
         "track_width": 0.2,
         "via_diameter": 0.6,
-        "via_drill": 0.3,
+        "via_drill": 0.32,
         "wire_width": 6
       }
     ],
@@ -280,5 +280,10 @@
     "legacy_lib_list": []
   },
   "sheets": [],
-  "text_variables": {}
+  "text_variables": {},
+  "erc": {
+    "rule_severities": {
+      "power_pin_not_driven": "ignore"
+    }
+  }
 }

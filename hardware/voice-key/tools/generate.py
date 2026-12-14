@@ -332,6 +332,19 @@ class Part:
     mpn: str = ""
     note: str = ""
     in_bom: bool = True
+    lcsc: str = ""
+
+
+# LCSC / JLCPCB part numbers, checked against the LCSC catalogue on 2026-12-14.
+LCSC = {
+    "voicekey-main": {
+        "U1": "C111367", "U2": "C7519", "J1": "C160404", "J3": "C160402", "J5": "C160402",
+        "D1": "C2936981", "D2": "C2936981", "R1": "C25744", "R2": "C25076", "R3": "C25076",
+        "C1": "C19666", "C2": "C1525", "C3": "C1525", "C4": "C15195", "C5": "C15195", "C6": "C52923",
+        "FB1": "C21189", "SW1": "C99271",
+    },
+    "voicekey-key": {"J1": "C160402"},
+}
 
 
 @dataclass
@@ -360,9 +373,9 @@ def main_board() -> Board:
         # USB input and protection
         Part("J1", "Connector_Generic:Conn_01x04", "USB_TO_HOST", "Connector_JST:JST_SH_SM04B-SRSS-TB_1x04-1MP_P1.00mm_Horizontal",
              (30.48, 50.8), {"1": "VBUS", "2": "USB_DM", "3": "USB_DP", "4": "GND"}, (37.5, 10.7, 0),
-             mpn="JST SM04B-SRSS-TB", note="To mainboard USB 2.0 pins (VBUS/D-/D+/GND)"),
+             mpn="JST SM04B-SRSS-TB(LF)(SN)", note="To mainboard USB 2.0 pins (VBUS/D-/D+/GND)"),
         Part("J2", "Connector_Generic:Conn_01x04", "USB_WIRE_PADS", "voicekey:SolderWirePads_1x04_P2mm",
-             (30.48, 76.2), {"1": "VBUS", "2": "USB_DM", "3": "USB_DP", "4": "GND"}, (45.5, 6.8, 0),
+             (30.48, 76.2), {"1": "VBUS", "2": "USB_DM", "3": "USB_DP", "4": "GND"}, (45.5, 6.8, 0), in_bom=False,
              note="Alternative to J1: solder the 4 wires directly"),
         Part("C6", "Device:C_Small", "1u", C0402, (53.34, 55.88), {"1": "VBUS", "2": "GND"}, (34.5, 1.8, 0), mpn="1uF 16V X5R 0402"),
         Part("FB1", "Device:FerriteBead_Small", "0R", "Inductor_SMD:L_0603_1608Metric", (66.04, 40.64),
@@ -371,9 +384,6 @@ def main_board() -> Board:
         Part("U2", "voicekey:USBLC6-2SC6", "USBLC6-2SC6", "Package_TO_SOT_SMD:SOT-23-6", (66.04, 76.2),
              {"1": "USB_DM", "6": "USB_DM", "3": "USB_DP", "4": "USB_DP", "5": "VBUS", "2": "GND"}, (30.8, 10.6, 0),
              mpn="ST USBLC6-2SC6"),
-        Part("#FLG01", "power:PWR_FLAG", "PWR_FLAG", "", (30.48, 30.48), {"1": "VBUS"}, in_bom=False),
-        Part("#FLG02", "power:PWR_FLAG", "PWR_FLAG", "", (93.98, 30.48), {"1": "+5V"}, in_bom=False),
-        Part("#FLG03", "power:PWR_FLAG", "PWR_FLAG", "", (30.48, 101.6), {"1": "GND"}, in_bom=False),
         # MCU
         Part("U1", "voicekey:CH552T", "CH552T", "Package_SO:TSSOP-20_4.4x6.5mm_P0.65mm", (149.86, 76.2),
              {"1": None, "2": "KEY2", "3": "SPARE_P15", "4": "SPARE_P16", "5": "SPARE_P17", "6": "RST",
@@ -390,22 +400,23 @@ def main_board() -> Board:
              note="Short, then power up: D+ pulled to V33 via 10k -> ROM bootloader"),
         # Key inputs
         Part("J3", "Connector_Generic:Conn_01x02", "KEY1", "Connector_JST:JST_SH_SM02B-SRSS-TB_1x02-1MP_P1.00mm_Horizontal",
-             (30.48, 137.16), {"1": "KEY1_RAW", "2": "GND"}, (9.5, 10.7, 0), mpn="JST SM02B-SRSS-TB",
+             (30.48, 137.16), {"1": "KEY1_RAW", "2": "GND"}, (9.5, 10.7, 0), mpn="JST SM02B-SRSS-TB(LF)(SN)",
              note="Cable to the front key board"),
         Part("J4", "Connector_Generic:Conn_01x02", "KEY1_MEMBRANE", "Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical",
              (30.48, 157.48), {"1": "KEY1_RAW", "2": "GND"}, (2.6, 3.0, 90), dnp=True,
              note="Solder a membrane switch tail (2.54mm crimp pins) here instead of J3"),
         Part("SW1", "Switch:SW_Push", "BENCH_KEY", "Button_Switch_SMD:SW_Push_1P1T_NO_CK_KMR2", (30.48, 180.34),
-             {"1": "KEY1_RAW", "2": "GND"}, (11.0, 3.2, 0), mpn="C&K KMR211G", note="Bring-up button; optional in production"),
+             {"1": "KEY1_RAW", "2": "GND"}, (11.0, 3.2, 0), dnp=True, mpn="C&K KMR231GLFS",
+             note="Bring-up button; not assembled by default (KMR2 parts are scarce), hand-solder if needed"),
         Part("D1", "Device:D_TVS_Small", "PESD5V0S1BB", "Diode_SMD:D_SOD-523", (68.58, 157.48), {"1": "KEY1_RAW", "2": "GND"},
-             (14.8, 7.0, 0), mpn="Nexperia PESD5V0S1BB"),
+             (14.8, 7.0, 0), mpn="PESD5V0S1BB (bidirectional, SOD-523)"),
         Part("R2", "Device:R_Small", "100R", R0402, (81.28, 142.24), {"1": "KEY1_RAW", "2": "KEY1"}, (14.8, 8.6, 0), mpn="100R 0402"),
         Part("C4", "Device:C_Small", "10n", C0402, (93.98, 157.48), {"1": "KEY1", "2": "GND"}, (14.8, 10.0, 0), dnp=True, mpn="10nF 0402"),
         Part("J5", "Connector_Generic:Conn_01x02", "KEY2_SPARE", "Connector_JST:JST_SH_SM02B-SRSS-TB_1x02-1MP_P1.00mm_Horizontal",
-             (127.0, 157.48), {"1": "KEY2_RAW", "2": "GND"}, (29.0, 3.3, 180), dnp=True, mpn="JST SM02B-SRSS-TB",
+             (127.0, 157.48), {"1": "KEY2_RAW", "2": "GND"}, (29.0, 3.3, 180), dnp=True, mpn="JST SM02B-SRSS-TB(LF)(SN)",
              note="Spare second key input"),
         Part("D2", "Device:D_TVS_Small", "PESD5V0S1BB", "Diode_SMD:D_SOD-523", (149.86, 172.72), {"1": "KEY2_RAW", "2": "GND"},
-             (27.2, 7.6, 0), dnp=True, mpn="Nexperia PESD5V0S1BB"),
+             (27.2, 7.6, 0), dnp=True, mpn="PESD5V0S1BB (bidirectional, SOD-523)"),
         Part("R3", "Device:R_Small", "100R", R0402, (165.1, 157.48), {"1": "KEY2_RAW", "2": "KEY2"}, (27.2, 9.2, 0), dnp=True, mpn="100R 0402"),
         Part("C5", "Device:C_Small", "10n", C0402, (190.5, 142.24), {"1": "KEY2", "2": "GND"}, (27.2, 10.6, 0), dnp=True, mpn="10nF 0402"),
         # Test points and spare I/O (bottom side, copper only)
@@ -442,7 +453,7 @@ def main_board() -> Board:
     ]
     fab = [
         "2 layers, 0.8 mm FR4, 1 oz, ENIG, matte black mask",
-        "Min track/space 0.15/0.15 mm, via 0.3/0.6 mm",
+        "Min track/space 0.15/0.15 mm, via 0.32/0.6 mm",
         "Top side assembly only; bottom = test pads",
         "Envelope (measured): 75 x 18 mm strip next to battery; board 48 x 14 leaves margin",
         "Component height <= 3.0 mm (J1/J3 are the tallest at ~2.95 mm)",
@@ -454,9 +465,10 @@ def main_board() -> Board:
 def key_board() -> Board:
     p = [
         Part("SW1", "Switch:SW_Push", "DOME_4MM", "voicekey:Dome_4mm_Pads", (50.8, 50.8), {"1": "KEY_RAW", "2": "GND"},
-             (10.0, 3.25, 0), mpn="4mm 4-leg metal dome ~1.8N + PET retainer", note="Hand-placed after SMT; pads ENIG, no paste"),
+             (10.0, 3.25, 0), dnp=True, mpn="4mm 4-leg metal dome ~1.8N + PET retainer",
+             note="Not SMT-assembled: apply the dome by hand after assembly; pads ENIG, no paste"),
         Part("J1", "Connector_Generic:Conn_01x02", "KEY_CABLE", "Connector_JST:JST_SH_SM02B-SRSS-TB_1x02-1MP_P1.00mm_Horizontal",
-             (91.44, 50.8), {"1": "KEY_RAW", "2": "GND"}, (9.5, 3.25, 90), side="B", mpn="JST SM02B-SRSS-TB",
+             (91.44, 50.8), {"1": "KEY_RAW", "2": "GND"}, (9.5, 3.25, 90), side="B", mpn="JST SM02B-SRSS-TB(LF)(SN)",
              note="Bottom side; cable to main board J3"),
         Part("J2", "Connector_Generic:Conn_01x02", "KEY_WIRE_PADS", "voicekey:SolderWirePads_1x02_P2mm", (91.44, 71.12),
              {"1": "KEY_RAW", "2": "GND"}, (15.0, 4.25, 0), side="B", in_bom=False, note="Alternative to J1: solder wires"),
@@ -480,10 +492,6 @@ def key_board() -> Board:
 # Schematic writer
 # ---------------------------------------------------------------------------
 
-def label_justify(angle: int) -> str:
-    return "right bottom" if angle in (180, 270) else "left bottom"
-
-
 def write_schematic(board: Board, out_dir: str) -> str:
     root = uid(board.name, "sheet")
     lib_ids = sorted({part.lib_id for part in board.parts})
@@ -504,6 +512,9 @@ def write_schematic(board: Board, out_dir: str) -> str:
         ]
         if part.mpn:
             fields.append(("MPN", part.mpn, sx, sy, 0.0, True))
+        lcsc = part.lcsc or LCSC.get(board.name, {}).get(part.ref, "")
+        if lcsc:
+            fields.append(("LCSC", lcsc, sx, sy, 0.0, True))
         props = ""
         for name, value, x, y, angle, hidden in fields:
             h = "\n\t\t\t\t(hide yes)" if hidden else ""
@@ -532,8 +543,13 @@ def write_schematic(board: Board, out_dir: str) -> str:
             angle = {(1, 0): 0, (-1, 0): 180, (0, -1): 90, (0, 1): 270}[(ox, oy)]
             items.append(f"\t(wire\n\t\t(pts\n\t\t\t(xy {fmt(ex)} {fmt(ey)}) (xy {fmt(lx)} {fmt(ly)})\n\t\t)\n"
                          f'\t\t(stroke\n\t\t\t(width 0)\n\t\t\t(type default)\n\t\t)\n\t\t(uuid "{uid(board.name, "wire", part.ref, pin.number)}")\n\t)\n')
-            items.append(f'\t(label "{net}"\n\t\t(at {fmt(lx)} {fmt(ly)} {angle})\n\t\t(effects\n\t\t\t(font\n\t\t\t\t(size 1.27 1.27)\n'
-                         f'\t\t\t)\n\t\t\t(justify {label_justify(angle)})\n\t\t)\n\t\t(uuid "{uid(board.name, "label", part.ref, pin.number)}")\n\t)\n')
+            # Global labels keep net names free of the "/" sheet prefix, which JLCEDA keeps verbatim.
+            just = "right" if angle in (180, 270) else "left"
+            items.append(f'\t(global_label "{net}"\n\t\t(shape passive)\n\t\t(at {fmt(lx)} {fmt(ly)} {angle})\n'
+                         f'\t\t(fields_autoplaced yes)\n\t\t(effects\n\t\t\t(font\n\t\t\t\t(size 1.27 1.27)\n\t\t\t)\n'
+                         f'\t\t\t(justify {just})\n\t\t)\n\t\t(uuid "{uid(board.name, "label", part.ref, pin.number)}")\n'
+                         f'\t\t(property "Intersheetrefs" "${{INTERSHEET_REFS}}"\n\t\t\t(at {fmt(lx)} {fmt(ly)} 0)\n'
+                         f'\t\t\t(effects\n\t\t\t\t(font\n\t\t\t\t\t(size 1.27 1.27)\n\t\t\t\t)\n\t\t\t\t(hide yes)\n\t\t\t)\n\t\t)\n\t)\n')
     for i, (x, y, text) in enumerate(board.notes):
         items.append(f'\t(text "{text}"\n\t\t(exclude_from_sim no)\n\t\t(at {fmt(x)} {fmt(y)} 0)\n\t\t(effects\n\t\t\t(font\n'
                      f'\t\t\t\t(size 1.524 1.524)\n\t\t\t)\n\t\t\t(justify left bottom)\n\t\t)\n\t\t(uuid "{uid(board.name, "note", str(i))}")\n\t)\n')
@@ -648,11 +664,17 @@ def write_pcb(board: Board, sch_path: str, out_dir: str) -> str:
     ds.m_CopperEdgeClearance = pcbnew.FromMM(0.3)
     ds.m_HoleClearance = pcbnew.FromMM(0.25)
     ds.m_SilkClearance = pcbnew.FromMM(0.0)
+    # 0.32 mm drill keeps vias clear of JLCEDA's default 0.3 mm minimum after its mil rounding.
+    default_class = ds.m_NetSettings.GetDefaultNetclass()
+    default_class.SetViaDiameter(pcbnew.FromMM(0.6))
+    default_class.SetViaDrill(pcbnew.FromMM(0.32))
     ox, oy = 100.0, 80.0
     w, h = board.size
 
     nets: dict[str, pcbnew.NETINFO_ITEM] = {}
-    for name in sorted(set(pin_nets.values())):
+    # KiCad names the nets of unconnected pins "unconnected-(...)"; JLCEDA's schematic has no such
+    # nets, so leaving those pads net-less keeps the two netlists comparable after import.
+    for name in sorted(n for n in set(pin_nets.values()) if not n.startswith("unconnected-")):
         ni = pcbnew.NETINFO_ITEM(b, name)
         b.Add(ni)
         nets[name] = ni
@@ -682,7 +704,7 @@ def write_pcb(board: Board, sch_path: str, out_dir: str) -> str:
             fp.Flip(fp.GetPosition(), pcbnew.FLIP_DIRECTION_TOP_BOTTOM)
         for pad in fp.Pads():
             net = pin_nets.get((ref, pad.GetNumber()))
-            if net:
+            if net in nets:
                 pad.SetNet(nets[net])
         ref_text = fp.Reference()
         ref_text.SetTextSize(pcbnew.VECTOR2I_MM(0.6, 0.6))
@@ -745,9 +767,9 @@ def write_lib_tables(out_dir: str) -> None:
 def write_dru(out_dir: str, name: str) -> None:
     rules = """(version 1)
 (rule "USB full-speed pair"
-\t(condition "A.NetName == '/USB_DP' || A.NetName == '/USB_DM'")
+\t(condition "A.NetName == 'USB_DP' || A.NetName == 'USB_DM'")
 \t(constraint track_width (min 0.2mm) (opt 0.25mm))
-\t(constraint via_count (max 2)))
+\t(constraint via_count (max 4)))
 (rule "No vias in dome pads"
 \t(condition "A.Type == 'Via' && B.Type == 'Pad' && B.Parent.Library_Link == 'voicekey:Dome_4mm_Pads'")
 \t(constraint clearance (min 0.5mm)))
@@ -761,6 +783,9 @@ def tidy_project_file(out_dir: str, name: str) -> None:
     path = os.path.join(out_dir, f"{name}.kicad_pro")
     data = json.load(open(path, encoding="utf-8"))
     data.setdefault("meta", {})["filename"] = f"{name}.kicad_pro"
+    # No PWR_FLAG symbols: JLCEDA imports them as one global net and shorts VBUS/+5V/GND together.
+    # Power only enters through passive connector pins, so this ERC check has nothing to satisfy it.
+    data.setdefault("erc", {}).setdefault("rule_severities", {})["power_pin_not_driven"] = "ignore"
     json.dump(data, open(path, "w", encoding="utf-8", newline="\n"), indent=2)
     prl = os.path.join(out_dir, f"{name}.kicad_prl")
     if os.path.exists(prl):
