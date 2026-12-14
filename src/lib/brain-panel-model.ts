@@ -2,12 +2,13 @@
 // goes through the same IPC and identity checks as a command the person types in a conversation.
 import type { BrainOverview, BrainOverviewItem } from '../types';
 
-export type BrainFilter = 'active' | 'pending' | 'review' | 'all';
+export type BrainFilter = 'active' | 'pending' | 'review' | 'idle' | 'all';
 
 export const BRAIN_FILTERS: ReadonlyArray<{ id: BrainFilter; label: string; hint: string }> = [
   { id: 'active', label: '生效', hint: '当前会话会附带给模型的记忆' },
   { id: 'pending', label: '待审', hint: '需要你批准或驳回的候选' },
   { id: 'review', label: '需复核', hint: '依据的代码已变化，需要你复核' },
+  { id: 'idle', label: '久未使用', hint: '生效中，但 60 天内没有提供给任何模型，可以考虑撤销或改写标题' },
   { id: 'all', label: '全部', hint: '包括已驳回和已撤销的条目' },
 ];
 
@@ -23,6 +24,7 @@ export function matchesBrainFilter(item: BrainOverviewItem, filter: BrainFilter)
   if (filter === 'active') return item.active;
   if (filter === 'pending') return item.card.status === 'pending';
   if (filter === 'review') return item.review;
+  if (filter === 'idle') return item.idle === true;
   return true;
 }
 
@@ -35,6 +37,19 @@ export function filterBrainItems(items: readonly BrainOverviewItem[], filter: Br
     const haystack = [card.title, card.body ?? '', card.short, card.scope, card.kind, ...card.tags].join('\n').toLowerCase();
     return terms.every((term) => haystack.includes(term));
   });
+}
+
+/** "提供 3 次 · 读取 1 次 · 最近 5 天前": how models have used one entry; null when never. */
+export function brainUsageText(item: BrainOverviewItem, now: number): string | null {
+  const used = item.usage;
+  if (!used) return item.idle ? '确认后还没有提供给过模型' : null;
+  const days = Math.max(0, Math.floor((now - used.lastAt) / 86_400_000));
+  return [
+    used.shown ? `提供 ${used.shown} 次` : '',
+    used.read ? `模型读取正文 ${used.read} 次` : '',
+    used.quoted ? `本人引用 ${used.quoted} 次` : '',
+    days === 0 ? '最近今天' : `最近 ${days} 天前`,
+  ].filter(Boolean).join(' · ');
 }
 
 /** Tab badge: entries waiting on the person (pending plus needs-review). */
@@ -104,6 +119,13 @@ export function proposeCommand(title: string, body: string): Built {
   if (head.length > 200) return { ok: false, error: '标题限 200 字。' };
   if (reason.length > 8192) return { ok: false, error: '正文限 8192 字。' };
   return { ok: true, command: reason ? `/brain propose ${head} | ${reason}` : `/brain propose ${head}` };
+}
+
+/** Rejecting with a reason teaches the proposing model; without one it is a plain rejection. */
+export function rejectCommand(ref: string, reason: string): Built {
+  const why = oneLine(reason);
+  if (why.length > 200) return { ok: false, error: '原因限 200 字。' };
+  return { ok: true, command: why ? `/brain reject ${ref} ${why}` : `/brain reject ${ref}` };
 }
 
 export function retitleCommand(ref: string, title: string): Built {

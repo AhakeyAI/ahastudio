@@ -128,11 +128,11 @@ export class BrainStore {
     return this.insert([item], proposedBy)[0]!
   }
 
-  proposeDecision(person: Submission, title: string, body: string) {
+  proposeDecision(person: Submission, title: string, body: string, kind: 'decision' | 'preference' = 'decision') {
     checkPerson(person, this.projectId, this.clock(), this.db.data.recoveredAt)
     this.writable()
     claimSubmission(this.root, person)
-    return this.insert([{ kind: 'decision', title, body, scope: {}, sourceType: 'person',
+    return this.insert([{ kind, title, body, scope: {}, sourceType: 'person',
       sourceId: person.sessionId, tags: [], evidenceRefs: [] }], 'person', undefined, true)[0]!
   }
 
@@ -174,7 +174,8 @@ export class BrainStore {
     let patch: Partial<Entry>
     if (op.action === 'approve' || op.action === 'reject') {
       if (e.status !== 'pending' || e.batchId) throw new Error('brain_pending_required')
-      patch = { status: op.action === 'approve' ? 'confirmed' : 'rejected' }
+      patch = op.action === 'reject' ? { status: 'rejected', ...(op.reason ? { reason: op.reason } : {}) }
+        : { status: 'confirmed' }
     } else {
       if (e.status !== 'confirmed') throw new Error('brain_confirmed_required')
       if (op.action === 'rank') {

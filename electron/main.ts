@@ -904,7 +904,7 @@ app.whenReady().then(async () => {
   const brainProjects = new BrainProjects(join(app.getPath('userData'), 'project-brain'), {
     secrets: () => agentTokens.redactionSecrets(),
   });
-  const disposeBrain = registerBrainIpc(ipcCtx, { ...brainDeps, projects: brainProjects }, () => brain.reader.invalidate(),
+  const disposeBrain = registerBrainIpc(ipcCtx, { ...brainDeps, projects: brainProjects, usage: brain.usage }, () => brain.reader.invalidate(),
     change => {
       brain.reader.corrections.invalidate(change);
       agentSessions.invalidateBrainQuotes(change);
@@ -918,6 +918,7 @@ app.whenReady().then(async () => {
   stopCodexWorkersOnQuit = () => {
     // Always disposed so the final state is saved; sessions resume on the next launch.
     const sessions = agentSessions.dispose();
+    brain.usage.flush();
     clearInterval(swarmIdleSweep);
     swarmWakes?.dispose();
     systemWakes.close();

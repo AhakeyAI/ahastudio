@@ -6,16 +6,18 @@ import { inspectGitRepo } from '../git/git-service.js'
 import { sessionScope, type BrainSession } from './commands.js'
 import type { BrainOptions } from './authority.js'
 import { resolveHead, verifyEvidence, type TaskFact, type VerifyOptions } from './evidence.js'
-import { assertClean, decode, MAX_ENTRY_REFS, visibleIn, type Entry } from './model.js'
+import { assertClean, decode, MAX_ENTRY_REFS, USER_LAYER_ID, visibleIn, type Entry } from './model.js'
 import { decodeRegistry, projectLocation } from './projects.js'
 import { clipUtf8, formatIndex, indexWriter, MemoryIndex, QUERY_BYTES, type IndexBudget, type Ranked } from './retrieval.js'
 import { fingerprint } from './snapshot.js'
 import { BRAIN_REPORT_ROWS, type BrainDelivery, type BrainQuote } from '../agent-runtime/brain-prompt.js'
 import { BrainCorrections } from './corrections.js'
+import type { BrainUsage } from './usage.js'
 
 export const brainQueryArgs = z.union([
   z.strictObject({ query: z.string().trim().min(1).max(512), limit: z.int().min(1).max(8).default(5) }),
-  z.strictObject({ id: z.uuid() }),
+  // A full ID, or the unambiguous prefix an index line starts with.
+  z.strictObject({ id: z.string().trim().regex(/^[0-9a-f]{8}[0-9a-f-]{0,28}$/i) }),
 ])
 type Resolver = () => BrainSession
 type Query = z.infer<typeof brainQueryArgs>
@@ -74,25 +76,46 @@ async function primary(file: string, stamp: string) {
   return JSON.parse(raw) as unknown
 }
 
-type Indexed = { stamp: string; index: MemoryIndex; byId: Map<string, Entry> }
+type Indexed = { stamp: string; userStamp: string; index: MemoryIndex; byId: Map<string, Entry> }
 export class BrainReader {
   readonly corrections: BrainCorrections
   private readonly cache = new Map<string, Indexed>()
   private readonly now: () => number
 
   constructor(private readonly root: string, private readonly options: BrainOptions,
-    private readonly tasks: (session: BrainSession, commonDir: string) => Promise<TaskFact[]>) {
+    private readonly tasks: (session: BrainSession, commonDir: string) => Promise<TaskFact[]>,
+    private readonly usage?: BrainUsage) {
     this.now = options.clock ?? Date.now
     this.corrections = new BrainCorrections(this.now)
   }
 
   invalidate() {
+    const userStamp = this.userStamp()
     for (const [path, cached] of this.cache) {
       try {
-        if (fingerprint(path) === cached.stamp && fingerprint(join(dirname(path), 'purge.json')) === 'absent') continue
+        if (fingerprint(path) === cached.stamp && cached.userStamp === userStamp &&
+            fingerprint(join(dirname(path), 'purge.json')) === 'absent') continue
       } catch { /* Discard inaccessible files too. */ }
       this.cache.delete(path)
     }
+  }
+
+  private userStamp() {
+    try { return fingerprint(join(this.root, USER_LAYER_ID, 'brain.json')) } catch { return 'unreadable' }
+  }
+
+  // The person's own layer is optional context: any doubt about it yields no entries and never
+  // blocks the project's memory.
+  private async userLayer(): Promise<{ stamp: string; entries: Entry[] }> {
+    const dir = join(this.root, USER_LAYER_ID)
+    const stamp = this.userStamp()
+    try {
+      if (stamp === 'absent' || stamp === 'unreadable' || fingerprint(join(dir, 'purge.json')) !== 'absent') return { stamp, entries: [] }
+      const state = decode(await primary(join(dir, 'brain.json'), stamp), USER_LAYER_ID, false)
+      if (state.isolated) return { stamp, entries: [] }
+      // Always carried, like a standing entry; the stored rows stay unranked.
+      return { stamp, entries: state.entries.filter(e => e.status === 'confirmed').map(e => ({ ...e, alwaysOn: true })) }
+    } catch { return { stamp, entries: [] } }
   }
 
   private async load(location: NonNullable<ReturnType<typeof projectLocation>>) {
@@ -124,24 +147,29 @@ export class BrainReader {
     const path = join(dir, 'brain.json')
     const marker = join(dir, 'purge.json')
     const stamp = fingerprint(path)
+    const user = await this.userLayer()
     const fresh = async () => {
       // Registry writes for other projects and activity timestamps do not change this binding.
       if (fingerprint(file) !== registryStamp && (await binding())?.projectId !== owner.projectId) return false
-      return fingerprint(marker) === 'absent' && fingerprint(path) === stamp
+      return fingerprint(marker) === 'absent' && fingerprint(path) === stamp && this.userStamp() === user.stamp
     }
     if (!await fresh()) return null
     if (stamp === 'absent') {
       // A missing primary with backups or recovery artifacts is not an empty project.
       if (directory && (await readdir(dir)).length !== 0) return null
-      return { fresh, empty: true as const }
+      if (!user.entries.length) return { fresh, empty: true as const }
     }
     let cached = this.cache.get(path)
-    if (!cached || cached.stamp !== stamp) {
+    if (!cached || cached.stamp !== stamp || cached.userStamp !== user.stamp) {
       this.cache.delete(path)
-      const state = decode(await primary(path, stamp), owner.projectId, false)
-      if (state.isolated || !await fresh()) return null
-      const active = state.entries.filter(e => e.status === 'confirmed')
-      cached = { stamp, index: new MemoryIndex(active), byId: new Map(active.map(e => [e.id, e])) }
+      const state = stamp === 'absent' ? null : decode(await primary(path, stamp), owner.projectId, false)
+      if (state?.isolated || !await fresh()) return null
+      const own = state?.entries.filter(e => e.status === 'confirmed') ?? []
+      const taken = new Set(own.map(e => e.id))
+      const shared = user.entries.filter(e => !taken.has(e.id))
+      const active = [...own, ...shared]
+      cached = { stamp, userStamp: user.stamp, index: new MemoryIndex(active, new Set(shared.map(e => e.id))),
+        byId: new Map(active.map(e => [e.id, e])) }
       if (this.cache.size >= 4) this.cache.delete(this.cache.keys().next().value!)
       this.cache.set(path, cached)
     }
@@ -196,11 +224,19 @@ export class BrainReader {
         quote.projectId !== source.projectId || quoted.revision !== quote.revision || !eligible(quoted))) return unavailable()
     let ranked: Ranked[]
     if (detail) {
-      const entry = source.byId.get(request.id)
+      // An unknown, hidden or ambiguous prefix reads like a missing entry.
+      const entry = source.byId.get(source.index.resolveId(request.id) ?? '')
       ranked = entry && eligible(entry) ? [{ entry, pinned: false, matches: 0, depth: 0 }] : []
     } else {
-      ranked = 'prompt' in request ? request.budget ? source.index.rank(request.prompt, repo.directory, eligible, 'index') : []
-        : source.index.rank(request.query, repo.directory, eligible, 'search')
+      const weight = this.usage && ((id: string) => this.usage!.weight(source.projectId, id))
+      ranked = 'prompt' in request ? request.budget ? source.index.rank(request.prompt, repo.directory, eligible, 'index', weight) : []
+        : source.index.rank(request.query, repo.directory, eligible, 'search', weight)
+    }
+    const topic = 'prompt' in request && request.budget?.kind === 'topic'
+    if (topic) {
+      // Standing constraints went out with the first turn; repeat nothing this conversation has seen.
+      const seen = this.corrections.seen(session.sessionId, source.projectId)
+      ranked = ranked.filter(row => !row.pinned && (row.matches > 0 || (row.body ?? 0) >= 2) && !seen.has(row.entry.id))
     }
     if (quoted) ranked = [{ entry: quoted, pinned: false, matches: 0, depth: 0 }, ...ranked.filter(row => row.entry.id !== quoted.id)]
     const rows: Ranked[] = []
@@ -257,7 +293,7 @@ export class BrainReader {
       const index = request.budget ? formatIndex(visible.filter(r => r.entry !== quoted), request.budget, request.hasQuery, included) : ''
       const refs = visible.filter(r => included.has(r.entry.id)).map(({ entry: { id, expiresAt } }) => ({ id, expiresAt }))
       if (request.delivery) {
-        const skipped = held.filter(({ entry }) => {
+        const skipped = topic ? [] : held.filter(({ entry }) => {
           try { assertClean(entry, secrets); return eligible(entry) } catch { return false }
         })
         request.delivery.report = {
@@ -269,8 +305,21 @@ export class BrainReader {
       if (request.delivery && refs.length) {
         const { projectId } = source
         const { sessionId } = session
-        request.delivery.begin = () => this.corrections.begin(sessionId, projectId, refs)
-      } else if (!request.delivery) this.corrections.observe(session.sessionId, source.projectId, refs)
+        const shown = refs.filter(ref => ref.id !== quoted?.id).map(ref => ref.id)
+        request.delivery.begin = () => {
+          const settle = this.corrections.begin(sessionId, projectId, refs)
+          return (possiblyDelivered: boolean) => {
+            settle(possiblyDelivered)
+            if (!possiblyDelivered) return
+            this.usage?.record(projectId, shown, 'shown')
+            if (quoted) this.usage?.record(projectId, [quoted.id], 'quoted')
+          }
+        }
+      } else if (!request.delivery) {
+        this.corrections.observe(session.sessionId, source.projectId, refs)
+        this.usage?.record(source.projectId, refs.filter(ref => ref.id !== quoted?.id).map(ref => ref.id), 'shown')
+        if (quoted) this.usage?.record(source.projectId, [quoted.id], 'quoted')
+      }
       if (!quoted) return index
       // An explicit reference is separate from the automatic index and its byte allowance.
       const reference = JSON.stringify({ id: quoted.id, revision: quoted.revision, title: quoted.title, body: quoted.body })
@@ -278,6 +327,8 @@ export class BrainReader {
     }
     const result = resultFor(visible, detail, partial)
     this.corrections.observe(session.sessionId, source.projectId, result.items.map(e => source.byId.get(e.id)!))
+    // Only a model asking for one entry's body counts as a read; search hits are just titles.
+    if (detail) this.usage?.record(source.projectId, result.items.map(e => e.id), 'read')
     return result
   }
 }

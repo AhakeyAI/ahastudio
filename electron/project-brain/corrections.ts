@@ -28,6 +28,17 @@ export class BrainCorrections {
     this.merge(sessionId, { projectId, ids: new Map(entries.map(e => [e.id, e.expiresAt ?? Infinity])) })
   }
 
+  /** Entries this conversation may already have read, including a turn still being delivered. */
+  seen(sessionId: string, projectId: string): ReadonlySet<string> {
+    const ids = new Set<string>()
+    const current = this.sessions.get(sessionId)
+    if (current?.projectId === projectId) for (const id of current.ids.keys()) ids.add(id)
+    for (const [staged, owner] of this.inFlight) {
+      if (owner === sessionId && staged.projectId === projectId) for (const id of staged.ids.keys()) ids.add(id)
+    }
+    return ids
+  }
+
   private merge(sessionId: string, incoming: Seen) {
     const { projectId } = incoming
     const previous = this.sessions.get(sessionId)

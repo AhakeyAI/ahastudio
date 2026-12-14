@@ -7,6 +7,7 @@ import { inspectGitRepo } from '../git/git-service.js'
 import { checkPerson, claimSubmission, Previews, type BrainOptions, type PreviewSlots, type Submission } from './authority.js'
 import { BrainSnapshot } from './snapshot.js'
 import { BrainStore } from './store.js'
+import { USER_LAYER_ID } from './model.js'
 
 const registry = z.strictObject({
   version: z.literal(1), revision: z.int().nonnegative(), isolated: z.boolean().default(false),
@@ -95,6 +96,11 @@ export class BrainProjects {
       this.stores.set(projectId, store)
     }
     return store
+  }
+
+  /** The person's cross-project preferences; null while the registry cannot be trusted. */
+  user() {
+    return this.status === 'ready' ? this.store(USER_LAYER_ID) : null
   }
 
   // Resolve the host's current working directory again before each operation.

@@ -33,6 +33,11 @@ export function applies(required: Scope, current: Scope) {
 }
 
 export const MAX_ENTRY_REFS = 20
+/**
+ * The person's own layer: preferences that hold in every project. A reserved store beside the
+ * project stores, never in the registry and never bound to a directory.
+ */
+export const USER_LAYER_ID = '00000000-0000-4000-8000-000000000001'
 const evidence = z.strictObject({
   commit: z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/),
   path: z.string().min(1).max(1024).refine(p =>
@@ -79,7 +84,9 @@ const rank = target.extend({ action: z.literal('rank'), hardConstraint: z.boolea
   alwaysOn: z.boolean(), priority: z.int().min(0).max(100) })
 export const change = z.discriminatedUnion('action', [
   rank,
-  target.extend({ action: z.enum(['approve', 'reject', 'revoke']) }),
+  target.extend({ action: z.enum(['approve', 'revoke']) }),
+  // Why the person turned a candidate down. Model proposers see it, so they stop proposing the like.
+  target.extend({ action: z.literal('reject'), reason: label.optional() }),
   target.extend({ action: z.literal('edit'), body }),
   target.extend({ action: z.literal('retitle'), title: label }),
   target.extend({ action: z.literal('scope'), scope }),

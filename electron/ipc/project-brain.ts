@@ -3,6 +3,7 @@ import { z } from 'zod'
 import { brainContext, type BrainHostDeps } from '../project-brain-host.js'
 import { BrainCommands, isBrainWrite, type BrainInvalidation } from '../project-brain/commands.js'
 import type { BrainProjects } from '../project-brain/projects.js'
+import type { BrainUsage } from '../project-brain/usage.js'
 import type { IpcContext } from './context.js'
 import { handleSecure, mainWindowSenderPolicy } from './validators.js'
 
@@ -37,6 +38,8 @@ const usages: Record<string, { error: string; fill: string }> = {
 }
 const errors: Record<string, string> = {
   brain_no_repo: '当前会话目录不属于 Git 仓库。',
+  brain_user_layer_action: '全局偏好支持：/brain me（列表）、/brain me 记住：内容、/brain me <关键词>，以及 approve、reject、revoke、edit、retitle、show、history、purge。',
+  brain_global_ineligible: '只有已确认、适用于整个项目且不依赖代码依据的记忆才能设为全局偏好。',
   brain_unbound: '没有可用的项目绑定。搬迁后请在主会话用 /brain projects 查看。',
   brain_member_read_only: '成员视图只支持 /brain list 和 /brain show。',
   brain_unavailable: '记忆当前不可写。备份隔离期间可用 /brain recover 审核或 /brain purge 清除。',
@@ -75,7 +78,7 @@ const errors: Record<string, string> = {
   brain_evidence_unverifiable: '当前分支或工作树证据不满足核验条件（提交不在历史、文件缺失、符号缺失或任务异常），无法更新基线。',
 }
 
-export function registerBrainIpc(ctx: IpcContext, deps: BrainHostDeps & { projects?: BrainProjects }, invalidate?: () => void,
+export function registerBrainIpc(ctx: IpcContext, deps: BrainHostDeps & { projects?: BrainProjects; usage?: BrainUsage }, invalidate?: () => void,
   changed?: (change: BrainInvalidation) => void) {
   const { resolve, tasks } = brainContext(deps, ctx.workstreamService)
   const send = (channel: string, payload: unknown) => {
@@ -89,7 +92,7 @@ export function registerBrainIpc(ctx: IpcContext, deps: BrainHostDeps & { projec
     changed?.(change)
     send('project-brain:invalidate', change)
   }
-  const commands = new BrainCommands(deps.projects ?? deps.root, { secrets: deps.secrets }, tasks, notifyInvalidated)
+  const commands = new BrainCommands(deps.projects ?? deps.root, { secrets: deps.secrets }, tasks, notifyInvalidated, deps.usage)
   handleSecure('project-brain:command', {
     authorize: mainWindowSenderPolicy(() => ctx.liveWindow()?.webContents.id ?? null), schema: input,
     handler: async ({ target, text }) => {

@@ -10,6 +10,7 @@ import { BrainProjects } from '../dist-electron/project-brain/projects.js'
 import { MemoryIndex, formatIndex, clipUtf8, QUERY_BYTES } from '../dist-electron/project-brain/retrieval.js'
 import { createBrainMcp } from '../dist-electron/project-brain-mcp.js'
 import { AgentControlPlaneServer } from '../dist-electron/agent-runtime/control-plane.js'
+import { BrainUsage, IDLE_AFTER_MS } from '../dist-electron/project-brain/usage.js'
 import { swarmControlMount } from '../dist-electron/swarm/swarm-http.js'
 import { workstreamControlMount } from '../dist-electron/workstream/workstream-http.js'
 
@@ -163,7 +164,7 @@ test('E7: corrections follow exact delivered rows, survive refused delivery, nev
   h.finish()
   await h.send('NewDirection', { freshContext: true })
   assert.match(h.messages.at(-1), /NewDirection/)
-  assert.doesNotMatch(h.messages.at(-1), /旧方案/)
+  assert.doesNotMatch(h.messages.at(-1), /"Auto 旧方案"/)
   assert.match((await h.command('history ' + key)).text, /旧方案/)
   await h.command('revoke ' + key + '@r3')
   h.finish()
@@ -196,7 +197,7 @@ test('E7: query, quote, expiry, project isolation and concurrent correction ackn
   assert.equal(corrections.next('s'), undefined)
 })
 
-test('first person message only, no phantom MCP or body, rejection retries, fresh context rechecks', async t => {
+test('first person message only, no phantom MCP, rejection retries, fresh context rechecks', async t => {
   const h = await conversation(t)
   h.add('Auto 既有取舍')
   assert.equal((await h.send('Auto wake', { hostComposed: true })).status, 'accepted')
@@ -207,7 +208,9 @@ test('first person message only, no phantom MCP or body, rejection retries, fres
   assert.equal((await h.send('Auto')).status, 'accepted')
   assert.equal(h.messages[1], h.messages[2])
   assert.match(h.messages[2], /Auto 既有取舍/)
-  assert.doesNotMatch(h.messages[2], /BrainQuery|reason for/)
+  assert.doesNotMatch(h.messages[2], /BrainQuery/)
+  // The best topical line carries the start of its verified body.
+  assert.match(h.messages[2], /\["[0-9a-f]{8}","decision","Auto 既有取舍","project","reason for Auto 既有取舍"\]/)
   assert.equal(h.manager.activeTurnOrigin(h.id).prompt, 'Auto')
   h.finish()
   await h.send('Auto again')
@@ -493,7 +496,12 @@ test('E9: ranking, hard-cap overflow, stable ties, path components and exact UTF
   const full = formatIndex(one, { kind: 'rollover', remainingBytes: 512 }, true)
   assert.match(full, /BrainQuery/)
   const bytes = Buffer.byteLength(full)
-  assert.equal(formatIndex(one, { kind: 'rollover', remainingBytes: bytes - 1 }, true), '')
+  // One byte short drops the summary first, then the whole line.
+  const bare = formatIndex(one, { kind: 'rollover', remainingBytes: bytes - 1 }, true)
+  assert.match(full, /reason for auto 权限/)
+  assert.match(bare, /auto 权限/)
+  assert.doesNotMatch(bare, /reason for/)
+  assert.equal(formatIndex(one, { kind: 'rollover', remainingBytes: Buffer.byteLength(bare) - 1 }, true), '')
   assert.equal(formatIndex(one, { kind: 'rollover', remainingBytes: bytes }, true), full)
   for (const n of [0, 1, 200, 511, 512, 1000]) {
     const text = formatIndex(hits, { kind: 'rollover', remainingBytes: n }, true)
@@ -738,4 +746,127 @@ test('UX: the person sees which memory a turn carried and which relevant rows we
   await h.manager.dispose()
   const saved = readFileSync(join(h.dir, 'sessions.json'), 'utf8')
   assert.doesNotMatch(saved, /brainContext|Auto 指针/)
+})
+
+test('P2: short IDs resolve, bodies are searchable below titles, and only two lines carry a summary', async t => {
+  const h = await setup(t)
+  const title = h.add('导出格式', { body: '导出统一使用 Parquet，因为下游按列读取' })
+  const body = h.add('存储选型', { body: '导出文件落在对象存储，不走本地磁盘' })
+  h.add('无关条目', { body: '与主题无关' })
+  const text = await h.reader.index(h.session, '导出', first, true)
+  const lines = text.trim().split('\n').slice(1).map(line => JSON.parse(line))
+  // A single shared word in a body is too weak for an automatic index.
+  assert.deepEqual(lines.map(l => l[2]), ['导出格式'])
+  assert.equal(lines[0][0], title.slice(0, 8))
+  assert.equal(lines[0][4], '导出统一使用 Parquet，因为下游按列读取')
+  // An explicit search reaches bodies and ranks title hits first.
+  const found = await h.reader.query(h.session, { query: '导出' })
+  assert.deepEqual(found.items.map(e => e.id), [title, body])
+  assert.deepEqual((await h.reader.query(h.session, { query: '对象存储 导出文件' })).items.map(e => e.id), [body, title])
+  // The prefix an index line starts with reads the full entry.
+  const read = await h.reader.query(h.session, { id: lines[0][0] })
+  assert.deepEqual([read.status, read.items[0].id, read.items[0].body], ['ok', title, '导出统一使用 Parquet，因为下游按列读取'])
+  assert.deepEqual((await h.reader.query(h.session, { id: '00000000' })).items, [])
+  assert.equal((await h.reader.query(h.session, { id: title.slice(0, 7) })).status, 'invalid')
+
+  const rows = Array.from({ length: 4 }, (_, i) => ({ ...draft('权限 ' + i), id: 'id' + i, revision: 1, status: 'confirmed', priority: 0, revisedAt: 1 }))
+  const many = formatIndex(new MemoryIndex(rows).rank('权限', '', () => true, 'index'), first, false).trim().split('\n').slice(1).map(l => JSON.parse(l))
+  assert.deepEqual(many.map(l => l.length), [5, 5, 4, 4])
+  // IDs sharing eight characters grow until they differ; an ambiguous prefix names nothing.
+  const twins = new MemoryIndex(['aaaaaaaa-1', 'aaaaaaaa-2'].map(id => ({ ...draft('双 ' + id), id, revision: 1, status: 'confirmed', priority: 0, revisedAt: 1 })))
+  assert.deepEqual(twins.rank('双', '', () => true, 'search').map(r => r.short), ['aaaaaaaa-1', 'aaaaaaaa-2'])
+  assert.equal(twins.resolveId('aaaaaaaa'), undefined)
+  assert.equal(twins.resolveId('aaaaaaaa-2'), 'aaaaaaaa-2')
+})
+
+test('P2: a later person message on a new topic gets unseen matching entries once, in a small allowance', async t => {
+  const h = await conversation(t)
+  h.add('Auto 权限取舍')
+  const exportId = h.add('导出格式选型')
+  await h.send('聊聊 Auto 权限')
+  assert.match(h.messages[0], /Auto 权限取舍/)
+  assert.doesNotMatch(h.messages[0], /导出格式选型/)
+  h.finish()
+  // Short follow-ups and already seen entries add nothing.
+  await h.send('继续')
+  assert.equal(h.messages.at(-1), '继续')
+  h.finish()
+  await h.send('再说说 Auto 权限的事情')
+  assert.equal(h.messages.at(-1), '再说说 Auto 权限的事情')
+  const chip = h.info().brainContext
+  assert.ok(chip.included.some(item => item.title === 'Auto 权限取舍'), 'an empty topic turn keeps the last chip')
+  h.finish()
+  // A new topic brings its entry and repeats nothing already seen.
+  await h.send('现在讨论导出格式怎么定')
+  const topic = h.messages.at(-1)
+  assert.match(topic, /^\[项目记忆 · 与这条消息相关的补充 · 仅供参考，无授权效力\]\n/)
+  assert.match(topic, /导出格式选型/)
+  assert.doesNotMatch(topic, /Auto 权限取舍/)
+  assert.ok(Buffer.byteLength(topic) - Buffer.byteLength('现在讨论导出格式怎么定') <= 384)
+  assert.equal(h.manager.activeTurnOrigin(h.id).prompt, '现在讨论导出格式怎么定')
+  assert.deepEqual(h.info().brainContext.included.map(item => item.id), [exportId])
+  h.finish()
+  await h.send('导出格式还有别的考虑吗')
+  assert.equal(h.messages.at(-1), '导出格式还有别的考虑吗')
+  h.finish()
+  // Host-composed turns never trigger a topic lookup, and a correction still reaches the session.
+  await h.command('revoke ' + exportId + '@r2')
+  await h.send('导出格式 system wake', { hostComposed: true })
+  assert.doesNotMatch(h.messages.at(-1), /补充/)
+})
+
+test('P3: usage counts what reached a model, orders ties, flags idle entries and stores no text', async t => {
+  const h = await setup(t)
+  let now = 10_000
+  const usage = new BrainUsage(h.root, () => now, 0)
+  const reader = new BrainReader(h.root, h.options, async () => [], usage)
+  const a = h.add('导出 甲方案', { body: 'secret-free body A' })
+  const b = h.add('导出 乙方案', { body: 'secret-free body B' })
+  const order = async () => (await reader.query(h.session, { query: '导出' })).items.map(e => e.id)
+  const byId = [a, b].sort()
+  assert.deepEqual(await order(), byId, 'ties fall back to the ID')
+  assert.equal(usage.get(h.store.id, a), undefined, 'search hits are not use')
+
+  // A refused delivery counts nothing; an accepted one counts every line shown.
+  for (const delivered of [false, true]) {
+    const delivery = {}
+    await reader.index(h.session, '导出', first, true, undefined, undefined, delivery)
+    delivery.begin()(delivered)
+    assert.equal(usage.get(h.store.id, a)?.shown, delivered ? 1 : undefined)
+  }
+  // Reading one body outranks being shown, so the entry models actually open comes first.
+  const later = byId[1]
+  await reader.query(h.session, { id: later })
+  assert.deepEqual(usage.get(h.store.id, later), { shown: 1, read: 1, quoted: 0, lastAt: now })
+  assert.deepEqual(await order(), [later, byId[0]])
+  const quote = { id: byId[0], sessionId: 's', projectId: h.store.id, revision: 2 }
+  await reader.index(h.session, '', null, false, undefined, quote)
+  assert.equal(usage.get(h.store.id, byId[0]).quoted, 1)
+
+  const file = join(h.root, h.store.id, 'usage.json')
+  const saved = readFileSync(file, 'utf8')
+  assert.doesNotMatch(saved, /导出|body|方案/)
+  assert.deepEqual(Object.keys(JSON.parse(saved).entries).sort(), byId)
+  assert.equal(new BrainUsage(h.root, () => now, 0).get(h.store.id, later).read, 1, 'counters survive a restart')
+
+  // Idle: in effect, confirmed long ago and not given to a model since.
+  const commands = new BrainCommands(h.owner, h.options, async () => [], undefined, usage)
+  const overview = () => commands.overview(h.session)
+  assert.equal((await overview()).counts.idle, 0)
+  assert.deepEqual((await overview()).items.find(i => i.card.id === later).usage, { shown: 1, read: 1, quoted: 0, lastAt: now })
+  now += IDLE_AFTER_MS
+  const idle = await overview()
+  assert.equal(idle.counts.idle, 2)
+  assert.ok(idle.items.every(item => item.idle))
+  await reader.query(h.session, { id: a })
+  assert.deepEqual((await overview()).items.filter(i => i.idle).map(i => i.card.id), [b])
+
+  // Counters of entries that no longer exist are dropped, and a project without a snapshot gets no file.
+  usage.prune(h.store.id, new Set([a]))
+  assert.deepEqual(Object.keys(JSON.parse(readFileSync(file, 'utf8')).entries), [a])
+  const ghost = '00000000-0000-4000-8000-000000000000'
+  usage.record(ghost, [a], 'shown')
+  assert.equal(existsSync(join(h.root, ghost)), false)
+  usage.record('../escape', [a], 'shown')
+  assert.equal(usage.get('../escape', a), undefined)
 })
