@@ -6,3 +6,4 @@
 *.lst
 *.map
 generated_*.ld
+__pycache__/
