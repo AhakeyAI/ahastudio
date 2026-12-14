@@ -10,7 +10,8 @@ export type BrainTarget = { kind: 'session'; id: string } | { kind: 'agent'; id:
   | { kind: 'member'; id: string; swarmId: string }
 
 export const BRIEFING_MAX_BYTES = 6144
-export type BrainBudget = { kind: 'first' } | { kind: 'rollover'; remainingBytes: number }
+/** `topic`: a later person message; only unseen entries that match it, in a small allowance. */
+export type BrainBudget = { kind: 'first' } | { kind: 'topic' } | { kind: 'rollover'; remainingBytes: number }
 export type BrainTurnItem = { id: string; title: string; state?: 'review' | 'unknown'; quoted?: true }
 /** What a turn carried, for the person's own view. Never part of a provider prompt or a saved file. */
 export type BrainTurnReport = { included: BrainTurnItem[]; withheld: BrainTurnItem[]; withheldTotal: number }

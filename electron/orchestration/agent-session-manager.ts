@@ -24,6 +24,8 @@ import {
 
 export const AGENT_SESSION_ID = /^agent-session-[a-f0-9-]{36}$/;
 const PERMISSION_CHANGED_BEFORE_SEND = '核验项目记忆期间权限已变更，请按新权限重新发送。';
+/** Shorter follow-ups ("继续", "ok") carry no topic worth a memory lookup. */
+const BRAIN_TOPIC_MIN_CHARS = 6;
 
 /** `suspended`: not running, but its provider conversation can be resumed by sending a message. */
 export type AgentSessionStatus = 'starting' | 'idle' | 'running' | 'suspended' | 'closed' | 'failed';
@@ -755,7 +757,10 @@ export class AgentSessionManager {
     const firstPerson = pending === 'first' && !origin && !display?.commandKind;
     const budget = briefing
       ? { kind: 'rollover' as const, remainingBytes: BRIEFING_MAX_BYTES - Buffer.byteLength(rollover ? text : prefix) }
-      : firstPerson ? { kind: 'first' as const } : null;
+      : firstPerson ? { kind: 'first' as const }
+        // A later message of the person's own: entries on its topic that this conversation has not seen.
+        : !origin && !display?.commandKind && !pending && session.hasTurns && this.deps.brainPrompt && text.trim().length >= BRAIN_TOPIC_MIN_CHARS
+          ? { kind: 'topic' as const } : null;
     const exposure: BrainDelivery = {};
     let memory = '';
     let loadedBrain = false;
@@ -789,7 +794,7 @@ export class AgentSessionManager {
       loadedBrain = true;
     }
     // Prefer the required header. A full briefing defers the notice to a later turn.
-    const limit = budget?.kind === 'rollover' ? Math.min(512, budget.remainingBytes) : budget ? 1024 : Infinity;
+    const limit = budget?.kind === 'rollover' ? Math.min(512, budget.remainingBytes) : budget?.kind === 'first' ? 1024 : Infinity;
     const notice = this.deps.brainPrompt?.correction?.(info.id);
     const correction = notice && Buffer.byteLength(notice.text + memory) <= limit ? notice : undefined;
     if (correction) memory = correction.text + memory;
@@ -835,7 +840,9 @@ export class AgentSessionManager {
       correction?.accepted();
       if (loadedBrain) {
         const report = exposure.report;
-        info.brainContext = report && (report.included.length || report.withheldTotal) ? { ...report, at: this.now() } : null;
+        const carried = report && (report.included.length || report.withheldTotal) ? { ...report, at: this.now() } : null;
+        // A topic turn that added nothing keeps the chip of the turn that last carried memory.
+        if (carried || budget?.kind !== 'topic') info.brainContext = carried;
       }
       session.hasTurns = true;
       // One-shot: consumed only by a turn the provider took (a re-armed prefix stays for the next one).

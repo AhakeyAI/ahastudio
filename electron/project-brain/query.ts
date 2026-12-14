@@ -15,7 +15,8 @@ import { BrainCorrections } from './corrections.js'
 
 export const brainQueryArgs = z.union([
   z.strictObject({ query: z.string().trim().min(1).max(512), limit: z.int().min(1).max(8).default(5) }),
-  z.strictObject({ id: z.uuid() }),
+  // A full ID, or the unambiguous prefix an index line starts with.
+  z.strictObject({ id: z.string().trim().regex(/^[0-9a-f]{8}[0-9a-f-]{0,28}$/i) }),
 ])
 type Resolver = () => BrainSession
 type Query = z.infer<typeof brainQueryArgs>
@@ -196,11 +197,18 @@ export class BrainReader {
         quote.projectId !== source.projectId || quoted.revision !== quote.revision || !eligible(quoted))) return unavailable()
     let ranked: Ranked[]
     if (detail) {
-      const entry = source.byId.get(request.id)
+      // An unknown, hidden or ambiguous prefix reads like a missing entry.
+      const entry = source.byId.get(source.index.resolveId(request.id) ?? '')
       ranked = entry && eligible(entry) ? [{ entry, pinned: false, matches: 0, depth: 0 }] : []
     } else {
       ranked = 'prompt' in request ? request.budget ? source.index.rank(request.prompt, repo.directory, eligible, 'index') : []
         : source.index.rank(request.query, repo.directory, eligible, 'search')
+    }
+    const topic = 'prompt' in request && request.budget?.kind === 'topic'
+    if (topic) {
+      // Standing constraints went out with the first turn; repeat nothing this conversation has seen.
+      const seen = this.corrections.seen(session.sessionId, source.projectId)
+      ranked = ranked.filter(row => !row.pinned && (row.matches > 0 || (row.body ?? 0) >= 2) && !seen.has(row.entry.id))
     }
     if (quoted) ranked = [{ entry: quoted, pinned: false, matches: 0, depth: 0 }, ...ranked.filter(row => row.entry.id !== quoted.id)]
     const rows: Ranked[] = []
@@ -257,7 +265,7 @@ export class BrainReader {
       const index = request.budget ? formatIndex(visible.filter(r => r.entry !== quoted), request.budget, request.hasQuery, included) : ''
       const refs = visible.filter(r => included.has(r.entry.id)).map(({ entry: { id, expiresAt } }) => ({ id, expiresAt }))
       if (request.delivery) {
-        const skipped = held.filter(({ entry }) => {
+        const skipped = topic ? [] : held.filter(({ entry }) => {
           try { assertClean(entry, secrets); return eligible(entry) } catch { return false }
         })
         request.delivery.report = {

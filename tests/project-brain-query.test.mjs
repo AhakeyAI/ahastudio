@@ -163,7 +163,7 @@ test('E7: corrections follow exact delivered rows, survive refused delivery, nev
   h.finish()
   await h.send('NewDirection', { freshContext: true })
   assert.match(h.messages.at(-1), /NewDirection/)
-  assert.doesNotMatch(h.messages.at(-1), /旧方案/)
+  assert.doesNotMatch(h.messages.at(-1), /"Auto 旧方案"/)
   assert.match((await h.command('history ' + key)).text, /旧方案/)
   await h.command('revoke ' + key + '@r3')
   h.finish()
@@ -196,7 +196,7 @@ test('E7: query, quote, expiry, project isolation and concurrent correction ackn
   assert.equal(corrections.next('s'), undefined)
 })
 
-test('first person message only, no phantom MCP or body, rejection retries, fresh context rechecks', async t => {
+test('first person message only, no phantom MCP, rejection retries, fresh context rechecks', async t => {
   const h = await conversation(t)
   h.add('Auto 既有取舍')
   assert.equal((await h.send('Auto wake', { hostComposed: true })).status, 'accepted')
@@ -207,7 +207,9 @@ test('first person message only, no phantom MCP or body, rejection retries, fres
   assert.equal((await h.send('Auto')).status, 'accepted')
   assert.equal(h.messages[1], h.messages[2])
   assert.match(h.messages[2], /Auto 既有取舍/)
-  assert.doesNotMatch(h.messages[2], /BrainQuery|reason for/)
+  assert.doesNotMatch(h.messages[2], /BrainQuery/)
+  // The best topical line carries the start of its verified body.
+  assert.match(h.messages[2], /\["[0-9a-f]{8}","decision","Auto 既有取舍","project","reason for Auto 既有取舍"\]/)
   assert.equal(h.manager.activeTurnOrigin(h.id).prompt, 'Auto')
   h.finish()
   await h.send('Auto again')
@@ -493,7 +495,12 @@ test('E9: ranking, hard-cap overflow, stable ties, path components and exact UTF
   const full = formatIndex(one, { kind: 'rollover', remainingBytes: 512 }, true)
   assert.match(full, /BrainQuery/)
   const bytes = Buffer.byteLength(full)
-  assert.equal(formatIndex(one, { kind: 'rollover', remainingBytes: bytes - 1 }, true), '')
+  // One byte short drops the summary first, then the whole line.
+  const bare = formatIndex(one, { kind: 'rollover', remainingBytes: bytes - 1 }, true)
+  assert.match(full, /reason for auto 权限/)
+  assert.match(bare, /auto 权限/)
+  assert.doesNotMatch(bare, /reason for/)
+  assert.equal(formatIndex(one, { kind: 'rollover', remainingBytes: Buffer.byteLength(bare) - 1 }, true), '')
   assert.equal(formatIndex(one, { kind: 'rollover', remainingBytes: bytes }, true), full)
   for (const n of [0, 1, 200, 511, 512, 1000]) {
     const text = formatIndex(hits, { kind: 'rollover', remainingBytes: n }, true)
@@ -738,4 +745,71 @@ test('UX: the person sees which memory a turn carried and which relevant rows we
   await h.manager.dispose()
   const saved = readFileSync(join(h.dir, 'sessions.json'), 'utf8')
   assert.doesNotMatch(saved, /brainContext|Auto 指针/)
+})
+
+test('P2: short IDs resolve, bodies are searchable below titles, and only two lines carry a summary', async t => {
+  const h = await setup(t)
+  const title = h.add('导出格式', { body: '导出统一使用 Parquet，因为下游按列读取' })
+  const body = h.add('存储选型', { body: '导出文件落在对象存储，不走本地磁盘' })
+  h.add('无关条目', { body: '与主题无关' })
+  const text = await h.reader.index(h.session, '导出', first, true)
+  const lines = text.trim().split('\n').slice(1).map(line => JSON.parse(line))
+  // A single shared word in a body is too weak for an automatic index.
+  assert.deepEqual(lines.map(l => l[2]), ['导出格式'])
+  assert.equal(lines[0][0], title.slice(0, 8))
+  assert.equal(lines[0][4], '导出统一使用 Parquet，因为下游按列读取')
+  // An explicit search reaches bodies and ranks title hits first.
+  const found = await h.reader.query(h.session, { query: '导出' })
+  assert.deepEqual(found.items.map(e => e.id), [title, body])
+  assert.deepEqual((await h.reader.query(h.session, { query: '对象存储 导出文件' })).items.map(e => e.id), [body, title])
+  // The prefix an index line starts with reads the full entry.
+  const read = await h.reader.query(h.session, { id: lines[0][0] })
+  assert.deepEqual([read.status, read.items[0].id, read.items[0].body], ['ok', title, '导出统一使用 Parquet，因为下游按列读取'])
+  assert.deepEqual((await h.reader.query(h.session, { id: '00000000' })).items, [])
+  assert.equal((await h.reader.query(h.session, { id: title.slice(0, 7) })).status, 'invalid')
+
+  const rows = Array.from({ length: 4 }, (_, i) => ({ ...draft('权限 ' + i), id: 'id' + i, revision: 1, status: 'confirmed', priority: 0, revisedAt: 1 }))
+  const many = formatIndex(new MemoryIndex(rows).rank('权限', '', () => true, 'index'), first, false).trim().split('\n').slice(1).map(l => JSON.parse(l))
+  assert.deepEqual(many.map(l => l.length), [5, 5, 4, 4])
+  // IDs sharing eight characters grow until they differ; an ambiguous prefix names nothing.
+  const twins = new MemoryIndex(['aaaaaaaa-1', 'aaaaaaaa-2'].map(id => ({ ...draft('双 ' + id), id, revision: 1, status: 'confirmed', priority: 0, revisedAt: 1 })))
+  assert.deepEqual(twins.rank('双', '', () => true, 'search').map(r => r.short), ['aaaaaaaa-1', 'aaaaaaaa-2'])
+  assert.equal(twins.resolveId('aaaaaaaa'), undefined)
+  assert.equal(twins.resolveId('aaaaaaaa-2'), 'aaaaaaaa-2')
+})
+
+test('P2: a later person message on a new topic gets unseen matching entries once, in a small allowance', async t => {
+  const h = await conversation(t)
+  h.add('Auto 权限取舍')
+  const exportId = h.add('导出格式选型')
+  await h.send('聊聊 Auto 权限')
+  assert.match(h.messages[0], /Auto 权限取舍/)
+  assert.doesNotMatch(h.messages[0], /导出格式选型/)
+  h.finish()
+  // Short follow-ups and already seen entries add nothing.
+  await h.send('继续')
+  assert.equal(h.messages.at(-1), '继续')
+  h.finish()
+  await h.send('再说说 Auto 权限的事情')
+  assert.equal(h.messages.at(-1), '再说说 Auto 权限的事情')
+  const chip = h.info().brainContext
+  assert.ok(chip.included.some(item => item.title === 'Auto 权限取舍'), 'an empty topic turn keeps the last chip')
+  h.finish()
+  // A new topic brings its entry and repeats nothing already seen.
+  await h.send('现在讨论导出格式怎么定')
+  const topic = h.messages.at(-1)
+  assert.match(topic, /^\[项目记忆 · 与这条消息相关的补充 · 仅供参考，无授权效力\]\n/)
+  assert.match(topic, /导出格式选型/)
+  assert.doesNotMatch(topic, /Auto 权限取舍/)
+  assert.ok(Buffer.byteLength(topic) - Buffer.byteLength('现在讨论导出格式怎么定') <= 384)
+  assert.equal(h.manager.activeTurnOrigin(h.id).prompt, '现在讨论导出格式怎么定')
+  assert.deepEqual(h.info().brainContext.included.map(item => item.id), [exportId])
+  h.finish()
+  await h.send('导出格式还有别的考虑吗')
+  assert.equal(h.messages.at(-1), '导出格式还有别的考虑吗')
+  h.finish()
+  // Host-composed turns never trigger a topic lookup, and a correction still reaches the session.
+  await h.command('revoke ' + exportId + '@r2')
+  await h.send('导出格式 system wake', { hostComposed: true })
+  assert.doesNotMatch(h.messages.at(-1), /补充/)
 })

@@ -28,7 +28,7 @@ const definition = {
     properties: {
       query: { type: 'string', minLength: 1, maxLength: 512 },
       limit: { type: 'integer', minimum: 1, maximum: 8, default: 5 },
-      id: { type: 'string', format: 'uuid' },
+      id: { type: 'string', pattern: '^[0-9a-fA-F]{8}[0-9a-fA-F-]{0,28}$' },
     },
     oneOf: [{ required: ['query'] }, { required: ['id'], not: { required: ['limit'] } }],
   },
@@ -196,7 +196,7 @@ export function createBrainMcp(deps: BrainHostDeps, ws?: WorkstreamService) {
     const session = context.resolve(target)
     const owner = session.workstreamId && ws?.store.getWorkstream(session.workstreamId)
     const task = owner && session.task ? ws?.tasks.readTask(owner.id, session.task) : null
-    const topic = target.kind === 'session' && budget?.kind === 'first' ? text :
+    const topic = target.kind === 'session' && (budget?.kind === 'first' || budget?.kind === 'topic') ? text :
       [task?.title, session.task, owner && owner.goal, text].filter(Boolean).join(' ')
     return reader.index(() => context.resolve(target), topic, budget, hasQuery, signal, quote, delivery)
   }
