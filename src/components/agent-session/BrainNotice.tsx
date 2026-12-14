@@ -11,7 +11,7 @@ const dismissedByTarget = new Map<string, Set<string>>();
 /** Nudges above the composer: new model candidates, and confirmed memory whose evidence moved. */
 export function BrainNoticeBar({ target, onFallback }: { target: BrainTarget | null; onFallback: (command: string) => void }) {
   const owner = target ? JSON.stringify(target) : '';
-  const { overview } = useBrainOverview(window.vibeMeet?.brainOverview ? target : null);
+  const { overview } = useBrainOverview(typeof window !== 'undefined' && window.vibeMeet?.brainOverview ? target : null);
   const [, setEpoch] = useState(0);
   const dismissed = dismissedByTarget.get(owner) ?? new Set<string>();
   const notices = brainNotices(overview, dismissed);
