@@ -538,6 +538,9 @@ app.whenReady().then(async () => {
   brainPrompt.reset = brain.prompt.reset;
   controlPlane.mount(brain.extend(swarmControlMount(swarmService)));
   if (workstreamService) controlPlane.mount(brain.extend(workstreamControlMount(workstreamService)));
+  // Plain conversations get project memory on its own plane, without any coordination tools.
+  const brainPlane = brain.sessionPlane(agentTokens.scope('brain'), () => controlPlane.url('brain'));
+  controlPlane.mount(brainPlane.mount);
   let swarmEndpointReady = false;
   try {
     await controlPlane.listen();
@@ -576,6 +579,17 @@ app.whenReady().then(async () => {
       requiredTool: 'start_swarm', approvedTools: ['start_swarm', ...SWARM_TOOL_NAMES, BRAIN_QUERY, BRAIN_PROPOSE], secrets: [credentials.token],
     };
   };
+  const brainOnlyMcp = (sessionId: string) => {
+    const node = resolveBinaryFromPath('node');
+    if (!node) throw new Error('Project memory MCP Server needs node on PATH');
+    const credentials = brainPlane.credentials(sessionId);
+    return {
+      serverPath: agentMcpServerPath, command: node, args: [agentMcpServerPath],
+      env: agentMcpEnv(credentials),
+      // Memory is optional: a missing tool never blocks a plain conversation.
+      requiredTool: null, approvedTools: [BRAIN_QUERY, BRAIN_PROPOSE], secrets: [credentials.token],
+    };
+  };
   const swarmIdleSweep = setInterval(() => {
     void swarmService.stopIdleMembers(15 * 60_000).catch((error) => console.warn('[swarm] idle sweep failed:', error));
   }, 60_000);
@@ -588,7 +602,7 @@ app.whenReady().then(async () => {
   const driverRegistry = new DriverRegistry([
     {
       id: 'codex', label: 'Codex', command: 'codex', capabilities: driverCapabilities('codex'),
-      launch: (sessionId, cwd, events, { swarmId, swarmLobby, workstreamId }) => {
+      launch: (sessionId, cwd, events, { swarmId, swarmLobby, workstreamId, brainMcp }) => {
         if (workstreamId) {
           const { serverPath, env, requiredTool, approvedTools, secrets } = workstreamMcp(sessionId, workstreamId);
           return launchCodexPilot({ cwd, events, mcp: { serverPath, env, requiredTool, approvedTools, secrets } });
@@ -596,6 +610,10 @@ app.whenReady().then(async () => {
         if (swarmId || swarmLobby) {
           const { serverPath, env, requiredTool, approvedTools, secrets } = swarmCoordinatorMcp(sessionId);
           return launchCodexPilot({ cwd, events, mcp: { serverPath, env, requiredTool, approvedTools, secrets } });
+        }
+        if (brainMcp) {
+          const { serverPath, env, requiredTool, approvedTools, secrets } = brainOnlyMcp(sessionId);
+          return launchCodexPilot({ cwd, events, mcp: { serverPath, env, requiredTool, approvedTools, secrets, optional: true } });
         }
         return launchCodexPilot({ cwd, events });
       },
@@ -608,6 +626,10 @@ app.whenReady().then(async () => {
         }
         if (options?.swarmId || options?.swarmLobby) {
           const { command, args, env, requiredTool, approvedTools, secrets } = swarmCoordinatorMcp(sessionId);
+          return { command, args, env, requiredTool, approvedTools, secrets };
+        }
+        if (options?.brainMcp) {
+          const { command, args, env, requiredTool, approvedTools, secrets } = brainOnlyMcp(sessionId);
           return { command, args, env, requiredTool, approvedTools, secrets };
         }
         throw new Error('协调 MCP 只能挂载到 Swarm 或 Workstream 会话');
@@ -657,6 +679,8 @@ app.whenReady().then(async () => {
     // failed Swarm startup never breaks plain conversations.
     swarmLobby: () => swarmEndpointReady && Boolean(resolveBinaryFromPath('node')) && plainConversationAutoTeam(swarmSettings()),
     swarmLobbyInstructions: () => buildSwarmLobbyInstructions(swarmAvailableClis()),
+    // Same guard as the lobby: without the endpoint or node the conversation simply runs without memory tools.
+    brainMcp: () => swarmEndpointReady && Boolean(resolveBinaryFromPath('node')),
     // D1 / I10: with Workstreams the sessions live in their own file; the pre-Workstream
     // agent-sessions.json is imported read-only once and never written again.
     storageFile: () => sessionStorage.storageFile,

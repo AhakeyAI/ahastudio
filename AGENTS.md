@@ -147,6 +147,11 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   - Tests: `tests/swarm-kernel.test.mjs`, `tests/swarm-s2-{wiring,chat}.test.mjs`,
     `tests/swarm-view-model.test.mjs`; real-CLI acceptance: `node scripts/swarm-acceptance.mjs`
     (uses CLI quota).
+- `electron/project-brain/` + `electron/project-brain-mcp.ts` — Project Brain (per-repo memory; only the
+  person approves entries). `BrainQuery` / `BrainPropose` ride the Swarm and Workstream planes, and plain
+  Direct conversations get them alone on the `brain` plane (`sessionPlane`, launch option `brainMcp`,
+  optional MCP: never required, no coordination tools). Contract: `docs/project-brain-query.md`. Tests:
+  `tests/project-brain*.test.mjs`.
 - `src/components/diff/UnifiedDiffView.tsx` is the only diff renderer (right-panel `PanelPreview`,
   conversation `DiffBlock`, member `WorktreeDiff`); its model is `src/lib/unified-diff-model.ts`. Code
   review context goes to conversations / the Orchestrator / PTYs via `src/lib/agent-prompt-targets.ts`

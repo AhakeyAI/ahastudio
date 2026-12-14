@@ -244,6 +244,38 @@ test('kill removes a clean member worktree; a dirty one survives unless forced (
   assert.ok(!existsSync(dirty.worktreePath), 'forced kill discards the worktree');
 });
 
+test('plain conversations mount only the project memory tools, and never beside a lobby', async (t) => {
+  const cwd = process.cwd();
+  const dir = mkdtempSync(join(cwd, '.agent-session-test-'));
+  const launches = [];
+  const make = (extra) => new AgentSessionManager({
+    launch: (_id, workdir, events, options) => {
+      launches.push({ ...options });
+      return new CodexAppServerPilot(
+        spawn(process.execPath, [join(cwd, 'tests/fixtures/mock-codex-app-server.mjs'), 'normal', join(dir, 'rpc.jsonl')], { cwd: workdir, stdio: 'pipe', windowsHide: true }),
+        events, 850, [], null,
+      );
+    },
+    ...extra,
+  });
+  const queries = [];
+  const brainPrompt = async (request) => { queries.push(request.hasQuery); return ''; };
+  const plain = make({ brainMcp: () => true, brainPrompt });
+  const lobby = make({ brainMcp: () => true, swarmLobby: () => true, swarmLobbyInstructions: () => '[lobby]' });
+  const off = make({ brainPrompt });
+  t.after(async () => { await Promise.all([plain, lobby, off].map((m) => m.dispose())); rmSync(dir, { force: true, recursive: true }); });
+
+  const session = await plain.create({ cwd, policy: 'workspace-write' });
+  assert.deepEqual([launches[0].brainMcp, launches[0].swarmLobby, launches[0].swarmId, launches[0].developerInstructions], [true, undefined, undefined, undefined]);
+  assert.equal((await plain.send(session.id, { text: 'hello' })).status, 'accepted');
+  await lobby.create({ cwd, policy: 'workspace-write' });
+  assert.deepEqual([launches[1].brainMcp, launches[1].swarmLobby], [undefined, true]);
+  const bare = await off.create({ cwd, policy: 'workspace-write' });
+  assert.equal(launches[2].brainMcp, undefined);
+  assert.equal((await off.send(bare.id, { text: 'hello' })).status, 'accepted');
+  assert.deepEqual(queries, [true, false], 'the index only names BrainQuery when the tool is mounted');
+});
+
 test('lobby conversations mount the Swarm MCP and bind a Swarm mid-turn without a restart', async (t) => {
   const cwd = process.cwd();
   const dir = mkdtempSync(join(cwd, '.agent-session-test-'));

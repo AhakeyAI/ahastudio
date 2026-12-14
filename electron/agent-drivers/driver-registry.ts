@@ -33,6 +33,8 @@ export interface DriverLaunchOptions {
   swarmLobby?: boolean;
   /** A Workstream's resident Orchestrator: it gets the Workstream MCP server (and never the lobby). */
   workstreamId?: string;
+  /** A plain conversation with no coordination MCP: it gets only the project memory tools. */
+  brainMcp?: boolean;
 }
 
 /** How to start the Aha MCP server over stdio, with the caller's own credentials in `env`. */
@@ -53,7 +55,7 @@ export interface NativeDriverOptions {
    * The Aha MCP server for an orchestrating session's process; throws when it cannot start. Without
    * it, a driver's orchestration capability is unused (the manager refuses to switch it on).
    */
-  coordinatorMcp?: (sessionId: string, options?: { swarmId?: string; swarmLobby?: boolean; workstreamId?: string }) => AhaMcpServerSpec;
+  coordinatorMcp?: (sessionId: string, options?: { swarmId?: string; swarmLobby?: boolean; workstreamId?: string; brainMcp?: boolean }) => AhaMcpServerSpec;
 }
 
 const AHA_ACP_SERVER_NAME: Readonly<Record<AcpLaunchSpec['driver'], string>> = {
@@ -253,20 +255,21 @@ export class DriverRegistry {
 /** Claude Code, ACP, and Pi drivers, launched as the person's own installed CLIs. */
 export function nativeDriverEntries(native: NativeDriverOptions = {}): AgentDriverEntry[] {
   const coordinatorMcp = (
-    sessionId: string, swarmId?: string, swarmLobby?: boolean, workstreamId?: string,
+    sessionId: string, swarmId?: string, swarmLobby?: boolean, workstreamId?: string, brainMcp?: boolean,
   ): AhaMcpServerSpec | undefined => {
-    if (!swarmId && !swarmLobby && !workstreamId) return undefined;
+    if (!swarmId && !swarmLobby && !workstreamId && !brainMcp) return undefined;
     if (!native.coordinatorMcp) throw new Error('Aha MCP Server is unavailable');
     return native.coordinatorMcp(sessionId, {
       ...(swarmId ? { swarmId } : {}), ...(swarmLobby ? { swarmLobby } : {}), ...(workstreamId ? { workstreamId } : {}),
+      ...(brainMcp ? { brainMcp } : {}),
     });
   };
   const claude: AgentDriverEntry = {
     id: 'claude', label: 'Claude Code', command: 'claude', capabilities: driverCapabilities('claude'),
     launch: (sessionId, cwd, events, {
-      policy, permission, executionScope, resumeSessionId, developerInstructions, swarmId, swarmLobby, workstreamId,
+      policy, permission, executionScope, resumeSessionId, developerInstructions, swarmId, swarmLobby, workstreamId, brainMcp,
     }) => {
-      const mcp = coordinatorMcp(sessionId, swarmId, swarmLobby, workstreamId);
+      const mcp = coordinatorMcp(sessionId, swarmId, swarmLobby, workstreamId, brainMcp);
       const disallowedTools = mcp ? claudeDisallowedToolsForSession({ workstreamId, swarmId, role: 'coordinator' }) : undefined;
       return launchClaude(cwd, events, {
         policy, executionScope: executionScope ?? 'sandboxed-worker', ...(permission ? { permission } : {}),
@@ -281,8 +284,8 @@ export function nativeDriverEntries(native: NativeDriverOptions = {}): AgentDriv
   };
   const acp = Object.values(ACP_LAUNCH_SPECS).map((spec): AgentDriverEntry => ({
     id: spec.driver, label: spec.label, command: spec.command, capabilities: driverCapabilities(spec.driver),
-    launch: (sessionId, cwd, events, { policy, permission, executionScope, swarmId, swarmLobby, workstreamId }) => {
-      const mcp = coordinatorMcp(sessionId, swarmId, swarmLobby, workstreamId);
+    launch: (sessionId, cwd, events, { policy, permission, executionScope, swarmId, swarmLobby, workstreamId, brainMcp }) => {
+      const mcp = coordinatorMcp(sessionId, swarmId, swarmLobby, workstreamId, brainMcp);
       return launchAcp(spec, cwd, events, {
         ...(mcp ? { mcp, role: 'coordinator' as const } : {}),
         permission: permissionStateFrom({ permission, policy }), executionScope: executionScope ?? 'sandboxed-worker',

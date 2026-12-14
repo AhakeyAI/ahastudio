@@ -7,6 +7,7 @@ import { BrainCommands } from '../dist-electron/project-brain/commands.js'
 import { BrainProjects } from '../dist-electron/project-brain/projects.js'
 import { createBrainMcp, withBrainApproval } from '../dist-electron/project-brain-mcp.js'
 import { AgentControlPlaneServer } from '../dist-electron/agent-runtime/control-plane.js'
+import { AgentTokenTable } from '../dist-electron/agent-runtime/token-table.js'
 import { swarmControlMount } from '../dist-electron/swarm/swarm-http.js'
 import { workstreamControlMount } from '../dist-electron/workstream/workstream-http.js'
 
@@ -43,6 +44,9 @@ async function setup(t, { attach = true } = {}) {
   const server = new AgentControlPlaneServer()
   server.mount(brain.extend(swarmControlMount(swarm)))
   server.mount(brain.extend(workstreamControlMount(ws)))
+  const tokens = new AgentTokenTable()
+  const plane = brain.sessionPlane(tokens.scope('brain'), () => server.url('brain'))
+  server.mount(plane.mount)
   await server.listen()
   t.after(() => server.close())
   const client = (plane, token) => {
@@ -52,7 +56,12 @@ async function setup(t, { attach = true } = {}) {
   }
   const entries = async () => (await projects.open(cwd, false))?.reviewList() ?? []
   const person = async () => ({ origin: 'person', role: 'direct', projectId: (await projects.open(cwd, false)).id, sessionId: 'host', submittedAt: ++now })
-  return { dir, cwd, root, head, projects, options, brain, client, entries, person, changes, sessions }
+  const plain = sessionId => {
+    const c = startMcp(plane.credentials(sessionId))
+    t.after(() => c.close())
+    return c
+  }
+  return { dir, cwd, root, head, projects, options, brain, client, plain, plane, tokens, server, entries, person, changes, sessions }
 }
 const idea = (title, extra = {}) => ({ kind: 'decision', title, body: '因为 ' + title, ...extra })
 
@@ -172,4 +181,51 @@ test('propose: only proposing launchers pre-approve BrainPropose', () => {
   const write = withBrainApproval(spec => spec.approvedTools, { propose: true })({ approvedTools: ['x'] })
   assert.deepEqual(read, ['x', 'BrainQuery'])
   assert.deepEqual(write, ['x', 'BrainQuery', 'BrainPropose'])
+})
+
+test('brain plane: a plain conversation reads and proposes without any coordination tools', async t => {
+  const h = await setup(t)
+  const plain = h.plain('s')
+  assert.deepEqual((await plain.tools()).sort(), ['BrainPropose', 'BrainQuery'])
+  // Reading never registers a project; the first proposal does.
+  assert.equal((await plain.call('BrainQuery', { query: 'Auto' })).status, 'unavailable')
+  const result = await plain.call('BrainPropose', idea('Auto 模式需本人确认'))
+  assert.equal(result.status, 'pending')
+  const [entry] = await h.entries()
+  assert.deepEqual([entry.status, entry.proposedBy, entry.sourceId], ['pending', 'agent:session:s', '对话模型'])
+  assert.deepEqual((await plain.call('BrainQuery', { id: entry.id })).items, [])
+  const store = await h.projects.open(h.cwd, false)
+  store.change(await h.person(), { action: 'approve', id: entry.id, revision: 1 })
+  const read = await plain.call('BrainQuery', { id: entry.id })
+  assert.equal(read.items[0].body, '因为 Auto 模式需本人确认')
+  // Coordination tools do not exist on this plane, whatever the client asks for.
+  const refused = await plain.rpc('tools/call', { name: 'start_swarm', arguments: { objective: 'x' } })
+  assert.equal(refused.result.isError, true)
+  assert.equal(h.plane.credentials('s').token, h.plane.credentials('s').token)
+})
+
+test('brain plane: tokens stay on their plane and follow the live session', async t => {
+  const h = await setup(t)
+  const { url, token } = h.plane.credentials('s')
+  const post = (target, bearer, tool, body = {}) => fetch(target + '/' + tool, {
+    method: 'POST', headers: { authorization: 'Bearer ' + bearer, 'content-type': 'application/json' }, body: JSON.stringify(body),
+  })
+  assert.equal((await post(url, token, '_context')).status, 200)
+  for (const other of ['swarm', 'workstream']) assert.equal((await post(h.server.url(other), token, '_context')).status, 401, other)
+  assert.equal((await post(url, 'lobby', '_context')).status, 401)
+  assert.equal((await post(url, token, 'start_swarm')).status, 404)
+
+  // An Orchestrator, a handed-off or a closed conversation loses the tools on its next call.
+  const plain = h.plain('s')
+  for (const patch of [{ sessionRole: 'orchestrator', workstreamId: 'ws' }, { handoff: { ptyId: 'p' } }, { status: 'closed' }]) {
+    h.sessions[0] = { id: 's', cwd: h.cwd, ...patch }
+    assert.deepEqual(await plain.tools(), [], JSON.stringify(patch))
+    assert.equal((await plain.call('BrainQuery', { query: 'Auto' })).status, 'unavailable')
+    assert.equal((await plain.call('BrainPropose', idea('不该写入'))).status, 'unavailable')
+  }
+  assert.deepEqual(await h.entries(), [])
+  // An unknown session id has a token but no conversation behind it.
+  const ghost = h.plain('missing')
+  assert.deepEqual(await ghost.tools(), [])
+  assert.equal((await ghost.call('BrainPropose', idea('幽灵'))).status, 'unavailable')
 })

@@ -372,4 +372,10 @@ test('codexAppServerArgs disables built-in multi-agent mode only when Aha MCP is
   assert.equal(hasConfigFlag(full, 'mcp_servers.aha.required=true'), true);
   assert.equal(hasConfigFlag(full, 'mcp_servers.aha.tools.CreateTask.approval_mode="approve"'), true);
   assert.equal(hasConfigFlag(full, 'mcp_servers.aha.tools.SpawnAgent.approval_mode="approve"'), true);
+
+  // Project memory in a plain conversation: never required, and Codex keeps its own defaults.
+  const optional = codexAppServerArgs('/usr/bin/node', { ...mcp, approvedTools: ['BrainQuery', 'BrainPropose'], optional: true });
+  assert.equal(hasConfigFlag(optional, 'mcp_servers.aha.enabled=true'), true);
+  assert.equal(hasConfigFlag(optional, 'mcp_servers.aha.tools.BrainQuery.approval_mode="approve"'), true);
+  assert.equal(optional.some((arg) => /required|agents\.enabled|multi_agent|collaboration_mode/.test(arg)), false);
 });

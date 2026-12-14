@@ -168,6 +168,8 @@ interface Session {
   autoReviewEvent?: Record<string, unknown> | null;
   /** The live process already has the Swarm MCP (lobby or coordinator): binding needs no restart. */
   launchedSwarmMcp?: boolean;
+  /** The live process has only the project memory tools (a plain conversation). */
+  launchedBrainMcp?: boolean;
   /** A title the person chose that the provider has not stored yet; sent when a process is next up. */
   unsyncedName: string | null;
   /** Events of the live process, so orchestration can ask the person inside the running turn. */
@@ -201,8 +203,12 @@ export interface AgentSessionManagerDependencies {
       swarmLobby?: boolean;
       /** The Workstream this conversation orchestrates; it gets the Workstream MCP server. */
       workstreamId?: string;
+      /** A plain conversation with no coordination MCP: only the project memory tools are mounted. */
+      brainMcp?: boolean;
     },
   ) => AgentSessionDriver;
+  /** Whether a plain conversation gets the project memory tools (BrainQuery / BrainPropose). */
+  brainMcp?: (sessionId: string) => boolean;
   /** Whether plain conversations get the Swarm MCP in lobby mode (they decide on teams themselves). */
   swarmLobby?: (sessionId: string) => boolean;
   /** Rules for a lobby conversation (when and how big a team to start). */
@@ -763,7 +769,7 @@ export class AgentSessionManager {
       this.sessionsChanged();
       const prepared = await loadBrainPrompt(this.deps.brainPrompt, {
         target: { kind: 'session', id: info.id }, text: prefix ? text + '\n' + prefix : text, budget, quote: input.brainQuote, delivery: exposure,
-        hasQuery: Boolean(session.launchedWorkstreamId || session.launchedSwarmMcp), signal: controller.signal,
+        hasQuery: Boolean(session.launchedWorkstreamId || session.launchedSwarmMcp || session.launchedBrainMcp), signal: controller.signal,
       });
       if (session.preparingBrain === controller) session.preparingBrain = undefined;
       if (this.disposing || this.sessions.get(info.id) !== session || generation !== session.generation ||
@@ -1573,6 +1579,7 @@ export class AgentSessionManager {
       const workstreamId = this.orchestratorOf(info);
       const swarmId = !workstreamId && info.swarmId && this.deps.swarmInstructions ? info.swarmId : null;
       const lobby = !workstreamId && !swarmId && this.lobbyFor(info);
+      const brainMcp = !workstreamId && !swarmId && !lobby && info.capabilities.orchestration && this.deps.brainMcp?.(info.id) === true;
       const developerInstructions = workstreamId
         ? this.deps.workstreamInstructions!(info.id, workstreamId)
         : swarmId
@@ -1588,10 +1595,12 @@ export class AgentSessionManager {
         ...(workstreamId ? { workstreamId } : {}),
         ...(swarmId ? { swarmId } : {}),
         ...(lobby ? { swarmLobby: true } : {}),
+        ...(brainMcp ? { brainMcp: true } : {}),
         ...(rejoin && info.providerSessionId ? { resumeSessionId: info.providerSessionId } : {}),
       });
       session.launchedPolicy = info.policy;
       session.launchedSwarmMcp = Boolean(swarmId) || lobby;
+      session.launchedBrainMcp = brainMcp;
       session.launchedWorkstreamId = workstreamId;
       info.provider = session.driver.provider;
       info.providerSessionId = await session.driver.open({
