@@ -155,7 +155,7 @@ test('A1: an unrelated revision rebases the proposal; a wording change makes it 
   b.change(person(), { action: 'edit', id, revision: 4, body: 'Use bun' })
   assert.equal(disk(file).proposals[0].status, 'stale')
   assert.equal(b.changes()[0].proposal.status, 'stale')
-  assert.throws(() => b.decideChange(person(), { proposalId, accept: true }), /brain_change_decided/)
+  assert.throws(() => b.decideChange(person(), { proposalId, accept: true }), /brain_change_stale/)
 })
 
 test('A1: a ranked or revoked target makes the proposal stale', t => {

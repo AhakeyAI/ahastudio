@@ -1,5 +1,5 @@
 import type { EvidenceResult } from './evidence.js'
-import { platformName, type Entry, type Scope } from './model.js'
+import { platformName, type ChangeProposal, type Entry, type Scope } from './model.js'
 
 // A button only fills in the same /brain command the person could type; `confirm` asks for a
 // second click. `fill` puts the command into the composer for the person to finish and send.
@@ -22,6 +22,29 @@ export interface BrainCard {
   source: string
   refs: string[]
   evidence?: { state: EvidenceResult['state']; label: string; notes: string[] }
+  note?: string
+}
+
+/**
+ * Display-only view of one change proposal. `revision` is the target revision the decision applies
+ * to: every button carries it as `@rN`, so a card shown before the target moved can no longer act.
+ */
+export interface BrainChangeCard {
+  id: string
+  short: string
+  action: ChangeProposal['action']
+  status: ChangeProposal['status']
+  statusLabel: string
+  revision: number
+  target: { id: string; short: string; revision: number; title: string; kind: string; scope: string; flags: string[]; refs: string[] }
+  /** Pending: the target now and with the change. Applied: the revisions before and after it. */
+  before?: { title: string; body: string }
+  after?: { title: string; body: string }
+  reason?: string
+  basis: string
+  source: string
+  evidence?: BrainCard['evidence']
+  /** Why the card can no longer be approved, or why the person turned it down. */
   note?: string
 }
 
@@ -80,6 +103,33 @@ function sourceText(e: Entry) {
   if (e.sourceType === 'document') return '来自文档 ' + e.sourceId
   if (e.sourceType === 'agent') return '模型提议 · ' + e.sourceId
   return e.sourceType + ' · ' + e.sourceId
+}
+
+export const changeStatusName: Record<ChangeProposal['status'], string> = {
+  pending: '待审', applied: '已采纳', rejected: '已驳回', stale: '已过期',
+}
+const basisName: Record<ChangeProposal['basis'], string> = {
+  user_decision: '本人决定', code_fact: '代码事实', inference: '经验推断',
+}
+const wording = (e: Pick<Entry, 'title' | 'body'>) => ({ title: e.title, body: e.body })
+
+export function changeCard(p: ChangeProposal, short: (id: string) => string, view: {
+  target: Entry; revision: number; before?: Pick<Entry, 'title' | 'body'>; after?: Pick<Entry, 'title' | 'body'>
+  evidence?: EvidenceResult; note?: string
+}): BrainChangeCard {
+  const t = view.target
+  const shown = card(t, short)
+  return {
+    id: p.proposalId, short: short(p.proposalId), action: p.action, status: p.status, statusLabel: changeStatusName[p.status],
+    revision: view.revision,
+    target: { id: t.id, short: shown.short, revision: t.revision, title: t.title, kind: shown.kind, scope: shown.scope, flags: shown.flags, refs: shown.refs },
+    ...(view.before ? { before: wording(view.before) } : {}),
+    ...(view.after ? { after: wording(view.after) } : {}),
+    ...(p.reason ? { reason: p.reason } : {}),
+    basis: basisName[p.basis], source: '模型提议 · ' + p.source,
+    ...(view.evidence ? { evidence: { state: view.evidence.state, label: evidenceLabel[view.evidence.state], notes: view.evidence.notes } } : {}),
+    ...(view.note ? { note: view.note } : p.status === 'rejected' && p.decision?.reason ? { note: '驳回原因：' + p.decision.reason } : {}),
+  }
 }
 
 export function card(e: Entry, short: (id: string) => string,

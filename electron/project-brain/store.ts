@@ -173,6 +173,7 @@ export class BrainStore {
     const { entries, proposals, recoveredAt } = this.db.data
     const p = proposals.find(row => row.proposalId === input.proposalId)
     if (!p) throw new Error('brain_missing')
+    if (p.status === 'stale') throw new Error('brain_change_stale')
     if (p.status !== 'pending') throw new Error('brain_change_decided')
     const now = this.clock()
     const view = changeState(p, entries, now)
