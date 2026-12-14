@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { existsSync, mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { git, makeRepo, makeRuntime, startMcp, tmpDir, waitFor } from './helpers/workstream-harness.mjs'
-import { AgentSessionManager } from '../dist-electron/orchestration/agent-session-manager.js'
+import { AgentSessionManager, BRAIN_DISTILL_NOTE } from '../dist-electron/orchestration/agent-session-manager.js'
 import { BrainCommands } from '../dist-electron/project-brain/commands.js'
 import { BrainReader } from '../dist-electron/project-brain/query.js'
 import { BrainProjects } from '../dist-electron/project-brain/projects.js'
@@ -905,4 +905,68 @@ test('P3: "not relevant" is the person\'s signal: it lowers a tie, changes no en
   const pending = h.store.propose(draft('还没批准'), 'author')
   await assert.rejects(run('irrelevant ' + pending), /brain_confirmed_required/)
   await assert.rejects(new BrainCommands(h.owner, h.options, async () => []).run(h.session, '/brain irrelevant ' + first), /brain_usage_irrelevant/)
+})
+
+test('before compaction a conversation with BrainPropose is asked once to propose what it learned', async t => {
+  const dir = tmpDir(t, 'brain-distill-')
+  const cwd = makeRepo(dir, { 'a.ts': 'export {}\n' })
+  const make = (name, deps) => {
+    const messages = []
+    let driver, sink
+    const manager = new AgentSessionManager({
+      storageFile: () => join(dir, name + '.json'),
+      brainPrompt: async () => '',
+      launch: (id, _cwd, events) => {
+        sink = events
+        driver = {
+          provider: 'codex', alive: true, busy: false,
+          async open(input) { return this.sessionId = input.resumeSessionId ?? 'mock' },
+          async close() { this.alive = false },
+          redactText: value => value,
+          async startTurn({ prompt, turnKey }) { messages.push(prompt); this.key = turnKey; this.busy = true; return { status: 'accepted' } },
+        }
+        return driver
+      },
+      ...deps,
+    })
+    t.after(() => manager.dispose())
+    return {
+      manager, messages,
+      async start() { this.id = (await manager.create({ cwd, policy: 'read-only' })).id },
+      async turn(text, used, extra) {
+        const sent = await manager.send(this.id, { text, ...extra })
+        assert.equal(sent.status, 'accepted', text)
+        if (used !== undefined) sink.onContextUsage({ usage: { totalTokens: used }, contextWindow: 1000 })
+        driver.busy = false
+        sink.onTurnCompleted(driver.key, { turnId: driver.key, stopReason: 'completed', error: null, usage: null, diff: null })
+      },
+    }
+  }
+  const h = make('with', { brainMcp: () => true })
+  await h.start()
+  await h.turn('第一条消息内容', 300)
+  await h.turn('第二条消息内容', 650)
+  assert.deepEqual(h.messages, ['第一条消息内容', '第二条消息内容'], 'below the threshold nothing is added')
+  // A host-composed turn never carries the request; the next message of the person's own does, once.
+  await h.turn('系统唤醒的内容', 660, { hostComposed: true })
+  assert.equal(h.messages.at(-1), '系统唤醒的内容')
+  await h.turn('第三条消息内容', 700)
+  assert.equal(h.messages.at(-1), BRAIN_DISTILL_NOTE + '第三条消息内容')
+  assert.match(BRAIN_DISTILL_NOTE, /BrainPropose.*最多 3 条.*不授予权限/)
+  assert.equal(h.manager.activeTurnOrigin(h.id), null)
+  assert.doesNotMatch(JSON.stringify(h.manager.getTimeline(h.id)), /上下文快要压缩/)
+  await h.turn('第四条消息内容', 720)
+  assert.equal(h.messages.at(-1), '第四条消息内容')
+  // After a compaction the window refills and the next crossing asks again.
+  await h.turn('第五条消息内容', 200)
+  await h.turn('第六条消息内容', 640)
+  await h.turn('第七条消息内容', 650)
+  assert.equal(h.messages.at(-1), BRAIN_DISTILL_NOTE + '第七条消息内容')
+
+  // Without the tool there is nothing to ask for.
+  const bare = make('without', {})
+  await bare.start()
+  await bare.turn('第一条消息内容', 900)
+  await bare.turn('第二条消息内容', 900)
+  assert.deepEqual(bare.messages, ['第一条消息内容', '第二条消息内容'])
 })

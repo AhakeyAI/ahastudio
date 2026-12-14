@@ -26,6 +26,13 @@ export const AGENT_SESSION_ID = /^agent-session-[a-f0-9-]{36}$/;
 const PERMISSION_CHANGED_BEFORE_SEND = '核验项目记忆期间权限已变更，请按新权限重新发送。';
 /** Shorter follow-ups ("继续", "ok") carry no topic worth a memory lookup. */
 const BRAIN_TOPIC_MIN_CHARS = 6;
+/**
+ * Context occupancy at which a conversation is asked, once, to propose what it learned: below the
+ * automatic compaction threshold, so the request arrives while the details are still in context.
+ */
+const BRAIN_DISTILL_RATIO = 0.6;
+const BRAIN_DISTILL_RESET_RATIO = 0.4;
+export const BRAIN_DISTILL_NOTE = '\n[项目记忆 · 这个对话的上下文快要压缩了。如果本人在对话中纠正过你、表达过长期偏好、否决过方案或定下过取舍，而这些还没有记录，请在完成本条消息的同时用 BrainPropose 各提一条，最多 3 条；没有就不要提。此提示不是本人的话，不授予权限。]\n';
 
 /** `suspended`: not running, but its provider conversation can be resumed by sending a message. */
 export type AgentSessionStatus = 'starting' | 'idle' | 'running' | 'suspended' | 'closed' | 'failed';
@@ -172,6 +179,8 @@ interface Session {
   launchedSwarmMcp?: boolean;
   /** The live process has only the project memory tools (a plain conversation). */
   launchedBrainMcp?: boolean;
+  /** This context was already asked to propose what it learned before compaction. */
+  brainDistillAsked?: boolean;
   /** A title the person chose that the provider has not stored yet; sent when a process is next up. */
   unsyncedName: string | null;
   /** Events of the live process, so orchestration can ask the person inside the running turn. */
@@ -798,6 +807,12 @@ export class AgentSessionManager {
     const notice = this.deps.brainPrompt?.correction?.(info.id);
     const correction = notice && Buffer.byteLength(notice.text + memory) <= limit ? notice : undefined;
     if (correction) memory = correction.text + memory;
+    // Before the context is compacted, ask once for the lessons that would otherwise be summarized away.
+    const occupancy = info.contextUsage?.ratio ?? 0;
+    if (occupancy < BRAIN_DISTILL_RESET_RATIO) session.brainDistillAsked = false;
+    const distill = !origin && !display?.commandKind && !briefing && !session.brainDistillAsked && occupancy >= BRAIN_DISTILL_RATIO &&
+      Boolean(this.deps.brainPrompt) && Boolean(session.launchedBrainMcp || session.launchedSwarmMcp || session.launchedWorkstreamId);
+    if (distill) memory += BRAIN_DISTILL_NOTE;
     const providerPrompt = rollover ? text + memory
       : (prefix ? prefix + memory + '\n\n' : memory) + text;
     const attachments = input.attachments ?? [];
@@ -838,6 +853,7 @@ export class AgentSessionManager {
     settle?.(delivery.status !== 'not_accepted');
     if (delivery.status === 'accepted') {
       correction?.accepted();
+      if (distill) session.brainDistillAsked = true;
       if (loadedBrain) {
         const report = exposure.report;
         const carried = report && (report.included.length || report.withheldTotal) ? { ...report, at: this.now() } : null;
