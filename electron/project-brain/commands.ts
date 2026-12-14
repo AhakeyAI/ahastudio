@@ -77,6 +77,7 @@ const help = [
   '<id> 可填列表中显示的短 ID（至少 6 位）；@r<修订号> 可省略，默认最新修订',
   '/brain quote <id> · 将一条已核验记忆附到下一条本人消息，发送前再次核验',
   '/brain retitle <id> <新标题> · 更正索引标题，保留原证据',
+  '/brain rewrite <id> <新标题> | <新正文> · 一次修订同时改标题和正文；| 的任一侧留空表示保留原文',
   '/brain approve|reject|revoke|verify <id> · /brain edit <id> <新正文>',
   '/brain approve <id> <新标题> | <新正文> · 改后批准；| 的任一侧留空表示保留原文',
   '/brain reject <id> <原因> · 驳回并说明原因（限 200 字），模型之后提议时会看到，从而少提同类候选',
@@ -91,11 +92,11 @@ const help = [
 const usage = (): never => { throw new Error('brain_usage') }
 export const BRAIN_ACTIONS = ['help', 'seed', 'propose', 'list', 'search', 'show', 'history', 'quote', 'retitle', 'approve',
   'reject', 'revoke', 'verify', 'edit', 'scope', 'rank', 'batch', 'select', 'confirm', 'purge', 'retry', 'projects', 'relink',
-  'recover', 'me', 'global'] as const
+  'recover', 'me', 'global', 'rewrite'] as const
 const ACTIONS = new Set<string>(BRAIN_ACTIONS)
-const WRITES = new Set(['seed', 'propose', 'approve', 'reject', 'revoke', 'edit', 'retitle', 'verify', 'scope', 'rank', 'confirm', 'retry', 'global'])
+const WRITES = new Set(['seed', 'propose', 'approve', 'reject', 'revoke', 'edit', 'retitle', 'rewrite', 'verify', 'scope', 'rank', 'confirm', 'retry', 'global'])
 // What the person's own layer supports. It has no code evidence, scopes, ranks, seeds or quotes.
-const USER_ACTIONS = new Set(['list', 'search', 'show', 'history', 'propose', 'approve', 'reject', 'revoke', 'edit', 'retitle', 'purge', 'confirm', 'retry'])
+const USER_ACTIONS = new Set(['list', 'search', 'show', 'history', 'propose', 'approve', 'reject', 'revoke', 'edit', 'retitle', 'rewrite', 'purge', 'confirm', 'retry'])
 const userCommand = (command: string) => command.replace(/^\/brain (?!confirm\b|me\b)/, '/brain me ')
 const userActions = (actions: BrainAction[]) => actions
   .filter(action => !/^\/brain (?:quote|verify|scope|rank|global|batch)\b/.test(action.command))
@@ -229,11 +230,11 @@ function safeReceipt(receipt: BrainReceipt, options: BrainOptions) {
   return receipt
 }
 
-const USAGE_ACTIONS = new Set(['propose', 'list', 'search', 'show', 'history', 'quote', 'retitle', 'approve', 'reject',
+const USAGE_ACTIONS = new Set(['propose', 'list', 'search', 'show', 'history', 'quote', 'retitle', 'rewrite', 'approve', 'reject',
   'revoke', 'verify', 'edit', 'scope', 'rank', 'batch', 'select', 'confirm', 'purge'])
 const savedNotice: Record<string, string> = {
   approve: '已批准 · 从下一轮对话起按范围生效', reject: '已驳回', revoke: '已撤销 · 之后不再提供给模型',
-  edit: '正文已更新', retitle: '标题已更新', scope: '范围已更新', rank: '设置已更新', verify: '已用当前文件更新核验基线',
+  edit: '正文已更新', retitle: '标题已更新', rewrite: '内容已更新', scope: '范围已更新', rank: '设置已更新', verify: '已用当前文件更新核验基线',
 }
 
 // The IPC adapter supplies the identity resolver. No model tool can manufacture a submission.
@@ -672,6 +673,15 @@ export class BrainCommands {
     }
     else if (action === 'edit' && rest.length) store.change(user, { action, ...ref, body: args.slice(key.length).trim() })
     else if (action === 'retitle' && rest.length) store.change(user, { action, ...ref, title: args.slice(key.length).trim() })
+    else if (action === 'rewrite' && rest.length) {
+      const text = args.slice(key.length).trim()
+      const split = text.indexOf('|')
+      const title = split < 0 ? '' : text.slice(0, split).trim()
+      const body = split < 0 ? '' : text.slice(split + 1).trim()
+      if (!title && !body) return usage()
+      if (body) store.change(user, { action: 'edit', ...ref, body, ...(title ? { title } : {}) })
+      else store.change(user, { action: 'retitle', ...ref, title })
+    }
     else if (action === 'scope' || action === 'rank') {
       if (action === 'rank' && !/^[01] [01] (?:100|\d{1,2})$/.test(rest.join(' '))) return usage()
       const op = action === 'scope' ? { action: 'scope' as const, ...ref, scope: parseScope(rest.join(' '), session.workstreamId) } :

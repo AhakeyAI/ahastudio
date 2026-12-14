@@ -660,3 +660,26 @@ test('UX: preview codes are six typable characters, and a candidate can be rewor
   await assert.rejects(run('confirm ' + preview.confirm), /brain_preview_invalid/)
   await assert.rejects(run('show ' + id), /brain_missing/)
 })
+
+test('UX: rewrite changes title and body in one revision, in a project and in the person\'s own layer', async t => {
+  const { run } = fixture(t)
+  const made = await run('记住：发布前跑 E2E')
+  const id = made.card.id
+  await assert.rejects(run('rewrite ' + id + ' 新标题 | 新正文'), /brain_confirmed_required/)
+  await run('approve ' + id)
+  for (const bad of ['rewrite ' + id, 'rewrite ' + id + ' 没有分隔符', 'rewrite ' + id + ' | ']) await assert.rejects(run(bad), /brain_usage_rewrite/, bad)
+  const both = await run('rewrite ' + id.slice(0, 8) + ' 发布前必须跑 E2E | 上次漏跑导致回滚')
+  assert.deepEqual([both.card.revision, both.card.title, both.card.body, both.notice], [3, '发布前必须跑 E2E', '上次漏跑导致回滚', '内容已更新'])
+  assert.equal(both.cleared, true)
+  const titleOnly = await run('rewrite ' + id + ' 发布前跑两遍 E2E |')
+  assert.deepEqual([titleOnly.card.revision, titleOnly.card.title, titleOnly.card.body], [4, '发布前跑两遍 E2E', '上次漏跑导致回滚'])
+  const bodyOnly = await run('rewrite ' + id + ' | 两次都要过')
+  assert.deepEqual([bodyOnly.card.revision, bodyOnly.card.title, bodyOnly.card.body], [5, '发布前跑两遍 E2E', '两次都要过'])
+  assert.equal(isBrainWrite('/brain rewrite ' + id + ' a | b'), true)
+  assert.equal(isBrainWrite('/brain me rewrite ' + id + ' a | b'), true)
+
+  const mine = await run('me 记住：回答用中文')
+  await run('me approve ' + mine.card.id)
+  const rewritten = await run('me rewrite ' + mine.card.id + ' 回答一律用中文 | 代码注释用英文')
+  assert.deepEqual([rewritten.card.title, rewritten.card.body, rewritten.card.scope], ['回答一律用中文', '代码注释用英文', '所有项目'])
+})

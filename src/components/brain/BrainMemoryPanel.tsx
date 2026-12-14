@@ -2,13 +2,11 @@ import { useEffect, useState, type ReactNode } from 'react';
 import { ArrowLeft, Brain, Plus, Search, X } from 'lucide-react';
 import type { BrainAction, BrainOverviewItem, BrainTarget } from '../../types';
 import {
-  BRAIN_FILTERS, approveCommand, brainUsageText, rejectCommand,
+  BRAIN_FILTERS, approveCommand, brainUsageText, groupBrainItems, rejectCommand, rewriteCommand,
   defaultBrainFilter,
-  editCommand,
   filterBrainItems,
   proposeCommand,
   rankCommand,
-  retitleCommand,
   scopeCommand,
   scopeDraft,
   type BrainFilter,
@@ -115,10 +113,33 @@ function ReviewPending({ item, run, busy }: { item: BrainOverviewItem; run: Run;
   );
 }
 
+/** Title and body of a confirmed entry, saved together as one revision. */
+function ContentForm({ item, run, busy }: { item: BrainOverviewItem; run: Run; busy: boolean }) {
+  const original = { title: item.card.title, body: item.card.body ?? '' };
+  const [title, setTitle] = useState(original.title);
+  const [body, setBody] = useState(original.body);
+  const [error, setError] = useState<string | null>(null);
+  const edited = title.trim() !== original.title.trim() || body.trim() !== original.body.trim();
+  const save = () => {
+    const built = rewriteCommand(item.global ? '/brain me' : '/brain', item.card.id + '@r' + item.card.revision, original, title, body);
+    if (!built.ok) return setError(built.error);
+    setError(null);
+    void run(built.command);
+  };
+  return (
+    <FormSection title="内容" error={error}>
+      <input value={title} disabled={busy} maxLength={200} aria-label="标题" onChange={(e) => setTitle(e.currentTarget.value)} />
+      <textarea value={body} disabled={busy} rows={5} aria-label="正文" onChange={(e) => setBody(e.currentTarget.value)} />
+      <div className="bmp-form-foot">
+        {edited && <button type="button" disabled={busy} onClick={() => { setTitle(original.title); setBody(original.body); setError(null); }}>还原</button>}
+        <button type="button" disabled={busy || !edited} onClick={save}>保存</button>
+      </div>
+    </FormSection>
+  );
+}
+
 function EditForms({ item, run, busy }: { item: BrainOverviewItem; run: Run; busy: boolean }) {
   const edit = item.edit!;
-  const [title, setTitle] = useState(item.card.title);
-  const [body, setBody] = useState(item.card.body ?? '');
   const [scope, setScope] = useState(() => scopeDraft(edit.scope));
   const [limited, setLimited] = useState(() => Boolean(edit.scope.branch || edit.scope.platform || edit.scope.task));
   const [hard, setHard] = useState(edit.hardConstraint);
@@ -134,19 +155,9 @@ function EditForms({ item, run, busy }: { item: BrainOverviewItem; run: Run; bus
     void run(built.command);
   };
   return (
-    <div className="bmp-forms">
-      <FormSection title="标题" error={errors.title}>
-        <div className="bmp-inline">
-          <input value={title} disabled={busy} maxLength={200} aria-label="标题" onChange={(e) => setTitle(e.currentTarget.value)} />
-          <button type="button" disabled={busy || title.trim() === item.card.title} onClick={() => submit('title', retitleCommand(edit.ref, title))}>保存</button>
-        </div>
-      </FormSection>
-      <FormSection title="正文" error={errors.body}>
-        <textarea value={body} disabled={busy} rows={5} aria-label="正文" onChange={(e) => setBody(e.currentTarget.value)} />
-        <div className="bmp-form-foot">
-          <button type="button" disabled={busy || body.trim() === (item.card.body ?? '').trim()} onClick={() => submit('body', editCommand(edit.ref, body))}>保存正文</button>
-        </div>
-      </FormSection>
+    <details className="bmp-advanced" open={limited || edit.hardConstraint || edit.alwaysOn || edit.priority > 0}>
+      <summary>适用范围与优先级</summary>
+      <div className="bmp-forms">
       <FormSection title="适用范围" hint="缩小范围直接保存；放宽范围会先预览，需要你输入预览码确认。" error={errors.scope}>
         <div className="bmp-radio">
           <label><input type="radio" checked={!limited} disabled={busy} onChange={() => setLimited(false)} />全项目</label>
@@ -177,32 +188,37 @@ function EditForms({ item, run, busy }: { item: BrainOverviewItem; run: Run; bus
           <button type="button" disabled={busy} onClick={() => submit('rank', rankCommand(edit.ref, hard, always, Number(priority)))}>保存设置</button>
         </div>
       </FormSection>
-    </div>
+      </div>
+    </details>
   );
 }
 
 function NewDecision({ run, busy, onDone }: { run: Run; busy: boolean; onDone: () => void }) {
   const [title, setTitle] = useState('');
   const [body, setBody] = useState('');
+  const [everywhere, setEverywhere] = useState(false);
   const [error, setError] = useState<string | null>(null);
   return (
     <form
       className="bmp-new"
       onSubmit={(event) => {
         event.preventDefault();
-        const built = proposeCommand(title, body);
+        const built = proposeCommand(title, body, everywhere);
         if (!built.ok) return setError(built.error);
         setError(null);
         void run(built.command).then((ok) => { if (ok) onDone(); });
       }}
     >
       <div className="bmp-new-head">
-        <strong>新建决策</strong>
+        <strong>{everywhere ? '新建全局偏好' : '新建决策'}</strong>
         <button type="button" className="bmp-icon" aria-label="取消新建" title="取消" onClick={onDone}><X size={13} /></button>
       </div>
-      <input value={title} placeholder="标题，例如：发布前必须跑 E2E" maxLength={200} disabled={busy} aria-label="标题" autoFocus onChange={(e) => setTitle(e.currentTarget.value)} />
+      <input value={title} placeholder={everywhere ? '标题，例如：回答用中文，代码注释用英文' : '标题，例如：发布前必须跑 E2E'} maxLength={200} disabled={busy} aria-label="标题" autoFocus onChange={(e) => setTitle(e.currentTarget.value)} />
       <textarea value={body} placeholder="理由与取舍（可选）" rows={4} disabled={busy} aria-label="理由" onChange={(e) => setBody(e.currentTarget.value)} />
-      <small className="bmp-hint">提交后是待审候选，你批准后才会提供给模型。批准后可设置范围和优先级。请勿重复 AGENTS.md 已有的通用规则。</small>
+      <label className="bmp-check"><input type="checkbox" checked={everywhere} disabled={busy} onChange={(e) => setEverywhere(e.currentTarget.checked)} />对所有项目生效（全局偏好）</label>
+      <small className="bmp-hint">{everywhere
+        ? '提交后是待审候选，你批准后会出现在每个项目的对话里。只写你个人的工作习惯，不要写某个仓库的事。'
+        : '提交后是待审候选，你批准后才会提供给模型。批准后可设置范围和优先级。请勿重复 AGENTS.md 已有的通用规则。'}</small>
       {error && <small className="bmp-error" role="alert">{error}</small>}
       <div className="bmp-form-foot">
         <button type="submit" className="is-primary" disabled={busy || !title.trim()}>提交为待审</button>
@@ -294,7 +310,8 @@ export function BrainMemoryPanel({
       <div className="bmp-detail">
         <button type="button" className="bmp-back" onClick={() => setSelectedId(null)}><ArrowLeft size={13} />返回列表</button>
         <p className={`bmp-status${selected.review ? ' is-review' : selected.active ? ' is-active' : ''}`}>{statusHint(selected)}</p>
-        <BrainEntryCard card={selected.card} />
+        {/* The review form below carries a single candidate's wording. */}
+        <BrainEntryCard card={selected.card.status === 'pending' && !selected.batch ? { ...selected.card, body: undefined } : selected.card} />
         {selected.card.status === 'pending' && !selected.batch && (
           <ReviewPending key={selected.card.id + '@' + selected.card.revision} item={selected} run={run} busy={busy} />
         )}
@@ -309,6 +326,9 @@ export function BrainMemoryPanel({
             { label: '永久清除…', command: (selected.global ? '/brain me purge ' : '/brain purge ') + selected.card.id, confirm: '预览清除' },
           ]}
         />
+        {selected.card.status === 'confirmed' && (selected.edit || selected.global) && (
+          <ContentForm key={'content:' + selected.card.id + '@' + selected.card.revision} item={selected} run={run} busy={busy} />
+        )}
         {selected.edit && <EditForms key={selected.card.id + '@' + selected.card.revision} item={selected} run={run} busy={busy} />}
       </div>
     ) : (
@@ -324,10 +344,17 @@ export function BrainMemoryPanel({
           <div className="bmp-intro">
             <p>这个仓库还没有项目记忆。</p>
             <small>把团队约定、做过的取舍记下来，批准后相关对话会自动附带给模型。</small>
+            <div className="bmp-intro-actions">
+              <button type="button" disabled={busy} onClick={() => setComposing(true)}><Plus size={13} />记一条</button>
+              <button type="button" disabled={busy} title="从最近的提交和设计文档里找候选，逐条由你勾选批准" onClick={() => void run('/brain seed')}>从仓库提取候选</button>
+            </div>
           </div>
         )}
-        <ul className="bmp-list" aria-label="记忆条目">
-          {items.map((item) => (
+        {groupBrainItems(items).map((group) => (
+        <section key={group.heading ?? 'all'} className="bmp-group">
+        {group.heading && <h3 className="bmp-group-head">{group.heading}<span>{group.items.length}</span></h3>}
+        <ul className="bmp-list" aria-label={group.heading ?? '记忆条目'}>
+          {group.items.map((item) => (
             <li key={item.card.id} className={`bmp-row is-${item.card.status}${item.review ? ' is-review' : ''}`}>
               <button type="button" className="bmp-row-main" onClick={() => setSelectedId(item.card.id)} title="查看详情与编辑">
                 <span className="bmp-row-title">{item.card.title}</span>
@@ -345,6 +372,8 @@ export function BrainMemoryPanel({
             </li>
           ))}
         </ul>
+        </section>
+        ))}
         {items.length === 0 && overview.status !== 'new' && (
           <div className="bmp-intro">
             <p>{query ? `没有匹配「${query}」的条目。` : `「${BRAIN_FILTERS.find((f) => f.id === shownFilter)?.label}」里没有条目。`}</p>

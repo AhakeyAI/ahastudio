@@ -190,7 +190,7 @@ export class BrainStore {
       } else if (op.action === 'verify') {
         if (!e.evidenceRefs.length || op.digests.length !== e.evidenceRefs.length) throw new Error('brain_invalid_change')
         patch = { evidenceRefs: e.evidenceRefs.map((ref, i) => ({ ...ref, digest: op.digests[i]! })) }
-      } else if (op.action === 'edit') patch = { body: op.body }
+      } else if (op.action === 'edit') patch = { body: op.body, ...(op.title ? { title: op.title } : {}) }
       else if (op.action === 'retitle') patch = { title: op.title }
       else patch = { status: 'revoked' }
     }
