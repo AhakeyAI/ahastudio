@@ -95,7 +95,7 @@ export function card(e: Entry, short: (id: string) => string,
     refs: e.evidenceRefs.map(r => [r.path, r.symbol, r.task && '任务 ' + taskName(r.task), '提交 ' + r.commit.slice(0, 7)]
       .filter(Boolean).join(' · ')),
     ...(extra.evidence ? { evidence: { state: extra.evidence.state, label: evidenceLabel[extra.evidence.state], notes: extra.evidence.notes } } : {}),
-    ...(extra.note ? { note: extra.note } : {}),
+    ...(extra.note ? { note: extra.note } : e.status === 'rejected' && e.reason ? { note: '驳回原因：' + e.reason } : {}),
   }
 }
 

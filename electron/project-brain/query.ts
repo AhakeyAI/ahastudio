@@ -12,6 +12,7 @@ import { clipUtf8, formatIndex, indexWriter, MemoryIndex, QUERY_BYTES, type Inde
 import { fingerprint } from './snapshot.js'
 import { BRAIN_REPORT_ROWS, type BrainDelivery, type BrainQuote } from '../agent-runtime/brain-prompt.js'
 import { BrainCorrections } from './corrections.js'
+import type { BrainUsage } from './usage.js'
 
 export const brainQueryArgs = z.union([
   z.strictObject({ query: z.string().trim().min(1).max(512), limit: z.int().min(1).max(8).default(5) }),
@@ -82,7 +83,8 @@ export class BrainReader {
   private readonly now: () => number
 
   constructor(private readonly root: string, private readonly options: BrainOptions,
-    private readonly tasks: (session: BrainSession, commonDir: string) => Promise<TaskFact[]>) {
+    private readonly tasks: (session: BrainSession, commonDir: string) => Promise<TaskFact[]>,
+    private readonly usage?: BrainUsage) {
     this.now = options.clock ?? Date.now
     this.corrections = new BrainCorrections(this.now)
   }
@@ -201,8 +203,9 @@ export class BrainReader {
       const entry = source.byId.get(source.index.resolveId(request.id) ?? '')
       ranked = entry && eligible(entry) ? [{ entry, pinned: false, matches: 0, depth: 0 }] : []
     } else {
-      ranked = 'prompt' in request ? request.budget ? source.index.rank(request.prompt, repo.directory, eligible, 'index') : []
-        : source.index.rank(request.query, repo.directory, eligible, 'search')
+      const weight = this.usage && ((id: string) => this.usage!.weight(source.projectId, id))
+      ranked = 'prompt' in request ? request.budget ? source.index.rank(request.prompt, repo.directory, eligible, 'index', weight) : []
+        : source.index.rank(request.query, repo.directory, eligible, 'search', weight)
     }
     const topic = 'prompt' in request && request.budget?.kind === 'topic'
     if (topic) {
@@ -277,8 +280,21 @@ export class BrainReader {
       if (request.delivery && refs.length) {
         const { projectId } = source
         const { sessionId } = session
-        request.delivery.begin = () => this.corrections.begin(sessionId, projectId, refs)
-      } else if (!request.delivery) this.corrections.observe(session.sessionId, source.projectId, refs)
+        const shown = refs.filter(ref => ref.id !== quoted?.id).map(ref => ref.id)
+        request.delivery.begin = () => {
+          const settle = this.corrections.begin(sessionId, projectId, refs)
+          return (possiblyDelivered: boolean) => {
+            settle(possiblyDelivered)
+            if (!possiblyDelivered) return
+            this.usage?.record(projectId, shown, 'shown')
+            if (quoted) this.usage?.record(projectId, [quoted.id], 'quoted')
+          }
+        }
+      } else if (!request.delivery) {
+        this.corrections.observe(session.sessionId, source.projectId, refs)
+        this.usage?.record(source.projectId, refs.filter(ref => ref.id !== quoted?.id).map(ref => ref.id), 'shown')
+        if (quoted) this.usage?.record(source.projectId, [quoted.id], 'quoted')
+      }
       if (!quoted) return index
       // An explicit reference is separate from the automatic index and its byte allowance.
       const reference = JSON.stringify({ id: quoted.id, revision: quoted.revision, title: quoted.title, body: quoted.body })
@@ -286,6 +302,8 @@ export class BrainReader {
     }
     const result = resultFor(visible, detail, partial)
     this.corrections.observe(session.sessionId, source.projectId, result.items.map(e => source.byId.get(e.id)!))
+    // Only a model asking for one entry's body counts as a read; search hits are just titles.
+    if (detail) this.usage?.record(source.projectId, result.items.map(e => e.id), 'read')
     return result
   }
 }

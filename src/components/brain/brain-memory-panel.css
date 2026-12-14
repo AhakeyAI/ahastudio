@@ -69,3 +69,10 @@
 .brain-receipt .brain-confirm > span { flex-basis: 100%; }
 .brain-receipt .brain-confirm input { width: 120px; font-family: var(--font-mono); border: 1px solid var(--workspace-line); border-radius: 6px; background: var(--workspace-bg); color: var(--workspace-ink); padding: 3px 6px; }
 .bmp-proposer { color: var(--warn); }
+
+.bmp-usage { margin: 6px 0 0; font-size: 11.5px; color: var(--workspace-muted); }
+.bmp-reject { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.bmp-reject input { flex: 1; min-width: 0; height: 26px; padding: 0 8px; border: 1px solid var(--workspace-line); border-radius: 6px; background: var(--workspace-bg); color: var(--workspace-ink); font-size: 12px; }
+.bmp-reject button { height: 26px; padding: 0 10px; border: 1px solid var(--workspace-line); border-radius: 6px; background: transparent; color: var(--workspace-ink); font-size: 12px; cursor: pointer; }
+.bmp-reject button:disabled { opacity: .5; cursor: default; }
+.bmp-reject small { flex-basis: 100%; color: var(--workspace-muted); }

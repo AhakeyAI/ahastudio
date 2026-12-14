@@ -143,7 +143,7 @@ test('renderer: memory panel filters, searches, picks the queue that needs the p
   assert.equal(m.brainBadge(counts(0, 0)), null)
   assert.deepEqual(m.brainBadge(counts(2, 1)), { count: 3, warn: true })
   assert.match(m.brainBadgeTitle(counts(2, 1)), /1 条生效 · 2 条待审 · 1 条需复核/)
-  assert.deepEqual(m.BRAIN_FILTERS.map(f => f.label), ['生效', '待审', '需复核', '全部'])
+  assert.deepEqual(m.BRAIN_FILTERS.map(f => f.label), ['生效', '待审', '需复核', '久未使用', '全部'])
 })
 
 test('renderer: memory panel forms build the same /brain commands a person would type', async t => {
@@ -226,4 +226,19 @@ test('renderer: the composer mounts the notice bar and notices open the right qu
   assert.match(workspace, /onOpenBrain\(\(\{ entryId, filter \}\)/)
   const memory = read('components/brain/BrainMemoryPanel.tsx')
   assert.match(memory, /if \(focus\.filter\)/)
+})
+
+test('renderer: memory panel shows how models used an entry, the idle queue and a reject reason', async t => {
+  const m = await loadModel(t, 'brain-panel-model')
+  const item = extra => ({ card: { id: 'i', short: 'i', revision: 2, title: 't', kind: '决策', status: 'confirmed', statusLabel: '已确认', scope: '整个项目', flags: [], tags: [], source: '', refs: [] }, active: true, review: false, actions: [], ...extra })
+  const day = 86_400_000
+  assert.equal(m.brainUsageText(item({}), 0), null)
+  assert.equal(m.brainUsageText(item({ idle: true }), 0), '确认后还没有提供给过模型')
+  assert.equal(m.brainUsageText(item({ usage: { shown: 3, read: 1, quoted: 0, lastAt: day } }), 6 * day + 5), '提供 3 次 · 模型读取正文 1 次 · 最近 5 天前')
+  assert.equal(m.brainUsageText(item({ usage: { shown: 0, read: 0, quoted: 2, lastAt: day } }), day + 5), '本人引用 2 次 · 最近今天')
+  const rows = [item({ idle: true }), item({})]
+  assert.equal(m.filterBrainItems(rows, 'idle', '').length, 1)
+  assert.deepEqual(m.rejectCommand('abc@r1', '  任务进度，\n不是长期知识 '), { ok: true, command: '/brain reject abc@r1 任务进度， 不是长期知识' })
+  assert.deepEqual(m.rejectCommand('abc@r1', ''), { ok: true, command: '/brain reject abc@r1' })
+  assert.equal(m.rejectCommand('abc@r1', 'x'.repeat(201)).ok, false)
 })

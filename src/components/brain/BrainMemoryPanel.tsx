@@ -2,7 +2,7 @@ import { useEffect, useState, type ReactNode } from 'react';
 import { ArrowLeft, Brain, Plus, Search, X } from 'lucide-react';
 import type { BrainAction, BrainOverviewItem, BrainTarget } from '../../types';
 import {
-  BRAIN_FILTERS,
+  BRAIN_FILTERS, brainUsageText, rejectCommand,
   defaultBrainFilter,
   editCommand,
   filterBrainItems,
@@ -67,6 +67,29 @@ function FormSection({ title, hint, error, children }: { title: string; hint?: s
       {hint && <small className="bmp-hint">{hint}</small>}
       {error && <small className="bmp-error" role="alert">{error}</small>}
     </fieldset>
+  );
+}
+
+function RejectWithReason({ item, run, busy }: { item: BrainOverviewItem; run: Run; busy: boolean }) {
+  const [reason, setReason] = useState('');
+  const [error, setError] = useState<string | null>(null);
+  const submit = () => {
+    const built = rejectCommand(item.card.id + '@r' + item.card.revision, reason);
+    if (!built.ok) return setError(built.error);
+    setError(null);
+    void run(built.command);
+  };
+  return (
+    <div className="bmp-reject">
+      <input
+        value={reason} maxLength={200} disabled={busy} aria-label="驳回原因"
+        placeholder={item.proposedBy ? '驳回原因（可选）：模型下次提议时会看到' : '驳回原因（可选）'}
+        onChange={(e) => setReason(e.currentTarget.value)}
+        onKeyDown={(e) => { if (e.key === 'Enter' && reason.trim()) submit(); }}
+      />
+      <button type="button" disabled={busy || !reason.trim()} onClick={submit}>驳回并说明</button>
+      {error && <small role="alert">{error}</small>}
+    </div>
   );
 }
 
@@ -250,6 +273,7 @@ export function BrainMemoryPanel({
         <button type="button" className="bmp-back" onClick={() => setSelectedId(null)}><ArrowLeft size={13} />返回列表</button>
         <p className={`bmp-status${selected.review ? ' is-review' : selected.active ? ' is-active' : ''}`}>{statusHint(selected)}</p>
         <BrainEntryCard card={selected.card} />
+        {brainUsageText(selected, Date.now()) && <p className="bmp-usage">使用情况：{brainUsageText(selected, Date.now())}</p>}
         <ActionButtons
           busy={busy}
           run={run}
@@ -259,6 +283,9 @@ export function BrainMemoryPanel({
             { label: '永久清除…', command: '/brain purge ' + selected.card.id, confirm: '预览清除' },
           ]}
         />
+        {selected.card.status === 'pending' && !selected.batch && (
+          <RejectWithReason key={selected.card.id + '@' + selected.card.revision} item={selected} run={run} busy={busy} />
+        )}
         {selected.edit && <EditForms key={selected.card.id + '@' + selected.card.revision} item={selected} run={run} busy={busy} />}
       </div>
     ) : (
@@ -284,6 +311,7 @@ export function BrainMemoryPanel({
                 <span className="bmp-row-meta">
                   <span className={`brain-badge is-${item.card.status}`}>{item.card.statusLabel}</span>
                   {item.review && <span className="brain-badge is-ev-review">需复核</span>}
+                  {item.idle && <span className="bmp-flag" title="60 天内没有提供给任何模型">久未使用</span>}
                   {item.card.flags.map((flag) => <span key={flag} className="bmp-flag">{flag}</span>)}
                   <span>{item.card.scope}</span>
                   {item.proposedBy && <span className="bmp-proposer" title="模型提议，批准前不会生效">模型提议 · {item.proposedBy}</span>}

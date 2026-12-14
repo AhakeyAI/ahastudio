@@ -10,6 +10,7 @@ import { BrainProjects } from '../dist-electron/project-brain/projects.js'
 import { MemoryIndex, formatIndex, clipUtf8, QUERY_BYTES } from '../dist-electron/project-brain/retrieval.js'
 import { createBrainMcp } from '../dist-electron/project-brain-mcp.js'
 import { AgentControlPlaneServer } from '../dist-electron/agent-runtime/control-plane.js'
+import { BrainUsage, IDLE_AFTER_MS } from '../dist-electron/project-brain/usage.js'
 import { swarmControlMount } from '../dist-electron/swarm/swarm-http.js'
 import { workstreamControlMount } from '../dist-electron/workstream/workstream-http.js'
 
@@ -812,4 +813,60 @@ test('P2: a later person message on a new topic gets unseen matching entries onc
   await h.command('revoke ' + exportId + '@r2')
   await h.send('导出格式 system wake', { hostComposed: true })
   assert.doesNotMatch(h.messages.at(-1), /补充/)
+})
+
+test('P3: usage counts what reached a model, orders ties, flags idle entries and stores no text', async t => {
+  const h = await setup(t)
+  let now = 10_000
+  const usage = new BrainUsage(h.root, () => now, 0)
+  const reader = new BrainReader(h.root, h.options, async () => [], usage)
+  const a = h.add('导出 甲方案', { body: 'secret-free body A' })
+  const b = h.add('导出 乙方案', { body: 'secret-free body B' })
+  const order = async () => (await reader.query(h.session, { query: '导出' })).items.map(e => e.id)
+  const byId = [a, b].sort()
+  assert.deepEqual(await order(), byId, 'ties fall back to the ID')
+  assert.equal(usage.get(h.store.id, a), undefined, 'search hits are not use')
+
+  // A refused delivery counts nothing; an accepted one counts every line shown.
+  for (const delivered of [false, true]) {
+    const delivery = {}
+    await reader.index(h.session, '导出', first, true, undefined, undefined, delivery)
+    delivery.begin()(delivered)
+    assert.equal(usage.get(h.store.id, a)?.shown, delivered ? 1 : undefined)
+  }
+  // Reading one body outranks being shown, so the entry models actually open comes first.
+  const later = byId[1]
+  await reader.query(h.session, { id: later })
+  assert.deepEqual(usage.get(h.store.id, later), { shown: 1, read: 1, quoted: 0, lastAt: now })
+  assert.deepEqual(await order(), [later, byId[0]])
+  const quote = { id: byId[0], sessionId: 's', projectId: h.store.id, revision: 2 }
+  await reader.index(h.session, '', null, false, undefined, quote)
+  assert.equal(usage.get(h.store.id, byId[0]).quoted, 1)
+
+  const file = join(h.root, h.store.id, 'usage.json')
+  const saved = readFileSync(file, 'utf8')
+  assert.doesNotMatch(saved, /导出|body|方案/)
+  assert.deepEqual(Object.keys(JSON.parse(saved).entries).sort(), byId)
+  assert.equal(new BrainUsage(h.root, () => now, 0).get(h.store.id, later).read, 1, 'counters survive a restart')
+
+  // Idle: in effect, confirmed long ago and not given to a model since.
+  const commands = new BrainCommands(h.owner, h.options, async () => [], undefined, usage)
+  const overview = () => commands.overview(h.session)
+  assert.equal((await overview()).counts.idle, 0)
+  assert.deepEqual((await overview()).items.find(i => i.card.id === later).usage, { shown: 1, read: 1, quoted: 0, lastAt: now })
+  now += IDLE_AFTER_MS
+  const idle = await overview()
+  assert.equal(idle.counts.idle, 2)
+  assert.ok(idle.items.every(item => item.idle))
+  await reader.query(h.session, { id: a })
+  assert.deepEqual((await overview()).items.filter(i => i.idle).map(i => i.card.id), [b])
+
+  // Counters of entries that no longer exist are dropped, and a project without a snapshot gets no file.
+  usage.prune(h.store.id, new Set([a]))
+  assert.deepEqual(Object.keys(JSON.parse(readFileSync(file, 'utf8')).entries), [a])
+  const ghost = '00000000-0000-4000-8000-000000000000'
+  usage.record(ghost, [a], 'shown')
+  assert.equal(existsSync(join(h.root, ghost)), false)
+  usage.record('../escape', [a], 'shown')
+  assert.equal(usage.get('../escape', a), undefined)
 })

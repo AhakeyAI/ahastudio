@@ -12,6 +12,7 @@ import { BrainProposals, PROPOSALS_PER_PROPOSER, type BrainProposer } from './pr
 import type { BrainProjects } from './project-brain/projects.js'
 import type { BrainSession } from './project-brain/commands.js'
 import type { BrainPromptLoader } from './agent-runtime/brain-prompt.js'
+import { BrainUsage } from './project-brain/usage.js'
 
 export const BRAIN_QUERY = 'BrainQuery'
 export const BRAIN_PROPOSE = 'BrainPropose'
@@ -39,7 +40,8 @@ const proposeDefinition = {
     'Propose when the person corrects you, states a lasting preference, rejects an approach or settles a trade-off, or when you both learn something costly to rediscover. One fact per proposal. ' +
     'Only for knowledge that will still matter in future sessions and is not obvious from the code or AGENTS.md; never for task progress, plans, guesses or secrets. Check BrainQuery first so you do not repeat an existing entry. ' +
     'Write title and body in the language the person uses. Cite committed files with evidence (path relative to the repository root; commit defaults to HEAD; symbol must appear in the current file). ' +
-    `The proposal stays pending until the person approves it in AhaStudio, never takes effect on its own, and never counts as the person's agreement. At most ${PROPOSALS_PER_PROPOSER} of your proposals can wait at once.`,
+    `The proposal stays pending until the person approves it in AhaStudio, never takes effect on its own, and never counts as the person's agreement. At most ${PROPOSALS_PER_PROPOSER} of your proposals can wait at once. ` +
+    'A reply may list rejections: reasons the person gave for turning down earlier proposals. Do not propose the like again.',
   inputSchema: {
     type: 'object', additionalProperties: false, required: ['kind', 'title', 'body'],
     properties: {
@@ -66,7 +68,8 @@ const proposeDefinition = {
 // Only the desktop mounts this extension. A standalone kernel has no Brain or extra privileges.
 export function createBrainMcp(deps: BrainHostDeps, ws?: WorkstreamService) {
   const context = brainContext(deps, ws)
-  const reader = new BrainReader(deps.root, { secrets: deps.secrets }, context.tasks)
+  const usage = new BrainUsage(deps.root)
+  const reader = new BrainReader(deps.root, { secrets: deps.secrets }, context.tasks, usage)
   let proposals: BrainProposals | null = null
 
   function resolve(caller: Caller) {
@@ -202,7 +205,7 @@ export function createBrainMcp(deps: BrainHostDeps, ws?: WorkstreamService) {
   }
   prompt.correction = id => reader.corrections.next(id)
   prompt.reset = id => reader.corrections.reset(id)
-  return { extend, sessionPlane, reader, prompt, attachWriter }
+  return { extend, sessionPlane, reader, prompt, attachWriter, usage }
 }
 
 /** Pre-approves the Brain tools for a launcher. `propose` only for launchers whose callers may propose. */

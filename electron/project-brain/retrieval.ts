@@ -66,7 +66,15 @@ export class MemoryIndex {
     return found.length === 1 ? found[0]!.entry.id : undefined
   }
 
-  rank(text: string, relativeDir: string, eligible: (e: Entry) => boolean, mode: 'index' | 'search'): Ranked[] {
+  /** `weight` breaks ties between equally relevant entries, e.g. by how often models used them. */
+  rank(text: string, relativeDir: string, eligible: (e: Entry) => boolean, mode: 'index' | 'search',
+    weight?: (id: string) => number): Ranked[] {
+    const used = new Map<string, number>()
+    const use = (row: Ranked) => {
+      if (!weight) return 0
+      if (!used.has(row.entry.id)) used.set(row.entry.id, weight(row.entry.id))
+      return used.get(row.entry.id)!
+    }
     const query = terms(text.slice(0, 2048))
     const dir = relativeDir.split(/[\\/]/).filter(Boolean)
     const hits: Ranked[] = []
@@ -90,7 +98,7 @@ export class MemoryIndex {
     return hits.sort((a, b) => {
       if (a.pinned !== b.pinned) return a.pinned ? -1 : 1
       if (a.pinned) return b.entry.priority - a.entry.priority || b.entry.revisedAt - a.entry.revisedAt || idOrder(a, b)
-      return b.matches - a.matches || b.body! - a.body! || b.depth - a.depth || idOrder(a, b)
+      return b.matches - a.matches || b.body! - a.body! || b.depth - a.depth || use(b) - use(a) || idOrder(a, b)
     })
   }
 }

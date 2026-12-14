@@ -478,6 +478,10 @@ export interface BrainOverviewItem {
   batch?: string;
   /** Set on pending candidates a model proposed: who proposed it. */
   proposedBy?: string;
+  /** How often models were given this entry, read its body, or got it quoted by the person. */
+  usage?: { shown: number; read: number; quoted: number; lastAt: number };
+  /** In effect but not given to any model for a long time. */
+  idle?: true;
   edit?: {
     ref: string;
     scope: { branch?: string; platform?: string; task?: string };
@@ -490,7 +494,7 @@ export interface BrainOverview {
   /** `new`: this repository has no memory yet; the first proposal registers it. */
   status: 'ready' | 'isolated' | 'new';
   notice?: string;
-  counts: { active: number; pending: number; review: number; all: number };
+  counts: { active: number; pending: number; review: number; idle: number; all: number };
   items: BrainOverviewItem[];
 }
 export interface BrainReceipt {

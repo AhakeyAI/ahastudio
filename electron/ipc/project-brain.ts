@@ -3,6 +3,7 @@ import { z } from 'zod'
 import { brainContext, type BrainHostDeps } from '../project-brain-host.js'
 import { BrainCommands, isBrainWrite, type BrainInvalidation } from '../project-brain/commands.js'
 import type { BrainProjects } from '../project-brain/projects.js'
+import type { BrainUsage } from '../project-brain/usage.js'
 import type { IpcContext } from './context.js'
 import { handleSecure, mainWindowSenderPolicy } from './validators.js'
 
@@ -75,7 +76,7 @@ const errors: Record<string, string> = {
   brain_evidence_unverifiable: '当前分支或工作树证据不满足核验条件（提交不在历史、文件缺失、符号缺失或任务异常），无法更新基线。',
 }
 
-export function registerBrainIpc(ctx: IpcContext, deps: BrainHostDeps & { projects?: BrainProjects }, invalidate?: () => void,
+export function registerBrainIpc(ctx: IpcContext, deps: BrainHostDeps & { projects?: BrainProjects; usage?: BrainUsage }, invalidate?: () => void,
   changed?: (change: BrainInvalidation) => void) {
   const { resolve, tasks } = brainContext(deps, ctx.workstreamService)
   const send = (channel: string, payload: unknown) => {
@@ -89,7 +90,7 @@ export function registerBrainIpc(ctx: IpcContext, deps: BrainHostDeps & { projec
     changed?.(change)
     send('project-brain:invalidate', change)
   }
-  const commands = new BrainCommands(deps.projects ?? deps.root, { secrets: deps.secrets }, tasks, notifyInvalidated)
+  const commands = new BrainCommands(deps.projects ?? deps.root, { secrets: deps.secrets }, tasks, notifyInvalidated, deps.usage)
   handleSecure('project-brain:command', {
     authorize: mainWindowSenderPolicy(() => ctx.liveWindow()?.webContents.id ?? null), schema: input,
     handler: async ({ target, text }) => {

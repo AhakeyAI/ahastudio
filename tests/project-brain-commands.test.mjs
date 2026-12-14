@@ -507,7 +507,7 @@ test('panel: overview lists entries newest first with counts, evidence, actions 
   const view = (role = 'direct') => service.overview(() => ({ sessionId: 's', role, cwd }))
   const fresh = await view()
   assert.equal(fresh.status, 'new')
-  assert.deepEqual(fresh.counts, { active: 0, pending: 0, review: 0, all: 0 })
+  assert.deepEqual(fresh.counts, { active: 0, pending: 0, review: 0, idle: 0, all: 0 })
   assert.equal(existsSync(root), false)
   await assert.rejects(view('member'), /member_read_only/)
   const { batch } = await run('seed')

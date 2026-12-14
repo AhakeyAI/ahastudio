@@ -79,7 +79,9 @@ const rank = target.extend({ action: z.literal('rank'), hardConstraint: z.boolea
   alwaysOn: z.boolean(), priority: z.int().min(0).max(100) })
 export const change = z.discriminatedUnion('action', [
   rank,
-  target.extend({ action: z.enum(['approve', 'reject', 'revoke']) }),
+  target.extend({ action: z.enum(['approve', 'revoke']) }),
+  // Why the person turned a candidate down. Model proposers see it, so they stop proposing the like.
+  target.extend({ action: z.literal('reject'), reason: label.optional() }),
   target.extend({ action: z.literal('edit'), body }),
   target.extend({ action: z.literal('retitle'), title: label }),
   target.extend({ action: z.literal('scope'), scope }),

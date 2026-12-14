@@ -229,3 +229,33 @@ test('brain plane: tokens stay on their plane and follow the live session', asyn
   assert.deepEqual(await ghost.tools(), [])
   assert.equal((await ghost.call('BrainPropose', idea('幽灵'))).status, 'unavailable')
 })
+
+test('P3: a rejection reason is stored, shown to the person and returned to later model proposals', async t => {
+  const h = await setup(t)
+  const lobby = h.client('swarm', 'lobby')
+  const first = await lobby.call('BrainPropose', idea('记录每次构建耗时'))
+  assert.equal(first.rejections, undefined)
+  const second = await lobby.call('BrainPropose', idea('没有原因的候选'))
+  const projectId = (await h.projects.open(h.cwd, false)).id
+  const commands = new BrainCommands(h.projects, h.options, async () => [])
+  const run = text => commands.run(() => ({ sessionId: 's', role: 'direct', cwd: h.cwd }), '/brain ' + text)
+  const receipt = await run('reject ' + first.id.slice(0, 8) + ' 这是任务进度，不是长期知识')
+  assert.match(receipt.notice, /已驳回 · 原因会在模型之后提议时提供给它/)
+  await run('reject ' + second.id.slice(0, 8))
+  const rejected = (await h.entries()).find(e => e.id === first.id)
+  assert.deepEqual([rejected.status, rejected.reason], ['rejected', '这是任务进度，不是长期知识'])
+  assert.equal((await h.entries()).find(e => e.id === second.id).reason, undefined)
+  const overview = await commands.overview(() => ({ sessionId: 's', role: 'direct', cwd: h.cwd }))
+  assert.equal(overview.items.find(i => i.card.id === first.id).card.note, '驳回原因：这是任务进度，不是长期知识')
+  await assert.rejects(run('reject ' + first.id.slice(0, 8) + ' 再驳回一次'), /brain_pending_required/)
+
+  // Every later proposal in the project hears why, whoever proposes; plain rejections teach nothing.
+  for (const client of [lobby, h.client('workstream', 'task'), h.plain('s2')]) {
+    const next = await client.call('BrainPropose', idea('新候选 ' + Math.random()))
+    assert.equal(next.status, 'pending')
+    assert.deepEqual(next.rejections, [{ title: '记录每次构建耗时', reason: '这是任务进度，不是长期知识' }])
+  }
+  const again = await lobby.call('BrainPropose', idea('记录每次构建耗时'))
+  assert.deepEqual([again.status, again.rejections.length], ['duplicate', 1])
+  assert.equal(projectId.length, 36)
+})

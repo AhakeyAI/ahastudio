@@ -174,7 +174,8 @@ export class BrainStore {
     let patch: Partial<Entry>
     if (op.action === 'approve' || op.action === 'reject') {
       if (e.status !== 'pending' || e.batchId) throw new Error('brain_pending_required')
-      patch = { status: op.action === 'approve' ? 'confirmed' : 'rejected' }
+      patch = op.action === 'reject' ? { status: 'rejected', ...(op.reason ? { reason: op.reason } : {}) }
+        : { status: 'confirmed' }
     } else {
       if (e.status !== 'confirmed') throw new Error('brain_confirmed_required')
       if (op.action === 'rank') {

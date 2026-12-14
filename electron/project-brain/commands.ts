@@ -1,3 +1,4 @@
+import type { BrainUsage } from './usage.js'
 import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
 import { inspectGitRepo } from '../git/git-service.js'
@@ -30,6 +31,10 @@ export interface BrainOverviewItem {
   batch?: string
   /** Who proposed a pending model candidate, for the composer's "new candidates" notice. */
   proposedBy?: string
+  /** How often models were given this entry (`shown`), read its body (`read`) or got it quoted. */
+  usage?: { shown: number; read: number; quoted: number; lastAt: number }
+  /** In effect, confirmed long ago and not given to any model since: worth a look. */
+  idle?: true
   edit?: {
     ref: string
     scope: { branch?: string; platform?: string; task?: string }
@@ -42,7 +47,7 @@ export interface BrainOverview {
   /** `new`: this repository has no memory yet; the first proposal registers it. */
   status: 'ready' | 'isolated' | 'new'
   notice?: string
-  counts: { active: number; pending: number; review: number; all: number }
+  counts: { active: number; pending: number; review: number; idle: number; all: number }
   items: BrainOverviewItem[]
 }
 const OVERVIEW_LIMIT = 200
@@ -71,6 +76,7 @@ const help = [
   '/brain quote <id> · 将一条已核验记忆附到下一条本人消息，发送前再次核验',
   '/brain retitle <id> <新标题> · 更正索引标题，保留原证据',
   '/brain approve|reject|revoke|verify <id> · /brain edit <id> <新正文>',
+  '/brain reject <id> <原因> · 驳回并说明原因（限 200 字），模型之后提议时会看到，从而少提同类候选',
   '/brain scope <id> project 或 branch=main platform=win32 task=TASK-1（平台可写 win32/windows、darwin/mac、linux）',
   '/brain rank <id> <硬约束 0/1> <常驻 0/1> <优先级 0–100>',
   '/brain batch <批次> · /brain select <批次> <勾选的 ID 或 none> · /brain confirm <预览码>',
@@ -210,7 +216,8 @@ export class BrainCommands {
   private readonly root?: string
   constructor(projectsOrRoot: BrainProjects | string, private readonly options: BrainOptions,
     private readonly tasks: (session: BrainSession, commonDir: string) => Promise<TaskFact[]>,
-    private readonly onInvalidate?: (change: BrainInvalidation) => void) {
+    private readonly onInvalidate?: (change: BrainInvalidation) => void,
+    private readonly usage?: BrainUsage) {
     if (typeof projectsOrRoot === 'string') this.root = projectsOrRoot
     else this.projects = projectsOrRoot
   }
@@ -278,7 +285,7 @@ export class BrainCommands {
     }
     if (!store) {
       current()
-      return { status: 'new', counts: { active: 0, pending: 0, review: 0, all: 0 }, items: [] }
+      return { status: 'new', counts: { active: 0, pending: 0, review: 0, idle: 0, all: 0 }, items: [] }
     }
     if (store.status === 'read_only') throw new Error('brain_read_only')
     if (store.status === 'purge_pending') throw new Error('brain_purge_pending')
@@ -290,10 +297,14 @@ export class BrainCommands {
     const facts = await this.tasks(session, repo.commonDir)
     const head = await resolveHead(repo.rootPath)
     const items: BrainOverviewItem[] = []
+    this.usage?.prune(store.id, new Set(all.map(e => e.id)))
     for (const e of all.slice(-OVERVIEW_LIMIT).reverse()) {
       const evidence = e.status === 'confirmed' ? await verifyEvidence(repo.rootPath, e, facts, { head }) : undefined
       const on = active.has(e.id)
+      const used = e.status === 'confirmed' ? this.usage?.get(store.id, e.id) : undefined
       items.push({
+        ...(used ? { usage: used } : {}),
+        ...(on && this.usage?.idle(store.id, e.id, e.confirmedAt ?? e.revisedAt) ? { idle: true as const } : {}),
         card: card(e, short, evidence ? { evidence } : {}), active: on, review: evidence?.state === 'review',
         // Quoting attaches to a composer draft, so it stays a conversation command.
         actions: entryActions(e, on, evidence?.state).filter(action => !action.command.startsWith('/brain quote ')),
@@ -316,6 +327,7 @@ export class BrainCommands {
         active: all.filter(e => active.has(e.id)).length,
         pending: all.filter(e => e.status === 'pending').length,
         review: items.filter(item => item.review).length,
+        idle: items.filter(item => item.idle).length,
         all: all.length,
       },
       items,
@@ -566,6 +578,10 @@ export class BrainCommands {
     if ((action === 'approve' || action === 'reject' || action === 'revoke') && !rest.length) {
       store.change(user, { action, ...ref })
       return after(savedNotice[action]!, action === 'revoke' ? changed() : undefined)
+    }
+    if (action === 'reject') {
+      store.change(user, { action, ...ref, reason: args.slice(key.length).trim() })
+      return after('已驳回 · 原因会在模型之后提议时提供给它')
     }
     else if (action === 'edit' && rest.length) store.change(user, { action, ...ref, body: args.slice(key.length).trim() })
     else if (action === 'retitle' && rest.length) store.change(user, { action, ...ref, title: args.slice(key.length).trim() })

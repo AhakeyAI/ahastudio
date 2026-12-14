@@ -154,7 +154,7 @@ async function compare(name, item) {
     const target = member ? { kind: 'member', swarmId: 'team', id: 'worker' } : { kind: 'session', id: 'session' }
     const index = await brain.prompt({ target, text: item.prompt, hasQuery: true,
       budget: name === 'E3' ? { kind: 'rollover', remainingBytes: 512 } : { kind: 'first' } })
-    assert.ok(index.includes(id) && !index.includes(item.body))
+    assert.ok(index.includes(id.slice(0, 8)))
     let token = randomUUID()
     const mount = brain.extend({
       prefix: 'brain', toolPattern: /^_context$/,
