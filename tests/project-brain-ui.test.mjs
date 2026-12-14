@@ -331,3 +331,70 @@ test('renderer: the panel offers one batch approval for the person\'s own pendin
   assert.match(panel, /ownPending > 1 &&/)
   assert.match(panel, /run\('\/brain me approve all'\)/)
 })
+
+const change = (n, extra = {}) => ({
+  id: String(n).repeat(8) + '-1111-4000-8000-000000000000', short: String(n).repeat(8), action: 'update', status: 'pending', statusLabel: '待审', revision: 2,
+  target: { id: 'target-' + n, short: 'tttttttt', revision: 2, title: '目标 ' + n, kind: '决策', scope: '全项目', flags: [], refs: [] },
+  before: { title: '目标 ' + n, body: '第一行\n第二行' }, after: { title: '目标 ' + n, body: '第一行\n第二行改了' },
+  reason: '本人说过', basis: '本人决定', source: '模型提议 · 对话模型', ...extra,
+})
+
+test('A4: change proposals join the pending queue and get a notice that only opens the panel', async t => {
+  const m = await loadModel(t, 'brain-panel-model')
+  const rows = [{ change: change(1), actions: [] }, { change: change(2, { after: { title: '目标 2', body: '缓存放在 tmp' } }), actions: [] }]
+  assert.deepEqual(m.filterBrainChanges(rows, 'active', ''), [])
+  assert.deepEqual(m.filterBrainChanges(rows, 'all', ''), [])
+  // A search finds a waiting change under any filter.
+  assert.deepEqual(m.filterBrainChanges(rows, 'all', 'tmp').map(r => r.change.short), ['22222222'])
+  assert.deepEqual(m.filterBrainChanges(rows, 'active', '目标 1').map(r => r.change.short), ['11111111'])
+  assert.deepEqual(m.filterBrainChanges(rows, 'review', '没有这个词'), [])
+  assert.deepEqual(m.filterBrainChanges(undefined, 'pending', ''), [])
+  assert.equal(m.filterBrainChanges(rows, 'pending', '').length, 2)
+  assert.deepEqual(m.filterBrainChanges(rows, 'pending', 'tmp').map(r => r.change.short), ['22222222'])
+  assert.deepEqual(m.filterBrainChanges(rows, 'pending', '目标 1').map(r => r.change.short), ['11111111'])
+  assert.equal(m.changeProposer(change(1)), '对话模型')
+  const overview = changes => ({ status: 'ready', counts: { active: 0, pending: changes.length, review: 0, idle: 0, all: 0 }, items: [], changes })
+  const [one] = m.brainNotices(overview([rows[0]]), new Set())
+  assert.equal(one.kind, 'changes')
+  assert.equal(one.title, '对话模型 建议修改 1 条已确认记忆')
+  assert.match(one.detail, /「目标 1」 · 你采纳前原条目保持不变/)
+  assert.deepEqual([one.action, one.filter, one.entryId, one.quick], ['查看变更', 'pending', change(1).id, undefined])
+  assert.deepEqual(one.keys, [change(1).id + '@r2'])
+  const [two] = m.brainNotices(overview(rows), new Set())
+  assert.equal(two.entryId, undefined)
+  // Dismissing hides it until the change or its target moves; stale changes are not announced.
+  assert.deepEqual(m.brainNotices(overview([rows[0]]), new Set(one.keys)), [])
+  assert.equal(m.brainNotices(overview([{ change: change(1, { revision: 3 }), actions: [] }]), new Set(one.keys)).length, 1)
+  assert.deepEqual(m.brainNotices(overview([{ change: change(1, { status: 'stale' }), actions: [] }]), new Set()), [])
+})
+
+test('A4: a change renders as title and body line diffs for the shared diff view', async t => {
+  const m = await loadModel(t, 'brain-panel-model')
+  const rows = m.brainChangeRows({ title: '导出目录', body: 'a\nb\nc' }, { title: '导出路径', body: 'a\nB\nc\nd' })
+  assert.deepEqual(rows.map(r => [r.kind, r.text, r.oldLine, r.newLine]), [
+    ['hunk', '标题', null, null], ['del', '导出目录', 1, null], ['add', '导出路径', null, 1],
+    ['hunk', '正文', null, null], ['context', 'a', 1, 1], ['del', 'b', 2, null], ['add', 'B', null, 2], ['context', 'c', 3, 3], ['add', 'd', null, 4],
+  ])
+  const same = m.brainChangeRows({ title: 't', body: 'x\r\ny' }, { title: 't', body: 'x\nz\ny' })
+  assert.deepEqual(same.map(r => r.kind), ['hunk', 'context', 'hunk', 'context', 'add', 'context'])
+  // Huge rewrites fall back to removed-then-added instead of a quadratic alignment.
+  const big = n => Array.from({ length: n }, (_, i) => 'line ' + i).join('\n')
+  const huge = m.brainChangeRows({ title: 't', body: 'x\n' + big(600) }, { title: 't', body: 'y\n' + big(600).replaceAll('line', 'row') })
+  assert.equal(huge.filter(r => r.kind === 'del').length, 601)
+  assert.equal(huge.filter(r => r.kind === 'add').length, 601)
+})
+
+test('A4: the panel reviews a change in place and receipts draw it with the one diff renderer', () => {
+  const read = path => readFileSync(new URL('../src/' + path, import.meta.url), 'utf8')
+  const panel = read('components/brain/BrainMemoryPanel.tsx')
+  assert.match(panel, /approveCommand\('\/brain', ref, proposed, title, body\)/)
+  assert.match(panel, /rejectCommand\(ref, reason\)/)
+  assert.match(panel, /<BrainChangeView change=\{change\} \/>/)
+  assert.match(panel, /onClick=\{\(\) => setSelectedId\(change\.target\.id\)\}/)
+  const receipt = read('components/agent-session/BrainReceipt.tsx')
+  assert.match(receipt, /<UnifiedDiffView rows=\{rows\}/)
+  assert.match(receipt, /\{value\.change && <BrainChangeView change=\{value\.change\} \/>\}/)
+  // The notice never decides a change: no quick actions exist for it.
+  const bar = read('components/agent-session/BrainNotice.tsx')
+  assert.match(bar, /notice\.quick && onRun/)
+})

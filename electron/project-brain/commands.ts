@@ -48,12 +48,16 @@ export interface BrainOverviewItem {
     priority: number
   }
 }
+/** A waiting change proposal in the memory panel. Stale ones stay listed until the next write settles them. */
+export interface BrainOverviewChange { change: BrainChangeCard; actions: BrainAction[] }
 export interface BrainOverview {
   /** `new`: this repository has no memory yet; the first proposal registers it. */
   status: 'ready' | 'isolated' | 'new'
   notice?: string
+  /** `pending` counts candidates and change proposals that can still be approved. */
   counts: { active: number; pending: number; review: number; idle: number; all: number }
   items: BrainOverviewItem[]
+  changes?: BrainOverviewChange[]
 }
 const OVERVIEW_LIMIT = 200
 // `text` stays the complete plain-text receipt. When a receipt carries cards, the renderer shows
@@ -378,7 +382,7 @@ export class BrainCommands {
     const context = sessionScope(session, repo.branch ?? undefined)
     const active = new Set(store.eligible(context).map(e => e.id))
     const all = store.reviewList()
-    const short = shortener(all.map(e => e.id))
+    const short = shortener([...all.map(e => e.id), ...store.changes().map(c => c.proposal.proposalId)])
     const batchShort = shortener([...new Set(all.flatMap(e => e.status === 'pending' && e.batchId ? [e.batchId] : []))])
     const facts = await this.tasks(session, repo.commonDir)
     const head = await resolveHead(repo.rootPath)
@@ -405,6 +409,13 @@ export class BrainCommands {
         } } : {}),
       })
     }
+    const changes: BrainOverviewChange[] = []
+    for (const c of store.changes().filter(row => row.proposal.status === 'pending').reverse()) {
+      const target = c.view?.state === 'ready' ? c.view.target : undefined
+      const evidence = target?.evidenceRefs.length ? await this.panelEvidence(repo.rootPath, target, facts, head) : undefined
+      const shown = changeRow(store, c, short, evidence)
+      if (shown) changes.push({ change: shown, actions: changeActions(shown) })
+    }
     current()
     if (await projects.open(session.cwd, false) !== store) throw new Error('brain_context_changed')
     const overview: BrainOverview = {
@@ -412,13 +423,14 @@ export class BrainCommands {
       ...(store.status === 'isolated' ? { notice: '备份隔离中，记忆暂不生效。可在对话中用 /brain recover 审核。' } : {}),
       counts: {
         active: all.filter(e => active.has(e.id)).length + on,
-        pending: all.filter(e => e.status === 'pending').length + waiting,
+        pending: all.filter(e => e.status === 'pending').length + waiting + changes.filter(row => row.change.status === 'pending').length,
         review: items.filter(item => item.review).length,
         idle: items.filter(item => item.idle).length,
         all: all.length + everywhere.length,
       },
       // The person's own layer first: it applies whatever the project.
       items: [...everywhere, ...items],
+      ...(changes.length ? { changes } : {}),
     }
     assertClean(overview, this.options.secrets())
     return overview

@@ -454,6 +454,28 @@ export interface BrainCard {
   evidence?: { state: 'verified' | 'unknown' | 'review'; label: string; notes: string[] };
   note?: string;
 }
+/**
+ * Display-only view of one change proposal to a confirmed entry. `revision` is the target revision
+ * the decision applies to; every button carries it as `@rN`.
+ */
+export interface BrainChangeCard {
+  id: string;
+  short: string;
+  action: 'update';
+  status: 'pending' | 'applied' | 'rejected' | 'stale';
+  statusLabel: string;
+  revision: number;
+  target: { id: string; short: string; revision: number; title: string; kind: string; scope: string; flags: string[]; refs: string[] };
+  /** Pending: the target now and with the change. Applied: the revisions before and after it. */
+  before?: { title: string; body: string };
+  after?: { title: string; body: string };
+  reason?: string;
+  basis: string;
+  source: string;
+  evidence?: BrainCard['evidence'];
+  /** Why the card can no longer be approved, or why the person turned it down. */
+  note?: string;
+}
 /** One row of the composer entry picker. */
 export interface BrainPick {
   id: string;
@@ -492,12 +514,16 @@ export interface BrainOverviewItem {
     priority: number;
   };
 }
+/** A waiting change proposal; a stale one stays listed until the next write settles it. */
+export interface BrainOverviewChange { change: BrainChangeCard; actions: BrainAction[] }
 export interface BrainOverview {
   /** `new`: this repository has no memory yet; the first proposal registers it. */
   status: 'ready' | 'isolated' | 'new';
   notice?: string;
+  /** `pending` counts candidates and change proposals that can still be approved. */
   counts: { active: number; pending: number; review: number; idle: number; all: number };
   items: BrainOverviewItem[];
+  changes?: BrainOverviewChange[];
 }
 export interface BrainReceipt {
   quote?: BrainQuote;
@@ -511,6 +537,8 @@ export interface BrainReceipt {
   actions?: BrainAction[];
   edits?: BrainAction[];
   cleared?: boolean;
+  /** A change proposal to one confirmed entry, shown as its target before and after. */
+  change?: BrainChangeCard;
   /** Text the person may want on the clipboard, e.g. exported preferences. */
   copy?: string;
   /** Local-only: a usage template the composer can insert after a failed command. */
