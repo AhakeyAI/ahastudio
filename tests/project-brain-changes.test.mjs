@@ -43,17 +43,28 @@ test('A1: with the switch off stores stay at version 1 and refuse change proposa
   assert.throws(() => b.proposeChange(update(id, 2, { body: 'Use npm' }), proposer, 5), /brain_changes_unsupported/)
 })
 
-test('A1: the switch migrates a version 1 store on open and keeps the original copy', t => {
+test('A1: with the switch on a version 1 store migrates at its first change proposal and keeps the original copy', t => {
   const { open, file, person, options, root } = fixture(t)
   const legacy = open({ ...options, changes: false })
   const id = confirmed(legacy, person)
-  const before = readFileSync(file, 'utf8')
   const b = open()
+  // Opening, reading and ordinary writes leave the file at version 1.
+  assert.equal(b.version, 1)
+  assert.deepEqual([b.changes(), b.reviewList().length, b.history(id).length], [[], 1, 2])
+  b.propose(draft('Another'), 'agent')
+  assert.equal(disk(file).version, 1)
+  assert.equal(existsSync(join(root, projectId, 'brain.v1.json')), false)
+  // A proposal that cannot be filed does not migrate either.
+  assert.throws(() => b.proposeChange(update(id, 2, { body: 'Use pnpm for installs' }), proposer, 5), /brain_no_change/)
+  assert.equal(disk(file).version, 1)
+  const before = readFileSync(file, 'utf8')
+  const { id: proposalId } = b.proposeChange(update(id, 2, { body: 'Use npm' }), proposer, 5)
   assert.equal(b.version, 2)
   assert.equal(disk(file).version, 2)
-  assert.deepEqual(disk(file).proposals, [])
+  assert.deepEqual(disk(file).proposals.map(p => p.proposalId), [proposalId])
   assert.equal(readFileSync(join(root, projectId, 'brain.v1.json'), 'utf8'), before)
   assert.equal(b.history(id).length, 2)
+  assert.equal(open().version, 2)
   // Turning the switch off later never writes version 2 data back as version 1.
   const off = open({ ...options, changes: false })
   assert.equal(off.version, 2)
@@ -217,4 +228,44 @@ test('A1: decided proposals beyond the audit allowance are dropped oldest first'
   assert.equal(saved.length, 200)
   assert.ok(saved.every(p => p.status === 'rejected'))
   assert.equal(b.proposeChange(update(id, 2, { body: 'Variant 0' }), proposer, 5).existing, undefined)
+})
+
+test('A1: a new store with the switch on stays at version 1 until a change proposal', t => {
+  const { open, file, person } = fixture(t)
+  const b = open()
+  const id = confirmed(b, person)
+  assert.equal(b.version, 1)
+  assert.equal(disk(file).version, 1)
+  b.proposeChange(update(id, 2, { body: 'Use npm' }), proposer, 5)
+  assert.equal(disk(file).version, 2)
+})
+
+test('A1: a rejection reason that looks like a credential is refused before anything is written', t => {
+  const { open, file, person } = fixture(t)
+  const b = open()
+  const id = confirmed(b, person)
+  const { id: proposalId } = b.proposeChange(update(id, 2, { body: 'Use npm' }), proposer, 5)
+  const before = readFileSync(file, 'utf8')
+  assert.throws(() => b.decideChange(person(), { proposalId, accept: false, reason: 'key is runtime-credential' }), /brain_credential_rejected/)
+  assert.throws(() => b.decideChange(person(), { proposalId, accept: false, reason: 'token = hunter2-super-secret-value' }), /brain_credential_rejected/)
+  assert.equal(readFileSync(file, 'utf8'), before)
+  assert.equal(b.changes()[0].proposal.status, 'pending')
+})
+
+test('A1: a proposal settled after the clock went back stays readable', t => {
+  const { open, file, person, advance } = fixture(t)
+  const b = open()
+  const id = confirmed(b, person)
+  advance(1000)
+  b.proposeChange(update(id, 2, { body: 'Use npm' }), proposer, 5)
+  const created = disk(file).proposals[0].createdAt
+  advance(-500)
+  // Still after the target's last revision, so the edit itself is allowed.
+  b.change(person(), { action: 'edit', id, revision: 2, body: 'Use bun' })
+  const [stale] = disk(file).proposals
+  assert.equal(stale.status, 'stale')
+  assert.ok(stale.decidedAt >= created)
+  const reopened = open()
+  assert.equal(reopened.status, 'ready')
+  assert.equal(reopened.changes()[0].proposal.status, 'stale')
 })

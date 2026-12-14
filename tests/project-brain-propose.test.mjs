@@ -384,6 +384,20 @@ test('A2: hidden, missing, ranked and unverifiable targets cannot be rewritten',
   assert.deepEqual(h.store.changes(), [])
 })
 
+test('A2: an entry BrainQuery returns truncated cannot be rewritten', async t => {
+  const h = await updateSetup(t)
+  const long = h.store.propose({ kind: 'decision', title: '长条目', body: '很长的正文。'.repeat(300), scope: {}, tags: [], evidenceRefs: [],
+    sourceType: 'agent', sourceId: 'x' }, 'agent')
+  h.store.change(await h.person(), { action: 'approve', id: long, revision: 1 })
+  const [read] = (await h.lobby.call('BrainQuery', { id: long })).items
+  assert.equal(read.truncated, true)
+  for (const patch of [{ body: '短正文' }, { title: '新标题' }]) {
+    const reply = await h.lobby.call('BrainPropose', { ...h.update(patch), target: { id: long, revision: 2 } })
+    assert.equal(reply.status, 'invalid')
+    assert.match(reply.notice, /完整正文/)
+  }
+  assert.deepEqual(h.store.changes(), [])
+})
 test('A2: update arguments stay strict and credentials are refused', async t => {
   const h = await updateSetup(t)
   const cases = [

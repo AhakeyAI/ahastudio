@@ -6,7 +6,7 @@ import { sessionScope, type BrainSession } from './commands.js'
 import { resolveHead, verifyEvidence, type TaskFact } from './evidence.js'
 import { assertClean, CHANGE_BASES, type Candidate, type Entry } from './model.js'
 import type { BrainProjects } from './projects.js'
-import { checkEntry, visibleTo } from './query.js'
+import { checkEntry, readsWhole, visibleTo } from './query.js'
 import type { BrainStore } from './store.js'
 
 /** Pending model proposals one proposer may keep waiting for the person at a time. */
@@ -195,6 +195,9 @@ export class BrainProposals {
     try { assertClean(target, this.options.secrets()) } catch { return missing }
     if (target.hardConstraint || target.alwaysOn || target.priority) {
       return reply('invalid', '这条记忆是硬约束、常驻或高优先级规则，不能由模型提议修改。如确需调整，请提醒本人复核。')
+    }
+    if (!readsWhole(target)) {
+      return reply('invalid', 'BrainQuery 读不到这条记忆的完整正文和全部依据，不能由模型提议修改。如确需调整，请提醒本人修改。')
     }
     try { assertClean([args, proposer.key], this.options.secrets()) }
     catch { return reply('rejected', credentialNotice) }
