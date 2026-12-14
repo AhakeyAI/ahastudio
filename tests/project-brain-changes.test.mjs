@@ -73,6 +73,37 @@ test('A1: with the switch on a version 1 store migrates at its first change prop
   assert.equal(disk(file).proposals.length, 1)
 })
 
+test('A1: a missing or unreadable primary still recovers a complete v2 backup', t => {
+  for (const mode of ['missing', 'corrupt']) {
+    const { open, file, person } = fixture(t)
+    const b = open()
+    const id = confirmed(b, person)
+    b.proposeChange(update(id, 2, { body: 'Use npm' }), proposer, 5)
+    b.proposeChange(update(id, 2, { body: 'Use yarn' }), proposer, 5)
+    writeFileSync(file + '.bak', readFileSync(file, 'utf8'))
+    if (mode === 'missing') rmSync(file)
+    else writeFileSync(file, 'not json')
+    const recovered = open()
+    assert.equal(recovered.version, 2, mode)
+    assert.equal(recovered.status, 'isolated', mode)
+    assert.equal(recovered.reviewList().length, 1, mode)
+    assert.equal(recovered.changes().length, 2, mode)
+    assert.equal(recovered.history(id).length, 2, mode)
+    assert.equal(disk(file).version, 2, mode)
+  }
+})
+
+test('A1: an unreadable primary never makes a future backup writable', t => {
+  const { open, file } = fixture(t)
+  mkdirSync(join(file, '..'), { recursive: true })
+  writeFileSync(file, 'not json')
+  writeFileSync(file + '.bak', '{"version":99}')
+  const b = open()
+  assert.equal(b.version, 1)
+  assert.equal(b.status, 'read_only')
+  assert.equal(readFileSync(file, 'utf8'), 'not json')
+  assert.equal(readFileSync(file + '.bak', 'utf8'), '{"version":99}')
+})
 test('A1: the person layer stays at version 1 with the switch on', t => {
   const { open, root, options } = fixture(t)
   const user = open(options, USER_LAYER_ID)
@@ -146,24 +177,24 @@ test('A1: rejected and pending repeats share one fingerprint across base revisio
   b.change(person(), { action: 'scope', id, revision: 2, scope: { branch: 'main' } })
   assert.deepEqual(b.proposeChange(update(id, 3, { body: 'Use npm' }), proposer, 5), { id: first.id, existing: 'rejected' })
   assert.throws(() => b.proposeChange(update(id, 3, { body: 'Use pnpm for installs' }), proposer, 5), /brain_no_change/)
-  // The scope change left the body alone, so a proposal against revision 2 still applies.
-  const rebased = b.proposeChange(update(id, 2, { body: 'Use yarn' }), proposer, 5)
-  assert.equal(b.changes().find(c => c.proposal.proposalId === rebased.id).view.target.revision, 3)
+  // A proposal based on the old scope cannot be filed again, even with a different patch.
+  assert.throws(() => b.proposeChange(update(id, 2, { body: 'Use yarn' }), proposer, 5), /brain_stale/)
+  const current = b.proposeChange(update(id, 3, { body: 'Use yarn' }), proposer, 5)
+  assert.equal(b.changes().find(c => c.proposal.proposalId === current.id).view.target.revision, 3)
   b.change(person(), { action: 'edit', id, revision: 3, body: 'Use pnpm 9' })
   assert.throws(() => b.proposeChange(update(id, 3, { body: 'Use bun' }), proposer, 5), /brain_stale/)
 })
 
-test('A1: an unrelated revision rebases the proposal; a wording change makes it stale', t => {
+test('A1: an evidence-only revision rebases a proposal, but a scope change makes it stale', t => {
   const { open, file, person } = fixture(t)
   const b = open()
-  const id = confirmed(b, person)
+  const id = b.propose({ ...draft(), evidenceRefs: [{ commit: 'a'.repeat(40), path: 'a.ts' }] }, 'agent')
+  b.change(person(), { action: 'approve', id, revision: 1 })
   const { id: proposalId } = b.proposeChange(update(id, 2, { body: 'Use npm' }), proposer, 5)
-  b.change(person(), { action: 'scope', id, revision: 2, scope: { branch: 'main' } })
+  b.change(person(), { action: 'verify', id, revision: 2, digests: ['b'.repeat(64)] })
   assert.equal(b.changes()[0].view.state, 'ready')
   assert.equal(b.changes()[0].view.target.revision, 3)
-  b.change(person(), { action: 'retitle', id, revision: 3, title: 'Installs' })
-  assert.equal(b.changes()[0].view.state, 'ready')
-  b.change(person(), { action: 'edit', id, revision: 4, body: 'Use bun' })
+  b.change(person(), { action: 'scope', id, revision: 3, scope: { branch: 'main' } })
   assert.equal(disk(file).proposals[0].status, 'stale')
   assert.equal(b.changes()[0].proposal.status, 'stale')
   assert.throws(() => b.decideChange(person(), { proposalId, accept: true }), /brain_change_stale/)

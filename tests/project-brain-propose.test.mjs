@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { writeFileSync } from 'node:fs'
+import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { git, makeRepo, startMcp, tmpDir } from './helpers/workstream-harness.mjs'
 import { BrainCommands } from '../dist-electron/project-brain/commands.js'
@@ -384,7 +384,7 @@ test('A2: hidden, missing, ranked and unverifiable targets cannot be rewritten',
   assert.deepEqual(h.store.changes(), [])
 })
 
-test('A2: an entry BrainQuery returns truncated cannot be rewritten', async t => {
+test('A2: an entry BrainQuery returns truncated cannot be rewritten, including a clipped evidence path', async t => {
   const h = await updateSetup(t)
   const long = h.store.propose({ kind: 'decision', title: '长条目', body: '很长的正文。'.repeat(300), scope: {}, tags: [], evidenceRefs: [],
     sourceType: 'agent', sourceId: 'x' }, 'agent')
@@ -396,6 +396,22 @@ test('A2: an entry BrainQuery returns truncated cannot be rewritten', async t =>
     assert.equal(reply.status, 'invalid')
     assert.match(reply.notice, /完整正文/)
   }
+  const parts = ['a'.repeat(90), 'b'.repeat(90), 'c'.repeat(80) + '.ts']
+  const longPath = parts.join('/')
+  mkdirSync(join(h.cwd, parts[0], parts[1]), { recursive: true })
+  writeFileSync(join(h.cwd, longPath), 'export const longPath = true\n')
+  git(h.cwd, '-c', 'core.longpaths=true', 'add', '--', longPath)
+  git(h.cwd, 'commit', '-qm', 'add long path evidence')
+  const commit = git(h.cwd, 'rev-parse', 'HEAD')
+  const pointer = h.store.propose({ kind: 'pointer', title: '长路径', body: '完整依据路径', scope: {}, tags: [],
+    evidenceRefs: [{ commit, path: longPath, symbol: 'longPath' }], sourceType: 'agent', sourceId: 'x' }, 'agent')
+  h.store.change(await h.person(), { action: 'approve', id: pointer, revision: 1 })
+  const [pathRead] = (await h.lobby.call('BrainQuery', { id: pointer })).items
+  assert.equal(pathRead.truncated, true)
+  assert.ok(!pathRead.evidence[0].includes(longPath))
+  const reply = await h.lobby.call('BrainPropose', { ...h.update({ body: '替换稿' }), target: { id: pointer, revision: 2 } })
+  assert.equal(reply.status, 'invalid')
+  assert.match(reply.notice, /完整正文和全部依据/)
   assert.deepEqual(h.store.changes(), [])
 })
 test('A2: update arguments stay strict and credentials are refused', async t => {
