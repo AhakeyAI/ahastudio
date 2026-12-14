@@ -257,22 +257,19 @@ def fp_line(name: str, tag: str, x1: float, y1: float, x2: float, y2: float, lay
 
 def write_dome_footprint() -> None:
     name = "Dome_4mm_Pads"
-    s = fp_header(name, "Contact pads for a 4mm four-leg metal snap dome; centre pad = signal, ring = GND with a 70 deg gap "
-                  "at +X for the centre-pad escape trace (align the gap between two dome legs). ENIG finish, no paste.",
-                  "metal dome snap tactile", "smd", -3.4, 3.4)
+    s = fp_header(name, "Contact pads for a 4mm four-leg metal snap dome; centre pad = signal, four leg pads at 45/135/225/315 deg "
+                  "= GND, leaving +X free for the centre-pad escape trace. Plain round pads (JLCEDA flattens custom pads). "
+                  "ENIG finish, no paste.", "metal dome snap tactile", "smd", -3.4, 3.4)
     s += fp_circle(name, "crtyd", 2.6, "F.CrtYd", 0.05)
     s += fp_circle(name, "fab", 2.0, "F.Fab", 0.1)
     s += fp_circle(name, "silk", 2.8, "F.SilkS", 0.12)
     s += (f'\t(pad "1" smd circle\n\t\t(at 0 0)\n\t\t(size 1.6 1.6)\n\t\t(layers "F.Cu" "F.Mask")\n'
           f'\t\t(uuid "{uid(name, "pad1")}")\n\t)\n')
-    r, half_gap = 1.75, 35.0
-    gx, gy = r * math.cos(math.radians(half_gap)), r * math.sin(math.radians(half_gap))
-    # Ring anchor sits at 180 deg; primitive coordinates are relative to the anchor.
-    s += (f'\t(pad "2" smd custom\n\t\t(at {fmt(-r)} 0)\n\t\t(size 0.5 0.5)\n\t\t(layers "F.Cu" "F.Mask")\n'
-          f"\t\t(options\n\t\t\t(clearance outline)\n\t\t\t(anchor circle)\n\t\t)\n\t\t(primitives\n"
-          f"\t\t\t(gr_arc\n\t\t\t\t(start {fmt(gx + r)} {fmt(gy)})\n\t\t\t\t(mid 0 0)\n\t\t\t\t(end {fmt(gx + r)} {fmt(-gy)})\n"
-          f"\t\t\t\t(width 0.9)\n\t\t\t)\n\t\t)\n"
-          f'\t\t(uuid "{uid(name, "pad2")}")\n\t)\n')
+    r = 1.75
+    for angle in (45, 135, 225, 315):
+        x, y = r * math.cos(math.radians(angle)), r * math.sin(math.radians(angle))
+        s += (f'\t(pad "2" smd circle\n\t\t(at {fmt(x)} {fmt(y)})\n\t\t(size 1.0 1.0)\n\t\t(layers "F.Cu" "F.Mask")\n'
+              f'\t\t(uuid "{uid(name, "pad2", str(angle))}")\n\t)\n')
     s += "\t(embedded_fonts no)\n)\n"
     open(os.path.join(FP_LIB, f"{name}.kicad_mod"), "w", encoding="utf-8", newline="\n").write(s)
 
@@ -477,7 +474,7 @@ def key_board() -> Board:
     ]
     notes = [
         (30.48, 30.48, "Front key board: sits behind the front-bezel pill slot and backs the keycap"),
-        (30.48, 35.56, "Dome ring = GND, centre = KEY_RAW. Board height follows the bezel's inner height"),
+        (30.48, 35.56, "Dome leg pads = GND, centre = KEY_RAW. Board height follows the bezel's inner height"),
     ]
     silk = [(5.4, 3.25, "KEY", "F.SilkS", 0.8, 90), (14.6, 3.25, "EVT-A", "F.SilkS", 0.8, 90)]
     fab = [

@@ -4,7 +4,7 @@
 - Main board: Freerouting (needs Java 25+; FREEROUTING_JAR points at the jar,
   JAVA optionally at the java binary).
 - Key board: scripted route. Freerouting cannot escape the dome centre pad
-  through the gap in the GND ring, so the two nets are drawn explicitly.
+  between the dome leg pads, so the two nets are drawn explicitly.
 - Both boards: GND stitching vias wherever the top and bottom pours overlap,
   then a zone refill.
 
@@ -98,7 +98,7 @@ def route_key_board(path: str) -> None:
     dome = fps["SW1"].FindPadByNumber("1").GetPosition()
     j1 = fps["J1"].FindPadByNumber("1").GetPosition()
     j2 = fps["J2"].FindPadByNumber("1").GetPosition()
-    # Escape through the ring gap at +X, then drop to the back for the connector / wire pads.
+    # Escape at +X between the dome leg pads, then drop to the back for the connector / wire pads.
     via = pcbnew.VECTOR2I(dome.x + mm(3.1), dome.y)
     add_track(board, key, dome, via, pcbnew.F_Cu, 0.2)
     add_via(board, key, via)

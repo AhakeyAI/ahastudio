@@ -935,7 +935,7 @@
 		)
 		(uuid "96ee6957-e090-5107-813c-eb19688dc2be")
 	)
-	(text "Dome ring = GND, centre = KEY_RAW. Board height follows the bezel's inner height"
+	(text "Dome leg pads = GND, centre = KEY_RAW. Board height follows the bezel's inner height"
 		(exclude_from_sim no)
 		(at 30.48 35.56 0)
 		(effects

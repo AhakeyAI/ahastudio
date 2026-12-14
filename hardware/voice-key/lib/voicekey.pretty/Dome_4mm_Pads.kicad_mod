@@ -3,7 +3,7 @@
 	(generator "voicekey_generate")
 	(generator_version "9.0")
 	(layer "F.Cu")
-	(descr "Contact pads for a 4mm four-leg metal snap dome; centre pad = signal, ring = GND with a 70 deg gap at +X for the centre-pad escape trace (align the gap between two dome legs). ENIG finish, no paste.")
+	(descr "Contact pads for a 4mm four-leg metal snap dome; centre pad = signal, four leg pads at 45/135/225/315 deg = GND, leaving +X free for the centre-pad escape trace. Plain round pads (JLCEDA flattens custom pads). ENIG finish, no paste.")
 	(tags "metal dome snap tactile")
 	(property "Reference" "REF**"
 		(at 0 -3.4 0)
@@ -39,7 +39,7 @@
 			)
 		)
 	)
-	(property "Description" "Contact pads for a 4mm four-leg metal snap dome; centre pad = signal, ring = GND with a 70 deg gap at +X for the centre-pad escape trace (align the gap between two dome legs). ENIG finish, no paste."
+	(property "Description" "Contact pads for a 4mm four-leg metal snap dome; centre pad = signal, four leg pads at 45/135/225/315 deg = GND, leaving +X free for the centre-pad escape trace. Plain round pads (JLCEDA flattens custom pads). ENIG finish, no paste."
 		(at 0 0 0)
 		(layer "F.Fab")
 		(hide yes)
@@ -91,23 +91,29 @@
 		(layers "F.Cu" "F.Mask")
 		(uuid "3c06cea4-5d4c-5ccf-818d-a6085465419c")
 	)
-	(pad "2" smd custom
-		(at -1.75 0)
-		(size 0.5 0.5)
+	(pad "2" smd circle
+		(at 1.2374 1.2374)
+		(size 1.0 1.0)
 		(layers "F.Cu" "F.Mask")
-		(options
-			(clearance outline)
-			(anchor circle)
-		)
-		(primitives
-			(gr_arc
-				(start 3.1835 1.0038)
-				(mid 0 0)
-				(end 3.1835 -1.0038)
-				(width 0.9)
-			)
-		)
-		(uuid "2dab51ad-a65a-5b22-9f80-5e2ee20ab9f4")
+		(uuid "01e754fd-eff1-5ddc-934c-eacd825a333d")
+	)
+	(pad "2" smd circle
+		(at -1.2374 1.2374)
+		(size 1.0 1.0)
+		(layers "F.Cu" "F.Mask")
+		(uuid "b36d9143-86b8-5f11-9d6c-7bd78ad32b1d")
+	)
+	(pad "2" smd circle
+		(at -1.2374 -1.2374)
+		(size 1.0 1.0)
+		(layers "F.Cu" "F.Mask")
+		(uuid "689bc783-16db-5aad-9bb8-ad227f496142")
+	)
+	(pad "2" smd circle
+		(at 1.2374 -1.2374)
+		(size 1.0 1.0)
+		(layers "F.Cu" "F.Mask")
+		(uuid "1785f855-0132-536d-8095-041861f9dd6b")
 	)
 	(embedded_fonts no)
 )
