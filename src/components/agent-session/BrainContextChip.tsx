@@ -9,7 +9,8 @@ export const BrainContextChip = memo(function BrainContextChip({
   context, onShow,
 }: {
   context: SessionBrainContext | null | undefined;
-  onShow?: (id: string) => void;
+  /** Without an id, opens the memory overview. */
+  onShow?: (id?: string) => void;
 }) {
   const [open, setOpen] = useState(false);
   const view = brainContextView(context);
@@ -60,7 +61,12 @@ export const BrainContextChip = memo(function BrainContextChip({
           {view.moreWithheld > 0 && <div className="asv-pop-row-desc asv-context-hint">另有 {view.moreWithheld} 条</div>}
         </div>
       )}
-      <div className="asv-pop-row-desc asv-context-hint">仅本地可见，不会发送给模型。点条目或输入 /brain show 短 ID 查看依据。</div>
+      <div className="asv-pop-row-desc asv-context-hint">仅本地可见，不会发送给模型。点条目在右侧记忆面板查看依据与操作。</div>
+      {onShow && (
+        <button type="button" className="asv-pop-row" onClick={() => { setOpen(false); onShow(); }}>
+          <span className="asv-pop-row-main"><span className="asv-pop-row-title">管理全部项目记忆…</span></span>
+        </button>
+      )}
     </ComposerPopover>
   );
 });

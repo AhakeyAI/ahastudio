@@ -78,12 +78,16 @@ const errors: Record<string, string> = {
 export function registerBrainIpc(ctx: IpcContext, deps: BrainHostDeps & { projects?: BrainProjects }, invalidate?: () => void,
   changed?: (change: BrainInvalidation) => void) {
   const { resolve, tasks } = brainContext(deps, ctx.workstreamService)
-  const notifyInvalidated = (change: BrainInvalidation) => {
-    changed?.(change)
+  const send = (channel: string, payload: unknown) => {
     const win = ctx.liveWindow()
     if (win && !win.isDestroyed?.() && !win.webContents.isDestroyed?.()) {
-      win.webContents.send?.('project-brain:invalidate', change)
+      win.webContents.send?.(channel, payload)
     }
+  }
+  // `invalidate` drops receipts and quotes; `changed` only tells list views to reload.
+  const notifyInvalidated = (change: BrainInvalidation) => {
+    changed?.(change)
+    send('project-brain:invalidate', change)
   }
   const commands = new BrainCommands(deps.projects ?? deps.root, { secrets: deps.secrets }, tasks, notifyInvalidated)
   handleSecure('project-brain:command', {
@@ -100,6 +104,7 @@ export function registerBrainIpc(ctx: IpcContext, deps: BrainHostDeps & { projec
         // Reads and previews do not change content. A failed purge can still leave a journal.
         if (isBrainWrite(text)) {
           invalidate?.()
+          send('project-brain:changed', {})
         }
       }
     },
@@ -114,8 +119,20 @@ export function registerBrainIpc(ctx: IpcContext, deps: BrainHostDeps & { projec
       }
     },
   })
+  handleSecure('project-brain:overview', {
+    authorize: mainWindowSenderPolicy(() => ctx.liveWindow()?.webContents.id ?? null), schema: listInput,
+    handler: async ({ target }) => {
+      try {
+        return { ok: true, overview: await commands.overview(() => resolve(target)) }
+      } catch (error) {
+        const code = error instanceof Error && /^brain_[a-z_]+$/.test(error.message) ? error.message : 'brain_failed'
+        return { ok: false, error: errors[code] ?? '无法读取项目记忆。' }
+      }
+    },
+  })
   return () => {
     ipcMain.removeHandler('project-brain:command')
     ipcMain.removeHandler('project-brain:entries')
+    ipcMain.removeHandler('project-brain:overview')
   }
 }

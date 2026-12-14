@@ -11,7 +11,7 @@ import {
   type ReactElement,
 } from 'react';
 import {
-  Bot, ClipboardList, FileText, FolderTree, GitBranch, GitFork, ListTodo, Maximize2, MessagesSquare, Minimize2, Network,
+  Bot, Brain, ClipboardList, FileText, FolderTree, GitBranch, GitFork, ListTodo, Maximize2, MessagesSquare, Minimize2, Network,
   PanelRightClose, Plus, RefreshCw, X,
 } from 'lucide-react';
 import { buildTreeDecorations } from '../lib/git-panel-model';
@@ -43,6 +43,9 @@ import { PREVIEW_SPLIT_DEFAULT, clampPreviewSplit, readPreviewSplit, splitFromDr
 import { SwarmPanel, type SwarmPanelTab, type WorkstreamPanelRequest } from './swarm/SwarmPanel';
 import { WorkstreamTaskDetailTab } from './workstream/WorkstreamTaskDetailTab';
 import { WorkspaceFilesPanel } from './WorkspaceFilesPanel';
+import { BrainMemoryPanel } from './brain/BrainMemoryPanel';
+import { useBrainOverview } from './brain/useBrainOverview';
+import { brainBadge, brainBadgeTitle } from '../lib/brain-panel-model';
 import './workspace-right-panel.css';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger, SpinnerFrame } from './ui';
 
@@ -52,6 +55,7 @@ const TOOL_ICONS: Record<RightPanelToolId, ReactElement> = {
   graph: <Network size={14} />,
   board: <MessagesSquare size={14} />,
   docs: <FileText size={14} />,
+  memory: <Brain size={14} />,
   changes: <GitBranch size={14} />,
   files: <FolderTree size={14} />,
   worktrees: <GitFork size={14} />,
@@ -63,12 +67,16 @@ const LAUNCHER_ICONS: Record<RightPanelToolId, ReactElement> = {
   graph: <Network size={17} />,
   board: <MessagesSquare size={17} />,
   docs: <FileText size={17} />,
+  memory: <Brain size={17} />,
   changes: <GitBranch size={17} />,
   files: <FolderTree size={17} />,
   worktrees: <GitFork size={17} />,
 };
 
-export type RightPanelTab = 'changes' | 'files' | 'worktrees' | 'swarm';
+export type RightPanelTab = 'changes' | 'files' | 'worktrees' | 'memory' | 'swarm';
+
+/** Opens the memory tool, optionally on one entry; `nonce` repeats a request. */
+export interface BrainPanelRequest { entryId?: string; nonce: number }
 
 export interface WorkstreamRightNavRequest {
   kind: 'task' | 'doc' | 'agent';
@@ -159,6 +167,8 @@ export function WorkspaceRightPanel({
   onConsumeSwarmRequest,
   workstreamNavRequest,
   onConsumeWorkstreamNavRequest,
+  brainRequest,
+  onConsumeBrainRequest,
   activeSessionId,
   cwd,
   tab,
@@ -180,7 +190,9 @@ export function WorkspaceRightPanel({
   /** Opens a Workstream task detail tab, document anchor, or agent session tab directly in the right panel. */
   workstreamNavRequest?: WorkstreamRightNavRequest | null;
   onConsumeWorkstreamNavRequest?: (nonce: number) => void;
-  /** The conversation in the middle column, so Swarm shows the Swarm it coordinates. */
+  brainRequest?: BrainPanelRequest | null;
+  onConsumeBrainRequest?: (nonce: number) => void;
+  /** The conversation in the middle column, so Swarm shows the Swarm it coordinates and Memory its project. */
   activeSessionId?: string;
   cwd: string | undefined;
   tab: RightPanelTab;
@@ -249,6 +261,12 @@ export function WorkspaceRightPanel({
   const previewGitRoot = targetMode ? targetGitRoot : (gitRoot ?? filesRoot);
   const previewToken = targetMode ? targetToken : token;
   const workstreamsEnabled = wsState.available;
+  const brainTarget = useMemo(() => (activeSessionId ? { kind: 'session' as const, id: activeSessionId } : null), [activeSessionId]);
+  const brainState = useBrainOverview(brainTarget);
+  const [brainFocus, setBrainFocus] = useState<BrainPanelRequest | null>(null);
+  const onConsumeBrainRequestRef = useRef(onConsumeBrainRequest);
+  onConsumeBrainRequestRef.current = onConsumeBrainRequest;
+  const refreshBrain = brainState.refresh;
 
   const scheduleRefresh = useCallback(
     (includeFs: boolean, silent = false) => {
@@ -299,6 +317,7 @@ export function WorkspaceRightPanel({
         void swarmClient.refreshList();
         if (workstreamsEnabled) void workstreamClient.refresh();
       }
+      if (tab === 'memory') refreshBrain();
     };
     const onVisible = () => {
       if (document.visibilityState === 'visible') onFocus();
@@ -316,7 +335,7 @@ export function WorkspaceRightPanel({
       document.removeEventListener('visibilitychange', onVisible);
       clearInterval(timer);
     };
-  }, [refresh, refreshTarget, scheduleRefresh, tab, workstreamsEnabled]);
+  }, [refresh, refreshTarget, scheduleRefresh, tab, workstreamsEnabled, refreshBrain]);
 
   useEffect(() => {
     setPreview(null);
@@ -470,6 +489,14 @@ export function WorkspaceRightPanel({
     }
   }, [workstreamNavRequest?.nonce, openTaskTab, openWorkstreamAgentTab]);
 
+  useEffect(() => {
+    if (!brainRequest) return;
+    onConsumeBrainRequestRef.current?.(brainRequest.nonce);
+    setActiveDetailKey(null);
+    setBrainFocus(brainRequest);
+    if (tab !== 'memory') onTabChange('memory');
+  }, [brainRequest?.nonce]);
+
   // Resolve renderable metadata for every open detail tab.
   const resolvedDetailTabs: ResolvedDetailTab[] = detailTabs.map((t): ResolvedDetailTab => {
     const space = workstreamClient.spaceSnapshot(t.workstreamId);
@@ -534,12 +561,14 @@ export function WorkspaceRightPanel({
   const openTaskCount = workstreamsEnabled
     ? (wsState.snapshot?.tasks ?? []).filter((t) => t.status !== 'done' && t.status !== 'canceled').length
     : 0;
+  const memoryBadge = brainBadge(brainState.overview);
   const toolBadges: Partial<Record<RightPanelToolId, { count: number; warn?: boolean; live?: boolean }>> = {
     agents: wsAgentCounts.waiting > 0
       ? { count: wsAgentCounts.waiting, warn: true }
       : { count: wsAgentCounts.running, live: true },
     tasks: { count: openTaskCount, warn: wsAttention > 0 },
     changes: { count: changeCount },
+    ...(memoryBadge ? { memory: memoryBadge } : {}),
   };
   const activeWorkstream = workstreamsEnabled
     ? wsState.snapshot?.workstreams.find((w) => w.id === wsState.snapshot?.activeWorkstreamId) ?? null
@@ -549,6 +578,7 @@ export function WorkspaceRightPanel({
     tasks: activeWorkstream
       ? `Tasks · ${activeWorkstream.title}${activeWorkstream.goal ? `\n${activeWorkstream.goal}` : ''}${wsAttention > 0 ? `\n${wsAttention} need your attention` : ''}`
       : 'Tasks',
+    memory: brainBadgeTitle(brainState.overview),
   };
   const wide = width >= Math.min(RIGHT_PANEL_MAX_WIDTH, clampRightPanelWidth(RIGHT_PANEL_MAX_WIDTH)) - 4;
   const toggleWide = () => {
@@ -649,7 +679,7 @@ export function WorkspaceRightPanel({
   };
 
   const selectedKey = previewKey(preview);
-  const showPreview = tab !== 'swarm' && Boolean(preview && previewFilesRoot);
+  const showPreview = tab !== 'swarm' && tab !== 'memory' && Boolean(preview && previewFilesRoot);
   const previewRoot = preview?.kind === 'file' ? preview.rootPath : (previewGitRoot ?? previewFilesRoot ?? '');
 
   const legacyTabs: Array<{
@@ -663,6 +693,13 @@ export function WorkspaceRightPanel({
     { id: 'changes', label: 'Changes', icon: <GitBranch size={14} />, badge: changeCount || undefined, disabled: !isRepo && !gitTarget },
     { id: 'files', label: 'Files', icon: <FolderTree size={14} /> },
     { id: 'worktrees', label: 'Worktrees', icon: <GitFork size={14} />, disabled: !isRepo && !gitTarget },
+    {
+      id: 'memory',
+      label: 'Memory',
+      icon: <Brain size={14} />,
+      badge: memoryBadge?.count,
+      badgeWarn: true,
+    },
     {
       id: 'swarm',
       label: 'Swarm',
@@ -721,6 +758,15 @@ export function WorkspaceRightPanel({
         />
       );
     }
+  } else if (tab === 'memory') {
+    body = (
+      <BrainMemoryPanel
+        target={brainTarget}
+        state={brainState}
+        focus={brainFocus}
+        onConsumeFocus={(nonce) => setBrainFocus((current) => (current?.nonce === nonce ? null : current))}
+      />
+    );
   } else if (targetMode && gitTarget && gitView.source === 'target') {
     let inner: ReactElement;
     if (gitView.state === 'unavailable') {
@@ -961,12 +1007,14 @@ export function WorkspaceRightPanel({
               if (tab === 'swarm') {
                 void swarmClient.refreshList();
                 if (workstreamsEnabled) void workstreamClient.refresh();
+              } else if (tab === 'memory') {
+                refreshBrain();
               } else {
                 scheduleRefresh(true);
               }
             }}
           >
-            <SpinnerFrame spinning={targetMode ? targetLoading : loading}><RefreshCw size={13} /></SpinnerFrame>
+            <SpinnerFrame spinning={tab === 'memory' ? brainState.loading : targetMode ? targetLoading : loading}><RefreshCw size={13} /></SpinnerFrame>
           </button>
         )}
         <button

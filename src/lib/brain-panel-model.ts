@@ -1,0 +1,101 @@
+// Pure logic for the right-panel project memory tool. Every write is a /brain command string that
+// goes through the same IPC and identity checks as a command the person types in a conversation.
+import type { BrainOverview, BrainOverviewItem } from '../types';
+
+export type BrainFilter = 'active' | 'pending' | 'review' | 'all';
+
+export const BRAIN_FILTERS: ReadonlyArray<{ id: BrainFilter; label: string; hint: string }> = [
+  { id: 'active', label: '生效', hint: '当前会话会附带给模型的记忆' },
+  { id: 'pending', label: '待审', hint: '需要你批准或驳回的候选' },
+  { id: 'review', label: '需复核', hint: '依据的代码已变化，需要你复核' },
+  { id: 'all', label: '全部', hint: '包括已驳回和已撤销的条目' },
+];
+
+/** Opens on the queue that needs the person: review first, then pending, else what is in effect. */
+export function defaultBrainFilter(overview: BrainOverview | null): BrainFilter {
+  if (!overview) return 'active';
+  if (overview.counts.review > 0) return 'review';
+  if (overview.counts.pending > 0) return 'pending';
+  return 'active';
+}
+
+export function matchesBrainFilter(item: BrainOverviewItem, filter: BrainFilter): boolean {
+  if (filter === 'active') return item.active;
+  if (filter === 'pending') return item.card.status === 'pending';
+  if (filter === 'review') return item.review;
+  return true;
+}
+
+export function filterBrainItems(items: readonly BrainOverviewItem[], filter: BrainFilter, query: string): BrainOverviewItem[] {
+  const terms = query.toLowerCase().split(/\s+/).filter(Boolean);
+  return items.filter((item) => {
+    if (!matchesBrainFilter(item, filter)) return false;
+    if (!terms.length) return true;
+    const { card } = item;
+    const haystack = [card.title, card.body ?? '', card.short, card.scope, card.kind, ...card.tags].join('\n').toLowerCase();
+    return terms.every((term) => haystack.includes(term));
+  });
+}
+
+/** Tab badge: entries waiting on the person (pending plus needs-review). */
+export function brainBadge(overview: BrainOverview | null): { count: number; warn: boolean } | null {
+  if (!overview) return null;
+  const waiting = overview.counts.pending + overview.counts.review;
+  return waiting > 0 ? { count: waiting, warn: true } : null;
+}
+
+export function brainBadgeTitle(overview: BrainOverview | null): string {
+  if (!overview) return 'Memory · 项目记忆';
+  const { active, pending, review } = overview.counts;
+  return ['Memory · 项目记忆', `${active} 条生效`, pending ? `${pending} 条待审` : '', review ? `${review} 条需复核` : '']
+    .filter(Boolean).join(' · ');
+}
+
+type Built = { ok: true; command: string } | { ok: false; error: string };
+const oneLine = (text: string) => text.replace(/\s+/g, ' ').trim();
+
+export function proposeCommand(title: string, body: string): Built {
+  const head = oneLine(title);
+  const reason = body.trim();
+  if (!head) return { ok: false, error: '请填写标题。' };
+  if (head.includes('|')) return { ok: false, error: '标题不能包含 | 符号。' };
+  if (head.length > 200) return { ok: false, error: '标题限 200 字。' };
+  if (reason.length > 8192) return { ok: false, error: '正文限 8192 字。' };
+  return { ok: true, command: reason ? `/brain propose ${head} | ${reason}` : `/brain propose ${head}` };
+}
+
+export function retitleCommand(ref: string, title: string): Built {
+  const head = oneLine(title);
+  if (!head) return { ok: false, error: '标题不能为空。' };
+  if (head.length > 200) return { ok: false, error: '标题限 200 字。' };
+  return { ok: true, command: `/brain retitle ${ref} ${head}` };
+}
+
+export function editCommand(ref: string, body: string): Built {
+  const text = body.trim();
+  if (!text) return { ok: false, error: '正文不能为空。' };
+  if (text.length > 8192) return { ok: false, error: '正文限 8192 字。' };
+  return { ok: true, command: `/brain edit ${ref} ${text}` };
+}
+
+export interface BrainScopeDraft { branch: string; platform: string; task: string }
+
+export function scopeDraft(scope: { branch?: string; platform?: string; task?: string } | undefined): BrainScopeDraft {
+  return { branch: scope?.branch ?? '', platform: scope?.platform ?? '', task: scope?.task ?? '' };
+}
+
+export function scopeCommand(ref: string, draft: BrainScopeDraft): Built {
+  const tokens: string[] = [];
+  for (const key of ['branch', 'platform', 'task'] as const) {
+    const value = draft[key].trim();
+    if (!value) continue;
+    if (/\s/.test(value)) return { ok: false, error: '范围值不能包含空格。' };
+    tokens.push(`${key}=${value}`);
+  }
+  return { ok: true, command: `/brain scope ${ref} ${tokens.join(' ') || 'project'}` };
+}
+
+export function rankCommand(ref: string, hardConstraint: boolean, alwaysOn: boolean, priority: number): Built {
+  if (!Number.isInteger(priority) || priority < 0 || priority > 100) return { ok: false, error: '优先级为 0–100 的整数。' };
+  return { ok: true, command: `/brain rank ${ref} ${hardConstraint ? 1 : 0} ${alwaysOn ? 1 : 0} ${priority}` };
+}

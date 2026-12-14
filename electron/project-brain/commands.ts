@@ -21,6 +21,29 @@ export function sessionScope(session: BrainSession, branch?: string): Scope {
   return { branch, task, platform: process.platform }
 }
 export interface BrainInvalidation { projectId?: string; id?: string }
+/** One memory-panel row. `edit` carries the stored values a confirmed entry's edit forms start from. */
+export interface BrainOverviewItem {
+  card: BrainCard
+  active: boolean
+  review: boolean
+  actions: BrainAction[]
+  batch?: string
+  edit?: {
+    ref: string
+    scope: { branch?: string; platform?: string; task?: string }
+    hardConstraint: boolean
+    alwaysOn: boolean
+    priority: number
+  }
+}
+export interface BrainOverview {
+  /** `new`: this repository has no memory yet; the first proposal registers it. */
+  status: 'ready' | 'isolated' | 'new'
+  notice?: string
+  counts: { active: number; pending: number; review: number; all: number }
+  items: BrainOverviewItem[]
+}
+const OVERVIEW_LIMIT = 200
 // `text` stays the complete plain-text receipt. When a receipt carries cards, the renderer shows
 // `notice` beside them instead of repeating the same details as text.
 export interface BrainReceipt {
@@ -145,7 +168,7 @@ function scopeWarning(scope: Scope, context: Scope) {
 function summary(e: Entry, short: Short) {
   const tags = [e.hardConstraint && '硬约束', e.alwaysOn && '常驻', '优先级 ' + e.priority].filter(Boolean)
   return [e.title, short(e.id) + '@r' + e.revision + ' · ' + (statusName[e.status] ?? e.status), '范围 ' +
-    (Object.keys(e.scope).length ? JSON.stringify(e.scope) : '全项目') + ' · ' + tags.join(' · ')].join('\n')
+    scopeText(e.scope) + ' · ' + tags.join(' · ')].join('\n')
 }
 function detail(e: Entry, short: Short) {
   return [summary(e, short), e.body, e.sourceType + ' · ' + e.sourceId,
@@ -237,6 +260,65 @@ export class BrainCommands {
     if (!isDeepStrictEqual(resolve(), session)) throw new Error('brain_context_changed')
     assertClean(picks, this.options.secrets())
     return picks
+  }
+
+  /** Everything the memory panel lists for this session, newest first. Reads only; never registers a project. */
+  async overview(resolve: () => BrainSession): Promise<BrainOverview> {
+    const session = resolve()
+    if (session.role === 'member') throw new Error('brain_member_read_only')
+    const projects = this.projects ??= new BrainProjects(this.root!, this.options)
+    if (projects.status !== 'ready') throw new Error('brain_registry_' + projects.status)
+    const repo = await inspectGitRepo(session.cwd)
+    if (!repo.ok || !repo.isGitRepo || !repo.rootPath || !repo.commonDir) throw new Error('brain_no_repo')
+    const store = await projects.open(session.cwd, false)
+    const current = () => {
+      if (!isDeepStrictEqual(resolve(), session)) throw new Error('brain_context_changed')
+    }
+    if (!store) {
+      current()
+      return { status: 'new', counts: { active: 0, pending: 0, review: 0, all: 0 }, items: [] }
+    }
+    if (store.status === 'read_only') throw new Error('brain_read_only')
+    if (store.status === 'purge_pending') throw new Error('brain_purge_pending')
+    const context = sessionScope(session, repo.branch ?? undefined)
+    const active = new Set(store.eligible(context).map(e => e.id))
+    const all = store.reviewList()
+    const short = shortener(all.map(e => e.id))
+    const batchShort = shortener([...new Set(all.flatMap(e => e.status === 'pending' && e.batchId ? [e.batchId] : []))])
+    const facts = await this.tasks(session, repo.commonDir)
+    const head = await resolveHead(repo.rootPath)
+    const items: BrainOverviewItem[] = []
+    for (const e of all.slice(-OVERVIEW_LIMIT).reverse()) {
+      const evidence = e.status === 'confirmed' ? await verifyEvidence(repo.rootPath, e, facts, { head }) : undefined
+      const on = active.has(e.id)
+      items.push({
+        card: card(e, short, evidence ? { evidence } : {}), active: on, review: evidence?.state === 'review',
+        // Quoting attaches to a composer draft, so it stays a conversation command.
+        actions: entryActions(e, on, evidence?.state).filter(action => !action.command.startsWith('/brain quote ')),
+        ...(e.status === 'pending' && e.batchId ? { batch: batchShort(e.batchId) } : {}),
+        ...(e.status === 'confirmed' ? { edit: {
+          ref: short(e.id) + '@r' + e.revision,
+          scope: { ...(e.scope.branch ? { branch: e.scope.branch } : {}), ...(e.scope.platform ? { platform: e.scope.platform } : {}),
+            ...(e.scope.task ? { task: e.scope.task.split('/').at(-1)! } : {}) },
+          hardConstraint: e.hardConstraint, alwaysOn: e.alwaysOn, priority: e.priority,
+        } } : {}),
+      })
+    }
+    current()
+    if (await projects.open(session.cwd, false) !== store) throw new Error('brain_context_changed')
+    const overview: BrainOverview = {
+      status: store.status === 'isolated' ? 'isolated' : 'ready',
+      ...(store.status === 'isolated' ? { notice: '备份隔离中，记忆暂不生效。可在对话中用 /brain recover 审核。' } : {}),
+      counts: {
+        active: all.filter(e => active.has(e.id)).length,
+        pending: all.filter(e => e.status === 'pending').length,
+        review: items.filter(item => item.review).length,
+        all: all.length,
+      },
+      items,
+    }
+    assertClean(overview, this.options.secrets())
+    return overview
   }
 
   private async execute(resolve: () => BrainSession, parsed: ParsedBrainCommand): Promise<BrainReceipt> {

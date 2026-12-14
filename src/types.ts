@@ -469,6 +469,28 @@ export interface BrainPick {
   scopeArgs?: string;
   rankArgs?: string;
 }
+/** One memory-panel row; `edit` carries the stored values a confirmed entry's edit forms start from. */
+export interface BrainOverviewItem {
+  card: BrainCard;
+  active: boolean;
+  review: boolean;
+  actions: BrainAction[];
+  batch?: string;
+  edit?: {
+    ref: string;
+    scope: { branch?: string; platform?: string; task?: string };
+    hardConstraint: boolean;
+    alwaysOn: boolean;
+    priority: number;
+  };
+}
+export interface BrainOverview {
+  /** `new`: this repository has no memory yet; the first proposal registers it. */
+  status: 'ready' | 'isolated' | 'new';
+  notice?: string;
+  counts: { active: number; pending: number; review: number; all: number };
+  items: BrainOverviewItem[];
+}
 export interface BrainReceipt {
   quote?: BrainQuote;
   text: string;
@@ -487,7 +509,11 @@ export interface BrainReceipt {
 
 export interface VibeMeetApi {
   brainCommand?: (opts: { target: BrainTarget; text: string }) => Promise<({ ok: true } & BrainReceipt) | { ok: false; error: string; fill?: string }>;
-  brainEntries?: (opts: { target: BrainTarget }) => Promise<{ ok: true; entries: BrainPick[] } | { ok: false; error: string }>;  onBrainInvalidate?: (cb: (change: BrainInvalidation) => void) => () => void;
+  brainEntries?: (opts: { target: BrainTarget }) => Promise<{ ok: true; entries: BrainPick[] } | { ok: false; error: string }>;
+  onBrainInvalidate?: (cb: (change: BrainInvalidation) => void) => () => void;
+  brainOverview?: (opts: { target: BrainTarget }) => Promise<{ ok: true; overview: BrainOverview } | { ok: false; error: string }>;
+  /** Fires after any write so list views reload; unlike `onBrainInvalidate` it keeps receipts. */
+  onBrainChanged?: (cb: () => void) => () => void;
   pickCwd: () => Promise<string | null>;
   pickFolder?: (defaultPath?: string) => Promise<string | null>;
   listDir: (path: string | null, showHidden?: boolean) => Promise<ListDirResult>;

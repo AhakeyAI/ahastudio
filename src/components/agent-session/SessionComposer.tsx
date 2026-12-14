@@ -13,6 +13,7 @@ import { resolveTitleEdit } from '../../lib/session-title';
 import { UsageLimitChip } from './UsageLimitChip';
 import { ContextWatermarkChip, type ContextMaintenanceControl } from './ContextWatermarkChip';
 import { BrainContextChip } from './BrainContextChip';
+import { openBrainPanel } from '../../lib/brain-panel-events';
 import { POLICY_LABELS, codexCatalogClient } from '../../lib/agent-session-client';
 import { CODEX_CAPABILITIES, DRIVER_LABELS } from '../../lib/session-capabilities';
 import {
@@ -464,7 +465,8 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
   const brain = useBrainReceipt(brainTargetValue, setBrainQuote,
     change => setBrainQuote(old => invalidateQuote(old, change) ?? null), fillBrainDraft);
   const brainTarget = Boolean(brainTargetValue);
-  const showBrainEntry = (id: string) => { void brain.run('/brain show ' + id); };
+  // The memory panel is the home for an entry; without a workspace the receipt shows it inline.
+  const showBrainEntry = (id?: string) => { if (!openBrainPanel(id)) void brain.run(id ? '/brain show ' + id : '/brain list'); };
   const brainDraft = isBrainBoardMessage(draft);
   const brainArguments = brainDraft && !/^\s*\/brain$/iu.test(draft);
   // Esc hides the /brain picker until the draft changes again.
