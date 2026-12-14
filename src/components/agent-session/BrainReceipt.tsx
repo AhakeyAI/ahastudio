@@ -30,14 +30,22 @@ function attachReceipt(entry: ReceiptEntry) {
 
 // Deliberately separate from the persisted timeline, markdown, and provider messages.
 // `onFill` lets buttons put a prefilled command into the composer instead of running it.
+export interface BrainReceiptOptions {
+  /** Ask the person to type the preview code into the receipt instead of the composer. */
+  confirmInput?: boolean;
+  /** Called after every command the receipt ran, whatever the outcome. */
+  onRan?: () => void;
+}
 export function useBrainReceipt(target: BrainTarget | null, onQuote?: (quote: BrainQuote) => void,
-  onChange?: (change: BrainInvalidation) => void, onFill?: (text: string) => void) {
+  onChange?: (change: BrainInvalidation) => void, onFill?: (text: string) => void, options: BrainReceiptOptions = {}) {
   const owner = JSON.stringify(target)
   const [result, setResult] = useState<{ owner: string; value: BrainReceipt } | null>(null)
   const busy = useRef(false)
   const generation = useRef(0)
   const onChangeRef = useRef(onChange)
   onChangeRef.current = onChange
+  const onRanRef = useRef(options.onRan)
+  onRanRef.current = options.onRan
   const entryRef = useRef<ReceiptEntry | null>(null)
   useEffect(() => {
     const entry: ReceiptEntry = { clear: () => setResult(null), isBusy: () => busy.current, invalidate: change => {
@@ -74,11 +82,12 @@ export function useBrainReceipt(target: BrainTarget | null, onQuote?: (quote: Br
       report('本地命令失败，请检查宿主连接。')
     } finally {
       busy.current = false
+      onRanRef.current?.()
     }
     return false
   }
   const card = result?.owner === owner && <Receipt key={result.value.batch?.id ?? owner} busy={busy.current} value={result.value}
-    run={run} close={() => setResult(null)} {...(onFill ? { fill: onFill } : {})} />
+    run={run} close={() => setResult(null)} {...(onFill ? { fill: onFill } : {})} confirmInput={options.confirmInput === true} />
   const dismissQuote = () => setResult(old => old?.value.quote ? null : old)
   return { card, run, dismissQuote, isBusy: () => busy.current }
 }
@@ -112,9 +121,10 @@ export function BrainEntryCard({ card, expandable = false }: { card: BrainCard; 
   </article>
 }
 
-function Receipt({ value, busy, run, close, fill }: { value: BrainReceipt; busy: boolean; run: (text: string) => Promise<boolean>;
-  close: () => void; fill?: (text: string) => void }) {
+function Receipt({ value, busy, run, close, fill, confirmInput }: { value: BrainReceipt; busy: boolean; run: (text: string) => Promise<boolean>;
+  close: () => void; fill?: (text: string) => void; confirmInput: boolean }) {
   const [ids, setIds] = useState<string[]>([])
+  const [typed, setTyped] = useState('')
   const [armed, setArmed] = useState<string | null>(null)
   const [copied, setCopied] = useState(false)
   useEffect(() => {
@@ -122,7 +132,7 @@ function Receipt({ value, busy, run, close, fill }: { value: BrainReceipt; busy:
     const timer = setTimeout(() => setArmed(null), 5000)
     return () => clearTimeout(timer)
   }, [armed])
-  useEffect(() => setCopied(false), [value.confirm])
+  useEffect(() => { setCopied(false); setTyped('') }, [value.confirm])
   const batch = value.batch
   const structured = Boolean(value.card || value.rows?.some(row => row.card) || batch?.items.some(item => item.card))
   const message = structured ? value.notice : value.text
@@ -175,7 +185,16 @@ function Receipt({ value, busy, run, close, fill }: { value: BrainReceipt; busy:
         </button>
       </div>
     </>}
-    {value.confirm && <p>核对后请亲自输入或粘贴以下命令确认<br /><code>/brain confirm {value.confirm}</code>
+    {value.confirm && confirmInput && <form className="brain-confirm" onSubmit={event => {
+      event.preventDefault()
+      if (typed.trim() === value.confirm) void run('/brain confirm ' + value.confirm)
+    }}>
+      <span>核对以上内容后，亲手输入预览码 <code>{value.confirm}</code> 确认</span>
+      <input value={typed} disabled={busy} aria-label="预览码" spellCheck={false} autoComplete="off"
+        onChange={event => setTyped(event.currentTarget.value)} />
+      <button type="submit" disabled={busy || typed.trim() !== value.confirm}>确认</button>
+    </form>}
+    {value.confirm && !confirmInput && <p>核对后请亲自输入或粘贴以下命令确认<br /><code>/brain confirm {value.confirm}</code>
       {typeof navigator !== 'undefined' && navigator.clipboard && <button type="button" className="brain-copy" onClick={() => {
         void navigator.clipboard.writeText('/brain confirm ' + value.confirm).then(() => setCopied(true), () => setCopied(false))
       }}>{copied ? '已复制' : '复制命令'}</button>}

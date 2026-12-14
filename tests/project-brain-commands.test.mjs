@@ -37,7 +37,7 @@ function fixture(t) {
   const tasks = [{ key: 'ws/TASK-7', id: 'TASK-7', title: 'auto', status: 'done' }]
   const service = new BrainCommands(root, { secrets: () => [], clock: () => ++now }, async () => tasks)
   const run = (text, role = 'direct') => service.run(() => ({ sessionId: 's', role, cwd }), '/brain ' + text)
-  return { root, cwd, run, git, tasks }
+  return { root, cwd, run, git, tasks, service }
 }
 
 test('E1/E2: explicit seeds, original path evidence, live task and worktree checks, no status copied', async t => {
@@ -176,7 +176,8 @@ test('E4: scope commands normalize platform names, reject invalid values and war
   const alias = { win32: 'windows', darwin: 'mac' }[process.platform] ?? process.platform
   const saved = await run('scope ' + id + '@r2 platform=' + alias)
   assert.doesNotMatch(saved.text, /注意/)
-  assert.match((await run('history ' + id)).text, new RegExp('"platform":"' + process.platform + '"'))
+  const platform = { win32: 'Windows', darwin: 'macOS', linux: 'Linux' }[process.platform] ?? process.platform
+  assert.ok((await run('history ' + id)).text.includes('范围 仅 ' + platform + ' ·'))
   assert.match(listed(await run('list active')), new RegExp(id.slice(0, 8)))
   await assert.rejects(run('scope ' + id + '@r3 platform=windoze'), /brain_scope_platform/)
   await assert.rejects(run('scope ' + id + '@r3 branch=bad..name'), /brain_scope_branch/)
@@ -228,7 +229,8 @@ test('E5/E9: IPC derives identity from the host, rejects forged authority and ne
     root, sessions: { list: () => [info] },
     secrets: () => [], swarm: { ownerOf: () => 'ws', getMember: () => ({ id: 'm', cwd, swarmId: 'sw' }), isSessionReadOnly: () => false },
   }, () => { invalidations++ })
-  assert.deepEqual(Object.keys(handlers).sort(), ['project-brain:command', 'project-brain:entries'])
+  assert.deepEqual(Object.keys(handlers).sort(), ['project-brain:command', 'project-brain:entries', 'project-brain:overview'])
+  const overview = (extra, id = 7) => handlers['project-brain:overview']({ sender: { id } }, { target, ...extra })
   const invoke = handlers['project-brain:command']
   const entries = (extra, id = 7) => handlers['project-brain:entries']({ sender: { id } }, { target, ...extra })
   const call = (extra, id = 7) => invoke({ sender: { id } }, { text: '/brain seed', target, ...extra })
@@ -260,6 +262,12 @@ test('E5/E9: IPC derives identity from the host, rejects forged authority and ne
   const memberPicks = await entries({ target: { kind: 'member', id: 'm', swarmId: 'sw' } })
   assert.deepEqual(memberPicks.entries.map(e => e.id), [id])
   assert.equal(memberPicks.entries[0].body, undefined)
+  assert.equal((await overview({}, 8)).ok, false)
+  assert.equal((await overview({ text: '/brain list' })).ok, false)
+  assert.equal((await overview({ target: { kind: 'member', id: 'm', swarmId: 'sw' } })).ok, false)
+  const panel = await overview({})
+  assert.ok(panel.ok)
+  assert.equal(panel.overview.items.find(item => item.card.id === id).edit.scope.task, 'TASK-7')
   const usage = await call({ text: '/brain rank ' + id + ' 2 0 50' })
   assert.match(usage.error, /优先级 0–100/)
   assert.equal(usage.fill, '/brain rank ')
@@ -275,7 +283,7 @@ test('E5/E9: IPC derives identity from the host, rejects forged authority and ne
   agent.swarmSessionId = 'another'
   assert.equal((await member('/brain list')).ok, false)
   dispose()
-  assert.deepEqual(removed.sort(), ['project-brain:command', 'project-brain:entries'])
+  assert.deepEqual(removed.sort(), ['project-brain:command', 'project-brain:entries', 'project-brain:overview'])
 })
 
 test('review: seeds capture current HEAD baseline, skip deleted paths, and support /brain verify re-baselining', async t => {
@@ -343,17 +351,21 @@ test('review: IPC broadcasts project-brain:invalidate on revoke and purge with s
   const id = proposed.text.match(/approve ([a-f0-9-]+)@r1/)[1]
   await new Promise(resolve => setTimeout(resolve, 10))
   assert.ok((await call('/brain approve ' + id + '@r1')).ok)
-  assert.equal(sent.length, 0)
+  const invalidated = () => sent.filter(channel => channel === 'project-brain:invalidate')
+  // Every write tells list views to reload; only revoke and purge drop receipts and quotes.
+  assert.deepEqual(sent, ['project-brain:changed', 'project-brain:changed'])
+  await call('/brain list')
+  assert.equal(sent.length, 2)
   await new Promise(resolve => setTimeout(resolve, 10))
   const revoked = await call('/brain revoke ' + id + '@r2')
   assert.equal(revoked.cleared, true)
-  assert.deepEqual(sent, ['project-brain:invalidate'])
+  assert.deepEqual(invalidated(), ['project-brain:invalidate'])
   await new Promise(resolve => setTimeout(resolve, 10))
   const purge = await call('/brain purge ' + id)
   await new Promise(resolve => setTimeout(resolve, 10))
   const purged = await call('/brain confirm ' + purge.confirm)
   assert.equal(purged.cleared, true)
-  assert.deepEqual(sent, ['project-brain:invalidate', 'project-brain:invalidate'])
+  assert.deepEqual(invalidated(), ['project-brain:invalidate', 'project-brain:invalidate'])
   dispose()
 })
 
@@ -488,4 +500,44 @@ test('UX: parseBrainCommand separates subcommands, remember phrases, typos and s
   assert.equal(isBrainWrite('/brain 缓存'), false)
   assert.equal(isBrainWrite('/brain approve abcdef12'), true)
   assert.throws(() => parseBrainCommand('/brainx'), /brain_usage/)
+})
+
+test('panel: overview lists entries newest first with counts, evidence, actions and edit values; reads never register', async t => {
+  const { root, cwd, run, service } = fixture(t)
+  const view = (role = 'direct') => service.overview(() => ({ sessionId: 's', role, cwd }))
+  const fresh = await view()
+  assert.equal(fresh.status, 'new')
+  assert.deepEqual(fresh.counts, { active: 0, pending: 0, review: 0, all: 0 })
+  assert.equal(existsSync(root), false)
+  await assert.rejects(view('member'), /member_read_only/)
+  const { batch } = await run('seed')
+  const id = batch.items.find(e => e.label.includes('Auto')).id
+  await run('confirm ' + (await run('select ' + batch.id + ' ' + id)).confirm)
+  const proposed = await run('propose 发布前跑 E2E | 防止回归')
+  const pendingId = proposed.card.id
+  let overview = await view()
+  assert.equal(overview.status, 'ready')
+  assert.equal(overview.items[0].card.id, pendingId)
+  assert.equal(overview.counts.pending, 1)
+  assert.equal(overview.counts.review, 0)
+  assert.equal(overview.counts.all, overview.items.length)
+  assert.equal(overview.counts.active, overview.items.filter(item => item.active).length)
+  const auto = overview.items.find(item => item.card.id === id)
+  assert.equal(auto.active, true)
+  assert.equal(auto.card.evidence.state, 'verified')
+  assert.match(auto.edit.ref, /^[0-9a-f]{8,}@r2$/)
+  assert.deepEqual(auto.edit.scope, {})
+  assert.equal(auto.edit.hardConstraint, false)
+  const pending = overview.items.find(item => item.card.id === pendingId)
+  assert.deepEqual(pending.actions.map(a => a.label), ['批准', '驳回'])
+  assert.equal(pending.edit, undefined)
+  assert.equal(pending.card.body, '防止回归')
+  assert.ok(overview.items.every(item => !item.actions.some(a => a.command.startsWith('/brain quote '))))
+  assert.ok(overview.items.some(item => item.card.status === 'rejected'))
+  writeFileSync(join(cwd, 'a.ts'), 'edited\n')
+  overview = await view()
+  assert.equal(overview.counts.review, 1)
+  const changed = overview.items.find(item => item.card.id === id)
+  assert.equal(changed.review, true)
+  assert.ok(changed.actions.some(a => a.label === '以当前文件为新基线'))
 })

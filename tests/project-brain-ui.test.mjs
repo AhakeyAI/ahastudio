@@ -109,3 +109,77 @@ test('renderer: /brain entry picker filters by status and prefills current value
   assert.equal(brainMenu('/brain show 11111111', picks), null)
   assert.match(brainMenu('/brain approve zz', picks).empty, /没有匹配/)
 })
+
+const item = (n, extra = {}) => ({
+  card: {
+    id: String(n).repeat(8) + '-0000-4000-8000-000000000000', short: String(n).repeat(8), revision: 1, title: '标题 ' + n,
+    body: '正文 ' + n, kind: '决策', status: 'confirmed', statusLabel: '已确认', scope: '全项目', flags: [], tags: [],
+    source: '本人提出', refs: [],
+  },
+  active: false, review: false, actions: [], ...extra,
+})
+
+test('renderer: memory panel filters, searches, picks the queue that needs the person and badges it', async t => {
+  const m = await loadModel(t, 'brain-panel-model')
+  const items = [
+    item(1, { active: true }),
+    item(2, { card: { ...item(2).card, status: 'pending', statusLabel: '待审', tags: ['发布'] } }),
+    item(3, { review: true }),
+    item(4, { card: { ...item(4).card, status: 'revoked', statusLabel: '已撤销' } }),
+  ]
+  const ids = list => list.map(entry => entry.card.short[0])
+  assert.deepEqual(ids(m.filterBrainItems(items, 'active', '')), ['1'])
+  assert.deepEqual(ids(m.filterBrainItems(items, 'pending', '')), ['2'])
+  assert.deepEqual(ids(m.filterBrainItems(items, 'review', '')), ['3'])
+  assert.deepEqual(ids(m.filterBrainItems(items, 'all', '')), ['1', '2', '3', '4'])
+  assert.deepEqual(ids(m.filterBrainItems(items, 'all', '发布')), ['2'])
+  assert.deepEqual(ids(m.filterBrainItems(items, 'all', '标题 正文 3')), ['3'])
+  assert.deepEqual(ids(m.filterBrainItems(items, 'all', '44444444')), ['4'])
+  const counts = (pending, review) => ({ status: 'ready', counts: { active: 1, pending, review, all: 4 }, items })
+  assert.equal(m.defaultBrainFilter(null), 'active')
+  assert.equal(m.defaultBrainFilter(counts(0, 0)), 'active')
+  assert.equal(m.defaultBrainFilter(counts(2, 0)), 'pending')
+  assert.equal(m.defaultBrainFilter(counts(2, 1)), 'review')
+  assert.equal(m.brainBadge(counts(0, 0)), null)
+  assert.deepEqual(m.brainBadge(counts(2, 1)), { count: 3, warn: true })
+  assert.match(m.brainBadgeTitle(counts(2, 1)), /1 条生效 · 2 条待审 · 1 条需复核/)
+  assert.deepEqual(m.BRAIN_FILTERS.map(f => f.label), ['生效', '待审', '需复核', '全部'])
+})
+
+test('renderer: memory panel forms build the same /brain commands a person would type', async t => {
+  const m = await loadModel(t, 'brain-panel-model')
+  assert.deepEqual(m.proposeCommand('  发布前\n跑 E2E ', ' 防止回归\n第二行 '), { ok: true, command: '/brain propose 发布前 跑 E2E | 防止回归\n第二行' })
+  assert.deepEqual(m.proposeCommand('只写标题', ''), { ok: true, command: '/brain propose 只写标题' })
+  assert.equal(m.proposeCommand('', 'x').ok, false)
+  assert.match(m.proposeCommand('a | b', '').error, /\|/)
+  assert.equal(m.proposeCommand('x'.repeat(201), '').ok, false)
+  assert.deepEqual(m.retitleCommand('abcdef12@r3', ' 新\n标题 '), { ok: true, command: '/brain retitle abcdef12@r3 新 标题' })
+  assert.equal(m.retitleCommand('abcdef12@r3', '  ').ok, false)
+  assert.deepEqual(m.editCommand('abcdef12@r3', '多行\n正文 '), { ok: true, command: '/brain edit abcdef12@r3 多行\n正文' })
+  assert.equal(m.editCommand('abcdef12@r3', ' ').ok, false)
+  assert.deepEqual(m.scopeDraft(undefined), { branch: '', platform: '', task: '' })
+  assert.deepEqual(m.scopeDraft({ branch: 'main', task: 'TASK-1' }), { branch: 'main', platform: '', task: 'TASK-1' })
+  assert.deepEqual(m.scopeCommand('r', m.scopeDraft(undefined)), { ok: true, command: '/brain scope r project' })
+  assert.deepEqual(m.scopeCommand('r', { branch: ' main ', platform: 'win32', task: '' }), { ok: true, command: '/brain scope r branch=main platform=win32' })
+  assert.equal(m.scopeCommand('r', { branch: 'a b', platform: '', task: '' }).ok, false)
+  assert.deepEqual(m.rankCommand('r', true, false, 80), { ok: true, command: '/brain rank r 1 0 80' })
+  for (const bad of [-1, 101, 1.5, Number.NaN]) assert.equal(m.rankCommand('r', false, false, bad).ok, false)
+})
+
+test('renderer: the memory tool is a launcher tab, keeps receipts separate and the chip opens it', () => {
+  const read = path => readFileSync(new URL('../src/' + path, import.meta.url), 'utf8')
+  const panel = read('components/WorkspaceRightPanel.tsx')
+  assert.match(panel, /tab === 'memory'[\s\S]*<BrainMemoryPanel/)
+  assert.match(panel, /memory: brainBadgeTitle\(brainState\.overview\)/)
+  const memory = read('components/brain/BrainMemoryPanel.tsx')
+  // Panel writes go through the same receipt runner as typed commands, with typed preview codes.
+  assert.match(memory, /useBrainReceipt\(target, undefined, undefined, undefined, \{ confirmInput: true/)
+  assert.doesNotMatch(memory, /brainCommand/)
+  const receipt = read('components/agent-session/BrainReceipt.tsx')
+  assert.match(receipt, /typed\.trim\(\) !== value\.confirm/)
+  const composer = read('components/agent-session/SessionComposer.tsx')
+  assert.match(composer, /if \(!openBrainPanel\(id\)\) void brain\.run/)
+  const workspace = read('components/LocalTerminalWorkspace.tsx')
+  assert.match(workspace, /onOpenBrain\([\s\S]*changeRightTab\('memory'\)/)
+  assert.match(workspace, /value === 'memory'/)
+})

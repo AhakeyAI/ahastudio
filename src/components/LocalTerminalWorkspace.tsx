@@ -42,7 +42,8 @@ import { collectSessionTargets, type PtyPromptTarget } from '../lib/agent-prompt
 import { previewRefreshSignal } from '../lib/preview-refresh-signal';
 import { isPtyStageWindow, isStagePreviewWindow, type StagePreview } from '../lib/stage-preview';
 import { resolvePreviewOwner } from '../lib/stage-preview-owner';
-import { clampRightPanelWidth, type RightPanelTab, type WorkstreamRightNavRequest } from './WorkspaceRightPanel';
+import { clampRightPanelWidth, type BrainPanelRequest, type RightPanelTab, type WorkstreamRightNavRequest } from './WorkspaceRightPanel';
+import { onOpenBrain } from '../lib/brain-panel-events';
 import { OPEN_SWARM_EVENT, swarmClient } from '../lib/swarm-client';
 import { memberActivity } from '../lib/swarm-view-model';
 import {
@@ -133,7 +134,7 @@ function readRightPanelTab(): RightPanelTab {
   const value = localStorage.getItem('aha.rightPanel.tab');
   // The v1 `board` tab was replaced in place by Swarm (Phase S2).
   if (value === 'board') return 'swarm';
-  return value === 'files' || value === 'worktrees' || value === 'swarm' ? value : 'changes';
+  return value === 'files' || value === 'worktrees' || value === 'memory' || value === 'swarm' ? value : 'changes';
 }
 
 function paneCwd(win: { cwd?: string; panes?: Record<string, { cwd?: string }> }, leafId: string) {
@@ -200,6 +201,7 @@ export function LocalTerminalWorkspace({
   const [pendingClosePane, setPendingClosePane] = useState<{ windowId: string; leafId: string } | null>(null);
   const [rightPanel, setRightPanel] = useState(() => localStorage.getItem('aha.rightPanel.open') === '1');
   const [workstreamNavRequest, setWorkstreamNavRequest] = useState<WorkstreamRightNavRequest | null>(null);
+  const [brainRequest, setBrainRequest] = useState<BrainPanelRequest | null>(null);
   const [swarmRequest, setSwarmRequest] = useState<{ swarmId?: string; memberId?: string; nonce: number }>();
   const [rightTab, setRightTab] = useState<RightPanelTab>(readRightPanelTab);
   const [newConversation, setNewConversation] = useState<NewConversationRequest | null>(null);
@@ -526,6 +528,13 @@ export function LocalTerminalWorkspace({
     };
   }, [changeRightTab, toggleRightPanel, openAgentInStage]);
 
+  useEffect(() => onOpenBrain(({ entryId }) => {
+    navNonceRef.current += 1;
+    setBrainRequest({ ...(entryId ? { entryId } : {}), nonce: navNonceRef.current });
+    changeRightTab('memory');
+    toggleRightPanel(true);
+  }), [changeRightTab, toggleRightPanel]);
+
   // Keep the Swarms / Workstreams behind open sub-agent tabs live while their panels are hidden.
   const watchedTargets = watchedStageTargets(stageTabs);
   const watchedSwarmKey = watchedTargets.swarmIds.join(',');
@@ -813,6 +822,7 @@ export function LocalTerminalWorkspace({
   }), []);
   const consumeSwarmRequest = useCallback((nonce: number) => setSwarmRequest((curr) => (curr?.nonce === nonce ? undefined : curr)), []);
   const consumeWorkstreamNavRequest = useCallback((nonce: number) => setWorkstreamNavRequest((curr) => (curr?.nonce === nonce ? null : curr)), []);
+  const consumeBrainRequest = useCallback((nonce: number) => setBrainRequest((curr) => (curr?.nonce === nonce ? null : curr)), []);
   const closeRightPanel = useCallback(() => toggleRightPanel(false), [toggleRightPanel]);
 
   // One-time, read-only import of the legacy sidebar folders into the built-in 「未分类 Workstream」
@@ -1476,6 +1486,8 @@ export function LocalTerminalWorkspace({
         onConsumeSwarmRequest={consumeSwarmRequest}
         workstreamNavRequest={workstreamNavRequest}
         onConsumeWorkstreamNavRequest={consumeWorkstreamNavRequest}
+        brainRequest={brainRequest}
+        onConsumeBrainRequest={consumeBrainRequest}
         activeSessionId={activeIsSession ? active?.workerId : undefined}
         cwd={panelCwd}
         tab={rightTab}

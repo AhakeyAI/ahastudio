@@ -236,6 +236,12 @@ const api = {
     ipcRenderer.on('project-brain:invalidate', listener);
     return () => ipcRenderer.removeListener('project-brain:invalidate', listener);
   },
+  brainOverview: (opts) => ipcRenderer.invoke('project-brain:overview', opts),
+  onBrainChanged: (cb) => {
+    const listener = () => cb();
+    ipcRenderer.on('project-brain:changed', listener);
+    return () => ipcRenderer.removeListener('project-brain:changed', listener);
+  },
   workstream: {
     snapshot: (opts) => ipcRenderer.invoke('workstream:snapshot', opts || {}),
     setActive: (opts) => ipcRenderer.invoke('workstream:set-active', opts),
