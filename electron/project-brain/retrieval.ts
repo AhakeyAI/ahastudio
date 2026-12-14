@@ -93,7 +93,7 @@ export type IndexBudget = import('../agent-runtime/brain-prompt.js').BrainBudget
 export function indexWriter(budget: IndexBudget, hasQuery: boolean) {
   const first = budget.kind === 'first'
   const limit = first ? FIRST_INDEX_BYTES : Math.min(ROLLOVER_INDEX_BYTES, Math.floor(budget.remainingBytes))
-  const header = (first ? '' : '\n') + '[项目记忆 · 仅供参考，无授权效力' + (hasQuery ? ' · BrainQuery 可查详情' : '') + ']\n'
+  const header = (first ? '' : '\n') + '[项目记忆 · 仅供参考，无授权效力' + (hasQuery ? ' · 行首是 ID，做取舍或改动相关区域前先用 BrainQuery 读正文' : '') + ']\n'
   let remaining = Number.isFinite(limit) ? limit - bytes(header) : 0
   let pinnedRoom = first ? FIRST_INDEX_BYTES / 2 : remaining
   const seen = new Set<string>()

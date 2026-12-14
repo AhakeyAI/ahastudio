@@ -3,7 +3,8 @@
 ## 使用范围
 
 - 本人继续在主会话使用 `/brain` 管理候选、确认、纠正和撤销。模型只能读取已确认且当前适用的条目。
-- 桌面端在已有的 Workstream、Swarm MCP 上提供 `BrainQuery`，并向可提议的调用者提供 `BrainPropose`（见文末）。不另启服务，不开启自动组队，不给 PTY 或未挂载 MCP 的会话增加工具。
+- 桌面端在已有的 Workstream、Swarm MCP 上提供 `BrainQuery`，并向可提议的调用者提供 `BrainPropose`（见文末）。没有协调 MCP 的普通 Direct 对话挂载同一个 MCP 进程的 `brain` 面，只有这两个工具，不含任何 Swarm 或 Workstream 工具，也不依赖 `swarmAutoTeam`。不另启服务，不给 PTY、Pi 或 OpenCode 会话增加工具。
+- `brain` 面每个对话一个令牌，只在该面有效。对话成为 Orchestrator、移交到终端或关闭后，工具列表变空，调用返回 `unavailable`。这个 MCP 对普通对话是可选的：启动失败不影响对话，Codex 不标记为必需，也不关闭 Codex 自带的多 Agent 功能。
 - 查询时重新解析当前会话、任务、工作目录与仓库身份。工作树共享项目知识，各自核验文件状态。同名任务以所属 Workstream 区分。旧的裸任务号需要匹配的任务证据，缺失时请本人重新设置作用域。
 - Orchestrator 主动按关键词或 ID 查询时可以查所属 Workstream 的任务记忆，仍须满足平台、分支和证据条件。自动索引和普通成员只匹配当前任务。
 
@@ -67,7 +68,7 @@
 
 ## 模型提议候选（BrainPropose）
 
-- 只在已挂载 Workstream 或 Swarm MCP 的会话中提供：Orchestrator、开启 `swarmAutoTeam` 后的 Direct 对话（lobby / coordinator）、Workstream 任务子 Agent。Swarm 成员、listener 和未挂载 MCP 的会话看不到这个工具，调用返回 `unavailable`。宿主挂载写入通道之前也不列出。
+- 提供给 Orchestrator、Direct 对话（`brain` 面，或开启 `swarmAutoTeam` 后的 lobby / coordinator）和 Workstream 任务子 Agent。工具说明要求模型在本人纠正它、表达长期偏好、否决方案或定下取舍时提议，每次一条，并先用 `BrainQuery` 查重。Swarm 成员、listener 和未挂载 MCP 的会话看不到这个工具，调用返回 `unavailable`。宿主挂载写入通道之前也不列出。
 - 提议人由宿主按令牌解析（`agent:orchestrator:<会话>`、`agent:session:<会话>`、`agent:task:<工作流>/<Agent>`），不接受参数中的身份。卡片来源显示“模型提议 · Orchestrator / 对话模型 / 子代理 @handle · TASK-n”。
 - 参数严格校验：`kind`、`title`（≤120 字）、`body`（≤2000 字），可选 `evidence`（≤5 条，仓库相对路径，`commit` 默认 HEAD，`symbol` 必须在当前文件中）、`scope`（`project`/`branch`/`task`/`platform`，取自提议人自己的上下文）、`tags`（≤5）。不能设置硬约束、常驻、优先级或状态。
 - 写入前在提议人的工作树中核验证据，未通过返回 `evidence`。疑似凭据返回 `rejected`。标题归一化后与任何未被取代的条目同名时返回 `duplicate`，包括本人驳回或撤销过的条目。每个提议人最多 5 条候选同时待审，超出返回 `limit`。
