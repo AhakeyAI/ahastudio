@@ -56,6 +56,8 @@ export interface BrainDistiller {
   taskDone(workstreamId: string, taskId: string, options: { orchestratorSessionId?: string; hint: boolean }): string
   /** Added to the existing in-review notice to the Orchestrator; '' when this round already had one. */
   taskInReview(workstreamId: string, taskId: string): string
+  /** Developer-tier session rule for conversations with `BrainPropose`. */
+  readonly sessionInstructions: string
   /** A Swarm member's rule for findings at the end of its `[done]` post. */
   readonly memberFindings: string
   /** A coordinator's rule for the findings members report. */

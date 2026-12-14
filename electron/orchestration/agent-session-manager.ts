@@ -199,8 +199,8 @@ interface Session {
 
 export interface AgentSessionManagerDependencies {
   brainPrompt?: BrainPromptLoader;
-  /** Active distillation (Project Brain B): a one-time closing check and per-person-turn proposal rounds. */
-  brainDistill?: Pick<BrainDistiller, 'closingNote' | 'closingGiven' | 'resetClosing' | 'personTurn'>;
+  /** Active distillation (Project Brain B): developer-tier session rule, one-time closing check and per-person-turn proposal rounds. */
+  brainDistill?: Pick<BrainDistiller, 'closingNote' | 'closingGiven' | 'resetClosing' | 'personTurn' | 'sessionInstructions'>;
   launch: (
     sessionId: string, cwd: string, events: AgentSessionEvents,
     options: {
@@ -1615,13 +1615,16 @@ export class AgentSessionManager {
       const swarmId = !workstreamId && info.swarmId && this.deps.swarmInstructions ? info.swarmId : null;
       const lobby = !workstreamId && !swarmId && this.lobbyFor(info);
       const brainMcp = !workstreamId && !swarmId && !lobby && info.capabilities.orchestration && this.deps.brainMcp?.(info.id) === true;
-      const developerInstructions = workstreamId
+      const baseInstructions = workstreamId
         ? this.deps.workstreamInstructions!(info.id, workstreamId)
         : swarmId
         ? this.deps.swarmInstructions!(info.id, swarmId)
         : lobby
           ? this.deps.swarmLobbyInstructions?.(info.id)
           : undefined;
+      const sessionDistill = Boolean(this.deps.brainPrompt) && Boolean(workstreamId || swarmId || lobby || brainMcp)
+        ? this.deps.brainDistill?.sessionInstructions : undefined;
+      const developerInstructions = [baseInstructions, sessionDistill].filter(Boolean).join('\n\n') || undefined;
       const events = this.eventsFor(session, generation);
       session.events = events;
       session.driver = this.deps.launch(info.id, info.cwd, events, {

@@ -426,6 +426,12 @@ test('A2: update arguments stay strict and credentials are refused', async t => 
     [h.update({ body: 'token = hunter2-super-secret-value' }), 'rejected'],
   ]
   for (const [args, status] of cases) assert.equal((await h.lobby.call('BrainPropose', args)).status, status, JSON.stringify(args))
+  const createExtra = await h.lobby.call('BrainPropose', { ...idea('带多余字段'), reason: '只属于 update', basis: 'user_decision' })
+  assert.equal(createExtra.status, 'invalid')
+  assert.match(createExtra.notice, /reason.*basis|basis.*reason/)
+  const updateExtra = await h.lobby.call('BrainPropose', h.update({ body: 'x' }, { kind: 'decision' }))
+  assert.equal(updateExtra.status, 'invalid')
+  assert.match(updateExtra.notice, /kind/)
   assert.deepEqual(h.store.changes(), [])
 })
 
