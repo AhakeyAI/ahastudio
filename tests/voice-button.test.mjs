@@ -11,6 +11,8 @@ import {
   VOICE_BUTTON_VENDOR_ID as MAIN_VENDOR_ID,
 } from '../dist-electron/voice-button.js';
 import { buildVoicePrefUpdate } from '../dist-electron/ipc/settings.js';
+import { createAppTray } from '../dist-electron/tray.js';
+import { app } from 'electron';
 import { migrateSettings } from '../dist-electron/settings-migration.js';
 
 async function importSource(relativePath) {
@@ -259,4 +261,31 @@ test('call-mode auto-send is on unless explicitly turned off, and survives setti
   const migrated = migrateSettings({ schemaVersion: 2, voiceButtonCallAutoSend: false });
   assert.equal(migrated.changed, false);
   assert.equal(migrated.settings.voiceButtonCallAutoSend, false);
+});
+
+test('closing the window hides it to the tray until the app is quitting', () => {
+  const calls = [];
+  let onClose;
+  const win = {
+    on: (event, listener) => { if (event === 'close') onClose = listener; },
+    hide: () => calls.push('hide'),
+    isDestroyed: () => false,
+    isMinimized: () => false,
+    isVisible: () => false,
+    show: () => calls.push('show'),
+    focus: () => calls.push('focus'),
+  };
+  const tray = createAppTray({ mainWindow: () => win, iconCandidates: ['/nonexistent/icon.png'] });
+  tray.attach(win);
+  let prevented = false;
+  onClose({ preventDefault: () => { prevented = true; } });
+  assert.equal(prevented, true);
+  assert.deepEqual(calls.splice(0), ['hide']);
+
+  app.emit('before-quit', { preventDefault() {} });
+  prevented = false;
+  onClose({ preventDefault: () => { prevented = true; } });
+  assert.equal(prevented, false);
+  assert.deepEqual(calls, []);
+  tray.dispose();
 });

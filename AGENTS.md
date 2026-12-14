@@ -177,4 +177,12 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   - Tests: `tests/workstream-{store-and-space,runtime-mcp,swarm-bridge,ipc-transport,ui-models,graph-and-board-model,git-view-target,w2a1-regressions,orchestrator-ergonomics}.test.mjs`,
     `tests/w3b-cross-cli-handoff.test.mjs` (HandoffAgent), `tests/w3a-orchestrator-rollover.test.mjs`
     (context watermark, idle auto-compact / stateless rollover in `workstream-rollover.ts`), and real-Git E2E `tests/workstream-swarm-git-e2e.test.mjs`.
+- Hardware voice button (AhaKey, a USB HID button inside the 5.5" device): contract in
+ `docs/hardware-voice-button.md`. Main: `electron/voice-button.ts` (WebHID permission for the trusted
+ renderer and this VID/PID only, `voice-button:reveal`) and `electron/tray.ts` (close hides to the tray;
+ quitting is the tray menu). Renderer: `src/lib/voice-button-{protocol,modes}.ts` (wire format; tap =
+ call mode, hold = push-to-talk that sends on release, double tap = interrupt), `src/hooks/useVoiceButton.ts`,
+ `src/components/VoiceButtonHud.tsx`; `useVoiceCapture.flushSegment()` closes the sentence in flight.
+ Dictation still never auto-sends except these two button modes. Dev without hardware:
+ `window.__ahaVoiceButton.down()/up()`. Tests: `tests/voice-button.test.mjs`.
 - On Windows, Python `open(..., 'w')` writes CRLF; pass `newline='\n'` when scripting edits.

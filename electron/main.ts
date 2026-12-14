@@ -948,15 +948,18 @@ app.whenReady().then(async () => {
   screen.on('display-added', broadcastDisplayChanged);
   screen.on('display-removed', broadcastDisplayChanged);
 
-  try {
-    appTray = createAppTray({
-      mainWindow: () => (mainWindow && !mainWindow.isDestroyed() ? mainWindow : null),
-      iconCandidates: [join(DIST_DIR, 'icon-96.png'), join(APP_ROOT, 'public', 'icon-96.png')],
-    });
-  } catch (error) {
-    // Without a tray icon a hidden window could not be brought back, so closing quits as before.
-    console.warn('[tray] could not create the tray icon; closing the window will quit:', error);
-    appTray = null;
+  // Many Linux desktops show no tray icon, which would leave a hidden window unreachable, so Linux
+  // keeps quitting on close.
+  if (process.platform === 'win32' || process.platform === 'darwin') {
+    try {
+      appTray = createAppTray({
+        mainWindow: () => (mainWindow && !mainWindow.isDestroyed() ? mainWindow : null),
+        iconCandidates: [join(DIST_DIR, 'icon-96.png'), join(APP_ROOT, 'public', 'icon-96.png')],
+      });
+    } catch (error) {
+      console.warn('[tray] could not create the tray icon; closing the window will quit:', error);
+      appTray = null;
+    }
   }
 
   createWindow();
