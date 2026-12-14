@@ -22,13 +22,16 @@ export class PurgeJournal {
     const { id } = z.strictObject({ id: z.uuid() }).parse(JSON.parse(readFileSync(this.file, 'utf8')))
     const state = db.data
     const primary = join(this.dir, 'brain.json')
-    if (!existsSync(primary) || state.entries.some(e => e.id === id)) {
-      db.write({ ...state, revision: state.revision + 1, entries: state.entries.filter(e => e.id !== id) }, { allowRetry: true })
+    if (!existsSync(primary) || state.entries.some(e => e.id === id) || state.proposals.some(p => p.targets.some(t => t.id === id))) {
+      db.write({ ...state, revision: state.revision + 1, entries: state.entries.filter(e => e.id !== id),
+        proposals: state.proposals.filter(p => p.targets.every(t => t.id !== id)) }, { allowRetry: true })
     }
     const clean = readFileSync(primary, 'utf8')
     const persisted: State = JSON.parse(clean)
     if (persisted.revision !== db.data.revision || persisted.projectId !== state.projectId ||
-        persisted.entries.some(e => e.id === id)) throw new Error('brain_purge_incomplete')
+        persisted.entries.some(e => e.id === id) || persisted.proposals?.some(p => p.targets.some(t => t.id === id))) {
+      throw new Error('brain_purge_incomplete')
+    }
     for (const replica of this.affected(id)) unlinkSync(replica)
     if (this.affected(id).length) throw new Error('brain_purge_incomplete')
     const backup = primary + '.bak'

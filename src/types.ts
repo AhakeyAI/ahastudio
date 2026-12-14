@@ -1130,6 +1130,8 @@ export interface OrchestrationSettings {
   swarmAutoCleanup?: false;
   /** Workstreams platform (default on; `false` falls back to plain S2 conversations after a restart). */
   workstreamsEnabled?: false;
+  /** Project Brain: models may propose updates to confirmed entries (default off; read at startup). */
+  brainChangeProposals?: true;
 }
 
 export interface PermissionPolicySettings {

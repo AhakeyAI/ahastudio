@@ -1,5 +1,5 @@
-import { lstatSync } from 'node:fs'
-import { VersionedSnapshotRepository } from '../persistence/versioned-snapshot-repository.js'
+import { closeSync, lstatSync, openSync, readSync } from 'node:fs'
+import { VersionedSnapshotRepository, type SnapshotMigration } from '../persistence/versioned-snapshot-repository.js'
 
 // Atomic replacement changes the file identity. Include timestamps for in-place changes.
 export function fingerprint(file: string) {
@@ -9,18 +9,45 @@ export function fingerprint(file: string) {
   return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':')
 }
 
+/**
+ * The schema version the primary file declares, read from its first bytes (the writer always puts
+ * `version` first). Undefined when the file is missing or does not start that way.
+ */
+export function storedVersion(file: string): number | undefined {
+  let fd: number | undefined
+  try {
+    fd = openSync(file, 'r')
+    const head = Buffer.alloc(64)
+    const read = readSync(fd, head, 0, head.length, 0)
+    const match = /^\s*\{\s*"version"\s*:\s*(\d+)/.exec(head.subarray(0, read).toString('utf8'))
+    return match ? Number(match[1]) : undefined
+  } catch { return undefined }
+  finally { if (fd !== undefined) closeSync(fd) }
+}
+
+export interface BrainSnapshotOptions<T> {
+  /** Schema version this host reads and writes (default 1). Older files migrate on the first writable open. */
+  version?: number
+  migrations?: Readonly<Record<number, SnapshotMigration>>
+  /** What goes to disk; defaults to the in-memory state. */
+  encode?: (state: T) => unknown
+}
+
 // A single host owns each file. Keep mutation, durability and publication in one synchronous turn.
-export class BrainSnapshot<T extends { version: 1; revision: number }> {
+export class BrainSnapshot<T extends { version: number; revision: number }> {
   private readonly repo: VersionedSnapshotRepository<T>
   private state: T
   private writeFailed = false
   private externalLock = false
 
   private stamp: string
-  constructor(private readonly file: string, empty: T, decode: (value: unknown, backup: boolean) => T) {
+  constructor(private readonly file: string, empty: T, decode: (value: unknown, backup: boolean) => T,
+    options: BrainSnapshotOptions<T> = {}) {
     this.state = empty
+    const encode = options.encode
     this.repo = new VersionedSnapshotRepository<T>({
-      version: 1, resolveFile: () => file, exportSnapshot: () => this.state,
+      version: options.version ?? 1, migrations: options.migrations, migrationLabel: 'brain',
+      resolveFile: () => file, exportSnapshot: () => (encode ? encode(this.state) : this.state) as T,
       resetState: () => { this.state = empty }, logPrefix: '[brain]',
     })
     this.stamp = fingerprint(file)

@@ -73,13 +73,64 @@ export function visibleIn(e: Entry, context: Scope, now: number) {
   return applies(e.scope, context)
 }
 
-export const snapshot = z.strictObject({
-  version: z.literal(1), projectId: uuid, revision: z.int().nonnegative(),
-  isolated: z.boolean(), recoveredAt: timestamp.optional(), entries: z.array(entry),
-})
-export type State = z.infer<typeof snapshot>
-
 const target = z.strictObject({ id: uuid, revision })
+
+/** Bytes a reader accepts for one store file; no write may produce a larger file. */
+export const BRAIN_FILE_LIMIT = 32 * 1024 * 1024
+/** Above this size new change proposals pause so review and cleanup still fit under the limit. */
+export const PROPOSAL_PAUSE_BYTES = 28 * 1024 * 1024
+/** Decided proposals kept for audit and duplicate suppression; older ones are dropped on write. */
+export const MAX_SETTLED_CHANGES = 200
+export const CHANGE_BASES = ['user_decision', 'code_fact', 'inference'] as const
+export const changePatch = z.strictObject({ title: label.optional(), body: body.optional() })
+  .refine(patch => patch.title !== undefined || patch.body !== undefined)
+// A proposal never takes a revision of its target: only the person's decision writes one.
+// Its content is immutable; once decided only the audit fields stay, the text lives in the entry history.
+export const changeProposal = z.strictObject({
+  proposalId: uuid,
+  action: z.literal('update'),
+  /** The target revisions the proposer read: the base the change is shown against. */
+  targets: z.array(target).length(1),
+  patch: changePatch.optional(),
+  reason: z.string().trim().min(1).max(500).optional(),
+  basis: z.enum(CHANGE_BASES),
+  proposedBy: label,
+  source: label,
+  fingerprint: z.string().regex(/^[0-9a-f]{64}$/),
+  createdAt: timestamp,
+  status: z.enum(['pending', 'applied', 'rejected', 'stale']),
+  decidedAt: timestamp.optional(),
+  decision: z.strictObject({ confirmationRef: uuid.optional(), revision: revision.optional(), reason: label.optional() }).optional(),
+})
+export type ChangeProposal = z.infer<typeof changeProposal>
+
+const stored = {
+  projectId: uuid, revision: z.int().nonnegative(),
+  isolated: z.boolean(), recoveredAt: timestamp.optional(), entries: z.array(entry),
+}
+/** Version 1 has no proposals. The person's own layer always stays at version 1. */
+const snapshotV1 = z.strictObject({ version: z.literal(1), ...stored })
+const snapshotV2 = z.strictObject({ version: z.literal(2), ...stored, proposals: z.array(changeProposal).max(1000) })
+export const snapshot = z.discriminatedUnion('version', [snapshotV1, snapshotV2])
+export const SNAPSHOT_VERSION = 2
+/** In memory every store carries `proposals`; a version 1 file is written without it. */
+export type State = Omit<z.infer<typeof snapshotV2>, 'version'> & { version: 1 | 2 }
+
+export function encode(state: State) {
+  if (state.version === 2) return state
+  const { proposals, ...rest } = state
+  if (proposals.length) throw new Error('brain_changes_unsupported')
+  return rest
+}
+
+export const migrations = {
+  1: (data: Record<string, unknown>) => {
+    const next = { ...data, version: 2, proposals: [] }
+    // Keep the original file when the migrated one could not be read back.
+    if (Buffer.byteLength(JSON.stringify(next)) > BRAIN_FILE_LIMIT) throw new Error('brain_migration_too_large')
+    return next
+  },
+}
 const rank = target.extend({ action: z.literal('rank'), hardConstraint: z.boolean(),
   alwaysOn: z.boolean(), priority: z.int().min(0).max(100) })
 export const change = z.discriminatedUnion('action', [
@@ -126,7 +177,8 @@ export function assertClean(value: unknown, secrets: readonly string[]) {
 }
 
 export function decode(raw: unknown, projectId: string, backup: boolean): State {
-  const data = snapshot.parse(raw)
+  const parsed = snapshot.parse(raw)
+  const data: State = parsed.version === 1 ? { ...parsed, proposals: [] } : parsed
   if (data.projectId !== projectId) throw new Error('brain_project_mismatch')
   const last = new Map<string, Entry>()
   for (const e of data.entries) {
@@ -144,6 +196,46 @@ export function decode(raw: unknown, projectId: string, backup: boolean): State 
     last.set(e.id, e)
   }
   if ([...last.values()].some(e => e.status === 'superseded')) throw new Error('brain_missing_revision')
+  const proposals = new Set<string>()
+  for (const p of data.proposals) {
+    const t = p.targets[0]!
+    const latest = last.get(t.id)
+    const open = p.status === 'pending'
+    if (proposals.has(p.proposalId) || !latest || t.revision > latest.revision ||
+        (open ? !p.patch || !p.reason || p.decidedAt !== undefined || p.decision !== undefined
+          : p.patch !== undefined || p.reason !== undefined || p.decidedAt === undefined || p.decidedAt < p.createdAt) ||
+        (p.status === 'applied' && (!p.decision?.confirmationRef || !p.decision.revision))) {
+      throw new Error('brain_invalid_history')
+    }
+    proposals.add(p.proposalId)
+  }
   data.isolated ||= backup
   return data
+}
+
+export type ChangeState =
+  | { state: 'ready'; target: Entry; base: Entry }
+  | { state: 'stale'; why: string; target?: Entry; base?: Entry }
+
+/** Entries a model may ask to update: confirmed, in effect, and carrying no ranking of their own. */
+export const ordinary = (e: Entry, now: number) => e.status === 'confirmed' &&
+  !(e.expiresAt !== undefined && e.expiresAt <= now) && !e.hardConstraint && !e.alwaysOn && e.priority === 0
+
+// A newer revision only invalidates a proposal when it touched a field the proposal changes,
+// or when the target stopped being an ordinary entry. Otherwise the card is rebased on it.
+export function changeState(p: ChangeProposal, entries: readonly Entry[], now: number): ChangeState {
+  const { id, revision: baseRevision } = p.targets[0]!
+  let base: Entry | undefined
+  let target: Entry | undefined
+  for (const e of entries) {
+    if (e.id !== id) continue
+    if (e.revision === baseRevision) base = e
+    if (e.status !== 'superseded') target = e
+  }
+  if (!target || !base || !p.patch) return { state: 'stale', why: '目标条目已不存在', target, base }
+  if (!ordinary(target, now)) return { state: 'stale', why: '目标已不在生效，或已设为硬约束、常驻或高优先级', target, base }
+  const fields = (['title', 'body'] as const).filter(key => p.patch![key] !== undefined)
+  if (fields.some(key => target![key] !== base![key])) return { state: 'stale', why: '目标的标题或正文已被修改', target, base }
+  if (fields.every(key => target![key] === p.patch![key])) return { state: 'stale', why: '目标已包含这项修改', target, base }
+  return { state: 'ready', target, base }
 }

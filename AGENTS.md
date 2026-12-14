@@ -97,7 +97,8 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   - Security, placement & settings: `permission-policy.ts` (worktree-confined read-only command
     whitelist, `confinedWriteProblem` for allowlisted file edits, unattended guidance, secret-redacted
     audit summaries), `mcp-tool-permissions.ts`, `worker-worktree-placement.ts`,
-    `orchestration-settings.ts` (`swarmAutoTeam`, `swarmAutoCleanup`, `workstreamsEnabled`),
+    `orchestration-settings.ts` (`swarmAutoTeam`, `swarmAutoCleanup`, `workstreamsEnabled`,
+    `brainChangeProposals`),
     `orchestration-types.ts`.
   - Companion headless kernels also live in `electron/agent-drivers/` (Claude, ACP, Pi drivers,
     capabilities, secret redaction), `electron/persistence/` (`AtomicSnapshotWriter`,

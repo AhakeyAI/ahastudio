@@ -6,7 +6,7 @@ import { inspectGitRepo } from '../git/git-service.js'
 import { sessionScope, type BrainSession } from './commands.js'
 import type { BrainOptions } from './authority.js'
 import { resolveHead, verifyEvidence, type TaskFact, type VerifyOptions } from './evidence.js'
-import { assertClean, decode, MAX_ENTRY_REFS, USER_LAYER_ID, visibleIn, type Entry } from './model.js'
+import { assertClean, BRAIN_FILE_LIMIT, decode, MAX_ENTRY_REFS, USER_LAYER_ID, visibleIn, type Entry } from './model.js'
 import { decodeRegistry, projectLocation } from './projects.js'
 import { clipUtf8, formatIndex, indexWriter, MemoryIndex, QUERY_BYTES, type IndexBudget, type Ranked } from './retrieval.js'
 import { fingerprint } from './snapshot.js'
@@ -70,7 +70,7 @@ async function checkout(cwd: string) {
 // Read only the active primary. Opening a writable repository here would rotate backups,
 // recover data or finish an interrupted purge as a side effect of an agent's read.
 async function primary(file: string, stamp: string) {
-  if (stamp === 'absent' || (await lstat(file)).size > 32 * 1024 * 1024) throw new Error('brain_unavailable')
+  if (stamp === 'absent' || (await lstat(file)).size > BRAIN_FILE_LIMIT) throw new Error('brain_unavailable')
   const raw = await readFile(file, 'utf8')
   if (stamp !== fingerprint(file)) throw new Error('brain_stale')
   return JSON.parse(raw) as unknown
