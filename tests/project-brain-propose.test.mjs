@@ -11,13 +11,13 @@ import { AgentTokenTable } from '../dist-electron/agent-runtime/token-table.js'
 import { swarmControlMount } from '../dist-electron/swarm/swarm-http.js'
 import { workstreamControlMount } from '../dist-electron/workstream/workstream-http.js'
 
-async function setup(t, { attach = true } = {}) {
+async function setup(t, { attach = true, changes: enabled = false } = {}) {
   const dir = tmpDir(t, 'brain-propose-')
   const cwd = makeRepo(dir, { 'a.ts': 'export const auto = true\n' })
   const root = join(dir, 'knowledge')
   const head = git(cwd, 'rev-parse', 'HEAD')
   let now = 1000
-  const options = { secrets: () => ['hunter2-super-secret-value'], clock: () => ++now }
+  const options = { secrets: () => ['hunter2-super-secret-value'], clock: () => ++now, changes: enabled }
   const projects = new BrainProjects(root, options)
   const callers = {
     task: { role: 'task-agent', agentId: 'a', workstreamId: 'ws', taskId: 'TASK-1', handle: 'dev' },
@@ -283,4 +283,130 @@ test('P3: a model may propose a cross-project preference, which waits in the per
   const read = await plain.call('BrainQuery', { id: entry.id.slice(0, 8) })
   assert.equal(read.items[0].title, '提交信息用英文')
   assert.equal((await plain.call('BrainPropose', { ...idea('提交信息用英文'), kind: 'preference', scope: 'user' })).status, 'duplicate')
+})
+
+async function updateSetup(t) {
+  const h = await setup(t, { changes: true })
+  const lobby = h.client('swarm', 'lobby')
+  const created = await lobby.call('BrainPropose', idea('导出目录按项目区分'))
+  const store = await h.projects.open(h.cwd, false)
+  store.change(await h.person(), { action: 'approve', id: created.id, revision: 1 })
+  const [read] = (await lobby.call('BrainQuery', { id: created.id.slice(0, 8) })).items
+  const update = (patch, extra = {}) => ({ action: 'update', target: { id: read.id, revision: read.revision }, patch,
+    reason: '本人要求同一项目内的任务也要隔离', basis: 'user_decision', ...extra })
+  return { ...h, lobby, store, read, update }
+}
+
+test('A2: with the switch off BrainPropose lists and accepts only new entries', async t => {
+  const h = await setup(t)
+  const lobby = h.client('swarm', 'lobby')
+  const def = (await lobby.rpc('tools/list', {})).result.tools.find(tool => tool.name === 'BrainPropose')
+  assert.equal(def.inputSchema.properties.action, undefined)
+  assert.deepEqual(def.inputSchema.required, ['kind', 'title', 'body'])
+  const created = await lobby.call('BrainPropose', idea('导出目录'))
+  const store = await h.projects.open(h.cwd, false)
+  store.change(await h.person(), { action: 'approve', id: created.id, revision: 1 })
+  const update = { action: 'update', target: { id: created.id, revision: 2 }, patch: { body: '新正文' }, reason: '更正', basis: 'user_decision' }
+  assert.equal((await lobby.call('BrainPropose', update)).status, 'invalid')
+  // An unknown action never falls back to creating an entry.
+  assert.equal((await lobby.call('BrainPropose', { ...idea('合并'), action: 'merge' })).status, 'invalid')
+  assert.equal((await lobby.call('BrainPropose', { ...idea('显式新增'), action: 'create' })).status, 'pending')
+  assert.equal((await h.entries()).length, 2)
+  assert.equal(store.version, 1)
+  assert.deepEqual(store.changes(), [])
+})
+
+test('A2: with the switch on an update waits for the person and readers keep the confirmed text', async t => {
+  const h = await updateSetup(t)
+  const def = (await h.lobby.rpc('tools/list', {})).result.tools.find(tool => tool.name === 'BrainPropose')
+  assert.deepEqual(def.inputSchema.properties.action.enum, ['create', 'update'])
+  assert.equal(def.inputSchema.required, undefined)
+  const { brainProposeDefinition } = await import('../dist-electron/project-brain-mcp.js')
+  const bytes = changes => Buffer.byteLength(JSON.stringify(brainProposeDefinition(changes)))
+  t.diagnostic(`BrainPropose definition bytes: create-only ${bytes(false)}, with update ${bytes(true)}`)
+  assert.ok(bytes(true) - bytes(false) < 1200)
+  const before = h.changes.length
+  const result = await h.lobby.call('BrainPropose', h.update({ body: '并发导出按项目和任务分目录。' }))
+  assert.equal(result.status, 'pending')
+  assert.match(result.notice, /修改建议/)
+  assert.equal(h.changes.length, before + 1)
+  const [change] = h.store.changes()
+  assert.equal(change.proposal.proposalId, result.id)
+  assert.deepEqual(change.proposal.targets, [{ id: h.read.id, revision: 2 }])
+  assert.equal(change.proposal.proposedBy, 'agent:session:s')
+  assert.equal(change.proposal.source, '对话模型')
+  assert.equal(change.proposal.basis, 'user_decision')
+  assert.equal((await h.lobby.call('BrainQuery', { id: h.read.id })).items[0].body, '因为 导出目录按项目区分')
+  // The same title as the target is not a name duplicate; the same patch is.
+  const again = await h.lobby.call('BrainPropose', h.update({ body: ' 并发导出按项目和任务分目录。 ' }))
+  assert.deepEqual([again.status, again.id], ['duplicate', result.id])
+  const other = await h.lobby.call('BrainPropose', h.update({ title: '导出目录按项目和任务区分' }))
+  assert.equal(other.status, 'pending')
+  assert.equal(h.store.changes().length, 2)
+  assert.equal((await h.lobby.call('BrainPropose', h.update({ body: '因为 导出目录按项目区分' }))).status, 'duplicate')
+})
+
+test('A2: a newer revision rebases untouched fields and reports stale ones', async t => {
+  const h = await updateSetup(t)
+  h.store.change(await h.person(), { action: 'edit', id: h.read.id, revision: 2, body: '本人改过的正文' })
+  const stale = await h.lobby.call('BrainPropose', h.update({ body: '模型的正文' }))
+  assert.equal(stale.status, 'stale')
+  assert.match(stale.notice, /第 3 版/)
+  const title = await h.lobby.call('BrainPropose', h.update({ title: '新的标题' }))
+  assert.equal(title.status, 'pending')
+  assert.equal(h.store.changes()[0].view.state, 'ready')
+  assert.equal(h.store.changes()[0].view.target.revision, 3)
+})
+
+test('A2: hidden, missing, ranked and unverifiable targets cannot be rewritten', async t => {
+  const h = await updateSetup(t)
+  const missing = await h.lobby.call('BrainPropose', { ...h.update({ body: 'x' }), target: { id: '11111111-1111-4111-8111-111111111111', revision: 1 } })
+  assert.equal(missing.status, 'unavailable')
+  // An entry scoped elsewhere reads exactly like a missing one.
+  const hidden = h.store.propose({ kind: 'decision', title: '别的分支', body: 'b', scope: { branch: 'elsewhere' }, tags: [], evidenceRefs: [],
+    sourceType: 'agent', sourceId: 'x' }, 'agent')
+  h.store.change(await h.person(), { action: 'approve', id: hidden, revision: 1 })
+  const hiddenReply = await h.lobby.call('BrainPropose', { ...h.update({ body: 'x' }), target: { id: hidden, revision: 2 } })
+  assert.deepEqual(hiddenReply, missing)
+  const pinned = await h.lobby.call('BrainPropose', idea('硬约束'))
+  h.store.change(await h.person(), { action: 'approve', id: pinned.id, revision: 1 })
+  const { code } = h.store.preview(await h.person(), { action: 'rank', id: pinned.id, revision: 2, hardConstraint: true, alwaysOn: false, priority: 0 })
+  h.store.confirm(await h.person(), code)
+  assert.equal((await h.lobby.call('BrainPropose', { ...h.update({ body: 'x' }), target: { id: pinned.id, revision: 3 } })).status, 'invalid')
+  const pointer = await h.lobby.call('BrainPropose', idea('auto 标志位置', { kind: 'pointer', evidence: [{ path: 'a.ts', symbol: 'auto' }] }))
+  h.store.change(await h.person(), { action: 'approve', id: pointer.id, revision: 1 })
+  writeFileSync(join(h.cwd, 'a.ts'), 'export const other = 1\n')
+  git(h.cwd, 'commit', '-qam', 'drop auto')
+  assert.equal((await h.lobby.call('BrainPropose', { ...h.update({ body: 'x' }), target: { id: pointer.id, revision: 2 } })).status, 'evidence')
+  for (const token of ['member']) {
+    assert.equal((await h.client('swarm', token).call('BrainPropose', h.update({ body: 'x' }))).status, 'unavailable')
+  }
+  assert.deepEqual(h.store.changes(), [])
+})
+
+test('A2: update arguments stay strict and credentials are refused', async t => {
+  const h = await updateSetup(t)
+  const cases = [
+    [h.update({}), 'invalid'],
+    [h.update({ body: 'x' }, { reason: '' }), 'invalid'],
+    [h.update({ body: 'x' }, { basis: 'guess' }), 'invalid'],
+    [h.update({ body: 'x' }, { target: { id: h.read.id.slice(0, 8), revision: 2 } }), 'invalid'],
+    [h.update({ body: 'x', kind: 'rejection' }), 'invalid'],
+    [h.update({ body: 'x' }, { scope: 'user' }), 'invalid'],
+    [h.update({ body: 'token = hunter2-super-secret-value' }), 'rejected'],
+  ]
+  for (const [args, status] of cases) assert.equal((await h.lobby.call('BrainPropose', args)).status, status, JSON.stringify(args))
+  assert.deepEqual(h.store.changes(), [])
+})
+
+test('A2: updates share the per-proposer allowance and return the person\'s reasons for that entry', async t => {
+  const h = await updateSetup(t)
+  const first = await h.lobby.call('BrainPropose', h.update({ body: '第一版改法' }))
+  h.store.decideChange(await h.person(), { proposalId: first.id, accept: false, reason: '目录结构不改' })
+  const next = await h.lobby.call('BrainPropose', h.update({ body: '第二版改法' }))
+  assert.equal(next.status, 'pending')
+  assert.deepEqual(next.rejections, [{ title: '导出目录按项目区分', reason: '目录结构不改' }])
+  assert.equal((await h.lobby.call('BrainPropose', h.update({ body: '第一版改法' }))).status, 'duplicate')
+  for (let i = 0; i < 5; i++) assert.equal((await h.lobby.call('BrainPropose', h.update({ body: '改法 ' + i }))).status, i < 4 ? 'pending' : 'limit')
+  assert.equal((await h.lobby.call('BrainPropose', idea('再来一条'))).status, 'limit')
 })

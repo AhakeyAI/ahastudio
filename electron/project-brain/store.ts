@@ -135,10 +135,16 @@ export class BrainStore {
     const { entries, proposals } = this.db.data
     const target = entries.find(e => e.id === input.target.id && e.status !== 'superseded')
     if (!target || !ordinary(target, now)) throw new Error('brain_missing')
-    if (target.revision !== input.target.revision) throw new Error('brain_stale')
     const parsed = changePatch.safeParse(input.patch)
     if (!parsed.success) throw new Error('brain_candidate_invalid')
     const patch = parsed.data
+    if (target.revision !== input.target.revision) {
+      // A newer revision that left the patched fields alone does not invalidate what the proposer read.
+      const base = entries.find(e => e.id === target.id && e.revision === input.target.revision)
+      if (!base || (['title', 'body'] as const).some(key => patch[key] !== undefined && base[key] !== target[key])) {
+        throw new Error('brain_stale')
+      }
+    }
     if ((patch.title ?? target.title) === target.title && (patch.body ?? target.body) === target.body) throw new Error('brain_no_change')
     const fingerprint = changeFingerprint(input.action, target.id, patch)
     const same = proposals.find(p => p.fingerprint === fingerprint && (p.status === 'pending' || p.status === 'rejected'))
@@ -148,7 +154,7 @@ export class BrainStore {
     if (waiting(proposer.key) >= perProposer) throw new Error('brain_proposer_limit')
     if (waiting() >= 500) throw new Error('brain_pending_limit')
     const result = changeProposal.safeParse({
-      proposalId: randomUUID(), action: input.action, targets: [{ id: target.id, revision: target.revision }], patch,
+      proposalId: randomUUID(), action: input.action, targets: [{ id: target.id, revision: input.target.revision }], patch,
       reason: input.reason, basis: input.basis, proposedBy: proposer.key, source: proposer.label, fingerprint,
       createdAt: now, status: 'pending',
     })

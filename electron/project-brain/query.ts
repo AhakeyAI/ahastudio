@@ -208,15 +208,7 @@ export class BrainReader {
       if (signal.aborted || !await source.fresh() || !isDeepStrictEqual(resolve(), session)) return unavailable()
       return 'prompt' in request ? '' : { status: 'ok', items: [] }
     }
-    const context = sessionScope(session, repo.branch)
-    const owner = !('prompt' in request) && session.role === 'orchestrator' ? session.workstreamId : undefined
-    const eligible = (e: Entry) => {
-      const task = e.scope.task
-      if (owner && task?.startsWith(owner + '/') && /^TASK-\d+$/.test(task.slice(owner.length + 1))) {
-        return visibleIn(e, { ...context, task }, this.now())
-      }
-      return visibleIn(e, context, this.now())
-    }
+    const eligible = visibleTo(session, repo.branch, !('prompt' in request), this.now)
     const detail = 'id' in request
     const quote = 'prompt' in request ? request.quote : undefined
     const quoted = quote && source.byId.get(quote.id)
@@ -333,9 +325,25 @@ export class BrainReader {
   }
 }
 
+/**
+ * Which confirmed entries a session may read. An explicit read by an Orchestrator also reaches the
+ * task scopes of its own Workstream.
+ */
+export function visibleTo(session: BrainSession, branch: string | undefined, explicit: boolean, now: () => number) {
+  const context = sessionScope(session, branch)
+  const owner = explicit && session.role === 'orchestrator' ? session.workstreamId : undefined
+  return (e: Entry) => {
+    const task = e.scope.task
+    if (owner && task?.startsWith(owner + '/') && /^TASK-\d+$/.test(task.slice(owner.length + 1))) {
+      return visibleIn(e, { ...context, task }, now())
+    }
+    return visibleIn(e, context, now())
+  }
+}
+
 // Do not spend the whole deadline starting Git sequentially on a large single entry.
 // Every distinct ref must pass, including task, symbol and digest differences.
-async function checkEntry(root: string, entry: Entry, facts: TaskFact[], options: VerifyOptions & { signal: AbortSignal }) {
+export async function checkEntry(root: string, entry: Entry, facts: TaskFact[], options: VerifyOptions & { signal: AbortSignal }) {
   if (entry.evidenceRefs.length <= 1) return verifyEvidence(root, entry, facts, options)
   const refs = [...new Map(entry.evidenceRefs.map(ref => [JSON.stringify(ref), ref])).values()]
   for (let i = 0; i < refs.length; i += 3) {

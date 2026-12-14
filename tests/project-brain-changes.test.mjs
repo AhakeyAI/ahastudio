@@ -135,7 +135,11 @@ test('A1: rejected and pending repeats share one fingerprint across base revisio
   b.change(person(), { action: 'scope', id, revision: 2, scope: { branch: 'main' } })
   assert.deepEqual(b.proposeChange(update(id, 3, { body: 'Use npm' }), proposer, 5), { id: first.id, existing: 'rejected' })
   assert.throws(() => b.proposeChange(update(id, 3, { body: 'Use pnpm for installs' }), proposer, 5), /brain_no_change/)
-  assert.throws(() => b.proposeChange(update(id, 2, { body: 'Use yarn' }), proposer, 5), /brain_stale/)
+  // The scope change left the body alone, so a proposal against revision 2 still applies.
+  const rebased = b.proposeChange(update(id, 2, { body: 'Use yarn' }), proposer, 5)
+  assert.equal(b.changes().find(c => c.proposal.proposalId === rebased.id).view.target.revision, 3)
+  b.change(person(), { action: 'edit', id, revision: 3, body: 'Use pnpm 9' })
+  assert.throws(() => b.proposeChange(update(id, 3, { body: 'Use bun' }), proposer, 5), /brain_stale/)
 })
 
 test('A1: an unrelated revision rebases the proposal; a wording change makes it stale', t => {
