@@ -128,11 +128,11 @@ export class BrainStore {
     return this.insert([item], proposedBy)[0]!
   }
 
-  proposeDecision(person: Submission, title: string, body: string) {
+  proposeDecision(person: Submission, title: string, body: string, kind: 'decision' | 'preference' = 'decision') {
     checkPerson(person, this.projectId, this.clock(), this.db.data.recoveredAt)
     this.writable()
     claimSubmission(this.root, person)
-    return this.insert([{ kind: 'decision', title, body, scope: {}, sourceType: 'person',
+    return this.insert([{ kind, title, body, scope: {}, sourceType: 'person',
       sourceId: person.sessionId, tags: [], evidenceRefs: [] }], 'person', undefined, true)[0]!
   }
 

@@ -38,15 +38,16 @@ function commonDepth(a: string[], b: string[]) {
   return i
 }
 
-type Indexed = { entry: Entry; words: Set<string>; bodyWords: Set<string>; paths: string[][]; short: string }
+type Indexed = { entry: Entry; words: Set<string>; bodyWords: Set<string>; paths: string[][]; short: string; everywhere: boolean }
 /** `body` counts query words found only in the entry's body; `short` is its unambiguous ID prefix. */
-export type Ranked = { entry: Entry; pinned: boolean; matches: number; depth: number; body?: number; short?: string }
+export type Ranked = { entry: Entry; pinned: boolean; matches: number; depth: number; body?: number; short?: string; everywhere?: boolean }
 const idOrder = (a: Ranked, b: Ranked) => a.entry.id < b.entry.id ? -1 : a.entry.id === b.entry.id ? 0 : 1
 
 /** Only indexes metadata. The host filters scope, validity and live evidence separately. */
 export class MemoryIndex {
   private readonly rows: Indexed[]
-  constructor(entries: readonly Entry[]) {
+  /** `everywhere`: IDs from the person's own layer. They apply in every project and always ride along. */
+  constructor(entries: readonly Entry[], everywhere: ReadonlySet<string> = new Set()) {
     const confirmed = entries.filter(e => e.status === 'confirmed')
     const ids = confirmed.map(e => e.id)
     this.rows = confirmed.map(entry => ({
@@ -56,6 +57,7 @@ export class MemoryIndex {
       bodyWords: terms(entry.body, 1024),
       paths: entry.evidenceRefs.map(ref => ref.path.split('/')),
       short: shortId(entry.id, ids),
+      everywhere: everywhere.has(entry.id),
     }))
   }
 
@@ -78,9 +80,9 @@ export class MemoryIndex {
     const query = terms(text.slice(0, 2048))
     const dir = relativeDir.split(/[\\/]/).filter(Boolean)
     const hits: Ranked[] = []
-    for (const { entry, words, bodyWords, paths, short } of this.rows) {
+    for (const { entry, words, bodyWords, paths, short, everywhere } of this.rows) {
       if (!eligible(entry)) continue
-      const pinned = entry.alwaysOn || (entry.hardConstraint && Object.keys(entry.scope).length === 0)
+      const pinned = everywhere || entry.alwaysOn || (entry.hardConstraint && Object.keys(entry.scope).length === 0)
       let matches = 0
       let body = 0
       for (const word of query) {
@@ -93,7 +95,7 @@ export class MemoryIndex {
       const topical = matches > 0 || body >= (mode === 'search' ? 1 : 2)
       // An explicit search must match a keyword; never enumerate unrelated constraints.
       if (!topical && (mode === 'search' || (!depth && !pinned))) continue
-      hits.push({ entry, pinned, matches, depth, body, short })
+      hits.push({ entry, pinned, matches, depth, body, short, ...(everywhere ? { everywhere } : {}) })
     }
     return hits.sort((a, b) => {
       if (a.pinned !== b.pinned) return a.pinned ? -1 : 1
@@ -141,9 +143,9 @@ export function indexWriter(budget: IndexBudget, hasQuery: boolean) {
   let summaries = SUMMARY_ROWS
   const seen = new Set<string>()
   let result = ''
-  function lineFor({ entry: e, pinned, matches, body, short }: Ranked, summarize: boolean) {
+  function lineFor({ entry: e, pinned, matches, body, short, everywhere }: Ranked, summarize: boolean) {
     if (seen.has(e.id) || remaining <= 0 || (pinned && pinnedRoom <= 0)) return null
-    const scope = Object.entries(e.scope).map(([k, v]) => k + '=' + inline(v)).join(',') || 'project'
+    const scope = everywhere ? 'all-projects' : Object.entries(e.scope).map(([k, v]) => k + '=' + inline(v)).join(',') || 'project'
     const cells = [short ?? e.id, e.kind, inline(e.title), scope]
     const room = pinned ? Math.min(pinnedRoom, remaining) : remaining
     if (summarize && !pinned && summaries > 0 && matches + (body ?? 0) > 0) {

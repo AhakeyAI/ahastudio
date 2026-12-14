@@ -6,7 +6,7 @@ import { type BrainOptions, type Submission } from './authority.js'
 import { card, closestAction, editActions, rankArgs, rememberParts, scopeArgs, scopeText, statusName,
   type BrainAction, type BrainCard, type BrainPick } from './cards.js'
 import { captureBaseline, collectSeeds, resolveHead, verifyEvidence, type EvidenceResult, type TaskFact } from './evidence.js'
-import { applies, assertClean, platformName, type Entry, type HighImpact, type Scope } from './model.js'
+import { applies, assertClean, platformName, USER_LAYER_ID, type Entry, type HighImpact, type Scope } from './model.js'
 import { BrainProjects } from './projects.js'
 
 export type { BrainAction, BrainCard, BrainPick } from './cards.js'
@@ -35,6 +35,8 @@ export interface BrainOverviewItem {
   usage?: { shown: number; read: number; quoted: number; lastAt: number }
   /** In effect, confirmed long ago and not given to any model since: worth a look. */
   idle?: true
+  /** From the person's own layer: applies in every project; its commands start with `/brain me`. */
+  global?: true
   edit?: {
     ref: string
     scope: { branch?: string; platform?: string; task?: string }
@@ -80,15 +82,33 @@ const help = [
   '/brain scope <id> project 或 branch=main platform=win32 task=TASK-1（平台可写 win32/windows、darwin/mac、linux）',
   '/brain rank <id> <硬约束 0/1> <常驻 0/1> <优先级 0–100>',
   '/brain batch <批次> · /brain select <批次> <勾选的 ID 或 none> · /brain confirm <预览码>',
+  '/brain me · 全局偏好（对所有项目生效）：/brain me 记住：内容 · /brain me approve|reject|revoke|edit|retitle|show|history|purge <id>',
+  '/brain global <id> · 把一条已确认、无代码依据、项目范围的记忆复制为待审的全局偏好',
   '/brain purge <id> · /brain retry · /brain projects · /brain relink <项目 ID>',
   '/brain recover · /brain recover registry',
 ].join('\n')
 const usage = (): never => { throw new Error('brain_usage') }
 export const BRAIN_ACTIONS = ['help', 'seed', 'propose', 'list', 'search', 'show', 'history', 'quote', 'retitle', 'approve',
   'reject', 'revoke', 'verify', 'edit', 'scope', 'rank', 'batch', 'select', 'confirm', 'purge', 'retry', 'projects', 'relink',
-  'recover'] as const
+  'recover', 'me', 'global'] as const
 const ACTIONS = new Set<string>(BRAIN_ACTIONS)
-const WRITES = new Set(['seed', 'propose', 'approve', 'reject', 'revoke', 'edit', 'retitle', 'verify', 'scope', 'rank', 'confirm', 'retry'])
+const WRITES = new Set(['seed', 'propose', 'approve', 'reject', 'revoke', 'edit', 'retitle', 'verify', 'scope', 'rank', 'confirm', 'retry', 'global'])
+// What the person's own layer supports. It has no code evidence, scopes, ranks, seeds or quotes.
+const USER_ACTIONS = new Set(['list', 'search', 'show', 'history', 'propose', 'approve', 'reject', 'revoke', 'edit', 'retitle', 'purge', 'confirm', 'retry'])
+const userCommand = (command: string) => command.replace(/^\/brain (?!confirm\b|me\b)/, '/brain me ')
+const userActions = (actions: BrainAction[]) => actions
+  .filter(action => !/^\/brain (?:quote|verify|scope|rank|global|batch)\b/.test(action.command))
+  .map(action => ({ ...action, command: userCommand(action.command) }))
+const userCard = (shown: BrainCard): BrainCard => ({ ...shown, scope: '所有项目', flags: ['全局偏好', ...shown.flags] })
+function userReceipt(receipt: BrainReceipt): BrainReceipt {
+  return {
+    ...receipt,
+    ...(receipt.card ? { card: userCard(receipt.card) } : {}),
+    ...(receipt.actions ? { actions: userActions(receipt.actions) } : {}),
+    ...(receipt.edits ? { edits: userActions(receipt.edits) } : {}),
+    ...(receipt.rows ? { rows: receipt.rows.map(row => ({ ...row, actions: userActions(row.actions), ...(row.card ? { card: userCard(row.card) } : {}) })) } : {}),
+  }
+}
 const MEMBER_ACTIONS = new Set(['list', 'show', 'help', 'search'])
 const REMEMBER = /^(?:记住|记下|remember\b)[\s:：,，]*/iu
 export interface ParsedBrainCommand {
@@ -117,8 +137,11 @@ export function parseBrainCommand(text: string): ParsedBrainCommand {
   return { action: 'search', args: words }
 }
 /** True when the command can change stored memory, so cached views must refresh. */
-export function isBrainWrite(text: string) {
-  try { return WRITES.has(parseBrainCommand(text).action) } catch { return false }
+export function isBrainWrite(text: string): boolean {
+  try {
+    const parsed = parseBrainCommand(text)
+    return parsed.action === 'me' ? isBrainWrite('/brain ' + (parsed.args || 'list')) : WRITES.has(parsed.action)
+  } catch { return false }
 }
 const SHORT = 8// A full UUID passes through untouched; a prefix of at least 6 hex digits must match exactly one ID.
 export function resolveBrainId(text: string, ids: Iterable<string>, hideAmbiguity = false, missing = 'brain_missing') {
@@ -196,6 +219,8 @@ function entryActions(e: Entry, active: boolean, state?: EvidenceResult['state']
     ...(active && state === 'verified' ? [{ label: '引用到下一条消息', command: '/brain quote ' + e.id }] : []),
     ...(state === 'review' ? [{ label: '以当前文件为新基线', command: '/brain verify ' + revisionRef(e), confirm: '确认更新基线' }] : []),
     { label: '撤销', command: '/brain revoke ' + revisionRef(e), confirm: '确认撤销' },
+    // Only knowledge that is not about this repository's code can follow the person elsewhere.
+    ...(!e.evidenceRefs.length && !Object.keys(e.scope).length ? [{ label: '设为全局偏好…', command: '/brain global ' + e.id }] : []),
   ]
 }
 function safeReceipt(receipt: BrainReceipt, options: BrainOptions) {
@@ -283,9 +308,14 @@ export class BrainCommands {
     const current = () => {
       if (!isDeepStrictEqual(resolve(), session)) throw new Error('brain_context_changed')
     }
+    const everywhere = this.userItems(projects)
+    const on = everywhere.filter(item => item.active).length
+    const waiting = everywhere.filter(item => item.card.status === 'pending').length
     if (!store) {
       current()
-      return { status: 'new', counts: { active: 0, pending: 0, review: 0, idle: 0, all: 0 }, items: [] }
+      const fresh: BrainOverview = { status: 'new', counts: { active: on, pending: waiting, review: 0, idle: 0, all: everywhere.length }, items: everywhere }
+      assertClean(fresh, this.options.secrets())
+      return fresh
     }
     if (store.status === 'read_only') throw new Error('brain_read_only')
     if (store.status === 'purge_pending') throw new Error('brain_purge_pending')
@@ -324,19 +354,38 @@ export class BrainCommands {
       status: store.status === 'isolated' ? 'isolated' : 'ready',
       ...(store.status === 'isolated' ? { notice: '备份隔离中，记忆暂不生效。可在对话中用 /brain recover 审核。' } : {}),
       counts: {
-        active: all.filter(e => active.has(e.id)).length,
-        pending: all.filter(e => e.status === 'pending').length,
+        active: all.filter(e => active.has(e.id)).length + on,
+        pending: all.filter(e => e.status === 'pending').length + waiting,
         review: items.filter(item => item.review).length,
         idle: items.filter(item => item.idle).length,
-        all: all.length,
+        all: all.length + everywhere.length,
       },
-      items,
+      // The person's own layer first: it applies whatever the project.
+      items: [...everywhere, ...items],
     }
     assertClean(overview, this.options.secrets())
     return overview
   }
 
-  private async execute(resolve: () => BrainSession, parsed: ParsedBrainCommand): Promise<BrainReceipt> {
+  /** Panel rows of the person's own layer; their buttons run `/brain me …`. */
+  private userItems(projects: BrainProjects): BrainOverviewItem[] {
+    const store = projects.user()
+    if (!store || store.status !== 'ready') return []
+    const rows = store.reviewList()
+    const short = shortener(rows.map(e => e.id))
+    const now = (this.options.clock ?? Date.now)()
+    return rows.slice(-OVERVIEW_LIMIT).reverse().map(e => {
+      const active = e.status === 'confirmed' && !(e.expiresAt !== undefined && e.expiresAt <= now)
+      return {
+        card: userCard(card(e, short)), active, review: false, global: true as const,
+        actions: userActions(entryActions(e, active)),
+        ...(e.status === 'pending' && e.sourceType === 'agent' ? { proposedBy: e.sourceId } : {}),
+      }
+    })
+  }
+
+  private async execute(resolve: () => BrainSession, parsed: ParsedBrainCommand, layer: 'project' | 'user' = 'project'): Promise<BrainReceipt> {
+    const userLayer = layer === 'user'
     const submittedAt = (this.options.clock ?? Date.now)()
     const session = resolve()
     const { sessionId, role, cwd } = session
@@ -354,6 +403,11 @@ export class BrainCommands {
     }
     if (member && !MEMBER_ACTIONS.has(action)) throw new Error('brain_member_read_only')
     if (action === 'help') return { text: member ? '/brain list · /brain show <id> · /brain <关键词> 搜索' : help }
+    if (action === 'me') {
+      const inner = parseBrainCommand('/brain ' + (args || 'list all'))
+      if (userLayer || inner.unknown || !USER_ACTIONS.has(inner.action)) throw new Error('brain_user_layer_action')
+      return userReceipt(await this.execute(resolve, inner, 'user'))
+    }
     const projects = this.projects ??= new BrainProjects(this.root!, this.options)
     const person = (projectId: string): Submission => {
       current()
@@ -365,10 +419,14 @@ export class BrainCommands {
       return safeReceipt({ text, ...extra }, this.options)
     }
     const invalidate = (change: BrainInvalidation = {}) => {
-      this.onInvalidate?.(change)
+      // An entry of the person's own layer may have reached sessions of any project.
+      this.onInvalidate?.(userLayer ? (change.id ? { id: change.id } : {}) : change)
       return { cleared: true } as const
     }
     const route = action === 'confirm' ? projects.confirmationRoute(sessionId, args) : undefined
+    if (route?.kind === 'store' && route.projectId === USER_LAYER_ID && !userLayer) {
+      return userReceipt(await this.execute(resolve, parsed, 'user'))
+    }
     if (route && route.kind !== 'store') {
       if (route.kind === 'registry') projects.confirmRecovery(person(route.projectId), args)
       else await projects.confirmRelink(person(route.projectId), cwd, args)
@@ -389,10 +447,12 @@ export class BrainCommands {
         preview.retiringProjectId && '退役空项目 ' + preview.retiringProjectId].filter(Boolean).join('\n'), { confirm: preview.code })
     }
 
-    const repo = await inspectGitRepo(cwd)
+    // The person's own layer has no repository: nothing in it carries code evidence.
+    const repo = userLayer ? { ok: true as const, isGitRepo: true, rootPath: cwd, commonDir: cwd, branch: undefined }
+      : await inspectGitRepo(cwd)
     if (!repo.ok || !repo.isGitRepo || !repo.rootPath || !repo.commonDir) throw new Error('brain_no_repo')
     current()
-    const store = await projects.open(cwd, !member)
+    const store = userLayer ? projects.user() : await projects.open(cwd, !member)
     current()
     if (!store) throw new Error('brain_unbound')
     if (store.status === 'read_only') throw new Error('brain_read_only')
@@ -403,9 +463,9 @@ export class BrainCommands {
     }
     if (store.status === 'purge_pending') throw new Error('brain_purge_pending')
     const context = sessionScope(session, repo.branch ?? undefined)
-    const tasks = () => this.tasks(session, repo.commonDir!)
+    const tasks = async () => userLayer ? [] : this.tasks(session, repo.commonDir!)
     const ensureBound = async () => {
-      if (await projects.open(cwd, false) !== store) throw new Error('brain_context_changed')
+      if (!userLayer && await projects.open(cwd, false) !== store) throw new Error('brain_context_changed')
       current()
     }
     const allIds = () => store.reviewList().map(e => e.id)
@@ -421,13 +481,14 @@ export class BrainCommands {
     }
     if (action === 'propose') {
       const proposal = parsed.proposal ?? rememberParts(args) ?? usage()
-      const id = store.proposeDecision(person(store.id), proposal.title, proposal.body)
+      const id = store.proposeDecision(person(store.id), proposal.title, proposal.body, userLayer ? 'preference' : 'decision')
       const entry = store.history(id).at(-1)!
       const short = names()
       const pending = entry.status === 'pending'
       return receipt(detail(entry, short) + (pending ?
         '\n仅为候选。请核对共享范围及理由，确认后点批准或输入 /brain approve ' + short(id) + '@r' + entry.revision : '\n该条目已存在。'),
-      { notice: pending ? '已创建待审决策 · 核对标题、范围和理由后点批准，批准前不会提供给模型' : '该条目已存在。',
+      { notice: !pending ? '该条目已存在。' : userLayer ? '已创建待审的全局偏好 · 批准后对所有项目的对话生效' :
+        '已创建待审决策 · 核对标题、范围和理由后点批准，批准前不会提供给模型',
         card: card(entry, short), actions: pending ? entryActions(entry, false) : [showAction(id)] })
     }
     if (action === 'seed' && !args) {
@@ -507,6 +568,21 @@ export class BrainCommands {
         member ? { notice: '', card: shown } : { notice: '', card: shown,
           actions: [...entryActions(e, active, result.state), { label: '历史', command: '/brain history ' + id }],
           edits: editActions(e, short) })
+    }
+    if (action === 'global') {
+      if (userLayer) return usage()
+      const e = store.history(resolveBrainId(args, allIds())).at(-1)
+      if (!e) throw new Error('brain_missing')
+      if (e.status !== 'confirmed' || e.evidenceRefs.length || Object.keys(e.scope).length) throw new Error('brain_global_ineligible')
+      const target = projects.user()
+      if (!target || target.status !== 'ready') throw new Error('brain_unavailable')
+      // A copy, pending like any candidate: approving it is the person's second, separate step.
+      const id = target.proposeDecision(person(target.id), e.title, e.body, 'preference')
+      const copy = target.history(id).at(-1)!
+      const pending = copy.status === 'pending'
+      const notice = pending ? '已复制为待审的全局偏好 · 批准后对所有项目的对话生效，原条目不变' : '全局偏好中已有相同条目。'
+      return userReceipt(receipt(notice, { notice, card: card(copy, shortener(target.reviewList().map(row => row.id))),
+        actions: pending ? entryActions(copy, false) : [] }))
     }
     const user = person(store.id)
     const preview = (op: HighImpact, note?: string) => {

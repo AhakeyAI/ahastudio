@@ -77,7 +77,7 @@ function RejectWithReason({ item, run, busy }: { item: BrainOverviewItem; run: R
     const built = rejectCommand(item.card.id + '@r' + item.card.revision, reason);
     if (!built.ok) return setError(built.error);
     setError(null);
-    void run(built.command);
+    void run(item.global ? built.command.replace('/brain reject ', '/brain me reject ') : built.command);
   };
   return (
     <div className="bmp-reject">
@@ -279,8 +279,8 @@ export function BrainMemoryPanel({
           run={run}
           actions={[
             ...selected.actions,
-            { label: '修订历史', command: '/brain history ' + selected.card.id },
-            { label: '永久清除…', command: '/brain purge ' + selected.card.id, confirm: '预览清除' },
+            { label: '修订历史', command: (selected.global ? '/brain me history ' : '/brain history ') + selected.card.id },
+            { label: '永久清除…', command: (selected.global ? '/brain me purge ' : '/brain purge ') + selected.card.id, confirm: '预览清除' },
           ]}
         />
         {selected.card.status === 'pending' && !selected.batch && (

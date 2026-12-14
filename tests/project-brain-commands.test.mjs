@@ -10,6 +10,8 @@ import { BrainCommands, isBrainWrite, parseBrainCommand, resolveBrainId } from '
 import { BrainProjects } from '../dist-electron/project-brain/projects.js'
 import { collectSeeds, verifyEvidence } from '../dist-electron/project-brain/evidence.js'
 import { registerBrainIpc } from '../dist-electron/ipc/project-brain.js'
+import { BrainReader } from '../dist-electron/project-brain/query.js'
+import { USER_LAYER_ID } from '../dist-electron/project-brain/model.js'
 
 // List rows are separate from the receipt text so each can carry its own buttons.
 const listed = receipt => [receipt.text, ...(receipt.rows ?? []).map(row => row.text)].join('\n')
@@ -386,7 +388,7 @@ test('UX: short ID prefixes resolve uniquely and receipts carry the same command
   assert.match((await run(proposed.actions[0].command.slice('/brain '.length))).text, /已保存/)
   const shown = await run('show ' + short)
   const labels = shown.actions.map(a => a.label)
-  assert.deepEqual(labels, ['引用到下一条消息', '撤销', '历史'])
+  assert.deepEqual(labels, ['引用到下一条消息', '撤销', '设为全局偏好…', '历史'])
   assert.equal(shown.actions[1].confirm, '确认撤销')
   assert.equal(shown.actions[1].command, '/brain revoke ' + full + '@r2')
   assert.equal((await run(shown.actions[0].command.slice('/brain '.length))).quote.id, full)
@@ -540,4 +542,92 @@ test('panel: overview lists entries newest first with counts, evidence, actions 
   const changed = overview.items.find(item => item.card.id === id)
   assert.equal(changed.review, true)
   assert.ok(changed.actions.some(a => a.label === '以当前文件为新基线'))
+})
+
+test('P3: the person\'s own layer holds preferences that reach every project only after their approval', async t => {
+  const { root, cwd, run, service } = fixture(t)
+  const invalidated = []
+  let now = 5000
+  const options = { secrets: () => [], clock: () => ++now }
+  const commands = new BrainCommands(root, options, async () => [], change => invalidated.push(change))
+  const at = (dir, session = 's') => (text, role = 'direct') => commands.run(() => ({ sessionId: session, role, cwd: dir }), '/brain ' + text)
+  const here = at(cwd)
+  const reader = new BrainReader(root, options, async () => [])
+  const index = dir => reader.index(() => ({ sessionId: 'r', role: 'direct', cwd: dir }), '随便聊聊', { kind: 'first' }, true)
+
+  // A second, unrelated repository.
+  const other = join(cwd, '..', 'other')
+  mkdirSync(other)
+  const git = (...args) => execFileSync('git', ['-c', 'user.name=test', '-c', 'user.email=test@example.test', ...args], { cwd: other, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
+  git('init', '-q')
+  writeFileSync(join(other, 'b.ts'), 'export {}\n')
+  git('add', 'b.ts')
+  git('commit', '-qm', 'init')
+  const there = at(other, 's2')
+
+  assert.equal(isBrainWrite('/brain me'), false)
+  assert.equal(isBrainWrite('/brain me approve abcdef12'), true)
+  assert.equal(isBrainWrite('/brain me 记住：回答用中文'), true)
+  assert.equal(isBrainWrite('/brain global abcdef12'), true)
+  assert.match((await here('me')).text + JSON.stringify((await here('me')).rows ?? []), /没有匹配|\[\]/)
+
+  const created = await here('me 记住：回答一律用中文，代码注释用英文')
+  assert.match(created.notice, /待审的全局偏好/)
+  assert.deepEqual([created.card.scope, created.card.flags[0], created.card.kind, created.card.status], ['所有项目', '全局偏好', '偏好', 'pending'])
+  assert.ok(created.actions.every(action => action.command.startsWith('/brain me ')))
+  const id = created.card.id
+  assert.equal(await index(cwd), '', 'a pending preference reaches no model')
+  // Members, typos and unsupported actions cannot touch the layer; project commands do not see it.
+  await assert.rejects(here('me approve ' + id, 'member'), /member_read_only/)
+  for (const bad of ['me seed', 'me quote ' + id, 'me scope ' + id + ' branch=main', 'me rank ' + id + ' 1 1 9', 'me me', 'me help']) {
+    await assert.rejects(here(bad), /brain_user_layer_action/, bad)
+  }
+  await assert.rejects(here('approve ' + id), /brain_usage_approve/)
+
+  await here('me approve ' + id.slice(0, 8))
+  assert.deepEqual(invalidated.at(-1) ?? null, null, 'approval invalidates nothing already read')
+  for (const dir of [cwd, other]) {
+    await at(dir, dir)('记住：占位决策')
+    const text = await index(dir)
+    assert.match(text, /\["[0-9a-f]{8}","preference","回答一律用中文，代码注释用英文","all-projects"\]/, dir)
+  }
+  // An unbound repository stays untouched: reading never registers a project.
+  const listed = await there('me')
+  assert.equal(listed.rows.length, 1)
+  assert.ok(listed.rows[0].actions.every(action => action.command.startsWith('/brain me ')))
+  const overview = await commands.overview(() => ({ sessionId: 's2', role: 'direct', cwd: other }))
+  const row = overview.items[0]
+  assert.deepEqual([row.global, row.active, row.card.scope], [true, true, '所有项目'])
+  assert.deepEqual(row.actions.map(action => action.command), ['/brain me revoke ' + id + '@r2'])
+  assert.equal(overview.counts.active, 1)
+
+  // Promotion copies a project entry as a pending preference; evidence-bound or scoped entries stay put.
+  const project = await here('记住：评审意见先给结论再给理由')
+  await here('approve ' + project.card.id)
+  const shown = await here('show ' + project.card.id)
+  assert.ok(shown.actions.some(action => action.command === '/brain global ' + project.card.id))
+  const copied = await here('global ' + project.card.id.slice(0, 8))
+  assert.match(copied.notice, /待审的全局偏好/)
+  assert.notEqual(copied.card.id, project.card.id)
+  assert.deepEqual(copied.actions.map(action => action.command.split(' ').slice(0, 3).join(' ')), ['/brain me approve', '/brain me reject'])
+  assert.doesNotMatch(await index(other), /评审意见/)
+  await there('me approve ' + copied.card.id)
+  assert.match(await index(other), /评审意见先给结论再给理由/)
+  assert.match((await here('global ' + project.card.id)).notice, /已有相同条目/)
+  await here('scope ' + project.card.id + ' branch=main')
+  await assert.rejects(here('global ' + project.card.id), /brain_global_ineligible/)
+  const pendingOnly = await here('记住：还没批准的想法')
+  await assert.rejects(here('global ' + pendingOnly.card.id), /brain_global_ineligible/)
+
+  // Edits, revocation and a hard purge go through the same person checks, with invalidation for every project.
+  await here('me edit ' + id + ' 回答用中文')
+  assert.deepEqual(invalidated.at(-1), { id })
+  await there('me revoke ' + id)
+  assert.doesNotMatch(await index(cwd), /回答一律用中文/)
+  const preview = await there('me purge ' + id)
+  assert.ok(preview.confirm)
+  await there('confirm ' + preview.confirm)
+  assert.doesNotMatch(readFileSync(join(root, USER_LAYER_ID, 'brain.json'), 'utf8'), /回答/)
+  assert.equal((await service.run(() => ({ sessionId: 'x', role: 'direct', cwd }), '/brain projects')).text.includes(USER_LAYER_ID), false)
+  assert.ok(run)
 })

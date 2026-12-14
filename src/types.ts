@@ -482,6 +482,8 @@ export interface BrainOverviewItem {
   usage?: { shown: number; read: number; quoted: number; lastAt: number };
   /** In effect but not given to any model for a long time. */
   idle?: true;
+  /** One of the person's cross-project preferences; its commands start with `/brain me`. */
+  global?: true;
   edit?: {
     ref: string;
     scope: { branch?: string; platform?: string; task?: string };

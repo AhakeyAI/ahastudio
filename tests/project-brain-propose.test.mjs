@@ -259,3 +259,28 @@ test('P3: a rejection reason is stored, shown to the person and returned to late
   assert.deepEqual([again.status, again.rejections.length], ['duplicate', 1])
   assert.equal(projectId.length, 36)
 })
+
+test('P3: a model may propose a cross-project preference, which waits in the person\'s own layer', async t => {
+  const h = await setup(t)
+  const plain = h.plain('s')
+  for (const bad of [{ kind: 'decision' }, { kind: 'preference', evidence: [{ path: 'a.ts' }] }]) {
+    assert.equal((await plain.call('BrainPropose', { ...idea('跨项目'), ...bad, scope: 'user' })).status, 'invalid')
+  }
+  const result = await plain.call('BrainPropose', { ...idea('提交信息用英文'), kind: 'preference', scope: 'user' })
+  assert.equal(result.status, 'pending')
+  assert.match(result.notice, /全局偏好候选/)
+  assert.deepEqual(await h.entries(), [], 'nothing lands in the project store')
+  const [entry] = h.projects.user().reviewList()
+  assert.deepEqual([entry.id, entry.status, entry.kind, entry.proposedBy, entry.alwaysOn], [result.id, 'pending', 'preference', 'agent:session:s', false])
+  assert.equal(h.changes.length, 1)
+  const commands = new BrainCommands(h.projects, h.options, async () => [])
+  const session = () => ({ sessionId: 's', role: 'direct', cwd: h.cwd })
+  const overview = await commands.overview(session)
+  assert.deepEqual([overview.status, overview.items[0].global, overview.items[0].proposedBy, overview.counts.pending], ['new', true, '对话模型', 1])
+  assert.deepEqual((await plain.call('BrainQuery', { id: entry.id })).items ?? [], [])
+  await commands.run(session, '/brain me approve ' + entry.id)
+  await commands.run(session, '/brain 记住：占位')
+  const read = await plain.call('BrainQuery', { id: entry.id.slice(0, 8) })
+  assert.equal(read.items[0].title, '提交信息用英文')
+  assert.equal((await plain.call('BrainPropose', { ...idea('提交信息用英文'), kind: 'preference', scope: 'user' })).status, 'duplicate')
+})

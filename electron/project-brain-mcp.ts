@@ -41,6 +41,7 @@ const proposeDefinition = {
     'Only for knowledge that will still matter in future sessions and is not obvious from the code or AGENTS.md; never for task progress, plans, guesses or secrets. Check BrainQuery first so you do not repeat an existing entry. ' +
     'Write title and body in the language the person uses. Cite committed files with evidence (path relative to the repository root; commit defaults to HEAD; symbol must appear in the current file). ' +
     `The proposal stays pending until the person approves it in AhaStudio, never takes effect on its own, and never counts as the person's agreement. At most ${PROPOSALS_PER_PROPOSER} of your proposals can wait at once. ` +
+    'Use scope "user" (kind preference, no evidence) for how the person likes to work in every project, such as language, tone or review habits; everything about this repository stays at project scope or narrower. ' +
     'A reply may list rejections: reasons the person gave for turning down earlier proposals. Do not propose the like again.',
   inputSchema: {
     type: 'object', additionalProperties: false, required: ['kind', 'title', 'body'],
@@ -59,7 +60,7 @@ const proposeDefinition = {
           },
         },
       },
-      scope: { type: 'string', enum: ['project', 'branch', 'task', 'platform'], default: 'project' },
+      scope: { type: 'string', enum: ['project', 'branch', 'task', 'platform', 'user'], default: 'project' },
       tags: { type: 'array', maxItems: 5, items: { type: 'string', minLength: 1, maxLength: 40 } },
     },
   },

@@ -21,7 +21,7 @@ export const brainProposeArgs = z.strictObject({
     commit: z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/).optional(),
     symbol: z.string().trim().min(1).max(200).optional(),
   })).max(5).default([]),
-  scope: z.enum(['project', 'branch', 'task', 'platform']).default('project'),
+  scope: z.enum(['project', 'branch', 'task', 'platform', 'user']).default('project'),
   tags: z.array(z.string().trim().min(1).max(40)).max(5).default([]),
 })
 
@@ -64,6 +64,11 @@ export class BrainProposals {
     if (!parsed.success) return reply('invalid', '参数无效：需要 kind、title（≤120 字）、body（≤2000 字），evidence 最多 5 条且使用仓库内相对路径。')
     const args = parsed.data
     if (args.kind === 'pointer' && !args.evidence.length) return reply('invalid', 'pointer 类型必须附带至少一条 evidence。')
+    // The person's own layer holds how they like to work, not facts about one repository.
+    const everywhere = args.scope === 'user'
+    if (everywhere && (args.kind !== 'preference' || args.evidence.length)) {
+      return reply('invalid', 'scope 为 user 时 kind 必须是 preference，且不能附带 evidence。')
+    }
     const session = resolve()
     if (this.projects.status !== 'ready') return reply('unavailable', '项目记忆当前不可写。')
     const repo = await inspectGitRepo(session.cwd)
@@ -91,7 +96,7 @@ export class BrainProposals {
         return reply('evidence', '依据核验未通过：' + (checked.issue ?? '无法核验') + '。请只引用当前分支已提交、文件存在且包含该符号的依据。')
       }
     }
-    const store = await this.projects.open(session.cwd)
+    const store = everywhere ? this.projects.user() : await this.projects.open(session.cwd)
     if (!store || store.status !== 'ready') return reply('unavailable', '项目记忆当前不可写。')
     if (!isDeepStrictEqual(resolve(), session)) return reply('unavailable', '会话或项目已变化，请重新提交。')
     const live = store.reviewList()
@@ -124,6 +129,6 @@ export class BrainProposals {
     const existing = live.find(e => e.id === id)
     if (existing) return taught('duplicate', duplicateNotice[existing.status] ?? '已有相同条目。', id)
     this.changed?.(store.id)
-    return taught('pending', '已提交为候选，等待本人在 AhaStudio 中审核。批准前不会提供给任何模型，也不代表本人同意。', id)
+    return taught('pending', (everywhere ? '已提交为全局偏好候选' : '已提交为候选') + '，等待本人在 AhaStudio 中审核。批准前不会提供给任何模型，也不代表本人同意。', id)
   }
 }
