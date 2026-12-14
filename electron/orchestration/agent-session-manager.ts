@@ -859,10 +859,12 @@ export class AgentSessionManager {
       ...(input.network !== undefined && input.network !== info.network ? { network: input.network } : {}),
     });
     settle?.(delivery.status !== 'not_accepted');
-    if (delivery.status === 'accepted') {
-      correction?.accepted();
+    if (delivery.status !== 'not_accepted') {
       if (distill) session.brainDistillAsked = true;
       if (distill || closing) this.deps.brainDistill?.closingGiven(info.id);
+    }
+    if (delivery.status === 'accepted') {
+      correction?.accepted();
       if (loadedBrain) {
         const report = exposure.report;
         const carried = report && (report.included.length || report.withheldTotal) ? { ...report, at: this.now() } : null;

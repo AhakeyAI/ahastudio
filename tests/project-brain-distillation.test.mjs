@@ -109,15 +109,16 @@ function sessions(t, dir, cwd, name, deps) {
       sink = events
       const previous = driver
       driver = {
-        provider: 'codex', alive: true, busy: false, refuse: previous?.refuse ?? false, onStart: previous?.onStart,
+        provider: 'codex', alive: true, busy: false, refuse: previous?.refuse ?? false, unknown: previous?.unknown ?? false, onStart: previous?.onStart,
         async open(input) { return this.sessionId = input.resumeSessionId ?? 'mock-' + starts.length },
-        async close() { this.alive = false },
+        async close() { if (!this.alive) return; this.closing = true; this.alive = false; events.onExit('closed') },
         redactText: value => value,
         async startTurn({ prompt, turnKey }) {
           starts.push(turnKey)
           // What the model can do before the driver reports acceptance (an MCP call from the CLI).
           this.onStart?.(prompt)
           if (this.refuse) return { status: 'not_accepted', reason: 'busy' }
+          if (this.unknown) return { status: 'unknown_acceptance', reason: 'pipe closed' }
           messages.push(prompt); this.key = turnKey; this.busy = true; return { status: 'accepted' }
         },
         async compactThread(turnKey) { starts.push(turnKey); this.key = turnKey; this.busy = true; return { status: 'accepted' } },
@@ -203,7 +204,7 @@ test('Direct: the closing check rides one person turn per context, and switching
   assert.equal(on.messages.at(-1), BRAIN_CLOSING_NOTE + '换脑后第一条')
   assert.equal(on.messages.length, settled + 1)
 
-  // A refused first turn keeps the check for the next attempt; without the tool there is nothing to ask.
+  // A refused first turn keeps the check for the next attempt; unknown acceptance on a rejoined thread does not re-send; without the tool there is nothing to ask.
   const refused = sessions(t, dir, cwd, 'refused', { brainMcp: () => true, brainDistill: new BrainDistillation() })
   await refused.start()
   refused.driver.refuse = true
@@ -211,6 +212,18 @@ test('Direct: the closing check rides one person turn per context, and switching
   refused.driver.refuse = false
   await refused.turn('重新发送的消息')
   assert.equal(refused.messages.at(-1), BRAIN_CLOSING_NOTE + '重新发送的消息')
+  await refused.turn('/compact')
+  await refused.turn('压缩简报轮', 100)
+  refused.driver.unknown = true
+  assert.equal((await refused.turn('结果未知的收尾提醒')).status, 'unknown_acceptance')
+  refused.driver.unknown = false
+  assert.equal((await refused.turn('恢复后不重发收尾提醒', 650)).status, 'accepted')
+  assert.equal(refused.messages.at(-1), '恢复后不重发收尾提醒')
+  refused.driver.unknown = true
+  assert.equal((await refused.turn('结果未知的压缩前提示')).status, 'unknown_acceptance')
+  refused.driver.unknown = false
+  assert.equal((await refused.turn('恢复后不重发压缩前提示', 680)).status, 'accepted')
+  assert.equal(refused.messages.at(-1), '恢复后不重发压缩前提示')
   const bare = sessions(t, dir, cwd, 'bare', { brainDistill: new BrainDistillation() })
   await bare.start()
   await bare.turn('第一条消息内容')
