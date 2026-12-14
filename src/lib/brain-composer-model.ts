@@ -41,12 +41,16 @@ const ACTIONS: readonly ActionSpec[] = [
   { id: 'list', label: '/brain list', description: '列出本会话生效的记忆', keywords: ['列表', '生效', '查看', 'active'], text: '/brain list', run: true, member: true },
   { id: 'list pending', label: '/brain list pending', description: '列出等你审核的候选', keywords: ['待审', '审核', '候选', 'pending', 'review'], text: '/brain list pending', run: true },
   { id: 'remember', label: '/brain 记住：…', description: '记下一条决定或约定（待审，你批准后才生效）', keywords: ['记住', '记下', '新建', '决策', '约定', 'remember', 'propose'], text: '/brain 记住：' },
+  { id: 'me', label: '/brain me', description: '列出全局偏好（对所有项目生效）', keywords: ['全局', '偏好', '所有项目', '我的', 'preference'], text: '/brain me', run: true },
+  { id: 'me remember', label: '/brain me 记住：…', description: '记下一条全局偏好（待审，你批准后对所有项目生效）', keywords: ['全局', '偏好', '习惯', '所有项目'], text: '/brain me 记住：' },
   { id: 'show', label: '/brain show', description: '查看一条记忆的详情和依据', keywords: ['查看', '详情', '依据'], text: '/brain show ', member: true, hint: '选择条目' },
   { id: 'approve', label: '/brain approve', description: '批准一条待审候选', keywords: ['批准', '通过', '同意'], text: '/brain approve ', hint: '选择条目' },
   { id: 'reject', label: '/brain reject', description: '驳回一条待审候选', keywords: ['驳回', '拒绝'], text: '/brain reject ', hint: '选择条目' },
   { id: 'revoke', label: '/brain revoke', description: '撤销一条已生效的记忆', keywords: ['撤销', '删除', '作废'], text: '/brain revoke ', hint: '选择条目' },
   { id: 'edit', label: '/brain edit', description: '修改正文，会带出当前内容', keywords: ['修改', '编辑', '正文', '更正'], text: '/brain edit ', hint: '选择条目' },
   { id: 'retitle', label: '/brain retitle', description: '修改标题，会带出当前标题', keywords: ['标题', '改名'], text: '/brain retitle ', hint: '选择条目' },
+  { id: 'rewrite', label: '/brain rewrite', description: '同时修改标题和正文：新标题 | 新正文', keywords: ['改写', '修改', '标题', '正文'], text: '/brain rewrite ', hint: '选择条目' },
+  { id: 'global', label: '/brain global', description: '把一条项目记忆复制为待审的全局偏好', keywords: ['全局', '偏好', '所有项目', '提升'], text: '/brain global ', hint: '选择条目' },
   { id: 'scope', label: '/brain scope', description: '调整适用范围：分支、平台、任务', keywords: ['范围', '分支', '平台', '任务'], text: '/brain scope ', hint: '选择条目' },
   { id: 'rank', label: '/brain rank', description: '调整硬约束、常驻和优先级', keywords: ['优先级', '硬约束', '常驻', '排序'], text: '/brain rank ', hint: '选择条目' },
   { id: 'verify', label: '/brain verify', description: '依据文件变了：以当前文件为新的核验基线', keywords: ['核验', '基线', '复核', '依据'], text: '/brain verify ', hint: '选择条目' },
@@ -59,9 +63,9 @@ const ACTIONS: readonly ActionSpec[] = [
   { id: 'projects', label: '/brain projects', description: '查看本机绑定的项目', keywords: ['项目', '绑定'], text: '/brain projects', run: true },
   { id: 'help', label: '/brain help', description: '查看全部写法', keywords: ['帮助', '用法', '说明'], text: '/brain help', run: true, member: true },
 ];
-const RUNNABLE = new Set(['list', 'help', 'seed', 'projects', 'retry', 'recover']);
+const RUNNABLE = new Set(['list', 'help', 'seed', 'projects', 'retry', 'recover', 'me']);
 const ENTRY_ACTIONS = new Set(['show', 'history', 'quote', 'approve', 'reject', 'revoke', 'verify', 'edit', 'retitle',
-  'scope', 'rank', 'purge', 'batch']);
+  'scope', 'rank', 'purge', 'batch', 'rewrite', 'global']);
 const MEMBER_ENTRY_ACTIONS = new Set(['show']);
 const REMEMBER = /^(?:记住|记下|remember\b)/iu;
 const MAX_ENTRIES = 30;
@@ -124,6 +128,7 @@ function entryText(action: string, pick: BrainPick) {
   switch (action) {
     case 'edit': return '/brain edit ' + ref + ' ' + (pick.body ?? '');
     case 'retitle': return '/brain retitle ' + ref + ' ' + pick.title;
+    case 'rewrite': return '/brain rewrite ' + ref + ' ' + pick.title + ' | ' + (pick.body ?? '');
     case 'scope': return '/brain scope ' + ref + ' ' + (pick.scopeArgs ?? 'project');
     case 'rank': return '/brain rank ' + ref + ' ' + (pick.rankArgs ?? '0 0 0');
     case 'approve': case 'reject': case 'revoke': case 'verify': return '/brain ' + action + ' ' + ref;
@@ -135,7 +140,9 @@ function eligibleFor(action: string, pick: BrainPick) {
   switch (action) {
     case 'approve': case 'reject': return pick.status === 'pending';
     case 'quote': return pick.status === 'confirmed' && pick.active;
-    case 'revoke': case 'verify': case 'edit': case 'retitle': case 'scope': case 'rank': return pick.status === 'confirmed';
+    case 'revoke': case 'verify': case 'edit': case 'retitle': case 'rewrite': case 'scope': case 'rank': return pick.status === 'confirmed';
+    // Only project-wide entries can follow the person elsewhere; the host also refuses ones tied to code.
+    case 'global': return pick.status === 'confirmed' && (pick.scopeArgs ?? 'project') === 'project';
     default: return true;
   }
 }

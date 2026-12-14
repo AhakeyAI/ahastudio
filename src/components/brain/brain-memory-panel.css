@@ -78,3 +78,14 @@
 .bmp-reject button { height: 26px; padding: 0 10px; border: 1px solid var(--workspace-line); border-radius: 6px; background: transparent; color: var(--workspace-ink); font-size: 12px; cursor: pointer; }
 .bmp-reject button:disabled { opacity: .5; cursor: default; }
 .bmp-reject small { flex-basis: 100%; color: var(--workspace-muted); }
+.bmp-group { display: flex; flex-direction: column; gap: 2px; }
+.bmp-group-head { display: flex; align-items: center; gap: 6px; margin: 4px 0 2px; padding: 0 10px; font-size: 11px; font-weight: 600; color: var(--workspace-muted); }
+.bmp-group-head span { font-weight: 500; font-variant-numeric: tabular-nums; opacity: 0.8; }
+.bmp-advanced > summary { cursor: pointer; padding: 4px 2px; color: var(--workspace-muted); font-size: 11.5px; }
+.bmp-advanced > summary:hover { color: var(--workspace-ink-strong); }
+.bmp-advanced[open] > summary { margin-bottom: 4px; }
+.bmp-form-foot { gap: 6px; }
+.bmp-check { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; color: var(--workspace-ink); }
+.bmp-intro-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px; margin-top: 8px; }
+.bmp-intro-actions button { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; color: var(--workspace-ink); background: var(--workspace-bg); border: 1px solid var(--workspace-line); border-radius: 6px; padding: 4px 10px; font-size: 12px; }
+.bmp-intro-actions button:hover:not(:disabled) { color: var(--workspace-ink-strong); border-color: currentColor; }

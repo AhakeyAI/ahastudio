@@ -52,6 +52,14 @@ export function brainUsageText(item: BrainOverviewItem, now: number): string | n
   ].filter(Boolean).join(' · ');
 }
 
+/** List rows under their layer: the person's cross-project preferences first, then this project. One group gets no heading. */
+export function groupBrainItems(items: readonly BrainOverviewItem[]): { heading: string | null; items: BrainOverviewItem[] }[] {
+  const everywhere = items.filter((item) => item.global);
+  const local = items.filter((item) => !item.global);
+  if (!everywhere.length || !local.length) return items.length ? [{ heading: everywhere.length ? '全局偏好 · 所有项目' : null, items: [...items] }] : [];
+  return [{ heading: '全局偏好 · 所有项目', items: everywhere }, { heading: '本项目', items: local }];
+}
+
 /** Tab badge: entries waiting on the person (pending plus needs-review). */
 export function brainBadge(overview: BrainOverview | null): { count: number; warn: boolean } | null {
   if (!overview) return null;
@@ -122,18 +130,29 @@ function quickActions(item: BrainOverviewItem): BrainNotice['quick'] {
 type Built = { ok: true; command: string } | { ok: false; error: string };
 const oneLine = (text: string) => text.replace(/\s+/g, ' ').trim();
 
-export function proposeCommand(title: string, body: string): Built {
+export function proposeCommand(title: string, body: string, everywhere = false): Built {
   const head = oneLine(title);
   const reason = body.trim();
   if (!head) return { ok: false, error: '请填写标题。' };
   if (head.includes('|')) return { ok: false, error: '标题不能包含 | 符号。' };
   if (head.length > 200) return { ok: false, error: '标题限 200 字。' };
   if (reason.length > 8192) return { ok: false, error: '正文限 8192 字。' };
-  return { ok: true, command: reason ? `/brain propose ${head} | ${reason}` : `/brain propose ${head}` };
+  // A preference for every project goes to the person's own layer.
+  const base = everywhere ? '/brain me propose' : '/brain propose';
+  return { ok: true, command: reason ? `${base} ${head} | ${reason}` : `${base} ${head}` };
 }
 
 /** Approves a candidate, carrying only the wording the person changed; `prefix` is `/brain` or `/brain me`. */
 export function approveCommand(prefix: string, ref: string, original: { title: string; body: string }, title: string, body: string): Built {
+  return wordingCommand(`${prefix} approve ${ref}`, original, title, body, true);
+}
+
+/** One revision for whatever the person changed in a confirmed entry's title and body. */
+export function rewriteCommand(prefix: string, ref: string, original: { title: string; body: string }, title: string, body: string): Built {
+  return wordingCommand(`${prefix} rewrite ${ref}`, original, title, body, false);
+}
+
+function wordingCommand(base: string, original: { title: string; body: string }, title: string, body: string, allowUnchanged: boolean): Built {
   const head = oneLine(title);
   const text = body.trim();
   if (!head) return { ok: false, error: '标题不能为空。' };
@@ -143,8 +162,8 @@ export function approveCommand(prefix: string, ref: string, original: { title: s
   if (text.length > 8192) return { ok: false, error: '正文限 8192 字。' };
   const newTitle = head === oneLine(original.title) ? '' : head;
   const newBody = text === original.body.trim() ? '' : text;
-  if (!newTitle && !newBody) return { ok: true, command: `${prefix} approve ${ref}` };
-  return { ok: true, command: `${prefix} approve ${ref} ${newTitle} | ${newBody}`.replace(/ {2}/g, ' ').trimEnd() };
+  if (!newTitle && !newBody) return allowUnchanged ? { ok: true, command: base } : { ok: false, error: '没有改动。' };
+  return { ok: true, command: `${base} ${newTitle} | ${newBody}`.replace(/ {2}/g, ' ').trimEnd() };
 }
 
 /** Rejecting with a reason teaches the proposing model; without one it is a plain rejection. */

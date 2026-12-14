@@ -89,7 +89,7 @@ export const change = z.discriminatedUnion('action', [
   target.extend({ action: z.literal('approve'), title: label.optional(), body: body.optional() }),
   // Why the person turned a candidate down. Model proposers see it, so they stop proposing the like.
   target.extend({ action: z.literal('reject'), reason: label.optional() }),
-  target.extend({ action: z.literal('edit'), body }),
+  target.extend({ action: z.literal('edit'), body, title: label.optional() }),
   target.extend({ action: z.literal('retitle'), title: label }),
   target.extend({ action: z.literal('scope'), scope }),
   target.extend({ action: z.literal('verify'), digests: z.array(z.string().regex(/^[0-9a-f]{64}$/)).min(1).max(20) }),

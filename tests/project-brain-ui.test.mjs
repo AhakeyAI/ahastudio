@@ -270,3 +270,34 @@ test('renderer: one candidate is settled from the notice, and the panel approves
   assert.deepEqual(approve('新标题', '新正文', '/brain me'), { ok: true, command: '/brain me approve abc@r1 新标题 | 新正文' })
   for (const [title, body] of [['', '正文'], ['a|b', '正文'], ['标题', ' '], ['x'.repeat(201), '正文']]) assert.equal(approve(title, body).ok, false)
 })
+
+test('renderer: panel groups the person\'s own layer, saves wording as one revision and offers global entries', async t => {
+  const m = await loadModel(t, 'brain-panel-model')
+  const row = (id, global) => ({ card: { id, title: id }, ...(global ? { global: true } : {}) })
+  assert.deepEqual(m.groupBrainItems([]), [])
+  assert.deepEqual(m.groupBrainItems([row('a'), row('b')]).map(g => [g.heading, g.items.length]), [[null, 2]])
+  assert.deepEqual(m.groupBrainItems([row('g', true)]).map(g => g.heading), ['全局偏好 · 所有项目'])
+  assert.deepEqual(m.groupBrainItems([row('a'), row('g', true), row('b')]).map(g => [g.heading, g.items.map(i => i.card.id)]),
+    [['全局偏好 · 所有项目', ['g']], ['本项目', ['a', 'b']]])
+
+  const original = { title: '标题', body: '正文' }
+  assert.deepEqual(m.rewriteCommand('/brain', 'abc@r2', original, '新标题', '新正文'), { ok: true, command: '/brain rewrite abc@r2 新标题 | 新正文' })
+  assert.deepEqual(m.rewriteCommand('/brain me', 'abc@r2', original, '标题', '新正文'), { ok: true, command: '/brain me rewrite abc@r2 | 新正文' })
+  assert.deepEqual(m.rewriteCommand('/brain', 'abc@r2', original, '新标题', '正文'), { ok: true, command: '/brain rewrite abc@r2 新标题 |' })
+  assert.deepEqual(m.rewriteCommand('/brain', 'abc@r2', original, '标题', '正文'), { ok: false, error: '没有改动。' })
+  assert.deepEqual(m.proposeCommand('回答用中文', '', true), { ok: true, command: '/brain me propose 回答用中文' })
+  assert.deepEqual(m.proposeCommand('回答用中文', '个人习惯', true), { ok: true, command: '/brain me propose 回答用中文 | 个人习惯' })
+
+  const { brainMenu } = await loadModel(t, 'brain-composer-model')
+  const labels = draft => brainMenu(draft, [])?.items.map(i => i.label) ?? []
+  assert.deepEqual(labels('/brain me').slice(0, 2), ['/brain me', '/brain me 记住：…'])
+  assert.ok(labels('/brain 全局').includes('/brain global'))
+  assert.ok(labels('/brain rew').includes('/brain rewrite'))
+  const picks = [
+    { id: 'p1', short: 'p1', revision: 2, title: '项目范围', status: 'confirmed', statusLabel: '已确认', active: true, scope: '整个项目', body: '正文', scopeArgs: 'project' },
+    { id: 'p2', short: 'p2', revision: 2, title: '分支范围', status: 'confirmed', statusLabel: '已确认', active: true, scope: '仅 main 分支', scopeArgs: 'branch=main' },
+    { id: 'p3', short: 'p3', revision: 1, title: '待审', status: 'pending', statusLabel: '待审', active: false, scope: '整个项目' },
+  ]
+  assert.deepEqual(brainMenu('/brain global ', picks).items.map(i => i.text), ['/brain global p1'])
+  assert.deepEqual(brainMenu('/brain rewrite ', picks).items.map(i => i.text), ['/brain rewrite p1@r2 项目范围 | 正文', '/brain rewrite p2@r2 分支范围 | '])
+})

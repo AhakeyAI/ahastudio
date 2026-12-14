@@ -30,6 +30,7 @@ const usages: Record<string, { error: string; fill: string }> = {
   verify: { error: '请写已确认条目的短 ID，例如 /brain verify 1a2b3c4d。', fill: '/brain verify ' },
   edit: { error: '写法：/brain edit <条目> <新正文>。从列表选择条目会自动带出当前正文。', fill: '/brain edit ' },
   retitle: { error: '写法：/brain retitle <条目> <新标题>。', fill: '/brain retitle ' },
+  rewrite: { error: '写法：/brain rewrite <条目> <新标题> | <新正文>，| 的任一侧可以留空。', fill: '/brain rewrite ' },
   scope: { error: '写法：/brain scope <条目> project，或 branch=main platform=windows task=TASK-1。', fill: '/brain scope ' },
   rank: { error: '写法：/brain rank <条目> <硬约束 0/1> <常驻 0/1> <优先级 0–100>，例如 1 0 80。', fill: '/brain rank ' },
   batch: { error: '请写批次短 ID，例如 /brain batch 1a2b3c4d。可用 /brain list pending 查找。', fill: '/brain batch ' },
