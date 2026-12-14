@@ -97,7 +97,8 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   - Security, placement & settings: `permission-policy.ts` (worktree-confined read-only command
     whitelist, `confinedWriteProblem` for allowlisted file edits, unattended guidance, secret-redacted
     audit summaries), `mcp-tool-permissions.ts`, `worker-worktree-placement.ts`,
-    `orchestration-settings.ts` (`swarmAutoTeam`, `swarmAutoCleanup`, `workstreamsEnabled`),
+    `orchestration-settings.ts` (`swarmAutoTeam`, `swarmAutoCleanup`, `workstreamsEnabled`,
+    `brainChangeProposals`),
     `orchestration-types.ts`.
   - Companion headless kernels also live in `electron/agent-drivers/` (Claude, ACP, Pi drivers,
     capabilities, secret redaction), `electron/persistence/` (`AtomicSnapshotWriter`,
@@ -155,7 +156,9 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   ranking ties and the idle queue. The person's cross-project preferences live in the reserved store
   `USER_LAYER_ID` (`/brain me …`, `/brain global <id>`, `BrainPropose` `scope: "user"`, `/brain me export|import`).
   `/brain irrelevant <id>` records the person's negative signal in the same sidecar; a conversation at 60% context
-  occupancy gets one `BRAIN_DISTILL_NOTE` asking it to propose what it learned. Contract:
+  occupancy gets one `BRAIN_DISTILL_NOTE` asking it to propose what it learned. With `brainChangeProposals` on (default
+  off), `BrainPropose` `action: "update"` files a change proposal to a confirmed entry (schema 2 `proposals[]` in the
+  same `brain.json`); the person settles it with `/brain show|approve|reject` or the panel's before/after diff. Contract:
   `docs/project-brain-query.md`. Tests: `tests/project-brain*.test.mjs`.
   Visual harness: `screenshot/brain-preview.html` (mocked bridge, `?view=list|pending|detail|notice&w=340`)
   with `ASV_URL` / `ASV_SHOTS` pointing `screenshot/capture.cjs` at it; its CSS imports must match `src/main.tsx`.

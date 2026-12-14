@@ -1,6 +1,7 @@
 // Pure logic for the right-panel project memory tool. Every write is a /brain command string that
 // goes through the same IPC and identity checks as a command the person types in a conversation.
-import type { BrainOverview, BrainOverviewItem } from '../types';
+import type { BrainChangeCard, BrainOverview, BrainOverviewChange, BrainOverviewItem } from '../types';
+import type { DiffLine } from './git-panel-model';
 
 export type BrainFilter = 'active' | 'pending' | 'review' | 'idle' | 'all';
 
@@ -37,6 +38,26 @@ export function filterBrainItems(items: readonly BrainOverviewItem[], filter: Br
     const haystack = [card.title, card.body ?? '', card.short, card.scope, card.kind, ...card.tags].join('\n').toLowerCase();
     return terms.every((term) => haystack.includes(term));
   });
+}
+
+/**
+ * Change proposals belong to the pending queue: they wait on the person like new candidates do. A search
+ * shows matching ones under any filter, so looking an entry up never hides a change waiting on it.
+ */
+export function filterBrainChanges(changes: readonly BrainOverviewChange[] | undefined, filter: BrainFilter, query: string): BrainOverviewChange[] {
+  const terms = query.toLowerCase().split(/\s+/).filter(Boolean);
+  if (!changes?.length || (filter !== 'pending' && !terms.length)) return [];
+  return changes.filter(({ change }) => {
+    if (!terms.length) return true;
+    const haystack = [change.target.title, change.short, change.target.short, change.reason ?? '',
+      change.before?.title ?? '', change.before?.body ?? '', change.after?.title ?? '', change.after?.body ?? ''].join('\n').toLowerCase();
+    return terms.every((term) => haystack.includes(term));
+  });
+}
+
+/** The proposing model's name, without the "模型提议 · " prefix the host puts on every change card. */
+export function changeProposer(change: BrainChangeCard): string {
+  return change.source.replace(/^模型提议 · /, '');
 }
 
 /** "提供 3 次 · 读取 1 次 · 最近 5 天前": how models have used one entry; null when never. */
@@ -77,7 +98,7 @@ export function brainBadgeTitle(overview: BrainOverview | null): string {
 
 /** A nudge above the composer: new model candidates to review, or active memory whose code moved. */
 export interface BrainNotice {
-  kind: 'proposals' | 'review';
+  kind: 'proposals' | 'changes' | 'review';
   /** Entries this notice covers; dismissing hides it until an entry outside this set appears. */
   keys: string[];
   title: string;
@@ -106,6 +127,19 @@ export function brainNotices(overview: BrainOverview | null, dismissed: Readonly
       filter: 'pending',
       ...(proposals.length === 1 ? { entryId: proposals[0]!.card.id } : {}),
       ...(quick ? { quick, action: '查看全文' } : { action: '去审核' }),
+    });
+  }
+  // Changes to confirmed memory are only announced: the person decides after seeing the before and after.
+  const changes = (overview.changes ?? []).filter((row) => row.change.status === 'pending').map((row) => row.change);
+  const changeKey = (change: BrainChangeCard) => `${change.id}@r${change.revision}`;
+  if (changes.some((change) => !dismissed.has(changeKey(change)))) {
+    const by = [...new Set(changes.map(changeProposer))];
+    notices.push({
+      kind: 'changes', keys: changes.map(changeKey),
+      title: `${by.length === 1 ? by[0] + ' ' : '模型'}建议修改 ${changes.length} 条已确认记忆`,
+      detail: `${quoted(changes.slice(0, 2).map((change) => change.target.title), changes.length)} · 你采纳前原条目保持不变`,
+      action: '查看变更', filter: 'pending',
+      ...(changes.length === 1 ? { entryId: changes[0]!.id } : {}),
     });
   }
   const review = overview.items.filter((item) => item.review);
@@ -221,4 +255,63 @@ export function scopeCommand(ref: string, draft: BrainScopeDraft): Built {
 export function rankCommand(ref: string, hardConstraint: boolean, alwaysOn: boolean, priority: number): Built {
   if (!Number.isInteger(priority) || priority < 0 || priority > 100) return { ok: false, error: '优先级为 0–100 的整数。' };
   return { ok: true, command: `/brain rank ${ref} ${hardConstraint ? 1 : 0} ${alwaysOn ? 1 : 0} ${priority}` };
+}
+
+type Wording = { title: string; body: string };
+
+/**
+ * Before/after rows for one change proposal: a title section and a body section, each a line diff,
+ * in the shape the shared diff renderer draws.
+ */
+export function brainChangeRows(before: Wording, after: Wording): DiffLine[] {
+  const rows: DiffLine[] = [];
+  const section = (heading: string, old: string[], next: string[]) => {
+    rows.push({ kind: 'hunk', text: heading, oldLine: null, newLine: null });
+    let oldLine = 0;
+    let newLine = 0;
+    for (const [kind, text] of lineDiff(old, next)) {
+      if (kind !== 'add') oldLine++;
+      if (kind !== 'del') newLine++;
+      rows.push({ kind, text, oldLine: kind === 'add' ? null : oldLine, newLine: kind === 'del' ? null : newLine });
+    }
+  };
+  section('标题', [before.title], [after.title]);
+  const lines = (text: string) => text.replace(/\r\n/g, '\n').split('\n');
+  section('正文', lines(before.body), lines(after.body));
+  return rows;
+}
+
+// Past this many cells the middle is shown as removed then added instead of aligned.
+const LCS_LIMIT = 250_000;
+
+function lineDiff(a: readonly string[], b: readonly string[]): Array<['context' | 'del' | 'add', string]> {
+  let start = 0;
+  while (start < a.length && start < b.length && a[start] === b[start]) start++;
+  let endA = a.length;
+  let endB = b.length;
+  while (endA > start && endB > start && a[endA - 1] === b[endB - 1]) { endA--; endB--; }
+  const out: Array<['context' | 'del' | 'add', string]> = a.slice(0, start).map((line) => ['context', line]);
+  const midA = a.slice(start, endA);
+  const midB = b.slice(start, endB);
+  if (midA.length * midB.length > LCS_LIMIT) {
+    midA.forEach((line) => out.push(['del', line]));
+    midB.forEach((line) => out.push(['add', line]));
+  } else {
+    // lengths[i][j]: longest common subsequence of midA[i..] and midB[j..].
+    const lengths = Array.from({ length: midA.length + 1 }, () => new Array<number>(midB.length + 1).fill(0));
+    for (let i = midA.length - 1; i >= 0; i--) {
+      for (let j = midB.length - 1; j >= 0; j--) {
+        lengths[i]![j] = midA[i] === midB[j] ? lengths[i + 1]![j + 1]! + 1 : Math.max(lengths[i + 1]![j]!, lengths[i]![j + 1]!);
+      }
+    }
+    let i = 0;
+    let j = 0;
+    while (i < midA.length || j < midB.length) {
+      if (i < midA.length && j < midB.length && midA[i] === midB[j]) { out.push(['context', midA[i]!]); i++; j++; }
+      else if (j >= midB.length || (i < midA.length && lengths[i + 1]![j]! >= lengths[i]![j + 1]!)) out.push(['del', midA[i++]!]);
+      else out.push(['add', midB[j++]!]);
+    }
+  }
+  a.slice(endA).forEach((line) => out.push(['context', line]));
+  return out;
 }

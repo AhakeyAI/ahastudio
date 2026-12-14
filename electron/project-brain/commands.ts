@@ -4,14 +4,15 @@ import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
 import { inspectGitRepo } from '../git/git-service.js'
 import { type BrainOptions, type Submission } from './authority.js'
-import { card, closestAction, editActions, rankArgs, rememberParts, scopeArgs, scopeText, statusName,
-  type BrainAction, type BrainCard, type BrainPick } from './cards.js'
+import { card, changeCard, closestAction, editActions, rankArgs, rememberParts, scopeArgs, scopeText, statusName,
+  type BrainAction, type BrainCard, type BrainChangeCard, type BrainPick } from './cards.js'
 import { captureBaseline, collectSeeds, resolveHead, verifyEvidence, type EvidenceResult, type TaskFact } from './evidence.js'
 import { applies, assertClean, platformName, USER_LAYER_ID, type Entry, type HighImpact, type Scope } from './model.js'
 import { BrainProjects } from './projects.js'
 import { fingerprint } from './snapshot.js'
+import type { BrainStore, ChangeView } from './store.js'
 
-export type { BrainAction, BrainCard, BrainPick } from './cards.js'
+export type { BrainAction, BrainCard, BrainChangeCard, BrainPick } from './cards.js'
 export interface BrainSession {
   sessionId: string
   role: 'direct' | 'orchestrator' | 'member'
@@ -47,12 +48,16 @@ export interface BrainOverviewItem {
     priority: number
   }
 }
+/** A waiting change proposal in the memory panel. Stale ones stay listed until the next write settles them. */
+export interface BrainOverviewChange { change: BrainChangeCard; actions: BrainAction[] }
 export interface BrainOverview {
   /** `new`: this repository has no memory yet; the first proposal registers it. */
   status: 'ready' | 'isolated' | 'new'
   notice?: string
+  /** `pending` counts candidates and change proposals that can still be approved. */
   counts: { active: number; pending: number; review: number; idle: number; all: number }
   items: BrainOverviewItem[]
+  changes?: BrainOverviewChange[]
 }
 const OVERVIEW_LIMIT = 200
 // `text` stays the complete plain-text receipt. When a receipt carries cards, the renderer shows
@@ -68,6 +73,8 @@ export interface BrainReceipt {
   edits?: BrainAction[]
   confirm?: string
   cleared?: boolean
+  /** A change proposal to one confirmed entry, shown as its target before and after. */
+  change?: BrainChangeCard
   /** Text the person may want on the clipboard, e.g. exported preferences. Local only. */
   copy?: string
 }
@@ -84,6 +91,7 @@ const help = [
   '/brain rewrite <id> <新标题> | <新正文> · 一次修订同时改标题和正文；| 的任一侧留空表示保留原文',
   '/brain approve|reject|revoke|verify <id> · /brain edit <id> <新正文>',
   '/brain approve <id> <新标题> | <新正文> · 改后批准；| 的任一侧留空表示保留原文',
+  '模型对已确认记忆的修改建议同样用 /brain show|approve|reject <建议 ID> 查看、采纳或驳回；@r<修订号> 指卡片上的目标修订',
   '/brain reject <id> <原因> · 驳回并说明原因（限 200 字），模型之后提议时会看到，从而少提同类候选',
   '/brain scope <id> project 或 branch=main platform=win32 task=TASK-1（平台可写 win32/windows、darwin/mac、linux）',
   '/brain rank <id> <硬约束 0/1> <常驻 0/1> <优先级 0–100>',
@@ -237,6 +245,44 @@ function entryActions(e: Entry, active: boolean, state?: EvidenceResult['state']
     ...(!e.evidenceRefs.length && !Object.keys(e.scope).length ? [{ label: '设为全局偏好…', command: '/brain global ' + e.id }] : []),
   ]
 }
+/** The card of one change proposal, or undefined once its target is gone. */
+export function changeRow(store: BrainStore, c: ChangeView, short: Short, evidence?: EvidenceResult): BrainChangeCard | undefined {
+  const p = c.proposal
+  const base = p.targets[0]!
+  const history = store.history(base.id)
+  const latest = history.at(-1)
+  if (!latest) return undefined
+  if (p.status === 'pending' && c.view?.state === 'ready') {
+    const t = c.view.target
+    return changeCard(p, short, { target: t, revision: t.revision, before: t,
+      after: { title: p.patch!.title ?? t.title, body: p.patch!.body ?? t.body }, ...(evidence ? { evidence } : {}) })
+  }
+  if (p.status === 'applied') {
+    const at = p.decision!.revision!
+    return changeCard(p, short, { target: latest, revision: at, before: history.find(e => e.revision === at - 1),
+      after: history.find(e => e.revision === at) })
+  }
+  // Not yet settled on disk: a read shows what the next write will record.
+  const stale = p.status === 'pending' && c.view?.state === 'stale' ? c.view : undefined
+  return changeCard(stale ? { ...p, status: 'stale' } : p, short, { target: latest, revision: base.revision,
+    before: history.find(e => e.revision === base.revision),
+    ...(stale ? { note: '已过期：' + stale.why } : p.status === 'stale' ? { note: '已过期：目标在建议提交后被修改、撤销或设为特殊规则' } : {}) })
+}
+function changeText(c: BrainChangeCard) {
+  return ['修改建议 · ' + c.target.title, c.short + ' · ' + c.statusLabel + ' · 目标 ' + c.target.short + '@r' + c.revision,
+    ...(c.before && c.after ? ['原标题：' + c.before.title, '新标题：' + c.after.title, '原正文：' + c.before.body, '新正文：' + c.after.body] : []),
+    ...(c.reason ? ['理由：' + c.reason] : []), c.basis + ' · ' + c.source, ...(c.note ? [c.note] : [])].join('\n')
+}
+function changeActions(c: BrainChangeCard): BrainAction[] {
+  if (c.status !== 'pending') return [{ label: '查看原条目', command: '/brain show ' + c.target.id }]
+  const ref = c.id + '@r' + c.revision
+  return [
+    ...(c.evidence?.state === 'verified' || !c.target.refs.length ? [{ label: '采纳', command: '/brain approve ' + ref }] : []),
+    { label: '驳回', command: '/brain reject ' + ref, confirm: '确认驳回' },
+    { label: '查看原条目', command: '/brain show ' + c.target.id },
+  ]
+}
+
 function safeReceipt(receipt: BrainReceipt, options: BrainOptions) {
   assertClean(receipt, options.secrets())
   return receipt
@@ -336,7 +382,7 @@ export class BrainCommands {
     const context = sessionScope(session, repo.branch ?? undefined)
     const active = new Set(store.eligible(context).map(e => e.id))
     const all = store.reviewList()
-    const short = shortener(all.map(e => e.id))
+    const short = shortener([...all.map(e => e.id), ...store.changes().map(c => c.proposal.proposalId)])
     const batchShort = shortener([...new Set(all.flatMap(e => e.status === 'pending' && e.batchId ? [e.batchId] : []))])
     const facts = await this.tasks(session, repo.commonDir)
     const head = await resolveHead(repo.rootPath)
@@ -363,6 +409,13 @@ export class BrainCommands {
         } } : {}),
       })
     }
+    const changes: BrainOverviewChange[] = []
+    for (const c of store.changes().filter(row => row.proposal.status === 'pending').reverse()) {
+      const target = c.view?.state === 'ready' ? c.view.target : undefined
+      const evidence = target?.evidenceRefs.length ? await this.panelEvidence(repo.rootPath, target, facts, head) : undefined
+      const shown = changeRow(store, c, short, evidence)
+      if (shown) changes.push({ change: shown, actions: changeActions(shown) })
+    }
     current()
     if (await projects.open(session.cwd, false) !== store) throw new Error('brain_context_changed')
     const overview: BrainOverview = {
@@ -370,13 +423,14 @@ export class BrainCommands {
       ...(store.status === 'isolated' ? { notice: '备份隔离中，记忆暂不生效。可在对话中用 /brain recover 审核。' } : {}),
       counts: {
         active: all.filter(e => active.has(e.id)).length + on,
-        pending: all.filter(e => e.status === 'pending').length + waiting,
+        pending: all.filter(e => e.status === 'pending').length + waiting + changes.filter(row => row.change.status === 'pending').length,
         review: items.filter(item => item.review).length,
         idle: items.filter(item => item.idle).length,
         all: all.length + everywhere.length,
       },
       // The person's own layer first: it applies whatever the project.
       items: [...everywhere, ...items],
+      ...(changes.length ? { changes } : {}),
     }
     assertClean(overview, this.options.secrets())
     return overview
@@ -504,7 +558,23 @@ export class BrainCommands {
       current()
     }
     const allIds = () => store.reviewList().map(e => e.id)
-    const names = () => shortener(allIds())
+    // Change proposals share the ID space of /brain show, approve and reject; the person's layer has none.
+    const changeIds = () => member ? [] : store.changes().map(c => c.proposal.proposalId)
+    const names = () => shortener([...allIds(), ...changeIds()])
+    const targetEvidence = async (c: ChangeView) => c.view?.state === 'ready' && c.view.target.evidenceRefs.length
+      ? verifyEvidence(repo.rootPath!, c.view.target, await tasks()) : undefined
+    const showChange = async (id: string) => {
+      const c = store.changes().find(row => row.proposal.proposalId === id)!
+      const evidence = await targetEvidence(c)
+      await ensureBound()
+      const fresh = store.changes().find(row => row.proposal.proposalId === id)
+      if (!fresh || !isDeepStrictEqual(fresh, c)) throw new Error('brain_stale')
+      const shown = changeRow(store, c, names(), evidence)
+      if (!shown) throw new Error('brain_missing')
+      const edits: BrainAction[] = shown.status === 'pending' && shown.after && changeActions(shown).some(a => a.label === '采纳')
+        ? [{ label: '改后采纳', command: '/brain approve ' + shown.short + '@r' + shown.revision + ' ' + shown.after.title + ' | ' + shown.after.body, fill: true }] : []
+      return receipt(changeText(shown), { notice: '', change: shown, actions: changeActions(shown), ...(edits.length ? { edits } : {}) })
+    }
     const visibleIds = () => member ? store.eligible(context).map(e => e.id) : allIds()
     const batchIds = () => store.reviewList().flatMap(e => e.status === 'pending' && e.batchId ? [e.batchId] : [])
     const batch = (id: string) => {
@@ -556,6 +626,12 @@ export class BrainCommands {
         lines.push({ text: summary(e, short), card: card(e, short, { body: false }), actions: [showAction(e.id),
           ...(!member && e.batchId && e.status === 'pending' ? [{ label: '打开批次', command: '/brain batch ' + e.batchId }] : [])] })
       }
+      if (!member && args === 'pending') {
+        for (const c of store.changes().filter(row => row.proposal.status === 'pending')) {
+          const shown = changeRow(store, c, short)
+          if (shown) lines.push({ text: changeText(shown), actions: [showAction(shown.id)] })
+        }
+      }
       if (member) {
         await ensureBound()
         if (revision !== store.revision || store.status !== 'ready') throw new Error('brain_stale')
@@ -569,6 +645,10 @@ export class BrainCommands {
       const remember = !member && action === 'search' && !lines.length
         ? { actions: [{ label: '记住这句话', command: '/brain 记住：' + args, fill: true as const }] } : undefined
       return receipt(notice, lines.length ? { notice, rows: lines } : remember)
+    }
+    if (action === 'show' && !member && changeIds().length) {
+      const id = resolveBrainId(args, [...allIds(), ...changeIds()])
+      if (changeIds().includes(id)) return showChange(id)
     }
     if (action === 'history' || action === 'show' || action === 'quote') {
       const id = resolveBrainId(args, visibleIds(), member)
@@ -695,9 +775,48 @@ export class BrainCommands {
       return receipt(notice, { notice, actions: [{ label: '查看待审', command: '/brain list pending' },
         ...(added > 1 ? [{ label: '整批批准…', command: '/brain approve all' }] : [])] })
     }
+    // The person's decision on a change proposal. Accepting writes the target's next revision.
+    const decideChange = async (proposalId: string, revision: number | undefined, text: string) => {
+      const c = store.changes().find(row => row.proposal.proposalId === proposalId)!
+      if (c.proposal.status === 'stale' || c.view?.state === 'stale') throw new Error('brain_change_stale')
+      if (c.proposal.status !== 'pending' || c.view?.state !== 'ready') throw new Error('brain_change_decided')
+      const target = c.view.target
+      if ((revision ?? target.revision) !== target.revision) throw new Error('brain_stale')
+      const decision = { proposalId, revision: target.revision }
+      if (action === 'reject') {
+        if (text.length > 200) throw new Error('brain_invalid_change')
+        store.decideChange(user, { ...decision, accept: false, ...(text ? { reason: text } : {}) })
+        const decided = store.changes().find(row => row.proposal.proposalId === proposalId)
+        const shown = decided && changeRow(store, decided, names())
+        const notice = '已驳回修改建议 · 原条目不变' + (text ? ' · 原因会在模型之后提议时提供给它' : '')
+        return receipt(notice, { notice, actions: [showAction(target.id)], ...(shown ? { change: shown } : {}) })
+      }
+      let wording: { title?: string; body?: string } = {}
+      if (text) {
+        const split = text.indexOf('|')
+        if (split < 0) return usage()
+        const title = text.slice(0, split).trim()
+        const body = text.slice(split + 1).trim()
+        if (!title && !body) return usage()
+        wording = { ...(title ? { title } : {}), ...(body ? { body } : {}) }
+      }
+      // The person approves what the target says now, so its evidence must still hold.
+      const evidence = await targetEvidence(c)
+      if (evidence && evidence.state !== 'verified') throw new Error('brain_change_evidence')
+      await ensureBound()
+      const result = store.decideChange(user, { ...decision, accept: true, ...wording })
+      const latest = store.history(result.targetId).at(-1)
+      const short = names()
+      return receipt('已采纳修改 · ' + short(result.targetId) + '@r' + result.revision, {
+        notice: '已采纳修改 · 从下一轮对话起按范围生效', actions: [showAction(result.targetId)],
+        ...(latest ? { card: card(latest, short) } : {}), ...invalidate({ projectId: store.id, id: result.targetId }),
+      })
+    }
     if (!key) return usage()
     const typed = revisionArg(key)
-    const id = resolveBrainId(typed.key, allIds())
+    const decides = action === 'approve' || action === 'reject'
+    const id = resolveBrainId(typed.key, decides ? [...allIds(), ...changeIds()] : allIds())
+    if (decides && changeIds().includes(id)) return decideChange(id, typed.revision, args.slice(key.length).trim())
     // Without @rN the person means the revision they can see now: the latest one.
     const revision = typed.revision ?? store.history(id).at(-1)?.revision ?? usage()
     const ref = { id, revision }

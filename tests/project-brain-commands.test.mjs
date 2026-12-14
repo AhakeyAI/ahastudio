@@ -792,3 +792,148 @@ test('imported preferences can be approved together after one preview; model pro
   await go('me reject ' + late.card.id)
   await assert.rejects(go('confirm ' + again.confirm), /brain_invalid_selection|brain_stale/)
 })
+
+function changeFixture(t) {
+  const base = fixture(t)
+  let now = 5000
+  const options = { secrets: () => [], clock: () => ++now, changes: true }
+  const invalidations = []
+  const projects = new BrainProjects(base.root, options)
+  const service = new BrainCommands(projects, options, async () => base.tasks, change => invalidations.push(change))
+  const run = (text, role = 'direct') => service.run(() => ({ sessionId: 's', role, cwd: base.cwd }), '/brain ' + text)
+  const store = async () => projects.open(base.cwd, false)
+  const confirmed = async (text = 'propose 导出目录 | 按项目分目录') => {
+    const proposed = await run(text)
+    const command = proposed.actions[0].command
+    await run(command.slice('/brain '.length))
+    return command.match(/approve ([a-f0-9-]{36})@r1$/)[1]
+  }
+  const propose = async (id, patch, revision = 2) => (await store()).proposeChange({ action: 'update', target: { id, revision }, patch,
+    reason: '本人说同项目任务也要隔离', basis: 'user_decision' }, { key: 'agent:session:m', label: '对话模型' }, 5).id
+  return { ...base, projects, service, run, store, confirmed, propose, invalidations }
+}
+
+test('A3: a change proposal is shown, approved once and invalidates quotes of its target', async t => {
+  const h = changeFixture(t)
+  const id = await h.confirmed()
+  const pid = await h.propose(id, { body: '按项目和任务分目录' })
+  const shown = await h.run('show ' + pid.slice(0, 8))
+  assert.equal(shown.change.id, pid)
+  assert.deepEqual([shown.change.status, shown.change.revision, shown.change.target.id], ['pending', 2, id])
+  assert.deepEqual(shown.change.before, { title: '导出目录', body: '按项目分目录' })
+  assert.deepEqual(shown.change.after, { title: '导出目录', body: '按项目和任务分目录' })
+  assert.equal(shown.change.basis, '本人决定')
+  assert.match(shown.text, /新正文：按项目和任务分目录/)
+  assert.deepEqual(shown.actions.map(a => a.label), ['采纳', '驳回', '查看原条目'])
+  assert.equal(shown.actions[0].command, '/brain approve ' + pid + '@r2')
+  assert.equal(shown.edits[0].command, '/brain approve ' + pid.slice(0, 8) + '@r2 导出目录 | 按项目和任务分目录')
+  assert.equal(h.invalidations.length, 0)
+  const pending = await h.run('list pending')
+  assert.ok(pending.rows.some(row => row.actions[0].command === '/brain show ' + pid))
+  const approved = await h.run(shown.actions[0].command.slice('/brain '.length))
+  assert.match(approved.notice, /已采纳修改/)
+  assert.deepEqual([approved.card.revision, approved.card.body], [3, '按项目和任务分目录'])
+  assert.equal(approved.cleared, true)
+  assert.deepEqual(h.invalidations, [{ projectId: (await h.store()).id, id }])
+  await assert.rejects(h.run(shown.actions[0].command.slice('/brain '.length)), /brain_change_decided/)
+  const after = await h.run('show ' + pid.slice(0, 8))
+  assert.deepEqual([after.change.status, after.change.before.body, after.change.after.body], ['applied', '按项目分目录', '按项目和任务分目录'])
+  assert.deepEqual(after.actions.map(a => a.label), ['查看原条目'])
+  assert.equal((await h.store()).history(id).length, 3)
+})
+
+test('A3: the person may reword a change, or reject it with a reason that keeps the entry', async t => {
+  const h = changeFixture(t)
+  const id = await h.confirmed()
+  const reworded = await h.propose(id, { body: '按项目和任务分目录' })
+  await h.run('approve ' + reworded.slice(0, 8) + ' | 按项目、任务和日期分目录')
+  const entry = (await h.store()).history(id).at(-1)
+  assert.deepEqual([entry.title, entry.body, entry.revision], ['导出目录', '按项目、任务和日期分目录', 3])
+  const rejected = await h.propose(id, { title: '导出路径' }, 3)
+  await assert.rejects(h.run('reject ' + rejected + ' ' + '长'.repeat(201)), /brain_invalid_change/)
+  const receipt = await h.run('reject ' + rejected + ' 标题已经够清楚')
+  assert.match(receipt.notice, /原条目不变/)
+  assert.equal(receipt.cleared, undefined)
+  assert.equal(receipt.change.note, '驳回原因：标题已经够清楚')
+  assert.equal(h.invalidations.length, 1)
+  assert.equal((await h.store()).history(id).length, 3)
+})
+
+test('A3: a card shown before its target moved cannot act; a wording change makes it stale', async t => {
+  const h = changeFixture(t)
+  const id = await h.confirmed()
+  const pid = await h.propose(id, { body: '按项目和任务分目录' })
+  const button = (await h.run('show ' + pid)).actions[0].command.slice('/brain '.length)
+  await h.run('retitle ' + id + '@r2 导出目录规则')
+  await assert.rejects(h.run(button), /brain_stale/)
+  const fresh = await h.run('show ' + pid)
+  assert.equal(fresh.change.revision, 3)
+  assert.equal(fresh.change.before.title, '导出目录规则')
+  const other = await h.propose(id, { body: '另一种分法' }, 3)
+  await h.run('approve ' + pid)
+  await assert.rejects(h.run('approve ' + other), /brain_change_stale/)
+  const stale = await h.run('show ' + other)
+  assert.equal(stale.change.status, 'stale')
+  assert.match(stale.change.note, /已过期/)
+})
+
+test('A3: proposal and entry IDs share one prefix space; members never see proposals', async t => {
+  const h = changeFixture(t)
+  const id = await h.confirmed()
+  const pid = await h.propose(id, { body: '新正文' })
+  // Give the proposal an ID that shares the entry's first seven digits.
+  const clash = id.slice(0, 7) + (id[7] === '0' ? '1' : '0') + pid.slice(8)
+  const file = join(h.root, (await h.store()).id, 'brain.json')
+  writeFileSync(file, readFileSync(file, 'utf8').replaceAll(pid, clash))
+  const fresh = new BrainCommands(new BrainProjects(h.root, { secrets: () => [], changes: true }), { secrets: () => [] }, async () => h.tasks)
+  const run = (text, role = 'direct') => fresh.run(() => ({ sessionId: 's', role, cwd: h.cwd }), '/brain ' + text)
+  await assert.rejects(run('show ' + id.slice(0, 7)), /brain_ambiguous_id/)
+  await assert.rejects(run('approve ' + id.slice(0, 7)), /brain_ambiguous_id/)
+  assert.equal((await run('show ' + clash.slice(0, 8))).change.id, clash)
+  assert.equal((await run('show ' + id.slice(0, 8))).card.id, id)
+  await assert.rejects(run('show ' + clash, 'member'), /brain_missing/)
+  await assert.rejects(run('approve ' + clash, 'member'), /brain_member_read_only/)
+})
+
+test('A3: a target whose evidence no longer holds cannot take a change', async t => {
+  const h = changeFixture(t)
+  const head = h.git('rev-parse', 'HEAD')
+  await h.confirmed('propose 占位 | 先登记项目')
+  const store = await h.store()
+  const id = store.propose({ kind: 'pointer', title: 'auto 标志', body: '在 a.ts', scope: {}, tags: [], sourceType: 'agent', sourceId: 'x',
+    evidenceRefs: [{ commit: head, path: 'a.ts', symbol: 'auto' }] }, 'agent')
+  await h.run('approve ' + id)
+  const pid = await h.propose(id, { body: '仍在 a.ts' })
+  assert.deepEqual((await h.run('show ' + pid)).actions.map(a => a.label), ['采纳', '驳回', '查看原条目'])
+  writeFileSync(join(h.cwd, 'a.ts'), 'const other = true\n')
+  h.git('commit', '-qam', 'drop auto')
+  assert.deepEqual((await h.run('show ' + pid)).actions.map(a => a.label), ['驳回', '查看原条目'])
+  await assert.rejects(h.run('approve ' + pid), /brain_change_evidence/)
+  assert.equal((await h.store()).history(id).length, 2)
+})
+
+test('A4: the panel overview lists waiting changes with their before and after and counts them as pending', async t => {
+  const h = changeFixture(t)
+  const id = await h.confirmed()
+  const view = () => h.service.overview(() => ({ sessionId: 's', role: 'direct', cwd: h.cwd }))
+  const quiet = await view()
+  assert.equal(quiet.changes, undefined)
+  assert.equal(quiet.counts.pending, 0)
+  const pid = await h.propose(id, { body: '按项目和任务分目录' })
+  const waiting = await view()
+  assert.equal(waiting.counts.pending, 1)
+  assert.equal(waiting.changes.length, 1)
+  const [row] = waiting.changes
+  assert.deepEqual([row.change.id, row.change.status, row.change.revision, row.change.target.id], [pid, 'pending', 2, id])
+  assert.deepEqual([row.change.before.body, row.change.after.body], ['按项目分目录', '按项目和任务分目录'])
+  assert.equal(row.change.source, '模型提议 · 对话模型')
+  assert.deepEqual(row.actions.map(a => a.command), ['/brain approve ' + pid + '@r2', '/brain reject ' + pid + '@r2', '/brain show ' + id])
+  // Entry short IDs stay unique against proposal IDs.
+  const entry = waiting.items.find(item => item.card.id === id)
+  assert.ok(!pid.startsWith(entry.card.short))
+  await h.run('approve ' + pid)
+  const settled = await view()
+  assert.equal(settled.changes, undefined)
+  assert.equal(settled.counts.pending, 0)
+  assert.equal(settled.items.find(item => item.card.id === id).card.revision, 3)
+})

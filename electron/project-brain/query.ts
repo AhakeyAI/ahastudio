@@ -6,7 +6,7 @@ import { inspectGitRepo } from '../git/git-service.js'
 import { sessionScope, type BrainSession } from './commands.js'
 import type { BrainOptions } from './authority.js'
 import { resolveHead, verifyEvidence, type TaskFact, type VerifyOptions } from './evidence.js'
-import { assertClean, decode, MAX_ENTRY_REFS, USER_LAYER_ID, visibleIn, type Entry } from './model.js'
+import { assertClean, BRAIN_FILE_LIMIT, decode, MAX_ENTRY_REFS, USER_LAYER_ID, visibleIn, type Entry } from './model.js'
 import { decodeRegistry, projectLocation } from './projects.js'
 import { clipUtf8, formatIndex, indexWriter, MemoryIndex, QUERY_BYTES, type IndexBudget, type Ranked } from './retrieval.js'
 import { fingerprint } from './snapshot.js'
@@ -70,7 +70,7 @@ async function checkout(cwd: string) {
 // Read only the active primary. Opening a writable repository here would rotate backups,
 // recover data or finish an interrupted purge as a side effect of an agent's read.
 async function primary(file: string, stamp: string) {
-  if (stamp === 'absent' || (await lstat(file)).size > 32 * 1024 * 1024) throw new Error('brain_unavailable')
+  if (stamp === 'absent' || (await lstat(file)).size > BRAIN_FILE_LIMIT) throw new Error('brain_unavailable')
   const raw = await readFile(file, 'utf8')
   if (stamp !== fingerprint(file)) throw new Error('brain_stale')
   return JSON.parse(raw) as unknown
@@ -208,15 +208,7 @@ export class BrainReader {
       if (signal.aborted || !await source.fresh() || !isDeepStrictEqual(resolve(), session)) return unavailable()
       return 'prompt' in request ? '' : { status: 'ok', items: [] }
     }
-    const context = sessionScope(session, repo.branch)
-    const owner = !('prompt' in request) && session.role === 'orchestrator' ? session.workstreamId : undefined
-    const eligible = (e: Entry) => {
-      const task = e.scope.task
-      if (owner && task?.startsWith(owner + '/') && /^TASK-\d+$/.test(task.slice(owner.length + 1))) {
-        return visibleIn(e, { ...context, task }, this.now())
-      }
-      return visibleIn(e, context, this.now())
-    }
+    const eligible = visibleTo(session, repo.branch, !('prompt' in request), this.now)
     const detail = 'id' in request
     const quote = 'prompt' in request ? request.quote : undefined
     const quoted = quote && source.byId.get(quote.id)
@@ -333,9 +325,25 @@ export class BrainReader {
   }
 }
 
+/**
+ * Which confirmed entries a session may read. An explicit read by an Orchestrator also reaches the
+ * task scopes of its own Workstream.
+ */
+export function visibleTo(session: BrainSession, branch: string | undefined, explicit: boolean, now: () => number) {
+  const context = sessionScope(session, branch)
+  const owner = explicit && session.role === 'orchestrator' ? session.workstreamId : undefined
+  return (e: Entry) => {
+    const task = e.scope.task
+    if (owner && task?.startsWith(owner + '/') && /^TASK-\d+$/.test(task.slice(owner.length + 1))) {
+      return visibleIn(e, { ...context, task }, now())
+    }
+    return visibleIn(e, context, now())
+  }
+}
+
 // Do not spend the whole deadline starting Git sequentially on a large single entry.
 // Every distinct ref must pass, including task, symbol and digest differences.
-async function checkEntry(root: string, entry: Entry, facts: TaskFact[], options: VerifyOptions & { signal: AbortSignal }) {
+export async function checkEntry(root: string, entry: Entry, facts: TaskFact[], options: VerifyOptions & { signal: AbortSignal }) {
   if (entry.evidenceRefs.length <= 1) return verifyEvidence(root, entry, facts, options)
   const refs = [...new Map(entry.evidenceRefs.map(ref => [JSON.stringify(ref), ref])).values()]
   for (let i = 0; i < refs.length; i += 3) {

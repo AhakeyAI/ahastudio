@@ -48,6 +48,12 @@
 :is(.brain-receipt, .brain-panel) .brain-link { justify-self: start; border: none; background: none; padding: 0; color: var(--accent-text); font-size: 11px; }
 :is(.brain-receipt, .brain-panel) .brain-link:hover { text-decoration: underline; }
 :is(.brain-receipt, .brain-panel) .brain-actions.is-secondary button { font-size: 11px; padding: 2px 7px; color: var(--workspace-muted); background: transparent; }
+/* Change proposals: memory text wraps inside the shared diff renderer instead of scrolling sideways. */
+:is(.brain-receipt, .brain-panel) .brain-change-diff { margin: 2px 0; }
+:is(.brain-receipt, .brain-panel) .brain-change-diff .udiff-table { width: 100%; font-family: var(--font-sans); }
+:is(.brain-receipt, .brain-panel) .brain-change-diff .udiff-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+:is(.brain-receipt, .brain-panel) .brain-change-diff .udiff-row { height: auto; }
+:is(.brain-receipt, .brain-panel) .brain-change-reason { margin: 0; color: var(--workspace-ink); white-space: pre-wrap; }
 .brain-receipt label.brain-batch-item { align-items: flex-start; }
 .brain-receipt label.brain-batch-item > input { margin-top: 3px; }
 

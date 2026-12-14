@@ -27,8 +27,8 @@ const usages: Record<string, { error: string; fill: string }> = {
   export: { error: '写法：/brain me export。只有全局偏好可以导出。', fill: '/brain me export' },
   import: { error: '写法：/brain me import <导出的 JSON>。只有全局偏好可以导入。', fill: '/brain me import ' },
   irrelevant: { error: '请写一条已生效记忆的短 ID，例如 /brain irrelevant 1a2b3c4d。', fill: '/brain irrelevant ' },
-  approve: { error: '请写待审条目的短 ID，例如 /brain approve 1a2b3c4d（@r 修订号可省略）。改后批准写作 /brain approve <条目> 新标题 | 新正文。', fill: '/brain approve ' },
-  reject: { error: '请写待审条目的短 ID，例如 /brain reject 1a2b3c4d。', fill: '/brain reject ' },
+  approve: { error: '请写待审条目或修改建议的短 ID，例如 /brain approve 1a2b3c4d（@r 修订号可省略）。改后批准写作 /brain approve <ID> 新标题 | 新正文。', fill: '/brain approve ' },
+  reject: { error: '请写待审条目或修改建议的短 ID，例如 /brain reject 1a2b3c4d。', fill: '/brain reject ' },
   revoke: { error: '请写已确认条目的短 ID，例如 /brain revoke 1a2b3c4d。', fill: '/brain revoke ' },
   verify: { error: '请写已确认条目的短 ID，例如 /brain verify 1a2b3c4d。', fill: '/brain verify ' },
   edit: { error: '写法：/brain edit <条目> <新正文>。从列表选择条目会自动带出当前正文。', fill: '/brain edit ' },
@@ -80,6 +80,12 @@ const errors: Record<string, string> = {
   brain_purge_pending: '清除尚未完成，请用 /brain retry 重试。',
   brain_relink_conflict: '目标项目有冲突，不能重绑。',
   brain_history_unavailable: '无法读取 Git 历史，请检查仓库是否有提交。',
+  brain_change_decided: '这条修改建议已经处理过，请刷新后查看。',
+  brain_change_stale: '这条修改建议已过期：目标已被修改、撤销或设为特殊规则。原条目不变。',
+  brain_change_evidence: '原条目的依据当前无法核验，暂不能采纳修改。请先查看原条目并复核依据后重试。',
+  brain_changes_paused: '项目记忆接近容量上限，已暂停新的修改建议。请先清理不再需要的记忆。',
+  brain_too_large: '项目记忆已达容量上限，本次修改未保存。请先清理不再需要的记忆。',
+  brain_changes_unsupported: '当前项目记忆不支持修改建议。',
   brain_evidence_unverifiable: '当前分支或工作树证据不满足核验条件（提交不在历史、文件缺失、符号缺失或任务异常），无法更新基线。',
 }
 

@@ -34,7 +34,7 @@ const definition = {
     oneOf: [{ required: ['query'] }, { required: ['id'], not: { required: ['limit'] } }],
   },
 }
-const proposeDefinition = {
+const createDefinition = {
   name: BRAIN_PROPOSE,
   description: 'Suggest one durable project fact for the person to review: a design decision and its reason, a rejected approach, a stable preference the person stated, a hard-won lesson, or a pointer to where something lives. ' +
     'Propose when the person corrects you, states a lasting preference, rejects an approach or settles a trade-off, or when you both learn something costly to rediscover. One fact per proposal. ' +
@@ -65,6 +65,34 @@ const proposeDefinition = {
     },
   },
 }
+// With change proposals on, a call without `action` still creates; `update` needs its own fields,
+// so the per-action requirements are checked by the host instead of a top-level `required`.
+const { required: _required, ...createSchema } = createDefinition.inputSchema
+const updateDefinition = {
+  name: BRAIN_PROPOSE,
+  description: createDefinition.description + ' ' +
+    'To correct a confirmed entry instead, send action "update" with target {id, revision} exactly as BrainQuery returned them for that id, ' +
+    'patch with the new title and/or body, reason and basis (user_decision, code_fact or inference). The entry stays unchanged until the person approves; do not propose a new entry for it.',
+  inputSchema: {
+    ...createSchema,
+    properties: {
+      action: { type: 'string', enum: ['create', 'update'], default: 'create' },
+      ...createSchema.properties,
+      target: {
+        type: 'object', additionalProperties: false, required: ['id', 'revision'],
+        properties: { id: { type: 'string', format: 'uuid' }, revision: { type: 'integer', minimum: 1 } },
+      },
+      patch: {
+        type: 'object', additionalProperties: false, minProperties: 1,
+        properties: { title: { type: 'string', minLength: 1, maxLength: 120 }, body: { type: 'string', minLength: 1, maxLength: 2000 } },
+      },
+      reason: { type: 'string', minLength: 1, maxLength: 500 },
+      basis: { type: 'string', enum: ['user_decision', 'code_fact', 'inference'] },
+    },
+  },
+}
+/** The BrainPropose definition a caller lists: `update` only while the host switch is on. */
+export const brainProposeDefinition = (changes: boolean) => changes ? updateDefinition : createDefinition
 
 // Only the desktop mounts this extension. A standalone kernel has no Brain or extra privileges.
 export function createBrainMcp(deps: BrainHostDeps, ws?: WorkstreamService) {
@@ -160,7 +188,7 @@ export function createBrainMcp(deps: BrainHostDeps, ws?: WorkstreamService) {
         let propose = false
         try { propose = Boolean(proposals && proposerOf(current())) } catch { /* Read-only caller. */ }
         return { ...catalog, tools: [...catalog.tools, BRAIN_QUERY, ...(propose ? [BRAIN_PROPOSE] : [])],
-          toolDefs: [...catalog.toolDefs, definition, ...(propose ? [proposeDefinition] : [])] }
+          toolDefs: [...catalog.toolDefs, definition, ...(propose ? [brainProposeDefinition(proposals!.changes)] : [])] }
       },
     }
     return mount

@@ -1,12 +1,43 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { join } from 'node:path'
 import { z } from 'zod'
 import { checkPerson, claimSubmission, Previews, type BrainOptions, type PreviewSlots, type Submission } from './authority.js'
-import { applies, assertClean, change, decode, draft, highImpact, visibleIn,
-  type Candidate, type Change, type Entry, type HighImpact, type Scope, type State } from './model.js'
+import { applies, assertClean, BRAIN_FILE_LIMIT, change, changePatch, changeProposal, changeState, decode, draft, encode, highImpact,
+  MAX_SETTLED_CHANGES, migrations, ordinary, PROPOSAL_PAUSE_BYTES, SNAPSHOT_VERSION, USER_LAYER_ID, visibleIn,
+  type Candidate, type Change, type ChangeProposal, type ChangeState, type Entry, type HighImpact, type Scope, type State } from './model.js'
 import { PurgeJournal } from './purge.js'
-import { BrainSnapshot } from './snapshot.js'
+import { BrainSnapshot, storedVersion } from './snapshot.js'
+
+/** What a model asks to change in one confirmed entry; the host fills in identity and time. */
+export interface ChangeInput {
+  action: 'update'
+  target: { id: string; revision: number }
+  patch: { title?: string; body?: string }
+  reason: string
+  basis: ChangeProposal['basis']
+}
+export interface ChangeView { proposal: ChangeProposal; view?: ChangeState }
+
+const normalized = (text: string | undefined) => text === undefined ? null : text.normalize('NFKC').replace(/\s+/g, ' ').trim()
+/** Retries and repeats of the same change to the same entry share one fingerprint, whatever the base revision. */
+export const changeFingerprint = (action: string, id: string, patch: { title?: string; body?: string }) =>
+  createHash('sha256').update(JSON.stringify([action, id, normalized(patch.title), normalized(patch.body)])).digest('hex')
+
+function close(p: ChangeProposal, status: 'applied' | 'rejected' | 'stale', now: number, decision?: ChangeProposal['decision']): ChangeProposal {
+  const { patch: _patch, reason: _reason, ...rest } = p
+  return { ...rest, status, decidedAt: now, ...(decision ? { decision } : {}) }
+}
+
+// Persist what a read already shows: pending proposals whose target moved on become stale, and the
+// oldest decided ones beyond the audit allowance go.
+function settle(list: ChangeProposal[], entries: Entry[], now: number) {
+  const out = list.map(p => p.status === 'pending' && changeState(p, entries, now).state === 'stale' ? close(p, 'stale', now) : p)
+  const decided = out.filter(p => p.status !== 'pending').sort((a, b) => a.decidedAt! - b.decidedAt!)
+  if (decided.length <= MAX_SETTLED_CHANGES) return out
+  const drop = new Set(decided.slice(0, decided.length - MAX_SETTLED_CHANGES).map(p => p.proposalId))
+  return out.filter(p => !drop.has(p.proposalId))
+}
 
 // Host-owned per-project store. History and previews are local to the person.
 // No method in this module is an IPC or MCP handler.
@@ -16,6 +47,8 @@ export class BrainStore {
   private readonly clock: () => number
   private readonly previews: Previews<{ op: HighImpact; targets: string[] }>
   private retired = false
+  /** Schema this store writes: 2 holds change proposals, 1 cannot. */
+  readonly version: 1 | 2
 
   constructor(private readonly root: string, private readonly projectId: string, private readonly options: BrainOptions,
     private readonly bindingCurrent: () => boolean = () => true, slots?: PreviewSlots) {
@@ -24,9 +57,14 @@ export class BrainStore {
     this.clock = options.clock ?? Date.now
     const dir = join(root, projectId)
     this.journal = new PurgeJournal(dir)
-    this.db = new BrainSnapshot<State>(join(dir, 'brain.json'),
-      { version: 1, projectId, revision: 0, entries: [], isolated: false },
-      (raw, backup) => decode(raw, projectId, backup))
+    const file = join(dir, 'brain.json')
+    // A store that already holds version 2 keeps it even with the switch off: never write v2 data as v1.
+    this.version = projectId === USER_LAYER_ID ? 1
+      : options.changes || (storedVersion(file) ?? 1) >= SNAPSHOT_VERSION ? SNAPSHOT_VERSION : 1
+    this.db = new BrainSnapshot<State>(file,
+      { version: this.version, projectId, revision: 0, entries: [], proposals: [], isolated: false },
+      (raw, backup) => decode(raw, projectId, backup),
+      { version: this.version, ...(this.version === SNAPSHOT_VERSION ? { migrations } : {}), encode })
     if (!this.db.readOnly && this.journal.pending) {
       try { this.retryPurge() }
       catch { /* Keep the journal as a read/write fence until a successful retry. */ }
@@ -68,11 +106,94 @@ export class BrainStore {
     if (this.status !== (recover ? 'isolated' : 'ready')) throw new Error('brain_unavailable')
   }
 
-  private commit(entries: Entry[]) {
+  private commit(entries: Entry[], proposals = this.db.data.proposals, proposing = false) {
     const state = this.db.data
-    this.db.write({ ...state, entries, isolated: false, revision: state.revision + 1,
-      recoveredAt: state.isolated ? this.clock() : state.recoveredAt })
+    const now = this.clock()
+    const next: State = { ...state, entries, proposals: settle(proposals, entries, now), isolated: false,
+      revision: state.revision + 1, recoveredAt: state.isolated ? now : state.recoveredAt }
+    const bytes = Buffer.byteLength(JSON.stringify(encode(next)))
+    if (proposing && bytes > PROPOSAL_PAUSE_BYTES) throw new Error('brain_changes_paused')
+    if (bytes > BRAIN_FILE_LIMIT) throw new Error('brain_too_large')
+    this.db.write(next)
     if (state.isolated) this.previews.clear()
+  }
+
+  // Local review only, like reviewList: never expose proposals to a provider or an agent tool.
+  changes(): ChangeView[] {
+    const status = this.status
+    if (status !== 'ready' && status !== 'isolated') return []
+    const { entries, proposals } = this.db.data
+    const now = this.clock()
+    return structuredClone(proposals.map(p => ({ proposal: p, ...(p.status === 'pending' ? { view: changeState(p, entries, now) } : {}) })))
+  }
+
+  /** Files one model change proposal. Nothing about the target changes until the person decides. */
+  proposeChange(input: ChangeInput, proposer: { key: string; label: string }, perProposer: number): { id: string; existing?: ChangeProposal['status'] } {
+    this.writable()
+    if (this.version !== SNAPSHOT_VERSION) throw new Error('brain_changes_unsupported')
+    const now = this.clock()
+    const { entries, proposals } = this.db.data
+    const target = entries.find(e => e.id === input.target.id && e.status !== 'superseded')
+    if (!target || !ordinary(target, now)) throw new Error('brain_missing')
+    const parsed = changePatch.safeParse(input.patch)
+    if (!parsed.success) throw new Error('brain_candidate_invalid')
+    const patch = parsed.data
+    if (target.revision !== input.target.revision) {
+      // A newer revision that left the patched fields alone does not invalidate what the proposer read.
+      const base = entries.find(e => e.id === target.id && e.revision === input.target.revision)
+      if (!base || (['title', 'body'] as const).some(key => patch[key] !== undefined && base[key] !== target[key])) {
+        throw new Error('brain_stale')
+      }
+    }
+    if ((patch.title ?? target.title) === target.title && (patch.body ?? target.body) === target.body) throw new Error('brain_no_change')
+    const fingerprint = changeFingerprint(input.action, target.id, patch)
+    const same = proposals.find(p => p.fingerprint === fingerprint && (p.status === 'pending' || p.status === 'rejected'))
+    if (same) return { id: same.proposalId, existing: same.status }
+    const waiting = (by?: string) => entries.filter(e => e.status === 'pending' && (!by || e.proposedBy === by)).length +
+      proposals.filter(p => p.status === 'pending' && (!by || p.proposedBy === by)).length
+    if (waiting(proposer.key) >= perProposer) throw new Error('brain_proposer_limit')
+    if (waiting() >= 500) throw new Error('brain_pending_limit')
+    const result = changeProposal.safeParse({
+      proposalId: randomUUID(), action: input.action, targets: [{ id: target.id, revision: input.target.revision }], patch,
+      reason: input.reason, basis: input.basis, proposedBy: proposer.key, source: proposer.label, fingerprint,
+      createdAt: now, status: 'pending',
+    })
+    if (!result.success) throw new Error('brain_candidate_invalid')
+    assertClean(result.data, this.options.secrets())
+    this.commit(entries, [...proposals, result.data], true)
+    return { id: result.data.proposalId }
+  }
+
+  /**
+   * The person's decision on one change proposal. Accepting writes the target's next revision and the
+   * proposal's outcome in the same snapshot; `title`/`body` replace the proposed wording.
+   */
+  decideChange(person: Submission, input: { proposalId: string; revision?: number; accept: boolean; title?: string; body?: string; reason?: string }) {
+    this.writable()
+    const { entries, proposals, recoveredAt } = this.db.data
+    const p = proposals.find(row => row.proposalId === input.proposalId)
+    if (!p) throw new Error('brain_missing')
+    if (p.status === 'stale') throw new Error('brain_change_stale')
+    if (p.status !== 'pending') throw new Error('brain_change_decided')
+    const now = this.clock()
+    const view = changeState(p, entries, now)
+    if (view.state !== 'ready' || (input.revision !== undefined && input.revision !== view.target.revision)) throw new Error('brain_stale')
+    const target = view.target
+    checkPerson(person, this.projectId, now, Math.max(p.createdAt, target.revisedAt, recoveredAt ?? 0))
+    if (!input.accept) {
+      const reason = input.reason?.trim()
+      if (reason && reason.length > 200) throw new Error('brain_invalid_change')
+      claimSubmission(this.root, person)
+      this.commit(entries, proposals.map(row => row === p ? close(row, 'rejected', now, reason ? { reason } : undefined) : row))
+      return { targetId: target.id, revision: target.revision }
+    }
+    const wording = changePatch.safeParse({ title: input.title ?? p.patch!.title ?? target.title, body: input.body ?? p.patch!.body ?? target.body })
+    if (!wording.success || (wording.data.title === target.title && wording.data.body === target.body)) throw new Error('brain_invalid_change')
+    claimSubmission(this.root, person)
+    const revision = target.revision + 1
+    this.revise(new Map([[target, { title: wording.data.title!, body: wording.data.body! }]]),
+      (confirmationRef, at) => proposals.map(row => row === p ? close(row, 'applied', at, { confirmationRef, revision }) : row))
+    return { targetId: target.id, revision }
   }
 
   history(id: string) {
@@ -95,7 +216,7 @@ export class BrainStore {
     const state = this.db.data
     const entries = state.entries.slice()
     const ids: string[] = []
-    let pending = entries.filter(e => e.status === 'pending').length
+    let pending = entries.filter(e => e.status === 'pending').length + state.proposals.filter(p => p.status === 'pending').length
     const secrets = this.options.secrets()
     for (const item of items) {
       const result = draft.safeParse(item)
@@ -162,7 +283,7 @@ export class BrainStore {
     return e
   }
 
-  private revise(updates: Map<Entry, Partial<Entry>>) {
+  private revise(updates: Map<Entry, Partial<Entry>>, decide?: (confirmationRef: string, now: number) => ChangeProposal[]) {
     const now = this.clock()
     const confirmationRef = randomUUID()
     const entries = this.db.data.entries.map(e => updates.has(e) ? { ...e, status: 'superseded' as const } : e)
@@ -173,7 +294,7 @@ export class BrainStore {
       assertClean(next, this.options.secrets())
       entries.push(next)
     }
-    this.commit(entries)
+    this.commit(entries, decide?.(confirmationRef, now))
   }
 
   change(person: Submission, input: Change) {

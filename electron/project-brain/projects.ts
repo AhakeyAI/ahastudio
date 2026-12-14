@@ -57,6 +57,9 @@ export class BrainProjects {
       { version: 1, revision: 0, projects: [], isolated: false }, decodeRegistry)
   }
 
+  /** Whether models may propose updates to confirmed entries (the host's `changes` switch). */
+  get changes() { return this.options.changes === true }
+
   get status() {
     if (this.db.locked) return 'read_only'
     return this.db.data.isolated ? 'isolated' : 'ready'

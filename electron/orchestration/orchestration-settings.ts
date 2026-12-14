@@ -14,6 +14,11 @@ export interface OrchestrationSettings {
   swarmAutoCleanup?: false;
   /** Workstreams platform (W2a); `false` rolls the desktop back to plain S2 conversations. Default on; stored only when off. */
   workstreamsEnabled?: false;
+  /**
+   * Project Brain: models may propose updates to confirmed entries, and project stores move to schema 2
+   * when next opened for writing. Default off; stored only when on; read at startup.
+   */
+  brainChangeProposals?: true;
 }
 
 /** Plain conversations get the Swarm lobby (auto-teaming) only when the person turned it on. */
@@ -31,5 +36,6 @@ export function normalizeOrchestrationSettings(
     ...(typeof raw.swarmAutoTeam === 'boolean' ? { swarmAutoTeam: raw.swarmAutoTeam } : {}),
     ...(raw.swarmAutoCleanup === false ? { swarmAutoCleanup: false as const } : {}),
     ...(raw.workstreamsEnabled === false ? { workstreamsEnabled: false as const } : {}),
+    ...(raw.brainChangeProposals === true ? { brainChangeProposals: true as const } : {}),
   };
 }

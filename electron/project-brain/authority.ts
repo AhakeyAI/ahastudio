@@ -17,6 +17,8 @@ export type Submission = z.infer<typeof submission>
 export interface BrainOptions {
   clock?: () => number
   secrets: () => readonly string[]
+  /** Host switch: project stores move to schema 2 and models may propose updates to confirmed entries. */
+  changes?: boolean
 }
 
 export function checkPerson(input: Submission, projectId: string, now: number, after = -1) {
