@@ -754,3 +754,41 @@ test('the person\'s preferences travel as an exported JSON and arrive as pending
   }
   await assert.rejects(b.run('me import ' + JSON.stringify({ ...file, entries: [{ title: 'token', body: 'ghp_' + 'X'.repeat(40) }] })), /credential/)
 })
+
+test('imported preferences can be approved together after one preview; model proposals never ride along', async t => {
+  const a = fixture(t)
+  const { root, cwd, run } = fixture(t)
+  await assert.rejects(run('approve all'), /brain_usage_approve/)
+  assert.match((await run('me approve all')).text, /没有可以整批批准的待审偏好/)
+  for (const text of ['回答一律用中文', '提交信息用英文', '评审先给结论']) {
+    await a.run('me approve ' + (await a.run('me 记住：' + text)).card.id)
+  }
+  const imported = await run('me import ' + (await a.run('me export')).copy)
+  assert.deepEqual(imported.actions.map(action => action.command), ['/brain me list pending', '/brain me approve all'])
+  // A model's cross-project proposal waits beside them and must stay pending.
+  const projects = new BrainProjects(root, { secrets: () => [], clock: () => Date.now() })
+  const proposed = projects.user().propose({ kind: 'preference', title: '模型提议的偏好', body: '模型写的', scope: {}, tags: [],
+    evidenceRefs: [], sourceType: 'agent', sourceId: '对话模型' }, 'agent:session:s')
+  const fresh = new BrainCommands(root, { secrets: () => [] }, async () => [])
+  const go = (text, role = 'direct', session = 's9') => fresh.run(() => ({ sessionId: session, role, cwd }), '/brain ' + text)
+  await assert.rejects(go('me approve all', 'member'), /member_read_only/)
+
+  const preview = await go('me approve all')
+  assert.match(preview.confirm, /^[A-HJKMNP-Z2-9]{6}$/)
+  assert.match(preview.text, /批准以下 3 条你自己写的或导入的偏好/)
+  for (const title of ['回答一律用中文', '提交信息用英文', '评审先给结论']) assert.ok(preview.text.includes(title), title)
+  assert.ok(!preview.text.includes('模型提议的偏好'))
+  // Another session cannot spend the code, and a candidate added after the preview is not swept in.
+  await assert.rejects(go('confirm ' + preview.confirm, 'direct', 'other'), /brain_preview_invalid/)
+  const late = await go('me 记住：预览之后才写的')
+  await go('confirm ' + preview.confirm)
+  const rows = (await go('me list all')).rows.map(row => [row.card.title, row.card.status])
+  assert.deepEqual(rows.filter(([, status]) => status === 'confirmed').map(([title]) => title).sort(), ['回答一律用中文', '提交信息用英文', '评审先给结论'].sort())
+  assert.deepEqual(rows.filter(([, status]) => status === 'pending').map(([title]) => title).sort(), ['模型提议的偏好', '预览之后才写的'].sort())
+  assert.ok(proposed && late.card.id)
+  await assert.rejects(go('confirm ' + preview.confirm), /brain_preview_invalid/)
+  // Editing one of them between preview and confirmation voids the whole preview.
+  const again = await go('me approve all')
+  await go('me reject ' + late.card.id)
+  await assert.rejects(go('confirm ' + again.confirm), /brain_invalid_selection|brain_stale/)
+})

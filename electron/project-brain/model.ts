@@ -99,6 +99,8 @@ export const highImpact = z.discriminatedUnion('action', [
   target.extend({ action: z.literal('purge') }),
   target.extend({ action: z.literal('expand'), scope }),
   z.strictObject({ action: z.literal('batch'), batchId: uuid, selected: z.array(uuid).max(100) }),
+  // Every listed candidate the person wrote or imported themselves, approved together after one preview.
+  z.strictObject({ action: z.literal('approveOwn'), ids: z.array(uuid).min(1).max(100) }),
   z.strictObject({ action: z.literal('recover') }),
 ])
 export type Change = z.infer<typeof change>

@@ -167,6 +167,11 @@ function wordingCommand(base: string, original: { title: string; body: string },
   return { ok: true, command: `${base} ${newTitle} | ${newBody}`.replace(/ {2}/g, ' ').trimEnd() };
 }
 
+/** The person's own pending preferences (written or imported, not model proposals): enough of them to approve together. */
+export function ownPendingPreferences(items: readonly BrainOverviewItem[]): number {
+  return items.filter((item) => item.global && item.card.status === 'pending' && !item.proposedBy && !item.batch).length;
+}
+
 /** Imports preferences exported on another machine; the host validates the JSON. */
 export function importCommand(text: string): Built {
   const json = text.trim();

@@ -2,7 +2,7 @@ import { useEffect, useState, type ReactNode } from 'react';
 import { ArrowLeft, Brain, Plus, Search, X } from 'lucide-react';
 import type { BrainAction, BrainOverviewItem, BrainTarget } from '../../types';
 import {
-  BRAIN_FILTERS, approveCommand, importCommand, brainUsageText, groupBrainItems, rejectCommand, rewriteCommand,
+  BRAIN_FILTERS, approveCommand, importCommand, ownPendingPreferences, brainUsageText, groupBrainItems, rejectCommand, rewriteCommand,
   defaultBrainFilter,
   filterBrainItems,
   proposeCommand,
@@ -228,12 +228,18 @@ function NewDecision({ run, busy, onDone }: { run: Run; busy: boolean; onDone: (
 }
 
 /** The person's own layer travels between machines as a pasted JSON; imports land as pending candidates. */
-function TransferPreferences({ run, busy, hasGlobal }: { run: Run; busy: boolean; hasGlobal: boolean }) {
+function TransferPreferences({ run, busy, hasGlobal, ownPending }: { run: Run; busy: boolean; hasGlobal: boolean; ownPending: number }) {
   const [open, setOpen] = useState(false);
   const [text, setText] = useState('');
   const [error, setError] = useState<string | null>(null);
   return (
     <div className="bmp-transfer">
+      {ownPending > 1 && (
+        <div className="bmp-transfer-row">
+          <span>{ownPending} 条你自己的全局偏好待审</span>
+          <button type="button" className="bmp-link" disabled={busy} title="先预览全部条目，再输入预览码确认" onClick={() => void run('/brain me approve all')}>整批批准…</button>
+        </div>
+      )}
       <div className="bmp-transfer-row">
         <span>全局偏好</span>
         <button type="button" className="bmp-link" disabled={busy || !hasGlobal} title={hasGlobal ? '导出已批准的全局偏好，复制到另一台机器' : '还没有已批准的全局偏好'} onClick={() => void run('/brain me export')}>导出</button>
@@ -407,7 +413,7 @@ export function BrainMemoryPanel({
         </ul>
         </section>
         ))}
-        <TransferPreferences run={run} busy={busy} hasGlobal={overview.items.some((item) => item.global && item.active)} />
+        <TransferPreferences run={run} busy={busy} hasGlobal={overview.items.some((item) => item.global && item.active)} ownPending={ownPendingPreferences(overview.items)} />
         {items.length === 0 && overview.status !== 'new' && (
           <div className="bmp-intro">
             <p>{query ? `没有匹配「${query}」的条目。` : `「${BRAIN_FILTERS.find((f) => f.id === shownFilter)?.label}」里没有条目。`}</p>

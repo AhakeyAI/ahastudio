@@ -46,6 +46,7 @@ const ACTIONS: readonly ActionSpec[] = [
   { id: 'show', label: '/brain show', description: '查看一条记忆的详情和依据', keywords: ['查看', '详情', '依据'], text: '/brain show ', member: true, hint: '选择条目' },
   { id: 'approve', label: '/brain approve', description: '批准一条待审候选', keywords: ['批准', '通过', '同意'], text: '/brain approve ', hint: '选择条目' },
   { id: 'reject', label: '/brain reject', description: '驳回一条待审候选', keywords: ['驳回', '拒绝'], text: '/brain reject ', hint: '选择条目' },
+  { id: 'me approve all', label: '/brain me approve all', description: '预览后整批批准你自己写的或导入的全局偏好', keywords: ['整批', '导入', '全局'], text: '/brain me approve all', run: true },
   { id: 'revoke', label: '/brain revoke', description: '撤销一条已生效的记忆', keywords: ['撤销', '删除', '作废'], text: '/brain revoke ', hint: '选择条目' },
   { id: 'edit', label: '/brain edit', description: '修改正文，会带出当前内容', keywords: ['修改', '编辑', '正文', '更正'], text: '/brain edit ', hint: '选择条目' },
   { id: 'retitle', label: '/brain retitle', description: '修改标题，会带出当前标题', keywords: ['标题', '改名'], text: '/brain retitle ', hint: '选择条目' },

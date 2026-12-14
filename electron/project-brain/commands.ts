@@ -89,6 +89,7 @@ const help = [
   '/brain rank <id> <硬约束 0/1> <常驻 0/1> <优先级 0–100>',
   '/brain batch <批次> · /brain select <批次> <勾选的 ID 或 none> · /brain confirm <预览码>',
   '/brain me · 全局偏好（对所有项目生效）：/brain me 记住：内容 · /brain me approve|reject|revoke|edit|retitle|show|history|purge <id>',
+  '/brain me approve all · 预览后整批批准你自己写的或导入的待审全局偏好（不含模型提议）',
   '/brain me export · 导出已批准的全局偏好（JSON，可复制到另一台机器） · /brain me import <JSON> · 导入为待审偏好',
   '/brain global <id> · 把一条已确认、无代码依据、项目范围的记忆复制为待审的全局偏好',
   '/brain irrelevant <id> · 告诉宿主这条记忆与刚才的话题无关，之后相关度相同时它会排得更靠后（不改动条目）',
@@ -623,6 +624,7 @@ export class BrainCommands {
       const p = store.preview(user, op)
       const short = names()
       const message = op.action === 'batch' ? '批准勾选项，其余全部驳回' :
+        op.action === 'approveOwn' ? '批准以下 ' + op.ids.length + ' 条你自己写的或导入的偏好，批准后对所有项目生效' :
         op.action === 'purge' ? '永久清除该条目、历史与相关备份' :
         op.action === 'recover' ? '恢复隔离的备份，可能缺少撤销记录' : '更新条目设置'
       const rows = p.before.map(e => {
@@ -643,6 +645,7 @@ export class BrainCommands {
         if ((store.status as string) === 'purge_pending') invalidate({ projectId: store.id })
         throw error
       }
+      if (confirmed.action === 'approveOwn') return receipt('已批准 ' + confirmed.ids.length + ' 条全局偏好，从下一轮对话起生效。')
       return receipt('已确认并保存。', confirmed.action === 'batch' ? undefined :
         invalidate({ projectId: store.id, ...('id' in confirmed ? { id: confirmed.id } : {}) }))
     }
@@ -667,6 +670,13 @@ export class BrainCommands {
       if (!e) throw new Error('brain_missing')
       return preview({ action: 'purge', id: e.id, revision: e.revision })
     }
+    if (action === 'approve' && args === 'all') {
+      // One preview for the person's own candidates; the layer of a project is reviewed entry by entry.
+      if (!userLayer) return usage()
+      const ids = store.reviewList().filter(e => e.status === 'pending' && !e.batchId && e.sourceType === 'person').map(e => e.id).slice(0, 100)
+      if (!ids.length) return receipt('没有可以整批批准的待审偏好。模型提议的候选需要逐条审核。')
+      return preview({ action: 'approveOwn', ids })
+    }
     if (action === 'export' || action === 'import') {
       // Only the person's own layer travels: project memory belongs with its repository.
       if (!userLayer) return usage()
@@ -682,7 +692,8 @@ export class BrainCommands {
       try { parsed = preferenceFile.parse(JSON.parse(args)) } catch { throw new Error('brain_import_invalid') }
       const { added, existing } = store.importPreferences(person(store.id), parsed.entries)
       const notice = '已导入 ' + added + ' 条待审偏好' + (existing ? '，另有 ' + existing + ' 条已存在' : '') + '。逐条批准后才会生效。'
-      return receipt(notice, { notice, actions: [{ label: '查看待审', command: '/brain list pending' }] })
+      return receipt(notice, { notice, actions: [{ label: '查看待审', command: '/brain list pending' },
+        ...(added > 1 ? [{ label: '整批批准…', command: '/brain approve all' }] : [])] })
     }
     if (!key) return usage()
     const typed = revisionArg(key)

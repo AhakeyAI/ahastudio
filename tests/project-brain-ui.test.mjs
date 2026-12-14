@@ -321,3 +321,13 @@ test('renderer: preferences import goes through the same /brain me command a per
   assert.match(read('components/brain/BrainMemoryPanel.tsx'), /run\('\/brain me export'\)/)
   assert.match(read('components/agent-session/BrainReceipt.tsx'), /navigator\.clipboard\.writeText\(value\.copy!\)/)
 })
+
+test('renderer: the panel offers one batch approval for the person\'s own pending preferences only', async t => {
+  const m = await loadModel(t, 'brain-panel-model')
+  const row = extra => ({ card: { id: Math.random().toString(16), status: 'pending' }, global: true, ...extra })
+  assert.equal(m.ownPendingPreferences([row({}), row({}), row({ proposedBy: '对话模型' }), row({ global: undefined }),
+    row({ card: { id: 'c', status: 'confirmed' } })]), 2)
+  const panel = readFileSync(new URL('../src/components/brain/BrainMemoryPanel.tsx', import.meta.url), 'utf8')
+  assert.match(panel, /ownPending > 1 &&/)
+  assert.match(panel, /run\('\/brain me approve all'\)/)
+})

@@ -213,6 +213,13 @@ export class BrainStore {
     checkPerson(person, this.projectId, this.clock(), this.db.data.recoveredAt)
     this.writable(op.action === 'recover' || (op.action === 'purge' && this.db.data.isolated))
     if (op.action === 'recover') return this.db.data.entries.filter(e => e.status !== 'superseded')
+    if (op.action === 'approveOwn') {
+      // Model proposals and seed batches keep their own review paths.
+      const own = this.db.data.entries.filter(e => e.status === 'pending' && !e.batchId && e.sourceType === 'person' && op.ids.includes(e.id))
+      if (own.length !== op.ids.length || new Set(op.ids).size !== op.ids.length) throw new Error('brain_invalid_selection')
+      for (const e of own) checkPerson(person, this.projectId, this.clock(), e.revisedAt)
+      return own
+    }
     if (op.action === 'batch') {
       const batch = this.db.data.entries.filter(e => e.status === 'pending' && e.batchId === op.batchId)
       if (!batch.length || op.selected.some(id => !batch.some(e => e.id === id)) ||
@@ -255,6 +262,9 @@ export class BrainStore {
       }
       case 'recover':
         this.commit(this.db.data.entries)
+        break
+      case 'approveOwn':
+        this.revise(new Map(entries.map(e => [e, { status: 'confirmed' as const }])))
         break
       case 'batch':
         this.revise(new Map(entries.map(e => [e, { status: op.selected.includes(e.id) ? 'confirmed' : 'rejected' }])))
