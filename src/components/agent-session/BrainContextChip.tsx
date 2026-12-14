@@ -6,16 +6,35 @@ import { ComposerPopover } from './ComposerPopover';
 
 /** Local-only view of the project memory a turn carried; nothing here reaches the provider. */
 export const BrainContextChip = memo(function BrainContextChip({
-  context, onShow,
+  context, onShow, onIrrelevant,
 }: {
   context: SessionBrainContext | null | undefined;
   /** Without an id, opens the memory overview. */
   onShow?: (id?: string) => void;
+  /** The person says an entry the turn carried had nothing to do with it. */
+  onIrrelevant?: (id: string) => void;
 }) {
   const [open, setOpen] = useState(false);
   const view = brainContextView(context);
   if (!view) return null;
-  const row = (item: BrainContextRow) => (
+  const [waved, setWaved] = useState<ReadonlySet<string>>(new Set());
+  const carried = (item: BrainContextRow) => (
+    <div key={item.id} className="asv-brain-row">
+      {row(item)}
+      {onIrrelevant && (
+        <button
+          type="button"
+          className="asv-brain-wave"
+          disabled={waved.has(item.id)}
+          title="这条记忆与刚才的话题无关：不改动条目，之后同样相关时排得更靠后"
+          onClick={() => { setWaved((old) => new Set(old).add(item.id)); onIrrelevant(item.id); }}
+        >
+          {waved.has(item.id) ? '已标记' : '不相关'}
+        </button>
+      )}
+    </div>
+  );
+  function row(item: BrainContextRow) { return (
     <button
       key={item.id}
       type="button"
@@ -29,7 +48,7 @@ export const BrainContextChip = memo(function BrainContextChip({
         <span className="asv-pop-row-desc">{item.note}</span>
       </span>
     </button>
-  );
+  ); }
   return (
     <ComposerPopover
       open={open}
@@ -52,7 +71,7 @@ export const BrainContextChip = memo(function BrainContextChip({
     >
       <div className="asv-pop-section">
         <div className="asv-pop-heading">最近一次附带的项目记忆</div>
-        {view.included.length ? view.included.map(row) : <div className="asv-pop-row-desc asv-context-hint">没有附带记忆</div>}
+        {view.included.length ? view.included.map(carried) : <div className="asv-pop-row-desc asv-context-hint">没有附带记忆</div>}
       </div>
       {view.held && (
         <div className="asv-pop-section">

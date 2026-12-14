@@ -24,6 +24,9 @@ const usages: Record<string, { error: string; fill: string }> = {
   history: { error: '请写条目短 ID，例如 /brain history 1a2b3c4d。', fill: '/brain history ' },
   quote: { error: '请写一条已生效记忆的短 ID，例如 /brain quote 1a2b3c4d。', fill: '/brain quote ' },
   purge: { error: '请写条目短 ID，例如 /brain purge 1a2b3c4d。', fill: '/brain purge ' },
+  export: { error: '写法：/brain me export。只有全局偏好可以导出。', fill: '/brain me export' },
+  import: { error: '写法：/brain me import <导出的 JSON>。只有全局偏好可以导入。', fill: '/brain me import ' },
+  irrelevant: { error: '请写一条已生效记忆的短 ID，例如 /brain irrelevant 1a2b3c4d。', fill: '/brain irrelevant ' },
   approve: { error: '请写待审条目的短 ID，例如 /brain approve 1a2b3c4d（@r 修订号可省略）。改后批准写作 /brain approve <条目> 新标题 | 新正文。', fill: '/brain approve ' },
   reject: { error: '请写待审条目的短 ID，例如 /brain reject 1a2b3c4d。', fill: '/brain reject ' },
   revoke: { error: '请写已确认条目的短 ID，例如 /brain revoke 1a2b3c4d。', fill: '/brain revoke ' },
@@ -40,6 +43,7 @@ const usages: Record<string, { error: string; fill: string }> = {
 const errors: Record<string, string> = {
   brain_no_repo: '当前会话目录不属于 Git 仓库。',
   brain_user_layer_action: '全局偏好支持：/brain me（列表）、/brain me 记住：内容、/brain me <关键词>，以及 approve、reject、revoke、edit、retitle、show、history、purge。',
+  brain_import_invalid: '导入内容无法识别。请粘贴 /brain me export 生成的完整 JSON（最多 100 条）。',
   brain_global_ineligible: '只有已确认、适用于整个项目且不依赖代码依据的记忆才能设为全局偏好。',
   brain_unbound: '没有可用的项目绑定。搬迁后请在主会话用 /brain projects 查看。',
   brain_member_read_only: '成员视图只支持 /brain list 和 /brain show。',

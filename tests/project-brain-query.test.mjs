@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { existsSync, mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { git, makeRepo, makeRuntime, startMcp, tmpDir, waitFor } from './helpers/workstream-harness.mjs'
-import { AgentSessionManager } from '../dist-electron/orchestration/agent-session-manager.js'
+import { AgentSessionManager, BRAIN_DISTILL_NOTE } from '../dist-electron/orchestration/agent-session-manager.js'
 import { BrainCommands } from '../dist-electron/project-brain/commands.js'
 import { BrainReader } from '../dist-electron/project-brain/query.js'
 import { BrainProjects } from '../dist-electron/project-brain/projects.js'
@@ -837,7 +837,7 @@ test('P3: usage counts what reached a model, orders ties, flags idle entries and
   // Reading one body outranks being shown, so the entry models actually open comes first.
   const later = byId[1]
   await reader.query(h.session, { id: later })
-  assert.deepEqual(usage.get(h.store.id, later), { shown: 1, read: 1, quoted: 0, lastAt: now })
+  assert.deepEqual(usage.get(h.store.id, later), { shown: 1, read: 1, quoted: 0, dismissed: 0, lastAt: now })
   assert.deepEqual(await order(), [later, byId[0]])
   const quote = { id: byId[0], sessionId: 's', projectId: h.store.id, revision: 2 }
   await reader.index(h.session, '', null, false, undefined, quote)
@@ -853,7 +853,7 @@ test('P3: usage counts what reached a model, orders ties, flags idle entries and
   const commands = new BrainCommands(h.owner, h.options, async () => [], undefined, usage)
   const overview = () => commands.overview(h.session)
   assert.equal((await overview()).counts.idle, 0)
-  assert.deepEqual((await overview()).items.find(i => i.card.id === later).usage, { shown: 1, read: 1, quoted: 0, lastAt: now })
+  assert.deepEqual((await overview()).items.find(i => i.card.id === later).usage, { shown: 1, read: 1, quoted: 0, dismissed: 0, lastAt: now })
   now += IDLE_AFTER_MS
   const idle = await overview()
   assert.equal(idle.counts.idle, 2)
@@ -869,4 +869,104 @@ test('P3: usage counts what reached a model, orders ties, flags idle entries and
   assert.equal(existsSync(join(h.root, ghost)), false)
   usage.record('../escape', [a], 'shown')
   assert.equal(usage.get('../escape', a), undefined)
+})
+
+test('P3: "not relevant" is the person\'s signal: it lowers a tie, changes no entry and is not use', async t => {
+  const h = await setup(t)
+  let now = 20_000
+  const usage = new BrainUsage(h.root, () => now, 0)
+  const reader = new BrainReader(h.root, h.options, async () => [], usage)
+  const a = h.add('导出 甲方案')
+  const b = h.add('导出 乙方案')
+  const [first, second] = [a, b].sort()
+  const commands = new BrainCommands(h.owner, h.options, async () => [], undefined, usage)
+  const run = (text, role = 'direct') => commands.run(() => ({ sessionId: 's', role, cwd: h.cwd }), '/brain ' + text)
+  const order = async () => (await reader.query(h.session, { query: '导出' })).items.map(e => e.id)
+  assert.deepEqual(await order(), [first, second])
+  const revision = h.store.revision
+  const receipt = await run('irrelevant ' + first.slice(0, 8))
+  assert.match(receipt.notice, /与刚才的话题无关。条目没有改动/)
+  assert.deepEqual(receipt.actions.map(action => action.command), ['/brain revoke ' + first])
+  assert.equal(h.store.revision, revision, 'no entry revision')
+  assert.deepEqual(usage.get(h.store.id, first), { shown: 0, read: 0, quoted: 0, dismissed: 1, lastAt: now })
+  assert.deepEqual(await order(), [second, first])
+  // A model reading the entry later outweighs one dismissal.
+  await reader.query(h.session, { id: first })
+  assert.deepEqual(await order(), [first, second])
+  // It does not reset the idle clock, and counters from older files load without the field.
+  const before = usage.get(h.store.id, second)?.lastAt
+  now += 5000
+  await run('irrelevant ' + second)
+  assert.equal(usage.get(h.store.id, second).lastAt, before ?? now)
+  const overview = await commands.overview(h.session)
+  assert.equal(overview.items.find(item => item.card.id === second).usage.dismissed, 1)
+  await assert.rejects(run('irrelevant ' + first, 'member'), /member_read_only/)
+  await assert.rejects(run('irrelevant 00000000'), /brain_missing/)
+  const pending = h.store.propose(draft('还没批准'), 'author')
+  await assert.rejects(run('irrelevant ' + pending), /brain_confirmed_required/)
+  await assert.rejects(new BrainCommands(h.owner, h.options, async () => []).run(h.session, '/brain irrelevant ' + first), /brain_usage_irrelevant/)
+})
+
+test('before compaction a conversation with BrainPropose is asked once to propose what it learned', async t => {
+  const dir = tmpDir(t, 'brain-distill-')
+  const cwd = makeRepo(dir, { 'a.ts': 'export {}\n' })
+  const make = (name, deps) => {
+    const messages = []
+    let driver, sink
+    const manager = new AgentSessionManager({
+      storageFile: () => join(dir, name + '.json'),
+      brainPrompt: async () => '',
+      launch: (id, _cwd, events) => {
+        sink = events
+        driver = {
+          provider: 'codex', alive: true, busy: false,
+          async open(input) { return this.sessionId = input.resumeSessionId ?? 'mock' },
+          async close() { this.alive = false },
+          redactText: value => value,
+          async startTurn({ prompt, turnKey }) { messages.push(prompt); this.key = turnKey; this.busy = true; return { status: 'accepted' } },
+        }
+        return driver
+      },
+      ...deps,
+    })
+    t.after(() => manager.dispose())
+    return {
+      manager, messages,
+      async start() { this.id = (await manager.create({ cwd, policy: 'read-only' })).id },
+      async turn(text, used, extra) {
+        const sent = await manager.send(this.id, { text, ...extra })
+        assert.equal(sent.status, 'accepted', text)
+        if (used !== undefined) sink.onContextUsage({ usage: { totalTokens: used }, contextWindow: 1000 })
+        driver.busy = false
+        sink.onTurnCompleted(driver.key, { turnId: driver.key, stopReason: 'completed', error: null, usage: null, diff: null })
+      },
+    }
+  }
+  const h = make('with', { brainMcp: () => true })
+  await h.start()
+  await h.turn('第一条消息内容', 300)
+  await h.turn('第二条消息内容', 650)
+  assert.deepEqual(h.messages, ['第一条消息内容', '第二条消息内容'], 'below the threshold nothing is added')
+  // A host-composed turn never carries the request; the next message of the person's own does, once.
+  await h.turn('系统唤醒的内容', 660, { hostComposed: true })
+  assert.equal(h.messages.at(-1), '系统唤醒的内容')
+  await h.turn('第三条消息内容', 700)
+  assert.equal(h.messages.at(-1), BRAIN_DISTILL_NOTE + '第三条消息内容')
+  assert.match(BRAIN_DISTILL_NOTE, /BrainPropose.*最多 3 条.*不授予权限/)
+  assert.equal(h.manager.activeTurnOrigin(h.id), null)
+  assert.doesNotMatch(JSON.stringify(h.manager.getTimeline(h.id)), /上下文快要压缩/)
+  await h.turn('第四条消息内容', 720)
+  assert.equal(h.messages.at(-1), '第四条消息内容')
+  // After a compaction the window refills and the next crossing asks again.
+  await h.turn('第五条消息内容', 200)
+  await h.turn('第六条消息内容', 640)
+  await h.turn('第七条消息内容', 650)
+  assert.equal(h.messages.at(-1), BRAIN_DISTILL_NOTE + '第七条消息内容')
+
+  // Without the tool there is nothing to ask for.
+  const bare = make('without', {})
+  await bare.start()
+  await bare.turn('第一条消息内容', 900)
+  await bare.turn('第二条消息内容', 900)
+  assert.deepEqual(bare.messages, ['第一条消息内容', '第二条消息内容'])
 })

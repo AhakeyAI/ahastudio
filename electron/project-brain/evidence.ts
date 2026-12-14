@@ -234,6 +234,38 @@ export async function captureBaseline(root: string, entry: Entry, tasks: TaskFac
   return baseline
 }
 
+// Subjects that record housekeeping, not a decision worth the person's review time.
+const routine = /^(?:Merge (?:branch|pull request|remote-tracking|tag)\b|revert\b|wip\b|bump\b|release\b|v?\d+\.\d+\.\d+)|^(?:chore|docs?|tests?|style|ci|build)(?:\([^)]*\))?!?:/i
+const trailer = /^(?:[A-Za-z-]+: .+|Generated with .+)$/
+const decisionLine = /^(?:[-*#> ]*)(?:\*\*)?(?:决策|取舍|否决|原因|理由|Decision|Rationale|Rejected)(?:\*\*)?\s*[:： ]/i
+const DOC_EXCERPTS = 3
+
+/**
+ * The first paragraph of each commit message body: where authors write why. A merge without a
+ * body of its own speaks through the tip of the branch it merged.
+ */
+async function commitReasons(root: string) {
+  const reasons = new Map<string, string>()
+  const merged = new Map<string, string>()
+  const log = await git(root, ['log', '-240', '--no-show-signature', '--format=%H%x00%P%x00%b%x1e', 'HEAD'])
+  if (log.exitCode !== 0 || log.truncated) return reasons
+  for (const record of log.stdout.split('\x1e')) {
+    const [commit, parents, body] = record.replace(/^\s+/, '').split('\0')
+    if (!commit) continue
+    const tip = parents?.split(' ')[1]
+    if (tip) merged.set(commit, tip)
+    const paragraph = (body ?? '').split(/\r?\n\s*\r?\n/)
+      .map(part => part.split(/\r?\n/).filter(line => !trailer.test(line.trim())).join(' ').trim())
+      .find(part => part.length >= 12)
+    if (paragraph) reasons.set(commit, paragraph.replace(/\s+/g, ' ').slice(0, 600))
+  }
+  for (const [commit, tip] of merged) {
+    const reason = reasons.get(tip)
+    if (reason && !reasons.has(commit)) reasons.set(commit, reason)
+  }
+  return reasons
+}
+
 // Bound collection to committed metadata. Never ingest task notes, diff bodies or untracked files.
 export async function collectSeeds(root: string, tasks: TaskFact[], secrets: readonly string[]) {
   const log = await git(root, ['log', '-48', '--no-show-signature', '--first-parent', '--diff-merges=first-parent',
@@ -249,6 +281,7 @@ export async function collectSeeds(root: string, tasks: TaskFact[], secrets: rea
     } catch { /* Only the skipped count crosses IPC. */ }
     skipped++
   }
+  const reasons = await commitReasons(root)
   const commits = log.stdout.split(/\0(?=[0-9a-f]{40}(?:[0-9a-f]{24})?\0)/)
   const head = commits[1]?.split('\0')[0]
   const headCache = new Map<string, string | null>()
@@ -261,6 +294,7 @@ export async function collectSeeds(root: string, tasks: TaskFact[], secrets: rea
     const [commit, raw, ...files] = record.split('\0')
     if (!commit || !raw) continue
     const title = raw.trim().slice(0, 196)
+    if (routine.test(title)) { skipped++; continue }
     const paths = files.map(p => p.replace(/^\n/, '')).filter(p => safePath(p) && !/(^|\/)(?:setup-notes\/|AGENTS\.md$|README\b)/i.test(p))
     const ranked = [
       ...paths.filter(p => code.test(p) && !/(^|\/)(tests?|fixtures)\//.test(p)),
@@ -281,7 +315,8 @@ export async function collectSeeds(root: string, tasks: TaskFact[], secrets: rea
     const matches: string[] = title.match(/\bTASK-\d+\b/g) ?? []
     const task = tasks.find(t => matches.includes(t.id))
     const tags = /permission|auto[_ -]?(?:review|mode|first)|权限/i.test(title) ? ['权限', 'Auto'] : []
-    add({ title, kind: 'pointer', body: '历史变更线索 · ' + title, sourceType: task ? 'task' : 'git',
+    // Prefer the author's own explanation; a bare subject is only a lead to where something changed.
+    add({ title, kind: 'pointer', body: reasons.get(commit) ?? '历史变更线索 · ' + title, sourceType: task ? 'task' : 'git',
       sourceId: task?.key ?? commit, scope: {}, tags,
       evidenceRefs: [{ commit, path, digest: hash(baseline), ...(task ? { task: task.key } : {}) }] })
   }
@@ -301,12 +336,20 @@ export async function collectSeeds(root: string, tasks: TaskFact[], secrets: rea
     const docs = await git(root, ['ls-tree', '-r', '-z', '--name-only', head, '--', 'docs', 'adr'])
     for (const path of docs.stdout.split('\0').filter(p => safePath(p) && document.test(p)).slice(0, 8)) {
       const text = await readHead(path)
-      const excerpt = text?.split(/\r?\n/).find(line =>
-        /^(?:[-*# ]*)(?:决策|取舍|否决|原因|理由|Decision|Rationale|Rejected)\s*[:： ]/i.test(line) && line.length > 12)
-      if (!text || !excerpt || /AGENTS\.md/i.test(excerpt)) { skipped++; continue }
-      add({ title: path.slice(-180), body: excerpt.trim(), kind: 'decision', sourceType: 'document',
-        sourceId: path, scope: {}, tags: ['设计'], evidenceRefs: [{ commit: head, path, digest: hash(text) }] })
+      const excerpts = (text?.split(/\r?\n/) ?? []).filter(line => decisionLine.test(line) && line.length > 12 && !/AGENTS\.md/i.test(line))
+        .slice(0, DOC_EXCERPTS)
+      if (!text || !excerpts.length) { skipped++; continue }
+      for (const excerpt of excerpts) {
+        // The decision itself is the title a later search has to find; the file is only its source.
+        const statement = excerpt.replace(decisionLine, '').replace(/\*\*/g, '').trim() || excerpt.trim()
+        add({ title: statement.length > 80 ? statement.slice(0, 79) + '…' : statement, body: excerpt.trim() + '\n出自 ' + path.slice(-180),
+          kind: 'decision', sourceType: 'document', sourceId: path, scope: {}, tags: ['设计'],
+          evidenceRefs: [{ commit: head, path, digest: hash(text) }] })
+      }
     }
   }
+  // Written decisions first, then task records, then commit leads: review time goes to the best candidates.
+  const rank = (item: Candidate) => item.sourceType === 'document' ? 0 : item.sourceType === 'task' ? 1 : 2
+  items.sort((a, b) => rank(a) - rank(b))
   return { items, skipped }
 }

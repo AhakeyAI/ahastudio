@@ -683,3 +683,112 @@ test('UX: rewrite changes title and body in one revision, in a project and in th
   const rewritten = await run('me rewrite ' + mine.card.id + ' 回答一律用中文 | 代码注释用英文')
   assert.deepEqual([rewritten.card.title, rewritten.card.body, rewritten.card.scope], ['回答一律用中文', '代码注释用英文', '所有项目'])
 })
+
+test('seed quality: written decisions first, commit reasons instead of bare subjects, routine commits skipped', async t => {
+  const { cwd, git } = fixture(t)
+  const commit = (file, text, ...message) => {
+    writeFileSync(join(cwd, file), text)
+    git('add', file)
+    git('commit', '-q', ...message.flatMap(part => ['-m', part]))
+  }
+  commit('docs/adr-design.md', [
+    '# 设计', '', '决策：保持人工确认，避免错误提交。', '- **取舍**：先做本地存储，暂不引入 SQLite。',
+    '否决：自动合并分支，因为会绕过评审。', '理由：第四条不应被收录，因为每份文档最多三条。', '决策：见 AGENTS.md 的通用规则。',
+  ].join('\n'), 'docs: record decisions')
+  commit('b.ts', 'export const b = 1\n', 'fix(export): write to a per-run directory',
+    'Concurrent exports overwrote each other in the shared temp file.', 'Co-Authored-By: Someone <s@example.test>')
+  commit('c.ts', 'export const c = 1\n', 'chore: bump deps')
+  commit('d.ts', 'export const d = 1\n', 'feat(ui): compact toolbar')
+  // A merge with no body of its own speaks through the branch it merged.
+  git('checkout', '-q', '-b', 'side')
+  commit('e.ts', 'export const e = 1\n', 'feat(cache): bounded LRU', 'Unbounded growth exhausted memory on long sessions.')
+  git('checkout', '-q', '-')
+  git('merge', '-q', '--no-ff', 'side', '-m', 'merge(cache): bounded LRU')
+
+  const { items, skipped } = await collectSeeds(cwd, [], [])
+  const docs = items.filter(item => item.sourceType === 'document')
+  assert.deepEqual(docs.map(item => item.title), ['保持人工确认，避免错误提交。', '先做本地存储，暂不引入 SQLite。', '自动合并分支，因为会绕过评审。'])
+  assert.match(docs[1].body, /^- \*\*取舍\*\*：先做本地存储，暂不引入 SQLite。\n出自 docs\/adr-design\.md$/)
+  assert.deepEqual(items.slice(0, 3).map(item => item.sourceType), ['document', 'document', 'document'])
+  const lead = title => items.find(item => item.sourceType === 'git' && item.title === title)
+  assert.equal(lead('fix(export): write to a per-run directory').body, 'Concurrent exports overwrote each other in the shared temp file.')
+  assert.equal(lead('merge(cache): bounded LRU').body, 'Unbounded growth exhausted memory on long sessions.')
+  assert.equal(lead('feat(ui): compact toolbar').body, '历史变更线索 · feat(ui): compact toolbar')
+  assert.equal(lead('chore: bump deps'), undefined)
+  assert.ok(skipped >= 1)
+  assert.ok(!JSON.stringify(items).includes('Co-Authored-By'))
+  assert.ok(items.every(item => item.evidenceRefs.length === 1 && !item.hardConstraint && !item.alwaysOn))
+})
+
+test('the person\'s preferences travel as an exported JSON and arrive as pending candidates', async t => {
+  const a = fixture(t)
+  const b = fixture(t)
+  assert.match((await a.run('me export')).text, /还没有已批准的全局偏好/)
+  for (const text of ['回答一律用中文', '提交信息用英文 | 团队约定']) {
+    const made = await a.run('me 记住：' + text)
+    await a.run('me approve ' + made.card.id)
+  }
+  await a.run('me 记住：还没批准的不导出')
+  const exported = await a.run('me export')
+  assert.match(exported.notice, /已导出 2 条/)
+  const file = JSON.parse(exported.copy)
+  assert.deepEqual([file.kind, file.version, file.entries.length], ['ahastudio-preferences', 1, 2])
+  assert.deepEqual(file.entries.find(e => e.title === '提交信息用英文'), { title: '提交信息用英文', body: '团队约定' })
+  assert.ok(!exported.copy.includes('还没批准'))
+  // Only the person's own layer travels, and only the person can move it.
+  await assert.rejects(a.run('export'), /brain_usage_export/)
+  await assert.rejects(a.run('import ' + exported.copy), /brain_usage_import/)
+  await assert.rejects(a.run('me export', 'member'), /member_read_only/)
+
+  const imported = await b.run('me import ' + exported.copy)
+  assert.match(imported.notice, /已导入 2 条待审偏好。逐条批准后才会生效。/)
+  assert.equal(isBrainWrite('/brain me import ' + exported.copy), true)
+  const pending = await b.run('me list pending')
+  assert.equal(pending.rows.length, 2)
+  assert.ok(pending.rows.every(row => row.card.status === 'pending' && row.card.kind === '偏好'))
+  assert.match((await b.run('me export')).text, /还没有已批准的全局偏好/, 'nothing imported is in effect yet')
+  assert.match((await b.run('me import ' + exported.copy)).notice, /已导入 0 条待审偏好，另有 2 条已存在/)
+  for (const bad of ['not json', '{"kind":"other","version":1,"entries":[]}', JSON.stringify({ ...file, entries: [] }),
+    JSON.stringify({ ...file, entries: [{ title: 'x', body: 'y', hardConstraint: true }] }), JSON.stringify({ ...file, extra: 1 })]) {
+    await assert.rejects(b.run('me import ' + bad), /brain_import_invalid/, bad)
+  }
+  await assert.rejects(b.run('me import ' + JSON.stringify({ ...file, entries: [{ title: 'token', body: 'ghp_' + 'X'.repeat(40) }] })), /credential/)
+})
+
+test('imported preferences can be approved together after one preview; model proposals never ride along', async t => {
+  const a = fixture(t)
+  const { root, cwd, run } = fixture(t)
+  await assert.rejects(run('approve all'), /brain_usage_approve/)
+  assert.match((await run('me approve all')).text, /没有可以整批批准的待审偏好/)
+  for (const text of ['回答一律用中文', '提交信息用英文', '评审先给结论']) {
+    await a.run('me approve ' + (await a.run('me 记住：' + text)).card.id)
+  }
+  const imported = await run('me import ' + (await a.run('me export')).copy)
+  assert.deepEqual(imported.actions.map(action => action.command), ['/brain me list pending', '/brain me approve all'])
+  // A model's cross-project proposal waits beside them and must stay pending.
+  const projects = new BrainProjects(root, { secrets: () => [], clock: () => Date.now() })
+  const proposed = projects.user().propose({ kind: 'preference', title: '模型提议的偏好', body: '模型写的', scope: {}, tags: [],
+    evidenceRefs: [], sourceType: 'agent', sourceId: '对话模型' }, 'agent:session:s')
+  const fresh = new BrainCommands(root, { secrets: () => [] }, async () => [])
+  const go = (text, role = 'direct', session = 's9') => fresh.run(() => ({ sessionId: session, role, cwd }), '/brain ' + text)
+  await assert.rejects(go('me approve all', 'member'), /member_read_only/)
+
+  const preview = await go('me approve all')
+  assert.match(preview.confirm, /^[A-HJKMNP-Z2-9]{6}$/)
+  assert.match(preview.text, /批准以下 3 条你自己写的或导入的偏好/)
+  for (const title of ['回答一律用中文', '提交信息用英文', '评审先给结论']) assert.ok(preview.text.includes(title), title)
+  assert.ok(!preview.text.includes('模型提议的偏好'))
+  // Another session cannot spend the code, and a candidate added after the preview is not swept in.
+  await assert.rejects(go('confirm ' + preview.confirm, 'direct', 'other'), /brain_preview_invalid/)
+  const late = await go('me 记住：预览之后才写的')
+  await go('confirm ' + preview.confirm)
+  const rows = (await go('me list all')).rows.map(row => [row.card.title, row.card.status])
+  assert.deepEqual(rows.filter(([, status]) => status === 'confirmed').map(([title]) => title).sort(), ['回答一律用中文', '提交信息用英文', '评审先给结论'].sort())
+  assert.deepEqual(rows.filter(([, status]) => status === 'pending').map(([title]) => title).sort(), ['模型提议的偏好', '预览之后才写的'].sort())
+  assert.ok(proposed && late.card.id)
+  await assert.rejects(go('confirm ' + preview.confirm), /brain_preview_invalid/)
+  // Editing one of them between preview and confirmation voids the whole preview.
+  const again = await go('me approve all')
+  await go('me reject ' + late.card.id)
+  await assert.rejects(go('confirm ' + again.confirm), /brain_invalid_selection|brain_stale/)
+})

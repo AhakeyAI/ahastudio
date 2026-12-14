@@ -479,7 +479,7 @@ export interface BrainOverviewItem {
   /** Set on pending candidates a model proposed: who proposed it. */
   proposedBy?: string;
   /** How often models were given this entry, read its body, or got it quoted by the person. */
-  usage?: { shown: number; read: number; quoted: number; lastAt: number };
+  usage?: { shown: number; read: number; quoted: number; dismissed: number; lastAt: number };
   /** In effect but not given to any model for a long time. */
   idle?: true;
   /** One of the person's cross-project preferences; its commands start with `/brain me`. */
@@ -511,6 +511,8 @@ export interface BrainReceipt {
   actions?: BrainAction[];
   edits?: BrainAction[];
   cleared?: boolean;
+  /** Text the person may want on the clipboard, e.g. exported preferences. */
+  copy?: string;
   /** Local-only: a usage template the composer can insert after a failed command. */
   fill?: string;
 }

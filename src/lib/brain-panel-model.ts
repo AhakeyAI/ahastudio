@@ -48,6 +48,7 @@ export function brainUsageText(item: BrainOverviewItem, now: number): string | n
     used.shown ? `提供 ${used.shown} 次` : '',
     used.read ? `模型读取正文 ${used.read} 次` : '',
     used.quoted ? `本人引用 ${used.quoted} 次` : '',
+    used.dismissed ? `你标记不相关 ${used.dismissed} 次` : '',
     days === 0 ? '最近今天' : `最近 ${days} 天前`,
   ].filter(Boolean).join(' · ');
 }
@@ -164,6 +165,19 @@ function wordingCommand(base: string, original: { title: string; body: string },
   const newBody = text === original.body.trim() ? '' : text;
   if (!newTitle && !newBody) return allowUnchanged ? { ok: true, command: base } : { ok: false, error: '没有改动。' };
   return { ok: true, command: `${base} ${newTitle} | ${newBody}`.replace(/ {2}/g, ' ').trimEnd() };
+}
+
+/** The person's own pending preferences (written or imported, not model proposals): enough of them to approve together. */
+export function ownPendingPreferences(items: readonly BrainOverviewItem[]): number {
+  return items.filter((item) => item.global && item.card.status === 'pending' && !item.proposedBy && !item.batch).length;
+}
+
+/** Imports preferences exported on another machine; the host validates the JSON. */
+export function importCommand(text: string): Built {
+  const json = text.trim();
+  if (!json) return { ok: false, error: '请粘贴导出的 JSON。' };
+  if (json.length > 11000) return { ok: false, error: '内容过长，请分批导入（每次约 1 万字以内）。' };
+  return { ok: true, command: `/brain me import ${json}` };
 }
 
 /** Rejecting with a reason teaches the proposing model; without one it is a plain rejection. */
