@@ -176,7 +176,7 @@ test('renderer: the memory tool is a launcher tab, keeps receipts separate and t
   assert.match(memory, /useBrainReceipt\(target, undefined, undefined, undefined, \{ confirmInput: true/)
   assert.doesNotMatch(memory, /brainCommand/)
   const receipt = read('components/agent-session/BrainReceipt.tsx')
-  assert.match(receipt, /typed\.trim\(\) !== value\.confirm/)
+  assert.match(receipt, /typed\.trim\(\)\.toUpperCase\(\) !== value\.confirm/)
   const composer = read('components/agent-session/SessionComposer.tsx')
   assert.match(composer, /if \(!openBrainPanel\(id\)\) void brain\.run/)
   const workspace = read('components/LocalTerminalWorkspace.tsx')
@@ -222,6 +222,9 @@ test('renderer: the composer mounts the notice bar and notices open the right qu
   const bar = read('components/agent-session/BrainNotice.tsx')
   assert.match(bar, /openBrainPanel\(notice\.entryId, notice\.filter\)/)
   assert.doesNotMatch(bar, /localStorage|brainCommand/)
+  // Quick approve / reject run through the composer's receipt runner, never a private IPC call.
+  assert.match(bar, /onRun\(notice\.quick!\.approve\)/)
+  assert.match(composer, /onRun=\{\(command\) => \{ void brain\.run\(command\); \}\}/)
   const workspace = read('components/LocalTerminalWorkspace.tsx')
   assert.match(workspace, /onOpenBrain\(\(\{ entryId, filter \}\)/)
   const memory = read('components/brain/BrainMemoryPanel.tsx')
@@ -241,4 +244,29 @@ test('renderer: memory panel shows how models used an entry, the idle queue and 
   assert.deepEqual(m.rejectCommand('abc@r1', '  任务进度，\n不是长期知识 '), { ok: true, command: '/brain reject abc@r1 任务进度， 不是长期知识' })
   assert.deepEqual(m.rejectCommand('abc@r1', ''), { ok: true, command: '/brain reject abc@r1' })
   assert.equal(m.rejectCommand('abc@r1', 'x'.repeat(201)).ok, false)
+})
+
+test('renderer: one candidate is settled from the notice, and the panel approves with or without edits', async t => {
+  const m = await loadModel(t, 'brain-panel-model')
+  const card = { id: 'abc', short: 'abc', revision: 1, title: '标题', body: '正文', kind: '决策', status: 'pending', statusLabel: '待审', scope: '整个项目', flags: [], tags: [], source: '', refs: [] }
+  const actions = prefix => [{ label: '批准', command: prefix + ' approve abc@r1' }, { label: '驳回', command: prefix + ' reject abc@r1', confirm: '确认驳回' }]
+  const overview = items => ({ status: 'ready', counts: { active: 0, pending: items.length, review: 0, idle: 0, all: items.length }, items })
+  const row = (extra = {}) => ({ card, active: false, review: false, proposedBy: '对话模型', actions: actions('/brain'), ...extra })
+  const [one] = m.brainNotices(overview([row()]), new Set())
+  assert.deepEqual([one.quick, one.action], [{ approve: '/brain approve abc@r1', reject: '/brain reject abc@r1' }, '查看全文'])
+  const [mine] = m.brainNotices(overview([row({ global: true, actions: actions('/brain me') })]), new Set())
+  assert.deepEqual(mine.quick, { approve: '/brain me approve abc@r1', reject: '/brain me reject abc@r1' })
+  // Batches and several candidates are reviewed in the panel.
+  const [batch] = m.brainNotices(overview([row({ batch: 'b1', actions: [{ label: '打开批次', command: '/brain batch b1' }] })]), new Set())
+  assert.deepEqual([batch.quick, batch.action], [undefined, '去审核'])
+  const [many] = m.brainNotices(overview([row(), row({ card: { ...card, id: 'def' } })]), new Set())
+  assert.equal(many.quick, undefined)
+
+  const original = { title: '标题', body: '正文' }
+  const approve = (title, body, prefix = '/brain') => m.approveCommand(prefix, 'abc@r1', original, title, body)
+  assert.deepEqual(approve(' 标题 ', '正文\n'), { ok: true, command: '/brain approve abc@r1' })
+  assert.deepEqual(approve('新标题', '正文'), { ok: true, command: '/brain approve abc@r1 新标题 |' })
+  assert.deepEqual(approve('标题', '新正文\n第二行'), { ok: true, command: '/brain approve abc@r1 | 新正文\n第二行' })
+  assert.deepEqual(approve('新标题', '新正文', '/brain me'), { ok: true, command: '/brain me approve abc@r1 新标题 | 新正文' })
+  for (const [title, body] of [['', '正文'], ['a|b', '正文'], ['标题', ' '], ['x'.repeat(201), '正文']]) assert.equal(approve(title, body).ok, false)
 })

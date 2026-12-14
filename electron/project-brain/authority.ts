@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto'
+import { createHash, randomInt } from 'node:crypto'
 import { mkdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { durableWriteTempPath, writeFileDurableSync } from '../persistence/durable-file-write.js'
@@ -43,6 +43,13 @@ export function claimSubmission(root: string, person: Submission) {
   writeFileDurableSync(durableWriteTempPath(file), file, String(person.submittedAt), 0o600)
 }
 
+// No 0/O, 1/I/L: the person reads the code off a card and types it.
+const CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'
+/** Six characters to type. The code binds one preview to one session for two minutes; it is not a secret. */
+export const previewCode = () => Array.from({ length: 6 }, () => CODE_ALPHABET[randomInt(CODE_ALPHABET.length)]).join('')
+/** What the person typed, as the code was issued (case and surrounding space do not matter). */
+export const typedCode = (text: string) => text.trim().toUpperCase()
+
 export type PreviewSlots = Map<string, {
   owner: symbol; kind: 'store' | 'registry' | 'relink'; code: string; projectId: string
   role: string; time: number; value: unknown
@@ -55,7 +62,7 @@ export class Previews<T> {
     private readonly kind: 'store' | 'registry' | 'relink' = 'store') {}
 
   issue(person: Submission, now: number, value: T) {
-    const code = randomUUID()
+    const code = previewCode()
     for (const [session, p] of this.pending) if (now - p.time >= 120_000) this.pending.delete(session)
     this.pending.set(person.sessionId, { owner: this.owner, kind: this.kind,
       projectId: person.projectId, role: person.role, time: now, code, value })
@@ -64,7 +71,7 @@ export class Previews<T> {
 
   consume(person: Submission, now: number, code: string): T {
     const p = this.pending.get(person.sessionId)
-    if (!p || p.owner !== this.owner || p.code !== code || p.role !== person.role || now - p.time >= 120_000) {
+    if (!p || p.owner !== this.owner || p.code !== typedCode(code) || p.role !== person.role || now - p.time >= 120_000) {
       throw new Error('brain_preview_invalid')
     }
     checkPerson(person, p.projectId, now, p.time)

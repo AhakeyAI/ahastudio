@@ -1155,7 +1155,7 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
 
   return (
     <div className="asv-dock-inner">
-      <BrainNoticeBar target={brainTargetValue} onFallback={(command) => { void brain.run(command); }} />
+      <BrainNoticeBar target={brainTargetValue} onFallback={(command) => { void brain.run(command); }} onRun={(command) => { void brain.run(command); }} />
       {brain.card}
       {brainQuote && <div className="brain-receipt">
         <header>{brainQuote === 'invalid' ? '引用已失效，请重新引用或移除后发送' :

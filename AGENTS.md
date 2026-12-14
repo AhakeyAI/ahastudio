@@ -155,6 +155,8 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   ranking ties and the idle queue. The person's cross-project preferences live in the reserved store
   `USER_LAYER_ID` (`/brain me …`, `/brain global <id>`, `BrainPropose` `scope: "user"`). Contract:
   `docs/project-brain-query.md`. Tests: `tests/project-brain*.test.mjs`.
+  Visual harness: `screenshot/brain-preview.html` (mocked bridge, `?view=list|pending|detail|notice&w=340`)
+  with `ASV_URL` / `ASV_SHOTS` pointing `screenshot/capture.cjs` at it; its CSS imports must match `src/main.tsx`.
 - `src/components/diff/UnifiedDiffView.tsx` is the only diff renderer (right-panel `PanelPreview`,
   conversation `DiffBlock`, member `WorktreeDiff`); its model is `src/lib/unified-diff-model.ts`. Code
   review context goes to conversations / the Orchestrator / PTYs via `src/lib/agent-prompt-targets.ts`

@@ -68,3 +68,5 @@
 .brain-notice-go:hover { border-color: currentColor; }
 .brain-notice-close { display: inline-flex; padding: 3px; border-color: transparent !important; background: transparent !important; color: var(--workspace-muted); }
 .brain-notice-close:hover { color: var(--workspace-ink-strong); }
+.brain-notice-go.is-primary { background: var(--accent-text); border-color: var(--accent-text); color: var(--workspace-bg); }
+.brain-notice-go.is-armed { color: var(--danger); border-color: var(--danger); background: var(--danger-soft); }

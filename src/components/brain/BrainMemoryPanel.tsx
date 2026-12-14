@@ -2,7 +2,7 @@ import { useEffect, useState, type ReactNode } from 'react';
 import { ArrowLeft, Brain, Plus, Search, X } from 'lucide-react';
 import type { BrainAction, BrainOverviewItem, BrainTarget } from '../../types';
 import {
-  BRAIN_FILTERS, brainUsageText, rejectCommand,
+  BRAIN_FILTERS, approveCommand, brainUsageText, rejectCommand,
   defaultBrainFilter,
   editCommand,
   filterBrainItems,
@@ -70,26 +70,48 @@ function FormSection({ title, hint, error, children }: { title: string; hint?: s
   );
 }
 
-function RejectWithReason({ item, run, busy }: { item: BrainOverviewItem; run: Run; busy: boolean }) {
+/** Settles one pending candidate: approve it as written or as reworded, or reject it with an optional reason. */
+function ReviewPending({ item, run, busy }: { item: BrainOverviewItem; run: Run; busy: boolean }) {
+  const original = { title: item.card.title, body: item.card.body ?? '' };
+  const [title, setTitle] = useState(original.title);
+  const [body, setBody] = useState(original.body);
   const [reason, setReason] = useState('');
   const [error, setError] = useState<string | null>(null);
-  const submit = () => {
-    const built = rejectCommand(item.card.id + '@r' + item.card.revision, reason);
+  const prefix = item.global ? '/brain me' : '/brain';
+  const ref = item.card.id + '@r' + item.card.revision;
+  const edited = title.trim() !== original.title.trim() || body.trim() !== original.body.trim();
+  const submit = (built: { ok: true; command: string } | { ok: false; error: string }) => {
     if (!built.ok) return setError(built.error);
     setError(null);
-    void run(item.global ? built.command.replace('/brain reject ', '/brain me reject ') : built.command);
+    void run(built.command);
+  };
+  const reject = () => {
+    const built = rejectCommand(ref, reason);
+    submit(built.ok && item.global ? { ok: true, command: built.command.replace('/brain reject ', '/brain me reject ') } : built);
   };
   return (
-    <div className="bmp-reject">
-      <input
-        value={reason} maxLength={200} disabled={busy} aria-label="驳回原因"
-        placeholder={item.proposedBy ? '驳回原因（可选）：模型下次提议时会看到' : '驳回原因（可选）'}
-        onChange={(e) => setReason(e.currentTarget.value)}
-        onKeyDown={(e) => { if (e.key === 'Enter' && reason.trim()) submit(); }}
-      />
-      <button type="button" disabled={busy || !reason.trim()} onClick={submit}>驳回并说明</button>
-      {error && <small role="alert">{error}</small>}
-    </div>
+    <fieldset className="bmp-form bmp-review">
+      <legend>审核</legend>
+      <input value={title} disabled={busy} maxLength={200} aria-label="标题" onChange={(e) => setTitle(e.currentTarget.value)} />
+      <textarea value={body} disabled={busy} rows={5} aria-label="正文" onChange={(e) => setBody(e.currentTarget.value)} />
+      <small className="bmp-hint">可以先改措辞再批准，批准的就是你看到的这一版。批准前不会提供给任何模型。</small>
+      <div className="bmp-review-row">
+        <button type="button" className="is-primary" disabled={busy} onClick={() => submit(approveCommand(prefix, ref, original, title, body))}>
+          {edited ? '按修改批准' : '批准'}
+        </button>
+        {edited && <button type="button" disabled={busy} onClick={() => { setTitle(original.title); setBody(original.body); setError(null); }}>还原</button>}
+      </div>
+      <div className="bmp-reject">
+        <input
+          value={reason} maxLength={200} disabled={busy} aria-label="驳回原因"
+          placeholder={item.proposedBy ? '驳回原因（可选）：模型下次提议时会看到' : '驳回原因（可选）'}
+          onChange={(e) => setReason(e.currentTarget.value)}
+          onKeyDown={(e) => { if (e.key === 'Enter') reject(); }}
+        />
+        <button type="button" disabled={busy} onClick={reject}>{reason.trim() ? '驳回并说明' : '驳回'}</button>
+      </div>
+      {error && <small className="bmp-error" role="alert">{error}</small>}
+    </fieldset>
   );
 }
 
@@ -273,19 +295,20 @@ export function BrainMemoryPanel({
         <button type="button" className="bmp-back" onClick={() => setSelectedId(null)}><ArrowLeft size={13} />返回列表</button>
         <p className={`bmp-status${selected.review ? ' is-review' : selected.active ? ' is-active' : ''}`}>{statusHint(selected)}</p>
         <BrainEntryCard card={selected.card} />
+        {selected.card.status === 'pending' && !selected.batch && (
+          <ReviewPending key={selected.card.id + '@' + selected.card.revision} item={selected} run={run} busy={busy} />
+        )}
         {brainUsageText(selected, Date.now()) && <p className="bmp-usage">使用情况：{brainUsageText(selected, Date.now())}</p>}
         <ActionButtons
           busy={busy}
           run={run}
           actions={[
-            ...selected.actions,
+            // A single candidate is settled in the review form below.
+            ...selected.actions.filter(() => Boolean(selected.batch) || selected.card.status !== 'pending'),
             { label: '修订历史', command: (selected.global ? '/brain me history ' : '/brain history ') + selected.card.id },
             { label: '永久清除…', command: (selected.global ? '/brain me purge ' : '/brain purge ') + selected.card.id, confirm: '预览清除' },
           ]}
         />
-        {selected.card.status === 'pending' && !selected.batch && (
-          <RejectWithReason key={selected.card.id + '@' + selected.card.revision} item={selected} run={run} busy={busy} />
-        )}
         {selected.edit && <EditForms key={selected.card.id + '@' + selected.card.revision} item={selected} run={run} busy={busy} />}
       </div>
     ) : (
@@ -345,7 +368,8 @@ export function BrainMemoryPanel({
         </button>
       </div>
       <div className="bmp-filters" role="tablist" aria-label="按状态筛选">
-        {BRAIN_FILTERS.map((f) => (
+        {/* Queues that are empty stay out of the way; five labels do not fit a narrow panel. */}
+        {BRAIN_FILTERS.filter((f) => (f.id !== 'review' && f.id !== 'idle') || overview.counts[f.id] > 0 || shownFilter === f.id).map((f) => (
           <button
             key={f.id}
             type="button"

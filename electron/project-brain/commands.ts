@@ -78,6 +78,7 @@ const help = [
   '/brain quote <id> · 将一条已核验记忆附到下一条本人消息，发送前再次核验',
   '/brain retitle <id> <新标题> · 更正索引标题，保留原证据',
   '/brain approve|reject|revoke|verify <id> · /brain edit <id> <新正文>',
+  '/brain approve <id> <新标题> | <新正文> · 改后批准；| 的任一侧留空表示保留原文',
   '/brain reject <id> <原因> · 驳回并说明原因（限 200 字），模型之后提议时会看到，从而少提同类候选',
   '/brain scope <id> project 或 branch=main platform=win32 task=TASK-1（平台可写 win32/windows、darwin/mac、linux）',
   '/brain rank <id> <硬约束 0/1> <常驻 0/1> <优先级 0–100>',
@@ -654,6 +655,16 @@ export class BrainCommands {
     if ((action === 'approve' || action === 'reject' || action === 'revoke') && !rest.length) {
       store.change(user, { action, ...ref })
       return after(savedNotice[action]!, action === 'revoke' ? changed() : undefined)
+    }
+    if (action === 'approve') {
+      const text = args.slice(key.length).trim()
+      const split = text.indexOf('|')
+      if (split < 0) return usage()
+      const title = text.slice(0, split).trim()
+      const body = text.slice(split + 1).trim()
+      if (!title && !body) return usage()
+      store.change(user, { action, ...ref, ...(title ? { title } : {}), ...(body ? { body } : {}) })
+      return after('已按你的修改批准 · 从下一轮对话起按范围生效')
     }
     if (action === 'reject') {
       store.change(user, { action, ...ref, reason: args.slice(key.length).trim() })

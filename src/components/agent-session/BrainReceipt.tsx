@@ -187,12 +187,12 @@ function Receipt({ value, busy, run, close, fill, confirmInput }: { value: Brain
     </>}
     {value.confirm && confirmInput && <form className="brain-confirm" onSubmit={event => {
       event.preventDefault()
-      if (typed.trim() === value.confirm) void run('/brain confirm ' + value.confirm)
+      if (typed.trim().toUpperCase() === value.confirm) void run('/brain confirm ' + value.confirm)
     }}>
-      <span>核对以上内容后，亲手输入预览码 <code>{value.confirm}</code> 确认</span>
-      <input value={typed} disabled={busy} aria-label="预览码" spellCheck={false} autoComplete="off"
+      <span>核对以上内容后，输入预览码 <code>{value.confirm}</code> 确认（不分大小写，2 分钟内有效）</span>
+      <input value={typed} disabled={busy} aria-label="预览码" spellCheck={false} autoComplete="off" maxLength={6} autoFocus
         onChange={event => setTyped(event.currentTarget.value)} />
-      <button type="submit" disabled={busy || typed.trim() !== value.confirm}>确认</button>
+      <button type="submit" disabled={busy || typed.trim().toUpperCase() !== value.confirm}>确认</button>
     </form>}
     {value.confirm && !confirmInput && <p>核对后请亲自输入或粘贴以下命令确认<br /><code>/brain confirm {value.confirm}</code>
       {typeof navigator !== 'undefined' && navigator.clipboard && <button type="button" className="brain-copy" onClick={() => {

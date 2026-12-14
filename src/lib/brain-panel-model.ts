@@ -76,6 +76,8 @@ export interface BrainNotice {
   action: string;
   filter: BrainFilter;
   entryId?: string;
+  /** A single candidate can be settled in place with the same commands its card offers. */
+  quick?: { approve: string; reject: string };
 }
 
 const quoted = (titles: string[], total: number) =>
@@ -87,12 +89,14 @@ export function brainNotices(overview: BrainOverview | null, dismissed: Readonly
   const proposals = overview.items.filter((item) => item.card.status === 'pending' && item.proposedBy);
   if (proposals.some((item) => !dismissed.has(item.card.id))) {
     const by = [...new Set(proposals.map((item) => item.proposedBy!))];
+    const quick = proposals.length === 1 ? quickActions(proposals[0]!) : undefined;
     notices.push({
       kind: 'proposals', keys: proposals.map((item) => item.card.id),
       title: `${by.length === 1 ? by[0] + ' ' : '模型'}提议了 ${proposals.length} 条项目记忆候选`,
       detail: `${quoted(proposals.slice(0, 2).map((item) => item.card.title), proposals.length)} · 你批准前不会提供给任何模型`,
-      action: '去审核', filter: 'pending',
+      filter: 'pending',
       ...(proposals.length === 1 ? { entryId: proposals[0]!.card.id } : {}),
+      ...(quick ? { quick, action: '查看全文' } : { action: '去审核' }),
     });
   }
   const review = overview.items.filter((item) => item.review);
@@ -108,6 +112,13 @@ export function brainNotices(overview: BrainOverview | null, dismissed: Readonly
   return notices;
 }
 
+function quickActions(item: BrainOverviewItem): BrainNotice['quick'] {
+  const find = (word: string) => item.actions.find((action) => new RegExp(`^/brain (?:me )?${word} `).test(action.command))?.command;
+  const approve = find('approve');
+  const reject = find('reject');
+  return approve && reject ? { approve, reject } : undefined;
+}
+
 type Built = { ok: true; command: string } | { ok: false; error: string };
 const oneLine = (text: string) => text.replace(/\s+/g, ' ').trim();
 
@@ -119,6 +130,21 @@ export function proposeCommand(title: string, body: string): Built {
   if (head.length > 200) return { ok: false, error: '标题限 200 字。' };
   if (reason.length > 8192) return { ok: false, error: '正文限 8192 字。' };
   return { ok: true, command: reason ? `/brain propose ${head} | ${reason}` : `/brain propose ${head}` };
+}
+
+/** Approves a candidate, carrying only the wording the person changed; `prefix` is `/brain` or `/brain me`. */
+export function approveCommand(prefix: string, ref: string, original: { title: string; body: string }, title: string, body: string): Built {
+  const head = oneLine(title);
+  const text = body.trim();
+  if (!head) return { ok: false, error: '标题不能为空。' };
+  if (head.includes('|')) return { ok: false, error: '标题不能包含 | 符号。' };
+  if (head.length > 200) return { ok: false, error: '标题限 200 字。' };
+  if (!text) return { ok: false, error: '正文不能为空。' };
+  if (text.length > 8192) return { ok: false, error: '正文限 8192 字。' };
+  const newTitle = head === oneLine(original.title) ? '' : head;
+  const newBody = text === original.body.trim() ? '' : text;
+  if (!newTitle && !newBody) return { ok: true, command: `${prefix} approve ${ref}` };
+  return { ok: true, command: `${prefix} approve ${ref} ${newTitle} | ${newBody}`.replace(/ {2}/g, ' ').trimEnd() };
 }
 
 /** Rejecting with a reason teaches the proposing model; without one it is a plain rejection. */
