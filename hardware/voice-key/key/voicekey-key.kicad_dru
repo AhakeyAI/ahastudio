@@ -1,0 +1,10 @@
+(version 1)
+(rule "USB full-speed pair"
+	(condition "A.NetName == '/USB_DP' || A.NetName == '/USB_DM'")
+	(constraint track_width (min 0.2mm) (opt 0.25mm))
+	(constraint via_count (max 2)))
+(rule "No vias in dome pads"
+	(condition "A.Type == 'Via' && B.Type == 'Pad' && B.Parent.Library_Link == 'voicekey:Dome_4mm_Pads'")
+	(constraint clearance (min 0.5mm)))
+(rule "Board edge"
+	(constraint edge_clearance (min 0.3mm)))

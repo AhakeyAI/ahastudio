@@ -1,0 +1,113 @@
+(footprint "Dome_4mm_Pads"
+	(version 20241229)
+	(generator "voicekey_generate")
+	(generator_version "9.0")
+	(layer "F.Cu")
+	(descr "Contact pads for a 4mm four-leg metal snap dome; centre pad = signal, ring = GND with a 70 deg gap at +X for the centre-pad escape trace (align the gap between two dome legs). ENIG finish, no paste.")
+	(tags "metal dome snap tactile")
+	(property "Reference" "REF**"
+		(at 0 -3.4 0)
+		(layer "F.SilkS")
+		(uuid "828f6de3-5bbd-5080-b4ad-7eaf7dfa3a9c")
+		(effects
+			(font
+				(size 0.8 0.8)
+				(thickness 0.12)
+			)
+		)
+	)
+	(property "Value" "Dome_4mm_Pads"
+		(at 0 3.4 0)
+		(layer "F.Fab")
+		(uuid "b2097fe6-f2c7-59ba-a9ca-32d161134fd6")
+		(effects
+			(font
+				(size 0.8 0.8)
+				(thickness 0.12)
+			)
+		)
+	)
+	(property "Datasheet" ""
+		(at 0 0 0)
+		(layer "F.Fab")
+		(hide yes)
+		(uuid "d7ba6091-fd58-54d1-9f40-271c09d8b9d7")
+		(effects
+			(font
+				(size 0.8 0.8)
+				(thickness 0.12)
+			)
+		)
+	)
+	(property "Description" "Contact pads for a 4mm four-leg metal snap dome; centre pad = signal, ring = GND with a 70 deg gap at +X for the centre-pad escape trace (align the gap between two dome legs). ENIG finish, no paste."
+		(at 0 0 0)
+		(layer "F.Fab")
+		(hide yes)
+		(uuid "60b36dff-a9d5-5043-85de-3a5afa525e1a")
+		(effects
+			(font
+				(size 0.8 0.8)
+				(thickness 0.12)
+			)
+		)
+	)
+	(attr smd)
+	(fp_circle
+		(center 0 0)
+		(end 2.6 0)
+		(stroke
+			(width 0.05)
+			(type solid)
+		)
+		(fill no)
+		(layer "F.CrtYd")
+		(uuid "2c81b861-550a-56df-b458-9dd28cf2ce09")
+	)
+	(fp_circle
+		(center 0 0)
+		(end 2 0)
+		(stroke
+			(width 0.1)
+			(type solid)
+		)
+		(fill no)
+		(layer "F.Fab")
+		(uuid "8cb6c82c-6416-59d8-81c2-ced47e6f54f9")
+	)
+	(fp_circle
+		(center 0 0)
+		(end 2.8 0)
+		(stroke
+			(width 0.12)
+			(type solid)
+		)
+		(fill no)
+		(layer "F.SilkS")
+		(uuid "b296d2fb-32e9-5378-ad10-26b1771facf5")
+	)
+	(pad "1" smd circle
+		(at 0 0)
+		(size 1.6 1.6)
+		(layers "F.Cu" "F.Mask")
+		(uuid "3c06cea4-5d4c-5ccf-818d-a6085465419c")
+	)
+	(pad "2" smd custom
+		(at -1.75 0)
+		(size 0.5 0.5)
+		(layers "F.Cu" "F.Mask")
+		(options
+			(clearance outline)
+			(anchor circle)
+		)
+		(primitives
+			(gr_arc
+				(start 3.1835 1.0038)
+				(mid 0 0)
+				(end 3.1835 -1.0038)
+				(width 0.9)
+			)
+		)
+		(uuid "2dab51ad-a65a-5b22-9f80-5e2ee20ab9f4")
+	)
+	(embedded_fonts no)
+)

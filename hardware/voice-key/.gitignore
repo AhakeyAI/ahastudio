@@ -1,0 +1,9 @@
+*-backups/
+_autosave-*
+*.kicad_prl
+*.lck
+fp-info-cache
+*.dsn
+*.ses
+out/
+__pycache__/

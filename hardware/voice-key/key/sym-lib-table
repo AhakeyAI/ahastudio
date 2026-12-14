@@ -1,0 +1,4 @@
+(sym_lib_table
+	(version 7)
+	(lib (name "voicekey")(type "KiCad")(uri "${KIPRJMOD}/../lib/voicekey.kicad_sym")(options "")(descr "Voice key project symbols"))
+)

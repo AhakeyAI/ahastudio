@@ -1,0 +1,85 @@
+(footprint "MountingHole_1.7mm_M1.6"
+	(version 20241229)
+	(generator "voicekey_generate")
+	(generator_version "9.0")
+	(layer "F.Cu")
+	(descr "Non-plated mounting hole for M1.6 screw")
+	(tags "mounting hole M1.6")
+	(property "Reference" "REF**"
+		(at 0 -2.4 0)
+		(layer "F.SilkS")
+		(uuid "5a9defc6-b9aa-5ad3-acbe-6381c4ae7b2b")
+		(effects
+			(font
+				(size 0.8 0.8)
+				(thickness 0.12)
+			)
+		)
+	)
+	(property "Value" "MountingHole_1.7mm_M1.6"
+		(at 0 2.4 0)
+		(layer "F.Fab")
+		(uuid "40280f6e-7e00-573d-a2fc-2a84b45a7f77")
+		(effects
+			(font
+				(size 0.8 0.8)
+				(thickness 0.12)
+			)
+		)
+	)
+	(property "Datasheet" ""
+		(at 0 0 0)
+		(layer "F.Fab")
+		(hide yes)
+		(uuid "dc5d536b-ee73-500c-b555-53c9419e6692")
+		(effects
+			(font
+				(size 0.8 0.8)
+				(thickness 0.12)
+			)
+		)
+	)
+	(property "Description" "Non-plated mounting hole for M1.6 screw"
+		(at 0 0 0)
+		(layer "F.Fab")
+		(hide yes)
+		(uuid "49a6ac16-d017-5b37-94d7-b250ac491cbb")
+		(effects
+			(font
+				(size 0.8 0.8)
+				(thickness 0.12)
+			)
+		)
+	)
+	(attr exclude_from_pos_files exclude_from_bom)
+	(fp_circle
+		(center 0 0)
+		(end 1.8 0)
+		(stroke
+			(width 0.05)
+			(type solid)
+		)
+		(fill no)
+		(layer "F.CrtYd")
+		(uuid "8d8ba83c-02a2-5a7b-8558-753c6dbfe032")
+	)
+	(fp_circle
+		(center 0 0)
+		(end 1.6 0)
+		(stroke
+			(width 0.15)
+			(type solid)
+		)
+		(fill no)
+		(layer "Cmts.User")
+		(uuid "ab4862ee-7e7c-5163-812a-31d00ad34d59")
+	)
+	(pad "" np_thru_hole circle
+		(at 0 0)
+		(size 1.7 1.7)
+		(drill 1.7)
+		(layers "*.Cu" "*.Mask")
+		(uuid "a9e7a208-1d5d-5dfd-af36-b4ea62f95a1f")
+	)
+	(embedded_fonts no)
+)
