@@ -4,7 +4,7 @@ import { isDeepStrictEqual } from 'node:util'
 import { join } from 'node:path'
 import { z } from 'zod'
 import { inspectGitRepo } from '../git/git-service.js'
-import { checkPerson, claimSubmission, Previews, type BrainOptions, type PreviewSlots, type Submission } from './authority.js'
+import { checkPerson, claimSubmission, Previews, typedCode, type BrainOptions, type PreviewSlots, type Submission } from './authority.js'
 import { BrainSnapshot } from './snapshot.js'
 import { BrainStore } from './store.js'
 import { USER_LAYER_ID } from './model.js'
@@ -64,7 +64,7 @@ export class BrainProjects {
 
   confirmationRoute(sessionId: string, code: string) {
     const slot = this.slots.get(sessionId)
-    if (!slot || slot.code !== code || this.clock() - slot.time >= 120_000) throw new Error('brain_preview_invalid')
+    if (!slot || slot.code !== typedCode(code) || this.clock() - slot.time >= 120_000) throw new Error('brain_preview_invalid')
     return { kind: slot.kind, projectId: slot.projectId }
   }
 

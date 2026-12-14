@@ -631,3 +631,32 @@ test('P3: the person\'s own layer holds preferences that reach every project onl
   assert.equal((await service.run(() => ({ sessionId: 'x', role: 'direct', cwd }), '/brain projects')).text.includes(USER_LAYER_ID), false)
   assert.ok(run)
 })
+
+test('UX: preview codes are six typable characters, and a candidate can be reworded as it is approved', async t => {
+  const { run } = fixture(t)
+  const made = await run('记住：发布前跑一遍 E2E')
+  const id = made.card.id
+  await assert.rejects(run('approve ' + id + ' 没有分隔符'), /brain_usage_approve/)
+  await assert.rejects(run('approve ' + id + ' | '), /brain_usage_approve/)
+  await assert.rejects(run('approve ' + id + ' ghp_' + 'X'.repeat(40) + ' |'), /credential/)
+  const approved = await run('approve ' + id.slice(0, 8) + ' 发布前必须跑 E2E | 因为上次漏跑导致回滚\n第二行')
+  assert.match(approved.notice, /已按你的修改批准/)
+  assert.deepEqual([approved.card.status, approved.card.revision, approved.card.title, approved.card.body],
+    ['confirmed', 2, '发布前必须跑 E2E', '因为上次漏跑导致回滚\n第二行'])
+  // History keeps the candidate exactly as it was proposed.
+  const history = await run('history ' + id)
+  assert.equal(history.rows.at(-1).card.title, '发布前跑一遍 E2E')
+  await assert.rejects(run('approve ' + id + ' 再改 | 一次'), /brain_pending_required|brain_stale/)
+  // Either side may be left empty to keep the original wording.
+  const second = await run('记住：评审先看测试')
+  const kept = await run('approve ' + second.card.id + ' | 测试说明了意图')
+  assert.deepEqual([kept.card.title, kept.card.body], [second.card.title, '测试说明了意图'])
+
+  const preview = await run('purge ' + id)
+  assert.match(preview.confirm, /^[A-HJKMNP-Z2-9]{6}$/)
+  await assert.rejects(run('confirm ' + (preview.confirm[0] === 'A' ? 'B' : 'A') + preview.confirm.slice(1)), /brain_preview_invalid/)
+  // Case and stray spaces do not matter; the code still works once only.
+  await run('confirm  ' + preview.confirm.toLowerCase() + ' ')
+  await assert.rejects(run('confirm ' + preview.confirm), /brain_preview_invalid/)
+  await assert.rejects(run('show ' + id), /brain_missing/)
+})
