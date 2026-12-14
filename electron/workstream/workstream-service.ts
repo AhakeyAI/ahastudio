@@ -61,6 +61,7 @@ import {
 export type { ActiveTurnOrigin } from './workstream-swarm-bridge.js';
 
 export interface WorkstreamServiceDeps {
+  brainPrompt?: import('../agent-runtime/brain-prompt.js').BrainPromptLoader;
   store: WorkstreamStore;
   tasks?: WorkstreamTaskStore;
   space?: SharedSpaceProvider;
@@ -245,6 +246,7 @@ export class WorkstreamService {
       onFlushed: (workstreamId, result) => this.onWakeFlushed(workstreamId, result),
     }));
     this.runner = new WorkstreamAgentRunner({
+      brainPrompt: deps.brainPrompt,
       store: this.store,
       launchDriver: deps.launchDriver,
       createWorktree: deps.createWorktree,

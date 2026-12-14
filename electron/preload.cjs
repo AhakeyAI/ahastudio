@@ -270,6 +270,12 @@ const api = {
       return () => ipcRenderer.removeListener('swarm:member-timeline-patch', listener);
     },
   },
+  brainCommand: (opts) => ipcRenderer.invoke('project-brain:command', opts),
+  onBrainInvalidate: (cb) => {
+    const listener = (_event, change) => cb(change ?? {});
+    ipcRenderer.on('project-brain:invalidate', listener);
+    return () => ipcRenderer.removeListener('project-brain:invalidate', listener);
+  },
   workstream: {
     snapshot: (opts) => ipcRenderer.invoke('workstream:snapshot', opts || {}),
     setActive: (opts) => ipcRenderer.invoke('workstream:set-active', opts),

@@ -24,6 +24,20 @@ const client = await import(emit('swarm-client', (s) => s.replace("'./swarm-tran
 emit('search-ranking');
 const slash = await import(emit('composer-slash-commands', (s) => s.replace("'./search-ranking'", "'./search-ranking.mjs'")));
 
+test('brain stays local for malformed commands and attachments, and appears only at prompt start', () => {
+  for (const text of ['/brain', ' /Brain seed', '/brain confirm invalid']) {
+    assert.equal(slash.runsSlashCommandLocally({ text, holdsOnlyText: false }), true);
+  }
+  assert.equal(slash.isBrainCommand('discuss /brain'), false);
+  for (const text of [' /brain seed', '@dev /brain confirm secret', '@worker，@helper: /BRAIN list']) {
+    assert.equal(slash.isBrainBoardMessage(text), true);
+  }
+  assert.equal(slash.isBrainBoardMessage('@dev explain /brain'), false);
+  const items = isAtPromptStart => slash.buildSlashCommandItems({ isAtPromptStart, skills: [], canBrain: true });
+  assert.equal(items(true).some(item => item.command === 'brain'), true);
+  assert.equal(items(false).some(item => item.command === 'brain'), false);
+});
+
 const at = '2026-12-05T10:00:00.000Z';
 const member = (name, extra = {}) => ({
   id: `m-${name}`, name, roleKind: 'member', state: 'waiting', cliId: 'codex', model: null, effort: null, readOnly: false,

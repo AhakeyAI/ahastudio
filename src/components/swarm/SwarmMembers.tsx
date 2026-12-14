@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react';
+import { BRAIN_LOCAL_NOTICE, isBrainBoardMessage } from '../../lib/composer-slash-commands';
 import {
   Check,
   ChevronDown,
@@ -178,6 +179,7 @@ function WorkstreamUnifiedMembers({
   const handleReviveSubmit = async (agent: WorkstreamAgentView) => {
     const text = reviveText.trim();
     if (!text || readOnly) return;
+    if (isBrainBoardMessage(text)) return onNotify?.(BRAIN_LOCAL_NOTICE);
     setBusy(`revive:${agent.id}`);
     try {
       const res = await getWorkstreamTransport().sendToAgent({ workstreamId: ws.workstreamId, agentId: agent.id, text });

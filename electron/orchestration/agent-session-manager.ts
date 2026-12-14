@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { basename } from 'node:path';
+import { BRIEFING_MAX_BYTES, loadBrainPrompt, QUOTE_UNAVAILABLE, type BrainDelivery, type BrainPromptLoader, type BrainQuote } from '../agent-runtime/brain-prompt.js';
+import { startTurnClassified } from '../agent-runtime/turn-delivery.js';
 import {
   driverCapabilities, normalizeDriverId, supportedPermission, supportedPolicy, terminalResumeArgs, type AgentDriverCapabilities,
 } from '../agent-drivers/driver-capabilities.js';
@@ -21,6 +23,7 @@ import {
 } from './worker-timeline.js';
 
 export const AGENT_SESSION_ID = /^agent-session-[a-f0-9-]{36}$/;
+const PERMISSION_CHANGED_BEFORE_SEND = '核验项目记忆期间权限已变更，请按新权限重新发送。';
 
 /** `suspended`: not running, but its provider conversation can be resumed by sending a message. */
 export type AgentSessionStatus = 'starting' | 'idle' | 'running' | 'suspended' | 'closed' | 'failed';
@@ -98,6 +101,8 @@ export interface SessionHandoff {
 }
 
 export interface QueuedMessage {
+  brainQuote?: BrainQuote;
+  brainQuoteInvalid?: true;
   id: string;
   text: string;
   attachments: AgentTurnAttachment[];
@@ -114,6 +119,7 @@ export interface QueuedMessage {
 }
 
 type MessageInput = {
+  brainQuote?: BrainQuote;
   text: string; model?: string | null; effort?: string | null; policy?: AgentSessionPolicy; network?: boolean;
   /** The 5-choice permission; wins over `policy`. */
   permission?: AgentPermissionState;
@@ -127,7 +133,7 @@ type MessageInput = {
 // The queue lives only as long as the process: after a restart nothing is sent on its own.
 // Capabilities are recomputed from the driver on load; older files have no provider or handoff.
 type SavedSession = Omit<AgentSessionInfo, 'status' | 'lastTurnStatus' | 'error' | 'pendingQuestions' | 'queued' | 'queuePaused' | 'goal' | 'capabilities' | 'provider' | 'handoff' | 'permission' | 'effectivePermission' | 'autoReviewDenial' | 'contextUsage'>
-  & { provider?: unknown; handoff?: { ptyId?: unknown; at?: unknown } | null; permission?: unknown; timeline: WorkerTimelineSnapshot };
+  & { provider?: unknown; handoff?: { ptyId?: unknown; at?: unknown } | null; permission?: unknown; timeline: WorkerTimelineSnapshot; brainPending?: 'first' | 'compact' };
 
 interface PendingRequest {
   turnKey: string;
@@ -137,6 +143,8 @@ interface PendingRequest {
 }
 
 interface Session {
+  brainPending?: 'first' | 'compact';
+  preparingBrain?: AbortController;
   toolReloading?: boolean;
   info: AgentSessionInfo;
   driver: AgentSessionDriver | null;
@@ -172,6 +180,7 @@ interface Session {
 }
 
 export interface AgentSessionManagerDependencies {
+  brainPrompt?: BrainPromptLoader;
   launch: (
     sessionId: string, cwd: string, events: AgentSessionEvents,
     options: {
@@ -331,6 +340,7 @@ export class AgentSessionManager {
       queued: [], queuePaused: false, goal: null, contextUsage: null, createdAt: this.now(),
     };
     const session = this.track(info);
+    session.brainPending = 'first';
     this.sessionsChanged();
     await this.connect(session);
     return structuredClone(info);
@@ -377,6 +387,9 @@ export class AgentSessionManager {
     const { info } = session;
     if (info.handoff) return { status: 'not_accepted', reason: '这个会话正在终端中继续；退出终端后点「回到这里」再发送' };
     const compact = !input.attachments?.length && /^\/compact\s*$/iu.test(text);
+    if (input.brainQuote && (compact || input.hostComposed || input.brainQuote.sessionId !== id)) {
+      return { status: 'not_accepted', reason: QUOTE_UNAVAILABLE };
+    }
     if (compact && (input.freshContext || !session.hasTurns)) {
       return { status: 'not_accepted', reason: '还没有可压缩的对话记录' };
     }
@@ -410,6 +423,7 @@ export class AgentSessionManager {
       info.contextUsage = null;
       // A briefing armed for the old thread (after a compact) does not describe the new one.
       session.nextTurnPrefix = null;
+      session.brainPending = 'first';
       session.hasTurns = false;
       if (info.title) session.unsyncedName = info.title;
       if (session.driver?.alive) {
@@ -523,6 +537,7 @@ export class AgentSessionManager {
       ...(input.permission ? { permission: { ...input.permission } } : {}),
       ...(input.network !== undefined ? { network: input.network } : {}),
       ...(input.freshContext ? { freshContext: true } : {}),
+      ...(input.brainQuote ? { brainQuote: { ...input.brainQuote } } : {}),
       ...(input.hostComposed ? { hostComposed: true } : {}),
       queuedAt: input.submittedAt ?? this.now(),
     });
@@ -550,6 +565,8 @@ export class AgentSessionManager {
       effectivePermission: info.effectivePermission ? structuredClone(info.effectivePermission) : null,
     };
     const next = sessionPermission(info.provider, { permission: state });
+    // A turn prepared under an older tier must not override the person's newer selection.
+    if (!samePermissionState(info.permission, next.permission)) session.preparingBrain?.abort(PERMISSION_CHANGED_BEFORE_SEND);
     info.permission = next.permission;
     info.policy = next.policy;
     const driver = session.driver;
@@ -634,6 +651,21 @@ export class AgentSessionManager {
     }
   }
 
+  /** Keep the person's draft, but never auto-deliver it without the requested reference. */
+  invalidateBrainQuotes(change: { projectId?: string; id?: string }) {
+    let changed = false;
+    for (const { info } of this.sessions.values()) {
+      for (const message of info.queued) {
+        const quote = message.brainQuote;
+        if (!quote || (change.projectId && change.projectId !== quote.projectId) || (change.id && change.id !== quote.id)) continue;
+        delete message.brainQuote;
+        message.brainQuoteInvalid = true;
+        changed = true;
+      }
+    }
+    if (changed) this.sessionsChanged();
+  }
+
   /** Takes a message out of the queue (to edit or drop it) and returns it. */
   unqueue(id: string, messageId: string): QueuedMessage | null {
     const session = this.sessions.get(id);
@@ -661,12 +693,26 @@ export class AgentSessionManager {
     if (info.queuePaused || !info.queued.length || this.disposing) return false;
     const idle = info.status === 'idle' && Boolean(session.driver?.alive) && !session.driver?.busy && session.requests.size === 0;
     if (!idle && !this.resumable(session)) return false;
+    if (info.queued[0]?.brainQuoteInvalid) {
+      info.queuePaused = true;
+      info.error = QUOTE_UNAVAILABLE;
+      this.sessionsChanged();
+      return false;
+    }
     const next = info.queued.shift()!;
     this.sessionsChanged();
     const { id: _id, queuedAt, ...message } = next;
     // send() moves the status off idle before its first await, so nothing else takes this turn.
     void this.send(info.id, { ...message, submittedAt: queuedAt }).then((delivery) => {
       if (delivery.status === 'accepted' || !this.sessions.has(info.id)) return;
+      if (delivery.status === 'not_accepted' && (next.brainQuote || delivery.reason === PERMISSION_CHANGED_BEFORE_SEND)) {
+        if (delivery.reason === QUOTE_UNAVAILABLE) {
+          delete next.brainQuote;
+          next.brainQuoteInvalid = true;
+        }
+        info.queued.unshift(next);
+        info.error = delivery.reason;
+      }
       info.queuePaused = true;
       this.sessionsChanged();
     });
@@ -676,6 +722,7 @@ export class AgentSessionManager {
   private async startTurn(
     session: Session, text: string,
     input: {
+      brainQuote?: BrainQuote;
       model?: string | null; effort?: string | null; policy?: AgentSessionPolicy; permission?: AgentPermissionState; network?: boolean;
       freshContext?: boolean; attachments?: readonly AgentTurnAttachment[];
     },
@@ -695,7 +742,50 @@ export class AgentSessionManager {
         console.warn('[agent-sessions] next-turn prefix failed:', error);
       }
     }
-    const providerPrompt = prefix ? `${prefix}\n\n${text}` : text;
+    const rollover = Boolean(options?.skipPrefix);
+    const pending = session.brainPending;
+    const briefing = rollover || Boolean(armedPrefix) || pending === 'compact';
+    const firstPerson = pending === 'first' && !origin && !display?.commandKind;
+    const budget = briefing
+      ? { kind: 'rollover' as const, remainingBytes: BRIEFING_MAX_BYTES - Buffer.byteLength(rollover ? text : prefix) }
+      : firstPerson ? { kind: 'first' as const } : null;
+    const exposure: BrainDelivery = {};
+    let memory = '';
+    if ((budget && this.deps.brainPrompt) || input.brainQuote) {
+      // Reserve the turn before the first await. No person turn or approval window
+      // exists until the reference is rechecked and we actually dispatch.
+      const controller = new AbortController();
+      const generation = session.generation;
+      session.preparingBrain = controller;
+      info.status = 'starting';
+      this.sessionsChanged();
+      const prepared = await loadBrainPrompt(this.deps.brainPrompt, {
+        target: { kind: 'session', id: info.id }, text: prefix ? text + '\n' + prefix : text, budget, quote: input.brainQuote, delivery: exposure,
+        hasQuery: Boolean(session.launchedWorkstreamId || session.launchedSwarmMcp), signal: controller.signal,
+      });
+      if (session.preparingBrain === controller) session.preparingBrain = undefined;
+      if (this.disposing || this.sessions.get(info.id) !== session || generation !== session.generation ||
+          session.driver !== driver || !driver.alive || info.status !== 'starting') {
+        return { status: 'not_accepted', reason: '会话已变化，消息未发送' };
+      }
+      info.status = 'idle';
+      if (controller.signal.aborted || prepared === null) {
+        const reason = controller.signal.reason === PERMISSION_CHANGED_BEFORE_SEND
+          ? PERMISSION_CHANGED_BEFORE_SEND : controller.signal.aborted ? '已取消发送' : QUOTE_UNAVAILABLE;
+        info.error = reason;
+        if (info.queued.length) info.queuePaused = true;
+        this.sessionsChanged();
+        return { status: 'not_accepted', reason };
+      }
+      memory = prepared;
+    }
+    // Prefer the required header. A full briefing defers the notice to a later turn.
+    const limit = budget?.kind === 'rollover' ? Math.min(512, budget.remainingBytes) : budget ? 1024 : Infinity;
+    const notice = this.deps.brainPrompt?.correction?.(info.id);
+    const correction = notice && Buffer.byteLength(notice.text + memory) <= limit ? notice : undefined;
+    if (correction) memory = correction.text + memory;
+    const providerPrompt = rollover ? text + memory
+      : (prefix ? prefix + memory + '\n\n' : memory) + text;
     const attachments = input.attachments ?? [];
     const previousPolicy = info.policy;
     const previousPermission = info.permission;
@@ -720,15 +810,20 @@ export class AgentSessionManager {
         ? { kind: 'skill' as const, name: item.name }
         : { kind: item.type === 'localImage' ? 'image' as const : 'file' as const, name: item.name || basename(item.path) }),
     });
+    // A synchronous completion may drain the queue before startTurn resolves.
+    if (budget) session.brainPending = undefined;
     this.sessionsChanged();
-    const delivery = await driver.startTurn({
+    const settle = exposure.begin?.();
+    const delivery = await startTurnClassified(driver, {
       turnKey, prompt: providerPrompt, ...(attachments.length ? { attachments } : {}),
       effort: input.effort !== undefined ? input.effort : info.effort,
       ...(input.model && input.model !== info.model ? { model: input.model } : {}),
       ...(needsPermissionSync ? { policy: info.policy, permission: info.permission, executionScope: 'direct' as const } : {}),
       ...(input.network !== undefined && input.network !== info.network ? { network: input.network } : {}),
     });
+    settle?.(delivery.status !== 'not_accepted');
     if (delivery.status === 'accepted') {
+      correction?.accepted();
       session.hasTurns = true;
       // One-shot: consumed only by a turn the provider took (a re-armed prefix stays for the next one).
       if (armedPrefix && session.nextTurnPrefix === armedPrefix) session.nextTurnPrefix = null;
@@ -748,6 +843,7 @@ export class AgentSessionManager {
         ...(info.providerSessionId ? { providerSessionId: info.providerSessionId } : {}),
       });
     } else {
+      if (budget && delivery.status === 'not_accepted') session.brainPending = pending;
       info.policy = previousPolicy;
       info.permission = previousPermission;
       timeline.endActiveTurn('failed', delivery.reason);
@@ -1259,6 +1355,10 @@ export class AgentSessionManager {
   async interrupt(id: string): Promise<boolean> {
     const session = this.sessions.get(id);
     if (session) session.goalTurnInterrupted = true;
+    if (session?.preparingBrain) {
+      session.preparingBrain.abort();
+      return true;
+    }
     return (await session?.driver?.interrupt()) ?? false;
   }
 
@@ -1317,6 +1417,7 @@ export class AgentSessionManager {
     const session = this.sessions.get(id);
     if (!session) return;
     this.sessions.delete(id);
+    session.preparingBrain?.abort();
     await session.driver?.close(true);
     this.sessionsChanged();
   }
@@ -1324,6 +1425,7 @@ export class AgentSessionManager {
   /** Stops every session's process but keeps them, so they can be resumed after a restart. */
   async dispose(): Promise<void> {
     this.disposing = true;
+    for (const session of this.sessions.values()) session.preparingBrain?.abort();
     await Promise.all([...this.sessions.values()].map((session) => session.driver?.close(true)));
     try {
       this.writer?.writeSync(() => this.serialize());
@@ -1493,6 +1595,7 @@ export class AgentSessionManager {
         ...(rejoin && info.providerSessionId ? { resumeSessionId: info.providerSessionId } : {}),
       });
       if (!session.driver.alive) throw new Error(info.error ?? 'The agent closed while starting');
+      if (!rejoin && session.generation === generation) this.deps.brainPrompt?.reset?.(info.id);
       const offeredModels = session.driver.models?.() ?? [];
       if (offeredModels.length > 0) this.providerModels.set(info.provider, structuredClone(offeredModels));
       // What the provider actually uses, e.g. a default from the person's own config.
@@ -1592,6 +1695,7 @@ export class AgentSessionManager {
         const turnStatus: 'completed' | 'interrupted' | 'failed' = result.stopReason === 'interrupted'
           ? 'interrupted'
           : (result.stopReason === 'completed' && !result.error) ? 'completed' : 'failed';
+        if (turnStatus === 'completed' && timeline.activeTurn?.commandKind === 'compact') session.brainPending = 'compact';
         timeline.completeTurn({
           turnId: result.turnId, stopReason: result.stopReason, usage: result.usage, error: result.error,
           status: turnStatus,
@@ -1710,7 +1814,7 @@ export class AgentSessionManager {
     }
     for (const entry of saved) {
       if (!entry?.id || !AGENT_SESSION_ID.test(entry.id) || !entry.providerSessionId || !entry.timeline) continue;
-      const { timeline, ...rest } = entry;
+      const { timeline, brainPending, ...rest } = entry;
       const role = rest.sessionRole === 'orchestrator' || rest.sessionRole === 'member' || rest.sessionRole === 'standalone'
         ? rest.sessionRole
         // Files from the first W2a build marked only Orchestrators with a workstreamId.
@@ -1730,6 +1834,7 @@ export class AgentSessionManager {
         sessionRole: owner ? (role === 'orchestrator' && !capabilities.orchestration ? 'standalone' : role ?? 'standalone') : null,
         status: 'suspended', error: null, pendingQuestions: [], queued: [], queuePaused: false, goal: null, contextUsage: null,
       }, timeline);
+      if (brainPending === 'first' || brainPending === 'compact') session.brainPending = brainPending;
       session.timeline.setMeta({ alive: false });
     }
   }
@@ -1743,7 +1848,7 @@ export class AgentSessionManager {
     const archives = new WeakMap<WorkerTimeline, WorkerTimelineSnapshot>();
     const sessions: SavedSession[] = saved
       .filter((session) => session.info.sessionRole === 'orchestrator' || plain.includes(session))
-      .map(({ info, timeline }) => {
+      .map(({ info, timeline, brainPending }) => {
         const {
           status: _status, lastTurnStatus: _lastTurnStatus, error: _error, pendingQuestions: _questions, queued: _queued, queuePaused: _paused, goal: _goal,
           capabilities: _capabilities, effectivePermission: _effective, autoReviewDenial: _denial, contextUsage: _contextUsage, ...rest
@@ -1751,7 +1856,7 @@ export class AgentSessionManager {
         const cached = this.archives.get(timeline);
         const archive = cached?.seq === timeline.getHeader().seq ? cached : timeline.archive();
         archives.set(timeline, archive);
-        return { ...rest, timeline: archive };
+        return { ...rest, timeline: archive, ...(brainPending ? { brainPending } : {}) };
       });
     this.archives = archives;
     return JSON.stringify({

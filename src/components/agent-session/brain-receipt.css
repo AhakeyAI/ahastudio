@@ -1,0 +1,22 @@
+.brain-receipt {
+  min-height: 0;
+  max-height: 36vh;
+  overflow: auto;
+  overscroll-behavior: contain;
+  background: var(--workspace-surface);
+  color: var(--workspace-ink);
+  border: 1px solid var(--workspace-line);
+  border-radius: 10px;
+  padding: 10px 14px;
+  font-size: 12px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.brain-receipt header, .brain-receipt label { display: flex; gap: 10px; align-items: baseline; }
+.brain-receipt header { color: var(--workspace-muted); margin-bottom: 6px; }
+.brain-receipt header button { margin-left: auto; }
+.brain-receipt label { padding: 8px 0; border-top: 1px solid var(--workspace-line); }
+.brain-receipt button { cursor: pointer; color: inherit; background: var(--workspace-bg); border: 1px solid var(--workspace-line); border-radius: 6px; padding: 3px 8px; }
+.brain-receipt button:hover { color: var(--workspace-ink-strong); border-color: currentColor; }

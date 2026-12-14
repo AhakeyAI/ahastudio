@@ -32,6 +32,7 @@ import {
 } from './swarm-board.js';
 import { readTurnGitSnapshot, turnGitChanges } from '../git/worker-git.js';
 import { deliverSteer, resolveSteerTurn, startTurnClassified } from '../agent-runtime/turn-delivery.js';
+import { loadBrainPrompt, type BrainDelivery, type BrainPromptLoader } from '../agent-runtime/brain-prompt.js';
 import { removeAgentWorktree } from '../agent-runtime/worktree.js';
 import { AgentTokenTable, type TokenScope } from '../agent-runtime/token-table.js';
 import { startAgentProcess, wireAgentEvents } from '../agent-runtime/agent-process.js';
@@ -77,6 +78,7 @@ export interface SwarmDriverLaunchSpec {
 export type SwarmDriverLauncher = (spec: SwarmDriverLaunchSpec) => AgentSessionDriver;
 
 export interface SwarmServiceDeps {
+  brainPrompt?: BrainPromptLoader;
   store: SwarmRepository;
   remote?: {
     dispatch(input: { memberId: string; deviceId: string; cwd: string; cli: string; name: string; brief: string;
@@ -1322,6 +1324,7 @@ export class SwarmService {
       seqs = [...member.pendingWakeSeqs];
       const turnKey = `${member.id}:${member.turnCount + 1}:${randomUUID().slice(0, 8)}`;
       const prompt = this.composePrompt(session, member, seqs, rt.needsPreamble);
+      const freshThread = rt.needsPreamble;
       this.store.runMutation(() => {
         member.state = 'working';
         member.pendingWakeSeqs = member.pendingWakeSeqs.filter((s) => !seqs.includes(s));
@@ -1337,6 +1340,13 @@ export class SwarmService {
       timeline.beginTurn({ dispatchId: turnKey, prompt, origin: 'system' });
       await this.store.flushDurable();
       rt.auditStart = await readTurnGitSnapshot(member.cwd);
+      const exposure: BrainDelivery = {};
+      const memory = freshThread && this.deps.brainPrompt ? await loadBrainPrompt(this.deps.brainPrompt, {
+        target: { kind: 'member', id: member.id, swarmId: session.id }, delivery: exposure,
+        text: member.brief + '\n' + session.objective, budget: { kind: 'first' }, hasQuery: true,
+      }) : '';
+      if (this.disposed || rt.turnKey !== turnKey ||
+          this.store.getMember(memberId)?.state === 'killed') return;
       if (this.runtimeIsStale(member, rt)) {
         // Lowered while the turn was being persisted: put the wake back and reopen under the new tier.
         timeline.endActiveTurn('interrupted', 'ceiling changed before the turn started');
@@ -1349,8 +1359,12 @@ export class SwarmService {
         return;
       }
       // A thrown start may already be with the provider: it counts as unknown, never re-sent (I4).
-      const delivery = await startTurnClassified(rt.driver, { turnKey, prompt, permission: rt.permission });
+      const correction = freshThread ? undefined : this.deps.brainPrompt?.correction?.(member.id);
+      const settle = exposure.begin?.();
+      const delivery = await startTurnClassified(rt.driver, { turnKey, prompt: (correction?.text ?? '') + (memory ?? '') + prompt, permission: rt.permission });
+      settle?.(delivery.status !== 'not_accepted');
       if (delivery.status === 'accepted') {
+        correction?.accepted();
         // Only the coordinator or the person can wake an unknown-outcome member, so this turn is their decision.
         if (member.lastOutcomeUnknown) this.store.runMutation(() => { member.lastOutcomeUnknown = false; });
         return;
@@ -1358,6 +1372,7 @@ export class SwarmService {
       failed = true;
       timeline.endActiveTurn('failed', delivery.reason);
       const lost = delivery.status === 'unknown_acceptance';
+      if (!lost) rt.needsPreamble = freshThread;
       this.store.runMutation(() => {
         if (rt.turnKey === turnKey) rt.turnKey = null;
         if (member.state === 'working') member.state = 'waiting';
@@ -1483,6 +1498,7 @@ export class SwarmService {
       mayRetry: () => !this.disposed && !this.gitHeld.has(member.id) && member.state !== 'killed' && !this.runtime.has(member.id),
     });
     if (started.resumed) started.rt.needsPreamble = false;
+    else this.deps.brainPrompt?.reset?.(member.id);
     this.store.runMutation(() => {
       member.providerSessionId = started.sessionId;
       if (member.state === 'stopped') member.state = 'waiting';

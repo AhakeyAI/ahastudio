@@ -69,8 +69,8 @@ function unavailableDecision(eventName) {
 
 function antigravityReplyFor(eventName) {
   const ev = eventName || eventArg;
-  // PreToolUse treats empty stdout or {} as denial; "ask" keeps permission policy active.
-  if (ev === 'PreToolUse') return '{"decision":"ask"}\n';
+  // PreToolUse treats empty stdout or {} as denial; "allow" delegates to the default permission policy ("ask" forces approval on every tool).
+  if (ev === 'PreToolUse') return '{"decision":"allow"}\n';
   if (ev === 'Stop') return '{"decision":""}\n';
   return '{}\n';
 }

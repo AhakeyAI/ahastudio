@@ -1,8 +1,9 @@
 import { memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type Ref } from 'react';
 import {
   ArrowUp, Eye, FileText, GitBranch, Globe, Lock, MessageCircleQuestion, MoreHorizontal, ShieldAlert, ShieldX, Square, X } from 'lucide-react';
-import { composerDrafts, type ComposerDraftAttachment } from '../../lib/composer-drafts';
+import { composerDrafts, invalidateQuote, type ComposerDraftAttachment } from '../../lib/composer-drafts';
 import { appendDraftBlock } from '../../lib/composer-targets';
+import { useBrainReceipt } from './BrainReceipt';
 import { prepareImageForAttachment } from '../../lib/image-compression';
 import { formatTokenCount } from '../../lib/worker-timeline-model';
 import type { UsageSummary } from '../../lib/usage-limits';
@@ -14,6 +15,9 @@ import { CODEX_CAPABILITIES, DRIVER_LABELS } from '../../lib/session-capabilitie
 import {
   buildSlashCommandItems,
   isClearCommand,
+  isBrainCommand,
+  isBrainBoardMessage,
+  BRAIN_LOCAL_NOTICE,
   isCompactCommand,
   isHistoryCommand,
   isModelCommand,
@@ -35,7 +39,7 @@ import {
 } from '../../lib/composer-tokens';
 import type {
   AgentDriverCapabilities, AgentDriverId, AgentQueuedMessage, AgentSessionGoal, AgentSessionInfo, AgentSessionPolicy, AgentTurnAttachment, CodexFileMatch,
-  CodexModelOption, CodexSkillOption, SessionContextUsage, WorkerTimelineItem,
+  BrainQuote, CodexModelOption, CodexSkillOption, SessionContextUsage, WorkerTimelineItem,
 } from '../../types';
 import {
   FeedbackBanner, FreshSessionBanner, GoalBanner, UsageLimitsBanner, type FeedbackBannerState,
@@ -285,7 +289,7 @@ export interface SessionComposerProps {
   /** Keeps the unsent draft across tab switches (and its text across restarts) under this key. */
   draftKey?: string;
   /** Resolves true once the message was accepted, which clears the draft. */
-  onSend: (text: string, attachments: AgentTurnAttachment[], options?: { freshContext?: boolean }) => Promise<boolean>;
+  onSend: (text: string, attachments: AgentTurnAttachment[], options?: { freshContext?: boolean; brainQuote?: BrainQuote }) => Promise<boolean>;
   onInterrupt: () => void;
   onSteer?: (text: string) => Promise<boolean>;
   handleRef?: Ref<ComposerHandle>;
@@ -438,7 +442,12 @@ function useComposerCatalog(
 // Memoized: during streaming the session view re-renders on every patch while these props stay the same.
 export const SessionComposer = memo(function SessionComposer(props: SessionComposerProps) {
   const { toolbar, slash, draftKey } = props;
+  const [brainQuote, setBrainQuote] = useState<BrainQuote | 'invalid' | null>(() => draftKey ? composerDrafts.get(draftKey).brainQuote ?? null : null);
+  const brain = useBrainReceipt(props.direct && draftKey ? { kind: 'session', id: draftKey } : null, setBrainQuote,
+    change => setBrainQuote(old => invalidateQuote(old, change) ?? null));
   const [draft, setDraft] = useState(() => (draftKey ? composerDrafts.get(draftKey).text : ''));
+  const brainDraft = isBrainBoardMessage(draft);
+  const brainArguments = brainDraft && !/^\s*\/brain$/iu.test(draft);
   const [attached, setAttached] = useState<ComposerDraftAttachment[]>(() => (draftKey ? composerDrafts.get(draftKey).attachments : []));
   const [preparing, setPreparing] = useState(0);
   // Trigger state adapted from T3 Code `useComposerTriggerState.ts` (MIT): edits open suggestions
@@ -561,11 +570,11 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
   const attachedRef = useRef(attached);
   attachedRef.current = attached;
   useEffect(() => {
-    if (draftKey) composerDrafts.set(draftKey, { text: draft, attachments: attached });
-  }, [draftKey, draft, attached]);
+    if (draftKey) composerDrafts.set(draftKey, { text: brainDraft ? '' : draft, attachments: attached, brainQuote });
+  }, [draftKey, draft, attached, brainDraft, brainQuote]);
 
   useEffect(() => {
-    if (!toolbar || trigger?.kind !== 'file' || !trigger.query) {
+    if (!toolbar || brainDraft || trigger?.kind !== 'file' || !trigger.query) {
       setFiles([]);
       setFileSearching(false);
       return;
@@ -586,10 +595,10 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
       });
     }, FILE_SEARCH_DELAY_MS);
     return () => clearTimeout(timer);
-  }, [toolbar?.sessionId, trigger?.kind, trigger?.query]);
+  }, [toolbar?.sessionId, trigger?.kind, trigger?.query, brainDraft]);
 
   const suggestions = useMemo<ComposerSuggestion[]>(() => {
-    if (!trigger) return [];
+    if (!trigger || brainArguments) return [];
     if (trigger.kind === 'slash') {
       if (!slash) return [];
       const isAtPromptStart = draft.slice(0, trigger.start).trim() === '';
@@ -611,6 +620,7 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
         canHistory: slash.canHistory,
         canRename: slash.canRename,
         canSwarm: Boolean(slash.onSwarmCommand),
+        canBrain: Boolean(window.vibeMeet?.brainCommand),
         skills: catalog.skills ?? [],
         ...(slash.canGoal === false ? { canGoal: false } : {}),
         ...(slash.canFeedback === false ? { canFeedback: false } : {}),
@@ -631,9 +641,9 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
       }));
     }
     return files.map((file) => ({ kind: 'file' as const, id: `file:${file.path}`, file }));
-  }, [trigger, slash, draft, attached.length, props.running, props.approvals.length, props.directQuestions?.length, catalog.skills, files]);
+  }, [trigger, slash, draft, brainArguments, attached.length, props.running, props.approvals.length, props.directQuestions?.length, catalog.skills, files]);
 
-  const menuOpen = Boolean(trigger) && (
+  const menuOpen = !brainArguments && (!brainDraft || suggestions.length > 0) && Boolean(trigger) && (
     (trigger!.kind === 'slash' && Boolean(slash)) ||
     trigger!.kind === 'skill' ||
     (trigger!.kind === 'file' && Boolean(trigger!.query))
@@ -653,7 +663,7 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
     setHighlight({ itemId, searchKey });
   }, [searchKey]);
 
-  const localSlashCommand = Boolean(slash) && runsSlashCommandLocally({
+  const localSlashCommand = brainDraft || Boolean(slash) && runsSlashCommandLocally({
     text: draft,
     holdsOnlyText: attached.length === 0,
     hasTurns: Boolean(slash?.hasTurns),
@@ -669,7 +679,7 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
   const { queue } = props;
   const queueing = Boolean(queue && props.running && !localSlashCommand);
   const blocked = Boolean(props.direct && props.running && !queue && !localSlashCommand);
-  const canSteer = Boolean(props.running && props.onSteer && !localSlashCommand && !slash?.freshSessionArmed);
+  const canSteer = Boolean(props.running && props.onSteer && !brainQuote && !localSlashCommand && !slash?.freshSessionArmed);
   const hasDraftContent = Boolean(draft.trim() || attached.length > 0);
   const showSteer = canSteer && (Boolean(draft.trim()) || Boolean(props.steering));
   const showSendBtn = !props.running || hasDraftContent || Boolean(props.sending);
@@ -681,6 +691,7 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
 
   const handleEditTrigger = (text: string, caret: number) => {
     if (!toolbar) return;
+    if (isBrainBoardMessage(text) && !/^\s*\/brain$/iu.test(text)) return resetTrigger(null);
     const candidate = detectTrigger(text, caret);
     const allowed = (candidate?.kind === 'slash' && !slash) || (candidate?.kind === 'skill' && !capabilities.skills) ? null : candidate;
     if (isSameTrigger(dismissedTriggerRef.current, allowed)) {
@@ -694,6 +705,7 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
 
   const handleSelectTrigger = (text: string, caret: number) => {
     if (!toolbar) return;
+    if (isBrainBoardMessage(text) && !/^\s*\/brain$/iu.test(text)) return resetTrigger(null);
     const candidate = detectTrigger(text, caret);
     const allowed = (candidate?.kind === 'slash' && !slash) || (candidate?.kind === 'skill' && !capabilities.skills) ? null : candidate;
     if (!isSameTrigger(dismissedTriggerRef.current, allowed)) {
@@ -771,6 +783,10 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
       if (cmd.command === 'history') {
         stripTrigger(false);
         slash?.onOpenHistory();
+        return;
+      }
+      if (cmd.command === 'brain') {
+        replaceTrigger('/brain');
         return;
       }
       if (cmd.command === 'rename') {
@@ -909,8 +925,18 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
   };
 
   const send = async () => {
+    if (brain.isBusy() || props.sending || props.steering || queueBusy) return;
     const text = draft.trim();
-    if ((!text && attached.length === 0) || props.sending || props.steering || blocked || preparing > 0) return;
+    if (brainDraft && !isBrainCommand(text)) return toolbar?.onNotify?.(BRAIN_LOCAL_NOTICE);
+    if (isBrainCommand(text)) {
+      if (attached.length || preparing) {
+        toolbar?.onNotify?.('本地记忆命令不支持附件');
+        return;
+      }
+      if (await brain.run(text) && draftRef.current === draft) clearDraft();
+      return;
+    }
+    if (brainQuote === 'invalid' || (!text && attached.length === 0) || blocked || preparing > 0) return;
     if (slash && attached.length === 0 && text) {
       if (isModelCommand(text)) {
         clearDraft();
@@ -998,8 +1024,17 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
       ...attached.map((item) => item.attachment),
     ];
     const freshContext = Boolean(slash?.freshSessionArmed);
-    if (await props.onSend(text, attachments, freshContext ? { freshContext: true } : undefined)) {
-      clearDraft();
+    const options = freshContext || brainQuote
+      ? { ...(freshContext ? { freshContext: true } : {}), ...(brainQuote ? { brainQuote } : {}) }
+      : undefined;
+    if (await props.onSend(text, attachments, options)) {
+      // A tab can unmount before delivery resolves. Retire only this draft's reference.
+      if (draftKey && brainQuote && composerDrafts.get(draftKey).brainQuote === brainQuote) {
+        composerDrafts.set(draftKey, { brainQuote: null });
+      }
+      brain.dismissQuote();
+      setBrainQuote(null);
+      if (draftRef.current === draft) clearDraft();
       if (freshContext) slash?.onDisarmFreshSession();
     }
   };
@@ -1009,7 +1044,7 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
   draftRef.current = draft;
   const takeQueued = useCallback(async (id: string, edit: boolean) => {
     if (!queue) return;
-    if (edit && (draftRef.current.trim() || attachedRef.current.length)) {
+    if (edit && (draftRef.current.trim() || attachedRef.current.length || brainQuote)) {
       toolbar?.onNotify?.('输入框里还有内容，先发送或清空后再取回');
       return;
     }
@@ -1017,6 +1052,7 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
     const message = await queue.take(id).finally(() => setQueueBusy(false));
     if (!message || !edit) return;
     setDraft(message.text);
+    setBrainQuote(message.brainQuoteInvalid ? 'invalid' : message.brainQuote ?? null);
     if (message.freshContext) slash?.onArmFreshSession();
     setAttached(message.attachments.flatMap((attachment): ComposerDraftAttachment[] => attachment.type === 'skill' ? [] : [{
       key: attachment.path, kind: attachment.type === 'localImage' ? 'image' : 'file',
@@ -1027,7 +1063,7 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
       el?.focus();
       el?.setSelectionRange(message.text.length, message.text.length);
     });
-  }, [queue, toolbar, slash]);
+  }, [queue, toolbar, slash, brainQuote]);
   const editQueued = useCallback((id: string) => void takeQueued(id, true), [takeQueued]);
   const removeQueued = useCallback((id: string) => void takeQueued(id, false), [takeQueued]);
 
@@ -1035,8 +1071,8 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
   const { skills: loadedSkills, loadSkills } = catalog;
   const hasToolbar = Boolean(toolbar);
   useEffect(() => {
-    if (hasToolbar && /(^|\s)[$/]/u.test(draft) && !loadedSkills) loadSkills();
-  }, [hasToolbar, draft, loadedSkills, loadSkills]);
+    if (hasToolbar && !brainDraft && /(^|\s)[$/]/u.test(draft) && !loadedSkills) loadSkills();
+  }, [hasToolbar, draft, brainDraft, loadedSkills, loadSkills]);
 
   const hasSlashBanners = Boolean(
     slash && (slash.freshSessionArmed || slash.usageLimitsOpen || slash.goal || slash.feedback),
@@ -1069,6 +1105,13 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
 
   return (
     <div className="asv-dock-inner">
+      {brain.card}
+      {brainQuote && <div className="brain-receipt">
+        <header>{brainQuote === 'invalid' ? '引用已失效，请重新引用或移除后发送' :
+          <>下一条消息将引用记忆 {brainQuote.id.slice(0, 8)} · 第 {brainQuote.revision} 版</>}
+          <button type="button" disabled={props.sending || brain.isBusy()} onClick={() => { brain.dismissQuote(); setBrainQuote(null); }}>移除引用</button>
+        </header>
+      </div>}
       {hasBannerLane && (
         <div className="asv-banner-lane">
           {props.autoReviewDenial && (
@@ -1117,7 +1160,7 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
         <SessionQueue
           queued={queue.items}
           paused={queue.paused}
-          busy={queueBusy}
+          busy={queueBusy || brain.isBusy()}
           onEdit={editQueued}
           onRemove={removeQueued}
           onResume={queue.resume}
@@ -1198,6 +1241,8 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
               }
               const text = event.clipboardData.getData('text/plain');
               if (text.length > LARGE_PASTE_CHARS) {
+                const el = event.currentTarget;
+                if (brainDraft || isBrainBoardMessage(draft.slice(0, el.selectionStart) + text + draft.slice(el.selectionEnd))) return;
                 event.preventDefault();
                 void addFiles([new File([text], 'pasted-text.txt', { type: 'text/plain' })]);
                 toolbar.onNotify?.(`粘贴内容较长（${text.length} 字），已作为 pasted-text.txt 附加`);
@@ -1219,7 +1264,7 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
                   setHighlight({ itemId: next.id, searchKey });
                   return;
                 }
-                if ((event.key === 'Enter' || event.key === 'Tab') && !event.nativeEvent.isComposing && activeSuggestion) {
+                if (((event.key === 'Enter' && !brainDraft) || event.key === 'Tab') && !event.nativeEvent.isComposing && activeSuggestion) {
                   event.preventDefault();
                   choose(activeSuggestion);
                   return;
@@ -1443,7 +1488,7 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
                   <button
                     type="button"
                     className="asv-round-btn is-primary"
-                    disabled={(!draft.trim() && attached.length === 0) || props.sending || props.steering || blocked || preparing > 0}
+                    disabled={(!draft.trim() && attached.length === 0) || props.sending || props.steering || blocked || preparing > 0 || brain.isBusy() || queueBusy || (brainQuote === 'invalid' && !brainDraft)}
                     onClick={() => void send()}
                     aria-label={localSlashCommand ? '执行命令' : queueing ? '加入队列' : '发送'}
                     title={localSlashCommand ? '执行斜杠命令（Enter）' : queueing ? '加入队列，本轮结束后发送（Enter）' : '发送（Enter）· Shift+Enter 换行'}

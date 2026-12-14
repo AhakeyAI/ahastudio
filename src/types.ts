@@ -257,6 +257,8 @@ export type OrchestratorRolloverMode = 'compact' | 'rollover';
 
 // Mirrors QueuedMessage in electron/orchestration/agent-session-manager.ts.
 export interface AgentQueuedMessage {
+  brainQuote?: BrainQuote;
+  brainQuoteInvalid?: true;
   id: string;
   text: string;
   attachments: AgentTurnAttachment[];
@@ -375,12 +377,12 @@ export interface AgentSessionsApi {
   reclaim?: (opts: { id: string }) => AgentSessionResult;
   send: (opts: {
     id: string; text: string; policy?: AgentSessionPolicy; permission?: AgentPermissionState; model?: string | null; effort?: string | null; network?: boolean;
-    freshContext?: boolean; attachments?: AgentTurnAttachment[];
+    freshContext?: boolean; attachments?: AgentTurnAttachment[]; brainQuote?: BrainQuote;
   }) => AgentSessionResult;
   /** Sends now if nothing is running, otherwise queues the message; `queued` says which happened. */
   enqueue?: (opts: {
     id: string; text: string; policy?: AgentSessionPolicy; permission?: AgentPermissionState; model?: string | null; effort?: string | null; network?: boolean;
-    freshContext?: boolean; attachments?: AgentTurnAttachment[];
+    freshContext?: boolean; attachments?: AgentTurnAttachment[]; brainQuote?: BrainQuote;
   }) => AgentSessionResult<{ queued: boolean }>;
   unqueue?: (opts: { id: string; messageId: string }) => AgentSessionResult<{ message: AgentQueuedMessage }>;
   resumeQueue?: (opts: { id: string }) => AgentSessionResult;
@@ -430,7 +432,26 @@ export interface WindowControlsApi {
   onMaximizedChange: (cb: (maximized: boolean) => void) => () => void;
 }
 
+export type BrainTarget = { kind: 'session'; id: string } | { kind: 'agent'; id: string; workstreamId: string }
+  | { kind: 'member'; id: string; swarmId: string };
+export interface BrainInvalidation { projectId?: string; id?: string }
+export interface BrainQuote {
+  id: string;
+  revision: number;
+  projectId: string;
+  sessionId: string;
+}
+export interface BrainReceipt {
+  quote?: BrainQuote;
+  text: string;
+  confirm?: string;
+  batch?: { id: string; items: { id: string; label: string }[] };
+  cleared?: boolean;
+}
+
 export interface VibeMeetApi {
+  brainCommand?: (opts: { target: BrainTarget; text: string }) => Promise<({ ok: true } & BrainReceipt) | { ok: false; error: string }>;
+  onBrainInvalidate?: (cb: (change: BrainInvalidation) => void) => () => void;
   pickCwd: () => Promise<string | null>;
   pickFolder?: (defaultPath?: string) => Promise<string | null>;
   listDir: (path: string | null, showHidden?: boolean) => Promise<ListDirResult>;

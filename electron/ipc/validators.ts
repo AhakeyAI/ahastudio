@@ -3,6 +3,13 @@ import type { z } from 'zod';
 
 export type SenderPolicy = (event: IpcMainInvokeEvent) => boolean | { ok: boolean; error?: string };
 
+/** Local commands must never be forwarded, including board messages addressed to @members. */
+export function assertForwardableMessage(text: string): void {
+  if (/^\s*(?:@#?[\w.-]+[\s,，:：]+)*\/brain\b/iu.test(text)) {
+    throw new Error('项目记忆命令只能在会话输入框本地执行');
+  }
+}
+
 export function mainWindowSenderPolicy(getMainWindowId: () => number | null): SenderPolicy {
   return (event) => {
     const id = getMainWindowId();

@@ -7,6 +7,11 @@ import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
  * its own plane, so a token issued for one plane never authenticates on the other.
  */
 export class AgentTokenTable {
+  /** Host-only redaction input. Never return credentials across IPC or MCP. */
+  redactionSecrets(): string[] {
+    return Array.from(this.entries.values(), entry => entry.token);
+  }
+
   private readonly entries = new Map<string, { plane: string; token: string; value: unknown }>();
 
   /** A plane-scoped view; every view of the same plane shares the same entries. */

@@ -1,0 +1,78 @@
+import { createHash, randomUUID } from 'node:crypto'
+import { mkdirSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { durableWriteTempPath, writeFileDurableSync } from '../persistence/durable-file-write.js'
+import { z } from 'zod'
+
+// Host-only envelope. Never deserialize identity or timestamps from tool arguments.
+const submission = z.strictObject({
+  origin: z.literal('person'),
+  role: z.enum(['direct', 'orchestrator']),
+  projectId: z.uuid(),
+  sessionId: z.string().min(1),
+  submittedAt: z.int().nonnegative(),
+  queuedAt: z.int().nonnegative().optional(),
+})
+export type Submission = z.infer<typeof submission>
+export interface BrainOptions {
+  clock?: () => number
+  secrets: () => readonly string[]
+}
+
+export function checkPerson(input: Submission, projectId: string, now: number, after = -1) {
+  const parsed = submission.safeParse(input)
+  if (!parsed.success || input.projectId !== projectId || input.submittedAt > now ||
+      input.submittedAt <= after || (input.queuedAt !== undefined &&
+        (input.queuedAt <= after || input.queuedAt > input.submittedAt))) {
+    throw new Error('brain_person_required')
+  }
+}
+
+// One monotonically increasing submission watermark per host session, shared across
+// projects and registry operations. Reserve before the effect; failures require a fresh submission.
+export function claimSubmission(root: string, person: Submission) {
+  const dir = join(root, 'submissions')
+  const file = join(dir, createHash('sha256').update(person.sessionId).digest('hex'))
+  mkdirSync(dir, { recursive: true })
+  try {
+    const raw = readFileSync(file, 'utf8')
+    if (!/^\d+$/.test(raw) || person.submittedAt <= Number(raw)) throw new Error('brain_submission_used')
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+  }
+  writeFileDurableSync(durableWriteTempPath(file), file, String(person.submittedAt), 0o600)
+}
+
+export type PreviewSlots = Map<string, {
+  owner: symbol; kind: 'store' | 'registry' | 'relink'; code: string; projectId: string
+  role: string; time: number; value: unknown
+}>
+
+// A session has one slot across all operations and projects. Only the issuer may consume it.
+export class Previews<T> {
+  private readonly owner = Symbol()
+  constructor(private readonly pending: PreviewSlots = new Map(),
+    private readonly kind: 'store' | 'registry' | 'relink' = 'store') {}
+
+  issue(person: Submission, now: number, value: T) {
+    const code = randomUUID()
+    for (const [session, p] of this.pending) if (now - p.time >= 120_000) this.pending.delete(session)
+    this.pending.set(person.sessionId, { owner: this.owner, kind: this.kind,
+      projectId: person.projectId, role: person.role, time: now, code, value })
+    return code
+  }
+
+  consume(person: Submission, now: number, code: string): T {
+    const p = this.pending.get(person.sessionId)
+    if (!p || p.owner !== this.owner || p.code !== code || p.role !== person.role || now - p.time >= 120_000) {
+      throw new Error('brain_preview_invalid')
+    }
+    checkPerson(person, p.projectId, now, p.time)
+    this.pending.delete(person.sessionId)
+    return p.value as T
+  }
+
+  clear() {
+    for (const [id, p] of this.pending) if (p.owner === this.owner) this.pending.delete(id)
+  }
+}

@@ -1,4 +1,4 @@
-import type { AgentTurnAttachment } from '../types';
+import type { AgentTurnAttachment, BrainQuote, BrainInvalidation } from '../types';
 
 /** A file already saved for the session, waiting to go out with the next message. */
 export interface ComposerDraftAttachment {
@@ -11,6 +11,8 @@ export interface ComposerDraftAttachment {
 }
 
 export interface ComposerDraft {
+  /** In-memory only. Never save the reference or contents to localStorage. */
+  brainQuote?: BrainQuote | 'invalid' | null;
   text: string;
   attachments: ComposerDraftAttachment[];
   /** `/clear` is waiting: the next message opens a new Codex thread. */
@@ -19,6 +21,17 @@ export interface ComposerDraft {
 
 const STORAGE_PREFIX = 'aha.composer-draft:';
 const drafts = new Map<string, ComposerDraft>();
+
+export function invalidateQuote(quote: ComposerDraft['brainQuote'], change: BrainInvalidation) {
+  if (!quote || quote === 'invalid' || (change.projectId && change.projectId !== quote.projectId)
+    || (change.id && change.id !== quote.id)) return quote;
+  return 'invalid' as const;
+}
+
+// Drafts outlive their views. Keep a visible barrier instead of silently sending without the quote.
+if (typeof window !== 'undefined') window.vibeMeet?.onBrainInvalidate?.((change = {}) => {
+  for (const draft of drafts.values()) if (draft.brainQuote) draft.brainQuote = invalidateQuote(draft.brainQuote, change);
+});
 
 const storage = () => {
   try {
