@@ -1,3 +1,4 @@
+import { pendingDelivery } from './peer-dispatch-state.js';
 import type { CollaborationService } from './service.js';
 import type { HubEntity } from './protocol.js';
 import { safePublicationError } from './repository-creation.js';
@@ -72,13 +73,23 @@ export function listOutgoingTasks(service: CollaborationService, importStatus?: 
     if (!grant) return [];
     const revoked = !grant.authorized;
     const deviceId = String(task.targetDeviceId);
+    const result = task.deliveryError && task.status === 'running' ? undefined : importStatus?.(task.id);
+    const code = (task.deliveryError as { code?: string })?.code;
+    const pending = pendingDelivery(task);
+    const canRequest = pending && service.supportsResultRetry?.(deviceId) &&
+      (code !== 'RESULT_NEEDS_DIRECT' || service.getPeerPath(deviceId) !== 'hub-ws-relay');
+    const latest = (task.snapshots as { snapshotOid: string }[] | undefined)?.at(-1);
+    const recovery = revoked || task.releaseRequested ? undefined :
+      canRequest ? { token: pending, label: '请求重传' } :
+      result?.status === 'failed' && latest && ['snapshot-ready', 'stopped'].includes(String(task.status))
+        ? { token: JSON.stringify([task.attemptId, latest.snapshotOid]), label: '重试本机导入' } : undefined;
     return [{
       dispatchId: task.id, taskId: task.id, deviceId, name: service.getDeviceMetricsName(deviceId) ?? '远端设备',
       title: String(task.taskTitle ?? task.agentId ?? '远端 Worker'), projectRoot: service.getDispatchSource?.(task.requestId)?.mount.path ?? grant.mount.path,
       status: String(task.status),
       revoked,
       error: revoked ? '共享项目授权已撤销。' : outgoingError(task, 'dispatchFailure') ?? outgoingError(task, 'deliveryError'),
-      result: importStatus?.(task.id),
+      result, recovery, pending: Boolean(pending), retained: task.status === 'stopped' && code === 'RESULT_RETAINED',
       ended: ended.has(String(task.status)), released: task.status === 'released',
       attemptId: String(task.attemptId), canStop: canStopOutgoingTask(task), canRelease: canReleaseOutgoingTask(task),
       mode: (task.dispatchTerminalId ? 'pty' : 'headless') as 'pty' | 'headless',

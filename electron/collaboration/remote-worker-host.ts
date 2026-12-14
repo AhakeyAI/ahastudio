@@ -17,7 +17,8 @@ import { HUB_PROGRESS_MS } from './peer-control-transport.js';
 import type { HubEntity } from './protocol.js';
 import type { CollaborationService } from './service.js';
 import type { ProjectAuthorization } from './state.js';
-import { hasBundleCommit } from './git-bundle-sync.js';
+import { pendingDelivery } from './peer-dispatch-state.js';
+import { BundleLimitError, hasBundleCommit } from './git-bundle-sync.js';
 import { safePublicationError } from './repository-creation.js';
 import { publishResult, resultBranch, verifyResultAncestry } from './remote-result-git.js';
 
@@ -96,22 +97,39 @@ async function snapshotWorktree(worker: Worker): Promise<string> {
 }
 
 export class RemoteWorkerHost {
-  private readonly retries = new Set<string>();
+  private readonly retries = new Map<string, string>();
   private readonly attempted = new Map<string, number>();
+  private readonly stopPathWatch?: () => void;
+
+  private direct(task: HubEntity) {
+    const path = this.service.getPeerPath?.(String(task.sourceDeviceId));
+    return !!path && path !== 'hub-ws-relay';
+  }
 
   async retryDelivery(id: string, attempt: string) {
     const task = this.service.getTask(id);
+    const receipt = pendingDelivery(task);
     if (!task || task.attemptId !== attempt || task.targetDeviceId !== this.service.getStatus().deviceId ||
-        !this.service.getStatus().connected || this.closed || !task.deliveryError || task.status !== 'running') {
+        !this.service.getStatus().connected || this.closed || !receipt) {
       throw new Error('待回传任务已变化。');
     }
     const directory = this.intentDirectory(task);
-    if (this.retries.has(directory)) throw new Error('正在重传。');
-    this.retries.add(directory);
+    if ((task.deliveryError as { code?: string }).code === 'RESULT_NEEDS_DIRECT' && !this.direct(task)) {
+      throw new Error('成果超过 Hub 上限，等待直连恢复。');
+    }
+    if (!this.service.configuration.getProjectGrant(String(task.projectId))?.authorized) throw new Error('项目授权已撤销。');
+    const pending = await this.pendingResult(directory);
+    if (!pending || pendingDelivery(this.service.getTask(id)) !== receipt) throw new Error('待回传任务已变化。');
+    this.retries.set(directory, receipt);
     this.schedule();
     try {
       await this.job;
-      if (this.service.getTask(id)?.deliveryError) throw new Error('成果仍未交付，请检查连接、授权和任务状态。');
+      const latest = this.service.getTask(id);
+      // A restarted host may already have confirmed process exit after settling this snapshot.
+      if (latest?.attemptId !== attempt || latest.deliveryError || this.intentDirectory(latest) !== directory ||
+          await this.pendingResult(directory) !== undefined) {
+        throw new Error('成果仍未交付，请检查连接、授权和任务状态。');
+      }
     } finally {
       this.retries.delete(directory);
     }
@@ -127,6 +145,16 @@ export class RemoteWorkerHost {
     private readonly available: (cli: string) => boolean, private readonly launch: Launch,
     private readonly networkGit = runNetworkGitCommand) {
     this.unsubscribe = service.subscribe(() => this.schedule());
+    this.stopPathWatch = service.onResultPathChange?.((peer, path) => {
+      if (this.closed || path === 'hub-ws-relay' || !service.getStatus().connected) return;
+      for (const task of service.getSnapshot()?.entities.task ?? []) {
+        const receipt = pendingDelivery(task);
+        if (receipt && task.sourceDeviceId === peer && task.targetDeviceId === service.getStatus().deviceId) {
+          this.retries.set(this.intentDirectory(task), receipt);
+          this.schedule();
+        }
+      }
+    });
     this.schedule();
   }
 
@@ -193,6 +221,7 @@ export class RemoteWorkerHost {
     if (await this.unsaved(directory)) throw new Error('成果尚未保存，已保留远端工作树。');
     const pending = await this.pendingResult(directory);
     if (pending !== undefined && !await this.retained(task, directory, pending)) return;
+    this.retries.delete(directory);
     if (repo) await removeWorkerTree(repo, cwd);
     else await lstat(cwd).then(() => { throw new Error('远端工作树缺少仓库记录。'); },
       (error: NodeJS.ErrnoException) => { if (error.code !== 'ENOENT') throw error; });
@@ -238,6 +267,8 @@ export class RemoteWorkerHost {
     const worker = this.workers.get(task.id);
     const intent = this.intentDirectory(task);
     if (worker && worker.directory !== intent) return;
+    const retry = this.retries.get(intent);
+    this.retries.delete(intent);
     if (worker?.result && !worker.busy && !worker.failure) {
       const result = worker.result;
       worker.result = undefined;
@@ -280,15 +311,18 @@ export class RemoteWorkerHost {
             const confirmed = await readFile(join(intent, 'exit-confirmed'), 'utf8').catch(() => undefined);
             if (confirmed === task.attemptId) {
               await this.event(task, 'stopped', { exitConfirmed: true, deliveryError: {
-                code: 'RESULT_RETAINED', message: '已停止，释放前需在执行设备协作设置中保留成果到本地分支。',
+                code: 'RESULT_RETAINED', message: '成果仅在执行设备保全，释放须核实本地恢复分支。',
                 attempts: 1, lastAttemptAt: Date.now(),
               } });
             } else if (task.status !== 'stop-unconfirmed') await this.event(task, 'stop-unconfirmed');
           }
           return;
         } else {
-          if (task.status === 'running' && (this.retries.delete(intent) ||
-              this.attempted.get(intent) !== (this.service.getStatus().generation ?? 0))) {
+          const requested = (retry && retry === pendingDelivery(task)) || task.retryRequested === true;
+          const needsDirect = (task.deliveryError as { code?: string })?.code === 'RESULT_NEEDS_DIRECT';
+          const first = !this.attempted.has(intent);
+          if (task.status === 'running' && (!needsDirect || this.direct(task)) &&
+              (requested || first || (!task.deliveryError && this.attempted.get(intent) !== (this.service.getStatus().generation ?? 0)))) {
             await this.deliver(task, intent, pending);
           }
           return;
@@ -586,6 +620,12 @@ export class RemoteWorkerHost {
     return value === pending.split(':')[0] + ':' && this.intentDirectory(task) === directory;
   }
 
+  async hasRecoveryBranch(task: HubEntity) {
+    const directory = this.intentDirectory(task);
+    const pending = await this.pendingResult(directory);
+    return !!pending && await this.retained(task, directory, pending);
+  }
+
   async retainResult(id: string, attempt: string) {
     const task = this.service.getTask(id);
     if (!task || this.closed || task.transport !== 'peer' || task.targetDeviceId !== this.service.getStatus().deviceId ||
@@ -613,6 +653,7 @@ export class RemoteWorkerHost {
 
   private async deliver(task: HubEntity, directory: string, pending: string) {
     this.attempted.set(directory, this.service.getStatus().generation ?? 0);
+    const directOnly = (task.deliveryError as { code?: string })?.code === 'RESULT_NEEDS_DIRECT';
     const snapshotOid = pending.split(':')[0];
     const cwd = join(directory, 'worktree');
     const project = String(task.projectId);
@@ -623,7 +664,7 @@ export class RemoteWorkerHost {
       return !this.closed && this.service.getStatus().connected && !!grant?.authorized &&
         task.targetDeviceId === this.service.getStatus().deviceId && task.transport === 'peer' &&
         (task.bindingRevision === undefined || task.bindingRevision === grant.revision) &&
-        latest?.status === 'running' && !latest.stopRequested && !latest.releaseRequested &&
+        latest?.transport === 'peer' && latest.status === 'running' && !latest.stopRequested && !latest.releaseRequested &&
         this.pendingRecord(latest, grant, snapshotOid) === pending;
     };
     try {
@@ -640,7 +681,7 @@ export class RemoteWorkerHost {
       const bundle = await this.service.transferGitBundle(String(task.sourceDeviceId), cwd, {
         projectId: project, bindingRevision: grant.revision, purpose: 'result',
         taskId: task.id, attemptId: String(task.attemptId), base: baseCommit, want: snapshotOid,
-      }, grant.mount.repositoryIdentity.provider, current);
+      }, grant.mount.repositoryIdentity.provider, current, directOnly);
       if (!bundle) {
         if (grant.mount.repositoryIdentity.provider !== 'github' || !grant.allowRemotePush ||
             !grant.mount.canonicalUrl) throw new Error('没有已授权的回退路径。');
@@ -654,9 +695,11 @@ export class RemoteWorkerHost {
       if (!current()) return;
       const receipt = await this.event(task, 'snapshot-ready', { baseCommit, snapshotOid, branch });
       if (receipt.status !== 'sent') throw new Error('交付未确认。');
-    } catch {
+    } catch (error) {
+      const needsDirect = directOnly || error instanceof BundleLimitError;
       if (current()) await this.event(task, 'running', { deliveryError: {
-        code: 'RESULT_DELIVERY_FAILED', message: '执行完成，成果待回传。请在执行设备的协作设置中重传。',
+        code: needsDirect ? 'RESULT_NEEDS_DIRECT' : 'RESULT_DELIVERY_FAILED',
+        message: needsDirect ? '成果超过 Hub 发送上限，等待直连恢复。' : '执行完成，成果待回传。',
         attempts: Number((task.deliveryError as { attempts?: number })?.attempts ?? 0) + 1, lastAttemptAt: Date.now(),
       } });
       return;
@@ -669,6 +712,7 @@ export class RemoteWorkerHost {
   async close() {
     this.closed = true;
     this.unsubscribe();
+    this.stopPathWatch?.();
     await this.job;
     await Promise.allSettled([...this.workers.values()].map(async worker => {
       clearTimeout(worker.timelineTimer);

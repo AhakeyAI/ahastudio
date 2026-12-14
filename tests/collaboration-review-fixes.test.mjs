@@ -11,7 +11,7 @@ import { RemoteSwarmDispatch } from '../dist-electron/collaboration/remote-swarm
 import { RemoteWorkerHost, remoteWorkerClis } from '../dist-electron/collaboration/remote-worker-host.js';
 import { canReleaseOutgoingTask, listOutgoingTasks } from '../dist-electron/collaboration/remote-task-view.js';
 import { SwarmService } from '../dist-electron/swarm/swarm-service.js';
-import { applyPeerDispatch } from '../dist-electron/collaboration/peer-dispatch-state.js';
+import { applyPeerDispatch, pendingDelivery } from '../dist-electron/collaboration/peer-dispatch-state.js';
 import { peerTaskScope } from '../dist-electron/collaboration/peer-control-transport.js';
 import { SwarmStore } from '../dist-electron/swarm/swarm-store.js';
 import { inspectProjectMount } from '../dist-electron/collaboration/local-project-access.js';
@@ -179,6 +179,39 @@ test('the same permission gate blocks desktop, queued and late runtime replies a
   assert.equal(canSend({ ...queued, kind: 'worker.runtime.reply', payload: {} }), true);
   assert.equal(service.peerContext().canSend({ ...queued, kind: 'worker.runtime.reply', payload }), false);
   assert.equal(service.peerContext().canSend({ ...queued, kind: 'dispatch.offer', payload }), false);
+});
+
+test('recovery controls require the current peer, receipt and attempt and never enqueue agent text', async () => {
+  const task = { id: 't', transport: 'peer', projectId: 'project', attemptId: 'attempt',
+    status: 'running', sourceDeviceId: 'A', targetDeviceId: 'B', remoteDispatchId: 't',
+    pendingFollowups: [], deliveryError: { code: 'RESULT_DELIVERY_FAILED', attempts: 1, lastAttemptAt: 123 } };
+  const draft = { tasks: { t: task } };
+  const payload = { taskId: 't', attemptId: 'attempt', resultRetry: pendingDelivery(task) };
+  const control = { kind: 'dispatch.control', scope: peerTaskScope('t', 'attempt'), fromDeviceId: 'A', toDeviceId: 'B', payload };
+  assert.equal(applyPeerDispatch(draft, { ...control, fromDeviceId: 'C' }), false);
+  assert.equal(applyPeerDispatch(draft, { ...control, toDeviceId: 'C' }), false);
+  assert.equal(applyPeerDispatch(draft, { ...control, payload: { ...payload, attemptId: 'old' } }), false);
+  assert.equal(applyPeerDispatch(draft, control), true);
+  assert.equal(applyPeerDispatch(draft, control), false);
+  delete task.retryRequested;
+  task.deliveryReceiptId = 'later';
+  assert.equal(applyPeerDispatch(draft, control), false);
+  assert.deepEqual(task.pendingFollowups, []);
+
+  const service = {
+    getStatus: () => ({ connected: true, deviceId: 'A' }),
+    getSnapshot: () => ({ entities: { task: [task] } }),
+    getTask: () => task, getDeviceMetricsName: () => 'B',
+    configuration: { getProjectGrant: () => ({ authorized: true, mount: { path: 'repo' } }) },
+  };
+  assert.equal(listOutgoingTasks(service)[0].recovery, undefined);
+  service.supportsResultRetry = () => true;
+  assert.equal(listOutgoingTasks(service)[0].recovery.label, '请求重传');
+  service.configuration.getProjectGrant = () => ({ authorized: false, mount: { path: 'repo' } });
+  assert.equal(listOutgoingTasks(service)[0].recovery, undefined);
+  task.stopRequested = true;
+  assert.equal(pendingDelivery(task), undefined);
+  assert.equal(applyPeerDispatch(draft, control), false);
 });
 
 test('result publication pins the approved target and revalidates retries and verification', async t => {
@@ -470,6 +503,8 @@ for (const mode of ['turn throws', 'transfer throws', 'no fallback']) {
       };
       await restart.retryDelivery(task.id, task.attemptId);
       assert.equal(task.snapshotOid, want);
+      assert.equal(task.status, 'stopped');
+      assert.equal(task.exitConfirmed, true);
       assert.equal(transfers, 2);
       assert.equal(task.deliveryError, undefined);
       return;

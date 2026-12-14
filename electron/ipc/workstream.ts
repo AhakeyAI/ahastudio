@@ -1,4 +1,6 @@
 import { ipcMain } from 'electron';
+import { inspectGitRepo } from '../git/git-service.js';
+import { initializeLocalCollaborationRepository } from '../collaboration/repository-creation.js';
 import { z } from 'zod';
 import type { AgentTurnAttachment } from '../orchestration/agent-session-driver.js';
 import { WorkerTimelinePatchCoalescer, type WorkerTimelineChange, type WorkerTimelineSnapshot } from '../orchestration/worker-timeline.js';
@@ -42,8 +44,8 @@ export interface WorkstreamIpcHost {
   orchestratorTimeline?: (sessionId: string) => WorkerTimelineSnapshot | null;
   /** Live timeline patches of standalone sub-agents. */
   onAgentTimeline?: (listener: (change: WorkerTimelineChange) => void) => () => void;
-  /** Resolves a folder to its Git root and default branch (null: not a repository). */
   resolveRepo?: (path: string) => Promise<{ rootPath: string; defaultBranch: string } | null>;
+  crossDeviceEnabled?: () => boolean;
   /** Default Orchestrator CLI and autonomy for a new Workstream (app settings, I3). */
   defaultOrchestratorCli?: () => string | undefined;
   defaultAutonomy?: (cliId?: string) => Partial<WorkstreamAutonomyConfig>;
@@ -113,10 +115,19 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
   });
 
   // Workstreams and repositories ------------------------------------------------------------------
-  const resolveRepo = async (path: string) => {
-    const resolved = host.resolveRepo ? await host.resolveRepo(path) : { rootPath: path, defaultBranch: 'main' };
-    if (!resolved) throw new WorkstreamError('invalid_argument', `不是 Git 仓库：${path}`);
-    return resolved;
+  const resolveRepo = async (path: string, creating = false) => {
+    if (host.resolveRepo) {
+      const resolved = await host.resolveRepo(path);
+      if (!resolved) throw new WorkstreamError('invalid_argument', '不是 Git 仓库：' + path);
+      return resolved;
+    }
+    let repo = await inspectGitRepo(path);
+    if (creating && host.crossDeviceEnabled?.() && repo.ok && !repo.head) {
+      await initializeLocalCollaborationRepository(path);
+      repo = await inspectGitRepo(path);
+    }
+    if (!repo.ok || !repo.isGitRepo || !repo.rootPath) throw new WorkstreamError('invalid_argument', `不是 Git 仓库：${path}`);
+    return { rootPath: repo.rootPath, defaultBranch: repo.branch ?? 'main' };
   };
   secure('set-active', z.object({ workstreamId }).strict(), (input) => {
     service.store.setActiveWorkstream(input.workstreamId);
@@ -128,7 +139,7 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
   }).strict(), async (input) => {
     const repos = [];
     for (const path of input.repoPaths) {
-      const repo = await resolveRepo(path);
+      const repo = await resolveRepo(path, true);
       repos.push({ rootPath: repo.rootPath, defaultBranch: repo.defaultBranch });
     }
     const cliId = input.cliId ?? host.defaultOrchestratorCli?.();
@@ -186,7 +197,7 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
     const imported: string[] = [];
     const skipped: string[] = [];
     for (const path of input.directories) {
-      const repo = host.resolveRepo ? await host.resolveRepo(path).catch(() => null) : { rootPath: path, defaultBranch: 'main' };
+      const repo = await resolveRepo(path).catch(() => null);
       const bound = service.store.getWorkstream(ws.id)!.repos;
       const same = (a: string, b: string) => (process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b);
       if (!repo || bound.some((r) => same(r.rootPath, repo.rootPath))) {

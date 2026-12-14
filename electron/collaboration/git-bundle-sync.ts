@@ -59,7 +59,7 @@ export function bundleDigest(data: Uint8Array) {
 export function bundleId() { return randomBytes(16).toString('hex'); }
 
 export class BundleLimitError extends Error {
-  constructor() { super('Git bundle 超过当前传输容量。'); }
+  constructor(message = 'Git bundle 超过当前传输容量。') { super(message); }
 }
 
 const ref = (id: string) => 'refs/aha/collaboration/bundle/' + id;

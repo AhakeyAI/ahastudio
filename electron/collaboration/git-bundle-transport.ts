@@ -138,7 +138,7 @@ export class GitBundleTransport {
   close() { this.stop.abort(); }
 
   /** Returns false only when a GitHub repository should use its usual origin. */
-  async transfer(peer: string, cwd: string, spec: BundleSpec, provider: StableRepositoryIdentity['provider'], operation?: AbortSignal): Promise<boolean> {
+  async transfer(peer: string, cwd: string, spec: BundleSpec, provider: StableRepositoryIdentity['provider'], operation?: AbortSignal, directOnly = false): Promise<boolean> {
     const signal = operation ? AbortSignal.any([operation, this.stop.signal]) : this.stop.signal;
     signal.throwIfAborted();
     if (!validSpec(spec)) throw new Error('Git bundle 传输参数无效。');
@@ -157,6 +157,7 @@ export class GitBundleTransport {
         }
       }
     }
+    if (directOnly) throw new BundleLimitError('成果超过 Hub 上限，请恢复直连。');
     if (provider === 'github') { this.traffic.originFallback++; return false; }
     try {
       await this.attempt(peer, cwd, spec, 'relay', signal);
@@ -164,7 +165,7 @@ export class GitBundleTransport {
       return true;
     } catch (error) {
       if (error instanceof BundleLimitError) {
-        throw new Error('纯本地仓库的 Git bundle 超过 Hub 的 4 MiB 发送上限。请连接同一局域网，或点击「新建私有 GitHub 仓库」。');
+        throw new BundleLimitError('纯本地仓库的 Git bundle 超过 Hub 的 4 MiB 发送上限。请连接同一局域网，或点击「新建私有 GitHub 仓库」。');
       }
       throw error;
     }

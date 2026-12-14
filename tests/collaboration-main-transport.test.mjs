@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -326,6 +327,84 @@ test('Swarm MCP delivers the retained result after restarting the target Electro
   assert.ok(after.bundles.relayBytes > 0);
   t.diagnostic(JSON.stringify(after));
 });
+
+for (const mode of ['request', 'large-recovery', 'live-direct']) {
+  test('host result recovery after restart: ' + mode, { skip: !fixtureAvailable, timeout: 145_000 }, async t => {
+    const dir = await mkdtemp(join(tmpdir(), 'aha-recovery-'));
+    const repo = join(dir, 'repo');
+    const profiles = [join(dir, 'A'), join(dir, 'B')];
+    await Promise.all([repo, ...profiles].map(path => mkdir(path)));
+    const hub = await startHub(t);
+    let a, b;
+    t.after(async () => {
+      await Promise.allSettled([a?.close(), b?.close()]);
+      await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    });
+    const connect = async (index, relay) => {
+      const device = await startDevice(t, profiles[index]);
+      if (relay) await device.call('breakBridge');
+      await device.call('connect', hub.account, hub.token);
+      return device;
+    };
+    a = await connect(0, true);
+    b = await connect(1, true);
+    await b.call('configureDevice', true);
+    const { deviceId } = await until(() => b.call('getStatus'), status => status.connected);
+    await until(() => a.call('supportsWorker', deviceId));
+    if (mode === 'request') await b.call('failResult');
+    const id = await a.call('dispatch', { memberId: mode, deviceId, cwd: repo, cli: 'codex', name: mode,
+      brief: mode === 'live-direct' ? 'large-recovery' : mode, model: null, effort: null, permission: { permissionMode: 'accept-edits', readOnly: false } });
+    const failed = await until(() => a.call('task', id), task => task?.deliveryError, 40000);
+    const original = await b.call('counters');
+    assert.equal(original.launches, 1);
+    assert.equal(original.transfers, 1);
+    const rows = () => a.call('outgoing');
+    const find = list => list.find(row => row.taskId === id);
+    if (mode === 'request') {
+      await a.close();
+      a = await connect(0, true);
+      await b.call('failResult', false);
+      await a.call('failImport');
+      const row = find(await until(rows, list => find(list)?.recovery));
+      const retry = () => a.call('recover', id, failed.attemptId, row.recovery.token);
+      await Promise.allSettled([retry(), retry()]);
+      const local = find(await until(rows, list => find(list)?.result?.status === 'failed', 35000));
+      assert.equal(local.recovery.label, '重试本机导入');
+      await assert.rejects(retry());
+      await a.call('recover', id, failed.attemptId, local.recovery.token);
+    } else {
+      assert.equal(failed.deliveryError.code, 'RESULT_NEEDS_DIRECT');
+      if (mode === 'live-direct') {
+        assert.equal(find(await rows()).recovery, undefined);
+        await Promise.all([a.call('restoreBridge'), b.call('restoreBridge')]);
+      } else {
+        await Promise.all([a.close(), b.close()]);
+        a = await connect(0, false);
+        b = await connect(1, false);
+      }
+      await until(() => a.call('webrtcPath', deviceId), path => path !== 'hub-ws-relay', 40000);
+    }
+    const row = find(await until(rows, list => find(list)?.result?.status === 'imported', 60000));
+    const after = await b.call('counters');
+    const task = await a.call('task', id);
+    assert.equal(task.pendingFollowups.length, 0);
+    assert.equal(task.attemptId, failed.attemptId);
+    assert.equal(task.snapshots.at(-1).snapshotOid, original.failedOid);
+    assert.equal(after.launches, mode === 'large-recovery' ? 0 : 1);
+    assert.equal(after.transfers, mode === 'large-recovery' ? 1 : 2);
+    if (mode !== 'request') {
+      assert.equal(after.bundles.directSuccess, 1);
+      assert.equal(after.bundles.relayBytes, 0);
+    }
+    const reviews = await readdir(join(profiles[0], 'reviews'));
+    assert.equal(reviews.length, 1);
+    const data = await readFile(join(profiles[0], 'reviews', reviews[0], mode === 'request' ? 'remote.txt' : 'large.bin'));
+    const hash = createHash('sha256').update(data).digest('hex');
+    assert.equal(hash, original.originalHash);
+    assert.equal(git(repo, 'rev-parse', row.result.branch), original.failedOid);
+    t.diagnostic(JSON.stringify({ mode, original, after, hash, attempt: task.attemptId, reviews: reviews.length }));
+  });
+}
 
 test('a new plain directory can dispatch and return its first snapshot over the Hub relay', {
   skip: !fixtureAvailable, timeout: 80_000,

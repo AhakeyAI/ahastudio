@@ -16,7 +16,7 @@ export interface VoiceLockEnrollState {
 
 export type HandheldModeSetting = 'auto' | 'desktop' | 'handheld';
 export interface CollaborationSettingsView {
-  pendingResults?: { id: string; attempt: string; name: string; recovery?: string }[];
+  pendingResults?: { id: string; attempt: string; name: string; recovery?: string; saved?: boolean; waitingDirect?: boolean }[];
   remoteDevices: ReturnType<import('../electron/collaboration/remote-swarm-dispatch').RemoteSwarmDispatch['listDevices']>;
   autoPrepare: import('../electron/collaboration/state').AutoPrepareSettings;
   status: { connected: boolean; deviceId?: string; account?: { hubUrl: string; ownerId: string };
@@ -524,7 +524,8 @@ export interface VibeMeetApi {
     >;
     prepareLocalProject(): Promise<CollaborationSettingsView>;
     listRemoteTasks(): Promise<ReturnType<typeof import('../electron/collaboration/remote-task-view').listOutgoingTasks>>;
-    controlRemoteWorker(input: { dispatchId: string; attemptId: string } & ({ operation: 'stop' | 'release' } |
+    controlRemoteWorker(input: { dispatchId: string; attemptId: string } & ({ operation: 'recover'; token: string } |
+      { operation: 'stop' | 'release' } |
       { operation: 'supplement'; text: string })): Promise<{ ok: boolean; error?: string }>;
     getRemoteDeviceName(dispatchId: string): Promise<string | undefined>;
     watchDeviceMetrics(input: { dispatchId: string; attemptId: string; detailActive: boolean } | null): Promise<void>;

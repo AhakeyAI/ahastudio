@@ -58,6 +58,18 @@ async function run() {
   let ui;
   let launches = 0;
   let failedOid;
+  let failTransfers = false;
+  let transfers = 0;
+  let originalHash;
+  const transfer = service.transferGitBundle.bind(service);
+  service.transferGitBundle = async (...args) => {
+    if (args[2].purpose === 'result') {
+      transfers++;
+      failedOid = args[2].want;
+      if (failTransfers) throw new Error('fixture result failure');
+    }
+    return transfer(...args);
+  };
   const { runNetworkGitCommand } = await import('../../dist-electron/git/git-exec.js');
   const resultGit = (args, options) => {
     const approved = 'https://github.com/fixture/remote-origin';
@@ -90,6 +102,10 @@ async function run() {
               if (question.answers?.confirm?.[0] !== 'yes') throw new Error('Fixture question had no answer');
             }
             await appendFile(join(cwd, 'remote.txt'), prompt + '\n');
+            const file = prompt === 'large-recovery' ? 'large.bin' : 'remote.txt';
+            if (file === 'large.bin') await appendFile(join(cwd, file), require('node:crypto').randomBytes(5 * 1024 * 1024));
+            originalHash = require('node:crypto').createHash('sha256')
+              .update(await require('node:fs/promises').readFile(join(cwd, file))).digest('hex');
             events.onTimeline(turnKey, { type: 'item', item: { id: turnKey, kind: 'message', role: 'assistant', status: 'completed', text: prompt } });
             events.onTurnCompleted(turnKey, { turnId: turnKey, stopReason: 'completed', finalText: prompt });
           } catch (error) {
@@ -138,17 +154,19 @@ async function run() {
     latest: id => service.deviceMetrics.latest(id),
     metricsRequests: () => metricsRequests,
     breakBridge() { broken = true; bridge.close(); },
+    restoreBridge() { broken = false; },
     configureDevice: active => service.configuration.configureDevice(active),
     supportsWorker: peer => service.supportsWorkstreamWorker(peer),
-    failResult() {
-      const transfer = service.transferGitBundle.bind(service);
-      service.transferGitBundle = async (...args) => {
-        if (args[2].purpose !== 'result') return transfer(...args);
-        failedOid = args[2].want;
-        throw new Error('fixture result failure');
+    failResult(value = true) { failTransfers = value; },
+    recover: (id, attempt, token) => dispatch.recover(id, attempt, token),
+    failImport() {
+      const original = dispatch.importResult.bind(dispatch);
+      dispatch.importResult = async (...args) => {
+        dispatch.importResult = original;
+        throw new Error('fixture local import failure');
       };
     },
-    counters: () => ({ launches, failedOid, ...service.getTransferStats() }),
+    counters: () => ({ launches, failedOid, transfers, originalHash, ...service.getTransferStats() }),
     listDevices: () => dispatch.listDevices(),
     dispatch: input => dispatch.dispatch(input),
     task: id => service.getTask(id),

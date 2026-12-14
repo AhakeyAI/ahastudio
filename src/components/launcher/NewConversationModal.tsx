@@ -293,7 +293,7 @@ function NewConversationBody({
               <section className="ncm-field" aria-labelledby="ncm-repos-label">
                 <div className="ncm-field-head">
                   <span id="ncm-repos-label" className="ncm-label">仓库</span>
-                  <span className="ncm-meta">{repos.length ? `已选 ${repos.length} 个，第一个是主仓库` : '至少选 1 个 Git 仓库'}</span>
+                  <span className="ncm-meta">{repos.length ? `已选 ${repos.length} 个，第一个是主仓库` : '至少选 1 个仓库，开启跨设备后也可选空目录'}</span>
                 </div>
                 <div className="ncm-repos">
                   <label className="ncm-search">

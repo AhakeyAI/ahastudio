@@ -84,6 +84,13 @@ export function queuePeerDispatch(transport: PeerControlTransport, command: HubC
   });
 }
 
+export function pendingDelivery(task: HubEntity | undefined): string | undefined {
+  if (task?.transport !== 'peer' || task.status !== 'running' || task.stopRequested || task.releaseRequested) return;
+  const failure = task.deliveryError as { code?: string; attempts?: number; lastAttemptAt?: number } | undefined;
+  if (failure?.code !== 'RESULT_DELIVERY_FAILED' && failure?.code !== 'RESULT_NEEDS_DIRECT') return;
+  return JSON.stringify([task.projectId, task.bindingRevision, task.deliveryReceiptId, failure.lastAttemptAt, failure.attempts]);
+}
+
 export function applyPeerDispatch(draft: PeerControlState, envelope: PeerEnvelope, enqueue: Enqueue): boolean {
   if (!envelope.payload) return false;
   // Only a fresh first envelope reaches this handler. Persist rejection with the cursor so a
@@ -104,7 +111,18 @@ export function applyPeerDispatch(draft: PeerControlState, envelope: PeerEnvelop
         !Number.isSafeInteger(p.availableSlots) || p.availableSlots! < 0 || p.availableSlots! > p.maxSlots!) return false;
     draft.capabilities[envelope.fromDeviceId] = { acceptingTasks: p.acceptingTasks,
       availableSlots: p.availableSlots!, maxSlots: p.maxSlots!, headlessWorkers: p.headlessWorkers === true,
-      workstreamWorker: p.workstreamWorker === true };
+      workstreamWorker: p.workstreamWorker === true, resultRetry: p.resultRetry === true };
+    return true;
+  }
+  // Host control only. A retry belongs to exactly one failed settlement, never the next turn.
+  if (envelope.kind === 'dispatch.control' && envelope.payload.resultRetry !== undefined) {
+    const { taskId, attemptId, resultRetry } = envelope.payload;
+    if (typeof taskId !== 'string' || typeof attemptId !== 'string' || typeof resultRetry !== 'string' ||
+        envelope.scope !== peerTaskScope(taskId, attemptId)) return false;
+    const task = draft.tasks[taskId];
+    if (!task || task.sourceDeviceId !== envelope.fromDeviceId || task.targetDeviceId !== envelope.toDeviceId ||
+        task.attemptId !== attemptId || pendingDelivery(task) !== resultRetry || task.retryRequested) return false;
+    task.retryRequested = true;
     return true;
   }
   if (envelope.kind === 'dispatch.control' && envelope.payload.terminalWatch === true) {
@@ -280,7 +298,11 @@ function event(task: HubEntity, p: Record<string, unknown>, at: number, requestI
   if (p.remoteDispatchId) task.remoteDispatchId = p.remoteDispatchId;
   if ('dispatchInputPrompt' in p) task.dispatchInputPrompt = p.dispatchInputPrompt;
   if (p.dispatchFailure) task.dispatchFailure = p.dispatchFailure;
-  if (p.deliveryError) task.deliveryError = p.deliveryError;
+  if (p.deliveryError || status !== 'running') delete task.retryRequested;
+  if (p.deliveryError) {
+    task.deliveryError = p.deliveryError;
+    task.deliveryReceiptId = requestId;
+  }
   if (p.output) task.output = [...(task.output as unknown[]), p.output].slice(-16);
   task.status = status;
 }

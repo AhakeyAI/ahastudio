@@ -170,10 +170,10 @@ export function CollaborationSettingsPanel() {
           </label>
         </section>
         {savedBranch && <p role="status">已保留到本地分支 <code>{savedBranch}</code></p>}
-        {view.pendingResults?.map(({ id, attempt, name, recovery }) => recovery ? (
+        {view.pendingResults?.map(({ id, attempt, name, recovery, saved, waitingDirect }) => recovery ? (
           <div className="settings-row" key={id}>
-            <span>已停止 · {name} · <code>{recovery}</code></span>
-            <button type="button" className="settings-button" disabled={busy}
+            <span>已停止 · {saved ? '已保留到本地分支' : '待保留'} · {name} · <code>{recovery}</code></span>
+            <button type="button" className="settings-button" disabled={busy || saved}
               onClick={() => void run(async () => {
                 const updated = await api.retainResult(id, attempt);
                 setSavedBranch(recovery);
@@ -182,8 +182,8 @@ export function CollaborationSettingsPanel() {
           </div>
         ) : (
           <div className="settings-row" key={id}>
-            <span>成果待回传 · {name}</span>
-            <button type="button" className="settings-button" disabled={busy || !view.status.connected}
+            <span>{waitingDirect ? '成果超出 Hub 上限，等待直连' : '成果待回传'} · {name}</span>
+            <button type="button" className="settings-button" disabled={busy || waitingDirect || !view.status.connected}
               onClick={() => void run(() => api.retryDelivery(id, attempt))}>重传成果</button>
           </div>
         ))}

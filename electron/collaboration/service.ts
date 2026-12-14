@@ -18,7 +18,7 @@ import { runGitHubCli, type GitHubCli } from './github-cli.js';
 import { RepositoryPreparer } from './repository-preparer.js';
 import { cloneRepository, type RepositoryClone } from './repository-preparation.js';
 import { PeerControlTransport, peerTaskScope, type PeerControlContext } from './peer-control-transport.js';
-import { applyPeerDispatch, getPeerDispatch, peerSupplement, peerTaskSlots, queuePeerDispatch } from './peer-dispatch-state.js';
+import { applyPeerDispatch, getPeerDispatch, pendingDelivery, peerSupplement, peerTaskSlots, queuePeerDispatch } from './peer-dispatch-state.js';
 import { applyPeerWorkerRuntime, runtimeTarget, type RuntimeKind } from './peer-worker-runtime.js';
 import { GIT_BUNDLE_FEATURE, HUB_BUNDLE_CHUNK, type BundleSpec, type GitBundleManifest } from './git-bundle-sync.js';
 import { GitBundleTransport, hubBundlePartCount } from './git-bundle-transport.js';
@@ -281,6 +281,31 @@ export class CollaborationService {
     return this.supportsPeerControl(deviceId) && this.peerControl?.data?.capabilities[deviceId]?.workstreamWorker === true;
   }
 
+  supportsResultRetry(peer: string) {
+    return !!this.supportsPeerControl(peer) && this.peerControl?.data?.capabilities[peer]?.resultRetry === true;
+  }
+
+  onResultPathChange(listener: (peer: string, path: TransportPathKind) => void) {
+    return this.options.devicePeers?.onPeerPathChange(listener);
+  }
+
+  async requestResult(taskId: string, attemptId: string, resultRetry: string, revision: number) {
+    if (!this.peerControl) throw new Error('对端不支持请求重传。');
+    await this.peerControl.transaction((draft, ctx, enqueue) => {
+      const task = draft.tasks[taskId];
+      const peer = String(task?.targetDeviceId);
+      const grant = this.configuration.getProjectGrant(String(task?.projectId));
+      if (!this.status.connected || !grant?.authorized || grant.revision !== revision || !this.supportsResultRetry(peer) ||
+          task?.sourceDeviceId !== ctx.deviceId || task.attemptId !== attemptId || pendingDelivery(task) !== resultRetry) {
+        throw new Error('重传任务、连接或授权已变化。');
+      }
+      const scope = peerTaskScope(taskId, attemptId);
+      if (!draft.peerOutbox.some(item => item.scope === scope && item.payload?.resultRetry === resultRetry)) {
+        enqueue(peer, scope, 'dispatch.control', { taskId, attemptId, resultRetry, revision });
+      }
+    });
+  }
+
   assertRemotePermission(requestId: unknown) {
     if (typeof requestId === 'string' && this.options.remotePermissionRevoked?.(requestId)) {
       throw new Error('远端权限已降低，请重新派发。');
@@ -344,7 +369,7 @@ export class CollaborationService {
   }
 
   async transferGitBundle(
-    peer: string, cwd: string, spec: BundleSpec, provider: StableRepositoryIdentity['provider'], current: () => boolean,
+    peer: string, cwd: string, spec: BundleSpec, provider: StableRepositoryIdentity['provider'], current: () => boolean, directOnly = false,
   ) {
     if (!current()) throw new Error('Git bundle 项目授权已变化。');
     if (!this.gitBundles || !this.supportsGitBundle(peer)) {
@@ -356,7 +381,7 @@ export class CollaborationService {
       if (!current()) controller.abort(new Error('Git bundle 项目授权已变化。'));
     });
     try {
-      return await this.gitBundles.transfer(peer, cwd, spec, provider, controller.signal);
+      return await this.gitBundles.transfer(peer, cwd, spec, provider, controller.signal, directOnly);
     } finally {
       unsubscribe();
     }
@@ -471,6 +496,13 @@ export class CollaborationService {
       canSend: envelope => {
         // Retired envelopes must still advance the peer's ordered cursor.
         if (envelope.payload && !Object.keys(envelope.payload).length) return true;
+        if (envelope.kind === 'dispatch.control' && envelope.payload?.resultRetry !== undefined) {
+          const task = outgoingTask(this, String(envelope.payload.taskId));
+          const grant = this.configuration.getProjectGrant(String(task?.projectId));
+          return !!task && task.targetDeviceId === envelope.toDeviceId && task.attemptId === envelope.payload.attemptId &&
+            !!grant?.authorized && grant.revision === envelope.payload.revision &&
+            this.supportsResultRetry(envelope.toDeviceId) && pendingDelivery(task) === envelope.payload.resultRetry;
+        }
         if (envelope.kind === 'worker.runtime.reply' || envelope.kind === 'dispatch.offer') {
           const task = outgoingTask(this, String(envelope.payload?.taskId));
           if (!task || task.attemptId !== envelope.payload?.attemptId || task.targetDeviceId !== envelope.toDeviceId) return false;
@@ -507,7 +539,7 @@ export class CollaborationService {
     const legacyBusy = Number(this.projected?.entities.device.find(row => row.id === ctx.deviceId)?.activeTasks ?? 0);
     const maxSlots = config.maxConcurrency;
     const payload = { acceptingTasks: config.acceptingTasks, maxSlots, headlessWorkers: this.options.workstreamWorker === true,
-      workstreamWorker: this.options.workstreamWorker === true,
+      workstreamWorker: this.options.workstreamWorker === true, resultRetry: this.options.workstreamWorker === true,
       availableSlots: Math.max(0, maxSlots - (this.localPeerWorkers?.() ?? 0) - legacyBusy -
         peerTaskSlots(peerTasks, ctx.deviceId)) };
     for (const row of this.projected?.entities.device ?? []) {

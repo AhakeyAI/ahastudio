@@ -17,7 +17,7 @@ import { LocalSharedSpaceProvider } from '../dist-electron/workstream/local-shar
 import { WorkstreamService } from '../dist-electron/workstream/workstream-service.js';
 import { WorkstreamStore } from '../dist-electron/workstream/workstream-store.js';
 import { buildWorkstreamSnapshot } from '../dist-electron/workstream/workstream-view.js';
-import { delay, makeRepo, makeRuntime, startMcp, tmpDir, waitFor } from './helpers/workstream-harness.mjs';
+import { delay, git, makeRepo, makeRuntime, startMcp, tmpDir, waitFor } from './helpers/workstream-harness.mjs';
 
 const MAIN_WINDOW_ID = 7;
 
@@ -74,6 +74,35 @@ async function setup(t, { behaviors = {}, host = {} } = {}) {
   t.after(() => registration.dispose());
   return { ...rt, ...ipc, repo, root, registration, orchestratorMessages };
 }
+
+test('workstream:create initializes empty local roots only when enabled and preserves the unborn index', async t => {
+  let enabled = false;
+  const { invoke, root } = await setup(t, { host: { resolveRepo: undefined, crossDeviceEnabled: () => enabled } });
+  const create = path => invoke('create', { title: 'New', goal: '', repoPaths: [path] });
+  const plain = join(root, 'plain');
+  mkdirSync(plain);
+  assert.equal((await create(plain)).ok, false);
+  enabled = true;
+  assert.equal((await create(plain)).ok, true);
+  assert.equal(git(plain, 'ls-tree', 'HEAD'), '');
+  const unborn = join(root, 'unborn');
+  mkdirSync(unborn);
+  git(unborn, 'init', '-q', '-b', 'topic');
+  writeFileSync(join(unborn, 'staged'), 'one');
+  git(unborn, 'add', 'staged');
+  writeFileSync(join(unborn, 'staged'), 'two');
+  writeFileSync(join(unborn, 'extra'), 'three');
+  const index = git(unborn, 'ls-files', '-s');
+  const status = git(unborn, 'status', '--porcelain');
+  const child = join(unborn, 'child');
+  mkdirSync(child);
+  assert.equal((await create(child)).ok, false);
+  assert.equal((await create(unborn)).workstream.repos[0].defaultBranch, 'topic');
+  assert.equal(git(unborn, 'ls-tree', 'HEAD'), '');
+  assert.equal(git(unborn, 'ls-files', '-s'), index);
+  assert.equal(git(unborn, 'status', '--porcelain'), status);
+  assert.equal((await create(root)).ok, false);
+});
 
 test('IPC: only the main window may call, payloads are strict, and the caller is always the person', async (t) => {
   const rt = await setup(t);

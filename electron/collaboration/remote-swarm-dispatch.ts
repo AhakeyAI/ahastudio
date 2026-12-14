@@ -11,6 +11,7 @@ import type { HubEntity } from './protocol.js';
 import { discoverProject } from './project-identity.js';
 import { initializeLocalCollaborationRepository, safePublicationError } from './repository-creation.js';
 import { fetchResult, type RemoteSnapshot, verifyResultAncestry } from './remote-result-git.js';
+import { pendingDelivery } from './peer-dispatch-state.js';
 import { remotePermissionConstraint } from './remote-worker-host.js';
 import type { CollaborationService } from './service.js';
 import { assertOutgoingSupplement, controlOutgoingTask, outgoingError, outgoingTask } from './remote-task-view.js';
@@ -260,6 +261,29 @@ export class RemoteSwarmDispatch {
 
   operate(taskId: string, operation: 'stop' | 'supplement', requestId?: string, text?: string) {
     return controlOutgoingTask(this.service, taskId, operation, requestId, text);
+  }
+
+  async recover(taskId: string, attemptId: string, token: string) {
+    const task = outgoingTask(this.service, taskId);
+    const grant = task && this.service.configuration.getProjectGrant(String(task.projectId));
+    if (this.closed || !this.service.getStatus().connected || !task || task.attemptId !== attemptId ||
+        task.releaseRequested || !grant?.authorized) throw new Error('任务或共享授权已变化。');
+    const failure = pendingDelivery(task);
+    if (failure && token === failure) {
+      const target = this.resultTarget(task, current => pendingDelivery(current) === failure);
+      await target.validate();
+      await this.service.requestResult(taskId, attemptId, failure, grant.revision);
+      return;
+    }
+    const entry = this.imports.get(taskId);
+    if (!entry || entry.key !== token || this.importStatus(taskId)?.status !== 'failed' ||
+        !['snapshot-ready', 'stopped'].includes(String(task.status))) throw new Error('待导入成果已变化。');
+    if (entry.job) return;
+    clearTimeout(entry.retry);
+    this.imports.delete(taskId);
+    this.importResults();
+    await this.imports.get(taskId)?.job;
+    if (this.importStatus(taskId)?.status !== 'imported') throw new Error('本机导入尚未成功，请检查成果目录和授权。');
   }
 
   private importResults() {

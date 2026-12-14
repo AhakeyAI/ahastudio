@@ -44,13 +44,27 @@ export function RemoteTaskList({ cwd, onNotify }: { cwd?: string; onNotify(messa
     void refresh();
     return () => { active = false; clearTimeout(timer); };
   }, [cwd]);
+  const recover = async (task: Tasks[number]) => {
+    if (!task.recovery) return;
+    const { token, label } = task.recovery;
+    try {
+      const result = await window.vibeMeet.collaboration.controlRemoteWorker({
+        dispatchId: task.dispatchId, attemptId: task.attemptId, operation: 'recover', token,
+      });
+      onNotify(result.ok ? (task.pending ? '已请求重传' : '本机导入成功') : result.error ?? label + '失败');
+    } catch {
+      onNotify(label + '失败，请检查连接和授权。');
+    }
+  };
   const visible = tasks.filter(task => cwd && isSamePath(task.projectRoot, cwd));
   if (!visible.length) return null;
   return <section aria-label="远端成员" className="remote-task-list">
     {visible.map(task => <div key={task.taskId} className="remote-task-row">
       <div className="remote-task-summary">
         <button type="button" disabled={task.revoked} onClick={() => void openTask(task)}>{task.title} · {task.name}</button>
-        <small>{taskStatus[task.status] ?? '等待处理'}</small>
+        <small>{task.retained ? '已停止 · 仅执行端本地保全' :
+          task.pending ? '执行完成 · 待回传' : taskStatus[task.status] ?? '等待处理'}</small>
+        {task.recovery && <button type="button" onClick={() => void recover(task)}>{task.recovery.label}</button>}
         {task.result?.status === 'importing' && <small>正在导入成果</small>}
         {task.result?.branch && <small title={task.result.branch}>{task.result.branch}</small>}
         {task.error && <small title={task.error}>{task.error}</small>}

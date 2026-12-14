@@ -429,7 +429,8 @@ app.whenReady().then(async () => {
     () => remoteSwarm.listDevices(), remoteWorkerHost);
   registerPrivateRepositoryIpc(ipcCtx.liveWindow);
   registerRemoteTerminalIpc(collaboration, () => ipcCtx.liveWindow()?.webContents.id ?? null,
-    id => outgoingLocation(collaboration, id), undefined, id => remoteSwarm.importStatus(id));
+    id => outgoingLocation(collaboration, id), undefined, id => remoteSwarm.importStatus(id),
+    (id, attempt, token) => remoteSwarm.recover(id, attempt, token));
 
   const swarmChangeListeners = new Set<(swarmId: string, reason: string) => void>();
   const swarmTimelineListeners = new Set<(change: import('./orchestration/worker-timeline.js').WorkerTimelineChange) => void>();
@@ -451,7 +452,6 @@ app.whenReady().then(async () => {
     shutdownAgentPlatform,
     WorkstreamSessionSync,
   } = await import('./workstream/workstream-session-sync.js');
-  const { inspectGitRepo } = await import('./git/git-service.js');
   // Late-bound: the Orchestrator conversations live in AgentSessionManager, created further down.
   let workstreamSessions: {
     turn: (sessionId: string) => { origin: 'person' | 'system'; startedAt: number; prompt: string } | null;
@@ -875,10 +875,7 @@ app.whenReady().then(async () => {
       workstreamTimelineListeners.add(listener);
       return () => workstreamTimelineListeners.delete(listener);
     },
-    resolveRepo: async (path) => {
-      const repo = await inspectGitRepo(path);
-      return repo.ok && repo.isGitRepo && repo.rootPath ? { rootPath: repo.rootPath, defaultBranch: repo.branch ?? 'main' } : null;
-    },
+    crossDeviceEnabled,
     defaultOrchestratorCli,
     defaultAutonomy: workstreamAutonomyDefaults,
     announceSwarmStart: async ({ sessionId, swarmId, taskId, mode, objective }) => {

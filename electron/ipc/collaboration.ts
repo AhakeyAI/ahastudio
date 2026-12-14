@@ -37,9 +37,9 @@ export function registerCollaborationIpc(
   mainWindowId: () => number | null,
   settingsWindowId: () => number | null,
   listDevices?: RemoteSwarmDispatch['listDevices'],
-  workerHost?: Pick<import('../collaboration/remote-worker-host.js').RemoteWorkerHost, 'retryDelivery' | 'retainResult' | 'recoveryBranch'>,
+  workerHost?: Pick<import('../collaboration/remote-worker-host.js').RemoteWorkerHost, 'retryDelivery' | 'retainResult' | 'recoveryBranch' | 'hasRecoveryBranch'>,
 ): void {
-  const view = () => {
+  const view = async () => {
     const config = service.configuration.getDeviceConfig();
     return {
       status: service.getStatus(),
@@ -50,15 +50,17 @@ export function registerCollaborationIpc(
       projects: service.configuration.listProjects(),
       autoPrepare: service.configuration.getAutoPrepare(),
       remoteDevices: listDevices?.() ?? { devices: [] },
-      pendingResults: workerHost && service.getSnapshot()?.entities.task.flatMap(task => {
+      pendingResults: workerHost && (await Promise.all((service.getSnapshot()?.entities.task ?? []).map(async task => {
         const code = (task.deliveryError as { code?: string })?.code;
         if (task.targetDeviceId !== service.getStatus().deviceId) return [];
         const retained = code === 'RESULT_RETAINED' && task.status === 'stopped';
-        if (!retained && (code !== 'RESULT_DELIVERY_FAILED' || task.status !== 'running' ||
+        if (!retained && ((code !== 'RESULT_DELIVERY_FAILED' && code !== 'RESULT_NEEDS_DIRECT') || task.status !== 'running' ||
             !service.configuration.getProjectGrant(String(task.projectId))?.authorized)) return [];
         return [{ id: task.id, attempt: String(task.attemptId), name: retained ? task.id : String(task.taskTitle ?? task.id),
-          recovery: retained ? workerHost.recoveryBranch(task) : undefined }];
-      }),
+          recovery: retained ? workerHost.recoveryBranch(task) : undefined,
+          saved: retained && await workerHost.hasRecoveryBranch(task).catch(() => false),
+          waitingDirect: code === 'RESULT_NEEDS_DIRECT' && service.getPeerPath(String(task.sourceDeviceId)) === 'hub-ws-relay' }];
+      }))).flat(),
     };
   };
   const authorizeMain = mainWindowSenderPolicy(mainWindowId);
@@ -82,7 +84,7 @@ export function registerCollaborationIpc(
     const { status, recoveryCode, connectionError } = await service.registerAccount(input.hubUrl, input.login, input.password);
     try {
       if (status?.account) updateSettings({ collaboration: { ...status.account, enabled: true } });
-      return { view: view(), recoveryCode, connectionError };
+      return { view: await view(), recoveryCode, connectionError };
     } catch {
       return { recoveryCode, connectionError: '账号已创建，但客户端设置未保存。保存恢复码后，请重新登录。' };
     }
@@ -275,6 +277,7 @@ export function registerRemoteTerminalIpc(
   getProxy: (id: string) => RemoteDispatchLocation | undefined,
   getSenderWindow = (sender: WebContents) => BrowserWindow.fromWebContents(sender),
   importStatus?: RemoteSwarmDispatch['importStatus'],
+  recover?: RemoteSwarmDispatch['recover'],
 ): void {
   const authorize = mainWindowSenderPolicy(mainWindowId);
   const id = z.string().uuid();
@@ -336,6 +339,7 @@ export function registerRemoteTerminalIpc(
   handleSecure('collaboration:remote-worker-control', {
     authorize: authorizeMetrics,
     schema: z.discriminatedUnion('operation', [
+      z.object({ dispatchId, attemptId: dispatchId, operation: z.literal('recover'), token: z.string().min(1).max(512) }).strict(),
       z.object({ dispatchId, attemptId: dispatchId, operation: z.literal('supplement'), text: z.string().trim().min(1).max(6000) }).strict(),
       z.object({ dispatchId, attemptId: dispatchId, operation: z.enum(['stop', 'release']) }).strict(),
     ]),
@@ -344,6 +348,11 @@ export function registerRemoteTerminalIpc(
       const task = outgoingTask(service, input.dispatchId);
       if (!location || location.hubTaskId !== task?.id || location.targetDeviceId !== task?.targetDeviceId ||
           location.attemptId !== input.attemptId) throw new Error('远端任务位置或尝试已变化。');
+      if (input.operation === 'recover') {
+        if (!recover) throw new Error('成果恢复不可用。');
+        await recover(input.dispatchId, input.attemptId, input.token);
+        return { ok: true };
+      }
       await controlOutgoingTask(service, input.dispatchId, input.operation, undefined,
         input.operation === 'supplement' ? input.text : undefined, input.attemptId);
       return { ok: true };
