@@ -153,7 +153,9 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   optional MCP: never required, no coordination tools). Index lines carry short IDs and a body summary; later
   person turns get a `topic` supplement of unseen entries. `usage.ts` is an ID-only sidecar (`usage.json`) for
   ranking ties and the idle queue. The person's cross-project preferences live in the reserved store
-  `USER_LAYER_ID` (`/brain me …`, `/brain global <id>`, `BrainPropose` `scope: "user"`). Contract:
+  `USER_LAYER_ID` (`/brain me …`, `/brain global <id>`, `BrainPropose` `scope: "user"`, `/brain me export|import`).
+  `/brain irrelevant <id>` records the person's negative signal in the same sidecar; a conversation at 60% context
+  occupancy gets one `BRAIN_DISTILL_NOTE` asking it to propose what it learned. Contract:
   `docs/project-brain-query.md`. Tests: `tests/project-brain*.test.mjs`.
   Visual harness: `screenshot/brain-preview.html` (mocked bridge, `?view=list|pending|detail|notice&w=340`)
   with `ASV_URL` / `ASV_SHOTS` pointing `screenshot/capture.cjs` at it; its CSS imports must match `src/main.tsx`.

@@ -2,7 +2,7 @@ import { useEffect, useState, type ReactNode } from 'react';
 import { ArrowLeft, Brain, Plus, Search, X } from 'lucide-react';
 import type { BrainAction, BrainOverviewItem, BrainTarget } from '../../types';
 import {
-  BRAIN_FILTERS, approveCommand, brainUsageText, groupBrainItems, rejectCommand, rewriteCommand,
+  BRAIN_FILTERS, approveCommand, importCommand, brainUsageText, groupBrainItems, rejectCommand, rewriteCommand,
   defaultBrainFilter,
   filterBrainItems,
   proposeCommand,
@@ -227,6 +227,39 @@ function NewDecision({ run, busy, onDone }: { run: Run; busy: boolean; onDone: (
   );
 }
 
+/** The person's own layer travels between machines as a pasted JSON; imports land as pending candidates. */
+function TransferPreferences({ run, busy, hasGlobal }: { run: Run; busy: boolean; hasGlobal: boolean }) {
+  const [open, setOpen] = useState(false);
+  const [text, setText] = useState('');
+  const [error, setError] = useState<string | null>(null);
+  return (
+    <div className="bmp-transfer">
+      <div className="bmp-transfer-row">
+        <span>全局偏好</span>
+        <button type="button" className="bmp-link" disabled={busy || !hasGlobal} title={hasGlobal ? '导出已批准的全局偏好，复制到另一台机器' : '还没有已批准的全局偏好'} onClick={() => void run('/brain me export')}>导出</button>
+        <button type="button" className="bmp-link" disabled={busy} onClick={() => { setOpen((value) => !value); setError(null); }}>{open ? '取消导入' : '导入…'}</button>
+      </div>
+      {open && (
+        <form
+          className="bmp-form"
+          onSubmit={(event) => {
+            event.preventDefault();
+            const built = importCommand(text);
+            if (!built.ok) return setError(built.error);
+            setError(null);
+            void run(built.command).then((ok) => { if (ok) { setText(''); setOpen(false); } });
+          }}
+        >
+          <textarea value={text} rows={4} disabled={busy} aria-label="导出的 JSON" placeholder="粘贴另一台机器上导出的 JSON" onChange={(e) => setText(e.currentTarget.value)} />
+          <small className="bmp-hint">导入的每一条都是待审偏好，你逐条批准后才生效。</small>
+          {error && <small className="bmp-error" role="alert">{error}</small>}
+          <div className="bmp-form-foot"><button type="submit" disabled={busy || !text.trim()}>导入为待审</button></div>
+        </form>
+      )}
+    </div>
+  );
+}
+
 function statusHint(item: BrainOverviewItem): string {
   if (item.card.status === 'pending') return item.batch ? '待审 · 属于批量候选，请打开批次一起审' : '待审 · 批准前不会提供给模型';
   if (item.review) return '需复核 · 依据的代码已变化，复核前不会提供给模型';
@@ -374,6 +407,7 @@ export function BrainMemoryPanel({
         </ul>
         </section>
         ))}
+        <TransferPreferences run={run} busy={busy} hasGlobal={overview.items.some((item) => item.global && item.active)} />
         {items.length === 0 && overview.status !== 'new' && (
           <div className="bmp-intro">
             <p>{query ? `没有匹配「${query}」的条目。` : `「${BRAIN_FILTERS.find((f) => f.id === shownFilter)?.label}」里没有条目。`}</p>

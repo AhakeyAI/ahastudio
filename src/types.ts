@@ -511,6 +511,8 @@ export interface BrainReceipt {
   actions?: BrainAction[];
   edits?: BrainAction[];
   cleared?: boolean;
+  /** Text the person may want on the clipboard, e.g. exported preferences. */
+  copy?: string;
   /** Local-only: a usage template the composer can insert after a failed command. */
   fill?: string;
 }

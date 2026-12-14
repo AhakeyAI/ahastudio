@@ -68,6 +68,8 @@ export interface BrainReceipt {
   edits?: BrainAction[]
   confirm?: string
   cleared?: boolean
+  /** Text the person may want on the clipboard, e.g. exported preferences. Local only. */
+  copy?: string
 }
 const help = [
   '项目记忆 · 输入 /brain 加空格后按提示选择操作，不必记命令',
@@ -87,6 +89,7 @@ const help = [
   '/brain rank <id> <硬约束 0/1> <常驻 0/1> <优先级 0–100>',
   '/brain batch <批次> · /brain select <批次> <勾选的 ID 或 none> · /brain confirm <预览码>',
   '/brain me · 全局偏好（对所有项目生效）：/brain me 记住：内容 · /brain me approve|reject|revoke|edit|retitle|show|history|purge <id>',
+  '/brain me export · 导出已批准的全局偏好（JSON，可复制到另一台机器） · /brain me import <JSON> · 导入为待审偏好',
   '/brain global <id> · 把一条已确认、无代码依据、项目范围的记忆复制为待审的全局偏好',
   '/brain irrelevant <id> · 告诉宿主这条记忆与刚才的话题无关，之后相关度相同时它会排得更靠后（不改动条目）',
   '/brain purge <id> · /brain retry · /brain projects · /brain relink <项目 ID>',
@@ -95,11 +98,16 @@ const help = [
 const usage = (): never => { throw new Error('brain_usage') }
 export const BRAIN_ACTIONS = ['help', 'seed', 'propose', 'list', 'search', 'show', 'history', 'quote', 'retitle', 'approve',
   'reject', 'revoke', 'verify', 'edit', 'scope', 'rank', 'batch', 'select', 'confirm', 'purge', 'retry', 'projects', 'relink',
-  'recover', 'me', 'global', 'rewrite', 'irrelevant'] as const
+  'recover', 'me', 'global', 'rewrite', 'irrelevant', 'export', 'import'] as const
 const ACTIONS = new Set<string>(BRAIN_ACTIONS)
-const WRITES = new Set(['seed', 'propose', 'approve', 'reject', 'revoke', 'edit', 'retitle', 'rewrite', 'verify', 'scope', 'rank', 'confirm', 'retry', 'global', 'irrelevant'])
+const WRITES = new Set(['seed', 'propose', 'approve', 'reject', 'revoke', 'edit', 'retitle', 'rewrite', 'verify', 'scope', 'rank', 'confirm', 'retry', 'global', 'irrelevant', 'import'])
 // What the person's own layer supports. It has no code evidence, scopes, ranks, seeds or quotes.
-const USER_ACTIONS = new Set(['list', 'search', 'show', 'history', 'propose', 'approve', 'reject', 'revoke', 'edit', 'retitle', 'rewrite', 'purge', 'confirm', 'retry'])
+const USER_ACTIONS = new Set(['list', 'search', 'show', 'history', 'propose', 'approve', 'reject', 'revoke', 'edit', 'retitle', 'rewrite', 'purge', 'confirm', 'retry', 'export', 'import'])
+const PREFERENCE_FILE = 'ahastudio-preferences'
+const preferenceFile = z.strictObject({
+  kind: z.literal(PREFERENCE_FILE), version: z.literal(1),
+  entries: z.array(z.strictObject({ title: z.string().trim().min(1).max(200), body: z.string().trim().min(1).max(8192) })).min(1).max(100),
+})
 const userCommand = (command: string) => command.replace(/^\/brain (?!confirm\b|me\b)/, '/brain me ')
 const userActions = (actions: BrainAction[]) => actions
   .filter(action => !/^\/brain (?:quote|verify|scope|rank|global|batch)\b/.test(action.command))
@@ -233,7 +241,7 @@ function safeReceipt(receipt: BrainReceipt, options: BrainOptions) {
   return receipt
 }
 
-const USAGE_ACTIONS = new Set(['propose', 'irrelevant', 'list', 'search', 'show', 'history', 'quote', 'retitle', 'rewrite', 'approve', 'reject',
+const USAGE_ACTIONS = new Set(['propose', 'irrelevant', 'export', 'import', 'list', 'search', 'show', 'history', 'quote', 'retitle', 'rewrite', 'approve', 'reject',
   'revoke', 'verify', 'edit', 'scope', 'rank', 'batch', 'select', 'confirm', 'purge'])
 const savedNotice: Record<string, string> = {
   approve: '已批准 · 从下一轮对话起按范围生效', reject: '已驳回', revoke: '已撤销 · 之后不再提供给模型',
@@ -658,6 +666,23 @@ export class BrainCommands {
       const e = store.history(resolveBrainId(args, allIds())).at(-1)
       if (!e) throw new Error('brain_missing')
       return preview({ action: 'purge', id: e.id, revision: e.revision })
+    }
+    if (action === 'export' || action === 'import') {
+      // Only the person's own layer travels: project memory belongs with its repository.
+      if (!userLayer) return usage()
+      if (action === 'export') {
+        if (args) return usage()
+        const entries = store.eligible({}).map(e => ({ title: e.title, body: e.body }))
+        if (!entries.length) return receipt('还没有已批准的全局偏好可以导出。')
+        const copy = JSON.stringify({ kind: PREFERENCE_FILE, version: 1, entries }, null, 2)
+        const notice = '已导出 ' + entries.length + ' 条已批准的全局偏好。复制后在另一台机器上用 /brain me import 粘贴导入。'
+        return receipt(notice + '\n' + copy, { notice, copy })
+      }
+      let parsed: z.infer<typeof preferenceFile>
+      try { parsed = preferenceFile.parse(JSON.parse(args)) } catch { throw new Error('brain_import_invalid') }
+      const { added, existing } = store.importPreferences(person(store.id), parsed.entries)
+      const notice = '已导入 ' + added + ' 条待审偏好' + (existing ? '，另有 ' + existing + ' 条已存在' : '') + '。逐条批准后才会生效。'
+      return receipt(notice, { notice, actions: [{ label: '查看待审', command: '/brain list pending' }] })
     }
     if (!key) return usage()
     const typed = revisionArg(key)

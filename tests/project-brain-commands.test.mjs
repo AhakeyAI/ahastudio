@@ -719,3 +719,38 @@ test('seed quality: written decisions first, commit reasons instead of bare subj
   assert.ok(!JSON.stringify(items).includes('Co-Authored-By'))
   assert.ok(items.every(item => item.evidenceRefs.length === 1 && !item.hardConstraint && !item.alwaysOn))
 })
+
+test('the person\'s preferences travel as an exported JSON and arrive as pending candidates', async t => {
+  const a = fixture(t)
+  const b = fixture(t)
+  assert.match((await a.run('me export')).text, /还没有已批准的全局偏好/)
+  for (const text of ['回答一律用中文', '提交信息用英文 | 团队约定']) {
+    const made = await a.run('me 记住：' + text)
+    await a.run('me approve ' + made.card.id)
+  }
+  await a.run('me 记住：还没批准的不导出')
+  const exported = await a.run('me export')
+  assert.match(exported.notice, /已导出 2 条/)
+  const file = JSON.parse(exported.copy)
+  assert.deepEqual([file.kind, file.version, file.entries.length], ['ahastudio-preferences', 1, 2])
+  assert.deepEqual(file.entries.find(e => e.title === '提交信息用英文'), { title: '提交信息用英文', body: '团队约定' })
+  assert.ok(!exported.copy.includes('还没批准'))
+  // Only the person's own layer travels, and only the person can move it.
+  await assert.rejects(a.run('export'), /brain_usage_export/)
+  await assert.rejects(a.run('import ' + exported.copy), /brain_usage_import/)
+  await assert.rejects(a.run('me export', 'member'), /member_read_only/)
+
+  const imported = await b.run('me import ' + exported.copy)
+  assert.match(imported.notice, /已导入 2 条待审偏好。逐条批准后才会生效。/)
+  assert.equal(isBrainWrite('/brain me import ' + exported.copy), true)
+  const pending = await b.run('me list pending')
+  assert.equal(pending.rows.length, 2)
+  assert.ok(pending.rows.every(row => row.card.status === 'pending' && row.card.kind === '偏好'))
+  assert.match((await b.run('me export')).text, /还没有已批准的全局偏好/, 'nothing imported is in effect yet')
+  assert.match((await b.run('me import ' + exported.copy)).notice, /已导入 0 条待审偏好，另有 2 条已存在/)
+  for (const bad of ['not json', '{"kind":"other","version":1,"entries":[]}', JSON.stringify({ ...file, entries: [] }),
+    JSON.stringify({ ...file, entries: [{ title: 'x', body: 'y', hardConstraint: true }] }), JSON.stringify({ ...file, extra: 1 })]) {
+    await assert.rejects(b.run('me import ' + bad), /brain_import_invalid/, bad)
+  }
+  await assert.rejects(b.run('me import ' + JSON.stringify({ ...file, entries: [{ title: 'token', body: 'ghp_' + 'X'.repeat(40) }] })), /credential/)
+})

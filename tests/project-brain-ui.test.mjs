@@ -311,3 +311,13 @@ test('renderer: the memory chip lets the person wave away an entry through the r
   const hook = read('components/brain/useBrainOverview.ts')
   assert.match(hook, /loadShared\(owner, load\)/)
 })
+
+test('renderer: preferences import goes through the same /brain me command a person would type', async t => {
+  const m = await loadModel(t, 'brain-panel-model')
+  assert.deepEqual(m.importCommand('  {"kind":"ahastudio-preferences"}  '), { ok: true, command: '/brain me import {"kind":"ahastudio-preferences"}' })
+  assert.equal(m.importCommand(' ').ok, false)
+  assert.equal(m.importCommand('x'.repeat(11001)).ok, false)
+  const read = path => readFileSync(new URL('../src/' + path, import.meta.url), 'utf8')
+  assert.match(read('components/brain/BrainMemoryPanel.tsx'), /run\('\/brain me export'\)/)
+  assert.match(read('components/agent-session/BrainReceipt.tsx'), /navigator\.clipboard\.writeText\(value\.copy!\)/)
+})

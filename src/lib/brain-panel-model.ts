@@ -167,6 +167,14 @@ function wordingCommand(base: string, original: { title: string; body: string },
   return { ok: true, command: `${base} ${newTitle} | ${newBody}`.replace(/ {2}/g, ' ').trimEnd() };
 }
 
+/** Imports preferences exported on another machine; the host validates the JSON. */
+export function importCommand(text: string): Built {
+  const json = text.trim();
+  if (!json) return { ok: false, error: '请粘贴导出的 JSON。' };
+  if (json.length > 11000) return { ok: false, error: '内容过长，请分批导入（每次约 1 万字以内）。' };
+  return { ok: true, command: `/brain me import ${json}` };
+}
+
 /** Rejecting with a reason teaches the proposing model; without one it is a plain rejection. */
 export function rejectCommand(ref: string, reason: string): Built {
   const why = oneLine(reason);

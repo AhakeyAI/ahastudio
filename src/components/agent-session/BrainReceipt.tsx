@@ -132,9 +132,9 @@ function Receipt({ value, busy, run, close, fill, confirmInput }: { value: Brain
     const timer = setTimeout(() => setArmed(null), 5000)
     return () => clearTimeout(timer)
   }, [armed])
-  useEffect(() => { setCopied(false); setTyped('') }, [value.confirm])
+  useEffect(() => { setCopied(false); setTyped('') }, [value.confirm, value.copy])
   const batch = value.batch
-  const structured = Boolean(value.card || value.rows?.some(row => row.card) || batch?.items.some(item => item.card))
+  const structured = Boolean(value.copy || value.card || value.rows?.some(row => row.card) || batch?.items.some(item => item.card))
   const message = structured ? value.notice : value.text
   const actions = (list: BrainAction[] | undefined, key: string, secondary = false) => {
     const shown = list?.filter(action => !action.fill || fill) ?? []
@@ -158,6 +158,11 @@ function Receipt({ value, busy, run, close, fill, confirmInput }: { value: Brain
       <button type="button" onClick={close}>关闭</button>
     </header>
     {message && <div className="brain-result" role="status">{message}</div>}
+    {value.copy && typeof navigator !== 'undefined' && navigator.clipboard && <div className="brain-actions">
+      <button type="button" onClick={() => { void navigator.clipboard.writeText(value.copy!).then(() => setCopied(true), () => setCopied(false)) }}>
+        {copied ? '已复制' : '复制到剪贴板'}
+      </button>
+    </div>}
     {value.fill && fill && <div className="brain-actions">
       <button type="button" onClick={() => fill(value.fill!)}>填入正确写法</button>
     </div>}

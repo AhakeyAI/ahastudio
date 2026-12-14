@@ -136,6 +136,17 @@ export class BrainStore {
       sourceId: person.sessionId, tags: [], evidenceRefs: [] }], 'person', undefined, true)[0]!
   }
 
+  /** Preferences the person brings from another machine. Each lands as a pending candidate of their own. */
+  importPreferences(person: Submission, items: { title: string; body: string }[]) {
+    checkPerson(person, this.projectId, this.clock(), this.db.data.recoveredAt)
+    this.writable()
+    claimSubmission(this.root, person)
+    const before = new Set(this.db.data.entries.map(e => e.id))
+    const ids = this.insert(items.map(item => ({ kind: 'preference' as const, title: item.title, body: item.body, scope: {},
+      sourceType: 'person', sourceId: 'import', tags: [], evidenceRefs: [] })), 'person', undefined, true)
+    return { added: ids.filter(id => !before.has(id)).length, existing: ids.filter(id => before.has(id)).length }
+  }
+
   seed(person: Submission, items: Candidate[]) {
     checkPerson(person, this.projectId, this.clock(), this.db.data.recoveredAt)
     this.writable()
