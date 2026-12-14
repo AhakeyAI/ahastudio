@@ -97,7 +97,11 @@ export class BrainProposals {
       return reply('invalid', this.changes ? '不支持该 action：只能省略（新增）或使用 update。' : '不支持该 action：当前只能新增候选，请省略 action。')
     }
     const parsed = brainProposeArgs.safeParse(input)
-    if (!parsed.success) return reply('invalid', '参数无效：需要 kind、title（≤120 字）、body（≤2000 字），evidence 最多 5 条且使用仓库内相对路径。')
+    if (!parsed.success) {
+      const extra = parsed.error.issues.flatMap(i => i.code === 'unrecognized_keys' ? i.keys : [])
+      const hint = extra.length ? `（新增候选请去掉多余字段：${extra.join(', ')}）` : ''
+      return reply('invalid', '参数无效：需要 kind、title（≤120 字）、body（≤2000 字），evidence 最多 5 条且使用仓库内相对路径' + hint + '。')
+    }
     const args = parsed.data
     if (args.kind === 'pointer' && !args.evidence.length) return reply('invalid', 'pointer 类型必须附带至少一条 evidence。')
     // The person's own layer holds how they like to work, not facts about one repository.
@@ -194,7 +198,9 @@ export class BrainProposals {
   private async update(resolve: () => BrainSession, proposer: BrainProposer, input: unknown): Promise<ProposalReply> {
     const parsed = brainUpdateArgs.safeParse(input)
     if (!parsed.success) {
-      return reply('invalid', '参数无效：update 需要 target（BrainQuery 返回的完整 id 与 revision）、patch（title ≤120 字和/或 body ≤2000 字）、reason（≤500 字）和 basis（user_decision、code_fact 或 inference）。')
+      const extra = parsed.error.issues.flatMap(i => i.code === 'unrecognized_keys' ? i.keys : [])
+      const hint = extra.length ? `（update 请去掉多余字段：${extra.join(', ')}）` : ''
+      return reply('invalid', '参数无效：update 需要 target（BrainQuery 返回的完整 id 与 revision）、patch（title ≤120 字和/或 body ≤2000 字）、reason（≤500 字）和 basis（user_decision、code_fact 或 inference）' + hint + '。')
     }
     const args = parsed.data
     // Unknown, hidden and unreadable targets all read the same.

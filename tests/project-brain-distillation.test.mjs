@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import { makeRepo, makeRuntime, startMcp, tmpDir, delay, waitFor } from './helpers/workstream-harness.mjs'
 import {
   BrainDistillation, BRAIN_CLOSING_NOTE, BRAIN_COORDINATOR_FINDINGS, BRAIN_MEMBER_FINDINGS, BRAIN_PROPOSE_DISTILL_RULES,
-  BRAIN_TASK_DONE_NOTE, BRAIN_TASK_REVIEW_NOTE, DISTILL_ROUND_LIMIT, sessionScope, taskScope,
+  BRAIN_SESSION_INSTRUCTIONS, BRAIN_TASK_DONE_NOTE, BRAIN_TASK_REVIEW_NOTE, DISTILL_ROUND_LIMIT, sessionScope, taskScope,
 } from '../dist-electron/project-brain/distillation.js'
 import { AgentSessionManager, BRAIN_DISTILL_NOTE } from '../dist-electron/orchestration/agent-session-manager.js'
 import { BrainProjects } from '../dist-electron/project-brain/projects.js'
@@ -101,11 +101,13 @@ test('BrainPropose description gains the decision rules only while distillation 
 function sessions(t, dir, cwd, name, deps) {
   const messages = []
   const starts = []
+  const instructions = []
   let driver, sink
   const manager = new AgentSessionManager({
     storageFile: () => join(dir, name + '.json'),
     brainPrompt: async () => '',
-    launch: (_id, _cwd, events) => {
+    launch: (_id, _cwd, events, options) => {
+      instructions.push(options?.developerInstructions)
       sink = events
       const previous = driver
       driver = {
@@ -129,7 +131,7 @@ function sessions(t, dir, cwd, name, deps) {
   })
   t.after(() => manager.dispose())
   return {
-    manager, messages, starts, get driver() { return driver },
+    manager, messages, starts, instructions, get driver() { return driver },
     complete() {
       driver.busy = false
       sink.onTurnCompleted(driver.key, { turnId: driver.key, stopReason: 'completed', error: null, usage: null, diff: null })
@@ -169,6 +171,8 @@ test('Direct: the closing check rides one person turn per context, and switching
   await script(off)
   assert.equal(on.starts.length, off.starts.length, 'no extra model turn')
   assert.equal(on.messages.length, off.messages.length)
+  assert.equal(on.instructions[0], BRAIN_SESSION_INSTRUCTIONS)
+  assert.equal(off.instructions[0], undefined)
   const expected = off.messages.map((m, i) => [0, 6, 7].includes(i) ? BRAIN_CLOSING_NOTE + m : m)
   assert.deepEqual(on.messages, expected,
     'first message, the first regular turn after the /compact briefing, and the first message of a new thread; nothing else changes')
@@ -226,6 +230,7 @@ test('Direct: the closing check rides one person turn per context, and switching
   assert.equal(refused.messages.at(-1), '恢复后不重发压缩前提示')
   const bare = sessions(t, dir, cwd, 'bare', { brainDistill: new BrainDistillation() })
   await bare.start()
+  assert.equal(bare.instructions[0], undefined, 'no developer distillation instructions when BrainPropose is not mounted')
   await bare.turn('第一条消息内容')
   assert.equal(bare.messages[0], '第一条消息内容')
 })

@@ -72,8 +72,9 @@ const { required: _required, ...createSchema } = createDefinition.inputSchema
 const updateDefinition = {
   name: BRAIN_PROPOSE,
   description: createDefinition.description + ' ' +
-    'To correct a confirmed entry instead, send action "update" with target {id, revision} exactly as BrainQuery returned them for that id, ' +
-    'patch with the new title and/or body, reason and basis (user_decision, code_fact or inference). The entry stays unchanged until the person approves; do not propose a new entry for it.',
+    'For a new entry (action "create" or omitted), send only kind, title, body (and optional evidence, scope, tags) and omit target, patch, reason and basis. ' +
+    'To correct a confirmed entry instead, send action "update" with only target {id, revision} exactly as BrainQuery returned them for that id, ' +
+    'patch with the new title and/or body, reason and basis (user_decision, code_fact or inference), omitting kind, title, body, evidence, scope and tags. The entry stays unchanged until the person approves; do not propose a new entry for it.',
   inputSchema: {
     ...createSchema,
     properties: {

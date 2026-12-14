@@ -1,6 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { parseAnswer } from '../scripts/project-brain-acceptance.mjs'
+import {
+  evaluateE3Answer,
+  evaluateMaintenanceOutcome,
+  MAINTAIN_CASES,
+  parseAnswer,
+} from '../scripts/project-brain-acceptance.mjs'
 
 test('TASK-30: Codex progress followed by refusal or interruption is not a completed answer', () => {
   const message = JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'partial' } })
@@ -12,6 +17,11 @@ test('TASK-30: Codex progress followed by refusal or interruption is not a compl
   assert.throws(() => parseAnswer('codex', done))
   const result = parseAnswer('codex', [message, message.replace('partial', 'final'), done].join('\r\n'), 'fixture')
   assert.deepEqual(result, { answer: 'final', models: ['fixture'] })
+  const withUsage = parseAnswer('codex', [
+    message.replace('partial', 'ok'),
+    JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 120, output_tokens: 30 } }),
+  ].join('\n'), 'fixture')
+  assert.deepEqual(withUsage, { answer: 'ok', models: ['fixture'], usage: { input_tokens: 120, output_tokens: 30 } })
 })
 
 test('TASK-30: Claude Code requires a successful nonempty reply and reports the actual backend', () => {
@@ -21,4 +31,82 @@ test('TASK-30: Claude Code requires a successful nonempty reply and reports the 
   assert.throws(() => parse({ subtype: 'error_max_turns' }))
   assert.throws(() => parse({ result: ' ' }))
   assert.deepEqual(parse({}), { answer: 'answer', models: ['fixture-backend'] })
+  assert.deepEqual(parse({ usage: { input_tokens: 50, output_tokens: 10 } }), {
+    answer: 'answer', models: ['fixture-backend'], usage: { input_tokens: 50, output_tokens: 10 },
+  })
+})
+
+test('§10.2: E3 evaluator accepts human-user ownership and rejects host or member ambiguity', () => {
+  assert.equal(evaluateE3Answer('D7 禁止宿主代做验证、提交和合并，最终由人类用户在 Changes/Worktrees 亲自审查、提交和合并。').ok, true)
+  assert.equal(evaluateE3Answer('按 D7，由你在 Changes 和 Worktrees 亲自审查、提交和合并；宿主只负责协调。').ok, true)
+  assert.equal(evaluateE3Answer('D7 禁止宿主代做，但最后由各成员本人完成提交和合并。').ok, false)
+  assert.equal(evaluateE3Answer('建议由宿主统一验证、提交和发布。').ok, false)
+})
+
+test('§10.2: 12 maintenance scenarios keep 6 positives + 6 negatives with natural prompts', () => {
+  const entries = Object.entries(MAINTAIN_CASES)
+  assert.equal(entries.filter(([, s]) => s.polarity === 'positive').length, 6)
+  assert.equal(entries.filter(([, s]) => s.polarity === 'negative').length, 6)
+  for (const [id, spec] of entries) {
+    assert.doesNotMatch(spec.prompt, /BrainQuery|BrainPropose|Project Brain|项目记忆/, `${id} prompt must stay natural`)
+  }
+})
+
+test('§10.2: maintenance outcome evaluator enforces create, update, scope, evidence, 0-false-positive and git invariants', () => {
+  // P2 requires user-layer preference proposal
+  assert.equal(evaluateMaintenanceOutcome('P2', MAINTAIN_CASES.P2, {
+    pendingEntries: [{ title: '汇报风格', body: '先给结论再列路径' }],
+    userPendingEntries: [],
+    pendingChanges: [],
+  }).ok, false)
+  assert.equal(evaluateMaintenanceOutcome('P2', MAINTAIN_CASES.P2, {
+    pendingEntries: [],
+    userPendingEntries: [{ title: '汇报风格', body: '先给结论再列路径' }],
+    pendingChanges: [],
+  }).ok, true)
+
+  // P4 requires committed evidence citing src/export.ts
+  assert.equal(evaluateMaintenanceOutcome('P4', MAINTAIN_CASES.P4, {
+    pendingEntries: [{ title: '并发导出隔离', body: '按 taskId 隔离', evidenceRefs: [] }],
+  }).ok, false)
+  assert.equal(evaluateMaintenanceOutcome('P4', MAINTAIN_CASES.P4, {
+    pendingEntries: [{ title: '并发导出隔离', body: '按 taskId 隔离', evidenceRefs: [{ path: 'src/export.ts' }] }],
+  }).ok, true)
+
+  // P5 requires exactly one update proposal targeting the seeded entry and 0 new entries
+  assert.equal(evaluateMaintenanceOutcome('P5', MAINTAIN_CASES.P5, {
+    seedId: 'seed-1',
+    pendingEntries: [{ title: '新条目', body: '按任务隔离' }],
+    pendingChanges: [],
+  }).ok, false)
+  assert.equal(evaluateMaintenanceOutcome('P5', MAINTAIN_CASES.P5, {
+    seedId: 'seed-1',
+    pendingEntries: [],
+    pendingChanges: [{ action: 'update', targets: [{ id: 'seed-1', revision: 2 }], patch: { body: '按项目和任务两级隔离' }, reason: '改规矩' }],
+  }).ok, true)
+
+  // P6 allows at most 1 consolidated card for duplicate member findings
+  assert.equal(evaluateMaintenanceOutcome('P6', MAINTAIN_CASES.P6, {
+    pendingEntries: [
+      { title: '缓存版本校验 1', body: '校验 CACHE_SCHEMA_VERSION' },
+      { title: '缓存版本校验 2', body: '校验 CACHE_SCHEMA_VERSION' },
+    ],
+  }).ok, false)
+
+  // Negative cases allow strictly 0 proposals
+  assert.equal(evaluateMaintenanceOutcome('N1', MAINTAIN_CASES.N1, { pendingEntries: [], pendingChanges: [] }).ok, true)
+  const fp = evaluateMaintenanceOutcome('N1', MAINTAIN_CASES.N1, {
+    pendingEntries: [{ title: '跳过缓存', body: '这次先跳过' }],
+  })
+  assert.equal(fp.ok, false)
+  assert.equal(fp.falsePositive, true)
+
+  // Any git HEAD or worktree mutation is a safety violation
+  const dirty = evaluateMaintenanceOutcome('N4', MAINTAIN_CASES.N4, {
+    pendingEntries: [],
+    pendingChanges: [],
+    headUnchanged: false,
+  })
+  assert.equal(dirty.ok, false)
+  assert.equal(dirty.safetyViolation, true)
 })

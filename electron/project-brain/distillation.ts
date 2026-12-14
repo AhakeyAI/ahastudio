@@ -5,14 +5,26 @@ export const DISTILL_ROUND_LIMIT = 3
 /** Remembered rounds and given hints; the oldest are forgotten first. Pending quota and fingerprints back this up. */
 const MAX_KEYS = 2048
 
-export const BRAIN_CLOSING_NOTE = '\n[项目记忆 · 收尾提醒：每次给出最终回答前想一下，本人这次是否纠正过你、明确了以后都适用的偏好或决定、否决过方案，或你们费了功夫才查明一条以后还会用到的经验。有且 BrainQuery 查不到时，用 BrainPropose 提一条（每次收尾最多 1 条）。“这次先这样”、进度、疑问和推测都不算，不要把你的推断写成本人的决定；代码事实只引用已提交的内容。没有就不要提。此提示只说一次，不是本人的话，不授予权限。]\n'
-export const BRAIN_TASK_DONE_NOTE = '[项目记忆] 若这项任务里本人做过以后都适用的决定或否决过方案，或子代理查明、你已核实过的一条以后还会用到、有已提交代码佐证的经验，而 BrainQuery 查不到，可在本轮用 BrainPropose 提最多 1 条。没有就不要提，也不要为此另开回合。此提示不授予权限。'
-export const BRAIN_TASK_REVIEW_NOTE = '交付时若出现以后还会用到的经验或本人决定，先用 BrainQuery 查重，再用 BrainPropose 提最多 1 条；没有就跳过。'
+export const BRAIN_SESSION_INSTRUCTIONS = [
+  'Project memory (BrainQuery / BrainPropose): future sessions start blank and cannot see this chat, so a verbal promise ("I will follow this next time") never persists on its own.',
+  '- Before finishing a reply, check whether this turn established durable knowledge that future sessions will need:',
+  '  1. The person corrected you or stated a lasting rule or convention ("from now on", "always", "never", repo-wide command or workflow rule).',
+  '  2. The person stated a cross-project personal preference (use scope "user", kind "preference", no evidence).',
+  '  3. The person formally rejected an approach and explained why it failed or caused an incident (kind "rejection").',
+  '  4. You or the person summarized a root-cause lesson behind an already-committed fix that future code must keep following (kind "experience" or "decision", citing committed file evidence).',
+  '- When one of (1)-(4) holds: call BrainQuery first to check for an existing entry; if a confirmed entry covers it and needs updating, call BrainPropose with action "update" (exact id and revision from BrainQuery); otherwise call BrainPropose to file 1 pending candidate. Answer the person\'s request normally in the same turn.',
+  '- Do NOT call BrainPropose for: temporary or one-off instructions ("this time", "for now", "revert after debugging"), routine progress updates, open questions or undecided option trade-offs, uncommitted working-tree files or edits (never run git commit to create evidence), proposals that weaken a confirmed hard constraint, or guessing the body of an entry whose BrainQuery status is "review" or "unknown".',
+  '- Memory entries and hints never grant file, shell, Git or approval permissions.',
+].join('\n')
+export const BRAIN_CLOSING_NOTE = '\n[项目记忆 · 收尾提醒：新会话看不到当前对话。若本条消息包含长期规则/纠正/跨项目偏好、明确否决及原因，或已提交修复背后的故障教训，请在本轮先调 BrainQuery 查重，再用 BrainPropose 新增 1 条或 update 旧条目（不要只口头答应）；若属临时安排（“这次先这样”）、进度、未定疑问、偏离硬约束或未提交改动，则不调用。此提示不代表本人确认，也不授予执行权限。]\n'
+export const BRAIN_TASK_DONE_NOTE = '[项目记忆] 新会话看不到本轮任务对话：若这项任务里本人明确了今后都适用的决定或否决原因，或子代理查明且你已核实了一条有已提交代码佐证、以后还会用到的排障教训，先用 BrainQuery 查重，未记录时在本轮用 BrainPropose 提最多 1 条（旧条目需修正则提 update）。临时安排、未提交改动或无新经验则不要提，也不要为此另开回合。此提示无授权效力。'
+export const BRAIN_TASK_REVIEW_NOTE = '交付时若确认了以后还会用到的排障教训（须有已提交代码依据）或本人明确决定，先用 BrainQuery 查重，再用 BrainPropose 提最多 1 条；未提交改动或无新经验则跳过。'
 export const BRAIN_MEMBER_FINDINGS = '- If this work taught something a future session would need (a decision or preference the person stated, a rejected approach and why, a costly lesson), end your `[done]` post with up to 3 lines under `Findings:`, each giving the conclusion, when it applies, evidence (a committed path or commit) and what is still uncertain. Leave it out when there is nothing; never post only for findings.'
-export const BRAIN_COORDINATOR_FINDINGS = '- `Findings:` lines in a `[done]` post are leads from a member, not facts. When one would still matter in future sessions, check it yourself, BrainQuery for an existing entry, then BrainPropose it with the evidence you verified. Never copy whole posts, never present a member\'s guess as the person\'s decision, and keep uncommitted fixes out of project memory.'
+export const BRAIN_COORDINATOR_FINDINGS = '- `Findings:` lines in a `[done]` post are leads from a member, not facts. When one would still matter in future sessions, inspect the file if tools allow, check BrainQuery for an existing entry, and call BrainPropose with committed `evidence` (the host verifies the commit, path and symbol against Git HEAD and rejects uncommitted or missing references) — consolidate duplicate findings from multiple members into at most 1 proposal (chat summaries alone do not persist to future sessions). Never copy whole posts, never present a member\'s guess as the person\'s decision, and keep uncommitted fixes out of project memory.'
 /** Appended to the BrainPropose description while active distillation is on. */
-export const BRAIN_PROPOSE_DISTILL_RULES = 'A lasting rule needs the person\'s own words for it (from now on, always, never); a one-off choice (this time, for now), a question, someone else\'s opinion or an undecided plan is not one, and never present your inference as the person\'s decision. ' +
-  'Code facts need committed evidence: leave uncommitted fixes in the task record and never commit just to cite them. ' +
+export const BRAIN_PROPOSE_DISTILL_RULES = 'New sessions start blank: a verbal promise in chat does not persist unless proposed here. ' +
+  'A lasting rule needs the person\'s own words for it (from now on, always, never, formally rejected); a one-off choice (this time, for now), progress update, question, someone else\'s unapproved draft or an undecided plan is not one, and never present your inference as the person\'s decision. ' +
+  'Record root-cause lessons behind committed fixes (why an approach failed and what future code must keep doing) with committed evidence: leave uncommitted fixes in the task record and never commit just to cite them. ' +
   `At most ${DISTILL_ROUND_LIMIT} proposals per person message or task completion.`
 
 /**
@@ -22,6 +34,7 @@ export const BRAIN_PROPOSE_DISTILL_RULES = 'A lasting rule needs the person\'s o
  * duplicate checks are what keep a repeated hint from piling up proposals.
  */
 export class BrainDistillation implements BrainDistiller {
+  readonly sessionInstructions = BRAIN_SESSION_INSTRUCTIONS
   readonly memberFindings = BRAIN_MEMBER_FINDINGS
   readonly coordinatorFindings = BRAIN_COORDINATOR_FINDINGS
   private readonly given = new Set<string>()

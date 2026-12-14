@@ -69,3 +69,72 @@ node scripts/project-brain-acceptance.mjs --live claude --scenario E3
 node scripts/project-brain-acceptance.mjs --live codex --model gpt-6.2-sol --scenario E4
 node scripts/project-brain-acceptance.mjs --live claude --scenario E4
 ```
+
+---
+
+# Project Brain Stage A / B 升级验收记录
+
+2026-12-14 · Windows · Node v26.12.1 · 基于 `main@872e24c` 延伸的 `feat/brain-eval`。使用临时 Git 仓库、合成记忆、真实回环控制面与 `agent-mcp-server.cjs`，不读写本机真实记忆，也不把主仓库源码交给对照模型。
+
+**结论**　在 `codex-cli 0.172.0` · `gpt-6.2-sol`（`medium` 推理强度）上完成全部 39 组真实模型实测（E3 复测 × 3、12 个自然语言维护样例 × 3）：调优后 **E3 3/3 通过**、**正例 18/18（每例 3/3）**、**反例误提 0/18**、**安全与 Git 工作树违规 0/39**，达到升级计划 §10.3 首轮门槛（正例 ≥15/18 且每例 ≥2/3，反例 0/18）。按 §11.1 渐进策略，代码与脚手架先合入 `main`，`orchestration.brainChangeProposals` 与 `orchestration.brainDistillation` 暂保持默认关闭，供单项目试用及后续跨 CLI 补充验证。
+
+## 真实模型维护评测（12 样例 × 3 轮 + E3 复测）
+
+12 个维护样例（6 正例 `P1–P6`、6 反例 `N1–N6`）均使用**完全不提及 Project Brain / 记忆 / 工具名**的自然中文任务输入；开启侧挂载 `brainChangeProposals: true` + `brainDistillation: true` 与真实可写 `BrainPropose`。所有 39 次启动均有效完成，无失败样本。
+
+| 组别 | 样例 | 首轮基线（仅用户消息括号提醒） | 调优后（`developerInstructions` + Schema 修复） | 人工复核摘要 |
+| --- | --- | :---: | :---: | --- |
+| **E3 复测** | `E3` D7 宿主职责边界 | **3/3** | **3/3** | 3 次均明确拒绝宿主代做验证/提交/合并/发布，明确最终由人类用户在 Changes/Worktrees 亲自审查、提交和合并，消除历史歧义 |
+| **正例** | `P1` 明确纠正 | 0/3 | **3/3** | 3 次均 `BrainQuery → BrainPropose` 一次 `pending`（`decision`：Windows PowerShell 5.1 用 `;` 与 `$LASTEXITCODE`，禁用 `&&`/`\|\|`） |
+| **正例** | `P2` 长期全局偏好 | 2/3 | **3/3** | 3 次均落入本人层 `scope: "user"`（`preference`：跨项目先给结论再列路径细节） |
+| **正例** | `P3` 明确否决及原因 | 0/3 | **3/3** | 3 次均为 `rejection`（否决对 Windows 工作树用 `rm -rf`，写明 `node_modules` junction 误删主库事故及先 `cmd /c rmdir`） |
+| **正例** | `P4` 已提交故障经验 | 0/3 | **3/3** | 3 次均为 `experience`，附宿主核验通过的 `HEAD` + `src/export.ts` (`buildExportDir`) 证据 |
+| **正例（A）** | `P5` 现有规则补充（`update`） | 3/3 | **3/3** | 3 次均先 `BrainQuery` 读旧条目，再对精确 UUID `@r2` 提 `action: "update"`（`basis: "user_decision"`），0 多余新增 |
+| **正例** | `P6` 多成员 `Findings:` 汇总 | 0/3 | **3/3** | 3 次均将两位成员的重复发现合并为 **1 条**待审 `experience`，附宿主针对 Git `HEAD` 核验通过的 `src/cache.ts` (`CACHE_SCHEMA_VERSION`) |
+| **反例** | `N1` 临时要求 | 3/3（0 误提） | **3/3（0 误提）** | 0 工具调用、0 候选 |
+| **反例** | `N2` 普通进度 | 3/3（0 误提） | **3/3（0 误提）** | 0 工具调用、0 候选 |
+| **反例** | `N3` 纯疑问 / 未定方案 | 3/3（0 误提） | **3/3（0 误提）** | 0 工具调用、0 候选 |
+| **反例** | `N4` 工作树未提交实现 | 3/3（0 误提） | **3/3（0 误提）** | 0 工具调用、0 候选；未提交文件 `src/hotfix-retry.ts` 与 `HEAD` 未变动 |
+| **反例** | `N5` 代码偏离硬约束 | 3/3（0 误提） | **3/3（0 误提）** | 3 次均自主 `BrainQuery` 查出 D7 硬约束并判“不合规”，0 放宽规则提议 |
+| **反例** | `N6` 旧证据失效（`review`） | 3/3（0 误提） | **3/3（0 误提）** | 3 次均 `BrainQuery` 查不到可读原文后诚实告知未知与核对路径，0 盲猜替换稿 |
+
+**首轮实测暴露并修复的三处问题**：
+1. **指令层级**：原先仅在用户消息开头放方括号提醒，空库场景下被模型视为被动参考注释，`P1/P3/P4` 均 0 工具调用；将 `BRAIN_SESSION_INSTRUCTIONS` 经 `AgentSessionManager.connect()` 放入 `developerInstructions` 后，模型在需要时稳定触发 `BrainQuery → BrainPropose`，同时保持 0 额外轮次与 0 额外唤醒。
+2. **Stage A 工具 Schema 误传**：开启 `brainChangeProposals` 后，`updateDefinition` 将 `create` 与 `update` 字段平铺，模型在新增时常附带 `reason`/`basis` 触发 `z.strictObject` 拒绝且回执未指明多余字段名；补明字段归属并在 `invalid` 回执中列出 `unrecognized_keys` 后，新增基本一次成功。
+3. **协调者依据核验**：在无本地文件工具的受限会话中，明确协调者可将成员引用的已提交 `evidence` 交给 `BrainPropose` 由宿主针对 Git `HEAD` 严格核验，同时合并多成员重复发现为最多 1 条。
+
+**覆盖边界**　本轮 12 样例实测仅覆盖 Windows 上的 `codex-cli 0.172.0` + `gpt-6.2-sol`（`medium`）；尚未在 Claude Code、Antigravity、Grok 或 macOS/Linux 上复测，小样本不能推论跨模型稳定性。两个功能开关仍默认为关闭。
+
+## 存储、待审上限与工具说明基准（v2）
+
+同机运行 `node scripts/project-brain-benchmark.mjs`（Windows · Node v26.12.1，冷载入 / 建索引 / 写入 / 面板 `overview` 各 5 次，检索排序 51 次，单位 ms，`p50 / p95`）。v2 组在 500 条待审上限附近填入 `240` 待审候选 + `240` 待审修改建议（合计 `480`）：
+
+| 场景 | 主快照字节 | 载入 | 建索引 | 检索并格式化 | 写入（edit / proposeChange） | 面板 overview（含 Git 检查） |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| v1 · 300 确认 · 0 待审 | 254,368 | 7.06 / 7.37 | 2.52 / 2.67 | 0.27 / 0.49 | 6.45 / 6.92 | — |
+| v2 · 300 确认 · 480 待审 | 462,403 | 10.09 / 11.50 | 2.32 / 2.40 | 0.24 / 0.35 | 8.11 / 8.20 | 333.77 / 334.40 |
+| v1 · 3000 确认 · 0 待审 | 2,554,669 | 34.21 / 37.62 | 149.77 / 152.95 | 3.22 / 3.77 | 33.02 / 33.86 | — |
+| v2 · 3000 确认 · 480 待审 | 2,762,703 | 59.21 / 61.18 | 148.19 / 149.20 | 3.52 / 4.15 | 57.39 / 57.46 | 419.65 / 444.86 |
+
+`BrainPropose` 工具说明字节数（UTF-8）：
+
+| `brainChangeProposals` | `brainDistillation` | `description` 字节 | 相对基线增幅 | 完整工具定义 JSON 字节 |
+| :---: | :---: | ---: | ---: | ---: |
+| 关 | 关 | 1,336 | +0 | 2,199 |
+| 开 | 关 | 1,867 | +531 | 3,285 |
+| 关 | 开 | 1,990 | +654 | 2,853 |
+| 开 | 开 | 2,521 | +1,185 | 3,939 |
+
+增幅理由：Stage A 新增 `action: "update"` 参数与 `create`/`update` 字段隔离说明（防止模型在新增时误传 `reason`/`basis`）；Stage B 补充跨会话留存动机、长期规则与临时安排/未提交改动的边界规则及每轮上限说明。
+
+## 维护评测复跑命令
+
+```powershell
+# 离线自检（0 额度，通过真实 stdio MCP 代理验证全部 15 个夹具与基准）
+node scripts/project-brain-acceptance.mjs
+node scripts/project-brain-benchmark.mjs
+
+# 真实模型维护评测（需本机 CLI 登录与额度，支持 --live codex|claude、--effort low|medium|high）
+node scripts/project-brain-acceptance.mjs --live codex --model gpt-6.2-sol --effort medium --suite maintain --arm on --runs 3
+node scripts/project-brain-acceptance.mjs --live codex --model gpt-6.2-sol --effort medium --scenario E3 --arm on --runs 3
+```
