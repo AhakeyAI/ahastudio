@@ -19,6 +19,8 @@ export type SettingsSection = 'appearance' | 'terminal' | 'voice-input' | 'cli-a
 
 export interface VoiceInputPreferences {
   voicePolishEnabled: boolean;
+  /** Hardware voice button call mode sends each recognized sentence right away. */
+  voiceButtonCallAutoSend: boolean;
   voicePolishApiKeyConfigured: boolean;
   voicePolishBaseUrl: string;
   voicePolishModel: string;
@@ -31,6 +33,7 @@ export interface VoiceInputPreferences {
 
 export interface VoiceInputPatch {
   voicePolishEnabled?: boolean;
+  voiceButtonCallAutoSend?: boolean;
   voicePolishApiKey?: string;
   voicePolishBaseUrl?: string;
   voicePolishModel?: string;
@@ -606,6 +609,10 @@ export interface VibeMeetApi {
   ) => Promise<{ ok: true; text: string } | { ok: false; error?: string; text?: string }>;
 
   requestMicPermission: () => Promise<boolean>;
+  voiceButton?: {
+    /** Shows, restores and focuses the main window, including one hidden to the tray. */
+    reveal: () => Promise<{ ok: boolean }>;
+  };
 
   settingsWindow: {
     open: (focus?: SettingsSection) => Promise<{ ok: boolean }>;

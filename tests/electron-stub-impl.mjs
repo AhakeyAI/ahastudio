@@ -15,10 +15,29 @@ function testUserData() {
   return userData;
 }
 
+const appListeners = new Map();
 export const app = {
   getPath: name => name === 'userData' ? testUserData() : '/tmp',
   isPackaged: false,
+  on: (event, listener) => { appListeners.set(event, [...(appListeners.get(event) ?? []), listener]); return app; },
+  removeListener: (event, listener) => { appListeners.set(event, (appListeners.get(event) ?? []).filter((l) => l !== listener)); return app; },
+  emit: (event, ...args) => { for (const listener of appListeners.get(event) ?? []) listener(...args); },
+  quit: () => app.emit('before-quit', { preventDefault() {} }),
 };
+export const nativeImage = {
+  createEmpty: () => ({ isEmpty: () => true, resize: () => nativeImage.createEmpty() }),
+  createFromPath: () => nativeImage.createEmpty(),
+};
+export const Menu = { buildFromTemplate: (template) => ({ template }), setApplicationMenu: () => {} };
+export class Tray {
+  constructor(image) { this.image = image; this.listeners = {}; this.destroyed = false; }
+  setToolTip(tip) { this.tip = tip; }
+  setContextMenu(menu) { this.menu = menu; }
+  on(event, listener) { this.listeners[event] = listener; }
+  displayBalloon(options) { this.balloon = options; }
+  isDestroyed() { return this.destroyed; }
+  destroy() { this.destroyed = true; }
+}
 export const ipcMain = { handle: () => {}, on: () => {} };
 export const desktopCapturer = {};
 export const systemPreferences = {
@@ -52,4 +71,4 @@ export const clipboard = {
   has: async () => false,
 };
 
-export default { app, clipboard, ipcMain, dialog, desktopCapturer, systemPreferences, shell, BrowserWindow, safeStorage, screen, nativeTheme, webContents };
+export default { app, Menu, nativeImage, Tray, clipboard, ipcMain, dialog, desktopCapturer, systemPreferences, shell, BrowserWindow, safeStorage, screen, nativeTheme, webContents };

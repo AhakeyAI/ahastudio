@@ -37,6 +37,8 @@ interface UseAsrResult {
   status: MicrophoneCaptureStatus;
   retryable: boolean;
   retry: () => void;
+  /** Ends the sentence in flight and resolves once its transcript has been delivered. */
+  flushSegment: () => Promise<void>;
 }
 
 export function useAsr({
@@ -126,5 +128,6 @@ export function useAsr({
     status,
     retryable,
     retry: capture.retry,
+    flushSegment: capture.flushSegment,
   };
 }

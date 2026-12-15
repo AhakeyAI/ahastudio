@@ -107,6 +107,10 @@ const api = {
 
   requestMicPermission: () => ipcRenderer.invoke('mic:request-permission'),
 
+  voiceButton: {
+    reveal: () => ipcRenderer.invoke('voice-button:reveal'),
+  },
+
   settingsWindow: {
     open: (focus) => ipcRenderer.invoke('settings:open-window', { focus }),
     close: () => ipcRenderer.invoke('settings:close-window'),

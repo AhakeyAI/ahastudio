@@ -113,6 +113,7 @@ export function buildOrchestrationSettingsUpdate(
 
 export interface VoicePrefPatch {
   voicePolishEnabled?: boolean;
+  voiceButtonCallAutoSend?: boolean;
   voicePolishApiKey?: string;
   voicePolishBaseUrl?: string;
   voicePolishModel?: string;
@@ -121,6 +122,7 @@ export interface VoicePrefPatch {
 
 const VOICE_PREF_KEYS = new Set([
   'voicePolishEnabled',
+  'voiceButtonCallAutoSend',
   'voicePolishApiKey',
   'voicePolishBaseUrl',
   'voicePolishModel',
@@ -143,6 +145,13 @@ export function buildVoicePrefUpdate(
       return { ok: false, error: 'voicePolishEnabled must be a boolean' };
     }
     next.voicePolishEnabled = patch.voicePolishEnabled;
+  }
+  if (Object.prototype.hasOwnProperty.call(patch, 'voiceButtonCallAutoSend')) {
+    if (typeof patch.voiceButtonCallAutoSend !== 'boolean') {
+      return { ok: false, error: 'voiceButtonCallAutoSend must be a boolean' };
+    }
+    // On is the default, so only an explicit off is stored.
+    next.voiceButtonCallAutoSend = patch.voiceButtonCallAutoSend ? undefined : false;
   }
 
   for (const key of ['voicePolishApiKey', 'voicePolishBaseUrl', 'voicePolishModel'] as const) {
@@ -250,6 +259,7 @@ export function registerSettingsIpc(options: RegisterSettingsIpcOptions = {}): v
     const settings = getSettings();
     return {
       voicePolishEnabled: Boolean(settings.voicePolishEnabled),
+      voiceButtonCallAutoSend: settings.voiceButtonCallAutoSend !== false,
       voicePolishApiKeyConfigured: Boolean(settings.voicePolishApiKey),
       voicePolishBaseUrl: settings.voicePolishBaseUrl ?? '',
       voicePolishModel: settings.voicePolishModel ?? '',

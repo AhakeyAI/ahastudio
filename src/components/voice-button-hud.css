@@ -1,0 +1,61 @@
+.voice-button-hud {
+  position: fixed;
+  top: calc(var(--titlebar-height, 36px) + 12px);
+  left: 50%;
+  z-index: 60;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: min(560px, calc(100vw - 32px));
+  height: 34px;
+  padding: 0 14px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-pill);
+  background: var(--bg-popover);
+  color: var(--ink-primary);
+  box-shadow: var(--shadow-floating);
+  font-size: var(--fs-body);
+  white-space: nowrap;
+  pointer-events: none;
+}
+.voice-button-hud.is-call,
+.voice-button-hud.is-ptt {
+  border-color: color-mix(in srgb, var(--status-success) 55%, var(--border-strong));
+  color: var(--status-success-ink);
+}
+.voice-button-hud.is-ptt {
+  background: color-mix(in srgb, var(--status-success) 12%, var(--bg-popover));
+}
+.voice-button-hud.is-sending { color: var(--accent-text); }
+.voice-button-hud-title { font-weight: 600; }
+.voice-button-hud-timer {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-muted);
+}
+.voice-button-hud-hint {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--ink-muted);
+  font-size: var(--fs-meta);
+}
+.voice-button-hud-meter {
+  position: relative;
+  width: 44px;
+  height: 4px;
+  overflow: hidden;
+  border-radius: var(--radius-pill);
+  background: var(--bg-hover);
+}
+.voice-button-hud-meter-fill {
+  position: absolute;
+  inset: 0;
+  background: currentColor;
+  transform: scaleX(0);
+  transform-origin: left center;
+  transition: transform var(--dur-fast) linear;
+}
+@media (prefers-reduced-motion: reduce) {
+  .voice-button-hud-meter-fill { transition: none; }
+}

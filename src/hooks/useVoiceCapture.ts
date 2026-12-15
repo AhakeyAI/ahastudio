@@ -35,6 +35,25 @@ const MIN_SAMPLES_FOR_BARGE_IN = 3200;
 // 0.45 accepts real speech while still rejecting pure-echo blips (which sit
 // around 0.3-0.4 after AEC).
 const MIN_AVG_PROB_FOR_BARGE_IN = 0.45;
+// Fallback wait for a flush when the VAD cannot end its segment on demand: the redemption window
+// plus slack, after which the segment has ended on its own.
+const FLUSH_FALLBACK_WAIT_MS = 1200;
+
+/**
+ * MicVAD keeps its frame processor private; `endSegment` closes the segment in progress (emitting
+ * onSpeechEnd with the audio so far) without pausing the microphone. Pinned to vad-web 0.0.30.
+ */
+function endVadSegment(vad: MicVAD | null): boolean {
+  const internals = vad as unknown as {
+    frameProcessor?: { endSegment?: (handle: (event: unknown) => void) => void };
+    handleFrameProcessorEvent?: (event: unknown) => void;
+  } | null;
+  const endSegment = internals?.frameProcessor?.endSegment;
+  const handle = internals?.handleFrameProcessorEvent;
+  if (typeof endSegment !== 'function' || typeof handle !== 'function') return false;
+  endSegment.call(internals!.frameProcessor, handle);
+  return true;
+}
 
 async function releaseCapture(vad: MicVAD | null, stream: MediaStream | null): Promise<void> {
   try {
@@ -84,6 +103,11 @@ interface UseVoiceCaptureResult {
   asrAvailable: boolean | null;
   status: MicrophoneCaptureStatus;
   retry: () => void;
+  /**
+   * Ends the sentence being spoken now and resolves once every finished segment has been
+   * transcribed and handed to `onTranscript` (or dropped). The microphone stays on.
+   */
+  flushSegment: () => Promise<void>;
 }
 
 // Use a document-relative path so it works under both the Vite dev server
@@ -121,6 +145,8 @@ export function useVoiceCapture({
   const teardownRef = useRef<Promise<void>>(Promise.resolve());
   const initializationRef = useRef<Promise<void>>(Promise.resolve());
   const onTranscriptRef = useRef(onTranscript);
+  // Speech-end handlers still transcribing; a flush waits for all of them.
+  const pendingSegmentsRef = useRef(new Set<Promise<void>>());
   const onBargeInRef = useRef(onBargeIn);
   const onVoiceLockRejectRef = useRef(onVoiceLockReject);
   const tapSegmentRef = useRef(tapSegment);
@@ -211,6 +237,13 @@ export function useVoiceCapture({
     langRef.current = lang;
   }, [lang]);
 
+  const flushSegment = useCallback(async () => {
+    if (vadRef.current && !endVadSegment(vadRef.current)) {
+      await new Promise((resolve) => setTimeout(resolve, FLUSH_FALLBACK_WAIT_MS));
+    }
+    await Promise.allSettled([...pendingSegmentsRef.current]);
+  }, []);
+
   const retry = useCallback(() => {
     setLastError(null);
     setPermissionDenied(false);
@@ -256,6 +289,14 @@ export function useVoiceCapture({
     let cancelled = false;
     let createdVad: MicVAD | null = null;
     let segmentTranscript = onTranscriptRef.current;
+    const trackSegment = (handler: (audio: Float32Array) => Promise<void>) => (audio: Float32Array) => {
+      const work = handler(audio).catch((error: unknown) => {
+        setLastError(String((error as Error)?.message ?? error));
+      });
+      pendingSegmentsRef.current.add(work);
+      void work.finally(() => pendingSegmentsRef.current.delete(work));
+      return work;
+    };
 
     const previousInitialization = initializationRef.current;
     const initialization = (async () => {
@@ -394,7 +435,7 @@ export function useVoiceCapture({
               onBargeInRef.current?.();
             }
           },
-          onSpeechEnd: async (audio: Float32Array) => {
+          onSpeechEnd: trackSegment(async (audio: Float32Array) => {
             const deliverTranscript = segmentTranscript;
             cloudLiveFramesRef.current = false;
             if (pausedRef.current) {
@@ -592,7 +633,7 @@ export function useVoiceCapture({
             } catch (e) {
               setLastError(String((e as Error)?.message ?? e));
             }
-          },
+          }),
           onVADMisfire: () => {
             cloudLiveFramesRef.current = false;
             if (cloudStreamAttemptedRef.current) void window.vibeMeet.cancelAsrStream();
@@ -682,5 +723,5 @@ export function useVoiceCapture({
     };
   }, [enabled, retryVersion, queueRelease]);
 
-  return { active, listening, lastError, permissionDenied, asrAvailable, status, retry };
+  return { active, listening, lastError, permissionDenied, asrAvailable, status, retry, flushSegment };
 }

@@ -944,3 +944,13 @@
   color: var(--status-warning-ink);
   font-size: 12px;
 }
+
+.settings-voice-button-gestures {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding: 0 0 0 18px;
+  color: var(--ink-muted);
+  font-size: var(--fs-meta);
+}
+.settings-voice-button-gestures strong { color: var(--ink-primary); font-weight: 600; }

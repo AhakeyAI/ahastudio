@@ -26,6 +26,8 @@ import { registerShellPtyIpc } from './ipc/shell-pty.js';
 import { registerWorkspaceFsIpc } from './ipc/workspace-fs.js';
 import { registerWindowControlsIpc } from './ipc/window-controls.js';
 import { mainWindowChromeOptions } from './window-chrome.js';
+import { createAppTray, type AppTray } from './tray.js';
+import { installVoiceButtonPermissions, registerVoiceButtonIpc, revealWindow } from './voice-button.js';
 import { getPtyHost } from './pty-host.js';
 import {
   buildRendererSecurityHeaders,
@@ -104,6 +106,7 @@ function localWorkerDefaults(): Record<string, { model?: string; effort?: string
 }
 
 let mainWindow: BrowserWindow | null = null;
+let appTray: AppTray | null = null;
 let windowControls: ReturnType<typeof registerWindowControlsIpc> | null = null;
 const canvasColor = (dark: boolean) => windowControls?.canvasColor(dark) ?? themeBackgroundColor(dark);
 let currentCwd: string | undefined;
@@ -204,11 +207,14 @@ function createWindow(): void {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
+      // Voice capture and the hardware voice button keep working while the window sits in the tray.
+      backgroundThrottling: false,
     },
   });
 
   installSecurityGuards(win);
   mainWindow = win;
+  appTray?.attach(win);
   windowControls?.attach(win);
 
   const onThemeUpdated = () => {
@@ -236,8 +242,7 @@ if (!gotLock) {
 } else {
   app.on('second-instance', () => {
     if (mainWindow) {
-      if (mainWindow.isMinimized()) mainWindow.restore();
-      mainWindow.focus();
+      revealWindow(mainWindow);
     } else if (app.isReady()) {
       createWindow();
     }
@@ -251,12 +256,14 @@ app.whenReady().then(async () => {
     if (
       permission === 'media' ||
       permission === 'clipboard-read' ||
-      permission === 'clipboard-sanitized-write'
+      permission === 'clipboard-sanitized-write' ||
+      permission === 'hid'
     ) {
       return isTrustedRendererUrl(requestingOrigin);
     }
     return false;
   });
+  installVoiceButtonPermissions(session.defaultSession, { isTrustedOrigin: isTrustedRendererUrl });
 
   session.defaultSession.setPermissionRequestHandler((wc, permission, callback) => {
     if (permission === 'media') {
@@ -956,6 +963,10 @@ app.whenReady().then(async () => {
   });
   registerSettingsWindowIpc();
   registerDesktopIpc();
+  registerVoiceButtonIpc({
+    mainWindow: () => (mainWindow && !mainWindow.isDestroyed() ? mainWindow : null),
+    isTrustedSender: isTrustedRendererUrl,
+  });
   windowControls = registerWindowControlsIpc({
     mainWindow: () => (mainWindow && !mainWindow.isDestroyed() ? mainWindow : null),
     userDataDir: () => app.getPath('userData'),
@@ -975,10 +986,26 @@ app.whenReady().then(async () => {
   screen.on('display-added', broadcastDisplayChanged);
   screen.on('display-removed', broadcastDisplayChanged);
 
+  // Many Linux desktops show no tray icon, which would leave a hidden window unreachable, so Linux
+  // keeps quitting on close.
+  if (process.platform === 'win32' || process.platform === 'darwin') {
+    try {
+      appTray = createAppTray({
+        mainWindow: () => (mainWindow && !mainWindow.isDestroyed() ? mainWindow : null),
+        iconCandidates: [join(DIST_DIR, 'icon-96.png'), join(APP_ROOT, 'public', 'icon-96.png')],
+      });
+    } catch (error) {
+      console.warn('[tray] could not create the tray icon; closing the window will quit:', error);
+      appTray = null;
+    }
+  }
+
   createWindow();
 
   app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      revealWindow(mainWindow);
+    } else if (BrowserWindow.getAllWindows().length === 0) {
       createWindow();
     }
   });

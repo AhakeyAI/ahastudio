@@ -11,6 +11,10 @@ export interface ComposerTarget {
   appendBlock?(text: string): void;
   /** Briefly highlights the composer so the person sees where the text went. */
   pulse?(): void;
+  /** Sends the draft as if the person pressed Enter; only the hardware voice button asks for this. */
+  submit?(): void;
+  /** Stops the agent's current reply. */
+  interrupt?(): void;
 }
 
 export type ComposerDelivery = 'append' | 'queue' | 'draft';

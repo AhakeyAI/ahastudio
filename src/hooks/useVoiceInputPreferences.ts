@@ -3,6 +3,7 @@ import type { VoiceInputPatch, VoiceInputPreferences } from '../types';
 
 const DEFAULT_PREFERENCES: VoiceInputPreferences = {
   voicePolishEnabled: false,
+  voiceButtonCallAutoSend: true,
   voicePolishApiKeyConfigured: false,
   voicePolishBaseUrl: '',
   voicePolishModel: '',

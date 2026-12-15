@@ -1,9 +1,35 @@
 import { useEffect, useState } from 'react';
 import { useRemoteVoiceLock } from '../hooks/useRemoteVoiceLock';
 import { useVoiceInputPreferences } from '../hooks/useVoiceInputPreferences';
+import { isVoiceButtonHid } from '../lib/voice-button-protocol';
 import { VoiceLockPanel } from './VoiceLockPanel';
 
 export type VoiceLockController = ReturnType<typeof useRemoteVoiceLock>;
+
+/** Name of the connected hardware voice button, or null; only the main window opens the device. */
+function useVoiceButtonPresence(): string | null {
+  const [name, setName] = useState<string | null>(null);
+  useEffect(() => {
+    const hid = navigator.hid;
+    if (!hid) return;
+    let live = true;
+    const refresh = () => {
+      void hid.getDevices().then((devices) => {
+        const device = devices.find(isVoiceButtonHid);
+        if (live) setName(device ? device.productName || 'AhaKey' : null);
+      }, () => {});
+    };
+    refresh();
+    hid.addEventListener('connect', refresh);
+    hid.addEventListener('disconnect', refresh);
+    return () => {
+      live = false;
+      hid.removeEventListener('connect', refresh);
+      hid.removeEventListener('disconnect', refresh);
+    };
+  }, []);
+  return name;
+}
 
 /**
  * `voiceLock` is the main window's own pipeline when the panel is embedded there; the standalone
@@ -20,6 +46,7 @@ export function VoiceInputSettingsPanel({ voiceLock: localVoiceLock }: { voiceLo
   const [polishBaseUrl, setPolishBaseUrl] = useState('');
   const [polishModel, setPolishModel] = useState('');
   const [saved, setSaved] = useState<'asr' | 'polish' | null>(null);
+  const voiceButtonName = useVoiceButtonPresence();
 
   useEffect(() => {
     if (!loaded) return;
@@ -172,6 +199,36 @@ export function VoiceInputSettingsPanel({ voiceLock: localVoiceLock }: { voiceLo
             {saving ? '保存中…' : '保存语音整理配置'}
           </button>
           {saved === 'polish' && <span className="settings-save-success">已保存</span>}
+        </div>
+      </section>
+
+      <section className="settings-card">
+        <div className="settings-row">
+          <div>
+            <h3>硬件语音键</h3>
+            <p>{voiceButtonName ? `已连接：${voiceButtonName}` : '未检测到语音键；AhaStudio 未运行时按键会改发 Win+H（系统语音输入）。'}</p>
+          </div>
+        </div>
+        <ul className="settings-voice-button-gestures">
+          <li><strong>短按</strong>：进入通话模式，再次短按结束通话</li>
+          <li><strong>按住</strong>：按住说话，松开发送</li>
+          <li><strong>双击</strong>：打断当前回复</li>
+        </ul>
+        <div className="settings-row">
+          <div>
+            <h3>通话模式自动发送</h3>
+            <p>{preferences.voiceButtonCallAutoSend ? '每说完一句就发送给当前会话。' : '识别结果只写入输入框，由你确认后发送。'}</p>
+          </div>
+          <button
+            type="button"
+            className={`drawer-toggle ${preferences.voiceButtonCallAutoSend ? 'drawer-toggle-on' : ''}`}
+            aria-label="通话模式自动发送"
+            aria-pressed={preferences.voiceButtonCallAutoSend}
+            disabled={saving}
+            onClick={() => void update({ voiceButtonCallAutoSend: !preferences.voiceButtonCallAutoSend })}
+          >
+            <span className="drawer-toggle-knob" />
+          </button>
         </div>
       </section>
 

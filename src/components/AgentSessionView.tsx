@@ -120,14 +120,19 @@ export function AgentSessionView({
   const appendMessage = useCallback((text: string) => composerRef.current?.append(text), []);
   const appendBlock = useCallback((text: string) => composerRef.current?.appendBlock(text), []);
   const pulseComposer = useCallback(() => composerRef.current?.pulse(), []);
+  const submitComposer = useCallback(() => composerRef.current?.submit(), []);
   const canEdit = Boolean(sessionId) && alive;
   // A hidden (retained) or overlay-covered conversation never receives dictated text; review
   // context sent to it waits in the registry until it is shown again.
+  const interruptRef = useRef<() => void>(() => {});
   useEffect(
     () => (canEdit && interactive
-      ? composerTargets.register(win.id, { append: appendMessage, appendBlock, pulse: pulseComposer }, sessionId)
+      ? composerTargets.register(win.id, {
+        append: appendMessage, appendBlock, pulse: pulseComposer, submit: submitComposer,
+        interrupt: () => interruptRef.current(),
+      }, sessionId)
       : undefined),
-    [canEdit, interactive, win.id, sessionId, appendMessage, appendBlock, pulseComposer],
+    [canEdit, interactive, win.id, sessionId, appendMessage, appendBlock, pulseComposer, submitComposer],
   );
   useEffect(() => (sessionId ? composerTargets.markMounted(sessionId) : undefined), [sessionId]);
   // A conversation just launched from a menu or dialog takes the keyboard once it can accept input.
@@ -301,6 +306,9 @@ export function AgentSessionView({
       void run('interrupt', async () => window.vibeMeet?.agentSessions?.interrupt({ id: sessionId }));
     }
   });
+  interruptRef.current = () => {
+    if (running) interrupt();
+  };
 
   // The terminal pane writes the conversation from here on; this view sends nothing until it is taken back.
   const hasThreadTurns = currentThreadHasTurns(timeline?.turns ?? []);
