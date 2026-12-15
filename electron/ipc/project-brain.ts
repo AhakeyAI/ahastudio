@@ -137,7 +137,8 @@ export function registerBrainIpc(ctx: IpcContext, deps: BrainHostDeps & { projec
     authorize: mainWindowSenderPolicy(() => ctx.liveWindow()?.webContents.id ?? null), schema: listInput,
     handler: async ({ target }) => {
       try {
-        return { ok: true, entries: await commands.entries(() => resolve(target)) }
+        const entries = await commands.entries(() => resolve(target))
+        return { ok: true, entries, ...(commands.maintenance ? { maintenance: true } : {}) }
       } catch {
         return { ok: false, error: '无法读取项目记忆列表。' }
       }

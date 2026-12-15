@@ -453,14 +453,23 @@ test('C-ui: linking a candidate and restoring a revoked entry build the commands
 
   const { brainMenu } = await loadModel(t, 'brain-composer-model')
   const labels = (draft, opts) => brainMenu(draft, [], opts)?.items.map(i => i.label) ?? []
-  assert.ok(labels('/brain lin').includes('/brain link'))
-  assert.ok(labels('/brain 恢复').includes('/brain restore'))
+  const on = { maintenance: true }
+  assert.ok(labels('/brain lin', on).includes('/brain link'))
+  assert.ok(labels('/brain 恢复', on).includes('/brain restore'))
   // Members never get the person-only maintenance commands.
-  assert.equal(labels('/brain', { member: true }).some(l => /link|restore/.test(l)), false)
-  assert.equal(brainMenu('/brain restore ', [pick(1)], { member: true }), null)
+  assert.equal(labels('/brain ', { member: true, maintenance: true }).some(l => /link|restore/.test(l)), false)
+  assert.equal(brainMenu('/brain restore ', [pick(1)], { member: true, maintenance: true }), null)
   const picks = [pick(1), pick(2, { status: 'revoked', statusLabel: '已撤销', active: false }), pick(3, { status: 'pending', statusLabel: '待审' })]
-  assert.deepEqual(brainMenu('/brain restore ', picks).items.map(i => i.text), ['/brain restore 22222222@r2'])
-  assert.deepEqual(brainMenu('/brain link ', picks).items.map(i => i.text), ['/brain link 11111111@r2 '])
+  assert.deepEqual(brainMenu('/brain restore ', picks, on).items.map(i => i.text), ['/brain restore 22222222@r2'])
+  assert.deepEqual(brainMenu('/brain link ', picks, on).items.map(i => i.text), ['/brain link 11111111@r2 '])
+  // With maintenance off (the default) the picker matches the host, which refuses both commands.
+  for (const opts of [undefined, { maintenance: false }]) {
+    assert.equal(labels('/brain ', opts).some(l => /link|restore/.test(l)), false)
+    assert.equal(labels('/brain lin', opts).includes('/brain link'), false)
+    assert.equal(brainMenu('/brain restore ', picks, opts), null)
+    assert.equal(brainMenu('/brain link ', picks, opts), null)
+  }
+  assert.ok(labels('/brain ', on).includes('/brain link') && labels('/brain ', on).includes('/brain restore'))
 })
 
 test('C-ui: high-impact changes are confirmed only by a typed preview code, and reworded previews are dropped', () => {

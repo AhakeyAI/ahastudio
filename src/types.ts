@@ -557,7 +557,7 @@ export interface BrainReceipt {
 
 export interface VibeMeetApi {
   brainCommand?: (opts: { target: BrainTarget; text: string }) => Promise<({ ok: true } & BrainReceipt) | { ok: false; error: string; fill?: string }>;
-  brainEntries?: (opts: { target: BrainTarget }) => Promise<{ ok: true; entries: BrainPick[] } | { ok: false; error: string }>;
+  brainEntries?: (opts: { target: BrainTarget }) => Promise<{ ok: true; entries: BrainPick[]; maintenance?: true } | { ok: false; error: string }>;
   onBrainInvalidate?: (cb: (change: BrainInvalidation) => void) => () => void;
   brainOverview?: (opts: { target: BrainTarget }) => Promise<{ ok: true; overview: BrainOverview } | { ok: false; error: string }>;
   /** Fires after any write so list views reload; unlike `onBrainInvalidate` it keeps receipts. */

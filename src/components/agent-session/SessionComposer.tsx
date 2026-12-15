@@ -474,9 +474,10 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
   const [brainDismissed, setBrainDismissed] = useState<string | null>(null);
   const [brainHighlight, setBrainHighlight] = useState<{ itemId: string | null; searchKey: string | null }>({ itemId: null, searchKey: null });
   const brainWanted = brainTarget && /^\s*\/brain\s/iu.test(draft) && brainDismissed !== draft;
-  const brainPicks = useBrainPicks(brainTargetValue, brainWanted);
-  const brainPicker = useMemo(() => brainWanted && window.vibeMeet?.brainCommand ? buildBrainMenu(draft, brainPicks) : null,
-    [brainWanted, draft, brainPicks]);
+  const { picks: brainPicks, maintenance: brainMaintenance } = useBrainPicks(brainTargetValue, brainWanted);
+  const brainPicker = useMemo(() => brainWanted && window.vibeMeet?.brainCommand
+    ? buildBrainMenu(draft, brainPicks, { maintenance: brainMaintenance }) : null,
+  [brainWanted, draft, brainPicks, brainMaintenance]);
   const brainItems = useMemo<ComposerSuggestion[]>(
     () => brainPicker?.items.map((item) => ({ kind: 'brain' as const, id: item.id, item })) ?? [], [brainPicker]);
   const brainActiveId = resolveMenuActiveItemId({

@@ -165,7 +165,9 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   completion); never an extra turn or wake. With `brainMaintenance` on (default off), `BrainPropose` may also add evidence
   (`patch.addEvidence`), `revoke` (optional `replacementId`) and `rescope`; added evidence, revocations and widening scopes apply
   only after a 6-character preview code the person types (never a one-click confirm), and the person may `/brain link` a
-  verified pending candidate onto a review entry or `/brain restore` a revoked one as a pending candidate. Contract: `docs/project-brain-query.md`; acceptance & benchmark scripts:
+  verified pending candidate onto a review entry or `/brain restore` a revoked one as a pending candidate. Maintenance proposals live
+  only in schema 3 (schema 2 stays exactly the wording-update format older builds read; a store moves 1→2 / 2→3 / 1→3 only with
+  the first proposal that needs it and never back), so an older build opens a v3 store read-only. Contract: `docs/project-brain-query.md`; acceptance & benchmark scripts:
   `scripts/project-brain-{acceptance,benchmark}.mjs` (offline by default; `--live codex|claude` uses CLI quota). Tests:
   `tests/project-brain*.test.mjs`.
   Visual harness: `screenshot/brain-preview.html` (mocked bridge, `?view=list|pending|detail|notice|c-evidence|c-revoke|c-rescope|c-link&w=340`)

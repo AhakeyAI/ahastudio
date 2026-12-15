@@ -351,6 +351,9 @@ export class BrainCommands {
     }
   }
 
+  /** Whether maintenance (`/brain link`, `/brain restore`, maintenance proposals) is on in this host. */
+  get maintenance() { return this.projects?.maintenance ?? this.options.maintenance === true }
+
   /** Picker rows for the composer. Reads only; never registers a project. */
   async entries(resolve: () => BrainSession): Promise<BrainPick[]> {
     const session = resolve()
@@ -776,9 +779,15 @@ export class BrainCommands {
           const result = await targetEvidence(c)
           if (result && result.state !== 'verified') throw new Error('brain_change_evidence')
         }
-        await checkEvidence()
-        await ensureBound()
-        await checkEvidence()
+        try {
+          await checkEvidence()
+          await ensureBound()
+          await checkEvidence()
+        } catch (error) {
+          // A code whose evidence no longer holds is used up: the person previews again.
+          if (error instanceof Error && (error.message === 'brain_change_evidence' || error.message === 'brain_missing')) store.dropPreview(user)
+          throw error
+        }
       }
       try {
         confirmed = store.confirmOperation(user, args)

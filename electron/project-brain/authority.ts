@@ -17,11 +17,12 @@ export type Submission = z.infer<typeof submission>
 export interface BrainOptions {
   clock?: () => number
   secrets: () => readonly string[]
-  /** Host switch: project stores move to schema 2 and models may propose updates to confirmed entries. */
+  /** Host switch: models may propose updates to confirmed entries; a store moves to schema 2 with the first one. */
   changes?: boolean
   /**
    * Host switch: models may also propose maintenance (an update adding evidence, `revoke`, `rescope`),
-   * and the person may link review entries and restore revoked ones. Also moves project stores to schema 2.
+   * and the person may link review entries and restore revoked ones. A store moves to schema 3 with the first
+   * maintenance proposal and stays there.
    */
   maintenance?: boolean
 }
@@ -94,5 +95,10 @@ export class Previews<T> {
 
   clear() {
     for (const [id, p] of this.pending) if (p.owner === this.owner) this.pending.delete(id)
+  }
+
+  /** Drops the session's code from this issuer, so a preview that failed its checks cannot be confirmed later. */
+  drop(person: Pick<Submission, 'sessionId'>) {
+    if (this.pending.get(person.sessionId)?.owner === this.owner) this.pending.delete(person.sessionId)
   }
 }

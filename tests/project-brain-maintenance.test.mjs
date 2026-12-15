@@ -1,10 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { BrainStore, LINKED_REASON } from '../dist-electron/project-brain/store.js'
-import { USER_LAYER_ID } from '../dist-electron/project-brain/model.js'
+import { decode, encode, migrations, USER_LAYER_ID } from '../dist-electron/project-brain/model.js'
+import { BrainSnapshot } from '../dist-electron/project-brain/snapshot.js'
 import { normalizeOrchestrationSettings } from '../dist-electron/orchestration/orchestration-settings.js'
 import { BrainCommands } from '../dist-electron/project-brain/commands.js'
 import { BrainProjects } from '../dist-electron/project-brain/projects.js'
@@ -69,7 +70,132 @@ test('C0: maintenance alone upgrades a version 1 store at its first proposal, ne
   assert.throws(() => b.proposeChange(change('rescope', id, 2, { scope: {} }), proposer, 5), /brain_no_change/)
   assert.equal(disk(file).version, 1)
   b.proposeChange(change('rescope', id, 2, { scope: { branch: 'main' } }), proposer, 5)
+  assert.equal(disk(file).version, 3)
+})
+
+// ---- Schema 3: maintenance proposals never land in a file older builds read as their own ----
+
+// Every file under the store folder with its bytes, to prove an open changed nothing.
+function tree(dir) {
+  const out = {}
+  const walk = d => { for (const name of readdirSync(d, { withFileTypes: true })) {
+    const p = join(d, name.name)
+    if (name.isDirectory()) walk(p)
+    else out[p.slice(dir.length)] = readFileSync(p, 'utf8')
+  } }
+  walk(dir)
+  return out
+}
+// The v2 schema of builds before maintenance: any proposal other than a wording update is invalid.
+function preMaintenanceDecode(raw) {
+  if (raw.version === 2 && raw.proposals.some(p => p.action !== 'update' || p.patch?.addEvidence)) throw new Error('brain_snapshot_invalid')
+  return decode(raw, projectId, false)
+}
+const preMaintenanceOpen = file => new BrainSnapshot(file,
+  { version: 2, projectId, revision: 0, entries: [], proposals: [], isolated: false },
+  raw => preMaintenanceDecode(raw), { version: 2, migrations: { 1: migrations[1] } })
+
+test('C0: a build that knows only schema 2 opens a maintenance store read-only and never republishes its backup', t => {
+  const { open, file, person, root } = fixture(t)
+  const b = open()
+  const id = confirmed(b, person, 'Package manager')
+  b.proposeChange(change('update', id, 2, { body: 'Use npm' }), proposer, 5)
   assert.equal(disk(file).version, 2)
+  const v2 = readFileSync(file, 'utf8')
+  b.proposeChange(change('revoke', id, 2, {}), proposer, 5)
+  assert.equal(disk(file).version, 3)
+  confirmed(b, person, 'Approved after the upgrade')
+  writeFileSync(file + '.bak', v2)
+  const dir = join(root, projectId)
+  const before = tree(dir)
+  const old = preMaintenanceOpen(file)
+  assert.deepEqual([old.readOnly, old.newerVersion], [true, 3])
+  assert.throws(() => old.write({ ...old.data, revision: old.data.revision + 1 }), /brain_read_only/)
+  assert.deepEqual(tree(dir), before, 'no quarantine, no republished backup, no migration copy')
+  assert.equal(readdirSync(dir).some(name => name.includes('.corrupt-')), false)
+  // The same Stage C content labelled version 2 is what the old build would quarantine.
+  const mislabelled = join(mkdtempSync(join(tmpdir(), 'aha-brain-mislabel-')), projectId)
+  t.after(() => rmSync(join(mislabelled, '..'), { recursive: true, force: true }))
+  mkdirSync(mislabelled)
+  writeFileSync(join(mislabelled, 'brain.json'), JSON.stringify({ ...disk(file), version: 2 }))
+  writeFileSync(join(mislabelled, 'brain.json.bak'), v2)
+  const lost = preMaintenanceOpen(join(mislabelled, 'brain.json'))
+  assert.equal(lost.readOnly, false)
+  assert.ok(readdirSync(mislabelled).some(name => name.includes('.corrupt-')))
+})
+
+test('C0: stores move up one schema step only with a proposal that needs it, and never down', t => {
+  const { open, file, person, options, root } = fixture(t)
+  const dir = join(root, projectId)
+  const legacy = open({ ...options, changes: false, maintenance: false })
+  const id = confirmed(legacy, person, 'Package manager')
+  // v1 -> v2 with a plain wording update.
+  const b = open()
+  b.proposeChange(change('update', id, 2, { body: 'Use npm' }), proposer, 5)
+  assert.deepEqual([b.version, disk(file).version, existsSync(join(dir, 'brain.v1.json'))], [2, 2, true])
+  assert.equal(open().version, 2, 'reads keep version 2')
+  assert.equal(disk(file).version, 2)
+  // v2 -> v3 with the first maintenance proposal, keeping the v2 original.
+  const v2 = readFileSync(file, 'utf8')
+  b.proposeChange(change('update', id, 2, { addEvidence: [ref('a.ts')] }), proposer, 5)
+  assert.deepEqual([b.version, disk(file).version], [3, 3])
+  assert.equal(readFileSync(join(dir, 'brain.v2.json'), 'utf8'), v2)
+  // Once at v3 a store stays there with maintenance (or both switches) off.
+  for (const opts of [{ ...options, maintenance: false }, { ...options, changes: false, maintenance: false }]) {
+    const off = open(opts)
+    assert.deepEqual([off.version, off.changes().length], [3, 2])
+    confirmed(off, person, 'Written with maintenance off ' + opts.changes)
+    assert.equal(disk(file).version, 3)
+  }
+  open({ ...options, maintenance: false }).proposeChange(change('update', id, 2, { title: 'Package tool' }), proposer, 5)
+  assert.equal(disk(file).version, 3)
+  // A version 2 file can never be written holding a maintenance proposal.
+  const state = disk(file)
+  assert.throws(() => encode({ ...state, version: 2 }), /brain_maintenance_unsupported/)
+  assert.throws(() => decode({ ...state, version: 2 }, projectId, false))
+  assert.equal(decode(state, projectId, false).proposals.length, 3)
+  assert.equal(migrations[2](JSON.parse(v2)).version, 3)
+})
+
+test('C0: a v2 store goes straight to v3, a v1 store too, and the person layer stays at v1', t => {
+  const { open, file, person, options, root } = fixture(t)
+  const b = open({ ...options, changes: false })
+  const id = confirmed(b, person, 'Package manager')
+  assert.equal(disk(file).version, 1)
+  b.proposeChange(change('revoke', id, 2, {}), proposer, 5)
+  assert.deepEqual([b.version, disk(file).version], [3, 3])
+  assert.ok(existsSync(join(root, projectId, 'brain.v1.json')))
+  const user = open(options, USER_LAYER_ID)
+  user.propose(draft('Answer in Chinese'), 'agent')
+  assert.equal(disk(join(root, USER_LAYER_ID, 'brain.json')).version, 1)
+})
+
+test('C0: a damaged primary recovers a v3 backup; a future version keeps the store read-only', t => {
+  for (const mode of ['missing', 'corrupt']) {
+    const { open, file, person } = fixture(t)
+    const b = open()
+    const id = confirmed(b, person, 'Package manager')
+    b.proposeChange(change('rescope', id, 2, { scope: { branch: 'main' } }), proposer, 5)
+    b.proposeChange(change('update', id, 2, { addEvidence: [ref('a.ts')] }), proposer, 5)
+    writeFileSync(file + '.bak', readFileSync(file, 'utf8'))
+    if (mode === 'missing') rmSync(file)
+    else writeFileSync(file, 'not json')
+    const recovered = open()
+    assert.deepEqual([recovered.version, recovered.status, recovered.changes().length, recovered.history(id).length], [3, 'isolated', 2, 2], mode)
+    assert.equal(disk(file).version, 3, mode)
+  }
+  for (const mode of ['primary', 'backup']) {
+    const { open, file, person } = fixture(t)
+    confirmed(open(), person, 'Package manager')
+    const future = JSON.stringify({ ...disk(file), version: 4, proposals: [] })
+    if (mode === 'primary') writeFileSync(file, future)
+    else { writeFileSync(file, 'not json'); writeFileSync(file + '.bak', future) }
+    const before = [readFileSync(file, 'utf8'), existsSync(file + '.bak') ? readFileSync(file + '.bak', 'utf8') : null]
+    const b = open()
+    assert.equal(b.status, 'read_only', mode)
+    assert.throws(() => b.propose(draft('x'), 'agent'), /brain_unavailable/, mode)
+    assert.deepEqual([readFileSync(file, 'utf8'), existsSync(file + '.bak') ? readFileSync(file + '.bak', 'utf8') : null], before, mode)
+  }
 })
 
 test('C2: addEvidence drops refs already present, refuses digests and limits, and applies only after a preview', t => {
@@ -168,8 +294,8 @@ test('C4: narrowing a scope applies directly; widening or crossing it needs a pr
 test('C5: linking a candidate revises the entry and settles the candidate in one snapshot', t => {
   const { open, person, options } = fixture(t)
   const b = open()
-  const id = confirmed(b, person, 'Export folder', { evidenceRefs: [ref('old.ts', 'oldName')] })
-  const candidate = b.propose(draft('Export folder by task', { evidenceRefs: [ref('new.ts', 'newName')] }), 'agent')
+  const id = confirmed(b, person, 'Export folder', { evidenceRefs: [ref('old.ts', 'oldName')], scope: { branch: 'main' }, tags: ['export'] })
+  const candidate = b.propose(draft('Export folder by task', { evidenceRefs: [ref('new.ts', 'newName')], kind: 'experience', tags: ['other'] }), 'agent')
   const bare = b.propose(draft('No evidence'), 'agent')
   assert.throws(() => b.linkCandidate(person(), { id, revision: 2, candidateId: bare, candidateRevision: 1 }), /brain_link_invalid/)
   assert.throws(() => b.linkCandidate(person(), { id, revision: 2, candidateId: id, candidateRevision: 2 }), /brain_link_invalid/)
@@ -180,6 +306,9 @@ test('C5: linking a candidate revises the entry and settles the candidate in one
   assert.equal(b.revision, before + 1)
   const entry = latest(b, id)
   assert.deepEqual([entry.status, entry.title, entry.evidenceRefs.map(r => r.path)], ['confirmed', 'Export folder by task', ['new.ts']])
+  // Only the wording and evidence come from the candidate; the entry keeps its kind, scope, tags, rank and history.
+  assert.deepEqual([entry.kind, entry.scope, entry.tags, entry.hardConstraint, entry.priority, b.history(id).length],
+    ['decision', { branch: 'main' }, ['export'], false, 0, 3])
   const settled = latest(b, candidate)
   assert.equal(settled.status, 'rejected')
   assert.ok(settled.reason.startsWith(LINKED_REASON + id.slice(0, 8)))
@@ -245,16 +374,19 @@ test('C2: /brain approve of added evidence shows a preview; confirm checks the e
   assert.match(preview.confirm, /^[A-Z0-9]{6}$/i)
   assert.match(preview.text, /预览码/)
   assert.equal(latest(h.store, id).revision, 2)
-  // The file lost the symbol after the preview: the code does not apply it, and stays usable.
+  // The file lost the symbol after the preview: the code does not apply it and is used up.
   writeFileSync(join(h.cwd, 'a.ts'), 'export const manual = true\n')
   await assert.rejects(h.run('confirm ' + preview.confirm), /brain_change_evidence/)
   assert.equal(latest(h.store, id).revision, 2)
   writeFileSync(join(h.cwd, 'a.ts'), 'export const auto = true\n')
-  const done = await h.run('confirm ' + preview.confirm)
+  await assert.rejects(h.run('confirm ' + preview.confirm), /brain_preview_invalid/)
+  assert.equal(latest(h.store, id).revision, 2)
+  const again = await h.run('approve ' + pid)
+  const done = await h.run('confirm ' + again.confirm)
   assert.match(done.notice, /已采纳/)
   assert.deepEqual([latest(h.store, id).revision, latest(h.store, id).evidenceRefs.map(r => r.path)], [3, ['a.ts']])
   assert.ok(h.invalidations.some(change => change.id === id))
-  await assert.rejects(h.run('confirm ' + preview.confirm), /brain_preview_invalid/)
+  await assert.rejects(h.run('confirm ' + again.confirm), /brain_preview_invalid/)
 })
 
 test('C3: /brain revoke proposals confirm by preview, and /brain restore files a fresh candidate', async t => {
@@ -289,6 +421,38 @@ test('C3: /brain revoke proposals confirm by preview, and /brain restore files a
   assert.equal(restored.card.status, 'pending')
   assert.equal(h.store.history(id).length, 3)
   await assert.rejects(h.run('restore ' + next), /brain_revoked_required/)
+})
+
+test('C3: /brain restore works on the person layer and is refused everywhere with maintenance off', async t => {
+  const h = await commandSetup(t)
+  const id = h.add('用 pnpm 安装')
+  await h.run('revoke ' + id)
+  assert.equal(latest(h.store, id).status, 'revoked')
+  const mine = await h.run('me 记住：回答用中文')
+  await h.run('me approve ' + mine.card.id)
+  await h.run('me revoke ' + mine.card.id)
+  const off = h.commands({ ...h.options, maintenance: false })
+  // Off: no restore button on either layer, and both commands are refused without writing.
+  const panel = await off.overview()
+  for (const key of [id, mine.card.id]) {
+    assert.deepEqual(panel.items.find(row => row.card.id === key).actions, [], key)
+    assert.equal((await off.run((key === id ? '' : 'me ') + 'show ' + key)).actions.some(a => a.label === '恢复为待审候选'), false)
+  }
+  const revision = h.store.revision
+  await assert.rejects(off.run('restore ' + id), /brain_maintenance_off/)
+  await assert.rejects(off.run('me restore ' + mine.card.id), /brain_maintenance_off/)
+  assert.equal((await off.projects.open(h.cwd, false)).revision, revision)
+  // On: the person layer restores into its own pending candidate, history untouched.
+  const shown = await h.run('me show ' + mine.card.id)
+  assert.ok(shown.actions.some(a => a.label === '恢复为待审候选' && a.command.startsWith('/brain me restore ')))
+  const restored = await h.run('me restore ' + mine.card.id)
+  assert.match(restored.notice, /已恢复为待审候选/)
+  assert.deepEqual([restored.card.status, restored.card.title], ['pending', '回答用中文'])
+  assert.notEqual(restored.card.id, mine.card.id)
+  const user = h.commands().projects.user()
+  assert.deepEqual(user.history(mine.card.id).map(e => e.status), ['superseded', 'superseded', 'revoked'])
+  assert.equal(user.version, 1)
+  await assert.rejects(h.run('me link ' + mine.card.id + ' ' + restored.card.id), /brain_user_layer_action/)
 })
 
 test('C4: /brain approve applies a narrowing scope directly', async t => {

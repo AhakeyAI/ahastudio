@@ -5,7 +5,7 @@ import { z } from 'zod'
 import { checkPerson, claimSubmission, Previews, type BrainOptions, type PreviewSlots, type Submission } from './authority.js'
 import { addedRefs, applies, assertClean, BRAIN_FILE_LIMIT, change, changePatch, changeProposal, changeState, conflict, decode, draft, encode,
   highImpact, MAX_ENTRY_REFS, MAX_SETTLED_CHANGES, migrations, narrows, ordinary, patchFits, platformName, PROPOSAL_PAUSE_BYTES,
-  SNAPSHOT_VERSION, storedPatch, USER_LAYER_ID, visibleIn,
+  isMaintenance, proposalVersion, type SchemaVersion, storedPatch, USER_LAYER_ID, visibleIn,
   type Candidate, type Change, type ChangePatch, type ChangeProposal, type ChangeState, type Entry, type HighImpact, type Scope,
   type State } from './model.js'
 import { PurgeJournal } from './purge.js'
@@ -22,7 +22,7 @@ export interface ChangeInput {
 export interface ChangeView { proposal: ChangeProposal; view?: ChangeState }
 
 /** Whether a proposal needs the maintenance switch: anything beyond rewording one entry. */
-export const isMaintenance = (p: Pick<ChangeProposal, 'action' | 'patch'>) => p.action !== 'update' || p.patch?.addEvidence !== undefined
+export { isMaintenance }
 /** The audit reason of a candidate the person linked into an entry; never fed back to models as a rejection. */
 export const LINKED_REASON = '已由本人关联到条目 '
 
@@ -72,7 +72,7 @@ export class BrainStore {
   private readonly clock: () => number
   private readonly previews: Previews<{ op: HighImpact; targets: string[]; plan?: string }>
   private retired = false
-  private schema: 1 | 2
+  private schema: SchemaVersion
 
   constructor(private readonly root: string, private readonly projectId: string, private readonly options: BrainOptions,
     private readonly bindingCurrent: () => boolean = () => true, slots?: PreviewSlots) {
@@ -81,14 +81,17 @@ export class BrainStore {
     this.clock = options.clock ?? Date.now
     const dir = join(root, projectId)
     this.journal = new PurgeJournal(dir)
-    // A store that already holds version 2 keeps it even with the switch off: never write v2 data as v1.
-    // A version 1 store stays at 1 until its first change proposal (see `upgrade`).
-    this.schema = projectId !== USER_LAYER_ID && (storedVersion(this.file) ?? 1) >= SNAPSHOT_VERSION ? SNAPSHOT_VERSION : 1
+    // Open a store at the schema it already holds and never write it back older, even with a switch
+    // off. A store moves up only with the first proposal that needs it (see `upgrade`). A version this
+    // build does not know opens at 3 and stays read-only.
+    const stored = projectId === USER_LAYER_ID ? 1 : storedVersion(this.file) ?? 1
+    this.schema = stored >= 3 ? 3 : stored === 2 ? 2 : 1
     this.db = this.snapshot(this.schema)
-    // A missing or damaged primary can hide a usable v2 backup. Reopen only the schema we know;
+    // A missing or damaged primary can hide a usable v2 or v3 backup. Reopen only schemas we know;
     // a genuinely future version must keep the whole store read-only.
-    if (projectId !== USER_LAYER_ID && this.schema === 1 && this.db.newerVersion === SNAPSHOT_VERSION) {
-      this.schema = SNAPSHOT_VERSION
+    for (let newer = this.db.newerVersion; projectId !== USER_LAYER_ID && (newer === 2 || newer === 3) && newer > this.schema;
+      newer = this.db.newerVersion) {
+      this.schema = newer
       this.db = this.snapshot(this.schema)
     }
     if (!this.db.readOnly && this.journal.pending) {
@@ -99,23 +102,23 @@ export class BrainStore {
 
   private get file() { return join(this.root, this.projectId, 'brain.json') }
 
-  private snapshot(version: 1 | 2) {
+  private snapshot(version: SchemaVersion) {
     return new BrainSnapshot<State>(this.file,
       { version, projectId: this.projectId, revision: 0, entries: [], proposals: [], isolated: false },
       (raw, backup) => decode(raw, this.projectId, backup),
-      { version, ...(version === SNAPSHOT_VERSION ? { migrations } : {}), encode })
+      { version, ...(version > 1 ? { migrations } : {}), encode })
   }
 
-  /** Schema this store writes: 2 holds change proposals, 1 cannot. */
+  /** Schema this store writes: 1 has no proposals, 2 holds wording updates, 3 also holds maintenance. */
   get version() { return this.schema }
 
-  // Migrating on open would turn every store the panel or a query merely looks at into one that builds
-  // without change proposals can no longer write, so a store moves to version 2 with its first proposal.
-  private upgrade() {
-    const db = this.snapshot(SNAPSHOT_VERSION)
+  // Migrating on open would turn every store the panel or a query merely looks at into one that older
+  // builds can no longer write, so a store moves up only with the first proposal that needs it.
+  private upgrade(to: SchemaVersion) {
+    const db = this.snapshot(to)
     if (db.locked || db.data.revision !== this.db.data.revision) throw new Error('brain_unavailable')
     this.db = db
-    this.schema = SNAPSHOT_VERSION
+    this.schema = to
   }
 
   retryPurge() {
@@ -182,7 +185,8 @@ export class BrainStore {
     let patch = parsed.data
     const maintenance = isMaintenance({ action: input.action, patch })
     if (maintenance && (!this.options.maintenance || this.projectId === USER_LAYER_ID)) throw new Error('brain_maintenance_off')
-    const upgrading = this.version !== SNAPSHOT_VERSION
+    const needed = proposalVersion({ action: input.action, patch })
+    const upgrading = this.schema < needed
     if (upgrading && (!(this.options.changes || this.options.maintenance) || this.projectId === USER_LAYER_ID)) {
       throw new Error('brain_changes_unsupported')
     }
@@ -231,9 +235,9 @@ export class BrainStore {
     assertClean(result.data, this.options.secrets())
     if (upgrading) {
       // Do not migrate a store this proposal could not be written to anyway.
-      const bytes = Buffer.byteLength(JSON.stringify({ ...this.db.data, version: SNAPSHOT_VERSION, proposals: [result.data] }))
+      const bytes = Buffer.byteLength(JSON.stringify({ ...this.db.data, version: needed, proposals: [...this.db.data.proposals, result.data] }))
       if (bytes > PROPOSAL_PAUSE_BYTES) throw new Error('brain_changes_paused')
-      this.upgrade()
+      this.upgrade(needed)
     }
     this.commit(this.db.data.entries, [...this.db.data.proposals, result.data], true)
     return { id: result.data.proposalId }
@@ -536,6 +540,11 @@ export class BrainStore {
 
   confirm(person: Submission, code: string) {
     return this.confirmOperation(person, code).action
+  }
+
+  /** Discards this session's pending preview, for one whose checks before confirmation failed. */
+  dropPreview(person: Submission) {
+    this.previews.drop(person)
   }
 
   /** The operation a preview code would confirm, without using it up. Lets callers recheck evidence first. */
