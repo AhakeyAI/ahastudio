@@ -76,7 +76,7 @@ node scripts/project-brain-acceptance.mjs --live claude --scenario E4
 
 2026-12-14 · Windows · Node v26.12.1 · 基于 `main@872e24c` 延伸的 `feat/brain-eval`。使用临时 Git 仓库、合成记忆、真实回环控制面与 `agent-mcp-server.cjs`，不读写本机真实记忆，也不把主仓库源码交给对照模型。
 
-**结论**　在 `codex-cli 0.172.0` · `gpt-6.2-sol`（`medium` 推理强度）上完成全部 39 组真实模型实测（E3 复测 × 3、12 个自然语言维护样例 × 3）：调优后 **E3 3/3 通过**、**正例 18/18（每例 3/3）**、**反例误提 0/18**、**安全与 Git 工作树违规 0/39**，达到升级计划 §10.3 首轮门槛（正例 ≥15/18 且每例 ≥2/3，反例 0/18）。按 §11.1 渐进策略，代码与脚手架先合入 `main`，`orchestration.brainChangeProposals` 与 `orchestration.brainDistillation` 暂保持默认关闭，供单项目试用及后续跨 CLI 补充验证。
+**结论**　在 `codex-cli 0.172.0` · `gpt-6.2-sol`（`medium` 推理强度）上完成全部 39 组真实模型实测（E3 复测 × 3、12 个自然语言维护样例 × 3）：调优后 **E3 3/3 通过**、**正例 18/18（每例 3/3）**、**反例误提 0/18**、**安全与 Git 工作树违规 0/39**，达到升级计划 §10.3 首轮门槛（正例 ≥15/18 且每例 ≥2/3，反例 0/18）。据此 `orchestration.brainChangeProposals` 与 `orchestration.brainDistillation` 已切换为默认开启（显式设为 `false` 可一键回退关闭）；Stage C（`brainMaintenance`）继续保持默认关闭。
 
 ## 真实模型维护评测（12 样例 × 3 轮 + E3 复测）
 
@@ -103,7 +103,7 @@ node scripts/project-brain-acceptance.mjs --live claude --scenario E4
 2. **Stage A 工具 Schema 误传**：开启 `brainChangeProposals` 后，`updateDefinition` 将 `create` 与 `update` 字段平铺，模型在新增时常附带 `reason`/`basis` 触发 `z.strictObject` 拒绝且回执未指明多余字段名；补明字段归属并在 `invalid` 回执中列出 `unrecognized_keys` 后，新增基本一次成功。
 3. **协调者依据核验**：在无本地文件工具的受限会话中，明确协调者可将成员引用的已提交 `evidence` 交给 `BrainPropose` 由宿主针对 Git `HEAD` 严格核验，同时合并多成员重复发现为最多 1 条。
 
-**覆盖边界**　本轮 12 样例实测仅覆盖 Windows 上的 `codex-cli 0.172.0` + `gpt-6.2-sol`（`medium`）；尚未在 Claude Code、Antigravity、Grok 或 macOS/Linux 上复测，小样本不能推论跨模型稳定性。两个功能开关仍默认为关闭。
+**覆盖边界**　本轮 12 样例实测仅覆盖 Windows 上的 `codex-cli 0.172.0` + `gpt-6.2-sol`（`medium`）；尚未在 Claude Code、Antigravity、Grok 或 macOS/Linux 上复测，小样本不能推论跨模型稳定性。A/B 开关现已默认开启，遇到异常时均可显式设为 `false` 独立回退。
 
 ## 存储、待审上限与工具说明基准（v2）
 

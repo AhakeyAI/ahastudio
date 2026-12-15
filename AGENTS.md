@@ -157,9 +157,9 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   `USER_LAYER_ID` (`/brain me …`, `/brain global <id>`, `BrainPropose` `scope: "user"`, `/brain me export|import`).
   `/brain irrelevant <id>` records the person's negative signal in the same sidecar; a conversation at 60% context
   occupancy gets one `BRAIN_DISTILL_NOTE` asking it to propose what it learned. With `brainChangeProposals` on (default
-  off), `BrainPropose` `action: "update"` files a change proposal to a confirmed entry (schema 2 `proposals[]` in the
+  on; `false` disables), `BrainPropose` `action: "update"` files a change proposal to a confirmed entry (schema 2 `proposals[]` in the
   same `brain.json`); the person settles it with `/brain show|approve|reject` or the panel's before/after diff. With
-  `brainDistillation` on (default off), `distillation.ts` adds hints that ride existing session `developerInstructions`,
+  `brainDistillation` on (default on; `false` disables), `distillation.ts` adds hints that ride existing session `developerInstructions`,
   turns, `UpdateTask` replies and notices (session closing rules, once-per-context closing check, Orchestrator done receipt /
   in_review notice, Swarm `Findings:`) plus a per-round proposal cap (rounds open before dispatch, and on each real task
   completion); never an extra turn or wake. With `brainMaintenance` on (default off), `BrainPropose` may also add evidence

@@ -16,15 +16,15 @@ export interface OrchestrationSettings {
   workstreamsEnabled?: false;
   /**
    * Project Brain: models may propose updates to confirmed entries, and project stores move to schema 2
-   * when next opened for writing. Default off; stored only when on; read at startup.
+   * when their first change proposal lands. Default on; stored only when off (`false`); read at startup.
    */
-  brainChangeProposals?: true;
+  brainChangeProposals?: false;
   /**
-   * Project Brain active distillation: a once-per-conversation closing check, task-completion hints,
-   * Swarm `Findings:` reports and a per-round proposal cap. Never adds a model turn or wake. Default
-   * off; stored only when on; read at startup.
+   * Project Brain active distillation: session closing rules, once-per-context closing check,
+   * task-completion hints, Swarm `Findings:` reports and a per-round proposal cap. Never adds a model
+   * turn or wake. Default on; stored only when off (`false`); read at startup.
    */
-  brainDistillation?: true;
+  brainDistillation?: false;
   /**
    * Project Brain maintenance (Stage C): models may propose adding evidence, revoking and rescoping
    * confirmed entries, and the person may link review entries and restore revoked ones. Default off;
@@ -48,8 +48,8 @@ export function normalizeOrchestrationSettings(
     ...(typeof raw.swarmAutoTeam === 'boolean' ? { swarmAutoTeam: raw.swarmAutoTeam } : {}),
     ...(raw.swarmAutoCleanup === false ? { swarmAutoCleanup: false as const } : {}),
     ...(raw.workstreamsEnabled === false ? { workstreamsEnabled: false as const } : {}),
-    ...(raw.brainChangeProposals === true ? { brainChangeProposals: true as const } : {}),
-    ...(raw.brainDistillation === true ? { brainDistillation: true as const } : {}),
+    ...(raw.brainChangeProposals === false ? { brainChangeProposals: false as const } : {}),
+    ...(raw.brainDistillation === false ? { brainDistillation: false as const } : {}),
     ...(raw.brainMaintenance === true ? { brainMaintenance: true as const } : {}),
   };
 }

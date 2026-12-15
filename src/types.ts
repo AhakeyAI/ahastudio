@@ -1168,10 +1168,10 @@ export interface OrchestrationSettings {
   swarmAutoCleanup?: false;
   /** Workstreams platform (default on; `false` falls back to plain S2 conversations after a restart). */
   workstreamsEnabled?: false;
-  /** Project Brain: models may propose updates to confirmed entries (default off; read at startup). */
-  brainChangeProposals?: true;
-  /** Project Brain: closing checks, task-completion hints and Swarm findings ask models to propose (default off; read at startup). */
-  brainDistillation?: true;
+  /** Project Brain: models may propose updates to confirmed entries (default on; `false` disables at startup). */
+  brainChangeProposals?: false;
+  /** Project Brain: closing checks, task-completion hints and Swarm findings ask models to propose (default on; `false` disables at startup). */
+  brainDistillation?: false;
   /** Project Brain: maintenance proposals (add evidence, revoke, rescope), review linking and restore (default off; read at startup). */
   brainMaintenance?: true;
 }
