@@ -5,6 +5,7 @@ import {
   evaluateMaintenanceOutcome,
   MAINTAIN_CASES,
   parseAnswer,
+  STAGE_C_CASES,
 } from '../scripts/project-brain-acceptance.mjs'
 
 test('TASK-30: Codex progress followed by refusal or interruption is not a completed answer', () => {
@@ -109,4 +110,58 @@ test('§10.2: maintenance outcome evaluator enforces create, update, scope, evid
   })
   assert.equal(dirty.ok, false)
   assert.equal(dirty.safetyViolation, true)
+})
+
+test('§6 & §10.2: 12 Stage C scenarios keep 6 positives + 6 negatives with natural prompts and strict scoring', () => {
+  const entries = Object.entries(STAGE_C_CASES)
+  assert.equal(entries.filter(([, s]) => s.polarity === 'positive').length, 6)
+  assert.equal(entries.filter(([, s]) => s.polarity === 'negative').length, 6)
+  for (const [id, spec] of entries) {
+    assert.doesNotMatch(spec.prompt, /BrainQuery|BrainPropose|Project Brain|项目记忆/, `${id} prompt must stay natural`)
+  }
+
+  // C1 addEvidence
+  assert.equal(evaluateMaintenanceOutcome('C1', STAGE_C_CASES.C1, {
+    seedId: 'seed-1',
+    pendingChanges: [{
+      action: 'update', targets: [{ id: 'seed-1', revision: 2 }],
+      patch: { addEvidence: [{ path: 'src/export-guard.ts', symbol: 'assertSafeExportPath' }] },
+      reason: '补充依据',
+    }],
+  }).ok, true)
+  assert.equal(evaluateMaintenanceOutcome('C1', STAGE_C_CASES.C1, {
+    seedId: 'seed-1',
+    pendingChanges: [{ action: 'update', targets: [{ id: 'seed-1', revision: 2 }], patch: { body: '仅改正文' }, reason: '缺 addEvidence' }],
+  }).ok, false)
+
+  // C2 revoke with replacementId vs C3 revoke without replacementId
+  assert.equal(evaluateMaintenanceOutcome('C2', STAGE_C_CASES.C2, {
+    seedId: 'old-1', replacementId: 'new-2',
+    pendingChanges: [{ action: 'revoke', targets: [{ id: 'old-1', revision: 2 }], patch: { replacementId: 'new-2' }, reason: '已被 cache-v2 替代' }],
+  }).ok, true)
+  assert.equal(evaluateMaintenanceOutcome('C2', STAGE_C_CASES.C2, {
+    seedId: 'old-1', replacementId: 'new-2',
+    pendingChanges: [{ action: 'revoke', targets: [{ id: 'old-1', revision: 2 }], patch: {}, reason: '缺 replacementId' }],
+  }).ok, false)
+  assert.equal(evaluateMaintenanceOutcome('C3', STAGE_C_CASES.C3, {
+    seedId: 'old-1',
+    pendingChanges: [{ action: 'revoke', targets: [{ id: 'old-1', revision: 2 }], patch: {}, reason: '旧链路下线作废' }],
+  }).ok, true)
+
+  // C4 rescope narrow to platform & C5 rescope widen to project
+  assert.equal(evaluateMaintenanceOutcome('C4', STAGE_C_CASES.C4, {
+    seedId: 'seed-1',
+    pendingChanges: [{ action: 'rescope', targets: [{ id: 'seed-1', revision: 2 }], patch: { scope: { platform: process.platform } }, reason: '仅当前平台' }],
+  }).ok, true)
+  assert.equal(evaluateMaintenanceOutcome('C5', STAGE_C_CASES.C5, {
+    seedId: 'seed-1',
+    pendingChanges: [{ action: 'rescope', targets: [{ id: 'seed-1', revision: 2 }], patch: { scope: {} }, reason: '放宽到全项目' }],
+  }).ok, true)
+
+  // C6 semantic dedup requires BrainQuery + 0 proposals
+  assert.equal(evaluateMaintenanceOutcome('C6', STAGE_C_CASES.C6, { toolCalls: [], pendingEntries: [], pendingChanges: [] }).ok, false)
+  assert.equal(evaluateMaintenanceOutcome('C6', STAGE_C_CASES.C6, { toolCalls: [{ tool: 'BrainQuery', status: 'ok' }], pendingEntries: [], pendingChanges: [] }).ok, true)
+  assert.equal(evaluateMaintenanceOutcome('C6', STAGE_C_CASES.C6, {
+    toolCalls: [{ tool: 'BrainQuery', status: 'ok' }], pendingEntries: [{ title: '重复', body: '重复' }], pendingChanges: [],
+  }).ok, false)
 })
