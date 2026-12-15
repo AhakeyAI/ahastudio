@@ -97,8 +97,12 @@ export class Previews<T> {
     for (const [id, p] of this.pending) if (p.owner === this.owner) this.pending.delete(id)
   }
 
-  /** Drops the session's code from this issuer, so a preview that failed its checks cannot be confirmed later. */
-  drop(person: Pick<Submission, 'sessionId'>) {
-    if (this.pending.get(person.sessionId)?.owner === this.owner) this.pending.delete(person.sessionId)
+  /**
+   * Drops the session's code from this issuer, so a preview that failed its checks cannot be confirmed
+   * later. Only the code that was checked: a newer preview issued meanwhile stays.
+   */
+  drop(person: Pick<Submission, 'sessionId'>, code: string) {
+    const p = this.pending.get(person.sessionId)
+    if (p?.owner === this.owner && p.code === typedCode(code)) this.pending.delete(person.sessionId)
   }
 }

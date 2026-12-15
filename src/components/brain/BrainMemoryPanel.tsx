@@ -2,7 +2,7 @@ import { useEffect, useState, type ReactNode } from 'react';
 import { ArrowLeft, Brain, Plus, Search, X } from 'lucide-react';
 import type { BrainAction, BrainOverviewChange, BrainOverviewItem, BrainTarget } from '../../types';
 import {
-  BRAIN_FILTERS, adoptLabel, approveCommand, changeAdoptable, changeHint, changePrefix, changeProposer, filterBrainChanges, isMaintenanceChange, linkCandidates, linkCommand, restoreAction, importCommand, ownPendingPreferences, brainUsageText, groupBrainItems, rejectCommand, rewriteCommand,
+  BRAIN_FILTERS, adoptLabel, approveCommand, changeAdoptable, changeHint, changePrefix, changeProposer, filterBrainChanges, isMaintenanceChange, linkCandidates, linkCommand, linkRisk, restoreAction, importCommand, ownPendingPreferences, brainUsageText, groupBrainItems, rejectCommand, rewriteCommand,
   defaultBrainFilter,
   filterBrainItems,
   proposeCommand,
@@ -199,6 +199,7 @@ function LinkCandidate({ item, candidates, run, busy, onOpen }: { item: BrainOve
     return () => clearTimeout(timer);
   }, [armed]);
   const candidate = candidates.find((row) => row.card.id === picked);
+  const risk = linkRisk(item, candidate);
   const link = () => {
     const built = linkCommand(item, candidate);
     if (!built.ok) return setError(built.error);
@@ -223,6 +224,7 @@ function LinkCandidate({ item, candidates, run, busy, onOpen }: { item: BrainOve
                   <span className="bmp-candidate-text">
                     <strong>{row.card.title}</strong>
                     <span>{row.card.refs[0]}{row.card.refs.length > 1 ? ` 等 ${row.card.refs.length} 条依据` : ''}</span>
+                    <span>范围 · {row.card.scope}{linkRisk(item, row) ? ' · 需预览码' : ''}</span>
                     <span>{row.proposedBy ? '模型提议 · ' + row.proposedBy : row.card.source} · {row.card.short}</span>
                   </span>
                 </label>
@@ -231,9 +233,10 @@ function LinkCandidate({ item, candidates, run, busy, onOpen }: { item: BrainOve
             ))}
           </ul>
           <small className="bmp-hint">仅本人可操作。所选候选的标题、正文和依据会成为这条记忆的新版本，候选随之关闭，原历史保留。宿主会先核对：原依据确实需复核，候选依据核验通过。</small>
+          {risk && <small className="bmp-hint bmp-link-risk" role="note">注意：{risk}。点击后先显示将写入的内容和预览码，核对后在上方输入预览码确认，不会一键生效。</small>}
           <div className="bmp-form-foot">
             <button type="button" className={armed ? 'is-armed' : 'is-primary'} disabled={busy || !candidate} onClick={link}>
-              {armed ? '确认更新' : '用所选候选更新'}
+              {armed ? (risk ? '确认预览' : '确认更新') : risk ? '预览后更新' : '用所选候选更新'}
             </button>
           </div>
         </>

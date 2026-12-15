@@ -22,14 +22,21 @@ export class PurgeJournal {
     const { id } = z.strictObject({ id: z.uuid() }).parse(JSON.parse(readFileSync(this.file, 'utf8')))
     const state = db.data
     const primary = join(this.dir, 'brain.json')
-    if (!existsSync(primary) || state.entries.some(e => e.id === id) || state.proposals.some(p => p.targets.some(t => t.id === id))) {
-      db.write({ ...state, revision: state.revision + 1, entries: state.entries.filter(e => e.id !== id),
-        proposals: state.proposals.filter(p => p.targets.every(t => t.id !== id)) }, { allowRetry: true })
+    // A revocation naming the purged entry as its replacement carries its ID too.
+    const mentions = (p: State['proposals'][number]) => p.targets.some(t => t.id === id) || p.patch?.replacementId === id
+    // A candidate restored from the purged entry names it in its source; keep only the short form.
+    const restoredFrom = 'restore ' + id
+    if (!existsSync(primary) || state.entries.some(e => e.id === id || e.sourceId === restoredFrom) || state.proposals.some(mentions)) {
+      db.write({ ...state, revision: state.revision + 1,
+        entries: state.entries.filter(e => e.id !== id).map(e => e.sourceId === restoredFrom ? { ...e, sourceId: 'restore ' + id.slice(0, 8) } : e),
+        proposals: state.proposals.filter(p => !mentions(p)) }, { allowRetry: true })
     }
     const clean = readFileSync(primary, 'utf8')
     const persisted: State = JSON.parse(clean)
+    // Every field that names the entry by ID. Free text in other entries may quote the ID; that is
+    // their content, not a reference, and must never keep the store locked in purge_pending.
     if (persisted.revision !== db.data.revision || persisted.projectId !== state.projectId ||
-        persisted.entries.some(e => e.id === id) || persisted.proposals?.some(p => p.targets.some(t => t.id === id))) {
+        persisted.entries.some(e => e.id === id || e.sourceId === restoredFrom) || persisted.proposals?.some(mentions)) {
       throw new Error('brain_purge_incomplete')
     }
     for (const replica of this.affected(id)) unlinkSync(replica)

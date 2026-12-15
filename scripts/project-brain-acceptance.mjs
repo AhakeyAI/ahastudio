@@ -499,7 +499,7 @@ async function runMaintainOnce(caseId, spec, enabled, runIndex) {
 
     const session = { id: 'session', cwd }
     const caller = { role: 'lobby', sessionId: session.id }
-    const distill = enabled ? new BrainDistillation() : undefined
+    const distill = enabled ? new BrainDistillation({ changes: true }) : undefined
     const brain = createBrainMcp({
       root, secrets, sessions: { list: () => [session] },
       swarm: { getMember: () => null, isSessionReadOnly: () => false },

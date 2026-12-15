@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { BrainStore, LINKED_REASON } from '../dist-electron/project-brain/store.js'
-import { decode, encode, migrations, USER_LAYER_ID } from '../dist-electron/project-brain/model.js'
+import { changeState, decode, encode, migrations, USER_LAYER_ID } from '../dist-electron/project-brain/model.js'
 import { BrainSnapshot } from '../dist-electron/project-brain/snapshot.js'
 import { normalizeOrchestrationSettings } from '../dist-electron/orchestration/orchestration-settings.js'
 import { BrainCommands } from '../dist-electron/project-brain/commands.js'
@@ -269,7 +269,7 @@ test('C3: revoke checks its replacement, needs a preview and is undone only by a
   assert.throws(() => b.restore(person(), { id: next, revision: 2 }), /brain_revoked_required/)
   const restored = b.restore(person(), { id, revision: 3 })
   const candidate = latest(b, restored)
-  assert.deepEqual([candidate.status, candidate.title, candidate.sourceType, candidate.sourceId], ['pending', 'Use pnpm', 'person', 'restore ' + id])
+  assert.deepEqual([candidate.status, candidate.title, candidate.sourceType, candidate.sourceId], ['pending', 'Use pnpm', 'person', 'restore ' + id.slice(0, 8)])
   assert.equal(b.history(id).length, 3)
   assert.equal(b.eligible({}).some(e => e.id === restored), false)
   assert.throws(() => open({ ...options, maintenance: false }).restore(person(), { id, revision: 3 }), /brain_maintenance_off/)
@@ -313,6 +313,126 @@ test('C5: linking a candidate revises the entry and settles the candidate in one
   assert.equal(settled.status, 'rejected')
   assert.ok(settled.reason.startsWith(LINKED_REASON + id.slice(0, 8)))
   assert.throws(() => b.linkCandidate(person(), { id, revision: 2, candidateId: candidate, candidateRevision: 2 }), /brain_stale/)
+})
+
+test('C5: a link that widens the reach or inherits a ranking applies only after a preview code bound to both entries', t => {
+  const { open, person } = fixture(t)
+  const b = open()
+  const wide = confirmed(b, person, 'Export folder', { evidenceRefs: [ref('old.ts', 'oldName')] })
+  const narrow = b.propose(draft('Main only', { evidenceRefs: [ref('new.ts', 'newName')], scope: { branch: 'main' } }), 'agent')
+  // The entry keeps its project-wide scope, so wording proposed for main alone would reach every branch.
+  assert.throws(() => b.linkCandidate(person(), { id: wide, revision: 2, candidateId: narrow, candidateRevision: 1 }), /brain_preview_required/)
+  assert.deepEqual([latest(b, wide).revision, latest(b, narrow).status], [2, 'pending'])
+  const { code, before } = b.preview(person(), { action: 'link', id: wide, revision: 2, candidateId: narrow, candidateRevision: 1 })
+  assert.deepEqual(before.map(e => e.id).sort(), [wide, narrow].sort())
+  assert.equal(latest(b, wide).revision, 2)
+  b.confirmOperation(person(), code)
+  assert.deepEqual([latest(b, wide).revision, latest(b, wide).title, latest(b, wide).scope], [3, 'Main only', {}])
+  assert.equal(latest(b, narrow).status, 'rejected')
+  assert.throws(() => b.confirmOperation(person(), code), /brain_preview_invalid/)
+
+  // Same scope, but the entry is a hard constraint: the candidate would inherit it.
+  const ranked = confirmed(b, person, 'Ranked rule', { evidenceRefs: [ref('old.ts', 'rule')], scope: { branch: 'main' } })
+  const rank = b.preview(person(), { action: 'rank', id: ranked, revision: 2, hardConstraint: true, alwaysOn: false, priority: 0 })
+  b.confirmOperation(person(), rank.code)
+  const next = b.propose(draft('Ranked rule, new wording', { evidenceRefs: [ref('new.ts', 'rule')], scope: { branch: 'main' } }), 'agent')
+  assert.throws(() => b.linkCandidate(person(), { id: ranked, revision: 3, candidateId: next, candidateRevision: 1 }), /brain_preview_required/)
+  assert.throws(() => b.preview(person(), { action: 'link', id: ranked, revision: 3, candidateId: next, candidateRevision: 2 }), /brain_stale/)
+  // Dropping a code that failed its checks never drops a newer one issued meanwhile.
+  const first = b.preview(person(), { action: 'link', id: ranked, revision: 3, candidateId: next, candidateRevision: 1 })
+  const second = b.preview(person(), { action: 'link', id: ranked, revision: 3, candidateId: next, candidateRevision: 1 })
+  b.dropPreview(person(), first.code)
+  // The candidate changes after the preview: the code no longer applies.
+  b.change(person(), { action: 'reject', id: next, revision: 1 })
+  assert.throws(() => b.confirmOperation(person(), second.code), /brain_stale/)
+  assert.deepEqual([latest(b, ranked).revision, latest(b, ranked).title], [3, 'Ranked rule'])
+  const last = b.propose(draft('Ranked rule, final wording', { evidenceRefs: [ref('new.ts', 'final')], scope: { branch: 'main' } }), 'agent')
+  const a = b.preview(person(), { action: 'link', id: ranked, revision: 3, candidateId: last, candidateRevision: 1 })
+  const c = b.preview(person(), { action: 'link', id: ranked, revision: 3, candidateId: last, candidateRevision: 1 })
+  b.dropPreview(person(), a.code)
+  b.confirmOperation(person(), c.code)
+  assert.deepEqual([latest(b, ranked).revision, latest(b, ranked).title, latest(b, ranked).hardConstraint], [4, 'Ranked rule, final wording', true])
+})
+
+test('C3: a revocation records the replacement revision it read and goes stale when the replacement moves', t => {
+  const { open, person } = fixture(t)
+  const b = open()
+  const id = confirmed(b, person, 'Use pnpm')
+  const next = confirmed(b, person, 'Use npm')
+  const pending = b.propose(draft('Use yarn'), 'agent')
+  assert.throws(() => b.proposeChange(change('revoke', id, 2, { replacementId: pending }), proposer, 5), /brain_replacement_invalid/)
+  assert.throws(() => b.proposeChange(change('revoke', id, 2, { replacementRevision: 2 }), proposer, 5), /brain_candidate_invalid/)
+  assert.throws(() => b.proposeChange(change('revoke', id, 2, { replacementId: next, replacementRevision: 1 }), proposer, 5), /brain_replacement_stale/)
+  const pid = b.proposeChange(change('revoke', id, 2, { replacementId: next }), proposer, 5).id
+  const filed = () => b.changes().find(c => c.proposal.proposalId === pid)
+  assert.deepEqual(filed().proposal.patch, { replacementId: next, replacementRevision: 2 })
+  assert.equal(b.proposeChange(change('revoke', id, 2, { replacementId: next }), proposer, 5).id, pid)
+  const { code } = b.preview(person(), { action: 'change', proposalId: pid, id, revision: 2 })
+  const proposal = filed().proposal
+  b.change(person(), { action: 'edit', id: next, revision: 2, body: 'Use npm, version 10' })
+  const view = changeState(proposal, [...b.history(id), ...b.history(next)], 1e6)
+  assert.deepEqual([view.state, view.why], ['stale', '替代条目已更新，请重新核对'])
+  assert.equal(filed().proposal.status, 'stale')
+  assert.throws(() => b.confirmOperation(person(), code), /brain_change_stale/)
+  assert.equal(latest(b, id).status, 'confirmed')
+  // The proposer can file again against the replacement's new revision.
+  const again = b.proposeChange(change('revoke', id, 2, { replacementId: next }), proposer, 5).id
+  assert.notEqual(again, pid)
+  assert.equal(b.changes().find(c => c.proposal.proposalId === again).proposal.patch.replacementRevision, 3)
+})
+
+test('C3: purging an entry whose ID other entries quote in free text completes and leaves the store ready', t => {
+  const { open, person, file } = fixture(t)
+  const b = open()
+  const a = confirmed(b, person, 'Use pnpm')
+  const other = confirmed(b, person, 'Lockfile rule')
+  const quoting = b.propose(draft('Duplicate note', { body: 'Duplicates entry ' + a }), 'agent')
+  b.proposeChange(change('update', other, 2, { title: 'Lockfile rule v2' }, { reason: 'Same idea as ' + a }), proposer, 5)
+  b.proposeChange(change('revoke', other, 2, { replacementId: a }), proposer, 5)
+  const { code } = b.preview(person(), { action: 'purge', id: a, revision: 2 })
+  b.confirmOperation(person(), code)
+  assert.equal(b.status, 'ready')
+  for (const path of [file, file + '.bak']) {
+    const state = disk(path)
+    assert.equal(state.entries.some(e => e.id === a || e.sourceId === 'restore ' + a), false, path)
+    assert.equal(state.proposals.some(p => p.targets.some(t => t.id === a) || p.patch?.replacementId === a), false, path)
+    // Other entries' own words stay as the person or model wrote them.
+    assert.ok(state.entries.some(e => e.id === quoting && e.body.includes(a)), path)
+    assert.ok(state.proposals.some(p => p.reason?.includes(a)), path)
+  }
+  assert.equal(existsSync(join(file, '..', 'purge.json')), false)
+  assert.equal(open().status, 'ready')
+})
+
+test('C5: linking a candidate that expires onto a longer-lived entry needs a preview', t => {
+  const { open, person } = fixture(t)
+  const b = open()
+  const forever = confirmed(b, person, 'Build flag', { evidenceRefs: [ref('old.ts', 'flag')] })
+  const brief = b.propose(draft('Build flag for now', { evidenceRefs: [ref('new.ts', 'flag')], expiresAt: 1e9 }), 'agent')
+  assert.throws(() => b.linkCandidate(person(), { id: forever, revision: 2, candidateId: brief, candidateRevision: 1 }), /brain_preview_required/)
+  const dated = confirmed(b, person, 'Release flag', { evidenceRefs: [ref('old.ts', 'release')], expiresAt: 1e9 })
+  const longer = b.propose(draft('Release flag renamed', { evidenceRefs: [ref('new.ts', 'release')], expiresAt: 2e9 }), 'agent')
+  assert.equal(b.linkCandidate(person(), { id: dated, revision: 2, candidateId: longer, candidateRevision: 1 }), 3)
+})
+
+test('C3: purging a replacement removes the revocations naming it, and restored candidates keep only a short source', t => {
+  const { open, person, file } = fixture(t)
+  const b = open()
+  const id = confirmed(b, person, 'Use pnpm')
+  const next = confirmed(b, person, 'Use npm')
+  b.proposeChange(change('revoke', id, 2, { replacementId: next }), proposer, 5)
+  const gone = confirmed(b, person, 'Old rule')
+  b.change(person(), { action: 'revoke', id: gone, revision: 2 })
+  const restored = b.restore(person(), { id: gone, revision: 3 })
+  assert.equal(latest(b, restored).sourceId, 'restore ' + gone.slice(0, 8))
+  for (const purged of [next, gone]) {
+    const { code } = b.preview(person(), { action: 'purge', id: purged, revision: latest(b, purged).revision })
+    b.confirmOperation(person(), code)
+    assert.equal(b.status, 'ready')
+    for (const path of [file, file + '.bak']) assert.equal(readFileSync(path, 'utf8').includes(purged), false, path)
+  }
+  assert.deepEqual(b.changes(), [])
+  assert.equal(latest(b, restored).status, 'pending')
 })
 
 test('C6: with maintenance turned off stored maintenance proposals stay visible and rejectable, never applied', t => {
@@ -359,7 +479,7 @@ async function commandSetup(t, { maintenance = true } = {}) {
   }
   const file = (action, id, patch, extra = {}) => store.proposeChange({ action, target: { id, revision: latest(store, id).revision }, patch,
     reason: '代码已经变了', basis: 'code_fact', ...extra }, { key: 'agent:session:m', label: '对话模型' }, 5).id
-  return { dir, cwd, root, head, store, add, file, run: main.run, overview: main.overview, commands, options, invalidations }
+  return { dir, cwd, root, head, store, host, add, file, run: main.run, overview: main.overview, commands, options, invalidations }
 }
 
 test('C2: /brain approve of added evidence shows a preview; confirm checks the evidence again', async t => {
@@ -494,6 +614,59 @@ test('C5: /brain link replaces only an entry whose evidence says review; unknown
   assert.ok(h.invalidations.some(change => change.id === stale))
 })
 
+test('C5: /brain link previews a wider reach, and confirm checks both entries again', async t => {
+  const h = await commandSetup(t)
+  const stale = h.add('导出函数', { evidenceRefs: [{ commit: h.head, path: 'b.ts', symbol: 'oldName' }] })
+  writeFileSync(join(h.cwd, 'b.ts'), 'export function newName() {}\n')
+  git(h.cwd, 'commit', '-qam', 'rename')
+  const head = git(h.cwd, 'rev-parse', 'HEAD')
+  const candidate = h.store.propose(draft('导出函数改名', { evidenceRefs: [{ commit: head, path: 'b.ts', symbol: 'newName' }], scope: { branch: 'main' } }), 'agent:session:m')
+  const panel = await h.overview()
+  assert.match(panel.items.find(row => row.card.id === stale).linkRisks[candidate], /范围变宽/)
+  const shown = await h.run(`link ${stale} ${candidate}`)
+  assert.match(shown.confirm, /^[A-Z0-9]{6}$/)
+  assert.match(shown.text, /范围变宽[\s\S]*新增覆盖/)
+  assert.match(shown.notice, /预览/)
+  assert.equal(latest(h.store, stale).revision, 2)
+  // The old symbol is back: the entry no longer needs review, so the code is refused and used up.
+  writeFileSync(join(h.cwd, 'b.ts'), 'export function oldName() {}\nexport function newName() {}\n')
+  await assert.rejects(h.run('confirm ' + shown.confirm), /brain_link_not_review/)
+  writeFileSync(join(h.cwd, 'b.ts'), 'export function newName() {}\n')
+  await assert.rejects(h.run('confirm ' + shown.confirm), /brain_preview_invalid/)
+  assert.deepEqual([latest(h.store, stale).revision, latest(h.store, candidate).status], [2, 'pending'])
+  const again = await h.run(`link ${stale} ${candidate}`)
+  const done = await h.run('confirm ' + again.confirm)
+  assert.match(done.notice, /已更新需复核/)
+  const entry = latest(h.store, stale)
+  assert.deepEqual([entry.revision, entry.title, entry.scope], [3, '导出函数改名', {}])
+  assert.equal(latest(h.store, candidate).status, 'rejected')
+  assert.ok(h.invalidations.some(change => change.id === stale))
+})
+
+test('C3: /brain approve and confirm of a revocation check the replacement again', async t => {
+  const h = await commandSetup(t)
+  const id = h.add('用 pnpm 安装')
+  const next = h.add('用 npm 安装', { evidenceRefs: [{ commit: h.head, path: 'a.ts', symbol: 'auto' }] })
+  const pid = h.file('revoke', id, { replacementId: next })
+  writeFileSync(join(h.cwd, 'a.ts'), 'export const manual = true\n')
+  await assert.rejects(h.run('approve ' + pid), /brain_replacement_evidence/)
+  writeFileSync(join(h.cwd, 'a.ts'), 'export const auto = true\n')
+  const preview = await h.run('approve ' + pid)
+  assert.ok(preview.confirm)
+  // The replacement's evidence fails after the preview: the code is refused and used up.
+  writeFileSync(join(h.cwd, 'a.ts'), 'export const manual = true\n')
+  await assert.rejects(h.run('confirm ' + preview.confirm), /brain_replacement_evidence/)
+  writeFileSync(join(h.cwd, 'a.ts'), 'export const auto = true\n')
+  await assert.rejects(h.run('confirm ' + preview.confirm), /brain_preview_invalid/)
+  assert.equal(latest(h.store, id).status, 'confirmed')
+  // The replacement gets a new revision after the preview: confirming no longer revokes anything.
+  const again = await h.run('approve ' + pid)
+  h.store.change(h.host(), { action: 'edit', id: next, revision: 2, body: '用 npm 10 安装' })
+  await assert.rejects(h.run('confirm ' + again.confirm), /brain_replacement_evidence|brain_change_stale/)
+  await assert.rejects(h.run('confirm ' + again.confirm), /brain_preview_invalid/)
+  assert.equal(latest(h.store, id).status, 'confirmed')
+})
+
 test('C6: with maintenance off the panel shows stored maintenance proposals as view or reject only', async t => {
   const h = await commandSetup(t)
   const id = h.add('导出目录')
@@ -552,7 +725,7 @@ async function mcpSetup(t, { changes = true, maintenance = true } = {}) {
     store.change(host(), { action: 'approve', id, revision: 1 })
     return id
   }
-  return { cwd, head, store, add, client, lobby: client('swarm', 'lobby') }
+  return { cwd, head, store, host, add, client, lobby: client('swarm', 'lobby') }
 }
 const idea = (title, body, extra = {}) => ({ kind: 'decision', title, body, ...extra })
 
@@ -635,4 +808,36 @@ test('C1: a create reply lists related confirmed entries the proposer may read, 
   const off = await mcpSetup(t, { maintenance: false })
   off.add('依赖安装用 pnpm', '安装依赖一律用 pnpm 不要用 npm')
   assert.equal((await off.lobby.call('BrainPropose', idea('不要用 pnpm 安装依赖', '安装依赖改用 npm 不再用 pnpm'))).related, undefined)
+})
+
+test('C3: BrainPropose revoke records the replacement revision and refuses a replacement it cannot verify', async t => {
+  const h = await mcpSetup(t)
+  const id = h.add('导出目录', '按项目分目录')
+  const good = h.add('导出目录按任务', '按任务分目录', { evidenceRefs: [{ commit: h.head, path: 'a.ts', symbol: 'auto' }] })
+  const broken = h.add('导出目录旧规则', '旧的目录规则', { evidenceRefs: [{ commit: h.head, path: 'a.ts', symbol: 'missingSymbol' }] })
+  const pending = h.store.propose({ kind: 'decision', title: '导出目录草稿', body: '草稿', scope: {}, tags: [], evidenceRefs: [], sourceType: 'task', sourceId: 'draft' }, 'agent:x')
+  const call = replacementId => h.lobby.call('BrainPropose', { action: 'revoke', target: { id, revision: 2 }, reason: '已被替代', basis: 'code_fact', replacementId })
+  assert.equal((await call(broken)).status, 'evidence')
+  assert.equal((await call(pending)).status, 'invalid')
+  assert.deepEqual(h.store.changes(), [])
+  assert.equal((await call(good)).status, 'pending')
+  assert.deepEqual(h.store.changes().at(-1).proposal.patch, { replacementId: good, replacementRevision: 2 })
+})
+
+test('C1: related entries are read again after the evidence checks; one revoked meanwhile is left out', async t => {
+  const h = await mcpSetup(t)
+  const near = h.add('依赖安装用 pnpm', '安装依赖一律用 pnpm 不要用 npm', { evidenceRefs: [{ commit: h.head, path: 'a.ts', symbol: 'auto' }] })
+  const propose = h.store.propose.bind(h.store)
+  let revoked = false
+  // Revoke the related entry while the reply is still checking evidence.
+  h.store.propose = (...args) => {
+    const id = propose(...args)
+    setImmediate(() => { h.store.change(h.host(), { action: 'revoke', id: near, revision: 2 }); revoked = true })
+    return id
+  }
+  const reply = await h.lobby.call('BrainPropose', idea('不要用 pnpm 安装依赖', '安装依赖改用 npm 不再用 pnpm'))
+  assert.equal(reply.status, 'pending')
+  assert.ok(revoked)
+  assert.equal(latest(h.store, near).status, 'revoked')
+  assert.equal((reply.related ?? []).some(row => row.id === near), false)
 })
