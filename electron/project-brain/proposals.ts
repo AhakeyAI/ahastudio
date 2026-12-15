@@ -226,7 +226,15 @@ export class BrainProposals {
       }
       out.push({ id: entry.id, revision: entry.revision, kind: entry.kind, title: entry.title })
     }
-    return out
+    // The checks above awaited: keep only rows that are still confirmed, at the revision checked, and visible now.
+    if (store.status !== 'ready') return []
+    const now = visibleTo(session, branch, true, this.options.clock ?? Date.now)
+    const live = new Map(store.reviewList().map(e => [e.id, e]))
+    return out.filter(row => {
+      const e = live.get(row.id)
+      if (!e || e.status !== 'confirmed' || e.revision !== row.revision || !now(e)) return false
+      try { assertClean(e, secrets); return true } catch { return false }
+    })
   }
 
   // Checked right before the synchronous write, so concurrent calls cannot both pass the last slot.
@@ -322,15 +330,31 @@ export class BrainProposals {
       if (!scope) return reply('invalid', args.scope === 'branch' ? '当前不在任何分支上，不能按分支限定。' : '当前会话没有关联任务，不能按任务限定。')
       patch = { scope }
     } else {
+      patch = {}
       if (args.replacementId) {
         const replacement = store.reviewList().find(e => e.id === args.replacementId)
         let clean = true
         try { assertClean(replacement, secrets) } catch { clean = false }
-        if (!replacement || !clean || replacement.id === target.id || !visible(replacement)) {
+        if (!replacement || !clean || replacement.id === target.id || replacement.status !== 'confirmed' ||
+            !visible(replacement) || !readsWhole(replacement)) {
           return reply('invalid', 'replacementId 必须是你能用 BrainQuery 读到的另一条已确认记忆。')
         }
+        if (replacement.evidenceRefs.length) {
+          // A replacement whose evidence no longer holds is no reason to drop the entry it would replace.
+          const facts = replacement.evidenceRefs.some(ref => ref.task) ? await this.tasks(session, repo.commonDir) : []
+          const checked = await checkEntry(root, replacement, facts, { signal: AbortSignal.timeout(5000), head: await resolveHead(root) })
+            .catch(() => ({ state: 'unknown' as const, issue: undefined }))
+          if (checked.state !== 'verified') {
+            return reply('evidence', '替代条目的依据当前无法核验' + (checked.issue ? '（' + checked.issue + '）' : '') + '，不要提交撤销；请提醒本人复核。')
+          }
+        }
+        const fresh = store.reviewList().find(e => e.id === replacement.id)
+        if (!fresh || fresh.revision !== replacement.revision || fresh.status !== 'confirmed') {
+          return reply('stale', '替代条目刚刚更新，请用 BrainQuery 重新读取后再决定是否提交。')
+        }
+        // The store refuses the proposal if the replacement moves past this revision before it is written.
+        patch = { replacementId: replacement.id, replacementRevision: replacement.revision }
       }
-      patch = args.replacementId ? { replacementId: args.replacementId } : {}
     }
     if (!isDeepStrictEqual(resolve(), session) || store.status !== 'ready') return reply('unavailable', '会话或项目已变化，请重新提交。')
     const taught = this.teacher(store, target)
@@ -351,6 +375,7 @@ export class BrainProposals {
       if (code === 'brain_missing') return missing
       if (code === 'brain_too_many_refs') return taught('invalid', `新增后依据将超过 ${MAX_ENTRY_REFS} 条，请只补充最关键的依据。`)
       if (code === 'brain_replacement_invalid') return taught('invalid', 'replacementId 必须是你能用 BrainQuery 读到的另一条已确认记忆。')
+      if (code === 'brain_replacement_stale') return taught('stale', '替代条目刚刚更新，请用 BrainQuery 重新读取后再决定是否提交。')
       const status = changeNotice[code]
       if (status === 'limit') {
         return taught('limit', code === 'brain_proposer_limit' ? `你已有 ${PROPOSALS_PER_PROPOSER} 条候选或修改建议在等待本人审核。请等本人处理后再提交新的。`

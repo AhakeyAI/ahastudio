@@ -24,7 +24,7 @@ import { normalizeOrchestrationSettings } from '../dist-electron/orchestration/o
 const bytes = s => Buffer.byteLength(s)
 
 test('distillation bookkeeping: one closing check per context, one hint per task round, a bounded proposal round', () => {
-  const d = new BrainDistillation()
+  const d = new BrainDistillation({ changes: true })
   assert.equal(d.closingNote('s'), BRAIN_CLOSING_NOTE)
   assert.equal(d.closingNote('s'), BRAIN_CLOSING_NOTE, 'offering is not giving: a turn the provider refused may carry it again')
   d.closingGiven('s')
@@ -77,6 +77,23 @@ test('distillation bookkeeping: one closing check per context, one hint per task
   for (let i = 0; i < 5000; i++) d.closingGiven('bulk-' + i)
   assert.equal(d.closingNote('bulk-4999'), '')
   assert.equal(d.closingNote('s'), BRAIN_CLOSING_NOTE, 'forgotten after many conversations: one repeat at worst')
+})
+
+test('distillation hints never mention update while change proposals are off', () => {
+  const off = new BrainDistillation()
+  const explicit = new BrainDistillation({ changes: false })
+  for (const d of [off, explicit]) {
+    assert.doesNotMatch(d.sessionInstructions, /"update"/)
+    for (const note of [d.closingNote('s'), d.taskDone('ws', 'TASK-1', { hint: true })]) {
+      assert.ok(note.length > 0)
+      assert.doesNotMatch(note, /update/i)
+    }
+  }
+  const on = new BrainDistillation({ changes: true })
+  assert.equal(on.sessionInstructions, BRAIN_SESSION_INSTRUCTIONS)
+  assert.match(on.sessionInstructions, /action "update"/)
+  assert.match(on.closingNote('s'), /update 旧条目/)
+  assert.match(on.taskDone('ws', 'TASK-1', { hint: true }), /update/)
 })
 
 test('settings: brainDistillation is stored only when explicitly on', () => {
@@ -164,7 +181,7 @@ test('Direct: the closing check rides one person turn per context, and switching
     await h.turn('新线程第一条', 100, { freshContext: true })
     await h.turn('新线程第二条', 120)
   }
-  const distill = new BrainDistillation()
+  const distill = new BrainDistillation({ changes: true })
   const on = sessions(t, dir, cwd, 'on', { brainMcp: () => true, brainDistill: distill })
   const off = sessions(t, dir, cwd, 'off', { brainMcp: () => true })
   await script(on)
@@ -209,7 +226,7 @@ test('Direct: the closing check rides one person turn per context, and switching
   assert.equal(on.messages.length, settled + 1)
 
   // A refused first turn keeps the check for the next attempt; unknown acceptance on a rejoined thread does not re-send; without the tool there is nothing to ask.
-  const refused = sessions(t, dir, cwd, 'refused', { brainMcp: () => true, brainDistill: new BrainDistillation() })
+  const refused = sessions(t, dir, cwd, 'refused', { brainMcp: () => true, brainDistill: new BrainDistillation({ changes: true }) })
   await refused.start()
   refused.driver.refuse = true
   assert.notEqual((await refused.turn('被拒收的消息')).status, 'accepted')
@@ -228,7 +245,7 @@ test('Direct: the closing check rides one person turn per context, and switching
   refused.driver.unknown = false
   assert.equal((await refused.turn('恢复后不重发压缩前提示', 680)).status, 'accepted')
   assert.equal(refused.messages.at(-1), '恢复后不重发压缩前提示')
-  const bare = sessions(t, dir, cwd, 'bare', { brainDistill: new BrainDistillation() })
+  const bare = sessions(t, dir, cwd, 'bare', { brainDistill: new BrainDistillation({ changes: true }) })
   await bare.start()
   assert.equal(bare.instructions[0], undefined, 'no developer distillation instructions when BrainPropose is not mounted')
   await bare.turn('第一条消息内容')
@@ -272,7 +289,7 @@ test('Workstream over the real MCP server: the Orchestrator gets the done receip
     await delay(2_500)
     return { notes: replies.map(r => r.brainNote ?? null), agentNotes: log.map(r => r.brainNote ?? null), wakes: [...wakes], status: replies.map(r => r.task.status) }
   }
-  const on = await run(new BrainDistillation())
+  const on = await run(new BrainDistillation({ changes: true }))
   const off = await run(undefined)
   assert.deepEqual(on.status, off.status)
   assert.deepEqual(off.notes, [null, null, null, null, null])
@@ -326,7 +343,7 @@ test('BrainPropose: with distillation on the host caps proposals per round and p
     brain.attachWriter(new BrainProjects(root, options))
     return brain
   }
-  const distill = new BrainDistillation()
+  const distill = new BrainDistillation({ changes: true })
   const brain = make(distill)
   server.mount(brain.extend(swarmControlMount(swarm)))
   server.mount(brain.extend(workstreamControlMount(ws)))

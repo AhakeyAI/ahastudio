@@ -521,6 +521,8 @@ export interface BrainOverviewItem {
     alwaysOn: boolean;
     priority: number;
   };
+  /** On a review entry: why adopting a candidate (by id) needs a preview code first. */
+  linkRisks?: Record<string, string>;
 }
 /** A waiting change proposal; a stale one stays listed until the next write settles it. */
 export interface BrainOverviewChange { change: BrainChangeCard; actions: BrainAction[] }

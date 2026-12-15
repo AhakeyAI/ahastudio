@@ -7,7 +7,7 @@ import { type BrainOptions, type Submission } from './authority.js'
 import { card, changeCard, closestAction, editActions, rankArgs, refLabel, rememberParts, scopeArgs, scopeChange, scopeText, statusName,
   type BrainAction, type BrainCard, type BrainChangeCard, type BrainPick } from './cards.js'
 import { captureBaseline, collectSeeds, resolveHead, verifyEvidence, type EvidenceResult, type TaskFact } from './evidence.js'
-import { addedRefs, applies, assertClean, narrows, platformName, USER_LAYER_ID, type Entry, type HighImpact, type Scope } from './model.js'
+import { addedRefs, applies, assertClean, linkHighImpact, narrows, platformName, USER_LAYER_ID, type Entry, type HighImpact, type Scope } from './model.js'
 import { BrainProjects } from './projects.js'
 import { fingerprint } from './snapshot.js'
 import { isMaintenance, type BrainStore, type ChangeView } from './store.js'
@@ -47,6 +47,11 @@ export interface BrainOverviewItem {
     alwaysOn: boolean
     priority: number
   }
+  /**
+   * On a review entry: why adopting a listed candidate needs a preview code (a wider reach or an inherited
+   * ranking), keyed by candidate id. Candidates without an entry here are adopted after one click.
+   */
+  linkRisks?: Record<string, string>
 }
 /** A waiting change proposal in the memory panel. Stale ones stay listed until the next write settles them. */
 export interface BrainOverviewChange { change: BrainChangeCard; actions: BrainAction[] }
@@ -312,6 +317,20 @@ function changeActions(c: BrainChangeCard, maintenance = true): BrainAction[] {
   ]
 }
 
+/** What adopting `candidate` onto `target` changes beyond its wording, when that needs a preview code. */
+function linkNotes(target: Entry, candidate: Entry): string[] {
+  const impact = linkHighImpact(target, candidate)
+  if (!impact.required) return []
+  const reach = scopeChange(candidate.scope, target.scope, impact.widens)
+  return [
+    ...(impact.widens ? ['范围变宽 · 候选原范围「' + reach.before + '」，并入后按目标的「' + reach.after + '」生效',
+      ...(reach.gained.length ? ['新增覆盖 · ' + reach.gained.join('、')] : []),
+      ...(reach.lost.length ? ['不再覆盖 · ' + reach.lost.join('、')] : [])] : []),
+    ...(impact.elevated ? ['将继承目标的设置 · ' + [target.hardConstraint && '硬约束', target.alwaysOn && '常驻',
+      target.priority > 0 && '优先级 ' + target.priority].filter(Boolean).join(' · ')] : []),
+  ]
+}
+
 const offNote = (c: BrainChangeCard): BrainChangeCard => ({ ...c, note: '维护功能已关闭：可以查看或驳回，暂不能采纳' })
 
 function safeReceipt(receipt: BrainReceipt, options: BrainOptions) {
@@ -421,6 +440,14 @@ export class BrainCommands {
     const facts = await this.tasks(session, repo.commonDir)
     const head = await resolveHead(repo.rootPath)
     const items: BrainOverviewItem[] = []
+    const linkable = all.filter(e => e.status === 'pending' && !e.batchId && e.evidenceRefs.length)
+    const risks = (target: Entry) => {
+      const found = Object.fromEntries(linkable.flatMap(c => {
+        const notes = c.id === target.id ? [] : linkNotes(target, c)
+        return notes.length ? [[c.id, notes.join('；')]] : []
+      }))
+      return Object.keys(found).length ? { linkRisks: found } : {}
+    }
     // Entries of the person's own layer are counted under the project that carried them.
     this.usage?.prune(store.id, new Set([...all.map(e => e.id), ...everywhere.map(item => item.card.id)]))
     for (const e of all.slice(-OVERVIEW_LIMIT).reverse()) {
@@ -442,6 +469,7 @@ export class BrainCommands {
             ...(e.scope.task ? { task: e.scope.task.split('/').at(-1)! } : {}) },
           hardConstraint: e.hardConstraint, alwaysOn: e.alwaysOn, priority: e.priority,
         } } : {}),
+        ...(projects.maintenance && e.status === 'confirmed' && evidence?.state === 'review' ? risks(e) : {}),
       })
     }
     const changes: BrainOverviewChange[] = []
@@ -605,6 +633,27 @@ export class BrainCommands {
       const refs = [...t.evidenceRefs, ...(c.proposal.patch ? addedRefs(c.proposal.patch, t) : [])]
       return refs.length ? verifyEvidence(repo.rootPath!, { ...t, evidenceRefs: refs }, await tasks()) : undefined
     }
+    // The replacement a revocation names must still be the confirmed revision the proposer read, with evidence that holds.
+    const checkReplacement = async (c: ChangeView) => {
+      const patch = c.proposal.patch
+      if (c.proposal.action !== 'revoke' || !patch?.replacementId) return
+      const r = store.history(patch.replacementId).at(-1)
+      const now = (this.options.clock ?? Date.now)()
+      if (!r || r.status !== 'confirmed' || (r.expiresAt !== undefined && r.expiresAt <= now) ||
+          (patch.replacementRevision !== undefined && r.revision !== patch.replacementRevision)) throw new Error('brain_replacement_evidence')
+      if (r.evidenceRefs.length && (await verifyEvidence(repo.rootPath!, r, await tasks())).state !== 'verified') {
+        throw new Error('brain_replacement_evidence')
+      }
+    }
+    // Only an entry whose evidence now says "review" can be relinked. "unknown" is never grounds to replace it.
+    const checkLink = async (e: Entry, candidate: Entry) => {
+      const facts = await tasks()
+      const head = await resolveHead(repo.rootPath!)
+      const [was, next] = await Promise.all([verifyEvidence(repo.rootPath!, e, facts, { head }), verifyEvidence(repo.rootPath!, candidate, facts, { head })])
+      if (was.state === 'unknown') throw new Error('brain_link_unknown')
+      if (was.state !== 'review') throw new Error('brain_link_not_review')
+      if (next.state !== 'verified') throw new Error('brain_link_evidence')
+    }
     const maintenance = projects.maintenance
     const showChange = async (id: string) => {
       const c = store.changes().find(row => row.proposal.proposalId === id)!
@@ -755,7 +804,8 @@ export class BrainCommands {
       const message = op.action === 'batch' ? '批准勾选项，其余全部驳回' :
         op.action === 'approveOwn' ? '批准以下 ' + op.ids.length + ' 条你自己写的或导入的偏好，批准后对所有项目生效' :
         op.action === 'purge' ? '永久清除该条目、历史与相关备份' :
-        op.action === 'recover' ? '恢复隔离的备份，可能缺少撤销记录' : '更新条目设置'
+        op.action === 'recover' ? '恢复隔离的备份，可能缺少撤销记录' :
+        op.action === 'link' ? '用候选 ' + short(op.candidateId) + ' 的内容更新 ' + short(op.id) + '，候选随后关闭' : '更新条目设置'
       const rows = p.before.map(e => {
         const decision = op.action === 'batch' ? (op.selected.includes(e.id) ? '【批准】' : '【驳回】') : ''
         return decision + ('title' in e ? summary(e as Entry, short) : short(e.id) + ' · ' + JSON.stringify(e.scope))
@@ -770,6 +820,25 @@ export class BrainCommands {
       let confirmed: HighImpact
       let previewed: HighImpact | undefined
       try { previewed = store.previewed(user, args) } catch { /* confirmOperation reports the same failure. */ }
+      if (previewed?.action === 'link') {
+        const op = previewed
+        const recheck = async () => {
+          const e = store.history(op.id).at(-1)
+          const candidate = store.history(op.candidateId).at(-1)
+          if (!e || !candidate) throw new Error('brain_missing')
+          if (e.revision !== op.revision || candidate.revision !== op.candidateRevision) throw new Error('brain_stale')
+          await checkLink(e, candidate)
+        }
+        try {
+          await recheck()
+          await ensureBound()
+          await recheck()
+        } catch (error) {
+          // A code whose entries no longer qualify is used up: the person previews again.
+          if (error instanceof Error && error.message !== 'brain_context_changed') store.dropPreview(user, args)
+          throw error
+        }
+      }
       if (previewed?.action === 'change') {
         // Evidence is checked again at confirmation: the files may have moved since the preview.
         const proposalId = previewed.proposalId
@@ -778,6 +847,7 @@ export class BrainCommands {
           if (!c) throw new Error('brain_missing')
           const result = await targetEvidence(c)
           if (result && result.state !== 'verified') throw new Error('brain_change_evidence')
+          await checkReplacement(c)
         }
         try {
           await checkEvidence()
@@ -785,7 +855,7 @@ export class BrainCommands {
           await checkEvidence()
         } catch (error) {
           // A code whose evidence no longer holds is used up: the person previews again.
-          if (error instanceof Error && (error.message === 'brain_change_evidence' || error.message === 'brain_missing')) store.dropPreview(user)
+          if (error instanceof Error && ['brain_change_evidence', 'brain_replacement_evidence', 'brain_missing'].includes(error.message)) store.dropPreview(user, args)
           throw error
         }
       }
@@ -796,6 +866,14 @@ export class BrainCommands {
         throw error
       }
       if (confirmed.action === 'approveOwn') return receipt('已批准 ' + confirmed.ids.length + ' 条全局偏好，从下一轮对话起生效。')
+      if (confirmed.action === 'link') {
+        const latest = store.history(confirmed.id).at(-1)
+        const short = names()
+        return receipt('已用候选 ' + short(confirmed.candidateId) + ' 更新 ' + short(confirmed.id) + '@r' + (confirmed.revision + 1), {
+          notice: '已更新需复核的条目 · 候选已并入，原历史保留', actions: [showAction(confirmed.id)],
+          ...(latest ? { card: card(latest, short) } : {}), ...invalidate({ projectId: store.id, id: confirmed.id }),
+        })
+      }
       if (confirmed.action === 'change') {
         const latest = store.history(confirmed.id).at(-1)
         const short = names()
@@ -883,6 +961,7 @@ export class BrainCommands {
       const checkEvidence = async () => {
         const result = await targetEvidence(c)
         if (result && result.state !== 'verified') throw new Error('brain_change_evidence')
+        await checkReplacement(c)
       }
       if (c.proposal.action !== 'update' && text) return usage()
       await checkEvidence()
@@ -934,18 +1013,15 @@ export class BrainCommands {
       if (e.status !== 'confirmed') throw new Error('brain_confirmed_required')
       if (candidate.status !== 'pending' || candidate.batchId) throw new Error('brain_pending_required')
       if (!candidate.evidenceRefs.length) throw new Error('brain_link_evidence')
-      // Only an entry whose evidence now says "review" can be relinked. "unknown" is never grounds to replace it.
-      const check = async () => {
-        const facts = await tasks()
-        const head = await resolveHead(repo.rootPath!)
-        const [was, next] = await Promise.all([verifyEvidence(repo.rootPath!, e, facts, { head }), verifyEvidence(repo.rootPath!, candidate, facts, { head })])
-        if (was.state === 'unknown') throw new Error('brain_link_unknown')
-        if (was.state !== 'review') throw new Error('brain_link_not_review')
-        if (next.state !== 'verified') throw new Error('brain_link_evidence')
-      }
-      await check()
+      await checkLink(e, candidate)
       await ensureBound()
-      await check()
+      await checkLink(e, candidate)
+      const notes = linkNotes(e, candidate)
+      if (notes.length) {
+        // The candidate's wording would reach further, or carry a ranking it never had: show it, then a code.
+        const shown = preview({ action: 'link', id: e.id, revision: e.revision, candidateId: candidate.id, candidateRevision: candidate.revision }, notes.join('\n'))
+        return { ...shown, notice: '预览 · ' + notes[0] + ' · 核对后输入 /brain confirm <预览码>，确认时会再次核验依据' }
+      }
       const revision = store.linkCandidate(user, { id: e.id, revision: e.revision, candidateId: candidate.id, candidateRevision: candidate.revision })
       const latest = store.history(e.id).at(-1)
       const short = names()

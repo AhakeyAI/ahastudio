@@ -96,6 +96,8 @@ export const storedPatch = z.strictObject({
   addEvidence: z.array(evidence.omit({ digest: true })).min(1).max(MAX_ADDED_REFS).optional(),
   scope: scope.optional(),
   replacementId: uuid.optional(),
+  /** The replacement revision the proposer read; a later revision of it makes the revocation stale. */
+  replacementRevision: revision.optional(),
 })
 export type ChangePatch = z.infer<typeof storedPatch>
 export function patchFits(action: typeof CHANGE_ACTIONS[number], patch: ChangePatch) {
@@ -104,7 +106,8 @@ export function patchFits(action: typeof CHANGE_ACTIONS[number], patch: ChangePa
     return keys.length > 0 && keys.every(key => key === 'title' || key === 'body' || key === 'addEvidence')
   }
   if (action === 'rescope') return keys.length === 1 && keys[0] === 'scope'
-  return keys.every(key => key === 'replacementId')
+  return keys.every(key => key === 'replacementId' || key === 'replacementRevision') &&
+    (patch.replacementRevision === undefined || patch.replacementId !== undefined)
 }
 /** References compare by what they point at; a baseline digest is not part of it. */
 export const refKey = (ref: Pick<Entry['evidenceRefs'][number], 'commit' | 'path' | 'symbol' | 'task'>) =>
@@ -204,6 +207,8 @@ export const highImpact = z.discriminatedUnion('action', [
   // Applying one change proposal whose effect needs a second look: added evidence, a revocation, or
   // a scope that widens or crosses. `title`/`body` are the person's final wording of an update.
   target.extend({ action: z.literal('change'), proposalId: uuid, title: label.optional(), body: body.optional() }),
+  // Adopting a pending candidate onto a review entry when the entry's scope would widen or it carries a ranking.
+  target.extend({ action: z.literal('link'), candidateId: uuid, candidateRevision: revision }),
 ])
 export type Change = z.infer<typeof change>
 export type HighImpact = z.infer<typeof highImpact>
@@ -320,8 +325,11 @@ function settled(action: ChangeProposal['action'], patch: ChangePatch, target: E
   if (action === 'revoke') {
     if (!patch.replacementId) return undefined
     const replacement = entries.find(e => e.id === patch.replacementId && e.status !== 'superseded')
-    return replacement && replacement.status === 'confirmed' && !(replacement.expiresAt !== undefined && replacement.expiresAt <= now)
-      ? undefined : '替代条目已不再生效'
+    if (!replacement || replacement.status !== 'confirmed' || (replacement.expiresAt !== undefined && replacement.expiresAt <= now)) {
+      return '替代条目已不再生效'
+    }
+    return patch.replacementRevision !== undefined && replacement.revision !== patch.replacementRevision
+      ? '替代条目已更新，请重新核对' : undefined
   }
   const added = addedRefs(patch, target)
   if (target.evidenceRefs.length + added.length > MAX_ENTRY_REFS) return '依据总数将超过 ' + MAX_ENTRY_REFS + ' 条'
@@ -332,3 +340,14 @@ function settled(action: ChangeProposal['action'], patch: ChangePatch, target: E
 
 /** A scope change that only narrows: every session the new scope covers, the old one covered too. */
 export const narrows = (from: Scope, to: Scope) => applies(from, to)
+
+/**
+ * Why adopting `candidate` onto `target` needs a typed preview code. The target keeps its own scope and
+ * ranking, so the candidate's wording would reach sessions its own scope never covered, or inherit a hard
+ * constraint, always-on or priority the person never set for it.
+ */
+export function linkHighImpact(target: Pick<Entry, 'scope' | 'hardConstraint' | 'alwaysOn' | 'priority'>, candidate: Pick<Entry, 'scope'>) {
+  const widens = !narrows(candidate.scope, target.scope)
+  const elevated = target.hardConstraint || target.alwaysOn || target.priority > 0
+  return { widens, elevated, required: widens || elevated }
+}

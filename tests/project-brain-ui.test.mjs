@@ -446,6 +446,11 @@ test('C-ui: linking a candidate and restoring a revoked entry build the commands
   assert.equal(m.linkCommand(review, undefined).ok, false)
   assert.equal(m.linkCommand(item(7), candidate(2)).ok, false)
   assert.equal(m.linkCommand({ ...review, global: true }, candidate(2)).ok, false)
+  // A wider reach or an inherited ranking is shown before the person goes on to a preview code.
+  const risky = { ...review, linkRisks: { [candidate(2).card.id]: '范围变宽 · 候选原范围「仅 main 分支」' } }
+  assert.equal(m.linkRisk(risky, candidate(2)), '范围变宽 · 候选原范围「仅 main 分支」')
+  assert.equal(m.linkRisk(review, candidate(2)), undefined)
+  assert.equal(m.linkRisk(risky, undefined), undefined)
   const revoked = item(8, { card: { ...item(8).card, status: 'revoked' }, actions: [{ label: '恢复为待审候选', command: '/brain restore 88888888@r3' }] })
   assert.equal(m.restoreAction(revoked).command, '/brain restore 88888888@r3')
   assert.equal(m.restoreAction({ ...revoked, actions: [{ label: '恢复为待审候选', command: '/brain me restore 88888888@r3' }] }).command, '/brain me restore 88888888@r3')
@@ -489,6 +494,8 @@ test('C-ui: high-impact changes are confirmed only by a typed preview code, and 
   assert.match(receipt, /onOpenEntry\(change\.replacement!\.id\)/)
   assert.match(panel, /maintenance && selected\.review && selected\.card\.status === 'confirmed' && !selected\.global/)
   assert.match(panel, /restoreAction\(selected\)/)
+  assert.match(panel, /risk \? '预览后更新' : '用所选候选更新'/)
+  assert.match(panel, /范围 · \{row\.card\.scope\}/)
   // The notice never settles a change proposal.
   assert.match(bar, /notice\.quick && onRun/)
 })

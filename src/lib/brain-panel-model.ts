@@ -387,6 +387,11 @@ export function linkCommand(review: BrainOverviewItem, candidate: BrainOverviewI
   return { ok: true, command: `/brain link ${review.card.id}@r${review.card.revision} ${candidate.card.id}@r${candidate.card.revision}` };
 }
 
+/** Why adopting `candidate` onto `review` goes through a preview code: a wider reach or an inherited ranking. */
+export function linkRisk(review: BrainOverviewItem, candidate: BrainOverviewItem | undefined): string | undefined {
+  return candidate ? review.linkRisks?.[candidate.card.id] : undefined;
+}
+
 /** The host's restore button on a revoked entry, if maintenance is on. */
 export function restoreAction(item: BrainOverviewItem): BrainAction | undefined {
   return item.actions.find((action) => /^\/brain (?:me )?restore /.test(action.command));

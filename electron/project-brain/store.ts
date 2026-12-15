@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { z } from 'zod'
 import { checkPerson, claimSubmission, Previews, type BrainOptions, type PreviewSlots, type Submission } from './authority.js'
 import { addedRefs, applies, assertClean, BRAIN_FILE_LIMIT, change, changePatch, changeProposal, changeState, conflict, decode, draft, encode,
-  highImpact, MAX_ENTRY_REFS, MAX_SETTLED_CHANGES, migrations, narrows, ordinary, patchFits, platformName, PROPOSAL_PAUSE_BYTES,
+  highImpact, linkHighImpact, MAX_ENTRY_REFS, MAX_SETTLED_CHANGES, migrations, narrows, ordinary, patchFits, platformName, PROPOSAL_PAUSE_BYTES,
   isMaintenance, proposalVersion, type SchemaVersion, storedPatch, USER_LAYER_ID, visibleIn,
   type Candidate, type Change, type ChangePatch, type ChangeProposal, type ChangeState, type Entry, type HighImpact, type Scope,
   type State } from './model.js'
@@ -42,7 +42,8 @@ export function changeFingerprint(action: string, id: string, patch: ChangePatch
       parts.push([...new Set(patch.addEvidence.map(ref => JSON.stringify([ref.path, ref.symbol ?? null, ref.task ?? null])))].sort())
     }
   } else if (action === 'rescope') parts.push(scopeKey(patch.scope ?? {}))
-  else parts.push(patch.replacementId ?? null)
+  // Proposals filed before replacement revisions were recorded keep their original fingerprint.
+  else parts.push(patch.replacementRevision === undefined ? patch.replacementId ?? null : [patch.replacementId, patch.replacementRevision])
   return createHash('sha256').update(JSON.stringify(parts)).digest('hex')
 }
 /** What accepting a proposal writes, and whether the person must see a preview first. */
@@ -215,9 +216,11 @@ export class BrainStore {
       if (isDeepStrictEqual(scopeKey(patch.scope!), scopeKey(target.scope))) throw new Error('brain_no_change')
     } else if (patch.replacementId) {
       const replacement = entries.find(e => e.id === patch.replacementId && e.status !== 'superseded')
-      if (!replacement || replacement.id === target.id || !visibleIn(replacement, replacement.scope, now)) {
+      if (!replacement || replacement.id === target.id || replacement.status !== 'confirmed' || !visibleIn(replacement, replacement.scope, now)) {
         throw new Error('brain_replacement_invalid')
       }
+      if (patch.replacementRevision !== undefined && patch.replacementRevision !== replacement.revision) throw new Error('brain_replacement_stale')
+      patch = { ...patch, replacementRevision: replacement.revision }
     }
     const fingerprint = changeFingerprint(input.action, target.id, patch)
     const same = proposals.find(p => p.fingerprint === fingerprint && (p.status === 'pending' || p.status === 'rejected'))
@@ -281,6 +284,7 @@ export class BrainStore {
     const patch = p.patch!
     let next: Partial<Entry>
     let preview: boolean
+    let replacementRef: string | null | undefined
     if (p.action === 'update') {
       const words = changePatch.safeParse({ title: wording.title ?? patch.title ?? target.title, body: wording.body ?? patch.body ?? target.body })
       const added = addedRefs(patch, target)
@@ -297,9 +301,15 @@ export class BrainStore {
         const why = (patch.replacementId ? '由 ' + patch.replacementId.slice(0, 8) + ' 替代 · ' : '') + p.reason!
         next = { status: 'revoked', reason: why.slice(0, 200).trim() }
         preview = true
+        if (patch.replacementId) {
+          const replacement = this.db.data.entries.find(e => e.id === patch.replacementId && e.status !== 'superseded')
+          replacementRef = replacement ? replacement.id + '@' + replacement.revision : null
+        }
       }
     }
-    const digest = createHash('sha256').update(JSON.stringify([p.proposalId, target.id, target.revision, next])).digest('hex')
+    // The replacement a revocation names is part of what the person confirms: a newer revision of it voids the code.
+    const digest = createHash('sha256').update(JSON.stringify([p.proposalId, target.id, target.revision, next,
+      ...(replacementRef !== undefined ? [replacementRef] : [])])).digest('hex')
     return { patch: next, preview, digest }
   }
 
@@ -332,6 +342,16 @@ export class BrainStore {
    */
   linkCandidate(person: Submission, link: { id: string; revision: number; candidateId: string; candidateRevision: number }) {
     this.writable()
+    const { target, candidate } = this.linkPair(person, link)
+    // A wider reach or an inherited ranking is confirmed with a preview code instead.
+    if (linkHighImpact(target, candidate).required) throw new Error('brain_preview_required')
+    claimSubmission(this.root, person)
+    this.link(target, candidate)
+    return target.revision + 1
+  }
+
+  // The confirmed target and pending candidate a link names, at the revisions the person saw.
+  private linkPair(person: Submission, link: { id: string; revision: number; candidateId: string; candidateRevision: number }) {
     if (!this.options.maintenance) throw new Error('brain_maintenance_off')
     if (link.id === link.candidateId) throw new Error('brain_link_invalid')
     const target = this.target(person, { id: link.id, revision: link.revision })
@@ -339,12 +359,14 @@ export class BrainStore {
     const candidate = this.target(person, { id: link.candidateId, revision: link.candidateRevision })
     if (candidate.status !== 'pending' || candidate.batchId) throw new Error('brain_pending_required')
     if (!candidate.evidenceRefs.length) throw new Error('brain_link_invalid')
-    claimSubmission(this.root, person)
+    return { target, candidate }
+  }
+
+  private link(target: Entry, candidate: Entry) {
     this.revise(new Map<Entry, Partial<Entry>>([
       [target, { title: candidate.title, body: candidate.body, evidenceRefs: candidate.evidenceRefs }],
       [candidate, { status: 'rejected', reason: LINKED_REASON + target.id.slice(0, 8) + ' · 内容已并入其新修订' }],
     ]))
-    return target.revision + 1
   }
 
   /** A revoked entry's last wording comes back as the person's own pending candidate; its history stays as it is. */
@@ -356,7 +378,7 @@ export class BrainStore {
     claimSubmission(this.root, person)
     const live = e.expiresAt !== undefined && e.expiresAt > this.clock()
     return this.insert([{ kind: e.kind, title: e.title, body: e.body, scope: e.scope, tags: e.tags, evidenceRefs: e.evidenceRefs,
-      ...(live ? { expiresAt: e.expiresAt } : {}), sourceType: 'person', sourceId: 'restore ' + e.id }], 'person', undefined, true)[0]!
+      ...(live ? { expiresAt: e.expiresAt } : {}), sourceType: 'person', sourceId: 'restore ' + e.id.slice(0, 8) }], 'person', undefined, true)[0]!
   }
 
   history(id: string) {
@@ -512,6 +534,10 @@ export class BrainStore {
       return batch
     }
     if (op.action === 'change') return [this.readyChange(person, op).target]
+    if (op.action === 'link') {
+      const { target, candidate } = this.linkPair(person, op)
+      return [target, candidate]
+    }
     const e = this.target(person, op)
     if (op.action !== 'purge' && e.status !== 'confirmed') throw new Error('brain_confirmed_required')
     return [e]
@@ -543,8 +569,8 @@ export class BrainStore {
   }
 
   /** Discards this session's pending preview, for one whose checks before confirmation failed. */
-  dropPreview(person: Submission) {
-    this.previews.drop(person)
+  dropPreview(person: Submission, code: string) {
+    this.previews.drop(person, code)
   }
 
   /** The operation a preview code would confirm, without using it up. Lets callers recheck evidence first. */
@@ -562,6 +588,9 @@ export class BrainStore {
     switch (op.action) {
       case 'change':
         this.apply(planned!.p, planned!.target, planned!.plan)
+        break
+      case 'link':
+        this.link(entries[0]!, entries[1]!)
         break
       case 'rank': {
         const { hardConstraint, alwaysOn, priority } = op
