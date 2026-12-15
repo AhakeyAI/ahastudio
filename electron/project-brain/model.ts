@@ -344,10 +344,12 @@ export const narrows = (from: Scope, to: Scope) => applies(from, to)
 /**
  * Why adopting `candidate` onto `target` needs a typed preview code. The target keeps its own scope and
  * ranking, so the candidate's wording would reach sessions its own scope never covered, or inherit a hard
- * constraint, always-on or priority the person never set for it.
+ * constraint, always-on or priority the person never set for it, or outlive the expiry it was proposed with.
  */
-export function linkHighImpact(target: Pick<Entry, 'scope' | 'hardConstraint' | 'alwaysOn' | 'priority'>, candidate: Pick<Entry, 'scope'>) {
+export function linkHighImpact(target: Pick<Entry, 'scope' | 'hardConstraint' | 'alwaysOn' | 'priority' | 'expiresAt'>,
+  candidate: Pick<Entry, 'scope' | 'expiresAt'>) {
   const widens = !narrows(candidate.scope, target.scope)
   const elevated = target.hardConstraint || target.alwaysOn || target.priority > 0
-  return { widens, elevated, required: widens || elevated }
+  const outlives = candidate.expiresAt !== undefined && (target.expiresAt === undefined || target.expiresAt > candidate.expiresAt)
+  return { widens, elevated, outlives, required: widens || elevated || outlives }
 }

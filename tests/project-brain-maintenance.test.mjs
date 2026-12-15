@@ -381,6 +381,40 @@ test('C3: a revocation records the replacement revision it read and goes stale w
   assert.equal(b.changes().find(c => c.proposal.proposalId === again).proposal.patch.replacementRevision, 3)
 })
 
+test('C3: purging an entry whose ID other entries quote in free text completes and leaves the store ready', t => {
+  const { open, person, file } = fixture(t)
+  const b = open()
+  const a = confirmed(b, person, 'Use pnpm')
+  const other = confirmed(b, person, 'Lockfile rule')
+  const quoting = b.propose(draft('Duplicate note', { body: 'Duplicates entry ' + a }), 'agent')
+  b.proposeChange(change('update', other, 2, { title: 'Lockfile rule v2' }, { reason: 'Same idea as ' + a }), proposer, 5)
+  b.proposeChange(change('revoke', other, 2, { replacementId: a }), proposer, 5)
+  const { code } = b.preview(person(), { action: 'purge', id: a, revision: 2 })
+  b.confirmOperation(person(), code)
+  assert.equal(b.status, 'ready')
+  for (const path of [file, file + '.bak']) {
+    const state = disk(path)
+    assert.equal(state.entries.some(e => e.id === a || e.sourceId === 'restore ' + a), false, path)
+    assert.equal(state.proposals.some(p => p.targets.some(t => t.id === a) || p.patch?.replacementId === a), false, path)
+    // Other entries' own words stay as the person or model wrote them.
+    assert.ok(state.entries.some(e => e.id === quoting && e.body.includes(a)), path)
+    assert.ok(state.proposals.some(p => p.reason?.includes(a)), path)
+  }
+  assert.equal(existsSync(join(file, '..', 'purge.json')), false)
+  assert.equal(open().status, 'ready')
+})
+
+test('C5: linking a candidate that expires onto a longer-lived entry needs a preview', t => {
+  const { open, person } = fixture(t)
+  const b = open()
+  const forever = confirmed(b, person, 'Build flag', { evidenceRefs: [ref('old.ts', 'flag')] })
+  const brief = b.propose(draft('Build flag for now', { evidenceRefs: [ref('new.ts', 'flag')], expiresAt: 1e9 }), 'agent')
+  assert.throws(() => b.linkCandidate(person(), { id: forever, revision: 2, candidateId: brief, candidateRevision: 1 }), /brain_preview_required/)
+  const dated = confirmed(b, person, 'Release flag', { evidenceRefs: [ref('old.ts', 'release')], expiresAt: 1e9 })
+  const longer = b.propose(draft('Release flag renamed', { evidenceRefs: [ref('new.ts', 'release')], expiresAt: 2e9 }), 'agent')
+  assert.equal(b.linkCandidate(person(), { id: dated, revision: 2, candidateId: longer, candidateRevision: 1 }), 3)
+})
+
 test('C3: purging a replacement removes the revocations naming it, and restored candidates keep only a short source', t => {
   const { open, person, file } = fixture(t)
   const b = open()

@@ -33,11 +33,10 @@ export class PurgeJournal {
     }
     const clean = readFileSync(primary, 'utf8')
     const persisted: State = JSON.parse(clean)
-    // The structural checks name the places we know of; the text check catches any other trace
-    // (outside `projectId`, which only names the store).
-    const { projectId: _project, ...rest } = persisted
+    // Every field that names the entry by ID. Free text in other entries may quote the ID; that is
+    // their content, not a reference, and must never keep the store locked in purge_pending.
     if (persisted.revision !== db.data.revision || persisted.projectId !== state.projectId ||
-        persisted.entries.some(e => e.id === id) || persisted.proposals?.some(mentions) || JSON.stringify(rest).includes(id)) {
+        persisted.entries.some(e => e.id === id || e.sourceId === restoredFrom) || persisted.proposals?.some(mentions)) {
       throw new Error('brain_purge_incomplete')
     }
     for (const replica of this.affected(id)) unlinkSync(replica)

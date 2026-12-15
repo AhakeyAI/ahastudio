@@ -328,6 +328,7 @@ function linkNotes(target: Entry, candidate: Entry): string[] {
       ...(reach.lost.length ? ['不再覆盖 · ' + reach.lost.join('、')] : [])] : []),
     ...(impact.elevated ? ['将继承目标的设置 · ' + [target.hardConstraint && '硬约束', target.alwaysOn && '常驻',
       target.priority > 0 && '优先级 ' + target.priority].filter(Boolean).join(' · ')] : []),
+    ...(impact.outlives ? ['有效期延长 · 候选原本有到期时间，关联后将沿用目标的有效期'] : []),
   ]
 }
 
