@@ -910,6 +910,7 @@ app.whenReady().then(async () => {
   const brainProjects = new BrainProjects(join(app.getPath('userData'), 'project-brain'), {
     secrets: () => agentTokens.redactionSecrets(),
     changes: swarmSettings().brainChangeProposals === true,
+    maintenance: swarmSettings().brainMaintenance === true,
   });
   const disposeBrain = registerBrainIpc(ipcCtx, { ...brainDeps, projects: brainProjects, usage: brain.usage }, () => brain.reader.invalidate(),
     change => {

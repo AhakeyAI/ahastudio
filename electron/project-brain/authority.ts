@@ -19,6 +19,11 @@ export interface BrainOptions {
   secrets: () => readonly string[]
   /** Host switch: project stores move to schema 2 and models may propose updates to confirmed entries. */
   changes?: boolean
+  /**
+   * Host switch: models may also propose maintenance (an update adding evidence, `revoke`, `rescope`),
+   * and the person may link review entries and restore revoked ones. Also moves project stores to schema 2.
+   */
+  maintenance?: boolean
 }
 
 export function checkPerson(input: Submission, projectId: string, now: number, after = -1) {
@@ -72,12 +77,18 @@ export class Previews<T> {
   }
 
   consume(person: Submission, now: number, code: string): T {
+    const value = this.peek(person, now, code)
+    this.pending.delete(person.sessionId)
+    return value
+  }
+
+  /** What a code would confirm, checked like `consume` but left in place for the asynchronous checks before it. */
+  peek(person: Submission, now: number, code: string): T {
     const p = this.pending.get(person.sessionId)
     if (!p || p.owner !== this.owner || p.code !== typedCode(code) || p.role !== person.role || now - p.time >= 120_000) {
       throw new Error('brain_preview_invalid')
     }
     checkPerson(person, p.projectId, now, p.time)
-    this.pending.delete(person.sessionId)
     return p.value as T
   }
 

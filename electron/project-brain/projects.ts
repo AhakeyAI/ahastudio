@@ -60,6 +60,9 @@ export class BrainProjects {
   /** Whether models may propose updates to confirmed entries (the host's `changes` switch). */
   get changes() { return this.options.changes === true }
 
+  /** Whether maintenance proposals, review linking and restoring are on (the host's `maintenance` switch). */
+  get maintenance() { return this.options.maintenance === true }
+
   get status() {
     if (this.db.locked) return 'read_only'
     return this.db.data.isolated ? 'isolated' : 'ready'

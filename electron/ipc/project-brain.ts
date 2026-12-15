@@ -39,6 +39,8 @@ const usages: Record<string, { error: string; fill: string }> = {
   batch: { error: '请写批次短 ID，例如 /brain batch 1a2b3c4d。可用 /brain list pending 查找。', fill: '/brain batch ' },
   select: { error: '写法：/brain select <批次> <要批准的条目 ID…> 或 none。建议在批次卡片中勾选。', fill: '/brain batch ' },
   confirm: { error: '写法：/brain confirm <预览码>。预览码在预览卡片中。', fill: '/brain confirm ' },
+  link: { error: '写法：/brain link <需复核的条目> <待审候选>。候选须带有当前能核对通过的依据。', fill: '/brain link ' },
+  restore: { error: '请写已撤销条目的短 ID，例如 /brain restore 1a2b3c4d。', fill: '/brain restore ' },
 }
 const errors: Record<string, string> = {
   brain_no_repo: '当前会话目录不属于 Git 仓库。',
@@ -86,6 +88,14 @@ const errors: Record<string, string> = {
   brain_changes_paused: '项目记忆接近容量上限，已暂停新的修改建议。请先清理不再需要的记忆。',
   brain_too_large: '项目记忆已达容量上限，本次修改未保存。请先清理不再需要的记忆。',
   brain_changes_unsupported: '当前项目记忆不支持修改建议。',
+  brain_maintenance_off: '记忆维护功能未开启：已保存的维护建议可以查看或驳回，暂不能采纳；关联与恢复也不可用。',
+  brain_link_unknown: '原条目的依据暂时无法判断（超时或工作树不可用），不能据此替换。请稍后重试。',
+  brain_link_not_review: '只有依据需复核的已确认条目才能用新候选更新。',
+  brain_link_evidence: '候选必须带有依据，且依据在当前工作树核对通过。',
+  brain_link_invalid: '不能把条目关联到自身，候选也必须带有依据。',
+  brain_revoked_required: '只有已撤销的条目可以恢复为待审候选。',
+  brain_replacement_invalid: '替代条目不存在或已不再生效。',
+  brain_too_many_refs: '依据总数将超过 20 条，不能采纳。',
   brain_evidence_unverifiable: '当前分支或工作树证据不满足核验条件（提交不在历史、文件缺失、符号缺失或任务异常），无法更新基线。',
 }
 

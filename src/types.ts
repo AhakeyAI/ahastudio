@@ -461,7 +461,7 @@ export interface BrainCard {
 export interface BrainChangeCard {
   id: string;
   short: string;
-  action: 'update';
+  action: 'update' | 'revoke' | 'rescope';
   status: 'pending' | 'applied' | 'rejected' | 'stale';
   statusLabel: string;
   revision: number;
@@ -475,6 +475,14 @@ export interface BrainChangeCard {
   evidence?: BrainCard['evidence'];
   /** Why the card can no longer be approved, or why the person turned it down. */
   note?: string;
+  /** `update`: the evidence references accepting would add. */
+  added?: string[];
+  /** `rescope`: the scope now and proposed, and which sessions gain or lose the entry. */
+  scope?: { before: string; after: string; widens: boolean; gained: string[]; lost: string[] };
+  /** `revoke`: the confirmed entry named as its replacement. */
+  replacement?: { id: string; short: string; title: string };
+  /** Accepting shows a preview with a six-character code first. */
+  preview?: true;
 }
 /** One row of the composer entry picker. */
 export interface BrainPick {
@@ -1162,6 +1170,8 @@ export interface OrchestrationSettings {
   brainChangeProposals?: true;
   /** Project Brain: closing checks, task-completion hints and Swarm findings ask models to propose (default off; read at startup). */
   brainDistillation?: true;
+  /** Project Brain: maintenance proposals (add evidence, revoke, rescope), review linking and restore (default off; read at startup). */
+  brainMaintenance?: true;
 }
 
 export interface PermissionPolicySettings {
