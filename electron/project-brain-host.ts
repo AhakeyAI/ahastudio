@@ -1,11 +1,6 @@
-import { realpath } from 'node:fs/promises'
-import { inspectGitRepo } from './git/git-service.js'
 import type { AgentSessionManager } from './orchestration/agent-session-manager.js'
 import type { SwarmRepository } from './swarm/swarm-store.js'
 import type { WorkstreamService } from './workstream/workstream-service.js'
-import type { BrainSession } from './project-brain/commands.js'
-import type { TaskFact } from './project-brain/evidence.js'
-
 import type { BrainTarget } from './agent-runtime/brain-prompt.js'
 export type { BrainTarget }
 
@@ -16,10 +11,19 @@ export interface BrainHostDeps {
   secrets: () => readonly string[]
 }
 
-// IPC and read-only MCP share session identity and current task facts, never write authority.
+/** Who a memory caller is: the person's conversation, an Orchestrator, or a sub-agent ('member'). */
+export interface MemorySession {
+  sessionId: string
+  cwd: string
+  role: 'direct' | 'orchestrator' | 'member'
+  workstreamId?: string
+  task?: string
+}
+
+// IPC and MCP share session identity, never write authority.
 export function brainContext(deps: BrainHostDeps, ws?: WorkstreamService) {
-  function resolve(target: BrainTarget): BrainSession {
-    const unavailable = () => { throw new Error('brain_session_unavailable') }
+  function resolve(target: BrainTarget): MemorySession {
+    const unavailable = () => { throw new Error('memory_session_unavailable') }
     if (target.kind === 'session') {
       const info = deps.sessions.list().find(s => s.id === target.id)
       if (!info || info.status === 'closed' || info.handoff || info.sessionRole === 'member' ||
@@ -45,21 +49,5 @@ export function brainContext(deps: BrainHostDeps, ws?: WorkstreamService) {
     return { sessionId: member.id, role: 'member', cwd: member.worktreePath ?? member.cwd,
       workstreamId: workstreamId ?? undefined, task: agent?.taskId ?? undefined }
   }
-  async function tasks(session: BrainSession, commonDir: string): Promise<TaskFact[]> {
-    if (!ws || !session.workstreamId) return []
-    const owner = ws.store.getWorkstream(session.workstreamId)
-    if (!owner) return []
-    const actual = await realpath(commonDir)
-    for (const repo of owner.repos) {
-      const git = await inspectGitRepo(repo.rootPath)
-      if (!git.ok || !git.commonDir || await realpath(git.commonDir) !== actual) continue
-      return ws.tasks.listTasks(owner.id).filter(t => t.repoId === repo.repoId ||
-        (!t.repoId && owner.repos.length === 1)).map(t => ({
-        key: owner.id + '/' + t.id, id: t.id, title: t.title, status: t.status,
-        paths: t.links.flatMap(link => link.kind === 'document' || link.kind === 'experiment' ? [link.path] : []),
-      }))
-    }
-    return []
-  }
-  return { resolve, tasks }
+  return { resolve }
 }

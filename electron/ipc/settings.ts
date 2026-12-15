@@ -1,6 +1,7 @@
 import { ipcMain, webContents } from 'electron';
 import { listLocalCliInventory } from '../local-cli.js';
 import { parseAgentPermissionsSettings, type AgentPermissionsSettings } from '../orchestration/agent-permissions.js';
+import { DEFAULT_MEMORY_TIDY_UP, type MemoryTidyUpSettings } from '../orchestration/orchestration-settings.js';
 import {
   getAgentPermissions,
   getSettings,
@@ -75,12 +76,16 @@ export interface OrchestrationSettingsPatch {
   swarmAutoTeam?: boolean;
   swarmAutoCleanup?: boolean;
   workstreamsEnabled?: boolean;
+  autoMemoryEnabled?: boolean;
+  memoryTidyUp?: Partial<MemoryTidyUpSettings>;
 }
 
 const ORCHESTRATION_SETTING_KEYS = new Set([
   'swarmAutoTeam',
   'swarmAutoCleanup',
   'workstreamsEnabled',
+  'autoMemoryEnabled',
+  'memoryTidyUp',
 ]);
 
 export function buildOrchestrationSettingsUpdate(
@@ -99,13 +104,27 @@ export function buildOrchestrationSettingsUpdate(
 
   const next = normalizeOrchestrationSettings(current);
 
-  for (const key of ['swarmAutoTeam', 'swarmAutoCleanup', 'workstreamsEnabled'] as const) {
+  for (const key of ['swarmAutoTeam', 'swarmAutoCleanup', 'workstreamsEnabled', 'autoMemoryEnabled'] as const) {
     if (!Object.prototype.hasOwnProperty.call(patchObj, key)) continue;
     if (typeof patchObj[key] !== 'boolean') return { ok: false, error: `${key} must be a boolean` };
     // swarmAutoTeam defaults off, so turning it on is what gets stored; the others default on.
     if (key === 'swarmAutoTeam') next.swarmAutoTeam = patchObj[key] as boolean;
     else if (patchObj[key]) delete next[key];
     else next[key] = false;
+  }
+
+  if (Object.prototype.hasOwnProperty.call(patchObj, 'memoryTidyUp')) {
+    const value = patchObj.memoryTidyUp;
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return { ok: false, error: 'memoryTidyUp must be an object' };
+    const fields = value as Record<string, unknown>;
+    for (const key of Object.keys(fields)) {
+      if (!['on', 'every', 'at', 'cli'].includes(key)) return { ok: false, error: `unknown memoryTidyUp field: ${key}` };
+    }
+    if (fields.on !== undefined && typeof fields.on !== 'boolean') return { ok: false, error: 'memoryTidyUp.on must be a boolean' };
+    if (fields.every !== undefined && fields.every !== 'night' && fields.every !== 'week') return { ok: false, error: 'memoryTidyUp.every is invalid' };
+    if (fields.at !== undefined && (typeof fields.at !== 'string' || !/^([01]\d|2[0-3]):[0-5]\d$/.test(fields.at))) return { ok: false, error: 'memoryTidyUp.at is invalid' };
+    if (fields.cli !== undefined && fields.cli !== 'codex' && fields.cli !== 'claude') return { ok: false, error: 'memoryTidyUp.cli is invalid' };
+    next.memoryTidyUp = { ...(next.memoryTidyUp ?? DEFAULT_MEMORY_TIDY_UP), ...fields } as MemoryTidyUpSettings;
   }
 
   return { ok: true, settings: normalizeOrchestrationSettings(next) };

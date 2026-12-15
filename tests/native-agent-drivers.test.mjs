@@ -21,7 +21,7 @@ import {
   AGENT_DRIVER_CAPABILITIES, normalizeDriverId, supportedPolicy, terminalResumeArgs,
 } from '../dist-electron/agent-drivers/driver-capabilities.js';
 import { DriverRegistry } from '../dist-electron/agent-drivers/driver-registry.js';
-import { npmShimEntry } from '../dist-electron/agent-drivers/agent-process.js';
+import { npmShimEntry, npmShimExecutable } from '../dist-electron/agent-drivers/agent-process.js';
 import { scoreWorkspacePath } from '../dist-electron/agent-drivers/workspace-file-search.js';
 import { AgentSessionManager } from '../dist-electron/orchestration/agent-session-manager.js';
 
@@ -748,6 +748,14 @@ test('helpers: npm shims run their JS entry through node; workspace search ranks
   const shim = '@ECHO off\r\n"%_prog%"  "%dp0%\\node_modules\\@earendil-works\\pi-coding-agent\\dist\\bundle\\cli.js" %*\r\n';
   assert.equal(npmShimEntry('C:\\npm\\pi.cmd', () => shim), 'C:\\npm\\node_modules\\@earendil-works\\pi-coding-agent\\dist\\bundle\\cli.js');
   assert.equal(npmShimEntry('C:\\npm\\x.cmd', () => 'echo hi'), null);
+  // Claude Code's shim runs a native exe, which must start directly rather than through node.
+  const claude = 'CALL :find_dp0\r\n"%dp0%\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe"   %*\r\n';
+  assert.equal(npmShimExecutable('C:\\npm\\claude.cmd', () => claude), 'C:\\npm\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe');
+  assert.equal(npmShimExecutable('C:\\npm\\pi.cmd', () => shim), null);
+  // Codex's real shim names `%dp0%\node.exe` (the interpreter) before its JS entry: never a native binary.
+  const codex = 'IF EXIST "%dp0%\\node.exe" (\r\n  SET "_prog=%dp0%\\node.exe"\r\n)\r\n"%_prog%"  "%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js" %*\r\n';
+  assert.equal(npmShimExecutable('C:\\npm\\codex.cmd', () => codex), null);
+  assert.equal(npmShimEntry('C:\\npm\\codex.cmd', () => codex), 'C:\\npm\\node_modules\\@openai\\codex\\bin\\codex.js');
   assert.equal(scoreWorkspacePath('src/lib/session-title.ts', 'session-title.ts'), 0);
   assert.equal(scoreWorkspacePath('src/lib/session-title.ts', 'session'), 1);
   assert.equal(scoreWorkspacePath('src/lib/session-title.ts', 'lib/sess'), 3);

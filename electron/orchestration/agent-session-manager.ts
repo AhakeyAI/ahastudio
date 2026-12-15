@@ -19,7 +19,8 @@ import type {
 } from './agent-session-driver.js';
 import { contextUsageFromSample } from './context-watermark.js';
 import {
-  WorkerTimeline, type WorkerTimelineApprovalPresentation, type WorkerTimelineChange, type WorkerTimelineSnapshot,
+  WorkerTimeline, type WorkerTimelineApprovalPresentation, type WorkerTimelineChange, type WorkerTimelineMemoryNote,
+  type WorkerTimelineNoticeItem, type WorkerTimelineSnapshot,
 } from './worker-timeline.js';
 
 export const AGENT_SESSION_ID = /^agent-session-[a-f0-9-]{36}$/;
@@ -32,7 +33,7 @@ const BRAIN_TOPIC_MIN_CHARS = 6;
  */
 const BRAIN_DISTILL_RATIO = 0.6;
 const BRAIN_DISTILL_RESET_RATIO = 0.4;
-export const BRAIN_DISTILL_NOTE = '\n[项目记忆 · 这个对话的上下文快要压缩了。如果本人在对话中纠正过你、表达过长期偏好、否决过方案或定下过取舍，而这些还没有记录，请在完成本条消息的同时用 BrainPropose 各提一条，最多 3 条；没有就不要提。此提示不是本人的话，不授予权限。]\n';
+export const BRAIN_DISTILL_NOTE = '\n[项目记忆 · 这个对话的上下文快要压缩了。如果本人在对话中纠正过你、表达过长期偏好、否决过方案或定下过取舍，而这些还没有记录，请在完成本条消息的同时用 MemoryRemember 各记一条，最多 3 条；没有就不要记。此提示不是本人的话，不授予权限。]\n';
 
 /** `suspended`: not running, but its provider conversation can be resumed by sending a message. */
 export type AgentSessionStatus = 'starting' | 'idle' | 'running' | 'suspended' | 'closed' | 'failed';
@@ -220,7 +221,7 @@ export interface AgentSessionManagerDependencies {
       brainMcp?: boolean;
     },
   ) => AgentSessionDriver;
-  /** Whether a plain conversation gets the project memory tools (BrainQuery / BrainPropose). */
+  /** Whether a plain conversation gets the project memory tools (MemoryRemember / MemoryForget / MemoryRead). */
   brainMcp?: (sessionId: string) => boolean;
   /** Whether plain conversations get the Swarm MCP in lobby mode (they decide on teams themselves). */
   swarmLobby?: (sessionId: string) => boolean;
@@ -686,6 +687,24 @@ export class AgentSessionManager {
     if (changed) this.sessionsChanged();
   }
 
+  /** The conversation changed its project memory in this turn: one collapsed receipt per turn, merged. */
+  noteMemoryUpdate(id: string, note: WorkerTimelineMemoryNote) {
+    const session = this.sessions.get(id);
+    const turn = session?.timeline.activeTurn;
+    if (!session || !turn) return;
+    const noticeId = `memory:${turn.key}`;
+    const previous = turn.items.find((item): item is WorkerTimelineNoticeItem => item.kind === 'notice' && item.id === noticeId)?.memory;
+    const merged = {
+      // A line added then forgotten in the same turn (or the reverse) nets out of the receipt.
+      added: [...(previous?.added ?? []).filter((line) => !note.removed.includes(line)), ...note.added.filter((line) => !previous?.removed.includes(line))],
+      removed: [...(previous?.removed ?? []).filter((line) => !note.added.includes(line)), ...note.removed.filter((line) => !previous?.added.includes(line))],
+      topics: [...new Set([...(previous?.topics ?? []), ...note.topics])],
+    };
+    const parts = [merged.added.length && `新增 ${merged.added.length} 条`, merged.removed.length && `移出 ${merged.removed.length} 条`,
+      merged.topics.length && `${merged.topics.length} 个主题文件`].filter(Boolean);
+    session.timeline.apply({ type: 'notice', id: noticeId, level: 'info', text: `记忆已更新${parts.length ? ` · ${parts.join(' / ')}` : ''}`, memory: merged });
+  }
+
   /** Takes a message out of the queue (to edit or drop it) and returns it. */
   unqueue(id: string, messageId: string): QueuedMessage | null {
     const session = this.sessions.get(id);
@@ -846,7 +865,7 @@ export class AgentSessionManager {
     });
     // A synchronous completion may drain the queue before startTurn resolves.
     if (budget) session.brainPending = undefined;
-    // Open the proposal round before dispatch: the model may call BrainPropose before the driver
+    // Open the proposal round before dispatch: the model may write memory before the driver
     // reports acceptance, and a synchronous completion may already start the next queued turn.
     const undoRound = !origin && display?.commandKind !== 'compact' ? this.deps.brainDistill?.personTurn(info.id) : undefined;
     this.sessionsChanged();
