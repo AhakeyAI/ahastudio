@@ -76,3 +76,21 @@
 .brain-notice-close:hover { color: var(--workspace-ink-strong); }
 .brain-notice-go.is-primary { background: var(--accent-text); border-color: var(--accent-text); color: var(--workspace-bg); }
 .brain-notice-go.is-armed { color: var(--danger); border-color: var(--danger); background: var(--danger-soft); }
+:is(.brain-receipt, .brain-panel) .brain-change-label { color: var(--workspace-muted); font-size: 11px; flex-shrink: 0; }
+:is(.brain-receipt, .brain-panel) .brain-change-current { margin: 0; padding: 6px 8px; border-left: 2px solid var(--workspace-line); background: var(--workspace-surface); border-radius: 0 6px 6px 0; display: flex; flex-direction: column; gap: 2px; white-space: pre-wrap; overflow-wrap: anywhere; }
+:is(.brain-receipt, .brain-panel) .brain-change.is-revoke .brain-change-current { border-left-color: var(--danger); }
+:is(.brain-receipt, .brain-panel) .brain-change-current strong { color: var(--workspace-ink-strong); font-weight: 600; }
+:is(.brain-receipt, .brain-panel) .brain-change-current span { color: var(--workspace-ink); font-size: 11.5px; line-height: 1.5; }
+:is(.brain-receipt, .brain-panel) .brain-change-added { display: flex; flex-direction: column; gap: 3px; padding: 6px 8px; border-radius: 6px; background: var(--success-soft, var(--workspace-surface)); }
+:is(.brain-receipt, .brain-panel) .brain-change-added ul { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 2px; }
+:is(.brain-receipt, .brain-panel) .brain-change-added li { font-family: var(--font-mono); font-size: 11px; color: var(--success); overflow-wrap: anywhere; }
+:is(.brain-receipt, .brain-panel) .brain-change-scope { display: flex; flex-direction: column; gap: 4px; padding: 6px 8px; border-radius: 6px; background: var(--workspace-surface); }
+:is(.brain-receipt, .brain-panel) .brain-change-scope-row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; color: var(--workspace-ink); overflow-wrap: anywhere; }
+:is(.brain-receipt, .brain-panel) .brain-change-scope-row .brain-change-label { width: 3.5em; }
+:is(.brain-receipt, .brain-panel) .brain-change-gain, :is(.brain-receipt, .brain-panel) .brain-change-loss { margin: 0; font-size: 11px; line-height: 1.5; overflow-wrap: anywhere; }
+:is(.brain-receipt, .brain-panel) .brain-change-gain { color: var(--warn); }
+:is(.brain-receipt, .brain-panel) .brain-change-loss { color: var(--workspace-muted); }
+:is(.brain-receipt, .brain-panel) .brain-change-effect { margin: 0; padding: 6px 8px; border-radius: 6px; background: var(--danger-soft); color: var(--danger); font-size: 11px; line-height: 1.5; }
+:is(.brain-receipt, .brain-panel) .brain-change-replacement { margin: 0; font-size: 11.5px; color: var(--workspace-ink); overflow-wrap: anywhere; }
+:is(.brain-receipt, .brain-panel) .brain-change-replacement .brain-link { font-size: 11.5px; text-align: left; }
+:is(.brain-receipt, .brain-panel) .brain-change-preview { margin: 0; color: var(--workspace-muted); font-size: 11px; }

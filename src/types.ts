@@ -532,6 +532,8 @@ export interface BrainOverview {
   counts: { active: number; pending: number; review: number; idle: number; all: number };
   items: BrainOverviewItem[];
   changes?: BrainOverviewChange[];
+  /** Maintenance is on: link a candidate to a review entry, restore a revoked one. */
+  maintenance?: true;
 }
 export interface BrainReceipt {
   quote?: BrainQuote;

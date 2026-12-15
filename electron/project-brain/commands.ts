@@ -58,6 +58,8 @@ export interface BrainOverview {
   counts: { active: number; pending: number; review: number; idle: number; all: number }
   items: BrainOverviewItem[]
   changes?: BrainOverviewChange[]
+  /** Maintenance is on: the panel may offer linking a candidate to a review entry and restoring revoked ones. */
+  maintenance?: true
 }
 const OVERVIEW_LIMIT = 200
 // `text` stays the complete plain-text receipt. When a receipt carries cards, the renderer shows
@@ -232,6 +234,8 @@ function detail(e: Entry, short: Short) {
 }
 const revisionRef = (e: Entry) => e.id + '@r' + e.revision
 const showAction = (id: string): BrainAction => ({ label: '查看', command: '/brain show ' + id })
+const restoreActions = (e: Entry, maintenance: boolean): BrainAction[] =>
+  maintenance && e.status === 'revoked' ? [{ label: '恢复为待审候选', command: '/brain restore ' + revisionRef(e) }] : []
 function entryActions(e: Entry, active: boolean, state?: EvidenceResult['state']): BrainAction[] {
   if (e.status === 'pending') {
     return e.batchId ? [{ label: '打开批次', command: '/brain batch ' + e.batchId }] : [
@@ -425,7 +429,8 @@ export class BrainCommands {
         ...(on && this.usage?.idle(store.id, e.id, e.confirmedAt ?? e.revisedAt) ? { idle: true as const } : {}),
         card: card(e, short, evidence ? { evidence } : {}), active: on, review: evidence?.state === 'review',
         // Quoting attaches to a composer draft, so it stays a conversation command.
-        actions: entryActions(e, on, evidence?.state).filter(action => !action.command.startsWith('/brain quote ')),
+        actions: [...entryActions(e, on, evidence?.state).filter(action => !action.command.startsWith('/brain quote ')),
+          ...restoreActions(e, projects.maintenance)],
         ...(e.status === 'pending' && e.batchId ? { batch: batchShort(e.batchId) } : {}),
         ...(e.status === 'pending' && e.sourceType === 'agent' ? { proposedBy: e.sourceId } : {}),
         ...(e.status === 'confirmed' ? { edit: {
@@ -459,6 +464,7 @@ export class BrainCommands {
       // The person's own layer first: it applies whatever the project.
       items: [...everywhere, ...items],
       ...(changes.length ? { changes } : {}),
+      ...(projects.maintenance ? { maintenance: true as const } : {}),
     }
     assertClean(overview, this.options.secrets())
     return overview
@@ -495,7 +501,7 @@ export class BrainCommands {
       const active = e.status === 'confirmed' && !(e.expiresAt !== undefined && e.expiresAt <= now)
       return {
         card: userCard(card(e, short)), active, review: false, global: true as const,
-        actions: userActions(entryActions(e, active)),
+        actions: userActions([...entryActions(e, active), ...restoreActions(e, projects.maintenance)]),
         ...(e.status === 'pending' && e.sourceType === 'agent' ? { proposedBy: e.sourceId } : {}),
       }
     })

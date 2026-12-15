@@ -217,7 +217,8 @@ async function commandSetup(t, { maintenance = true } = {}) {
   const commands = (opts = options) => {
     const projects = new BrainProjects(root, opts)
     const service = new BrainCommands(projects, opts, async () => tasks, change => invalidations.push(change))
-    return { projects, run: text => service.run(() => ({ sessionId: 's', role: 'direct', cwd }), '/brain ' + text) }
+    return { projects, run: text => service.run(() => ({ sessionId: 's', role: 'direct', cwd }), '/brain ' + text),
+      overview: (role = 'direct') => service.overview(() => ({ sessionId: 's', role, cwd })) }
   }
   const main = commands()
   const store = await main.projects.open(cwd)
@@ -229,7 +230,7 @@ async function commandSetup(t, { maintenance = true } = {}) {
   }
   const file = (action, id, patch, extra = {}) => store.proposeChange({ action, target: { id, revision: latest(store, id).revision }, patch,
     reason: '代码已经变了', basis: 'code_fact', ...extra }, { key: 'agent:session:m', label: '对话模型' }, 5).id
-  return { dir, cwd, root, head, store, add, file, run: main.run, commands, options, invalidations }
+  return { dir, cwd, root, head, store, add, file, run: main.run, overview: main.overview, commands, options, invalidations }
 }
 
 test('C2: /brain approve of added evidence shows a preview; confirm checks the evidence again', async t => {
@@ -275,6 +276,14 @@ test('C3: /brain revoke proposals confirm by preview, and /brain restore files a
   assert.ok(h.invalidations.some(change => change.id === id))
   const card = await h.run('show ' + id)
   assert.ok(card.actions.some(a => a.label === '恢复为待审候选'))
+  // The panel gets the same restore button, and only while maintenance is on.
+  const panel = await h.overview()
+  assert.equal(panel.maintenance, true)
+  assert.deepEqual(panel.items.find(row => row.card.id === id).actions.map(a => a.command), ['/brain restore ' + id + '@r3'])
+  const off = await h.commands({ ...h.options, maintenance: false }).overview()
+  assert.equal(off.maintenance, undefined)
+  assert.deepEqual(off.items.find(row => row.card.id === id).actions, [])
+  await assert.rejects(h.overview('member'), /brain_member_read_only/)
   const restored = await h.run('restore ' + id)
   assert.match(restored.notice, /已恢复为待审候选/)
   assert.equal(restored.card.status, 'pending')

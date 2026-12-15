@@ -2,7 +2,7 @@ import { useEffect, useState, type ReactNode } from 'react';
 import { ArrowLeft, Brain, Plus, Search, X } from 'lucide-react';
 import type { BrainAction, BrainOverviewChange, BrainOverviewItem, BrainTarget } from '../../types';
 import {
-  BRAIN_FILTERS, approveCommand, changeProposer, filterBrainChanges, importCommand, ownPendingPreferences, brainUsageText, groupBrainItems, rejectCommand, rewriteCommand,
+  BRAIN_FILTERS, adoptLabel, approveCommand, changeAdoptable, changeHint, changePrefix, changeProposer, filterBrainChanges, isMaintenanceChange, linkCandidates, linkCommand, restoreAction, importCommand, ownPendingPreferences, brainUsageText, groupBrainItems, rejectCommand, rewriteCommand,
   defaultBrainFilter,
   filterBrainItems,
   proposeCommand,
@@ -114,9 +114,10 @@ function ReviewPending({ item, run, busy }: { item: BrainOverviewItem; run: Run;
 }
 
 /** Settles one change proposal: adopt it as proposed or as reworded, or reject it with an optional reason. */
-function ReviewChange({ row, run, busy }: { row: BrainOverviewChange; run: Run; busy: boolean }) {
+function ReviewChange({ row, run, busy, maintenance, onWording }: { row: BrainOverviewChange; run: Run; busy: boolean; maintenance: boolean; onWording?: () => void }) {
   const { change } = row;
-  const proposed = change.after ?? { title: change.target.title, body: '' };
+  const words = change.action === 'update' && change.after ? change.after : null;
+  const proposed = words ?? { title: change.target.title, body: '' };
   const [title, setTitle] = useState(proposed.title);
   const [body, setBody] = useState(proposed.body);
   const [reason, setReason] = useState('');
@@ -128,36 +129,48 @@ function ReviewChange({ row, run, busy }: { row: BrainOverviewChange; run: Run; 
     return () => clearTimeout(timer);
   }, [armed]);
   const ref = change.id + '@r' + change.revision;
-  // The host offers adoption only while the target's own evidence still holds.
-  const adoptable = row.actions.some((action) => action.command.startsWith('/brain approve '));
-  const edited = title.trim() !== proposed.title.trim() || body.trim() !== proposed.body.trim();
+  const adoptable = changeAdoptable(row);
+  const edited = Boolean(words) && (title.trim() !== proposed.title.trim() || body.trim() !== proposed.body.trim());
   const submit = (built: { ok: true; command: string } | { ok: false; error: string }) => {
     if (!built.ok) return setError(built.error);
     setError(null);
     void run(built.command);
+  };
+  // A preview code covers the wording it was shown for; editing after it asks for a new preview.
+  const reword = (set: (value: string) => void) => (value: string) => {
+    set(value);
+    if (change.preview) onWording?.();
   };
   const reject = () => {
     if (!armed) return setArmed(true);
     setArmed(false);
     submit(rejectCommand(ref, reason));
   };
+  const blocked = isMaintenanceChange(change) && !maintenance
+    ? '维护功能已关闭，暂不能采纳这条建议；可以驳回，或在设置里重新开启维护后再审。'
+    : '原条目的依据没有核验通过，暂不能采纳。请先复核原条目，或驳回这条建议。';
   return (
     <fieldset className="bmp-form bmp-review">
-      <legend>审核修改</legend>
+      <legend>{change.action === 'update' ? '审核修改' : change.action === 'revoke' ? '审核撤销' : '审核范围调整'}</legend>
       {adoptable ? (
         <>
-          <input value={title} disabled={busy} maxLength={200} aria-label="修改后的标题" onChange={(e) => setTitle(e.currentTarget.value)} />
-          <textarea value={body} disabled={busy} rows={5} aria-label="修改后的正文" onChange={(e) => setBody(e.currentTarget.value)} />
-          <small className="bmp-hint">采纳的就是你看到的这一版，会成为原条目的新版本。可以先改措辞再采纳。</small>
+          {words && <>
+            <input value={title} disabled={busy} maxLength={200} aria-label="修改后的标题" onChange={(e) => reword(setTitle)(e.currentTarget.value)} />
+            <textarea value={body} disabled={busy} rows={5} aria-label="修改后的正文" onChange={(e) => reword(setBody)(e.currentTarget.value)} />
+          </>}
+          <small className="bmp-hint">{change.preview
+            ? (words ? '可以先改措辞。' : '') + '点击后先显示将写入的内容和预览码，核对后在上方输入预览码确认；' + (words ? '改了措辞需要重新预览。' : '不会一键生效。')
+            : words ? '采纳的就是你看到的这一版，会成为原条目的新版本。可以先改措辞再采纳。' : '采纳后原条目的范围立即缩小，从下一轮对话起生效。'}</small>
           <div className="bmp-review-row">
-            <button type="button" className="is-primary" disabled={busy} onClick={() => submit(approveCommand('/brain', ref, proposed, title, body))}>
-              {edited ? '按修改采纳' : '采纳'}
+            <button type="button" className="is-primary" disabled={busy}
+              onClick={() => submit(words ? approveCommand('/brain', ref, proposed, title, body) : { ok: true, command: '/brain approve ' + ref })}>
+              {adoptLabel(change, edited)}
             </button>
-            {edited && <button type="button" disabled={busy} onClick={() => { setTitle(proposed.title); setBody(proposed.body); setError(null); }}>还原</button>}
+            {edited && <button type="button" disabled={busy} onClick={() => { reword(setTitle)(proposed.title); setBody(proposed.body); setError(null); }}>还原</button>}
           </div>
         </>
       ) : (
-        <small className="bmp-hint">原条目的依据没有核验通过，暂不能采纳。请先复核原条目，或驳回这条建议。</small>
+        <small className="bmp-hint">{blocked}</small>
       )}
       <div className="bmp-reject">
         <input
@@ -175,11 +188,60 @@ function ReviewChange({ row, run, busy }: { row: BrainOverviewChange; run: Run; 
   );
 }
 
-function changeHint(row: BrainOverviewChange): string {
-  if (row.change.status !== 'pending') return row.change.note ?? '这条修改建议已不能采纳。';
-  return '修改建议 · 采纳前原条目保持不变，采纳后从下一轮对话起生效';
+/** Person-only: replace a review entry with one pending candidate whose evidence holds. */
+function LinkCandidate({ item, candidates, run, busy, onOpen }: { item: BrainOverviewItem; candidates: BrainOverviewItem[]; run: Run; busy: boolean; onOpen: (id: string) => void }) {
+  const [picked, setPicked] = useState<string | null>(candidates.length === 1 ? candidates[0]!.card.id : null);
+  const [armed, setArmed] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    if (!armed) return;
+    const timer = setTimeout(() => setArmed(false), 5000);
+    return () => clearTimeout(timer);
+  }, [armed]);
+  const candidate = candidates.find((row) => row.card.id === picked);
+  const link = () => {
+    const built = linkCommand(item, candidate);
+    if (!built.ok) return setError(built.error);
+    if (!armed) return setArmed(true);
+    setArmed(false);
+    setError(null);
+    void run(built.command);
+  };
+  return (
+    <fieldset className="bmp-form bmp-link-form">
+      <legend>用新候选更新这条记忆</legend>
+      {candidates.length === 0 ? (
+        <small className="bmp-hint">暂无带依据的待审候选。你或模型提交一条新候选后，可以在这里用它更新这条需复核的记忆。</small>
+      ) : (
+        <>
+          <ul className="bmp-candidates" aria-label="可用于更新的待审候选">
+            {candidates.map((row) => (
+              <li key={row.card.id} className={row.card.id === picked ? 'is-picked' : undefined}>
+                <label>
+                  <input type="radio" name={'link:' + item.card.id} checked={row.card.id === picked} disabled={busy}
+                    onChange={() => { setPicked(row.card.id); setArmed(false); setError(null); }} />
+                  <span className="bmp-candidate-text">
+                    <strong>{row.card.title}</strong>
+                    <span>{row.card.refs[0]}{row.card.refs.length > 1 ? ` 等 ${row.card.refs.length} 条依据` : ''}</span>
+                    <span>{row.proposedBy ? '模型提议 · ' + row.proposedBy : row.card.source} · {row.card.short}</span>
+                  </span>
+                </label>
+                <button type="button" className="bmp-link" disabled={busy} onClick={() => onOpen(row.card.id)}>查看</button>
+              </li>
+            ))}
+          </ul>
+          <small className="bmp-hint">仅本人可操作。所选候选的标题、正文和依据会成为这条记忆的新版本，候选随之关闭，原历史保留。宿主会先核对：原依据确实需复核，候选依据核验通过。</small>
+          <div className="bmp-form-foot">
+            <button type="button" className={armed ? 'is-armed' : 'is-primary'} disabled={busy || !candidate} onClick={link}>
+              {armed ? '确认更新' : '用所选候选更新'}
+            </button>
+          </div>
+        </>
+      )}
+      {error && <small className="bmp-error" role="alert">{error}</small>}
+    </fieldset>
+  );
 }
-
 /** Title and body of a confirmed entry, saved together as one revision. */
 function ContentForm({ item, run, busy }: { item: BrainOverviewItem; run: Run; busy: boolean }) {
   const original = { title: item.card.title, body: item.card.body ?? '' };
@@ -338,6 +400,7 @@ function statusHint(item: BrainOverviewItem): string {
   if (item.review) return '需复核 · 依据的代码已变化，复核前不会提供给模型';
   if (item.active) return '生效中 · 当前会话的相关回合会附带这条记忆';
   if (item.card.status === 'confirmed') return '已确认 · 当前会话不在它的适用范围内，或依据无法核验';
+  if (item.card.status === 'revoked') return '已撤销 · 不会提供给模型，修订历史保留';
   return '已停用 · 不会提供给模型';
 }
 
@@ -411,17 +474,19 @@ export function BrainMemoryPanel({
   const selected = selectedId ? overview.items.find((item) => item.card.id === selectedId) ?? null : null;
   const selectedChange = selectedId && !selected ? overview.changes?.find((row) => row.change.id === selectedId) ?? null : null;
   const busy = running;
+  const maintenance = overview.maintenance === true;
 
   let main: ReactNode;
   if (selectedChange) {
     const { change } = selectedChange;
+    const hint = changeHint(selectedChange, maintenance);
     main = (
       <div className="bmp-detail">
         <button type="button" className="bmp-back" onClick={() => setSelectedId(null)}><ArrowLeft size={13} />返回列表</button>
-        <p className={`bmp-status${change.status === 'pending' ? '' : ' is-review'}`}>{changeHint(selectedChange)}</p>
-        <BrainChangeView change={change} />
-        {change.status === 'pending' && change.after && (
-          <ReviewChange key={change.id + '@' + change.revision} row={selectedChange} run={run} busy={busy} />
+        <p className={`bmp-status${hint.tone === 'plain' ? '' : ' is-' + hint.tone}`}>{hint.text}</p>
+        <BrainChangeView change={change} onOpenEntry={setSelectedId} />
+        {change.status === 'pending' && (
+          <ReviewChange key={change.id + '@' + change.revision} row={selectedChange} run={run} busy={busy} maintenance={maintenance} onWording={brain.clear} />
         )}
         <div className="bmp-actions">
           <button type="button" disabled={busy} onClick={() => setSelectedId(change.target.id)}>查看原条目</button>
@@ -449,6 +514,13 @@ export function BrainMemoryPanel({
             { label: '永久清除…', command: (selected.global ? '/brain me purge ' : '/brain purge ') + selected.card.id, confirm: '预览清除' },
           ]}
         />
+        {selected.card.status === 'revoked' && restoreAction(selected) && (
+          <small className="bmp-hint">恢复会新建一条内容相同的待审候选，你批准后才会再次生效；这条记忆的修订历史不变。</small>
+        )}
+        {maintenance && selected.review && selected.card.status === 'confirmed' && !selected.global && (
+          <LinkCandidate key={'link:' + selected.card.id + '@' + selected.card.revision} item={selected}
+            candidates={linkCandidates(overview.items, selected)} run={run} busy={busy} onOpen={setSelectedId} />
+        )}
         {selected.card.status === 'confirmed' && (selected.edit || selected.global) && (
           <ContentForm key={'content:' + selected.card.id + '@' + selected.card.revision} item={selected} run={run} busy={busy} />
         )}
@@ -480,10 +552,12 @@ export function BrainMemoryPanel({
               {changes.map(({ change }) => (
                 <li key={change.id} className={`bmp-row is-pending${change.status === 'pending' ? '' : ' is-review'}`}>
                   <button type="button" className="bmp-row-main" onClick={() => setSelectedId(change.id)} title="查看修改前后对比并审核">
-                    <span className="bmp-row-title">改：{change.target.title}</span>
+                    <span className="bmp-row-title">{changePrefix(change)}{change.target.title}</span>
                     <span className="bmp-row-meta">
                       <span className={`brain-badge is-${change.status === 'pending' ? 'pending' : 'rejected'}`}>{change.statusLabel}</span>
                       {change.evidence?.state === 'review' && <span className="brain-badge is-ev-review">原条目需复核</span>}
+                      {change.preview && (maintenance || !isMaintenanceChange(change)) && <span className="bmp-flag" title="采纳前需输入预览码确认">需预览码</span>}
+                      {!maintenance && isMaintenanceChange(change) && <span className="bmp-flag is-muted" title="维护功能已关闭，只能查看或驳回">维护已关闭</span>}
                       <span className="bmp-proposer" title="模型提议，采纳前原条目不变">模型提议 · {changeProposer(change)}</span>
                       <span className="bmp-id">{change.short}</span>
                     </span>

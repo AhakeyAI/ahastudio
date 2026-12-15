@@ -389,12 +389,97 @@ test('A4: the panel reviews a change in place and receipts draw it with the one 
   const panel = read('components/brain/BrainMemoryPanel.tsx')
   assert.match(panel, /approveCommand\('\/brain', ref, proposed, title, body\)/)
   assert.match(panel, /rejectCommand\(ref, reason\)/)
-  assert.match(panel, /<BrainChangeView change=\{change\} \/>/)
+  assert.match(panel, /<BrainChangeView change=\{change\} onOpenEntry=\{setSelectedId\} \/>/)
   assert.match(panel, /onClick=\{\(\) => setSelectedId\(change\.target\.id\)\}/)
   const receipt = read('components/agent-session/BrainReceipt.tsx')
   assert.match(receipt, /<UnifiedDiffView rows=\{rows\}/)
   assert.match(receipt, /\{value\.change && <BrainChangeView change=\{value\.change\} \/>\}/)
   // The notice never decides a change: no quick actions exist for it.
   const bar = read('components/agent-session/BrainNotice.tsx')
+  assert.match(bar, /notice\.quick && onRun/)
+})
+
+const stageC = (extra = {}) => change(5, { ...extra })
+
+test('C-ui: each maintenance proposal reads as what it does, with banners for blocked states', async t => {
+  const m = await loadModel(t, 'brain-panel-model')
+  const added = stageC({ after: { title: '目标 5', body: '第一行\n第二行' }, added: ['src/a.ts · auto · 提交 abc1234'], preview: true })
+  const revoke = stageC({ action: 'revoke', after: undefined, preview: true, replacement: { id: 'r', short: 'rrrrrrrr', title: '新规则' } })
+  const narrow = stageC({ action: 'rescope', before: undefined, after: undefined, scope: { before: '整个项目', after: '仅 main 分支', widens: false, gained: [], lost: ['不在 main 分支的会话'] } })
+  const widen = stageC({ action: 'rescope', before: undefined, after: undefined, preview: true, scope: { before: '仅 main 分支', after: '整个项目', widens: true, gained: ['不在 main 分支的会话'], lost: [] } })
+  assert.deepEqual([added, revoke, narrow, stageC()].map(m.changePrefix), ['补充依据：', '撤销：', '调整范围：', '改：'])
+  assert.deepEqual([added, revoke, narrow].map(m.changeHeading), ['补充依据建议', '撤销建议', '调整范围建议'])
+  assert.equal(m.evidenceOnly({ ...added, after: { title: '目标 5', body: '改了' } }), false)
+  assert.deepEqual([added, revoke, narrow, stageC()].map(m.isMaintenanceChange), [true, true, true, false])
+  assert.deepEqual([m.adoptLabel(added, false), m.adoptLabel(added, true), m.adoptLabel(narrow, false), m.adoptLabel(stageC(), true)],
+    ['预览后采纳', '按修改预览', '采纳', '按修改采纳'])
+  const approve = c => ({ change: c, actions: [{ label: '采纳', command: '/brain approve ' + c.id + '@r2' }] })
+  assert.match(m.changeHint(approve(added), true).text, /预览码.*再次核验依据/)
+  assert.match(m.changeHint(approve(revoke), true).text, /修订历史保留.*恢复为待审候选/)
+  assert.match(m.changeHint(approve(narrow), true).text, /只缩小范围，可直接采纳/)
+  assert.match(m.changeHint(approve(widen), true).text, /放宽或改变.*预览码/)
+  assert.deepEqual(m.changeHint({ change: revoke, actions: [] }, false), { text: '维护功能已关闭：这条建议可以查看或驳回，暂不能采纳。', tone: 'warn' })
+  assert.equal(m.changeHint({ change: stageC(), actions: [] }, false).tone, 'plain')
+  assert.equal(m.changeHint({ change: stageC({ evidence: { state: 'review', label: '待复核', notes: [] } }), actions: [] }, true).tone, 'review')
+  assert.deepEqual(m.changeHint({ change: stageC({ status: 'stale', note: '已过期：目标已修改' }), actions: [] }, true), { text: '已过期：目标已修改', tone: 'review' })
+  assert.equal(m.changeAdoptable(approve(revoke)), true)
+  assert.equal(m.changeAdoptable({ change: revoke, actions: [{ label: '驳回', command: '/brain reject x@r2' }] }), false)
+  // Searching finds a revocation by its replacement and a rescope by its scope.
+  const rows = [approve(revoke), approve(widen)]
+  assert.deepEqual(m.filterBrainChanges(rows, 'all', '新规则').map(r => r.change.action), ['revoke'])
+  assert.deepEqual(m.filterBrainChanges(rows, 'all', 'main').map(r => r.change.action), ['rescope'])
+  // The notice says maintenance and only opens the panel.
+  const [notice] = m.brainNotices({ status: 'ready', counts: { active: 0, pending: 1, review: 0, idle: 0, all: 0 }, items: [], changes: [approve(revoke)] }, new Set())
+  assert.deepEqual([notice.title, notice.action, notice.quick], ['对话模型 建议维护 1 条已确认记忆', '查看变更', undefined])
+})
+
+test('C-ui: linking a candidate and restoring a revoked entry build the commands a person would type', async t => {
+  const m = await loadModel(t, 'brain-panel-model')
+  const review = item(1, { review: true })
+  const candidate = (n, extra = {}) => item(n, { proposedBy: '对话模型', card: { ...item(n).card, status: 'pending', statusLabel: '待审', revision: 1, refs: ['src/a.ts · 提交 abc1234'] }, ...extra })
+  const bare = item(3, { card: { ...item(3).card, status: 'pending', refs: [] } })
+  const batch = candidate(4, { batch: 'b1' })
+  const global = candidate(6, { global: true })
+  const items = [review, candidate(2), bare, batch, global, item(7)]
+  assert.deepEqual(m.linkCandidates(items, review).map(row => row.card.short[0]), ['2'])
+  assert.deepEqual(m.linkCommand(review, candidate(2)), { ok: true, command: `/brain link ${review.card.id}@r1 ${candidate(2).card.id}@r1` })
+  assert.equal(m.linkCommand(review, undefined).ok, false)
+  assert.equal(m.linkCommand(item(7), candidate(2)).ok, false)
+  assert.equal(m.linkCommand({ ...review, global: true }, candidate(2)).ok, false)
+  const revoked = item(8, { card: { ...item(8).card, status: 'revoked' }, actions: [{ label: '恢复为待审候选', command: '/brain restore 88888888@r3' }] })
+  assert.equal(m.restoreAction(revoked).command, '/brain restore 88888888@r3')
+  assert.equal(m.restoreAction({ ...revoked, actions: [{ label: '恢复为待审候选', command: '/brain me restore 88888888@r3' }] }).command, '/brain me restore 88888888@r3')
+  assert.equal(m.restoreAction(item(9)), undefined)
+
+  const { brainMenu } = await loadModel(t, 'brain-composer-model')
+  const labels = (draft, opts) => brainMenu(draft, [], opts)?.items.map(i => i.label) ?? []
+  assert.ok(labels('/brain lin').includes('/brain link'))
+  assert.ok(labels('/brain 恢复').includes('/brain restore'))
+  // Members never get the person-only maintenance commands.
+  assert.equal(labels('/brain', { member: true }).some(l => /link|restore/.test(l)), false)
+  assert.equal(brainMenu('/brain restore ', [pick(1)], { member: true }), null)
+  const picks = [pick(1), pick(2, { status: 'revoked', statusLabel: '已撤销', active: false }), pick(3, { status: 'pending', statusLabel: '待审' })]
+  assert.deepEqual(brainMenu('/brain restore ', picks).items.map(i => i.text), ['/brain restore 22222222@r2'])
+  assert.deepEqual(brainMenu('/brain link ', picks).items.map(i => i.text), ['/brain link 11111111@r2 '])
+})
+
+test('C-ui: high-impact changes are confirmed only by a typed preview code, and reworded previews are dropped', () => {
+  const read = path => readFileSync(new URL('../src/' + path, import.meta.url), 'utf8')
+  const panel = read('components/brain/BrainMemoryPanel.tsx')
+  const receipt = read('components/agent-session/BrainReceipt.tsx')
+  const bar = read('components/agent-session/BrainNotice.tsx')
+  // No surface runs /brain confirm except the typed preview form.
+  for (const source of [panel, bar]) assert.doesNotMatch(source, /\/brain confirm/)
+  assert.equal(receipt.match(/run\('\/brain confirm ' \+ value\.confirm\)/g).length, 1)
+  assert.match(receipt, /if \(typed\.trim\(\)\.toUpperCase\(\) === value\.confirm\) void run\('\/brain confirm ' \+ value\.confirm\)/)
+  // Approving a preview change asks the host for a preview; editing its wording drops a shown code.
+  assert.match(panel, /onWording=\{brain\.clear\}/)
+  assert.match(panel, /if \(change\.preview\) onWording\?\.\(\)/)
+  assert.match(receipt, /const clear = \(\) => \{ if \(!busy\.current\) setResult\(null\) \}/)
+  // Revocations link their replacement; link and restore are person-only panel sections.
+  assert.match(receipt, /onOpenEntry\(change\.replacement!\.id\)/)
+  assert.match(panel, /maintenance && selected\.review && selected\.card\.status === 'confirmed' && !selected\.global/)
+  assert.match(panel, /restoreAction\(selected\)/)
+  // The notice never settles a change proposal.
   assert.match(bar, /notice\.quick && onRun/)
 })
