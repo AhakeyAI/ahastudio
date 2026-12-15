@@ -93,12 +93,36 @@ const updateDefinition = {
     },
   },
 }
+const evidenceItem = createSchema.properties.evidence.items
+// Maintenance adds evidence to, revokes or rescopes one confirmed entry; `scope`, `reason` and `basis` are shared.
+const maintenanceDefinition = {
+  name: BRAIN_PROPOSE,
+  description: updateDefinition.description + ' ' +
+    'update may instead or also carry patch.addEvidence (1-5 refs like evidence, no digest). ' +
+    'action "revoke": target, reason, basis, optional replacementId of the confirmed entry that supersedes it; low usage alone is never a reason. ' +
+    'action "rescope": target, scope (project/branch/task/platform, from your current context), reason, basis. ' +
+    'If code departs from a hard constraint, ask the person to check the code; never propose loosening the rule. ' +
+    'A create reply may list related entries: if one already says it, tell the person instead of proposing again.',
+  inputSchema: {
+    ...updateDefinition.inputSchema,
+    properties: {
+      ...updateDefinition.inputSchema.properties,
+      action: { type: 'string', enum: ['create', 'update', 'revoke', 'rescope'], default: 'create' },
+      patch: {
+        ...updateDefinition.inputSchema.properties.patch,
+        properties: { ...updateDefinition.inputSchema.properties.patch.properties, addEvidence: { type: 'array', minItems: 1, maxItems: 5, items: evidenceItem } },
+      },
+      replacementId: { type: 'string', format: 'uuid' },
+    },
+  },
+}
 /**
- * The BrainPropose definition a caller lists: `update` only while the host switch is on, and the
- * rules for telling lasting decisions from one-off choices only while active distillation is on.
+ * The BrainPropose definition a caller lists: `update` only while the change switch is on, the
+ * maintenance actions only while that switch is on, and the rules for telling lasting decisions from
+ * one-off choices only while active distillation is on.
  */
-export function brainProposeDefinition(changes: boolean, distill = false) {
-  const base = changes ? updateDefinition : createDefinition
+export function brainProposeDefinition(changes: boolean, distill = false, maintenance = false) {
+  const base = maintenance ? maintenanceDefinition : changes ? updateDefinition : createDefinition
   return distill ? { ...base, description: base.description + ' ' + BRAIN_PROPOSE_DISTILL_RULES } : base
 }
 
@@ -196,7 +220,7 @@ export function createBrainMcp(deps: BrainHostDeps, ws?: WorkstreamService, dist
         let propose = false
         try { propose = Boolean(proposals && proposerOf(current())) } catch { /* Read-only caller. */ }
         return { ...catalog, tools: [...catalog.tools, BRAIN_QUERY, ...(propose ? [BRAIN_PROPOSE] : [])],
-          toolDefs: [...catalog.toolDefs, definition, ...(propose ? [brainProposeDefinition(proposals!.changes, Boolean(distill))] : [])] }
+          toolDefs: [...catalog.toolDefs, definition, ...(propose ? [brainProposeDefinition(proposals!.changes, Boolean(distill), proposals!.maintenance)] : [])] }
       },
     }
     return mount

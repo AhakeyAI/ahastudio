@@ -46,7 +46,16 @@ export interface BrainChangeCard {
   evidence?: BrainCard['evidence']
   /** Why the card can no longer be approved, or why the person turned it down. */
   note?: string
+  /** `update`: the evidence references accepting would add. */
+  added?: string[]
+  /** `rescope`: the scope now and proposed, and which sessions gain or lose the entry. */
+  scope?: ScopeChange
+  /** `revoke`: the confirmed entry named as its replacement. */
+  replacement?: { id: string; short: string; title: string }
+  /** Accepting shows a preview with a six-character code first. */
+  preview?: true
 }
+export interface ScopeChange { before: string; after: string; widens: boolean; gained: string[]; lost: string[] }
 
 /** One row of the composer entry picker. */
 export interface BrainPick {
@@ -105,6 +114,30 @@ function sourceText(e: Entry) {
   return e.sourceType + ' · ' + e.sourceId
 }
 
+const scopePart = (key: keyof Scope, value: string) => key === 'branch' ? '分支 ' + value
+  : key === 'task' ? '任务 ' + taskName(value) : '平台 ' + (platformLabel[platformName(value) ?? value] ?? value)
+
+/** What moving an entry from `from` to `to` changes: sessions that start and stop seeing it. */
+export function scopeChange(from: Scope, to: Scope, widens: boolean): ScopeChange {
+  const gained: string[] = []
+  const lost: string[] = []
+  for (const key of ['branch', 'platform', 'task'] as const) {
+    const was = from[key]
+    const next = to[key]
+    if (was === next) continue
+    if (was === undefined) lost.push('不在' + scopePart(key, next!) + '的会话')
+    else if (next === undefined) gained.push('不在' + scopePart(key, was) + '的会话')
+    else {
+      gained.push(scopePart(key, next) + '的会话')
+      lost.push(scopePart(key, was) + '的会话')
+    }
+  }
+  return { before: scopeText(from), after: scopeText(to), widens, gained, lost }
+}
+
+export const refLabel = (r: Entry['evidenceRefs'][number] | Omit<Entry['evidenceRefs'][number], 'digest'>) =>
+  [r.path, r.symbol, r.task && '任务 ' + taskName(r.task), '提交 ' + r.commit.slice(0, 7)].filter(Boolean).join(' · ')
+
 export const changeStatusName: Record<ChangeProposal['status'], string> = {
   pending: '待审', applied: '已采纳', rejected: '已驳回', stale: '已过期',
 }
@@ -116,6 +149,7 @@ const wording = (e: Pick<Entry, 'title' | 'body'>) => ({ title: e.title, body: e
 export function changeCard(p: ChangeProposal, short: (id: string) => string, view: {
   target: Entry; revision: number; before?: Pick<Entry, 'title' | 'body'>; after?: Pick<Entry, 'title' | 'body'>
   evidence?: EvidenceResult; note?: string
+  added?: string[]; scope?: ScopeChange; replacement?: BrainChangeCard['replacement']; preview?: boolean
 }): BrainChangeCard {
   const t = view.target
   const shown = card(t, short)
@@ -129,6 +163,10 @@ export function changeCard(p: ChangeProposal, short: (id: string) => string, vie
     basis: basisName[p.basis], source: '模型提议 · ' + p.source,
     ...(view.evidence ? { evidence: { state: view.evidence.state, label: evidenceLabel[view.evidence.state], notes: view.evidence.notes } } : {}),
     ...(view.note ? { note: view.note } : p.status === 'rejected' && p.decision?.reason ? { note: '驳回原因：' + p.decision.reason } : {}),
+    ...(view.added?.length ? { added: view.added } : {}),
+    ...(view.scope ? { scope: view.scope } : {}),
+    ...(view.replacement ? { replacement: view.replacement } : {}),
+    ...(view.preview ? { preview: true as const } : {}),
   }
 }
 
@@ -142,8 +180,7 @@ export function card(e: Entry, short: (id: string) => string,
     flags: [e.hardConstraint && '硬约束', e.alwaysOn && '常驻', e.priority > 0 && '优先级 ' + e.priority]
       .filter((flag): flag is string => Boolean(flag)),
     tags: e.tags, source: sourceText(e),
-    refs: e.evidenceRefs.map(r => [r.path, r.symbol, r.task && '任务 ' + taskName(r.task), '提交 ' + r.commit.slice(0, 7)]
-      .filter(Boolean).join(' · ')),
+    refs: e.evidenceRefs.map(refLabel),
     ...(extra.evidence ? { evidence: { state: extra.evidence.state, label: evidenceLabel[extra.evidence.state], notes: extra.evidence.notes } } : {}),
     ...(extra.note ? { note: extra.note } : e.status === 'rejected' && e.reason ? { note: '驳回原因：' + e.reason } : {}),
   }

@@ -1,6 +1,6 @@
 // Pure logic for the right-panel project memory tool. Every write is a /brain command string that
 // goes through the same IPC and identity checks as a command the person types in a conversation.
-import type { BrainChangeCard, BrainOverview, BrainOverviewChange, BrainOverviewItem } from '../types';
+import type { BrainAction, BrainChangeCard, BrainOverview, BrainOverviewChange, BrainOverviewItem } from '../types';
 import type { DiffLine } from './git-panel-model';
 
 export type BrainFilter = 'active' | 'pending' | 'review' | 'idle' | 'all';
@@ -50,7 +50,9 @@ export function filterBrainChanges(changes: readonly BrainOverviewChange[] | und
   return changes.filter(({ change }) => {
     if (!terms.length) return true;
     const haystack = [change.target.title, change.short, change.target.short, change.reason ?? '',
-      change.before?.title ?? '', change.before?.body ?? '', change.after?.title ?? '', change.after?.body ?? ''].join('\n').toLowerCase();
+      change.before?.title ?? '', change.before?.body ?? '', change.after?.title ?? '', change.after?.body ?? '',
+      CHANGE_LABELS[change.action].heading, change.replacement?.title ?? '', change.scope?.before ?? '', change.scope?.after ?? '',
+      ...(change.added ?? [])].join('\n').toLowerCase();
     return terms.every((term) => haystack.includes(term));
   });
 }
@@ -136,7 +138,7 @@ export function brainNotices(overview: BrainOverview | null, dismissed: Readonly
     const by = [...new Set(changes.map(changeProposer))];
     notices.push({
       kind: 'changes', keys: changes.map(changeKey),
-      title: `${by.length === 1 ? by[0] + ' ' : '模型'}建议修改 ${changes.length} 条已确认记忆`,
+      title: `${by.length === 1 ? by[0] + ' ' : '模型'}建议${changes.some(isMaintenanceChange) ? '维护' : '修改'} ${changes.length} 条已确认记忆`,
       detail: `${quoted(changes.slice(0, 2).map((change) => change.target.title), changes.length)} · 你采纳前原条目保持不变`,
       action: '查看变更', filter: 'pending',
       ...(changes.length === 1 ? { entryId: changes[0]!.id } : {}),
@@ -314,4 +316,78 @@ function lineDiff(a: readonly string[], b: readonly string[]): Array<['context' 
   }
   a.slice(endA).forEach((line) => out.push(['context', line]));
   return out;
+}
+
+/** How a change proposal reads in a row and as a card heading. */
+export const CHANGE_LABELS: Record<BrainChangeCard['action'], { prefix: string; heading: string }> = {
+  update: { prefix: '改：', heading: '修改建议' },
+  revoke: { prefix: '撤销：', heading: '撤销建议' },
+  rescope: { prefix: '调整范围：', heading: '调整范围建议' },
+};
+
+/** True when an update only adds evidence and leaves the wording as it is. */
+export function evidenceOnly(change: BrainChangeCard): boolean {
+  return change.action === 'update' && Boolean(change.added?.length) &&
+    (!change.before || !change.after || (change.before.title === change.after.title && change.before.body === change.after.body));
+}
+
+export function changePrefix(change: BrainChangeCard): string {
+  return evidenceOnly(change) ? '补充依据：' : CHANGE_LABELS[change.action].prefix;
+}
+
+export function changeHeading(change: BrainChangeCard): string {
+  return evidenceOnly(change) ? '补充依据建议' : CHANGE_LABELS[change.action].heading;
+}
+
+/** Added evidence, revocation and rescoping: what the maintenance switch governs. */
+export function isMaintenanceChange(change: BrainChangeCard): boolean {
+  return change.action !== 'update' || Boolean(change.added?.length);
+}
+
+/** The host offers adoption only while it may be applied now; with maintenance off a maintenance proposal never is. */
+export function changeAdoptable(row: BrainOverviewChange): boolean {
+  return row.actions.some((action) => action.command.startsWith('/brain approve '));
+}
+
+export function adoptLabel(change: BrainChangeCard, edited: boolean): string {
+  if (change.preview) return edited ? '按修改预览' : '预览后采纳';
+  return edited ? '按修改采纳' : '采纳';
+}
+
+export type ChangeTone = 'plain' | 'warn' | 'review';
+
+/** The banner above one change proposal: what adopting does, or why it cannot be adopted now. */
+export function changeHint(row: BrainOverviewChange, maintenance: boolean): { text: string; tone: ChangeTone } {
+  const { change } = row;
+  if (change.status !== 'pending') return { text: change.note ?? '这条建议已不能采纳。', tone: 'review' };
+  if (isMaintenanceChange(change) && !maintenance) return { text: '维护功能已关闭：这条建议可以查看或驳回，暂不能采纳。', tone: 'warn' };
+  if (change.evidence && change.evidence.state !== 'verified') {
+    return { text: '原条目的依据' + (change.evidence.state === 'review' ? '需复核' : '无法核验') + '：请先复核原条目，或驳回这条建议。', tone: 'review' };
+  }
+  if (change.action === 'revoke') return { text: '撤销建议 · 采纳后这条记忆不再提供给模型；修订历史保留，之后可恢复为待审候选。采纳前需输入预览码。', tone: 'plain' };
+  if (change.action === 'rescope') {
+    return change.preview
+      ? { text: '调整范围建议 · 范围会放宽或改变，采纳前需输入预览码确认。', tone: 'plain' }
+      : { text: '调整范围建议 · 只缩小范围，可直接采纳。', tone: 'plain' };
+  }
+  if (change.added?.length) return { text: changeHeading(change) + ' · 采纳前需输入预览码，确认时会再次核验依据。', tone: 'plain' };
+  return { text: '修改建议 · 采纳前原条目保持不变，采纳后从下一轮对话起生效', tone: 'plain' };
+}
+
+/** Pending project candidates with evidence that could replace a review entry; the host still checks both sides. */
+export function linkCandidates(items: readonly BrainOverviewItem[], review: BrainOverviewItem): BrainOverviewItem[] {
+  return items.filter((item) => item.card.status === 'pending' && !item.batch && !item.global &&
+    item.card.refs.length > 0 && item.card.id !== review.card.id);
+}
+
+/** Replaces a review entry with one pending candidate: `/brain link <entry>@rN <candidate>@rN`. */
+export function linkCommand(review: BrainOverviewItem, candidate: BrainOverviewItem | undefined): Built {
+  if (!review.review || review.card.status !== 'confirmed' || review.global) return { ok: false, error: '只有需复核的项目记忆可以用候选更新。' };
+  if (!candidate) return { ok: false, error: '请先选择一条候选。' };
+  return { ok: true, command: `/brain link ${review.card.id}@r${review.card.revision} ${candidate.card.id}@r${candidate.card.revision}` };
+}
+
+/** The host's restore button on a revoked entry, if maintenance is on. */
+export function restoreAction(item: BrainOverviewItem): BrainAction | undefined {
+  return item.actions.find((action) => /^\/brain (?:me )?restore /.test(action.command));
 }

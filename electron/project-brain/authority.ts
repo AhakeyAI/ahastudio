@@ -17,8 +17,14 @@ export type Submission = z.infer<typeof submission>
 export interface BrainOptions {
   clock?: () => number
   secrets: () => readonly string[]
-  /** Host switch: project stores move to schema 2 and models may propose updates to confirmed entries. */
+  /** Host switch: models may propose updates to confirmed entries; a store moves to schema 2 with the first one. */
   changes?: boolean
+  /**
+   * Host switch: models may also propose maintenance (an update adding evidence, `revoke`, `rescope`),
+   * and the person may link review entries and restore revoked ones. A store moves to schema 3 with the first
+   * maintenance proposal and stays there.
+   */
+  maintenance?: boolean
 }
 
 export function checkPerson(input: Submission, projectId: string, now: number, after = -1) {
@@ -72,16 +78,27 @@ export class Previews<T> {
   }
 
   consume(person: Submission, now: number, code: string): T {
+    const value = this.peek(person, now, code)
+    this.pending.delete(person.sessionId)
+    return value
+  }
+
+  /** What a code would confirm, checked like `consume` but left in place for the asynchronous checks before it. */
+  peek(person: Submission, now: number, code: string): T {
     const p = this.pending.get(person.sessionId)
     if (!p || p.owner !== this.owner || p.code !== typedCode(code) || p.role !== person.role || now - p.time >= 120_000) {
       throw new Error('brain_preview_invalid')
     }
     checkPerson(person, p.projectId, now, p.time)
-    this.pending.delete(person.sessionId)
     return p.value as T
   }
 
   clear() {
     for (const [id, p] of this.pending) if (p.owner === this.owner) this.pending.delete(id)
+  }
+
+  /** Drops the session's code from this issuer, so a preview that failed its checks cannot be confirmed later. */
+  drop(person: Pick<Submission, 'sessionId'>) {
+    if (this.pending.get(person.sessionId)?.owner === this.owner) this.pending.delete(person.sessionId)
   }
 }

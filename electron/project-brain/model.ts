@@ -39,7 +39,7 @@ export const MAX_ENTRY_REFS = 20
  * project stores, never in the registry and never bound to a directory.
  */
 export const USER_LAYER_ID = '00000000-0000-4000-8000-000000000001'
-const evidence = z.strictObject({
+export const evidence = z.strictObject({
   commit: z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/),
   path: z.string().min(1).max(1024).refine(p =>
     !/[:\0\\]/.test(p) && p.split('/').every(s => s && s !== '.' && s !== '..')),
@@ -83,16 +83,39 @@ export const PROPOSAL_PAUSE_BYTES = 28 * 1024 * 1024
 /** Decided proposals kept for audit and duplicate suppression; older ones are dropped on write. */
 export const MAX_SETTLED_CHANGES = 200
 export const CHANGE_BASES = ['user_decision', 'code_fact', 'inference'] as const
+/** The wording a person or an `update` may change. */
 export const changePatch = z.strictObject({ title: label.optional(), body: body.optional() })
   .refine(patch => patch.title !== undefined || patch.body !== undefined)
+/** At most this many references one `update` may add; the entry keeps at most `MAX_ENTRY_REFS`. */
+export const MAX_ADDED_REFS = 5
+export const CHANGE_ACTIONS = ['update', 'revoke', 'rescope'] as const
+// One flat whitelist keeps proposals stored before maintenance actions readable; each action may
+// only carry its own fields (see `patchFits`). A model never supplies a digest.
+export const storedPatch = z.strictObject({
+  title: label.optional(), body: body.optional(),
+  addEvidence: z.array(evidence.omit({ digest: true })).min(1).max(MAX_ADDED_REFS).optional(),
+  scope: scope.optional(),
+  replacementId: uuid.optional(),
+})
+export type ChangePatch = z.infer<typeof storedPatch>
+export function patchFits(action: typeof CHANGE_ACTIONS[number], patch: ChangePatch) {
+  const keys = Object.keys(patch).filter(key => patch[key as keyof ChangePatch] !== undefined)
+  if (action === 'update') {
+    return keys.length > 0 && keys.every(key => key === 'title' || key === 'body' || key === 'addEvidence')
+  }
+  if (action === 'rescope') return keys.length === 1 && keys[0] === 'scope'
+  return keys.every(key => key === 'replacementId')
+}
+/** References compare by what they point at; a baseline digest is not part of it. */
+export const refKey = (ref: Pick<Entry['evidenceRefs'][number], 'commit' | 'path' | 'symbol' | 'task'>) =>
+  JSON.stringify([ref.commit, ref.path, ref.symbol ?? null, ref.task ?? null])
+const sameRefs = (a: Entry, b: Entry) => isDeepStrictEqual(a.evidenceRefs.map(refKey), b.evidenceRefs.map(refKey))
 // A proposal never takes a revision of its target: only the person's decision writes one.
 // Its content is immutable; once decided only the audit fields stay, the text lives in the entry history.
-export const changeProposal = z.strictObject({
+const proposalFields = {
   proposalId: uuid,
-  action: z.literal('update'),
   /** The target revisions the proposer read: the base the change is shown against. */
   targets: z.array(target).length(1),
-  patch: changePatch.optional(),
   reason: z.string().trim().min(1).max(500).optional(),
   basis: z.enum(CHANGE_BASES),
   proposedBy: label,
@@ -102,8 +125,17 @@ export const changeProposal = z.strictObject({
   status: z.enum(['pending', 'applied', 'rejected', 'stale']),
   decidedAt: timestamp.optional(),
   decision: z.strictObject({ confirmationRef: uuid.optional(), revision: revision.optional(), reason: label.optional() }).optional(),
-})
+}
+/**
+ * Version 2 proposals exactly as builds before maintenance read them: wording updates only. Those
+ * builds refuse anything else in a version 2 file, so maintenance proposals live only in version 3.
+ */
+const changeProposalV2 = z.strictObject({ ...proposalFields, action: z.literal('update'), patch: changePatch.optional() })
+export const changeProposal = z.strictObject({ ...proposalFields, action: z.enum(CHANGE_ACTIONS), patch: storedPatch.optional() })
+  .refine(p => !p.patch || patchFits(p.action, p.patch))
 export type ChangeProposal = z.infer<typeof changeProposal>
+/** Adding evidence, revoking and rescoping: proposals only a version 3 store can hold. */
+export const isMaintenance = (p: Pick<ChangeProposal, 'action' | 'patch'>) => p.action !== 'update' || p.patch?.addEvidence !== undefined
 
 const stored = {
   projectId: uuid, revision: z.int().nonnegative(),
@@ -111,26 +143,41 @@ const stored = {
 }
 /** Version 1 has no proposals. The person's own layer always stays at version 1. */
 const snapshotV1 = z.strictObject({ version: z.literal(1), ...stored })
-const snapshotV2 = z.strictObject({ version: z.literal(2), ...stored, proposals: z.array(changeProposal).max(1000) })
-export const snapshot = z.discriminatedUnion('version', [snapshotV1, snapshotV2])
-export const SNAPSHOT_VERSION = 2
+/** Version 2 holds wording updates only (Stage A change proposals). */
+const snapshotV2 = z.strictObject({ version: z.literal(2), ...stored, proposals: z.array(changeProposalV2).max(1000) })
+/** Version 3 also holds maintenance proposals: added evidence, revocations and rescopes. */
+const snapshotV3 = z.strictObject({ version: z.literal(3), ...stored, proposals: z.array(changeProposal).max(1000) })
+export const snapshot = z.discriminatedUnion('version', [snapshotV1, snapshotV2, snapshotV3])
+export const CHANGES_VERSION = 2
+export const MAINTENANCE_VERSION = 3
+export const SNAPSHOT_VERSION = MAINTENANCE_VERSION
+export type SchemaVersion = 1 | 2 | 3
 /** In memory every store carries `proposals`; a version 1 file is written without it. */
-export type State = Omit<z.infer<typeof snapshotV2>, 'version'> & { version: 1 | 2 }
+export type State = Omit<z.infer<typeof snapshotV3>, 'version'> & { version: SchemaVersion }
+
+/** The oldest schema that can hold this proposal. */
+export const proposalVersion = (p: Pick<ChangeProposal, 'action' | 'patch'>): SchemaVersion =>
+  isMaintenance(p) ? MAINTENANCE_VERSION : CHANGES_VERSION
 
 export function encode(state: State) {
-  if (state.version === 2) return state
+  if (state.version === 3) return state
+  if (state.version === 2) {
+    if (state.proposals.some(isMaintenance)) throw new Error('brain_maintenance_unsupported')
+    return state
+  }
   const { proposals, ...rest } = state
   if (proposals.length) throw new Error('brain_changes_unsupported')
   return rest
 }
 
+// Keep the original file when the migrated one could not be read back.
+const fits = <T>(next: T) => {
+  if (Buffer.byteLength(JSON.stringify(next)) > BRAIN_FILE_LIMIT) throw new Error('brain_migration_too_large')
+  return next
+}
 export const migrations = {
-  1: (data: Record<string, unknown>) => {
-    const next = { ...data, version: 2, proposals: [] }
-    // Keep the original file when the migrated one could not be read back.
-    if (Buffer.byteLength(JSON.stringify(next)) > BRAIN_FILE_LIMIT) throw new Error('brain_migration_too_large')
-    return next
-  },
+  1: (data: Record<string, unknown>) => fits({ ...data, version: 2, proposals: [] }),
+  2: (data: Record<string, unknown>) => fits({ ...data, version: 3 }),
 }
 const rank = target.extend({ action: z.literal('rank'), hardConstraint: z.boolean(),
   alwaysOn: z.boolean(), priority: z.int().min(0).max(100) })
@@ -154,6 +201,9 @@ export const highImpact = z.discriminatedUnion('action', [
   // Every listed candidate the person wrote or imported themselves, approved together after one preview.
   z.strictObject({ action: z.literal('approveOwn'), ids: z.array(uuid).min(1).max(100) }),
   z.strictObject({ action: z.literal('recover') }),
+  // Applying one change proposal whose effect needs a second look: added evidence, a revocation, or
+  // a scope that widens or crosses. `title`/`body` are the person's final wording of an update.
+  target.extend({ action: z.literal('change'), proposalId: uuid, title: label.optional(), body: body.optional() }),
 ])
 export type Change = z.infer<typeof change>
 export type HighImpact = z.infer<typeof highImpact>
@@ -235,9 +285,50 @@ export function changeState(p: ChangeProposal, entries: readonly Entry[], now: n
   }
   if (!target || !base || !p.patch) return { state: 'stale', why: '目标条目已不存在', target, base }
   if (!ordinary(target, now)) return { state: 'stale', why: '目标已不在生效，或已设为硬约束、常驻或高优先级', target, base }
-  if (!isDeepStrictEqual(target.scope, base.scope)) return { state: 'stale', why: '目标的适用范围已变更', target, base }
-  const fields = (['title', 'body'] as const).filter(key => p.patch![key] !== undefined)
-  if (fields.some(key => target![key] !== base![key])) return { state: 'stale', why: '目标的标题或正文已被修改', target, base }
-  if (fields.every(key => target![key] === p.patch![key])) return { state: 'stale', why: '目标已包含这项修改', target, base }
-  return { state: 'ready', target, base }
+  const why = conflict(p.action, p.patch, base, target) ?? settled(p.action, p.patch, target, entries, now)
+  return why ? { state: 'stale', why, target, base } : { state: 'ready', target, base }
 }
+
+/**
+ * Why a newer revision of the target conflicts with what a proposal changes, if it does. A revision
+ * that only touched other fields (for example a verified baseline) rebases the proposal instead.
+ */
+export function conflict(action: ChangeProposal['action'], patch: ChangePatch, base: Entry, target: Entry) {
+  if (!isDeepStrictEqual(target.scope, base.scope)) return '目标的适用范围已变更'
+  if (action === 'rescope') return undefined
+  // A revocation argues about what the entry says.
+  const fields = action === 'revoke' ? ['title', 'body'] as const : (['title', 'body'] as const).filter(key => patch[key] !== undefined)
+  if (fields.some(key => target[key] !== base[key])) return '目标的标题或正文已被修改'
+  if (action === 'update' && patch.addEvidence && !sameRefs(target, base)) return '目标的依据已变更'
+  return undefined
+}
+
+/** The references an `update` still adds to `target`: those it does not already carry. */
+export function addedRefs(patch: ChangePatch, target: Entry) {
+  const present = new Set(target.evidenceRefs.map(refKey))
+  return (patch.addEvidence ?? []).filter(ref => {
+    const key = refKey(ref)
+    if (present.has(key)) return false
+    present.add(key)
+    return true
+  })
+}
+
+// Why the target no longer needs the change, or can no longer take it.
+function settled(action: ChangeProposal['action'], patch: ChangePatch, target: Entry, entries: readonly Entry[], now: number) {
+  if (action === 'rescope') return isDeepStrictEqual(patch.scope, target.scope) ? '目标已是这个范围' : undefined
+  if (action === 'revoke') {
+    if (!patch.replacementId) return undefined
+    const replacement = entries.find(e => e.id === patch.replacementId && e.status !== 'superseded')
+    return replacement && replacement.status === 'confirmed' && !(replacement.expiresAt !== undefined && replacement.expiresAt <= now)
+      ? undefined : '替代条目已不再生效'
+  }
+  const added = addedRefs(patch, target)
+  if (target.evidenceRefs.length + added.length > MAX_ENTRY_REFS) return '依据总数将超过 ' + MAX_ENTRY_REFS + ' 条'
+  const words = (['title', 'body'] as const).filter(key => patch[key] !== undefined)
+  if (!added.length && words.every(key => target[key] === patch[key])) return '目标已包含这项修改'
+  return undefined
+}
+
+/** A scope change that only narrows: every session the new scope covers, the old one covered too. */
+export const narrows = (from: Scope, to: Scope) => applies(from, to)

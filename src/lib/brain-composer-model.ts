@@ -34,6 +34,8 @@ interface ActionSpec {
   text: string;
   run?: true;
   member?: true;
+  /** Offered only while the host has maintenance on. */
+  maintenance?: true;
   hint?: string;
 }
 
@@ -56,6 +58,8 @@ const ACTIONS: readonly ActionSpec[] = [
   { id: 'rank', label: '/brain rank', description: '调整硬约束、常驻和优先级', keywords: ['优先级', '硬约束', '常驻', '排序'], text: '/brain rank ', hint: '选择条目' },
   { id: 'verify', label: '/brain verify', description: '依据文件变了：以当前文件为新的核验基线', keywords: ['核验', '基线', '复核', '依据'], text: '/brain verify ', hint: '选择条目' },
   { id: 'quote', label: '/brain quote', description: '把一条记忆附到下一条消息', keywords: ['引用', '附带', '附上'], text: '/brain quote ', hint: '选择条目' },
+  { id: 'link', label: '/brain link', description: '用一条依据已核对的待审候选更新需复核的记忆：先选条目，再填候选 ID', keywords: ['关联', '替换', '复核', '候选', 'link'], text: '/brain link ', hint: '选择需复核的条目', maintenance: true },
+  { id: 'restore', label: '/brain restore', description: '把已撤销的记忆恢复为待审候选（历史不变）', keywords: ['恢复', '撤回撤销', 'restore'], text: '/brain restore ', hint: '选择已撤销的条目', maintenance: true },
   { id: 'history', label: '/brain history', description: '查看一条记忆的修订历史', keywords: ['历史', '修订', '版本'], text: '/brain history ', hint: '选择条目' },
   { id: 'list all', label: '/brain list all', description: '列出全部记忆，包括已驳回和已撤销', keywords: ['全部', '所有', 'all'], text: '/brain list all', run: true },
   { id: 'seed', label: '/brain seed', description: '从仓库文档和任务中提取候选（仍需你审核）', keywords: ['提取', '导入', '扫描', '种子'], text: '/brain seed', run: true },
@@ -66,7 +70,7 @@ const ACTIONS: readonly ActionSpec[] = [
 ];
 const RUNNABLE = new Set(['list', 'help', 'seed', 'projects', 'retry', 'recover', 'me']);
 const ENTRY_ACTIONS = new Set(['show', 'history', 'quote', 'approve', 'reject', 'revoke', 'verify', 'edit', 'retitle',
-  'scope', 'rank', 'purge', 'batch', 'rewrite', 'global']);
+  'scope', 'rank', 'purge', 'batch', 'rewrite', 'global', 'link', 'restore']);
 const MEMBER_ENTRY_ACTIONS = new Set(['show']);
 const REMEMBER = /^(?:记住|记下|remember\b)/iu;
 const MAX_ENTRIES = 30;
@@ -78,10 +82,10 @@ function actionScore(spec: ActionSpec, query: string) {
   return spec.description.includes(query) ? 2 : null;
 }
 
-function actionStage(query: string, member: boolean): BrainMenu {
+function actionStage(query: string, member: boolean, maintenance: boolean): BrainMenu {
   const q = query.toLowerCase();
   const specs = ACTIONS.flatMap((spec) => {
-    const score = member && !spec.member ? null : actionScore(spec, q);
+    const score = (member && !spec.member) || (!maintenance && spec.maintenance) ? null : actionScore(spec, q);
     return score === null ? [] : [{ spec, score }];
   }).sort((a, b) => a.score - b.score).map(({ spec }) => spec);
   const items: BrainSuggestion[] = specs.map((spec) => ({
@@ -132,7 +136,9 @@ function entryText(action: string, pick: BrainPick) {
     case 'rewrite': return '/brain rewrite ' + ref + ' ' + pick.title + ' | ' + (pick.body ?? '');
     case 'scope': return '/brain scope ' + ref + ' ' + (pick.scopeArgs ?? 'project');
     case 'rank': return '/brain rank ' + ref + ' ' + (pick.rankArgs ?? '0 0 0');
-    case 'approve': case 'reject': case 'revoke': case 'verify': return '/brain ' + action + ' ' + ref;
+    case 'approve': case 'reject': case 'revoke': case 'verify': case 'restore': return '/brain ' + action + ' ' + ref;
+    // The candidate follows: the person types or pastes its ID.
+    case 'link': return '/brain link ' + ref + ' ';
     default: return '/brain ' + action + ' ' + pick.short;
   }
 }
@@ -141,6 +147,8 @@ function eligibleFor(action: string, pick: BrainPick) {
   switch (action) {
     case 'approve': case 'reject': return pick.status === 'pending';
     case 'quote': return pick.status === 'confirmed' && pick.active;
+    case 'restore': return pick.status === 'revoked';
+    case 'link': return pick.status === 'confirmed';
     case 'revoke': case 'verify': case 'edit': case 'retitle': case 'rewrite': case 'scope': case 'rank': return pick.status === 'confirmed';
     // Only project-wide entries can follow the person elsewhere; the host also refuses ones tied to code.
     case 'global': return pick.status === 'confirmed' && (pick.scopeArgs ?? 'project') === 'project';
@@ -183,19 +191,22 @@ function entryStage(action: string, query: string, picks: readonly BrainPick[] |
  * The menu for a `/brain …` draft, or null when the draft needs no help (a finished command, a
  * `记住` phrase, or free text after the entry).
  */
-export function brainMenu(draft: string, picks: readonly BrainPick[] | null, opts: { member?: boolean } = {}): BrainMenu | null {
+export function brainMenu(draft: string, picks: readonly BrainPick[] | null,
+  opts: { member?: boolean; maintenance?: boolean } = {}): BrainMenu | null {
   const match = /^\s*\/brain\s+([\s\S]*)$/iu.exec(draft);
   if (!match) return null;
   const rest = match[1]!;
   const member = Boolean(opts.member);
+  const maintenance = Boolean(opts.maintenance);
   if (REMEMBER.test(rest)) return null;
-  if (!/\s/u.test(rest)) return actionStage(rest, member);
+  if (!/\s/u.test(rest)) return actionStage(rest, member, maintenance);
   const parts = /^(\S+)\s+(\S*)$/u.exec(rest);
   if (!parts) return null;
   const action = parts[1]!.toLowerCase();
   const query = parts[2]!;
   if (action === 'list') return optionStage(query, member);
   if (!ENTRY_ACTIONS.has(action) || (member && !MEMBER_ENTRY_ACTIONS.has(action))) return null;
+  if (!maintenance && ACTIONS.some((spec) => spec.id === action && spec.maintenance)) return null;
   // A revision or an exact short ID means the entry is already chosen.
   if (/@r\d+$/iu.test(query) || picks?.some((pick) => pick.short === query.toLowerCase() || pick.id === query.toLowerCase())) return null;
   return entryStage(action, query, picks);

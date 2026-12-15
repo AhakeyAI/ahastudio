@@ -180,11 +180,13 @@ function reportToolBytes() {
     { changes: true, distill: false },
     { changes: false, distill: true },
     { changes: true, distill: true },
-  ].map(({ changes, distill }) => {
-    const def = brainProposeDefinition(changes, distill)
+    { changes: true, distill: false, maintenance: true },
+    { changes: true, distill: true, maintenance: true },
+  ].map(({ changes, distill, maintenance = false }) => {
+    const def = brainProposeDefinition(changes, distill, maintenance)
     const descriptionBytes = Buffer.byteLength(def.description)
     const totalSchemaBytes = Buffer.byteLength(JSON.stringify(def))
-    return { changes, distill, descriptionBytes, deltaFromBase: descriptionBytes - base, totalSchemaBytes }
+    return { changes, distill, maintenance, descriptionBytes, deltaFromBase: descriptionBytes - base, totalSchemaBytes }
   })
   console.log('BrainPropose tool bytes:', matrix)
 }

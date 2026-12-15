@@ -98,7 +98,7 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
     whitelist, `confinedWriteProblem` for allowlisted file edits, unattended guidance, secret-redacted
     audit summaries), `mcp-tool-permissions.ts`, `worker-worktree-placement.ts`,
     `orchestration-settings.ts` (`swarmAutoTeam`, `swarmAutoCleanup`, `workstreamsEnabled`,
-    `brainChangeProposals`, `brainDistillation`),
+    `brainChangeProposals`, `brainDistillation`, `brainMaintenance`),
     `orchestration-types.ts`.
   - Companion headless kernels also live in `electron/agent-drivers/` (Claude, ACP, Pi drivers,
     capabilities, secret redaction), `electron/persistence/` (`AtomicSnapshotWriter`,
@@ -162,10 +162,15 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   `brainDistillation` on (default off), `distillation.ts` adds hints that ride existing session `developerInstructions`,
   turns, `UpdateTask` replies and notices (session closing rules, once-per-context closing check, Orchestrator done receipt /
   in_review notice, Swarm `Findings:`) plus a per-round proposal cap (rounds open before dispatch, and on each real task
-  completion); never an extra turn or wake. Contract: `docs/project-brain-query.md`; acceptance & benchmark scripts:
+  completion); never an extra turn or wake. With `brainMaintenance` on (default off), `BrainPropose` may also add evidence
+  (`patch.addEvidence`), `revoke` (optional `replacementId`) and `rescope`; added evidence, revocations and widening scopes apply
+  only after a 6-character preview code the person types (never a one-click confirm), and the person may `/brain link` a
+  verified pending candidate onto a review entry or `/brain restore` a revoked one as a pending candidate. Maintenance proposals live
+  only in schema 3 (schema 2 stays exactly the wording-update format older builds read; a store moves 1→2 / 2→3 / 1→3 only with
+  the first proposal that needs it and never back), so an older build opens a v3 store read-only. Contract: `docs/project-brain-query.md`; acceptance & benchmark scripts:
   `scripts/project-brain-{acceptance,benchmark}.mjs` (offline by default; `--live codex|claude` uses CLI quota). Tests:
   `tests/project-brain*.test.mjs`.
-  Visual harness: `screenshot/brain-preview.html` (mocked bridge, `?view=list|pending|detail|notice&w=340`)
+  Visual harness: `screenshot/brain-preview.html` (mocked bridge, `?view=list|pending|detail|notice|c-evidence|c-revoke|c-rescope|c-link&w=340`)
   with `ASV_URL` / `ASV_SHOTS` pointing `screenshot/capture.cjs` at it; its CSS imports must match `src/main.tsx`.
 - `src/components/diff/UnifiedDiffView.tsx` is the only diff renderer (right-panel `PanelPreview`,
   conversation `DiffBlock`, member `WorktreeDiff`); its model is `src/lib/unified-diff-model.ts`. Code
