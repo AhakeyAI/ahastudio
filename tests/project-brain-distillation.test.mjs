@@ -79,26 +79,30 @@ test('distillation bookkeeping: one closing check per context, one hint per task
   assert.equal(d.closingNote('s'), BRAIN_CLOSING_NOTE, 'forgotten after many conversations: one repeat at worst')
 })
 
-test('distillation hints never mention update while change proposals are off', () => {
-  const off = new BrainDistillation()
-  const explicit = new BrainDistillation({ changes: false })
-  for (const d of [off, explicit]) {
-    assert.doesNotMatch(d.sessionInstructions, /"update"/)
-    for (const note of [d.closingNote('s'), d.taskDone('ws', 'TASK-1', { hint: true })]) {
-      assert.ok(note.length > 0)
-      assert.doesNotMatch(note, /update/i)
-    }
+test('distillation hints mention update by default and never while change proposals are explicitly off', () => {
+  for (const on of [new BrainDistillation(), new BrainDistillation({ changes: true })]) {
+    assert.equal(on.sessionInstructions, BRAIN_SESSION_INSTRUCTIONS)
+    assert.match(on.sessionInstructions, /action "update"/)
+    assert.match(on.closingNote('s'), /update 旧条目/)
+    assert.match(on.taskDone('ws', 'TASK-1', { hint: true }), /update/)
   }
-  const on = new BrainDistillation({ changes: true })
-  assert.equal(on.sessionInstructions, BRAIN_SESSION_INSTRUCTIONS)
-  assert.match(on.sessionInstructions, /action "update"/)
-  assert.match(on.closingNote('s'), /update 旧条目/)
-  assert.match(on.taskDone('ws', 'TASK-1', { hint: true }), /update/)
+  const off = new BrainDistillation({ changes: false })
+  assert.doesNotMatch(off.sessionInstructions, /"update"/)
+  for (const note of [off.closingNote('s'), off.taskDone('ws', 'TASK-1', { hint: true })]) {
+    assert.ok(note.length > 0)
+    assert.doesNotMatch(note, /update/i)
+  }
 })
 
-test('settings: brainDistillation is stored only when explicitly on', () => {
-  assert.deepEqual(normalizeOrchestrationSettings({ brainDistillation: true }), { brainDistillation: true })
-  assert.deepEqual(normalizeOrchestrationSettings({ brainDistillation: false }), {})
+test('settings: Stage A/B default on, store explicit off, and preserve mixed switches', () => {
+  assert.deepEqual(normalizeOrchestrationSettings({ brainDistillation: false }), { brainDistillation: false })
+  assert.deepEqual(normalizeOrchestrationSettings({ brainDistillation: true }), {})
+  assert.deepEqual(normalizeOrchestrationSettings({ brainChangeProposals: false }), { brainChangeProposals: false })
+  assert.deepEqual(normalizeOrchestrationSettings({ brainChangeProposals: true }), {})
+  assert.deepEqual(normalizeOrchestrationSettings({ brainDistillation: false, brainChangeProposals: true }), { brainDistillation: false })
+  assert.deepEqual(normalizeOrchestrationSettings({ brainDistillation: true, brainChangeProposals: false }), { brainChangeProposals: false })
+  assert.deepEqual(normalizeOrchestrationSettings({ brainDistillation: false, brainChangeProposals: false }),
+    { brainDistillation: false, brainChangeProposals: false })
   assert.deepEqual(normalizeOrchestrationSettings({}), {})
 })
 

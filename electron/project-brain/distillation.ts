@@ -56,9 +56,9 @@ export class BrainDistillation implements BrainDistiller {
   /** Proposals spent per `scope#round|proposer`. */
   private readonly spent = new Map<string, number>()
 
-  /** `changes`: whether BrainPropose accepts `update` (the `brainChangeProposals` switch). Off by default. */
+  /** `changes`: whether BrainPropose accepts `update` (the `brainChangeProposals` switch). On by default. */
   constructor(options: { changes?: boolean } = {}) {
-    const caps = { changes: options.changes === true }
+    const caps = { changes: options.changes !== false }
     this.sessionInstructions = brainSessionInstructions(caps)
     this.closing = brainClosingNote(caps)
     this.done = brainTaskDoneNote(caps)
