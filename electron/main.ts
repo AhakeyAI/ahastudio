@@ -427,7 +427,7 @@ app.whenReady().then(async () => {
   const brainPrompt: import('./agent-runtime/brain-prompt.js').BrainPromptLoader = request => brain.prompt(request);
   const { BrainDistillation } = await import('./project-brain/distillation.js');
   // Read at startup like brainChangeProposals: hints already sent to a running model cannot be taken back.
-  const brainDistill = swarmSettings().brainDistillation === true ? new BrainDistillation() : undefined;
+  const brainDistill = swarmSettings().brainDistillation !== false ? new BrainDistillation() : undefined;
   const workstreamService = workstreamStore ? new WorkstreamService({
     brainPrompt,
     ...(brainDistill ? { brainDistill } : {}),
@@ -909,7 +909,7 @@ app.whenReady().then(async () => {
   ]);
   const brainProjects = new BrainProjects(join(app.getPath('userData'), 'project-brain'), {
     secrets: () => agentTokens.redactionSecrets(),
-    changes: swarmSettings().brainChangeProposals === true,
+    changes: swarmSettings().brainChangeProposals !== false,
     maintenance: swarmSettings().brainMaintenance === true,
   });
   const disposeBrain = registerBrainIpc(ipcCtx, { ...brainDeps, projects: brainProjects, usage: brain.usage }, () => brain.reader.invalidate(),

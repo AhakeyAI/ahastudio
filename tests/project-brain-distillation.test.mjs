@@ -79,9 +79,9 @@ test('distillation bookkeeping: one closing check per context, one hint per task
   assert.equal(d.closingNote('s'), BRAIN_CLOSING_NOTE, 'forgotten after many conversations: one repeat at worst')
 })
 
-test('settings: brainDistillation is stored only when explicitly on', () => {
-  assert.deepEqual(normalizeOrchestrationSettings({ brainDistillation: true }), { brainDistillation: true })
-  assert.deepEqual(normalizeOrchestrationSettings({ brainDistillation: false }), {})
+test('settings: brainDistillation defaults on and is stored only when explicitly off', () => {
+  assert.deepEqual(normalizeOrchestrationSettings({ brainDistillation: false }), { brainDistillation: false })
+  assert.deepEqual(normalizeOrchestrationSettings({ brainDistillation: true }), {})
   assert.deepEqual(normalizeOrchestrationSettings({}), {})
 })
 

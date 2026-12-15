@@ -525,6 +525,6 @@ test('swarmAutoTeam: plain conversations get the Swarm lobby only when explicitl
   assert.deepEqual(normalizeOrchestrationSettings({ swarmAutoTeam: true }), { swarmAutoTeam: true });
   assert.deepEqual(normalizeOrchestrationSettings({ swarmAutoTeam: false }), { swarmAutoTeam: false });
   assert.deepEqual(normalizeOrchestrationSettings({}), {});
-  assert.deepEqual(normalizeOrchestrationSettings({ brainChangeProposals: true }), { brainChangeProposals: true });
-  assert.deepEqual(normalizeOrchestrationSettings({ brainChangeProposals: false }), {});
+  assert.deepEqual(normalizeOrchestrationSettings({ brainChangeProposals: false }), { brainChangeProposals: false });
+  assert.deepEqual(normalizeOrchestrationSettings({ brainChangeProposals: true }), {});
 });
