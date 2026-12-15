@@ -162,7 +162,7 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   `brainDistillation` on (default on; `false` disables), `distillation.ts` adds hints that ride existing session `developerInstructions`,
   turns, `UpdateTask` replies and notices (session closing rules, once-per-context closing check, Orchestrator done receipt /
   in_review notice, Swarm `Findings:`) plus a per-round proposal cap (rounds open before dispatch, and on each real task
-  completion); never an extra turn or wake. With `brainMaintenance` on (default off), `BrainPropose` may also add evidence
+  completion); never an extra turn or wake. With `brainMaintenance` on (default on; `false` disables), `BrainPropose` may also add evidence
   (`patch.addEvidence`), `revoke` (optional `replacementId`) and `rescope`; added evidence, revocations and widening scopes apply
   only after a 6-character preview code the person types (never a one-click confirm), and the person may `/brain link` a
   verified pending candidate onto a review entry or `/brain restore` a revoked one as a pending candidate. Maintenance proposals live

@@ -40,10 +40,11 @@ function confirmed(b, person, title, extra) {
 const disk = file => JSON.parse(readFileSync(file, 'utf8'))
 const latest = (b, id) => b.history(id).at(-1)
 
-test('C0: brainMaintenance is stored only when explicitly on', () => {
-  assert.deepEqual(normalizeOrchestrationSettings({ brainMaintenance: true }), { brainMaintenance: true })
-  assert.deepEqual(normalizeOrchestrationSettings({ brainMaintenance: false }), {})
-  assert.deepEqual(normalizeOrchestrationSettings({ brainMaintenance: 'yes' }), {})
+test('C0: brainMaintenance defaults on and is stored only when explicitly off', () => {
+  assert.deepEqual(normalizeOrchestrationSettings({ brainMaintenance: false }), { brainMaintenance: false })
+  assert.deepEqual(normalizeOrchestrationSettings({ brainMaintenance: true }), {})
+  assert.deepEqual(normalizeOrchestrationSettings({}), {})
+  assert.deepEqual(normalizeOrchestrationSettings({ brainMaintenance: 'no' }), {})
 })
 
 test('C0: with maintenance off only plain updates are filed; the user layer never takes maintenance', t => {
