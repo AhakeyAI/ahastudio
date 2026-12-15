@@ -1,11 +1,9 @@
 import { memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type Ref } from 'react';
 import {
   ArrowUp, Eye, FileText, GitBranch, Globe, Lock, MessageCircleQuestion, MoreHorizontal, ShieldAlert, ShieldX, Square, X } from 'lucide-react';
-import { composerDrafts, invalidateQuote, type ComposerDraftAttachment } from '../../lib/composer-drafts';
+import { composerDrafts, type ComposerDraftAttachment } from '../../lib/composer-drafts';
 import { appendDraftBlock } from '../../lib/composer-targets';
 import { useBrainReceipt } from './BrainReceipt';
-import { useBrainPicks } from './useBrainPicks';
-import { brainMenu as buildBrainMenu, type BrainSuggestion } from '../../lib/brain-composer-model';
 import { prepareImageForAttachment } from '../../lib/image-compression';
 import { formatTokenCount } from '../../lib/worker-timeline-model';
 import type { UsageSummary } from '../../lib/usage-limits';
@@ -13,7 +11,6 @@ import { resolveTitleEdit } from '../../lib/session-title';
 import { UsageLimitChip } from './UsageLimitChip';
 import { ContextWatermarkChip, type ContextMaintenanceControl } from './ContextWatermarkChip';
 import { BrainContextChip } from './BrainContextChip';
-import { BrainNoticeBar } from './BrainNotice';
 import { openBrainPanel } from '../../lib/brain-panel-events';
 import { POLICY_LABELS, codexCatalogClient } from '../../lib/agent-session-client';
 import { CODEX_CAPABILITIES, DRIVER_LABELS } from '../../lib/session-capabilities';
@@ -463,33 +460,11 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
     });
   }, []);
   const brainTargetValue = useMemo(() => props.direct && draftKey ? { kind: 'session' as const, id: draftKey } : null, [props.direct, draftKey]);
-  const brain = useBrainReceipt(brainTargetValue, setBrainQuote,
-    change => setBrainQuote(old => invalidateQuote(old, change) ?? null), fillBrainDraft);
+  const brain = useBrainReceipt(brainTargetValue, fillBrainDraft);
   const brainTarget = Boolean(brainTargetValue);
-  // The memory panel is the home for an entry; without a workspace the receipt shows it inline.
-  const showBrainEntry = (id?: string) => { if (!openBrainPanel(id)) void brain.run(id ? '/brain show ' + id : '/brain list'); };
+  const showBrainEntry = () => { openBrainPanel(); };
   const brainDraft = isBrainBoardMessage(draft);
-  const brainArguments = brainDraft && !/^\s*\/brain$/iu.test(draft);
-  // Esc hides the /brain picker until the draft changes again.
-  const [brainDismissed, setBrainDismissed] = useState<string | null>(null);
-  const [brainHighlight, setBrainHighlight] = useState<{ itemId: string | null; searchKey: string | null }>({ itemId: null, searchKey: null });
-  const brainWanted = brainTarget && /^\s*\/brain\s/iu.test(draft) && brainDismissed !== draft;
-  const { picks: brainPicks, maintenance: brainMaintenance } = useBrainPicks(brainTargetValue, brainWanted);
-  const brainPicker = useMemo(() => brainWanted && window.vibeMeet?.brainCommand
-    ? buildBrainMenu(draft, brainPicks, { maintenance: brainMaintenance }) : null,
-  [brainWanted, draft, brainPicks, brainMaintenance]);
-  const brainItems = useMemo<ComposerSuggestion[]>(
-    () => brainPicker?.items.map((item) => ({ kind: 'brain' as const, id: item.id, item })) ?? [], [brainPicker]);
-  const brainActiveId = resolveMenuActiveItemId({
-    items: brainItems,
-    highlightedItemId: brainHighlight.itemId,
-    currentSearchKey: brainPicker?.key ?? null,
-    highlightedSearchKey: brainHighlight.searchKey,
-  });
-  const brainNavigated = Boolean(brainPicker && brainHighlight.itemId && brainHighlight.searchKey === brainPicker.key);
-  const onHighlightBrain = useCallback((itemId: string) => {
-    setBrainHighlight({ itemId, searchKey: brainPicker?.key ?? null });
-  }, [brainPicker?.key]);
+  const brainArguments = brainDraft && !/^\s*\/(?:brain|memory)$/iu.test(draft);
   const [attached, setAttached] = useState<ComposerDraftAttachment[]>(() => (draftKey ? composerDrafts.get(draftKey).attachments : []));
   const [preparing, setPreparing] = useState(0);
   // Trigger state adapted from T3 Code `useComposerTriggerState.ts` (MIT): edits open suggestions
@@ -661,7 +636,7 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
         canHistory: slash.canHistory,
         canRename: slash.canRename,
         canSwarm: Boolean(slash.onSwarmCommand),
-        canBrain: Boolean(window.vibeMeet?.brainCommand),
+        canBrain: Boolean(window.vibeMeet?.memory),
         skills: catalog.skills ?? [],
         ...(slash.canGoal === false ? { canGoal: false } : {}),
         ...(slash.canFeedback === false ? { canFeedback: false } : {}),
@@ -732,7 +707,7 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
 
   const handleEditTrigger = (text: string, caret: number) => {
     if (!toolbar) return;
-    if (isBrainBoardMessage(text) && !/^\s*\/brain$/iu.test(text)) return resetTrigger(null);
+    if (isBrainBoardMessage(text) && !/^\s*\/(?:brain|memory)$/iu.test(text)) return resetTrigger(null);
     const candidate = detectTrigger(text, caret);
     const allowed = (candidate?.kind === 'slash' && !slash) || (candidate?.kind === 'skill' && !capabilities.skills) ? null : candidate;
     if (isSameTrigger(dismissedTriggerRef.current, allowed)) {
@@ -746,7 +721,7 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
 
   const handleSelectTrigger = (text: string, caret: number) => {
     if (!toolbar) return;
-    if (isBrainBoardMessage(text) && !/^\s*\/brain$/iu.test(text)) return resetTrigger(null);
+    if (isBrainBoardMessage(text) && !/^\s*\/(?:brain|memory)$/iu.test(text)) return resetTrigger(null);
     const candidate = detectTrigger(text, caret);
     const allowed = (candidate?.kind === 'slash' && !slash) || (candidate?.kind === 'skill' && !capabilities.skills) ? null : candidate;
     if (!isSameTrigger(dismissedTriggerRef.current, allowed)) {
@@ -805,7 +780,6 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
       replaceTrigger(skillMention(item.skill.name));
       return;
     }
-    if (item.kind === 'brain') return;
     const cmd = item.item;
     if (cmd.type === 'skill') {
       replaceTrigger(skillMention(cmd.skill.name));
@@ -828,7 +802,7 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
         return;
       }
       if (cmd.command === 'brain') {
-        replaceTrigger('/brain');
+        replaceTrigger('/memory');
         return;
       }
       if (cmd.command === 'rename') {
@@ -848,14 +822,6 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
     }
     replaceTrigger(`/${cmd.command}`);
   }, [draft, trigger, slash, openModelPicker]);
-
-  const chooseBrain = (item: BrainSuggestion) => {
-    setBrainHighlight({ itemId: null, searchKey: null });
-    if (!item.run) return fillBrainDraft(item.text);
-    if (brain.isBusy()) return;
-    setDraft('');
-    void brain.run(item.text);
-  };
 
   const useSkill = (skill: CodexSkillOption) => {
     const el = inputRef.current;
@@ -1156,7 +1122,6 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
 
   return (
     <div className="asv-dock-inner">
-      <BrainNoticeBar target={brainTargetValue} onFallback={(command) => { void brain.run(command); }} onRun={(command) => { void brain.run(command); }} />
       {brain.card}
       {brainQuote && <div className="brain-receipt">
         <header>{brainQuote === 'invalid' ? '引用已失效，请重新引用或移除后发送' :
@@ -1246,18 +1211,6 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
               onSelect={choose}
             />
           )}
-          {!menuOpen && brainPicker && (
-            <ComposerCommandMenu
-              triggerKind="brain"
-              items={brainItems}
-              activeItemId={brainActiveId}
-              loading={brainPicker.loading}
-              heading={brainPicker.heading}
-              empty={brainPicker.empty}
-              onHighlight={onHighlightBrain}
-              onSelect={(item) => { if (item.kind === 'brain') chooseBrain(item.item); }}
-            />
-          )}
           {(attached.length > 0 || preparing > 0) && (
             <div className="asv-attach-strip">
               {attached.map((item) => item.kind === 'image' && item.previewUrl ? (
@@ -1294,11 +1247,7 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
               handleEditTrigger(event.target.value, event.target.selectionStart ?? event.target.value.length);
             }}
             onSelect={(event) => handleSelectTrigger(event.currentTarget.value, event.currentTarget.selectionStart ?? 0)}
-            onBlur={() => {
-              activateTrigger(null);
-              setBrainDismissed(draft);
-            }}
-            onFocus={() => setBrainDismissed(null)}
+            onBlur={() => activateTrigger(null)}
             onPaste={(event) => {
               if (!toolbar) return;
               const pasted = [...event.clipboardData.files];
@@ -1317,29 +1266,6 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
               }
             }}
             onKeyDown={(event) => {
-              if (brainPicker && !menuOpen && !event.nativeEvent.isComposing) {
-                if (event.key === 'Escape') {
-                  event.preventDefault();
-                  setBrainDismissed(draft);
-                  return;
-                }
-                if (brainItems.length > 0 && !event.shiftKey) {
-                  if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
-                    event.preventDefault();
-                    const step = event.key === 'ArrowDown' ? 1 : -1;
-                    const currentIndex = Math.max(0, brainItems.findIndex((item) => item.id === brainActiveId));
-                    const next = brainItems[(currentIndex + step + brainItems.length) % brainItems.length]!;
-                    setBrainHighlight({ itemId: next.id, searchKey: brainPicker.key });
-                    return;
-                  }
-                  const active = brainItems.find((item) => item.id === brainActiveId) ?? brainItems[0];
-                  if (active?.kind === 'brain' && (event.key === 'Tab' || (event.key === 'Enter' && (brainPicker.enterPicks || brainNavigated)))) {
-                    event.preventDefault();
-                    chooseBrain(active.item);
-                    return;
-                  }
-                }
-              }
               if (menuOpen && event.key === 'Escape' && !event.nativeEvent.isComposing) {
                 event.preventDefault();
                 dismissedTriggerRef.current = trigger;
@@ -1462,7 +1388,7 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
               {!compactSecondary && !props.direct && !props.onNetworkChange && props.network === true && (
                 <Chip icon={<Globe size={12} />}>联网</Chip>
               )}
-              <BrainContextChip context={props.brainContext} {...(brainTarget ? { onShow: showBrainEntry, onIrrelevant: (id: string) => { void brain.run('/brain irrelevant ' + id); } } : {})} />
+              <BrainContextChip context={props.brainContext} {...(brainTarget ? { onShow: showBrainEntry } : {})} />
               <ContextWatermarkChip usage={props.contextUsage} {...(props.contextMaintenance ? { maintenance: props.contextMaintenance } : {})} />
               {!compactSecondary && props.usageLimits && <UsageLimitChip summary={props.usageLimits} />}
               {!compactSecondary && props.usage && (

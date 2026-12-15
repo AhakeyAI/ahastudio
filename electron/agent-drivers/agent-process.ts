@@ -20,6 +20,19 @@ export function npmShimEntry(shimPath: string, read: (path: string) => string = 
   return match ? win32.join(win32.dirname(shimPath), match[1]!) : null;
 }
 
+/** The native executable an npm `.cmd` shim runs (Claude Code ships `bin/claude.exe`), so it starts without a shell. */
+export function npmShimExecutable(shimPath: string, read: (path: string) => string = (path) => readFileSync(path, 'utf8')): string | null {
+  let text: string;
+  try {
+    text = read(shimPath);
+  } catch {
+    return null;
+  }
+  // Only a package's own binary: shims also name `%dp0%\node.exe`, the interpreter for a JS entry.
+  const match = /"%(?:~?dp0)%\\(node_modules\\[^"%]+\.exe)"/iu.exec(text);
+  return match ? win32.join(win32.dirname(shimPath), match[1]!) : null;
+}
+
 /** Where a CLI resolves on this machine, or null when it is not installed. */
 export function resolveAgentCommand(command: string): string | null {
   return resolveBinaryFromPath(command);
@@ -58,11 +71,17 @@ export function spawnAgentProcess(input: {
   let file = resolved;
   let args = [...input.args];
   if (/\.(cmd|bat)$/iu.test(resolved)) {
+    // A JS entry wins: it is what shims of JS CLIs (Codex, Pi) run; a native exe is the fallback.
     const entry = npmShimEntry(resolved);
-    const node = resolveBinaryFromPath('node');
-    if (!entry || !existsSync(entry) || !node) throw new Error(`无法解析 ${input.command} 的启动脚本`);
-    file = node;
-    args = [entry, ...args];
+    const native = entry && existsSync(entry) ? null : npmShimExecutable(resolved);
+    if (native && existsSync(native)) {
+      file = native;
+    } else {
+      const node = resolveBinaryFromPath('node');
+      if (!entry || !existsSync(entry) || !node) throw new Error(`无法解析 ${input.command} 的启动脚本`);
+      file = node;
+      args = [entry, ...args];
+    }
   }
   const env = agentEnvironment(input.env, input.envToDelete);
   return process.platform === 'win32'

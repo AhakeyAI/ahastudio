@@ -52,6 +52,7 @@ import { WorkstreamIncomingMessageCard, WorkstreamMessageToolCard } from '../wor
 import { WorkstreamTaskToolCard } from '../workstream/WorkstreamTaskToolCard';
 import { useAgentSession } from './session-context';
 import { useSessionDisclosure } from './session-disclosure-store';
+import { MemoryUpdatedRow } from './MemoryUpdatedRow';
 
 const LONG_PROMPT_CHARS = 1200;
 const LONG_PROMPT_LINES = 16;
@@ -402,8 +403,10 @@ export const TurnView = memo(function TurnView({
   const answerItemIds = useMemo(() => selectTurnAnswerItemIds(turn.items), [turn.items]);
   const activity = useMemo(() => describeTurnActivity(turn, { stopping: running && stopping }), [turn, running, stopping]);
   const liveReasoningId = activity?.reasoning?.item.id ?? null;
+  // A memory receipt sits quietly under the reply, never inside the work log.
+  const memoryNotes = useMemo(() => turn.items.flatMap((item) => (item.kind === 'notice' && item.memory ? [{ id: item.id, memory: item.memory }] : [])), [turn.items]);
   const visibleItems = useMemo(
-    () => (liveReasoningId ? turn.items.filter((item) => item.id !== liveReasoningId) : turn.items),
+    () => turn.items.filter((item) => item.id !== liveReasoningId && !(item.kind === 'notice' && item.memory)),
     [turn.items, liveReasoningId],
   );
   const blocks = useMemo(() => groupTimelineItems(visibleItems, isWorkstreamCardToolItem), [visibleItems]);
@@ -449,6 +452,7 @@ export const TurnView = memo(function TurnView({
         {!running && turn.error && (
           <SessionNoticeRow level={turn.status === 'failed' ? 'error' : 'warning'} text={turn.error} />
         )}
+        {memoryNotes.map((note) => <MemoryUpdatedRow key={note.id} note={note.memory} />)}
         {activity && <SessionTurnActivityLine turnKey={turn.key} activity={activity} />}
         {completedAt !== null && <TurnTimestamp completedAt={completedAt} />}
       </div>

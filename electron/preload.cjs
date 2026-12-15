@@ -229,18 +229,26 @@ const api = {
       return () => ipcRenderer.removeListener('swarm:member-timeline-patch', listener);
     },
   },
-  brainCommand: (opts) => ipcRenderer.invoke('project-brain:command', opts),
-  brainEntries: (opts) => ipcRenderer.invoke('project-brain:entries', opts),
-  onBrainInvalidate: (cb) => {
-    const listener = (_event, change) => cb(change ?? {});
-    ipcRenderer.on('project-brain:invalidate', listener);
-    return () => ipcRenderer.removeListener('project-brain:invalidate', listener);
-  },
-  brainOverview: (opts) => ipcRenderer.invoke('project-brain:overview', opts),
-  onBrainChanged: (cb) => {
-    const listener = () => cb();
-    ipcRenderer.on('project-brain:changed', listener);
-    return () => ipcRenderer.removeListener('project-brain:changed', listener);
+  memory: {
+    overview: (opts) => ipcRenderer.invoke('memory:overview', opts),
+    history: (opts) => ipcRenderer.invoke('memory:history', opts),
+    quickAdd: (opts) => ipcRenderer.invoke('memory:quick-add', opts),
+    edit: (opts) => ipcRenderer.invoke('memory:edit', opts),
+    forget: (opts) => ipcRenderer.invoke('memory:forget', opts),
+    undo: (opts) => ipcRenderer.invoke('memory:undo', opts),
+    open: (opts) => ipcRenderer.invoke('memory:open', opts),
+    tidyNow: (opts) => ipcRenderer.invoke('memory:tidy-now', opts),
+    command: (opts) => ipcRenderer.invoke('memory:command', opts),
+    onChanged: (cb) => {
+      const listener = (_event, change) => cb(change ?? {});
+      ipcRenderer.on('memory:changed', listener);
+      return () => ipcRenderer.removeListener('memory:changed', listener);
+    },
+    onTidied: (cb) => {
+      const listener = (_event, note) => cb(note);
+      ipcRenderer.on('memory:tidied', listener);
+      return () => ipcRenderer.removeListener('memory:tidied', listener);
+    },
   },
   workstream: {
     snapshot: (opts) => ipcRenderer.invoke('workstream:snapshot', opts || {}),

@@ -431,139 +431,90 @@ export interface BrainQuote {
   projectId: string;
   sessionId: string;
 }
-/**
- * Runs the same /brain command the person could type; `confirm` is the second-click label.
- * `fill` puts the command into the composer instead, for the person to finish and send.
- */
-export interface BrainAction { label: string; command: string; confirm?: string; fill?: true }
-/** Display-only view of one entry revision. */
-export interface BrainCard {
-  id: string;
-  short: string;
-  revision: number;
-  title: string;
-  body?: string;
-  kind: string;
-  status: 'pending' | 'confirmed' | 'rejected' | 'revoked' | 'superseded';
-  statusLabel: string;
-  scope: string;
-  flags: string[];
-  tags: string[];
-  source: string;
-  refs: string[];
-  evidence?: { state: 'verified' | 'unknown' | 'review'; label: string; notes: string[] };
-  note?: string;
-}
-/**
- * Display-only view of one change proposal to a confirmed entry. `revision` is the target revision
- * the decision applies to; every button carries it as `@rN`.
- */
-export interface BrainChangeCard {
-  id: string;
-  short: string;
-  action: 'update' | 'revoke' | 'rescope';
-  status: 'pending' | 'applied' | 'rejected' | 'stale';
-  statusLabel: string;
-  revision: number;
-  target: { id: string; short: string; revision: number; title: string; kind: string; scope: string; flags: string[]; refs: string[] };
-  /** Pending: the target now and with the change. Applied: the revisions before and after it. */
-  before?: { title: string; body: string };
-  after?: { title: string; body: string };
-  reason?: string;
-  basis: string;
-  source: string;
-  evidence?: BrainCard['evidence'];
-  /** Why the card can no longer be approved, or why the person turned it down. */
-  note?: string;
-  /** `update`: the evidence references accepting would add. */
-  added?: string[];
-  /** `rescope`: the scope now and proposed, and which sessions gain or lose the entry. */
-  scope?: { before: string; after: string; widens: boolean; gained: string[]; lost: string[] };
-  /** `revoke`: the confirmed entry named as its replacement. */
-  replacement?: { id: string; short: string; title: string };
-  /** Accepting shows a preview with a six-character code first. */
-  preview?: true;
-}
-/** One row of the composer entry picker. */
-export interface BrainPick {
-  id: string;
-  short: string;
-  revision: number;
-  title: string;
-  status: BrainCard['status'];
-  statusLabel: string;
-  active: boolean;
-  scope: string;
-  batch?: string;
-  body?: string;
-  scopeArgs?: string;
-  rankArgs?: string;
-}
-/** One memory-panel row; `edit` carries the stored values a confirmed entry's edit forms start from. */
-export interface BrainOverviewItem {
-  card: BrainCard;
-  active: boolean;
-  review: boolean;
-  actions: BrainAction[];
-  batch?: string;
-  /** Set on pending candidates a model proposed: who proposed it. */
-  proposedBy?: string;
-  /** How often models were given this entry, read its body, or got it quoted by the person. */
-  usage?: { shown: number; read: number; quoted: number; dismissed: number; lastAt: number };
-  /** In effect but not given to any model for a long time. */
-  idle?: true;
-  /** One of the person's cross-project preferences; its commands start with `/brain me`. */
-  global?: true;
-  edit?: {
-    ref: string;
-    scope: { branch?: string; platform?: string; task?: string };
-    hardConstraint: boolean;
-    alwaysOn: boolean;
-    priority: number;
-  };
-  /** On a review entry: why adopting a candidate (by id) needs a preview code first. */
-  linkRisks?: Record<string, string>;
-}
-/** A waiting change proposal; a stale one stays listed until the next write settles it. */
-export interface BrainOverviewChange { change: BrainChangeCard; actions: BrainAction[] }
-export interface BrainOverview {
-  /** `new`: this repository has no memory yet; the first proposal registers it. */
-  status: 'ready' | 'isolated' | 'new';
-  notice?: string;
-  /** `pending` counts candidates and change proposals that can still be approved. */
-  counts: { active: number; pending: number; review: number; idle: number; all: number };
-  items: BrainOverviewItem[];
-  changes?: BrainOverviewChange[];
-  /** Maintenance is on: link a candidate to a review entry, restore a revoked one. */
-  maintenance?: true;
-}
-export interface BrainReceipt {
-  quote?: BrainQuote;
+export type MemoryScope = 'project' | 'user';
+export type MemoryKind = 'rule' | 'preference' | 'decision' | 'lesson' | 'fact';
+/** One MEMORY.md line as the panel shows it. `protected`: undated or the person's rule/preference/decision. */
+export interface MemoryFactView {
+  line: number;
+  date: string | null;
   text: string;
-  /** Shown instead of `text` when the receipt carries cards. */
-  notice?: string;
-  card?: BrainCard;
-  confirm?: string;
-  batch?: { id: string; items: { id: string; label: string; card?: BrainCard }[] };
-  rows?: { text: string; actions: BrainAction[]; card?: BrainCard }[];
-  actions?: BrainAction[];
-  edits?: BrainAction[];
-  cleared?: boolean;
-  /** A change proposal to one confirmed entry, shown as its target before and after. */
-  change?: BrainChangeCard;
-  /** Text the person may want on the clipboard, e.g. exported preferences. */
-  copy?: string;
-  /** Local-only: a usage template the composer can insert after a failed command. */
-  fill?: string;
+  source: string | null;
+  kind: MemoryKind | null;
+  protected: boolean;
+  ref: { path: string; symbol: string | null } | null;
+}
+export interface MemoryFileView {
+  key: string;
+  path: string;
+  lines: number;
+  cap: number;
+  omitted: number;
+  facts: MemoryFactView[];
+  topics: { topic: string; lines: number }[];
+}
+export interface MemoryTidyUpSummary {
+  at: number;
+  tookMs: number;
+  chats: number;
+  rowId: string | null;
+  learned: string[];
+  replaced: string[];
+  filed: { topic: string; count: number }[];
+  moved: number;
+  merged: number;
+  skipped?: string[];
+  mode?: 'draft' | 'ops';
+}
+export interface MemoryTidyUpView {
+  setting: { on: boolean; every: 'night' | 'week'; at: string };
+  last: (MemoryTidyUpSummary & { undone: boolean }) | null;
+  running: boolean;
+  turnedOff: string | null;
+  error: string | null;
+}
+export interface MemoryOverview {
+  enabled: boolean;
+  /** Null when the conversation's folder is not in a Git repository. */
+  project: MemoryFileView | null;
+  user: MemoryFileView;
+  tidyUp: MemoryTidyUpView | null;
+}
+export type MemoryAuthor =
+  | { kind: 'chat'; sessionId: string; source: string | null }
+  | { kind: 'kept'; sessionId: string }
+  | { kind: 'person' }
+  | { kind: 'agent'; sessionId: string }
+  | { kind: 'undo'; of: string }
+  | { kind: 'tidy-up' }
+  | { kind: 'import' };
+export interface MemoryLineChange { line: string; after: string | null }
+export interface MemoryHistoryRow {
+  id: string;
+  at: number;
+  by: MemoryAuthor;
+  change: { added: MemoryLineChange[]; removed: MemoryLineChange[] };
+  undoable: boolean;
+  /** The conversation it came from, by title. */
+  chat: string | null;
+}
+type MemoryResult<T = object> = Promise<({ ok: true } & T) | { ok: false; error: string }>;
+export interface MemoryApi {
+  overview: (opts: { target: BrainTarget | null }) => MemoryResult<{ overview: MemoryOverview }>;
+  history: (opts: { target: BrainTarget | null; scope: MemoryScope }) => MemoryResult<{ rows: MemoryHistoryRow[] }>;
+  quickAdd: (opts: { target: BrainTarget | null; scope: MemoryScope; fact: string; dated?: boolean }) => MemoryResult<{ stated: boolean }>;
+  edit: (opts: { target: BrainTarget | null; scope: MemoryScope; fact: Pick<MemoryFactView, 'line' | 'date' | 'text'>; text: string }) => MemoryResult;
+  forget: (opts: { target: BrainTarget | null; scope: MemoryScope; fact: Pick<MemoryFactView, 'line' | 'date' | 'text'> }) => MemoryResult;
+  undo: (opts: { target: BrainTarget | null; scope: MemoryScope; rowId: string }) => MemoryResult<{ undone: boolean }>;
+  open: (opts: { target: BrainTarget | null; scope: MemoryScope; topic?: string }) => MemoryResult<{ path: string }>;
+  tidyNow: (opts: { target: BrainTarget }) => MemoryResult<{ started?: true; refused?: 'running' }>;
+  command: (opts: { target: BrainTarget; text: string }) => MemoryResult<{ text: string; openPanel?: boolean }>;
+  onChanged: (cb: (change: { key?: string }) => void) => () => void;
+  onTidied: (cb: (note: { key: string; at: number; rowId: string | null }) => void) => () => void;
 }
 
 export interface VibeMeetApi {
-  brainCommand?: (opts: { target: BrainTarget; text: string }) => Promise<({ ok: true } & BrainReceipt) | { ok: false; error: string; fill?: string }>;
-  brainEntries?: (opts: { target: BrainTarget }) => Promise<{ ok: true; entries: BrainPick[]; maintenance?: true } | { ok: false; error: string }>;
-  onBrainInvalidate?: (cb: (change: BrainInvalidation) => void) => () => void;
-  brainOverview?: (opts: { target: BrainTarget }) => Promise<{ ok: true; overview: BrainOverview } | { ok: false; error: string }>;
-  /** Fires after any write so list views reload; unlike `onBrainInvalidate` it keeps receipts. */
-  onBrainChanged?: (cb: () => void) => () => void;
+  /** Auto memory: MEMORY.md / USER_MEMORY.md, History and Tidy-up. */
+  memory?: MemoryApi;
   pickCwd: () => Promise<string | null>;
   pickFolder?: (defaultPath?: string) => Promise<string | null>;
   listDir: (path: string | null, showHidden?: boolean) => Promise<ListDirResult>;
@@ -1170,12 +1121,10 @@ export interface OrchestrationSettings {
   swarmAutoCleanup?: false;
   /** Workstreams platform (default on; `false` falls back to plain S2 conversations after a restart). */
   workstreamsEnabled?: false;
-  /** Project Brain: models may propose updates to confirmed entries (default on; `false` disables at startup). */
-  brainChangeProposals?: false;
-  /** Project Brain: closing checks, task-completion hints and Swarm findings ask models to propose (default on; `false` disables at startup). */
-  brainDistillation?: false;
-  /** Project Brain: maintenance proposals (add evidence, revoke, rescope), review linking and restore (default on; `false` disables at startup). */
-  brainMaintenance?: false;
+  /** Auto memory: MEMORY.md is loaded into conversations and agents may write it (default on; `false` when off). */
+  autoMemoryEnabled?: false;
+  /** Background memory tidy-up (default on, each night at 03:00). */
+  memoryTidyUp?: { on: boolean; every: 'night' | 'week'; at: string; cli?: 'codex' | 'claude' };
 }
 
 export interface PermissionPolicySettings {
@@ -1189,6 +1138,8 @@ export interface OrchestrationSettingsPatch {
   swarmAutoTeam?: boolean;
   swarmAutoCleanup?: boolean;
   workstreamsEnabled?: boolean;
+  autoMemoryEnabled?: boolean;
+  memoryTidyUp?: Partial<{ on: boolean; every: 'night' | 'week'; at: string; cli: 'codex' | 'claude' }>;
 }
 
 export type OrchestrationPersistenceStatus = 'ok' | 'write_failed' | 'recovered_from_backup' | 'state_unreadable' | 'read_only';
@@ -1271,7 +1222,7 @@ export type WorkerTimelineItem =
       };
     })
   | (WorkerTimelineItemBase & { kind: 'message'; status: WorkerTimelineItemStatus; role: 'assistant' | 'user'; text: string })
-  | (WorkerTimelineItemBase & { kind: 'notice'; level: 'info' | 'warning' | 'error'; text: string })
+  | (WorkerTimelineItemBase & { kind: 'notice'; level: 'info' | 'warning' | 'error'; text: string; memory?: { added: string[]; removed: string[]; topics: string[] } })
   | (WorkerTimelineItemBase & {
       kind: 'settlement';
       settlement: 'turn_pending_confirmation' | 'report_done';

@@ -43,9 +43,8 @@ import { PREVIEW_SPLIT_DEFAULT, clampPreviewSplit, readPreviewSplit, splitFromDr
 import { SwarmPanel, type SwarmPanelTab, type WorkstreamPanelRequest } from './swarm/SwarmPanel';
 import { WorkstreamTaskDetailTab } from './workstream/WorkstreamTaskDetailTab';
 import { WorkspaceFilesPanel } from './WorkspaceFilesPanel';
-import { BrainMemoryPanel } from './brain/BrainMemoryPanel';
-import { useBrainOverview } from './brain/useBrainOverview';
-import { brainBadge, brainBadgeTitle } from '../lib/brain-panel-model';
+import { MemoryPanel } from './brain/MemoryPanel';
+import { useMemoryOverview } from './brain/useMemoryOverview';
 import './workspace-right-panel.css';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger, SpinnerFrame } from './ui';
 
@@ -76,7 +75,7 @@ const LAUNCHER_ICONS: Record<RightPanelToolId, ReactElement> = {
 export type RightPanelTab = 'changes' | 'files' | 'worktrees' | 'memory' | 'swarm';
 
 /** Opens the memory tool, optionally on one entry or queue; `nonce` repeats a request. */
-export interface BrainPanelRequest { entryId?: string; filter?: import('../lib/brain-panel-model').BrainFilter; nonce: number }
+export interface BrainPanelRequest { tab?: 'facts' | 'history'; scope?: import('../types').MemoryScope; review?: true; nonce: number }
 
 export interface WorkstreamRightNavRequest {
   kind: 'task' | 'doc' | 'agent';
@@ -262,7 +261,7 @@ export function WorkspaceRightPanel({
   const previewToken = targetMode ? targetToken : token;
   const workstreamsEnabled = wsState.available;
   const brainTarget = useMemo(() => (activeSessionId ? { kind: 'session' as const, id: activeSessionId } : null), [activeSessionId]);
-  const brainState = useBrainOverview(brainTarget);
+  const brainState = useMemoryOverview(brainTarget);
   const [brainFocus, setBrainFocus] = useState<BrainPanelRequest | null>(null);
   const onConsumeBrainRequestRef = useRef(onConsumeBrainRequest);
   onConsumeBrainRequestRef.current = onConsumeBrainRequest;
@@ -561,14 +560,12 @@ export function WorkspaceRightPanel({
   const openTaskCount = workstreamsEnabled
     ? (wsState.snapshot?.tasks ?? []).filter((t) => t.status !== 'done' && t.status !== 'canceled').length
     : 0;
-  const memoryBadge = brainBadge(brainState.overview);
   const toolBadges: Partial<Record<RightPanelToolId, { count: number; warn?: boolean; live?: boolean }>> = {
     agents: wsAgentCounts.waiting > 0
       ? { count: wsAgentCounts.waiting, warn: true }
       : { count: wsAgentCounts.running, live: true },
     tasks: { count: openTaskCount, warn: wsAttention > 0 },
     changes: { count: changeCount },
-    ...(memoryBadge ? { memory: memoryBadge } : {}),
   };
   const activeWorkstream = workstreamsEnabled
     ? wsState.snapshot?.workstreams.find((w) => w.id === wsState.snapshot?.activeWorkstreamId) ?? null
@@ -578,7 +575,7 @@ export function WorkspaceRightPanel({
     tasks: activeWorkstream
       ? `Tasks · ${activeWorkstream.title}${activeWorkstream.goal ? `\n${activeWorkstream.goal}` : ''}${wsAttention > 0 ? `\n${wsAttention} need your attention` : ''}`
       : 'Tasks',
-    memory: brainBadgeTitle(brainState.overview),
+    memory: brainState.overview?.project ? `记忆 · ${brainState.overview.project.facts.length} 条` : '记忆',
   };
   const wide = width >= Math.min(RIGHT_PANEL_MAX_WIDTH, clampRightPanelWidth(RIGHT_PANEL_MAX_WIDTH)) - 4;
   const toggleWide = () => {
@@ -697,8 +694,6 @@ export function WorkspaceRightPanel({
       id: 'memory',
       label: 'Memory',
       icon: <Brain size={14} />,
-      badge: memoryBadge?.count,
-      badgeWarn: true,
     },
     {
       id: 'swarm',
@@ -760,11 +755,11 @@ export function WorkspaceRightPanel({
     }
   } else if (tab === 'memory') {
     body = (
-      <BrainMemoryPanel
+      <MemoryPanel
         target={brainTarget}
         state={brainState}
         focus={brainFocus}
-        onConsumeFocus={(nonce) => setBrainFocus((current) => (current?.nonce === nonce ? null : current))}
+        onConsumeFocus={(nonce: number) => setBrainFocus((current) => (current?.nonce === nonce ? null : current))}
       />
     );
   } else if (targetMode && gitTarget && gitView.source === 'target') {

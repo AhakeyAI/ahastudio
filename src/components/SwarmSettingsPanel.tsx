@@ -40,6 +40,15 @@ export function SwarmSettingsPanel({ settings, saving, onSave }: {
           />
           <span>启用 Workstreams（默认开启）：左栏按 Workstream 组织仓库，Orchestrator 统一派发任务 Agent 与嵌套 Swarm。关闭后重启应用回到纯 Swarm 直聊模式，已有数据保留不动</span>
         </label>
+        <label className="settings-checkbox-row">
+          <input
+            type="checkbox"
+            disabled={saving}
+            checked={settings.autoMemoryEnabled !== false}
+            onChange={(e) => void onSave({ autoMemoryEnabled: e.target.checked })}
+          />
+          <span>自动记忆（默认开启）：会话开始时加载项目的 MEMORY.md（前 200 行）和跨项目偏好；模型可以直接记一条或删一条，无需审批，每次修改都记入右侧「记忆 › 历史」并可一键撤回。你写的规则、偏好、决策和无日期行，模型与定期整理都改不了。关闭后已保存的记忆保留不动</span>
+        </label>
         <p className="settings-orchestration-hint">
           蓝图批准和成员的一次性权限放行，都可以直接在主对话里回复确认；只有你亲自发出的那条消息才算数，协调者自己发起的回合不能代替你确认。宿主永不合并或发布：成员改动保持未提交，由你在「变更 / 工作树」查看 diff 后自行提交合并。
         </p>

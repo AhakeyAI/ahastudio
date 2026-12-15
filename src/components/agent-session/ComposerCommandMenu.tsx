@@ -27,48 +27,33 @@ import {
   type SkillSourceKind,
   type SlashCommandItem,
 } from '../../lib/composer-slash-commands';
-import type { BrainSuggestion } from '../../lib/brain-composer-model';
 import type { ComposerTrigger } from '../../lib/composer-tokens';
 import type { CodexFileMatch, CodexSkillOption } from '../../types';
 
 export type ComposerSuggestion =
   | { kind: 'slash'; id: string; item: SlashCommandItem }
   | { kind: 'skill'; id: string; skill: CodexSkillOption; sourceKind: SkillSourceKind }
-  | { kind: 'file'; id: string; file: CodexFileMatch }
-  | { kind: 'brain'; id: string; item: BrainSuggestion };
+  | { kind: 'file'; id: string; file: CodexFileMatch };
 
-type MenuKind = ComposerTrigger['kind'] | 'brain';
+type MenuKind = ComposerTrigger['kind'];
 
 const MENU_HEADINGS: Record<MenuKind, string> = {
   slash: '斜杠命令',
   skill: '技能',
   file: '文件',
-  brain: '项目记忆',
 };
 
 const MENU_LOADING: Record<MenuKind, string> = {
   slash: '正在读取技能…',
   skill: '正在读取技能…',
   file: '正在搜索文件…',
-  brain: '正在读取记忆…',
 };
 
 const MENU_EMPTY: Record<MenuKind, string> = {
   slash: '没有匹配的命令',
   skill: '没有匹配的技能，可输入 / 浏览命令',
   file: '没有匹配的文件',
-  brain: '没有匹配的条目',
 };
-
-function BrainIcon({ item }: { item: BrainSuggestion }) {
-  switch (item.icon) {
-    case 'search': return <Search size={13} aria-hidden="true" />;
-    case 'remember': return <PencilLine size={13} aria-hidden="true" />;
-    case 'batch': return <Layers size={13} aria-hidden="true" />;
-    case 'entry': return <FileText size={13} aria-hidden="true" />;
-    default: return <Blocks size={13} aria-hidden="true" />;
-  }
-}
 
 function SlashIcon({ item }: { item: SlashCommandItem }) {
   if (item.type === 'skill') return <Sparkles size={13} aria-hidden="true" />;
@@ -111,14 +96,12 @@ const ComposerCommandMenuRow = memo(function ComposerCommandMenuRow({
   onHighlight: (id: string) => void;
   onSelect: (suggestion: ComposerSuggestion) => void;
 }) {
-  const description = suggestion.kind === 'slash' || suggestion.kind === 'brain'
+  const description = suggestion.kind === 'slash'
     ? suggestion.item.description
     : suggestion.kind === 'skill'
       ? suggestion.skill.description || SKILL_SOURCE_LABELS[suggestion.sourceKind].skillLabel
       : suggestion.file.path;
-  const hint = suggestion.kind === 'brain' ? suggestion.item.hint
-    : suggestion.kind === 'slash' && suggestion.item.type !== 'skill' ? suggestion.item.hint : undefined;
-  const badge = suggestion.kind === 'brain' ? suggestion.item.badge : undefined;
+  const hint = suggestion.kind === 'slash' && suggestion.item.type !== 'skill' ? suggestion.item.hint : undefined;
   const sourceKind = suggestion.kind === 'slash' && suggestion.item.type === 'skill'
     ? suggestion.item.sourceKind
     : suggestion.kind === 'skill'
@@ -138,9 +121,7 @@ const ComposerCommandMenuRow = memo(function ComposerCommandMenuRow({
       onMouseDown={(event) => event.preventDefault()}
       onClick={() => onSelect(suggestion)}
     >
-      {suggestion.kind === 'brain' ? (
-        <BrainIcon item={suggestion.item} />
-      ) : suggestion.kind === 'slash' ? (
+      {suggestion.kind === 'slash' ? (
         <SlashIcon item={suggestion.item} />
       ) : suggestion.kind === 'skill' ? (
         <Sparkles size={13} aria-hidden="true" />
@@ -153,7 +134,7 @@ const ComposerCommandMenuRow = memo(function ComposerCommandMenuRow({
             <span className="asv-suggest-prefix">/skill:</span>
             {suggestion.item.skill.name}
           </>
-        ) : suggestion.kind === 'slash' || suggestion.kind === 'brain' ? (
+        ) : suggestion.kind === 'slash' ? (
           suggestion.item.label
         ) : suggestion.kind === 'skill' ? (
           suggestion.skill.name
@@ -162,7 +143,6 @@ const ComposerCommandMenuRow = memo(function ComposerCommandMenuRow({
         )}
       </span>
       {hint && <span className="asv-suggest-hint">{hint}</span>}
-      {badge && <span className="asv-suggest-badge">{badge}</span>}
       <span className="asv-suggest-desc" title={description}>{description}</span>
       {sourceKind && (
         <SkillSourceBadge kind={sourceKind} showSkillSuffix={suggestion.kind === 'skill'} />
