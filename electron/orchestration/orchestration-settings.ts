@@ -27,10 +27,10 @@ export interface OrchestrationSettings {
   brainDistillation?: false;
   /**
    * Project Brain maintenance (Stage C): models may propose adding evidence, revoking and rescoping
-   * confirmed entries, and the person may link review entries and restore revoked ones. Default off;
-   * stored only when on; read at startup. Turning it off keeps stored proposals viewable and rejectable.
+   * confirmed entries, and the person may link review entries and restore revoked ones. Default on;
+   * stored only when off (`false`); read at startup. Turning it off keeps stored proposals viewable and rejectable.
    */
-  brainMaintenance?: true;
+  brainMaintenance?: false;
 }
 
 /** Plain conversations get the Swarm lobby (auto-teaming) only when the person turned it on. */
@@ -50,6 +50,6 @@ export function normalizeOrchestrationSettings(
     ...(raw.workstreamsEnabled === false ? { workstreamsEnabled: false as const } : {}),
     ...(raw.brainChangeProposals === false ? { brainChangeProposals: false as const } : {}),
     ...(raw.brainDistillation === false ? { brainDistillation: false as const } : {}),
-    ...(raw.brainMaintenance === true ? { brainMaintenance: true as const } : {}),
+    ...(raw.brainMaintenance === false ? { brainMaintenance: false as const } : {}),
   };
 }
