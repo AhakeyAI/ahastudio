@@ -1,3 +1,4 @@
+import { worktreeSetup } from './worktree-setup.js';
 import { lstat, mkdir, readlink, realpath, stat } from 'node:fs/promises';
 import { dirname, isAbsolute, join, normalize, relative, resolve, sep } from 'node:path';
 import { isUncOrDevicePath } from '../shared/path-safety.js';
@@ -74,7 +75,10 @@ export interface GitWorktreeListResult {
   worktrees: GitWorktreeEntry[];
 }
 
+const preparingWorktrees = new Set<string>();
+
 export interface GitErrorResult {
+  setupFailed?: true;
   ok: false;
   error: string;
 }
@@ -788,6 +792,17 @@ export async function addGitWorktree(opts: {
     return { ok: false, error: res.stderr.trim() || res.stdout.trim() || '创建 Worktree 失败' };
   }
 
+  if (worktreeSetup && inspected.commonDir) {
+    preparingWorktrees.add(validWorktreePath);
+    try {
+      await worktreeSetup.prepare(inspected.commonDir, validWorktreePath);
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : '初始化失败';
+      return { ok: false, setupFailed: true, error: `工作树已保留在 ${validWorktreePath}，${reason}。请在工作树面板查看。` };
+    } finally {
+      preparingWorktrees.delete(validWorktreePath);
+    }
+  }
   return { ok: true, path: validWorktreePath };
 }
 
@@ -833,6 +848,9 @@ export async function removeGitWorktree(opts: {
     return { ok: false, error: '不能移除主工作区 (main worktree)' };
   }
 
+  if ([...preparingWorktrees].some((path) => isSamePath(path, matched.path) || isSamePath(path, validWorktreePath))) {
+    return { ok: false, error: '工作树正在初始化，请稍后再移除' };
+  }
   const mainWorktree = listed.worktrees.find((wt) => wt.isMainWorktree);
   const execCwd = mainWorktree?.path ?? inspected.rootPath;
 

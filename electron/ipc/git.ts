@@ -1,3 +1,4 @@
+import { setupCommand, worktreeSetup } from '../git/worktree-setup.js';
 import { z } from 'zod';
 import {
   addGitWorktree,
@@ -154,6 +155,23 @@ export function registerGitIpc(ctx: IpcContext): void {
     authorize,
     authorizeError,
     handler: ({ cwd }) => listGitWorktrees(cwd),
+  });
+
+  handleSecure('git:worktree-setup', {
+    schema: gitCwdSchema.extend({ command: setupCommand.optional() }).strict(),
+    authorize,
+    authorizeError,
+    handler: async ({ cwd, command }) => {
+      const repo = await inspectGitRepo(cwd);
+      if (!repo.ok) return repo;
+      if (!repo.commonDir || !worktreeSetup) return { ok: false, error: '无法配置工作树初始化' };
+      try {
+        if (command !== undefined) await worktreeSetup.save(repo.commonDir, command);
+        return { ok: true, command: await worktreeSetup.command(repo.commonDir) };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : '初始化设置失败' };
+      }
+    },
   });
 
   handleSecure('git:worktree-add', {
