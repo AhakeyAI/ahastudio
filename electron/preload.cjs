@@ -198,6 +198,7 @@ const api = {
     acknowledge: (opts) => ipcRenderer.invoke('agent:acknowledge', opts),
     reportHook: (opts) => ipcRenderer.invoke('agent:report-hook', opts),
     sendPrompt: (opts) => ipcRenderer.invoke('agent:send-prompt', opts),
+    readTail: (opts) => ipcRenderer.invoke('agent:read-tail', opts),
     onStatusChanged: (cb) => {
       const listener = (_, status) => cb(status);
       ipcRenderer.on('agent:status-changed', listener);
@@ -207,6 +208,15 @@ const api = {
       const listener = (_, payload) => cb(payload);
       ipcRenderer.on('agent:focus-pane', listener);
       return () => ipcRenderer.removeListener('agent:focus-pane', listener);
+    },
+  },
+  activity: {
+    setBadge: (opts) => ipcRenderer.invoke('activity:set-badge', opts),
+    notify: (opts) => ipcRenderer.invoke('activity:notify', opts),
+    onOpenItem: (cb) => {
+      const listener = (_, payload) => cb(payload);
+      ipcRenderer.on('activity:open-item', listener);
+      return () => ipcRenderer.removeListener('activity:open-item', listener);
     },
   },
   swarm: {

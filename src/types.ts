@@ -628,6 +628,7 @@ export interface VibeMeetApi {
   git?: GitApi;
   workspaceFs?: WorkspaceFsApi;
   agent?: AgentApi;
+  activity?: ActivityApi;
   agentHooks?: AgentHooksApi;
   orchestrationSettings?: {
     get: () => Promise<OrchestrationSettings>;
@@ -906,6 +907,16 @@ export interface AgentApi {
   onStatusChanged: (cb: (status: AgentPaneStatus) => void) => () => void;
   /** Fired when the user clicks a system notification for a pane. */
   onFocusPane?: (cb: (payload: { ptyId: string }) => void) => () => void;
+  /** The last lines a terminal pane printed (plain text). */
+  readTail?: (opts: { ptyId: string }) => Promise<{ ok: true; text: string } | { ok: false; error: string }>;
+}
+
+/** The activity center's taskbar / dock badge and background notifications. */
+export interface ActivityApi {
+  setBadge: (opts: { count: number; overlay?: string }) => Promise<{ ok: true } | { ok: false; error: string }>;
+  notify: (opts: { title: string; body: string; itemId: string }) => Promise<{ ok: true; shown: boolean } | { ok: false; error: string }>;
+  /** Fired when the person clicks an activity notification. */
+  onOpenItem: (cb: (payload: { itemId: string }) => void) => () => void;
 }
 
 export type OrchestrationDispatchStatus =

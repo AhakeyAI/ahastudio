@@ -117,6 +117,11 @@ import { StageAgentView } from './workspace/StageAgentView';
 import { StageBackBar, WorkstreamStageStrip, type StageStripStatus, type StageStripTab } from './workspace/WorkstreamStageStrip';
 import type { SidebarWindowActions } from './workspace/WorkspaceSidebar';
 import { WorkstreamLifecycleDialogs, type WorkstreamLeftEvent } from './workstream/WorkstreamLifecycleDialogs';
+import { ActivityCenter } from './activity/ActivityCenter';
+import { ActivityReturnPill, ActivityToolbarButton } from './activity/ActivityEntry';
+import { useActivityAttention } from '../hooks/useActivityAttention';
+import { useActivityFeed } from '../hooks/useActivityFeed';
+import type { ActivityItem, ActivityTerminalInput } from '../lib/activity-center-model';
 import './local-terminal-workspace.css';
 
 function readDirectories(): string[] {
@@ -328,6 +333,20 @@ export function LocalTerminalWorkspace({
 
   const windowAgentStatus = (win: { id: string }) =>
     pickAttentionStatus(stage.getWindowLeafIds(win.id).map((leafId) => agents.get(ptyIdForLeaf(leafId))));
+  const [activityOpen, setActivityOpen] = useState(false);
+  const activityTerminals: ActivityTerminalInput[] = windows.filter((win) => isPtyStageWindow(win)).flatMap((win) =>
+    stage.getWindowLeafIds(win.id).flatMap((leafId) => {
+      const ptyId = ptyIdForLeaf(leafId);
+      const status = agents.get(ptyId);
+      if (!status) return [];
+      const leafCwd = terminalSessionStore.getState(leafId)?.cwd ?? win.panes?.[leafId]?.cwd ?? win.cwd ?? null;
+      return [{ ptyId, title: win.title, cliId: win.localCliId ?? null, cwd: leafCwd, status }];
+    }),
+  );
+  const activityFeed = useActivityFeed({ expanded: activityOpen, terminals: activityTerminals, projects: projectFolders });
+  const [activityFocus, setActivityFocus] = useState<{ id: string; nonce: number } | null>(null);
+  /** Shown after jumping from the center to a row, until the person goes back or dismisses it. */
+  const [activityReturn, setActivityReturn] = useState(false);
   const activePtyId = activeLeafId ? ptyIdForLeaf(activeLeafId) : undefined;
   const activeAgent = activePtyId ? agents.get(activePtyId) : null;
   const ptyTargets: PtyPromptTarget[] = folderWindows.filter((win) => isPtyStageWindow(win)).flatMap((win) => {
@@ -457,6 +476,7 @@ export function LocalTerminalWorkspace({
     focus: (ptyId) => {
       const hit = findLeafByPtyId(ptyId);
       if (!hit) return;
+      setActivityOpen(false);
       const folder = windowFolder(hit.win);
       if (folder) selectFolder(folder);
       stage.setActiveWindow(hit.win.id);
@@ -615,7 +635,22 @@ export function LocalTerminalWorkspace({
   };
 
   const overlayOpen = Boolean(overlay);
+  // Settings and the activity center both cover the stage; keys and tool buttons must not reach the tab underneath.
+  const stageCovered = overlayOpen || activityOpen;
+  useEffect(() => {
+    if (activityOpen) setActivityReturn(false);
+  }, [activityOpen]);
+  const showActivityReturn = activityReturn && !activityOpen && !overlayOpen;
+  const toggleActivity = () => {
+    if (overlayOpen) {
+      onCloseOverlay?.();
+      setActivityOpen(true);
+    } else {
+      setActivityOpen((open) => !open);
+    }
+  };
   const dismissOverlay = () => {
+    setActivityOpen(false);
     if (overlayOpen) onCloseOverlay?.();
   };
 
@@ -703,6 +738,7 @@ export function LocalTerminalWorkspace({
   };
 
   const openTerminalAt = (path: string) => {
+    setActivityOpen(false);
     selectFolder(path);
     stage.createWindow('terminal', {
       localCliId: 'shell',
@@ -736,6 +772,7 @@ export function LocalTerminalWorkspace({
   const defaultSessionAgent = sessionAgents.find((agent) => agent.id === defaultSessionAgentId) ?? null;
 
   const quickChat = (agent: LauncherAgent, path: string) => {
+    setActivityOpen(false);
     selectFolder(path, true);
     const desktop = agent.desktop && agent.driverId && !(prefs.defaultSessionSurface === 'terminal' && agent.terminal);
     if (desktop && agent.driverId) {
@@ -938,15 +975,61 @@ export function LocalTerminalWorkspace({
 
   const selectTab = (id: string) => {
     onCloseOverlay?.();
+    setActivityOpen(false);
     const win = windows.find((item) => item.id === id);
     const path = win ? windowFolder(win) : undefined;
     if (path) selectFolder(path);
     stage.setActiveWindow(id);
   };
 
+  /** Jumps from an activity row to where the work lives: its conversation, pane, or sub-agent tab. */
+  const openActivityItem = (item: ActivityItem) => {
+    const target = item.target;
+    if (target.kind === 'pane' && !findLeafByPtyId(target.ptyId)) return handleNotify('这个终端已经关闭');
+    setActivityOpen(false);
+    setActivityReturn(true);
+    if (target.kind === 'pane') {
+      agentEventsRef.current?.focus(target.ptyId);
+      return;
+    }
+    if (target.kind === 'workstream-agent') {
+      openAgentInStage({ kind: 'workstream-agent', workstreamId: target.workstreamId, agentId: target.agentId });
+      return;
+    }
+    if (target.kind === 'orchestrator') {
+      openOrchestratorOf(target.workstreamId);
+      return;
+    }
+    if (target.orchestrator && target.workstreamId) {
+      const latest = workstreamClient.getSnapshot().snapshot;
+      const ws = latest?.workstreams.find((entry) => entry.id === target.workstreamId);
+      if (!ws) return handleNotify('这个 Workstream 已不存在');
+      if (latest?.activeWorkstreamId !== ws.id) void workstreamClient.setActive(ws.id);
+      openOrchestratorSession(target.sessionId, ws.orchestratorCwd, target.provider, ws.id);
+      return;
+    }
+    const open = windows.find((win) => win.type === 'agent-session' && win.workerId === target.sessionId);
+    if (open) return selectTab(open.id);
+    const archived = archivedWindows.find((win) => win.type === 'agent-session' && win.workerId === target.sessionId);
+    if (archived) return windowActionsRef.current.restore(archived.id);
+    dismissOverlay();
+    if (target.cwd) selectFolder(target.cwd);
+    void stageWindowStore.createWindow('agent-session', { cwd: target.cwd, workerId: target.sessionId, localCliId: target.provider, title: target.title });
+  };
+
   const handleNotify = useCallback((message: string) => {
     toast.info(message);
   }, []);
+
+  useActivityAttention({
+    visible: activityFeed.visible,
+    badge: activityFeed.badge,
+    onOpenItem: (id) => {
+      if (overlayOpen) onCloseOverlay?.();
+      setActivityFocus({ id, nonce: Date.now() });
+      setActivityOpen(true);
+    },
+  });
 
   const requestClosePane = useCallback(
     (windowId: string, leafId: string) => {
@@ -1081,6 +1164,7 @@ export function LocalTerminalWorkspace({
     },
     restore: (id) => {
       const win = stage.windows.find((item) => item.id === id);
+      setActivityOpen(false);
       stageWindowStore.setWindowArchived(id, false);
       if (win?.cwd) selectFolder(win.cwd);
       stage.setActiveWindow(id);
@@ -1114,9 +1198,10 @@ export function LocalTerminalWorkspace({
   }), []);
 
   const toggleChangesPanel = () => {
-    if (overlayOpen) {
+    if (stageCovered) {
       // The panel may already be open under the overlay; revealing it must not close it.
-      onCloseOverlay?.();
+      if (overlayOpen) onCloseOverlay?.();
+      setActivityOpen(false);
       changeRightTab('changes');
       toggleRightPanel(true);
       return;
@@ -1144,6 +1229,9 @@ export function LocalTerminalWorkspace({
         return;
       case 'new-conversation':
         openNewConversation(lastNewConversationTab(), { cwd: selectedCwd });
+        return;
+      case 'toggle-activity':
+        toggleActivity();
         return;
       case 'toggle-right-panel':
         toggleChangesPanel();
@@ -1213,7 +1301,7 @@ export function LocalTerminalWorkspace({
     }
 
     const focus = shortcutFocusContext(event.target);
-    if (!overlayOpen && active && activeLeafId && isTerminalSearchShortcut(event)) {
+    if (!stageCovered && active && activeLeafId && isTerminalSearchShortcut(event)) {
       const inSearch = event.target instanceof Element && Boolean(event.target.closest('[role="search"]'));
       if ((focus.inTextField || focus.inDialog) && !inSearch) return;
       event.preventDefault();
@@ -1228,7 +1316,8 @@ export function LocalTerminalWorkspace({
       activeKind: active ? (activeLeafId ? 'terminal' : 'session') : 'none',
     });
     if (!shortcut) return;
-    if (overlayOpen && overlayShortcutAction(shortcut) === 'blocked') return;
+    // The sidebar stays visible beside the activity center, so it may still be toggled there.
+    if (stageCovered && overlayShortcutAction(shortcut) === 'blocked' && (overlayOpen || shortcut !== 'toggle-sidebar')) return;
     event.preventDefault();
     event.stopPropagation();
     runShortcut(shortcut);
@@ -1373,7 +1462,7 @@ export function LocalTerminalWorkspace({
       data-sidebar={sidebar}
       data-right-panel={rightPanel}
       data-chrome={chromeKind}
-      data-overlay={overlay ? 'true' : undefined}
+      data-overlay={stageCovered ? 'true' : undefined}
       style={{
         '--right-panel-width': rightPanel ? `${rightWidth}px` : '0px',
         ...(sidebar ? { '--sidebar-width': `${sidebarWidth}px` } : {}),
@@ -1411,7 +1500,10 @@ export function LocalTerminalWorkspace({
           isLeafUnread={(leafId) => Boolean(agents.get(ptyIdForLeaf(leafId))?.unread)}
           projectMenuModel={projectMenuModel}
           onToggleProject={toggleProject}
-          onSelectFolder={(path) => selectFolder(path, true)}
+          onSelectFolder={(path) => {
+            setActivityOpen(false);
+            selectFolder(path, true);
+          }}
           onSelectTab={selectTab}
           onNewConversationIn={(path) => {
             selectFolder(path, true);
@@ -1438,6 +1530,7 @@ export function LocalTerminalWorkspace({
             onDismiss: () => setLegacyImportError(null),
           }}
           footer={sidebarFooter}
+          activity={{ open: activityOpen, badge: activityFeed.badge, onToggle: toggleActivity }}
         />
       )}
 
@@ -1459,7 +1552,7 @@ export function LocalTerminalWorkspace({
             if (!res.ok) handleNotify(res.error);
           });
         }}
-        terminal={active && activeLeafId && !overlayOpen ? {
+        terminal={active && activeLeafId && !stageCovered ? {
           searchOpen,
           searchShortcut,
           canEqualize: activeLeafIds.length > 1,
@@ -1469,14 +1562,23 @@ export function LocalTerminalWorkspace({
         } : null}
         rightPanelOpen={rightPanel}
         onToggleRightPanel={() => {
-          if (overlayOpen) {
-            onCloseOverlay?.();
+          if (stageCovered) {
+            if (overlayOpen) onCloseOverlay?.();
+            setActivityOpen(false);
             toggleRightPanel(true);
           } else {
             toggleRightPanel();
           }
         }}
-        toolbarExtra={sidebar ? undefined : toolbarExtra}
+        toolbarExtra={sidebar && !showActivityReturn ? undefined : (
+          <>
+            {showActivityReturn && (
+              <ActivityReturnPill count={activityFeed.badge.count} onReturn={toggleActivity} onDismiss={() => setActivityReturn(false)} />
+            )}
+            {!sidebar && <ActivityToolbarButton open={activityOpen} badge={activityFeed.badge} onToggle={toggleActivity} />}
+            {!sidebar && toolbarExtra}
+          </>
+        )}
         onDoubleClick={onTitlebarDoubleClick}
         {...(customStrip ? { customStrip } : {})}
       />
@@ -1506,10 +1608,23 @@ export function LocalTerminalWorkspace({
 
       {overlay && <div className="workspace-overlay">{overlay}</div>}
 
+      {activityOpen && (
+        <div className="workspace-activity">
+          <ActivityCenter
+            feed={activityFeed}
+            onClose={() => setActivityOpen(false)}
+            onOpen={openActivityItem}
+            onNotify={handleNotify}
+            focusRequest={activityFocus}
+          />
+        </div>
+      )}
+
+
       <WorkspaceStage
         windows={stageWindows}
         activeId={active && (activeIsSession || activeIsPreview || activeLeafId) ? active.id : null}
-        overlayOpen={overlayOpen}
+        overlayOpen={stageCovered}
         searchOpen={searchOpen}
         getActiveLeafId={stage.getActiveLeafId}
         getLeafCount={getLeafCount}

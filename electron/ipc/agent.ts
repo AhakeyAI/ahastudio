@@ -187,6 +187,16 @@ export function registerAgentIpc(
     },
   });
 
+  handleSecure('agent:read-tail', {
+    schema: agentPtyIdSchema,
+    authorize,
+    authorizeError,
+    handler: ({ ptyId }) => ({
+      ok: true,
+      text: ctx.terminalTracker?.captureTail(ptyId, 3_000, 30) ?? '',
+    }),
+  });
+
   const unsubChange = store.onChange((status) => {
     ctx.liveWindow()?.webContents.send('agent:status-changed', status);
   });

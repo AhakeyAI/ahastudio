@@ -207,7 +207,7 @@ test('composer targets: the latest registration wins and a stale unregister leav
 
 test('shortcuts with embedded settings open: Mod+, returns to the workspace, openers dismiss it, stage keys are blocked', () => {
   assert.equal(keys.overlayShortcutAction('open-settings'), 'close-overlay');
-  for (const shortcut of ['quick-jump', 'new-conversation', 'toggle-right-panel']) {
+  for (const shortcut of ['quick-jump', 'new-conversation', 'toggle-right-panel', 'toggle-activity']) {
     assert.equal(keys.overlayShortcutAction(shortcut), 'dismiss-and-run', shortcut);
   }
   for (const shortcut of ['toggle-sidebar', 'prev-tab', 'next-tab', 'close-tab', 'split-horizontal', 'split-vertical', 'prev-pane', 'next-pane']) {

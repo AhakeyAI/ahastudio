@@ -39,6 +39,7 @@ import {
 } from '../ui';
 import { WorkstreamSidebarSwitcher } from '../workstream/WorkstreamSidebarSwitcher';
 import { TipButton } from './TipButton';
+import { ActivityEntry, type ActivityEntryProps } from '../activity/ActivityEntry';
 import { StageFileIcon } from './StageFileIcon';
 
 type WindowLineage = SidebarWindowLineageItem<StageWindow>[];
@@ -151,6 +152,8 @@ export interface WorkspaceSidebarProps {
   /** Archived standalone conversations / terminals, listed in the collapsible 「已归档」 section. */
   archivedWindows?: readonly StageWindow[];
   windowActions?: SidebarWindowActions;
+  /** Global activity & to-do center entry; the badge counts work waiting on the person. */
+  activity?: ActivityEntryProps;
 }
 
 /** Left column: search, the flat Workstreams list, then project folders and the tabs opened under each. */
@@ -160,7 +163,7 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
     getWindowLeafIds, getActiveLeafId, windowAgentStatus, isLeafUnread, projectMenuModel,
     onToggleProject, onSelectFolder, onSelectTab, onNewConversationIn, onAddFolder, onFolderAdded,
     sidebarWidth, resizeTarget, onCommitWidth, switcher, legacyImport, footer,
-    archivedWindows = [], windowActions,
+    archivedWindows = [], windowActions, activity,
   } = props;
   const [query, setQuery] = useState('');
   const [archivedOpen, setArchivedOpen] = useState(false);
@@ -257,6 +260,7 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
           onChange={(event) => setQuery(event.target.value)}
         />
       </label>
+      {activity && <ActivityEntry {...activity} />}
       <WorkstreamSidebarSwitcher
         onOpenOrchestrator={switcher.onOpenOrchestrator}
         onCreateWorkstream={switcher.onCreateWorkstream}

@@ -14,6 +14,7 @@ import {
 } from './agent/agent-hook-server.js';
 import { AgentHookInstaller } from './agent/agent-hook-installer.js';
 import { AgentStatusStore } from './agent/agent-status-store.js';
+import { registerActivityIpc } from './ipc/activity.js';
 import { registerAgentIpc } from './ipc/agent.js';
 import { registerAgentHooksIpc } from './ipc/agent-hooks.js';
 import { registerAsrIpc } from './ipc/asr.js';
@@ -110,6 +111,7 @@ const canvasColor = (dark: boolean) => windowControls?.canvasColor(dark) ?? them
 let currentCwd: string | undefined;
 let agentHookServer: AgentHookServer | null = null;
 let disposeAgentIpc: (() => void) | null = null;
+let disposeActivityIpc: (() => void) | null = null;
 let disposeAgentHooks: (() => void) | null = null;
 let disposeOrchestration: (() => void) | null = null;
 let stopCodexWorkersOnQuit: (() => Promise<void> | null) | null = null;
@@ -308,6 +310,7 @@ app.whenReady().then(async () => {
     hookServer: agentHookServer,
     sendInput: shellPtyCtrl.sendInput,
   }).dispose;
+  disposeActivityIpc = registerActivityIpc(ipcCtx).dispose;
 
   const { launchCodexPilot } = await import('./orchestration/codex-app-server-pilot.js');
   const { DriverRegistry, nativeDriverEntries, headlessWorkerCommand } =
@@ -1070,6 +1073,10 @@ app.on('before-quit', (event) => {
   try {
     disposeAgentIpc?.();
     disposeAgentIpc = null;
+  } catch { /* ignore */ }
+  try {
+    disposeActivityIpc?.();
+    disposeActivityIpc = null;
   } catch { /* ignore */ }
   try {
     void agentHookServer?.stop();
