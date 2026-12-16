@@ -41,6 +41,11 @@ export async function reserveSetup(path: string) {
   return () => { initializing.delete(key); };
 }
 
+/** Whether worktree setup currently holds `path` (see `reserveSetup`). */
+export async function isSetupReserved(path: string) {
+  return initializing.has(await canonical(path));
+}
+
 export async function withGitLocks<T>(commonDir: string | null, paths: string[], action: () => Promise<T>): Promise<T> {
   const roots = await Promise.all(paths.map(canonical));
   const keys = [...new Set(roots.map(root => 'tree:' + root))].sort();

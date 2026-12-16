@@ -117,6 +117,13 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   one liveness rule and the resume-or-fresh start shared by the runner and Swarm members). Golden Kernel
   allowlist only; never imports `electron/swarm/` or `electron/workstream/` and never reads a store.
   Unification plan: `docs/workstream-swarm-unification.md`.
+- Git Workflow 2.0 M2 engine (not yet wired into any runtime path): `electron/agent-runtime/git-delivery-policy.ts`
+  (D7.1 `gitDeliveryCeiling` intersection, legacy `keep-changes` fallback, push destination guards),
+  `electron/git/git-compare.ts` (merge-base, unique commits, overlap hints), `electron/git/git-merge.ts`
+  (`merge-tree` preview in a throwaway object store; `aha/integration/<id>` prepare / merge / continue / abort /
+  finalize), `electron/git/git-controlled-commit.ts` (baseline + explicit-path commit with hooks), and the unified
+  cleanup proof in `electron/git/git-merge-proof.ts` (re-exported from `agent-runtime/worktree.ts`). Tests:
+  `tests/git-m2-{policy,engine}.test.mjs`.
 - `electron/swarm/` — Swarm 2.0 kernel (`swarm-service.ts`, `swarm-store.ts`, `swarm-board.ts`,
   `swarm-drivers.ts`, `swarm-coordinator.ts`, `swarm-http.ts`,
   `swarm-permissions.ts`, `swarm-prompts.ts`, `swarm-types.ts`,

@@ -29,3 +29,19 @@ export async function removeAgentWorktree(opts: {
   });
   return { removed: result.removed, removedBranch: result.removedBranch };
 }
+
+/**
+ * Unified cleanup primitives (git-workflow-2 §2.2) shared by every automatic cleanup entrypoint:
+ * containment by the explicit delivery target or no unique commits since assignment, ownership,
+ * activity, ignored files and link checks, with directory and branch decided separately.
+ * `removeAgentWorktree` above keeps its legacy behavior until its callers move onto these.
+ */
+export {
+  evaluateWorktreeCleanup as evaluateAgentWorktreeCleanup,
+  executeSafeCleanup as cleanupAgentWorktree,
+  proveBranchContainedByTarget,
+  type ContainmentProof,
+  type SafeCleanupResult,
+  type WorktreeCleanupEvaluation,
+  type WorktreeCleanupInput,
+} from '../git/git-merge-proof.js';
