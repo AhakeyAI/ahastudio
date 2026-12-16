@@ -235,7 +235,45 @@ interface PendingMerge {
   conflictFiles: string[];
   /** Paths the conflicted merge itself changed; anything else changed later is an external write. */
   touched: string[];
+  /**
+   * Stage-0 index blob (null = absent) of every touched path Git merged cleanly, as the merge left
+   * it; continue refuses if any of them changed. Missing on records written before it existed.
+   */
+  cleanTouchedBlobs?: Record<string, string | null>;
   startedAt: string;
+}
+
+const LS_FILES_CHUNK = 100;
+
+/** Index entries of `paths`: stage-0 blob, null when absent, `unmerged` when at a higher stage. Null if unreadable. */
+async function indexBlobs(cwd: string, paths: string[]): Promise<Record<string, string | null> | null> {
+  const out: Record<string, string | null> = {};
+  for (const path of paths) out[path] = null;
+  for (let i = 0; i < paths.length; i += LS_FILES_CHUNK) {
+    const chunk = paths.slice(i, i + LS_FILES_CHUNK).map((p) => `:(literal)${p}`);
+    const records = await nulList(cwd, ['ls-files', '-s', '-z', '--', ...chunk]);
+    if (!records) return null;
+    for (const record of records) {
+      const match = /^(\d{6}) ([0-9a-f]{40,64}) (\d)\t(.+)$/s.exec(record);
+      if (!match) return null;
+      if (!Object.hasOwn(out, match[4]!)) continue;
+      out[match[4]!] = match[3] === '0' ? match[2]!.toLowerCase() : 'unmerged';
+    }
+  }
+  return out;
+}
+
+/** The pending-merge record for a merge Git left in progress: what it touched and the clean results. */
+async function inProgressRecord(cwd: string, pending: PendingMerge, mergeHead: string, conflicts: string[]): Promise<PendingMerge> {
+  const changed = await nulList(cwd, ['diff', '--name-only', '-z', 'HEAD']);
+  const touched = [...new Set([...(changed ?? []), ...conflicts])];
+  const clean = touched.filter((path) => !conflicts.includes(path));
+  // Unreadable: record nothing as clean-touched so continue sees every change as external (fails closed).
+  const blobs = changed ? await indexBlobs(cwd, clean) : null;
+  return {
+    ...pending, mergeHeadOid: mergeHead, conflictFiles: conflicts,
+    touched: blobs ? touched : conflicts, cleanTouchedBlobs: blobs ?? {},
+  };
 }
 
 interface IntegrationMarker {
@@ -363,9 +401,8 @@ async function reconcilePendingMerge(owned: Owned): Promise<Reconciled> {
   if (mergeHead) {
     if (pending.mergeHeadOid || mergeHead !== pending.sourceOid) return { owned, outcome: 'none' };
     const conflicts = await unmergedPaths(cwd);
-    const touched = await nulList(cwd, ['diff', '--name-only', '-z', 'HEAD']);
-    if (!conflicts || !touched) return { owned, outcome: 'none' };
-    return replace({ ...pending, mergeHeadOid: mergeHead, conflictFiles: conflicts, touched: [...new Set([...touched, ...conflicts])] }, 'adopted');
+    if (!conflicts) return { owned, outcome: 'none' };
+    return replace(await inProgressRecord(cwd, pending, mergeHead, conflicts), 'adopted');
   }
   const ops = await inProgressGitOperations(cwd);
   const changed = await nulList(cwd, ['diff', '--name-only', '-z', 'HEAD']);
@@ -511,15 +548,13 @@ export async function mergeIntoIntegration(input: IntegrationHandle & {
     const mergeHead = await mergeHeadOid(cwd);
     const conflicts = await unmergedPaths(cwd);
     if (now === expectedHead && mergeHead === sourceOid && conflicts && conflicts.length) {
-      const touched = await nulList(cwd, ['diff', '--name-only', '-z', 'HEAD']) ?? [];
-      await writeMarker(cwd, { ...owned.marker, pendingMerge: { ...pending, mergeHeadOid: mergeHead, conflictFiles: conflicts, touched: [...new Set([...touched, ...conflicts])] } });
+      await writeMarker(cwd, { ...owned.marker, pendingMerge: await inProgressRecord(cwd, pending, mergeHead, conflicts) });
       return { ok: false, status: 'conflict', error: '合并冲突', worktreePath: cwd, conflictFiles: conflicts, headOid: expectedHead, mergeHeadOid: mergeHead, operationId: input.operationId };
     }
     if (now === expectedHead && mergeHead === sourceOid && conflicts && !conflicts.length) {
       // The merge itself succeeded but its commit was refused (pre-merge-commit / commit-msg hook):
       // keep the in-progress merge addressable so the person can fix the hook issue and continue or abort.
-      const touched = await nulList(cwd, ['diff', '--name-only', '-z', 'HEAD']) ?? [];
-      await writeMarker(cwd, { ...owned.marker, pendingMerge: { ...pending, mergeHeadOid: mergeHead, conflictFiles: [], touched } });
+      await writeMarker(cwd, { ...owned.marker, pendingMerge: await inProgressRecord(cwd, pending, mergeHead, []) });
       return fail('hook_failed', safeGitError(res.stderr || res.stdout || '合并提交被 Hook 拒绝'), {
         worktreePath: cwd, headOid: expectedHead, mergeHeadOid: mergeHead, operationId: input.operationId,
       });
@@ -599,6 +634,17 @@ export async function continueIntegrationMerge(input: IntegrationHandle & {
     const allowed = new Set(pending.touched);
     const external = [...new Set([...staged, ...unstaged])].filter((path) => !allowed.has(path));
     if (external.length) return fail('external_changes', '发现合并之外的修改，已停止提交', { worktreePath: cwd, paths: external });
+    // Files Git merged cleanly must still hold exactly the merge result, in the index and on disk.
+    const cleanBlobs = pending.cleanTouchedBlobs ?? {};
+    const cleanPaths = Object.keys(cleanBlobs);
+    const cleanDrift = async (): Promise<string[] | null> => {
+      const [current, onDisk] = await Promise.all([indexBlobs(cwd, cleanPaths), nulList(cwd, ['diff', '--name-only', '-z'])]);
+      if (!current || !onDisk) return null;
+      return cleanPaths.filter((path) => current[path] !== cleanBlobs[path] || onDisk.includes(path));
+    };
+    const drifted = await cleanDrift();
+    if (!drifted) return fail('unknown', '无法核对自动合并的文件', { worktreePath: cwd });
+    if (drifted.length) return fail('external_changes', '自动合并的文件被改动，已停止提交', { worktreePath: cwd, paths: drifted });
     if (resolved.length) {
       const added = await runGitCommand(['--literal-pathspecs', 'add', '-A', '--', ...resolved], { cwd });
       if (added.exitCode !== 0) return fail('git_failed', safeGitError(added.stderr || '暂存解决结果失败'), { worktreePath: cwd });
@@ -608,6 +654,8 @@ export async function continueIntegrationMerge(input: IntegrationHandle & {
     const stagedAfter = await nulList(cwd, ['diff', '--cached', '--name-only', '-z', 'HEAD']);
     const strayAfter = stagedAfter ? stagedAfter.filter((path) => !allowed.has(path)) : null;
     if (!strayAfter || strayAfter.length) return fail('external_changes', '暂存区出现合并之外的修改，已停止提交', { worktreePath: cwd, paths: strayAfter ?? [] });
+    const driftedAfter = await cleanDrift();
+    if (!driftedAfter || driftedAfter.length) return fail('external_changes', '自动合并的文件被改动，已停止提交', { worktreePath: cwd, paths: driftedAfter ?? [] });
     if (await mergeHeadOid(cwd) !== pending.mergeHeadOid) return fail('merge_head_mismatch', 'MERGE_HEAD 已变化', { worktreePath: cwd });
     const commit = await runGitCommand(['commit', '--no-edit'], { cwd, timeoutMs: 120_000 });
     const now = await headOid(cwd);

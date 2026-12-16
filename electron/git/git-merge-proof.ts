@@ -68,13 +68,18 @@ async function symbolicFull(cwd: string, rev: string): Promise<string | null> {
   return ref.startsWith('refs/') ? ref : null;
 }
 
-/** Refs that only show where the branch itself was pushed: never a delivery target. */
+/**
+ * Refs that only show where the branch itself was pushed: never a delivery target. `@{push}` and
+ * `@{upstream}` take the short branch name (`aha/t@{push}`; Git rejects `refs/heads/aha/t@{push}`).
+ * The upstream counts only when it is the push destination or carries the branch's own name: a
+ * branch started from `origin/main` tracks it, and `origin/main` may well be the real target.
+ */
 async function ownRefs(cwd: string, branch: string): Promise<{ exact: Set<string>; remotePattern: RegExp }> {
   const exact = new Set<string>([`refs/heads/${branch}`]);
-  for (const rev of [`refs/heads/${branch}@{upstream}`, `refs/heads/${branch}@{push}`]) {
-    const ref = await symbolicFull(cwd, rev);
-    if (ref) exact.add(ref);
-  }
+  const push = await symbolicFull(cwd, `${branch}@{push}`);
+  if (push) exact.add(push);
+  const upstream = await symbolicFull(cwd, `${branch}@{upstream}`);
+  if (upstream && (upstream === push || upstream.endsWith(`/${branch}`))) exact.add(upstream);
   const escaped = branch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   return { exact, remotePattern: new RegExp(`^refs/remotes/[^/]+/${escaped}$`) };
 }

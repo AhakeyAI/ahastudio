@@ -119,7 +119,8 @@ async function conflictSetup(t) {
   const fx = fixture(t);
   const { git, head, worktree, commitFiles } = fx;
   const src = worktree('src', 'aha/src');
-  const srcOid = commitFiles(src, { 'f1.txt': 'one from src\n', 'f2.txt': 'two from src\n' });
+  // shared.txt changes only on the source side: Git merges it cleanly next to the conflicts.
+  const srcOid = commitFiles(src, { 'f1.txt': 'one from src\n', 'f2.txt': 'two from src\n', 'shared.txt': 'line1\nline2\nline3\nfrom src\n' });
   const clean = worktree('clean', 'aha/clean');
   const cleanOid = commitFiles(clean, { 'clean.txt': 'clean\n' });
   git('checkout', '-q', '-b', 'tgt');
@@ -337,4 +338,62 @@ test('#11 a failed worktree removal puts the unlinked node_modules junction back
   assert.ok(lstatSync(join(wt, 'node_modules')).isSymbolicLink());
   assert.equal(readFileSync(join(wt, 'node_modules', 'pkg', 'index.js'), 'utf8'), 'module.exports = 1;\n');
   assert.ok(existsSync(join(wt, 'sub', '.git')));
+});
+
+test('#2b own refs: a renamed push destination is refused, a tracked delivery target still proves', SLOW, async t => {
+  const withRemote = fx => {
+    const remote = join(fx.base, 'remote.git');
+    fx.git('init', '-q', '--bare', '-b', 'main', remote);
+    fx.git('remote', 'add', 'origin', remote);
+    fx.git('push', '-q', '-u', 'origin', 'main');
+    return fx;
+  };
+  // (a) `aha/t` pushes to `feature-x`: its @{push} is refs/remotes/origin/feature-x, never a target.
+  const a = withRemote(fixture(t));
+  const wt = a.worktree('t', 'aha/t');
+  const tip = a.commitFiles(wt, { 't.txt': 't\n' });
+  a.git('config', 'remote.origin.push', 'refs/heads/aha/t:refs/heads/feature-x');
+  run(wt, 'push', '-q', 'origin');
+  assert.equal(run(a.repo, 'rev-parse', '--symbolic-full-name', 'aha/t@{push}'), 'refs/remotes/origin/feature-x');
+  assert.equal(a.head(a.repo, 'refs/remotes/origin/feature-x'), tip);
+  const renamed = await proveBranchContainedByTarget({ cwd: a.repo, tipOid: tip, sourceBranch: 'aha/t', targetRef: 'refs/remotes/origin/feature-x' });
+  assert.equal(renamed.proven, false);
+  assert.equal(renamed.code, 'own_upstream');
+
+  // (b) `aha/t2` was started from origin/main and tracks it; once merged there, origin/main proves it.
+  const b = withRemote(fixture(t));
+  const wt2 = join(b.base, 'wt', 't2');
+  b.git('worktree', 'add', '-q', '-b', 'aha/t2', wt2, 'origin/main');
+  assert.equal(run(b.repo, 'rev-parse', '--symbolic-full-name', 'aha/t2@{upstream}'), 'refs/remotes/origin/main');
+  const tip2 = b.commitFiles(wt2, { 't2.txt': 't2\n' });
+  run(wt2, 'push', '-q', 'origin', 'aha/t2:main');
+  const delivered = await proveBranchContainedByTarget({ cwd: b.repo, tipOid: tip2, sourceBranch: 'aha/t2', targetRef: 'refs/remotes/origin/main' });
+  assert.equal(delivered.proven, true, delivered.reason);
+});
+
+test('#4b continue refuses edits to files Git merged cleanly', SLOW, async t => {
+  const { wt, handle, target, srcOid } = await conflictSetup(t);
+  const conflict = await mergeIntoIntegration({ ...handle, operationId: 'op', expectedHeadOid: target, sourceOid: srcOid });
+  assert.equal(conflict.status, 'conflict');
+  assert.ok(!conflict.conflictFiles.includes('shared.txt'));
+  const recorded = JSON.parse(readFileSync(markerFile(wt), 'utf8')).pendingMerge.cleanTouchedBlobs;
+  assert.equal(recorded['shared.txt'], run(wt, 'rev-parse', ':0:shared.txt'));
+  const mergedText = readFileSync(join(wt, 'shared.txt'), 'utf8');
+  writeFileSync(join(wt, 'f1.txt'), 'one resolved\n');
+  writeFileSync(join(wt, 'f2.txt'), 'two resolved\n');
+  const cont = () => continueIntegrationMerge({ ...handle, operationId: 'op', expectedHeadOid: target, expectedMergeHeadOid: srcOid, resolvedFiles: ['f1.txt', 'f2.txt'] });
+  writeFileSync(join(wt, 'shared.txt'), mergedText + 'injected\n');
+  const onDisk = await cont();
+  assert.equal(onDisk.status, 'external_changes');
+  assert.deepEqual(onDisk.paths, ['shared.txt']);
+  run(wt, 'add', '--', 'shared.txt');
+  const inIndex = await cont();
+  assert.equal(inIndex.status, 'external_changes');
+  assert.deepEqual(inIndex.paths, ['shared.txt']);
+  assert.equal(run(wt, 'rev-parse', 'MERGE_HEAD'), srcOid);
+  writeFileSync(join(wt, 'shared.txt'), mergedText);
+  run(wt, 'add', '--', 'shared.txt');
+  const done = await cont();
+  assert.equal(done.status, 'merged', done.error);
+  assert.equal(run(wt, 'show', 'HEAD:shared.txt'), mergedText.trim());
 });
