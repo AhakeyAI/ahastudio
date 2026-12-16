@@ -1,6 +1,6 @@
-import { mkdtemp, mkdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { lstat, mkdtemp, mkdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { FULL_GIT_OID, gitCapabilities, resolveBranchRefOid, runGitCommand, validateGitRefName, validateRepoRelativePath } from './git-exec.js';
 import { gitChanged, safeGitError, withGitLocks } from './git-lock.js';
 import { listGitWorktrees } from './git-service.js';
@@ -96,7 +96,7 @@ export async function previewGitMerge(input: {
         cwd,
         readOnly: true,
         timeoutMs: input.timeoutMs ?? 30_000,
-        env: { GIT_OBJECT_DIRECTORY: objects, GIT_ALTERNATE_OBJECT_DIRECTORIES: resolve(repo.commonDir, 'objects') },
+        env: { GIT_OBJECT_DIRECTORY: objects, GIT_ALTERNATE_OBJECT_DIRECTORIES: alternateObjectDirectory(resolve(repo.commonDir, 'objects')) },
       },
     );
     return { ...classifyMergeTree(res), binding, mergeBase } as MergePreview;
@@ -105,6 +105,18 @@ export async function previewGitMerge(input: {
   } finally {
     if (scratch) await rm(scratch, { recursive: true, force: true, maxRetries: 3 }).catch(() => {});
   }
+}
+
+/**
+ * One entry for `GIT_ALTERNATE_OBJECT_DIRECTORIES`. Git splits the variable on the platform path
+ * delimiter and reads an entry starting with `"` as a C-style quoted string, so a path containing
+ * either must be quoted or it would name a different (possibly attacker-chosen) object store.
+ */
+export function alternateObjectDirectory(path: string, platform: NodeJS.Platform = process.platform): string {
+  const delimiter = platform === 'win32' ? ';' : ':';
+  if (!path.includes(delimiter) && !path.includes('"')) return path;
+  const escaped = path.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+  return `"${escaped}"`;
 }
 
 /** Strict classification of `merge-tree --write-tree --name-only -z`; anything odd is `unknown`. */
@@ -209,6 +221,10 @@ export interface IntegrationFailure {
   error: string;
   worktreePath?: string;
   paths?: string[];
+  /** Set when a merge is left in progress (e.g. a hook refused the merge commit) so continue / abort can address it. */
+  headOid?: string;
+  mergeHeadOid?: string;
+  operationId?: string;
 }
 
 interface PendingMerge {
@@ -256,8 +272,16 @@ async function locate(input: { cwd: string; integrationId: string; worktreePath?
   if (!listed.ok) return fail('unknown', listed.error);
   const main = listed.worktrees.find((wt) => wt.isMainWorktree);
   if (!main) return fail('unknown', '无法确定主工作区');
-  const path = resolve(input.worktreePath ?? join(`${main.path}.aha-worktrees`, `integration-${input.integrationId}`));
+  const root = resolve(`${main.path}.aha-worktrees`);
+  const path = resolve(input.worktreePath ?? join(root, `integration-${input.integrationId}`));
+  if (!strictlyInside(root, path)) return fail('invalid_input', '整合工作树必须位于 .aha-worktrees 目录内', { worktreePath: path });
   return { repo, mainRoot: main.path, branch, path };
+}
+
+function strictlyInside(root: string, target: string): boolean {
+  const norm = (v: string) => (process.platform === 'win32' ? resolve(v).toLowerCase() : resolve(v));
+  const rel = relative(norm(root), norm(target));
+  return rel !== '' && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
 }
 
 async function markerPath(worktree: string): Promise<string | null> {
@@ -308,6 +332,53 @@ function lockedOn<T>(loc: Located, extra: string[], action: () => Promise<T>) {
   });
 }
 
+type Reconciled = { owned: Owned; outcome: 'none' | 'merged' | 'aborted' | 'adopted'; operationId?: string };
+
+/**
+ * Brings the marker's pending merge in line with what Git shows, so a crash, a hook, or a person
+ * finishing / undoing the merge by hand never leaves the integration stuck:
+ * - HEAD is the exact two-parent merge [headOid, sourceOid] and no merge is in progress: merged.
+ * - HEAD is still headOid with MERGE_HEAD = sourceOid but the record never saw it (crash, hook
+ *   refusing the merge commit): adopt MERGE_HEAD so continue / abort can address it.
+ * - HEAD is still headOid, nothing in progress, no tracked change: the merge never happened or was
+ *   undone outside the engine; clear the record.
+ * Anything else is left for the caller to refuse.
+ */
+async function reconcilePendingMerge(owned: Owned): Promise<Reconciled> {
+  const pending = owned.marker.pendingMerge;
+  if (!pending) return { owned, outcome: 'none' };
+  const cwd = owned.path;
+  const replace = async (next: PendingMerge | null, outcome: Reconciled['outcome']): Promise<Reconciled> => {
+    const marker = { ...owned.marker, pendingMerge: next };
+    await writeMarker(cwd, marker);
+    return { owned: { ...owned, marker }, outcome, operationId: pending.operationId };
+  };
+  const mergeHead = await mergeHeadOid(cwd);
+  if (owned.head !== pending.headOid) {
+    if (mergeHead) return { owned, outcome: 'none' };
+    const parents = await parentsOf(cwd, owned.head);
+    if (parents && parents.length === 2 && parents[0] === pending.headOid && parents[1] === pending.sourceOid) return replace(null, 'merged');
+    return { owned, outcome: 'none' };
+  }
+  if (mergeHead) {
+    if (pending.mergeHeadOid || mergeHead !== pending.sourceOid) return { owned, outcome: 'none' };
+    const conflicts = await unmergedPaths(cwd);
+    const touched = await nulList(cwd, ['diff', '--name-only', '-z', 'HEAD']);
+    if (!conflicts || !touched) return { owned, outcome: 'none' };
+    return replace({ ...pending, mergeHeadOid: mergeHead, conflictFiles: conflicts, touched: [...new Set([...touched, ...conflicts])] }, 'adopted');
+  }
+  const ops = await inProgressGitOperations(cwd);
+  const changed = await nulList(cwd, ['diff', '--name-only', '-z', 'HEAD']);
+  if (!ops || ops.length || !changed || changed.length) return { owned, outcome: 'none' };
+  return replace(null, 'aborted');
+}
+
+async function verifyOwnedReconciled(loc: Located): Promise<Reconciled | IntegrationFailure> {
+  const owned = await verifyOwned(loc);
+  if ('ok' in owned) return owned;
+  return reconcilePendingMerge(owned);
+}
+
 function guard<T>(promise: Promise<T>): Promise<T | IntegrationFailure> {
   return promise.catch((error) => fail('unknown', safeGitError(error)));
 }
@@ -337,8 +408,10 @@ export async function prepareIntegrationWorktree(input: IntegrationHandle & { ta
     for (const wt of listed.worktrees) if (await sameDir(wt.path, loc.path)) { atPath = wt; break; }
     const branchHolder = listed.worktrees.find((wt) => wt.branchRef === `refs/heads/${loc.branch}`);
     if (atPath) {
-      const owned = await verifyOwned(loc);
-      if ('ok' in owned) return owned;
+      const reconciled = await verifyOwnedReconciled(loc);
+      if ('ok' in reconciled) return reconciled;
+      const { owned } = reconciled;
+      if (owned.marker.targetRef !== targetRef) return fail('not_owned', '已有整合工作树属于另一个目标分支', { worktreePath: owned.path });
       if (owned.marker.baseTargetOid !== targetOid && !(await isAncestor(loc.mainRoot, targetOid, owned.head))) {
         return fail('not_owned', '已有整合工作树不是从该目标创建的', { worktreePath: owned.path });
       }
@@ -389,9 +462,13 @@ export async function mergeIntoIntegration(input: IntegrationHandle & {
   const expectedHead = input.expectedHeadOid.toLowerCase();
   const strategy = input.strategy ?? 'auto';
   return guard(lockedOn(loc, [], async (): Promise<IntegrationMergeResult> => {
-    const owned = await verifyOwned(loc);
-    if ('ok' in owned) return owned;
+    const reconciled = await verifyOwnedReconciled(loc);
+    if ('ok' in reconciled) return reconciled;
+    const { owned } = reconciled;
     const cwd = owned.path;
+    if (reconciled.outcome === 'merged' && reconciled.operationId === input.operationId) {
+      return { ok: true, status: 'merged', worktreePath: cwd, headOid: owned.head };
+    }
     const ops = await inProgressGitOperations(cwd);
     if (!ops) return fail('unknown', '无法检查进行中的 Git 操作', { worktreePath: cwd });
     if (owned.marker.pendingMerge || ops.length) return fail('merge_in_progress', '整合工作树有未完成的操作：' + (ops.join(', ') || '待核对合并'), { worktreePath: cwd });
@@ -438,6 +515,15 @@ export async function mergeIntoIntegration(input: IntegrationHandle & {
       await writeMarker(cwd, { ...owned.marker, pendingMerge: { ...pending, mergeHeadOid: mergeHead, conflictFiles: conflicts, touched: [...new Set([...touched, ...conflicts])] } });
       return { ok: false, status: 'conflict', error: '合并冲突', worktreePath: cwd, conflictFiles: conflicts, headOid: expectedHead, mergeHeadOid: mergeHead, operationId: input.operationId };
     }
+    if (now === expectedHead && mergeHead === sourceOid && conflicts && !conflicts.length) {
+      // The merge itself succeeded but its commit was refused (pre-merge-commit / commit-msg hook):
+      // keep the in-progress merge addressable so the person can fix the hook issue and continue or abort.
+      const touched = await nulList(cwd, ['diff', '--name-only', '-z', 'HEAD']) ?? [];
+      await writeMarker(cwd, { ...owned.marker, pendingMerge: { ...pending, mergeHeadOid: mergeHead, conflictFiles: [], touched } });
+      return fail('hook_failed', safeGitError(res.stderr || res.stdout || '合并提交被 Hook 拒绝'), {
+        worktreePath: cwd, headOid: expectedHead, mergeHeadOid: mergeHead, operationId: input.operationId,
+      });
+    }
     if (now === expectedHead && !mergeHead) {
       await writeMarker(cwd, { ...owned.marker, pendingMerge: null });
       return fail(/hook/i.test(res.stderr) ? 'hook_failed' : 'git_failed', safeGitError(res.stderr || res.stdout || '合并失败'), { worktreePath: cwd });
@@ -446,10 +532,8 @@ export async function mergeIntoIntegration(input: IntegrationHandle & {
   }));
 }
 
-async function verifyPendingMerge(loc: Located, input: { operationId: string; expectedHeadOid: string; expectedMergeHeadOid: string }):
+async function verifyPendingMerge(owned: Owned, input: { operationId: string; expectedHeadOid: string; expectedMergeHeadOid: string }):
   Promise<{ owned: Owned; pending: PendingMerge } | IntegrationFailure> {
-  const owned = await verifyOwned(loc);
-  if ('ok' in owned) return owned;
   const pending = owned.marker.pendingMerge;
   if (!pending || pending.operationId !== input.operationId) return fail('operation_mismatch', '没有属于该操作的进行中合并', { worktreePath: owned.path });
   const expectedHead = input.expectedHeadOid?.toLowerCase();
@@ -472,7 +556,16 @@ export async function continueIntegrationMerge(input: IntegrationHandle & {
   const loc = await locate(input);
   if ('ok' in loc) return loc;
   return guard(lockedOn(loc, [], async () => {
-    const verified = await verifyPendingMerge(loc, input);
+    const reconciled = await verifyOwnedReconciled(loc);
+    if ('ok' in reconciled) return reconciled;
+    if (reconciled.outcome === 'merged' && reconciled.operationId === input.operationId) {
+      return { ok: true as const, status: 'merged' as const, worktreePath: reconciled.owned.path, headOid: reconciled.owned.head };
+    }
+    if (reconciled.outcome === 'aborted' && reconciled.operationId === input.operationId) {
+      // Undone outside the engine: never degrade into a plain commit.
+      return fail('no_merge_in_progress', '合并已在外部中止，没有可继续的合并', { worktreePath: reconciled.owned.path });
+    }
+    const verified = await verifyPendingMerge(reconciled.owned, input);
     if ('ok' in verified) return verified;
     const { owned, pending } = verified;
     const cwd = owned.path;
@@ -487,17 +580,34 @@ export async function continueIntegrationMerge(input: IntegrationHandle & {
     if (!unmerged) return fail('unknown', '无法读取未解决文件');
     const remaining = unmerged.filter((path) => !resolved.includes(path));
     if (remaining.length) return fail('unmerged_paths', '仍有未解决的冲突文件', { worktreePath: cwd, paths: remaining });
-    for (const rel of resolved) {
-      const content = await readFile(join(cwd, rel), 'utf8').catch((e: NodeJS.ErrnoException) => (e.code === 'ENOENT' ? '' : null));
-      if (content === null) return fail('unknown', `无法读取 ${rel}`);
+    // Every conflicted file, not just the ones named, must be free of markers before the commit.
+    for (const rel of pending.conflictFiles) {
+      const full = join(cwd, rel);
+      const st = await lstat(full).catch((e: NodeJS.ErrnoException) => (e.code === 'ENOENT' || e.code === 'ENOTDIR' ? null : undefined));
+      if (st === undefined) return fail('unknown', `无法读取 ${rel}`, { worktreePath: cwd, paths: [rel] });
+      if (!st || !st.isFile()) continue; // Deleted, or replaced by a directory / link: no text to scan.
+      const content = await readFile(full, 'utf8').catch(() => null);
+      if (content === null) return fail('unknown', `无法读取 ${rel}`, { worktreePath: cwd, paths: [rel] });
       if (CONFLICT_MARKER.test(content)) return fail('unresolved_markers', `${rel} 仍包含冲突标记`, { worktreePath: cwd, paths: [rel] });
     }
+    // Only the merge's own paths may be in the commit or left modified; anything else is an external write.
+    const [staged, unstaged] = await Promise.all([
+      nulList(cwd, ['diff', '--cached', '--name-only', '-z', 'HEAD']),
+      nulList(cwd, ['diff', '--name-only', '-z']),
+    ]);
+    if (!staged || !unstaged) return fail('unknown', '无法读取整合工作树状态', { worktreePath: cwd });
+    const allowed = new Set(pending.touched);
+    const external = [...new Set([...staged, ...unstaged])].filter((path) => !allowed.has(path));
+    if (external.length) return fail('external_changes', '发现合并之外的修改，已停止提交', { worktreePath: cwd, paths: external });
     if (resolved.length) {
       const added = await runGitCommand(['--literal-pathspecs', 'add', '-A', '--', ...resolved], { cwd });
       if (added.exitCode !== 0) return fail('git_failed', safeGitError(added.stderr || '暂存解决结果失败'), { worktreePath: cwd });
     }
     const after = await unmergedPaths(cwd);
     if (!after || after.length) return fail('unmerged_paths', '仍有未解决的冲突文件', { worktreePath: cwd, paths: after ?? [] });
+    const stagedAfter = await nulList(cwd, ['diff', '--cached', '--name-only', '-z', 'HEAD']);
+    const strayAfter = stagedAfter ? stagedAfter.filter((path) => !allowed.has(path)) : null;
+    if (!strayAfter || strayAfter.length) return fail('external_changes', '暂存区出现合并之外的修改，已停止提交', { worktreePath: cwd, paths: strayAfter ?? [] });
     if (await mergeHeadOid(cwd) !== pending.mergeHeadOid) return fail('merge_head_mismatch', 'MERGE_HEAD 已变化', { worktreePath: cwd });
     const commit = await runGitCommand(['commit', '--no-edit'], { cwd, timeoutMs: 120_000 });
     const now = await headOid(cwd);
@@ -513,22 +623,6 @@ export async function continueIntegrationMerge(input: IntegrationHandle & {
   }));
 }
 
-/**
- * The pending merge of this operation was already undone outside the engine (HEAD back at the
- * recorded OID, no MERGE_HEAD, no tracked changes): clear the record so the integration can go on.
- */
-async function recoverAbortedOutside(loc: Located, input: { operationId: string; expectedHeadOid: string }) {
-  const owned = await verifyOwned(loc);
-  if ('ok' in owned) return null;
-  const pending = owned.marker.pendingMerge;
-  if (!pending || pending.operationId !== input.operationId || owned.head !== pending.headOid
-    || owned.head !== input.expectedHeadOid?.toLowerCase() || await mergeHeadOid(owned.path)) return null;
-  const ops = await inProgressGitOperations(owned.path);
-  const changed = await nulList(owned.path, ['diff', '--name-only', '-z', 'HEAD']);
-  if (!ops || ops.length || !changed || changed.length) return null;
-  await writeMarker(owned.path, { ...owned.marker, pendingMerge: null });
-  return { ok: true as const, status: 'aborted' as const, worktreePath: owned.path, headOid: owned.head };
-}
 
 export async function abortIntegrationMerge(input: IntegrationHandle & {
   operationId: string;
@@ -538,9 +632,16 @@ export async function abortIntegrationMerge(input: IntegrationHandle & {
   const loc = await locate(input);
   if ('ok' in loc) return loc;
   return guard(lockedOn(loc, [], async () => {
-    const recovered = await recoverAbortedOutside(loc, input);
-    if (recovered) return recovered;
-    const verified = await verifyPendingMerge(loc, input);
+    const reconciled = await verifyOwnedReconciled(loc);
+    if ('ok' in reconciled) return reconciled;
+    if (reconciled.operationId === input.operationId) {
+      const { owned } = reconciled;
+      if (reconciled.outcome === 'aborted' && owned.head === input.expectedHeadOid?.toLowerCase()) {
+        return { ok: true as const, status: 'aborted' as const, worktreePath: owned.path, headOid: owned.head };
+      }
+      if (reconciled.outcome === 'merged') return fail('head_mismatch', '该合并已经完成，无法中止', { worktreePath: owned.path, headOid: owned.head });
+    }
+    const verified = await verifyPendingMerge(reconciled.owned, input);
     if ('ok' in verified) return verified;
     const { owned, pending } = verified;
     const cwd = owned.path;
@@ -558,12 +659,37 @@ export async function abortIntegrationMerge(input: IntegrationHandle & {
   }));
 }
 
+/** `status --porcelain=v1 -z` tokens split into ignored (`!!`) entries and everything else. */
+function splitStatus(tokens: string[]): { dirty: string[]; ignored: string[] } {
+  const dirty: string[] = [];
+  const ignored: string[] = [];
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i]!;
+    const code = token.slice(0, 2);
+    const path = token.slice(3).replace(/\/$/, '');
+    if (code === '!!') ignored.push(path);
+    else {
+      dirty.push(path);
+      if (code[0] === 'R' || code[0] === 'C') i += 1;
+    }
+  }
+  return { dirty, ignored };
+}
+
+/** Same path, or one is a directory containing the other (an ignored `build/` vs incoming `build/x`). */
+function pathsCollide(a: string, b: string): boolean {
+  const fold = (v: string) => (process.platform === 'win32' || process.platform === 'darwin' ? v.toLowerCase() : v);
+  const x = fold(a);
+  const y = fold(b);
+  return x === y || y.startsWith(`${x}/`) || x.startsWith(`${y}/`);
+}
+
 export async function finalizeIntegrationTarget(input: IntegrationHandle & {
   /** The integration HEAD the coordinator / agent verified. */
   verifiedHeadOid: string;
   targetBranch: string;
   expectedTargetOid: string;
-  /** Reports whether a worktree checking out the target is occupied (agent, terminal, setup). Throwing counts as busy. */
+  /** Reports whether a worktree checking out the target is occupied (agent, terminal, setup). Missing, throwing, or non-false counts as busy. */
   isWorktreeBusy?: (path: string) => boolean | Promise<boolean>;
 }): Promise<{ ok: true; status: 'finalized'; targetOid: string; updatedWorktree: string | null } | IntegrationFailure> {
   const target = validateGitRefName(input.targetBranch);
@@ -577,8 +703,9 @@ export async function finalizeIntegrationTarget(input: IntegrationHandle & {
   if (!before.ok) return fail('unknown', before.error);
   const holders = before.worktrees.filter((wt) => wt.branchRef === `refs/heads/${target}`).map((wt) => wt.path);
   return guard(lockedOn(loc, holders, async () => {
-    const owned = await verifyOwned(loc);
-    if ('ok' in owned) return owned;
+    const reconciled = await verifyOwnedReconciled(loc);
+    if ('ok' in reconciled) return reconciled;
+    const { owned } = reconciled;
     const ops = await inProgressGitOperations(owned.path);
     if (!ops) return fail('unknown', '无法检查整合工作树');
     if (owned.marker.pendingMerge || ops.length) return fail('merge_in_progress', '整合工作树有未完成的合并');
@@ -596,13 +723,26 @@ export async function finalizeIntegrationTarget(input: IntegrationHandle & {
     if (checkouts.length > 1) return fail('target_busy', '目标分支被多个工作树检出');
     const checkout = checkouts[0];
     if (checkout) {
+      // Without a busy probe nobody can vouch that the checkout is idle: fail closed.
       let busy = true;
-      try { busy = input.isWorktreeBusy ? await input.isWorktreeBusy(checkout.path) : false; } catch { busy = true; }
+      if (input.isWorktreeBusy) {
+        try { busy = await input.isWorktreeBusy(checkout.path); } catch { busy = true; }
+      }
       const wtOps = await inProgressGitOperations(checkout.path);
-      if (busy || !wtOps || wtOps.length) return fail('target_busy', '目标工作树正在使用中', { worktreePath: checkout.path });
-      const status = await nulList(checkout.path, ['status', '--porcelain=v1', '-z', '-uall']);
+      if (busy !== false || !wtOps || wtOps.length) return fail('target_busy', '目标工作树正在使用中', { worktreePath: checkout.path });
+      const status = await nulList(checkout.path, ['status', '--porcelain=v1', '-z', '--untracked-files=normal', '--ignored=traditional']);
       if (!status) return fail('unknown', '无法读取目标工作树状态', { worktreePath: checkout.path });
-      if (status.length) return fail('target_dirty', '目标工作树有未提交的修改', { worktreePath: checkout.path });
+      // Collapsed directory entries (`node_modules/`) keep large ignored trees to one line each.
+      const { dirty, ignored } = splitStatus(status);
+      if (dirty.length) return fail('target_dirty', '目标工作树有未提交的修改', { worktreePath: checkout.path, paths: dirty });
+      if (ignored.length) {
+        const incoming = await nulList(loc.mainRoot, ['diff', '--name-only', '--no-renames', '-z', expectedTarget, verifiedHead]);
+        if (!incoming) return fail('unknown', '无法列出将要更新的文件', { worktreePath: checkout.path });
+        const collisions = ignored.filter((path) => incoming.some((file) => pathsCollide(path, file)));
+        if (collisions.length) {
+          return fail('target_dirty', '目标工作树的忽略文件会被更新覆盖，已拒绝', { worktreePath: checkout.path, paths: collisions });
+        }
+      }
       const sym = await runGitCommand(['symbolic-ref', '--quiet', 'HEAD'], { cwd: checkout.path, readOnly: true });
       if (sym.stdout.trim() !== `refs/heads/${target}` || await headOid(checkout.path) !== expectedTarget) {
         return fail('target_moved', '目标工作树已切换或移动');

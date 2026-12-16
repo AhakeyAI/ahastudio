@@ -1,5 +1,5 @@
-import { lstat, readdir, realpath, rmdir, stat, unlink } from 'node:fs/promises';
-import { join, relative, resolve, sep } from 'node:path';
+import { lstat, readdir, realpath, rmdir, stat, symlink, unlink } from 'node:fs/promises';
+import { dirname, join, relative, resolve, sep } from 'node:path';
 import { FULL_GIT_OID, resolveBranchRefOid, runGitCommand, validateGitRefName } from './git-exec.js';
 import { gitWrite, inspectGitRepo, listGitWorktrees } from './git-service.js';
 import { gitChanged, gitError, isSetupReserved, safeGitError, withGitLocks } from './git-lock.js';
@@ -40,7 +40,7 @@ export function deleteMergedBranch(input: { cwd: string; identity: string; branc
 export type ContainmentProof =
   | { proven: true; via: 'contained'; tipOid: string; targetRef: string; targetOid: string }
   | { proven: true; via: 'no-unique-commits'; tipOid: string; baseCommit: string }
-  | { proven: false; code: 'target_missing' | 'target_moved' | 'not_contained' | 'invalid_input' | 'unknown'; reason: string };
+  | { proven: false; code: 'target_missing' | 'target_moved' | 'not_contained' | 'own_upstream' | 'invalid_input' | 'unknown'; reason: string };
 
 function fullTargetRef(ref: string): string | null {
   const trimmed = ref.trim();
@@ -62,9 +62,35 @@ async function ancestor(cwd: string, a: string, b: string): Promise<boolean | nu
   return !res ? null : res.exitCode === 0 ? true : res.exitCode === 1 ? false : null;
 }
 
+async function symbolicFull(cwd: string, rev: string): Promise<string | null> {
+  const res = await runGitCommand(['rev-parse', '--symbolic-full-name', '--verify', '--quiet', rev], { cwd, readOnly: true }).catch(() => null);
+  const ref = res && res.exitCode === 0 ? res.stdout.trim() : '';
+  return ref.startsWith('refs/') ? ref : null;
+}
+
+/** Refs that only show where the branch itself was pushed: never a delivery target. */
+async function ownRefs(cwd: string, branch: string): Promise<{ exact: Set<string>; remotePattern: RegExp }> {
+  const exact = new Set<string>([`refs/heads/${branch}`]);
+  for (const rev of [`refs/heads/${branch}@{upstream}`, `refs/heads/${branch}@{push}`]) {
+    const ref = await symbolicFull(cwd, rev);
+    if (ref) exact.add(ref);
+  }
+  const escaped = branch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return { exact, remotePattern: new RegExp(`^refs/remotes/[^/]+/${escaped}$`) };
+}
+
+/** Whether some ref other than `refs/heads/<excluded>` contains `oid` (null when unknown). */
+async function reachableFromOtherRef(cwd: string, oid: string, excluded: string | null): Promise<boolean | null> {
+  const res = await runGitCommand(['--no-replace-objects', 'for-each-ref', '--contains', oid, '--format=%(refname)'], { cwd, readOnly: true }).catch(() => null);
+  if (!res || res.exitCode !== 0 || res.truncated) return null;
+  return res.stdout.split(/\r?\n/).some((ref) => ref && ref !== (excluded ? `refs/heads/${excluded}` : ''));
+}
+
 export async function proveBranchContainedByTarget(input: {
   cwd: string;
   tipOid: string;
+  /** The branch being proved; its own ref, upstream and push refs never count as the target. */
+  sourceBranch?: string | null;
   /** The explicit delivery target (`main`, `refs/heads/main`, `refs/remotes/origin/main`); never the branch's own upstream. */
   targetRef?: string | null;
   expectedTargetOid?: string | null;
@@ -74,10 +100,15 @@ export async function proveBranchContainedByTarget(input: {
   const tip = input.tipOid?.toLowerCase();
   if (!tip || !FULL_GIT_OID.test(tip)) return { proven: false, code: 'invalid_input', reason: '分支顶端必须是完整 OID' };
   let failure: ContainmentProof = { proven: false, code: 'target_missing', reason: '没有指定交付目标' };
+  const source = input.sourceBranch ? validateGitRefName(input.sourceBranch) : null;
+  if (input.sourceBranch && !source) return { proven: false, code: 'invalid_input', reason: '分支名无效' };
   if (input.targetRef) {
     const ref = fullTargetRef(input.targetRef);
+    const own = ref && source ? await ownRefs(input.cwd, source) : null;
     const targetOid = ref ? await refOid(input.cwd, ref) : null;
-    if (!ref || !targetOid) {
+    if (ref && own && (own.exact.has(ref) || own.remotePattern.test(ref))) {
+      failure = { proven: false, code: 'own_upstream', reason: '分支自己的推送目标或 upstream 不能作为交付目标' };
+    } else if (!ref || !targetOid) {
       failure = { proven: false, code: 'target_missing', reason: '交付目标不存在' };
     } else if (input.expectedTargetOid && input.expectedTargetOid.toLowerCase() !== targetOid) {
       failure = { proven: false, code: 'target_moved', reason: '交付目标已移动' };
@@ -92,8 +123,13 @@ export async function proveBranchContainedByTarget(input: {
   const base = input.baseCommit?.toLowerCase();
   if (base && FULL_GIT_OID.test(base)) {
     const noUnique = await ancestor(input.cwd, tip, base);
-    if (noUnique) return { proven: true, via: 'no-unique-commits', tipOid: tip, baseCommit: base };
     if (noUnique === null) return { proven: false, code: 'unknown', reason: '无法核对分配起点' };
+    if (noUnique) {
+      // The base itself must survive through another ref, or the commits go with the branch.
+      const kept = await reachableFromOtherRef(input.cwd, base, source);
+      if (kept) return { proven: true, via: 'no-unique-commits', tipOid: tip, baseCommit: base };
+      return { proven: false, code: kept === null ? 'unknown' : 'not_contained', reason: '分配起点不再被其他引用包含' };
+    }
   }
   return failure;
 }
@@ -275,6 +311,21 @@ async function evaluateInside(input: WorktreeCleanupInput, repo: { rootPath: str
         && !disposable.some((d) => (d.endsWith('/') ? s.path === d || s.path.startsWith(d) : s.path === d)));
       if (ignored.length) wtReasons.push('有被忽略的本地文件：' + ignored.slice(0, 5).map((s) => s.path).join(', '));
     }
+    // Removing the directory drops its HEAD and reflog: a detached HEAD, or one that is not the
+    // recorded branch tip, must be reachable from the delivery target or the assignment base.
+    const head = entry!.head.toLowerCase();
+    const branchTip = branch ? (await resolveBranchRefOid(repo.rootPath, branch))?.toLowerCase() ?? null : null;
+    const heldByBranch = !!branch && entry!.branchRef === `refs/heads/${branch}` && branchTip === head;
+    if (!heldByBranch) {
+      if (!FULL_GIT_OID.test(head)) wtReasons.push('无法读取工作树 HEAD');
+      else {
+        const headProof = await proveBranchContainedByTarget({
+          cwd: repo.rootPath, tipOid: head, sourceBranch: branch, targetRef: input.deliveryTarget?.ref ?? null,
+          expectedTargetOid: input.deliveryTarget?.expectedOid ?? null, baseCommit: input.baseCommit ?? null,
+        });
+        if (!headProof.proven) wtReasons.push('工作树 HEAD 的提交未被交付目标或分配起点包含：' + headProof.reason);
+      }
+    }
   }
   const worktreeAllowed = present && wtReasons.length === 0;
 
@@ -297,7 +348,7 @@ async function evaluateInside(input: WorktreeCleanupInput, repo: { rootPath: str
       const targetShort = input.deliveryTarget?.ref ? fullTargetRef(input.deliveryTarget.ref) : null;
       if (targetShort === `refs/heads/${branch}`) branchReasons.push('分支就是交付目标');
       proof = await proveBranchContainedByTarget({
-        cwd: repo.rootPath, tipOid, targetRef: input.deliveryTarget?.ref ?? null,
+        cwd: repo.rootPath, tipOid, sourceBranch: branch, targetRef: input.deliveryTarget?.ref ?? null,
         expectedTargetOid: input.deliveryTarget?.expectedOid ?? null, baseCommit: input.baseCommit ?? null,
       });
       if (!proof.proven) branchReasons.push(proof.reason);
@@ -330,6 +381,8 @@ export interface SafeCleanupResult {
   worktreeRemoved: boolean;
   branchDeleted: boolean;
   unlinkedJunctions: string[];
+  /** Junctions re-created because the directory removal failed after they were unlinked. */
+  restoredJunctions: string[];
   kept: { object: 'worktree' | 'branch'; reasons: string[] }[];
   evaluation: WorktreeCleanupEvaluation;
 }
@@ -354,6 +407,7 @@ export async function executeSafeCleanup(input: WorktreeCleanupInput): Promise<S
         if (!evaluation.ok) return evaluation;
         const kept: SafeCleanupResult['kept'] = [];
         const unlinked: string[] = [];
+        const restored: string[] = [];
         let worktreeRemoved = false;
         if (evaluation.worktree.allowed) {
           const expected = input.nodeModulesJunction?.expectedTarget ?? null;
@@ -365,11 +419,27 @@ export async function executeSafeCleanup(input: WorktreeCleanupInput): Promise<S
           if (expected && unlinked.length && !(await stat(expected).then((s) => s.isDirectory(), () => false))) {
             linksOk = false;
           }
-          if (!linksOk) kept.push({ object: 'worktree', reasons: ['无法安全解除 node_modules 链接'] });
+          let removeError: string | null = null;
+          if (!linksOk) removeError = '无法安全解除 node_modules 链接';
           else {
             const res = await runGitCommand(['worktree', 'remove', '--', resolve(input.worktreePath)], { cwd: evaluation.mainRoot, timeoutMs: 60_000 });
             worktreeRemoved = res.exitCode === 0;
-            if (!worktreeRemoved) kept.push({ object: 'worktree', reasons: [safeGitError(res.stderr || '移除工作树失败')] });
+            if (!worktreeRemoved) removeError = safeGitError(res.stderr || '移除工作树失败');
+          }
+          if (removeError) {
+            const reasons = [removeError];
+            // The worktree survives: put back the dependency link we took away.
+            for (const link of unlinked) {
+              if (!expected || await lstat(link).then(() => true, () => false)) continue;
+              if (!(await lstat(dirname(link)).then((s) => s.isDirectory(), () => false))) continue;
+              try {
+                await symlink(expected, link, 'junction');
+                restored.push(link);
+              } catch {
+                reasons.push(`无法恢复 ${link} 链接`);
+              }
+            }
+            kept.push({ object: 'worktree', reasons });
           }
         } else kept.push({ object: 'worktree', reasons: evaluation.worktree.reasons });
 
@@ -389,7 +459,7 @@ export async function executeSafeCleanup(input: WorktreeCleanupInput): Promise<S
             if (!branchDeleted) kept.push({ object: 'branch', reasons: [safeGitError(res.stderr || '分支或目标已变化')] });
           }
         } else kept.push({ object: 'branch', reasons: evaluation.branch.reasons });
-        return { ok: true as const, worktreeRemoved, branchDeleted, unlinkedJunctions: unlinked, kept, evaluation };
+        return { ok: true as const, worktreeRemoved, branchDeleted, unlinkedJunctions: unlinked, restoredJunctions: restored, kept, evaluation };
       } finally {
         gitChanged(rootPath, commonDir);
       }

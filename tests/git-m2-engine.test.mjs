@@ -246,7 +246,8 @@ test('integration worktree: prepare with dirty main, merge, conflict continue/ab
   assert.equal((await prepareIntegrationWorktree({ cwd: repo, integrationId: 'run-2', targetRef: 'main', targetOid: target })).status, 'not_owned');
   assert.ok(existsSync(join(squatter, 'mine.txt')));
   // A worktree of ours without the ownership marker is refused too.
-  const foreign = worktree('foreign', 'aha/integration/run-3');
+  const foreign = join(repo + '.aha-worktrees', 'foreign');
+  git('worktree', 'add', '-q', '-b', 'aha/integration/run-3', foreign, 'main');
   assert.equal((await mergeIntoIntegration({ cwd: repo, integrationId: 'run-3', worktreePath: foreign, operationId: 'x', expectedHeadOid: target, sourceOid: aOid })).status, 'not_owned');
 
   const wt = prepared.worktreePath;
@@ -294,7 +295,8 @@ test('integration worktree: prepare with dirty main, merge, conflict continue/ab
   run(wt, 'merge', '--abort');
   assert.equal((await continueIntegrationMerge({ ...handle, operationId: 'op-c2', expectedHeadOid: merged.headOid, expectedMergeHeadOid: cOid, resolvedFiles: ['shared.txt'] })).status, 'no_merge_in_progress');
   assert.equal(head(wt), merged.headOid);
-  assert.equal((await abortIntegrationMerge({ ...handle, operationId: 'op-c2', expectedHeadOid: merged.headOid, expectedMergeHeadOid: cOid })).status, 'aborted');
+  // That call already cleared the record of the merge undone by hand.
+  assert.equal((await abortIntegrationMerge({ ...handle, operationId: 'op-c2', expectedHeadOid: merged.headOid, expectedMergeHeadOid: cOid })).status, 'operation_mismatch');
 
   // Resolve for real and continue: a true two-parent merge commit.
   assert.equal((await mergeIntoIntegration({ ...handle, operationId: 'op-c3', expectedHeadOid: merged.headOid, sourceOid: cOid })).status, 'conflict');
@@ -345,8 +347,12 @@ test('unified cleanup: pushed-but-unmerged branches survive, proofs, ignored fil
   const proof = await proveBranchContainedByTarget({ cwd: repo, tipOid: tip, targetRef: 'main', baseCommit });
   assert.equal(proof.proven, false);
   assert.equal(proof.code, 'not_contained');
-  assert.equal((await proveBranchContainedByTarget({ cwd: repo, tipOid: tip, targetRef: 'refs/remotes/origin/aha/agent-1' })).proven, true,
-    'the own upstream would prove it, which is exactly why callers must pass the delivery target');
+  // The branch's own upstream / push ref is never accepted as the delivery target.
+  for (const targetRef of ['refs/remotes/origin/aha/agent-1', 'aha/agent-1', 'refs/heads/aha/agent-1']) {
+    const own = await proveBranchContainedByTarget({ cwd: repo, tipOid: tip, sourceBranch: 'aha/agent-1', targetRef });
+    assert.equal(own.proven, false, targetRef);
+    assert.equal(own.code, 'own_upstream', targetRef);
+  }
   const evaluation = await evaluateWorktreeCleanup(input());
   assert.ok(evaluation.ok, evaluation.error);
   // A clean directory may go (its commits live on in the branch); the branch itself must stay.

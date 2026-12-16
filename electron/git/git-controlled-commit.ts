@@ -3,6 +3,7 @@ import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { FULL_GIT_OID, runGitCommand, validateRepoRelativePath } from './git-exec.js';
 import { gitChanged, safeGitError, withGitLocks } from './git-lock.js';
 import { inspectGitRepo } from './git-service.js';
+import { isAncestor, repoIdentityOf } from './git-compare.js';
 import { inProgressGitOperations } from './git-merge.js';
 import { parsePorcelainV1Status, type GitStatusFileEntry } from './porcelain-parser.js';
 
@@ -26,6 +27,8 @@ export interface BaselineEntry {
 export interface WorktreeBaseline {
   version: 1;
   worktreePath: string;
+  /** `repoIdentityOf(commonDir)`: a baseline only ever vouches for the repository it was taken in. */
+  repoIdentity: string;
   branch: string | null;
   headOid: string;
   capturedAt: string;
@@ -40,7 +43,7 @@ export type ControlledCommitCode =
   | 'invalid_input' | 'sensitive_path' | 'secret_content' | 'path_escape' | 'not_repo' | 'not_writer'
   | 'branch_mismatch' | 'head_mismatch' | 'operation_in_progress' | 'unrelated_staged' | 'partial_staging'
   | 'preexisting_change' | 'mixed_edit' | 'setup_artifact' | 'content_changed' | 'no_changes'
-  | 'stage_mismatch' | 'hook_failed' | 'verify_failed' | 'unknown';
+  | 'stage_mismatch' | 'baseline_mismatch' | 'hook_failed' | 'verify_failed' | 'unknown';
 
 export interface ControlledCommitFailure {
   ok: false;
@@ -81,6 +84,55 @@ async function hashFiles(cwd: string, paths: string[]): Promise<Map<string, stri
   return out;
 }
 
+function samePath(a: string, b: string) {
+  const na = resolve(a);
+  const nb = resolve(b);
+  return process.platform === 'win32' ? na.toLowerCase() === nb.toLowerCase() : na === nb;
+}
+
+async function sameDir(a: string, b: string) {
+  if (samePath(a, b)) return true;
+  const [ra, rb] = await Promise.all([realpath(a).catch(() => null), realpath(b).catch(() => null)]);
+  return !!ra && !!rb && samePath(ra, rb);
+}
+
+/**
+ * Paths whose staged entry is not the verified content: the working file changed since it was
+ * hashed (`--no-filters`), or the index blob is not the clean-filtered hash of that file.
+ * Deletions must be absent from the index. Null when it could not be checked.
+ */
+async function stagedDrift(cwd: string, paths: string[], verified: Map<string, string | null>): Promise<string[] | null> {
+  const now = await hashFiles(cwd, paths);
+  if (!now) return null;
+  const listed = await runGitCommand(['-c', 'core.quotePath=false', 'ls-files', '-s', '-z', '--', ...paths.map((p) => `:(literal)${p}`)], { cwd, readOnly: true }).catch(() => null);
+  if (!listed || listed.exitCode !== 0 || listed.truncated) return null;
+  const index = new Map<string, { mode: string; oid: string }>();
+  for (const record of listed.stdout.split('\0').filter(Boolean)) {
+    const match = /^(\d{6}) ([0-9a-f]{40,64}) (\d)\t(.+)$/s.exec(record);
+    if (!match || match[3] !== '0') return null;
+    index.set(match[4]!, { mode: match[1]!, oid: match[2]!.toLowerCase() });
+  }
+  const regular = paths.filter((p) => verified.get(p) && index.get(p)?.mode !== '120000');
+  const filtered = new Map<string, string>();
+  for (let i = 0; i < regular.length; i += HASH_CHUNK) {
+    const chunk = regular.slice(i, i + HASH_CHUNK);
+    const res = await runGitCommand(['hash-object', '--', ...chunk], { cwd, readOnly: true }).catch(() => null);
+    if (!res || res.exitCode !== 0) return null;
+    const oids = res.stdout.trim().split(/\r?\n/);
+    if (oids.length !== chunk.length || !oids.every((oid) => FULL_GIT_OID.test(oid))) return null;
+    chunk.forEach((p, n) => filtered.set(p, oids[n]!.toLowerCase()));
+  }
+  const drift: string[] = [];
+  for (const p of paths) {
+    const expected = verified.get(p) ?? null;
+    const entry = index.get(p);
+    if ((now.get(p) ?? null) !== expected) drift.push(p);
+    else if (expected === null ? !!entry : !entry) drift.push(p);
+    else if (entry && filtered.has(p) && filtered.get(p) !== entry.oid) drift.push(p);
+  }
+  return drift;
+}
+
 async function symbolicBranch(cwd: string): Promise<string | null> {
   const res = await runGitCommand(['symbolic-ref', '--quiet', 'HEAD'], { cwd, readOnly: true }).catch(() => null);
   const ref = res && res.exitCode === 0 ? res.stdout.trim() : '';
@@ -101,8 +153,9 @@ export async function captureWorktreeBaseline(input: { worktreePath: string; set
   { ok: true; baseline: WorktreeBaseline } | ControlledCommitFailure
 > {
   const repo = await inspectGitRepo(input.worktreePath).catch(() => null);
-  if (!repo || !repo.ok || !repo.rootPath) return fail('not_repo', '不是 Git 工作树');
+  if (!repo || !repo.ok || !repo.rootPath || !repo.commonDir) return fail('not_repo', '不是 Git 工作树');
   const cwd = repo.rootPath;
+  const repoIdentity = await repoIdentityOf(repo.commonDir);
   const head = await headOf(cwd);
   if (!head) return fail('unknown', '无法读取 HEAD');
   const entries = await statusEntries(cwd);
@@ -125,6 +178,7 @@ export async function captureWorktreeBaseline(input: { worktreePath: string; set
     baseline: {
       version: 1,
       worktreePath: cwd,
+      repoIdentity,
       branch: repo.branch,
       headOid: head,
       capturedAt: new Date().toISOString(),
@@ -259,6 +313,18 @@ export async function controlledGitCommit(input: ControlledCommitInput): Promise
           return fail('branch_mismatch', '当前分支与分配的分支不一致');
         }
         if (await headOf(cwd) !== expectedHead) return fail('head_mismatch', 'HEAD 已变化，请刷新');
+        // The baseline must describe this worktree of this repository at or before the current HEAD;
+        // a baseline from elsewhere would let pre-existing edits pass as the agent's output.
+        const baseline = input.baseline;
+        if (typeof baseline.worktreePath !== 'string' || !(await sameDir(baseline.worktreePath, cwd))) {
+          return fail('baseline_mismatch', '基线不属于该工作树');
+        }
+        if (typeof baseline.repoIdentity !== 'string' || baseline.repoIdentity !== await repoIdentityOf(commonDir)) {
+          return fail('baseline_mismatch', '基线不属于该仓库');
+        }
+        if (!FULL_GIT_OID.test(baseline.headOid ?? '') || (await isAncestor(cwd, baseline.headOid.toLowerCase(), expectedHead)) !== true) {
+          return fail('baseline_mismatch', '基线的 HEAD 不是当前 HEAD 的祖先');
+        }
         const ops = await inProgressGitOperations(cwd);
         if (!ops) return fail('unknown', '无法检查进行中的 Git 操作');
         if (ops.length) return fail('operation_in_progress', '工作树有进行中的 Git 操作：' + ops.join(', '));
@@ -313,6 +379,11 @@ export async function controlledGitCommit(input: ControlledCommitInput): Promise
         if (!stagedSet || stagedSet.length !== paths.length || !paths.every((p) => stagedSet.includes(p))) {
           return fail('stage_mismatch', '暂存结果与清单不一致，已停止提交', { stagedPreserved: true, paths: stagedSet ?? [] });
         }
+        // A writer could change a file between the checks above and `git add`: the index must hold
+        // exactly the content that was verified (and reviewed), or nothing is committed.
+        const drift = await stagedDrift(cwd, paths, blobs);
+        if (drift === null) return fail('stage_mismatch', '无法核对暂存内容，已停止提交', { stagedPreserved: true });
+        if (drift.length) return fail('content_changed', '暂存的内容与核对时不一致，已停止提交', { stagedPreserved: true, paths: drift });
 
         const commit = await runGitCommand(['commit', '-F', '-'], { cwd, stdin: message, timeoutMs: 120_000 });
         const after = await headOf(cwd);

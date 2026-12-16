@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+import { posix, win32 } from 'node:path';
 import { workerAutonomyTier, type PermissionCeiling } from '../orchestration/agent-permissions.js';
 
 /**
@@ -29,13 +31,21 @@ export function lowerGitDelivery(...ceilings: GitDeliveryCeiling[]): GitDelivery
 
 export interface GitDeliveryTargetConfig {
   ceiling: GitDeliveryCeiling;
-  /** Repository identities (e.g. canonical common dirs) the policy covers; empty = the owning project's own repository only. */
+  /**
+   * Repositories the policy covers, each a `repoIdentityOf` hash or a canonical (real, absolute)
+   * Git common dir; both forms are normalized to the identity hash. Empty = only the owning
+   * project's own repository (`projectRepoIdentity`).
+   */
   allowedRepos: string[];
   /** Remote names managed pushes may use; empty = no remote push. */
   allowedRemotes: string[];
   /** Final delivery target branches (short names); only a coordinator with `deliver-target` moves them. */
   allowedTargetBranches: string[];
-  /** Branches no managed push ever writes (in addition to the repository's actual default branch). */
+  /**
+   * Branches no managed push ever writes, in either mode. Member pushes additionally never write
+   * the repository's actual default branch or any delivery target; a delivery push writes only an
+   * `allowedTargetBranches` entry that is not listed here.
+   */
   protectedBranches: string[];
 }
 
@@ -110,8 +120,10 @@ export interface GitDeliveryRequest {
 export interface GitDeliveryAccessInput {
   /** Person's configured ceiling; null/undefined is a legacy project (`keep-changes`). */
   config: GitDeliveryTargetConfig | null | undefined;
-  /** Identity of the repository the operation targets. */
+  /** Identity (`repoIdentityOf`) of the repository the operation targets; missing = unconfirmed. */
   repoIdentity?: string | null;
+  /** Identity of the repository the owning project is bound to; confines an empty `allowedRepos`. */
+  projectRepoIdentity?: string | null;
   /**
    * What this task asks for. With no person request the goal stops at `local-commit`: a high
    * ceiling alone never means "push" or "deliver".
@@ -183,9 +195,8 @@ export function evaluateGitDeliveryAccess(input: GitDeliveryAccessInput): GitDel
     level: config?.ceiling ?? LEGACY_GIT_DELIVERY_CEILING,
     reason: config ? 'configured ceiling' : 'no ceiling configured (legacy project)',
   });
-  if (config && config.allowedRepos.length > 0 && !(input.repoIdentity && config.allowedRepos.includes(input.repoIdentity))) {
-    limits.push({ source: 'repository', level: 'keep-changes', reason: 'repository is not in the allowed list' });
-  }
+  const repoProblem = repositoryProblem(config, input.repoIdentity, input.projectRepoIdentity);
+  if (repoProblem) limits.push({ source: 'repository', level: 'keep-changes', reason: repoProblem });
   const goal = goalFromRequests(input.requests);
   limits.push({ source: 'task-goal', level: goal.level, reason: goal.reason });
 
@@ -228,6 +239,37 @@ export function evaluateGitDeliveryAccess(input: GitDeliveryAccessInput): GitDel
       cleanup: coordinator && parentWritable,
     },
   };
+}
+
+const IDENTITY_HASH = /^[0-9a-f]{64}$/i;
+
+/**
+ * An `allowedRepos` entry as a repository identity: a `repoIdentityOf` hash as is, or a canonical
+ * absolute common dir hashed the same way `repoIdentityOf` hashes its real path. Null when the
+ * entry is neither.
+ */
+export function normalizeRepoIdentity(entry: string | null | undefined, platform: NodeJS.Platform = process.platform): string | null {
+  if (typeof entry !== 'string') return null;
+  const value = entry.trim();
+  if (IDENTITY_HASH.test(value)) return value.toLowerCase();
+  const absolute = platform === 'win32' ? win32.isAbsolute(value) && /^([a-z]:[\\/]|\\\\)/i.test(value) : posix.isAbsolute(value);
+  if (!absolute) return null;
+  const resolved = platform === 'win32' ? win32.resolve(value) : posix.resolve(value);
+  const key = platform === 'win32' ? resolved.toLowerCase() : resolved;
+  return createHash('sha256').update(key).digest('hex');
+}
+
+function repositoryProblem(config: GitDeliveryTargetConfig | null, repoIdentity: string | null | undefined, projectRepoIdentity: string | null | undefined): string | null {
+  if (!config) return null; // Legacy configs already stop at keep-changes.
+  const target = normalizeRepoIdentity(repoIdentity);
+  if (!target) return 'target repository identity unknown';
+  if (config.allowedRepos.length === 0) {
+    const project = normalizeRepoIdentity(projectRepoIdentity);
+    if (!project) return 'project repository identity unknown';
+    return project === target ? null : 'repository is not the project repository';
+  }
+  const allowed = config.allowedRepos.map((entry) => normalizeRepoIdentity(entry)).filter((v): v is string => v !== null);
+  return allowed.includes(target) ? null : 'repository is not in the allowed list';
 }
 
 /** `refs/heads/x` or `x` -> `x`; null for anything else. */
@@ -274,6 +316,9 @@ export function validatePushDestination(input: PushDestinationInput): PushDestin
     const target = shortBranchName(input.deliveryTarget);
     if (!target || target !== destination || !config.allowedTargetBranches.includes(destination)) {
       return { ok: false, code: 'target_not_allowed', error: '推送目标不是已授权的交付目标' };
+    }
+    if (config.protectedBranches.includes(destination)) {
+      return { ok: false, code: 'protected_destination', error: '交付目标是受保护分支，托管推送不会写入' };
     }
     return { ok: true, remote, destinationRef };
   }

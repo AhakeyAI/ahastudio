@@ -123,7 +123,7 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   (`merge-tree` preview in a throwaway object store; `aha/integration/<id>` prepare / merge / continue / abort /
   finalize), `electron/git/git-controlled-commit.ts` (baseline + explicit-path commit with hooks), and the unified
   cleanup proof in `electron/git/git-merge-proof.ts` (re-exported from `agent-runtime/worktree.ts`). Tests:
-  `tests/git-m2-{policy,engine}.test.mjs`.
+  `tests/git-m2-{policy,engine,regressions}.test.mjs`.
 - `electron/swarm/` — Swarm 2.0 kernel (`swarm-service.ts`, `swarm-store.ts`, `swarm-board.ts`,
   `swarm-drivers.ts`, `swarm-coordinator.ts`, `swarm-http.ts`,
   `swarm-permissions.ts`, `swarm-prompts.ts`, `swarm-types.ts`,
