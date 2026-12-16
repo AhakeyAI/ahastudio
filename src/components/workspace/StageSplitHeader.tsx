@@ -46,7 +46,8 @@ export function StageSplitHeader({
   stacked: boolean;
   onPick: (id: string) => void;
   onNewTerminal: () => void;
-  onSwap: () => void;
+  /** Omitted while the primary pane shows something that is not a tab (a center-stage sub-agent). */
+  onSwap?: () => void;
   onToggleDirection: () => void;
   onClose: () => void;
 }) {
@@ -78,9 +79,11 @@ export function StageSplitHeader({
         </DropdownMenuContent>
       </DropdownMenu>
       <span className="stage-split-header-spacer" />
-      <TipButton label={stacked ? '交换上下窗格' : '交换左右窗格'} onClick={onSwap}>
-        <ArrowLeftRight size={13} />
-      </TipButton>
+      {onSwap && (
+        <TipButton label={stacked ? '交换上下窗格' : '交换左右窗格'} onClick={onSwap}>
+          <ArrowLeftRight size={13} />
+        </TipButton>
+      )}
       <TipButton
         label={direction === 'horizontal' ? (stacked ? '改为上下分屏（窗口较窄时已自动上下排列）' : '改为上下分屏') : '改为左右分屏'}
         onClick={onToggleDirection}

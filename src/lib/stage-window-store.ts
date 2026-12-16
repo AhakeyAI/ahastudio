@@ -115,6 +115,11 @@ class StageWindowStore {
     }
   }
 
+  /** True once the saved workspace has been read (or there is none to read). */
+  isHydrated(): boolean {
+    return this.hydrated;
+  }
+
   private async hydrateFromDisk(): Promise<void> {
     try {
       const res = await window.vibeMeet?.workspaceState?.get();

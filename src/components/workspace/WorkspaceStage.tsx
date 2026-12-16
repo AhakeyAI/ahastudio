@@ -274,13 +274,14 @@ export function WorkspaceStage({
           renderSecondaryHeader={(win) => (split ? (
             <StageSplitHeader
               win={win}
-              primaryId={activeId}
+              primaryId={primaryId}
               candidates={split.candidates}
               direction={split.direction}
               stacked={direction === 'vertical'}
               onPick={split.actions.pick}
               onNewTerminal={split.actions.newTerminal}
-              onSwap={split.actions.swap}
+              // A center-stage sub-agent holds the primary pane; swapping would pull the hidden tab under it.
+              {...(agentView ? {} : { onSwap: split.actions.swap })}
               onToggleDirection={split.actions.toggleDirection}
               onClose={split.actions.close}
             />

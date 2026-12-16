@@ -116,6 +116,7 @@ import {
   closeStageSplit,
   focusStageSplit,
   openInStageSplit,
+  pruneStageSplit,
   resolveStageSplit,
   selectStageSplitTab,
   setStageSplitRatio,
@@ -279,6 +280,14 @@ export function LocalTerminalWorkspace({
   // Main-stage split: stored as the person left it, shown only when it resolves against this stage.
   const [splitState, setSplitState] = useState<StageSplitState>(() => readStageSplit(localStorage));
   useEffect(() => writeStageSplit(localStorage, splitState), [splitState]);
+  // Drop a secondary tab that closed elsewhere (sidebar, archive, worktree release). Wait for the
+  // saved workspace: before it loads the tab list is the initial one and would drop every pair.
+  const splitLiveKey = windows.map((win) => win.id).join('\n');
+  useEffect(() => {
+    if (!stageWindowStore.isHydrated()) return;
+    const liveIds = splitLiveKey ? splitLiveKey.split('\n') : [];
+    setSplitState((prev) => pruneStageSplit(prev, liveIds));
+  }, [splitLiveKey]);
   const splitStateRef = useRef(splitState);
   splitStateRef.current = splitState;
   const recentPrimaryRef = useRef<{ current: string | null; previous: string | null }>({ current: null, previous: null });
@@ -1539,7 +1548,8 @@ export function LocalTerminalWorkspace({
   const splitSecondaryWin = resolvedSplit.open ? stageWindows.find((win) => win.id === resolvedSplit.secondaryId) : undefined;
 
   const openTerminalInSplit = () => {
-    const at = activePaneCwd ?? selectedCwd;
+    // File it under the folder the stage shows, or it would land outside the split's candidates.
+    const at = selectedCwd ?? activePaneCwd;
     const before = new Set(stageWindowStore.getSnapshot().windows.map((win) => win.id));
     void stageWindowStore.createWindow('terminal', {
       localCliId: 'shell',

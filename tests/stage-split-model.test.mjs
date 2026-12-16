@@ -191,3 +191,21 @@ test('shortcut: Mod+\\ toggles the stage split everywhere except inside a Window
   assert.equal(keys.resolveWorkspaceShortcut(ev('D', cs), ctx({ activeKind: 'terminal', inTerminal: true })), 'split-horizontal');
   assert.equal(keys.resolveWorkspaceShortcut(ev('E', cs), ctx({ activeKind: 'terminal', inTerminal: true })), 'split-vertical');
 });
+
+test('split wiring: new split terminal joins the shown folder, swap hides under a sub-agent, dead secondaries are pruned', async () => {
+  const closed = S({ ratio: 0.3 });
+  assert.equal(m.pruneStageSplit(closed, []), closed, 'a closed split is returned as is, so the prune effect never loops');
+  const read = (rel) => readFile(new URL(rel, import.meta.url), 'utf8');
+  const [workspace, stage, header] = await Promise.all([
+    read('../src/components/LocalTerminalWorkspace.tsx'),
+    read('../src/components/workspace/WorkspaceStage.tsx'),
+    read('../src/components/workspace/StageSplitHeader.tsx'),
+  ]);
+  const newTerminal = workspace.slice(workspace.indexOf('const openTerminalInSplit'), workspace.indexOf('const toggleSplit'));
+  assert.match(newTerminal, /const at = selectedCwd \?\? activePaneCwd;/, 'filed under the folder whose tabs are split candidates');
+  assert.match(workspace, /if \(!stageWindowStore\.isHydrated\(\)\) return;\s*const liveIds[^;]+;\s*setSplitState\(\(prev\) => pruneStageSplit\(prev, liveIds\)\);/);
+  assert.match(stage, /primaryId=\{primaryId\}/, 'the header marks no primary tab while a sub-agent covers it');
+  assert.match(stage, /\{\.\.\.\(agentView \? \{\} : \{ onSwap: split\.actions\.swap \}\)\}/);
+  assert.match(header, /onSwap\?: \(\) => void;/);
+  assert.match(header, /\{onSwap && \(/);
+});
