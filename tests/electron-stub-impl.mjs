@@ -18,6 +18,7 @@ function testUserData() {
 export const app = {
   getPath: name => name === 'userData' ? testUserData() : '/tmp',
   isPackaged: false,
+  setBadgeCount: () => true,
 };
 export const ipcMain = { handle: () => {}, on: () => {} };
 export const desktopCapturer = {};
@@ -52,4 +53,22 @@ export const clipboard = {
   has: async () => false,
 };
 
-export default { app, clipboard, ipcMain, dialog, desktopCapturer, systemPreferences, shell, BrowserWindow, safeStorage, screen, nativeTheme, webContents };
+export const nativeImage = {
+  createFromDataURL: (url) => ({ isEmpty: () => !url }),
+};
+/** Records every notification so tests can inspect and click it. */
+export class Notification {
+  static instances = [];
+  static isSupported() { return true; }
+  constructor(options) {
+    this.options = options;
+    this.handlers = {};
+    this.shown = false;
+    Notification.instances.push(this);
+  }
+  on(event, fn) { this.handlers[event] = fn; }
+  show() { this.shown = true; }
+  close() { this.handlers.close?.(); }
+}
+
+export default { app, clipboard, ipcMain, dialog, desktopCapturer, systemPreferences, shell, BrowserWindow, safeStorage, screen, nativeTheme, webContents, nativeImage, Notification };

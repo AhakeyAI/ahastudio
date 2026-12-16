@@ -118,7 +118,8 @@ import { StageBackBar, WorkstreamStageStrip, type StageStripStatus, type StageSt
 import type { SidebarWindowActions } from './workspace/WorkspaceSidebar';
 import { WorkstreamLifecycleDialogs, type WorkstreamLeftEvent } from './workstream/WorkstreamLifecycleDialogs';
 import { ActivityCenter } from './activity/ActivityCenter';
-import { ActivityToolbarButton } from './activity/ActivityEntry';
+import { ActivityReturnPill, ActivityToolbarButton } from './activity/ActivityEntry';
+import { useActivityAttention } from '../hooks/useActivityAttention';
 import { useActivityFeed } from '../hooks/useActivityFeed';
 import type { ActivityItem, ActivityTerminalInput } from '../lib/activity-center-model';
 import './local-terminal-workspace.css';
@@ -343,6 +344,9 @@ export function LocalTerminalWorkspace({
     }),
   );
   const activityFeed = useActivityFeed({ expanded: activityOpen, terminals: activityTerminals, projects: projectFolders });
+  const [activityFocus, setActivityFocus] = useState<{ id: string; nonce: number } | null>(null);
+  /** Shown after jumping from the center to a row, until the person goes back or dismisses it. */
+  const [activityReturn, setActivityReturn] = useState(false);
   const activePtyId = activeLeafId ? ptyIdForLeaf(activeLeafId) : undefined;
   const activeAgent = activePtyId ? agents.get(activePtyId) : null;
   const ptyTargets: PtyPromptTarget[] = folderWindows.filter((win) => isPtyStageWindow(win)).flatMap((win) => {
@@ -633,6 +637,10 @@ export function LocalTerminalWorkspace({
   const overlayOpen = Boolean(overlay);
   // Settings and the activity center both cover the stage; keys and tool buttons must not reach the tab underneath.
   const stageCovered = overlayOpen || activityOpen;
+  useEffect(() => {
+    if (activityOpen) setActivityReturn(false);
+  }, [activityOpen]);
+  const showActivityReturn = activityReturn && !activityOpen && !overlayOpen;
   const toggleActivity = () => {
     if (overlayOpen) {
       onCloseOverlay?.();
@@ -977,9 +985,10 @@ export function LocalTerminalWorkspace({
   /** Jumps from an activity row to where the work lives: its conversation, pane, or sub-agent tab. */
   const openActivityItem = (item: ActivityItem) => {
     const target = item.target;
+    if (target.kind === 'pane' && !findLeafByPtyId(target.ptyId)) return handleNotify('这个终端已经关闭');
     setActivityOpen(false);
+    setActivityReturn(true);
     if (target.kind === 'pane') {
-      if (!findLeafByPtyId(target.ptyId)) return handleNotify('这个终端已经关闭');
       agentEventsRef.current?.focus(target.ptyId);
       return;
     }
@@ -1011,6 +1020,16 @@ export function LocalTerminalWorkspace({
   const handleNotify = useCallback((message: string) => {
     toast.info(message);
   }, []);
+
+  useActivityAttention({
+    visible: activityFeed.visible,
+    badge: activityFeed.badge,
+    onOpenItem: (id) => {
+      if (overlayOpen) onCloseOverlay?.();
+      setActivityFocus({ id, nonce: Date.now() });
+      setActivityOpen(true);
+    },
+  });
 
   const requestClosePane = useCallback(
     (windowId: string, leafId: string) => {
@@ -1551,10 +1570,13 @@ export function LocalTerminalWorkspace({
             toggleRightPanel();
           }
         }}
-        toolbarExtra={sidebar ? undefined : (
+        toolbarExtra={sidebar && !showActivityReturn ? undefined : (
           <>
-            <ActivityToolbarButton open={activityOpen} badge={activityFeed.badge} onToggle={toggleActivity} />
-            {toolbarExtra}
+            {showActivityReturn && (
+              <ActivityReturnPill count={activityFeed.badge.count} onReturn={toggleActivity} onDismiss={() => setActivityReturn(false)} />
+            )}
+            {!sidebar && <ActivityToolbarButton open={activityOpen} badge={activityFeed.badge} onToggle={toggleActivity} />}
+            {!sidebar && toolbarExtra}
           </>
         )}
         onDoubleClick={onTitlebarDoubleClick}
@@ -1593,9 +1615,11 @@ export function LocalTerminalWorkspace({
             onClose={() => setActivityOpen(false)}
             onOpen={openActivityItem}
             onNotify={handleNotify}
+            focusRequest={activityFocus}
           />
         </div>
       )}
+
 
       <WorkspaceStage
         windows={stageWindows}

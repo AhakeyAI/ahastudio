@@ -9,6 +9,7 @@ import type {
   WorkstreamAgentView,
   WorkstreamSnapshot,
 } from '../types';
+import { approvalCardModel } from './agent-permissions';
 import { agentDisplayName, agentStatusLabel } from './agent-status-view';
 
 /**
@@ -39,6 +40,7 @@ const FILTER_GROUPS: Record<ActivityFilter, readonly ActivityGroup[]> = {
   running: ['running'],
   done: ['done'],
 };
+export const filterShows = (filter: ActivityFilter, group: ActivityGroup) => FILTER_GROUPS[filter].includes(group);
 /** Finished rows older than this drop out of the list. */
 export const DONE_MAX_AGE_MS = 3 * 24 * 60 * 60 * 1000;
 export const DONE_LIMIT = 30;
@@ -62,10 +64,13 @@ export type ActivityTarget =
   | { kind: 'orchestrator'; workstreamId: string };
 
 export type ActivityDetail =
-  | { kind: 'approval'; sessionId: string; approval: ApprovalItem; more: number }
-  | { kind: 'agent-permission'; workstreamId: string; agentId: string; request: AgentPermissionRequest; more: number; readOnly: boolean }
+  | { kind: 'approval'; sessionId: string; approval: ApprovalItem; more: number; queue: ApprovalItem[] }
+  | {
+      kind: 'agent-permission'; workstreamId: string; agentId: string; request: AgentPermissionRequest;
+      more: number; queue: AgentPermissionRequest[]; readOnly: boolean;
+    }
   | { kind: 'auto-review'; sessionId: string; denial: NonNullable<AgentSessionInfo['autoReviewDenial']> }
-  | { kind: 'question'; questions: AgentSessionQuestion[] }
+  | { kind: 'question'; sessionId: string; requestId: string; questions: AgentSessionQuestion[]; more: number }
   | { kind: 'ask-user'; ask: AskUserQueueItem; readOnly: boolean }
   | { kind: 'terminal'; status: AgentPaneStatus }
   | { kind: 'outcome-unknown' }
@@ -226,15 +231,15 @@ function sessionItem(session: AgentSessionInfo, inputs: ActivityInputs): Activit
     const approval = approvals[0];
     return {
       ...base, group: 'needs', statusLabel: '等待授权', at: approval.startedAt ?? fallbackAt,
-      detail: { kind: 'approval', sessionId: session.id, approval, more: approvals.length - 1 },
+      detail: { kind: 'approval', sessionId: session.id, approval, more: approvals.length - 1, queue: approvals },
       signature: `approval:${approval.approvalId}`,
     };
   }
   if (session.pendingQuestions.length) {
-    const questions = session.pendingQuestions.flatMap((entry) => entry.questions);
+    const [entry] = session.pendingQuestions;
     return {
       ...base, group: 'needs', statusLabel: '等待回答', at: fallbackAt,
-      detail: { kind: 'question', questions },
+      detail: { kind: 'question', sessionId: session.id, requestId: entry.requestId, questions: entry.questions, more: session.pendingQuestions.length - 1 },
       signature: `question:${session.pendingQuestions.map((entry) => entry.requestId).join(',')}`,
     };
   }
@@ -354,7 +359,7 @@ function workstreamItems(snapshot: WorkstreamSnapshot, inputs: ActivityInputs): 
       const request = agent.pendingPermissions[0];
       items.push({
         ...base, group: 'needs', statusLabel: '等待授权', at: parseTime(request.at, updatedAt),
-        detail: { kind: 'agent-permission', workstreamId: wsId, agentId: agent.id, request, more: agent.pendingPermissions.length - 1, readOnly },
+        detail: { kind: 'agent-permission', workstreamId: wsId, agentId: agent.id, request, more: agent.pendingPermissions.length - 1, queue: agent.pendingPermissions, readOnly },
         signature: `permission:${request.id}`,
       });
     } else if (agent.lastOutcomeUnknown) {
@@ -664,11 +669,65 @@ export function terminalEvents(history: readonly TerminalStateEntry[], limit = 8
     .slice(0, limit);
 }
 
-/** Sidebar badge: what waits on the person or failed, plus waits in Workstreams not loaded yet. */
-export function activityBadge(counts: ActivityCounts, unloadedNeeds: number): { count: number; tone: 'needs' | 'error' | 'running' | 'idle' } {
+export interface ActivityBadge {
+  /** What waits on the person (the number shown); failures are a dot, not part of the count. */
+  count: number;
+  tone: 'needs' | 'error' | 'running' | 'idle';
+  errors: number;
+}
+
+/** Sidebar badge: the number counts only what waits on the person, Workstreams not loaded yet included. */
+export function activityBadge(counts: ActivityCounts, unloadedNeeds: number): ActivityBadge {
   const needs = counts.needs + unloadedNeeds;
-  if (needs > 0) return { count: needs + counts.error, tone: 'needs' };
-  if (counts.error > 0) return { count: counts.error, tone: 'error' };
-  if (counts.running > 0) return { count: counts.running, tone: 'running' };
-  return { count: 0, tone: 'idle' };
+  if (needs > 0) return { count: needs, tone: 'needs', errors: counts.error };
+  if (counts.error > 0) return { count: 0, tone: 'error', errors: counts.error };
+  if (counts.running > 0) return { count: 0, tone: 'running', errors: 0 };
+  return { count: 0, tone: 'idle', errors: 0 };
+}
+
+// ---- Search, "new" markers, risk, notifications ----
+
+/** Case-insensitive match on what a row shows; every space-separated word must match. */
+export function matchesQuery(item: ActivityItem, query: string): boolean {
+  const words = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  if (!words.length) return true;
+  const hay = [item.title, item.projectLabel, item.agentLabel, item.statusLabel, item.branch, item.workstreamTitle, item.cwd]
+    .filter(Boolean).join('\n').toLowerCase();
+  return words.every((word) => hay.includes(word));
+}
+
+/** A row changed after the person last looked at the center (running rows only start, they are not news). */
+export function isNewSince(item: Pick<ActivityItem, 'group' | 'at'>, seenAt: number): boolean {
+  return item.group !== 'running' && item.at > seenAt;
+}
+
+/** Allowing this request needs a second, deliberate confirmation. */
+export function isHighRiskApproval(item: ActivityItem): boolean {
+  if (item.detail.kind !== 'approval') return false;
+  const card = approvalCardModel(item.detail.approval);
+  return card.sandboxBypass || card.personOnly;
+}
+
+/** Requests the center can allow or deny in place. */
+export const isDecidable = (item: ActivityItem): boolean =>
+  item.detail.kind === 'approval' || (item.detail.kind === 'agent-permission' && !item.detail.readOnly);
+
+/** Rows worth a system notification: new requests the center can act on (terminal panes notify on their own). */
+export function attentionKeys(items: readonly ActivityItem[]): Map<string, ActivityItem> {
+  const keys = new Map<string, ActivityItem>();
+  for (const item of items) {
+    if (item.group === 'needs' && item.detail.kind !== 'terminal') keys.set(dismissKey(item), item);
+  }
+  return keys;
+}
+
+/** One notification for the requests that just arrived. */
+export function attentionNotice(fresh: readonly ActivityItem[]): { title: string; body: string; itemId: string } | null {
+  const [first] = fresh;
+  if (!first) return null;
+  if (fresh.length === 1) {
+    return { title: `${first.agentLabel} ${first.statusLabel}`, body: `${first.title} · ${first.projectLabel}`, itemId: first.id };
+  }
+  const names = fresh.slice(0, 3).map((item) => item.title).join('、');
+  return { title: `${fresh.length} 项新的待处理`, body: fresh.length > 3 ? `${names} 等` : names, itemId: first.id };
 }
