@@ -181,6 +181,7 @@ export function WorkspaceRightPanel({
   agentTargets,
   onAgentPromptSent,
   onOpenPreviewInStage,
+  onOpenPreviewInSplit,
   onOpenAgentInStage,
 }: {
   /** Opens the Swarm tab on a Swarm (and optionally one member's session); `nonce` repeats a request. */
@@ -208,6 +209,8 @@ export function WorkspaceRightPanel({
   onAgentPromptSent: (target: AgentPromptTarget, delivery: AgentPromptDelivery) => void;
   /** Opens the current preview as a main-stage tab owned by the current project. */
   onOpenPreviewInStage?: (preview: StagePreview) => void;
+  /** Opens the current preview in the main stage's secondary split pane, beside the active tab. */
+  onOpenPreviewInSplit?: (preview: StagePreview) => void;
   /** Opens a sub-agent (Workstream agent or Swarm member) as a full-width center-stage tab. */
   onOpenAgentInStage?: (target: StageAgentTarget) => void;
 }) {
@@ -1073,6 +1076,7 @@ export function WorkspaceRightPanel({
               agentTargets={agentTargets}
               onAgentPromptSent={onAgentPromptSent}
               {...(onOpenPreviewInStage ? { onOpenInStage: () => onOpenPreviewInStage({ target: preview, rootPath: previewRoot }) } : {})}
+              {...(onOpenPreviewInSplit ? { onOpenInSplit: () => onOpenPreviewInSplit({ target: preview, rootPath: previewRoot }) } : {})}
               headerExtra={
                 <button
                   type="button"

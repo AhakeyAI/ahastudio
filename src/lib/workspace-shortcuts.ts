@@ -1,6 +1,7 @@
 /**
  * Keyboard routing for the workspace. Global and tab-level shortcuts work whatever the active tab
  * is (terminal, desktop conversation, or the empty landing); split and pane shortcuts need a PTY tab.
+ * Mod+\ toggles the main-stage split (two tabs side by side), separate from a terminal's own panes.
  * `Mod` is ⌘ on macOS and Ctrl elsewhere.
  */
 
@@ -11,6 +12,7 @@ export type WorkspaceShortcut =
   | 'new-conversation'
   | 'toggle-right-panel'
   | 'toggle-activity'
+  | 'toggle-stage-split'
   | 'prev-tab'
   | 'next-tab'
   | 'close-tab'
@@ -59,6 +61,12 @@ export function resolveWorkspaceShortcut(event: ShortcutKeyEvent, ctx: ShortcutC
     // Ctrl+K / Ctrl+N are readline and editor keys inside a shell; only ⌘ is free there.
     if (ctx.inTerminal && !ctx.mac) return null;
     return key === 'k' ? 'quick-jump' : 'new-conversation';
+  }
+
+  if (mod && !event.shiftKey && !event.altKey && event.key === '\\') {
+    // Ctrl+\ is SIGQUIT inside a shell; only ⌘\ is free there.
+    if (ctx.inTerminal && !ctx.mac) return null;
+    return ctx.activeKind === 'none' ? null : 'toggle-stage-split';
   }
 
   if (!event.ctrlKey || !event.shiftKey || event.altKey || event.metaKey) return null;

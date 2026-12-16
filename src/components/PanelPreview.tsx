@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useMemo, useState, useSyncExternalStore, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react';
-import { ArrowUpRight, Bot, Check, ChevronDown, ClipboardPaste, FileDiff, FileText, RefreshCw, Send, X } from 'lucide-react';
+import { ArrowUpRight, Bot, Check, ChevronDown, ClipboardPaste, Columns2, FileDiff, FileText, RefreshCw, Send, X } from 'lucide-react';
 import type { BundledLanguage } from 'shiki/langs';
 import { agentStatusLabel, buildDiffSnippet, isAgentStatusVisible } from '../lib/agent-status-view';
 import {
@@ -69,6 +69,7 @@ export function PanelPreview({
   agentTargets,
   onAgentPromptSent,
   onOpenInStage,
+  onOpenInSplit,
   onClose,
   variant = 'panel',
 }: {
@@ -82,6 +83,8 @@ export function PanelPreview({
   onAgentPromptSent: (target: AgentPromptTarget, delivery: AgentPromptDelivery) => void;
   /** Opens this preview as a main-stage tab (omitted when already on the stage). */
   onOpenInStage?: () => void;
+  /** Opens this preview in the main stage's secondary split pane, beside the active tab. */
+  onOpenInSplit?: () => void;
   onClose: () => void;
   /** `stage` fills a main-stage tab; `panel` sits under the right panel's list. */
   variant?: 'panel' | 'stage';
@@ -119,6 +122,11 @@ export function PanelPreview({
         {onOpenInStage && (
           <TipButton label="在主舞台标签页中打开" onClick={onOpenInStage}>
             <ArrowUpRight size={13} />
+          </TipButton>
+        )}
+        {onOpenInSplit && (
+          <TipButton label="在分屏中打开（主舞台右侧）" onClick={onOpenInSplit}>
+            <Columns2 size={13} />
           </TipButton>
         )}
         {headerExtra}
