@@ -35,8 +35,6 @@ export interface WorkstreamSwarmBridgeHost {
   orchestratorSessionId: (workstreamId: string) => string;
   /** Re-points the Orchestrator's existing credential at `swarmId` in memory (no restart, same token). */
   bindOrchestratorSwarm: (workstreamId: string, swarmId: string) => void;
-  /** The coordinator rule for members' `Findings:` lines; '' while active distillation is off. */
-  brainFindings?: () => string;
 }
 
 type SwarmHooks = Pick<SwarmServiceDeps, 'onChanged' | 'onMemberTimeline' | 'coordinatorTurn'>;
@@ -288,7 +286,7 @@ export class WorkstreamSwarmBridge {
     const service = this.requireService();
     return {
       swarmId: session.id, taskId: task.id, mode: session.mode, phase: session.phase, reused,
-      instructions: buildWorkstreamSwarmInstructions(session, task, service.availableClis(), this.host.brainFindings?.()),
+      instructions: buildWorkstreamSwarmInstructions(session, task, service.availableClis()),
     };
   }
 

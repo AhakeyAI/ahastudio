@@ -32,7 +32,7 @@ import {
 } from './swarm-board.js';
 import { readTurnGitSnapshot, turnGitChanges } from '../git/worker-git.js';
 import { deliverSteer, resolveSteerTurn, startTurnClassified } from '../agent-runtime/turn-delivery.js';
-import { loadBrainPrompt, type BrainDelivery, type BrainDistiller, type BrainPromptLoader } from '../agent-runtime/brain-prompt.js';
+import { loadBrainPrompt, type BrainDelivery, type BrainPromptLoader } from '../agent-runtime/brain-prompt.js';
 import { removeAgentWorktree } from '../agent-runtime/worktree.js';
 import { AgentTokenTable, type TokenScope } from '../agent-runtime/token-table.js';
 import { startAgentProcess, wireAgentEvents } from '../agent-runtime/agent-process.js';
@@ -79,8 +79,6 @@ export type SwarmDriverLauncher = (spec: SwarmDriverLaunchSpec) => AgentSessionD
 
 export interface SwarmServiceDeps {
   brainPrompt?: BrainPromptLoader;
-  /** Active distillation (Project Brain B): members report reusable findings in their `[done]` post. */
-  brainDistill?: Pick<BrainDistiller, 'memberFindings' | 'coordinatorFindings'>;
   store: SwarmRepository;
   launchDriver: SwarmDriverLauncher;
   /** Base URL of the Swarm HTTP endpoint the MCP server calls, e.g. `http://127.0.0.1:1234/swarm`. */
@@ -263,11 +261,6 @@ export class SwarmService {
 
   availableClis(): readonly string[] {
     return this.deps.availableClis();
-  }
-
-  /** The coordinator rule for members' `Findings:` lines; '' while active distillation is off. */
-  get brainFindings(): string {
-    return this.deps.brainDistill?.coordinatorFindings ?? '';
   }
 
   /** Host-side startup after a restart; members reload as stopped inside `SwarmStore.load`. */
@@ -1288,7 +1281,7 @@ export class SwarmService {
       .slice(-MAX_PROMPT_POSTS);
     const board = formatPostsForPrompt(posts);
     const roster = this.store.listMembers(session.id).filter((m) => m.state !== 'killed' && m.roleKind === 'member');
-    return withPreamble ? `${buildMemberPreamble(session, member, roster, effectiveMemberPolicy(session, member) === 'full-auto', this.deps.brainDistill?.memberFindings)}\n\n${board}` : board;
+    return withPreamble ? `${buildMemberPreamble(session, member, roster, effectiveMemberPolicy(session, member) === 'full-auto')}\n\n${board}` : board;
   }
 
   private readableMemberRoots(swarmIdValue: string): string[] {
@@ -1349,7 +1342,7 @@ export class SwarmService {
   private memberInstructions(session: SwarmSession, member: SwarmMember): string | undefined {
     if (member.roleKind !== 'member') return undefined;
     const roster = this.store.listMembers(session.id).filter((m) => m.state !== 'killed' && m.roleKind === 'member');
-    return buildMemberPreamble(session, member, roster, effectiveMemberPolicy(session, member) === 'full-auto', this.deps.brainDistill?.memberFindings);
+    return buildMemberPreamble(session, member, roster, effectiveMemberPolicy(session, member) === 'full-auto');
   }
 
   /**

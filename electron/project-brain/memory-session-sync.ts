@@ -185,8 +185,8 @@ export class MemorySessionSync {
 
   /** The `BrainPromptLoader` contract: opening notes for a fresh provider thread, '' otherwise. */
   readonly prompt = async (request: {
-    target: MemoryTarget; budget: { kind: 'first' } | { kind: 'topic' } | { kind: 'rollover'; remainingBytes: number } | null
-    hasQuery: boolean; delivery?: { begin?: () => (possiblyDelivered: boolean) => void; report?: { included: { id: string; title: string }[]; withheld: never[]; withheldTotal: number } }
+    target: MemoryTarget; budget: { kind: 'first' } | { kind: 'rollover' } | null
+    hasQuery: boolean; delivery?: { begin?: () => (possiblyDelivered: boolean) => void; report?: { included: { id: string; title: string; note?: string }[] } }
     signal?: AbortSignal
   }): Promise<string> => {
     if (!this.options.enabled()) return ''
@@ -197,9 +197,7 @@ export class MemorySessionSync {
     const fresh = request.budget?.kind === 'first' || request.budget?.kind === 'rollover'
     if (!fresh) return ''
     const now = this.snapshot(key)
-    const limit = request.budget?.kind === 'rollover' ? request.budget.remainingBytes : BRIEFING_LIMIT
-    if (limit <= 0) return ''
-    const text = this.briefing(now.project, now.user, request.hasQuery, limit)
+    const text = this.briefing(now.project, now.user, request.hasQuery, BRIEFING_LIMIT)
     const id = request.target.id
     // Known at once, so the same turn's correction does not send it twice; taken back if the
     // provider refused the turn.
@@ -212,8 +210,17 @@ export class MemorySessionSync {
         else this.known.delete(id)
       }
       if (text) {
-        const lines = now.project ? countMemoryLines(now.project) : 0
-        request.delivery.report = { included: [{ id: 'MEMORY.md', title: `MEMORY.md · ${Math.min(lines, 200)} 行` }], withheld: [], withheldTotal: 0 }
+        const included: { id: string; title: string; note?: string }[] = []
+        if (now.project && memoryFactKeys(now.project).size > 0) {
+          const { omitted } = loadedMemoryLines(now.project.trim())
+          const total = countMemoryLines(now.project)
+          included.push({ id: 'MEMORY.md', title: 'MEMORY.md', note: omitted > 0 ? `前 200 行（共 ${total} 行）` : `${total} 行` })
+        }
+        if (now.user && memoryFactKeys(now.user).size > 0) {
+          const total = countMemoryLines(now.user)
+          included.push({ id: 'USER_MEMORY.md', title: 'USER_MEMORY.md', note: `${total} 行` })
+        }
+        request.delivery.report = { included }
       }
     }
     return text

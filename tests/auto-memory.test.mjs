@@ -225,3 +225,83 @@ test('a re-added line is kept out only once the archive took it; the person\'s l
   assert.ok((await memory.read(PROJECT)).facts.some(f => f.text === 'Fact: PR #4417 waiting on review'))
   await assert.rejects(memory.remember(USER_MEMORY_KEY, 's1', 'Fact: x', 'prefs'), /memory_topic_invalid/)
 })
+
+test('rollover briefing keeps the full 16 KB budget and delivery.report lists only loaded files', async t => {
+  const { root, memory } = fixture(t)
+  const { MemorySessionSync } = await import('../dist-electron/project-brain/memory-session-sync.js')
+  const projects = { bind: async () => PROJECT }
+  const sync = new MemorySessionSync(memory, projects, { enabled: () => true, cwdOf: () => root })
+
+  // Only USER_MEMORY.md has facts: report must not emit a bogus "MEMORY.md · 0 行" row.
+  await memory.quickAdd(USER_MEMORY_KEY, 'Prefers: 总是用中文回复')
+  const userOnly = {}
+  const userPrompt = await sync.prompt({ target: { kind: 'session', id: 's-user' }, budget: { kind: 'first' }, hasQuery: true, delivery: userOnly })
+  assert.match(userPrompt, /总是用中文回复/)
+  assert.equal(userOnly.report.included.length, 1)
+  assert.equal(userOnly.report.included[0].id, 'USER_MEMORY.md')
+  assert.match(userOnly.report.included[0].note, /^\d+ 行$/)
+
+  // Rollover with > 6 KiB of project memory still delivers the full briefing (not clipped to 6 KiB).
+  const bigLine = 'Fact: ' + 'x'.repeat(240)
+  for (let i = 0; i < 32; i++) await memory.quickAdd(PROJECT, `${bigLine} #${i}`)
+  const rollover = {}
+  const rolloverPrompt = await sync.prompt({ target: { kind: 'session', id: 's-rollover' }, budget: { kind: 'rollover' }, hasQuery: true, delivery: rollover })
+  assert.ok(Buffer.byteLength(rolloverPrompt, 'utf8') > 6144)
+  assert.match(rolloverPrompt, /#31/)
+  assert.deepEqual(rollover.report.included.map(r => r.id), ['MEMORY.md', 'USER_MEMORY.md'])
+  assert.match(rollover.report.included[0].note, /^\d+ 行$/)
+})
+
+test('AgentSessionManager skips brainPrompt on ordinary follow-up turns while delivering outside corrections', async t => {
+  const { AgentSessionManager } = await import('../dist-electron/orchestration/agent-session-manager.js')
+  const root = mkdtempSync(join(tmpdir(), 'aha-asm-mem-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const prompts = []
+  const promptCalls = []
+  let correctionText = ''
+  const brainPrompt = Object.assign(
+    async req => {
+      promptCalls.push(req.budget)
+      if (req.delivery) req.delivery.report = { included: [{ id: 'MEMORY.md', title: 'MEMORY.md', note: '2 行' }] }
+      return '[MEMORY]\n\n'
+    },
+    {
+      correction: () => (correctionText ? { text: correctionText, accepted: () => { correctionText = '' } } : undefined),
+    },
+  )
+  const manager = new AgentSessionManager({
+    brainPrompt,
+    storageFile: () => join(root, 'sessions.json'),
+    launch: (_id, _cwd, events) => {
+      let alive = false
+      return {
+        provider: 'codex',
+        get alive() { return alive },
+        get busy() { return false },
+        sessionId: 'thr-1',
+        redactText: s => s,
+        async open() { alive = true; return 'thr-1' },
+        async startTurn(input) {
+          prompts.push(input.prompt)
+          queueMicrotask(() => events.onTurnCompleted(input.turnKey, { turnId: input.turnKey, stopReason: 'completed' }))
+          return { status: 'accepted' }
+        },
+        async close() { alive = false },
+      }
+    },
+  })
+  t.after(() => manager.dispose())
+  const info = await manager.create({ cwd: root, provider: 'codex', policy: 'workspace-write' })
+  await manager.send(info.id, { text: '第一条足够长的消息' })
+  await new Promise(r => setTimeout(r, 20))
+  assert.equal(promptCalls.length, 1)
+  assert.deepEqual(promptCalls[0], { kind: 'first' })
+  assert.equal(prompts[0], '[MEMORY]\n\n第一条足够长的消息')
+
+  // Second turn (>= 6 chars) must not re-invoke brainPrompt (no legacy topic lookup), but still delivers outside corrections.
+  correctionText = '[OUTSIDE]\n\n'
+  await manager.send(info.id, { text: '第二条同样超过六个字的普通追问消息' })
+  await new Promise(r => setTimeout(r, 20))
+  assert.equal(promptCalls.length, 1)
+  assert.equal(prompts[1], '[OUTSIDE]\n\n第二条同样超过六个字的普通追问消息')
+})

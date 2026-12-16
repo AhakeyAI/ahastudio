@@ -41,7 +41,7 @@ import {
 } from '../../lib/composer-tokens';
 import type {
   AgentDriverCapabilities, AgentDriverId, AgentQueuedMessage, AgentSessionGoal, AgentSessionInfo, AgentSessionPolicy, AgentTurnAttachment, CodexFileMatch,
-  BrainQuote, CodexModelOption, CodexSkillOption, SessionBrainContext, SessionContextUsage, WorkerTimelineItem,
+  CodexModelOption, CodexSkillOption, SessionBrainContext, SessionContextUsage, WorkerTimelineItem,
 } from '../../types';
 import {
   FeedbackBanner, FreshSessionBanner, GoalBanner, UsageLimitsBanner, type FeedbackBannerState,
@@ -293,7 +293,7 @@ export interface SessionComposerProps {
   /** Keeps the unsent draft across tab switches (and its text across restarts) under this key. */
   draftKey?: string;
   /** Resolves true once the message was accepted, which clears the draft. */
-  onSend: (text: string, attachments: AgentTurnAttachment[], options?: { freshContext?: boolean; brainQuote?: BrainQuote }) => Promise<boolean>;
+  onSend: (text: string, attachments: AgentTurnAttachment[], options?: { freshContext?: boolean }) => Promise<boolean>;
   onInterrupt: () => void;
   onSteer?: (text: string) => Promise<boolean>;
   handleRef?: Ref<ComposerHandle>;
@@ -446,7 +446,6 @@ function useComposerCatalog(
 // Memoized: during streaming the session view re-renders on every patch while these props stay the same.
 export const SessionComposer = memo(function SessionComposer(props: SessionComposerProps) {
   const { toolbar, slash, draftKey } = props;
-  const [brainQuote, setBrainQuote] = useState<BrainQuote | 'invalid' | null>(() => draftKey ? composerDrafts.get(draftKey).brainQuote ?? null : null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const [draft, setDraft] = useState(() => (draftKey ? composerDrafts.get(draftKey).text : ''));
   const fillBrainDraft = useCallback((text: string) => {
@@ -462,7 +461,9 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
   const brainTargetValue = useMemo(() => props.direct && draftKey ? { kind: 'session' as const, id: draftKey } : null, [props.direct, draftKey]);
   const brain = useBrainReceipt(brainTargetValue, fillBrainDraft);
   const brainTarget = Boolean(brainTargetValue);
-  const showBrainEntry = () => { openBrainPanel(); };
+  const showBrainEntry = (id?: string) => {
+    openBrainPanel({ tab: 'facts', ...(id === 'USER_MEMORY.md' ? { scope: 'user' as const } : id === 'MEMORY.md' ? { scope: 'project' as const } : {}) });
+  };
   const brainDraft = isBrainBoardMessage(draft);
   const brainArguments = brainDraft && !/^\s*\/(?:brain|memory)$/iu.test(draft);
   const [attached, setAttached] = useState<ComposerDraftAttachment[]>(() => (draftKey ? composerDrafts.get(draftKey).attachments : []));
@@ -586,8 +587,8 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
   const attachedRef = useRef(attached);
   attachedRef.current = attached;
   useEffect(() => {
-    if (draftKey) composerDrafts.set(draftKey, { text: brainDraft ? '' : draft, attachments: attached, brainQuote });
-  }, [draftKey, draft, attached, brainDraft, brainQuote]);
+    if (draftKey) composerDrafts.set(draftKey, { text: brainDraft ? '' : draft, attachments: attached });
+  }, [draftKey, draft, attached, brainDraft]);
 
   useEffect(() => {
     if (!toolbar || brainDraft || trigger?.kind !== 'file' || !trigger.query) {
@@ -695,7 +696,7 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
   const { queue } = props;
   const queueing = Boolean(queue && props.running && !localSlashCommand);
   const blocked = Boolean(props.direct && props.running && !queue && !localSlashCommand);
-  const canSteer = Boolean(props.running && props.onSteer && !brainQuote && !localSlashCommand && !slash?.freshSessionArmed);
+  const canSteer = Boolean(props.running && props.onSteer && !localSlashCommand && !slash?.freshSessionArmed);
   const hasDraftContent = Boolean(draft.trim() || attached.length > 0);
   const showSteer = canSteer && (Boolean(draft.trim()) || Boolean(props.steering));
   const showSendBtn = !props.running || hasDraftContent || Boolean(props.sending);
@@ -952,7 +953,7 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
       if (await brain.run(text) && draftRef.current === draft) clearDraft();
       return;
     }
-    if (brainQuote === 'invalid' || (!text && attached.length === 0) || blocked || preparing > 0) return;
+    if ((!text && attached.length === 0) || blocked || preparing > 0) return;
     if (slash && attached.length === 0 && text) {
       if (isModelCommand(text)) {
         clearDraft();
@@ -1040,16 +1041,8 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
       ...attached.map((item) => item.attachment),
     ];
     const freshContext = Boolean(slash?.freshSessionArmed);
-    const options = freshContext || brainQuote
-      ? { ...(freshContext ? { freshContext: true } : {}), ...(brainQuote ? { brainQuote } : {}) }
-      : undefined;
+    const options = freshContext ? { freshContext: true } : undefined;
     if (await props.onSend(text, attachments, options)) {
-      // A tab can unmount before delivery resolves. Retire only this draft's reference.
-      if (draftKey && brainQuote && composerDrafts.get(draftKey).brainQuote === brainQuote) {
-        composerDrafts.set(draftKey, { brainQuote: null });
-      }
-      brain.dismissQuote();
-      setBrainQuote(null);
       if (draftRef.current === draft) clearDraft();
       if (freshContext) slash?.onDisarmFreshSession();
     }
@@ -1060,7 +1053,7 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
   draftRef.current = draft;
   const takeQueued = useCallback(async (id: string, edit: boolean) => {
     if (!queue) return;
-    if (edit && (draftRef.current.trim() || attachedRef.current.length || brainQuote)) {
+    if (edit && (draftRef.current.trim() || attachedRef.current.length)) {
       toolbar?.onNotify?.('输入框里还有内容，先发送或清空后再取回');
       return;
     }
@@ -1068,7 +1061,6 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
     const message = await queue.take(id).finally(() => setQueueBusy(false));
     if (!message || !edit) return;
     setDraft(message.text);
-    setBrainQuote(message.brainQuoteInvalid ? 'invalid' : message.brainQuote ?? null);
     if (message.freshContext) slash?.onArmFreshSession();
     setAttached(message.attachments.flatMap((attachment): ComposerDraftAttachment[] => attachment.type === 'skill' ? [] : [{
       key: attachment.path, kind: attachment.type === 'localImage' ? 'image' : 'file',
@@ -1079,7 +1071,7 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
       el?.focus();
       el?.setSelectionRange(message.text.length, message.text.length);
     });
-  }, [queue, toolbar, slash, brainQuote]);
+  }, [queue, toolbar, slash]);
   const editQueued = useCallback((id: string) => void takeQueued(id, true), [takeQueued]);
   const removeQueued = useCallback((id: string) => void takeQueued(id, false), [takeQueued]);
 
@@ -1123,12 +1115,6 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
   return (
     <div className="asv-dock-inner">
       {brain.card}
-      {brainQuote && <div className="brain-receipt">
-        <header>{brainQuote === 'invalid' ? '引用已失效，请重新引用或移除后发送' :
-          <>下一条消息将引用记忆 {brainQuote.id.slice(0, 8)} · 第 {brainQuote.revision} 版</>}
-          <button type="button" disabled={props.sending || brain.isBusy()} onClick={() => { brain.dismissQuote(); setBrainQuote(null); }}>移除引用</button>
-        </header>
-      </div>}
       {hasBannerLane && (
         <div className="asv-banner-lane">
           {props.autoReviewDenial && (
@@ -1506,7 +1492,7 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
                   <button
                     type="button"
                     className="asv-round-btn is-primary"
-                    disabled={(!draft.trim() && attached.length === 0) || props.sending || props.steering || blocked || preparing > 0 || brain.isBusy() || queueBusy || (brainQuote === 'invalid' && !brainDraft)}
+                    disabled={(!draft.trim() && attached.length === 0) || props.sending || props.steering || blocked || preparing > 0 || brain.isBusy() || queueBusy}
                     onClick={() => void send()}
                     aria-label={localSlashCommand ? '执行命令' : queueing ? '加入队列' : '发送'}
                     title={localSlashCommand ? '执行斜杠命令（Enter）' : queueing ? '加入队列，本轮结束后发送（Enter）' : '发送（Enter）· Shift+Enter 换行'}

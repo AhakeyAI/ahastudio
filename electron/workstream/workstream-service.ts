@@ -60,8 +60,6 @@ export type { ActiveTurnOrigin } from './workstream-swarm-bridge.js';
 
 export interface WorkstreamServiceDeps {
   brainPrompt?: import('../agent-runtime/brain-prompt.js').BrainPromptLoader;
-  /** Active distillation (Project Brain B): hints on task completion and in nested Swarm rules, never extra turns or wakes. */
-  brainDistill?: Pick<import('../agent-runtime/brain-prompt.js').BrainDistiller, 'taskDone' | 'taskInReview' | 'coordinatorFindings'>;
   store: WorkstreamStore;
   tasks?: WorkstreamTaskStore;
   space?: SharedSpaceProvider;
@@ -282,7 +280,6 @@ export class WorkstreamService {
       requirePersonTurnConfirmation: (sessionId, sinceIso, label) => this.requirePersonTurnConfirmation(sessionId, sinceIso, label),
       orchestratorSessionId: (workstreamId) => this.orchestratorSessionId(workstreamId),
       bindOrchestratorSwarm: (workstreamId, swarmId) => this.bindOrchestratorSwarm(workstreamId, swarmId),
-      brainFindings: () => this.deps.brainDistill?.coordinatorFindings ?? '',
     });
   }
 
@@ -1277,21 +1274,12 @@ export class WorkstreamService {
     };
     const updated = this.tasks.updateTask(caller.workstreamId, taskId, patch);
     if (updated.status === 'in_review' && current.status !== 'in_review' && caller.role !== 'orchestrator') {
-      const brain = this.deps.brainDistill?.taskInReview(caller.workstreamId, updated.id);
       this.notifyOrchestrator(caller.workstreamId, {
         priority: 'P1', kind: 'task-in-review',
-        text: `${updated.id}「${updated.title}」被 @${from} 推入 in_review。交付前请亲自核对共享空间产物与验证输出。${brain ? ` ${brain}` : ''}`,
+        text: `${updated.id}「${updated.title}」被 @${from} 推入 in_review。交付前请亲自核对共享空间产物与验证输出。`,
       });
     }
-    // Only a real transition into done counts as finished work; done → done, canceled and failures do not.
-    // Whoever closes it, the rounds move on. Only the Orchestrator gets the receipt: task agents cannot
-    // close tasks, and their findings reach memory through the Orchestrator that checks them. The hint
-    // rides this reply: no notice, wake or extra turn is created for it.
-    const brainNote = updated.status === 'done' && current.status !== 'done'
-      ? this.deps.brainDistill?.taskDone(caller.workstreamId, updated.id, {
-        orchestratorSessionId: this.orchestratorSessionId(caller.workstreamId), hint: caller.role === 'orchestrator',
-      }) : undefined;
-    return { task: updated, ...(brainNote ? { brainNote } : {}) };
+    return { task: updated };
   }
 
   // AskUser (non-blocking, I7) --------------------------------------------------------------------

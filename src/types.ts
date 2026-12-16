@@ -223,13 +223,10 @@ export interface AgentSessionInfo {
   brainContext?: SessionBrainContext | null;
   createdAt: number;
 }
-export interface SessionBrainItem { id: string; title: string; state?: 'review' | 'unknown'; quoted?: true }
+export interface SessionBrainItem { id: string; title: string; note?: string }
 export interface SessionBrainContext {
   at: number;
   included: SessionBrainItem[];
-  /** Relevant entries held back because their evidence needs review or is unknown (first rows only). */
-  withheld: SessionBrainItem[];
-  withheldTotal: number;
 }
 
 // Mirrors SessionContextUsage in electron/orchestration/agent-session-driver.ts.
@@ -247,8 +244,6 @@ export type OrchestratorRolloverMode = 'compact' | 'rollover';
 
 // Mirrors QueuedMessage in electron/orchestration/agent-session-manager.ts.
 export interface AgentQueuedMessage {
-  brainQuote?: BrainQuote;
-  brainQuoteInvalid?: true;
   id: string;
   text: string;
   attachments: AgentTurnAttachment[];
@@ -367,12 +362,12 @@ export interface AgentSessionsApi {
   reclaim?: (opts: { id: string }) => AgentSessionResult;
   send: (opts: {
     id: string; text: string; policy?: AgentSessionPolicy; permission?: AgentPermissionState; model?: string | null; effort?: string | null; network?: boolean;
-    freshContext?: boolean; attachments?: AgentTurnAttachment[]; brainQuote?: BrainQuote;
+    freshContext?: boolean; attachments?: AgentTurnAttachment[];
   }) => AgentSessionResult;
   /** Sends now if nothing is running, otherwise queues the message; `queued` says which happened. */
   enqueue?: (opts: {
     id: string; text: string; policy?: AgentSessionPolicy; permission?: AgentPermissionState; model?: string | null; effort?: string | null; network?: boolean;
-    freshContext?: boolean; attachments?: AgentTurnAttachment[]; brainQuote?: BrainQuote;
+    freshContext?: boolean; attachments?: AgentTurnAttachment[];
   }) => AgentSessionResult<{ queued: boolean }>;
   unqueue?: (opts: { id: string; messageId: string }) => AgentSessionResult<{ message: AgentQueuedMessage }>;
   resumeQueue?: (opts: { id: string }) => AgentSessionResult;
@@ -424,13 +419,6 @@ export interface WindowControlsApi {
 
 export type BrainTarget = { kind: 'session'; id: string } | { kind: 'agent'; id: string; workstreamId: string }
   | { kind: 'member'; id: string; swarmId: string };
-export interface BrainInvalidation { projectId?: string; id?: string }
-export interface BrainQuote {
-  id: string;
-  revision: number;
-  projectId: string;
-  sessionId: string;
-}
 export type MemoryScope = 'project' | 'user';
 export type MemoryKind = 'rule' | 'preference' | 'decision' | 'lesson' | 'fact';
 /** One MEMORY.md line as the panel shows it. `protected`: undated or the person's rule/preference/decision. */
