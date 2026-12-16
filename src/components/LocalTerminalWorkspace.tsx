@@ -111,7 +111,22 @@ import { timelineSnapshotStore } from '../lib/timeline-snapshot-store';
 import { TipButton } from './workspace/TipButton';
 import { WorkspaceRightPanelHost } from './workspace/WorkspaceRightPanelHost';
 import { WorkspaceSidebar } from './workspace/WorkspaceSidebar';
-import { WorkspaceStage, type TerminalStageActions } from './workspace/WorkspaceStage';
+import { WorkspaceStage, type StageSplitActions, type StageSplitView, type TerminalStageActions } from './workspace/WorkspaceStage';
+import {
+  closeStageSplit,
+  focusStageSplit,
+  openInStageSplit,
+  resolveStageSplit,
+  selectStageSplitTab,
+  setStageSplitRatio,
+  stageSplitAfterClose,
+  swapStageSplit,
+  toggleStageSplit,
+  toggleStageSplitDirection,
+  type StageSplitResult,
+  type StageSplitState,
+} from '../lib/stage-split-model';
+import { readStageSplit, writeStageSplit } from '../lib/stage-split-store';
 import { WorkspaceTabHeader } from './workspace/WorkspaceTabHeader';
 import { StageAgentView } from './workspace/StageAgentView';
 import { StageBackBar, WorkstreamStageStrip, type StageStripStatus, type StageStripTab } from './workspace/WorkstreamStageStrip';
@@ -259,6 +274,17 @@ export function LocalTerminalWorkspace({
   // close confirmation) away from conversations and file / diff previews.
   const activeLeafId = active && isPtyStageWindow(active) ? stage.getActiveLeafId(active) : undefined;
   const activeLeafIds = active && isPtyStageWindow(active) ? stage.getWindowLeafIds(active.id) : [];
+  // The tab the main stage shows (the split's primary pane); null shows the landing.
+  const stagePrimaryId = active && (activeIsSession || activeIsPreview || activeLeafId) ? active.id : null;
+  // Main-stage split: stored as the person left it, shown only when it resolves against this stage.
+  const [splitState, setSplitState] = useState<StageSplitState>(() => readStageSplit(localStorage));
+  useEffect(() => writeStageSplit(localStorage, splitState), [splitState]);
+  const splitStateRef = useRef(splitState);
+  splitStateRef.current = splitState;
+  const recentPrimaryRef = useRef<{ current: string | null; previous: string | null }>({ current: null, previous: null });
+  if (recentPrimaryRef.current.current !== stagePrimaryId) {
+    recentPrimaryRef.current = { previous: recentPrimaryRef.current.current, current: stagePrimaryId };
+  }
   const workstreamsOn = workstreamState.available && Boolean(workstreamSnapshot);
   const orchestratorWorkstreamOf = (windowId: string): string | null => {
     const win = windows.find((item) => item.id === windowId);
@@ -718,6 +744,38 @@ export function LocalTerminalWorkspace({
     });
   });
 
+  // Opens a preview in the secondary split pane; the active conversation / terminal stays primary.
+  const openPreviewInSplit = useStableCallback((preview: StagePreview) => {
+    dismissOverlay();
+    const primaryAtOpen = stagePrimaryId;
+    if (!primaryAtOpen) {
+      openPreviewInStage(preview);
+      return;
+    }
+    const ownerCtx = stageContext && !(stageContext.kind === 'window' && active?.type === 'file' && active.id === stageContext.windowId)
+      ? stageContext.key
+      : null;
+    const owner = resolvePreviewOwner({
+      rootPath: preview.rootPath,
+      selectedCwd,
+      projectFolders: folders,
+      internalCwds,
+      existingCwd: stageWindowStore.findPreview(preview)?.cwd,
+    });
+    const candidates = splitCandidateIds;
+    const preferred = [recentPrimaryRef.current.previous, workTabId];
+    void stageWindowStore.openPreview(preview, owner, { activate: false }).then((id) => {
+      if (!id) {
+        toast.error('路径过长，无法在主舞台打开这个预览');
+        return;
+      }
+      // Recorded without focusing it, so the Workstream strip lists it and the split can show it.
+      if (ownerCtx) setStageTabs((prev) => openPreviewTab(prev, ownerCtx, id, false));
+      const ids = candidates.includes(id) ? candidates : [...candidates, id];
+      applySplitResult(openInStageSplit(splitStateRef.current, primaryAtOpen, id, ids, preferred));
+    });
+  });
+
   const closeStageTab = useStableCallback((id: string) => closeTab(id));
   const previewActions = useMemo(() => ({
     agentTargets,
@@ -973,13 +1031,31 @@ export function LocalTerminalWorkspace({
     return () => window.removeEventListener(OPEN_WORKSTREAM_ORCHESTRATOR_EVENT, onOpen);
   }, [openOrchestratorOf]);
 
-  const selectTab = (id: string) => {
+  /** Shows a tab as the stage's primary (active) tab, switching to its folder. */
+  const showStageWindow = (id: string) => {
     onCloseOverlay?.();
     setActivityOpen(false);
     const win = windows.find((item) => item.id === id);
     const path = win ? windowFolder(win) : undefined;
     if (path) selectFolder(path);
     stage.setActiveWindow(id);
+  };
+
+  /** A tab already in the secondary split pane takes focus there instead of opening twice. */
+  const selectTab = (id: string) => {
+    const result = selectStageSplitTab(splitState, stagePrimaryId, id, splitCandidateIds);
+    if (result.state !== splitState) setSplitState(result.state);
+    if (result.primaryId === stagePrimaryId && id !== stagePrimaryId) {
+      onCloseOverlay?.();
+      setActivityOpen(false);
+      return;
+    }
+    showStageWindow(id);
+  };
+
+  const applySplitResult = (result: StageSplitResult) => {
+    setSplitState(result.state);
+    if (result.primaryId && result.primaryId !== stagePrimaryId) showStageWindow(result.primaryId);
   };
 
   /** Jumps from an activity row to where the work lives: its conversation, pane, or sub-agent tab. */
@@ -1051,6 +1127,14 @@ export function LocalTerminalWorkspace({
       void window.vibeMeet?.agentSessions?.close({ id: closing.workerId });
     }
     if (closing?.type === 'agent-session' && closing.workerId) timelineSnapshotStore.forget(closing.workerId);
+    // Closing the secondary ends the split; closing the primary promotes the secondary.
+    const splitAfter = stageSplitAfterClose(resolvedSplit, stagePrimaryId, id);
+    if (splitAfter.state !== resolvedSplit || splitState.secondaryId === id) setSplitState((prev) => closeStageSplit(prev));
+    const promoted = resolvedSplit.open && id === stagePrimaryId ? splitAfter.primaryId : null;
+    if (promoted) {
+      void stageWindowStore.closeWindow(id).then(() => showStageWindow(promoted));
+      return;
+    }
     stage.closeWindow(id);
   };
 
@@ -1235,6 +1319,9 @@ export function LocalTerminalWorkspace({
         return;
       case 'toggle-right-panel':
         toggleChangesPanel();
+        return;
+      case 'toggle-stage-split':
+        toggleSplit();
         return;
       case 'prev-tab':
       case 'next-tab': {
@@ -1438,6 +1525,86 @@ export function LocalTerminalWorkspace({
     customStrip = { node };
   }
 
+  // Tabs the split may pair: this folder's tabs plus the stage context's own (the Orchestrator and
+  // the previews opened from it live in other folders). Never a tab of another folder or Workstream.
+  const stageWindowIds = new Set(stageWindows.map((win) => win.id));
+  const splitCandidateIds = [
+    ...new Set([
+      ...folderWindows.map((win) => win.id),
+      ...(stagePrimaryWindow ? [stagePrimaryWindow.id] : []),
+      ...stageEntry.tabs.flatMap((tab) => (tab.kind === 'preview' ? [tab.windowId] : [])),
+    ]),
+  ].filter((id) => stageWindowIds.has(id));
+  const resolvedSplit = resolveStageSplit(splitState, stagePrimaryId, splitCandidateIds);
+  const splitSecondaryWin = resolvedSplit.open ? stageWindows.find((win) => win.id === resolvedSplit.secondaryId) : undefined;
+
+  const openTerminalInSplit = () => {
+    const at = activePaneCwd ?? selectedCwd;
+    const before = new Set(stageWindowStore.getSnapshot().windows.map((win) => win.id));
+    void stageWindowStore.createWindow('terminal', {
+      localCliId: 'shell',
+      shellId: 'default',
+      ...(at ? { cwd: at } : {}),
+      title: '终端',
+      activate: false,
+    }).then(() => {
+      const created = stageWindowStore.getSnapshot().windows.find((win) => win.type === 'terminal' && !before.has(win.id));
+      if (created) setSplitState((prev) => ({ ...prev, open: true, secondaryId: created.id, focused: 'secondary' }));
+    });
+  };
+
+  const toggleSplit = () => {
+    dismissOverlay();
+    if (!stagePrimaryId) {
+      handleNotify('先打开一个对话、终端或文件，再分屏对照');
+      return;
+    }
+    if (resolvedSplit.open) {
+      setSplitState((prev) => closeStageSplit(prev));
+      return;
+    }
+    const next = toggleStageSplit(splitState, stagePrimaryId, splitCandidateIds, [
+      splitState.secondaryId,
+      recentPrimaryRef.current.previous,
+      workTabId,
+    ]);
+    // Only one tab here: put a fresh terminal beside it.
+    if (!next.open) openTerminalInSplit();
+    else setSplitState(next);
+  };
+
+  const splitActionsLatest: StageSplitActions = {
+    focus: (slot) => setSplitState((prev) => focusStageSplit(prev, slot)),
+    setRatio: (ratio) => setSplitState((prev) => setStageSplitRatio(prev, ratio)),
+    pick: (id) => applySplitResult(openInStageSplit(splitState, stagePrimaryId, id, splitCandidateIds)),
+    newTerminal: openTerminalInSplit,
+    swap: () => applySplitResult(swapStageSplit(splitState, stagePrimaryId, splitCandidateIds)),
+    toggleDirection: () => setSplitState((prev) => toggleStageSplitDirection(prev)),
+    close: () => setSplitState((prev) => closeStageSplit(prev)),
+  };
+  const splitActionsRef = useRef(splitActionsLatest);
+  splitActionsRef.current = splitActionsLatest;
+  // One object for the workspace's lifetime; each call runs the latest closure.
+  const splitActions = useMemo<StageSplitActions>(() => ({
+    focus: (slot) => splitActionsRef.current.focus(slot),
+    setRatio: (ratio) => splitActionsRef.current.setRatio(ratio),
+    pick: (id) => splitActionsRef.current.pick(id),
+    newTerminal: () => splitActionsRef.current.newTerminal(),
+    swap: () => splitActionsRef.current.swap(),
+    toggleDirection: () => splitActionsRef.current.toggleDirection(),
+    close: () => splitActionsRef.current.close(),
+  }), []);
+  const splitView: StageSplitView = {
+    secondaryId: splitSecondaryWin ? splitSecondaryWin.id : null,
+    direction: resolvedSplit.direction,
+    ratio: resolvedSplit.ratio,
+    focused: resolvedSplit.focused,
+    candidates: splitCandidateIds.flatMap((id) => {
+      const win = stageWindows.find((item) => item.id === id);
+      return win ? [win] : [];
+    }),
+    actions: splitActions,
+  };
   const agentView = stageContext && stageFocus.kind === 'agent' ? (
     <StageAgentView
       key={stageFocus.tab.key}
@@ -1537,6 +1704,7 @@ export function LocalTerminalWorkspace({
       <WorkspaceTabHeader
         windows={folderWindows}
         activeWindowId={active?.id ?? null}
+        splitWindowId={splitView.secondaryId}
         onSelect={selectTab}
         onClose={closeTab}
         renderTabBadge={(win) => (isPtyStageWindow(win) ? <AgentStatusBadge status={windowAgentStatus(win)} /> : null)}
@@ -1559,6 +1727,11 @@ export function LocalTerminalWorkspace({
           onToggleSearch: () => setSearchOpen((prev) => !prev),
           onSplit: (direction) => stage.splitPane(active.id, activeLeafId, direction),
           onEqualize: () => stage.equalizePanes(active.id),
+        } : null}
+        stageSplit={stagePrimaryId ? {
+          open: Boolean(splitView.secondaryId),
+          shortcut: formatShortcut(['Mod', '\\']),
+          onToggle: toggleSplit,
         } : null}
         rightPanelOpen={rightPanel}
         onToggleRightPanel={() => {
@@ -1603,6 +1776,7 @@ export function LocalTerminalWorkspace({
         agentTargets={agentTargets}
         onAgentPromptSent={focusAgentTarget}
         onOpenPreviewInStage={openPreviewInStage}
+        onOpenPreviewInSplit={openPreviewInSplit}
         onOpenAgentInStage={openAgentInStage}
       />
 
@@ -1623,7 +1797,7 @@ export function LocalTerminalWorkspace({
 
       <WorkspaceStage
         windows={stageWindows}
-        activeId={active && (activeIsSession || activeIsPreview || activeLeafId) ? active.id : null}
+        activeId={stagePrimaryId}
         overlayOpen={stageCovered}
         searchOpen={searchOpen}
         getActiveLeafId={stage.getActiveLeafId}
@@ -1632,6 +1806,7 @@ export function LocalTerminalWorkspace({
         previewActions={previewActions}
         onNotify={handleNotify}
         agentView={agentView}
+        split={splitView}
         landing={(
           <WorkspaceLanding
             folder={selectedCwd && !isInternalFolder(selectedCwd, internalCwds, directories) ? folderName(selectedCwd) : null}

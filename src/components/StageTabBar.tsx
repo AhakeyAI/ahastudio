@@ -12,6 +12,8 @@ import { Badge, Popover, PopoverContent, PopoverTrigger, ShortcutChip, Tooltip, 
 interface StageTabBarProps {
   windows: StageWindow[];
   activeWindowId: string | null;
+  /** The tab shown in the main stage's secondary split pane, marked beside the active one. */
+  splitWindowId?: string | null;
   onSelect: (id: string) => void;
   onClose: (id: string) => void;
   onCreate: (type: StageWindowType, opts?: StageWindowOptions) => void;
@@ -41,6 +43,7 @@ const matchesQuery = (text: string, query: string) => text.toLowerCase().include
 export function StageTabBar({
   windows,
   activeWindowId,
+  splitWindowId = null,
   onSelect,
   onClose,
   onCreate,
@@ -120,7 +123,7 @@ export function StageTabBar({
           return (
             <div
               key={win.id}
-              className={`stage-tab ${win.id === activeWindowId ? 'stage-tab-active' : ''}`}
+              className={`stage-tab ${win.id === activeWindowId ? 'stage-tab-active' : ''}${splitWindowId && win.id === splitWindowId ? ' stage-tab-split' : ''}`}
               onClick={() => onSelect(win.id)}
               role="tab"
               aria-selected={win.id === activeWindowId}
