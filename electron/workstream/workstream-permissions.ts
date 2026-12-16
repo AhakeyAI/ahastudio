@@ -30,6 +30,11 @@ export const WORKSTREAM_TOOL_NAMES = [
   'post_message',
   'read_board',
   'board_wait',
+  'GitCommit',
+  'GitPush',
+  'GitMergePreview',
+  'GitMerge',
+  'GitCleanup',
 ] as const;
 export type WorkstreamToolName = (typeof WORKSTREAM_TOOL_NAMES)[number];
 
@@ -58,13 +63,19 @@ export interface WorkstreamCaller {
 
 const ALL: readonly WorkstreamToolName[] = WORKSTREAM_TOOL_NAMES;
 
+/**
+ * D7.1 managed Git tools (shared with the Swarm plane). The person changes Git delivery only through
+ * the desktop UI, never as a tool caller; writers get only their own commit / push.
+ */
+export const WORKSTREAM_GIT_TOOLS: ReadonlySet<string> = new Set<string>(['GitCommit', 'GitPush', 'GitMergePreview', 'GitMerge', 'GitCleanup']);
+
 /** Declarative role matrix (§6.1): what each caller sees in `tools/list` and may call. */
 const TOOLS_BY_ROLE: Readonly<Record<WorkstreamCallerRole, readonly WorkstreamToolName[]>> = {
   // Swarm primitives stay callable for clients that cache tools/list; `workstreamToolsForCaller` only
   // advertises them once a Swarm is mounted, and the host refuses them until then.
   orchestrator: ALL,
-  user: ALL.filter((tool) => tool !== 'AskUser' && tool !== 'WithdrawAskUser'),
-  'task-agent': ['ListTasks', 'ReadTask', 'UpdateTask', 'SendMessage', 'SpaceDoc'],
+  user: ALL.filter((tool) => tool !== 'AskUser' && tool !== 'WithdrawAskUser' && !WORKSTREAM_GIT_TOOLS.has(tool)),
+  'task-agent': ['ListTasks', 'ReadTask', 'UpdateTask', 'SendMessage', 'SpaceDoc', 'GitCommit', 'GitPush'],
   'swarm-member': ['SpaceDoc', 'swarm', 'post_message', 'read_board', 'board_wait'],
   listener: ['CreateTask', 'ListTasks', 'ReadTask', 'UpdateTask', 'ListAgents', 'SendMessage', 'SpaceDoc'],
 };
@@ -89,6 +100,7 @@ export function isWorkstreamReadCall(tool: string, args: Record<string, unknown>
     case 'ReadAgentTranscript':
     case 'read_board':
     case 'board_wait':
+    case 'GitMergePreview':
       return true;
     case 'WithdrawAskUser':
       return !Array.isArray(args.askIds) || args.askIds.length === 0;

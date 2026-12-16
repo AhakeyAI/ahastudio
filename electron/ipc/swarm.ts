@@ -10,7 +10,17 @@ const swarmId = z.string().regex(/^sw_[A-Za-z0-9_-]{1,64}$/);
 const sessionId = z.string().min(1).max(128);
 const memberName = z.string().regex(/^[a-z][a-z0-9-]{0,31}$/);
 const CHANGE_THROTTLE_MS = 120;
-const SWARM_WRITE_CHANNELS: ReadonlySet<string> = new Set(['start', 'unbind', 'approve-plan', 'post', 'member-action', 'respond-grant']);
+const SWARM_WRITE_CHANNELS: ReadonlySet<string> = new Set([
+  'start', 'unbind', 'approve-plan', 'post', 'member-action', 'respond-grant',
+  'git-delivery-update', 'git-integration-takeover', 'git-integration-resume',
+]);
+const gitCeiling = z.enum(['keep-changes', 'local-commit', 'push-branch', 'deliver-target']);
+const gitNames = z.array(z.string().trim().min(1).max(256)).max(32);
+/** The person's D7.1 delivery settings (agents never reach this channel). */
+export const gitDeliveryConfigSchema = z.object({
+  ceiling: gitCeiling.optional(), allowedRepos: gitNames.optional(), allowedRemotes: gitNames.optional(),
+  allowedTargetBranches: gitNames.optional(), protectedBranches: gitNames.optional(),
+}).strict();
 
 export interface SwarmIpcHost {
   service: SwarmService;
@@ -85,6 +95,18 @@ export function registerSwarmIpc(ctx: IpcContext, host: SwarmIpcHost): { dispose
   }).strict(), async (input) => ({
     result: await service.respondGrantRequest(input.swarmId, input.memberId, input.requestId, input.allow, input.reason),
   }));
+  // D7.1 managed Git delivery: person-only settings, read-only integration snapshot, takeover / resume.
+  secure('git-delivery-update', z.object({
+    swarmId, config: gitDeliveryConfigSchema.nullable().optional(), goal: gitCeiling.nullable().optional(),
+  }).strict(), async (input) => {
+    const session = await service.updateGitDelivery(input.swarmId, {
+      ...(input.config !== undefined ? { config: input.config } : {}), ...(input.goal !== undefined ? { goal: input.goal } : {}),
+    });
+    return { gitDeliveryConfig: session.gitDeliveryConfig ?? null, gitDeliveryGoal: session.gitDeliveryGoal ?? null };
+  });
+  secure('git-delivery-snapshot', z.object({ swarmId }).strict(), (input) => ({ git: service.gitDeliverySnapshot(input.swarmId) }));
+  secure('git-integration-takeover', z.object({ swarmId }).strict(), async (input) => ({ integration: await service.takeoverIntegration(input.swarmId) }));
+  secure('git-integration-resume', z.object({ swarmId }).strict(), async (input) => ({ integration: await service.resumeIntegration(input.swarmId) }));
   secure('member-timeline', z.object({ swarmId, memberId: z.string().min(1).max(64) }).strict(), (input) => {
     const member = service.store.getMember(input.memberId);
     if (!member || member.swarmId !== input.swarmId) throw new Error('成员不存在');

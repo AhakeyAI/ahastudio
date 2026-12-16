@@ -30,6 +30,9 @@ import { ORCHESTRATOR_HANDLE, type WorkstreamStore } from './workstream-store.js
 import { turnStartedMs, WorkstreamSwarmBridge, type ActiveTurnOrigin } from './workstream-swarm-bridge.js';
 import { buildHandoffBrief, HANDOFF_REASON_MAX_CHARS, readHandoffGitSnapshot } from './workstream-handoff.js';
 import { paginateTranscript } from './workstream-transcript.js';
+import { captureAgentBaseline, WorkstreamGitDelivery, type WorkstreamGitConfigUpdate } from './workstream-git-delivery.js';
+import type { DriverIsolationCapability } from '../agent-runtime/git-delivery-policy.js';
+import type { GitIntegrationRecord } from '../agent-runtime/git-delivery-tools.js';
 import { WorkstreamRolloverController, type RolloverSessionPort, type WorkstreamRolloverOptions } from './workstream-rollover.js';
 import {
   WorkstreamTaskStore,
@@ -100,6 +103,10 @@ export interface WorkstreamServiceDeps {
   orchestratorMaintenance?: () => RolloverSessionPort | null;
   /** Thresholds and cooldown of the automatic compact / rollover (tests). */
   rollover?: WorkstreamRolloverOptions;
+  /** Verified driver isolation for managed Git writes (default: nothing verified, D7.1 §2.1). */
+  gitIsolation?: (cliId: string) => Partial<DriverIsolationCapability> | null;
+  /** Person terminals open in a directory (cleanup keeps such worktrees). */
+  terminalsAt?: (path: string) => boolean;
   now?: () => number;
 }
 
@@ -207,6 +214,8 @@ export class WorkstreamService {
   readonly runner: WorkstreamAgentRunner;
   readonly bridge: WorkstreamSwarmBridge;
   readonly rollover: WorkstreamRolloverController;
+  /** D7.1 managed Git tools, person Git settings and restart reconciliation. */
+  readonly git: WorkstreamGitDelivery;
   private readonly ownsSpace: boolean;
   /** Credentials in the Workstream plane of the app-wide token table (U2). */
   private readonly credentials: TokenScope<CredentialRecord>;
@@ -248,6 +257,7 @@ export class WorkstreamService {
       launchDriver: deps.launchDriver,
       createWorktree: deps.createWorktree,
       removeWorktree: deps.removeWorktree,
+      ...(deps.terminalsAt ? { terminalsAt: deps.terminalsAt } : {}),
       availableClis: deps.availableClis,
       dormancySweepMs: deps.dormancySweepMs,
       now,
@@ -271,6 +281,16 @@ export class WorkstreamService {
       onSettledIdle: (workstreamId) => {
         if (!this.closed) this.wakeQueue.notifySessionIdle(workstreamId);
       },
+    });
+    this.git = new WorkstreamGitDelivery({
+      store: this.store,
+      resolveAgent: (workstreamId, ref) => this.resolveAgent(workstreamId, ref),
+      hasLiveWriter: (agent) => this.hasLiveWriter(agent),
+      isAgentActive: (agent) => agent.status !== 'idle' || this.runner.isRunning(agent.id) || this.runner.queuedMessages(agent.id) > 0,
+      isCurrentWriter: (agent) => this.runner.hasRuntime(agent.id) && !this.runner.lifecycleHold(agent.id),
+      ...(deps.gitIsolation ? { isolationFor: deps.gitIsolation } : {}),
+      ...(deps.terminalsAt ? { terminalsAt: deps.terminalsAt } : {}),
+      now: () => new Date(now()).toISOString(),
     });
     this.bridge = new WorkstreamSwarmBridge({
       store: this.store,
@@ -571,6 +591,7 @@ export class WorkstreamService {
     if (args.policyCap !== undefined && !isWorkerPolicyCap(args.policyCap)) {
       throw new WorkstreamError('invalid_argument', `未知的权限档位：${String(args.policyCap)}`);
     }
+    if (args.integration === true) return this.spawnIntegrationAgent(caller, ws, { handle, brief, cliId, taskId, args });
     const prepared = await this.runner.prepareAgent(ws, {
       role, title: str(args.title) ?? handle, handle, cliId, model: str(args.model) ?? null, effort: str(args.effort) ?? null,
       repoId: args.repoId === undefined ? task?.repoId ?? undefined : (str(args.repoId) ?? null),
@@ -583,6 +604,10 @@ export class WorkstreamService {
       // The worktree took time: the task may have been closed, deleted or become read-only meanwhile.
       if (task) this.requireAssignableTask(ws.id, task.id, '派发');
       agent = this.store.insertAgent(ws.id, prepared);
+      // The baseline is taken before the agent's first turn, so GitCommit can tell its edits from setup.
+      if (prepared.workspaceMode === 'worktree' && prepared.worktreePath) {
+        agent = this.store.updateAgent(ws.id, agent.id, { gitBaseline: await captureAgentBaseline(prepared.worktreePath) });
+      }
       if (task) {
         this.tasks.updateTask(ws.id, task.id, {
           assigneeAgentId: agent.id,
@@ -631,6 +656,81 @@ export class WorkstreamService {
       readOnly: agent.readOnly, workspaceMode: agent.workspaceMode, cwd: agent.cwd, worktreePath: agent.worktreePath, taskId: agent.taskId,
       note: '已派发并立即返回；它完成、被阻塞或产出依赖物时会回报你。',
     };
+  }
+
+  /**
+   * A temporary integration agent (D7.1 §2.4): a writable task agent whose directory is the
+   * Orchestrator's integration worktree. It resolves a conflicted merge under the usual worktree
+   * boundary (host-owned Git subcommands stay blocked), never commits or pushes, and must be archived
+   * (OS exit confirmed) before GitMerge continue / abort / finalize. One at a time per integration.
+   */
+  private async spawnIntegrationAgent(
+    caller: WorkstreamCaller, ws: Workstream,
+    input: { handle: string; brief: string; cliId: string; taskId: string | null; args: Record<string, unknown> },
+  ): Promise<Record<string, unknown>> {
+    if (caller.role !== 'orchestrator') throw new WorkstreamError('permission_denied', '只有 Orchestrator 能派发临时整合 Agent。', { reason: 'permission_denied' });
+    const record = ws.gitIntegration;
+    if (!record?.worktreePath) throw new WorkstreamError('operation_rejected', '还没有整合工作树：先 GitMerge(action="prepare")。', { reason: 'no_integration' });
+    if (record.paused || record.takenOverByPerson) throw new WorkstreamError('operation_rejected', '整合已暂停或被人接管，不能派发整合 Agent。', { reason: 'integration_paused' });
+    if (this.git.integrationWritersLive(ws.id, record.id) || this.store.listAgents(ws.id).some((a) => a.integrationId === record.id)) {
+      throw new WorkstreamError('operation_rejected', '这个整合已有一个临时整合 Agent；先归档它再派发新的。', { reason: 'integration_writer_exists' });
+    }
+    if (input.args.readOnly === true || input.args.role === 'listener') throw new WorkstreamError('invalid_argument', '临时整合 Agent 必须可写。');
+    const repo = ws.repos.find((r) => r.rootPath === record.repoRootPath) ?? ws.repos.find((r) => r.repoId === ws.primaryRepoId);
+    this.runner.assertSubAgentCli(ws, { readOnly: false, ...(isWorkerPolicyCap(input.args.policyCap) ? { policyCap: input.args.policyCap } : {}) }, input.cliId);
+    let agent = this.store.insertAgent(ws.id, {
+      role: 'task-agent', title: str(input.args.title) ?? `整合 ${record.integrationBranch}`, handle: input.handle, cliId: input.cliId,
+      model: str(input.args.model) ?? null, effort: str(input.args.effort) ?? null, readOnly: false, repoId: repo?.repoId ?? null,
+      taskId: input.taskId, cwd: record.worktreePath, workspaceMode: 'worktree', worktreePath: record.worktreePath,
+      branch: record.integrationBranch, ownsBranch: false, baseCommit: record.headOid,
+      ...(isWorkerPolicyCap(input.args.policyCap) ? { policyCap: input.args.policyCap } : {}),
+    });
+    agent = this.store.updateAgent(ws.id, agent.id, { integrationId: record.id });
+    const policy = resolveAgentPolicy(ws.autonomy, agent);
+    this.store.appendBoardEvent(ws.id, {
+      kind: 'agent-message', from: caller.handle, to: [agent.handle], taskId: agent.taskId,
+      summary: `派发临时整合 Agent @${agent.handle}（${agent.cliId}，${policy}，整合工作树 ${record.integrationBranch}）：${excerpt(input.brief, 400)}`,
+    });
+    const queued = this.runner.enqueueMessage(ws.id, agent.id, input.brief);
+    return {
+      agentId: agent.id, handle: agent.handle, role: agent.role, status: queued.status, cliId: agent.cliId, policy, integrationId: record.id,
+      cwd: agent.cwd, worktreePath: agent.worktreePath,
+      note: '它只在整合工作树里解决冲突，不提交也不推送；完成后 ArchiveAgent 让它停下，再 GitMerge(action="continue", resolvedFiles) 或 abort。',
+    };
+  }
+
+  /** D7.1 managed Git tools; identity comes from the caller's token, access is recomputed every call. */
+  async gitTool(caller: WorkstreamCaller, tool: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+    if (tool !== 'GitMergePreview') this.assertNotArchived(this.requireWorkstream(caller.workstreamId));
+    return this.git.run(caller, tool, args);
+  }
+
+  /** Person (IPC): updates the Workstream's Git delivery ceiling, targets and requested level. */
+  updateGitDelivery(workstreamId: string, update: WorkstreamGitConfigUpdate): Promise<Workstream> {
+    return this.git.updateConfig(workstreamId, update);
+  }
+
+  /** Person (IPC): the integration record and pending managed Git steps, read-only. */
+  gitDeliverySnapshot(workstreamId: string): Record<string, unknown> {
+    return this.git.snapshot(workstreamId);
+  }
+
+  /** Person (IPC): pause durably, then stop every temporary integration agent behind its OS exit. */
+  takeoverIntegration(workstreamId: string): Promise<GitIntegrationRecord> {
+    return this.git.takeover(workstreamId, async (agent) => {
+      this.revokeAgentCredentials(agent.id);
+      await this.runner.stopAgent(agent.id);
+    });
+  }
+
+  /** Person (IPC): hands a paused or taken-over integration back to the Orchestrator. */
+  resumeIntegration(workstreamId: string): Promise<GitIntegrationRecord> {
+    return this.git.resume(workstreamId);
+  }
+
+  /** Startup: reconciles write-ahead Git records of every writable Workstream (read-only ones untouched). */
+  recoverGitDelivery(): Promise<Array<{ workstreamId: string; outcome: string }>> {
+    return this.git.recover();
   }
 
   /**
@@ -1048,7 +1148,8 @@ export class WorkstreamService {
       let warning: string | null = null;
       if (!keepWorkspace) {
         try {
-          await this.runner.removeWorkspace(ws, agent);
+          const removed = await this.runner.removeWorkspace(ws, agent);
+          if (removed.keptBranch) warning = `工作区已删除，分支 ${agent.branch} 保留（${removed.keptBranch.join('；') || '未证明已合入交付目标'}）。`;
         } catch (error) {
           state = 'computer-kept';
           warning = `工作区未删除（${error instanceof Error ? error.message : String(error)}），已改为保留归档。`;

@@ -24,8 +24,8 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
 
 - Use `--test-concurrency=2` for batches: more parallel files fight over ConPTY handles on Windows.
 - `tests/workstream-swarm-git-e2e.test.mjs` is the real-Git E2E for Workstream + nested Swarm
-  isolation, D7 tool/action absence, I4 outcome recovery, and clean/dirty worktree lifecycle. Run it
-  after touching worktree, permission, or runner code.
+  isolation, retired D7 tool/action absence, D7.1 managed delivery, I4 outcome recovery, and clean/dirty
+  worktree lifecycle. Run it after touching worktree, permission, or runner code.
 - Tests that cover `src/` (renderer) code transpile the TypeScript source directly; tests for
   `electron/` code import `dist-electron/`, so rebuild before running them.
 
@@ -64,10 +64,14 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
 
 ## Runtime invariants
 
-- **ADR D7 (no host verify, merge, or publish):** Neither Workstream nor Swarm runs host
-  verification, blind review, branch merging, or `publish_to_main`. Agents leave edits uncommitted
-  inside their own isolated worktrees; the UI links branches/worktrees to `Changes` / `Worktrees`
-  so the person reviews, commits, and merges by hand.
+- **ADR D7.1 (person-scoped managed Git delivery):** Neither Workstream nor Swarm runs host
+  verification, blind review, or the retired v1 `sync` / `land` / `publish_to_main` pipeline. Legacy
+  records stay `keep-changes`; new records default to `local-commit`. Within the person's ceiling,
+  task goal, parent policy, network and verified isolation, five managed tools (`GitCommit`, `GitPush`,
+  `GitMergePreview`, `GitMerge`, `GitCleanup`) permit own-branch commits and pushes plus integration in
+  a host-owned `aha/integration/<id>` worktree. Only a coordinator under `deliver-target` may finalize
+  or push an authorized target. Native Git write restrictions remain in force, durable WAL precedes
+  every side effect, and force cleanup stays person-only. See `docs/adr-d7-1-managed-git-delivery.md`.
 - **Single-writer & OS-level exit fence:** Per-agent lifecycles (`WorkstreamAgentRunner.stopInstance`,
   archive/interrupt holds) and terminal handoff (`AgentSessionManager.handoffToTerminal` / `reclaim`)
   enforce a single writer. A sub-agent runtime is released only on the driver's OS-level exit
@@ -117,13 +121,13 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   one liveness rule and the resume-or-fresh start shared by the runner and Swarm members). Golden Kernel
   allowlist only; never imports `electron/swarm/` or `electron/workstream/` and never reads a store.
   Unification plan: `docs/workstream-swarm-unification.md`.
-- Git Workflow 2.0 M2 engine (not yet wired into any runtime path): `electron/agent-runtime/git-delivery-policy.ts`
-  (D7.1 `gitDeliveryCeiling` intersection, legacy `keep-changes` fallback, push destination guards),
-  `electron/git/git-compare.ts` (merge-base, unique commits, overlap hints), `electron/git/git-merge.ts`
-  (`merge-tree` preview in a throwaway object store; `aha/integration/<id>` prepare / merge / continue / abort /
-  finalize), `electron/git/git-controlled-commit.ts` (baseline + explicit-path commit with hooks), and the unified
-  cleanup proof in `electron/git/git-merge-proof.ts` (re-exported from `agent-runtime/worktree.ts`). Tests:
-  `tests/git-m2-{policy,engine,regressions}.test.mjs`.
+- Git Workflow 2.0 M2 managed delivery (D7.1): `electron/agent-runtime/git-delivery-policy.ts`
+  (ceiling intersection, legacy `keep-changes` fallback, push destination guards) and `git-delivery-tools.ts`
+  (five tool definitions, stateless engine, integration record, WAL and restart reconciliation). Git primitives live in
+  `electron/git/git-{push,compare,merge,controlled-commit}.ts`; the unified cleanup proof is `git-merge-proof.ts`
+  (re-exported from `agent-runtime/worktree.ts`). `workstream/workstream-git-delivery.ts` and
+  `swarm/swarm-git-delivery.ts` bind host identity, durable stores, WriterFence and person-only takeover / resume;
+  nested Swarms share the owning Workstream record. Tests: `tests/git-m2-{policy,engine,regressions,runtime}.test.mjs`.
 - `electron/swarm/` — Swarm 2.0 kernel (`swarm-service.ts`, `swarm-store.ts`, `swarm-board.ts`,
   `swarm-drivers.ts`, `swarm-coordinator.ts`, `swarm-http.ts`,
   `swarm-permissions.ts`, `swarm-prompts.ts`, `swarm-types.ts`,
@@ -133,9 +137,10 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   `SwarmRepository` whose member objects are live views of the agent records). The legacy
   `<userData>/swarm-state.json` is imported read-only once (marker `workstreams/swarm-legacy-import.json`)
   and never written; with Workstreams off `SwarmStore` keeps it as the single state file. It may import only the Golden Kernel allowlist in
-  `scripts/check-architecture.mjs` (and never `electron/workstream/`). Per D7 there is no host
-  landing, verification, blind review, or `publish_to_main`; clean worktrees are removed on
-  member kill/cleanup while dirty worktrees survive unless forced.
+  `scripts/check-architecture.mjs` (and never `electron/workstream/`). Per D7.1 there is no host
+  verification, blind review, or retired v1 publish pipeline; managed Git delivery follows the five-tool
+  boundary above. Clean worktrees are removed on member kill/cleanup only when the unified proof passes;
+  dirty or unmerged work survives unless the person forces removal.
   - S2 / S2.5 wiring: `SwarmCoordinatorWakes` (`swarm-coordinator.ts`) wakes the bound main
     conversation on `@coordinator` posts through the shared `SystemWakeQueue` via
     `AgentSessionManager.wakeSwarm`; `electron/ipc/swarm.ts` serves `swarm:*` IPC and

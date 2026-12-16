@@ -7,6 +7,7 @@ import type { WorkstreamService } from '../workstream/workstream-service.js';
 import { WorkstreamError, type WorkstreamAutonomyConfig } from '../workstream/workstream-types.js';
 import { buildWorkstreamSnapshot } from '../workstream/workstream-view.js';
 import type { IpcContext } from './context.js';
+import { gitDeliveryConfigSchema } from './swarm.js';
 import { assertForwardableMessage, handleSecure, mainWindowSenderPolicy, type SenderPolicy } from './validators.js';
 
 const workstreamId = z.string().regex(/^ws_[a-z0-9]{6,32}$/);
@@ -110,6 +111,28 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
     }
     if (agent.swarmMemberId) return { timeline: host.swarm?.memberTimeline(agent.swarmMemberId) ?? null };
     return { timeline: service.agentTimeline(agent.id) };
+  });
+
+  // D7.1 managed Git delivery (person only) -------------------------------------------------------
+  secure('git-delivery-snapshot', z.object({ workstreamId }).strict(), (input) => ({ git: service.gitDeliverySnapshot(input.workstreamId) }));
+  secure('git-delivery-update', z.object({
+    workstreamId,
+    config: gitDeliveryConfigSchema.nullable().optional(),
+    goal: z.enum(['keep-changes', 'local-commit', 'push-branch', 'deliver-target']).nullable().optional(),
+  }).strict(), async (input) => {
+    writable(input.workstreamId);
+    const ws = await service.updateGitDelivery(input.workstreamId, {
+      ...(input.config !== undefined ? { config: input.config } : {}), ...(input.goal !== undefined ? { goal: input.goal } : {}),
+    });
+    return { gitDeliveryConfig: ws.gitDeliveryConfig ?? null, gitDeliveryGoal: ws.gitDeliveryGoal ?? null };
+  });
+  secure('git-integration-takeover', z.object({ workstreamId }).strict(), async (input) => {
+    writable(input.workstreamId);
+    return { integration: await service.takeoverIntegration(input.workstreamId) };
+  });
+  secure('git-integration-resume', z.object({ workstreamId }).strict(), async (input) => {
+    writable(input.workstreamId);
+    return { integration: await service.resumeIntegration(input.workstreamId) };
   });
 
   // Workstreams and repositories ------------------------------------------------------------------

@@ -225,7 +225,7 @@ test('StartTaskSwarm hot-binds the same Orchestrator token; posts project once, 
   for (const action of ['sync', 'land']) {
     await assert.rejects(
       service.bridge.dispatch({ ...workstreamCaller, swarmId }, 'swarm', { action, name: 'backend', message: 'fix add' }),
-      (error) => error.code === 'operation_rejected' && error.data?.reason === 'host_owned_step' && /变更 \/ 工作树/.test(error.message),
+      (error) => error.code === 'operation_rejected' && error.data?.reason === 'host_owned_step' && /GitMerge/.test(error.message),
       action,
     );
     await assert.rejects(orch.call('swarm', { action, name: 'backend', message: 'fix add' }), McpToolError, `MCP ${action}`);
@@ -304,7 +304,9 @@ test('/teamwork approve_plan and grant need a later person turn; a killed member
   assert.ok(swarm.store.findMember(swarmId, 'helper').grants.some((key) => key.startsWith('sha256:') && !key.includes('npm install')), 'the approved legacy key is stored hashed');
 
   await waitFor(() => !swarm.isMemberBusy(swarm.store.findMember(swarmId, 'helper')), { label: 'helper idle again' });
-  await orch.call('swarm', { action: 'kill', name: 'helper', force: true });
+  // Force discards work: only the person may force (IPC), never an agent tool call.
+  await assert.rejects(orch.call('swarm', { action: 'kill', name: 'helper', force: true }), (error) => error.data?.reason === 'permission_denied');
+  await orch.call('swarm', { action: 'kill', name: 'helper' });
   await waitFor(() => mirror(store, ws.id, helper.id)?.archived === 'computer-deleted', { label: 'helper archived' });
   assert.equal(service.tasks.readTask(ws.id, 'TASK-1').swarmSessionId, swarmId);
 });

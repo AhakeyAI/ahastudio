@@ -3,6 +3,7 @@ import { OrchestrationError } from '../orchestration/orchestration-types.js';
 import {
   assertWorkstreamCallWritable,
   assertWorkstreamToolAllowed,
+  WORKSTREAM_GIT_TOOLS,
   WORKSTREAM_SWARM_TOOLS,
   type WorkstreamCaller,
 } from './workstream-permissions.js';
@@ -18,6 +19,7 @@ export async function dispatchWorkstreamTool(
   // A newer-version snapshot opens read-only: every state change or side effect is refused at the entry (I10).
   assertWorkstreamCallWritable(service.store.isWorkstreamReadOnly(caller.workstreamId), tool, args);
   if (WORKSTREAM_SWARM_TOOLS.has(tool)) return service.swarmTool(caller, tool, args, signal);
+  if (WORKSTREAM_GIT_TOOLS.has(tool)) return service.gitTool(caller, tool, args);
   switch (tool) {
     case 'CreateTask': return { task: service.createTask(caller, args) };
     case 'ListTasks': return service.listTasks(caller, args);

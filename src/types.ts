@@ -1380,6 +1380,67 @@ export interface PersistedWorkspaceState {
 // ---------------------------------------------------------------------------------------------
 // Swarm 2.0 — mirrors electron/swarm/swarm-types.ts and electron/swarm/swarm-view.ts.
 
+/** D7.1 managed Git delivery (mirrors `electron/agent-runtime/git-delivery-{policy,tools}.ts`). */
+export type GitDeliveryCeiling = 'keep-changes' | 'local-commit' | 'push-branch' | 'deliver-target';
+export interface GitDeliveryTargetConfig {
+  ceiling: GitDeliveryCeiling;
+  allowedRepos: string[];
+  allowedRemotes: string[];
+  allowedTargetBranches: string[];
+  protectedBranches: string[];
+}
+export interface GitPendingAction {
+  operationId: string;
+  kind: 'commit' | 'push' | 'merge' | 'continue' | 'abort' | 'finalize';
+  expectedSourceOid: string | null;
+  expectedTargetOid: string | null;
+  headOid: string | null;
+  mergeHeadOid: string | null;
+  startedAt: string;
+  paths?: string[];
+  sourceAgentId?: string | null;
+  branch?: string | null;
+  worktreePath?: string | null;
+  remote?: string | null;
+  destinationRef?: string | null;
+}
+export interface GitIntegrationRecord {
+  id: string;
+  repoIdentity: string;
+  repoRootPath: string;
+  integrationBranch: string;
+  worktreePath: string | null;
+  targetRef: string;
+  targetOid: string;
+  remoteIdentity: { name: string; url: string | null } | null;
+  sources: Array<{ agentId: string; label: string; branch: string; expectedCommitOid: string; status: 'pending' | 'in_integration' | 'merged_target' | 'pushed'; updatedAt: string }>;
+  ceilingSnapshot: GitDeliveryCeiling;
+  headOid: string | null;
+  conflictFiles: string[];
+  verifiedIntegrationOid: string | null;
+  finalizedOid: string | null;
+  paused: boolean;
+  takenOverByPerson: boolean;
+  pauseReason: string | null;
+  pendingAction: GitPendingAction | null;
+  createdAt: string;
+  updatedAt: string;
+}
+/** Read-only snapshot of a Workstream's or Swarm's managed Git delivery. */
+export interface GitDeliverySnapshot {
+  readOnly: boolean;
+  /** No persisted config (saved before D7.1): keep-changes. */
+  legacy: boolean;
+  config: GitDeliveryTargetConfig | null;
+  goal: GitDeliveryCeiling | null;
+  integration: GitIntegrationRecord | null;
+  integrationWritersLive: boolean;
+  workstreamId?: string;
+  swarmId?: string;
+  ownedByWorkstream?: boolean;
+  agents?: Array<{ agentId: string; handle: string; pendingAction: GitPendingAction | null; integrationId: string | null }>;
+  members?: Array<{ memberId: string; name: string; pendingAction: GitPendingAction | null; integrationId: string | null }>;
+}
 export type SwarmMode = 'swarm' | 'teamwork';
 export type SwarmPhase = 'scoping' | 'executing' | 'completed';
 export type SwarmMemberState = 'working' | 'waiting' | 'stopped' | 'killed';
@@ -1509,6 +1570,11 @@ export interface SwarmApi {
   memberAction: (opts: { swarmId: string; name: string; action: 'kill'; force?: boolean }) => SwarmResult<{ result: Record<string, unknown> }>;
   respondGrant: (opts: { swarmId: string; memberId: string; requestId: string; allow: boolean; reason?: string }) => SwarmResult<{ result: { granted: string } | { declined: string } }>;
   memberTimeline: (opts: { swarmId: string; memberId: string }) => SwarmResult<{ timeline: WorkerTimelineSnapshot | null }>;
+  /** D7.1 managed Git delivery (person only). */
+  gitDeliverySnapshot: (opts: { swarmId: string }) => SwarmResult<{ git: GitDeliverySnapshot }>;
+  updateGitDelivery: (opts: { swarmId: string; config?: Partial<GitDeliveryTargetConfig> | null; goal?: GitDeliveryCeiling | null }) => SwarmResult<{ gitDeliveryConfig: GitDeliveryTargetConfig | null; gitDeliveryGoal: GitDeliveryCeiling | null }>;
+  takeoverIntegration: (opts: { swarmId: string }) => SwarmResult<{ integration: GitIntegrationRecord }>;
+  resumeIntegration: (opts: { swarmId: string }) => SwarmResult<{ integration: GitIntegrationRecord }>;
   onChanged: (cb: (event: { swarmId: string; reason: string }) => void) => () => void;
   onMemberTimelinePatch: (cb: (patch: WorkerTimelinePatch) => void) => () => void;
 }
@@ -1802,6 +1868,11 @@ export interface WorkstreamApi {
   resolveDocComment: (opts: { workstreamId: string; commentId: string }) => WorkstreamResult<{ comment: SharedDocComment }>;
   startSwarm: (opts: { workstreamId: string; taskId?: string; mode: SwarmMode; repoId?: string; objective: string }) => WorkstreamResult<{ swarmId: string; taskId: string }>;
   postBoardMessage: (opts: { workstreamId: string; swarmId?: string; channel?: string; text: string }) => WorkstreamResult<{ seq: number | null }>;
+  /** D7.1 managed Git delivery (person only). */
+  gitDeliverySnapshot: (opts: { workstreamId: string }) => WorkstreamResult<{ git: GitDeliverySnapshot }>;
+  updateGitDelivery: (opts: { workstreamId: string; config?: Partial<GitDeliveryTargetConfig> | null; goal?: GitDeliveryCeiling | null }) => WorkstreamResult<{ gitDeliveryConfig: GitDeliveryTargetConfig | null; gitDeliveryGoal: GitDeliveryCeiling | null }>;
+  takeoverIntegration: (opts: { workstreamId: string }) => WorkstreamResult<{ integration: GitIntegrationRecord }>;
+  resumeIntegration: (opts: { workstreamId: string }) => WorkstreamResult<{ integration: GitIntegrationRecord }>;
   onEvent: (cb: (event: WorkstreamEvent) => void) => () => void;
   onAgentTimelinePatch: (cb: (patch: WorkerTimelinePatch) => void) => () => void;
 }

@@ -1,5 +1,8 @@
 import type { AgentSessionPolicy } from '../orchestration/agent-session-driver.js';
 import type { PermissionCeiling, WorkerPolicyCap } from '../orchestration/agent-permissions.js';
+import type { GitIntegrationRecord, GitPendingAction } from '../agent-runtime/git-delivery-tools.js';
+import type { GitDeliveryCeiling, GitDeliveryTargetConfig } from '../agent-runtime/git-delivery-policy.js';
+import type { WorktreeBaseline } from '../git/git-controlled-commit.js';
 
 /**
  * Swarm 2.0 domain model (docs/swarm-v2-architecture.md §4). One Swarm is a shared board plus
@@ -74,6 +77,12 @@ export interface SwarmSession {
    * `accept-edits` auto-allows only confined file edits, `ask` keeps the read-only whitelist.
    */
   memberCeiling?: PermissionCeiling;
+  /** D7.1 managed Git delivery, set only by the person; missing (legacy) = `keep-changes`. */
+  gitDeliveryConfig?: GitDeliveryTargetConfig | null;
+  /** The delivery level the person asked for; null = local commits only. */
+  gitDeliveryGoal?: GitDeliveryCeiling | null;
+  /** The coordinator's integration with its write-ahead `pendingAction`. */
+  gitIntegration?: GitIntegrationRecord | null;
   createdAt: string;
   updatedAt: string;
   hostId: 'local';
@@ -102,6 +111,12 @@ export interface SwarmMember {
   branch: string | null;
   ownsBranch: boolean;
   baseCommit: string | null;
+  /** Worktree state captured when the worktree was created; `GitCommit` refuses without it. */
+  gitBaseline?: WorktreeBaseline | null;
+  /** Write-ahead record of this member's own managed commit / push (I4). */
+  gitPendingAction?: GitPendingAction | null;
+  /** Set for a temporary integration member working in the integration worktree. */
+  integrationId?: string | null;
   channels: string[];
   brief: string;
   providerSessionId: string | null;

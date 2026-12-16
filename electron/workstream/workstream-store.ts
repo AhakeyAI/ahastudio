@@ -16,6 +16,8 @@ import { driverCapabilities, normalizeDriverId } from '../agent-drivers/driver-c
 import { isAgentPermissionChoice, type WorkerPolicyCap } from '../orchestration/agent-permissions.js';
 import type { AgentSessionPolicy } from '../orchestration/agent-session-driver.js';
 import type { SwarmSession } from '../swarm/swarm-types.js';
+import { persistedGitDeliveryConfig, readGitIntegrationRecord, readGitPendingAction, type GitIntegrationRecord } from '../agent-runtime/git-delivery-tools.js';
+import { isGitDeliveryCeiling, newProjectGitDeliveryConfig, type GitDeliveryCeiling, type GitDeliveryTargetConfig } from '../agent-runtime/git-delivery-policy.js';
 import {
   VersionedSnapshotRepository,
   type SnapshotPersistenceHealth,
@@ -224,7 +226,17 @@ export type WorkstreamAgentPatch = Partial<Pick<WorkstreamAgent,
   | 'lastTurnText'
   | 'turnCount'
   | 'pendingMessageCount'
+  | 'gitBaseline'
+  | 'gitPendingAction'
+  | 'integrationId'
 >>;
+
+/** Person-owned D7.1 delivery fields of a Workstream (config and goal) plus the host's integration record. */
+export interface WorkstreamGitPatch {
+  gitDeliveryConfig?: GitDeliveryTargetConfig | null;
+  gitDeliveryGoal?: GitDeliveryCeiling | null;
+  gitIntegration?: GitIntegrationRecord | null;
+}
 
 const GATED_AGENT_FIELDS = new Set(['lastOutcomeUnknown', 'lastOutcomeUnknownAt', 'outcomeInspection', 'archived', 'archivedAt', 'id', 'workstreamId', 'role', 'handle', 'createdAt', 'hostId']);
 
@@ -436,6 +448,7 @@ export class WorkstreamStore {
       if (!agent || typeof agent.id !== 'string') continue;
       // Retired field of older snapshots (v1 blind-review author tracking): dropped on load.
       delete (agent as WorkstreamAgent & { authorCliHistory?: unknown }).authorCliHistory;
+      if (agent.gitPendingAction !== undefined) agent.gitPendingAction = readGitPendingAction(agent.gitPendingAction);
       agents.set(agent.id, agent);
     }
     return {
@@ -445,6 +458,10 @@ export class WorkstreamStore {
         repos: Array.isArray(workstream.repos) ? workstream.repos : [],
         swarmSessionIds: Array.isArray(workstream.swarmSessionIds) ? workstream.swarmSessionIds : [],
         autonomy: { ...defaultWorkstreamAutonomy(), ...(workstream.autonomy ?? {}) },
+        // A Workstream saved before D7.1 has no config: it stays absent (keep-changes), never upgraded.
+        ...(workstream.gitDeliveryConfig !== undefined ? { gitDeliveryConfig: persistedGitDeliveryConfig(workstream.gitDeliveryConfig) } : {}),
+        ...(workstream.gitDeliveryGoal !== undefined ? { gitDeliveryGoal: isGitDeliveryCeiling(workstream.gitDeliveryGoal) ? workstream.gitDeliveryGoal : null } : {}),
+        ...(workstream.gitIntegration !== undefined ? { gitIntegration: readGitIntegrationRecord(workstream.gitIntegration) } : {}),
       },
       agents,
       // Older snapshots may carry an (always empty) W4 `automations` array; it is ignored.
@@ -619,6 +636,22 @@ export class WorkstreamStore {
     this.writableEntry(workstreamId).repo.flushSync();
   }
 
+  /** Durably commits one Workstream snapshot; throws when it cannot (callers refuse the side effect). */
+  async flushWorkstreamDurable(workstreamId: string): Promise<void> {
+    await this.writableEntry(workstreamId).repo.flushDurable();
+  }
+
+  /** Updates the D7.1 delivery fields of a Workstream (validated by the caller). */
+  updateWorkstreamGit(workstreamId: string, patch: WorkstreamGitPatch): Workstream {
+    return this.runMutation(workstreamId, (state) => {
+      const ws = state.workstream;
+      if ('gitDeliveryConfig' in patch) ws.gitDeliveryConfig = patch.gitDeliveryConfig ? clone(patch.gitDeliveryConfig) : null;
+      if ('gitDeliveryGoal' in patch) ws.gitDeliveryGoal = patch.gitDeliveryGoal ?? null;
+      if ('gitIntegration' in patch) ws.gitIntegration = patch.gitIntegration ? clone(patch.gitIntegration) : null;
+      return clone(ws);
+    });
+  }
+
   async flushDurable(): Promise<void> {
     if (!this.indexRepo.isReadOnly()) await this.indexRepo.flushDurable();
     for (const entry of this.entries.values()) {
@@ -707,6 +740,9 @@ export class WorkstreamStore {
       updatedAt: at,
       archivedAt: null,
       hostId: 'local',
+      gitDeliveryConfig: newProjectGitDeliveryConfig(),
+      gitDeliveryGoal: null,
+      gitIntegration: null,
     };
     const orchestrator = this.buildAgent(id, orchestratorId, {
       role: 'orchestrator',

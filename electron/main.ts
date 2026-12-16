@@ -750,6 +750,17 @@ app.whenReady().then(async () => {
       if (restored.candidates.length > 1) console.warn(`[workstream] ${info.workstreamId}: ${restored.candidates.length} active Swarms; none rebound until StartTaskSwarm picks one`);
     }
   }
+  // D7.1 restart reconciliation of write-ahead Git records (read-only snapshots are skipped inside).
+  void (async () => {
+    try {
+      if (workstreamService) {
+        for (const item of await workstreamService.recoverGitDelivery()) if (item.outcome !== 'none') console.info('[workstream] Git delivery recovery', item);
+      }
+      for (const item of await swarmService.recoverGitDelivery()) if (item.outcome !== 'none') console.info('[swarm] Git delivery recovery', item);
+    } catch (error) {
+      console.warn('[git-delivery] restart reconciliation failed:', error);
+    }
+  })();
   /** I10: a session or Swarm owned by a newer-version (read-only) Workstream takes no writes or side effects. */
   const readOnlyRefusal = (workstreamId: string | null | undefined) => {
     if (workstreamId && workstreamService?.store.isWorkstreamReadOnly(workstreamId)) {

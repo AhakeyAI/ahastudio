@@ -1,0 +1,1019 @@
+import { randomUUID } from 'node:crypto';
+import type { PermissionCeiling } from '../orchestration/agent-permissions.js';
+import { FULL_GIT_OID, resolveBranchRefOid, runGitCommand, validateRepoRelativePath } from '../git/git-exec.js';
+import { bindRepository, compareBranches, overlapHints, resolveCommitOid, resolveRemoteDefaultBranch } from '../git/git-compare.js';
+import { controlledGitCommit, type WorktreeBaseline } from '../git/git-controlled-commit.js';
+import {
+  abortIntegrationMerge,
+  continueIntegrationMerge,
+  finalizeIntegrationTarget,
+  integrationBranchName,
+  mergeIntoIntegration,
+  prepareIntegrationWorktree,
+  previewGitMerge,
+  unmergedPaths,
+  type MergeStrategy,
+} from '../git/git-merge.js';
+import { pushPinnedCommit, readRemoteIdentity, remoteBranchOid, type RemoteIdentity } from '../git/git-push.js';
+import {
+  evaluateGitDeliveryAccess,
+  isGitDeliveryCeiling,
+  readGitDeliveryConfig,
+  shortBranchName,
+  validatePushDestination,
+  type DriverIsolationCapability,
+  type GitDeliveryAccess,
+  type GitDeliveryCeiling,
+  type GitDeliveryRole,
+  type GitDeliveryTargetConfig,
+} from './git-delivery-policy.js';
+import type { AgentToolDef } from './tool-defs.js';
+import { cleanupAgentWorktree } from './worktree.js';
+
+/**
+ * D7.1 managed Git delivery tools shared by the Workstream and Swarm planes (git-workflow-2 §2.2-§2.6):
+ * `GitCommit`, `GitPush`, `GitMergePreview`, `GitMerge`, `GitCleanup`. Stateless: the host resolves
+ * who is calling from its own records (never from tool arguments), persists every write-ahead record
+ * through the ports before the Git side effect, and recomputes `evaluateGitDeliveryAccess` on every
+ * call, so no earlier result is ever a grant.
+ */
+
+export const GIT_DELIVERY_TOOL_NAMES = ['GitCommit', 'GitPush', 'GitMergePreview', 'GitMerge', 'GitCleanup'] as const;
+export type GitDeliveryToolName = (typeof GIT_DELIVERY_TOOL_NAMES)[number];
+export const GIT_MERGE_ACTIONS = ['prepare', 'merge', 'continue', 'abort', 'finalize'] as const;
+export type GitMergeAction = (typeof GIT_MERGE_ACTIONS)[number];
+/** Tools a writer sub-agent (own worktree) may call; the rest are coordinator-only. */
+export const GIT_WRITER_TOOLS: readonly GitDeliveryToolName[] = ['GitCommit', 'GitPush'];
+
+export function isGitDeliveryToolName(tool: string): tool is GitDeliveryToolName {
+  return (GIT_DELIVERY_TOOL_NAMES as readonly string[]).includes(tool);
+}
+
+const OID_SCHEMA = { type: 'string', description: 'Full 40/64-character commit OID.' };
+
+export const GIT_DELIVERY_TOOL_DEFS: Record<GitDeliveryToolName, AgentToolDef> = {
+  GitCommit: {
+    description: 'Commit your own reviewed changes on your own branch (writer sub-agents in their own worktree only). Pass the exact paths, a message, the HEAD you reviewed (expectedHeadOid) and optionally expectedBlobs {path: blob|null}. Hooks always run; no amend, no --no-verify, no extra Git arguments. Refused when the person\'s delivery ceiling is keep-changes.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        paths: { type: 'array', items: { type: 'string' }, description: 'Repo-relative paths to commit; nothing else is staged.' },
+        message: { type: 'string' },
+        expectedHeadOid: OID_SCHEMA,
+        expectedBlobs: { type: 'object', additionalProperties: { type: ['string', 'null'] } },
+      },
+      required: ['paths', 'message', 'expectedHeadOid'],
+    },
+  },
+  GitPush: {
+    description: 'Push one pinned commit to an authorized remote. Sub-agents push only their own branch; the coordinator pushes the integration branch or, with deliver-target, the delivery target after GitMerge finalize. Never forces or deletes. An unknown outcome is checked once with ls-remote and never retried automatically.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sourceOid: OID_SCHEMA,
+        remote: { type: 'string', description: 'Remote name, e.g. "origin" (must be in the person\'s allowed remotes).' },
+        targetRef: { type: 'string', description: 'Destination branch (`name` or `refs/heads/name`).' },
+      },
+      required: ['sourceOid', 'remote', 'targetRef'],
+    },
+  },
+  GitMergePreview: {
+    description: 'Coordinator only, read-only: compare agents\' branches with the target (unique commits, changed files, uncommitted files) and simulate each merge (fast-forward / mergeable / conflict with exact files / already merged). Never writes the repository.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sources: { type: 'array', items: { type: 'string' }, description: 'Agents (@handle / member name / id) whose branches to preview.' },
+        targetRef: { type: 'string', description: 'Default: the delivery target branch.' },
+      },
+      required: ['sources'],
+    },
+  },
+  GitMerge: {
+    description: 'Coordinator only. Integrates agents\' branches in a host-owned `aha/integration/<id>` worktree, never in the main checkout. action: prepare (targetRef?) | merge (source, expectedSourceOid?, strategy?) | continue (resolvedFiles) | abort | finalize (verifiedOid, expectedTargetOid?; needs deliver-target). On conflict, spawn a temporary integration agent in the integration worktree to resolve it, stop it, then continue or abort.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: [...GIT_MERGE_ACTIONS] },
+        targetRef: { type: 'string' },
+        source: { type: 'string', description: 'merge: agent (@handle / member name / id) whose branch to merge.' },
+        expectedSourceOid: OID_SCHEMA,
+        strategy: { type: 'string', enum: ['auto', 'no-ff', 'ff-only'] },
+        resolvedFiles: { type: 'array', items: { type: 'string' } },
+        verifiedOid: OID_SCHEMA,
+        expectedTargetOid: OID_SCHEMA,
+      },
+      required: ['action'],
+    },
+  },
+  GitCleanup: {
+    description: 'Coordinator only. Removes a finished agent\'s worktree and branch only when proven safe (no live writer or terminal, clean tree, branch contained by the delivery target or without unique commits); anything unproven is kept with reasons. target "integration" cleans the integration worktree after finalize. Never forces.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        agent: { type: 'string', description: 'Agent (@handle / member name / id) whose worktree to clean up.' },
+        target: { type: 'string', enum: ['agent', 'integration'] },
+      },
+    },
+  },
+};
+
+// ---------------------------------------------------------------- persisted records
+
+export type GitIntegrationSourceStatus = 'pending' | 'in_integration' | 'merged_target' | 'pushed';
+export type GitPendingActionKind = 'commit' | 'push' | 'merge' | 'continue' | 'abort' | 'finalize';
+
+export interface GitIntegrationSource {
+  /** Workstream agent id or Swarm member id. */
+  agentId: string;
+  label: string;
+  branch: string;
+  expectedCommitOid: string;
+  status: GitIntegrationSourceStatus;
+  updatedAt: string;
+}
+
+/** Write-ahead record of one managed Git step, persisted before the side effect (I4). */
+export interface GitPendingAction {
+  operationId: string;
+  kind: GitPendingActionKind;
+  expectedSourceOid: string | null;
+  expectedTargetOid: string | null;
+  headOid: string | null;
+  mergeHeadOid: string | null;
+  startedAt: string;
+  /** Commit-only: the explicit path list used to prove a recovered commit's exact scope. */
+  paths?: string[];
+  sourceAgentId?: string | null;
+  branch?: string | null;
+  worktreePath?: string | null;
+  remote?: string | null;
+  destinationRef?: string | null;
+}
+
+export interface GitIntegrationRecord {
+  id: string;
+  repoIdentity: string;
+  repoRootPath: string;
+  integrationBranch: string;
+  worktreePath: string | null;
+  targetRef: string;
+  /** Target OID the integration was prepared from (moves with finalize). */
+  targetOid: string;
+  remoteIdentity: RemoteIdentity | null;
+  sources: GitIntegrationSource[];
+  ceilingSnapshot: GitDeliveryCeiling;
+  headOid: string | null;
+  conflictFiles: string[];
+  verifiedIntegrationOid: string | null;
+  finalizedOid: string | null;
+  paused: boolean;
+  takenOverByPerson: boolean;
+  pauseReason: string | null;
+  pendingAction: GitPendingAction | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+const PENDING_KINDS = new Set<string>(['commit', 'push', 'merge', 'continue', 'abort', 'finalize']);
+const SOURCE_STATUSES = new Set<string>(['pending', 'in_integration', 'merged_target', 'pushed']);
+
+function str(value: unknown): string | null {
+  return typeof value === 'string' && value.trim() ? value.trim() : null;
+}
+
+function oid(value: unknown): string | null {
+  return typeof value === 'string' && FULL_GIT_OID.test(value) ? value.toLowerCase() : null;
+}
+
+export function readGitPendingAction(raw: unknown): GitPendingAction | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Record<string, unknown>;
+  if (!str(r.operationId) || !PENDING_KINDS.has(String(r.kind))) return null;
+  return {
+    operationId: str(r.operationId)!,
+    kind: r.kind as GitPendingActionKind,
+    expectedSourceOid: oid(r.expectedSourceOid),
+    expectedTargetOid: oid(r.expectedTargetOid),
+    headOid: oid(r.headOid),
+    mergeHeadOid: oid(r.mergeHeadOid),
+    startedAt: str(r.startedAt) ?? new Date(0).toISOString(),
+    // Malformed paths become an empty list: a moved branch then stays pending instead of failing open.
+    ...(r.paths !== undefined ? { paths: Array.isArray(r.paths) ? r.paths.filter((p): p is string => typeof p === 'string') : [] } : {}),
+    ...(str(r.sourceAgentId) ? { sourceAgentId: str(r.sourceAgentId) } : {}),
+    ...(str(r.branch) ? { branch: str(r.branch) } : {}),
+    ...(str(r.worktreePath) ? { worktreePath: str(r.worktreePath) } : {}),
+    ...(str(r.remote) ? { remote: str(r.remote) } : {}),
+    ...(str(r.destinationRef) ? { destinationRef: str(r.destinationRef) } : {}),
+  };
+}
+
+/** Normalizes a persisted integration record; null for anything that does not describe one. */
+export function readGitIntegrationRecord(raw: unknown): GitIntegrationRecord | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Record<string, unknown>;
+  const id = str(r.id);
+  const branch = id ? integrationBranchName(id) : null;
+  if (!id || !branch || !str(r.repoRootPath) || !str(r.targetRef)) return null;
+  const sources = Array.isArray(r.sources) ? r.sources : [];
+  const remote = r.remoteIdentity && typeof r.remoteIdentity === 'object' ? r.remoteIdentity as Record<string, unknown> : null;
+  return {
+    id,
+    repoIdentity: str(r.repoIdentity) ?? '',
+    repoRootPath: str(r.repoRootPath)!,
+    integrationBranch: branch,
+    worktreePath: str(r.worktreePath),
+    targetRef: str(r.targetRef)!,
+    targetOid: oid(r.targetOid) ?? '',
+    remoteIdentity: remote && str(remote.name) ? { name: str(remote.name)!, url: str(remote.url) } : null,
+    sources: sources.flatMap((s) => {
+      if (!s || typeof s !== 'object') return [];
+      const v = s as Record<string, unknown>;
+      if (!str(v.agentId) || !str(v.branch)) return [];
+      return [{
+        agentId: str(v.agentId)!, label: str(v.label) ?? str(v.agentId)!, branch: str(v.branch)!,
+        expectedCommitOid: oid(v.expectedCommitOid) ?? '',
+        status: SOURCE_STATUSES.has(String(v.status)) ? v.status as GitIntegrationSourceStatus : 'pending',
+        updatedAt: str(v.updatedAt) ?? '',
+      }];
+    }),
+    ceilingSnapshot: isGitDeliveryCeiling(r.ceilingSnapshot) ? r.ceilingSnapshot : 'keep-changes',
+    headOid: oid(r.headOid),
+    conflictFiles: Array.isArray(r.conflictFiles) ? r.conflictFiles.filter((f): f is string => typeof f === 'string') : [],
+    verifiedIntegrationOid: oid(r.verifiedIntegrationOid),
+    finalizedOid: oid(r.finalizedOid),
+    paused: r.paused === true,
+    takenOverByPerson: r.takenOverByPerson === true,
+    pauseReason: str(r.pauseReason),
+    pendingAction: readGitPendingAction(r.pendingAction),
+    createdAt: str(r.createdAt) ?? '',
+    updatedAt: str(r.updatedAt) ?? '',
+  };
+}
+
+/** The persisted delivery config: absent (legacy) stays null so the policy falls back to keep-changes. */
+export function persistedGitDeliveryConfig(raw: unknown): GitDeliveryTargetConfig | null {
+  return raw && typeof raw === 'object' ? readGitDeliveryConfig(raw) : null;
+}
+
+// ---------------------------------------------------------------- ports
+
+export class GitDeliveryRefusal extends Error {
+  constructor(
+    readonly code: 'permission_denied' | 'invalid_argument' | 'operation_rejected' | 'state_read_only' | 'not_found',
+    message: string,
+    readonly data: Record<string, unknown> = {},
+  ) {
+    super(message);
+    this.name = 'GitDeliveryRefusal';
+  }
+}
+
+function refuse(code: GitDeliveryRefusal['code'], message: string, data: Record<string, unknown> = {}): never {
+  throw new GitDeliveryRefusal(code, message, { reason: code, ...data });
+}
+
+/** Who is calling, resolved by the host from its own records. */
+export interface GitDeliveryActor {
+  role: GitDeliveryRole;
+  label: string;
+  agentId: string | null;
+  worktreePath: string | null;
+  branch: string | null;
+  ownsBranch: boolean;
+  baseCommit: string | null;
+  baseline: WorktreeBaseline | null;
+  isolation: Partial<DriverIsolationCapability> | null;
+  /** Set for a temporary integration agent working in the integration worktree. */
+  integrationId: string | null;
+  pendingAction: GitPendingAction | null;
+}
+
+export interface GitDeliveryScope {
+  /** Newer-version snapshot: zero side effects. */
+  readOnly: boolean;
+  repoRootPath: string | null;
+  /** Persisted person config; null = legacy record (keep-changes). */
+  config: GitDeliveryTargetConfig | null;
+  /** The level the person asked for (sets the task goal); null = local commits only. */
+  goal: GitDeliveryCeiling | null;
+  parentCeiling: PermissionCeiling | null | undefined;
+  /** Final delivery target branch (short name). */
+  deliveryTarget: string | null;
+  integration: GitIntegrationRecord | null;
+}
+
+export interface GitDeliverySource {
+  agentId: string;
+  label: string;
+  branch: string;
+  worktreePath: string | null;
+}
+
+export interface GitDeliveryPorts {
+  scope(): GitDeliveryScope;
+  actor(): GitDeliveryActor;
+  resolveSource(ref: string): GitDeliverySource | null;
+  /** Persists the record and makes it durable; throws when it cannot. */
+  saveIntegration(next: GitIntegrationRecord | null): Promise<void>;
+  saveActorPending(next: GitPendingAction | null): Promise<void>;
+  /** The caller is its worktree's current single writer (WriterFence). */
+  assertWriter(): boolean | Promise<boolean>;
+  /** A temporary integration agent of this integration may still be writing. */
+  integrationWritersLive(integrationId: string): boolean;
+  /** An agent, terminal or setup occupies this directory (fails closed on throw). */
+  isWorktreeBusy(path: string): Promise<boolean>;
+  /** GitCleanup of one agent's worktree through `cleanupAgentWorktree` (host knows ownership and activity). */
+  cleanupAgent(ref: string): Promise<Record<string, unknown>>;
+  now?(): string;
+  newId?(): string;
+}
+
+const WRITER_ROLES = new Set<GitDeliveryRole>(['task-agent', 'swarm-member']);
+const COORDINATOR_ROLES = new Set<GitDeliveryRole>(['orchestrator', 'coordinator']);
+
+function arg(args: Record<string, unknown>, key: string): string | null {
+  return str(args[key]);
+}
+
+async function parentsOf(cwd: string, commit: string): Promise<string[] | null> {
+  const res = await runGitCommand(['--no-replace-objects', 'rev-list', '--parents', '-n', '1', commit], { cwd, readOnly: true }).catch(() => null);
+  if (!res || res.exitCode !== 0) return null;
+  return res.stdout.trim().split(/\s+/).slice(1).map((v) => v.toLowerCase());
+}
+
+async function mergeHeadOf(cwd: string): Promise<string | null | undefined> {
+  const res = await runGitCommand(['rev-parse', '-q', '--verify', 'MERGE_HEAD'], { cwd, readOnly: true }).catch(() => null);
+  if (!res) return undefined;
+  const value = res.stdout.trim().toLowerCase();
+  return res.exitCode === 0 && FULL_GIT_OID.test(value) ? value : null;
+}
+
+/** Recomputed on every call; `projectRepoIdentity` is the identity of the host's own repository. */
+async function accessFor(scope: GitDeliveryScope, actor: GitDeliveryActor, cwd: string | null): Promise<{ access: GitDeliveryAccess; repoIdentity: string | null }> {
+  const [target, project] = await Promise.all([
+    cwd ? bindRepository(cwd) : Promise.resolve(null),
+    scope.repoRootPath ? bindRepository(scope.repoRootPath) : Promise.resolve(null),
+  ]);
+  const repoIdentity = target && !('ok' in target) ? target.repoIdentity : null;
+  const projectRepoIdentity = project && !('ok' in project) ? project.repoIdentity : null;
+  const access = evaluateGitDeliveryAccess({
+    config: scope.config,
+    repoIdentity,
+    projectRepoIdentity,
+    requests: scope.goal ? [{ source: 'person', level: scope.goal }] : [],
+    parentCeiling: scope.parentCeiling,
+    role: actor.role,
+    isolation: actor.isolation,
+  });
+  return { access, repoIdentity };
+}
+
+function deniedBy(access: GitDeliveryAccess, what: string): never {
+  const limit = access.limits.find((l) => l.level === access.effective);
+  refuse('permission_denied', `${what}被拒绝：当前交付能力为 ${access.effective}${limit ? `（${limit.reason}）` : ''}。`, {
+    effective: access.effective,
+    limits: access.limits,
+  });
+}
+
+function requireOid(value: unknown, field: string): string {
+  const v = oid(value);
+  if (!v) refuse('invalid_argument', `${field} 必须是完整 OID。`);
+  return v;
+}
+
+/**
+ * Brings an integration record in line with the Git state after a restart (or before reuse):
+ * completed steps advance, a conflicted merge stays addressable, anything unknown pauses the
+ * integration with `unknown_outcome`. A record the person took over is never reclaimed.
+ */
+export async function reconcileGitIntegration(record: GitIntegrationRecord, at: string = new Date().toISOString()): Promise<{ record: GitIntegrationRecord; changed: boolean; outcome: string }> {
+  const pending = record.pendingAction;
+  if (!pending || record.takenOverByPerson) return { record, changed: false, outcome: record.takenOverByPerson ? 'taken_over' : 'none' };
+  const next: GitIntegrationRecord = structuredClone(record);
+  const done = (outcome: string) => {
+    next.pendingAction = null;
+    next.updatedAt = at;
+    return { record: next, changed: true, outcome };
+  };
+  const unknown = () => {
+    next.paused = true;
+    next.pauseReason = 'unknown_outcome';
+    next.updatedAt = at;
+    return { record: next, changed: true, outcome: 'unknown' };
+  };
+  const cwd = next.worktreePath;
+  if (pending.kind === 'push') {
+    if (!pending.remote || !pending.destinationRef || !pending.expectedSourceOid) return unknown();
+    const remoteOid = await remoteBranchOid(next.repoRootPath, pending.remote, pending.destinationRef, 15_000);
+    if (remoteOid === pending.expectedSourceOid) {
+      for (const source of next.sources) if (source.status === 'merged_target') { source.status = 'pushed'; source.updatedAt = at; }
+      return done('completed');
+    }
+    return unknown();
+  }
+  if (pending.kind === 'finalize') {
+    const target = shortBranchName(next.targetRef);
+    const tip = target ? (await resolveBranchRefOid(next.repoRootPath, target))?.toLowerCase() ?? null : null;
+    if (tip && tip === pending.headOid) {
+      next.finalizedOid = tip;
+      next.targetOid = tip;
+      for (const source of next.sources) if (source.status === 'in_integration') { source.status = 'merged_target'; source.updatedAt = at; }
+      return done('completed');
+    }
+    if (tip && tip === pending.expectedTargetOid) return done('not_started');
+    return unknown();
+  }
+  if (pending.kind === 'commit') return done('not_applicable');
+  if (!cwd) return unknown();
+  const head = await resolveCommitOid(cwd, 'HEAD');
+  const mergeHead = await mergeHeadOf(cwd);
+  if (!head || mergeHead === undefined) return unknown();
+  const markSource = (status: GitIntegrationSourceStatus) => {
+    const source = next.sources.find((s) => s.agentId === pending.sourceAgentId);
+    if (source) { source.status = status; source.updatedAt = at; }
+  };
+  if (pending.kind === 'merge' || pending.kind === 'continue') {
+    const parents = head !== pending.headOid ? await parentsOf(cwd, head) : null;
+    const source = pending.mergeHeadOid ?? pending.expectedSourceOid;
+    if (!mergeHead && head !== pending.headOid && source
+      && ((parents && parents.length === 2 && parents[0] === pending.headOid && parents[1] === source) || head === source)) {
+      next.headOid = head;
+      next.conflictFiles = [];
+      next.verifiedIntegrationOid = null;
+      markSource('in_integration');
+      return done('completed');
+    }
+    if (head === pending.headOid && mergeHead && mergeHead === source) {
+      next.pendingAction = { ...pending, kind: 'merge', mergeHeadOid: mergeHead };
+      next.conflictFiles = (await unmergedPaths(cwd)) ?? next.conflictFiles;
+      next.updatedAt = at;
+      return { record: next, changed: true, outcome: 'conflicted' };
+    }
+    if (head === pending.headOid && !mergeHead && pending.kind === 'merge' && !pending.mergeHeadOid) {
+      const dirty = await runGitCommand(['status', '--porcelain=v1', '-uno'], { cwd, readOnly: true }).catch(() => null);
+      if (dirty && dirty.exitCode === 0 && !dirty.stdout.trim()) return done('not_started');
+    }
+    return unknown();
+  }
+  if (pending.kind === 'abort') {
+    if (head === pending.headOid && !mergeHead) {
+      next.conflictFiles = [];
+      return done('completed');
+    }
+    if (head === pending.headOid && mergeHead && mergeHead === pending.mergeHeadOid) {
+      next.pendingAction = { ...pending, kind: 'merge' };
+      next.updatedAt = at;
+      return { record: next, changed: true, outcome: 'conflicted' };
+    }
+    return unknown();
+  }
+  return unknown();
+}
+
+/**
+ * The person resumes an integration they paused or took over: the record adopts the integration
+ * worktree's current HEAD (the person may have fixed things by hand), keeps a merge that is still
+ * in progress addressable, and clears the pause. Fails closed (null) when the worktree cannot be read.
+ */
+export async function resumeGitIntegration(record: GitIntegrationRecord, at: string = new Date().toISOString()): Promise<GitIntegrationRecord | null> {
+  const next: GitIntegrationRecord = structuredClone(record);
+  next.paused = false;
+  next.takenOverByPerson = false;
+  next.pauseReason = null;
+  next.updatedAt = at;
+  const cwd = next.worktreePath;
+  if (!cwd) {
+    next.pendingAction = null;
+    return next;
+  }
+  const head = await resolveCommitOid(cwd, 'HEAD');
+  const mergeHead = await mergeHeadOf(cwd);
+  if (!head || mergeHead === undefined) return null;
+  if (head !== next.headOid) next.verifiedIntegrationOid = null;
+  next.headOid = head;
+  if (mergeHead) {
+    const pending = next.pendingAction;
+    next.pendingAction = {
+      operationId: pending?.operationId ?? randomUUID().replace(/-/g, '').slice(0, 16), kind: 'merge',
+      expectedSourceOid: pending?.expectedSourceOid ?? mergeHead, expectedTargetOid: pending?.expectedTargetOid ?? null,
+      headOid: head, mergeHeadOid: mergeHead, startedAt: pending?.startedAt ?? at,
+      ...(pending?.sourceAgentId ? { sourceAgentId: pending.sourceAgentId } : {}),
+      ...(pending?.branch ? { branch: pending.branch } : {}),
+    };
+    next.conflictFiles = (await unmergedPaths(cwd)) ?? next.conflictFiles;
+  } else {
+    next.pendingAction = null;
+    next.conflictFiles = [];
+  }
+  return next;
+}
+
+/** Settles a sub-agent's own pending commit / push from Git state; null clears it, the same object keeps it. */
+export async function reconcileActorPending(pending: GitPendingAction, repoRootPath: string): Promise<GitPendingAction | null> {
+  if (pending.kind === 'commit') {
+    if (!pending.branch || !pending.headOid) return pending;
+    const tip = (await resolveBranchRefOid(repoRootPath, pending.branch))?.toLowerCase() ?? null;
+    if (!tip) return pending;
+    if (tip === pending.headOid) return null;
+    const parents = await parentsOf(repoRootPath, tip);
+    if (!parents || parents.length !== 1 || parents[0] !== pending.headOid) return pending;
+    if (pending.paths === undefined) return null; // Pending records written before path tracking.
+    const expected = new Set(pending.paths.map((p) => validateRepoRelativePath(p, repoRootPath)));
+    if (expected.has(null)) return pending;
+    const changed = await runGitCommand(['-c', 'core.quotePath=false', 'diff-tree', '--no-commit-id', '--name-only', '--no-renames', '-r', '-z', tip], { cwd: repoRootPath, readOnly: true }).catch(() => null);
+    if (!changed || changed.exitCode !== 0 || changed.truncated) return pending;
+    const files = changed.stdout.split('\0').filter(Boolean);
+    return files.length === expected.size && files.every((p) => expected.has(p)) ? null : pending;
+  }
+  if (pending.kind === 'push') {
+    if (!pending.remote || !pending.destinationRef || !pending.expectedSourceOid) return pending;
+    const remoteOid = await remoteBranchOid(repoRootPath, pending.remote, pending.destinationRef, 15_000);
+    return remoteOid === undefined ? pending : null;
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------- engine
+
+export class GitDeliveryEngine {
+  constructor(private readonly ports: GitDeliveryPorts) {}
+
+  private now(): string {
+    return this.ports.now?.() ?? new Date().toISOString();
+  }
+
+  private newId(): string {
+    return this.ports.newId?.() ?? randomUUID().replace(/-/g, '').slice(0, 16);
+  }
+
+  async run(tool: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+    switch (tool) {
+      case 'GitCommit': return this.commit(args);
+      case 'GitPush': return this.push(args);
+      case 'GitMergePreview': return this.preview(args);
+      case 'GitMerge': return this.merge(args);
+      case 'GitCleanup': return this.cleanup(args);
+      default: refuse('not_found', `未知的 Git 工具：${tool}`);
+    }
+  }
+
+  private mutable(scope: GitDeliveryScope, tool: string): void {
+    if (scope.readOnly) refuse('state_read_only', `快照来自更新版本，只能查看；${tool} 已被拒绝。`);
+  }
+
+  private async persist(write: () => Promise<void>): Promise<void> {
+    try {
+      await write();
+    } catch (error) {
+      refuse('operation_rejected', `无法持久化 Git 操作记录，已拒绝执行：${error instanceof Error ? error.message : String(error)}`, { reason: 'persist_failed' });
+    }
+  }
+
+  private coordinator(actor: GitDeliveryActor, tool: string): void {
+    if (!COORDINATOR_ROLES.has(actor.role)) refuse('permission_denied', `${tool} 只有协调者可以调用。`);
+  }
+
+  private activeIntegration(scope: GitDeliveryScope): GitIntegrationRecord {
+    const record = scope.integration;
+    if (!record || !record.worktreePath) refuse('operation_rejected', '还没有整合工作树：先调用 GitMerge(action="prepare")。', { reason: 'no_integration' });
+    if (record.takenOverByPerson || record.paused) {
+      refuse('operation_rejected', `整合已暂停（${record.takenOverByPerson ? '人已接管' : record.pauseReason ?? '已暂停'}），等人恢复后再继续。`, {
+        reason: 'integration_paused', pauseReason: record.pauseReason, takenOverByPerson: record.takenOverByPerson,
+      });
+    }
+    return record;
+  }
+
+  // GitCommit ----------------------------------------------------------------------------------
+
+  private async commit(args: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const scope = this.ports.scope();
+    let actor = this.ports.actor();
+    if (!WRITER_ROLES.has(actor.role)) refuse('permission_denied', 'GitCommit 只供在自己 worktree 中工作的子 Agent 使用。');
+    if (actor.integrationId) refuse('permission_denied', '临时整合 Agent 不提交：解决冲突后停下，由协调者 GitMerge(action="continue") 完成合并。');
+    if (args.amend !== undefined || args.noVerify !== undefined || args.gitArgs !== undefined) refuse('invalid_argument', 'GitCommit 不接受 amend、noVerify 或任意 Git 参数。');
+    this.mutable(scope, 'GitCommit');
+    if (!actor.worktreePath || !actor.branch || !actor.ownsBranch) refuse('operation_rejected', `@${actor.label} 没有自己的 worktree 分支，不能受控提交。`);
+    if (!actor.baseline) refuse('operation_rejected', `@${actor.label} 没有分配时的工作树基线（旧记录或基线未建立），不能受控提交；改动保留给人审阅。`, { reason: 'baseline_missing' });
+    const { access } = await accessFor(scope, actor, actor.worktreePath);
+    if (!access.can.commit) deniedBy(access, 'GitCommit ');
+    if (actor.pendingAction) {
+      const settled = await reconcileActorPending(actor.pendingAction, actor.worktreePath);
+      if (settled) refuse('operation_rejected', '上一次托管 Git 操作结果未知，请先核对后再提交。', { reason: 'unknown_outcome', pendingAction: settled });
+      await this.persist(() => this.ports.saveActorPending(null));
+      actor = this.ports.actor();
+    }
+    const paths = Array.isArray(args.paths) ? args.paths : [];
+    const expectedHeadOid = requireOid(args.expectedHeadOid, 'expectedHeadOid');
+    const message = typeof args.message === 'string' ? args.message : '';
+    const expectedBlobs = args.expectedBlobs && typeof args.expectedBlobs === 'object' ? args.expectedBlobs as Record<string, string | null> : undefined;
+    const pending: GitPendingAction = {
+      operationId: this.newId(), kind: 'commit', expectedSourceOid: null, expectedTargetOid: null, headOid: expectedHeadOid,
+      mergeHeadOid: null, startedAt: this.now(), branch: actor.branch, worktreePath: actor.worktreePath,
+      paths: [...paths] as string[],
+    };
+    await this.persist(() => this.ports.saveActorPending(pending));
+    const result = await controlledGitCommit({
+      worktreePath: actor.worktreePath!, baseline: actor.baseline!, expectedBranch: actor.branch!, expectedHeadOid,
+      paths: paths as string[], message, assertWriter: () => this.ports.assertWriter(), ...(expectedBlobs ? { expectedBlobs } : {}),
+    });
+    // A post-commit verification failure is not proof that the branch is safe to push or clean.
+    if (result.ok || (result.code !== 'unknown' && result.code !== 'verify_failed')) await this.persist(() => this.ports.saveActorPending(null));
+    return { ...result, effective: access.effective };
+  }
+
+  // GitPush ------------------------------------------------------------------------------------
+
+  private async push(args: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const scope = this.ports.scope();
+    const actor = this.ports.actor();
+    if (actor.integrationId) refuse('permission_denied', '临时整合 Agent 不推送。');
+    if (!WRITER_ROLES.has(actor.role) && !COORDINATOR_ROLES.has(actor.role)) refuse('permission_denied', `${actor.role} 不能推送。`);
+    if (args.force !== undefined || args.delete !== undefined || args.gitArgs !== undefined) refuse('invalid_argument', 'GitPush 不接受 force、delete 或任意 Git 参数。');
+    this.mutable(scope, 'GitPush');
+    const sourceOid = requireOid(args.sourceOid, 'sourceOid');
+    const remote = arg(args, 'remote') ?? '';
+    const destination = shortBranchName(arg(args, 'targetRef'));
+    if (!destination) refuse('invalid_argument', 'targetRef 必须是分支名。');
+    const coordinator = COORDINATOR_ROLES.has(actor.role);
+    let cwd: string;
+    let mode: 'member' | 'delivery' = 'member';
+    let ownBranch: string | null;
+    let record: GitIntegrationRecord | null = null;
+    if (coordinator) {
+      record = this.activeIntegration(scope);
+      if (record.pendingAction) refuse('operation_rejected', `整合有未完成的 ${record.pendingAction.kind}，先完成或中止。`);
+      cwd = record.repoRootPath;
+      const deliveryTarget = shortBranchName(record.targetRef);
+      if (destination === record.integrationBranch) {
+        ownBranch = record.integrationBranch;
+        if (sourceOid !== record.headOid) refuse('operation_rejected', 'sourceOid 不是整合分支当前 HEAD。');
+      } else if (destination === deliveryTarget) {
+        mode = 'delivery';
+        ownBranch = null;
+        if (!record.finalizedOid || sourceOid !== record.finalizedOid) refuse('operation_rejected', '只能推送已经 finalize 的交付目标提交。');
+      } else {
+        refuse('permission_denied', '协调者只能推送整合分支或交付目标。');
+      }
+    } else {
+      if (!actor.worktreePath || !actor.branch || !actor.ownsBranch) refuse('operation_rejected', `@${actor.label} 没有自己的分支，不能推送。`);
+      if (actor.pendingAction) {
+        const settled = await reconcileActorPending(actor.pendingAction, actor.worktreePath);
+        if (settled) refuse('operation_rejected', '上一次托管 Git 操作结果未知，请先核对后再推送。', { reason: 'unknown_outcome' });
+        await this.persist(() => this.ports.saveActorPending(null));
+      }
+      cwd = actor.worktreePath;
+      ownBranch = actor.branch;
+    }
+    const tipBranch = mode === 'delivery' ? destination : ownBranch!;
+    const tip = (await resolveBranchRefOid(cwd, tipBranch))?.toLowerCase() ?? null;
+    if (tip !== sourceOid) refuse('operation_rejected', `sourceOid 不是 ${tipBranch} 的当前提交，请重新核对。`, { reason: 'stale_oid' });
+    const { access } = await accessFor(scope, actor, cwd);
+    const check = validatePushDestination({
+      mode, access, config: scope.config, remote, destination,
+      repoDefaultBranch: await resolveRemoteDefaultBranch(cwd, remote),
+      ownBranch, deliveryTarget: record ? shortBranchName(record.targetRef) : scope.deliveryTarget,
+    });
+    if (!check.ok) {
+      if (check.code === 'not_permitted') deniedBy(access, 'GitPush ');
+      refuse('operation_rejected', check.error, { reason: check.code });
+    }
+    const identity = await readRemoteIdentity(cwd, check.remote);
+    if (!identity) refuse('operation_rejected', '远程不存在或有多个推送地址，请在终端核对。', { reason: 'remote_unconfirmed' });
+    const pending: GitPendingAction = {
+      operationId: this.newId(), kind: 'push', expectedSourceOid: sourceOid, expectedTargetOid: null, headOid: sourceOid,
+      mergeHeadOid: null, startedAt: this.now(), remote: check.remote, destinationRef: check.destinationRef, branch: tipBranch,
+    };
+    if (record) {
+      const rec = record;
+      await this.persist(() => this.ports.saveIntegration({ ...rec, remoteIdentity: identity, pendingAction: pending, updatedAt: this.now() }));
+    } else {
+      await this.persist(() => this.ports.saveActorPending(pending));
+    }
+    const result = await pushPinnedCommit({ cwd, remote: check.remote, sourceOid, destinationRef: check.destinationRef });
+    if (record) {
+      const latest = this.ports.scope().integration ?? record;
+      const next: GitIntegrationRecord = { ...latest, remoteIdentity: identity, updatedAt: this.now() };
+      if (result.ok) {
+        next.pendingAction = null;
+        if (mode === 'delivery') next.sources = next.sources.map((s) => (s.status === 'merged_target' ? { ...s, status: 'pushed', updatedAt: this.now() } : s));
+      } else if (result.status === 'unknown') {
+        next.paused = true;
+        next.pauseReason = 'unknown_outcome';
+      } else {
+        next.pendingAction = null;
+      }
+      await this.persist(() => this.ports.saveIntegration(next));
+    } else if (result.status !== 'unknown') {
+      await this.persist(() => this.ports.saveActorPending(null));
+    }
+    return { ...result, remote: identity.name, destinationRef: check.destinationRef, sourceOid, effective: access.effective };
+  }
+
+  // GitMergePreview ----------------------------------------------------------------------------
+
+  private async preview(args: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const scope = this.ports.scope();
+    const actor = this.ports.actor();
+    this.coordinator(actor, 'GitMergePreview');
+    const cwd = scope.repoRootPath;
+    if (!cwd) refuse('operation_rejected', '没有绑定仓库。');
+    const { access } = await accessFor(scope, actor, cwd);
+    if (!access.can.preview) deniedBy(access, 'GitMergePreview ');
+    const targetRef = arg(args, 'targetRef') ?? scope.integration?.targetRef ?? scope.deliveryTarget;
+    if (!targetRef) refuse('invalid_argument', '需要 targetRef（没有配置交付目标）。');
+    const refs = Array.isArray(args.sources) ? args.sources.map(String).slice(0, 20) : [];
+    if (!refs.length) refuse('invalid_argument', 'sources 不能为空。');
+    const sources = refs.map((ref) => {
+      const source = this.ports.resolveSource(ref);
+      if (!source) refuse('not_found', `找不到 Agent：${ref}`);
+      return source;
+    });
+    const results = [];
+    for (const source of sources) {
+      const [comparison, preview] = await Promise.all([
+        compareBranches({ cwd, sourceRef: source.branch, targetRef, sourceWorktreePath: source.worktreePath }),
+        previewGitMerge({ cwd, sourceRef: source.branch, targetRef }),
+      ]);
+      results.push({
+        agent: source.label, agentId: source.agentId, branch: source.branch,
+        ...(comparison.ok ? {
+          sourceOid: comparison.sourceOid, targetOid: comparison.targetOid, mergeBase: comparison.mergeBase,
+          uniqueCommits: comparison.uniqueCommits.slice(0, 50), uniqueCommitCount: comparison.uniqueCommits.length,
+          outcomeFiles: comparison.outcomeFiles.slice(0, 200), outcomeFileCount: comparison.outcomeFiles.length,
+          uncommitted: comparison.uncommitted ? comparison.uncommitted.slice(0, 100).map((e) => e.path) : null,
+        } : { compareError: comparison.error }),
+        preview: preview.ok ? { status: preview.status, conflictFiles: preview.conflictFiles, ...(preview.reason ? { reason: preview.reason } : {}) } : { status: 'unknown', error: preview.error },
+      });
+    }
+    const overlaps = await overlapHints({ cwd, targetRef, sourceRefs: sources.map((s) => s.branch) });
+    return { targetRef, sources: results, overlaps: overlaps.ok ? overlaps.overlaps.slice(0, 200) : [], effective: access.effective };
+  }
+
+  // GitMerge -----------------------------------------------------------------------------------
+
+  private async merge(args: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const scope = this.ports.scope();
+    const actor = this.ports.actor();
+    this.coordinator(actor, 'GitMerge');
+    const action = arg(args, 'action') as GitMergeAction | null;
+    if (!action || !(GIT_MERGE_ACTIONS as readonly string[]).includes(action)) refuse('invalid_argument', `未知的 GitMerge action：${String(args.action)}`);
+    this.mutable(scope, 'GitMerge');
+    const cwd = scope.repoRootPath;
+    if (!cwd) refuse('operation_rejected', '没有绑定仓库。');
+    const { access, repoIdentity } = await accessFor(scope, actor, cwd);
+    if (action === 'finalize' ? !access.can.finalizeTarget : !access.can.integrate) deniedBy(access, `GitMerge(${action}) `);
+    switch (action) {
+      case 'prepare': return this.prepare(scope, args, cwd, repoIdentity ?? '', access);
+      case 'merge': return this.mergeSource(scope, args, access);
+      case 'continue': return this.continueMerge(scope, args, access);
+      case 'abort': return this.abortMerge(scope, access);
+      case 'finalize': return this.finalize(scope, args, access);
+    }
+  }
+
+  private async prepare(scope: GitDeliveryScope, args: Record<string, unknown>, cwd: string, repoIdentity: string, access: GitDeliveryAccess): Promise<Record<string, unknown>> {
+    const existing = scope.integration;
+    if (existing && (existing.paused || existing.takenOverByPerson)) this.activeIntegration(scope);
+    if (existing?.pendingAction) refuse('operation_rejected', `整合有未完成的 ${existing.pendingAction.kind}，先完成或中止。`);
+    const reuse = existing && !existing.finalizedOid ? existing : null;
+    const targetRef = shortBranchName(arg(args, 'targetRef') ?? reuse?.targetRef ?? scope.deliveryTarget);
+    if (!targetRef) refuse('invalid_argument', '需要 targetRef（没有配置交付目标）。');
+    if (reuse && shortBranchName(reuse.targetRef) !== targetRef) refuse('operation_rejected', `已有面向 ${reuse.targetRef} 的整合；先 finalize 或清理后再换目标。`);
+    const targetOid = reuse?.targetOid || await resolveCommitOid(cwd, targetRef);
+    if (!targetOid) refuse('operation_rejected', `目标分支 ${targetRef} 不存在。`);
+    const id = reuse?.id ?? this.newId();
+    const branch = integrationBranchName(id)!;
+    const draft: GitIntegrationRecord = reuse ?? {
+      id, repoIdentity, repoRootPath: cwd, integrationBranch: branch, worktreePath: null, targetRef, targetOid,
+      remoteIdentity: null, sources: [], ceilingSnapshot: access.effective, headOid: null, conflictFiles: [], verifiedIntegrationOid: null,
+      finalizedOid: null, paused: false, takenOverByPerson: false, pauseReason: null, pendingAction: null, createdAt: this.now(), updatedAt: this.now(),
+    };
+    await this.persist(() => this.ports.saveIntegration(draft));
+    const result = await prepareIntegrationWorktree({ cwd, integrationId: id, worktreePath: draft.worktreePath, targetRef, targetOid });
+    if (!result.ok) {
+      if (!reuse) await this.persist(() => this.ports.saveIntegration(existing ?? null));
+      return { ...result };
+    }
+    const next: GitIntegrationRecord = {
+      ...draft, worktreePath: result.worktreePath, headOid: draft.headOid ?? result.headOid, repoIdentity: result.repoIdentity,
+      ceilingSnapshot: access.effective, updatedAt: this.now(),
+    };
+    if (reuse && reuse.headOid !== result.headOid) next.headOid = result.headOid;
+    await this.persist(() => this.ports.saveIntegration(next));
+    return {
+      ok: true, status: result.status, integrationId: id, branch, worktreePath: result.worktreePath, headOid: next.headOid, targetRef, targetOid,
+      note: '整合在独立工作树里进行，主检出不受影响。接着用 GitMerge(action="merge", source=...) 逐个合入。',
+    };
+  }
+
+  private upsertSource(record: GitIntegrationRecord, source: GitDeliverySource, commitOid: string, status: GitIntegrationSourceStatus): void {
+    const at = this.now();
+    const found = record.sources.find((s) => s.agentId === source.agentId);
+    if (found) Object.assign(found, { branch: source.branch, label: source.label, expectedCommitOid: commitOid, status, updatedAt: at });
+    else record.sources.push({ agentId: source.agentId, label: source.label, branch: source.branch, expectedCommitOid: commitOid, status, updatedAt: at });
+  }
+
+  private async mergeSource(scope: GitDeliveryScope, args: Record<string, unknown>, access: GitDeliveryAccess): Promise<Record<string, unknown>> {
+    const record = this.activeIntegration(scope);
+    if (record.pendingAction) refuse('operation_rejected', `整合有未完成的 ${record.pendingAction.kind}（冲突需 continue 或 abort）。`, { reason: 'merge_in_progress', conflictFiles: record.conflictFiles });
+    if (!record.headOid) refuse('operation_rejected', '整合 HEAD 未知，请重新 prepare。');
+    const ref = arg(args, 'source');
+    const source = ref ? this.ports.resolveSource(ref) : null;
+    if (!source) refuse('not_found', `找不到要合入的 Agent：${ref ?? '(未指定)'}`);
+    const tip = (await resolveBranchRefOid(record.repoRootPath, source.branch))?.toLowerCase() ?? null;
+    if (!tip) refuse('operation_rejected', `分支 ${source.branch} 不存在。`);
+    if (args.expectedSourceOid !== undefined && requireOid(args.expectedSourceOid, 'expectedSourceOid') !== tip) {
+      refuse('operation_rejected', `@${source.label} 的分支已移动，请重新预览。`, { reason: 'stale_oid', sourceOid: tip });
+    }
+    const strategy = (['auto', 'no-ff', 'ff-only'] as const).find((s) => s === args.strategy) ?? 'auto';
+    const pending: GitPendingAction = {
+      operationId: this.newId(), kind: 'merge', expectedSourceOid: tip, expectedTargetOid: record.targetOid, headOid: record.headOid,
+      mergeHeadOid: null, startedAt: this.now(), sourceAgentId: source.agentId, branch: source.branch,
+    };
+    const staged = structuredClone(record);
+    staged.pendingAction = pending;
+    this.upsertSource(staged, source, tip, 'pending');
+    staged.updatedAt = this.now();
+    await this.persist(() => this.ports.saveIntegration(staged));
+    const result = await mergeIntoIntegration({
+      cwd: record.repoRootPath, integrationId: record.id, worktreePath: record.worktreePath, operationId: pending.operationId,
+      expectedHeadOid: record.headOid, sourceOid: tip, sourceRef: source.branch, strategy: strategy as MergeStrategy,
+    });
+    const next = structuredClone(staged);
+    next.updatedAt = this.now();
+    if (result.ok) {
+      next.headOid = result.headOid;
+      next.pendingAction = null;
+      next.conflictFiles = [];
+      next.verifiedIntegrationOid = null;
+      this.upsertSource(next, source, tip, 'in_integration');
+    } else if (result.status === 'conflict' || (result.status === 'hook_failed' && result.mergeHeadOid)) {
+      next.pendingAction = { ...pending, mergeHeadOid: result.mergeHeadOid ?? null };
+      next.conflictFiles = 'conflictFiles' in result ? result.conflictFiles : [];
+    } else if (result.status === 'unknown') {
+      next.paused = true;
+      next.pauseReason = 'unknown_outcome';
+    } else {
+      next.pendingAction = null;
+    }
+    await this.persist(() => this.ports.saveIntegration(next));
+    return {
+      ...result, integrationId: record.id, source: source.label, sourceOid: tip, effective: access.effective,
+      ...(next.pendingAction ? { note: '合并停在冲突上。可派一个临时整合 Agent 在整合工作树里解决冲突（Workstream: SpawnAgent integration=true；Swarm: swarm add workspace="integration"），让它停下后再 GitMerge(action="continue", resolvedFiles) 或 abort。' } : {}),
+    };
+  }
+
+  private assertNoIntegrationWriter(record: GitIntegrationRecord): void {
+    if (this.ports.integrationWritersLive(record.id)) {
+      refuse('operation_rejected', '临时整合 Agent 仍在运行或还没确认退出；先让它结束（归档 / kill）再继续。', { reason: 'writer_still_running' });
+    }
+  }
+
+  private async continueMerge(scope: GitDeliveryScope, args: Record<string, unknown>, access: GitDeliveryAccess): Promise<Record<string, unknown>> {
+    const record = this.activeIntegration(scope);
+    const pending = record.pendingAction;
+    if (!pending || pending.kind !== 'merge' || !pending.mergeHeadOid || !pending.headOid) refuse('operation_rejected', '没有等待继续的冲突合并。', { reason: 'no_merge_in_progress' });
+    this.assertNoIntegrationWriter(record);
+    const resolvedFiles = Array.isArray(args.resolvedFiles) ? args.resolvedFiles.map(String) : [];
+    const staged: GitIntegrationRecord = { ...record, pendingAction: { ...pending, kind: 'continue' }, updatedAt: this.now() };
+    await this.persist(() => this.ports.saveIntegration(staged));
+    const result = await continueIntegrationMerge({
+      cwd: record.repoRootPath, integrationId: record.id, worktreePath: record.worktreePath, operationId: pending.operationId,
+      expectedHeadOid: pending.headOid, expectedMergeHeadOid: pending.mergeHeadOid, resolvedFiles,
+    });
+    const next = structuredClone(staged);
+    next.updatedAt = this.now();
+    if (result.ok) {
+      next.headOid = result.headOid;
+      next.pendingAction = null;
+      next.conflictFiles = [];
+      next.verifiedIntegrationOid = null;
+      const source = next.sources.find((s) => s.agentId === pending.sourceAgentId);
+      if (source) { source.status = 'in_integration'; source.updatedAt = this.now(); }
+    } else if (result.status === 'unknown') {
+      next.paused = true;
+      next.pauseReason = 'unknown_outcome';
+    } else if (result.status === 'no_merge_in_progress') {
+      next.pendingAction = null;
+      next.conflictFiles = [];
+    } else {
+      next.pendingAction = pending;
+    }
+    await this.persist(() => this.ports.saveIntegration(next));
+    return { ...result, integrationId: record.id, effective: access.effective };
+  }
+
+  private async abortMerge(scope: GitDeliveryScope, access: GitDeliveryAccess): Promise<Record<string, unknown>> {
+    const record = this.activeIntegration(scope);
+    const pending = record.pendingAction;
+    if (!pending || pending.kind !== 'merge' || !pending.mergeHeadOid || !pending.headOid) refuse('operation_rejected', '没有可中止的冲突合并。', { reason: 'no_merge_in_progress' });
+    this.assertNoIntegrationWriter(record);
+    const staged: GitIntegrationRecord = { ...record, pendingAction: { ...pending, kind: 'abort' }, updatedAt: this.now() };
+    await this.persist(() => this.ports.saveIntegration(staged));
+    const result = await abortIntegrationMerge({
+      cwd: record.repoRootPath, integrationId: record.id, worktreePath: record.worktreePath, operationId: pending.operationId,
+      expectedHeadOid: pending.headOid, expectedMergeHeadOid: pending.mergeHeadOid,
+    });
+    const next = structuredClone(staged);
+    next.updatedAt = this.now();
+    if (result.ok) {
+      next.pendingAction = null;
+      next.conflictFiles = [];
+      next.headOid = result.headOid;
+    } else if (result.status === 'unknown') {
+      next.paused = true;
+      next.pauseReason = 'unknown_outcome';
+    } else {
+      next.pendingAction = pending;
+    }
+    await this.persist(() => this.ports.saveIntegration(next));
+    return { ...result, integrationId: record.id, effective: access.effective };
+  }
+
+  private async finalize(scope: GitDeliveryScope, args: Record<string, unknown>, access: GitDeliveryAccess): Promise<Record<string, unknown>> {
+    const record = this.activeIntegration(scope);
+    if (record.pendingAction) refuse('operation_rejected', `整合有未完成的 ${record.pendingAction.kind}，先完成或中止。`);
+    this.assertNoIntegrationWriter(record);
+    const verifiedOid = requireOid(args.verifiedOid, 'verifiedOid');
+    if (!record.headOid || verifiedOid !== record.headOid) refuse('operation_rejected', 'verifiedOid 不是整合分支当前 HEAD；请在当前 HEAD 上重新验证。', { reason: 'not_verified_head', headOid: record.headOid });
+    const target = shortBranchName(record.targetRef);
+    if (!target || !scope.config?.allowedTargetBranches.includes(target)) refuse('permission_denied', `${record.targetRef} 不是人授权的交付目标分支。`);
+    if (scope.config.protectedBranches.includes(target)) refuse('permission_denied', `${target} 是受保护分支，托管交付不会写入。`);
+    const expectedTargetOid = args.expectedTargetOid !== undefined ? requireOid(args.expectedTargetOid, 'expectedTargetOid') : record.targetOid;
+    const pending: GitPendingAction = {
+      operationId: this.newId(), kind: 'finalize', expectedSourceOid: verifiedOid, expectedTargetOid, headOid: verifiedOid,
+      mergeHeadOid: null, startedAt: this.now(), branch: target,
+    };
+    const staged: GitIntegrationRecord = { ...record, verifiedIntegrationOid: verifiedOid, pendingAction: pending, updatedAt: this.now() };
+    await this.persist(() => this.ports.saveIntegration(staged));
+    const result = await finalizeIntegrationTarget({
+      cwd: record.repoRootPath, integrationId: record.id, worktreePath: record.worktreePath, verifiedHeadOid: verifiedOid,
+      targetBranch: target, expectedTargetOid, isWorktreeBusy: (path) => this.ports.isWorktreeBusy(path),
+    });
+    const next = structuredClone(staged);
+    next.updatedAt = this.now();
+    if (result.ok) {
+      next.pendingAction = null;
+      next.finalizedOid = result.targetOid;
+      next.targetOid = result.targetOid;
+      next.sources = next.sources.map((s) => (s.status === 'in_integration' ? { ...s, status: 'merged_target', updatedAt: this.now() } : s));
+    } else if (result.status === 'unknown') {
+      next.paused = true;
+      next.pauseReason = 'unknown_outcome';
+    } else {
+      next.pendingAction = null;
+    }
+    await this.persist(() => this.ports.saveIntegration(next));
+    return { ...result, integrationId: record.id, targetRef: record.targetRef, effective: access.effective };
+  }
+
+  // GitCleanup ---------------------------------------------------------------------------------
+
+  private async cleanup(args: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const scope = this.ports.scope();
+    const actor = this.ports.actor();
+    this.coordinator(actor, 'GitCleanup');
+    if (args.force !== undefined) refuse('invalid_argument', 'GitCleanup 从不强制删除；强制清理只能由人在界面上操作。');
+    this.mutable(scope, 'GitCleanup');
+    const cwd = scope.repoRootPath;
+    if (!cwd) refuse('operation_rejected', '没有绑定仓库。');
+    const { access } = await accessFor(scope, actor, cwd);
+    if (!access.can.cleanup) deniedBy(access, 'GitCleanup ');
+    if (args.target !== 'integration') {
+      const ref = arg(args, 'agent');
+      if (!ref) refuse('invalid_argument', 'GitCleanup 需要 agent，或 target="integration"。');
+      return { ...(await this.ports.cleanupAgent(ref)), effective: access.effective };
+    }
+    const record = this.activeIntegration(scope);
+    if (record.pendingAction) refuse('operation_rejected', `整合有未完成的 ${record.pendingAction.kind}，不能清理。`);
+    this.assertNoIntegrationWriter(record);
+    const busy = await this.ports.isWorktreeBusy(record.worktreePath!).catch(() => true);
+    const result = await cleanupAgentWorktree({
+      repoPath: record.repoRootPath, expectedRepoIdentity: record.repoIdentity || null, worktreePath: record.worktreePath!,
+      branch: record.integrationBranch, ownsWorktree: true, ownsBranch: true, deliveryTarget: { ref: record.targetRef },
+      activity: { users: busy, terminals: busy, setup: false, gitWrite: false, paused: false },
+    });
+    if (!result.ok) return { ...result, integrationId: record.id };
+    if (result.worktreeRemoved) {
+      const done = result.branchDeleted && !!record.finalizedOid;
+      await this.persist(() => this.ports.saveIntegration(done ? null : { ...record, worktreePath: null, updatedAt: this.now() }));
+    }
+    return {
+      ok: true, integrationId: record.id, worktreeRemoved: result.worktreeRemoved, branchDeleted: result.branchDeleted,
+      kept: result.kept, effective: access.effective,
+    };
+  }
+}
+
+/**
+ * Isolation verified per driver / platform / launch mode (git-workflow-2 §2.1). Empty until a mode
+ * has been measured: unverified writers keep `keep-changes` and their existing task abilities. Hosts
+ * may inject measured capabilities (tests and future verified modes).
+ */
+export const VERIFIED_DRIVER_ISOLATION: Readonly<Record<string, DriverIsolationCapability>> = {};
+
+export function driverIsolationFor(cliId: string, platform: NodeJS.Platform = process.platform): DriverIsolationCapability | null {
+  return VERIFIED_DRIVER_ISOLATION[`${cliId}:${platform}`] ?? VERIFIED_DRIVER_ISOLATION[cliId] ?? null;
+}
