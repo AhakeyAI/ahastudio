@@ -47,6 +47,13 @@ A higher-level workspace for multi-task, long-lived engineering flows backed by 
 - **Unified Diff Renderer**: Right-panel `Changes`, in-session diff blocks, and member worktree diffs all share `UnifiedDiffView`, with one-click delivery of diff review context to conversations, the Orchestrator, or terminal panes.
 - **Workspace Navigation**: Integrated file tree, Git changes, Worktrees panel, and a global `Ctrl/Cmd+K` Quick Jump palette.
 
+#### Commit and sync in Changes
+
+- Stage the files you want to commit. With a partial selection, Commit uses the index only. Drafts and Amend are kept separately per worktree and branch in the current window.
+- AI generation uses the selected Codex or Claude Code CLI quota. It sends a redacted staged patch and up to five recent commit subjects, with a summary and truncation for large patches. Review staged content for sensitive data first. The result only fills the draft.
+- Open the cloud menu to fetch, pull (fast-forward only), or push. Publish sets upstream after the initial push. Choose a remote if ambiguous. The branch menu only deletes local branches already contained in the current branch and unused by other worktrees.
+- Send a failure summary to the selected conversation or Orchestrator for repair. Direct keeps its existing permissions. Only host operations participate in the workbench locks. Recheck state after external terminal or native agent commands.
+
 #### Automatic worktree setup
 
 Use the wrench in Worktrees to save a non-interactive command such as `npm ci` for this repository on this machine. Clear and save to disable. Manual, CLI, Workstream and Swarm creation wait for setup in the new directory before launch. Existing worktrees and handoffs skip it. Confirm the first run, a changed starting commit or a newly saved command. Only trust reviewed code. Commands run as your user via cmd on Windows or /bin/sh elsewhere.

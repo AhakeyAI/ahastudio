@@ -226,6 +226,7 @@ export interface AgentSessionManagerDependencies {
   onSwarmCoordinatorIdle?: (sessionId: string) => void;
   /** A Swarm coordinator or Workstream Orchestrator session became idle and can take a system turn (see `wakeSession`). */
   onSessionIdle?: (sessionId: string) => void;
+  onGitRefresh?: (cwd: string) => void;
   /** Orchestrator rules for a Workstream conversation; without it Workstream binding is unavailable. */
   workstreamInstructions?: (sessionId: string, workstreamId: string) => string;
   /** Whether Workstreams are on now; off ignores Workstream roles so stored sessions fall back to plain S2. */
@@ -1696,6 +1697,7 @@ export class AgentSessionManager {
       },
       onTurnCompleted: (_turnKey, result) => {
         if (!current()) return;
+        this.deps.onGitRefresh?.(info.cwd);
         this.cancelRequests(session, 'Turn ended');
         if (session.driver?.sessionId && session.driver.sessionId !== info.providerSessionId) {
           info.providerSessionId = session.driver.sessionId;
