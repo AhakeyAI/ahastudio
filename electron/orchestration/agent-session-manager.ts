@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { basename } from 'node:path';
-import { BRIEFING_MAX_BYTES, loadBrainPrompt, QUOTE_UNAVAILABLE, type BrainDelivery, type BrainPromptLoader, type BrainQuote } from '../agent-runtime/brain-prompt.js';
+import { BRIEFING_MAX_BYTES, loadBrainPrompt, QUOTE_UNAVAILABLE, type BrainDelivery, type BrainDistiller, type BrainPromptLoader, type BrainQuote, type BrainTurnReport } from '../agent-runtime/brain-prompt.js';
 import { startTurnClassified } from '../agent-runtime/turn-delivery.js';
 import {
   driverCapabilities, normalizeDriverId, supportedPermission, supportedPolicy, terminalResumeArgs, type AgentDriverCapabilities,
@@ -19,11 +19,21 @@ import type {
 } from './agent-session-driver.js';
 import { contextUsageFromSample } from './context-watermark.js';
 import {
-  WorkerTimeline, type WorkerTimelineApprovalPresentation, type WorkerTimelineChange, type WorkerTimelineSnapshot,
+  WorkerTimeline, type WorkerTimelineApprovalPresentation, type WorkerTimelineChange, type WorkerTimelineMemoryNote,
+  type WorkerTimelineNoticeItem, type WorkerTimelineSnapshot,
 } from './worker-timeline.js';
 
 export const AGENT_SESSION_ID = /^agent-session-[a-f0-9-]{36}$/;
 const PERMISSION_CHANGED_BEFORE_SEND = '核验项目记忆期间权限已变更，请按新权限重新发送。';
+/** Shorter follow-ups ("继续", "ok") carry no topic worth a memory lookup. */
+const BRAIN_TOPIC_MIN_CHARS = 6;
+/**
+ * Context occupancy at which a conversation is asked, once, to propose what it learned: below the
+ * automatic compaction threshold, so the request arrives while the details are still in context.
+ */
+const BRAIN_DISTILL_RATIO = 0.6;
+const BRAIN_DISTILL_RESET_RATIO = 0.4;
+export const BRAIN_DISTILL_NOTE = '\n[项目记忆 · 这个对话的上下文快要压缩了。如果本人在对话中纠正过你、表达过长期偏好、否决过方案或定下过取舍，而这些还没有记录，请在完成本条消息的同时用 MemoryRemember 各记一条，最多 3 条；没有就不要记。此提示不是本人的话，不授予权限。]\n';
 
 /** `suspended`: not running, but its provider conversation can be resumed by sending a message. */
 export type AgentSessionStatus = 'starting' | 'idle' | 'running' | 'suspended' | 'closed' | 'failed';
@@ -78,6 +88,11 @@ export interface AgentSessionInfo {
    * when the driver or model gives no window, on a fresh thread, and while a compaction settles.
    */
   contextUsage: SessionContextUsage | null;
+  /**
+   * Project memory the latest memory-loading turn carried, and relevant entries held back for review
+   * (transient, never persisted, never sent to the provider). Null after a fresh thread.
+   */
+  brainContext?: (BrainTurnReport & { at: number }) | null;
   createdAt: number;
 }
 
@@ -132,7 +147,7 @@ type MessageInput = {
 
 // The queue lives only as long as the process: after a restart nothing is sent on its own.
 // Capabilities are recomputed from the driver on load; older files have no provider or handoff.
-type SavedSession = Omit<AgentSessionInfo, 'status' | 'lastTurnStatus' | 'error' | 'pendingQuestions' | 'queued' | 'queuePaused' | 'goal' | 'capabilities' | 'provider' | 'handoff' | 'permission' | 'effectivePermission' | 'autoReviewDenial' | 'contextUsage'>
+type SavedSession = Omit<AgentSessionInfo, 'status' | 'lastTurnStatus' | 'error' | 'pendingQuestions' | 'queued' | 'queuePaused' | 'goal' | 'capabilities' | 'provider' | 'handoff' | 'permission' | 'effectivePermission' | 'autoReviewDenial' | 'contextUsage' | 'brainContext'>
   & { provider?: unknown; handoff?: { ptyId?: unknown; at?: unknown } | null; permission?: unknown; timeline: WorkerTimelineSnapshot; brainPending?: 'first' | 'compact' };
 
 interface PendingRequest {
@@ -163,6 +178,10 @@ interface Session {
   autoReviewEvent?: Record<string, unknown> | null;
   /** The live process already has the Swarm MCP (lobby or coordinator): binding needs no restart. */
   launchedSwarmMcp?: boolean;
+  /** The live process has only the project memory tools (a plain conversation). */
+  launchedBrainMcp?: boolean;
+  /** This context was already asked to propose what it learned before compaction. */
+  brainDistillAsked?: boolean;
   /** A title the person chose that the provider has not stored yet; sent when a process is next up. */
   unsyncedName: string | null;
   /** Events of the live process, so orchestration can ask the person inside the running turn. */
@@ -181,6 +200,8 @@ interface Session {
 
 export interface AgentSessionManagerDependencies {
   brainPrompt?: BrainPromptLoader;
+  /** Active distillation (Project Brain B): developer-tier session rule, one-time closing check and per-person-turn proposal rounds. */
+  brainDistill?: Pick<BrainDistiller, 'closingNote' | 'closingGiven' | 'resetClosing' | 'personTurn' | 'sessionInstructions'>;
   launch: (
     sessionId: string, cwd: string, events: AgentSessionEvents,
     options: {
@@ -196,8 +217,12 @@ export interface AgentSessionManagerDependencies {
       swarmLobby?: boolean;
       /** The Workstream this conversation orchestrates; it gets the Workstream MCP server. */
       workstreamId?: string;
+      /** A plain conversation with no coordination MCP: only the project memory tools are mounted. */
+      brainMcp?: boolean;
     },
   ) => AgentSessionDriver;
+  /** Whether a plain conversation gets the project memory tools (MemoryRemember / MemoryForget / MemoryRead). */
+  brainMcp?: (sessionId: string) => boolean;
   /** Whether plain conversations get the Swarm MCP in lobby mode (they decide on teams themselves). */
   swarmLobby?: (sessionId: string) => boolean;
   /** Rules for a lobby conversation (when and how big a team to start). */
@@ -421,6 +446,7 @@ export class AgentSessionManager {
       if (input.effort !== undefined) info.effort = input.effort;
       info.goal = null;
       info.contextUsage = null;
+      info.brainContext = null;
       // A briefing armed for the old thread (after a compact) does not describe the new one.
       session.nextTurnPrefix = null;
       session.brainPending = 'first';
@@ -666,6 +692,24 @@ export class AgentSessionManager {
     if (changed) this.sessionsChanged();
   }
 
+  /** The conversation changed its project memory in this turn: one collapsed receipt per turn, merged. */
+  noteMemoryUpdate(id: string, note: WorkerTimelineMemoryNote) {
+    const session = this.sessions.get(id);
+    const turn = session?.timeline.activeTurn;
+    if (!session || !turn) return;
+    const noticeId = `memory:${turn.key}`;
+    const previous = turn.items.find((item): item is WorkerTimelineNoticeItem => item.kind === 'notice' && item.id === noticeId)?.memory;
+    const merged = {
+      // A line added then forgotten in the same turn (or the reverse) nets out of the receipt.
+      added: [...(previous?.added ?? []).filter((line) => !note.removed.includes(line)), ...note.added.filter((line) => !previous?.removed.includes(line))],
+      removed: [...(previous?.removed ?? []).filter((line) => !note.added.includes(line)), ...note.removed.filter((line) => !previous?.added.includes(line))],
+      topics: [...new Set([...(previous?.topics ?? []), ...note.topics])],
+    };
+    const parts = [merged.added.length && `新增 ${merged.added.length} 条`, merged.removed.length && `移出 ${merged.removed.length} 条`,
+      merged.topics.length && `${merged.topics.length} 个主题文件`].filter(Boolean);
+    session.timeline.apply({ type: 'notice', id: noticeId, level: 'info', text: `记忆已更新${parts.length ? ` · ${parts.join(' / ')}` : ''}`, memory: merged });
+  }
+
   /** Takes a message out of the queue (to edit or drop it) and returns it. */
   unqueue(id: string, messageId: string): QueuedMessage | null {
     const session = this.sessions.get(id);
@@ -748,9 +792,13 @@ export class AgentSessionManager {
     const firstPerson = pending === 'first' && !origin && !display?.commandKind;
     const budget = briefing
       ? { kind: 'rollover' as const, remainingBytes: BRIEFING_MAX_BYTES - Buffer.byteLength(rollover ? text : prefix) }
-      : firstPerson ? { kind: 'first' as const } : null;
+      : firstPerson ? { kind: 'first' as const }
+        // A later message of the person's own: entries on its topic that this conversation has not seen.
+        : !origin && !display?.commandKind && !pending && session.hasTurns && this.deps.brainPrompt && text.trim().length >= BRAIN_TOPIC_MIN_CHARS
+          ? { kind: 'topic' as const } : null;
     const exposure: BrainDelivery = {};
     let memory = '';
+    let loadedBrain = false;
     if ((budget && this.deps.brainPrompt) || input.brainQuote) {
       // Reserve the turn before the first await. No person turn or approval window
       // exists until the reference is rechecked and we actually dispatch.
@@ -761,7 +809,7 @@ export class AgentSessionManager {
       this.sessionsChanged();
       const prepared = await loadBrainPrompt(this.deps.brainPrompt, {
         target: { kind: 'session', id: info.id }, text: prefix ? text + '\n' + prefix : text, budget, quote: input.brainQuote, delivery: exposure,
-        hasQuery: Boolean(session.launchedWorkstreamId || session.launchedSwarmMcp), signal: controller.signal,
+        hasQuery: Boolean(session.launchedWorkstreamId || session.launchedSwarmMcp || session.launchedBrainMcp), signal: controller.signal,
       });
       if (session.preparingBrain === controller) session.preparingBrain = undefined;
       if (this.disposing || this.sessions.get(info.id) !== session || generation !== session.generation ||
@@ -778,12 +826,22 @@ export class AgentSessionManager {
         return { status: 'not_accepted', reason };
       }
       memory = prepared;
+      loadedBrain = true;
     }
     // Prefer the required header. A full briefing defers the notice to a later turn.
-    const limit = budget?.kind === 'rollover' ? Math.min(512, budget.remainingBytes) : budget ? 1024 : Infinity;
+    const limit = budget?.kind === 'rollover' ? Math.min(512, budget.remainingBytes) : budget?.kind === 'first' ? 1024 : Infinity;
     const notice = this.deps.brainPrompt?.correction?.(info.id);
     const correction = notice && Buffer.byteLength(notice.text + memory) <= limit ? notice : undefined;
     if (correction) memory = correction.text + memory;
+    // Before the context is compacted, ask once for the lessons that would otherwise be summarized away.
+    const occupancy = info.contextUsage?.ratio ?? 0;
+    if (occupancy < BRAIN_DISTILL_RESET_RATIO) session.brainDistillAsked = false;
+    const proposes = Boolean(this.deps.brainPrompt) && Boolean(session.launchedBrainMcp || session.launchedSwarmMcp || session.launchedWorkstreamId);
+    const distill = !origin && !display?.commandKind && !briefing && !session.brainDistillAsked && occupancy >= BRAIN_DISTILL_RATIO && proposes;
+    if (distill) memory += BRAIN_DISTILL_NOTE;
+    // The closing check rides a person turn once per provider context, never a briefing; the host never adds a turn to collect it.
+    const closing = !distill && !origin && !display?.commandKind && !briefing && proposes ? this.deps.brainDistill?.closingNote(info.id) ?? '' : '';
+    if (closing) memory += closing;
     const providerPrompt = rollover ? text + memory
       : (prefix ? prefix + memory + '\n\n' : memory) + text;
     const attachments = input.attachments ?? [];
@@ -812,6 +870,9 @@ export class AgentSessionManager {
     });
     // A synchronous completion may drain the queue before startTurn resolves.
     if (budget) session.brainPending = undefined;
+    // Open the proposal round before dispatch: the model may write memory before the driver
+    // reports acceptance, and a synchronous completion may already start the next queued turn.
+    const undoRound = !origin && display?.commandKind !== 'compact' ? this.deps.brainDistill?.personTurn(info.id) : undefined;
     this.sessionsChanged();
     const settle = exposure.begin?.();
     const delivery = await startTurnClassified(driver, {
@@ -822,8 +883,18 @@ export class AgentSessionManager {
       ...(input.network !== undefined && input.network !== info.network ? { network: input.network } : {}),
     });
     settle?.(delivery.status !== 'not_accepted');
+    if (delivery.status !== 'not_accepted') {
+      if (distill) session.brainDistillAsked = true;
+      if (distill || closing) this.deps.brainDistill?.closingGiven(info.id);
+    }
     if (delivery.status === 'accepted') {
       correction?.accepted();
+      if (loadedBrain) {
+        const report = exposure.report;
+        const carried = report && (report.included.length || report.withheldTotal) ? { ...report, at: this.now() } : null;
+        // A topic turn that added nothing keeps the chip of the turn that last carried memory.
+        if (carried || budget?.kind !== 'topic') info.brainContext = carried;
+      }
       session.hasTurns = true;
       // One-shot: consumed only by a turn the provider took (a re-armed prefix stays for the next one).
       if (armedPrefix && session.nextTurnPrefix === armedPrefix) session.nextTurnPrefix = null;
@@ -844,6 +915,7 @@ export class AgentSessionManager {
       });
     } else {
       if (budget && delivery.status === 'not_accepted') session.brainPending = pending;
+      if (delivery.status === 'not_accepted') undoRound?.();
       info.policy = previousPolicy;
       info.permission = previousPermission;
       timeline.endActiveTurn('failed', delivery.reason);
@@ -1566,13 +1638,17 @@ export class AgentSessionManager {
       const workstreamId = this.orchestratorOf(info);
       const swarmId = !workstreamId && info.swarmId && this.deps.swarmInstructions ? info.swarmId : null;
       const lobby = !workstreamId && !swarmId && this.lobbyFor(info);
-      const developerInstructions = workstreamId
+      const brainMcp = !workstreamId && !swarmId && !lobby && info.capabilities.orchestration && this.deps.brainMcp?.(info.id) === true;
+      const baseInstructions = workstreamId
         ? this.deps.workstreamInstructions!(info.id, workstreamId)
         : swarmId
         ? this.deps.swarmInstructions!(info.id, swarmId)
         : lobby
           ? this.deps.swarmLobbyInstructions?.(info.id)
           : undefined;
+      const sessionDistill = Boolean(this.deps.brainPrompt) && Boolean(workstreamId || swarmId || lobby || brainMcp)
+        ? this.deps.brainDistill?.sessionInstructions : undefined;
+      const developerInstructions = [baseInstructions, sessionDistill].filter(Boolean).join('\n\n') || undefined;
       const events = this.eventsFor(session, generation);
       session.events = events;
       session.driver = this.deps.launch(info.id, info.cwd, events, {
@@ -1581,10 +1657,12 @@ export class AgentSessionManager {
         ...(workstreamId ? { workstreamId } : {}),
         ...(swarmId ? { swarmId } : {}),
         ...(lobby ? { swarmLobby: true } : {}),
+        ...(brainMcp ? { brainMcp: true } : {}),
         ...(rejoin && info.providerSessionId ? { resumeSessionId: info.providerSessionId } : {}),
       });
       session.launchedPolicy = info.policy;
       session.launchedSwarmMcp = Boolean(swarmId) || lobby;
+      session.launchedBrainMcp = brainMcp;
       session.launchedWorkstreamId = workstreamId;
       info.provider = session.driver.provider;
       info.providerSessionId = await session.driver.open({
@@ -1595,7 +1673,11 @@ export class AgentSessionManager {
         ...(rejoin && info.providerSessionId ? { resumeSessionId: info.providerSessionId } : {}),
       });
       if (!session.driver.alive) throw new Error(info.error ?? 'The agent closed while starting');
-      if (!rejoin && session.generation === generation) this.deps.brainPrompt?.reset?.(info.id);
+      if (!rejoin && session.generation === generation) {
+        this.deps.brainPrompt?.reset?.(info.id);
+        this.deps.brainDistill?.resetClosing(info.id);
+        info.brainContext = null;
+      }
       const offeredModels = session.driver.models?.() ?? [];
       if (offeredModels.length > 0) this.providerModels.set(info.provider, structuredClone(offeredModels));
       // What the provider actually uses, e.g. a default from the person's own config.
@@ -1695,7 +1777,11 @@ export class AgentSessionManager {
         const turnStatus: 'completed' | 'interrupted' | 'failed' = result.stopReason === 'interrupted'
           ? 'interrupted'
           : (result.stopReason === 'completed' && !result.error) ? 'completed' : 'failed';
-        if (turnStatus === 'completed' && timeline.activeTurn?.commandKind === 'compact') session.brainPending = 'compact';
+        if (turnStatus === 'completed' && timeline.activeTurn?.commandKind === 'compact') {
+          session.brainPending = 'compact';
+          // The summary may drop the closing check; offer it again after the briefing turn.
+          this.deps.brainDistill?.resetClosing(info.id);
+        }
         timeline.completeTurn({
           turnId: result.turnId, stopReason: result.stopReason, usage: result.usage, error: result.error,
           status: turnStatus,
@@ -1851,7 +1937,8 @@ export class AgentSessionManager {
       .map(({ info, timeline, brainPending }) => {
         const {
           status: _status, lastTurnStatus: _lastTurnStatus, error: _error, pendingQuestions: _questions, queued: _queued, queuePaused: _paused, goal: _goal,
-          capabilities: _capabilities, effectivePermission: _effective, autoReviewDenial: _denial, contextUsage: _contextUsage, ...rest
+          capabilities: _capabilities, effectivePermission: _effective, autoReviewDenial: _denial, contextUsage: _contextUsage,
+          brainContext: _brainContext, ...rest
         } = info;
         const cached = this.archives.get(timeline);
         const archive = cached?.seq === timeline.getHeader().seq ? cached : timeline.archive();

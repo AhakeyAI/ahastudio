@@ -28,11 +28,6 @@ export function invalidateQuote(quote: ComposerDraft['brainQuote'], change: Brai
   return 'invalid' as const;
 }
 
-// Drafts outlive their views. Keep a visible barrier instead of silently sending without the quote.
-if (typeof window !== 'undefined') window.vibeMeet?.onBrainInvalidate?.((change = {}) => {
-  for (const draft of drafts.values()) if (draft.brainQuote) draft.brainQuote = invalidateQuote(draft.brainQuote, change);
-});
-
 const storage = () => {
   try {
     return typeof localStorage === 'undefined' ? null : localStorage;

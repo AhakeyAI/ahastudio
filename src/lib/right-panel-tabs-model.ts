@@ -1,18 +1,18 @@
 // Pure state for the Workstream right panel's single-row tab strip and its [+] tool launcher.
 
-export type RightPanelToolId = 'agents' | 'tasks' | 'graph' | 'board' | 'docs' | 'changes' | 'files' | 'worktrees';
+export type RightPanelToolId = 'agents' | 'tasks' | 'graph' | 'board' | 'docs' | 'memory' | 'changes' | 'files' | 'worktrees';
 
 /** Sub-views of the fused Workstream panel (`SwarmPanelTab`), kept structural to avoid a component import. */
 export type WorkstreamSubView = 'overview' | 'board' | 'members' | 'docs' | 'graph';
 
 /** The right panel's persisted top-level tab (`RightPanelTab`). */
-export type RightPanelView = 'changes' | 'files' | 'worktrees' | 'swarm';
+export type RightPanelView = 'changes' | 'files' | 'worktrees' | 'memory' | 'swarm';
 
 export const DEFAULT_WORKSTREAM_TOOLS: readonly RightPanelToolId[] = ['agents', 'tasks', 'graph'];
 
 /** Launcher order: the pinned tools first, then the closable ones. */
 export const RIGHT_PANEL_TOOL_ORDER: readonly RightPanelToolId[] = [
-  'agents', 'tasks', 'graph', 'board', 'docs', 'changes', 'files', 'worktrees',
+  'agents', 'tasks', 'graph', 'board', 'docs', 'memory', 'changes', 'files', 'worktrees',
 ];
 
 export const RIGHT_PANEL_TOOL_META: Record<RightPanelToolId, { label: string; description: string }> = {
@@ -21,6 +21,7 @@ export const RIGHT_PANEL_TOOL_META: Record<RightPanelToolId, { label: string; de
   graph: { label: 'Graph', description: 'Live Star & Sub-Hive collaboration topology' },
   board: { label: 'Board', description: 'Unified multi-agent activity and message feed' },
   docs: { label: 'Docs', description: 'Workstream shared files and outputs' },
+  memory: { label: 'Memory', description: '项目记忆：审批、搜索与编辑' },
   changes: { label: 'Changes', description: 'Git diffs and worktree review' },
   files: { label: 'Files', description: 'Repository files and previews' },
   worktrees: { label: 'Worktrees', description: 'Isolated agent worktrees and branches' },

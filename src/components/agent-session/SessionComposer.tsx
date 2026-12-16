@@ -1,7 +1,7 @@
 import { memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type Ref } from 'react';
 import {
   ArrowUp, Eye, FileText, GitBranch, Globe, Lock, MessageCircleQuestion, MoreHorizontal, ShieldAlert, ShieldX, Square, X } from 'lucide-react';
-import { composerDrafts, invalidateQuote, type ComposerDraftAttachment } from '../../lib/composer-drafts';
+import { composerDrafts, type ComposerDraftAttachment } from '../../lib/composer-drafts';
 import { appendDraftBlock } from '../../lib/composer-targets';
 import { useBrainReceipt } from './BrainReceipt';
 import { prepareImageForAttachment } from '../../lib/image-compression';
@@ -10,6 +10,8 @@ import type { UsageSummary } from '../../lib/usage-limits';
 import { resolveTitleEdit } from '../../lib/session-title';
 import { UsageLimitChip } from './UsageLimitChip';
 import { ContextWatermarkChip, type ContextMaintenanceControl } from './ContextWatermarkChip';
+import { BrainContextChip } from './BrainContextChip';
+import { openBrainPanel } from '../../lib/brain-panel-events';
 import { POLICY_LABELS, codexCatalogClient } from '../../lib/agent-session-client';
 import { CODEX_CAPABILITIES, DRIVER_LABELS } from '../../lib/session-capabilities';
 import {
@@ -39,7 +41,7 @@ import {
 } from '../../lib/composer-tokens';
 import type {
   AgentDriverCapabilities, AgentDriverId, AgentQueuedMessage, AgentSessionGoal, AgentSessionInfo, AgentSessionPolicy, AgentTurnAttachment, CodexFileMatch,
-  BrainQuote, CodexModelOption, CodexSkillOption, SessionContextUsage, WorkerTimelineItem,
+  BrainQuote, CodexModelOption, CodexSkillOption, SessionBrainContext, SessionContextUsage, WorkerTimelineItem,
 } from '../../types';
 import {
   FeedbackBanner, FreshSessionBanner, GoalBanner, UsageLimitsBanner, type FeedbackBannerState,
@@ -280,6 +282,8 @@ export interface SessionComposerProps {
   usageLimits?: UsageSummary | null;
   /** Context-window occupancy of the last model call; null while unknown. */
   contextUsage?: SessionContextUsage | null;
+  /** Project memory the latest memory-loading turn carried (local view only). */
+  brainContext?: SessionBrainContext | null;
   /** Workstream Orchestrators: compact / stateless rollover from the context chip. */
   contextMaintenance?: ContextMaintenanceControl;
   /** Direct sessions: model and effort, `/` slash commands, `$` skills, `@` files, attachments, and the plugin panel. */
@@ -443,11 +447,24 @@ function useComposerCatalog(
 export const SessionComposer = memo(function SessionComposer(props: SessionComposerProps) {
   const { toolbar, slash, draftKey } = props;
   const [brainQuote, setBrainQuote] = useState<BrainQuote | 'invalid' | null>(() => draftKey ? composerDrafts.get(draftKey).brainQuote ?? null : null);
-  const brain = useBrainReceipt(props.direct && draftKey ? { kind: 'session', id: draftKey } : null, setBrainQuote,
-    change => setBrainQuote(old => invalidateQuote(old, change) ?? null));
+  const inputRef = useRef<HTMLTextAreaElement>(null);
   const [draft, setDraft] = useState(() => (draftKey ? composerDrafts.get(draftKey).text : ''));
+  const fillBrainDraft = useCallback((text: string) => {
+    setDraft(text);
+    requestAnimationFrame(() => {
+      const el = inputRef.current;
+      if (!el) return;
+      el.focus();
+      el.setSelectionRange(text.length, text.length);
+      el.scrollTop = el.scrollHeight;
+    });
+  }, []);
+  const brainTargetValue = useMemo(() => props.direct && draftKey ? { kind: 'session' as const, id: draftKey } : null, [props.direct, draftKey]);
+  const brain = useBrainReceipt(brainTargetValue, fillBrainDraft);
+  const brainTarget = Boolean(brainTargetValue);
+  const showBrainEntry = () => { openBrainPanel(); };
   const brainDraft = isBrainBoardMessage(draft);
-  const brainArguments = brainDraft && !/^\s*\/brain$/iu.test(draft);
+  const brainArguments = brainDraft && !/^\s*\/(?:brain|memory)$/iu.test(draft);
   const [attached, setAttached] = useState<ComposerDraftAttachment[]>(() => (draftKey ? composerDrafts.get(draftKey).attachments : []));
   const [preparing, setPreparing] = useState(0);
   // Trigger state adapted from T3 Code `useComposerTriggerState.ts` (MIT): edits open suggestions
@@ -464,7 +481,6 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
   const [overflowOpen, setOverflowOpen] = useState(false);
   const [composerWidth, setComposerWidth] = useState(0);
   const composerRef = useRef<HTMLDivElement>(null);
-  const inputRef = useRef<HTMLTextAreaElement>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const searchSeq = useRef(0);
@@ -620,7 +636,7 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
         canHistory: slash.canHistory,
         canRename: slash.canRename,
         canSwarm: Boolean(slash.onSwarmCommand),
-        canBrain: Boolean(window.vibeMeet?.brainCommand),
+        canBrain: Boolean(window.vibeMeet?.memory),
         skills: catalog.skills ?? [],
         ...(slash.canGoal === false ? { canGoal: false } : {}),
         ...(slash.canFeedback === false ? { canFeedback: false } : {}),
@@ -691,7 +707,7 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
 
   const handleEditTrigger = (text: string, caret: number) => {
     if (!toolbar) return;
-    if (isBrainBoardMessage(text) && !/^\s*\/brain$/iu.test(text)) return resetTrigger(null);
+    if (isBrainBoardMessage(text) && !/^\s*\/(?:brain|memory)$/iu.test(text)) return resetTrigger(null);
     const candidate = detectTrigger(text, caret);
     const allowed = (candidate?.kind === 'slash' && !slash) || (candidate?.kind === 'skill' && !capabilities.skills) ? null : candidate;
     if (isSameTrigger(dismissedTriggerRef.current, allowed)) {
@@ -705,7 +721,7 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
 
   const handleSelectTrigger = (text: string, caret: number) => {
     if (!toolbar) return;
-    if (isBrainBoardMessage(text) && !/^\s*\/brain$/iu.test(text)) return resetTrigger(null);
+    if (isBrainBoardMessage(text) && !/^\s*\/(?:brain|memory)$/iu.test(text)) return resetTrigger(null);
     const candidate = detectTrigger(text, caret);
     const allowed = (candidate?.kind === 'slash' && !slash) || (candidate?.kind === 'skill' && !capabilities.skills) ? null : candidate;
     if (!isSameTrigger(dismissedTriggerRef.current, allowed)) {
@@ -786,7 +802,7 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
         return;
       }
       if (cmd.command === 'brain') {
-        replaceTrigger('/brain');
+        replaceTrigger('/memory');
         return;
       }
       if (cmd.command === 'rename') {
@@ -1095,6 +1111,7 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
     (props.usageLimits ? 86 : 0) +
     (props.usage ? 98 : 0) +
     (props.contextUsage ? 96 : 0) +
+    (props.brainContext ? 92 : 0) +
     (showSteer ? 76 : 0) +
     (props.running && showSendBtn ? 38 : 0) +
     48;
@@ -1371,6 +1388,7 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
               {!compactSecondary && !props.direct && !props.onNetworkChange && props.network === true && (
                 <Chip icon={<Globe size={12} />}>联网</Chip>
               )}
+              <BrainContextChip context={props.brainContext} {...(brainTarget ? { onShow: showBrainEntry } : {})} />
               <ContextWatermarkChip usage={props.contextUsage} {...(props.contextMaintenance ? { maintenance: props.contextMaintenance } : {})} />
               {!compactSecondary && props.usageLimits && <UsageLimitChip summary={props.usageLimits} />}
               {!compactSecondary && props.usage && (

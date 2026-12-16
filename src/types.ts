@@ -240,7 +240,17 @@ export interface AgentSessionInfo {
   goal?: AgentSessionGoal | null;
   /** Current context-window occupancy (runtime only); null or absent when unknown. */
   contextUsage?: SessionContextUsage | null;
+  /** Project memory the latest memory-loading turn carried (runtime only, never sent to the model). */
+  brainContext?: SessionBrainContext | null;
   createdAt: number;
+}
+export interface SessionBrainItem { id: string; title: string; state?: 'review' | 'unknown'; quoted?: true }
+export interface SessionBrainContext {
+  at: number;
+  included: SessionBrainItem[];
+  /** Relevant entries held back because their evidence needs review or is unknown (first rows only). */
+  withheld: SessionBrainItem[];
+  withheldTotal: number;
 }
 
 // Mirrors SessionContextUsage in electron/orchestration/agent-session-driver.ts.
@@ -442,17 +452,90 @@ export interface BrainQuote {
   projectId: string;
   sessionId: string;
 }
-export interface BrainReceipt {
-  quote?: BrainQuote;
+export type MemoryScope = 'project' | 'user';
+export type MemoryKind = 'rule' | 'preference' | 'decision' | 'lesson' | 'fact';
+/** One MEMORY.md line as the panel shows it. `protected`: undated or the person's rule/preference/decision. */
+export interface MemoryFactView {
+  line: number;
+  date: string | null;
   text: string;
-  confirm?: string;
-  batch?: { id: string; items: { id: string; label: string }[] };
-  cleared?: boolean;
+  source: string | null;
+  kind: MemoryKind | null;
+  protected: boolean;
+  ref: { path: string; symbol: string | null } | null;
+}
+export interface MemoryFileView {
+  key: string;
+  path: string;
+  lines: number;
+  cap: number;
+  omitted: number;
+  facts: MemoryFactView[];
+  topics: { topic: string; lines: number }[];
+}
+export interface MemoryTidyUpSummary {
+  at: number;
+  tookMs: number;
+  chats: number;
+  rowId: string | null;
+  learned: string[];
+  replaced: string[];
+  filed: { topic: string; count: number }[];
+  moved: number;
+  merged: number;
+  skipped?: string[];
+  mode?: 'draft' | 'ops';
+}
+export interface MemoryTidyUpView {
+  setting: { on: boolean; every: 'night' | 'week'; at: string };
+  last: (MemoryTidyUpSummary & { undone: boolean }) | null;
+  running: boolean;
+  turnedOff: string | null;
+  error: string | null;
+}
+export interface MemoryOverview {
+  enabled: boolean;
+  /** Null when the conversation's folder is not in a Git repository. */
+  project: MemoryFileView | null;
+  user: MemoryFileView;
+  tidyUp: MemoryTidyUpView | null;
+}
+export type MemoryAuthor =
+  | { kind: 'chat'; sessionId: string; source: string | null }
+  | { kind: 'kept'; sessionId: string }
+  | { kind: 'person' }
+  | { kind: 'agent'; sessionId: string }
+  | { kind: 'undo'; of: string }
+  | { kind: 'tidy-up' }
+  | { kind: 'import' };
+export interface MemoryLineChange { line: string; after: string | null }
+export interface MemoryHistoryRow {
+  id: string;
+  at: number;
+  by: MemoryAuthor;
+  change: { added: MemoryLineChange[]; removed: MemoryLineChange[] };
+  undoable: boolean;
+  /** The conversation it came from, by title. */
+  chat: string | null;
+}
+type MemoryResult<T = object> = Promise<({ ok: true } & T) | { ok: false; error: string }>;
+export interface MemoryApi {
+  overview: (opts: { target: BrainTarget | null }) => MemoryResult<{ overview: MemoryOverview }>;
+  history: (opts: { target: BrainTarget | null; scope: MemoryScope }) => MemoryResult<{ rows: MemoryHistoryRow[] }>;
+  quickAdd: (opts: { target: BrainTarget | null; scope: MemoryScope; fact: string; dated?: boolean }) => MemoryResult<{ stated: boolean }>;
+  edit: (opts: { target: BrainTarget | null; scope: MemoryScope; fact: Pick<MemoryFactView, 'line' | 'date' | 'text'>; text: string }) => MemoryResult;
+  forget: (opts: { target: BrainTarget | null; scope: MemoryScope; fact: Pick<MemoryFactView, 'line' | 'date' | 'text'> }) => MemoryResult;
+  undo: (opts: { target: BrainTarget | null; scope: MemoryScope; rowId: string }) => MemoryResult<{ undone: boolean }>;
+  open: (opts: { target: BrainTarget | null; scope: MemoryScope; topic?: string }) => MemoryResult<{ path: string }>;
+  tidyNow: (opts: { target: BrainTarget }) => MemoryResult<{ started?: true; refused?: 'running' }>;
+  command: (opts: { target: BrainTarget; text: string }) => MemoryResult<{ text: string; openPanel?: boolean }>;
+  onChanged: (cb: (change: { key?: string }) => void) => () => void;
+  onTidied: (cb: (note: { key: string; at: number; rowId: string | null }) => void) => () => void;
 }
 
 export interface VibeMeetApi {
-  brainCommand?: (opts: { target: BrainTarget; text: string }) => Promise<({ ok: true } & BrainReceipt) | { ok: false; error: string }>;
-  onBrainInvalidate?: (cb: (change: BrainInvalidation) => void) => () => void;
+  /** Auto memory: MEMORY.md / USER_MEMORY.md, History and Tidy-up. */
+  memory?: MemoryApi;
   pickCwd: () => Promise<string | null>;
   pickFolder?: (defaultPath?: string) => Promise<string | null>;
   listDir: (path: string | null, showHidden?: boolean) => Promise<ListDirResult>;
@@ -1106,6 +1189,10 @@ export interface OrchestrationSettings {
   swarmAutoCleanup?: false;
   /** Workstreams platform (default on; `false` falls back to plain S2 conversations after a restart). */
   workstreamsEnabled?: false;
+  /** Auto memory: MEMORY.md is loaded into conversations and agents may write it (default on; `false` when off). */
+  autoMemoryEnabled?: false;
+  /** Background memory tidy-up (default on, each night at 03:00). */
+  memoryTidyUp?: { on: boolean; every: 'night' | 'week'; at: string; cli?: 'codex' | 'claude' };
 }
 
 export interface PermissionPolicySettings {
@@ -1120,6 +1207,8 @@ export interface OrchestrationSettingsPatch {
   swarmAutoTeam?: boolean;
   swarmAutoCleanup?: boolean;
   workstreamsEnabled?: boolean;
+  autoMemoryEnabled?: boolean;
+  memoryTidyUp?: Partial<{ on: boolean; every: 'night' | 'week'; at: string; cli: 'codex' | 'claude' }>;
 }
 
 export type OrchestrationPersistenceStatus = 'ok' | 'write_failed' | 'recovered_from_backup' | 'state_unreadable' | 'read_only';
@@ -1202,7 +1291,7 @@ export type WorkerTimelineItem =
       };
     })
   | (WorkerTimelineItemBase & { kind: 'message'; status: WorkerTimelineItemStatus; role: 'assistant' | 'user'; text: string })
-  | (WorkerTimelineItemBase & { kind: 'notice'; level: 'info' | 'warning' | 'error'; text: string })
+  | (WorkerTimelineItemBase & { kind: 'notice'; level: 'info' | 'warning' | 'error'; text: string; memory?: { added: string[]; removed: string[]; topics: string[] } })
   | (WorkerTimelineItemBase & {
       kind: 'settlement';
       settlement: 'turn_pending_confirmation' | 'report_done';

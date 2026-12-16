@@ -1,4 +1,5 @@
 const { app, BrowserWindow } = require('electron');
+const assert = require('node:assert/strict');
 const { join } = require('node:path');
 const { createConnection } = require('node:net');
 const { createInterface } = require('node:readline');
@@ -83,9 +84,17 @@ async function run() {
       provider: 'codex',
       get alive() { return !stopped; },
       get processExited() { return stopped; },
-      open: async () => 'fixture-session',
+      async open(options) {
+        assert.deepEqual(Object.keys(options).sort(), ['cwd', 'executionScope', 'model', 'network', 'permission', 'policy']);
+        assert.equal(options.executionScope, 'sandboxed-worker');
+        assert.equal(options.network, false);
+        return 'fixture-session';
+      },
       redactText: value => value,
-      async startTurn({ turnKey, prompt }) {
+      async startTurn(input) {
+        assert.deepEqual(Object.keys(input).sort(), ['executionScope', 'network', 'permission', 'prompt', 'turnKey']);
+        const { turnKey, prompt } = input;
+        assert.doesNotMatch(prompt, /private-index|private-preference|MemoryRead|MemoryRemember|MemoryForget/);
         setImmediate(() => void (async () => {
           try {
             if (turnGate) await turnGate.promise;

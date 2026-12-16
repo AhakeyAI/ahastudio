@@ -74,7 +74,7 @@ test('open / close: opening is idempotent, pinned tabs never close, closing the 
 test('[+] launcher lists every tool with OPEN state and disables Git tools outside a repo', () => {
   const open = ['agents', 'tasks', 'graph', 'docs'];
   const items = m.launcherItems(open, { gitAvailable: false });
-  assert.deepEqual(items.map((i) => i.id), ['agents', 'tasks', 'graph', 'board', 'docs', 'changes', 'files', 'worktrees']);
+  assert.deepEqual(items.map((i) => i.id), ['agents', 'tasks', 'graph', 'board', 'docs', 'memory', 'changes', 'files', 'worktrees']);
   assert.deepEqual(items.filter((i) => i.open).map((i) => i.id), ['agents', 'tasks', 'graph', 'docs']);
   assert.deepEqual(items.filter((i) => i.disabled).map((i) => i.id), ['changes', 'worktrees']);
   assert.equal(m.launcherItems(open, { gitAvailable: true }).some((i) => i.disabled), false);

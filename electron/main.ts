@@ -1,4 +1,4 @@
-import { app, BrowserWindow, Menu, nativeTheme, protocol, screen, session, shell } from 'electron';
+import { app, BrowserWindow, Menu, nativeTheme, powerMonitor, protocol, screen, session, shell } from 'electron';
 import { homedir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
@@ -361,7 +361,7 @@ app.whenReady().then(async () => {
   // U2: one loopback control-plane endpoint, one token table and one MCP server for every agent.
   const controlPlane = new AgentControlPlaneServer();
   const agentTokens = new AgentTokenTable();
-  const { BRAIN_QUERY, createBrainMcp, withBrainApproval } = await import('./project-brain-mcp.js');
+  const { MEMORY_READ, MEMORY_WRITE_TOOLS, createBrainMcp, withBrainApproval } = await import('./project-brain-mcp.js');
   const { createSwarmDriverLauncher } = await import('./swarm/swarm-drivers.js');
   const { SWARM_TOOL_NAMES } = await import('./swarm/swarm-permissions.js');
   const { SwarmCoordinatorWakes, buildSwarmCoordinatorInstructions, buildSwarmLobbyInstructions } = await import('./swarm/swarm-coordinator.js');
@@ -468,6 +468,17 @@ app.whenReady().then(async () => {
   }
   // Both services are constructed before their shared session resolver. Delivery starts after wiring.
   const brainPrompt: import('./agent-runtime/brain-prompt.js').BrainPromptLoader = request => brain.prompt(request);
+  // Auto memory (Orca-style MEMORY.md): written at once by agents and the person, undone from History.
+  const memoryEnabled = () => swarmSettings().autoMemoryEnabled !== false;
+  const memoryRoot = join(app.getPath('userData'), 'project-brain');
+  const [{ AutoMemory }, { MemoryProjects }, { MemorySessionSync }] = await Promise.all([
+    import('./project-brain/auto-memory.js'), import('./project-brain/memory-projects.js'), import('./project-brain/memory-session-sync.js'),
+  ]);
+  const autoMemory = new AutoMemory(memoryRoot, { secrets: () => agentTokens.redactionSecrets() });
+  const memoryProjects = new MemoryProjects(memoryRoot);
+  let memoryCwdOf: (target: import('./agent-runtime/brain-prompt.js').BrainTarget) => string = () => { throw new Error('memory_session_unavailable'); };
+  const memorySync = new MemorySessionSync(autoMemory, memoryProjects, { enabled: memoryEnabled, cwdOf: (target) => memoryCwdOf(target) });
+  let notifyMemoryChanged: (key?: string) => void = () => {};
   const workstreamService = workstreamStore ? new WorkstreamService({
     brainPrompt,
     store: workstreamStore,
@@ -480,7 +491,7 @@ app.whenReady().then(async () => {
     deliverOrchestratorWake: async ({ sessionId, prompt }) => (workstreamSessions
       ? workstreamSessions.wake(sessionId, prompt)
       : { status: 'not_accepted', reason: 'Orchestrator 会话尚未就绪' }),
-    launchDriver: withBrainApproval(createWorkstreamDriverLauncher({ userDataDir: app.getPath('userData'), mcpServerPath: agentMcpServerPath, nodePath: resolveBinaryFromPath('node') ?? 'node' })),
+    launchDriver: withBrainApproval(createWorkstreamDriverLauncher({ userDataDir: app.getPath('userData'), mcpServerPath: agentMcpServerPath, nodePath: resolveBinaryFromPath('node') ?? 'node' }), { propose: true }),
     availableClis: swarmAvailableClis,
     remote: remoteSwarm,
     onAgentTimelinePatch: (change) => {
@@ -583,22 +594,24 @@ app.whenReady().then(async () => {
     root: join(app.getPath('userData'), 'project-brain'), sessions: { list: () => agentSessions.list() },
     swarm: swarmStore, secrets: () => agentTokens.redactionSecrets(),
   };
-  const brain = createBrainMcp(brainDeps, workstreamService ?? undefined);
+  const memoryContext = (await import('./project-brain-host.js')).brainContext(brainDeps, workstreamService ?? undefined);
+  memoryCwdOf = (target) => memoryContext.resolve(target).cwd;
+  const brain = createBrainMcp({
+    ...brainDeps, memory: autoMemory, projects: memoryProjects, sync: memorySync, enabled: memoryEnabled,
+    ownerWords: (sessionId) => {
+      const turn = agentSessions.activeTurnOrigin(sessionId);
+      return turn?.origin === 'person' ? turn.prompt : undefined;
+    },
+    noted: (sessionId, note) => agentSessions.noteMemoryUpdate(sessionId, note),
+    changed: (key) => notifyMemoryChanged(key),
+  }, workstreamService ?? undefined);
   brainPrompt.correction = brain.prompt.correction;
   brainPrompt.reset = brain.prompt.reset;
   controlPlane.mount(brain.extend(swarmControlMount(swarmService)));
   if (workstreamService) controlPlane.mount(brain.extend(workstreamControlMount(workstreamService)));
-  refreshRemoteAgents = () => {
-    workstreamService?.refreshRemoteAgents();
-    swarmService.refreshRemoteMembers();
-  };
-  const stopRemoteAgentRefresh = collaboration.subscribe(refreshRemoteAgents);
-  const savedCollaboration = getSettings().collaboration;
-  if (savedCollaboration?.enabled && savedCollaboration.ownerId) {
-    void collaboration.connect({ hubUrl: savedCollaboration.hubUrl, ownerId: savedCollaboration.ownerId }).catch(error => {
-      console.warn('[collaboration] connection restore failed', error instanceof Error ? error.name : '');
-    });
-  }
+  // Plain conversations get project memory on its own plane, without any coordination tools.
+  const brainPlane = brain.sessionPlane(agentTokens.scope('brain'), () => controlPlane.url('brain'));
+  controlPlane.mount(brainPlane.mount);
   let swarmEndpointReady = false;
   try {
     await controlPlane.listen();
@@ -623,7 +636,7 @@ app.whenReady().then(async () => {
     return {
       serverPath: agentMcpServerPath, command: node, args: [agentMcpServerPath],
       env: agentMcpEnv(credentials),
-      requiredTool: 'CreateTask', approvedTools: [...WORKSTREAM_TOOL_NAMES, BRAIN_QUERY], secrets: [credentials.token],
+      requiredTool: 'CreateTask', approvedTools: [...WORKSTREAM_TOOL_NAMES, MEMORY_READ, ...MEMORY_WRITE_TOOLS], secrets: [credentials.token],
     };
   };
   // One token per main conversation: lobby until a Swarm binds it, then that Swarm's coordinator.
@@ -634,7 +647,18 @@ app.whenReady().then(async () => {
     return {
       serverPath: agentMcpServerPath, command: node, args: [agentMcpServerPath],
       env: agentMcpEnv(credentials),
-      requiredTool: 'start_swarm', approvedTools: ['start_swarm', ...SWARM_TOOL_NAMES, BRAIN_QUERY], secrets: [credentials.token],
+      requiredTool: 'start_swarm', approvedTools: ['start_swarm', ...SWARM_TOOL_NAMES, MEMORY_READ, ...MEMORY_WRITE_TOOLS], secrets: [credentials.token],
+    };
+  };
+  const brainOnlyMcp = (sessionId: string) => {
+    const node = resolveBinaryFromPath('node');
+    if (!node) throw new Error('Project memory MCP Server needs node on PATH');
+    const credentials = brainPlane.credentials(sessionId);
+    return {
+      serverPath: agentMcpServerPath, command: node, args: [agentMcpServerPath],
+      env: agentMcpEnv(credentials),
+      // Memory is optional: a missing tool never blocks a plain conversation.
+      requiredTool: null, approvedTools: [MEMORY_READ, ...MEMORY_WRITE_TOOLS], secrets: [credentials.token],
     };
   };
   const swarmIdleSweep = setInterval(() => {
@@ -649,7 +673,7 @@ app.whenReady().then(async () => {
   const driverRegistry = new DriverRegistry([
     {
       id: 'codex', label: 'Codex', command: 'codex', capabilities: driverCapabilities('codex'),
-      launch: (sessionId, cwd, events, { swarmId, swarmLobby, workstreamId }) => {
+      launch: (sessionId, cwd, events, { swarmId, swarmLobby, workstreamId, brainMcp }) => {
         if (workstreamId) {
           const { serverPath, env, requiredTool, approvedTools, secrets } = workstreamMcp(sessionId, workstreamId);
           return launchCodexPilot({ cwd, events, mcp: { serverPath, env, requiredTool, approvedTools, secrets } });
@@ -657,6 +681,10 @@ app.whenReady().then(async () => {
         if (swarmId || swarmLobby) {
           const { serverPath, env, requiredTool, approvedTools, secrets } = swarmCoordinatorMcp(sessionId);
           return launchCodexPilot({ cwd, events, mcp: { serverPath, env, requiredTool, approvedTools, secrets } });
+        }
+        if (brainMcp) {
+          const { serverPath, env, requiredTool, approvedTools, secrets } = brainOnlyMcp(sessionId);
+          return launchCodexPilot({ cwd, events, mcp: { serverPath, env, requiredTool, approvedTools, secrets, optional: true } });
         }
         return launchCodexPilot({ cwd, events });
       },
@@ -669,6 +697,10 @@ app.whenReady().then(async () => {
         }
         if (options?.swarmId || options?.swarmLobby) {
           const { command, args, env, requiredTool, approvedTools, secrets } = swarmCoordinatorMcp(sessionId);
+          return { command, args, env, requiredTool, approvedTools, secrets };
+        }
+        if (options?.brainMcp) {
+          const { command, args, env, requiredTool, approvedTools, secrets } = brainOnlyMcp(sessionId);
           return { command, args, env, requiredTool, approvedTools, secrets };
         }
         throw new Error('协调 MCP 只能挂载到 Swarm 或 Workstream 会话');
@@ -689,7 +721,7 @@ app.whenReady().then(async () => {
     agentPermissions: () => getAgentPermissions(),
     isRoot: () => typeof process.getuid === 'function' && process.getuid() === 0,
     swarmInstructions: (_sessionId, swarmId) =>
-      buildSwarmCoordinatorInstructions(swarmService.requireSession(swarmId), swarmAvailableClis()),
+      buildSwarmCoordinatorInstructions(swarmService.requireSession(swarmId), swarmAvailableClis(), swarmService.brainFindings),
     // One idle signal for Swarm coordinators and Workstream Orchestrators, routed by who owns the session.
     onSessionIdle: (sessionId) => {
       const workstreamId = workstreamOfSession(sessionId);
@@ -718,6 +750,8 @@ app.whenReady().then(async () => {
     // failed Swarm startup never breaks plain conversations.
     swarmLobby: () => swarmEndpointReady && Boolean(resolveBinaryFromPath('node')) && plainConversationAutoTeam(swarmSettings()),
     swarmLobbyInstructions: () => buildSwarmLobbyInstructions(swarmAvailableClis()),
+    // Same guard as the lobby: without the endpoint or node the conversation simply runs without memory tools.
+    brainMcp: () => swarmEndpointReady && Boolean(resolveBinaryFromPath('node')) && memoryEnabled(),
     // D1 / I10: with Workstreams the sessions live in their own file; the pre-Workstream
     // agent-sessions.json is imported read-only once and never written again.
     storageFile: () => sessionStorage.storageFile,
@@ -931,21 +965,75 @@ app.whenReady().then(async () => {
     },
   });
   agentSessionsIpcRef = agentSessionsIpc;
-  const [{ BrainProjects }, { registerBrainIpc }] = await Promise.all([
-    import('./project-brain/projects.js'),
-    import('./ipc/project-brain.js'),
-  ]);
-  const brainProjects = new BrainProjects(join(app.getPath('userData'), 'project-brain'), {
-    secrets: () => agentTokens.redactionSecrets(),
-  });
-  const disposeBrain = registerBrainIpc(ipcCtx, { ...brainDeps, projects: brainProjects }, () => brain.reader.invalidate(),
-    change => {
-      brain.reader.corrections.invalidate(change);
-      agentSessions.invalidateBrainQuotes(change);
+
+  // Restored tasks may wake a coordinator. Bind sessions and their tools before reconnecting.
+  refreshRemoteAgents = () => {
+    workstreamService?.refreshRemoteAgents();
+    swarmService.refreshRemoteMembers();
+  };
+  const stopRemoteAgentRefresh = collaboration.subscribe(refreshRemoteAgents);
+  const savedCollaboration = getSettings().collaboration;
+  if (savedCollaboration?.enabled && savedCollaboration.ownerId) {
+    void collaboration.connect({ hubUrl: savedCollaboration.hubUrl, ownerId: savedCollaboration.ownerId }).catch(error => {
+      console.warn('[collaboration] connection restore failed', error instanceof Error ? error.name : '');
     });
+  }
+
+  const [{ registerBrainIpc }, { TidyUpRunner }, { tidyUpChats }, { runToollessTurn, tidyUpCli }, { DEFAULT_MEMORY_TIDY_UP }] = await Promise.all([
+    import('./ipc/project-brain.js'),
+    import('./project-brain/tidy-up-runner.js'),
+    import('./project-brain/tidy-up-chats.js'),
+    import('./memory-tidy-up-cli.js'),
+    import('./orchestration/orchestration-settings.js'),
+  ]);
+  const sendMemory = (channel: string, payload: unknown) => {
+    const win = ipcCtx.liveWindow();
+    if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) win.webContents.send(channel, payload);
+  };
+  notifyMemoryChanged = (key) => sendMemory('memory:changed', { ...(key ? { key } : {}) });
+  // Never in a sleeping machine: a run cut short by sleep is recorded as missed and tried again.
+  let machineAwake = true;
+  powerMonitor.on('suspend', () => { machineAwake = false; });
+  powerMonitor.on('resume', () => { machineAwake = true; });
+  const tidyUpSetting = () => {
+    const stored = swarmSettings().memoryTidyUp ?? DEFAULT_MEMORY_TIDY_UP;
+    return { on: memoryEnabled() && stored.on, every: stored.every, at: stored.at };
+  };
+  const memoryTidyUp = new TidyUpRunner({
+    memory: autoMemory,
+    projects: () => memoryProjects.list().map((p) => p.projectId).filter((key) => existsSync(autoMemory.paths(key).file)),
+    setting: tidyUpSetting,
+    chats: (key, since) => tidyUpChats({
+      sessions: () => agentSessions.list(), timeline: (id) => agentSessions.getTimeline(id), bind: (cwd) => memoryProjects.bind(cwd, false),
+    }, key, since),
+    run: async (prompt, signal) => {
+      const cli = tidyUpCli(swarmSettings().memoryTidyUp?.cli);
+      if (!cli) throw new Error('需要安装 Codex 或 Claude Code');
+      return runToollessTurn({ cli, prompt, signal });
+    },
+    awake: () => machineAwake,
+    changed: (key) => notifyMemoryChanged(key),
+    applied: (key, summary) => sendMemory('memory:tidied', { key, at: summary.at, rowId: summary.rowId }),
+  });
+  const memoryTidyTimer = setInterval(() => { void memoryTidyUp.tick(); }, 60_000);
+  memoryTidyTimer.unref?.();
+  let tidyWasOn = tidyUpSetting().on;
+  const offMemorySettings = onOrchestrationSettingsChanged(() => {
+    const on = tidyUpSetting().on;
+    // Turning the schedule back on lifts the automatic stop after repeated failures.
+    if (on && !tidyWasOn) for (const { projectId } of memoryProjects.list()) void memoryTidyUp.resume(projectId);
+    tidyWasOn = on;
+    notifyMemoryChanged();
+  });
+  const disposeBrain = registerBrainIpc(ipcCtx, {
+    ...brainDeps, memory: autoMemory, projects: memoryProjects, tidyUp: memoryTidyUp, enabled: memoryEnabled,
+    changed: (key) => notifyMemoryChanged(key),
+  });
   stopCodexWorkersOnQuit = () => {
     // Always disposed so the final state is saved; sessions resume on the next launch.
     const sessions = agentSessions.dispose();
+    clearInterval(memoryTidyTimer);
+    void autoMemory.record.historySettled();
     clearInterval(swarmIdleSweep);
     swarmWakes?.dispose();
     systemWakes.close();
@@ -963,6 +1051,7 @@ app.whenReady().then(async () => {
   disposeOrchestration = () => {
     agentSessionsIpc.dispose();
     disposeBrain();
+    offMemorySettings();
     offSwarmCeiling();
     offWorkstreamSettings();
     workstreamIpc?.dispose();

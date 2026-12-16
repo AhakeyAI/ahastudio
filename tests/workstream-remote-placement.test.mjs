@@ -1,7 +1,73 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { readFile, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { AutoMemory, USER_MEMORY_KEY } from '../dist-electron/project-brain/auto-memory.js';
+import { MemoryProjects } from '../dist-electron/project-brain/memory-projects.js';
+import { MemorySessionSync } from '../dist-electron/project-brain/memory-session-sync.js';
+import { createBrainMcp } from '../dist-electron/project-brain-mcp.js';
+import { brainContext } from '../dist-electron/project-brain-host.js';
 import { RemoteSwarmDispatch } from '../dist-electron/collaboration/remote-swarm-dispatch.js';
 import { git, makeRepo, makeRuntime, tmpDir, waitFor } from './helpers/workstream-harness.mjs';
+
+test('local memory follows Git worktrees, never remote placement, follow-up or receipt', async t => {
+  const root = tmpDir(t);
+  const repo = makeRepo(root);
+  const dir = join(root, 'project-brain');
+  const memory = new AutoMemory(dir);
+  const projects = new MemoryProjects(dir);
+  const key = await projects.bind(repo);
+  assert.ok(key);
+  const seeds = [[key, '- Fact: private-index\n'], [USER_MEMORY_KEY, '- Prefers: private-preference\n']];
+  for (const [id, text] of seeds) {
+    await memory.ensure(id);
+    await writeFile(memory.paths(id).file, text);
+  }
+  const sent = [];
+  const remote = {
+    dispatch: async input => { sent.push(input); return 'remote-task'; },
+    operate: async (...args) => sent.push(args),
+    status: () => ({ status: 'snapshot-ready', text: 'Decided: unreviewed result' }),
+  };
+  let localPrompt;
+  const { service, ws, store } = await makeRuntime(t, {
+    root, repo, behaviors: { here: async ({ prompt }) => { localPrompt = prompt; } },
+    extra: { remote, brainPrompt: request => sync.prompt(request) },
+  });
+  const context = brainContext({}, service);
+  const enabled = () => true;
+  const sync = new MemorySessionSync(memory, projects, { enabled, cwdOf: target => context.resolve(target).cwd });
+  const person = service.personCaller(ws.id);
+  const local = await service.spawnAgent(person, { handle: 'here', brief: 'inspect', cli: 'codex' });
+  await waitFor(() => localPrompt);
+  assert.match(localPrompt, /private-index/);
+  assert.match(localPrompt, /private-preference/);
+  const away = await service.spawnAgent(person, { handle: 'away', cli: 'codex', brief: 'inspect', remoteDeviceId: 'B' });
+  await service.sendMessage(person, { sessionId: away.agentId, message: 'continue' });
+  service.refreshRemoteAgents();
+  assert.equal(sent.length, 2);
+  assert.doesNotMatch(JSON.stringify(sent), /private-index|private-preference|MemoryRead|MemoryRemember|MemoryForget/);
+
+  const brain = createBrainMcp({ memory, projects, sync, enabled }, service);
+  const mount = brain.extend({
+    toolPattern: /^_context$/,
+    authenticate: agentId => {
+      const { role, taskId } = store.getAgent(ws.id, agentId);
+      return { workstreamId: ws.id, agentId, role, taskId };
+    },
+    dispatch: async () => ({ tools: ['SendMessage'], toolDefs: [] }),
+  });
+  const here = mount.authenticate(local.agentId);
+  const there = mount.authenticate(away.agentId);
+  assert.deepEqual((await mount.dispatch(here, '_context')).tools,
+    ['SendMessage', 'MemoryRemember', 'MemoryForget', 'MemoryRead']);
+  const { hits } = await mount.dispatch(here, 'MemoryRead', { query: 'private-index' });
+  assert.equal(hits[0].text, '- Fact: private-index');
+  assert.deepEqual((await mount.dispatch(there, '_context')).tools, ['SendMessage']);
+  assert.equal((await mount.dispatch(there, 'MemoryRead', { scope: 'user' })).status, 'unavailable');
+  assert.equal((await mount.dispatch(there, 'MemoryRemember', { fact: 'Fact: unreviewed' })).status, 'unavailable');
+  for (const [id, text] of seeds) assert.equal(await readFile(memory.paths(id).file, 'utf8'), text);
+});
 
 test('pending and failed remote placements never resume locally, including after restart without the service', async t => {
   const root = tmpDir(t);

@@ -11,6 +11,7 @@ import type { GoalCommandAction } from '../lib/composer-slash-commands';
 import { effortLabel } from '../lib/composer-tokens';
 import { composerDrafts } from '../lib/composer-drafts';
 import type { BrainQuote } from '../types';
+import { TidyUpLine } from './agent-session/TidyUpLine';
 import { composerTargets } from '../lib/composer-targets';
 import { createSessionFileLinkChecker } from '../lib/session-file-link-checker';
 import { folderName } from '../lib/session-title';
@@ -826,6 +827,7 @@ export function AgentSessionView({
               </button>
             </div>
           )}
+          {direct && sessionId && <TidyUpLine target={{ kind: 'session', id: sessionId }} />}
           <SessionComposer
             // A retargeted tab gets a fresh composer that loads the new session's draft.
             key={draftKey}
@@ -854,6 +856,7 @@ export function AgentSessionView({
             {...(slashControl ? { slash: slashControl } : {})}
             usage={usage}
             contextUsage={info?.contextUsage ?? null}
+            brainContext={info?.brainContext ?? null}
             {...(contextMaintenance ? { contextMaintenance } : {})}
             usageLimits={showsUsageLimits ? usageLimits : null}
             draftKey={draftKey}

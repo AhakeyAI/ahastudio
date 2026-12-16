@@ -525,4 +525,9 @@ test('swarmAutoTeam: plain conversations get the Swarm lobby only when explicitl
   assert.deepEqual(normalizeOrchestrationSettings({ swarmAutoTeam: true }), { swarmAutoTeam: true });
   assert.deepEqual(normalizeOrchestrationSettings({ swarmAutoTeam: false }), { swarmAutoTeam: false });
   assert.deepEqual(normalizeOrchestrationSettings({}), {});
+  // Project Brain's retired switches are read without error and dropped.
+  assert.deepEqual(normalizeOrchestrationSettings({ brainChangeProposals: false }), {});
+  assert.deepEqual(normalizeOrchestrationSettings({ autoMemoryEnabled: false }), { autoMemoryEnabled: false });
+  assert.deepEqual(normalizeOrchestrationSettings({ memoryTidyUp: { on: false, every: 'week', at: '25:00' } }),
+    { memoryTidyUp: { on: false, every: 'week', at: '03:00' } });
 });

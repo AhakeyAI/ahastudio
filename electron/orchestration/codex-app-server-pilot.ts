@@ -356,7 +356,7 @@ export function codexTurnInput(prompt: string, attachments: readonly AgentTurnAt
 }
 
 export function codexMcpConfigArgs(
-  node: string, mcp: { serverPath: string; env: Record<string, string>; approvedTools?: readonly string[] },
+  node: string, mcp: { serverPath: string; env: Record<string, string>; approvedTools?: readonly string[]; optional?: boolean },
 ): string[] {
   const mcpEnv = Object.entries(mcp.env).map(([key, value]) => `${key} = ${JSON.stringify(value)}`).join(', ');
   return [
@@ -364,22 +364,28 @@ export function codexMcpConfigArgs(
     '-c', `mcp_servers.aha.args=${JSON.stringify([mcp.serverPath])}`,
     '-c', `mcp_servers.aha.env={ ${mcpEnv} }`,
     '-c', 'mcp_servers.aha.enabled=true',
-    '-c', 'mcp_servers.aha.required=true',
-    // Disable Codex's built-in multi-agent and collaboration-mode instructions whenever Aha MCP is
-    // attached: Codex 0.172+ ignores deprecated features.multi_agent alone and still appends
-    // <multi_agent_role>/<multi_agent_mode> developer messages after developerInstructions unless
-    // agents.enabled and include_collaboration_mode_instructions are also disabled.
-    '-c', 'agents.enabled=false',
-    '-c', 'include_collaboration_mode_instructions=false',
-    '-c', 'features.multi_agent=false',
-    '-c', 'features.multi_agent_v2=false',
+    // An optional server (project memory in a plain conversation) must never fail the conversation
+    // or change how Codex itself works.
+    ...(mcp.optional ? [] : codexCoordinationArgs),
     ...(mcp.approvedTools ?? WORKER_APPROVED_MCP_TOOLS)
       .flatMap((tool) => ['-c', `mcp_servers.aha.tools.${tool}.approval_mode="approve"`]),
   ];
 }
 
+const codexCoordinationArgs = [
+  '-c', 'mcp_servers.aha.required=true',
+  // Disable Codex's built-in multi-agent and collaboration-mode instructions whenever Aha MCP is
+  // attached: Codex 0.172+ ignores deprecated features.multi_agent alone and still appends
+  // <multi_agent_role>/<multi_agent_mode> developer messages after developerInstructions unless
+  // agents.enabled and include_collaboration_mode_instructions are also disabled.
+  '-c', 'agents.enabled=false',
+  '-c', 'include_collaboration_mode_instructions=false',
+  '-c', 'features.multi_agent=false',
+  '-c', 'features.multi_agent_v2=false',
+];
+
 export function codexAppServerArgs(
-  node: string | null, mcp?: { serverPath: string; env: Record<string, string>; approvedTools?: readonly string[] },
+  node: string | null, mcp?: { serverPath: string; env: Record<string, string>; approvedTools?: readonly string[]; optional?: boolean },
 ): string[] {
   return ['app-server', '--stdio', ...(mcp ? codexMcpConfigArgs(node!, mcp) : [])];
 }
@@ -402,6 +408,8 @@ export function launchCodexPilot(options: {
     requiredTool?: string | null;
     approvedTools?: readonly string[];
     secrets?: readonly string[];
+    /** Not required at startup and no change to Codex's own multi-agent defaults. */
+    optional?: boolean;
   };
   events: AgentSessionEvents;
 }): CodexAppServerPilot {

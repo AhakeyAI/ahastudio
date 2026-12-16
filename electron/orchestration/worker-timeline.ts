@@ -113,10 +113,18 @@ export interface WorkerTimelineMessageItem extends ItemBase {
   text: string;
 }
 
+/** What one turn changed in project memory, for its collapsed receipt; values already redacted. */
+export interface WorkerTimelineMemoryNote {
+  added: string[];
+  removed: string[];
+  topics: string[];
+}
+
 export interface WorkerTimelineNoticeItem extends ItemBase {
   kind: 'notice';
   level: 'info' | 'warning' | 'error';
   text: string;
+  memory?: WorkerTimelineMemoryNote;
 }
 
 export interface WorkerTimelineSettlementItem extends ItemBase {
@@ -219,7 +227,7 @@ export type WorkerTimelineEvent =
       field: 'text' | 'summary' | 'output' | 'progress';
       delta: string;
     }
-  | { type: 'notice'; id?: string; level: 'info' | 'warning' | 'error'; text: string };
+  | { type: 'notice'; id?: string; level: 'info' | 'warning' | 'error'; text: string; memory?: WorkerTimelineMemoryNote };
 
 export const TIMELINE_LIMITS = {
   output: 64 * 1024,
@@ -545,7 +553,7 @@ export class WorkerTimeline {
         return;
       case 'notice': {
         const id = event.id ?? `notice-${++this.noticeSeq}`;
-        this.upsertItem(turn, { id, kind: 'notice', level: event.level, text: event.text, completedAt: this.now() });
+        this.upsertItem(turn, { id, kind: 'notice', level: event.level, text: event.text, ...(event.memory ? { memory: event.memory } : {}), completedAt: this.now() });
         return;
       }
     }

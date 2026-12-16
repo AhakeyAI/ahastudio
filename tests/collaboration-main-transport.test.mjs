@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fixtureAvailable, startDevice, startHub, until } from './fixtures/collaboration-harness.mjs';
 import { createDispatchRepositories, git } from './fixtures/collaboration-git.mjs';
@@ -69,6 +69,12 @@ test('dual Electron starts a Workstream-compatible worker on a new local reposit
   });
   const hub = await startHub(t);
   await Promise.all([mkdir(profileA), mkdir(profileB), mkdir(repo)]);
+  const memories = [profileA, profileB].map(profile => join(profile, 'project-brain', 'USER_MEMORY.md'));
+  const preference = '- Prefers: private-preference\n';
+  for (const file of memories) {
+    await mkdir(dirname(file));
+    await writeFile(file, preference);
+  }
   a = await startDevice(t, profileA);
   b = await startDevice(t, profileB);
   await a.call('connect', hub.account, hub.token);
@@ -115,7 +121,8 @@ test('dual Electron starts a Workstream-compatible worker on a new local reposit
     listDevices: () => devices, status: () => ({ text: null }),
     dispatch: input => a.call('dispatch', input),
   };
-  const rt = await makeRuntime(t, { root: dir, repo, availableClis: [], extra: { remote },
+  const brainPrompt = t.mock.fn(async () => 'private-index\n');
+  const rt = await makeRuntime(t, { root: dir, repo, availableClis: [], extra: { remote, brainPrompt },
     autonomy: { memberCeiling: { policy: 'workspace-write', permission: { permissionMode: 'accept-edits', readOnly: false } } } });
   const orch = startMcp(rt.service.orchestratorCredentials(rt.ws.id));
   t.after(() => orch.close());
@@ -165,6 +172,8 @@ test('dual Electron starts a Workstream-compatible worker on a new local reposit
   await until(async () => Promise.all((await readdir(reviews).catch(() => []))
     .map(name => readFile(join(reviews, name, 'remote.txt'), 'utf8').catch(() => ''))),
   contents => contents.includes(firstFile) && contents.includes(firstFile + 'Second turn\nSecond line\n'));
+  assert.equal(brainPrompt.mock.callCount(), 0);
+  for (const file of memories) assert.equal(await readFile(file, 'utf8'), preference);
   const relay = await a.call('relayCounts');
   assert.ok(relay.mailboxWrites > 0);
   assert.equal(relay.burnedBundles, 1);

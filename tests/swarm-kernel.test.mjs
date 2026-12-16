@@ -201,7 +201,8 @@ test('Swarm MCP discovers and dispatches a remote-only CLI under a read-only cap
     status: () => ({ status: 'running', text: null }),
     operate: async (...args) => sent.push(args),
   };
-  const { service, drivers } = await makeSwarm(t, { repo, availableClis: [], remote });
+  const brainPrompt = t.mock.fn(async () => 'member-private-index');
+  const { service, drivers } = await makeSwarm(t, { repo, availableClis: [], remote, brainPrompt });
   const swarm = await service.createSwarm({ title: 'remote', objective: 'test', repoPath: repo });
   const { url, token } = service.coordinatorCredentials(swarm.id);
   const coord = startMcp({ AHA_SWARM_URL: url, AHA_SWARM_TOKEN: token });
@@ -218,6 +219,9 @@ test('Swarm MCP discovers and dispatches a remote-only CLI under a read-only cap
   assert.equal(snapshot.members.find(member => member.name === 'scout').remoteTaskId, 'peer-task');
   await coord.call('post_message', { text: '@scout continue' });
   assert.equal(sent[1][1], 'supplement');
+  assert.equal(sent[1][3], '@scout continue');
+  assert.equal(brainPrompt.mock.callCount(), 0);
+  assert.doesNotMatch(JSON.stringify(sent), /member-private-index|MemoryRead|MemoryRemember|MemoryForget/);
   service.deps.remote = undefined;
   await assert.rejects(service.killMember(swarm.id, 'scout'), /跨设备服务不可用/);
   assert.notEqual(service.store.findMember(swarm.id, 'scout').state, 'killed');

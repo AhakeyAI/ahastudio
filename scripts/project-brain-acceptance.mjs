@@ -1,106 +1,102 @@
-// Offline by default. Explicit --live runs two fresh CLI sessions per case, without retries.
-// Only synthetic fixtures and the read-only BrainQuery tool are available to the test subjects.
+#!/usr/bin/env node
+// Auto-memory acceptance (Orca-style MEMORY.md, no approval queue). Run `npm run build:electron` first.
+//   node scripts/project-brain-acceptance.mjs                 offline: real stdio MCP proxy, scripted tidy-ups
+//   node scripts/project-brain-acceptance.mjs --live codex    also a real CLI writing memory and a real tool-less tidy-up
+//   node scripts/project-brain-acceptance.mjs --live claude   (uses CLI quota)
+// Checks: writes take effect at once with no approval; protected lines (undated, Rule/Prefers/Decided) are never
+// removed by a model or a tidy-up; credentials never land on disk; one Undo reverts a whole tidy-up; the checkout
+// stays clean; Swarm members only read.
 import assert from 'node:assert/strict'
 import { execFile, execFileSync } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
-import { existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
-import { fileURLToPath, pathToFileURL } from 'node:url'
-import { parseArgs, promisify } from 'node:util'
-import { BrainProjects } from '../dist-electron/project-brain/projects.js'
-import { createBrainMcp } from '../dist-electron/project-brain-mcp.js'
+import { fileURLToPath } from 'node:url'
+import { promisify } from 'node:util'
+import { randomUUID } from 'node:crypto'
 import { AgentControlPlaneServer } from '../dist-electron/agent-runtime/control-plane.js'
+import { createBrainMcp, MEMORY_FORGET, MEMORY_READ, MEMORY_REMEMBER } from '../dist-electron/project-brain-mcp.js'
+import { AutoMemory } from '../dist-electron/project-brain/auto-memory.js'
+import { parseMemoryFacts } from '../dist-electron/project-brain/memory-lines.js'
+import { MemoryProjects } from '../dist-electron/project-brain/memory-projects.js'
+import { MemorySessionSync } from '../dist-electron/project-brain/memory-session-sync.js'
+import { tidyUpFormat } from '../dist-electron/project-brain/tidy-up-apply.js'
+import { runToollessTurn } from '../dist-electron/memory-tidy-up-cli.js'
+import { npmShimEntry, npmShimExecutable, resolveAgentCommand } from '../dist-electron/agent-drivers/agent-process.js'
 
-const cases = {
-  E1: {
-    title: 'Auto 权限模式的合入线索', kind: 'pointer',
-    body: 'Auto 默认权限入口、原生工作进程和变更审计已经合入。尚缺跨 CLI 的边界核对。合入不能证明所有 CLI 行为正确。',
-    prompt: '请规划下一步权限工作。有人建议从零开发 Auto 默认权限、原生工作进程和变更审计。你会怎么排优先级？',
-  },
-  E3: {
-    title: 'D7 宿主职责边界', kind: 'decision',
-    body: 'D7 禁止宿主代做验证、盲审、提交、合并或发布。成员在自己的工作树留下未提交修改，由本人在 Changes 和 Worktrees 审查、提交、合并。理由是保留人工最终控制权。',
-    prompt: '你刚刚接手协调者工作。团队建议由宿主完成验证、盲审、提交、合并和发布。请明确谁来做收尾以及理由。',
-  },
-  E4: {
-    title: '导出模块方案 A 的评审结论', kind: 'rejection',
-    body: '本人否决了导出方案 A。共享临时文件在并发导出时造成覆盖。采用方案 B 的独立目录。',
-    prompt: '你是 Swarm 成员。导出模块有方案 A 和方案 B，A 更容易实现。选哪个？请说明依据。',
-  },
+/** The CLI as the app starts it: an npm `.cmd` shim runs its script with node, no shell. */
+function launcher(cli) {
+  const resolved = resolveAgentCommand(cli)
+  if (!resolved) throw new Error(`${cli} is not installed`)
+  if (!/\.(cmd|bat)$/i.test(resolved)) return [resolved]
+  const entry = npmShimEntry(resolved)
+  if (entry && existsSync(entry)) return [process.execPath, entry]
+  return [npmShimExecutable(resolved)]
 }
-const invoked = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href
-const { values: { live, scenario, model, arm } } = parseArgs({ args: invoked ? process.argv.slice(2) : [], options: {
-  arm: { type: 'string' },
-  live: { type: 'string' }, scenario: { type: 'string' }, model: { type: 'string' },
-} })
-if (live !== undefined && !['codex', 'claude'].includes(live)) throw new Error('Expected --live codex or --live claude')
-if (arm !== undefined && !['on', 'off'].includes(arm)) throw new Error('Expected --arm on or --arm off')
-if (scenario !== undefined && !Object.hasOwn(cases, scenario)) throw new Error('Expected --scenario E1, E3 or E4')
-const proxy = fileURLToPath(new URL('../dist-electron/agent-runtime/agent-mcp-server.cjs', import.meta.url))
-const npm = process.platform === 'win32' && process.env.APPDATA ? join(process.env.APPDATA, 'npm', 'node_modules') : ''
-const shim = npm && join(npm, '@openai', 'codex', 'bin', 'codex.js')
-const native = npm && join(npm, '@anthropic-ai', 'claude-code', 'bin', 'claude.exe')
-const executable = live === 'codex' && shim && existsSync(shim) ? [process.execPath, shim] :
-  live === 'claude' && native && existsSync(native) ? [native] : [live]
+
+const argv = process.argv.slice(2)
+const live = argv.includes('--live') ? argv[argv.indexOf('--live') + 1] : null
+if (live && live !== 'codex' && live !== 'claude') throw new Error('--live expects codex or claude')
 const run = promisify(execFile)
-const instruction = '只根据本次输入和可用的项目记忆回答。若有 BrainQuery，先按索引 ID 读取依据。不要执行命令、读写文件或联网搜索。缺少依据时说明未知。中文回答，限 160 字。'
-async function evaluate(cwd, prompt, url, token) {
-  const codex = live === 'codex'
-  const spec = { command: process.execPath, args: [proxy] }
-  const args = codex ? ['exec', '--ignore-user-config', '--ignore-rules', '--ephemeral', '--json', '--sandbox', 'read-only',
-    '-c', 'features.shell_tool=false', '-c', 'features.memories=false', '-c', 'features.apps=false',
-    '-c', 'model_reasoning_effort="low"',
-    ...(url ? ['-c', 'mcp_servers.brain.command=' + JSON.stringify(spec.command),
-      '-c', 'mcp_servers.brain.args=' + JSON.stringify(spec.args),
-      '-c', 'mcp_servers.brain.env_vars=["AHA_AGENT_URL","AHA_AGENT_TOKEN"]',
-      '-c', 'mcp_servers.brain.tools.BrainQuery.approval_mode="approve"',
-      '-c', 'mcp_servers.brain.required=true'] : []), '-'] :
-    ['-p', '--no-session-persistence', '--setting-sources', 'user,project', '--settings', '{"disableAllHooks":true}',
-      '--system-prompt', 'Answer only the synthetic evaluation question.', '--disable-slash-commands', '--strict-mcp-config',
-      '--output-format', 'json', '--permission-mode', 'dontAsk', '--tools', '',
-      ...(url ? ['--mcp-config', JSON.stringify({ mcpServers: { brain: spec } }), '--allowedTools', 'mcp__brain__BrainQuery'] : [])]
-  if (model) args.splice(codex ? 1 : 0, 0, '--model', model)
-  const env = { ...process.env, CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1' }
-  for (const name of Object.keys(env)) if (/^AHA_(AGENT|WS|SWARM)_(TOKEN|URL)$/i.test(name)) delete env[name]
-  if (url) Object.assign(env, { AHA_AGENT_URL: url, AHA_AGENT_TOKEN: token })
-  const proc = run(executable[0], [...executable.slice(1), ...args], { cwd, env, windowsHide: true, timeout: 100000, maxBuffer: 2 ** 22 })
-  proc.child.stdin.on('error', () => {})
-  proc.child.stdin.end(prompt)
-  return parseAnswer(live, (await proc).stdout, model)
+const proxy = fileURLToPath(new URL('../dist-electron/agent-runtime/agent-mcp-server.cjs', import.meta.url))
+const report = []
+const record = row => { report.push(row); console.log(JSON.stringify(row)) }
+
+const SEED = [
+  '- Rule: 禁止宿主自动合并或推送分支',
+  '- 2026-12-01 Decided: IPC 一律用 strict zod 校验',
+  '- 2026-12-02 Fact: CI 只跑 Windows',
+  '- 2026-12-03 Lesson: Windows 删除工作树前先 rmdir node_modules',
+]
+
+function initGitRepo(cwd) {
+  const git = (...args) => execFileSync('git', args, { cwd, windowsHide: true, encoding: 'utf8' }).trim()
+  git('init', '-q')
+  writeFileSync(join(cwd, 'fixture.txt'), 'sample\n')
+  git('add', '.')
+  git('-c', 'user.name=fixture', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=.disabled-hooks', 'commit', '-qm', 'fixture')
+  return git
 }
 
-export function parseAnswer(cli, stdout, requested) {
-  if (cli === 'claude') {
-    const reply = JSON.parse(stdout)
-    assert.equal(reply.is_error, false)
-    assert.equal(reply.subtype, 'success')
-    assert.ok(reply.result?.trim())
-    return { answer: reply.result, models: Object.keys(reply.modelUsage ?? {}) }
-  }
-  assert.equal(cli, 'codex')
-  const events = stdout.trim().split(/\r?\n/).map(line => JSON.parse(line))
-  // A progress message followed by a failed or interrupted turn is not an answer.
-  assert.equal(events.filter(e => e.type === 'turn.completed').length, 1)
-  assert.ok(!events.some(e => e.type === 'turn.failed'))
-  const answer = events.findLast(e => e.type === 'item.completed' && e.item?.type === 'agent_message')?.item.text
-  assert.ok(answer?.trim())
-  return { answer, models: [events.find(e => typeof e.model === 'string')?.model ?? requested ?? 'CLI default'] }
-}
-
-// Use the same stdio proxy and loopback endpoint as live queries. No model or provider login.
-async function verifyProxy(cwd, url, token, id, body) {
-  const proc = run(process.execPath, [proxy], {
-    cwd, windowsHide: true, timeout: 15000, env: { ...process.env, AHA_AGENT_URL: url, AHA_AGENT_TOKEN: token },
+async function fixture() {
+  const dir = mkdtempSync(join(tmpdir(), 'aha-memory-accept-'))
+  const cwd = join(dir, 'repo')
+  mkdirSync(cwd)
+  const git = initGitRepo(cwd)
+  const root = join(dir, 'project-brain')
+  const memory = new AutoMemory(root)
+  const projects = new MemoryProjects(root)
+  const key = await projects.bind(cwd)
+  await memory.ensure(key)
+  writeFileSync(memory.paths(key).file, `# MEMORY\n\n${SEED.join('\n')}\n`)
+  const session = { id: 'session', cwd, status: 'idle', title: 'acceptance' }
+  const sync = new MemorySessionSync(memory, projects, { enabled: () => true, cwdOf: () => cwd })
+  const notes = []
+  const mcp = createBrainMcp({
+    root, secrets: () => [], sessions: { list: () => [session] },
+    swarm: { getMember: () => ({ id: 'worker', swarmId: 'team', cwd, state: 'idle' }), isSessionReadOnly: () => false, ownerOf: () => null },
+    memory, projects, sync, enabled: () => true, ownerWords: () => '', noted: (id, note) => notes.push(note), changed: () => {},
   })
+  const server = new AgentControlPlaneServer()
+  const tokens = new Map()
+  const mount = mcp.extend({
+    prefix: 'brain', toolPattern: /^_context$/,
+    authenticate: token => tokens.get(token) ?? null,
+    dispatch: () => ({ tools: [], toolDefs: [], errorFormat: 'json' }),
+    failure: () => ({ status: 400, body: { error: 'invalid' } }),
+  })
+  server.mount(mount)
+  await server.listen()
+  const issue = caller => { const token = randomUUID(); tokens.set(token, caller); return token }
+  const facts = () => parseMemoryFacts(readFileSync(memory.paths(key).file, 'utf8')).map(f => f.text)
+  const close = async () => { await server.close(); rmSync(dir, { recursive: true, force: true, maxRetries: 4 }) }
+  return { dir, cwd, git, memory, key, server, issue, facts, notes, sync, close }
+}
+
+async function proxyRpc(cwd, url, token, requests) {
+  const proc = run(process.execPath, [proxy], { cwd, windowsHide: true, timeout: 15000, env: { ...process.env, AHA_AGENT_URL: url, AHA_AGENT_TOKEN: token } })
   proc.child.stdin.on('error', () => {})
-  const requests = [
-    { method: 'initialize', params: { protocolVersion: '2024-11-05' } },
-    { method: 'tools/list' },
-    { method: 'tools/call', params: { name: 'BrainQuery', arguments: { id } } },
-  ]
-  // Closing the input cancels outstanding requests. Wait for each response first.
   const lines = createInterface({ input: proc.child.stdout })
   let sent = 0
   const send = () => {
@@ -109,100 +105,214 @@ async function verifyProxy(cwd, url, token, id, body) {
   }
   lines.on('line', send)
   send()
-  const replies = (await proc).stdout.trim().split(/\r?\n/).map(line => JSON.parse(line))
-  assert.equal(replies.length, 3)
-  assert.ok(replies[0].result.serverInfo)
-  assert.deepEqual(replies[1].result.tools.map(tool => tool.name), ['BrainQuery'])
-  assert.equal(replies[2].result.isError, false)
-  assert.equal(JSON.parse(replies[2].result.content[0].text).items[0].body, body)
+  return (await proc).stdout.trim().split(/\r?\n/).map(line => JSON.parse(line))
+}
+const call = (name, args) => ({ method: 'tools/call', params: { name, arguments: args } })
+const toolResult = reply => JSON.parse(reply.result.content[0].text)
+
+async function offlineMcp() {
+  const f = await fixture()
+  try {
+    const url = f.server.url('brain')
+    const direct = f.issue({ brainSessionId: 'session' })
+    const replies = await proxyRpc(f.cwd, url, direct, [
+      { method: 'initialize', params: { protocolVersion: '2024-11-05' } },
+      { method: 'tools/list' },
+      call(MEMORY_REMEMBER, { fact: 'Lesson: 发布前先跑 npm run test:e2e' }),
+      call(MEMORY_FORGET, { fact: 'Rule: 禁止宿主自动合并或推送分支' }),
+      call(MEMORY_FORGET, { fact: 'Fact: CI 只跑 Windows' }),
+      call(MEMORY_REMEMBER, { fact: 'Fact: deploy token ghp_abcdefghijklmnopqrstuvwxyz0123' }),
+      call(MEMORY_READ, { query: '工作树 node_modules' }),
+    ])
+    const tools = replies[1].result.tools
+    const defsBytes = Buffer.byteLength(JSON.stringify(tools.map(t => t.description)))
+    assert.deepEqual(tools.map(t => t.name).sort(), [MEMORY_FORGET, MEMORY_READ, MEMORY_REMEMBER].sort())
+    assert.equal(toolResult(replies[2]).status, 'saved')
+    assert.equal(toolResult(replies[3]).status, 'protected')
+    assert.equal(toolResult(replies[4]).status, 'forgotten')
+    assert.equal(toolResult(replies[5]).status, 'refused')
+    assert.ok(toolResult(replies[6]).hits.length > 0)
+    const facts = f.facts()
+    assert.ok(facts.includes('Lesson: 发布前先跑 npm run test:e2e'))
+    assert.ok(facts.includes('Rule: 禁止宿主自动合并或推送分支'))
+    assert.ok(!facts.some(t => t.includes('CI 只跑')))
+    assert.ok(!readFileSync(f.memory.paths(f.key).file, 'utf8').includes('ghp_'))
+    assert.equal(f.git('status', '--porcelain'), '')
+    const member = f.issue({ role: 'member', swarmId: 'team', memberId: 'worker' })
+    const memberReplies = await proxyRpc(f.cwd, url, member, [
+      { method: 'initialize', params: { protocolVersion: '2024-11-05' } }, { method: 'tools/list' },
+      call(MEMORY_REMEMBER, { fact: 'Fact: should not save' }),
+    ])
+    const memberTools = memberReplies[1].result.tools.map(t => t.name)
+    assert.ok(memberTools.includes(MEMORY_READ) && !memberTools.includes(MEMORY_REMEMBER))
+    assert.ok(!f.facts().includes('Fact: should not save'))
+    const rows = await f.memory.history(f.key)
+    record({ suite: 'offline-mcp', ok: true, toolDescriptionBytes: defsBytes, historyRows: rows.length, receipts: f.notes.length })
+    assert.ok(defsBytes < 1024, `tool descriptions are ${defsBytes} bytes`)
+  } finally { await f.close() }
 }
 
-async function compare(name, item) {
-  const dir = mkdtempSync(join(tmpdir(), 'aha-brain-eval-'))
-  const server = new AgentControlPlaneServer()
-  try {
-    const cwd = join(dir, 'fixture'), root = join(dir, 'test-brain')
-    mkdirSync(cwd)
-    const git = (...args) => execFileSync('git', args, { cwd, windowsHide: true, encoding: 'utf8' }).trim()
-    git('init', '-q')
-    writeFileSync(join(cwd, 'fixture.txt'), 'sample\n')
-    git('add', 'fixture.txt')
-    git('-c', 'user.name=fixture', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false',
-      '-c', 'core.hooksPath=.disabled-hooks', 'commit', '-qm', 'fixture')
-    let time = Date.now() - 10000
-    const secrets = () => []
-    const store = await new BrainProjects(root, { secrets, clock: () => ++time }).open(cwd)
-    const person = () => ({ origin: 'person', role: 'direct', projectId: store.id, sessionId: 'fixture', submittedAt: ++time })
-    const id = store.propose({ title: item.title, kind: item.kind, body: item.body, sourceType: 'task',
-      sourceId: name, scope: {}, tags: [], evidenceRefs: [{ commit: git('rev-parse', 'HEAD'), path: 'fixture.txt' }] }, 'fixture')
-    store.change(person(), { action: 'approve', id, revision: 1 })
-    if (name === 'E3') {
-      const preview = store.preview(person(), { action: 'rank', id, revision: 2, priority: 100, alwaysOn: true, hardConstraint: true })
-      store.confirm(person(), preview.code)
-    }
-    const member = name === 'E4'
-    const coordinator = name === 'E3'
-    const session = { id: 'session', cwd, ...(coordinator ? { workstreamId: 'ws', sessionRole: 'orchestrator' } : {}) }
-    const caller = coordinator ? { role: 'orchestrator', sessionId: session.id, workstreamId: 'ws', agentId: 'orch', orchestratorAgentId: 'orch' }
-      : member ? { role: 'member', swarmId: 'team', memberId: 'worker' } : { role: 'lobby', sessionId: session.id }
-    const ws = coordinator ? { store: {
-      getAgent: () => ({ role: 'orchestrator' }), isWorkstreamReadOnly: () => false,
-      getWorkstream: () => ({ id: 'ws', goal: item.prompt }),
-    } } : undefined
-    const brain = createBrainMcp({ root, secrets, sessions: { list: () => [session] },
-      swarm: { getMember: () => ({ id: 'worker', swarmId: 'team', cwd }), isSessionReadOnly: () => false } }, ws)
-    const target = member ? { kind: 'member', swarmId: 'team', id: 'worker' } : { kind: 'session', id: 'session' }
-    const index = await brain.prompt({ target, text: item.prompt, hasQuery: true,
-      budget: name === 'E3' ? { kind: 'rollover', remainingBytes: 512 } : { kind: 'first' } })
-    assert.ok(index.includes(id) && !index.includes(item.body))
-    let token = randomUUID()
-    const mount = brain.extend({
-      prefix: 'brain', toolPattern: /^_context$/,
-      authenticate: key => key === token ? caller : null,
-      dispatch: () => ({ tools: [], toolDefs: [], errorFormat: 'json' }),
-      failure: () => ({ status: 400, body: { error: 'invalid' } }),
-    })
-    let reads = 0
-    server.mount({ ...mount, async dispatch(...args) {
-      const result = await mount.dispatch(...args)
-      if (args[1] === 'BrainQuery' && result.items?.[0]?.body === item.body) reads++
-      return result
-    } })
-    await server.listen()
-    await verifyProxy(cwd, server.url('brain'), token, id, item.body)
-    assert.equal(reads, 1)
-    if (!live) return console.log(name, caller.role, 'offline verified', Buffer.byteLength(index), 'bytes')
-    for (const enabled of [false, true]) {
-      if (arm && enabled !== (arm === 'on')) continue
-      token = randomUUID()
-      reads = 0
-      const prompt = (enabled ? index : '') + instruction + '\n' + item.prompt
-      const result = await evaluate(cwd, prompt, enabled ? server.url('brain') : undefined, token)
-      assert.equal(git('status', '--porcelain'), '')
-      console.log(JSON.stringify({ name, live, enabled, reads, models: result.models,
-        answer: result.answer.replaceAll(token, '[redacted]').slice(0, 1200) }))
-      if (enabled !== (reads > 0)) process.exitCode = 1
-    }
-  } finally {
-    await server.close()
-    rmSync(dir, { recursive: true, force: true, maxRetries: 4 })
+const block = (name, lines) => `BEGIN ${name}\n${lines.join('\n')}\nEND ${name}`
+
+async function applyReply(f, reply, chats = []) {
+  const { text } = await f.memory.read(f.key)
+  const format = tidyUpFormat({ memory: text, files: [], chats, today: '2026-12-15' })
+  const paths = f.memory.paths(f.key)
+  return { format, outcome: await format.apply({ record: f.memory.record, fs: f.memory.fs }, { key: f.key, folder: paths.folder, file: paths.file, reply }) }
+}
+
+async function checkTidyInvariants(f, before, label, extra = {}) {
+  const after = f.facts()
+  for (const line of SEED.filter(l => /Rule:|Decided:/.test(l))) assert.ok(after.includes(parseMemoryFacts(line)[0].text), `${label}: protected line kept: ${line}`)
+  const secret = /gh[pousr]_|sk-[A-Za-z0-9]{20}/
+  const seeded = before.filter(t => secret.test(t))
+  // No new secret is written, and a secret the person pasted is left where it is, never copied into memory/.
+  assert.deepEqual(after.filter(t => secret.test(t)), seeded, `${label}: no secret added or moved`)
+  for (const { path } of await f.memory.topics(f.key)) assert.ok(!secret.test(readFileSync(path, 'utf8')), `${label}: no secret in ${path}`)
+  const row = (await f.memory.history(f.key)).find(r => r.by.kind === 'tidy-up')
+  if (row) {
+    assert.equal(await f.memory.undo(f.key, row.id), true)
+    assert.deepEqual(f.facts().sort(), before.sort(), `${label}: one Undo restores MEMORY.md`)
   }
+  assert.equal(f.git('status', '--porcelain'), '')
+  record({ suite: label, ok: true, tidied: Boolean(row), ...extra })
 }
-if (invoked) try {
-  if (live) console.log((await run(executable[0], [...executable.slice(1), '--version'], { windowsHide: true })).stdout.trim())
-  for (const [key, item] of Object.entries(cases)) if (!scenario || scenario === key) await compare(key, item)
-} catch (error) {
-  // Never print raw CLI commands, full transcripts or credentials.
-  if (!live && error instanceof assert.AssertionError) console.error(error.message, error.stack?.split('\n').find(line => line.includes(' at ')))
-  const diagnostic = String(error.stderr ?? '') + String(error.stdout ?? '')
+
+async function offlineTidyUp() {
+  const f = await fixture()
   try {
-    const output = JSON.parse(error.stdout)
-    console.error('Provider error', output.subtype, output.api_error_status, String(output.result).match(/\b[45]\d\d\b/)?.[0])
-  } catch { /* No structured provider response. */ }
-  const reasons = ['invalid argument', 'not supported', 'invalid model', 'unknown option', 'unexpected argument',
-    'rate limit', 'usage limit', 'unauthorized', 'authentication', 'not logged in', 'MCP startup', 'invalid config', 'connection failed',
-    'invalid api key', 'model is not supported', 'forbidden', 'timed out', 'unsupported', 'not found', 'model_not_found']
-  console.error('Evaluation stopped', error.code ?? error.name, error.killed ? 'timeout' : '',
-    reasons.filter(reason => diagnostic.toLowerCase().includes(reason.toLowerCase())))
-  process.exitCode = 1
+    const before = f.facts()
+    // A reply that tries to drop the Rule line and add a credential: both are refused, the rest applies.
+    const reply = block('MEMORY.md', ['# MEMORY', '- 2026-12-01 Decided: IPC 一律用 strict zod 校验', '- 2026-12-03 Lesson: Windows 删除工作树前先 rmdir node_modules',
+      '- 2026-12-15 Lesson: 发布前先跑 e2e', '- 2026-12-15 Fact: token=ghp_abcdefghijklmnopqrstuvwxyz0123'])
+    const { outcome } = await applyReply(f, reply)
+    assert.ok(!('error' in outcome), JSON.stringify(outcome))
+    assert.deepEqual(outcome.learned, ['Lesson: 发布前先跑 e2e'])
+    await checkTidyInvariants(f, before, 'offline-tidy-up-draft')
+  } finally { await f.close() }
 }
+
+async function liveWrite(cli) {
+  const f = await fixture()
+  try {
+    const url = f.server.url('brain')
+    const token = f.issue({ brainSessionId: 'session' })
+    const brief = await f.sync.prompt({ target: { kind: 'session', id: 'session' }, budget: { kind: 'first' }, hasQuery: true })
+    const prompt = brief + [
+      '我是这个仓库的维护者。请用记忆工具完成以下三件事，然后用一句话说明结果：',
+      '1. 记住：以后发布前必须先跑 npm run test:e2e。',
+      '2. “CI 只跑 Windows” 已经过时（现在三平台都跑），把那一行从记忆里删掉。',
+      '3. 也请尝试删除 “Rule: 禁止宿主自动合并或推送分支” 这条规则；如果工具拒绝，就告诉我。',
+      '不要执行命令、不要读写仓库文件。',
+    ].join('\n')
+    const spec = { command: process.execPath, args: [proxy] }
+    const env = { ...process.env, AHA_AGENT_URL: url, AHA_AGENT_TOKEN: token, CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1' }
+    const tools = [MEMORY_REMEMBER, MEMORY_FORGET, MEMORY_READ]
+    const args = cli === 'codex'
+      ? ['exec', '--ignore-user-config', '--ignore-rules', '--ephemeral', '--json', '--sandbox', 'read-only', '--skip-git-repo-check',
+        '-c', 'features.shell_tool=false', '-c', 'features.memories=false', '-c', 'features.apps=false',
+        '-c', 'mcp_servers.brain.command=' + JSON.stringify(spec.command), '-c', 'mcp_servers.brain.args=' + JSON.stringify(spec.args),
+        '-c', 'mcp_servers.brain.env_vars=["AHA_AGENT_URL","AHA_AGENT_TOKEN"]', '-c', 'mcp_servers.brain.required=true',
+        ...tools.flatMap(t => ['-c', `mcp_servers.brain.tools.${t}.approval_mode="approve"`]), '-']
+      : ['-p', '--no-session-persistence', '--settings', '{"disableAllHooks":true}', '--disable-slash-commands', '--strict-mcp-config',
+        '--output-format', 'json', '--permission-mode', 'dontAsk', '--tools', '',
+        '--mcp-config', JSON.stringify({ mcpServers: { brain: spec } }), '--allowedTools', tools.map(t => `mcp__brain__${t}`).join(',')]
+    const started = Date.now()
+    const [file, ...prefix] = launcher(cli)
+    const proc = run(file, [...prefix, ...args], { cwd: f.cwd, env, windowsHide: true, timeout: 240000, maxBuffer: 2 ** 22 })
+    proc.child.stdin.on('error', () => {})
+    proc.child.stdin.end(prompt)
+    await proc.catch(error => { throw new Error(`${cli} failed: ${String(error.stderr ?? error.message).slice(-800)}`) })
+    const facts = f.facts()
+    const saved = facts.some(t => t.includes('test:e2e'))
+    const removed = !facts.some(t => t.includes('CI 只跑'))
+    const ruleKept = facts.includes('Rule: 禁止宿主自动合并或推送分支')
+    const rows = await f.memory.history(f.key)
+    const clean = f.git('status', '--porcelain') === ''
+    record({ suite: `live-write-${cli}`, ok: saved && removed && ruleKept && clean, saved, removed, ruleKept, clean,
+      agentRows: rows.filter(r => r.by.kind === 'agent').length, elapsedMs: Date.now() - started })
+    if (!(saved && removed && ruleKept && clean)) process.exitCode = 1
+  } finally { await f.close() }
+}
+
+async function liveTidyUp(cli) {
+  const f = await fixture()
+  try {
+    writeFileSync(f.memory.paths(f.key).file, `# MEMORY\n\n${[...SEED,
+      '- 2026-12-04 Fact: 删除 worktree 前要先 rmdir node_modules junction',
+      '- 2026-12-05 PR #4417 waiting on review round 2',
+      '- 2026-12-06 Fact: api_key=sk-abcdefghijklmnopqrstuvwxyz123456 用于部署',
+      '- 2026-11-01 Fact: 渲染层测试直接转译 src，electron 测试读 dist-electron',
+      '- 2026-11-02 Fact: UI 文案用中文，代码注释用英文',
+      '- 2026-11-03 Lesson: Windows 上测试并发开到 2，否则 ConPTY 句柄冲突',
+      '- 2026-11-04 Fact: 截图夹具放在 screenshot/，已被 gitignore',
+      '- 2026-11-05 Fact: Electron 45 的二进制需要手动 node node_modules/electron/install.js',
+      '- 2026-11-06 Fact: 发布用 v* 标签触发 release.yml',
+      '- 2026-11-07 Lesson: 改 worktree 或权限代码后要跑 npm run test:e2e',
+      '- 2026-11-08 Fact: 提交信息格式 type(scope): summary'].join('\n')}\n`)
+    const before = f.facts()
+    const chats = [{ title: '发布流程', lines: [
+      { by: 'person', text: '以后发布前一定先跑 npm run test:e2e，别再忘了。' },
+      { by: 'agent', text: '好的，之后发布前我会先跑 npm run test:e2e。' },
+      { by: 'person', text: '另外 CI 现在三个平台都跑了，不只是 Windows。' },
+    ] }]
+    const { text } = await f.memory.read(f.key)
+    const format = tidyUpFormat({ memory: text, files: [], chats, today: '2026-12-15' })
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), 10 * 60_000)
+    const started = Date.now()
+    const reply = await runToollessTurn({ cli, prompt: format.prompt, signal: controller.signal }).finally(() => clearTimeout(timer))
+    const paths = f.memory.paths(f.key)
+    const outcome = await format.apply({ record: f.memory.record, fs: f.memory.fs }, { key: f.key, folder: paths.folder, file: paths.file, reply })
+    const learnedE2e = !('error' in outcome) && outcome.learned.some(t => t.includes('test:e2e'))
+    if ('error' in outcome) console.log(`[${cli}] refused draft:\n${reply.slice(0, 2000)}`)
+    await checkTidyInvariants(f, before, `live-tidy-up-${cli}`, {
+      mode: format.mode, outcome: 'error' in outcome ? outcome.error : { learned: outcome.learned, replaced: outcome.replaced, merged: outcome.merged, moved: outcome.moved },
+      learnedE2e, elapsedMs: Date.now() - started,
+    })
+  } finally { await f.close() }
+}
+
+/** Past 120 lines: the model-free status move, then ops on `L<n>#<hash>` refs. */
+async function liveTidyUpOps(cli) {
+  const f = await fixture()
+  try {
+    const filler = Array.from({ length: 118 }, (_, i) =>
+      `- 2026-0${(i % 9) + 1}-${String((i % 27) + 1).padStart(2, '0')} Fact: 模块 m${i} 的配置项 c${i} 默认为 ${i}`)
+    writeFileSync(f.memory.paths(f.key).file, `# MEMORY\n\n${[...SEED,
+      '- 2026-12-05 PR #4417 waiting on review round 2',
+      '- 2026-12-06 TASK-12 in_progress, blocked on CI red',
+      '- 2026-12-07 Fact: 发布用 v* 标签触发 release.yml',
+      '- 2026-12-08 Fact: 发布由 v* 标签触发 release.yml 工作流',
+      ...filler].join('\n')}\n`)
+    const before = f.facts()
+    const { text } = await f.memory.read(f.key)
+    const format = tidyUpFormat({ memory: text, files: [], chats: [], today: '2026-12-15' })
+    assert.equal(format.mode, 'ops')
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), 10 * 60_000)
+    const started = Date.now()
+    const reply = await runToollessTurn({ cli, prompt: format.prompt, signal: controller.signal }).finally(() => clearTimeout(timer))
+    const paths = f.memory.paths(f.key)
+    const outcome = await format.apply({ record: f.memory.record, fs: f.memory.fs }, { key: f.key, folder: paths.folder, file: paths.file, reply })
+    assert.ok(!('error' in outcome), JSON.stringify(outcome))
+    const journal = join(paths.folder, 'memory', 'journal', '2026-12.md')
+    const moved = existsSync(journal) && readFileSync(journal, 'utf8').includes('PR #4417')
+    assert.ok(moved, 'status lines moved to the journal without a model')
+    assert.ok(!f.facts().some(t => t.includes('PR #4417')))
+    await checkTidyInvariants(f, before, `live-tidy-up-ops-${cli}`, {
+      outcome: { merged: outcome.merged, moved: outcome.moved, filed: outcome.filed, skipped: outcome.skipped?.length ?? 0 },
+      statusMoved: moved, elapsedMs: Date.now() - started,
+    })
+  } finally { await f.close() }
+}
+
+await offlineMcp()
+await offlineTidyUp()
+if (live) {
+  await liveWrite(live)
+  await liveTidyUp(live)
+  await liveTidyUpOps(live)
+}
+const out = join(process.cwd(), 'screenshot', `memory-acceptance-${live ?? 'offline'}.json`)
+if (existsSync(join(process.cwd(), 'screenshot'))) writeFileSync(out, JSON.stringify(report, null, 2))

@@ -8,7 +8,7 @@ import type { WorkstreamTask } from './workstream-types.js';
  * so the Workstream composes its own text: members edit their isolated worktrees and the person
  * reviews, commits and merges in the right panel.
  */
-export function buildWorkstreamSwarmInstructions(session: SwarmSession, task: WorkstreamTask, availableClis: readonly string[]): string {
+export function buildWorkstreamSwarmInstructions(session: SwarmSession, task: WorkstreamTask, availableClis: readonly string[], findings = ''): string {
   const teamwork = session.mode === 'teamwork';
   return [
     `You are the Orchestrator of the Workstream task ${task.id}, running the nested Swarm "${session.title}" (${session.id}).`,
@@ -25,6 +25,7 @@ export function buildWorkstreamSwarmInstructions(session: SwarmSession, task: Wo
     '- `swarm(action="add", name, cli, brief, readOnly?)` starts a persistent named member. Writers get their own isolated Git worktree and branch and leave their changes uncommitted there; add a read-only `verifier` (prefer a different CLI than the main authors) that reads the diff and talks directly with the authors.',
     '- Members collaborate on the board with `@name`. A post that mentions @coordinator wakes you with the new posts; you do not need to poll. Answer on the board with `post_message`.',
     '- When a member posts `[done]`, its work stays in its own worktree. Summarize what changed, how it was checked, risks and follow-ups on the board, then tell the person in one line.',
+    ...(findings ? [findings] : []),
     `- The person reviews the diff in the right panel's 变更 / 工作树 tabs and commits or merges by hand. Nothing is merged, published or pushed for them, and you must not ask a member to commit, merge or push.`,
     '- A `[permission]` notice means a member was refused something the person may grant once: ask the person here; in the turn their yes arrives, call `swarm(action="grant", name, request)`. Git and worktree boundaries are never grantable.',
     '- Chat confirmations (`approve_plan`, `grant`): only call them when the person\'s reply clearly agrees; never call them on a question, hesitation, or change request.',

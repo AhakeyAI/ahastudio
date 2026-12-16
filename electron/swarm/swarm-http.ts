@@ -45,7 +45,7 @@ export async function dispatchSwarmTool(
     if (!caller.sessionId) throw new OrchestrationError('operation_rejected', '只有主对话可以启动 Swarm。', { reason: 'permission_denied' });
     const started = await service.startFromLobby(caller, args);
     const session = service.requireSession(started.swarmId);
-    return { ...started, instructions: buildSwarmCoordinatorInstructions(session, service.availableClis()) };
+    return { ...started, instructions: buildSwarmCoordinatorInstructions(session, service.availableClis(), service.brainFindings) };
   }
   assertSwarmToolAllowed(caller, tool, args);
   switch (tool) {

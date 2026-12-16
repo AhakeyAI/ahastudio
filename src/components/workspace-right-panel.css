@@ -91,7 +91,9 @@
 .wrp-tab { display: flex; align-items: center; flex-shrink: 0; height: 28px; border-radius: 6px; color: var(--wrp-muted); transition: background-color var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard); }
 .wrp-tab:hover { background: var(--wrp-hover-soft); color: var(--wrp-ink); }
 .wrp-tab.is-active { background: var(--wrp-tab-active-bg); color: var(--wrp-ink-strong); }
+.wrp-tabs .wrp-tab { max-width: 100%; }
 .wrp-tabs .wrp-tab > button:first-child {
+  min-width: 0;
   display: flex; align-items: center; gap: 6px; height: 100%; padding: 0 12px 0 10px; border: 0; border-radius: inherit;
   background: transparent; color: inherit; cursor: pointer; white-space: nowrap; font-size: 13px; max-width: 180px;
 }

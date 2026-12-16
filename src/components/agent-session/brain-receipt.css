@@ -14,9 +14,7 @@
   overflow-wrap: anywhere;
   user-select: text;
 }
-.brain-receipt header, .brain-receipt label { display: flex; gap: 10px; align-items: baseline; }
-.brain-receipt header { color: var(--workspace-muted); margin-bottom: 6px; }
-.brain-receipt header button { margin-left: auto; }
-.brain-receipt label { padding: 8px 0; border-top: 1px solid var(--workspace-line); }
+.brain-receipt header { display: flex; gap: 10px; align-items: baseline; color: var(--workspace-muted); margin-bottom: 6px; }
+.brain-receipt header button:first-of-type { margin-left: auto; }
 .brain-receipt button { cursor: pointer; color: inherit; background: var(--workspace-bg); border: 1px solid var(--workspace-line); border-radius: 6px; padding: 3px 8px; }
 .brain-receipt button:hover { color: var(--workspace-ink-strong); border-color: currentColor; }

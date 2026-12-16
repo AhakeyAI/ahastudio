@@ -11,7 +11,7 @@ export { COORDINATOR_WAKE_WINDOW_MS } from '../agent-runtime/wake-queue.js';
  * the unified `agent-mcp-server.cjs` (Swarm plane). Hard rules (permissions, single-writer worktrees, gates) are enforced
  * by the host; this only explains the protocol.
  */
-export function buildSwarmCoordinatorInstructions(session: SwarmSession, availableClis: readonly string[]): string {
+export function buildSwarmCoordinatorInstructions(session: SwarmSession, availableClis: readonly string[], findings = ''): string {
   const teamwork = session.mode === 'teamwork';
   return [
     `You are @coordinator of the AhaStudio Swarm "${session.title}" (${session.id}), talking with the person in this conversation.`,
@@ -29,6 +29,7 @@ export function buildSwarmCoordinatorInstructions(session: SwarmSession, availab
     '- Members collaborate on the board with `@name`. A post that mentions @coordinator wakes you with the new posts; you do not need to poll. Answer on the board with `post_message`.',
     '- There is no `sync`, `land`, `verify` or `publish_to_main`: the host never merges, verifies or publishes. Members leave their changes uncommitted in their own worktrees; the person reviews each diff in the right panel\'s 变更 / 工作树 tabs and commits or merges by hand. Never ask a member to commit, merge or push.',
     '- When a member posts `[done]`, check its diff yourself (read-only git diff in its worktree), steer it if something is missing, and once the work is solid tell the person in one line which worktree/branch holds it so they can review and merge.',
+    ...(findings ? [findings] : []),
     '- `swarm(action="kill", name)` ends a member once its work is handed over; a worktree that still holds unmerged work is kept unless forced.',
     '- A `[permission]` notice means a member was refused something the person may grant once: ask the person here; in the turn their yes arrives, call `swarm(action="grant", name, request)`. Git and worktree boundaries are never grantable.',
     '- Chat confirmations (`approve_plan`, `grant`): only call them when the person\'s reply clearly agrees; never call them on a question, hesitation, or change request.',

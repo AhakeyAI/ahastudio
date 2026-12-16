@@ -97,7 +97,8 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   - Security, placement & settings: `permission-policy.ts` (worktree-confined read-only command
     whitelist, `confinedWriteProblem` for allowlisted file edits, unattended guidance, secret-redacted
     audit summaries), `mcp-tool-permissions.ts`, `worker-worktree-placement.ts`,
-    `orchestration-settings.ts` (`swarmAutoTeam`, `swarmAutoCleanup`, `workstreamsEnabled`),
+    `orchestration-settings.ts` (`swarmAutoTeam`, `swarmAutoCleanup`, `workstreamsEnabled`,
+    `autoMemoryEnabled`, `memoryTidyUp`; the retired `brain*` switches are read and dropped),
     `orchestration-types.ts`.
   - Companion headless kernels also live in `electron/agent-drivers/` (Claude, ACP, Pi drivers,
     capabilities, secret redaction), `electron/persistence/` (`AtomicSnapshotWriter`,
@@ -147,6 +148,26 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   - Tests: `tests/swarm-kernel.test.mjs`, `tests/swarm-s2-{wiring,chat}.test.mjs`,
     `tests/swarm-view-model.test.mjs`; real-CLI acceptance: `node scripts/swarm-acceptance.mjs`
     (uses CLI quota).
+- `electron/project-brain/` + `electron/project-brain-mcp.ts` — Auto memory, ported 1:1 from Orca's bot memory: no
+  approval queue. Per repository (bound by Git `commonDir` in `projects.json`, shared by every worktree)
+  `<userData>/project-brain/<projectId>/auto/MEMORY.md` (+ `memory/<topic>.md`, `memory/archive.md`, `memory/journal/YYYY-MM.md`), and the
+  person's `<userData>/project-brain/USER_MEMORY.md`. `auto-memory.ts` is the facade; every write goes through `memory-record.ts`
+  (one queue per memory, guarded CAS writes, `removedSince`) and lands as one row in `memory-history.ts` (`<projectId>/auto-history.json`,
+  1000 rows / 90 days, outside the memory folder; a row that had to redact a secret is not undoable). Protected lines
+  (`memory-line-kinds.ts`: undated, `Rule:/Prefers:/Decided:` or 规则/偏好/决策, standing words incl. Chinese) are never removed by
+  `MemoryForget` or a tidy-up. MCP: `MemoryRemember` / `MemoryForget` / `MemoryRead` (descriptions < 1KB) on the Swarm, Workstream and
+  `brain` planes; Swarm members only read. `memory-session-sync.ts` is the `BrainPromptLoader`: first 200 lines + USER_MEMORY.md at a
+  thread's start, then only outside changes via `correction`; a turn's own writes become one `notice` item with `memory` (the
+  `MemoryUpdatedRow` receipt). Tidy-up (`tidy-up*.ts`, runner ticked from `main.ts`, `memory-tidy-up-cli.ts` tool-less Codex / Claude run):
+  draft format up to 120 lines, else model-free status move + `L<n>#<hash>` ops; memory/ files first, then MEMORY.md, one `tidy-up`
+  History row; 10 failures in a row turn the schedule off. Legacy `brain.json` (v1–v3) is read once, read-only, into the first
+  MEMORY.md (`memory-legacy-import.ts`, marker `legacy-brain-imported.json`) and never written. IPC `memory:*` in
+  `electron/ipc/project-brain.ts` (strict zod, person only; `/memory` and `/brain` commands). Renderer: `src/components/brain/`
+  (`MemoryPanel` 2 tabs, `TidyUpSection`, `TidyUpReviewDialog`), `src/components/agent-session/{MemoryUpdatedRow,TidyUpLine}.tsx`,
+  `src/lib/memory-panel-model.ts`. Tests: `tests/auto-memory*.test.mjs`; acceptance: `node scripts/project-brain-acceptance.mjs`
+  (offline by default; `--live codex|claude` uses CLI quota).
+  Visual harness: `screenshot/brain-preview.html` (mocked bridge, `?view=facts|edit|history|user|review|receipt|empty&w=340&theme=dark`)
+  with `ASV_URL` / `ASV_SHOTS` pointing `screenshot/capture.cjs` at it; its CSS imports must match `src/main.tsx`.
 - `src/components/diff/UnifiedDiffView.tsx` is the only diff renderer (right-panel `PanelPreview`,
   conversation `DiffBlock`, member `WorktreeDiff`); its model is `src/lib/unified-diff-model.ts`. Code
   review context goes to conversations / the Orchestrator / PTYs via `src/lib/agent-prompt-targets.ts`
