@@ -166,6 +166,17 @@ const api = {
   },
 
   git: {
+    onChanged: (cb) => {
+      const listener = (_, change) => cb(change);
+      ipcRenderer.on('git:changed', listener);
+      return () => ipcRenderer.removeListener('git:changed', listener);
+    },
+    capabilities: (opts) => ipcRenderer.invoke('git:capabilities', opts),
+    targets: (opts) => ipcRenderer.invoke('git:targets', opts),
+    sync: (opts) => ipcRenderer.invoke('git:sync', opts),
+    deleteBranch: (opts) => ipcRenderer.invoke('git:delete-branch', opts),
+    commitMessage: (opts) => ipcRenderer.invoke('git:commit-message', opts),
+    cancel: (opts) => ipcRenderer.invoke('git:cancel', opts),
     inspect: (opts) => ipcRenderer.invoke('git:inspect', opts),
     status: (opts) => ipcRenderer.invoke('git:status', opts),
     diff: (opts) => ipcRenderer.invoke('git:diff', opts),

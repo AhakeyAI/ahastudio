@@ -20,6 +20,8 @@ export function isGitStatusEqual(a: GitStatusResult | null | undefined, b: GitSt
   if (!a || !b) return false;
   if (!a.ok || !b.ok) return !a.ok && !b.ok && a.error === b.error;
   if (a.isGitRepo !== b.isGitRepo
+    || a.identity !== b.identity || a.stagedHash !== b.stagedHash || a.commonDir !== b.commonDir
+    || a.upstreamGone !== b.upstreamGone
     || a.rootPath !== b.rootPath
     || a.branch !== b.branch
     || a.upstream !== b.upstream

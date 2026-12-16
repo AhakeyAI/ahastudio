@@ -300,6 +300,17 @@ export function WorkspaceRightPanel({
     previewRefreshSignal.bump();
   }, [token, targetToken]);
 
+  // Read through a ref so a status poll does not tear down and re-add the IPC listener.
+  const gitChangedScope = useRef({ scheduleRefresh, gitTarget, tab, targetStatus, status });
+  gitChangedScope.current = { scheduleRefresh, gitTarget, tab, targetStatus, status };
+  useEffect(() => window.vibeMeet.git?.onChanged?.(({ commonDir }) => {
+    const { scheduleRefresh, gitTarget, tab, targetStatus, status } = gitChangedScope.current;
+    if (document.visibilityState !== 'visible' || (tab !== 'changes' && tab !== 'worktrees')) return;
+    const visible = gitTarget && tab === 'changes' ? targetStatus : status;
+    if (!gitTarget && commonDir && visible?.ok && visible.commonDir && commonDir !== visible.commonDir) return;
+    scheduleRefresh(true, true);
+  }), []);
+
   const firstCommandSignal = useRef(true);
   useEffect(() => {
     if (firstCommandSignal.current) {
@@ -778,6 +789,8 @@ export function WorkspaceRightPanel({
     } else if (tab === 'changes') {
       inner = (
         <GitChangesPanel
+          agentTargets={agentTargets}
+          onAgentPromptSent={onAgentPromptSent}
           cwd={gitView.cwd}
           status={targetStatus}
           refresh={async () => {
@@ -826,6 +839,8 @@ export function WorkspaceRightPanel({
   } else if (tab === 'changes') {
     body = (
       <GitChangesPanel
+        agentTargets={agentTargets}
+        onAgentPromptSent={onAgentPromptSent}
         cwd={cwd}
         status={status}
         refresh={async () => {

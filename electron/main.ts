@@ -21,7 +21,7 @@ import { registerAsrIpc } from './ipc/asr.js';
 import type { IpcContext } from './ipc/context.js';
 import { registerDesktopIpc } from './ipc/desktop.js';
 import { registerDialogIpc } from './ipc/dialog.js';
-import { registerGitIpc } from './ipc/git.js';
+import { notifyGitRefresh, registerGitIpc } from './ipc/git.js';
 import { onOrchestrationSettingsChanged, registerSettingsIpc } from './ipc/settings.js';
 import { registerSettingsWindowIpc, settingsWindowSenderId } from './ipc/settings-window.js';
 import { registerShellPtyIpc } from './ipc/shell-pty.js';
@@ -685,6 +685,7 @@ app.whenReady().then(async () => {
     swarmInstructions: (_sessionId, swarmId) =>
       buildSwarmCoordinatorInstructions(swarmService.requireSession(swarmId), swarmAvailableClis()),
     // One idle signal for Swarm coordinators and Workstream Orchestrators, routed by who owns the session.
+    onGitRefresh: cwd => notifyGitRefresh(ipcCtx, cwd),
     onSessionIdle: (sessionId) => {
       const workstreamId = workstreamOfSession(sessionId);
       if (workstreamId && workstreamService) workstreamService.notifySessionIdle(workstreamId);
@@ -1008,6 +1009,9 @@ app.whenReady().then(async () => {
   };
   disposeAgentHooks = registerAgentHooksIpc().dispose;
   registerGitIpc(ipcCtx);
+  app.on('browser-window-focus', (_event, win) => {
+    if (win === ipcCtx.liveWindow()) notifyGitRefresh(ipcCtx);
+  });
   registerWorkspaceFsIpc(ipcCtx);
   registerDialogIpc(ipcCtx);
   registerAsrIpc();

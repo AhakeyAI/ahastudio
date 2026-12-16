@@ -21,6 +21,8 @@ Certain ported, adapted, or bundled components retain their original upstream co
   - `electron/shell-integration/bash-prompt-command-composition.ts`, `electron/shell-integration/powershell-bootstrap.ts`
   - `electron/ipc/launchable-file-type.ts`, `electron/ipc/linked-file-inspection.ts`
   - `electron/agent/agent-prompt-delivery.ts`, `electron/agent/program-status-osc.ts` (adapted portions)
+  - `electron/git/git-exec.ts` (non-interactive Git environment adapted from Orca `9632b2a32d1` `src/main/git/command-runner/git-environment/git-no-prompt-env.ts`)
+  - `electron/git/git-remotes.ts` and `src/lib/git-primary-action.ts` (remote synchronization, push target selection and UI action priorities adapted from Orca `9632b2a32d1` `src/main/git/remotes/remote.ts`, `src/shared/git/remotes/git-push-target-resolution.ts` and `src/shared/source-control/decisions/source-control-primary-action-decision.ts`)
   - `electron/orchestration/orchestration-task-display.ts` (plus orchestration patterns adapted from Orca's orchestration subsystem)
   - `src/lib/document-theme.ts` (root `data-appearance` application and system-theme binding adapted from `src/renderer/src/lib/document-theme.ts`)
   - `src/styles/tokens.css` (token layering, scrollbar recipes, and theme-transition lock adapted into plain CSS from `src/renderer/src/assets/main.css` and `docs/styleguide/**`)

@@ -16,8 +16,10 @@ function fakeCodex(t, dir) {
   mkdirSync(entry, { recursive: true });
   const trace = join(dir, 'trace.json').replaceAll('\\', '/');
   const entryJs = join(entry, 'codex.js');
+  // The host may already supply GIT_CONFIG_COUNT entries. Read only the guard's appended slots.
+  const offset = Number(process.env.GIT_CONFIG_COUNT || 0);
   writeFileSync(entryJs,
-    `require('node:fs').writeFileSync(${JSON.stringify(trace)},JSON.stringify({k0:process.env.GIT_CONFIG_KEY_0,k1:process.env.GIT_CONFIG_KEY_1,v1:process.env.GIT_CONFIG_VALUE_1}));`);
+    `require('node:fs').writeFileSync(${JSON.stringify(trace)},JSON.stringify({k0:process.env.GIT_CONFIG_KEY_${offset},k1:process.env.GIT_CONFIG_KEY_${offset + 1},v1:process.env.GIT_CONFIG_VALUE_${offset + 1}}));`);
   if (process.platform === 'win32') {
     // where.exe finds the .cmd wrapper and the pilot runs the npm entry point with Node.
     writeFileSync(join(bin, 'codex.cmd'), '@echo off');

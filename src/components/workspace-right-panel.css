@@ -166,6 +166,12 @@
 .wrp-inline-error { display: flex; align-items: flex-start; gap: 8px; margin: 6px 8px; padding: 6px 8px; border-radius: var(--radius-xs); background: var(--wrp-err-bg); color: var(--wrp-err-banner-ink); white-space: pre-wrap; word-break: break-word; font-size: var(--fs-label); }
 .wrp-inline-error span { flex: 1; }
 .wrp-inline-error button { border: 0; background: transparent; color: inherit; cursor: pointer; padding: 0 2px; }
+.wrp-inline-error .wrp-inline-error-action { flex-shrink: 0; height: 20px; padding: 0 8px; border: 1px solid color-mix(in srgb, currentColor 55%, transparent); border-radius: 999px; background: color-mix(in srgb, currentColor 10%, transparent); font-weight: 600; white-space: nowrap; line-height: 18px; }
+.wrp-inline-error .wrp-inline-error-action:hover:not(:disabled) { background: color-mix(in srgb, currentColor 20%, transparent); border-color: currentColor; }
+.wrp-inline-error .wrp-inline-error-action:focus-visible { outline: 2px solid currentColor; outline-offset: 1px; }
+.wrp-inline-error .wrp-inline-error-action:disabled { opacity: 0.5; cursor: default; }
+.wrp-inline-error .wrp-inline-error-close { flex-shrink: 0; height: 20px; line-height: 18px; opacity: 0.75; }
+.wrp-inline-error .wrp-inline-error-close:hover { opacity: 1; }
 .wrp-busy { display: flex; align-items: center; gap: 6px; padding: 4px 10px; border-top: 1px solid var(--wrp-line); color: var(--wrp-muted); font-size: var(--fs-label); }
 .wrp-spin { animation: wrp-spin 0.9s linear infinite; }
 @keyframes wrp-spin { to { transform: rotate(360deg); } }
@@ -193,6 +199,18 @@
 
 /* Changes */
 .wrp-changes { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+.wrp-git-destination { margin: 0 12px 4px; font-size: var(--fs-label); color: var(--wrp-muted); white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+.wrp-git-remotes { display: grid; gap: 4px; padding: 6px; margin: 0 8px 4px; background: var(--wrp-surface-tint); border: 1px solid var(--wrp-border); border-radius: var(--radius-sm); min-width: 0; }
+.wrp-git-remotes small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--wrp-muted); }
+.wrp-git-agent, .wrp-git-local { display: flex; align-items: center; min-width: 0; gap: 4px; }
+.wrp-git-remote-actions { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin-top: 2px; }
+.wrp-git-remote-actions .wrp-btn { min-width: 0; padding: 0 6px; }
+.wrp-git-agent { padding: 4px 8px; border-bottom: 1px solid var(--wrp-line); }
+.wrp-changes .wrp-git-agent select, .wrp-changes .wrp-git-agent .wrp-btn { height: 24px; }
+.wrp-git-agent .wrp-btn { flex-shrink: 0; padding: 0 8px; }
+.wrp-git-local .wrp-branch-item { min-width: 0; }
+.wrp-git-tools select, .wrp-git-agent select, .wrp-git-remotes select { min-width: 0; flex: 1; height: 26px; font-size: var(--fs-label); color: var(--wrp-ink-soft); background: var(--wrp-input-bg); border: 1px solid var(--wrp-border); border-radius: var(--radius-xs); }
+.wrp-changes .wrp-inline-error { max-height: 96px; overflow: auto; flex-shrink: 0; margin: 4px 8px; padding: 5px 8px; }
 .wrp-branch-bar { display: flex; align-items: center; gap: 8px; padding: 8px 8px 4px; min-width: 0; }
 .wrp-branch { position: relative; min-width: 0; flex: 1; }
 .wrp-branch-trigger { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; padding: 4px 8px; border: 1px solid transparent; border-radius: var(--radius-xs); background: transparent; color: var(--wrp-ink); cursor: pointer; font-weight: 600; }

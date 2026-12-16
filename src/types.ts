@@ -366,6 +366,7 @@ export interface AgentSessionsApi {
   }) => AgentSessionResult;
   /** Sends now if nothing is running, otherwise queues the message; `queued` says which happened. */
   enqueue?: (opts: {
+    hostComposed?: true;
     id: string; text: string; policy?: AgentSessionPolicy; permission?: AgentPermissionState; model?: string | null; effort?: string | null; network?: boolean;
     freshContext?: boolean; attachments?: AgentTurnAttachment[];
   }) => AgentSessionResult<{ queued: boolean }>;
@@ -705,6 +706,10 @@ export type GitStatusResult =
       behind: number;
       detached: boolean;
       head: string | null;
+      identity?: string;
+      stagedHash?: string;
+      commonDir?: string;
+      upstreamGone?: boolean;
       entries: GitStatusFileEntry[];
     }
   | { ok: false; error: string };
@@ -750,7 +755,30 @@ export type GitWorktreePathResult =
   | { ok: true; path: string }
   | { ok: false; error: string; setupFailed?: true };
 
+export type GitSyncAction = 'fetch' | 'pull' | 'push' | 'publishBranch';
+export type GitSelection = { cwd: string; identity: string; remote?: string };
+export interface GitTargets {
+  remotes: string[];
+  push?: string;
+  fetch?: string;
+  target?: string | null;
+  tracking?: string;
+  upstream?: string | null;
+  pushUrl: string;
+  fetchUrl: string;
+  pushIssue: string;
+  fetchIssue: string;
+  stamp: string;
+}
+type GitReply<T> = ({ ok: true } & T) | { ok: false; error: string; code?: string };
 export interface GitApi {
+  onChanged: (callback: (change: { rootPath?: string; commonDir?: string }) => void) => () => void;
+  capabilities: (opts: { cwd: string; identity: string }) => Promise<GitReply<{ version: string; mergeTree: boolean }>>;
+  targets: (opts: GitSelection) => Promise<GitReply<GitTargets>>;
+  sync: (opts: GitSelection & { action: GitSyncAction; stamp: string; requestId: string }) => Promise<GitMutationResult>;
+  deleteBranch: (opts: { cwd: string; identity: string; branch: string; oid: string }) => Promise<GitMutationResult>;
+  commitMessage: (opts: { cwd: string; identity: string; stagedHash: string; cli: 'codex' | 'claude'; requestId: string }) => Promise<GitReply<{ message: string }>>;
+  cancel: (opts: { requestId: string }) => Promise<GitMutationResult>;
   inspect: (opts: { cwd: string }) => Promise<GitInspectResult>;
   status: (opts: { cwd: string }) => Promise<GitStatusResult>;
   diff: (opts: {
@@ -759,13 +787,14 @@ export interface GitApi {
     staged?: boolean;
     contextLines?: number;
   }) => Promise<GitDiffResult>;
-  stage: (opts: { cwd: string; paths?: string[]; all?: boolean }) => Promise<GitMutationResult>;
-  unstage: (opts: { cwd: string; paths?: string[]; all?: boolean }) => Promise<GitMutationResult>;
-  discard: (opts: { cwd: string; paths: string[] }) => Promise<GitDiscardResult>;
-  commit: (opts: { cwd: string; message: string; amend?: boolean }) => Promise<GitCommitResult>;
+  stage: (opts: { cwd: string; identity?: string; paths?: string[]; all?: boolean }) => Promise<GitMutationResult>;
+  unstage: (opts: { cwd: string; identity?: string; paths?: string[]; all?: boolean }) => Promise<GitMutationResult>;
+  discard: (opts: { cwd: string; identity?: string; paths: string[] }) => Promise<GitDiscardResult>;
+  commit: (opts: { cwd: string; identity?: string; stagedHash?: string; message: string; amend?: boolean }) => Promise<GitCommitResult>;
   branches: (opts: { cwd: string }) => Promise<GitBranchesResult>;
   checkout: (opts: {
     cwd: string;
+    identity?: string;
     branch: string;
     create?: boolean;
     startPoint?: string;

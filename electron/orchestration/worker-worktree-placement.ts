@@ -6,6 +6,7 @@ import {
   listGitWorktrees,
   removeGitWorktree,
 } from '../git/git-service.js';
+import { withGitLocks, gitChanged } from '../git/git-lock.js';
 import { FULL_GIT_OID, runGitCommand, validateGitRefName } from '../git/git-exec.js';
 import { OrchestrationError } from './orchestration-types.js';
 
@@ -306,6 +307,22 @@ async function deletePrefixedOwnedBranch(
   if (!valid || !valid.startsWith(allowedPrefix)) return false;
   const cleanExpectedOid = expectedOid?.trim();
 
+  const repo = await inspectGitRepo(repoRootPath);
+  if (!repo.ok || !repo.commonDir || !repo.rootPath) return false;
+  const { commonDir, rootPath } = repo;
+  return withGitLocks(commonDir, [], async () => {
+    try {
+      return await deleteUnlockedBranch(rootPath, valid, cleanExpectedOid, opts);
+    } finally {
+      gitChanged(rootPath, commonDir);
+    }
+  });
+}
+
+async function deleteUnlockedBranch(
+  repoRootPath: string, valid: string, cleanExpectedOid: string | undefined,
+  opts?: { allowSquashCasDelete?: boolean; beforeDelete?: () => void },
+): Promise<boolean> {
   // Never delete a branch still checked out by any active worktree.
   const listed = await listGitWorktrees(repoRootPath).catch(() => null);
   if (!listed || !listed.ok || !listed.isGitRepo) return false;
