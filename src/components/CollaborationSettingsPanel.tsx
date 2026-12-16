@@ -10,6 +10,7 @@ export function CollaborationSettingsPanel() {
   const [view, setView] = useState<CollaborationSettingsView>();
   const [defaultCrossDevice, setDefaultCrossDevice] = useState(false);
   const [savedBranch, setSavedBranch] = useState('');
+  const [showHistory, setShowHistory] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [recoveryCode, setRecoveryCode] = useState('');
@@ -76,7 +77,7 @@ export function CollaborationSettingsPanel() {
 
   async function copyRecoveryCode() {
     try {
-      await navigator.clipboard.writeText(recoveryCode);
+      await (window.vibeMeet.writeClipboardText?.(recoveryCode) ?? navigator.clipboard.writeText(recoveryCode));
       setCopyStatus('恢复码已复制。');
     } catch {
       setCopyStatus('复制失败，请选中恢复码后手动复制。');
@@ -149,7 +150,7 @@ export function CollaborationSettingsPanel() {
                 <p>可用槽位 {device.availableSlots}/{device.maxSlots} · {device.agents.join('、') || '暂无可用智能体'}</p>
               </div>
               <button className="settings-button" type="button" onClick={() => {
-                void navigator.clipboard.writeText(device.deviceId).catch(() => setError('无法复制设备 ID。'));
+                void (window.vibeMeet.writeClipboardText?.(device.deviceId) ?? navigator.clipboard.writeText(device.deviceId)).catch(() => setError('无法复制设备 ID。'));
               }}>复制 ID</button>
             </div>
           ))}
@@ -168,16 +169,36 @@ export function CollaborationSettingsPanel() {
               void run(() => api.configureDevice({ acceptingTasks }));
             }} /> 接受远端任务
           </label>
+          <label>　并发上限 <select value={view.maxConcurrency} disabled={busy} onChange={event => {
+            const maxConcurrency = Number(event.target.value);
+            void run(() => api.configureDevice({ maxConcurrency }));
+          }}>
+            {Array.from({ length: view.maxLocalWorkers }, (_, i) => <option key={i}>{i + 1}</option>)}
+          </select></label>
+          <p>远端仅支持可验证工具隔离的 Codex。待命保留会话并占用名额，停止后不可追问。调低上限不会中断任务。</p>
         </section>
         {savedBranch && <p role="status">已保留到本地分支 <code>{savedBranch}</code></p>}
         {!!view.receivedTasks?.length && <details className="settings-card">
-          <summary>本机接单记录 · {view.receivedTasks.length}</summary>
-          {view.receivedTasks.map(task => <div className="settings-row" key={task.id}>
-            <div><b>{task.title}</b> · 来自 {task.source}
-              <div>{receivedStatus[task.status] ?? task.status} · 已交付 {task.delivered} 轮</div>
-              {task.error && <small>{task.error}</small>}
-            </div>
-          </div>)}
+          <summary>本机接单 · 占用 {view.receivedTasks.filter(task => task.occupied).length}/{view.maxConcurrency}</summary>
+          <label><input type="checkbox" checked={showHistory} onChange={e => setShowHistory(e.target.checked)} /> 显示已结束记录</label>
+          {view.receivedTasks.filter(task => showHistory || task.occupied || task.protectedResult || task.releaseRequested).map(task => {
+            const verify = task.status === 'stop-unconfirmed';
+            const operation = task.releaseRequested ? 'release' : verify ? 'verify' : 'stop';
+            return <div className="settings-row" key={task.id}>
+              <div style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
+                <b title={task.id}>{task.title} · {task.id.slice(-8)}</b>
+                <div>{task.project} · 来自 {task.source}</div>
+                <div>{receivedStatus[task.status] ?? task.status} · 已交付 {task.delivered} 轮</div>
+                {verify && <small>请重启本机后核验退出。须匹配已交付快照且无待保存内容。</small>}
+                {task.error && <small>{task.error}</small>}
+              </div>
+              {task.peer && (task.occupied || task.releaseRequested) &&
+                <button className="settings-button" type="button" disabled={busy || !view.status.connected}
+                  onClick={() => void run(() => api.manageWorker(task.id, task.attempt, operation))}>
+                  {task.releaseRequested ? '重试释放' : verify ? '核验退出' : '停止'}
+                </button>}
+            </div>;
+          })}
         </details>}
         {view.pendingResults?.map(({ id, attempt, name, recovery, saved, waitingDirect }) => recovery ? (
           <div className="settings-row" key={id}>
@@ -230,6 +251,6 @@ export function CollaborationSettingsPanel() {
 }
 
 const receivedStatus: Record<string, string> = {
-  received: '已接单', pending: '执行完成 · 未交付', running: '运行中', 'snapshot-ready': '待命', stopped: '已停止',
+  offered: '排队中', received: '已接单', pending: '执行完成 · 未交付', running: '运行中', 'snapshot-ready': '待命', stopped: '已停止',
   'stop-unconfirmed': '退出待确认', released: '已释放', failed: '失败', rejected: '已拒绝', reconcile: '待核对',
 };

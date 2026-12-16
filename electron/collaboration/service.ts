@@ -278,7 +278,8 @@ export class CollaborationService {
   }
 
   supportsWorkstreamWorker(deviceId: string) {
-    return this.supportsPeerControl(deviceId) && this.peerControl?.data?.capabilities[deviceId]?.workstreamWorker === true;
+    const peer = this.peerControl?.data?.capabilities[deviceId];
+    return this.supportsPeerControl(deviceId) && peer?.workstreamWorker === true && peer.localToolsOnly === true;
   }
 
   supportsResultRetry(peer: string) {
@@ -509,7 +510,8 @@ export class CollaborationService {
           try {
             if (envelope.kind === 'worker.runtime.reply') assertOutgoingSupplement(this, task);
             else {
-              if (task.stopRequested || task.releaseRequested) return false;
+              if (task.stopRequested || task.releaseRequested ||
+                  !this.supportsWorkstreamWorker(envelope.toDeviceId) || task.agentId !== 'codex') return false;
               this.assertRemotePermission(task.requestId);
             }
             return true;
@@ -539,6 +541,7 @@ export class CollaborationService {
     const legacyBusy = Number(this.projected?.entities.device.find(row => row.id === ctx.deviceId)?.activeTasks ?? 0);
     const maxSlots = config.maxConcurrency;
     const payload = { acceptingTasks: config.acceptingTasks, maxSlots, headlessWorkers: this.options.workstreamWorker === true,
+      localToolsOnly: this.options.workstreamWorker === true,
       workstreamWorker: this.options.workstreamWorker === true, resultRetry: this.options.workstreamWorker === true,
       availableSlots: Math.max(0, maxSlots - (this.localPeerWorkers?.() ?? 0) - legacyBusy -
         peerTaskSlots(peerTasks, ctx.deviceId)) };

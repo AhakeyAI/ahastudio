@@ -3,7 +3,7 @@ import { homedir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
-import { extname, join, resolve } from 'node:path';
+import { extname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   AgentHookServer,
@@ -38,7 +38,7 @@ import {
   normalizeOrchestrationSettings,
 } from './store.js';
 import { getDefaultWorkspaceStateStore } from './persistence/workspace-state-store.js';
-import { resolveDriverPermission, toLegacySessionPolicy, snapshotRunningPermission } from './orchestration/agent-permissions.js';
+import { resolveDriverPermission, snapshotRunningPermission } from './orchestration/agent-permissions.js';
 import { plainConversationAutoTeam } from './orchestration/orchestration-settings.js';
 import { normalizeDriverId } from './agent-drivers/driver-capabilities.js';
 import { CollaborationService } from './collaboration/service.js';
@@ -313,7 +313,6 @@ app.whenReady().then(async () => {
   const { launchCodexPilot } = await import('./orchestration/codex-app-server-pilot.js');
   const { DriverRegistry, nativeDriverEntries, headlessWorkerCommand } =
     await import('./agent-drivers/driver-registry.js');
-  const { launchHeadlessWorkerDriver } = await import('./agent-drivers/driver-registry.js');
   const { resolveAgentCommand } = await import('./agent-drivers/agent-process.js');
   const { resolveBinaryFromPath } = await import('./bin-resolve.js');
   const { dispatchCompanionHttpAction } = await import(
@@ -411,20 +410,27 @@ app.whenReady().then(async () => {
     remoteMetricsPid: (peer, task) => remoteWorkerHost?.pid(peer, task),
   });
   remoteWorkerHost = new RemoteWorkerHost(collaboration, join(app.getPath('userData'), 'remote-worker-intents'),
-    cli => remoteClis().includes(cli), async (cli, cwd, permission, events) => {
+    cli => cli === 'codex' && remoteClis().includes(cli), async (cli, cwd, _permission, events) => {
       if (cli === 'codex') return launchCodexPilot({ cwd, events,
         unattendedWorktree: { gitCommonDir: await resolveLinkedWorktreeGitCommonDir(cwd) } });
-      if (cli === 'claude' || cli === 'antigravity' || cli === 'grok') {
-        return launchHeadlessWorkerDriver(cli, cwd, events, {
-          policy: toLegacySessionPolicy(permission.permissionMode, permission.readOnly),
-        });
-      }
-      throw new Error('此智能体没有可用远端驱动。');
+      throw new Error('此驱动无法验证外发工具隔离，远端仅支持 Codex。');
     });
   let refreshRemoteAgents = () => {};
   const crossDeviceEnabled = () => getSettings().orchestration?.defaultCrossDevice === true;
-  const remoteSwarm = new RemoteSwarmDispatch(collaboration, join(app.getPath('userData'), 'remote-review'),
-    crossDeviceEnabled, () => refreshRemoteAgents());
+  const remoteSwarm: RemoteSwarmDispatch = new RemoteSwarmDispatch(collaboration, join(app.getPath('userData'), 'remote-review'),
+    crossDeviceEnabled, () => refreshRemoteAgents(), path => {
+      const uses = (cwd?: string | null) => {
+        if (!cwd) return false;
+        const child = relative(path, cwd);
+        return !child || (!isAbsolute(child) && !child.startsWith('..'));
+      };
+      return uses(currentCwd) || agentSessions.list().some(row => uses(row.cwd)) ||
+        shellPtyCtrl.tracker.listTerminals().some(row => uses(row.cwd)) ||
+        !!workstreamStore?.listWorkstreams().some(ws => ws.repos.some(repo => uses(repo.rootPath)) ||
+          workstreamStore.listAgents(ws.id, { includeArchived: true }).some(agent => uses(agent.cwd))) ||
+        swarmService.store.listSessions().some(session => uses(session.repoRootPath) ||
+          swarmService.store.listMembers(session.id).some(member => uses(member.worktreePath)));
+    });
   registerCollaborationIpc(collaboration, () => ipcCtx.liveWindow()?.webContents.id ?? null, settingsWindowSenderId,
     () => remoteSwarm.listDevices(), remoteWorkerHost);
   registerPrivateRepositoryIpc(ipcCtx.liveWindow);

@@ -1,10 +1,10 @@
-import { pendingDelivery } from './peer-dispatch-state.js';
+import { occupiesPeerSlot, pendingDelivery } from './peer-dispatch-state.js';
 import type { CollaborationService } from './service.js';
 import type { HubEntity } from './protocol.js';
 import { safePublicationError } from './repository-creation.js';
 import type { RemoteSwarmDispatch } from './remote-swarm-dispatch.js';
 
-const ended = new Set(['stopped', 'released', 'failed', 'rejected', 'reconcile']);
+const ended = new Set(['stopped', 'released', 'failed', 'rejected']);
 
 export function outgoingTask(service: CollaborationService, taskId: string): HubEntity | undefined {
   const deviceId = service.getStatus().deviceId;
@@ -28,6 +28,10 @@ export function assertOutgoingSupplement(service: CollaborationService, task: Hu
   if (task.deliveryError) throw new Error('请先完成上一轮成果回传。');
   if (!service.configuration.getProjectGrant(String(task.projectId))?.authorized) {
     throw new Error('共享项目授权已撤销，无法追问远端任务。');
+  }
+  if ((task.transport === 'peer' || task.taskContext) &&
+      (task.agentId !== 'codex' || !service.supportsWorkstreamWorker(String(task.targetDeviceId)))) {
+    throw new Error('无法确认对端的外发工具隔离。请升级执行设备并重新派发，仍可停止或保全旧任务。');
   }
   if (!['running', 'snapshot-ready'].includes(String(task.status)) || task.stopRequested || task.releaseRequested || task.takenOver) {
     throw new Error('远端任务当前不可接收追问。');
@@ -63,12 +67,19 @@ export function outgoingError(task: HubEntity | undefined, field: 'dispatchFailu
   return typeof message === 'string' ? safePublicationError(message) || undefined : undefined;
 }
 
+export function receivedTaskState(task: HubEntity) {
+  const occupied = occupiesPeerSlot(task);
+  const releaseRequested = task.status !== 'released' && !!task.releaseRequested && !!task.exitConfirmed;
+  const protectedResult = task.status !== 'released' && !!task.deliveryError;
+  return { occupied, releaseRequested, protectedResult };
+}
+
 export function listOutgoingTasks(service: CollaborationService, importStatus?: RemoteSwarmDispatch['importStatus']) {
   if (service.getStatus().connected === false) return [];
   return (service.getSnapshot()?.entities.task ?? []).flatMap(row => {
     const task = outgoingTask(service, row.id);
     if (!task || typeof task.projectId !== 'string' ||
-        (!task.remoteDispatchId && !['received', 'failed', 'rejected', 'released'].includes(String(task.status)))) return [];
+        (!task.remoteDispatchId && !['offered', 'received', 'reconcile', 'stop-unconfirmed', 'stopped', 'failed', 'rejected', 'released'].includes(String(task.status)))) return [];
     const grant = service.configuration.getProjectGrant(task.projectId);
     if (!grant) return [];
     const revoked = !grant.authorized;
@@ -94,9 +105,11 @@ export function listOutgoingTasks(service: CollaborationService, importStatus?: 
       dispatchId: task.id, taskId: task.id, deviceId, name: service.getDeviceMetricsName(deviceId) ?? '远端设备',
       title: String(task.taskTitle ?? task.agentId ?? '远端 Worker'), projectRoot: service.getDispatchSource?.(task.requestId)?.mount.path ?? grant.mount.path,
       status: String(task.status), path, offline, attention, stopping: Boolean(task.stopRequested && !task.exitConfirmed),
-      tooLarge: code === 'RESULT_TOO_LARGE', snapshotOid: latest?.snapshotOid,
+      tooLarge: code === 'RESULT_TOO_LARGE', snapshotOid: result?.status === 'imported' ? latest?.snapshotOid : undefined,
       revoked,
       error: revoked ? '共享项目授权已撤销。' : outgoingError(task, 'dispatchFailure') ?? outgoingError(task, 'deliveryError'),
+      ...receivedTaskState(task),
+      hasOlderReviews: Array.isArray(task.snapshots) && task.snapshots.length > 1,
       result, recovery, pending: Boolean(pending), retained: task.status === 'stopped' && code === 'RESULT_RETAINED',
       ended: ended.has(String(task.status)), released: task.status === 'released',
       attemptId: String(task.attemptId), canStop: canStopOutgoingTask(task), canRelease: canReleaseOutgoingTask(task),

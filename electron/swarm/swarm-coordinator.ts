@@ -20,6 +20,7 @@ export function buildSwarmCoordinatorInstructions(session: SwarmSession, availab
     memberCeilingGuidance(session),
     '',
     'When the person explicitly requests remote placement and cross-device execution is enabled, call swarm(action="status"), check remoteDevices for an online device with a free slot and the required agent, then pass its actual remoteDeviceId to swarm add.',
+    'Remote briefs and follow-ups must use local files and host result delivery only. Aha SpaceDoc is local to the origin. Never request uploads or external publishing. Timeline text is provisional. Wait for remoteDelivery.phase=imported, recheck the latest round and resultOid, review read-only and report. Never auto-merge or redispatch while waiting.',
     'Tools (Swarm MCP): `swarm` (status | plan | add | kill | approve_plan | grant), `post_message`, `read_board`, `board_wait`.',
     '',
     'How a Swarm runs:',

@@ -7,7 +7,7 @@ import { registerRemoteTerminalIpc } from '../dist-electron/ipc/collaboration.js
 test('worker-view serves the cached timeline for released and offered tasks without syncing', async t => {
   const handlers = new Map();
   t.mock.method(ipcMain, 'handle', (channel, handler) => handlers.set(channel, handler));
-  const task = { id: 'task', status: 'released', transport: 'peer', attemptId: 'attempt',
+  const task = { id: 'task', status: 'released', agentId: 'codex', transport: 'peer', attemptId: 'attempt',
     sourceDeviceId: 'local', targetDeviceId: 'peer', projectId: 'fixture-project' };
   const timeline = { turns: [{ items: [{ kind: 'message', text: 'Cached result' }] }] };
   const runtime = { timeline, sequence: 9 };
@@ -15,7 +15,9 @@ test('worker-view serves the cached timeline for released and offered tasks with
   const controls = [];
   let connected = true;
   let authorized = true;
+  let isolated = false;
   registerRemoteTerminalIpc({
+    supportsWorkstreamWorker: () => isolated,
     getTask: id => id === task.id ? task : undefined,
     getPeerWorkerRuntime: () => runtime,
     getPeerPath: () => 'hub-ws-relay',
@@ -50,6 +52,9 @@ test('worker-view serves the cached timeline for released and offered tasks with
   task.status = 'snapshot-ready';
   const supplement = handlers.get('collaboration:remote-worker-control');
   const input = { dispatchId: task.id, attemptId: task.attemptId, operation: 'supplement', text: 'first\nsecond' };
+  assert.equal((await supplement(event, input)).ok, false);
+  assert.deepEqual(controls, []);
+  isolated = true;
   await supplement(event, input);
   assert.deepEqual(controls, [['task.control', { taskId: task.id, attemptId: task.attemptId,
     operation: 'supplement', text: 'first\nsecond', controlEpoch: 0 }, undefined]]);
@@ -61,6 +66,7 @@ test('worker-view serves the cached timeline for released and offered tasks with
   authorized = false;
   assert.equal((await view()).ok, false);
   assert.equal((await supplement(event, input)).ok, false);
+  isolated = false;
   task.receivedAt = 1;
   for (const bad of [{ dispatchId: 'other' }, { attemptId: 'stale' }, { operation: 'release' }]) {
     assert.equal((await supplement(event, { dispatchId: task.id, attemptId: task.attemptId, operation: 'stop', ...bad })).ok, false);

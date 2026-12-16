@@ -10,7 +10,7 @@ import { isRuntimeReply, visibleTimeline, type RemoteWorkerView, type RuntimeRep
 import type { RemoteDispatchLocation } from '../collaboration/types.js';
 import { handleSecure, mainWindowSenderPolicy } from './validators.js';
 import { DEFAULT_MAX_ACTIVE_WORKERS } from '../collaboration/types.js';
-import { controlOutgoingTask, listOutgoingTasks, outgoingError, outgoingTask } from '../collaboration/remote-task-view.js';
+import { controlOutgoingTask, listOutgoingTasks, outgoingError, outgoingTask, receivedTaskState } from '../collaboration/remote-task-view.js';
 import { createPrivateRepository, initializeLocalCollaborationRepository, readRepositoryPublication, repositorySetup, resumePrivateRepository } from '../collaboration/repository-creation.js';
 import { runGitHubCli } from '../collaboration/github-cli.js';
 import { sameProjectPath } from '../collaboration/local-project-access.js';
@@ -21,7 +21,7 @@ import type { RemoteSwarmDispatch } from '../collaboration/remote-swarm-dispatch
 const signInInput = z.object({
   hubUrl: z.string().max(2048), login: z.string().min(1).max(128), password: z.string().min(1).max(1024),
 }).strict();
-const deviceInput = z.object({ acceptingTasks: z.boolean(), maxConcurrency: z.number().int().optional() }).strict();
+const deviceInput = z.object({ acceptingTasks: z.boolean().optional(), maxConcurrency: z.number().int().optional() }).strict();
 const repositoryPreparationInput = z.object({
   enabled: z.boolean(), directory: z.string().trim().min(1).max(1024),
   allowRemotePush: z.boolean(), allowOriginApproval: z.boolean(),
@@ -37,7 +37,7 @@ export function registerCollaborationIpc(
   mainWindowId: () => number | null,
   settingsWindowId: () => number | null,
   listDevices?: RemoteSwarmDispatch['listDevices'],
-  workerHost?: Pick<import('../collaboration/remote-worker-host.js').RemoteWorkerHost, 'retryDelivery' | 'retainResult' | 'recoveryBranch' | 'hasRecoveryBranch'>,
+  workerHost?: Pick<import('../collaboration/remote-worker-host.js').RemoteWorkerHost, 'manage' | 'retryDelivery' | 'retainResult' | 'recoveryBranch' | 'hasRecoveryBranch'>,
 ): void {
   const view = async () => {
     const config = service.configuration.getDeviceConfig();
@@ -51,11 +51,14 @@ export function registerCollaborationIpc(
       autoPrepare: service.configuration.getAutoPrepare(),
       remoteDevices: listDevices?.() ?? { devices: [] },
       receivedTasks: (service.getSnapshot()?.entities.task ?? []).filter(task =>
-        task.targetDeviceId === service.getStatus().deviceId && task.receivedAt != null && typeof task.sourceDeviceId === 'string').map(task => ({
+        task.targetDeviceId === service.getStatus().deviceId && (task.receivedAt != null || task.status === 'offered') && typeof task.sourceDeviceId === 'string').map(task => ({
+          attempt: String(task.attemptId), peer: task.transport === 'peer',
+          ...receivedTaskState(task),
+          project: String(service.getSnapshot()?.entities.project.find(row => row.id === task.projectId)?.name ?? task.projectId),
           id: task.id, title: String(task.taskTitle ?? task.id),
           status: task.deliveryError && task.status === 'running' ? 'pending' : String(task.status),
           source: service.getDeviceMetricsName(String(task.sourceDeviceId)) ?? String(task.sourceDeviceId),
-          delivered: Array.isArray(task.snapshots) ? task.snapshots.length : 0,
+          delivered: typeof task.snapshotRound === 'number' ? task.snapshotRound + 1 : Array.isArray(task.snapshots) ? task.snapshots.length : 0,
           error: outgoingError(task, 'dispatchFailure') ?? outgoingError(task, 'deliveryError'),
         })),
       pendingResults: workerHost && (await Promise.all((service.getSnapshot()?.entities.task ?? []).map(async task => {
@@ -183,6 +186,13 @@ export function registerCollaborationIpc(
     await service.configuration.authorizeProject(shared.value.id, project.path, false, true);
     return view();
   });
+  ipcMain.handle('collaboration:manage-worker', async (event, value: unknown) => {
+    if (!authorizeSettingsAction(event) || !workerHost) throw new Error('Unauthorized IPC sender');
+    const input = z.object({ id: projectIdInput, attempt: projectIdInput,
+      operation: z.enum(['stop', 'verify', 'release']) }).strict().parse(value);
+    await workerHost.manage(input.id, input.attempt, input.operation);
+    return view();
+  });
   ipcMain.handle('collaboration:retain-result', async (event, value: unknown) => {
     if (!authorizeSettingsAction(event) || !workerHost) throw new Error('Unauthorized IPC sender');
     const input = z.object({ id: projectIdInput, attempt: projectIdInput }).strict().parse(value);
@@ -286,7 +296,7 @@ export function registerRemoteTerminalIpc(
   getSenderWindow = (sender: WebContents) => BrowserWindow.fromWebContents(sender),
   importStatus?: RemoteSwarmDispatch['importStatus'],
   recover?: RemoteSwarmDispatch['recover'],
-  reviews?: Pick<RemoteSwarmDispatch, 'resolveReview' | 'reviewRoot'>,
+  reviews?: Pick<RemoteSwarmDispatch, 'resolveReview' | 'reviewRoot' | 'cleanReviews'>,
 ): void {
   const authorize = mainWindowSenderPolicy(mainWindowId);
   const id = z.string().uuid();
@@ -344,6 +354,19 @@ export function registerRemoteTerminalIpc(
   const dispatchId = z.string().min(1).max(160);
   handleSecure('collaboration:review-root', {
     authorize: authorizeMetrics, handler: () => reviews?.reviewRoot,
+  });
+  handleSecure('collaboration:clean-reviews', {
+    authorize: authorizeMetrics,
+    schema: z.object({ dispatchId, attemptId: dispatchId, oid: z.string().regex(/^[a-f0-9]{40,64}$/) }).strict(),
+    async handler({ dispatchId, attemptId, oid }) {
+      if (!reviews) throw new Error('当前无法清理审查目录。');
+      const answer = await dialog.showMessageBox({ type: 'warning', defaultId: 0, cancelId: 0,
+        buttons: ['取消', '清理旧目录'], message: '移除此任务的旧审查工作树？',
+        detail: '请先关闭相关页签和外部编辑器。仅移除核验通过的旧目录，保留所有成果分支和本轮审查目录。',
+      });
+      if (!answer.response) return;
+      return reviews.cleanReviews(dispatchId, attemptId, oid);
+    },
   });
   handleSecure('collaboration:resolve-review', {
     authorize: authorizeMetrics,

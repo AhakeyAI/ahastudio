@@ -35,7 +35,7 @@ export function CopyButton({ text, label = '复制', className = 'asv-copy' }: {
   const timer = useRef<ReturnType<typeof setTimeout>>();
   useEffect(() => () => clearTimeout(timer.current), []);
   const copy = () => {
-    const write = navigator.clipboard?.writeText(text);
+    const write = window.vibeMeet?.writeClipboardText?.(text) ?? navigator.clipboard?.writeText(text);
     if (!write) {
       onNotify?.('当前环境无法复制');
       return;

@@ -108,8 +108,9 @@ export class CollaborationConfiguration {
     });
   }
 
-  async configureDevice(acceptingTasks: boolean, maxConcurrency?: number): Promise<DeviceConfig> {
-    if (typeof acceptingTasks !== 'boolean' || (maxConcurrency !== undefined &&
+  async configureDevice(acceptingTasks: boolean | undefined, maxConcurrency?: number): Promise<DeviceConfig> {
+    const capacityOnly = acceptingTasks === undefined && maxConcurrency !== undefined;
+    if ((!capacityOnly && typeof acceptingTasks !== 'boolean') || (maxConcurrency !== undefined &&
         (!Number.isInteger(maxConcurrency) || maxConcurrency < 1 || maxConcurrency > DEFAULT_MAX_ACTIVE_WORKERS))) {
       throw new Error('接单设置或本机并发上限无效');
     }
@@ -130,7 +131,8 @@ export class CollaborationConfiguration {
       }
       return {
         ...current, autoPrepare, reportDeviceConfig: true,
-        config: { ...current.config, acceptingTasks, maxConcurrency: maxConcurrency ?? current.config.maxConcurrency,
+        config: { ...current.config, acceptingTasks: acceptingTasks ?? current.config.acceptingTasks,
+          maxConcurrency: maxConcurrency ?? current.config.maxConcurrency,
           agents: this.agents() },
       };
     });

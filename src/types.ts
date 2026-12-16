@@ -16,7 +16,8 @@ export interface VoiceLockEnrollState {
 
 export type HandheldModeSetting = 'auto' | 'desktop' | 'handheld';
 export interface CollaborationSettingsView {
-  receivedTasks?: { id: string; title: string; status: string; source: string; delivered: number; error?: string }[];
+  receivedTasks?: { attempt: string; peer: boolean; protectedResult: boolean; occupied: boolean; releaseRequested: boolean; project: string;
+    id: string; title: string; status: string; source: string; delivered: number; error?: string }[];
   pendingResults?: { id: string; attempt: string; name: string; recovery?: string; saved?: boolean; waitingDirect?: boolean }[];
   remoteDevices: ReturnType<import('../electron/collaboration/remote-swarm-dispatch').RemoteSwarmDispatch['listDevices']>;
   autoPrepare: import('../electron/collaboration/state').AutoPrepareSettings;
@@ -608,6 +609,8 @@ export interface VibeMeetApi {
     >;
     prepareLocalProject(): Promise<CollaborationSettingsView>;
     reviewRoot(): Promise<string | undefined>;
+    cleanReviews(input: { dispatchId: string; attemptId: string; oid: string }):
+      Promise<{ removed: number; kept: number } | { error: string } | undefined>;
     resolveReview(input: { dispatchId: string; attemptId: string; oid: string; file?: string }):
       Promise<{ rootPath: string; relativePath?: string } | { error: string }>;
     listRemoteTasks(): Promise<ReturnType<typeof import('../electron/collaboration/remote-task-view').listOutgoingTasks>>;
@@ -630,9 +633,10 @@ export interface VibeMeetApi {
       view?: CollaborationSettingsView; recoveryCode: string; connectionError?: string;
     }>;
     disconnect(): Promise<CollaborationSettingsView>;
-    configureDevice(payload: { acceptingTasks: boolean; maxConcurrency?: number }): Promise<CollaborationSettingsView>;
+    configureDevice(payload: { acceptingTasks?: boolean; maxConcurrency?: number }): Promise<CollaborationSettingsView>;
     configureAutoPrepare(payload: Omit<CollaborationSettingsView['autoPrepare'], 'revision'>): Promise<CollaborationSettingsView>;
     authorizeProject(payload: { projectId: string; allowRemotePush: boolean; allowOriginApproval?: boolean; useExisting?: boolean }): Promise<CollaborationSettingsView>;
+    manageWorker(id: string, attempt: string, operation: 'stop' | 'verify' | 'release'): Promise<CollaborationSettingsView>;
     retainResult(id: string, attempt: string): Promise<CollaborationSettingsView>;
     retryDelivery(id: string, attempt: string): Promise<CollaborationSettingsView>;
     revokeProject(projectId: string): Promise<CollaborationSettingsView>;

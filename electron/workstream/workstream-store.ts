@@ -206,6 +206,7 @@ export type WorkstreamAgentPatch = Partial<Pick<WorkstreamAgent,
   | 'status'
   | 'waitingOn'
   | 'remoteTaskId'
+  | 'remoteReceiptKeys'
   | 'cliId'
   | 'model'
   | 'effort'

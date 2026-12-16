@@ -21,6 +21,7 @@ export interface PeerCapabilities {
   maxSlots: number;
   headlessWorkers?: boolean;
   workstreamWorker?: boolean;
+  localToolsOnly?: boolean;
   resultRetry?: boolean;
 }
 

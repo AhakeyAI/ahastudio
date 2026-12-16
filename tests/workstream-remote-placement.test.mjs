@@ -207,3 +207,42 @@ test('Workstream remote placement persists its identity and never starts a local
   service.refreshRemoteAgents();
   assert.equal(store.getAgent(ws.id, dispatched.agentId).lastError, 'Remote error');
 });
+
+test('remote receipt follows import, deduplicates on restart and drops stale queued wakes', async t => {
+  const root = tmpDir(t);
+  const repo = makeRepo(root);
+  let state = { status: 'snapshot-ready', phase: 'importing', text: 'provisional' };
+  const remote = { dispatch: async () => 'peer-task', status: () => state, timeline: () => null };
+  const extra = { remote, wakeWindowMs: 60000 };
+  const first = await makeRuntime(t, { root, repo, extra });
+  const id = first.ws.id;
+  const person = first.service.personCaller(id);
+  const { agentId } = await first.service.spawnAgent(person, { handle: 'away', cli: 'codex', brief: 'inspect', remoteDeviceId: 'B' });
+  assert.equal(first.service.wakeQueue.pending(id).length, 0);
+  const imported = { ...state, phase: 'imported', resultOid: 'a'.repeat(40), resultBranch: 'review-one',
+    round: 1, receiptKey: 'attempt:one', review: '只读审查，禁止自动合入' };
+  state = imported;
+  first.service.refreshRemoteAgents();
+  first.service.refreshRemoteAgents();
+  assert.equal(first.service.wakeQueue.pending(id).length, 1);
+  assert.equal(first.service.readAgentTranscript(person, { agentId }).remoteDelivery.resultOid, state.resultOid);
+  await first.service.wakeQueue.flush(id);
+  assert.equal(first.wakes.length, 1);
+  assert.match(first.wakes[0], /review-one.*只读审查/);
+  await first.close();
+  const next = await makeRuntime(t, { root, repo, extra, workstreamId: id });
+  next.service.refreshRemoteAgents();
+  assert.equal(next.service.wakeQueue.pending(id).length, 0);
+  state = { ...imported, round: 2, receiptKey: 'attempt:two' };
+  next.service.refreshRemoteAgents();
+  assert.equal(next.service.wakeQueue.pending(id).length, 1);
+  state = { status: 'running', phase: 'queued', text: null };
+  await next.service.wakeQueue.flush(id);
+  assert.equal(next.wakes.length, 0);
+  state = { ...imported, round: 3, receiptKey: 'attempt:three' };
+  next.service.refreshRemoteAgents();
+  await next.service.wakeQueue.flush(id);
+  assert.equal(next.wakes.length, 1);
+  assert.match(next.wakes[0], /第3轮/);
+  assert.equal(next.drivers.length, 0);
+});

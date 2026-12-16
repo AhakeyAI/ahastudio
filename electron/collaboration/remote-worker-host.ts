@@ -1,7 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { lstat, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
-import { FULL_GIT_OID, runGitCommand, runNetworkGitCommand } from '../git/git-exec.js';
+import { lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { uptime } from 'node:os';
+import { sameProjectPath } from './local-project-access.js';
+import { join, resolve } from 'node:path';
+import { FULL_GIT_OID, resolveLinkedWorktreeGitCommonDir, runGitCommand, runNetworkGitCommand } from '../git/git-exec.js';
 import {
   isAgentPermissionChoice, toLegacySessionPolicy, type AgentPermissionState,
 } from '../orchestration/agent-permissions.js';
@@ -17,7 +19,7 @@ import { HUB_PROGRESS_MS } from './peer-control-transport.js';
 import type { HubEntity } from './protocol.js';
 import type { CollaborationService } from './service.js';
 import type { ProjectAuthorization } from './state.js';
-import { pendingDelivery } from './peer-dispatch-state.js';
+import { peerTaskSlots, pendingDelivery } from './peer-dispatch-state.js';
 import { BundleLimitError, hasBundleCommit } from './git-bundle-sync.js';
 import { safePublicationError } from './repository-creation.js';
 import { publishResult, resultBranch, verifyResultAncestry } from './remote-result-git.js';
@@ -28,7 +30,7 @@ export function remotePermissionConstraint(permission: AgentPermissionState): st
 }
 
 export function remoteWorkerClis(installed: readonly string[]) {
-  return installed.filter(cli => headlessWorkerSupports(cli, 'workspace-write'));
+  return installed.filter(cli => cli === 'codex');
 }
 
 function parsePermission(task: HubEntity): AgentPermissionState | undefined {
@@ -67,9 +69,9 @@ async function git(cwd: string, args: string[], env?: Record<string, string>) {
   return result.stdout.trim();
 }
 
-async function removeWorkerTree(repo: string, cwd: string) {
+async function removeWorkerTree(repo: string, cwd: string, verifiedSnapshot: boolean) {
   try {
-    await git(repo, ['worktree', 'remove', '--force', '--', cwd]);
+    await git(repo, ['worktree', 'remove', ...(verifiedSnapshot ? ['--force'] : []), '--', cwd]);
   } catch (error) {
     const absent = await lstat(cwd).then(() => false, (failure: NodeJS.ErrnoException) => failure.code === 'ENOENT');
     const entries = await git(repo, ['worktree', 'list', '--porcelain', '-z']);
@@ -79,7 +81,7 @@ async function removeWorkerTree(repo: string, cwd: string) {
   }
 }
 
-async function snapshotWorktree(worker: Worker): Promise<string> {
+async function snapshotWorktree(worker: Pick<Worker, 'directory' | 'cwd'>, compareOid?: string): Promise<string> {
   const scratch = await mkdtemp(join(worker.directory, 'index-'));
   try {
     const env = { GIT_INDEX_FILE: join(scratch, 'index'), GIT_NO_REPLACE_OBJECTS: '1',
@@ -89,6 +91,15 @@ async function snapshotWorktree(worker: Worker): Promise<string> {
     await git(worker.cwd, ['read-tree', head], env);
     await git(worker.cwd, ['add', '-A', '--', '.'], env);
     const tree = await git(worker.cwd, ['write-tree'], env);
+    if (compareOid) {
+      if (tree !== await git(worker.cwd, ['rev-parse', compareOid + '^{tree}'], env) ||
+          await git(worker.cwd, ['ls-files', '--others', '--ignored', '--exclude-standard'], env) ||
+          await git(worker.cwd, ['ls-files', '--stage'], env).then(rows => /^160000 /m.test(rows)) ||
+          await git(worker.cwd, ['diff', '--cached', '--name-only', 'HEAD'])) {
+        throw new Error('工作树有未交付、已暂存、忽略文件或子模块，请先人工保全。');
+      }
+      return compareOid;
+    }
     if (tree === await git(worker.cwd, ['rev-parse', 'HEAD^{tree}'], env)) return head;
     return git(worker.cwd, ['commit-tree', tree, '-p', head, '-m', 'AhaStation remote snapshot'], env);
   } finally {
@@ -190,7 +201,8 @@ export class RemoteWorkerHost {
     const task = this.service.getTask(worker.taskId);
     const grant = this.service.configuration.getProjectGrant(worker.grant.projectId);
     return task?.attemptId === worker.attemptId && task.targetDeviceId === this.service.getStatus().deviceId &&
-      grant?.authorized && grant.revision === worker.grant.revision && !task.stopRequested && !task.releaseRequested ? task : undefined;
+      grant?.authorized && grant.revision === worker.grant.revision && task.status !== 'stop-unconfirmed' &&
+      !task.stopRequested && !task.releaseRequested ? task : undefined;
   }
 
   private intentDirectory(task: HubEntity) {
@@ -214,6 +226,73 @@ export class RemoteWorkerHost {
     return pending;
   }
 
+  private async verifyDelivered(task: HubEntity, directory: string, repo: string, oid: string) {
+    const cwd = join(directory, 'worktree');
+    const common = await resolveLinkedWorktreeGitCommonDir(cwd);
+    const listing = await git(repo, ['worktree', 'list', '--porcelain', '-z']);
+    const registered = listing.split('\0\0').some(record => {
+      const [path, head, mode] = record.split('\0');
+      return path?.startsWith('worktree ') && sameProjectPath(resolve(path.slice(9)), resolve(cwd)) &&
+        head === 'HEAD ' + task.baseCommit && mode === 'detached';
+    });
+    if (!registered || !common || !sameProjectPath(await realpath(cwd), cwd) ||
+        !sameProjectPath(common, resolve(await git(repo, ['rev-parse', '--path-format=absolute', '--git-common-dir']))) ||
+        !FULL_GIT_OID.test(oid) || await git(cwd, ['rev-parse', 'refs/worktree/aha-result']) !== oid) {
+      throw new Error('无法核实执行工作树或交付引用。');
+    }
+    await verifyResultAncestry(cwd, String(task.baseCommit), oid);
+    await snapshotWorktree({ cwd, directory }, oid);
+  }
+
+  async manage(id: string, attempt: string, operation: 'stop' | 'verify' | 'release') {
+    const task = this.service.getTask(id);
+    if (!task || task.transport !== 'peer' || !parsePermission(task) || task.attemptId !== attempt ||
+        task.targetDeviceId !== this.service.getStatus().deviceId || this.closed || !this.service.getStatus().connected) {
+      throw new Error('执行设备、连接或任务尝试已变化。');
+    }
+    const directory = this.intentDirectory(task);
+    if (operation === 'stop' && task.status === 'offered') {
+      await this.event(task, 'rejected');
+      return;
+    }
+    if (operation === 'release') {
+      if (task.status === 'released' || !task.exitConfirmed || !task.releaseRequested) throw new Error('须先确认退出并由发起端请求释放。');
+    } else if (operation === 'stop') {
+      if (!['received', 'running', 'snapshot-ready', 'reconcile'].includes(String(task.status))) throw new Error('任务状态已变化。');
+      await this.event(task, 'stop-unconfirmed');
+    } else {
+      const grant = await this.service.configuration.resolveProject(String(task.projectId));
+      const snapshot = Array.isArray(task.snapshots) && task.snapshots.at(-1);
+      const boot = Date.now() - uptime() * 1000;
+      const repoFile = join(directory, 'repo');
+      const evidence = await Promise.all([directory, repoFile, join(directory, 'worktree', '.git')].map(path => lstat(path)));
+      if (task.status !== 'stop-unconfirmed' || this.workers.has(id) || !grant?.authorized ||
+          grant.revision !== task.bindingRevision || !snapshot || snapshot.attemptId !== attempt ||
+          snapshot.baseCommit !== task.baseCommit || task.deliveryError ||
+          await readFile(repoFile, 'utf8') !== grant.mount.path ||
+          !(Number(task.receivedAt) > 0 && Number(task.receivedAt) < boot - 60000) ||
+          evidence.some(info => info.isSymbolicLink() || !(info.birthtimeMs > 0 && info.birthtimeMs < boot - 60000))) {
+        throw new Error('退出证据不足。请重启执行电脑后复核任务、授权和交付记录，保留工作树。');
+      }
+      await this.verifyDelivered(task, directory, grant.mount.path, snapshot.snapshotOid);
+      if (await this.unsaved(directory) || await this.pendingResult(directory) !== undefined ||
+          await lstat(join(directory, 'pending.tmp')).then(() => true, error => error.code !== 'ENOENT') ||
+          this.closed || this.workers.has(id)) throw new Error('仍有待保存成果或任务已变化，已保留工作树。');
+      const latest = this.service.getTask(id);
+      if (!latest || latest.revision !== task.revision || !this.service.getStatus().connected ||
+          latest.attemptId !== attempt || latest.status !== task.status || this.intentDirectory(latest) !== directory ||
+          this.service.configuration.getProjectGrant(grant.projectId)?.revision !== grant.revision) {
+        throw new Error('仍有待保存成果或任务已变化，已保留工作树。');
+      }
+      await writeFile(join(directory, 'exit-confirmed'), attempt, { flag: 'wx', mode: 0o600 });
+    }
+    this.schedule();
+    await this.job;
+    if (operation === 'release' && this.service.getTask(id)?.status !== 'released') {
+      throw new Error('未释放，请先保全成果并核对工作树。');
+    }
+  }
+
   private async release(task: HubEntity, directory: string) {
     const cwd = join(directory, 'worktree');
     const repo = await readFile(join(directory, 'repo'), 'utf8').catch((error: NodeJS.ErrnoException) => {
@@ -224,7 +303,14 @@ export class RemoteWorkerHost {
     const pending = await this.pendingResult(directory);
     if (pending !== undefined && !await this.retained(task, directory, pending)) return;
     this.retries.delete(directory);
-    if (repo) await removeWorkerTree(repo, cwd);
+    if (repo) {
+      const delivered = Array.isArray(task.snapshots) && task.snapshots.at(-1)?.snapshotOid;
+      const oid = pending?.split(':')[0] ?? delivered;
+      if (oid && await lstat(cwd).then(() => true, error => error.code !== 'ENOENT')) {
+        await this.verifyDelivered(task, directory, repo, oid);
+      }
+      await removeWorkerTree(repo, cwd, !!oid);
+    }
     else await lstat(cwd).then(() => { throw new Error('远端工作树缺少仓库记录。'); },
       (error: NodeJS.ErrnoException) => { if (error.code !== 'ENOENT') throw error; });
     const event = await this.event(task, 'released', { exitConfirmed: true });
@@ -269,9 +355,12 @@ export class RemoteWorkerHost {
     const worker = this.workers.get(task.id);
     const intent = this.intentDirectory(task);
     if (worker && worker.directory !== intent) return;
+    // A local stop may have been requested while another task was reconciling.
+    const latest = this.service.getTask(task.id);
+    if (!latest || latest.attemptId !== task.attemptId || latest.revision !== task.revision) return;
     const retry = this.retries.get(intent);
     this.retries.delete(intent);
-    if (worker?.result && !worker.busy && !worker.failure) {
+    if (worker?.result && !worker.busy && !worker.failure && task.status !== 'stop-unconfirmed') {
       const result = worker.result;
       worker.result = undefined;
       let pending: string;
@@ -300,11 +389,14 @@ export class RemoteWorkerHost {
             await this.release(task, intent);
           }
           return;
-        } else if (task.stopRequested || task.releaseRequested ||
+        } else if (task.status === 'stop-unconfirmed' || task.stopRequested || task.releaseRequested ||
             !this.service.configuration.getProjectGrant(String(task.projectId))?.authorized || (worker && !this.live(worker))) {
           if (worker) {
             await worker.driver.close(true);
-            if (!worker.driver.processExited) return;
+            if (!worker.driver.processExited) {
+              if (task.status !== 'stop-unconfirmed') await this.event(task, 'stop-unconfirmed');
+              return;
+            }
             await writeFile(join(intent, 'exit-confirmed'), worker.attemptId, { mode: 0o600 });
             this.workers.delete(task.id);
           }
@@ -341,7 +433,11 @@ export class RemoteWorkerHost {
         await this.release(task, directory);
         return;
       }
-      if (confirmed && (task.status === 'received' || task.status === 'running' || task.status === 'snapshot-ready')) {
+      if (!confirmed && ['received', 'running', 'snapshot-ready', 'reconcile'].includes(String(task.status))) {
+        await this.event(task, 'stop-unconfirmed');
+        return;
+      }
+      if (confirmed && (task.status === 'stop-unconfirmed' || task.status === 'received' || task.status === 'running' || task.status === 'snapshot-ready')) {
         await this.event(task, 'stopped', { exitConfirmed: true });
         return;
       }
@@ -359,7 +455,10 @@ export class RemoteWorkerHost {
     }
     if (!this.live(worker) || worker.driver.processExited === true) {
       await worker.driver.close(true).catch(() => {});
-      if (worker.driver.processExited !== true) return;
+      if (worker.driver.processExited !== true) {
+        if (task.status !== 'stop-unconfirmed') await this.event(task, 'stop-unconfirmed');
+        return;
+      }
       await writeFile(join(worker.directory, 'exit-confirmed'), worker.attemptId, { mode: 0o600 });
       clearTimeout(worker.timelineTimer);
       worker.timeline.setMeta({ alive: false });
@@ -410,22 +509,28 @@ export class RemoteWorkerHost {
         ?.find(item => !item.delivered);
       if (next) {
         const receipt = await this.event(task, 'running', { remoteDispatchId: task.id, deliveredFollowupIds: [next.id] });
-        if (receipt.status === 'sent') await this.turn(worker, next.text);
+        if (receipt.status === 'sent' && this.live(worker)) await this.turn(worker, next.text);
       }
     }
   }
 
-  private async accept(task: HubEntity, directory: string) {
+  private hasCapacity(task: HubEntity) {
     const config = this.service.configuration.getDeviceConfig();
+    const occupied = peerTaskSlots((this.service.getSnapshot?.()?.entities.task ?? [])
+      .filter(row => row.status !== 'offered'), String(task.targetDeviceId));
+    return config?.acceptingTasks && Math.max(this.workers.size, occupied) < config.maxConcurrency;
+  }
+
+  private async accept(task: HubEntity, directory: string) {
     const cli = String(task.agentId);
     const permission = parsePermission(task);
     const base = String(task.baseCommit);
     if (!permission) return;
-    if (!this.available(cli) || !headlessWorkerSupports(cli, toLegacySessionPolicy(permission.permissionMode, permission.readOnly))) {
-      await this.event(task, 'rejected', { dispatchFailure: { code: 'UNSUPPORTED_REMOTE_DRIVER', message: '执行设备不支持所选智能体或权限。' } });
+    if (cli !== 'codex' || !this.available(cli) || !headlessWorkerSupports(cli, toLegacySessionPolicy(permission.permissionMode, permission.readOnly))) {
+      await this.event(task, 'rejected', { dispatchFailure: { code: 'UNSUPPORTED_REMOTE_DRIVER', message: '远端仅支持可验证工具隔离的 Codex 和受限权限。' } });
       return;
     }
-    if (!config?.acceptingTasks || this.workers.size >= config.maxConcurrency || !FULL_GIT_OID.test(base)) return;
+    if (!this.hasCapacity(task) || !FULL_GIT_OID.test(base)) return;
     const grant = await this.service.configuration.resolveProject(String(task.projectId)).catch(() => undefined);
     if (!grant?.authorized) return;
     if (!await hasBundleCommit(grant.mount.path, base)) {
@@ -433,12 +538,13 @@ export class RemoteWorkerHost {
       await runNetworkGitCommand(['fetch', '--no-tags', 'origin', base], { cwd: grant.mount.path });
       if (!await hasBundleCommit(grant.mount.path, base)) return;
     }
+    if (!this.hasCapacity(task)) return;
     await mkdir(this.directory, { recursive: true });
     // The exclusive directory is a persistent execution fence. Restart never replays a claimed offer.
     await mkdir(directory);
     await writeFile(join(directory, 'repo'), grant.mount.path, { flag: 'wx', mode: 0o600 });
     const current = this.service.getTask(task.id);
-    if (current?.status !== 'offered' || current.stopRequested || current.releaseRequested ||
+    if (current?.status !== 'offered' || current.attemptId !== task.attemptId || current.stopRequested || current.releaseRequested ||
         this.service.configuration.getProjectGrant(grant.projectId)?.revision !== grant.revision) return;
     const receipt = await this.service.send('task.receipt', {
       taskId: task.id, attemptId: task.attemptId, bindingRevision: grant.revision,

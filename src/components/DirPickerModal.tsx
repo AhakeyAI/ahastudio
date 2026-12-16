@@ -12,6 +12,7 @@
 // somewhere in the component's JSX.
 
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { Dialog, DialogContent, DialogTitle } from './ui/Dialog';
 import { ArrowUp, Folder, X } from 'lucide-react';
 import { useHandheldMode } from '../lib/handheld-mode';
 
@@ -27,10 +28,12 @@ interface DirRow {
 }
 
 function breadcrumbs(path: string): { label: string; path: string }[] {
-  const parts = path.split('/').filter(Boolean);
-  const crumbs = [{ label: '/', path: '/' }];
-  parts.forEach((part, i) => {
-    crumbs.push({ label: part, path: '/' + parts.slice(0, i + 1).join('/') });
+  const normalized = path.replaceAll('\\', '/');
+  const root = normalized.match(/^(?:[a-z]:\/|\/\/[^/]+\/[^/]+\/?|\/)/i)?.[0] ?? '';
+  const parts = normalized.slice(root.length).split('/').filter(Boolean);
+  const crumbs = [{ label: root, path: root }];
+  parts.forEach((label, i) => {
+    crumbs.push({ label, path: root + parts.slice(0, i + 1).join('/') });
   });
   return crumbs;
 }
@@ -71,15 +74,7 @@ export function DirPickerModal({ initialPath, onSelect, onCancel }: DirPickerMod
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Esc cancels, same as dismissing the native dialog.
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onCancel();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [onCancel]);
-
+  const [returnFocus] = useState(() => document.activeElement);
   const navigate = useCallback(
     (path: string | null) => {
       void load(path, showHidden);
@@ -108,20 +103,19 @@ export function DirPickerModal({ initialPath, onSelect, onCancel }: DirPickerMod
   }, [currentPath, confirming, onSelect]);
 
   return (
-    <div className="dirpicker-backdrop" onClick={onCancel}>
-      <div
-        className="dirpicker"
-        role="dialog"
-        aria-modal="true"
-        aria-label="选择工作目录"
-        onClick={(e) => e.stopPropagation()}
-      >
+    <Dialog open onOpenChange={open => { if (!open && !confirming) onCancel(); }}>
+      <DialogContent className="dirpicker" overlayClassName="dirpicker-backdrop"
+        busy={confirming} showCloseButton={false} aria-describedby={undefined}
+        onCloseAutoFocus={event => {
+          event.preventDefault();
+          if (returnFocus instanceof HTMLElement) returnFocus.focus();
+        }}>
         <div className="dirpicker-head">
-          <span className="dirpicker-title">选择工作目录</span>
+          <DialogTitle className="dirpicker-title">选择工作目录</DialogTitle>
           <button
             type="button"
             className="dirpicker-close"
-            onClick={onCancel}
+            disabled={confirming} onClick={onCancel}
             aria-label="取消"
           >
             <X size={18} aria-hidden="true" />
@@ -188,20 +182,20 @@ export function DirPickerModal({ initialPath, onSelect, onCancel }: DirPickerMod
         </div>
 
         <div className="dirpicker-foot">
-          <button type="button" className="dirpicker-btn dirpicker-btn-cancel" onClick={onCancel}>
+          <button type="button" className="dirpicker-btn dirpicker-btn-cancel" disabled={confirming} onClick={onCancel}>
             取消
           </button>
           <button
             type="button"
             className="dirpicker-btn dirpicker-btn-primary"
             onClick={() => { void choose(); }}
-            disabled={currentPath === null || loading || confirming}
+            disabled={currentPath === null || loading || confirming || !!error}
           >
             {confirming ? '确认中…' : '选择此目录'}
           </button>
         </div>
-      </div>
-    </div>
+      </DialogContent>
+    </Dialog>
   );
 }
 

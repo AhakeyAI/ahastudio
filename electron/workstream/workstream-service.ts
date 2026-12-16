@@ -340,8 +340,30 @@ export class WorkstreamService {
         if (agent.remotePermissionRevoked && state.status && !state.stopRequested && !remoteExited(this.deps.remote, agent.remoteTaskId)) {
           void this.deps.remote.operate(agent.remoteTaskId, 'stop').catch(error => console.warn('[workstream] Remote stop failed', error));
         }
-        if (!state.status) continue;
-        const status = state.status === 'offered' ? 'pending' :
+        if (!state.status || ws.status === 'archived' || agent.archived || agent.remotePermissionRevoked) continue;
+        const key = state.receiptKey;
+        const taskId = agent.remoteTaskId;
+        if (key && !agent.remoteReceiptKeys?.includes(key)) {
+          this.notifyOrchestrator(ws.id, {
+            priority: 'P1', kind: 'notice', dedupeKey: 'remote:' + key,
+            text: ['远端回执 @' + agent.handle, taskId, '第' + state.round + '轮',
+              state.resultOid, state.resultBranch, state.reviewPath, state.error ?? state.status,
+              state.review, '审查前用 ListAgents 核对最新轮次和 OID。'].filter(Boolean).join(' · '),
+            stale: () => {
+              const current = this.store.getAgent(ws.id, agent.id);
+              return !current || !!current.archived || !!current.remotePermissionRevoked ||
+                current.remoteTaskId !== taskId || this.deps.remote?.status(taskId).receiptKey !== key ||
+                this.store.getWorkstream(ws.id)?.status === 'archived';
+            },
+            consume: () => {
+              const current = this.store.getAgent(ws.id, agent.id);
+              if (current?.remoteTaskId === taskId) this.store.updateAgent(ws.id, agent.id, {
+                remoteReceiptKeys: [...current.remoteReceiptKeys ?? [], key],
+              });
+            },
+          });
+        }
+        const status = state.phase === 'queued' || state.phase === 'importing' ? 'running' : state.status === 'offered' ? 'pending' :
           state.status === 'received' || state.status === 'running' || state.status === 'stop-unconfirmed' ? 'running' : 'idle';
         const lastError = state.error ?? null;
         if (status !== agent.status || state.text !== agent.lastTurnText || lastError !== agent.lastError) {
@@ -668,6 +690,7 @@ export class WorkstreamService {
           task ? `Task ${task.id}: ${task.title}.` : '',
           brief,
           'Work inside the assigned worktree. Leave changes uncommitted and summarize the result for review.',
+          'Use host result delivery only. Never use SpaceDoc, connectors or external publishing, including on follow-ups.',
         ].filter(Boolean).join('\n\n'),
         permission: { permissionMode: tier === 'autonomous' ? 'auto' : tier === 'accept-edits' ? 'accept-edits' : 'ask',
           readOnly: tier === 'read-only' },
@@ -719,6 +742,7 @@ export class WorkstreamService {
     return {
       agentId: agent.id, handle: agent.handle, role: agent.role, status: agent.status, cliId: agent.cliId, source,
       ...page,
+      remoteDelivery: agent.remoteTaskId && !agent.remotePermissionRevoked ? this.deps.remote?.status(agent.remoteTaskId) : undefined,
       ...(page.totalTurns === 0 ? { note: '还没有可查看的回合记录（它尚未运行，或在本次启动前没有保存过时间线）。' } : {}),
     };
   }
@@ -729,9 +753,9 @@ export class WorkstreamService {
       remoteDevices: this.deps.remote?.listDevices?.() ?? { devices: [] },
       agents: this.store.listAgents(caller.workstreamId, { includeArchived: args.includeArchived === true })
         .map((a) => {
-          const remote = a.remoteTaskId ? this.deps.remote?.status(a.remoteTaskId) : undefined;
+          const remote = a.remoteTaskId && !a.remotePermissionRevoked ? this.deps.remote?.status(a.remoteTaskId) : undefined;
           return { ...workstreamAgentView(a, requests.filter((r) => r.agentId === a.id)),
-            ...(remote ? { remoteStatus: remote.status, lastTurnText: remote.text } : {}) };
+            ...(remote ? { remoteStatus: remote.status, remoteDelivery: remote, lastTurnText: remote.text } : {}) };
         }),
     };
   }

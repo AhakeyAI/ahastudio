@@ -1,7 +1,7 @@
+import { useState } from 'react';
 import { useRemoteTasks } from '../hooks/useStageWindows';
 import { deriveSessionStageBadge } from '../lib/worker-timeline-model';
 import { remotePathLabels } from './RemoteTerminalStage';
-import { isSamePath } from '../lib/git-panel-model';
 import { stageWindowStore } from '../lib/stage-window-store';
 
 type Tasks = Awaited<ReturnType<Window['vibeMeet']['collaboration']['listRemoteTasks']>>;
@@ -44,10 +44,11 @@ export async function openRemoteMember(taskId: string, onNotify?: (message: stri
   }
 }
 
-export function RemoteTaskList({ cwd, onNotify, onReview }: {
+export function RemoteTaskList({ onNotify, onReview }: {
   cwd?: string; onNotify(message: string): void; onReview(path: string): void;
 }) {
-  const tasks = useRemoteTasks(Boolean(cwd));
+  const [history, setHistory] = useState(false);
+  const tasks = useRemoteTasks(true);
   const recover = async (task: Tasks[number]) => {
     if (!task.recovery) return;
     const { token, label } = task.recovery;
@@ -60,13 +61,18 @@ export function RemoteTaskList({ cwd, onNotify, onReview }: {
       onNotify(label + '失败，请检查连接和授权。');
     }
   };
-  const visible = tasks.filter(task => cwd && isSamePath(task.projectRoot, cwd));
-  if (!visible.length) return <small className="remote-location">当前项目暂无远端任务</small>;
+  const visible = tasks.filter(task => history || task.occupied || task.protectedResult || task.result?.error ||
+    (task.status === 'stopped' && (task.canRelease || task.releaseRequested)));
+  if (!tasks.length) return <small className="remote-location">暂无远端任务</small>;
   return <section aria-label="远端成员" className="remote-task-list">
+    <label><input type="checkbox" checked={history} onChange={e => setHistory(e.target.checked)} /> 显示已结束记录</label>
     {visible.map(task => <div key={task.taskId} className="remote-task-row">
       <div className="remote-task-summary">
-        <button type="button" disabled={task.revoked} onClick={() => void openTask(task).catch(() => onNotify('无法打开远端页签。'))}>{task.title} · {task.name}</button>
+        <button type="button" disabled={task.revoked} onClick={() => void openTask(task).catch(() => onNotify('无法打开远端页签。'))}>{task.title} · {task.taskId.slice(-8)} · {task.name}</button>
+        <small title={task.projectRoot}>{task.projectRoot.split(/[\\/]/).pop()} · 本机发起
+          {task.status === 'snapshot-ready' && !task.stopping && ' · 保留会话占位'}</small>
         <RemoteLocation id={task.taskId} />
+        {task.releaseRequested && <small>已申请释放，请在执行设备核对保全状态</small>}
         {task.recovery && <button type="button" onClick={() => void recover(task)}>{task.recovery.label}</button>}
         {task.result?.status === 'importing' && <small>正在导入成果</small>}
         {task.result?.branch && task.snapshotOid && !task.revoked && !task.released &&
@@ -79,6 +85,15 @@ export function RemoteTaskList({ cwd, onNotify, onReview }: {
               else onReview(result.rootPath);
             } catch { onNotify('无法打开审查工作树。'); }
           }}>打开审查工作树</button>}
+        {task.hasOlderReviews && task.result?.branch && task.snapshotOid && <button type="button" onClick={async () => {
+          try {
+            const result = await window.vibeMeet.collaboration.cleanReviews({
+              dispatchId: task.dispatchId, attemptId: task.attemptId, oid: task.snapshotOid!,
+            });
+            if (result) onNotify('error' in result ? result.error :
+              '已清理 ' + result.removed + ' 个旧目录，保留 ' + result.kept + ' 个占用或未通过核验的目录。');
+          } catch { onNotify('清理失败，请检查工作树和授权。'); }
+        }}>清理旧审查目录</button>}
         {task.error && <small title={task.error}>{task.error}</small>}
         {task.result?.error && task.result.error !== task.error && <small title={task.result.error}>{task.result.error}</small>}
       </div>

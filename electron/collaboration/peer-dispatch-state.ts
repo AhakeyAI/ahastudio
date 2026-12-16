@@ -6,7 +6,7 @@ import { assertHubCommand, commandContent, isSupplementCommand, type HubCommand,
 
 type DispatchCommand = { command: HubCommand; taskId: string; attemptId: string; at: number };
 const terminal = new Set(['stopped', 'released', 'failed', 'rejected']);
-const occupied = (row: HubEntity) => !terminal.has(String(row.status)) && !(row.status === 'offered' && row.stopRequested);
+export const occupiesPeerSlot = (row: HubEntity) => !terminal.has(String(row.status)) && !(row.status === 'offered' && row.stopRequested);
 const scopeFor = (task: DispatchCommand) => peerTaskScope(task.taskId, task.attemptId);
 const kindFor = (command: HubCommand) => {
   switch (command.action) {
@@ -44,7 +44,7 @@ function digest(command: HubCommand) {
 }
 
 export function peerTaskSlots(tasks: Iterable<HubEntity>, targetDeviceId: string) {
-  return Array.from(tasks).filter(row => row.targetDeviceId === targetDeviceId && occupied(row)).length;
+  return Array.from(tasks).filter(row => row.targetDeviceId === targetDeviceId && occupiesPeerSlot(row)).length;
 }
 
 function entityFor(draft: PeerControlState, command: HubCommand) {
@@ -111,6 +111,7 @@ export function applyPeerDispatch(draft: PeerControlState, envelope: PeerEnvelop
         !Number.isSafeInteger(p.availableSlots) || p.availableSlots! < 0 || p.availableSlots! > p.maxSlots!) return false;
     draft.capabilities[envelope.fromDeviceId] = { acceptingTasks: p.acceptingTasks,
       availableSlots: p.availableSlots!, maxSlots: p.maxSlots!, headlessWorkers: p.headlessWorkers === true,
+      localToolsOnly: p.localToolsOnly === true,
       workstreamWorker: p.workstreamWorker === true, resultRetry: p.resultRetry === true };
     return true;
   }
@@ -138,7 +139,7 @@ export function applyPeerDispatch(draft: PeerControlState, envelope: PeerEnvelop
       delete watches[streamId];
       return true;
     }
-    if (!occupied(task) || task.stopRequested || task.releaseRequested ||
+    if (!occupiesPeerSlot(task) || task.stopRequested || task.releaseRequested ||
         Object.values(watches).filter(item => item.taskId === taskId).length >= 4) return false;
     watches[streamId] = { taskId, attemptId, terminalId, streamId, peerDeviceId: envelope.fromDeviceId };
     return true;
@@ -287,9 +288,12 @@ function event(task: HubEntity, p: Record<string, unknown>, at: number, requestI
     task.snapshots = [...snapshots.filter(row => row.snapshotOid !== p.snapshotOid),
       { attemptId: task.attemptId, snapshotOid: p.snapshotOid, baseCommit: p.baseCommit, branch: p.branch }].slice(-32);
     task.snapshotReceiptId = requestId;
+    task.snapshotRound = followups.filter(row => row.delivered).length;
     delete task.deliveryError;
   }
-  if (status === 'stopped' && !task.stopRequested) task.stopReason = 'authorization-revoked';
+  if (status === 'stopped' && !task.stopRequested) {
+    task.stopReason = task.status === 'stop-unconfirmed' ? 'executor-stopped' : 'authorization-revoked';
+  }
   if (p.exitConfirmed === true) task.exitConfirmed = true;
   if (status === 'released') {
     task.releasedAt = at;

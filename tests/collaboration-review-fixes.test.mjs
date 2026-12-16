@@ -1,5 +1,6 @@
+import { uptime } from 'node:os';
 import assert from 'node:assert/strict';
-import { mkdir, readFile, stat, realpath, rename, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, unlink, stat, realpath, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createDispatchRepositories } from './fixtures/collaboration-git.mjs';
@@ -9,7 +10,7 @@ import { CollaborationService } from '../dist-electron/collaboration/service.js'
 import { controlOutgoingTask } from '../dist-electron/collaboration/remote-task-view.js';
 import { RemoteSwarmDispatch } from '../dist-electron/collaboration/remote-swarm-dispatch.js';
 import { RemoteWorkerHost, remoteWorkerClis } from '../dist-electron/collaboration/remote-worker-host.js';
-import { canReleaseOutgoingTask, listOutgoingTasks } from '../dist-electron/collaboration/remote-task-view.js';
+import { receivedTaskState, canReleaseOutgoingTask, listOutgoingTasks } from '../dist-electron/collaboration/remote-task-view.js';
 import { SwarmService } from '../dist-electron/swarm/swarm-service.js';
 import { applyPeerDispatch, pendingDelivery } from '../dist-electron/collaboration/peer-dispatch-state.js';
 import { peerTaskScope } from '../dist-electron/collaboration/peer-control-transport.js';
@@ -44,7 +45,7 @@ test('device discovery checks the switch, the connection and each peer capabilit
   connected = true;
   assert.deepEqual(dispatch.listDevices().devices, [{ deviceId: 'ready', name: 'Second device',
     availableSlots: 2, maxSlots: 3, agents: ['codex'], transportPath: 'lan-direct' }]);
-  assert.deepEqual(remoteWorkerClis(['opencode', 'pi', 'codex', 'claude', 'antigravity', 'grok']), ['codex', 'claude', 'antigravity', 'grok']);
+  assert.deepEqual(remoteWorkerClis(['opencode', 'pi', 'codex', 'claude', 'antigravity', 'grok']), ['codex']);
 });
 
 test('Swarm broadcasts remote changes once and counts an offered member as working', () => {
@@ -92,7 +93,11 @@ function hostFixture(t, launch) {
       if (action === 'task.receipt') Object.assign(task, { status: 'received', receivedAt: 1 });
       else {
         Object.assign(task, payload);
-        if (payload.status === 'snapshot-ready') delete task.deliveryError;
+        if (payload.status === 'snapshot-ready') {
+          delete task.deliveryError;
+          const { attemptId, snapshotOid, baseCommit, branch } = payload;
+          task.snapshots = [{ attemptId, snapshotOid, baseCommit, branch }];
+        }
       }
       return { status: 'sent' };
     },
@@ -154,6 +159,9 @@ for (const mode of ['stop', 'exit', 'shutdown', 'snapshot failure', 'delivered']
       await restart.reconcile(task);
     }
     assert.equal(task.status, 'released');
+    assert.equal(task.releaseRequested, true);
+    assert.equal(task.exitConfirmed, true);
+    assert.deepEqual(receivedTaskState(task), { occupied: false, releaseRequested: false, protectedResult: false });
   });
 }
 
@@ -167,12 +175,21 @@ test('the same permission gate blocks desktop, queued and late runtime replies a
     getTask: () => task, getStatus: () => ({ deviceId: 'A' }),
     configuration: { getProjectGrant: () => ({ authorized: true }) }, send: () => assert.fail('sent'),
   });
+  task.transport = 'peer';
+  task.agentId = 'codex';
+  let isolated = true;
+  service.supportsWorkstreamWorker = () => isolated;
   const canSend = service.peerContext().canSend;
   const payload = { taskId: task.id, attemptId: task.attemptId };
   const queued = { fromDeviceId: 'A', toDeviceId: 'B', scope: peerTaskScope('task', 'try'),
     kind: 'dispatch.control', payload: { ...payload,
       command: { action: 'task.control', payload: { ...payload, operation: 'supplement' } } } };
   assert.equal(canSend(queued), true);
+  isolated = false;
+  assert.equal(canSend(queued), false);
+  assert.equal(canSend({ ...queued, kind: 'dispatch.offer', payload }), false);
+  await assert.rejects(controlOutgoingTask(service, 'task', 'supplement', undefined, 'more'), /隔离/);
+  isolated = true;
   revoked = true;
   await assert.rejects(controlOutgoingTask(service, 'task', 'supplement', undefined, 'more'), /权限已降低/);
   assert.equal(canSend(queued), false);
@@ -623,13 +640,16 @@ test('each settlement of the same snapshot wakes only the coordinator once acros
   assert.match(placement.brief, /isolated worktree.*plain-text summary.*aha\.cmd/);
   assert.equal(member.brief, 'Do the checks');
 
-  const waiting = swarm.boardWait(caller, { since: 0, timeoutMs: 2000 });
+  const waiting = swarm.boardWait(caller, { since: 0, timeoutMs: 20000 });
   settle('settle-one', 'snapshot-ready', 'Done @other @#private #12', snapshot);
   dispatch.importResults();
   swarm.refreshRemoteMembers();
+  assert.equal(store.listPosts(session.id).length, 0);
+  await waitFor(() => dispatch.importStatus('task')?.branch);
+  swarm.refreshRemoteMembers();
   const [receipt] = await waiting;
   assert.equal(receipt.channel, 'main');
-  assert.match(receipt.text, /@coordinator.*远端回执\n正在导入成果.*\nDone @other @#private #12/);
+  assert.match(receipt.text, /@coordinator.*远端回执\n审查分支.*禁止自动合入.*\nDone @other @#private #12/);
   assert.deepEqual(receipt.mentions, ['coordinator']);
   assert.deepEqual(receipt.channelMentions, []);
   assert.deepEqual(receipt.refs, []);
@@ -651,12 +671,15 @@ test('each settlement of the same snapshot wakes only the coordinator once acros
   restarted.refreshRemoteMembers();
   assert.equal(reopened.listPosts(session.id).length, 1);
   const branch = await waitFor(() => dispatch.importStatus('task')?.branch);
-  const second = restarted.boardWait(caller, { since: receipt.seq, timeoutMs: 2000 });
+  const second = restarted.boardWait(caller, { since: receipt.seq, timeoutMs: 20000 });
   draft.tasks.task.status = 'running';
   settle('settle-two', 'snapshot-ready', 'Second', snapshot);
   dispatch.importResults();
   restarted.refreshRemoteMembers();
-  assert.match((await second)[0].text, /正在导入成果.*\nSecond/);
+  assert.equal(reopened.listPosts(session.id).length, 1);
+  await waitFor(() => dispatch.importStatus('task')?.branch);
+  restarted.refreshRemoteMembers();
+  assert.match((await second)[0].text, /审查分支.*禁止自动合入.*\nSecond/);
   assert.equal(await waitFor(() => dispatch.importStatus('task')?.branch), branch);
   restarted.refreshRemoteMembers();
   assert.equal(draft.tasks.task.snapshots.length, 1);
@@ -672,6 +695,7 @@ test('each settlement of the same snapshot wakes only the coordinator once acros
   restarted.refreshRemoteMembers();
   const secondBranch = await waitFor(() => dispatch.importStatus('task')?.branch);
   assert.notEqual(secondBranch, branch);
+  restarted.refreshRemoteMembers();
   draft.tasks.task.status = 'running';
   settle('settle-last', 'snapshot-ready', 'Restored', snapshot);
   dispatch.importResults();
@@ -683,6 +707,36 @@ test('each settlement of the same snapshot wakes only the coordinator once acros
   assert.equal(draft.tasks.task.snapshotReceiptId, 'settle-last');
   assert.equal(draft.tasks.task.snapshots.at(-1).snapshotOid, oid);
   assert.equal(git(repo, 'for-each-ref', '--format=%(refname:short)', 'refs/heads/aha/remote-import').split(/\r?\n/).length, 2);
+  assert.equal(dispatch.status('task').resultOid, oid);
+  draft.tasks.task.pendingFollowups.push({ id: 'next', delivered: false });
+  assert.equal(dispatch.status('task').phase, 'queued');
+  assert.equal(dispatch.status('task').receiptKey, undefined);
+  assert.equal(dispatch.importStatus('task'), undefined);
+  await assert.rejects(dispatch.resolveReview('task', 'attempt', oid));
+  draft.tasks.task.pendingFollowups[0].delivered = true;
+  delete draft.tasks.task.snapshotRound;
+  draft.tasks.task.status = 'stopped';
+  assert.equal(dispatch.status('task').resultOid, undefined);
+  draft.tasks.task.status = 'snapshot-ready';
+  draft.tasks.task.pendingFollowups = [];
+  draft.tasks.task.snapshotRound = 0;
+  const older = join(root, 'review', secondBranch.split('/').at(-1));
+  const clean = () => dispatch.cleanReviews('task', 'attempt', oid);
+  await assert.rejects(dispatch.cleanReviews('task', 'stale', oid));
+  dispatch.reviewInUse = path => path === older;
+  assert.deepEqual(await clean(), { removed: 0, kept: 1 });
+  dispatch.reviewInUse = () => false;
+  await writeFile(join(older, 'extra.bin'), 'keep');
+  await writeFile(join(repo, '.git', 'info', 'exclude'), 'extra.bin\n');
+  assert.deepEqual(await clean(), { removed: 0, kept: 1 });
+  assert.equal(await readFile(join(older, 'extra.bin'), 'utf8'), 'keep');
+  await unlink(join(older, 'extra.bin'));
+  await writeFile(join(older, 'changed.txt'), 'edited');
+  assert.deepEqual(await clean(), { removed: 0, kept: 1 });
+  await writeFile(join(older, 'changed.txt'), 'new');
+  assert.deepEqual(await clean(), { removed: 1, kept: 0 });
+  assert.equal(git(repo, 'rev-parse', secondBranch), changed);
+  await assert.rejects(stat(older), { code: 'ENOENT' });
   const review = join(root, 'review', branch.split('/').at(-1));
   const reimport = () => dispatch.importResult(repo, 'task', 'origin-request', snapshot, async () => {}, grant.mount.commonDirectory);
   const original = join(root, 'original');
@@ -712,6 +766,9 @@ test('each settlement of the same snapshot wakes only the coordinator once acros
   assert.equal(restarted.status(session.id).members[0].lastError, 'exit pending');
   settle('settle-stop', 'stopped', 'Final', { exitConfirmed: true });
   restarted.refreshRemoteMembers();
+  restarted.refreshRemoteMembers();
+  assert.equal(reopened.listPosts(session.id).filter(post => post.from === 'host').length, 4);
+  authorized = true;
   restarted.refreshRemoteMembers();
   assert.equal(reopened.listPosts(session.id).filter(post => post.from === 'host').length, 5);
 });
@@ -911,8 +968,9 @@ for (const change of ['none', 'revoked', 'identity', 'account']) {
     assert.equal(invocations, 2);
     const result = dispatch.importStatus(task.id);
     if (change === 'none') {
-      assert.equal(result.status, 'imported');
-      assert.equal(git(aRepo, 'rev-parse', result.branch), oid);
+      assert.equal(result, undefined);
+      assert.equal(dispatch.status(task.id).resultBranch, undefined);
+      assert.equal(git(aRepo, 'for-each-ref', '--format=%(objectname)', 'refs/heads/aha/remote-import'), oid);
     } else {
       assert.equal(result.status, 'failed');
       assert.equal(git(aRepo, 'for-each-ref', 'refs/heads/aha/remote-import'), '');
@@ -921,3 +979,91 @@ for (const change of ['none', 'revoked', 'identity', 'account']) {
     assert.equal(invocations, 2);
   });
 }
+
+test('lost worker stays occupied until reboot and exact delivered tree verification, including untracked payload', async t => {
+  let events;
+  const driver = { processExited: false, provider: 'codex', redactText: text => text,
+    open: async () => 'fixture', startTurn: async () => ({ status: 'accepted' }), close: async () => {} };
+  const { host, task, directory, service } = hostFixture(t, (_cli, _cwd, _permission, callbacks) => {
+    events = callbacks;
+    return driver;
+  });
+  await host.reconcile(task);
+  const cwd = join(directory, 'worktree');
+  const payload = Buffer.alloc(5 * 1024 * 1024, 42);
+  await writeFile(join(cwd, 'payload.bin'), payload);
+  service.transferGitBundle = async () => true;
+  events.onTurnCompleted('turn', { turnId: 'turn', stopReason: 'completed' });
+  service.getSnapshot = () => ({ entities: { task: [] } });
+  service.getStatus = () => ({ deviceId: 'B', connected: true });
+  await host.reconcile(task);
+  assert.equal(task.status, 'snapshot-ready');
+  await host.close();
+  assert.equal(task.snapshots.at(-1).snapshotOid, task.snapshotOid);
+  Object.assign(task, { bindingRevision: 1, stopRequested: true, receivedAt: Date.now() });
+  service.getSnapshot = () => ({ entities: { task: [task] } });
+  const restart = new RemoteWorkerHost(service, join(directory, '..'), () => true, () => assert.fail('replayed'));
+  t.after(() => restart.close());
+  await restart.job;
+  assert.equal(task.status, 'stop-unconfirmed');
+  assert.equal(receivedTaskState(task).occupied, true);
+  const verify = () => restart.manage(task.id, task.attemptId, 'verify');
+  await assert.rejects(verify(), /退出证据不足/);
+  const now = Date.now();
+  t.mock.method(Date, 'now', () => now + (uptime() + 120) * 1000);
+  await writeFile(join(cwd, 'payload.bin'), 'modified');
+  await assert.rejects(verify(), /未交付/);
+  await writeFile(join(cwd, 'payload.bin'), payload);
+  await writeFile(join(directory, 'unsaved'), 'busy');
+  await assert.rejects(verify(), /待保存/);
+  await unlink(join(directory, 'unsaved'));
+  assert.equal(task.exitConfirmed, undefined);
+  await verify();
+  assert.equal(task.status, 'stopped');
+  assert.equal(task.exitConfirmed, true);
+  assert.equal(receivedTaskState(task).occupied, false);
+  await assert.rejects(restart.manage(task.id, task.attemptId, 'release'), /发起端/);
+  task.releaseRequested = true;
+  await writeFile(join(cwd, 'late.txt'), 'do not remove');
+  await assert.rejects(restart.manage(task.id, task.attemptId, 'release'), /未释放/);
+  assert.equal(await readFile(join(cwd, 'late.txt'), 'utf8'), 'do not remove');
+  await unlink(join(cwd, 'late.txt'));
+  await restart.manage(task.id, task.attemptId, 'release');
+  assert.equal(task.status, 'released');
+  assert.equal(receivedTaskState(task).releaseRequested, false);
+});
+
+test('executor stops only its own standby worker, preserves capacity until exit and cannot request release', async t => {
+  let callbacks;
+  let exited = false;
+  const { host, service, task, events, directory } = hostFixture(t, (_cli, _cwd, _perm, handlers) => {
+    callbacks = handlers;
+    return { provider: 'codex', redactText: text => text,
+      open: async () => 'fixture', startTurn: async () => ({ status: 'accepted' }),
+      get processExited() { return exited; }, async close() {} };
+  });
+  service.getSnapshot = () => ({ entities: { task: [task] } });
+  await host.reconcile(task);
+  service.transferGitBundle = async () => true;
+  callbacks.onTurnCompleted('turn', { turnId: 'turn', stopReason: 'completed' });
+  service.getStatus = () => ({ deviceId: 'B', connected: true });
+  host.schedule();
+  await host.job;
+  assert.equal(task.status, 'snapshot-ready');
+  assert.equal(host.hasCapacity(task), false);
+  await assert.rejects(host.manage(task.id, 'older', 'stop'));
+  service.getStatus = () => ({ deviceId: 'A', connected: true });
+  await assert.rejects(host.manage(task.id, task.attemptId, 'stop'));
+  service.getStatus = () => ({ deviceId: 'B', connected: true });
+  await host.manage(task.id, task.attemptId, 'stop');
+  assert.equal(task.status, 'stop-unconfirmed');
+  assert.equal(host.hasCapacity(task), false);
+  exited = true;
+  callbacks.onExit();
+  await host.job;
+  assert.equal(task.status, 'stopped');
+  assert.equal(host.hasCapacity(task), true);
+  assert.ok(await stat(join(directory, 'worktree')));
+  await assert.rejects(host.manage(task.id, task.attemptId, 'release'));
+  assert.equal(events.some(e => e.action === 'task.control'), false);
+});

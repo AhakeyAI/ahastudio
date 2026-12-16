@@ -87,7 +87,8 @@ export interface SwarmServiceDeps {
       model: string | null; effort: string | null;
       permission: import('../orchestration/agent-permissions.js').AgentPermissionState }): Promise<string>;
     timeline(taskId: string): WorkerTimelineSnapshot | null;
-    status(taskId: string): { status?: string; exitConfirmed?: boolean; stopRequested?: boolean; text: string | null; error?: string; receiptKey?: string; resultBranch?: string };
+    status(taskId: string): { status?: string; exitConfirmed?: boolean; stopRequested?: boolean; text: string | null; error?: string; receiptKey?: string; resultBranch?: string;
+      phase?: string; round?: number; resultOid?: string; reviewPath?: string; review?: string };
     listDevices?(): { devices: Array<{ deviceId: string; name: string; availableSlots: number;
       maxSlots: number; agents: string[]; transportPath: string }>; reason?: string };
     assertCanSupplement?(taskId: string): void;
@@ -568,6 +569,7 @@ export class SwarmService {
         turnCount: m.turnCount,
         lastOutcomeUnknown: m.lastOutcomeUnknown,
         lastError: m.lastError,
+        remoteDelivery: m.remoteTaskId && !m.remotePermissionRevoked ? this.deps.remote?.status(m.remoteTaskId) : undefined,
         remoteStatus: m.remoteTaskId ? this.deps.remote?.status(m.remoteTaskId).status : undefined,
         lastTurnText: m.remoteTaskId ? this.deps.remote?.status(m.remoteTaskId).text?.slice(-400) ?? null
           : m.lastTurnText ? tail(m.lastTurnText, 400) : null,
@@ -609,11 +611,11 @@ export class SwarmService {
         if (remote.status && !this.store.isReadOnly()) {
           const error = remote.error ?? null;
           if (member.lastError !== error) this.store.runMutation(() => { member.lastError = error; });
-          if (remote.receiptKey && (remote.status === 'snapshot-ready' || remote.text || remote.error) &&
+          if (session.phase !== 'completed' && !member.remotePermissionRevoked && remote.receiptKey &&
               !member.remoteReceiptKeys?.includes(remote.receiptKey)) {
             const key = remote.receiptKey;
-            const result = remote.resultBranch ? '审查分支 ' + remote.resultBranch :
-              remote.error ?? (remote.status === 'snapshot-ready' ? '正在导入成果。' : '远端任务已结束。');
+            const result = remote.resultBranch ? ['审查分支', remote.resultBranch, remote.resultOid, remote.review].join(' ') :
+              remote.error ?? '远端任务已结束。';
             const text = ['@coordinator ' + member.name + ' 的远端回执', result, remote.text]
               .filter(Boolean).join('\n');
             this.store.runMutation(() => {
@@ -829,7 +831,8 @@ export class SwarmService {
           cwd: session.repoRootPath, cli: cliId, name, model: member.model, effort: member.effort,
           brief: brief + '\n\nYou are working in an isolated worktree on a remote device. ' +
             'Reply directly with a plain-text summary of your changes and checks. ' +
-            'Do not run aha or aha.cmd or try to post to the origin device’s board. The origin host posts your receipt.',
+            'Do not run aha or aha.cmd or try to post to the origin device’s board. The origin host posts your receipt. ' +
+            'Use local files only. Never use SpaceDoc, connectors or external publishing, including on follow-ups.',
           permission: {
             permissionMode: tier === 'autonomous' ? 'auto' : tier === 'accept-edits' ? 'accept-edits' : 'ask',
             readOnly: tier === 'read-only',

@@ -379,3 +379,26 @@ test('codexAppServerArgs disables built-in multi-agent mode only when Aha MCP is
   assert.equal(hasConfigFlag(optional, 'mcp_servers.aha.tools.BrainQuery.approval_mode="approve"'), true);
   assert.equal(optional.some((arg) => /required|agents\.enabled|multi_agent|collaboration_mode/.test(arg)), false);
 });
+
+for (const scenario of ['remote-leak', 'remote-late']) {
+  test('remote Codex rejects external tools before sending any affected prompt: ' + scenario, async t => {
+    const dir = mkdtempSync(join(tmpdir(), 'isolated-codex-'));
+    const worker = new CodexAppServerPilot(spawnMock(dir, scenario), noEvents(), 2000, [], null, false, true);
+    t.after(async () => { await worker.close(); rmSync(dir, { recursive: true, force: true }); });
+    const sent = traceReader(join(dir, 'rpc.jsonl'));
+    const open = worker.open({ cwd, model: null, policy: 'workspace-write' });
+    if (scenario === 'remote-leak') {
+      await assert.rejects(open, /隔离/);
+      assert.equal(sent('turn/start').length, 0);
+    } else {
+      await open;
+      assert.equal((await worker.startTurn({ turnKey: 'one', prompt: 'local file' })).status, 'accepted');
+      await worker.waitForIdle(2000);
+      await assert.rejects(worker.startTurn({ turnKey: 'two', prompt: 'follow up' }), /隔离/);
+      assert.equal(sent('turn/start').length, 1);
+    }
+    const start = sent('thread/start')[0];
+    assert.match(start.developerInstructions, /SpaceDoc/);
+    assert.deepEqual(start.config.mcp_servers, { testonly: { enabled: false }, external: { enabled: false } });
+  });
+}

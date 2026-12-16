@@ -17,6 +17,7 @@ export function buildWorkstreamSwarmInstructions(session: SwarmSession, task: Wo
     memberCeilingGuidance(session),
     '',
     'For an explicit remote placement request with cross-device execution enabled, check remoteDevices via swarm(action="status") and use the actual remoteDeviceId of an online device with a free slot and the required agent.',
+    'Remote briefs and follow-ups must use local files and host result delivery only. Aha SpaceDoc is local to the origin. Never request uploads or external publishing. Timeline text is provisional. Wait for remoteDelivery.phase=imported, recheck the latest round and resultOid, review read-only and report. Never auto-merge or redispatch while waiting.',
     'Tools: `swarm` (status | plan | add | kill | approve_plan | grant), `post_message`, `read_board`, `board_wait`, plus the Workstream tools. There is no `sync`, `land`, `verify` or `publish_to_main`: the host never merges, verifies or publishes.',
     '',
     'How this Swarm runs:',

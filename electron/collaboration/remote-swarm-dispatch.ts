@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { basename, join, resolve } from 'node:path';
-import { mkdir, realpath, stat } from 'node:fs/promises';
+import { lstat, mkdir, realpath, stat } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { FULL_GIT_OID, resolveLinkedWorktreeGitCommonDir, runGitCommand, runNetworkGitCommand } from '../git/git-exec.js';
 import type { AgentPermissionState } from '../orchestration/agent-permissions.js';
@@ -25,6 +25,10 @@ type ImportEntry = {
 class ResultTargetError extends Error {}
 class ResultImportPaused extends Error {}
 
+function reviewHandle(root: string, id: string, oid: string) {
+  return createHash('sha256').update(JSON.stringify([root, id, oid])).digest('hex').slice(0, 20);
+}
+
 const importRetryDelays = [5_000, 15_000, 30_000];
 
 interface RemotePlacement {
@@ -40,7 +44,8 @@ export class RemoteSwarmDispatch {
   private closed = false;
 
   constructor(private readonly service: CollaborationService, readonly reviewRoot: string,
-    private readonly enabled: () => boolean, private readonly onResultChanged?: () => void) {
+    private readonly enabled: () => boolean, private readonly onResultChanged?: () => void,
+    private readonly reviewInUse?: (path: string) => boolean) {
     this.stopTarget = service.setBundleResultTarget(async (peer, spec) => {
       const task = outgoingTask(service, spec.taskId ?? '');
       if (!task || task.targetDeviceId !== peer || task.attemptId !== spec.attemptId ||
@@ -117,7 +122,7 @@ export class RemoteSwarmDispatch {
       const slots = this.service.getPeerCapacity(device, snapshot.entities.task);
       if (!slots?.acceptingTasks || !Number.isFinite(slots.availableSlots) || !Number.isFinite(slots.maxSlots)) return [];
       const agents = Array.isArray(device.agents) ? device.agents
-        .filter(agent => agent?.available === true && typeof agent.agentId === 'string')
+        .filter(agent => agent?.available === true && agent.agentId === 'codex')
         .map(agent => String(agent.agentId)) : [];
       return [{ deviceId: device.id, name: this.service.getDeviceMetricsName(device.id) ?? '远端设备',
         availableSlots: slots.availableSlots, maxSlots: slots.maxSlots, agents, transportPath: this.service.getPeerPath(device.id) }];
@@ -125,12 +130,25 @@ export class RemoteSwarmDispatch {
     return { devices };
   }
 
+  private currentRound(task: HubEntity) {
+    if (this.closed || this.service.getStatus().connected === false || task.releaseRequested || task.deliveryError ||
+        !(task.status === 'stopped' || (task.status === 'snapshot-ready' && !task.stopRequested))) return false;
+    const followups = task.pendingFollowups as { delivered: boolean }[] | undefined;
+    if (task.dispatchFailure || (task.status === 'stopped' && task.snapshotRound === undefined && followups?.length)) return false;
+    if (followups?.some(row => !row.delivered) || (task.snapshotRound !== undefined &&
+        task.snapshotRound !== (followups?.length ?? 0))) return false;
+    try { this.service.assertRemotePermission?.(task.requestId); } catch { return false; }
+    return true;
+  }
+
   importStatus(taskId: string): ImportView | undefined {
     const task = outgoingTask(this.service, taskId);
     if (!task) return;
     const snapshot = (task.snapshots as RemoteSnapshot[] | undefined)?.at(-1);
     const entry = this.imports.get(taskId);
-    if (entry && entry.key === JSON.stringify([task.attemptId, snapshot?.snapshotOid])) return entry.view;
+    if (entry && entry.key === JSON.stringify([task.attemptId, snapshot?.snapshotOid]) &&
+        entry.receipt === task.snapshotReceiptId && this.currentRound(task) &&
+        (entry.view.status === 'failed' || entry.target.current())) return entry.view;
     const bundleError = this.bundleTargetErrors.get(taskId);
     if (bundleError && bundleError.attempt === task.attemptId) return { status: 'failed', error: bundleError.error };
   }
@@ -146,6 +164,7 @@ export class RemoteSwarmDispatch {
     const { target, snapshot } = entry;
     await this.verifyReview(target.path, branch, snapshot, target.validate, target.commonDirectory);
     const rootPath = join(this.reviewRoot, basename(branch));
+    if (this.importStatus(id)?.branch !== branch) throw new Error('当前轮成果已变化。');
     if (!file) return { rootPath };
     // Absolute paths belong to the sending worker, never to this machine.
     let path = file.replaceAll('\\', '/').replace(/^\.\//, '');
@@ -166,7 +185,7 @@ export class RemoteSwarmDispatch {
         tracked.stdout.split('\t')[1] !== path + '\0' || !sameProjectPath(await realpath(absolute), absolute) ||
         !(await stat(absolute)).isFile()) throw new Error('审查成果中没有此文件或文件路径已变化。');
     await target.validate();
-    if (this.imports.get(id) !== entry) throw new Error('成果已更新，请重新打开文件。');
+    if (this.imports.get(id) !== entry || this.importStatus(id)?.branch !== branch) throw new Error('成果已更新，请重新打开文件。');
     return { rootPath, relativePath: path };
   }
 
@@ -180,6 +199,7 @@ export class RemoteSwarmDispatch {
           session.account?.hubUrl !== next.account?.hubUrl) throw new Error('跨设备协作连接已变化。');
     };
     assertCurrent();
+    if (input.cli !== 'codex') throw new Error('无法验证该驱动的外发工具隔离，远端仅支持 Codex。');
     if (!this.service.supportsWorkstreamWorker(input.deviceId)) throw new Error('对端未启用新版远端 Worker。');
     let repo = await discoverProject(input.cwd);
     if (repo.status !== 'resolved') repo = await discoverProject((await initializeLocalCollaborationRepository(input.cwd)).path);
@@ -233,7 +253,7 @@ export class RemoteSwarmDispatch {
       try { assertCurrent(); }
       catch { return false; }
       const live = this.service.configuration.getProjectGrant(projectId);
-      if (!live?.authorized || live.revision !== registered.revision) return false;
+      if (!this.service.supportsWorkstreamWorker(input.deviceId) || !live?.authorized || live.revision !== registered.revision) return false;
       return this.service.getSnapshot()?.entities.binding.some(row => row.id === binding.id &&
         row.bindingRevision === binding.bindingRevision && row.state === 'ready') === true;
     };
@@ -264,7 +284,7 @@ export class RemoteSwarmDispatch {
   timeline(taskId: string) {
     const task = outgoingTask(this.service, taskId);
     if (!task || !this.service.configuration.getProjectGrant(String(task.projectId))?.authorized) return null;
-    return visibleTimeline(this.service.getPeerWorkerRuntime(taskId)) ?? null;
+    return visibleTimeline(this.service.getPeerWorkerRuntime?.(taskId)) ?? null;
   }
 
   status(taskId: string) {
@@ -272,18 +292,41 @@ export class RemoteSwarmDispatch {
     const turn = this.timeline(taskId)?.turns.at(-1);
     const result = this.importStatus(taskId);
     const snapshot = (task?.snapshots as RemoteSnapshot[] | undefined)?.at(-1);
+    const followups = task?.pendingFollowups as { delivered: boolean }[] | undefined;
+    const queued = followups?.some(row => !row.delivered);
+    const runtime = task?.status === 'running' ? this.service.getPeerWorkerRuntime?.(taskId) : undefined;
+    const error = outgoingError(task, 'dispatchFailure') ?? result?.error ?? outgoingError(task, 'deliveryError');
+    const authorized = task && this.service.getStatus().connected !== false &&
+      this.service.configuration.getProjectGrant(String(task.projectId))?.authorized;
+    const ready = !!result?.branch && result.status === 'imported';
+    const status = typeof task?.status === 'string' ? task.status : undefined;
+    let phase = result?.status ?? status;
+    if (!authorized) phase = 'unavailable';
+    else if (status === 'stop-unconfirmed') phase = 'exit-unconfirmed';
+    else if (error) phase = 'error';
+    else if (task.stopRequested && !task.exitConfirmed) phase = 'stopping';
+    else if (runtime?.approvals?.length) phase = 'approval';
+    else if (runtime?.questions?.length) phase = 'question';
+    else if (queued && (status === 'running' || status === 'snapshot-ready')) phase = 'queued';
+    const failed = (phase === 'error' && status !== 'released') || status === 'failed' || status === 'rejected' ||
+      (task?.status === 'stopped' && (!snapshot || !this.currentRound(task)));
     const assistant = turn?.items.slice().reverse().find(item => item.kind === 'message' && item.role === 'assistant');
     return {
       exitConfirmed: task?.exitConfirmed === true, stopRequested: task?.stopRequested === true,
-      status: typeof task?.status === 'string' ? task.status : undefined,
+      status,
       text: assistant?.kind === 'message' ? assistant.text.slice(-2000) : null,
-      error: outgoingError(task, 'dispatchFailure') ?? result?.error ?? outgoingError(task, 'deliveryError'),
+      error, phase, round: 1 + (followups?.length ?? 0),
+      review: ready ? '仅只读审查并汇报，禁止自动合入或外发。' :
+        failed ? '本轮未确认交付，请报告状态并核对错误。禁止审查旧分支或自行重新派发。' :
+          '本轮不可审查。时间线不代表交付，请等待导入回执，勿重复派发。',
+      resultOid: ready ? snapshot?.snapshotOid : undefined,
+      reviewPath: result?.branch ? join(this.reviewRoot, basename(result.branch)) : undefined,
       resultBranch: result?.branch,
-      receiptKey: task?.status === 'snapshot-ready' && snapshot
+      receiptKey: ready && task && snapshot
         ? JSON.stringify(task.snapshotReceiptId ? [taskId, task.attemptId, 'snapshot-event', task.snapshotReceiptId]
           : [taskId, task.attemptId, snapshot.snapshotOid])
-        : task && (task.status === 'failed' || task.status === 'stopped')
-          ? JSON.stringify([taskId, task.attemptId, task.status, snapshot?.snapshotOid])
+        : authorized && task && !task.releaseRequested && failed
+          ? JSON.stringify([taskId, task.attemptId, task.status, snapshot?.snapshotOid, task.snapshotReceiptId, task.deliveryReceiptId])
           : undefined,
     };
   }
@@ -340,12 +383,12 @@ export class RemoteSwarmDispatch {
       let entry = this.imports.get(id);
       if (entry?.job) continue;
       const resume = entry?.paused && task.status !== 'released';
-      if (!resume && !['snapshot-ready', 'stopped'].includes(String(task.status))) continue;
+      if (!resume && !this.currentRound(task)) continue;
       const result = resume ? entry?.snapshot : task.snapshots.at(-1) as RemoteSnapshot | undefined;
       if (!result) continue;
       const key = resume ? entry!.key : JSON.stringify([task.attemptId, result.snapshotOid]);
       if (!resume && (result.baseCommit !== task.baseCommit || (result.attemptId && result.attemptId !== task.attemptId))) continue;
-      if (entry?.key !== key) {
+      if (entry?.key !== key || (!resume && entry.receipt !== task.snapshotReceiptId && entry.view.status === 'failed')) {
         clearTimeout(entry?.retry);
         const target = this.resultTarget(task, now => now.status !== 'released' && !now.releaseRequested &&
           Array.isArray(now.snapshots) && now.snapshots.some(snapshot =>
@@ -414,7 +457,7 @@ export class RemoteSwarmDispatch {
     }
     await validate();
     await verifyResultAncestry(root, result.baseCommit, result.snapshotOid);
-    const handle = createHash('sha256').update(JSON.stringify([root, id, result.snapshotOid])).digest('hex').slice(0, 20);
+    const handle = reviewHandle(root, id, result.snapshotOid);
     const cwd = join(this.reviewRoot, handle);
     await mkdir(this.reviewRoot, { recursive: true });
     const branch = 'aha/remote-import/' + handle;
@@ -424,9 +467,61 @@ export class RemoteSwarmDispatch {
       const add = await runGitCommand(['worktree', 'add', '-b', branch, '--', cwd, result.snapshotOid], { cwd: root });
       if (add.exitCode !== 0) throw new Error('无法建立本机远端成果工作树。');
     } else if (before.stdout.trim() !== result.snapshotOid) throw new Error('本机成果工作树已变化。');
+    else if (await lstat(cwd).then(() => false, error => error.code === 'ENOENT')) {
+      const add = await runGitCommand(['worktree', 'add', '--', cwd, branch], { cwd: root });
+      if (add.exitCode !== 0) throw new Error('已有成果分支与审查目录不匹配。');
+    }
     await this.verifyReview(root, branch, result, validate, commonDirectory);
     await runGitCommand(['update-ref', '-d', temporaryRef, result.snapshotOid], { cwd: root }).catch(() => {});
     return branch;
+  }
+
+  // The renderer can name a task only. Derive every path from its verified dispatch and history.
+  async cleanReviews(id: string, attempt: string, latestOid: string) {
+    const task = outgoingTask(this.service, id);
+    const entry = this.imports.get(id);
+    const validate = async () => {
+      await entry?.target.validate();
+      if (!task || !entry || entry.job || this.imports.get(id) !== entry || task.attemptId !== attempt ||
+          entry.snapshot.snapshotOid !== latestOid || !this.importStatus(id)?.branch) {
+        throw new Error('本轮成果未就绪或任务已变化。');
+      }
+    };
+    await validate();
+    if (!entry || !Array.isArray(task?.snapshots)) throw new Error('没有可清理的旧审查目录。');
+    const { path: root, commonDirectory } = entry.target;
+    let removed = 0;
+    let kept = 0;
+    for (const snapshot of task.snapshots.slice(0, -1) as RemoteSnapshot[]) {
+      if (snapshot.attemptId !== attempt || snapshot.baseCommit !== task.baseCommit ||
+          snapshot.snapshotOid === latestOid || !FULL_GIT_OID.test(snapshot.snapshotOid)) continue;
+      const handle = reviewHandle(root, id, snapshot.snapshotOid);
+      const cwd = join(this.reviewRoot, handle);
+      const branch = 'aha/remote-import/' + handle;
+      if (await lstat(cwd).then(() => false, error => error.code === 'ENOENT')) continue;
+      try {
+        if (!sameProjectPath(await realpath(cwd), resolve(cwd))) throw new Error();
+        await this.verifyReview(root, branch, snapshot, validate, commonDirectory);
+        const check = async (args: string[]) => {
+          const result = await runGitCommand(args, { cwd, readOnly: true });
+          if (result.exitCode || result.truncated) throw new Error();
+          return result.stdout;
+        };
+        // Include ignored assets, assume-unchanged/skip-worktree flags and private refs.
+        if (await check(['ls-files', '--others', '-z']) ||
+            (await check(['ls-files', '-v', '--stage', '-z'])).split('\0').some(row => row && !/^H 100(644|755) /.test(row)) ||
+            await check(['for-each-ref', 'refs/worktree']) ||
+            (await check(['for-each-ref', '--format=%(objectname):%(symref)', 'refs/heads/' + branch])).trim() !== snapshot.snapshotOid + ':') {
+          throw new Error();
+        }
+        await validate();
+        if (this.reviewInUse?.(cwd)) throw new Error();
+        const result = await runGitCommand(['worktree', 'remove', '--', cwd], { cwd: root });
+        if (result.exitCode) throw new Error();
+        removed++;
+      } catch { kept++; }
+    }
+    return { removed, kept };
   }
 
   private async verifyReview(

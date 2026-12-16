@@ -135,6 +135,7 @@ export interface WorkstreamAgent {
   remoteDeviceId?: string;
   remoteTaskId?: string;
   remotePermissionRevoked?: boolean;
+  remoteReceiptKeys?: string[];
   providerSessionId: string | null;
   /** Sticky crash flag (I4): only a person ack or a matching `ackToken` clears it; archiving never does. */
   lastOutcomeUnknown: boolean;
