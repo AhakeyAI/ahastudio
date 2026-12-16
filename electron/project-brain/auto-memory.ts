@@ -7,12 +7,12 @@ import { join } from 'node:path'
 import { z } from 'zod'
 import { nodeMemoryFilesystem, type MemoryFilesystem } from './memory-fs.js'
 import { createMemoryHistory, memoryHistoryFiles, type MemoryAuthor, type MemoryHistoryRow } from './memory-history.js'
-import { readLegacyBrain, USER_LAYER_ID } from './memory-legacy-import.js'
+import { readLegacyBrainStatus, USER_LAYER_ID } from './memory-legacy-import.js'
 import { isProtectedMemoryFact } from './memory-line-kinds.js'
 import { lineCoverage } from './memory-line-words.js'
 import {
   countMemoryLines, dropMemoryFact, editMemoryFact, findMemoryFact, MEMORY_INDEX_LINE_CAP, MEMORY_SEED_INTRO, memoryChange, memoryDate,
-  parseMemoryFacts, type MemoryChange, type MemoryFact,
+  memoryFactKeys, memoryLineKey, parseMemoryFacts, type MemoryChange, type MemoryFact,
 } from './memory-lines.js'
 import { quickAddMemoryChange } from './memory-quick-add.js'
 import { createMemoryRecord, type MemoryRecord } from './memory-record.js'
@@ -79,19 +79,44 @@ export class AutoMemory {
 
   private async create(key: MemoryKey) {
     const { file } = this.paths(key)
-    if (await this.fs.readText(file) !== null) return
+    const existing = await this.fs.readText(file)
     const legacyDir = join(this.root, key === USER_MEMORY_KEY ? USER_LAYER_ID : key)
     const marker = join(legacyDir, LEGACY_IMPORT_MARKER)
-    const imported = await this.fs.readText(marker) === null
-      ? await readLegacyBrain(join(legacyDir, 'brain.json'), this.now(), this.secrets())
-      : []
-    const title = key === USER_MEMORY_KEY ? '# USER_MEMORY' : '# MEMORY'
-    const text = `${title}\n\n${MEMORY_SEED_INTRO}\n${imported.length > 0 ? `\n${imported.join('\n')}\n` : ''}`
-    if (!await this.fs.writeText(file, text, { exclusive: true })) return
-    if (imported.length > 0) {
-      this.record.noted(key, { kind: 'import' }, memoryChange('', text))
-      await this.fs.writeText(marker, JSON.stringify({ version: 1, importedAt: this.now(), count: imported.length }))
+    const alreadyImported = await this.fs.readText(marker) !== null
+    if (existing !== null && alreadyImported) return
+
+    const legacy = alreadyImported
+      ? ({ status: 'missing' } as const)
+      : await readLegacyBrainStatus(join(legacyDir, 'brain.json'), this.now(), this.secrets())
+    const imported = legacy.status === 'ok' ? legacy.lines : []
+
+    if (existing === null) {
+      const title = key === USER_MEMORY_KEY ? '# USER_MEMORY' : '# MEMORY'
+      const text = `${title}\n\n${MEMORY_SEED_INTRO}\n${imported.length > 0 ? `\n${imported.join('\n')}\n` : ''}`
+      if (!await this.fs.writeText(file, text, { exclusive: true })) return
+      if (legacy.status === 'ok') {
+        if (imported.length > 0) this.record.noted(key, { kind: 'import' }, memoryChange('', text))
+        await this.fs.writeText(marker, JSON.stringify({ version: 1, importedAt: this.now(), count: imported.length }))
+      }
+      return
     }
+
+    // MEMORY.md already exists without a legacy import marker (e.g. a prior launch could not parse brain.json).
+    // Retry once brain.json is readable, merging missing lines without touching anything added since.
+    if (legacy.status !== 'ok') return
+    if (imported.length > 0) {
+      await this.record.change(key, file, { kind: 'import' }, current => {
+        const present = memoryFactKeys(current)
+        const added = imported
+          .filter(line => {
+            const factKey = memoryLineKey({ line, after: null })
+            return factKey ? !present.has(factKey) : true
+          })
+          .map(line => ({ line, after: null }))
+        return { added, removed: [] }
+      })
+    }
+    await this.fs.writeText(marker, JSON.stringify({ version: 1, importedAt: this.now(), count: imported.length }))
   }
 
   async read(key: MemoryKey) {

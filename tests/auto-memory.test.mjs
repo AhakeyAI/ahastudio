@@ -305,3 +305,101 @@ test('AgentSessionManager skips brainPrompt on ordinary follow-up turns while de
   assert.equal(promptCalls.length, 1)
   assert.equal(prompts[1], '[OUTSIDE]\n\n第二条同样超过六个字的普通追问消息')
 })
+
+function assertBalancedFences(text) {
+  const opens = (text.match(/^<{3,}$/gm) ?? []).length
+  const closes = (text.match(/^>{3,}$/gm) ?? []).length
+  assert.ok(opens > 0, 'expected at least one fenced block')
+  assert.equal(opens, closes, `unbalanced fences: ${opens} opens vs ${closes} closes`)
+}
+
+test('P1-1: oversized project MEMORY.md never drops USER_MEMORY.md, closes all fences, and reports actual loaded lines', async t => {
+  const { root, memory } = fixture(t)
+  const { BRIEFING_LIMIT, MemorySessionSync } = await import('../dist-electron/project-brain/memory-session-sync.js')
+  const projects = { bind: async () => PROJECT }
+  const sync = new MemorySessionSync(memory, projects, { enabled: () => true, cwdOf: () => root })
+
+  // 100 long project facts (~26 KB) + 1 cross-project preference.
+  await memory.quickAdd(USER_MEMORY_KEY, 'Prefers: 始终使用中文回答')
+  for (let i = 0; i < 100; i++) await memory.quickAdd(PROJECT, `Fact: 项目规范条目 #${i} ${'细节'.repeat(40)}`)
+
+  const delivery = {}
+  const prompt = await sync.prompt({ target: { kind: 'session', id: 's-big' }, budget: { kind: 'first' }, hasQuery: true, delivery })
+  assert.ok(Buffer.byteLength(prompt, 'utf8') <= BRIEFING_LIMIT, `prompt exceeded 16 KiB: ${Buffer.byteLength(prompt, 'utf8')}`)
+  assert.match(prompt, /始终使用中文回答/)
+  assert.match(prompt, /MemoryRemember/)
+  assertBalancedFences(prompt)
+  assert.deepEqual(delivery.report.included.map(r => r.id), ['MEMORY.md', 'USER_MEMORY.md'])
+  assert.match(delivery.report.included[0].note, /^前 \d+ 行（共 \d+ 行）$/)
+  assert.equal(sync.correction('s-big'), undefined)
+})
+
+test('P1-2: incremental sync (correction) enforces the 16 KiB budget on 90+ KB outside edits and keeps fences intact', async t => {
+  const { root, memory, file } = fixture(t)
+  const { BRIEFING_LIMIT, MemorySessionSync } = await import('../dist-electron/project-brain/memory-session-sync.js')
+  const projects = { bind: async () => PROJECT }
+  const sync = new MemorySessionSync(memory, projects, { enabled: () => true, cwdOf: () => root })
+
+  await memory.quickAdd(PROJECT, 'Fact: initial')
+  await memory.quickAdd(USER_MEMORY_KEY, 'Prefers: 中文')
+  await sync.prompt({ target: { kind: 'session', id: 's-sync' }, budget: { kind: 'first' }, hasQuery: true })
+
+  // Outside edit explodes MEMORY.md to ~92 KB (including non-fact header edit to trigger full-file path) + updates USER_MEMORY.md.
+  const hugeLines = Array.from({ length: 260 }, (_, i) => `- 2026-12-15 Fact: 外部批量写入条目 #${i} ${'a'.repeat(320)}`).join('\n')
+  writeFileSync(file, `# MEMORY (edited)\n\n${hugeLines}\n`, 'utf8')
+  assert.ok(Buffer.byteLength(readFileSync(file, 'utf8'), 'utf8') > 80_000)
+  await memory.quickAdd(USER_MEMORY_KEY, 'Rule: 禁止自动推送')
+
+  const corr = sync.correction('s-sync')
+  assert.ok(corr)
+  assert.ok(Buffer.byteLength(corr.text, 'utf8') <= BRIEFING_LIMIT, `correction exceeded 16 KiB: ${Buffer.byteLength(corr.text, 'utf8')}`)
+  assert.match(corr.text, /禁止自动推送/)
+  assertBalancedFences(corr.text)
+  corr.accepted()
+
+  // Also test huge fact-only delta (hundreds of added facts).
+  const hugeDelta = Array.from({ length: 120 }, (_, i) => `- 2026-12-16 Fact: 增量新增条目 #${i} ${'b'.repeat(240)}`).join('\n')
+  writeFileSync(file, `${readFileSync(file, 'utf8')}\n${hugeDelta}\n`, 'utf8')
+  const corr2 = sync.correction('s-sync')
+  if (corr2) {
+    assert.ok(Buffer.byteLength(corr2.text, 'utf8') <= BRIEFING_LIMIT)
+    assertBalancedFences(corr2.text)
+  }
+})
+
+test('P1-3: broken legacy brain.json retries import after repair without losing facts added meanwhile', async t => {
+  const { root, memory, file } = fixture(t)
+  mkdirSync(join(root, PROJECT), { recursive: true })
+  const brain = join(root, PROJECT, 'brain.json')
+  writeFileSync(brain, '{ broken json', 'utf8')
+
+  // First startup: brain.json is temporarily unreadable/invalid -> empty MEMORY.md created, NO marker written.
+  assert.deepEqual((await memory.read(PROJECT)).facts, [])
+  assert.equal(existsSync(file), true)
+  assert.equal(existsSync(join(root, PROJECT, LEGACY_IMPORT_MARKER)), false)
+
+  // User adds a new fact before repairing brain.json.
+  await memory.quickAdd(PROJECT, 'Fact: 修复前新增的事实')
+
+  // Repair brain.json and simulate restart with a fresh AutoMemory instance.
+  writeFileSync(brain, JSON.stringify({
+    version: 1, projectId: PROJECT, revision: 2, isolated: false, proposals: [],
+    entries: [
+      { id: 'e1', revision: 1, status: 'confirmed', kind: 'decision', title: 'D7', body: '禁止自动合并', hardConstraint: true, createdAt: 1, revisedAt: 1, confirmedAt: 1 },
+      { id: 'e2', revision: 1, status: 'confirmed', kind: 'preference', title: '使用 pnpm', body: '', hardConstraint: false, createdAt: 1, revisedAt: Date.parse('2026-03-02T10:00:00'), confirmedAt: Date.parse('2026-03-02T10:00:00') },
+    ],
+  }), 'utf8')
+
+  const restarted = new AutoMemory(root, { now: () => Date.parse('2026-12-16T10:00:00') })
+  const { facts } = await restarted.read(PROJECT)
+  assert.ok(facts.some(f => f.text === 'Fact: 修复前新增的事实'))
+  assert.ok(facts.some(f => f.text === 'Rule: D7 — 禁止自动合并'))
+  assert.ok(facts.some(f => f.text === 'Prefers: 使用 pnpm'))
+  assert.equal(existsSync(join(root, PROJECT, LEGACY_IMPORT_MARKER)), true)
+  assert.equal((await restarted.history(PROJECT))[0].by.kind, 'import')
+
+  // Once marked imported, deleting MEMORY.md still never re-imports.
+  rmSync(file)
+  const third = new AutoMemory(root, { now: () => Date.parse('2026-12-16T11:00:00') })
+  assert.deepEqual((await third.read(PROJECT)).facts, [])
+})

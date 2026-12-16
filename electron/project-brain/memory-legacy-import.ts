@@ -49,7 +49,28 @@ export function legacyBrainLines(raw: unknown, now: number, secrets: readonly st
   return lines.sort((a, b) => b.at - a.at).map(({ line }) => line)
 }
 
+export type LegacyBrainReadResult =
+  | { status: 'missing' }
+  | { status: 'ok'; lines: string[] }
+  | { status: 'error' }
+
+/** Reads `file` (a brain.json) and distinguishes missing, readable, and temporarily unreadable/corrupt. */
+export async function readLegacyBrainStatus(file: string, now: number, secrets: readonly string[] = []): Promise<LegacyBrainReadResult> {
+  let raw: string
+  try { raw = await readFile(file, 'utf8') }
+  catch (error) {
+    return (error as NodeJS.ErrnoException)?.code === 'ENOENT' ? { status: 'missing' } : { status: 'error' }
+  }
+  let parsed: unknown
+  try { parsed = JSON.parse(raw) } catch { return { status: 'error' } }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return { status: 'error' }
+  const entries = (parsed as { entries?: unknown }).entries
+  if (entries !== undefined && !Array.isArray(entries)) return { status: 'error' }
+  return { status: 'ok', lines: legacyBrainLines(parsed, now, secrets) }
+}
+
 /** The lines `file` (a brain.json) would import; empty when it is missing or unreadable. */
 export async function readLegacyBrain(file: string, now: number, secrets: readonly string[] = []): Promise<string[]> {
-  try { return legacyBrainLines(JSON.parse(await readFile(file, 'utf8')), now, secrets) } catch { return [] }
+  const result = await readLegacyBrainStatus(file, now, secrets)
+  return result.status === 'ok' ? result.lines : []
 }
