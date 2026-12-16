@@ -156,6 +156,8 @@ test('shortcuts: global keys work on every tab kind; pane keys need a terminal; 
 
   const cs = { ctrlKey: true, shiftKey: true };
   assert.equal(keys.resolveWorkspaceShortcut(ev('G', cs), ctx()), 'toggle-right-panel');
+  assert.equal(keys.resolveWorkspaceShortcut(ev('A', cs), ctx({ activeKind: 'terminal', inTerminal: true })), 'toggle-activity');
+  assert.equal(keys.resolveWorkspaceShortcut(ev('a', { ctrlKey: true }), ctx()), null, 'plain Ctrl+A stays select-all');
   assert.equal(keys.resolveWorkspaceShortcut(ev('PageDown', cs), ctx({ activeKind: 'session' })), 'next-tab');
   assert.equal(keys.resolveWorkspaceShortcut(ev('PageUp', cs), ctx({ activeKind: 'none' })), null);
   assert.equal(keys.resolveWorkspaceShortcut(ev('W', cs), ctx({ activeKind: 'session' })), 'close-tab');
