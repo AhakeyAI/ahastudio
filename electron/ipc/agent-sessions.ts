@@ -49,7 +49,6 @@ const createSchema = z.object({
   network: z.boolean().optional(),
 }).strict().refine((input) => input.policy || input.permission, 'policy or permission is required');
 const sendSchema = z.object({
-  brainQuote: z.object({ id: z.uuid(), revision: z.int().positive(), projectId: z.uuid(), sessionId: id }).strict().optional(),
   id, text: z.string().max(512_000), policy: policy.optional(), permission: permission.optional(), model: optionalName, effort: optionalName,
   network: z.boolean().optional(), freshContext: z.boolean().optional(),
   attachments: z.array(attachmentSchema).max(MAX_ATTACHMENTS).optional(),

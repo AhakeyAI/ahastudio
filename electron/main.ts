@@ -680,7 +680,7 @@ app.whenReady().then(async () => {
     agentPermissions: () => getAgentPermissions(),
     isRoot: () => typeof process.getuid === 'function' && process.getuid() === 0,
     swarmInstructions: (_sessionId, swarmId) =>
-      buildSwarmCoordinatorInstructions(swarmService.requireSession(swarmId), swarmAvailableClis(), swarmService.brainFindings),
+      buildSwarmCoordinatorInstructions(swarmService.requireSession(swarmId), swarmAvailableClis()),
     // One idle signal for Swarm coordinators and Workstream Orchestrators, routed by who owns the session.
     onSessionIdle: (sessionId) => {
       const workstreamId = workstreamOfSession(sessionId);
