@@ -808,7 +808,7 @@ export type GitWorktreeListResult =
 
 export type GitWorktreePathResult =
   | { ok: true; path: string }
-  | { ok: false; error: string };
+  | { ok: false; error: string; setupFailed?: true };
 
 export interface GitApi {
   inspect: (opts: { cwd: string }) => Promise<GitInspectResult>;
@@ -831,6 +831,7 @@ export interface GitApi {
     startPoint?: string;
   }) => Promise<GitMutationResult>;
   listWorktrees: (opts: { cwd: string }) => Promise<GitWorktreeListResult>;
+  worktreeSetup: (opts: { cwd: string; command?: string }) => Promise<{ ok: true; command: string } | { ok: false; error: string }>;
   addWorktree: (opts: {
     cwd: string;
     worktreePath: string;

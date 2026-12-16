@@ -1,4 +1,5 @@
-import { app, BrowserWindow, Menu, nativeTheme, protocol, screen, session, shell } from 'electron';
+import { WorktreeSetup, installWorktreeSetup } from './git/worktree-setup.js';
+import { app, dialog, BrowserWindow, Menu, nativeTheme, protocol, screen, session, shell } from 'electron';
 import { homedir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
@@ -293,6 +294,14 @@ app.whenReady().then(async () => {
     agentHookEnv: (ptyId) => agentHookServer?.envForPane(ptyId) ?? { AHA_TERMINAL_ID: ptyId },
   };
 
+  installWorktreeSetup(new WorktreeSetup(join(app.getPath('userData'), 'worktree-setup'), async (message, detail, action) => {
+    const win = ipcCtx.liveWindow();
+    if (!win) return false;
+    const answer = await dialog.showMessageBox(win, {
+      type: 'warning', message, detail, buttons: ['取消', action], defaultId: 0, cancelId: 0,
+    });
+    return answer.response === 1;
+  }));
   const shellPtyCtrl = registerShellPtyIpc(ipcCtx);
   disposeAgentIpc = registerAgentIpc(ipcCtx, {
     store: agentStatusStore,

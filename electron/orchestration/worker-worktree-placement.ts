@@ -191,7 +191,7 @@ export async function prepareWorkerWorktreePlacement(
   });
 
   let createdNewBranch = created.ok;
-  if (!created.ok && input.branch?.trim() && /already exists/i.test(created.error)) {
+  if (!created.ok && !created.setupFailed && input.branch?.trim() && /already exists/i.test(created.error)) {
     created = await addGitWorktree({
       cwd: mainWorktreeRoot,
       worktreePath: targetWorktreePath,

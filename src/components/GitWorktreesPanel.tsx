@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   FolderInput,
   FolderPlus,
@@ -9,6 +9,7 @@ import {
   RefreshCw,
   Terminal,
   Trash2,
+  Wrench,
   X } from 'lucide-react';
 import {
   isPathInside,
@@ -57,7 +58,9 @@ export function GitWorktreesPanel({
   const [worktrees, setWorktrees] = useState<GitWorktreeEntry[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const [configuring, setConfiguring] = useState(false);
   const [adding, setAdding] = useState(false);
+  const [creating, setCreating] = useState(false);
   const [removing, setRemoving] = useState<GitWorktreeEntry | null>(null);
   const api = window.vibeMeet.git;
 
@@ -83,6 +86,8 @@ export function GitWorktreesPanel({
   }, [api, cwd]);
 
   useEffect(() => {
+    setConfiguring(false);
+    setCreating(false);
     setWorktrees(null);
     setAdding(false);
     setRemoving(null);
@@ -111,7 +116,10 @@ export function GitWorktreesPanel({
       <div className="wrp-subbar">
         <span className="wrp-subbar-title">工作树{worktrees ? ` (${worktrees.length})` : ''}</span>
         {loading && <LoadingSpinner size={12} />}
-        <IconButton label="新建工作树" className={adding ? 'is-active' : ''} onClick={() => setAdding((v) => !v)}>
+        <IconButton label="工作树自动初始化" disabled={adding} className={configuring ? 'is-active' : ''} onClick={() => setConfiguring((v) => !v)}>
+          <Wrench size={13} />
+        </IconButton>
+        <IconButton label="新建工作树" disabled={configuring || creating} className={adding ? 'is-active' : ''} onClick={() => setAdding((v) => !v)}>
           <Plus size={14} />
         </IconButton>
         <IconButton label="刷新工作树" onClick={() => void load()}>
@@ -119,13 +127,28 @@ export function GitWorktreesPanel({
         </IconButton>
       </div>
 
+      {configuring && (
+        <SetupForm key={cwd} cwd={cwd} onClose={() => setConfiguring(false)} onNotify={onNotify} />
+      )}
+
       {adding && (
         <AddWorktreeForm
+          key={cwd}
+          busy={creating}
+          setBusy={setCreating}
           cwd={cwd}
           rootPath={mainWorktree?.path ?? rootPath}
           occupiedBranches={occupiedBranches}
           pickDirectory={actions.pickDirectory}
           onCancel={() => setAdding(false)}
+          onFailed={(retained) => {
+            if (retained) {
+              setAdding(false);
+              onNotify(retained);
+              onChanged();
+            }
+            void load();
+          }}
           onCreated={(path, openTerminal) => {
             setAdding(false);
             onNotify(`已创建工作树 ${folderName(path)}`);
@@ -221,12 +244,63 @@ export function GitWorktreesPanel({
   );
 }
 
+function SetupForm({ cwd, onClose, onNotify }: { cwd: string; onClose: () => void; onNotify: (message: string) => void }) {
+  const api = window.vibeMeet.git!;
+  const [command, setCommand] = useState('');
+  const [busy, setBusy] = useState(true);
+  const [error, setError] = useState('');
+  useEffect(() => {
+    let current = true;
+    void api.worktreeSetup({ cwd }).then((result) => {
+      if (!current) return;
+      if (result.ok) setCommand(result.command);
+      else setError(result.error);
+    }).catch((err) => { if (current) setError(errorText(err)); })
+      .finally(() => { if (current) setBusy(false); });
+    return () => { current = false; };
+  }, [api, cwd]);
+
+  async function save() {
+    setBusy(true);
+    try {
+      const result = await api.worktreeSetup({ cwd, command });
+      if (!result.ok) return setError(result.error);
+      onNotify(result.command ? '已启用工作树自动初始化' : '已关闭工作树自动初始化');
+      onClose();
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <form className="wrp-wt-form" onSubmit={(event) => { event.preventDefault(); void save(); }}>
+      <div className="wrp-wt-form-head">
+        <strong>工作树自动初始化</strong>
+        <IconButton label="关闭初始化设置" onClick={onClose}><X size={13} /></IconButton>
+      </div>
+      <label className="wrp-field">
+        <span>本机命令 · 留空保存可关闭</span>
+        <input disabled={busy} value={command} maxLength={2048} placeholder="例如 npm ci" spellCheck={false}
+          onChange={(event) => setCommand(event.target.value)} />
+      </label>
+      <p className="wrp-hint">本仓库新建工作树后、启动 Agent 前执行。首次运行或版本变更时需确认。限时 10 分钟，请勿填写密钥。</p>
+      {error && <p className="wrp-inline-error">{error}</p>}
+      <button type="submit" className="wrp-btn is-primary" disabled={busy}>保存</button>
+    </form>
+  );
+}
+
 function AddWorktreeForm({
+  busy,
+  setBusy,
   cwd,
   rootPath,
   occupiedBranches,
   pickDirectory,
   onCancel,
+  onFailed,
   onCreated,
 }: {
   cwd: string;
@@ -234,6 +308,9 @@ function AddWorktreeForm({
   occupiedBranches: Set<string>;
   pickDirectory: (initial?: string) => Promise<string | null>;
   onCancel: () => void;
+  busy: boolean;
+  setBusy: (value: boolean) => void;
+  onFailed: (retained?: string) => void;
   onCreated: (path: string, openTerminal: boolean) => void;
 }) {
   const [mode, setMode] = useState<'new' | 'existing'>('new');
@@ -244,7 +321,11 @@ function AddWorktreeForm({
   const [pathEdited, setPathEdited] = useState(false);
   const [openTerminal, setOpenTerminal] = useState(true);
   const [branches, setBranches] = useState<GitBranchInfo[]>([]);
-  const [busy, setBusy] = useState(false);
+  const mounted = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
   const [error, setError] = useState<string | null>(null);
   const api = window.vibeMeet.git;
 
@@ -290,17 +371,26 @@ function AddWorktreeForm({
           ? { newBranch: newBranch.trim(), ...(startPoint.trim() ? { startPoint: startPoint.trim() } : {}) }
           : { branch: existing }),
       });
+      if (!mounted.current) return;
       if (!res.ok) {
         setError(res.error);
+        onFailed(res.setupFailed ? res.error : undefined);
         return;
       }
       onCreated(res.path, openTerminal);
     } catch (err) {
       setError(errorText(err));
     } finally {
-      setBusy(false);
+      if (mounted.current) setBusy(false);
     }
   };
+
+  if (busy) return (
+    <div className="wrp-wt-form" role="status">
+      <strong><LoadingSpinner size={12} /> 正在创建并准备环境…</strong>
+      <span className="wrp-hint">{branchName}</span>
+    </div>
+  );
 
   return (
     <form
@@ -387,8 +477,7 @@ function AddWorktreeForm({
           取消
         </button>
         <button type="submit" className="wrp-btn is-primary" disabled={!canSubmit}>
-          {busy ? <LoadingSpinner size={12} /> : <Plus size={12} />}
-          创建
+          <Plus size={12} /> 创建
         </button>
       </div>
     </form>

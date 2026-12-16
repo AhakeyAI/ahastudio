@@ -47,6 +47,12 @@ A higher-level workspace for multi-task, long-lived engineering flows backed by 
 - **Unified Diff Renderer**: Right-panel `Changes`, in-session diff blocks, and member worktree diffs all share `UnifiedDiffView`, with one-click delivery of diff review context to conversations, the Orchestrator, or terminal panes.
 - **Workspace Navigation**: Integrated file tree, Git changes, Worktrees panel, and a global `Ctrl/Cmd+K` Quick Jump palette.
 
+#### Automatic worktree setup
+
+Use the wrench in Worktrees to save a non-interactive command such as `npm ci` for this repository on this machine. Clear and save to disable. Manual, CLI, Workstream and Swarm creation wait for setup in the new directory before launch. Existing worktrees and handoffs skip it. Confirm the first run, a changed starting commit or a newly saved command. Only trust reviewed code. Commands run as your user via cmd on Windows or /bin/sh elsewhere.
+
+Scripts receive `AHA_WORKTREE_PATH` and `AHA_WORKTREE_PORT` (a suggested free port, not reserved). Use an idempotent script that exits nonzero on failure. Each attempt times out after 10 minutes. Retry in place or cancel to stop launch and leave the tree and branch for inspection.
+
 ### 5. Persistent Multi-Pane Terminal Workbench
 - **Terminal Daemon Reconnect**: An independent daemon (`node-pty` + `xterm-headless`) owns PTY lifecycles, restoring screen snapshots and scrollback across reloads/restarts with Windows Named Pipe ACL hardening.
 - **Splits & Enhanced Links**: Horizontal/vertical split panes, in-terminal search, and clickable file paths, line numbers, and URLs.

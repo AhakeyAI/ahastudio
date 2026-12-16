@@ -176,6 +176,7 @@ const api = {
     branches: (opts) => ipcRenderer.invoke('git:branches', opts),
     checkout: (opts) => ipcRenderer.invoke('git:checkout', opts),
     listWorktrees: (opts) => ipcRenderer.invoke('git:worktree-list', opts),
+    worktreeSetup: (opts) => ipcRenderer.invoke('git:worktree-setup', opts),
     addWorktree: (opts) => ipcRenderer.invoke('git:worktree-add', opts),
     removeWorktree: (opts) => ipcRenderer.invoke('git:worktree-remove', opts),
   },

@@ -392,7 +392,7 @@ export async function dispatchCompanionHttpAction(
               ? { detach: true, startPoint: parsed.baseBranch }
               : { newBranch: desiredBranch, startPoint: parsed.baseBranch }),
           });
-          if (!added.ok && parsed.branch && /already exists/i.test(added.error)) {
+          if (!added.ok && !added.setupFailed && parsed.branch && /already exists/i.test(added.error)) {
             added = await addGitWorktree({
               cwd: mainWorktreeRoot,
               worktreePath: targetPath,
