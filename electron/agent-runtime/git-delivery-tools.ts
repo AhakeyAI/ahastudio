@@ -819,6 +819,10 @@ export async function takeoverGitIntegration(ports: GitPersonPorts & { stopWrite
   return withGitScopeLock(ports.scopeKey, async () => {
     const latest = ports.read();
     if (!latest) refuse('not_found', '没有进行中的整合。');
+    // A writer may have come back between the stop and this lock; `taken_over` must never hide it.
+    if (ports.writersLive()) {
+      refuse('operation_rejected', '临时整合 Agent 还没有确认退出；整合保持“停止中”，请确认残留进程已结束后再接管。', { reason: 'stop_unconfirmed' });
+    }
     const next: GitIntegrationRecord = { ...latest, paused: true, takenOverByPerson: true, pauseReason: 'taken_over', updatedAt: ports.now() };
     await ports.save(next);
     return next;

@@ -356,8 +356,8 @@ export class WorkstreamGitDelivery {
     try {
       return await takeoverGitIntegration({
         ...this.personPorts(ws.id),
-        // Only an OS-confirmed exit counts: an agent that is merely idle may still hold its process.
-        writersLive: () => integrationAgents().some((a) => this.host.hasLiveWriter(a)),
+        // The snapshot's definition: a process without an OS-confirmed exit, a running turn or queued messages.
+        writersLive: () => this.integrationWritersLive(ws.id, record.id),
         stopWriters: async () => {
           for (const agent of integrationAgents()) await stopAgent(agent);
         },

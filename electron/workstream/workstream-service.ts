@@ -726,7 +726,15 @@ export class WorkstreamService {
   takeoverIntegration(workstreamId: string): Promise<GitIntegrationRecord> {
     return this.git.takeover(workstreamId, async (agent) => {
       this.revokeAgentCredentials(agent.id);
+      this.runner.dropQueue(workstreamId, agent.id);
       await this.runner.stopAgent(agent.id);
+      // A turn cut off by a host stop leaves its status behind; once the exit is confirmed it is idle,
+      // or the takeover's liveness check (the snapshot's) would wait on it forever.
+      const current = this.store.getAgent(workstreamId, agent.id);
+      if (current && !this.hasLiveWriter(current) && !this.runner.isRunning(agent.id) && (current.status !== 'idle' || current.waitingOn)
+        && !this.store.isWorkstreamReadOnly(workstreamId)) {
+        this.store.updateAgent(workstreamId, agent.id, { status: 'idle', waitingOn: null, pendingMessageCount: 0 });
+      }
     });
   }
 

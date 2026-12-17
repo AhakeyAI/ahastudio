@@ -224,9 +224,9 @@ export interface IntegrationControls {
 }
 
 /**
- * `pauseReason === 'stopping'` (the host has not confirmed every writer exited) is the only
- * 正在停止 state; a confirmed `taken_over` stays 已人工接管 even with a live writer, which only blocks
- * 恢复整合 through `resumeBlocked` (§2.5).
+ * 已人工接管 needs a confirmed `taken_over` with no live writer: a durable `stopping`, or a takeover
+ * with a writer still live, shows 正在停止 with 重试停止 (§2.5). Other pauses (e.g. `unknown_outcome`)
+ * keep their state; a live writer behind them only blocks 恢复整合 through `resumeBlocked`.
  */
 export function integrationControls(
   snapshot: Pick<GitDeliverySnapshot, 'integration' | 'integrationWritersLive' | 'readOnly'>,
@@ -239,7 +239,7 @@ export function integrationControls(
   let state: IntegrationControlState;
   if (opts.takeoverInFlight) state = 'stopping';
   // Live writers behind any other pause (e.g. unknown_outcome) keep that state; only resumeBlocked names them.
-  else if (record.pauseReason === 'stopping') state = 'stop_unconfirmed';
+  else if (record.pauseReason === 'stopping' || (record.takenOverByPerson && writersLive)) state = 'stop_unconfirmed';
   else if (record.takenOverByPerson && record.pauseReason === 'taken_over') state = 'taken_over';
   else if (record.paused && record.pauseReason === 'unknown_outcome') state = 'unknown_outcome';
   else if (record.paused || record.takenOverByPerson) state = 'paused';

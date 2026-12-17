@@ -550,6 +550,8 @@ export class WorkstreamAgentRunner {
     if (this.closed) throw new WorkstreamError('operation_rejected', 'Workstream 运行时已关闭。');
     const hold = this.holds.get(agentId);
     if (hold) throw new WorkstreamError('operation_rejected', `这个 Agent 正在${hold}，请稍后再发消息。`, { reason: 'lifecycle_busy' });
+    const halted = this.integrationHalt(workstreamId, agentId);
+    if (halted) throw new WorkstreamError('operation_rejected', `${halted}：临时整合 Agent 不接收消息，也不会开始新的回合；由人恢复整合后再发。`, { reason: 'integration_paused' });
     const queue = this.queues.get(agentId) ?? { workstreamId, messages: [] };
     queue.messages.push(message);
     this.queues.set(agentId, queue);
@@ -578,7 +580,7 @@ export class WorkstreamAgentRunner {
       if (this.delivering.has(agentId)) return fallback('turn_not_ready');
       return rt?.stopping || this.runtimes.isStopInFlight(agentId) ? fallback('stopping') : { outcome: 'not_running' };
     }
-    if (rt.stopping || this.runtimes.isStopInFlight(agentId) || this.holds.has(agentId) || this.closed) return fallback('stopping');
+    if (rt.stopping || this.runtimes.isStopInFlight(agentId) || this.holds.has(agentId) || this.closed || this.integrationHalt(workstreamId, agentId)) return fallback('stopping');
     const agent = this.deps.store.getAgent(workstreamId, agentId);
     if (!agent || agent.lastOutcomeUnknown) return fallback('turn_not_ready');
     if (agent.waitingOn === 'permission' || [...this.held.values()].some((h) => h.record.agentId === agentId)) return fallback('permission_paused');
@@ -620,6 +622,19 @@ export class WorkstreamAgentRunner {
     setImmediate(() => { void this.deliver(agentId); });
   }
 
+  /**
+   * A temporary integration agent whose integration is paused or taken over by the person must not
+   * start a turn, take a steer, or relaunch: the person may be editing the integration worktree.
+   */
+  integrationHalt(workstreamId: string, agentId: string): string | null {
+    const agent = this.deps.store.getAgent(workstreamId, agentId);
+    if (!agent?.integrationId) return null;
+    const record = this.deps.store.getWorkstream(workstreamId)?.gitIntegration;
+    if (!record || record.id !== agent.integrationId) return null;
+    if (record.takenOverByPerson) return '整合已由人接管';
+    return record.paused ? '整合已暂停' : null;
+  }
+
   /** Whether a queued turn may start now: not closed, not held, and the agent is live and gate-free. */
   private mayStart(agentId: string): boolean {
     const queue = this.queues.get(agentId);
@@ -643,6 +658,14 @@ export class WorkstreamAgentRunner {
     try {
       // Single-writer fence: a host stop in flight (dormancy, interrupt, archive) finishes first.
       await this.settleStop(agentId);
+      const queued = this.queues.get(agentId);
+      const halted = queued ? this.integrationHalt(queued.workstreamId, agentId) : null;
+      if (queued && halted) {
+        // Kept messages would count as a live writer and block the person's resume.
+        const dropped = this.dropQueue(queued.workstreamId, agentId);
+        this.bumpTimeline(agentId, `${halted}; ${dropped} queued message(s) dropped, no turn started`);
+        return;
+      }
       if (!this.mayStart(agentId)) return;
       const queue = this.queues.get(agentId)!;
       const { workstreamId } = queue;

@@ -215,6 +215,15 @@ export class SwarmGitDelivery {
       (samePath(m.cwd, path) || samePath(m.worktreePath, path)) && (m.state !== 'killed' || this.host.hasLiveWriter(m.id)));
   }
 
+  /** A temporary integration member whose integration is paused or taken over by the person: no turn, steer or relaunch. */
+  integrationHalt(session: SwarmSession, member: Pick<SwarmMember, 'integrationId'>): string | null {
+    if (!member.integrationId) return null;
+    const record = this.integration(session);
+    if (!record || record.id !== member.integrationId) return null;
+    if (record.takenOverByPerson) return '整合已由人接管';
+    return record.paused ? '整合已暂停' : null;
+  }
+
   /** A temporary integration member that is not killed (or whose process has not confirmed its exit). */
   integrationWritersLive(swarmId: string, integrationId: string): boolean {
     return this.store.listMembers(swarmId).some((m) => m.integrationId === integrationId && (m.state !== 'killed' || this.host.hasLiveWriter(m.id)));
@@ -376,7 +385,7 @@ export class SwarmGitDelivery {
     try {
       return await takeoverGitIntegration({
         ...this.personPorts(swarmId),
-        writersLive: () => integrationMembers().some((m) => this.host.hasLiveWriter(m.id)),
+        writersLive: () => this.integrationWritersLive(swarmId, record.id),
         stopWriters: async () => {
           for (const member of integrationMembers()) {
             if (member.state !== 'killed' || this.host.hasLiveWriter(member.id)) await retire(member);

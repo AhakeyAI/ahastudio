@@ -107,7 +107,7 @@ test('draft lists parse, validate and become the updateGitDelivery payload', () 
 
 // ---- Takeover controls ----
 
-test('takeover shows 正在停止 only while the host says stopping; live writers block resume', () => {
+test('takeover shows 正在停止 until the host confirms; 已人工接管 only without live writers', () => {
   const running = ui.integrationControls(snapshot());
   assert.equal(running.state, 'running');
   assert.equal(running.canTakeover, true);
@@ -124,11 +124,12 @@ test('takeover shows 正在停止 only while the host says stopping; live writer
   assert.equal(stopping.canRetryStop, true);
   assert.equal(stopping.canResume, false);
 
-  // A confirmed takeover with a writer still alive stays 已人工接管; only resume is blocked.
+  // A takeover with a writer still live is not 已人工接管: the person can retry the stop.
   const liveWriter = ui.integrationControls(snapshot({ integrationWritersLive: true, integration: record({ paused: true, takenOverByPerson: true, pauseReason: 'taken_over' }) }));
-  assert.equal(liveWriter.state, 'taken_over');
+  assert.equal(liveWriter.state, 'stop_unconfirmed');
+  assert.equal(liveWriter.canRetryStop, true);
   assert.equal(liveWriter.canResume, false);
-  assert.equal(liveWriter.canRetryStop, false);
+  assert.equal(liveWriter.canTakeover, false);
   assert.equal(liveWriter.resumeBlocked, '仍有写入者未退出');
 
   const unknownLive = ui.integrationControls(snapshot({ integrationWritersLive: true, integration: record({ paused: true, pauseReason: 'unknown_outcome' }) }));
