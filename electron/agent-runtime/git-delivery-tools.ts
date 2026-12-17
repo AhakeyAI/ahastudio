@@ -174,6 +174,8 @@ export interface GitIntegrationRecord {
   pendingAction: GitPendingAction | null;
   createdAt: string;
   updatedAt: string;
+  /** The last startup recovery of this scope threw; kept until a resume, settle or completed reconcile. */
+  recoveryError?: { message: string; operationId: string | null; at: string } | null;
 }
 
 const PENDING_KINDS = new Set<string>(['commit', 'push', 'merge', 'continue', 'abort', 'finalize']);
@@ -250,7 +252,15 @@ export function readGitIntegrationRecord(raw: unknown): GitIntegrationRecord | n
     pendingAction: readGitPendingAction(r.pendingAction),
     createdAt: str(r.createdAt) ?? '',
     updatedAt: str(r.updatedAt) ?? '',
+    ...(recoveryErrorOf(r.recoveryError) ? { recoveryError: recoveryErrorOf(r.recoveryError) } : {}),
   };
+}
+
+function recoveryErrorOf(raw: unknown): GitIntegrationRecord['recoveryError'] {
+  if (!raw || typeof raw !== 'object') return null;
+  const v = raw as Record<string, unknown>;
+  const message = str(v.message);
+  return message ? { message, operationId: str(v.operationId), at: str(v.at) ?? '' } : null;
 }
 
 /** The persisted delivery config: absent (legacy) stays null so the policy falls back to keep-changes. */
@@ -336,6 +346,166 @@ export interface GitDeliveryPorts {
   scopeKey?(): string;
   now?(): string;
   newId?(): string;
+  /** Actionable failures (auth, setup trust) for the person; optional so hosts without an issue view still work. */
+  reportIssue?(issue: Omit<GitDeliveryIssue, 'at'> & { at?: string }): void;
+  clearIssues?(filter: GitDeliveryIssueFilter): void;
+  /** A managed commit or push finished (quiet record). */
+  recordActivity?(activity: GitDeliveryActivity): void;
+}
+
+// ---------------------------------------------------------------- runtime issues and recent activity
+
+export type GitDeliveryIssueKind = 'auth_failed' | 'setup_trust' | 'recovery_failed';
+
+/** An actionable delivery problem the person should see (runtime only, except a persisted recovery failure). */
+export interface GitDeliveryIssue {
+  kind: GitDeliveryIssueKind;
+  message: string;
+  operationId: string | null;
+  /** The agent / member whose step failed; null for the coordinator or the scope itself. */
+  actorId: string | null;
+  /** Set when the failed step belongs to the integration (its push, prepare or recovery). */
+  integrationId?: string | null;
+  at: string;
+}
+
+export interface GitDeliveryIssueFilter {
+  kind?: GitDeliveryIssueKind;
+  /** Matches only issues of this actor (null = coordinator / scope issues). */
+  actorId?: string | null;
+  operationId?: string;
+  /** Matches only issues tied to an integration. */
+  integration?: boolean;
+}
+
+/** One finished managed commit or push, shown as a quiet record (never an alert). */
+export interface GitDeliveryActivity {
+  kind: 'commit' | 'push';
+  actorId: string | null;
+  label: string;
+  branch: string | null;
+  oid: string;
+  destinationRef?: string | null;
+  at: string;
+}
+
+export const GIT_RECENT_ACTIVITY_LIMIT = 20;
+
+/** Where engine steps report issues and finished steps (a Workstream or a standalone Swarm). */
+export interface GitDeliveryIssueSink {
+  reportIssue(issue: Omit<GitDeliveryIssue, 'at'> & { at?: string }): void;
+  clearIssues(filter: GitDeliveryIssueFilter): void;
+  recordActivity(activity: GitDeliveryActivity): void;
+}
+
+/** Stable identity of an issue within its scope: one row per failed operation (or actor, or scope). */
+export function gitIssueKey(issue: Pick<GitDeliveryIssue, 'kind' | 'operationId' | 'actorId'>, scope: string): string {
+  return `${issue.kind}:${issue.operationId ?? issue.actorId ?? scope}`;
+}
+
+function issueMatches(issue: GitDeliveryIssue, filter: GitDeliveryIssueFilter): boolean {
+  if (filter.kind && issue.kind !== filter.kind) return false;
+  if ('actorId' in filter && (issue.actorId ?? null) !== (filter.actorId ?? null)) return false;
+  if (filter.operationId !== undefined && issue.operationId !== filter.operationId) return false;
+  if (filter.integration && !issue.integrationId) return false;
+  return true;
+}
+
+/**
+ * Per-scope runtime issues and the last finished managed commits / pushes. Nothing here is
+ * persisted; a recovery failure is also kept on the integration record so it survives a restart.
+ */
+export class GitDeliveryBoard {
+  private readonly issues = new Map<string, Map<string, GitDeliveryIssue>>();
+  private readonly activity = new Map<string, GitDeliveryActivity[]>();
+
+  constructor(private readonly onChange: (scope: string) => void = () => undefined) {}
+
+  report(scope: string, input: Omit<GitDeliveryIssue, 'at'> & { at?: string }): void {
+    const issue: GitDeliveryIssue = { ...input, operationId: input.operationId ?? null, actorId: input.actorId ?? null, at: input.at ?? new Date().toISOString() };
+    let map = this.issues.get(scope);
+    if (!map) this.issues.set(scope, map = new Map());
+    const key = gitIssueKey(issue, scope);
+    // A retried push gets a new operation id; the actor still has one credential problem, not one per attempt.
+    if (issue.kind === 'auth_failed') {
+      for (const [k, v] of map) {
+        if (k !== key && v.kind === 'auth_failed' && v.actorId === issue.actorId && (v.integrationId ?? null) === (issue.integrationId ?? null)) map.delete(k);
+      }
+    }
+    const prev = map.get(key);
+    map.set(key, prev ? { ...issue, at: prev.at } : issue);
+    if (!prev || prev.message !== issue.message) this.onChange(scope);
+  }
+
+  clear(scope: string, filter: GitDeliveryIssueFilter): boolean {
+    const map = this.issues.get(scope);
+    if (!map) return false;
+    let removed = false;
+    for (const [k, v] of map) {
+      if (issueMatches(v, filter)) { map.delete(k); removed = true; }
+    }
+    if (!map.size) this.issues.delete(scope);
+    if (removed) this.onChange(scope);
+    return removed;
+  }
+
+  list(scope: string): GitDeliveryIssue[] {
+    return [...(this.issues.get(scope)?.values() ?? [])].sort((a, b) => a.at.localeCompare(b.at));
+  }
+
+  record(scope: string, entry: GitDeliveryActivity): void {
+    const list = this.activity.get(scope) ?? [];
+    list.push(entry);
+    if (list.length > GIT_RECENT_ACTIVITY_LIMIT) list.splice(0, list.length - GIT_RECENT_ACTIVITY_LIMIT);
+    this.activity.set(scope, list);
+    this.onChange(scope);
+  }
+
+  /** Newest first. */
+  recent(scope: string): GitDeliveryActivity[] {
+    return [...(this.activity.get(scope) ?? [])].reverse();
+  }
+
+  sink(scope: string): GitDeliveryIssueSink {
+    return {
+      reportIssue: (issue) => this.report(scope, issue),
+      clearIssues: (filter) => { this.clear(scope, filter); },
+      recordActivity: (entry) => this.record(scope, entry),
+    };
+  }
+}
+
+/** Snapshot rows: runtime issues plus a persisted recovery failure the runtime map no longer holds. */
+export function gitDeliveryIssuesFor(board: GitDeliveryBoard, scope: string, integration: GitIntegrationRecord | null): GitDeliveryIssue[] {
+  const list = board.list(scope);
+  const saved = integration?.recoveryError;
+  if (integration && saved && !list.some((i) => i.kind === 'recovery_failed')) {
+    list.push({ kind: 'recovery_failed', message: saved.message, operationId: saved.operationId, actorId: null, integrationId: integration.id, at: saved.at });
+  }
+  return list;
+}
+
+const AUTH_FAILURE = /authentication failed|could not read username|permission denied \(publickey\)|\b403\b|auth_failed|invalid username or password/i;
+
+/** A push failure caused by missing or rejected credentials (retrying will not help until the person fixes them). */
+export function isGitAuthFailure(error: unknown, code?: unknown): boolean {
+  if (code === 'auth_failed') return true;
+  return typeof error === 'string' && AUTH_FAILURE.test(error);
+}
+
+const SETUP_TRUST_REFUSAL = /未授权初始化|setup_untrusted/i;
+
+/** An integration worktree preparation refused because the person has not trusted the repo's setup command. */
+export function isSetupTrustRefusal(error: unknown, code?: unknown): boolean {
+  if (code === 'setup_untrusted') return true;
+  return typeof error === 'string' && SETUP_TRUST_REFUSAL.test(error);
+}
+
+/** The person (or a completed reconcile) settled a recovery failure: the record drops it. */
+export function withoutRecoveryError(record: GitIntegrationRecord): GitIntegrationRecord {
+  if (!record.recoveryError) return record;
+  const { recoveryError: _drop, ...rest } = record;
+  return rest;
 }
 
 // ---------------------------------------------------------------- per-scope serialization
@@ -544,7 +714,7 @@ export async function reconcileGitIntegration(
  * in progress addressable, and clears the pause. Fails closed (null) when the worktree cannot be read.
  */
 export async function resumeGitIntegration(record: GitIntegrationRecord, at: string = new Date().toISOString()): Promise<GitIntegrationRecord | null> {
-  const next: GitIntegrationRecord = structuredClone(record);
+  const next: GitIntegrationRecord = withoutRecoveryError(structuredClone(record));
   next.paused = false;
   next.takenOverByPerson = false;
   next.pauseReason = null;
@@ -695,17 +865,23 @@ export async function settleIntegrationPendingByPerson(ports: GitPersonPorts, mo
   return withGitScopeLock(ports.scopeKey, async () => {
     const record = ports.read();
     if (!record) refuse('not_found', '没有进行中的整合。');
-    if (!record.pendingAction) return { outcome: 'none', integration: record };
+    if (!record.pendingAction) {
+      if (!record.recoveryError) return { outcome: 'none', integration: record };
+      const next = withoutRecoveryError(record);
+      await ports.save(next);
+      return { outcome: 'none', integration: next };
+    }
     if (mode === 'discard') {
       if (!record.paused) refuse('operation_rejected', '只有暂停或接管中的整合才能丢弃待定操作。', { reason: 'integration_not_paused' });
       if (ports.writersLive()) refuse('operation_rejected', '临时整合 Agent 仍在运行；先让它停下。', { reason: 'writer_still_running' });
-      const next: GitIntegrationRecord = { ...record, pendingAction: null, conflictFiles: [], updatedAt: ports.now() };
+      const next: GitIntegrationRecord = { ...withoutRecoveryError(record), pendingAction: null, conflictFiles: [], updatedAt: ports.now() };
       await ports.save(next);
       return { outcome: 'discarded', integration: next };
     }
     const reconciled = await reconcileGitIntegration(record, ports.now(), { person: true });
-    if (reconciled.changed) await ports.save(reconciled.record);
-    return { outcome: reconciled.outcome, integration: reconciled.record };
+    const settled = withoutRecoveryError(reconciled.record);
+    if (reconciled.changed || settled !== reconciled.record) await ports.save(settled);
+    return { outcome: reconciled.outcome, integration: settled };
   });
 }
 
@@ -859,6 +1035,9 @@ export class GitDeliveryEngine {
     });
     // A post-commit verification failure is not proof that the branch is safe to push or clean.
     if (result.ok || (result.code !== 'unknown' && result.code !== 'verify_failed')) await this.persist(() => this.ports.saveActorPending(null));
+    if (result.ok) {
+      this.ports.recordActivity?.({ kind: 'commit', actorId: actor.agentId, label: actor.label, branch: actor.branch, oid: result.commitOid, at: this.now() });
+    }
     return { ...result, effective: access.effective };
   }
 
@@ -946,6 +1125,18 @@ export class GitDeliveryEngine {
       }, !result.ok && result.status === 'unknown');
     } else if (result.status !== 'unknown') {
       await this.persist(() => this.ports.saveActorPending(null));
+    }
+    const actorId = actor.agentId ?? null;
+    if (result.ok) {
+      this.ports.clearIssues?.({ kind: 'auth_failed', actorId });
+      this.ports.recordActivity?.({
+        kind: 'push', actorId, label: actor.label, branch: tipBranch, oid: sourceOid, destinationRef: check.destinationRef, at: this.now(),
+      });
+    } else if (isGitAuthFailure(result.error)) {
+      this.ports.reportIssue?.({
+        kind: 'auth_failed', operationId: pending.operationId, actorId, integrationId: record?.id ?? null,
+        message: `@${actor.label} 推送到 ${identity.name}/${shortBranchName(check.destinationRef) ?? check.destinationRef} 认证失败：${result.error}`,
+      });
     }
     return { ...result, remote: identity.name, destinationRef: check.destinationRef, sourceOid, effective: access.effective };
   }
@@ -1037,8 +1228,15 @@ export class GitDeliveryEngine {
     if (!result.ok) {
       const latest = this.ports.scope().integration;
       if (!reuse && !(latest?.paused || latest?.takenOverByPerson)) await this.persist(() => this.ports.saveIntegration(existing ?? null));
+      if (isSetupTrustRefusal(result.error, result.status)) {
+        this.ports.reportIssue?.({
+          kind: 'setup_trust', operationId: null, actorId: null, integrationId: id,
+          message: `整合工作树的初始化命令还没有被信任，无法准备整合（${targetRef}）。在 Worktrees 中信任初始化命令后重试。`,
+        });
+      }
       return { ...result };
     }
+    this.ports.clearIssues?.({ kind: 'setup_trust' });
     const next = await this.settleIntegration(draft, (rec) => {
       rec.worktreePath = result.worktreePath;
       rec.headOid = rec.headOid ?? result.headOid;

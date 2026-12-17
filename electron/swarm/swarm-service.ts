@@ -256,6 +256,7 @@ export class SwarmService {
         return session ? memberTier(session, member) : null;
       },
       ...(deps.terminalsAt ? { terminalsAt: deps.terminalsAt } : {}),
+      changed: (swarmId, reason) => this.changed(swarmId, reason),
       now: () => this.iso(),
     });
     this.tokens = deps.tokens ?? new AgentTokenTable().scope<SwarmTokenEntry>('swarm');

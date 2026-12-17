@@ -21,12 +21,13 @@ import {
   suggestWorktreePath,
   validateBranchName,
 } from '../lib/git-panel-model';
-import { gitDeliveryClient, type GitScopeId } from '../lib/git-delivery-client';
+import { gitDeliveryClient, gitScopeKey, type GitScopeId } from '../lib/git-delivery-client';
 import { shortRef } from '../lib/git-delivery-ui-model';
 import {
   buildOutcomeView,
   dirtyLabel,
   outcomePathKey,
+  pendingSnapshotForRepo,
   uniqueCommitsLabel,
   type BranchCompareInfo,
   type OutcomeAgentRef,
@@ -64,7 +65,32 @@ const errorText = (error: unknown) => (error instanceof Error ? error.message : 
 const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 /** Branch comparisons per refresh; a repository with more branches shows counts for the first ones. */
 const MAX_COMPARED_BRANCHES = 24;
+/** Parallel Git reads per refresh; each spawns a process on the host. */
+const OUTCOME_READ_CONCURRENCY = 4;
 
+
+/** Comparisons keyed by (repository, source OID, target OID): the result cannot change for the same pair. */
+const compareCache = new Map<string, CompareEntry>();
+const COMPARE_CACHE_LIMIT = 200;
+function rememberCompare(key: string, entry: CompareEntry) {
+  compareCache.delete(key);
+  compareCache.set(key, entry);
+  while (compareCache.size > COMPARE_CACHE_LIMIT) compareCache.delete(compareCache.keys().next().value as string);
+}
+
+/** Runs `fn` over `items` with at most `limit` in flight; stops starting new ones once `cancelled()`. */
+async function mapLimit<T, R>(items: readonly T[], limit: number, fn: (item: T) => Promise<R>, cancelled: () => boolean): Promise<Array<R | null>> {
+  const out: Array<R | null> = new Array(items.length).fill(null);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length && !cancelled()) {
+      const index = next++;
+      out[index] = await fn(items[index]!);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  return out;
+}
 type CompareEntry = ({ ok: true } & GitBranchComparison) | { ok: false; error: string };
 
 export function GitWorktreesPanel({
@@ -103,9 +129,20 @@ export function GitWorktreesPanel({
   const [compare, setCompare] = useState<Record<string, CompareEntry>>({});
   const [statusBy, setStatusBy] = useState<Record<string, GitStatusFileEntry[] | null>>({});
   const [expanded, setExpanded] = useState<string | null>(null);
-  const [takeoverInFlight, setTakeoverInFlight] = useState(false);
+  const [takeoverInFlightBy, setTakeoverInFlightBy] = useState<Readonly<Record<string, boolean>>>({});
   const api = window.vibeMeet.git;
   const scope = delivery?.scope ?? null;
+  const scopeKey = scope ? gitScopeKey(scope) : '';
+  const takeoverInFlight = Boolean(scopeKey && takeoverInFlightBy[scopeKey]);
+  const setTakeoverInFlightFor = useCallback((key: string, value: boolean) => {
+    setTakeoverInFlightBy((current) => {
+      if (Boolean(current[key]) === value) return current;
+      const next = { ...current };
+      if (value) next[key] = true;
+      else delete next[key];
+      return next;
+    });
+  }, []);
   const deliveryEntry = useGitDelivery(scope);
   const snapshot = deliveryEntry?.snapshot ?? null;
   const record = snapshot?.integration ?? null;
@@ -168,18 +205,28 @@ export function GitWorktreesPanel({
   const targetBranch = recordHere ? shortRef(recordHere.targetRef) : mainWorktree?.branch ?? null;
 
   // Outcome reads: local branches, working-tree status per worktree, and each branch vs the target.
+  // Keyed on what the reads depend on (path / HEAD / branch, target), not on the worktrees array identity.
   const outcomeSeq = useRef(0);
+  const worktreesRef = useRef(worktrees);
+  worktreesRef.current = worktrees;
+  const worktreesKey = worktrees
+    ? worktrees.map((w) => `${w.path}|${w.head}|${w.branch ?? ''}|${w.detached ? 'd' : ''}${w.prunable ? 'p' : ''}${w.isBare ? 'b' : ''}${w.isMainWorktree ? 'm' : ''}`).join('\n')
+    : null;
   const agentBranchKey = (delivery?.agents ?? []).map((a) => a.branch ?? '').join(',');
   const sourceKey = (recordHere?.sources ?? []).map((s) => `${s.branch}:${s.status}`).join(',');
   useEffect(() => {
-    if (!api || !worktrees) return;
+    const current = worktreesRef.current;
+    if (!api || !current) return;
     const seq = ++outcomeSeq.current;
+    const stale = () => seq !== outcomeSeq.current;
+    if (!targetBranch) setCompare({});
     void (async () => {
       const branchesRes = await api.branches({ cwd }).catch(() => null);
-      const locals = branchesRes?.ok ? branchesRes.branches.filter((b) => b.kind === 'local').map((b) => b.name) : null;
-      const live = worktrees.filter((w) => !w.prunable && !w.isBare);
-      const statuses = await Promise.all(live.map((w) => api.status({ cwd: w.path }).catch(() => null)));
-      if (seq !== outcomeSeq.current) return;
+      const localInfos = branchesRes?.ok ? branchesRes.branches.filter((b) => b.kind === 'local') : null;
+      const locals = localInfos ? localInfos.map((b) => b.name) : null;
+      const live = current.filter((w) => !w.prunable && !w.isBare);
+      const statuses = await mapLimit(live, OUTCOME_READ_CONCURRENCY, (w) => api.status({ cwd: w.path }).catch(() => null), stale);
+      if (stale()) return;
       setLocalBranches(locals);
       setStatusBy(Object.fromEntries(live.map((w, i) => {
         const res = statuses[i];
@@ -187,20 +234,31 @@ export function GitWorktreesPanel({
       })));
       if (!targetBranch) return;
       const candidates = new Set<string>();
-      for (const w of worktrees) if (w.branch && !w.detached && !w.isMainWorktree) candidates.add(w.branch);
+      for (const w of current) if (w.branch && !w.detached && !w.isMainWorktree) candidates.add(w.branch);
       for (const s of recordHere?.sources ?? []) candidates.add(s.branch);
       for (const a of delivery?.agents ?? []) if (a.branch && locals?.includes(a.branch)) candidates.add(a.branch);
       candidates.delete(targetBranch);
       const list = [...candidates].slice(0, MAX_COMPARED_BRANCHES);
-      const results = await Promise.all(list.map((branch) => api.compare({ cwd, sourceRef: branch, targetRef: targetBranch })
-        .catch((err: unknown) => ({ ok: false as const, error: errorText(err) }))));
-      if (seq !== outcomeSeq.current) return;
+      const tipOf = (branch: string) => localInfos?.find((b) => b.name === branch)?.commit ?? null;
+      const repoKey = outcomePathKey(current.find((w) => w.isMainWorktree)?.path ?? cwd);
+      const targetOid = tipOf(targetBranch);
+      const results = await mapLimit(list, OUTCOME_READ_CONCURRENCY, async (branch): Promise<CompareEntry> => {
+        const sourceOid = tipOf(branch);
+        const cacheKey = sourceOid && targetOid ? `${repoKey}|${sourceOid}|${targetOid}` : null;
+        const cached = cacheKey ? compareCache.get(cacheKey) : undefined;
+        if (cached) return cached;
+        const res = await api.compare({ cwd, sourceRef: branch, targetRef: targetBranch })
+          .catch((err: unknown) => ({ ok: false as const, error: errorText(err) })) as CompareEntry;
+        // Only a result for exactly the tips we keyed on is reusable.
+        if (cacheKey && res.ok && res.sourceOid === sourceOid && res.targetOid === targetOid) rememberCompare(cacheKey, res);
+        return res;
+      }, stale);
+      if (stale()) return;
       setCompare(Object.fromEntries(list.map((branch, i) => [branch, results[i] as CompareEntry])));
     })();
-    // agentBranchKey / sourceKey stand for delivery.agents / recordHere.sources.
+    // worktreesKey / agentBranchKey / sourceKey stand for worktrees / delivery.agents / recordHere.sources.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [api, cwd, worktrees, targetBranch, agentBranchKey, sourceKey]);
-
+  }, [api, cwd, worktreesKey, targetBranch, agentBranchKey, sourceKey]);
   const view = useMemo(() => {
     const compareInfo: Record<string, BranchCompareInfo> = {};
     for (const [branch, res] of Object.entries(compare)) {
@@ -220,6 +278,12 @@ export function GitWorktreesPanel({
       targetBranch,
     }, { takeoverInFlight });
   }, [worktrees, localBranches, scopedSnapshot, delivery?.agents, compare, statusBy, targetBranch, takeoverInFlight]);
+
+  // Stuck steps of this repository only: another repo's integration or agent branches are not actionable here.
+  const pendingSnapshot = useMemo(
+    () => (scopedSnapshot && worktrees ? pendingSnapshotForRepo(scopedSnapshot, { worktreePaths: worktrees.map((w) => w.path), localBranches }) : null),
+    [scopedSnapshot, worktrees, localBranches],
+  );
 
   const currentWorktreePath = useMemo(() => {
     let best: string | null = null;
@@ -261,7 +325,7 @@ export function GitWorktreesPanel({
         </div>
       )}
       {delivery && deliveryOpen && (
-        <GitDeliverySettings scope={delivery.scope} onClose={() => setDeliveryOpen(false)} onNotify={onNotify} />
+        <GitDeliverySettings key={scopeKey} scope={delivery.scope} onClose={() => setDeliveryOpen(false)} onNotify={onNotify} />
       )}
       {delivery && deliveryEntry?.error && !snapshot && <p className="wrp-inline-error">{deliveryEntry.error}</p>}
       {delivery && view.progress && (
@@ -269,10 +333,10 @@ export function GitWorktreesPanel({
           scope={delivery.scope}
           progress={view.progress}
           takeoverInFlight={takeoverInFlight}
-          onTakeoverInFlight={setTakeoverInFlight}
+          onTakeoverInFlight={(value) => setTakeoverInFlightFor(scopeKey, value)}
         />
       )}
-      {delivery && snapshot && <GitPendingBar scope={delivery.scope} snapshot={snapshot} />}
+      {delivery && pendingSnapshot && <GitPendingBar scope={delivery.scope} snapshot={pendingSnapshot} />}
 
       {configuring && (
         <SetupForm key={cwd} cwd={cwd} onClose={() => setConfiguring(false)} onNotify={onNotify} />

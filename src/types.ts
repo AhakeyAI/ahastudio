@@ -1446,6 +1446,8 @@ export interface GitIntegrationRecord {
   pendingAction: GitPendingAction | null;
   createdAt: string;
   updatedAt: string;
+  /** The last startup recovery threw; kept until a resume, settle or completed reconcile. */
+  recoveryError?: { message: string; operationId: string | null; at: string } | null;
 }
 /** How the person settles a stuck pending managed Git step. */
 export type GitSettleMode = 'reconcile' | 'discard';
@@ -1474,12 +1476,25 @@ export interface GitDeliverySnapshot {
   members?: Array<{ memberId: string; name: string; pendingAction: GitPendingAction | null; integrationId: string | null }>;
   /** Actionable delivery problems a host reports (auth, setup trust, recovery); older hosts omit it. */
   issues?: GitDeliveryIssue[];
+  /** Last finished managed commits / pushes, newest first (runtime only; quiet records, never alerts). */
+  recentActivity?: GitDeliveryActivity[];
 }
 export interface GitDeliveryIssue {
   kind: 'auth_failed' | 'setup_trust' | 'recovery_failed' | string;
   message: string;
   operationId?: string | null;
   at?: string;
+  agentId?: string | null;
+  memberId?: string | null;
+  integrationId?: string | null;
+}
+export interface GitDeliveryActivity {
+  kind: 'commit' | 'push';
+  label: string;
+  branch: string | null;
+  oid: string;
+  destinationRef?: string | null;
+  at: string;
   agentId?: string | null;
   memberId?: string | null;
 }

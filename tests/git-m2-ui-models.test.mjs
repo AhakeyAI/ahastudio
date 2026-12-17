@@ -107,7 +107,7 @@ test('draft lists parse, validate and become the updateGitDelivery payload', () 
 
 // ---- Takeover controls ----
 
-test('takeover shows 正在停止 until the host confirms; 已人工接管 only without live writers', () => {
+test('takeover shows 正在停止 only while the host says stopping; live writers block resume', () => {
   const running = ui.integrationControls(snapshot());
   assert.equal(running.state, 'running');
   assert.equal(running.canTakeover, true);
@@ -124,10 +124,17 @@ test('takeover shows 正在停止 until the host confirms; 已人工接管 only 
   assert.equal(stopping.canRetryStop, true);
   assert.equal(stopping.canResume, false);
 
+  // A confirmed takeover with a writer still alive stays 已人工接管; only resume is blocked.
   const liveWriter = ui.integrationControls(snapshot({ integrationWritersLive: true, integration: record({ paused: true, takenOverByPerson: true, pauseReason: 'taken_over' }) }));
-  assert.equal(liveWriter.state, 'stop_unconfirmed');
+  assert.equal(liveWriter.state, 'taken_over');
   assert.equal(liveWriter.canResume, false);
+  assert.equal(liveWriter.canRetryStop, false);
   assert.equal(liveWriter.resumeBlocked, '仍有写入者未退出');
+
+  const unknownLive = ui.integrationControls(snapshot({ integrationWritersLive: true, integration: record({ paused: true, pauseReason: 'unknown_outcome' }) }));
+  assert.equal(unknownLive.state, 'unknown_outcome');
+  assert.equal(unknownLive.canResume, false);
+  assert.equal(unknownLive.resumeBlocked, '仍有写入者未退出');
 
   const taken = ui.integrationControls(snapshot({ integration: record({ paused: true, takenOverByPerson: true, pauseReason: 'taken_over' }) }));
   assert.equal(taken.state, 'taken_over');
@@ -160,6 +167,30 @@ test('stuck write-ahead steps: age, discard rules and settle outcome labels', ()
   assert.equal(ui.settleOutcomeLabel('completed'), '已核实完成，记录已更新');
   assert.equal(ui.settleOutcomeLabel('weird'), '结果：weird');
   assert.equal(ui.pendingKindLabel('finalize'), '更新最终目标');
+});
+
+test('an unpaused conflict being resolved is never stuck; agent commit / push wait 4 minutes', () => {
+  const conflictStep = pending({ startedAt: iso(NOW - 3 * 60_000), mergeHeadOid: OID('f') });
+  const [resolving] = ui.pendingSteps(snapshot({ integration: record({ conflictFiles: ['src/a.ts'], pendingAction: conflictStep }) }), NOW);
+  assert.equal(resolving.resolvingConflict, true);
+  assert.equal(resolving.stuck, false);
+  const conflictRows = activity.gitDeliveryItems({ scope: { kind: 'workstream', workstreamId: 'ws1', title: 'Checkout' }, snapshot: snapshot({ integration: record({ conflictFiles: ['src/a.ts'], pendingAction: conflictStep }) }), repoRootPath: 'C:\\repo' }, NOW);
+  assert.deepEqual(conflictRows.map((r) => [r.group, r.detail.issue]), [['running', 'conflict']]);
+  // A merge without MERGE_HEAD past the threshold is still stuck.
+  assert.equal(ui.pendingSteps(snapshot({ integration: record({ pendingAction: pending({ startedAt: iso(NOW - 3 * 60_000) }) }) }), NOW)[0].stuck, true);
+  // Paused, the same conflict step is no longer being resolved.
+  const [paused] = ui.pendingSteps(snapshot({ integration: record({ paused: true, takenOverByPerson: true, pauseReason: 'taken_over', conflictFiles: ['src/a.ts'], pendingAction: conflictStep }) }), NOW);
+  assert.equal(paused.resolvingConflict, false);
+  assert.equal(paused.stuck, true);
+
+  const agentAt = (min, kind) => ui.pendingSteps(snapshot({ agents: [{ agentId: 'a1', handle: 'dev', pendingAction: pending({ operationId: 'op-p', kind, startedAt: iso(NOW - min * 60_000) }), integrationId: null }] }), NOW)[0];
+  assert.equal(ui.AGENT_STUCK_PENDING_MS, 4 * 60_000);
+  assert.equal(agentAt(3, 'push').stuck, false);
+  assert.equal(agentAt(5, 'push').stuck, true);
+  assert.equal(agentAt(3, 'commit').stuck, false);
+  assert.equal(agentAt(5, 'commit').stuck, true);
+  const member = ui.pendingSteps(snapshot({ members: [{ memberId: 'm1', name: 'ui', pendingAction: pending({ kind: 'push', startedAt: iso(NOW - 3 * 60_000) }) }] }), NOW)[0];
+  assert.equal(member.stuck, false);
 });
 
 // ---- Worktrees outcome view ----
@@ -317,17 +348,71 @@ test('conflict / live integration writer run; stop, unknown outcome and stuck st
   assert.deepEqual(taken, [], 'a confirmed takeover is quiet');
 });
 
-test('host issues: auth / recovery are errors, setup trust needs the person', () => {
+test('host issues: auth, setup trust and recovery failures all need the person; unknown kinds are errors', () => {
   const rows = items(snapshot({
     issues: [
-      { kind: 'auth_failed', message: 'origin 认证失败', operationId: 'op-a' },
-      { kind: 'setup_trust', message: '初始化命令待信任' },
-      { kind: 'recovery_failed', message: 'WAL 恢复失败', agentId: 'a1' },
+      { kind: 'auth_failed', message: 'origin 认证失败', operationId: 'op-a', agentId: 'a1', at: iso(NOW - 1_000) },
+      { kind: 'setup_trust', message: '初始化命令待信任', operationId: 'op-s', at: iso(NOW - 1_000) },
+      { kind: 'recovery_failed', message: 'WAL 恢复失败', operationId: 'op-r', at: iso(NOW - 1_000) },
       { kind: 'auth_failed', message: 'dup', operationId: 'op-a' },
+      { kind: 'disk_full', message: '磁盘已满' },
     ],
   }));
-  assert.deepEqual(rows.map((r) => [r.statusLabel, r.group]), [['认证失效', 'error'], ['缺少初始化信任', 'needs'], ['恢复失败', 'error']]);
+  assert.deepEqual(rows.map((r) => [r.statusLabel, r.group]), [['认证失效', 'needs'], ['缺少初始化信任', 'needs'], ['恢复失败', 'needs'], ['Git 交付异常', 'error']]);
   assert.equal(rows[0].detail.message, 'origin 认证失败');
+  assert.equal(rows[0].id, 'git-op:op-a');
+  assert.equal(activity.isDismissible(rows[0]), false);
+});
+
+test('a host issue and the stuck step of the same operation share one row', () => {
+  const rows = items(snapshot({
+    agents: [{ agentId: 'a1', handle: 'dev', pendingAction: pending({ operationId: 'op-9', kind: 'push', startedAt: iso(NOW - 10 * 60_000) }), integrationId: null }],
+    issues: [{ kind: 'auth_failed', message: 'origin 认证失败', operationId: 'op-9', agentId: 'a1', at: iso(NOW - 1_000) }],
+  }));
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].id, 'git-op:op-9');
+  assert.equal(rows[0].statusLabel, '认证失效');
+  assert.equal(rows[0].group, 'needs');
+
+  const recovery = items(snapshot({
+    integration: record({ paused: true, pauseReason: 'unknown_outcome', pendingAction: pending() }),
+    issues: [{ kind: 'recovery_failed', message: 'WAL 恢复失败', operationId: 'op-1', at: iso(NOW - 1_000) }],
+  }));
+  assert.deepEqual(recovery.map((r) => [r.id, r.statusLabel]), [['git-op:op-1', '恢复失败']]);
+});
+
+test('recentActivity: finished commits and pushes are quiet done rows', () => {
+  const rows = items(snapshot({
+    recentActivity: [
+      { kind: 'push', label: 'dev', branch: 'aha/dev', oid: OID('b'), destinationRef: 'refs/heads/aha/dev', at: iso(NOW - 2_000), agentId: 'a1' },
+      { kind: 'commit', label: 'dev', branch: 'aha/dev', oid: OID('b'), at: iso(NOW - 5_000), agentId: 'a1' },
+    ],
+  }));
+  assert.deepEqual(rows.map((r) => [r.group, r.statusLabel]), [['done', '已推送'], ['done', '已提交']]);
+  assert.equal(rows[0].id, `git-done:ws:ws1:push:a1:${OID('b')}`);
+  assert.match(rows[0].title, /@dev 已推送 bbbbbbb/);
+  assert.match(rows[0].detail.message, /aha\/dev/);
+  assert.ok(rows.every((r) => activity.isDismissible(r)));
+});
+
+test('pendingSnapshotForRepo keeps only steps of this repository', () => {
+  const s = snapshot({
+    agents: [
+      { agentId: 'a1', handle: 'dev', pendingAction: pending({ operationId: 'op-1', kind: 'commit', worktreePath: 'C:\\Repo-WT\\dev\\' }), integrationId: null },
+      { agentId: 'a2', handle: 'other', pendingAction: pending({ operationId: 'op-2', kind: 'commit', worktreePath: 'D:\\elsewhere\\x' }), integrationId: null },
+      { agentId: 'a3', handle: 'pusher', pendingAction: pending({ operationId: 'op-3', kind: 'push', branch: 'aha/qa' }), integrationId: null },
+      { agentId: 'a4', handle: 'far', pendingAction: pending({ operationId: 'op-4', kind: 'push', branch: 'aha/not-here' }), integrationId: null },
+      { agentId: 'a5', handle: 'idle', pendingAction: null, integrationId: null },
+    ],
+    members: [
+      { memberId: 'm1', name: 'ui', pendingAction: pending({ operationId: 'op-5', worktreePath: 'C:\\repo-wt-sibling\\ui' }) },
+    ],
+  });
+  const narrowed = outcome.pendingSnapshotForRepo(s, { worktreePaths: ['C:\\repo', 'C:\\repo-wt\\dev'], localBranches: ['main', 'aha/qa'] });
+  assert.deepEqual(narrowed.agents.map((a) => a.agentId), ['a1', 'a3']);
+  assert.deepEqual(narrowed.members, [], 'a sibling folder with a shared prefix is not inside the repo');
+  assert.equal(narrowed.integration, s.integration);
+  assert.deepEqual(outcome.pendingSnapshotForRepo(s, { worktreePaths: ['C:\\repo'], localBranches: null }).agents, []);
 });
 
 test('buildActivityItems dedupes a nested Swarm sharing the Workstream record and clears resolved rows', () => {
@@ -358,6 +443,65 @@ test('branch outcome diffs round-trip through stage tabs and stay distinct from 
   assert.equal(stage.decodeStagePreview(damaged).target.range, undefined);
 });
 
+// ---- Git delivery client: reads after person actions, pins ----
+
+test('client: a read started before a person action never overwrites the fresh read', async () => {
+  const deferred = () => { let resolve; const promise = new Promise((r) => { resolve = r; }); return { promise, resolve }; };
+  const reads = [];
+  const previousWindow = globalThis.window;
+  globalThis.window = {
+    vibeMeet: {
+      workstream: {
+        gitDeliverySnapshot: () => { const d = deferred(); reads.push(d); return d.promise; },
+        resumeIntegration: async () => ({ ok: true, integration: record() }),
+      },
+    },
+  };
+  try {
+    const { gitDeliveryClient: client } = await import(`${emit('git-delivery-client')}?t=${Date.now()}`);
+    const scope = { kind: 'workstream', id: 'ws1' };
+    const poll = client.refresh(scope);
+    assert.equal(client.refresh(scope), poll, 'two reads with no action in between join');
+    assert.equal(reads.length, 1);
+
+    const acting = client.resume(scope);
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(reads.length, 2, 'the action starts a second read instead of joining the stale one');
+
+    const fresh = snapshot({ integration: record({ paused: false }) });
+    const stale = snapshot({ integration: record({ paused: true, takenOverByPerson: true, pauseReason: 'taken_over' }) });
+    reads[1].resolve({ ok: true, git: fresh });
+    const res = await acting;
+    assert.equal(res.ok, true);
+    reads[0].resolve({ ok: true, git: stale });
+    await poll;
+    assert.equal(client.entry(scope).snapshot, fresh, 'the stale read is dropped');
+
+    // Stale read resolving first is overwritten by the fresh one.
+    const p2 = client.refresh(scope);
+    const a2 = client.resume(scope);
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(reads.length, 4);
+    reads[2].resolve({ ok: true, git: stale });
+    await p2;
+    reads[3].resolve({ ok: true, git: fresh });
+    await a2;
+    assert.equal(client.entry(scope).snapshot, fresh);
+
+    // retain drops unlisted scopes unless something on screen pins them.
+    const release = client.pin(scope);
+    client.retain(new Set());
+    assert.ok(client.entry(scope), 'a pinned scope survives retain');
+    release();
+    release();
+    client.retain(new Set(['ws:ws1']));
+    assert.ok(client.entry(scope), 'a listed scope survives');
+    client.retain(new Set());
+    assert.equal(client.entry(scope), null);
+  } finally {
+    globalThis.window = previousWindow;
+  }
+});
 // ---- git:compare / git:range-diff helpers on a real repository ----
 
 const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
@@ -392,6 +536,14 @@ test('compareBranches and branchOutcomeDiff read a branch outcome against its me
   const diff = await branchOutcomeDiff({ cwd: repo, base: cmp.mergeBase, head: cmp.sourceOid, path: 'a.txt' });
   assert.equal(diff.ok, true);
   assert.match(diff.diff, /\+two/);
+  // A repository-configured textconv driver is a command; the outcome diff must not run it.
+  writeFileSync(join(repo, '.git', 'info', 'attributes'), 'a.txt diff=conv\n');
+  git(repo, 'config', 'diff.conv.textconv', 'sed s/^/TEXTCONV:/');
+  assert.match(git(repo, 'diff', cmp.mergeBase, cmp.sourceOid, '--', 'a.txt'), /TEXTCONV/, 'the driver is active for plain git diff');
+  const raw = await branchOutcomeDiff({ cwd: repo, base: cmp.mergeBase, head: cmp.sourceOid, path: 'a.txt' });
+  assert.equal(raw.ok, true);
+  assert.doesNotMatch(raw.diff, /TEXTCONV/);
+  assert.match(raw.diff, /\+two/);
   const refused = await branchOutcomeDiff({ cwd: repo, base: 'main', head: cmp.sourceOid, path: 'a.txt' });
   assert.equal(refused.ok, false, 'symbolic refs are refused: the range must be pinned');
   const escape = await branchOutcomeDiff({ cwd: repo, base: cmp.mergeBase, head: cmp.sourceOid, path: '../x' });

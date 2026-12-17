@@ -1,4 +1,4 @@
-import type { GitDeliverySnapshot, GitIntegrationRecord, GitWorktreeEntry } from '../types';
+import type { GitDeliverySnapshot, GitIntegrationRecord, GitPendingAction, GitWorktreeEntry } from '../types';
 import { isPathInside } from './git-panel-model';
 import { integrationControls, shortRef, type IntegrationControls } from './git-delivery-ui-model';
 
@@ -99,6 +99,31 @@ export const outcomePathKey = (path: string) => {
   const p = path.replace(/[\\/]+/g, '/').replace(/\/+$/, '');
   return /^[a-zA-Z]:/.test(path) || path.includes('\\') ? p.toLowerCase() : p;
 };
+
+/**
+ * The snapshot narrowed to one repository's stuck steps: an agent / member step counts when its
+ * worktree is one of this repository's worktrees, or (a push without a path) its branch is local here.
+ * The integration record is narrowed by the caller (it carries its own repository root).
+ */
+export function pendingSnapshotForRepo(
+  snapshot: GitDeliverySnapshot,
+  repo: { worktreePaths: readonly string[]; localBranches: readonly string[] | null },
+): GitDeliverySnapshot {
+  const roots = repo.worktreePaths.map(outcomePathKey);
+  const here = (action: GitPendingAction | null) => {
+    if (!action) return false;
+    if (action.worktreePath) {
+      const key = outcomePathKey(action.worktreePath);
+      return roots.some((root) => key === root || key.startsWith(`${root}/`));
+    }
+    return Boolean(action.branch && repo.localBranches?.includes(action.branch));
+  };
+  return {
+    ...snapshot,
+    ...(snapshot.agents ? { agents: snapshot.agents.filter((a) => here(a.pendingAction)) } : {}),
+    ...(snapshot.members ? { members: snapshot.members.filter((m) => here(m.pendingAction)) } : {}),
+  };
+}
 
 export function integrationProgress(snapshot: GitDeliverySnapshot | null, opts: { takeoverInFlight?: boolean } = {}): IntegrationProgress | null {
   const record = snapshot?.integration;

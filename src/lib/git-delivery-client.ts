@@ -28,7 +28,12 @@ const fail = (error: unknown) => ({ ok: false as const, error: error instanceof 
 class GitDeliveryClient {
   private state: GitDeliveryClientState = { entries: {}, focus: null };
   private readonly listeners = new Set<() => void>();
-  private readonly inflight = new Map<string, Promise<void>>();
+  private readonly inflight = new Map<string, { generation: number; promise: Promise<void> }>();
+  /** Bumped when a person action on the scope finishes; a read started before it is stale. */
+  private readonly actionGeneration = new Map<string, number>();
+  private readonly appliedSeq = new Map<string, number>();
+  private readonly pins = new Map<string, number>();
+  private readSeq = 0;
   private focusNonce = 0;
 
   subscribe = (listener: () => void): (() => void) => {
@@ -57,11 +62,17 @@ class GitDeliveryClient {
     if (this.state.focus?.nonce === nonce) this.set({ focus: null });
   }
 
+  /**
+   * Reads the scope's snapshot. A read joins an in-flight one only when no person action finished
+   * since that read started; results of an older read never overwrite a newer one.
+   */
   refresh(scope: GitScopeId): Promise<void> {
     const key = gitScopeKey(scope);
+    const generation = this.actionGeneration.get(key) ?? 0;
     const running = this.inflight.get(key);
-    if (running) return running;
-    const run = (async () => {
+    if (running && running.generation === generation) return running.promise;
+    const seq = ++this.readSeq;
+    const promise: Promise<void> = (async () => {
       let res: Reply<{ git: GitDeliverySnapshot }>;
       try {
         res = scope.kind === 'workstream'
@@ -70,19 +81,37 @@ class GitDeliveryClient {
       } catch (error) {
         res = fail(error);
       }
+      if (seq < (this.appliedSeq.get(key) ?? 0)) return;
+      this.appliedSeq.set(key, seq);
       const previous = this.state.entries[key];
       const next: GitDeliveryEntry = res.ok
         ? { snapshot: res.git, error: null, loadedAt: Date.now() }
         : { snapshot: previous?.snapshot ?? null, error: res.error, loadedAt: Date.now() };
       this.set({ entries: { ...this.state.entries, [key]: next } });
-    })().finally(() => this.inflight.delete(key));
-    this.inflight.set(key, run);
-    return run;
+    })().finally(() => {
+      if (this.inflight.get(key)?.promise === promise) this.inflight.delete(key);
+    });
+    this.inflight.set(key, { generation, promise });
+    return promise;
   }
 
-  /** Drops entries of scopes that no longer exist. */
+  /** Keeps a scope's entry while something on screen shows it (an archived Workstream, a completed Swarm). */
+  pin(scope: GitScopeId): () => void {
+    const key = gitScopeKey(scope);
+    this.pins.set(key, (this.pins.get(key) ?? 0) + 1);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const left = (this.pins.get(key) ?? 1) - 1;
+      if (left > 0) this.pins.set(key, left);
+      else this.pins.delete(key);
+    };
+  }
+
+  /** Drops entries of scopes that no longer exist and that nothing on screen still shows. */
   retain(keys: ReadonlySet<string>) {
-    const kept = Object.fromEntries(Object.entries(this.state.entries).filter(([key]) => keys.has(key)));
+    const kept = Object.fromEntries(Object.entries(this.state.entries).filter(([key]) => keys.has(key) || this.pins.has(key)));
     if (Object.keys(kept).length !== Object.keys(this.state.entries).length) this.set({ entries: kept });
   }
 
@@ -93,10 +122,11 @@ class GitDeliveryClient {
     } catch (error) {
       res = fail(error);
     }
+    const key = gitScopeKey(scope);
+    this.actionGeneration.set(key, (this.actionGeneration.get(key) ?? 0) + 1);
     await this.refresh(scope);
     return res;
   }
-
   update(scope: GitScopeId, input: { config?: GitDeliveryTargetConfig | null; goal?: GitDeliveryCeiling | null }) {
     return this.act(scope, () => (scope.kind === 'workstream'
       ? window.vibeMeet.workstream?.updateGitDelivery({ workstreamId: scope.id, ...input })

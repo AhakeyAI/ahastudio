@@ -232,7 +232,7 @@ export async function branchOutcomeDiff(input: { cwd: string; base: string; head
   if (!rel) return { ok: false, code: 'invalid_path', error: '无效的仓库相对路径' };
   const context = Math.max(0, Math.min(50, input.contextLines ?? 3));
   const res = await runGitCommand(
-    ['--no-replace-objects', '--literal-pathspecs', '-c', 'core.quotePath=false', 'diff', '--no-ext-diff', '--no-color', '-M', `-U${context}`, input.base.toLowerCase(), input.head.toLowerCase(), '--', rel],
+    ['--no-replace-objects', '--literal-pathspecs', '-c', 'core.quotePath=false', 'diff', '--no-ext-diff', '--no-textconv', '--no-color', '-M', `-U${context}`, input.base.toLowerCase(), input.head.toLowerCase(), '--', rel],
     { cwd: repo.rootPath, readOnly: true, maxBytes: MAX_RANGE_DIFF_BYTES },
   ).catch(() => null);
   if (!res || (!res.truncated && res.exitCode !== 0)) return { ok: false, code: 'unknown', error: res?.stderr.trim() || '无法读取分支成果差异' };

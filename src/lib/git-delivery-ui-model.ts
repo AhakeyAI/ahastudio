@@ -224,8 +224,9 @@ export interface IntegrationControls {
 }
 
 /**
- * Only `takenOverByPerson && pauseReason === 'taken_over'` with no live writer counts as taken over;
- * a durable `stopping`, or any live writer behind a pause, still shows 正在停止 (§2.5).
+ * `pauseReason === 'stopping'` (the host has not confirmed every writer exited) is the only
+ * 正在停止 state; a confirmed `taken_over` stays 已人工接管 even with a live writer, which only blocks
+ * 恢复整合 through `resumeBlocked` (§2.5).
  */
 export function integrationControls(
   snapshot: Pick<GitDeliverySnapshot, 'integration' | 'integrationWritersLive' | 'readOnly'>,
@@ -237,7 +238,8 @@ export function integrationControls(
   const readOnly = Boolean(snapshot.readOnly);
   let state: IntegrationControlState;
   if (opts.takeoverInFlight) state = 'stopping';
-  else if (record.pauseReason === 'stopping' || (record.paused && writersLive)) state = 'stop_unconfirmed';
+  // Live writers behind any other pause (e.g. unknown_outcome) keep that state; only resumeBlocked names them.
+  else if (record.pauseReason === 'stopping') state = 'stop_unconfirmed';
   else if (record.takenOverByPerson && record.pauseReason === 'taken_over') state = 'taken_over';
   else if (record.paused && record.pauseReason === 'unknown_outcome') state = 'unknown_outcome';
   else if (record.paused || record.takenOverByPerson) state = 'paused';
@@ -266,8 +268,10 @@ export function integrationControls(
 
 // ---- Stuck write-ahead steps ----
 
-/** A pending step older than this, with nothing visibly working on it, needs the person. */
+/** An integration step older than this, with nothing visibly working on it, needs the person. */
 export const STUCK_PENDING_MS = 2 * 60_000;
+/** An agent's own commit / push runs hooks and network transfers; give it longer before calling it stuck. */
+export const AGENT_STUCK_PENDING_MS = 4 * 60_000;
 /** A takeover still `stopping` this long is treated as unconfirmed. */
 export const STOPPING_STUCK_MS = 30_000;
 
@@ -284,6 +288,8 @@ export interface PendingStep {
   action: GitPendingAction;
   ageMs: number;
   stuck: boolean;
+  /** An unpaused merge stopped on conflicts that someone is resolving: running, never stuck. */
+  resolvingConflict: boolean;
   canDiscard: boolean;
   discardBlocked: string | null;
 }
@@ -300,9 +306,11 @@ export function pendingSteps(snapshot: GitDeliverySnapshot, now: number): Pendin
     const ageMs = ageOf(record.pendingAction.startedAt, now);
     const paused = record.paused || record.takenOverByPerson;
     const blocked = !paused ? '先暂停或接管整合' : snapshot.integrationWritersLive ? '仍有写入者未退出' : null;
+    const action = record.pendingAction;
+    const resolvingConflict = !paused && action.kind === 'merge' && Boolean(action.mergeHeadOid);
     steps.push({
-      scope: 'integration', actorId: null, actorLabel: '整合', action: record.pendingAction, ageMs,
-      stuck: paused || ageMs >= STUCK_PENDING_MS,
+      scope: 'integration', actorId: null, actorLabel: '整合', action, ageMs, resolvingConflict,
+      stuck: paused || (!resolvingConflict && ageMs >= STUCK_PENDING_MS),
       canDiscard: !snapshot.readOnly && blocked === null, discardBlocked: snapshot.readOnly ? '只读记录' : blocked,
     });
   }
@@ -310,16 +318,16 @@ export function pendingSteps(snapshot: GitDeliverySnapshot, now: number): Pendin
     if (!agent.pendingAction) continue;
     const ageMs = ageOf(agent.pendingAction.startedAt, now);
     steps.push({
-      scope: 'agent', actorId: agent.agentId, actorLabel: `@${agent.handle}`, action: agent.pendingAction, ageMs,
-      stuck: ageMs >= STUCK_PENDING_MS, canDiscard: !snapshot.readOnly, discardBlocked: snapshot.readOnly ? '只读记录' : null,
+      scope: 'agent', actorId: agent.agentId, actorLabel: `@${agent.handle}`, action: agent.pendingAction, ageMs, resolvingConflict: false,
+      stuck: ageMs >= AGENT_STUCK_PENDING_MS, canDiscard: !snapshot.readOnly, discardBlocked: snapshot.readOnly ? '只读记录' : null,
     });
   }
   for (const member of snapshot.members ?? []) {
     if (!member.pendingAction) continue;
     const ageMs = ageOf(member.pendingAction.startedAt, now);
     steps.push({
-      scope: 'member', actorId: member.memberId, actorLabel: `@${member.name}`, action: member.pendingAction, ageMs,
-      stuck: ageMs >= STUCK_PENDING_MS, canDiscard: !snapshot.readOnly, discardBlocked: snapshot.readOnly ? '只读记录' : null,
+      scope: 'member', actorId: member.memberId, actorLabel: `@${member.name}`, action: member.pendingAction, ageMs, resolvingConflict: false,
+      stuck: ageMs >= AGENT_STUCK_PENDING_MS, canDiscard: !snapshot.readOnly, discardBlocked: snapshot.readOnly ? '只读记录' : null,
     });
   }
   return steps;

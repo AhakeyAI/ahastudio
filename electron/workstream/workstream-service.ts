@@ -295,9 +295,11 @@ export class WorkstreamService {
         return ws ? resolveAgentTier(ws.autonomy, agent) : null;
       },
       ...(deps.terminalsAt ? { terminalsAt: deps.terminalsAt } : {}),
+      changed: (workstreamId, reason) => this.store.notifyChanged(workstreamId, reason),
       now: () => new Date(now()).toISOString(),
     });
     this.bridge = new WorkstreamSwarmBridge({
+      gitIssueSink: (workstreamId) => this.git.issueSink(workstreamId),
       store: this.store,
       tasks: this.tasks,
       wakeQueue: this.wakeQueue,

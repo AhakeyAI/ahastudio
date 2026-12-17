@@ -476,6 +476,8 @@ export type GitDeliveryIssueKind =
   | 'auth_failed'
   | 'setup_trust'
   | 'recovery_failed'
+  | 'committed'
+  | 'pushed'
   | 'other';
 
 const GIT_ISSUE_LABELS: Record<GitDeliveryIssueKind, string> = {
@@ -488,6 +490,8 @@ const GIT_ISSUE_LABELS: Record<GitDeliveryIssueKind, string> = {
   auth_failed: '认证失效',
   setup_trust: '缺少初始化信任',
   recovery_failed: '恢复失败',
+  committed: '已提交',
+  pushed: '已推送',
   other: 'Git 交付异常',
 };
 
@@ -535,6 +539,17 @@ export function gitDeliveryItems(input: GitDeliveryActivityInput, now: number, p
     });
   };
 
+  // Host-reported problems first: for the same operation they say more than a generic paused / stuck row.
+  for (const issue of snapshot.issues ?? []) {
+    const kind = gitIssueKind(issue.kind);
+    const op = issue.operationId ?? null;
+    add({
+      id: op ? `git-op:${op}` : `git:${scopeKey}:${kind}:${issue.agentId ?? issue.memberId ?? ''}`,
+      group: kind === 'other' ? 'error' : 'needs', issue: kind, operationId: op, at: parseTime(issue.at, now),
+      title: GIT_ISSUE_LABELS[kind], message: issue.message,
+    });
+  }
+
   if (record) {
     const controls = integrationControls(snapshot);
     const title = `整合 ${record.integrationBranch} → ${record.targetRef.replace(/^refs\/heads\//, '')}`;
@@ -577,13 +592,15 @@ export function gitDeliveryItems(input: GitDeliveryActivityInput, now: number, p
     });
   }
 
-  for (const issue of snapshot.issues ?? []) {
-    const kind = gitIssueKind(issue.kind);
-    const op = issue.operationId ?? null;
+  // Finished managed steps are quiet records: never a needs / error row.
+  for (const entry of snapshot.recentActivity ?? []) {
+    const actor = entry.agentId ?? entry.memberId ?? '';
+    const kind = entry.kind === 'push' ? 'pushed' : 'committed';
+    const where = entry.kind === 'push' ? (entry.destinationRef ?? entry.branch ?? '').replace(/^refs\/heads\//, '') : entry.branch ?? '';
     add({
-      id: op ? `git-op:${op}` : `git:${scopeKey}:${kind}:${issue.agentId ?? issue.memberId ?? ''}`,
-      group: kind === 'setup_trust' ? 'needs' : 'error', issue: kind, operationId: op, at: parseTime(issue.at, now),
-      title: GIT_ISSUE_LABELS[kind], message: issue.message,
+      id: `git-done:${scopeId}:${entry.kind}:${actor}:${entry.oid}`, group: 'done', issue: kind, operationId: null, at: parseTime(entry.at, now),
+      branch: entry.branch, title: `@${entry.label} ${GIT_ISSUE_LABELS[kind]} ${entry.oid.slice(0, 7)}`,
+      message: `受管${entry.kind === 'push' ? '推送' : '提交'}已完成${where ? `（${where}）` : ''}。`,
     });
   }
   return [...byId.values()];

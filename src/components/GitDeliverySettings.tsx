@@ -19,7 +19,11 @@ export function useGitDelivery(scope: GitScopeId | null) {
   const state = useSyncExternalStore(gitDeliveryClient.subscribe, gitDeliveryClient.getSnapshot);
   const key = scope ? gitScopeKey(scope) : '';
   useEffect(() => {
-    if (scope) void gitDeliveryClient.refresh(scope);
+    if (!scope) return;
+    // A scope on screen keeps its entry even after it drops out of the live list (archived / completed).
+    const release = gitDeliveryClient.pin(scope);
+    void gitDeliveryClient.refresh(scope);
+    return release;
     // key stands for scope.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key]);
@@ -71,6 +75,16 @@ export function GitDeliverySettings({
   const [touched, setTouched] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  // Another Workstream / Swarm: the draft of the previous one must never be saved onto it.
+  const scopeKey = gitScopeKey(scope);
+  const [draftScope, setDraftScope] = useState(scopeKey);
+  if (draftScope !== scopeKey) {
+    setDraftScope(scopeKey);
+    setTouched(false);
+    setError(null);
+    setDraft(draftFromSnapshot(snapshot));
+  }
 
   useEffect(() => {
     if (!touched) setDraft(draftFromSnapshot(snapshot));

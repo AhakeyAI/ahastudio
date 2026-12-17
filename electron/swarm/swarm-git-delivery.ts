@@ -1,6 +1,8 @@
 import { existsSync } from 'node:fs';
 import {
   driverIsolationFor,
+  GitDeliveryBoard,
+  gitDeliveryIssuesFor,
   GitDeliveryEngine,
   GitDeliveryRefusal,
   persistedGitDeliveryConfig,
@@ -13,7 +15,10 @@ import {
   settleIntegrationPendingByPerson,
   takeoverGitIntegration,
   withGitScopeLock,
+  withoutRecoveryError,
   type GitDeliveryActor,
+  type GitDeliveryIssueFilter,
+  type GitDeliveryIssueSink,
   type GitPersonPorts,
   type GitSettleMode,
   type GitDeliveryPorts,
@@ -43,6 +48,8 @@ export interface SwarmGitOwnerSettings {
   deliveryTarget: string | null;
   /** Serialization scope of the owner (the Workstream id key), shared with the Orchestrator's Git steps. */
   scopeKey?: string;
+  /** The owner's issue view: a nested Swarm's auth / recovery problems show on its Workstream. */
+  issues?: GitDeliveryIssueSink;
 }
 
 /** What the Swarm Git plane needs from `SwarmService` (identity, liveness and the single-writer fence). */
@@ -59,6 +66,8 @@ export interface SwarmGitHost {
   /** The launch mode a member's driver runs in (e.g. its effective sandbox policy); keys verified isolation. */
   launchModeFor?(member: SwarmMember): string | null;
   terminalsAt?(path: string): boolean;
+  /** Something the person sees changed without a store write (runtime issues, recent activity). */
+  changed?(swarmId: string, reason: string): void;
   now(): string;
 }
 
@@ -93,7 +102,21 @@ export async function captureMemberBaseline(worktreePath: string | null | undefi
  * Swarm happens on the Workstream plane (the Orchestrator's `GitMerge`), never twice.
  */
 export class SwarmGitDelivery {
-  constructor(private readonly host: SwarmGitHost) {}
+  /** Runtime issues and recent managed steps of standalone Swarms (nested ones report to their Workstream). */
+  private readonly board: GitDeliveryBoard;
+
+  constructor(private readonly host: SwarmGitHost) {
+    this.board = new GitDeliveryBoard((swarmId) => this.host.changed?.(swarmId, 'swarm:git-delivery'));
+  }
+
+  /** Where a Swarm's issues go: its owning Workstream when nested, else its own board. */
+  private issueSink(swarmId: string): GitDeliveryIssueSink {
+    return this.owner(swarmId)?.issues ?? this.board.sink(swarmId);
+  }
+
+  private clearIssues(swarmId: string, filter: GitDeliveryIssueFilter): void {
+    this.issueSink(swarmId).clearIssues(filter);
+  }
 
   private get store(): SwarmRepository {
     return this.host.store;
@@ -232,6 +255,7 @@ export class SwarmGitDelivery {
       cleanupAgent: (ref) => this.cleanupByCoordinator(swarmId, ref),
       scopeKey: () => this.scopeKey(swarmId),
       now: () => this.host.now(),
+      ...this.issueSink(swarmId),
     };
   }
 
@@ -333,6 +357,9 @@ export class SwarmGitDelivery {
       goal: this.scopeFor(session).goal,
       integration,
       integrationWritersLive: integration ? this.integrationWritersLive(session.id, integration.id) : false,
+      // A nested Swarm's issues live on its Workstream's snapshot.
+      issues: this.owner(session.id) ? [] : gitDeliveryIssuesFor(this.board, session.id, integration).map(({ actorId, ...issue }) => ({ ...issue, memberId: actorId })),
+      recentActivity: this.owner(session.id) ? [] : this.board.recent(session.id).map(({ actorId, ...entry }) => ({ ...entry, memberId: actorId })),
       members: this.store.listMembers(session.id)
         .filter((m) => m.gitPendingAction || m.integrationId)
         .map((m) => ({ memberId: m.id, name: m.name, pendingAction: m.gitPendingAction ?? null, integrationId: m.integrationId ?? null })),
@@ -366,7 +393,10 @@ export class SwarmGitDelivery {
     if (!this.integration(session)) throw new OrchestrationError('not_found', '这个 Swarm 没有进行中的整合。');
     if (this.store.isSessionReadOnly(swarmId)) throw new OrchestrationError('operation_rejected', 'Swarm 快照只读。', { reason: 'state_read_only' });
     try {
-      return await resumeGitIntegrationByPerson(this.personPorts(swarmId));
+      const next = await resumeGitIntegrationByPerson(this.personPorts(swarmId));
+      this.clearIssues(swarmId, { kind: 'recovery_failed' });
+      this.clearIssues(swarmId, { kind: 'auth_failed', integration: true });
+      return next;
     } catch (error) {
       throw swarmGitError(error);
     }
@@ -380,6 +410,8 @@ export class SwarmGitDelivery {
       if (!input.memberId) {
         if (!this.integration(session)) throw new OrchestrationError('not_found', '这个 Swarm 没有进行中的整合。');
         const settled = await settleIntegrationPendingByPerson(this.personPorts(swarmId), input.mode);
+        this.clearIssues(swarmId, { kind: 'recovery_failed' });
+        this.clearIssues(swarmId, { kind: 'auth_failed', integration: true });
         return { outcome: settled.outcome, integration: settled.integration };
       }
       const member = this.store.getMember(input.memberId);
@@ -395,6 +427,8 @@ export class SwarmGitDelivery {
           await this.store.flushDurable();
         },
       }, input.mode);
+      this.clearIssues(swarmId, { kind: 'recovery_failed' });
+      this.clearIssues(swarmId, { kind: 'auth_failed', actorId: member.id });
       return { memberId: member.id, name: member.name, ...settled };
     } catch (error) {
       throw swarmGitError(error);
@@ -410,9 +444,33 @@ export class SwarmGitDelivery {
         await withGitScopeLock(this.scopeKey(session.id), () => this.recoverOne(session, report));
       } catch (error) {
         console.warn(`[swarm] Git delivery recovery of ${session.id} failed:`, error);
+        await this.noteRecoveryFailure(session.id, error);
+        report.push({ swarmId: session.id, outcome: 'failed' });
       }
     }
     return report;
+  }
+
+  /** A throwing recovery becomes a person-facing issue, also kept on the integration record across restarts. */
+  private async noteRecoveryFailure(swarmId: string, error: unknown): Promise<void> {
+    const session = this.store.getSession(swarmId);
+    const record = session ? this.integration(session) : null;
+    const message = `重启后核对 Git 交付记录失败：${error instanceof Error ? error.message : String(error)}`;
+    let memberOperation: string | null = null;
+    try {
+      memberOperation = session ? this.store.listMembers(swarmId).find((m) => m.gitPendingAction)?.gitPendingAction?.operationId ?? null : null;
+    } catch {
+      // The member records may be exactly what failed to read.
+    }
+    const operationId = record?.pendingAction?.operationId ?? memberOperation;
+    const at = this.host.now();
+    this.issueSink(swarmId).reportIssue({ kind: 'recovery_failed', message, operationId, actorId: null, integrationId: record?.id ?? null, at });
+    if (!record) return;
+    try {
+      await this.persist(swarmId, (s) => { s.gitIntegration = { ...record, recoveryError: { message, operationId, at } }; });
+    } catch (persistError) {
+      console.warn(`[swarm] could not keep the recovery failure of ${swarmId}:`, persistError);
+    }
   }
 
   private async recoverOne(session: SwarmSession, report: Array<{ swarmId: string; outcome: string }>): Promise<void> {
@@ -431,5 +489,9 @@ export class SwarmGitDelivery {
         await this.store.flushDurable();
       }
     }
+    // Getting here means this recovery ran to the end, so an earlier failure is settled.
+    const latest = this.integration(this.requireSession(session.id));
+    if (latest?.recoveryError) await this.persist(session.id, (s) => { s.gitIntegration = withoutRecoveryError(latest); });
+    this.clearIssues(session.id, { kind: 'recovery_failed' });
   }
 }
