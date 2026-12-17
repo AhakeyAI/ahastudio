@@ -2,6 +2,8 @@ import { Worker } from 'node:worker_threads';
 import { StorageError } from './errors.js';
 import type { Command } from './worker.js';
 import type { Profile } from './profile.js';
+import type { AppCall, AppState } from './app-state.js';
+export type { AppState } from './app-state.js';
 
 /** Main-process API. No SQL or arbitrary callbacks cross the worker boundary. */
 export async function openProfile(directory: string, restoreFrom?: string) {
@@ -33,7 +35,8 @@ export async function openProfile(directory: string, restoreFrom?: string) {
     return new Promise((resolve, reject) => {
       const id = ++next;
       pending.set(id, { type: cmd.type, resolve: value => resolve(value as T), reject });
-      worker.postMessage({ id, cmd });
+      try { worker.postMessage({ id, cmd }); }
+      catch (err) { pending.delete(id); reject(err); }
     });
   }
   function close(timeoutMs = 10_000) {
@@ -55,8 +58,20 @@ export async function openProfile(directory: string, restoreFrom?: string) {
   }
   try {
     const info = await send<Awaited<ReturnType<Profile['open']>>>({ type: 'open', directory, restoreFrom });
+    const operation = <K extends keyof AppState>(method: K) => (...args: Parameters<AppState[K]>) =>
+      send<Awaited<ReturnType<AppState[K]>>>({ type: 'application', call: { method, args } as AppCall });
+    const appState: AppState = {
+      readSettings: operation('readSettings'), saveSettings: operation('saveSettings'),
+      readWorkspace: operation('readWorkspace'), saveWorkspace: operation('saveWorkspace'),
+      readSetup: operation('readSetup'), saveSetup: operation('saveSetup'), trustSetup: operation('trustSetup'),
+      projects: operation('projects'), saveProject: operation('saveProject'),
+      history: operation('history'), appendHistory: operation('appendHistory'), pendingFiles: operation('pendingFiles'),
+      beginFile: operation('beginFile'), finishFile: operation('finishFile'),
+      readTidy: operation('readTidy'), saveTidy: operation('saveTidy'), recoverTidy: operation('recoverTidy'),
+      readModels: operation('readModels'), saveModels: operation('saveModels'),
+    };
     return {
-      ...info, close,
+      ...info, close, appState,
       probe: () => send<ReturnType<Profile['probe']>>({ type: 'probe' }),
       snapshot: (destination: string) => send<void>({ type: 'snapshot', destination }),
     };

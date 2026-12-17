@@ -242,6 +242,7 @@ export interface AgentSessionManagerDependencies {
   onPersonTurn?: (sessionId: string, submittedAt: number) => void;
   /** Where sessions are kept across restarts; omitted keeps them in memory only. */
   storageFile?: () => string;
+  modelCache?: { initial: Record<string, unknown>; save: (provider: string, models: CodexModelOption[]) => Promise<void> };
   /** Settings > Agent permissions, for the terminal flags of a handoff (custom arguments win). */
   agentPermissions?: () => AgentPermissionsSettings | null;
   /** Whether the host runs as POSIX root (Claude refuses bypass as root outside a sandbox). */
@@ -1613,7 +1614,10 @@ export class AgentSessionManager {
         info.brainContext = null;
       }
       const offeredModels = session.driver.models?.() ?? [];
-      if (offeredModels.length > 0) this.providerModels.set(info.provider, structuredClone(offeredModels));
+      if (offeredModels.length > 0) {
+        this.providerModels.set(info.provider, structuredClone(offeredModels));
+        void this.deps.modelCache?.save(info.provider, offeredModels).catch(() => console.warn('[models] cache write skipped'));
+      }
       // What the provider actually uses, e.g. a default from the person's own config.
       info.model = session.driver.effectiveModel ?? info.model;
       info.effort = session.driver.provider !== 'codex' && session.driver.effectiveEffort !== undefined
@@ -1804,15 +1808,14 @@ export class AgentSessionManager {
     const legacy = own && !existsSync(own) ? this.deps.legacyStorageFile?.() : undefined;
     const importing = Boolean(legacy && existsSync(legacy));
     const file = importing ? legacy : own;
-    if (!file || !existsSync(file)) return;
     let saved: SavedSession[] = [];
-    let savedModels: Record<string, unknown> | null = null;
-    try {
+    let savedModels: Record<string, unknown> | null = this.deps.modelCache?.initial ?? null;
+    if (file && existsSync(file)) try {
       const parsed = JSON.parse(readFileSync(file, 'utf8')) as {
         version?: number; sessions?: SavedSession[]; providerModels?: Record<string, unknown>;
       };
       if (parsed.version === 1 && Array.isArray(parsed.sessions)) saved = parsed.sessions;
-      if (parsed.version === 1 && parsed.providerModels && typeof parsed.providerModels === 'object' && !Array.isArray(parsed.providerModels)) {
+      if (!this.deps.modelCache && parsed.version === 1 && parsed.providerModels && typeof parsed.providerModels === 'object' && !Array.isArray(parsed.providerModels)) {
         savedModels = parsed.providerModels;
       }
     } catch (error) {
@@ -1882,7 +1885,7 @@ export class AgentSessionManager {
     return JSON.stringify({
       version: 1,
       sessions,
-      ...(this.providerModels.size > 0 ? { providerModels: Object.fromEntries(this.providerModels) } : {}),
+      ...(!this.deps.modelCache && this.providerModels.size > 0 ? { providerModels: Object.fromEntries(this.providerModels) } : {}),
     });
   }
 

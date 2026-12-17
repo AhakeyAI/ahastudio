@@ -45,6 +45,9 @@ export class TidyUpRunner {
   private readonly running = new Set<string>()
   private queue: Promise<unknown> = Promise.resolve()
   private ticking = false
+  private stopping = false
+  private controller?: AbortController
+  private updates = Promise.resolve()
   private readonly now: () => number
 
   constructor(private readonly deps: TidyUpRunnerDeps) {
@@ -54,14 +57,26 @@ export class TidyUpRunner {
   private statePath(key: string) { return join(this.deps.memory.paths(key).folder, '..', 'tidy-up-state.json') }
 
   async state(key: string): Promise<TidyUpState> {
+    const db = this.deps.memory.database
+    if (db) return tidyUpState.parse((await db.readTidy(key)).state)
     const text = await this.deps.memory.fs.readText(this.statePath(key)).catch(() => null)
     if (!text) return { runs: [] }
     try { return tidyUpState.parse(JSON.parse(text)) } catch { return { runs: [] } }
   }
 
   private async update(key: string, next: (state: TidyUpState) => TidyUpState) {
-    const state = next(await this.state(key))
-    await this.deps.memory.fs.writeText(this.statePath(key), JSON.stringify({ ...state, runs: state.runs.slice(-MAX_RUNS) }))
+    const db = this.deps.memory.database
+    const write = this.updates.then(async () => {
+      if (db) {
+        const { state, revision } = await db.readTidy(key)
+        await db.saveTidy({ scope: key, revision, state: next(tidyUpState.parse(state)) })
+      } else {
+        const state = next(await this.state(key))
+        await this.deps.memory.fs.writeText(this.statePath(key), JSON.stringify({ ...state, runs: state.runs.slice(-MAX_RUNS) }))
+      }
+    })
+    this.updates = write.catch(() => undefined)
+    await write
     this.deps.changed?.(key)
   }
 
@@ -78,7 +93,7 @@ export class TidyUpRunner {
       last: state.last ? { ...state.last, undone } : null,
       running: this.running.has(key),
       turnedOff: state.turnedOff ?? null,
-      error: lastRun?.endedAt !== undefined ? lastRun.error ?? null : null,
+      error: lastRun?.endedAt === undefined ? null : lastRun.error ?? null,
     }
   }
 
@@ -89,19 +104,20 @@ export class TidyUpRunner {
 
   /** The panel's "立即整理": a run now, on whatever is new. */
   tidyNow(key: string): { started: true } | { refused: 'running' } {
-    if (this.running.has(key)) return { refused: 'running' }
+    if (this.stopping || this.running.has(key)) return { refused: 'running' }
     void this.enqueue(key, 'now')
     return { started: true }
   }
 
   /** Called every minute; starts the runs that are due. */
   async tick() {
-    if (this.ticking || !this.deps.awake()) return
+    if (this.stopping || this.ticking || !this.deps.awake()) return
     this.ticking = true
     try {
       const setting = this.deps.setting()
       if (!setting.on) return
       for (const key of this.deps.projects()) {
+        if (this.stopping) return
         if (this.running.has(key)) continue
         const state = await this.state(key)
         if (!state.turnedOff && tidyUpDue(state, this.now(), setting)) void this.enqueue(key, 'scheduled')
@@ -111,10 +127,18 @@ export class TidyUpRunner {
     }
   }
 
+  async stop() {
+    this.stopping = true
+    this.controller?.abort(TIDY_UP_FAILURES.unfinished)
+    await this.queue
+    await this.updates
+  }
+
   private enqueue(key: string, by: 'scheduled' | 'now') {
+    if (this.stopping) return Promise.resolve()
     this.running.add(key)
     this.deps.changed?.(key)
-    const run = this.queue.then(() => this.run(key, by)).catch(error => console.warn('[memory] tidy-up failed', error))
+    const run = this.queue.then(() => this.stopping ? undefined : this.run(key, by)).catch(error => console.warn('[memory] tidy-up failed', error))
       .finally(() => { this.running.delete(key); this.deps.changed?.(key) })
     this.queue = run
     return run
@@ -138,6 +162,7 @@ export class TidyUpRunner {
     const readFrom = at.through ?? at.firstFrom ?? readAt - TIDY_UP_FIRST_LOOKBACK_MS
     if (at.through === undefined && at.firstFrom === undefined) await this.update(key, state => ({ ...state, firstFrom: readFrom }))
     const chats = await this.deps.chats(key, readFrom).catch(() => null)
+    if (this.stopping) return
     if (chats === null) {
       if (by === 'now') await this.end(key, readAt, { error: TIDY_UP_FAILURES.unreadChats })
       return
@@ -149,13 +174,16 @@ export class TidyUpRunner {
     const startedAt = this.now()
     await this.update(key, state => ({ ...state, runs: [...state.runs, { startedAt }] }))
     const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), TIDY_UP_RUN_LIMIT_MS)
+    this.controller = controller
+    if (this.stopping) controller.abort(TIDY_UP_FAILURES.unfinished)
+    const timer = setTimeout(() => controller.abort(TIDY_UP_FAILURES.timedOut), TIDY_UP_RUN_LIMIT_MS)
     let outcome: TidyUpOutcome = { error: TIDY_UP_FAILURES.unfinished }
     let mode: 'draft' | 'ops' = 'draft'
     try {
       const { text: memory } = await this.deps.memory.read(key)
       const format = tidyUpFormat({ memory, files: await this.readFiles(key), chats, today: memoryDate(new Date(this.now())) })
       mode = format.mode
+      controller.signal.throwIfAborted()
       const reply = await this.deps.run(format.prompt, controller.signal).catch((error: unknown) => {
         outcome = { error: controller.signal.aborted ? TIDY_UP_FAILURES.timedOut
           : `${TIDY_UP_FAILURES.couldNotStart}${error instanceof Error && error.message ? ` ${error.message.slice(0, 300)}` : ''}` }
@@ -170,10 +198,14 @@ export class TidyUpRunner {
       outcome = { error: controller.signal.aborted ? TIDY_UP_FAILURES.timedOut : TIDY_UP_FAILURES.notApplied }
       console.warn('[memory] tidy-up run failed', error)
     } finally {
+      this.controller = undefined
       clearTimeout(timer)
       const slept = !this.deps.awake()
-      if ('error' in outcome) await this.end(key, startedAt, { error: slept ? TIDY_UP_FAILURES.asleep : outcome.error, asleep: slept })
-      else {
+      if ('error' in outcome) {
+        const interrupted = controller.signal.reason === TIDY_UP_FAILURES.unfinished
+        const error = slept ? TIDY_UP_FAILURES.asleep : outcome.error
+        await this.end(key, startedAt, { error: interrupted ? TIDY_UP_FAILURES.unfinished : error })
+      } else {
         const rows = await this.deps.memory.history(key).catch(() => [])
         const row = rows.find(entry => entry.by.kind === 'tidy-up' && entry.at >= startedAt)
         const summary: TidyUpSummary = { at: this.now(), tookMs: this.now() - startedAt, chats: chats.length, rowId: row?.id ?? null,
@@ -188,20 +220,22 @@ export class TidyUpRunner {
     }
   }
 
-  private async end(key: string, startedAt: number, result: { error: string; asleep?: boolean } | { through: number | undefined; last?: TidyUpSummary; error?: string }) {
+  private async end(key: string, startedAt: number, result: { error: string } | { through: number | undefined; last?: TidyUpSummary; error?: string }) {
     const endedAt = this.now()
     await this.update(key, state => {
-      const known = state.runs.some(run => run.startedAt === startedAt && run.endedAt === undefined)
-      const runs = known ? state.runs.map(run => run.startedAt === startedAt && run.endedAt === undefined
-        ? { ...run, endedAt, ...('error' in result && result.error ? { error: result.error } : {}) } : run)
-        : [...state.runs, { startedAt, endedAt, ...('error' in result && result.error ? { error: result.error } : {}) }]
+      // The runner serializes runs per project. Only its last open row can be completed.
+      const runs = [...state.runs]
+      const active = runs.at(-1)
+      const completed = { endedAt, ...(result.error ? { error: result.error } : {}) }
+      if (active && active.endedAt === undefined) runs[runs.length - 1] = { ...active, ...completed }
+      else runs.push({ startedAt, ...completed })
       const next: TidyUpState = { ...state, runs }
       if ('through' in result) {
         if (result.through !== undefined) next.through = result.through
         if (result.last) next.last = result.last
-      } else if (!result.asleep) {
+      } else {
         const tail = runs.slice(-TIDY_UP_FAILURES_TO_TURN_OFF)
-        if (tail.length >= TIDY_UP_FAILURES_TO_TURN_OFF && tail.every(run => run.error && run.error !== TIDY_UP_FAILURES.asleep)) {
+        if (tail.length >= TIDY_UP_FAILURES_TO_TURN_OFF && tail.every(run => run.error && run.error !== TIDY_UP_FAILURES.asleep && run.error !== TIDY_UP_FAILURES.unfinished)) {
           next.turnedOff = result.error
         }
       }

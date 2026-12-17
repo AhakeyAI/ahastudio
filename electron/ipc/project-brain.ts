@@ -85,7 +85,7 @@ export function registerBrainIpc(ctx: IpcContext, deps: MemoryIpcDeps) {
 
   const handle = <S extends z.ZodType>(channel: string, schema: S, run: (input: z.infer<S>) => Promise<unknown>) =>
     handleSecure(channel, {
-      authorize, schema,
+      authorize, schema, stateWrite: true, // Even overview can register a repository.
       handler: async (input: z.infer<S>) => {
         try { return { ok: true, ...(await run(input) as object) } }
         catch (error) { return { ok: false, error: message(error) } }

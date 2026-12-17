@@ -245,6 +245,7 @@ export function registerGitIpc(ctx: IpcContext): void {
   });
 
   handleSecure('git:worktree-setup', {
+    stateWrite: true,
     schema: gitCwdSchema.extend({ command: setupCommand.optional() }).strict(),
     authorize,
     authorizeError,

@@ -1,8 +1,10 @@
 import { parentPort } from 'node:worker_threads';
 import { Profile } from './profile.js';
+import type { AppCall } from './app-state.js';
 import { describeError } from './errors.js';
 
 export type Command = { type: 'open'; directory: string; restoreFrom?: string }
+  | { type: 'application'; call: AppCall }
   | { type: 'snapshot'; destination: string } | { type: 'probe' } | { type: 'close' };
 const profile = new Profile();
 const port = parentPort;
@@ -12,6 +14,7 @@ function execute(cmd: Command) {
   switch (cmd.type) {
     case 'open': return profile.open(cmd.directory, cmd.restoreFrom);
     case 'snapshot': return profile.snapshot(cmd.destination);
+    case 'application': return profile.application(cmd.call);
     case 'probe': return profile.probe();
     case 'close': return profile.close();
   }

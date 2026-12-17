@@ -1,4 +1,5 @@
 import { ipcMain, webContents } from 'electron';
+import { handleStateWrite } from './validators.js';
 import { listLocalCliInventory } from '../local-cli.js';
 import { parseAgentPermissionsSettings, type AgentPermissionsSettings } from '../orchestration/agent-permissions.js';
 import { DEFAULT_MEMORY_TIDY_UP, type MemoryTidyUpSettings } from '../orchestration/orchestration-settings.js';
@@ -202,12 +203,12 @@ export function registerSettingsIpc(options: RegisterSettingsIpcOptions = {}): v
     return { ok: true, settings: getAgentPermissions() };
   });
 
-  ipcMain.handle('settings:set-agent-permissions', async (event, value: unknown) => {
+  handleStateWrite('settings:set-agent-permissions', async (event, value: unknown) => {
     if (!isPerson(event.sender.id)) return { ok: false, error: 'Sender is not an authorized application window' };
     const result = buildAgentPermissionsUpdate(value);
     if (!result.ok) return result;
     try {
-      updateSettings({ agentPermissions: result.settings });
+      await updateSettings({ agentPermissions: result.settings });
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : String(error) };
     }
@@ -232,15 +233,15 @@ export function registerSettingsIpc(options: RegisterSettingsIpcOptions = {}): v
     };
   });
 
-  ipcMain.handle('settings:set-voice-lock-enabled', async (event, enabled: boolean) => {
-    updateSettings({ voiceLockEnabled: Boolean(enabled) });
+  handleStateWrite('settings:set-voice-lock-enabled', async (event, enabled: boolean) => {
+    await updateSettings({ voiceLockEnabled: Boolean(enabled) });
     broadcastVoiceConfigChanged(event.sender.id);
     return { ok: true };
   });
 
-  ipcMain.handle('settings:set-voice-print', async (event, voicePrint: VoicePrint | null) => {
-    if (voicePrint) updateSettings({ voicePrint });
-    else clearVoicePrint();
+  handleStateWrite('settings:set-voice-print', async (event, voicePrint: VoicePrint | null) => {
+    if (voicePrint) await updateSettings({ voicePrint });
+    else await clearVoicePrint();
     broadcastVoiceConfigChanged(event.sender.id);
     return { ok: true };
   });
@@ -280,15 +281,13 @@ export function registerSettingsIpc(options: RegisterSettingsIpcOptions = {}): v
     };
   });
 
-  ipcMain.handle('settings:set-voice-input', async (_event, patch: VoicePrefPatch) => {
+  handleStateWrite('settings:set-voice-input', async (_event, patch: VoicePrefPatch) => {
     const result = buildVoicePrefUpdate(patch);
     if (!result.ok) return { ok: false, error: result.error };
     const next = result.next;
-    if (next.xfyunAsr) {
-      next.xfyunAsr = { ...(getSettings().xfyunAsr ?? {}), ...next.xfyunAsr };
-    }
     try {
-      updateSettings(next);
+      await updateSettings(current => next.xfyunAsr
+        ? { ...next, xfyunAsr: { ...current.xfyunAsr, ...next.xfyunAsr } } : next);
       broadcastVoiceInputChanged();
       return { ok: true };
     } catch (error) {
@@ -302,14 +301,15 @@ export function registerSettingsIpc(options: RegisterSettingsIpcOptions = {}): v
     return normalizeOrchestrationSettings(getSettings().orchestration);
   });
 
-  ipcMain.handle('settings:set-orchestration', async (_event, patch: OrchestrationSettingsPatch) => {
-    const current = normalizeOrchestrationSettings(getSettings().orchestration);
-    const result = buildOrchestrationSettingsUpdate(patch, current);
-    if (!result.ok) return { ok: false, error: result.error };
+  handleStateWrite('settings:set-orchestration', async (_event, patch: OrchestrationSettingsPatch) => {
     try {
-      updateSettings({ orchestration: result.settings });
+      const saved = await updateSettings(current => {
+        const result = buildOrchestrationSettingsUpdate(patch, normalizeOrchestrationSettings(current.orchestration));
+        if (!result.ok) throw new Error(result.error);
+        return { orchestration: result.settings };
+      });
       broadcastOrchestrationSettingsChanged();
-      return { ok: true, settings: result.settings };
+      return { ok: true, settings: saved.orchestration };
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : String(error) };
     }

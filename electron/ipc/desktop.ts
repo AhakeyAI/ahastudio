@@ -1,5 +1,6 @@
 import { app, clipboard, ipcMain, nativeTheme, webContents } from 'electron';
 import { requestMicrophoneAccess } from '../microphone-access.js';
+import { handleStateWrite } from './validators.js';
 import { getSettings, updateSettings, type Settings } from '../store.js';
 
 export interface UiPreferencesPatch {
@@ -40,7 +41,7 @@ export function registerDesktopIpc(): void {
 
   ipcMain.handle('app:relaunch', () => {
     app.relaunch();
-    app.exit(0);
+    app.quit();
   });
 
   ipcMain.handle('mic:request-permission', async () => {
@@ -58,11 +59,11 @@ export function registerDesktopIpc(): void {
     handheldMode: getSettings().handheldMode ?? 'auto',
   }));
 
-  ipcMain.handle('settings:set-ui-preferences', (_event, patch: UiPreferencesPatch) => {
+  handleStateWrite('settings:set-ui-preferences', async (_event, patch: UiPreferencesPatch) => {
     const result = buildUiPreferencesUpdate(patch);
     if (!result.ok) return { ok: false, error: result.error };
     try {
-      updateSettings(result.next);
+      await updateSettings(result.next);
       for (const wc of webContents.getAllWebContents()) wc.send('settings:ui-preferences-changed');
       return { ok: true };
     } catch (error) {

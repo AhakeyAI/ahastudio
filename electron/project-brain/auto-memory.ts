@@ -3,6 +3,8 @@
 // writes) and lands as one row in a history kept outside the memory folder, so any change can be undone.
 // Undated lines and the person's rule/preference/decision lines are never removed by an agent.
 import { readdir } from 'node:fs/promises'
+import type { AppState } from '../persistence/sqlite/client.js'
+import { sqliteMemory } from './sqlite-memory.js'
 import { join } from 'node:path'
 import { z } from 'zod'
 import { nodeMemoryFilesystem, type MemoryFilesystem } from './memory-fs.js'
@@ -37,12 +39,14 @@ export function memoryKey(value: string): MemoryKey {
 }
 
 export interface AutoMemoryOptions {
+  database?: AppState
   fs?: MemoryFilesystem
   now?: () => number
   secrets?: () => readonly string[]
 }
 
 export class AutoMemory {
+  readonly database?: AppState
   readonly record: MemoryRecord
   readonly fs: MemoryFilesystem
   private readonly now: () => number
@@ -50,10 +54,13 @@ export class AutoMemory {
   private readonly ensured = new Map<string, Promise<void>>()
 
   constructor(private readonly root: string, options: AutoMemoryOptions = {}) {
-    this.fs = options.fs ?? nodeMemoryFilesystem
     this.now = options.now ?? Date.now
     this.secrets = options.secrets ?? (() => [])
-    const history = createMemoryHistory(memoryHistoryFiles(key => this.paths(key).history), { now: this.now, secrets: this.secrets })
+    this.database = options.database
+    const fs = options.fs ?? nodeMemoryFilesystem
+    const sql = options.database && sqliteMemory(options.database, root, fs, this.now, this.secrets)
+    this.fs = sql?.fs ?? fs
+    const history = sql?.history ?? createMemoryHistory(memoryHistoryFiles(key => this.paths(key).history), { now: this.now, secrets: this.secrets })
     this.record = createMemoryRecord(this.fs, history)
   }
 
@@ -61,7 +68,7 @@ export class AutoMemory {
     if (memoryKey(key) === USER_MEMORY_KEY) {
       return { folder: join(this.root, 'user-memory'), file: join(this.root, 'USER_MEMORY.md'), history: join(this.root, 'user-history.json') }
     }
-    const folder = join(this.root, key, 'auto')
+    const folder = this.database ? join(this.root, key) : join(this.root, key, 'auto')
     return { folder, file: join(folder, 'MEMORY.md'), history: join(this.root, key, 'auto-history.json') }
   }
 
@@ -80,6 +87,13 @@ export class AutoMemory {
   private async create(key: MemoryKey) {
     const { file } = this.paths(key)
     const existing = await this.fs.readText(file)
+    if (this.database) {
+      if (existing === null) {
+        const title = key === USER_MEMORY_KEY ? '# USER_MEMORY' : '# MEMORY'
+        await this.fs.writeText(file, `${title}\n\n${MEMORY_SEED_INTRO}\n`, { exclusive: true })
+      }
+      return
+    }
     const legacyDir = join(this.root, key === USER_MEMORY_KEY ? USER_LAYER_ID : key)
     const marker = join(legacyDir, LEGACY_IMPORT_MARKER)
     const alreadyImported = await this.fs.readText(marker) !== null
@@ -218,7 +232,7 @@ export class AutoMemory {
     void this.record.after(key, async record => {
       if (record === null || record === text) return undefined
       if (await this.fs.readText(this.paths(key).file) !== text) return undefined
-      this.record.noted(key, { kind: 'person' }, memoryChange(record, text))
+      await this.record.noted(key, { kind: 'person' }, memoryChange(record, text))
       return text
     }).catch(() => {})
   }

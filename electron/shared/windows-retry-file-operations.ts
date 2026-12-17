@@ -35,7 +35,7 @@ export function copyFileWithWindowsRetry(source: string, target: string): void {
   runFileOperationWithWindowsRetry(() => copyFileSync(source, target))
 }
 
-function runFileOperationWithWindowsRetry(operation: () => void): void {
+export function runFileOperationWithWindowsRetry(operation: () => void): void {
   for (let attempt = 1; ; attempt++) {
     try {
       operation()
