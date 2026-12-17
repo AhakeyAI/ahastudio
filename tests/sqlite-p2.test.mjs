@@ -8,12 +8,14 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
 import { DatabaseSync } from 'node:sqlite';
+import { ipcMain } from 'electron';
 import { openProfile } from '../dist-electron/persistence/sqlite/client.js';
 import { DurableTimelines, TimelineHistoryReader, TimelineJournal } from '../dist-electron/agent-runtime/timeline-journal.js';
 import { attachmentKey, collectAttachments } from '../dist-electron/agent-runtime/attachment-gc.js';
 import { WorkerTimeline, TIMELINE_LIMITS } from '../dist-electron/orchestration/worker-timeline.js';
 import { AgentSessionManager } from '../dist-electron/orchestration/agent-session-manager.js';
-import { CodexAppServerPilot } from '../dist-electron/orchestration/codex-app-server-pilot.js';
+import { CodexAppServerPilot, codexItemUpdate } from '../dist-electron/orchestration/codex-app-server-pilot.js';
+import { registerAgentSessionsIpc } from '../dist-electron/ipc/agent-sessions.js';
 
 const cwd = process.cwd();
 const MiB = 1024 * 1024;
@@ -427,4 +429,319 @@ test('history reads use indexes (EXPLAIN QUERY PLAN) and a reader flushes queued
     assert.match(plan, /USING (COVERING )?INDEX|USING PRIMARY KEY/, `${name}: ${plan}`);
     assert.doesNotMatch(plan, /^SCAN \w+$|\| SCAN \w+$/, `${name}: ${plan}`);
   }
+});
+
+test('turn and item ordering stays monotonic across long-text batching and failed-batch retries', async t => {
+  const fx = await fixture(t);
+  // Normal path: Turn 2 carries a >16K prompt (`texts`), Turn 1 does not, both in one batch.
+  const journal = fx.journal({ intervalMs: 60_000 });
+  const id1 = 'agent-session-00000000-0000-4000-8000-000000000011';
+  const patches = [];
+  const tl1 = timelineFor(journal, id1, { onPatch: (c) => { if (c.turn) patches.push(structuredClone(c.turn)); } });
+  tl1.beginTurn({ dispatchId: 'd1', prompt: 'turn 1 short', startedAt: 100 });
+  tl1.apply({ type: 'item', item: { id: 'm1', kind: 'message', role: 'assistant', text: 'reply 1', status: 'completed' } });
+  tl1.beginTurn({ dispatchId: 'd2', prompt: 'X'.repeat(20_000), startedAt: 200 });
+  tl1.completeTurn({ status: 'completed' });
+  await journal.flush();
+  const page1 = await fx.history.historyPage({ sessionId: id1 });
+  assert.deepEqual(page1.turns.map((turn) => turn.key), ['d1#1', 'd2#2']);
+  assert.equal(patches.find((p) => p.key === 'd2#2')?.fullText?.prompt, 20_000, 'fullText.prompt is present on the synchronous beginTurn patch');
+
+  // Retry path: batch 1 fails while a newer item and newer turn arrive in the queue.
+  let failFirst = true;
+  let releaseFirst;
+  const port = {
+    writeHistory: async (batch) => {
+      if (failFirst) {
+        failFirst = false;
+        await new Promise((resolve) => { releaseFirst = resolve; });
+        throw Object.assign(new Error('transient'), { code: 'BUSY' });
+      }
+      return fx.history.writeHistory(batch);
+    },
+    historyPage: (input) => fx.history.historyPage(input),
+    historyText: (input) => fx.history.historyText(input),
+  };
+  const retryJournal = new TimelineJournal({ port, intervalMs: 5, retryDelayMs: () => 15 });
+  t.after(() => retryJournal.close(200).catch(() => {}));
+  const id2 = 'agent-session-00000000-0000-4000-8000-000000000012';
+  const tl2 = timelineFor(retryJournal, id2);
+  tl2.beginTurn({ dispatchId: 'd1', prompt: 'first turn', startedAt: 100 });
+  tl2.apply({ type: 'item', item: { id: 'item-0', kind: 'notice', level: 'info', text: 'first' } });
+  while (!releaseFirst) await delay(5);
+  tl2.apply({ type: 'item', item: { id: 'item-1', kind: 'notice', level: 'info', text: 'second' } });
+  tl2.completeTurn({ status: 'completed' });
+  tl2.beginTurn({ dispatchId: 'd2', prompt: 'second turn', startedAt: 200 });
+  tl2.completeTurn({ status: 'completed' });
+  releaseFirst();
+  await delay(60);
+  await retryJournal.flush();
+  const page2 = await fx.history.historyPage({ sessionId: id2 });
+  assert.deepEqual(page2.turns.map((turn) => turn.key), ['d1#1', 'd2#2']);
+  assert.deepEqual(page2.turns[0].items.map((item) => item.id), ['item-0', 'item-1']);
+});
+
+test('closing the journal rejects when an in-flight batch times out and cancels pending retries', async () => {
+  // In-flight batch exceeds timeout -> close() must reject (never resolve silently).
+  let releaseWrite;
+  const slowJournal = new TimelineJournal({
+    port: {
+      writeHistory: () => new Promise((resolve) => { releaseWrite = resolve; }),
+      historyPage: async () => ({ turns: [], more: false, bytes: 0 }),
+      historyText: async () => ({ text: '', offset: 0, total: 0, done: true }),
+    },
+    intervalMs: 5,
+  });
+  slowJournal.session(directRecord('agent-session-00000000-0000-4000-8000-000000000013'));
+  await assert.rejects(slowJournal.close(50), /会话记录有 \d+ 项未能保存：写入超时/);
+  releaseWrite?.();
+
+  // Orphaned retry timer must never fire writeHistory after close() returns.
+  let closed = false;
+  let callsAfterClose = 0;
+  const retryJournal = new TimelineJournal({
+    port: {
+      writeHistory: async () => {
+        if (closed) callsAfterClose += 1;
+        throw Object.assign(new Error('EIO'), { code: 'EIO' });
+      },
+      historyPage: async () => ({ turns: [], more: false, bytes: 0 }),
+      historyText: async () => ({ text: '', offset: 0, total: 0, done: true }),
+    },
+    intervalMs: 5,
+    retryDelayMs: () => 50,
+  });
+  retryJournal.session(directRecord('agent-session-00000000-0000-4000-8000-000000000014'));
+  await delay(20);
+  await assert.rejects(retryJournal.close(20), /会话记录有 \d+ 项未能保存：EIO/);
+  closed = true;
+  await delay(120);
+  assert.equal(callsAfterClose, 0);
+});
+
+test('a completion event with empty or truncated output never wipes fuller streamed history', async t => {
+  const fx = await fixture(t);
+  const journal = fx.journal();
+  const id = 'agent-session-00000000-0000-4000-8000-000000000015';
+  const tl = timelineFor(journal, id);
+  tl.beginTurn({ dispatchId: 'd1', prompt: 'run' });
+  tl.apply({ type: 'item', item: { id: 'cmd-1', kind: 'command', command: 'big', status: 'running' } });
+  const expected = seeded(42)(160 * 1024);
+  for (let at = 0; at < expected.length; at += 8192) {
+    tl.apply({ type: 'delta', id: 'cmd-1', kind: 'command', field: 'output', delta: expected.slice(at, at + 8192) });
+  }
+  const emptyUpdate = codexItemUpdate({ type: 'commandExecution', id: 'cmd-1', command: 'big', status: 'completed', aggregatedOutput: '' }, Date.now());
+  assert.equal('output' in emptyUpdate, false, 'empty aggregatedOutput is omitted');
+  // Even a provider that sends a shorter completion summary directly must not wipe streamed blobs.
+  tl.apply({ type: 'item', item: { id: 'cmd-1', kind: 'command', status: 'completed', output: 'truncated summary', exitCode: 0 } });
+  tl.completeTurn({ status: 'completed' });
+  await journal.flush();
+  const full = await readAll(fx.history, id, 'd1#1', 'cmd-1', 'output');
+  assert.equal(full.text, expected);
+  assert.equal(tl.snapshot().turns[0].items[0].fullText?.output, expected.length);
+});
+
+test('a single oversized turn sets more: false when no older turns exist', async t => {
+  const fx = await fixture(t);
+  const journal = fx.journal();
+  const id = 'agent-session-00000000-0000-4000-8000-000000000016';
+  const tl = timelineFor(journal, id);
+  commandTurn(tl, 'only', seeded(9)(40 * 1024), { items: 40 });
+  await journal.flush();
+  const page = await fx.history.historyPage({ sessionId: id });
+  assert.equal(page.turns.length, 1);
+  assert.ok(page.turns[0].itemsBefore > 0);
+  assert.equal(page.more, false, 'no older turns exist before ordinal 0');
+});
+
+test('shared journal failure surfaces across all sessions, preserves queued messages and blocks bypasses; create aborts on dispose', async t => {
+  const fx = await fixture(t);
+  let failing = false;
+  const port = {
+    writeHistory: (batch) => failing ? Promise.reject(Object.assign(new Error('SQLITE_FULL'), { code: 'FULL' })) : fx.history.writeHistory(batch),
+    historyPage: (input) => fx.history.historyPage(input),
+    historyText: (input) => fx.history.historyText(input),
+  };
+  const journal = new TimelineJournal({ port, intervalMs: 5, retryDelayMs: () => 25 });
+  const finishers = new Map();
+  const manager = new AgentSessionManager({
+    launch: (sessionId, _cwd, events) => {
+      const driver = {
+        provider: 'pi', capabilities: { resume: true, steer: true, policies: ['read-only', 'full-auto'] },
+        alive: true, busy: false, closing: false, sessionId: `pi-${sessionId}`, latestTurnKey: null,
+        async open({ resumeSessionId }) { return (driver.sessionId = resumeSessionId ?? `pi-${sessionId}`); },
+        async startTurn({ turnKey }) {
+          finishers.set(sessionId, () => events.onTurnCompleted(turnKey, { turnId: turnKey, stopReason: 'completed', finalText: 'ok', diff: null, usage: null, error: null }));
+          return { status: 'accepted' };
+        },
+        async interrupt() { return false; },
+        async waitForIdle() { return true; },
+        read() { return null; },
+        redactText: (text) => text,
+        async close() { driver.alive = false; driver.closing = true; },
+      };
+      return driver;
+    },
+    history: { journal, port, sessions: [] },
+  });
+  t.after(async () => { await manager.dispose(); await journal.close(200).catch(() => {}); });
+  const sA = await manager.create({ cwd, policy: 'read-only', provider: 'pi' });
+  const sB = await manager.create({ cwd, policy: 'read-only', provider: 'pi' });
+  assert.equal((await manager.send(sB.id, { text: 'running turn' })).status, 'accepted');
+  assert.deepEqual(await manager.enqueue(sB.id, { text: 'queued before failure' }), { ok: true, queued: true });
+  await journal.flush();
+  // Fail on a sub-agent timeline so neither sA nor sB is in failure.sessionIds.
+  failing = true;
+  journal.session({ id: 'workstream:wsa_fail', kind: 'workstream-agent', workstreamId: null, agentId: 'wsa_fail', swarmId: null, cliId: 'codex', providerThreadId: 'sub1', createdAt: 1, updatedAt: 1, payload: null });
+  const deadline = Date.now() + 2_000;
+  while (!journal.failure && Date.now() < deadline) await delay(10);
+  const infos = manager.list();
+  assert.ok(infos.every((info) => info.storageError?.code === 'FULL'), 'every open direct session displays the storage error banner');
+  assert.equal((await manager.enqueue(sB.id, { text: 'blocked while failing' })).ok, false);
+  assert.throws(() => manager.adopt({
+    providerSessionId: 'old-thread', cwd, title: 'x', policy: 'read-only',
+    timeline: (id) => new WorkerTimeline({ workerHandle: id, cliId: 'codex', model: null, readOnly: true }).snapshot(),
+  }), /会话记录暂时无法保存/);
+  assert.equal((await manager.wakeSession(sA.id, 'system wake')).status, 'not_accepted');
+  assert.equal((await manager.rolloverSession(sA.id, 'rollover')).status, 'not_accepted');
+  assert.equal((await manager.compactSession(sA.id)).status, 'not_accepted');
+  // Completing sB's running turn must pause the queue and preserve the previously queued message.
+  finishers.get(sB.id)();
+  await delay(30);
+  const bAfter = manager.list().find((s) => s.id === sB.id);
+  assert.equal(bAfter.queuePaused, true);
+  assert.equal(bAfter.queued.length, 1);
+  assert.equal(bAfter.queued[0].text, 'queued before failure');
+  failing = false;
+  while (journal.failure) await delay(10);
+  await delay(10);
+  assert.ok(manager.list().every((info) => info.storageError === null));
+
+  // Shutdown race: create() waiting on journal.flush() must never leave an unclosed driver after dispose().
+  let releaseFlush;
+  let launched = 0;
+  let closedDrivers = 0;
+  const racePort = {
+    writeHistory: () => new Promise((resolve) => { releaseFlush = resolve; }),
+    historyPage: async () => ({ turns: [], more: false, bytes: 0 }),
+    historyText: async () => ({ text: '', offset: 0, total: 0, done: true }),
+  };
+  const raceJournal = new TimelineJournal({ port: racePort, intervalMs: 5 });
+  const raceManager = new AgentSessionManager({
+    launch: () => {
+      launched += 1;
+      return {
+        provider: 'pi', capabilities: { resume: true, steer: true, policies: ['read-only'] },
+        alive: true, busy: false, closing: false, sessionId: 'leak', latestTurnKey: null,
+        async open() { return 'leak'; },
+        async startTurn() { return { status: 'accepted' }; },
+        async interrupt() { return false; },
+        async waitForIdle() { return true; },
+        read() { return null; },
+        redactText: (text) => text,
+        async close() { closedDrivers += 1; },
+      };
+    },
+    history: { journal: raceJournal, port: racePort, sessions: [] },
+  });
+  const creating = raceManager.create({ cwd, policy: 'read-only', provider: 'pi' });
+  while (!releaseFlush) await delay(5);
+  const disposing = raceManager.dispose();
+  await delay(15);
+  releaseFlush();
+  await Promise.all([creating, disposing]);
+  assert.equal(launched, closedDrivers, 'no unclosed driver survives dispose()');
+  await raceJournal.close();
+});
+
+test('turn epochs stay accurate across post-start thread binding and same-millisecond /clear', async t => {
+  const fx = await fixture(t);
+  const journal = fx.journal({ intervalMs: 60_000 });
+  // Case 1: /clear turn starts at t=200 before new thread id arrives at t=205.
+  const id1 = 'agent-session-00000000-0000-4000-8000-000000000017';
+  journal.session(directRecord(id1, 100, { cliId: 'claude', providerThreadId: 'claude-1', updatedAt: 100 }));
+  const tl1 = new WorkerTimeline({ workerHandle: id1, cliId: 'claude', model: null, readOnly: false, history: journal.sink(id1) });
+  tl1.setMeta({ providerSessionId: 'claude-1' });
+  tl1.beginTurn({ dispatchId: 'd1', prompt: 'turn 1', startedAt: 110 });
+  tl1.completeTurn({ status: 'completed' });
+  await journal.flush();
+  tl1.setMeta({ providerSessionId: null });
+  tl1.beginTurn({ dispatchId: 'd2', prompt: 'turn 2', startedAt: 200, freshContext: true });
+  journal.session(directRecord(id1, 100, { cliId: 'claude', providerThreadId: 'claude-2', updatedAt: 205 }));
+  tl1.setMeta({ providerSessionId: 'claude-2' });
+  tl1.completeTurn({ status: 'completed' });
+  await journal.flush();
+  assert.deepEqual(
+    fx.inspect((db) => db.prepare('SELECT turn_key, epoch FROM session_turns WHERE session_id=? ORDER BY ordinal').all(id1).map((r) => [r.turn_key, r.epoch])),
+    [['d1#1', 1], ['d2#2', 2]],
+  );
+
+  // Case 2: Turn 1 and /clear + Turn 2 happen in the exact same millisecond (t=1000) in one batch.
+  const id2 = 'agent-session-00000000-0000-4000-8000-000000000018';
+  journal.session(directRecord(id2, 1000, { cliId: 'codex', providerThreadId: 'th-1', updatedAt: 1000 }));
+  const tl2 = new WorkerTimeline({ workerHandle: id2, cliId: 'codex', model: null, readOnly: false, history: journal.sink(id2) });
+  tl2.setMeta({ providerSessionId: 'th-1' });
+  tl2.beginTurn({ dispatchId: 'd1', prompt: 'same ms 1', startedAt: 1000 });
+  tl2.completeTurn({ status: 'completed' });
+  journal.session(directRecord(id2, 1000, { cliId: 'codex', providerThreadId: 'th-2', updatedAt: 1000 }));
+  tl2.setMeta({ providerSessionId: 'th-2' });
+  tl2.beginTurn({ dispatchId: 'd2', prompt: 'same ms 2', startedAt: 1000, freshContext: true });
+  tl2.completeTurn({ status: 'completed' });
+  await journal.flush();
+  assert.deepEqual(
+    fx.inspect((db) => db.prepare('SELECT turn_key, epoch FROM session_turns WHERE session_id=? ORDER BY ordinal').all(id2).map((r) => [r.turn_key, r.epoch])),
+    [['d1#1', 1], ['d2#2', 2]],
+  );
+});
+
+test('closing a session via IPC flushes queued attachment claims before running attachment GC', async t => {
+  const fx = await fixture(t);
+  const attRoot = join(fx.root, 'attachments-ipc');
+  // Long batch window so claim + close stay queued unless IPC flushes before GC.
+  const journal = fx.journal({ intervalMs: 60_000 });
+  const manager = new AgentSessionManager({
+    launch: (_id, _cwd, events) => {
+      const driver = {
+        provider: 'pi', capabilities: { resume: true, steer: true, policies: ['read-only'] },
+        alive: true, busy: false, closing: false, sessionId: 'pi-att', latestTurnKey: null,
+        async open() { return 'pi-att'; },
+        async startTurn({ turnKey }) {
+          setImmediate(() => events.onTurnCompleted(turnKey, { turnId: turnKey, stopReason: 'completed', finalText: 'ok', diff: null, usage: null, error: null }));
+          return { status: 'accepted' };
+        },
+        async interrupt() { return false; },
+        async waitForIdle() { return true; },
+        read() { return null; },
+        redactText: (text) => text,
+        async close() { driver.alive = false; driver.closing = true; },
+      };
+      return driver;
+    },
+    history: { journal, port: fx.history, sessions: [], attachmentKey: (path) => attachmentKey(attRoot, path) },
+  });
+  t.after(() => manager.dispose());
+  const handlers = new Map();
+  const prevHandle = ipcMain.handle;
+  ipcMain.handle = (channel, fn) => { handlers.set(channel, fn); };
+  t.after(() => { ipcMain.handle = prevHandle; });
+  const ipc = registerAgentSessionsIpc(
+    { liveWindow: () => ({ webContents: { id: 1, isDestroyed: () => false, send: () => {} }, isDestroyed: () => false }), getCurrentCwd: () => cwd },
+    manager,
+    { attachmentsDir: () => attRoot, attachmentClaims: fx.history, history: new TimelineHistoryReader(journal, fx.history) },
+  );
+  t.after(() => ipc.dispose());
+  const { id } = await manager.create({ cwd, policy: 'read-only', provider: 'pi' });
+  const file = join(attRoot, id, 'old.png');
+  mkdirSync(join(attRoot, id), { recursive: true });
+  writeFileSync(file, 'png');
+  const twoDaysAgo = new Date(Date.now() - 48 * 60 * 60 * 1000);
+  utimesSync(file, twoDaysAgo, twoDaysAgo);
+  assert.equal((await manager.send(id, { text: 'see image', attachments: [{ type: 'localImage', path: file, name: 'old.png' }] })).status, 'accepted');
+  const closeHandler = handlers.get('agent-sessions:close');
+  assert.ok(closeHandler);
+  const res = await closeHandler({ sender: { id: 1 } }, { id });
+  assert.equal(res.ok, true);
+  // Let the fire-and-forget collect() settle after flushing journal.
+  await delay(100);
+  assert.equal(existsSync(file), true, 'an attachment claimed right before close keeps its 24h post-release grace period');
 });

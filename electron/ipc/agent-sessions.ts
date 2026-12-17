@@ -124,6 +124,10 @@ const WRITE_CHANNELS: ReadonlySet<string> = new Set([
   'rename', 'handoff', 'reclaim', 'goal', 'reload-tools', 'upload-feedback', 'open-history',
   'set-permission', 'approve-auto-review-denial',
 ]);
+/** Bounded local state mutations drained by `stopStateIpc()` on quit (never long-running CLI handshakes). */
+const STATE_WRITE_CHANNELS: ReadonlySet<string> = new Set([
+  'close', 'rename', 'unqueue', 'resume-queue', 'respond', 'answer', 'reclaim', 'set-permission', 'approve-auto-review-denial',
+]);
 
 export function registerAgentSessionsIpc(
   ctx: IpcContext,
@@ -196,10 +200,15 @@ export function registerAgentSessionsIpc(
 
   const collect = () => {
     if (!options.attachmentsDir || !options.attachmentClaims) return;
-    void collectAttachments({
-      root: options.attachmentsDir(), openSessions: new Set(manager.list().map((session) => session.id)),
-      claims: options.attachmentClaims, now: Date.now(),
-    }).catch((error) => console.warn('[agent-sessions] attachment cleanup skipped:', error));
+    void (async () => {
+      // Wait for queued attachment claims and close timestamps to commit; if writes are failing,
+      // skip GC rather than deleting files whose claims have not reached SQLite yet.
+      if (options.history) await options.history.journal.flush();
+      await collectAttachments({
+        root: options.attachmentsDir!(), openSessions: new Set(manager.list().map((session) => session.id)),
+        claims: options.attachmentClaims!, now: Date.now(),
+      });
+    })().catch((error) => console.warn('[agent-sessions] attachment cleanup skipped:', error));
   };
   // Images of sessions that no longer exist (closed, or dropped from history) are removed at start.
   if (options.attachmentClaims) collect();
@@ -218,6 +227,7 @@ export function registerAgentSessionsIpc(
   const secure = <T extends z.ZodTypeAny>(
     channel: string, schema: T, handler: (input: z.infer<T>) => Promise<Record<string, unknown>> | Record<string, unknown>, settings = false,
   ) => handleSecure(`agent-sessions:${channel}`, {
+    stateWrite: STATE_WRITE_CHANNELS.has(channel),
     schema, authorize: settings ? (event) => authorize(event) === true || event.sender.id === settingsWindowSenderId() : authorize,
     authorizeError: 'Sender is not an authorized application window',
     handler: async (input) => {

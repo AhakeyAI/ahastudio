@@ -53,7 +53,7 @@ import { WorkstreamTaskToolCard } from '../workstream/WorkstreamTaskToolCard';
 import { useAgentSession } from './session-context';
 import { useSessionDisclosure } from './session-disclosure-store';
 import { MemoryUpdatedRow } from './MemoryUpdatedRow';
-import { EarlierItemsNote, FullTextLoader } from './timeline-history';
+import { EarlierItemsNote, FullTextLoader, ItemFullTexts } from './timeline-history';
 
 const LONG_PROMPT_CHARS = 1200;
 const LONG_PROMPT_LINES = 16;
@@ -164,7 +164,7 @@ const UserBubble = memo(function UserBubble({
   );
 });
 
-function SettlementBlock({ item }: { item: Item<'settlement'> }) {
+function SettlementBlock({ item, turnKey }: { item: Item<'settlement'>; turnKey?: string }) {
   const [showDiff, setShowDiff] = useState(false);
   const files = useMemo<WorkerTimelineFileChange[]>(
     () =>
@@ -195,6 +195,7 @@ function SettlementBlock({ item }: { item: Item<'settlement'> }) {
             {item.findings.map((finding, i) => <li key={i}>{finding}</li>)}
           </ul>
         )}
+        <ItemFullTexts turnKey={turnKey} item={item} />
       </div>
     );
   }
@@ -219,6 +220,7 @@ function SettlementBlock({ item }: { item: Item<'settlement'> }) {
           )}
         </>
       )}
+      <ItemFullTexts turnKey={turnKey} item={item} />
     </div>
   );
 }
@@ -302,13 +304,22 @@ const TimelineItem = memo(function TimelineItem({
   isAnswer: boolean;
   latestResponseKey: string | null;
 }) {
-  if (item.kind === 'settlement') return <SettlementBlock item={item} />;
+  if (item.kind === 'settlement') return <SettlementBlock item={item} turnKey={turnKey} />;
   if (isWorkstreamTaskToolItem(item)) return <WorkstreamTaskToolCard item={item} />;
   if (isWorkstreamMessageToolItem(item)) return <WorkstreamMessageToolCard item={item} />;
   if (item.kind !== 'message') {
     return <WorkItemRow item={item} turnKey={turnKey} turnRunning={turnRunning} />;
   }
-  if (item.role === 'user') return <UserBubble text={item.text} caption="追加指令" />;
+  if (item.role === 'user') {
+    return (
+      <>
+        <UserBubble text={item.text} caption="追加指令" />
+        {item.status !== 'running' && item.fullText?.text ? (
+          <FullTextLoader turnKey={turnKey} itemId={item.id} field="text" total={item.fullText.text} label="消息" />
+        ) : null}
+      </>
+    );
+  }
   const rowKey = `${turnKey}:${item.id}`;
   return (
     <AssistantMessageRow

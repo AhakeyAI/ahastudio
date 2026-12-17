@@ -68,4 +68,13 @@ node --import ./tests/register-electron-stub.mjs scripts/sqlite-p2-bench.mjs 10 
 
 首屏代价与会话总大小无关。仍需 macOS/Linux、真实 Electron 冒烟中的大会话 UI 滚动、以及 P3 之后 Workstream 完整迁移后的复测。
 
-本地结果（Windows）：`npm run typecheck` 通过；`npm run test:fast` 976 项，970 通过、0 失败、6 跳过；`npm run test:e2e` 7 项全部通过。Renderer 控件（加载更早的记录、加载本轮更早的过程记录、查看完整消息/输出及继续加载、保存失败提示）在本地 Vite 预览（模拟 IPC）中逐项点击验证，未在真实 CLI 会话中验证。
+本地结果（Windows）：`npm run typecheck`、`npx vite build` 通过；`npm run test:fast` 983 项，977 通过、0 失败、6 跳过；`npm run test:e2e` 7 项全部通过；SQLite P0/P1/P2 + 分页模型专项 34/34 在系统 Node 与 Electron 45 内置 Node 24 下均通过。Renderer 控件（加载更早的记录、加载本轮更早的过程记录、查看完整消息/输出及继续加载、保存失败提示）在本地 Vite 预览（模拟 IPC）中逐项点击验证，未在真实 CLI 会话中验证。
+
+## 复核修复记录（第一轮）
+
+- **轮次与过程项稳定排序**：`WorkerTimeline` 为每轮与每个过程项分配单调稳定 `ordinal` 透传至 `TimelineJournal` / `runtime-sessions.ts`（`writeTurn`/`writeItem` 直接入列，`take()` 排序，`restore()` 保留原始顺序），解决同批长文本前置与失败重试导致的轮次/过程项倒序。
+- **`TimelineJournal.close()` 排空与定时器生命周期**：入口先封锁新写入；超时检查同时覆盖队列与在途批次（不再静默 resolve）；保存并清除退避重试定时器，防止关闭后继续写库。
+- **流式完整文本保护**：`codexItemUpdate` 忽略空 `aggregatedOutput`，`WorkerTimeline.replaceFull` 拒绝用短于流式累计长度的完成包覆盖 `session_blobs`；`ShellRowDetail`/`ToolDetail` 在流式运行期不再提前挂载 `FullTextLoader`。
+- **存储失败可见性与拒发闭环**：共享日志写失败时向所有打开的直接会话同步 `storageError` 横幅；`enqueue` / `adopt` / `runGoal` / `compactSession` / `rolloverSession` / `wakeSession` 统一接入 `storageRefusal()`，`drainQueue` 遇到存储失败时暂停队列并保留消息不再丢弃。
+- **退出竞态与附件 GC 排空**：`AgentSessionManager` 在 `create`/`connect`/`adopt` 边界校验 `disposing` 防止退出时泄漏未关闭 driver；`agent-sessions:*` 有界状态写 IPC 接入 `stateWrite: true`；`agent-sessions:close` 触发附件清理前先 `await journal.flush()`（失败则跳过本次 GC）。
+- **分页、完整文本入口与 `epoch` 归属**：最旧单轮超大不再误报 `more: true`；为 `ExploreRow`、`FileEditRow`（含 `files.<n>.diff` 与回退 `ToolDetail` `turnKey`）、`ReasoningRow`、`ApprovalRow`、`PlanBlock`、`SessionNoticeRow`、`SettlementBlock` 和追加用户消息补齐 `FullTextLoader`；`useTimelineHistory` 清理残留滚动锚点并就近显示轮内加载错误；`session_turns.epoch` 优先按轮次绑定的 `(provider, thread_id)` 与 `freshContext` 解析，修复延迟上报线程 ID 及同毫秒 `/clear` 的 epoch 错归。

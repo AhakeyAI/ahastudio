@@ -1,5 +1,6 @@
 import type {
   WorkerTimelineHeader, WorkerTimelineHistorySink, WorkerTimelineItem, WorkerTimelineTextWrite, WorkerTimelineTurn,
+  WorkerTimelineTurnMeta,
 } from '../orchestration/worker-timeline.js';
 
 // Batches durable timeline writes for every conversation and sub-agent timeline. Stateless with
@@ -61,8 +62,13 @@ export interface TimelineAttachmentClaim { path: string; sessionId: string; turn
 
 export interface TimelineHistoryBatch {
   sessions: TimelineSessionRecord[];
-  turns: Array<{ sessionId: string; turn: Record<string, unknown> & { key: string; dispatchId: string; generation: number; status: string; startedAt: number } }>;
-  items: Array<{ sessionId: string; turnKey: string; item: Record<string, unknown> & { id: string; kind: string } }>;
+  turns: Array<{
+    sessionId: string;
+    ordinal?: number;
+    identity?: { cliId: string; threadId: string } | null;
+    turn: Record<string, unknown> & { key: string; dispatchId: string; generation: number; status: string; startedAt: number };
+  }>;
+  items: Array<{ sessionId: string; turnKey: string; ordinal?: number; item: Record<string, unknown> & { id: string; kind: string } }>;
   texts: Array<WorkerTimelineTextWrite & { sessionId: string }>;
   claims: TimelineAttachmentClaim[];
 }
@@ -101,8 +107,21 @@ export interface TimelineJournalStats {
   lastFailure: TimelineJournalFailure | null;
 }
 
-type TurnEntry = { sessionId: string; turn: WorkerTimelineTurn };
-type ItemEntry = { sessionId: string; turnKey: string; item: WorkerTimelineItem; turn: WorkerTimelineTurn };
+type TurnEntry = {
+  sessionId: string;
+  turn: WorkerTimelineTurn;
+  ordinal?: number;
+  identity?: { cliId: string; threadId: string } | null;
+};
+type ItemEntry = {
+  sessionId: string;
+  turnKey: string;
+  item: WorkerTimelineItem;
+  turn: WorkerTimelineTurn;
+  ordinal?: number;
+  turnOrdinal?: number;
+  turnIdentity?: { cliId: string; threadId: string } | null;
+};
 type TextEntry = WorkerTimelineTextWrite & { sessionId: string };
 
 const textBytes = (write: WorkerTimelineTextWrite) => write.chunks.reduce((sum, chunk) => sum + chunk.length * 2, 64);
@@ -128,10 +147,13 @@ export class TimelineJournal {
   private claims: TimelineAttachmentClaim[] = [];
   private textBytes = 0;
   private timer: ReturnType<typeof setTimeout> | null = null;
+  private retryTimer: ReturnType<typeof setTimeout> | null = null;
   private inflight: Promise<void> | null = null;
+  private inflightCount = 0;
   private failing: TimelineJournalFailure | null = null;
   private attempt = 0;
   private closed = false;
+  private stopped = false;
   private readonly waiters: Array<{ resolve: () => void; reject: (error: Error) => void }> = [];
   private readonly failureListeners = new Set<(failure: TimelineJournalFailure) => void>();
   private readonly recoveredListeners = new Set<(sessionIds: string[]) => void>();
@@ -163,15 +185,31 @@ export class TimelineJournal {
   /** A sink for one timeline; `meta` keeps its session row current (CLI and provider thread). */
   sink(sessionId: string, meta?: (header: WorkerTimelineHeader) => void): WorkerTimelineHistorySink {
     return {
-      turn: (turn) => {
+      turn: (turn, turnMeta?: WorkerTimelineTurnMeta) => {
         if (this.closed) return;
-        this.turns.set(`${sessionId}\u0000${turn.key}`, { sessionId, turn });
+        const key = `${sessionId}\u0000${turn.key}`;
+        const prev = this.turns.get(key);
+        this.turns.set(key, {
+          sessionId, turn,
+          ordinal: turnMeta?.ordinal ?? prev?.ordinal,
+          identity: turnMeta && 'identity' in turnMeta ? turnMeta.identity : prev?.identity,
+        });
         this.schedule();
       },
-      item: (turn, item) => {
+      item: (turn, item, ordinal?: number, turnMeta?: WorkerTimelineTurnMeta) => {
         if (this.closed) return;
-        this.turns.set(`${sessionId}\u0000${turn.key}`, { sessionId, turn });
-        this.items.set(`${sessionId}\u0000${turn.key}\u0000${item.id}`, { sessionId, turnKey: turn.key, item, turn });
+        const tKey = `${sessionId}\u0000${turn.key}`;
+        const prevTurn = this.turns.get(tKey);
+        const turnOrdinal = turnMeta?.ordinal ?? prevTurn?.ordinal;
+        const turnIdentity = turnMeta && 'identity' in turnMeta ? turnMeta.identity : prevTurn?.identity;
+        this.turns.set(tKey, { sessionId, turn, ordinal: turnOrdinal, identity: turnIdentity });
+        const iKey = `${sessionId}\u0000${turn.key}\u0000${item.id}`;
+        const prevItem = this.items.get(iKey);
+        this.items.set(iKey, {
+          sessionId, turnKey: turn.key, item, turn,
+          ordinal: ordinal ?? prevItem?.ordinal,
+          turnOrdinal, turnIdentity,
+        });
         this.schedule();
       },
       text: (write) => {
@@ -204,6 +242,9 @@ export class TimelineJournal {
   /** Resolves once everything queued before the call is committed; rejects while writes keep failing. */
   flush(): Promise<void> {
     if (!this.entryCount() && !this.inflight) return Promise.resolve();
+    if (this.stopped) {
+      return Promise.reject(Object.assign(new Error(this.failing?.message ?? '会话记录已关闭'), { code: this.failing?.code ?? 'CLOSED' }));
+    }
     return new Promise((resolve, reject) => {
       this.waiters.push({ resolve, reject });
       this.schedule(true);
@@ -215,21 +256,36 @@ export class TimelineJournal {
    * queue cannot be written before `timeoutMs`, naming how much stayed unsaved.
    */
   async close(timeoutMs = 5_000): Promise<void> {
+    this.closed = true;
     const deadline = this.now() + timeoutMs;
     while (this.entryCount() || this.inflight) {
-      if (this.now() > deadline) break;
+      const remaining = deadline - this.now();
+      if (remaining <= 0) break;
+      let timer: ReturnType<typeof setTimeout> | null = null;
       try {
-        await Promise.race([this.flush(), new Promise((resolve) => setTimeout(resolve, Math.max(0, deadline - this.now())).unref?.())]);
+        await Promise.race([
+          this.flush(),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, remaining);
+          }),
+        ]);
       } catch {
-        await new Promise((resolve) => setTimeout(resolve, Math.min(250, Math.max(0, deadline - this.now()))));
+        const retryLeft = deadline - this.now();
+        if (retryLeft <= 0) break;
+        await new Promise((resolve) => setTimeout(resolve, Math.min(250, retryLeft)));
+      } finally {
+        if (timer) clearTimeout(timer);
       }
     }
-    this.closed = true;
+    this.stopped = true;
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
-    const left = this.entryCount();
-    if (left) {
-      const error = Object.assign(new Error(`会话记录有 ${left} 项未能保存：${this.failing?.message ?? '写入超时'}`), { code: this.failing?.code ?? 'CLOSE_TIMEOUT' });
+    if (this.retryTimer) clearTimeout(this.retryTimer);
+    this.retryTimer = null;
+    const left = this.entryCount() + (this.inflight ? this.inflightCount : 0);
+    if (left || this.inflight) {
+      const count = Math.max(1, left);
+      const error = Object.assign(new Error(`会话记录有 ${count} 项未能保存：${this.failing?.message ?? '写入超时'}`), { code: this.failing?.code ?? 'CLOSE_TIMEOUT' });
       for (const waiter of this.waiters.splice(0)) waiter.reject(error);
       throw error;
     }
@@ -242,11 +298,13 @@ export class TimelineJournal {
   private schedule(urgent = false): void {
     const bytes = this.textBytes;
     this.stat.peakPendingBytes = Math.max(this.stat.peakPendingBytes, bytes);
-    if (this.inflight) return;
+    if (this.stopped || this.inflight) return;
     if (this.failing && !urgent) return;
     if (urgent || this.entryCount() >= this.maxEntries || bytes >= this.maxBytes) {
       if (this.timer) clearTimeout(this.timer);
       this.timer = null;
+      if (this.retryTimer) clearTimeout(this.retryTimer);
+      this.retryTimer = null;
       queueMicrotask(() => this.run());
       return;
     }
@@ -293,43 +351,69 @@ export class TimelineJournal {
       items.set(key, entry);
       this.items.delete(key);
       const turnKey = `${entry.sessionId}\u0000${entry.turnKey}`;
-      if (!turns.has(turnKey)) turns.set(turnKey, this.turns.get(turnKey) ?? { sessionId: entry.sessionId, turn: entry.turn });
+      if (!turns.has(turnKey)) {
+        turns.set(turnKey, this.turns.get(turnKey) ?? {
+          sessionId: entry.sessionId, turn: entry.turn, ordinal: entry.turnOrdinal, identity: entry.turnIdentity,
+        });
+      }
       this.turns.delete(turnKey);
     }
+    // Keep turns and items in monotonic order even when `texts` pulled a later turn ahead.
+    const orderedTurns = [...turns.values()].sort((a, b) =>
+      a.sessionId !== b.sessionId ? 0 : (a.ordinal ?? a.turn.generation) - (b.ordinal ?? b.turn.generation));
+    const orderedItems = [...items.values()].sort((a, b) =>
+      a.sessionId !== b.sessionId || a.turnKey !== b.turnKey ? 0 : (a.ordinal ?? Number.MAX_SAFE_INTEGER) - (b.ordinal ?? Number.MAX_SAFE_INTEGER));
     // A text write needs its turn row, which may already be committed or arrive in this batch.
-    const sessionIds = new Set<string>([...sessions.keys(), ...[...turns.values()].map((e) => e.sessionId), ...texts.map((t) => t.sessionId), ...claims.map((c) => c.sessionId)]);
+    const sessionIds = new Set<string>([...sessions.keys(), ...orderedTurns.map((e) => e.sessionId), ...texts.map((t) => t.sessionId), ...claims.map((c) => c.sessionId)]);
     const batch: TimelineHistoryBatch = {
       sessions: [...sessions.values()],
-      turns: [...turns.values()].map(({ sessionId, turn }) => {
+      turns: orderedTurns.map(({ sessionId, turn, ordinal, identity }) => {
         const { items: _items, ...header } = turn;
-        return { sessionId, turn: structuredClone(header) as TimelineHistoryBatch['turns'][number]['turn'] };
+        return {
+          sessionId,
+          ...(ordinal !== undefined ? { ordinal } : {}),
+          ...(identity !== undefined ? { identity } : {}),
+          turn: structuredClone(header) as TimelineHistoryBatch['turns'][number]['turn'],
+        };
       }),
-      items: [...items.values()].map(({ sessionId, turnKey, item }) => ({ sessionId, turnKey, item: structuredClone(item) as unknown as TimelineHistoryBatch['items'][number]['item'] })),
+      items: orderedItems.map(({ sessionId, turnKey, item, ordinal }) => ({
+        sessionId, turnKey,
+        ...(ordinal !== undefined ? { ordinal } : {}),
+        item: structuredClone(item) as unknown as TimelineHistoryBatch['items'][number]['item'],
+      })),
       texts,
       claims,
     };
     return { batch, sessionIds, parts: { sessions, turns, items, texts, claims } };
   }
 
-  /** Merges a failed batch back under anything queued after it (newer states win; texts keep order). */
+  /** Merges a failed batch back under anything queued after it (newer states win; arrival order kept). */
   private restore(parts: ReturnType<TimelineJournal['take']>['parts']): void {
     for (const [key, value] of parts.sessions) {
       const newer = this.sessions.get(key);
       this.sessions.set(key, newer ? mergeSessionRecords(value, newer) : value);
     }
-    for (const [key, value] of parts.turns) if (!this.turns.has(key)) this.turns.set(key, value);
-    for (const [key, value] of parts.items) if (!this.items.has(key)) this.items.set(key, value);
+    const mergedTurns = new Map<string, TurnEntry>();
+    for (const [key, value] of parts.turns) mergedTurns.set(key, this.turns.get(key) ?? value);
+    for (const [key, value] of this.turns) if (!mergedTurns.has(key)) mergedTurns.set(key, value);
+    this.turns = mergedTurns;
+    const mergedItems = new Map<string, ItemEntry>();
+    for (const [key, value] of parts.items) mergedItems.set(key, this.items.get(key) ?? value);
+    for (const [key, value] of this.items) if (!mergedItems.has(key)) mergedItems.set(key, value);
+    this.items = mergedItems;
     this.texts = [...parts.texts, ...this.texts];
     for (const write of parts.texts) this.textBytes += textBytes(write);
     this.claims = [...parts.claims, ...this.claims];
   }
 
   private run(): void {
+    if (this.stopped) return;
     if (this.inflight || !this.entryCount()) {
       if (!this.inflight && !this.entryCount()) this.settleWaiters();
       return;
     }
     const { batch, sessionIds, parts } = this.take();
+    this.inflightCount = parts.sessions.size + parts.turns.size + parts.items.size + parts.texts.length + parts.claims.length;
     this.inflight = this.port.writeHistory(batch).then(() => {
       this.stat.batches++;
       if (this.failing) {
@@ -352,13 +436,19 @@ export class TimelineJournal {
       }
       const failedError = Object.assign(new Error(failure.message), { code: failure.code });
       for (const waiter of this.waiters.splice(0)) waiter.reject(failedError);
-      if (!this.closed) {
+      if (!this.stopped) {
+        if (this.retryTimer) clearTimeout(this.retryTimer);
         const delay = this.options.retryDelayMs?.(this.attempt) ?? Math.min(30_000, 500 * 2 ** Math.min(6, this.attempt - 1));
-        setTimeout(() => this.schedule(true), delay).unref?.();
+        this.retryTimer = setTimeout(() => {
+          this.retryTimer = null;
+          this.schedule(true);
+        }, delay);
+        this.retryTimer.unref?.();
       }
     }).finally(() => {
       this.inflight = null;
-      if (this.failing) return;
+      this.inflightCount = 0;
+      if (this.stopped || this.failing) return;
       if (this.entryCount()) this.schedule(this.waiters.length > 0 || this.entryCount() >= this.maxEntries || this.textBytes >= this.maxBytes);
       else this.settleWaiters();
     });
@@ -445,8 +535,8 @@ export class DurableTimelines extends TimelineHistoryReader {
     return {
       history: {
         ...sink,
-        turn: (turn) => { this.saw(owner.id, turn.generation); sink.turn(turn); },
-        item: (turn, item) => { this.saw(owner.id, turn.generation); sink.item(turn, item); },
+        turn: (turn, turnMeta) => { this.saw(owner.id, turn.generation); sink.turn(turn, turnMeta); },
+        item: (turn, item, ordinal, turnMeta) => { this.saw(owner.id, turn.generation); sink.item(turn, item, ordinal, turnMeta); },
       },
       ...(generation !== undefined ? { generationBase: generation, olderHistory: true } : {}),
     };

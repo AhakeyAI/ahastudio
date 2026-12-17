@@ -17,8 +17,22 @@ export interface HistorySessionWrite {
   /** Session metadata; null keeps the stored payload (sub-agent timelines carry none). */
   payload: Json | null;
 }
-export interface HistoryTurnWrite { sessionId: string; turn: Json & { key: string; dispatchId: string; generation: number; status: string; startedAt: number } }
-export interface HistoryItemWrite { sessionId: string; turnKey: string; item: Json & { id: string; kind: string } }
+export interface HistoryTurnIdentity { cliId: string; threadId: string }
+export interface HistoryTurnWrite {
+  sessionId: string;
+  /** Monotonic per-session ordinal from the producer so out-of-order batches never invert turns. */
+  ordinal?: number;
+  /** Provider thread bound to this turn when known (avoids timestamp ambiguity on /clear or handoff). */
+  identity?: HistoryTurnIdentity | null;
+  turn: Json & { key: string; dispatchId: string; generation: number; status: string; startedAt: number };
+}
+export interface HistoryItemWrite {
+  sessionId: string;
+  turnKey: string;
+  /** Zero-based arrival ordinal within the turn so retries never invert items or break `itemsBefore`. */
+  ordinal?: number;
+  item: Json & { id: string; kind: string };
+}
 /** Chunks `start..start+chunks.length` of one field's full text; `truncate` drops any later chunk. */
 export interface HistoryTextWrite {
   sessionId: string; turnKey: string; itemId: string; field: string;
@@ -135,29 +149,64 @@ export function historyRepository(db: DatabaseSync) {
     }
   }
 
-  function writeTurn({ sessionId, turn }: HistoryTurnWrite) {
+  function resolveTurnEpoch(sessionId: string, turn: HistoryTurnWrite['turn'], identity?: HistoryTurnIdentity | null): number {
+    if (identity) {
+      // Exact identity first: prefer the latest binding at/before turn start (handles A -> B -> A),
+      // else the matching binding even if the driver reported its thread id after the turn started.
+      const atStart = sql(`SELECT MAX(epoch) AS epoch FROM agent_provider_identities
+        WHERE session_id=? AND provider=? AND thread_id=? AND bound_at<=?`).get(sessionId, identity.cliId, identity.threadId, turn.startedAt);
+      if (atStart?.epoch !== null && atStart?.epoch !== undefined) return int(atStart.epoch);
+      const anyMatch = sql(`SELECT MAX(epoch) AS epoch FROM agent_provider_identities
+        WHERE session_id=? AND provider=? AND thread_id=?`).get(sessionId, identity.cliId, identity.threadId);
+      if (anyMatch?.epoch !== null && anyMatch?.epoch !== undefined) return int(anyMatch.epoch);
+    }
+    if (turn.freshContext === true) {
+      // A `/clear` or rollover turn belongs to the new thread bound at or after it began, never the old one.
+      const fresh = sql('SELECT MIN(epoch) AS epoch FROM agent_provider_identities WHERE session_id=? AND bound_at>=?').get(sessionId, turn.startedAt);
+      return fresh?.epoch !== null && fresh?.epoch !== undefined ? int(fresh.epoch) : 0;
+    }
+    const at = sql('SELECT MAX(epoch) AS epoch FROM agent_provider_identities WHERE session_id=? AND bound_at<=?').get(sessionId, turn.startedAt);
+    if (at?.epoch !== null && at?.epoch !== undefined) return int(at.epoch);
+    const first = sql('SELECT MIN(epoch) AS epoch FROM agent_provider_identities WHERE session_id=?').get(sessionId);
+    return int(first?.epoch);
+  }
+
+  function writeTurn({ sessionId, turn, ordinal, identity }: HistoryTurnWrite) {
     if (!TURN_STATUSES.includes(turn.status)) invalid('Invalid turn status');
+    if (ordinal !== undefined && (!Number.isSafeInteger(ordinal) || ordinal < 0)) invalid('Invalid turn ordinal');
     const { items: _items, ...header } = turn as Json;
-    // The turn's epoch is the provider thread bound when it started; a turn that started before
-    // any thread was known (Claude reports its session with the first turn) belongs to the first.
+    const epoch = resolveTurnEpoch(sessionId, turn, identity);
+    const existing = sql('SELECT epoch FROM session_turns WHERE session_id=? AND turn_key=?').get(sessionId, turn.key);
+    if (existing) {
+      // Keep a confirmed non-zero epoch unless an explicit identity (or initial 0 -> >0 backfill) updates it.
+      const nextEpoch = epoch > 0 && (int(existing.epoch) === 0 || Boolean(identity)) ? epoch : int(existing.epoch);
+      sql('UPDATE session_turns SET epoch=?,turn_id=?,status=?,completed_at=?,header=? WHERE session_id=? AND turn_key=?')
+        .run(nextEpoch, (turn.turnId as string | null) ?? null, turn.status, (turn.completedAt as number | null) ?? null,
+          JSON.stringify(header), sessionId, turn.key);
+      return;
+    }
+    const turnOrdinal = ordinal ?? int(sql('SELECT COALESCE(MAX(ordinal),-1)+1 AS n FROM session_turns WHERE session_id=?').get(sessionId)?.n);
     sql(`INSERT INTO session_turns(session_id,turn_key,ordinal,epoch,dispatch_id,turn_id,generation,status,started_at,completed_at,header)
-      VALUES (?1,?2,(SELECT COALESCE(MAX(ordinal),-1)+1 FROM session_turns WHERE session_id=?1),
-        COALESCE((SELECT MAX(epoch) FROM agent_provider_identities WHERE session_id=?1 AND bound_at<=?7),
-          (SELECT MIN(epoch) FROM agent_provider_identities WHERE session_id=?1), 0),?3,?4,?5,?6,?7,?8,?9)
-      ON CONFLICT(session_id,turn_key) DO UPDATE SET epoch=excluded.epoch,turn_id=excluded.turn_id,status=excluded.status,
-        completed_at=excluded.completed_at,header=excluded.header`)
-      .run(sessionId, turn.key, turn.dispatchId, (turn.turnId as string | null) ?? null, turn.generation, turn.status,
+      VALUES (?,?,?,?,?,?,?,?,?,?,?)`)
+      .run(sessionId, turn.key, turnOrdinal, epoch, turn.dispatchId, (turn.turnId as string | null) ?? null, turn.generation, turn.status,
         turn.startedAt, (turn.completedAt as number | null) ?? null, JSON.stringify(header));
   }
 
-  function writeItem({ sessionId, turnKey, item }: HistoryItemWrite) {
+  function writeItem({ sessionId, turnKey, item, ordinal }: HistoryItemWrite) {
+    if (ordinal !== undefined && (!Number.isSafeInteger(ordinal) || ordinal < 0)) invalid('Invalid item ordinal');
     const payload = JSON.stringify(item);
     const status = typeof item.status === 'string' ? item.status : null;
+    const bytes = Buffer.byteLength(payload);
+    const existing = sql('SELECT 1 FROM session_items WHERE session_id=? AND turn_key=? AND item_id=?').get(sessionId, turnKey, item.id);
+    if (existing) {
+      sql('UPDATE session_items SET kind=?,status=?,bytes=?,payload=? WHERE session_id=? AND turn_key=? AND item_id=?')
+        .run(item.kind, status, bytes, payload, sessionId, turnKey, item.id);
+      return;
+    }
+    const itemOrdinal = ordinal ?? int(sql('SELECT COALESCE(MAX(ordinal),-1)+1 AS n FROM session_items WHERE session_id=? AND turn_key=?').get(sessionId, turnKey)?.n);
     sql(`INSERT INTO session_items(session_id,turn_key,item_id,ordinal,kind,status,bytes,payload)
-      VALUES (?1,?2,?3,(SELECT COALESCE(MAX(ordinal),-1)+1 FROM session_items WHERE session_id=?1 AND turn_key=?2),?4,?5,?6,?7)
-      ON CONFLICT(session_id,turn_key,item_id) DO UPDATE SET kind=excluded.kind,status=excluded.status,
-        bytes=excluded.bytes,payload=excluded.payload`)
-      .run(sessionId, turnKey, item.id, item.kind, status, Buffer.byteLength(payload), payload);
+      VALUES (?,?,?,?,?,?,?,?)`)
+      .run(sessionId, turnKey, item.id, itemOrdinal, item.kind, status, bytes, payload);
   }
 
   function writeText(t: HistoryTextWrite) {
@@ -271,7 +320,7 @@ export function historyRepository(db: DatabaseSync) {
         if (turns.length && read.partial) { more = true; break; }
         turns.push(read.turn);
         bytes += read.bytes;
-        if (read.partial) { more = true; break; }
+        if (read.partial) { more = index + 1 < rows.length; break; }
       }
       return { turns: turns.reverse(), more, bytes };
     },

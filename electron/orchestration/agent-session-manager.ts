@@ -428,6 +428,7 @@ export class AgentSessionManager {
       providerSessionId: null, status: 'starting', error: null, pendingQuestions: [],
       queued: [], queuePaused: false, goal: null, contextUsage: null, createdAt: this.now(),
     };
+    if (this.disposing) throw new Error('应用正在退出');
     this.refuseWithoutStorage();
     const session = this.track(info);
     session.brainPending = 'first';
@@ -442,6 +443,7 @@ export class AgentSessionManager {
         this.notifySessions();
         throw new Error(`会话记录无法保存：${error instanceof Error ? error.message : String(error)}`);
       }
+      if (this.disposing) return structuredClone(info);
     }
     await this.connect(session);
     return structuredClone(info);
@@ -459,6 +461,8 @@ export class AgentSessionManager {
   }): AgentSessionInfo {
     const open = [...this.sessions.values()].find((session) => session.info.providerSessionId === input.providerSessionId);
     if (open) return structuredClone(open.info);
+    if (this.disposing) throw new Error('应用正在退出');
+    this.refuseWithoutStorage();
     const id = `agent-session-${randomUUID()}`;
     const info: AgentSessionInfo = {
       id, provider: 'codex', capabilities: driverCapabilities('codex'), handoff: null, title: input.title.trim(), cwd: input.cwd,
@@ -480,6 +484,7 @@ export class AgentSessionManager {
    * session was suspended or its process died. A session takes one turn at a time.
    */
   async send(id: string, input: MessageInput): Promise<TurnDelivery> {
+    if (this.disposing) return { status: 'not_accepted', reason: '应用正在退出' };
     const session = this.sessions.get(id);
     const text = input.text.trim();
     const submittedAt = input.submittedAt ?? this.now();
@@ -616,9 +621,12 @@ export class AgentSessionManager {
    * instead, so a turn that just ended does not strand it; a paused queue stays where it is.
    */
   async enqueue(id: string, input: MessageInput): Promise<{ ok: true; queued: boolean } | { ok: false; error: string }> {
+    if (this.disposing) return { ok: false, error: '应用正在退出' };
     const session = this.sessions.get(id);
     if (!session) return { ok: false, error: '会话不存在' };
     if (session.toolReloading) return { ok: false, error: '正在重读工具配置，请稍后发送；消息尚未加入队列' };
+    const unsaved = this.storageRefusal();
+    if (unsaved) return { ok: false, error: unsaved };
     const text = input.text.trim();
     if (!text && !input.attachments?.length) return { ok: false, error: '消息是空的' };
     const { info } = session;
@@ -796,13 +804,20 @@ export class AgentSessionManager {
     if (info.queuePaused || !info.queued.length || this.disposing) return false;
     const idle = info.status === 'idle' && Boolean(session.driver?.alive) && !session.driver?.busy && session.requests.size === 0;
     if (!idle && !this.resumable(session)) return false;
+    const unsaved = this.storageRefusal();
+    if (unsaved) {
+      info.queuePaused = true;
+      info.error = unsaved;
+      this.sessionsChanged();
+      return false;
+    }
     const next = info.queued.shift()!;
     this.sessionsChanged();
     const { id: _id, queuedAt, ...message } = next;
     // send() moves the status off idle before its first await, so nothing else takes this turn.
     void this.send(info.id, { ...message, submittedAt: queuedAt }).then((delivery) => {
       if (delivery.status === 'accepted' || !this.sessions.has(info.id)) return;
-      if (delivery.status === 'not_accepted' && delivery.reason === PERMISSION_CHANGED_BEFORE_SEND) {
+      if (delivery.status === 'not_accepted' && (delivery.reason === PERMISSION_CHANGED_BEFORE_SEND || Boolean(this.storageRefusal()))) {
         info.queued.unshift(next);
         info.error = delivery.reason;
       }
@@ -1062,6 +1077,8 @@ export class AgentSessionManager {
         return { ok: true, goal, message: '已暂停目标推进' };
       }
       if (action.type === 'resume') {
+        const unsaved = this.storageRefusal();
+        if (unsaved) return { ok: false, error: unsaved };
         const current = await driver.getGoal();
         if (!current) {
           info.goal = null;
@@ -1078,6 +1095,8 @@ export class AgentSessionManager {
         if (delivery.status !== 'accepted') return { ok: false, error: delivery.reason };
         return { ok: true, goal: info.goal, message: '已继续推进目标' };
       }
+      const unsaved = this.storageRefusal();
+      if (unsaved) return { ok: false, error: unsaved };
       if (info.status === 'running' || driver.busy) {
         return { ok: false, error: '请等本轮结束后再设定新目标' };
       }
@@ -1206,6 +1225,8 @@ export class AgentSessionManager {
    * thread first). Never counts as the person's message.
    */
   async compactSession(id: string): Promise<TurnDelivery> {
+    const unsaved = this.storageRefusal();
+    if (unsaved) return { status: 'not_accepted', reason: unsaved };
     const session = this.sessions.get(id);
     if (!session) return { status: 'not_accepted', reason: '会话不存在' };
     const { info } = session;
@@ -1238,6 +1259,8 @@ export class AgentSessionManager {
    * thread cannot start, the old thread stays resumable. Never counts as the person's message.
    */
   async rolloverSession(id: string, prompt: string, options: { displayPrompt?: string } = {}): Promise<TurnDelivery> {
+    const unsaved = this.storageRefusal();
+    if (unsaved) return { status: 'not_accepted', reason: unsaved };
     const session = this.sessions.get(id);
     const text = prompt.trim();
     if (!session) return { status: 'not_accepted', reason: '会话不存在' };
@@ -1297,6 +1320,8 @@ export class AgentSessionManager {
    * is resumed onto its own conversation first. Never counts as the person's message.
    */
   async wakeSession(id: string, prompt: string): Promise<TurnDelivery> {
+    const unsaved = this.storageRefusal();
+    if (unsaved) return { status: 'not_accepted', reason: unsaved };
     const session = this.sessions.get(id);
     const text = prompt.trim();
     if (!session || !text) return { status: 'not_accepted', reason: 'Nothing to deliver' };
@@ -1677,6 +1702,7 @@ export class AgentSessionManager {
    * that never took a turn cannot be rejoined, so it is replaced by a new one.
    */
   private async connect(session: Session, resume = false, explicitEffort = false): Promise<void> {
+    if (this.disposing) return;
     const { info, timeline } = session;
     const rejoin = resume && Boolean(info.providerSessionId) && session.hasTurns;
     info.status = 'starting';
@@ -1699,7 +1725,7 @@ export class AgentSessionManager {
           : undefined;
       const events = this.eventsFor(session, generation);
       session.events = events;
-      session.driver = this.deps.launch(info.id, info.cwd, events, {
+      const driver = this.deps.launch(info.id, info.cwd, events, {
         policy: info.policy, permission: { ...info.permission }, executionScope: 'direct', provider: info.provider,
         ...(developerInstructions ? { developerInstructions } : {}),
         ...(workstreamId ? { workstreamId } : {}),
@@ -1708,19 +1734,26 @@ export class AgentSessionManager {
         ...(brainMcp ? { brainMcp: true } : {}),
         ...(rejoin && info.providerSessionId ? { resumeSessionId: info.providerSessionId } : {}),
       });
+      session.driver = driver;
       session.launchedPolicy = info.policy;
       session.launchedSwarmMcp = Boolean(swarmId) || lobby;
       session.launchedBrainMcp = brainMcp;
       session.launchedWorkstreamId = workstreamId;
-      info.provider = session.driver.provider;
-      info.providerSessionId = await session.driver.open({
+      info.provider = driver.provider;
+      const openedId = await driver.open({
         cwd: info.cwd, model: info.model, policy: info.policy, permission: { ...info.permission }, executionScope: 'direct',
         network: info.network,
         ...(rejoin ? { effort: info.effort, restoreSavedEffort: !explicitEffort } : info.effort ? { effort: info.effort } : {}),
         ...(developerInstructions ? { developerInstructions } : {}),
         ...(rejoin && info.providerSessionId ? { resumeSessionId: info.providerSessionId } : {}),
       });
-      if (!session.driver.alive) throw new Error(info.error ?? 'The agent closed while starting');
+      if (this.disposing || session.driver !== driver || session.generation !== generation) {
+        await driver.close(true).catch(() => {});
+        if (session.driver === driver) session.driver = null;
+        return;
+      }
+      info.providerSessionId = openedId;
+      if (!driver.alive) throw new Error(info.error ?? 'The agent closed while starting');
       if (!rejoin && session.generation === generation) {
         this.deps.brainPrompt?.reset?.(info.id);
         info.brainContext = null;
@@ -1740,6 +1773,10 @@ export class AgentSessionManager {
       timeline.setMeta({ alive: true, providerSessionId: info.providerSessionId });
       void this.syncName(session);
     } catch (error) {
+      if (this.disposing) {
+        await session.driver?.close(true).catch(() => {});
+        return;
+      }
       const reason = error instanceof Error ? error.message : String(error);
       info.status = 'failed';
       info.error = rejoin ? `无法恢复会话：${reason}` : reason;
@@ -2078,21 +2115,22 @@ export class AgentSessionManager {
   }
 
   private storageFailed(failure: TimelineJournalFailure): void {
+    // The shared journal blocks new durable writes across every direct conversation until recovery,
+    // so every open conversation shows the banner rather than refusing sends without explanation.
     let changed = false;
-    for (const id of failure.sessionIds) {
-      const session = this.sessions.get(id);
-      if (!session) continue;
+    for (const session of this.sessions.values()) {
+      if (session.info.status === 'closed') continue;
       session.info.storageError = { code: failure.code, message: failure.message, at: failure.at };
       changed = true;
     }
     if (changed) this.notifySessions();
   }
 
-  private storageRecovered(ids: string[]): void {
+  private storageRecovered(_ids: string[]): void {
+    if (this.journal?.failure) return;
     let changed = false;
     for (const session of this.sessions.values()) {
       if (!session.info.storageError) continue;
-      if (!ids.includes(session.info.id) && this.journal?.failure) continue;
       session.info.storageError = null;
       changed = true;
     }

@@ -457,14 +457,21 @@ export interface WorkerTimelineTextWrite {
   truncate: boolean;
 }
 
+export interface WorkerTimelineTurnMeta {
+  /** Monotonic per-session ordinal so out-of-order batches or retries never invert turns. */
+  ordinal?: number;
+  /** Provider thread bound to this turn when known, for exact epoch attribution. */
+  identity?: { cliId: string; threadId: string } | null;
+}
+
 /**
  * Durable history of a timeline. It receives every change before live caps and eviction apply to
  * what it keeps: turn and item states (live references; the sink copies them when it writes) and
  * the full redacted text of fields that outgrow their live cap.
  */
 export interface WorkerTimelineHistorySink {
-  turn(turn: WorkerTimelineTurn): void;
-  item(turn: WorkerTimelineTurn, item: WorkerTimelineItem): void;
+  turn(turn: WorkerTimelineTurn, meta?: WorkerTimelineTurnMeta): void;
+  item(turn: WorkerTimelineTurn, item: WorkerTimelineItem, ordinal?: number, turnMeta?: WorkerTimelineTurnMeta): void;
   text(write: WorkerTimelineTextWrite): void;
   meta?(header: WorkerTimelineHeader): void;
   /** A turn ended: what it buffered should reach storage without waiting for the batch timer. */
@@ -532,6 +539,10 @@ export class WorkerTimeline {
   private readonly onPatch?: (change: WorkerTimelineChange) => void;
   private readonly history?: WorkerTimelineHistorySink;
   private readonly streams = new Map<string, FullStream>();
+  private readonly turnOrdinals = new Map<string, number>();
+  private readonly turnIdentities = new Map<string, { cliId: string; threadId: string }>();
+  private readonly itemOrdinals = new Map<string, { next: number; byId: Map<string, number> }>();
+  private nextTurnOrdinal = 0;
   private generation = 0;
   private noticeSeq = 0;
 
@@ -553,11 +564,13 @@ export class WorkerTimeline {
     this.onPatch = options.onPatch;
     this.history = options.history;
     this.generation = Math.max(0, options.generationBase ?? 0);
+    this.nextTurnOrdinal = this.generation;
     if (options.initial) {
       this.restore(options.initial);
       if (this.history) for (const turn of this.turns) {
-        this.history.turn(turn);
-        for (const item of turn.items) this.history.item(turn, item);
+        const meta = this.turnMeta(turn.key);
+        this.history.turn(turn, meta);
+        for (const item of turn.items) this.history.item(turn, item, this.itemOrdinal(turn.key, item.id), meta);
       }
     }
   }
@@ -580,8 +593,16 @@ export class WorkerTimeline {
     if (initial.policy !== undefined && this.header.policy === undefined) this.header.policy = initial.policy;
     if (initial.network !== undefined && this.header.network === undefined) this.header.network = initial.network;
     for (const turn of structuredClone(initial.turns)) {
-      this.turns.push(WorkerTimeline.settleRestored(turn));
-      this.generation = Math.max(this.generation, turn.generation);
+      const settled = WorkerTimeline.settleRestored(turn);
+      this.turns.push(settled);
+      this.generation = Math.max(this.generation, settled.generation);
+      const ord = Math.max(this.nextTurnOrdinal + 1, settled.generation);
+      this.nextTurnOrdinal = ord;
+      this.turnOrdinals.set(settled.key, ord);
+      if (this.header.providerSessionId) {
+        this.turnIdentities.set(settled.key, { cliId: this.header.cliId, threadId: this.header.providerSessionId });
+      }
+      this.seedItemOrdinals(settled);
     }
   }
 
@@ -593,14 +614,45 @@ export class WorkerTimeline {
     const known = new Set(this.turns.map((turn) => turn.key));
     const older = structuredClone(turns.filter((turn) => !known.has(turn.key))).map((turn) => WorkerTimeline.settleRestored(turn));
     this.turns.unshift(...older);
-    for (const turn of older) this.generation = Math.max(this.generation, turn.generation);
+    for (const turn of older) {
+      this.generation = Math.max(this.generation, turn.generation);
+      this.nextTurnOrdinal = Math.max(this.nextTurnOrdinal, turn.generation);
+      this.seedItemOrdinals(turn);
+    }
     while (this.turns.length > TIMELINE_LIMITS.maxTurns) {
-      this.turns.shift();
+      this.forgetTurn(this.turns.shift());
       more = true;
     }
     if (more) this.header.olderHistory = true;
     else delete this.header.olderHistory;
     this.changed(null, null);
+  }
+
+  private seedItemOrdinals(turn: WorkerTimelineTurn): void {
+    const base = turn.itemsBefore ?? 0;
+    const byId = new Map<string, number>();
+    turn.items.forEach((item, index) => byId.set(item.id, base + index));
+    this.itemOrdinals.set(turn.key, { next: base + turn.items.length, byId });
+  }
+
+  private forgetTurn(turn: WorkerTimelineTurn | undefined): void {
+    if (!turn) return;
+    this.turnOrdinals.delete(turn.key);
+    this.turnIdentities.delete(turn.key);
+    this.itemOrdinals.delete(turn.key);
+  }
+
+  private turnMeta(turnKey: string): WorkerTimelineTurnMeta {
+    const ordinal = this.turnOrdinals.get(turnKey);
+    const identity = this.turnIdentities.get(turnKey);
+    return {
+      ...(ordinal !== undefined ? { ordinal } : {}),
+      ...(identity ? { identity } : {}),
+    };
+  }
+
+  private itemOrdinal(turnKey: string, itemId: string): number | undefined {
+    return this.itemOrdinals.get(turnKey)?.byId.get(itemId);
   }
 
   /** Commits every buffered full-text tail to durable history (e.g. before the app exits). */
@@ -630,6 +682,13 @@ export class WorkerTimeline {
     Object.assign(this.header, meta);
     if (meta.policy !== undefined) this.header.readOnly = meta.policy === 'read-only';
     this.changed(null, null);
+    // If a driver reports its thread id during a running turn (e.g. Claude/ACP after /clear or handoff),
+    // bind that identity to the active turn immediately so its epoch follows the new thread.
+    const active = this.activeTurn;
+    if (active && this.header.providerSessionId && !this.turnIdentities.has(active.key)) {
+      this.turnIdentities.set(active.key, { cliId: this.header.cliId, threadId: this.header.providerSessionId });
+      this.history?.turn(active, this.turnMeta(active.key));
+    }
   }
 
   beginTurn(input: {
@@ -640,12 +699,14 @@ export class WorkerTimeline {
     const running = this.activeTurn;
     if (running) this.finishTurn(running, { status: 'interrupted', stopReason: 'superseded' });
     this.generation += 1;
+    const prompt = this.redact(input.prompt);
     const turn: WorkerTimelineTurn = {
       key: `${input.dispatchId}#${this.generation}`,
       dispatchId: input.dispatchId,
       turnId: null,
       generation: this.generation,
-      prompt: capHead(this.redact(input.prompt), TIMELINE_LIMITS.prompt),
+      prompt: capHead(prompt, TIMELINE_LIMITS.prompt),
+      ...(this.history && prompt.length > TIMELINE_LIMITS.prompt ? { fullText: { prompt: prompt.length } } : {}),
       ...(input.origin ? { origin: input.origin } : {}),
       ...(input.freshContext ? { freshContext: true } : {}),
       ...(input.commandKind ? { commandKind: input.commandKind } : {}),
@@ -660,15 +721,20 @@ export class WorkerTimeline {
       error: null,
       items: [],
     };
+    const ord = Math.max(this.nextTurnOrdinal + 1, this.generation);
+    this.nextTurnOrdinal = ord;
+    this.turnOrdinals.set(turn.key, ord);
+    this.itemOrdinals.set(turn.key, { next: 0, byId: new Map() });
+    if (this.header.providerSessionId) {
+      this.turnIdentities.set(turn.key, { cliId: this.header.cliId, threadId: this.header.providerSessionId });
+    }
     this.turns.push(turn);
     while (this.turns.length > TIMELINE_LIMITS.maxTurns) {
-      this.turns.shift();
+      this.forgetTurn(this.turns.shift());
       if (this.history) this.header.olderHistory = true;
     }
     this.changed(turn, null);
-    const prompt = this.redact(input.prompt);
     if (this.history && prompt.length > TIMELINE_LIMITS.prompt) {
-      turn.fullText = { prompt: prompt.length };
       this.history.text({ turnKey: turn.key, itemId: '', field: 'prompt', start: 0, offset: 0, chunks: splitChunks(prompt), truncate: true });
     }
     return turn;
@@ -823,6 +889,12 @@ export class WorkerTimeline {
       }
       const created = defaultItem(update.id, update.kind, this.now());
       turn.items.push(created);
+      let tracker = this.itemOrdinals.get(turn.key);
+      if (!tracker) {
+        tracker = { next: turn.itemsBefore ?? 0, byId: new Map() };
+        this.itemOrdinals.set(turn.key, tracker);
+      }
+      tracker.byId.set(created.id, tracker.next++);
       found = { turn, item: created };
     }
     const { item } = found;
@@ -832,7 +904,10 @@ export class WorkerTimeline {
       if (key === 'id' || key === 'kind' || raw === undefined) continue;
       let value: unknown = raw;
       if (typeof value === 'string' && STRING_FIELDS.has(key)) value = this.redact(value);
-      if (typeof value === 'string' && limits?.[key] !== undefined) this.replaceFull(found.turn, item, key, value, limits[key]!);
+      if (typeof value === 'string' && limits?.[key] !== undefined) {
+        // A completion event with an empty or provider-truncated summary must not wipe fuller streamed deltas.
+        if (!this.replaceFull(found.turn, item, key, value, limits[key]!)) continue;
+      }
       if (key === 'files' && this.history && Array.isArray(value)) {
         (value as WorkerTimelineFileChange[]).forEach((file, index) => {
           const diff = this.redact(typeof file?.diff === 'string' ? file.diff : '');
@@ -878,14 +953,31 @@ export class WorkerTimeline {
     this.changed(found.turn, found.item);
   }
 
-  /** A field set as a whole: its full text replaces whatever history held for it. */
-  private replaceFull(turn: WorkerTimelineTurn, item: WorkerTimelineItem, field: string, text: string, limit: number): void {
+  /**
+   * A field set as a whole: replaces stored full text unless a fuller streamed version already exists.
+   * Returns false when the incoming value is shorter than active streamed output and should be ignored.
+   */
+  private replaceFull(turn: WorkerTimelineTurn, item: WorkerTimelineItem, field: string, text: string, limit: number): boolean {
     const key = streamKey(turn.key, item.id, field);
-    if (text.length <= limit && !this.streams.has(key) && item.fullText?.[field] === undefined) return;
+    const stream = this.streams.get(key);
+    if (stream && text.length < stream.offset + stream.tail.length) return false;
+    if (!text && item.fullText?.[field]) return false;
+    if (text.length <= limit) {
+      if (item.fullText?.[field] !== undefined) {
+        this.history!.text({ turnKey: turn.key, itemId: item.id, field, start: 0, offset: 0, chunks: [], truncate: true });
+        this.streams.delete(key);
+        const rest = { ...item.fullText };
+        delete rest[field];
+        if (Object.keys(rest).length) item.fullText = rest;
+        else delete item.fullText;
+      }
+      return true;
+    }
     const chunks = splitChunks(text);
     this.history!.text({ turnKey: turn.key, itemId: item.id, field, start: 0, offset: 0, chunks, truncate: true });
     this.streams.set(key, { next: chunks.length, offset: text.length, tail: '' });
     this.noteFull(item, field, text.length);
+    return true;
   }
 
   private noteFull(item: WorkerTimelineItem, field: string, chars: number): void {
@@ -971,8 +1063,9 @@ export class WorkerTimeline {
     this.header.seq += 1;
     if (this.history) {
       if (turn) {
-        this.history.turn(turn);
-        if (item) this.history.item(turn, item);
+        const meta = this.turnMeta(turn.key);
+        this.history.turn(turn, meta);
+        if (item) this.history.item(turn, item, this.itemOrdinal(turn.key, item.id), meta);
       } else {
         this.history.meta?.({ ...this.header });
       }

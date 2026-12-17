@@ -251,13 +251,14 @@ function ReasoningRow({
   const body = reasoningMarkdown(item);
   const preview = firstLine(body).replace(/^[#*\s]+|\*+$/g, '');
   const key = turnKey ? reasoningDisclosureKey(turnKey, item.id) : undefined;
+  const hasFullText = Boolean(item.fullText && Object.keys(item.fullText).length);
   return (
     <WorkLogRow
       icon={<Brain {...ICON} aria-hidden="true" />}
       className="asv-explore-line"
       chevron={false}
       disclosureKey={key}
-      hasDetail={Boolean(body)}
+      hasDetail={Boolean(body || hasFullText)}
       label={
         <>
           <span ref={shimmerRef} className={`asv-row-verb${live ? ' asv-shimmer' : ''}`}>{live ? 'Thinking' : 'Thought'}</span>
@@ -266,7 +267,10 @@ function ReasoningRow({
       }
       trailing={live && item.startedAt ? <LiveTimer startedAt={item.startedAt} /> : undefined}
       renderDetail={() => (
-        <SessionReasoningBody markdown={body} disclosureKey={key} streaming={live} />
+        <>
+          <SessionReasoningBody markdown={body} disclosureKey={key} streaming={live} />
+          {!live && <ItemFullTexts turnKey={turnKey} item={item} />}
+        </>
       )}
     />
   );
@@ -286,13 +290,14 @@ function ExploreRow({ item, turnKey }: { item: Item<'command' | 'tool_call'>; tu
   const failed = item.kind === 'command'
     ? item.status === 'failed' || (item.exitCode !== null && item.exitCode !== 0)
     : item.status === 'failed' || Boolean(error);
+  const hasFullText = Boolean(item.fullText && Object.keys(item.fullText).length);
   return (
     <WorkLogRow
       icon={<Icon {...ICON} aria-hidden="true" />}
       className="asv-explore-line"
       chevron={false}
       disclosureKey={turnKey ? `item:${turnKey}:${item.id}` : undefined}
-      hasDetail={Boolean(output || error)}
+      hasDetail={Boolean(output || error || hasFullText)}
       tooltip={line.title || undefined}
       label={
         <>
@@ -323,6 +328,7 @@ function ExploreRow({ item, turnKey }: { item: Item<'command' | 'tool_call'>; tu
         <>
           {output && <LiveOutput text={output} live={live} />}
           {error && <div className="asv-detail-note">{error}</div>}
+          {!live && <ItemFullTexts turnKey={turnKey} item={item} />}
         </>
       )}
     />
@@ -416,7 +422,7 @@ function ShellRowDetail({
       />
       {inlineDiff && <DiffBlock diff={inlineDiff} />}
       {outputTruncated && !full?.item.fullText?.output && <div className="asv-detail-note">输出较长，已截断</div>}
-      {full && <ItemFullTexts turnKey={full.turnKey} item={full.item} />}
+      {!live && full && <ItemFullTexts turnKey={full.turnKey} item={full.item} />}
     </div>
   );
 }
@@ -506,7 +512,7 @@ function ToolDetail({ item, live, filePath, turnKey }: { item: Item<'tool_call'>
         <LiveOutput text={item.output} live={live} />
       )}
       {item.error && <div className="asv-detail-note">{item.error}</div>}
-      <ItemFullTexts turnKey={turnKey} item={item} />
+      {!live && <ItemFullTexts turnKey={turnKey} item={item} />}
     </>
   );
 }
@@ -557,6 +563,9 @@ function FileEditRow({
   error,
   disclosureKey,
   toolItem,
+  turnKey,
+  fullTextItem,
+  fullTextField,
 }: {
   edit: FileEditInfo;
   status: string;
@@ -564,6 +573,10 @@ function FileEditRow({
   disclosureKey?: string;
   /** Source tool call, shown raw when no diff could be derived from it. */
   toolItem?: Item<'tool_call'>;
+  turnKey?: string;
+  /** Owning timeline item whose full diff/args/output lives in durable history. */
+  fullTextItem?: { id: string; fullText?: Record<string, number> };
+  fullTextField?: string;
 }) {
   const session = useAgentSession();
   const labelId = useId();
@@ -627,11 +640,16 @@ function FileEditRow({
           {edit.diff.trim() ? (
             <DiffBlock diff={edit.diff} path={target || undefined} change={edit.change} />
           ) : toolItem && (toolItem.args || toolItem.output) ? (
-            <ToolDetail item={{ ...toolItem, error: null }} live={live} filePath={target || undefined} />
+            <ToolDetail item={{ ...toolItem, error: null }} live={live} filePath={target || undefined} turnKey={turnKey} />
           ) : (
             !error && <div className="asv-detail-note">没有可显示的差异</div>
           )}
-          {edit.truncated && <div className="asv-detail-note">差异较长，已截断</div>}
+          {edit.truncated && !(fullTextField && fullTextItem?.fullText?.[fullTextField]) && (
+            <div className="asv-detail-note">差异较长，已截断</div>
+          )}
+          {!live && fullTextItem && (edit.diff.trim() || !toolItem) && (
+            <ItemFullTexts turnKey={turnKey} item={fullTextItem} {...(fullTextField ? { fields: [fullTextField] } : {})} />
+          )}
         </div>
       )}
     </div>
@@ -672,6 +690,9 @@ function FileEditRows({ item, turnKey }: { item: Item<'file_change' | 'tool_call
           status={item.status}
           error={error}
           toolItem={toolItem}
+          turnKey={turnKey}
+          fullTextItem={item}
+          {...(item.kind === 'file_change' ? { fullTextField: `files.${index}.diff` } : {})}
           disclosureKey={base ? (edits.length > 1 ? `${base}:file:${index}` : base) : undefined}
         />
       ))}
@@ -683,7 +704,8 @@ const APPROVAL_STATUS = { pending: '等待授权', approved: '已允许', denied
 
 function ApprovalRow({ item, turnKey }: { item: Item<'approval'>; turnKey?: string }) {
   const Icon = item.status === 'approved' ? ShieldCheck : item.status === 'pending' ? ShieldAlert : ShieldX;
-  const hasDetail = Boolean(item.input || item.reason || item.presentation || (item.resolution && item.status !== 'pending'));
+  const hasFullText = Boolean(item.fullText && Object.keys(item.fullText).length);
+  const hasDetail = Boolean(item.input || item.reason || item.presentation || hasFullText || (item.resolution && item.status !== 'pending'));
   return (
     <WorkLogRow
       icon={<Icon {...ICON} />}
@@ -701,13 +723,14 @@ function ApprovalRow({ item, turnKey }: { item: Item<'approval'>; turnKey?: stri
         <>
           <ApprovalFacts item={item} variant="log" />
           {item.resolution && item.status !== 'pending' && <div className="asv-detail-note">{item.resolution}</div>}
+          <ItemFullTexts turnKey={turnKey} item={item} />
         </>
       )}
     />
   );
 }
 
-function PlanBlock({ item }: { item: Item<'plan'> }) {
+function PlanBlock({ item, turnKey }: { item: Item<'plan'>; turnKey?: string }) {
   const done = item.steps.filter((step) => step.status === 'completed').length;
   return (
     <div className="asv-plan" data-asv-row>
@@ -731,6 +754,7 @@ function PlanBlock({ item }: { item: Item<'plan'> }) {
           </ul>
         )}
         {item.text && <SessionMarkdown text={item.text} variant="muted" linkifyFilePaths />}
+        {item.status !== 'running' && <ItemFullTexts turnKey={turnKey} item={item} />}
       </div>
     </div>
   );
@@ -833,8 +857,14 @@ export const WorkItemRow = memo(function WorkItemRow({
     }
     case 'file_change': return <FileEditRows item={item} turnKey={turnKey} />;
     case 'approval': return <ApprovalRow item={item} turnKey={turnKey} />;
-    case 'plan': return <PlanBlock item={item} />;
-    case 'notice': return <SessionNoticeRow level={item.level} text={item.text} />;
+    case 'plan': return <PlanBlock item={item} turnKey={turnKey} />;
+    case 'notice':
+      return (
+        <>
+          <SessionNoticeRow level={item.level} text={item.text} />
+          <ItemFullTexts turnKey={turnKey} item={item} />
+        </>
+      );
     default: return null;
   }
 });

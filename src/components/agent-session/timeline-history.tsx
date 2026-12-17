@@ -1,14 +1,18 @@
 // Durable-history controls shared by every session timeline view: older pages, earlier items of
 // a large turn, and the full text of a field that outgrew its live cap.
-import { createContext, useContext, useState } from 'react';
+import { createContext, useContext, useEffect, useState } from 'react';
 
 export interface TimelineTextSlice { text: string; offset: number; total: number; done: boolean }
 
 export interface TimelineHistoryControls {
+  /** Timeline handle (`agent-session-...`, `workstream:...`, `swarm:...`), for resetting loader state on switch. */
+  handle: string;
   readText: (input: { turnKey: string; itemId: string; field: string; offset?: number }) => Promise<TimelineTextSlice>;
   loadEarlierItems: (turnKey: string, before: number) => void;
   /** Turns whose earlier items are being read. */
   loadingItems: ReadonlySet<string>;
+  /** Per-turn errors from `loadEarlierItems`, shown inline next to `EarlierItemsNote`. */
+  itemErrors?: Readonly<Record<string, string>>;
 }
 
 export const TimelineHistoryContext = createContext<TimelineHistoryControls | null>(null);
@@ -55,11 +59,13 @@ export function EarlierItemsNote({ turnKey, before }: { turnKey: string; before:
   const history = useContext(TimelineHistoryContext);
   if (!history) return <div className="asv-turn-note">本轮较早的过程记录未加载</div>;
   const loading = history.loadingItems.has(turnKey);
+  const error = history.itemErrors?.[turnKey];
   return (
     <div className="asv-turn-note">
       <button type="button" className="asv-link-btn" disabled={loading} onClick={() => history.loadEarlierItems(turnKey, before)}>
         {loading ? '正在加载本轮更早的过程记录…' : `加载本轮更早的过程记录（还有 ${before} 条）`}
       </button>
+      {error && <div className="asv-older-error" role="alert">{error}</div>}
     </div>
   );
 }
@@ -69,19 +75,23 @@ export function FullTextLoader({ turnKey, itemId, field, total, label = '内容'
   turnKey?: string; itemId: string; field: string; total?: number; label?: string;
 }) {
   const history = useContext(TimelineHistoryContext);
+  const handle = history?.handle ?? null;
   const [state, setState] = useState<{ text: string; total: number; done: boolean; loading: boolean; error: string | null } | null>(null);
+  useEffect(() => {
+    setState(null);
+  }, [handle, turnKey, itemId, field]);
   if (!history || !turnKey || !total) return null;
   const load = async () => {
     const offset = state?.text.length ?? 0;
-    setState((previous) => ({ text: previous?.text ?? '', total: previous?.total ?? total, done: false, loading: true, error: null }));
+    setState((previous) => ({ text: previous?.text ?? '', total: Math.max(previous?.total ?? total, total), done: false, loading: true, error: null }));
     try {
       const slice = await history.readText({ turnKey, itemId, field, offset });
       setState((previous) => ({
-        text: (previous?.text ?? '') + slice.text, total: slice.total, done: slice.done || !slice.text, loading: false, error: null,
+        text: (previous?.text ?? '') + slice.text, total: Math.max(slice.total, total), done: slice.done || !slice.text, loading: false, error: null,
       }));
     } catch (error) {
       setState((previous) => ({
-        text: previous?.text ?? '', total: previous?.total ?? total, done: false, loading: false,
+        text: previous?.text ?? '', total: Math.max(previous?.total ?? total, total), done: false, loading: false,
         error: error instanceof Error ? error.message : String(error),
       }));
     }
@@ -93,12 +103,14 @@ export function FullTextLoader({ turnKey, itemId, field, total, label = '内容'
       </button>
     );
   }
+  const effectiveTotal = Math.max(state.total, total);
+  const hasMore = !state.done || state.text.length < total;
   return (
     <div className="asv-full-text">
       {state.text && <pre className="asv-output">{state.text}</pre>}
-      {!state.done && (
+      {hasMore && (
         <button type="button" className="asv-link-btn" disabled={state.loading} onClick={() => void load()}>
-          {state.loading ? '加载中…' : `继续加载（已显示 ${state.text.length.toLocaleString()} / ${state.total.toLocaleString()} 字符）`}
+          {state.loading ? '加载中…' : `继续加载（已显示 ${state.text.length.toLocaleString()} / ${effectiveTotal.toLocaleString()} 字符）`}
         </button>
       )}
       {state.error && <div className="asv-detail-note" role="alert">{state.error}</div>}
