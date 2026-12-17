@@ -5,7 +5,7 @@ import { isWorkerPolicyCap } from '../orchestration/agent-permissions.js';
 import { OrchestrationError } from '../orchestration/orchestration-types.js';
 import { effectiveMemberPolicy } from '../agent-runtime/autonomy.js';
 import { buildSwarmCoordinatorInstructions } from './swarm-coordinator.js';
-import { assertSwarmToolAllowed, swarmToolsForRole } from './swarm-permissions.js';
+import { assertSwarmToolAllowed, SWARM_GIT_TOOLS, swarmToolsForRole } from './swarm-permissions.js';
 import type { SwarmService } from './swarm-service.js';
 import type { SwarmCaller, SwarmPost } from './swarm-types.js';
 
@@ -48,6 +48,7 @@ export async function dispatchSwarmTool(
     return { ...started, instructions: buildSwarmCoordinatorInstructions(session, service.availableClis()) };
   }
   assertSwarmToolAllowed(caller, tool, args);
+  if (SWARM_GIT_TOOLS.has(tool)) return service.gitTool(caller, tool, args);
   switch (tool) {
     case 'swarm': {
       const action = str(args.action) ?? '';
@@ -59,15 +60,19 @@ export async function dispatchSwarmTool(
         const member = await service.addMember(caller, {
           name: str(args.name) ?? '', cli: str(args.cli) ?? '', brief: str(args.brief) ?? '',
           model: str(args.model) ?? null, effort: str(args.effort) ?? null, readOnly: args.readOnly === true || args.policy === 'read-only',
-          ...(args.workspace === 'inherit' || args.workspace === 'worktree' ? { workspace: args.workspace } : {}),
+          ...(args.workspace === 'inherit' || args.workspace === 'worktree' || args.workspace === 'integration' ? { workspace: args.workspace } : {}),
           ...(str(args.inheritFrom) ? { inheritFrom: str(args.inheritFrom) } : {}),
           ...(Array.isArray(args.channels) ? { channels: args.channels.map(String) } : {}),
           ...(isWorkerPolicyCap(args.policy) ? { policy: args.policy } : {}),
         });
-        return { name: member.name, cli: member.cliId, state: member.state, worktreePath: member.worktreePath, cwd: member.cwd, policy: effectiveMemberPolicy(service.requireSession(caller.swarmId), member) };
+        return {
+          name: member.name, cli: member.cliId, state: member.state, worktreePath: member.worktreePath, cwd: member.cwd,
+          policy: effectiveMemberPolicy(service.requireSession(caller.swarmId), member),
+          ...(member.integrationId ? { integrationId: member.integrationId } : {}),
+        };
       }
       if (action === 'kill') {
-        await service.killMember(caller.swarmId, str(args.name) ?? '', { force: args.force === true });
+        await service.killMember(caller.swarmId, str(args.name) ?? '', { force: caller.role === 'user' && args.force === true });
         return { killed: str(args.name) };
       }
       if (action === 'plan') return { plan: service.setPlan(caller, args) };
@@ -121,7 +126,7 @@ function statusFor(error: unknown): number {
 export function swarmControlMount(service: SwarmService): ControlPlaneMount<SwarmCaller> {
   return {
     prefix: 'swarm',
-    toolPattern: /^[a-z_]+$/,
+    toolPattern: /^[A-Za-z_]+$/,
     authenticate: (token) => service.authenticate(token),
     dispatch: (caller, tool, args, signal) => dispatchSwarmTool(service, caller, tool, args, signal),
     failure: (error, scrub) => ({

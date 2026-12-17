@@ -5,6 +5,8 @@ import type { SwarmService, SwarmServiceDeps } from '../swarm/swarm-service.js';
 import type { SwarmCaller, SwarmMember, SwarmPost, SwarmSession } from '../swarm/swarm-types.js';
 import { assertWorkstreamCallWritable, type WorkstreamCaller } from './workstream-permissions.js';
 import { buildWorkstreamSwarmInstructions } from './workstream-swarm-instructions.js';
+import { workstreamDeliveryTarget } from './workstream-git-delivery.js';
+import { gitScopeKey } from '../agent-runtime/git-delivery-tools.js';
 import type { WorkstreamStore } from './workstream-store.js';
 import type { WorkstreamTaskStore } from './workstream-tasks.js';
 import { WorkstreamError, type WorkstreamAgent, type WorkstreamAgentStatus, type WorkstreamTask } from './workstream-types.js';
@@ -37,7 +39,7 @@ export interface WorkstreamSwarmBridgeHost {
   bindOrchestratorSwarm: (workstreamId: string, swarmId: string) => void;
 }
 
-type SwarmHooks = Pick<SwarmServiceDeps, 'onChanged' | 'onMemberTimeline' | 'coordinatorTurn'>;
+type SwarmHooks = Pick<SwarmServiceDeps, 'onChanged' | 'onMemberTimeline' | 'coordinatorTurn' | 'gitOwnerSettings'>;
 
 /** Swarm kernel steps that move member work onto an integration branch; D7 leaves them to the person. */
 const HOST_OWNED_SWARM_ACTIONS: ReadonlySet<string> = new Set(['sync', 'land']);
@@ -97,6 +99,16 @@ export class WorkstreamSwarmBridge {
         const turn = this.host.getActiveTurnOrigin(sessionId);
         if (turn) return { origin: turn.origin, startedAt: turnStartedMs(turn), prompt: turn.prompt ?? '' };
         return downstream.coordinatorTurn?.(sessionId) ?? null;
+      },
+      // A nested Swarm's members commit and push under their Workstream's person settings (legacy: keep-changes).
+      gitOwnerSettings: (swarmId) => {
+        const owner = this.workstreamForSwarm(swarmId);
+        const ws = owner ? this.host.store.getWorkstream(owner) : undefined;
+        if (!ws) return downstream.gitOwnerSettings?.(swarmId) ?? null;
+        return {
+          config: ws.gitDeliveryConfig ?? null, goal: ws.gitDeliveryGoal ?? null, deliveryTarget: workstreamDeliveryTarget(ws, ws.primaryRepoId),
+          scopeKey: gitScopeKey('workstream', ws.id),
+        };
       },
     };
   }
@@ -320,7 +332,7 @@ export class WorkstreamSwarmBridge {
     assertWorkstreamCallWritable(readOnly, tool, args);
     const blocked = str(args.action);
     if (tool === 'swarm' && blocked && HOST_OWNED_SWARM_ACTIONS.has(blocked)) {
-      throw new WorkstreamError('operation_rejected', `Workstream 不提供 swarm(action="${blocked}")：成员的改动留在各自的隔离工作树里，由人在右侧面板的「变更 / 工作树」里审阅、提交和合并，主机不会替你合入或发布。`, { reason: 'host_owned_step' });
+      throw new WorkstreamError('operation_rejected', `Workstream 不提供 swarm(action="${blocked}")：成员在自己的工作树里提交（GitCommit），整合只通过 GitMergePreview / GitMerge 在独立的整合工作树里进行，并受人设置的交付上限约束；主机不会自动合入或发布。`, { reason: 'host_owned_step' });
     }
     const service = this.requireService();
     const swarmCaller = this.swarmCallerFor(caller, args);

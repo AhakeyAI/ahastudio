@@ -43,7 +43,7 @@ import { startAgentProcess, wireAgentEvents } from '../agent-runtime/agent-proce
 import { launchAgentDriver } from '../agent-runtime/driver-launcher.js';
 import { deliverSteer, resolveSteerTurn, startTurnClassified } from '../agent-runtime/turn-delivery.js';
 import { loadBrainPrompt, type BrainDelivery, type BrainPromptLoader } from '../agent-runtime/brain-prompt.js';
-import { removeAgentWorktree } from '../agent-runtime/worktree.js';
+import { cleanupWorkstreamAgent } from './workstream-git-delivery.js';
 import { WriterFence } from '../agent-runtime/writer-fence.js';
 import { workstreamToolsForRole } from './workstream-permissions.js';
 import { ORCHESTRATOR_HANDLE, ORCHESTRATOR_FORBIDDEN_CLIS, type NewAgentInput, type WorkstreamStore } from './workstream-store.js';
@@ -214,6 +214,8 @@ export interface WorkstreamAgentRunnerDeps {
   launchDriver?: WorkstreamDriverLauncher;
   createWorktree?: WorktreeFactory;
   removeWorktree?: (agent: WorkstreamAgent, repoRootPath: string) => Promise<void>;
+  /** Person terminals open in a directory (cleanup keeps such worktrees). */
+  terminalsAt?: (path: string) => boolean;
   /** Issues the agent's in-memory Workstream MCP credentials for a fresh process. */
   issueCredentials: (agent: WorkstreamAgent) => { url: string; token: string };
   revokeCredentials: (agentId: string) => void;
@@ -487,23 +489,33 @@ export class WorkstreamAgentRunner {
     if (installed && !installed.includes(cliId)) throw new WorkstreamError('invalid_argument', `本机未安装或未启用 ${cliId}。`);
   }
 
-  /** Removes an archived agent's own worktree (refuses uncommitted work unless the caller forces elsewhere). */
-  async removeWorkspace(workstream: Workstream, agent: WorkstreamAgent): Promise<void> {
-    if (agent.workspaceMode !== 'worktree' || !agent.worktreePath) return;
+  /**
+   * Removes an archived agent's own worktree through the unified cleanup proof (`cleanupAgentWorktree`):
+   * the directory goes only when clean and unused, the branch only when the delivery target contains it
+   * or it has no commits since assignment (a branch pushed to its own upstream but not merged is kept).
+   * Throws when the directory is kept; a kept branch is reported in the result. Never forces. A
+   * temporary integration agent works in the host-owned integration worktree and never removes it.
+   */
+  async removeWorkspace(workstream: Workstream, agent: WorkstreamAgent): Promise<{ worktreeRemoved: boolean; branchDeleted: boolean; keptBranch: string[] | null }> {
+    if (agent.workspaceMode !== 'worktree' || !agent.worktreePath || agent.integrationId) return { worktreeRemoved: false, branchDeleted: false, keptBranch: null };
     const repoRoot = this.repoRoot(workstream, agent.repoId);
-    if (this.deps.removeWorktree) return this.deps.removeWorktree(agent, repoRoot);
-    const deleteBranch = agent.ownsBranch ? agent.branch : null;
-    // Compared against the branch's current tip (not the stale `baseCommit`), so clean owned branches
-    // with integrated/merged commits are deleted with `git branch -d` (P2-05).
-    const removed = await removeAgentWorktree({
-      worktreePath: agent.worktreePath, repoRootPath: repoRoot, deleteBranch, fallbackOid: agent.baseCommit,
+    if (this.deps.removeWorktree) {
+      await this.deps.removeWorktree(agent, repoRoot);
+      return { worktreeRemoved: true, branchDeleted: agent.ownsBranch, keptBranch: null };
+    }
+    if (!existsSync(agent.worktreePath)) return { worktreeRemoved: false, branchDeleted: false, keptBranch: null };
+    const live = this.hasLiveWriter(agent.id) || this.isRunning(agent.id);
+    const result = await cleanupWorkstreamAgent({
+      ws: workstream, agent, repoRootPath: repoRoot,
+      activity: { users: live, terminals: this.deps.terminalsAt?.(agent.worktreePath) ?? false },
     });
-    if (!removed.removed && existsSync(agent.worktreePath)) {
-      throw new WorkstreamError('operation_rejected', `无法删除 @${agent.handle} 的 worktree：${agent.worktreePath}`);
+    if (!result.ok) throw new WorkstreamError('operation_rejected', `无法清理 @${agent.handle} 的 worktree：${result.error}`);
+    if (!result.worktreeRemoved && existsSync(agent.worktreePath)) {
+      const reasons = result.kept.find((k) => k.object === 'worktree')?.reasons ?? [];
+      throw new WorkstreamError('operation_rejected', `@${agent.handle} 的 worktree 已保留：${reasons.join('；') || agent.worktreePath}`, { reason: 'worktree_kept', reasons });
     }
-    if (deleteBranch && !removed.removedBranch) {
-      throw new WorkstreamError('operation_rejected', `worktree 已删除，但分支 ${deleteBranch} 未能删除（可能有新提交）；请手动核对。`, { reason: 'branch_not_removed' });
-    }
+    const keptBranch = agent.ownsBranch && agent.branch && !result.branchDeleted ? result.kept.find((k) => k.object === 'branch')?.reasons ?? [] : null;
+    return { worktreeRemoved: result.worktreeRemoved, branchDeleted: result.branchDeleted, keptBranch };
   }
 
   // Delivery -------------------------------------------------------------------------------------
@@ -1537,7 +1549,7 @@ export function buildWorkstreamOrchestratorInstructions(
     '- A sub-agent whose last turn has an unknown outcome (crash or lost delivery) refuses SendMessage. Call InspectAgentOutcome, review the returned diff and timeline, then SendMessage with acknowledgeUnknownOutcome=<ackToken> and a non-empty instruction. If your own last turn was unknown, only the person can clear it.',
     '- HandoffAgent(sessionId, targetCli, reason?) hands an idle sub-agent over to another installed CLI on the same worktree and branch, keeping its uncommitted changes, task and timeline (e.g. its CLI hit a usage limit, keeps stalling, or lacks a capability). The host stops the old process, waits for its exit, and starts the new CLI with a handoff brief (task, git status / diff --stat, last turns, your reason, any queued messages). Interrupt a running agent first; an unknown outcome needs acknowledgeUnknownOutcome=<ackToken> from InspectAgentOutcome.',
     '- Permission requests that pause a sub-agent can be granted once only in the turn the person just agreed in chat; worktree and Git boundaries are never grantable.',
-    '- The host never merges into the main checkout and never pushes to a remote. Agents leave their changes in their own worktree and branch; the person reviews them in the Changes / Worktrees tabs and merges them. Ask a reviewer agent for a review only when the person wants one.',
+    '- Git delivery (D7.1) follows the person\'s delivery ceiling for this Workstream (keep-changes for Workstreams saved before it existed). The host never merges into the main checkout, never verifies or reviews for you, and pushes only through GitPush within the allowed remotes and branches. Under keep-changes agents leave their changes in their own worktree and branch and the person reviews and merges them in the Changes / Worktrees tabs. With local-commit or higher, task agents commit with GitCommit; you compare branches with GitMergePreview(sources) and integrate them with GitMerge(prepare → merge one source at a time) in a host-owned aha/integration/<id> worktree. On a conflict, SpawnAgent(integration=true) a temporary agent to resolve it, ArchiveAgent it, then GitMerge(continue, resolvedFiles) or abort. finalize (verifiedOid = the integration HEAD you checked) moves the delivery target only under deliver-target; GitCleanup removes finished worktrees only when proven safe. A paused or person-taken-over integration waits for the person. Ask a reviewer agent for a review only when the person wants one.',
     ...setupNotesSection(opts.setupNotes),
   ].join('\n');
 }
@@ -1566,7 +1578,11 @@ export function buildTaskAgentPreamble(
       '- When your work is ready for review, publish deliverables with SpaceDoc, set your task to in_review with UpdateTask and tell @orchestrator. Only the orchestrator marks tasks done.',
     ]),
     ...(agent.readOnly ? [] : [
-      '- Only edit files inside your own isolated worktree and leave the changes uncommitted. Never run git commit, reset, rebase, checkout, merge, push or stash, and never touch the main checkout or other worktrees. Nothing is committed, merged or pushed for you: the person reviews your diff in the right panel\'s Changes / Worktrees tabs and commits or merges it themselves.',
+      ...(agent.integrationId ? [
+        '- You are a temporary integration agent: your directory is the Orchestrator\'s integration worktree with a merge stopped on conflicts. Resolve only the conflicted files, never commit, push or run git yourself (except read-only inspection), then tell @orchestrator which files you resolved; it stops you and continues the merge.',
+      ] : [
+        '- Only edit files inside your own isolated worktree. Never run git commit, reset, rebase, checkout, merge, push or stash, and never touch the main checkout or other worktrees. By default leave the changes uncommitted: the person reviews your diff in the right panel\'s Changes / Worktrees tabs. When your task asks for commits, use the GitCommit tool (exact paths, a message, the HEAD you reviewed) and GitPush only for your own branch; the host refuses them unless the person\'s delivery ceiling allows it.',
+      ]),
     ]),
     '- Do not ask the person questions; send them to @orchestrator with SendMessage and continue with what does not depend on the answer.',
     ...(listener || agent.readOnly ? [] : [
@@ -1574,7 +1590,7 @@ export function buildTaskAgentPreamble(
     ]),
     '- Read shared documents (including images and PDFs) with SpaceDoc(action="read"); the Shared File Space folder on disk is outside your workspace, so never open or edit it with your own file tools.',
     policy === 'full-auto'
-      ? '- You run autonomously inside your own worktree. Writes outside it, the main checkout, sibling worktrees and mutating Git commands (commit, merge, push and similar) are refused and cannot be granted.'
+      ? '- You run autonomously inside your own worktree. Writes outside it, the main checkout, sibling worktrees and shell Git commands (commit, merge, push and similar) are refused and cannot be granted; managed commits and pushes go only through GitCommit / GitPush.'
       : '- Some tool calls pause for the person\'s approval; plain edits inside your workspace and read-only inspection run without asking. Never retry a refused call unchanged.',
     ...setupNotesSection(setupNotes),
   ].join('\n');

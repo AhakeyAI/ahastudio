@@ -46,7 +46,9 @@ async function rejects(promise, code) {
 // ---------------------------------------------------------------------------------------------
 
 test('capabilities, tool catalog and Orchestrator prompt follow D6 and §5.3.1', (t) => {
-  assert.equal(WORKSTREAM_TOOL_NAMES.length, 22);
+  assert.equal(WORKSTREAM_TOOL_NAMES.length, 27);
+  for (const name of ['GitCommit', 'GitPush', 'GitMergePreview', 'GitMerge', 'GitCleanup']) assert.ok(WORKSTREAM_TOOL_NAMES.includes(name), name);
+  for (const name of ['sync', 'land', 'verify', 'publish_to_main', 'merge']) assert.equal(WORKSTREAM_TOOL_NAMES.includes(name), false, name);
   assert.equal(WORKSTREAM_TOOL_NAMES.includes('Automation'), false);
   for (const name of ['ReadAgentTranscript', 'WithdrawAskUser']) assert.ok(WORKSTREAM_TOOL_NAMES.includes(name), name);
   assert.equal(canServeAsOrchestrator('codex'), true);
@@ -76,7 +78,8 @@ test('capabilities, tool catalog and Orchestrator prompt follow D6 and §5.3.1',
     /Auto-teaming is OFF/,
     /always get their own Git worktree \(host-enforced\)/,
     /worktree and Git boundaries are never grantable/,
-    /The host never merges into the main checkout and never pushes to a remote/,
+    /The host never merges into the main checkout, never verifies or reviews for you/,
+    /GitMergePreview\(sources\)/,
   ]) {
     assert.match(prompt, needle);
   }
@@ -97,7 +100,7 @@ test('capabilities, tool catalog and Orchestrator prompt follow D6 and §5.3.1',
   assert.match(unisolatedPrompt, /run in the repository directly \(isolation is off for this Workstream\)/);
   assert.doesNotMatch(unisolatedPrompt, /always get their own Git worktree/);
   assert.doesNotMatch(unisolatedPrompt, /Auto-teaming is OFF/);
-  assert.match(unisolatedPrompt, /The host never merges into the main checkout and never pushes to a remote/);
+  assert.match(unisolatedPrompt, /The host never merges into the main checkout, never verifies or reviews for you/);
 });
 
 test('E2E star flow over the real MCP server: CreateTask → SpawnAgent → non-blocking AskUser → P0 wake → SpaceDoc → in_review → archive → SendMessage revives', async (t) => {
@@ -229,8 +232,9 @@ test('the five roles see only their tools, and every out-of-role call is refused
 
   const expected = {
     orchestrator: [...WORKSTREAM_TOOL_NAMES],
-    user: WORKSTREAM_TOOL_NAMES.filter((n) => n !== 'AskUser' && n !== 'WithdrawAskUser'),
-    'task-agent': ['ListTasks', 'ReadTask', 'UpdateTask', 'SendMessage', 'SpaceDoc'],
+    // The person changes Git delivery through IPC, never through agent tools.
+    user: WORKSTREAM_TOOL_NAMES.filter((n) => n !== 'AskUser' && n !== 'WithdrawAskUser' && !n.startsWith('Git')),
+    'task-agent': ['ListTasks', 'ReadTask', 'UpdateTask', 'SendMessage', 'SpaceDoc', 'GitCommit', 'GitPush'],
     listener: ['CreateTask', 'ListTasks', 'ReadTask', 'UpdateTask', 'ListAgents', 'SendMessage', 'SpaceDoc'],
     'swarm-member': ['SpaceDoc', 'swarm', 'post_message', 'read_board', 'board_wait'],
   };
@@ -383,7 +387,8 @@ test('a writable task-agent is confined by agent-runtime/autonomy.ts: hard bound
   const preamble = buildTaskAgentPreamble(ws, agent, null, 'full-auto');
   assert.match(preamble, /leave the changes uncommitted/);
   assert.match(preamble, /Never run git commit, reset, rebase, checkout, merge, push or stash/);
-  assert.match(preamble, /the person reviews your diff in the right panel's Changes \/ Worktrees tabs and commits or merges it themselves/);
+  assert.match(preamble, /By default leave the changes uncommitted: the person reviews your diff in the right panel's Changes \/ Worktrees tabs/);
+  assert.match(preamble, /use the GitCommit tool/);
   assert.doesNotMatch(preamble, /host owns|host-owned|syncs and lands/i);
   assert.equal(verdict({ toolName: 'edit', paths: [join(agent.cwd, 'a.txt')], cwd: agent.cwd }).kind, 'accept');
   assert.equal(verdict({ toolName: 'bash', command: 'npm test', cwd: agent.cwd }).kind, 'hold');

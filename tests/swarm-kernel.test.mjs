@@ -275,7 +275,8 @@ test('the role matrix is enforced by the host over the real MCP server', async (
   const swarm = await service.createSwarm({ title: 'perm', objective: 'check permissions', repoPath: repo });
   const coord = startMcp({ AHA_SWARM_URL: service.coordinatorCredentials(swarm.id).url, AHA_SWARM_TOKEN: service.coordinatorCredentials(swarm.id).token });
   t.after(() => coord.close());
-  assert.deepEqual((await coord.tools()).map((tool) => tool.name).sort(), ['board_wait', 'post_message', 'read_board', 'swarm']);
+  // D7.1: the coordinator sees the five managed Git tools; v1 publish / verify / sync / land stay absent.
+  assert.deepEqual((await coord.tools()).map((tool) => tool.name).sort(), ['GitCleanup', 'GitCommit', 'GitMerge', 'GitMergePreview', 'GitPush', 'board_wait', 'post_message', 'read_board', 'swarm']);
   await coord.call('swarm', { action: 'add', name: 'scout', cli: 'claude', readOnly: true, brief: 'look around' });
   await waitFor(() => seen.all, { label: 'scout turn' });
   assert.deepEqual(seen.all.woke, []);

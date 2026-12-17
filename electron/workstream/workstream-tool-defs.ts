@@ -1,3 +1,4 @@
+import { GIT_DELIVERY_TOOL_DEFS } from '../agent-runtime/git-delivery-tools.js';
 import type { AgentToolDef } from '../agent-runtime/tool-defs.js';
 
 const LINK_SCHEMA = {
@@ -107,6 +108,7 @@ export const WORKSTREAM_TOOL_DEFS: Record<string, AgentToolDef> = {
           description: 'Lower this agent below the Workstream ceiling; never above it. Legacy tiers (read-only | workspace-write | full-auto) or permission modes (ask | accept-edits | auto | full-access); read-only also makes the agent read-only.',
         },
         role: { type: 'string', enum: ['task-agent', 'listener'] },
+        integration: { type: 'boolean', description: 'Temporary integration agent: works in the GitMerge integration worktree to resolve a conflict, never commits or pushes. Archive it before GitMerge continue / abort / finalize.' },
       },
       required: ['handle', 'brief'],
     },
@@ -261,7 +263,7 @@ export const WORKSTREAM_TOOL_DEFS: Record<string, AgentToolDef> = {
     },
   },
   swarm: {
-    description: 'Nested Swarm management. action: status | add | kill | plan | approve_plan | grant | title | models | model | channel. There is no sync / land: the work of members stays in their own worktrees and the person reviews, commits and merges it in the 变更 / 工作树 tabs. approve_plan / grant: only in the turn where the person just confirmed in chat (grant also releases a paused task agent\'s request: name=<handle>, request=<id>).',
+    description: 'Nested Swarm management. action: status | add | kill | plan | approve_plan | grant | title | models | model | channel. There is no sync / land: members commit with GitCommit only within the person\'s delivery ceiling, and you integrate their branches with GitMergePreview / GitMerge (under keep-changes the person reviews, commits and merges in the 变更 / 工作树 tabs). kill never forces. approve_plan / grant: only in the turn where the person just confirmed in chat (grant also releases a paused task agent\'s request: name=<handle>, request=<id>).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -278,7 +280,6 @@ export const WORKSTREAM_TOOL_DEFS: Record<string, AgentToolDef> = {
         policy: { type: 'string', enum: ['read-only', 'workspace-write', 'full-auto'], description: 'add: lower this member below the Swarm ceiling; read-only requires readOnly=true.' },
         channels: { type: 'array', items: { type: 'string' } },
         message: { type: 'string' },
-        force: { type: 'boolean' },
         summary: { type: 'string' },
         threads: {
           type: 'array',
@@ -317,4 +318,9 @@ export const WORKSTREAM_TOOL_DEFS: Record<string, AgentToolDef> = {
       required: ['since'],
     },
   },
+  GitCommit: GIT_DELIVERY_TOOL_DEFS.GitCommit,
+  GitPush: GIT_DELIVERY_TOOL_DEFS.GitPush,
+  GitMergePreview: GIT_DELIVERY_TOOL_DEFS.GitMergePreview,
+  GitMerge: GIT_DELIVERY_TOOL_DEFS.GitMerge,
+  GitCleanup: GIT_DELIVERY_TOOL_DEFS.GitCleanup,
 };

@@ -388,7 +388,8 @@ export async function controlledGitCommit(input: ControlledCommitInput): Promise
         const commit = await runGitCommand(['commit', '-F', '-'], { cwd, stdin: message, timeoutMs: 120_000 });
         const after = await headOf(cwd);
         if (commit.exitCode !== 0) {
-          if (after && after !== expectedHead) return fail('verify_failed', '提交返回失败但 HEAD 已变化，请核对', { commitOid: after });
+          if (!after) return fail('unknown', '提交返回失败后无法读取 HEAD，请核对', { stagedPreserved: true });
+          if (after !== expectedHead) return fail('verify_failed', '提交返回失败但 HEAD 已变化，请核对', { commitOid: after });
           return fail('hook_failed', safeGitError(commit.stderr || commit.stdout || '提交失败（Hook 拒绝）'), { stagedPreserved: true });
         }
         if (!after || after === expectedHead) return fail('verify_failed', '提交结果未知，请核对');

@@ -34,6 +34,9 @@ import { readTurnGitSnapshot, turnGitChanges } from '../git/worker-git.js';
 import { deliverSteer, resolveSteerTurn, startTurnClassified } from '../agent-runtime/turn-delivery.js';
 import { loadBrainPrompt, type BrainDelivery, type BrainPromptLoader } from '../agent-runtime/brain-prompt.js';
 import { removeAgentWorktree } from '../agent-runtime/worktree.js';
+import { newProjectGitDeliveryConfig, type DriverIsolationCapability } from '../agent-runtime/git-delivery-policy.js';
+import type { GitIntegrationRecord } from '../agent-runtime/git-delivery-tools.js';
+import { captureMemberBaseline, SwarmGitDelivery, type SwarmGitOwnerSettings } from './swarm-git-delivery.js';
 import { AgentTokenTable, type TokenScope } from '../agent-runtime/token-table.js';
 import { startAgentProcess, wireAgentEvents } from '../agent-runtime/agent-process.js';
 import { WriterFence } from '../agent-runtime/writer-fence.js';
@@ -106,6 +109,12 @@ export interface SwarmServiceDeps {
   exitConfirmMs?: number;
   /** The Swarm plane of the app-wide token table (U2); a private table without one. */
   tokens?: TokenScope<SwarmTokenEntry>;
+  /** Delivery settings of a nested Swarm's owner (its Workstream); null for a plain Swarm. */
+  gitOwnerSettings?: (swarmId: string) => SwarmGitOwnerSettings | null;
+  /** Verified driver isolation for managed Git writes (default: nothing verified, D7.1 §2.1). */
+  gitIsolation?: (cliId: string, mode?: string | null) => Partial<DriverIsolationCapability> | null;
+  /** Person terminals open in a directory (cleanup keeps such worktrees). */
+  terminalsAt?: (path: string) => boolean;
   now?: () => number;
 }
 
@@ -116,7 +125,8 @@ export interface AddMemberInput {
   model?: string | null;
   effort?: string | null;
   readOnly?: boolean;
-  workspace?: 'worktree' | 'inherit';
+  /** `integration`: a temporary writer in the coordinator's integration worktree (resolves one conflicted merge). */
+  workspace?: 'worktree' | 'inherit' | 'integration';
   /** For `inherit`: a teammate whose worktree this read-only member works in (default: the repository root). */
   inheritFrom?: string;
   channels?: string[];
@@ -229,9 +239,25 @@ export class SwarmService {
   private readonly waiters = new Set<BoardWaiter>();
   private readonly timelines = new Map<string, WorkerTimeline>();
   private disposed = false;
+  /** D7.1 managed Git tools, person Git settings and restart reconciliation. */
+  readonly git: SwarmGitDelivery;
 
   constructor(private readonly deps: SwarmServiceDeps) {
     this.store = deps.store;
+    this.git = new SwarmGitDelivery({
+      store: deps.store,
+      hasLiveWriter: (memberId) => this.hasLiveWriter(memberId),
+      isMemberBusy: (member) => this.isMemberBusy(member),
+      isCurrentWriter: (memberId) => this.isCurrentWriter(memberId),
+      ...(deps.gitOwnerSettings ? { ownerSettings: deps.gitOwnerSettings } : {}),
+      ...(deps.gitIsolation ? { isolationFor: deps.gitIsolation } : {}),
+      launchModeFor: (member) => {
+        const session = this.store.getSession(member.swarmId);
+        return session ? memberTier(session, member) : null;
+      },
+      ...(deps.terminalsAt ? { terminalsAt: deps.terminalsAt } : {}),
+      now: () => this.iso(),
+    });
     this.tokens = deps.tokens ?? new AgentTokenTable().scope<SwarmTokenEntry>('swarm');
     this.runtime = new WriterFence<MemberRuntime>({
       ...(deps.exitConfirmMs !== undefined ? { exitConfirmMs: deps.exitConfirmMs } : {}),
@@ -451,6 +477,12 @@ export class SwarmService {
     return this.runtime.hasLiveWriter(memberId);
   }
 
+  /** The member's registered process is the single writer of its worktree (not stopping, no host Git hold). */
+  isCurrentWriter(memberId: string): boolean {
+    const rt = this.runtime.get(memberId);
+    return Boolean(rt && !rt.stopping && !this.gitHeld.has(memberId));
+  }
+
   isMemberBusy(member: SwarmMember): boolean {
     return member.state === 'working' || this.delivering.has(member.id) || this.gitHeld.has(member.id);
   }
@@ -503,6 +535,10 @@ export class SwarmService {
       coordinatorSessionId: input.coordinatorSessionId ?? null,
       coordinatorSeenSeq: 0,
       ...(input.memberCeiling ? { memberCeiling: structuredClone(input.memberCeiling) } : {}),
+      // New Swarms start from the new-project delivery default; records without the field stay keep-changes.
+      gitDeliveryConfig: newProjectGitDeliveryConfig(),
+      gitDeliveryGoal: null,
+      gitIntegration: null,
       plan: null,
       createdAt: at,
       updatedAt: at,
@@ -692,6 +728,7 @@ export class SwarmService {
     if (input.policy === 'read-only' && !readOnly) {
       throw new OrchestrationError('invalid_argument', '只读档位请用 readOnly=true 添加成员。');
     }
+    if (input.workspace === 'integration') return this.addIntegrationMember(caller, session, { name, brief, readOnly, input });
     const workspaceMode = input.workspace ?? (readOnly ? 'inherit' : 'worktree');
     if (!readOnly && workspaceMode !== 'worktree') {
       throw new OrchestrationError('invalid_argument', '可写成员必须使用独立 worktree（单写者，I1）。');
@@ -707,6 +744,7 @@ export class SwarmService {
     let worktree: { worktreePath: string | null; branch: string | null; baseCommit: string | null; ownsBranch: boolean } = {
       worktreePath: null, branch: null, baseCommit: null, ownsBranch: false,
     };
+    let gitBaseline: SwarmMember['gitBaseline'] = null;
     if (workspaceMode === 'worktree') {
       const placed = await prepareWorkerWorktreePlacement({
         baseCwd: session.repoRootPath,
@@ -718,6 +756,8 @@ export class SwarmService {
       if (!placed.worktreePath) throw new OrchestrationError('worktree_failed', '无法为成员创建 worktree。');
       cwd = placed.worktreePath;
       worktree = { worktreePath: placed.worktreePath, branch: placed.branch, baseCommit: placed.baseCommit, ownsBranch: placed.ownsBranch };
+      // Taken before the member's first turn so GitCommit can tell its edits from setup.
+      gitBaseline = await captureMemberBaseline(placed.worktreePath);
     } else if (input.inheritFrom) {
       const source = this.requireMember(session.id, input.inheritFrom);
       if (!source.worktreePath) throw new OrchestrationError('invalid_argument', `@${source.name} 没有独立 worktree 可继承。`);
@@ -728,7 +768,8 @@ export class SwarmService {
     const member: SwarmMember = {
       id: memberId, swarmId: session.id, name, roleKind: 'member', state: 'waiting', cliId,
       model: input.model?.trim() || null, effort: input.effort?.trim() || null,
-      readOnly, ...(!readOnly && input.policy ? { policyCap: input.policy } : {}), workspaceMode, cwd, ...worktree, channels: [], brief,
+      readOnly, ...(!readOnly && input.policy ? { policyCap: input.policy } : {}), workspaceMode, cwd, ...worktree,
+      ...(gitBaseline ? { gitBaseline } : {}), channels: [], brief,
       // A member joining mid-Swarm starts from its brief, not the history before it.
       providerSessionId: null, lastSeenSeq: session.nextSeq - 1, pendingWakeSeqs: [], lastOutcomeUnknown: false, lastError: null,
       lastTurnText: null, turnCount: 0, postsThisTurn: 0, createdAt: at, updatedAt: at, killedAt: null,
@@ -741,6 +782,53 @@ export class SwarmService {
     if (cliId === 'antigravity' && !readOnly) {
       this.hostPost(session, `[风险提示] @${name} 使用 Antigravity：它在任何权限模式下都可能不经询问写入自己工作树以外的文件。Git 提交和推送仍会被拦截，写入主检出会在回合结束后被审计标记，但写入其他工作树无法发现。需要严格隔离时请改用 Codex 或 Claude。`);
     }
+    this.changed(session.id, 'member:added');
+    return member;
+  }
+
+  /**
+   * `swarm(action="add", workspace="integration")` (D7.1 §2.4): a temporary writer whose directory is
+   * the coordinator's integration worktree. It resolves one conflicted merge under the usual worktree
+   * boundary (host-owned Git subcommands stay blocked), never commits or pushes, and must be killed
+   * (OS exit confirmed) before GitMerge continue / abort / finalize. One at a time per integration.
+   */
+  private async addIntegrationMember(
+    caller: SwarmCaller, session: SwarmSession, opts: { name: string; brief: string; readOnly: boolean; input: AddMemberInput },
+  ): Promise<SwarmMember> {
+    if (caller.role !== 'coordinator') throw new OrchestrationError('operation_rejected', '只有协调者能添加临时整合成员。', { reason: 'permission_denied' });
+    if (opts.readOnly) throw new OrchestrationError('invalid_argument', '临时整合成员必须可写。');
+    const record = this.git.integration(session);
+    if (!record?.worktreePath) throw new OrchestrationError('operation_rejected', '还没有整合工作树：先 GitMerge(action="prepare")。', { reason: 'no_integration' });
+    if (record.paused || record.takenOverByPerson) throw new OrchestrationError('operation_rejected', '整合已暂停或被人接管，不能添加整合成员。', { reason: 'integration_paused' });
+    if (this.git.integrationWritersLive(session.id, record.id)) {
+      throw new OrchestrationError('operation_rejected', '这个整合已有一个临时整合成员；先 kill 它再添加新的。', { reason: 'integration_writer_exists' });
+    }
+    if (memberTier(session, { readOnly: false }) === 'read-only') throw new OrchestrationError('operation_rejected', '主对话是只读权限，不能添加可写的整合成员。');
+    const cliId = String(opts.input.cli ?? '').trim();
+    const refusal = headlessWorkerSupportError(cliId, 'workspace-write');
+    if (refusal) throw new OrchestrationError('invalid_argument', refusal.message);
+    if (!this.availableClis().includes(cliId)) throw new OrchestrationError('invalid_argument', `本机未安装或未启用 ${cliId}。`);
+    if (opts.input.policy !== undefined && !['workspace-write', 'full-auto'].includes(opts.input.policy)) {
+      throw new OrchestrationError('invalid_argument', `未知的权限档位：${String(opts.input.policy)}`);
+    }
+    const at = this.iso();
+    const member: SwarmMember = {
+      id: swarmId('swm'), swarmId: session.id, name: opts.name, roleKind: 'member', state: 'waiting', cliId,
+      model: opts.input.model?.trim() || null, effort: opts.input.effort?.trim() || null, readOnly: false,
+      ...(opts.input.policy ? { policyCap: opts.input.policy } : {}), workspaceMode: 'worktree', cwd: record.worktreePath,
+      worktreePath: record.worktreePath, branch: record.integrationBranch, ownsBranch: false, baseCommit: record.headOid,
+      integrationId: record.id, channels: [], brief: opts.brief,
+      providerSessionId: null, lastSeenSeq: session.nextSeq - 1, pendingWakeSeqs: [], lastOutcomeUnknown: false, lastError: null,
+      lastTurnText: null, turnCount: 0, postsThisTurn: 0, createdAt: at, updatedAt: at, killedAt: null,
+    };
+    this.store.runMutation(() => {
+      member.channels = this.ensureChannels(session, opts.input.channels ?? [], caller.name);
+      this.store.insertMember(member);
+    });
+    this.postMessage(caller, {
+      text: `@${opts.name} [integration] 你在整合工作树 ${record.integrationBranch} 里解决冲突：只编辑冲突文件，不要提交或推送；完成后在板上回报，协调者会 kill 你再继续合并。\n${opts.brief}`,
+      channel: member.channels[0] ?? SWARM_MAIN_CHANNEL,
+    });
     this.changed(session.id, 'member:added');
     return member;
   }
@@ -762,17 +850,79 @@ export class SwarmService {
 
   private async killMemberHeld(swarmIdValue: string, member: SwarmMember, opts: { force?: boolean }): Promise<void> {
     await this.stopRuntime(member.id);
-    if (member.worktreePath && (opts.force === true || this.deps.autoCleanup?.() !== false)) {
-      // Without force, `git branch -d` keeps a branch that holds commits nobody merged.
-      await removeAgentWorktree({
-        worktreePath: member.worktreePath,
-        repoRootPath: this.requireSession(swarmIdValue).repoRootPath,
-        force: opts.force === true,
-        deleteBranch: member.ownsBranch ? member.branch : null,
-        fallbackOid: member.baseCommit,
-      });
+    // An integration member works in the host-owned integration worktree: kill never removes it.
+    if (member.worktreePath && !member.integrationId) {
+      if (opts.force === true) {
+        // Person-only: discards the worktree and its branch.
+        await removeAgentWorktree({
+          worktreePath: member.worktreePath,
+          repoRootPath: this.requireSession(swarmIdValue).repoRootPath,
+          force: true,
+          deleteBranch: member.ownsBranch ? member.branch : null,
+          fallbackOid: member.baseCommit,
+        });
+      } else if (this.deps.autoCleanup?.() !== false) {
+        // The unified proof: a dirty or unproven worktree refuses the kill; a branch that is not
+        // contained by the delivery target (e.g. only pushed to its own upstream) is kept.
+        const session = this.requireSession(swarmIdValue);
+        const result = await this.git.cleanupMember(session, member);
+        if (result && !result.ok) throw new OrchestrationError('operation_rejected', `无法清理 @${member.name} 的 worktree：${result.error}`);
+        if (result && !result.worktreeRemoved) {
+          const reasons = result.kept.find((k) => k.object === 'worktree')?.reasons ?? [];
+          throw new OrchestrationError('operation_rejected', `@${member.name} 的 worktree 已保留（${reasons.join('；') || '未证明可安全删除'}）；改动留给人审阅，人可以在界面上强制结束。`, { reason: 'worktree_kept', reasons });
+        }
+        const branchKept = result?.kept.find((k) => k.object === 'branch');
+        if (result && member.ownsBranch && member.branch && !result.branchDeleted && branchKept) {
+          this.hostPost(session, `[cleanup] @${member.name} 的工作树已删除，分支 ${member.branch} 保留：${branchKept.reasons.join('；')}`);
+        }
+      }
     }
     await this.retireMember(member, 'killed');
+  }
+
+  // Managed Git delivery (D7.1) ------------------------------------------------------------------------
+
+  /** One managed Git tool for an authenticated caller; identity comes from the token, access is recomputed per call. */
+  gitTool(caller: SwarmCaller, tool: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+    return this.git.run(caller, tool, args);
+  }
+
+  /** Person (IPC): a plain Swarm's delivery ceiling, targets and requested level. */
+  async updateGitDelivery(swarmIdValue: string, update: Parameters<SwarmGitDelivery['updateConfig']>[1]): Promise<SwarmSession> {
+    const session = await this.git.updateConfig(swarmIdValue, update);
+    this.changed(session.id, 'swarm:git-config');
+    return session;
+  }
+
+  /** Person (IPC): integration record and pending managed Git steps, read-only. */
+  gitDeliverySnapshot(swarmIdValue: string): Record<string, unknown> {
+    return this.git.snapshot(swarmIdValue);
+  }
+
+  /** Person (IPC): pause durably, then retire every temporary integration member behind its OS exit. */
+  async takeoverIntegration(swarmIdValue: string): Promise<GitIntegrationRecord> {
+    const record = await this.git.takeover(swarmIdValue, (member) => this.retireMember(member, 'killed'));
+    this.changed(swarmIdValue, 'swarm:git-takeover');
+    return record;
+  }
+
+  /** Person (IPC): hands a paused or taken-over integration back to the coordinator. */
+  async resumeIntegration(swarmIdValue: string): Promise<GitIntegrationRecord> {
+    const record = await this.git.resume(swarmIdValue);
+    this.changed(swarmIdValue, 'swarm:git-resume');
+    return record;
+  }
+
+  /** Person (IPC): re-checks or discards a stuck pending managed Git step (a member's, or the integration's). */
+  async settlePendingGitAction(swarmIdValue: string, input: { memberId?: string | null; mode: 'reconcile' | 'discard' }): Promise<Record<string, unknown>> {
+    const result = await this.git.settlePending(swarmIdValue, input);
+    this.changed(swarmIdValue, 'swarm:git-settle');
+    return result;
+  }
+
+  /** Startup: reconciles write-ahead Git records of every writable Swarm (read-only ones untouched). */
+  recoverGitDelivery(): Promise<Array<{ swarmId: string; outcome: string }>> {
+    return this.git.recover();
   }
 
   /** Marks a member killed without touching Git. */

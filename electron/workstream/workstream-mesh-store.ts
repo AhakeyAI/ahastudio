@@ -29,13 +29,13 @@ export interface WorkstreamMeshStoreDeps {
 const AGENT_FIELDS = [
   'id', 'cliId', 'model', 'effort', 'readOnly', 'policyCap', 'workspaceMode', 'cwd', 'worktreePath', 'branch', 'ownsBranch',
   'baseCommit', 'providerSessionId', 'lastOutcomeUnknown', 'lastBoundaryAudit', 'lastError', 'lastTurnText', 'turnCount',
-  'createdAt', 'updatedAt',
+  'createdAt', 'updatedAt', 'gitBaseline', 'gitPendingAction', 'integrationId',
 ] as const;
 /** Fields only the mesh protocol keeps (`agent.mesh`). */
 const MESH_FIELDS = [
   'name', 'roleKind', 'state', 'brief', 'channels', 'lastSeenSeq', 'pendingWakeSeqs', 'postsThisTurn', 'grantRequests', 'grants', 'killedAt',
 ] as const;
-const OPTIONAL_FIELDS = new Set<string>(['policyCap', 'lastBoundaryAudit', 'grantRequests', 'grants']);
+const OPTIONAL_FIELDS = new Set<string>(['policyCap', 'lastBoundaryAudit', 'grantRequests', 'grants', 'gitBaseline', 'gitPendingAction', 'integrationId']);
 
 function clip(text: string, max = MAX_BOARD_SUMMARY): string {
   return text.length > max ? `${text.slice(0, max - 1)}…` : text;
@@ -359,6 +359,9 @@ export class WorkstreamMeshStore implements SwarmRepository {
       lastOutcomeUnknown: member.lastOutcomeUnknown,
       ...(member.lastOutcomeUnknown ? { lastOutcomeUnknownAt: member.updatedAt } : {}),
       ...(member.lastBoundaryAudit ? { lastBoundaryAudit: member.lastBoundaryAudit } : {}),
+      ...(member.gitBaseline ? { gitBaseline: member.gitBaseline } : {}),
+      ...(member.gitPendingAction ? { gitPendingAction: member.gitPendingAction } : {}),
+      ...(member.integrationId ? { integrationId: member.integrationId } : {}),
       lastError: member.lastError,
       lastTurnText: member.lastTurnText,
       turnCount: member.turnCount,

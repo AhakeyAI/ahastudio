@@ -240,6 +240,11 @@ const api = {
     memberAction: (opts) => ipcRenderer.invoke('swarm:member-action', opts),
     respondGrant: (opts) => ipcRenderer.invoke('swarm:respond-grant', opts),
     memberTimeline: (opts) => ipcRenderer.invoke('swarm:member-timeline', opts),
+    gitDeliverySnapshot: (opts) => ipcRenderer.invoke('swarm:git-delivery-snapshot', opts),
+    updateGitDelivery: (opts) => ipcRenderer.invoke('swarm:git-delivery-update', opts),
+    takeoverIntegration: (opts) => ipcRenderer.invoke('swarm:git-integration-takeover', opts),
+    resumeIntegration: (opts) => ipcRenderer.invoke('swarm:git-integration-resume', opts),
+    settlePendingGitAction: (opts) => ipcRenderer.invoke('swarm:git-pending-settle', opts),
     onChanged: (cb) => {
       const listener = (_, event) => cb(event);
       ipcRenderer.on('swarm:changed', listener);
@@ -304,6 +309,11 @@ const api = {
     resolveDocComment: (opts) => ipcRenderer.invoke('workstream:resolve-doc-comment', opts),
     startSwarm: (opts) => ipcRenderer.invoke('workstream:start-swarm', opts),
     postBoardMessage: (opts) => ipcRenderer.invoke('workstream:post-board', opts),
+    gitDeliverySnapshot: (opts) => ipcRenderer.invoke('workstream:git-delivery-snapshot', opts),
+    updateGitDelivery: (opts) => ipcRenderer.invoke('workstream:git-delivery-update', opts),
+    takeoverIntegration: (opts) => ipcRenderer.invoke('workstream:git-integration-takeover', opts),
+    resumeIntegration: (opts) => ipcRenderer.invoke('workstream:git-integration-resume', opts),
+    settlePendingGitAction: (opts) => ipcRenderer.invoke('workstream:git-pending-settle', opts),
     onEvent: (cb) => {
       const listener = (_, event) => cb(event);
       ipcRenderer.on('workstream:changed', listener);
