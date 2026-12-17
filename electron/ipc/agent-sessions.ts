@@ -3,6 +3,8 @@ import { existsSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } f
 import { basename, isAbsolute, join, relative, resolve } from 'node:path';
 import { z } from 'zod';
 import { AGENT_DRIVER_IDS, type AgentDriverCapabilities } from '../agent-drivers/driver-capabilities.js';
+import { collectAttachments, type AttachmentClaimPort } from '../agent-runtime/attachment-gc.js';
+import type { TimelineHistoryReader } from '../agent-runtime/timeline-journal.js';
 import type { DriverRegistry } from '../agent-drivers/driver-registry.js';
 import { WorkspaceFileSearch } from '../agent-drivers/workspace-file-search.js';
 import type { AgentTurnAttachment } from '../orchestration/agent-session-driver.js';
@@ -96,6 +98,15 @@ const openHistorySchema = z.object({ threadId, policy }).strict();
 const archiveSchema = z.object({ threadId, archived: z.boolean() }).strict();
 const setPermissionSchema = z.object({ id, permission }).strict();
 const approveDenialSchema = z.object({ id, denialId: z.string().min(1).max(64) }).strict();
+// Any durable timeline by its `workerHandle`: a conversation, a Workstream sub-agent or a Swarm member.
+const timelineHandle = z.string().max(160).regex(/^(?:agent-session-[a-f0-9-]{36}|workstream:[\w-]{1,96}|swarm:[\w-]{1,128})$/u);
+const pageSchema = z.object({
+  id: timelineHandle, beforeTurn: z.string().min(1).max(512).nullish(), beforeItem: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).nullish(),
+}).strict().refine((input) => input.beforeItem === undefined || input.beforeItem === null || input.beforeTurn, 'beforeItem needs beforeTurn');
+const textSchema = z.object({
+  id: timelineHandle, turnKey: z.string().min(1).max(512), itemId: z.string().max(512), field: z.string().regex(/^[A-Za-z]+(\.\d{1,5}\.[A-Za-z]+)?$/u).max(64),
+  offset: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(), limit: z.number().int().min(1).max(256 * 1024).optional(),
+}).strict();
 const respondSchema = z.object({
   id, requestId: z.string().min(1).max(64), allow: z.boolean(), reason: z.string().max(2_000).optional(),
 }).strict();
@@ -113,6 +124,10 @@ const WRITE_CHANNELS: ReadonlySet<string> = new Set([
   'rename', 'handoff', 'reclaim', 'goal', 'reload-tools', 'upload-feedback', 'open-history',
   'set-permission', 'approve-auto-review-denial',
 ]);
+/** Bounded local state mutations drained by `stopStateIpc()` on quit (never long-running CLI handshakes). */
+const STATE_WRITE_CHANNELS: ReadonlySet<string> = new Set([
+  'close', 'rename', 'unqueue', 'resume-queue', 'respond', 'answer', 'reclaim', 'set-permission', 'approve-auto-review-denial',
+]);
 
 export function registerAgentSessionsIpc(
   ctx: IpcContext,
@@ -125,6 +140,13 @@ export function registerAgentSessionsIpc(
     revealRuntimeConfig?: () => void;
     /** Where pasted images are kept, one folder per session; without it images cannot be attached. */
     attachmentsDir?: () => string;
+    /**
+     * Durable attachment claims: files of closed sessions are then removed only after every claim was
+     * released for a grace period. Without it they are removed at once.
+     */
+    attachmentClaims?: AttachmentClaimPort;
+    /** Durable history of every timeline, for older pages and full output; without it only conversations page. */
+    history?: TimelineHistoryReader;
     /** Native drivers the person can start sessions with. */
     drivers?: Pick<DriverRegistry, 'list'>;
     /** Opens the terminal pane that continues a handed-off conversation, and tells whether it still runs. */
@@ -176,8 +198,21 @@ export function registerAgentSessionsIpc(
     }
   };
 
+  const collect = () => {
+    if (!options.attachmentsDir || !options.attachmentClaims) return;
+    void (async () => {
+      // Wait for queued attachment claims and close timestamps to commit; if writes are failing,
+      // skip GC rather than deleting files whose claims have not reached SQLite yet.
+      if (options.history) await options.history.journal.flush();
+      await collectAttachments({
+        root: options.attachmentsDir!(), openSessions: new Set(manager.list().map((session) => session.id)),
+        claims: options.attachmentClaims!, now: Date.now(),
+      });
+    })().catch((error) => console.warn('[agent-sessions] attachment cleanup skipped:', error));
+  };
   // Images of sessions that no longer exist (closed, or dropped from history) are removed at start.
-  if (options.attachmentsDir) {
+  if (options.attachmentClaims) collect();
+  else if (options.attachmentsDir) {
     try {
       const known = new Set(manager.list().map((session) => session.id));
       for (const entry of readdirSync(options.attachmentsDir(), { withFileTypes: true })) {
@@ -192,6 +227,7 @@ export function registerAgentSessionsIpc(
   const secure = <T extends z.ZodTypeAny>(
     channel: string, schema: T, handler: (input: z.infer<T>) => Promise<Record<string, unknown>> | Record<string, unknown>, settings = false,
   ) => handleSecure(`agent-sessions:${channel}`, {
+    stateWrite: STATE_WRITE_CHANNELS.has(channel),
     schema, authorize: settings ? (event) => authorize(event) === true || event.sender.id === settingsWindowSenderId() : authorize,
     authorizeError: 'Sender is not an authorized application window',
     handler: async (input) => {
@@ -339,7 +375,8 @@ export function registerAgentSessionsIpc(
   });
   secure('close', targetSchema, async (input) => {
     await manager.close(input.id);
-    if (options.attachmentsDir) rmSync(imagesDir(input.id), { recursive: true, force: true });
+    if (options.attachmentClaims) collect();
+    else if (options.attachmentsDir) rmSync(imagesDir(input.id), { recursive: true, force: true });
     return {};
   });
   secure('rename', renameSchema, async (input) => {
@@ -405,7 +442,13 @@ export function registerAgentSessionsIpc(
     await requireCatalog().setThreadArchived(input.threadId, input.archived);
     return {};
   });
-  secure('timeline', targetSchema, (input) => ({ timeline: manager.getTimeline(input.id) }));
+  secure('timeline', targetSchema, async (input) => ({ timeline: await manager.timeline(input.id) }));
+  secure('timeline-page', pageSchema, async ({ id: handle, ...input }) => ({
+    page: options.history ? await options.history.page(handle, input) : await manager.timelinePage(handle, input),
+  }));
+  secure('timeline-text', textSchema, async ({ id: handle, ...input }) => ({
+    text: options.history ? await options.history.text(handle, input) : await manager.timelineText(handle, input),
+  }));
 
   const send = (channel: string, payload: unknown) => {
     const win = ctx.liveWindow();

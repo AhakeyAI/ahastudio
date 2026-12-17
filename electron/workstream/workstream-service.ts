@@ -34,6 +34,7 @@ import { paginateTranscript } from './workstream-transcript.js';
 import { captureAgentBaseline, WorkstreamGitDelivery, type WorkstreamGitConfigUpdate } from './workstream-git-delivery.js';
 import type { DriverIsolationCapability } from '../agent-runtime/git-delivery-policy.js';
 import type { GitIntegrationRecord } from '../agent-runtime/git-delivery-tools.js';
+import type { DurableTimelines } from '../agent-runtime/timeline-journal.js';
 import { WorkstreamRolloverController, type RolloverSessionPort, type WorkstreamRolloverOptions } from './workstream-rollover.js';
 import {
   WorkstreamTaskStore,
@@ -81,6 +82,8 @@ export interface WorkstreamServiceDeps {
   availableClis?: () => readonly string[];
   /** Live timeline patches of standalone sub-agents (pushed to the renderer, coalesced). */
   onAgentTimelinePatch?: (change: WorkerTimelineChange) => void;
+  /** Durable sub-agent history (runtime.db); without it each timeline is saved to its own JSON file. */
+  timelineHistory?: DurableTimelines;
   /** Overrides the git-based outcome measurement (tests, remote hosts). */
   measureOutcome?: (agent: WorkstreamAgent) => Promise<AgentOutcomeMeasurement>;
   /** Hard UTF-8 byte budget for a single `SendMessage` body to the Orchestrator (default 4 KiB, §5.2.2). */
@@ -268,6 +271,7 @@ export class WorkstreamService {
         buildTaskAgentPreamble(ws, agent, agent.taskId ? this.tasks.readTask(ws.id, agent.taskId) : null, policy, this.setupNotes(ws.id)),
       onPermissionRequest: (request) => this.onPermissionRequest(request),
       onTimelinePatch: (change) => deps.onAgentTimelinePatch?.(change),
+      ...(deps.timelineHistory ? { history: deps.timelineHistory } : {}),
       onDeliveryFailed: (agent, delivery) => this.notifyOrchestrator(agent.workstreamId, {
         priority: 'P1', kind: 'notice',
         text: delivery.status === 'unknown_acceptance'
@@ -335,6 +339,16 @@ export class WorkstreamService {
   /** A standalone sub-agent's live timeline (in-process only). */
   agentTimeline(agentId: string): WorkerTimelineSnapshot | null {
     return this.runner.agentTimeline(agentId);
+  }
+
+  /** A standalone sub-agent's timeline with the newest page of its durable history loaded. */
+  loadedAgentTimeline(agent: Pick<WorkstreamAgent, 'workstreamId' | 'id'>): Promise<WorkerTimelineSnapshot | null> {
+    return this.runner.loadedAgentTimeline(agent.workstreamId, agent.id);
+  }
+
+  /** Hands buffered sub-agent output tails to durable history (before the host drains it on exit). */
+  flushTimelineHistory(): void {
+    this.runner.flushHistory();
   }
 
   /** The Workstream's `setup-notes/*.md` for agent instructions ('' when none, or when they cannot be read). */
@@ -757,7 +771,7 @@ export class WorkstreamService {
    * ReadAgentTranscript: one page of a sub-agent's turns. Live timeline first (it includes the turn
    * still streaming), else the copy saved at its last turn end or exit. Read-only: creates nothing.
    */
-  readAgentTranscript(caller: WorkstreamCaller, args: Record<string, unknown>): Record<string, unknown> {
+  async readAgentTranscript(caller: WorkstreamCaller, args: Record<string, unknown>): Promise<Record<string, unknown>> {
     const agent = this.resolveAgent(caller.workstreamId, args.sessionId ?? args.agentId);
     if (agent.role === 'orchestrator') {
       throw new WorkstreamError('invalid_argument', 'Orchestrator 的对话就在主对话里，ReadAgentTranscript 只读子 Agent 的过程。');
@@ -767,9 +781,12 @@ export class WorkstreamService {
     if (agent.role === 'swarm-member') {
       const swarm = this.bridge.swarm;
       if (agent.swarmMemberId && swarm?.store.getMember(agent.swarmMemberId)) {
-        snapshot = swarm.memberTimeline(agent.swarmMemberId);
+        snapshot = await swarm.loadedMemberTimeline(agent.swarmMemberId);
         if (snapshot) source = 'swarm';
       }
+    } else if (this.runner.durableHistory) {
+      snapshot = await this.runner.loadedAgentTimeline(caller.workstreamId, agent.id);
+      if (snapshot?.turns.length) source = snapshot.alive ? 'live' : 'saved';
     } else {
       snapshot = this.runner.agentTimeline(agent.id);
       if (snapshot) source = 'live';
@@ -782,7 +799,8 @@ export class WorkstreamService {
     return {
       agentId: agent.id, handle: agent.handle, role: agent.role, status: agent.status, cliId: agent.cliId, source,
       ...page,
-      ...(page.totalTurns === 0 ? { note: '还没有可查看的回合记录（它尚未运行，或在本次启动前没有保存过时间线）。' } : {}),
+      ...(page.totalTurns === 0 ? { note: '还没有可查看的回合记录（它尚未运行，或在本次启动前没有保存过时间线）。' }
+        : snapshot?.olderHistory && !page.hasOlder ? { note: '更早的回合保存在会话记录里，这里只列出最近加载的部分。' } : {}),
     };
   }
 

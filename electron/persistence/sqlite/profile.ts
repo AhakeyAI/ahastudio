@@ -7,6 +7,7 @@ import { writeFileDurableSync } from '../durable-file-write.js';
 import { checkIntegrity, configureWriter, connect, immediate, probe } from './kernel.js';
 import { StorageError } from './errors.js';
 import { appRepository, createAppTables, verifyAppTables, type AppCall, type AppRepository } from './app-state.js';
+import { createRuntimeTables, historyRepository, verifyRuntimeTables, type HistoryCall, type HistoryRepository } from './runtime-sessions.js';
 import { checkSnapshotFiles, descriptorTemp, file, kinds, lockName, privateDir, protect, publish, readManifest,
   regular, restoreFiles, snapshotHashes, stage, stagingNames, verifySnapshot, type Kind, type Manifest } from './files.js';
 
@@ -28,6 +29,7 @@ function initialize(tmp: string, meta: Manifest, kind: Kind) {
         status TEXT NOT NULL CHECK(status IN ('active','paused','archived'))) STRICT;
         CREATE UNIQUE INDEX one_default ON workstreams(is_default) WHERE is_default=1;
         INSERT INTO workstreams VALUES ('ws_default','未分类 Workstream',1,'active')`);
+      if (kind === 'runtime') createRuntimeTables(db);
       db.exec(`PRAGMA user_version=${version}`);
     });
     checkIntegrity(db);
@@ -46,8 +48,9 @@ function inspectDb(db: DatabaseSync, meta: Manifest, kind: Kind) {
   }
   checkIntegrity(db);
   if (kind === 'app-state') verifyAppTables(db);
-  if (kind === 'runtime' && !db.prepare('SELECT id FROM workstreams WHERE is_default=1').get()) {
-    throw new StorageError('CORRUPT', 'Default workstream missing');
+  if (kind === 'runtime') {
+    verifyRuntimeTables(db);
+    if (!db.prepare('SELECT id FROM workstreams WHERE is_default=1').get()) throw new StorageError('CORRUPT', 'Default workstream missing');
   }
   return v;
 }
@@ -129,11 +132,19 @@ export class Profile {
   private readonly writers = new Map<Kind, DatabaseSync>();
   private meta?: Manifest;
   private app?: AppRepository;
+  private history?: HistoryRepository;
 
   application({ method, args }: AppCall) {
     if (!this.app) throw new StorageError('READ_ONLY', 'No writable profile');
     if (!Object.hasOwn(this.app, method)) throw new StorageError('INTERNAL', 'Unknown app operation');
     const run = this.app[method] as (...params: AppCall['args']) => unknown;
+    return run(...args);
+  }
+
+  runtime({ method, args }: HistoryCall) {
+    if (!this.history) throw new StorageError('READ_ONLY', 'No writable profile');
+    if (!Object.hasOwn(this.history, method)) throw new StorageError('INTERNAL', 'Unknown runtime operation');
+    const run = this.history[method] as (...params: HistoryCall['args']) => unknown;
     return run(...args);
   }
 
@@ -173,6 +184,7 @@ export class Profile {
         for (const suffix of ['-shm', '-wal']) protect(path + suffix);
       }
       this.app = appRepository(this.writers.get('app-state')!, dir);
+      this.history = historyRepository(this.writers.get('runtime')!);
       return { profileId: meta.profileId, readOnly: false };
     } catch (error) {
       try { this.close(); }
@@ -219,6 +231,7 @@ export class Profile {
       try { db.close(); } catch (err) { failures.push(`${kind}: ${err}`); }
     }
     this.app = undefined;
+    this.history = undefined;
     this.writers.clear();
     this.meta = undefined;
     try { this.lock?.close(); } catch (err) { failures.push(`lock: ${err}`); }

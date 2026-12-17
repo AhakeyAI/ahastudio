@@ -3,7 +3,11 @@ import { StorageError } from './errors.js';
 import type { Command } from './worker.js';
 import type { Profile } from './profile.js';
 import type { AppCall, AppState } from './app-state.js';
+import type { HistoryCall, HistoryState } from './runtime-sessions.js';
 export type { AppState } from './app-state.js';
+export type {
+  HistoryBatch, HistoryPage, HistorySessionKind, HistorySessionRow, HistorySessionWrite, HistoryState, HistoryTextWrite,
+} from './runtime-sessions.js';
 
 /** Main-process API. No SQL or arbitrary callbacks cross the worker boundary. */
 export async function openProfile(directory: string, restoreFrom?: string) {
@@ -70,8 +74,17 @@ export async function openProfile(directory: string, restoreFrom?: string) {
       readTidy: operation('readTidy'), saveTidy: operation('saveTidy'), recoverTidy: operation('recoverTidy'),
       readModels: operation('readModels'), saveModels: operation('saveModels'),
     };
+    const runtimeOperation = <K extends keyof HistoryState>(method: K) => (...args: Parameters<HistoryState[K]>) =>
+      send<Awaited<ReturnType<HistoryState[K]>>>({ type: 'runtime', call: { method, args } as HistoryCall });
+    const history: HistoryState = {
+      writeHistory: runtimeOperation('writeHistory'), recoverHistory: runtimeOperation('recoverHistory'),
+      historySessions: runtimeOperation('historySessions'), historyPage: runtimeOperation('historyPage'),
+      historyText: runtimeOperation('historyText'), historyByThread: runtimeOperation('historyByThread'),
+      historyIdentities: runtimeOperation('historyIdentities'), attachmentClaims: runtimeOperation('attachmentClaims'),
+      forgetAttachments: runtimeOperation('forgetAttachments'),
+    };
     return {
-      ...info, close, appState,
+      ...info, close, appState, history,
       probe: () => send<ReturnType<Profile['probe']>>({ type: 'probe' }),
       snapshot: (destination: string) => send<void>({ type: 'snapshot', destination }),
     };

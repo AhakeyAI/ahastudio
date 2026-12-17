@@ -192,7 +192,7 @@ export function codexItemUpdate(raw: unknown, completedAt?: number): WorkerTimel
       return {
         id, kind: 'command', command: codexCommandText(item.command) ?? string(item.command) ?? '', cwd: string(item.cwd) ?? null,
         status: codexStatus(item.status),
-        ...(typeof item.aggregatedOutput === 'string' ? { output: item.aggregatedOutput } : {}),
+        ...(typeof item.aggregatedOutput === 'string' && item.aggregatedOutput ? { output: item.aggregatedOutput } : {}),
         ...(typeof item.exitCode === 'number' ? { exitCode: item.exitCode } : {}),
         ...(typeof item.durationMs === 'number' ? { durationMs: item.durationMs } : {}),
         ...done,

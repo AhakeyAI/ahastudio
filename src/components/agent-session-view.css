@@ -228,6 +228,16 @@ html.handheld .agent-session-view > .aha-crew-overlay { top: 52px; }
 .asv-turn { display: flex; flex-direction: column; gap: 10px; min-width: 0; box-sizing: border-box; }
 .asv-turn-body { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
 .asv-turn-note { color: var(--asv-ink-2); font-size: 12px; }
+/* Durable history: older pages, earlier items of a large turn, full text kept outside the live copy. */
+.asv-older { display: flex; flex-direction: column; align-items: center; gap: 4px; min-height: 28px; font-size: 12px; }
+.asv-older-end { line-height: 28px; color: var(--asv-row-muted); }
+.asv-older-error { color: var(--asv-warn); overflow-wrap: anywhere; }
+.asv-link-btn { padding: 0; border: 0; background: none; color: var(--asv-ink-2); font: inherit; font-size: 12px; text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }
+.asv-link-btn:hover:not(:disabled) { color: var(--asv-ink-strong); }
+.asv-link-btn:disabled { cursor: default; opacity: 0.7; }
+.asv-full-text-btn { align-self: flex-start; margin-top: 4px; }
+.asv-full-text { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; margin-top: 4px; }
+.asv-full-text > .asv-output { align-self: stretch; max-height: 60vh; overflow: auto; }
 .asv-turn-body > [data-asv-row]:not(.asv-assistant, .asv-user, .asv-wake) + .asv-assistant { margin-top: 2px; }
 .asv-turn-body > .asv-assistant + [data-asv-row]:not(.asv-assistant) { margin-top: 2px; }
 .asv-turn-time { display: flex; justify-content: flex-end; margin-top: -2px; color: var(--asv-row-muted); font-size: 12px; font-variant-numeric: tabular-nums; user-select: none; }
@@ -903,6 +913,7 @@ html.handheld .agent-session-view > .aha-crew-overlay { top: 52px; }
 .asv-dock-inner { display: flex; flex-direction: column; gap: 6px; width: 100%; max-width: var(--asv-width); margin: 0 auto; pointer-events: auto; container-type: inline-size; }
 .asv-handoff { display: flex; align-items: center; gap: 8px; width: 100%; max-width: var(--asv-width); margin: 0 auto 6px; padding: 8px 12px; border: 1px solid color-mix(in srgb, var(--aha-info) 30%, var(--asv-line)); border-radius: 14px; background: color-mix(in srgb, var(--aha-info) 6%, var(--asv-surface)); box-shadow: var(--asv-shadow); font-size: 13px; pointer-events: auto; color: var(--aha-info); }
 .asv-handoff > span { flex: 1; min-width: 0; color: inherit; }
+.asv-storage-error { width: 100%; max-width: var(--asv-width); margin: 0 auto 6px; padding: 8px 12px; border: 1px solid color-mix(in srgb, var(--asv-warn) 35%, var(--asv-line)); border-radius: 14px; background: color-mix(in srgb, var(--asv-warn) 6%, var(--asv-surface)); box-shadow: var(--asv-shadow); color: var(--asv-ink-strong); font-size: 13px; overflow-wrap: anywhere; pointer-events: auto; }
 .asv-banner-lane { display: flex; flex-direction: column; gap: 6px; max-height: 40vh; overflow-y: auto; }
 .asv-banner { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border: 1px solid color-mix(in srgb, var(--asv-warn) 35%, var(--asv-line)); border-radius: 14px; background: color-mix(in srgb, var(--asv-warn) 6%, var(--asv-surface)); box-shadow: var(--asv-shadow); font-size: 13px; }
 .asv-banner.is-question { border-color: color-mix(in srgb, var(--workspace-accent) 35%, var(--asv-line)); background: color-mix(in srgb, var(--workspace-accent) 5%, var(--asv-surface)); }

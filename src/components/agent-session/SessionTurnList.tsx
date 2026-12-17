@@ -37,14 +37,14 @@ export const SessionTurnList = memo(function SessionTurnList({
 }) {
   const listRef = useRef<HTMLDivElement>(null);
   const [scrollMargin, setScrollMargin] = useState(0);
-  const hasTurns = turns.length > 0;
   useLayoutEffect(() => {
     const list = listRef.current;
     const scroller = scrollerRef.current;
     if (!list || !scroller) return;
     const next = Math.round(list.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop);
     if (next >= 0) setScrollMargin((prev) => (prev === next ? prev : next));
-  }, [hasTurns, scrollerRef]);
+    // Rows above the list (the older-records slot) can come and go, so re-measure as turns change.
+  }, [turns, scrollerRef]);
 
   const virtualize = useMemo(
     () => shouldVirtualizeTurns(turns, { minTurns: VIRTUALIZE_TURNS_MIN }),

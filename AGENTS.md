@@ -118,7 +118,10 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   host serves in `_context` (`tool-defs.ts`; definitions live in `workstream/workstream-tool-defs.ts` and
   `swarm/swarm-tool-defs.ts`, checked against `WORKSTREAM_TOOL_NAMES` by `check:arch`);
   `driver-launcher.ts`: real-CLI launch for every sub-agent; `agent-process.ts`: driver event wiring with
-  one liveness rule and the resume-or-fresh start shared by the runner and Swarm members). Golden Kernel
+  one liveness rule and the resume-or-fresh start shared by the runner and Swarm members;
+  `timeline-journal.ts`: the one batched, retried writer of durable timelines (`TimelineJournal`),
+  paged readers and `DurableTimelines` for sub-agent / Swarm member history; `attachment-gc.ts`:
+  claim-based attachment cleanup). Golden Kernel
   allowlist only; never imports `electron/swarm/` or `electron/workstream/` and never reads a store.
   Unification plan: `docs/workstream-swarm-unification.md`.
 - Git Workflow 2.0 M2 managed delivery (D7.1): `electron/agent-runtime/git-delivery-policy.ts`
@@ -189,7 +192,8 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
 - `src/components/AgentSessionView.tsx` + `src/components/agent-session/` — direct and sub-agent
   session UI (`ComposerPolicyPicker`, `SessionComposer`, etc.); pure logic lives in
   `src/lib/worker-timeline-model.ts`, `src/lib/session-capabilities.ts`,
-  `src/lib/composer-slash-commands.ts`, and `src/lib/timeline-scroll-anchoring.ts`.
+  `src/lib/composer-slash-commands.ts`, `src/lib/timeline-scroll-anchoring.ts`, and
+  `src/lib/timeline-history-model.ts` (durable-history paging, with `src/hooks/useTimelineHistory.ts`).
 - `electron/workstream/` — Workstreams platform, headless (`workstream-store.ts`, `workstream-tasks.ts`,
   `local-shared-space.ts`, `shared-space-provider.ts`, `workstream-agent-runner.ts`,
   `workstream-service.ts`, `workstream-wake-queue.ts`, `workstream-mesh-store.ts`, `ask-user-queue.ts`,
@@ -202,8 +206,11 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
     `wakeSession` / `onPersonTurn(submittedAt)`; legacy `onSwarmCoordinatorIdle` / `wakeSwarm` stay as
     aliases). `WorkstreamSessionSync` persists the Orchestrator's `running` state and pushes its tier
     into the Workstream and its nested Swarms.
-  - With Workstreams on, sessions live in `<userData>/workstreams/agent-sessions.json`; the legacy
-    `agent-sessions.json` is imported read-only once and never written. IPC:
+  - In the app, conversations and every sub-agent / Swarm member timeline live in the profile's
+    `runtime.db` (SQLite P2, `electron/persistence/sqlite/runtime-sessions.ts`, worker-only): no session
+    cap, full output kept, paged reads (≤ 50 turns / 1 MiB) via `agent-sessions:timeline-page` /
+    `timeline-text`; see `docs/sqlite-p2.md`. The JSON session files (`<userData>/workstreams/agent-sessions.json`,
+    legacy `agent-sessions.json`, `sessions/<agentId>.timeline.json`) remain only for standalone tests. IPC:
     `electron/ipc/workstream.ts` (person identity only, strict zod); renderer:
     `src/lib/workstream-{transport,client,ui-model,panel-model}.ts` and `src/components/workstream/`.
     `orchestration.workstreamsEnabled: false` is the rollback switch.

@@ -413,7 +413,6 @@ async function startPreview() {
   } = await import('./workstream/workstream-agent-runner.js');
   const { registerDisabledWorkstreamIpc, registerWorkstreamIpc } = await import('./ipc/workstream.js');
   const {
-    resolveAgentSessionStorageFiles,
     shutdownAgentPlatform,
     WorkstreamSessionSync,
   } = await import('./workstream/workstream-session-sync.js');
@@ -444,8 +443,23 @@ async function startPreview() {
   let memoryCwdOf: (target: import('./agent-runtime/brain-prompt.js').BrainTarget) => string = () => { throw new Error('memory_session_unavailable'); };
   const memorySync = new MemorySessionSync(autoMemory, memoryProjects, { enabled: memoryEnabled, cwdOf: (target) => memoryCwdOf(target) });
   let notifyMemoryChanged: (key?: string) => void = () => {};
+  // P2: every conversation and sub-agent timeline lives in runtime.db; no session JSON is read or written.
+  const { TimelineJournal, DurableTimelines } = await import('./agent-runtime/timeline-journal.js');
+  const { attachmentKey } = await import('./agent-runtime/attachment-gc.js');
+  const sessionHistory = profile.history;
+  // A turn still running in storage can never finish now: it is marked interrupted before anything reads it.
+  await sessionHistory.recoverHistory({ now: Date.now() });
+  const timelineJournal = new TimelineJournal({ port: sessionHistory });
+  const [directSessionRows, workstreamAgentRows, swarmMemberRows] = await Promise.all([
+    sessionHistory.historySessions({ kind: 'direct' }),
+    sessionHistory.historySessions({ kind: 'workstream-agent', includeClosed: true }),
+    sessionHistory.historySessions({ kind: 'swarm-member', includeClosed: true }),
+  ]);
+  const subAgentTimelines = new DurableTimelines(timelineJournal, sessionHistory, [...workstreamAgentRows, ...swarmMemberRows]);
+  const attachmentsRoot = join(profileRoot, 'attachments');
   const workstreamService = workstreamStore ? new WorkstreamService({
     brainPrompt,
+    timelineHistory: subAgentTimelines,
     store: workstreamStore,
     wakeQueue: systemWakes,
     endpointUrl: () => (controlPlane.listening ? controlPlane.url('workstream') : ''),
@@ -547,6 +561,8 @@ async function startPreview() {
       return swarmSessionHost.start(sessionId, input);
     },
     autoCleanup: () => swarmSettings().swarmAutoCleanup !== false,
+    history: subAgentTimelines,
+    historyOwner: (swarmId) => workstreamService?.bridge.workstreamForSwarm(swarmId) ?? swarmStore.ownerOf(swarmId),
   });
   const brainDeps: import('./project-brain-host.js').BrainHostDeps = {
     root: memoryRoot, sessions: { list: () => agentSessions.list() },
@@ -670,8 +686,6 @@ async function startPreview() {
     const info = agentSessions.list().find((entry) => entry.id === sessionId);
     return info?.sessionRole === 'orchestrator' ? info.workstreamId ?? null : null;
   };
-  const sessionStorage = resolveAgentSessionStorageFiles({ userDataDir: app.getPath('userData'), workstreamsEnabled });
-  if (sessionStorage.ensureWorkstreamsDir) mkdirSync(join(app.getPath('userData'), 'workstreams'), { recursive: true });
   const agentSessions = new AgentSessionManager({
     brainPrompt,
     launch: (sessionId, cwd, events, options) => driverRegistry.launch(sessionId, cwd, events, options),
@@ -710,11 +724,11 @@ async function startPreview() {
     swarmLobbyInstructions: () => buildSwarmLobbyInstructions(swarmAvailableClis()),
     // Same guard as the lobby: without the endpoint or node the conversation simply runs without memory tools.
     brainMcp: () => swarmEndpointReady && Boolean(resolveBinaryFromPath('node')) && memoryEnabled(),
-    // D1 / I10: with Workstreams the sessions live in their own file; the pre-Workstream
-    // agent-sessions.json is imported read-only once and never written again.
     modelCache: { initial: await db.readModels(), save: (provider, models) => db.saveModels({ provider, models }) },
-    storageFile: () => sessionStorage.storageFile,
-    ...(sessionStorage.legacyStorageFile ? { legacyStorageFile: () => sessionStorage.legacyStorageFile! } : {}),
+    history: {
+      journal: timelineJournal, port: sessionHistory, sessions: directSessionRows,
+      attachmentKey: (path) => attachmentKey(attachmentsRoot, path),
+    },
     workstreamsEnabled: () => workstreamsEnabled,
     defaultWorkstreamId: () => workstreamStore?.getActiveWorkstreamId() ?? workstreamStore?.getDefaultWorkstreamId() ?? null,
   });
@@ -874,7 +888,7 @@ async function startPreview() {
       return { accepted: true, queued: res.queued };
     },
     interruptOrchestrator: (sessionId) => agentSessions.interrupt(sessionId),
-    orchestratorTimeline: (sessionId) => agentSessions.getTimeline(sessionId),
+    orchestratorTimeline: (sessionId) => agentSessions.timeline(sessionId),
     onAgentTimeline: (listener) => {
       workstreamTimelineListeners.add(listener);
       return () => workstreamTimelineListeners.delete(listener);
@@ -925,7 +939,9 @@ async function startPreview() {
       const file = join(process.env.CODEX_HOME || join(app.getPath('home'), '.codex'), 'config.toml');
       shell.showItemInFolder(file);
     },
-    attachmentsDir: () => join(app.getPath('userData'), 'agent-session-attachments'),
+    attachmentsDir: () => attachmentsRoot,
+    attachmentClaims: sessionHistory,
+    history: subAgentTimelines,
     assertWritable: assertSessionWritable,
     terminal: {
       // Main opens the pane with the resume arguments it built, so the renderer never supplies argv.
@@ -962,7 +978,7 @@ async function startPreview() {
     projects: () => memoryProjects.list().map((p) => p.projectId).filter((key) => existsSync(autoMemory.paths(key).file)),
     setting: tidyUpSetting,
     chats: (key, since) => tidyUpChats({
-      sessions: () => agentSessions.list(), timeline: (id) => agentSessions.getTimeline(id), bind: (cwd) => memoryProjects.bind(cwd, false),
+      sessions: () => agentSessions.list(), timeline: (id) => agentSessions.timeline(id), bind: (cwd) => memoryProjects.bind(cwd, false),
     }, key, since),
     run: async (prompt, signal) => {
       const cli = tidyUpCli(swarmSettings().memoryTidyUp?.cli);
@@ -1007,6 +1023,14 @@ async function startPreview() {
     });
     return Promise.allSettled([sessions, platform, codexCatalog.dispose(), tidyStopped]).then(async results => {
       for (const result of results) if (result.status === 'rejected') console.warn('[shutdown]', result.reason);
+      // Every timeline producer has stopped: hand over buffered output tails, then drain history.
+      workstreamService?.flushTimelineHistory();
+      swarmService.flushTimelineHistory();
+      try {
+        await timelineJournal.close();
+      } catch (error) {
+        console.warn('[shutdown] session history not fully saved:', error);
+      }
       const writes = await Promise.allSettled([workspace.waitForPendingWrite(), settingsSettled(), memoryProjects.settled(), setupStopped]);
       for (const result of writes) if (result.status === 'rejected') console.warn('[shutdown]', result.reason);
       await autoMemory.record.historySettled();

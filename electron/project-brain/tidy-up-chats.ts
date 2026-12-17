@@ -6,7 +6,7 @@ import type { TidyUpChat } from './tidy-up.js'
 
 export type TidyUpSessionSource = {
   sessions: () => { id: string; cwd: string; title?: string | null; sessionRole?: string | null; status?: string }[]
-  timeline: (id: string) => WorkerTimelineSnapshot | null
+  timeline: (id: string) => WorkerTimelineSnapshot | null | Promise<WorkerTimelineSnapshot | null>
   bind: (cwd: string) => Promise<string | null>
 }
 
@@ -17,7 +17,7 @@ export async function tidyUpChats(source: TidyUpSessionSource, key: string, sinc
     if (session.sessionRole === 'member') continue
     if (!bound.has(session.cwd)) bound.set(session.cwd, await source.bind(session.cwd).catch(() => null))
     if (bound.get(session.cwd) !== key) continue
-    const timeline = source.timeline(session.id)
+    const timeline = await source.timeline(session.id)
     if (!timeline) continue
     const lines: TidyUpChat['lines'] = []
     let at = 0

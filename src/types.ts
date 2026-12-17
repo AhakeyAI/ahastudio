@@ -221,6 +221,8 @@ export interface AgentSessionInfo {
   contextUsage?: SessionContextUsage | null;
   /** Project memory the latest memory-loading turn carried (runtime only, never sent to the model). */
   brainContext?: SessionBrainContext | null;
+  /** Its history cannot be saved right now; writes are retried and new messages are refused (runtime only). */
+  storageError?: { code: string; message: string; at: number } | null;
   createdAt: number;
 }
 export interface SessionBrainItem { id: string; title: string; note?: string }
@@ -389,6 +391,15 @@ export interface AgentSessionsApi {
   respond: (opts: { id: string; requestId: string; allow: boolean; reason?: string }) => AgentSessionResult;
   close: (opts: { id: string }) => AgentSessionResult;
   timeline: (opts: { id: string }) => AgentSessionResult<{ timeline: WorkerTimelineSnapshot | null }>;
+  /**
+   * An older page of any durable timeline by its `workerHandle` (≤ 50 turns / 1 MiB): turns before
+   * `beforeTurn`, or with `beforeItem` that turn's items before that ordinal.
+   */
+  timelinePage?: (opts: { id: string; beforeTurn?: string | null; beforeItem?: number | null }) =>
+    AgentSessionResult<{ page: { turns: WorkerTimelineTurn[]; more: boolean; bytes: number } }>;
+  /** A slice (≤ 256K characters) of a field's full text kept in durable history; `itemId` is '' for the prompt. */
+  timelineText?: (opts: { id: string; turnKey: string; itemId: string; field: string; offset?: number; limit?: number }) =>
+    AgentSessionResult<{ text: { text: string; offset: number; total: number; done: boolean } }>;
   setOrchestration: (opts: { id: string; enabled: boolean }) => AgentSessionResult;
   /** `synced` is false when Codex was not running; it is renamed there once the session resumes. */
   rename: (opts: { id: string; title: string }) => AgentSessionResult<{ synced: boolean }>;
@@ -1211,6 +1222,8 @@ interface WorkerTimelineItemBase {
   id: string;
   startedAt: number | null;
   completedAt: number | null;
+  /** Fields whose full text outgrew the live copy and is kept in durable history → total characters. */
+  fullText?: Record<string, number>;
 }
 
 export interface WorkerTimelineFileChange {
@@ -1305,6 +1318,10 @@ export interface WorkerTimelineTurn {
   usage: Record<string, number> | null;
   error: string | null;
   itemsTrimmed?: boolean;
+  /** Durable history holds earlier items of this turn, before this item ordinal. */
+  itemsBefore?: number;
+  /** Turn fields kept in full only in durable history (`prompt`) → total characters. */
+  fullText?: Record<string, number>;
   items: WorkerTimelineItem[];
 }
 
@@ -1319,6 +1336,8 @@ export interface WorkerTimelineSnapshot {
   network?: boolean;
   alive: boolean;
   seq: number;
+  /** Durable history holds turns older than the oldest one here. */
+  olderHistory?: boolean;
   turns: WorkerTimelineTurn[];
 }
 

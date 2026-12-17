@@ -40,7 +40,7 @@ export interface WorkstreamIpcHost {
   /** The person's message in the Orchestrator conversation (it clears the Orchestrator's own unknown outcome). */
   sendToOrchestrator: (sessionId: string, input: { text: string; attachments?: AgentTurnAttachment[]; steer?: boolean }) => Promise<{ accepted: boolean; queued?: boolean }>;
   interruptOrchestrator?: (sessionId: string) => Promise<boolean>;
-  orchestratorTimeline?: (sessionId: string) => WorkerTimelineSnapshot | null;
+  orchestratorTimeline?: (sessionId: string) => WorkerTimelineSnapshot | null | Promise<WorkerTimelineSnapshot | null>;
   /** Live timeline patches of standalone sub-agents. */
   onAgentTimeline?: (listener: (change: WorkerTimelineChange) => void) => () => void;
   /** Resolves a folder to its Git root and default branch (null: not a repository). */
@@ -103,14 +103,14 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
     const headSeq = (service.store.getWorkstream(input.workstreamId)?.nextBoardSeq ?? 1) - 1;
     return { headSeq, events };
   });
-  secure('agent-timeline', z.object({ workstreamId, agentId }).strict(), (input) => {
+  secure('agent-timeline', z.object({ workstreamId, agentId }).strict(), async (input) => {
     const agent = agentOf(input.workstreamId, input.agentId);
     if (agent.role === 'orchestrator') {
       const sessionId = host.orchestratorSessionId(input.workstreamId);
-      return { timeline: sessionId ? host.orchestratorTimeline?.(sessionId) ?? null : null };
+      return { timeline: sessionId ? await host.orchestratorTimeline?.(sessionId) ?? null : null };
     }
-    if (agent.swarmMemberId) return { timeline: host.swarm?.memberTimeline(agent.swarmMemberId) ?? null };
-    return { timeline: service.agentTimeline(agent.id) };
+    if (agent.swarmMemberId) return { timeline: await host.swarm?.loadedMemberTimeline(agent.swarmMemberId) ?? null };
+    return { timeline: await service.loadedAgentTimeline(agent) };
   });
 
   // D7.1 managed Git delivery (person only) -------------------------------------------------------

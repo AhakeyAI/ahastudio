@@ -40,6 +40,7 @@ import { captureMemberBaseline, SwarmGitDelivery, type SwarmGitOwnerSettings } f
 import { AgentTokenTable, type TokenScope } from '../agent-runtime/token-table.js';
 import { startAgentProcess, wireAgentEvents } from '../agent-runtime/agent-process.js';
 import { WriterFence } from '../agent-runtime/writer-fence.js';
+import type { DurableTimelines } from '../agent-runtime/timeline-journal.js';
 import { autonomyProblem, effectiveMemberPolicy, hardBoundaryProblem, memberNetwork, memberPermission, memberTier, networkBoundaryProblem, type HardBoundaryScope } from '../agent-runtime/autonomy.js';
 import { swarmApprovedTools, SWARM_REQUIRED_TOOL } from './swarm-permissions.js';
 import { buildMemberPreamble, formatPostsForPrompt } from './swarm-prompts.js';
@@ -94,6 +95,10 @@ export interface SwarmServiceDeps {
   onChanged?: (swarmId: string, reason: string) => void;
   /** Live process events of every member's turns, for the renderer's member session view. */
   onMemberTimeline?: (change: WorkerTimelineChange) => void;
+  /** Durable member history (runtime.db); without it member timelines live in memory only. */
+  history?: DurableTimelines;
+  /** The Workstream that owns a Swarm, recorded with its members' history (null: the default one). */
+  historyOwner?: (swarmId: string) => string | null;
   /**
    * The running turn of a main conversation: who started it and when. Confirmations made in chat
    * (blueprint, one-time grants) count only inside a turn the person's own message started.
@@ -1012,7 +1017,10 @@ export class SwarmService {
     if (!session) return false;
     const members = this.store.listMembers(session.id);
     if (members.some((m) => this.runtime.has(m.id) || (m.roleKind === 'member' && m.state !== 'killed'))) return false;
-    for (const member of members) this.timelines.delete(member.id);
+    for (const member of members) {
+      this.timelines.delete(member.id);
+      this.deps.history?.close(swarmMemberTimelineHandle(member.id));
+    }
     this.coordinatorTokens.delete(session.id);
     this.tokens.revokeWhere((entry) => entry.kind === 'caller' && entry.caller.swarmId === session.id);
     this.store.removeSession(session.id);
@@ -1261,10 +1269,24 @@ export class SwarmService {
 
   // Member timelines ------------------------------------------------------------------------------
 
-  /** A member's live process timeline (kept in memory; the board is the durable record). */
+  /** A member's process timeline as loaded in this process (see `loadedMemberTimeline`). */
   memberTimeline(memberId: string): WorkerTimelineSnapshot | null {
     const member = this.store.getMember(memberId);
     return member ? this.timelineFor(member).snapshot() : null;
+  }
+
+  /** A member's timeline with the newest page of its durable history loaded. */
+  async loadedMemberTimeline(memberId: string): Promise<WorkerTimelineSnapshot | null> {
+    const member = this.store.getMember(memberId);
+    if (!member) return null;
+    const timeline = this.timelineFor(member);
+    await this.deps.history?.load(swarmMemberTimelineHandle(member.id), timeline);
+    return timeline.snapshot();
+  }
+
+  /** Hands buffered member output tails to durable history (before the host drains it on exit). */
+  flushTimelineHistory(): void {
+    for (const timeline of this.timelines.values()) timeline.flushHistory();
   }
 
   private timelineFor(member: SwarmMember): WorkerTimeline {
@@ -1273,6 +1295,10 @@ export class SwarmService {
       timeline = new WorkerTimeline({
         workerHandle: swarmMemberTimelineHandle(member.id), cliId: member.cliId, model: member.model, readOnly: member.readOnly,
         policy: member.readOnly ? 'read-only' : 'workspace-write',
+        ...(this.deps.history?.bind({
+          id: swarmMemberTimelineHandle(member.id), kind: 'swarm-member', workstreamId: this.historyOwner(member.swarmId),
+          agentId: member.id, swarmId: member.swarmId, cliId: member.cliId,
+        }, member.providerSessionId ?? null) ?? {}),
         redact: (text) => this.runtime.get(member.id)?.driver.redactText(text) ?? text,
         now: () => this.now(),
         onPatch: (change) => {
@@ -1287,6 +1313,14 @@ export class SwarmService {
       this.timelines.set(member.id, timeline);
     }
     return timeline;
+  }
+
+  private historyOwner(swarmIdValue: string): string | null {
+    try {
+      return this.deps.historyOwner?.(swarmIdValue) ?? null;
+    } catch {
+      return null;
+    }
   }
 
   // Turn delivery --------------------------------------------------------------------------------
