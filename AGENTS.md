@@ -209,7 +209,10 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   - In the app, conversations and every sub-agent / Swarm member timeline live in the profile's
     `runtime.db` (SQLite P2, `electron/persistence/sqlite/runtime-sessions.ts`, worker-only): no session
     cap, full output kept, paged reads (≤ 50 turns / 1 MiB) via `agent-sessions:timeline-page` /
-    `timeline-text`; see `docs/sqlite-p2.md`. The JSON session files (`<userData>/workstreams/agent-sessions.json`,
+    `timeline-text`; see `docs/sqlite-p2.md`. SQLite P3A adds the orchestration tables (Workstreams, repos, Swarms,
+    agents, tasks, board, AskUser, Shared Space metadata and write intents, receipts, revisions) to `runtime.db`
+    (`runtime-orchestration.ts`, port `profile.orchestration`; Shared Space bodies via `electron/persistence/sqlite-shared-space.ts`),
+    but the services still use their JSON stores until P3B; see `docs/sqlite-p3a.md`. The JSON session files (`<userData>/workstreams/agent-sessions.json`,
     legacy `agent-sessions.json`, `sessions/<agentId>.timeline.json`) remain only for standalone tests. IPC:
     `electron/ipc/workstream.ts` (person identity only, strict zod); renderer:
     `src/lib/workstream-{transport,client,ui-model,panel-model}.ts` and `src/components/workstream/`.

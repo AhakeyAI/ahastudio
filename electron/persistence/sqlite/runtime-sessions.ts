@@ -118,9 +118,11 @@ export function historyRepository(db: DatabaseSync) {
   function writeSession(s: HistorySessionWrite) {
     if (!s.id || !s.cliId) invalid('Invalid session record');
     const workstream = s.workstreamId ?? DEFAULT_WORKSTREAM;
-    // P2 keeps a minimal owner row for Workstreams that still live in their JSON store (P3A moves them).
+    // Until the runtime switches to orchestration commands (P3B), a session may name a Workstream that
+    // has no row yet; it gets a provisional owner row that createWorkstream later completes in place.
     if (workstream !== DEFAULT_WORKSTREAM) {
-      sql("INSERT INTO workstreams(id,title,is_default,status) VALUES (?,?,0,'active') ON CONFLICT(id) DO NOTHING").run(workstream, workstream);
+      sql("INSERT INTO workstreams(id,title,is_default,provisional,status) VALUES (?,?,0,1,'active') ON CONFLICT(id) DO NOTHING")
+        .run(workstream, workstream.slice(0, 200));
     }
     const existing = sql('SELECT epoch FROM agent_sessions WHERE id=?').get(s.id);
     let epoch = int(existing?.epoch);

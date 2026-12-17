@@ -2,10 +2,12 @@ import { parentPort } from 'node:worker_threads';
 import { Profile } from './profile.js';
 import type { AppCall } from './app-state.js';
 import type { HistoryCall } from './runtime-sessions.js';
+import type { OrchestrationCall } from './runtime-orchestration.js';
 import { describeError } from './errors.js';
 
 export type Command = { type: 'open'; directory: string; restoreFrom?: string }
   | { type: 'application'; call: AppCall } | { type: 'runtime'; call: HistoryCall }
+  | { type: 'orchestration'; call: OrchestrationCall }
   | { type: 'snapshot'; destination: string } | { type: 'probe' } | { type: 'close' };
 const profile = new Profile();
 const port = parentPort;
@@ -17,6 +19,7 @@ function execute(cmd: Command) {
     case 'snapshot': return profile.snapshot(cmd.destination);
     case 'application': return profile.application(cmd.call);
     case 'runtime': return profile.runtime(cmd.call);
+    case 'orchestration': return profile.orchestrate(cmd.call);
     case 'probe': return profile.probe();
     case 'close': return profile.close();
   }
