@@ -13,7 +13,8 @@ export interface RemoteIdentity {
   url: string | null;
 }
 
-function stripCredentials(url: string): string {
+/** Removes userinfo and any query string (`?token=...`) from a remote URL before it is persisted or shown. */
+export function stripCredentials(url: string): string {
   const trimmed = url.trim();
   try {
     const parsed = new URL(trimmed);
@@ -21,7 +22,10 @@ function stripCredentials(url: string): string {
       parsed.username = '';
       parsed.password = '';
     }
-    return parsed.toString();
+    const hadQuery = parsed.search !== '' || /\?/.test(trimmed);
+    parsed.search = '';
+    parsed.hash = '';
+    return hadQuery ? `${parsed.toString()}?[隐藏]` : parsed.toString();
   } catch {
     // scp-like `user@host:path` keeps the user (no secret); anything else is reported redacted.
     return safeGitError(trimmed);
@@ -77,7 +81,8 @@ export async function pushPinnedCommit(input: {
   if (!ref || !ref.startsWith('refs/heads/') || ref.length <= 11) return { ok: false, status: 'invalid_input', error: '推送目标必须是 refs/heads/<branch>' };
   let res;
   try {
-    res = await runGitCommand(['push', '--porcelain', '--', remote, `${source}:${ref}`], { cwd: input.cwd, timeoutMs: input.timeoutMs ?? 120_000 });
+    // Config such as push.followTags / push.recurseSubmodules must never add refs or remotes to a pinned push.
+    res = await runGitCommand(['push', '--porcelain', '--no-follow-tags', '--no-recurse-submodules', '--', remote, `${source}:${ref}`], { cwd: input.cwd, timeoutMs: input.timeoutMs ?? 120_000 });
   } catch (error) {
     res = null;
     const after = await remoteBranchOid(input.cwd, remote, ref);

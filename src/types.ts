@@ -1403,6 +1403,7 @@ export interface GitPendingAction {
   worktreePath?: string | null;
   remote?: string | null;
   destinationRef?: string | null;
+  remoteUrl?: string | null;
 }
 export interface GitIntegrationRecord {
   id: string;
@@ -1425,6 +1426,17 @@ export interface GitIntegrationRecord {
   pendingAction: GitPendingAction | null;
   createdAt: string;
   updatedAt: string;
+}
+/** How the person settles a stuck pending managed Git step. */
+export type GitSettleMode = 'reconcile' | 'discard';
+export interface GitSettleResult {
+  outcome: 'none' | 'discarded' | 'completed' | 'not_started' | 'not_applicable' | 'diverged' | 'unknown' | 'conflicted' | 'taken_over' | string;
+  pendingAction?: GitPendingAction | null;
+  integration?: GitIntegrationRecord;
+  agentId?: string;
+  handle?: string;
+  memberId?: string;
+  name?: string;
 }
 /** Read-only snapshot of a Workstream's or Swarm's managed Git delivery. */
 export interface GitDeliverySnapshot {
@@ -1575,6 +1587,7 @@ export interface SwarmApi {
   updateGitDelivery: (opts: { swarmId: string; config?: Partial<GitDeliveryTargetConfig> | null; goal?: GitDeliveryCeiling | null }) => SwarmResult<{ gitDeliveryConfig: GitDeliveryTargetConfig | null; gitDeliveryGoal: GitDeliveryCeiling | null }>;
   takeoverIntegration: (opts: { swarmId: string }) => SwarmResult<{ integration: GitIntegrationRecord }>;
   resumeIntegration: (opts: { swarmId: string }) => SwarmResult<{ integration: GitIntegrationRecord }>;
+  settlePendingGitAction: (opts: { swarmId: string; memberId?: string; mode: GitSettleMode }) => SwarmResult<{ result: GitSettleResult }>;
   onChanged: (cb: (event: { swarmId: string; reason: string }) => void) => () => void;
   onMemberTimelinePatch: (cb: (patch: WorkerTimelinePatch) => void) => () => void;
 }
@@ -1873,6 +1886,7 @@ export interface WorkstreamApi {
   updateGitDelivery: (opts: { workstreamId: string; config?: Partial<GitDeliveryTargetConfig> | null; goal?: GitDeliveryCeiling | null }) => WorkstreamResult<{ gitDeliveryConfig: GitDeliveryTargetConfig | null; gitDeliveryGoal: GitDeliveryCeiling | null }>;
   takeoverIntegration: (opts: { workstreamId: string }) => WorkstreamResult<{ integration: GitIntegrationRecord }>;
   resumeIntegration: (opts: { workstreamId: string }) => WorkstreamResult<{ integration: GitIntegrationRecord }>;
+  settlePendingGitAction: (opts: { workstreamId: string; agentId?: string; mode: GitSettleMode }) => WorkstreamResult<{ result: GitSettleResult }>;
   onEvent: (cb: (event: WorkstreamEvent) => void) => () => void;
   onAgentTimelinePatch: (cb: (patch: WorkerTimelinePatch) => void) => () => void;
 }

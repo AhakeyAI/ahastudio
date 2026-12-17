@@ -5,10 +5,17 @@ import {
   GitDeliveryRefusal,
   persistedGitDeliveryConfig,
   readGitIntegrationRecord,
+  gitScopeKey,
   reconcileActorPending,
   reconcileGitIntegration,
-  resumeGitIntegration,
+  resumeGitIntegrationByPerson,
+  settleActorPendingByPerson,
+  settleIntegrationPendingByPerson,
+  takeoverGitIntegration,
+  withGitScopeLock,
   type GitDeliveryActor,
+  type GitPersonPorts,
+  type GitSettleMode,
   type GitDeliveryPorts,
   type GitDeliveryScope,
   type GitDeliverySource,
@@ -34,6 +41,8 @@ export interface SwarmGitOwnerSettings {
   config: GitDeliveryTargetConfig | null;
   goal: GitDeliveryCeiling | null;
   deliveryTarget: string | null;
+  /** Serialization scope of the owner (the Workstream id key), shared with the Orchestrator's Git steps. */
+  scopeKey?: string;
 }
 
 /** What the Swarm Git plane needs from `SwarmService` (identity, liveness and the single-writer fence). */
@@ -46,7 +55,9 @@ export interface SwarmGitHost {
   isCurrentWriter(memberId: string): boolean;
   /** Owner settings of a nested Swarm; null for a plain Swarm (its own session settings apply). */
   ownerSettings?(swarmId: string): SwarmGitOwnerSettings | null;
-  isolationFor?(cliId: string): Partial<DriverIsolationCapability> | null;
+  isolationFor?(cliId: string, mode?: string | null): Partial<DriverIsolationCapability> | null;
+  /** The launch mode a member's driver runs in (e.g. its effective sandbox policy); keys verified isolation. */
+  launchModeFor?(member: SwarmMember): string | null;
   terminalsAt?(path: string): boolean;
   now(): string;
 }
@@ -113,8 +124,13 @@ export class SwarmGitDelivery {
     return shortBranchName(this.integration(session)?.targetRef ?? this.config(session)?.allowedTargetBranches[0] ?? session.targetBranch);
   }
 
-  private isolation(cliId: string): Partial<DriverIsolationCapability> | null {
-    return this.host.isolationFor ? this.host.isolationFor(cliId) : driverIsolationFor(cliId);
+  private isolation(cliId: string, mode: string | null): Partial<DriverIsolationCapability> | null {
+    return this.host.isolationFor ? this.host.isolationFor(cliId, mode) : driverIsolationFor(cliId, process.platform, mode);
+  }
+
+  /** A nested Swarm serializes on its Workstream's scope; a standalone Swarm on its own. */
+  scopeKey(swarmId: string): string {
+    return this.owner(swarmId)?.scopeKey ?? gitScopeKey('swarm', swarmId);
   }
 
   private actorFor(session: SwarmSession, caller: SwarmCaller): GitDeliveryActor {
@@ -131,10 +147,12 @@ export class SwarmGitDelivery {
     let role: GitDeliveryRole = 'swarm-member';
     if (member.readOnly) role = 'read-only';
     else if (member.workspaceMode !== 'worktree' || !member.worktreePath) role = 'inherited-workspace';
+    const mode = this.host.launchModeFor?.(member) ?? null;
     return {
       role, label: member.name, agentId: member.id, worktreePath: member.worktreePath, branch: member.branch, ownsBranch: member.ownsBranch,
-      baseCommit: member.baseCommit, baseline: member.gitBaseline ?? null, isolation: this.isolation(member.cliId),
+      baseCommit: member.baseCommit, baseline: member.gitBaseline ?? null, isolation: this.isolation(member.cliId, mode),
       integrationId: member.integrationId ?? null, pendingAction: member.gitPendingAction ?? null,
+      driver: { cliId: member.cliId, platform: process.platform, mode },
     };
   }
 
@@ -212,6 +230,20 @@ export class SwarmGitDelivery {
       integrationWritersLive: (id) => this.integrationWritersLive(swarmId, id),
       isWorktreeBusy: async (path) => this.busyAt(this.requireSession(swarmId), path),
       cleanupAgent: (ref) => this.cleanupByCoordinator(swarmId, ref),
+      scopeKey: () => this.scopeKey(swarmId),
+      now: () => this.host.now(),
+    };
+  }
+
+  private personPorts(swarmId: string): GitPersonPorts {
+    return {
+      scopeKey: this.scopeKey(swarmId),
+      read: () => this.integration(this.requireSession(swarmId)),
+      save: (next) => this.persist(swarmId, (s) => { s.gitIntegration = next; }),
+      writersLive: () => {
+        const record = this.integration(this.requireSession(swarmId));
+        return record ? this.integrationWritersLive(swarmId, record.id) : false;
+      },
       now: () => this.host.now(),
     };
   }
@@ -312,26 +344,61 @@ export class SwarmGitDelivery {
     const session = this.requireSession(swarmId);
     const record = this.integration(session);
     if (!record) throw new OrchestrationError('not_found', '这个 Swarm 没有进行中的整合。');
-    const next: GitIntegrationRecord = { ...record, paused: true, takenOverByPerson: true, pauseReason: 'taken_over', updatedAt: this.host.now() };
-    await this.persist(swarmId, (s) => { s.gitIntegration = next; });
-    for (const member of this.store.listMembers(swarmId)) {
-      if (member.integrationId === record.id && member.state !== 'killed') await retire(member);
+    if (this.store.isSessionReadOnly(swarmId)) throw new OrchestrationError('operation_rejected', 'Swarm 快照只读。', { reason: 'state_read_only' });
+    const integrationMembers = () => this.store.listMembers(swarmId).filter((m) => m.integrationId === record.id);
+    try {
+      return await takeoverGitIntegration({
+        ...this.personPorts(swarmId),
+        writersLive: () => integrationMembers().some((m) => this.host.hasLiveWriter(m.id)),
+        stopWriters: async () => {
+          for (const member of integrationMembers()) {
+            if (member.state !== 'killed' || this.host.hasLiveWriter(member.id)) await retire(member);
+          }
+        },
+      });
+    } catch (error) {
+      throw swarmGitError(error);
     }
-    return next;
   }
 
   async resume(swarmId: string): Promise<GitIntegrationRecord> {
     const session = this.requireSession(swarmId);
-    const record = this.integration(session);
-    if (!record) throw new OrchestrationError('not_found', '这个 Swarm 没有进行中的整合。');
+    if (!this.integration(session)) throw new OrchestrationError('not_found', '这个 Swarm 没有进行中的整合。');
     if (this.store.isSessionReadOnly(swarmId)) throw new OrchestrationError('operation_rejected', 'Swarm 快照只读。', { reason: 'state_read_only' });
-    if (this.integrationWritersLive(swarmId, record.id)) {
-      throw new OrchestrationError('operation_rejected', '临时整合成员仍在运行；先 kill 它再恢复。', { reason: 'writer_still_running' });
+    try {
+      return await resumeGitIntegrationByPerson(this.personPorts(swarmId));
+    } catch (error) {
+      throw swarmGitError(error);
     }
-    const next = await resumeGitIntegration(record, this.host.now());
-    if (!next) throw new OrchestrationError('operation_rejected', '无法读取整合工作树的状态，暂时不能恢复。', { reason: 'unknown_outcome' });
-    await this.persist(swarmId, (s) => { s.gitIntegration = next; });
-    return next;
+  }
+
+  /** The person re-checks or drops a stuck pending step: one member's (`memberId`) or the integration's own. */
+  async settlePending(swarmId: string, input: { memberId?: string | null; mode: GitSettleMode }): Promise<Record<string, unknown>> {
+    const session = this.requireSession(swarmId);
+    if (this.store.isSessionReadOnly(swarmId)) throw new OrchestrationError('operation_rejected', 'Swarm 快照只读。', { reason: 'state_read_only' });
+    try {
+      if (!input.memberId) {
+        if (!this.integration(session)) throw new OrchestrationError('not_found', '这个 Swarm 没有进行中的整合。');
+        const settled = await settleIntegrationPendingByPerson(this.personPorts(swarmId), input.mode);
+        return { outcome: settled.outcome, integration: settled.integration };
+      }
+      const member = this.store.getMember(input.memberId);
+      if (!member || member.swarmId !== swarmId) throw new OrchestrationError('not_found', `成员不存在：${input.memberId}`);
+      const settled = await settleActorPendingByPerson(this.scopeKey(swarmId), {
+        read: () => this.store.getMember(member.id)?.gitPendingAction ?? null,
+        repoRootPath: member.worktreePath && existsSync(member.worktreePath) ? member.worktreePath : session.repoRootPath,
+        save: async (next) => {
+          this.store.runMutation(() => {
+            member.gitPendingAction = next;
+            member.updatedAt = this.host.now();
+          });
+          await this.store.flushDurable();
+        },
+      }, input.mode);
+      return { memberId: member.id, name: member.name, ...settled };
+    } catch (error) {
+      throw swarmGitError(error);
+    }
   }
 
   /** Restart reconciliation of every writable Swarm; read-only snapshots get zero side effects. */
@@ -340,25 +407,29 @@ export class SwarmGitDelivery {
     for (const session of this.store.listSessions()) {
       if (this.store.isSessionReadOnly(session.id)) continue;
       try {
-        const record = this.integration(session);
-        if (record?.pendingAction) {
-          const reconciled = await reconcileGitIntegration(record, this.host.now());
-          if (reconciled.changed) await this.persist(session.id, (s) => { s.gitIntegration = reconciled.record; });
-          report.push({ swarmId: session.id, outcome: reconciled.outcome });
-        }
-        for (const member of this.store.listMembers(session.id)) {
-          const pending = member.gitPendingAction;
-          if (!pending) continue;
-          const root = member.worktreePath && existsSync(member.worktreePath) ? member.worktreePath : session.repoRootPath;
-          if ((await reconcileActorPending(pending, root)) === null) {
-            this.store.runMutation(() => { member.gitPendingAction = null; });
-            await this.store.flushDurable();
-          }
-        }
+        await withGitScopeLock(this.scopeKey(session.id), () => this.recoverOne(session, report));
       } catch (error) {
         console.warn(`[swarm] Git delivery recovery of ${session.id} failed:`, error);
       }
     }
     return report;
+  }
+
+  private async recoverOne(session: SwarmSession, report: Array<{ swarmId: string; outcome: string }>): Promise<void> {
+    const record = this.integration(session);
+    if (record?.pendingAction) {
+      const reconciled = await reconcileGitIntegration(record, this.host.now());
+      if (reconciled.changed) await this.persist(session.id, (s) => { s.gitIntegration = reconciled.record; });
+      report.push({ swarmId: session.id, outcome: reconciled.outcome });
+    }
+    for (const member of this.store.listMembers(session.id)) {
+      const pending = member.gitPendingAction;
+      if (!pending) continue;
+      const root = member.worktreePath && existsSync(member.worktreePath) ? member.worktreePath : session.repoRootPath;
+      if ((await reconcileActorPending(pending, root)) === null) {
+        this.store.runMutation(() => { member.gitPendingAction = null; });
+        await this.store.flushDurable();
+      }
+    }
   }
 }

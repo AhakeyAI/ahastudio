@@ -112,7 +112,7 @@ export interface SwarmServiceDeps {
   /** Delivery settings of a nested Swarm's owner (its Workstream); null for a plain Swarm. */
   gitOwnerSettings?: (swarmId: string) => SwarmGitOwnerSettings | null;
   /** Verified driver isolation for managed Git writes (default: nothing verified, D7.1 §2.1). */
-  gitIsolation?: (cliId: string) => Partial<DriverIsolationCapability> | null;
+  gitIsolation?: (cliId: string, mode?: string | null) => Partial<DriverIsolationCapability> | null;
   /** Person terminals open in a directory (cleanup keeps such worktrees). */
   terminalsAt?: (path: string) => boolean;
   now?: () => number;
@@ -251,6 +251,10 @@ export class SwarmService {
       isCurrentWriter: (memberId) => this.isCurrentWriter(memberId),
       ...(deps.gitOwnerSettings ? { ownerSettings: deps.gitOwnerSettings } : {}),
       ...(deps.gitIsolation ? { isolationFor: deps.gitIsolation } : {}),
+      launchModeFor: (member) => {
+        const session = this.store.getSession(member.swarmId);
+        return session ? memberTier(session, member) : null;
+      },
       ...(deps.terminalsAt ? { terminalsAt: deps.terminalsAt } : {}),
       now: () => this.iso(),
     });
@@ -907,6 +911,13 @@ export class SwarmService {
     const record = await this.git.resume(swarmIdValue);
     this.changed(swarmIdValue, 'swarm:git-resume');
     return record;
+  }
+
+  /** Person (IPC): re-checks or discards a stuck pending managed Git step (a member's, or the integration's). */
+  async settlePendingGitAction(swarmIdValue: string, input: { memberId?: string | null; mode: 'reconcile' | 'discard' }): Promise<Record<string, unknown>> {
+    const result = await this.git.settlePending(swarmIdValue, input);
+    this.changed(swarmIdValue, 'swarm:git-settle');
+    return result;
   }
 
   /** Startup: reconciles write-ahead Git records of every writable Swarm (read-only ones untouched). */

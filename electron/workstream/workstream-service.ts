@@ -19,6 +19,7 @@ import { SHARED_SPACE_MAX_DOC_BYTES, type SharedDocWriteResult, type SharedSpace
 import {
   buildTaskAgentPreamble,
   resolveAgentPolicy,
+  resolveAgentTier,
   WorkstreamAgentRunner,
   type AgentOutcomeMeasurement,
   type PendingPermissionRequest,
@@ -104,7 +105,7 @@ export interface WorkstreamServiceDeps {
   /** Thresholds and cooldown of the automatic compact / rollover (tests). */
   rollover?: WorkstreamRolloverOptions;
   /** Verified driver isolation for managed Git writes (default: nothing verified, D7.1 §2.1). */
-  gitIsolation?: (cliId: string) => Partial<DriverIsolationCapability> | null;
+  gitIsolation?: (cliId: string, mode?: string | null) => Partial<DriverIsolationCapability> | null;
   /** Person terminals open in a directory (cleanup keeps such worktrees). */
   terminalsAt?: (path: string) => boolean;
   now?: () => number;
@@ -289,6 +290,10 @@ export class WorkstreamService {
       isAgentActive: (agent) => agent.status !== 'idle' || this.runner.isRunning(agent.id) || this.runner.queuedMessages(agent.id) > 0,
       isCurrentWriter: (agent) => this.runner.hasRuntime(agent.id) && !this.runner.lifecycleHold(agent.id),
       ...(deps.gitIsolation ? { isolationFor: deps.gitIsolation } : {}),
+      launchModeFor: (agent) => {
+        const ws = this.store.getWorkstream(agent.workstreamId);
+        return ws ? resolveAgentTier(ws.autonomy, agent) : null;
+      },
       ...(deps.terminalsAt ? { terminalsAt: deps.terminalsAt } : {}),
       now: () => new Date(now()).toISOString(),
     });
@@ -726,6 +731,11 @@ export class WorkstreamService {
   /** Person (IPC): hands a paused or taken-over integration back to the Orchestrator. */
   resumeIntegration(workstreamId: string): Promise<GitIntegrationRecord> {
     return this.git.resume(workstreamId);
+  }
+
+  /** Person (IPC): re-checks or discards a stuck pending managed Git step (an agent's, or the integration's). */
+  settlePendingGitAction(workstreamId: string, input: { agentId?: string | null; mode: 'reconcile' | 'discard' }): Promise<Record<string, unknown>> {
+    return this.git.settlePending(workstreamId, input);
   }
 
   /** Startup: reconciles write-ahead Git records of every writable Workstream (read-only ones untouched). */

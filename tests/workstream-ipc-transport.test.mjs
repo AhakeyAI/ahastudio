@@ -98,6 +98,28 @@ test('IPC: only the main window may call, payloads are strict, and the caller is
   assert.ok(store.listBoardEvents(ws.id).some((e) => /TASK-1 已删除/.test(e.summary)));
 });
 
+test('IPC: only the person settles a stuck pending managed Git step (reconcile keeps, discard clears)', async (t) => {
+  const rt = await setup(t);
+  const { invoke, ws, store, service } = rt;
+  const dev = store.insertAgent(ws.id, { role: 'task-agent', title: 'dev', handle: 'dev', cliId: 'codex', cwd: rt.repo, readOnly: false });
+  const wal = { operationId: 'op-stuck', kind: 'commit', expectedSourceOid: null, expectedTargetOid: null, headOid: 'f'.repeat(40), mergeHeadOid: null, startedAt: new Date().toISOString(), branch: 'main', paths: ['x.txt'] };
+  store.updateAgent(ws.id, dev.id, { gitPendingAction: wal });
+  assert.deepEqual(await invoke('git-pending-settle', { workstreamId: ws.id, agentId: dev.id, mode: 'discard' }, 99), { ok: false, error: 'Unauthorized IPC sender' });
+  assert.deepEqual(await invoke('git-pending-settle', { workstreamId: ws.id, agentId: dev.id, mode: 'drop' }), { ok: false, error: 'Invalid IPC payload' });
+  assert.deepEqual(await invoke('git-pending-settle', { workstreamId: ws.id, agentId: dev.id, mode: 'discard', role: 'orchestrator' }), { ok: false, error: 'Invalid IPC payload' });
+  const kept = await invoke('git-pending-settle', { workstreamId: ws.id, agentId: dev.id, mode: 'reconcile' });
+  assert.equal(kept.ok, true, JSON.stringify(kept));
+  assert.notEqual(kept.result.outcome, 'completed');
+  assert.equal(store.getAgent(ws.id, dev.id).gitPendingAction.operationId, 'op-stuck', 'an unproven WAL is never dropped by reconcile');
+  const cleared = await invoke('git-pending-settle', { workstreamId: ws.id, agentId: dev.id, mode: 'discard' });
+  assert.equal(cleared.ok, true, JSON.stringify(cleared));
+  assert.equal(cleared.result.outcome, 'discarded');
+  assert.equal(store.getAgent(ws.id, dev.id).gitPendingAction ?? null, null);
+  const orch = startMcp(service.orchestratorCredentials(ws.id));
+  t.after(() => orch.close());
+  assert.ok(!(await orch.tools()).some((name) => /settle/i.test(name)), 'agents never reach the person-only settle');
+});
+
 test('IPC: the snapshot carries tasks, unreadable tasks, counters and agents without ever exposing an ackToken', async (t) => {
   const rt = await setup(t);
   const { invoke, ws, store, service, repo } = rt;

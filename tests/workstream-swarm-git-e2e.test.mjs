@@ -469,15 +469,19 @@ test('M2-2 real-Git E2E: three agents, integration worktree, conflict hand-off, 
   assert.match(git(iwt, 'symbolic-ref', '--short', 'HEAD'), /^aha\/integration\//);
 
   // The person takes over: the pause is durable and every coordinator step waits; resume hands it back.
+  const previewed = (handle) => preview.sources.find((s) => s.agent === handle).sourceOid;
   const taken = await service.takeoverIntegration(ws.id);
   assert.equal(taken.takenOverByPerson, true);
-  await assert.rejects(orch.call('GitMerge', { action: 'merge', source: 'alpha' }), (e) => e.data?.reason === 'integration_paused');
+  assert.equal(taken.pauseReason, 'taken_over');
+  await assert.rejects(orch.call('GitMerge', { action: 'merge', source: 'alpha', expectedSourceOid: previewed('alpha') }), (e) => e.data?.reason === 'integration_paused');
   const resumedRecord = await service.resumeIntegration(ws.id);
   assert.equal(resumedRecord.paused, false);
 
-  assert.equal((await orch.call('GitMerge', { action: 'merge', source: 'alpha' })).status, 'fast-forward');
-  assert.equal((await orch.call('GitMerge', { action: 'merge', source: 'beta' })).status, 'merged');
-  const conflict = await orch.call('GitMerge', { action: 'merge', source: 'gamma' });
+  // A merge is bound to the previewed commit: no OID, no merge.
+  await assert.rejects(orch.call('GitMerge', { action: 'merge', source: 'alpha' }), (e) => e.data?.reason === 'expected_source_oid_required');
+  assert.equal((await orch.call('GitMerge', { action: 'merge', source: 'alpha', expectedSourceOid: previewed('alpha') })).status, 'fast-forward');
+  assert.equal((await orch.call('GitMerge', { action: 'merge', source: 'beta', expectedSourceOid: previewed('beta') })).status, 'merged');
+  const conflict = await orch.call('GitMerge', { action: 'merge', source: 'gamma', expectedSourceOid: previewed('gamma') });
   assert.equal(conflict.status, 'conflict');
   assert.deepEqual(conflict.conflictFiles, ['shared.txt']);
   // The write-ahead record is in workstream.json, so a restart finds the conflict addressable.

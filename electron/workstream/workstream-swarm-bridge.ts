@@ -6,6 +6,7 @@ import type { SwarmCaller, SwarmMember, SwarmPost, SwarmSession } from '../swarm
 import { assertWorkstreamCallWritable, type WorkstreamCaller } from './workstream-permissions.js';
 import { buildWorkstreamSwarmInstructions } from './workstream-swarm-instructions.js';
 import { workstreamDeliveryTarget } from './workstream-git-delivery.js';
+import { gitScopeKey } from '../agent-runtime/git-delivery-tools.js';
 import type { WorkstreamStore } from './workstream-store.js';
 import type { WorkstreamTaskStore } from './workstream-tasks.js';
 import { WorkstreamError, type WorkstreamAgent, type WorkstreamAgentStatus, type WorkstreamTask } from './workstream-types.js';
@@ -104,7 +105,10 @@ export class WorkstreamSwarmBridge {
         const owner = this.workstreamForSwarm(swarmId);
         const ws = owner ? this.host.store.getWorkstream(owner) : undefined;
         if (!ws) return downstream.gitOwnerSettings?.(swarmId) ?? null;
-        return { config: ws.gitDeliveryConfig ?? null, goal: ws.gitDeliveryGoal ?? null, deliveryTarget: workstreamDeliveryTarget(ws, ws.primaryRepoId) };
+        return {
+          config: ws.gitDeliveryConfig ?? null, goal: ws.gitDeliveryGoal ?? null, deliveryTarget: workstreamDeliveryTarget(ws, ws.primaryRepoId),
+          scopeKey: gitScopeKey('workstream', ws.id),
+        };
       },
     };
   }

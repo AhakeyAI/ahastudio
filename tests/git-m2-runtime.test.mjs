@@ -9,7 +9,10 @@ import test from 'node:test';
 import {
   GitDeliveryEngine, GitDeliveryRefusal, reconcileActorPending, reconcileGitIntegration, resumeGitIntegration,
   readGitIntegrationRecord, persistedGitDeliveryConfig, driverIsolationFor, GIT_DELIVERY_TOOL_NAMES,
+  takeoverGitIntegration, resumeGitIntegrationByPerson, settleIntegrationPendingByPerson, settleActorPendingByPerson,
+  settleActorPending,
 } from '../dist-electron/agent-runtime/git-delivery-tools.js';
+import { pushPinnedCommit, readRemoteIdentity, stripCredentials } from '../dist-electron/git/git-push.js';
 import { readGitDeliveryConfig } from '../dist-electron/agent-runtime/git-delivery-policy.js';
 import { captureWorktreeBaseline } from '../dist-electron/git/git-controlled-commit.js';
 import { cleanupAgentWorktree } from '../dist-electron/agent-runtime/worktree.js';
@@ -114,6 +117,7 @@ function host(fx, { config = DELIVER, goal = 'deliver-target', parent = AUTO_NET
       state.pending[state.as] = next ? structuredClone(next) : null;
     },
     assertWriter: () => true,
+    scopeKey: () => `test:${fx.repo}`,
     integrationWritersLive: () => state.writersLive,
     isWorktreeBusy: async () => state.busy,
     cleanupAgent: async (ref) => {
@@ -194,9 +198,13 @@ test('three agents deliver through the integration worktree with WAL before ever
   assert.ok(existsSync(iwt));
   assert.notEqual(iwt.toLowerCase(), fx.repo.toLowerCase());
 
-  assert.equal((await h.call('orchestrator', 'GitMerge', { action: 'merge', source: 'a' })).status, 'fast-forward');
-  assert.equal((await h.call('orchestrator', 'GitMerge', { action: 'merge', source: 'b', expectedSourceOid: fx.head(B.worktreePath) })).status, 'merged');
-  const conflict = await h.call('orchestrator', 'GitMerge', { action: 'merge', source: 'c' });
+  await h.refused('orchestrator', 'GitMerge', { action: 'merge', source: 'a' }, 'invalid_argument', 'expected_source_oid_required');
+  await h.refused('orchestrator', 'GitMerge', { action: 'merge', source: 'a', expectedSourceOid: fx.head(B.worktreePath) }, 'operation_rejected', 'stale_oid');
+  const previewed = (label) => preview.sources.find((s) => s.agent === label).sourceOid;
+  assert.equal(previewed('a'), aTip);
+  assert.equal((await h.call('orchestrator', 'GitMerge', { action: 'merge', source: 'a', expectedSourceOid: previewed('a') })).status, 'fast-forward');
+  assert.equal((await h.call('orchestrator', 'GitMerge', { action: 'merge', source: 'b', expectedSourceOid: previewed('b') })).status, 'merged');
+  const conflict = await h.call('orchestrator', 'GitMerge', { action: 'merge', source: 'c', expectedSourceOid: previewed('c') });
   assert.equal(conflict.status, 'conflict');
   assert.deepEqual(conflict.conflictFiles, ['shared.txt']);
   assert.match(conflict.note, /临时整合 Agent/);
@@ -443,7 +451,8 @@ test('restart reconciliation, takeover and resume follow the Git state', { timeo
   assert.equal(out.record.sources[0].status, 'merged_target');
 
   // Push: confirmed once with ls-remote; anything else pauses as unknown.
-  const pushPending = pending({ kind: 'push', expectedSourceOid: headB, headOid: headB, remote: 'origin', destinationRef: 'refs/heads/main', branch: 'main' });
+  const originUrl = (await readRemoteIdentity(fx.repo, 'origin')).url;
+  const pushPending = pending({ kind: 'push', remoteUrl: originUrl, expectedSourceOid: headB, headOid: headB, remote: 'origin', destinationRef: 'refs/heads/main', branch: 'main' });
   out = await reconcileGitIntegration(withPending(pushPending), at);
   assert.equal(out.outcome, 'unknown');
   run(fx.repo, 'push', '-q', 'origin', 'main');
@@ -678,8 +687,10 @@ test('plain Swarm plane: members commit through MCP, the coordinator integrates 
   const git = (tool, args) => service.gitTool(coordinator, tool, args);
   const prepared = await git('GitMerge', { action: 'prepare' });
   assert.equal(prepared.ok, true, JSON.stringify(prepared));
-  assert.equal((await git('GitMerge', { action: 'merge', source: 'b' })).status, 'fast-forward');
-  const conflict = await git('GitMerge', { action: 'merge', source: 'c' });
+  const direct = await git('GitMergePreview', { sources: ['b', 'c'] });
+  const previewed = (name) => direct.sources.find((s) => s.agent === name).sourceOid;
+  assert.equal((await git('GitMerge', { action: 'merge', source: 'b', expectedSourceOid: previewed('b') })).status, 'fast-forward');
+  const conflict = await git('GitMerge', { action: 'merge', source: 'c', expectedSourceOid: previewed('c') });
   assert.equal(conflict.status, 'conflict');
 
   // Durable before return: a fresh store over the same file sees the conflicted merge.
@@ -702,4 +713,280 @@ test('plain Swarm plane: members commit through MCP, the coordinator integrates 
   assert.equal(fx.head(), head);
   const snapshot = service.gitDeliverySnapshot(swarm.id);
   assert.deepEqual(snapshot.integration.sources.map((s) => s.status), ['merged_target', 'merged_target']);
+});
+
+// ---------------------------------------------------------------- M2-2 review regressions
+
+/** The person's side of the same integration scope the engine serializes on. */
+function personPorts(h, extra = {}) {
+  return {
+    scopeKey: h.ports.scopeKey(),
+    read: () => (h.state.integration ? structuredClone(h.state.integration) : null),
+    save: async (next) => {
+      h.state.personSaves = [...(h.state.personSaves ?? []), next ? structuredClone(next) : null];
+      h.state.integration = next ? structuredClone(next) : null;
+    },
+    writersLive: () => h.state.writersLive,
+    now: () => new Date().toISOString(),
+    ...extra,
+  };
+}
+
+function commitOn(actor, file, content) {
+  writeFileSync(join(actor.worktreePath, file), content);
+  run(actor.worktreePath, 'add', '--', file);
+  run(actor.worktreePath, 'commit', '-q', '-m', `edit ${file}`);
+  return run(actor.worktreePath, 'rev-parse', 'HEAD');
+}
+
+test('takeover while GitMerge(merge) is in flight: stopping first, merge result kept, then taken_over', { timeout: 300_000 }, async (t) => {
+  const fx = fixture(t);
+  const h = host(fx);
+  h.state.actors.a = await agentFor(fx, 'a');
+  h.state.actors.b = await agentFor(fx, 'b');
+  const aTip = commitOn(h.state.actors.a, 'a.txt', 'a\n');
+  const bTip = commitOn(h.state.actors.b, 'b.txt', 'b\n');
+  const prepared = await h.call('orchestrator', 'GitMerge', { action: 'prepare' });
+  const iwt = prepared.worktreePath;
+  const order = [];
+  let takeover = null;
+  let queued = null;
+  const save = h.ports.saveIntegration;
+  h.ports.saveIntegration = async (next) => {
+    await save(next);
+    if (next?.pendingAction?.kind === 'merge' && !next.pendingAction.mergeHeadOid && !takeover) {
+      // The WAL is durable and the merge is about to run: the person takes over now.
+      takeover = takeoverGitIntegration(personPorts(h, {
+        stopWriters: async () => { order.push('stop'); },
+      }));
+      assert.equal(h.state.integration.pauseReason, 'stopping', 'stopping is durable before any waiting');
+      assert.equal(h.state.integration.takenOverByPerson, false);
+      // A coordinator step queued after the pause must not start.
+      queued = h.engine.run('GitMerge', { action: 'merge', source: 'b', expectedSourceOid: bTip });
+    } else if (next?.pendingAction === null) {
+      order.push('merge-settled');
+    }
+  };
+  const merged = await h.call('orchestrator', 'GitMerge', { action: 'merge', source: 'a', expectedSourceOid: aTip });
+  assert.equal(merged.status, 'fast-forward', JSON.stringify(merged));
+  const record = await takeover;
+  await assert.rejects(queued, (e) => e instanceof GitDeliveryRefusal && e.data.reason === 'integration_paused');
+  const final = h.state.integration;
+  for (const r of [record, final]) {
+    assert.equal(r.paused, true);
+    assert.equal(r.takenOverByPerson, true);
+    assert.equal(r.pauseReason, 'taken_over');
+  }
+  assert.equal(final.headOid, fx.head(iwt), 'the in-flight merge result was not lost');
+  assert.equal(final.headOid, aTip);
+  assert.equal(final.pendingAction, null);
+  assert.deepEqual(final.sources.map((s) => [s.label, s.status]), [['a', 'in_integration']]);
+  assert.ok(order.indexOf('merge-settled') >= 0);
+  const takenOverSave = h.state.personSaves.findIndex((r) => r?.pauseReason === 'taken_over');
+  assert.equal(takenOverSave, h.state.personSaves.length - 1, 'taken_over is written last');
+});
+
+test('two concurrent GitMerge(merge) calls serialize on the scope and keep headOid equal to the integration HEAD', { timeout: 300_000 }, async (t) => {
+  const fx = fixture(t);
+  const h = host(fx);
+  h.state.actors.a = await agentFor(fx, 'a');
+  h.state.actors.b = await agentFor(fx, 'b');
+  const aTip = commitOn(h.state.actors.a, 'a.txt', 'a\n');
+  const bTip = commitOn(h.state.actors.b, 'b.txt', 'b\n');
+  const prepared = await h.call('orchestrator', 'GitMerge', { action: 'prepare' });
+  h.state.as = 'orchestrator';
+  const [first, second] = await Promise.all([
+    h.engine.run('GitMerge', { action: 'merge', source: 'a', expectedSourceOid: aTip }),
+    h.engine.run('GitMerge', { action: 'merge', source: 'b', expectedSourceOid: bTip }),
+  ]);
+  assert.equal(first.status, 'fast-forward', JSON.stringify(first));
+  assert.equal(second.status, 'merged', JSON.stringify(second));
+  const head = fx.head(prepared.worktreePath);
+  assert.equal(h.state.integration.headOid, head);
+  assert.deepEqual(run(prepared.worktreePath, 'rev-list', '--parents', '-n', '1', 'HEAD').split(' ').slice(1), [aTip, bTip]);
+  assert.equal(h.state.integration.pendingAction, null);
+  assert.deepEqual(h.state.integration.sources.map((s) => s.status), ['in_integration', 'in_integration']);
+  // Each WAL was written against the HEAD the previous step produced.
+  const wal = h.state.saves.filter((s) => s.record?.pendingAction?.kind === 'merge' && !s.record.pendingAction.mergeHeadOid);
+  assert.deepEqual(wal.map((s) => s.record.pendingAction.headOid), [wal[0].git.integrationHead, aTip]);
+});
+
+test('takeover whose writer stop is unconfirmed stays stopping and never reports taken_over', { timeout: 120_000 }, async (t) => {
+  const fx = fixture(t);
+  const h = host(fx);
+  await h.call('orchestrator', 'GitMerge', { action: 'prepare' });
+  const stopUnconfirmed = Object.assign(new Error('无法确认进程已退出'), { data: { reason: 'stop_unconfirmed' } });
+  await assert.rejects(takeoverGitIntegration(personPorts(h, { stopWriters: async () => { throw stopUnconfirmed; } })), (e) => e === stopUnconfirmed);
+  assert.equal(h.state.integration.paused, true);
+  assert.equal(h.state.integration.pauseReason, 'stopping');
+  assert.equal(h.state.integration.takenOverByPerson, false);
+  // The stop returned but a writer still holds its process: still stopping.
+  h.state.writersLive = true;
+  await assert.rejects(takeoverGitIntegration(personPorts(h, { stopWriters: async () => {} })), (e) => e instanceof GitDeliveryRefusal && e.data.reason === 'stop_unconfirmed');
+  assert.equal(h.state.integration.pauseReason, 'stopping');
+  assert.equal(h.state.integration.takenOverByPerson, false);
+  await h.refused('orchestrator', 'GitMerge', { action: 'prepare' }, 'operation_rejected', 'integration_paused');
+  // Once the exit is confirmed, the retry completes the takeover.
+  h.state.writersLive = false;
+  const taken = await takeoverGitIntegration(personPorts(h, { stopWriters: async () => {} }));
+  assert.equal(taken.pauseReason, 'taken_over');
+  assert.equal(taken.takenOverByPerson, true);
+});
+
+test('resume reconciles first: a finalize and a push that finished before the takeover advance the record', { timeout: 300_000 }, async (t) => {
+  const fx = fixture(t);
+  const h = host(fx);
+  h.state.actors.a = await agentFor(fx, 'a');
+  const aTip = commitOn(h.state.actors.a, 'a.txt', 'a\n');
+  await h.call('orchestrator', 'GitMerge', { action: 'prepare' });
+  await h.call('orchestrator', 'GitMerge', { action: 'merge', source: 'a', expectedSourceOid: aTip, strategy: 'no-ff' });
+  const head = h.state.integration.headOid;
+  const startMain = fx.head();
+  const at = new Date().toISOString();
+  // finalize moved main, then the person took over before the record was updated.
+  run(fx.repo, 'merge', '-q', '--ff-only', head);
+  h.state.integration = {
+    ...h.state.integration, paused: true, takenOverByPerson: true, pauseReason: 'taken_over',
+    pendingAction: { operationId: 'op-f', kind: 'finalize', expectedSourceOid: head, expectedTargetOid: startMain, headOid: head, mergeHeadOid: null, startedAt: at, branch: 'main' },
+  };
+  let resumed = await resumeGitIntegrationByPerson(personPorts(h));
+  assert.equal(resumed.paused, false);
+  assert.equal(resumed.takenOverByPerson, false);
+  assert.equal(resumed.pendingAction, null);
+  assert.equal(resumed.finalizedOid, head);
+  assert.deepEqual(resumed.sources.map((s) => s.status), ['merged_target']);
+
+  // A delivery push that landed before the takeover.
+  const identity = await readRemoteIdentity(fx.repo, 'origin');
+  const pushPending = { operationId: 'op-p', kind: 'push', expectedSourceOid: head, expectedTargetOid: null, headOid: head, mergeHeadOid: null, startedAt: at, remote: 'origin', destinationRef: 'refs/heads/main', branch: 'main', remoteUrl: identity.url };
+  h.state.integration = { ...h.state.integration, remoteIdentity: identity, paused: true, takenOverByPerson: true, pauseReason: 'taken_over', pendingAction: pushPending };
+  // Not on the remote yet: resume refuses and the unknown push stays visible.
+  await assert.rejects(resumeGitIntegrationByPerson(personPorts(h)), (e) => e instanceof GitDeliveryRefusal && e.data.reason === 'unknown_outcome');
+  assert.equal(h.state.integration.takenOverByPerson, true);
+  assert.equal(h.state.integration.pendingAction.kind, 'push');
+  run(fx.repo, 'push', '-q', 'origin', 'main');
+  resumed = await resumeGitIntegrationByPerson(personPorts(h));
+  assert.equal(resumed.pendingAction, null);
+  assert.deepEqual(resumed.sources.map((s) => s.status), ['pushed']);
+  assert.equal(resumed.paused, false);
+
+  // A push whose outcome cannot be proven is settled by the person: discard only while paused.
+  h.state.integration = { ...resumed, pendingAction: { ...pushPending, operationId: 'op-q', expectedSourceOid: aTip } };
+  await assert.rejects(settleIntegrationPendingByPerson(personPorts(h), 'discard'), (e) => e.data?.reason === 'integration_not_paused');
+  h.state.integration.paused = true;
+  h.state.integration.pauseReason = 'unknown_outcome';
+  const kept = await settleIntegrationPendingByPerson(personPorts(h), 'reconcile');
+  assert.equal(kept.outcome, 'unknown');
+  assert.ok(kept.integration.pendingAction);
+  const dropped = await settleIntegrationPendingByPerson(personPorts(h), 'discard');
+  assert.equal(dropped.outcome, 'discarded');
+  assert.equal(h.state.integration.pendingAction, null);
+  assert.equal((await resumeGitIntegrationByPerson(personPorts(h))).paused, false);
+});
+
+test('actor push WAL clears only at the exact expected OID on the pinned remote URL', { timeout: 120_000 }, async (t) => {
+  const fx = fixture(t);
+  const A = await agentFor(fx, 'a');
+  const first = commitOn(A, 'a.txt', 'a\n');
+  const second = commitOn(A, 'a.txt', 'a2\n');
+  const identity = await readRemoteIdentity(fx.repo, 'origin');
+  const wal = { operationId: 'op', kind: 'push', expectedSourceOid: second, expectedTargetOid: null, headOid: second, mergeHeadOid: null, startedAt: '', remote: 'origin', destinationRef: 'refs/heads/aha/a', branch: 'aha/a', remoteUrl: identity.url };
+  // Absent on the remote: kept.
+  let out = await settleActorPending(wal, fx.repo);
+  assert.equal(out.outcome, 'unknown');
+  assert.equal(out.pending, wal);
+  // Remote at an unexpected OID: kept as diverged (never silently cleared).
+  run(fx.repo, 'push', '-q', 'origin', `${first}:refs/heads/aha/a`);
+  out = await settleActorPending(wal, fx.repo);
+  assert.equal(out.outcome, 'diverged');
+  assert.equal(out.pending, wal);
+  assert.ok(await reconcileActorPending(wal, fx.repo));
+  // Exactly the expected OID: cleared.
+  run(fx.repo, 'push', '-q', 'origin', `${second}:refs/heads/aha/a`);
+  out = await settleActorPending(wal, fx.repo);
+  assert.equal(out.outcome, 'completed');
+  assert.equal(out.pending, null);
+  // The remote was redirected since the WAL was written: ls-remote is not trusted.
+  const other = join(fx.base, 'other.git');
+  run(fx.repo, 'init', '--bare', '-q', '-b', 'main', other);
+  run(fx.repo, 'push', '-q', other, `${second}:refs/heads/aha/a`);
+  run(fx.repo, 'remote', 'set-url', 'origin', other);
+  out = await settleActorPending(wal, fx.repo);
+  assert.equal(out.outcome, 'unknown');
+  assert.ok(out.pending);
+  // A WAL without a pinned URL fails closed.
+  run(fx.repo, 'remote', 'set-url', 'origin', fx.remote);
+  assert.equal((await settleActorPending({ ...wal, remoteUrl: undefined }, fx.repo)).outcome, 'unknown');
+});
+
+test('push hardening: pinned push never follows tags; remote URLs lose credentials and query tokens', { timeout: 120_000 }, async (t) => {
+  const fx = fixture(t);
+  run(fx.repo, 'config', 'push.followTags', 'true');
+  run(fx.repo, 'config', 'push.recurseSubmodules', 'on-demand');
+  writeFileSync(join(fx.repo, 'x.txt'), 'x\n');
+  run(fx.repo, 'add', 'x.txt');
+  run(fx.repo, 'commit', '-q', '-m', 'x');
+  run(fx.repo, 'tag', '-a', 'v-secret', '-m', 'annotated');
+  const head = fx.head();
+  const pushed = await pushPinnedCommit({ cwd: fx.repo, remote: 'origin', sourceOid: head, destinationRef: 'refs/heads/main' });
+  assert.equal(pushed.ok, true, JSON.stringify(pushed));
+  assert.equal(run(fx.repo, '--git-dir', fx.remote, 'rev-parse', 'refs/heads/main'), head);
+  assert.equal(tryRun(fx.repo, '--git-dir', fx.remote, 'rev-parse', '-q', '--verify', 'refs/tags/v-secret'), null, 'push.followTags is ignored');
+  assert.equal(stripCredentials('https://user:pw@example.com/r.git?token=abc123'), 'https://example.com/r.git?[隐藏]');
+  assert.equal(stripCredentials('https://example.com/r.git'), 'https://example.com/r.git');
+  assert.ok(!stripCredentials('https://example.com/r.git?access_token=s3cr3t#frag').includes('s3cr3t'));
+});
+
+test('person settles a stuck actor WAL (reconcile keeps, discard clears) and GitCommit is unblocked; agents cannot reach it', { timeout: 300_000 }, async (t) => {
+  const fx = fixture(t);
+  const h = host(fx);
+  h.state.actors.a = await agentFor(fx, 'a');
+  const A = h.state.actors.a;
+  const reviewed = fx.head(A.worktreePath);
+  // A commit WAL whose branch moved somewhere unexplained (verify_failed / diverged).
+  commitOn(A, 'moved.txt', 'moved\n');
+  const moved = fx.head(A.worktreePath);
+  h.state.pending.a = { operationId: 'op-x', kind: 'commit', expectedSourceOid: null, expectedTargetOid: null, headOid: reviewed, mergeHeadOid: null, startedAt: '', branch: 'aha/a', worktreePath: A.worktreePath, paths: ['other.txt'] };
+  edit(A.worktreePath, 'next.txt', 'next\n');
+  await h.refused('a', 'GitCommit', { paths: ['next.txt'], message: 'next', expectedHeadOid: moved }, 'operation_rejected', 'unknown_outcome');
+  const actorPorts = {
+    read: () => h.state.pending.a ?? null,
+    repoRootPath: A.worktreePath,
+    save: async (next) => { h.state.pending.a = next; },
+  };
+  const kept = await settleActorPendingByPerson(h.ports.scopeKey(), actorPorts, 'reconcile');
+  assert.equal(kept.outcome, 'diverged');
+  assert.ok(h.state.pending.a, 'reconcile never drops a diverged WAL');
+  const held = await cleanupWorkstreamAgent({
+    ws: { repos: [{ repoId: 'r1', rootPath: fx.repo, defaultBranch: 'main' }], primaryRepoId: 'r1', gitIntegration: null, gitDeliveryConfig: null },
+    agent: { repoId: 'r1', worktreePath: A.worktreePath, branch: A.branch, ownsBranch: true, baseCommit: A.baseCommit, gitBaseline: null, gitPendingAction: h.state.pending.a },
+    repoRootPath: fx.repo, activity: { users: false, terminals: false },
+  });
+  assert.equal(held.worktreeRemoved, false, 'a stuck WAL keeps the worktree');
+  const discarded = await settleActorPendingByPerson(h.ports.scopeKey(), actorPorts, 'discard');
+  assert.equal(discarded.outcome, 'discarded');
+  assert.equal(h.state.pending.a, null);
+  const committed = await h.call('a', 'GitCommit', { paths: ['next.txt'], message: 'next', expectedHeadOid: moved });
+  assert.equal(committed.ok, true, JSON.stringify(committed));
+  // Person-only: no plane offers a settle tool, and the engine refuses unknown tools.
+  for (const names of [swarmToolsForRole('coordinator'), swarmToolsForRole('member'), workstreamToolsForRole('orchestrator'), workstreamToolsForRole('task-agent')]) {
+    assert.ok(!names.some((n) => /settle|discard/i.test(n)), names.join(','));
+  }
+  await h.refused('orchestrator', 'SettlePendingGitAction', { agent: 'a', mode: 'discard' }, 'not_found');
+});
+
+test('isolation refusal names the driver and platform; verified isolation is keyed per platform and launch mode', { timeout: 120_000 }, async (t) => {
+  const fx = fixture(t);
+  const h = host(fx);
+  const A = await agentFor(fx, 'a');
+  h.state.actors.a = { ...A, isolation: null, driver: { cliId: 'grok', platform: 'win32', mode: 'autonomous' } };
+  edit(A.worktreePath, 'a.txt', 'a\n');
+  await assert.rejects(h.call('a', 'GitCommit', { paths: ['a.txt'], message: 'a', expectedHeadOid: fx.head(A.worktreePath) }), (e) => {
+    assert.ok(e instanceof GitDeliveryRefusal);
+    assert.equal(e.code, 'permission_denied');
+    assert.match(e.message, /当前驱动 \(grok\/win32\/autonomous\) 尚未通过受管 Git 写隔离验证，仅保留 keep-changes/);
+    return true;
+  });
+  assert.equal(driverIsolationFor('grok', 'win32', 'autonomous'), null);
+  assert.equal(driverIsolationFor('codex', 'linux'), null, 'no platform-independent fallback');
 });

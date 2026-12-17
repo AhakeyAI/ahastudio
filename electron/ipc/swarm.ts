@@ -12,7 +12,7 @@ const memberName = z.string().regex(/^[a-z][a-z0-9-]{0,31}$/);
 const CHANGE_THROTTLE_MS = 120;
 const SWARM_WRITE_CHANNELS: ReadonlySet<string> = new Set([
   'start', 'unbind', 'approve-plan', 'post', 'member-action', 'respond-grant',
-  'git-delivery-update', 'git-integration-takeover', 'git-integration-resume',
+  'git-delivery-update', 'git-integration-takeover', 'git-integration-resume', 'git-pending-settle',
 ]);
 const gitCeiling = z.enum(['keep-changes', 'local-commit', 'push-branch', 'deliver-target']);
 const gitNames = z.array(z.string().trim().min(1).max(256)).max(32);
@@ -107,6 +107,11 @@ export function registerSwarmIpc(ctx: IpcContext, host: SwarmIpcHost): { dispose
   secure('git-delivery-snapshot', z.object({ swarmId }).strict(), (input) => ({ git: service.gitDeliverySnapshot(input.swarmId) }));
   secure('git-integration-takeover', z.object({ swarmId }).strict(), async (input) => ({ integration: await service.takeoverIntegration(input.swarmId) }));
   secure('git-integration-resume', z.object({ swarmId }).strict(), async (input) => ({ integration: await service.resumeIntegration(input.swarmId) }));
+  secure('git-pending-settle', z.object({
+    swarmId, memberId: z.string().min(1).max(64).optional(), mode: z.enum(['reconcile', 'discard']),
+  }).strict(), async (input) => ({
+    result: await service.settlePendingGitAction(input.swarmId, { memberId: input.memberId ?? null, mode: input.mode }),
+  }));
   secure('member-timeline', z.object({ swarmId, memberId: z.string().min(1).max(64) }).strict(), (input) => {
     const member = service.store.getMember(input.memberId);
     if (!member || member.swarmId !== input.swarmId) throw new Error('成员不存在');

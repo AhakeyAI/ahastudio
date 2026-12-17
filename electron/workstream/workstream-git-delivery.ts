@@ -3,10 +3,17 @@ import {
   driverIsolationFor,
   GitDeliveryEngine,
   GitDeliveryRefusal,
+  gitScopeKey,
   reconcileActorPending,
   reconcileGitIntegration,
-  resumeGitIntegration,
+  resumeGitIntegrationByPerson,
+  settleActorPendingByPerson,
+  settleIntegrationPendingByPerson,
+  takeoverGitIntegration,
+  withGitScopeLock,
   type GitDeliveryActor,
+  type GitPersonPorts,
+  type GitSettleMode,
   type GitDeliveryPorts,
   type GitDeliveryScope,
   type GitDeliverySource,
@@ -38,8 +45,10 @@ export interface WorkstreamGitHost {
   isAgentActive(agent: WorkstreamAgent): boolean;
   /** The calling agent is its worktree's current single writer (registered runtime, no lifecycle hold). */
   isCurrentWriter(agent: WorkstreamAgent): boolean;
-  /** Verified isolation of a CLI; default `driverIsolationFor` (nothing verified yet). */
-  isolationFor?(cliId: string): Partial<DriverIsolationCapability> | null;
+  /** Verified isolation of a CLI in the agent's launch mode; default `driverIsolationFor`. */
+  isolationFor?(cliId: string, mode?: string | null): Partial<DriverIsolationCapability> | null;
+  /** The launch mode an agent's driver runs in (e.g. its effective sandbox policy); keys verified isolation. */
+  launchModeFor?(agent: WorkstreamAgent): string | null;
   /** Person terminals open in a directory (unknown to the headless host: false). */
   terminalsAt?(path: string): boolean;
   now?(): string;
@@ -136,8 +145,8 @@ export class WorkstreamGitDelivery {
     return ws;
   }
 
-  private isolation(cliId: string): Partial<DriverIsolationCapability> | null {
-    return this.host.isolationFor ? this.host.isolationFor(cliId) : driverIsolationFor(cliId);
+  private isolation(cliId: string, mode: string | null): Partial<DriverIsolationCapability> | null {
+    return this.host.isolationFor ? this.host.isolationFor(cliId, mode) : driverIsolationFor(cliId, process.platform, mode);
   }
 
   private actorFor(ws: Workstream, caller: WorkstreamCaller): GitDeliveryActor {
@@ -153,10 +162,12 @@ export class WorkstreamGitDelivery {
     if (agent.role === 'swarm-member') role = 'swarm-member';
     if (agent.readOnly || agent.role === 'listener') role = 'read-only';
     else if (agent.workspaceMode !== 'worktree' || !agent.worktreePath) role = 'inherited-workspace';
+    const mode = this.host.launchModeFor?.(agent) ?? null;
     return {
       role, label: agent.handle, agentId: agent.id, worktreePath: agent.worktreePath, branch: agent.branch, ownsBranch: agent.ownsBranch,
-      baseCommit: agent.baseCommit, baseline: agent.gitBaseline ?? null, isolation: this.isolation(agent.cliId),
+      baseCommit: agent.baseCommit, baseline: agent.gitBaseline ?? null, isolation: this.isolation(agent.cliId, mode),
       integrationId: agent.integrationId ?? null, pendingAction: agent.gitPendingAction ?? null,
+      driver: { cliId: agent.cliId, platform: process.platform, mode },
     };
   }
 
@@ -217,6 +228,24 @@ export class WorkstreamGitDelivery {
       integrationWritersLive: (id) => this.integrationWritersLive(workstreamId, id),
       isWorktreeBusy: async (path) => this.busyAt(this.requireWorkstream(workstreamId), path),
       cleanupAgent: (ref) => this.cleanupByCoordinator(workstreamId, ref),
+      scopeKey: () => gitScopeKey('workstream', workstreamId),
+      now: () => this.now(),
+    };
+  }
+
+  /** Person-side access to the Workstream's integration record (same scope lock as the agents' steps). */
+  private personPorts(workstreamId: string): GitPersonPorts {
+    return {
+      scopeKey: gitScopeKey('workstream', workstreamId),
+      read: () => this.requireWorkstream(workstreamId).gitIntegration ?? null,
+      save: async (next) => {
+        this.store.updateWorkstreamGit(workstreamId, { gitIntegration: next });
+        await this.store.flushWorkstreamDurable(workstreamId);
+      },
+      writersLive: () => {
+        const record = this.requireWorkstream(workstreamId).gitIntegration;
+        return record ? this.integrationWritersLive(workstreamId, record.id) : false;
+      },
       now: () => this.now(),
     };
   }
@@ -304,29 +333,60 @@ export class WorkstreamGitDelivery {
     this.store.assertWritable(ws.id);
     const record = ws.gitIntegration;
     if (!record) throw new WorkstreamError('not_found', '这个 Workstream 没有进行中的整合。');
-    const next: GitIntegrationRecord = { ...record, paused: true, takenOverByPerson: true, pauseReason: 'taken_over', updatedAt: this.now() };
-    this.store.updateWorkstreamGit(ws.id, { gitIntegration: next });
-    await this.store.flushWorkstreamDurable(ws.id);
-    for (const agent of this.store.listAgents(ws.id, { includeArchived: true })) {
-      if (agent.integrationId === record.id) await stopAgent(agent);
+    const integrationAgents = () => this.store.listAgents(ws.id, { includeArchived: true }).filter((a) => a.integrationId === record.id);
+    try {
+      return await takeoverGitIntegration({
+        ...this.personPorts(ws.id),
+        // Only an OS-confirmed exit counts: an agent that is merely idle may still hold its process.
+        writersLive: () => integrationAgents().some((a) => this.host.hasLiveWriter(a)),
+        stopWriters: async () => {
+          for (const agent of integrationAgents()) await stopAgent(agent);
+        },
+      });
+    } catch (error) {
+      throw workstreamGitError(error);
     }
-    return next;
   }
 
-  /** The person hands the integration back; refused while an integration agent may still write. */
+  /** The person hands the integration back: reconciled against Git first, refused while an integration agent may still write. */
   async resume(workstreamId: string): Promise<GitIntegrationRecord> {
     const ws = this.requireWorkstream(workstreamId);
     this.store.assertWritable(ws.id);
-    const record = ws.gitIntegration;
-    if (!record) throw new WorkstreamError('not_found', '这个 Workstream 没有进行中的整合。');
-    if (this.integrationWritersLive(ws.id, record.id)) {
-      throw new WorkstreamError('operation_rejected', '临时整合 Agent 仍在运行；先让它停下再恢复。', { reason: 'writer_still_running' });
+    if (!ws.gitIntegration) throw new WorkstreamError('not_found', '这个 Workstream 没有进行中的整合。');
+    try {
+      return await resumeGitIntegrationByPerson(this.personPorts(ws.id));
+    } catch (error) {
+      throw workstreamGitError(error);
     }
-    const next = await resumeGitIntegration(record, this.now());
-    if (!next) throw new WorkstreamError('operation_rejected', '无法读取整合工作树的状态，暂时不能恢复。', { reason: 'unknown_outcome' });
-    this.store.updateWorkstreamGit(ws.id, { gitIntegration: next });
-    await this.store.flushWorkstreamDurable(ws.id);
-    return next;
+  }
+
+  /**
+   * The person re-checks (`reconcile`) or drops (`discard`) a stuck pending managed Git step: one
+   * agent's commit / push WAL (`agentId`), or the integration's own step (no `agentId`).
+   */
+  async settlePending(workstreamId: string, input: { agentId?: string | null; mode: GitSettleMode }): Promise<Record<string, unknown>> {
+    const ws = this.requireWorkstream(workstreamId);
+    this.store.assertWritable(ws.id);
+    try {
+      if (!input.agentId) {
+        if (!ws.gitIntegration) throw new WorkstreamError('not_found', '这个 Workstream 没有进行中的整合。');
+        const settled = await settleIntegrationPendingByPerson(this.personPorts(ws.id), input.mode);
+        return { outcome: settled.outcome, integration: settled.integration };
+      }
+      const agent = this.store.getAgent(ws.id, input.agentId);
+      if (!agent) throw new WorkstreamError('not_found', `Agent 不存在：${input.agentId}`);
+      const settled = await settleActorPendingByPerson(gitScopeKey('workstream', ws.id), {
+        read: () => this.store.getAgent(ws.id, agent.id)?.gitPendingAction ?? null,
+        repoRootPath: agent.worktreePath && existsSync(agent.worktreePath) ? agent.worktreePath : workstreamRepoRoot(ws, agent.repoId),
+        save: async (next) => {
+          this.store.updateAgent(ws.id, agent.id, { gitPendingAction: next });
+          await this.store.flushWorkstreamDurable(ws.id);
+        },
+      }, input.mode);
+      return { agentId: agent.id, handle: agent.handle, ...settled };
+    } catch (error) {
+      throw workstreamGitError(error);
+    }
   }
 
   /**
@@ -339,31 +399,35 @@ export class WorkstreamGitDelivery {
     for (const ws of this.store.listWorkstreams()) {
       if (this.store.isWorkstreamReadOnly(ws.id)) continue;
       try {
-        let changed = false;
-        if (ws.gitIntegration?.pendingAction) {
-          const reconciled = await reconcileGitIntegration(ws.gitIntegration, this.now());
-          if (reconciled.changed) {
-            this.store.updateWorkstreamGit(ws.id, { gitIntegration: reconciled.record });
-            changed = true;
-          }
-          report.push({ workstreamId: ws.id, outcome: reconciled.outcome });
-        }
-        for (const agent of this.store.listAgents(ws.id, { includeArchived: true })) {
-          const pending: GitPendingAction | null | undefined = agent.gitPendingAction;
-          if (!pending) continue;
-          const repoRoot = agent.worktreePath && existsSync(agent.worktreePath) ? agent.worktreePath : workstreamRepoRoot(ws, agent.repoId);
-          if (!repoRoot) continue;
-          const settled = await reconcileActorPending(pending, repoRoot);
-          if (settled === null) {
-            this.store.updateAgent(ws.id, agent.id, { gitPendingAction: null });
-            changed = true;
-          }
-        }
-        if (changed) await this.store.flushWorkstreamDurable(ws.id);
+        await withGitScopeLock(gitScopeKey('workstream', ws.id), () => this.recoverOne(ws, report));
       } catch (error) {
         console.warn(`[workstream] Git delivery recovery of ${ws.id} failed:`, error);
       }
     }
     return report;
+  }
+
+  private async recoverOne(ws: Workstream, report: Array<{ workstreamId: string; outcome: string }>): Promise<void> {
+    let changed = false;
+    if (ws.gitIntegration?.pendingAction) {
+      const reconciled = await reconcileGitIntegration(ws.gitIntegration, this.now());
+      if (reconciled.changed) {
+        this.store.updateWorkstreamGit(ws.id, { gitIntegration: reconciled.record });
+        changed = true;
+      }
+      report.push({ workstreamId: ws.id, outcome: reconciled.outcome });
+    }
+    for (const agent of this.store.listAgents(ws.id, { includeArchived: true })) {
+      const pending: GitPendingAction | null | undefined = agent.gitPendingAction;
+      if (!pending) continue;
+      const repoRoot = agent.worktreePath && existsSync(agent.worktreePath) ? agent.worktreePath : workstreamRepoRoot(ws, agent.repoId);
+      if (!repoRoot) continue;
+      const settled = await reconcileActorPending(pending, repoRoot);
+      if (settled === null) {
+        this.store.updateAgent(ws.id, agent.id, { gitPendingAction: null });
+        changed = true;
+      }
+    }
+    if (changed) await this.store.flushWorkstreamDurable(ws.id);
   }
 }

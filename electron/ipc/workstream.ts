@@ -134,6 +134,12 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
     writable(input.workstreamId);
     return { integration: await service.resumeIntegration(input.workstreamId) };
   });
+  secure('git-pending-settle', z.object({
+    workstreamId, agentId: z.string().min(1).max(128).optional(), mode: z.enum(['reconcile', 'discard']),
+  }).strict(), async (input) => {
+    writable(input.workstreamId);
+    return { result: await service.settlePendingGitAction(input.workstreamId, { agentId: input.agentId ?? null, mode: input.mode }) };
+  });
 
   // Workstreams and repositories ------------------------------------------------------------------
   const resolveRepo = async (path: string) => {
