@@ -85,7 +85,7 @@ test('ReadAgentTranscript: live timeline, saved to disk at turn end, reloaded af
   orch.close();
   await rt.close();
   const reopened = await makeRuntime(t, { root, repo, workstreamId: rt.ws.id });
-  const saved = reopened.service.readAgentTranscript(
+  const saved = await reopened.service.readAgentTranscript(
     { role: 'orchestrator', workstreamId: rt.ws.id, handle: 'orchestrator' },
     { sessionId: 'writer' },
   );

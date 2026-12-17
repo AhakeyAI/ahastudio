@@ -4,6 +4,9 @@ import { basename } from 'node:path';
 import { loadBrainPrompt, type BrainDelivery, type BrainPromptLoader, type BrainTurnReport } from '../agent-runtime/brain-prompt.js';
 import { startTurnClassified } from '../agent-runtime/turn-delivery.js';
 import {
+  readTimelinePage, type TimelineHistoryPort, type TimelineJournal, type TimelineJournalFailure, type TimelineSessionRecord, type TimelineSessionRow,
+} from '../agent-runtime/timeline-journal.js';
+import {
   driverCapabilities, normalizeDriverId, supportedPermission, supportedPolicy, terminalResumeArgs, type AgentDriverCapabilities,
 } from '../agent-drivers/driver-capabilities.js';
 import {
@@ -91,6 +94,8 @@ export interface AgentSessionInfo {
    * (transient, never persisted, never sent to the provider). Null after a fresh thread.
    */
   brainContext?: (BrainTurnReport & { at: number }) | null;
+  /** Its history cannot be saved right now; writes are retried (transient, never persisted). */
+  storageError?: { code: string; message: string; at: number } | null;
   createdAt: number;
 }
 
@@ -142,8 +147,11 @@ type MessageInput = {
 
 // The queue lives only as long as the process: after a restart nothing is sent on its own.
 // Capabilities are recomputed from the driver on load; older files have no provider or handoff.
-type SavedSession = Omit<AgentSessionInfo, 'status' | 'lastTurnStatus' | 'error' | 'pendingQuestions' | 'queued' | 'queuePaused' | 'goal' | 'capabilities' | 'provider' | 'handoff' | 'permission' | 'effectivePermission' | 'autoReviewDenial' | 'contextUsage' | 'brainContext'>
-  & { provider?: unknown; handoff?: { ptyId?: unknown; at?: unknown } | null; permission?: unknown; timeline: WorkerTimelineSnapshot; brainPending?: 'first' | 'compact' };
+type SavedInfo = Omit<AgentSessionInfo, 'status' | 'lastTurnStatus' | 'error' | 'pendingQuestions' | 'queued' | 'queuePaused' | 'goal' | 'capabilities' | 'provider' | 'handoff' | 'permission' | 'effectivePermission' | 'autoReviewDenial' | 'contextUsage' | 'brainContext' | 'storageError'>
+  & { provider?: unknown; handoff?: { ptyId?: unknown; at?: unknown } | null; permission?: unknown; brainPending?: 'first' | 'compact' };
+type SavedSession = SavedInfo & { timeline: WorkerTimelineSnapshot };
+/** A session row's payload in durable history (its timeline lives in the history tables). */
+type StoredSession = SavedInfo & { hasTurns?: boolean };
 
 interface PendingRequest {
   turnKey: string;
@@ -191,6 +199,11 @@ interface Session {
   holdIdle?: boolean;
   /** Completed non-`/compact` turns, the cooldown clock of automatic maintenance. */
   regularTurns: number;
+  /** Durable history holds turns not loaded into the timeline yet (read on first view). */
+  unloaded?: boolean;
+  loading?: Promise<void>;
+  /** The last session row given to the history journal, to skip unchanged rewrites. */
+  recorded?: string;
 }
 
 export interface AgentSessionManagerDependencies {
@@ -240,8 +253,20 @@ export interface AgentSessionManagerDependencies {
    * never call this. `submittedAt` is when the person submitted it, not when the queue released it.
    */
   onPersonTurn?: (sessionId: string, submittedAt: number) => void;
-  /** Where sessions are kept across restarts; omitted keeps them in memory only. */
+  /** Where sessions are kept across restarts; omitted keeps them in memory only. Ignored with `history`. */
   storageFile?: () => string;
+  /**
+   * Durable conversation history (runtime.db): every session and its full timeline, with no cap on
+   * how many sessions or how much output is kept. Replaces `storageFile` / `legacyStorageFile`.
+   */
+  history?: {
+    journal: TimelineJournal;
+    port: TimelineHistoryPort;
+    /** Open direct sessions as stored at startup. */
+    sessions: readonly TimelineSessionRow[];
+    /** The key under which an attachment file the app manages is claimed, or null for any other path. */
+    attachmentKey?: (path: string) => string | null;
+  };
   modelCache?: { initial: Record<string, unknown>; save: (provider: string, models: CodexModelOption[]) => Promise<void> };
   /** Settings > Agent permissions, for the terminal flags of a handoff (custom arguments win). */
   agentPermissions?: () => AgentPermissionsSettings | null;
@@ -310,12 +335,20 @@ export class AgentSessionManager {
   private readonly sessionListeners = new Set<(sessions: AgentSessionInfo[]) => void>();
   private readonly now: () => number;
   private readonly writer: AtomicSnapshotWriter | null;
+  private readonly journal: TimelineJournal | null;
+  private readonly offJournal: (() => void) | null;
   private disposing = false;
 
   constructor(private readonly deps: AgentSessionManagerDependencies) {
     this.now = deps.now ?? Date.now;
-    this.writer = deps.storageFile ? new AtomicSnapshotWriter(deps.storageFile, { skipUnchanged: true }) : null;
-    this.load();
+    this.journal = deps.history?.journal ?? null;
+    this.writer = deps.storageFile && !this.journal ? new AtomicSnapshotWriter(deps.storageFile, { skipUnchanged: true }) : null;
+    this.offJournal = this.journal?.subscribe({
+      failure: (failure) => this.storageFailed(failure),
+      recovered: (ids) => this.storageRecovered(ids),
+    }) ?? null;
+    if (deps.history) this.loadHistory(deps.history.sessions);
+    else this.load();
   }
 
   onTimelineChange(listener: (change: WorkerTimelineChange) => void): () => void {
@@ -332,8 +365,49 @@ export class AgentSessionManager {
     return [...this.sessions.values()].map((session) => structuredClone(session.info));
   }
 
+  /** What is loaded now; `timeline()` also reads the newest page of durable history first. */
   getTimeline(id: string): WorkerTimelineSnapshot | null {
     return this.sessions.get(id)?.timeline.snapshot() ?? null;
+  }
+
+  /** The session's timeline with the newest page of its durable history loaded (≤ 50 turns / 1 MiB). */
+  async timeline(id: string): Promise<WorkerTimelineSnapshot | null> {
+    const session = this.sessions.get(id);
+    if (!session) return null;
+    await this.loadHistoryPage(session);
+    return this.sessions.get(id)?.timeline.snapshot() ?? null;
+  }
+
+  /**
+   * An older page of durable history: turns before `beforeTurn` (oldest first), or with
+   * `beforeItem` the items of that turn before that ordinal.
+   */
+  async timelinePage(id: string, input: { beforeTurn?: string | null; beforeItem?: number | null }) {
+    const { port } = this.requireHistory(id);
+    await this.journal!.flush().catch(() => {});
+    return readTimelinePage(port, { sessionId: id, ...input });
+  }
+
+  /** A slice of one field's full text kept in durable history (output beyond the live cap). */
+  async timelineText(id: string, input: { turnKey: string; itemId: string; field: string; offset?: number; limit?: number }) {
+    const { port } = this.requireHistory(id);
+    await this.journal!.flush().catch(() => {});
+    return port.historyText({ sessionId: id, ...input });
+  }
+
+  private requireHistory(id: string) {
+    if (!this.sessions.has(id)) throw new Error('会话不存在');
+    if (!this.deps.history) throw new Error('当前环境没有保存会话记录');
+    return this.deps.history;
+  }
+
+  private loadHistoryPage(session: Session): Promise<void> {
+    if (!session.unloaded || !this.deps.history) return Promise.resolve();
+    session.loading ??= readTimelinePage(this.deps.history.port, { sessionId: session.info.id }).then((page) => {
+      session.unloaded = false;
+      session.timeline.hydrate(page.turns, page.more);
+    }).finally(() => { session.loading = undefined; });
+    return session.loading;
   }
 
   async create(input: {
@@ -354,9 +428,21 @@ export class AgentSessionManager {
       providerSessionId: null, status: 'starting', error: null, pendingQuestions: [],
       queued: [], queuePaused: false, goal: null, contextUsage: null, createdAt: this.now(),
     };
+    this.refuseWithoutStorage();
     const session = this.track(info);
     session.brainPending = 'first';
     this.sessionsChanged();
+    if (this.journal) {
+      // A conversation exists only once its record is durable.
+      try {
+        await this.journal.flush();
+      } catch (error) {
+        this.sessions.delete(info.id);
+        this.recordSession(session, this.now());
+        this.notifySessions();
+        throw new Error(`会话记录无法保存：${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
     await this.connect(session);
     return structuredClone(info);
   }
@@ -398,6 +484,8 @@ export class AgentSessionManager {
     const text = input.text.trim();
     const submittedAt = input.submittedAt ?? this.now();
     if (!session) return { status: 'not_accepted', reason: 'Session not found' };
+    const unsaved = this.storageRefusal();
+    if (unsaved) return { status: 'not_accepted', reason: unsaved };
     if (!text && !input.attachments?.length) return { status: 'not_accepted', reason: 'Message is empty' };
     const { info } = session;
     if (info.handoff) return { status: 'not_accepted', reason: '这个会话正在终端中继续；退出终端后点「回到这里」再发送' };
@@ -808,7 +896,7 @@ export class AgentSessionManager {
     info.error = null;
     info.lastTurnStatus = null;
     info.status = 'running';
-    timeline.beginTurn({
+    const begun = timeline.beginTurn({
       dispatchId: turnKey, prompt: display?.prompt ?? text, ...(origin ? { origin } : {}),
       ...(input.freshContext ? { freshContext: true } : {}),
       ...(display?.commandKind ? { commandKind: display.commandKind } : {}),
@@ -816,6 +904,7 @@ export class AgentSessionManager {
         ? { kind: 'skill' as const, name: item.name }
         : { kind: item.type === 'localImage' ? 'image' as const : 'file' as const, name: item.name || basename(item.path) }),
     });
+    this.claimAttachments(info.id, begun.key, attachments);
     // A synchronous completion may drain the queue before startTurn resolves.
     if (budget) session.brainPending = undefined;
     this.sessionsChanged();
@@ -1423,13 +1512,20 @@ export class AgentSessionManager {
     return true;
   }
 
-  /** Ends the session and forgets it, including its saved history. */
+  /**
+   * Ends the session and removes it from the list. Durable history keeps its record as closed
+   * (its attachment claims are released); without durable history its saved state is forgotten.
+   */
   async close(id: string): Promise<void> {
     const session = this.sessions.get(id);
     if (!session) return;
     this.sessions.delete(id);
     session.preparingBrain?.abort();
     await session.driver?.close(true);
+    if (this.journal) {
+      session.timeline.flushHistory();
+      this.recordSession(session, this.now());
+    }
     this.sessionsChanged();
   }
 
@@ -1438,6 +1534,16 @@ export class AgentSessionManager {
     this.disposing = true;
     for (const session of this.sessions.values()) session.preparingBrain?.abort();
     await Promise.all([...this.sessions.values()].map((session) => session.driver?.close(true)));
+    this.offJournal?.();
+    if (this.journal) {
+      for (const session of this.sessions.values()) {
+        session.timeline.flushHistory();
+        this.recordSession(session);
+      }
+      // The host closes the shared journal after every producer stopped; this only drains our part early.
+      await this.journal.flush().catch((error) => console.warn('[agent-sessions] history not saved yet:', error));
+      return;
+    }
     try {
       this.writer?.writeSync(() => this.serialize());
     } finally {
@@ -1447,22 +1553,28 @@ export class AgentSessionManager {
     }
   }
 
-  private track(info: AgentSessionInfo, initial?: WorkerTimelineSnapshot): Session {
+  private track(info: AgentSessionInfo, initial?: WorkerTimelineSnapshot, stored?: TimelineSessionRow): Session {
     const session: Session = {
       info, driver: null, requests: new Map(), generation: 0, launchedPolicy: null, unsyncedName: null, regularTurns: 0,
-      turns: initial?.turns.length ?? 0,
+      turns: stored?.turnCount ?? initial?.turns.length ?? 0,
       // A turn that never reached the provider ends failed with no turn id and no output.
       hasTurns: initial?.turns.some((turn) => turn.status !== 'failed' || turn.turnId !== null || turn.items.length > 0) ?? false,
-      timeline: new WorkerTimeline({
-        workerHandle: info.id, cliId: info.provider, model: info.model, readOnly: info.policy === 'read-only',
-        redact: (text) => session.driver?.redactText(text) ?? text,
-        now: this.now,
-        initial,
-        onPatch: (change) => {
-          for (const listener of this.timelineListeners) listener(change);
-        },
-      }),
+      ...(stored && stored.turnCount > 0 ? { unloaded: true } : {}),
+      timeline: null!,
     };
+    // The session row is queued before any turn, so a batch never holds a turn without its session.
+    if (this.journal && !stored) this.recordSession(session);
+    session.timeline = new WorkerTimeline({
+      workerHandle: info.id, cliId: info.provider, model: info.model, readOnly: info.policy === 'read-only',
+      redact: (text) => session.driver?.redactText(text) ?? text,
+      now: this.now,
+      initial,
+      ...(this.journal ? { history: this.journal.sink(info.id) } : {}),
+      ...(stored ? { generationBase: stored.lastGeneration, olderHistory: stored.turnCount > 0 } : {}),
+      onPatch: (change) => {
+        for (const listener of this.timelineListeners) listener(change);
+      },
+    });
     this.sessions.set(info.id, session);
     return session;
   }
@@ -1821,6 +1933,61 @@ export class AgentSessionManager {
     } catch (error) {
       console.warn('[agent-sessions] ignoring unreadable saved sessions:', error);
     }
+    this.restoreModels(savedModels);
+    for (const entry of saved) {
+      if (!entry?.id || !AGENT_SESSION_ID.test(entry.id) || !entry.providerSessionId || !entry.timeline) continue;
+      const { timeline, brainPending, ...rest } = entry;
+      const session = this.track(this.restoreInfo(rest), timeline);
+      if (brainPending === 'first' || brainPending === 'compact') session.brainPending = brainPending;
+      session.timeline.setMeta({ alive: false });
+    }
+  }
+
+  /** Open sessions from durable history; their turns stay in storage until a view asks for them. */
+  private loadHistory(rows: readonly TimelineSessionRow[]): void {
+    this.restoreModels(this.deps.modelCache?.initial ?? null);
+    for (const row of rows) {
+      const entry = row.payload as StoredSession | null;
+      if (!entry || entry.id !== row.id || !AGENT_SESSION_ID.test(row.id) || !entry.providerSessionId) {
+        // Never reached a provider thread, so there is nothing to resume: keep its history, closed.
+        this.journal!.session({
+          id: row.id, kind: 'direct', workstreamId: row.workstreamId, agentId: null, swarmId: row.swarmId, cliId: row.cliId,
+          providerThreadId: null, createdAt: row.createdAt, updatedAt: this.now(), closedAt: this.now(), payload: null,
+        });
+        continue;
+      }
+      const { brainPending, hasTurns, ...rest } = entry;
+      const session = this.track(this.restoreInfo(rest), undefined, row);
+      session.hasTurns = hasTurns ?? row.turnCount > 0;
+      if (brainPending === 'first' || brainPending === 'compact') session.brainPending = brainPending;
+      session.timeline.setMeta({ alive: false, providerSessionId: entry.providerSessionId });
+      session.recorded = this.sessionRow(session).key;
+    }
+  }
+
+  private restoreInfo(rest: SavedInfo): AgentSessionInfo {
+    const role = rest.sessionRole === 'orchestrator' || rest.sessionRole === 'member' || rest.sessionRole === 'standalone'
+      ? rest.sessionRole
+      // Files from the first W2a build marked only Orchestrators with a workstreamId.
+      : typeof rest.workstreamId === 'string' ? 'orchestrator' : null;
+    const owner = typeof rest.workstreamId === 'string' ? rest.workstreamId : this.ownerFor(undefined);
+    // Sessions saved before multiple drivers carry no provider (or a placeholder): they are Codex.
+    const provider = normalizeDriverId(rest.provider);
+    const capabilities = driverCapabilities(provider);
+    const handoff = rest.handoff && typeof rest.handoff.at === 'number'
+      ? { ptyId: typeof rest.handoff.ptyId === 'string' ? rest.handoff.ptyId : null, at: rest.handoff.at }
+      : null;
+    return {
+      ...rest, provider, capabilities, handoff, ...sessionPermission(provider, rest),
+      network: capabilities.network && rest.network === true,
+      swarmId: capabilities.orchestration && typeof rest.swarmId === 'string' && role !== 'orchestrator' ? rest.swarmId : null,
+      workstreamId: owner,
+      sessionRole: owner ? (role === 'orchestrator' && !capabilities.orchestration ? 'standalone' : role ?? 'standalone') : null,
+      status: 'suspended', error: null, pendingQuestions: [], queued: [], queuePaused: false, goal: null, contextUsage: null,
+    };
+  }
+
+  private restoreModels(savedModels: Record<string, unknown> | null): void {
     if (savedModels) {
       for (const [key, list] of Object.entries(savedModels)) {
         const provider = normalizeDriverId(key);
@@ -1833,31 +2000,6 @@ export class AgentSessionManager {
         ));
         if (valid.length > 0) this.providerModels.set(provider, valid);
       }
-    }
-    for (const entry of saved) {
-      if (!entry?.id || !AGENT_SESSION_ID.test(entry.id) || !entry.providerSessionId || !entry.timeline) continue;
-      const { timeline, brainPending, ...rest } = entry;
-      const role = rest.sessionRole === 'orchestrator' || rest.sessionRole === 'member' || rest.sessionRole === 'standalone'
-        ? rest.sessionRole
-        // Files from the first W2a build marked only Orchestrators with a workstreamId.
-        : typeof rest.workstreamId === 'string' ? 'orchestrator' : null;
-      const owner = typeof rest.workstreamId === 'string' ? rest.workstreamId : this.ownerFor(undefined);
-      // Sessions saved before multiple drivers carry no provider (or a placeholder): they are Codex.
-      const provider = normalizeDriverId(rest.provider);
-      const capabilities = driverCapabilities(provider);
-      const handoff = rest.handoff && typeof rest.handoff.at === 'number'
-        ? { ptyId: typeof rest.handoff.ptyId === 'string' ? rest.handoff.ptyId : null, at: rest.handoff.at }
-        : null;
-      const session = this.track({
-        ...rest, provider, capabilities, handoff, ...sessionPermission(provider, rest),
-        network: capabilities.network && rest.network === true,
-        swarmId: capabilities.orchestration && typeof rest.swarmId === 'string' && role !== 'orchestrator' ? rest.swarmId : null,
-        workstreamId: owner,
-        sessionRole: owner ? (role === 'orchestrator' && !capabilities.orchestration ? 'standalone' : role ?? 'standalone') : null,
-        status: 'suspended', error: null, pendingQuestions: [], queued: [], queuePaused: false, goal: null, contextUsage: null,
-      }, timeline);
-      if (brainPending === 'first' || brainPending === 'compact') session.brainPending = brainPending;
-      session.timeline.setMeta({ alive: false });
     }
   }
 
@@ -1874,7 +2016,7 @@ export class AgentSessionManager {
         const {
           status: _status, lastTurnStatus: _lastTurnStatus, error: _error, pendingQuestions: _questions, queued: _queued, queuePaused: _paused, goal: _goal,
           capabilities: _capabilities, effectivePermission: _effective, autoReviewDenial: _denial, contextUsage: _contextUsage,
-          brainContext: _brainContext, ...rest
+          brainContext: _brainContext, storageError: _storageError, ...rest
         } = info;
         const cached = this.archives.get(timeline);
         const archive = cached?.seq === timeline.getHeader().seq ? cached : timeline.archive();
@@ -1889,8 +2031,78 @@ export class AgentSessionManager {
     });
   }
 
+  /** The durable row of a session; `key` identifies its content apart from the update time. */
+  private sessionRow(session: Session, closedAt?: number): { record: TimelineSessionRecord; key: string } {
+    const { info, brainPending, hasTurns } = session;
+    const {
+      status: _status, lastTurnStatus: _lastTurnStatus, error: _error, pendingQuestions: _questions, queued: _queued, queuePaused: _paused, goal: _goal,
+      capabilities: _capabilities, effectivePermission: _effective, autoReviewDenial: _denial, contextUsage: _contextUsage,
+      brainContext: _brainContext, storageError: _storageError, ...rest
+    } = info;
+    const payload: StoredSession = { ...rest, hasTurns, ...(brainPending ? { brainPending } : {}) };
+    const record: TimelineSessionRecord = {
+      id: info.id, kind: 'direct', workstreamId: info.workstreamId ?? null, agentId: null, swarmId: info.swarmId ?? null,
+      cliId: info.provider, providerThreadId: info.providerSessionId, createdAt: info.createdAt, updatedAt: this.now(),
+      ...(closedAt ? { closedAt } : {}), payload: payload as unknown as Record<string, unknown>,
+    };
+    return { record, key: JSON.stringify([payload, closedAt ?? null]) };
+  }
+
+  private recordSession(session: Session, closedAt?: number): void {
+    if (!this.journal) return;
+    const { record, key } = this.sessionRow(session, closedAt);
+    if (key === session.recorded) return;
+    session.recorded = key;
+    this.journal.session(record);
+  }
+
+  private claimAttachments(sessionId: string, turnKey: string, attachments: readonly AgentTurnAttachment[]): void {
+    const keyOf = this.deps.history?.attachmentKey;
+    if (!this.journal || !keyOf) return;
+    for (const attachment of attachments) {
+      if (attachment.type === 'skill') continue;
+      const path = keyOf(attachment.path);
+      if (path) this.journal.claim({ path, sessionId, turnKey, at: this.now() });
+    }
+  }
+
+  /** Why a new durable step is refused right now (history writes keep failing), or null. */
+  private storageRefusal(): string | null {
+    const failure = this.journal?.failure;
+    return failure ? `会话记录暂时无法保存（${failure.message}），请处理后重试` : null;
+  }
+
+  private refuseWithoutStorage(): void {
+    const refusal = this.storageRefusal();
+    if (refusal) throw new Error(refusal);
+  }
+
+  private storageFailed(failure: TimelineJournalFailure): void {
+    let changed = false;
+    for (const id of failure.sessionIds) {
+      const session = this.sessions.get(id);
+      if (!session) continue;
+      session.info.storageError = { code: failure.code, message: failure.message, at: failure.at };
+      changed = true;
+    }
+    if (changed) this.notifySessions();
+  }
+
+  private storageRecovered(ids: string[]): void {
+    let changed = false;
+    for (const session of this.sessions.values()) {
+      if (!session.info.storageError) continue;
+      if (!ids.includes(session.info.id) && this.journal?.failure) continue;
+      session.info.storageError = null;
+      changed = true;
+    }
+    if (changed) this.notifySessions();
+  }
+
   private sessionsChanged(): void {
-    if (!this.disposing) {
+    if (this.journal) {
+      if (!this.disposing) for (const session of this.sessions.values()) this.recordSession(session);
+    } else if (!this.disposing) {
       void this.writer?.write(() => this.serialize()).catch((error) => {
         console.warn('[agent-sessions] failed to save sessions:', error);
       });

@@ -53,6 +53,7 @@ import { WorkstreamTaskToolCard } from '../workstream/WorkstreamTaskToolCard';
 import { useAgentSession } from './session-context';
 import { useSessionDisclosure } from './session-disclosure-store';
 import { MemoryUpdatedRow } from './MemoryUpdatedRow';
+import { EarlierItemsNote, FullTextLoader } from './timeline-history';
 
 const LONG_PROMPT_CHARS = 1200;
 const LONG_PROMPT_LINES = 16;
@@ -225,12 +226,14 @@ function SettlementBlock({ item }: { item: Item<'settlement'> }) {
 /** Restrained assistant message row: paced streaming reveal, action bar hidden while streaming/running. */
 const AssistantMessageRow = memo(function AssistantMessageRow({
   item,
+  turnKey,
   rowKey,
   turnRunning,
   showActions,
   isLatestResponse,
 }: {
   item: Extract<WorkerTimelineItem, { kind: 'message' }>;
+  turnKey: string;
   rowKey: string;
   turnRunning: boolean;
   showActions: boolean;
@@ -263,6 +266,9 @@ const AssistantMessageRow = memo(function AssistantMessageRow({
         streaming={streaming}
         linkifyFilePaths
       />
+      {!streaming && item.fullText?.text ? (
+        <FullTextLoader turnKey={turnKey} itemId={item.id} field="text" total={item.fullText.text} label="回复" />
+      ) : null}
       {canShowControls && (
         <div className={`asv-assistant-foot${isLatestResponse ? ' is-latest' : ''}`}>
           <span className={`asv-msg-actions${isLatestResponse ? ' is-visible' : ''}`}>
@@ -307,6 +313,7 @@ const TimelineItem = memo(function TimelineItem({
   return (
     <AssistantMessageRow
       item={item}
+      turnKey={turnKey}
       rowKey={rowKey}
       turnRunning={turnRunning}
       showActions={isAnswer}
@@ -433,8 +440,12 @@ export const TurnView = memo(function TurnView({
       ) : (
         <UserBubble text={turn.prompt} attachments={turn.attachments} editable={turn.commandKind !== 'goal'} />
       )}
+      {turn.fullText?.prompt ? (
+        <FullTextLoader turnKey={turn.key} itemId="" field="prompt" total={turn.fullText.prompt} label="消息" />
+      ) : null}
       <div className="asv-turn-body" data-asv-disclosure-scope="">
-        {turn.itemsTrimmed && <div className="asv-turn-note">部分较早的过程记录已截断</div>}
+        {turn.itemsBefore ? <EarlierItemsNote turnKey={turn.key} before={turn.itemsBefore} />
+          : turn.itemsTrimmed && <div className="asv-turn-note">部分较早的过程记录已截断</div>}
         {blocks.map((block) =>
           block.type === 'group' ? (
             <WorkGroup key={block.id} block={block} turnKey={turn.key} turnRunning={running} />

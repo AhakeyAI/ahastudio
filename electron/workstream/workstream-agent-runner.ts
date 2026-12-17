@@ -45,6 +45,7 @@ import { deliverSteer, resolveSteerTurn, startTurnClassified } from '../agent-ru
 import { loadBrainPrompt, type BrainDelivery, type BrainPromptLoader } from '../agent-runtime/brain-prompt.js';
 import { cleanupWorkstreamAgent } from './workstream-git-delivery.js';
 import { WriterFence } from '../agent-runtime/writer-fence.js';
+import type { DurableTimelines } from '../agent-runtime/timeline-journal.js';
 import { workstreamToolsForRole } from './workstream-permissions.js';
 import { ORCHESTRATOR_HANDLE, ORCHESTRATOR_FORBIDDEN_CLIS, type NewAgentInput, type WorkstreamStore } from './workstream-store.js';
 import {
@@ -228,6 +229,11 @@ export interface WorkstreamAgentRunnerDeps {
   onDeliveryFailed?: (agent: WorkstreamAgent, delivery: Exclude<TurnDelivery, { status: 'accepted' }>) => void;
   /** Live timeline patches of a sub-agent (the desktop coalesces them for the renderer). */
   onTimelinePatch?: (change: WorkerTimelineChange) => void;
+  /**
+   * Durable sub-agent history (runtime.db): every turn kept in full, read back a page at a time.
+   * Replaces the per-agent `sessions/<agentId>.timeline.json` files, which are then never read or written.
+   */
+  history?: DurableTimelines;
   /** Interval for the idle-dormancy sweep (0/undefined: no timer; call `stopIdleAgents` yourself). */
   dormancySweepMs?: number;
   /** Optional `lstatSync` seam for outcome-measurement fault injection (tests). */
@@ -962,17 +968,21 @@ export class WorkstreamAgentRunner {
     });
   }
 
-  // Live timeline (in memory; saved to `sessions/<agentId>.timeline.json` at turn end and exit) ------
+  // Live timeline (durable history when `deps.history` is set, else saved to `sessions/<agentId>.timeline.json`) --
 
   private timelineFor(agent: Pick<WorkstreamAgent, 'id' | 'workstreamId' | 'cliId' | 'model' | 'readOnly' | 'providerSessionId'>): WorkerTimeline {
     let timeline = this.workerTimelines.get(agent.id);
     if (!timeline) {
       // Continue the saved history after a restart, so the next save never drops earlier turns.
-      const initial = this.persistedTimeline(agent.workstreamId, agent.id);
+      const initial = this.deps.history ? null : this.persistedTimeline(agent.workstreamId, agent.id);
+      const handle = workstreamAgentTimelineHandle(agent.id);
       timeline = new WorkerTimeline({
-        workerHandle: workstreamAgentTimelineHandle(agent.id), cliId: agent.cliId, model: agent.model, readOnly: agent.readOnly,
+        workerHandle: handle, cliId: agent.cliId, model: agent.model, readOnly: agent.readOnly,
         policy: agent.readOnly ? 'read-only' : 'workspace-write',
         ...(initial ? { initial } : {}),
+        ...(this.deps.history?.bind({
+          id: handle, kind: 'workstream-agent', workstreamId: agent.workstreamId, agentId: agent.id, swarmId: null, cliId: agent.cliId,
+        }, agent.providerSessionId ?? null) ?? {}),
         redact: (text) => this.runtimes.get(agent.id)?.driver.redactText(text) ?? text,
         now: () => this.now(),
         onPatch: (change) => {
@@ -994,8 +1004,29 @@ export class WorkstreamAgentRunner {
     return this.workerTimelines.get(agentId)?.snapshot() ?? null;
   }
 
+  /**
+   * A sub-agent's timeline with the newest page of its durable history loaded; creates no process.
+   * Without durable history: the live timeline only.
+   */
+  async loadedAgentTimeline(workstreamId: string, agentId: string): Promise<WorkerTimelineSnapshot | null> {
+    const history = this.deps.history;
+    const agent = history ? this.deps.store.getAgent(workstreamId, agentId) : undefined;
+    if (!history || !agent) return this.agentTimeline(agentId);
+    const timeline = this.timelineFor(agent);
+    await history.load(workstreamAgentTimelineHandle(agentId), timeline);
+    return timeline.snapshot();
+  }
+
+  get durableHistory(): boolean { return Boolean(this.deps.history); }
+
+  /** Hands every buffered output tail to durable history (before the app drains it on exit). */
+  flushHistory(): void {
+    for (const timeline of this.workerTimelines.values()) timeline.flushHistory();
+  }
+
   /** The timeline saved by an earlier turn end or exit (survives restarts); never creates files. */
   persistedTimeline(workstreamId: string, agentId: string): WorkerTimelineSnapshot | null {
+    if (this.deps.history) return null;
     try {
       return readPersistedAgentTimeline(this.deps.store.workstreamDir(workstreamId), agentId);
     } catch {
@@ -1006,6 +1037,8 @@ export class WorkstreamAgentRunner {
   /** Atomically saves the live timeline; skipped on read-only Workstreams. Best effort: never fails a turn. */
   private persistTimeline(workstreamId: string, agentId: string): void {
     const timeline = this.workerTimelines.get(agentId);
+    // Durable history already holds every change.
+    if (this.deps.history) return;
     if (!timeline || this.deps.store.isWorkstreamReadOnly(workstreamId) || !this.deps.store.getAgent(workstreamId, agentId)) return;
     try {
       const file = agentTimelineFile(this.deps.store.workstreamDir(workstreamId), agentId);
@@ -1447,7 +1480,9 @@ export class WorkstreamAgentRunner {
       const carried = [...(queue?.messages ?? [])];
       const earlierBrief = this.pendingBriefs.get(agentId);
       if (earlierBrief) carried.unshift(earlierBrief);
-      const timelineSnapshot = this.agentTimeline(agentId) ?? this.persistedTimeline(workstreamId, agentId);
+      const timelineSnapshot = this.deps.history
+        ? await this.loadedAgentTimeline(workstreamId, agentId)
+        : this.agentTimeline(agentId) ?? this.persistedTimeline(workstreamId, agentId);
       const brief = await plan.buildBrief(current, { fromCli, carried, timeline: timelineSnapshot });
       // Commit: the brief already carries the queued messages, so the queue is replaced, never lost.
       this.queues.delete(agentId);

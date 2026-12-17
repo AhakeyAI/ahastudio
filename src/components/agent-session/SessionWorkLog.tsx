@@ -59,6 +59,7 @@ import { SessionMarkdown } from './SessionMarkdown';
 import { SessionReasoningBody } from './SessionTurnChrome';
 import { openSessionTarget, useAgentSession } from './session-context';
 import { useSessionDisclosure } from './session-disclosure-store';
+import { ItemFullTexts } from './timeline-history';
 
 type Item<K extends WorkerTimelineItem['kind']> = Extract<WorkerTimelineItem, { kind: K }>;
 
@@ -393,6 +394,7 @@ function ShellRowDetail({
   footer,
   disclosureKey,
   outputTruncated,
+  full,
 }: {
   display: string;
   output: string;
@@ -400,6 +402,7 @@ function ShellRowDetail({
   footer: string | null;
   disclosureKey?: string;
   outputTruncated?: boolean;
+  full?: { turnKey?: string; item: { id: string; fullText?: Record<string, number> } };
 }) {
   const inlineDiff = useMemo(() => (!live ? extractInlineDiffFromText(output) : null), [live, output]);
   return (
@@ -412,7 +415,8 @@ function ShellRowDetail({
         disclosureKey={disclosureKey}
       />
       {inlineDiff && <DiffBlock diff={inlineDiff} />}
-      {outputTruncated && <div className="asv-detail-note">输出较长，已截断</div>}
+      {outputTruncated && !full?.item.fullText?.output && <div className="asv-detail-note">输出较长，已截断</div>}
+      {full && <ItemFullTexts turnKey={full.turnKey} item={full.item} />}
     </div>
   );
 }
@@ -430,6 +434,7 @@ function ShellRow({
   outputTruncated,
   startedAt,
   turnKey,
+  fullText,
 }: {
   id: string;
   command: string;
@@ -442,6 +447,8 @@ function ShellRow({
   outputTruncated?: boolean;
   startedAt: number | null;
   turnKey?: string;
+  /** Fields kept in full only in durable history. */
+  fullText?: Record<string, number>;
 }) {
   const live = status === 'running';
   const shimmerRef = useOffscreenAnimationRef<HTMLSpanElement>(live);
@@ -479,13 +486,14 @@ function ShellRow({
           footer={footer}
           disclosureKey={disclosureKey}
           outputTruncated={outputTruncated}
+          {...(fullText ? { full: { turnKey, item: { id, fullText } } } : {})}
         />
       )}
     />
   );
 }
 
-function ToolDetail({ item, live, filePath }: { item: Item<'tool_call'>; live: boolean; filePath?: string }) {
+function ToolDetail({ item, live, filePath, turnKey }: { item: Item<'tool_call'>; live: boolean; filePath?: string; turnKey?: string }) {
   const argsDiff = extractInlineDiffFromText(item.args);
   const outputDiff = !live && !argsDiff ? extractInlineDiffFromText(item.output) : null;
   const inlineDiff = argsDiff ?? outputDiff;
@@ -498,6 +506,7 @@ function ToolDetail({ item, live, filePath }: { item: Item<'tool_call'>; live: b
         <LiveOutput text={item.output} live={live} />
       )}
       {item.error && <div className="asv-detail-note">{item.error}</div>}
+      <ItemFullTexts turnKey={turnKey} item={item} />
     </>
   );
 }
@@ -530,7 +539,7 @@ function ToolRow({ item, turnKey }: { item: Item<'tool_call'>; turnKey?: string 
         </>
       }
       trailing={<Trailing item={item} bad={failed ? <span className="asv-row-note">失败</span> : null} />}
-      renderDetail={() => <ToolDetail item={item} live={live} filePath={line.fileTarget?.path} />}
+      renderDetail={() => <ToolDetail item={item} live={live} filePath={line.fileTarget?.path} turnKey={turnKey} />}
     />
   );
 }
@@ -797,6 +806,7 @@ export const WorkItemRow = memo(function WorkItemRow({
           outputTruncated={item.outputTruncated}
           startedAt={item.startedAt}
           turnKey={turnKey}
+          {...(item.fullText ? { fullText: item.fullText } : {})}
         />
       );
     case 'tool_call': {
@@ -815,6 +825,7 @@ export const WorkItemRow = memo(function WorkItemRow({
             error={item.error}
             startedAt={item.startedAt}
             turnKey={turnKey}
+            {...(item.fullText ? { fullText: item.fullText } : {})}
           />
         );
       }

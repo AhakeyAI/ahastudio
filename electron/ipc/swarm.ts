@@ -112,10 +112,10 @@ export function registerSwarmIpc(ctx: IpcContext, host: SwarmIpcHost): { dispose
   }).strict(), async (input) => ({
     result: await service.settlePendingGitAction(input.swarmId, { memberId: input.memberId ?? null, mode: input.mode }),
   }));
-  secure('member-timeline', z.object({ swarmId, memberId: z.string().min(1).max(64) }).strict(), (input) => {
+  secure('member-timeline', z.object({ swarmId, memberId: z.string().min(1).max(64) }).strict(), async (input) => {
     const member = service.store.getMember(input.memberId);
     if (!member || member.swarmId !== input.swarmId) throw new Error('成员不存在');
-    return { timeline: service.memberTimeline(input.memberId) };
+    return { timeline: await service.loadedMemberTimeline(input.memberId) };
   });
 
   const send = (channel: string, payload: unknown) => {
